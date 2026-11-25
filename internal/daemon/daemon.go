@@ -76,6 +76,11 @@ type SyncResult struct {
 
 // BuildStatusReport builds a StatusReport from any Store (RW daemon or RO direct).
 func BuildStatusReport(st *store.Store, rt *DaemonRuntimeStatus) StatusReport {
+	cols, _ := st.StorageSummaries()
+	return buildStatusReportWithStorage(st, rt, cols, st.DiskUsageBytes())
+}
+
+func buildStatusReportWithStorage(st *store.Store, rt *DaemonRuntimeStatus, cols []store.IndexStorageSummary, diskBytes int64) StatusReport {
 	cfg := st.Config()
 	rep := StatusReport{
 		RepoDir:        cfg.RepoDir,
@@ -91,7 +96,8 @@ func BuildStatusReport(st *store.Store, rt *DaemonRuntimeStatus) StatusReport {
 			Model:      cfg.Embedding.Model,
 			Dimensions: cfg.Embedding.Dimensions,
 		},
-		DiskUsageBytes: st.DiskUsageBytes(),
+		DiskUsageBytes: diskBytes,
+		Collections:    cols,
 		Daemon:         rt,
 	}
 	if rec, ok, err := st.GetSyncState("repo"); err == nil && ok {
@@ -99,9 +105,6 @@ func BuildStatusReport(st *store.Store, rt *DaemonRuntimeStatus) StatusReport {
 	}
 	if rec, ok, err := st.GetSyncState("github"); err == nil && ok {
 		rep.GitHubSyncState = &rec
-	}
-	if cols, err := st.StorageSummaries(); err == nil {
-		rep.Collections = cols
 	}
 	return rep
 }
@@ -127,12 +130,19 @@ type Daemon struct {
 	repoChangesApplied int64
 	dirtyWrites        bool
 	writeGen           uint64
+	storageGen         uint64
 	initialSyncing     bool
 	lastRepoSync       time.Time
 	lastGitHubSync     time.Time
 	lastMaintain       time.Time
 	lastRepoError      string
 	lastGitHubError    string
+
+	storageMu         sync.Mutex
+	storageCacheValid bool
+	storageCacheGen   uint64
+	storageCacheCols  []store.IndexStorageSummary
+	storageCacheDisk  int64
 }
 
 // Options configures a Daemon instance.
@@ -201,7 +211,35 @@ func (d *Daemon) Status() StatusReport {
 		rt.LastMaintain = d.lastMaintain.UTC().Format(time.RFC3339)
 	}
 	d.stateMu.Unlock()
-	return BuildStatusReport(d.store, rt)
+	cols, diskBytes := d.cachedStorageSnapshot()
+	return buildStatusReportWithStorage(d.store, rt, cols, diskBytes)
+}
+
+func (d *Daemon) currentStorageGen() uint64 {
+	d.stateMu.Lock()
+	gen := d.storageGen
+	d.stateMu.Unlock()
+	return gen
+}
+
+func (d *Daemon) cachedStorageSnapshot() ([]store.IndexStorageSummary, int64) {
+	d.storageMu.Lock()
+	defer d.storageMu.Unlock()
+
+	genBefore := d.currentStorageGen()
+	if d.storageCacheValid && d.storageCacheGen == genBefore {
+		return append([]store.IndexStorageSummary(nil), d.storageCacheCols...), d.storageCacheDisk
+	}
+	cols, err := d.store.StorageSummaries()
+	diskBytes := d.store.DiskUsageBytes()
+	genAfter := d.currentStorageGen()
+	if err == nil && genAfter == genBefore {
+		d.storageCacheValid = true
+		d.storageCacheGen = genAfter
+		d.storageCacheCols = append([]store.IndexStorageSummary(nil), cols...)
+		d.storageCacheDisk = diskBytes
+	}
+	return cols, diskBytes
 }
 
 // TriggerSync runs on-demand repo sync, GitHub sync, and/or TreeDB maintenance.
@@ -247,11 +285,15 @@ func (d *Daemon) TriggerSync(ctx context.Context, doRepo, doGitHub, doMaintain b
 	if doMaintain {
 		mStats, err := d.store.Maintain(ctx, true, true)
 		if err != nil {
+			d.stateMu.Lock()
+			d.storageGen++
+			d.stateMu.Unlock()
 			res.Errors = append(res.Errors, fmt.Sprintf("maintain: %v", err))
 		} else {
 			d.stateMu.Lock()
 			d.lastMaintain = time.Now().UTC()
 			d.dirtyWrites = false
+			d.storageGen++
 			d.stateMu.Unlock()
 			res.Maintain = &mStats
 		}
@@ -268,6 +310,7 @@ func (d *Daemon) setRepoSyncResult(err error, changed bool) {
 	d.lastRepoSync = time.Now().UTC()
 	if err != nil {
 		d.lastRepoError = err.Error()
+		d.storageGen++
 		return
 	}
 	d.lastRepoError = ""
@@ -275,6 +318,7 @@ func (d *Daemon) setRepoSyncResult(err error, changed bool) {
 		d.repoChangesApplied++
 		d.dirtyWrites = true
 		d.writeGen++
+		d.storageGen++
 	}
 }
 
@@ -284,12 +328,14 @@ func (d *Daemon) setGitHubSyncResult(err error, changed bool) {
 	d.lastGitHubSync = time.Now().UTC()
 	if err != nil {
 		d.lastGitHubError = err.Error()
+		d.storageGen++
 		return
 	}
 	d.lastGitHubError = ""
 	if changed {
 		d.dirtyWrites = true
 		d.writeGen++
+		d.storageGen++
 	}
 }
 
@@ -378,6 +424,9 @@ func (d *Daemon) runMaintainLoop(ctx context.Context) {
 			mStats, err := d.store.Maintain(ctx, false, true)
 			d.syncMu.Unlock()
 			if err != nil {
+				d.stateMu.Lock()
+				d.storageGen++
+				d.stateMu.Unlock()
 				if ctx.Err() == nil {
 					d.logf("[daemon] maintain error: %v", err)
 				}
@@ -385,6 +434,7 @@ func (d *Daemon) runMaintainLoop(ctx context.Context) {
 			}
 			d.stateMu.Lock()
 			d.lastMaintain = time.Now().UTC()
+			d.storageGen++
 			if d.writeGen == gen {
 				d.dirtyWrites = false
 			}
@@ -739,13 +789,12 @@ func (d *Daemon) ServeWithReady(ctx context.Context, mcpHandler http.Handler, on
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcpHandler)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		st := d.Status()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok":          true,
-			"repo_dir":    st.RepoDir,
-			"github_repo": st.GitHubRepo,
-			"head_sha":    st.CurrentHeadSHA,
+			"repo_dir":    d.cfg.RepoDir,
+			"github_repo": d.cfg.GitHubRepo,
+			"head_sha":    ingest.GitHeadSHA(d.cfg.RepoDir),
 		})
 	})
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
