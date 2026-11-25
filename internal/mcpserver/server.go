@@ -1,0 +1,672 @@
+package mcpserver
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/search"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+const (
+	ServerName    = "treedb-repo-mcp"
+	ServerVersion = "0.1.0"
+)
+
+// SyncController is implemented by *daemon.Daemon to expose live sync and status to MCP.
+type SyncController interface {
+	Status() daemon.StatusReport
+	TriggerSync(ctx context.Context, doRepo, doGitHub, doMaintain bool) (daemon.SyncResult, error)
+}
+
+// Server implements a JSON-RPC 2.0 Model Context Protocol (MCP) server over
+// Streamable HTTP (/mcp) and newline-delimited stdio.
+type Server struct {
+	store  *store.Store
+	engine *search.Engine
+	ctrl   SyncController
+}
+
+// New creates an MCP Server backed by st. If ctrl is nil (e.g. --readonly stdio),
+// status still works and sync_now reports that the server is read-only.
+func New(st *store.Store, ctrl SyncController) *Server {
+	return &Server{
+		store:  st,
+		engine: search.NewEngine(st),
+		ctrl:   ctrl,
+	}
+}
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type toolDefinition struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+type toolCallParams struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
+}
+
+type toolContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type toolCallResult struct {
+	Content []toolContent `json:"content"`
+	IsError bool          `json:"isError,omitempty"`
+}
+
+// HandleMessage processes one JSON-RPC 2.0 request. Returns (nil, nil) for
+// notifications (requests with no "id" field) that require no response.
+func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	var req rpcRequest
+	if err := json.Unmarshal(trimmed, &req); err != nil {
+		resp := rpcResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
+		}
+		return json.Marshal(resp)
+	}
+	isNotification := len(bytes.TrimSpace(req.ID)) == 0
+	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+		id := req.ID
+		if len(bytes.TrimSpace(id)) == 0 {
+			id = json.RawMessage("null")
+		}
+		resp := rpcResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Error:   &rpcError{Code: -32600, Message: `invalid request: jsonrpc must be "2.0" and method is required`},
+		}
+		return json.Marshal(resp)
+	}
+
+	var result any
+	var rErr *rpcError
+
+	switch req.Method {
+	case "initialize":
+		proto := "2025-03-26"
+		var initParams struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		if len(req.Params) > 0 && json.Unmarshal(req.Params, &initParams) == nil {
+			switch initParams.ProtocolVersion {
+			case "2025-06-18", "2025-03-26", "2024-11-05":
+				proto = initParams.ProtocolVersion
+			}
+		}
+		result = map[string]any{
+			"protocolVersion": proto,
+			"capabilities": map[string]any{
+				"tools": map[string]any{
+					"listChanged": false,
+				},
+			},
+			"serverInfo": map[string]any{
+				"name":    ServerName,
+				"version": ServerVersion,
+			},
+		}
+	case "notifications/initialized", "notifications/cancelled":
+		if isNotification {
+			return nil, nil
+		}
+		result = map[string]any{}
+	case "ping":
+		result = map[string]any{}
+	case "tools/list":
+		result = map[string]any{"tools": toolDefinitions()}
+	case "tools/call":
+		var params toolCallParams
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			rErr = &rpcError{Code: -32602, Message: "invalid tools/call params: " + err.Error()}
+		} else {
+			result = s.dispatchTool(ctx, params.Name, params.Arguments)
+		}
+	default:
+		if isNotification {
+			return nil, nil
+		}
+		rErr = &rpcError{Code: -32601, Message: "method not found: " + req.Method}
+	}
+
+	if isNotification {
+		return nil, nil
+	}
+	resp := rpcResponse{
+		JSONRPC: "2.0",
+		ID:      req.ID,
+		Result:  result,
+		Error:   rErr,
+	}
+	return json.Marshal(resp)
+}
+
+func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMessage) toolCallResult {
+	if len(bytes.TrimSpace(args)) == 0 {
+		args = json.RawMessage("{}")
+	}
+	switch name {
+	case "search":
+		var opts search.UnifiedOptions
+		if err := json.Unmarshal(args, &opts); err != nil {
+			return errToolResult("invalid arguments for search: " + err.Error())
+		}
+		res, err := s.engine.SearchUnified(ctx, opts)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+
+	case "search_code":
+		var opts search.CodeOptions
+		if err := json.Unmarshal(args, &opts); err != nil {
+			return errToolResult("invalid arguments for search_code: " + err.Error())
+		}
+		res, err := s.engine.SearchCode(ctx, opts)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+
+	case "search_github":
+		var opts search.GitHubOptions
+		if err := json.Unmarshal(args, &opts); err != nil {
+			return errToolResult("invalid arguments for search_github: " + err.Error())
+		}
+		res, err := s.engine.SearchGitHub(ctx, opts)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+
+	case "phrase_search":
+		var opts search.PhraseOptions
+		if err := json.Unmarshal(args, &opts); err != nil {
+			return errToolResult("invalid arguments for phrase_search: " + err.Error())
+		}
+		res, err := s.engine.PhraseSearch(ctx, opts)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+
+	case "get_file_context":
+		var params struct {
+			Path         string `json:"path"`
+			ChunkOrdinal *int   `json:"chunk_ordinal,omitempty"`
+			StartLine    int    `json:"start_line,omitempty"`
+			EndLine      int    `json:"end_line,omitempty"`
+		}
+		if err := json.Unmarshal(args, &params); err != nil {
+			return errToolResult("invalid arguments for get_file_context: " + err.Error())
+		}
+		if strings.TrimSpace(params.Path) == "" {
+			return errToolResult("path is required")
+		}
+		ordinal := -1
+		if params.ChunkOrdinal != nil {
+			ordinal = *params.ChunkOrdinal
+		}
+		chunks, err := s.engine.GetFileContext(params.Path, ordinal, params.StartLine, params.EndLine)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(map[string]any{
+			"path":   params.Path,
+			"chunks": chunks,
+		})
+
+	case "get_github_thread":
+		var params struct {
+			Number      int  `json:"number"`
+			ExcludeBots bool `json:"exclude_bots,omitempty"`
+			Offset      int  `json:"offset,omitempty"`
+			Limit       int  `json:"limit,omitempty"`
+		}
+		if err := json.Unmarshal(args, &params); err != nil {
+			return errToolResult("invalid arguments for get_github_thread: " + err.Error())
+		}
+		thread, err := s.engine.GetGitHubThread(params.Number, params.ExcludeBots, params.Offset, params.Limit)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(thread)
+
+	case "sync_now":
+		if s.ctrl == nil {
+			return errToolResult("sync_now is unavailable in read-only mode")
+		}
+		var params struct {
+			Repo     *bool `json:"repo,omitempty"`
+			GitHub   *bool `json:"github,omitempty"`
+			Maintain bool  `json:"maintain,omitempty"`
+		}
+		if err := json.Unmarshal(args, &params); err != nil {
+			return errToolResult("invalid arguments for sync_now: " + err.Error())
+		}
+		doRepo := true
+		doGitHub := true
+		if params.Repo != nil {
+			doRepo = *params.Repo
+		}
+		if params.GitHub != nil {
+			doGitHub = *params.GitHub
+		}
+		res, err := s.ctrl.TriggerSync(ctx, doRepo, doGitHub, params.Maintain)
+		if err != nil {
+			// Return structured partial stats alongside error text.
+			raw, _ := json.MarshalIndent(res, "", "  ")
+			return toolCallResult{
+				Content: []toolContent{{Type: "text", Text: fmt.Sprintf("sync completed with errors: %v\n%s", err, string(raw))}},
+				IsError: true,
+			}
+		}
+		return jsonToolResult(res)
+
+	case "status":
+		if s.ctrl != nil {
+			return jsonToolResult(s.ctrl.Status())
+		}
+		return jsonToolResult(daemon.BuildStatusReport(s.store, nil))
+
+	default:
+		return errToolResult("unknown tool: " + name)
+	}
+}
+
+func jsonToolResult(v any) toolCallResult {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return errToolResult("encode result: " + err.Error())
+	}
+	return toolCallResult{
+		Content: []toolContent{{Type: "text", Text: string(b)}},
+	}
+}
+
+func errToolResult(msg string) toolCallResult {
+	return toolCallResult{
+		Content: []toolContent{{Type: "text", Text: msg}},
+		IsError: true,
+	}
+}
+
+// ServeHTTP implements Streamable HTTP MCP transport on POST /mcp.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodOptions {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed; use POST /mcp with JSON-RPC 2.0", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body exceeds 4 MiB limit", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "read request body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		resp := rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "empty request body"}}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(resp)
+		return
+	}
+	resp, err := s.HandleMessage(r.Context(), body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if len(resp) == 0 {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(resp)
+	_, _ = w.Write([]byte("\n"))
+}
+
+// ServeStdio serves newline-delimited MCP JSON-RPC directly from in to out.
+func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		resp, err := s.HandleMessage(ctx, line)
+		if err != nil {
+			return err
+		}
+		if len(resp) == 0 {
+			continue
+		}
+		if _, err := out.Write(append(resp, '\n')); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
+
+// RunStdioProxy forwards newline-delimited MCP JSON-RPC requests on in to a
+// running daemon over sockPath (auto-starting it via autoStartArgs if needed).
+func RunStdioProxy(ctx context.Context, sockPath string, autoStartArgs []string, in io.Reader, out io.Writer) error {
+	if err := ensureDaemonSocket(ctx, sockPath, autoStartArgs); err != nil {
+		return err
+	}
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(dialCtx, "unix", sockPath)
+			},
+		},
+		Timeout: 120 * time.Second,
+	}
+
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/mcp", bytes.NewReader(line))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		writeProxyErr := func(msg string) error {
+			var peek struct {
+				ID json.RawMessage `json:"id"`
+			}
+			if json.Unmarshal(line, &peek) == nil && len(bytes.TrimSpace(peek.ID)) == 0 {
+				return nil // notification
+			}
+			id := peek.ID
+			if len(bytes.TrimSpace(id)) == 0 {
+				id = json.RawMessage("null")
+			}
+			b, _ := json.Marshal(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Error:   &rpcError{Code: -32000, Message: msg},
+			})
+			_, wErr := out.Write(append(b, '\n'))
+			return wErr
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			if wErr := writeProxyErr(fmt.Sprintf("daemon proxy error: %v", err)); wErr != nil {
+				return wErr
+			}
+			continue
+		}
+		respBody, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			if wErr := writeProxyErr(fmt.Sprintf("read daemon response: %v", readErr)); wErr != nil {
+				return wErr
+			}
+			continue
+		}
+		if resp.StatusCode == http.StatusAccepted || len(bytes.TrimSpace(respBody)) == 0 {
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			if wErr := writeProxyErr(fmt.Sprintf("daemon returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))); wErr != nil {
+				return wErr
+			}
+			continue
+		}
+		trimmed := bytes.TrimSpace(respBody)
+		if _, err := out.Write(append(trimmed, '\n')); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
+
+func ensureDaemonSocket(ctx context.Context, sockPath string, autoStartArgs []string) error {
+	if canDialUnix(sockPath) {
+		return nil
+	}
+	if len(autoStartArgs) == 0 {
+		return fmt.Errorf("daemon socket %q is not listening (start `treedb-repo-mcp daemon` first)", sockPath)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable for daemon auto-start: %w", err)
+	}
+	cmd := exec.Command(exe, autoStartArgs...)
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("auto-start daemon: %w", err)
+	}
+	_ = cmd.Process.Release()
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if canDialUnix(sockPath) {
+			return nil
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	return fmt.Errorf("timed out waiting for auto-started daemon on %s", sockPath)
+}
+
+func canDialUnix(sockPath string) bool {
+	c, err := net.DialTimeout("unix", sockPath, 250*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
+
+func toolDefinitions() []toolDefinition {
+	return []toolDefinition{
+		{
+			Name:        "search",
+			Description: "Unified search across repository code/docs, GitHub issues, pull requests, and issue/PR comments/reviews. Supports full-text BM25F (default) and optional semantic vector / Hybrid RRF when an embedding provider is configured.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":          map[string]any{"type": "string", "description": "Search query text."},
+					"sources":        map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"repo", "issues", "prs", "comments"}}, "description": "Subset of sources to search (default: all four)."},
+					"mode":           map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": "Search modality (default: lexical; hybrid/vector require configured embeddings)."},
+					"operator":       map[string]any{"type": "string", "enum": []string{"or", "and"}, "description": "Multi-term lexical operator (default: or)."},
+					"query_mode":     map[string]any{"type": "string", "enum": []string{"literal", "boolean"}, "description": "Lexical query parser mode (default: literal; boolean supports AND/OR/NOT/phrases)."},
+					"exclude_bots":   map[string]any{"type": "boolean", "description": "Exclude bot-authored GitHub issues, PRs, and comments (uses TreeDB index_state_postfilter)."},
+					"top_k":          map[string]any{"type": "integer", "description": "Maximum results to return (default: 10, max: 100)."},
+					"max_per_parent": map[string]any{"type": "integer", "description": "Maximum chunks per file or comments per thread (default: 2)."},
+					"explain":        map[string]any{"type": "boolean", "description": "Include TreeDB execution statistics and explain telemetry."},
+				},
+				"required": []string{"query"},
+			},
+		},
+		{
+			Name:        "search_code",
+			Description: "Search repository prose and source code chunks with scalar metadata filters (top_dir, sub_dir, ext, lang, path, path_prefix) and per-file chunk collapsing.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":               map[string]any{"type": "string", "description": "Search query text."},
+					"mode":                map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}},
+					"operator":            map[string]any{"type": "string", "enum": []string{"or", "and"}},
+					"query_mode":          map[string]any{"type": "string", "enum": []string{"literal", "boolean"}},
+					"top_dir":             map[string]any{"type": "string", "description": "Top-level directory filter (e.g. \"docs\", \"src\", \".\" for repo root)."},
+					"sub_dir":             map[string]any{"type": "string", "description": "Two-level directory prefix filter (e.g. \"qm-foundations/research-atlas-2026-09\")."},
+					"ext":                 map[string]any{"type": "string", "description": "File extension filter (e.g. \"md\", \"go\", \"py\", \"lean\", \"tex\")."},
+					"lang":                map[string]any{"type": "string", "description": "Detected language filter (e.g. \"markdown\", \"python\", \"lean\", \"go\", \"latex\")."},
+					"path":                map[string]any{"type": "string", "description": "Exact relative file path filter."},
+					"path_prefix":         map[string]any{"type": "string", "description": "Relative file path prefix filter."},
+					"top_k":               map[string]any{"type": "integer", "description": "Maximum results (default: 10, max: 100)."},
+					"max_chunks_per_file": map[string]any{"type": "integer", "description": "Maximum chunks returned per file (default: 2)."},
+					"explain":             map[string]any{"type": "boolean", "description": "Include TreeDB execution telemetry."},
+				},
+				"required": []string{"query"},
+			},
+		},
+		{
+			Name:        "search_github",
+			Description: "Search GitHub issues, pull requests, reviews, and review/issue comments with filters for scope, state, author, exclude_bots, label, comment_kind, issue/PR number range, and updated_at time window.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":          map[string]any{"type": "string", "description": "Search query text."},
+					"scope":          map[string]any{"type": "string", "enum": []string{"all", "issues", "prs", "comments"}, "description": "Which GitHub entities to search (default: all)."},
+					"mode":           map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}},
+					"operator":       map[string]any{"type": "string", "enum": []string{"or", "and"}},
+					"query_mode":     map[string]any{"type": "string", "enum": []string{"literal", "boolean"}},
+					"state":          map[string]any{"type": "string", "enum": []string{"open", "closed", "merged"}, "description": "Filter issues/PRs by state."},
+					"author":         map[string]any{"type": "string", "description": "Filter by GitHub login (case-insensitive)."},
+					"exclude_bots":   map[string]any{"type": "boolean", "description": "Exclude bot-authored items and comments (handles >4096 matching docs via index_state_postfilter)."},
+					"label":          map[string]any{"type": "string", "description": "Filter issues/PRs containing this label (case-insensitive)."},
+					"comment_kind":   map[string]any{"type": "string", "enum": []string{"issue_comment", "review", "review_comment"}, "description": "Filter comments by kind."},
+					"number_min":     map[string]any{"type": "integer", "description": "Minimum issue/PR number (inclusive)."},
+					"number_max":     map[string]any{"type": "integer", "description": "Maximum issue/PR number (inclusive)."},
+					"updated_after":  map[string]any{"type": "string", "description": "Filter items updated at or after RFC3339 or YYYY-MM-DD."},
+					"updated_before": map[string]any{"type": "string", "description": "Filter items updated at or before RFC3339 or YYYY-MM-DD."},
+					"top_k":          map[string]any{"type": "integer", "description": "Maximum results (default: 10, max: 100)."},
+					"max_per_thread": map[string]any{"type": "integer", "description": "Maximum comment hits returned per issue/PR thread (default: 2)."},
+					"explain":        map[string]any{"type": "boolean", "description": "Include TreeDB execution telemetry."},
+				},
+				"required": []string{"query"},
+			},
+		},
+		{
+			Name:        "phrase_search",
+			Description: "Exact phrase or proximity (slop) search over TreeDB text-v2 positional postings, supporting broad scalar postfilters and parent chunk collapse.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"phrase":         map[string]any{"type": "string", "description": "Phrase terms to match in order within slop."},
+					"slop":           map[string]any{"type": "integer", "description": "Maximum intervening tokens allowed (0 = exact phrase)."},
+					"collection":     map[string]any{"type": "string", "enum": []string{"repo", "gh_items", "gh_comments"}, "description": "Target collection (default: repo)."},
+					"top_dir":        map[string]any{"type": "string", "description": "Optional top_dir filter (for repo collection)."},
+					"ext":            map[string]any{"type": "string", "description": "Optional extension filter (for repo collection)."},
+					"exclude_bots":   map[string]any{"type": "boolean", "description": "Optional bot filter (for gh_items/gh_comments)."},
+					"state":          map[string]any{"type": "string", "enum": []string{"open", "closed", "merged"}, "description": "Optional state filter (for gh_items)."},
+					"top_k":          map[string]any{"type": "integer", "description": "Maximum results (default: 10, max: 100)."},
+					"max_per_parent": map[string]any{"type": "integer", "description": "Maximum chunks/comments per parent (default: 2)."},
+					"explain":        map[string]any{"type": "boolean", "description": "Include TreeDB execution telemetry."},
+				},
+				"required": []string{"phrase"},
+			},
+		},
+		{
+			Name:        "get_file_context",
+			Description: "Fetch indexed chunk(s) and surrounding context for a repository file path by chunk_ordinal (±1 neighbor) or line range [start_line, end_line].",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":          map[string]any{"type": "string", "description": "Repository-relative file path."},
+					"chunk_ordinal": map[string]any{"type": "integer", "description": "Target chunk ordinal (returns ordinal-1..ordinal+1). Omit to fetch all or line-filtered chunks."},
+					"start_line":    map[string]any{"type": "integer", "description": "Return chunks overlapping start_line..end_line."},
+					"end_line":      map[string]any{"type": "integer", "description": "End line (inclusive)."},
+				},
+				"required": []string{"path"},
+			},
+		},
+		{
+			Name:        "get_github_thread",
+			Description: "Reconstruct a GitHub issue or pull request body along with its chronological comments, reviews, and inline review comments (with optional bot filtering and pagination).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"number":       map[string]any{"type": "integer", "description": "GitHub issue or pull request number."},
+					"exclude_bots": map[string]any{"type": "boolean", "description": "Omit bot-authored comments/reviews."},
+					"offset":       map[string]any{"type": "integer", "description": "Pagination offset into chronological comments (default: 0)."},
+					"limit":        map[string]any{"type": "integer", "description": "Maximum comments to return (default: 30)."},
+				},
+				"required": []string{"number"},
+			},
+		},
+		{
+			Name:        "sync_now",
+			Description: "Trigger an immediate incremental repository sync, GitHub updatedAt sync, and/or TreeDB text-v2 maintenance/compaction on the live daemon.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":     map[string]any{"type": "boolean", "description": "Run incremental local repository sync (default: true)."},
+					"github":   map[string]any{"type": "boolean", "description": "Run incremental GitHub issues/PRs/comments sync (default: true)."},
+					"maintain": map[string]any{"type": "boolean", "description": "Force TreeDB text-v2 posting-block sealing and storage compaction (default: false)."},
+				},
+			},
+		},
+		{
+			Name:        "status",
+			Description: "Report repository HEAD vs indexed HEAD, GitHub sync watermarks, daemon watcher/poller health, embedding config, disk usage, and TreeDB text-v2 storage statistics (sealed vs micro/delta posting blocks).",
+			InputSchema: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+	}
+}

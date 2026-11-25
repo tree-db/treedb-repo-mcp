@@ -1,0 +1,2203 @@
+package search_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/search"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+func initTestRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	mustWrite := func(rel, content string) {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite("README.md", "# Quantum Lattice Atlas\n\nOverview of local measurement-dependent Bell inequality witness.\n")
+	mustWrite("docs/theory.md", "# Theory\n\n## Elastic Electron\n\nThe elastic electron carrier satisfies reciprocal dynamics and produces durable records.\n\n"+strings.Repeat("Appendix note on reciprocal field dynamics and phase transport. \n", 120))
+	mustWrite("src/solver.go", "package solver\n\n// ComputeBellCHSH computes the CHSH correlation witness.\nfunc ComputeBellCHSH(a, b float64) float64 { return a + b }\n")
+	mustWrite("proofs/bell.lean", "theorem chsh_bound : True := by\n  -- elastic electron formal lemma\n  trivial\n")
+	mustWrite("src/embedded_blob.py", "# Helper with embedded base64 fixture\nBLOB = \""+strings.Repeat("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5", 220)+"\"\ndef decode_fixture():\n    return BLOB\n")
+	// Files that MUST be excluded by default:
+	mustWrite("data/results.json", `{"elastic_electron_json_only": 12345}`)
+	mustWrite("data/metrics.csv", "col1,col2\nelastic_electron_csv_only,42\n")
+	mustWrite("data/weights.npz", "PK\x03\x04\x00\x00binary_payload_elastic_electron")
+
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-q")
+	runGit("remote", "add", "origin", "https://github.com/acme/demo-repo.git")
+	runGit("add", ".")
+	runGit("commit", "-q", "-m", "initial commit")
+	return dir
+}
+
+func mockGitHubGraphQLServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(body.Query, "issues(") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4999},
+					"repository": map[string]any{
+						"issues": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []any{
+								map[string]any{
+									"id":        "I_101",
+									"number":    101,
+									"title":     "Investigate elastic electron CHSH witness",
+									"body":      "We observed local measurement-dependent correlations approaching 2 sqrt(2). " + strings.Repeat("Detailed derivation paragraph for bell inequality witness. ", 150),
+									"state":     "OPEN",
+									"url":       "https://github.com/acme/demo-repo/issues/101",
+									"createdAt": "2026-10-01T10:00:00Z",
+									"updatedAt": "2026-10-05T12:00:00Z",
+									"author":    map[string]any{"login": "alice"},
+									"labels":    map[string]any{"nodes": []any{map[string]any{"name": "physics"}, map[string]any{"name": "bell"}}},
+									"comments": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+										"nodes": []any{
+											map[string]any{
+												"id":        "IC_1",
+												"body":      "Automated summary: elastic electron CI check passed.",
+												"url":       "https://github.com/acme/demo-repo/issues/101#issuecomment-1",
+												"createdAt": "2026-10-02T08:00:00Z",
+												"updatedAt": "2026-10-02T08:00:00Z",
+												"author":    map[string]any{"login": "github-actions[bot]"},
+											},
+											map[string]any{
+												"id":        "IC_2",
+												"body":      "Human analysis of elastic electron phase drift and CHSH witness.",
+												"url":       "https://github.com/acme/demo-repo/issues/101#issuecomment-2",
+												"createdAt": "2026-10-03T09:00:00Z",
+												"updatedAt": "2026-10-03T09:00:00Z",
+												"author":    map[string]any{"login": "bob"},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		if strings.Contains(body.Query, "pullRequests(") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4998},
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []any{
+								map[string]any{
+									"id":        "PR_202",
+									"number":    202,
+									"title":     "Implement ComputeBellCHSH solver",
+									"body":      "Adds CHSH correlation witness helper in Go.",
+									"state":     "MERGED",
+									"url":       "https://github.com/acme/demo-repo/pull/202",
+									"createdAt": "2026-10-04T10:00:00Z",
+									"updatedAt": "2026-10-06T12:00:00Z",
+									"mergedAt":  "2026-10-06T12:00:00Z",
+									"author":    map[string]any{"login": "alice"},
+									"labels":    map[string]any{"nodes": []any{map[string]any{"name": "solver"}}},
+									"files":     map[string]any{"nodes": []any{map[string]any{"path": "src/solver.go"}}},
+									"comments": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+										"nodes":    []any{},
+									},
+									"reviews": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+										"nodes": []any{
+											map[string]any{
+												"id":          "PRR_1",
+												"body":        "LGTM on the CHSH solver implementation.",
+												"state":       "APPROVED",
+												"url":         "https://github.com/acme/demo-repo/pull/202#pullrequestreview-1",
+												"submittedAt": "2026-10-06T11:00:00Z",
+												"author":      map[string]any{"login": "carol"},
+											},
+										},
+									},
+									"reviewThreads": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+										"nodes": []any{
+											map[string]any{
+												"path": "src/solver.go",
+												"line": 4,
+												"comments": map[string]any{
+													"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+													"nodes": []any{
+														map[string]any{
+															"id":        "PRRC_1",
+															"body":      "Bot nit: check floating point normalization in CHSH.",
+															"url":       "https://github.com/acme/demo-repo/pull/202#discussion_r1",
+															"createdAt": "2026-10-05T15:00:00Z",
+															"updatedAt": "2026-10-05T15:00:00Z",
+															"author":    map[string]any{"login": "chatgpt-codex-connector"},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		http.Error(w, "unexpected graphql query", http.StatusBadRequest)
+	}))
+}
+
+func mockOpenAIEmbedServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		data := make([]map[string]any, len(req.Input))
+		for i, text := range req.Input {
+			lower := strings.ToLower(text)
+			vec := []float32{0.1, 0.1, 0.1, 0.1}
+			if strings.Contains(lower, "elastic") || strings.Contains(lower, "electron") {
+				vec[0] = 0.95
+			}
+			if strings.Contains(lower, "chsh") || strings.Contains(lower, "bell") {
+				vec[1] = 0.95
+			}
+			if strings.Contains(lower, "lean") || strings.Contains(lower, "theorem") {
+				vec[2] = 0.95
+			}
+			if strings.Contains(lower, "solver") || strings.Contains(lower, "go") {
+				vec[3] = 0.95
+			}
+			data[i] = map[string]any{"index": i, "embedding": vec}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+}
+
+func TestEndToEndIngestSearchFiltersHybridAndReopen(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	ghSrv := mockGitHubGraphQLServer(t)
+	defer ghSrv.Close()
+	embSrv := mockOpenAIEmbedServer(t)
+	defer embSrv.Close()
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.GitHubRepo = "acme/demo-repo"
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 4,
+		BaseURL:    embSrv.URL,
+		Model:      "test-embed-4d",
+		Normalize:  true,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	// 1. Ingest repo files (verify JSON/CSV/NPZ excluded)
+	rStats, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("sync repo: %v", err)
+	}
+	if rStats.FilesIndexed != 5 {
+		t.Fatalf("expected 4 prose/code files indexed, got %+v", rStats)
+	}
+	if rStats.FilesSkipped < 3 {
+		t.Fatalf("expected json/csv/npz skipped, got %+v", rStats)
+	}
+
+	// Second sync should be zero-work unchanged.
+	rStats2, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("second sync repo: %v", err)
+	}
+	if rStats2.FilesIndexed != 0 || rStats2.FilesUnchanged != 5 {
+		t.Fatalf("expected unchanged on second sync, got %+v", rStats2)
+	}
+
+	// 2. Ingest GitHub issues/PRs/comments/reviews via mock GraphQL server
+	ghClient := &ingest.GitHubClient{
+		Endpoint:   ghSrv.URL,
+		Token:      "test-token",
+		HTTPClient: ghSrv.Client(),
+	}
+	gStats, err := ingest.SyncGitHub(ctx, st, ghClient, false)
+	if err != nil {
+		t.Fatalf("sync github: %v", err)
+	}
+	if gStats.IssuesFetched != 1 || gStats.PRsFetched != 1 || gStats.CommentsFetched != 4 {
+		t.Fatalf("unexpected github stats: %+v", gStats)
+	}
+
+	// 3. Run TreeDB maintenance to seal text-v2 posting blocks
+	if _, err := st.Maintain(ctx, true, true); err != nil {
+		t.Fatalf("maintain: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+
+	// 4. Verify excluded files never appear in search_code
+	exRes, err := eng.SearchCode(ctx, search.CodeOptions{Query: "elastic_electron_json_only", Mode: "lexical"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(exRes.Hits) != 0 {
+		t.Fatalf("expected excluded json content to return 0 hits, got %+v", exRes.Hits)
+	}
+
+	// 5. Code search with ext/top_dir filters + explain
+	leanRes, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:   "elastic electron",
+		Mode:    "lexical",
+		Ext:     "lean",
+		TopDir:  "proofs",
+		Explain: true,
+	})
+	if err != nil {
+		t.Fatalf("search_code lean: %v", err)
+	}
+	if len(leanRes.Hits) != 1 || leanRes.Hits[0].Path != "proofs/bell.lean" {
+		t.Fatalf("unexpected lean hits: %+v", leanRes.Hits)
+	}
+	if leanRes.HybridStats != nil && leanRes.HybridStats.FullDocumentScanFallbacks != 0 {
+		t.Fatalf("expected zero full document scan fallbacks, got %+v", leanRes.HybridStats)
+	}
+
+	// 6. GitHub search with exclude_bots=false vs exclude_bots=true
+	allComments, err := eng.SearchGitHub(ctx, search.GitHubOptions{
+		Query:       "elastic electron",
+		Scope:       "comments",
+		Mode:        "lexical",
+		ExcludeBots: false,
+	})
+	if err != nil {
+		t.Fatalf("search_github all comments: %v", err)
+	}
+	if len(allComments.Hits) != 2 {
+		t.Fatalf("expected 2 comments (1 bot + 1 human), got %d: %+v", len(allComments.Hits), allComments.Hits)
+	}
+	humanComments, err := eng.SearchGitHub(ctx, search.GitHubOptions{
+		Query:       "elastic electron",
+		Scope:       "comments",
+		Mode:        "lexical",
+		ExcludeBots: true,
+		Explain:     true,
+	})
+	if err != nil {
+		t.Fatalf("search_github human comments: %v", err)
+	}
+	if len(humanComments.Hits) != 1 || humanComments.Hits[0].Author != "bob" || humanComments.Hits[0].IsBot {
+		t.Fatalf("expected only bob human comment, got %+v", humanComments.Hits)
+	}
+
+	// 7. GitHub label + state + number range filters
+	prRes, err := eng.SearchGitHub(ctx, search.GitHubOptions{
+		Query:     "CHSH",
+		Scope:     "prs",
+		Mode:      "lexical",
+		State:     "merged",
+		Label:     "solver",
+		NumberMin: 200,
+		NumberMax: 250,
+	})
+	if err != nil {
+		t.Fatalf("search_github prs: %v", err)
+	}
+	if len(prRes.Hits) != 1 || prRes.Hits[0].Number != 202 {
+		t.Fatalf("expected PR #202, got %+v", prRes.Hits)
+	}
+
+	// 8. Phrase search with slop=0 and scalar filter
+	phRes, err := eng.PhraseSearch(ctx, search.PhraseOptions{
+		Phrase:       "elastic electron",
+		Slop:         0,
+		Collection:   "repo",
+		Ext:          "md",
+		MaxPerParent: 1,
+	})
+	if err != nil {
+		t.Fatalf("phrase_search: %v", err)
+	}
+	if len(phRes.Hits) != 1 || phRes.Hits[0].Path != "docs/theory.md" {
+		t.Fatalf("expected docs/theory.md phrase hit, got %+v", phRes.Hits)
+	}
+
+	// 9. Hybrid BM25F + Vector RRF search via openai_compat embedder!
+	hybRes, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "elastic electron carrier",
+		Mode:  "hybrid",
+		Ext:   "md",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("hybrid search_code: %v", err)
+	}
+	if len(hybRes.Hits) == 0 || hybRes.Mode != "hybrid" {
+		t.Fatalf("expected hybrid results, got %+v", hybRes)
+	}
+
+	// 10. Unified search across repo + issues + prs + comments
+	uniRes, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+		Query:       "CHSH witness",
+		ExcludeBots: true,
+		TopK:        10,
+	})
+	if err != nil {
+		t.Fatalf("search_unified: %v", err)
+	}
+	if len(uniRes.Hits) < 3 {
+		t.Fatalf("expected unified hits across repo & github, got %+v", uniRes.Hits)
+	}
+
+	// 11. GetFileContext & GetGitHubThread (with bot filtering)
+	chunks, err := eng.GetFileContext("docs/theory.md", 0, 0, 0)
+	if err != nil || len(chunks) == 0 || !strings.Contains(chunks[0].Body, "elastic electron") {
+		t.Fatalf("unexpected GetFileContext: chunks=%+v err=%v", chunks, err)
+	}
+	threadAll, err := eng.GetGitHubThread(101, false, 0, 10)
+	if err != nil || threadAll.TotalComments != 2 {
+		t.Fatalf("unexpected threadAll: %+v err=%v", threadAll, err)
+	}
+	threadHuman, err := eng.GetGitHubThread(101, true, 0, 10)
+	if err != nil || threadHuman.TotalComments != 1 || threadHuman.Comments[0].Author != "bob" {
+		t.Fatalf("unexpected threadHuman: %+v err=%v", threadHuman, err)
+	}
+
+	// 12. Incremental file edit + delete removes stale chunks atomically
+	if err := os.WriteFile(filepath.Join(repoDir, "docs/theory.md"), []byte("# Theory\n\nReplaced with superconductivity vortex model.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(repoDir, "proofs/bell.lean")); err != nil {
+		t.Fatal(err)
+	}
+	delta, err := ingest.SyncRepoPaths(ctx, st, []string{"docs/theory.md", "proofs/bell.lean"}, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("SyncRepoPaths: %v", err)
+	}
+	if delta.FilesIndexed != 1 || delta.FilesDeleted != 1 {
+		t.Fatalf("unexpected incremental delta: %+v", delta)
+	}
+	staleRes, err := eng.SearchCode(ctx, search.CodeOptions{Query: "elastic electron", Mode: "lexical"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(staleRes.Hits) != 0 {
+		t.Fatalf("expected old elastic electron chunks deleted, got %+v", staleRes.Hits)
+	}
+	newRes, err := eng.SearchCode(ctx, search.CodeOptions{Query: "superconductivity vortex", Mode: "lexical"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(newRes.Hits) != 1 || newRes.Hits[0].Path != "docs/theory.md" {
+		t.Fatalf("expected updated docs/theory.md hit, got %+v", newRes.Hits)
+	}
+
+	// 13. Close RW store and reopen ReadOnly to prove full persistence parity
+	if err := st.Close(); err != nil {
+		t.Fatalf("close RW store: %v", err)
+	}
+	roCfg := cfg
+	roCfg.Embedding = config.EmbeddingConfig{}
+	roSt, err := store.Open(roCfg, true)
+	if err != nil {
+		t.Fatalf("reopen RO store: %v", err)
+	}
+	defer roSt.Close()
+	roEng := search.NewEngine(roSt)
+	roRes, err := roEng.SearchCode(ctx, search.CodeOptions{Query: "superconductivity vortex"})
+	if err != nil || len(roRes.Hits) != 1 {
+		t.Fatalf("RO reopen parity failed: res=%+v err=%v", roRes, err)
+	}
+	_ = fmt.Sprintf("verified %d hits at %s", len(roRes.Hits), time.Now().UTC().Format(time.RFC3339))
+}
+
+func TestLexicalStoreMaintainSealsPostingBlocks(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-lex")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open lexical store: %v", err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("sync repo: %v", err)
+	}
+	mStats, err := st.Maintain(ctx, true, true)
+	if err != nil {
+		t.Fatalf("lexical maintain failed: %v", err)
+	}
+	if mStats.IndexesRewritten == 0 {
+		t.Fatalf("expected lexical MaintainTextIndexes to rewrite/seal text-v2 index, got %+v", mStats)
+	}
+	summaries, err := st.StorageSummaries()
+	if err != nil || len(summaries) == 0 {
+		t.Fatalf("StorageSummaries: %+v err=%v", summaries, err)
+	}
+	eng := search.NewEngine(st)
+	res, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:            "elastic electron",
+		Ext:              "md",
+		MaxChunksPerFile: 1,
+		Explain:          true,
+	})
+	if err != nil {
+		t.Fatalf("lexical search after maintain: %v", err)
+	}
+	if len(res.Hits) != 1 || res.Hits[0].Path != "docs/theory.md" {
+		t.Fatalf("unexpected lexical hits after maintain: %+v", res.Hits)
+	}
+}
+
+func TestCodexReviewRegressions(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+
+	if err := os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("secrets.yaml\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "secrets.yaml"), []byte("api_key: super_secret_ignored_token_777\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-reg")
+	cfg.GitHubRepo = "acme/demo-repo"
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Regression 1 (Codex P1): SyncRepoPaths must respect .gitignore
+	if _, err := ingest.SyncRepoPaths(ctx, st, []string{"secrets.yaml"}, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	eng := search.NewEngine(st)
+	secRes, err := eng.SearchCode(ctx, search.CodeOptions{Query: "super_secret_ignored_token_777"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(secRes.Hits) != 0 {
+		t.Fatalf("expected gitignored secrets.yaml to be excluded by SyncRepoPaths, got %+v", secRes.Hits)
+	}
+
+	// Regression 2 (Codex P2): Becoming empty or binary deletes previously indexed chunks
+	if err := os.WriteFile(filepath.Join(repoDir, "src/solver.go"), []byte("   \n\t  "), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepoPaths(ctx, st, []string{"src/solver.go"}, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	emptyRes, err := eng.SearchCode(ctx, search.CodeOptions{Query: "ComputeBellCHSH"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(emptyRes.Hits) != 0 {
+		t.Fatalf("expected truncated/empty src/solver.go chunks to be deleted, got %+v", emptyRes.Hits)
+	}
+
+	if err := os.WriteFile(filepath.Join(repoDir, "proofs/bell.lean"), []byte("header\x00binary_chsh_bound"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	binRes, err := eng.SearchCode(ctx, search.CodeOptions{Query: "chsh_bound"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(binRes.Hits) != 0 {
+		t.Fatalf("expected binary-replaced proofs/bell.lean chunks to be deleted, got %+v", binRes.Hits)
+	}
+
+	// Regression 3 (Codex P2): Reconcile deleted & emptied GitHub thread comments
+	now := time.Now().UTC()
+	itemV1 := ingest.GitHubItem{
+		Kind: "issue", NodeID: "I_555", Number: 555, Title: "Reconcile test", Body: "Initial body",
+		State: "open", Author: "Alice", URL: "https://github.com/acme/demo-repo/issues/555",
+		CreatedAt: now, UpdatedAt: now,
+		Comments: []ingest.GitHubComment{
+			{ID: "C_KEEP", CommentKind: "issue_comment", Author: "Bob", Body: "surviving_comment_alpha", URL: "u1", CreatedAt: now, UpdatedAt: now},
+			{ID: "C_DEL", CommentKind: "issue_comment", Author: "Bob", Body: "deleted_comment_omega", URL: "u2", CreatedAt: now, UpdatedAt: now},
+			{ID: "C_EMPTY", CommentKind: "issue_comment", Author: "Bob", Body: "emptied_comment_sigma", URL: "u3", CreatedAt: now, UpdatedAt: now},
+		},
+	}
+	if _, _, err := ingest.IndexGitHubItems(ctx, st, []ingest.GitHubItem{itemV1}); err != nil {
+		t.Fatal(err)
+	}
+	itemV2 := itemV1
+	itemV2.Comments = []ingest.GitHubComment{
+		itemV1.Comments[0],
+		{ID: "C_EMPTY", CommentKind: "issue_comment", Author: "Bob", Body: "   ", URL: "u3", CreatedAt: now, UpdatedAt: now},
+	}
+	if _, _, err := ingest.IndexGitHubItems(ctx, st, []ingest.GitHubItem{itemV2}); err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{"deleted_comment_omega", "emptied_comment_sigma"} {
+		r, err := eng.SearchGitHub(ctx, search.GitHubOptions{Query: gone, Scope: "comments"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(r.Hits) != 0 {
+			t.Fatalf("expected reconciled comment %q to be deleted, got %+v", gone, r.Hits)
+		}
+	}
+	thread, err := eng.GetGitHubThread(555, false, 0, 10)
+	if err != nil || thread.TotalComments != 1 || thread.Comments[0].ID != "C_KEEP" {
+		t.Fatalf("expected only C_KEEP in reconciled thread, got %+v err=%v", thread, err)
+	}
+
+	// Regression 4 (Codex P2): Paginate PR reviews, reviewThreads, and thread comments + __typename=Bot
+	pagSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(body.Query, "issues("):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit":  map[string]any{"cost": 1, "remaining": 4999},
+					"repository": map[string]any{"issues": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}}},
+				},
+			})
+		case strings.Contains(body.Query, "pullRequests("):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4998},
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false},
+							"nodes": []any{map[string]any{
+								"id": "PR_900", "number": 900, "title": "Paginated PR", "body": "PR body", "state": "OPEN",
+								"url": "https://github.com/acme/demo-repo/pull/900", "createdAt": "2026-10-01T00:00:00Z", "updatedAt": "2026-10-02T00:00:00Z",
+								"author": map[string]any{"__typename": "User", "login": "Alice"},
+								"labels": map[string]any{"nodes": []any{}}, "files": map[string]any{"nodes": []any{}},
+								"comments": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+								"reviews": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "rev_c1"},
+									"nodes":    []any{map[string]any{"id": "R1", "body": "first_page_review", "state": "COMMENTED", "url": "r1", "submittedAt": "2026-10-01T01:00:00Z", "createdAt": "2026-10-01T01:00:00Z", "updatedAt": "2026-10-01T01:00:00Z", "author": map[string]any{"__typename": "User", "login": "bob"}}},
+								},
+								"reviewThreads": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "rt_c1"},
+									"nodes": []any{map[string]any{
+										"id": "RT1", "path": "a.go", "line": 10,
+										"comments": map[string]any{
+											"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "rtc_c1"},
+											"nodes":    []any{map[string]any{"id": "RTC1", "body": "thread1_page1", "url": "tc1", "createdAt": "2026-10-01T02:00:00Z", "updatedAt": "2026-10-01T02:00:00Z", "author": map[string]any{"__typename": "User", "login": "bob"}}},
+										},
+									}},
+								},
+							}},
+						},
+					},
+				},
+			})
+		case strings.Contains(body.Query, "reviews(first: 50"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4997},
+					"node": map[string]any{"reviews": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": false},
+						"nodes":    []any{map[string]any{"id": "R2", "body": "second_page_review_token", "state": "APPROVED", "url": "r2", "submittedAt": "2026-10-01T03:00:00Z", "createdAt": "2026-10-01T03:00:00Z", "updatedAt": "2026-10-01T03:00:00Z", "author": map[string]any{"__typename": "Bot", "login": "custom-ci"}}},
+					}},
+				},
+			})
+		case strings.Contains(body.Query, "reviewThreads(first: 50"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4996},
+					"node": map[string]any{"reviewThreads": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": false},
+						"nodes": []any{map[string]any{
+							"id": "RT2", "path": "b.go", "line": 20,
+							"comments": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes":    []any{map[string]any{"id": "RTC3", "body": "second_page_thread_token", "url": "tc3", "createdAt": "2026-10-01T05:00:00Z", "updatedAt": "2026-10-01T05:00:00Z", "author": map[string]any{"__typename": "User", "login": "carol"}}},
+							},
+						}},
+					}},
+				},
+			})
+		case strings.Contains(body.Query, "PullRequestReviewThread"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4995},
+					"node": map[string]any{"comments": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": false},
+						"nodes":    []any{map[string]any{"id": "RTC2", "body": "thread1_page2_token", "url": "tc2", "createdAt": "2026-10-01T04:00:00Z", "updatedAt": "2026-10-01T04:00:00Z", "author": map[string]any{"__typename": "User", "login": "carol"}}},
+					}},
+				},
+			})
+		}
+	}))
+	defer pagSrv.Close()
+
+	pagClient := &ingest.GitHubClient{Endpoint: pagSrv.URL, Token: "tok", HTTPClient: pagSrv.Client()}
+	if _, err := ingest.SyncGitHub(ctx, st, pagClient, false); err != nil {
+		t.Fatalf("paginated SyncGitHub: %v", err)
+	}
+	for _, wantTok := range []string{"second_page_review_token", "thread1_page2_token", "second_page_thread_token"} {
+		r, err := eng.SearchGitHub(ctx, search.GitHubOptions{Query: wantTok, Scope: "comments"})
+		if err != nil || len(r.Hits) != 1 {
+			t.Fatalf("expected paginated token %q indexed, got hits=%+v err=%v", wantTok, r.Hits, err)
+		}
+	}
+	botFiltered, err := eng.SearchGitHub(ctx, search.GitHubOptions{Query: "second_page_review_token", Scope: "comments", ExcludeBots: true})
+	if err != nil || len(botFiltered.Hits) != 0 {
+		t.Fatalf("expected __typename=Bot review filtered by exclude_bots, got %+v err=%v", botFiltered.Hits, err)
+	}
+
+	// Regression 5: SanitizeIndexText handles underscores & multibyte UTF-8; EncodeParentID injective; top_dir="." works
+	if store.EncodeParentID("foo#bar.md") == store.EncodeParentID("foo%23bar.md") {
+		t.Fatalf("EncodeParentID collision between # and %%23")
+	}
+	san := config.SanitizeIndexText(strings.Repeat("a_", 120) + "éxyz")
+	if strings.Contains(san, "xyz") {
+		t.Fatalf("SanitizeIndexText leaked trailing token after elision: %q", san)
+	}
+	rootRes, err := eng.SearchCode(ctx, search.CodeOptions{Query: "Quantum Lattice", TopDir: "."})
+	if err != nil || len(rootRes.Hits) != 1 || rootRes.Hits[0].Path != "README.md" {
+		t.Fatalf("expected top_dir=\".\" to match README.md, got %+v err=%v", rootRes.Hits, err)
+	}
+}
+
+func TestCodexRound2Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	// Regression 6 (P1): Prevent ingestion from following symlinks outside or inside repo.
+	t.Run("reject_symlinks", func(t *testing.T) {
+		outsideDir := t.TempDir()
+		secretFile := filepath.Join(outsideDir, "credentials.yaml")
+		if err := os.WriteFile(secretFile, []byte("api_key: external_symlink_secret_token_991\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		repoDir := initTestRepo(t)
+		if err := os.Symlink(secretFile, filepath.Join(repoDir, "config.yaml")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideDir, filepath.Join(repoDir, "linked_outside")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("ignored_secret.md\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "ignored_secret.md"), []byte("intra_repo_ignored_secret_token_772\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(repoDir, "ignored_secret.md"), filepath.Join(repoDir, "alias.md")); err != nil {
+			t.Fatal(err)
+		}
+
+		victimPath := filepath.Join(repoDir, "victim.md")
+		if err := os.WriteFile(victimPath, []byte("original_victim_content_551\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.DisableGitHub = true
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo: %v", err)
+		}
+		if _, err := ingest.SyncRepoPaths(ctx, st, []string{
+			"config.yaml",
+			"linked_outside/credentials.yaml",
+			"alias.md",
+		}, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepoPaths symlinks: %v", err)
+		}
+
+		eng := search.NewEngine(st)
+		for _, secretTok := range []string{"external_symlink_secret_token_991", "intra_repo_ignored_secret_token_772"} {
+			r, err := eng.SearchCode(ctx, search.CodeOptions{Query: secretTok})
+			if err != nil {
+				t.Fatalf("SearchCode %q: %v", secretTok, err)
+			}
+			if len(r.Hits) != 0 {
+				t.Fatalf("symlink target leaked into index for %q: %+v", secretTok, r.Hits)
+			}
+		}
+		rBefore, err := eng.SearchCode(ctx, search.CodeOptions{Query: "original_victim_content_551"})
+		if err != nil || len(rBefore.Hits) != 1 {
+			t.Fatalf("expected victim.md indexed before symlink replacement, got %+v err=%v", rBefore.Hits, err)
+		}
+		if err := os.Remove(victimPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(secretFile, victimPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ingest.SyncRepoPaths(ctx, st, []string{"victim.md"}, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepoPaths replaced victim: %v", err)
+		}
+		rOld, err := eng.SearchCode(ctx, search.CodeOptions{Query: "original_victim_content_551"})
+		if err != nil || len(rOld.Hits) != 0 {
+			t.Fatalf("expected stale victim.md chunks purged after replacement by symlink, got %+v err=%v", rOld.Hits, err)
+		}
+		rLeak, err := eng.SearchCode(ctx, search.CodeOptions{Query: "external_symlink_secret_token_991"})
+		if err != nil || len(rLeak.Hits) != 0 {
+			t.Fatalf("expected symlink replacement target not indexed, got %+v err=%v", rLeak.Hits, err)
+		}
+	})
+
+	// Regression 7 (P2): Editing .gitignore reconciles newly ignored and newly unignored files.
+	t.Run("gitignore_watcher_reconciliation", func(t *testing.T) {
+		repoDir := initTestRepo(t)
+		secretPath := filepath.Join(repoDir, "secrets.yaml")
+		if err := os.WriteFile(secretPath, []byte("token: watch_gitignore_secret_token_883\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.DisableGitHub = true
+		cfg.WatchDebounce = 100 * time.Millisecond
+		cfg.MaintainInterval = 0
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("initial SyncRepo: %v", err)
+		}
+		d, err := daemon.New(st, daemon.Options{Logf: func(string, ...any) {}})
+		if err != nil {
+			t.Fatalf("daemon.New: %v", err)
+		}
+		eng := d.Engine()
+		r0, err := eng.SearchCode(ctx, search.CodeOptions{Query: "watch_gitignore_secret_token_883"})
+		if err != nil || len(r0.Hits) != 1 {
+			t.Fatalf("expected secrets.yaml indexed initially, got %+v err=%v", r0.Hits, err)
+		}
+
+		dCtx, cancel := context.WithCancel(ctx)
+		waitBG := d.StartBackgroundSync(dCtx)
+		defer func() {
+			cancel()
+			waitBG()
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if stRep := d.Status(); stRep.Daemon != nil && stRep.Daemon.Watching {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+
+		if err := os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("secrets.yaml\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		waitForHits := func(want int, label string) {
+			t.Helper()
+			dl := time.Now().Add(8 * time.Second)
+			for time.Now().Before(dl) {
+				r, err := eng.SearchCode(ctx, search.CodeOptions{Query: "watch_gitignore_secret_token_883"})
+				if err == nil && len(r.Hits) == want {
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			r, err := eng.SearchCode(ctx, search.CodeOptions{Query: "watch_gitignore_secret_token_883"})
+			t.Fatalf("%s: expected %d hits, got %d (err=%v)", label, want, len(r.Hits), err)
+		}
+		waitForHits(0, "after ignoring secrets.yaml in .gitignore")
+
+		if err := os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("# unignored\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		waitForHits(1, "after unignoring secrets.yaml in .gitignore")
+	})
+
+	// Regression 8 (P2): Changing embedding model with same dimensions invalidates unchanged files.
+	t.Run("embedding_model_change_reembeds_unchanged_files", func(t *testing.T) {
+		repoDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoDir, "alpha.md"), []byte("# Alpha\n\nAlpha document body content.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "beta.md"), []byte("# Beta\n\nBeta document body content.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var mu sync.Mutex
+		modelCalls := make(map[string]int)
+		embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Model string   `json:"model"`
+				Input []string `json:"input"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			modelCalls[req.Model] += len(req.Input)
+			mu.Unlock()
+			type item struct {
+				Index     int       `json:"index"`
+				Embedding []float32 `json:"embedding"`
+			}
+			data := make([]item, len(req.Input))
+			for i, txt := range req.Input {
+				low := strings.ToLower(txt)
+				vec := []float32{0, 0, 1, 0, 0, 0, 0, 0}
+				switch req.Model {
+				case "model-a":
+					if strings.Contains(low, "alpha") || strings.Contains(low, "probe") {
+						vec = []float32{1, 0, 0, 0, 0, 0, 0, 0}
+					} else if strings.Contains(low, "beta") {
+						vec = []float32{0, 1, 0, 0, 0, 0, 0, 0}
+					}
+				case "model-b":
+					if strings.Contains(low, "alpha") {
+						vec = []float32{0, 1, 0, 0, 0, 0, 0, 0}
+					} else if strings.Contains(low, "beta") || strings.Contains(low, "probe") {
+						vec = []float32{1, 0, 0, 0, 0, 0, 0, 0}
+					}
+				case "model-c":
+					if strings.Contains(low, "alpha") || strings.Contains(low, "probe") {
+						vec = []float32{0, 0, 0, 1, 0, 0, 0, 0}
+					} else if strings.Contains(low, "beta") {
+						vec = []float32{0, 0, 0, 0, 1, 0, 0, 0}
+					}
+				}
+				data[i] = item{Index: i, Embedding: vec}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		}))
+		defer embedSrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "vec-db")
+		makeCfg := func(model string) config.Config {
+			cfg, err := config.DefaultConfig(repoDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.DataDir = dataDir
+			cfg.DisableGitHub = true
+			cfg.Embedding = config.EmbeddingConfig{
+				Provider:   "openai_compat",
+				Dimensions: 8,
+				BaseURL:    embedSrv.URL + "/v1",
+				Model:      model,
+			}
+			return cfg
+		}
+
+		// Step 1: Index with model-a (probe -> alpha.md).
+		stA, err := store.Open(makeCfg("model-a"), false)
+		if err != nil {
+			t.Fatalf("open model-a: %v", err)
+		}
+		if _, err := ingest.SyncRepo(ctx, stA, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo model-a: %v", err)
+		}
+		if _, err := stA.Maintain(ctx, true, false); err != nil {
+			t.Fatalf("Maintain model-a: %v", err)
+		}
+		rA, err := search.NewEngine(stA).SearchCode(ctx, search.CodeOptions{Query: "probe", Mode: "vector", TopK: 2})
+		if err != nil || len(rA.Hits) == 0 || rA.Hits[0].Path != "alpha.md" {
+			t.Fatalf("expected alpha.md #1 under model-a, got %+v err=%v", rA.Hits, err)
+		}
+		if err := stA.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 2: Reopen same store with model-b (same 8 dims).
+		stB, err := store.Open(makeCfg("model-b"), false)
+		if err != nil {
+			t.Fatalf("open model-b: %v", err)
+		}
+		engB := search.NewEngine(stB)
+		if _, err := engB.SearchCode(ctx, search.CodeOptions{Query: "probe", Mode: "vector"}); err == nil {
+			t.Fatalf("expected vector search to reject mismatched embedding model before re-sync")
+		}
+		if rLex, err := engB.SearchCode(ctx, search.CodeOptions{Query: "Alpha", Mode: "lexical"}); err != nil || len(rLex.Hits) != 1 {
+			t.Fatalf("expected lexical search to still work during model mismatch, got %+v err=%v", rLex.Hits, err)
+		}
+
+		statsB, err := ingest.SyncRepo(ctx, stB, ingest.RepoSyncOptions{})
+		if err != nil {
+			t.Fatalf("SyncRepo model-b: %v", err)
+		}
+		if statsB.FilesIndexed != 2 || statsB.FilesUnchanged != 0 {
+			t.Fatalf("expected all 2 unchanged files re-embedded on model change, got %+v", statsB)
+		}
+		statsB2, err := ingest.SyncRepo(ctx, stB, ingest.RepoSyncOptions{})
+		if err != nil {
+			t.Fatalf("second SyncRepo model-b: %v", err)
+		}
+		if statsB2.FilesUnchanged != 2 || statsB2.FilesIndexed != 0 {
+			t.Fatalf("expected unchanged shortcut once model-b fingerprint stored, got %+v", statsB2)
+		}
+		rB, err := engB.SearchCode(ctx, search.CodeOptions{Query: "probe", Mode: "vector", TopK: 2})
+		if err != nil || len(rB.Hits) == 0 || rB.Hits[0].Path != "beta.md" {
+			t.Fatalf("expected beta.md #1 after re-embedding with model-b, got %+v err=%v", rB.Hits, err)
+		}
+		if err := stB.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 3: Reopen with model-c and trigger single-path watcher sync -> triggers full re-embed.
+		stC, err := store.Open(makeCfg("model-c"), false)
+		if err != nil {
+			t.Fatalf("open model-c: %v", err)
+		}
+		defer stC.Close()
+		statsC, err := ingest.SyncRepoPaths(ctx, stC, []string{"alpha.md"}, ingest.RepoSyncOptions{})
+		if err != nil {
+			t.Fatalf("SyncRepoPaths model-c: %v", err)
+		}
+		if statsC.FilesIndexed != 2 {
+			t.Fatalf("expected SyncRepoPaths on model mismatch to re-embed all 2 files, got %+v", statsC)
+		}
+		rC, err := search.NewEngine(stC).SearchCode(ctx, search.CodeOptions{Query: "probe", Mode: "vector", TopK: 2})
+		if err != nil || len(rC.Hits) == 0 || rC.Hits[0].Path != "alpha.md" {
+			t.Fatalf("expected alpha.md #1 after model-c SyncRepoPaths re-embed, got %+v err=%v", rC.Hits, err)
+		}
+		mu.Lock()
+		callsA, callsB, callsC := modelCalls["model-a"], modelCalls["model-b"], modelCalls["model-c"]
+		mu.Unlock()
+		if callsA < 3 || callsB < 3 || callsC < 3 {
+			t.Fatalf("expected embedder calls for all 3 models, got a=%d b=%d c=%d", callsA, callsB, callsC)
+		}
+	})
+}
+
+func TestCodexRound3Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	// Regression 9 (P2): Preserve GitHub __typename=="Bot" for issue authors and first-page issue/PR comments.
+	t.Run("first_page_bot_metadata", func(t *testing.T) {
+		repoDir := t.TempDir()
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.GitHubRepo = "acme/bot-test"
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Query string `json:"query"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(body.Query, "issues(first: 50") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4999},
+						"repository": map[string]any{
+							"issues": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes": []any{map[string]any{
+									"id": "I_BOT1", "number": 101, "title": "first_page_issue_bot_author_token",
+									"body": "Automated triage issue body", "state": "OPEN", "url": "https://example/issues/101",
+									"createdAt": "2026-10-01T00:00:00Z", "updatedAt": "2026-10-01T01:00:00Z",
+									"author": map[string]any{"__typename": "Bot", "login": "custom-triage"},
+									"labels": map[string]any{"nodes": []any{}},
+									"comments": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false},
+										"nodes": []any{
+											map[string]any{
+												"id": "IC_BOT1", "body": "first_page_issue_comment_bot_token",
+												"url":       "https://example/issues/101#c1",
+												"createdAt": "2026-10-01T01:00:00Z", "updatedAt": "2026-10-01T01:00:00Z",
+												"author": map[string]any{"__typename": "Bot", "login": "custom-responder"},
+											},
+											map[string]any{
+												"id": "IC_HUM1", "body": "first_page_issue_comment_human_token",
+												"url":       "https://example/issues/101#c2",
+												"createdAt": "2026-10-01T02:00:00Z", "updatedAt": "2026-10-01T02:00:00Z",
+												"author": map[string]any{"__typename": "User", "login": "alice"},
+											},
+										},
+									},
+								}},
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4998},
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false},
+							"nodes": []any{map[string]any{
+								"id": "PR_BOT2", "number": 102, "title": "PR with first-page bot comment",
+								"body": "Human PR body", "state": "OPEN", "url": "https://example/pull/102",
+								"createdAt": "2026-10-01T00:00:00Z", "updatedAt": "2026-10-01T02:00:00Z",
+								"author": map[string]any{"__typename": "User", "login": "bob"},
+								"labels": map[string]any{"nodes": []any{}},
+								"files":  map[string]any{"nodes": []any{}},
+								"comments": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": false},
+									"nodes": []any{map[string]any{
+										"id": "PRC_BOT1", "body": "first_page_pr_comment_bot_token",
+										"url":       "https://example/pull/102#c1",
+										"createdAt": "2026-10-01T02:00:00Z", "updatedAt": "2026-10-01T02:00:00Z",
+										"author": map[string]any{"__typename": "Bot", "login": "custom-pr-helper"},
+									}},
+								},
+								"reviews":       map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+								"reviewThreads": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+							}},
+						},
+					},
+				},
+			})
+		}))
+		defer gqlSrv.Close()
+
+		client := &ingest.GitHubClient{Endpoint: gqlSrv.URL, Token: "tok", HTTPClient: gqlSrv.Client()}
+		if _, err := ingest.SyncGitHub(ctx, st, client, false); err != nil {
+			t.Fatalf("SyncGitHub: %v", err)
+		}
+		eng := search.NewEngine(st)
+
+		// Without exclude_bots, all 3 bot tokens are found.
+		for _, tc := range []struct{ scope, tok string }{
+			{"issues", "first_page_issue_bot_author_token"},
+			{"comments", "first_page_issue_comment_bot_token"},
+			{"comments", "first_page_pr_comment_bot_token"},
+		} {
+			rAll, err := eng.SearchGitHub(ctx, search.GitHubOptions{Query: tc.tok, Scope: tc.scope, ExcludeBots: false})
+			if err != nil || len(rAll.Hits) != 1 {
+				t.Fatalf("expected 1 hit with exclude_bots=false for %s/%s, got %+v err=%v", tc.scope, tc.tok, rAll.Hits, err)
+			}
+			rNoBot, err := eng.SearchGitHub(ctx, search.GitHubOptions{Query: tc.tok, Scope: tc.scope, ExcludeBots: true})
+			if err != nil || len(rNoBot.Hits) != 0 {
+				t.Fatalf("expected 0 hits with exclude_bots=true for %s/%s, got %+v err=%v", tc.scope, tc.tok, rNoBot.Hits, err)
+			}
+		}
+		// Thread view also hides first-page bot comment while retaining human comment.
+		th, err := eng.GetGitHubThread(101, true, 0, 10)
+		if err != nil || len(th.Comments) != 1 || th.Comments[0].Author != "alice" {
+			t.Fatalf("expected only human comment in thread #101 with exclude_bots=true, got %+v err=%v", th.Comments, err)
+		}
+	})
+
+	// Regression 10 (P2): Skip unchanged GitHub snapshots on watermark overlap before caching & re-embedding.
+	t.Run("skip_unchanged_github_snapshots", func(t *testing.T) {
+		var mu sync.Mutex
+		embedCalls := 0
+		embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			embedCalls += len(req.Input)
+			mu.Unlock()
+			type item struct {
+				Index     int       `json:"index"`
+				Embedding []float32 `json:"embedding"`
+			}
+			data := make([]item, len(req.Input))
+			for i := range req.Input {
+				data[i] = item{Index: i, Embedding: []float32{1, 0, 0, 0, 0, 0, 0, 0}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		}))
+		defer embedSrv.Close()
+
+		commentBody := "initial_unchanged_snapshot_body"
+		updatedAt := "2026-10-01T10:00:00Z"
+		gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Query string `json:"query"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			cb := commentBody
+			ua := updatedAt
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(body.Query, "issues(first: 50") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4999},
+						"repository": map[string]any{
+							"issues": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes": []any{map[string]any{
+									"id": "I_SNAP1", "number": 201, "title": "Snapshot Test Issue",
+									"body": "Issue body", "state": "OPEN", "url": "https://example/issues/201",
+									"createdAt": "2026-10-01T00:00:00Z", "updatedAt": ua,
+									"author": map[string]any{"__typename": "User", "login": "alice"},
+									"labels": map[string]any{"nodes": []any{}},
+									"comments": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false},
+										"nodes": []any{map[string]any{
+											"id": "IC_SNAP1", "body": cb, "url": "https://example/issues/201#c1",
+											"createdAt": "2026-10-01T01:00:00Z", "updatedAt": ua,
+											"author": map[string]any{"__typename": "User", "login": "bob"},
+										}},
+									},
+								}},
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4998},
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false},
+							"nodes":    []any{},
+						},
+					},
+				},
+			})
+		}))
+		defer gqlSrv.Close()
+
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.GitHubRepo = "acme/snap-test"
+		cfg.Embedding = config.EmbeddingConfig{
+			Provider:   "openai_compat",
+			Dimensions: 8,
+			BaseURL:    embedSrv.URL + "/v1",
+			Model:      "snap-model",
+		}
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		client := &ingest.GitHubClient{Endpoint: gqlSrv.URL, Token: "tok", HTTPClient: gqlSrv.Client()}
+		s1, err := ingest.SyncGitHub(ctx, st, client, false)
+		if err != nil || s1.IssuesFetched != 1 {
+			t.Fatalf("first SyncGitHub: stats=%+v err=%v", s1, err)
+		}
+		cachePath := filepath.Join(cfg.GitHubCacheDir(), "items.jsonl")
+		fi1, err := os.Stat(cachePath)
+		if err != nil || fi1.Size() == 0 {
+			t.Fatalf("expected non-empty cache after first sync: err=%v", err)
+		}
+		mu.Lock()
+		callsAfterFirst := embedCalls
+		mu.Unlock()
+		if callsAfterFirst == 0 {
+			t.Fatalf("expected embeddings generated on first sync")
+		}
+
+		// Second poll with identical snapshot at watermark overlap must NOT grow items.jsonl or call embedder!
+		s2, err := ingest.SyncGitHub(ctx, st, client, false)
+		if err != nil {
+			t.Fatalf("second SyncGitHub: %v", err)
+		}
+		if s2.IssuesFetched != 0 || s2.PRsFetched != 0 || s2.CommentsFetched != 0 {
+			t.Fatalf("expected 0 applied items on unchanged overlap poll, got %+v", s2)
+		}
+		fi2, err := os.Stat(cachePath)
+		if err != nil || fi2.Size() != fi1.Size() {
+			t.Fatalf("expected items.jsonl size unchanged (%d -> %d) on idle poll", fi1.Size(), fi2.Size())
+		}
+		mu.Lock()
+		callsAfterSecond := embedCalls
+		mu.Unlock()
+		if callsAfterSecond != callsAfterFirst {
+			t.Fatalf("expected 0 extra embedder calls on unchanged poll (%d -> %d)", callsAfterFirst, callsAfterSecond)
+		}
+
+		// Third poll with genuinely edited comment must append cache and re-index/re-embed.
+		mu.Lock()
+		commentBody = "edited_snapshot_token_442"
+		updatedAt = "2026-10-01T10:05:00Z"
+		mu.Unlock()
+		s3, err := ingest.SyncGitHub(ctx, st, client, false)
+		if err != nil || s3.IssuesFetched != 1 {
+			t.Fatalf("third SyncGitHub after edit: stats=%+v err=%v", s3, err)
+		}
+		fi3, err := os.Stat(cachePath)
+		if err != nil || fi3.Size() <= fi2.Size() {
+			t.Fatalf("expected items.jsonl to grow after real edit (%d -> %d)", fi2.Size(), fi3.Size())
+		}
+		r, err := search.NewEngine(st).SearchGitHub(ctx, search.GitHubOptions{Query: "edited_snapshot_token_442", Scope: "comments", Mode: "lexical"})
+		if err != nil || len(r.Hits) != 1 {
+			t.Fatalf("expected updated comment searchable, got %+v err=%v", r.Hits, err)
+		}
+	})
+
+	// Regression 11 (P2): Reconstruct multi-chunk GitHub issue bodies and comments without overlap duplication.
+	t.Run("reconstruct_chunked_github_discussion_without_overlap", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.DisableGitHub = true
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		var bodyBuilder strings.Builder
+		for i := 0; i < 80; i++ {
+			fmt.Fprintf(&bodyBuilder, "IssueParagraph_%03d: The reciprocal elastic field obeys deterministic conservation across sector %d.\n\n", i, i)
+		}
+		longBody := bodyBuilder.String()
+
+		var cmBuilder strings.Builder
+		for i := 0; i < 80; i++ {
+			fmt.Fprintf(&cmBuilder, "CommentParagraph_%03d: Detailed verification log entry number %d without duplicated boundaries.\n\n", i, i)
+		}
+		longComment := cmBuilder.String()
+
+		now := time.Now().UTC().Truncate(time.Second)
+		itemChunks, cmChunks, err := ingest.IndexGitHubItems(ctx, st, []ingest.GitHubItem{{
+			Kind:      "issue",
+			NodeID:    "I_LONG1",
+			Number:    301,
+			Title:     "Long multi-chunk discussion",
+			Body:      longBody,
+			State:     "open",
+			Author:    "alice",
+			URL:       "https://example/issues/301",
+			CreatedAt: now,
+			UpdatedAt: now,
+			Comments: []ingest.GitHubComment{{
+				ID:          "IC_LONG1",
+				CommentKind: "issue_comment",
+				Author:      "bob",
+				Body:        longComment,
+				URL:         "https://example/issues/301#c1",
+				CreatedAt:   now.Add(time.Minute),
+				UpdatedAt:   now.Add(time.Minute),
+			}},
+		}})
+		if err != nil {
+			t.Fatalf("IndexGitHubItems: %v", err)
+		}
+		if itemChunks < 2 || cmChunks < 2 {
+			t.Fatalf("expected multi-chunk split for both body and comment, got itemChunks=%d cmChunks=%d", itemChunks, cmChunks)
+		}
+
+		th, err := search.NewEngine(st).GetGitHubThread(301, false, 0, 10)
+		if err != nil {
+			t.Fatalf("GetGitHubThread: %v", err)
+		}
+		if th.Body != longBody {
+			t.Fatalf("reconstructed issue body mismatch (got len=%d want len=%d)", len(th.Body), len(longBody))
+		}
+		if len(th.Comments) != 1 || th.Comments[0].Body != longComment {
+			gotLen := 0
+			if len(th.Comments) == 1 {
+				gotLen = len(th.Comments[0].Body)
+			}
+			t.Fatalf("reconstructed comment body mismatch (got len=%d want len=%d)", gotLen, len(longComment))
+		}
+	})
+}
+
+func TestCodexRound4Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	// Regression 12 (P2): Do not publish snapshot fingerprint if comment indexing/embedding fails.
+	t.Run("snapshot_fingerprint_not_published_on_comment_embed_failure", func(t *testing.T) {
+		var mu sync.Mutex
+		failCommentEmbed := true
+		embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			shouldFail := failCommentEmbed
+			mu.Unlock()
+			for _, txt := range req.Input {
+				if shouldFail && strings.Contains(txt, "failing_comment_token_771") {
+					http.Error(w, "simulated transient comment embed failure", http.StatusInternalServerError)
+					return
+				}
+			}
+			type item struct {
+				Index     int       `json:"index"`
+				Embedding []float32 `json:"embedding"`
+			}
+			data := make([]item, len(req.Input))
+			for i := range req.Input {
+				data[i] = item{Index: i, Embedding: []float32{1, 0, 0, 0, 0, 0, 0, 0}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		}))
+		defer embedSrv.Close()
+
+		gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Query string `json:"query"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(body.Query, "issues(first: 50") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4999},
+						"repository": map[string]any{
+							"issues": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes": []any{map[string]any{
+									"id": "I_FAIL1", "number": 401, "title": "Transient Embed Failure Issue",
+									"body": "Issue body ok", "state": "OPEN", "url": "https://example/issues/401",
+									"createdAt": "2026-10-01T00:00:00Z", "updatedAt": "2026-10-01T01:00:00Z",
+									"author": map[string]any{"__typename": "User", "login": "alice"},
+									"labels": map[string]any{"nodes": []any{}},
+									"comments": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false},
+										"nodes": []any{map[string]any{
+											"id": "IC_FAIL1", "body": "failing_comment_token_771",
+											"url":       "https://example/issues/401#c1",
+											"createdAt": "2026-10-01T01:00:00Z", "updatedAt": "2026-10-01T01:00:00Z",
+											"author": map[string]any{"__typename": "User", "login": "bob"},
+										}},
+									},
+								}},
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4998},
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false},
+							"nodes":    []any{},
+						},
+					},
+				},
+			})
+		}))
+		defer gqlSrv.Close()
+
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.GitHubRepo = "acme/retry-test"
+		cfg.Embedding = config.EmbeddingConfig{
+			Provider:   "openai_compat",
+			Dimensions: 8,
+			BaseURL:    embedSrv.URL + "/v1",
+			Model:      "retry-model",
+		}
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		client := &ingest.GitHubClient{Endpoint: gqlSrv.URL, Token: "tok", HTTPClient: gqlSrv.Client()}
+		if _, err := ingest.SyncGitHub(ctx, st, client, false); err == nil {
+			t.Fatalf("expected SyncGitHub to fail when comment embedding fails")
+		}
+
+		// Retry after transient embedding failure clears: must NOT skip the discussion!
+		mu.Lock()
+		failCommentEmbed = false
+		mu.Unlock()
+		s2, err := ingest.SyncGitHub(ctx, st, client, false)
+		if err != nil {
+			t.Fatalf("retry SyncGitHub: %v", err)
+		}
+		if s2.IssuesFetched != 1 || s2.CommentsFetched != 1 {
+			t.Fatalf("expected retry to index issue and comment rather than skipping, got %+v", s2)
+		}
+		r, err := search.NewEngine(st).SearchGitHub(ctx, search.GitHubOptions{Query: "failing_comment_token_771", Scope: "comments", Mode: "lexical"})
+		if err != nil || len(r.Hits) != 1 {
+			t.Fatalf("expected recovered comment searchable after retry, got %+v err=%v", r.Hits, err)
+		}
+	})
+
+	// Regression 13 (P2): Paginate PR changed files and labels beyond the first GraphQL page.
+	t.Run("pr_files_and_labels_pagination", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.GitHubRepo = "acme/files-pag"
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Query string `json:"query"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.Contains(body.Query, "issues(first: 50"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4999},
+						"repository": map[string]any{
+							"issues": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+						},
+					},
+				})
+			case strings.Contains(body.Query, "pullRequests(first: 30"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4998},
+						"repository": map[string]any{
+							"pullRequests": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes": []any{map[string]any{
+									"id": "PR_PAG501", "number": 501, "title": "Large Multi-File PR",
+									"body": "Touches many files", "state": "MERGED", "url": "https://example/pull/501",
+									"createdAt": "2026-10-01T00:00:00Z", "updatedAt": "2026-10-01T02:00:00Z",
+									"author": map[string]any{"__typename": "User", "login": "alice"},
+									"labels": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "lbl_c1"},
+										"nodes":    []any{map[string]any{"name": "page1-label"}},
+									},
+									"files": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "files_c1"},
+										"nodes":    []any{map[string]any{"path": "pkg/first_page_file.go"}},
+									},
+									"comments":      map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+									"reviews":       map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+									"reviewThreads": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+								}},
+							},
+						},
+					},
+				})
+			case strings.Contains(body.Query, "files(first: 100"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4997},
+						"node": map[string]any{
+							"files": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes":    []any{map[string]any{"path": "pkg/second_page_changed_file.go"}},
+							},
+						},
+					},
+				})
+			case strings.Contains(body.Query, "labels(first: 100"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4996},
+						"node": map[string]any{
+							"labels": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes":    []any{map[string]any{"name": "second-page-label"}},
+							},
+						},
+					},
+				})
+			}
+		}))
+		defer gqlSrv.Close()
+
+		client := &ingest.GitHubClient{Endpoint: gqlSrv.URL, Token: "tok", HTTPClient: gqlSrv.Client()}
+		if _, err := ingest.SyncGitHub(ctx, st, client, false); err != nil {
+			t.Fatalf("SyncGitHub: %v", err)
+		}
+		eng := search.NewEngine(st)
+		rFile, err := eng.SearchGitHub(ctx, search.GitHubOptions{Query: "second_page_changed_file", Scope: "prs", Label: "second-page-label"})
+		if err != nil || len(rFile.Hits) != 1 || rFile.Hits[0].Number != 501 {
+			t.Fatalf("expected PR #501 found via paginated file & label, got %+v err=%v", rFile.Hits, err)
+		}
+		th, err := eng.GetGitHubThread(501, false, 0, 10)
+		if err != nil {
+			t.Fatalf("GetGitHubThread: %v", err)
+		}
+		if len(th.FilesChanged) != 2 || th.FilesChanged[1] != "pkg/second_page_changed_file.go" {
+			t.Fatalf("expected 2 paginated changed files, got %+v", th.FilesChanged)
+		}
+		if len(th.Labels) != 2 || th.Labels[1] != "second-page-label" {
+			t.Fatalf("expected 2 paginated labels, got %+v", th.Labels)
+		}
+	})
+}
+
+func TestCodexRound5Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	// Regression 14 (P2): Watcher resolves symlinked repo root consistently when relativizing events.
+	t.Run("symlinked_repo_root_live_watcher", func(t *testing.T) {
+		realRepo := initTestRepo(t)
+		linkParent := t.TempDir()
+		linkRepo := filepath.Join(linkParent, "repo-symlink")
+		if err := os.Symlink(realRepo, linkRepo); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := config.DefaultConfig(linkRepo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.DisableGitHub = true
+		cfg.WatchDebounce = 100 * time.Millisecond
+		cfg.MaintainInterval = 0
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("initial SyncRepo via symlinked root: %v", err)
+		}
+		d, err := daemon.New(st, daemon.Options{Logf: func(string, ...any) {}})
+		if err != nil {
+			t.Fatalf("daemon.New: %v", err)
+		}
+		dCtx, cancel := context.WithCancel(ctx)
+		waitBG := d.StartBackgroundSync(dCtx)
+		defer func() {
+			cancel()
+			waitBG()
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if stRep := d.Status(); stRep.Daemon != nil && stRep.Daemon.Watching {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+
+		// Create a new file inside the repo; watcher receives canonical realRepo path
+		// and must relativize it against canonical watchRoot (not unresolved linkRepo).
+		if err := os.WriteFile(filepath.Join(linkRepo, "live_symlink_root.md"), []byte("# Live\n\nsymlink_root_live_watch_token_609\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dl := time.Now().Add(8 * time.Second)
+		for time.Now().Before(dl) {
+			r, err := d.Engine().SearchCode(ctx, search.CodeOptions{Query: "symlink_root_live_watch_token_609"})
+			if err == nil && len(r.Hits) == 1 && r.Hits[0].Path == "live_symlink_root.md" {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		r, err := d.Engine().SearchCode(ctx, search.CodeOptions{Query: "symlink_root_live_watch_token_609"})
+		t.Fatalf("expected live_symlink_root.md indexed via symlinked repo root watcher, got %+v err=%v", r.Hits, err)
+	})
+
+	// Regression 15 (P2): Cache persistence failure prevents snapshot markers from skipping cache repair on retry.
+	t.Run("github_cache_failure_repairs_on_retry", func(t *testing.T) {
+		gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Query string `json:"query"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(body.Query, "issues(first: 50") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4999},
+						"repository": map[string]any{
+							"issues": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes": []any{map[string]any{
+									"id": "I_CACHE1", "number": 601, "title": "Cache Retry Issue",
+									"body": "cache_retry_recovery_token_612", "state": "OPEN", "url": "https://example/issues/601",
+									"createdAt": "2026-10-01T00:00:00Z", "updatedAt": "2026-10-01T01:00:00Z",
+									"author":   map[string]any{"__typename": "User", "login": "alice"},
+									"labels":   map[string]any{"nodes": []any{}},
+									"comments": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+								}},
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4998},
+					"repository": map[string]any{
+						"pullRequests": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+					},
+				},
+			})
+		}))
+		defer gqlSrv.Close()
+
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.GitHubRepo = "acme/cache-retry"
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		// Block items.jsonl by creating a directory at that exact path so AppendGitHubCache fails.
+		blockingPath := filepath.Join(cfg.GitHubCacheDir(), "items.jsonl")
+		if err := os.MkdirAll(blockingPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		client := &ingest.GitHubClient{Endpoint: gqlSrv.URL, Token: "tok", HTTPClient: gqlSrv.Client()}
+		if _, err := ingest.SyncGitHub(ctx, st, client, false); err == nil {
+			t.Fatalf("expected SyncGitHub to fail when items.jsonl cannot be written")
+		}
+
+		// Remove the blocking directory and retry: both cache persistence and indexing must succeed!
+		if err := os.Remove(blockingPath); err != nil {
+			t.Fatal(err)
+		}
+		s2, err := ingest.SyncGitHub(ctx, st, client, false)
+		if err != nil {
+			t.Fatalf("retry SyncGitHub: %v", err)
+		}
+		if s2.IssuesFetched != 1 {
+			t.Fatalf("expected retry to persist cache and index issue #601, got %+v", s2)
+		}
+		cached, err := ingest.LoadGitHubCache(cfg.GitHubCacheDir())
+		if err != nil || len(cached) != 1 || cached[0].Number != 601 {
+			t.Fatalf("expected issue #601 persisted in items.jsonl after retry, got %+v err=%v", cached, err)
+		}
+		r, err := search.NewEngine(st).SearchGitHub(ctx, search.GitHubOptions{Query: "cache_retry_recovery_token_612", Scope: "issues"})
+		if err != nil || len(r.Hits) != 1 {
+			t.Fatalf("expected issue #601 searchable after retry, got %+v err=%v", r.Hits, err)
+		}
+	})
+}
+
+func TestCodexRound6Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	makeGQLServer := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Query string `json:"query"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(body.Query, "issues(first: 50") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4999},
+						"repository": map[string]any{
+							"issues": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes": []any{map[string]any{
+									"id": "I_CFG1", "number": 701, "title": "custom_bot_login_issue_token_701",
+									"body": "Opened by custom automation user", "state": "OPEN", "url": "https://example/issues/701",
+									"createdAt": "2026-10-01T00:00:00Z", "updatedAt": "2026-10-01T01:00:00Z",
+									"author": map[string]any{"__typename": "User", "login": "custom-automaton"},
+									"labels": map[string]any{"nodes": []any{}},
+									"comments": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false},
+										"nodes": []any{
+											map[string]any{
+												"id": "IC_CFG1", "body": "custom_bot_login_comment_token_701",
+												"url":       "https://example/issues/701#c1",
+												"createdAt": "2026-10-01T01:00:00Z", "updatedAt": "2026-10-01T01:00:00Z",
+												"author": map[string]any{"__typename": "User", "login": "custom-automaton"},
+											},
+											map[string]any{
+												"id": "IC_CFG2", "body": "human_comment_token_701",
+												"url":       "https://example/issues/701#c2",
+												"createdAt": "2026-10-01T02:00:00Z", "updatedAt": "2026-10-01T02:00:00Z",
+												"author": map[string]any{"__typename": "User", "login": "alice"},
+											},
+										},
+									},
+								}},
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4998},
+					"repository": map[string]any{
+						"pullRequests": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+					},
+				},
+			})
+		}))
+	}
+
+	// Regression 16 (P2): Reject mismatched --github-repo against an existing store.
+	t.Run("reject_mismatched_github_repo", func(t *testing.T) {
+		gqlSrv := makeGQLServer()
+		defer gqlSrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "db")
+		repoDir := t.TempDir()
+		cfg1, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg1.DataDir = dataDir
+		cfg1.GitHubRepo = "acme/repo-one"
+
+		st1, err := store.Open(cfg1, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &ingest.GitHubClient{Endpoint: gqlSrv.URL, Token: "tok", HTTPClient: gqlSrv.Client()}
+		if _, err := ingest.SyncGitHub(ctx, st1, client, false); err != nil {
+			t.Fatalf("initial SyncGitHub repo-one: %v", err)
+		}
+		if err := st1.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg2 := cfg1
+		cfg2.GitHubRepo = "acme/repo-two"
+		st2, err := store.Open(cfg2, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st2.Close()
+		if _, err := ingest.SyncGitHub(ctx, st2, client, false); err == nil || !strings.Contains(err.Error(), "mismatch") {
+			t.Fatalf("expected repo mismatch error on live SyncGitHub, got err=%v", err)
+		}
+		if _, err := ingest.SyncGitHub(ctx, st2, client, true); err == nil || !strings.Contains(err.Error(), "mismatch") {
+			t.Fatalf("expected repo mismatch error on cache-only SyncGitHub, got err=%v", err)
+		}
+	})
+
+	// Regression 17 (P2): Reclassify persisted is_bot metadata when BotLogins changes.
+	t.Run("bot_logins_change_reclassifies_existing_discussions", func(t *testing.T) {
+		gqlSrv := makeGQLServer()
+		defer gqlSrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "db")
+		repoDir := t.TempDir()
+		cfg1, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg1.DataDir = dataDir
+		cfg1.GitHubRepo = "acme/bot-reclass"
+
+		st1, err := store.Open(cfg1, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &ingest.GitHubClient{Endpoint: gqlSrv.URL, Token: "tok", HTTPClient: gqlSrv.Client()}
+		if _, err := ingest.SyncGitHub(ctx, st1, client, false); err != nil {
+			t.Fatalf("initial SyncGitHub: %v", err)
+		}
+		eng1 := search.NewEngine(st1)
+		r1, err := eng1.SearchGitHub(ctx, search.GitHubOptions{Query: "custom_bot_login_comment_token_701", Scope: "comments", ExcludeBots: true})
+		if err != nil || len(r1.Hits) != 1 {
+			t.Fatalf("expected custom-automaton comment visible before adding to BotLogins, got %+v err=%v", r1.Hits, err)
+		}
+		cachePath := filepath.Join(cfg1.GitHubCacheDir(), "items.jsonl")
+		fi1, err := os.Stat(cachePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st1.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg2 := cfg1
+		cfg2.BotLogins = []string{"custom-automaton"}
+		st2, err := store.Open(cfg2, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st2.Close()
+		if _, err := ingest.SyncGitHub(ctx, st2, client, false); err != nil {
+			t.Fatalf("SyncGitHub after BotLogins change: %v", err)
+		}
+		fi2, err := os.Stat(cachePath)
+		if err != nil || fi2.Size() != fi1.Size() {
+			t.Fatalf("expected unchanged snapshot not duplicated in items.jsonl (%d -> %d)", fi1.Size(), fi2.Size())
+		}
+		eng2 := search.NewEngine(st2)
+		rIssue, err := eng2.SearchGitHub(ctx, search.GitHubOptions{Query: "custom_bot_login_issue_token_701", Scope: "issues", ExcludeBots: true})
+		if err != nil || len(rIssue.Hits) != 0 {
+			t.Fatalf("expected issue excluded after adding author to BotLogins, got %+v err=%v", rIssue.Hits, err)
+		}
+		rComment, err := eng2.SearchGitHub(ctx, search.GitHubOptions{Query: "custom_bot_login_comment_token_701", Scope: "comments", ExcludeBots: true})
+		if err != nil || len(rComment.Hits) != 0 {
+			t.Fatalf("expected comment excluded after adding author to BotLogins, got %+v err=%v", rComment.Hits, err)
+		}
+		th, err := eng2.GetGitHubThread(701, true, 0, 10)
+		if err != nil || len(th.Comments) != 1 || th.Comments[0].Author != "alice" {
+			t.Fatalf("expected thread #701 with exclude_bots=true to show only alice, got %+v err=%v", th.Comments, err)
+		}
+
+		sIdle, err := ingest.SyncGitHub(ctx, st2, client, false)
+		if err != nil || sIdle.IssuesFetched != 0 || sIdle.CommentsFetched != 0 {
+			t.Fatalf("expected idle poll after reclassification to skip unchanged discussion, got %+v err=%v", sIdle, err)
+		}
+	})
+}
+
+func TestCodexRound7Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	// Regression 18 (P2): Semantic (hybrid/vector) lang postfilter honors --include-ext language metadata.
+	t.Run("hybrid_postfilter_preserves_include_ext_lang", func(t *testing.T) {
+		repoDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoDir, "settings.json"), []byte(`{"feature":"custom_json_semantic_token_808"}`+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "notes.md"), []byte("# Notes\n\ncustom_json_semantic_token_808 mentioned in markdown.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.DisableGitHub = true
+		cfg.IncludeExtensions = []string{"json"}
+		cfg.Embedding = config.EmbeddingConfig{
+			Provider:   "hashing",
+			Dimensions: 64,
+		}
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo: %v", err)
+		}
+		if _, err := st.Maintain(ctx, true, false); err != nil {
+			t.Fatalf("Maintain: %v", err)
+		}
+
+		eng := search.NewEngine(st)
+		for _, mode := range []string{"lexical", "hybrid", "vector"} {
+			r, err := eng.SearchCode(ctx, search.CodeOptions{
+				Query: "custom_json_semantic_token_808",
+				Mode:  mode,
+				Lang:  "json",
+			})
+			if err != nil {
+				t.Fatalf("SearchCode mode=%s lang=json: %v", mode, err)
+			}
+			if len(r.Hits) != 1 || r.Hits[0].Path != "settings.json" || r.Hits[0].Lang != "json" {
+				t.Fatalf("mode=%s lang=json expected settings.json hit, got %+v", mode, r.Hits)
+			}
+		}
+	})
+}
+
+func TestCodexRound8Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	// Regression 19 (P2): Watcher requeues and retries failed repo syncs without requiring another file edit.
+	t.Run("watcher_requeues_failed_sync_with_retry", func(t *testing.T) {
+		var mu sync.Mutex
+		failRemaining := 1
+		embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			for _, txt := range req.Input {
+				if strings.Contains(txt, "transient_watch_retry_token_909") {
+					mu.Lock()
+					shouldFail := failRemaining > 0
+					if shouldFail {
+						failRemaining--
+					}
+					mu.Unlock()
+					if shouldFail {
+						http.Error(w, "simulated transient embed outage", http.StatusServiceUnavailable)
+						return
+					}
+				}
+			}
+			type item struct {
+				Index     int       `json:"index"`
+				Embedding []float32 `json:"embedding"`
+			}
+			data := make([]item, len(req.Input))
+			for i := range req.Input {
+				data[i] = item{Index: i, Embedding: []float32{1, 0, 0, 0, 0, 0, 0, 0}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		}))
+		defer embedSrv.Close()
+
+		repoDir := initTestRepo(t)
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.DisableGitHub = true
+		cfg.WatchDebounce = 100 * time.Millisecond
+		cfg.MaintainInterval = 0
+		cfg.Embedding = config.EmbeddingConfig{
+			Provider:   "openai_compat",
+			Dimensions: 8,
+			BaseURL:    embedSrv.URL + "/v1",
+			Model:      "retry-watch-model",
+		}
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("initial SyncRepo: %v", err)
+		}
+		d, err := daemon.New(st, daemon.Options{Logf: func(string, ...any) {}})
+		if err != nil {
+			t.Fatalf("daemon.New: %v", err)
+		}
+		dCtx, cancel := context.WithCancel(ctx)
+		waitBG := d.StartBackgroundSync(dCtx)
+		defer func() {
+			cancel()
+			waitBG()
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if stRep := d.Status(); stRep.Daemon != nil && stRep.Daemon.Watching {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+
+		// Write file once; first flush fails in embedSrv, watcher must requeue and succeed on retry.
+		if err := os.WriteFile(filepath.Join(repoDir, "retry_live.md"), []byte("# Retry\n\ntransient_watch_retry_token_909\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dl := time.Now().Add(8 * time.Second)
+		for time.Now().Before(dl) {
+			r, err := d.Engine().SearchCode(ctx, search.CodeOptions{Query: "transient_watch_retry_token_909", Mode: "lexical"})
+			if err == nil && len(r.Hits) == 1 && r.Hits[0].Path == "retry_live.md" {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		r, err := d.Engine().SearchCode(ctx, search.CodeOptions{Query: "transient_watch_retry_token_909", Mode: "lexical"})
+		t.Fatalf("expected retry_live.md indexed automatically after transient watcher sync failure, got %+v err=%v", r.Hits, err)
+	})
+}
+
+func TestCodexRound9Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	// Regression 20 (P2): StartInitialSync retries failed startup repo sync with backoff.
+	t.Run("startup_initial_sync_retries_after_transient_failure", func(t *testing.T) {
+		var mu sync.Mutex
+		failRemaining := 1
+		embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			shouldFail := failRemaining > 0
+			if shouldFail {
+				failRemaining--
+			}
+			mu.Unlock()
+			if shouldFail {
+				http.Error(w, "simulated startup embed outage", http.StatusServiceUnavailable)
+				return
+			}
+			type item struct {
+				Index     int       `json:"index"`
+				Embedding []float32 `json:"embedding"`
+			}
+			data := make([]item, len(req.Input))
+			for i := range req.Input {
+				data[i] = item{Index: i, Embedding: []float32{1, 0, 0, 0, 0, 0, 0, 0}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		}))
+		defer embedSrv.Close()
+
+		repoDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoDir, "startup.md"), []byte("# Startup\n\nstartup_retry_recovery_token_955\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.DisableGitHub = true
+		cfg.WatchDebounce = 100 * time.Millisecond
+		cfg.MaintainInterval = 0
+		cfg.Embedding = config.EmbeddingConfig{
+			Provider:   "openai_compat",
+			Dimensions: 8,
+			BaseURL:    embedSrv.URL + "/v1",
+			Model:      "startup-retry-model",
+		}
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		d, err := daemon.New(st, daemon.Options{Logf: func(string, ...any) {}})
+		if err != nil {
+			t.Fatalf("daemon.New: %v", err)
+		}
+		dCtx, cancel := context.WithCancel(ctx)
+		waitInit := d.StartInitialSync(dCtx)
+		defer func() {
+			cancel()
+			waitInit()
+		}()
+
+		dl := time.Now().Add(8 * time.Second)
+		for time.Now().Before(dl) {
+			r, err := d.Engine().SearchCode(ctx, search.CodeOptions{Query: "startup_retry_recovery_token_955", Mode: "lexical"})
+			if err == nil && len(r.Hits) == 1 && r.Hits[0].Path == "startup.md" {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		r, err := d.Engine().SearchCode(ctx, search.CodeOptions{Query: "startup_retry_recovery_token_955", Mode: "lexical"})
+		t.Fatalf("expected startup.md indexed after StartInitialSync automatic retry, got %+v err=%v", r.Hits, err)
+	})
+}

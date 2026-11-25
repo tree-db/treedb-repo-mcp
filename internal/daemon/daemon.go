@@ -1,0 +1,932 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+	"github.com/snissn/gomap/TreeDB/collections"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/search"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+// StatusReport summarizes the live state of a repository store and optional daemon.
+type StatusReport struct {
+	RepoDir         string                      `json:"repo_dir"`
+	GitHubRepo      string                      `json:"github_repo,omitempty"`
+	DataDir         string                      `json:"data_dir"`
+	SocketPath      string                      `json:"socket_path,omitempty"`
+	HTTPAddr        string                      `json:"http_addr,omitempty"`
+	ReadOnly        bool                        `json:"read_only"`
+	CurrentHeadSHA  string                      `json:"current_head_sha,omitempty"`
+	RepoSyncState   *store.SyncStateRecord      `json:"repo_sync_state,omitempty"`
+	GitHubSyncState *store.SyncStateRecord      `json:"github_sync_state,omitempty"`
+	Embedding       EmbeddingStatus             `json:"embedding"`
+	DiskUsageBytes  int64                       `json:"disk_usage_bytes"`
+	Collections     []store.IndexStorageSummary `json:"collections"`
+	Daemon          *DaemonRuntimeStatus        `json:"daemon,omitempty"`
+}
+
+// EmbeddingStatus reports the active embedding configuration.
+type EmbeddingStatus struct {
+	Enabled    bool   `json:"enabled"`
+	Provider   string `json:"provider,omitempty"`
+	Model      string `json:"model,omitempty"`
+	Dimensions int    `json:"dimensions,omitempty"`
+}
+
+// DaemonRuntimeStatus describes live watcher, poller, and maintenance telemetry.
+type DaemonRuntimeStatus struct {
+	UptimeSeconds      int64  `json:"uptime_seconds"`
+	Watching           bool   `json:"watching"`
+	WatchDegraded      bool   `json:"watch_degraded,omitempty"`
+	WatchedDirs        int    `json:"watched_dirs,omitempty"`
+	GitHubPolling      bool   `json:"github_polling"`
+	RepoChangesApplied int64  `json:"repo_changes_applied"`
+	LastRepoSync       string `json:"last_repo_sync,omitempty"`
+	LastGitHubSync     string `json:"last_github_sync,omitempty"`
+	LastMaintain       string `json:"last_maintain,omitempty"`
+	LastRepoError      string `json:"last_repo_error,omitempty"`
+	LastGitHubError    string `json:"last_github_error,omitempty"`
+	InitialSyncing     bool   `json:"initial_syncing,omitempty"`
+}
+
+// SyncResult is returned by TriggerSync / MCP sync_now.
+type SyncResult struct {
+	Repo     *ingest.RepoSyncStats                         `json:"repo,omitempty"`
+	GitHub   *ingest.GitHubSyncStats                       `json:"github,omitempty"`
+	Maintain *collections.TextIndexMaintenanceManagerStats `json:"maintain,omitempty"`
+	Errors   []string                                      `json:"errors,omitempty"`
+}
+
+// BuildStatusReport builds a StatusReport from any Store (RW daemon or RO direct).
+func BuildStatusReport(st *store.Store, rt *DaemonRuntimeStatus) StatusReport {
+	cfg := st.Config()
+	rep := StatusReport{
+		RepoDir:        cfg.RepoDir,
+		GitHubRepo:     cfg.GitHubRepo,
+		DataDir:        cfg.DataDir,
+		SocketPath:     cfg.SocketPath,
+		HTTPAddr:       cfg.HTTPAddr,
+		ReadOnly:       st.ReadOnly(),
+		CurrentHeadSHA: ingest.GitHeadSHA(cfg.RepoDir),
+		Embedding: EmbeddingStatus{
+			Enabled:    st.HasEmbedder(),
+			Provider:   cfg.Embedding.Provider,
+			Model:      cfg.Embedding.Model,
+			Dimensions: cfg.Embedding.Dimensions,
+		},
+		DiskUsageBytes: st.DiskUsageBytes(),
+		Daemon:         rt,
+	}
+	if rec, ok, err := st.GetSyncState("repo"); err == nil && ok {
+		rep.RepoSyncState = &rec
+	}
+	if rec, ok, err := st.GetSyncState("github"); err == nil && ok {
+		rep.GitHubSyncState = &rec
+	}
+	if cols, err := st.StorageSummaries(); err == nil {
+		rep.Collections = cols
+	}
+	return rep
+}
+
+// Daemon owns the single read-write TreeDB Store for one repository, runs
+// realtime filesystem watching + periodic GitHub polling + TreeDB maintenance,
+// and exposes MCP and health HTTP endpoints over a Unix socket and optional TCP addr.
+type Daemon struct {
+	cfg      config.Config
+	store    *store.Store
+	engine   *search.Engine
+	ghClient *ingest.GitHubClient
+	logf     func(format string, args ...any)
+
+	syncMu sync.Mutex
+
+	stateMu            sync.Mutex
+	startedAt          time.Time
+	watching           bool
+	watchDegraded      bool
+	watchedDirs        int
+	githubPolling      bool
+	repoChangesApplied int64
+	dirtyWrites        bool
+	writeGen           uint64
+	initialSyncing     bool
+	lastRepoSync       time.Time
+	lastGitHubSync     time.Time
+	lastMaintain       time.Time
+	lastRepoError      string
+	lastGitHubError    string
+}
+
+// Options configures a Daemon instance.
+type Options struct {
+	GitHubClient *ingest.GitHubClient
+	Logf         func(format string, args ...any)
+}
+
+// New creates a Daemon bound to an already-opened RW Store.
+func New(st *store.Store, opts Options) (*Daemon, error) {
+	if st == nil {
+		return nil, errors.New("daemon: store is nil")
+	}
+	if st.ReadOnly() {
+		return nil, errors.New("daemon: store must be opened read-write")
+	}
+	logf := opts.Logf
+	if logf == nil {
+		logf = log.Printf
+	}
+	cfg := st.Config()
+	ghClient := opts.GitHubClient
+	if ghClient == nil && !cfg.DisableGitHub && cfg.GitHubRepo != "" {
+		c, err := ingest.NewGitHubClient("")
+		if err != nil {
+			logf("[daemon] github client disabled (no token/gh auth): %v", err)
+		} else {
+			c.Logf = logf
+			ghClient = c
+		}
+	}
+	return &Daemon{
+		cfg:       cfg,
+		store:     st,
+		engine:    search.NewEngine(st),
+		ghClient:  ghClient,
+		logf:      logf,
+		startedAt: time.Now().UTC(),
+	}, nil
+}
+
+func (d *Daemon) Store() *store.Store    { return d.store }
+func (d *Daemon) Engine() *search.Engine { return d.engine }
+
+// Status returns a snapshot of the daemon and underlying TreeDB store status.
+func (d *Daemon) Status() StatusReport {
+	d.stateMu.Lock()
+	rt := &DaemonRuntimeStatus{
+		UptimeSeconds:      int64(time.Since(d.startedAt).Seconds()),
+		Watching:           d.watching,
+		WatchDegraded:      d.watchDegraded,
+		WatchedDirs:        d.watchedDirs,
+		GitHubPolling:      d.githubPolling,
+		RepoChangesApplied: d.repoChangesApplied,
+		LastRepoError:      d.lastRepoError,
+		LastGitHubError:    d.lastGitHubError,
+		InitialSyncing:     d.initialSyncing,
+	}
+	if !d.lastRepoSync.IsZero() {
+		rt.LastRepoSync = d.lastRepoSync.UTC().Format(time.RFC3339)
+	}
+	if !d.lastGitHubSync.IsZero() {
+		rt.LastGitHubSync = d.lastGitHubSync.UTC().Format(time.RFC3339)
+	}
+	if !d.lastMaintain.IsZero() {
+		rt.LastMaintain = d.lastMaintain.UTC().Format(time.RFC3339)
+	}
+	d.stateMu.Unlock()
+	return BuildStatusReport(d.store, rt)
+}
+
+// TriggerSync runs on-demand repo sync, GitHub sync, and/or TreeDB maintenance.
+func (d *Daemon) TriggerSync(ctx context.Context, doRepo, doGitHub, doMaintain bool) (SyncResult, error) {
+	d.syncMu.Lock()
+	defer d.syncMu.Unlock()
+
+	var res SyncResult
+	if doRepo {
+		stats, err := ingest.SyncRepo(ctx, d.store, ingest.RepoSyncOptions{Logf: d.logf})
+		if err != nil {
+			d.setRepoSyncResult(err, false)
+			res.Errors = append(res.Errors, fmt.Sprintf("repo sync: %v", err))
+		} else {
+			changed := stats.FilesIndexed > 0 || stats.FilesDeleted > 0
+			d.setRepoSyncResult(nil, changed)
+			res.Repo = &stats
+		}
+	}
+	if doGitHub && !d.cfg.DisableGitHub && d.cfg.GitHubRepo != "" {
+		if d.ghClient == nil {
+			c, err := ingest.NewGitHubClient("")
+			if err != nil {
+				d.setGitHubSyncResult(err, false)
+				res.Errors = append(res.Errors, fmt.Sprintf("github client: %v", err))
+			} else {
+				c.Logf = d.logf
+				d.ghClient = c
+			}
+		}
+		if d.ghClient != nil {
+			stats, err := ingest.SyncGitHub(ctx, d.store, d.ghClient, false)
+			if err != nil {
+				d.setGitHubSyncResult(err, false)
+				res.Errors = append(res.Errors, fmt.Sprintf("github sync: %v", err))
+			} else {
+				changed := stats.IssuesFetched > 0 || stats.PRsFetched > 0 || stats.CommentsFetched > 0
+				d.setGitHubSyncResult(nil, changed)
+				res.GitHub = &stats
+			}
+		}
+	}
+	if doMaintain {
+		mStats, err := d.store.Maintain(ctx, true, true)
+		if err != nil {
+			res.Errors = append(res.Errors, fmt.Sprintf("maintain: %v", err))
+		} else {
+			d.stateMu.Lock()
+			d.lastMaintain = time.Now().UTC()
+			d.dirtyWrites = false
+			d.stateMu.Unlock()
+			res.Maintain = &mStats
+		}
+	}
+	if len(res.Errors) > 0 {
+		return res, errors.New(strings.Join(res.Errors, "; "))
+	}
+	return res, nil
+}
+
+func (d *Daemon) setRepoSyncResult(err error, changed bool) {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	d.lastRepoSync = time.Now().UTC()
+	if err != nil {
+		d.lastRepoError = err.Error()
+		return
+	}
+	d.lastRepoError = ""
+	if changed {
+		d.repoChangesApplied++
+		d.dirtyWrites = true
+		d.writeGen++
+	}
+}
+
+func (d *Daemon) setGitHubSyncResult(err error, changed bool) {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	d.lastGitHubSync = time.Now().UTC()
+	if err != nil {
+		d.lastGitHubError = err.Error()
+		return
+	}
+	d.lastGitHubError = ""
+	if changed {
+		d.dirtyWrites = true
+		d.writeGen++
+	}
+}
+
+// StartBackgroundSync launches the filesystem watcher, GitHub poller, and
+// periodic TreeDB maintenance goroutines. Returns a wait function that blocks
+// until all background loops exit after ctx is canceled.
+func (d *Daemon) StartBackgroundSync(ctx context.Context) func() {
+	var wg sync.WaitGroup
+
+	if !d.cfg.DisableWatch {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.runRepoWatcher(ctx)
+		}()
+	}
+
+	d.syncMu.Lock()
+	hasGHClient := d.ghClient != nil
+	d.syncMu.Unlock()
+	if !d.cfg.DisableGitHub && d.cfg.GitHubRepo != "" && hasGHClient && d.cfg.GitHubPollInterval > 0 {
+		d.stateMu.Lock()
+		d.githubPolling = true
+		d.stateMu.Unlock()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.runGitHubPoller(ctx)
+		}()
+	}
+
+	if d.cfg.MaintainInterval > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.runMaintainLoop(ctx)
+		}()
+	}
+
+	return wg.Wait
+}
+
+func (d *Daemon) runGitHubPoller(ctx context.Context) {
+	ticker := time.NewTicker(d.cfg.GitHubPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.syncMu.Lock()
+			stats, err := ingest.SyncGitHub(ctx, d.store, d.ghClient, false)
+			d.syncMu.Unlock()
+			if err != nil {
+				if ctx.Err() == nil {
+					d.logf("[daemon] github poll error: %v", err)
+				}
+				d.setGitHubSyncResult(err, false)
+				continue
+			}
+			changed := stats.IssuesFetched > 0 || stats.PRsFetched > 0 || stats.CommentsFetched > 0
+			d.setGitHubSyncResult(nil, changed)
+			if changed {
+				d.logf("[daemon] github poll updated: issues=%d prs=%d comments=%d", stats.IssuesFetched, stats.PRsFetched, stats.CommentsFetched)
+			}
+		}
+	}
+}
+
+func (d *Daemon) runMaintainLoop(ctx context.Context) {
+	ticker := time.NewTicker(d.cfg.MaintainInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.stateMu.Lock()
+			dirty := d.dirtyWrites
+			gen := d.writeGen
+			d.stateMu.Unlock()
+			if !dirty {
+				continue
+			}
+			d.syncMu.Lock()
+			mStats, err := d.store.Maintain(ctx, false, true)
+			d.syncMu.Unlock()
+			if err != nil {
+				if ctx.Err() == nil {
+					d.logf("[daemon] maintain error: %v", err)
+				}
+				continue
+			}
+			d.stateMu.Lock()
+			d.lastMaintain = time.Now().UTC()
+			if d.writeGen == gen {
+				d.dirtyWrites = false
+			}
+			d.stateMu.Unlock()
+			if mStats.IndexesRewritten > 0 || mStats.StorageCompacted {
+				d.logf("[daemon] maintenance completed: collections=%d rewritten=%d compacted=%v", mStats.CollectionsScanned, mStats.IndexesRewritten, mStats.StorageCompacted)
+			}
+		}
+	}
+}
+
+func (d *Daemon) runRepoWatcher(ctx context.Context) {
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		d.logf("[daemon] fsnotify unavailable (%v); falling back to periodic repo polling", err)
+		d.stateMu.Lock()
+		d.watchDegraded = true
+		d.stateMu.Unlock()
+		d.runRepoFallbackPoll(ctx)
+		return
+	}
+	defer watcher.Close()
+
+	watchRoot := d.cfg.RepoDir
+	if realRoot, err := filepath.EvalSymlinks(d.cfg.RepoDir); err == nil && realRoot != "" {
+		watchRoot = realRoot
+	}
+	watched, degraded := addRecursiveWatches(watcher, watchRoot, d.logf)
+	// Also watch .git, .git/info (exclude), and .git/refs/heads so branch switches,
+	// commits, and local ignore-rule updates trigger full reconciliation.
+	gitDir := filepath.Join(watchRoot, ".git")
+	if info, err := os.Lstat(gitDir); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+		if err := watcher.Add(gitDir); err == nil {
+			watched++
+		}
+		gitInfoDir := filepath.Join(gitDir, "info")
+		if ii, err := os.Lstat(gitInfoDir); err == nil && ii.Mode()&os.ModeSymlink == 0 && ii.IsDir() {
+			if err := watcher.Add(gitInfoDir); err == nil {
+				watched++
+			}
+		}
+		refsHeads := filepath.Join(gitDir, "refs", "heads")
+		if ri, err := os.Lstat(refsHeads); err == nil && ri.Mode()&os.ModeSymlink == 0 && ri.IsDir() {
+			_ = filepath.WalkDir(refsHeads, func(path string, entry fs.DirEntry, walkErr error) error {
+				if walkErr == nil && entry.Type()&fs.ModeSymlink == 0 && entry.IsDir() {
+					if err := watcher.Add(path); err == nil {
+						watched++
+					}
+				}
+				return nil
+			})
+		}
+	}
+
+	d.stateMu.Lock()
+	d.watching = true
+	d.watchDegraded = degraded
+	d.watchedDirs = watched
+	d.stateMu.Unlock()
+	d.logf("[daemon] watching %d directories under %s (degraded=%v)", watched, d.cfg.RepoDir, degraded)
+
+	debounce := d.cfg.WatchDebounce
+	if debounce <= 0 {
+		debounce = 500 * time.Millisecond
+	}
+
+	var fallbackTicker *time.Ticker
+	var fallbackCh <-chan time.Time
+	if degraded {
+		fallbackTicker = time.NewTicker(15 * time.Second)
+		defer fallbackTicker.Stop()
+		fallbackCh = fallbackTicker.C
+	}
+
+	pendingPaths := make(map[string]struct{})
+	needFullSync := false
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+	timerArmed := false
+	retryAttempt := 0
+
+	armTimerAfter := func(delay time.Duration) {
+		if !timerArmed {
+			timer.Reset(delay)
+			timerArmed = true
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(delay)
+		}
+	}
+	armTimer := func() {
+		armTimerAfter(debounce)
+	}
+	nextRetryDelay := func() time.Duration {
+		base := debounce
+		if base < 100*time.Millisecond {
+			base = 100 * time.Millisecond
+		}
+		shift := min(retryAttempt, 6)
+		delay := base << shift
+		if delay > 30*time.Second {
+			delay = 30 * time.Second
+		}
+		return delay
+	}
+
+	flush := func() {
+		timerArmed = false
+		if needFullSync {
+			needFullSync = false
+			clear(pendingPaths)
+			d.syncMu.Lock()
+			stats, err := ingest.SyncRepo(ctx, d.store, ingest.RepoSyncOptions{Logf: d.logf})
+			d.syncMu.Unlock()
+			if err != nil {
+				d.setRepoSyncResult(err, false)
+				if ctx.Err() == nil {
+					needFullSync = true
+					delay := nextRetryDelay()
+					retryAttempt++
+					d.logf("[daemon] repo resync error: %v (retrying in %s)", err, delay)
+					armTimerAfter(delay)
+				}
+				return
+			}
+			retryAttempt = 0
+			changed := stats.FilesIndexed > 0 || stats.FilesDeleted > 0
+			d.setRepoSyncResult(nil, changed)
+			if changed {
+				d.logf("[daemon] repo resync applied: indexed=%d deleted=%d chunks=%d", stats.FilesIndexed, stats.FilesDeleted, stats.ChunksWritten)
+			}
+			return
+		}
+		if len(pendingPaths) == 0 {
+			return
+		}
+		paths := make([]string, 0, len(pendingPaths))
+		for p := range pendingPaths {
+			paths = append(paths, p)
+		}
+		sort.Strings(paths)
+		clear(pendingPaths)
+
+		d.syncMu.Lock()
+		stats, err := ingest.SyncRepoPaths(ctx, d.store, paths, ingest.RepoSyncOptions{Logf: d.logf})
+		d.syncMu.Unlock()
+		if err != nil {
+			d.setRepoSyncResult(err, false)
+			if ctx.Err() == nil {
+				for _, p := range paths {
+					pendingPaths[p] = struct{}{}
+				}
+				delay := nextRetryDelay()
+				retryAttempt++
+				d.logf("[daemon] incremental repo sync error: %v (requeued %d paths, retrying in %s)", err, len(paths), delay)
+				armTimerAfter(delay)
+			}
+			return
+		}
+		retryAttempt = 0
+		changed := stats.FilesIndexed > 0 || stats.FilesDeleted > 0
+		d.setRepoSyncResult(nil, changed)
+		if changed {
+			d.logf("[daemon] live repo sync: paths=%d indexed=%d deleted=%d chunks=%d", len(paths), stats.FilesIndexed, stats.FilesDeleted, stats.ChunksWritten)
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-fallbackCh:
+			needFullSync = true
+			flush()
+		case <-timer.C:
+			flush()
+		case ev, ok := <-watcher.Events:
+			if !ok {
+				return
+			}
+			rel, err := filepath.Rel(watchRoot, ev.Name)
+			if err != nil {
+				continue
+			}
+			rel = filepath.ToSlash(rel)
+			if rel == "." || rel == "" || rel == ".." || strings.HasPrefix(rel, "../") {
+				continue
+			}
+			if rel == ".git/info" && ev.Op&fsnotify.Create != 0 {
+				if info, statErr := os.Lstat(ev.Name); statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+					if err := watcher.Add(ev.Name); err == nil {
+						d.stateMu.Lock()
+						d.watchedDirs++
+						d.stateMu.Unlock()
+					}
+					needFullSync = true
+					armTimer()
+				}
+				continue
+			}
+			if rel == ".git/HEAD" || rel == ".git/index" || rel == ".git/info/exclude" || strings.HasPrefix(rel, ".git/refs/heads") {
+				needFullSync = true
+				armTimer()
+				continue
+			}
+			if strings.HasPrefix(rel, ".git/") || rel == ".git" {
+				continue
+			}
+			if shouldSkipWatchPath(rel) {
+				continue
+			}
+			if isRepoIgnoreFile(rel) && ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Remove|fsnotify.Rename) != 0 {
+				needFullSync = true
+				armTimer()
+				continue
+			}
+			if ev.Op&fsnotify.Create != 0 {
+				if info, statErr := os.Lstat(ev.Name); statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+					added, deg := addRecursiveWatches(watcher, ev.Name, d.logf)
+					d.stateMu.Lock()
+					d.watchedDirs += added
+					if deg {
+						d.watchDegraded = true
+					}
+					d.stateMu.Unlock()
+					if deg && fallbackTicker == nil {
+						fallbackTicker = time.NewTicker(15 * time.Second)
+						defer fallbackTicker.Stop()
+						fallbackCh = fallbackTicker.C
+					}
+					needFullSync = true
+					armTimer()
+					continue
+				}
+			}
+			if ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Remove|fsnotify.Rename) != 0 {
+				pendingPaths[rel] = struct{}{}
+				armTimer()
+			}
+		case wErr, ok := <-watcher.Errors:
+			if !ok {
+				return
+			}
+			if ctx.Err() == nil {
+				d.logf("[daemon] fsnotify error: %v (scheduling full resync)", wErr)
+				needFullSync = true
+				armTimer()
+			}
+		}
+	}
+}
+
+func (d *Daemon) runRepoFallbackPoll(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.syncMu.Lock()
+			stats, err := ingest.SyncRepo(ctx, d.store, ingest.RepoSyncOptions{Logf: d.logf})
+			d.syncMu.Unlock()
+			if err != nil {
+				d.setRepoSyncResult(err, false)
+				continue
+			}
+			d.setRepoSyncResult(nil, stats.FilesIndexed > 0 || stats.FilesDeleted > 0)
+		}
+	}
+}
+
+func shouldSkipWatchDirName(name string) bool {
+	switch name {
+	case ".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
+		".mypy_cache", ".ruff_cache", ".next", ".turbo", ".lake":
+		return true
+	}
+	return false
+}
+
+func shouldSkipWatchPath(rel string) bool {
+	parts := strings.Split(rel, "/")
+	for _, p := range parts {
+		if shouldSkipWatchDirName(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRepoIgnoreFile(rel string) bool {
+	return rel == ".gitignore" || strings.HasSuffix(rel, "/.gitignore") || rel == ".git/info/exclude"
+}
+
+func addRecursiveWatches(w *fsnotify.Watcher, root string, logf func(string, ...any)) (int, bool) {
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return 0, false
+	}
+	info, err := os.Stat(realRoot)
+	if err != nil || !info.IsDir() {
+		return 0, false
+	}
+	root = realRoot
+	added := 0
+	degraded := false
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 || !d.IsDir() {
+			return nil
+		}
+		if path != root && shouldSkipWatchDirName(d.Name()) {
+			return filepath.SkipDir
+		}
+		if addErr := w.Add(path); addErr != nil {
+			if !degraded {
+				logf("[daemon] watch limit/error at %s (%v); enabling fallback polling", path, addErr)
+			}
+			degraded = true
+			return nil
+		}
+		added++
+		return nil
+	})
+	return added, degraded
+}
+
+// Serve starts the Unix socket listener (if cfg.SocketPath != "") and optional
+// TCP HTTP listener (if cfg.HTTPAddr != "") using mcpHandler at /mcp.
+// Blocks until ctx is canceled, then gracefully shuts down listeners.
+func (d *Daemon) Serve(ctx context.Context, mcpHandler http.Handler) error {
+	return d.ServeWithReady(ctx, mcpHandler, nil)
+}
+
+// ServeWithReady binds listeners first, invokes onReady (if non-nil) once every
+// listener is accepting connections, then blocks until ctx is canceled.
+func (d *Daemon) ServeWithReady(ctx context.Context, mcpHandler http.Handler, onReady func()) error {
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", mcpHandler)
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		st := d.Status()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":          true,
+			"repo_dir":    st.RepoDir,
+			"github_repo": st.GitHubRepo,
+			"head_sha":    st.CurrentHeadSHA,
+		})
+	})
+	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(d.Status())
+	})
+
+	var servers []*http.Server
+	var listeners []net.Listener
+	errCh := make(chan error, 2)
+
+	if d.cfg.SocketPath != "" {
+		if err := prepareUnixSocket(d.cfg.SocketPath); err != nil {
+			return err
+		}
+		ln, err := net.Listen("unix", d.cfg.SocketPath)
+		if err != nil {
+			return fmt.Errorf("listen unix %q: %w", d.cfg.SocketPath, err)
+		}
+		if chmodErr := os.Chmod(d.cfg.SocketPath, 0o600); chmodErr != nil {
+			_ = ln.Close()
+			_ = os.Remove(d.cfg.SocketPath)
+			return fmt.Errorf("chmod unix socket %q: %w", d.cfg.SocketPath, chmodErr)
+		}
+		listeners = append(listeners, ln)
+		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 30 * time.Second}
+		servers = append(servers, srv)
+		d.logf("[daemon] listening on unix://%s", d.cfg.SocketPath)
+		go func() {
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("unix serve: %w", err)
+			}
+		}()
+	}
+
+	if d.cfg.HTTPAddr != "" {
+		ln, err := net.Listen("tcp", d.cfg.HTTPAddr)
+		if err != nil {
+			for _, l := range listeners {
+				_ = l.Close()
+			}
+			return fmt.Errorf("listen tcp %q: %w", d.cfg.HTTPAddr, err)
+		}
+		listeners = append(listeners, ln)
+		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 30 * time.Second}
+		servers = append(servers, srv)
+		d.logf("[daemon] listening on http://%s/mcp (health: /health, status: /status)", ln.Addr().String())
+		go func() {
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("http serve: %w", err)
+			}
+		}()
+	}
+
+	if len(servers) == 0 {
+		return errors.New("daemon: neither socket_path nor http_addr is configured")
+	}
+	if onReady != nil {
+		onReady()
+	}
+
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case serveErr = <-errCh:
+	}
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, srv := range servers {
+		_ = srv.Shutdown(shutCtx)
+	}
+	if d.cfg.SocketPath != "" {
+		_ = os.Remove(d.cfg.SocketPath)
+	}
+	return serveErr
+}
+
+// StartInitialSync runs asynchronous startup synchronization (initial full sync
+// + maintain if never indexed yet, or quick incremental catch-up), retrying any
+// transient repository/maintenance failures with bounded exponential backoff,
+// and returns a wait function that MUST be awaited before closing the store.
+func (d *Daemon) StartInitialSync(ctx context.Context) func() {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, hasRepo, _ := d.store.GetSyncState("repo")
+		d.syncMu.Lock()
+		hasGHClient := d.ghClient != nil
+		d.syncMu.Unlock()
+		needRepo := true
+		needGitHub := !d.cfg.DisableGitHub && d.cfg.GitHubRepo != "" && hasGHClient
+		needMaintain := !hasRepo || d.store.NeedsEmbeddingResync()
+
+		d.stateMu.Lock()
+		d.initialSyncing = true
+		d.stateMu.Unlock()
+		defer func() {
+			d.stateMu.Lock()
+			d.initialSyncing = false
+			d.stateMu.Unlock()
+		}()
+		if !hasRepo {
+			d.logf("[daemon] initial repository sync starting in background...")
+		}
+
+		baseDelay := d.cfg.WatchDebounce
+		if baseDelay < 100*time.Millisecond {
+			baseDelay = 100 * time.Millisecond
+		}
+		retryAttempt := 0
+		for ctx.Err() == nil && (needRepo || needGitHub || needMaintain) {
+			// Only run maintenance on the same pass if repo/github aren't failing first.
+			runMaintNow := needMaintain && !needRepo && !needGitHub
+			res, err := d.TriggerSync(ctx, needRepo, needGitHub, runMaintNow)
+			if needRepo && res.Repo != nil {
+				needRepo = false
+			}
+			if needGitHub && res.GitHub != nil {
+				needGitHub = false
+			} else if needGitHub && d.cfg.GitHubPollInterval > 0 {
+				// Periodic GitHub poller handles subsequent GitHub retries when enabled.
+				needGitHub = false
+			}
+			if runMaintNow && res.Maintain != nil {
+				needMaintain = false
+			}
+			if err == nil {
+				if needMaintain && !needRepo && !needGitHub {
+					// Repo/GitHub just finished cleanly; run initial maintain immediately.
+					continue
+				}
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if !needRepo && !needGitHub && !needMaintain {
+				d.logf("[daemon] startup sync finished with warnings: %v", err)
+				return
+			}
+			shift := min(retryAttempt, 6)
+			delay := baseDelay << shift
+			if delay > 30*time.Second {
+				delay = 30 * time.Second
+			}
+			retryAttempt++
+			d.logf("[daemon] startup sync error: %v (retrying in %s)", err, delay)
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}()
+	return wg.Wait
+}
+
+func prepareUnixSocket(sockPath string) error {
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+		return fmt.Errorf("create socket dir: %w", err)
+	}
+	info, err := os.Lstat(sockPath)
+	if err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return fmt.Errorf("refusing to remove non-socket path %q (mode %s)", sockPath, info.Mode())
+		}
+		// Probe if an active daemon is already listening on this socket.
+		conn, dialErr := net.DialTimeout("unix", sockPath, 1*time.Second)
+		if dialErr == nil {
+			_ = conn.Close()
+			return fmt.Errorf("daemon already listening on %s", sockPath)
+		}
+		if rmErr := os.Remove(sockPath); rmErr != nil {
+			return fmt.Errorf("remove stale socket %s: %w", sockPath, rmErr)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat socket %q: %w", sockPath, err)
+	}
+	return nil
+}

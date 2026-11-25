@@ -1,0 +1,538 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
+	"github.com/snissn/treedb-repo-mcp/internal/search"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+type commonFlags struct {
+	repoDir       string
+	githubRepo    string
+	dataDir       string
+	socketPath    string
+	httpAddr      string
+	noGitHub      bool
+	noWatch       bool
+	ghPoll        time.Duration
+	watchDebounce time.Duration
+	maintainInt   time.Duration
+	maxFileBytes  int64
+	chunkSize     int
+	chunkOverlap  int
+	includeExt    string
+	excludeExt    string
+	botLogins     string
+	embedProvider string
+	embedDims     int
+	embedURL      string
+	embedModel    string
+	embedAPIEnv   string
+	embedBatch    int
+	embedNorm     bool
+	embedSendDims bool
+}
+
+func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
+	fs.StringVar(&f.repoDir, "repo", ".", "Path to local git repository checkout")
+	fs.StringVar(&f.githubRepo, "github-repo", "", "GitHub owner/repo (auto-detected from git remote origin if empty)")
+	fs.StringVar(&f.dataDir, "data-dir", "", "Persistent TreeDB & cache directory (default: ~/.local/share/treedb-repo-mcp/<slug>-<hash>)")
+	fs.StringVar(&f.socketPath, "socket", "", "Unix domain socket path for daemon/proxy IPC")
+	fs.StringVar(&f.httpAddr, "http", "", "Optional Streamable HTTP bind address (e.g. 127.0.0.1:7337 or 0.0.0.0:7337)")
+	fs.BoolVar(&f.noGitHub, "no-github", false, "Disable GitHub issues/PRs/comments indexing and polling")
+	fs.BoolVar(&f.noWatch, "no-watch", false, "Disable filesystem watcher in daemon mode")
+	fs.DurationVar(&f.ghPoll, "gh-poll", 60*time.Second, "GitHub incremental poll interval in daemon mode (0 to disable)")
+	fs.DurationVar(&f.watchDebounce, "watch-debounce", 500*time.Millisecond, "Filesystem watch debounce interval")
+	fs.DurationVar(&f.maintainInt, "maintain-interval", 15*time.Minute, "Periodic TreeDB text-v2 maintenance interval (0 to disable)")
+	fs.Int64Var(&f.maxFileBytes, "max-file-bytes", 2*1024*1024, "Maximum single repo file size in bytes")
+	fs.IntVar(&f.chunkSize, "chunk-size", 3000, "Target chunk size in runes")
+	fs.IntVar(&f.chunkOverlap, "chunk-overlap", 300, "Chunk overlap in runes")
+	fs.StringVar(&f.includeExt, "include-ext", "", "Comma-separated extra extensions to include (e.g. json,csv)")
+	fs.StringVar(&f.excludeExt, "exclude-ext", "", "Comma-separated extra extensions to exclude")
+	fs.StringVar(&f.botLogins, "bot-login", "", "Comma-separated extra GitHub logins to treat as bots")
+	fs.StringVar(&f.embedProvider, "embed-provider", os.Getenv("TREEDB_MCP_EMBED_PROVIDER"), "Optional TreeDB embedding provider (openai_compat or hashing)")
+	fs.IntVar(&f.embedDims, "embed-dims", envInt("TREEDB_MCP_EMBED_DIMS", 0), "Embedding vector dimensions (required when --embed-provider is set)")
+	fs.StringVar(&f.embedURL, "embed-url", os.Getenv("TREEDB_MCP_EMBED_URL"), "Base URL for openai_compat embedding endpoint")
+	fs.StringVar(&f.embedModel, "embed-model", os.Getenv("TREEDB_MCP_EMBED_MODEL"), "Embedding model name for openai_compat")
+	fs.StringVar(&f.embedAPIEnv, "embed-api-key-env", os.Getenv("TREEDB_MCP_EMBED_API_KEY_ENV"), "Env var name holding API key for openai_compat")
+	fs.IntVar(&f.embedBatch, "embed-batch-size", envInt("TREEDB_MCP_EMBED_BATCH_SIZE", 64), "Batch size for openai_compat embedding calls")
+	fs.BoolVar(&f.embedNorm, "embed-normalize", true, "L2-normalize returned embeddings")
+	fs.BoolVar(&f.embedSendDims, "embed-send-dims", false, "Send dimensions field in openai_compat request body")
+}
+
+func envInt(key string, def int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (f commonFlags) toConfig() (config.Config, error) {
+	cfg, err := config.DefaultConfig(f.repoDir)
+	if err != nil {
+		return config.Config{}, err
+	}
+	if f.githubRepo != "" {
+		cfg.GitHubRepo = f.githubRepo
+	}
+	if f.dataDir != "" {
+		cfg.DataDir = f.dataDir
+		if f.socketPath == "" {
+			cfg.SocketPath = config.DefaultSocketPath(f.dataDir, "daemon.sock", "")
+		}
+	}
+	if f.socketPath != "" {
+		cfg.SocketPath = f.socketPath
+	}
+	if f.httpAddr != "" {
+		cfg.HTTPAddr = f.httpAddr
+	}
+	cfg.DisableGitHub = f.noGitHub
+	cfg.DisableWatch = f.noWatch
+	cfg.GitHubPollInterval = f.ghPoll
+	cfg.WatchDebounce = f.watchDebounce
+	cfg.MaintainInterval = f.maintainInt
+	if f.maxFileBytes > 0 {
+		cfg.MaxFileBytes = f.maxFileBytes
+	}
+	if f.chunkSize > 0 {
+		cfg.ChunkSizeRunes = f.chunkSize
+	}
+	if f.chunkOverlap >= 0 {
+		cfg.ChunkOverlapRunes = f.chunkOverlap
+	}
+	if exts := splitCSV(f.includeExt); len(exts) > 0 {
+		cfg.IncludeExtensions = append(cfg.IncludeExtensions, exts...)
+	}
+	if exts := splitCSV(f.excludeExt); len(exts) > 0 {
+		cfg.ExcludeExtensions = append(cfg.ExcludeExtensions, exts...)
+	}
+	if bots := splitCSV(f.botLogins); len(bots) > 0 {
+		cfg.BotLogins = append(cfg.BotLogins, bots...)
+	}
+	if strings.TrimSpace(f.embedProvider) != "" {
+		cfg.Embedding = config.EmbeddingConfig{
+			Provider:       strings.TrimSpace(f.embedProvider),
+			Dimensions:     f.embedDims,
+			BaseURL:        strings.TrimSpace(f.embedURL),
+			Model:          strings.TrimSpace(f.embedModel),
+			APIKeyEnv:      strings.TrimSpace(f.embedAPIEnv),
+			BatchSize:      f.embedBatch,
+			Normalize:      f.embedNorm,
+			SendDimensions: f.embedSendDims,
+		}
+	}
+	return cfg, nil
+}
+
+func (f commonFlags) daemonAutoStartArgs(cfg config.Config) []string {
+	args := []string{
+		"daemon",
+		"--repo", cfg.RepoDir,
+		"--data-dir", cfg.DataDir,
+		"--socket", cfg.SocketPath,
+		"--gh-poll", cfg.GitHubPollInterval.String(),
+		"--watch-debounce", cfg.WatchDebounce.String(),
+		"--maintain-interval", cfg.MaintainInterval.String(),
+		"--max-file-bytes", strconv.FormatInt(cfg.MaxFileBytes, 10),
+		"--chunk-size", strconv.Itoa(cfg.ChunkSizeRunes),
+		"--chunk-overlap", strconv.Itoa(cfg.ChunkOverlapRunes),
+	}
+	if cfg.GitHubRepo != "" {
+		args = append(args, "--github-repo", cfg.GitHubRepo)
+	}
+	if cfg.HTTPAddr != "" {
+		args = append(args, "--http", cfg.HTTPAddr)
+	}
+	if cfg.DisableGitHub {
+		args = append(args, "--no-github")
+	}
+	if cfg.DisableWatch {
+		args = append(args, "--no-watch")
+	}
+	if f.includeExt != "" {
+		args = append(args, "--include-ext", f.includeExt)
+	}
+	if f.excludeExt != "" {
+		args = append(args, "--exclude-ext", f.excludeExt)
+	}
+	if f.botLogins != "" {
+		args = append(args, "--bot-login", f.botLogins)
+	}
+	if cfg.Embedding.Enabled() {
+		args = append(args,
+			"--embed-provider", cfg.Embedding.Provider,
+			"--embed-dims", strconv.Itoa(cfg.Embedding.Dimensions),
+			"--embed-batch-size", strconv.Itoa(cfg.Embedding.BatchSize),
+			"--embed-normalize="+strconv.FormatBool(cfg.Embedding.Normalize),
+			"--embed-send-dims="+strconv.FormatBool(cfg.Embedding.SendDimensions),
+		)
+		if cfg.Embedding.BaseURL != "" {
+			args = append(args, "--embed-url", cfg.Embedding.BaseURL)
+		}
+		if cfg.Embedding.Model != "" {
+			args = append(args, "--embed-model", cfg.Embedding.Model)
+		}
+		if cfg.Embedding.APIKeyEnv != "" {
+			args = append(args, "--embed-api-key-env", cfg.Embedding.APIKeyEnv)
+		}
+	}
+	return args
+}
+
+func usage() {
+	fmt.Fprintf(os.Stderr, `treedb-repo-mcp %s — TreeDB-backed repository + GitHub search MCP server
+
+Usage:
+  treedb-repo-mcp <command> [flags]
+
+Commands:
+  sync     One-shot incremental repo + GitHub sync and TreeDB text-v2 maintenance
+  daemon   Run persistent sync daemon (fsnotify + GitHub poller + Unix socket / Streamable HTTP MCP)
+  mcp      Run stdio MCP server (proxies to daemon by default, or use --readonly for direct RO mode)
+  query    Run a quick CLI search against the indexed TreeDB store
+  status   Print store and TreeDB text-v2 storage status as JSON
+  version  Print server version
+`, mcpserver.ServerVersion)
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	cmd := os.Args[1]
+	args := os.Args[2:]
+
+	var err error
+	switch cmd {
+	case "sync":
+		err = runSync(args)
+	case "daemon":
+		err = runDaemon(args)
+	case "mcp":
+		err = runMCP(args)
+	case "query":
+		err = runQuery(args)
+	case "status":
+		err = runStatus(args)
+	case "version", "--version", "-v":
+		fmt.Printf("%s %s\n", mcpserver.ServerName, mcpserver.ServerVersion)
+		return
+	case "-h", "--help", "help":
+		usage()
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", cmd)
+		usage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func signalContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+}
+
+func runSync(args []string) error {
+	fs := flag.NewFlagSet("sync", flag.ExitOnError)
+	var cf commonFlags
+	bindCommonFlags(fs, &cf)
+	fromCacheOnly := fs.Bool("gh-from-cache", false, "Index GitHub items from local JSONL cache without calling GitHub API")
+	skipRepo := fs.Bool("no-repo", false, "Skip local repository file indexing")
+	noMaintain := fs.Bool("no-maintain", false, "Skip TreeDB text-v2 posting-block sealing and storage compaction")
+	_ = fs.Parse(args)
+
+	cfg, err := cf.toConfig()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	logf := func(format string, a ...any) {
+		log.Printf(format, a...)
+	}
+
+	if !*skipRepo {
+		start := time.Now()
+		rStats, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{Logf: logf})
+		if err != nil {
+			return fmt.Errorf("sync repo: %w", err)
+		}
+		logf("[sync] repo complete in %s: seen=%d indexed=%d unchanged=%d deleted=%d skipped=%d chunks=%d head=%s",
+			time.Since(start).Round(time.Millisecond), rStats.TotalSeen, rStats.FilesIndexed, rStats.FilesUnchanged,
+			rStats.FilesDeleted, rStats.FilesSkipped, rStats.ChunksWritten, rStats.HeadSHA)
+	}
+
+	if !cfg.DisableGitHub && cfg.GitHubRepo != "" {
+		var client *ingest.GitHubClient
+		if !*fromCacheOnly {
+			client, err = ingest.NewGitHubClient("")
+			if err != nil {
+				return fmt.Errorf("github client: %w (pass --no-github to skip GitHub indexing)", err)
+			}
+			client.Logf = logf
+		}
+		start := time.Now()
+		gStats, err := ingest.SyncGitHub(ctx, st, client, *fromCacheOnly)
+		if err != nil {
+			return fmt.Errorf("sync github: %w", err)
+		}
+		logf("[sync] github (%s) complete in %s: issues=%d prs=%d comments=%d gql_reqs=%d cost=%d rate_remaining=%d",
+			cfg.GitHubRepo, time.Since(start).Round(time.Millisecond),
+			gStats.IssuesFetched, gStats.PRsFetched, gStats.CommentsFetched,
+			gStats.GraphQLRequests, gStats.GraphQLCostTotal, gStats.RateRemaining)
+	}
+
+	if !*noMaintain {
+		start := time.Now()
+		mStats, err := st.Maintain(ctx, true, true)
+		if err != nil {
+			return fmt.Errorf("treedb maintain: %w", err)
+		}
+		logf("[sync] treedb maintenance complete in %s: collections=%d rewritten=%d compacted=%v",
+			time.Since(start).Round(time.Millisecond), mStats.CollectionsScanned, mStats.IndexesRewritten, mStats.StorageCompacted)
+	}
+
+	rep := daemon.BuildStatusReport(st, nil)
+	if err := st.Close(); err != nil {
+		return fmt.Errorf("close store: %w", err)
+	}
+	b, _ := json.MarshalIndent(rep, "", "  ")
+	fmt.Println(string(b))
+	return nil
+}
+
+func runDaemon(args []string) error {
+	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
+	var cf commonFlags
+	bindCommonFlags(fs, &cf)
+	skipInitialSync := fs.Bool("skip-initial-sync", false, "Do not run initial incremental sync before opening MCP listeners")
+	_ = fs.Parse(args)
+
+	cfg, err := cf.toConfig()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	d, err := daemon.New(st, daemon.Options{Logf: log.Printf})
+	if err != nil {
+		return err
+	}
+
+	waitBG := d.StartBackgroundSync(ctx)
+	var waitInit func()
+	srv := mcpserver.New(st, d)
+	serveErr := d.ServeWithReady(ctx, srv, func() {
+		if !*skipInitialSync {
+			waitInit = d.StartInitialSync(ctx)
+		}
+	})
+	cancel()
+	if waitInit != nil {
+		waitInit()
+	}
+	waitBG()
+	return serveErr
+}
+
+func runMCP(args []string) error {
+	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+	var cf commonFlags
+	bindCommonFlags(fs, &cf)
+	readOnly := fs.Bool("readonly", false, "Open TreeDB directly in read-only mode without connecting to or starting a daemon")
+	noAutoStart := fs.Bool("no-autostart", false, "Do not auto-start the daemon if the Unix socket is not listening")
+	_ = fs.Parse(args)
+
+	cfg, err := cf.toConfig()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	if *readOnly {
+		st, err := store.Open(cfg, true)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		srv := mcpserver.New(st, nil)
+		return srv.ServeStdio(ctx, os.Stdin, os.Stdout)
+	}
+
+	var autoArgs []string
+	if !*noAutoStart {
+		autoArgs = cf.daemonAutoStartArgs(cfg)
+	}
+	return mcpserver.RunStdioProxy(ctx, cfg.SocketPath, autoArgs, os.Stdin, os.Stdout)
+}
+
+func runQuery(args []string) error {
+	fs := flag.NewFlagSet("query", flag.ExitOnError)
+	var cf commonFlags
+	bindCommonFlags(fs, &cf)
+	target := fs.String("target", "all", "Search target: all, code, github, phrase")
+	mode := fs.String("mode", "lexical", "Search mode: lexical, hybrid, vector")
+	operator := fs.String("operator", "or", "Lexical operator: or, and")
+	queryMode := fs.String("query-mode", "literal", "Query parser mode: literal, boolean")
+	topK := fs.Int("top-k", 10, "Maximum hits to return")
+	topDir := fs.String("top-dir", "", "Filter code by top_dir")
+	ext := fs.String("ext", "", "Filter code by extension")
+	scope := fs.String("scope", "all", "GitHub scope: all, issues, prs, comments")
+	state := fs.String("state", "", "GitHub state: open, closed, merged")
+	excludeBots := fs.Bool("exclude-bots", false, "Exclude bot-authored GitHub items and comments")
+	slop := fs.Int("slop", 0, "Phrase slop")
+	collection := fs.String("collection", "repo", "Phrase collection: repo, gh_items, gh_comments")
+	explain := fs.Bool("explain", false, "Include TreeDB execution telemetry")
+	_ = fs.Parse(args)
+
+	q := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if q == "" {
+		return errors.New("query text is required")
+	}
+	cfg, err := cf.toConfig()
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(cfg, true)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	eng := search.NewEngine(st)
+	ctx := context.Background()
+	var res search.Response
+	switch strings.ToLower(*target) {
+	case "all", "unified":
+		res, err = eng.SearchUnified(ctx, search.UnifiedOptions{
+			Query:       q,
+			Mode:        *mode,
+			Operator:    *operator,
+			QueryMode:   *queryMode,
+			ExcludeBots: *excludeBots,
+			TopK:        *topK,
+			Explain:     *explain,
+		})
+	case "code":
+		res, err = eng.SearchCode(ctx, search.CodeOptions{
+			Query:     q,
+			Mode:      *mode,
+			Operator:  *operator,
+			QueryMode: *queryMode,
+			TopDir:    *topDir,
+			Ext:       *ext,
+			TopK:      *topK,
+			Explain:   *explain,
+		})
+	case "github", "gh":
+		res, err = eng.SearchGitHub(ctx, search.GitHubOptions{
+			Query:       q,
+			Scope:       *scope,
+			Mode:        *mode,
+			Operator:    *operator,
+			QueryMode:   *queryMode,
+			State:       *state,
+			ExcludeBots: *excludeBots,
+			TopK:        *topK,
+			Explain:     *explain,
+		})
+	case "phrase":
+		res, err = eng.PhraseSearch(ctx, search.PhraseOptions{
+			Phrase:      q,
+			Slop:        *slop,
+			Collection:  *collection,
+			TopDir:      *topDir,
+			Ext:         *ext,
+			ExcludeBots: *excludeBots,
+			State:       *state,
+			TopK:        *topK,
+			Explain:     *explain,
+		})
+	default:
+		return fmt.Errorf("unsupported --target %q (want all, code, github, phrase)", *target)
+	}
+	if err != nil {
+		return err
+	}
+	b, _ := json.MarshalIndent(res, "", "  ")
+	fmt.Println(string(b))
+	return nil
+}
+
+func runStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	var cf commonFlags
+	bindCommonFlags(fs, &cf)
+	_ = fs.Parse(args)
+
+	cfg, err := cf.toConfig()
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(cfg, true)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	rep := daemon.BuildStatusReport(st, nil)
+	b, _ := json.MarshalIndent(rep, "", "  ")
+	fmt.Println(string(b))
+	return nil
+}

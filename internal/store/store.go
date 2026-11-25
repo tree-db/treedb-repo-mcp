@@ -1,0 +1,605 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	treedb "github.com/snissn/gomap/TreeDB"
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/collections/embedding"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+)
+
+const (
+	SchemaVersion = 1
+
+	ColRepoChunks    = "repo_chunks"
+	ColRepoFilesMeta = "repo_files_meta"
+	ColGHItems       = "gh_items"
+	ColGHComments    = "gh_comments"
+	ColSyncState     = "sync_state"
+
+	TextIndexName   = "lexical"
+	VectorIndexName = "embedding_graph"
+)
+
+// ConservativeStopWords filters only ultra-high-frequency English glue words
+// while preserving single letters and scientific/code tokens (e.g. a, e, s, h,
+// x, z, e0, e1, sb18, no, not, in, on, or, and).
+var ConservativeStopWords = []string{
+	"the", "of", "to", "is", "are", "was", "were", "be", "been", "being",
+	"this", "that", "these", "those", "for", "with", "from", "by", "as",
+	"at", "it", "its", "an", "have", "has", "had", "will", "would",
+}
+
+// Store owns the TreeDB database handle, collection handles, and optional
+// embedder for one repository.
+type Store struct {
+	cfg      config.Config
+	readOnly bool
+
+	backend  *backenddb.DB
+	closeDB  func() error
+	manager  *collections.CollectionManager
+	embedder embedding.Embedder
+	embMu    sync.Mutex
+
+	RepoChunks    *collections.Collection
+	RepoFilesMeta *collections.Collection
+	GHItems       *collections.Collection
+	GHComments    *collections.Collection
+	SyncState     *collections.Collection
+}
+
+// SyncStateRecord persists repo or GitHub sync watermarks inside sync_state.
+type SyncStateRecord struct {
+	SchemaVersion        int       `json:"schema_version,omitempty"`
+	GitHubRepo           string    `json:"github_repo,omitempty"`
+	RepoDir              string    `json:"repo_dir,omitempty"`
+	HeadSHA              string    `json:"head_sha,omitempty"`
+	FilesIndexed         int       `json:"files_indexed,omitempty"`
+	ChunksIndexed        int       `json:"chunks_indexed,omitempty"`
+	FilesSkipped         int       `json:"files_skipped,omitempty"`
+	IssuesCount          int       `json:"issues_count,omitempty"`
+	PRsCount             int       `json:"prs_count,omitempty"`
+	CommentsCount        int       `json:"comments_count,omitempty"`
+	LastIssueAt          time.Time `json:"last_issue_at,omitempty"`
+	LastPRAt             time.Time `json:"last_pr_at,omitempty"`
+	SyncedAt             time.Time `json:"synced_at,omitempty"`
+	EmbedProvider        string    `json:"embed_provider,omitempty"`
+	EmbedModel           string    `json:"embed_model,omitempty"`
+	EmbedDims            int       `json:"embed_dims,omitempty"`
+	EmbedFingerprint     string    `json:"embed_fingerprint,omitempty"`
+	BotConfigFingerprint string    `json:"bot_config_fingerprint,omitempty"`
+}
+
+// MatchesEmbedding reports whether this persisted sync record was indexed with
+// an embedding configuration compatible with e.
+func (r SyncStateRecord) MatchesEmbedding(e config.EmbeddingConfig) bool {
+	if !e.Enabled() {
+		return true
+	}
+	if r.EmbedFingerprint != "" {
+		return r.EmbedFingerprint == e.Fingerprint()
+	}
+	return r.EmbedProvider == strings.TrimSpace(e.Provider) &&
+		r.EmbedModel == strings.TrimSpace(e.Model) &&
+		r.EmbedDims == e.Dimensions
+}
+
+// Open opens (or initializes) the TreeDB store for cfg.
+func Open(cfg config.Config, readOnly bool) (*Store, error) {
+	if err := cfg.Embedding.Validate(); err != nil {
+		return nil, err
+	}
+	dbDir := cfg.DBDir()
+	if !readOnly {
+		if err := os.MkdirAll(dbDir, 0o755); err != nil {
+			return nil, fmt.Errorf("create db dir: %w", err)
+		}
+	}
+
+	var backend *backenddb.DB
+	var closeFn func() error
+	var err error
+	if readOnly {
+		opts := treedb.Options{
+			Dir:                    dbDir,
+			ReadOnly:               true,
+			DisableBackgroundPrune: true,
+		}
+		backend, closeFn, _, _, err = treedb.OpenBackendWithCachedLeafLogStatsAndDeferredVectorBuildMaintenance(opts)
+		if err != nil {
+			return nil, fmt.Errorf("open treedb read-only %q: %w", dbDir, err)
+		}
+	} else {
+		// Open via the top-level TreeDB wrapper so the value-log appender is wired
+		// (handling documents > 4 KiB cleanly with Snappy compression).
+		// - Lexical-only mode uses ProfileNoWALFast (IntegrityVerify, no command_wal_v2)
+		//   so MaintainTextIndexes can seal text-v2 posting blocks and compact storage.
+		// - Embedding/vector mode uses ProfileCommandWALDurable as required by TreeDB
+		//   column_store + column_graph vector indexes.
+		profile := treedb.ProfileNoWALFast
+		if cfg.Embedding.Enabled() {
+			profile = treedb.ProfileCommandWALDurable
+		} else if persisted, ok, err := backenddb.LoadPersistedDurabilityProfile(filepath.Join(dbDir, "maindb")); err == nil && ok && string(persisted) == string(treedb.ProfileCommandWALDurable) {
+			profile = treedb.ProfileCommandWALDurable
+		}
+		opts := treedb.OptionsFor(profile, dbDir)
+		opts.IndexOuterLeavesInValueLog = false
+		opts.ValueLog.PointerThreshold = 512
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		backend, closeFn, _, _, err = treedb.OpenBackendWithCachedLeafLogStatsAndDeferredVectorBuildMaintenance(opts)
+		if err != nil {
+			return nil, fmt.Errorf("open treedb %q: %w", dbDir, err)
+		}
+	}
+
+	mgr := collections.NewCollectionManager(backend)
+	s := &Store{
+		cfg:      cfg,
+		readOnly: readOnly,
+		backend:  backend,
+		closeDB:  closeFn,
+		manager:  mgr,
+	}
+
+	if cfg.Embedding.Enabled() {
+		embCfg := embedding.Config{
+			Provider:   cfg.Embedding.Provider,
+			Dimensions: cfg.Embedding.Dimensions,
+			Options:    cfg.Embedding.OptionsMap(),
+		}
+		emb, err := embedding.DefaultRegistry().Create(embCfg)
+		if err != nil {
+			_ = s.Close()
+			return nil, fmt.Errorf("create embedder %q: %w", cfg.Embedding.Provider, err)
+		}
+		s.embedder = emb
+	}
+
+	if err := s.ensureCollections(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Config() config.Config { return s.cfg }
+func (s *Store) ReadOnly() bool        { return s.readOnly }
+func (s *Store) HasEmbedder() bool     { return s.embedder != nil }
+
+// EmbedTexts embeds a batch of texts using the configured TreeDB embedder.
+func (s *Store) EmbedTexts(ctx context.Context, texts [][]byte) ([][]float32, error) {
+	if s.embedder == nil {
+		return nil, errors.New("store: embeddings are not configured")
+	}
+	s.embMu.Lock()
+	defer s.embMu.Unlock()
+	return s.embedder.EmbedBatch(ctx, texts)
+}
+
+// Close flushes, closes the collection manager, and cleanly closes TreeDB.
+func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
+	var errs []error
+	if s.manager != nil {
+		if !s.readOnly {
+			if err := s.manager.FlushAll(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if err := s.manager.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.closeDB != nil {
+		if err := s.closeDB(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Maintain runs TreeDB text-v2 logical rewrite (sealing posting blocks for
+// optimal Block-Max WAND pruning + purging tombstones) and optional storage compaction.
+func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collections.TextIndexMaintenanceManagerStats, error) {
+	if s.readOnly {
+		return collections.TextIndexMaintenanceManagerStats{}, errors.New("store: cannot maintain read-only store")
+	}
+	if err := s.manager.FlushAll(); err != nil {
+		return collections.TextIndexMaintenanceManagerStats{}, err
+	}
+	opts := collections.TextIndexMaintenanceOptions{
+		Force:                force,
+		RunStorageCompaction: compact,
+	}
+	var stats collections.TextIndexMaintenanceManagerStats
+	if !s.backend.CommandWALEnabled() {
+		var err error
+		stats, err = s.manager.MaintainTextIndexes(ctx, opts)
+		if err != nil {
+			return stats, err
+		}
+	}
+	if s.HasEmbedder() {
+		for _, col := range []*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments} {
+			if col != nil && len(col.Meta().VectorIndexes) > 0 {
+				if _, err := col.RebuildVectorIndex(VectorIndexName); err != nil {
+					return stats, fmt.Errorf("rebuild vector index on %s: %w", col.Meta().Name, err)
+				}
+			}
+		}
+	}
+	return stats, nil
+}
+
+// TextAnalyzerOptions returns the persisted analyzer options used by all text indexes.
+func TextAnalyzerOptions() *collections.TextAnalyzerOptions {
+	return &collections.TextAnalyzerOptions{StopWords: ConservativeStopWords}
+}
+
+func (s *Store) optionalVectorIndexes() []collections.VectorIndexDefinition {
+	if !s.cfg.Embedding.Enabled() {
+		return nil
+	}
+	return []collections.VectorIndexDefinition{{
+		Name:       VectorIndexName,
+		Field:      "embedding",
+		Dimensions: s.cfg.Embedding.Dimensions,
+		Metric:     collections.VectorMetricCosine,
+		Strategy:   collections.VectorIndexStrategyColumnGraph,
+	}}
+}
+
+func (s *Store) optionalColumnStore(sortPath string) *collections.ColumnStoreConfig {
+	if !s.cfg.Embedding.Enabled() {
+		return nil
+	}
+	return &collections.ColumnStoreConfig{
+		Enabled:                 true,
+		RetainedPayload:         collections.ColumnRetainedPayloadFull,
+		RetainedPayloadEncoding: collections.ColumnRetainedPayloadEncodingJSON,
+		Columns: []collections.ColumnStoreColumn{
+			{Name: "updated_at", Path: sortPath, ValueType: collections.ColumnStoreValueInt64},
+			{
+				Name:       "embedding",
+				Path:       "embedding",
+				Owner:      collections.TypedStorageOwnerColumnPart,
+				ValueType:  collections.ColumnStoreValueFloat32Vector,
+				VectorDims: s.cfg.Embedding.Dimensions,
+			},
+		},
+		SortKey: []collections.ColumnSortKey{{Column: "updated_at"}},
+	}
+}
+
+func (s *Store) ensureCollections() error {
+	metas := []*collections.CollectionMeta{
+		{
+			Name: ColRepoChunks,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatJSON,
+				DataRootStoragePolicy:   collections.RootStoragePager,
+				IndexStateStoragePolicy: collections.RootStoragePager,
+				ColumnStore:             s.optionalColumnStore("meta.updated_at"),
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "top_dir", Field: "meta.top_dir", ValueType: collections.IndexValueString},
+				{Name: "sub_dir", Field: "meta.sub_dir", ValueType: collections.IndexValueString},
+				{Name: "ext", Field: "meta.ext", ValueType: collections.IndexValueString},
+				{Name: "lang", Field: "meta.lang", ValueType: collections.IndexValueString},
+				{Name: "path", Field: "path", ValueType: collections.IndexValueString},
+				{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
+				{Name: "updated_at", Field: "meta.updated_at", ValueType: collections.IndexValueInt64},
+			},
+			TextIndexes: []collections.TextIndexDefinition{{
+				Name:            TextIndexName,
+				Version:         collections.TextIndexVersionV2,
+				Analyzer:        collections.TextAnalyzerSimple,
+				AnalyzerOptions: TextAnalyzerOptions(),
+				StorePositions:  true,
+				Fields: []collections.TextIndexField{
+					{Field: "title", Weight: 3.0},
+					{Field: "heading", Weight: 2.5},
+					{Field: "path", Weight: 2.0},
+					{Field: "body", Weight: 1.0},
+				},
+			}},
+			VectorIndexes: s.optionalVectorIndexes(),
+		},
+		{
+			Name: ColRepoFilesMeta,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatJSON,
+				DataRootStoragePolicy:   collections.RootStoragePager,
+				IndexStateStoragePolicy: collections.RootStoragePager,
+			},
+		},
+		{
+			Name: ColGHItems,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatJSON,
+				AllowArrayValuesInIndex: true,
+				DataRootStoragePolicy:   collections.RootStoragePager,
+				IndexStateStoragePolicy: collections.RootStoragePager,
+				ColumnStore:             s.optionalColumnStore("meta.updated_at"),
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "kind", Field: "meta.kind", ValueType: collections.IndexValueString},
+				{Name: "number", Field: "meta.number", ValueType: collections.IndexValueInt64},
+				{Name: "state", Field: "meta.state", ValueType: collections.IndexValueString},
+				{Name: "author", Field: "meta.author", ValueType: collections.IndexValueString},
+				{Name: "is_bot", Field: "meta.is_bot", ValueType: collections.IndexValueBool},
+				{Name: "labels", Field: "meta.labels", ValueType: collections.IndexValueString},
+				{Name: "created_at", Field: "meta.created_at", ValueType: collections.IndexValueInt64},
+				{Name: "updated_at", Field: "meta.updated_at", ValueType: collections.IndexValueInt64},
+				{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
+			},
+			TextIndexes: []collections.TextIndexDefinition{{
+				Name:            TextIndexName,
+				Version:         collections.TextIndexVersionV2,
+				Analyzer:        collections.TextAnalyzerSimple,
+				AnalyzerOptions: TextAnalyzerOptions(),
+				StorePositions:  true,
+				Fields: []collections.TextIndexField{
+					{Field: "title", Weight: 3.5},
+					{Field: "labels_text", Weight: 2.0},
+					{Field: "files_changed", Weight: 1.5},
+					{Field: "body", Weight: 1.0},
+				},
+			}},
+			VectorIndexes: s.optionalVectorIndexes(),
+		},
+		{
+			Name: ColGHComments,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatJSON,
+				DataRootStoragePolicy:   collections.RootStoragePager,
+				IndexStateStoragePolicy: collections.RootStoragePager,
+				ColumnStore:             s.optionalColumnStore("meta.updated_at"),
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "parent_kind", Field: "meta.parent_kind", ValueType: collections.IndexValueString},
+				{Name: "parent_number", Field: "meta.parent_number", ValueType: collections.IndexValueInt64},
+				{Name: "comment_kind", Field: "meta.comment_kind", ValueType: collections.IndexValueString},
+				{Name: "author", Field: "meta.author", ValueType: collections.IndexValueString},
+				{Name: "is_bot", Field: "meta.is_bot", ValueType: collections.IndexValueBool},
+				{Name: "created_at", Field: "meta.created_at", ValueType: collections.IndexValueInt64},
+				{Name: "updated_at", Field: "meta.updated_at", ValueType: collections.IndexValueInt64},
+				{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
+			},
+			TextIndexes: []collections.TextIndexDefinition{{
+				Name:            TextIndexName,
+				Version:         collections.TextIndexVersionV2,
+				Analyzer:        collections.TextAnalyzerSimple,
+				AnalyzerOptions: TextAnalyzerOptions(),
+				StorePositions:  true,
+				Fields: []collections.TextIndexField{
+					{Field: "parent_title", Weight: 1.5},
+					{Field: "review_path", Weight: 1.5},
+					{Field: "body", Weight: 1.0},
+				},
+			}},
+			VectorIndexes: s.optionalVectorIndexes(),
+		},
+		{
+			Name: ColSyncState,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatJSON,
+				DataRootStoragePolicy:   collections.RootStoragePager,
+				IndexStateStoragePolicy: collections.RootStoragePager,
+			},
+		},
+	}
+
+	opened := make(map[string]*collections.Collection, len(metas))
+	for _, meta := range metas {
+		col, err := s.manager.OpenCollection(meta.Name)
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			if s.readOnly {
+				return fmt.Errorf("collection %q not found in read-only db %q", meta.Name, s.cfg.DBDir())
+			}
+			if _, err := s.manager.CreateCollection(meta); err != nil {
+				return fmt.Errorf("create collection %q: %w", meta.Name, err)
+			}
+			col, err = s.manager.OpenCollection(meta.Name)
+		}
+		if err != nil {
+			return fmt.Errorf("open collection %q: %w", meta.Name, err)
+		}
+		opened[meta.Name] = col
+	}
+
+	s.RepoChunks = opened[ColRepoChunks]
+	s.RepoFilesMeta = opened[ColRepoFilesMeta]
+	s.GHItems = opened[ColGHItems]
+	s.GHComments = opened[ColGHComments]
+	s.SyncState = opened[ColSyncState]
+
+	if s.HasEmbedder() {
+		for _, col := range []*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments} {
+			found := false
+			for _, vi := range col.Meta().VectorIndexes {
+				if vi.Name == VectorIndexName {
+					if vi.Dimensions != s.cfg.Embedding.Dimensions {
+						return fmt.Errorf("store: collection %q has vector dimensions %d, requested %d (rebuild data dir to change vector dimensions)", col.Meta().Name, vi.Dimensions, s.cfg.Embedding.Dimensions)
+					}
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("store: collection %q was created without vector index %q (rebuild data dir to enable embeddings)", col.Meta().Name, VectorIndexName)
+			}
+		}
+	}
+	return nil
+}
+
+// RebuildVectorIndexes flushes pending collection writes and rebuilds the
+// vector graph index on each provided collection.
+func (s *Store) RebuildVectorIndexes(cols ...*collections.Collection) error {
+	if s.readOnly || !s.HasEmbedder() {
+		return nil
+	}
+	if err := s.manager.FlushAll(); err != nil {
+		return err
+	}
+	for _, col := range cols {
+		if col != nil && len(col.Meta().VectorIndexes) > 0 {
+			if _, err := col.RebuildVectorIndex(VectorIndexName); err != nil {
+				return fmt.Errorf("rebuild vector index on %s: %w", col.Meta().Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// VerifyEmbeddingForScope checks that indexed documents in scope ("repo" or "github")
+// were embedded with the currently configured embedding model before vector/hybrid search.
+func (s *Store) VerifyEmbeddingForScope(scope string) error {
+	if !s.HasEmbedder() {
+		return nil
+	}
+	rec, ok, err := s.GetSyncState(scope)
+	if err != nil || !ok {
+		return err
+	}
+	hasDocs := false
+	switch scope {
+	case "repo":
+		hasDocs = rec.FilesIndexed > 0 || rec.ChunksIndexed > 0
+	case "github":
+		hasDocs = rec.IssuesCount > 0 || rec.PRsCount > 0 || rec.CommentsCount > 0
+	}
+	if !hasDocs {
+		return nil
+	}
+	if !rec.MatchesEmbedding(s.cfg.Embedding) {
+		return fmt.Errorf("embedding model mismatch for %s (indexed with provider=%q model=%q dims=%d; current provider=%q model=%q dims=%d): run sync to re-embed existing corpus",
+			scope, rec.EmbedProvider, rec.EmbedModel, rec.EmbedDims,
+			s.cfg.Embedding.Provider, s.cfg.Embedding.Model, s.cfg.Embedding.Dimensions)
+	}
+	return nil
+}
+
+// NeedsEmbeddingResync reports whether any indexed scope needs re-embedding due to
+// an embedding model or configuration change.
+func (s *Store) NeedsEmbeddingResync() bool {
+	if !s.HasEmbedder() {
+		return false
+	}
+	return s.VerifyEmbeddingForScope("repo") != nil || s.VerifyEmbeddingForScope("github") != nil
+}
+
+// GetSyncState loads one named state document from sync_state ("repo" or "github").
+func (s *Store) GetSyncState(key string) (SyncStateRecord, bool, error) {
+	raw, err := s.SyncState.Get([]byte(key))
+	if err != nil {
+		return SyncStateRecord{}, false, err
+	}
+	if len(raw) == 0 {
+		return SyncStateRecord{}, false, nil
+	}
+	var rec SyncStateRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return SyncStateRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+// PutSyncState upserts one named state document in sync_state.
+func (s *Store) PutSyncState(key string, rec SyncStateRecord) error {
+	rec.SchemaVersion = SchemaVersion
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	id := []byte(key)
+	existing, err := s.SyncState.Get(id)
+	if err != nil {
+		return err
+	}
+	if len(existing) == 0 {
+		_, err = s.SyncState.Insert(id, raw)
+		return err
+	}
+	_, _, err = s.SyncState.Update(id, func([]byte) ([]byte, bool, error) {
+		return raw, true, nil
+	})
+	return err
+}
+
+// IndexStorageSummary captures TreeDB text-v2 storage diagnostics for status reporting.
+type IndexStorageSummary struct {
+	Collection          string `json:"collection"`
+	LiveDocuments       uint64 `json:"live_documents"`
+	DeletedDocuments    uint64 `json:"deleted_documents"`
+	PostingBlocks       uint64 `json:"posting_blocks"`
+	SealedPostingBlocks uint64 `json:"sealed_posting_blocks"`
+	MicroPostingBlocks  uint64 `json:"micro_posting_blocks"`
+	DeltaPostingBlocks  uint64 `json:"delta_posting_blocks"`
+	EncodedBytes        uint64 `json:"encoded_bytes"`
+}
+
+// StorageSummaries inspects TreeDB text-v2 storage stats across all indexed collections.
+func (s *Store) StorageSummaries() ([]IndexStorageSummary, error) {
+	cols := []*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments}
+	out := make([]IndexStorageSummary, 0, len(cols))
+	for _, col := range cols {
+		if col == nil {
+			continue
+		}
+		st, err := col.TextIndexStorageStats(TextIndexName)
+		if err != nil {
+			return nil, fmt.Errorf("text storage stats %s: %w", col.Meta().Name, err)
+		}
+		out = append(out, IndexStorageSummary{
+			Collection:          col.Meta().Name,
+			LiveDocuments:       st.V2LiveDocuments,
+			DeletedDocuments:    st.V2DeletedDocs,
+			PostingBlocks:       st.V2PostingBlocks,
+			SealedPostingBlocks: st.V2SealedPostingBlocks,
+			MicroPostingBlocks:  st.V2MicroPostingBlocks,
+			DeltaPostingBlocks:  st.V2DeltaPostingBlocks,
+			EncodedBytes:        st.EncodedBytes,
+		})
+	}
+	return out, nil
+}
+
+// DiskUsageBytes returns total on-disk bytes in the TreeDB directory.
+func (s *Store) DiskUsageBytes() int64 {
+	var total int64
+	_ = filepath.Walk(s.cfg.DBDir(), func(_ string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+// EncodeParentID escapes "#" in repo paths so they satisfy TreeDB chunking.ValidateParentID.
+func EncodeParentID(rawPath string) string {
+	if !utf8.ValidString(rawPath) {
+		rawPath = strings.ToValidUTF8(rawPath, "_")
+	}
+	s := strings.ReplaceAll(rawPath, "%", "%25")
+	s = strings.ReplaceAll(s, "#", "%23")
+	return s
+}

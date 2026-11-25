@@ -1,0 +1,213 @@
+package mcpserver_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+func postMCP(t *testing.T, client *http.Client, url string, payload any) map[string]any {
+	t.Helper()
+	b, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Post(url, "application/json", bytes.NewReader(b))
+	if err != nil {
+		t.Fatalf("POST %s: %v", url, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST %s status=%d body=%s", url, resp.StatusCode, string(raw))
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("decode response %q: %v", string(raw), err)
+	}
+	return out
+}
+
+func TestDaemonRealtimeWatchAndMCPTransports(t *testing.T) {
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "intro.md"), []byte("# Intro\n\nInitial photon waveguide note.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "-C", repoDir, "init", "-q")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, string(out))
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.SocketPath = filepath.Join(t.TempDir(), "mcp.sock")
+	cfg.DisableGitHub = true
+	cfg.WatchDebounce = 150 * time.Millisecond
+	cfg.MaintainInterval = 0
+
+	// Pick an ephemeral localhost port for Streamable HTTP test
+	tmpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.HTTPAddr = tmpLn.Addr().String()
+	_ = tmpLn.Close()
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+
+	d, err := daemon.New(st, daemon.Options{Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitBG := d.StartBackgroundSync(ctx)
+	srv := mcpserver.New(st, d)
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- d.Serve(ctx, srv)
+	}()
+
+	// Wait for HTTP /health to become ready
+	httpURL := "http://" + cfg.HTTPAddr
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	ready := false
+	for i := 0; i < 40; i++ {
+		if resp, err := httpClient.Get(httpURL + "/health"); err == nil && resp.StatusCode == http.StatusOK {
+			_ = resp.Body.Close()
+			ready = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("daemon HTTP server did not become ready at %s", httpURL)
+	}
+
+	// 1. Test Streamable HTTP MCP: initialize, tools/list, status, search_code
+	initResp := postMCP(t, httpClient, httpURL+"/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params":  map[string]any{"protocolVersion": "2025-03-26"},
+	})
+	if initResp["error"] != nil {
+		t.Fatalf("initialize error: %+v", initResp)
+	}
+
+	listResp := postMCP(t, httpClient, httpURL+"/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/list",
+	})
+	tools := listResp["result"].(map[string]any)["tools"].([]any)
+	if len(tools) != 8 {
+		t.Fatalf("expected 8 MCP tools, got %d", len(tools))
+	}
+
+	// 2. Test Stdio proxy over Unix socket (initialize + notification + search_code)
+	stdioIn := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"search_code","arguments":{"query":"photon waveguide"}}}`,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"status","arguments":{}}}`,
+	}, "\n") + "\n"
+	var stdioOut bytes.Buffer
+	if err := mcpserver.RunStdioProxy(ctx, cfg.SocketPath, nil, strings.NewReader(stdioIn), &stdioOut); err != nil {
+		t.Fatalf("RunStdioProxy: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(stdioOut.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 responses (notification produces none), got %d:\n%s", len(lines), stdioOut.String())
+	}
+	if !strings.Contains(lines[1], "intro.md") {
+		t.Fatalf("expected intro.md hit in stdio proxy search_code response: %s", lines[1])
+	}
+
+	// 3. Realtime fsnotify proof: create a brand-new markdown file -> poll MCP search_code
+	liveFile := filepath.Join(repoDir, "realtime_note.md")
+	if err := os.WriteFile(liveFile, []byte("# Realtime\n\nUnique token zirkonium_quasiparticle_9981 appeared.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	foundLive := false
+	for i := 0; i < 40; i++ {
+		callResp := postMCP(t, httpClient, httpURL+"/mcp", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      20 + i,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "search_code",
+				"arguments": map[string]any{"query": "zirkonium_quasiparticle_9981"},
+			},
+		})
+		raw, _ := json.Marshal(callResp)
+		if strings.Contains(string(raw), "realtime_note.md") {
+			foundLive = true
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if !foundLive {
+		t.Fatalf("fsnotify realtime sync did not index realtime_note.md within timeout")
+	}
+
+	// Delete the file -> verify fsnotify removes it cleanly
+	if err := os.Remove(liveFile); err != nil {
+		t.Fatal(err)
+	}
+	removedLive := false
+	for i := 0; i < 40; i++ {
+		callResp := postMCP(t, httpClient, httpURL+"/mcp", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      100 + i,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "search_code",
+				"arguments": map[string]any{"query": "zirkonium_quasiparticle_9981"},
+			},
+		})
+		raw, _ := json.Marshal(callResp)
+		if !strings.Contains(string(raw), "realtime_note.md") {
+			removedLive = true
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if !removedLive {
+		t.Fatalf("fsnotify realtime sync did not remove deleted realtime_note.md within timeout")
+	}
+
+	cancel()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("daemon Serve returned error: %v", err)
+	}
+	waitBG()
+}

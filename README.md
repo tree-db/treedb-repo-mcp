@@ -1,5 +1,120 @@
 # treedb-repo-mcp
 
-A thin, generic, realtime-synced Git repository + GitHub (issues, PRs, reviews, comments) search database and MCP server powered by [TreeDB (`snissn/gomap`)](https://github.com/snissn/gomap).
+A lightweight, generic **Model Context Protocol (MCP)** search server and realtime indexer for **any GitHub repository** — indexing both repository prose/source code and GitHub issues, pull requests, reviews, and comments directly into **TreeDB** (`github.com/snissn/gomap/TreeDB`).
 
-Status: initial bootstrap.
+## Features
+
+- **Zero external database or model required out of the box**: Full-text BM25F (`text-v2` with Block-Max WAND pruning, camelCase/snake_case identifier splitting, and exact phrase/proximity search) runs locally in embedded TreeDB.
+- **Optional Semantic Vector + Hybrid RRF search**: Plug in any OpenAI-compatible embedding endpoint (`openai_compat` — OpenAI, Ollama, vLLM, llama.cpp, LiteLLM, TEI) or TreeDB's `hashing` embedder via flags or env vars to unlock `mode: "hybrid"` and `mode: "vector"`.
+- **Smart corpus defaults**: Automatically indexes prose and code (`.md`, `.tex`, `.go`, `.py`, `.lean`, `.rs`, `.ts`, etc.) while excluding numeric data dumps, structured logs, and binaries (`.json`, `.jsonl`, `.csv`, `.tsv`, `.log`, `.npz`, `.f64le`, `.pdf`, `.png`, `.zip`, etc.) by default. Override with `--include-ext` / `--exclude-ext`.
+- **First-class GitHub metadata & bot filtering**: Indexes issues, PRs, issue comments, PR reviews, and inline review comments via GitHub GraphQL (auto-detecting `owner/repo` from `git remote origin` and authenticating via `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`). Exposes `exclude_bots`, `state`, `author`, `label`, `comment_kind`, `number_min/max`, and `updated_after/before` filters using TreeDB's `index_state_postfilter` strategy (no 4096-doc cap and zero full document scans).
+- **Near-realtime sync daemon**: Single read-write daemon per repository combines `fsnotify` filesystem watching (with `.git/HEAD` ref watching and automatic fallback polling), periodic incremental GitHub `updatedAt` polling, and periodic TreeDB text-v2 posting-block sealing/compaction.
+- **Dual MCP transports**:
+  - **Streamable HTTP** (`POST /mcp`, plus `GET /health` and `GET /status`) for remote or multi-client access.
+  - **Stdio proxy** (`treedb-repo-mcp mcp`) that multiplexes unlimited local MCP clients over a per-repo Unix domain socket (auto-starting the daemon if needed), plus `--readonly` direct stdio mode.
+
+## Install
+
+Requires Go 1.26+.
+
+```bash
+git clone https://github.com/snissn/treedb-repo-mcp.git
+cd treedb-repo-mcp
+go build -o treedb-repo-mcp ./cmd/treedb-repo-mcp
+```
+
+## Quickstart (Any GitHub Repository)
+
+### 1. One-shot initial sync
+
+```bash
+# Auto-detects owner/repo from origin remote and uses GITHUB_TOKEN / gh auth token
+./treedb-repo-mcp sync --repo /path/to/your/repo --data-dir ~/.local/share/treedb-repo-mcp/myrepo
+
+# Or skip GitHub and index only local repo files:
+./treedb-repo-mcp sync --repo /path/to/your/repo --no-github
+```
+
+### 2. Run the realtime daemon + Streamable HTTP MCP server
+
+```bash
+./treedb-repo-mcp daemon \
+  --repo /path/to/your/repo \
+  --data-dir ~/.local/share/treedb-repo-mcp/myrepo \
+  --http 127.0.0.1:7337
+```
+
+Check health & status:
+```bash
+curl -s http://127.0.0.1:7337/health
+curl -s http://127.0.0.1:7337/status | jq .
+```
+
+### 3. Optional: Enable Semantic Vector + Hybrid RRF Search
+
+Point at any OpenAI-compatible `/v1/embeddings` server (e.g., local Ollama, vLLM, or OpenAI):
+
+```bash
+export OPENAI_API_KEY="sk-..."
+./treedb-repo-mcp sync \
+  --repo /path/to/your/repo \
+  --embed-provider openai_compat \
+  --embed-url https://api.openai.com \
+  --embed-model text-embedding-3-small \
+  --embed-dims 1536 \
+  --embed-api-key-env OPENAI_API_KEY
+```
+
+Or via environment variables (`TREEDB_MCP_EMBED_PROVIDER`, `TREEDB_MCP_EMBED_DIMS`, `TREEDB_MCP_EMBED_URL`, `TREEDB_MCP_EMBED_MODEL`, `TREEDB_MCP_EMBED_API_KEY_ENV`).
+
+## Connecting MCP Clients
+
+### Stdio (Claude Desktop / Claude Code / Codex / Cursor)
+
+```json
+{
+  "mcpServers": {
+    "repo-search": {
+      "command": "/path/to/treedb-repo-mcp",
+      "args": [
+        "mcp",
+        "--repo", "/path/to/your/repo",
+        "--data-dir", "/path/to/your/data-dir"
+      ]
+    }
+  }
+}
+```
+
+### Streamable HTTP (Remote or Shared Server)
+
+```json
+{
+  "mcpServers": {
+    "repo-search": {
+      "url": "http://127.0.0.1:7337/mcp"
+    }
+  }
+}
+```
+
+## MCP Tools
+
+| Tool | Description | Key Filters / Parameters |
+| --- | --- | --- |
+| `search` | Unified search across repo code/docs, issues, PRs, and comments | `sources`, `mode` (`lexical`/`hybrid`/`vector`), `operator`, `query_mode`, `exclude_bots`, `top_k`, `max_per_parent`, `explain` |
+| `search_code` | Search chunked repository files with per-file collapse | `top_dir`, `sub_dir`, `ext`, `lang`, `path`, `path_prefix`, `mode`, `max_chunks_per_file`, `explain` |
+| `search_github` | Search GitHub issues, PRs, reviews, and comments | `scope`, `state`, `author`, `exclude_bots`, `label`, `comment_kind`, `number_min`, `number_max`, `updated_after`, `updated_before`, `max_per_thread` |
+| `phrase_search` | Exact phrase and proximity (`slop`) search via TreeDB text-v2 positions | `phrase`, `slop`, `collection` (`repo`/`gh_items`/`gh_comments`), `top_dir`, `ext`, `exclude_bots`, `state` |
+| `get_file_context` | Fetch indexed chunks for a path by `chunk_ordinal` (±1 neighbor) or `[start_line, end_line]` | `path`, `chunk_ordinal`, `start_line`, `end_line` |
+| `get_github_thread` | Reconstruct an issue/PR body + chronological comments/reviews | `number`, `exclude_bots`, `offset`, `limit` |
+| `sync_now` | Trigger immediate incremental repo sync, GitHub sync, and/or TreeDB maintenance | `repo`, `github`, `maintain` |
+| `status` | Report repo HEAD vs indexed HEAD, GitHub watermarks, daemon telemetry, disk usage, and TreeDB text-v2 sealed/micro block stats | *(none)* |
+
+## CLI Quick Query
+
+```bash
+./treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target code --ext md "bell inequality"
+./treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target github --exclude-bots "CHSH"
+./treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target phrase "elastic electron"
+```
