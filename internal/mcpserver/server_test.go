@@ -151,6 +151,12 @@ func TestDaemonRealtimeWatchAndMCPTransports(t *testing.T) {
 	if !strings.Contains(lines[1], "intro.md") {
 		t.Fatalf("expected intro.md hit in stdio proxy search_code response: %s", lines[1])
 	}
+	if !strings.Contains(lines[2], "stale_postings") || !strings.Contains(lines[2], "root_generation") {
+		t.Fatalf("expected O(1) stale_postings and root_generation in MCP status response: %s", lines[2])
+	}
+	if strings.Contains(lines[2], "encoded_bytes") {
+		t.Fatalf("expected full-scan encoded_bytes removed from MCP status response: %s", lines[2])
+	}
 
 	// 3. Realtime fsnotify proof: create a brand-new markdown file -> poll MCP search_code
 	liveFile := filepath.Join(repoDir, "realtime_note.md")
@@ -278,5 +284,29 @@ func TestDaemonStatusStorageCacheInvalidation(t *testing.T) {
 	s3 := d.Status()
 	if s3.Collections[0].LiveDocuments != 3 {
 		t.Fatalf("expected 3 live repo docs after recovery, got %+v", s3.Collections)
+	}
+	if s3.DiskUsageBytes <= 0 {
+		t.Fatalf("expected positive cached DiskUsageBytes, got %d", s3.DiskUsageBytes)
+	}
+
+	// Delete a file, sync, and verify StalePostings & DeletedDocuments reflect O(1) TextIndexStatus,
+	// then maintain and verify StalePostings clears and RootGeneration advances.
+	if err := os.Remove(filepath.Join(repoDir, "c.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.TriggerSync(ctx, true, false, false); err != nil {
+		t.Fatalf("delete TriggerSync: %v", err)
+	}
+	sDel := d.Status()
+	if sDel.Collections[0].LiveDocuments != 2 || sDel.Collections[0].DeletedDocuments == 0 || sDel.Collections[0].StalePostings == 0 {
+		t.Fatalf("expected O(1) deleted/stale counts after delete, got %+v", sDel.Collections[0])
+	}
+	genBefore := sDel.Collections[0].RootGeneration
+	if _, err := d.TriggerSync(ctx, false, false, true); err != nil {
+		t.Fatalf("maintain TriggerSync: %v", err)
+	}
+	sMaint := d.Status()
+	if sMaint.Collections[0].LiveDocuments != 2 || sMaint.Collections[0].DeletedDocuments != 0 || sMaint.Collections[0].MicroPostingBlocks != 0 || sMaint.Collections[0].StalePostings != 0 || sMaint.Collections[0].SealedPostingBlocks == 0 || sMaint.Collections[0].RootGeneration <= genBefore {
+		t.Fatalf("expected sealed O(1) counts and advanced root_generation (>%d) after maintain, got %+v", genBefore, sMaint.Collections[0])
 	}
 }

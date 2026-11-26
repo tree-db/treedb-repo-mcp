@@ -141,7 +141,6 @@ type Daemon struct {
 	storageMu         sync.Mutex
 	storageCacheValid bool
 	storageCacheGen   uint64
-	storageCacheCols  []store.IndexStorageSummary
 	storageCacheDisk  int64
 }
 
@@ -222,22 +221,29 @@ func (d *Daemon) currentStorageGen() uint64 {
 	return gen
 }
 
-func (d *Daemon) cachedStorageSnapshot() ([]store.IndexStorageSummary, int64) {
+func (d *Daemon) cachedDiskUsageBytes() int64 {
 	d.storageMu.Lock()
 	defer d.storageMu.Unlock()
 
 	genBefore := d.currentStorageGen()
 	if d.storageCacheValid && d.storageCacheGen == genBefore {
-		return append([]store.IndexStorageSummary(nil), d.storageCacheCols...), d.storageCacheDisk
+		return d.storageCacheDisk
 	}
-	cols, err := d.store.StorageSummaries()
 	diskBytes := d.store.DiskUsageBytes()
 	genAfter := d.currentStorageGen()
-	if err == nil && genAfter == genBefore {
+	if genAfter == genBefore {
 		d.storageCacheValid = true
 		d.storageCacheGen = genAfter
-		d.storageCacheCols = append([]store.IndexStorageSummary(nil), cols...)
 		d.storageCacheDisk = diskBytes
+	}
+	return diskBytes
+}
+
+func (d *Daemon) cachedStorageSnapshot() ([]store.IndexStorageSummary, int64) {
+	diskBytes := d.cachedDiskUsageBytes()
+	cols, err := d.store.StorageSummaries()
+	if err != nil {
+		d.logf("[daemon] storage summaries error: %v", err)
 	}
 	return cols, diskBytes
 }

@@ -662,7 +662,7 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        "status",
-			Description: "Report repository HEAD vs indexed HEAD, GitHub sync watermarks, daemon watcher/poller health, embedding config, disk usage, and TreeDB text-v2 storage statistics (sealed vs micro/delta posting blocks).",
+			Description: "Report repository HEAD vs indexed HEAD, GitHub sync watermarks, daemon watcher/poller health, embedding config, disk usage, and O(1) TreeDB text-v2 index status counters (sealed vs micro/delta posting blocks, stale postings, and root generation).",
 			InputSchema: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},

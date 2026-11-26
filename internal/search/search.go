@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
@@ -658,27 +657,25 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			IndexName:          store.TextIndexName,
 			Phrase:             phraseQ,
 			TopK:               topK,
-			CandidateLimit:     32768,
+			CandidateLimit:     4096,
 			MaxPostingsScanned: 262144,
 			IncludeDocuments:   true,
 			Explain:            true,
 		})
-		if err == nil {
-			resp.Explain = tResp.Explain
-			resp.TextStats = &tResp.Stats
-			hits := decodeTextResultsForCollection(col.Meta().Name, tResp.Results, opts.Phrase)
-			if col == e.store.RepoChunks {
-				hits = collapseCodeHits(hits, topK, maxPerParent)
-			} else if col == e.store.GHComments {
-				hits = collapseHitsByThread(hits, topK, maxPerParent)
-			}
-			resp.Hits = hits
-			resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
-			return resp, nil
-		}
-		if !strings.Contains(err.Error(), "exceeded bounded phrase candidate generation") {
+		if err != nil {
 			return resp, err
 		}
+		resp.Explain = tResp.Explain
+		resp.TextStats = &tResp.Stats
+		hits := decodeTextResultsForCollection(col.Meta().Name, tResp.Results, opts.Phrase)
+		if col == e.store.RepoChunks {
+			hits = collapseCodeHits(hits, topK, maxPerParent)
+		} else if col == e.store.GHComments {
+			hits = collapseHitsByThread(hits, topK, maxPerParent)
+		}
+		resp.Hits = hits
+		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+		return resp, nil
 	}
 
 	hOpts := collections.HybridSearchOptions{
@@ -688,6 +685,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			IndexName:          store.TextIndexName,
 			Phrase:             phraseQ,
 			CandidateLimit:     4096,
+			MaxPostingsScanned: 262144,
 			IncludeTextMatches: true,
 		},
 		MaxChunksPerParent: maxPerParent,
@@ -698,59 +696,11 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		hOpts.ScalarFilterStrategy = collections.HybridScalarFilterStrategyIndexStatePostfilter
 	}
 	hResp, err := col.SearchHybrid(hOpts)
-	if err == nil {
-		resp.HybridStats = &hResp.Stats
-		resp.Hits = decodeHybridResultsForCollection(col.Meta().Name, hResp.Results, opts.Phrase)
-		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
-		return resp, nil
-	}
-	if !strings.Contains(err.Error(), "exceeded bounded phrase candidate generation") {
+	if err != nil {
 		return resp, err
 	}
-
-	// High-document-frequency fallback: when even the rarest term in the phrase
-	// exceeds TreeDB's bounded positional phrase candidate cap, run Block-Max WAND
-	// Operator=AND over sealed posting blocks and verify the exact ordered phrase
-	// (within slop) on the top ranked candidates.
-	poolTopK := min(200, max(64, topK*12))
-	andOpts := collections.HybridSearchOptions{
-		Context: ctx,
-		TopK:    poolTopK,
-		Text: &collections.HybridTextQuery{
-			IndexName:          store.TextIndexName,
-			Query:              opts.Phrase,
-			Operator:           collections.TextSearchOperatorAND,
-			CandidateLimit:     4096,
-			IncludeTextMatches: true,
-		},
-		MaxChunksPerParent: maxPerParent,
-		IncludeDocuments:   true,
-	}
-	if len(leaves) > 0 {
-		andOpts.ScalarFilter = buildScalarFilter(leaves)
-		andOpts.ScalarFilterStrategy = collections.HybridScalarFilterStrategyIndexStatePostfilter
-	}
-	andResp, andErr := col.SearchHybrid(andOpts)
-	if andErr != nil {
-		return resp, andErr
-	}
-	phraseTerms := tokenizeSimpleAlphaNum(opts.Phrase)
-	matched := make([]collections.HybridSearchResult, 0, topK)
-	for _, r := range andResp.Results {
-		if len(r.Document) == 0 {
-			continue
-		}
-		if docMatchesPhrase(col.Meta().Name, r.Document, phraseTerms, max(0, opts.Slop)) {
-			r.Rank = len(matched) + 1
-			matched = append(matched, r)
-			if len(matched) >= topK {
-				break
-			}
-		}
-	}
-	resp.HybridStats = &andResp.Stats
-	resp.Notes = append(resp.Notes, "phrase_verified_via_and_candidates_high_df")
-	resp.Hits = decodeHybridResultsForCollection(col.Meta().Name, matched, opts.Phrase)
+	resp.HybridStats = &hResp.Stats
+	resp.Hits = decodeHybridResultsForCollection(col.Meta().Name, hResp.Results, opts.Phrase)
 	resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 	return resp, nil
 }
@@ -1685,101 +1635,6 @@ func filterGitHubHits(hits []Hit, opts GitHubOptions, scope string, afterUnix in
 		out = append(out, h)
 	}
 	return out
-}
-
-var conservativeStopWordSet = func() map[string]struct{} {
-	m := make(map[string]struct{}, len(store.ConservativeStopWords))
-	for _, w := range store.ConservativeStopWords {
-		m[strings.ToLower(w)] = struct{}{}
-	}
-	return m
-}()
-
-func tokenizeSimpleAlphaNum(s string) []string {
-	var out []string
-	var cur strings.Builder
-	flush := func() {
-		if cur.Len() == 0 {
-			return
-		}
-		tok := cur.String()
-		cur.Reset()
-		if _, stop := conservativeStopWordSet[tok]; !stop {
-			out = append(out, tok)
-		}
-	}
-	for _, r := range s {
-		if r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) {
-			cur.WriteRune(unicode.ToLower(r))
-		} else {
-			flush()
-		}
-	}
-	flush()
-	return out
-}
-
-func textMatchesPhrase(text string, phraseTerms []string, slop int) bool {
-	if len(phraseTerms) == 0 {
-		return false
-	}
-	tokens := tokenizeSimpleAlphaNum(text)
-	if len(tokens) < len(phraseTerms) {
-		return false
-	}
-	var matchFrom func(ti, prevPos int) bool
-	matchFrom = func(ti, prevPos int) bool {
-		if ti == len(phraseTerms) {
-			return true
-		}
-		limit := min(len(tokens)-1, prevPos+1+slop)
-		for j := prevPos + 1; j <= limit; j++ {
-			if tokens[j] == phraseTerms[ti] && matchFrom(ti+1, j) {
-				return true
-			}
-		}
-		return false
-	}
-	first := phraseTerms[0]
-	for i := 0; i < len(tokens); i++ {
-		if tokens[i] == first && matchFrom(1, i) {
-			return true
-		}
-	}
-	return false
-}
-
-func docMatchesPhrase(colName string, raw []byte, phraseTerms []string, slop int) bool {
-	switch colName {
-	case store.ColRepoChunks:
-		var d repoChunkDoc
-		if json.Unmarshal(raw, &d) != nil {
-			return false
-		}
-		return textMatchesPhrase(d.Title, phraseTerms, slop) ||
-			textMatchesPhrase(d.Heading, phraseTerms, slop) ||
-			textMatchesPhrase(d.Path, phraseTerms, slop) ||
-			textMatchesPhrase(d.Body, phraseTerms, slop)
-	case store.ColGHItems:
-		var d ghItemDoc
-		if json.Unmarshal(raw, &d) != nil {
-			return false
-		}
-		return textMatchesPhrase(d.Title, phraseTerms, slop) ||
-			textMatchesPhrase(d.LabelsText, phraseTerms, slop) ||
-			textMatchesPhrase(d.FilesChanged, phraseTerms, slop) ||
-			textMatchesPhrase(d.Body, phraseTerms, slop)
-	case store.ColGHComments:
-		var d ghCommentDoc
-		if json.Unmarshal(raw, &d) != nil {
-			return false
-		}
-		return textMatchesPhrase(d.ParentTitle, phraseTerms, slop) ||
-			textMatchesPhrase(d.ReviewPath, phraseTerms, slop) ||
-			textMatchesPhrase(d.Body, phraseTerms, slop)
-	default:
-		return textMatchesPhrase(string(raw), phraseTerms, slop)
-	}
 }
 
 type textChunkSpan struct {

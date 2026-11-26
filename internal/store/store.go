@@ -118,17 +118,17 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 			ReadOnly:               true,
 			DisableBackgroundPrune: true,
 		}
-		backend, closeFn, _, _, err = treedb.OpenBackendWithCachedLeafLogStatsAndDeferredVectorBuildMaintenance(opts)
+		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			return nil, fmt.Errorf("open treedb read-only %q: %w", dbDir, err)
 		}
 	} else {
 		// Open via the top-level TreeDB wrapper so the value-log appender is wired
 		// (handling documents > 4 KiB cleanly with Snappy compression).
-		// - Lexical-only mode uses ProfileNoWALFast (IntegrityVerify, no command_wal_v2)
-		//   so MaintainTextIndexes can seal text-v2 posting blocks and compact storage.
+		// - Lexical-only mode uses ProfileNoWALFast (IntegrityVerify, no command_wal_v2).
 		// - Embedding/vector mode uses ProfileCommandWALDurable as required by TreeDB
 		//   column_store + column_graph vector indexes.
+		// MaintainTextIndexes runs uniformly across both durability profiles.
 		profile := treedb.ProfileNoWALFast
 		if cfg.Embedding.Enabled() {
 			profile = treedb.ProfileCommandWALDurable
@@ -140,7 +140,7 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 		opts.ValueLog.PointerThreshold = 512
 		opts.BackgroundCheckpointInterval = -1
 		opts.BackgroundCheckpointIdleDuration = -1
-		backend, closeFn, _, _, err = treedb.OpenBackendWithCachedLeafLogStatsAndDeferredVectorBuildMaintenance(opts)
+		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			return nil, fmt.Errorf("open treedb %q: %w", dbDir, err)
 		}
@@ -227,13 +227,9 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 		Force:                force,
 		RunStorageCompaction: compact,
 	}
-	var stats collections.TextIndexMaintenanceManagerStats
-	if !s.backend.CommandWALEnabled() {
-		var err error
-		stats, err = s.manager.MaintainTextIndexes(ctx, opts)
-		if err != nil {
-			return stats, err
-		}
+	stats, err := s.manager.MaintainTextIndexes(ctx, opts)
+	if err != nil {
+		return stats, err
 	}
 	if s.HasEmbedder() {
 		for _, col := range []*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments} {
@@ -544,7 +540,7 @@ func (s *Store) PutSyncState(key string, rec SyncStateRecord) error {
 	return err
 }
 
-// IndexStorageSummary captures TreeDB text-v2 storage diagnostics for status reporting.
+// IndexStorageSummary captures O(1) TreeDB text-v2 index status counters for status reporting.
 type IndexStorageSummary struct {
 	Collection          string `json:"collection"`
 	LiveDocuments       uint64 `json:"live_documents"`
@@ -553,10 +549,11 @@ type IndexStorageSummary struct {
 	SealedPostingBlocks uint64 `json:"sealed_posting_blocks"`
 	MicroPostingBlocks  uint64 `json:"micro_posting_blocks"`
 	DeltaPostingBlocks  uint64 `json:"delta_posting_blocks"`
-	EncodedBytes        uint64 `json:"encoded_bytes"`
+	StalePostings       uint64 `json:"stale_postings"`
+	RootGeneration      uint64 `json:"root_generation"`
 }
 
-// StorageSummaries inspects TreeDB text-v2 storage stats across all indexed collections.
+// StorageSummaries inspects O(1) TreeDB text-v2 index status counters across all indexed collections.
 func (s *Store) StorageSummaries() ([]IndexStorageSummary, error) {
 	cols := []*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments}
 	out := make([]IndexStorageSummary, 0, len(cols))
@@ -564,19 +561,23 @@ func (s *Store) StorageSummaries() ([]IndexStorageSummary, error) {
 		if col == nil {
 			continue
 		}
-		st, err := col.TextIndexStorageStats(TextIndexName)
+		st, err := col.TextIndexStatus(TextIndexName)
 		if err != nil {
-			return nil, fmt.Errorf("text storage stats %s: %w", col.Meta().Name, err)
+			return nil, fmt.Errorf("text index status %s: %w", col.Meta().Name, err)
+		}
+		if !st.Ready || st.FailClosed {
+			return nil, fmt.Errorf("text index status %s unavailable (ready=%v fail_closed=%v reason=%q)", col.Meta().Name, st.Ready, st.FailClosed, st.FailClosedReason)
 		}
 		out = append(out, IndexStorageSummary{
 			Collection:          col.Meta().Name,
-			LiveDocuments:       st.V2LiveDocuments,
-			DeletedDocuments:    st.V2DeletedDocs,
-			PostingBlocks:       st.V2PostingBlocks,
-			SealedPostingBlocks: st.V2SealedPostingBlocks,
-			MicroPostingBlocks:  st.V2MicroPostingBlocks,
-			DeltaPostingBlocks:  st.V2DeltaPostingBlocks,
-			EncodedBytes:        st.EncodedBytes,
+			LiveDocuments:       st.LiveDocuments,
+			DeletedDocuments:    st.DeletedDocuments,
+			PostingBlocks:       st.PostingBlocks,
+			SealedPostingBlocks: st.SealedPostingBlocks,
+			MicroPostingBlocks:  st.MicroPostingBlocks,
+			DeltaPostingBlocks:  st.DeltaPostingBlocks,
+			StalePostings:       st.StalePostings,
+			RootGeneration:      st.RootGeneration,
 		})
 	}
 	return out, nil

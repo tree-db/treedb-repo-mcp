@@ -4,7 +4,7 @@ go 1.26.3
 
 require (
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/snissn/gomap v0.6.2-0.20261125210201-5f194efd8428
+	github.com/snissn/gomap v0.6.2-0.20261126065831-3a5ae393a135
 )
 
 require (

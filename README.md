@@ -4,11 +4,11 @@ A lightweight, generic **Model Context Protocol (MCP)** search server and realti
 
 ## Features
 
-- **Zero external database or model required out of the box**: Full-text BM25F (`text-v2` with Block-Max WAND pruning, camelCase/snake_case identifier splitting, and exact phrase/proximity search) runs locally in embedded TreeDB.
-- **Optional Semantic Vector + Hybrid RRF search**: Plug in any OpenAI-compatible embedding endpoint (`openai_compat` — OpenAI, Ollama, vLLM, llama.cpp, LiteLLM, TEI) or TreeDB's `hashing` embedder via flags or env vars to unlock `mode: "hybrid"` and `mode: "vector"`.
+- **Zero external database or model required out of the box**: Full-text BM25F (`text-v2` with Block-Max WAND pruning, camelCase/snake_case identifier splitting, bounded analyzer tokens via `MaxTokenBytes` default 256 with phrase-gap preservation, and native streaming Block-Max WAND exact phrase/proximity search with zero app-side fallback) runs locally in embedded TreeDB.
+- **Optional Semantic Vector + Hybrid RRF search**: Plug in any OpenAI-compatible embedding endpoint (`openai_compat` — OpenAI, Ollama, vLLM, llama.cpp, LiteLLM, TEI) or TreeDB's `hashing` embedder via flags or env vars to unlock `mode: "hybrid"` and `mode: "vector"` (running under `ProfileCommandWALDurable` with full unified `MaintainTextIndexes` posting-block sealing and storage compaction).
 - **Smart corpus defaults**: Automatically indexes prose and code (`.md`, `.tex`, `.go`, `.py`, `.lean`, `.rs`, `.ts`, etc.) while excluding numeric data dumps, structured logs, and binaries (`.json`, `.jsonl`, `.csv`, `.tsv`, `.log`, `.npz`, `.f64le`, `.pdf`, `.png`, `.zip`, etc.) by default. Override with `--include-ext` / `--exclude-ext`.
 - **First-class GitHub metadata & bot filtering**: Indexes issues, PRs, issue comments, PR reviews, and inline review comments via GitHub GraphQL (auto-detecting `owner/repo` from `git remote origin` and authenticating via `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`). Exposes `exclude_bots`, `state`, `author`, `label`, `comment_kind`, `number_min/max`, and `updated_after/before` filters using TreeDB's `index_state_postfilter` strategy (no 4096-doc cap and zero full document scans).
-- **Near-realtime sync daemon**: Single read-write daemon per repository combines `fsnotify` filesystem watching (with `.git/HEAD` ref watching and automatic fallback polling), periodic incremental GitHub `updatedAt` polling, and periodic TreeDB text-v2 posting-block sealing/compaction.
+- **Near-realtime sync daemon**: Single read-write daemon per repository combines `fsnotify` filesystem watching (with `.git/HEAD` ref watching and automatic fallback polling), periodic incremental GitHub `updatedAt` polling, and unified periodic TreeDB `MaintainTextIndexes` posting-block sealing/compaction across both `ProfileNoWALFast` and `ProfileCommandWALDurable`.
 - **Dual MCP transports**:
   - **Streamable HTTP** (`POST /mcp`, plus `GET /health` and `GET /status`) for remote or multi-client access.
   - **Stdio proxy** (`treedb-repo-mcp mcp`) that multiplexes unlimited local MCP clients over a per-repo Unix domain socket (auto-starting the daemon if needed), plus `--readonly` direct stdio mode.
@@ -105,11 +105,11 @@ Or via environment variables (`TREEDB_MCP_EMBED_PROVIDER`, `TREEDB_MCP_EMBED_DIM
 | `search` | Unified search across repo code/docs, issues, PRs, and comments | `sources`, `mode` (`lexical`/`hybrid`/`vector`), `operator`, `query_mode`, `exclude_bots`, `top_k`, `max_per_parent`, `explain` |
 | `search_code` | Search chunked repository files with per-file collapse | `top_dir`, `sub_dir`, `ext`, `lang`, `path`, `path_prefix`, `mode`, `max_chunks_per_file`, `explain` |
 | `search_github` | Search GitHub issues, PRs, reviews, and comments | `scope`, `state`, `author`, `exclude_bots`, `label`, `comment_kind`, `number_min`, `number_max`, `updated_after`, `updated_before`, `max_per_thread` |
-| `phrase_search` | Exact phrase and proximity (`slop`) search via TreeDB text-v2 positions | `phrase`, `slop`, `collection` (`repo`/`gh_items`/`gh_comments`), `top_dir`, `ext`, `exclude_bots`, `state` |
+| `phrase_search` | Native streaming Block-Max WAND exact phrase and proximity (`slop`) search via TreeDB text-v2 positions (zero app-side fallback) | `phrase`, `slop`, `collection` (`repo`/`gh_items`/`gh_comments`), `top_dir`, `ext`, `exclude_bots`, `state` |
 | `get_file_context` | Fetch indexed chunks for a path by `chunk_ordinal` (±1 neighbor) or `[start_line, end_line]` | `path`, `chunk_ordinal`, `start_line`, `end_line` |
 | `get_github_thread` | Reconstruct an issue/PR body + chronological comments/reviews | `number`, `exclude_bots`, `offset`, `limit` |
 | `sync_now` | Trigger immediate incremental repo sync, GitHub sync, and/or TreeDB maintenance | `repo`, `github`, `maintain` |
-| `status` | Report repo HEAD vs indexed HEAD, GitHub watermarks, daemon telemetry, disk usage, and TreeDB text-v2 sealed/micro block stats | *(none)* |
+| `status` | Report repo HEAD vs indexed HEAD, GitHub watermarks, daemon telemetry, cached disk usage, and O(1) TreeDB text-v2 index status counters (`live_documents`, `deleted_documents`, `posting_blocks`, `sealed_posting_blocks`, `micro_posting_blocks`, `delta_posting_blocks`, `stale_postings`, `root_generation`; no full-scan `encoded_bytes`) | *(none)* |
 
 ## CLI Quick Query
 
