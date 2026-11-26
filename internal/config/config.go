@@ -117,6 +117,9 @@ type Config struct {
 	ChunkSizeRunes     int             `json:"chunk_size_runes"`
 	ChunkOverlapRunes  int             `json:"chunk_overlap_runes"`
 	WatchDebounce      time.Duration   `json:"watch_debounce"`
+	GitPollInterval    time.Duration   `json:"git_poll_interval,omitempty"`
+	GitRemote          string          `json:"git_remote,omitempty"`
+	GitBranch          string          `json:"git_branch,omitempty"`
 	GitHubPollInterval time.Duration   `json:"github_poll_interval"`
 	MaintainInterval   time.Duration   `json:"maintain_interval"`
 	DisableGitHub      bool            `json:"disable_github"`
@@ -158,10 +161,44 @@ func DefaultConfig(repoDir string) (Config, error) {
 		ChunkSizeRunes:     3000,
 		ChunkOverlapRunes:  300,
 		WatchDebounce:      1200 * time.Millisecond,
+		GitPollInterval:    60 * time.Second,
 		GitHubPollInterval: 60 * time.Second,
 		MaintainInterval:   5 * time.Minute,
 		BotLogins:          DefaultBotLogins(),
 	}, nil
+}
+
+// ValidateGitPoll checks that optional remote git polling settings are safe.
+func (c Config) ValidateGitPoll() error {
+	if c.GitPollInterval < 0 {
+		return fmt.Errorf("git_poll_interval must be >= 0, got %s", c.GitPollInterval)
+	}
+	if err := validateGitRefArg("git_remote", c.GitRemote); err != nil {
+		return err
+	}
+	if err := validateGitRefArg("git_branch", c.GitBranch); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateGitRefArg(field, value string) error {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return nil
+	}
+	if strings.HasPrefix(v, "-") {
+		return fmt.Errorf("%s %q must not start with '-'", field, value)
+	}
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return fmt.Errorf("%s %q must not contain whitespace or control characters", field, value)
+		}
+		if r == ':' {
+			return fmt.Errorf("%s %q must not contain ':'", field, value)
+		}
+	}
+	return nil
 }
 
 // DBDir returns the TreeDB storage directory under DataDir.

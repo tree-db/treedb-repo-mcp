@@ -650,7 +650,7 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        "sync_now",
-			Description: "Trigger an immediate incremental repository sync, GitHub updatedAt sync, and/or TreeDB text-v2 maintenance/compaction on the live daemon.",
+			Description: "Trigger an immediate incremental repository sync (including safe remote fast-forward when git polling is enabled), GitHub updatedAt sync, and/or TreeDB text-v2 maintenance/compaction on the live daemon.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

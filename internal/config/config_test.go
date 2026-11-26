@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestParseGitHubRemoteURL(t *testing.T) {
 	cases := []struct {
@@ -35,5 +38,34 @@ func TestClassifyRepoFileExcludesNumericAndBinary(t *testing.T) {
 	}
 	if !cfg.IsBotLogin("coderabbitai[bot]") || !cfg.IsBotLogin("chatgpt-codex-connector") || cfg.IsBotLogin("snissn") {
 		t.Fatalf("bot login classification mismatch")
+	}
+}
+
+func TestDefaultConfigEnablesGitPollAndValidatesArgs(t *testing.T) {
+	cfg, err := DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	if cfg.GitPollInterval != 60*time.Second {
+		t.Fatalf("expected default GitPollInterval=60s, got %s", cfg.GitPollInterval)
+	}
+	if err := cfg.ValidateGitPoll(); err != nil {
+		t.Fatalf("ValidateGitPoll default: %v", err)
+	}
+
+	badCases := []Config{
+		{GitPollInterval: -1 * time.Second},
+		{GitPollInterval: time.Minute, GitRemote: "--upload-pack=evil"},
+		{GitPollInterval: time.Minute, GitBranch: "-main"},
+		{GitPollInterval: time.Minute, GitRemote: "origin extra"},
+		{GitPollInterval: time.Minute, GitBranch: "main\nextra"},
+		{GitPollInterval: time.Minute, GitRemote: "ext::sh"},
+		{GitPollInterval: time.Minute, GitBranch: "main:refs/heads/other"},
+		{GitPollInterval: time.Minute, GitBranch: "main\x00bad"},
+	}
+	for i, tc := range badCases {
+		if err := tc.ValidateGitPoll(); err == nil {
+			t.Fatalf("case %d (%+v): expected ValidateGitPoll error, got nil", i, tc)
+		}
 	}
 }

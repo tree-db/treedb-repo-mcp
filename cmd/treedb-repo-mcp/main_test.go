@@ -1,0 +1,78 @@
+package main
+
+import (
+	"flag"
+	"slices"
+	"testing"
+	"time"
+)
+
+func TestGitPollFlagsAndDaemonAutoStartArgs(t *testing.T) {
+	repoDir := t.TempDir()
+
+	// 1. Default flags enable --git-poll 1m0s and propagate it to auto-started daemon.
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf commonFlags
+	bindCommonFlags(fs, &cf)
+	if err := fs.Parse([]string{"--repo", repoDir}); err != nil {
+		t.Fatalf("parse default flags: %v", err)
+	}
+	cfg, err := cf.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig default: %v", err)
+	}
+	if cfg.GitPollInterval != 60*time.Second {
+		t.Fatalf("expected default GitPollInterval=60s, got %s", cfg.GitPollInterval)
+	}
+	args := cf.daemonAutoStartArgs(cfg)
+	idx := slices.Index(args, "--git-poll")
+	if idx < 0 || idx+1 >= len(args) || args[idx+1] != "1m0s" {
+		t.Fatalf("expected --git-poll 1m0s in auto-start args, got %v", args)
+	}
+
+	// 2. Explicit --git-poll 0 propagates 0s and omits --git-remote / --git-branch.
+	fs2 := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf2 commonFlags
+	bindCommonFlags(fs2, &cf2)
+	if err := fs2.Parse([]string{"--repo", repoDir, "--git-poll", "0", "--git-remote", "upstream", "--git-branch", "main"}); err != nil {
+		t.Fatalf("parse disabled flags: %v", err)
+	}
+	cfg2, err := cf2.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig disabled: %v", err)
+	}
+	if cfg2.GitPollInterval != 0 {
+		t.Fatalf("expected GitPollInterval=0, got %s", cfg2.GitPollInterval)
+	}
+	args2 := cf2.daemonAutoStartArgs(cfg2)
+	idx2 := slices.Index(args2, "--git-poll")
+	if idx2 < 0 || idx2+1 >= len(args2) || args2[idx2+1] != "0s" {
+		t.Fatalf("expected --git-poll 0s in auto-start args, got %v", args2)
+	}
+	if slices.Contains(args2, "--git-remote") || slices.Contains(args2, "--git-branch") {
+		t.Fatalf("expected --git-remote/--git-branch omitted when disabled, got %v", args2)
+	}
+
+	// 3. Explicit --git-poll 30s --git-remote upstream --git-branch release propagates all three.
+	fs3 := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf3 commonFlags
+	bindCommonFlags(fs3, &cf3)
+	if err := fs3.Parse([]string{"--repo", repoDir, "--git-poll", "30s", "--git-remote", "upstream", "--git-branch", "release"}); err != nil {
+		t.Fatalf("parse custom flags: %v", err)
+	}
+	cfg3, err := cf3.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig custom: %v", err)
+	}
+	args3 := cf3.daemonAutoStartArgs(cfg3)
+	for k, want := range map[string]string{
+		"--git-poll":   "30s",
+		"--git-remote": "upstream",
+		"--git-branch": "release",
+	} {
+		i := slices.Index(args3, k)
+		if i < 0 || i+1 >= len(args3) || args3[i+1] != want {
+			t.Fatalf("expected %s %s in auto-start args, got %v", k, want, args3)
+		}
+	}
+}

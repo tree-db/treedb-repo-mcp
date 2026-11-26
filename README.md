@@ -8,7 +8,7 @@ A lightweight, generic **Model Context Protocol (MCP)** search server and realti
 - **Optional Semantic Vector + Hybrid RRF search**: Plug in any OpenAI-compatible embedding endpoint (`openai_compat` — OpenAI, Ollama, vLLM, llama.cpp, LiteLLM, TEI) or TreeDB's `hashing` embedder via flags or env vars to unlock `mode: "hybrid"` and `mode: "vector"` (running under `ProfileCommandWALDurable` with full unified `MaintainTextIndexes` posting-block sealing and storage compaction).
 - **Smart corpus defaults**: Automatically indexes prose and code (`.md`, `.tex`, `.go`, `.py`, `.lean`, `.rs`, `.ts`, etc.) while excluding numeric data dumps, structured logs, and binaries (`.json`, `.jsonl`, `.csv`, `.tsv`, `.log`, `.npz`, `.f64le`, `.pdf`, `.png`, `.zip`, etc.) by default. Override with `--include-ext` / `--exclude-ext`.
 - **First-class GitHub metadata & bot filtering**: Indexes issues, PRs, issue comments, PR reviews, and inline review comments via GitHub GraphQL (auto-detecting `owner/repo` from `git remote origin` and authenticating via `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`). Exposes `exclude_bots`, `state`, `author`, `label`, `comment_kind`, `number_min/max`, and `updated_after/before` filters using TreeDB's `index_state_postfilter` strategy (no 4096-doc cap and zero full document scans).
-- **Near-realtime sync daemon**: Single read-write daemon per repository combines `fsnotify` filesystem watching (with `.git/HEAD` ref watching and automatic fallback polling), periodic incremental GitHub `updatedAt` polling, and unified periodic TreeDB `MaintainTextIndexes` posting-block sealing/compaction across both `ProfileNoWALFast` and `ProfileCommandWALDurable`.
+- **Near-realtime eventually-consistent sync daemon**: Single read-write daemon per repository combines `fsnotify` filesystem watching (with `.git/HEAD` ref watching and automatic fallback polling), automatic periodic remote git fetch + safe fast-forward polling (`--git-poll`, default `60s`, fail-closed on dirty/detached/untracked-branch/diverged checkouts; `--git-poll 0` to disable), periodic incremental GitHub `updatedAt` polling (`--gh-poll`, default `60s`), and unified periodic TreeDB `MaintainTextIndexes` posting-block sealing/compaction across both `ProfileNoWALFast` and `ProfileCommandWALDurable`.
 - **Dual MCP transports**:
   - **Streamable HTTP** (`POST /mcp`, plus `GET /health` and `GET /status`) for remote or multi-client access.
   - **Stdio proxy** (`treedb-repo-mcp mcp`) that multiplexes unlimited local MCP clients over a per-repo Unix domain socket (auto-starting the daemon if needed), plus `--readonly` direct stdio mode.
@@ -43,6 +43,8 @@ go build -o treedb-repo-mcp ./cmd/treedb-repo-mcp
   --data-dir ~/.local/share/treedb-repo-mcp/myrepo \
   --http 127.0.0.1:7337
 ```
+
+By default the daemon polls the checked-out branch's upstream remote every `60s` (`--git-poll 1m`), safely fast-forwarding clean checkouts (`git merge --ff-only`) and immediately indexing new commits while skipping dirty, detached, unpushed-branch, or diverged checkouts without modifying local work. Pass `--git-remote` / `--git-branch` to pin a specific target, or `--git-poll 0` to disable remote git polling.
 
 Check health & status:
 ```bash
@@ -108,8 +110,8 @@ Or via environment variables (`TREEDB_MCP_EMBED_PROVIDER`, `TREEDB_MCP_EMBED_DIM
 | `phrase_search` | Native streaming Block-Max WAND exact phrase and proximity (`slop`) search via TreeDB text-v2 positions (zero app-side fallback) | `phrase`, `slop`, `collection` (`repo`/`gh_items`/`gh_comments`), `top_dir`, `ext`, `exclude_bots`, `state` |
 | `get_file_context` | Fetch indexed chunks for a path by `chunk_ordinal` (±1 neighbor) or `[start_line, end_line]` | `path`, `chunk_ordinal`, `start_line`, `end_line` |
 | `get_github_thread` | Reconstruct an issue/PR body + chronological comments/reviews | `number`, `exclude_bots`, `offset`, `limit` |
-| `sync_now` | Trigger immediate incremental repo sync, GitHub sync, and/or TreeDB maintenance | `repo`, `github`, `maintain` |
-| `status` | Report repo HEAD vs indexed HEAD, GitHub watermarks, daemon telemetry, cached disk usage, and O(1) TreeDB text-v2 index status counters (`live_documents`, `deleted_documents`, `posting_blocks`, `sealed_posting_blocks`, `micro_posting_blocks`, `delta_posting_blocks`, `stale_postings`, `root_generation`; no full-scan `encoded_bytes`) | *(none)* |
+| `sync_now` | Trigger immediate incremental repo sync (including safe remote fast-forward when `--git-poll` is enabled), GitHub sync, and/or TreeDB maintenance | `repo`, `github`, `maintain` |
+| `status` | Report repo HEAD vs indexed HEAD, GitHub watermarks, daemon watcher/git-poller/GitHub-poller telemetry, cached disk usage, and O(1) TreeDB text-v2 index status counters (`live_documents`, `deleted_documents`, `posting_blocks`, `sealed_posting_blocks`, `micro_posting_blocks`, `delta_posting_blocks`, `stale_postings`, `root_generation`; no full-scan `encoded_bytes`) | *(none)* |
 
 ## CLI Quick Query
 

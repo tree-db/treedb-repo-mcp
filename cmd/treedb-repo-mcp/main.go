@@ -30,6 +30,9 @@ type commonFlags struct {
 	httpAddr      string
 	noGitHub      bool
 	noWatch       bool
+	gitPoll       time.Duration
+	gitRemote     string
+	gitBranch     string
 	ghPoll        time.Duration
 	watchDebounce time.Duration
 	maintainInt   time.Duration
@@ -57,6 +60,9 @@ func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.httpAddr, "http", "", "Optional Streamable HTTP bind address (e.g. 127.0.0.1:7337 or 0.0.0.0:7337)")
 	fs.BoolVar(&f.noGitHub, "no-github", false, "Disable GitHub issues/PRs/comments indexing and polling")
 	fs.BoolVar(&f.noWatch, "no-watch", false, "Disable filesystem watcher in daemon mode")
+	fs.DurationVar(&f.gitPoll, "git-poll", 60*time.Second, "Periodic git fetch + fast-forward interval in daemon mode for clean checkouts (0 to disable)")
+	fs.StringVar(&f.gitRemote, "git-remote", "", "Optional git remote name to fetch when --git-poll is enabled (defaults to branch upstream remote or origin)")
+	fs.StringVar(&f.gitBranch, "git-branch", "", "Optional git branch to track when --git-poll is enabled (defaults to current branch's upstream)")
 	fs.DurationVar(&f.ghPoll, "gh-poll", 60*time.Second, "GitHub incremental poll interval in daemon mode (0 to disable)")
 	fs.DurationVar(&f.watchDebounce, "watch-debounce", 500*time.Millisecond, "Filesystem watch debounce interval")
 	fs.DurationVar(&f.maintainInt, "maintain-interval", 15*time.Minute, "Periodic TreeDB text-v2 maintenance interval (0 to disable)")
@@ -125,6 +131,12 @@ func (f commonFlags) toConfig() (config.Config, error) {
 	}
 	cfg.DisableGitHub = f.noGitHub
 	cfg.DisableWatch = f.noWatch
+	cfg.GitPollInterval = f.gitPoll
+	cfg.GitRemote = strings.TrimSpace(f.gitRemote)
+	cfg.GitBranch = strings.TrimSpace(f.gitBranch)
+	if err := cfg.ValidateGitPoll(); err != nil {
+		return config.Config{}, err
+	}
 	cfg.GitHubPollInterval = f.ghPoll
 	cfg.WatchDebounce = f.watchDebounce
 	cfg.MaintainInterval = f.maintainInt
@@ -167,6 +179,7 @@ func (f commonFlags) daemonAutoStartArgs(cfg config.Config) []string {
 		"--repo", cfg.RepoDir,
 		"--data-dir", cfg.DataDir,
 		"--socket", cfg.SocketPath,
+		"--git-poll", cfg.GitPollInterval.String(),
 		"--gh-poll", cfg.GitHubPollInterval.String(),
 		"--watch-debounce", cfg.WatchDebounce.String(),
 		"--maintain-interval", cfg.MaintainInterval.String(),
@@ -179,6 +192,14 @@ func (f commonFlags) daemonAutoStartArgs(cfg config.Config) []string {
 	}
 	if cfg.HTTPAddr != "" {
 		args = append(args, "--http", cfg.HTTPAddr)
+	}
+	if cfg.GitPollInterval > 0 {
+		if cfg.GitRemote != "" {
+			args = append(args, "--git-remote", cfg.GitRemote)
+		}
+		if cfg.GitBranch != "" {
+			args = append(args, "--git-branch", cfg.GitBranch)
+		}
 	}
 	if cfg.DisableGitHub {
 		args = append(args, "--no-github")
@@ -224,7 +245,7 @@ Usage:
 
 Commands:
   sync     One-shot incremental repo + GitHub sync and TreeDB text-v2 maintenance
-  daemon   Run persistent sync daemon (fsnotify + GitHub poller + Unix socket / Streamable HTTP MCP)
+  daemon   Run persistent sync daemon (fsnotify + git fast-forward poller + GitHub poller + Unix socket / Streamable HTTP MCP)
   mcp      Run stdio MCP server (proxies to daemon by default, or use --readonly for direct RO mode)
   query    Run a quick CLI search against the indexed TreeDB store
   status   Print store and TreeDB text-v2 storage status as JSON
