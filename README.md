@@ -118,3 +118,18 @@ Or via environment variables (`TREEDB_MCP_EMBED_PROVIDER`, `TREEDB_MCP_EMBED_DIM
 ./treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target github --exclude-bots "CHSH"
 ./treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target phrase "elastic electron"
 ```
+
+## Agent Skills
+
+This repository bundles two portable agent skills under `skills/` (compatible with Antigravity, Codex, Claude Code, and Pi):
+
+- [`skills/treedb-repo-mcp-search`](skills/treedb-repo-mcp-search/SKILL.md) — How to search any repository and its GitHub issues, PRs, reviews, and comments through `treedb-repo-mcp` (tool selection, O(1) `status` checks, native Block-Max WAND `phrase_search`, filters, context reconstruction, plus a zero-dependency HTTP/Unix-socket helper script [`scripts/mcp_call.py`](skills/treedb-repo-mcp-search/scripts/mcp_call.py)).
+- [`skills/treedb-repo-mcp-ops`](skills/treedb-repo-mcp-ops/SKILL.md) — How to install, build, index, configure optional semantic embeddings, wire MCP clients, supervise the realtime daemon, safely regenerate TreeDB stores (preserving `gh-cache/items.jsonl`), and troubleshoot `treedb-repo-mcp`.
+
+### Installing the Bundled Skills
+
+Copy or symlink either skill directory into your shared skills path (for example `~/.codex/skills/` for Codex/Antigravity/Pi, or `.agents/skills/` inside a workspace):
+
+```bash
+cp -R skills/treedb-repo-mcp-search skills/treedb-repo-mcp-ops ~/.codex/skills/
+```
