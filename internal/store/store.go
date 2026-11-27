@@ -123,8 +123,10 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 			return nil, fmt.Errorf("open treedb read-only %q: %w", dbDir, err)
 		}
 	} else {
-		// Open via the top-level TreeDB wrapper so the value-log appender is wired
-		// (handling documents > 4 KiB cleanly with Snappy compression).
+		// Open via the top-level TreeDB wrapper so value-log and leaf-log appenders
+		// are wired (compressing outer B+tree leaves in leaf_vlog while keeping
+		// index.db small with internal B+tree nodes, and storing values > 512 B in
+		// value_vlog).
 		// - Lexical-only mode uses ProfileNoWALFast (IntegrityVerify, no command_wal_v2).
 		// - Embedding/vector mode uses ProfileCommandWALDurable as required by TreeDB
 		//   column_store + column_graph vector indexes.
@@ -136,7 +138,7 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 			profile = treedb.ProfileCommandWALDurable
 		}
 		opts := treedb.OptionsFor(profile, dbDir)
-		opts.IndexOuterLeavesInValueLog = false
+		opts.IndexOuterLeavesInValueLog = true
 		opts.ValueLog.PointerThreshold = 512
 		opts.BackgroundCheckpointInterval = -1
 		opts.BackgroundCheckpointIdleDuration = -1
@@ -289,8 +291,8 @@ func (s *Store) ensureCollections() error {
 			Name: ColRepoChunks,
 			Options: collections.CollectionOptions{
 				DocumentFormat:          collections.DocumentFormatJSON,
-				DataRootStoragePolicy:   collections.RootStoragePager,
-				IndexStateStoragePolicy: collections.RootStoragePager,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
 				ColumnStore:             s.optionalColumnStore("meta.updated_at"),
 			},
 			Indexes: []collections.IndexDefinition{
@@ -321,8 +323,8 @@ func (s *Store) ensureCollections() error {
 			Name: ColRepoFilesMeta,
 			Options: collections.CollectionOptions{
 				DocumentFormat:          collections.DocumentFormatJSON,
-				DataRootStoragePolicy:   collections.RootStoragePager,
-				IndexStateStoragePolicy: collections.RootStoragePager,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
 		},
 		{
@@ -330,8 +332,8 @@ func (s *Store) ensureCollections() error {
 			Options: collections.CollectionOptions{
 				DocumentFormat:          collections.DocumentFormatJSON,
 				AllowArrayValuesInIndex: true,
-				DataRootStoragePolicy:   collections.RootStoragePager,
-				IndexStateStoragePolicy: collections.RootStoragePager,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
 				ColumnStore:             s.optionalColumnStore("meta.updated_at"),
 			},
 			Indexes: []collections.IndexDefinition{
@@ -364,8 +366,8 @@ func (s *Store) ensureCollections() error {
 			Name: ColGHComments,
 			Options: collections.CollectionOptions{
 				DocumentFormat:          collections.DocumentFormatJSON,
-				DataRootStoragePolicy:   collections.RootStoragePager,
-				IndexStateStoragePolicy: collections.RootStoragePager,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
 				ColumnStore:             s.optionalColumnStore("meta.updated_at"),
 			},
 			Indexes: []collections.IndexDefinition{
@@ -396,8 +398,8 @@ func (s *Store) ensureCollections() error {
 			Name: ColSyncState,
 			Options: collections.CollectionOptions{
 				DocumentFormat:          collections.DocumentFormatJSON,
-				DataRootStoragePolicy:   collections.RootStoragePager,
-				IndexStateStoragePolicy: collections.RootStoragePager,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
 		},
 	}
