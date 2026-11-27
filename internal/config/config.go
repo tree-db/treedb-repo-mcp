@@ -31,17 +31,19 @@ const (
 // When Provider is empty, treedb-repo-mcp runs full-text BM25F + phrase/proximity
 // search with zero external model dependencies.
 type EmbeddingConfig struct {
-	Provider       string            `json:"provider,omitempty"`
-	Dimensions     int               `json:"dimensions,omitempty"`
-	BaseURL        string            `json:"base_url,omitempty"`
-	Model          string            `json:"model,omitempty"`
-	APIKeyEnv      string            `json:"api_key_env,omitempty"`
-	BatchSize      int               `json:"batch_size,omitempty"`
-	Normalize      bool              `json:"normalize,omitempty"`
-	SendDimensions bool              `json:"send_dimensions,omitempty"`
-	EncodingFormat string            `json:"encoding_format,omitempty"`
-	VectorMode     string            `json:"vector_mode,omitempty"`
-	ExtraOptions   map[string]string `json:"extra_options,omitempty"`
+	Provider         string            `json:"provider,omitempty"`
+	Dimensions       int               `json:"dimensions,omitempty"`
+	BaseURL          string            `json:"base_url,omitempty"`
+	Model            string            `json:"model,omitempty"`
+	APIKeyEnv        string            `json:"api_key_env,omitempty"`
+	BatchSize        int               `json:"batch_size,omitempty"`
+	Normalize        bool              `json:"normalize,omitempty"`
+	SendDimensions   bool              `json:"send_dimensions,omitempty"`
+	EncodingFormat   string            `json:"encoding_format,omitempty"`
+	VectorMode       string            `json:"vector_mode,omitempty"`
+	MaxContextTokens int               `json:"max_context_tokens,omitempty"`
+	QueryPrefix      string            `json:"query_prefix,omitempty"`
+	ExtraOptions     map[string]string `json:"extra_options,omitempty"`
 }
 
 // Enabled reports whether semantic vector indexing and hybrid RRF search are configured.
@@ -70,6 +72,9 @@ func (e EmbeddingConfig) Validate() error {
 	if strings.TrimSpace(e.Provider) != "" && e.Dimensions <= 0 {
 		return fmt.Errorf("embedding provider %q requires positive --embed-dims", e.Provider)
 	}
+	if e.MaxContextTokens < 0 {
+		return fmt.Errorf("embedding max_context_tokens must be >= 0, got %d", e.MaxContextTokens)
+	}
 	switch strings.ToLower(strings.TrimSpace(e.EncodingFormat)) {
 	case "", EncodingFormatFloat, EncodingFormatBase64:
 	default:
@@ -84,23 +89,27 @@ func (e EmbeddingConfig) Validate() error {
 }
 
 // Fingerprint returns a deterministic identifier of all embedding parameters
-// that affect generated vector values (empty when embeddings are disabled).
+// that affect generated vector values or query/corpus vector compatibility
+// (empty when embeddings are disabled).
 func (e EmbeddingConfig) Fingerprint() string {
 	if !e.Enabled() {
 		return ""
 	}
 	provider := strings.TrimSpace(e.Provider)
 	if provider == "hashing" {
+		if e.QueryPrefix != "" {
+			return fmt.Sprintf("v1|hashing|%d|%s", e.Dimensions, shortHash(e.QueryPrefix))
+		}
 		return fmt.Sprintf("v1|hashing|%d", e.Dimensions)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "provider=%s\ndimensions=%d\nmodel=%s\nbase_url=%s\nnormalize=%t\nsend_dimensions=%t\n",
-		provider, e.Dimensions, strings.TrimSpace(e.Model), strings.TrimSpace(e.BaseURL), e.Normalize, e.SendDimensions)
+	fmt.Fprintf(&b, "provider=%s\ndimensions=%d\nmodel=%s\nbase_url=%s\nnormalize=%t\nsend_dimensions=%t\nquery_prefix=%s\n",
+		provider, e.Dimensions, strings.TrimSpace(e.Model), strings.TrimSpace(e.BaseURL), e.Normalize, e.SendDimensions, e.QueryPrefix)
 	if len(e.ExtraOptions) > 0 {
 		keys := make([]string, 0, len(e.ExtraOptions))
 		for k := range e.ExtraOptions {
 			switch strings.ToLower(strings.TrimSpace(k)) {
-			case "api_key_env", "batch_size", "timeout", "encoding_format", "vector_mode":
+			case "api_key_env", "batch_size", "timeout", "encoding_format", "vector_mode", "max_context_tokens":
 				continue
 			}
 			keys = append(keys, k)
@@ -120,7 +129,7 @@ func (e EmbeddingConfig) OptionsMap() map[string]string {
 	if provider == "hashing" {
 		return nil
 	}
-	opts := make(map[string]string, len(e.ExtraOptions)+8)
+	opts := make(map[string]string, len(e.ExtraOptions)+9)
 	for k, v := range e.ExtraOptions {
 		opts[k] = v
 	}
@@ -149,6 +158,9 @@ func (e EmbeddingConfig) OptionsMap() map[string]string {
 		opts["encoding_format"] = EncodingFormatBase64
 	case EncodingFormatFloat:
 		delete(opts, "encoding_format")
+	}
+	if e.MaxContextTokens > 0 {
+		opts["max_context_tokens"] = fmt.Sprintf("%d", e.MaxContextTokens)
 	}
 	return opts
 }
@@ -306,7 +318,7 @@ func (c Config) BotConfigFingerprint() string {
 	return "v1:" + hex.EncodeToString(sum[:8])
 }
 
-// ChunkConfigFingerprint returns a deterministic identifier of repo chunk sizing.
+// ChunkConfigFingerprint returns a deterministic identifier of chunking strategy and sizing.
 func (c Config) ChunkConfigFingerprint() string {
 	size := c.ChunkSizeRunes
 	if size <= 0 {
@@ -316,7 +328,7 @@ func (c Config) ChunkConfigFingerprint() string {
 	if overlap < 0 || overlap >= size {
 		overlap = size / 10
 	}
-	return fmt.Sprintf("v1:%d:%d", size, overlap)
+	return fmt.Sprintf("v2|start|snap:%d:%d", size, overlap)
 }
 
 func (c Config) IsBotLogin(login string) bool {

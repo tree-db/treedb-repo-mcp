@@ -45,37 +45,20 @@ type RepoFileMeta struct {
 
 // RepoSyncStats reports the delta applied by one SyncRepo or SyncRepoPaths call.
 type RepoSyncStats struct {
-	HeadSHA        string `json:"head_sha"`
-	TotalSeen      int    `json:"total_seen"`
-	FilesIndexed   int    `json:"files_indexed"`
-	FilesUnchanged int    `json:"files_unchanged"`
-	FilesDeleted   int    `json:"files_deleted"`
-	FilesSkipped   int    `json:"files_skipped"`
-	ChunksWritten  int    `json:"chunks_written"`
+	HeadSHA             string `json:"head_sha"`
+	TotalSeen           int    `json:"total_seen"`
+	FilesIndexed        int    `json:"files_indexed"`
+	FilesUnchanged      int    `json:"files_unchanged"`
+	FilesDeleted        int    `json:"files_deleted"`
+	FilesSkipped        int    `json:"files_skipped"`
+	ChunksWritten       int    `json:"chunks_written"`
+	OversizedEmbedTexts int    `json:"oversized_embed_texts,omitempty"`
 }
 
 // RepoSyncOptions configures repo ingestion logging and batching.
 type RepoSyncOptions struct {
 	BatchChunks int
 	Logf        func(format string, args ...any)
-}
-
-func defaultChunkConfig(cfg config.Config) chunking.Config {
-	size := cfg.ChunkSizeRunes
-	if size <= 0 {
-		size = 3000
-	}
-	overlap := cfg.ChunkOverlapRunes
-	if overlap < 0 || overlap >= size {
-		overlap = size / 10
-	}
-	return chunking.Config{
-		Strategy:   chunking.StrategyRecursive,
-		SizeUnit:   chunking.SizeUnitRunes,
-		Size:       size,
-		Overlap:    overlap,
-		Separators: []string{"\n## ", "\n### ", "\n\n", "\n", ". ", " ", ""},
-	}
 }
 
 // SyncRepo performs an incremental sync of all tracked + non-ignored files in
@@ -172,17 +155,18 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		}
 	}
 	if err := st.PutSyncState("repo", store.SyncStateRecord{
-		GitHubRepo:       cfg.GitHubRepo,
-		RepoDir:          cfg.RepoDir,
-		HeadSHA:          stats.HeadSHA,
-		FilesIndexed:     totalIndexed,
-		ChunksIndexed:    totalChunks,
-		FilesSkipped:     stats.FilesSkipped,
-		SyncedAt:         time.Now().UTC(),
-		EmbedProvider:    cfg.Embedding.Provider,
-		EmbedModel:       cfg.Embedding.Model,
-		EmbedDims:        cfg.Embedding.Dimensions,
-		EmbedFingerprint: cfg.Embedding.Fingerprint(),
+		GitHubRepo:             cfg.GitHubRepo,
+		RepoDir:                cfg.RepoDir,
+		HeadSHA:                stats.HeadSHA,
+		FilesIndexed:           totalIndexed,
+		ChunksIndexed:          totalChunks,
+		FilesSkipped:           stats.FilesSkipped,
+		SyncedAt:               time.Now().UTC(),
+		EmbedProvider:          cfg.Embedding.Provider,
+		EmbedModel:             cfg.Embedding.Model,
+		EmbedDims:              cfg.Embedding.Dimensions,
+		EmbedFingerprint:       cfg.Embedding.Fingerprint(),
+		ChunkConfigFingerprint: cfg.ChunkConfigFingerprint(),
 	}); err != nil {
 		return stats, fmt.Errorf("save repo sync state: %w", err)
 	}
@@ -306,6 +290,7 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		prev.EmbedModel = cfg.Embedding.Model
 		prev.EmbedDims = cfg.Embedding.Dimensions
 		prev.EmbedFingerprint = cfg.Embedding.Fingerprint()
+		prev.ChunkConfigFingerprint = cfg.ChunkConfigFingerprint()
 		if allMeta, err := loadAllRepoFileMeta(st); err == nil {
 			totalIndexed, totalChunks := 0, 0
 			for _, m := range allMeta {
@@ -337,12 +322,13 @@ type repoRawBatch struct {
 }
 
 type repoPreparedBatch struct {
-	parentsToReplace [][]byte
-	ids              [][]byte
-	docs             [][]byte
-	vecs             [][]float32
-	metas            []RepoFileMeta
-	err              error
+	parentsToReplace    [][]byte
+	ids                 [][]byte
+	docs                [][]byte
+	vecs                [][]float32
+	metas               []RepoFileMeta
+	oversizedEmbedTexts int
+	err                 error
 }
 
 func prepareRepoBatch(ctx context.Context, st *store.Store, raw repoRawBatch) repoPreparedBatch {
@@ -358,6 +344,7 @@ func prepareRepoBatch(ctx context.Context, st *store.Store, raw repoRawBatch) re
 		for i := range raw.chunks {
 			texts[i] = raw.chunks[i].bodyText
 		}
+		prep.oversizedEmbedTexts = st.CountOversizedEmbedTexts(texts)
 		vecs, err := st.EmbedTexts(ctx, texts)
 		if err != nil {
 			prep.err = fmt.Errorf("embed repo chunks: %w", err)
@@ -411,6 +398,7 @@ func applyPreparedRepoBatch(
 	}
 	stats.ChunksWritten += len(prep.ids)
 	stats.FilesIndexed += len(prep.metas)
+	stats.OversizedEmbedTexts += prep.oversizedEmbedTexts
 	return nil
 }
 
@@ -424,7 +412,6 @@ func syncFileList(
 	opts RepoSyncOptions,
 ) error {
 	cfg := st.Config()
-	chunkCfg := defaultChunkConfig(cfg)
 	wantEmbedFP := cfg.Embedding.Fingerprint()
 	wantChunkCfg := cfg.ChunkConfigFingerprint()
 
@@ -595,7 +582,8 @@ func syncFileList(
 			text = strings.ToValidUTF8(text, " ")
 		}
 		parentID := store.EncodeParentID(norm)
-		chunks, err := chunking.SplitChunks(parentID, text, chunkCfg)
+		chunkCfg := chunkConfigForLang(cfg, lang)
+		chunks, err := splitFormattedChunks(parentID, text, lang, chunkCfg)
 		if err != nil || len(chunks) == 0 {
 			stats.FilesSkipped++
 			markStaleIfHadPrev(norm)
@@ -607,24 +595,32 @@ func syncFileList(
 		}
 
 		topDir, subDir := splitDirHierarchy(norm)
-		title := extractDocumentTitle(norm, lang, text)
+		title := sanitizeUTF8(extractDocumentTitle(norm, lang, text))
 		lineStarts := buildLineByteOffsets(text)
 		runeToByte := buildRuneToByteOffsets(text)
 		updatedAt := info.ModTime().UTC().Unix()
+		var mdHeadings *markdownHeadingIndex
+		if lang == "markdown" {
+			mdHeadings = buildMarkdownHeadingIndex(text)
+		}
 
 		for _, ch := range chunks {
 			startByte := runeToByte[ch.StartOffset]
 			endByte := runeToByte[ch.EndOffset]
 			startLine := byteOffsetToLine(lineStarts, startByte)
 			endLine := byteOffsetToLine(lineStarts, max(startByte, endByte-1))
-			heading := nearestMarkdownHeading(lang, text, startByte, ch.Text)
+			heading := ""
+			if mdHeadings != nil {
+				heading = sanitizeUTF8(mdHeadings.headingAt(startByte, ch.Text))
+			}
+			bodySanitized := sanitizeUTF8(ch.Text)
 
 			doc := map[string]any{
 				"id":                      ch.ID,
 				"path":                    norm,
-				"title":                   config.SanitizeIndexText(title),
-				"heading":                 config.SanitizeIndexText(heading),
-				"body":                    config.SanitizeIndexText(ch.Text),
+				"title":                   title,
+				"heading":                 heading,
+				"body":                    bodySanitized,
 				chunking.MetaFieldParent:  ch.ParentID,
 				chunking.MetaFieldOrdinal: ch.Ordinal,
 				chunking.MetaFieldKind:    chunking.KindChunk,
@@ -644,7 +640,7 @@ func syncFileList(
 			batchChunks = append(batchChunks, pendingChunk{
 				id:       []byte(ch.ID),
 				doc:      doc,
-				bodyText: []byte(norm + "\n" + heading + "\n" + ch.Text),
+				bodyText: formatRepoEmbedText(title, norm, heading, bodySanitized),
 			})
 		}
 
@@ -690,6 +686,9 @@ func syncFileList(
 			return err
 		}
 		stats.FilesDeleted += del
+	}
+	if stats.OversizedEmbedTexts > 0 && opts.Logf != nil {
+		opts.Logf("warning: %d prepared repo embedding texts exceeded embedder context window (max_context_tokens=%d); consider lowering --chunk-size", stats.OversizedEmbedTexts, cfg.Embedding.MaxContextTokens)
 	}
 	return nil
 }
@@ -863,33 +862,6 @@ func extractDocumentTitle(normPath, lang, text string) string {
 		}
 	}
 	return filepath.Base(normPath)
-}
-
-func nearestMarkdownHeading(lang, fullText string, startByte int, chunkText string) string {
-	if lang != "markdown" {
-		return ""
-	}
-	// First check if chunk starts with a heading.
-	for _, line := range strings.SplitN(chunkText, "\n", 4) {
-		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "#") && strings.Contains(t, " ") {
-			return t
-		}
-	}
-	// Otherwise walk backward up to 16 KiB to find enclosing markdown heading.
-	lo := startByte - 16384
-	if lo < 0 {
-		lo = 0
-	}
-	prefix := fullText[lo:startByte]
-	lines := strings.Split(prefix, "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		t := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(t, "#") && strings.Contains(t, " ") {
-			return t
-		}
-	}
-	return ""
 }
 
 func buildLineByteOffsets(s string) []int {

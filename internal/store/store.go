@@ -67,24 +67,25 @@ type Store struct {
 
 // SyncStateRecord persists repo or GitHub sync watermarks inside sync_state.
 type SyncStateRecord struct {
-	SchemaVersion        int       `json:"schema_version,omitempty"`
-	GitHubRepo           string    `json:"github_repo,omitempty"`
-	RepoDir              string    `json:"repo_dir,omitempty"`
-	HeadSHA              string    `json:"head_sha,omitempty"`
-	FilesIndexed         int       `json:"files_indexed,omitempty"`
-	ChunksIndexed        int       `json:"chunks_indexed,omitempty"`
-	FilesSkipped         int       `json:"files_skipped,omitempty"`
-	IssuesCount          int       `json:"issues_count,omitempty"`
-	PRsCount             int       `json:"prs_count,omitempty"`
-	CommentsCount        int       `json:"comments_count,omitempty"`
-	LastIssueAt          time.Time `json:"last_issue_at,omitempty"`
-	LastPRAt             time.Time `json:"last_pr_at,omitempty"`
-	SyncedAt             time.Time `json:"synced_at,omitempty"`
-	EmbedProvider        string    `json:"embed_provider,omitempty"`
-	EmbedModel           string    `json:"embed_model,omitempty"`
-	EmbedDims            int       `json:"embed_dims,omitempty"`
-	EmbedFingerprint     string    `json:"embed_fingerprint,omitempty"`
-	BotConfigFingerprint string    `json:"bot_config_fingerprint,omitempty"`
+	SchemaVersion          int       `json:"schema_version,omitempty"`
+	GitHubRepo             string    `json:"github_repo,omitempty"`
+	RepoDir                string    `json:"repo_dir,omitempty"`
+	HeadSHA                string    `json:"head_sha,omitempty"`
+	FilesIndexed           int       `json:"files_indexed,omitempty"`
+	ChunksIndexed          int       `json:"chunks_indexed,omitempty"`
+	FilesSkipped           int       `json:"files_skipped,omitempty"`
+	IssuesCount            int       `json:"issues_count,omitempty"`
+	PRsCount               int       `json:"prs_count,omitempty"`
+	CommentsCount          int       `json:"comments_count,omitempty"`
+	LastIssueAt            time.Time `json:"last_issue_at,omitempty"`
+	LastPRAt               time.Time `json:"last_pr_at,omitempty"`
+	SyncedAt               time.Time `json:"synced_at,omitempty"`
+	EmbedProvider          string    `json:"embed_provider,omitempty"`
+	EmbedModel             string    `json:"embed_model,omitempty"`
+	EmbedDims              int       `json:"embed_dims,omitempty"`
+	EmbedFingerprint       string    `json:"embed_fingerprint,omitempty"`
+	BotConfigFingerprint   string    `json:"bot_config_fingerprint,omitempty"`
+	ChunkConfigFingerprint string    `json:"chunk_config_fingerprint,omitempty"`
 }
 
 // MatchesEmbedding reports whether this persisted sync record was indexed with
@@ -184,6 +185,29 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 		}
 		s.embedder = emb
 		s.queryEmbedder = qEmb
+
+		if !readOnly {
+			effectiveMaxTokens := cfg.Embedding.MaxContextTokens
+			if effectiveMaxTokens <= 0 {
+				if rep, ok := s.embedder.(embedding.ContextWindowReporter); ok {
+					effectiveMaxTokens = rep.MaxContextTokens()
+				}
+			}
+			if effectiveMaxTokens > 0 {
+				chunkSize := cfg.ChunkSizeRunes
+				if chunkSize <= 0 {
+					chunkSize = 3000
+				}
+				if err := embedding.ValidateChunkSizeForEmbedder(chunkSize, s.embedder, embedding.ContextBudgetOptions{
+					MaxContextTokens:   effectiveMaxTokens,
+					MinRunesPerToken:   2.5,
+					HeaderReserveRunes: 256,
+				}); err != nil {
+					_ = s.Close()
+					return nil, fmt.Errorf("store: chunk size %d runes exceeds embedder context window: %w (reduce --chunk-size or adjust --embed-max-tokens)", chunkSize, err)
+				}
+			}
+		}
 	}
 
 	if err := s.ensureCollections(); err != nil {
@@ -196,6 +220,37 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 func (s *Store) Config() config.Config { return s.cfg }
 func (s *Store) ReadOnly() bool        { return s.readOnly }
 func (s *Store) HasEmbedder() bool     { return s.embedder != nil && s.queryEmbedder != nil }
+func (s *Store) QueryPrefix() string   { return s.cfg.Embedding.QueryPrefix }
+
+// CountOversizedEmbedTexts checks each prepared embedding text (which already
+// includes contextual headers) against the embedder's context window using
+// HeaderReserveRunes=0 and returns how many texts exceed the conservative budget.
+func (s *Store) CountOversizedEmbedTexts(texts [][]byte) int {
+	if s == nil || !s.HasEmbedder() || len(texts) == 0 {
+		return 0
+	}
+	maxTokens := s.cfg.Embedding.MaxContextTokens
+	if maxTokens <= 0 {
+		if rep, ok := s.embedder.(embedding.ContextWindowReporter); ok {
+			maxTokens = rep.MaxContextTokens()
+		}
+	}
+	if maxTokens <= 0 {
+		return 0
+	}
+	opts := embedding.ContextBudgetOptions{
+		MaxContextTokens:   maxTokens,
+		MinRunesPerToken:   2.5,
+		HeaderReserveRunes: 0,
+	}
+	oversized := 0
+	for i := range texts {
+		if err := embedding.ValidateTextsForContextWindow(texts[i:i+1], s.embedder, opts); err != nil {
+			oversized++
+		}
+	}
+	return oversized
+}
 
 // EmbedTexts embeds a batch of texts using the bulk-ingest TreeDB embedder.
 func (s *Store) EmbedTexts(ctx context.Context, texts [][]byte) ([][]float32, error) {

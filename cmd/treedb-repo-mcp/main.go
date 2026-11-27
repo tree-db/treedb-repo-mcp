@@ -52,6 +52,8 @@ type commonFlags struct {
 	embedSendDims       bool
 	embedEncodingFormat string
 	embedVectorMode     string
+	embedMaxTokens      int
+	embedQueryPrefix    string
 }
 
 func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
@@ -84,6 +86,8 @@ func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.BoolVar(&f.embedSendDims, "embed-send-dims", false, "Send dimensions field in openai_compat request body")
 	fs.StringVar(&f.embedEncodingFormat, "embed-encoding-format", os.Getenv("TREEDB_MCP_EMBED_ENCODING_FORMAT"), "HTTP wire encoding format for openai_compat embeddings (float or base64)")
 	fs.StringVar(&f.embedVectorMode, "embed-vector-mode", envString("TREEDB_MCP_EMBED_VECTOR_MODE", config.VectorModeQuantizedRerank), "Default vector query mode (quantized_rerank or exact)")
+	fs.IntVar(&f.embedMaxTokens, "embed-max-tokens", envInt("TREEDB_MCP_EMBED_MAX_TOKENS", 0), "Maximum context window tokens for the embedding model (0 disables chunk-size validation)")
+	fs.StringVar(&f.embedQueryPrefix, "embed-query-prefix", os.Getenv("TREEDB_MCP_EMBED_QUERY_PREFIX"), "Optional asymmetric instruction prefix prepended only to search queries before embedding")
 }
 
 func envString(key, def string) string {
@@ -172,16 +176,18 @@ func (f commonFlags) toConfig() (config.Config, error) {
 	}
 	if strings.TrimSpace(f.embedProvider) != "" {
 		cfg.Embedding = config.EmbeddingConfig{
-			Provider:       strings.TrimSpace(f.embedProvider),
-			Dimensions:     f.embedDims,
-			BaseURL:        strings.TrimSpace(f.embedURL),
-			Model:          strings.TrimSpace(f.embedModel),
-			APIKeyEnv:      strings.TrimSpace(f.embedAPIEnv),
-			BatchSize:      f.embedBatch,
-			Normalize:      f.embedNorm,
-			SendDimensions: f.embedSendDims,
-			EncodingFormat: strings.TrimSpace(f.embedEncodingFormat),
-			VectorMode:     strings.TrimSpace(f.embedVectorMode),
+			Provider:         strings.TrimSpace(f.embedProvider),
+			Dimensions:       f.embedDims,
+			BaseURL:          strings.TrimSpace(f.embedURL),
+			Model:            strings.TrimSpace(f.embedModel),
+			APIKeyEnv:        strings.TrimSpace(f.embedAPIEnv),
+			BatchSize:        f.embedBatch,
+			Normalize:        f.embedNorm,
+			SendDimensions:   f.embedSendDims,
+			EncodingFormat:   strings.TrimSpace(f.embedEncodingFormat),
+			VectorMode:       strings.TrimSpace(f.embedVectorMode),
+			MaxContextTokens: f.embedMaxTokens,
+			QueryPrefix:      f.embedQueryPrefix,
 		}
 		if err := cfg.Embedding.Validate(); err != nil {
 			return config.Config{}, err
@@ -255,6 +261,12 @@ func (f commonFlags) daemonAutoStartArgs(cfg config.Config) []string {
 		}
 		if cfg.Embedding.VectorMode != "" {
 			args = append(args, "--embed-vector-mode", cfg.Embedding.VectorMode)
+		}
+		if cfg.Embedding.MaxContextTokens > 0 {
+			args = append(args, "--embed-max-tokens", strconv.Itoa(cfg.Embedding.MaxContextTokens))
+		}
+		if cfg.Embedding.QueryPrefix != "" {
+			args = append(args, "--embed-query-prefix", cfg.Embedding.QueryPrefix)
 		}
 	}
 	return args

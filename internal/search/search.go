@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
@@ -32,7 +33,7 @@ type Hit struct {
 	Heading        string                        `json:"heading,omitempty"`
 	StartLine      int                           `json:"start_line,omitempty"`
 	EndLine        int                           `json:"end_line,omitempty"`
-	ChunkOrdinal   int                           `json:"chunk_ordinal,omitempty"`
+	ChunkOrdinal   *int                          `json:"chunk_ordinal,omitempty"`
 	ChunkCount     int                           `json:"chunk_count,omitempty"`
 	Number         int                           `json:"number,omitempty"`
 	State          string                        `json:"state,omitempty"`
@@ -284,6 +285,117 @@ func hybridStatsSummary(st *collections.HybridSearchStats, candLimit int) (evalu
 	return evaluated, afterFilter, collapseRej, truncated, budgetHit
 }
 
+func intPtr(v int) *int {
+	return &v
+}
+
+func chunkOrdinalPtr(ordinal, chunkCount int, docID string) *int {
+	if chunkCount > 0 || ordinal > 0 || strings.Contains(docID, "#") {
+		return intPtr(ordinal)
+	}
+	return nil
+}
+
+func appendUniqueNotes(dst []string, src ...string) []string {
+	for _, note := range src {
+		if note == "" {
+			continue
+		}
+		dst = appendUniqueString(dst, note)
+	}
+	return dst
+}
+
+func defaultTextCandidateBudget(topK int) (candLimit int, maxPostings int) {
+	candLimit = max(4096, topK*64)
+	maxPostings = max(262144, candLimit*16)
+	return candLimit, maxPostings
+}
+
+func isLexicalBudgetError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if !errors.Is(err, collections.ErrTextIndexUnavailable) && !errors.Is(err, collections.ErrHybridSearchIndexUnavailable) {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "exceeded bounded candidate generation") ||
+		strings.Contains(msg, "postings_scan_limit_exceeded") ||
+		strings.Contains(msg, "candidate_limit_exceeded")
+}
+
+func isColumnGraphRebuildNeededError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if !errors.Is(err, collections.ErrHybridSearchIndexUnavailable) && !errors.Is(err, collections.ErrVectorIndexSearchUnavailable) {
+		return false
+	}
+	return strings.Contains(err.Error(), "column_graph_rebuild_needed")
+}
+
+func filterSingleDigitTokens(query string) (string, bool) {
+	var kept []string
+	removed := false
+	start := -1
+	flush := func(end int) {
+		if start < 0 {
+			return
+		}
+		tok := query[start:end]
+		start = -1
+		if len(tok) == 1 && tok[0] >= '0' && tok[0] <= '9' {
+			removed = true
+			return
+		}
+		kept = append(kept, tok)
+	}
+	for i, r := range query {
+		if r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) {
+			if start < 0 {
+				start = i
+			}
+		} else {
+			flush(i)
+		}
+	}
+	flush(len(query))
+	if !removed || len(kept) == 0 {
+		return "", false
+	}
+	return strings.Join(kept, " "), true
+}
+
+func searchTextWithBudgetRetry(col *collections.Collection, opts collections.TextSearchOptions) (collections.TextSearchResponse, []string, error) {
+	resp, err := col.SearchText(opts)
+	if err == nil {
+		return resp, nil, nil
+	}
+	if opts.Phrase != nil ||
+		opts.QueryMode != collections.TextSearchQueryModeLiteral ||
+		opts.Operator != collections.TextSearchOperatorOR ||
+		!isLexicalBudgetError(err) {
+		return resp, nil, err
+	}
+	andOpts := opts
+	andOpts.Operator = collections.TextSearchOperatorAND
+	andResp, andErr := col.SearchText(andOpts)
+	notes := []string{"lexical_or_budget_retried_with_and"}
+	if andErr == nil && len(andResp.Results) == 0 {
+		if filtered, ok := filterSingleDigitTokens(opts.Query); ok {
+			filtOpts := opts
+			filtOpts.Query = filtered
+			filtOpts.Operator = collections.TextSearchOperatorOR
+			if filtResp, filtErr := col.SearchText(filtOpts); filtErr == nil {
+				notes = append(notes, "lexical_or_budget_filtered_single_digit_tokens")
+				return filtResp, notes, nil
+			}
+		}
+	}
+	return andResp, notes, andErr
+}
+
 func searchHybridWithRetry(col *collections.Collection, opts collections.HybridSearchOptions) (collections.HybridSearchResponse, error) {
 	const maxAttempts = 3
 	var (
@@ -302,6 +414,40 @@ func searchHybridWithRetry(col *collections.Collection, opts collections.HybridS
 		}
 	}
 	return resp, err
+}
+
+func searchHybridWithBudgetRetry(col *collections.Collection, opts collections.HybridSearchOptions) (collections.HybridSearchResponse, []string, error) {
+	resp, err := searchHybridWithRetry(col, opts)
+	if err == nil {
+		return resp, nil, nil
+	}
+	if opts.Text == nil ||
+		opts.Text.Phrase != nil ||
+		opts.Text.QueryMode != collections.TextSearchQueryModeLiteral ||
+		opts.Text.Operator != collections.TextSearchOperatorOR ||
+		!isLexicalBudgetError(err) {
+		return resp, nil, err
+	}
+	andOpts := opts
+	andText := *opts.Text
+	andText.Operator = collections.TextSearchOperatorAND
+	andOpts.Text = &andText
+	andResp, andErr := searchHybridWithRetry(col, andOpts)
+	notes := []string{"lexical_or_budget_retried_with_and"}
+	if andErr == nil && andResp.Stats.TextCandidatesReturned == 0 {
+		if filtered, ok := filterSingleDigitTokens(opts.Text.Query); ok {
+			filtOpts := opts
+			filtText := *opts.Text
+			filtText.Query = filtered
+			filtText.Operator = collections.TextSearchOperatorOR
+			filtOpts.Text = &filtText
+			if filtResp, filtErr := searchHybridWithRetry(col, filtOpts); filtErr == nil {
+				notes = append(notes, "lexical_or_budget_filtered_single_digit_tokens")
+				return filtResp, notes, nil
+			}
+		}
+	}
+	return andResp, notes, andErr
 }
 
 func normalizeTopK(k int) int {
@@ -379,7 +525,11 @@ func buildVectorSearchOptions(qVec []float32, vectorCandLimit int, vectorMode st
 	return opts
 }
 
-const rrfFusionK = 60.0
+const (
+	rrfFusionK            = 60.0
+	hybridTextRRFWeight   = 1.5
+	hybridVectorRRFWeight = 1.0
+)
 
 type vectorHybridRequest struct {
 	col                *collections.Collection
@@ -389,7 +539,9 @@ type vectorHybridRequest struct {
 	queryMode          collections.TextSearchQueryMode
 	operator           collections.TextSearchOperator
 	qVec               []float32
-	candLimit          int
+	textCandLimit      int
+	textMaxPostings    int
+	vectorCandLimit    int
 	topK               int
 	maxChunksPerParent int
 }
@@ -412,10 +564,10 @@ func isRetryablePreparedVectorErr(err error, st collections.VectorIndexSearchSta
 			st.QuantizedAssetStale > 0 || st.HNSWSearchPackStale > 0)
 }
 
-func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (collections.HybridSearchResponse, error) {
+func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (collections.HybridSearchResponse, []string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return collections.HybridSearchResponse{}, err
+			return collections.HybridSearchResponse{}, nil, err
 		}
 	}
 	// An empty collection (e.g. gh_items / gh_comments in --no-github stores that
@@ -423,11 +575,12 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 	if ts, err := req.col.TextIndexStatus(store.TextIndexName); err == nil && ts.Ready && !ts.FailClosed && ts.LiveDocuments == 0 {
 		return collections.HybridSearchResponse{
 			Results: []collections.HybridSearchResult{},
-		}, nil
+		}, nil, nil
 	}
 
 	var (
 		tResp    collections.HybridSearchResponse
+		tNotes   []string
 		tErr     error
 		vecCands []ownedVectorCandidate
 		vStats   collections.VectorIndexSearchStats
@@ -441,7 +594,7 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		vOpts := buildVectorSearchOptions(req.qVec, req.candLimit, req.vectorMode)
+		vOpts := buildVectorSearchOptions(req.qVec, req.vectorCandLimit, req.vectorMode)
 		const maxVectorAttempts = 2
 		for attempt := 0; attempt < maxVectorAttempts; attempt++ {
 			if ctx != nil {
@@ -479,9 +632,9 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			tResp, tErr = searchHybridWithRetry(req.col, collections.HybridSearchOptions{
+			tResp, tNotes, tErr = searchHybridWithBudgetRetry(req.col, collections.HybridSearchOptions{
 				Context:          ctx,
-				TopK:             req.candLimit,
+				TopK:             req.textCandLimit,
 				ResultMode:       collections.HybridResultModeCompact,
 				IncludeDocuments: false,
 				Text: &collections.HybridTextQuery{
@@ -489,7 +642,8 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 					Query:              req.query,
 					QueryMode:          req.queryMode,
 					Operator:           req.operator,
-					CandidateLimit:     req.candLimit,
+					CandidateLimit:     req.textCandLimit,
+					MaxPostingsScanned: req.textMaxPostings,
 					IncludeTextMatches: true,
 				},
 			})
@@ -497,11 +651,21 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 	}
 
 	wg.Wait()
+	notes := appendUniqueNotes(nil, tNotes...)
+	lexicalFallback := false
 	if vErr != nil {
-		return collections.HybridSearchResponse{}, vErr
+		if req.mode == "hybrid" && isColumnGraphRebuildNeededError(vErr) {
+			if tErr != nil {
+				return collections.HybridSearchResponse{}, notes, tErr
+			}
+			lexicalFallback = true
+			notes = appendUniqueNotes(notes, "vector_index_rebuilding_fallback_to_lexical")
+		} else {
+			return collections.HybridSearchResponse{}, notes, vErr
+		}
 	}
 	if tErr != nil {
-		return collections.HybridSearchResponse{}, tErr
+		return collections.HybridSearchResponse{}, notes, tErr
 	}
 
 	type fusedEntry struct {
@@ -517,9 +681,32 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 		fusionTextOnly   int
 		fusionVectorOnly int
 		fusionBoth       int
+		fusionMethod     collections.HybridFusionMethod
 	)
 
-	if req.mode == "vector" {
+	if lexicalFallback {
+		fused = make([]*fusedEntry, len(tResp.Results))
+		for i, r := range tResp.Results {
+			sources := r.Sources
+			if len(sources) == 0 {
+				sources = []collections.HybridSourceContribution{{
+					Source:      collections.HybridCandidateSourceText,
+					IndexName:   store.TextIndexName,
+					SourceRank:  i + 1,
+					Score:       r.FusedScore,
+					ScoreKind:   collections.HybridScoreKindBM25F,
+					FusionScore: r.FusedScore,
+				}}
+			}
+			fused[i] = &fusedEntry{
+				id:         string(r.ID),
+				fusedScore: r.FusedScore,
+				sources:    sources,
+				hasText:    true,
+			}
+		}
+		fusionTextOnly = len(tResp.Results)
+	} else if req.mode == "vector" {
 		fused = make([]*fusedEntry, len(vecCands))
 		for i, vc := range vecCands {
 			fused[i] = &fusedEntry{
@@ -538,12 +725,13 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 		}
 		fusionVectorOnly = len(vecCands)
 	} else {
+		fusionMethod = collections.HybridFusionMethodWeightedRRF
 		byID := make(map[string]*fusedEntry, len(tResp.Results)+len(vecCands))
 		fused = make([]*fusedEntry, 0, len(tResp.Results)+len(vecCands))
 		for i, r := range tResp.Results {
 			id := string(r.ID)
 			rank := i + 1
-			rrf := 1.0 / (rrfFusionK + float64(rank))
+			rrf := hybridTextRRFWeight / (rrfFusionK + float64(rank))
 			var contrib collections.HybridSourceContribution
 			if len(r.Sources) > 0 {
 				contrib = r.Sources[0]
@@ -570,7 +758,7 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 		}
 		for i, vc := range vecCands {
 			rank := i + 1
-			rrf := 1.0 / (rrfFusionK + float64(rank))
+			rrf := hybridVectorRRFWeight / (rrfFusionK + float64(rank))
 			contrib := collections.HybridSourceContribution{
 				Source:      collections.HybridCandidateSourceVector,
 				IndexName:   store.VectorIndexName,
@@ -645,7 +833,7 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 	}
 	fetched, fetchStats, err := fetchProjectedDocs(ctx, req.col, fetchIDs)
 	if err != nil {
-		return collections.HybridSearchResponse{}, err
+		return collections.HybridSearchResponse{}, notes, err
 	}
 
 	results := make([]collections.HybridSearchResult, len(kept))
@@ -667,35 +855,42 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 	}
 
 	stats := tResp.Stats
-	stats.VectorCandidatesRequested = uint64(max(0, req.candLimit))
-	stats.VectorCandidateBudgetEffective = uint64(max(0, req.candLimit))
-	stats.VectorCandidatesReturned = uint64(len(vecCands))
-	stats.VectorCandidatesExamined = max(
-		vStats.Candidates,
-		vStats.VisitedNodes,
-		vStats.CandidateFetches,
-		vStats.ScoreBatchCandidates,
-		vStats.PreparedScoreCalls,
-		vStats.QuantizedScoreCalls,
-		vStats.QuantizedRerankExactScoreCalls,
-	)
-	stats.VectorEdgesVisited = max(
-		vStats.VisitedEdges,
-		vStats.Edges,
-		vStats.UpperLayerEdgeVisits+vStats.Layer0EdgeVisits,
-	)
-	if vStats.ColumnGraphReceipt.Available {
-		receipt := vStats.ColumnGraphReceipt
-		stats.VectorRoute = &receipt
+	if !lexicalFallback {
+		stats.VectorCandidatesRequested = uint64(max(0, req.vectorCandLimit))
+		stats.VectorCandidateBudgetEffective = uint64(max(0, req.vectorCandLimit))
+		stats.VectorCandidatesReturned = uint64(len(vecCands))
+		stats.VectorCandidatesExamined = max(
+			vStats.Candidates,
+			vStats.VisitedNodes,
+			vStats.CandidateFetches,
+			vStats.ScoreBatchCandidates,
+			vStats.PreparedScoreCalls,
+			vStats.QuantizedScoreCalls,
+			vStats.QuantizedRerankExactScoreCalls,
+		)
+		stats.VectorEdgesVisited = max(
+			vStats.VisitedEdges,
+			vStats.Edges,
+			vStats.UpperLayerEdgeVisits+vStats.Layer0EdgeVisits,
+		)
+		if vStats.ColumnGraphReceipt.Available {
+			receipt := vStats.ColumnGraphReceipt
+			stats.VectorRoute = &receipt
+		}
+		stats.VectorQuantizedScoreCalls = vStats.QuantizedScoreCalls
+		stats.VectorQuantizedCodeBytesRead = vStats.QuantizedCodeBytesRead
+		stats.VectorQuantizedRerankCandidates = vStats.QuantizedRerankCandidates
+		stats.VectorQuantizedRerankExactScoreCalls = vStats.QuantizedRerankExactScoreCalls
+		stats.VectorPackedExactScoreCalls = vStats.PackedExactScoreCalls
+		stats.VectorPackedExactScoreCandidates = vStats.PackedExactScoreCandidates
+		stats.VectorPackedExactVectorBytesRead = vStats.PackedExactVectorBytesRead
+		stats.CandidatesFused = uint64(len(tResp.Results) + len(vecCands))
+		if vStats.CandidateRows > uint64(len(vecCands)) {
+			stats.Truncated += vStats.CandidateRows - uint64(len(vecCands))
+		}
+	} else {
+		stats.CandidatesFused = uint64(len(tResp.Results))
 	}
-	stats.VectorQuantizedScoreCalls = vStats.QuantizedScoreCalls
-	stats.VectorQuantizedCodeBytesRead = vStats.QuantizedCodeBytesRead
-	stats.VectorQuantizedRerankCandidates = vStats.QuantizedRerankCandidates
-	stats.VectorQuantizedRerankExactScoreCalls = vStats.QuantizedRerankExactScoreCalls
-	stats.VectorPackedExactScoreCalls = vStats.PackedExactScoreCalls
-	stats.VectorPackedExactScoreCandidates = vStats.PackedExactScoreCandidates
-	stats.VectorPackedExactVectorBytesRead = vStats.PackedExactVectorBytesRead
-	stats.CandidatesFused = uint64(len(tResp.Results) + len(vecCands))
 	stats.CandidatesAfterFusion = uint64(len(fused))
 	stats.FusionTextOnly = uint64(fusionTextOnly)
 	stats.FusionVectorOnly = uint64(fusionVectorOnly)
@@ -706,14 +901,16 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 	stats.DocumentsMissing = fetchStats.DocumentsMissing
 	stats.EmbeddingOutputBytes = fetchStats.EmbeddingOutputBytes
 	stats.Truncated += uint64(truncatedCount)
-	if vStats.CandidateRows > uint64(len(vecCands)) {
-		stats.Truncated += vStats.CandidateRows - uint64(len(vecCands))
-	}
 
+	plan := tResp.Plan
+	if fusionMethod != "" {
+		plan.FusionMethod = fusionMethod
+	}
 	return collections.HybridSearchResponse{
 		Results: results,
+		Plan:    plan,
 		Stats:   stats,
-	}, nil
+	}, notes, nil
 }
 
 func excludeEmbeddingFetchOpts(ctx context.Context) collections.DocumentFetchOptions {
@@ -740,6 +937,9 @@ func fetchProjectedDocs(ctx context.Context, col *collections.Collection, ids []
 }
 
 func (e *Engine) embedQuery(ctx context.Context, query string) ([]float32, error) {
+	if prefix := e.store.QueryPrefix(); prefix != "" {
+		return e.store.EmbedQuery(ctx, prefix+query)
+	}
 	return e.store.EmbedQuery(ctx, query)
 }
 
@@ -825,14 +1025,15 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 
 	// Pure lexical with Explain requested and no scalar filter/pathPrefix -> direct SearchText to surface full TextSearchExplain!
 	if mode == "lexical" && opts.Explain && filter == nil && pathPrefix == "" {
-		candLimit := max(1024, topK*32)
-		tResp, err := e.store.RepoChunks.SearchText(collections.TextSearchOptions{
+		candLimit, maxPostings := defaultTextCandidateBudget(topK)
+		tResp, notes, err := searchTextWithBudgetRetry(e.store.RepoChunks, collections.TextSearchOptions{
 			IndexName:            store.TextIndexName,
 			Query:                opts.Query,
 			QueryMode:            qMode,
 			Operator:             op,
 			TopK:                 topK * maxPerFile,
 			CandidateLimit:       candLimit,
+			MaxPostingsScanned:   maxPostings,
 			IncludeDocuments:     true,
 			DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx),
 			Explain:              true,
@@ -840,6 +1041,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		if err != nil {
 			return resp, err
 		}
+		resp.Notes = appendUniqueNotes(resp.Notes, notes...)
 		resp.Explain = tResp.Explain
 		resp.TextStats = &tResp.Stats
 		decoded := decodeRepoTextResults(tResp.Results, opts.Query)
@@ -857,9 +1059,10 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		return resp, nil
 	}
 
-	candLimit := max(256, topK*16)
+	textCandLimit, textMaxPostings := defaultTextCandidateBudget(topK)
+	vectorCandLimit := max(256, topK*16)
 	if pathPrefix != "" || filter != nil {
-		candLimit = max(1024, topK*40)
+		vectorCandLimit = max(1024, topK*40)
 	}
 	reqTopK := topK
 	if pathPrefix != "" {
@@ -868,6 +1071,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 
 	var (
 		hResp      collections.HybridSearchResponse
+		execNotes  []string
 		usedVector bool
 	)
 	if mode == "vector" || mode == "hybrid" {
@@ -888,9 +1092,9 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			// Ordinary filtered vector hybrid is not yet supported in TreeDB; fetch larger
 			// unfiltered hybrid pool and apply filter on returned metadata honestly.
 			reqTopK = min(topK*10, 200)
-			resp.Notes = append(resp.Notes, "vector_hybrid_postfiltered_on_returned_candidates")
+			resp.Notes = appendUniqueNotes(resp.Notes, "vector_hybrid_postfiltered_on_returned_candidates")
 		}
-		hResp, err = executeVectorOrHybridSearch(ctx, vectorHybridRequest{
+		hResp, execNotes, err = executeVectorOrHybridSearch(ctx, vectorHybridRequest{
 			col:                e.store.RepoChunks,
 			mode:               mode,
 			vectorMode:         vectorMode,
@@ -898,7 +1102,9 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			queryMode:          qMode,
 			operator:           op,
 			qVec:               qVec,
-			candLimit:          candLimit,
+			textCandLimit:      textCandLimit,
+			textMaxPostings:    textMaxPostings,
+			vectorCandLimit:    vectorCandLimit,
 			topK:               reqTopK,
 			maxChunksPerParent: maxPerFile,
 		})
@@ -914,7 +1120,8 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 				Query:              opts.Query,
 				QueryMode:          qMode,
 				Operator:           op,
-				CandidateLimit:     candLimit,
+				CandidateLimit:     textCandLimit,
+				MaxPostingsScanned: textMaxPostings,
 				IncludeTextMatches: true,
 			},
 		}
@@ -924,11 +1131,12 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			hOpts.ScalarFilter = filter
 			hOpts.ScalarFilterStrategy = collections.HybridScalarFilterStrategyIndexStatePostfilter
 		}
-		hResp, err = searchHybridWithRetry(e.store.RepoChunks, hOpts)
+		hResp, execNotes, err = searchHybridWithBudgetRetry(e.store.RepoChunks, hOpts)
 	}
 	if err != nil {
 		return resp, err
 	}
+	resp.Notes = appendUniqueNotes(resp.Notes, execNotes...)
 	resp.HybridStats = &hResp.Stats
 	hits := decodeRepoHybridResults(hResp.Results, opts.Query)
 	omittedPost := 0
@@ -954,7 +1162,11 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		hits = filtered
 	}
 	resp.Hits = hits
-	cands, afterFilter, collapseRej, hybridTrunc, budgetHit := hybridStatsSummary(&hResp.Stats, candLimit)
+	summaryLimit := textCandLimit
+	if mode == "vector" {
+		summaryLimit = vectorCandLimit
+	}
+	cands, afterFilter, collapseRej, hybridTrunc, budgetHit := hybridStatsSummary(&hResp.Stats, summaryLimit)
 	if cands == 0 {
 		cands = len(hResp.Results)
 	}
@@ -967,14 +1179,15 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	resp.Stats = buildResultStats(resp.Hits, cands, collapseRej, omittedPost, moreAfterTopK, budgetHit)
 	if opts.Explain && mode == "lexical" {
 		// Also attach lexical explain for the query terms/path diagnostics.
-		if exResp, exErr := e.store.RepoChunks.SearchText(collections.TextSearchOptions{
-			IndexName:      store.TextIndexName,
-			Query:          opts.Query,
-			QueryMode:      qMode,
-			Operator:       op,
-			TopK:           topK,
-			CandidateLimit: max(1024, topK*16),
-			Explain:        true,
+		if exResp, _, exErr := searchTextWithBudgetRetry(e.store.RepoChunks, collections.TextSearchOptions{
+			IndexName:          store.TextIndexName,
+			Query:              opts.Query,
+			QueryMode:          qMode,
+			Operator:           op,
+			TopK:               topK,
+			CandidateLimit:     textCandLimit,
+			MaxPostingsScanned: textMaxPostings,
+			Explain:            true,
 		}); exErr == nil {
 			resp.Explain = exResp.Explain
 		}
@@ -1054,6 +1267,7 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 	}
 
 	var itemHits, commentHits []Hit
+	var itemNotes, commentNotes []string
 	var itemErr, commentErr error
 	var itemStats, commentStats *collections.HybridSearchStats
 	var itemExplain *collections.TextSearchExplain
@@ -1110,23 +1324,26 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 				leaves = append(leaves, collections.HybridScalarFilter{IndexName: "updated_at", Range: rng})
 			}
 
-			hResp, err := e.runCollectionHybrid(ctx, e.store.GHItems, opts.Query, qVec, mode, vectorMode, opts.Operator, opts.QueryMode, leaves, topK, max(1, opts.MaxPerThread))
+			hResp, notes, err := e.runCollectionHybrid(ctx, e.store.GHItems, opts.Query, qVec, mode, vectorMode, opts.Operator, opts.QueryMode, leaves, topK, max(1, opts.MaxPerThread))
 			if err != nil {
 				itemErr = err
 				return
 			}
+			itemNotes = notes
 			stCopy := hResp.Stats
 			itemStats = &stCopy
 			itemHits = decodeGHItemHybridResults(hResp.Results, opts.Query)
 			if opts.Explain && mode == "lexical" {
-				if ex, exErr := e.store.GHItems.SearchText(collections.TextSearchOptions{
-					IndexName:      store.TextIndexName,
-					Query:          opts.Query,
-					QueryMode:      normalizeQueryMode(opts.QueryMode),
-					Operator:       normalizeOperator(opts.Operator),
-					TopK:           topK,
-					CandidateLimit: max(1024, topK*16),
-					Explain:        true,
+				exCandLimit, exMaxPostings := defaultTextCandidateBudget(topK)
+				if ex, _, exErr := searchTextWithBudgetRetry(e.store.GHItems, collections.TextSearchOptions{
+					IndexName:          store.TextIndexName,
+					Query:              opts.Query,
+					QueryMode:          normalizeQueryMode(opts.QueryMode),
+					Operator:           normalizeOperator(opts.Operator),
+					TopK:               topK,
+					CandidateLimit:     exCandLimit,
+					MaxPostingsScanned: exMaxPostings,
+					Explain:            true,
 				}); exErr == nil {
 					itemExplain = ex.Explain
 				}
@@ -1176,11 +1393,12 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 				}
 				leaves = append(leaves, collections.HybridScalarFilter{IndexName: "updated_at", Range: rng})
 			}
-			hResp, err := e.runCollectionHybrid(ctx, e.store.GHComments, opts.Query, qVec, mode, vectorMode, opts.Operator, opts.QueryMode, leaves, topK, 1)
+			hResp, notes, err := e.runCollectionHybrid(ctx, e.store.GHComments, opts.Query, qVec, mode, vectorMode, opts.Operator, opts.QueryMode, leaves, topK, 1)
 			if err != nil {
 				commentErr = err
 				return
 			}
+			commentNotes = notes
 			stCopy := hResp.Stats
 			commentStats = &stCopy
 			commentHits = decodeGHCommentHybridResults(hResp.Results, opts.Query)
@@ -1237,6 +1455,9 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 		cands = len(itemHits) + len(commentHits) + omittedCap + omittedPost
 	}
 	moreAfterTopK := moreComments || moreMerged || anyHybridTrunc || postFilterWindowFull || (totalAfterFilter > len(merged)+totalOmittedCap+omittedPost)
+	var notes []string
+	notes = appendUniqueNotes(notes, itemNotes...)
+	notes = appendUniqueNotes(notes, commentNotes...)
 	return Response{
 		Query:       opts.Query,
 		Mode:        mode,
@@ -1246,6 +1467,7 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 		Hits:        merged,
 		Explain:     itemExplain,
 		HybridStats: itemStats,
+		Notes:       notes,
 	}, nil
 }
 
@@ -1489,6 +1711,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 
 	var mu sync.Mutex
 	var lists [][]Hit
+	var notes []string
 	var totalCands, totalOmittedCap, totalOmittedPost int
 	var anyBudgetHit, anySubTruncated bool
 	var firstErr error
@@ -1500,6 +1723,9 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 		if err != nil && firstErr == nil {
 			firstErr = err
 			return
+		}
+		if len(r.Notes) > 0 {
+			notes = appendUniqueNotes(notes, r.Notes...)
 		}
 		if r.Stats != nil {
 			totalCands += r.Stats.CandidatesEvaluated
@@ -1564,6 +1790,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 		Snapshot:  e.currentSnapshot(),
 		Stats:     buildResultStats(merged, totalCands, totalOmittedCap, totalOmittedPost, moreMerged || anySubTruncated, anyBudgetHit),
 		Hits:      merged,
+		Notes:     notes,
 	}, nil
 }
 
@@ -1858,10 +2085,11 @@ func (e *Engine) runCollectionHybrid(
 	mode, vectorMode, operator, queryMode string,
 	leaves []collections.HybridScalarFilter,
 	topK, maxPerParent int,
-) (collections.HybridSearchResponse, error) {
-	candLimit := max(256, topK*16)
+) (collections.HybridSearchResponse, []string, error) {
+	textCandLimit, textMaxPostings := defaultTextCandidateBudget(topK)
+	vectorCandLimit := max(256, topK*16)
 	if len(leaves) > 0 {
-		candLimit = min(4096, max(2048, topK*64))
+		vectorCandLimit = min(4096, max(2048, topK*64))
 	}
 	reqTopK := topK
 	if len(leaves) > 0 && (mode == "vector" || mode == "hybrid") && len(qVec) > 0 {
@@ -1876,7 +2104,9 @@ func (e *Engine) runCollectionHybrid(
 			queryMode:          normalizeQueryMode(queryMode),
 			operator:           normalizeOperator(operator),
 			qVec:               qVec,
-			candLimit:          candLimit,
+			textCandLimit:      textCandLimit,
+			textMaxPostings:    textMaxPostings,
+			vectorCandLimit:    vectorCandLimit,
 			topK:               reqTopK,
 			maxChunksPerParent: maxPerParent,
 		})
@@ -1892,7 +2122,8 @@ func (e *Engine) runCollectionHybrid(
 			Query:              query,
 			QueryMode:          normalizeQueryMode(queryMode),
 			Operator:           normalizeOperator(operator),
-			CandidateLimit:     candLimit,
+			CandidateLimit:     textCandLimit,
+			MaxPostingsScanned: textMaxPostings,
 			IncludeTextMatches: true,
 		},
 	}
@@ -1900,7 +2131,7 @@ func (e *Engine) runCollectionHybrid(
 		hOpts.ScalarFilter = buildScalarFilter(leaves)
 		hOpts.ScalarFilterStrategy = collections.HybridScalarFilterStrategyIndexStatePostfilter
 	}
-	return searchHybridWithRetry(col, hOpts)
+	return searchHybridWithBudgetRetry(col, hOpts)
 }
 
 type repoChunkDoc struct {
@@ -2009,7 +2240,7 @@ func decodeRepoHybridResults(results []collections.HybridSearchResult, query str
 			Heading:      d.Heading,
 			StartLine:    d.Meta.StartLine,
 			EndLine:      d.Meta.EndLine,
-			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkOrdinal: chunkOrdinalPtr(d.ChunkOrdinal, d.Meta.ChunkCount, string(r.ID)),
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
 			Snippet:      snip,
@@ -2044,7 +2275,7 @@ func decodeRepoTextResults(results []collections.TextSearchResult, query string)
 			Heading:      d.Heading,
 			StartLine:    d.Meta.StartLine,
 			EndLine:      d.Meta.EndLine,
-			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkOrdinal: chunkOrdinalPtr(d.ChunkOrdinal, d.Meta.ChunkCount, string(r.DocumentID)),
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
 			Snippet:      snip,
@@ -2076,7 +2307,7 @@ func decodeGHItemHybridResults(results []collections.HybridSearchResult, query s
 			IsBot:        d.Meta.IsBot,
 			Labels:       d.Meta.Labels,
 			URL:          d.Meta.URL,
-			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkOrdinal: chunkOrdinalPtr(d.ChunkOrdinal, d.Meta.ChunkCount, string(r.ID)),
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
 			Snippet:      snip,
@@ -2108,7 +2339,7 @@ func decodeGHItemTextResults(results []collections.TextSearchResult, query strin
 			IsBot:        d.Meta.IsBot,
 			Labels:       d.Meta.Labels,
 			URL:          d.Meta.URL,
-			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkOrdinal: chunkOrdinalPtr(d.ChunkOrdinal, d.Meta.ChunkCount, string(r.DocumentID)),
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
 			Snippet:      snip,
@@ -2141,7 +2372,7 @@ func decodeGHCommentHybridResults(results []collections.HybridSearchResult, quer
 			ReviewPath:   d.Meta.ReviewPath,
 			ReviewLine:   d.Meta.ReviewLine,
 			URL:          d.Meta.URL,
-			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkOrdinal: chunkOrdinalPtr(d.ChunkOrdinal, d.Meta.ChunkCount, string(r.ID)),
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
 			Snippet:      snip,
@@ -2174,7 +2405,7 @@ func decodeGHCommentTextResults(results []collections.TextSearchResult, query st
 			ReviewPath:   d.Meta.ReviewPath,
 			ReviewLine:   d.Meta.ReviewLine,
 			URL:          d.Meta.URL,
-			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkOrdinal: chunkOrdinalPtr(d.ChunkOrdinal, d.Meta.ChunkCount, string(r.DocumentID)),
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
 			Snippet:      snip,
@@ -2379,7 +2610,7 @@ func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult) 
 			Heading:      d.Heading,
 			StartLine:    d.Meta.StartLine,
 			EndLine:      d.Meta.EndLine,
-			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkOrdinal: chunkOrdinalPtr(d.ChunkOrdinal, d.Meta.ChunkCount, string(r.ID)),
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
 			TextMatches:  tm,
@@ -2409,7 +2640,7 @@ func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult) 
 			IsBot:        d.Meta.IsBot,
 			Labels:       d.Meta.Labels,
 			URL:          d.Meta.URL,
-			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkOrdinal: chunkOrdinalPtr(d.ChunkOrdinal, d.Meta.ChunkCount, string(r.ID)),
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
 			TextMatches:  tm,
@@ -2439,7 +2670,7 @@ func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult) 
 			ReviewPath:   d.Meta.ReviewPath,
 			ReviewLine:   d.Meta.ReviewLine,
 			URL:          d.Meta.URL,
-			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkOrdinal: chunkOrdinalPtr(d.ChunkOrdinal, d.Meta.ChunkCount, string(r.ID)),
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
 			TextMatches:  tm,
@@ -2475,7 +2706,7 @@ func decodeOneTextPhraseDoc(colName string, r collections.TextSearchResult) (Hit
 			Heading:      d.Heading,
 			StartLine:    d.Meta.StartLine,
 			EndLine:      d.Meta.EndLine,
-			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkOrdinal: chunkOrdinalPtr(d.ChunkOrdinal, d.Meta.ChunkCount, string(r.DocumentID)),
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
 			MatchedTerms: r.MatchedTerms,
@@ -2504,7 +2735,7 @@ func decodeOneTextPhraseDoc(colName string, r collections.TextSearchResult) (Hit
 			IsBot:        d.Meta.IsBot,
 			Labels:       d.Meta.Labels,
 			URL:          d.Meta.URL,
-			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkOrdinal: chunkOrdinalPtr(d.ChunkOrdinal, d.Meta.ChunkCount, string(r.DocumentID)),
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
 			MatchedTerms: r.MatchedTerms,
@@ -2533,7 +2764,7 @@ func decodeOneTextPhraseDoc(colName string, r collections.TextSearchResult) (Hit
 			ReviewPath:   d.Meta.ReviewPath,
 			ReviewLine:   d.Meta.ReviewLine,
 			URL:          d.Meta.URL,
-			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkOrdinal: chunkOrdinalPtr(d.ChunkOrdinal, d.Meta.ChunkCount, string(r.DocumentID)),
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
 			MatchedTerms: r.MatchedTerms,
@@ -2657,6 +2888,21 @@ func hitMatchesCodeOpts(h Hit, cfg config.Config, opts CodeOptions) bool {
 	return true
 }
 
+func sourcePriority(src string) int {
+	switch src {
+	case "repo":
+		return 0
+	case "issue":
+		return 1
+	case "pr":
+		return 2
+	case "comment":
+		return 3
+	default:
+		return 4
+	}
+}
+
 func mergeRankedLists(lists [][]Hit, topK int) []Hit {
 	out, _ := mergeRankedListsDetailed(lists, topK)
 	return out
@@ -2709,6 +2955,10 @@ func mergeRankedListsDetailed(lists [][]Hit, topK int) ([]Hit, bool) {
 	sort.Slice(merged, func(i, j int) bool {
 		if merged[i].score != merged[j].score {
 			return merged[i].score > merged[j].score
+		}
+		pi, pj := sourcePriority(merged[i].hit.Source), sourcePriority(merged[j].hit.Source)
+		if pi != pj {
+			return pi < pj
 		}
 		return merged[i].hit.ID < merged[j].hit.ID
 	})

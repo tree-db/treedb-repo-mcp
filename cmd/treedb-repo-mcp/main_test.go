@@ -161,3 +161,81 @@ func TestEmbedEncodingFormatAndVectorModeFlags(t *testing.T) {
 		t.Fatalf("expected toConfig error for invalid --embed-vector-mode")
 	}
 }
+
+func TestEmbedMaxTokensAndQueryPrefixFlags(t *testing.T) {
+	repoDir := t.TempDir()
+
+	// 1. CLI flags parse and propagate in daemonAutoStartArgs (preserving trailing space in prefix).
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf commonFlags
+	bindCommonFlags(fs, &cf)
+	wantPrefix := "Represent this sentence for searching relevant passages: "
+	if err := fs.Parse([]string{
+		"--repo", repoDir,
+		"--embed-provider", "openai_compat",
+		"--embed-dims", "384",
+		"--embed-url", "http://127.0.0.1:8080/v1",
+		"--embed-model", "bge-small-en-v1.5",
+		"--embed-max-tokens", "512",
+		"--embed-query-prefix", wantPrefix,
+	}); err != nil {
+		t.Fatalf("parse flags: %v", err)
+	}
+	cfg, err := cf.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig: %v", err)
+	}
+	if cfg.Embedding.MaxContextTokens != 512 {
+		t.Fatalf("MaxContextTokens = %d, want 512", cfg.Embedding.MaxContextTokens)
+	}
+	if cfg.Embedding.QueryPrefix != wantPrefix {
+		t.Fatalf("QueryPrefix = %q, want %q", cfg.Embedding.QueryPrefix, wantPrefix)
+	}
+	args := cf.daemonAutoStartArgs(cfg)
+	for k, want := range map[string]string{
+		"--embed-max-tokens":   "512",
+		"--embed-query-prefix": wantPrefix,
+	} {
+		i := slices.Index(args, k)
+		if i < 0 || i+1 >= len(args) || args[i+1] != want {
+			t.Fatalf("expected %s %q in auto-start args, got %v", k, want, args)
+		}
+	}
+
+	// 2. Environment variables bind cleanly.
+	t.Setenv("TREEDB_MCP_EMBED_MAX_TOKENS", "1024")
+	t.Setenv("TREEDB_MCP_EMBED_QUERY_PREFIX", "query: ")
+	fs2 := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf2 commonFlags
+	bindCommonFlags(fs2, &cf2)
+	if err := fs2.Parse([]string{
+		"--repo", repoDir,
+		"--embed-provider", "hashing",
+		"--embed-dims", "32",
+	}); err != nil {
+		t.Fatalf("parse env flags: %v", err)
+	}
+	cfg2, err := cf2.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig env: %v", err)
+	}
+	if cfg2.Embedding.MaxContextTokens != 1024 || cfg2.Embedding.QueryPrefix != "query: " {
+		t.Fatalf("unexpected env embedding config: %+v", cfg2.Embedding)
+	}
+
+	// 3. Negative --embed-max-tokens fails closed in toConfig.
+	fs3 := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf3 commonFlags
+	bindCommonFlags(fs3, &cf3)
+	if err := fs3.Parse([]string{
+		"--repo", repoDir,
+		"--embed-provider", "hashing",
+		"--embed-dims", "32",
+		"--embed-max-tokens", "-5",
+	}); err != nil {
+		t.Fatalf("parse negative max tokens: %v", err)
+	}
+	if _, err := cf3.toConfig(); err == nil {
+		t.Fatalf("expected toConfig error for negative --embed-max-tokens")
+	}
+}

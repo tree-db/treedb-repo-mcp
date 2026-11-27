@@ -57,15 +57,16 @@ type GitHubComment struct {
 
 // GitHubSyncStats summarizes one GitHub fetch pass.
 type GitHubSyncStats struct {
-	IssuesFetched    int
-	PRsFetched       int
-	CommentsFetched  int
-	GraphQLRequests  int
-	GraphQLCostTotal int
-	RateRemaining    int
-	LatestIssueAt    time.Time
-	LatestPRAt       time.Time
-	FromCacheOnly    bool
+	IssuesFetched       int
+	PRsFetched          int
+	CommentsFetched     int
+	GraphQLRequests     int
+	GraphQLCostTotal    int
+	RateRemaining       int
+	LatestIssueAt       time.Time
+	LatestPRAt          time.Time
+	FromCacheOnly       bool
+	OversizedEmbedTexts int
 }
 
 // GitHubClient fetches issues, PRs, reviews, and comments from the GitHub GraphQL API.

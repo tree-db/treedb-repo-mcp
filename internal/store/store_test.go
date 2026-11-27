@@ -1148,3 +1148,88 @@ func TestStoreOpenAICompatBase64EncodingFormat(t *testing.T) {
 		t.Fatalf("expected 2 base64 HTTP requests (bulk + query), got %d", got)
 	}
 }
+
+func TestStoreRejectsChunkSizeExceedingEmbedderContext(t *testing.T) {
+	// 1. Direct EmbeddingConfig.MaxContextTokens=512 rejects ChunkSizeRunes=3000 on write open.
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-ctx-budget")
+	cfg.DisableGitHub = true
+	cfg.ChunkSizeRunes = 3000
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:         "openai_compat",
+		Dimensions:       384,
+		BaseURL:          "http://127.0.0.1:9999/v1",
+		Model:            "bge-small-en-v1.5",
+		MaxContextTokens: 512,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err == nil {
+		_ = st.Close()
+		t.Fatalf("expected store.Open(cfg, false) to fail closed when ChunkSizeRunes=3000 exceeds 512-token context budget")
+	}
+	if !strings.Contains(err.Error(), "context window") && !strings.Contains(err.Error(), "chunk size") {
+		t.Fatalf("expected actionable context-window error, got: %v", err)
+	}
+
+	// 2. Also rejects for hashing provider when MaxContextTokens=512 is set.
+	cfgHash := cfg
+	cfgHash.DataDir = filepath.Join(t.TempDir(), "data-ctx-budget-hash")
+	cfgHash.Embedding = config.EmbeddingConfig{
+		Provider:         "hashing",
+		Dimensions:       32,
+		MaxContextTokens: 512,
+	}
+	if stH, err := store.Open(cfgHash, false); err == nil {
+		_ = stH.Close()
+		t.Fatalf("expected store.Open to fail closed for hashing + MaxContextTokens=512 + ChunkSizeRunes=3000")
+	}
+
+	// 3. Compatible chunk size (<= 512*2.5 - 256 = 1024 runes) opens cleanly.
+	cfgOK := cfg
+	cfgOK.DataDir = filepath.Join(t.TempDir(), "data-ctx-budget-ok")
+	cfgOK.ChunkSizeRunes = 1000
+	cfgOK.ChunkOverlapRunes = 100
+	stOK, err := store.Open(cfgOK, false)
+	if err != nil {
+		t.Fatalf("expected compatible ChunkSizeRunes=1000 with MaxContextTokens=512 to open, got: %v", err)
+	}
+	_ = stOK.Close()
+}
+
+func TestStoreReadOnlyAllowsDefaultChunkSize(t *testing.T) {
+	cfgRW, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgRW.DataDir = filepath.Join(t.TempDir(), "data-ro-ctx")
+	cfgRW.DisableGitHub = true
+	cfgRW.ChunkSizeRunes = 1000
+	cfgRW.ChunkOverlapRunes = 100
+	cfgRW.Embedding = config.EmbeddingConfig{
+		Provider:         "hashing",
+		Dimensions:       32,
+		MaxContextTokens: 512,
+	}
+
+	stRW, err := store.Open(cfgRW, false)
+	if err != nil {
+		t.Fatalf("open RW store: %v", err)
+	}
+	if err := stRW.Close(); err != nil {
+		t.Fatalf("close RW store: %v", err)
+	}
+
+	// Read-only CLI invocations (query / status) often use default --chunk-size=3000
+	// alongside --embed-max-tokens=512 and must NOT fail closed.
+	cfgRO := cfgRW
+	cfgRO.ChunkSizeRunes = 3000
+	stRO, err := store.Open(cfgRO, true)
+	if err != nil {
+		t.Fatalf("expected read-only store.Open with default ChunkSizeRunes=3000 to succeed, got: %v", err)
+	}
+	defer stRO.Close()
+}

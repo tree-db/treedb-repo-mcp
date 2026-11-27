@@ -155,7 +155,7 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 	case "ping":
 		result = map[string]any{}
 	case "tools/list":
-		result = map[string]any{"tools": toolDefinitions()}
+		result = map[string]any{"tools": toolDefinitions(s.store != nil && s.store.HasEmbedder())}
 	case "tools/call":
 		var params toolCallParams
 		if err := json.Unmarshal(req.Params, &params); err != nil {
@@ -526,17 +526,23 @@ func canDialUnix(sockPath string) bool {
 	return true
 }
 
-func toolDefinitions() []toolDefinition {
+func toolDefinitions(hasEmbedder bool) []toolDefinition {
+	modeDesc := "Search modality (default: lexical; hybrid/vector require configured embeddings)."
+	searchDesc := "Unified search across repository code/docs, GitHub issues, pull requests, and issue/PR comments/reviews. Supports full-text BM25F (default) and optional semantic vector / Hybrid RRF when an embedding provider is configured."
+	if hasEmbedder {
+		modeDesc = "Search modality (default: hybrid; lexical/hybrid/vector available)."
+		searchDesc = "Unified search across repository code/docs, GitHub issues, pull requests, and issue/PR comments/reviews. Supports weighted Hybrid RRF (default), full-text BM25F (lexical), and semantic vector search."
+	}
 	return []toolDefinition{
 		{
 			Name:        "search",
-			Description: "Unified search across repository code/docs, GitHub issues, pull requests, and issue/PR comments/reviews. Supports full-text BM25F (default) and optional semantic vector / Hybrid RRF when an embedding provider is configured.",
+			Description: searchDesc,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"query":          map[string]any{"type": "string", "description": "Search query text."},
 					"sources":        map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"repo", "issues", "prs", "comments"}}, "description": "Subset of sources to search (default: all four)."},
-					"mode":           map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": "Search modality (default: lexical; hybrid/vector require configured embeddings)."},
+					"mode":           map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
 					"vector_mode":    map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}, "description": "Vector search candidate mode (default: quantized_rerank; exact uses full FP32 graph traversal)."},
 					"operator":       map[string]any{"type": "string", "enum": []string{"or", "and"}, "description": "Multi-term lexical operator (default: or)."},
 					"query_mode":     map[string]any{"type": "string", "enum": []string{"literal", "boolean"}, "description": "Lexical query parser mode (default: literal; boolean supports AND/OR/NOT/phrases)."},
@@ -555,7 +561,7 @@ func toolDefinitions() []toolDefinition {
 				"type": "object",
 				"properties": map[string]any{
 					"query":               map[string]any{"type": "string", "description": "Search query text."},
-					"mode":                map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}},
+					"mode":                map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
 					"vector_mode":         map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}, "description": "Vector search candidate mode (default: quantized_rerank; exact uses full FP32 graph traversal)."},
 					"operator":            map[string]any{"type": "string", "enum": []string{"or", "and"}},
 					"query_mode":          map[string]any{"type": "string", "enum": []string{"literal", "boolean"}},
@@ -580,7 +586,7 @@ func toolDefinitions() []toolDefinition {
 				"properties": map[string]any{
 					"query":          map[string]any{"type": "string", "description": "Search query text."},
 					"scope":          map[string]any{"type": "string", "enum": []string{"all", "issues", "prs", "comments"}, "description": "Which GitHub entities to search (default: all)."},
-					"mode":           map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}},
+					"mode":           map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
 					"vector_mode":    map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}, "description": "Vector search candidate mode (default: quantized_rerank; exact uses full FP32 graph traversal)."},
 					"operator":       map[string]any{"type": "string", "enum": []string{"or", "and"}},
 					"query_mode":     map[string]any{"type": "string", "enum": []string{"literal", "boolean"}},

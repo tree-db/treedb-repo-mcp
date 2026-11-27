@@ -135,4 +135,45 @@ func TestEmbeddingConfigValidationFingerprintAndOptionsMap(t *testing.T) {
 	if err := badVectorMode.Validate(); err == nil {
 		t.Fatalf("expected error for unsupported vector_mode")
 	}
+
+	badMaxTokens := base
+	badMaxTokens.MaxContextTokens = -1
+	if err := badMaxTokens.Validate(); err == nil {
+		t.Fatalf("expected error for negative max_context_tokens")
+	}
+
+	withContext := base
+	withContext.MaxContextTokens = 512
+	if err := withContext.Validate(); err != nil {
+		t.Fatalf("withContext.Validate(): %v", err)
+	}
+	if withContext.Fingerprint() != base.Fingerprint() {
+		t.Fatalf("MaxContextTokens must not change Fingerprint(): got %q vs %q", withContext.Fingerprint(), base.Fingerprint())
+	}
+	if got := withContext.OptionsMap()["max_context_tokens"]; got != "512" {
+		t.Fatalf("expected max_context_tokens=512 in OptionsMap, got %q", got)
+	}
+
+	withPrefix := base
+	withPrefix.QueryPrefix = "Represent this sentence for searching relevant passages: "
+	if withPrefix.Fingerprint() == base.Fingerprint() {
+		t.Fatalf("QueryPrefix must change Fingerprint(): got identical %q", withPrefix.Fingerprint())
+	}
+	// Trailing space in QueryPrefix must be significant.
+	withPrefixNoSpace := base
+	withPrefixNoSpace.QueryPrefix = "Represent this sentence for searching relevant passages:"
+	if withPrefix.Fingerprint() == withPrefixNoSpace.Fingerprint() {
+		t.Fatalf("QueryPrefix trailing space must be preserved in Fingerprint()")
+	}
+
+	hashBase := EmbeddingConfig{Provider: "hashing", Dimensions: 32}
+	hashPrefix := EmbeddingConfig{Provider: "hashing", Dimensions: 32, QueryPrefix: "query: "}
+	if hashBase.Fingerprint() == hashPrefix.Fingerprint() {
+		t.Fatalf("hashing QueryPrefix must change Fingerprint()")
+	}
+
+	cfg := Config{ChunkSizeRunes: 1200, ChunkOverlapRunes: 120}
+	if got := cfg.ChunkConfigFingerprint(); got != "v2|start|snap:1200:120" {
+		t.Fatalf("ChunkConfigFingerprint() = %q, want %q", got, "v2|start|snap:1200:120")
+	}
 }

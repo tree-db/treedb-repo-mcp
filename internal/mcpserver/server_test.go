@@ -326,3 +326,65 @@ func TestDaemonStatusStorageCacheInvalidation(t *testing.T) {
 		t.Fatalf("expected sealed O(1) counts and advanced root_generation (>%d) after maintain, got %+v", genBefore, sMaint.Collections[0])
 	}
 }
+
+func TestToolsListModeDefaultMatchesEmbedderState(t *testing.T) {
+	ctx := context.Background()
+
+	check := func(t *testing.T, withEmbedder bool, wantSubstr string) {
+		t.Helper()
+		repoDir := t.TempDir()
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "data")
+		cfg.DisableGitHub = true
+		if withEmbedder {
+			cfg.Embedding = config.EmbeddingConfig{
+				Provider:   "hashing",
+				Dimensions: 16,
+			}
+		}
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		srv := mcpserver.New(st, nil)
+		raw, err := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatal(err)
+		}
+		tools := resp["result"].(map[string]any)["tools"].([]any)
+		checked := 0
+		for _, rawTool := range tools {
+			tool := rawTool.(map[string]any)
+			name := tool["name"].(string)
+			if name != "search" && name != "search_code" && name != "search_github" {
+				continue
+			}
+			checked++
+			props := tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+			modeProp := props["mode"].(map[string]any)
+			desc, _ := modeProp["description"].(string)
+			if !strings.Contains(desc, wantSubstr) {
+				t.Fatalf("withEmbedder=%v tool=%s: mode.description=%q does not contain %q", withEmbedder, name, desc, wantSubstr)
+			}
+		}
+		if checked != 3 {
+			t.Fatalf("expected 3 search tools checked, got %d", checked)
+		}
+	}
+
+	t.Run("lexical_only", func(t *testing.T) {
+		check(t, false, "(default: lexical; hybrid/vector require configured embeddings)")
+	})
+	t.Run("embedder_enabled", func(t *testing.T) {
+		check(t, true, "(default: hybrid; lexical/hybrid/vector available)")
+	})
+}
