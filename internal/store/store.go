@@ -142,6 +142,11 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 		opts.ValueLog.PointerThreshold = 512
 		opts.BackgroundCheckpointInterval = -1
 		opts.BackgroundCheckpointIdleDuration = -1
+		// Disable the 30s background index vacuum goroutine so index vacuuming
+		// runs deterministically inside explicit Maintain() -> CompactStorage
+		// rather than racing with long-running CommandWAL text rewrites
+		// (see snissn/gomap#5899).
+		opts.BackgroundIndexVacuumInterval = -1
 		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			return nil, fmt.Errorf("open treedb %q: %w", dbDir, err)
