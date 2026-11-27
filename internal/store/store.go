@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -239,12 +240,8 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 		return stats, err
 	}
 	if s.HasEmbedder() {
-		for _, col := range []*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments} {
-			if col != nil && len(col.Meta().VectorIndexes) > 0 {
-				if _, err := col.RebuildVectorIndex(VectorIndexName); err != nil {
-					return stats, fmt.Errorf("rebuild vector index on %s: %w", col.Meta().Name, err)
-				}
-			}
+		if err := s.rebuildVectorIndexesContext(ctx, true, s.RepoChunks, s.GHItems, s.GHComments); err != nil {
+			return stats, err
 		}
 	}
 	return stats, nil
@@ -453,23 +450,134 @@ func (s *Store) ensureCollections() error {
 	return nil
 }
 
-// RebuildVectorIndexes flushes pending collection writes and rebuilds the
-// vector graph index on each provided collection.
+// RebuildVectorIndexes flushes pending collection writes, rebuilds any vector
+// graph index that is unloaded or stale (column_graph_rebuild_needed), and runs
+// ColumnAssetGC to reclaim superseded column/graph asset segments.
 func (s *Store) RebuildVectorIndexes(cols ...*collections.Collection) error {
+	return s.RebuildVectorIndexesContext(context.Background(), cols...)
+}
+
+// RebuildVectorIndexesContext flushes pending collection writes, rebuilds any
+// vector graph index that is unloaded or stale (column_graph_rebuild_needed),
+// and runs ColumnAssetGC on collections whose vector graph was rebuilt.
+// Steady-state calls where all provided collections are already Loaded and not
+// RebuildNeeded perform zero Checkpoint or ColumnAssetGC work.
+func (s *Store) RebuildVectorIndexesContext(ctx context.Context, cols ...*collections.Collection) error {
+	return s.rebuildVectorIndexesContext(ctx, false, cols...)
+}
+
+func (s *Store) rebuildVectorIndexesContext(ctx context.Context, gcAll bool, cols ...*collections.Collection) error {
 	if s.readOnly || !s.HasEmbedder() {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := s.manager.FlushAll(); err != nil {
 		return err
 	}
+	var gcCols []*collections.Collection
 	for _, col := range cols {
-		if col != nil && len(col.Meta().VectorIndexes) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if col == nil || len(col.Meta().VectorIndexes) == 0 {
+			continue
+		}
+		rebuilt := false
+		status, statusErr := col.VectorIndexStatus(VectorIndexName)
+		if statusErr != nil || !status.Loaded || status.RebuildNeeded {
 			if _, err := col.RebuildVectorIndex(VectorIndexName); err != nil {
 				return fmt.Errorf("rebuild vector index on %s: %w", col.Meta().Name, err)
 			}
+			rebuilt = true
+		}
+		if (rebuilt || gcAll) && col.Meta().Options.ColumnStore != nil && col.Meta().Options.ColumnStore.Enabled {
+			gcCols = append(gcCols, col)
+		}
+	}
+	if len(gcCols) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Issue a single Checkpoint to settle asynchronous durable-root publications
+	// across all rebuilt collections before running ColumnAssetGC.
+	if s.backend != nil {
+		if err := s.backend.Checkpoint(); err != nil {
+			return err
+		}
+	}
+	for _, col := range gcCols {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.gcColumnAssets(ctx, col); err != nil {
+			return fmt.Errorf("column asset gc on %s: %w", col.Meta().Name, err)
 		}
 	}
 	return nil
+}
+
+func isRetryableColumnAssetGCError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, backenddb.ErrClosed) ||
+		errors.Is(err, backenddb.ErrReadOnly) ||
+		errors.Is(err, backenddb.ErrRecoveryRequired) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrClosed) {
+		return false
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return false
+	}
+	return errors.Is(err, backenddb.ErrRecoverableRootSetStale) || errors.Is(err, collections.ErrColumnAssetGCPlanStale)
+}
+
+func shouldRetryColumnAssetGC(stats collections.ColumnAssetGCStats, err error) bool {
+	return stats.SegmentsDeleted == 0 && isRetryableColumnAssetGCError(err)
+}
+
+// gcColumnAssets runs ColumnAssetGC with bounded retries on transient
+// recoverable-root churn, checkpointing before each retry and returning any
+// persistent, partial-deletion, or non-transient error without swallowing it.
+func (s *Store) gcColumnAssets(ctx context.Context, col *collections.Collection) error {
+	const maxAttempts = 4
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		stats, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
+		if err == nil {
+			return nil
+		}
+		if !shouldRetryColumnAssetGC(stats, err) {
+			return err
+		}
+		lastErr = err
+		if attempt+1 < maxAttempts && s.backend != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if cpErr := s.backend.Checkpoint(); cpErr != nil {
+				return cpErr
+			}
+		}
+	}
+	return lastErr
 }
 
 // VerifyEmbeddingForScope checks that indexed documents in scope ("repo" or "github")
