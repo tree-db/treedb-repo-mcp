@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -328,6 +330,90 @@ type pendingChunk struct {
 	bodyText []byte
 }
 
+type repoRawBatch struct {
+	parentsToReplace [][]byte
+	chunks           []pendingChunk
+	metas            []RepoFileMeta
+}
+
+type repoPreparedBatch struct {
+	parentsToReplace [][]byte
+	ids              [][]byte
+	docs             [][]byte
+	vecs             [][]float32
+	metas            []RepoFileMeta
+	err              error
+}
+
+func prepareRepoBatch(ctx context.Context, st *store.Store, raw repoRawBatch) repoPreparedBatch {
+	prep := repoPreparedBatch{
+		parentsToReplace: raw.parentsToReplace,
+		metas:            raw.metas,
+	}
+	if len(raw.chunks) == 0 {
+		return prep
+	}
+	if st.HasEmbedder() {
+		texts := make([][]byte, len(raw.chunks))
+		for i := range raw.chunks {
+			texts[i] = raw.chunks[i].bodyText
+		}
+		vecs, err := st.EmbedTexts(ctx, texts)
+		if err != nil {
+			prep.err = fmt.Errorf("embed repo chunks: %w", err)
+			return prep
+		}
+		if len(vecs) != len(raw.chunks) {
+			prep.err = fmt.Errorf("embed repo chunks: got %d vectors for %d chunks", len(vecs), len(raw.chunks))
+			return prep
+		}
+		prep.vecs = vecs
+	}
+	prep.ids = make([][]byte, len(raw.chunks))
+	prep.docs = make([][]byte, len(raw.chunks))
+	for i := range raw.chunks {
+		prep.ids[i] = raw.chunks[i].id
+		docRaw, err := json.Marshal(raw.chunks[i].doc)
+		if err != nil {
+			prep.err = err
+			return prep
+		}
+		prep.docs[i] = docRaw
+	}
+	return prep
+}
+
+func applyPreparedRepoBatch(
+	ctx context.Context,
+	st *store.Store,
+	existingMeta map[string]RepoFileMeta,
+	stats *RepoSyncStats,
+	prep repoPreparedBatch,
+) error {
+	if prep.err != nil {
+		return prep.err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(prep.parentsToReplace) > 0 {
+		if _, err := st.RepoChunks.DeleteChunkedDocuments(prep.parentsToReplace); err != nil {
+			return fmt.Errorf("delete stale repo chunks: %w", err)
+		}
+	}
+	if len(prep.ids) > 0 {
+		if err := st.InsertBatchWithVectors(st.RepoChunks, prep.ids, prep.docs, prep.vecs); err != nil {
+			return fmt.Errorf("insert repo chunks batch: %w", err)
+		}
+	}
+	if err := upsertRepoFileMetasBatch(st, existingMeta, prep.metas); err != nil {
+		return err
+	}
+	stats.ChunksWritten += len(prep.ids)
+	stats.FilesIndexed += len(prep.metas)
+	return nil
+}
+
 func syncFileList(
 	ctx context.Context,
 	st *store.Store,
@@ -342,65 +428,118 @@ func syncFileList(
 	wantEmbedFP := cfg.Embedding.Fingerprint()
 	wantChunkCfg := cfg.ChunkConfigFingerprint()
 
+	pipeCtx, pipeCancel := context.WithCancel(ctx)
+	rawCh := make(chan repoRawBatch, 2)
+	preparedCh := make(chan repoPreparedBatch, 2)
+	var closeRawOnce sync.Once
+	closeRaw := func() {
+		closeRawOnce.Do(func() {
+			close(rawCh)
+		})
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(preparedCh)
+		for {
+			select {
+			case <-pipeCtx.Done():
+				return
+			case raw, ok := <-rawCh:
+				if !ok {
+					return
+				}
+				prep := prepareRepoBatch(pipeCtx, st, raw)
+				if prep.err != nil {
+					select {
+					case preparedCh <- prep:
+					case <-pipeCtx.Done():
+					}
+					return
+				}
+				select {
+				case preparedCh <- prep:
+				case <-pipeCtx.Done():
+					return
+				}
+			}
+		}
+	}()
+
+	defer func() {
+		pipeCancel()
+		closeRaw()
+		wg.Wait()
+	}()
+
 	var batchParentsToReplace [][]byte
 	var batchChunks []pendingChunk
 	var batchMetas []RepoFileMeta
+	lastLogFiles := stats.FilesIndexed
+	submittedBatches := 0
+	appliedBatches := 0
 
-	flushBatch := func() error {
+	applyPrep := func(prep repoPreparedBatch) error {
+		if err := applyPreparedRepoBatch(ctx, st, existingMeta, stats, prep); err != nil {
+			return err
+		}
+		appliedBatches++
+		if opts.Logf != nil && stats.FilesIndexed-lastLogFiles >= 2000 {
+			lastLogFiles = stats.FilesIndexed
+			opts.Logf("repo sync: indexed=%d unchanged=%d skipped=%d chunks=%d", stats.FilesIndexed, stats.FilesUnchanged, stats.FilesSkipped, stats.ChunksWritten)
+		}
+		return nil
+	}
+
+	submitBatch := func() error {
 		if len(batchChunks) == 0 && len(batchParentsToReplace) == 0 {
 			return nil
 		}
-		// Compute embeddings and marshal JSON BEFORE deleting existing chunks so
-		// transient embedder/cancel failures never leave previously indexed files empty.
-		var ids, docs [][]byte
-		if len(batchChunks) > 0 {
-			if st.HasEmbedder() {
-				texts := make([][]byte, len(batchChunks))
-				for i := range batchChunks {
-					texts[i] = batchChunks[i].bodyText
+		// Transfer ownership of freshly allocated slices to the worker.
+		raw := repoRawBatch{
+			parentsToReplace: batchParentsToReplace,
+			chunks:           batchChunks,
+			metas:            batchMetas,
+		}
+		batchParentsToReplace = nil
+		batchChunks = nil
+		batchMetas = nil
+
+		for {
+			select {
+			case prep, ok := <-preparedCh:
+				if !ok {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					return errors.New("repo ingest worker terminated unexpectedly")
 				}
-				vecs, err := st.EmbedTexts(ctx, texts)
-				if err != nil {
-					return fmt.Errorf("embed repo chunks: %w", err)
-				}
-				if len(vecs) != len(batchChunks) {
-					return fmt.Errorf("embed repo chunks: got %d vectors for %d chunks", len(vecs), len(batchChunks))
-				}
-				for i := range batchChunks {
-					batchChunks[i].doc["embedding"] = vecs[i]
-				}
-			}
-			ids = make([][]byte, len(batchChunks))
-			docs = make([][]byte, len(batchChunks))
-			for i := range batchChunks {
-				ids[i] = batchChunks[i].id
-				raw, err := json.Marshal(batchChunks[i].doc)
-				if err != nil {
+				if err := applyPrep(prep); err != nil {
 					return err
 				}
-				docs[i] = raw
+				continue
+			default:
+			}
+			select {
+			case prep, ok := <-preparedCh:
+				if !ok {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					return errors.New("repo ingest worker terminated unexpectedly")
+				}
+				if err := applyPrep(prep); err != nil {
+					return err
+				}
+			case rawCh <- raw:
+				submittedBatches++
+				return nil
+			case <-pipeCtx.Done():
+				return pipeCtx.Err()
 			}
 		}
-		if len(batchParentsToReplace) > 0 {
-			if _, err := st.RepoChunks.DeleteChunkedDocuments(batchParentsToReplace); err != nil {
-				return fmt.Errorf("delete stale repo chunks: %w", err)
-			}
-		}
-		if len(ids) > 0 {
-			if _, err := st.RepoChunks.InsertBatch(ids, docs); err != nil {
-				return fmt.Errorf("insert repo chunks batch: %w", err)
-			}
-			stats.ChunksWritten += len(ids)
-		}
-		for _, m := range batchMetas {
-			if err := upsertRepoFileMeta(st, m); err != nil {
-				return err
-			}
-		}
-		batchParentsToReplace = batchParentsToReplace[:0]
-		batchChunks = batchChunks[:0]
-		batchMetas = batchMetas[:0]
-		return nil
 	}
 
 	var staleToDelete []string
@@ -481,6 +620,7 @@ func syncFileList(
 			heading := nearestMarkdownHeading(lang, text, startByte, ch.Text)
 
 			doc := map[string]any{
+				"id":                      ch.ID,
 				"path":                    norm,
 				"title":                   config.SanitizeIndexText(title),
 				"heading":                 config.SanitizeIndexText(heading),
@@ -522,19 +662,27 @@ func syncFileList(
 			EmbedFingerprint: wantEmbedFP,
 			ChunkConfig:      wantChunkCfg,
 		})
-		stats.FilesIndexed++
 
 		if len(batchChunks) >= opts.BatchChunks {
-			if err := flushBatch(); err != nil {
+			if err := submitBatch(); err != nil {
 				return err
-			}
-			if opts.Logf != nil && stats.FilesIndexed%2000 < 100 {
-				opts.Logf("repo sync: indexed=%d unchanged=%d skipped=%d chunks=%d", stats.FilesIndexed, stats.FilesUnchanged, stats.FilesSkipped, stats.ChunksWritten)
 			}
 		}
 	}
-	if err := flushBatch(); err != nil {
+	if err := submitBatch(); err != nil {
 		return err
+	}
+	closeRaw()
+	for prep := range preparedCh {
+		if err := applyPrep(prep); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if appliedBatches != submittedBatches {
+		return fmt.Errorf("repo ingest pipeline incomplete: applied %d of %d batches", appliedBatches, submittedBatches)
 	}
 	if len(staleToDelete) > 0 {
 		del, err := deleteRepoFiles(st, staleToDelete)
@@ -569,24 +717,51 @@ func deleteRepoFiles(st *store.Store, paths []string) (int, error) {
 	return deleted, nil
 }
 
-func upsertRepoFileMeta(st *store.Store, m RepoFileMeta) error {
-	id := []byte(store.EncodeParentID(m.Path))
-	raw, err := json.Marshal(m)
-	if err != nil {
-		return err
+func upsertRepoFileMetasBatch(st *store.Store, existingMeta map[string]RepoFileMeta, metas []RepoFileMeta) error {
+	if len(metas) == 0 {
+		return nil
 	}
-	cur, err := st.RepoFilesMeta.Get(id)
-	if err != nil {
-		return err
+	var newIDs, newDocs [][]byte
+	type updateEntry struct {
+		id  []byte
+		raw []byte
 	}
-	if len(cur) == 0 {
-		_, err = st.RepoFilesMeta.Insert(id, raw)
-		return err
+	var updates []updateEntry
+	for _, m := range metas {
+		id := []byte(store.EncodeParentID(m.Path))
+		raw, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		if _, existed := existingMeta[m.Path]; existed {
+			updates = append(updates, updateEntry{id: id, raw: raw})
+		} else {
+			newIDs = append(newIDs, id)
+			newDocs = append(newDocs, raw)
+		}
 	}
-	_, _, err = st.RepoFilesMeta.Update(id, func([]byte) ([]byte, bool, error) {
-		return raw, true, nil
-	})
-	return err
+	if len(newIDs) > 0 {
+		if _, err := st.RepoFilesMeta.InsertBatch(newIDs, newDocs); err != nil {
+			return fmt.Errorf("insert repo_files_meta batch: %w", err)
+		}
+	}
+	for _, u := range updates {
+		found, _, err := st.RepoFilesMeta.Update(u.id, func([]byte) ([]byte, bool, error) {
+			return u.raw, true, nil
+		})
+		if err != nil {
+			return err
+		}
+		if !found {
+			if _, err := st.RepoFilesMeta.Insert(u.id, u.raw); err != nil {
+				return err
+			}
+		}
+	}
+	for _, m := range metas {
+		existingMeta[m.Path] = m
+	}
+	return nil
 }
 
 func loadAllRepoFileMeta(st *store.Store) (map[string]RepoFileMeta, error) {

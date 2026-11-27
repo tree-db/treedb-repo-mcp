@@ -537,6 +537,7 @@ func toolDefinitions() []toolDefinition {
 					"query":          map[string]any{"type": "string", "description": "Search query text."},
 					"sources":        map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"repo", "issues", "prs", "comments"}}, "description": "Subset of sources to search (default: all four)."},
 					"mode":           map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": "Search modality (default: lexical; hybrid/vector require configured embeddings)."},
+					"vector_mode":    map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}, "description": "Vector search candidate mode (default: quantized_rerank; exact uses full FP32 graph traversal)."},
 					"operator":       map[string]any{"type": "string", "enum": []string{"or", "and"}, "description": "Multi-term lexical operator (default: or)."},
 					"query_mode":     map[string]any{"type": "string", "enum": []string{"literal", "boolean"}, "description": "Lexical query parser mode (default: literal; boolean supports AND/OR/NOT/phrases)."},
 					"exclude_bots":   map[string]any{"type": "boolean", "description": "Exclude bot-authored GitHub issues, PRs, and comments (uses TreeDB index_state_postfilter)."},
@@ -555,6 +556,7 @@ func toolDefinitions() []toolDefinition {
 				"properties": map[string]any{
 					"query":               map[string]any{"type": "string", "description": "Search query text."},
 					"mode":                map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}},
+					"vector_mode":         map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}, "description": "Vector search candidate mode (default: quantized_rerank; exact uses full FP32 graph traversal)."},
 					"operator":            map[string]any{"type": "string", "enum": []string{"or", "and"}},
 					"query_mode":          map[string]any{"type": "string", "enum": []string{"literal", "boolean"}},
 					"top_dir":             map[string]any{"type": "string", "description": "Top-level directory filter (e.g. \"docs\", \"src\", \".\" for repo root)."},
@@ -579,6 +581,7 @@ func toolDefinitions() []toolDefinition {
 					"query":          map[string]any{"type": "string", "description": "Search query text."},
 					"scope":          map[string]any{"type": "string", "enum": []string{"all", "issues", "prs", "comments"}, "description": "Which GitHub entities to search (default: all)."},
 					"mode":           map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}},
+					"vector_mode":    map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}, "description": "Vector search candidate mode (default: quantized_rerank; exact uses full FP32 graph traversal)."},
 					"operator":       map[string]any{"type": "string", "enum": []string{"or", "and"}},
 					"query_mode":     map[string]any{"type": "string", "enum": []string{"literal", "boolean"}},
 					"state":          map[string]any{"type": "string", "enum": []string{"open", "closed", "merged"}, "description": "Filter issues/PRs by state."},

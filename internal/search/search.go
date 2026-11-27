@@ -92,9 +92,10 @@ type Response struct {
 // CodeOptions filters repo_chunks search.
 type CodeOptions struct {
 	Query            string `json:"query"`
-	Mode             string `json:"mode,omitempty"`       // "lexical" (default), "hybrid", "vector"
-	Operator         string `json:"operator,omitempty"`   // "or" (default), "and"
-	QueryMode        string `json:"query_mode,omitempty"` // "literal" (default), "boolean"
+	Mode             string `json:"mode,omitempty"`        // "lexical" (default), "hybrid", "vector"
+	VectorMode       string `json:"vector_mode,omitempty"` // "quantized_rerank" (default), "exact"
+	Operator         string `json:"operator,omitempty"`    // "or" (default), "and"
+	QueryMode        string `json:"query_mode,omitempty"`  // "literal" (default), "boolean"
 	TopDir           string `json:"top_dir,omitempty"`
 	SubDir           string `json:"sub_dir,omitempty"`
 	Ext              string `json:"ext,omitempty"`
@@ -109,11 +110,12 @@ type CodeOptions struct {
 // GitHubOptions filters gh_items and/or gh_comments search.
 type GitHubOptions struct {
 	Query         string `json:"query"`
-	Scope         string `json:"scope,omitempty"`      // "all" (default), "issues", "prs", "comments"
-	Mode          string `json:"mode,omitempty"`       // "lexical" (default), "hybrid", "vector"
-	Operator      string `json:"operator,omitempty"`   // "or" (default), "and"
-	QueryMode     string `json:"query_mode,omitempty"` // "literal" (default), "boolean"
-	State         string `json:"state,omitempty"`      // "open", "closed", "merged"
+	Scope         string `json:"scope,omitempty"`       // "all" (default), "issues", "prs", "comments"
+	Mode          string `json:"mode,omitempty"`        // "lexical" (default), "hybrid", "vector"
+	VectorMode    string `json:"vector_mode,omitempty"` // "quantized_rerank" (default), "exact"
+	Operator      string `json:"operator,omitempty"`    // "or" (default), "and"
+	QueryMode     string `json:"query_mode,omitempty"`  // "literal" (default), "boolean"
+	State         string `json:"state,omitempty"`       // "open", "closed", "merged"
 	Author        string `json:"author,omitempty"`
 	ExcludeBots   bool   `json:"exclude_bots,omitempty"`
 	Label         string `json:"label,omitempty"`
@@ -147,8 +149,9 @@ type PhraseOptions struct {
 // UnifiedOptions searches across repo files, GitHub issues, PRs, and comments concurrently.
 type UnifiedOptions struct {
 	Query        string   `json:"query"`
-	Sources      []string `json:"sources,omitempty"` // default ["repo","issues","prs","comments"]
-	Mode         string   `json:"mode,omitempty"`    // "lexical" (default), "hybrid", "vector"
+	Sources      []string `json:"sources,omitempty"`     // default ["repo","issues","prs","comments"]
+	Mode         string   `json:"mode,omitempty"`        // "lexical" (default), "hybrid", "vector"
+	VectorMode   string   `json:"vector_mode,omitempty"` // "quantized_rerank" (default), "exact"
 	Operator     string   `json:"operator,omitempty"`
 	QueryMode    string   `json:"query_mode,omitempty"`
 	ExcludeBots  bool     `json:"exclude_bots,omitempty"`
@@ -346,15 +349,398 @@ func (e *Engine) resolveSearchMode(requested string) (string, error) {
 	}
 }
 
-func (e *Engine) embedQuery(ctx context.Context, query string) ([]float32, error) {
-	vecs, err := e.store.EmbedTexts(ctx, [][]byte{[]byte(query)})
+func (e *Engine) resolveVectorMode(requested string) (string, error) {
+	m := strings.ToLower(strings.TrimSpace(requested))
+	if m == "" {
+		return e.store.Config().Embedding.EffectiveVectorMode(), nil
+	}
+	switch m {
+	case config.VectorModeQuantizedRerank, config.VectorModeExact:
+		return m, nil
+	default:
+		return "", fmt.Errorf("unsupported vector_mode %q (want %q or %q)", requested, config.VectorModeQuantizedRerank, config.VectorModeExact)
+	}
+}
+
+func buildVectorSearchOptions(qVec []float32, vectorCandLimit int, vectorMode string) collections.VectorIndexSearchOptions {
+	ef := max(128, vectorCandLimit)
+	opts := collections.VectorIndexSearchOptions{
+		IndexName: store.VectorIndexName,
+		Query:     qVec,
+		TopK:      vectorCandLimit,
+		EfSearch:  ef,
+		StatsMode: collections.VectorIndexSearchStatsModeProduction,
+	}
+	if vectorMode == config.VectorModeQuantizedRerank {
+		opts.QueryMode = collections.VectorIndexQueryModeQuantizedRerank
+		opts.QuantizedIndexName = store.VectorQuantizedIndexName
+		opts.QuantizedRerankCandidates = max(vectorCandLimit, 128)
+	}
+	return opts
+}
+
+const rrfFusionK = 60.0
+
+type vectorHybridRequest struct {
+	col                *collections.Collection
+	mode               string // "vector" or "hybrid"
+	vectorMode         string // "quantized_rerank" or "exact"
+	query              string
+	queryMode          collections.TextSearchQueryMode
+	operator           collections.TextSearchOperator
+	qVec               []float32
+	candLimit          int
+	topK               int
+	maxChunksPerParent int
+}
+
+type ownedVectorCandidate struct {
+	id    string
+	score float64
+}
+
+func chunkParentFromID(docID string) string {
+	if idx := strings.LastIndexByte(docID, '#'); idx > 0 {
+		return docID[:idx]
+	}
+	return docID
+}
+
+func isRetryablePreparedVectorErr(err error, st collections.VectorIndexSearchStats) bool {
+	return errors.Is(err, collections.ErrVectorIndexSearchUnavailable) &&
+		(st.QuantizedAssetClosed > 0 || st.HNSWSearchPackClosed > 0 ||
+			st.QuantizedAssetStale > 0 || st.HNSWSearchPackStale > 0)
+}
+
+func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (collections.HybridSearchResponse, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return collections.HybridSearchResponse{}, err
+		}
+	}
+	// An empty collection (e.g. gh_items / gh_comments in --no-github stores that
+	// have never been synced or rebuilt) has zero lexical or vector candidates.
+	if ts, err := req.col.TextIndexStatus(store.TextIndexName); err == nil && ts.Ready && !ts.FailClosed && ts.LiveDocuments == 0 {
+		return collections.HybridSearchResponse{
+			Results: []collections.HybridSearchResult{},
+		}, nil
+	}
+
+	var (
+		tResp    collections.HybridSearchResponse
+		tErr     error
+		vecCands []ownedVectorCandidate
+		vStats   collections.VectorIndexSearchStats
+		vErr     error
+		wg       sync.WaitGroup
+	)
+
+	// Vector leg: uses TreeDB's promoted 0-alloc SearchVectorIndexWithBuffer
+	// (Production stats mode) uniformly for both quantized_rerank and exact,
+	// with a bounded 2-attempt retry on transient prepared-cache close/stale races.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		vOpts := buildVectorSearchOptions(req.qVec, req.candLimit, req.vectorMode)
+		const maxVectorAttempts = 2
+		for attempt := 0; attempt < maxVectorAttempts; attempt++ {
+			if ctx != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					vErr = ctxErr
+					return
+				}
+			}
+			var buf collections.VectorIndexSearchBuffer
+			vResp, err := req.col.SearchVectorIndexWithBuffer(vOpts, &buf)
+			vStats = vResp.Stats
+			if err == nil {
+				// Copy buffer-aliased IDs into owned strings before releasing buf.
+				vecCands = make([]ownedVectorCandidate, len(vResp.Results))
+				for i, r := range vResp.Results {
+					vecCands[i] = ownedVectorCandidate{
+						id:    string(r.ID),
+						score: r.Score,
+					}
+				}
+				buf.Reset()
+				vErr = nil
+				return
+			}
+			buf.Reset()
+			vErr = err
+			if !isRetryablePreparedVectorErr(err, vStats) {
+				return
+			}
+		}
+	}()
+
+	// Lexical leg (hybrid mode only): text-only compact search with zero doc reads.
+	if req.mode == "hybrid" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tResp, tErr = searchHybridWithRetry(req.col, collections.HybridSearchOptions{
+				Context:          ctx,
+				TopK:             req.candLimit,
+				ResultMode:       collections.HybridResultModeCompact,
+				IncludeDocuments: false,
+				Text: &collections.HybridTextQuery{
+					IndexName:          store.TextIndexName,
+					Query:              req.query,
+					QueryMode:          req.queryMode,
+					Operator:           req.operator,
+					CandidateLimit:     req.candLimit,
+					IncludeTextMatches: true,
+				},
+			})
+		}()
+	}
+
+	wg.Wait()
+	if vErr != nil {
+		return collections.HybridSearchResponse{}, vErr
+	}
+	if tErr != nil {
+		return collections.HybridSearchResponse{}, tErr
+	}
+
+	type fusedEntry struct {
+		id         string
+		fusedScore float64
+		sources    []collections.HybridSourceContribution
+		hasText    bool
+		hasVector  bool
+	}
+
+	var (
+		fused            []*fusedEntry
+		fusionTextOnly   int
+		fusionVectorOnly int
+		fusionBoth       int
+	)
+
+	if req.mode == "vector" {
+		fused = make([]*fusedEntry, len(vecCands))
+		for i, vc := range vecCands {
+			fused[i] = &fusedEntry{
+				id:         vc.id,
+				fusedScore: vc.score,
+				sources: []collections.HybridSourceContribution{{
+					Source:      collections.HybridCandidateSourceVector,
+					IndexName:   store.VectorIndexName,
+					SourceRank:  i + 1,
+					Score:       vc.score,
+					ScoreKind:   collections.HybridScoreKindVectorSimilarity,
+					FusionScore: vc.score,
+				}},
+				hasVector: true,
+			}
+		}
+		fusionVectorOnly = len(vecCands)
+	} else {
+		byID := make(map[string]*fusedEntry, len(tResp.Results)+len(vecCands))
+		fused = make([]*fusedEntry, 0, len(tResp.Results)+len(vecCands))
+		for i, r := range tResp.Results {
+			id := string(r.ID)
+			rank := i + 1
+			rrf := 1.0 / (rrfFusionK + float64(rank))
+			var contrib collections.HybridSourceContribution
+			if len(r.Sources) > 0 {
+				contrib = r.Sources[0]
+				contrib.SourceRank = rank
+				contrib.FusionScore = rrf
+			} else {
+				contrib = collections.HybridSourceContribution{
+					Source:      collections.HybridCandidateSourceText,
+					IndexName:   store.TextIndexName,
+					SourceRank:  rank,
+					Score:       r.FusedScore,
+					ScoreKind:   collections.HybridScoreKindBM25F,
+					FusionScore: rrf,
+				}
+			}
+			entry := &fusedEntry{
+				id:         id,
+				fusedScore: rrf,
+				sources:    []collections.HybridSourceContribution{contrib},
+				hasText:    true,
+			}
+			byID[id] = entry
+			fused = append(fused, entry)
+		}
+		for i, vc := range vecCands {
+			rank := i + 1
+			rrf := 1.0 / (rrfFusionK + float64(rank))
+			contrib := collections.HybridSourceContribution{
+				Source:      collections.HybridCandidateSourceVector,
+				IndexName:   store.VectorIndexName,
+				SourceRank:  rank,
+				Score:       vc.score,
+				ScoreKind:   collections.HybridScoreKindVectorSimilarity,
+				FusionScore: rrf,
+			}
+			if entry, ok := byID[vc.id]; ok {
+				entry.fusedScore += rrf
+				entry.sources = append(entry.sources, contrib)
+				entry.hasVector = true
+			} else {
+				entry = &fusedEntry{
+					id:         vc.id,
+					fusedScore: rrf,
+					sources:    []collections.HybridSourceContribution{contrib},
+					hasVector:  true,
+				}
+				byID[vc.id] = entry
+				fused = append(fused, entry)
+			}
+		}
+		for _, entry := range fused {
+			switch {
+			case entry.hasText && entry.hasVector:
+				fusionBoth++
+			case entry.hasText:
+				fusionTextOnly++
+			default:
+				fusionVectorOnly++
+			}
+		}
+		sort.Slice(fused, func(i, j int) bool {
+			if fused[i].fusedScore != fused[j].fusedScore {
+				return fused[i].fusedScore > fused[j].fusedScore
+			}
+			return fused[i].id < fused[j].id
+		})
+	}
+
+	// Apply MaxChunksPerParent before document materialization.
+	kept := make([]*fusedEntry, 0, min(req.topK, len(fused)))
+	var parentCounts map[string]int
+	if req.maxChunksPerParent > 0 {
+		parentCounts = make(map[string]int, min(req.topK, len(fused)))
+	}
+	collapseRejections := 0
+	truncatedCount := 0
+	for _, entry := range fused {
+		if req.maxChunksPerParent > 0 {
+			parent := chunkParentFromID(entry.id)
+			if parentCounts[parent] >= req.maxChunksPerParent {
+				collapseRejections++
+				continue
+			}
+			if len(kept) >= req.topK {
+				truncatedCount++
+				continue
+			}
+			parentCounts[parent]++
+		} else if len(kept) >= req.topK {
+			truncatedCount++
+			continue
+		}
+		kept = append(kept, entry)
+	}
+
+	fetchIDs := make([][]byte, len(kept))
+	for i, entry := range kept {
+		fetchIDs[i] = []byte(entry.id)
+	}
+	fetched, fetchStats, err := fetchProjectedDocs(ctx, req.col, fetchIDs)
 	if err != nil {
-		return nil, err
+		return collections.HybridSearchResponse{}, err
 	}
-	if len(vecs) != 1 {
-		return nil, errors.New("embedder returned unexpected query vector count")
+
+	results := make([]collections.HybridSearchResult, len(kept))
+	for i, entry := range kept {
+		var doc []byte
+		found := false
+		if i < len(fetched) && fetched[i].Found {
+			doc = fetched[i].Document
+			found = true
+		}
+		results[i] = collections.HybridSearchResult{
+			ID:            []byte(entry.id),
+			Rank:          i + 1,
+			FusedScore:    entry.fusedScore,
+			Sources:       entry.sources,
+			Document:      doc,
+			DocumentFound: found,
+		}
 	}
-	return vecs[0], nil
+
+	stats := tResp.Stats
+	stats.VectorCandidatesRequested = uint64(max(0, req.candLimit))
+	stats.VectorCandidateBudgetEffective = uint64(max(0, req.candLimit))
+	stats.VectorCandidatesReturned = uint64(len(vecCands))
+	stats.VectorCandidatesExamined = max(
+		vStats.Candidates,
+		vStats.VisitedNodes,
+		vStats.CandidateFetches,
+		vStats.ScoreBatchCandidates,
+		vStats.PreparedScoreCalls,
+		vStats.QuantizedScoreCalls,
+		vStats.QuantizedRerankExactScoreCalls,
+	)
+	stats.VectorEdgesVisited = max(
+		vStats.VisitedEdges,
+		vStats.Edges,
+		vStats.UpperLayerEdgeVisits+vStats.Layer0EdgeVisits,
+	)
+	if vStats.ColumnGraphReceipt.Available {
+		receipt := vStats.ColumnGraphReceipt
+		stats.VectorRoute = &receipt
+	}
+	stats.VectorQuantizedScoreCalls = vStats.QuantizedScoreCalls
+	stats.VectorQuantizedCodeBytesRead = vStats.QuantizedCodeBytesRead
+	stats.VectorQuantizedRerankCandidates = vStats.QuantizedRerankCandidates
+	stats.VectorQuantizedRerankExactScoreCalls = vStats.QuantizedRerankExactScoreCalls
+	stats.VectorPackedExactScoreCalls = vStats.PackedExactScoreCalls
+	stats.VectorPackedExactScoreCandidates = vStats.PackedExactScoreCandidates
+	stats.VectorPackedExactVectorBytesRead = vStats.PackedExactVectorBytesRead
+	stats.CandidatesFused = uint64(len(tResp.Results) + len(vecCands))
+	stats.CandidatesAfterFusion = uint64(len(fused))
+	stats.FusionTextOnly = uint64(fusionTextOnly)
+	stats.FusionVectorOnly = uint64(fusionVectorOnly)
+	stats.FusionBoth = uint64(fusionBoth)
+	stats.CollapseRejections = uint64(collapseRejections)
+	stats.CandidatesAfterFilter = uint64(len(fused))
+	stats.DocumentsFetched = fetchStats.DocumentsFetched
+	stats.DocumentsMissing = fetchStats.DocumentsMissing
+	stats.EmbeddingOutputBytes = fetchStats.EmbeddingOutputBytes
+	stats.Truncated += uint64(truncatedCount)
+	if vStats.CandidateRows > uint64(len(vecCands)) {
+		stats.Truncated += vStats.CandidateRows - uint64(len(vecCands))
+	}
+
+	return collections.HybridSearchResponse{
+		Results: results,
+		Stats:   stats,
+	}, nil
+}
+
+func excludeEmbeddingFetchOpts(ctx context.Context) collections.DocumentFetchOptions {
+	return collections.DocumentFetchOptions{
+		Context:      ctx,
+		ExcludePaths: []string{"embedding"},
+	}
+}
+
+func fetchProjectedDocs(ctx context.Context, col *collections.Collection, ids [][]byte) ([]collections.DocumentFetchResult, collections.DocumentMaterializationStats, error) {
+	if len(ids) == 0 {
+		return nil, collections.DocumentMaterializationStats{}, nil
+	}
+	view, err := col.OpenCollectionReadView()
+	if err != nil {
+		return nil, collections.DocumentMaterializationStats{}, err
+	}
+	defer view.Close()
+	resp, err := view.FetchDocumentsByID(ids, excludeEmbeddingFetchOpts(ctx))
+	if err != nil {
+		return nil, resp.Stats, err
+	}
+	return resp.Results, resp.Stats, nil
+}
+
+func (e *Engine) embedQuery(ctx context.Context, query string) ([]float32, error) {
+	return e.store.EmbedQuery(ctx, query)
 }
 
 func buildScalarFilter(leaves []collections.HybridScalarFilter) *collections.HybridScalarFilter {
@@ -395,6 +781,10 @@ func extractSnippet(body, query string) (string, []string) {
 // SearchCode searches repo_chunks using TreeDB Text-v2, IndexStatePostfilter,
 // MaxChunksPerParent, and optional vector RRF.
 func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, error) {
+	return e.searchCodeWithVec(ctx, opts, nil, false)
+}
+
+func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precomputedVec []float32, scopeVerified bool) (Response, error) {
 	start := time.Now()
 	topK := normalizeTopK(opts.TopK)
 	maxPerFile := opts.MaxChunksPerFile
@@ -402,6 +792,10 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 		maxPerFile = 2
 	}
 	mode, err := e.resolveSearchMode(opts.Mode)
+	if err != nil {
+		return Response{}, err
+	}
+	vectorMode, err := e.resolveVectorMode(opts.VectorMode)
 	if err != nil {
 		return Response{}, err
 	}
@@ -433,14 +827,15 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 	if mode == "lexical" && opts.Explain && filter == nil && pathPrefix == "" {
 		candLimit := max(1024, topK*32)
 		tResp, err := e.store.RepoChunks.SearchText(collections.TextSearchOptions{
-			IndexName:        store.TextIndexName,
-			Query:            opts.Query,
-			QueryMode:        qMode,
-			Operator:         op,
-			TopK:             topK * maxPerFile,
-			CandidateLimit:   candLimit,
-			IncludeDocuments: true,
-			Explain:          true,
+			IndexName:            store.TextIndexName,
+			Query:                opts.Query,
+			QueryMode:            qMode,
+			Operator:             op,
+			TopK:                 topK * maxPerFile,
+			CandidateLimit:       candLimit,
+			IncludeDocuments:     true,
+			DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx),
+			Explain:              true,
 		})
 		if err != nil {
 			return resp, err
@@ -466,55 +861,71 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 	if pathPrefix != "" || filter != nil {
 		candLimit = max(1024, topK*40)
 	}
-	hOpts := collections.HybridSearchOptions{
-		Context:            ctx,
-		TopK:               topK,
-		MaxChunksPerParent: maxPerFile,
-		IncludeDocuments:   true,
-	}
+	reqTopK := topK
 	if pathPrefix != "" {
-		hOpts.TopK = min(topK*8, 200)
+		reqTopK = min(topK*8, 200)
 	}
-	if mode == "lexical" || mode == "hybrid" {
-		hOpts.Text = &collections.HybridTextQuery{
-			IndexName:          store.TextIndexName,
-			Query:              opts.Query,
-			QueryMode:          qMode,
-			Operator:           op,
-			CandidateLimit:     candLimit,
-			IncludeTextMatches: true,
-		}
-	}
+
+	var (
+		hResp      collections.HybridSearchResponse
+		usedVector bool
+	)
 	if mode == "vector" || mode == "hybrid" {
-		if err := e.store.VerifyEmbeddingForScope("repo"); err != nil {
-			return resp, err
+		usedVector = true
+		if !scopeVerified {
+			if err := e.store.VerifyEmbeddingForScope("repo"); err != nil {
+				return resp, err
+			}
 		}
-		qVec, err := e.embedQuery(ctx, opts.Query)
-		if err != nil {
-			return resp, err
+		qVec := precomputedVec
+		if len(qVec) == 0 {
+			qVec, err = e.embedQuery(ctx, opts.Query)
+			if err != nil {
+				return resp, err
+			}
 		}
-		hOpts.Vector = &collections.HybridVectorQuery{
-			IndexName:      store.VectorIndexName,
-			Query:          qVec,
-			CandidateLimit: candLimit,
-			EfSearch:       64,
+		if filter != nil {
+			// Ordinary filtered vector hybrid is not yet supported in TreeDB; fetch larger
+			// unfiltered hybrid pool and apply filter on returned metadata honestly.
+			reqTopK = min(topK*10, 200)
+			resp.Notes = append(resp.Notes, "vector_hybrid_postfiltered_on_returned_candidates")
 		}
-	}
-	if filter != nil {
-		if hOpts.Vector == nil {
+		hResp, err = executeVectorOrHybridSearch(ctx, vectorHybridRequest{
+			col:                e.store.RepoChunks,
+			mode:               mode,
+			vectorMode:         vectorMode,
+			query:              opts.Query,
+			queryMode:          qMode,
+			operator:           op,
+			qVec:               qVec,
+			candLimit:          candLimit,
+			topK:               reqTopK,
+			maxChunksPerParent: maxPerFile,
+		})
+	} else {
+		hOpts := collections.HybridSearchOptions{
+			Context:              ctx,
+			TopK:                 reqTopK,
+			MaxChunksPerParent:   maxPerFile,
+			IncludeDocuments:     true,
+			DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx),
+			Text: &collections.HybridTextQuery{
+				IndexName:          store.TextIndexName,
+				Query:              opts.Query,
+				QueryMode:          qMode,
+				Operator:           op,
+				CandidateLimit:     candLimit,
+				IncludeTextMatches: true,
+			},
+		}
+		if filter != nil {
 			// Use gomap's O(1) index-state postfilter so broad filters like ext="md"
 			// or top_dir="qm-foundations" (>4096 chunks) succeed with zero primary scans!
 			hOpts.ScalarFilter = filter
 			hOpts.ScalarFilterStrategy = collections.HybridScalarFilterStrategyIndexStatePostfilter
-		} else {
-			// Ordinary filtered vector hybrid is not yet supported in TreeDB; fetch larger
-			// unfiltered hybrid pool and apply filter on returned metadata honestly.
-			hOpts.TopK = min(topK*10, 200)
-			resp.Notes = append(resp.Notes, "vector_hybrid_postfiltered_on_returned_candidates")
 		}
+		hResp, err = searchHybridWithRetry(e.store.RepoChunks, hOpts)
 	}
-
-	hResp, err := searchHybridWithRetry(e.store.RepoChunks, hOpts)
 	if err != nil {
 		return resp, err
 	}
@@ -522,14 +933,14 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 	hits := decodeRepoHybridResults(hResp.Results, opts.Query)
 	omittedPost := 0
 	moreAfterTopK := false
-	if pathPrefix != "" || (filter != nil && hOpts.Vector != nil) {
+	if pathPrefix != "" || (filter != nil && usedVector) {
 		filtered := make([]Hit, 0, topK)
 		for _, h := range hits {
 			if pathPrefix != "" && !strings.HasPrefix(h.Path, pathPrefix) {
 				omittedPost++
 				continue
 			}
-			if filter != nil && hOpts.Vector != nil && !hitMatchesCodeOpts(h, e.store.Config(), opts) {
+			if filter != nil && usedVector && !hitMatchesCodeOpts(h, e.store.Config(), opts) {
 				omittedPost++
 				continue
 			}
@@ -550,7 +961,7 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 	if !moreAfterTopK && (hybridTrunc || afterFilter > len(hResp.Results)+collapseRej) {
 		moreAfterTopK = true
 	}
-	if !moreAfterTopK && (pathPrefix != "" || (filter != nil && hOpts.Vector != nil)) && len(hResp.Results) >= hOpts.TopK {
+	if !moreAfterTopK && (pathPrefix != "" || (filter != nil && usedVector)) && len(hResp.Results) >= reqTopK {
 		moreAfterTopK = true
 	}
 	resp.Stats = buildResultStats(resp.Hits, cands, collapseRej, omittedPost, moreAfterTopK, budgetHit)
@@ -575,6 +986,10 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 // SearchGitHub searches gh_items and/or gh_comments with full scalar filtering
 // (including broad exclude_bots via TreeDB index_state_postfilter).
 func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response, error) {
+	return e.searchGitHubWithVec(ctx, opts, nil, false)
+}
+
+func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, precomputedVec []float32, scopeVerified bool) (Response, error) {
 	start := time.Now()
 	topK := normalizeTopK(opts.TopK)
 	scope := strings.ToLower(strings.TrimSpace(opts.Scope))
@@ -591,6 +1006,10 @@ func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response
 		return Response{}, fmt.Errorf("unsupported github scope %q (want all, issues, prs, or comments)", opts.Scope)
 	}
 	mode, err := e.resolveSearchMode(opts.Mode)
+	if err != nil {
+		return Response{}, err
+	}
+	vectorMode, err := e.resolveVectorMode(opts.VectorMode)
 	if err != nil {
 		return Response{}, err
 	}
@@ -620,12 +1039,17 @@ func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response
 
 	var qVec []float32
 	if mode == "vector" || mode == "hybrid" {
-		if err := e.store.VerifyEmbeddingForScope("github"); err != nil {
-			return Response{}, err
+		if !scopeVerified {
+			if err := e.store.VerifyEmbeddingForScope("github"); err != nil {
+				return Response{}, err
+			}
 		}
-		qVec, err = e.embedQuery(ctx, opts.Query)
-		if err != nil {
-			return Response{}, err
+		qVec = precomputedVec
+		if len(qVec) == 0 {
+			qVec, err = e.embedQuery(ctx, opts.Query)
+			if err != nil {
+				return Response{}, err
+			}
 		}
 	}
 
@@ -686,7 +1110,7 @@ func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response
 				leaves = append(leaves, collections.HybridScalarFilter{IndexName: "updated_at", Range: rng})
 			}
 
-			hResp, err := e.runCollectionHybrid(ctx, e.store.GHItems, opts.Query, qVec, mode, opts.Operator, opts.QueryMode, leaves, topK, max(1, opts.MaxPerThread))
+			hResp, err := e.runCollectionHybrid(ctx, e.store.GHItems, opts.Query, qVec, mode, vectorMode, opts.Operator, opts.QueryMode, leaves, topK, max(1, opts.MaxPerThread))
 			if err != nil {
 				itemErr = err
 				return
@@ -752,7 +1176,7 @@ func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response
 				}
 				leaves = append(leaves, collections.HybridScalarFilter{IndexName: "updated_at", Range: rng})
 			}
-			hResp, err := e.runCollectionHybrid(ctx, e.store.GHComments, opts.Query, qVec, mode, opts.Operator, opts.QueryMode, leaves, topK, 1)
+			hResp, err := e.runCollectionHybrid(ctx, e.store.GHComments, opts.Query, qVec, mode, vectorMode, opts.Operator, opts.QueryMode, leaves, topK, 1)
 			if err != nil {
 				commentErr = err
 				return
@@ -891,13 +1315,14 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	if opts.Explain && len(leaves) == 0 {
 		fetchTopK := max(reqTopK, topK*maxPerParent)
 		tResp, err := col.SearchText(collections.TextSearchOptions{
-			IndexName:          store.TextIndexName,
-			Phrase:             phraseQ,
-			TopK:               fetchTopK,
-			CandidateLimit:     phraseCandLimit,
-			MaxPostingsScanned: phraseMaxPostings,
-			IncludeDocuments:   true,
-			Explain:            true,
+			IndexName:            store.TextIndexName,
+			Phrase:               phraseQ,
+			TopK:                 fetchTopK,
+			CandidateLimit:       phraseCandLimit,
+			MaxPostingsScanned:   phraseMaxPostings,
+			IncludeDocuments:     true,
+			DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx),
+			Explain:              true,
 		})
 		if err != nil {
 			return resp, err
@@ -940,8 +1365,9 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			MaxPostingsScanned: phraseMaxPostings,
 			IncludeTextMatches: true,
 		},
-		MaxChunksPerParent: maxPerParent,
-		IncludeDocuments:   true,
+		MaxChunksPerParent:   maxPerParent,
+		IncludeDocuments:     true,
+		DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx),
 	}
 	if needsPostFilter {
 		// Defer parent collapsing until after body_only / exact_literal / dedupe_content
@@ -993,6 +1419,10 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 	if err != nil {
 		return Response{}, err
 	}
+	vectorMode, err := e.resolveVectorMode(opts.VectorMode)
+	if err != nil {
+		return Response{}, err
+	}
 	wantRepo, wantIssues, wantPRs, wantComments := false, false, false, false
 	if len(opts.Sources) == 0 {
 		wantRepo, wantIssues, wantPRs, wantComments = true, true, true, true
@@ -1015,6 +1445,46 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 	maxPerParent := opts.MaxPerParent
 	if maxPerParent <= 0 {
 		maxPerParent = 2
+	}
+
+	var ghScopes []string
+	switch {
+	case wantIssues && wantPRs && wantComments:
+		ghScopes = []string{"all"}
+	case wantIssues && wantPRs:
+		ghScopes = []string{"issues", "prs"}
+	case wantIssues && wantComments:
+		ghScopes = []string{"issues", "comments"}
+	case wantPRs && wantComments:
+		ghScopes = []string{"prs", "comments"}
+	case wantIssues:
+		ghScopes = []string{"issues"}
+	case wantPRs:
+		ghScopes = []string{"prs"}
+	case wantComments:
+		ghScopes = []string{"comments"}
+	}
+
+	var qVec []float32
+	scopeVerified := false
+	if mode == "hybrid" || mode == "vector" {
+		// Pre-verify requested embedding scopes before making any embedding HTTP call
+		// so scope mismatches fail closed immediately without wasted work.
+		if wantRepo {
+			if err := e.store.VerifyEmbeddingForScope("repo"); err != nil {
+				return Response{}, err
+			}
+		}
+		if len(ghScopes) > 0 {
+			if err := e.store.VerifyEmbeddingForScope("github"); err != nil {
+				return Response{}, err
+			}
+		}
+		scopeVerified = true
+		qVec, err = e.embedQuery(ctx, opts.Query)
+		if err != nil {
+			return Response{}, err
+		}
 	}
 
 	var mu sync.Mutex
@@ -1047,35 +1517,18 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r, err := e.SearchCode(ctx, CodeOptions{
+			r, err := e.searchCodeWithVec(ctx, CodeOptions{
 				Query:            opts.Query,
 				Mode:             mode,
+				VectorMode:       vectorMode,
 				Operator:         opts.Operator,
 				QueryMode:        opts.QueryMode,
 				TopK:             topK,
 				MaxChunksPerFile: maxPerParent,
 				Explain:          opts.Explain,
-			})
+			}, qVec, scopeVerified)
 			addResp(r, err)
 		}()
-	}
-
-	var ghScopes []string
-	switch {
-	case wantIssues && wantPRs && wantComments:
-		ghScopes = []string{"all"}
-	case wantIssues && wantPRs:
-		ghScopes = []string{"issues", "prs"}
-	case wantIssues && wantComments:
-		ghScopes = []string{"issues", "comments"}
-	case wantPRs && wantComments:
-		ghScopes = []string{"prs", "comments"}
-	case wantIssues:
-		ghScopes = []string{"issues"}
-	case wantPRs:
-		ghScopes = []string{"prs"}
-	case wantComments:
-		ghScopes = []string{"comments"}
 	}
 
 	for _, sc := range ghScopes {
@@ -1083,17 +1536,18 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r, err := e.SearchGitHub(ctx, GitHubOptions{
+			r, err := e.searchGitHubWithVec(ctx, GitHubOptions{
 				Query:        opts.Query,
 				Scope:        scope,
 				Mode:         mode,
+				VectorMode:   vectorMode,
 				Operator:     opts.Operator,
 				QueryMode:    opts.QueryMode,
 				ExcludeBots:  opts.ExcludeBots,
 				TopK:         topK,
 				MaxPerThread: maxPerParent,
 				Explain:      opts.Explain,
-			})
+			}, qVec, scopeVerified)
 			addResp(r, err)
 		}()
 	}
@@ -1166,17 +1620,24 @@ func (e *Engine) GetFileContextDetailed(path string, ordinal int, startLine, end
 	}
 	resp.Path = lookupPath
 	resp.Status = "indexed"
-	out := make([]FileChunkView, 0, len(ids))
+	wantedIDs := make([][]byte, 0, len(ids))
 	for idx, id := range ids {
 		if ordinal >= 0 && (idx < ordinal-1 || idx > ordinal+1) {
 			continue
 		}
-		raw, err := e.store.RepoChunks.Get(id)
-		if err != nil || len(raw) == 0 {
+		wantedIDs = append(wantedIDs, id)
+	}
+	fetched, _, err := fetchProjectedDocs(context.Background(), e.store.RepoChunks, wantedIDs)
+	if err != nil {
+		return FileContextResponse{}, err
+	}
+	out := make([]FileChunkView, 0, len(fetched))
+	for _, r := range fetched {
+		if !r.Found || len(r.Document) == 0 {
 			continue
 		}
 		var doc repoChunkDoc
-		if err := json.Unmarshal(raw, &doc); err != nil {
+		if err := json.Unmarshal(r.Document, &doc); err != nil {
 			continue
 		}
 		if startLine > 0 && doc.Meta.EndLine < startLine {
@@ -1264,14 +1725,17 @@ func (e *Engine) GetGitHubThread(number int, excludeBots bool, offset, limit int
 		return ThreadView{}, fmt.Errorf("github issue/PR #%d not found", number)
 	}
 
+	itemFetched, _, err := fetchProjectedDocs(context.Background(), e.store.GHItems, itemIDs)
+	if err != nil {
+		return ThreadView{}, err
+	}
 	var itemDocs []ghItemDoc
-	for _, id := range itemIDs {
-		raw, err := e.store.GHItems.Get(id)
-		if err != nil || len(raw) == 0 {
+	for _, r := range itemFetched {
+		if !r.Found || len(r.Document) == 0 {
 			continue
 		}
 		var d ghItemDoc
-		if json.Unmarshal(raw, &d) == nil {
+		if json.Unmarshal(r.Document, &d) == nil {
 			itemDocs = append(itemDocs, d)
 		}
 	}
@@ -1296,18 +1760,21 @@ func (e *Engine) GetGitHubThread(number int, excludeBots bool, offset, limit int
 	if err != nil {
 		return ThreadView{}, err
 	}
+	cmFetched, _, err := fetchProjectedDocs(context.Background(), e.store.GHComments, cmIDs)
+	if err != nil {
+		return ThreadView{}, err
+	}
 	type cmGroup struct {
 		meta   ghCommentMeta
 		chunks []ghCommentDoc
 	}
 	byCM := make(map[string]*cmGroup)
-	for _, id := range cmIDs {
-		raw, err := e.store.GHComments.Get(id)
-		if err != nil || len(raw) == 0 {
+	for _, r := range cmFetched {
+		if !r.Found || len(r.Document) == 0 {
 			continue
 		}
 		var d ghCommentDoc
-		if json.Unmarshal(raw, &d) != nil {
+		if json.Unmarshal(r.Document, &d) != nil {
 			continue
 		}
 		if excludeBots && d.Meta.IsBot {
@@ -1388,7 +1855,7 @@ func (e *Engine) runCollectionHybrid(
 	col *collections.Collection,
 	query string,
 	qVec []float32,
-	mode, operator, queryMode string,
+	mode, vectorMode, operator, queryMode string,
 	leaves []collections.HybridScalarFilter,
 	topK, maxPerParent int,
 ) (collections.HybridSearchResponse, error) {
@@ -1400,31 +1867,36 @@ func (e *Engine) runCollectionHybrid(
 	if len(leaves) > 0 && (mode == "vector" || mode == "hybrid") && len(qVec) > 0 {
 		reqTopK = min(topK*10, 200)
 	}
-	hOpts := collections.HybridSearchOptions{
-		Context:            ctx,
-		TopK:               reqTopK,
-		MaxChunksPerParent: maxPerParent,
-		IncludeDocuments:   true,
+	if (mode == "vector" || mode == "hybrid") && len(qVec) > 0 {
+		return executeVectorOrHybridSearch(ctx, vectorHybridRequest{
+			col:                col,
+			mode:               mode,
+			vectorMode:         vectorMode,
+			query:              query,
+			queryMode:          normalizeQueryMode(queryMode),
+			operator:           normalizeOperator(operator),
+			qVec:               qVec,
+			candLimit:          candLimit,
+			topK:               reqTopK,
+			maxChunksPerParent: maxPerParent,
+		})
 	}
-	if mode == "lexical" || mode == "hybrid" {
-		hOpts.Text = &collections.HybridTextQuery{
+	hOpts := collections.HybridSearchOptions{
+		Context:              ctx,
+		TopK:                 reqTopK,
+		MaxChunksPerParent:   maxPerParent,
+		IncludeDocuments:     true,
+		DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx),
+		Text: &collections.HybridTextQuery{
 			IndexName:          store.TextIndexName,
 			Query:              query,
 			QueryMode:          normalizeQueryMode(queryMode),
 			Operator:           normalizeOperator(operator),
 			CandidateLimit:     candLimit,
 			IncludeTextMatches: true,
-		}
+		},
 	}
-	if (mode == "vector" || mode == "hybrid") && len(qVec) > 0 {
-		hOpts.Vector = &collections.HybridVectorQuery{
-			IndexName:      store.VectorIndexName,
-			Query:          qVec,
-			CandidateLimit: candLimit,
-			EfSearch:       64,
-		}
-	}
-	if len(leaves) > 0 && hOpts.Vector == nil {
+	if len(leaves) > 0 {
 		hOpts.ScalarFilter = buildScalarFilter(leaves)
 		hOpts.ScalarFilterStrategy = collections.HybridScalarFilterStrategyIndexStatePostfilter
 	}

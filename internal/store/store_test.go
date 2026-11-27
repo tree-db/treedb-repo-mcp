@@ -3,11 +3,19 @@ package store_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -663,5 +671,480 @@ func TestMaintainPurgesOversizedDocMapBlockTombstones(t *testing.T) {
 		if len(liveResp.Results) != 1 || string(liveResp.Results[0].DocumentID) != string(ids[idx]) {
 			t.Fatalf("RO SearchText(docuniq%04d): got %d results, want single hit %q", idx, len(liveResp.Results), string(ids[idx]))
 		}
+	}
+}
+
+func TestStoreQueryEmbedDoesNotBlockOnBulkIngest(t *testing.T) {
+	bulkEntered := make(chan struct{})
+	releaseBulk := make(chan struct{})
+	var queryCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if len(req.Input) > 1 {
+			close(bulkEntered)
+			select {
+			case <-releaseBulk:
+			case <-r.Context().Done():
+				return
+			}
+		} else {
+			queryCalls.Add(1)
+		}
+		data := make([]map[string]any, len(req.Input))
+		for i := range req.Input {
+			data[i] = map[string]any{"index": i, "embedding": []float32{1, 0, 0, 0}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer srv.Close()
+
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-query-concurrency")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 4,
+		BaseURL:    srv.URL,
+		Model:      "test-4d",
+		Normalize:  true,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	bulkDone := make(chan error, 1)
+	go func() {
+		_, err := st.EmbedTexts(context.Background(), [][]byte{[]byte("bulk-1"), []byte("bulk-2")})
+		bulkDone <- err
+	}()
+
+	select {
+	case <-bulkEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("bulk EmbedTexts did not enter HTTP handler")
+	}
+
+	queryCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	vec, err := st.EmbedQuery(queryCtx, "live query while bulk ingest is blocked")
+	if err != nil {
+		close(releaseBulk)
+		t.Fatalf("EmbedQuery blocked or failed while EmbedTexts was in-flight: %v", err)
+	}
+	if len(vec) != 4 || queryCalls.Load() != 1 {
+		close(releaseBulk)
+		t.Fatalf("unexpected EmbedQuery result len=%d calls=%d", len(vec), queryCalls.Load())
+	}
+
+	close(releaseBulk)
+	if err := <-bulkDone; err != nil {
+		t.Fatalf("bulk EmbedTexts failed after release: %v", err)
+	}
+}
+
+func TestStoreRejectsMissingQuantizedIndex(t *testing.T) {
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-legacy-no-quantized")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 8,
+	}
+
+	// Manually create legacy collections that have embedding_graph without QuantizedIndexes.
+	dbDir := cfg.DBDir()
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dbDir)
+	opts.IndexOuterLeavesInValueLog = true
+	opts.ValueLog.PointerThreshold = 512
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open legacy backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	legacyColStore := func() *collections.ColumnStoreConfig {
+		return &collections.ColumnStoreConfig{
+			Enabled:                 true,
+			RetainedPayload:         collections.ColumnRetainedPayloadNonColumn,
+			RetainedPayloadEncoding: collections.ColumnRetainedPayloadEncodingJSON,
+			Columns: []collections.ColumnStoreColumn{
+				{Name: "embedding", Path: "embedding", Owner: collections.TypedStorageOwnerColumnPart, ValueType: collections.ColumnStoreValueFloat32Vector, VectorDims: 8},
+			},
+		}
+	}
+	legacyVec := []collections.VectorIndexDefinition{{
+		Name:       store.VectorIndexName,
+		Field:      "embedding",
+		Dimensions: 8,
+		Metric:     collections.VectorMetricCosine,
+		Strategy:   collections.VectorIndexStrategyColumnGraph,
+	}}
+	for _, name := range []string{store.ColRepoChunks, store.ColGHItems, store.ColGHComments} {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: name,
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+				ColumnStore:    legacyColStore(),
+			},
+			VectorIndexes: legacyVec,
+		}); err != nil {
+			t.Fatalf("create legacy %s: %v", name, err)
+		}
+	}
+	for _, name := range []string{store.ColRepoFilesMeta, store.ColSyncState} {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    name,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("create legacy %s: %v", name, err)
+		}
+	}
+	if err := mgr.FlushAll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeFn(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, ro := range []bool{false, true} {
+		st, err := store.Open(cfg, ro)
+		if err == nil {
+			_ = st.Close()
+			t.Fatalf("store.Open(readOnly=%v) succeeded on DB missing quantized index; want fail-closed error", ro)
+		}
+		if !strings.Contains(err.Error(), store.VectorQuantizedIndexName) || !strings.Contains(strings.ToLower(err.Error()), "rebuild") {
+			t.Fatalf("store.Open(readOnly=%v) error=%q missing actionable quantized-index rebuild hint", ro, err.Error())
+		}
+	}
+}
+
+func TestStoreInsertBatchWithVectorsReopenAndExcludeEmbedding(t *testing.T) {
+	ctx := context.Background()
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-insert-batch-vectors")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 16,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() {
+		if st != nil {
+			_ = st.Close()
+		}
+	}()
+
+	ids := make([][]byte, 8)
+	docs := make([][]byte, 8)
+	texts := make([][]byte, 8)
+	for i := 0; i < 8; i++ {
+		path := fmt.Sprintf("docs/sample_%d.md", i)
+		id := fmt.Sprintf("%s#0", path)
+		ids[i] = []byte(id)
+		body := fmt.Sprintf("quantum photonic sample_%d elastic electron", i)
+		texts[i] = []byte(body)
+		raw, err := json.Marshal(map[string]any{
+			"id":            id,
+			"path":          path,
+			"title":         fmt.Sprintf("Sample %d", i),
+			"heading":       "Section",
+			"body":          body,
+			"chunk_parent":  path,
+			"chunk_ordinal": 0,
+			"meta": map[string]any{
+				"top_dir":     "docs",
+				"sub_dir":     "docs",
+				"ext":         "md",
+				"lang":        "markdown",
+				"start_line":  1,
+				"end_line":    4,
+				"chunk_count": 1,
+				"updated_at":  int64(1700000000 + i),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		docs[i] = raw
+	}
+	vecs, err := st.EmbedTexts(ctx, texts)
+	if err != nil {
+		t.Fatalf("EmbedTexts: %v", err)
+	}
+	if err := st.InsertBatchWithVectors(st.RepoChunks, ids, docs, vecs); err != nil {
+		t.Fatalf("InsertBatchWithVectors: %v", err)
+	}
+	if err := st.RebuildVectorIndexesContext(ctx, st.RepoChunks); err != nil {
+		t.Fatalf("RebuildVectorIndexesContext: %v", err)
+	}
+
+	verifyStore := func(label string, s *store.Store) {
+		t.Helper()
+		view, err := s.RepoChunks.OpenCollectionReadView()
+		if err != nil {
+			t.Fatalf("%s OpenCollectionReadView: %v", label, err)
+		}
+		defer view.Close()
+		fetched, err := view.FetchDocumentsByID(ids[:2], collections.DocumentFetchOptions{
+			ExcludePaths: []string{"embedding"},
+		})
+		if err != nil {
+			t.Fatalf("%s FetchDocumentsByID: %v", label, err)
+		}
+		if len(fetched.Results) != 2 || !fetched.Results[0].Found {
+			t.Fatalf("%s unexpected FetchDocumentsByID results: %+v", label, fetched.Results)
+		}
+		if bytes.Contains(fetched.Results[0].Document, []byte(`"embedding"`)) {
+			t.Fatalf("%s expected embedding excluded from projected fetch, got %s", label, string(fetched.Results[0].Document))
+		}
+
+		// Verify scalar_u8 quantized_rerank plane is live and serves zero-alloc prepared traversal.
+		qVec, err := s.EmbedQuery(ctx, "quantum photonic sample_3 elastic electron")
+		if err != nil {
+			t.Fatalf("%s EmbedQuery: %v", label, err)
+		}
+		var buf collections.VectorIndexSearchBuffer
+		defer buf.Reset()
+		vResp, err := s.RepoChunks.SearchVectorIndexWithBuffer(collections.VectorIndexSearchOptions{
+			IndexName:                 store.VectorIndexName,
+			Query:                     qVec,
+			QueryMode:                 collections.VectorIndexQueryModeQuantizedRerank,
+			QuantizedIndexName:        store.VectorQuantizedIndexName,
+			QuantizedRerankCandidates: 8,
+			TopK:                      4,
+			EfSearch:                  8,
+			StatsMode:                 collections.VectorIndexSearchStatsModeProduction,
+		}, &buf)
+		if err != nil {
+			t.Fatalf("%s SearchVectorIndexWithBuffer(quantized_rerank): %v", label, err)
+		}
+		if len(vResp.Results) == 0 || vResp.Stats.QuantizedScoreCalls == 0 || vResp.Stats.QuantizedRerankExactScoreCalls == 0 {
+			t.Fatalf("%s expected quantized_rerank results & counters > 0, got results=%d stats=%+v", label, len(vResp.Results), vResp.Stats)
+		}
+	}
+
+	verifyStore("rw_initial", st)
+	if err := st.Close(); err != nil {
+		t.Fatalf("close RW: %v", err)
+	}
+	st = nil
+
+	roSt, err := store.Open(cfg, true)
+	if err != nil {
+		t.Fatalf("reopen RO: %v", err)
+	}
+	defer roSt.Close()
+	verifyStore("ro_reopen", roSt)
+}
+
+func TestStoreRejectsLegacyRetainedFullColumnStore(t *testing.T) {
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-legacy-retained-full")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 8,
+	}
+
+	// Create a legacy DB using ColumnRetainedPayloadFull + updated_at column/SortKey.
+	dbDir := cfg.DBDir()
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dbDir)
+	opts.IndexOuterLeavesInValueLog = true
+	opts.ValueLog.PointerThreshold = 512
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open legacy backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	legacyColStore := func() *collections.ColumnStoreConfig {
+		return &collections.ColumnStoreConfig{
+			Enabled:                 true,
+			RetainedPayload:         collections.ColumnRetainedPayloadFull,
+			RetainedPayloadEncoding: collections.ColumnRetainedPayloadEncodingJSON,
+			Columns: []collections.ColumnStoreColumn{
+				{Name: "updated_at", Path: "meta.updated_at", ValueType: collections.ColumnStoreValueInt64},
+				{Name: "embedding", Path: "embedding", Owner: collections.TypedStorageOwnerColumnPart, ValueType: collections.ColumnStoreValueFloat32Vector, VectorDims: 8},
+			},
+			SortKey: []collections.ColumnSortKey{{Column: "updated_at"}},
+		}
+	}
+	legacyVec := []collections.VectorIndexDefinition{{
+		Name:       store.VectorIndexName,
+		Field:      "embedding",
+		Dimensions: 8,
+		Metric:     collections.VectorMetricCosine,
+		Strategy:   collections.VectorIndexStrategyColumnGraph,
+		QuantizedIndexes: []collections.QuantizedVectorIndexDefinition{{
+			Name:    store.VectorQuantizedIndexName,
+			Codec:   collections.QuantizedVectorCodecScalarU8,
+			Version: 1,
+		}},
+	}}
+	for _, name := range []string{store.ColRepoChunks, store.ColGHItems, store.ColGHComments} {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: name,
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+				ColumnStore:    legacyColStore(),
+			},
+			VectorIndexes: legacyVec,
+		}); err != nil {
+			t.Fatalf("create legacy %s: %v", name, err)
+		}
+	}
+	for _, name := range []string{store.ColRepoFilesMeta, store.ColSyncState} {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    name,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("create legacy %s: %v", name, err)
+		}
+	}
+	if err := mgr.FlushAll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeFn(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, ro := range []bool{false, true} {
+		st, err := store.Open(cfg, ro)
+		if err == nil {
+			_ = st.Close()
+			t.Fatalf("store.Open(readOnly=%v) succeeded on legacy ColumnRetainedPayloadFull DB; want fail-closed error", ro)
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "rebuild data dir") {
+			t.Fatalf("store.Open(readOnly=%v) error=%q missing actionable rebuild data dir hint", ro, err.Error())
+		}
+	}
+}
+
+func TestStoreOpenAICompatBase64EncodingFormat(t *testing.T) {
+	ctx := context.Background()
+	wantVec := []float32{0.6, 0.8, 0.0, 0.0}
+	var seenBase64Requests atomic.Int32
+
+	encodeFloat32Base64 := func(vec []float32) string {
+		buf := make([]byte, len(vec)*4)
+		for i, v := range vec {
+			binary.LittleEndian.PutUint32(buf[i*4:(i+1)*4], math.Float32bits(v))
+		}
+		return base64.StdEncoding.EncodeToString(buf)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model          string   `json:"model"`
+			Input          []string `json:"input"`
+			EncodingFormat string   `json:"encoding_format"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.EncodingFormat != config.EncodingFormatBase64 {
+			http.Error(w, fmt.Sprintf("expected encoding_format=base64, got %q", req.EncodingFormat), http.StatusBadRequest)
+			return
+		}
+		seenBase64Requests.Add(1)
+		encoded := encodeFloat32Base64(wantVec)
+		data := make([]map[string]any, len(req.Input))
+		for i := range req.Input {
+			data[i] = map[string]any{"index": i, "embedding": encoded}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer srv.Close()
+
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-base64")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:       "openai_compat",
+		Dimensions:     4,
+		BaseURL:        srv.URL,
+		Model:          "test-base64-4d",
+		Normalize:      true,
+		EncodingFormat: config.EncodingFormatBase64,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store with base64 encoding_format: %v", err)
+	}
+	defer st.Close()
+
+	vecs, err := st.EmbedTexts(ctx, [][]byte{[]byte("alpha"), []byte("beta")})
+	if err != nil {
+		t.Fatalf("EmbedTexts(base64): %v", err)
+	}
+	if len(vecs) != 2 || len(vecs[0]) != 4 {
+		t.Fatalf("unexpected vecs shape: %+v", vecs)
+	}
+	for d, want := range wantVec {
+		if math.Abs(float64(vecs[0][d]-want)) > 1e-5 {
+			t.Fatalf("EmbedTexts vec[0][%d]=%v want %v", d, vecs[0][d], want)
+		}
+	}
+
+	qVec, err := st.EmbedQuery(ctx, "gamma")
+	if err != nil {
+		t.Fatalf("EmbedQuery(base64): %v", err)
+	}
+	for d, want := range wantVec {
+		if math.Abs(float64(qVec[d]-want)) > 1e-5 {
+			t.Fatalf("EmbedQuery qVec[%d]=%v want %v", d, qVec[d], want)
+		}
+	}
+	if got := seenBase64Requests.Load(); got != 2 {
+		t.Fatalf("expected 2 base64 HTTP requests (bulk + query), got %d", got)
 	}
 }

@@ -76,3 +76,88 @@ func TestGitPollFlagsAndDaemonAutoStartArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbedEncodingFormatAndVectorModeFlags(t *testing.T) {
+	repoDir := t.TempDir()
+
+	// 1. Default embed flags: batch size 128, vector mode quantized_rerank, encoding format empty.
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf commonFlags
+	bindCommonFlags(fs, &cf)
+	if err := fs.Parse([]string{
+		"--repo", repoDir,
+		"--embed-provider", "openai_compat",
+		"--embed-dims", "768",
+		"--embed-url", "http://127.0.0.1:8080/v1",
+		"--embed-model", "test-model",
+	}); err != nil {
+		t.Fatalf("parse embed flags: %v", err)
+	}
+	cfg, err := cf.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig default embed: %v", err)
+	}
+	if cfg.Embedding.BatchSize != 128 {
+		t.Fatalf("expected default BatchSize=128, got %d", cfg.Embedding.BatchSize)
+	}
+	if cfg.Embedding.VectorMode != "quantized_rerank" {
+		t.Fatalf("expected default VectorMode=quantized_rerank, got %q", cfg.Embedding.VectorMode)
+	}
+	if cfg.Embedding.EncodingFormat != "" {
+		t.Fatalf("expected default EncodingFormat empty, got %q", cfg.Embedding.EncodingFormat)
+	}
+	args := cf.daemonAutoStartArgs(cfg)
+	if idx := slices.Index(args, "--embed-batch-size"); idx < 0 || idx+1 >= len(args) || args[idx+1] != "128" {
+		t.Fatalf("expected --embed-batch-size 128 in auto-start args, got %v", args)
+	}
+	if idx := slices.Index(args, "--embed-vector-mode"); idx < 0 || idx+1 >= len(args) || args[idx+1] != "quantized_rerank" {
+		t.Fatalf("expected --embed-vector-mode quantized_rerank in auto-start args, got %v", args)
+	}
+
+	// 2. Explicit env vars + flags propagate --embed-encoding-format and --embed-vector-mode.
+	t.Setenv("TREEDB_MCP_EMBED_ENCODING_FORMAT", "base64")
+	t.Setenv("TREEDB_MCP_EMBED_VECTOR_MODE", "exact")
+	fs2 := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf2 commonFlags
+	bindCommonFlags(fs2, &cf2)
+	if err := fs2.Parse([]string{
+		"--repo", repoDir,
+		"--embed-provider", "openai_compat",
+		"--embed-dims", "768",
+	}); err != nil {
+		t.Fatalf("parse env embed flags: %v", err)
+	}
+	cfg2, err := cf2.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig env embed: %v", err)
+	}
+	if cfg2.Embedding.EncodingFormat != "base64" || cfg2.Embedding.VectorMode != "exact" {
+		t.Fatalf("expected base64/exact from env, got %+v", cfg2.Embedding)
+	}
+	args2 := cf2.daemonAutoStartArgs(cfg2)
+	for k, want := range map[string]string{
+		"--embed-encoding-format": "base64",
+		"--embed-vector-mode":     "exact",
+	} {
+		i := slices.Index(args2, k)
+		if i < 0 || i+1 >= len(args2) || args2[i+1] != want {
+			t.Fatalf("expected %s %s in auto-start args, got %v", k, want, args2)
+		}
+	}
+
+	// 3. Invalid --embed-encoding-format / --embed-vector-mode fail closed in toConfig.
+	fs3 := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf3 commonFlags
+	bindCommonFlags(fs3, &cf3)
+	if err := fs3.Parse([]string{
+		"--repo", repoDir,
+		"--embed-provider", "hashing",
+		"--embed-dims", "32",
+		"--embed-vector-mode", "invalid_mode",
+	}); err != nil {
+		t.Fatalf("parse invalid vector mode: %v", err)
+	}
+	if _, err := cf3.toConfig(); err == nil {
+		t.Fatalf("expected toConfig error for invalid --embed-vector-mode")
+	}
+}

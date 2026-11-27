@@ -5,12 +5,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/collections/chunking"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
@@ -23,6 +26,112 @@ func chunkParentPrefix(chunkID []byte) string {
 		return s[:idx]
 	}
 	return s
+}
+
+type ghRawBatch struct {
+	commentParentsToReplace [][]byte
+	commentChunks           []pendingChunk
+	itemParentsToReplace    [][]byte
+	itemChunks              []pendingChunk
+}
+
+type ghPreparedBatch struct {
+	commentParentsToReplace [][]byte
+	commentIDs              [][]byte
+	commentDocs             [][]byte
+	commentVecs             [][]float32
+	itemParentsToReplace    [][]byte
+	itemIDs                 [][]byte
+	itemDocs                [][]byte
+	itemVecs                [][]float32
+	err                     error
+}
+
+func prepareGHChunkSlice(ctx context.Context, st *store.Store, label string, chunks []pendingChunk) (ids, docs [][]byte, vecs [][]float32, err error) {
+	if len(chunks) == 0 {
+		return nil, nil, nil, nil
+	}
+	if st.HasEmbedder() {
+		texts := make([][]byte, len(chunks))
+		for i := range chunks {
+			texts[i] = chunks[i].bodyText
+		}
+		vecs, err = st.EmbedTexts(ctx, texts)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("embed %s: %w", label, err)
+		}
+		if len(vecs) != len(chunks) {
+			return nil, nil, nil, fmt.Errorf("embed %s: got %d vectors for %d chunks", label, len(vecs), len(chunks))
+		}
+	}
+	ids = make([][]byte, len(chunks))
+	docs = make([][]byte, len(chunks))
+	for i := range chunks {
+		ids[i] = chunks[i].id
+		raw, mErr := json.Marshal(chunks[i].doc)
+		if mErr != nil {
+			return nil, nil, nil, mErr
+		}
+		docs[i] = raw
+	}
+	return ids, docs, vecs, nil
+}
+
+func prepareGHBatch(ctx context.Context, st *store.Store, raw ghRawBatch) ghPreparedBatch {
+	prep := ghPreparedBatch{
+		commentParentsToReplace: raw.commentParentsToReplace,
+		itemParentsToReplace:    raw.itemParentsToReplace,
+	}
+	var err error
+	prep.commentIDs, prep.commentDocs, prep.commentVecs, err = prepareGHChunkSlice(ctx, st, "gh_comments", raw.commentChunks)
+	if err != nil {
+		prep.err = err
+		return prep
+	}
+	prep.itemIDs, prep.itemDocs, prep.itemVecs, err = prepareGHChunkSlice(ctx, st, "gh_items", raw.itemChunks)
+	if err != nil {
+		prep.err = err
+		return prep
+	}
+	return prep
+}
+
+func applyPreparedGHBatch(ctx context.Context, st *store.Store, prep ghPreparedBatch) (itemWritten, commentWritten int, err error) {
+	if prep.err != nil {
+		return 0, 0, prep.err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	// Always persist comments BEFORE items so item snapshot_sha256 /
+	// embed_fingerprint markers are never published unless all comments
+	// for those discussions have been indexed successfully.
+	if len(prep.commentParentsToReplace) > 0 {
+		if _, err := st.GHComments.DeleteChunkedDocuments(prep.commentParentsToReplace); err != nil {
+			return 0, 0, fmt.Errorf("delete stale gh_comments chunks: %w", err)
+		}
+	}
+	if len(prep.commentIDs) > 0 {
+		if err := st.InsertBatchWithVectors(st.GHComments, prep.commentIDs, prep.commentDocs, prep.commentVecs); err != nil {
+			return 0, 0, fmt.Errorf("insert gh_comments batch: %w", err)
+		}
+		commentWritten = len(prep.commentIDs)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, commentWritten, err
+	}
+	if len(prep.itemParentsToReplace) > 0 {
+		if _, err := st.GHItems.DeleteChunkedDocuments(prep.itemParentsToReplace); err != nil {
+			return 0, commentWritten, fmt.Errorf("delete stale gh_items chunks: %w", err)
+		}
+	}
+	if len(prep.itemIDs) > 0 {
+		if err := st.InsertBatchWithVectors(st.GHItems, prep.itemIDs, prep.itemDocs, prep.itemVecs); err != nil {
+			return 0, commentWritten, fmt.Errorf("insert gh_items batch: %w", err)
+		}
+		itemWritten = len(prep.itemIDs)
+	}
+	return itemWritten, commentWritten, nil
 }
 
 // IndexGitHubItems replaces (upsert via atomic chunk deletion + batch insert)
@@ -57,6 +166,52 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 		}
 	}
 
+	pipeCtx, pipeCancel := context.WithCancel(ctx)
+	rawCh := make(chan ghRawBatch, 2)
+	preparedCh := make(chan ghPreparedBatch, 2)
+	var closeRawOnce sync.Once
+	closeRaw := func() {
+		closeRawOnce.Do(func() {
+			close(rawCh)
+		})
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(preparedCh)
+		for {
+			select {
+			case <-pipeCtx.Done():
+				return
+			case raw, ok := <-rawCh:
+				if !ok {
+					return
+				}
+				prep := prepareGHBatch(pipeCtx, st, raw)
+				if prep.err != nil {
+					select {
+					case preparedCh <- prep:
+					case <-pipeCtx.Done():
+					}
+					return
+				}
+				select {
+				case preparedCh <- prep:
+				case <-pipeCtx.Done():
+					return
+				}
+			}
+		}
+	}()
+
+	defer func() {
+		pipeCancel()
+		closeRaw()
+		wg.Wait()
+	}()
+
 	var itemParentsToReplace [][]byte
 	itemParentsSeen := make(map[string]struct{})
 	var itemChunks []pendingChunk
@@ -67,6 +222,8 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 
 	itemChunksWritten := 0
 	commentChunksWritten := 0
+	submittedBatches := 0
+	appliedBatches := 0
 
 	addCommentReplace := func(parentID string) {
 		if parentID == "" {
@@ -79,98 +236,69 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 		commentParentsToReplace = append(commentParentsToReplace, []byte(parentID))
 	}
 
-	flushItems := func() error {
-		var ids, docs [][]byte
-		if len(itemChunks) > 0 {
-			if st.HasEmbedder() {
-				texts := make([][]byte, len(itemChunks))
-				for i := range itemChunks {
-					texts[i] = itemChunks[i].bodyText
-				}
-				vecs, err := st.EmbedTexts(ctx, texts)
-				if err != nil {
-					return fmt.Errorf("embed gh_items: %w", err)
-				}
-				if len(vecs) != len(itemChunks) {
-					return fmt.Errorf("embed gh_items: got %d vectors for %d chunks", len(vecs), len(itemChunks))
-				}
-				for i := range itemChunks {
-					itemChunks[i].doc["embedding"] = vecs[i]
-				}
-			}
-			ids = make([][]byte, len(itemChunks))
-			docs = make([][]byte, len(itemChunks))
-			for i := range itemChunks {
-				ids[i] = itemChunks[i].id
-				raw, err := json.Marshal(itemChunks[i].doc)
-				if err != nil {
-					return err
-				}
-				docs[i] = raw
-			}
+	applyPrep := func(prep ghPreparedBatch) error {
+		iw, cw, err := applyPreparedGHBatch(ctx, st, prep)
+		itemChunksWritten += iw
+		commentChunksWritten += cw
+		if err != nil {
+			return err
 		}
-		if len(itemParentsToReplace) > 0 {
-			if _, err := st.GHItems.DeleteChunkedDocuments(itemParentsToReplace); err != nil {
-				return fmt.Errorf("delete stale gh_items chunks: %w", err)
-			}
-		}
-		if len(ids) > 0 {
-			if _, err := st.GHItems.InsertBatch(ids, docs); err != nil {
-				return fmt.Errorf("insert gh_items batch: %w", err)
-			}
-			itemChunksWritten += len(ids)
-		}
-		itemParentsToReplace = itemParentsToReplace[:0]
-		clear(itemParentsSeen)
-		itemChunks = itemChunks[:0]
+		appliedBatches++
 		return nil
 	}
 
-	flushComments := func() error {
-		var ids, docs [][]byte
-		if len(commentChunks) > 0 {
-			if st.HasEmbedder() {
-				texts := make([][]byte, len(commentChunks))
-				for i := range commentChunks {
-					texts[i] = commentChunks[i].bodyText
+	submitBatch := func() error {
+		if len(commentChunks) == 0 && len(commentParentsToReplace) == 0 &&
+			len(itemChunks) == 0 && len(itemParentsToReplace) == 0 {
+			return nil
+		}
+		// Transfer freshly owned slices to the worker; never [:0]-reuse shared backing arrays.
+		raw := ghRawBatch{
+			commentParentsToReplace: commentParentsToReplace,
+			commentChunks:           commentChunks,
+			itemParentsToReplace:    itemParentsToReplace,
+			itemChunks:              itemChunks,
+		}
+		commentParentsToReplace = nil
+		commentParentsSeen = make(map[string]struct{})
+		commentChunks = nil
+		itemParentsToReplace = nil
+		itemParentsSeen = make(map[string]struct{})
+		itemChunks = nil
+
+		for {
+			select {
+			case prep, ok := <-preparedCh:
+				if !ok {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					return errors.New("github ingest worker terminated unexpectedly")
 				}
-				vecs, err := st.EmbedTexts(ctx, texts)
-				if err != nil {
-					return fmt.Errorf("embed gh_comments: %w", err)
-				}
-				if len(vecs) != len(commentChunks) {
-					return fmt.Errorf("embed gh_comments: got %d vectors for %d chunks", len(vecs), len(commentChunks))
-				}
-				for i := range commentChunks {
-					commentChunks[i].doc["embedding"] = vecs[i]
-				}
-			}
-			ids = make([][]byte, len(commentChunks))
-			docs = make([][]byte, len(commentChunks))
-			for i := range commentChunks {
-				ids[i] = commentChunks[i].id
-				raw, err := json.Marshal(commentChunks[i].doc)
-				if err != nil {
+				if err := applyPrep(prep); err != nil {
 					return err
 				}
-				docs[i] = raw
+				continue
+			default:
+			}
+			select {
+			case prep, ok := <-preparedCh:
+				if !ok {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					return errors.New("github ingest worker terminated unexpectedly")
+				}
+				if err := applyPrep(prep); err != nil {
+					return err
+				}
+			case rawCh <- raw:
+				submittedBatches++
+				return nil
+			case <-pipeCtx.Done():
+				return pipeCtx.Err()
 			}
 		}
-		if len(commentParentsToReplace) > 0 {
-			if _, err := st.GHComments.DeleteChunkedDocuments(commentParentsToReplace); err != nil {
-				return fmt.Errorf("delete stale gh_comments chunks: %w", err)
-			}
-		}
-		if len(ids) > 0 {
-			if _, err := st.GHComments.InsertBatch(ids, docs); err != nil {
-				return fmt.Errorf("insert gh_comments batch: %w", err)
-			}
-			commentChunksWritten += len(ids)
-		}
-		commentParentsToReplace = commentParentsToReplace[:0]
-		clear(commentParentsSeen)
-		commentChunks = commentChunks[:0]
-		return nil
 	}
 
 	for _, it := range dedupItems {
@@ -212,6 +340,7 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 
 		for _, ch := range chunks {
 			doc := map[string]any{
+				"id":                      ch.ID,
 				"kind":                    it.Kind,
 				"number":                  it.Number,
 				"title":                   titleSanitized,
@@ -285,6 +414,7 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 			reviewPathSanitized := sanitizeUTF8(cm.ReviewPath)
 			for _, ch := range cmChunks {
 				doc := map[string]any{
+					"id":                      ch.ID,
 					"parent_kind":             it.Kind,
 					"parent_number":           it.Number,
 					"parent_title":            titleSanitized,
@@ -322,22 +452,25 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 		}
 
 		if len(itemChunks) >= 256 || len(commentChunks) >= 512 {
-			// Always persist comments BEFORE items so item snapshot_sha256 /
-			// embed_fingerprint markers are never published unless all comments
-			// for those discussions have been indexed successfully.
-			if err := flushComments(); err != nil {
-				return itemChunksWritten, commentChunksWritten, err
-			}
-			if err := flushItems(); err != nil {
+			if err := submitBatch(); err != nil {
 				return itemChunksWritten, commentChunksWritten, err
 			}
 		}
 	}
-	if err := flushComments(); err != nil {
+	if err := submitBatch(); err != nil {
 		return itemChunksWritten, commentChunksWritten, err
 	}
-	if err := flushItems(); err != nil {
+	closeRaw()
+	for prep := range preparedCh {
+		if err := applyPrep(prep); err != nil {
+			return itemChunksWritten, commentChunksWritten, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
 		return itemChunksWritten, commentChunksWritten, err
+	}
+	if appliedBatches != submittedBatches {
+		return itemChunksWritten, commentChunksWritten, fmt.Errorf("github ingest pipeline incomplete: applied %d of %d batches", appliedBatches, submittedBatches)
 	}
 	return itemChunksWritten, commentChunksWritten, nil
 }
@@ -453,7 +586,8 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 	stats, err := client.FetchUpdatedSince(ctx, cfg.GitHubRepo, sinceIssue, sincePR, func(batch []GitHubItem) error {
 		toCache := make([]GitHubItem, 0, len(batch))
 		toIndex := make([]GitHubItem, 0, len(batch))
-		for _, it := range batch {
+		snapshots := lookupGHItemSnapshotsBatch(st, batch)
+		for i, it := range batch {
 			if it.Kind == "pr" {
 				seenPRs[it.Number] = struct{}{}
 			} else {
@@ -462,7 +596,8 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 			totalFetchedComments += len(it.Comments)
 
 			snapSHA := gitHubItemSnapshotSHA256(it)
-			oldSnap, oldEmbedFP, oldBotFP, exists := lookupGHItemSnapshot(st, it.Kind, it.Number)
+			snap := snapshots[i]
+			oldSnap, oldEmbedFP, oldBotFP, exists := snap.snapSHA, snap.embedFP, snap.botFP, snap.exists
 			snapChanged := !exists || oldSnap == "" || oldSnap != snapSHA
 			embedNeedsUpdate := st.HasEmbedder() && (oldEmbedFP == "" || oldEmbedFP != wantEmbedFP)
 			botNeedsUpdate := oldBotFP != wantBotFP
@@ -596,11 +731,16 @@ func gitHubItemSnapshotSHA256(it GitHubItem) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func lookupGHItemSnapshot(st *store.Store, kind string, number int) (snapSHA, embedFP, botFP string, exists bool) {
-	key := []byte(fmt.Sprintf("%s:%d#0", kind, number))
-	raw, err := st.GHItems.Get(key)
-	if err != nil || len(raw) == 0 {
-		return "", "", "", false
+type ghItemSnapshot struct {
+	snapSHA string
+	embedFP string
+	botFP   string
+	exists  bool
+}
+
+func parseGHItemSnapshot(raw []byte) ghItemSnapshot {
+	if len(raw) == 0 {
+		return ghItemSnapshot{}
 	}
 	var probe struct {
 		Meta struct {
@@ -610,7 +750,42 @@ func lookupGHItemSnapshot(st *store.Store, kind string, number int) (snapSHA, em
 		} `json:"meta"`
 	}
 	if json.Unmarshal(raw, &probe) != nil {
-		return "", "", "", true
+		return ghItemSnapshot{exists: true}
 	}
-	return probe.Meta.SnapshotSHA256, probe.Meta.EmbedFingerprint, probe.Meta.BotConfigFingerprint, true
+	return ghItemSnapshot{
+		snapSHA: probe.Meta.SnapshotSHA256,
+		embedFP: probe.Meta.EmbedFingerprint,
+		botFP:   probe.Meta.BotConfigFingerprint,
+		exists:  true,
+	}
+}
+
+func lookupGHItemSnapshotsBatch(st *store.Store, items []GitHubItem) []ghItemSnapshot {
+	out := make([]ghItemSnapshot, len(items))
+	if len(items) == 0 {
+		return out
+	}
+	view, err := st.GHItems.OpenCollectionReadView()
+	if err != nil {
+		return out
+	}
+	defer view.Close()
+
+	keys := make([][]byte, len(items))
+	for i, it := range items {
+		keys[i] = []byte(fmt.Sprintf("%s:%d#0", it.Kind, it.Number))
+	}
+	resp, err := view.FetchDocumentsByID(keys, collections.DocumentFetchOptions{
+		ExcludePaths: []string{"embedding"},
+	})
+	if err != nil {
+		return out
+	}
+	for i, r := range resp.Results {
+		if i >= len(out) || !r.Found || len(r.Document) == 0 {
+			continue
+		}
+		out[i] = parseGHItemSnapshot(r.Document)
+	}
+	return out
 }

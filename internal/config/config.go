@@ -16,6 +16,16 @@ import (
 	"unicode/utf8"
 )
 
+const (
+	EncodingFormatFloat  = "float"
+	EncodingFormatBase64 = "base64"
+
+	VectorModeQuantizedRerank = "quantized_rerank"
+	VectorModeExact           = "exact"
+
+	DefaultOpenAICompatBatchSize = 128
+)
+
 // EmbeddingConfig selects an optional semantic embedding backend registered in
 // TreeDB/collections/embedding (for example "openai_compat" or "hashing").
 // When Provider is empty, treedb-repo-mcp runs full-text BM25F + phrase/proximity
@@ -29,6 +39,8 @@ type EmbeddingConfig struct {
 	BatchSize      int               `json:"batch_size,omitempty"`
 	Normalize      bool              `json:"normalize,omitempty"`
 	SendDimensions bool              `json:"send_dimensions,omitempty"`
+	EncodingFormat string            `json:"encoding_format,omitempty"`
+	VectorMode     string            `json:"vector_mode,omitempty"`
 	ExtraOptions   map[string]string `json:"extra_options,omitempty"`
 }
 
@@ -37,10 +49,36 @@ func (e EmbeddingConfig) Enabled() bool {
 	return strings.TrimSpace(e.Provider) != "" && e.Dimensions > 0
 }
 
-// Validate rejects partially configured embedding settings (e.g. provider set without dimensions).
+// EffectiveEncodingFormat returns the normalized HTTP wire encoding format ("float" or "base64").
+func (e EmbeddingConfig) EffectiveEncodingFormat() string {
+	if strings.EqualFold(strings.TrimSpace(e.EncodingFormat), EncodingFormatBase64) {
+		return EncodingFormatBase64
+	}
+	return EncodingFormatFloat
+}
+
+// EffectiveVectorMode returns the normalized default vector query mode ("quantized_rerank" or "exact").
+func (e EmbeddingConfig) EffectiveVectorMode() string {
+	if strings.EqualFold(strings.TrimSpace(e.VectorMode), VectorModeExact) {
+		return VectorModeExact
+	}
+	return VectorModeQuantizedRerank
+}
+
+// Validate rejects partially or invalidly configured embedding settings.
 func (e EmbeddingConfig) Validate() error {
 	if strings.TrimSpace(e.Provider) != "" && e.Dimensions <= 0 {
 		return fmt.Errorf("embedding provider %q requires positive --embed-dims", e.Provider)
+	}
+	switch strings.ToLower(strings.TrimSpace(e.EncodingFormat)) {
+	case "", EncodingFormatFloat, EncodingFormatBase64:
+	default:
+		return fmt.Errorf("unsupported embedding encoding_format %q (want %q or %q)", e.EncodingFormat, EncodingFormatFloat, EncodingFormatBase64)
+	}
+	switch strings.ToLower(strings.TrimSpace(e.VectorMode)) {
+	case "", VectorModeQuantizedRerank, VectorModeExact:
+	default:
+		return fmt.Errorf("unsupported embedding vector_mode %q (want %q or %q)", e.VectorMode, VectorModeQuantizedRerank, VectorModeExact)
 	}
 	return nil
 }
@@ -62,7 +100,7 @@ func (e EmbeddingConfig) Fingerprint() string {
 		keys := make([]string, 0, len(e.ExtraOptions))
 		for k := range e.ExtraOptions {
 			switch strings.ToLower(strings.TrimSpace(k)) {
-			case "api_key_env", "batch_size", "timeout":
+			case "api_key_env", "batch_size", "timeout", "encoding_format", "vector_mode":
 				continue
 			}
 			keys = append(keys, k)
@@ -78,10 +116,11 @@ func (e EmbeddingConfig) Fingerprint() string {
 
 // OptionsMap returns the option map passed to TreeDB embedding.Config.
 func (e EmbeddingConfig) OptionsMap() map[string]string {
-	if e.Provider == "hashing" {
+	provider := strings.TrimSpace(e.Provider)
+	if provider == "hashing" {
 		return nil
 	}
-	opts := make(map[string]string, len(e.ExtraOptions)+6)
+	opts := make(map[string]string, len(e.ExtraOptions)+8)
 	for k, v := range e.ExtraOptions {
 		opts[k] = v
 	}
@@ -96,12 +135,20 @@ func (e EmbeddingConfig) OptionsMap() map[string]string {
 	}
 	if e.BatchSize > 0 {
 		opts["batch_size"] = fmt.Sprintf("%d", e.BatchSize)
+	} else if provider == "openai_compat" && strings.TrimSpace(opts["batch_size"]) == "" {
+		opts["batch_size"] = fmt.Sprintf("%d", DefaultOpenAICompatBatchSize)
 	}
 	if e.Normalize {
 		opts["normalize"] = "true"
 	}
 	if e.SendDimensions {
 		opts["send_dimensions"] = "true"
+	}
+	switch strings.ToLower(strings.TrimSpace(e.EncodingFormat)) {
+	case EncodingFormatBase64:
+		opts["encoding_format"] = EncodingFormatBase64
+	case EncodingFormatFloat:
+		delete(opts, "encoding_format")
 	}
 	return opts
 }

@@ -23,33 +23,35 @@ import (
 )
 
 type commonFlags struct {
-	repoDir       string
-	githubRepo    string
-	dataDir       string
-	socketPath    string
-	httpAddr      string
-	noGitHub      bool
-	noWatch       bool
-	gitPoll       time.Duration
-	gitRemote     string
-	gitBranch     string
-	ghPoll        time.Duration
-	watchDebounce time.Duration
-	maintainInt   time.Duration
-	maxFileBytes  int64
-	chunkSize     int
-	chunkOverlap  int
-	includeExt    string
-	excludeExt    string
-	botLogins     string
-	embedProvider string
-	embedDims     int
-	embedURL      string
-	embedModel    string
-	embedAPIEnv   string
-	embedBatch    int
-	embedNorm     bool
-	embedSendDims bool
+	repoDir             string
+	githubRepo          string
+	dataDir             string
+	socketPath          string
+	httpAddr            string
+	noGitHub            bool
+	noWatch             bool
+	gitPoll             time.Duration
+	gitRemote           string
+	gitBranch           string
+	ghPoll              time.Duration
+	watchDebounce       time.Duration
+	maintainInt         time.Duration
+	maxFileBytes        int64
+	chunkSize           int
+	chunkOverlap        int
+	includeExt          string
+	excludeExt          string
+	botLogins           string
+	embedProvider       string
+	embedDims           int
+	embedURL            string
+	embedModel          string
+	embedAPIEnv         string
+	embedBatch          int
+	embedNorm           bool
+	embedSendDims       bool
+	embedEncodingFormat string
+	embedVectorMode     string
 }
 
 func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
@@ -77,9 +79,19 @@ func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.embedURL, "embed-url", os.Getenv("TREEDB_MCP_EMBED_URL"), "Base URL for openai_compat embedding endpoint")
 	fs.StringVar(&f.embedModel, "embed-model", os.Getenv("TREEDB_MCP_EMBED_MODEL"), "Embedding model name for openai_compat")
 	fs.StringVar(&f.embedAPIEnv, "embed-api-key-env", os.Getenv("TREEDB_MCP_EMBED_API_KEY_ENV"), "Env var name holding API key for openai_compat")
-	fs.IntVar(&f.embedBatch, "embed-batch-size", envInt("TREEDB_MCP_EMBED_BATCH_SIZE", 64), "Batch size for openai_compat embedding calls")
+	fs.IntVar(&f.embedBatch, "embed-batch-size", envInt("TREEDB_MCP_EMBED_BATCH_SIZE", config.DefaultOpenAICompatBatchSize), "Batch size for openai_compat embedding calls")
 	fs.BoolVar(&f.embedNorm, "embed-normalize", true, "L2-normalize returned embeddings")
 	fs.BoolVar(&f.embedSendDims, "embed-send-dims", false, "Send dimensions field in openai_compat request body")
+	fs.StringVar(&f.embedEncodingFormat, "embed-encoding-format", os.Getenv("TREEDB_MCP_EMBED_ENCODING_FORMAT"), "HTTP wire encoding format for openai_compat embeddings (float or base64)")
+	fs.StringVar(&f.embedVectorMode, "embed-vector-mode", envString("TREEDB_MCP_EMBED_VECTOR_MODE", config.VectorModeQuantizedRerank), "Default vector query mode (quantized_rerank or exact)")
+}
+
+func envString(key, def string) string {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	return v
 }
 
 func envInt(key string, def int) int {
@@ -168,6 +180,11 @@ func (f commonFlags) toConfig() (config.Config, error) {
 			BatchSize:      f.embedBatch,
 			Normalize:      f.embedNorm,
 			SendDimensions: f.embedSendDims,
+			EncodingFormat: strings.TrimSpace(f.embedEncodingFormat),
+			VectorMode:     strings.TrimSpace(f.embedVectorMode),
+		}
+		if err := cfg.Embedding.Validate(); err != nil {
+			return config.Config{}, err
 		}
 	}
 	return cfg, nil
@@ -232,6 +249,12 @@ func (f commonFlags) daemonAutoStartArgs(cfg config.Config) []string {
 		}
 		if cfg.Embedding.APIKeyEnv != "" {
 			args = append(args, "--embed-api-key-env", cfg.Embedding.APIKeyEnv)
+		}
+		if cfg.Embedding.EncodingFormat != "" {
+			args = append(args, "--embed-encoding-format", cfg.Embedding.EncodingFormat)
+		}
+		if cfg.Embedding.VectorMode != "" {
+			args = append(args, "--embed-vector-mode", cfg.Embedding.VectorMode)
 		}
 	}
 	return args
@@ -449,6 +472,7 @@ func runQuery(args []string) error {
 	bindCommonFlags(fs, &cf)
 	target := fs.String("target", "all", "Search target: all, code, github, phrase")
 	mode := fs.String("mode", "lexical", "Search mode: lexical, hybrid, vector")
+	vectorMode := fs.String("vector-mode", "", "Vector query mode override: quantized_rerank or exact")
 	operator := fs.String("operator", "or", "Lexical operator: or, and")
 	queryMode := fs.String("query-mode", "literal", "Query parser mode: literal, boolean")
 	topK := fs.Int("top-k", 10, "Maximum hits to return")
@@ -484,6 +508,7 @@ func runQuery(args []string) error {
 		res, err = eng.SearchUnified(ctx, search.UnifiedOptions{
 			Query:       q,
 			Mode:        *mode,
+			VectorMode:  *vectorMode,
 			Operator:    *operator,
 			QueryMode:   *queryMode,
 			ExcludeBots: *excludeBots,
@@ -492,20 +517,22 @@ func runQuery(args []string) error {
 		})
 	case "code":
 		res, err = eng.SearchCode(ctx, search.CodeOptions{
-			Query:     q,
-			Mode:      *mode,
-			Operator:  *operator,
-			QueryMode: *queryMode,
-			TopDir:    *topDir,
-			Ext:       *ext,
-			TopK:      *topK,
-			Explain:   *explain,
+			Query:      q,
+			Mode:       *mode,
+			VectorMode: *vectorMode,
+			Operator:   *operator,
+			QueryMode:  *queryMode,
+			TopDir:     *topDir,
+			Ext:        *ext,
+			TopK:       *topK,
+			Explain:    *explain,
 		})
 	case "github", "gh":
 		res, err = eng.SearchGitHub(ctx, search.GitHubOptions{
 			Query:       q,
 			Scope:       *scope,
 			Mode:        *mode,
+			VectorMode:  *vectorMode,
 			Operator:    *operator,
 			QueryMode:   *queryMode,
 			State:       *state,

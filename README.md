@@ -5,7 +5,7 @@ A lightweight, generic **Model Context Protocol (MCP)** search server and realti
 ## Features
 
 - **Zero external database or model required out of the box**: Full-text BM25F (`text-v2` with Block-Max WAND pruning, camelCase/snake_case identifier splitting, bounded analyzer tokens via `MaxTokenBytes` default 256 with phrase-gap preservation, and native streaming Block-Max WAND exact phrase/proximity search with zero app-side fallback) runs locally in embedded TreeDB with compressed outer B+tree leaves stored in `leaf_vlog` (keeping `index.db` compact with internal nodes only).
-- **Optional Semantic Vector + Hybrid RRF search**: Plug in any OpenAI-compatible embedding endpoint (`openai_compat` — OpenAI, Ollama, vLLM, llama.cpp, LiteLLM, TEI) or TreeDB's `hashing` embedder via flags or env vars to unlock `mode: "hybrid"` and `mode: "vector"` (running under `ProfileCommandWALDurable` with full unified `MaintainTextIndexes` posting-block sealing and storage compaction).
+- **Optional Semantic Vector + Hybrid RRF search**: Plug in any OpenAI-compatible embedding endpoint (`openai_compat` — OpenAI, Ollama, vLLM, llama.cpp, LiteLLM, TEI) or TreeDB's `hashing` embedder via flags or env vars to unlock `mode: "hybrid"` and `mode: "vector"` (running under `ProfileCommandWALDurable` with `ColumnRetainedPayloadNonColumn` zero-JSON-vector storage, default `scalar_u8` quantized candidate generation + FP32 rerank via `--embed-vector-mode quantized_rerank` or `--embed-vector-mode exact`, optional `--embed-encoding-format base64`, and full unified `MaintainTextIndexes` posting-block sealing and storage compaction).
 - **Smart corpus defaults**: Automatically indexes prose and code (`.md`, `.tex`, `.go`, `.py`, `.lean`, `.rs`, `.ts`, etc.) while excluding numeric data dumps, structured logs, and binaries (`.json`, `.jsonl`, `.csv`, `.tsv`, `.log`, `.npz`, `.f64le`, `.pdf`, `.png`, `.zip`, etc.) by default. Override with `--include-ext` / `--exclude-ext`.
 - **First-class GitHub metadata & bot filtering**: Indexes issues, PRs, issue comments, PR reviews, and inline review comments via GitHub GraphQL (auto-detecting `owner/repo` from `git remote origin` and authenticating via `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`). Exposes `exclude_bots`, `state`, `author`, `label`, `comment_kind`, `number_min/max`, and `updated_after/before` filters using TreeDB's `index_state_postfilter` strategy (no 4096-doc cap and zero full document scans).
 - **Near-realtime eventually-consistent sync daemon**: Single read-write daemon per repository combines `fsnotify` filesystem watching (with `.git/HEAD` ref watching and automatic fallback polling), automatic periodic remote git fetch + safe fast-forward polling (`--git-poll`, default `60s`, fail-closed on dirty/detached/untracked-branch/diverged checkouts; `--git-poll 0` to disable), periodic incremental GitHub `updatedAt` polling (`--gh-poll`, default `60s`), and unified periodic TreeDB `MaintainTextIndexes` posting-block sealing/compaction across both `ProfileNoWALFast` and `ProfileCommandWALDurable`.
@@ -64,10 +64,12 @@ export OPENAI_API_KEY="sk-..."
   --embed-url https://api.openai.com \
   --embed-model text-embedding-3-small \
   --embed-dims 1536 \
-  --embed-api-key-env OPENAI_API_KEY
+  --embed-api-key-env OPENAI_API_KEY \
+  --embed-encoding-format base64 \
+  --embed-vector-mode quantized_rerank
 ```
 
-Or via environment variables (`TREEDB_MCP_EMBED_PROVIDER`, `TREEDB_MCP_EMBED_DIMS`, `TREEDB_MCP_EMBED_URL`, `TREEDB_MCP_EMBED_MODEL`, `TREEDB_MCP_EMBED_API_KEY_ENV`).
+Or via environment variables (`TREEDB_MCP_EMBED_PROVIDER`, `TREEDB_MCP_EMBED_DIMS`, `TREEDB_MCP_EMBED_URL`, `TREEDB_MCP_EMBED_MODEL`, `TREEDB_MCP_EMBED_API_KEY_ENV`, `TREEDB_MCP_EMBED_BATCH_SIZE` [default `128`], `TREEDB_MCP_EMBED_ENCODING_FORMAT` [`float` or `base64`], `TREEDB_MCP_EMBED_VECTOR_MODE` [`quantized_rerank` default or `exact`]).
 
 ## Connecting MCP Clients
 
@@ -104,9 +106,9 @@ Or via environment variables (`TREEDB_MCP_EMBED_PROVIDER`, `TREEDB_MCP_EMBED_DIM
 
 | Tool | Description | Key Filters / Parameters |
 | --- | --- | --- |
-| `search` | Unified search across repo code/docs, issues, PRs, and comments | `sources`, `mode` (`lexical`/`hybrid`/`vector`), `operator`, `query_mode`, `exclude_bots`, `top_k`, `max_per_parent`, `explain` |
-| `search_code` | Search chunked repository files with per-file collapse | `top_dir`, `sub_dir`, `ext`, `lang`, `path`, `path_prefix`, `mode`, `max_chunks_per_file`, `explain` |
-| `search_github` | Search GitHub issues, PRs, reviews, and comments | `scope`, `state`, `author`, `exclude_bots`, `label`, `comment_kind`, `number_min`, `number_max`, `updated_after`, `updated_before`, `max_per_thread` |
+| `search` | Unified search across repo code/docs, issues, PRs, and comments | `sources`, `mode` (`lexical`/`hybrid`/`vector`), `vector_mode` (`quantized_rerank`/`exact`), `operator`, `query_mode`, `exclude_bots`, `top_k`, `max_per_parent`, `explain` |
+| `search_code` | Search chunked repository files with per-file collapse | `top_dir`, `sub_dir`, `ext`, `lang`, `path`, `path_prefix`, `mode`, `vector_mode`, `max_chunks_per_file`, `explain` |
+| `search_github` | Search GitHub issues, PRs, reviews, and comments | `scope`, `mode`, `vector_mode`, `state`, `author`, `exclude_bots`, `label`, `comment_kind`, `number_min`, `number_max`, `updated_after`, `updated_before`, `max_per_thread` |
 | `phrase_search` | Native streaming Block-Max WAND exact phrase and proximity (`slop`) search via TreeDB text-v2 positions (zero app-side fallback) | `phrase`, `slop`, `collection` (`repo`/`gh_items`/`gh_comments`), `top_dir`, `ext`, `exclude_bots`, `state` |
 | `get_file_context` | Fetch indexed chunks for a path by `chunk_ordinal` (±1 neighbor) or `[start_line, end_line]` | `path`, `chunk_ordinal`, `start_line`, `end_line` |
 | `get_github_thread` | Reconstruct an issue/PR body + chronological comments/reviews | `number`, `exclude_bots`, `offset`, `limit` |

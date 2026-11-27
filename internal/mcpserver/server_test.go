@@ -133,6 +133,21 @@ func TestDaemonRealtimeWatchAndMCPTransports(t *testing.T) {
 	if len(tools) != 8 {
 		t.Fatalf("expected 8 MCP tools, got %d", len(tools))
 	}
+	for _, rawTool := range tools {
+		tool := rawTool.(map[string]any)
+		name := tool["name"].(string)
+		if name == "search" || name == "search_code" || name == "search_github" {
+			props := tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+			vm, ok := props["vector_mode"].(map[string]any)
+			if !ok {
+				t.Fatalf("tool %q missing vector_mode schema property", name)
+			}
+			rawEnum, _ := json.Marshal(vm["enum"])
+			if string(rawEnum) != `["quantized_rerank","exact"]` {
+				t.Fatalf("tool %q unexpected vector_mode enum: %s", name, string(rawEnum))
+			}
+		}
+	}
 
 	// 2. Test Stdio proxy over Unix socket (initialize + notification + search_code)
 	stdioIn := strings.Join([]string{

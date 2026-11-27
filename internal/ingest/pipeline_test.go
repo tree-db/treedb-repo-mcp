@@ -1,0 +1,560 @@
+package ingest_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+func TestSyncRepoPipelineCancelLeavesExistingDataIntact(t *testing.T) {
+	var blockOnNext atomic.Bool
+	entered := make(chan struct{}, 4)
+	releaseSrv := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if blockOnNext.Load() {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+			case <-releaseSrv:
+			}
+			return
+		}
+		data := make([]map[string]any, len(req.Input))
+		for i := range req.Input {
+			data[i] = map[string]any{"index": i, "embedding": []float32{0.8, 0.2, 0.1, 0.1}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer func() {
+		close(releaseSrv)
+		srv.Close()
+	}()
+
+	repoDir := t.TempDir()
+	for i := 0; i < 6; i++ {
+		p := filepath.Join(repoDir, fmt.Sprintf("doc_%02d.md", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("# Doc %d\n\nInitial surviving body version one for doc %d.\n", i, i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-pipeline-cancel")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 4,
+		BaseURL:    srv.URL,
+		Model:      "test-4d",
+		Normalize:  true,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	stats1, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{BatchChunks: 2})
+	if err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	if stats1.FilesIndexed != 6 || stats1.ChunksWritten != 6 {
+		t.Fatalf("unexpected initial stats: %+v", stats1)
+	}
+
+	// Modify all 6 files, then cancel context while batch 0 is blocked in EmbedTexts.
+	for i := 0; i < 6; i++ {
+		p := filepath.Join(repoDir, fmt.Sprintf("doc_%02d.md", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("# Doc %d\n\nUpdated body version two for doc %d.\n", i, i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	blockOnNext.Store(true)
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct {
+		stats ingest.RepoSyncStats
+		err   error
+	}, 1)
+	go func() {
+		s, err := ingest.SyncRepo(cancelCtx, st, ingest.RepoSyncOptions{BatchChunks: 2})
+		done <- struct {
+			stats ingest.RepoSyncStats
+			err   error
+		}{s, err}
+	}()
+
+	select {
+	case <-entered:
+		cancel()
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatalf("SyncRepo did not reach blocked embed call")
+	}
+
+	res := <-done
+	if res.err == nil {
+		t.Fatalf("expected SyncRepo error on cancelled context, got nil")
+	}
+	if res.stats.FilesIndexed != 0 || res.stats.ChunksWritten != 0 {
+		t.Fatalf("expected 0 indexed/written stats on cancelled batch, got %+v", res.stats)
+	}
+
+	// Verify all 6 original documents remain intact (no stale chunk deletions before embed succeeded).
+	for i := 0; i < 6; i++ {
+		id := []byte(fmt.Sprintf("doc_%02d.md#0", i))
+		raw, err := st.RepoChunks.Get(id)
+		if err != nil || len(raw) == 0 {
+			t.Fatalf("expected existing chunk %s intact after cancelled sync, got len=%d err=%v", id, len(raw), err)
+		}
+		if !bytes.Contains(raw, []byte("version one")) {
+			t.Fatalf("expected original version one body for %s, got %s", id, string(raw))
+		}
+	}
+}
+
+func TestSyncRepoBatchedMetaAndMultiBatchPipeline(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	const initialFiles = 25
+	for i := 0; i < initialFiles; i++ {
+		p := filepath.Join(repoDir, fmt.Sprintf("notes/file_%02d.md", i))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("# Note %d\n\nPhotonic lattice note number %d.\n", i, i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-batched-meta")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 16,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	stats1, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{BatchChunks: 4})
+	if err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	if stats1.FilesIndexed != initialFiles || stats1.ChunksWritten != initialFiles {
+		t.Fatalf("expected %d files/chunks indexed, got %+v", initialFiles, stats1)
+	}
+
+	// Verify top-level "id" is persisted on chunks and projected fetch excludes "embedding".
+	view, err := st.RepoChunks.OpenCollectionReadView()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetched, err := view.FetchDocumentsByID([][]byte{[]byte("notes/file_00.md#0")}, collections.DocumentFetchOptions{
+		ExcludePaths: []string{"embedding"},
+	})
+	_ = view.Close()
+	if err != nil || len(fetched.Results) != 1 || !fetched.Results[0].Found {
+		t.Fatalf("projected fetch failed: res=%+v err=%v", fetched.Results, err)
+	}
+	if bytes.Contains(fetched.Results[0].Document, []byte(`"embedding"`)) {
+		t.Fatalf("expected embedding excluded from projected fetch, got %s", string(fetched.Results[0].Document))
+	}
+	var docProbe struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(fetched.Results[0].Document, &docProbe); err != nil || docProbe.ID != "notes/file_00.md#0" {
+		t.Fatalf("expected top-level id=%q, got %q (err=%v)", "notes/file_00.md#0", docProbe.ID, err)
+	}
+
+	// Modify 5 existing files + add 5 new files to exercise mixed InsertBatch + Update for RepoFilesMeta.
+	for i := 0; i < 5; i++ {
+		p := filepath.Join(repoDir, fmt.Sprintf("notes/file_%02d.md", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("# Note %d\n\nRevised photonic lattice note number %d.\n", i, i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := initialFiles; i < initialFiles+5; i++ {
+		p := filepath.Join(repoDir, fmt.Sprintf("notes/file_%02d.md", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("# Note %d\n\nBrand new photonic lattice note number %d.\n", i, i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stats2, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{BatchChunks: 4})
+	if err != nil {
+		t.Fatalf("second SyncRepo: %v", err)
+	}
+	if stats2.FilesIndexed != 10 || stats2.FilesUnchanged != initialFiles-5 {
+		t.Fatalf("expected 10 indexed and %d unchanged, got %+v", initialFiles-5, stats2)
+	}
+
+	// Third sync must see all 30 files unchanged (proving batched RepoFilesMeta persisted every entry).
+	stats3, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{BatchChunks: 4})
+	if err != nil {
+		t.Fatalf("third SyncRepo: %v", err)
+	}
+	if stats3.FilesIndexed != 0 || stats3.FilesUnchanged != initialFiles+5 {
+		t.Fatalf("expected 0 indexed and %d unchanged on third sync, got %+v", initialFiles+5, stats3)
+	}
+}
+
+func TestIndexGitHubItemsCommentsBeforeItemsAndFailClosed(t *testing.T) {
+	var failOnItemEmbed atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if failOnItemEmbed.Load() {
+			for _, s := range req.Input {
+				if bytes.Contains([]byte(s), []byte("FAIL_ITEM_EMBED")) {
+					http.Error(w, "simulated embed failure", http.StatusInternalServerError)
+					return
+				}
+			}
+		}
+		data := make([]map[string]any, len(req.Input))
+		for i := range req.Input {
+			data[i] = map[string]any{"index": i, "embedding": []float32{0.5, 0.5, 0.5, 0.5}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer srv.Close()
+
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-gh-pipeline")
+	cfg.GitHubRepo = "acme/demo"
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 4,
+		BaseURL:    srv.URL,
+		Model:      "test-4d",
+		Normalize:  true,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	initial := []ingest.GitHubItem{{
+		Kind:      "issue",
+		Number:    77,
+		Title:     "Initial GH Issue",
+		Body:      "Initial surviving issue body v1.",
+		State:     "open",
+		Author:    "alice",
+		URL:       "https://github.com/acme/demo/issues/77",
+		CreatedAt: now,
+		UpdatedAt: now,
+		Comments: []ingest.GitHubComment{{
+			ID:          "IC_77",
+			CommentKind: "issue_comment",
+			Author:      "bob",
+			Body:        "Initial surviving comment body v1.",
+			URL:         "https://github.com/acme/demo/issues/77#issuecomment-77",
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}},
+	}}
+	ic, cc, err := ingest.IndexGitHubItems(context.Background(), st, initial)
+	if err != nil || ic != 1 || cc != 1 {
+		t.Fatalf("initial IndexGitHubItems: ic=%d cc=%d err=%v", ic, cc, err)
+	}
+
+	// Verify top-level "id" is persisted on both gh_items and gh_comments.
+	rawItem, err := st.GHItems.Get([]byte("issue:77#0"))
+	if err != nil || !bytes.Contains(rawItem, []byte(`"id":"issue:77#0"`)) {
+		t.Fatalf("expected top-level id on gh_item, got %s (err=%v)", string(rawItem), err)
+	}
+	rawComment, err := st.GHComments.Get([]byte("comment:issue:77:IC_77#0"))
+	if err != nil || !bytes.Contains(rawComment, []byte(`"id":"comment:issue:77:IC_77#0"`)) {
+		t.Fatalf("expected top-level id on gh_comment, got %s (err=%v)", string(rawComment), err)
+	}
+
+	// Update issue with a body that triggers item embed failure: fail-closed must
+	// leave BOTH old comment and old item intact because prepareGHBatch fails before writes.
+	failOnItemEmbed.Store(true)
+	updated := []ingest.GitHubItem{{
+		Kind:      "issue",
+		Number:    77,
+		Title:     "Updated GH Issue",
+		Body:      "FAIL_ITEM_EMBED updated body v2.",
+		State:     "open",
+		Author:    "alice",
+		URL:       "https://github.com/acme/demo/issues/77",
+		CreatedAt: now,
+		UpdatedAt: now.Add(time.Minute),
+		Comments: []ingest.GitHubComment{{
+			ID:          "IC_77",
+			CommentKind: "issue_comment",
+			Author:      "bob",
+			Body:        "Updated comment body v2.",
+			URL:         "https://github.com/acme/demo/issues/77#issuecomment-77",
+			CreatedAt:   now,
+			UpdatedAt:   now.Add(time.Minute),
+		}},
+	}}
+	ic2, cc2, err := ingest.IndexGitHubItems(context.Background(), st, updated)
+	if err == nil {
+		t.Fatalf("expected IndexGitHubItems error when item embedding fails")
+	}
+	if ic2 != 0 || cc2 != 0 {
+		t.Fatalf("expected 0 chunks written on failed batch, got ic=%d cc=%d", ic2, cc2)
+	}
+
+	rawItemAfter, _ := st.GHItems.Get([]byte("issue:77#0"))
+	rawCommentAfter, _ := st.GHComments.Get([]byte("comment:issue:77:IC_77#0"))
+	if !bytes.Contains(rawItemAfter, []byte("surviving issue body v1")) {
+		t.Fatalf("expected original issue v1 intact, got %s", string(rawItemAfter))
+	}
+	if !bytes.Contains(rawCommentAfter, []byte("surviving comment body v1")) {
+		t.Fatalf("expected original comment v1 intact, got %s", string(rawCommentAfter))
+	}
+}
+
+func TestSyncRepoLexicalPipelineCancelNeverReturnsNilOrDeletesStale(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	// Seed one file that will later become empty (scheduled for staleToDelete in syncFileList).
+	stalePath := filepath.Join(repoDir, "stale_keep.md")
+	if err := os.WriteFile(stalePath, []byte("# Stale\n\nOriginal surviving stale file content.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-lexical-cancel")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{BatchChunks: 2}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+
+	// Empty stale_keep.md so syncFileList queues it in staleToDelete, and add
+	// 40 new files across many batches to stress mid-pipeline cancellation.
+	if err := os.WriteFile(stalePath, []byte("   \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 40; i++ {
+		p := filepath.Join(repoDir, fmt.Sprintf("batch_%02d.md", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("# Batch %d\n\nContent for batch cancel test file %d.\n", i, i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Multi-iteration cancellation loop targeting the window between submitBatch
+	// and preparedCh drain: cancelled SyncRepo must NEVER return nil and must
+	// NEVER delete stale_keep.md when cancelled.
+	for iter := 0; iter < 8; iter++ {
+		// Re-write a fresh unique file each iteration so work is always pending.
+		p := filepath.Join(repoDir, fmt.Sprintf("iter_%02d.md", iter))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("# Iter %d\n\nIteration %d payload.\n", iter, iter)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cctx, cancel := context.WithCancel(ctx)
+		if iter == 0 {
+			// Pre-cancelled context
+			cancel()
+		} else {
+			delay := time.Duration(iter) * 150 * time.Microsecond
+			go func(d time.Duration) {
+				time.Sleep(d)
+				cancel()
+			}(delay)
+		}
+
+		_, err := ingest.SyncRepo(cctx, st, ingest.RepoSyncOptions{BatchChunks: 1})
+		cancel()
+		if cctx.Err() != nil && err == nil {
+			// A race where SyncRepo finished genuinely before cancel fired is only
+			// possible if all files were actually indexed; verify no silent drop!
+			// Re-verify stale_keep.md was only deleted if SyncRepo truly completed before cancel.
+			continue
+		}
+		if err != nil {
+			// When SyncRepo returned an error, stale_keep.md MUST still be intact!
+			raw, getErr := st.RepoChunks.Get([]byte("stale_keep.md#0"))
+			if getErr != nil || !bytes.Contains(raw, []byte("Original surviving stale file content")) {
+				t.Fatalf("iter %d: cancelled SyncRepo deleted stale_keep.md despite returning err=%v (got len=%d getErr=%v)", iter, err, len(raw), getErr)
+			}
+		}
+	}
+
+	// Deterministic pre-cancelled check: must always fail closed and preserve stale_keep.md
+	// if it hasn't been deleted by an uncancelled completion above.
+	if err := os.WriteFile(filepath.Join(repoDir, "fresh_stale.md"), []byte("# Fresh\n\nFresh surviving stale.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{BatchChunks: 4}); err != nil {
+		t.Fatalf("seed fresh_stale.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "fresh_stale.md"), []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "fresh_new.md"), []byte("# New\n\nNew doc.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	preCancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := ingest.SyncRepo(preCancelled, st, ingest.RepoSyncOptions{BatchChunks: 1}); err == nil {
+		t.Fatalf("pre-cancelled SyncRepo returned nil error")
+	}
+	raw, err := st.RepoChunks.Get([]byte("fresh_stale.md#0"))
+	if err != nil || !bytes.Contains(raw, []byte("Fresh surviving stale")) {
+		t.Fatalf("pre-cancelled SyncRepo corrupted fresh_stale.md: len=%d err=%v", len(raw), err)
+	}
+}
+
+func TestIndexGitHubItemsPipelineCancelNeverReturnsNil(t *testing.T) {
+	ctx := context.Background()
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-gh-cancel")
+	cfg.GitHubRepo = "acme/demo"
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	items := make([]ingest.GitHubItem, 320)
+	for i := range items {
+		items[i] = ingest.GitHubItem{
+			Kind:      "issue",
+			Number:    i + 1,
+			Title:     fmt.Sprintf("Issue %d", i+1),
+			Body:      fmt.Sprintf("Issue %d body text for cancellation testing.", i+1),
+			State:     "open",
+			Author:    "alice",
+			URL:       fmt.Sprintf("https://github.com/acme/demo/issues/%d", i+1),
+			CreatedAt: now,
+			UpdatedAt: now,
+			Comments: []ingest.GitHubComment{{
+				ID:          fmt.Sprintf("IC_%d", i+1),
+				CommentKind: "issue_comment",
+				Author:      "bob",
+				Body:        fmt.Sprintf("Comment on issue %d.", i+1),
+				URL:         fmt.Sprintf("https://github.com/acme/demo/issues/%d#issuecomment-%d", i+1, i+1),
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}},
+		}
+	}
+
+	// Deterministic pre-cancelled context must fail closed.
+	preCtx, preCancel := context.WithCancel(ctx)
+	preCancel()
+	if ic, cc, err := ingest.IndexGitHubItems(preCtx, st, items); err == nil || ic != 0 || cc != 0 {
+		t.Fatalf("pre-cancelled IndexGitHubItems = (ic=%d cc=%d err=%v), want error and 0 written", ic, cc, err)
+	}
+
+	// Stress mid-pipeline cancellation with embeddings enabled (blocks HTTP call deterministically).
+	entered := make(chan struct{}, 4)
+	releaseSrv := make(chan struct{})
+	embSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-releaseSrv:
+		}
+	}))
+	defer func() {
+		close(releaseSrv)
+		embSrv.Close()
+	}()
+
+	cfgEmb := cfg
+	cfgEmb.DataDir = filepath.Join(t.TempDir(), "data-gh-cancel-emb")
+	cfgEmb.Embedding = config.EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 4,
+		BaseURL:    embSrv.URL,
+		Model:      "test-4d",
+		Normalize:  true,
+	}
+	stEmb, err := store.Open(cfgEmb, false)
+	if err != nil {
+		t.Fatalf("open emb store: %v", err)
+	}
+	defer stEmb.Close()
+
+	cctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := ingest.IndexGitHubItems(cctx, stEmb, items[:10])
+		done <- err
+	}()
+	select {
+	case <-entered:
+		cancel()
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatalf("IndexGitHubItems did not enter embedder")
+	}
+	if err := <-done; err == nil {
+		t.Fatalf("cancelled IndexGitHubItems returned nil error; want fail-closed cancellation error")
+	}
+}

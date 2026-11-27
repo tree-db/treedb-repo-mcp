@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2362,7 +2363,11 @@ func TestHighDFNativePhraseSearchNoFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	defer st.Close()
+	defer func() {
+		if st != nil {
+			_ = st.Close()
+		}
+	}()
 
 	const distractorCount = 4300
 	const batchSize = 256
@@ -2575,4 +2580,518 @@ func TestHighDFNativePhraseSearchNoFallback(t *testing.T) {
 	if rGo.HybridStats == nil || rGo.HybridStats.TextBlockMaxFallbacks != 0 || rGo.HybridStats.FullDocumentScanFallbacks != 0 || rGo.HybridStats.TextPostingBlocksVisited == 0 {
 		t.Fatalf("expected Block-Max execution with zero fallbacks on filtered go phrase search, got %+v", rGo.HybridStats)
 	}
+}
+
+func TestSearchVectorModeQuantizedRerankAndExact(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	ghSrv := mockGitHubGraphQLServer(t)
+	defer ghSrv.Close()
+	embSrv := mockOpenAIEmbedServer(t)
+	defer embSrv.Close()
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-vector-modes")
+	cfg.GitHubRepo = "acme/demo-repo"
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 4,
+		BaseURL:    embSrv.URL,
+		Model:      "test-embed-4d",
+		Normalize:  true,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() {
+		if st != nil {
+			_ = st.Close()
+		}
+	}()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	ghClient := &ingest.GitHubClient{Endpoint: ghSrv.URL, Token: "t", HTTPClient: ghSrv.Client()}
+	if _, err := ingest.SyncGitHub(ctx, st, ghClient, false); err != nil {
+		t.Fatalf("SyncGitHub: %v", err)
+	}
+
+	verifyModes := func(label string, s *store.Store) {
+		t.Helper()
+		eng := search.NewEngine(s)
+
+		for _, vMode := range []string{"", config.VectorModeQuantizedRerank, config.VectorModeExact} {
+			for _, mode := range []string{"vector", "hybrid"} {
+				codeRes, err := eng.SearchCode(ctx, search.CodeOptions{
+					Query:      "elastic electron carrier",
+					Mode:       mode,
+					VectorMode: vMode,
+					TopK:       5,
+				})
+				if err != nil {
+					t.Fatalf("%s SearchCode(mode=%s vector_mode=%q): %v", label, mode, vMode, err)
+				}
+				if len(codeRes.Hits) == 0 {
+					t.Fatalf("%s SearchCode(mode=%s vector_mode=%q) returned 0 hits", label, mode, vMode)
+				}
+				if codeRes.HybridStats == nil {
+					t.Fatalf("%s SearchCode(mode=%s vector_mode=%q) missing HybridStats", label, mode, vMode)
+				}
+				if codeRes.HybridStats.EmbeddingOutputBytes != 0 {
+					t.Fatalf("%s SearchCode expected EmbeddingOutputBytes==0, got %d", label, codeRes.HybridStats.EmbeddingOutputBytes)
+				}
+				if vMode == config.VectorModeExact {
+					if codeRes.HybridStats.VectorQuantizedScoreCalls != 0 {
+						t.Fatalf("%s SearchCode exact mode must not invoke quantized scorer, got %+v", label, codeRes.HybridStats)
+					}
+				} else {
+					if codeRes.HybridStats.VectorQuantizedScoreCalls == 0 || codeRes.HybridStats.VectorQuantizedRerankExactScoreCalls == 0 {
+						t.Fatalf("%s SearchCode quantized_rerank mode expected quantized+rerank score calls > 0, got %+v", label, codeRes.HybridStats)
+					}
+				}
+
+				ghRes, err := eng.SearchGitHub(ctx, search.GitHubOptions{
+					Query:      "elastic electron chsh",
+					Scope:      "all",
+					Mode:       mode,
+					VectorMode: vMode,
+					TopK:       5,
+				})
+				if err != nil {
+					t.Fatalf("%s SearchGitHub(mode=%s vector_mode=%q): %v", label, mode, vMode, err)
+				}
+				if len(ghRes.Hits) == 0 {
+					t.Fatalf("%s SearchGitHub(mode=%s vector_mode=%q) returned 0 hits", label, mode, vMode)
+				}
+
+				uRes, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+					Query:      "elastic electron",
+					Mode:       mode,
+					VectorMode: vMode,
+					TopK:       5,
+				})
+				if err != nil {
+					t.Fatalf("%s SearchUnified(mode=%s vector_mode=%q): %v", label, mode, vMode, err)
+				}
+				if len(uRes.Hits) == 0 {
+					t.Fatalf("%s SearchUnified(mode=%s vector_mode=%q) returned 0 hits", label, mode, vMode)
+				}
+			}
+		}
+
+		// Invalid vector_mode must fail closed on all three entry points.
+		if _, err := eng.SearchCode(ctx, search.CodeOptions{Query: "electron", Mode: "hybrid", VectorMode: "quantized_only"}); err == nil {
+			t.Fatalf("%s expected SearchCode error for invalid vector_mode", label)
+		}
+		if _, err := eng.SearchGitHub(ctx, search.GitHubOptions{Query: "electron", Mode: "hybrid", VectorMode: "bogus"}); err == nil {
+			t.Fatalf("%s expected SearchGitHub error for invalid vector_mode", label)
+		}
+		if _, err := eng.SearchUnified(ctx, search.UnifiedOptions{Query: "electron", Mode: "hybrid", VectorMode: "bogus"}); err == nil {
+			t.Fatalf("%s expected SearchUnified error for invalid vector_mode", label)
+		}
+	}
+
+	verifyModes("rw", st)
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st = nil
+
+	roSt, err := store.Open(cfg, true)
+	if err != nil {
+		t.Fatalf("reopen RO: %v", err)
+	}
+	defer roSt.Close()
+	verifyModes("ro_reopen", roSt)
+}
+
+func TestSearchUnifiedEmbedsQueryOnce(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	ghSrv := mockGitHubGraphQLServer(t)
+	defer ghSrv.Close()
+
+	var embedRequests atomic.Int32
+	embSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		embedRequests.Add(1)
+		var req struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		data := make([]map[string]any, len(req.Input))
+		for i := range req.Input {
+			data[i] = map[string]any{"index": i, "embedding": []float32{0.9, 0.2, 0.1, 0.1}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer embSrv.Close()
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-embed-once")
+	cfg.GitHubRepo = "acme/demo-repo"
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 4,
+		BaseURL:    embSrv.URL,
+		Model:      "test-embed-4d",
+		Normalize:  true,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ghClient := &ingest.GitHubClient{Endpoint: ghSrv.URL, Token: "t", HTTPClient: ghSrv.Client()}
+	if _, err := ingest.SyncGitHub(ctx, st, ghClient, false); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := search.NewEngine(st)
+
+	// 1. Unified across all 4 sources in hybrid mode must embed query exactly once.
+	embedRequests.Store(0)
+	resAll, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+		Query: "elastic electron chsh",
+		Mode:  "hybrid",
+		TopK:  10,
+	})
+	if err != nil || len(resAll.Hits) == 0 {
+		t.Fatalf("SearchUnified(all): hits=%d err=%v", len(resAll.Hits), err)
+	}
+	if got := embedRequests.Load(); got != 1 {
+		t.Fatalf("SearchUnified(all) invoked embedder %d times, want 1", got)
+	}
+
+	// 2. Unified across ["issues", "prs"] (2 concurrent GitHub sub-scopes) in vector mode must embed exactly once.
+	embedRequests.Store(0)
+	resSubset, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+		Query:   "elastic electron chsh",
+		Sources: []string{"issues", "prs"},
+		Mode:    "vector",
+		TopK:    10,
+	})
+	if err != nil || len(resSubset.Hits) == 0 {
+		t.Fatalf("SearchUnified(issues,prs): hits=%d err=%v", len(resSubset.Hits), err)
+	}
+	if got := embedRequests.Load(); got != 1 {
+		t.Fatalf("SearchUnified(issues,prs) invoked embedder %d times, want 1", got)
+	}
+
+	// 3. Scope mismatch in github sync_state must fail closed BEFORE calling embedder (0 HTTP requests).
+	ghRec, ok, err := st.GetSyncState("github")
+	if err != nil || !ok {
+		t.Fatalf("GetSyncState(github): ok=%v err=%v", ok, err)
+	}
+	ghRec.EmbedFingerprint = "v1|openai_compat|different-model|4|0000000000000000"
+	if err := st.PutSyncState("github", ghRec); err != nil {
+		t.Fatal(err)
+	}
+	embedRequests.Store(0)
+	if _, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+		Query:   "elastic electron",
+		Sources: []string{"repo", "issues"},
+		Mode:    "hybrid",
+		TopK:    5,
+	}); err == nil {
+		t.Fatalf("expected SearchUnified error on github embedding fingerprint mismatch")
+	}
+	if got := embedRequests.Load(); got != 0 {
+		t.Fatalf("SearchUnified called embedder %d times despite scope mismatch; want 0", got)
+	}
+}
+
+func TestSearchExcludesEmbeddingVectorReads(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	ghSrv := mockGitHubGraphQLServer(t)
+	defer ghSrv.Close()
+	embSrv := mockOpenAIEmbedServer(t)
+	defer embSrv.Close()
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-exclude-embedding")
+	cfg.GitHubRepo = "acme/demo-repo"
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 4,
+		BaseURL:    embSrv.URL,
+		Model:      "test-embed-4d",
+		Normalize:  true,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ghClient := &ingest.GitHubClient{Endpoint: ghSrv.URL, Token: "t", HTTPClient: ghSrv.Client()}
+	if _, err := ingest.SyncGitHub(ctx, st, ghClient, false); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := search.NewEngine(st)
+
+	checkZeroEmbedBytes := func(label string, res search.Response, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s failed: %v", label, err)
+		}
+		if len(res.Hits) == 0 {
+			t.Fatalf("%s returned 0 hits", label)
+		}
+		if res.HybridStats != nil && res.HybridStats.EmbeddingOutputBytes != 0 {
+			t.Fatalf("%s expected EmbeddingOutputBytes==0, got %d", label, res.HybridStats.EmbeddingOutputBytes)
+		}
+	}
+
+	res, err := eng.SearchCode(ctx, search.CodeOptions{Query: "elastic electron", Mode: "lexical", Explain: true})
+	checkZeroEmbedBytes("SearchCode lexical+explain", res, err)
+
+	res, err = eng.SearchCode(ctx, search.CodeOptions{Query: "elastic electron", Mode: "lexical", Ext: "md"})
+	checkZeroEmbedBytes("SearchCode lexical+filter", res, err)
+
+	res, err = eng.SearchCode(ctx, search.CodeOptions{Query: "elastic electron", Mode: "hybrid"})
+	checkZeroEmbedBytes("SearchCode hybrid", res, err)
+
+	res, err = eng.SearchCode(ctx, search.CodeOptions{Query: "elastic electron", Mode: "vector"})
+	checkZeroEmbedBytes("SearchCode vector", res, err)
+
+	res, err = eng.SearchGitHub(ctx, search.GitHubOptions{Query: "elastic electron", Mode: "lexical"})
+	checkZeroEmbedBytes("SearchGitHub lexical", res, err)
+
+	res, err = eng.SearchGitHub(ctx, search.GitHubOptions{Query: "elastic electron", Mode: "hybrid"})
+	checkZeroEmbedBytes("SearchGitHub hybrid", res, err)
+
+	res, err = eng.PhraseSearch(ctx, search.PhraseOptions{Phrase: "elastic electron", Explain: true})
+	checkZeroEmbedBytes("PhraseSearch explain", res, err)
+
+	res, err = eng.PhraseSearch(ctx, search.PhraseOptions{Phrase: "elastic electron", Ext: "md"})
+	checkZeroEmbedBytes("PhraseSearch filtered", res, err)
+
+	fileCtx, err := eng.GetFileContextDetailed("docs/theory.md", 0, 0, 0)
+	if err != nil || fileCtx.Status != "indexed" || len(fileCtx.Chunks) == 0 {
+		t.Fatalf("GetFileContextDetailed failed: resp=%+v err=%v", fileCtx, err)
+	}
+
+	thread, err := eng.GetGitHubThread(101, false, 0, 10)
+	if err != nil || thread.Number != 101 || len(thread.Comments) != 2 {
+		t.Fatalf("GetGitHubThread failed: thread=%+v err=%v", thread, err)
+	}
+}
+
+func TestSearchConcurrentQuantizedAndExactDuringRebuildAndGC(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	docA := filepath.Join(repoDir, "waveguide.md")
+	docB := filepath.Join(repoDir, "bell.md")
+	if err := os.WriteFile(docA, []byte("# Waveguide\n\nElastic electron photonic waveguide mode v0.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(docB, []byte("# Bell\n\nCHSH Bell correlation witness stable baseline.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-concurrent-rebuild-gc")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 32,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() {
+		if st != nil {
+			_ = st.Close()
+		}
+	}()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	eng := search.NewEngine(st)
+
+	stopReaders := make(chan struct{})
+	var readerErrs atomic.Int32
+	var readerQueries atomic.Int64
+	var wg sync.WaitGroup
+
+	for worker := 0; worker < 4; worker++ {
+		vMode := config.VectorModeQuantizedRerank
+		mode := "hybrid"
+		if worker%2 == 1 {
+			vMode = config.VectorModeExact
+			mode = "vector"
+		}
+		wg.Add(1)
+		go func(m, vm string) {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+				}
+				res, err := eng.SearchCode(ctx, search.CodeOptions{
+					Query:      "elastic electron waveguide bell",
+					Mode:       m,
+					VectorMode: vm,
+					TopK:       5,
+				})
+				if err != nil {
+					// Transient rebuild-needed window between InsertBatch and RebuildVectorIndexes
+					// is expected during active sync; any other error or panic is a failure.
+					if !strings.Contains(err.Error(), "rebuild") && !strings.Contains(err.Error(), "unavailable") {
+						readerErrs.Add(1)
+						t.Errorf("unexpected concurrent search error (mode=%s vector_mode=%s): %v", m, vm, err)
+						return
+					}
+					continue
+				}
+				if res.HybridStats != nil && res.HybridStats.EmbeddingOutputBytes != 0 {
+					readerErrs.Add(1)
+					t.Errorf("concurrent search returned non-zero EmbeddingOutputBytes=%d", res.HybridStats.EmbeddingOutputBytes)
+					return
+				}
+				readerQueries.Add(1)
+			}
+		}(mode, vMode)
+	}
+
+	for cycle := 1; cycle <= 3; cycle++ {
+		if err := os.WriteFile(docA, []byte(fmt.Sprintf("# Waveguide\n\nElastic electron photonic waveguide mode v%d.\n", cycle)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			close(stopReaders)
+			wg.Wait()
+			t.Fatalf("cycle %d SyncRepo: %v", cycle, err)
+		}
+		if _, err := st.Maintain(ctx, false, false); err != nil {
+			close(stopReaders)
+			wg.Wait()
+			t.Fatalf("cycle %d Maintain: %v", cycle, err)
+		}
+	}
+
+	close(stopReaders)
+	wg.Wait()
+
+	if readerErrs.Load() != 0 {
+		t.Fatalf("observed %d unexpected concurrent search errors", readerErrs.Load())
+	}
+	if readerQueries.Load() == 0 {
+		t.Fatalf("expected concurrent readers to complete queries")
+	}
+
+	// Post-rebuild steady state must succeed cleanly in both modes.
+	for _, vm := range []string{config.VectorModeQuantizedRerank, config.VectorModeExact} {
+		res, err := eng.SearchCode(ctx, search.CodeOptions{
+			Query:      "elastic electron waveguide",
+			Mode:       "hybrid",
+			VectorMode: vm,
+			TopK:       5,
+		})
+		if err != nil || len(res.Hits) == 0 {
+			t.Fatalf("post-rebuild SearchCode(vector_mode=%s): hits=%d err=%v", vm, len(res.Hits), err)
+		}
+	}
+}
+
+func TestSearchUnifiedHybridWithEmptyGitHub(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-empty-gh-unified")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 32,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() {
+		if st != nil {
+			_ = st.Close()
+		}
+	}()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	// Note: GitHub collections (gh_items, gh_comments) intentionally have 0 rows
+	// and have never had SyncGitHub called (the --no-github case).
+	verifyEmptyGH := func(label string, s *store.Store) {
+		t.Helper()
+		eng := search.NewEngine(s)
+		for _, mode := range []string{"hybrid", "vector"} {
+			for _, vMode := range []string{config.VectorModeQuantizedRerank, config.VectorModeExact} {
+				res, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+					Query:      "elastic electron carrier",
+					Mode:       mode,
+					VectorMode: vMode,
+					TopK:       5,
+				})
+				if err != nil {
+					t.Fatalf("%s SearchUnified(mode=%s vector_mode=%s) with empty GitHub failed: %v", label, mode, vMode, err)
+				}
+				if len(res.Hits) == 0 {
+					t.Fatalf("%s SearchUnified(mode=%s vector_mode=%s) with empty GitHub returned 0 hits", label, mode, vMode)
+				}
+				for _, h := range res.Hits {
+					if h.Source != "repo" {
+						t.Fatalf("%s expected only repo hits when GitHub is empty, got %+v", label, h)
+					}
+				}
+			}
+		}
+	}
+	verifyEmptyGH("rw", st)
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st = nil
+	roSt, err := store.Open(cfg, true)
+	if err != nil {
+		t.Fatalf("reopen RO: %v", err)
+	}
+	defer roSt.Close()
+	verifyEmptyGH("ro", roSt)
 }

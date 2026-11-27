@@ -69,3 +69,70 @@ func TestDefaultConfigEnablesGitPollAndValidatesArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddingConfigValidationFingerprintAndOptionsMap(t *testing.T) {
+	base := EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 768,
+		BaseURL:    "http://127.0.0.1:8080/v1",
+		Model:      "nomic-embed",
+		Normalize:  true,
+	}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("base.Validate(): %v", err)
+	}
+	if got := base.EffectiveEncodingFormat(); got != EncodingFormatFloat {
+		t.Fatalf("default EffectiveEncodingFormat = %q, want %q", got, EncodingFormatFloat)
+	}
+	if got := base.EffectiveVectorMode(); got != VectorModeQuantizedRerank {
+		t.Fatalf("default EffectiveVectorMode = %q, want %q", got, VectorModeQuantizedRerank)
+	}
+
+	opts := base.OptionsMap()
+	if opts["batch_size"] != "128" {
+		t.Fatalf("default openai_compat batch_size = %q, want 128", opts["batch_size"])
+	}
+	if _, exists := opts["encoding_format"]; exists {
+		t.Fatalf("expected encoding_format omitted by default, got %q", opts["encoding_format"])
+	}
+
+	withBase64Exact := base
+	withBase64Exact.EncodingFormat = EncodingFormatBase64
+	withBase64Exact.VectorMode = VectorModeExact
+	withBase64Exact.BatchSize = 64
+	if err := withBase64Exact.Validate(); err != nil {
+		t.Fatalf("withBase64Exact.Validate(): %v", err)
+	}
+	if withBase64Exact.Fingerprint() != base.Fingerprint() {
+		t.Fatalf("EncodingFormat/VectorMode must not change Fingerprint(): got %q vs %q", withBase64Exact.Fingerprint(), base.Fingerprint())
+	}
+	opts64 := withBase64Exact.OptionsMap()
+	if opts64["encoding_format"] != EncodingFormatBase64 {
+		t.Fatalf("expected encoding_format=base64 in OptionsMap, got %+v", opts64)
+	}
+	if opts64["batch_size"] != "64" {
+		t.Fatalf("expected explicit batch_size=64, got %q", opts64["batch_size"])
+	}
+
+	withFloat := base
+	withFloat.ExtraOptions = map[string]string{"encoding_format": EncodingFormatBase64}
+	withFloat.EncodingFormat = EncodingFormatFloat
+	if err := withFloat.Validate(); err != nil {
+		t.Fatalf("withFloat.Validate(): %v", err)
+	}
+	if _, exists := withFloat.OptionsMap()["encoding_format"]; exists {
+		t.Fatalf("expected explicit float encoding_format to override ExtraOptions, got %+v", withFloat.OptionsMap())
+	}
+
+	badEncoding := base
+	badEncoding.EncodingFormat = "protobuf"
+	if err := badEncoding.Validate(); err == nil {
+		t.Fatalf("expected error for unsupported encoding_format")
+	}
+
+	badVectorMode := base
+	badVectorMode.VectorMode = "quantized_only"
+	if err := badVectorMode.Validate(); err == nil {
+		t.Fatalf("expected error for unsupported vector_mode")
+	}
+}
