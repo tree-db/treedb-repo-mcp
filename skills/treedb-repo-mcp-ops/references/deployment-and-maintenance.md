@@ -13,6 +13,9 @@
 | `--http` | — | *(disabled)* | Streamable HTTP bind address (e.g. `127.0.0.1:7337`) |
 | `--no-github` | — | `false` | Disable GitHub indexing/polling |
 | `--no-watch` | — | `false` | Disable `fsnotify` filesystem watcher |
+| `--git-poll` | — | `60s` | Periodic safe `git fetch` + `merge --ff-only` interval in daemon mode for clean checkouts (`0` disables) |
+| `--git-remote` | — | *(branch upstream or `origin`)* | Optional git remote name to fetch when `--git-poll` is enabled |
+| `--git-branch` | — | *(current branch upstream)* | Optional git branch to track when `--git-poll` is enabled |
 | `--gh-poll` | — | `60s` | GitHub incremental poll interval (`0` disables) |
 | `--watch-debounce` | — | `500ms` | Filesystem change debounce window |
 | `--maintain-interval` | — | `15m` | Periodic `MaintainTextIndexes` sealing/compaction (`0` disables) |
@@ -225,4 +228,50 @@ nohup setsid "${BIN_DIR}/treedb-repo-mcp" daemon \
   </dev/null >>"$LOG" 2>&1 &
 ```
 
-Delete `${DB_DIR}.bak` and `${BIN_DIR}/treedb-repo-mcp.bak` only after `/health`, cold `status`, and a live `phrase_search` pass.
+Delete `${DB_DIR}.bak` and `${BIN_DIR}/treedb-repo-mcp.bak` only after `/health`, cold `status`, open-FD/disk checks, and a live `phrase_search` pass.
+
+## Live `/status`, Open-FD, and Disk-Footprint Checks
+
+```sh
+# 1. Verify /status git-poll and collection telemetry (empty strings / zero counters are omitted via json omitempty)
+curl -fsS "http://${HTTP_ADDR}/status" | jq '{
+  head: .current_head_sha,
+  disk_usage_bytes: .disk_usage_bytes,
+  daemon: {
+    watching: .daemon.watching,
+    watch_degraded: (.daemon.watch_degraded // false),
+    git_polling: (.daemon.git_polling // false),
+    git_pulls_applied: (.daemon.git_pulls_applied // 0),
+    last_git_poll: (.daemon.last_git_poll // ""),
+    last_git_skip: (.daemon.last_git_skip // ""),
+    last_git_error: (.daemon.last_git_error // "")
+  },
+  collections: [.collections[] | {name: .collection, blocks: .posting_blocks, sealed: .sealed_posting_blocks, micro: .micro_posting_blocks, delta: .delta_posting_blocks, stale: .stale_postings}]
+}'
+
+# 2. Check disk footprint breakdown
+du -sh "$DB_DIR" "$DB_DIR/treedb/maindb" "$DB_DIR/treedb/maindb"/* 2>/dev/null || du -sh "$DB_DIR"
+
+# 3. On Linux, check open FDs for the daemon serving $DB_DIR and ensure zero "(deleted)" handles remain after maintenance
+PID=$(python3 - "$DB_DIR" <<'PY'
+import os, sys
+want_db = os.path.realpath(sys.argv[1])
+for pid in os.listdir("/proc") if os.path.isdir("/proc") else []:
+    if not pid.isdigit():
+        continue
+    try:
+        argv = [a for a in open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", "replace").split("\0") if a]
+    except OSError:
+        continue
+    if argv and os.path.basename(argv[0]) == "treedb-repo-mcp" and "daemon" in argv[1:3]:
+        for i, arg in enumerate(argv):
+            if (arg == "--data-dir" and i + 1 < len(argv) and os.path.realpath(argv[i + 1]) == want_db) or (arg.startswith("--data-dir=") and os.path.realpath(arg.split("=", 1)[1]) == want_db):
+                print(pid)
+                raise SystemExit(0)
+PY
+)
+if [ -n "$PID" ] && [ -d "/proc/$PID/fd" ]; then
+  echo "total_fds=$(ls -1 "/proc/$PID/fd" | wc -l)"
+  echo "deleted_fds=$(ls -l "/proc/$PID/fd" | grep -c '(deleted)' || true)"
+fi
+```

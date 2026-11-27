@@ -135,6 +135,26 @@ func NewEngine(st *store.Store) *Engine {
 	return &Engine{store: st}
 }
 
+func searchHybridWithRetry(col *collections.Collection, opts collections.HybridSearchOptions) (collections.HybridSearchResponse, error) {
+	const maxAttempts = 3
+	var (
+		resp collections.HybridSearchResponse
+		err  error
+	)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if opts.Context != nil {
+			if ctxErr := opts.Context.Err(); ctxErr != nil {
+				return collections.HybridSearchResponse{}, ctxErr
+			}
+		}
+		resp, err = col.SearchHybrid(opts)
+		if err == nil || !errors.Is(err, collections.ErrHybridSearchStaleIndex) {
+			return resp, err
+		}
+	}
+	return resp, err
+}
+
 func normalizeTopK(k int) int {
 	if k <= 0 {
 		return 10
@@ -337,7 +357,7 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 		}
 	}
 
-	hResp, err := e.store.RepoChunks.SearchHybrid(hOpts)
+	hResp, err := searchHybridWithRetry(e.store.RepoChunks, hOpts)
 	if err != nil {
 		return resp, err
 	}
@@ -695,7 +715,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		hOpts.ScalarFilter = buildScalarFilter(leaves)
 		hOpts.ScalarFilterStrategy = collections.HybridScalarFilterStrategyIndexStatePostfilter
 	}
-	hResp, err := col.SearchHybrid(hOpts)
+	hResp, err := searchHybridWithRetry(col, hOpts)
 	if err != nil {
 		return resp, err
 	}
@@ -1093,7 +1113,7 @@ func (e *Engine) runCollectionHybrid(
 		hOpts.ScalarFilter = buildScalarFilter(leaves)
 		hOpts.ScalarFilterStrategy = collections.HybridScalarFilterStrategyIndexStatePostfilter
 	}
-	return col.SearchHybrid(hOpts)
+	return searchHybridWithRetry(col, hOpts)
 }
 
 type repoChunkDoc struct {

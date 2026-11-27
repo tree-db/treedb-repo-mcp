@@ -13,9 +13,9 @@ Use this skill when:
 
 - cloning, building, or upgrading `snissn/treedb-repo-mcp`;
 - indexing a new repository (with or without GitHub issues/PRs/comments, and with or without embeddings);
-- running the realtime sync daemon (`fsnotify` + GitHub poller + Unix socket / Streamable HTTP) and connecting MCP clients;
+- running the realtime sync daemon (`fsnotify` + default-on safe remote git fast-forward poller + GitHub poller + Unix socket / Streamable HTTP) and connecting MCP clients;
 - upgrading the binary or TreeDB format with an atomic zero-data-loss DB regeneration;
-- monitoring O(1) index health, running maintenance, or troubleshooting watcher/auth/storage errors.
+- monitoring O(1) index health, open-FD and disk-footprint hygiene, running maintenance, or troubleshooting watcher/git-poll/auth/storage errors.
 
 Do not use this skill for:
 
@@ -71,26 +71,38 @@ nohup setsid /path/to/bin/treedb-repo-mcp daemon \
   </dev/null >>/path/to/daemon.log 2>&1 &
 ```
 
+- **Default-on remote git fast-forward polling**: `daemon` runs safe `git fetch` + `merge --ff-only` every `--git-poll` (`60s` by default; pass `--git-poll 0` to disable, or override upstream with `--git-remote` / `--git-branch`). It automatically skips without mutating the worktree if the checkout is dirty, detached, or diverged, and surfaces skip/error reasons on `/status`.
 - **Carry embedding config across every command**: `treedb-repo-mcp` reads `EmbeddingConfig` strictly from the current invocation's `--embed-*` flags or `TREEDB_MCP_EMBED_*` environment variables (it does not reload embedder URL/model/API-key settings from disk). If embeddings were enabled in Step 2, pass the exact same `--embed-*` flags (or export `TREEDB_MCP_EMBED_*` plus your API key env var) to `daemon`, `sync`, and `mcp`.
 - **Network safety**: bind `--http 127.0.0.1:7337` by default; bind `0.0.0.0:7337` only on a trusted LAN or behind authentication, since `/mcp` exposes repository contents and `sync_now` without built-in auth.
 - **Socket path length**: keep `--socket` under 92 bytes (Unix `sun_path` limit).
 - **Client wiring & service units**: see [references/deployment-and-maintenance.md](references/deployment-and-maintenance.md) for Antigravity, Claude Code/Desktop, Codex, Cursor, `systemd`, and `launchd` templates.
 
-### 4. Monitor health and routine maintenance
+### 4. Monitor health, FD/disk hygiene, and routine maintenance
 
 Check `/health` and O(1) `/status` (sub-50 ms even on 880k+ posting blocks):
 
 ```sh
 curl -fsS http://127.0.0.1:7337/health
-curl -fsS http://127.0.0.1:7337/status | jq '{head: .current_head_sha, watching: .daemon.watching, degraded: .daemon.watch_degraded, collections: .collections}'
+curl -fsS http://127.0.0.1:7337/status | jq '{head: .current_head_sha, disk_bytes: .disk_usage_bytes, daemon: .daemon, collections: .collections}'
 ```
 
-Healthy post-maintenance indicators per collection:
+Healthy post-maintenance indicators:
 
-- `sealed_posting_blocks == posting_blocks`
-- `micro_posting_blocks == 0`, `delta_posting_blocks == 0`
-- `deleted_documents == 0`, `stale_postings == 0`
-- `daemon.watching == true` and `daemon.watch_degraded` absent/`false`
+- Per collection (`.collections[]`):
+  - `sealed_posting_blocks == posting_blocks`
+  - `micro_posting_blocks == 0`, `delta_posting_blocks == 0`
+  - `deleted_documents == 0`, `stale_postings == 0`
+- Daemon runtime (`.daemon`):
+  - `watching == true` and `watch_degraded` absent/`false`
+  - When `--git-poll > 0` (the default `60s`): `git_polling == true`, `last_git_poll` recent, and `last_git_skip` / `last_git_error` absent or `""` (JSON `omitempty` omits empty strings and zero counters like `git_pulls_applied` when healthy / no fast-forwards have landed yet)
+- Disk footprint and open-FD hygiene:
+  ```sh
+  du -sh /path/to/repo-db /path/to/repo-db/treedb/maindb/*
+  # On Linux, confirm bounded FDs and zero unlinked "(deleted)" value-log handles after maintenance:
+  ls -l "/proc/$PID/fd" | wc -l
+  ls -l "/proc/$PID/fd" | grep -c '(deleted)' || true
+  ```
+  Confirm `0` `(deleted)` FDs after maintenance/GC, bounded total FDs that do not grow across repeated maintenance cycles, and expected on-disk footprint (`index.db` + `value_vlog` + `leaf_vlog`).
 
 Periodic maintenance runs every `--maintain-interval` (default `15m`). To force sealing/compaction immediately without restarting, invoke MCP `sync_now` with `{"repo": true, "github": true, "maintain": true}`.
 
@@ -133,6 +145,8 @@ Never overwrite a live `--data-dir` in place or delete `<data-dir>/gh-cache/item
 | Symptom | Likely Cause | Fix |
 | --- | --- | --- |
 | `daemon.watch_degraded: true` | Linux `fs.inotify.max_user_watches` exhausted on large directory trees | Raise `fs.inotify.max_user_watches` (e.g. `524288`) via `sysctl`; daemon falls back to periodic polling until raised |
+| `daemon.last_git_skip` or `daemon.last_git_error` populated | Checkout is dirty/detached/diverged, remote unreachable, or non-fast-forward history | Clean/reconcile the mirror checkout (`git status`, `git fetch`), or disable remote polling on active developer worktrees with `--git-poll 0` |
+| Growing `(deleted)` FDs or oversized `index.db` | Older `gomap` pin or uncompacted pre-upgrade DB | Upgrade to current `main` (with bounded value-log lanes + retired-segment reconciliation + index footprint fixes) and run Step 5 atomic regeneration |
 | `status` returns fail-closed text index error | Un-migrated pre-D3 DB layout or non-ready index | Run Step 5 atomic regeneration into `<db>.new` |
 | `open treedb ... lock` error | Second read-write `sync` or `daemon` opened on active `--data-dir` | Only one RW process may hold `--data-dir`; use `sync_now` on the running daemon or `--readonly` / `query` / `status` for RO reads |
 | GitHub sync auth or rate-limit error | Missing `GITHUB_TOKEN`/`GH_TOKEN`/`gh auth` or exhausted GraphQL points | Run `gh auth status`, export `GITHUB_TOKEN`, or pass `--gh-poll 5m` / `--no-github` |
@@ -143,7 +157,8 @@ Never overwrite a live `--data-dir` in place or delete `<data-dir>/gh-cache/item
 Before declaring an install, upgrade, or regeneration complete:
 
 - [ ] Binary built cleanly from merged `main` (`go vet`, `go test -race`, zero `replace` in `go.mod`).
-- [ ] `GET /health` responds `200 OK` and cold `status` returns `< 100 ms` with `stale_postings: 0`, `micro_posting_blocks: 0`.
+- [ ] `GET /health` responds `200 OK` and cold `status` returns `< 100 ms` with `stale_postings: 0`, `micro_posting_blocks: 0`, and (when `--git-poll > 0`) `daemon.git_polling: true` with `last_git_error` / `last_git_skip` absent or `""`.
+- [ ] On Linux, `/proc/<pid>/fd` shows `0` `(deleted)` FDs and bounded total FDs across maintenance cycles, and `du -sh <db>` confirms expected disk usage.
 - [ ] Live search (`search`, `phrase_search` with zero fallback notes) passes over HTTP and/or Unix socket proxy.
 - [ ] Backup dirs (`.bak`) cleaned up only after live verification passes, and disk usage checked (`df -h`).
 
