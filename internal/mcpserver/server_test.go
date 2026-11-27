@@ -58,7 +58,8 @@ func TestDaemonRealtimeWatchAndMCPTransports(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.DataDir = filepath.Join(t.TempDir(), "data")
-	cfg.SocketPath = filepath.Join(t.TempDir(), "mcp.sock")
+	cfg.SocketPath = config.DefaultSocketPath(t.TempDir(), "mcp.sock", "")
+	t.Cleanup(func() { _ = os.Remove(cfg.SocketPath) })
 	cfg.DisableGitHub = true
 	cfg.WatchDebounce = 150 * time.Millisecond
 	cfg.MaintainInterval = 0

@@ -70,13 +70,15 @@ Call `status` once at the start of an investigation to confirm:
   - TreeDB executes native streaming Block-Max WAND phrase intersection with zero app-side fallback, even when individual terms appear in tens of thousands of documents.
   - Use `slop: 0` for exact adjacency; use `slop: 1` or `2` for light phrasing variation or to bridge a skipped oversized token (`> 256` bytes, where TreeDB preserves a position gap).
   - Scope with `collection` (`repo`, `gh_items`, `gh_comments`) plus `top_dir`/`ext` (repo) or `exclude_bots`/`state` (GitHub).
+  - Inspect `match_fields`, `match_line`..`match_end_line`, and `match_excerpt` to see whether a match came from prose vs path/heading and what exact punctuation/line break appeared. Pass `body_only: true` to exclude path/heading-only matches, `exact_literal: true` for a single-line literal substring match, and `dedupe_content: true` to collapse identical mirrored pages into `duplicate_paths`.
 
 ### 3. Reconstruct full context before citing or concluding
 
 Never rely solely on truncated search snippets:
 
-- **Files**: call `get_file_context` with `path` plus either `chunk_ordinal` (returns `ordinal-1..ordinal+1` neighbor chunks) or `start_line`/`end_line`. Note the response returns a `chunks[]` array with `start_line`, `end_line`, `heading`, and `body`.
-- **GitHub threads**: call `get_github_thread` with `number`, `exclude_bots: true`, and paginate large threads with `offset` and `limit` (default `30`).
+- **Files**: call `get_file_context` with `path` plus either `chunk_ordinal` (returns `ordinal-1..ordinal+1` neighbor chunks) or `start_line`/`end_line`. Inspect `status` (`indexed`, `excluded`, `not_found`, `unindexed`), `skip_reason` (e.g. `excluded_extension` for `.json`), `snapshot`, and `chunks[]`. For authoritative citations or excluded files, read the exact Git object directly (`git show origin/main:<path> | nl -ba`).
+- **GitHub threads**: call `get_github_thread` with `number`, `exclude_bots: true`, and paginate large threads with `offset` and `limit` (default `30`). Check `snapshot.repo` to avoid confusing similarly numbered issues across repositories.
+- **Check `stats` on search responses**: inspect `stats.unique_parents`, `stats.omitted_by_parent_cap`, `stats.truncated`, and `stats.candidate_budget_exhausted` before concluding a result set is exhaustive.
 
 ### 4. Refresh when stale (only when needed)
 

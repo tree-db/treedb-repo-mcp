@@ -20,33 +20,59 @@ import (
 // Hit is one normalized search result across repo code/docs, GitHub issues,
 // GitHub PRs, or GitHub comments/reviews.
 type Hit struct {
-	ID           string                        `json:"id"`
-	Source       string                        `json:"source"` // "repo", "issue", "pr", "comment"
-	Rank         int                           `json:"rank"`
-	Score        float64                       `json:"score"`
-	ScoreKind    string                        `json:"score_kind"`
-	Title        string                        `json:"title,omitempty"`
-	Path         string                        `json:"path,omitempty"`
-	Ext          string                        `json:"ext,omitempty"`
-	Lang         string                        `json:"lang,omitempty"`
-	Heading      string                        `json:"heading,omitempty"`
-	StartLine    int                           `json:"start_line,omitempty"`
-	EndLine      int                           `json:"end_line,omitempty"`
-	ChunkOrdinal int                           `json:"chunk_ordinal,omitempty"`
-	ChunkCount   int                           `json:"chunk_count,omitempty"`
-	Number       int                           `json:"number,omitempty"`
-	State        string                        `json:"state,omitempty"`
-	Author       string                        `json:"author,omitempty"`
-	IsBot        bool                          `json:"is_bot,omitempty"`
-	CommentKind  string                        `json:"comment_kind,omitempty"`
-	ReviewPath   string                        `json:"review_path,omitempty"`
-	ReviewLine   int                           `json:"review_line,omitempty"`
-	Labels       []string                      `json:"labels,omitempty"`
-	URL          string                        `json:"url,omitempty"`
-	UpdatedAt    string                        `json:"updated_at,omitempty"`
-	Snippet      string                        `json:"snippet"`
-	MatchedTerms []string                      `json:"matched_terms,omitempty"`
-	TextMatches  []collections.HybridTextMatch `json:"text_matches,omitempty"`
+	ID             string                        `json:"id"`
+	Source         string                        `json:"source"` // "repo", "issue", "pr", "comment"
+	Rank           int                           `json:"rank"`
+	Score          float64                       `json:"score"`
+	ScoreKind      string                        `json:"score_kind"`
+	Title          string                        `json:"title,omitempty"`
+	Path           string                        `json:"path,omitempty"`
+	Ext            string                        `json:"ext,omitempty"`
+	Lang           string                        `json:"lang,omitempty"`
+	Heading        string                        `json:"heading,omitempty"`
+	StartLine      int                           `json:"start_line,omitempty"`
+	EndLine        int                           `json:"end_line,omitempty"`
+	ChunkOrdinal   int                           `json:"chunk_ordinal,omitempty"`
+	ChunkCount     int                           `json:"chunk_count,omitempty"`
+	Number         int                           `json:"number,omitempty"`
+	State          string                        `json:"state,omitempty"`
+	Author         string                        `json:"author,omitempty"`
+	IsBot          bool                          `json:"is_bot,omitempty"`
+	CommentKind    string                        `json:"comment_kind,omitempty"`
+	ReviewPath     string                        `json:"review_path,omitempty"`
+	ReviewLine     int                           `json:"review_line,omitempty"`
+	Labels         []string                      `json:"labels,omitempty"`
+	URL            string                        `json:"url,omitempty"`
+	UpdatedAt      string                        `json:"updated_at,omitempty"`
+	Snippet        string                        `json:"snippet"`
+	MatchedTerms   []string                      `json:"matched_terms,omitempty"`
+	TextMatches    []collections.HybridTextMatch `json:"text_matches,omitempty"`
+	MatchFields    []string                      `json:"match_fields,omitempty"`
+	MatchLine      int                           `json:"match_line,omitempty"`
+	MatchEndLine   int                           `json:"match_end_line,omitempty"`
+	MatchExcerpt   string                        `json:"match_excerpt,omitempty"`
+	DuplicatePaths []string                      `json:"duplicate_paths,omitempty"`
+}
+
+// SnapshotInfo identifies the indexed repository and sync watermarks attached
+// to search and context responses so callers can verify provenance inline.
+type SnapshotInfo struct {
+	Repo           string `json:"repo,omitempty"`
+	IndexedHeadSHA string `json:"indexed_head_sha,omitempty"`
+	RepoSyncedAt   string `json:"repo_synced_at,omitempty"`
+	GitHubSyncedAt string `json:"github_synced_at,omitempty"`
+}
+
+// ResultStats reports rank, parent-collapse, post-filter, and truncation
+// counters on search responses.
+type ResultStats struct {
+	ReturnedHits             int  `json:"returned_hits"`
+	UniqueParents            int  `json:"unique_parents"`
+	CandidatesEvaluated      int  `json:"candidates_evaluated,omitempty"`
+	OmittedByParentCap       int  `json:"omitted_by_parent_cap,omitempty"`
+	OmittedByPostFilter      int  `json:"omitted_by_post_filter,omitempty"`
+	Truncated                bool `json:"truncated"`
+	CandidateBudgetExhausted bool `json:"candidate_budget_exhausted"`
 }
 
 // Response is returned by all search endpoints.
@@ -54,6 +80,8 @@ type Response struct {
 	Query       string                         `json:"query"`
 	Mode        string                         `json:"mode"`
 	ElapsedMs   float64                        `json:"elapsed_ms"`
+	Snapshot    *SnapshotInfo                  `json:"snapshot,omitempty"`
+	Stats       *ResultStats                   `json:"stats,omitempty"`
 	Hits        []Hit                          `json:"hits"`
 	Explain     *collections.TextSearchExplain `json:"explain,omitempty"`
 	HybridStats *collections.HybridSearchStats `json:"hybrid_stats,omitempty"`
@@ -101,16 +129,19 @@ type GitHubOptions struct {
 
 // PhraseOptions configures exact phrase/proximity search over TreeDB text-v2 positions.
 type PhraseOptions struct {
-	Phrase       string `json:"phrase"`
-	Slop         int    `json:"slop,omitempty"`
-	Collection   string `json:"collection,omitempty"` // "repo" (default), "gh_items", "gh_comments"
-	TopDir       string `json:"top_dir,omitempty"`
-	Ext          string `json:"ext,omitempty"`
-	ExcludeBots  bool   `json:"exclude_bots,omitempty"`
-	State        string `json:"state,omitempty"`
-	TopK         int    `json:"top_k,omitempty"`
-	MaxPerParent int    `json:"max_per_parent,omitempty"`
-	Explain      bool   `json:"explain,omitempty"`
+	Phrase        string `json:"phrase"`
+	Slop          int    `json:"slop,omitempty"`
+	Collection    string `json:"collection,omitempty"` // "repo" (default), "gh_items", "gh_comments"
+	TopDir        string `json:"top_dir,omitempty"`
+	Ext           string `json:"ext,omitempty"`
+	ExcludeBots   bool   `json:"exclude_bots,omitempty"`
+	State         string `json:"state,omitempty"`
+	BodyOnly      bool   `json:"body_only,omitempty"`
+	ExactLiteral  bool   `json:"exact_literal,omitempty"`
+	DedupeContent bool   `json:"dedupe_content,omitempty"`
+	TopK          int    `json:"top_k,omitempty"`
+	MaxPerParent  int    `json:"max_per_parent,omitempty"`
+	Explain       bool   `json:"explain,omitempty"`
 }
 
 // UnifiedOptions searches across repo files, GitHub issues, PRs, and comments concurrently.
@@ -133,6 +164,121 @@ type Engine struct {
 
 func NewEngine(st *store.Store) *Engine {
 	return &Engine{store: st}
+}
+
+func (e *Engine) currentSnapshot() *SnapshotInfo {
+	if e == nil || e.store == nil {
+		return nil
+	}
+	cfg := e.store.Config()
+	snap := &SnapshotInfo{}
+	var repoRec, ghRec store.SyncStateRecord
+	hasRepoRec := false
+	if rec, ok, err := e.store.GetSyncState("repo"); err == nil && ok {
+		repoRec = rec
+		hasRepoRec = true
+		snap.IndexedHeadSHA = rec.HeadSHA
+		if !rec.SyncedAt.IsZero() {
+			snap.RepoSyncedAt = rec.SyncedAt.UTC().Format(time.RFC3339)
+		}
+	}
+	if rec, ok, err := e.store.GetSyncState("github"); err == nil && ok {
+		ghRec = rec
+		if !rec.SyncedAt.IsZero() {
+			snap.GitHubSyncedAt = rec.SyncedAt.UTC().Format(time.RFC3339)
+		}
+	}
+	// Prefer persisted sync-state repository identity over runtime config so a
+	// store opened read-only with a different --github-repo flag still labels
+	// results with the repository that was actually indexed.
+	switch {
+	case strings.TrimSpace(ghRec.GitHubRepo) != "":
+		snap.Repo = strings.TrimSpace(ghRec.GitHubRepo)
+	case strings.TrimSpace(repoRec.GitHubRepo) != "":
+		snap.Repo = strings.TrimSpace(repoRec.GitHubRepo)
+	case strings.TrimSpace(cfg.GitHubRepo) != "":
+		snap.Repo = strings.TrimSpace(cfg.GitHubRepo)
+	case hasRepoRec && strings.TrimSpace(repoRec.RepoDir) != "":
+		snap.Repo = filepath.Base(repoRec.RepoDir)
+	case strings.TrimSpace(cfg.RepoDir) != "":
+		snap.Repo = filepath.Base(cfg.RepoDir)
+	}
+	return snap
+}
+
+func countUniqueParents(hits []Hit) int {
+	if len(hits) == 0 {
+		return 0
+	}
+	seen := make(map[string]struct{}, len(hits))
+	for _, h := range hits {
+		var key string
+		if h.Source == "repo" {
+			key = "repo:" + h.Path
+		} else if h.Number > 0 {
+			key = fmt.Sprintf("gh:%d", h.Number)
+		} else {
+			key = h.Source + ":" + h.ID
+		}
+		seen[key] = struct{}{}
+	}
+	return len(seen)
+}
+
+func buildResultStats(
+	hits []Hit,
+	candidatesEvaluated int,
+	omittedByParentCap int,
+	omittedByPostFilter int,
+	hasMoreAfterTopK bool,
+	budgetExhausted bool,
+) *ResultStats {
+	truncated := hasMoreAfterTopK || budgetExhausted
+	return &ResultStats{
+		ReturnedHits:             len(hits),
+		UniqueParents:            countUniqueParents(hits),
+		CandidatesEvaluated:      candidatesEvaluated,
+		OmittedByParentCap:       omittedByParentCap,
+		OmittedByPostFilter:      omittedByPostFilter,
+		Truncated:                truncated,
+		CandidateBudgetExhausted: budgetExhausted,
+	}
+}
+
+func hybridStatsSummary(st *collections.HybridSearchStats, candLimit int) (evaluated int, afterFilter int, collapseRej int, truncated bool, budgetHit bool) {
+	if st == nil {
+		return 0, 0, 0, false, false
+	}
+	evaluated = int(st.TextCandidatesScored)
+	if evaluated == 0 {
+		evaluated = int(st.TextCandidatesReturned)
+	}
+	if evaluated == 0 {
+		evaluated = int(st.VectorCandidatesExamined)
+	}
+	if evaluated == 0 {
+		evaluated = int(st.VectorCandidatesReturned)
+	}
+	afterFilter = int(st.CandidatesAfterFilter)
+	collapseRej = int(st.CollapseRejections)
+	blockMaxScorePruned := st.TextBlockMaxThresholds > 0 && st.TextPostingBlocksSkipped > st.TextScalarPostingBlocksSkipped
+	truncated = st.Truncated > st.CollapseRejections || blockMaxScorePruned
+	if st.CandidateBudgetStopReason == collections.HybridCandidateBudgetStopReasonRequestedBudgetReached {
+		budgetHit = true
+	}
+	if st.TextCandidatesRequested > 0 && st.TextCandidatesReturned >= st.TextCandidatesRequested {
+		budgetHit = true
+	}
+	if st.VectorCandidatesRequested > 0 && st.VectorCandidatesReturned >= st.VectorCandidatesRequested {
+		budgetHit = true
+	}
+	if candLimit > 0 && (int(st.TextCandidatesReturned) >= candLimit || int(st.VectorCandidatesReturned) >= candLimit) {
+		budgetHit = true
+	}
+	if st.ScalarFilterProbeTruncated > 0 {
+		budgetHit = true
+	}
+	return evaluated, afterFilter, collapseRej, truncated, budgetHit
 }
 
 func searchHybridWithRetry(col *collections.Collection, opts collections.HybridSearchOptions) (collections.HybridSearchResponse, error) {
@@ -279,19 +425,20 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 	filter := buildScalarFilter(leaves)
 	pathPrefix := strings.TrimSpace(opts.PathPrefix)
 
-	resp := Response{Query: opts.Query, Mode: mode, Hits: []Hit{}}
+	resp := Response{Query: opts.Query, Mode: mode, Snapshot: e.currentSnapshot(), Hits: []Hit{}}
 	op := normalizeOperator(opts.Operator)
 	qMode := normalizeQueryMode(opts.QueryMode)
 
 	// Pure lexical with Explain requested and no scalar filter/pathPrefix -> direct SearchText to surface full TextSearchExplain!
 	if mode == "lexical" && opts.Explain && filter == nil && pathPrefix == "" {
+		candLimit := max(1024, topK*32)
 		tResp, err := e.store.RepoChunks.SearchText(collections.TextSearchOptions{
 			IndexName:        store.TextIndexName,
 			Query:            opts.Query,
 			QueryMode:        qMode,
 			Operator:         op,
 			TopK:             topK * maxPerFile,
-			CandidateLimit:   max(1024, topK*32),
+			CandidateLimit:   candLimit,
 			IncludeDocuments: true,
 			Explain:          true,
 		})
@@ -300,7 +447,17 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 		}
 		resp.Explain = tResp.Explain
 		resp.TextStats = &tResp.Stats
-		resp.Hits = collapseCodeHits(decodeRepoTextResults(tResp.Results, opts.Query), topK, maxPerFile)
+		decoded := decodeRepoTextResults(tResp.Results, opts.Query)
+		collapsed, omittedCap, moreAfterTopK := collapseCodeHitsDetailed(decoded, topK, maxPerFile)
+		resp.Hits = collapsed
+		cands := int(tResp.Stats.CandidatesScored)
+		if cands == 0 {
+			cands = len(decoded)
+		}
+		budgetHit := tResp.Stats.Truncated || (candLimit > 0 && int(tResp.Stats.TextCandidatesReturned) >= candLimit)
+		blockMaxScorePruned := tResp.Stats.TextBlockMaxThresholds > 0 && tResp.Stats.TextPostingBlocksSkipped > tResp.Stats.TextScalarPostingBlocksSkipped
+		retrievalTruncated := int(tResp.Stats.CandidatesScored) > len(tResp.Results) || blockMaxScorePruned
+		resp.Stats = buildResultStats(resp.Hits, cands, omittedCap, 0, moreAfterTopK || retrievalTruncated, budgetHit)
 		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 		return resp, nil
 	}
@@ -363,24 +520,40 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 	}
 	resp.HybridStats = &hResp.Stats
 	hits := decodeRepoHybridResults(hResp.Results, opts.Query)
+	omittedPost := 0
+	moreAfterTopK := false
 	if pathPrefix != "" || (filter != nil && hOpts.Vector != nil) {
 		filtered := make([]Hit, 0, topK)
 		for _, h := range hits {
 			if pathPrefix != "" && !strings.HasPrefix(h.Path, pathPrefix) {
+				omittedPost++
 				continue
 			}
 			if filter != nil && hOpts.Vector != nil && !hitMatchesCodeOpts(h, e.store.Config(), opts) {
+				omittedPost++
+				continue
+			}
+			if len(filtered) >= topK {
+				moreAfterTopK = true
 				continue
 			}
 			h.Rank = len(filtered) + 1
 			filtered = append(filtered, h)
-			if len(filtered) >= topK {
-				break
-			}
 		}
 		hits = filtered
 	}
 	resp.Hits = hits
+	cands, afterFilter, collapseRej, hybridTrunc, budgetHit := hybridStatsSummary(&hResp.Stats, candLimit)
+	if cands == 0 {
+		cands = len(hResp.Results)
+	}
+	if !moreAfterTopK && (hybridTrunc || afterFilter > len(hResp.Results)+collapseRej) {
+		moreAfterTopK = true
+	}
+	if !moreAfterTopK && (pathPrefix != "" || (filter != nil && hOpts.Vector != nil)) && len(hResp.Results) >= hOpts.TopK {
+		moreAfterTopK = true
+	}
+	resp.Stats = buildResultStats(resp.Hits, cands, collapseRej, omittedPost, moreAfterTopK, budgetHit)
 	if opts.Explain && mode == "lexical" {
 		// Also attach lexical explain for the query terms/path diagnostics.
 		if exResp, exErr := e.store.RepoChunks.SearchText(collections.TextSearchOptions{
@@ -598,23 +771,54 @@ func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response
 		return Response{}, commentErr
 	}
 
+	rawItemStats, rawCommentStats := itemStats, commentStats
 	if itemStats == nil {
 		itemStats = commentStats
 	}
+	omittedPost := 0
+	postFilterWindowFull := false
 	if mode == "vector" || mode == "hybrid" {
+		beforeItems, beforeComments := len(itemHits), len(commentHits)
+		reqTopK := min(topK*10, 200)
+		if beforeItems >= reqTopK || beforeComments >= reqTopK {
+			postFilterWindowFull = true
+		}
 		itemHits = filterGitHubHits(itemHits, opts, scope, afterUnix, hasAfter, beforeUnix, hasBefore)
 		commentHits = filterGitHubHits(commentHits, opts, scope, afterUnix, hasAfter, beforeUnix, hasBefore)
+		omittedPost = (beforeItems - len(itemHits)) + (beforeComments - len(commentHits))
 	}
 	maxPerThread := opts.MaxPerThread
 	if maxPerThread <= 0 {
 		maxPerThread = 2
 	}
-	commentHits = collapseHitsByThread(commentHits, topK, maxPerThread)
-	merged := mergeRankedLists([][]Hit{itemHits, commentHits}, topK)
+	var omittedCap int
+	var moreComments bool
+	commentHits, omittedCap, moreComments = collapseHitsByThreadDetailed(commentHits, topK, maxPerThread)
+	merged, moreMerged := mergeRankedListsDetailed([][]Hit{itemHits, commentHits}, topK)
+	cands := 0
+	totalAfterFilter := 0
+	totalCollapseRej := 0
+	anyHybridTrunc := false
+	budgetHit := false
+	for _, st := range []*collections.HybridSearchStats{rawItemStats, rawCommentStats} {
+		ev, af, cr, tr, bh := hybridStatsSummary(st, 0)
+		cands += ev
+		totalAfterFilter += af
+		totalCollapseRej += cr
+		anyHybridTrunc = anyHybridTrunc || tr
+		budgetHit = budgetHit || bh
+	}
+	totalOmittedCap := omittedCap + totalCollapseRej
+	if cands == 0 {
+		cands = len(itemHits) + len(commentHits) + omittedCap + omittedPost
+	}
+	moreAfterTopK := moreComments || moreMerged || anyHybridTrunc || postFilterWindowFull || (totalAfterFilter > len(merged)+totalOmittedCap+omittedPost)
 	return Response{
 		Query:       opts.Query,
 		Mode:        mode,
 		ElapsedMs:   float64(time.Since(start).Microseconds()) / 1000.0,
+		Snapshot:    e.currentSnapshot(),
+		Stats:       buildResultStats(merged, cands, totalOmittedCap, omittedPost, moreAfterTopK, budgetHit),
 		Hits:        merged,
 		Explain:     itemExplain,
 		HybridStats: itemStats,
@@ -664,21 +868,34 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		return Response{}, fmt.Errorf("unsupported phrase collection %q (want repo, gh_items, or gh_comments)", opts.Collection)
 	}
 
-	resp := Response{Query: opts.Phrase, Mode: "phrase", Hits: []Hit{}}
-	phraseQ := &collections.TextSearchPhraseQuery{Query: opts.Phrase, Slop: opts.Slop}
+	resp := Response{Query: opts.Phrase, Mode: "phrase", Snapshot: e.currentSnapshot(), Hits: []Hit{}}
+	effSlop := opts.Slop
+	if opts.ExactLiteral {
+		effSlop = 0
+	}
+	phraseQ := &collections.TextSearchPhraseQuery{Query: opts.Phrase, Slop: effSlop}
 
 	maxPerParent := opts.MaxPerParent
 	if maxPerParent <= 0 {
 		maxPerParent = 2
 	}
+	needsPostFilter := opts.BodyOnly || opts.ExactLiteral || opts.DedupeContent
+	reqTopK := topK
+	if needsPostFilter {
+		reqTopK = min(max(topK*8, 64), 400)
+	}
+
+	const phraseCandLimit = 4096
+	const phraseMaxPostings = 262144
 
 	if opts.Explain && len(leaves) == 0 {
+		fetchTopK := max(reqTopK, topK*maxPerParent)
 		tResp, err := col.SearchText(collections.TextSearchOptions{
 			IndexName:          store.TextIndexName,
 			Phrase:             phraseQ,
-			TopK:               topK,
-			CandidateLimit:     4096,
-			MaxPostingsScanned: 262144,
+			TopK:               fetchTopK,
+			CandidateLimit:     phraseCandLimit,
+			MaxPostingsScanned: phraseMaxPostings,
 			IncludeDocuments:   true,
 			Explain:            true,
 		})
@@ -687,29 +904,49 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		}
 		resp.Explain = tResp.Explain
 		resp.TextStats = &tResp.Stats
-		hits := decodeTextResultsForCollection(col.Meta().Name, tResp.Results, opts.Phrase)
-		if col == e.store.RepoChunks {
-			hits = collapseCodeHits(hits, topK, maxPerParent)
-		} else if col == e.store.GHComments {
-			hits = collapseHitsByThread(hits, topK, maxPerParent)
-		}
+		hits, omittedCap, omittedPost, moreAfterTopK := decodePhraseTextResultsForCollection(col.Meta().Name, tResp.Results, opts, effSlop, topK, maxPerParent)
 		resp.Hits = hits
+		cands := int(tResp.Stats.TextPhraseCandidatesChecked)
+		if cands == 0 {
+			cands = int(tResp.Stats.CandidatesScored)
+		}
+		if cands == 0 {
+			cands = len(tResp.Results)
+		}
+		budgetHit := tResp.Stats.Truncated ||
+			tResp.Stats.TextPostingsScanned >= phraseMaxPostings ||
+			tResp.Stats.TextCandidatesReturned >= phraseCandLimit
+		// Detect retrieval window truncation independently of final hit count so
+		// post-filters that underfill topK never report an incomplete scan as exhaustive,
+		// while gating Block-Max skips on threshold activation so disjoint non-overlapping
+		// posting blocks on 0-hit / <topK queries do not falsely report truncation.
+		blockMaxScorePruned := tResp.Stats.TextBlockMaxThresholds > 0 && tResp.Stats.TextPostingBlocksSkipped > tResp.Stats.TextScalarPostingBlocksSkipped
+		retrievalTruncated := int(tResp.Stats.TextPhraseCandidatesMatched) > len(tResp.Results) ||
+			int(tResp.Stats.CandidatesScored) > len(tResp.Results) ||
+			blockMaxScorePruned ||
+			(needsPostFilter && len(tResp.Results) >= fetchTopK)
+		resp.Stats = buildResultStats(resp.Hits, cands, omittedCap, omittedPost, moreAfterTopK || retrievalTruncated, budgetHit)
 		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 		return resp, nil
 	}
 
 	hOpts := collections.HybridSearchOptions{
 		Context: ctx,
-		TopK:    topK,
+		TopK:    reqTopK,
 		Text: &collections.HybridTextQuery{
 			IndexName:          store.TextIndexName,
 			Phrase:             phraseQ,
-			CandidateLimit:     4096,
-			MaxPostingsScanned: 262144,
+			CandidateLimit:     phraseCandLimit,
+			MaxPostingsScanned: phraseMaxPostings,
 			IncludeTextMatches: true,
 		},
 		MaxChunksPerParent: maxPerParent,
 		IncludeDocuments:   true,
+	}
+	if needsPostFilter {
+		// Defer parent collapsing until after body_only / exact_literal / dedupe_content
+		// so a non-body hit on the same file does not crowd out a true body hit.
+		hOpts.MaxChunksPerParent = 0
 	}
 	if len(leaves) > 0 {
 		hOpts.ScalarFilter = buildScalarFilter(leaves)
@@ -720,7 +957,27 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		return resp, err
 	}
 	resp.HybridStats = &hResp.Stats
-	resp.Hits = decodeHybridResultsForCollection(col.Meta().Name, hResp.Results, opts.Phrase)
+	applyParentCap := 0
+	if needsPostFilter {
+		applyParentCap = maxPerParent
+	}
+	hits, omittedCap, omittedPost, moreAfterTopK := decodePhraseHybridResultsForCollection(col.Meta().Name, hResp.Results, opts, effSlop, topK, applyParentCap)
+	resp.Hits = hits
+	cands := int(hResp.Stats.TextPhraseCandidatesChecked)
+	if cands == 0 {
+		cands = int(hResp.Stats.TextCandidatesScored)
+	}
+	if cands == 0 {
+		cands = len(hResp.Results)
+	}
+	_, afterFilter, collapseRej, hybridTrunc, hybridBudget := hybridStatsSummary(&hResp.Stats, phraseCandLimit)
+	totalOmittedCap := omittedCap + collapseRej
+	budgetHit := hybridBudget || hResp.Stats.TextPostingsScanned >= phraseMaxPostings
+	retrievalTruncated := hybridTrunc ||
+		afterFilter > len(hResp.Results)+collapseRej ||
+		(len(leaves) == 0 && int(hResp.Stats.TextPhraseCandidatesMatched) > len(hResp.Results)+collapseRej) ||
+		(needsPostFilter && len(hResp.Results) >= reqTopK)
+	resp.Stats = buildResultStats(resp.Hits, cands, totalOmittedCap, omittedPost, moreAfterTopK || retrievalTruncated, budgetHit)
 	resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 	return resp, nil
 }
@@ -762,18 +1019,27 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 
 	var mu sync.Mutex
 	var lists [][]Hit
+	var totalCands, totalOmittedCap, totalOmittedPost int
+	var anyBudgetHit, anySubTruncated bool
 	var firstErr error
 	var wg sync.WaitGroup
 
-	addList := func(hits []Hit, err error) {
+	addResp := func(r Response, err error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if err != nil && firstErr == nil {
 			firstErr = err
 			return
 		}
-		if len(hits) > 0 {
-			lists = append(lists, hits)
+		if r.Stats != nil {
+			totalCands += r.Stats.CandidatesEvaluated
+			totalOmittedCap += r.Stats.OmittedByParentCap
+			totalOmittedPost += r.Stats.OmittedByPostFilter
+			anyBudgetHit = anyBudgetHit || r.Stats.CandidateBudgetExhausted
+			anySubTruncated = anySubTruncated || r.Stats.Truncated
+		}
+		if len(r.Hits) > 0 {
+			lists = append(lists, r.Hits)
 		}
 	}
 
@@ -790,7 +1056,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 				MaxChunksPerFile: maxPerParent,
 				Explain:          opts.Explain,
 			})
-			addList(r.Hits, err)
+			addResp(r, err)
 		}()
 	}
 
@@ -828,7 +1094,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 				MaxPerThread: maxPerParent,
 				Explain:      opts.Explain,
 			})
-			addList(r.Hits, err)
+			addResp(r, err)
 		}()
 	}
 
@@ -836,11 +1102,13 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 	if firstErr != nil {
 		return Response{}, firstErr
 	}
-	merged := mergeRankedLists(lists, topK)
+	merged, moreMerged := mergeRankedListsDetailed(lists, topK)
 	return Response{
 		Query:     opts.Query,
 		Mode:      mode,
 		ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
+		Snapshot:  e.currentSnapshot(),
+		Stats:     buildResultStats(merged, totalCands, totalOmittedCap, totalOmittedPost, moreMerged || anySubTruncated, anyBudgetHit),
 		Hits:      merged,
 	}, nil
 }
@@ -856,18 +1124,49 @@ type FileChunkView struct {
 	Body         string `json:"body"`
 }
 
-// GetFileContext returns stored chunk(s) for a repo path, optionally filtered by
-// ordinal (with ±neighbor expansion) or overlapping [startLine, endLine].
-func (e *Engine) GetFileContext(path string, ordinal int, startLine, endLine int) ([]FileChunkView, error) {
-	parentID := store.EncodeParentID(strings.TrimSpace(path))
+// FileContextResponse is returned by GetFileContextDetailed and the MCP
+// get_file_context tool. It distinguishes indexed files from excluded, missing,
+// and not-yet-indexed paths.
+type FileContextResponse struct {
+	Path       string          `json:"path"`
+	Status     string          `json:"status"`                // "indexed", "excluded", "not_found", "unindexed"
+	SkipReason string          `json:"skip_reason,omitempty"` // e.g. "excluded_extension", "too_large", "empty_or_binary", "not_found", "not_indexed_yet"
+	Detail     string          `json:"detail,omitempty"`
+	Snapshot   *SnapshotInfo   `json:"snapshot,omitempty"`
+	Chunks     []FileChunkView `json:"chunks"`
+}
+
+// GetFileContextDetailed returns indexed chunks for path along with snapshot
+// identity and explicit status/skip_reason when no chunks are stored.
+func (e *Engine) GetFileContextDetailed(path string, ordinal int, startLine, endLine int) (FileContextResponse, error) {
+	trimmed := strings.TrimSpace(path)
+	resp := FileContextResponse{
+		Path:     trimmed,
+		Snapshot: e.currentSnapshot(),
+		Chunks:   []FileChunkView{},
+	}
+	lookupPath := trimmed
+	if norm, ok := normalizeSafeRelPath(trimmed); ok {
+		lookupPath = norm
+	}
+	parentID := store.EncodeParentID(lookupPath)
 	ids, err := e.store.RepoChunks.ChunkChildren([]byte(parentID))
 	if err != nil {
-		return nil, err
+		return FileContextResponse{}, err
+	}
+	if len(ids) == 0 && lookupPath != trimmed {
+		if rawIDs, rawErr := e.store.RepoChunks.ChunkChildren([]byte(store.EncodeParentID(trimmed))); rawErr == nil && len(rawIDs) > 0 {
+			ids = rawIDs
+			lookupPath = trimmed
+		}
 	}
 	if len(ids) == 0 {
-		return []FileChunkView{}, nil
+		resp.Status, resp.SkipReason, resp.Detail = classifyUnindexedFile(e.store.Config(), trimmed)
+		return resp, nil
 	}
-	var out []FileChunkView
+	resp.Path = lookupPath
+	resp.Status = "indexed"
+	out := make([]FileChunkView, 0, len(ids))
 	for idx, id := range ids {
 		if ordinal >= 0 && (idx < ordinal-1 || idx > ordinal+1) {
 			continue
@@ -896,7 +1195,21 @@ func (e *Engine) GetFileContext(path string, ordinal int, startLine, endLine int
 			Body:         doc.Body,
 		})
 	}
-	return out, nil
+	resp.Chunks = out
+	if len(out) == 0 {
+		resp.Detail = "file is indexed but no chunks match the requested ordinal or line range"
+	}
+	return resp, nil
+}
+
+// GetFileContext returns stored chunk(s) for a repo path, optionally filtered by
+// ordinal (with ±neighbor expansion) or overlapping [startLine, endLine].
+func (e *Engine) GetFileContext(path string, ordinal int, startLine, endLine int) ([]FileChunkView, error) {
+	resp, err := e.GetFileContextDetailed(path, ordinal, startLine, endLine)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Chunks, nil
 }
 
 // ThreadCommentView is one comment/review entry returned by GetGitHubThread.
@@ -915,6 +1228,7 @@ type ThreadCommentView struct {
 
 // ThreadView is returned by GetGitHubThread.
 type ThreadView struct {
+	Snapshot      *SnapshotInfo       `json:"snapshot,omitempty"`
 	Kind          string              `json:"kind"`
 	Number        int                 `json:"number"`
 	Title         string              `json:"title"`
@@ -1051,6 +1365,7 @@ func (e *Engine) GetGitHubThread(number int, excludeBots bool, offset, limit int
 	}
 
 	return ThreadView{
+		Snapshot:      e.currentSnapshot(),
 		Kind:          head.Meta.Kind,
 		Number:        int(head.Meta.Number),
 		Title:         head.Title,
@@ -1423,21 +1738,363 @@ func decodeTextResultsForCollection(colName string, results []collections.TextSe
 	}
 }
 
+func phraseParentKey(h Hit) string {
+	if h.Source == "repo" {
+		return "repo:" + h.Path
+	}
+	if h.Number > 0 {
+		return fmt.Sprintf("gh:%d", h.Number)
+	}
+	return h.Source + ":" + h.ID
+}
+
+type phraseCollector struct {
+	opts          PhraseOptions
+	effSlop       int
+	topK          int
+	maxPerParent  int
+	out           []Hit
+	seenBodies    map[string]int
+	parentCounts  map[string]int
+	omittedCap    int
+	omittedPost   int
+	moreAfterTopK bool
+}
+
+func newPhraseCollector(opts PhraseOptions, effSlop, topK, maxPerParent int) *phraseCollector {
+	return &phraseCollector{
+		opts:         opts,
+		effSlop:      effSlop,
+		topK:         topK,
+		maxPerParent: maxPerParent,
+		out:          make([]Hit, 0, topK),
+		seenBodies:   make(map[string]int),
+		parentCounts: make(map[string]int),
+	}
+}
+
+// add processes one decoded phrase candidate in a single pass: exact_literal &
+// body_only checks, dedupe_content against already-accepted hits, max_per_parent
+// enforcement (across repo, gh_items, and gh_comments), and topK capping.
+func (c *phraseCollector) add(h Hit, body string, fields []struct{ name, text string }, startLine int) {
+	info := analyzePhraseMatch(fields, startLine, c.opts.Phrase, c.effSlop, c.opts.ExactLiteral)
+	if c.opts.ExactLiteral && !info.matched {
+		c.omittedPost++
+		return
+	}
+	if c.opts.BodyOnly && !info.bodyMatched {
+		c.omittedPost++
+		return
+	}
+
+	var bodyHash string
+	if c.opts.DedupeContent && h.Source == "repo" && strings.TrimSpace(body) != "" {
+		bodyHash = contentBodyHash(body)
+		if prevIdx, exists := c.seenBodies[bodyHash]; exists {
+			if h.Path != "" && c.out[prevIdx].Path != h.Path {
+				c.out[prevIdx].DuplicatePaths = appendUniqueString(c.out[prevIdx].DuplicatePaths, h.Path)
+			}
+			c.omittedPost++
+			return
+		}
+	}
+
+	if c.maxPerParent > 0 {
+		pkey := phraseParentKey(h)
+		if c.parentCounts[pkey] >= c.maxPerParent {
+			c.omittedCap++
+			return
+		}
+		if len(c.out) >= c.topK {
+			c.moreAfterTopK = true
+			return
+		}
+		c.parentCounts[pkey]++
+	} else if len(c.out) >= c.topK {
+		c.moreAfterTopK = true
+		return
+	}
+
+	if len(info.matchFields) > 0 {
+		h.MatchFields = info.matchFields
+	}
+	if info.matchLine > 0 {
+		h.MatchLine = info.matchLine
+		h.MatchEndLine = info.matchEndLine
+	}
+	if info.matchExcerpt != "" {
+		h.MatchExcerpt = info.matchExcerpt
+	}
+	if info.snippet != "" {
+		h.Snippet = info.snippet
+	} else {
+		snip, terms := extractSnippet(body, c.opts.Phrase)
+		h.Snippet = snip
+		if len(h.MatchedTerms) == 0 {
+			h.MatchedTerms = terms
+		}
+	}
+	h.Rank = len(c.out) + 1
+	if bodyHash != "" {
+		c.seenBodies[bodyHash] = len(c.out)
+	}
+	c.out = append(c.out, h)
+}
+
+func decodePhraseHybridResultsForCollection(colName string, results []collections.HybridSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool) {
+	c := newPhraseCollector(opts, effSlop, topK, maxPerParent)
+	for _, r := range results {
+		if !r.DocumentFound || len(r.Document) == 0 {
+			continue
+		}
+		h, body, fields, startLine, ok := decodeOneHybridPhraseDoc(colName, r)
+		if !ok {
+			continue
+		}
+		c.add(h, body, fields, startLine)
+	}
+	return c.out, c.omittedCap, c.omittedPost, c.moreAfterTopK
+}
+
+func decodePhraseTextResultsForCollection(colName string, results []collections.TextSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool) {
+	c := newPhraseCollector(opts, effSlop, topK, maxPerParent)
+	for _, r := range results {
+		if len(r.Document) == 0 {
+			continue
+		}
+		h, body, fields, startLine, ok := decodeOneTextPhraseDoc(colName, r)
+		if !ok {
+			continue
+		}
+		c.add(h, body, fields, startLine)
+	}
+	return c.out, c.omittedCap, c.omittedPost, c.moreAfterTopK
+}
+
+func appendUniqueString(slice []string, v string) []string {
+	for _, existing := range slice {
+		if existing == v {
+			return slice
+		}
+	}
+	return append(slice, v)
+}
+
+func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult) (Hit, string, []struct{ name, text string }, int, bool) {
+	switch colName {
+	case store.ColRepoChunks:
+		var d repoChunkDoc
+		if json.Unmarshal(r.Document, &d) != nil {
+			return Hit{}, "", nil, 0, false
+		}
+		sk, tm := firstScoreKind(r.Sources)
+		fields := []struct{ name, text string }{
+			{name: "body", text: d.Body},
+			{name: "heading", text: d.Heading},
+			{name: "title", text: d.Title},
+			{name: "path", text: d.Path},
+		}
+		return Hit{
+			ID:           string(r.ID),
+			Source:       "repo",
+			Rank:         r.Rank,
+			Score:        r.FusedScore,
+			ScoreKind:    sk,
+			Title:        d.Title,
+			Path:         d.Path,
+			Ext:          d.Meta.Ext,
+			Lang:         d.Meta.Lang,
+			Heading:      d.Heading,
+			StartLine:    d.Meta.StartLine,
+			EndLine:      d.Meta.EndLine,
+			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkCount:   d.Meta.ChunkCount,
+			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
+			TextMatches:  tm,
+		}, d.Body, fields, d.Meta.StartLine, true
+	case store.ColGHItems:
+		var d ghItemDoc
+		if json.Unmarshal(r.Document, &d) != nil {
+			return Hit{}, "", nil, 0, false
+		}
+		sk, tm := firstScoreKind(r.Sources)
+		fields := []struct{ name, text string }{
+			{name: "body", text: d.Body},
+			{name: "title", text: d.Title},
+			{name: "labels", text: d.LabelsText},
+			{name: "files_changed", text: d.FilesChanged},
+		}
+		return Hit{
+			ID:           string(r.ID),
+			Source:       d.Meta.Kind,
+			Rank:         r.Rank,
+			Score:        r.FusedScore,
+			ScoreKind:    sk,
+			Title:        d.Title,
+			Number:       int(d.Meta.Number),
+			State:        d.Meta.State,
+			Author:       d.Meta.Author,
+			IsBot:        d.Meta.IsBot,
+			Labels:       d.Meta.Labels,
+			URL:          d.Meta.URL,
+			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkCount:   d.Meta.ChunkCount,
+			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
+			TextMatches:  tm,
+		}, d.Body, fields, 0, true
+	case store.ColGHComments:
+		var d ghCommentDoc
+		if json.Unmarshal(r.Document, &d) != nil {
+			return Hit{}, "", nil, 0, false
+		}
+		sk, tm := firstScoreKind(r.Sources)
+		fields := []struct{ name, text string }{
+			{name: "body", text: d.Body},
+			{name: "title", text: d.ParentTitle},
+			{name: "path", text: d.ReviewPath},
+		}
+		return Hit{
+			ID:           string(r.ID),
+			Source:       "comment",
+			Rank:         r.Rank,
+			Score:        r.FusedScore,
+			ScoreKind:    sk,
+			Title:        d.ParentTitle,
+			Number:       int(d.Meta.ParentNumber),
+			Author:       d.Meta.Author,
+			IsBot:        d.Meta.IsBot,
+			CommentKind:  d.Meta.CommentKind,
+			ReviewPath:   d.Meta.ReviewPath,
+			ReviewLine:   d.Meta.ReviewLine,
+			URL:          d.Meta.URL,
+			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkCount:   d.Meta.ChunkCount,
+			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
+			TextMatches:  tm,
+		}, d.Body, fields, 0, true
+	default:
+		return Hit{}, "", nil, 0, false
+	}
+}
+
+func decodeOneTextPhraseDoc(colName string, r collections.TextSearchResult) (Hit, string, []struct{ name, text string }, int, bool) {
+	switch colName {
+	case store.ColRepoChunks:
+		var d repoChunkDoc
+		if json.Unmarshal(r.Document, &d) != nil {
+			return Hit{}, "", nil, 0, false
+		}
+		fields := []struct{ name, text string }{
+			{name: "body", text: d.Body},
+			{name: "heading", text: d.Heading},
+			{name: "title", text: d.Title},
+			{name: "path", text: d.Path},
+		}
+		return Hit{
+			ID:           string(r.DocumentID),
+			Source:       "repo",
+			Rank:         r.Rank,
+			Score:        r.Score,
+			ScoreKind:    string(r.ScoreKind),
+			Title:        d.Title,
+			Path:         d.Path,
+			Ext:          d.Meta.Ext,
+			Lang:         d.Meta.Lang,
+			Heading:      d.Heading,
+			StartLine:    d.Meta.StartLine,
+			EndLine:      d.Meta.EndLine,
+			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkCount:   d.Meta.ChunkCount,
+			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
+			MatchedTerms: r.MatchedTerms,
+		}, d.Body, fields, d.Meta.StartLine, true
+	case store.ColGHItems:
+		var d ghItemDoc
+		if json.Unmarshal(r.Document, &d) != nil {
+			return Hit{}, "", nil, 0, false
+		}
+		fields := []struct{ name, text string }{
+			{name: "body", text: d.Body},
+			{name: "title", text: d.Title},
+			{name: "labels", text: d.LabelsText},
+			{name: "files_changed", text: d.FilesChanged},
+		}
+		return Hit{
+			ID:           string(r.DocumentID),
+			Source:       d.Meta.Kind,
+			Rank:         r.Rank,
+			Score:        r.Score,
+			ScoreKind:    string(r.ScoreKind),
+			Title:        d.Title,
+			Number:       int(d.Meta.Number),
+			State:        d.Meta.State,
+			Author:       d.Meta.Author,
+			IsBot:        d.Meta.IsBot,
+			Labels:       d.Meta.Labels,
+			URL:          d.Meta.URL,
+			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkCount:   d.Meta.ChunkCount,
+			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
+			MatchedTerms: r.MatchedTerms,
+		}, d.Body, fields, 0, true
+	case store.ColGHComments:
+		var d ghCommentDoc
+		if json.Unmarshal(r.Document, &d) != nil {
+			return Hit{}, "", nil, 0, false
+		}
+		fields := []struct{ name, text string }{
+			{name: "body", text: d.Body},
+			{name: "title", text: d.ParentTitle},
+			{name: "path", text: d.ReviewPath},
+		}
+		return Hit{
+			ID:           string(r.DocumentID),
+			Source:       "comment",
+			Rank:         r.Rank,
+			Score:        r.Score,
+			ScoreKind:    string(r.ScoreKind),
+			Title:        d.ParentTitle,
+			Number:       int(d.Meta.ParentNumber),
+			Author:       d.Meta.Author,
+			IsBot:        d.Meta.IsBot,
+			CommentKind:  d.Meta.CommentKind,
+			ReviewPath:   d.Meta.ReviewPath,
+			ReviewLine:   d.Meta.ReviewLine,
+			URL:          d.Meta.URL,
+			ChunkOrdinal: d.ChunkOrdinal,
+			ChunkCount:   d.Meta.ChunkCount,
+			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
+			MatchedTerms: r.MatchedTerms,
+		}, d.Body, fields, 0, true
+	default:
+		return Hit{}, "", nil, 0, false
+	}
+}
+
 func collapseCodeHits(hits []Hit, topK, maxPerFile int) []Hit {
+	out, _, _ := collapseCodeHitsDetailed(hits, topK, maxPerFile)
+	return out
+}
+
+func collapseCodeHitsDetailed(hits []Hit, topK, maxPerFile int) ([]Hit, int, bool) {
 	counts := make(map[string]int)
 	out := make([]Hit, 0, topK)
+	omittedCap := 0
+	moreAfterTopK := false
 	for _, h := range hits {
 		if counts[h.Path] >= maxPerFile {
+			omittedCap++
 			continue
 		}
 		counts[h.Path]++
+		if len(out) >= topK {
+			moreAfterTopK = true
+			continue
+		}
 		h.Rank = len(out) + 1
 		out = append(out, h)
-		if len(out) >= topK {
-			break
-		}
 	}
-	return out
+	return out, omittedCap, moreAfterTopK
 }
 
 func normalizeTopDirFilter(raw string) string {
@@ -1449,25 +2106,37 @@ func normalizeTopDirFilter(raw string) string {
 }
 
 func collapseHitsByThread(hits []Hit, topK, maxPerThread int) []Hit {
+	out, _, _ := collapseHitsByThreadDetailed(hits, topK, maxPerThread)
+	return out
+}
+
+func collapseHitsByThreadDetailed(hits []Hit, topK, maxPerThread int) ([]Hit, int, bool) {
 	if maxPerThread <= 0 {
-		return hits
+		if len(hits) > topK {
+			return hits[:topK], 0, true
+		}
+		return hits, 0, false
 	}
 	counts := make(map[int]int)
 	out := make([]Hit, 0, min(len(hits), topK))
+	omittedCap := 0
+	moreAfterTopK := false
 	for _, h := range hits {
 		if h.Number > 0 {
 			if counts[h.Number] >= maxPerThread {
+				omittedCap++
 				continue
 			}
 			counts[h.Number]++
 		}
+		if len(out) >= topK {
+			moreAfterTopK = true
+			continue
+		}
 		h.Rank = len(out) + 1
 		out = append(out, h)
-		if len(out) >= topK {
-			break
-		}
 	}
-	return out
+	return out, omittedCap, moreAfterTopK
 }
 
 func hitMatchesCodeOpts(h Hit, cfg config.Config, opts CodeOptions) bool {
@@ -1517,6 +2186,11 @@ func hitMatchesCodeOpts(h Hit, cfg config.Config, opts CodeOptions) bool {
 }
 
 func mergeRankedLists(lists [][]Hit, topK int) []Hit {
+	out, _ := mergeRankedListsDetailed(lists, topK)
+	return out
+}
+
+func mergeRankedListsDetailed(lists [][]Hit, topK int) ([]Hit, bool) {
 	nonEmpty := make([][]Hit, 0, len(lists))
 	for _, l := range lists {
 		if len(l) > 0 {
@@ -1524,17 +2198,19 @@ func mergeRankedLists(lists [][]Hit, topK int) []Hit {
 		}
 	}
 	if len(nonEmpty) == 0 {
-		return []Hit{}
+		return []Hit{}, false
 	}
 	if len(nonEmpty) == 1 {
 		out := nonEmpty[0]
+		more := false
 		if len(out) > topK {
 			out = out[:topK]
+			more = true
 		}
 		for i := range out {
 			out[i].Rank = i + 1
 		}
-		return out
+		return out, more
 	}
 	// Deterministic cross-collection RRF (k=60) so repo & GitHub results blend fairly.
 	type entry struct {
@@ -1564,8 +2240,10 @@ func mergeRankedLists(lists [][]Hit, topK int) []Hit {
 		}
 		return merged[i].hit.ID < merged[j].hit.ID
 	})
+	more := false
 	if len(merged) > topK {
 		merged = merged[:topK]
+		more = true
 	}
 	out := make([]Hit, len(merged))
 	for i, m := range merged {
@@ -1574,7 +2252,7 @@ func mergeRankedLists(lists [][]Hit, topK int) []Hit {
 		m.hit.ScoreKind = "cross_source_rrf"
 		out[i] = m.hit
 	}
-	return out
+	return out, more
 }
 
 func formatUnix(sec int64) string {

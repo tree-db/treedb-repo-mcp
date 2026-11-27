@@ -130,9 +130,18 @@ Native streaming Block-Max WAND exact phrase and proximity (`slop`) search over 
 | `ext` | string | — | Extension filter without dot (`repo` collection) |
 | `exclude_bots` | boolean | `false` | Bot filter (`gh_items` / `gh_comments`) |
 | `state` | string | — | `open`, `closed`, `merged` (`gh_items`) |
+| `body_only` | boolean | `false` | Require the phrase match to appear in chunk body text (exclude path/heading/title-only matches) |
+| `exact_literal` | boolean | `false` | Require a case-insensitive single-line exact substring match (preserving punctuation/whitespace) on top of native positional candidate retrieval |
+| `dedupe_content` | boolean | `false` | Collapse repo hits with identical chunk bodies (e.g. canonical/mirrored pages) and record collapsed paths in `duplicate_paths` |
 | `top_k` | integer | `10` | `1..100` |
 | `max_per_parent` | integer | `2` | Max chunks/comments per parent file/thread |
 | `explain` | boolean | `false` | Include TreeDB execution telemetry |
+
+Phrase hits include match provenance fields (`match_fields`, `match_line`, `match_end_line`, `match_excerpt`, and `duplicate_paths` when `dedupe_content: true`), with `snippet` centered on the verified phrase span.
+
+All search responses (`search`, `search_code`, `search_github`, `phrase_search`) also include:
+- `snapshot`: `{"repo", "indexed_head_sha", "repo_synced_at", "github_synced_at"}`
+- `stats`: `{"returned_hits", "unique_parents", "candidates_evaluated", "omitted_by_parent_cap", "omitted_by_post_filter", "truncated", "candidate_budget_exhausted"}`
 
 ### 6. `get_file_context`
 
@@ -145,11 +154,11 @@ Reconstructs indexed chunk(s) for a repo-relative path.
 | `start_line` | integer | — | Return chunks overlapping `[start_line, end_line]` |
 | `end_line` | integer | — | Inclusive end line |
 
-Returns: `{"path": "...", "chunks": [{"path", "chunk_ordinal", "chunk_count", "heading", "start_line", "end_line", "body"}, ...]}`.
+Returns: `{"path": "...", "status": "indexed|excluded|not_found|unindexed", "skip_reason": "...", "detail": "...", "snapshot": {...}, "chunks": [{"path", "chunk_ordinal", "chunk_count", "heading", "start_line", "end_line", "body"}, ...]}`. When a file is excluded (for example `.json` -> `skip_reason: "excluded_extension"`), read it directly from disk or via `git show origin/main:<path>`.
 
 ### 7. `get_github_thread`
 
-Reconstructs an issue or PR body plus chronological comments, reviews, and inline review comments.
+Reconstructs an issue or PR body plus chronological comments, reviews, and inline review comments, including top-level `snapshot` provenance (`repo`, `indexed_head_sha`, `github_synced_at`).
 
 | Parameter | Type | Default | Values / Notes |
 | --- | --- | --- | --- |

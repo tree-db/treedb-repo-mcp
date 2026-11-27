@@ -248,14 +248,11 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 		if params.ChunkOrdinal != nil {
 			ordinal = *params.ChunkOrdinal
 		}
-		chunks, err := s.engine.GetFileContext(params.Path, ordinal, params.StartLine, params.EndLine)
+		ctxResp, err := s.engine.GetFileContextDetailed(params.Path, ordinal, params.StartLine, params.EndLine)
 		if err != nil {
 			return errToolResult(err.Error())
 		}
-		return jsonToolResult(map[string]any{
-			"path":   params.Path,
-			"chunks": chunks,
-		})
+		return jsonToolResult(ctxResp)
 
 	case "get_github_thread":
 		var params struct {
@@ -613,6 +610,9 @@ func toolDefinitions() []toolDefinition {
 					"ext":            map[string]any{"type": "string", "description": "Optional extension filter (for repo collection)."},
 					"exclude_bots":   map[string]any{"type": "boolean", "description": "Optional bot filter (for gh_items/gh_comments)."},
 					"state":          map[string]any{"type": "string", "enum": []string{"open", "closed", "merged"}, "description": "Optional state filter (for gh_items)."},
+					"body_only":      map[string]any{"type": "boolean", "description": "Require the phrase match to appear in chunk body text (exclude path/heading/title-only matches)."},
+					"exact_literal":  map[string]any{"type": "boolean", "description": "Require a case-insensitive single-line exact substring match (preserving punctuation/whitespace) on top of native positional candidate retrieval."},
+					"dedupe_content": map[string]any{"type": "boolean", "description": "Collapse repo hits with identical chunk bodies (e.g. canonical/mirrored pages) and record collapsed paths in duplicate_paths."},
 					"top_k":          map[string]any{"type": "integer", "description": "Maximum results (default: 10, max: 100)."},
 					"max_per_parent": map[string]any{"type": "integer", "description": "Maximum chunks/comments per parent (default: 2)."},
 					"explain":        map[string]any{"type": "boolean", "description": "Include TreeDB execution telemetry."},
@@ -622,7 +622,7 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        "get_file_context",
-			Description: "Fetch indexed chunk(s) and surrounding context for a repository file path by chunk_ordinal (±1 neighbor) or line range [start_line, end_line].",
+			Description: "Fetch indexed chunk(s) and surrounding context for a repository file path by chunk_ordinal (±1 neighbor) or line range [start_line, end_line]. Reports snapshot metadata plus explicit status and skip_reason (e.g. excluded_extension, too_large, empty_or_binary, not_found, not_indexed_yet) when no chunks are stored.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
