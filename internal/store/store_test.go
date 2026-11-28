@@ -257,7 +257,7 @@ func TestMaintainCommandWALWithEmbeddings(t *testing.T) {
 		}
 	}()
 
-	persisted, ok, err := backenddb.LoadPersistedDurabilityProfile(filepath.Join(cfg.DBDir(), "maindb"))
+	persisted, ok, err := backenddb.LoadPersistedDurabilityProfile(cfg.DBDir())
 	if err != nil || !ok || string(persisted) != string(treedb.ProfileCommandWALDurable) {
 		t.Fatalf("expected persisted ProfileCommandWALDurable, got profile=%q ok=%v err=%v", persisted, ok, err)
 	}
@@ -1232,4 +1232,72 @@ func TestStoreReadOnlyAllowsDefaultChunkSize(t *testing.T) {
 		t.Fatalf("expected read-only store.Open with default ChunkSizeRunes=3000 to succeed, got: %v", err)
 	}
 	defer stRO.Close()
+}
+
+func TestDurabilityProfileExplicitCommandWALDurableAndValidation(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data-explicit-wal")
+
+	// 1. Explicit command_wal_durable in lexical-only mode persists ProfileCommandWALDurable.
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+	cfg.DurabilityProfile = config.DurabilityProfileCommandWALDurable
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open explicit command_wal_durable lexical store: %v", err)
+	}
+	persisted, ok, err := backenddb.LoadPersistedDurabilityProfile(cfg.DBDir())
+	if err != nil || !ok || string(persisted) != string(treedb.ProfileCommandWALDurable) {
+		_ = st.Close()
+		t.Fatalf("expected persisted ProfileCommandWALDurable in flat layout %q, got profile=%q ok=%v err=%v", cfg.DBDir(), persisted, ok, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close explicit command_wal_durable store: %v", err)
+	}
+
+	// 2. Reopening with auto preserves ProfileCommandWALDurable cleanly.
+	cfgAuto := cfg
+	cfgAuto.DurabilityProfile = config.DurabilityProfileAuto
+	stAuto, err := store.Open(cfgAuto, false)
+	if err != nil {
+		t.Fatalf("reopen persisted command_wal_durable store with auto: %v", err)
+	}
+	if err := stAuto.Close(); err != nil {
+		t.Fatalf("close reopened auto store: %v", err)
+	}
+
+	// 3. Reopening a persisted ProfileCommandWALDurable store with explicit no_wal_fast fails closed.
+	cfgNoWAL := cfg
+	cfgNoWAL.DurabilityProfile = config.DurabilityProfileNoWALFast
+	if stBad, err := store.Open(cfgNoWAL, false); err == nil {
+		_ = stBad.Close()
+		t.Fatalf("expected error reopening persisted ProfileCommandWALDurable store with explicit no_wal_fast")
+	}
+
+	// 4. Invalid durability profile fails closed.
+	cfgInvalid := cfg
+	cfgInvalid.DataDir = filepath.Join(t.TempDir(), "data-invalid-profile")
+	cfgInvalid.DurabilityProfile = "invalid_profile"
+	if stBad, err := store.Open(cfgInvalid, false); err == nil {
+		_ = stBad.Close()
+		t.Fatalf("expected error for invalid durability_profile")
+	}
+
+	// 5. Explicit no_wal_fast with embeddings enabled fails closed.
+	cfgConflict := cfg
+	cfgConflict.DataDir = filepath.Join(t.TempDir(), "data-conflict-profile")
+	cfgConflict.DurabilityProfile = config.DurabilityProfileNoWALFast
+	cfgConflict.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 32,
+	}
+	if stBad, err := store.Open(cfgConflict, false); err == nil {
+		_ = stBad.Close()
+		t.Fatalf("expected error for no_wal_fast with embeddings enabled")
+	}
 }

@@ -42,6 +42,7 @@ type commonFlags struct {
 	includeExt          string
 	excludeExt          string
 	botLogins           string
+	durabilityProfile   string
 	embedProvider       string
 	embedDims           int
 	embedURL            string
@@ -76,6 +77,7 @@ func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.includeExt, "include-ext", "", "Comma-separated extra extensions to include (e.g. json,csv)")
 	fs.StringVar(&f.excludeExt, "exclude-ext", "", "Comma-separated extra extensions to exclude")
 	fs.StringVar(&f.botLogins, "bot-login", "", "Comma-separated extra GitHub logins to treat as bots")
+	fs.StringVar(&f.durabilityProfile, "durability-profile", envString("TREEDB_MCP_DURABILITY_PROFILE", config.DurabilityProfileAuto), "TreeDB durability profile (auto, command_wal_durable, or no_wal_fast)")
 	fs.StringVar(&f.embedProvider, "embed-provider", os.Getenv("TREEDB_MCP_EMBED_PROVIDER"), "Optional TreeDB embedding provider (openai_compat or hashing)")
 	fs.IntVar(&f.embedDims, "embed-dims", envInt("TREEDB_MCP_EMBED_DIMS", 0), "Embedding vector dimensions (required when --embed-provider is set)")
 	fs.StringVar(&f.embedURL, "embed-url", os.Getenv("TREEDB_MCP_EMBED_URL"), "Base URL for openai_compat embedding endpoint")
@@ -174,6 +176,7 @@ func (f commonFlags) toConfig() (config.Config, error) {
 	if bots := splitCSV(f.botLogins); len(bots) > 0 {
 		cfg.BotLogins = append(cfg.BotLogins, bots...)
 	}
+	cfg.DurabilityProfile = strings.TrimSpace(f.durabilityProfile)
 	if strings.TrimSpace(f.embedProvider) != "" {
 		cfg.Embedding = config.EmbeddingConfig{
 			Provider:         strings.TrimSpace(f.embedProvider),
@@ -192,6 +195,9 @@ func (f commonFlags) toConfig() (config.Config, error) {
 		if err := cfg.Embedding.Validate(); err != nil {
 			return config.Config{}, err
 		}
+	}
+	if err := cfg.ValidateDurabilityProfile(); err != nil {
+		return config.Config{}, err
 	}
 	return cfg, nil
 }
@@ -239,6 +245,7 @@ func (f commonFlags) daemonAutoStartArgs(cfg config.Config) []string {
 	if f.botLogins != "" {
 		args = append(args, "--bot-login", f.botLogins)
 	}
+	args = append(args, "--durability-profile", cfg.EffectiveDurabilityProfile())
 	if cfg.Embedding.Enabled() {
 		args = append(args,
 			"--embed-provider", cfg.Embedding.Provider,

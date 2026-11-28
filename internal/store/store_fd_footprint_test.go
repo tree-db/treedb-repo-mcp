@@ -21,7 +21,7 @@ import (
 
 func countValueLogFiles(t *testing.T, dbDir string) int {
 	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(dbDir, "maindb", "value_vlog", "value-*.log"))
+	matches, err := filepath.Glob(filepath.Join(dbDir, "value_vlog", "value-*.log"))
 	if err != nil {
 		t.Fatalf("glob value_vlog segments: %v", err)
 	}
@@ -30,7 +30,7 @@ func countValueLogFiles(t *testing.T, dbDir string) int {
 
 func countLeafLogFiles(t *testing.T, dbDir string) int {
 	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(dbDir, "maindb", "leaf_vlog", "value-*.log"))
+	matches, err := filepath.Glob(filepath.Join(dbDir, "leaf_vlog", "value-*.log"))
 	if err != nil {
 		t.Fatalf("glob leaf_vlog segments: %v", err)
 	}
@@ -39,7 +39,7 @@ func countLeafLogFiles(t *testing.T, dbDir string) int {
 
 func readOuterLeavesInValueLogFormatFlag(t *testing.T, dbDir string) bool {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(dbDir, "maindb", "format.json"))
+	raw, err := os.ReadFile(filepath.Join(dbDir, "format.json"))
 	if err != nil {
 		t.Fatalf("read format.json: %v", err)
 	}

@@ -18,7 +18,7 @@ import (
 
 func countColumnAssetSegmentFiles(t *testing.T, dbDir, colName string) int {
 	t.Helper()
-	segDir := filepath.Join(dbDir, "maindb", "column_assets", colName, "column-assets", "assets", "segments")
+	segDir := filepath.Join(dbDir, "column_assets", colName, "column-assets", "assets", "segments")
 	entries, err := os.ReadDir(segDir)
 	if os.IsNotExist(err) {
 		return 0

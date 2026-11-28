@@ -23,6 +23,10 @@ const (
 	VectorModeQuantizedRerank = "quantized_rerank"
 	VectorModeExact           = "exact"
 
+	DurabilityProfileAuto              = "auto"
+	DurabilityProfileCommandWALDurable = "command_wal_durable"
+	DurabilityProfileNoWALFast         = "no_wal_fast"
+
 	DefaultOpenAICompatBatchSize = 128
 )
 
@@ -186,6 +190,7 @@ type Config struct {
 	IncludeExtensions  []string        `json:"include_extensions,omitempty"`
 	ExcludeExtensions  []string        `json:"exclude_extensions,omitempty"`
 	BotLogins          []string        `json:"bot_logins,omitempty"`
+	DurabilityProfile  string          `json:"durability_profile,omitempty"`
 	Embedding          EmbeddingConfig `json:"embedding,omitempty"`
 }
 
@@ -239,6 +244,37 @@ func (c Config) ValidateGitPoll() error {
 		return err
 	}
 	return nil
+}
+
+// EffectiveDurabilityProfile returns the normalized TreeDB durability profile
+// selector ("auto", "command_wal_durable", or "no_wal_fast").
+func (c Config) EffectiveDurabilityProfile() string {
+	switch strings.ToLower(strings.TrimSpace(c.DurabilityProfile)) {
+	case "", DurabilityProfileAuto:
+		return DurabilityProfileAuto
+	case DurabilityProfileCommandWALDurable:
+		return DurabilityProfileCommandWALDurable
+	case DurabilityProfileNoWALFast:
+		return DurabilityProfileNoWALFast
+	default:
+		return strings.ToLower(strings.TrimSpace(c.DurabilityProfile))
+	}
+}
+
+// ValidateDurabilityProfile rejects unknown or conflicting durability profiles.
+func (c Config) ValidateDurabilityProfile() error {
+	p := c.EffectiveDurabilityProfile()
+	switch p {
+	case DurabilityProfileAuto, DurabilityProfileCommandWALDurable:
+		return nil
+	case DurabilityProfileNoWALFast:
+		if c.Embedding.Enabled() {
+			return fmt.Errorf("durability_profile %q is incompatible with embeddings (TreeDB column_store requires %q)", p, DurabilityProfileCommandWALDurable)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported durability_profile %q (want %q, %q, or %q)", c.DurabilityProfile, DurabilityProfileAuto, DurabilityProfileCommandWALDurable, DurabilityProfileNoWALFast)
+	}
 }
 
 func validateGitRefArg(field, value string) error {

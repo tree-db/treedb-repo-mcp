@@ -7,6 +7,107 @@ import (
 	"time"
 )
 
+func TestDurabilityProfileFlagAndDaemonAutoStartArgs(t *testing.T) {
+	t.Setenv("TREEDB_MCP_DURABILITY_PROFILE", "")
+	repoDir := t.TempDir()
+
+	// 1. Default propagates --durability-profile auto to daemon auto-start args.
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf commonFlags
+	bindCommonFlags(fs, &cf)
+	if err := fs.Parse([]string{"--repo", repoDir}); err != nil {
+		t.Fatalf("parse default flags: %v", err)
+	}
+	cfg, err := cf.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig default: %v", err)
+	}
+	if got := cfg.EffectiveDurabilityProfile(); got != "auto" {
+		t.Fatalf("expected EffectiveDurabilityProfile=auto, got %q", got)
+	}
+	args := cf.daemonAutoStartArgs(cfg)
+	idxDef := slices.Index(args, "--durability-profile")
+	if idxDef < 0 || idxDef+1 >= len(args) || args[idxDef+1] != "auto" {
+		t.Fatalf("expected --durability-profile auto in auto-start args, got %v", args)
+	}
+
+	// 2. Env var TREEDB_MCP_DURABILITY_PROFILE binds and propagates; explicit CLI --durability-profile auto overrides it.
+	t.Setenv("TREEDB_MCP_DURABILITY_PROFILE", "command_wal_durable")
+	fsEnv := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cfEnv commonFlags
+	bindCommonFlags(fsEnv, &cfEnv)
+	if err := fsEnv.Parse([]string{"--repo", repoDir}); err != nil {
+		t.Fatalf("parse env flags: %v", err)
+	}
+	cfgEnv, err := cfEnv.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig env: %v", err)
+	}
+	if got := cfgEnv.EffectiveDurabilityProfile(); got != "command_wal_durable" {
+		t.Fatalf("expected env EffectiveDurabilityProfile=command_wal_durable, got %q", got)
+	}
+	fsOverride := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cfOverride commonFlags
+	bindCommonFlags(fsOverride, &cfOverride)
+	if err := fsOverride.Parse([]string{"--repo", repoDir, "--durability-profile", "auto"}); err != nil {
+		t.Fatalf("parse override flags: %v", err)
+	}
+	cfgOverride, err := cfOverride.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig override: %v", err)
+	}
+	argsOverride := cfOverride.daemonAutoStartArgs(cfgOverride)
+	idxOv := slices.Index(argsOverride, "--durability-profile")
+	if idxOv < 0 || idxOv+1 >= len(argsOverride) || argsOverride[idxOv+1] != "auto" {
+		t.Fatalf("expected --durability-profile auto override in auto-start args, got %v", argsOverride)
+	}
+	t.Setenv("TREEDB_MCP_DURABILITY_PROFILE", "")
+
+	// 3. Explicit command_wal_durable propagates to auto-started daemon.
+	fs2 := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf2 commonFlags
+	bindCommonFlags(fs2, &cf2)
+	if err := fs2.Parse([]string{"--repo", repoDir, "--durability-profile", "command_wal_durable"}); err != nil {
+		t.Fatalf("parse command_wal_durable: %v", err)
+	}
+	cfg2, err := cf2.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig command_wal_durable: %v", err)
+	}
+	args2 := cf2.daemonAutoStartArgs(cfg2)
+	idx := slices.Index(args2, "--durability-profile")
+	if idx < 0 || idx+1 >= len(args2) || args2[idx+1] != "command_wal_durable" {
+		t.Fatalf("expected --durability-profile command_wal_durable in auto-start args, got %v", args2)
+	}
+
+	// 3. Invalid durability profile fails closed.
+	fs3 := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf3 commonFlags
+	bindCommonFlags(fs3, &cf3)
+	if err := fs3.Parse([]string{"--repo", repoDir, "--durability-profile", "bogus"}); err != nil {
+		t.Fatalf("parse bogus: %v", err)
+	}
+	if _, err := cf3.toConfig(); err == nil {
+		t.Fatalf("expected error for unsupported durability profile")
+	}
+
+	// 4. Explicit no_wal_fast conflicts with embeddings and fails closed.
+	fs4 := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf4 commonFlags
+	bindCommonFlags(fs4, &cf4)
+	if err := fs4.Parse([]string{
+		"--repo", repoDir,
+		"--durability-profile", "no_wal_fast",
+		"--embed-provider", "hashing",
+		"--embed-dims", "64",
+	}); err != nil {
+		t.Fatalf("parse no_wal_fast + embed: %v", err)
+	}
+	if _, err := cf4.toConfig(); err == nil {
+		t.Fatalf("expected error for no_wal_fast with embeddings enabled")
+	}
+}
+
 func TestGitPollFlagsAndDaemonAutoStartArgs(t *testing.T) {
 	repoDir := t.TempDir()
 

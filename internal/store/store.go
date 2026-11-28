@@ -107,6 +107,9 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 	if err := cfg.Embedding.Validate(); err != nil {
 		return nil, err
 	}
+	if err := cfg.ValidateDurabilityProfile(); err != nil {
+		return nil, err
+	}
 	dbDir := cfg.DBDir()
 	if !readOnly {
 		if err := os.MkdirAll(dbDir, 0o755); err != nil {
@@ -132,15 +135,34 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 		// are wired (compressing outer B+tree leaves in leaf_vlog while keeping
 		// index.db small with internal B+tree nodes, and storing values > 512 B in
 		// value_vlog).
-		// - Lexical-only mode uses ProfileNoWALFast (IntegrityVerify, no command_wal_v2).
-		// - Embedding/vector mode uses ProfileCommandWALDurable as required by TreeDB
-		//   column_store + column_graph vector indexes.
+		// - auto (default): lexical-only uses ProfileNoWALFast unless the store
+		//   already persisted ProfileCommandWALDurable; embedding/vector mode
+		//   always uses ProfileCommandWALDurable (required by column_store).
+		// - command_wal_durable: forces WAL-on ProfileCommandWALDurable even in
+		//   lexical-only mode.
+		// - no_wal_fast: forces ProfileNoWALFast (fails closed if embeddings are
+		//   enabled or if reopening a persisted ProfileCommandWALDurable store).
 		// MaintainTextIndexes runs uniformly across both durability profiles.
-		profile := treedb.ProfileNoWALFast
-		if cfg.Embedding.Enabled() {
+		persisted, hasPersisted, err := backenddb.LoadPersistedDurabilityProfile(dbDir)
+		if err != nil {
+			return nil, fmt.Errorf("load persisted durability profile %q: %w", dbDir, err)
+		}
+		var profile treedb.Profile
+		switch cfg.EffectiveDurabilityProfile() {
+		case config.DurabilityProfileCommandWALDurable:
 			profile = treedb.ProfileCommandWALDurable
-		} else if persisted, ok, err := backenddb.LoadPersistedDurabilityProfile(filepath.Join(dbDir, "maindb")); err == nil && ok && string(persisted) == string(treedb.ProfileCommandWALDurable) {
-			profile = treedb.ProfileCommandWALDurable
+		case config.DurabilityProfileNoWALFast:
+			if hasPersisted && string(persisted) == string(treedb.ProfileCommandWALDurable) {
+				return nil, fmt.Errorf("open treedb %q: cannot open persisted %s store with explicit durability_profile=%q", dbDir, persisted, config.DurabilityProfileNoWALFast)
+			}
+			profile = treedb.ProfileNoWALFast
+		default:
+			profile = treedb.ProfileNoWALFast
+			if cfg.Embedding.Enabled() {
+				profile = treedb.ProfileCommandWALDurable
+			} else if hasPersisted && string(persisted) == string(treedb.ProfileCommandWALDurable) {
+				profile = treedb.ProfileCommandWALDurable
+			}
 		}
 		opts := treedb.OptionsFor(profile, dbDir)
 		opts.IndexOuterLeavesInValueLog = true

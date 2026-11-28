@@ -97,7 +97,7 @@ Healthy post-maintenance indicators:
   - When `--git-poll > 0` (the default `60s`): `git_polling == true`, `last_git_poll` recent, and `last_git_skip` / `last_git_error` absent or `""` (JSON `omitempty` omits empty strings and zero counters like `git_pulls_applied` when healthy / no fast-forwards have landed yet)
 - Disk footprint and open-FD hygiene:
   ```sh
-  du -sh /path/to/repo-db /path/to/repo-db/treedb/maindb/*
+  du -sh /path/to/repo-db /path/to/repo-db/treedb/*
   # On Linux, confirm bounded FDs and zero genuinely unlinked (nlink == 0) handles after maintenance
   # (hard-linked leaf_vlog/manifest.stage.tmp.* or promoted pack handles show "(deleted)" with nlink > 0 and are live):
   python3 - "$PID" <<'PY'

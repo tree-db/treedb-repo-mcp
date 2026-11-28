@@ -250,7 +250,7 @@ curl -fsS "http://${HTTP_ADDR}/status" | jq '{
 }'
 
 # 2. Check disk footprint breakdown
-du -sh "$DB_DIR" "$DB_DIR/treedb/maindb" "$DB_DIR/treedb/maindb"/* 2>/dev/null || du -sh "$DB_DIR"
+du -sh "$DB_DIR" "$DB_DIR/treedb" "$DB_DIR/treedb"/* 2>/dev/null || du -sh "$DB_DIR"
 
 # 3. On Linux, check open FDs for the daemon serving $DB_DIR and ensure zero genuinely unlinked (nlink == 0) handles remain after maintenance
 #    (live hard-linked leaf_vlog/manifest.stage.tmp.* or promoted pack handles have nlink > 0 and are active inodes, not leaks)
