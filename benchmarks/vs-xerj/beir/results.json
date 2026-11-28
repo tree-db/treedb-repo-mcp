@@ -1,0 +1,793 @@
+{
+  "benchmark": "beir-public-retrieval-shared-bge-m3",
+  "timestamp_utc": "2026-11-28T21:41:02Z",
+  "host": {
+    "hostname": "mikers-MS-7E71",
+    "machine": "x86_64",
+    "cpus": 16,
+    "fs_type": "ext4"
+  },
+  "embedder": {
+    "endpoint": "http://127.0.0.1:8089/v1",
+    "model": "BAAI/bge-m3",
+    "dims": 1024,
+    "max_length": 8192,
+    "device": "cuda"
+  },
+  "datasets": {
+    "nfcorpus": {
+      "docs": 3633,
+      "empty_source_docs": 0,
+      "test_queries": 323,
+      "md_corpus_bytes": 5802427,
+      "query_embed_baseline": {
+        "count": 323,
+        "p50_ms": 3.721,
+        "p95_ms": 4.342,
+        "p99_ms": 4.537,
+        "max_ms": 12.858,
+        "mean_ms": 3.823
+      },
+      "lexical": {
+        "xerj": {
+          "engine": "xerj",
+          "dataset": "nfcorpus",
+          "arm": "lexical",
+          "version": "xerj v1.0.0-rc.105",
+          "binary_sha256": "a5bd0bfbac7b33ef2a0934787e022c7412e91d6a9a171db0019c8643fc6626f6",
+          "docs_expected": 3633,
+          "docs_indexed": 3633,
+          "parity_ok": true,
+          "ingest_s": 1.086,
+          "ingest_docs_s": 3345.3,
+          "retries_429": 0,
+          "disk_wal_excl_bytes": 4673624,
+          "disk_wal_incl_bytes": 4675544,
+          "disk_ratio_wal_excl": 0.805,
+          "disk_ratio_wal_incl": 0.806,
+          "peak_ingest_rss_mb": null,
+          "cold_restart_s": 0.247,
+          "post_query_rss_mb": 262.2,
+          "embed_texts_delta": 0,
+          "modes": {
+            "bm25": {
+              "queries_evaluated": 323,
+              "empty_queries": 25,
+              "ndcg_at_10": 0.3016,
+              "recall_at_10": 0.1493,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 323,
+                "p50_ms": 1.347,
+                "p95_ms": 1.824,
+                "p99_ms": 4.363,
+                "max_ms": 8.918,
+                "mean_ms": 1.239
+              },
+              "server_took": {
+                "count": 323,
+                "p50_ms": 0.0,
+                "p95_ms": 1.0,
+                "p99_ms": 3.0,
+                "max_ms": 7.0,
+                "mean_ms": 0.514
+              },
+              "est_engine_p50_ms": 0.0
+            }
+          }
+        },
+        "treedb": {
+          "engine": "treedb-repo-mcp",
+          "dataset": "nfcorpus",
+          "arm": "lexical",
+          "version": "treedb-repo-mcp 0.1.0",
+          "binary_sha256": "e2d83900da15170fdba947e80e5547b4d54a1ed974d1e301b358d4e646a68faf",
+          "docs_expected": 3633,
+          "docs_non_empty": 3633,
+          "empty_source_docs": 0,
+          "files_indexed": 3633,
+          "chunks_indexed": 3674,
+          "parity_ok": true,
+          "ingest_s": 4.047,
+          "ingest_docs_s": 897.7,
+          "disk_wal_excl_bytes": 20447784,
+          "disk_wal_incl_bytes": 24647219,
+          "disk_ratio_wal_excl": 3.524,
+          "disk_ratio_wal_incl": 4.248,
+          "peak_ingest_rss_mb": 441.49,
+          "cold_restart_s": 0.103,
+          "post_query_rss_mb": 86.96,
+          "embed_texts_delta": 0,
+          "modes": {
+            "bm25f": {
+              "queries_evaluated": 323,
+              "empty_queries": 25,
+              "ndcg_at_10": 0.3042,
+              "recall_at_10": 0.1471,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 323,
+                "p50_ms": 2.542,
+                "p95_ms": 4.386,
+                "p99_ms": 4.895,
+                "max_ms": 7.09,
+                "mean_ms": 2.356
+              },
+              "server_elapsed": {
+                "count": 323,
+                "p50_ms": 2.093,
+                "p95_ms": 3.822,
+                "p99_ms": 4.381,
+                "max_ms": 6.214,
+                "mean_ms": 1.954
+              },
+              "est_engine_p50_ms": 2.093
+            }
+          }
+        }
+      },
+      "hybrid": {
+        "xerj": {
+          "engine": "xerj",
+          "dataset": "nfcorpus",
+          "arm": "hybrid",
+          "version": "xerj v1.0.0-rc.105",
+          "binary_sha256": "a5bd0bfbac7b33ef2a0934787e022c7412e91d6a9a171db0019c8643fc6626f6",
+          "docs_expected": 3633,
+          "docs_indexed": 3633,
+          "parity_ok": true,
+          "ingest_s": 54.419,
+          "ingest_docs_s": 66.8,
+          "retries_429": 0,
+          "disk_wal_excl_bytes": 94980272,
+          "disk_wal_incl_bytes": 94982192,
+          "disk_ratio_wal_excl": 16.369,
+          "disk_ratio_wal_incl": 16.369,
+          "peak_ingest_rss_mb": null,
+          "cold_restart_s": 0.237,
+          "post_query_rss_mb": 2046.25,
+          "embed_texts_delta": 15799,
+          "modes": {
+            "hybrid": {
+              "queries_evaluated": 323,
+              "empty_queries": 0,
+              "ndcg_at_10": 0.3386,
+              "recall_at_10": 0.1585,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 323,
+                "p50_ms": 74.7,
+                "p95_ms": 80.025,
+                "p99_ms": 82.558,
+                "max_ms": 626.247,
+                "mean_ms": 74.601
+              },
+              "server_took": {
+                "count": 323,
+                "p50_ms": 73.0,
+                "p95_ms": 78.0,
+                "p99_ms": 81.0,
+                "max_ms": 624.0,
+                "mean_ms": 73.028
+              },
+              "est_engine_p50_ms": 69.279
+            },
+            "vector": {
+              "queries_evaluated": 323,
+              "empty_queries": 0,
+              "ndcg_at_10": 0.3243,
+              "recall_at_10": 0.1534,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 323,
+                "p50_ms": 81.181,
+                "p95_ms": 88.812,
+                "p99_ms": 91.699,
+                "max_ms": 93.928,
+                "mean_ms": 80.954
+              },
+              "server_took": {
+                "count": 323,
+                "p50_ms": 80.0,
+                "p95_ms": 88.0,
+                "p99_ms": 90.0,
+                "max_ms": 93.0,
+                "mean_ms": 79.737
+              },
+              "est_engine_p50_ms": 76.279
+            }
+          }
+        },
+        "treedb": {
+          "engine": "treedb-repo-mcp",
+          "dataset": "nfcorpus",
+          "arm": "hybrid",
+          "version": "treedb-repo-mcp 0.1.0",
+          "binary_sha256": "e2d83900da15170fdba947e80e5547b4d54a1ed974d1e301b358d4e646a68faf",
+          "docs_expected": 3633,
+          "docs_non_empty": 3633,
+          "empty_source_docs": 0,
+          "files_indexed": 3633,
+          "chunks_indexed": 3674,
+          "parity_ok": true,
+          "ingest_s": 44.003,
+          "ingest_docs_s": 82.6,
+          "disk_wal_excl_bytes": 54161629,
+          "disk_wal_incl_bytes": 58361064,
+          "disk_ratio_wal_excl": 9.334,
+          "disk_ratio_wal_incl": 10.058,
+          "peak_ingest_rss_mb": 481.37,
+          "cold_restart_s": 0.102,
+          "post_query_rss_mb": 132.17,
+          "embed_texts_delta": 4320,
+          "modes": {
+            "hybrid": {
+              "queries_evaluated": 323,
+              "empty_queries": 0,
+              "ndcg_at_10": 0.3344,
+              "recall_at_10": 0.158,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 323,
+                "p50_ms": 51.742,
+                "p95_ms": 53.855,
+                "p99_ms": 54.969,
+                "max_ms": 55.543,
+                "mean_ms": 51.856
+              },
+              "server_elapsed": {
+                "count": 323,
+                "p50_ms": 50.338,
+                "p95_ms": 52.404,
+                "p99_ms": 53.349,
+                "max_ms": 53.898,
+                "mean_ms": 50.497
+              },
+              "est_engine_p50_ms": 46.617
+            },
+            "vector": {
+              "queries_evaluated": 323,
+              "empty_queries": 0,
+              "ndcg_at_10": 0.3128,
+              "recall_at_10": 0.1453,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 323,
+                "p50_ms": 51.161,
+                "p95_ms": 51.974,
+                "p99_ms": 52.238,
+                "max_ms": 53.072,
+                "mean_ms": 51.194
+              },
+              "server_elapsed": {
+                "count": 323,
+                "p50_ms": 49.893,
+                "p95_ms": 50.68,
+                "p99_ms": 51.046,
+                "max_ms": 51.836,
+                "mean_ms": 49.915
+              },
+              "est_engine_p50_ms": 46.172
+            }
+          }
+        }
+      }
+    },
+    "scifact": {
+      "docs": 5183,
+      "empty_source_docs": 0,
+      "test_queries": 300,
+      "md_corpus_bytes": 7799072,
+      "query_embed_baseline": {
+        "count": 300,
+        "p50_ms": 4.067,
+        "p95_ms": 4.743,
+        "p99_ms": 4.992,
+        "max_ms": 6.958,
+        "mean_ms": 4.133
+      },
+      "lexical": {
+        "xerj": {
+          "engine": "xerj",
+          "dataset": "scifact",
+          "arm": "lexical",
+          "version": "xerj v1.0.0-rc.105",
+          "binary_sha256": "a5bd0bfbac7b33ef2a0934787e022c7412e91d6a9a171db0019c8643fc6626f6",
+          "docs_expected": 5183,
+          "docs_indexed": 5183,
+          "parity_ok": true,
+          "ingest_s": 1.135,
+          "ingest_docs_s": 4566.5,
+          "retries_429": 0,
+          "disk_wal_excl_bytes": 6216042,
+          "disk_wal_incl_bytes": 6217962,
+          "disk_ratio_wal_excl": 0.797,
+          "disk_ratio_wal_incl": 0.797,
+          "peak_ingest_rss_mb": null,
+          "cold_restart_s": 0.245,
+          "post_query_rss_mb": 280.47,
+          "embed_texts_delta": 0,
+          "modes": {
+            "bm25": {
+              "queries_evaluated": 300,
+              "empty_queries": 0,
+              "ndcg_at_10": 0.6537,
+              "recall_at_10": 0.7843,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 300,
+                "p50_ms": 1.567,
+                "p95_ms": 2.083,
+                "p99_ms": 5.965,
+                "max_ms": 10.215,
+                "mean_ms": 1.731
+              },
+              "server_took": {
+                "count": 300,
+                "p50_ms": 1.0,
+                "p95_ms": 1.0,
+                "p99_ms": 5.0,
+                "max_ms": 9.0,
+                "mean_ms": 0.977
+              },
+              "est_engine_p50_ms": 1.0
+            }
+          }
+        },
+        "treedb": {
+          "engine": "treedb-repo-mcp",
+          "dataset": "scifact",
+          "arm": "lexical",
+          "version": "treedb-repo-mcp 0.1.0",
+          "binary_sha256": "e2d83900da15170fdba947e80e5547b4d54a1ed974d1e301b358d4e646a68faf",
+          "docs_expected": 5183,
+          "docs_non_empty": 5183,
+          "empty_source_docs": 0,
+          "files_indexed": 5183,
+          "chunks_indexed": 5259,
+          "parity_ok": true,
+          "ingest_s": 5.333,
+          "ingest_docs_s": 971.9,
+          "disk_wal_excl_bytes": 28554515,
+          "disk_wal_incl_bytes": 32753950,
+          "disk_ratio_wal_excl": 3.661,
+          "disk_ratio_wal_incl": 4.2,
+          "peak_ingest_rss_mb": 524.02,
+          "cold_restart_s": 0.103,
+          "post_query_rss_mb": 113.48,
+          "embed_texts_delta": 0,
+          "modes": {
+            "bm25f": {
+              "queries_evaluated": 300,
+              "empty_queries": 0,
+              "ndcg_at_10": 0.6661,
+              "recall_at_10": 0.7874,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 300,
+                "p50_ms": 4.899,
+                "p95_ms": 7.518,
+                "p99_ms": 9.039,
+                "max_ms": 10.355,
+                "mean_ms": 5.092
+              },
+              "server_elapsed": {
+                "count": 300,
+                "p50_ms": 4.326,
+                "p95_ms": 6.863,
+                "p99_ms": 8.403,
+                "max_ms": 9.609,
+                "mean_ms": 4.513
+              },
+              "est_engine_p50_ms": 4.326
+            }
+          }
+        }
+      },
+      "hybrid": {
+        "xerj": {
+          "engine": "xerj",
+          "dataset": "scifact",
+          "arm": "hybrid",
+          "version": "xerj v1.0.0-rc.105",
+          "binary_sha256": "a5bd0bfbac7b33ef2a0934787e022c7412e91d6a9a171db0019c8643fc6626f6",
+          "docs_expected": 5183,
+          "docs_indexed": 5183,
+          "parity_ok": true,
+          "ingest_s": 74.377,
+          "ingest_docs_s": 69.7,
+          "retries_429": 0,
+          "disk_wal_excl_bytes": 115748897,
+          "disk_wal_incl_bytes": 115750817,
+          "disk_ratio_wal_excl": 14.841,
+          "disk_ratio_wal_incl": 14.842,
+          "peak_ingest_rss_mb": null,
+          "cold_restart_s": 0.233,
+          "post_query_rss_mb": 2522.5,
+          "embed_texts_delta": 20988,
+          "modes": {
+            "hybrid": {
+              "queries_evaluated": 300,
+              "empty_queries": 0,
+              "ndcg_at_10": 0.7016,
+              "recall_at_10": 0.8301,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 300,
+                "p50_ms": 119.683,
+                "p95_ms": 124.99,
+                "p99_ms": 128.523,
+                "max_ms": 871.663,
+                "mean_ms": 122.454
+              },
+              "server_took": {
+                "count": 300,
+                "p50_ms": 118.0,
+                "p95_ms": 123.0,
+                "p99_ms": 127.0,
+                "max_ms": 870.0,
+                "mean_ms": 120.67
+              },
+              "est_engine_p50_ms": 113.933
+            },
+            "vector": {
+              "queries_evaluated": 300,
+              "empty_queries": 0,
+              "ndcg_at_10": 0.6689,
+              "recall_at_10": 0.7957,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 300,
+                "p50_ms": 111.008,
+                "p95_ms": 127.881,
+                "p99_ms": 134.453,
+                "max_ms": 140.205,
+                "mean_ms": 112.009
+              },
+              "server_took": {
+                "count": 300,
+                "p50_ms": 110.0,
+                "p95_ms": 127.0,
+                "p99_ms": 133.0,
+                "max_ms": 139.0,
+                "mean_ms": 110.82
+              },
+              "est_engine_p50_ms": 105.933
+            }
+          }
+        },
+        "treedb": {
+          "engine": "treedb-repo-mcp",
+          "dataset": "scifact",
+          "arm": "hybrid",
+          "version": "treedb-repo-mcp 0.1.0",
+          "binary_sha256": "e2d83900da15170fdba947e80e5547b4d54a1ed974d1e301b358d4e646a68faf",
+          "docs_expected": 5183,
+          "docs_non_empty": 5183,
+          "empty_source_docs": 0,
+          "files_indexed": 5183,
+          "chunks_indexed": 5259,
+          "parity_ok": true,
+          "ingest_s": 61.962,
+          "ingest_docs_s": 83.6,
+          "disk_wal_excl_bytes": 76740561,
+          "disk_wal_incl_bytes": 80939996,
+          "disk_ratio_wal_excl": 9.84,
+          "disk_ratio_wal_incl": 10.378,
+          "peak_ingest_rss_mb": 482.51,
+          "cold_restart_s": 0.102,
+          "post_query_rss_mb": 174.97,
+          "embed_texts_delta": 5859,
+          "modes": {
+            "hybrid": {
+              "queries_evaluated": 300,
+              "empty_queries": 0,
+              "ndcg_at_10": 0.6972,
+              "recall_at_10": 0.8184,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 300,
+                "p50_ms": 54.521,
+                "p95_ms": 58.105,
+                "p99_ms": 60.092,
+                "max_ms": 61.606,
+                "mean_ms": 54.745
+              },
+              "server_elapsed": {
+                "count": 300,
+                "p50_ms": 53.094,
+                "p95_ms": 56.516,
+                "p99_ms": 58.49,
+                "max_ms": 60.067,
+                "mean_ms": 53.209
+              },
+              "est_engine_p50_ms": 49.027
+            },
+            "vector": {
+              "queries_evaluated": 300,
+              "empty_queries": 0,
+              "ndcg_at_10": 0.6328,
+              "recall_at_10": 0.7759,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 300,
+                "p50_ms": 51.702,
+                "p95_ms": 52.491,
+                "p99_ms": 53.029,
+                "max_ms": 53.743,
+                "mean_ms": 51.655
+              },
+              "server_elapsed": {
+                "count": 300,
+                "p50_ms": 50.332,
+                "p95_ms": 51.056,
+                "p99_ms": 51.675,
+                "max_ms": 52.277,
+                "mean_ms": 50.296
+              },
+              "est_engine_p50_ms": 46.265
+            }
+          }
+        }
+      }
+    },
+    "fiqa": {
+      "docs": 57638,
+      "empty_source_docs": 38,
+      "test_queries": 648,
+      "md_corpus_bytes": 44334156,
+      "query_embed_baseline": {
+        "count": 648,
+        "p50_ms": 3.946,
+        "p95_ms": 4.556,
+        "p99_ms": 4.826,
+        "max_ms": 6.257,
+        "mean_ms": 3.976
+      },
+      "lexical": {
+        "xerj": {
+          "engine": "xerj",
+          "dataset": "fiqa",
+          "arm": "lexical",
+          "version": "xerj v1.0.0-rc.105",
+          "binary_sha256": "a5bd0bfbac7b33ef2a0934787e022c7412e91d6a9a171db0019c8643fc6626f6",
+          "docs_expected": 57638,
+          "docs_indexed": 57638,
+          "parity_ok": true,
+          "ingest_s": 2.812,
+          "ingest_docs_s": 20497.2,
+          "retries_429": 0,
+          "disk_wal_excl_bytes": 34473997,
+          "disk_wal_incl_bytes": 34475917,
+          "disk_ratio_wal_excl": 0.778,
+          "disk_ratio_wal_incl": 0.778,
+          "peak_ingest_rss_mb": null,
+          "cold_restart_s": 0.228,
+          "post_query_rss_mb": 455.2,
+          "embed_texts_delta": 0,
+          "modes": {
+            "bm25": {
+              "queries_evaluated": 648,
+              "empty_queries": 0,
+              "ndcg_at_10": 0.239,
+              "recall_at_10": 0.3004,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 648,
+                "p50_ms": 2.741,
+                "p95_ms": 3.808,
+                "p99_ms": 24.509,
+                "max_ms": 45.728,
+                "mean_ms": 3.166
+              },
+              "server_took": {
+                "count": 648,
+                "p50_ms": 2.0,
+                "p95_ms": 3.0,
+                "p99_ms": 23.0,
+                "max_ms": 44.0,
+                "mean_ms": 2.269
+              },
+              "est_engine_p50_ms": 2.0
+            }
+          }
+        },
+        "treedb": {
+          "engine": "treedb-repo-mcp",
+          "dataset": "fiqa",
+          "arm": "lexical",
+          "version": "treedb-repo-mcp 0.1.0",
+          "binary_sha256": "e2d83900da15170fdba947e80e5547b4d54a1ed974d1e301b358d4e646a68faf",
+          "docs_expected": 57638,
+          "docs_non_empty": 57600,
+          "empty_source_docs": 38,
+          "files_indexed": 57600,
+          "chunks_indexed": 58860,
+          "parity_ok": true,
+          "ingest_s": 56.761,
+          "ingest_docs_s": 1015.5,
+          "disk_wal_excl_bytes": 211872051,
+          "disk_wal_incl_bytes": 216071486,
+          "disk_ratio_wal_excl": 4.779,
+          "disk_ratio_wal_incl": 4.874,
+          "peak_ingest_rss_mb": 1988.38,
+          "cold_restart_s": 0.152,
+          "post_query_rss_mb": 384.11,
+          "embed_texts_delta": 0,
+          "modes": {
+            "bm25f": {
+              "queries_evaluated": 648,
+              "empty_queries": 0,
+              "ndcg_at_10": 0.2398,
+              "recall_at_10": 0.3039,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 648,
+                "p50_ms": 18.021,
+                "p95_ms": 34.947,
+                "p99_ms": 41.2,
+                "max_ms": 60.65,
+                "mean_ms": 19.745
+              },
+              "server_elapsed": {
+                "count": 648,
+                "p50_ms": 17.165,
+                "p95_ms": 33.976,
+                "p99_ms": 40.277,
+                "max_ms": 59.754,
+                "mean_ms": 18.939
+              },
+              "est_engine_p50_ms": 17.165
+            }
+          }
+        }
+      },
+      "hybrid": {
+        "xerj": {
+          "engine": "xerj",
+          "dataset": "fiqa",
+          "arm": "hybrid",
+          "version": "xerj v1.0.0-rc.105",
+          "binary_sha256": "a5bd0bfbac7b33ef2a0934787e022c7412e91d6a9a171db0019c8643fc6626f6",
+          "docs_expected": 57638,
+          "docs_indexed": 57638,
+          "parity_ok": true,
+          "ingest_s": 451.139,
+          "ingest_docs_s": 127.8,
+          "retries_429": 0,
+          "disk_wal_excl_bytes": 682669399,
+          "disk_wal_incl_bytes": 682671319,
+          "disk_ratio_wal_excl": 15.398,
+          "disk_ratio_wal_incl": 15.398,
+          "peak_ingest_rss_mb": null,
+          "cold_restart_s": 0.241,
+          "post_query_rss_mb": 3118.31,
+          "embed_texts_delta": 124369,
+          "modes": {
+            "hybrid": {
+              "queries_evaluated": 648,
+              "empty_queries": 0,
+              "ndcg_at_10": 0.3616,
+              "recall_at_10": 0.4447,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 648,
+                "p50_ms": 1588.355,
+                "p95_ms": 1614.966,
+                "p99_ms": 1634.468,
+                "max_ms": 10501.457,
+                "mean_ms": 1601.39
+              },
+              "server_took": {
+                "count": 648,
+                "p50_ms": 1587.0,
+                "p95_ms": 1611.0,
+                "p99_ms": 1624.0,
+                "max_ms": 10499.0,
+                "mean_ms": 1599.17
+              },
+              "est_engine_p50_ms": 1583.054
+            },
+            "vector": {
+              "queries_evaluated": 648,
+              "empty_queries": 0,
+              "ndcg_at_10": 0.371,
+              "recall_at_10": 0.4358,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 648,
+                "p50_ms": 1438.006,
+                "p95_ms": 1577.939,
+                "p99_ms": 1608.082,
+                "max_ms": 1658.058,
+                "mean_ms": 1412.72
+              },
+              "server_took": {
+                "count": 648,
+                "p50_ms": 1436.0,
+                "p95_ms": 1577.0,
+                "p99_ms": 1607.0,
+                "max_ms": 1657.0,
+                "mean_ms": 1410.65
+              },
+              "est_engine_p50_ms": 1432.054
+            }
+          }
+        },
+        "treedb": {
+          "engine": "treedb-repo-mcp",
+          "dataset": "fiqa",
+          "arm": "hybrid",
+          "version": "treedb-repo-mcp 0.1.0",
+          "binary_sha256": "e2d83900da15170fdba947e80e5547b4d54a1ed974d1e301b358d4e646a68faf",
+          "docs_expected": 57638,
+          "docs_non_empty": 57600,
+          "empty_source_docs": 38,
+          "files_indexed": 57600,
+          "chunks_indexed": 58860,
+          "parity_ok": true,
+          "ingest_s": 422.579,
+          "ingest_docs_s": 136.4,
+          "disk_wal_excl_bytes": 762595181,
+          "disk_wal_incl_bytes": 766794616,
+          "disk_ratio_wal_excl": 17.201,
+          "disk_ratio_wal_incl": 17.296,
+          "peak_ingest_rss_mb": 2021.25,
+          "cold_restart_s": 0.203,
+          "post_query_rss_mb": 924.78,
+          "embed_texts_delta": 60156,
+          "modes": {
+            "hybrid": {
+              "queries_evaluated": 648,
+              "empty_queries": 0,
+              "ndcg_at_10": 0.3372,
+              "recall_at_10": 0.4007,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 648,
+                "p50_ms": 64.586,
+                "p95_ms": 82.065,
+                "p99_ms": 89.598,
+                "max_ms": 130.765,
+                "mean_ms": 65.482
+              },
+              "server_elapsed": {
+                "count": 648,
+                "p50_ms": 63.499,
+                "p95_ms": 80.913,
+                "p99_ms": 88.327,
+                "max_ms": 129.726,
+                "mean_ms": 64.321
+              },
+              "est_engine_p50_ms": 59.553
+            },
+            "vector": {
+              "queries_evaluated": 648,
+              "empty_queries": 0,
+              "ndcg_at_10": 0.4096,
+              "recall_at_10": 0.4718,
+              "errors": 0,
+              "e2e_latency": {
+                "count": 648,
+                "p50_ms": 51.982,
+                "p95_ms": 52.857,
+                "p99_ms": 53.149,
+                "max_ms": 54.32,
+                "mean_ms": 51.97
+              },
+              "server_elapsed": {
+                "count": 648,
+                "p50_ms": 50.772,
+                "p95_ms": 51.554,
+                "p99_ms": 51.846,
+                "max_ms": 52.827,
+                "mean_ms": 50.728
+              },
+              "est_engine_p50_ms": 46.826
+            }
+          }
+        }
+      }
+    }
+  }
+}
