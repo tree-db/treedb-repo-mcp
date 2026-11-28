@@ -390,7 +390,29 @@ func applyPreparedRepoBatch(
 	}
 	if len(prep.ids) > 0 {
 		if err := st.InsertBatchWithVectors(st.RepoChunks, prep.ids, prep.docs, prep.vecs); err != nil {
-			return fmt.Errorf("insert repo chunks batch: %w", err)
+			if errors.Is(err, collections.ErrDocumentExists) && len(prep.metas) > 0 {
+				// Self-heal after an interrupted prior sync that persisted chunks
+				// before writing repo_files_meta: clear any orphaned chunks for all
+				// parents in this batch and retry the insert once.
+				allParents := make([][]byte, 0, len(prep.metas))
+				seenParents := make(map[string]struct{}, len(prep.metas))
+				for _, m := range prep.metas {
+					enc := store.EncodeParentID(m.Path)
+					if _, ok := seenParents[enc]; ok {
+						continue
+					}
+					seenParents[enc] = struct{}{}
+					allParents = append(allParents, []byte(enc))
+				}
+				if _, delErr := st.RepoChunks.DeleteChunkedDocuments(allParents); delErr != nil {
+					return fmt.Errorf("delete orphaned repo chunks after exists conflict: %w", delErr)
+				}
+				if retryErr := st.InsertBatchWithVectors(st.RepoChunks, prep.ids, prep.docs, prep.vecs); retryErr != nil {
+					return fmt.Errorf("insert repo chunks batch (retry after orphan cleanup): %w", retryErr)
+				}
+			} else {
+				return fmt.Errorf("insert repo chunks batch: %w", err)
+			}
 		}
 	}
 	if err := upsertRepoFileMetasBatch(st, existingMeta, prep.metas); err != nil {
@@ -741,7 +763,13 @@ func upsertRepoFileMetasBatch(st *store.Store, existingMeta map[string]RepoFileM
 	}
 	if len(newIDs) > 0 {
 		if _, err := st.RepoFilesMeta.InsertBatch(newIDs, newDocs); err != nil {
-			return fmt.Errorf("insert repo_files_meta batch: %w", err)
+			if errors.Is(err, collections.ErrDocumentExists) {
+				for i := range newIDs {
+					updates = append(updates, updateEntry{id: newIDs[i], raw: newDocs[i]})
+				}
+			} else {
+				return fmt.Errorf("insert repo_files_meta batch: %w", err)
+			}
 		}
 	}
 	for _, u := range updates {

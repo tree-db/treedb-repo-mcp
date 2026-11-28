@@ -558,3 +558,66 @@ func TestIndexGitHubItemsPipelineCancelNeverReturnsNil(t *testing.T) {
 		t.Fatalf("cancelled IndexGitHubItems returned nil error; want fail-closed cancellation error")
 	}
 }
+
+func TestSyncRepoSelfHealsOrphanedChunksAfterInterruptedBatch(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	orphanPath := "docs/orphan.md"
+	if err := os.MkdirAll(filepath.Join(repoDir, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, orphanPath), []byte("# Orphan Recovery\n\nFresh content after interrupted sync.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-orphan-heal")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 16,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// Initial sync populates both repo_chunks and repo_files_meta.
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+
+	// Simulate an interrupted batch where repo_chunks has the file's chunks
+	// (including a second stale chunk), while repo_files_meta has no entry for it.
+	encParent := store.EncodeParentID(orphanPath)
+	if _, err := st.RepoFilesMeta.DeleteBatch([][]byte{[]byte(encParent)}); err != nil {
+		t.Fatalf("delete repo_files_meta entry: %v", err)
+	}
+	// Modify file so SyncRepo will re-index it with fresh chunks.
+	if err := os.WriteFile(filepath.Join(repoDir, orphanPath), []byte("# Orphan Recovery\n\nUpdated post-recovery body token_self_healed.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stats, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("SyncRepo failed to self-heal orphaned chunks: %v", err)
+	}
+	if stats.FilesIndexed != 1 {
+		t.Fatalf("FilesIndexed = %d, want 1", stats.FilesIndexed)
+	}
+
+	// Verify repo_files_meta was restored and the updated chunk is readable.
+	metaDoc, err := st.RepoFilesMeta.Get([]byte(encParent))
+	if err != nil || len(metaDoc) == 0 {
+		t.Fatalf("expected repo_files_meta restored for %q, err=%v len=%d", orphanPath, err, len(metaDoc))
+	}
+	chunkDoc, err := st.RepoChunks.Get([]byte(encParent + "#0"))
+	if err != nil || !bytes.Contains(chunkDoc, []byte("token_self_healed")) {
+		t.Fatalf("expected updated chunk content after self-heal, err=%v doc=%s", err, string(chunkDoc))
+	}
+}
