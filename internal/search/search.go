@@ -306,9 +306,30 @@ func appendUniqueNotes(dst []string, src ...string) []string {
 	return dst
 }
 
-func defaultTextCandidateBudget(topK int) (candLimit int, maxPostings int) {
+// defaultDirectTextCandidateBudget returns bounded candidate/postings limits for
+// direct Collection.SearchText calls (Explain paths). CandidateLimit here is the
+// candidate-generation ceiling before fail-closed (with a small TopK heap so
+// Block-Max WAND prunes aggressively), while MaxPostingsScanned matches TreeDB's
+// 1<<20 default so multi-term natural-language OR queries do not prematurely trip
+// OR->AND retries.
+func defaultDirectTextCandidateBudget(topK int) (candLimit int, maxPostings int) {
 	candLimit = max(4096, topK*64)
-	maxPostings = max(262144, candLimit*16)
+	maxPostings = max(1<<20, candLimit*256)
+	return candLimit, maxPostings
+}
+
+// defaultHybridTextCandidateBudget returns bounded candidate/postings limits for
+// collections.HybridTextQuery. Note that gomap maps HybridTextQuery.CandidateLimit
+// to the underlying Block-Max WAND TopK heap size (and automatically raises the
+// internal scan CandidateLimit to max(8192, requested*64)), so keeping candLimit
+// compact preserves WAND block skipping while MaxPostingsScanned=1<<20 matches
+// TreeDB's default postings budget.
+func defaultHybridTextCandidateBudget(topK int, filtered bool) (candLimit int, maxPostings int) {
+	candLimit = max(256, topK*16)
+	if filtered {
+		candLimit = max(1024, topK*40)
+	}
+	maxPostings = max(1<<20, candLimit*256)
 	return candLimit, maxPostings
 }
 
@@ -1025,7 +1046,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 
 	// Pure lexical with Explain requested and no scalar filter/pathPrefix -> direct SearchText to surface full TextSearchExplain!
 	if mode == "lexical" && opts.Explain && filter == nil && pathPrefix == "" {
-		candLimit, maxPostings := defaultTextCandidateBudget(topK)
+		candLimit, maxPostings := defaultDirectTextCandidateBudget(topK)
 		tResp, notes, err := searchTextWithBudgetRetry(e.store.RepoChunks, collections.TextSearchOptions{
 			IndexName:            store.TextIndexName,
 			Query:                opts.Query,
@@ -1059,7 +1080,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		return resp, nil
 	}
 
-	textCandLimit, textMaxPostings := defaultTextCandidateBudget(topK)
+	textCandLimit, textMaxPostings := defaultHybridTextCandidateBudget(topK, pathPrefix != "" || filter != nil)
 	vectorCandLimit := max(256, topK*16)
 	if pathPrefix != "" || filter != nil {
 		vectorCandLimit = max(1024, topK*40)
@@ -1179,14 +1200,15 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	resp.Stats = buildResultStats(resp.Hits, cands, collapseRej, omittedPost, moreAfterTopK, budgetHit)
 	if opts.Explain && mode == "lexical" {
 		// Also attach lexical explain for the query terms/path diagnostics.
+		exCandLimit, exMaxPostings := defaultDirectTextCandidateBudget(topK)
 		if exResp, _, exErr := searchTextWithBudgetRetry(e.store.RepoChunks, collections.TextSearchOptions{
 			IndexName:          store.TextIndexName,
 			Query:              opts.Query,
 			QueryMode:          qMode,
 			Operator:           op,
 			TopK:               topK,
-			CandidateLimit:     textCandLimit,
-			MaxPostingsScanned: textMaxPostings,
+			CandidateLimit:     exCandLimit,
+			MaxPostingsScanned: exMaxPostings,
 			Explain:            true,
 		}); exErr == nil {
 			resp.Explain = exResp.Explain
@@ -1334,7 +1356,7 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 			itemStats = &stCopy
 			itemHits = decodeGHItemHybridResults(hResp.Results, opts.Query)
 			if opts.Explain && mode == "lexical" {
-				exCandLimit, exMaxPostings := defaultTextCandidateBudget(topK)
+				exCandLimit, exMaxPostings := defaultDirectTextCandidateBudget(topK)
 				if ex, _, exErr := searchTextWithBudgetRetry(e.store.GHItems, collections.TextSearchOptions{
 					IndexName:          store.TextIndexName,
 					Query:              opts.Query,
@@ -2086,9 +2108,11 @@ func (e *Engine) runCollectionHybrid(
 	leaves []collections.HybridScalarFilter,
 	topK, maxPerParent int,
 ) (collections.HybridSearchResponse, []string, error) {
-	textCandLimit, textMaxPostings := defaultTextCandidateBudget(topK)
+	textCandLimit, textMaxPostings := defaultHybridTextCandidateBudget(topK, len(leaves) > 0)
 	vectorCandLimit := max(256, topK*16)
 	if len(leaves) > 0 {
+		textCandLimit = min(4096, max(2048, topK*64))
+		textMaxPostings = max(1<<20, textCandLimit*256)
 		vectorCandLimit = min(4096, max(2048, topK*64))
 	}
 	reqTopK := topK

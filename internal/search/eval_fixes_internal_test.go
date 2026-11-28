@@ -73,3 +73,29 @@ func TestMergeRankedListsDeterministicSourcePriority(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultTextCandidateBudgetsPreserveWANDAndPostingsHeadroom(t *testing.T) {
+	directCand, directPostings := defaultDirectTextCandidateBudget(10)
+	if directCand < 4096 {
+		t.Fatalf("direct candidate limit = %d, want >= 4096", directCand)
+	}
+	if directPostings < 1<<20 {
+		t.Fatalf("direct maxPostings = %d, want >= %d", directPostings, 1<<20)
+	}
+
+	unfilteredCand, unfilteredPostings := defaultHybridTextCandidateBudget(10, false)
+	if unfilteredCand != 256 {
+		t.Fatalf("unfiltered hybrid candidate limit = %d, want 256 (compact WAND heap)", unfilteredCand)
+	}
+	if unfilteredPostings < 1<<20 {
+		t.Fatalf("unfiltered hybrid maxPostings = %d, want >= %d", unfilteredPostings, 1<<20)
+	}
+
+	filteredCand, filteredPostings := defaultHybridTextCandidateBudget(10, true)
+	if filteredCand != 1024 {
+		t.Fatalf("filtered hybrid candidate limit = %d, want 1024", filteredCand)
+	}
+	if filteredPostings < 1<<20 {
+		t.Fatalf("filtered hybrid maxPostings = %d, want >= %d", filteredPostings, 1<<20)
+	}
+}
