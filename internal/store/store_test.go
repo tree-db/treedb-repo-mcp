@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1299,5 +1300,102 @@ func TestDurabilityProfileExplicitCommandWALDurableAndValidation(t *testing.T) {
 	if stBad, err := store.Open(cfgConflict, false); err == nil {
 		_ = stBad.Close()
 		t.Fatalf("expected error for no_wal_fast with embeddings enabled")
+	}
+}
+
+func allGoroutineStacks() string {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return string(buf[:n])
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+}
+
+func TestStoreDisablesBackgroundVlogGeneration(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data-no-vlog-gen")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+	cfg.DurabilityProfile = config.DurabilityProfileCommandWALDurable
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if stacks := allGoroutineStacks(); strings.Contains(stacks, "vlogGenerationLoop") {
+		_ = st.Close()
+		t.Fatalf("expected ValueLogGenerationOff to prevent spawning vlogGenerationLoop goroutine")
+	}
+
+	body := strings.Repeat("alpha beta gamma delta epsilon ", 64)
+	ids := make([][]byte, 20)
+	docs := make([][]byte, 20)
+	for i := range ids {
+		path := fmt.Sprintf("src/file_%02d.go", i)
+		ids[i] = []byte(fmt.Sprintf("%s#0", path))
+		raw, err := json.Marshal(map[string]any{
+			"path":          path,
+			"title":         path,
+			"heading":       "pkg",
+			"body":          body,
+			"chunk_parent":  path,
+			"chunk_ordinal": 0,
+			"meta": map[string]any{
+				"top_dir": "src", "sub_dir": "src", "ext": "go", "lang": "go",
+				"start_line": 1, "end_line": 10, "chunk_count": 1, "updated_at": int64(1700000000 + i),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		docs[i] = raw
+	}
+	if _, err := st.RepoChunks.InsertBatch(ids, docs); err != nil {
+		_ = st.Close()
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := st.Maintain(ctx, true, true); err != nil {
+		_ = st.Close()
+		t.Fatalf("Maintain: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	// Pre-seed a stale rewrite_stage_pending state file (the exact precondition of
+	// snissn/gomap#5942) and verify reopening neither spawns vlogGenerationLoop nor
+	// enters deferred maintenance retry spin loops.
+	statePath := filepath.Join(cfg.DBDir(), "vlog_generation_state.json")
+	staleState := `{"rewrite_source_file_ids":["1"],"rewrite_stage_pending":true,"rewrite_stage_observed_unix_nano":1}`
+	if err := os.WriteFile(statePath, []byte(staleState), 0o600); err != nil {
+		t.Fatalf("seed stale vlog_generation_state.json: %v", err)
+	}
+
+	st2, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("reopen store with stale vlog_generation_state.json: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	stacks := allGoroutineStacks()
+	if err := st2.Close(); err != nil {
+		t.Fatalf("close reopened store: %v", err)
+	}
+	for _, forbidden := range []string{
+		"vlogGenerationLoop",
+		"startVlogGenerationDeferredMaintenance",
+		"runVlogGenerationMaintenanceRetries",
+	} {
+		if strings.Contains(stacks, forbidden) {
+			t.Fatalf("expected reopened store with ValueLogGenerationOff not to run %s", forbidden)
+		}
 	}
 }

@@ -174,6 +174,11 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 		// rather than racing with long-running CommandWAL text rewrites
 		// (see snissn/gomap#5899).
 		opts.BackgroundIndexVacuumInterval = -1
+		// Disable background generational value-log maintenance so compaction
+		// runs deterministically inside explicit Maintain() -> CompactStorage
+		// and idle daemons do not spin in rewrite_stage_confirm_exit
+		// (see snissn/gomap#5942).
+		opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			return nil, fmt.Errorf("open treedb %q: %w", dbDir, err)

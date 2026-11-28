@@ -1,0 +1,444 @@
+{
+  "benchmark": "perf-gate-smoke-200mb-and-idle-budget",
+  "timestamp_utc": "2026-11-28T20:13:47Z",
+  "host": {
+    "hostname": "mikers-MS-7E71",
+    "machine": "x86_64",
+    "cpus": 16,
+    "fs_type": "ext4"
+  },
+  "corpus_code_md": {
+    "files": 6107,
+    "bytes": 105276899
+  },
+  "corpus_full": {
+    "source": "xerj-org/xerj@v1.0.0-rc.105 gen_corpus.py --size-mb 200 --seed 2421",
+    "files": 8772,
+    "bytes": 209720901
+  },
+  "slice1_code_md": {
+    "xerj": {
+      "engine": "xerj",
+      "slice": "code_md",
+      "version": "xerj v1.0.0-rc.105",
+      "binary_sha256": "a5bd0bfbac7b33ef2a0934787e022c7412e91d6a9a171db0019c8643fc6626f6",
+      "mem_cap_mb": 2048,
+      "ingest_ok": true,
+      "ingest_s": 46.426,
+      "ingest_mib_s": 2.16,
+      "ingest_rc": 0,
+      "breaker_trips": 0,
+      "autoindex_summary": {
+        "files_total": 6107,
+        "files_indexed": 6107,
+        "records_total": 444683,
+        "docs_per_sec": 10010.4,
+        "workers": 16,
+        "bulk_congestion_events": 0,
+        "files_junk": 0
+      },
+      "num_indices": 1,
+      "indexed_docs": 444683,
+      "disk_wal_excl_bytes": 201530184,
+      "disk_wal_incl_bytes": 201532024,
+      "state_dir_bytes": 4610741,
+      "disk_plus_state_bytes": 206142765,
+      "disk_ratio_wal_excl": 1.914,
+      "disk_ratio_wal_incl": 1.914,
+      "disk_plus_state_ratio": 1.958,
+      "peak_node_rss_mb": 1840.18,
+      "peak_client_rss_mb": 430.78,
+      "cold_restart_s": 0.271,
+      "idle_budget": {
+        "drain_s": 5.0,
+        "window_s": 120.01,
+        "cpu_ms": 190.0,
+        "cpu_pct_of_one_core": 0.1583,
+        "wakeups_total": 2939,
+        "wakeups_per_s": 24.49,
+        "end_rss_mb": 338.88,
+        "end_rss_anon_mb": 249.98,
+        "end_hwm_mb": 368.89
+      },
+      "queries_count": 60,
+      "raw_http_hits_pct": 100.0,
+      "raw_http_latency": {
+        "count": 60,
+        "p50_ms": 19.896,
+        "p95_ms": 25.473,
+        "p99_ms": 28.634,
+        "max_ms": 48.247,
+        "mean_ms": 20.402
+      },
+      "raw_http_server_took": {
+        "count": 60,
+        "p50_ms": 19.0,
+        "p95_ms": 24.0,
+        "p99_ms": 27.0,
+        "max_ms": 47.0,
+        "mean_ms": 19.267
+      },
+      "cli_hits_pct": 100.0,
+      "cli_latency": {
+        "count": 60,
+        "p50_ms": 1827.433,
+        "p95_ms": 1883.926,
+        "p99_ms": 1892.987,
+        "max_ms": 1901.705,
+        "mean_ms": 1741.021
+      },
+      "cli_server_took": {
+        "count": 60,
+        "p50_ms": 62.0,
+        "p95_ms": 76.0,
+        "p99_ms": 82.0,
+        "max_ms": 107.0,
+        "mean_ms": 61.35
+      },
+      "post_query_rss_mb": 1532.62
+    },
+    "treedb": {
+      "engine": "treedb-repo-mcp (code_md)",
+      "slice": "code_md",
+      "version": "treedb-repo-mcp 0.1.0",
+      "binary_sha256": "e2d83900da15170fdba947e80e5547b4d54a1ed974d1e301b358d4e646a68faf",
+      "extra_flags": [],
+      "ingest_s": 41.318,
+      "ingest_mib_s": 2.43,
+      "files_indexed": 6107,
+      "chunks_indexed": 42453,
+      "files_skipped": 0,
+      "disk_wal_excl_bytes": 180619662,
+      "disk_wal_incl_bytes": 184819096,
+      "disk_ratio_wal_excl": 1.716,
+      "disk_ratio_wal_incl": 1.756,
+      "peak_ingest_rss_mb": 1908.36,
+      "cold_restart_s": 0.102,
+      "idle_budget_no_watch": {
+        "drain_s": 5.0,
+        "window_s": 120.0,
+        "cpu_ms": 220.0,
+        "cpu_pct_of_one_core": 0.1833,
+        "wakeups_total": 10224,
+        "wakeups_per_s": 85.2,
+        "end_rss_mb": 41.85,
+        "end_rss_anon_mb": 9.49,
+        "end_hwm_mb": 49.39
+      },
+      "idle_budget_watch": {
+        "drain_s": 5.0,
+        "window_s": 120.0,
+        "cpu_ms": 200.0,
+        "cpu_pct_of_one_core": 0.1667,
+        "wakeups_total": 7275,
+        "wakeups_per_s": 60.62,
+        "end_rss_mb": 43.48,
+        "end_rss_anon_mb": 15.08,
+        "end_hwm_mb": 45.65,
+        "boot_s": 0.152
+      },
+      "queries_count": 60,
+      "mcp_hits_pct": 100.0,
+      "mcp_http_latency": {
+        "count": 60,
+        "p50_ms": 9.421,
+        "p95_ms": 15.124,
+        "p99_ms": 17.32,
+        "max_ms": 18.653,
+        "mean_ms": 9.749
+      },
+      "mcp_server_elapsed": {
+        "count": 60,
+        "p50_ms": 9.053,
+        "p95_ms": 14.823,
+        "p99_ms": 16.693,
+        "max_ms": 17.621,
+        "mean_ms": 9.368
+      },
+      "post_query_rss_mb": 251.16,
+      "status_collections": [
+        {
+          "collection": "repo_chunks",
+          "live_documents": 42453,
+          "deleted_documents": 0,
+          "posting_blocks": 204103,
+          "sealed_posting_blocks": 204103,
+          "micro_posting_blocks": 0,
+          "delta_posting_blocks": 0,
+          "stale_postings": 0,
+          "root_generation": 85
+        },
+        {
+          "collection": "gh_items",
+          "live_documents": 0,
+          "deleted_documents": 0,
+          "posting_blocks": 0,
+          "sealed_posting_blocks": 0,
+          "micro_posting_blocks": 0,
+          "delta_posting_blocks": 0,
+          "stale_postings": 0,
+          "root_generation": 1
+        },
+        {
+          "collection": "gh_comments",
+          "live_documents": 0,
+          "deleted_documents": 0,
+          "posting_blocks": 0,
+          "sealed_posting_blocks": 0,
+          "micro_posting_blocks": 0,
+          "delta_posting_blocks": 0,
+          "stale_postings": 0,
+          "root_generation": 1
+        }
+      ]
+    }
+  },
+  "slice2_full_200mb": {
+    "xerj_2048mb": {
+      "engine": "xerj",
+      "slice": "full_200mb_2048",
+      "version": "xerj v1.0.0-rc.105",
+      "binary_sha256": "a5bd0bfbac7b33ef2a0934787e022c7412e91d6a9a171db0019c8643fc6626f6",
+      "mem_cap_mb": 2048,
+      "ingest_ok": false,
+      "ingest_rc": 1,
+      "ingest_s": 148.602,
+      "ingest_mib_s": 1.35,
+      "breaker_trips": 1,
+      "autoindex_summary": {},
+      "error_tail": "s plus 643MB for this batch would reach watermark=1945MB (94% of limit=2048MB); writes rejected to prevent an out-of-memory kill (raise limits.max_process_memory_mb or XERJ_MAX_PROCESS_MEMORY_MB, or live with PUT _cluster/settings {\\\"persistent\\\":{\\\"indices.breaker.total.limit\\\":\\\"<N>gb\\\"}})\",\"status\":429}. Source file was not journaled complete; fix the server condition (or wait for it to clear) and rerun autoindex \u2014 the run resumes from the journal. Failed source files were not journaled complete; fix the reported server or embedding configuration and rerun the same command to resume safely",
+      "disk_wal_excl_bytes": 283274587,
+      "disk_wal_incl_bytes": 283276939,
+      "state_dir_bytes": 6467161,
+      "disk_plus_state_bytes": 289744100,
+      "disk_ratio_wal_excl": 1.351,
+      "disk_ratio_wal_incl": 1.351,
+      "disk_plus_state_ratio": 1.382,
+      "peak_node_rss_mb": 2133.63,
+      "peak_client_rss_mb": 636.2
+    },
+    "xerj_3072mb": {
+      "engine": "xerj",
+      "slice": "full_200mb_3072",
+      "version": "xerj v1.0.0-rc.105",
+      "binary_sha256": "a5bd0bfbac7b33ef2a0934787e022c7412e91d6a9a171db0019c8643fc6626f6",
+      "mem_cap_mb": 3072,
+      "ingest_ok": true,
+      "ingest_s": 109.367,
+      "ingest_mib_s": 1.83,
+      "ingest_rc": 0,
+      "breaker_trips": 2,
+      "autoindex_summary": {
+        "files_total": 8772,
+        "files_indexed": 8767,
+        "records_total": 826293,
+        "docs_per_sec": 7755.0,
+        "workers": 16,
+        "bulk_congestion_events": 5,
+        "files_junk": 0
+      },
+      "num_indices": 33,
+      "indexed_docs": 826293,
+      "disk_wal_excl_bytes": 311558208,
+      "disk_wal_incl_bytes": 311560560,
+      "state_dir_bytes": 6469825,
+      "disk_plus_state_bytes": 318030385,
+      "disk_ratio_wal_excl": 1.486,
+      "disk_ratio_wal_incl": 1.486,
+      "disk_plus_state_ratio": 1.516,
+      "peak_node_rss_mb": 3197.52,
+      "peak_client_rss_mb": 665.06,
+      "cold_restart_s": 0.45,
+      "idle_budget": null,
+      "queries_count": 60,
+      "raw_http_hits_pct": 100.0,
+      "raw_http_latency": {
+        "count": 60,
+        "p50_ms": 46.61,
+        "p95_ms": 53.51,
+        "p99_ms": 54.628,
+        "max_ms": 82.679,
+        "mean_ms": 47.564
+      },
+      "raw_http_server_took": {
+        "count": 60,
+        "p50_ms": 45.0,
+        "p95_ms": 52.0,
+        "p99_ms": 53.0,
+        "max_ms": 81.0,
+        "mean_ms": 45.917
+      },
+      "cli_hits_pct": 100.0,
+      "cli_latency": {
+        "count": 60,
+        "p50_ms": 76.273,
+        "p95_ms": 87.304,
+        "p99_ms": 96.246,
+        "max_ms": 105.698,
+        "mean_ms": 77.123
+      },
+      "cli_server_took": {
+        "count": 60,
+        "p50_ms": 60.0,
+        "p95_ms": 71.0,
+        "p99_ms": 80.0,
+        "max_ms": 89.0,
+        "mean_ms": 61.0
+      },
+      "post_query_rss_mb": 1141.09
+    },
+    "treedb_default": {
+      "engine": "treedb-repo-mcp (full_200mb_default)",
+      "slice": "full_200mb_default",
+      "version": "treedb-repo-mcp 0.1.0",
+      "binary_sha256": "e2d83900da15170fdba947e80e5547b4d54a1ed974d1e301b358d4e646a68faf",
+      "extra_flags": [],
+      "ingest_s": 47.361,
+      "ingest_mib_s": 4.22,
+      "files_indexed": 8332,
+      "chunks_indexed": 50792,
+      "files_skipped": 440,
+      "disk_wal_excl_bytes": 214347115,
+      "disk_wal_incl_bytes": 218546550,
+      "disk_ratio_wal_excl": 1.022,
+      "disk_ratio_wal_incl": 1.042,
+      "peak_ingest_rss_mb": 2323.7,
+      "cold_restart_s": 0.102,
+      "idle_budget_no_watch": null,
+      "idle_budget_watch": null,
+      "queries_count": 60,
+      "mcp_hits_pct": 100.0,
+      "mcp_http_latency": {
+        "count": 60,
+        "p50_ms": 9.628,
+        "p95_ms": 13.978,
+        "p99_ms": 15.093,
+        "max_ms": 17.345,
+        "mean_ms": 10.004
+      },
+      "mcp_server_elapsed": {
+        "count": 60,
+        "p50_ms": 9.269,
+        "p95_ms": 13.597,
+        "p99_ms": 14.796,
+        "max_ms": 16.886,
+        "mean_ms": 9.649
+      },
+      "post_query_rss_mb": 247.54,
+      "status_collections": [
+        {
+          "collection": "repo_chunks",
+          "live_documents": 50792,
+          "deleted_documents": 0,
+          "posting_blocks": 223692,
+          "sealed_posting_blocks": 223692,
+          "micro_posting_blocks": 0,
+          "delta_posting_blocks": 0,
+          "stale_postings": 0,
+          "root_generation": 101
+        },
+        {
+          "collection": "gh_items",
+          "live_documents": 0,
+          "deleted_documents": 0,
+          "posting_blocks": 0,
+          "sealed_posting_blocks": 0,
+          "micro_posting_blocks": 0,
+          "delta_posting_blocks": 0,
+          "stale_postings": 0,
+          "root_generation": 1
+        },
+        {
+          "collection": "gh_comments",
+          "live_documents": 0,
+          "deleted_documents": 0,
+          "posting_blocks": 0,
+          "sealed_posting_blocks": 0,
+          "micro_posting_blocks": 0,
+          "delta_posting_blocks": 0,
+          "stale_postings": 0,
+          "root_generation": 1
+        }
+      ]
+    },
+    "treedb_include_all": {
+      "engine": "treedb-repo-mcp (full_200mb_all)",
+      "slice": "full_200mb_all",
+      "version": "treedb-repo-mcp 0.1.0",
+      "binary_sha256": "e2d83900da15170fdba947e80e5547b4d54a1ed974d1e301b358d4e646a68faf",
+      "extra_flags": [
+        "--include-ext",
+        "json,jsonl,csv,log,yaml,html",
+        "--max-file-bytes",
+        "16777216"
+      ],
+      "ingest_s": 125.488,
+      "ingest_mib_s": 1.59,
+      "files_indexed": 8772,
+      "chunks_indexed": 83247,
+      "files_skipped": 0,
+      "disk_wal_excl_bytes": 521185373,
+      "disk_wal_incl_bytes": 525384808,
+      "disk_ratio_wal_excl": 2.485,
+      "disk_ratio_wal_incl": 2.505,
+      "peak_ingest_rss_mb": 5600.95,
+      "cold_restart_s": 0.152,
+      "idle_budget_no_watch": null,
+      "idle_budget_watch": null,
+      "queries_count": 60,
+      "mcp_hits_pct": 100.0,
+      "mcp_http_latency": {
+        "count": 60,
+        "p50_ms": 15.58,
+        "p95_ms": 21.781,
+        "p99_ms": 23.555,
+        "max_ms": 29.474,
+        "mean_ms": 16.095
+      },
+      "mcp_server_elapsed": {
+        "count": 60,
+        "p50_ms": 14.964,
+        "p95_ms": 21.157,
+        "p99_ms": 23.021,
+        "max_ms": 28.902,
+        "mean_ms": 15.577
+      },
+      "post_query_rss_mb": 291.09,
+      "status_collections": [
+        {
+          "collection": "repo_chunks",
+          "live_documents": 83247,
+          "deleted_documents": 0,
+          "posting_blocks": 946114,
+          "sealed_posting_blocks": 946114,
+          "micro_posting_blocks": 0,
+          "delta_posting_blocks": 0,
+          "stale_postings": 0,
+          "root_generation": 128
+        },
+        {
+          "collection": "gh_items",
+          "live_documents": 0,
+          "deleted_documents": 0,
+          "posting_blocks": 0,
+          "sealed_posting_blocks": 0,
+          "micro_posting_blocks": 0,
+          "delta_posting_blocks": 0,
+          "stale_postings": 0,
+          "root_generation": 1
+        },
+        {
+          "collection": "gh_comments",
+          "live_documents": 0,
+          "deleted_documents": 0,
+          "posting_blocks": 0,
+          "sealed_posting_blocks": 0,
+          "micro_posting_blocks": 0,
+          "delta_posting_blocks": 0,
+          "stale_postings": 0,
+          "root_generation": 1
+        }
+      ]
+    }
+  }
+}
