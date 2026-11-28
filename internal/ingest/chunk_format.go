@@ -555,7 +555,7 @@ func formatRepoEmbedText(title, path, heading, body string) []byte {
 		}
 		sb.WriteString(p)
 	}
-	if h != "" {
+	if h != "" && !strings.EqualFold(h, t) {
 		if sb.Len() > 0 {
 			sb.WriteByte('\n')
 		}

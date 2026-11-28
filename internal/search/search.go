@@ -529,8 +529,14 @@ func (e *Engine) resolveVectorMode(requested string) (string, error) {
 	}
 }
 
+var vectorSearchBufPool = sync.Pool{
+	New: func() any {
+		return new(collections.VectorIndexSearchBuffer)
+	},
+}
+
 func buildVectorSearchOptions(qVec []float32, vectorCandLimit int, vectorMode string) collections.VectorIndexSearchOptions {
-	ef := max(128, vectorCandLimit)
+	ef := max(256, vectorCandLimit*2)
 	opts := collections.VectorIndexSearchOptions{
 		IndexName: store.VectorIndexName,
 		Query:     qVec,
@@ -541,7 +547,7 @@ func buildVectorSearchOptions(qVec []float32, vectorCandLimit int, vectorMode st
 	if vectorMode == config.VectorModeQuantizedRerank {
 		opts.QueryMode = collections.VectorIndexQueryModeQuantizedRerank
 		opts.QuantizedIndexName = store.VectorQuantizedIndexName
-		opts.QuantizedRerankCandidates = max(vectorCandLimit, 128)
+		opts.QuantizedRerankCandidates = max(vectorCandLimit, 192)
 	}
 	return opts
 }
@@ -624,8 +630,9 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 					return
 				}
 			}
-			var buf collections.VectorIndexSearchBuffer
-			vResp, err := req.col.SearchVectorIndexWithBuffer(vOpts, &buf)
+			buf := vectorSearchBufPool.Get().(*collections.VectorIndexSearchBuffer)
+			buf.Reset()
+			vResp, err := req.col.SearchVectorIndexWithBuffer(vOpts, buf)
 			vStats = vResp.Stats
 			if err == nil {
 				// Copy buffer-aliased IDs into owned strings before releasing buf.
@@ -637,10 +644,12 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 					}
 				}
 				buf.Reset()
+				vectorSearchBufPool.Put(buf)
 				vErr = nil
 				return
 			}
 			buf.Reset()
+			vectorSearchBufPool.Put(buf)
 			vErr = err
 			if !isRetryablePreparedVectorErr(err, vStats) {
 				return
@@ -1199,16 +1208,18 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	}
 	resp.Stats = buildResultStats(resp.Hits, cands, collapseRej, omittedPost, moreAfterTopK, budgetHit)
 	if opts.Explain && mode == "lexical" {
-		// Also attach lexical explain for the query terms/path diagnostics.
-		exCandLimit, exMaxPostings := defaultDirectTextCandidateBudget(topK)
+		// Also attach lightweight lexical explain for query terms/path diagnostics
+		// without re-fetching documents.
+		exCandLimit, exMaxPostings := defaultDirectTextCandidateBudget(1)
 		if exResp, _, exErr := searchTextWithBudgetRetry(e.store.RepoChunks, collections.TextSearchOptions{
 			IndexName:          store.TextIndexName,
 			Query:              opts.Query,
 			QueryMode:          qMode,
 			Operator:           op,
-			TopK:               topK,
+			TopK:               1,
 			CandidateLimit:     exCandLimit,
 			MaxPostingsScanned: exMaxPostings,
+			IncludeDocuments:   false,
 			Explain:            true,
 		}); exErr == nil {
 			resp.Explain = exResp.Explain
@@ -1356,15 +1367,16 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 			itemStats = &stCopy
 			itemHits = decodeGHItemHybridResults(hResp.Results, opts.Query)
 			if opts.Explain && mode == "lexical" {
-				exCandLimit, exMaxPostings := defaultDirectTextCandidateBudget(topK)
+				exCandLimit, exMaxPostings := defaultDirectTextCandidateBudget(1)
 				if ex, _, exErr := searchTextWithBudgetRetry(e.store.GHItems, collections.TextSearchOptions{
 					IndexName:          store.TextIndexName,
 					Query:              opts.Query,
 					QueryMode:          normalizeQueryMode(opts.QueryMode),
 					Operator:           normalizeOperator(opts.Operator),
-					TopK:               topK,
+					TopK:               1,
 					CandidateLimit:     exCandLimit,
 					MaxPostingsScanned: exMaxPostings,
+					IncludeDocuments:   false,
 					Explain:            true,
 				}); exErr == nil {
 					itemExplain = ex.Explain

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1397,5 +1398,141 @@ func TestStoreDisablesBackgroundVlogGeneration(t *testing.T) {
 		if strings.Contains(stacks, forbidden) {
 			t.Fatalf("expected reopened store with ValueLogGenerationOff not to run %s", forbidden)
 		}
+	}
+}
+
+func TestStoreCloseIdempotentAndSyncStateCache(t *testing.T) {
+	repoDir := t.TempDir()
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-close-cache")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	if _, ok, err := st.GetSyncState("repo"); err != nil || ok {
+		t.Fatalf("expected missing repo sync state, got ok=%v err=%v", ok, err)
+	}
+	want := store.SyncStateRecord{
+		RepoDir:       repoDir,
+		HeadSHA:       "deadbeef",
+		FilesIndexed:  7,
+		ChunksIndexed: 11,
+	}
+	if err := st.PutSyncState("repo", want); err != nil {
+		t.Fatalf("PutSyncState: %v", err)
+	}
+	got, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok || got.HeadSHA != "deadbeef" || got.FilesIndexed != 7 || got.ChunksIndexed != 11 {
+		t.Fatalf("GetSyncState after PutSyncState mismatch: got=%+v ok=%v err=%v", got, ok, err)
+	}
+
+	// Concurrent GetSyncState/PutSyncState must remain race-free and coherent.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				rec := want
+				rec.FilesIndexed = id*100 + i
+				if err := st.PutSyncState("concurrent", rec); err != nil {
+					errCh <- err
+					return
+				}
+				if _, _, err := st.GetSyncState("concurrent"); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent Get/PutSyncState failed: %v", err)
+	}
+	if got, ok, err := st.GetSyncState("concurrent"); err != nil || !ok || got.HeadSHA != "deadbeef" {
+		t.Fatalf("post-race GetSyncState mismatch: got=%+v ok=%v err=%v", got, ok, err)
+	}
+
+	// Concurrent Close must serialize cleanly and remain idempotent.
+	var closeWG sync.WaitGroup
+	closeErrs := make(chan error, 4)
+	for g := 0; g < 4; g++ {
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			closeErrs <- st.Close()
+		}()
+	}
+	closeWG.Wait()
+	close(closeErrs)
+	for err := range closeErrs {
+		if err != nil {
+			t.Fatalf("concurrent Close failed: %v", err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("repeat Close must be idempotent, got: %v", err)
+	}
+}
+
+func TestStoreEmptiedVectorCollectionMaintainAndGC(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	filePath := filepath.Join(repoDir, "doc.md")
+	if err := os.WriteFile(filePath, []byte("# Title\n\nAlpha beta gamma vector content.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-emptied-vec")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 64,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	if _, err := st.Maintain(ctx, true, true); err != nil {
+		t.Fatalf("initial Maintain: %v", err)
+	}
+	eng := search.NewEngine(st)
+	res, err := eng.SearchCode(ctx, search.CodeOptions{Query: "alpha vector", Mode: "hybrid", TopK: 5})
+	if err != nil || len(res.Hits) == 0 {
+		t.Fatalf("initial hybrid search expected hit, got hits=%d err=%v", len(res.Hits), err)
+	}
+
+	// Delete all repo files, re-sync, and maintain with compaction.
+	if err := os.Remove(filePath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("post-delete SyncRepo: %v", err)
+	}
+	if _, err := st.Maintain(ctx, true, true); err != nil {
+		t.Fatalf("post-delete Maintain(compact=true) failed: %v", err)
+	}
+	resAfter, err := eng.SearchCode(ctx, search.CodeOptions{Query: "alpha vector", Mode: "hybrid", TopK: 5})
+	if err != nil || len(resAfter.Hits) != 0 {
+		t.Fatalf("post-delete hybrid search expected 0 hits, got hits=%d err=%v", len(resAfter.Hits), err)
 	}
 }

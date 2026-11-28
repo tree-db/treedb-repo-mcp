@@ -419,6 +419,13 @@ func TestEnrichedSanitizedEmbedTextAndOversizedTelemetry(t *testing.T) {
 		t.Fatalf("expected enriched repo embed text with title+path+breadcrumb, got: %q", repoInputs)
 	}
 
+	// When heading matches title exactly (e.g. single-H1 markdown doc), formatRepoEmbedText
+	// omits the duplicate heading line while preserving title, path, and body.
+	dedup := string(formatRepoEmbedText("Exact Title", "docs/a.md", "Exact Title", "# Exact Title\n\nBody text"))
+	if strings.Count(dedup, "Exact Title") != 2 { // once in header, once in body; NOT duplicated as heading
+		t.Fatalf("expected formatRepoEmbedText to omit duplicate heading matching title, got: %q", dedup)
+	}
+
 	// Index GitHub PR + review comment and verify enriched embed formats.
 	item := GitHubItem{
 		Kind:      "pr",

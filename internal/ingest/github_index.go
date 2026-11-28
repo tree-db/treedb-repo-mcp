@@ -379,10 +379,14 @@ func indexGitHubItemsDetailed(ctx context.Context, st *store.Store, items []GitH
 					"chunk_config_fingerprint": wantChunkFP,
 				},
 			}
+			var itemEmbed []byte
+			if st.HasEmbedder() {
+				itemEmbed = formatGHItemEmbedText(it.Kind, it.Number, titleSanitized, labelsStr, ch.Text)
+			}
 			itemChunks = append(itemChunks, pendingChunk{
 				id:       []byte(ch.ID),
 				doc:      doc,
-				bodyText: formatGHItemEmbedText(it.Kind, it.Number, titleSanitized, labelsStr, ch.Text),
+				bodyText: itemEmbed,
 			})
 		}
 
@@ -451,10 +455,14 @@ func indexGitHubItemsDetailed(ctx context.Context, st *store.Store, items []GitH
 						"updated_at":    cm.UpdatedAt.UTC().Unix(),
 					},
 				}
+				var cmEmbed []byte
+				if st.HasEmbedder() {
+					cmEmbed = formatGHCommentEmbedText(titleSanitized, reviewPathSanitized, ch.Text)
+				}
 				commentChunks = append(commentChunks, pendingChunk{
 					id:       []byte(ch.ID),
 					doc:      doc,
-					bodyText: formatGHCommentEmbedText(titleSanitized, reviewPathSanitized, ch.Text),
+					bodyText: cmEmbed,
 				})
 			}
 		}

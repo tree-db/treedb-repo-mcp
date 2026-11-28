@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -67,7 +69,11 @@ type RepoSyncOptions struct {
 func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoSyncStats, error) {
 	cfg := st.Config()
 	if opts.BatchChunks <= 0 {
-		opts.BatchChunks = 512
+		if st.HasEmbedder() {
+			opts.BatchChunks = 512
+		} else {
+			opts.BatchChunks = 4096
+		}
 	}
 	var stats RepoSyncStats
 	stats.HeadSHA = gitHeadSHA(cfg.RepoDir)
@@ -92,7 +98,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 
 	present := make(map[string]struct{}, len(files))
 	seenPaths := make(map[string]struct{}, len(files))
-	var changedPaths []string
+	changedPaths := make([]string, 0, len(files))
 	for _, rel := range files {
 		if err := ctx.Err(); err != nil {
 			return stats, err
@@ -102,22 +108,17 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 			continue
 		}
 		seenPaths[norm] = struct{}{}
-		if _, safeOK := lstatSafeRegularRepoFile(repoRoot, norm); !safeOK {
-			continue
-		}
-		present[norm] = struct{}{}
 		_, _, include, _ := cfg.ClassifyRepoFile(norm)
 		if !include {
 			stats.FilesSkipped++
-			if prev, ok := existingMeta[norm]; ok && prev.ChunkCount > 0 {
-				delete(present, norm)
-			}
 			continue
 		}
+		present[norm] = struct{}{}
 		changedPaths = append(changedPaths, norm)
 	}
 
-	// Delete files that disappeared, became symlinks, or are now excluded.
+	// Delete files that disappeared or are now excluded.
+	// (Symlink replacements and unreadable/binary files are handled in syncFileList via staleToDelete.)
 	var toDelete []string
 	for path := range existingMeta {
 		if _, ok := present[path]; !ok {
@@ -125,7 +126,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		}
 	}
 	if len(toDelete) > 0 {
-		deleted, err := deleteRepoFiles(st, toDelete)
+		deleted, err := deleteRepoFiles(st, toDelete, existingMeta)
 		if err != nil {
 			return stats, fmt.Errorf("delete removed repo files: %w", err)
 		}
@@ -142,13 +143,10 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		}
 	}
 
-	// Persist repo sync watermark & totals.
-	allMeta, err := loadAllRepoFileMeta(st)
-	if err != nil {
-		return stats, err
-	}
+	// Persist repo sync watermark & totals directly from the in-memory existingMeta map
+	// (kept coherent by deleteRepoFiles and upsertRepoFileMetasBatch) without a second full disk scan.
 	totalIndexed, totalChunks := 0, 0
-	for _, m := range allMeta {
+	for _, m := range existingMeta {
 		if m.ChunkCount > 0 {
 			totalIndexed++
 			totalChunks += m.ChunkCount
@@ -264,7 +262,7 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		}
 	}
 	if len(toDelete) > 0 {
-		del, err := deleteRepoFiles(st, toDelete)
+		del, err := deleteRepoFiles(st, toDelete, existing)
 		if err != nil {
 			return stats, err
 		}
@@ -312,7 +310,42 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 type pendingChunk struct {
 	id       []byte
 	doc      map[string]any
+	docRaw   []byte
 	bodyText []byte
+}
+
+type repoChunkDoc struct {
+	ID           string        `json:"id"`
+	Path         string        `json:"path"`
+	Title        string        `json:"title"`
+	Heading      string        `json:"heading"`
+	Body         string        `json:"body"`
+	ChunkParent  string        `json:"chunk_parent"`
+	ChunkOrdinal int           `json:"chunk_ordinal"`
+	ChunkKind    string        `json:"chunk_kind"`
+	Meta         repoChunkMeta `json:"meta"`
+}
+
+type repoChunkMeta struct {
+	TopDir     string `json:"top_dir"`
+	SubDir     string `json:"sub_dir"`
+	Ext        string `json:"ext"`
+	Lang       string `json:"lang"`
+	StartLine  int    `json:"start_line"`
+	EndLine    int    `json:"end_line"`
+	SHA256     string `json:"sha256"`
+	SizeBytes  int64  `json:"size_bytes"`
+	ChunkCount int    `json:"chunk_count"`
+	UpdatedAt  int64  `json:"updated_at"`
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 type repoRawBatch struct {
@@ -360,6 +393,10 @@ func prepareRepoBatch(ctx context.Context, st *store.Store, raw repoRawBatch) re
 	prep.docs = make([][]byte, len(raw.chunks))
 	for i := range raw.chunks {
 		prep.ids[i] = raw.chunks[i].id
+		if len(raw.chunks[i].docRaw) > 0 {
+			prep.docs[i] = raw.chunks[i].docRaw
+			continue
+		}
 		docRaw, err := json.Marshal(raw.chunks[i].doc)
 		if err != nil {
 			prep.err = err
@@ -477,8 +514,10 @@ func syncFileList(
 		}
 	}()
 
+	var readWG sync.WaitGroup
 	defer func() {
 		pipeCancel()
+		readWG.Wait()
 		closeRaw()
 		wg.Wait()
 	}()
@@ -558,45 +597,48 @@ func syncFileList(
 		}
 	}
 
-	for _, norm := range paths {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	hasEmbedder := st.HasEmbedder()
+	var prevMetaSnap map[string]RepoFileMeta
+	if len(existingMeta) > 0 {
+		prevMetaSnap = maps.Clone(existingMeta)
+	}
+
+	type processedRepoFile struct {
+		norm            string
+		skipped         bool
+		unchanged       bool
+		markStale       bool
+		parentToReplace []byte
+		chunks          []pendingChunk
+		meta            RepoFileMeta
+		err             error
+	}
+
+	processOneFile := func(norm string) processedRepoFile {
 		ext, lang, include, _ := cfg.ClassifyRepoFile(norm)
 		if !include {
-			stats.FilesSkipped++
-			markStaleIfHadPrev(norm)
-			continue
+			return processedRepoFile{norm: norm, skipped: true, markStale: true}
 		}
 		info, raw, safeOK, tooLarge, err := readSafeRepoFile(repoRoot, norm, cfg.MaxFileBytes)
 		if !safeOK {
-			markStaleIfHadPrev(norm)
-			continue
+			return processedRepoFile{norm: norm, markStale: true}
 		}
 		if tooLarge {
-			stats.FilesSkipped++
-			markStaleIfHadPrev(norm)
-			continue
+			return processedRepoFile{norm: norm, skipped: true, markStale: true}
 		}
 		if err != nil {
-			if os.IsNotExist(err) {
-				markStaleIfHadPrev(norm)
-			}
-			continue
+			return processedRepoFile{norm: norm, markStale: os.IsNotExist(err)}
 		}
 		if len(bytes.TrimSpace(raw)) == 0 || config.LooksBinary(raw) {
-			stats.FilesSkipped++
-			markStaleIfHadPrev(norm)
-			continue
+			return processedRepoFile{norm: norm, skipped: true, markStale: true}
 		}
 		sum := sha256.Sum256(raw)
 		shaHex := hex.EncodeToString(sum[:])
-		prev, hadPrev := existingMeta[norm]
-		embedMatches := !st.HasEmbedder() || (prev.EmbedFingerprint != "" && prev.EmbedFingerprint == wantEmbedFP)
+		prev, hadPrev := prevMetaSnap[norm]
+		embedMatches := !hasEmbedder || (prev.EmbedFingerprint != "" && prev.EmbedFingerprint == wantEmbedFP)
 		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
 		if hadPrev && prev.SHA256 == shaHex && prev.ChunkCount > 0 && embedMatches && chunkMatches {
-			stats.FilesUnchanged++
-			continue
+			return processedRepoFile{norm: norm, unchanged: true}
 		}
 
 		text := string(raw)
@@ -607,28 +649,38 @@ func syncFileList(
 		chunkCfg := chunkConfigForLang(cfg, lang)
 		chunks, err := splitFormattedChunks(parentID, text, lang, chunkCfg)
 		if err != nil || len(chunks) == 0 {
-			stats.FilesSkipped++
-			markStaleIfHadPrev(norm)
-			continue
+			return processedRepoFile{norm: norm, skipped: true, markStale: true}
 		}
 
+		var replaceParent []byte
 		if hadPrev && prev.ChunkCount > 0 {
-			batchParentsToReplace = append(batchParentsToReplace, []byte(parentID))
+			replaceParent = []byte(parentID)
 		}
 
 		topDir, subDir := splitDirHierarchy(norm)
 		title := sanitizeUTF8(extractDocumentTitle(norm, lang, text))
 		lineStarts := buildLineByteOffsets(text)
-		runeToByte := buildRuneToByteOffsets(text)
+		var runeToByte []int
+		ascii := isASCII(text)
+		if !ascii {
+			runeToByte = buildRuneToByteOffsets(text)
+		}
 		updatedAt := info.ModTime().UTC().Unix()
 		var mdHeadings *markdownHeadingIndex
 		if lang == "markdown" {
 			mdHeadings = buildMarkdownHeadingIndex(text)
 		}
 
+		fileChunks := make([]pendingChunk, 0, len(chunks))
 		for _, ch := range chunks {
-			startByte := runeToByte[ch.StartOffset]
-			endByte := runeToByte[ch.EndOffset]
+			var startByte, endByte int
+			if ascii {
+				startByte = ch.StartOffset
+				endByte = ch.EndOffset
+			} else {
+				startByte = runeToByte[ch.StartOffset]
+				endByte = runeToByte[ch.EndOffset]
+			}
 			startLine := byteOffsetToLine(lineStarts, startByte)
 			endLine := byteOffsetToLine(lineStarts, max(startByte, endByte-1))
 			heading := ""
@@ -637,52 +689,146 @@ func syncFileList(
 			}
 			bodySanitized := sanitizeUTF8(ch.Text)
 
-			doc := map[string]any{
-				"id":                      ch.ID,
-				"path":                    norm,
-				"title":                   title,
-				"heading":                 heading,
-				"body":                    bodySanitized,
-				chunking.MetaFieldParent:  ch.ParentID,
-				chunking.MetaFieldOrdinal: ch.Ordinal,
-				chunking.MetaFieldKind:    chunking.KindChunk,
-				"meta": map[string]any{
-					"top_dir":     topDir,
-					"sub_dir":     subDir,
-					"ext":         ext,
-					"lang":        lang,
-					"start_line":  startLine,
-					"end_line":    endLine,
-					"sha256":      shaHex,
-					"size_bytes":  info.Size(),
-					"chunk_count": len(chunks),
-					"updated_at":  updatedAt,
+			doc := repoChunkDoc{
+				ID:           ch.ID,
+				Path:         norm,
+				Title:        title,
+				Heading:      heading,
+				Body:         bodySanitized,
+				ChunkParent:  ch.ParentID,
+				ChunkOrdinal: ch.Ordinal,
+				ChunkKind:    chunking.KindChunk,
+				Meta: repoChunkMeta{
+					TopDir:     topDir,
+					SubDir:     subDir,
+					Ext:        ext,
+					Lang:       lang,
+					StartLine:  startLine,
+					EndLine:    endLine,
+					SHA256:     shaHex,
+					SizeBytes:  info.Size(),
+					ChunkCount: len(chunks),
+					UpdatedAt:  updatedAt,
 				},
 			}
-			batchChunks = append(batchChunks, pendingChunk{
+			docRaw, err := json.Marshal(&doc)
+			if err != nil {
+				return processedRepoFile{norm: norm, err: err}
+			}
+			var embedText []byte
+			if hasEmbedder {
+				embedText = formatRepoEmbedText(title, norm, heading, bodySanitized)
+			}
+			fileChunks = append(fileChunks, pendingChunk{
 				id:       []byte(ch.ID),
-				doc:      doc,
-				bodyText: formatRepoEmbedText(title, norm, heading, bodySanitized),
+				docRaw:   docRaw,
+				bodyText: embedText,
 			})
 		}
 
-		batchMetas = append(batchMetas, RepoFileMeta{
-			Path:             norm,
-			SHA256:           shaHex,
-			SizeBytes:        info.Size(),
-			ChunkCount:       len(chunks),
-			Ext:              ext,
-			Lang:             lang,
-			TopDir:           topDir,
-			SubDir:           subDir,
-			UpdatedAt:        updatedAt,
-			IndexedAt:        time.Now().UTC(),
-			EmbedFingerprint: wantEmbedFP,
-			ChunkConfig:      wantChunkCfg,
-		})
+		return processedRepoFile{
+			norm:            norm,
+			parentToReplace: replaceParent,
+			chunks:          fileChunks,
+			meta: RepoFileMeta{
+				Path:             norm,
+				SHA256:           shaHex,
+				SizeBytes:        info.Size(),
+				ChunkCount:       len(chunks),
+				Ext:              ext,
+				Lang:             lang,
+				TopDir:           topDir,
+				SubDir:           subDir,
+				UpdatedAt:        updatedAt,
+				IndexedAt:        time.Now().UTC(),
+				EmbedFingerprint: wantEmbedFP,
+				ChunkConfig:      wantChunkCfg,
+			},
+		}
+	}
 
+	consumeFile := func(res processedRepoFile) error {
+		if res.err != nil {
+			return res.err
+		}
+		if res.unchanged {
+			stats.FilesUnchanged++
+			return nil
+		}
+		if res.skipped {
+			stats.FilesSkipped++
+		}
+		if res.markStale {
+			markStaleIfHadPrev(res.norm)
+		}
+		if len(res.chunks) == 0 {
+			return nil
+		}
+		if len(res.parentToReplace) > 0 {
+			batchParentsToReplace = append(batchParentsToReplace, res.parentToReplace)
+		}
+		batchChunks = append(batchChunks, res.chunks...)
+		batchMetas = append(batchMetas, res.meta)
 		if len(batchChunks) >= opts.BatchChunks {
-			if err := submitBatch(); err != nil {
+			return submitBatch()
+		}
+		return nil
+	}
+
+	numWorkers := min(runtime.GOMAXPROCS(0), 8)
+	if numWorkers <= 1 || len(paths) < 16 {
+		for _, norm := range paths {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := consumeFile(processOneFile(norm)); err != nil {
+				return err
+			}
+		}
+	} else {
+		pathCh := make(chan string, numWorkers*4)
+		resCh := make(chan processedRepoFile, numWorkers*4)
+		var workersWG sync.WaitGroup
+		workersWG.Add(numWorkers)
+		readWG.Add(numWorkers + 2)
+		for w := 0; w < numWorkers; w++ {
+			go func() {
+				defer readWG.Done()
+				defer workersWG.Done()
+				for norm := range pathCh {
+					if pipeCtx.Err() != nil {
+						return
+					}
+					res := processOneFile(norm)
+					select {
+					case resCh <- res:
+					case <-pipeCtx.Done():
+						return
+					}
+				}
+			}()
+		}
+		go func() {
+			defer readWG.Done()
+			defer close(pathCh)
+			for _, norm := range paths {
+				select {
+				case pathCh <- norm:
+				case <-pipeCtx.Done():
+					return
+				}
+			}
+		}()
+		go func() {
+			defer readWG.Done()
+			workersWG.Wait()
+			close(resCh)
+		}()
+		for res := range resCh {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := consumeFile(res); err != nil {
 				return err
 			}
 		}
@@ -703,7 +849,7 @@ func syncFileList(
 		return fmt.Errorf("repo ingest pipeline incomplete: applied %d of %d batches", appliedBatches, submittedBatches)
 	}
 	if len(staleToDelete) > 0 {
-		del, err := deleteRepoFiles(st, staleToDelete)
+		del, err := deleteRepoFiles(st, staleToDelete, existingMeta)
 		if err != nil {
 			return err
 		}
@@ -715,7 +861,7 @@ func syncFileList(
 	return nil
 }
 
-func deleteRepoFiles(st *store.Store, paths []string) (int, error) {
+func deleteRepoFiles(st *store.Store, paths []string, existingMeta map[string]RepoFileMeta) (int, error) {
 	if len(paths) == 0 {
 		return 0, nil
 	}
@@ -732,6 +878,11 @@ func deleteRepoFiles(st *store.Store, paths []string) (int, error) {
 		}
 		if _, err := st.RepoFilesMeta.DeleteBatch(parentIDs); err != nil {
 			return deleted, err
+		}
+		if existingMeta != nil {
+			for _, p := range paths[start:end] {
+				delete(existingMeta, p)
+			}
 		}
 		deleted += len(parentIDs)
 	}
@@ -772,16 +923,31 @@ func upsertRepoFileMetasBatch(st *store.Store, existingMeta map[string]RepoFileM
 			}
 		}
 	}
-	for _, u := range updates {
-		found, _, err := st.RepoFilesMeta.Update(u.id, func([]byte) ([]byte, bool, error) {
-			return u.raw, true, nil
-		})
-		if err != nil {
-			return err
+	if len(updates) > 0 {
+		items := make([]collections.UpdateBatchItem, len(updates))
+		for i, u := range updates {
+			rawCopy := u.raw
+			items[i] = collections.UpdateBatchItem{
+				DocumentID: u.id,
+				Update: func([]byte) ([]byte, bool, error) {
+					return rawCopy, true, nil
+				},
+			}
 		}
-		if !found {
-			if _, err := st.RepoFilesMeta.Insert(u.id, u.raw); err != nil {
-				return err
+		results, err := st.RepoFilesMeta.UpdateBatch(items)
+		if err != nil {
+			return fmt.Errorf("update repo_files_meta batch: %w", err)
+		}
+		var missingIDs, missingDocs [][]byte
+		for i, res := range results {
+			if !res.Matched {
+				missingIDs = append(missingIDs, updates[i].id)
+				missingDocs = append(missingDocs, updates[i].raw)
+			}
+		}
+		if len(missingIDs) > 0 {
+			if _, err := st.RepoFilesMeta.InsertBatch(missingIDs, missingDocs); err != nil {
+				return fmt.Errorf("insert missing repo_files_meta batch: %w", err)
 			}
 		}
 	}

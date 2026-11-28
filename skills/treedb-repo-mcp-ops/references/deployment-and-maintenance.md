@@ -17,8 +17,8 @@
 | `--git-remote` | — | *(branch upstream or `origin`)* | Optional git remote name to fetch when `--git-poll` is enabled |
 | `--git-branch` | — | *(current branch upstream)* | Optional git branch to track when `--git-poll` is enabled |
 | `--gh-poll` | — | `60s` | GitHub incremental poll interval (`0` disables) |
-| `--watch-debounce` | — | `500ms` | Filesystem change debounce window |
-| `--maintain-interval` | — | `15m` | Periodic `MaintainTextIndexes` sealing/compaction (`0` disables) |
+| `--watch-debounce` | — | `1200ms` | Filesystem change debounce window |
+| `--maintain-interval` | — | `5m` | Periodic `MaintainTextIndexes` sealing/compaction (`0` disables) |
 | `--max-file-bytes` | — | `2097152` (2 MiB) | Max single indexed file size |
 | `--chunk-size` | — | `3000` | Target chunk size in runes |
 | `--chunk-overlap` | — | `300` | Chunk overlap in runes |
