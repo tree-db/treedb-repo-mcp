@@ -1,0 +1,1101 @@
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// RegistryConfig defines a multi-repository treedb-repo-mcp daemon configuration
+// loaded from repos.toml (or repos.json).
+type RegistryConfig struct {
+	SocketPath string       `json:"socket_path,omitempty"`
+	HTTPAddr   string       `json:"http_addr,omitempty"`
+	Defaults   RepoSettings `json:"defaults,omitempty"`
+	Repos      []RepoEntry  `json:"repos"`
+}
+
+// RepoSettings holds per-repo or default overrides for indexing/polling behavior.
+type RepoSettings struct {
+	DisableGitHub      *bool            `json:"disable_github,omitempty"`
+	DisableWatch       *bool            `json:"disable_watch,omitempty"`
+	GitPollInterval    string           `json:"git_poll_interval,omitempty"`
+	GitRemote          string           `json:"git_remote,omitempty"`
+	GitBranch          string           `json:"git_branch,omitempty"`
+	GitHubPollInterval string           `json:"github_poll_interval,omitempty"`
+	WatchDebounce      string           `json:"watch_debounce,omitempty"`
+	MaintainInterval   string           `json:"maintain_interval,omitempty"`
+	MaxFileBytes       int64            `json:"max_file_bytes,omitempty"`
+	ChunkSizeRunes     int              `json:"chunk_size_runes,omitempty"`
+	ChunkOverlapRunes  int              `json:"chunk_overlap_runes,omitempty"`
+	IncludeExtensions  []string         `json:"include_extensions,omitempty"`
+	ExcludeExtensions  []string         `json:"exclude_extensions,omitempty"`
+	BotLogins          []string         `json:"bot_logins,omitempty"`
+	DurabilityProfile  string           `json:"durability_profile,omitempty"`
+	Embedding          *EmbeddingConfig `json:"embedding,omitempty"`
+}
+
+// RepoEntry registers one repository inside a RegistryConfig.
+type RepoEntry struct {
+	Name       string `json:"name,omitempty"`
+	Path       string `json:"path"`
+	GitHubRepo string `json:"github_repo,omitempty"`
+	DataDir    string `json:"data_dir,omitempty"`
+	RepoSettings
+}
+
+// NamedRepoConfig pairs a canonical registry repo name with its resolved Config.
+type NamedRepoConfig struct {
+	Name   string
+	Config Config
+}
+
+// DefaultRegistryPath returns the default ~/.config/treedb-mcp/repos.toml path.
+func DefaultRegistryPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		home = os.TempDir()
+	}
+	return filepath.Join(home, ".config", "treedb-mcp", "repos.toml")
+}
+
+// DefaultMultiSocketPath returns the default Unix socket path for a multi-repo daemon.
+// registryPath is expanded and resolved to an absolute cleaned path before hashing so
+// relative, tilde, and absolute references to the same registry share one socket, while
+// different registries with the same filename (e.g. ./repos.toml) get distinct sockets.
+func DefaultMultiSocketPath(registryPath string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		home = os.TempDir()
+	}
+	canon := CanonicalPath(registryPath)
+	h := shortHash(canon)
+	return DefaultSocketPath(filepath.Join(home, ".cache", "treedb-repo-mcp"), "multi-"+h+".sock", h)
+}
+
+// ExpandHomePath expands a leading "~" or "~/" to the current user's home directory.
+func ExpandHomePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+// CanonicalPath expands "~", resolves p to a cleaned absolute path, and
+// resolves symlinks on existing paths (or their parent directory) so equivalent
+// references (e.g. /var vs /private/var on macOS, or relative vs absolute) map
+// to the exact same canonical path.
+func CanonicalPath(p string) string {
+	p = ExpandHomePath(p)
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = filepath.Clean(abs)
+	} else {
+		p = filepath.Clean(p)
+	}
+	if realPath, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(realPath)
+	}
+	dir := filepath.Dir(p)
+	if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Clean(filepath.Join(realDir, filepath.Base(p)))
+	}
+	return p
+}
+
+func expandHomePath(p string) string { return ExpandHomePath(p) }
+
+// LoadRegistry reads and parses a RegistryConfig from a .toml or .json file.
+func LoadRegistry(path string) (RegistryConfig, error) {
+	path = expandHomePath(path)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return RegistryConfig{}, fmt.Errorf("read registry %q: %w", path, err)
+	}
+	var reg RegistryConfig
+	if strings.EqualFold(filepath.Ext(path), ".json") || bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+		if err := json.Unmarshal(raw, &reg); err != nil {
+			return RegistryConfig{}, fmt.Errorf("parse json registry %q: %w", path, err)
+		}
+		return reg, nil
+	}
+	reg, err = ParseRegistryTOML(string(raw))
+	if err != nil {
+		return RegistryConfig{}, fmt.Errorf("parse toml registry %q: %w", path, err)
+	}
+	return reg, nil
+}
+
+// SaveRegistry atomically writes reg to path (.json if extension is .json, otherwise TOML).
+func SaveRegistry(path string, reg RegistryConfig) error {
+	path = expandHomePath(path)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create registry dir: %w", err)
+	}
+	var data []byte
+	var err error
+	if strings.EqualFold(filepath.Ext(path), ".json") {
+		data, err = json.MarshalIndent(reg, "", "  ")
+		if err != nil {
+			return err
+		}
+		data = append(data, '\n')
+	} else {
+		data = []byte(FormatRegistryTOML(reg))
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".repos-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp registry file: %w", err)
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("rename registry file: %w", err)
+	}
+	return nil
+}
+
+// ResolveRepoConfigs resolves each RepoEntry in reg into a validated NamedRepoConfig.
+func ResolveRepoConfigs(reg RegistryConfig, registryPath string) ([]NamedRepoConfig, string, string, error) {
+	if len(reg.Repos) == 0 {
+		return nil, "", "", errors.New("registry contains no [[repos]] entries")
+	}
+	sockPath := expandHomePath(reg.SocketPath)
+	if sockPath == "" {
+		sockPath = DefaultMultiSocketPath(registryPath)
+	}
+	httpAddr := strings.TrimSpace(reg.HTTPAddr)
+
+	seenNames := make(map[string]string, len(reg.Repos))
+	seenDataDirs := make(map[string]string, len(reg.Repos))
+	out := make([]NamedRepoConfig, 0, len(reg.Repos))
+
+	for i, entry := range reg.Repos {
+		repoPath := expandHomePath(entry.Path)
+		if repoPath == "" {
+			return nil, "", "", fmt.Errorf("repos[%d]: path is required", i)
+		}
+		cfg, err := DefaultConfig(repoPath)
+		if err != nil {
+			return nil, "", "", fmt.Errorf("repos[%d] (%s): %w", i, entry.Path, err)
+		}
+		// Apply defaults first, then per-repo overrides.
+		if err := applyRepoSettings(&cfg, reg.Defaults); err != nil {
+			return nil, "", "", fmt.Errorf("defaults for repos[%d]: %w", i, err)
+		}
+		if strings.TrimSpace(entry.GitHubRepo) != "" {
+			cfg.GitHubRepo = strings.TrimSpace(entry.GitHubRepo)
+		}
+		if strings.TrimSpace(entry.DataDir) != "" {
+			cfg.DataDir = expandHomePath(entry.DataDir)
+		}
+		if err := applyRepoSettings(&cfg, entry.RepoSettings); err != nil {
+			return nil, "", "", fmt.Errorf("repos[%d] (%s): %w", i, entry.Path, err)
+		}
+		// Individual repo daemons inside MultiDaemon do not bind separate sockets/HTTP ports.
+		cfg.SocketPath = ""
+		cfg.HTTPAddr = ""
+
+		if err := cfg.ValidateGitPoll(); err != nil {
+			return nil, "", "", fmt.Errorf("repos[%d] (%s): %w", i, entry.Path, err)
+		}
+		if err := cfg.Embedding.Validate(); err != nil {
+			return nil, "", "", fmt.Errorf("repos[%d] (%s): %w", i, entry.Path, err)
+		}
+		if err := cfg.ValidateDurabilityProfile(); err != nil {
+			return nil, "", "", fmt.Errorf("repos[%d] (%s): %w", i, entry.Path, err)
+		}
+
+		name := strings.TrimSpace(entry.Name)
+		if name == "" {
+			if strings.TrimSpace(cfg.GitHubRepo) != "" {
+				name = strings.TrimSpace(cfg.GitHubRepo)
+			} else {
+				name = filepath.Base(cfg.RepoDir)
+			}
+		}
+		lowerName := strings.ToLower(name)
+		if prev, dup := seenNames[lowerName]; dup {
+			return nil, "", "", fmt.Errorf("duplicate repo name %q (conflicts with %q)", name, prev)
+		}
+		seenNames[lowerName] = name
+
+		cleanDataDir := CanonicalPath(cfg.DataDir)
+		cfg.DataDir = cleanDataDir
+		if prev, dup := seenDataDirs[cleanDataDir]; dup {
+			return nil, "", "", fmt.Errorf("repo %q shares data_dir %q with %q", name, cleanDataDir, prev)
+		}
+		seenDataDirs[cleanDataDir] = name
+
+		out = append(out, NamedRepoConfig{
+			Name:   name,
+			Config: cfg,
+		})
+	}
+	return out, sockPath, httpAddr, nil
+}
+
+func applyRepoSettings(cfg *Config, s RepoSettings) error {
+	if s.DisableGitHub != nil {
+		cfg.DisableGitHub = *s.DisableGitHub
+	}
+	if s.DisableWatch != nil {
+		cfg.DisableWatch = *s.DisableWatch
+	}
+	if strings.TrimSpace(s.GitPollInterval) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(s.GitPollInterval))
+		if err != nil {
+			return fmt.Errorf("invalid git_poll_interval %q: %w", s.GitPollInterval, err)
+		}
+		if d < 0 {
+			return fmt.Errorf("git_poll_interval must be >= 0, got %s", d)
+		}
+		cfg.GitPollInterval = d
+	}
+	if strings.TrimSpace(s.GitRemote) != "" {
+		cfg.GitRemote = strings.TrimSpace(s.GitRemote)
+	}
+	if strings.TrimSpace(s.GitBranch) != "" {
+		cfg.GitBranch = strings.TrimSpace(s.GitBranch)
+	}
+	if strings.TrimSpace(s.GitHubPollInterval) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(s.GitHubPollInterval))
+		if err != nil {
+			return fmt.Errorf("invalid github_poll_interval %q: %w", s.GitHubPollInterval, err)
+		}
+		if d < 0 {
+			return fmt.Errorf("github_poll_interval must be >= 0, got %s", d)
+		}
+		cfg.GitHubPollInterval = d
+	}
+	if strings.TrimSpace(s.WatchDebounce) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(s.WatchDebounce))
+		if err != nil {
+			return fmt.Errorf("invalid watch_debounce %q: %w", s.WatchDebounce, err)
+		}
+		if d < 0 {
+			return fmt.Errorf("watch_debounce must be >= 0, got %s", d)
+		}
+		cfg.WatchDebounce = d
+	}
+	if strings.TrimSpace(s.MaintainInterval) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(s.MaintainInterval))
+		if err != nil {
+			return fmt.Errorf("invalid maintain_interval %q: %w", s.MaintainInterval, err)
+		}
+		if d < 0 {
+			return fmt.Errorf("maintain_interval must be >= 0, got %s", d)
+		}
+		cfg.MaintainInterval = d
+	}
+	if s.MaxFileBytes < 0 {
+		return fmt.Errorf("max_file_bytes must be >= 0, got %d", s.MaxFileBytes)
+	}
+	if s.MaxFileBytes > 0 {
+		cfg.MaxFileBytes = s.MaxFileBytes
+	}
+	if s.ChunkSizeRunes < 0 {
+		return fmt.Errorf("chunk_size_runes must be >= 0, got %d", s.ChunkSizeRunes)
+	}
+	if s.ChunkSizeRunes > 0 {
+		cfg.ChunkSizeRunes = s.ChunkSizeRunes
+	}
+	if s.ChunkOverlapRunes < 0 {
+		return fmt.Errorf("chunk_overlap_runes must be >= 0, got %d", s.ChunkOverlapRunes)
+	}
+	if s.ChunkOverlapRunes > 0 {
+		cfg.ChunkOverlapRunes = s.ChunkOverlapRunes
+	}
+	if len(s.IncludeExtensions) > 0 {
+		cfg.IncludeExtensions = append(cfg.IncludeExtensions, s.IncludeExtensions...)
+	}
+	if len(s.ExcludeExtensions) > 0 {
+		cfg.ExcludeExtensions = append(cfg.ExcludeExtensions, s.ExcludeExtensions...)
+	}
+	if len(s.BotLogins) > 0 {
+		cfg.BotLogins = append(cfg.BotLogins, s.BotLogins...)
+	}
+	if strings.TrimSpace(s.DurabilityProfile) != "" {
+		cfg.DurabilityProfile = strings.TrimSpace(s.DurabilityProfile)
+	}
+	if s.Embedding != nil {
+		cfg.Embedding = *s.Embedding
+	}
+	return nil
+}
+
+// AddRepoToRegistry loads (or creates) the registry file at registryPath,
+// inserts or updates entry, and atomically saves it.
+func AddRepoToRegistry(registryPath string, entry RepoEntry) (RegistryConfig, RepoEntry, error) {
+	absPath, err := filepath.Abs(expandHomePath(entry.Path))
+	if err != nil {
+		return RegistryConfig{}, RepoEntry{}, fmt.Errorf("resolve repo path: %w", err)
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return RegistryConfig{}, RepoEntry{}, fmt.Errorf("stat repo path %q: %w", absPath, err)
+	}
+	if !info.IsDir() {
+		return RegistryConfig{}, RepoEntry{}, fmt.Errorf("repo path %q is not a directory", absPath)
+	}
+	entry.Path = absPath
+	if strings.TrimSpace(entry.GitHubRepo) == "" {
+		if gh, _ := DetectGitHubRepo(absPath); gh != "" {
+			entry.GitHubRepo = gh
+		}
+	}
+	if strings.TrimSpace(entry.Name) == "" {
+		if entry.GitHubRepo != "" {
+			entry.Name = entry.GitHubRepo
+		} else {
+			entry.Name = filepath.Base(absPath)
+		}
+	}
+	if strings.TrimSpace(entry.DataDir) != "" {
+		absData, err := filepath.Abs(expandHomePath(entry.DataDir))
+		if err != nil {
+			return RegistryConfig{}, RepoEntry{}, fmt.Errorf("resolve data dir: %w", err)
+		}
+		entry.DataDir = absData
+	}
+
+	var reg RegistryConfig
+	if _, statErr := os.Stat(expandHomePath(registryPath)); statErr == nil {
+		reg, err = LoadRegistry(registryPath)
+		if err != nil {
+			return RegistryConfig{}, RepoEntry{}, err
+		}
+	} else if !os.IsNotExist(statErr) {
+		return RegistryConfig{}, RepoEntry{}, statErr
+	}
+
+	replaced := false
+	for i := range reg.Repos {
+		if strings.EqualFold(reg.Repos[i].Name, entry.Name) || filepath.Clean(expandHomePath(reg.Repos[i].Path)) == filepath.Clean(entry.Path) {
+			reg.Repos[i] = entry
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		reg.Repos = append(reg.Repos, entry)
+	}
+
+	// Validate the resulting registry before persisting.
+	if _, _, _, err := ResolveRepoConfigs(reg, registryPath); err != nil {
+		return RegistryConfig{}, RepoEntry{}, err
+	}
+	if err := SaveRegistry(registryPath, reg); err != nil {
+		return RegistryConfig{}, RepoEntry{}, err
+	}
+	return reg, entry, nil
+}
+
+// RemoveRepoFromRegistry removes a repo entry matching name (case-insensitive)
+// or path from registryPath and atomically saves the file.
+func RemoveRepoFromRegistry(registryPath, nameOrPath string) (RegistryConfig, string, error) {
+	target := strings.TrimSpace(nameOrPath)
+	if target == "" {
+		return RegistryConfig{}, "", errors.New("repo name or path is required")
+	}
+	reg, err := LoadRegistry(registryPath)
+	if err != nil {
+		return RegistryConfig{}, "", err
+	}
+	absTarget, _ := filepath.Abs(expandHomePath(target))
+	removed := ""
+	kept := make([]RepoEntry, 0, len(reg.Repos))
+	for _, r := range reg.Repos {
+		if removed == "" && (strings.EqualFold(r.Name, target) || (absTarget != "" && filepath.Clean(expandHomePath(r.Path)) == filepath.Clean(absTarget))) {
+			removed = r.Name
+			if removed == "" {
+				removed = r.Path
+			}
+			continue
+		}
+		kept = append(kept, r)
+	}
+	if removed == "" {
+		return RegistryConfig{}, "", fmt.Errorf("repo %q not found in %s", nameOrPath, registryPath)
+	}
+	reg.Repos = kept
+	if err := SaveRegistry(registryPath, reg); err != nil {
+		return RegistryConfig{}, "", err
+	}
+	return reg, removed, nil
+}
+
+// ParseRegistryTOML parses a strict TOML subset supporting RegistryConfig:
+// top-level keys (socket_path, http_addr), [defaults], [defaults.embedding],
+// [[repos]], and [repos.embedding]. Zero external dependencies.
+func ParseRegistryTOML(src string) (RegistryConfig, error) {
+	var reg RegistryConfig
+	section := "root"
+	curRepoIdx := -1
+
+	lines := strings.Split(src, "\n")
+	for lineIdx := 0; lineIdx < len(lines); lineIdx++ {
+		lineNo := lineIdx + 1
+		line := strings.TrimSpace(stripTOMLComment(lines[lineIdx]))
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "[[") && strings.HasSuffix(line, "]]") {
+			hdr := strings.TrimSpace(line[2 : len(line)-2])
+			switch hdr {
+			case "repos":
+				reg.Repos = append(reg.Repos, RepoEntry{})
+				curRepoIdx = len(reg.Repos) - 1
+				section = "repo"
+			default:
+				return RegistryConfig{}, fmt.Errorf("line %d: unsupported array table [[%s]]", lineNo, hdr)
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			hdr := strings.TrimSpace(line[1 : len(line)-1])
+			switch hdr {
+			case "defaults":
+				section = "defaults"
+			case "defaults.embedding":
+				section = "defaults.embedding"
+				if reg.Defaults.Embedding == nil {
+					reg.Defaults.Embedding = &EmbeddingConfig{Normalize: true}
+				}
+			case "repos.embedding":
+				if curRepoIdx < 0 {
+					return RegistryConfig{}, fmt.Errorf("line %d: [repos.embedding] must follow a [[repos]] section", lineNo)
+				}
+				section = "repo.embedding"
+				if reg.Repos[curRepoIdx].Embedding == nil {
+					reg.Repos[curRepoIdx].Embedding = &EmbeddingConfig{Normalize: true}
+				}
+			default:
+				return RegistryConfig{}, fmt.Errorf("line %d: unsupported table [%s]", lineNo, hdr)
+			}
+			continue
+		}
+
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			return RegistryConfig{}, fmt.Errorf("line %d: expected key = value", lineNo)
+		}
+		key := strings.TrimSpace(line[:eq])
+		valRaw := strings.TrimSpace(line[eq+1:])
+		if strings.HasPrefix(valRaw, "[") && !strings.HasSuffix(valRaw, "]") {
+			var b strings.Builder
+			b.WriteString(valRaw)
+			closed := false
+			for lineIdx+1 < len(lines) {
+				lineIdx++
+				next := strings.TrimSpace(stripTOMLComment(lines[lineIdx]))
+				if next == "" {
+					continue
+				}
+				b.WriteByte(' ')
+				b.WriteString(next)
+				if strings.HasSuffix(next, "]") {
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				return RegistryConfig{}, fmt.Errorf("line %d: unterminated array for key %q", lineNo, key)
+			}
+			valRaw = b.String()
+		}
+
+		switch section {
+		case "root":
+			if err := setRootTOMLKey(&reg, key, valRaw); err != nil {
+				return RegistryConfig{}, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+		case "defaults":
+			if err := setSettingsTOMLKey(&reg.Defaults, key, valRaw); err != nil {
+				return RegistryConfig{}, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+		case "defaults.embedding":
+			if err := setEmbeddingTOMLKey(reg.Defaults.Embedding, key, valRaw); err != nil {
+				return RegistryConfig{}, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+		case "repo":
+			if curRepoIdx < 0 {
+				return RegistryConfig{}, fmt.Errorf("line %d: key %q outside [[repos]]", lineNo, key)
+			}
+			if err := setRepoTOMLKey(&reg.Repos[curRepoIdx], key, valRaw); err != nil {
+				return RegistryConfig{}, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+		case "repo.embedding":
+			if curRepoIdx < 0 {
+				return RegistryConfig{}, fmt.Errorf("line %d: key %q outside [[repos]]", lineNo, key)
+			}
+			if err := setEmbeddingTOMLKey(reg.Repos[curRepoIdx].Embedding, key, valRaw); err != nil {
+				return RegistryConfig{}, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+		}
+	}
+	return reg, nil
+}
+
+func setRootTOMLKey(reg *RegistryConfig, key, valRaw string) error {
+	switch key {
+	case "socket_path":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("socket_path: %w", err)
+		}
+		reg.SocketPath = v
+	case "http_addr":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("http_addr: %w", err)
+		}
+		reg.HTTPAddr = v
+	default:
+		return fmt.Errorf("unknown top-level key %q", key)
+	}
+	return nil
+}
+
+func setRepoTOMLKey(r *RepoEntry, key, valRaw string) error {
+	switch key {
+	case "name":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("name: %w", err)
+		}
+		r.Name = v
+	case "path":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("path: %w", err)
+		}
+		r.Path = v
+	case "github_repo":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("github_repo: %w", err)
+		}
+		r.GitHubRepo = v
+	case "data_dir":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("data_dir: %w", err)
+		}
+		r.DataDir = v
+	default:
+		return setSettingsTOMLKey(&r.RepoSettings, key, valRaw)
+	}
+	return nil
+}
+
+func setSettingsTOMLKey(s *RepoSettings, key, valRaw string) error {
+	switch key {
+	case "disable_github", "no_github":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.DisableGitHub = &v
+	case "disable_watch", "no_watch":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.DisableWatch = &v
+	case "git_poll_interval", "git_poll":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.GitPollInterval = v
+	case "git_remote":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.GitRemote = v
+	case "git_branch":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.GitBranch = v
+	case "github_poll_interval", "gh_poll":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.GitHubPollInterval = v
+	case "watch_debounce":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.WatchDebounce = v
+	case "maintain_interval":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.MaintainInterval = v
+	case "max_file_bytes":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.MaxFileBytes = v
+	case "chunk_size_runes", "chunk_size":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.ChunkSizeRunes = int(v)
+	case "chunk_overlap_runes", "chunk_overlap":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.ChunkOverlapRunes = int(v)
+	case "include_extensions":
+		v, err := parseTOMLStringArray(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.IncludeExtensions = v
+	case "exclude_extensions":
+		v, err := parseTOMLStringArray(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.ExcludeExtensions = v
+	case "bot_logins":
+		v, err := parseTOMLStringArray(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.BotLogins = v
+	case "durability_profile":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.DurabilityProfile = v
+	default:
+		return fmt.Errorf("unknown key %q", key)
+	}
+	return nil
+}
+
+func setEmbeddingTOMLKey(e *EmbeddingConfig, key, valRaw string) error {
+	switch key {
+	case "provider":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("provider: %w", err)
+		}
+		e.Provider = v
+	case "dimensions":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("dimensions: %w", err)
+		}
+		e.Dimensions = int(v)
+	case "base_url":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("base_url: %w", err)
+		}
+		e.BaseURL = v
+	case "model":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("model: %w", err)
+		}
+		e.Model = v
+	case "api_key_env":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("api_key_env: %w", err)
+		}
+		e.APIKeyEnv = v
+	case "batch_size":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("batch_size: %w", err)
+		}
+		e.BatchSize = int(v)
+	case "normalize":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("normalize: %w", err)
+		}
+		e.Normalize = v
+	case "send_dimensions":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("send_dimensions: %w", err)
+		}
+		e.SendDimensions = v
+	case "encoding_format":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("encoding_format: %w", err)
+		}
+		e.EncodingFormat = v
+	case "vector_mode":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("vector_mode: %w", err)
+		}
+		e.VectorMode = v
+	case "max_context_tokens":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("max_context_tokens: %w", err)
+		}
+		e.MaxContextTokens = int(v)
+	case "query_prefix":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("query_prefix: %w", err)
+		}
+		e.QueryPrefix = v
+	default:
+		return fmt.Errorf("unknown embedding key %q", key)
+	}
+	return nil
+}
+
+func stripTOMLComment(line string) string {
+	inDouble := false
+	inSingle := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '#':
+			return line[:i]
+		}
+	}
+	return line
+}
+
+func parseTOMLString(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		return strconv.Unquote(raw)
+	}
+	if len(raw) >= 2 && raw[0] == '\'' && raw[len(raw)-1] == '\'' {
+		inner := raw[1 : len(raw)-1]
+		if strings.ContainsRune(inner, '\'') {
+			return "", fmt.Errorf("single-quoted TOML string must not contain internal quotes: %q", raw)
+		}
+		return inner, nil
+	}
+	return "", fmt.Errorf("expected quoted string, got %q", raw)
+}
+
+func parseTOMLBool(raw string) (bool, error) {
+	switch strings.TrimSpace(raw) {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("expected true or false, got %q", raw)
+	}
+}
+
+func parseTOMLInt64(raw string) (int64, error) {
+	clean := strings.ReplaceAll(strings.TrimSpace(raw), "_", "")
+	return strconv.ParseInt(clean, 10, 64)
+}
+
+func parseTOMLStringArray(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if len(raw) < 2 || raw[0] != '[' || raw[len(raw)-1] != ']' {
+		return nil, fmt.Errorf("expected string array [...], got %q", raw)
+	}
+	inner := strings.TrimSpace(raw[1 : len(raw)-1])
+	if inner == "" {
+		return nil, nil
+	}
+	var out []string
+	var cur strings.Builder
+	inDouble := false
+	inSingle := false
+	escaped := false
+	flush := func(allowEmpty bool) error {
+		tok := strings.TrimSpace(cur.String())
+		cur.Reset()
+		if tok == "" {
+			if allowEmpty {
+				return nil
+			}
+			return errors.New("empty element in string array")
+		}
+		s, err := parseTOMLString(tok)
+		if err != nil {
+			return err
+		}
+		out = append(out, s)
+		return nil
+	}
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if inDouble {
+			cur.WriteByte(c)
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			cur.WriteByte(c)
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+			cur.WriteByte(c)
+		case '\'':
+			inSingle = true
+			cur.WriteByte(c)
+		case ',':
+			if err := flush(false); err != nil {
+				return nil, err
+			}
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if inDouble || inSingle {
+		return nil, errors.New("unterminated string in array")
+	}
+	// Allow trailing comma (e.g. ["a", "b",]) while rejecting ["a", , "b"].
+	if err := flush(true); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// FormatRegistryTOML renders reg as clean, deterministic TOML.
+func FormatRegistryTOML(reg RegistryConfig) string {
+	var b strings.Builder
+	if strings.TrimSpace(reg.SocketPath) != "" {
+		fmt.Fprintf(&b, "socket_path = %s\n", strconv.Quote(reg.SocketPath))
+	}
+	if strings.TrimSpace(reg.HTTPAddr) != "" {
+		fmt.Fprintf(&b, "http_addr = %s\n", strconv.Quote(reg.HTTPAddr))
+	}
+	if hasAnySettings(reg.Defaults) {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString("[defaults]\n")
+		writeSettingsTOML(&b, reg.Defaults)
+		if reg.Defaults.Embedding != nil {
+			b.WriteString("\n[defaults.embedding]\n")
+			writeEmbeddingTOML(&b, *reg.Defaults.Embedding)
+		}
+	}
+	for _, r := range reg.Repos {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString("[[repos]]\n")
+		if strings.TrimSpace(r.Name) != "" {
+			fmt.Fprintf(&b, "name = %s\n", strconv.Quote(r.Name))
+		}
+		fmt.Fprintf(&b, "path = %s\n", strconv.Quote(r.Path))
+		if strings.TrimSpace(r.GitHubRepo) != "" {
+			fmt.Fprintf(&b, "github_repo = %s\n", strconv.Quote(r.GitHubRepo))
+		}
+		if strings.TrimSpace(r.DataDir) != "" {
+			fmt.Fprintf(&b, "data_dir = %s\n", strconv.Quote(r.DataDir))
+		}
+		writeSettingsTOML(&b, r.RepoSettings)
+		if r.Embedding != nil {
+			b.WriteString("\n[repos.embedding]\n")
+			writeEmbeddingTOML(&b, *r.Embedding)
+		}
+	}
+	return b.String()
+}
+
+func hasAnySettings(s RepoSettings) bool {
+	return s.DisableGitHub != nil ||
+		s.DisableWatch != nil ||
+		strings.TrimSpace(s.GitPollInterval) != "" ||
+		strings.TrimSpace(s.GitRemote) != "" ||
+		strings.TrimSpace(s.GitBranch) != "" ||
+		strings.TrimSpace(s.GitHubPollInterval) != "" ||
+		strings.TrimSpace(s.WatchDebounce) != "" ||
+		strings.TrimSpace(s.MaintainInterval) != "" ||
+		s.MaxFileBytes > 0 ||
+		s.ChunkSizeRunes > 0 ||
+		s.ChunkOverlapRunes > 0 ||
+		len(s.IncludeExtensions) > 0 ||
+		len(s.ExcludeExtensions) > 0 ||
+		len(s.BotLogins) > 0 ||
+		strings.TrimSpace(s.DurabilityProfile) != "" ||
+		s.Embedding != nil
+}
+
+func writeSettingsTOML(b *strings.Builder, s RepoSettings) {
+	if s.DisableGitHub != nil {
+		fmt.Fprintf(b, "disable_github = %t\n", *s.DisableGitHub)
+	}
+	if s.DisableWatch != nil {
+		fmt.Fprintf(b, "disable_watch = %t\n", *s.DisableWatch)
+	}
+	if strings.TrimSpace(s.GitPollInterval) != "" {
+		fmt.Fprintf(b, "git_poll_interval = %s\n", strconv.Quote(s.GitPollInterval))
+	}
+	if strings.TrimSpace(s.GitRemote) != "" {
+		fmt.Fprintf(b, "git_remote = %s\n", strconv.Quote(s.GitRemote))
+	}
+	if strings.TrimSpace(s.GitBranch) != "" {
+		fmt.Fprintf(b, "git_branch = %s\n", strconv.Quote(s.GitBranch))
+	}
+	if strings.TrimSpace(s.GitHubPollInterval) != "" {
+		fmt.Fprintf(b, "github_poll_interval = %s\n", strconv.Quote(s.GitHubPollInterval))
+	}
+	if strings.TrimSpace(s.WatchDebounce) != "" {
+		fmt.Fprintf(b, "watch_debounce = %s\n", strconv.Quote(s.WatchDebounce))
+	}
+	if strings.TrimSpace(s.MaintainInterval) != "" {
+		fmt.Fprintf(b, "maintain_interval = %s\n", strconv.Quote(s.MaintainInterval))
+	}
+	if s.MaxFileBytes > 0 {
+		fmt.Fprintf(b, "max_file_bytes = %d\n", s.MaxFileBytes)
+	}
+	if s.ChunkSizeRunes > 0 {
+		fmt.Fprintf(b, "chunk_size_runes = %d\n", s.ChunkSizeRunes)
+	}
+	if s.ChunkOverlapRunes > 0 {
+		fmt.Fprintf(b, "chunk_overlap_runes = %d\n", s.ChunkOverlapRunes)
+	}
+	if len(s.IncludeExtensions) > 0 {
+		fmt.Fprintf(b, "include_extensions = %s\n", formatTOMLStringArray(s.IncludeExtensions))
+	}
+	if len(s.ExcludeExtensions) > 0 {
+		fmt.Fprintf(b, "exclude_extensions = %s\n", formatTOMLStringArray(s.ExcludeExtensions))
+	}
+	if len(s.BotLogins) > 0 {
+		fmt.Fprintf(b, "bot_logins = %s\n", formatTOMLStringArray(s.BotLogins))
+	}
+	if strings.TrimSpace(s.DurabilityProfile) != "" {
+		fmt.Fprintf(b, "durability_profile = %s\n", strconv.Quote(s.DurabilityProfile))
+	}
+}
+
+func writeEmbeddingTOML(b *strings.Builder, e EmbeddingConfig) {
+	fmt.Fprintf(b, "provider = %s\n", strconv.Quote(strings.TrimSpace(e.Provider)))
+	if e.Dimensions > 0 {
+		fmt.Fprintf(b, "dimensions = %d\n", e.Dimensions)
+	}
+	if strings.TrimSpace(e.BaseURL) != "" {
+		fmt.Fprintf(b, "base_url = %s\n", strconv.Quote(e.BaseURL))
+	}
+	if strings.TrimSpace(e.Model) != "" {
+		fmt.Fprintf(b, "model = %s\n", strconv.Quote(e.Model))
+	}
+	if strings.TrimSpace(e.APIKeyEnv) != "" {
+		fmt.Fprintf(b, "api_key_env = %s\n", strconv.Quote(e.APIKeyEnv))
+	}
+	if e.BatchSize > 0 {
+		fmt.Fprintf(b, "batch_size = %d\n", e.BatchSize)
+	}
+	fmt.Fprintf(b, "normalize = %t\n", e.Normalize)
+	if e.SendDimensions {
+		fmt.Fprintf(b, "send_dimensions = %t\n", e.SendDimensions)
+	}
+	if strings.TrimSpace(e.EncodingFormat) != "" {
+		fmt.Fprintf(b, "encoding_format = %s\n", strconv.Quote(e.EncodingFormat))
+	}
+	if strings.TrimSpace(e.VectorMode) != "" {
+		fmt.Fprintf(b, "vector_mode = %s\n", strconv.Quote(e.VectorMode))
+	}
+	if e.MaxContextTokens > 0 {
+		fmt.Fprintf(b, "max_context_tokens = %d\n", e.MaxContextTokens)
+	}
+	if strings.TrimSpace(e.QueryPrefix) != "" {
+		fmt.Fprintf(b, "query_prefix = %s\n", strconv.Quote(e.QueryPrefix))
+	}
+}
+
+func formatTOMLStringArray(items []string) string {
+	sorted := append([]string(nil), items...)
+	sort.Strings(sorted)
+	quoted := make([]string, len(sorted))
+	for i, s := range sorted {
+		quoted[i] = strconv.Quote(s)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}

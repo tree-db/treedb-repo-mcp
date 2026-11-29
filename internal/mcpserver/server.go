@@ -35,9 +35,13 @@ type SyncController interface {
 // Server implements a JSON-RPC 2.0 Model Context Protocol (MCP) server over
 // Streamable HTTP (/mcp) and newline-delimited stdio.
 type Server struct {
-	store  *store.Store
-	engine *search.Engine
-	ctrl   SyncController
+	store     *store.Store
+	engine    *search.Engine
+	ctrl      SyncController
+	multiMode bool
+	targets   []RepoTarget
+	byLower   map[string]int
+	multiCtrl MultiSyncController
 }
 
 // New creates an MCP Server backed by st. If ctrl is nil (e.g. --readonly stdio),
@@ -155,7 +159,7 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 	case "ping":
 		result = map[string]any{}
 	case "tools/list":
-		result = map[string]any{"tools": toolDefinitions(s.store != nil && s.store.HasEmbedder())}
+		result = map[string]any{"tools": toolDefinitions(s.hasAnyEmbedder())}
 	case "tools/call":
 		var params toolCallParams
 		if err := json.Unmarshal(req.Params, &params); err != nil {
@@ -187,56 +191,113 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 		args = json.RawMessage("{}")
 	}
 	switch name {
+	case "list_repos":
+		rep := s.buildMultiStatusReport()
+		return jsonToolResult(map[string]any{
+			"multi_repo":     rep.MultiRepo,
+			"repo_count":     rep.RepoCount,
+			"overall_health": rep.OverallHealth,
+			"repos":          rep.Summaries,
+		})
+
 	case "search":
+		var sel repoSelector
+		if err := json.Unmarshal(args, &sel); err != nil {
+			return errToolResult("invalid arguments for search: " + err.Error())
+		}
 		var opts search.UnifiedOptions
 		if err := json.Unmarshal(args, &opts); err != nil {
 			return errToolResult("invalid arguments for search: " + err.Error())
 		}
-		res, err := s.engine.SearchUnified(ctx, opts)
+		targets, err := s.resolveSearchTargets(sel)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, func(c context.Context, t RepoTarget) (search.Response, error) {
+			return t.Engine.SearchUnified(c, opts)
+		})
 		if err != nil {
 			return errToolResult(err.Error())
 		}
 		return jsonToolResult(res)
 
 	case "search_code":
+		var sel repoSelector
+		if err := json.Unmarshal(args, &sel); err != nil {
+			return errToolResult("invalid arguments for search_code: " + err.Error())
+		}
 		var opts search.CodeOptions
 		if err := json.Unmarshal(args, &opts); err != nil {
 			return errToolResult("invalid arguments for search_code: " + err.Error())
 		}
-		res, err := s.engine.SearchCode(ctx, opts)
+		targets, err := s.resolveSearchTargets(sel)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, func(c context.Context, t RepoTarget) (search.Response, error) {
+			return t.Engine.SearchCode(c, opts)
+		})
 		if err != nil {
 			return errToolResult(err.Error())
 		}
 		return jsonToolResult(res)
 
 	case "search_github":
+		var sel repoSelector
+		if err := json.Unmarshal(args, &sel); err != nil {
+			return errToolResult("invalid arguments for search_github: " + err.Error())
+		}
 		var opts search.GitHubOptions
 		if err := json.Unmarshal(args, &opts); err != nil {
 			return errToolResult("invalid arguments for search_github: " + err.Error())
 		}
-		res, err := s.engine.SearchGitHub(ctx, opts)
+		targets, err := s.resolveSearchTargets(sel)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, func(c context.Context, t RepoTarget) (search.Response, error) {
+			return t.Engine.SearchGitHub(c, opts)
+		})
 		if err != nil {
 			return errToolResult(err.Error())
 		}
 		return jsonToolResult(res)
 
 	case "phrase_search":
+		var sel repoSelector
+		if err := json.Unmarshal(args, &sel); err != nil {
+			return errToolResult("invalid arguments for phrase_search: " + err.Error())
+		}
 		var opts search.PhraseOptions
 		if err := json.Unmarshal(args, &opts); err != nil {
 			return errToolResult("invalid arguments for phrase_search: " + err.Error())
 		}
-		res, err := s.engine.PhraseSearch(ctx, opts)
+		targets, err := s.resolveSearchTargets(sel)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, func(c context.Context, t RepoTarget) (search.Response, error) {
+			return t.Engine.PhraseSearch(c, opts)
+		})
 		if err != nil {
 			return errToolResult(err.Error())
 		}
 		return jsonToolResult(res)
 
 	case "find_symbol":
+		var sel repoSelector
+		if err := json.Unmarshal(args, &sel); err != nil {
+			return errToolResult("invalid arguments for find_symbol: " + err.Error())
+		}
 		var opts search.SymbolOptions
 		if err := json.Unmarshal(args, &opts); err != nil {
 			return errToolResult("invalid arguments for find_symbol: " + err.Error())
 		}
-		res, err := s.engine.SearchSymbols(ctx, opts)
+		targets, err := s.resolveSearchTargets(sel)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		res, err := s.runFanOutSymbols(ctx, targets, opts)
 		if err != nil {
 			return errToolResult(err.Error())
 		}
@@ -244,6 +305,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 
 	case "get_file_context":
 		var params struct {
+			Repo         string `json:"repo,omitempty"`
 			Path         string `json:"path"`
 			ChunkOrdinal *int   `json:"chunk_ordinal,omitempty"`
 			StartLine    int    `json:"start_line,omitempty"`
@@ -255,11 +317,15 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 		if strings.TrimSpace(params.Path) == "" {
 			return errToolResult("path is required")
 		}
+		target, err := s.resolveOneTarget(params.Repo)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
 		ordinal := -1
 		if params.ChunkOrdinal != nil {
 			ordinal = *params.ChunkOrdinal
 		}
-		ctxResp, err := s.engine.GetFileContextDetailed(params.Path, ordinal, params.StartLine, params.EndLine)
+		ctxResp, err := target.Engine.GetFileContextDetailed(params.Path, ordinal, params.StartLine, params.EndLine)
 		if err != nil {
 			return errToolResult(err.Error())
 		}
@@ -267,43 +333,53 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 
 	case "get_github_thread":
 		var params struct {
-			Number      int  `json:"number"`
-			ExcludeBots bool `json:"exclude_bots,omitempty"`
-			Offset      int  `json:"offset,omitempty"`
-			Limit       int  `json:"limit,omitempty"`
+			Repo        string `json:"repo,omitempty"`
+			Number      int    `json:"number"`
+			ExcludeBots bool   `json:"exclude_bots,omitempty"`
+			Offset      int    `json:"offset,omitempty"`
+			Limit       int    `json:"limit,omitempty"`
 		}
 		if err := json.Unmarshal(args, &params); err != nil {
 			return errToolResult("invalid arguments for get_github_thread: " + err.Error())
 		}
-		thread, err := s.engine.GetGitHubThread(params.Number, params.ExcludeBots, params.Offset, params.Limit)
+		target, err := s.resolveOneTarget(params.Repo)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		thread, err := target.Engine.GetGitHubThread(params.Number, params.ExcludeBots, params.Offset, params.Limit)
 		if err != nil {
 			return errToolResult(err.Error())
 		}
 		return jsonToolResult(thread)
 
 	case "sync_now":
-		if s.ctrl == nil {
-			return errToolResult("sync_now is unavailable in read-only mode")
-		}
-		var params struct {
-			Repo     *bool `json:"repo,omitempty"`
-			GitHub   *bool `json:"github,omitempty"`
-			Maintain bool  `json:"maintain,omitempty"`
-		}
-		if err := json.Unmarshal(args, &params); err != nil {
+		targetRepo, doRepo, doGitHub, doMaintain, err := parseSyncNowParams(args)
+		if err != nil {
 			return errToolResult("invalid arguments for sync_now: " + err.Error())
 		}
-		doRepo := true
-		doGitHub := true
-		if params.Repo != nil {
-			doRepo = *params.Repo
+		if targetRepo == "" && s.multiMode && len(s.targets) > 1 {
+			if s.multiCtrl == nil {
+				return errToolResult("sync_now is unavailable in read-only mode")
+			}
+			res, syncErr := s.multiCtrl.TriggerSyncAll(ctx, doRepo, doGitHub, doMaintain)
+			if syncErr != nil {
+				raw, _ := json.MarshalIndent(res, "", "  ")
+				return toolCallResult{
+					Content: []toolContent{{Type: "text", Text: fmt.Sprintf("sync completed with errors: %v\n%s", syncErr, string(raw))}},
+					IsError: true,
+				}
+			}
+			return jsonToolResult(res)
 		}
-		if params.GitHub != nil {
-			doGitHub = *params.GitHub
-		}
-		res, err := s.ctrl.TriggerSync(ctx, doRepo, doGitHub, params.Maintain)
+		target, err := s.resolveOneTarget(targetRepo)
 		if err != nil {
-			// Return structured partial stats alongside error text.
+			return errToolResult(err.Error())
+		}
+		if target.Ctrl == nil {
+			return errToolResult("sync_now is unavailable in read-only mode")
+		}
+		res, err := target.Ctrl.TriggerSync(ctx, doRepo, doGitHub, doMaintain)
+		if err != nil {
 			raw, _ := json.MarshalIndent(res, "", "  ")
 			return toolCallResult{
 				Content: []toolContent{{Type: "text", Text: fmt.Sprintf("sync completed with errors: %v\n%s", err, string(raw))}},
@@ -313,6 +389,25 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 		return jsonToolResult(res)
 
 	case "status":
+		var params struct {
+			Repo string `json:"repo,omitempty"`
+		}
+		if err := json.Unmarshal(args, &params); err != nil {
+			return errToolResult("invalid arguments for status: " + err.Error())
+		}
+		if strings.TrimSpace(params.Repo) != "" {
+			target, err := s.resolveOneTarget(params.Repo)
+			if err != nil {
+				return errToolResult(err.Error())
+			}
+			if target.Ctrl != nil {
+				return jsonToolResult(target.Ctrl.Status())
+			}
+			return jsonToolResult(daemon.BuildStatusReport(target.Store, nil))
+		}
+		if s.multiMode {
+			return jsonToolResult(s.buildMultiStatusReport())
+		}
 		if s.ctrl != nil {
 			return jsonToolResult(s.ctrl.Status())
 		}
@@ -546,11 +641,21 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 	}
 	return []toolDefinition{
 		{
+			Name:        "list_repos",
+			Description: "List all repositories mounted in this server along with their HEAD vs indexed commit SHA, commit lag, watcher state, disk usage, symbol count, and health (green, syncing, stale, error).",
+			InputSchema: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+		{
 			Name:        "search",
 			Description: searchDesc,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
+					"repo":              map[string]any{"type": "string", "description": "Optional repository name when running in multi-repo mode (e.g. \"snissn/gomap\"). Omit to search all mounted repos."},
+					"repos":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo fan-out search."},
 					"query":             map[string]any{"type": "string", "description": "Search query text."},
 					"sources":           map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"repo", "issues", "prs", "comments"}}, "description": "Subset of sources to search (default: all four)."},
 					"mode":              map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
@@ -574,6 +679,8 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
+					"repo":                map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode (e.g. \"snissn/gomap\")."},
+					"repos":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo search."},
 					"query":               map[string]any{"type": "string", "description": "Search query text."},
 					"mode":                map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
 					"vector_mode":         map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}, "description": "Vector search candidate mode (default: quantized_rerank; exact uses full FP32 graph traversal)."},
@@ -601,6 +708,8 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
+					"repo":              map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode."},
+					"repos":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo GitHub search."},
 					"query":             map[string]any{"type": "string", "description": "Search query text."},
 					"scope":             map[string]any{"type": "string", "enum": []string{"all", "issues", "prs", "comments"}, "description": "Which GitHub entities to search (default: all)."},
 					"mode":              map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
@@ -632,6 +741,8 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
+					"repo":           map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode."},
+					"repos":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo phrase search."},
 					"phrase":         map[string]any{"type": "string", "description": "Phrase terms to match in order within slop."},
 					"slop":           map[string]any{"type": "integer", "description": "Maximum intervening tokens allowed (0 = exact phrase)."},
 					"collection":     map[string]any{"type": "string", "enum": []string{"repo", "gh_items", "gh_comments"}, "description": "Target collection (default: repo)."},
@@ -655,6 +766,8 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
+					"repo":      map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode."},
+					"repos":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo symbol lookup."},
 					"name":      map[string]any{"type": "string", "description": "Symbol name or qualified name (e.g. shrink_folio_list, Store.FlushAll, Engine::flush)."},
 					"kind":      map[string]any{"type": "string", "description": "Optional symbol kind filter (func, method, struct, interface, class, trait, enum, type, const, var, macro)."},
 					"lang":      map[string]any{"type": "string", "description": "Optional language filter (go, c, cpp, rust, python, typescript, javascript, java)."},
@@ -671,6 +784,7 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
+					"repo":          map[string]any{"type": "string", "description": "Repository name (required when multiple repos are mounted)."},
 					"path":          map[string]any{"type": "string", "description": "Repository-relative file path."},
 					"chunk_ordinal": map[string]any{"type": "integer", "description": "Target chunk ordinal (returns ordinal-1..ordinal+1). Omit to fetch all or line-filtered chunks."},
 					"start_line":    map[string]any{"type": "integer", "description": "Return chunks overlapping start_line..end_line."},
@@ -685,6 +799,7 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
+					"repo":         map[string]any{"type": "string", "description": "Repository name (required when multiple repos are mounted)."},
 					"number":       map[string]any{"type": "integer", "description": "GitHub issue or pull request number."},
 					"exclude_bots": map[string]any{"type": "boolean", "description": "Omit bot-authored comments/reviews."},
 					"offset":       map[string]any{"type": "integer", "description": "Pagination offset into chronological comments (default: 0)."},
@@ -699,18 +814,21 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":     map[string]any{"type": "boolean", "description": "Run incremental local repository sync (default: true)."},
-					"github":   map[string]any{"type": "boolean", "description": "Run incremental GitHub issues/PRs/comments sync (default: true)."},
-					"maintain": map[string]any{"type": "boolean", "description": "Force TreeDB text-v2 posting-block sealing and storage compaction (default: false)."},
+					"target_repo": map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode; omit to sync all mounted repositories."},
+					"repo":        map[string]any{"type": "boolean", "description": "Run incremental local repository sync (default: true)."},
+					"github":      map[string]any{"type": "boolean", "description": "Run incremental GitHub issues/PRs/comments sync (default: true)."},
+					"maintain":    map[string]any{"type": "boolean", "description": "Force TreeDB text-v2 posting-block sealing and storage compaction (default: false)."},
 				},
 			},
 		},
 		{
 			Name:        "status",
-			Description: "Report repository HEAD vs indexed HEAD, GitHub sync watermarks, daemon watcher/poller health, embedding config, disk usage, and O(1) TreeDB text-v2 index status counters (sealed vs micro/delta posting blocks, stale postings, and root generation).",
+			Description: "Report repository HEAD vs indexed HEAD, GitHub sync watermarks, daemon watcher/poller health, embedding config, disk usage, and O(1) TreeDB text-v2 index status counters. In multi-repo mode, returns unified status across all mounted repos unless repo is specified.",
 			InputSchema: map[string]any{
-				"type":       "object",
-				"properties": map[string]any{},
+				"type": "object",
+				"properties": map[string]any{
+					"repo": map[string]any{"type": "string", "description": "Optional repository name to inspect a single repository's detailed status."},
+				},
 			},
 		},
 	}

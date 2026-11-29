@@ -1,0 +1,422 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+	"text/tabwriter"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+func runRepoCommand(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: treedb-repo-mcp repo <add|remove|list|status> [flags]")
+	}
+	sub := args[0]
+	subArgs := args[1:]
+	switch sub {
+	case "add":
+		return runRepoAdd(subArgs)
+	case "remove", "rm":
+		return runRepoRemove(subArgs)
+	case "list", "ls", "status":
+		return runReposStatus(subArgs)
+	default:
+		return fmt.Errorf("unknown repo subcommand %q (want add, remove, list, status)", sub)
+	}
+}
+
+func runReposCommand(args []string) error {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return runReposStatus(args)
+	}
+	switch args[0] {
+	case "status", "list", "ls":
+		return runReposStatus(args[1:])
+	case "add":
+		return runRepoAdd(args[1:])
+	case "remove", "rm":
+		return runRepoRemove(args[1:])
+	default:
+		return fmt.Errorf("unknown repos subcommand %q (want status, list, add, remove)", args[0])
+	}
+}
+
+// parseFlagsInterspersed parses flags even when positional operands appear before
+// flags (e.g. `repo add /path --config custom.toml --no-github`), matching standard
+// POSIX/CLI ergonomics instead of Go's default stop-at-first-positional behavior.
+func parseFlagsInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positional []string
+	cur := args
+	for len(cur) > 0 {
+		if err := fs.Parse(cur); err != nil {
+			return nil, err
+		}
+		rem := fs.Args()
+		if len(rem) == 0 {
+			break
+		}
+		if rem[0] == "--" {
+			positional = append(positional, rem[1:]...)
+			break
+		}
+		positional = append(positional, rem[0])
+		cur = rem[1:]
+	}
+	return positional, nil
+}
+
+func runRepoAdd(args []string) error {
+	fs := flag.NewFlagSet("repo add", flag.ContinueOnError)
+	cfgPath := fs.String("config", config.DefaultRegistryPath(), "Path to multi-repo registry file (repos.toml or repos.json)")
+	name := fs.String("name", "", "Canonical repository name (defaults to GitHub owner/repo or directory basename)")
+	ghRepo := fs.String("github-repo", "", "Optional GitHub owner/repo override")
+	dataDir := fs.String("data-dir", "", "Optional TreeDB data directory override")
+	noGitHub := fs.Bool("no-github", false, "Disable GitHub indexing for this repo")
+	noWatch := fs.Bool("no-watch", false, "Disable fsnotify watching for this repo")
+	gitPoll := fs.String("git-poll", "", "Optional git poll interval override (e.g. 60s, 0s)")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return errors.New("usage: treedb-repo-mcp repo add <path> [--name owner/repo] [--config path]")
+	}
+	entry := config.RepoEntry{
+		Name:       strings.TrimSpace(*name),
+		Path:       pos[0],
+		GitHubRepo: strings.TrimSpace(*ghRepo),
+		DataDir:    strings.TrimSpace(*dataDir),
+	}
+	if *noGitHub {
+		v := true
+		entry.DisableGitHub = &v
+	}
+	if *noWatch {
+		v := true
+		entry.DisableWatch = &v
+	}
+	if strings.TrimSpace(*gitPoll) != "" {
+		entry.GitPollInterval = strings.TrimSpace(*gitPoll)
+	}
+	reg, added, err := config.AddRepoToRegistry(*cfgPath, entry)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Registered %q (%s) in %s (%d repo(s) total)\n", added.Name, added.Path, *cfgPath, len(reg.Repos))
+	return nil
+}
+
+func runRepoRemove(args []string) error {
+	fs := flag.NewFlagSet("repo remove", flag.ContinueOnError)
+	cfgPath := fs.String("config", config.DefaultRegistryPath(), "Path to multi-repo registry file")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return errors.New("usage: treedb-repo-mcp repo remove <name-or-path> [--config path]")
+	}
+	reg, removed, err := config.RemoveRepoFromRegistry(*cfgPath, pos[0])
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Removed %q from %s (%d repo(s) remaining)\n", removed, *cfgPath, len(reg.Repos))
+	return nil
+}
+
+func runReposStatus(args []string) error {
+	fs := flag.NewFlagSet("repos status", flag.ExitOnError)
+	cfgPath := fs.String("config", config.DefaultRegistryPath(), "Path to multi-repo registry file")
+	socketOverride := fs.String("socket", "", "Optional Unix socket path override for live multi-repo daemon")
+	asJSON := fs.Bool("json", false, "Emit full JSON status report instead of table")
+	_ = fs.Parse(args)
+
+	reg, err := config.LoadRegistry(*cfgPath)
+	if err != nil {
+		return err
+	}
+	resolved, sockPath, httpAddr, err := config.ResolveRepoConfigs(reg, *cfgPath)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*socketOverride) != "" {
+		sockPath = config.ExpandHomePath(*socketOverride)
+	}
+
+	var report daemon.MultiStatusReport
+	live := false
+	if sockPath != "" {
+		if st, err := daemon.FetchMultiStatusOverUnix(context.Background(), sockPath); err == nil {
+			report = st
+			live = true
+		}
+	}
+	if !live {
+		report = buildOfflineMultiStatus(resolved, sockPath, httpAddr)
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(report, "", "  ")
+		fmt.Println(string(b))
+		return nil
+	}
+	printMultiStatusTable(report, live)
+	return nil
+}
+
+func buildOfflineMultiStatus(resolved []config.NamedRepoConfig, sockPath, httpAddr string) daemon.MultiStatusReport {
+	summaries := make([]daemon.RepoSummary, 0, len(resolved))
+	reposMap := make(map[string]daemon.StatusReport, len(resolved))
+	order := map[string]int{"green": 0, "syncing": 1, "stale": 2, "error": 3}
+	overall := "green"
+
+	for _, item := range resolved {
+		st, err := store.Open(item.Config, true)
+		if err != nil {
+			sm := daemon.RepoSummary{
+				Name:         item.Name,
+				RepoDir:      item.Config.RepoDir,
+				GitHubRepo:   item.Config.GitHubRepo,
+				HeadSHA:      ingest.GitHeadSHA(item.Config.RepoDir),
+				WatcherState: "stopped",
+				Health:       "stale",
+				HealthReason: "store not initialized yet (" + err.Error() + ")",
+			}
+			summaries = append(summaries, sm)
+			if order[sm.Health] > order[overall] {
+				overall = sm.Health
+			}
+			continue
+		}
+		rep := daemon.BuildStatusReport(st, nil)
+		_ = st.Close()
+		sm := daemon.ComputeRepoSummary(item.Name, rep)
+		summaries = append(summaries, sm)
+		reposMap[item.Name] = rep
+		if order[sm.Health] > order[overall] {
+			overall = sm.Health
+		}
+	}
+	return daemon.MultiStatusReport{
+		MultiRepo:     true,
+		SocketPath:    sockPath,
+		HTTPAddr:      httpAddr,
+		RepoCount:     len(resolved),
+		OverallHealth: overall,
+		Summaries:     summaries,
+		Repos:         reposMap,
+	}
+}
+
+func printMultiStatusTable(rep daemon.MultiStatusReport, live bool) {
+	mode := "offline (RO)"
+	if live {
+		mode = "daemon live"
+	}
+	fmt.Printf("TreeDB Multi-Repo Status [%s] — %d repo(s), overall=%s\n", mode, rep.RepoCount, rep.OverallHealth)
+	if rep.SocketPath != "" {
+		fmt.Printf("Socket: %s\n", rep.SocketPath)
+	}
+	if rep.HTTPAddr != "" {
+		fmt.Printf("HTTP:   %s\n", rep.HTTPAddr)
+	}
+	fmt.Println()
+	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "REPO\tHEALTH\tHEAD\tINDEXED\tLAG\tWATCH\tFILES\tSYMBOLS\tDISK(MiB)")
+	for _, s := range rep.Summaries {
+		lagStr := fmt.Sprintf("%d", s.LagCommits)
+		if s.LagUnknown {
+			lagStr = "?"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%.2f\n",
+			s.Name,
+			s.Health,
+			shortCommit(s.HeadSHA),
+			shortCommit(s.IndexedSHA),
+			lagStr,
+			s.WatcherState,
+			s.FilesIndexed,
+			s.SymbolCount,
+			s.DiskMiB,
+		)
+	}
+	_ = tw.Flush()
+}
+
+func shortCommit(sha string) string {
+	if sha == "" {
+		return "-"
+	}
+	if len(sha) > 10 {
+		return sha[:10]
+	}
+	return sha
+}
+
+func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpOverride string, skipInitialSync bool) error {
+	reg, err := config.LoadRegistry(registryPath)
+	if err != nil {
+		return err
+	}
+	resolved, sockPath, httpAddr, err := config.ResolveRepoConfigs(reg, registryPath)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(sockOverride) != "" {
+		sockPath = config.ExpandHomePath(sockOverride)
+	}
+	if strings.TrimSpace(httpOverride) != "" {
+		httpAddr = strings.TrimSpace(httpOverride)
+	}
+
+	ctx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
+
+	md, err := daemon.NewMulti(resolved, sockPath, httpAddr, daemon.Options{Logf: log.Printf})
+	if err != nil {
+		return err
+	}
+	defer md.Close()
+
+	srv, err := mcpserver.NewMultiFromDaemon(md)
+	if err != nil {
+		return err
+	}
+	waitBG := md.StartBackgroundSync(ctx)
+	var waitInit func()
+	serveErr := md.ServeWithReady(ctx, srv, func() {
+		if !skipInitialSync {
+			waitInit = md.StartInitialSync(ctx)
+		}
+	})
+	cancel()
+	if waitInit != nil {
+		waitInit()
+	}
+	waitBG()
+	return serveErr
+}
+
+func runMultiSync(ctx context.Context, registryPath string, fromCacheOnly, skipRepo, noMaintain bool) error {
+	reg, err := config.LoadRegistry(registryPath)
+	if err != nil {
+		return err
+	}
+	resolved, sockPath, httpAddr, err := config.ResolveRepoConfigs(reg, registryPath)
+	if err != nil {
+		return err
+	}
+	logf := func(format string, a ...any) {
+		log.Printf(format, a...)
+	}
+	for _, item := range resolved {
+		st, err := store.Open(item.Config, false)
+		if err != nil {
+			return fmt.Errorf("%s: open store: %w", item.Name, err)
+		}
+		if !skipRepo {
+			rStats, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{Logf: logf})
+			if err != nil {
+				_ = st.Close()
+				return fmt.Errorf("%s: sync repo: %w", item.Name, err)
+			}
+			logf("[sync:%s] repo: seen=%d indexed=%d unchanged=%d deleted=%d chunks=%d head=%s",
+				item.Name, rStats.TotalSeen, rStats.FilesIndexed, rStats.FilesUnchanged,
+				rStats.FilesDeleted, rStats.ChunksWritten, rStats.HeadSHA)
+		}
+		if !item.Config.DisableGitHub && item.Config.GitHubRepo != "" {
+			var client *ingest.GitHubClient
+			if !fromCacheOnly {
+				client, err = ingest.NewGitHubClient("")
+				if err != nil {
+					_ = st.Close()
+					return fmt.Errorf("%s: github client: %w", item.Name, err)
+				}
+				client.Logf = logf
+			}
+			gStats, err := ingest.SyncGitHub(ctx, st, client, fromCacheOnly)
+			if err != nil {
+				_ = st.Close()
+				return fmt.Errorf("%s: sync github: %w", item.Name, err)
+			}
+			logf("[sync:%s] github (%s): issues=%d prs=%d comments=%d",
+				item.Name, item.Config.GitHubRepo, gStats.IssuesFetched, gStats.PRsFetched, gStats.CommentsFetched)
+		}
+		if !noMaintain {
+			if _, err := st.Maintain(ctx, true, true); err != nil {
+				_ = st.Close()
+				return fmt.Errorf("%s: maintain: %w", item.Name, err)
+			}
+		}
+		if err := st.Close(); err != nil {
+			return fmt.Errorf("%s: close store: %w", item.Name, err)
+		}
+	}
+	rep := buildOfflineMultiStatus(resolved, sockPath, httpAddr)
+	b, _ := json.MarshalIndent(rep, "", "  ")
+	fmt.Println(string(b))
+	return nil
+}
+
+func runMultiMCP(ctx context.Context, registryPath, sockOverride, httpOverride string, readOnly, noAutoStart bool) error {
+	reg, err := config.LoadRegistry(registryPath)
+	if err != nil {
+		return err
+	}
+	resolved, sockPath, httpAddr, err := config.ResolveRepoConfigs(reg, registryPath)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(sockOverride) != "" {
+		sockPath = config.ExpandHomePath(sockOverride)
+	}
+	if strings.TrimSpace(httpOverride) != "" {
+		httpAddr = strings.TrimSpace(httpOverride)
+	}
+
+	if readOnly {
+		targets := make([]mcpserver.RepoTarget, 0, len(resolved))
+		var opened []*store.Store
+		closeAll := func() {
+			for _, st := range opened {
+				_ = st.Close()
+			}
+		}
+		defer closeAll()
+		for _, item := range resolved {
+			st, err := store.Open(item.Config, true)
+			if err != nil {
+				return fmt.Errorf("open RO store for %q: %w", item.Name, err)
+			}
+			opened = append(opened, st)
+			targets = append(targets, mcpserver.RepoTarget{
+				Name:  item.Name,
+				Store: st,
+			})
+		}
+		srv, err := mcpserver.NewMulti(targets, nil)
+		if err != nil {
+			return err
+		}
+		return srv.ServeStdio(ctx, os.Stdin, os.Stdout)
+	}
+
+	var autoArgs []string
+	if !noAutoStart {
+		autoArgs = []string{"daemon", "--config", config.CanonicalPath(registryPath), "--socket", sockPath}
+		if httpAddr != "" {
+			autoArgs = append(autoArgs, "--http", httpAddr)
+		}
+	}
+	return mcpserver.RunStdioProxy(ctx, sockPath, autoArgs, os.Stdin, os.Stdout)
+}

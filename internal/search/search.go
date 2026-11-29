@@ -23,6 +23,7 @@ import (
 // GitHub PRs, or GitHub comments/reviews.
 type Hit struct {
 	ID               string                        `json:"id"`
+	Repo             string                        `json:"repo,omitempty"`
 	Source           string                        `json:"source"` // "repo", "issue", "pr", "comment"
 	Rank             int                           `json:"rank"`
 	Score            float64                       `json:"score"`
@@ -88,6 +89,7 @@ type Response struct {
 	Mode        string                         `json:"mode"`
 	ElapsedMs   float64                        `json:"elapsed_ms"`
 	Snapshot    *SnapshotInfo                  `json:"snapshot,omitempty"`
+	Snapshots   []SnapshotInfo                 `json:"snapshots,omitempty"`
 	Stats       *ResultStats                   `json:"stats,omitempty"`
 	Hits        []Hit                          `json:"hits"`
 	Explain     *collections.TextSearchExplain `json:"explain,omitempty"`

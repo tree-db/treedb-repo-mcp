@@ -23,6 +23,7 @@ import (
 )
 
 type commonFlags struct {
+	configPath          string
 	repoDir             string
 	githubRepo          string
 	dataDir             string
@@ -58,6 +59,7 @@ type commonFlags struct {
 }
 
 func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
+	fs.StringVar(&f.configPath, "config", "", "Path to multi-repo registry config (repos.toml or repos.json)")
 	fs.StringVar(&f.repoDir, "repo", ".", "Path to local git repository checkout")
 	fs.StringVar(&f.githubRepo, "github-repo", "", "GitHub owner/repo (auto-detected from git remote origin if empty)")
 	fs.StringVar(&f.dataDir, "data-dir", "", "Persistent TreeDB & cache directory (default: ~/.local/share/treedb-repo-mcp/<slug>-<hash>)")
@@ -286,11 +288,13 @@ Usage:
   treedb-repo-mcp <command> [flags]
 
 Commands:
-  sync     One-shot incremental repo + GitHub sync and TreeDB text-v2 maintenance
-  daemon   Run persistent sync daemon (fsnotify + git fast-forward poller + GitHub poller + Unix socket / Streamable HTTP MCP)
-  mcp      Run stdio MCP server (proxies to daemon by default, or use --readonly for direct RO mode)
+  sync     One-shot incremental repo + GitHub sync and TreeDB text-v2 maintenance (supports --config for multi-repo)
+  daemon   Run persistent sync daemon (fsnotify + git fast-forward poller + GitHub poller + Unix socket / Streamable HTTP MCP; supports --config)
+  mcp      Run stdio MCP server (proxies to daemon by default, or use --readonly for direct RO mode; supports --config)
+  repo     Manage multi-repo registry: repo add <path>, repo remove <name>, repo list
+  repos    Inspect multi-repo freshness/health status: repos status [--config ...] [--json]
   query    Run a quick CLI search against the indexed TreeDB store
-  status   Print store and TreeDB text-v2 storage status as JSON
+  status   Print store and TreeDB text-v2 storage status as JSON (supports --config)
   version  Print server version
 `, mcpserver.ServerVersion)
 }
@@ -311,6 +315,10 @@ func main() {
 		err = runDaemon(args)
 	case "mcp":
 		err = runMCP(args)
+	case "repo":
+		err = runRepoCommand(args)
+	case "repos":
+		err = runReposCommand(args)
 	case "query":
 		err = runQuery(args)
 	case "status":
@@ -344,6 +352,12 @@ func runSync(args []string) error {
 	skipRepo := fs.Bool("no-repo", false, "Skip local repository file indexing")
 	noMaintain := fs.Bool("no-maintain", false, "Skip TreeDB text-v2 posting-block sealing and storage compaction")
 	_ = fs.Parse(args)
+
+	if strings.TrimSpace(cf.configPath) != "" {
+		ctx, cancel := signalContext()
+		defer cancel()
+		return runMultiSync(ctx, cf.configPath, *fromCacheOnly, *skipRepo, *noMaintain)
+	}
 
 	cfg, err := cf.toConfig()
 	if err != nil {
@@ -419,6 +433,12 @@ func runDaemon(args []string) error {
 	skipInitialSync := fs.Bool("skip-initial-sync", false, "Do not run initial incremental sync before opening MCP listeners")
 	_ = fs.Parse(args)
 
+	if strings.TrimSpace(cf.configPath) != "" {
+		ctx, cancel := signalContext()
+		defer cancel()
+		return runMultiDaemon(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *skipInitialSync)
+	}
+
 	cfg, err := cf.toConfig()
 	if err != nil {
 		return err
@@ -460,6 +480,12 @@ func runMCP(args []string) error {
 	readOnly := fs.Bool("readonly", false, "Open TreeDB directly in read-only mode without connecting to or starting a daemon")
 	noAutoStart := fs.Bool("no-autostart", false, "Do not auto-start the daemon if the Unix socket is not listening")
 	_ = fs.Parse(args)
+
+	if strings.TrimSpace(cf.configPath) != "" {
+		ctx, cancel := signalContext()
+		defer cancel()
+		return runMultiMCP(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *readOnly, *noAutoStart)
+	}
 
 	cfg, err := cf.toConfig()
 	if err != nil {
@@ -514,6 +540,9 @@ func runQuery(args []string) error {
 	q := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if q == "" {
 		return errors.New("query text is required")
+	}
+	if strings.TrimSpace(cf.configPath) != "" {
+		return errors.New("query does not accept --config; use `treedb-repo-mcp mcp --config ...` or pass `--repo <path>`")
 	}
 	cfg, err := cf.toConfig()
 	if err != nil {
@@ -624,6 +653,33 @@ func runStatus(args []string) error {
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
 	_ = fs.Parse(args)
+
+	if strings.TrimSpace(cf.configPath) != "" {
+		reg, err := config.LoadRegistry(cf.configPath)
+		if err != nil {
+			return err
+		}
+		resolved, sockPath, httpAddr, err := config.ResolveRepoConfigs(reg, cf.configPath)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(cf.socketPath) != "" {
+			sockPath = config.ExpandHomePath(cf.socketPath)
+		}
+		var rep daemon.MultiStatusReport
+		if sockPath != "" {
+			if liveRep, err := daemon.FetchMultiStatusOverUnix(context.Background(), sockPath); err == nil {
+				rep = liveRep
+			} else {
+				rep = buildOfflineMultiStatus(resolved, sockPath, httpAddr)
+			}
+		} else {
+			rep = buildOfflineMultiStatus(resolved, sockPath, httpAddr)
+		}
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return nil
+	}
 
 	cfg, err := cf.toConfig()
 	if err != nil {

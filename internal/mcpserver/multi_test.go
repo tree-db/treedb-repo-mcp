@@ -1,0 +1,225 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/search"
+)
+
+func callToolJSON(t *testing.T, srv *Server, name string, args map[string]any) (string, bool) {
+	t.Helper()
+	req := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      name,
+			"arguments": args,
+		},
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBytes, err := srv.HandleMessage(context.Background(), raw)
+	if err != nil {
+		t.Fatalf("HandleMessage %s: %v", name, err)
+	}
+	var resp struct {
+		Result toolCallResult `json:"result"`
+		Error  *rpcError      `json:"error"`
+	}
+	if err := json.Unmarshal(respBytes, &resp); err != nil {
+		t.Fatalf("unmarshal response %s: %v", name, err)
+	}
+	if resp.Error != nil {
+		t.Fatalf("unexpected rpc error for %s: %+v", name, resp.Error)
+	}
+	if len(resp.Result.Content) == 0 {
+		t.Fatalf("empty content for %s", name)
+	}
+	return resp.Result.Content[0].Text, resp.Result.IsError
+}
+
+func TestMultiRepoMCPRoutingAndFanOut(t *testing.T) {
+	tmp := t.TempDir()
+	repoGomap := filepath.Join(tmp, "gomap")
+	repoPhysics := filepath.Join(tmp, "physics")
+	if err := os.MkdirAll(repoGomap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoPhysics, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoGomap, "treedb.go"), []byte("package treedb\n\nfunc AtomicFenceFlush() int {\n\treturn 7\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoPhysics, "holonomy.go"), []byte("package physics\n\nfunc GaugeCurvatureTrace() float64 {\n\t// uses AtomicFenceFlush conceptually\n\treturn 3.14\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgA, err := config.DefaultConfig(repoGomap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgA.DataDir = filepath.Join(tmp, "data-gomap")
+	cfgA.DisableGitHub = true
+	cfgA.DisableWatch = true
+	cfgA.GitPollInterval = 0
+
+	cfgB, err := config.DefaultConfig(repoPhysics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgB.DataDir = filepath.Join(tmp, "data-physics")
+	cfgB.DisableGitHub = true
+	cfgB.DisableWatch = true
+	cfgB.GitPollInterval = 0
+
+	md, err := daemon.NewMulti([]config.NamedRepoConfig{
+		{Name: "snissn/gomap", Config: cfgA},
+		{Name: "snissn/physics", Config: cfgB},
+	}, filepath.Join(tmp, "multi.sock"), "", daemon.Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+	defer md.Close()
+
+	if _, err := md.TriggerSyncAll(context.Background(), true, false, false); err != nil {
+		t.Fatalf("TriggerSyncAll: %v", err)
+	}
+
+	srv, err := NewMultiFromDaemon(md)
+	if err != nil {
+		t.Fatalf("NewMultiFromDaemon: %v", err)
+	}
+
+	// 1. list_repos
+	txt, isErr := callToolJSON(t, srv, "list_repos", nil)
+	if isErr {
+		t.Fatalf("list_repos error: %s", txt)
+	}
+	var listResp struct {
+		MultiRepo bool                 `json:"multi_repo"`
+		RepoCount int                  `json:"repo_count"`
+		Repos     []daemon.RepoSummary `json:"repos"`
+	}
+	if err := json.Unmarshal([]byte(txt), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if !listResp.MultiRepo || listResp.RepoCount != 2 {
+		t.Fatalf("unexpected list_repos: %+v", listResp)
+	}
+
+	// 2. Scoped search_code with full name & unambiguous suffix
+	txt, isErr = callToolJSON(t, srv, "search_code", map[string]any{
+		"repo":  "snissn/gomap",
+		"query": "AtomicFenceFlush",
+	})
+	if isErr {
+		t.Fatalf("search_code scoped error: %s", txt)
+	}
+	var codeRes search.Response
+	if err := json.Unmarshal([]byte(txt), &codeRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(codeRes.Hits) != 1 || codeRes.Hits[0].Repo != "snissn/gomap" || codeRes.Hits[0].Path != "treedb.go" {
+		t.Fatalf("unexpected scoped hits: %+v", codeRes.Hits)
+	}
+
+	// Unambiguous suffix "physics"
+	txt, isErr = callToolJSON(t, srv, "search_code", map[string]any{
+		"repo":  "physics",
+		"query": "GaugeCurvatureTrace",
+	})
+	if isErr {
+		t.Fatalf("search_code suffix error: %s", txt)
+	}
+	codeRes = search.Response{}
+	if err := json.Unmarshal([]byte(txt), &codeRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(codeRes.Hits) != 1 || codeRes.Hits[0].Repo != "snissn/physics" {
+		t.Fatalf("unexpected suffix hits: %+v", codeRes.Hits)
+	}
+
+	// 3. Cross-repo fan-out when repo is omitted
+	txt, isErr = callToolJSON(t, srv, "search_code", map[string]any{
+		"query": "AtomicFenceFlush",
+	})
+	if isErr {
+		t.Fatalf("search_code fanout error: %s", txt)
+	}
+	codeRes = search.Response{}
+	if err := json.Unmarshal([]byte(txt), &codeRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(codeRes.Hits) != 2 || len(codeRes.Snapshots) != 2 {
+		t.Fatalf("expected 2 fanout hits and 2 snapshots, got hits=%d snapshots=%d", len(codeRes.Hits), len(codeRes.Snapshots))
+	}
+
+	// 4. Cross-repo find_symbol
+	txt, isErr = callToolJSON(t, srv, "find_symbol", map[string]any{
+		"name": "GaugeCurvatureTrace",
+	})
+	if isErr {
+		t.Fatalf("find_symbol error: %s", txt)
+	}
+	var symRes search.SymbolResponse
+	if err := json.Unmarshal([]byte(txt), &symRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(symRes.Hits) != 1 || symRes.Hits[0].Repo != "snissn/physics" {
+		t.Fatalf("unexpected symbol hits: %+v", symRes.Hits)
+	}
+
+	// 5. get_file_context requires repo in multi-repo mode
+	txt, isErr = callToolJSON(t, srv, "get_file_context", map[string]any{
+		"path": "treedb.go",
+	})
+	if !isErr || !strings.Contains(txt, "repo is required") {
+		t.Fatalf("expected repo required error, got isErr=%v txt=%q", isErr, txt)
+	}
+	txt, isErr = callToolJSON(t, srv, "get_file_context", map[string]any{
+		"repo": "snissn/gomap",
+		"path": "treedb.go",
+	})
+	if isErr {
+		t.Fatalf("get_file_context scoped error: %s", txt)
+	}
+
+	// 6. status (unified vs scoped)
+	txt, isErr = callToolJSON(t, srv, "status", nil)
+	if isErr {
+		t.Fatalf("status multi error: %s", txt)
+	}
+	var mStatus daemon.MultiStatusReport
+	if err := json.Unmarshal([]byte(txt), &mStatus); err != nil {
+		t.Fatal(err)
+	}
+	if !mStatus.MultiRepo || mStatus.RepoCount != 2 {
+		t.Fatalf("unexpected multi status: %+v", mStatus)
+	}
+
+	// 7. sync_now targeted vs all
+	txt, isErr = callToolJSON(t, srv, "sync_now", map[string]any{
+		"target_repo": "snissn/gomap",
+		"github":      false,
+	})
+	if isErr {
+		t.Fatalf("sync_now targeted error: %s", txt)
+	}
+	txt, isErr = callToolJSON(t, srv, "sync_now", map[string]any{
+		"github": false,
+	})
+	if isErr {
+		t.Fatalf("sync_now all error: %s", txt)
+	}
+}

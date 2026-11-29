@@ -1,0 +1,521 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/search"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+// MultiSyncController is implemented by *daemon.MultiDaemon to expose unified
+// multi-repo status and all-repo sync operations.
+type MultiSyncController interface {
+	MultiStatus() daemon.MultiStatusReport
+	TriggerSyncAll(ctx context.Context, doRepo, doGitHub, doMaintain bool) (daemon.MultiSyncResult, error)
+}
+
+// RepoTarget binds a named repository's Store, Search Engine, and optional SyncController.
+type RepoTarget struct {
+	Name   string
+	Store  *store.Store
+	Engine *search.Engine
+	Ctrl   SyncController
+}
+
+// NewMulti creates an MCP Server that routes queries across multiple mounted repositories.
+func NewMulti(targets []RepoTarget, multiCtrl MultiSyncController) (*Server, error) {
+	if len(targets) == 0 {
+		return nil, errors.New("mcpserver: at least one repository target is required")
+	}
+	norm := make([]RepoTarget, 0, len(targets))
+	byLower := make(map[string]int, len(targets))
+	for _, t := range targets {
+		name := strings.TrimSpace(t.Name)
+		if name == "" {
+			return nil, errors.New("mcpserver: target name is required")
+		}
+		if t.Store == nil {
+			return nil, fmt.Errorf("mcpserver: store is nil for target %q", name)
+		}
+		lower := strings.ToLower(name)
+		if _, dup := byLower[lower]; dup {
+			return nil, fmt.Errorf("mcpserver: duplicate target %q", name)
+		}
+		eng := t.Engine
+		if eng == nil {
+			eng = search.NewEngine(t.Store)
+		}
+		byLower[lower] = len(norm)
+		norm = append(norm, RepoTarget{
+			Name:   name,
+			Store:  t.Store,
+			Engine: eng,
+			Ctrl:   t.Ctrl,
+		})
+	}
+	return &Server{
+		store:     norm[0].Store,
+		engine:    norm[0].Engine,
+		ctrl:      norm[0].Ctrl,
+		multiMode: true,
+		targets:   norm,
+		byLower:   byLower,
+		multiCtrl: multiCtrl,
+	}, nil
+}
+
+// NewMultiFromDaemon is a convenience constructor wiring a *daemon.MultiDaemon into an MCP Server.
+func NewMultiFromDaemon(md *daemon.MultiDaemon) (*Server, error) {
+	if md == nil {
+		return nil, errors.New("mcpserver: multi-daemon is nil")
+	}
+	mounted := md.Repos()
+	targets := make([]RepoTarget, 0, len(mounted))
+	for _, mr := range mounted {
+		targets = append(targets, RepoTarget{
+			Name:   mr.Name,
+			Store:  mr.Store,
+			Engine: mr.Engine,
+			Ctrl:   mr.Daemon,
+		})
+	}
+	return NewMulti(targets, md)
+}
+
+type repoSelector struct {
+	Repo  string   `json:"repo,omitempty"`
+	Repos []string `json:"repos,omitempty"`
+}
+
+func (s *Server) allTargets() []RepoTarget {
+	if len(s.targets) > 0 {
+		return s.targets
+	}
+	name := ""
+	if s.store != nil {
+		cfg := s.store.Config()
+		if strings.TrimSpace(cfg.GitHubRepo) != "" {
+			name = strings.TrimSpace(cfg.GitHubRepo)
+		} else {
+			name = cfg.RepoDir
+		}
+	}
+	return []RepoTarget{{
+		Name:   name,
+		Store:  s.store,
+		Engine: s.engine,
+		Ctrl:   s.ctrl,
+	}}
+}
+
+func (s *Server) hasAnyEmbedder() bool {
+	for _, t := range s.allTargets() {
+		if t.Store != nil && t.Store.HasEmbedder() {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) availableRepoNames() []string {
+	targets := s.allTargets()
+	names := make([]string, 0, len(targets))
+	for _, t := range targets {
+		names = append(names, t.Name)
+	}
+	return names
+}
+
+func (s *Server) resolveOneTarget(requested string) (RepoTarget, error) {
+	targets := s.allTargets()
+	req := strings.TrimSpace(requested)
+	if req == "" {
+		if len(targets) == 1 {
+			return targets[0], nil
+		}
+		return RepoTarget{}, fmt.Errorf("repo is required in multi-repo mode; available repos: %s", strings.Join(s.availableRepoNames(), ", "))
+	}
+	lower := strings.ToLower(req)
+	if s.byLower != nil {
+		if idx, ok := s.byLower[lower]; ok {
+			return s.targets[idx], nil
+		}
+	}
+	// Exact case-insensitive match first, then unambiguous GitHubRepo or "/<req>" suffix match.
+	var ghMatches []RepoTarget
+	var suffixMatches []RepoTarget
+	for _, t := range targets {
+		tl := strings.ToLower(t.Name)
+		if tl == lower {
+			return t, nil
+		}
+		if t.Store != nil && strings.EqualFold(strings.TrimSpace(t.Store.Config().GitHubRepo), req) {
+			ghMatches = append(ghMatches, t)
+		}
+		if strings.HasSuffix(tl, "/"+lower) {
+			suffixMatches = append(suffixMatches, t)
+		}
+	}
+	if len(ghMatches) == 1 {
+		return ghMatches[0], nil
+	}
+	if len(ghMatches) > 1 {
+		names := make([]string, len(ghMatches))
+		for i, m := range ghMatches {
+			names[i] = m.Name
+		}
+		return RepoTarget{}, fmt.Errorf("ambiguous github_repo %q matches %s; specify full repo name", requested, strings.Join(names, ", "))
+	}
+	if len(suffixMatches) == 1 {
+		return suffixMatches[0], nil
+	}
+	if len(suffixMatches) > 1 {
+		names := make([]string, len(suffixMatches))
+		for i, m := range suffixMatches {
+			names[i] = m.Name
+		}
+		return RepoTarget{}, fmt.Errorf("ambiguous repo %q matches %s; specify full name", requested, strings.Join(names, ", "))
+	}
+	return RepoTarget{}, fmt.Errorf("unknown repo %q; available repos: %s", requested, strings.Join(s.availableRepoNames(), ", "))
+}
+
+func (s *Server) resolveSearchTargets(sel repoSelector) ([]RepoTarget, error) {
+	if strings.TrimSpace(sel.Repo) != "" && len(sel.Repos) > 0 {
+		return nil, errors.New("specify either repo or repos, not both")
+	}
+	if strings.TrimSpace(sel.Repo) != "" {
+		t, err := s.resolveOneTarget(sel.Repo)
+		if err != nil {
+			return nil, err
+		}
+		return []RepoTarget{t}, nil
+	}
+	if len(sel.Repos) > 0 {
+		seen := make(map[string]struct{}, len(sel.Repos))
+		out := make([]RepoTarget, 0, len(sel.Repos))
+		for _, r := range sel.Repos {
+			t, err := s.resolveOneTarget(r)
+			if err != nil {
+				return nil, err
+			}
+			key := strings.ToLower(t.Name)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, t)
+		}
+		if len(out) == 0 {
+			return nil, errors.New("repos list resolved to no targets")
+		}
+		return out, nil
+	}
+	return s.allTargets(), nil
+}
+
+func (s *Server) runFanOutResponse(
+	ctx context.Context,
+	targets []RepoTarget,
+	topK int,
+	fn func(ctx context.Context, t RepoTarget) (search.Response, error),
+) (search.Response, error) {
+	if len(targets) == 1 {
+		res, err := fn(ctx, targets[0])
+		if err != nil {
+			return search.Response{}, err
+		}
+		if s.multiMode {
+			for i := range res.Hits {
+				if res.Hits[i].Repo == "" {
+					res.Hits[i].Repo = targets[0].Name
+				}
+			}
+		}
+		return res, nil
+	}
+
+	start := time.Now()
+	type partResult struct {
+		name string
+		res  search.Response
+		err  error
+	}
+	parts := make([]partResult, len(targets))
+	var wg sync.WaitGroup
+	for i, t := range targets {
+		wg.Add(1)
+		go func(idx int, tgt RepoTarget) {
+			defer wg.Done()
+			r, err := fn(ctx, tgt)
+			parts[idx] = partResult{name: tgt.Name, res: r, err: err}
+		}(i, t)
+	}
+	wg.Wait()
+
+	if topK <= 0 {
+		topK = 10
+	}
+	if topK > 100 {
+		topK = 100
+	}
+
+	merged := search.Response{
+		Snapshots: make([]search.SnapshotInfo, 0, len(targets)),
+	}
+	var allHits []search.Hit
+	var errs []string
+	anyChildTruncated := false
+	anyBudgetExhausted := false
+	for _, p := range parts {
+		if p.err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", p.name, p.err))
+			continue
+		}
+		if merged.Query == "" {
+			merged.Query = p.res.Query
+		}
+		if merged.Mode == "" {
+			merged.Mode = p.res.Mode
+		} else if p.res.Mode != "" && p.res.Mode != merged.Mode {
+			merged.Mode = "mixed"
+		}
+		if p.res.Stats != nil {
+			if p.res.Stats.Truncated {
+				anyChildTruncated = true
+			}
+			if p.res.Stats.CandidateBudgetExhausted {
+				anyBudgetExhausted = true
+			}
+		}
+		if p.res.Snapshot != nil {
+			snap := *p.res.Snapshot
+			if snap.Repo == "" {
+				snap.Repo = p.name
+			}
+			merged.Snapshots = append(merged.Snapshots, snap)
+		}
+		for _, h := range p.res.Hits {
+			h.Repo = p.name
+			allHits = append(allHits, h)
+		}
+		for _, note := range p.res.Notes {
+			merged.Notes = append(merged.Notes, fmt.Sprintf("[%s] %s", p.name, note))
+		}
+	}
+	if len(errs) == len(targets) {
+		return search.Response{}, errors.New(strings.Join(errs, "; "))
+	}
+	if len(errs) > 0 {
+		merged.Notes = append(merged.Notes, "partial repo errors: "+strings.Join(errs, "; "))
+	}
+
+	sort.SliceStable(allHits, func(i, j int) bool {
+		if allHits[i].Score != allHits[j].Score {
+			return allHits[i].Score > allHits[j].Score
+		}
+		if allHits[i].Repo != allHits[j].Repo {
+			return allHits[i].Repo < allHits[j].Repo
+		}
+		if allHits[i].Path != allHits[j].Path {
+			return allHits[i].Path < allHits[j].Path
+		}
+		return allHits[i].ID < allHits[j].ID
+	})
+	truncated := len(allHits) > topK || anyChildTruncated
+	if len(allHits) > topK {
+		allHits = allHits[:topK]
+	}
+	for i := range allHits {
+		allHits[i].Rank = i + 1
+	}
+	merged.Hits = allHits
+	merged.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+	merged.Stats = &search.ResultStats{
+		ReturnedHits:             len(allHits),
+		Truncated:                truncated,
+		CandidateBudgetExhausted: anyBudgetExhausted,
+	}
+	return merged, nil
+}
+
+func (s *Server) runFanOutSymbols(
+	ctx context.Context,
+	targets []RepoTarget,
+	opts search.SymbolOptions,
+) (search.SymbolResponse, error) {
+	if len(targets) == 1 {
+		res, err := targets[0].Engine.SearchSymbols(ctx, opts)
+		if err != nil {
+			return search.SymbolResponse{}, err
+		}
+		if s.multiMode {
+			for i := range res.Hits {
+				if res.Hits[i].Repo == "" {
+					res.Hits[i].Repo = targets[0].Name
+				}
+			}
+		}
+		return res, nil
+	}
+
+	start := time.Now()
+	type partResult struct {
+		name string
+		res  search.SymbolResponse
+		err  error
+	}
+	parts := make([]partResult, len(targets))
+	var wg sync.WaitGroup
+	for i, t := range targets {
+		wg.Add(1)
+		go func(idx int, tgt RepoTarget) {
+			defer wg.Done()
+			r, err := tgt.Engine.SearchSymbols(ctx, opts)
+			parts[idx] = partResult{name: tgt.Name, res: r, err: err}
+		}(i, t)
+	}
+	wg.Wait()
+
+	topK := opts.TopK
+	if topK <= 0 {
+		topK = 10
+	}
+	if topK > 100 {
+		topK = 100
+	}
+
+	merged := search.SymbolResponse{
+		Query:     opts.Name,
+		Snapshots: make([]search.SnapshotInfo, 0, len(targets)),
+	}
+	var allHits []search.SymbolHit
+	var errs []string
+	for _, p := range parts {
+		if p.err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", p.name, p.err))
+			continue
+		}
+		if p.res.Snapshot != nil {
+			snap := *p.res.Snapshot
+			if snap.Repo == "" {
+				snap.Repo = p.name
+			}
+			merged.Snapshots = append(merged.Snapshots, snap)
+		}
+		for _, h := range p.res.Hits {
+			h.Repo = p.name
+			allHits = append(allHits, h)
+		}
+		for _, note := range p.res.Notes {
+			merged.Notes = append(merged.Notes, fmt.Sprintf("[%s] %s", p.name, note))
+		}
+	}
+	if len(errs) == len(targets) {
+		return search.SymbolResponse{}, errors.New(strings.Join(errs, "; "))
+	}
+	if len(errs) > 0 {
+		merged.Notes = append(merged.Notes, "partial repo errors: "+strings.Join(errs, "; "))
+	}
+	sort.SliceStable(allHits, func(i, j int) bool {
+		if allHits[i].Score != allHits[j].Score {
+			return allHits[i].Score > allHits[j].Score
+		}
+		if allHits[i].Repo != allHits[j].Repo {
+			return allHits[i].Repo < allHits[j].Repo
+		}
+		if allHits[i].Path != allHits[j].Path {
+			return allHits[i].Path < allHits[j].Path
+		}
+		return allHits[i].StartLine < allHits[j].StartLine
+	})
+	if len(allHits) > topK {
+		allHits = allHits[:topK]
+	}
+	for i := range allHits {
+		allHits[i].Rank = i + 1
+	}
+	merged.Hits = allHits
+	merged.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+	return merged, nil
+}
+
+func (s *Server) buildMultiStatusReport() daemon.MultiStatusReport {
+	if s.multiCtrl != nil {
+		return s.multiCtrl.MultiStatus()
+	}
+	targets := s.allTargets()
+	summaries := make([]daemon.RepoSummary, len(targets))
+	reposMap := make(map[string]daemon.StatusReport, len(targets))
+	for i, t := range targets {
+		var rep daemon.StatusReport
+		if t.Ctrl != nil {
+			rep = t.Ctrl.Status()
+		} else {
+			rep = daemon.BuildStatusReport(t.Store, nil)
+		}
+		summaries[i] = daemon.ComputeRepoSummary(t.Name, rep)
+		reposMap[t.Name] = rep
+	}
+	overall := "green"
+	order := map[string]int{"green": 0, "syncing": 1, "stale": 2, "error": 3}
+	for _, sm := range summaries {
+		if order[sm.Health] > order[overall] {
+			overall = sm.Health
+		}
+	}
+	return daemon.MultiStatusReport{
+		MultiRepo:     s.multiMode,
+		RepoCount:     len(targets),
+		OverallHealth: overall,
+		Summaries:     summaries,
+		Repos:         reposMap,
+	}
+}
+
+func parseSyncNowParams(args json.RawMessage) (targetRepo string, doRepo, doGitHub, doMaintain bool, err error) {
+	var raw struct {
+		TargetRepo string          `json:"target_repo,omitempty"`
+		Repository string          `json:"repository,omitempty"`
+		Repo       json.RawMessage `json:"repo,omitempty"`
+		GitHub     *bool           `json:"github,omitempty"`
+		Maintain   bool            `json:"maintain,omitempty"`
+	}
+	if err := json.Unmarshal(args, &raw); err != nil {
+		return "", false, false, false, err
+	}
+	doRepo = true
+	doGitHub = true
+	if raw.GitHub != nil {
+		doGitHub = *raw.GitHub
+	}
+	doMaintain = raw.Maintain
+	targetRepo = strings.TrimSpace(raw.TargetRepo)
+	if targetRepo == "" {
+		targetRepo = strings.TrimSpace(raw.Repository)
+	}
+	trimmedRepo := strings.TrimSpace(string(raw.Repo))
+	if trimmedRepo != "" && trimmedRepo != "null" {
+		var b bool
+		if bErr := json.Unmarshal(raw.Repo, &b); bErr == nil {
+			doRepo = b
+		} else {
+			var str string
+			if sErr := json.Unmarshal(raw.Repo, &str); sErr == nil {
+				if targetRepo == "" {
+					targetRepo = strings.TrimSpace(str)
+				}
+			} else {
+				return "", false, false, false, fmt.Errorf("repo must be boolean or repository name string")
+			}
+		}
+	}
+	return targetRepo, doRepo, doGitHub, doMaintain, nil
+}

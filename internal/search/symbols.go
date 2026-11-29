@@ -27,6 +27,7 @@ type SymbolOptions struct {
 // SymbolHit is one symbol definition or declaration returned by SearchSymbols.
 type SymbolHit struct {
 	Rank          int     `json:"rank"`
+	Repo          string  `json:"repo,omitempty"`
 	Score         float64 `json:"score"`
 	MatchKind     string  `json:"match_kind"` // "exact", "qualified", "exact_ci", "lexical"
 	Name          string  `json:"name"`
@@ -44,10 +45,11 @@ type SymbolHit struct {
 
 // SymbolResponse is returned by Engine.SearchSymbols.
 type SymbolResponse struct {
-	Query     string        `json:"query"`
-	ElapsedMs float64       `json:"elapsed_ms"`
-	Snapshot  *SnapshotInfo `json:"snapshot,omitempty"`
-	Hits      []SymbolHit   `json:"hits"`
+	Query     string         `json:"query"`
+	ElapsedMs float64        `json:"elapsed_ms"`
+	Snapshot  *SnapshotInfo  `json:"snapshot,omitempty"`
+	Snapshots []SnapshotInfo `json:"snapshots,omitempty"`
+	Hits      []SymbolHit    `json:"hits"`
 	Notes     []string      `json:"notes,omitempty"`
 }
 

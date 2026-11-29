@@ -130,8 +130,8 @@ func TestDaemonRealtimeWatchAndMCPTransports(t *testing.T) {
 		"method":  "tools/list",
 	})
 	tools := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 9 {
-		t.Fatalf("expected 9 MCP tools, got %d", len(tools))
+	if len(tools) != 10 {
+		t.Fatalf("expected 10 MCP tools, got %d", len(tools))
 	}
 	for _, rawTool := range tools {
 		tool := rawTool.(map[string]any)
