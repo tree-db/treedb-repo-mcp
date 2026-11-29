@@ -149,6 +149,8 @@ Or via environment variables (`TREEDB_MCP_EMBED_PROVIDER`, `TREEDB_MCP_EMBED_DIM
 
 ## Connecting MCP Clients
 
+See **[`docs/clients.md`](docs/clients.md)** for full plug-and-play setup snippets for **Claude Code**, **OpenAI Codex**, **Cursor**, **Pi (`@snissn/pi-treedb`)**, and shared Streamable HTTP daemons, plus [`server.json`](server.json) for MCP Registry metadata and [`scripts/demo.sh`](scripts/demo.sh) for a zero-network local walkthrough.
+
 ### Multi-Repo Stdio (Claude Desktop / Claude Code / Codex / Cursor / Pi)
 
 ```json

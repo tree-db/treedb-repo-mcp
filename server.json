@@ -1,0 +1,34 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.snissn/treedb-repo-mcp",
+  "title": "TreeDB Repo MCP",
+  "description": "Commit-pinned local code search, AST symbols, GitHub history, and code-linked agent memory.",
+  "version": "0.2.0",
+  "websiteUrl": "https://github.com/snissn/treedb-repo-mcp",
+  "repository": {
+    "url": "https://github.com/snissn/treedb-repo-mcp",
+    "source": "github",
+    "id": "1472196938"
+  },
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "releaseTag": "v0.2.0",
+      "installScript": "https://raw.githubusercontent.com/snissn/treedb-repo-mcp/main/scripts/install.sh",
+      "llmsTxt": "https://raw.githubusercontent.com/snissn/treedb-repo-mcp/main/llms.txt",
+      "stdioCommand": [
+        "treedb-repo-mcp",
+        "mcp",
+        "--config",
+        "~/.config/treedb-mcp/repos.toml"
+      ],
+      "localHttpUrl": "http://127.0.0.1:7337/mcp",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64",
+        "darwin/amd64",
+        "darwin/arm64"
+      ],
+      "piExtension": "@snissn/pi-treedb"
+    }
+  }
+}

@@ -138,6 +138,10 @@ Persistent, namespace-scoped memory stored in TreeDB with automatic git drift de
 ## Documentation & Skills
 
 - [README.md](https://github.com/snissn/treedb-repo-mcp/blob/main/README.md): Architecture, quickstart, and full benchmark summary
+- [docs/clients.md](https://github.com/snissn/treedb-repo-mcp/blob/main/docs/clients.md): Client setup snippets for Claude Code, Codex, Cursor, Pi (`@snissn/pi-treedb`), and Streamable HTTP
+- [server.json](https://github.com/snissn/treedb-repo-mcp/blob/main/server.json): Official MCP Registry manifest (`io.github.snissn/treedb-repo-mcp`)
+- [scripts/demo.sh](https://github.com/snissn/treedb-repo-mcp/blob/main/scripts/demo.sh): Self-contained local demo (multi-repo, commit-pinned overlay, code-linked memory drift)
+- [benchmarks/token-diet/README.md](https://github.com/snissn/treedb-repo-mcp/blob/main/benchmarks/token-diet/README.md): Reproducible 15-task Agent Token-Diet A/B benchmark (`14.5×` / `6.7×` context reduction vs. `git grep` + `read_file`)
 - [benchmarks/vs-xerj/README.md](https://github.com/snissn/treedb-repo-mcp/blob/main/benchmarks/vs-xerj/README.md): Bare-metal 5-suite benchmarks vs. XERJ (lexical and optional hybrid)
 - [skills/treedb-repo-mcp-search/SKILL.md](https://github.com/snissn/treedb-repo-mcp/blob/main/skills/treedb-repo-mcp-search/SKILL.md): Agent search playbook and helper script
 - [skills/treedb-repo-mcp-ops/SKILL.md](https://github.com/snissn/treedb-repo-mcp/blob/main/skills/treedb-repo-mcp-ops/SKILL.md): Deployment, daemon supervision, and troubleshooting skill
