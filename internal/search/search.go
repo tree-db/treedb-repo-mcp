@@ -183,7 +183,11 @@ type Engine struct {
 }
 
 func NewEngine(st *store.Store) *Engine {
-	return &Engine{store: st}
+	eng := &Engine{store: st}
+	if st != nil && st.RepoSymbols != nil {
+		eng.SetEnclosingSpanFunc(eng.defaultEnclosingSpan)
+	}
+	return eng
 }
 
 // SetEnclosingSpanFunc attaches an optional symbol-span resolver used by
@@ -1173,6 +1177,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		resp.TextStats = &tResp.Stats
 		decoded := decodeRepoTextResultsWithFormat(repoSpec, tResp.Results, opts.Query, df)
 		collapsed, omittedCap, moreAfterTopK := collapseCodeHitsDetailed(decoded, topK, maxPerFile)
+		collapsed = e.boostSingleIdentifierDefs(ctx, opts, collapsed, topK, maxPerFile, repoSpec, df)
 		resp.Hits = collapsed
 		projectResponseForMode(&resp, df)
 		cands := int(tResp.Stats.CandidatesScored)
@@ -1290,6 +1295,9 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			filtered = append(filtered, h)
 		}
 		hits = filtered
+	}
+	if mode != "vector" {
+		hits = e.boostSingleIdentifierDefs(ctx, opts, hits, topK, maxPerFile, repoSpec, df)
 	}
 	resp.Hits = hits
 	summaryLimit := textCandLimit

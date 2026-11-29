@@ -25,6 +25,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections/chunking"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest/symbols"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -43,6 +44,8 @@ type RepoFileMeta struct {
 	SkippedReason    string    `json:"skipped_reason,omitempty"`
 	EmbedFingerprint string    `json:"embed_fingerprint,omitempty"`
 	ChunkConfig      string    `json:"chunk_config,omitempty"`
+	SymbolsVersion   string    `json:"symbols_version,omitempty"`
+	SymbolCount      int       `json:"symbol_count,omitempty"`
 }
 
 // RepoSyncStats reports the delta applied by one SyncRepo or SyncRepoPaths call.
@@ -54,6 +57,7 @@ type RepoSyncStats struct {
 	FilesDeleted        int    `json:"files_deleted"`
 	FilesSkipped        int    `json:"files_skipped"`
 	ChunksWritten       int    `json:"chunks_written"`
+	SymbolsWritten      int    `json:"symbols_written,omitempty"`
 	OversizedEmbedTexts int    `json:"oversized_embed_texts,omitempty"`
 }
 
@@ -145,11 +149,12 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 
 	// Persist repo sync watermark & totals directly from the in-memory existingMeta map
 	// (kept coherent by deleteRepoFiles and upsertRepoFileMetasBatch) without a second full disk scan.
-	totalIndexed, totalChunks := 0, 0
+	totalIndexed, totalChunks, totalSymbols := 0, 0, 0
 	for _, m := range existingMeta {
 		if m.ChunkCount > 0 {
 			totalIndexed++
 			totalChunks += m.ChunkCount
+			totalSymbols += m.SymbolCount
 		}
 	}
 	if err := st.PutSyncState("repo", store.SyncStateRecord{
@@ -158,6 +163,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		HeadSHA:                stats.HeadSHA,
 		FilesIndexed:           totalIndexed,
 		ChunksIndexed:          totalChunks,
+		SymbolsIndexed:         totalSymbols,
 		FilesSkipped:           stats.FilesSkipped,
 		SyncedAt:               time.Now().UTC(),
 		EmbedProvider:          cfg.Embedding.Provider,
@@ -290,15 +296,17 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		prev.EmbedFingerprint = cfg.Embedding.Fingerprint()
 		prev.ChunkConfigFingerprint = cfg.ChunkConfigFingerprint()
 		if allMeta, err := loadAllRepoFileMeta(st); err == nil {
-			totalIndexed, totalChunks := 0, 0
+			totalIndexed, totalChunks, totalSymbols := 0, 0, 0
 			for _, m := range allMeta {
 				if m.ChunkCount > 0 {
 					totalIndexed++
 					totalChunks += m.ChunkCount
+					totalSymbols += m.SymbolCount
 				}
 			}
 			prev.FilesIndexed = totalIndexed
 			prev.ChunksIndexed = totalChunks
+			prev.SymbolsIndexed = totalSymbols
 		}
 		if err := st.PutSyncState("repo", prev); err != nil {
 			return stats, fmt.Errorf("save repo sync state: %w", err)
@@ -312,6 +320,83 @@ type pendingChunk struct {
 	doc      map[string]any
 	docRaw   []byte
 	bodyText []byte
+}
+
+type pendingSymbol struct {
+	id     []byte
+	docRaw []byte
+}
+
+type repoSymbolDoc struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	NameLower     string `json:"name_lower,omitempty"`
+	QualifiedName string `json:"qualified_name"`
+	ScopedName    string `json:"scoped_name,omitempty"`
+	Kind          string `json:"kind"`
+	Lang          string `json:"lang"`
+	Path          string `json:"path"`
+	TopDir        string `json:"top_dir"`
+	StartLine     int    `json:"start_line"`
+	EndLine       int    `json:"end_line"`
+	Sig           string `json:"sig"`
+	IsDef         bool   `json:"is_def"`
+	IsExported    bool   `json:"is_exported"`
+	ChunkParent   string `json:"chunk_parent"`
+	ChunkOrdinal  int    `json:"chunk_ordinal"`
+	ChunkKind     string `json:"chunk_kind"`
+}
+
+func buildPendingSymbolDocs(parentID, normPath, topDir, lang string, raw []byte) ([]pendingSymbol, error) {
+	extracted, _ := symbols.Extract(lang, normPath, raw)
+	if len(extracted) == 0 {
+		return nil, nil
+	}
+	out := make([]pendingSymbol, 0, len(extracted))
+	for i, sym := range extracted {
+		docID := chunking.ChildDocumentID(parentID, i)
+		name := sanitizeUTF8(sym.Name)
+		qual := sanitizeUTF8(sym.QualifiedName)
+		nameLower := strings.ToLower(name)
+		if nameLower == name {
+			// Omit redundant lowercase index entry for already-lowercase identifiers;
+			// SearchSymbols Tier 2 checks both "name" and "name_lower" on lower(query).
+			nameLower = ""
+		}
+		scopedName := ""
+		if qual != "" && qual != name {
+			// Index qualified_name only when distinct from name (methods, namespaces).
+			scopedName = qual
+		}
+		doc := repoSymbolDoc{
+			ID:            docID,
+			Name:          name,
+			NameLower:     nameLower,
+			QualifiedName: qual,
+			ScopedName:    scopedName,
+			Kind:          sym.Kind,
+			Lang:          sym.Lang,
+			Path:          normPath,
+			TopDir:        topDir,
+			StartLine:     sym.StartLine,
+			EndLine:       sym.EndLine,
+			Sig:           sanitizeUTF8(sym.Sig),
+			IsDef:         sym.IsDef,
+			IsExported:    sym.IsExported,
+			ChunkParent:   parentID,
+			ChunkOrdinal:  i,
+			ChunkKind:     chunking.KindChunk,
+		}
+		docRaw, err := json.Marshal(&doc)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, pendingSymbol{
+			id:     []byte(docID),
+			docRaw: docRaw,
+		})
+	}
+	return out, nil
 }
 
 type repoChunkDoc struct {
@@ -349,25 +434,39 @@ func isASCII(s string) bool {
 }
 
 type repoRawBatch struct {
-	parentsToReplace [][]byte
-	chunks           []pendingChunk
-	metas            []RepoFileMeta
+	parentsToReplace       [][]byte
+	symbolParentsToReplace [][]byte
+	chunks                 []pendingChunk
+	symbols                []pendingSymbol
+	metas                  []RepoFileMeta
 }
 
 type repoPreparedBatch struct {
-	parentsToReplace    [][]byte
-	ids                 [][]byte
-	docs                [][]byte
-	vecs                [][]float32
-	metas               []RepoFileMeta
-	oversizedEmbedTexts int
-	err                 error
+	parentsToReplace       [][]byte
+	symbolParentsToReplace [][]byte
+	ids                    [][]byte
+	docs                   [][]byte
+	vecs                   [][]float32
+	symbolIDs              [][]byte
+	symbolDocs             [][]byte
+	metas                  []RepoFileMeta
+	oversizedEmbedTexts    int
+	err                    error
 }
 
 func prepareRepoBatch(ctx context.Context, st *store.Store, raw repoRawBatch) repoPreparedBatch {
 	prep := repoPreparedBatch{
-		parentsToReplace: raw.parentsToReplace,
-		metas:            raw.metas,
+		parentsToReplace:       raw.parentsToReplace,
+		symbolParentsToReplace: raw.symbolParentsToReplace,
+		metas:                  raw.metas,
+	}
+	if len(raw.symbols) > 0 {
+		prep.symbolIDs = make([][]byte, len(raw.symbols))
+		prep.symbolDocs = make([][]byte, len(raw.symbols))
+		for i := range raw.symbols {
+			prep.symbolIDs[i] = raw.symbols[i].id
+			prep.symbolDocs[i] = raw.symbols[i].docRaw
+		}
 	}
 	if len(raw.chunks) == 0 {
 		return prep
@@ -407,6 +506,20 @@ func prepareRepoBatch(ctx context.Context, st *store.Store, raw repoRawBatch) re
 	return prep
 }
 
+func uniqueBatchParents(metas []RepoFileMeta) [][]byte {
+	allParents := make([][]byte, 0, len(metas))
+	seenParents := make(map[string]struct{}, len(metas))
+	for _, m := range metas {
+		enc := store.EncodeParentID(m.Path)
+		if _, ok := seenParents[enc]; ok {
+			continue
+		}
+		seenParents[enc] = struct{}{}
+		allParents = append(allParents, []byte(enc))
+	}
+	return allParents
+}
+
 func applyPreparedRepoBatch(
 	ctx context.Context,
 	st *store.Store,
@@ -431,16 +544,7 @@ func applyPreparedRepoBatch(
 				// Self-heal after an interrupted prior sync that persisted chunks
 				// before writing repo_files_meta: clear any orphaned chunks for all
 				// parents in this batch and retry the insert once.
-				allParents := make([][]byte, 0, len(prep.metas))
-				seenParents := make(map[string]struct{}, len(prep.metas))
-				for _, m := range prep.metas {
-					enc := store.EncodeParentID(m.Path)
-					if _, ok := seenParents[enc]; ok {
-						continue
-					}
-					seenParents[enc] = struct{}{}
-					allParents = append(allParents, []byte(enc))
-				}
+				allParents := uniqueBatchParents(prep.metas)
 				if _, delErr := st.RepoChunks.DeleteChunkedDocuments(allParents); delErr != nil {
 					return fmt.Errorf("delete orphaned repo chunks after exists conflict: %w", delErr)
 				}
@@ -452,10 +556,33 @@ func applyPreparedRepoBatch(
 			}
 		}
 	}
+	if st.RepoSymbols != nil {
+		if len(prep.symbolParentsToReplace) > 0 {
+			if _, err := st.RepoSymbols.DeleteChunkedDocuments(prep.symbolParentsToReplace); err != nil {
+				return fmt.Errorf("delete stale repo symbols: %w", err)
+			}
+		}
+		if len(prep.symbolIDs) > 0 {
+			if _, err := st.RepoSymbols.InsertBatch(prep.symbolIDs, prep.symbolDocs); err != nil {
+				if errors.Is(err, collections.ErrDocumentExists) && len(prep.metas) > 0 {
+					allParents := uniqueBatchParents(prep.metas)
+					if _, delErr := st.RepoSymbols.DeleteChunkedDocuments(allParents); delErr != nil {
+						return fmt.Errorf("delete orphaned repo symbols after exists conflict: %w", delErr)
+					}
+					if _, retryErr := st.RepoSymbols.InsertBatch(prep.symbolIDs, prep.symbolDocs); retryErr != nil {
+						return fmt.Errorf("insert repo symbols batch (retry after orphan cleanup): %w", retryErr)
+					}
+				} else {
+					return fmt.Errorf("insert repo symbols batch: %w", err)
+				}
+			}
+		}
+	}
 	if err := upsertRepoFileMetasBatch(st, existingMeta, prep.metas); err != nil {
 		return err
 	}
 	stats.ChunksWritten += len(prep.ids)
+	stats.SymbolsWritten += len(prep.symbolIDs)
 	stats.FilesIndexed += len(prep.metas)
 	stats.OversizedEmbedTexts += prep.oversizedEmbedTexts
 	return nil
@@ -525,7 +652,9 @@ func syncFileList(
 	}()
 
 	var batchParentsToReplace [][]byte
+	var batchSymbolParentsToReplace [][]byte
 	var batchChunks []pendingChunk
+	var batchSymbols []pendingSymbol
 	var batchMetas []RepoFileMeta
 	lastLogFiles := stats.FilesIndexed
 	submittedBatches := 0
@@ -538,23 +667,28 @@ func syncFileList(
 		appliedBatches++
 		if opts.Logf != nil && stats.FilesIndexed-lastLogFiles >= 2000 {
 			lastLogFiles = stats.FilesIndexed
-			opts.Logf("repo sync: indexed=%d unchanged=%d skipped=%d chunks=%d", stats.FilesIndexed, stats.FilesUnchanged, stats.FilesSkipped, stats.ChunksWritten)
+			opts.Logf("repo sync: indexed=%d unchanged=%d skipped=%d chunks=%d symbols=%d", stats.FilesIndexed, stats.FilesUnchanged, stats.FilesSkipped, stats.ChunksWritten, stats.SymbolsWritten)
 		}
 		return nil
 	}
 
 	submitBatch := func() error {
-		if len(batchChunks) == 0 && len(batchParentsToReplace) == 0 {
+		if len(batchChunks) == 0 && len(batchParentsToReplace) == 0 &&
+			len(batchSymbols) == 0 && len(batchSymbolParentsToReplace) == 0 && len(batchMetas) == 0 {
 			return nil
 		}
 		// Transfer ownership of freshly allocated slices to the worker.
 		raw := repoRawBatch{
-			parentsToReplace: batchParentsToReplace,
-			chunks:           batchChunks,
-			metas:            batchMetas,
+			parentsToReplace:       batchParentsToReplace,
+			symbolParentsToReplace: batchSymbolParentsToReplace,
+			chunks:                 batchChunks,
+			symbols:                batchSymbols,
+			metas:                  batchMetas,
 		}
 		batchParentsToReplace = nil
+		batchSymbolParentsToReplace = nil
 		batchChunks = nil
+		batchSymbols = nil
 		batchMetas = nil
 
 		for {
@@ -600,20 +734,24 @@ func syncFileList(
 	}
 
 	hasEmbedder := st.HasEmbedder()
+	hasSymbols := st.RepoSymbols != nil
 	var prevMetaSnap map[string]RepoFileMeta
 	if len(existingMeta) > 0 {
 		prevMetaSnap = maps.Clone(existingMeta)
 	}
 
 	type processedRepoFile struct {
-		norm            string
-		skipped         bool
-		unchanged       bool
-		markStale       bool
-		parentToReplace []byte
-		chunks          []pendingChunk
-		meta            RepoFileMeta
-		err             error
+		norm                  string
+		skipped               bool
+		unchanged             bool
+		symbolsOnly           bool
+		markStale             bool
+		parentToReplace       []byte
+		symbolParentToReplace []byte
+		chunks                []pendingChunk
+		symbols               []pendingSymbol
+		meta                  RepoFileMeta
+		err                   error
 	}
 
 	processOneFile := func(norm string) processedRepoFile {
@@ -639,8 +777,33 @@ func syncFileList(
 		prev, hadPrev := prevMetaSnap[norm]
 		embedMatches := !hasEmbedder || (prev.EmbedFingerprint != "" && prev.EmbedFingerprint == wantEmbedFP)
 		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
+		symbolsMatch := !hasSymbols || prev.SymbolsVersion == symbols.SymbolsVersion
 		if hadPrev && prev.SHA256 == shaHex && prev.ChunkCount > 0 && embedMatches && chunkMatches {
-			return processedRepoFile{norm: norm, unchanged: true}
+			if symbolsMatch {
+				return processedRepoFile{norm: norm, unchanged: true}
+			}
+			// Automatic one-time symbol backfill for pre-#57 or outdated stores:
+			// preserve existing repo_chunks and embeddings without re-embedding.
+			parentID := store.EncodeParentID(norm)
+			topDir, _ := splitDirHierarchy(norm)
+			fileSymbols, symErr := buildPendingSymbolDocs(parentID, norm, topDir, lang, raw)
+			if symErr != nil {
+				return processedRepoFile{norm: norm, err: symErr}
+			}
+			var symReplace []byte
+			if prev.SymbolCount > 0 || prev.SymbolsVersion != "" {
+				symReplace = []byte(parentID)
+			}
+			updatedMeta := prev
+			updatedMeta.SymbolsVersion = symbols.SymbolsVersion
+			updatedMeta.SymbolCount = len(fileSymbols)
+			return processedRepoFile{
+				norm:                  norm,
+				symbolsOnly:           true,
+				symbolParentToReplace: symReplace,
+				symbols:               fileSymbols,
+				meta:                  updatedMeta,
+			}
 		}
 
 		text := string(raw)
@@ -658,8 +821,20 @@ func syncFileList(
 		if hadPrev && prev.ChunkCount > 0 {
 			replaceParent = []byte(parentID)
 		}
+		var symReplace []byte
+		if hasSymbols && hadPrev && (prev.SymbolCount > 0 || prev.SymbolsVersion != "") {
+			symReplace = []byte(parentID)
+		}
 
 		topDir, subDir := splitDirHierarchy(norm)
+		var fileSymbols []pendingSymbol
+		if hasSymbols {
+			var symErr error
+			fileSymbols, symErr = buildPendingSymbolDocs(parentID, norm, topDir, lang, raw)
+			if symErr != nil {
+				return processedRepoFile{norm: norm, err: symErr}
+			}
+		}
 		title := sanitizeUTF8(extractDocumentTitle(norm, lang, text))
 		lineStarts := buildLineByteOffsets(text)
 		var runeToByte []int
@@ -728,24 +903,32 @@ func syncFileList(
 			})
 		}
 
+		meta := RepoFileMeta{
+			Path:             norm,
+			SHA256:           shaHex,
+			SizeBytes:        info.Size(),
+			ChunkCount:       len(chunks),
+			Ext:              ext,
+			Lang:             lang,
+			TopDir:           topDir,
+			SubDir:           subDir,
+			UpdatedAt:        updatedAt,
+			IndexedAt:        time.Now().UTC(),
+			EmbedFingerprint: wantEmbedFP,
+			ChunkConfig:      wantChunkCfg,
+		}
+		if hasSymbols {
+			meta.SymbolsVersion = symbols.SymbolsVersion
+			meta.SymbolCount = len(fileSymbols)
+		}
+
 		return processedRepoFile{
-			norm:            norm,
-			parentToReplace: replaceParent,
-			chunks:          fileChunks,
-			meta: RepoFileMeta{
-				Path:             norm,
-				SHA256:           shaHex,
-				SizeBytes:        info.Size(),
-				ChunkCount:       len(chunks),
-				Ext:              ext,
-				Lang:             lang,
-				TopDir:           topDir,
-				SubDir:           subDir,
-				UpdatedAt:        updatedAt,
-				IndexedAt:        time.Now().UTC(),
-				EmbedFingerprint: wantEmbedFP,
-				ChunkConfig:      wantChunkCfg,
-			},
+			norm:                  norm,
+			parentToReplace:       replaceParent,
+			symbolParentToReplace: symReplace,
+			chunks:                fileChunks,
+			symbols:               fileSymbols,
+			meta:                  meta,
 		}
 	}
 
@@ -763,15 +946,19 @@ func syncFileList(
 		if res.markStale {
 			markStaleIfHadPrev(res.norm)
 		}
-		if len(res.chunks) == 0 {
+		if len(res.chunks) == 0 && !res.symbolsOnly {
 			return nil
 		}
 		if len(res.parentToReplace) > 0 {
 			batchParentsToReplace = append(batchParentsToReplace, res.parentToReplace)
 		}
+		if len(res.symbolParentToReplace) > 0 {
+			batchSymbolParentsToReplace = append(batchSymbolParentsToReplace, res.symbolParentToReplace)
+		}
 		batchChunks = append(batchChunks, res.chunks...)
+		batchSymbols = append(batchSymbols, res.symbols...)
 		batchMetas = append(batchMetas, res.meta)
-		if len(batchChunks) >= opts.BatchChunks {
+		if len(batchChunks) >= opts.BatchChunks || len(batchSymbols) >= opts.BatchChunks*8 || len(batchMetas) >= opts.BatchChunks {
 			return submitBatch()
 		}
 		return nil
@@ -877,6 +1064,11 @@ func deleteRepoFiles(st *store.Store, paths []string, existingMeta map[string]Re
 		}
 		if _, err := st.RepoChunks.DeleteChunkedDocuments(parentIDs); err != nil {
 			return deleted, err
+		}
+		if st.RepoSymbols != nil {
+			if _, err := st.RepoSymbols.DeleteChunkedDocuments(parentIDs); err != nil {
+				return deleted, err
+			}
 		}
 		if _, err := st.RepoFilesMeta.DeleteBatch(parentIDs); err != nil {
 			return deleted, err

@@ -231,6 +231,17 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 		}
 		return jsonToolResult(res)
 
+	case "find_symbol":
+		var opts search.SymbolOptions
+		if err := json.Unmarshal(args, &opts); err != nil {
+			return errToolResult("invalid arguments for find_symbol: " + err.Error())
+		}
+		res, err := s.engine.SearchSymbols(ctx, opts)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+
 	case "get_file_context":
 		var params struct {
 			Path         string `json:"path"`
@@ -636,6 +647,22 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 					"explain":        map[string]any{"type": "boolean", "description": "Include TreeDB execution telemetry."},
 				},
 				"required": []string{"phrase"},
+			},
+		},
+		{
+			Name:        "find_symbol",
+			Description: "Look up AST-extracted symbol definitions and declarations (functions, methods, structs, classes, interfaces, traits, types, enums, constants, variables, macros) across Go, C, C++, Rust, Python, TypeScript, JavaScript, and Java. Ranks true definitions above header prototypes and implementation files above headers/tests.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name":      map[string]any{"type": "string", "description": "Symbol name or qualified name (e.g. shrink_folio_list, Store.FlushAll, Engine::flush)."},
+					"kind":      map[string]any{"type": "string", "description": "Optional symbol kind filter (func, method, struct, interface, class, trait, enum, type, const, var, macro)."},
+					"lang":      map[string]any{"type": "string", "description": "Optional language filter (go, c, cpp, rust, python, typescript, javascript, java)."},
+					"top_dir":   map[string]any{"type": "string", "description": "Optional top-level directory filter (e.g. mm, internal, src)."},
+					"defs_only": map[string]any{"type": "boolean", "description": "Return only symbol definitions (is_def=true), excluding forward declarations and header prototypes."},
+					"top_k":     map[string]any{"type": "integer", "description": "Maximum results (default: 10, max: 100)."},
+				},
+				"required": []string{"name"},
 			},
 		},
 		{

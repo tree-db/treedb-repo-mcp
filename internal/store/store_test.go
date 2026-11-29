@@ -85,7 +85,7 @@ func TestStorageSummariesO1Parity(t *testing.T) {
 		}
 	}()
 
-	cols := []*collections.Collection{st.RepoChunks, st.GHItems, st.GHComments}
+	cols := []*collections.Collection{st.RepoChunks, st.RepoSymbols, st.GHItems, st.GHComments}
 	checkAll := func(label string) []store.IndexStorageSummary {
 		t.Helper()
 		summaries, err := st.StorageSummaries()
@@ -210,7 +210,7 @@ func TestStorageSummariesO1Parity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RO StorageSummaries: %v", err)
 	}
-	roCols := []*collections.Collection{roSt.RepoChunks, roSt.GHItems, roSt.GHComments}
+	roCols := []*collections.Collection{roSt.RepoChunks, roSt.RepoSymbols, roSt.GHItems, roSt.GHComments}
 	for i, col := range roCols {
 		assertSummaryMatchesStatus(t, "reopen_ro", roSummaries[i], col)
 	}

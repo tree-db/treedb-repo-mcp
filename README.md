@@ -112,6 +112,7 @@ Or via environment variables (`TREEDB_MCP_EMBED_PROVIDER`, `TREEDB_MCP_EMBED_DIM
 | `search_code` | Search chunked repository files with per-file collapse | `top_dir`, `sub_dir`, `ext`, `lang`, `path`, `path_prefix`, `mode`, `vector_mode`, `operator`, `query_mode`, `fuzzy` (`auto`/`off`/`variants`), `response_mode` (`compact`/`passage`/`chunk`), `max_passage_runes`, `max_chunks_per_file`, `explain` |
 | `search_github` | Search GitHub issues, PRs, reviews, and comments | `scope`, `mode`, `vector_mode`, `operator`, `query_mode`, `fuzzy` (`auto`/`off`/`variants`), `response_mode` (`compact`/`passage`/`chunk`), `max_passage_runes`, `state`, `author`, `exclude_bots`, `label`, `comment_kind`, `number_min`, `number_max`, `updated_after`, `updated_before`, `max_per_thread` |
 | `phrase_search` | Native streaming Block-Max WAND exact phrase and proximity (`slop`) search via TreeDB text-v2 positions (zero app-side fallback) | `phrase`, `slop`, `collection` (`repo`/`gh_items`/`gh_comments`), `top_dir`, `ext`, `exclude_bots`, `state` |
+| `find_symbol` | Pure-Go AST symbol-definition lookup (`go/parser` + selective MIT `gotreesitter` grammars for C, C++, Rust, Python, TypeScript, JavaScript, Java) ranking true definitions above header prototypes and test files, with zero vector embeddings | `name`, `kind`, `lang`, `top_dir`, `defs_only`, `top_k` |
 | `get_file_context` | Fetch indexed chunks for a path by `chunk_ordinal` (±1 neighbor) or `[start_line, end_line]` | `path`, `chunk_ordinal`, `start_line`, `end_line` |
 | `get_github_thread` | Reconstruct an issue/PR body + chronological comments/reviews | `number`, `exclude_bots`, `offset`, `limit` |
 | `sync_now` | Trigger immediate incremental repo sync (including safe remote fast-forward when `--git-poll` is enabled), GitHub sync, and/or TreeDB maintenance | `repo`, `github`, `maintain` |
@@ -121,6 +122,8 @@ Or via environment variables (`TREEDB_MCP_EMBED_PROVIDER`, `TREEDB_MCP_EMBED_DIM
 
 ```bash
 ./treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target code --ext md "bell inequality"
+./treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target code --response-mode passage --max-passage-runes 600 "shrink_folio_list"
+./treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target symbol --defs-only "shrink_folio_list"
 ./treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target github --exclude-bots "CHSH"
 ./treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target phrase "elastic electron"
 ```

@@ -489,15 +489,18 @@ func runQuery(args []string) error {
 	fs := flag.NewFlagSet("query", flag.ExitOnError)
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
-	target := fs.String("target", "all", "Search target: all, code, github, phrase")
+	target := fs.String("target", "all", "Search target: all, code, github, phrase, symbol")
 	mode := fs.String("mode", "lexical", "Search mode: lexical, hybrid, vector")
 	vectorMode := fs.String("vector-mode", "", "Vector query mode override: quantized_rerank or exact")
 	operator := fs.String("operator", "", "Lexical operator: or, and (default: auto; and for compound identifiers, or otherwise)")
 	queryMode := fs.String("query-mode", "literal", "Query parser mode: literal, boolean")
 	fuzzy := fs.String("fuzzy", "", "Lexical fuzzy mode: auto (default), off, variants")
 	topK := fs.Int("top-k", 10, "Maximum hits to return")
-	topDir := fs.String("top-dir", "", "Filter code by top_dir")
+	topDir := fs.String("top-dir", "", "Filter code/symbols by top_dir")
 	ext := fs.String("ext", "", "Filter code by extension")
+	lang := fs.String("lang", "", "Filter code/symbols by language (go, c, cpp, rust, python, typescript, javascript, java)")
+	kind := fs.String("kind", "", "Filter symbols by kind (func, method, struct, interface, class, trait, enum, type, const, var, macro)")
+	defsOnly := fs.Bool("defs-only", false, "For --target symbol: return only symbol definitions (is_def=true)")
 	scope := fs.String("scope", "all", "GitHub scope: all, issues, prs, comments")
 	state := fs.String("state", "", "GitHub state: open, closed, merged")
 	excludeBots := fs.Bool("exclude-bots", false, "Exclude bot-authored GitHub items and comments")
@@ -550,6 +553,7 @@ func runQuery(args []string) error {
 			Fuzzy:           *fuzzy,
 			TopDir:          *topDir,
 			Ext:             *ext,
+			Lang:            *lang,
 			TopK:            *topK,
 			ResponseMode:    *responseMode,
 			MaxPassageRunes: *maxPassageRunes,
@@ -586,8 +590,26 @@ func runQuery(args []string) error {
 			TopK:        *topK,
 			Explain:     *explain,
 		})
+	case "symbol", "symbols":
+		if strings.TrimSpace(*responseMode) != "" {
+			return errors.New("--response-mode is only supported for --target all, code, or github (not symbol)")
+		}
+		symRes, symErr := eng.SearchSymbols(ctx, search.SymbolOptions{
+			Name:     q,
+			Kind:     *kind,
+			Lang:     *lang,
+			TopDir:   *topDir,
+			DefsOnly: *defsOnly,
+			TopK:     *topK,
+		})
+		if symErr != nil {
+			return symErr
+		}
+		b, _ := json.MarshalIndent(symRes, "", "  ")
+		fmt.Println(string(b))
+		return nil
 	default:
-		return fmt.Errorf("unsupported --target %q (want all, code, github, phrase)", *target)
+		return fmt.Errorf("unsupported --target %q (want all, code, github, phrase, symbol)", *target)
 	}
 	if err != nil {
 		return err

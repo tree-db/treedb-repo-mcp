@@ -442,18 +442,26 @@ func extractFocusedPassageDetailed(
 	minBound, maxBound := 0, len(spans)-1
 
 	// Optional enclosing symbol clamping (hook for AST symbol index #57).
-	// Validate that [symStart, symEnd] genuinely encloses matchLine and overlaps
-	// the chunk before assigning symbol or clamping bounds.
+	// Validate that [symStart, symEnd] genuinely encloses a matched line inside
+	// the chunk before assigning symbol or clamping bounds. If anchorLo falls on
+	// a doc comment right above a function while anchorHi lies inside the body,
+	// fall back to probing anchorHi.
 	if enclosing != nil && path != "" && chunkStartLine > 0 {
-		matchLine := chunkStartLine + anchorLo
-		if symStart, symEnd, symName, ok := enclosing(path, matchLine); ok &&
-			symStart > 0 && symStart <= matchLine && matchLine <= symEnd {
+		probeLine := chunkStartLine + anchorLo
+		symStart, symEnd, symName, ok := enclosing(path, probeLine)
+		if (!ok || symStart <= 0 || probeLine < symStart || probeLine > symEnd) && anchorHi > anchorLo {
+			probeLine = chunkStartLine + anchorHi
+			symStart, symEnd, symName, ok = enclosing(path, probeLine)
+		}
+		if ok && symStart > 0 && symStart <= probeLine && probeLine <= symEnd {
 			lo := max(0, symStart-chunkStartLine)
 			hi := min(len(spans)-1, symEnd-chunkStartLine)
-			if lo <= anchorLo && anchorLo <= hi {
+			probeIdx := probeLine - chunkStartLine
+			if lo <= probeIdx && probeIdx <= hi {
 				symbol = symName
 				minBound, maxBound = lo, hi
-				anchorHi = min(anchorHi, maxBound)
+				anchorLo = min(max(anchorLo, minBound), maxBound)
+				anchorHi = min(max(anchorHi, anchorLo), maxBound)
 				candLo, candHi := lo, hi
 				for candLo < candHi && isBlankLine(body, spans[candLo]) {
 					candLo++

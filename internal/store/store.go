@@ -25,6 +25,7 @@ const (
 	SchemaVersion = 2
 
 	ColRepoChunks    = "repo_chunks"
+	ColRepoSymbols   = "repo_symbols"
 	ColRepoFilesMeta = "repo_files_meta"
 	ColGHItems       = "gh_items"
 	ColGHComments    = "gh_comments"
@@ -67,6 +68,7 @@ type Store struct {
 	syncStateLoaded map[string]bool
 
 	RepoChunks    *collections.Collection
+	RepoSymbols   *collections.Collection
 	RepoFilesMeta *collections.Collection
 	GHItems       *collections.Collection
 	GHComments    *collections.Collection
@@ -92,6 +94,7 @@ type SyncStateRecord struct {
 	HeadSHA                string    `json:"head_sha,omitempty"`
 	FilesIndexed           int       `json:"files_indexed,omitempty"`
 	ChunksIndexed          int       `json:"chunks_indexed,omitempty"`
+	SymbolsIndexed         int       `json:"symbols_indexed,omitempty"`
 	FilesSkipped           int       `json:"files_skipped,omitempty"`
 	IssuesCount            int       `json:"issues_count,omitempty"`
 	PRsCount               int       `json:"prs_count,omitempty"`
@@ -555,6 +558,31 @@ func (s *Store) ensureCollections() error {
 			VectorIndexes: s.optionalVectorIndexes(),
 		},
 		{
+			Name: ColRepoSymbols,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatJSON,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "name", Field: "name", ValueType: collections.IndexValueString},
+				{Name: "name_lower", Field: "name_lower", ValueType: collections.IndexValueString},
+				{Name: "qualified_name", Field: "scoped_name", ValueType: collections.IndexValueString},
+				{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
+			},
+			TextIndexes: []collections.TextIndexDefinition{{
+				Name:            TextIndexName,
+				Version:         collections.TextIndexVersionV2,
+				Analyzer:        TextAnalyzer,
+				AnalyzerOptions: TextAnalyzerOptions(),
+				StorePositions:  false,
+				Fields: []collections.TextIndexField{
+					{Field: "name", Weight: 6.0},
+					{Field: "scoped_name", Weight: 4.0},
+				},
+			}},
+		},
+		{
 			Name: ColRepoFilesMeta,
 			Options: collections.CollectionOptions{
 				DocumentFormat:          collections.DocumentFormatJSON,
@@ -644,6 +672,9 @@ func (s *Store) ensureCollections() error {
 		col, err := s.manager.OpenCollection(meta.Name)
 		if errors.Is(err, collections.ErrCollectionNotFound) {
 			if s.readOnly {
+				if meta.Name == ColRepoSymbols {
+					continue
+				}
 				return fmt.Errorf("collection %q not found in read-only db %q", meta.Name, s.cfg.DBDir())
 			}
 			if _, err := s.manager.CreateCollection(meta); err != nil {
@@ -658,6 +689,7 @@ func (s *Store) ensureCollections() error {
 	}
 
 	s.RepoChunks = opened[ColRepoChunks]
+	s.RepoSymbols = opened[ColRepoSymbols]
 	s.RepoFilesMeta = opened[ColRepoFilesMeta]
 	s.GHItems = opened[ColGHItems]
 	s.GHComments = opened[ColGHComments]
@@ -673,6 +705,10 @@ func (s *Store) ensureCollections() error {
 		s.RepoChunks: snapshotCollectionTextAnalyzer(s.RepoChunks),
 		s.GHItems:    snapshotCollectionTextAnalyzer(s.GHItems),
 		s.GHComments: snapshotCollectionTextAnalyzer(s.GHComments),
+	}
+	if s.RepoSymbols != nil {
+		s.colNames[s.RepoSymbols] = ColRepoSymbols
+		s.textAnalyzers[s.RepoSymbols] = snapshotCollectionTextAnalyzer(s.RepoSymbols)
 	}
 
 	if s.HasEmbedder() {
@@ -1000,7 +1036,7 @@ type IndexStorageSummary struct {
 
 // StorageSummaries inspects O(1) TreeDB text-v2 index status counters across all indexed collections.
 func (s *Store) StorageSummaries() ([]IndexStorageSummary, error) {
-	cols := []*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments}
+	cols := []*collections.Collection{s.RepoChunks, s.RepoSymbols, s.GHItems, s.GHComments}
 	out := make([]IndexStorageSummary, 0, len(cols))
 	for _, col := range cols {
 		if col == nil {

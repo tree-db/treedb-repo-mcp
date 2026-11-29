@@ -130,8 +130,8 @@ func TestDaemonRealtimeWatchAndMCPTransports(t *testing.T) {
 		"method":  "tools/list",
 	})
 	tools := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 8 {
-		t.Fatalf("expected 8 MCP tools, got %d", len(tools))
+	if len(tools) != 9 {
+		t.Fatalf("expected 9 MCP tools, got %d", len(tools))
 	}
 	for _, rawTool := range tools {
 		tool := rawTool.(map[string]any)
@@ -482,5 +482,83 @@ func TestMCPResponseModeSchemaAndPassageDispatch(t *testing.T) {
 	}
 	if isErr, _ := errResp["result"].(map[string]any)["isError"].(bool); !isErr {
 		t.Fatalf("expected isError=true for invalid response_mode, got %s", string(rawErrCall))
+	}
+}
+
+func TestMCPFindSymbolSchemaAndDispatch(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "vmscan.h"), []byte("extern int shrink_folio_list(int n);\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "vmscan.c"), []byte("int shrink_folio_list(int n) {\n\treturn n + 1;\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	srv := mcpserver.New(st, nil)
+	rawList, err := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listResp map[string]any
+	if err := json.Unmarshal(rawList, &listResp); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, rawTool := range listResp["result"].(map[string]any)["tools"].([]any) {
+		tool := rawTool.(map[string]any)
+		if tool["name"].(string) != "find_symbol" {
+			continue
+		}
+		found = true
+		props := tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		for _, k := range []string{"name", "kind", "lang", "top_dir", "defs_only", "top_k"} {
+			if _, ok := props[k]; !ok {
+				t.Fatalf("find_symbol schema missing property %q", k)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("find_symbol tool not found in tools/list")
+	}
+
+	rawCall, err := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"find_symbol","arguments":{"name":"shrink_folio_list","defs_only":true}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var callResp map[string]any
+	if err := json.Unmarshal(rawCall, &callResp); err != nil {
+		t.Fatal(err)
+	}
+	text := callResp["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, `"vmscan.c"`) || strings.Contains(text, `"vmscan.h"`) {
+		t.Fatalf("expected only vmscan.c definition in defs_only find_symbol output, got:\n%s", text)
+	}
+
+	rawErrCall, err := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"find_symbol","arguments":{"name":"   "}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var errResp map[string]any
+	if err := json.Unmarshal(rawErrCall, &errResp); err != nil {
+		t.Fatal(err)
+	}
+	if isErr, _ := errResp["result"].(map[string]any)["isError"].(bool); !isErr {
+		t.Fatalf("expected isError=true for empty find_symbol name, got %s", string(rawErrCall))
 	}
 }
