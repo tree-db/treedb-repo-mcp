@@ -503,6 +503,8 @@ func runQuery(args []string) error {
 	excludeBots := fs.Bool("exclude-bots", false, "Exclude bot-authored GitHub items and comments")
 	slop := fs.Int("slop", 0, "Phrase slop")
 	collection := fs.String("collection", "repo", "Phrase collection: repo, gh_items, gh_comments")
+	responseMode := fs.String("response-mode", "", "Response format: compact (default), passage, chunk")
+	maxPassageRunes := fs.Int("max-passage-runes", 0, "Maximum UTF-8 runes for --response-mode=passage (default: 900)")
 	explain := fs.Bool("explain", false, "Include TreeDB execution telemetry")
 	_ = fs.Parse(args)
 
@@ -526,44 +528,53 @@ func runQuery(args []string) error {
 	switch strings.ToLower(*target) {
 	case "all", "unified":
 		res, err = eng.SearchUnified(ctx, search.UnifiedOptions{
-			Query:       q,
-			Mode:        *mode,
-			VectorMode:  *vectorMode,
-			Operator:    *operator,
-			QueryMode:   *queryMode,
-			Fuzzy:       *fuzzy,
-			ExcludeBots: *excludeBots,
-			TopK:        *topK,
-			Explain:     *explain,
+			Query:           q,
+			Mode:            *mode,
+			VectorMode:      *vectorMode,
+			Operator:        *operator,
+			QueryMode:       *queryMode,
+			Fuzzy:           *fuzzy,
+			ExcludeBots:     *excludeBots,
+			TopK:            *topK,
+			ResponseMode:    *responseMode,
+			MaxPassageRunes: *maxPassageRunes,
+			Explain:         *explain,
 		})
 	case "code":
 		res, err = eng.SearchCode(ctx, search.CodeOptions{
-			Query:      q,
-			Mode:       *mode,
-			VectorMode: *vectorMode,
-			Operator:   *operator,
-			QueryMode:  *queryMode,
-			Fuzzy:      *fuzzy,
-			TopDir:     *topDir,
-			Ext:        *ext,
-			TopK:       *topK,
-			Explain:    *explain,
+			Query:           q,
+			Mode:            *mode,
+			VectorMode:      *vectorMode,
+			Operator:        *operator,
+			QueryMode:       *queryMode,
+			Fuzzy:           *fuzzy,
+			TopDir:          *topDir,
+			Ext:             *ext,
+			TopK:            *topK,
+			ResponseMode:    *responseMode,
+			MaxPassageRunes: *maxPassageRunes,
+			Explain:         *explain,
 		})
 	case "github", "gh":
 		res, err = eng.SearchGitHub(ctx, search.GitHubOptions{
-			Query:       q,
-			Scope:       *scope,
-			Mode:        *mode,
-			VectorMode:  *vectorMode,
-			Operator:    *operator,
-			QueryMode:   *queryMode,
-			Fuzzy:       *fuzzy,
-			State:       *state,
-			ExcludeBots: *excludeBots,
-			TopK:        *topK,
-			Explain:     *explain,
+			Query:           q,
+			Scope:           *scope,
+			Mode:            *mode,
+			VectorMode:      *vectorMode,
+			Operator:        *operator,
+			QueryMode:       *queryMode,
+			Fuzzy:           *fuzzy,
+			State:           *state,
+			ExcludeBots:     *excludeBots,
+			TopK:            *topK,
+			ResponseMode:    *responseMode,
+			MaxPassageRunes: *maxPassageRunes,
+			Explain:         *explain,
 		})
 	case "phrase":
+		if strings.TrimSpace(*responseMode) != "" {
+			return errors.New("--response-mode is only supported for --target all, code, or github (not phrase)")
+		}
 		res, err = eng.PhraseSearch(ctx, search.PhraseOptions{
 			Phrase:      q,
 			Slop:        *slop,

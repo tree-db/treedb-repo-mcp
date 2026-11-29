@@ -396,3 +396,91 @@ func TestToolsListModeDefaultMatchesEmbedderState(t *testing.T) {
 		check(t, true, "(default: hybrid; lexical/hybrid/vector available)")
 	})
 }
+
+func TestMCPResponseModeSchemaAndPassageDispatch(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	var sb strings.Builder
+	sb.WriteString("package demo\n\n")
+	for i := 0; i < 8; i++ {
+		sb.WriteString("// unrelated block comment padding lines for passage testing.\nfunc pad() {}\n\n")
+	}
+	sb.WriteString("func targetPassageMarker() string {\n\treturn \"focused\"\n}\n")
+	if err := os.WriteFile(filepath.Join(repoDir, "demo.go"), []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	srv := mcpserver.New(st, nil)
+	// Verify schema exposes response_mode + max_passage_runes on search, search_code, search_github.
+	rawList, err := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listResp map[string]any
+	if err := json.Unmarshal(rawList, &listResp); err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, rawTool := range listResp["result"].(map[string]any)["tools"].([]any) {
+		tool := rawTool.(map[string]any)
+		name := tool["name"].(string)
+		if name != "search" && name != "search_code" && name != "search_github" {
+			continue
+		}
+		found++
+		props := tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		if _, ok := props["response_mode"]; !ok {
+			t.Fatalf("tool %s missing response_mode schema property", name)
+		}
+		if _, ok := props["max_passage_runes"]; !ok {
+			t.Fatalf("tool %s missing max_passage_runes schema property", name)
+		}
+	}
+	if found != 3 {
+		t.Fatalf("expected 3 tools checked, got %d", found)
+	}
+
+	// Verify dispatch with response_mode="passage" returns passage & passage_start_line without snippet/body.
+	rawCall, err := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_code","arguments":{"query":"targetPassageMarker","response_mode":"passage","max_passage_runes":220}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var callResp map[string]any
+	if err := json.Unmarshal(rawCall, &callResp); err != nil {
+		t.Fatal(err)
+	}
+	text := callResp["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, `"passage"`) || !strings.Contains(text, `"passage_start_line"`) {
+		t.Fatalf("expected passage fields in MCP output: %s", text)
+	}
+	if strings.Contains(text, `"snippet"`) || strings.Contains(text, `"body"`) {
+		t.Fatalf("expected snippet/body omitted in MCP passage output: %s", text)
+	}
+
+	// Verify invalid response_mode surfaces MCP isError=true cleanly.
+	rawErrCall, err := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_code","arguments":{"query":"targetPassageMarker","response_mode":"invalid_mode"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var errResp map[string]any
+	if err := json.Unmarshal(rawErrCall, &errResp); err != nil {
+		t.Fatal(err)
+	}
+	if isErr, _ := errResp["result"].(map[string]any)["isError"].(bool); !isErr {
+		t.Fatalf("expected isError=true for invalid response_mode, got %s", string(rawErrCall))
+	}
+}
