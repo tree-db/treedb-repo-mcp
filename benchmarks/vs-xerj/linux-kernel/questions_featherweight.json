@@ -1,0 +1,256 @@
+[
+  {
+    "id": "fw_sym_01",
+    "category": "symbol_def",
+    "query": "shrink_folio_list",
+    "expected_files": [
+      "mm/vmscan.c"
+    ],
+    "notes": "Core page/folio reclaim scanner definition in mm/vmscan.c",
+    "ground_truth_locations": [
+      "mm/vmscan.c:1042"
+    ]
+  },
+  {
+    "id": "fw_sym_02",
+    "category": "symbol_def",
+    "query": "__alloc_pages_noprof",
+    "expected_files": [
+      "mm/page_alloc.c"
+    ],
+    "notes": "Buddy allocator main entry point in v6.12 mm/page_alloc.c",
+    "ground_truth_locations": [
+      "mm/page_alloc.c:4715"
+    ]
+  },
+  {
+    "id": "fw_sym_03",
+    "category": "symbol_def",
+    "query": "handle_mm_fault",
+    "expected_files": [
+      "mm/memory.c"
+    ],
+    "notes": "Primary page fault handler in mm/memory.c",
+    "ground_truth_locations": [
+      "mm/memory.c:6042"
+    ]
+  },
+  {
+    "id": "fw_sym_04",
+    "category": "symbol_def",
+    "query": "do_mmap",
+    "expected_files": [
+      "mm/mmap.c"
+    ],
+    "notes": "Core virtual memory area mapping helper in mm/mmap.c",
+    "ground_truth_locations": [
+      "mm/mmap.c:283"
+    ]
+  },
+  {
+    "id": "fw_sym_05",
+    "category": "symbol_def",
+    "query": "try_to_wake_up",
+    "expected_files": [
+      "kernel/sched/core.c"
+    ],
+    "notes": "Core scheduler task wakeup function in kernel/sched/core.c",
+    "ground_truth_locations": [
+      "kernel/sched/core.c:4127"
+    ]
+  },
+  {
+    "id": "fw_sym_06",
+    "category": "symbol_def",
+    "query": "pick_next_task_fair",
+    "expected_files": [
+      "kernel/sched/fair.c"
+    ],
+    "notes": "EEVDF/CFS task selection in kernel/sched/fair.c",
+    "ground_truth_locations": [
+      "kernel/sched/fair.c:8879"
+    ]
+  },
+  {
+    "id": "fw_sym_07",
+    "category": "symbol_def",
+    "query": "oom_kill_process",
+    "expected_files": [
+      "mm/oom_kill.c"
+    ],
+    "notes": "OOM killer process termination in mm/oom_kill.c",
+    "ground_truth_locations": [
+      "mm/oom_kill.c:1012"
+    ]
+  },
+  {
+    "id": "fw_trace_01",
+    "category": "exact_trace",
+    "query": "Out of memory and no killable processes",
+    "prefer_phrase": true,
+    "expected_files": [
+      "mm/oom_kill.c"
+    ],
+    "notes": "Canonical OOM killer warning in mm/oom_kill.c",
+    "ground_truth_locations": [
+      "mm/oom_kill.c:1163"
+    ]
+  },
+  {
+    "id": "fw_trace_02",
+    "category": "exact_trace",
+    "query": "scheduling while atomic",
+    "prefer_phrase": true,
+    "expected_files": [
+      "kernel/sched/core.c"
+    ],
+    "notes": "Atomic context scheduling BUG trace",
+    "ground_truth_locations": [
+      "kernel/sched/core.c:5864"
+    ]
+  },
+  {
+    "id": "fw_trace_03",
+    "category": "exact_trace",
+    "query": "page allocation failure",
+    "prefer_phrase": true,
+    "expected_files": [
+      "mm/page_alloc.c"
+    ],
+    "notes": "Page allocator warning message",
+    "ground_truth_locations": [
+      "mm/page_alloc.c:4483"
+    ]
+  },
+  {
+    "id": "fw_trace_04",
+    "category": "exact_trace",
+    "query": "Bad page state in process",
+    "prefer_phrase": true,
+    "expected_files": [
+      "mm/page_alloc.c"
+    ],
+    "notes": "Corrupted struct page diagnostic",
+    "ground_truth_locations": [
+      "mm/page_alloc.c:496"
+    ]
+  },
+  {
+    "id": "fw_trace_05",
+    "category": "exact_trace",
+    "query": "Bad page map in process",
+    "prefer_phrase": true,
+    "expected_files": [
+      "mm/memory.c"
+    ],
+    "notes": "Corrupted PTE diagnostic in mm/memory.c",
+    "ground_truth_locations": [
+      "mm/memory.c:532"
+    ]
+  },
+  {
+    "id": "fw_trace_06",
+    "category": "exact_trace",
+    "query": "sched_slice",
+    "prefer_phrase": false,
+    "expected_files": [
+      "kernel/sched/fair.c"
+    ],
+    "notes": "Legacy scheduler time-slice comment reference retained in v6.12 EEVDF fair.c (frozen query string)",
+    "ground_truth_locations": [
+      "kernel/sched/fair.c:7133"
+    ]
+  },
+  {
+    "id": "fw_flow_01",
+    "category": "conceptual_flow",
+    "query": "how does kswapd balance_pgdat wake up and reclaim memory watermarks",
+    "expected_files": [
+      "mm/vmscan.c"
+    ],
+    "notes": "Background memory reclaim loop and zone watermarks",
+    "ground_truth_locations": [
+      "mm/vmscan.c:6832"
+    ]
+  },
+  {
+    "id": "fw_flow_02",
+    "category": "conceptual_flow",
+    "query": "EEVDF earliest eligible virtual deadline first lag scheduling fair",
+    "expected_files": [
+      "kernel/sched/fair.c"
+    ],
+    "notes": "EEVDF scheduler virtual deadline and lag mechanics",
+    "ground_truth_locations": [
+      "kernel/sched/fair.c:692"
+    ]
+  },
+  {
+    "id": "fw_flow_03",
+    "category": "conceptual_flow",
+    "query": "transparent huge page khugepaged collapse_huge_page",
+    "expected_files": [
+      "mm/khugepaged.c",
+      "Documentation/mm/transhuge.rst"
+    ],
+    "notes": "THP background collapse daemon",
+    "ground_truth_locations": [
+      "mm/khugepaged.c:1092",
+      "Documentation/mm/transhuge.rst:2"
+    ]
+  },
+  {
+    "id": "fw_flow_04",
+    "category": "conceptual_flow",
+    "query": "memory cgroup mem_cgroup_try_charge high throttle oom",
+    "expected_files": [
+      "mm/memcontrol.c"
+    ],
+    "notes": "memcg charging, high limit throttling, and OOM",
+    "ground_truth_locations": [
+      "mm/memcontrol.c:2157"
+    ]
+  },
+  {
+    "id": "fw_flow_05",
+    "category": "conceptual_flow",
+    "query": "page migration migrate_pages folio move_to_new_folio",
+    "expected_files": [
+      "mm/migrate.c",
+      "Documentation/mm/page_migration.rst"
+    ],
+    "notes": "Physical page/folio migration flow",
+    "ground_truth_locations": [
+      "mm/migrate.c:2029",
+      "Documentation/mm/page_migration.rst:2"
+    ]
+  },
+  {
+    "id": "fw_flow_06",
+    "category": "conceptual_flow",
+    "query": "load balancing across numa scheduling domains sched_balance_rq",
+    "expected_files": [
+      "kernel/sched/fair.c",
+      "kernel/sched/topology.c"
+    ],
+    "notes": "NUMA/SMP load balancer in scheduler",
+    "ground_truth_locations": [
+      "kernel/sched/fair.c:11669",
+      "kernel/sched/topology.c:926"
+    ]
+  },
+  {
+    "id": "fw_flow_07",
+    "category": "conceptual_flow",
+    "query": "multi-gen LRU lru_gen_folio_seq aging eviction documentation",
+    "expected_files": [
+      "mm/vmscan.c",
+      "Documentation/mm/multigen_lru.rst"
+    ],
+    "notes": "MGLRU implementation and documentation",
+    "ground_truth_locations": [
+      "mm/vmscan.c:4559",
+      "Documentation/mm/multigen_lru.rst:4"
+    ]
+  }
+]

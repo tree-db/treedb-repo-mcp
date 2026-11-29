@@ -1,0 +1,127 @@
+[
+  {
+    "id": "su_sym_01",
+    "category": "symbol_def",
+    "query": "vfs_read",
+    "expected_files": [
+      "fs/read_write.c"
+    ],
+    "notes": "VFS read entrypoint",
+    "ground_truth_locations": [
+      "fs/read_write.c:549"
+    ]
+  },
+  {
+    "id": "su_sym_02",
+    "category": "symbol_def",
+    "query": "tcp_v4_rcv",
+    "expected_files": [
+      "net/ipv4/tcp_ipv4.c"
+    ],
+    "notes": "IPv4 TCP receive handler",
+    "ground_truth_locations": [
+      "net/ipv4/tcp_ipv4.c:2176"
+    ]
+  },
+  {
+    "id": "su_sym_03",
+    "category": "symbol_def",
+    "query": "copy_process",
+    "expected_files": [
+      "kernel/fork.c"
+    ],
+    "notes": "Core process fork/clone implementation",
+    "ground_truth_locations": [
+      "kernel/fork.c:2118"
+    ]
+  },
+  {
+    "id": "su_sym_04",
+    "category": "symbol_def",
+    "query": "ext4_file_write_iter",
+    "expected_files": [
+      "fs/ext4/file.c"
+    ],
+    "notes": "ext4 write iterator",
+    "ground_truth_locations": [
+      "fs/ext4/file.c:684"
+    ]
+  },
+  {
+    "id": "su_trace_01",
+    "category": "exact_trace",
+    "query": "possible SYN flooding on port",
+    "prefer_phrase": true,
+    "expected_files": [
+      "net/ipv4/tcp_input.c"
+    ],
+    "notes": "TCP SYN flood warning",
+    "ground_truth_locations": [
+      "net/ipv4/tcp_input.c:7103"
+    ]
+  },
+  {
+    "id": "su_trace_02",
+    "category": "exact_trace",
+    "query": "EXT4-fs error",
+    "prefer_phrase": true,
+    "expected_files": [
+      "fs/ext4/super.c"
+    ],
+    "notes": "ext4 filesystem error logger",
+    "ground_truth_locations": [
+      "fs/ext4/super.c:806"
+    ]
+  },
+  {
+    "id": "su_trace_03",
+    "category": "exact_trace",
+    "query": "detected stalls on CPUs/tasks",
+    "prefer_phrase": true,
+    "expected_files": [
+      "kernel/rcu/tree_stall.h"
+    ],
+    "notes": "RCU CPU stall detector diagnostic",
+    "ground_truth_locations": [
+      "kernel/rcu/tree_stall.h:620"
+    ]
+  },
+  {
+    "id": "su_flow_01",
+    "category": "conceptual_flow",
+    "query": "ep_poll epoll_wait ready list eventpoll wakeup",
+    "expected_files": [
+      "fs/eventpoll.c"
+    ],
+    "notes": "epoll readiness notification flow",
+    "ground_truth_locations": [
+      "fs/eventpoll.c:1966"
+    ]
+  },
+  {
+    "id": "su_flow_02",
+    "category": "conceptual_flow",
+    "query": "BBR congestion control pacing gain bandwidth bottleneck tcp_bbr",
+    "expected_files": [
+      "net/ipv4/tcp_bbr.c"
+    ],
+    "notes": "TCP BBR congestion control",
+    "ground_truth_locations": [
+      "net/ipv4/tcp_bbr.c:1027"
+    ]
+  },
+  {
+    "id": "su_flow_03",
+    "category": "conceptual_flow",
+    "query": "NAPI poll budget napi_schedule_prep net_rx_action",
+    "expected_files": [
+      "net/core/dev.c",
+      "Documentation/networking/napi.rst"
+    ],
+    "notes": "Network NAPI polling architecture across net/core and Documentation",
+    "ground_truth_locations": [
+      "net/core/dev.c:6931",
+      "Documentation/networking/napi.rst:63"
+    ]
+  }
+]
