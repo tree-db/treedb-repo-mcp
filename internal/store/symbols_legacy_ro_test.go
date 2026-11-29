@@ -143,7 +143,7 @@ func TestOpenReadOnly_LegacyStoreWithoutRepoSymbols(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StorageSummaries on RW store failed: %v", err)
 	}
-	if len(summariesRW) != 4 {
-		t.Fatalf("expected 4 summaries including repo_symbols, got %d", len(summariesRW))
+	if len(summariesRW) != 5 {
+		t.Fatalf("expected 5 summaries including repo_symbols and agent_memories, got %d", len(summariesRW))
 	}
 }

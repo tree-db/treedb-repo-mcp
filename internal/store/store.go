@@ -29,6 +29,7 @@ const (
 	ColRepoFilesMeta = "repo_files_meta"
 	ColGHItems       = "gh_items"
 	ColGHComments    = "gh_comments"
+	ColAgentMemories = "agent_memories"
 	ColSyncState     = "sync_state"
 
 	TextIndexName            = "lexical"
@@ -72,6 +73,7 @@ type Store struct {
 	RepoFilesMeta *collections.Collection
 	GHItems       *collections.Collection
 	GHComments    *collections.Collection
+	AgentMemories *collections.Collection
 	SyncState     *collections.Collection
 
 	// Immutable snapshots populated once during Open/ensureCollections so
@@ -392,6 +394,24 @@ func (s *Store) Close() error {
 	return errors.Join(errs...)
 }
 
+// SyncDurable flushes all pending collection writes and checkpoints the TreeDB
+// backend so authoritative state (such as agent_memories) is crash-durable even
+// under ProfileNoWALFast.
+func (s *Store) SyncDurable() error {
+	if s.readOnly {
+		return nil
+	}
+	if err := s.manager.FlushAll(); err != nil {
+		return err
+	}
+	if s.backend != nil {
+		if err := s.backend.Checkpoint(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Maintain runs TreeDB text-v2 logical rewrite (sealing posting blocks for
 // optimal Block-Max WAND pruning + purging tombstones) and optional storage compaction.
 func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collections.TextIndexMaintenanceManagerStats, error) {
@@ -659,6 +679,36 @@ func (s *Store) ensureCollections() error {
 			VectorIndexes: s.optionalVectorIndexes(),
 		},
 		{
+			Name: ColAgentMemories,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatJSON,
+				AllowArrayValuesInIndex: true,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "namespace", Field: "namespace", ValueType: collections.IndexValueString},
+				{Name: "kind", Field: "kind", ValueType: collections.IndexValueString},
+				{Name: "tags", Field: "tags", ValueType: collections.IndexValueString},
+				{Name: "linked_paths", Field: "linked_paths", ValueType: collections.IndexValueString},
+				{Name: "active", Field: "active", ValueType: collections.IndexValueBool},
+				{Name: "updated_at", Field: "updated_at", ValueType: collections.IndexValueInt64},
+			},
+			TextIndexes: []collections.TextIndexDefinition{{
+				Name:            TextIndexName,
+				Version:         collections.TextIndexVersionV2,
+				Analyzer:        TextAnalyzer,
+				AnalyzerOptions: TextAnalyzerOptions(),
+				StorePositions:  true,
+				Fields: []collections.TextIndexField{
+					{Field: "title", Weight: 3.0},
+					{Field: "tags_text", Weight: 2.0},
+					{Field: "linked_text", Weight: 1.5},
+					{Field: "body", Weight: 1.0},
+				},
+			}},
+		},
+		{
 			Name: ColSyncState,
 			Options: collections.CollectionOptions{
 				DocumentFormat:          collections.DocumentFormatJSON,
@@ -673,7 +723,7 @@ func (s *Store) ensureCollections() error {
 		col, err := s.manager.OpenCollection(meta.Name)
 		if errors.Is(err, collections.ErrCollectionNotFound) {
 			if s.readOnly {
-				if meta.Name == ColRepoSymbols {
+				if meta.Name == ColRepoSymbols || meta.Name == ColAgentMemories {
 					continue
 				}
 				return fmt.Errorf("collection %q not found in read-only db %q", meta.Name, s.cfg.DBDir())
@@ -694,6 +744,7 @@ func (s *Store) ensureCollections() error {
 	s.RepoFilesMeta = opened[ColRepoFilesMeta]
 	s.GHItems = opened[ColGHItems]
 	s.GHComments = opened[ColGHComments]
+	s.AgentMemories = opened[ColAgentMemories]
 	s.SyncState = opened[ColSyncState]
 	s.colNames = map[*collections.Collection]string{
 		s.RepoChunks:    ColRepoChunks,
@@ -710,6 +761,10 @@ func (s *Store) ensureCollections() error {
 	if s.RepoSymbols != nil {
 		s.colNames[s.RepoSymbols] = ColRepoSymbols
 		s.textAnalyzers[s.RepoSymbols] = snapshotCollectionTextAnalyzer(s.RepoSymbols)
+	}
+	if s.AgentMemories != nil {
+		s.colNames[s.AgentMemories] = ColAgentMemories
+		s.textAnalyzers[s.AgentMemories] = snapshotCollectionTextAnalyzer(s.AgentMemories)
 	}
 
 	if s.HasEmbedder() {
@@ -1037,7 +1092,7 @@ type IndexStorageSummary struct {
 
 // StorageSummaries inspects O(1) TreeDB text-v2 index status counters across all indexed collections.
 func (s *Store) StorageSummaries() ([]IndexStorageSummary, error) {
-	cols := []*collections.Collection{s.RepoChunks, s.RepoSymbols, s.GHItems, s.GHComments}
+	cols := []*collections.Collection{s.RepoChunks, s.RepoSymbols, s.GHItems, s.GHComments, s.AgentMemories}
 	out := make([]IndexStorageSummary, 0, len(cols))
 	for _, col := range cols {
 		if col == nil {

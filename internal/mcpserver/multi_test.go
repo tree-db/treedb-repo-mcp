@@ -316,4 +316,51 @@ func TestMultiRepoCommitPinnedMCPQuery(t *testing.T) {
 	if !strings.Contains(txt, "atomic_branch_marker") || !strings.Contains(txt, featSHA) {
 		t.Fatalf("unexpected get_file_context output: %s", txt)
 	}
+
+	// Retain a code-linked memory at mainSHA and verify drift warning when recalled at featSHA
+	txt, isErr = callToolJSON(t, srv, "memory_retain", map[string]any{
+		"repo":              "snissn/gomap",
+		"kind":              "decision",
+		"title":             "WAL fence invariant",
+		"body":              "MainBase protects WAL durability boundaries.",
+		"linked_paths":      []string{"wal.go"},
+		"linked_commit_sha": mainSHA,
+	})
+	if isErr {
+		t.Fatalf("memory_retain error: %s", txt)
+	}
+	var retained struct {
+		ID   string `json:"id"`
+		Repo string `json:"repo"`
+	}
+	if err := json.Unmarshal([]byte(txt), &retained); err != nil {
+		t.Fatal(err)
+	}
+	if retained.ID == "" || retained.Repo != "snissn/gomap" {
+		t.Fatalf("unexpected retained memory: %+v", retained)
+	}
+
+	txt, isErr = callToolJSON(t, srv, "memory_recall", map[string]any{
+		"repo":  "snissn/gomap",
+		"query": "WAL durability",
+		"ref":   featSHA,
+	})
+	if isErr {
+		t.Fatalf("memory_recall error: %s", txt)
+	}
+	if !strings.Contains(txt, `"stale_code_warning": true`) || !strings.Contains(txt, `"wal.go"`) {
+		t.Fatalf("expected stale_code_warning on wal.go at featSHA, got: %s", txt)
+	}
+
+	txt, isErr = callToolJSON(t, srv, "memory_invalidate", map[string]any{
+		"repo":   "snissn/gomap",
+		"id":     retained.ID,
+		"reason": "superseded by AtomicFence",
+	})
+	if isErr {
+		t.Fatalf("memory_invalidate error: %s", txt)
+	}
+	if !strings.Contains(txt, `"active": false`) {
+		t.Fatalf("expected active: false after invalidate, got: %s", txt)
+	}
 }

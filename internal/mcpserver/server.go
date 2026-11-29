@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -37,6 +38,7 @@ type SyncController interface {
 type Server struct {
 	store     *store.Store
 	engine    *search.Engine
+	mem       *memory.Service
 	ctrl      SyncController
 	multiMode bool
 	targets   []RepoTarget
@@ -50,6 +52,7 @@ func New(st *store.Store, ctrl SyncController) *Server {
 	return &Server{
 		store:  st,
 		engine: search.NewEngine(st),
+		mem:    memory.NewService(st),
 		ctrl:   ctrl,
 	}
 }
@@ -352,6 +355,73 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 			return errToolResult(err.Error())
 		}
 		return jsonToolResult(thread)
+
+	case "memory_retain":
+		var sel struct {
+			Repo string `json:"repo,omitempty"`
+		}
+		if err := json.Unmarshal(args, &sel); err != nil {
+			return errToolResult("invalid arguments for memory_retain: " + err.Error())
+		}
+		var input memory.RetainInput
+		if err := json.Unmarshal(args, &input); err != nil {
+			return errToolResult("invalid arguments for memory_retain: " + err.Error())
+		}
+		target, err := s.resolveOneTarget(sel.Repo)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		mv, err := target.Memory.Retain(ctx, input)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		if s.multiMode {
+			mv.Repo = target.Name
+		}
+		return jsonToolResult(mv)
+
+	case "memory_recall":
+		var sel repoSelector
+		if err := json.Unmarshal(args, &sel); err != nil {
+			return errToolResult("invalid arguments for memory_recall: " + err.Error())
+		}
+		var opts memory.RecallOptions
+		if err := json.Unmarshal(args, &opts); err != nil {
+			return errToolResult("invalid arguments for memory_recall: " + err.Error())
+		}
+		targets, err := s.resolveSearchTargets(sel)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		res, err := s.runFanOutMemories(ctx, targets, opts)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+
+	case "memory_invalidate":
+		var sel struct {
+			Repo string `json:"repo,omitempty"`
+		}
+		if err := json.Unmarshal(args, &sel); err != nil {
+			return errToolResult("invalid arguments for memory_invalidate: " + err.Error())
+		}
+		var input memory.InvalidateInput
+		if err := json.Unmarshal(args, &input); err != nil {
+			return errToolResult("invalid arguments for memory_invalidate: " + err.Error())
+		}
+		target, err := s.resolveOneTarget(sel.Repo)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		mv, err := target.Memory.Invalidate(ctx, input)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		if s.multiMode {
+			mv.Repo = target.Name
+		}
+		return jsonToolResult(mv)
 
 	case "sync_now":
 		targetRepo, doRepo, doGitHub, doMaintain, err := parseSyncNowParams(args)
@@ -812,6 +882,61 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 					"limit":        map[string]any{"type": "integer", "description": "Maximum comments to return (default: 30)."},
 				},
 				"required": []string{"number"},
+			},
+		},
+		{
+			Name:        "memory_retain",
+			Description: "Persist a durable code-linked agent memory (fact, decision, gotcha, preference, or procedure) inside TreeDB's agent_memories collection with built-in secret scanning and immutable versioning via supersedes_id.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":              map[string]any{"type": "string", "description": "Repository name (required when multiple repos are mounted)."},
+					"namespace":         map[string]any{"type": "string", "description": "Memory namespace (default: repo:<name>; e.g. \"global\", \"repo:snissn/gomap\", \"branch:feat\")."},
+					"kind":              map[string]any{"type": "string", "enum": []string{"fact", "decision", "gotcha", "preference", "procedure"}, "description": "Memory category (default: fact)."},
+					"title":             map[string]any{"type": "string", "description": "Short summary title."},
+					"body":              map[string]any{"type": "string", "description": "Memory content (max 64 KiB; secrets/tokens are automatically rejected)."},
+					"tags":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional tags for filtering and ranking."},
+					"linked_paths":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Repository-relative file paths this memory refers to (enables automatic code-drift warnings)."},
+					"linked_symbols":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "AST symbol names this memory refers to."},
+					"linked_commit_sha": map[string]any{"type": "string", "description": "Git commit SHA at which linked code was observed (auto-detected from HEAD if omitted)."},
+					"supersedes_id":     map[string]any{"type": "string", "description": "Optional prior memory ID to supersede with version+1 (marks prior version inactive)."},
+					"ttl_seconds":       map[string]any{"type": "integer", "description": "Optional expiration TTL in seconds (0 = durable)."},
+				},
+				"required": []string{"body"},
+			},
+		},
+		{
+			Name:        "memory_recall",
+			Description: "Search or filter retained code-linked agent memories with automatic git code-drift warnings (stale_code_warning and changed_paths) when linked files changed since linked_commit_sha.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":             map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode."},
+					"repos":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo recall."},
+					"query":            map[string]any{"type": "string", "description": "Optional lexical search query (omit to list by filters)."},
+					"namespace":        map[string]any{"type": "string", "description": "Optional namespace filter."},
+					"kind":             map[string]any{"type": "string", "enum": []string{"fact", "decision", "gotcha", "preference", "procedure"}, "description": "Optional kind filter."},
+					"tag":              map[string]any{"type": "string", "description": "Optional tag filter."},
+					"linked_path":      map[string]any{"type": "string", "description": "Optional linked repository-relative path filter."},
+					"ref":              map[string]any{"type": "string", "description": "Optional git ref/SHA against which to check code drift (defaults to repo HEAD; fails closed if invalid)."},
+					"include_inactive": map[string]any{"type": "boolean", "description": "Include superseded or invalidated memory versions (default: false)."},
+					"include_expired":  map[string]any{"type": "boolean", "description": "Include TTL-expired memories (default: false)."},
+					"top_k":            map[string]any{"type": "integer", "description": "Maximum memories to return (default: 10, max: 100)."},
+				},
+			},
+		},
+		{
+			Name:        "memory_invalidate",
+			Description: "Mark a retained agent memory inactive with an optional reason or superseded_by ID without deleting its audit history.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":          map[string]any{"type": "string", "description": "Repository name (required when multiple repos are mounted)."},
+					"id":            map[string]any{"type": "string", "description": "Memory ID to invalidate."},
+					"reason":        map[string]any{"type": "string", "description": "Optional invalidation reason."},
+					"superseded_by": map[string]any{"type": "string", "description": "Optional replacement memory ID."},
+				},
+				"required": []string{"id"},
 			},
 		},
 		{

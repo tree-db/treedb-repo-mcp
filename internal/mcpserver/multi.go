@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -22,11 +23,12 @@ type MultiSyncController interface {
 	TriggerSyncAll(ctx context.Context, doRepo, doGitHub, doMaintain bool) (daemon.MultiSyncResult, error)
 }
 
-// RepoTarget binds a named repository's Store, Search Engine, and optional SyncController.
+// RepoTarget binds a named repository's Store, Search Engine, Memory Service, and optional SyncController.
 type RepoTarget struct {
 	Name   string
 	Store  *store.Store
 	Engine *search.Engine
+	Memory *memory.Service
 	Ctrl   SyncController
 }
 
@@ -53,17 +55,23 @@ func NewMulti(targets []RepoTarget, multiCtrl MultiSyncController) (*Server, err
 		if eng == nil {
 			eng = search.NewEngine(t.Store)
 		}
+		memSvc := t.Memory
+		if memSvc == nil {
+			memSvc = memory.NewService(t.Store)
+		}
 		byLower[lower] = len(norm)
 		norm = append(norm, RepoTarget{
 			Name:   name,
 			Store:  t.Store,
 			Engine: eng,
+			Memory: memSvc,
 			Ctrl:   t.Ctrl,
 		})
 	}
 	return &Server{
 		store:     norm[0].Store,
 		engine:    norm[0].Engine,
+		mem:       norm[0].Memory,
 		ctrl:      norm[0].Ctrl,
 		multiMode: true,
 		targets:   norm,
@@ -112,6 +120,7 @@ func (s *Server) allTargets() []RepoTarget {
 		Name:   name,
 		Store:  s.store,
 		Engine: s.engine,
+		Memory: s.mem,
 		Ctrl:   s.ctrl,
 	}}
 }
@@ -444,6 +453,97 @@ func (s *Server) runFanOutSymbols(
 		allHits[i].Rank = i + 1
 	}
 	merged.Hits = allHits
+	merged.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+	return merged, nil
+}
+
+func (s *Server) runFanOutMemories(
+	ctx context.Context,
+	targets []RepoTarget,
+	opts memory.RecallOptions,
+) (memory.RecallResponse, error) {
+	if len(targets) == 1 {
+		res, err := targets[0].Memory.Recall(ctx, opts)
+		if err != nil {
+			return memory.RecallResponse{}, err
+		}
+		if s.multiMode {
+			for i := range res.Memories {
+				if res.Memories[i].Repo == "" {
+					res.Memories[i].Repo = targets[0].Name
+				}
+			}
+		}
+		return res, nil
+	}
+
+	start := time.Now()
+	type partResult struct {
+		name string
+		res  memory.RecallResponse
+		err  error
+	}
+	parts := make([]partResult, len(targets))
+	var wg sync.WaitGroup
+	for i, t := range targets {
+		wg.Add(1)
+		go func(idx int, tgt RepoTarget) {
+			defer wg.Done()
+			r, err := tgt.Memory.Recall(ctx, opts)
+			parts[idx] = partResult{name: tgt.Name, res: r, err: err}
+		}(i, t)
+	}
+	wg.Wait()
+
+	topK := opts.TopK
+	if topK <= 0 {
+		topK = 10
+	}
+	if topK > 100 {
+		topK = 100
+	}
+
+	merged := memory.RecallResponse{
+		Query:    strings.TrimSpace(opts.Query),
+		Memories: []memory.MemoryView{},
+	}
+	all := make([]memory.MemoryView, 0)
+	var errs []string
+	for _, p := range parts {
+		if p.err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", p.name, p.err))
+			continue
+		}
+		for _, mv := range p.res.Memories {
+			mv.Repo = p.name
+			all = append(all, mv)
+		}
+		for _, note := range p.res.Notes {
+			merged.Notes = append(merged.Notes, fmt.Sprintf("[%s] %s", p.name, note))
+		}
+	}
+	if len(errs) == len(targets) || (strings.TrimSpace(opts.Ref) != "" && len(errs) > 0) {
+		return memory.RecallResponse{}, errors.New(strings.Join(errs, "; "))
+	}
+	if len(errs) > 0 {
+		merged.Notes = append(merged.Notes, "partial repo errors: "+strings.Join(errs, "; "))
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		if all[i].Score != all[j].Score {
+			return all[i].Score > all[j].Score
+		}
+		if all[i].UpdatedAt != all[j].UpdatedAt {
+			return all[i].UpdatedAt > all[j].UpdatedAt
+		}
+		if all[i].Repo != all[j].Repo {
+			return all[i].Repo < all[j].Repo
+		}
+		return all[i].ID < all[j].ID
+	})
+	if len(all) > topK {
+		all = all[:topK]
+	}
+	merged.Memories = all
 	merged.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 	return merged, nil
 }
