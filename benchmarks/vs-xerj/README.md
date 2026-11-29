@@ -18,6 +18,21 @@ Head-to-head benchmark suite comparing **WAL-on `treedb-repo-mcp`** (`--durabili
 | **4. Linux Kernel Gauntlet (`v6.12`)** | `torvalds/linux` `v6.12`: Featherweight (`7.08 MiB`, 5 rounds + 100 live commits) & Welterweight (`182.6 MiB`, `21,584` files) | Featherweight: TreeDB **`3.35×` faster ingest**, **`-37.1%` disk**, **`200×` faster exact phrase** (`2.27 ms` vs `454 ms`), **`23.6×` fresher live `fsnotify` updates** (`255 ms` vs `6,005 ms`), **`1.000` vs `0.762`** conceptual MRR@10. Welterweight: TreeDB **`5.59×` less peak ingest RSS** (`1.66` vs `9.30 GiB`) and **`479×` faster exact phrase** (`25.4 ms` vs `12.2 s`); XERJ hybrid **DNF under `6–8 GiB` caps** (`16.43 GiB` peak query RSS uncapped). | [linux-kernel/README.md](./linux-kernel/README.md) |
 | **5. Home Turf (Repo + GitHub)** | `snissn/gomap` (`1,062.6 MiB` tracked) + `500` recent GitHub issues/PRs + `2,274` comments | TreeDB **`6.19×` faster ingest** (`37.9 s` vs `234.6 s`; XERJ DNF'd at `4 GiB` cap), **`4.80×` / `8.99×` smaller disk** (`181.5/185.5` vs `871.4/1,668.4 MiB`), **`18.3×` less daemon RSS** (`153 MiB` vs `2.73 GiB`), **`18.3×` faster code p50** (`6.58` vs `120.3 ms`), **`176×` tighter GitHub p95** (`15.8` vs `2,786 ms`), **`0%` vs `20.8%` bot leaks**, **`11.3×` leaner context**. | [home-turf/README.md](./home-turf/README.md) |
 
+## Without Embeddings (Lexical) vs. With Embeddings (Hybrid)
+
+A key takeaway across every hybrid suite (`BEIR`, `Linux Kernel Featherweight`, `Linux Kernel Welterweight`) is that **~95%–98% of hybrid ingest wall time is added hybrid overhead** (primarily GPU `BAAI/bge-m3` embedding generation plus vector column/graph construction) rather than lexical indexing. Separating lexical-only runs (zero GPU / zero API cost, default mode) from optional hybrid runs makes the base lexical vs. full hybrid-pipeline cost explicit:
+
+| Corpus | TreeDB Lexical (No Embeds) | TreeDB Hybrid (`bge-m3` GPU) | Hybrid Overhead vs. Lexical | XERJ Lexical → Hybrid (`bge-m3`) |
+| --- | ---: | ---: | ---: | ---: |
+| **Linux Featherweight** (`7.08 MiB`, `284` files) | **`1.78 s`** / `12.37 MiB` / `2.3–2.9 ms` p50 | **`82.05 s`** / `39.78 MiB` (`3,052` embeds) / `50.8 ms` p50 | **`97.8%`** (`+80.3 s`) | `5.96 s → 91.27 s` (`17,774` embeds, `86.23 MiB`) |
+| **Linux Welterweight** (`182.62 MiB`, `21,584` files) | **`57.98 s`** / `294.64 MiB` / `6.2–11.7 ms` p50 | **`2,177.7 s`** *(36.3 min, ~1.03 GiB RSS)* | **`97.3%`** (`+2,120 s`) | `81.30 s → 2,395.7 s` (`521,231` embeds, `2.37 GiB`; DNF under `6–8 GiB` query caps) |
+| **BEIR `NFCorpus`** (`3,633` docs) | `2.26 s` / `13.92 MiB` / `3.06 ms` p50 | **`41.85 s`** / `48.63 MiB` (`4,320` embeds) / `52.5 ms` p50 | **`94.6%`** (`+39.6 s`) | `1.04 s → 54.39 s` (`15,799` embeds, `90.58 MiB`) |
+| **BEIR `SciFact`** (`5,183` docs) | `2.94 s` / `17.69 MiB` / `5.52 ms` p50 | **`58.72 s`** / `68.87 MiB` (`5,859` embeds) / `55.3 ms` p50 | **`95.0%`** (`+55.8 s`) | `1.12 s → 74.88 s` (`20,988` embeds, `110.39 MiB`) |
+| **BEIR `FiQA-2018`** (`57,638` docs) | `23.00 s` / `122.55 MiB` / `18.74 ms` p50 | **`433.41 s`** / `705.38 MiB` (`60,156` embeds) / `65.1 ms` p50 | **`94.7%`** (`+410.4 s`) | `2.81 s → 451.14 s` (`124,369` embeds, `1,588 ms` p50) |
+
+- **Default (No Embeddings):** TreeDB indexes `7–183 MiB` of real source code in `1.8–58 s`, keeps durable disk at `1.3×–1.75×` raw input, and serves queries in `2.3–18.7 ms` p50 with zero GPU/API cost — and with [#57](https://github.com/snissn/treedb-repo-mcp/issues/57) merged on `main`, adds AST symbol-definition search with **`0` embeddings**.
+- **Optional Hybrid (With Embeddings):** Hybrid ingest adds `94.6%–97.8%` overhead over lexical ingest for TreeDB (and similarly dominates XERJ's hybrid wall time), with TreeDB finishing faster and leaner while embedding `2.1×–5.8×` fewer chunks than XERJ's default chunker (`3,052` vs `17,774` on Featherweight; `60,156` vs `124,369` on FiQA) and avoiding XERJ's `1,588 ms` (FiQA) and `10–14 s` / `16.4 GiB` (Welterweight) hybrid query cliffs.
+
 ## Where Each Engine Wins (Honest Trade-Offs)
 
 ### Where `treedb-repo-mcp` Leads
