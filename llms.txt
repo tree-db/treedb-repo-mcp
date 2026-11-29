@@ -1,0 +1,143 @@
+# treedb-repo-mcp
+
+> Local-first, TreeDB-backed Model Context Protocol (MCP) server for multi-repository code search, GitHub issue/PR search, commit-pinned fail-closed queries, and code-linked agent memory.
+
+## Install
+
+Static `CGO_ENABLED=0` binary (Linux/macOS, amd64/arm64, SHA-256 verified):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/snissn/treedb-repo-mcp/main/scripts/install.sh | sh
+```
+
+Environment overrides: `TREEDB_MCP_VERSION` (default `latest`), `TREEDB_MCP_INSTALL_DIR` (default `~/.local/bin`).
+
+From source (Go 1.26+):
+
+```sh
+git clone https://github.com/snissn/treedb-repo-mcp.git
+cd treedb-repo-mcp
+go build -o ~/.local/bin/treedb-repo-mcp ./cmd/treedb-repo-mcp
+```
+
+## Multi-Repo Setup (`repos.toml`)
+
+Default registry path: `~/.config/treedb-mcp/repos.toml`.
+
+```sh
+# Register repositories (auto-detects owner/repo from git remote origin)
+treedb-repo-mcp repo add /path/to/repo-a
+treedb-repo-mcp repo add /path/to/repo-b --no-github
+
+# Inspect freshness, commit lag, watcher health, and disk usage
+treedb-repo-mcp repos status
+treedb-repo-mcp repos status --json
+
+# Initial sync across all registered repos
+treedb-repo-mcp sync --config ~/.config/treedb-mcp/repos.toml
+
+# Run one multiplexed realtime daemon (Unix socket + optional Streamable HTTP)
+treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml --http 127.0.0.1:7337
+```
+
+Example `~/.config/treedb-mcp/repos.toml`:
+
+```toml
+http_addr = "127.0.0.1:7337"
+
+[defaults]
+git_poll_interval = "60s"
+github_poll_interval = "60s"
+
+[[repos]]
+name = "snissn/gomap"
+path = "/path/to/gomap"
+
+[[repos]]
+name = "snissn/physics"
+path = "/path/to/physics"
+```
+
+## MCP Client Configuration
+
+### Claude Code / Codex / Cursor / Pi (Stdio, Multi-Repo Auto-Start)
+
+```json
+{
+  "mcpServers": {
+    "treedb": {
+      "command": "treedb-repo-mcp",
+      "args": ["mcp", "--config", "~/.config/treedb-mcp/repos.toml"]
+    }
+  }
+}
+```
+
+### Single-Repo Stdio
+
+```json
+{
+  "mcpServers": {
+    "treedb": {
+      "command": "treedb-repo-mcp",
+      "args": ["mcp", "--repo", "/path/to/repo"]
+    }
+  }
+}
+```
+
+### Streamable HTTP (Shared Daemon)
+
+```json
+{
+  "mcpServers": {
+    "treedb": {
+      "url": "http://127.0.0.1:7337/mcp"
+    }
+  }
+}
+```
+
+HTTP endpoints: `POST /mcp`, `GET /health`, `GET /status`, `GET /status?repo=<name>`.
+
+## Commit-Pinned Fail-Closed Queries (`ref`)
+
+Pass `ref` (any git commit SHA, branch, or tag, e.g. `HEAD` or a feature-branch commit `DEADBEEF2`) to `search`, `search_code`, `phrase_search`, `find_symbol`, `get_file_context`, or CLI `query --ref`:
+
+- If the indexed base commit matches the resolved `ref` and the base snapshot came from a clean working tree, queries hit the TreeDB index directly at zero overlay cost.
+- Otherwise, `treedb-repo-mcp` computes the exact `git diff-tree` delta from the indexed base to `ref`, masks modified/deleted base paths, and overlays commit-only `git cat-file` blobs in memory.
+- Every response attaches a `snapshot` object (or `snapshots` array on multi-repo fan-out) with `verified_commit`, `base_commit`, `overlay_files` (omitted when `0`), and `drift` (`false` when verified).
+- Fail-closed: invalid refs, dirty/unknown indexed bases, oversized diffs (`>500` changed files or `>32 MiB`), or any targeted repo failing to verify `ref` during multi-repo fan-out (specify a single `repo` for repo-specific commit SHAs) return an explicit error instead of silently serving stale results.
+
+## Code-Linked Agent Memory (`agent_memories`)
+
+Persistent, namespace-scoped memory stored in TreeDB with automatic git drift detection and a fail-closed secret-scanning gate:
+
+- `memory_retain`: Store a memory (`fact`, `decision`, `gotcha`, `preference`, `procedure`) linked to `linked_paths`, `linked_symbols`, and `linked_commit_sha` (defaults to repo `HEAD` when code links are provided). Supports `supersedes_id` immutable versioning and `ttl_seconds`. Rejects API keys, tokens, PEM private keys, and high-entropy credentials before persistence.
+- `memory_recall`: Search active memories via BM25F (`query`), `namespace`, `kind`, `tag`, `linked_path`, `include_inactive`, `include_expired`, and optional `ref` (defaults to `HEAD`, failing closed if invalid). Automatically checks git drift against `ref` and flags `stale_code_warning: true` with `changed_paths` when linked files changed since `linked_commit_sha`.
+- `memory_invalidate`: Soft-delete a memory with an optional `reason` and `superseded_by` ID.
+
+## MCP Tools (13 Total)
+
+| Tool | Purpose | Key Arguments |
+| --- | --- | --- |
+| `list_repos` | List registered repositories and live freshness/lag status | *(none)* |
+| `search` | Unified search across repo code/docs, issues, PRs, and comments | `query`, `repo`/`repos`, `ref`, `sources`, `mode`, `operator`, `fuzzy`, `response_mode`, `max_passage_runes`, `exclude_bots`, `top_k`, `explain` |
+| `search_code` | Search chunked repository files with per-file collapse | `query`, `repo`/`repos`, `ref`, `top_dir`, `sub_dir`, `ext`, `lang`, `path`, `path_prefix`, `mode`, `response_mode`, `max_chunks_per_file`, `top_k` |
+| `search_github` | Search GitHub issues, PRs, reviews, and comments | `query`, `repo`/`repos`, `scope`, `state`, `author`, `exclude_bots`, `label`, `comment_kind`, `number_min`/`max`, `updated_after`/`before`, `top_k` |
+| `phrase_search` | Native Block-Max WAND exact phrase and proximity (`slop`) search | `phrase`, `repo`/`repos`, `ref`, `slop`, `collection`, `top_dir`, `ext`, `exclude_bots`, `state`, `top_k` |
+| `find_symbol` | Pure-Go AST symbol-definition lookup (`go/parser` + `gotreesitter`) | `name`, `repo`/`repos`, `ref`, `kind`, `lang`, `top_dir`, `defs_only`, `top_k` |
+| `get_file_context` | Fetch indexed chunks or exact `ref` lines for a file path | `path`, `repo`, `ref`, `chunk_ordinal`, `start_line`, `end_line` |
+| `get_github_thread` | Reconstruct an issue/PR body and chronological comments/reviews | `number`, `repo`, `exclude_bots`, `offset`, `limit` |
+| `memory_retain` | Persist a code-linked agent memory with secret-scanning gate | `body`, `repo`, `namespace`, `kind`, `title`, `tags`, `linked_paths`, `linked_symbols`, `linked_commit_sha`, `ttl_seconds`, `supersedes_id` |
+| `memory_recall` | Recall agent memories with scalar pre-filtering and automatic git drift check | `query`, `repo`/`repos`, `ref`, `namespace`, `kind`, `tag`, `linked_path`, `top_k`, `include_inactive`, `include_expired` |
+| `memory_invalidate` | Soft-invalidate an outdated or superseded agent memory | `id`, `repo`, `reason`, `superseded_by` |
+| `sync_now` | Trigger immediate incremental repo sync, GitHub sync, or maintenance | `target_repo`, `repo`, `github`, `maintain` |
+| `status` | Report HEAD vs indexed HEAD, lag, watcher telemetry, and TreeDB stats | `repo` |
+
+## Documentation & Skills
+
+- [README.md](https://github.com/snissn/treedb-repo-mcp/blob/main/README.md): Architecture, quickstart, and full benchmark summary
+- [benchmarks/vs-xerj/README.md](https://github.com/snissn/treedb-repo-mcp/blob/main/benchmarks/vs-xerj/README.md): Bare-metal 5-suite benchmarks vs. XERJ (lexical and optional hybrid)
+- [skills/treedb-repo-mcp-search/SKILL.md](https://github.com/snissn/treedb-repo-mcp/blob/main/skills/treedb-repo-mcp-search/SKILL.md): Agent search playbook and helper script
+- [skills/treedb-repo-mcp-ops/SKILL.md](https://github.com/snissn/treedb-repo-mcp/blob/main/skills/treedb-repo-mcp-ops/SKILL.md): Deployment, daemon supervision, and troubleshooting skill

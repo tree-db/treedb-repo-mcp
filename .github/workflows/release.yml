@@ -1,0 +1,165 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version label for dry-run build artifacts (does not publish a GitHub Release)"
+        required: false
+        default: "v0.0.0-dev"
+
+permissions:
+  contents: read
+
+env:
+  GOPROXY: https://proxy.golang.org,direct
+  GONOSUMDB: github.com/snissn/gomap
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.3"
+      - name: Vet and Test
+        run: |
+          go vet ./...
+          go test -race ./...
+
+  build:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.3"
+
+      - name: Resolve version
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="${INPUT_TAG:-v0.0.0-dev}"
+          fi
+          case "${VERSION}" in
+            *[!A-Za-z0-9._+-]*|"")
+              echo "Invalid version string: ${VERSION}" >&2
+              exit 1
+              ;;
+          esac
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build static CGO_ENABLED=0 binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          mkdir -p dist
+
+          go build \
+            -trimpath \
+            -ldflags "-s -w -X github.com/snissn/treedb-repo-mcp/internal/mcpserver.ServerVersion=${VERSION}" \
+            -o "${STAGE}/treedb-repo-mcp" \
+            ./cmd/treedb-repo-mcp
+
+          if [ "${GOOS}" = "linux" ] && [ "${GOARCH}" = "amd64" ]; then
+            OUT="$("${STAGE}/treedb-repo-mcp" version)"
+            echo "Built binary reports: ${OUT}"
+            case "${OUT}" in
+              "treedb-repo-mcp ${VERSION}") ;;
+              *)
+                echo "Unexpected version output: ${OUT}" >&2
+                exit 1
+                ;;
+            esac
+          fi
+
+          cp README.md llms.txt "${STAGE}/"
+          ARCHIVE="treedb-repo-mcp_${VERSION}_${GOOS}_${GOARCH}.tar.gz"
+          tar -C "${STAGE}" -czf "dist/${ARCHIVE}" treedb-repo-mcp README.md llms.txt
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download all target archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          export LC_ALL=C
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          EXTRA_FLAGS=""
+          case "${TAG}" in
+            *-*) EXTRA_FLAGS="--prerelease" ;;
+          esac
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/*.tar.gz dist/SHA256SUMS --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            # shellcheck disable=SC2086
+            gh release create "${TAG}" dist/*.tar.gz dist/SHA256SUMS \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${TAG}" \
+              --generate-notes \
+              ${EXTRA_FLAGS}
+          fi

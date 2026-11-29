@@ -10,8 +10,11 @@ A lightweight, generic **Model Context Protocol (MCP)** search server and realti
 - **First-class GitHub metadata & bot filtering**: Indexes issues, PRs, issue comments, PR reviews, and inline review comments via GitHub GraphQL (auto-detecting `owner/repo` from `git remote origin` and authenticating via `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`). Exposes `exclude_bots`, `state`, `author`, `label`, `comment_kind`, `number_min/max`, and `updated_after/before` filters using TreeDB's `index_state_postfilter` strategy (no 4096-doc cap and zero full document scans).
 - **Near-realtime eventually-consistent sync daemon**: Single read-write daemon per repository combines `fsnotify` filesystem watching (with `.git/HEAD` ref watching and automatic fallback polling), automatic periodic remote git fetch + safe fast-forward polling (`--git-poll`, default `60s`, fail-closed on dirty/detached/untracked-branch/diverged checkouts; `--git-poll 0` to disable), periodic incremental GitHub `updatedAt` polling (`--gh-poll`, default `60s`), and unified periodic TreeDB `MaintainTextIndexes` posting-block sealing/compaction across both `ProfileNoWALFast` and `ProfileCommandWALDurable`.
 - **Dual MCP transports**:
-  - **Streamable HTTP** (`POST /mcp`, plus `GET /health` and `GET /status`) for remote or multi-client access.
-  - **Stdio proxy** (`treedb-repo-mcp mcp`) that multiplexes unlimited local MCP clients over a per-repo Unix domain socket (auto-starting the daemon if needed), plus `--readonly` direct stdio mode.
+  - **Streamable HTTP** (`POST /mcp`, plus `GET /health`, `GET /status`, and `GET /status?repo=<name>`) for remote or multi-client access.
+  - **Stdio proxy** (`treedb-repo-mcp mcp`) that multiplexes unlimited local MCP clients over a per-repo or multi-repo Unix domain socket (auto-starting the daemon if needed), plus `--readonly` direct stdio mode.
+- **Multi-repo control plane (`repos.toml`)**: Register and watch multiple repositories under one multiplexed daemon (`treedb-repo-mcp repo add <path>`, `treedb-repo-mcp repos status`, `daemon --config`, `mcp --config`), route queries by `repo`/`repos` (or cross-repo fan-out), and inspect per-repo commit lag and watcher health via `list_repos` and `status`.
+- **Commit-pinned fail-closed overlay search (`ref`)**: Pass any git commit SHA, branch, or tag (`ref`) to `search`, `search_code`, `phrase_search`, `find_symbol`, `get_file_context`, or CLI `query --ref`. When `ref` differs from the clean indexed base commit, `treedb-repo-mcp` masks changed paths and overlays exact `git diff-tree` / `git cat-file` blobs in memory—attaching `snapshot` (`verified_commit`, `base_commit`, `overlay_files`, `drift`) and failing closed on invalid refs, dirty bases, oversized diffs (`>500` files or `>32 MiB`), or any targeted repo failing `ref` verification during multi-repo fan-out so agents never read silently drifted state.
+- **Code-linked agent memory (`agent_memories`)**: Persistent, namespace-scoped memories (`memory_retain`, `memory_recall`, `memory_invalidate`) stored durably in TreeDB with immutable versioning (`supersedes_id`), TTLs, a fail-closed secret-scanning gate across all persisted fields, and automatic git `diff-tree` staleness warnings (`stale_code_warning`, `changed_paths`) when linked files change after `linked_commit_sha`.
 
 ## Benchmarks (vs. XERJ)
 
@@ -43,30 +46,69 @@ Out of the box, `treedb-repo-mcp` runs **without embeddings** (pure lexical BM25
 
 ## Install
 
-Requires Go 1.26+.
+### Prebuilt Static Binary (Linux & macOS, amd64/arm64)
+
+Downloads the latest static `CGO_ENABLED=0` GitHub Release tarball, verifies its `SHA256SUMS` digest, and installs into `~/.local/bin` (override with `TREEDB_MCP_INSTALL_DIR` or `TREEDB_MCP_VERSION`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/snissn/treedb-repo-mcp/main/scripts/install.sh | sh
+```
+
+### One-Prompt Agent Setup (`llms.txt`)
+
+Point any coding agent (Claude Code, Codex, Cursor, Pi) at [`llms.txt`](llms.txt) for copy-paste install, multi-repo `repos.toml` setup, commit-pinned `ref` usage, `agent_memories`, and MCP client config:
+
+```text
+Follow https://raw.githubusercontent.com/snissn/treedb-repo-mcp/main/llms.txt to install and configure treedb-repo-mcp for this workspace.
+```
+
+### Build from Source
+
+Requires Go 1.26+:
 
 ```bash
 git clone https://github.com/snissn/treedb-repo-mcp.git
 cd treedb-repo-mcp
-go build -o treedb-repo-mcp ./cmd/treedb-repo-mcp
+go build -o ~/.local/bin/treedb-repo-mcp ./cmd/treedb-repo-mcp
 ```
 
-## Quickstart (Any GitHub Repository)
+## Quickstart
 
-### 1. One-shot initial sync
+### Multi-Repo Control Plane (Recommended for Daily Use)
+
+Manage multiple repositories under one multiplexed daemon via `~/.config/treedb-mcp/repos.toml`:
+
+```bash
+# 1. Register repositories (auto-detects owner/repo from origin remote)
+treedb-repo-mcp repo add /path/to/repo-a
+treedb-repo-mcp repo add /path/to/repo-b --no-github
+
+# 2. Check freshness, commit lag, and watcher health across all repos
+treedb-repo-mcp repos status
+
+# 3. Run initial sync across all registered repos
+treedb-repo-mcp sync --config ~/.config/treedb-mcp/repos.toml
+
+# 4. Run one multiplexed realtime daemon (Unix socket + Streamable HTTP)
+treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml --http 127.0.0.1:7337
+```
+
+### Single-Repo Quickstart
+
+#### 1. One-shot initial sync
 
 ```bash
 # Auto-detects owner/repo from origin remote and uses GITHUB_TOKEN / gh auth token
-./treedb-repo-mcp sync --repo /path/to/your/repo --data-dir ~/.local/share/treedb-repo-mcp/myrepo
+treedb-repo-mcp sync --repo /path/to/your/repo --data-dir ~/.local/share/treedb-repo-mcp/myrepo
 
 # Or skip GitHub and index only local repo files:
-./treedb-repo-mcp sync --repo /path/to/your/repo --no-github
+treedb-repo-mcp sync --repo /path/to/your/repo --no-github
 ```
 
-### 2. Run the realtime daemon + Streamable HTTP MCP server
+#### 2. Run the realtime daemon + Streamable HTTP MCP server
 
 ```bash
-./treedb-repo-mcp daemon \
+treedb-repo-mcp daemon \
   --repo /path/to/your/repo \
   --data-dir ~/.local/share/treedb-repo-mcp/myrepo \
   --http 127.0.0.1:7337
@@ -80,13 +122,13 @@ curl -s http://127.0.0.1:7337/health
 curl -s http://127.0.0.1:7337/status | jq .
 ```
 
-### 3. Optional: Enable Semantic Vector + Hybrid RRF Search
+#### 3. Optional: Enable Semantic Vector + Hybrid RRF Search
 
 Point at any OpenAI-compatible `/v1/embeddings` server (e.g., local Ollama, vLLM, or OpenAI):
 
 ```bash
 export OPENAI_API_KEY="sk-..."
-./treedb-repo-mcp sync \
+treedb-repo-mcp sync \
   --repo /path/to/your/repo \
   --embed-provider openai_compat \
   --embed-url https://api.openai.com \
@@ -103,13 +145,29 @@ Or via environment variables (`TREEDB_MCP_EMBED_PROVIDER`, `TREEDB_MCP_EMBED_DIM
 
 ## Connecting MCP Clients
 
-### Stdio (Claude Desktop / Claude Code / Codex / Cursor)
+### Multi-Repo Stdio (Claude Desktop / Claude Code / Codex / Cursor / Pi)
+
+```json
+{
+  "mcpServers": {
+    "treedb": {
+      "command": "treedb-repo-mcp",
+      "args": [
+        "mcp",
+        "--config", "~/.config/treedb-mcp/repos.toml"
+      ]
+    }
+  }
+}
+```
+
+### Single-Repo Stdio
 
 ```json
 {
   "mcpServers": {
     "repo-search": {
-      "command": "/path/to/treedb-repo-mcp",
+      "command": "treedb-repo-mcp",
       "args": [
         "mcp",
         "--repo", "/path/to/your/repo",
@@ -136,24 +194,28 @@ Or via environment variables (`TREEDB_MCP_EMBED_PROVIDER`, `TREEDB_MCP_EMBED_DIM
 
 | Tool | Description | Key Filters / Parameters |
 | --- | --- | --- |
-| `search` | Unified search across repo code/docs, issues, PRs, and comments | `sources`, `mode` (`lexical`/`hybrid`/`vector`), `vector_mode` (`quantized_rerank`/`exact`), `operator`, `query_mode`, `fuzzy` (`auto`/`off`/`variants`), `response_mode` (`compact`/`passage`/`chunk`), `max_passage_runes`, `exclude_bots`, `top_k`, `max_per_parent`, `explain` |
-| `search_code` | Search chunked repository files with per-file collapse | `top_dir`, `sub_dir`, `ext`, `lang`, `path`, `path_prefix`, `mode`, `vector_mode`, `operator`, `query_mode`, `fuzzy` (`auto`/`off`/`variants`), `response_mode` (`compact`/`passage`/`chunk`), `max_passage_runes`, `max_chunks_per_file`, `explain` |
-| `search_github` | Search GitHub issues, PRs, reviews, and comments | `scope`, `mode`, `vector_mode`, `operator`, `query_mode`, `fuzzy` (`auto`/`off`/`variants`), `response_mode` (`compact`/`passage`/`chunk`), `max_passage_runes`, `state`, `author`, `exclude_bots`, `label`, `comment_kind`, `number_min`, `number_max`, `updated_after`, `updated_before`, `max_per_thread` |
-| `phrase_search` | Native streaming Block-Max WAND exact phrase and proximity (`slop`) search via TreeDB text-v2 positions (zero app-side fallback) | `phrase`, `slop`, `collection` (`repo`/`gh_items`/`gh_comments`), `top_dir`, `ext`, `exclude_bots`, `state` |
-| `find_symbol` | Pure-Go AST symbol-definition lookup (`go/parser` + selective MIT `gotreesitter` grammars for C, C++, Rust, Python, TypeScript, JavaScript, Java) ranking true definitions above header prototypes and test files, with zero vector embeddings | `name`, `kind`, `lang`, `top_dir`, `defs_only`, `top_k` |
-| `get_file_context` | Fetch indexed chunks for a path by `chunk_ordinal` (±1 neighbor) or `[start_line, end_line]` | `path`, `chunk_ordinal`, `start_line`, `end_line` |
-| `get_github_thread` | Reconstruct an issue/PR body + chronological comments/reviews | `number`, `exclude_bots`, `offset`, `limit` |
-| `sync_now` | Trigger immediate incremental repo sync (including safe remote fast-forward when `--git-poll` is enabled), GitHub sync, and/or TreeDB maintenance | `repo`, `github`, `maintain` |
-| `status` | Report repo HEAD vs indexed HEAD, GitHub watermarks, daemon watcher/git-poller/GitHub-poller telemetry, cached disk usage, and O(1) TreeDB text-v2 index status counters (`live_documents`, `deleted_documents`, `posting_blocks`, `sealed_posting_blocks`, `micro_posting_blocks`, `delta_posting_blocks`, `stale_postings`, `root_generation`; no full-scan `encoded_bytes`) | *(none)* |
+| `list_repos` | List registered repositories and live freshness, commit lag, and watcher health in multi-repo mode | *(none)* |
+| `search` | Unified search across repo code/docs, issues, PRs, and comments (supports commit-pinned `ref` overlay) | `repo`/`repos`, `ref`, `sources`, `mode` (`lexical`/`hybrid`/`vector`), `vector_mode` (`quantized_rerank`/`exact`), `operator`, `query_mode`, `fuzzy` (`auto`/`off`/`variants`), `response_mode` (`compact`/`passage`/`chunk`), `max_passage_runes`, `exclude_bots`, `top_k`, `max_per_parent`, `explain` |
+| `search_code` | Search chunked repository files with per-file collapse and optional commit-pinned `ref` overlay | `repo`/`repos`, `ref`, `top_dir`, `sub_dir`, `ext`, `lang`, `path`, `path_prefix`, `mode`, `vector_mode`, `operator`, `query_mode`, `fuzzy` (`auto`/`off`/`variants`), `response_mode` (`compact`/`passage`/`chunk`), `max_passage_runes`, `max_chunks_per_file`, `explain` |
+| `search_github` | Search GitHub issues, PRs, reviews, and comments | `repo`/`repos`, `scope`, `mode`, `vector_mode`, `operator`, `query_mode`, `fuzzy` (`auto`/`off`/`variants`), `response_mode` (`compact`/`passage`/`chunk`), `max_passage_runes`, `state`, `author`, `exclude_bots`, `label`, `comment_kind`, `number_min`, `number_max`, `updated_after`, `updated_before`, `max_per_thread` |
+| `phrase_search` | Native streaming Block-Max WAND exact phrase and proximity (`slop`) search via TreeDB text-v2 positions (zero app-side fallback; supports commit-pinned `ref` overlay) | `repo`/`repos`, `ref`, `phrase`, `slop`, `collection` (`repo`/`gh_items`/`gh_comments`), `top_dir`, `ext`, `exclude_bots`, `state` |
+| `find_symbol` | Pure-Go AST symbol-definition lookup (`go/parser` + selective MIT `gotreesitter` grammars for C, C++, Rust, Python, TypeScript, JavaScript, Java) ranking true definitions above header prototypes and test files, with zero vector embeddings and optional `ref` overlay | `repo`/`repos`, `ref`, `name`, `kind`, `lang`, `top_dir`, `defs_only`, `top_k` |
+| `get_file_context` | Fetch indexed chunks or exact commit-pinned `ref` lines for a path by `chunk_ordinal` (±1 neighbor) or `[start_line, end_line]` | `repo`, `ref`, `path`, `chunk_ordinal`, `start_line`, `end_line` |
+| `get_github_thread` | Reconstruct an issue/PR body + chronological comments/reviews | `repo`, `number`, `exclude_bots`, `offset`, `limit` |
+| `memory_retain` | Persist a code-linked agent memory in TreeDB (`agent_memories`) with fail-closed secret scanning, optional TTL, and immutable `supersedes_id` versioning | `repo`, `body`, `namespace`, `kind` (`fact`/`decision`/`gotcha`/`preference`/`procedure`), `title`, `tags`, `linked_paths`, `linked_symbols`, `linked_commit_sha`, `ttl_seconds`, `supersedes_id` |
+| `memory_recall` | Recall active agent memories using BM25F + TreeDB scalar pre-filtering with automatic git `diff-tree` staleness warnings (`stale_code_warning`, `changed_paths`) checked against `ref` (default `HEAD`) | `repo`/`repos`, `ref`, `query`, `namespace`, `kind`, `tag`, `linked_path`, `top_k`, `include_inactive`, `include_expired` |
+| `memory_invalidate` | Soft-invalidate an outdated or superseded agent memory without erasing audit history | `repo`, `id`, `reason`, `superseded_by` |
+| `sync_now` | Trigger immediate incremental repo sync (including safe remote fast-forward when `--git-poll` is enabled), GitHub sync, and/or TreeDB maintenance | `target_repo`, `repo`, `github`, `maintain` |
+| `status` | Report repo HEAD vs indexed HEAD, GitHub watermarks, daemon watcher/git-poller/GitHub-poller telemetry, cached disk usage, and O(1) TreeDB text-v2 index status counters (unified across all mounted repos in multi-repo mode) | `repo` |
 
 ## CLI Quick Query
 
 ```bash
-./treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target code --ext md "bell inequality"
-./treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target code --response-mode passage --max-passage-runes 600 "shrink_folio_list"
-./treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target symbol --defs-only "shrink_folio_list"
-./treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target github --exclude-bots "CHSH"
-./treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target phrase "elastic electron"
+treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target code --ext md "bell inequality"
+treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target code --ref HEAD~2 --response-mode passage --max-passage-runes 600 "shrink_folio_list"
+treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target symbol --defs-only "shrink_folio_list"
+treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target github --exclude-bots "CHSH"
+treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target phrase "elastic electron"
 ```
 
 ## Agent Skills
