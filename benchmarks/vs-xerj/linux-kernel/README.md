@@ -101,3 +101,36 @@ python3 benchmarks/vs-xerj/linux-kernel/run_compare.py \
 4. **Churn Bloat & Concurrent Read Note:** Under 100 rapid uncompacted live writes (Round 4), TreeDB expanded temporarily (`12.37 → 72.07 MiB`) before `sync_now(maintain=true)` reclaimed it to `15.80 MiB` (`35.83 MiB` WAL-incl vs XERJ's `212.69 MiB` WAL-incl), and logged 1 transient error out of 49 concurrent reads (`n=49, err=1`). Worth monitoring under Node 5 scale-up.
 
 **Decision:** Proceed directly to **Node 5 (#34) Welterweight → Heavyweight Scale-Up** on the frozen `3a9af51b` binary.
+
+---
+
+# Bench Node 5 (#34): Scale-Up Checkpoint — Welterweight (`182.62 MiB`, `21,584` Files) & Heavyweight Disposition
+
+- **Pinned Welterweight Slice (`--tier welterweight`):** `kernel/`, `mm/`, `fs/`, `net/`, `include/`, `Documentation/` on `torvalds/linux` `v6.12` (`adc218676eef`) — **21,584 files, 182.62 MiB** (`25.8×` Featherweight)
+- **Raw Checkpoint JSON:** [results_welterweight_checkpoint.json](./results_welterweight_checkpoint.json)
+- **Cleanup verified on `host111`:** `linux-v6.12` checkout and all throwaway Welterweight DB dirs deleted (`594 GiB` NVMe free verified).
+- **Disposition of remaining stages (per user stop-for-diminishing-returns decision):**
+  - Welterweight **Rounds 1, 2, 5 (both engines)** and **Round 3 (XERJ full 4-scope hybrid + circuit-breaker characterization)** are captured verbatim in `results_welterweight_checkpoint.json`.
+  - Earlier un-checkpointed run `task-7196` also confirmed TreeDB WAL-on completed Welterweight Round 3 hybrid ingest in **`2,177.7 s`** (faster than XERJ's `2,395.7 s`) while holding ~`1.03 GiB` RSS, before stopping during Round 4 (`sync_now` timeout); TreeDB Round 3 query rerun, Welterweight Round 4, and **Heavyweight (`~1.5 GiB`)** are explicitly deferred to avoid diminishing-returns GPU/wall-clock burn and pivot directly into building [#56](https://github.com/snissn/treedb-repo-mcp/issues/56) & [#57](https://github.com/snissn/treedb-repo-mcp/issues/57).
+
+## Scaling Curve: Featherweight (`7.08 MiB`) → Welterweight (`182.62 MiB`, `25.8×` Corpus)
+
+| Metric | Featherweight XERJ → TreeDB | Welterweight XERJ → TreeDB | Scale-Up Takeaway |
+| --- | ---: | ---: | --- |
+| Lexical ingest wall time | `5.96 s` → **`1.78 s`** (`3.35×`) | `81.30 s` → **`57.98 s`** (`1.40×`) | **TreeDB stays faster at `182.6 MiB` (`3.15` vs `2.25 MiB/s`)** |
+| Durable disk (`WAL-excl`) | `19.66` → **`12.37 MiB`** (`-37.1%`) | `474.05` → **`294.64 MiB`** (`-37.8%`) | **TreeDB ratio improves (`1.75× → 1.61×` raw) vs XERJ `2.60×`** |
+| Peak lexical ingest RSS | `1,067` → **`524 MiB`** (`2.04×`) | `9,522.0` → **`1,703.4 MiB`** (`5.59×`) | **XERJ spikes to `9.30 GiB` RSS; TreeDB stays at `1.66 GiB`** |
+| Cold restart time | `0.248 s` → **`0.106 s`** | `0.515 s` → **`0.153 s`** (`3.37×`) | **TreeDB opens `295 MiB` index in `153 ms`** |
+| Post-query daemon RSS | `484.9` → **`155.1 MiB`** | `3,107.6` → **`873.8 MiB`** (`3.56×`) | **TreeDB uses `3.56×` less resident RAM** |
+| High-DF Cold p50 | `13.65` → **`2.88 ms`** | `155.74` → **`11.71 ms`** (`13.3×`) | **TreeDB cold-start advantage widens (`4.7× → 13.3×`)** |
+| Exact Phrase + Slop p50 | `454.1` → **`2.27 ms`** (`200×`) | `12,190.5` → **`25.44 ms`** (`479×`) | **XERJ phrase search degrades to `12.2 s` p50 (`16.5 s` p99)** |
+| Warm Concurrency `c=1 / c=8 / c=32` QPS | XERJ `766/1617/1491` vs TreeDB `364/1903/1979` | XERJ **`434/801/1121`** vs TreeDB `106/594/702` | **XERJ leads warm multi-term BM25 QPS at `183 MiB`** |
+| Round 5 `featherweight_20` MRR@10 (p50 / Ctx) | XERJ `0.9167` (`322 KB`) vs TreeDB `0.8792` (`5.5 KB`) | XERJ `0.8733` (`1,059 ms`, `260 KB`) vs TreeDB `0.7542` (**`6.17 ms`**, **`6.3 KB`**) | **TreeDB `172×` faster p50, `100%` R@5, `41×` less ctx; beats XERJ on `conceptual_flow` (`0.762` vs `0.638`)** |
+| Round 5 `scaleup_extra_10` MRR@10 (p50 / Ctx) | — | XERJ `0.9500` (`1,080 ms`, `94 KB`) vs TreeDB `0.7143` (**`7.04 ms`**, **`5.4 KB`**) | **TreeDB ties `conceptual_flow` (`1.000`); `symbol_def` (`0.411` vs `0.875`) confirms `#57` AST index priority** |
+
+## XERJ Welterweight Round 3 Hybrid Memory Cliff (`182.62 MiB`)
+
+- **DNF under default `8.0 GiB` and `6.0 GiB` caps:** After `2,395.7 s` (`39.9 min`) embedding `521,231` chunks into **`2,428.38 MiB` (`2.37 GiB`, `13.3×` raw)** on disk, XERJ rejected single hybrid queries with **`HTTP 429 circuit_breaking_exception`** (`stored_values_decode` requested `2.5–3.0 GiB` transient RAM atop `4.8–5.9 GiB` resident memory = `6.4–8.4 GiB`).
+- **Uncapped (`XERJ_MAX_PROCESS_MEMORY_MB=20480`):** XERJ completed all 4 scopes (`unfiltered` `0.7850`, `top_dir=mm` `0.8571`, `sub_dir=kernel/sched` `0.7500`, `ext=c` `0.8917` MRR@10), but required **`16,825.59 MiB` (`16.43 GiB`) peak query RSS (`92×` raw input)**, **`8,457.34 MiB` (`8.26 GiB`) steady RSS**, **`10.3–14.0 s` p50 per query**, and returned **`1.30–1.88 MiB` (`1,361,584–1,967,429 B`) of JSON per query**.
+- **Heavyweight (`~1.5 GiB`) Round 3 extrapolation:** Scaling `8.2×` from Welterweight projects `~5.5+ hr` GPU embedding for XERJ alone and `~135 GiB` peak query RAM (guaranteed OOM/DNF on `host111`'s `29.9 GiB` RAM), validating the GPU/memory deferral gate.
+

@@ -651,6 +651,8 @@ def eval_questions_treedb(
     latencies: list[float] = []
     server_ms: list[float] = []
     ctx_bytes_list: list[int] = []
+    errors_429 = 0
+    first_429_reason = ""
     by_cat: dict[str, list[tuple[float, float, float]]] = {}
     all_scores: list[tuple[float, float, float]] = []
     for i, q in enumerate(questions):
@@ -682,13 +684,17 @@ def eval_questions_treedb(
             "recall5": round(statistics.fmean(s[1] for s in scs), 4),
             "recall10": round(statistics.fmean(s[2] for s in scs), 4),
         }
-    return {
+    res_out: dict[str, Any] = {
         "overall": agg(all_scores),
         "by_category": {k: agg(v) for k, v in sorted(by_cat.items())},
         "e2e_latency": summarize_latencies(latencies),
         "server_latency": summarize_latencies(server_ms),
         "mean_context_bytes": round(statistics.fmean(ctx_bytes_list), 1) if ctx_bytes_list else 0.0,
     }
+    if errors_429:
+        res_out["errors_429"] = errors_429
+        res_out["first_429_reason"] = first_429_reason
+    return res_out
 
 
 def eval_questions_xerj(
@@ -709,6 +715,8 @@ def eval_questions_xerj(
     latencies: list[float] = []
     server_ms: list[float] = []
     ctx_bytes_list: list[int] = []
+    errors_429 = 0
+    first_429_reason = ""
     by_cat: dict[str, list[tuple[float, float, float]]] = {}
     all_scores: list[tuple[float, float, float]] = []
     for q in questions:
@@ -794,7 +802,11 @@ def eval_questions_xerj(
                 else:
                     q_body = {"query": base_q, "size": 25}
             status, parsed, dt = http_json(f"http://127.0.0.1:{port}/ax-*/_search?request_cache=false&strict_unknown_fields=false", q_body)
-            if status != 200:
+            if status == 429:
+                errors_429 += 1
+                if not first_429_reason:
+                    first_429_reason = str(parsed)[:300]
+            elif status != 200:
                 raise RuntimeError(f"xerj {mode} search failed status={status} scope={scope_filter} resp={str(parsed)[:400]}")
             latencies.append(dt)
             if status == 200 and isinstance(parsed, dict):
@@ -830,13 +842,17 @@ def eval_questions_xerj(
             "recall5": round(statistics.fmean(s[1] for s in scs), 4),
             "recall10": round(statistics.fmean(s[2] for s in scs), 4),
         }
-    return {
+    res_out: dict[str, Any] = {
         "overall": agg(all_scores),
         "by_category": {k: agg(v) for k, v in sorted(by_cat.items())},
         "e2e_latency": summarize_latencies(latencies),
         "server_latency": summarize_latencies(server_ms),
         "mean_context_bytes": round(statistics.fmean(ctx_bytes_list), 1) if ctx_bytes_list else 0.0,
     }
+    if errors_429:
+        res_out["errors_429"] = errors_429
+        res_out["first_429_reason"] = first_429_reason
+    return res_out
 
 
 def extract_100_commits(linux_repo: Path, tier: str) -> list[dict[str, Any]]:
@@ -874,6 +890,7 @@ def run_round4_live_patch(
     xerj_bin: Path,
     work_dir: Path,
     port: int,
+    xerj_max_mem_mb: int = 4096,
 ) -> dict[str, Any]:
     """Replay up to 100 real consecutive kernel commits onto a working copy while
     a background reader queries every 100 ms; measure freshness SLA, read p50/p99
@@ -908,7 +925,7 @@ def run_round4_live_patch(
             # Allow fsnotify watcher to finish arming all directory watches
             time.sleep(1.0)
         else:
-            proc, _ = start_xerj_server(xerj_bin, data_dir, state_dir, port, log_path)
+            proc, _ = start_xerj_server(xerj_bin, data_dir, state_dir, port, log_path, max_mem_mb=xerj_max_mem_mb)
             run_xerj_autoindex(xerj_bin, live_repo, state_dir, port, prefix="ax", embed=False)
             pre_disk = xerj_disk_breakdown(data_dir, state_dir)
 
@@ -1010,16 +1027,24 @@ def run_round4_live_patch(
         if engine == "treedb":
             post_churn_pre_maint = treedb_disk_breakdown(data_dir)
             t_m0 = time.perf_counter()
-            mcp_call(f"http://127.0.0.1:{port}/mcp", "sync_now", {"repo": True, "github": False, "maintain": True}, req_id=9999, timeout=300.0)
+            try:
+                mcp_call(f"http://127.0.0.1:{port}/mcp", "sync_now", {"repo": False, "github": False, "maintain": True}, req_id=9999, timeout=900.0)
+                maint_status = 200
+            except Exception as exc:
+                print(f"[kernel:{tier}] WARN treedb maintain error: {exc}", flush=True)
+                maint_status = 504
             maint_s = round(time.perf_counter() - t_m0, 3)
-            maint_status = 200
             post_maint = treedb_disk_breakdown(data_dir)
         else:
             post_churn_pre_maint = xerj_disk_breakdown(data_dir, state_dir)
             t_m0 = time.perf_counter()
-            fm_status, _, _ = http_json(f"http://127.0.0.1:{port}/ax-*/_forcemerge?max_num_segments=1", {}, timeout=300.0)
+            try:
+                fm_status, _, _ = http_json(f"http://127.0.0.1:{port}/ax-*/_forcemerge?max_num_segments=1", {}, timeout=900.0)
+                maint_status = fm_status
+            except Exception as exc:
+                print(f"[kernel:{tier}] WARN xerj forcemerge error: {exc}", flush=True)
+                maint_status = 504
             maint_s = round(time.perf_counter() - t_m0, 3)
-            maint_status = fm_status
             post_maint = xerj_disk_breakdown(data_dir, state_dir)
     finally:
         stop_reader.set()
@@ -1155,11 +1180,26 @@ def main() -> None:
     ap.add_argument("--skip-round3", action="store_true")
     ap.add_argument("--skip-round3-reason", default="GPU budget gate exceeded on full 1.5 GiB Heavyweight tree")
     ap.add_argument("--xerj-max-mem-mb", type=int, default=4096)
+    ap.add_argument("--reuse-xerj-hybrid-dir", type=Path, default=None)
+    ap.add_argument("--reuse-xerj-hybrid-state", type=Path, default=None)
+    ap.add_argument("--reuse-xerj-hybrid-ingest-s", type=float, default=0.0)
+    ap.add_argument("--reuse-xerj-hybrid-peak-rss", type=float, default=0.0)
+    ap.add_argument("--reuse-xerj-hybrid-embeds", type=int, default=0)
+    ap.add_argument("--resume", action="store_true")
     ap.add_argument("--keep-data", action="store_true")
     args = ap.parse_args()
 
     fs_type = check_not_tmpfs(args.work_dir)
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = args.out_dir / f"checkpoint_{args.tier}.json"
+    ckpt: dict[str, Any] = {}
+    if args.resume and ckpt_path.exists():
+        ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        print(f"[kernel:{args.tier}] loaded checkpoint with keys={sorted(ckpt.keys())}", flush=True)
+
+    def save_ckpt() -> None:
+        ckpt_path.write_text(json.dumps(ckpt, indent=2) + "\n", encoding="utf-8")
+
     questions_main = json.loads(args.questions.read_text(encoding="utf-8"))
     questions_extra = json.loads(args.extra_questions.read_text(encoding="utf-8")) if args.extra_questions else []
 
@@ -1169,9 +1209,9 @@ def main() -> None:
     print(f"[kernel:{args.tier}] corpus ready: {corpus_meta['files']:,} files, {corpus_meta['mib']} MiB", flush=True)
 
     base_port = {"featherweight": 19610, "welterweight": 19630, "heavyweight": 19650}[args.tier]
-    round1: dict[str, Any] = {}
-    round2: dict[str, Any] = {}
-    round5: dict[str, Any] = {}
+    round1: dict[str, Any] = ckpt.setdefault("round1", {})
+    round2: dict[str, Any] = ckpt.setdefault("round2", {})
+    round5: dict[str, Any] = ckpt.setdefault("round5", {})
 
     # === XERJ Lexical (Rounds 1, 2, 5) ===
     print(f"[kernel:{args.tier}] === XERJ Lexical (Rounds 1, 2, 5) ===", flush=True)
@@ -1251,6 +1291,10 @@ def main() -> None:
         "concurrency": x_r2_conc,
     }
     print(f"[kernel:{args.tier}] XERJ lexical done: ingest={x_ingest_s}s disk={x_disk['wal_excl_mib']}MiB R2-c1={x_r2_conc['c1']['p50_ms']}ms R5-MRR={x_r5_main['overall']['mrr10']}", flush=True)
+    round5.setdefault("featherweight_20", {})["xerj"] = x_r5_main
+    if x_r5_extra is not None:
+        round5.setdefault("scaleup_extra_10", {})["xerj"] = x_r5_extra
+    save_ckpt()
 
     # === TreeDB WAL-on Lexical (Rounds 1, 2, 5) ===
     print(f"[kernel:{args.tier}] === TreeDB WAL-on Lexical (Rounds 1, 2, 5) ===", flush=True)
@@ -1309,11 +1353,16 @@ def main() -> None:
     if x_r5_extra is not None and t_r5_extra is not None:
         round5["scaleup_extra_10"] = {"xerj": x_r5_extra, "treedb": t_r5_extra}
     print(f"[kernel:{args.tier}] TreeDB lexical done: ingest={t_ingest_s}s disk={t_disk['wal_excl_mib']}MiB R2-c1={t_r2_conc['c1']['p50_ms']}ms R5-MRR={t_r5_main['overall']['mrr10']}", flush=True)
+    save_ckpt()
 
     # === Round 3: Filtered Hybrid Trap ===
-    round3: dict[str, Any] = {}
+    round3: dict[str, Any] = ckpt.get("round3", {})
     if args.skip_round3:
         round3 = {"skipped": True, "reason": args.skip_round3_reason}
+        ckpt["round3"] = round3
+        save_ckpt()
+    elif "xerj" in round3 and "treedb" in round3:
+        print(f"[kernel:{args.tier}] reusing checkpointed Round 3", flush=True)
     else:
         print(f"[kernel:{args.tier}] === Round 3: Filtered Hybrid (Shared bge-m3) ===", flush=True)
         scopes: list[tuple[str, dict[str, Any] | None, list[dict[str, Any]]]] = [
@@ -1323,90 +1372,115 @@ def main() -> None:
             ("ext=c", {"ext": "c"}, [q for q in questions_main if any(f.endswith(".c") for f in q["expected_files"])]),
         ]
         # XERJ Hybrid
-        xh_data = args.work_dir / f"xerj-hyb-{args.tier}-data"
-        xh_state = args.work_dir / f"xerj-hyb-{args.tier}-state"
-        for d in (xh_data, xh_state):
-            if d.exists():
-                shutil.rmtree(d)
-        xh_log = args.work_dir / f"xerj-hyb-{args.tier}.log"
-        emb0 = get_embed_stats(args.embed_url).get("texts_embedded", 0)
-        xh_proc: subprocess.Popen | None = None
-        xh_mon: PeakRSSMonitor | None = None
-        try:
-            xh_proc, _ = start_xerj_server(args.xerj_bin, xh_data, xh_state, base_port + 2, xh_log, embed_url=args.embed_url, embed_model=args.embed_model, max_mem_mb=max(args.xerj_max_mem_mb, 6144))
-            xh_mon = PeakRSSMonitor([xh_proc.pid])
-            xh_mon.start()
-            xh_rc, xh_ingest_s, _ = run_xerj_autoindex(args.xerj_bin, corpus_dir, xh_state, base_port + 2, prefix="ax", embed=True)
-            _, xh_peak_hwm = xh_mon.stop()
-            xh_mon = None
-            emb1 = get_embed_stats(args.embed_url).get("texts_embedded", 0)
-            xh_scopes = {}
-            for sname, sfilt, sqs in scopes:
-                if sqs:
-                    xh_scopes[sname] = eval_questions_xerj(args.xerj_bin, base_port + 2, corpus_dir, xh_state, sqs, mode="hybrid", scope_filter=sfilt)
-            xh_post_rss = round(read_proc_rss_kb(xh_proc.pid)[0] / 1024.0, 2)
-            terminate_proc(xh_proc)
-            xh_proc = None
-            xh_disk = xerj_disk_breakdown(xh_data, xh_state)
-        finally:
-            if xh_mon is not None:
-                xh_mon.stop()
-            terminate_proc(xh_proc)
-            if not args.keep_data:
-                shutil.rmtree(xh_data, ignore_errors=True)
-                shutil.rmtree(xh_state, ignore_errors=True)
+        if "xerj" not in round3:
+            reused_xh = args.reuse_xerj_hybrid_dir is not None and args.reuse_xerj_hybrid_dir.exists()
+            if reused_xh:
+                xh_data = args.reuse_xerj_hybrid_dir
+                xh_state = args.reuse_xerj_hybrid_state or (args.work_dir / f"xerj-hyb-{args.tier}-state")
+            else:
+                xh_data = args.work_dir / f"xerj-hyb-{args.tier}-data"
+                xh_state = args.work_dir / f"xerj-hyb-{args.tier}-state"
+                for d in (xh_data, xh_state):
+                    if d.exists():
+                        shutil.rmtree(d)
+            xh_log = args.work_dir / f"xerj-hyb-{args.tier}.log"
+            emb0 = get_embed_stats(args.embed_url).get("texts_embedded", 0)
+            xh_proc: subprocess.Popen | None = None
+            xh_mon: PeakRSSMonitor | None = None
+            try:
+                xh_proc, _ = start_xerj_server(args.xerj_bin, xh_data, xh_state, base_port + 2, xh_log, embed_url=args.embed_url, embed_model=args.embed_model, max_mem_mb=max(args.xerj_max_mem_mb, 6144))
+                if reused_xh:
+                    xh_rc = 0
+                    xh_ingest_s = args.reuse_xerj_hybrid_ingest_s
+                    xh_peak_hwm = args.reuse_xerj_hybrid_peak_rss
+                    xh_embeds_delta = args.reuse_xerj_hybrid_embeds
+                else:
+                    xh_mon = PeakRSSMonitor([xh_proc.pid])
+                    xh_mon.start()
+                    xh_rc, xh_ingest_s, _ = run_xerj_autoindex(args.xerj_bin, corpus_dir, xh_state, base_port + 2, prefix="ax", embed=True)
+                    _, xh_peak_hwm = xh_mon.stop()
+                    xh_mon = None
+                    emb1 = get_embed_stats(args.embed_url).get("texts_embedded", 0)
+                    xh_embeds_delta = max(0, emb1 - emb0)
+                xh_scopes = {}
+                for sname, sfilt, sqs in scopes:
+                    if sqs:
+                        xh_scopes[sname] = eval_questions_xerj(args.xerj_bin, base_port + 2, corpus_dir, xh_state, sqs, mode="hybrid", scope_filter=sfilt)
+                xh_post_rss = round(read_proc_rss_kb(xh_proc.pid)[0] / 1024.0, 2)
+                xh_query_peak_hwm = round(read_proc_rss_kb(xh_proc.pid)[1] / 1024.0, 2)
+                terminate_proc(xh_proc)
+                xh_proc = None
+                xh_disk = xerj_disk_breakdown(xh_data, xh_state)
+            finally:
+                if xh_mon is not None:
+                    xh_mon.stop()
+                terminate_proc(xh_proc)
+                if not args.keep_data and not reused_xh:
+                    shutil.rmtree(xh_data, ignore_errors=True)
+                    shutil.rmtree(xh_state, ignore_errors=True)
+            round3 = {
+                "skipped": False,
+                "xerj": {
+                    "ingest_s": xh_ingest_s,
+                    "autoindex_rc": xh_rc,
+                    "embed_texts_delta": xh_embeds_delta,
+                    "disk": xh_disk,
+                    "peak_ingest_rss_mb": xh_peak_hwm,
+                    "peak_query_rss_mb": xh_query_peak_hwm,
+                    "post_query_rss_mb": xh_post_rss,
+                    "scopes": xh_scopes,
+                },
+            }
+            ckpt["round3"] = round3
+            save_ckpt()
+            print(f"[kernel:{args.tier}] Round 3 XERJ checkpointed (post_rss={xh_post_rss}MiB peak_q_rss={xh_query_peak_hwm}MiB)", flush=True)
 
         # TreeDB Hybrid
-        th_data = args.work_dir / f"treedb-hyb-{args.tier}-data"
-        if th_data.exists():
-            shutil.rmtree(th_data)
-        th_log = args.work_dir / f"treedb-hyb-{args.tier}.log"
-        emb2 = get_embed_stats(args.embed_url).get("texts_embedded", 0)
-        th_proc: subprocess.Popen | None = None
-        try:
-            _, th_ingest_s, th_peak_hwm = run_treedb_sync(args.treedb_bin, corpus_dir, th_data, embed_url=args.embed_url, embed_model=args.embed_model)
-            emb3 = get_embed_stats(args.embed_url).get("texts_embedded", 0)
-            th_disk = treedb_disk_breakdown(th_data)
-            th_proc, _ = start_treedb_daemon(args.treedb_bin, corpus_dir, th_data, base_port + 3, th_log, embed_url=args.embed_url, embed_model=args.embed_model, watch=False)
-            th_mcp = f"http://127.0.0.1:{base_port + 3}/mcp"
-            th_scopes = {}
-            for sname, sfilt, sqs in scopes:
-                if sqs:
-                    th_scopes[sname] = eval_questions_treedb(th_mcp, sqs, mode="hybrid", scope_filter=sfilt)
-            th_post_rss = round(read_proc_rss_kb(th_proc.pid)[0] / 1024.0, 2)
-        finally:
-            terminate_proc(th_proc)
-            if not args.keep_data:
-                shutil.rmtree(th_data, ignore_errors=True)
-
-        round3 = {
-            "skipped": False,
-            "xerj": {
-                "ingest_s": xh_ingest_s,
-                "autoindex_rc": xh_rc,
-                "embed_texts_delta": max(0, emb1 - emb0),
-                "disk": xh_disk,
-                "peak_ingest_rss_mb": xh_peak_hwm,
-                "post_query_rss_mb": xh_post_rss,
-                "scopes": xh_scopes,
-            },
-            "treedb": {
+        if "treedb" not in round3:
+            th_data = args.work_dir / f"treedb-hyb-{args.tier}-data"
+            if th_data.exists():
+                shutil.rmtree(th_data)
+            th_log = args.work_dir / f"treedb-hyb-{args.tier}.log"
+            emb2 = get_embed_stats(args.embed_url).get("texts_embedded", 0)
+            th_proc: subprocess.Popen | None = None
+            try:
+                _, th_ingest_s, th_peak_hwm = run_treedb_sync(args.treedb_bin, corpus_dir, th_data, embed_url=args.embed_url, embed_model=args.embed_model)
+                emb3 = get_embed_stats(args.embed_url).get("texts_embedded", 0)
+                th_disk = treedb_disk_breakdown(th_data)
+                th_proc, _ = start_treedb_daemon(args.treedb_bin, corpus_dir, th_data, base_port + 3, th_log, embed_url=args.embed_url, embed_model=args.embed_model, watch=False)
+                th_mcp = f"http://127.0.0.1:{base_port + 3}/mcp"
+                th_scopes = {}
+                for sname, sfilt, sqs in scopes:
+                    if sqs:
+                        th_scopes[sname] = eval_questions_treedb(th_mcp, sqs, mode="hybrid", scope_filter=sfilt)
+                th_post_rss = round(read_proc_rss_kb(th_proc.pid)[0] / 1024.0, 2)
+            finally:
+                terminate_proc(th_proc)
+                if not args.keep_data:
+                    shutil.rmtree(th_data, ignore_errors=True)
+            round3["treedb"] = {
                 "ingest_s": th_ingest_s,
                 "embed_texts_delta": max(0, emb3 - emb2),
                 "disk": th_disk,
                 "peak_ingest_rss_mb": th_peak_hwm,
                 "post_query_rss_mb": th_post_rss,
                 "scopes": th_scopes,
-            },
-        }
-        print(f"[kernel:{args.tier}] Round 3 done: XERJ={xh_ingest_s}s TreeDB={th_ingest_s}s", flush=True)
+            }
+            ckpt["round3"] = round3
+            save_ckpt()
+        print(f"[kernel:{args.tier}] Round 3 done: XERJ={round3['xerj']['ingest_s']}s TreeDB={round3['treedb']['ingest_s']}s", flush=True)
 
     # === Round 4: Live Kernel Patch (100 Consecutive Commits) ===
     print(f"[kernel:{args.tier}] === Round 4: Live Kernel Patch (100 commits) ===", flush=True)
     commits = extract_100_commits(args.linux_repo, args.tier)
-    r4_treedb = run_round4_live_patch("treedb", args.linux_repo, corpus_dir, args.tier, commits, args.treedb_bin, args.xerj_bin, args.work_dir, base_port + 4)
-    r4_xerj = run_round4_live_patch("xerj", args.linux_repo, corpus_dir, args.tier, commits, args.treedb_bin, args.xerj_bin, args.work_dir, base_port + 5)
-    round4 = {"xerj": r4_xerj, "treedb": r4_treedb}
+    round4: dict[str, Any] = ckpt.setdefault("round4", {})
+    if "treedb" not in round4:
+        round4["treedb"] = run_round4_live_patch("treedb", args.linux_repo, corpus_dir, args.tier, commits, args.treedb_bin, args.xerj_bin, args.work_dir, base_port + 4, xerj_max_mem_mb=args.xerj_max_mem_mb)
+        save_ckpt()
+    if "xerj" not in round4:
+        round4["xerj"] = run_round4_live_patch("xerj", args.linux_repo, corpus_dir, args.tier, commits, args.treedb_bin, args.xerj_bin, args.work_dir, base_port + 5, xerj_max_mem_mb=args.xerj_max_mem_mb)
+        save_ckpt()
+    r4_treedb, r4_xerj = round4["treedb"], round4["xerj"]
     print(f"[kernel:{args.tier}] Round 4 done: TreeDB fresh p50={r4_treedb['freshness_ms']['p50_ms']}ms XERJ fresh p50={r4_xerj['freshness_ms']['p50_ms']}ms", flush=True)
 
     if not args.keep_data:

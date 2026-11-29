@@ -1,0 +1,107 @@
+{
+  "benchmark": "home-turf-snissn-gomap-repo-plus-github",
+  "timestamp_utc": "2026-11-29T05:12:31Z",
+  "host": {
+    "hostname": "mikers-MS-7E71",
+    "machine": "x86_64",
+    "cpus": 16,
+    "fs_type": "ext4"
+  },
+  "target": {
+    "github_repo": "snissn/gomap",
+    "head_sha": "3faf77be04ac155e7c9428b06bd8c02a5e26596d",
+    "repo_mib": 1062.55,
+    "github_jsonl_mib": 9.42,
+    "github_window": {
+      "repo": "snissn/gomap",
+      "fetch_s": 30.241,
+      "issues": 250,
+      "prs": 250,
+      "total_items": 500,
+      "human_comments": 1148,
+      "bot_comments": 1126
+    },
+    "query_count": 15
+  },
+  "xerj": {
+    "ingest_s": 234.641,
+    "code_rc": 3,
+    "gh_rc": 0,
+    "dnf_reason": "",
+    "disk": {
+      "total_mib": 1668.38,
+      "wal_excl_mib": 871.4,
+      "state_mib": 9.47
+    },
+    "peak_ingest_rss_mb": 9972.84,
+    "post_query_rss_mb": 2800.41,
+    "code_latency": {
+      "count": 5,
+      "p50_ms": 120.26,
+      "p95_ms": 178.776,
+      "p99_ms": 178.776,
+      "mean_ms": 118.286,
+      "max_ms": 178.776
+    },
+    "github_latency": {
+      "count": 5,
+      "p50_ms": 6.779,
+      "p95_ms": 2786.349,
+      "p99_ms": 2786.349,
+      "mean_ms": 883.069,
+      "max_ms": 2786.349
+    },
+    "thread_latency": {
+      "count": 5,
+      "p50_ms": 0.757,
+      "p95_ms": 2.127,
+      "p99_ms": 2.127,
+      "mean_ms": 0.998,
+      "max_ms": 2.127
+    },
+    "code_recall5": "5/5",
+    "github_recall5": "5/5",
+    "thread_hits": "5/5",
+    "bot_leaks_in_results": "15/72",
+    "mean_context_bytes": 118040.7
+  },
+  "treedb": {
+    "ingest_s": 37.925,
+    "disk": {
+      "total_mib": 185.51,
+      "wal_excl_mib": 181.5,
+      "gh_cache_mib": 9.47
+    },
+    "peak_ingest_rss_mb": 1290.25,
+    "post_query_rss_mb": 152.66,
+    "code_latency": {
+      "count": 5,
+      "p50_ms": 6.584,
+      "p95_ms": 10.589,
+      "p99_ms": 10.589,
+      "mean_ms": 6.817,
+      "max_ms": 10.589
+    },
+    "github_latency": {
+      "count": 5,
+      "p50_ms": 11.068,
+      "p95_ms": 15.833,
+      "p99_ms": 15.833,
+      "mean_ms": 11.409,
+      "max_ms": 15.833
+    },
+    "thread_latency": {
+      "count": 5,
+      "p50_ms": 0.603,
+      "p95_ms": 0.964,
+      "p99_ms": 0.964,
+      "mean_ms": 0.696,
+      "max_ms": 0.964
+    },
+    "code_recall5": "4/5",
+    "github_recall5": "5/5",
+    "thread_hits": "5/5",
+    "bot_leaks_in_results": "0/62",
+    "mean_context_bytes": 10416.3
+  }
+}
