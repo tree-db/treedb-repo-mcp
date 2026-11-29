@@ -30,3 +30,22 @@ jobs:
           else
             echo "Bootstrap repo without go.mod yet"
           fi
+
+  pi-treedb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: packages/pi-treedb
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: packages/pi-treedb/package-lock.json
+      - name: Install, Typecheck, and Test
+        run: |
+          npm ci
+          npm run typecheck
+          npm test

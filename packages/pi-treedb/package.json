@@ -1,0 +1,70 @@
+{
+  "name": "@snissn/pi-treedb",
+  "version": "0.2.0",
+  "description": "Pi coding agent extension for TreeDB: commit-pinned code search, AST symbols, GitHub history, code-linked agent memory with git drift warnings, and OpenTelemetry spans.",
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    }
+  },
+  "files": [
+    "src",
+    "dist/src",
+    "README.md"
+  ],
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "treedb",
+    "mcp",
+    "code-search",
+    "ast-symbols",
+    "agent-memory",
+    "commit-pinned",
+    "opentelemetry"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/snissn/treedb-repo-mcp.git",
+    "directory": "packages/pi-treedb"
+  },
+  "homepage": "https://github.com/snissn/treedb-repo-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/snissn/treedb-repo-mcp/issues"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@opentelemetry/api": "^1.9.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.7.0",
+    "@types/node": "^22.15.0",
+    "typebox": "^1.3.27",
+    "typescript": "^5.8.3"
+  }
+}
