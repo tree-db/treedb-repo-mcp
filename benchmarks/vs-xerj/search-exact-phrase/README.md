@@ -44,3 +44,24 @@
 - **Per-file deduplication:** `treedb-repo-mcp` `search_code` passes `max_chunks_per_file: 1` (up to 10 distinct files), whereas `xerj search -k 10` returns top-10 chunk records deduplicated client-side (matching XERJ's own `benchmarks/search-exact-phrase/run.py`; does not affect Rank-1).
 - **Warm caching:** XERJ's warm pass reports `0.0 ms` server `took` via its exact-query HTTP request cache; TreeDB executes every warm query fresh with no query cache. `phrase_search` runs on the already-warm daemon after the `search_code` passes, so its timings are reported in the Warm column.
 
+## Post-Optimization Rerun (Rounds 1–3: `treedb-repo-mcp@3a9af51b`, `gomap@0d8e25581`)
+
+Full post-optimization rerun on the same `host111` NVMe (`results_post_opt.json`, TreeDB binary sha256 `776fd1275a65…`, WAL-on `command_wal_durable`) integrating Round 1 (`#45`/`#46`), Round 2 (`gomap#5948`: `TextAnalyzerCode` + Porter2 + `fuzzy: "auto"` + slab ingest), and Round 3 (`gomap#5950`: `K=32` `SpeedDefault`+entropy dict-packed outer leaves + `GroupedFrameCache`):
+
+| Metric | TreeDB Before (Baseline) | TreeDB After (R1–R3) | Delta | XERJ `v1.0.0-rc.105` (Rerun) |
+| --- | ---: | ---: | ---: | ---: |
+| Cold ingest (default 2 MiB) | 9.421 s (2.27 MiB/s) | **5.208 s (4.11 MiB/s)** | **-44.7%** | 5.432 s (3.94 MiB/s) |
+| Cold ingest (8 MiB, 0 skipped) | 10.862 s (1.97 MiB/s) | **6.037 s (3.54 MiB/s)** | **-44.4%** | 5.432 s (2 skipped) |
+| Durable disk WAL-excl (2 MiB) | 46.52 MiB (2.175×) | **30.51 MiB (1.427×)** | **-34.4%** | 27.62 MiB (1.292×) |
+| Durable disk WAL-excl (8 MiB) | 52.87 MiB (2.472×) | **35.28 MiB (1.650×)** | **-33.3%** | 27.62 MiB (1.292×) |
+| Cold restart time | 0.102 s | **0.102 s** | 0% | 0.164 s |
+| Post-query daemon RSS (2 MiB) | 217.19 MiB | **204.30 MiB** | -5.9% | 5,331.86 MiB |
+| `A_exact_string` `search_code` (8 MiB) MRR@10 | 0.8873 (82/96/100) | 0.8839 (83/96/98) | -0.0034 | 0.6023 (58/64/66) |
+| `A_exact_string` `phrase_search` (8 MiB) MRR@10 | 0.9825 (97/100/100) | **0.9808 (97/100/100)** | -0.0017 | 0.6023 |
+| `B_words_of_symbol` (8 MiB) MRR@10 | 0.7543 (67/84/94) | **0.9215 (88/98/99)** | **+22.2%** | 0.3990 (34/49/54) |
+| `C_identifier` (8 MiB) MRR@10 | 0.9733 (95/100/100) | 0.9282 (89/98/99) | -4.6% | 0.8200 (82/82/82) |
+| Cold p50 / p95 / p99 server latency (2 MiB) | 2.43 / 4.50 / 6.02 ms | **2.70 / 5.07 / 6.20 ms** | +0.27 ms | 167.0 / 279.0 / 323.0 ms |
+| Warm `phrase_search` p50 / p95 (8 MiB) | 0.56 / 1.36 ms | **0.73 / 3.99 ms** | +0.17 ms | 0.0 ms (req cache) |
+
+**Takeaway:** TreeDB WAL-on default ingest is now **faster than XERJ** (`5.21 s` vs `5.43 s`), durable disk dropped **`-34.4%`** (`2.175× → 1.427×`), and `B_words_of_symbol` MRR@10 surged **`+22.2%`** (`0.7543 → 0.9215`, `2.31×` XERJ) from `TextAnalyzerCode` camelCase/snake_case splitting, while retaining **`62×` lower cold query latency** and **`26×` lower post-query RSS** (`204 MiB` vs `5,332 MiB`). The honest trade-off is a `-0.045` dip on exact-joined `C_identifier` (`0.9733 → 0.9282`, still `+0.108` ahead of XERJ) because `TextAnalyzerCode` splits snake_case subtokens.
+

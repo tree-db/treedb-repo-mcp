@@ -846,12 +846,20 @@ def main() -> None:
     ap.add_argument("--work-dir", required=True, type=Path)
     ap.add_argument("--out-dir", required=True, type=Path)
     ap.add_argument("--keep-data", action="store_true")
+    ap.add_argument("--reuse-xerj-from", type=Path, default=None, help="Optional prior results.json from the same host/XERJ binary to reuse XERJ numbers for datasets in --reuse-xerj-datasets")
+    ap.add_argument("--reuse-xerj-datasets", default="", help="Comma-separated dataset names to reuse XERJ results for (requires --reuse-xerj-from)")
     args = ap.parse_args()
 
     fs_type = check_not_tmpfs(args.work_dir)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     emb_info = get_embed_health(args.embed_url)
     print(f"[node3] shared embedder healthy: {emb_info}", flush=True)
+
+    prior_xerj: dict[str, Any] = {}
+    reuse_set = {d.strip() for d in args.reuse_xerj_datasets.split(",") if d.strip()}
+    if args.reuse_xerj_from is not None and reuse_set:
+        prior_data = json.loads(args.reuse_xerj_from.read_text(encoding="utf-8"))
+        prior_xerj = prior_data.get("datasets", {})
 
     datasets_rep: dict[str, Any] = {}
     base_port = 19510
@@ -866,17 +874,25 @@ def main() -> None:
         print(f"[node3] {ds_name} standalone query embed latency: p50={emb_base['p50_ms']} ms p95={emb_base['p95_ms']} ms", flush=True)
 
         p = base_port + idx * 10
-        print(f"[node3] {ds_name} lexical XERJ...", flush=True)
-        lx = run_xerj_beir(args.xerj_bin, ds_name, "lexical", docs, queries, qrels, corpus_bytes, args.work_dir, p, args.embed_url, args.embed_model, emb_base["p50_ms"])
-        print(f"[node3] {ds_name} lexical XERJ done: nDCG@10={lx['modes']['bm25']['ndcg_at_10']} ingest={lx['ingest_s']}s", flush=True)
+        if ds_name in reuse_set and ds_name in prior_xerj:
+            print(f"[node3] {ds_name} lexical XERJ reused from {args.reuse_xerj_from} (unchanged xerj v1.0.0-rc.105 on same host)...", flush=True)
+            lx = prior_xerj[ds_name]["lexical"]["xerj"]
+        else:
+            print(f"[node3] {ds_name} lexical XERJ...", flush=True)
+            lx = run_xerj_beir(args.xerj_bin, ds_name, "lexical", docs, queries, qrels, corpus_bytes, args.work_dir, p, args.embed_url, args.embed_model, emb_base["p50_ms"])
+            print(f"[node3] {ds_name} lexical XERJ done: nDCG@10={lx['modes']['bm25']['ndcg_at_10']} ingest={lx['ingest_s']}s", flush=True)
 
         print(f"[node3] {ds_name} lexical TreeDB WAL-on...", flush=True)
         lt = run_treedb_beir(args.treedb_bin, ds_name, "lexical", md_dir, rel_to_doc_id, len(docs), empty_docs, queries, qrels, corpus_bytes, args.work_dir, p + 1, args.embed_url, args.embed_model, emb_base["p50_ms"])
         print(f"[node3] {ds_name} lexical TreeDB done: nDCG@10={lt['modes']['bm25f']['ndcg_at_10']} ingest={lt['ingest_s']}s", flush=True)
 
-        print(f"[node3] {ds_name} hybrid XERJ (shared bge-m3)...", flush=True)
-        hx = run_xerj_beir(args.xerj_bin, ds_name, "hybrid", docs, queries, qrels, corpus_bytes, args.work_dir, p + 2, args.embed_url, args.embed_model, emb_base["p50_ms"])
-        print(f"[node3] {ds_name} hybrid XERJ done: hybrid nDCG@10={hx['modes']['hybrid']['ndcg_at_10']} vec={hx['modes']['vector']['ndcg_at_10']} ingest={hx['ingest_s']}s", flush=True)
+        if ds_name in reuse_set and ds_name in prior_xerj:
+            print(f"[node3] {ds_name} hybrid XERJ reused from {args.reuse_xerj_from} (unchanged xerj v1.0.0-rc.105 on same host)...", flush=True)
+            hx = prior_xerj[ds_name]["hybrid"]["xerj"]
+        else:
+            print(f"[node3] {ds_name} hybrid XERJ (shared bge-m3)...", flush=True)
+            hx = run_xerj_beir(args.xerj_bin, ds_name, "hybrid", docs, queries, qrels, corpus_bytes, args.work_dir, p + 2, args.embed_url, args.embed_model, emb_base["p50_ms"])
+            print(f"[node3] {ds_name} hybrid XERJ done: hybrid nDCG@10={hx['modes']['hybrid']['ndcg_at_10']} vec={hx['modes']['vector']['ndcg_at_10']} ingest={hx['ingest_s']}s", flush=True)
 
         print(f"[node3] {ds_name} hybrid TreeDB WAL-on (shared bge-m3)...", flush=True)
         ht = run_treedb_beir(args.treedb_bin, ds_name, "hybrid", md_dir, rel_to_doc_id, len(docs), empty_docs, queries, qrels, corpus_bytes, args.work_dir, p + 3, args.embed_url, args.embed_model, emb_base["p50_ms"])

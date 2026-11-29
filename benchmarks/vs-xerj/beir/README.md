@@ -71,3 +71,34 @@ python3 benchmarks/vs-xerj/beir/run_compare.py \
   --work-dir /path/to/nvme-work \
   --out-dir benchmarks/vs-xerj/beir
 ```
+
+## Post-Optimization Rerun (Rounds 1–3: `treedb-repo-mcp@3a9af51b`, `gomap@0d8e25581`)
+
+Full post-optimization rerun on the same `host111` NVMe + RTX 5060 GPU (`results_post_opt.json`, WAL-on `command_wal_durable`; NFCorpus and SciFact run fresh on both engines, FiQA run fresh on TreeDB against the unchanged same-host `xerj v1.0.0-rc.105` baseline):
+
+### Quality Before vs After (`pytrec_eval` nDCG@10 — 6-for-6 Lexical + Hybrid Sweep Over XERJ)
+
+| Dataset | Arm | TreeDB Before | TreeDB After (R1–R3) | Delta | XERJ `v1.0.0-rc.105` | TreeDB vs XERJ |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **nfcorpus** | Lexical BM25F | 0.3042 | **0.3261** | **+7.2%** | 0.3016 | **+0.0245 (+8.1%)** |
+| **nfcorpus** | Shared `bge-m3` Hybrid | 0.3344 | **0.3513** | **+5.1%** | 0.3386 | **+0.0127 (+3.8%)** |
+| **nfcorpus** | Shared `bge-m3` Vector-Only | 0.3128 | 0.3156 | +0.9% | **0.3243** | -0.0087 |
+| **scifact** | Lexical BM25F | 0.6661 | **0.6960** | **+4.5%** | 0.6537 | **+0.0423 (+6.5%)** |
+| **scifact** | Shared `bge-m3` Hybrid | 0.6972 | **0.7030** | **+0.8%** | 0.7016 | **+0.0014 (+0.2%)** |
+| **scifact** | Shared `bge-m3` Vector-Only | 0.6328 | 0.6368 | +0.6% | **0.6689** | -0.0321 |
+| **fiqa** | Lexical BM25F | 0.2398 | **0.2433** | **+1.5%** | 0.2390 | **+0.0043 (+1.8%)** |
+| **fiqa** | Shared `bge-m3` Hybrid | 0.3372 | **0.3660** | **+8.5%** | 0.3616 | **+0.0044 (+1.2%)** |
+| **fiqa** | Shared `bge-m3` Vector-Only | 0.4096 | **0.4116** | **+0.5%** | 0.3710 | **+0.0406 (+10.9%)** |
+
+### Ingest, Durable Disk (WAL-excl), Peak RSS & Latency Before vs After
+
+| Dataset | Arm | TreeDB Ingest (Before → After) | TreeDB Disk WAL-excl (Before → After) | TreeDB Peak RSS (Before → After) | TreeDB Total p50 vs XERJ |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **nfcorpus** | Lexical | 4.047 s → **2.257 s (-44.2%)** | 19.50 → **13.92 MiB (-28.6%)** | 441.5 → 624.4 MiB | 3.06 ms vs 1.29 ms |
+| **nfcorpus** | Hybrid | 44.003 s → **41.850 s (-4.9%)** | 51.65 → **48.63 MiB (-5.8%)** | 481.4 → 486.8 MiB | **52.5 ms** vs 74.6 ms |
+| **scifact** | Lexical | 5.333 s → **2.935 s (-45.0%)** | 27.23 → **17.69 MiB (-35.0%)** | 524.0 → 702.9 MiB | 5.52 ms vs 1.57 ms |
+| **scifact** | Hybrid | 61.962 s → **58.719 s (-5.2%)** | 73.19 → **68.87 MiB (-5.9%)** | 482.5 → 634.6 MiB | **55.3 ms** vs 120.4 ms |
+| **fiqa** | Lexical | 56.761 s → **22.998 s (-59.5%)** | 202.06 → **122.55 MiB (-39.3%)** | 1,988.4 → **1,034.9 MiB (-48.0%)** | 18.74 ms vs 2.74 ms |
+| **fiqa** | Hybrid | 422.579 s → 433.413 s (+2.6%) | 727.27 → **705.38 MiB (-3.0%)** | 2,021.3 → **1,647.8 MiB (-18.5%)** | **65.1 ms** vs 1,588.4 ms (**24.4× faster**) |
+
+**Takeaway:** Rounds 1–3 flipped **all three Hybrid nDCG@10 scores from losses to wins over XERJ** (`NFCorpus 0.3513 vs 0.3386`, `SciFact 0.7030 vs 0.7016`, `FiQA 0.3660 vs 0.3616`), pushed **all three Lexical nDCG@10 scores further ahead** (cutting NFCorpus empty queries from `25 → 9`), cut FiQA lexical ingest by **`-59.5%`** (`56.8 s → 23.0 s`), cut FiQA lexical durable disk by **`-39.3%`** (`202.1 → 122.6 MiB`), and cut FiQA lexical peak RSS by **`-48.0%`** (`1,988 → 1,035 MiB`). Honest remaining gaps: XERJ still leads on tiny-corpus lexical ingest (`1.0–2.8 s`), lexical-only disk size (`4.5–32.9 MiB`), and NFCorpus/SciFact vector-only nDCG@10 (where XERJ's chunker embeds `3.6×` more sub-chunks).

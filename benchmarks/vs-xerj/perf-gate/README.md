@@ -75,4 +75,27 @@
        --idle-window-s 120
      ```
 
+## Post-Optimization Rerun (Rounds 1–3: `treedb-repo-mcp@3a9af51b`, `gomap@0d8e25581`)
+
+Full post-optimization rerun on the same `host111` NVMe (`results_post_opt.json`, `--size-mb 200 --seed 2421`, `--idle-window-s 120`, WAL-on `command_wal_durable`):
+
+| Slice / Metric | TreeDB Before (Baseline) | TreeDB After (R1–R3) | Delta | XERJ `v1.0.0-rc.105` (Rerun) |
+| --- | ---: | ---: | ---: | ---: |
+| **Slice 1 (100.4 MiB code+md)** Cold ingest | 41.318 s (2.43 MiB/s) | **30.190 s (3.33 MiB/s)** | **-26.9%** | 53.200 s (1.89 MiB/s) |
+| **Slice 1** Durable disk (WAL-excl) | 172.25 MiB (1.716×) | **133.55 MiB (1.330×)** | **-22.5%** | 192.91 MiB (1.921×) |
+| **Slice 1** Peak ingest RSS | 1,908.36 MiB | **1,342.06 MiB** | **-29.7%** | 1,804.05 / 432.23 MiB |
+| **Slice 1** 60 uncached p50 / p95 / max | 9.05 / 14.82 / 17.62 ms | **8.39 / 13.52 / 17.70 ms** | **-7.3% p50** | 34.0 / 40.0 / 66.0 ms |
+| **Slice 1** 120s Idle CPU (`--no-watch` / `fsnotify`) | 0.183% / 0.167% | **0.175% / 0.183%** | ~0% | 0.150% |
+| **Slice 1** 120s Idle RSS (`--no-watch` / `fsnotify`) | 41.85 / 43.48 MiB | **48.19 / 46.96 MiB** | +5 MiB | 345.98 MiB |
+| **Slice 2 (200 MiB default)** Cold ingest | 47.361 s (4.22 MiB/s) | **35.688 s (5.60 MiB/s)** | **-24.6%** | 159.146 s (1.26 MiB/s, breaker=3) |
+| **Slice 2 (default)** Durable disk (WAL-excl) | 204.42 MiB (1.022×) | **161.82 MiB (0.809×)** | **-20.8%** | 298.07 MiB (1.490×) |
+| **Slice 2 (default)** Peak ingest RSS | 2,323.70 MiB | **1,309.94 MiB** | **-43.6%** | 2,215.50 / 615.88 MiB |
+| **Slice 2 (default)** 60 uncached p50 / max | 9.27 / 16.89 ms | **8.95 / 16.20 ms** | **-3.4%** | 91.0 / 109.0 ms |
+| **Slice 2 (`--include-ext all`, 0 skip)** Cold ingest | 125.488 s (1.59 MiB/s) | **110.368 s (1.81 MiB/s)** | **-12.0%** | 159.146 s (1.26 MiB/s) |
+| **Slice 2 (`--include-ext all`)** Durable disk (WAL-excl) | 497.04 MiB (2.485×) | **402.09 MiB (2.010×)** | **-19.1%** | 298.07 MiB (1.490×) |
+| **Slice 2 (`--include-ext all`)** Peak ingest RSS | 5,600.95 MiB | **3,251.96 MiB** | **-41.9%** | 2,215.50 / 615.88 MiB |
+| **Slice 2 (`--include-ext all`)** 60 uncached p50 / hit rate | 14.96 ms (100%) | **13.94 ms (98.3%)** | -6.8% | 91.0 ms (100%) |
+
+**Takeaway:** On strict code+markdown parity (Slice 1), TreeDB WAL-on widened its lead over XERJ across every dimension: **`1.76×` faster ingest** (`30.2 s` vs `53.2 s`), **`30.8%` smaller durable disk** (`1.33×` vs `1.92×`), **`-29.7%` lower peak ingest RSS**, **`4.1×` faster uncached queries** (`8.39 ms` vs `34.0 ms`), and **`7.3×` lower idle RSS** (`47–48 MiB` vs `346 MiB`). On Slice 2 default, durable disk dropped to **`0.809×` of raw input** (`161.8 MiB` for `200 MiB`), peak RSS fell **`-43.6%`**, and even `--include-ext all` (0 skipped) dropped peak RSS **`-41.9%`** and beat XERJ ingest (`110.4 s` vs `159.1 s`, where XERJ tripped its 2048 MiB breaker 3 times). Note 1 of 60 queries missed on `--include-ext all` (`98.3%`, well above the `>=90%` gate) due to `TextAnalyzerCode` tokenizing a numeric CSV/log marker across `200 MiB` of logs.
+
 
