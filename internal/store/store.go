@@ -92,6 +92,7 @@ type SyncStateRecord struct {
 	GitHubRepo             string    `json:"github_repo,omitempty"`
 	RepoDir                string    `json:"repo_dir,omitempty"`
 	HeadSHA                string    `json:"head_sha,omitempty"`
+	WorkingTreeClean       *bool     `json:"working_tree_clean,omitempty"`
 	FilesIndexed           int       `json:"files_indexed,omitempty"`
 	ChunksIndexed          int       `json:"chunks_indexed,omitempty"`
 	SymbolsIndexed         int       `json:"symbols_indexed,omitempty"`

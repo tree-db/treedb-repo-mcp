@@ -1,0 +1,1709 @@
+package search
+
+import (
+	"bufio"
+	"bytes"
+	"container/list"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/collections/chunking"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest/symbols"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+const (
+	defaultMaxOverlayFiles      = 500
+	defaultMaxOverlayTotalBytes = 32 << 20 // 32 MiB aggregate eligible delta budget
+	defaultOverlayCacheCap      = 16
+)
+
+type overlayKey struct {
+	repoDir     string
+	baseSHA     string
+	targetSHA   string
+	chunkConfig string
+}
+
+type overlayChunk struct {
+	ID           string
+	Path         string
+	Title        string
+	Heading      string
+	Ext          string
+	Lang         string
+	TopDir       string
+	SubDir       string
+	StartLine    int
+	EndLine      int
+	ChunkOrdinal int
+	ChunkCount   int
+	Body         string
+	BodyTerms    map[string]int
+	PathTerms    map[string]int
+	TotalTerms   int
+}
+
+type overlayFile struct {
+	Path       string
+	Status     string // "indexed", "excluded", "deleted"
+	SkipReason string
+	Detail     string
+	Ext        string
+	Lang       string
+	TopDir     string
+	SubDir     string
+	Chunks     []overlayChunk
+	Symbols    []storedSymbolDoc
+}
+
+type commitOverlay struct {
+	BaseSHA      string
+	BaseSyncedAt time.Time
+	TargetSHA    string
+	MaskedPaths  map[string]struct{}
+	Files        map[string]*overlayFile // keyed by slash-normalized repo-relative path
+}
+
+func (o *commitOverlay) isFastPath() bool {
+	return o == nil || len(o.MaskedPaths) == 0
+}
+
+func (o *commitOverlay) stampSnapshot(snap *SnapshotInfo) *SnapshotInfo {
+	if snap == nil {
+		snap = &SnapshotInfo{}
+	}
+	if o == nil {
+		return snap
+	}
+	drift := false
+	snap.VerifiedCommit = o.TargetSHA
+	snap.BaseCommit = o.BaseSHA
+	snap.OverlayFiles = len(o.MaskedPaths)
+	snap.Drift = &drift
+	return snap
+}
+
+func (o *commitOverlay) enclosingSpan(path string, line int) (int, int, string, bool) {
+	if o == nil || line <= 0 {
+		return 0, 0, "", false
+	}
+	f, ok := o.Files[path]
+	if !ok || f == nil || len(f.Symbols) == 0 {
+		return 0, 0, "", false
+	}
+	bestIdx := -1
+	bestSpan := int(1<<31 - 1)
+	for i, s := range f.Symbols {
+		if !s.IsDef || s.StartLine <= 0 || s.EndLine < s.StartLine {
+			continue
+		}
+		if line < s.StartLine || line > s.EndLine {
+			continue
+		}
+		span := s.EndLine - s.StartLine
+		if bestIdx < 0 || span < bestSpan {
+			bestIdx = i
+			bestSpan = span
+		}
+	}
+	if bestIdx < 0 {
+		return 0, 0, "", false
+	}
+	s := f.Symbols[bestIdx]
+	return s.StartLine, s.EndLine, s.Name, true
+}
+
+// commitOverlayCache is a bounded thread-safe LRU cache of immutable git-diff overlays.
+type commitOverlayCache struct {
+	mu      sync.Mutex
+	maxCap  int
+	ll      *list.List
+	entries map[overlayKey]*list.Element
+}
+
+type overlayCacheItem struct {
+	key overlayKey
+	val *commitOverlay
+}
+
+func newCommitOverlayCache(maxCap int) *commitOverlayCache {
+	if maxCap <= 0 {
+		maxCap = defaultOverlayCacheCap
+	}
+	return &commitOverlayCache{
+		maxCap:  maxCap,
+		ll:      list.New(),
+		entries: make(map[overlayKey]*list.Element, maxCap),
+	}
+}
+
+func (c *commitOverlayCache) get(k overlayKey) (*commitOverlay, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.entries[k]; ok {
+		c.ll.MoveToFront(el)
+		return el.Value.(*overlayCacheItem).val, true
+	}
+	return nil, false
+}
+
+func (c *commitOverlayCache) put(k overlayKey, val *commitOverlay) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.entries[k]; ok {
+		el.Value.(*overlayCacheItem).val = val
+		c.ll.MoveToFront(el)
+		return
+	}
+	el := c.ll.PushFront(&overlayCacheItem{key: k, val: val})
+	c.entries[k] = el
+	for c.ll.Len() > c.maxCap {
+		tail := c.ll.Back()
+		if tail == nil {
+			break
+		}
+		c.ll.Remove(tail)
+		delete(c.entries, tail.Value.(*overlayCacheItem).key)
+	}
+}
+
+func validateCommitRefArg(ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(ref, "-") {
+		return "", fmt.Errorf("invalid git ref %q: must not start with '-'", ref)
+	}
+	for _, r := range ref {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return "", fmt.Errorf("invalid git ref %q: must not contain whitespace or control characters", ref)
+		}
+	}
+	return ref, nil
+}
+
+func gitRunStdout(ctx context.Context, repoDir string, stdin io.Reader, args ...string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "git", append([]string{"-C", repoDir}, args...)...)
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return nil, fmt.Errorf("%w: %s", err, msg)
+		}
+		return nil, err
+	}
+	return stdout.Bytes(), nil
+}
+
+func gitResolveCommitSHA(ctx context.Context, repoDir, ref string) (string, error) {
+	out, err := gitRunStdout(ctx, repoDir, nil, "rev-parse", "--verify", ref+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("resolve git ref %q: %w", ref, err)
+	}
+	sha := strings.TrimSpace(string(out))
+	if sha == "" {
+		return "", fmt.Errorf("resolve git ref %q: empty commit SHA", ref)
+	}
+	return sha, nil
+}
+
+// verifyOverlayBaseStable confirms the base index sync_state has not shifted
+// concurrently during a commit-pinned query.
+func (e *Engine) verifyOverlayBaseStable(ov *commitOverlay) bool {
+	if ov == nil || e == nil || e.store == nil {
+		return true
+	}
+	rec, ok, err := e.store.GetSyncState("repo")
+	if err != nil || !ok {
+		return false
+	}
+	if strings.TrimSpace(rec.HeadSHA) != ov.BaseSHA {
+		return false
+	}
+	if !rec.SyncedAt.Equal(ov.BaseSyncedAt) {
+		return false
+	}
+	return rec.WorkingTreeClean != nil && *rec.WorkingTreeClean
+}
+
+// resolveCommitOverlay verifies ref against the repository and returns either
+// nil (when ref is empty), a fast-path overlay (targetSHA == indexedHeadSHA),
+// or a cached git-diff delta overlay between indexedHeadSHA and targetSHA.
+// Fails closed on dirty/unverified base index, missing base SHA, invalid ref,
+// non-git repo, oversized file count, or oversized byte delta.
+func (e *Engine) resolveCommitOverlay(ctx context.Context, ref string) (*commitOverlay, error) {
+	ref, err := validateCommitRefArg(ref)
+	if err != nil {
+		return nil, err
+	}
+	if ref == "" {
+		return nil, nil
+	}
+	if e == nil || e.store == nil {
+		return nil, errors.New("commit-pinned search requires an open store")
+	}
+	cfg := e.store.Config()
+	repoDir := strings.TrimSpace(cfg.RepoDir)
+	if repoDir == "" {
+		return nil, errors.New("commit-pinned ref requires a configured repository directory")
+	}
+	rec, ok, err := e.store.GetSyncState("repo")
+	if err != nil {
+		return nil, fmt.Errorf("read repo sync state: %w", err)
+	}
+	baseSHA := strings.TrimSpace(rec.HeadSHA)
+	if !ok || baseSHA == "" {
+		return nil, errors.New("commit-pinned ref failed closed: repository has no indexed git head_sha (run sync first)")
+	}
+	if rec.WorkingTreeClean == nil || !*rec.WorkingTreeClean {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: base index at %s was not synced from a clean git working tree (commit or stash changes and run sync first)", baseSHA[:min(12, len(baseSHA))])
+	}
+	targetSHA, err := gitResolveCommitSHA(ctx, repoDir, ref)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: %w", err)
+	}
+	if targetSHA == baseSHA {
+		return &commitOverlay{
+			BaseSHA:      baseSHA,
+			BaseSyncedAt: rec.SyncedAt,
+			TargetSHA:    targetSHA,
+		}, nil
+	}
+	if _, err := gitResolveCommitSHA(ctx, repoDir, baseSHA); err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: indexed base commit %s is unavailable in git (%w); run sync first", baseSHA, err)
+	}
+
+	key := overlayKey{
+		repoDir:     repoDir,
+		baseSHA:     baseSHA,
+		targetSHA:   targetSHA,
+		chunkConfig: cfg.ChunkConfigFingerprint(),
+	}
+	if e.overlays != nil {
+		if cached, found := e.overlays.get(key); found {
+			// Copy struct with current BaseSyncedAt for stability check without mutating cached pointer.
+			cp := *cached
+			cp.BaseSyncedAt = rec.SyncedAt
+			return &cp, nil
+		}
+	}
+
+	ov, err := e.buildCommitOverlay(ctx, cfg, repoDir, baseSHA, targetSHA, rec.SyncedAt)
+	if err != nil {
+		return nil, err
+	}
+	if e.overlays != nil {
+		e.overlays.put(key, ov)
+	}
+	return ov, nil
+}
+
+type rawDiffEntry struct {
+	srcMode string
+	dstMode string
+	dstOID  string
+	status  byte
+	oldPath string
+	newPath string
+}
+
+func gitRepoSubdirPrefix(ctx context.Context, repoDir string) (string, error) {
+	out, err := gitRunStdout(ctx, repoDir, nil, "rev-parse", "--show-prefix")
+	if err != nil {
+		return "", err
+	}
+	p := filepath.ToSlash(strings.TrimSpace(string(out)))
+	if p == "." || p == "./" {
+		return "", nil
+	}
+	if p != "" && !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	return p, nil
+}
+
+func (e *Engine) buildCommitOverlay(ctx context.Context, cfg config.Config, repoDir, baseSHA, targetSHA string, baseSyncedAt time.Time) (*commitOverlay, error) {
+	subdirPrefix, err := gitRepoSubdirPrefix(ctx, repoDir)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: git rev-parse --show-prefix: %w", err)
+	}
+	// Plumbing diff-tree avoids porcelain diff.* config (e.g. diff.relative) and
+	// exposes exact git file modes and destination blob OIDs.
+	diffArgs := []string{"diff-tree", "-r", "--no-commit-id", "--raw", "-z", "-M", baseSHA, targetSHA}
+	if subdirPrefix != "" {
+		diffArgs = append(diffArgs, "--", ".")
+	}
+	diffOut, err := gitRunStdout(ctx, repoDir, nil, diffArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: git diff-tree %s..%s: %w", baseSHA, targetSHA, err)
+	}
+	entries, err := parseGitDiffTreeRawZ(diffOut)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: parse git diff-tree: %w", err)
+	}
+	if subdirPrefix != "" {
+		scoped := make([]rawDiffEntry, 0, len(entries))
+		for _, ent := range entries {
+			inOld := ent.oldPath != "" && strings.HasPrefix(ent.oldPath, subdirPrefix)
+			inNew := ent.newPath != "" && strings.HasPrefix(ent.newPath, subdirPrefix)
+			switch ent.status {
+			case 'R':
+				switch {
+				case inOld && inNew:
+					ent.oldPath = strings.TrimPrefix(ent.oldPath, subdirPrefix)
+					ent.newPath = strings.TrimPrefix(ent.newPath, subdirPrefix)
+					scoped = append(scoped, ent)
+				case inOld && !inNew:
+					ent.status = 'D'
+					ent.oldPath = strings.TrimPrefix(ent.oldPath, subdirPrefix)
+					ent.newPath = ""
+					scoped = append(scoped, ent)
+				case !inOld && inNew:
+					ent.status = 'A'
+					ent.newPath = strings.TrimPrefix(ent.newPath, subdirPrefix)
+					ent.oldPath = ent.newPath
+					scoped = append(scoped, ent)
+				}
+			case 'D':
+				if inOld {
+					ent.oldPath = strings.TrimPrefix(ent.oldPath, subdirPrefix)
+					scoped = append(scoped, ent)
+				}
+			default:
+				if inNew {
+					ent.newPath = strings.TrimPrefix(ent.newPath, subdirPrefix)
+					ent.oldPath = ent.newPath
+					scoped = append(scoped, ent)
+				}
+			}
+		}
+		entries = scoped
+	}
+
+	masked := make(map[string]struct{}, len(entries)*2)
+	type candidateBlob struct {
+		path string
+		oid  string
+		ext  string
+		lang string
+	}
+	var candidates []candidateBlob
+
+	ov := &commitOverlay{
+		BaseSHA:      baseSHA,
+		BaseSyncedAt: baseSyncedAt,
+		TargetSHA:    targetSHA,
+		MaskedPaths:  masked,
+		Files:        make(map[string]*overlayFile, len(entries)*2),
+	}
+
+	for _, ent := range entries {
+		switch ent.status {
+		case 'D':
+			masked[ent.oldPath] = struct{}{}
+			ov.Files[ent.oldPath] = &overlayFile{
+				Path:       ent.oldPath,
+				Status:     "deleted",
+				SkipReason: "not_found",
+				Detail:     fmt.Sprintf("file does not exist at commit %s", targetSHA[:min(12, len(targetSHA))]),
+			}
+		case 'R':
+			masked[ent.oldPath] = struct{}{}
+			ov.Files[ent.oldPath] = &overlayFile{
+				Path:       ent.oldPath,
+				Status:     "deleted",
+				SkipReason: "not_found",
+				Detail:     fmt.Sprintf("file was renamed to %s at commit %s", ent.newPath, targetSHA[:min(12, len(targetSHA))]),
+			}
+			masked[ent.newPath] = struct{}{}
+		default: // A, M, T, C, U
+			masked[ent.newPath] = struct{}{}
+		}
+		if ent.status == 'D' {
+			continue
+		}
+		// Only index regular files (100644, 100755); exclude symlinks (120000) and submodules (160000).
+		if !isRegularGitMode(ent.dstMode) {
+			topDir, subDir := overlayTopAndSubDir(ent.newPath)
+			ov.Files[ent.newPath] = &overlayFile{
+				Path:       ent.newPath,
+				Status:     "excluded",
+				SkipReason: "non_regular_file",
+				Detail:     fmt.Sprintf("git mode %s is not a regular file", ent.dstMode),
+				TopDir:     topDir,
+				SubDir:     subDir,
+			}
+			continue
+		}
+		// Pre-filter extensions BEFORE asking git for object sizes or blob payloads.
+		ext, lang, include, reason := cfg.ClassifyRepoFile(ent.newPath)
+		if !include {
+			topDir, subDir := overlayTopAndSubDir(ent.newPath)
+			ov.Files[ent.newPath] = &overlayFile{
+				Path:       ent.newPath,
+				Status:     "excluded",
+				SkipReason: "excluded_extension",
+				Detail:     reason,
+				Ext:        ext,
+				Lang:       lang,
+				TopDir:     topDir,
+				SubDir:     subDir,
+			}
+			continue
+		}
+		candidates = append(candidates, candidateBlob{
+			path: ent.newPath,
+			oid:  ent.dstOID,
+			ext:  ext,
+			lang: lang,
+		})
+	}
+
+	if len(masked) > defaultMaxOverlayFiles {
+		return nil, fmt.Errorf("commit-pinned ref %q differs from indexed base %s by %d files (exceeds overlay limit %d); run sync first",
+			targetSHA, baseSHA[:min(10, len(baseSHA))], len(masked), defaultMaxOverlayFiles)
+	}
+	if len(candidates) == 0 {
+		return ov, nil
+	}
+
+	// Inspect sizes by blob OID before reading any payload (immune to newlines in paths and prevents OOM).
+	oids := make([]string, len(candidates))
+	for i, c := range candidates {
+		oids[i] = c.oid
+	}
+	sizes, err := gitBatchCheckBlobSizes(ctx, repoDir, oids)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: check blob sizes at %s: %w", targetSHA, err)
+	}
+
+	var toRead []candidateBlob
+	var totalBytes int64
+	for _, c := range candidates {
+		sz, ok := sizes[c.oid]
+		if !ok {
+			return nil, fmt.Errorf("commit-pinned ref failed closed: expected blob %s for %q is missing at %s", c.oid, c.path, targetSHA)
+		}
+		topDir, subDir := overlayTopAndSubDir(c.path)
+		if sz == 0 {
+			ov.Files[c.path] = &overlayFile{
+				Path:       c.path,
+				Status:     "excluded",
+				SkipReason: "empty_or_binary",
+				Detail:     "file is empty",
+				Ext:        c.ext,
+				Lang:       c.lang,
+				TopDir:     topDir,
+				SubDir:     subDir,
+			}
+			continue
+		}
+		if cfg.MaxFileBytes > 0 && sz > cfg.MaxFileBytes {
+			ov.Files[c.path] = &overlayFile{
+				Path:       c.path,
+				Status:     "excluded",
+				SkipReason: "too_large",
+				Detail:     fmt.Sprintf("file size %d exceeds max_file_bytes %d", sz, cfg.MaxFileBytes),
+				Ext:        c.ext,
+				Lang:       c.lang,
+				TopDir:     topDir,
+				SubDir:     subDir,
+			}
+			continue
+		}
+		totalBytes += sz
+		if totalBytes > defaultMaxOverlayTotalBytes {
+			return nil, fmt.Errorf("commit-pinned ref %q eligible overlay delta exceeds %d MiB budget; run sync first",
+				targetSHA[:min(12, len(targetSHA))], defaultMaxOverlayTotalBytes>>20)
+		}
+		toRead = append(toRead, c)
+	}
+	if len(toRead) == 0 {
+		return ov, nil
+	}
+
+	readOIDs := make([]string, len(toRead))
+	for i, c := range toRead {
+		readOIDs[i] = c.oid
+	}
+	blobsByOID, err := gitBatchReadBlobsByOID(ctx, repoDir, readOIDs)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: read blobs at %s: %w", targetSHA, err)
+	}
+
+	spec := e.store.TextAnalyzerFor(e.store.RepoChunks)
+	for _, c := range toRead {
+		blob, exists := blobsByOID[c.oid]
+		if !exists {
+			return nil, fmt.Errorf("commit-pinned ref failed closed: expected blob %s for %q could not be read at %s", c.oid, c.path, targetSHA)
+		}
+		ov.Files[c.path] = buildOverlayFile(cfg, spec, c.path, blob)
+	}
+	return ov, nil
+}
+
+func isRegularGitMode(mode string) bool {
+	return mode == "100644" || mode == "100755"
+}
+
+// parseGitDiffTreeRawZ parses `git diff-tree -r --no-commit-id --raw -z -M` output.
+// Each record has: ":<srcMode> <dstMode> <srcOID> <dstOID> <status>\0<path>\0"
+// (or two NUL-terminated paths for R/C).
+func parseGitDiffTreeRawZ(raw []byte) ([]rawDiffEntry, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	tokens := bytes.Split(raw, []byte{0})
+	if len(tokens) > 0 && len(tokens[len(tokens)-1]) == 0 {
+		tokens = tokens[:len(tokens)-1]
+	}
+	var out []rawDiffEntry
+	for i := 0; i < len(tokens); {
+		meta := string(tokens[i])
+		i++
+		if meta == "" {
+			continue
+		}
+		if !strings.HasPrefix(meta, ":") {
+			return nil, fmt.Errorf("unexpected diff-tree meta token %q", meta)
+		}
+		fields := strings.Fields(meta[1:])
+		if len(fields) < 5 {
+			return nil, fmt.Errorf("malformed diff-tree meta %q", meta)
+		}
+		status := fields[4][0]
+		ent := rawDiffEntry{
+			srcMode: fields[0],
+			dstMode: fields[1],
+			dstOID:  fields[3],
+			status:  status,
+		}
+		switch status {
+		case 'R', 'C':
+			if i+1 >= len(tokens) {
+				return nil, fmt.Errorf("truncated rename/copy entry for %q", meta)
+			}
+			ent.oldPath = filepath.ToSlash(string(tokens[i]))
+			ent.newPath = filepath.ToSlash(string(tokens[i+1]))
+			i += 2
+		case 'D':
+			if i >= len(tokens) {
+				return nil, fmt.Errorf("truncated delete entry for %q", meta)
+			}
+			ent.oldPath = filepath.ToSlash(string(tokens[i]))
+			i++
+		default:
+			if i >= len(tokens) {
+				return nil, fmt.Errorf("truncated entry for %q", meta)
+			}
+			p := filepath.ToSlash(string(tokens[i]))
+			ent.oldPath = p
+			ent.newPath = p
+			i++
+		}
+		out = append(out, ent)
+	}
+	return out, nil
+}
+
+func gitBatchCheckBlobSizes(ctx context.Context, repoDir string, oids []string) (map[string]int64, error) {
+	seen := make(map[string]struct{}, len(oids))
+	unique := make([]string, 0, len(oids))
+	var in bytes.Buffer
+	for _, oid := range oids {
+		if _, dup := seen[oid]; dup {
+			continue
+		}
+		seen[oid] = struct{}{}
+		unique = append(unique, oid)
+		in.WriteString(oid)
+		in.WriteByte('\n')
+	}
+	rawOut, err := gitRunStdout(ctx, repoDir, &in, "cat-file", "--batch-check")
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(strings.TrimSuffix(string(rawOut), "\n"), "\n")
+	if len(lines) != len(unique) {
+		return nil, fmt.Errorf("cat-file --batch-check returned %d lines for %d OIDs", len(lines), len(unique))
+	}
+	out := make(map[string]int64, len(unique))
+	for i, line := range lines {
+		if strings.HasSuffix(line, " missing") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			return nil, fmt.Errorf("unexpected cat-file --batch-check line %q", line)
+		}
+		if fields[1] != "blob" {
+			continue
+		}
+		sz, err := strconv.ParseInt(fields[2], 10, 64)
+		if err != nil || sz < 0 {
+			return nil, fmt.Errorf("invalid blob size in %q", line)
+		}
+		out[unique[i]] = sz
+	}
+	return out, nil
+}
+
+func gitBatchReadBlobsByOID(ctx context.Context, repoDir string, oids []string) (map[string][]byte, error) {
+	seen := make(map[string]struct{}, len(oids))
+	unique := make([]string, 0, len(oids))
+	var in bytes.Buffer
+	for _, oid := range oids {
+		if _, dup := seen[oid]; dup {
+			continue
+		}
+		seen[oid] = struct{}{}
+		unique = append(unique, oid)
+		in.WriteString(oid)
+		in.WriteByte('\n')
+	}
+	rawOut, err := gitRunStdout(ctx, repoDir, &in, "cat-file", "--batch")
+	if err != nil {
+		return nil, err
+	}
+	reader := bufio.NewReader(bytes.NewReader(rawOut))
+	out := make(map[string][]byte, len(unique))
+	for _, oid := range unique {
+		hdr, err := reader.ReadString('\n')
+		if err != nil {
+			return nil, fmt.Errorf("cat-file header for %q: %w", oid, err)
+		}
+		hdr = strings.TrimSuffix(hdr, "\n")
+		if strings.HasSuffix(hdr, " missing") {
+			continue
+		}
+		fields := strings.Fields(hdr)
+		if len(fields) < 3 {
+			return nil, fmt.Errorf("unexpected cat-file header %q for %q", hdr, oid)
+		}
+		objType := fields[1]
+		size, err := strconv.ParseInt(fields[2], 10, 64)
+		if err != nil || size < 0 {
+			return nil, fmt.Errorf("invalid cat-file size in %q for %q", hdr, oid)
+		}
+		buf := make([]byte, size)
+		if _, err := io.ReadFull(reader, buf); err != nil {
+			return nil, fmt.Errorf("cat-file read body for %q: %w", oid, err)
+		}
+		if b, err := reader.ReadByte(); err != nil || b != '\n' {
+			if err != nil {
+				return nil, fmt.Errorf("cat-file read trailing newline for %q: %w", oid, err)
+			}
+			return nil, fmt.Errorf("cat-file expected LF after %q, got %q", oid, b)
+		}
+		if objType == "blob" {
+			out[oid] = buf
+		}
+	}
+	return out, nil
+}
+
+// classifyCommitPath inspects path strictly inside git commit targetSHA (never
+// touching the live working tree) for GetFileContextAtRef when no base chunks exist.
+func classifyCommitPath(ctx context.Context, cfg config.Config, repoDir, targetSHA, lookupPath string) (status, skipReason, detail string) {
+	if strings.TrimSpace(lookupPath) == "" {
+		return "not_found", "not_found", "empty path"
+	}
+	treePath := lookupPath
+	if prefix, err := gitRepoSubdirPrefix(ctx, repoDir); err == nil && prefix != "" {
+		treePath = prefix + lookupPath
+	}
+	out, err := gitRunStdout(ctx, repoDir, nil, "ls-tree", "--full-tree", "-z", targetSHA, "--", treePath)
+	if err != nil || len(out) == 0 {
+		return "not_found", "not_found", fmt.Sprintf("file does not exist at commit %s", targetSHA[:min(12, len(targetSHA))])
+	}
+	// Format: "<mode> <type> <oid>\t<path>\0"
+	entry := strings.TrimSuffix(string(bytes.Split(out, []byte{0})[0]), "\n")
+	tabIdx := strings.IndexByte(entry, '\t')
+	if tabIdx < 0 {
+		return "not_found", "not_found", fmt.Sprintf("file does not exist at commit %s", targetSHA[:min(12, len(targetSHA))])
+	}
+	fields := strings.Fields(entry[:tabIdx])
+	if len(fields) < 3 {
+		return "not_found", "not_found", fmt.Sprintf("file does not exist at commit %s", targetSHA[:min(12, len(targetSHA))])
+	}
+	mode, objType, oid := fields[0], fields[1], fields[2]
+	if objType != "blob" || !isRegularGitMode(mode) {
+		return "excluded", "non_regular_file", fmt.Sprintf("git entry at commit %s has mode %s (%s)", targetSHA[:min(12, len(targetSHA))], mode, objType)
+	}
+	_, _, include, reason := cfg.ClassifyRepoFile(lookupPath)
+	if !include {
+		return "excluded", "excluded_extension", reason
+	}
+	sizes, err := gitBatchCheckBlobSizes(ctx, repoDir, []string{oid})
+	if err == nil {
+		if sz, ok := sizes[oid]; ok {
+			if sz == 0 {
+				return "excluded", "empty_or_binary", "file is empty at commit"
+			}
+			if cfg.MaxFileBytes > 0 && sz > cfg.MaxFileBytes {
+				return "excluded", "too_large", fmt.Sprintf("file size %d exceeds max_file_bytes %d", sz, cfg.MaxFileBytes)
+			}
+		}
+	}
+	return "excluded", "empty_or_binary", "file has no indexed text chunks at commit"
+}
+
+func buildOverlayFile(cfg config.Config, spec store.TextAnalyzerSpec, normPath string, raw []byte) *overlayFile {
+	ext, lang, include, reason := cfg.ClassifyRepoFile(normPath)
+	topDir, subDir := overlayTopAndSubDir(normPath)
+	f := &overlayFile{
+		Path:   normPath,
+		Ext:    ext,
+		Lang:   lang,
+		TopDir: topDir,
+		SubDir: subDir,
+	}
+	if !include {
+		f.Status = "excluded"
+		f.SkipReason = "excluded_extension"
+		f.Detail = reason
+		return f
+	}
+	if cfg.MaxFileBytes > 0 && int64(len(raw)) > cfg.MaxFileBytes {
+		f.Status = "excluded"
+		f.SkipReason = "too_large"
+		f.Detail = fmt.Sprintf("file size %d exceeds max_file_bytes %d", len(raw), cfg.MaxFileBytes)
+		return f
+	}
+	if len(raw) == 0 || bytes.IndexByte(raw[:min(len(raw), 8192)], 0) >= 0 {
+		f.Status = "excluded"
+		f.SkipReason = "empty_or_binary"
+		f.Detail = "file is empty or contains NUL bytes"
+		return f
+	}
+
+	text := sanitizeOverlayUTF8(string(raw))
+	chunks := chunkOverlayText(cfg, lang, text)
+	if len(chunks) == 0 {
+		f.Status = "excluded"
+		f.SkipReason = "empty_or_binary"
+		return f
+	}
+
+	pathTerms := analyzeTermFreqs(spec, normPath)
+	parentID := store.EncodeParentID(normPath)
+	f.Status = "indexed"
+	f.Chunks = make([]overlayChunk, 0, len(chunks))
+	for i, ch := range chunks {
+		bodyTerms := analyzeTermFreqs(spec, ch.text)
+		total := 0
+		for _, n := range bodyTerms {
+			total += n
+		}
+		f.Chunks = append(f.Chunks, overlayChunk{
+			ID:           chunking.ChildDocumentID(parentID, i),
+			Path:         normPath,
+			Title:        filepath.Base(normPath),
+			Heading:      ch.heading,
+			Ext:          ext,
+			Lang:         lang,
+			TopDir:       topDir,
+			SubDir:       subDir,
+			StartLine:    ch.startLine,
+			EndLine:      ch.endLine,
+			ChunkOrdinal: i,
+			ChunkCount:   len(chunks),
+			Body:         ch.text,
+			BodyTerms:    bodyTerms,
+			PathTerms:    pathTerms,
+			TotalTerms:   total,
+		})
+	}
+
+	extracted, _ := symbols.Extract(lang, normPath, raw)
+	if len(extracted) > 0 {
+		f.Symbols = make([]storedSymbolDoc, 0, len(extracted))
+		for i, sym := range extracted {
+			f.Symbols = append(f.Symbols, storedSymbolDoc{
+				ID:            chunking.ChildDocumentID(parentID, i),
+				Name:          sanitizeOverlayUTF8(sym.Name),
+				NameLower:     strings.ToLower(sanitizeOverlayUTF8(sym.Name)),
+				QualifiedName: sanitizeOverlayUTF8(sym.QualifiedName),
+				Kind:          sym.Kind,
+				Lang:          sym.Lang,
+				Path:          normPath,
+				TopDir:        topDir,
+				StartLine:     sym.StartLine,
+				EndLine:       sym.EndLine,
+				Sig:           sanitizeOverlayUTF8(sym.Sig),
+				IsDef:         sym.IsDef,
+				IsExported:    sym.IsExported,
+			})
+		}
+	}
+	return f
+}
+
+type simpleOverlayChunk struct {
+	text      string
+	heading   string
+	startLine int
+	endLine   int
+}
+
+func chunkOverlayText(cfg config.Config, lang, text string) []simpleOverlayChunk {
+	size := cfg.ChunkSizeRunes
+	if size <= 0 {
+		size = 3000
+	}
+	overlap := cfg.ChunkOverlapRunes
+	if overlap < 0 || overlap >= size {
+		overlap = size / 10
+	}
+	seps := chunking.MarkdownSeparators()
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "go", "python", "lean", "coq", "rust", "typescript", "ts", "javascript", "js",
+		"c", "cpp", "java", "kotlin", "ruby", "php", "shell", "sql":
+		seps = chunking.CodeSeparators()
+	case "tex", "latex":
+		seps = chunking.LaTeXSeparators()
+	}
+	rawChunks, err := chunking.SplitChunks("overlay", text, chunking.Config{
+		Strategy:              chunking.StrategyRecursive,
+		SizeUnit:              chunking.SizeUnitRunes,
+		Size:                  size,
+		Overlap:               overlap,
+		Separators:            seps,
+		SeparatorPlacement:    chunking.SeparatorPlacementStart,
+		SnapOverlapToBoundary: true,
+	})
+	if err != nil || len(rawChunks) == 0 {
+		lines := strings.Count(text, "\n") + 1
+		return []simpleOverlayChunk{{text: text, startLine: 1, endLine: lines}}
+	}
+
+	runes := []rune(text)
+	lineAtRune := make([]int, len(runes)+1)
+	line := 1
+	for i, r := range runes {
+		lineAtRune[i] = line
+		if r == '\n' {
+			line++
+		}
+	}
+	lineAtRune[len(runes)] = line
+
+	out := make([]simpleOverlayChunk, 0, len(rawChunks))
+	for _, rc := range rawChunks {
+		sIdx := rc.StartOffset
+		if sIdx < 0 {
+			sIdx = 0
+		}
+		if sIdx > len(runes) {
+			sIdx = len(runes)
+		}
+		eIdx := rc.EndOffset
+		if eIdx < sIdx {
+			eIdx = sIdx
+		}
+		if eIdx > len(runes) {
+			eIdx = len(runes)
+		}
+		startLine := lineAtRune[sIdx]
+		endIdx := eIdx
+		if endIdx > sIdx && endIdx > 0 && runes[endIdx-1] == '\n' {
+			endIdx--
+		}
+		endLine := lineAtRune[endIdx]
+		if endLine < startLine {
+			endLine = startLine
+		}
+		out = append(out, simpleOverlayChunk{
+			text:      rc.Text,
+			startLine: startLine,
+			endLine:   endLine,
+		})
+	}
+	return out
+}
+
+func overlayTopAndSubDir(normPath string) (string, string) {
+	parts := strings.Split(normPath, "/")
+	if len(parts) <= 1 {
+		return "(root)", "(root)"
+	}
+	if len(parts) == 2 {
+		return parts[0], parts[0]
+	}
+	return parts[0], parts[0] + "/" + parts[1]
+}
+
+func sanitizeOverlayUTF8(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return strings.ToValidUTF8(s, "?")
+}
+
+func analyzeTermFreqs(spec store.TextAnalyzerSpec, text string) map[string]int {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	toks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, text)
+	if err != nil || len(toks) == 0 {
+		return nil
+	}
+	m := make(map[string]int, len(toks))
+	for _, tok := range toks {
+		if tok.Term != "" {
+			m[tok.Term]++
+		}
+	}
+	return m
+}
+
+type overlayPhraseClause struct {
+	tokens []collections.TextToken
+}
+
+func (e *Engine) searchOverlayCode(
+	ov *commitOverlay,
+	opts CodeOptions,
+	df decodeFormat,
+	spec store.TextAnalyzerSpec,
+	maxPerFile int,
+) []Hit {
+	if ov == nil || len(ov.Files) == 0 {
+		return nil
+	}
+	qMode := normalizeQueryMode(opts.QueryMode)
+	var mustTerms, shouldTerms, notTerms []string
+	var mustPhrases, shouldPhrases, notPhrases []overlayPhraseClause
+	if qMode == collections.TextSearchQueryModeBoolean {
+		mustTerms, shouldTerms, notTerms, mustPhrases, shouldPhrases, notPhrases = parseOverlayBooleanQuery(opts.Query, spec)
+	}
+	if len(mustTerms) == 0 && len(shouldTerms) == 0 && len(mustPhrases) == 0 && len(shouldPhrases) == 0 {
+		qToks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, opts.Query)
+		if err != nil || len(qToks) == 0 {
+			return nil
+		}
+		seen := make(map[string]struct{}, len(qToks))
+		for _, t := range qToks {
+			if t.Term == "" {
+				continue
+			}
+			if _, dup := seen[t.Term]; dup {
+				continue
+			}
+			seen[t.Term] = struct{}{}
+			shouldTerms = append(shouldTerms, t.Term)
+		}
+	}
+	uniqueTerms := make([]string, 0, len(mustTerms)+len(shouldTerms)+len(mustPhrases)*2)
+	seenAll := make(map[string]struct{})
+	addUnique := func(t string) {
+		if t == "" {
+			return
+		}
+		if _, dup := seenAll[t]; dup {
+			return
+		}
+		seenAll[t] = struct{}{}
+		uniqueTerms = append(uniqueTerms, t)
+	}
+	for _, t := range mustTerms {
+		addUnique(t)
+	}
+	for _, t := range shouldTerms {
+		addUnique(t)
+	}
+	for _, p := range mustPhrases {
+		for _, tok := range p.tokens {
+			addUnique(tok.Term)
+		}
+	}
+	for _, p := range shouldPhrases {
+		for _, tok := range p.tokens {
+			addUnique(tok.Term)
+		}
+	}
+	if len(uniqueTerms) == 0 {
+		return nil
+	}
+	requireAll := effectiveOperator(opts.Operator, opts.Query, qMode, spec) == collections.TextSearchOperatorAND
+	fuzzyMode := strings.ToLower(strings.TrimSpace(opts.Fuzzy))
+	if fuzzyMode == "" {
+		fuzzyMode = "auto"
+	}
+
+	topDirFilter := normalizeTopDirFilter(opts.TopDir)
+	subDirFilter := normalizeTopDirFilter(opts.SubDir)
+	extFilter := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opts.Ext), "."))
+	langFilter := strings.ToLower(strings.TrimSpace(opts.Lang))
+	exactPath := strings.TrimSpace(opts.Path)
+	pathPrefix := strings.TrimSpace(opts.PathPrefix)
+	if norm, ok := normalizeSafeRelPath(exactPath); ok && exactPath != "" {
+		exactPath = norm
+	}
+
+	ovDF := df
+	ovDF.enclosing = ov.enclosingSpan
+
+	phraseMatchesChunk := func(ch overlayChunk, pc overlayPhraseClause) bool {
+		if _, _, ok := findTokenizedPhraseSpan(ch.Body, pc.tokens, 0, spec.Analyzer, spec.Options); ok {
+			return true
+		}
+		if _, _, ok := findTokenizedPhraseSpan(ch.Path, pc.tokens, 0, spec.Analyzer, spec.Options); ok {
+			return true
+		}
+		return false
+	}
+
+	var rawHits []Hit
+	for _, f := range ov.Files {
+		if f == nil || f.Status != "indexed" || len(f.Chunks) == 0 {
+			continue
+		}
+		if topDirFilter != "" && f.TopDir != topDirFilter {
+			continue
+		}
+		if subDirFilter != "" && f.SubDir != subDirFilter {
+			continue
+		}
+		if extFilter != "" && strings.ToLower(f.Ext) != extFilter {
+			continue
+		}
+		if langFilter != "" && strings.ToLower(f.Lang) != langFilter {
+			continue
+		}
+		if exactPath != "" && f.Path != exactPath {
+			continue
+		}
+		if pathPrefix != "" && !strings.HasPrefix(f.Path, pathPrefix) {
+			continue
+		}
+
+		var fileHits []Hit
+		for _, ch := range f.Chunks {
+			excluded := false
+			for _, nt := range notTerms {
+				if ch.BodyTerms[nt] > 0 || ch.PathTerms[nt] > 0 {
+					excluded = true
+					break
+				}
+			}
+			if !excluded {
+				for _, np := range notPhrases {
+					if phraseMatchesChunk(ch, np) {
+						excluded = true
+						break
+					}
+				}
+			}
+			if excluded {
+				continue
+			}
+
+			missingMust := false
+			for _, mt := range mustTerms {
+				if ch.BodyTerms[mt] == 0 && ch.PathTerms[mt] == 0 {
+					missingMust = true
+					break
+				}
+			}
+			if !missingMust {
+				for _, mp := range mustPhrases {
+					if !phraseMatchesChunk(ch, mp) {
+						missingMust = true
+						break
+					}
+				}
+			}
+			if missingMust {
+				continue
+			}
+
+			// When boolean query has shouldPhrases alongside or without shouldTerms,
+			// ensure chunks without any must-clauses match at least one shouldPhrase or shouldTerm.
+			if len(shouldPhrases) > 0 && len(mustTerms) == 0 && len(mustPhrases) == 0 {
+				anyClause := false
+				for _, sp := range shouldPhrases {
+					if phraseMatchesChunk(ch, sp) {
+						anyClause = true
+						break
+					}
+				}
+				if !anyClause {
+					for _, stTerm := range shouldTerms {
+						if ch.BodyTerms[stTerm] > 0 || ch.PathTerms[stTerm] > 0 {
+							anyClause = true
+							break
+						}
+					}
+				}
+				if !anyClause {
+					continue
+				}
+			}
+
+			matched := make([]string, 0, len(uniqueTerms))
+			score := 0.0
+			dl := float64(max(ch.TotalTerms, 1))
+			const avgDL = 250.0
+			const k1 = 1.2
+			const b = 0.75
+			for _, term := range uniqueTerms {
+				tfBody := ch.BodyTerms[term]
+				tfPath := ch.PathTerms[term]
+				fuzzyHit := false
+				if tfBody == 0 && tfPath == 0 && fuzzyMode != "off" && len(term) >= 5 {
+					tfBody, tfPath = fuzzyOverlayTermFreq(ch.BodyTerms, ch.PathTerms, term)
+					fuzzyHit = tfBody > 0 || tfPath > 0
+				}
+				if tfBody == 0 && tfPath == 0 {
+					continue
+				}
+				matched = append(matched, term)
+				weight := 1.0
+				if fuzzyHit {
+					weight = 0.75
+				}
+				if tfBody > 0 {
+					tf := float64(tfBody)
+					score += weight * 4.0 * (tf * (k1 + 1.0)) / (tf + k1*(1.0-b+b*(dl/avgDL)))
+				}
+				if tfPath > 0 {
+					score += weight * 3.0 * (1.0 + math.Log(float64(tfPath)))
+				}
+			}
+			if len(matched) == 0 {
+				continue
+			}
+			if requireAll && len(matched) < len(uniqueTerms) {
+				continue
+			}
+			if len(uniqueTerms) > 1 && len(matched) == len(uniqueTerms) {
+				score *= 1.35
+			}
+			if len(uniqueTerms) == 1 {
+				qTrim := strings.TrimSpace(opts.Query)
+				for _, sym := range f.Symbols {
+					if sym.IsDef && sym.StartLine >= ch.StartLine && sym.StartLine <= ch.EndLine &&
+						(sym.Name == qTrim || strings.EqualFold(sym.Name, qTrim)) {
+						score += 12.0
+						break
+					}
+				}
+			}
+
+			ord := ch.ChunkOrdinal
+			h := Hit{
+				ID:           ch.ID,
+				Source:       "repo",
+				Score:        score,
+				ScoreKind:    "overlay_bm25",
+				Title:        ch.Title,
+				Path:         ch.Path,
+				Ext:          ch.Ext,
+				Lang:         ch.Lang,
+				Heading:      ch.Heading,
+				StartLine:    ch.StartLine,
+				EndLine:      ch.EndLine,
+				ChunkOrdinal: &ord,
+				ChunkCount:   ch.ChunkCount,
+				MatchedTerms: matched,
+			}
+			applyHitBodyFormat(&h, ch.Body, ch.StartLine, ch.Path, opts.Query, spec, ovDF)
+			fileHits = append(fileHits, h)
+		}
+		sort.SliceStable(fileHits, func(i, j int) bool {
+			if fileHits[i].Score != fileHits[j].Score {
+				return fileHits[i].Score > fileHits[j].Score
+			}
+			return fileHits[i].StartLine < fileHits[j].StartLine
+		})
+		if maxPerFile > 0 && len(fileHits) > maxPerFile {
+			fileHits = fileHits[:maxPerFile]
+		}
+		rawHits = append(rawHits, fileHits...)
+	}
+	return rawHits
+}
+
+func (e *Engine) searchOverlayPhrase(
+	ov *commitOverlay,
+	opts PhraseOptions,
+	spec store.TextAnalyzerSpec,
+	maxPerParent int,
+) []Hit {
+	if ov == nil || len(ov.Files) == 0 {
+		return nil
+	}
+	phrase := strings.TrimSpace(opts.Phrase)
+	qToks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, phrase)
+	if err != nil || len(qToks) == 0 {
+		return nil
+	}
+	topDirFilter := normalizeTopDirFilter(opts.TopDir)
+	extFilter := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opts.Ext), "."))
+
+	var out []Hit
+	for _, f := range ov.Files {
+		if f == nil || f.Status != "indexed" || len(f.Chunks) == 0 {
+			continue
+		}
+		if topDirFilter != "" && f.TopDir != topDirFilter {
+			continue
+		}
+		if extFilter != "" && strings.ToLower(f.Ext) != extFilter {
+			continue
+		}
+		var fileHits []Hit
+		for _, ch := range f.Chunks {
+			var startB, endB int
+			var matched bool
+			matchField := "body"
+			if opts.ExactLiteral {
+				startB, endB, matched = findExactSingleLineLiteral(ch.Body, phrase)
+				if !matched && !opts.BodyOnly {
+					if sb, eb, ok := findExactSingleLineLiteral(ch.Path, phrase); ok {
+						startB, endB, matched = sb, eb, true
+						matchField = "path"
+					}
+				}
+			} else {
+				startB, endB, matched = findTokenizedPhraseSpan(ch.Body, qToks, opts.Slop, spec.Analyzer, spec.Options)
+				if !matched && !opts.BodyOnly {
+					if sb, eb, ok := findTokenizedPhraseSpan(ch.Path, qToks, opts.Slop, spec.Analyzer, spec.Options); ok {
+						startB, endB, matched = sb, eb, true
+						matchField = "path"
+					}
+				}
+			}
+			if !matched {
+				continue
+			}
+			snip, matchedTerms := extractSnippet(ch.Body, phrase, spec.Analyzer, spec.Options)
+			ord := ch.ChunkOrdinal
+			h := Hit{
+				ID:           ch.ID,
+				Source:       "repo",
+				Score:        10.0 + float64(len(qToks)),
+				ScoreKind:    "overlay_phrase",
+				Title:        ch.Title,
+				Path:         ch.Path,
+				Ext:          ch.Ext,
+				Lang:         ch.Lang,
+				Heading:      ch.Heading,
+				StartLine:    ch.StartLine,
+				EndLine:      ch.EndLine,
+				ChunkOrdinal: &ord,
+				ChunkCount:   ch.ChunkCount,
+				MatchFields:  []string{matchField},
+				MatchedTerms: matchedTerms,
+				Snippet:      snip,
+				contentHash:  contentBodyHash(ch.Body),
+			}
+			if matchField == "body" {
+				ml, me, ex := lineSpanAndExcerpt(ch.Body, ch.StartLine, startB, endB)
+				h.MatchLine = ml
+				h.MatchEndLine = me
+				h.MatchExcerpt = ex
+			}
+			fileHits = append(fileHits, h)
+		}
+		if maxPerParent > 0 && len(fileHits) > maxPerParent {
+			fileHits = fileHits[:maxPerParent]
+		}
+		out = append(out, fileHits...)
+	}
+	return out
+}
+
+func truncateUTF8Runes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for idx := range s {
+		if count == maxRunes {
+			return s[:idx]
+		}
+		count++
+	}
+	return s
+}
+
+func lineSpanAndExcerpt(body string, chunkStartLine, startByte, endByte int) (int, int, string) {
+	if startByte < 0 || startByte > len(body) {
+		return chunkStartLine, chunkStartLine, ""
+	}
+	if endByte < startByte || endByte > len(body) {
+		endByte = startByte
+	}
+	baseLine := chunkStartLine
+	if baseLine <= 0 {
+		baseLine = 1
+	}
+	startLine := baseLine + strings.Count(body[:startByte], "\n")
+	endLine := baseLine + strings.Count(body[:endByte], "\n")
+	lineStart := strings.LastIndexByte(body[:startByte], '\n') + 1
+	lineEndRel := strings.IndexByte(body[endByte:], '\n')
+	lineEnd := len(body)
+	if lineEndRel >= 0 {
+		lineEnd = endByte + lineEndRel
+	}
+	excerpt := truncateUTF8Runes(strings.TrimSpace(body[lineStart:lineEnd]), 240)
+	return startLine, endLine, excerpt
+}
+
+// searchOverlaySymbols matches overlay AST symbols using the same 3-tier strategy
+// as base SearchSymbols (exact/qualified -> exact_ci -> substring lexical).
+func (e *Engine) searchOverlaySymbols(ov *commitOverlay, opts SymbolOptions) []SymbolHit {
+	if ov == nil || len(ov.Files) == 0 {
+		return nil
+	}
+	query := strings.TrimSpace(opts.Name)
+	lowerQ := strings.ToLower(query)
+	kindFilter := strings.ToLower(strings.TrimSpace(opts.Kind))
+	langFilter := strings.ToLower(strings.TrimSpace(opts.Lang))
+	topDirFilter := normalizeTopDirFilter(opts.TopDir)
+
+	var symSpec store.TextAnalyzerSpec
+	if e != nil && e.store != nil {
+		symSpec = e.store.TextAnalyzerFor(e.store.RepoSymbols)
+	}
+	var qAnalyzedTerms []string
+	if symSpec.Analyzer != "" {
+		if qToks, err := collections.AnalyzeTextWithOptions(symSpec.Analyzer, symSpec.Options, query); err == nil {
+			seen := make(map[string]struct{}, len(qToks))
+			for _, tok := range qToks {
+				if tok.Term == "" {
+					continue
+				}
+				if _, dup := seen[tok.Term]; dup {
+					continue
+				}
+				seen[tok.Term] = struct{}{}
+				qAnalyzedTerms = append(qAnalyzedTerms, tok.Term)
+			}
+		}
+	}
+
+	analyzedSymbolMatch := func(doc storedSymbolDoc) bool {
+		if len(qAnalyzedTerms) == 0 || symSpec.Analyzer == "" {
+			return false
+		}
+		docTerms := analyzeTermFreqs(symSpec, doc.Name+" "+doc.QualifiedName)
+		if len(docTerms) == 0 {
+			return false
+		}
+		for _, qt := range qAnalyzedTerms {
+			if docTerms[qt] == 0 {
+				return false
+			}
+		}
+		return true
+	}
+
+	var tier1, tier2, tier3 []SymbolHit
+	for _, f := range ov.Files {
+		if f == nil || f.Status != "indexed" || len(f.Symbols) == 0 {
+			continue
+		}
+		for _, doc := range f.Symbols {
+			if kindFilter != "" && strings.ToLower(doc.Kind) != kindFilter {
+				continue
+			}
+			if langFilter != "" && strings.ToLower(doc.Lang) != langFilter {
+				continue
+			}
+			if topDirFilter != "" && doc.TopDir != topDirFilter {
+				continue
+			}
+			if opts.DefsOnly && !doc.IsDef {
+				continue
+			}
+			mkHit := func(matchKind string, baseScore float64) SymbolHit {
+				return SymbolHit{
+					Score:         scoreSymbolCandidate(doc, baseScore),
+					MatchKind:     matchKind,
+					Name:          doc.Name,
+					QualifiedName: doc.QualifiedName,
+					Kind:          doc.Kind,
+					Lang:          doc.Lang,
+					Path:          doc.Path,
+					TopDir:        doc.TopDir,
+					StartLine:     doc.StartLine,
+					EndLine:       doc.EndLine,
+					Sig:           doc.Sig,
+					IsDef:         doc.IsDef,
+					IsExported:    doc.IsExported,
+				}
+			}
+			switch {
+			case doc.QualifiedName == query && (strings.Contains(query, ".") || strings.Contains(query, "::")):
+				tier1 = append(tier1, mkHit("qualified", 105.0))
+			case doc.Name == query:
+				tier1 = append(tier1, mkHit("exact", 100.0))
+			case strings.EqualFold(doc.Name, query) || strings.EqualFold(doc.QualifiedName, query):
+				tier2 = append(tier2, mkHit("exact_ci", 80.0))
+			case strings.Contains(strings.ToLower(doc.Name), lowerQ) || strings.Contains(strings.ToLower(doc.QualifiedName), lowerQ) || analyzedSymbolMatch(doc):
+				tier3 = append(tier3, mkHit("lexical", 40.0))
+			}
+		}
+	}
+	if len(tier1) > 0 {
+		return tier1
+	}
+	if len(tier2) > 0 {
+		return tier2
+	}
+	return tier3
+}
+
+type boolOperand struct {
+	text     string
+	isPhrase bool
+	negated  bool
+}
+
+func fuzzyOverlayTermFreq(bodyTerms, pathTerms map[string]int, queryTerm string) (int, int) {
+	bestBody, bestPath := 0, 0
+	for tok, tf := range bodyTerms {
+		if withinEditDistance1(tok, queryTerm) && tf > bestBody {
+			bestBody = tf
+		}
+	}
+	for tok, tf := range pathTerms {
+		if withinEditDistance1(tok, queryTerm) && tf > bestPath {
+			bestPath = tf
+		}
+	}
+	return bestBody, bestPath
+}
+
+func withinEditDistance1(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ra := []rune(a)
+	rb := []rune(b)
+	la, lb := len(ra), len(rb)
+	diff := la - lb
+	if diff < -1 || diff > 1 {
+		return false
+	}
+	if la == 0 || lb == 0 {
+		return true
+	}
+	// Require same first rune for bounded prefix-style fuzzy match matching TreeDB lexicon behavior.
+	if ra[0] != rb[0] {
+		return false
+	}
+	i, j, edits := 0, 0, 0
+	for i < la && j < lb {
+		if ra[i] == rb[j] {
+			i++
+			j++
+			continue
+		}
+		edits++
+		if edits > 1 {
+			return false
+		}
+		if la > lb {
+			i++
+		} else if lb > la {
+			j++
+		} else {
+			i++
+			j++
+		}
+	}
+	if i < la || j < lb {
+		edits++
+	}
+	return edits <= 1
+}
+
+func tokenizeBooleanOperands(raw string) []boolOperand {
+	var out []boolOperand
+	i := 0
+	n := len(raw)
+	for i < n {
+		for i < n {
+			r, sz := utf8.DecodeRuneInString(raw[i:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			i += sz
+		}
+		if i >= n {
+			break
+		}
+		neg := false
+		if raw[i] == '-' && i+1 < n {
+			nextR, _ := utf8.DecodeRuneInString(raw[i+1:])
+			if !unicode.IsSpace(nextR) {
+				neg = true
+				i++
+			}
+		}
+		if raw[i] == '"' {
+			i++
+			start := i
+			for i < n && raw[i] != '"' {
+				i++
+			}
+			phrase := strings.TrimSpace(raw[start:i])
+			if i < n && raw[i] == '"' {
+				i++
+			}
+			if phrase != "" {
+				out = append(out, boolOperand{text: phrase, isPhrase: true, negated: neg})
+			}
+			continue
+		}
+		start := i
+		for i < n {
+			r, sz := utf8.DecodeRuneInString(raw[i:])
+			if unicode.IsSpace(r) {
+				break
+			}
+			i += sz
+		}
+		tok := raw[start:i]
+		if tok != "" {
+			out = append(out, boolOperand{text: tok, negated: neg})
+		}
+	}
+	return out
+}
+
+func parseOverlayBooleanQuery(raw string, spec store.TextAnalyzerSpec) (
+	mustTerms, shouldTerms, notTerms []string,
+	mustPhrases, shouldPhrases, notPhrases []overlayPhraseClause,
+) {
+	ops := tokenizeBooleanOperands(raw)
+	nextNot := false
+	nextAnd := false
+	prevShouldTermsStart := -1
+	prevShouldPhraseIdx := -1
+
+	analyzeTerms := func(tok string) []string {
+		ts, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, tok)
+		if err != nil {
+			return nil
+		}
+		res := make([]string, 0, len(ts))
+		for _, t := range ts {
+			if t.Term != "" {
+				res = append(res, t.Term)
+			}
+		}
+		return res
+	}
+	analyzePhrase := func(tok string) (overlayPhraseClause, bool) {
+		ts, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, tok)
+		if err != nil || len(ts) == 0 {
+			return overlayPhraseClause{}, false
+		}
+		return overlayPhraseClause{tokens: ts}, true
+	}
+
+	for _, op := range ops {
+		if !op.isPhrase && !op.negated {
+			switch strings.ToUpper(op.text) {
+			case "AND":
+				if prevShouldPhraseIdx >= 0 && prevShouldPhraseIdx < len(shouldPhrases) {
+					mustPhrases = append(mustPhrases, shouldPhrases[prevShouldPhraseIdx])
+					shouldPhrases = append(shouldPhrases[:prevShouldPhraseIdx], shouldPhrases[prevShouldPhraseIdx+1:]...)
+					prevShouldPhraseIdx = -1
+				} else if prevShouldTermsStart >= 0 && prevShouldTermsStart < len(shouldTerms) {
+					mustTerms = append(mustTerms, shouldTerms[prevShouldTermsStart:]...)
+					shouldTerms = shouldTerms[:prevShouldTermsStart]
+					prevShouldTermsStart = -1
+				}
+				nextAnd = true
+				continue
+			case "OR":
+				nextAnd = false
+				prevShouldTermsStart = -1
+				prevShouldPhraseIdx = -1
+				continue
+			case "NOT":
+				nextNot = true
+				continue
+			}
+		}
+		isNeg := op.negated || nextNot
+		nextNot = false
+		if op.isPhrase {
+			pc, ok := analyzePhrase(op.text)
+			if !ok {
+				nextAnd = false
+				continue
+			}
+			switch {
+			case isNeg:
+				notPhrases = append(notPhrases, pc)
+				prevShouldTermsStart = -1
+				prevShouldPhraseIdx = -1
+			case nextAnd:
+				mustPhrases = append(mustPhrases, pc)
+				nextAnd = false
+				prevShouldTermsStart = -1
+				prevShouldPhraseIdx = -1
+			default:
+				prevShouldPhraseIdx = len(shouldPhrases)
+				prevShouldTermsStart = -1
+				shouldPhrases = append(shouldPhrases, pc)
+			}
+			continue
+		}
+		terms := analyzeTerms(op.text)
+		if len(terms) == 0 {
+			nextAnd = false
+			continue
+		}
+		switch {
+		case isNeg:
+			notTerms = append(notTerms, terms...)
+			prevShouldTermsStart = -1
+			prevShouldPhraseIdx = -1
+		case nextAnd:
+			mustTerms = append(mustTerms, terms...)
+			nextAnd = false
+			prevShouldTermsStart = -1
+			prevShouldPhraseIdx = -1
+		default:
+			prevShouldTermsStart = len(shouldTerms)
+			prevShouldPhraseIdx = -1
+			shouldTerms = append(shouldTerms, terms...)
+		}
+	}
+	return
+}

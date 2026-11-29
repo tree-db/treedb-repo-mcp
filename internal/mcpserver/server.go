@@ -213,7 +213,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 		if err != nil {
 			return errToolResult(err.Error())
 		}
-		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, func(c context.Context, t RepoTarget) (search.Response, error) {
+		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, strings.TrimSpace(opts.Ref) != "", func(c context.Context, t RepoTarget) (search.Response, error) {
 			return t.Engine.SearchUnified(c, opts)
 		})
 		if err != nil {
@@ -234,7 +234,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 		if err != nil {
 			return errToolResult(err.Error())
 		}
-		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, func(c context.Context, t RepoTarget) (search.Response, error) {
+		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, strings.TrimSpace(opts.Ref) != "", func(c context.Context, t RepoTarget) (search.Response, error) {
 			return t.Engine.SearchCode(c, opts)
 		})
 		if err != nil {
@@ -255,7 +255,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 		if err != nil {
 			return errToolResult(err.Error())
 		}
-		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, func(c context.Context, t RepoTarget) (search.Response, error) {
+		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, false, func(c context.Context, t RepoTarget) (search.Response, error) {
 			return t.Engine.SearchGitHub(c, opts)
 		})
 		if err != nil {
@@ -276,7 +276,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 		if err != nil {
 			return errToolResult(err.Error())
 		}
-		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, func(c context.Context, t RepoTarget) (search.Response, error) {
+		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, strings.TrimSpace(opts.Ref) != "", func(c context.Context, t RepoTarget) (search.Response, error) {
 			return t.Engine.PhraseSearch(c, opts)
 		})
 		if err != nil {
@@ -306,6 +306,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 	case "get_file_context":
 		var params struct {
 			Repo         string `json:"repo,omitempty"`
+			Ref          string `json:"ref,omitempty"`
 			Path         string `json:"path"`
 			ChunkOrdinal *int   `json:"chunk_ordinal,omitempty"`
 			StartLine    int    `json:"start_line,omitempty"`
@@ -325,7 +326,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 		if params.ChunkOrdinal != nil {
 			ordinal = *params.ChunkOrdinal
 		}
-		ctxResp, err := target.Engine.GetFileContextDetailed(params.Path, ordinal, params.StartLine, params.EndLine)
+		ctxResp, err := target.Engine.GetFileContextAtRef(ctx, params.Path, params.Ref, ordinal, params.StartLine, params.EndLine)
 		if err != nil {
 			return errToolResult(err.Error())
 		}
@@ -656,6 +657,7 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 				"properties": map[string]any{
 					"repo":              map[string]any{"type": "string", "description": "Optional repository name when running in multi-repo mode (e.g. \"snissn/gomap\"). Omit to search all mounted repos."},
 					"repos":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo fan-out search."},
+					"ref":               map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed overlay search (pins the repo source only; GitHub issues/PRs/comments are unversioned)."},
 					"query":             map[string]any{"type": "string", "description": "Search query text."},
 					"sources":           map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"repo", "issues", "prs", "comments"}}, "description": "Subset of sources to search (default: all four)."},
 					"mode":              map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
@@ -681,6 +683,7 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 				"properties": map[string]any{
 					"repo":                map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode (e.g. \"snissn/gomap\")."},
 					"repos":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo search."},
+					"ref":                 map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed overlay search."},
 					"query":               map[string]any{"type": "string", "description": "Search query text."},
 					"mode":                map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
 					"vector_mode":         map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}, "description": "Vector search candidate mode (default: quantized_rerank; exact uses full FP32 graph traversal)."},
@@ -743,6 +746,7 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 				"properties": map[string]any{
 					"repo":           map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode."},
 					"repos":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo phrase search."},
+					"ref":            map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed phrase search (collection=repo)."},
 					"phrase":         map[string]any{"type": "string", "description": "Phrase terms to match in order within slop."},
 					"slop":           map[string]any{"type": "integer", "description": "Maximum intervening tokens allowed (0 = exact phrase)."},
 					"collection":     map[string]any{"type": "string", "enum": []string{"repo", "gh_items", "gh_comments"}, "description": "Target collection (default: repo)."},
@@ -768,6 +772,7 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 				"properties": map[string]any{
 					"repo":      map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode."},
 					"repos":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo symbol lookup."},
+					"ref":       map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed symbol lookup."},
 					"name":      map[string]any{"type": "string", "description": "Symbol name or qualified name (e.g. shrink_folio_list, Store.FlushAll, Engine::flush)."},
 					"kind":      map[string]any{"type": "string", "description": "Optional symbol kind filter (func, method, struct, interface, class, trait, enum, type, const, var, macro)."},
 					"lang":      map[string]any{"type": "string", "description": "Optional language filter (go, c, cpp, rust, python, typescript, javascript, java)."},
@@ -785,6 +790,7 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 				"type": "object",
 				"properties": map[string]any{
 					"repo":          map[string]any{"type": "string", "description": "Repository name (required when multiple repos are mounted)."},
+					"ref":           map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD to read exact file context at that commit."},
 					"path":          map[string]any{"type": "string", "description": "Repository-relative file path."},
 					"chunk_ordinal": map[string]any{"type": "integer", "description": "Target chunk ordinal (returns ordinal-1..ordinal+1). Omit to fetch all or line-filtered chunks."},
 					"start_line":    map[string]any{"type": "integer", "description": "Return chunks overlapping start_line..end_line."},

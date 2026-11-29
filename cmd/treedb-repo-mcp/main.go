@@ -516,6 +516,7 @@ func runQuery(args []string) error {
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
 	target := fs.String("target", "all", "Search target: all, code, github, phrase, symbol")
+	ref := fs.String("ref", "", "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed overlay search")
 	mode := fs.String("mode", "lexical", "Search mode: lexical, hybrid, vector")
 	vectorMode := fs.String("vector-mode", "", "Vector query mode override: quantized_rerank or exact")
 	operator := fs.String("operator", "", "Lexical operator: or, and (default: auto; and for compound identifiers, or otherwise)")
@@ -561,6 +562,7 @@ func runQuery(args []string) error {
 	case "all", "unified":
 		res, err = eng.SearchUnified(ctx, search.UnifiedOptions{
 			Query:           q,
+			Ref:             *ref,
 			Mode:            *mode,
 			VectorMode:      *vectorMode,
 			Operator:        *operator,
@@ -575,6 +577,7 @@ func runQuery(args []string) error {
 	case "code":
 		res, err = eng.SearchCode(ctx, search.CodeOptions{
 			Query:           q,
+			Ref:             *ref,
 			Mode:            *mode,
 			VectorMode:      *vectorMode,
 			Operator:        *operator,
@@ -589,6 +592,9 @@ func runQuery(args []string) error {
 			Explain:         *explain,
 		})
 	case "github", "gh":
+		if strings.TrimSpace(*ref) != "" {
+			return errors.New("--ref is not supported for --target github")
+		}
 		res, err = eng.SearchGitHub(ctx, search.GitHubOptions{
 			Query:           q,
 			Scope:           *scope,
@@ -610,6 +616,7 @@ func runQuery(args []string) error {
 		}
 		res, err = eng.PhraseSearch(ctx, search.PhraseOptions{
 			Phrase:      q,
+			Ref:         *ref,
 			Slop:        *slop,
 			Collection:  *collection,
 			TopDir:      *topDir,
@@ -625,6 +632,7 @@ func runQuery(args []string) error {
 		}
 		symRes, symErr := eng.SearchSymbols(ctx, search.SymbolOptions{
 			Name:     q,
+			Ref:      *ref,
 			Kind:     *kind,
 			Lang:     *lang,
 			TopDir:   *topDir,

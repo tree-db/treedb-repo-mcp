@@ -81,6 +81,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	}
 	var stats RepoSyncStats
 	stats.HeadSHA = gitHeadSHA(cfg.RepoDir)
+	cleanBefore := stats.HeadSHA != "" && gitWorkingTreeClean(cfg.RepoDir)
 
 	repoRoot, err := openRepoRoot(cfg.RepoDir)
 	if err != nil {
@@ -157,10 +158,16 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 			totalSymbols += m.SymbolCount
 		}
 	}
+	var workingTreeClean *bool
+	if stats.HeadSHA != "" {
+		cleanAfter := cleanBefore && gitHeadSHA(cfg.RepoDir) == stats.HeadSHA && gitWorkingTreeClean(cfg.RepoDir)
+		workingTreeClean = &cleanAfter
+	}
 	if err := st.PutSyncState("repo", store.SyncStateRecord{
 		GitHubRepo:             cfg.GitHubRepo,
 		RepoDir:                cfg.RepoDir,
 		HeadSHA:                stats.HeadSHA,
+		WorkingTreeClean:       workingTreeClean,
 		FilesIndexed:           totalIndexed,
 		ChunksIndexed:          totalChunks,
 		SymbolsIndexed:         totalSymbols,
@@ -202,6 +209,7 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 
 	var stats RepoSyncStats
 	stats.HeadSHA = gitHeadSHA(cfg.RepoDir)
+	cleanBefore := stats.HeadSHA != "" && gitWorkingTreeClean(cfg.RepoDir)
 
 	existing := make(map[string]RepoFileMeta, len(relPaths))
 	var toIndex []string
@@ -286,9 +294,22 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 	}
 	if stats.FilesIndexed > 0 || stats.FilesDeleted > 0 {
 		prev, _, _ := st.GetSyncState("repo")
+		prevHead := prev.HeadSHA
 		prev.GitHubRepo = cfg.GitHubRepo
 		prev.RepoDir = cfg.RepoDir
 		prev.HeadSHA = stats.HeadSHA
+		if stats.HeadSHA != "" {
+			// Incremental path-only sync preserves clean status only if the prior
+			// full sync was clean at the exact same HEAD and the tree is clean before & after.
+			cleanAfter := cleanBefore &&
+				prevHead == stats.HeadSHA &&
+				prev.WorkingTreeClean != nil && *prev.WorkingTreeClean &&
+				gitHeadSHA(cfg.RepoDir) == stats.HeadSHA &&
+				gitWorkingTreeClean(cfg.RepoDir)
+			prev.WorkingTreeClean = &cleanAfter
+		} else {
+			prev.WorkingTreeClean = nil
+		}
 		prev.SyncedAt = time.Now().UTC()
 		prev.EmbedProvider = cfg.Embedding.Provider
 		prev.EmbedModel = cfg.Embedding.Model
@@ -672,10 +693,17 @@ func syncFileList(
 		return nil
 	}
 
+	invalidatedBase := false
 	submitBatch := func() error {
 		if len(batchChunks) == 0 && len(batchParentsToReplace) == 0 &&
 			len(batchSymbols) == 0 && len(batchSymbolParentsToReplace) == 0 && len(batchMetas) == 0 {
 			return nil
+		}
+		if !invalidatedBase {
+			if err := invalidateRepoBaseClean(st); err != nil {
+				return err
+			}
+			invalidatedBase = true
 		}
 		// Transfer ownership of freshly allocated slices to the worker.
 		raw := repoRawBatch{
@@ -1050,9 +1078,29 @@ func syncFileList(
 	return nil
 }
 
+func invalidateRepoBaseClean(st *store.Store) error {
+	if st == nil || st.ReadOnly() {
+		return nil
+	}
+	rec, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok {
+		return nil
+	}
+	if rec.WorkingTreeClean != nil && !*rec.WorkingTreeClean {
+		return nil
+	}
+	dirty := false
+	rec.WorkingTreeClean = &dirty
+	rec.SyncedAt = time.Now().UTC()
+	return st.PutSyncState("repo", rec)
+}
+
 func deleteRepoFiles(st *store.Store, paths []string, existingMeta map[string]RepoFileMeta) (int, error) {
 	if len(paths) == 0 {
 		return 0, nil
+	}
+	if err := invalidateRepoBaseClean(st); err != nil {
+		return 0, err
 	}
 	const batchSize = 256
 	deleted := 0
@@ -1533,4 +1581,20 @@ func readSafeRepoFileWithDirCache(repoRoot *os.Root, norm string, maxBytes int64
 		return finfo, nil, true, true, nil
 	}
 	return finfo, raw, true, false, nil
+}
+
+// gitWorkingTreeClean reports true iff repoDir is a git working tree with zero
+// staged, unstaged, or untracked (non-ignored) changes.
+func gitWorkingTreeClean(repoDir string) bool {
+	if strings.TrimSpace(repoDir) == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "status", "--porcelain=v1", "-z")
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	return len(out) == 0
 }

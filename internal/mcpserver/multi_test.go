@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -221,5 +222,98 @@ func TestMultiRepoMCPRoutingAndFanOut(t *testing.T) {
 	})
 	if isErr {
 		t.Fatalf("sync_now all error: %s", txt)
+	}
+}
+
+func TestMultiRepoCommitPinnedMCPQuery(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "gomap")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "wal.go"), []byte("package wal\nfunc MainBase() string { return \"main_only_token\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", ".")
+	git("commit", "-m", "main base")
+	mainSHA := git("rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+	cfg.GitPollInterval = 0
+
+	md, err := daemon.NewMulti([]config.NamedRepoConfig{
+		{Name: "snissn/gomap", Config: cfg},
+	}, config.DefaultSocketPath(tmp, "m.sock", "m"), "", daemon.Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer md.Close()
+	if _, err := md.TriggerSyncAll(context.Background(), true, false, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Commit 2 commits ahead on a feature branch without syncing
+	git("checkout", "-b", "feat/atomic")
+	if err := os.WriteFile(filepath.Join(repoDir, "wal.go"), []byte("package wal\nfunc AtomicFence() string { return \"atomic_branch_marker\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", ".")
+	git("commit", "-m", "branch commit")
+	featSHA := git("rev-parse", "HEAD")
+	git("checkout", "main")
+
+	srv, err := NewMultiFromDaemon(md)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	txt, isErr := callToolJSON(t, srv, "search_code", map[string]any{
+		"repo":  "snissn/gomap",
+		"ref":   featSHA,
+		"query": "atomic_branch_marker|nonexistent_baz",
+	})
+	if isErr {
+		t.Fatalf("search_code commit-pinned error: %s", txt)
+	}
+	var res search.Response
+	if err := json.Unmarshal([]byte(txt), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Hits) != 1 || res.Hits[0].Repo != "snissn/gomap" || res.Snapshot == nil || res.Snapshot.VerifiedCommit != featSHA || res.Snapshot.BaseCommit != mainSHA {
+		t.Fatalf("unexpected commit-pinned multi-repo response: %+v", res)
+	}
+
+	txt, isErr = callToolJSON(t, srv, "get_file_context", map[string]any{
+		"repo": "snissn/gomap",
+		"ref":  featSHA,
+		"path": "wal.go",
+	})
+	if isErr {
+		t.Fatalf("get_file_context commit-pinned error: %s", txt)
+	}
+	if !strings.Contains(txt, "atomic_branch_marker") || !strings.Contains(txt, featSHA) {
+		t.Fatalf("unexpected get_file_context output: %s", txt)
 	}
 }

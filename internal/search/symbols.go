@@ -17,6 +17,7 @@ import (
 // SymbolOptions filters repo_symbols lookups via Engine.SearchSymbols / find_symbol.
 type SymbolOptions struct {
 	Name     string `json:"name"`
+	Ref      string `json:"ref,omitempty"`  // optional git commit SHA/ref for commit-exact fail-closed symbol search
 	Kind     string `json:"kind,omitempty"` // func, method, struct, interface, class, trait, enum, type, const, var, macro
 	Lang     string `json:"lang,omitempty"` // go, c, cpp, rust, python, typescript, javascript, java
 	TopDir   string `json:"top_dir,omitempty"`
@@ -118,6 +119,10 @@ func forEachSymbolDoc(ctx context.Context, col *collections.Collection, ids [][]
 // scalar index ("name_lower") -> lexical BM25 fallback, ranking definitions
 // (is_def=true) above prototypes and implementation files above headers/tests.
 func (e *Engine) SearchSymbols(ctx context.Context, opts SymbolOptions) (SymbolResponse, error) {
+	return e.searchSymbolsWithMask(ctx, opts, nil)
+}
+
+func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, excludePaths map[string]struct{}) (SymbolResponse, error) {
 	start := time.Now()
 	query := strings.TrimSpace(opts.Name)
 	if query == "" {
@@ -128,11 +133,6 @@ func (e *Engine) SearchSymbols(ctx context.Context, opts SymbolOptions) (SymbolR
 		Snapshot: e.currentSnapshot(),
 		Hits:     []SymbolHit{},
 	}
-	if e == nil || e.store == nil || e.store.RepoSymbols == nil {
-		resp.Notes = append(resp.Notes, "repo_symbols collection unavailable (legacy read-only store); run sync to populate AST symbol index")
-		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
-		return resp, nil
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -141,6 +141,93 @@ func (e *Engine) SearchSymbols(ctx context.Context, opts SymbolOptions) (SymbolR
 	}
 
 	topK := normalizeTopK(opts.TopK)
+	if strings.TrimSpace(opts.Ref) != "" {
+		for attempt := 0; attempt < 2; attempt++ {
+			ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
+			if ovErr != nil {
+				return SymbolResponse{}, ovErr
+			}
+			if e == nil || e.store == nil || e.store.RepoSymbols == nil {
+				ovHits := e.searchOverlaySymbols(ov, opts)
+				sort.SliceStable(ovHits, func(i, j int) bool {
+					if ovHits[i].Score != ovHits[j].Score {
+						return ovHits[i].Score > ovHits[j].Score
+					}
+					if ovHits[i].Path != ovHits[j].Path {
+						return ovHits[i].Path < ovHits[j].Path
+					}
+					return ovHits[i].StartLine < ovHits[j].StartLine
+				})
+				if len(ovHits) > topK {
+					ovHits = ovHits[:topK]
+				}
+				for i := range ovHits {
+					ovHits[i].Rank = i + 1
+				}
+				resp.Hits = ovHits
+				resp.Snapshot = ov.stampSnapshot(resp.Snapshot)
+				resp.Notes = append(resp.Notes, "repo_symbols collection unavailable (legacy read-only store); returned overlay symbols only")
+				resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+				return resp, nil
+			}
+			if ov.isFastPath() {
+				baseOpts := opts
+				baseOpts.Ref = ""
+				res, err := e.searchSymbolsWithMask(ctx, baseOpts, nil)
+				if err != nil {
+					return SymbolResponse{}, err
+				}
+				if !e.verifyOverlayBaseStable(ov) {
+					if attempt == 0 {
+						continue
+					}
+					return SymbolResponse{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
+				}
+				res.Snapshot = ov.stampSnapshot(res.Snapshot)
+				return res, nil
+			}
+			baseOpts := opts
+			baseOpts.Ref = ""
+			baseRes, err := e.searchSymbolsWithMask(ctx, baseOpts, ov.MaskedPaths)
+			if err != nil {
+				return SymbolResponse{}, err
+			}
+			if !e.verifyOverlayBaseStable(ov) {
+				if attempt == 0 {
+					continue
+				}
+				return SymbolResponse{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
+			}
+			ovHits := e.searchOverlaySymbols(ov, opts)
+			merged := append(baseRes.Hits, ovHits...)
+			sort.SliceStable(merged, func(i, j int) bool {
+				if merged[i].Score != merged[j].Score {
+					return merged[i].Score > merged[j].Score
+				}
+				if merged[i].Path != merged[j].Path {
+					return merged[i].Path < merged[j].Path
+				}
+				return merged[i].StartLine < merged[j].StartLine
+			})
+			if len(merged) > topK {
+				merged = merged[:topK]
+			}
+			for i := range merged {
+				merged[i].Rank = i + 1
+			}
+			baseRes.Hits = merged
+			baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
+			baseRes.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+			return baseRes, nil
+		}
+		return SymbolResponse{}, errors.New("commit-pinned ref failed closed: unable to obtain stable base snapshot")
+	}
+
+	if e == nil || e.store == nil || e.store.RepoSymbols == nil {
+		resp.Notes = append(resp.Notes, "repo_symbols collection unavailable (legacy read-only store); run sync to populate AST symbol index")
+		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+		return resp, nil
+	}
 	kindFilter := strings.ToLower(strings.TrimSpace(opts.Kind))
 	langFilter := strings.ToLower(strings.TrimSpace(opts.Lang))
 	topDirFilter := normalizeTopDirFilter(opts.TopDir)
@@ -152,6 +239,11 @@ func (e *Engine) SearchSymbols(ctx context.Context, opts SymbolOptions) (SymbolR
 	}
 	byID := make(map[string]scoredCand, 32)
 	addCand := func(doc storedSymbolDoc, matchKind string, baseScore float64) {
+		if len(excludePaths) > 0 {
+			if _, masked := excludePaths[doc.Path]; masked {
+				return
+			}
+		}
 		if kindFilter != "" && strings.ToLower(doc.Kind) != kindFilter {
 			return
 		}

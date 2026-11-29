@@ -225,6 +225,7 @@ func (s *Server) runFanOutResponse(
 	ctx context.Context,
 	targets []RepoTarget,
 	topK int,
+	failOnAnyErr bool,
 	fn func(ctx context.Context, t RepoTarget) (search.Response, error),
 ) (search.Response, error) {
 	if len(targets) == 1 {
@@ -310,7 +311,7 @@ func (s *Server) runFanOutResponse(
 			merged.Notes = append(merged.Notes, fmt.Sprintf("[%s] %s", p.name, note))
 		}
 	}
-	if len(errs) == len(targets) {
+	if len(errs) == len(targets) || (failOnAnyErr && len(errs) > 0) {
 		return search.Response{}, errors.New(strings.Join(errs, "; "))
 	}
 	if len(errs) > 0 {
@@ -418,7 +419,7 @@ func (s *Server) runFanOutSymbols(
 			merged.Notes = append(merged.Notes, fmt.Sprintf("[%s] %s", p.name, note))
 		}
 	}
-	if len(errs) == len(targets) {
+	if len(errs) == len(targets) || (strings.TrimSpace(opts.Ref) != "" && len(errs) > 0) {
 		return search.SymbolResponse{}, errors.New(strings.Join(errs, "; "))
 	}
 	if len(errs) > 0 {
