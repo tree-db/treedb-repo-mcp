@@ -7,7 +7,7 @@ Pi coding-agent extension for **[`treedb-repo-mcp`](https://github.com/snissn/tr
 Install the static `treedb-repo-mcp` binary (Linux/macOS, `amd64`/`arm64`):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/snissn/treedb-repo-mcp/main/scripts/install.sh | sh
+curl -fsSL https://treedb.dev/install.sh | sh
 ```
 
 ## Install in Pi

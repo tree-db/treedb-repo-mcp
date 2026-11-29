@@ -7,7 +7,7 @@ Configure **`treedb-repo-mcp`** across Claude Code, OpenAI Codex, Cursor, Pi, or
 Static `CGO_ENABLED=0` binary (Linux/macOS, `amd64`/`arm64`, SHA-256 verified):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/snissn/treedb-repo-mcp/main/scripts/install.sh | sh
+curl -fsSL https://treedb.dev/install.sh | sh
 ```
 
 Register your repositories once in `~/.config/treedb-mcp/repos.toml`:

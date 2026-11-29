@@ -4,7 +4,7 @@
   "title": "TreeDB Repo MCP",
   "description": "Commit-pinned local code search, AST symbols, GitHub history, and code-linked agent memory.",
   "version": "0.2.0",
-  "websiteUrl": "https://github.com/snissn/treedb-repo-mcp",
+  "websiteUrl": "https://treedb.dev/agents",
   "repository": {
     "url": "https://github.com/snissn/treedb-repo-mcp",
     "source": "github",
@@ -13,8 +13,8 @@
   "_meta": {
     "io.modelcontextprotocol.registry/publisher-provided": {
       "releaseTag": "v0.2.0",
-      "installScript": "https://raw.githubusercontent.com/snissn/treedb-repo-mcp/main/scripts/install.sh",
-      "llmsTxt": "https://raw.githubusercontent.com/snissn/treedb-repo-mcp/main/llms.txt",
+      "installScript": "https://treedb.dev/install.sh",
+      "llmsTxt": "https://treedb.dev/llms.txt",
       "stdioCommand": [
         "treedb-repo-mcp",
         "mcp",

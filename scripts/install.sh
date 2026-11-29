@@ -1,7 +1,7 @@
 #!/bin/sh
 # POSIX installer for treedb-repo-mcp static CGO_ENABLED=0 release binaries.
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/snissn/treedb-repo-mcp/main/scripts/install.sh | sh
+#   curl -fsSL https://treedb.dev/install.sh | sh
 #
 # Optional environment overrides:
 #   TREEDB_MCP_VERSION      Release tag to install (default: latest; e.g. v0.2.0)

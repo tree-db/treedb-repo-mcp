@@ -47,7 +47,7 @@ interface PendingRequest {
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const INSTALL_HINT =
-  "Install treedb-repo-mcp via:\n  curl -fsSL https://raw.githubusercontent.com/snissn/treedb-repo-mcp/main/scripts/install.sh | sh";
+  "Install treedb-repo-mcp via:\n  curl -fsSL https://treedb.dev/install.sh | sh";
 
 export function defaultRegistryPath(): string {
   return join(homedir(), ".config", "treedb-mcp", "repos.toml");

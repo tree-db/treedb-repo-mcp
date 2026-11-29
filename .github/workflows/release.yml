@@ -102,9 +102,9 @@ jobs:
             esac
           fi
 
-          cp README.md llms.txt "${STAGE}/"
+          cp README.md llms.txt LICENSE "${STAGE}/"
           ARCHIVE="treedb-repo-mcp_${VERSION}_${GOOS}_${GOARCH}.tar.gz"
-          tar -C "${STAGE}" -czf "dist/${ARCHIVE}" treedb-repo-mcp README.md llms.txt
+          tar -C "${STAGE}" -czf "dist/${ARCHIVE}" treedb-repo-mcp README.md llms.txt LICENSE
 
       - name: Upload target archive
         uses: actions/upload-artifact@v4

@@ -34,10 +34,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/snissn/treedb-repo-mcp.git",
+    "url": "git+https://github.com/snissn/treedb-repo-mcp.git",
     "directory": "packages/pi-treedb"
   },
-  "homepage": "https://github.com/snissn/treedb-repo-mcp#readme",
+  "homepage": "https://treedb.dev/agents",
   "bugs": {
     "url": "https://github.com/snissn/treedb-repo-mcp/issues"
   },

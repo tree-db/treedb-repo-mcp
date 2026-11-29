@@ -7,7 +7,7 @@
 Static `CGO_ENABLED=0` binary (Linux/macOS, amd64/arm64, SHA-256 verified):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/snissn/treedb-repo-mcp/main/scripts/install.sh | sh
+curl -fsSL https://treedb.dev/install.sh | sh
 ```
 
 Environment overrides: `TREEDB_MCP_VERSION` (default `latest`), `TREEDB_MCP_INSTALL_DIR` (default `~/.local/bin`).
