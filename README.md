@@ -44,6 +44,10 @@ Out of the box, `treedb-repo-mcp` runs **without embeddings** (pure lexical BM25
 
 *Honest trade-offs:* XERJ remains faster at lexical-only ingest on small BEIR JSONL corpora (`1.1–2.8 s`), stores smaller lexical-only BEIR indexes and structured CSV/JSONL dumps, and leads warm cached single-index BM25 QPS at `183 MiB`. On the frozen benchmark binary (`3a9af51b`), XERJ also led Linux kernel `symbol_def` MRR@10 (`1.000` vs `0.6548`) via its AST symbol index; **#57** (`find_symbol` + pure-Go AST `repo_symbols` with `0` new embeddings) and **#56** (`response_mode="passage"`) have since merged to `main` to address that gap directly.
 
+### Agent Token-Diet A/B (vs. Raw `git grep` + `read_file`)
+
+On a reproducible 15-task suite (AST symbol lookup + targeted context fetch, code search, exact-phrase archaeology, and historical `v0.2.0` commit-pinned overlay queries) run directly against this repository (`3b2a3791b17f`) via `go run ./cmd/token-diet-bench`, commit-pinned `treedb-repo-mcp` (measured with production indented MCP JSON output) cuts agent context payload by **`14.5×` (`-93.1%`)** vs. `git grep` + top-3 `read_file` (`19,228` vs. `279,081` est. tokens) and **`6.7×` (`-85.2%`)** even vs. a conservative `git grep` + top-1 `read_file` (`129,630` est. tokens), while raising `hit@1` from `8/15` to **`14/15`** (`15/15` `hit@5`, `15/15` `drift == false`). See **[`benchmarks/token-diet/README.md`](benchmarks/token-diet/README.md)** for the full per-task scorecard and exact reproduction command.
+
 ## Install
 
 ### Prebuilt Static Binary (Linux & macOS, amd64/arm64)

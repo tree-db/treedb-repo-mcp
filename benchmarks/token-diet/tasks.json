@@ -1,0 +1,139 @@
+[
+  {
+    "id": "sym-search-unified",
+    "category": "symbol",
+    "description": "Locate the definition of Engine.SearchUnified and inspect its implementation",
+    "query": "SearchUnified",
+    "grep_pattern": "SearchUnified",
+    "expected_path": "internal/search/search.go",
+    "fetch_context": true
+  },
+  {
+    "id": "sym-get-file-context-ref",
+    "category": "symbol",
+    "description": "Locate commit-pinned GetFileContextAtRef and inspect its git ls-tree logic",
+    "query": "GetFileContextAtRef",
+    "grep_pattern": "GetFileContextAtRef",
+    "expected_path": "internal/search/search.go",
+    "fetch_context": true
+  },
+  {
+    "id": "sym-resolve-repo-configs",
+    "category": "symbol",
+    "description": "Locate ResolveRepoConfigs in multi-repo registry loader",
+    "query": "ResolveRepoConfigs",
+    "grep_pattern": "ResolveRepoConfigs",
+    "expected_path": "internal/config/registry.go",
+    "fetch_context": true
+  },
+  {
+    "id": "sym-scan-secrets",
+    "category": "symbol",
+    "description": "Locate ScanSecrets secret-scanning gate for agent memories",
+    "query": "ScanSecrets",
+    "grep_pattern": "ScanSecrets",
+    "expected_path": "internal/memory/secrets.go",
+    "fetch_context": true
+  },
+  {
+    "id": "code-sync-durable",
+    "category": "code",
+    "description": "Find where authoritative collections flush and checkpoint durably under WAL-off profiles",
+    "query": "SyncDurable FlushAll Checkpoint",
+    "grep_pattern": "SyncDurable|FlushAll",
+    "expected_path": "internal/store/store.go",
+    "fetch_context": false
+  },
+  {
+    "id": "code-invalidate-clean-base",
+    "category": "code",
+    "description": "Find where clean working-tree base state is invalidated before repo sync mutations",
+    "query": "invalidateRepoBaseClean WorkingTreeClean",
+    "grep_pattern": "invalidateRepoBaseClean|WorkingTreeClean",
+    "expected_path": "internal/ingest/repo.go",
+    "fetch_context": false
+  },
+  {
+    "id": "code-scalar-prefilter-memories",
+    "category": "code",
+    "description": "Find how agent_memories applies TreeDB scalar pre-filtering before top-K truncation",
+    "query": "HybridScalarFilterStrategyIndexStatePostfilter active namespace linked_paths",
+    "grep_pattern": "HybridScalarFilterStrategyIndexStatePostfilter",
+    "expected_path": "internal/memory/memory.go",
+    "fetch_context": false
+  },
+  {
+    "id": "code-interspersed-flags",
+    "category": "code",
+    "description": "Find how repo add/remove CLI parses flags appearing after positional operands",
+    "query": "parseFlagsInterspersed positional operands",
+    "grep_pattern": "parseFlagsInterspersed",
+    "expected_path": "cmd/treedb-repo-mcp/multi_cli.go",
+    "fetch_context": false
+  },
+  {
+    "id": "code-commit-drift-diff",
+    "category": "code",
+    "description": "Find where recalled memories compute git diff-tree code drift against ref",
+    "query": "computeCommitDrift diff-tree changed paths",
+    "grep_pattern": "computeCommitDrift",
+    "expected_path": "internal/memory/memory.go",
+    "fetch_context": false
+  },
+  {
+    "id": "phrase-ref-repo-source",
+    "category": "phrase",
+    "description": "Trace exact error when commit-pinned ref is passed without repo source",
+    "query": "commit-pinned ref is only supported when repo source is included",
+    "grep_pattern": "commit-pinned ref is only supported when repo source is included",
+    "expected_path": "internal/search/search.go",
+    "fetch_context": false
+  },
+  {
+    "id": "phrase-40-64-hex",
+    "category": "phrase",
+    "description": "Trace exact validation error for linked_commit_sha hex format",
+    "query": "must be a 40- or 64-char hex git commit SHA",
+    "grep_pattern": "must be a 40- or 64-char hex git commit SHA",
+    "expected_path": "internal/memory/memory.go",
+    "fetch_context": false
+  },
+  {
+    "id": "phrase-uncommitted-changes",
+    "category": "phrase",
+    "description": "Trace exact skip reason when git auto-pull sees a dirty checkout",
+    "query": "working tree has uncommitted or untracked changes",
+    "grep_pattern": "working tree has uncommitted or untracked changes",
+    "expected_path": "internal/ingest/git_pull.go",
+    "fetch_context": false
+  },
+  {
+    "id": "phrase-exceeds-max-file-bytes",
+    "category": "phrase",
+    "description": "Trace exact size-cap guard message in commit-pinned overlay processing",
+    "query": "exceeds max_file_bytes",
+    "grep_pattern": "exceeds max_file_bytes",
+    "expected_path": "internal/search/overlay.go",
+    "fetch_context": false
+  },
+  {
+    "id": "overlay-v020-server-version",
+    "category": "overlay",
+    "description": "Commit-pinned lookup of ServerVersion at historical tag v0.2.0 via git-diff overlay",
+    "query": "ServerVersion",
+    "grep_pattern": "ServerVersion",
+    "expected_path": "internal/mcpserver/server.go",
+    "ref": "v0.2.0",
+    "fetch_context": true
+  },
+  {
+    "id": "overlay-v020-build-status",
+    "category": "overlay",
+    "description": "Commit-pinned AST lookup of BuildStatusReport at historical tag v0.2.0 via git-diff overlay",
+    "query": "BuildStatusReport",
+    "grep_pattern": "BuildStatusReport",
+    "expected_path": "internal/daemon/daemon.go",
+    "ref": "v0.2.0",
+    "fetch_context": true
+  }
+]
