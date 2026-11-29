@@ -42,7 +42,7 @@ func openSearchUXFixture(t *testing.T) (*store.Store, *search.Engine, string) {
 	writeFile("docs/orientation-holonomy/path-only.md", "# Unrelated\n\nThis body discusses unrelated physics parameters only.\n")
 	writeFile("docs/mirror/exact-copy.md", "# Exact Notes\n\nLine three talks about orientation holonomy in plain prose.\n")
 
-	// 2. TreeDB TextAnalyzerSimple parity cases: camelCase/snake_case, stopwords, cumulative slop.
+	// 2. TreeDB TextAnalyzerCode parity cases: camelCase/snake_case splitting, stopwords, cumulative slop.
 	writeFile("docs/ident.md", "# Ident\n\nMixed FooBar baz and alpha my_long_var beta and end of line.\n")
 	writeFile("docs/no-stop-gap.md", "# Gap\n\nDirect end line without stopword and a x b y c cumulative slop.\n")
 
@@ -265,9 +265,10 @@ func TestSearchUX_PhraseProvenanceFiltersAndAnalyzerParity(t *testing.T) {
 		t.Fatalf("expected 1 deduplicated hit with 1 duplicate_path, got %+v", litResp.Hits)
 	}
 
-	// TreeDB TextAnalyzerSimple parity: camelCase/lowercase and snake_case single-token slop.
+	// TreeDB TextAnalyzerCode parity: camelCase splits FooBar -> ["foo", "bar"] and
+	// snake_case splits my_long_var -> ["my", "long", "var"] (3 intervening tokens).
 	identResp, err := eng.PhraseSearch(context.Background(), search.PhraseOptions{
-		Phrase:     "foobar baz",
+		Phrase:     "foo bar baz",
 		Collection: "repo",
 		BodyOnly:   true,
 		TopK:       10,
@@ -275,15 +276,34 @@ func TestSearchUX_PhraseProvenanceFiltersAndAnalyzerParity(t *testing.T) {
 	if err != nil || len(identResp.Hits) != 1 || identResp.Hits[0].MatchExcerpt != "FooBar baz" {
 		t.Fatalf("camelCase analyzer parity failed: err=%v hits=%+v", err, identResp.Hits)
 	}
+	identCamelResp, err := eng.PhraseSearch(context.Background(), search.PhraseOptions{
+		Phrase:     "FooBar baz",
+		Collection: "repo",
+		BodyOnly:   true,
+		TopK:       10,
+	})
+	if err != nil || len(identCamelResp.Hits) != 1 || identCamelResp.Hits[0].MatchExcerpt != "FooBar baz" {
+		t.Fatalf("camelCase phrase parity failed: err=%v hits=%+v", err, identCamelResp.Hits)
+	}
 	slopResp, err := eng.PhraseSearch(context.Background(), search.PhraseOptions{
 		Phrase:     "alpha beta",
-		Slop:       1,
+		Slop:       3,
 		Collection: "repo",
 		BodyOnly:   true,
 		TopK:       10,
 	})
 	if err != nil || len(slopResp.Hits) != 1 || slopResp.Hits[0].MatchExcerpt != "alpha my_long_var beta" {
-		t.Fatalf("snake_case single-token slop parity failed: err=%v hits=%+v", err, slopResp.Hits)
+		t.Fatalf("snake_case split-token slop parity failed: err=%v hits=%+v", err, slopResp.Hits)
+	}
+	snakeResp, err := eng.PhraseSearch(context.Background(), search.PhraseOptions{
+		Phrase:     "my_long_var",
+		Slop:       0,
+		Collection: "repo",
+		BodyOnly:   true,
+		TopK:       10,
+	})
+	if err != nil || len(snakeResp.Hits) != 1 || snakeResp.Hits[0].MatchExcerpt != "my_long_var" {
+		t.Fatalf("snake_case phrase parity failed: err=%v hits=%+v", err, snakeResp.Hits)
 	}
 
 	// Stopword minimum gap parity: "end of line" (wantGap=2) must NOT match "end line" (gap=1).

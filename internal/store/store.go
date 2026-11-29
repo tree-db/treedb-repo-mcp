@@ -31,6 +31,7 @@ const (
 	ColSyncState     = "sync_state"
 
 	TextIndexName            = "lexical"
+	TextAnalyzer             = collections.TextAnalyzerCode
 	VectorIndexName          = "embedding_graph"
 	VectorQuantizedIndexName = "embedding_scalar_u8"
 )
@@ -70,6 +71,17 @@ type Store struct {
 	GHItems       *collections.Collection
 	GHComments    *collections.Collection
 	SyncState     *collections.Collection
+
+	// Immutable snapshots populated once during Open/ensureCollections so
+	// concurrent searches never race with collection metadata updates during writes.
+	textAnalyzers map[*collections.Collection]TextAnalyzerSpec
+	colNames      map[*collections.Collection]string
+}
+
+// TextAnalyzerSpec holds a collection's immutable lexical analyzer configuration.
+type TextAnalyzerSpec struct {
+	Analyzer collections.TextAnalyzer
+	Options  *collections.TextAnalyzerOptions
 }
 
 // SyncStateRecord persists repo or GitHub sync watermarks inside sync_state.
@@ -134,6 +146,8 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 			DisableBackgroundPrune:   true,
 			LeafPageReadCacheEntries: 32768,
 		}
+		opts.ValueLog.GroupedFrameCacheEntries = 8192
+		opts.ValueLog.GroupedFrameCacheMaxBytes = 128 << 20
 		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			return nil, fmt.Errorf("open treedb read-only %q: %w", dbDir, err)
@@ -172,10 +186,9 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 				profile = treedb.ProfileCommandWALDurable
 			}
 		}
-		opts := treedb.OptionsFor(profile, dbDir)
+		opts := treedb.OptionsForSemantic(profile, dbDir)
 		opts.IndexOuterLeavesInValueLog = true
 		opts.ValueLog.PointerThreshold = 512
-		opts.LeafPageReadCacheEntries = 32768
 		opts.BackgroundCheckpointInterval = -1
 		opts.BackgroundCheckpointIdleDuration = -1
 		// Disable the 30s background index vacuum goroutine so index vacuuming
@@ -184,9 +197,7 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 		// (see snissn/gomap#5899).
 		opts.BackgroundIndexVacuumInterval = -1
 		// Disable background generational value-log maintenance so compaction
-		// runs deterministically inside explicit Maintain() -> CompactStorage
-		// and idle daemons do not spin in rewrite_stage_confirm_exit
-		// (see snissn/gomap#5942).
+		// runs deterministically inside explicit Maintain() -> CompactStorage.
 		opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
@@ -404,7 +415,61 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 
 // TextAnalyzerOptions returns the persisted analyzer options used by all text indexes.
 func TextAnalyzerOptions() *collections.TextAnalyzerOptions {
-	return &collections.TextAnalyzerOptions{StopWords: ConservativeStopWords}
+	return &collections.TextAnalyzerOptions{
+		Stemmer:   collections.TextStemmerEnglish,
+		StopWords: ConservativeStopWords,
+	}
+}
+
+// TextAnalyzerFor returns the immutable persisted text-v2 analyzer and options
+// snapshotted when col was opened, avoiding concurrent col.Meta() reads during
+// writes while keeping legacy stores consistent across queries, snippets, and phrases.
+func (s *Store) TextAnalyzerFor(col *collections.Collection) TextAnalyzerSpec {
+	if s != nil && col != nil {
+		if spec, ok := s.textAnalyzers[col]; ok {
+			return spec
+		}
+	}
+	return TextAnalyzerSpec{
+		Analyzer: TextAnalyzer,
+		Options:  TextAnalyzerOptions(),
+	}
+}
+
+// CollectionName returns the immutable collection name snapshotted at Open.
+func (s *Store) CollectionName(col *collections.Collection) string {
+	if s != nil && col != nil {
+		if name, ok := s.colNames[col]; ok {
+			return name
+		}
+	}
+	return ""
+}
+
+func snapshotCollectionTextAnalyzer(col *collections.Collection) TextAnalyzerSpec {
+	if col != nil {
+		for _, ti := range col.Meta().TextIndexes {
+			if ti.Name == TextIndexName {
+				analyzer := ti.Analyzer
+				if analyzer == "" {
+					analyzer = collections.TextAnalyzerSimple
+				}
+				var optsCopy *collections.TextAnalyzerOptions
+				if ti.AnalyzerOptions != nil {
+					cp := *ti.AnalyzerOptions
+					if len(ti.AnalyzerOptions.StopWords) > 0 {
+						cp.StopWords = append([]string(nil), ti.AnalyzerOptions.StopWords...)
+					}
+					optsCopy = &cp
+				}
+				return TextAnalyzerSpec{Analyzer: analyzer, Options: optsCopy}
+			}
+		}
+	}
+	return TextAnalyzerSpec{
+		Analyzer: TextAnalyzer,
+		Options:  TextAnalyzerOptions(),
+	}
 }
 
 func (s *Store) optionalVectorIndexes() []collections.VectorIndexDefinition {
@@ -477,7 +542,7 @@ func (s *Store) ensureCollections() error {
 			TextIndexes: []collections.TextIndexDefinition{{
 				Name:            TextIndexName,
 				Version:         collections.TextIndexVersionV2,
-				Analyzer:        collections.TextAnalyzerSimple,
+				Analyzer:        TextAnalyzer,
 				AnalyzerOptions: TextAnalyzerOptions(),
 				StorePositions:  true,
 				Fields: []collections.TextIndexField{
@@ -520,7 +585,7 @@ func (s *Store) ensureCollections() error {
 			TextIndexes: []collections.TextIndexDefinition{{
 				Name:            TextIndexName,
 				Version:         collections.TextIndexVersionV2,
-				Analyzer:        collections.TextAnalyzerSimple,
+				Analyzer:        TextAnalyzer,
 				AnalyzerOptions: TextAnalyzerOptions(),
 				StorePositions:  true,
 				Fields: []collections.TextIndexField{
@@ -553,7 +618,7 @@ func (s *Store) ensureCollections() error {
 			TextIndexes: []collections.TextIndexDefinition{{
 				Name:            TextIndexName,
 				Version:         collections.TextIndexVersionV2,
-				Analyzer:        collections.TextAnalyzerSimple,
+				Analyzer:        TextAnalyzer,
 				AnalyzerOptions: TextAnalyzerOptions(),
 				StorePositions:  true,
 				Fields: []collections.TextIndexField{
@@ -597,6 +662,18 @@ func (s *Store) ensureCollections() error {
 	s.GHItems = opened[ColGHItems]
 	s.GHComments = opened[ColGHComments]
 	s.SyncState = opened[ColSyncState]
+	s.colNames = map[*collections.Collection]string{
+		s.RepoChunks:    ColRepoChunks,
+		s.RepoFilesMeta: ColRepoFilesMeta,
+		s.GHItems:       ColGHItems,
+		s.GHComments:    ColGHComments,
+		s.SyncState:     ColSyncState,
+	}
+	s.textAnalyzers = map[*collections.Collection]TextAnalyzerSpec{
+		s.RepoChunks: snapshotCollectionTextAnalyzer(s.RepoChunks),
+		s.GHItems:    snapshotCollectionTextAnalyzer(s.GHItems),
+		s.GHComments: snapshotCollectionTextAnalyzer(s.GHComments),
+	}
 
 	if s.HasEmbedder() {
 		for _, col := range []*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments} {

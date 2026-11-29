@@ -394,8 +394,8 @@ func TestWeightedRRFAndQueryPrefix(t *testing.T) {
 	// - "semantic_other.md" (no lexical match) gets query-aligned vector [1, 0, 0, 0]
 	// - Query gets [1, 0, 0, 0]
 	// Under equal RRF (1.0 vs 1.0), both rank-1 hits would tie at 1/61 and alphabetical ID
-	// ("docs/..." vs "scripts/...") would decide. Under Weighted RRF (1.5 text vs 1.0 vector),
-	// exact lexical rank-1 (1.5/61) MUST strictly beat vector-only rank-1 (1.0/61)!
+	// ("docs/..." vs "scripts/...") would decide. Under Weighted RRF (1.02 text vs 1.0 vector),
+	// exact lexical rank-1 (1.02/61) MUST strictly beat vector-only rank-1 (1.0/61)!
 	const wantPrefix = "Represent this sentence for searching relevant passages: "
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -430,7 +430,7 @@ func TestWeightedRRFAndQueryPrefix(t *testing.T) {
 
 	repoDir := t.TempDir()
 	// Give the vector-only file a lexicographically EARLIER path ("a_semantic.md" < "z_bj_verify.py")
-	// so ONLY Weighted RRF (1.5 > 1.0) can rank z_bj_verify.py #1!
+	// so ONLY Weighted RRF (1.02 > 1.0) can rank z_bj_verify.py #1!
 	if err := os.WriteFile(filepath.Join(repoDir, "a_semantic.md"), []byte("# Semantic Neighbor\n\nsemantic_only_neighbor prose about abstract concepts.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -499,9 +499,9 @@ func TestWeightedRRFAndQueryPrefix(t *testing.T) {
 		t.Fatalf("expected >=2 hybrid hits, got %+v", resp.Hits)
 	}
 	if resp.Hits[0].Path != "z_bj_verify.py" {
-		t.Fatalf("expected weighted RRF (1.5 text vs 1.0 vector) to rank exact lexical hit z_bj_verify.py #1 over vector-only a_semantic.md, got: %+v", resp.Hits)
+		t.Fatalf("expected weighted RRF (1.02 text vs 1.0 vector) to rank exact lexical hit z_bj_verify.py #1 over vector-only a_semantic.md, got: %+v", resp.Hits)
 	}
-	// Verify weighted RRF scores explicitly: 1.5/61 + 1.0/62 (or 1.5/61) vs 1.0/61.
+	// Verify weighted RRF scores explicitly: 1.02/61 + 1.0/62 (or 1.02/61) vs 1.0/61.
 	if resp.Hits[0].Score <= resp.Hits[1].Score {
 		t.Fatalf("expected top hit score > second hit score, got %v <= %v", resp.Hits[0].Score, resp.Hits[1].Score)
 	}

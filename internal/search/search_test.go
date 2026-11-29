@@ -1105,7 +1105,7 @@ func TestCodexRound3Regressions(t *testing.T) {
 										"pageInfo": map[string]any{"hasNextPage": false},
 										"nodes": []any{
 											map[string]any{
-												"id": "IC_BOT1", "body": "first_page_issue_comment_bot_token",
+												"id": "IC_BOT1", "body": "first_page_issue_comment_botresponder_token",
 												"url":       "https://example/issues/101#c1",
 												"createdAt": "2026-10-01T01:00:00Z", "updatedAt": "2026-10-01T01:00:00Z",
 												"author": map[string]any{"__typename": "Bot", "login": "custom-responder"},
@@ -1166,7 +1166,7 @@ func TestCodexRound3Regressions(t *testing.T) {
 		// Without exclude_bots, all 3 bot tokens are found.
 		for _, tc := range []struct{ scope, tok string }{
 			{"issues", "first_page_issue_bot_author_token"},
-			{"comments", "first_page_issue_comment_bot_token"},
+			{"comments", "first_page_issue_comment_botresponder_token"},
 			{"comments", "first_page_pr_comment_bot_token"},
 		} {
 			rAll, err := eng.SearchGitHub(ctx, search.GitHubOptions{Query: tc.tok, Scope: tc.scope, ExcludeBots: false})
@@ -1820,7 +1820,7 @@ func TestCodexRound6Regressions(t *testing.T) {
 										"pageInfo": map[string]any{"hasNextPage": false},
 										"nodes": []any{
 											map[string]any{
-												"id": "IC_CFG1", "body": "custom_bot_login_comment_token_701",
+												"id": "IC_CFG1", "body": "custom_bot_login_comment_automaton_701",
 												"url":       "https://example/issues/701#c1",
 												"createdAt": "2026-10-01T01:00:00Z", "updatedAt": "2026-10-01T01:00:00Z",
 												"author": map[string]any{"__typename": "User", "login": "custom-automaton"},
@@ -1915,7 +1915,7 @@ func TestCodexRound6Regressions(t *testing.T) {
 			t.Fatalf("initial SyncGitHub: %v", err)
 		}
 		eng1 := search.NewEngine(st1)
-		r1, err := eng1.SearchGitHub(ctx, search.GitHubOptions{Query: "custom_bot_login_comment_token_701", Scope: "comments", ExcludeBots: true})
+		r1, err := eng1.SearchGitHub(ctx, search.GitHubOptions{Query: "custom_bot_login_comment_automaton_701", Scope: "comments", ExcludeBots: true})
 		if err != nil || len(r1.Hits) != 1 {
 			t.Fatalf("expected custom-automaton comment visible before adding to BotLogins, got %+v err=%v", r1.Hits, err)
 		}
@@ -1947,7 +1947,7 @@ func TestCodexRound6Regressions(t *testing.T) {
 		if err != nil || len(rIssue.Hits) != 0 {
 			t.Fatalf("expected issue excluded after adding author to BotLogins, got %+v err=%v", rIssue.Hits, err)
 		}
-		rComment, err := eng2.SearchGitHub(ctx, search.GitHubOptions{Query: "custom_bot_login_comment_token_701", Scope: "comments", ExcludeBots: true})
+		rComment, err := eng2.SearchGitHub(ctx, search.GitHubOptions{Query: "custom_bot_login_comment_automaton_701", Scope: "comments", ExcludeBots: true})
 		if err != nil || len(rComment.Hits) != 0 {
 			t.Fatalf("expected comment excluded after adding author to BotLogins, got %+v err=%v", rComment.Hits, err)
 		}

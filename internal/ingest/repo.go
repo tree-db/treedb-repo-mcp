@@ -514,10 +514,12 @@ func syncFileList(
 		}
 	}()
 
+	dirCache := newRepoDirRootCache()
 	var readWG sync.WaitGroup
 	defer func() {
 		pipeCancel()
 		readWG.Wait()
+		dirCache.Close()
 		closeRaw()
 		wg.Wait()
 	}()
@@ -619,7 +621,7 @@ func syncFileList(
 		if !include {
 			return processedRepoFile{norm: norm, skipped: true, markStale: true}
 		}
-		info, raw, safeOK, tooLarge, err := readSafeRepoFile(repoRoot, norm, cfg.MaxFileBytes)
+		info, raw, safeOK, tooLarge, err := readSafeRepoFileWithDirCache(repoRoot, norm, cfg.MaxFileBytes, dirCache)
 		if !safeOK {
 			return processedRepoFile{norm: norm, markStale: true}
 		}
@@ -1126,54 +1128,193 @@ func openRepoRoot(repoDir string) (*os.Root, error) {
 	return os.OpenRoot(realRoot)
 }
 
+const maxCachedRepoDirRoots = 128
+
+// repoDirRootCache pins verified non-symlink repository subdirectories as open
+// *os.Root handles for the duration of one syncFileList call. Pinning the
+// kernel directory FD both avoids repeated intermediate Lstat syscalls and
+// prevents mid-sync directory-to-symlink replacements from redirecting reads.
+type repoDirRootCache struct {
+	mu   sync.RWMutex
+	dirs map[string]*os.Root
+}
+
+func newRepoDirRootCache() *repoDirRootCache {
+	return &repoDirRootCache{dirs: make(map[string]*os.Root, 32)}
+}
+
+func (c *repoDirRootCache) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, r := range c.dirs {
+		if r != nil {
+			_ = r.Close()
+		}
+		delete(c.dirs, k)
+	}
+}
+
+func (c *repoDirRootCache) get(dir string) *os.Root {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	r := c.dirs[dir]
+	c.mu.RUnlock()
+	return r
+}
+
+// put stores r under dir if capacity permits and no handle is already cached.
+// It returns the handle to use and whether the caller still owns it (must close).
+func (c *repoDirRootCache) put(dir string, r *os.Root) (*os.Root, bool) {
+	if c == nil {
+		return r, true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if existing := c.dirs[dir]; existing != nil {
+		_ = r.Close()
+		return existing, false
+	}
+	if len(c.dirs) < maxCachedRepoDirRoots {
+		c.dirs[dir] = r
+		return r, false
+	}
+	return r, true
+}
+
+func splitCleanRepoRelPath(norm string) (dirParts []string, dirKey, base string, ok bool) {
+	if norm == "" || norm == "." || strings.HasPrefix(norm, "/") {
+		return nil, "", "", false
+	}
+	parts := strings.Split(norm, "/")
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return nil, "", "", false
+		}
+	}
+	base = parts[len(parts)-1]
+	if len(parts) == 1 {
+		return nil, "", base, true
+	}
+	dirParts = parts[:len(parts)-1]
+	return dirParts, strings.Join(dirParts, "/"), base, true
+}
+
+// resolveSafeRepoDir opens and pins the non-symlink directory referenced by
+// dirParts inside repoRoot. When owned is true, the caller must Close dirRoot.
+func resolveSafeRepoDir(repoRoot *os.Root, dirParts []string, dirKey string, cache *repoDirRootCache) (dirRoot *os.Root, owned bool, ok bool) {
+	if repoRoot == nil {
+		return nil, false, false
+	}
+	if len(dirParts) == 0 {
+		return repoRoot, false, true
+	}
+	if cached := cache.get(dirKey); cached != nil {
+		return cached, false, true
+	}
+	parent := repoRoot
+	ownedParent := false
+	cur := ""
+	for i, part := range dirParts {
+		if i == 0 {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		if cached := cache.get(cur); cached != nil {
+			if ownedParent {
+				_ = parent.Close()
+			}
+			parent = cached
+			ownedParent = false
+			continue
+		}
+		info, err := parent.Lstat(part)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			if ownedParent {
+				_ = parent.Close()
+			}
+			return nil, false, false
+		}
+		child, err := parent.OpenRoot(part)
+		if err != nil {
+			if ownedParent {
+				_ = parent.Close()
+			}
+			return nil, false, false
+		}
+		childInfo, err := child.Stat(".")
+		if err != nil || !childInfo.IsDir() || !os.SameFile(info, childInfo) {
+			_ = child.Close()
+			if ownedParent {
+				_ = parent.Close()
+			}
+			return nil, false, false
+		}
+		next, ownedChild := cache.put(cur, child)
+		if ownedParent {
+			_ = parent.Close()
+		}
+		parent = next
+		ownedParent = ownedChild
+	}
+	return parent, ownedParent, true
+}
+
 // lstatSafeRegularRepoFile verifies that norm is a clean repository-relative
 // path with zero symlink components (neither intermediate directories nor the
 // target file itself) and points to a regular file inside repoRoot.
 func lstatSafeRegularRepoFile(repoRoot *os.Root, norm string) (os.FileInfo, bool) {
-	if repoRoot == nil || norm == "" || norm == "." || strings.HasPrefix(norm, "/") {
+	return lstatSafeRegularRepoFileWithDirCache(repoRoot, norm, nil)
+}
+
+func lstatSafeRegularRepoFileWithDirCache(repoRoot *os.Root, norm string, dirCache *repoDirRootCache) (os.FileInfo, bool) {
+	dirParts, dirKey, base, ok := splitCleanRepoRelPath(norm)
+	if !ok {
 		return nil, false
 	}
-	parts := strings.Split(norm, "/")
-	cur := ""
-	for i, part := range parts {
-		if part == "" || part == "." || part == ".." {
-			return nil, false
-		}
-		if i == 0 {
-			cur = part
-		} else {
-			cur = cur + string(filepath.Separator) + part
-		}
-		info, err := repoRoot.Lstat(cur)
-		if err != nil {
-			return nil, false
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, false
-		}
-		if i < len(parts)-1 {
-			if !info.IsDir() {
-				return nil, false
-			}
-		} else {
-			if !info.Mode().IsRegular() {
-				return nil, false
-			}
-			return info, true
-		}
+	dirRoot, ownedDir, ok := resolveSafeRepoDir(repoRoot, dirParts, dirKey, dirCache)
+	if !ok {
+		return nil, false
 	}
-	return nil, false
+	if ownedDir {
+		defer dirRoot.Close()
+	}
+	info, err := dirRoot.Lstat(base)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	return info, true
 }
 
 func readSafeRepoFile(repoRoot *os.Root, norm string, maxBytes int64) (os.FileInfo, []byte, bool, bool, error) {
-	linfo, ok := lstatSafeRegularRepoFile(repoRoot, norm)
+	return readSafeRepoFileWithDirCache(repoRoot, norm, maxBytes, nil)
+}
+
+func readSafeRepoFileWithDirCache(repoRoot *os.Root, norm string, maxBytes int64, dirCache *repoDirRootCache) (os.FileInfo, []byte, bool, bool, error) {
+	dirParts, dirKey, base, ok := splitCleanRepoRelPath(norm)
 	if !ok {
+		return nil, nil, false, false, nil
+	}
+	dirRoot, ownedDir, ok := resolveSafeRepoDir(repoRoot, dirParts, dirKey, dirCache)
+	if !ok {
+		return nil, nil, false, false, nil
+	}
+	if ownedDir {
+		defer dirRoot.Close()
+	}
+	linfo, err := dirRoot.Lstat(base)
+	if err != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
 		return nil, nil, false, false, nil
 	}
 	if maxBytes > 0 && linfo.Size() > maxBytes {
 		return linfo, nil, true, true, nil
 	}
-	f, err := repoRoot.Open(filepath.FromSlash(norm))
+	f, err := dirRoot.Open(base)
 	if err != nil {
 		return nil, nil, true, false, err
 	}

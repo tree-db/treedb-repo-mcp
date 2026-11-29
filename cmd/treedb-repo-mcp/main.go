@@ -492,8 +492,9 @@ func runQuery(args []string) error {
 	target := fs.String("target", "all", "Search target: all, code, github, phrase")
 	mode := fs.String("mode", "lexical", "Search mode: lexical, hybrid, vector")
 	vectorMode := fs.String("vector-mode", "", "Vector query mode override: quantized_rerank or exact")
-	operator := fs.String("operator", "or", "Lexical operator: or, and")
+	operator := fs.String("operator", "", "Lexical operator: or, and (default: auto; and for compound identifiers, or otherwise)")
 	queryMode := fs.String("query-mode", "literal", "Query parser mode: literal, boolean")
+	fuzzy := fs.String("fuzzy", "", "Lexical fuzzy mode: auto (default), off, variants")
 	topK := fs.Int("top-k", 10, "Maximum hits to return")
 	topDir := fs.String("top-dir", "", "Filter code by top_dir")
 	ext := fs.String("ext", "", "Filter code by extension")
@@ -530,6 +531,7 @@ func runQuery(args []string) error {
 			VectorMode:  *vectorMode,
 			Operator:    *operator,
 			QueryMode:   *queryMode,
+			Fuzzy:       *fuzzy,
 			ExcludeBots: *excludeBots,
 			TopK:        *topK,
 			Explain:     *explain,
@@ -541,6 +543,7 @@ func runQuery(args []string) error {
 			VectorMode: *vectorMode,
 			Operator:   *operator,
 			QueryMode:  *queryMode,
+			Fuzzy:      *fuzzy,
 			TopDir:     *topDir,
 			Ext:        *ext,
 			TopK:       *topK,
@@ -554,6 +557,7 @@ func runQuery(args []string) error {
 			VectorMode:  *vectorMode,
 			Operator:    *operator,
 			QueryMode:   *queryMode,
+			Fuzzy:       *fuzzy,
 			State:       *state,
 			ExcludeBots: *excludeBots,
 			TopK:        *topK,

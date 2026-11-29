@@ -146,6 +146,14 @@ func TestDaemonRealtimeWatchAndMCPTransports(t *testing.T) {
 			if string(rawEnum) != `["quantized_rerank","exact"]` {
 				t.Fatalf("tool %q unexpected vector_mode enum: %s", name, string(rawEnum))
 			}
+			fz, ok := props["fuzzy"].(map[string]any)
+			if !ok {
+				t.Fatalf("tool %q missing fuzzy schema property", name)
+			}
+			rawFzEnum, _ := json.Marshal(fz["enum"])
+			if string(rawFzEnum) != `["auto","off","variants"]` {
+				t.Fatalf("tool %q unexpected fuzzy enum: %s", name, string(rawFzEnum))
+			}
 		}
 	}
 
