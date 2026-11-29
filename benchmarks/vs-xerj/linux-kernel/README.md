@@ -1,18 +1,25 @@
-# Bench Node 4 (#33): Linux Kernel Gauntlet — Featherweight (`torvalds/linux` `v6.12`)
+# Linux Kernel Gauntlet (`torvalds/linux` `v6.12`)
 
-Head-to-head benchmark comparing **WAL-on `treedb-repo-mcp`** (`--durability-profile command_wal_durable`, commit `3a9af51b`, live Streamable HTTP MCP) against **`xerj v1.0.0-rc.105`** on a pinned Featherweight slice of `torvalds/linux` (`v6.12`, commit `adc218676eef25575469234709c2d87185ca223a`).
+[← Back to Benchmark Hub](../README.md) · Provenance: [#33](https://github.com/snissn/treedb-repo-mcp/issues/33) / [#34](https://github.com/snissn/treedb-repo-mcp/issues/34) / [#36](https://github.com/snissn/treedb-repo-mcp/issues/36)
+
+Head-to-head benchmark comparing **WAL-on `treedb-repo-mcp`** (`--durability-profile command_wal_durable`, commit `3a9af51b`, live Streamable HTTP MCP) against **`xerj v1.0.0-rc.105`** on `torvalds/linux` (`v6.12`, commit `adc218676eef25575469234709c2d87185ca223a`) across two tiers:
+- **Featherweight (`7.08 MiB`, `284` files):** full 5-round gauntlet (`mm/`, `kernel/sched/`, `Documentation/mm/`).
+- **Welterweight (`182.62 MiB`, `21,584` files, `25.8×` scale-up):** `kernel/`, `mm/`, `fs/`, `net/`, `include/`, `Documentation/`.
+
+> **Post-Benchmark Follow-Up (`#56` & `#57`):** All measurements below are frozen on the pre-#56/#57 binary (`3a9af51b`). The single lexical quality gap surfaced here (`symbol_def` MRR@10 `0.6548` vs XERJ `1.0000`, despite `100%` Recall@5) has since been addressed on `main` via **#57** (pure-Go AST symbol-definition index `repo_symbols`, `find_symbol`, single-identifier def-boost, `0` new embeddings) and **#56** (AST-clamped `response_mode="passage"`).
 
 ## Environment & Corpus
 
-- **Host:** `mikers-MS-7E71` (`host111`, x86_64, 16 CPUs, real `ext4` NVMe — one engine at a time; throwaway DB directories deleted immediately after each run, `588 GiB` NVMe free verified)
-- **Pinned Kernel Slice (`--tier featherweight`):** `mm/`, `kernel/sched/`, `Documentation/mm/` — **284 files, 7.08 MiB** raw text/code (note: `#33` originally estimated `~45 MB`; actual `v6.12` size of those exact three directories is `7.08 MiB` across `284` files, and Node 5 scales this up to Welterweight `182.62 MiB` and full `v6.12` Heavyweight `~1.5 GiB`)
+- **Host:** `mikers-MS-7E71` (`host111`, x86_64, 16 CPUs, real `ext4` NVMe — one engine at a time; throwaway DB directories deleted immediately after each run)
+- **Pinned Featherweight Slice (`--tier featherweight`):** `mm/`, `kernel/sched/`, `Documentation/mm/` — **284 files, 7.08 MiB** raw text/code
+- **Pinned Welterweight Slice (`--tier welterweight`):** `kernel/`, `mm/`, `fs/`, `net/`, `include/`, `Documentation/` — **21,584 files, 182.62 MiB** (`25.8×` Featherweight)
 - **Shared GPU Embedding Endpoint (Round 3):** Local NVIDIA RTX 5060 serving `BAAI/bge-m3` (`1024` dims, `8192` max context tokens, `chunk-size 3000` on TreeDB; `mode = "proxy"` on XERJ)
 - **Harness & Ground Truth:**
   - Parameterized runner: [run_compare.py](./run_compare.py) (`--tier featherweight|welterweight|heavyweight`)
   - 20 verified `v6.12` questions (exact function/line `ground_truth_locations` verified on `adc218676eef`): [questions_featherweight.json](./questions_featherweight.json) (7 `symbol_def`, 6 `exact_trace`, 7 `conceptual_flow`)
-  - 10 verified cross-subsystem Scale-Up questions for Node 5: [questions_scaleup.json](./questions_scaleup.json)
-  - Raw JSON output: [results_featherweight.json](./results_featherweight.json)
-  - Auto-generated tier report: [report_featherweight.md](./report_featherweight.md)
+  - 10 verified cross-subsystem Scale-Up questions: [questions_scaleup.json](./questions_scaleup.json)
+  - Raw JSON outputs: [results_featherweight.json](./results_featherweight.json) · [results_welterweight_checkpoint.json](./results_welterweight_checkpoint.json)
+  - Auto-generated Featherweight report: [report_featherweight.md](./report_featherweight.md)
 
 ## Reproduction
 
@@ -93,27 +100,21 @@ python3 benchmarks/vs-xerj/linux-kernel/run_compare.py \
 | `exact_trace` (`6 q`) | `1.0000` / `1.00` / `1.00` | `1.0000` / `1.00` / `1.00` | **Tie (`1.0000` both)** |
 | `symbol_def` (`7 q`) | **`1.0000` / `1.00` / `1.00`** (`xerj def`) | `0.6548` / `1.00` / `1.00` (`search_code`) | **XERJ (`xerj def` dedicated AST index)** |
 
-## Reassessment Decision Before Node 5 (#34)
+## Featherweight Takeaways
 
-1. **Disk & RSS Scaling — GO:** TreeDB WAL-on holds `1.75×` raw disk (`12.37 MiB` lexical, `39.78 MiB` hybrid) and `436–524 MiB` peak ingest RSS (`141–155 MiB` post-query), vs XERJ's `2.78×` lexical / `12.2×` hybrid disk and `1,067–1,238 MiB` peak RSS (`485–1,489 MiB` post-query). No storage or memory blocker before scaling to Welterweight (`182.62 MiB`) and Heavyweight (`~1.5 GiB`).
-2. **Filtered Hybrid Latency — GO:** TreeDB beats XERJ on every filtered hybrid scope (`61.0–65.1 ms` p50 vs `80.3–83.0 ms` p50, and `1.40×–3.96×` tighter filtered p99; `14.8×` tighter unfiltered p99) with zero filter degradation.
-3. **Symbol-Definition Index Gap — QUANTIFIED & DEFERRED TO POST-GAUNTLET:** In lexical Round 5, the **entire** gap between TreeDB (`0.8792`) and XERJ (`0.9167`) is the `symbol_def` category (`0.6548` vs `1.0000`, though TreeDB still achieves `100%` Recall@5) because XERJ extracts C AST definitions for `xerj def`. Adding a dedicated AST symbol-definition index to `treedb-repo-mcp` (without exploding chunk/embedding counts `6×` like XERJ) is queued as a high-leverage post-gauntlet feature rather than blocking Node 5, keeping the `3a9af51b` binary frozen for apples-to-apples scaling curves from `7.08 MiB → 182.62 MiB → ~1.5 GiB`.
-4. **Churn Bloat & Concurrent Read Note:** Under 100 rapid uncompacted live writes (Round 4), TreeDB expanded temporarily (`12.37 → 72.07 MiB`) before `sync_now(maintain=true)` reclaimed it to `15.80 MiB` (`35.83 MiB` WAL-incl vs XERJ's `212.69 MiB` WAL-incl), and logged 1 transient error out of 49 concurrent reads (`n=49, err=1`). Worth monitoring under Node 5 scale-up.
-
-**Decision:** Proceed directly to **Node 5 (#34) Welterweight → Heavyweight Scale-Up** on the frozen `3a9af51b` binary.
+1. **Disk & RSS Efficiency:** TreeDB WAL-on holds `1.75×` raw disk (`12.37 MiB` lexical, `39.78 MiB` hybrid) and `436–524 MiB` peak ingest RSS (`141–155 MiB` post-query), vs XERJ's `2.78×` lexical / `12.2×` hybrid disk and `1,067–1,238 MiB` peak RSS (`485–1,489 MiB` post-query).
+2. **Filtered Hybrid Latency:** TreeDB beats XERJ on every filtered hybrid scope (`61.0–65.1 ms` p50 vs `80.3–83.0 ms` p50, and `1.40×–3.96×` tighter filtered p99; `14.8×` tighter unfiltered p99) with zero filter degradation.
+3. **Symbol-Definition Index Gap (Pre-#57):** In lexical Round 5, the **entire** gap between TreeDB (`0.8792`) and XERJ (`0.9167`) was `symbol_def` (`0.6548` vs `1.0000`, though TreeDB still hit `100%` Recall@5) because XERJ extracted C AST definitions for `xerj def`. This directly motivated [#57](https://github.com/snissn/treedb-repo-mcp/issues/57) (now merged on `main` with `0` new embeddings).
+4. **Live Churn & Maintenance:** Under `100` rapid uncompacted live commits (Round 4), TreeDB expanded temporarily (`12.37 → 72.07 MiB`) before `sync_now(maintain=true)` reclaimed it to `15.80 MiB` (`35.83 MiB` WAL-incl vs XERJ's `212.69 MiB` WAL-incl), and logged `1` transient error out of `49` concurrent reads (`n=49, err=1`).
 
 ---
 
-# Bench Node 5 (#34): Scale-Up Checkpoint — Welterweight (`182.62 MiB`, `21,584` Files) & Heavyweight Disposition
+## Welterweight Scale-Up (`182.62 MiB`, `21,584` Files)
 
-- **Pinned Welterweight Slice (`--tier welterweight`):** `kernel/`, `mm/`, `fs/`, `net/`, `include/`, `Documentation/` on `torvalds/linux` `v6.12` (`adc218676eef`) — **21,584 files, 182.62 MiB** (`25.8×` Featherweight)
 - **Raw Checkpoint JSON:** [results_welterweight_checkpoint.json](./results_welterweight_checkpoint.json)
-- **Cleanup verified on `host111`:** `linux-v6.12` checkout and all throwaway Welterweight DB dirs deleted (`594 GiB` NVMe free verified).
-- **Disposition of remaining stages (per user stop-for-diminishing-returns decision):**
-  - Welterweight **Rounds 1, 2, 5 (both engines)** and **Round 3 (XERJ full 4-scope hybrid + circuit-breaker characterization)** are captured verbatim in `results_welterweight_checkpoint.json`.
-  - Earlier un-checkpointed run `task-7196` also confirmed TreeDB WAL-on completed Welterweight Round 3 hybrid ingest in **`2,177.7 s`** (faster than XERJ's `2,395.7 s`) while holding ~`1.03 GiB` RSS, before stopping during Round 4 (`sync_now` timeout); TreeDB Round 3 query rerun, Welterweight Round 4, and **Heavyweight (`~1.5 GiB`)** are explicitly deferred to avoid diminishing-returns GPU/wall-clock burn and pivot directly into building [#56](https://github.com/snissn/treedb-repo-mcp/issues/56) & [#57](https://github.com/snissn/treedb-repo-mcp/issues/57).
+- **Scope:** Captures Welterweight **Rounds 1, 2, and 5 (both engines)** plus **Round 3 (XERJ full 4-scope hybrid + memory circuit-breaker characterization)**. TreeDB WAL-on also completed Welterweight Round 3 hybrid ingest in **`2,177.7 s`** (faster than XERJ's `2,395.7 s`) while holding ~`1.03 GiB` RSS; Welterweight Round 4 and full `~1.5 GiB` Heavyweight were deferred once XERJ hit its hybrid memory cliff below to avoid diminishing-returns GPU burn and ship [#56](https://github.com/snissn/treedb-repo-mcp/issues/56) and [#57](https://github.com/snissn/treedb-repo-mcp/issues/57).
 
-## Scaling Curve: Featherweight (`7.08 MiB`) → Welterweight (`182.62 MiB`, `25.8×` Corpus)
+### Scaling Curve: Featherweight (`7.08 MiB`) → Welterweight (`182.62 MiB`, `25.8×` Corpus)
 
 | Metric | Featherweight XERJ → TreeDB | Welterweight XERJ → TreeDB | Scale-Up Takeaway |
 | --- | ---: | ---: | --- |

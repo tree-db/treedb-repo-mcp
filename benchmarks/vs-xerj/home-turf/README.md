@@ -1,6 +1,8 @@
-# Bench Node 6 (#35): Home Turf — `snissn/gomap` (`3faf77be04ac`) + Recent 500 GitHub Items
+# Home Turf Benchmark: `snissn/gomap` + 500 GitHub Items
 
-Head-to-head Home-Turf benchmark comparing **WAL-on `treedb-repo-mcp`** (`--durability-profile command_wal_durable`, single-store native repo + GitHub MCP server with `exclude_bots` and `get_github_thread`) against **`xerj v1.0.0-rc.105`**'s documented workflow (`gh` CLI JSONL export + 2× `xerj autoindex` over repo + exported GitHub JSONL).
+[← Back to Benchmark Hub](../README.md) · Provenance: [#35](https://github.com/snissn/treedb-repo-mcp/issues/35) / [#36](https://github.com/snissn/treedb-repo-mcp/issues/36)
+
+Head-to-head real-world benchmark comparing **WAL-on `treedb-repo-mcp`** (`--durability-profile command_wal_durable`, single-store native repo + GitHub MCP server with `exclude_bots` and `get_github_thread`) against **`xerj v1.0.0-rc.105`**'s documented workflow (`gh` CLI JSONL export + 2× `xerj autoindex` over repo + exported GitHub JSONL).
 
 ## Environment & Corpus
 
@@ -41,5 +43,5 @@ python3 benchmarks/vs-xerj/home-turf/run_compare.py \
 ## Honest Workflow & Memory Notes
 
 1. **XERJ 4 GiB Circuit-Breaker DNF on Live Repo Artifacts:** On the initial run with `XERJ_MAX_PROCESS_MEMORY_MB=4096`, XERJ `autoindex` unpacked compressed benchmark logs (`docs/benchmarks/.../stdout.json.gz`) into bulk items and tripped its real-memory circuit breaker (`HTTP 429`: `rss=3885 MiB` plus `21 MiB` incoming batch exceeded the `3891 MiB` watermark, `rc=1`). Raising the cap to `12,288 MiB` allowed XERJ to finish with partial-file warning `code rc=3` at **`9,972.84 MiB` peak RSS** (`871.40 MiB` WAL-excl / `1,668.38 MiB` WAL-incl disk). TreeDB's default code/prose file filter skips binary/compressed benchmark dumps automatically, indexing the live repo + 500 GitHub items in `37.93 s` at `1,290.25 MiB` peak RSS (`152.66 MiB` steady daemon RSS).
-2. **Code Symbol Recall (`4/5` vs `5/5`):** XERJ achieved `5/5` Recall@5 on the 5 Go symbol queries while TreeDB scored `4/5` (consistent with the AST symbol-definition gap tracked in [#57](https://github.com/snissn/treedb-repo-mcp/issues/57)), though TreeDB answered `18.3×` faster (`6.58 ms` vs `120.26 ms` p50).
+2. **Code Symbol Recall (`4/5` vs `5/5`, measured pre-#57):** On the frozen `3a9af51b` binary, XERJ achieved `5/5` Recall@5 on the 5 Go symbol queries while TreeDB scored `4/5` (answering `18.3×` faster: `6.58 ms` vs `120.26 ms` p50). The pure-Go AST symbol-definition index ([#57](https://github.com/snissn/treedb-repo-mcp/issues/57)) has since merged on `main` to address this gap directly.
 3. **Sync & Thread Ergonomics:** `treedb-repo-mcp` handles live GitHub GraphQL incremental polling, `gh-cache/items.jsonl` replay, `is_bot` classification, `exclude_bots=true`, and chronological `get_github_thread` pagination natively in one single-store daemon (`fsnotify` + `--git-poll` + `--gh-poll`), whereas XERJ requires custom `gh` CLI export scripts, two separate `autoindex` prefixes (`code-*`, `gh-*`), and manual client-side bot/thread filtering.

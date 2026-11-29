@@ -13,6 +13,20 @@ A lightweight, generic **Model Context Protocol (MCP)** search server and realti
   - **Streamable HTTP** (`POST /mcp`, plus `GET /health` and `GET /status`) for remote or multi-client access.
   - **Stdio proxy** (`treedb-repo-mcp mcp`) that multiplexes unlimited local MCP clients over a per-repo Unix domain socket (auto-starting the daemon if needed), plus `--readonly` direct stdio mode.
 
+## Benchmarks (vs. XERJ)
+
+Head-to-head bare-metal NVMe benchmarks comparing **WAL-on `treedb-repo-mcp`** (`--durability-profile command_wal_durable`) against **`xerj v1.0.0-rc.105`** across five suites (using the exact same local GPU `BAAI/bge-m3` server for hybrid/vector runs). See the **[full benchmark hub (`benchmarks/vs-xerj/README.md`)](benchmarks/vs-xerj/README.md)** for complete scorecards, raw JSON artifacts, methodology, and reproduction commands.
+
+| Suite | Corpus | Headline Results (`treedb-repo-mcp` WAL-on vs. `xerj v1.0.0-rc.105`) | Details |
+| --- | --- | --- | --- |
+| **Exact Phrase & Rust Code** | `xerj-org/xerj` (`537` `.rs` files, `21.4 MiB`, `300` queries) | Faster ingest (`5.21 s` vs `5.43 s`), **`0.9808` vs `0.6023`** exact-phrase MRR@10, **`2.31×`** higher symbol-word MRR@10 (`0.9215` vs `0.3990`), **`62×`** faster cold p50 (`2.7 ms` vs `167 ms`), **`26×`** less daemon RSS (`204 MiB` vs `5.21 GiB`). | [Report](benchmarks/vs-xerj/search-exact-phrase/README.md) |
+| **Perf-Gate & 120s Idle** | XERJ `gen_corpus.py` (`100.4 MiB` code+md parity / `200 MiB` smoke) | On code+md parity: **`1.76×`** faster ingest (`30.2 s` vs `53.2 s`), **`31%`** smaller durable disk (`133.6` vs `192.9 MiB`), **`4.1×`** faster uncached queries (`8.4` vs `34.0 ms`), **`7.3×`** less idle RSS (`47–48` vs `346 MiB`). | [Report](benchmarks/vs-xerj/perf-gate/README.md) |
+| **BEIR Public Retrieval** | `NFCorpus` (`3.6k`), `SciFact` (`5.2k`), `FiQA-2018` (`57.6k`) | **6-for-6 Lexical + Hybrid nDCG@10 sweep** (`pytrec_eval`). On `FiQA`: **`24.4×`** faster hybrid p50 (`65.1 ms` vs `1,588 ms`), **`+10.9%`** vector-only nDCG@10 (`0.4116` vs `0.3710`), **`3.0×–13.2×`** less hybrid daemon RSS. | [Report](benchmarks/vs-xerj/beir/README.md) |
+| **Linux Kernel (`v6.12`)** | `torvalds/linux` Featherweight (`7.1 MiB`, 5 rounds) & Welterweight (`182.6 MiB`) | Featherweight: **`3.35×`** faster ingest, **`-37%`** disk, **`200×`** faster exact phrase (`2.3` vs `454 ms`), **`23.6×`** fresher live `fsnotify` updates (`255` vs `6,005 ms`), **`1.000` vs `0.762`** conceptual MRR@10. Welterweight: **`5.59×`** less peak RSS (`1.66` vs `9.30 GiB`) and **`479×`** faster exact phrase (`25.4 ms` vs `12.2 s`); XERJ hybrid DNF'd under `6–8 GiB` caps (`16.4 GiB` uncapped). | [Report](benchmarks/vs-xerj/linux-kernel/README.md) |
+| **Home Turf (Repo + GitHub)** | `snissn/gomap` (`1.06 GiB`) + `500` GitHub issues/PRs (`2,274` comments) | **`6.19×`** faster ingest (`37.9 s` vs `234.6 s`), **`4.8×`/`9.0×`** smaller disk (`181.5/185.5` vs `871.4/1,668.4 MiB`), **`18.3×`** less daemon RSS (`153 MiB` vs `2.73 GiB`), **`18.3×`** faster code p50 (`6.6` vs `120 ms`), **`176×`** tighter GitHub p95 (`15.8` vs `2,786 ms`), **`0%` vs `20.8%`** bot leaks, **`11.3×`** leaner context. | [Report](benchmarks/vs-xerj/home-turf/README.md) |
+
+*Honest trade-offs:* XERJ remains faster at lexical-only ingest on small BEIR JSONL corpora (`1.1–2.8 s`), stores smaller lexical-only BEIR indexes and structured CSV/JSONL dumps, and leads warm cached single-index BM25 QPS at `183 MiB`. On the frozen benchmark binary (`3a9af51b`), XERJ also led Linux kernel `symbol_def` MRR@10 (`1.000` vs `0.6548`) via its AST symbol index; **#57** (`find_symbol` + pure-Go AST `repo_symbols` with `0` new embeddings) and **#56** (`response_mode="passage"`) have since merged to `main` to address that gap directly.
+
 ## Install
 
 Requires Go 1.26+.
