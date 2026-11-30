@@ -453,28 +453,47 @@ func searchTextWithBudgetRetry(col *collections.Collection, opts collections.Tex
 	if err == nil {
 		return resp, nil, nil
 	}
-	if opts.Phrase != nil ||
-		opts.QueryMode != collections.TextSearchQueryModeLiteral ||
-		opts.Operator != collections.TextSearchOperatorOR ||
-		!isLexicalBudgetError(err) {
+	if opts.Phrase != nil || opts.QueryMode != collections.TextSearchQueryModeLiteral || !isLexicalBudgetError(err) {
 		return resp, nil, err
 	}
-	andOpts := opts
-	andOpts.Operator = collections.TextSearchOperatorAND
-	andResp, andErr := col.SearchText(andOpts)
-	notes := []string{"lexical_or_budget_retried_with_and"}
-	if andErr == nil && len(andResp.Results) == 0 {
-		if filtered, ok := filterSingleDigitTokens(opts.Query); ok {
-			filtOpts := opts
-			filtOpts.Query = filtered
-			filtOpts.Operator = collections.TextSearchOperatorOR
-			if filtResp, filtErr := col.SearchText(filtOpts); filtErr == nil {
-				notes = append(notes, "lexical_or_budget_filtered_single_digit_tokens")
-				return filtResp, notes, nil
+	var notes []string
+	curResp, curErr := resp, err
+	if opts.QueryMode == collections.TextSearchQueryModeLiteral &&
+		opts.Operator == collections.TextSearchOperatorOR {
+		andOpts := opts
+		andOpts.Operator = collections.TextSearchOperatorAND
+		andResp, andErr := col.SearchText(andOpts)
+		notes = append(notes, "lexical_or_budget_retried_with_and")
+		if andErr == nil {
+			if len(andResp.Results) == 0 {
+				if filtered, ok := filterSingleDigitTokens(opts.Query); ok {
+					filtOpts := opts
+					filtOpts.Query = filtered
+					filtOpts.Operator = collections.TextSearchOperatorOR
+					if filtResp, filtErr := col.SearchText(filtOpts); filtErr == nil {
+						notes = append(notes, "lexical_or_budget_filtered_single_digit_tokens")
+						return filtResp, notes, nil
+					}
+				}
 			}
+			return andResp, notes, nil
+		}
+		curResp, curErr = andResp, andErr
+	}
+	if isLexicalBudgetError(curErr) {
+		expOpts := opts
+		expOpts.CandidateLimit = max(131072, opts.CandidateLimit*16)
+		expOpts.MaxPostingsScanned = max(2<<20, opts.MaxPostingsScanned*2)
+		if expOpts.CandidateLimit > opts.CandidateLimit || expOpts.MaxPostingsScanned > opts.MaxPostingsScanned {
+			expResp, expErr := col.SearchText(expOpts)
+			if expErr == nil {
+				notes = appendUniqueNotes(notes, "lexical_budget_retried_expanded")
+				return expResp, notes, nil
+			}
+			curResp, curErr = expResp, expErr
 		}
 	}
-	return andResp, notes, andErr
+	return curResp, notes, curErr
 }
 
 func searchHybridWithRetry(col *collections.Collection, opts collections.HybridSearchOptions) (collections.HybridSearchResponse, error) {
@@ -502,33 +521,58 @@ func searchHybridWithBudgetRetry(col *collections.Collection, opts collections.H
 	if err == nil {
 		return resp, nil, nil
 	}
-	if opts.Text == nil ||
-		opts.Text.Phrase != nil ||
-		opts.Text.QueryMode != collections.TextSearchQueryModeLiteral ||
-		opts.Text.Operator != collections.TextSearchOperatorOR ||
-		!isLexicalBudgetError(err) {
+	if opts.Text == nil || opts.Text.Phrase != nil || opts.Text.QueryMode != collections.TextSearchQueryModeLiteral || !isLexicalBudgetError(err) {
 		return resp, nil, err
 	}
-	andOpts := opts
-	andText := *opts.Text
-	andText.Operator = collections.TextSearchOperatorAND
-	andOpts.Text = &andText
-	andResp, andErr := searchHybridWithRetry(col, andOpts)
-	notes := []string{"lexical_or_budget_retried_with_and"}
-	if andErr == nil && andResp.Stats.TextCandidatesReturned == 0 {
-		if filtered, ok := filterSingleDigitTokens(opts.Text.Query); ok {
-			filtOpts := opts
-			filtText := *opts.Text
-			filtText.Query = filtered
-			filtText.Operator = collections.TextSearchOperatorOR
-			filtOpts.Text = &filtText
-			if filtResp, filtErr := searchHybridWithRetry(col, filtOpts); filtErr == nil {
-				notes = append(notes, "lexical_or_budget_filtered_single_digit_tokens")
-				return filtResp, notes, nil
+	var notes []string
+	curResp, curErr := resp, err
+	if opts.Text.QueryMode == collections.TextSearchQueryModeLiteral &&
+		opts.Text.Operator == collections.TextSearchOperatorOR {
+		andOpts := opts
+		andText := *opts.Text
+		andText.Operator = collections.TextSearchOperatorAND
+		andOpts.Text = &andText
+		andResp, andErr := searchHybridWithRetry(col, andOpts)
+		notes = append(notes, "lexical_or_budget_retried_with_and")
+		if andErr == nil {
+			if andResp.Stats.TextCandidatesReturned == 0 {
+				if filtered, ok := filterSingleDigitTokens(opts.Text.Query); ok {
+					filtOpts := opts
+					filtText := *opts.Text
+					filtText.Query = filtered
+					filtText.Operator = collections.TextSearchOperatorOR
+					filtOpts.Text = &filtText
+					if filtResp, filtErr := searchHybridWithRetry(col, filtOpts); filtErr == nil {
+						notes = append(notes, "lexical_or_budget_filtered_single_digit_tokens")
+						return filtResp, notes, nil
+					}
+				}
 			}
+			return andResp, notes, nil
+		}
+		curResp, curErr = andResp, andErr
+	}
+	if isLexicalBudgetError(curErr) {
+		// One bounded step-up retry for ubiquitous high-DF terms (e.g. searching
+		// a repo's own name). CandidateLimit=2048 maps to a 131,072 internal scan
+		// cap on current gomap while keeping normal queries on the compact 256
+		// Block-Max WAND fast path. Once gomap adds HybridTextQuery.ScanCandidateLimit,
+		// this retry can set ScanCandidateLimit directly while keeping CandidateLimit compact.
+		expOpts := opts
+		expText := *opts.Text
+		expText.CandidateLimit = max(2048, opts.Text.CandidateLimit*8)
+		expText.MaxPostingsScanned = max(2<<20, opts.Text.MaxPostingsScanned*2)
+		if expText.CandidateLimit > opts.Text.CandidateLimit || expText.MaxPostingsScanned > opts.Text.MaxPostingsScanned {
+			expOpts.Text = &expText
+			expResp, expErr := searchHybridWithRetry(col, expOpts)
+			if expErr == nil {
+				notes = appendUniqueNotes(notes, "lexical_budget_retried_expanded")
+				return expResp, notes, nil
+			}
+			curResp, curErr = expResp, expErr
 		}
 	}
-	return andResp, notes, andErr
+	return curResp, notes, curErr
 }
 
 func normalizeTopK(k int) int {
@@ -795,6 +839,7 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 	wg.Wait()
 	notes := appendUniqueNotes(nil, tNotes...)
 	lexicalFallback := false
+	vectorFallback := false
 	if vErr != nil {
 		if req.mode == "hybrid" && isColumnGraphRebuildNeededError(vErr) {
 			if tErr != nil {
@@ -807,7 +852,12 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 		}
 	}
 	if tErr != nil {
-		return collections.HybridSearchResponse{}, notes, tErr
+		if req.mode == "hybrid" && vErr == nil && isLexicalBudgetError(tErr) {
+			vectorFallback = true
+			notes = appendUniqueNotes(notes, "lexical_budget_exhausted_vector_fallback")
+		} else {
+			return collections.HybridSearchResponse{}, notes, tErr
+		}
 	}
 
 	type fusedEntry struct {
@@ -848,7 +898,7 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 			}
 		}
 		fusionTextOnly = len(tResp.Results)
-	} else if req.mode == "vector" {
+	} else if req.mode == "vector" || vectorFallback {
 		fused = make([]*fusedEntry, len(vecCands))
 		for i, vc := range vecCands {
 			fused[i] = &fusedEntry{

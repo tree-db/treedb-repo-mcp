@@ -31,6 +31,20 @@ func TestMemoryOnlyServerZeroRepo(t *testing.T) {
 
 	srv := mcpserver.NewMemoryOnly(st, memory.NewService(st))
 
+	// 0. initialize returns non-empty MCP instructions for memory-only mode.
+	rawInit, err := srv.HandleMessage(context.Background(), []byte(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`))
+	if err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	var initEnv struct {
+		Result struct {
+			Instructions string `json:"instructions"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rawInit, &initEnv); err != nil || initEnv.Result.Instructions == "" {
+		t.Fatalf("expected non-empty initialize instructions, got raw=%s err=%v", string(rawInit), err)
+	}
+
 	// 1. tools/list returns exactly the 8 memory tools.
 	rawList, err := srv.HandleMessage(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
 	if err != nil {

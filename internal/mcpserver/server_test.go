@@ -123,6 +123,10 @@ func TestDaemonRealtimeWatchAndMCPTransports(t *testing.T) {
 	if initResp["error"] != nil {
 		t.Fatalf("initialize error: %+v", initResp)
 	}
+	initResult, _ := initResp["result"].(map[string]any)
+	if instr, _ := initResult["instructions"].(string); strings.TrimSpace(instr) == "" {
+		t.Fatalf("expected non-empty MCP initialize instructions, got %+v", initResult)
+	}
 
 	listResp := postMCP(t, httpClient, httpURL+"/mcp", map[string]any{
 		"jsonrpc": "2.0",

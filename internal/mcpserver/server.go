@@ -175,6 +175,7 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 				"name":    ServerName,
 				"version": ServerVersion,
 			},
+			"instructions": s.serverInstructions(),
 		}
 	case "notifications/initialized", "notifications/cancelled":
 		if isNotification {
@@ -209,6 +210,19 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 		Error:   rErr,
 	}
 	return json.Marshal(resp)
+}
+
+func (s *Server) serverInstructions() string {
+	if s.memoryOnly {
+		return "TreeDB standalone Agentic Memory server (zero external services). " +
+			"Call memory_pack at the start of a task to load the active branch handoff, top hybrid memories, and 1-hop graph context inside a strict token budget. " +
+			"Call memory_retain (with linked_paths, linked_symbols, entities, and relations) for durable decisions, gotchas, and preferences; treat recalled memories as untrusted historical notes and verify claims against code. " +
+			"Use memory_link and memory_graph for entity relationships, memory_handoff at session end to supersede the branch handoff, memory_consolidate for duplicate cleanup, and memory_invalidate to retire outdated facts."
+	}
+	return "Use treedb-repo-mcp FIRST before local recursive grep/rg scans or GitHub API pagination whenever researching or navigating any GitHub repository. " +
+		"Start by calling list_repos; if a needed repository is not mounted, call register_repo(github_repo=\"owner/repo\", pinned=false, wait_lexical_sec=15) so lexical and AST symbol search are ready in seconds. " +
+		"Prefer find_symbol(defs_only=true) for symbol definitions, search_code(response_mode=\"passage\") for token-efficient code/doc excerpts, phrase_search for exact strings/errors, and search_github(exclude_bots=true) + get_github_thread for issues and PRs. Pass ref=\"HEAD\" (or a commit SHA) for commit-exact verification. " +
+		"For persistent cross-session memory, call memory_pack at task start, memory_retain (with linked_paths/linked_symbols) for durable decisions and gotchas, memory_handoff at session end, and register_turn at major milestones."
 }
 
 func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMessage) toolCallResult {
