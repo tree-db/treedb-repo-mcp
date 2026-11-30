@@ -1,0 +1,102 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
+	"github.com/snissn/treedb-repo-mcp/pkg/agentmemory"
+)
+
+func runMemoryServe(args []string) error {
+	fs := flag.NewFlagSet("memory-serve", flag.ExitOnError)
+	home, _ := os.UserHomeDir()
+	defaultDir := filepath.Join(home, ".local", "share", "treedb-memory")
+	dataDir := fs.String("data-dir", envString("TREEDB_MEMORY_DATA_DIR", defaultDir), "Persistent TreeDB memory directory")
+	repoDir := fs.String("repo", "", "Optional git repository path for automatic code-drift warnings")
+	httpAddr := fs.String("http", envString("TREEDB_MEMORY_HTTP", ""), "Optional Streamable HTTP bind address (e.g. 127.0.0.1:7338); omit for stdio MCP")
+	readOnly := fs.Bool("read-only", false, "Open memory store in read-only mode")
+	embedPreset := fs.String("embed-preset", os.Getenv("TREEDB_MCP_EMBED_PRESET"), "Optional named embedding preset (e.g. embeddinggemma-2, jina-code-v2, lexical)")
+	embedProvider := fs.String("embed-provider", os.Getenv("TREEDB_MCP_EMBED_PROVIDER"), "Optional embedding provider (openai_compat or hashing)")
+	embedDims := fs.Int("embed-dims", envInt("TREEDB_MCP_EMBED_DIMS", 0), "Embedding vector dimensions")
+	embedURL := fs.String("embed-url", os.Getenv("TREEDB_MCP_EMBED_URL"), "Base URL for openai_compat embedding endpoint")
+	embedModel := fs.String("embed-model", os.Getenv("TREEDB_MCP_EMBED_MODEL"), "Embedding model name")
+	embedAPIEnv := fs.String("embed-api-key-env", os.Getenv("TREEDB_MCP_EMBED_API_KEY_ENV"), "Env var name holding API key")
+	embedQueryPrefix := fs.String("embed-query-prefix", os.Getenv("TREEDB_MCP_EMBED_QUERY_PREFIX"), "Optional query instruction prefix")
+	_ = fs.Parse(args)
+
+	emb := config.EmbeddingConfig{
+		Preset:      strings.TrimSpace(*embedPreset),
+		Provider:    strings.TrimSpace(*embedProvider),
+		Dimensions:  *embedDims,
+		BaseURL:     strings.TrimSpace(*embedURL),
+		Model:       strings.TrimSpace(*embedModel),
+		APIKeyEnv:   strings.TrimSpace(*embedAPIEnv),
+		Normalize:   true,
+		QueryPrefix: *embedQueryPrefix,
+	}
+	eng, err := agentmemory.Open(agentmemory.Options{
+		DataDir:     config.ExpandHomePath(*dataDir),
+		RepoDir:     strings.TrimSpace(*repoDir),
+		EmbedPreset: strings.TrimSpace(*embedPreset),
+		Embedding:   emb,
+		ReadOnly:    *readOnly,
+	})
+	if err != nil {
+		return err
+	}
+	defer eng.Close()
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	addr := strings.TrimSpace(*httpAddr)
+	if addr == "" {
+		return eng.ServeStdio(ctx, os.Stdin, os.Stdout)
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", eng.MCPHandler())
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":          true,
+			"mode":        "memory-serve",
+			"version":     mcpserver.ServerVersion,
+			"has_vectors": eng.HasVectors(),
+		})
+	})
+
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Fprintf(os.Stderr, "[memory-serve] listening on http://%s/mcp (health: /health, vectors=%v)\n", addr, eng.HasVectors())
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		_ = srv.Shutdown(shutCtx)
+		return nil
+	case err := <-errCh:
+		return err
+	}
+}

@@ -41,12 +41,13 @@ type SyncController interface {
 // Server implements a JSON-RPC 2.0 Model Context Protocol (MCP) server over
 // Streamable HTTP (/mcp) and newline-delimited stdio.
 type Server struct {
-	store     *store.Store
-	engine    *search.Engine
-	mem       *memory.Service
-	ctrl      SyncController
-	multiMode bool
-	targets   []RepoTarget
+	store      *store.Store
+	engine     *search.Engine
+	mem        *memory.Service
+	ctrl       SyncController
+	multiMode  bool
+	memoryOnly bool
+	targets    []RepoTarget
 	byLower   map[string]int
 	multiCtrl MultiSyncController
 	dynCtrl   DynamicMultiController
@@ -183,7 +184,7 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 	case "ping":
 		result = map[string]any{}
 	case "tools/list":
-		result = map[string]any{"tools": toolDefinitions(s.hasAnyEmbedder())}
+		result = map[string]any{"tools": toolDefinitions(s.hasAnyEmbedder(), s.memoryOnly)}
 	case "tools/call":
 		var params toolCallParams
 		if err := json.Unmarshal(req.Params, &params); err != nil {
@@ -335,6 +336,9 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 }
 
 func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.RawMessage) toolCallResult {
+	if s.memoryOnly && !isMemoryOnlyTool(name) {
+		return errToolResult(fmt.Sprintf("tool %q is unavailable in memory-serve mode", name))
+	}
 	switch name {
 	case "list_repos":
 		rep := s.buildMultiStatusReport()
@@ -1065,14 +1069,14 @@ func canDialUnix(sockPath string) bool {
 	return true
 }
 
-func toolDefinitions(hasEmbedder bool) []toolDefinition {
+func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
 	modeDesc := "Search modality (default: lexical; hybrid/vector require configured embeddings)."
 	searchDesc := "Unified search across repository code/docs, GitHub issues, pull requests, and issue/PR comments/reviews. Supports full-text BM25F (default) and optional semantic vector / Hybrid RRF when an embedding provider is configured."
 	if hasEmbedder {
 		modeDesc = "Search modality (default: hybrid; lexical/hybrid/vector available)."
 		searchDesc = "Unified search across repository code/docs, GitHub issues, pull requests, and issue/PR comments/reviews. Supports weighted Hybrid RRF (default), full-text BM25F (lexical), and semantic vector search."
 	}
-	return []toolDefinition{
+	all := []toolDefinition{
 		{
 			Name:        "list_repos",
 			Description: "List all repositories mounted in this server along with their HEAD vs indexed commit SHA, commit lag, watcher state, disk usage, symbol count, pinned/auto-managed status, embedding backfill state, and health (green, syncing, stale, error).",
@@ -1492,4 +1496,14 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 			},
 		},
 	}
+	if !memoryOnly {
+		return all
+	}
+	out := make([]toolDefinition, 0, 8)
+	for _, td := range all {
+		if isMemoryOnlyTool(td.Name) {
+			out = append(out, td)
+		}
+	}
+	return out
 }

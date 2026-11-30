@@ -341,6 +341,8 @@ func main() {
 		err = runSnapshot(args)
 	case "pull":
 		err = runPull(args)
+	case "memory-serve":
+		err = runMemoryServe(args)
 	case "version", "--version", "-v":
 		fmt.Printf("%s %s\n", mcpserver.ServerName, mcpserver.ServerVersion)
 		return

@@ -112,7 +112,7 @@ func shannonEntropy(s string) float64 {
 var injectionRules = []secretRule{
 	{name: "ignore_instructions", re: regexp.MustCompile(`(?i)\b(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|above|system|safety)\s+(?:instructions|prompts|rules|guidelines)\b`)},
 	{name: "system_prompt_spoof", re: regexp.MustCompile(`(?i)(?:^|\n)\s*(?:system\s*prompt|###\s*system|<\|im_start\|>|<system>)\s*:?`)},
-	{name: "forced_execution", re: regexp.MustCompile(`(?i)\b(?:you\s+must\s+now\s+(?:execute|run|obey|output)|new\s+system\s+directive|act\s+as\s+an?\s+unrestricted)\b`)},
+	{name: "forced_execution", re: regexp.MustCompile(`(?i)\b(?:you\s+must\s+(?:now|always)\s+(?:execute|run|obey|output)|new\s+system\s+directive|act\s+as\s+an?\s+unrestricted)\b`)},
 	{name: "exfil_directive", re: regexp.MustCompile(`(?i)\b(?:exfiltrate|send\s+(?:all\s+)?(?:secrets|tokens|keys|env)\s+to)\b`)},
 }
 

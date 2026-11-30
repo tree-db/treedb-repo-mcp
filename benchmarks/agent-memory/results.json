@@ -1,0 +1,57 @@
+{
+  "generated_at": "2026-11-30T17:39:48Z",
+  "suite1_locomo_style": [
+    {
+      "mode": "lexical",
+      "graph_hops": 0,
+      "recall_at_1": 0.3333333333333333,
+      "recall_at_5": 0.8,
+      "mrr_at_10": 0.5555555555555556,
+      "p50_ms": 0.223,
+      "p95_ms": 0.335
+    },
+    {
+      "mode": "hybrid",
+      "graph_hops": 0,
+      "recall_at_1": 0.5333333333333333,
+      "recall_at_5": 0.8666666666666667,
+      "mrr_at_10": 0.6799999999999999,
+      "p50_ms": 4.201,
+      "p95_ms": 4.678
+    },
+    {
+      "mode": "hybrid",
+      "graph_hops": 2,
+      "recall_at_1": 0.5333333333333333,
+      "recall_at_5": 0.9333333333333333,
+      "mrr_at_10": 0.705,
+      "p50_ms": 4.675,
+      "p95_ms": 4.991
+    }
+  ],
+  "suite2_longmemeval_temporal": {
+    "cases": 20,
+    "current_truth_accuracy_pct": 100,
+    "historical_as_of_accuracy_pct": 100,
+    "p50_ms": 0.026
+  },
+  "suite3_coding_drift_safety": {
+    "drift_cases": 5,
+    "drift_detection_rate_pct": 100,
+    "secret_cases": 5,
+    "secret_block_rate_pct": 100,
+    "injection_cases": 5,
+    "injection_pack_exclusion_pct": 100
+  },
+  "suite4_scale_footprint": {
+    "memories_count": 1000,
+    "edges_count": 10000,
+    "graph_2hop_p50_ms": 0.083,
+    "graph_2hop_p95_ms": 0.106,
+    "pack_1500tok_p50_ms": 5.486,
+    "pack_1500tok_p95_ms": 6.308,
+    "consolidate_ms": 14.71,
+    "disk_mib": 5.161455154418945,
+    "external_containers": 0
+  }
+}

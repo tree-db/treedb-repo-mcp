@@ -1096,6 +1096,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 				Text: &collections.HybridTextQuery{
 					IndexName:          store.TextIndexName,
 					Query:              q,
+					QueryMode:          collections.TextSearchQueryModeLiteral,
 					Operator:           collections.TextSearchOperatorOR,
 					Fuzzy:              collections.TextSearchFuzzyAuto,
 					CandidateLimit:     4096,
