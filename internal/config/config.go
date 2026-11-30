@@ -37,6 +37,8 @@ const (
 type EmbeddingConfig struct {
 	Preset           string            `json:"preset,omitempty"`
 	Provider         string            `json:"provider,omitempty"`
+	Managed          bool              `json:"managed,omitempty"`
+	IdleTTL          string            `json:"idle_ttl,omitempty"`
 	Dimensions       int               `json:"dimensions,omitempty"`
 	BaseURL          string            `json:"base_url,omitempty"`
 	Model            string            `json:"model,omitempty"`
@@ -80,6 +82,15 @@ func (e EmbeddingConfig) Validate() error {
 	if e.MaxContextTokens < 0 {
 		return fmt.Errorf("embedding max_context_tokens must be >= 0, got %d", e.MaxContextTokens)
 	}
+	if strings.TrimSpace(e.IdleTTL) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(e.IdleTTL))
+		if err != nil {
+			return fmt.Errorf("invalid embedding idle_ttl %q: %w", e.IdleTTL, err)
+		}
+		if d < 0 {
+			return fmt.Errorf("embedding idle_ttl must be >= 0, got %q", e.IdleTTL)
+		}
+	}
 	switch strings.ToLower(strings.TrimSpace(e.EncodingFormat)) {
 	case "", EncodingFormatFloat, EncodingFormatBase64:
 	default:
@@ -108,8 +119,14 @@ func (e EmbeddingConfig) Fingerprint() string {
 		return fmt.Sprintf("v1|hashing|%d", e.Dimensions)
 	}
 	var b strings.Builder
+	baseURLForHash := strings.TrimSpace(e.BaseURL)
+	if provider == "managed_llama" {
+		// Managed local llama-server binds an ephemeral loopback port per wake;
+		// keep Fingerprint stable across daemon restarts and idle auto-sleep.
+		baseURLForHash = ""
+	}
 	fmt.Fprintf(&b, "provider=%s\ndimensions=%d\nmodel=%s\nbase_url=%s\nnormalize=%t\nsend_dimensions=%t\nquery_prefix=%s\n",
-		provider, e.Dimensions, strings.TrimSpace(e.Model), strings.TrimSpace(e.BaseURL), e.Normalize, e.SendDimensions, e.QueryPrefix)
+		provider, e.Dimensions, strings.TrimSpace(e.Model), baseURLForHash, e.Normalize, e.SendDimensions, e.QueryPrefix)
 	if len(e.ExtraOptions) > 0 {
 		keys := make([]string, 0, len(e.ExtraOptions))
 		for k := range e.ExtraOptions {
@@ -157,6 +174,28 @@ func (e EmbeddingConfig) OptionsMap() map[string]string {
 	}
 	if e.SendDimensions {
 		opts["send_dimensions"] = "true"
+	}
+	if provider == "managed_llama" {
+		if strings.TrimSpace(e.Preset) != "" {
+			opts["preset"] = strings.TrimSpace(e.Preset)
+			if p, ok := LookupEmbedPreset(e.Preset); ok {
+				if p.HuggingFaceRepo != "" && strings.TrimSpace(opts["hf_repo"]) == "" {
+					opts["hf_repo"] = p.HuggingFaceRepo
+				}
+				if p.ArtifactFile != "" && strings.TrimSpace(opts["artifact_file"]) == "" {
+					opts["artifact_file"] = p.ArtifactFile
+				}
+				if p.Pooling != "" && strings.TrimSpace(opts["pooling"]) == "" {
+					opts["pooling"] = p.Pooling
+				}
+			}
+		}
+		if strings.TrimSpace(e.IdleTTL) != "" {
+			opts["idle_ttl"] = strings.TrimSpace(e.IdleTTL)
+		}
+		if e.MaxContextTokens > 0 {
+			opts["max_context_tokens"] = fmt.Sprintf("%d", e.MaxContextTokens)
+		}
 	}
 	switch strings.ToLower(strings.TrimSpace(e.EncodingFormat)) {
 	case EncodingFormatBase64:

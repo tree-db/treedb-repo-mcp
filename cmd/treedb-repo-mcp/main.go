@@ -17,6 +17,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/localembed"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -46,6 +47,8 @@ type commonFlags struct {
 	durabilityProfile   string
 	embedPreset         string
 	embedProvider       string
+	embedManaged        bool
+	embedIdleTTL        string
 	embedDims           int
 	embedURL            string
 	embedModel          string
@@ -81,8 +84,10 @@ func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.excludeExt, "exclude-ext", "", "Comma-separated extra extensions to exclude")
 	fs.StringVar(&f.botLogins, "bot-login", "", "Comma-separated extra GitHub logins to treat as bots")
 	fs.StringVar(&f.durabilityProfile, "durability-profile", envString("TREEDB_MCP_DURABILITY_PROFILE", config.DurabilityProfileAuto), "TreeDB durability profile (auto, command_wal_durable, or no_wal_fast)")
-	fs.StringVar(&f.embedPreset, "embed-preset", os.Getenv("TREEDB_MCP_EMBED_PRESET"), "Named embedding preset (e.g. default, embeddinggemma-2, embeddinggemma-2-256, jina-code-v2, jina-code-v2-onnx, qwen3-embedding-0.6b, bge-m3, lexical)")
-	fs.StringVar(&f.embedProvider, "embed-provider", os.Getenv("TREEDB_MCP_EMBED_PROVIDER"), "Optional TreeDB embedding provider (openai_compat or hashing)")
+	fs.StringVar(&f.embedPreset, "embed-preset", os.Getenv("TREEDB_MCP_EMBED_PRESET"), "Named embedding preset (e.g. auto, default, embeddinggemma-2, embeddinggemma-2-256, jina-code-v2, jina-code-v2-onnx, qwen3-embedding-0.6b, bge-m3, lexical)")
+	fs.StringVar(&f.embedProvider, "embed-provider", os.Getenv("TREEDB_MCP_EMBED_PROVIDER"), "Optional TreeDB embedding provider (openai_compat, managed_llama, or hashing)")
+	fs.BoolVar(&f.embedManaged, "embed-managed", envBool("TREEDB_MCP_EMBED_MANAGED", false), "Auto-provision and manage a local llama-server child process (Metal GPU on Apple Silicon, CPU elsewhere) with idle auto-sleep")
+	fs.StringVar(&f.embedIdleTTL, "embed-idle-ttl", envString("TREEDB_MCP_EMBED_IDLE_TTL", "5m"), "Idle auto-sleep timeout for managed local llama-server (0 disables auto-sleep)")
 	fs.IntVar(&f.embedDims, "embed-dims", envInt("TREEDB_MCP_EMBED_DIMS", 0), "Embedding vector dimensions (required when --embed-provider is set)")
 	fs.StringVar(&f.embedURL, "embed-url", os.Getenv("TREEDB_MCP_EMBED_URL"), "Base URL for openai_compat embedding endpoint")
 	fs.StringVar(&f.embedModel, "embed-model", os.Getenv("TREEDB_MCP_EMBED_MODEL"), "Embedding model name for openai_compat")
@@ -114,6 +119,18 @@ func envInt(key string, def int) int {
 		return def
 	}
 	return n
+}
+
+func envBool(key string, def bool) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return def
+	}
 }
 
 func splitCSV(raw string) []string {
@@ -181,10 +198,16 @@ func (f commonFlags) toConfig() (config.Config, error) {
 		cfg.BotLogins = append(cfg.BotLogins, bots...)
 	}
 	cfg.DurabilityProfile = strings.TrimSpace(f.durabilityProfile)
-	if strings.TrimSpace(f.embedPreset) != "" || strings.TrimSpace(f.embedProvider) != "" {
+	if strings.TrimSpace(f.embedPreset) != "" || strings.TrimSpace(f.embedProvider) != "" || f.embedManaged {
+		preset := strings.TrimSpace(f.embedPreset)
+		if preset == "" && f.embedManaged && strings.TrimSpace(f.embedProvider) == "" {
+			preset = config.DefaultEmbedPreset
+		}
 		cfg.Embedding = config.EmbeddingConfig{
-			Preset:           strings.TrimSpace(f.embedPreset),
+			Preset:           preset,
 			Provider:         strings.TrimSpace(f.embedProvider),
+			Managed:          f.embedManaged,
+			IdleTTL:          strings.TrimSpace(f.embedIdleTTL),
 			Dimensions:       f.embedDims,
 			BaseURL:          strings.TrimSpace(f.embedURL),
 			Model:            strings.TrimSpace(f.embedModel),
@@ -197,12 +220,12 @@ func (f commonFlags) toConfig() (config.Config, error) {
 			MaxContextTokens: f.embedMaxTokens,
 			QueryPrefix:      f.embedQueryPrefix,
 		}
-		if strings.TrimSpace(f.embedPreset) != "" {
+		if preset != "" {
 			// When preset is used with default embedBatch (128), let the preset set its tuned batch size.
 			if f.embedBatch == config.DefaultOpenAICompatBatchSize && os.Getenv("TREEDB_MCP_EMBED_BATCH_SIZE") == "" {
 				cfg.Embedding.BatchSize = 0
 			}
-			if err := config.ApplyEmbedPreset(&cfg.Embedding, f.embedPreset); err != nil {
+			if err := config.ApplyEmbedPreset(&cfg.Embedding, preset); err != nil {
 				return config.Config{}, err
 			}
 		}
@@ -312,6 +335,7 @@ Commands:
 }
 
 func main() {
+	defer localembed.DefaultManager().Shutdown()
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
@@ -337,6 +361,8 @@ func main() {
 		err = runStatus(args)
 	case "embed-presets":
 		err = runEmbedPresets(args)
+	case "embed-warmup":
+		err = runEmbedWarmup(args)
 	case "snapshot":
 		err = runSnapshot(args)
 	case "pull":

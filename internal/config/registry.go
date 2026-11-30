@@ -932,6 +932,18 @@ func setEmbeddingTOMLKey(e *EmbeddingConfig, key, valRaw string) error {
 			return fmt.Errorf("provider: %w", err)
 		}
 		e.Provider = v
+	case "managed":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("managed: %w", err)
+		}
+		e.Managed = v
+	case "idle_ttl":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("idle_ttl: %w", err)
+		}
+		e.IdleTTL = v
 	case "dimensions":
 		v, err := parseTOMLInt64(valRaw)
 		if err != nil {
@@ -1300,7 +1312,15 @@ func writeEmbeddingTOML(b *strings.Builder, e EmbeddingConfig) {
 	if strings.TrimSpace(e.Preset) != "" {
 		fmt.Fprintf(b, "preset = %s\n", strconv.Quote(strings.TrimSpace(e.Preset)))
 	}
-	fmt.Fprintf(b, "provider = %s\n", strconv.Quote(strings.TrimSpace(e.Provider)))
+	if strings.TrimSpace(e.Provider) != "" {
+		fmt.Fprintf(b, "provider = %s\n", strconv.Quote(strings.TrimSpace(e.Provider)))
+	}
+	if e.Managed {
+		fmt.Fprintf(b, "managed = %t\n", e.Managed)
+	}
+	if strings.TrimSpace(e.IdleTTL) != "" {
+		fmt.Fprintf(b, "idle_ttl = %s\n", strconv.Quote(strings.TrimSpace(e.IdleTTL)))
+	}
 	if e.Dimensions > 0 {
 		fmt.Fprintf(b, "dimensions = %d\n", e.Dimensions)
 	}

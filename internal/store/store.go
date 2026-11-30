@@ -19,6 +19,7 @@ import (
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	_ "github.com/snissn/treedb-repo-mcp/internal/localembed"
 )
 
 const (

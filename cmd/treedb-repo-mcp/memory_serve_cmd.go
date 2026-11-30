@@ -25,8 +25,10 @@ func runMemoryServe(args []string) error {
 	repoDir := fs.String("repo", "", "Optional git repository path for automatic code-drift warnings")
 	httpAddr := fs.String("http", envString("TREEDB_MEMORY_HTTP", ""), "Optional Streamable HTTP bind address (e.g. 127.0.0.1:7338); omit for stdio MCP")
 	readOnly := fs.Bool("read-only", false, "Open memory store in read-only mode")
-	embedPreset := fs.String("embed-preset", os.Getenv("TREEDB_MCP_EMBED_PRESET"), "Optional named embedding preset (e.g. embeddinggemma-2, jina-code-v2, lexical)")
-	embedProvider := fs.String("embed-provider", os.Getenv("TREEDB_MCP_EMBED_PROVIDER"), "Optional embedding provider (openai_compat or hashing)")
+	embedPreset := fs.String("embed-preset", os.Getenv("TREEDB_MCP_EMBED_PRESET"), "Optional named embedding preset (e.g. auto, embeddinggemma-2, jina-code-v2, lexical)")
+	embedProvider := fs.String("embed-provider", os.Getenv("TREEDB_MCP_EMBED_PROVIDER"), "Optional embedding provider (openai_compat, managed_llama, or hashing)")
+	embedManaged := fs.Bool("embed-managed", envBool("TREEDB_MCP_EMBED_MANAGED", false), "Auto-provision and manage a local llama-server child process (Metal GPU on Apple Silicon)")
+	embedIdleTTL := fs.String("embed-idle-ttl", envString("TREEDB_MCP_EMBED_IDLE_TTL", "5m"), "Idle auto-sleep timeout for managed local llama-server")
 	embedDims := fs.Int("embed-dims", envInt("TREEDB_MCP_EMBED_DIMS", 0), "Embedding vector dimensions")
 	embedURL := fs.String("embed-url", os.Getenv("TREEDB_MCP_EMBED_URL"), "Base URL for openai_compat embedding endpoint")
 	embedModel := fs.String("embed-model", os.Getenv("TREEDB_MCP_EMBED_MODEL"), "Embedding model name")
@@ -34,9 +36,15 @@ func runMemoryServe(args []string) error {
 	embedQueryPrefix := fs.String("embed-query-prefix", os.Getenv("TREEDB_MCP_EMBED_QUERY_PREFIX"), "Optional query instruction prefix")
 	_ = fs.Parse(args)
 
+	preset := strings.TrimSpace(*embedPreset)
+	if preset == "" && *embedManaged && strings.TrimSpace(*embedProvider) == "" {
+		preset = config.DefaultEmbedPreset
+	}
 	emb := config.EmbeddingConfig{
-		Preset:      strings.TrimSpace(*embedPreset),
+		Preset:      preset,
 		Provider:    strings.TrimSpace(*embedProvider),
+		Managed:     *embedManaged,
+		IdleTTL:     strings.TrimSpace(*embedIdleTTL),
 		Dimensions:  *embedDims,
 		BaseURL:     strings.TrimSpace(*embedURL),
 		Model:       strings.TrimSpace(*embedModel),
@@ -47,7 +55,7 @@ func runMemoryServe(args []string) error {
 	eng, err := agentmemory.Open(agentmemory.Options{
 		DataDir:     config.ExpandHomePath(*dataDir),
 		RepoDir:     strings.TrimSpace(*repoDir),
-		EmbedPreset: strings.TrimSpace(*embedPreset),
+		EmbedPreset: preset,
 		Embedding:   emb,
 		ReadOnly:    *readOnly,
 	})

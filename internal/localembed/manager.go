@@ -1,0 +1,625 @@
+package localembed
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	DefaultIdleTTL = 5 * time.Minute
+)
+
+// Spec defines a managed local llama-server embedding configuration.
+type Spec struct {
+	Preset          string
+	Model           string
+	HuggingFaceRepo string
+	ArtifactFile    string
+	ExpectedSHA256  string
+	Pooling         string // "mean" (default) or "last"
+	ContextTokens   int
+	Dimensions      int
+	SendDimensions  bool
+	Normalize       bool
+	BatchSize       int
+	IdleTTL         time.Duration
+	CacheDir        string
+	UseGPU          *bool // nil => auto (true on darwin/arm64, false otherwise)
+}
+
+func (s Spec) effectivePooling() string {
+	switch strings.ToLower(strings.TrimSpace(s.Pooling)) {
+	case "last":
+		return "last"
+	default:
+		return "mean"
+	}
+}
+
+func (s Spec) effectiveContextTokens() int {
+	if s.ContextTokens > 0 {
+		return s.ContextTokens
+	}
+	return 4096
+}
+
+func (s Spec) effectiveBatchSize() int {
+	if s.BatchSize > 0 {
+		return s.BatchSize
+	}
+	return 16
+}
+
+func (s Spec) effectiveUseGPU() bool {
+	if s.UseGPU != nil {
+		return *s.UseGPU
+	}
+	return runtime.GOOS == "darwin" && runtime.GOARCH == "arm64"
+}
+
+func (s Spec) instanceKey() string {
+	artifact := strings.TrimSpace(s.ArtifactFile)
+	if artifact == "" {
+		artifact = strings.TrimSpace(s.Model)
+	}
+	return fmt.Sprintf("%s|%s|%d|%t|%s",
+		artifact, s.effectivePooling(), s.effectiveContextTokens(), s.effectiveUseGPU(), strings.TrimSpace(s.CacheDir))
+}
+
+// InstanceStatus reports the live runtime state of a managed llama-server child.
+type InstanceStatus struct {
+	Preset    string `json:"preset,omitempty"`
+	Model     string `json:"model"`
+	Backend   string `json:"backend"` // "metal" or "cpu"
+	State     string `json:"state"`   // "running" or "sleeping"
+	PID       int    `json:"pid,omitempty"`
+	WakeCount int    `json:"wake_count"`
+	IdleTTL   string `json:"idle_ttl,omitempty"`
+}
+
+type managedInstance struct {
+	key  string
+	spec Spec
+
+	mu        sync.Mutex
+	cmd       *exec.Cmd
+	exitCh    <-chan error
+	baseURL   string
+	pid       int
+	inFlight  int
+	wakeCount int
+	idleTimer *time.Timer
+	starting  bool
+	startCond *sync.Cond
+	lastErr   error
+	closed    bool
+}
+
+// Manager supervises lazy-started, idle-sleeping llama-server child processes
+// shared across all collections and repositories in the current process.
+type Manager struct {
+	mu         sync.Mutex
+	instances  map[string]*managedInstance
+	httpClient *http.Client
+}
+
+var (
+	defaultMgrOnce sync.Once
+	defaultMgr     *Manager
+)
+
+// DefaultManager returns the process-wide managed llama-server supervisor.
+func DefaultManager() *Manager {
+	defaultMgrOnce.Do(func() {
+		defaultMgr = NewManager()
+	})
+	return defaultMgr
+}
+
+// NewManager creates an isolated managed llama-server supervisor (useful for tests).
+func NewManager() *Manager {
+	return &Manager{
+		instances: make(map[string]*managedInstance),
+		httpClient: &http.Client{
+			Timeout: 120 * time.Second,
+		},
+	}
+}
+
+func (m *Manager) getOrCreate(spec Spec) *managedInstance {
+	key := spec.instanceKey()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if inst, ok := m.instances[key]; ok {
+		return inst
+	}
+	inst := &managedInstance{
+		key:  key,
+		spec: spec,
+	}
+	inst.startCond = sync.NewCond(&inst.mu)
+	m.instances[key] = inst
+	return inst
+}
+
+// Warmup downloads assets (if needed) and starts the managed llama-server so it
+// is ready for immediate queries.
+func (m *Manager) Warmup(ctx context.Context, spec Spec) (InstanceStatus, error) {
+	inst := m.getOrCreate(spec)
+	if _, err := m.ensureAwake(ctx, inst); err != nil {
+		return InstanceStatus{}, err
+	}
+	inst.mu.Lock()
+	inst.resetIdleTimerLocked(m)
+	st := inst.statusLocked()
+	inst.mu.Unlock()
+	return st, nil
+}
+
+// Embed generates embeddings for texts using the managed llama-server, lazily
+// starting or waking it if sleeping and resetting the idle auto-sleep timer.
+func (m *Manager) Embed(ctx context.Context, spec Spec, texts []string) ([][]float32, error) {
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	inst := m.getOrCreate(spec)
+	baseURL, err := m.acquireForRequest(ctx, inst)
+	if err != nil {
+		return nil, err
+	}
+	defer m.releaseAfterRequest(inst)
+
+	batchSize := spec.effectiveBatchSize()
+	out := make([][]float32, 0, len(texts))
+	modelName := strings.TrimSpace(spec.Model)
+	if modelName == "" {
+		modelName = filepath.Base(spec.ArtifactFile)
+	}
+	for start := 0; start < len(texts); start += batchSize {
+		end := start + batchSize
+		if end > len(texts) {
+			end = len(texts)
+		}
+		vecs, err := m.postEmbeddings(ctx, baseURL, modelName, texts[start:end], spec)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, vecs...)
+	}
+	return out, nil
+}
+
+// Status returns a snapshot of all managed embedder instances.
+func (m *Manager) Status() []InstanceStatus {
+	m.mu.Lock()
+	insts := make([]*managedInstance, 0, len(m.instances))
+	for _, inst := range m.instances {
+		insts = append(insts, inst)
+	}
+	m.mu.Unlock()
+
+	out := make([]InstanceStatus, 0, len(insts))
+	for _, inst := range insts {
+		inst.mu.Lock()
+		out = append(out, inst.statusLocked())
+		inst.mu.Unlock()
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Model < out[j].Model })
+	return out
+}
+
+// Shutdown cleanly terminates all managed llama-server child processes.
+func (m *Manager) Shutdown() {
+	m.mu.Lock()
+	insts := make([]*managedInstance, 0, len(m.instances))
+	for _, inst := range m.instances {
+		insts = append(insts, inst)
+	}
+	m.mu.Unlock()
+
+	for _, inst := range insts {
+		inst.mu.Lock()
+		inst.closed = true
+		if inst.idleTimer != nil {
+			inst.idleTimer.Stop()
+			inst.idleTimer = nil
+		}
+		cmd := inst.cmd
+		exitCh := inst.exitCh
+		inst.cmd = nil
+		inst.exitCh = nil
+		inst.baseURL = ""
+		inst.pid = 0
+		inst.mu.Unlock()
+		terminateCmd(cmd, exitCh)
+	}
+}
+
+func (inst *managedInstance) statusLocked() InstanceStatus {
+	backend := "cpu"
+	if inst.spec.effectiveUseGPU() {
+		backend = "metal"
+	}
+	state := "sleeping"
+	if inst.cmd != nil && inst.baseURL != "" {
+		state = "running"
+	}
+	ttlStr := ""
+	if inst.spec.IdleTTL > 0 {
+		ttlStr = inst.spec.IdleTTL.String()
+	}
+	return InstanceStatus{
+		Preset:    inst.spec.Preset,
+		Model:     inst.spec.Model,
+		Backend:   backend,
+		State:     state,
+		PID:       inst.pid,
+		WakeCount: inst.wakeCount,
+		IdleTTL:   ttlStr,
+	}
+}
+
+func (m *Manager) acquireForRequest(ctx context.Context, inst *managedInstance) (string, error) {
+	url, err := m.ensureAwake(ctx, inst)
+	if err != nil {
+		return "", err
+	}
+	inst.mu.Lock()
+	if inst.idleTimer != nil {
+		inst.idleTimer.Stop()
+		inst.idleTimer = nil
+	}
+	inst.inFlight++
+	inst.mu.Unlock()
+	return url, nil
+}
+
+func (m *Manager) releaseAfterRequest(inst *managedInstance) {
+	inst.mu.Lock()
+	if inst.inFlight > 0 {
+		inst.inFlight--
+	}
+	if inst.inFlight == 0 && !inst.closed {
+		inst.resetIdleTimerLocked(m)
+	}
+	inst.mu.Unlock()
+}
+
+func (inst *managedInstance) resetIdleTimerLocked(m *Manager) {
+	if inst.idleTimer != nil {
+		inst.idleTimer.Stop()
+		inst.idleTimer = nil
+	}
+	ttl := inst.spec.IdleTTL
+	if ttl <= 0 || inst.closed || inst.cmd == nil {
+		return
+	}
+	inst.idleTimer = time.AfterFunc(ttl, func() {
+		inst.mu.Lock()
+		if inst.inFlight > 0 || inst.closed || inst.cmd == nil {
+			inst.mu.Unlock()
+			return
+		}
+		cmd := inst.cmd
+		exitCh := inst.exitCh
+		inst.cmd = nil
+		inst.exitCh = nil
+		inst.baseURL = ""
+		inst.pid = 0
+		inst.idleTimer = nil
+		inst.mu.Unlock()
+		terminateCmd(cmd, exitCh)
+	})
+}
+
+func (m *Manager) ensureAwake(ctx context.Context, inst *managedInstance) (string, error) {
+	inst.mu.Lock()
+	for {
+		if inst.closed {
+			inst.mu.Unlock()
+			return "", errors.New("localembed: manager is shut down")
+		}
+		if inst.cmd != nil && inst.baseURL != "" {
+			exited := false
+			if inst.exitCh != nil {
+				select {
+				case <-inst.exitCh:
+					exited = true
+				default:
+				}
+			}
+			if !exited {
+				url := inst.baseURL
+				inst.mu.Unlock()
+				return url, nil
+			}
+			// Child exited unexpectedly; clear and restart.
+			inst.cmd = nil
+			inst.exitCh = nil
+			inst.baseURL = ""
+			inst.pid = 0
+		}
+		if inst.starting {
+			inst.startCond.Wait()
+			continue
+		}
+		inst.starting = true
+		inst.lastErr = nil
+		inst.mu.Unlock()
+
+		cmd, exitCh, baseURL, pid, err := m.startChild(ctx, inst.spec)
+
+		inst.mu.Lock()
+		inst.starting = false
+		if err != nil {
+			inst.lastErr = err
+			inst.startCond.Broadcast()
+			inst.mu.Unlock()
+			return "", err
+		}
+		if inst.closed {
+			inst.startCond.Broadcast()
+			inst.mu.Unlock()
+			terminateCmd(cmd, exitCh)
+			return "", errors.New("localembed: manager shut down during startup")
+		}
+		inst.cmd = cmd
+		inst.exitCh = exitCh
+		inst.baseURL = baseURL
+		inst.pid = pid
+		inst.wakeCount++
+		inst.startCond.Broadcast()
+		inst.mu.Unlock()
+		return baseURL, nil
+	}
+}
+
+func (m *Manager) startChild(ctx context.Context, spec Spec) (*exec.Cmd, <-chan error, string, int, error) {
+	llamaBin, err := EnsureLlamaServer(ctx, spec.CacheDir)
+	if err != nil {
+		return nil, nil, "", 0, err
+	}
+	artifact := strings.TrimSpace(spec.ArtifactFile)
+	if artifact == "" {
+		artifact = strings.TrimSpace(spec.Model)
+	}
+	modelPath, err := EnsureModel(ctx, spec.CacheDir, spec.HuggingFaceRepo, artifact, spec.ExpectedSHA256)
+	if err != nil {
+		return nil, nil, "", 0, err
+	}
+
+	port, err := reserveLoopbackPort()
+	if err != nil {
+		return nil, nil, "", 0, fmt.Errorf("localembed: reserve port: %w", err)
+	}
+
+	ctxTokens := spec.effectiveContextTokens()
+	if ctxTokens > 8192 {
+		// Keep default local KV/embedding workspace bounded on laptops.
+		ctxTokens = 8192
+	}
+	args := []string{
+		"-m", modelPath,
+		"--embedding",
+		"--pooling", spec.effectivePooling(),
+		"-c", strconv.Itoa(ctxTokens),
+		"-ub", "2048",
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(port),
+	}
+	if spec.effectiveUseGPU() {
+		args = append(args, "-ngl", "99", "-fa", "on", "-b", "4096")
+	} else {
+		threads := runtime.NumCPU()
+		if threads < 1 {
+			threads = 4
+		}
+		args = append(args, "-t", strconv.Itoa(threads), "-b", "2048")
+	}
+
+	cmd := exec.Command(llamaBin, args...)
+	env := os.Environ()
+	binDir := filepath.Dir(llamaBin)
+	if runtime.GOOS == "darwin" {
+		env = appendEnvPath(env, "DYLD_LIBRARY_PATH", binDir)
+	} else {
+		env = appendEnvPath(env, "LD_LIBRARY_PATH", binDir)
+	}
+	cmd.Env = env
+
+	var logBuf limitedTailBuffer
+	logBuf.max = 4096
+	cmd.Stdout = &logBuf
+	cmd.Stderr = &logBuf
+
+	if err := cmd.Start(); err != nil {
+		return nil, nil, "", 0, fmt.Errorf("localembed: start %s: %w", llamaBin, err)
+	}
+	exitCh := make(chan error, 1)
+	go func() {
+		exitCh <- cmd.Wait()
+		close(exitCh)
+	}()
+
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	healthURL := baseURL + "/health"
+	healthClient := &http.Client{Timeout: 1 * time.Second}
+	deadline := time.Now().Add(60 * time.Second)
+
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			terminateCmd(cmd, exitCh)
+			return nil, nil, "", 0, ctx.Err()
+		case waitErr := <-exitCh:
+			return nil, nil, "", 0, fmt.Errorf("localembed: llama-server exited during startup (%v): %s", waitErr, strings.TrimSpace(logBuf.String()))
+		default:
+		}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
+		resp, err := healthClient.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return cmd, exitCh, baseURL, cmd.Process.Pid, nil
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	terminateCmd(cmd, exitCh)
+	return nil, nil, "", 0, fmt.Errorf("localembed: timed out waiting for llama-server /health: %s", strings.TrimSpace(logBuf.String()))
+}
+
+func (m *Manager) postEmbeddings(ctx context.Context, baseURL, modelName string, inputs []string, spec Spec) ([][]float32, error) {
+	payload := map[string]any{
+		"model": modelName,
+		"input": inputs,
+	}
+	if spec.SendDimensions && spec.Dimensions > 0 {
+		payload["dimensions"] = spec.Dimensions
+	}
+	rawBody, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/embeddings", bytes.NewReader(rawBody))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("localembed: POST /v1/embeddings: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, fmt.Errorf("localembed: HTTP %d from /v1/embeddings: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+	var parsed struct {
+		Data []struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return nil, fmt.Errorf("localembed: decode /v1/embeddings: %w", err)
+	}
+	if len(parsed.Data) != len(inputs) {
+		return nil, fmt.Errorf("localembed: got %d embeddings for %d inputs", len(parsed.Data), len(inputs))
+	}
+	sort.Slice(parsed.Data, func(i, j int) bool { return parsed.Data[i].Index < parsed.Data[j].Index })
+	out := make([][]float32, len(parsed.Data))
+	for i, row := range parsed.Data {
+		vec := row.Embedding
+		if spec.Dimensions > 0 && len(vec) > spec.Dimensions {
+			vec = vec[:spec.Dimensions]
+		}
+		if spec.Dimensions > 0 && len(vec) != spec.Dimensions {
+			return nil, fmt.Errorf("localembed: embedding[%d] dim=%d want %d", i, len(vec), spec.Dimensions)
+		}
+		if spec.Normalize {
+			normalizeFloat32(vec)
+		}
+		out[i] = vec
+	}
+	return out, nil
+}
+
+func normalizeFloat32(v []float32) {
+	var sum float64
+	for _, x := range v {
+		sum += float64(x) * float64(x)
+	}
+	if sum == 0 {
+		return
+	}
+	inv := float32(1.0 / math.Sqrt(sum))
+	for i := range v {
+		v[i] *= inv
+	}
+}
+
+func reserveLoopbackPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	addr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		return 0, errors.New("unexpected listener address type")
+	}
+	return addr.Port, nil
+}
+
+func terminateCmd(cmd *exec.Cmd, exitCh <-chan error) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	if exitCh == nil {
+		return
+	}
+	select {
+	case <-exitCh:
+	case <-time.After(3 * time.Second):
+		_ = cmd.Process.Kill()
+		<-exitCh
+	}
+}
+
+func appendEnvPath(env []string, key, dir string) []string {
+	prefix := key + "="
+	for i, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			cur := strings.TrimPrefix(entry, prefix)
+			if cur == "" {
+				env[i] = prefix + dir
+			} else {
+				env[i] = prefix + dir + string(os.PathListSeparator) + cur
+			}
+			return env
+		}
+	}
+	return append(env, prefix+dir)
+}
+
+type limitedTailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func (b *limitedTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf = append(b.buf, p...)
+	if b.max > 0 && len(b.buf) > b.max {
+		b.buf = append([]byte(nil), b.buf[len(b.buf)-b.max:]...)
+	}
+	return len(p), nil
+}
+
+func (b *limitedTailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}

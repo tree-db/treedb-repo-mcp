@@ -22,6 +22,7 @@ type EmbedPreset struct {
 	Model            string   `json:"model"`
 	HuggingFaceRepo  string   `json:"hf_repo,omitempty"`
 	ArtifactFile     string   `json:"artifact_file,omitempty"`
+	Pooling          string   `json:"pooling,omitempty"` // "mean" or "last" for llama.cpp
 	License          string   `json:"license,omitempty"`
 	ContextTokens    int      `json:"context_tokens,omitempty"`
 	DefaultDims      int      `json:"default_dims"`
@@ -45,6 +46,7 @@ var builtinEmbedPresets = []EmbedPreset{
 		Model:            "embeddinggemma-2-UD-Q4_K_XL.gguf",
 		HuggingFaceRepo:  "unsloth/embeddinggemma-2-GGUF",
 		ArtifactFile:     "embeddinggemma-2-UD-Q4_K_XL.gguf",
+		Pooling:          "mean",
 		License:          "apache-2.0",
 		ContextTokens:    8192,
 		DefaultDims:      768,
@@ -64,6 +66,7 @@ var builtinEmbedPresets = []EmbedPreset{
 		Model:            "embeddinggemma-2-Q8_0.gguf",
 		HuggingFaceRepo:  "unsloth/embeddinggemma-2-GGUF",
 		ArtifactFile:     "embeddinggemma-2-Q8_0.gguf",
+		Pooling:          "mean",
 		License:          "apache-2.0",
 		ContextTokens:    8192,
 		DefaultDims:      768,
@@ -84,6 +87,7 @@ var builtinEmbedPresets = []EmbedPreset{
 		Model:            "embeddinggemma-2-UD-Q4_K_XL.gguf",
 		HuggingFaceRepo:  "unsloth/embeddinggemma-2-GGUF",
 		ArtifactFile:     "embeddinggemma-2-UD-Q4_K_XL.gguf",
+		Pooling:          "mean",
 		License:          "apache-2.0",
 		ContextTokens:    8192,
 		DefaultDims:      256,
@@ -105,6 +109,7 @@ var builtinEmbedPresets = []EmbedPreset{
 		Model:            "jina-embeddings-v2-base-code-Q4_K_M.gguf",
 		HuggingFaceRepo:  "gaianet/jina-embeddings-v2-base-code-GGUF",
 		ArtifactFile:     "jina-embeddings-v2-base-code-Q4_K_M.gguf",
+		Pooling:          "mean",
 		License:          "apache-2.0",
 		ContextTokens:    8192,
 		DefaultDims:      768,
@@ -141,6 +146,7 @@ var builtinEmbedPresets = []EmbedPreset{
 		Model:            "Qwen3-Embedding-0.6B-Q8_0.gguf",
 		HuggingFaceRepo:  "Qwen/Qwen3-Embedding-0.6B-GGUF",
 		ArtifactFile:     "Qwen3-Embedding-0.6B-Q8_0.gguf",
+		Pooling:          "last",
 		License:          "apache-2.0",
 		ContextTokens:    32768,
 		DefaultDims:      1024,
@@ -160,6 +166,7 @@ var builtinEmbedPresets = []EmbedPreset{
 		Model:            "Qwen3-Embedding-0.6B-Q8_0.gguf",
 		HuggingFaceRepo:  "Qwen/Qwen3-Embedding-0.6B-GGUF",
 		ArtifactFile:     "Qwen3-Embedding-0.6B-Q8_0.gguf",
+		Pooling:          "last",
 		License:          "apache-2.0",
 		ContextTokens:    32768,
 		DefaultDims:      512,
@@ -250,6 +257,13 @@ func ApplyEmbedPreset(cfg *EmbeddingConfig, presetName string) error {
 	if name == "" {
 		return nil
 	}
+	if strings.EqualFold(name, "auto") {
+		name = DefaultEmbedPreset
+		cfg.Managed = true
+		if strings.TrimSpace(cfg.IdleTTL) == "" {
+			cfg.IdleTTL = "5m"
+		}
+	}
 	p, ok := LookupEmbedPreset(name)
 	if !ok {
 		return fmt.Errorf("unknown embed preset %q (available: %s)", name, strings.Join(AvailableEmbedPresetNames(), ", "))
@@ -257,19 +271,28 @@ func ApplyEmbedPreset(cfg *EmbeddingConfig, presetName string) error {
 	cfg.Preset = p.Name
 	if p.Runtime == "none" {
 		cfg.Provider = ""
+		cfg.Managed = false
 		cfg.Dimensions = 0
 		cfg.Model = ""
 		cfg.BaseURL = ""
 		cfg.QueryPrefix = ""
 		return nil
 	}
-	if strings.TrimSpace(cfg.Provider) == "" {
+	if cfg.Managed && p.Runtime == "llama_cpp" {
+		if strings.TrimSpace(cfg.Provider) == "" || strings.TrimSpace(cfg.Provider) == "openai_compat" {
+			cfg.Provider = "managed_llama"
+		}
+		cfg.BaseURL = ""
+		if strings.TrimSpace(cfg.IdleTTL) == "" {
+			cfg.IdleTTL = "5m"
+		}
+	} else if strings.TrimSpace(cfg.Provider) == "" {
 		cfg.Provider = p.Provider
 	}
 	if strings.TrimSpace(cfg.Model) == "" {
 		cfg.Model = p.Model
 	}
-	if strings.TrimSpace(cfg.BaseURL) == "" && p.DefaultBaseURL != "" {
+	if !cfg.Managed && strings.TrimSpace(cfg.BaseURL) == "" && p.DefaultBaseURL != "" {
 		cfg.BaseURL = p.DefaultBaseURL
 	}
 	if cfg.Dimensions <= 0 {

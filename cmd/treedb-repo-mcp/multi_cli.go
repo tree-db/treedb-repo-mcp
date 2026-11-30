@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 	"strings"
 	"text/tabwriter"
 
@@ -86,6 +87,9 @@ func runRepoAdd(args []string) error {
 	noGitHub := fs.Bool("no-github", false, "Disable GitHub indexing for this repo")
 	noWatch := fs.Bool("no-watch", false, "Disable fsnotify watching for this repo")
 	gitPoll := fs.String("git-poll", "", "Optional git poll interval override (e.g. 60s, 0s)")
+	embedPreset := fs.String("embed-preset", "", "Optional default embedding preset for a new registry (e.g. auto, embeddinggemma-2, jina-code-v2, lexical)")
+	embedManaged := fs.Bool("embed-managed", false, "Enable managed local llama-server embeddings in [defaults.embedding]")
+	lexicalOnly := fs.Bool("lexical-only", false, "Disable automatic Apple Silicon Metal embeddings when creating a new registry")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -93,6 +97,10 @@ func runRepoAdd(args []string) error {
 	if len(pos) != 1 {
 		return errors.New("usage: treedb-repo-mcp repo add <path> [--name owner/repo] [--config path]")
 	}
+	resolvedCfgPath := config.ExpandHomePath(*cfgPath)
+	_, statErr := os.Stat(resolvedCfgPath)
+	isNewRegistry := os.IsNotExist(statErr)
+
 	entry := config.RepoEntry{
 		Name:       strings.TrimSpace(*name),
 		Path:       pos[0],
@@ -114,7 +122,41 @@ func runRepoAdd(args []string) error {
 	if err != nil {
 		return err
 	}
+	autoEnabledAppleMetal := false
+	if isNewRegistry && reg.Defaults.Embedding == nil {
+		preset := strings.TrimSpace(*embedPreset)
+		if !*lexicalOnly && preset == "" && !*embedManaged &&
+			runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" &&
+			!envBool("TREEDB_MCP_DISABLE_AUTO_EMBED", false) {
+			preset = config.DefaultEmbedPreset
+			*embedManaged = true
+			autoEnabledAppleMetal = true
+		}
+		if preset != "" || *embedManaged {
+			if preset == "" {
+				preset = config.DefaultEmbedPreset
+			}
+			emb := config.EmbeddingConfig{
+				Preset:    preset,
+				Managed:   *embedManaged,
+				IdleTTL:   "5m",
+				Normalize: true,
+			}
+			if err := config.ApplyEmbedPreset(&emb, preset); err != nil {
+				return err
+			}
+			if emb.Enabled() {
+				reg.Defaults.Embedding = &emb
+				if err := config.SaveRegistry(*cfgPath, reg); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	fmt.Printf("Registered %q (%s) in %s (%d repo(s) total)\n", added.Name, added.Path, *cfgPath, len(reg.Repos))
+	if autoEnabledAppleMetal {
+		fmt.Printf("Enabled Apple Silicon Metal embeddings by default (preset=%s, idle_ttl=5m; pass --lexical-only to disable)\n", config.DefaultEmbedPreset)
+	}
 	return nil
 }
 

@@ -1,0 +1,232 @@
+{
+  "hardware": "Apple M3 (16 GB unified memory, Darwin-25.2.0-arm64-arm-64bit-Mach-O)",
+  "llama_cpp_tag": "b12857",
+  "corpus_chunks": 200,
+  "queries": 25,
+  "results": [
+    {
+      "name": "bm25-lexical (baseline)",
+      "runtime": "pure CPU",
+      "dims": 0,
+      "size_mb": 0.0,
+      "cold_load_s": 0.0,
+      "index_ch_per_s": 0.0,
+      "pr_20_chunks_s": 0.0,
+      "repo_1k_chunks_s": 0.0,
+      "query_p50_ms": 0.0,
+      "query_p95_ms": 0.0,
+      "peak_rss_mb": 0.0,
+      "metal_active": false,
+      "vector": {
+        "mrr_at_10": 0.69,
+        "recall_at_1": 0.52,
+        "recall_at_5": 0.96,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.7404
+      },
+      "hybrid": {
+        "mrr_at_10": 0.69,
+        "recall_at_1": 0.52,
+        "recall_at_5": 0.96,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.7404
+      }
+    },
+    {
+      "name": "embeddinggemma-2-q4",
+      "runtime": "llama.cpp Metal (-ngl 99 -fa on)",
+      "dims": 768,
+      "size_mb": 167.5,
+      "cold_load_s": 12.764,
+      "index_ch_per_s": 6.19,
+      "pr_20_chunks_s": 3.23,
+      "repo_1k_chunks_s": 161.6,
+      "query_p50_ms": 14.52,
+      "query_p95_ms": 15.62,
+      "peak_rss_mb": 409.4,
+      "metal_active": false,
+      "vector": {
+        "mrr_at_10": 0.744,
+        "recall_at_1": 0.6,
+        "recall_at_5": 0.88,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.7354
+      },
+      "hybrid": {
+        "mrr_at_10": 0.6884,
+        "recall_at_1": 0.52,
+        "recall_at_5": 0.88,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.7181
+      }
+    },
+    {
+      "name": "embeddinggemma-2-q4-mrl256",
+      "runtime": "llama.cpp Metal (-ngl 99 -fa on)",
+      "dims": 256,
+      "size_mb": 167.5,
+      "cold_load_s": 12.764,
+      "index_ch_per_s": 6.19,
+      "pr_20_chunks_s": 3.23,
+      "repo_1k_chunks_s": 161.6,
+      "query_p50_ms": 14.52,
+      "query_p95_ms": 15.62,
+      "peak_rss_mb": 409.4,
+      "metal_active": false,
+      "vector": {
+        "mrr_at_10": 0.808,
+        "recall_at_1": 0.72,
+        "recall_at_5": 0.92,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.786
+      },
+      "hybrid": {
+        "mrr_at_10": 0.7,
+        "recall_at_1": 0.52,
+        "recall_at_5": 0.92,
+        "recall_at_10": 0.92,
+        "ndcg_at_10": 0.7169
+      }
+    },
+    {
+      "name": "embeddinggemma-2-q8",
+      "runtime": "llama.cpp Metal (-ngl 99 -fa on)",
+      "dims": 768,
+      "size_mb": 295.5,
+      "cold_load_s": 1.237,
+      "index_ch_per_s": 6.01,
+      "pr_20_chunks_s": 3.33,
+      "repo_1k_chunks_s": 166.4,
+      "query_p50_ms": 16.02,
+      "query_p95_ms": 18.97,
+      "peak_rss_mb": 516.6,
+      "metal_active": false,
+      "vector": {
+        "mrr_at_10": 0.7391,
+        "recall_at_1": 0.6,
+        "recall_at_5": 0.92,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.7344
+      },
+      "hybrid": {
+        "mrr_at_10": 0.713,
+        "recall_at_1": 0.56,
+        "recall_at_5": 0.88,
+        "recall_at_10": 1.0,
+        "ndcg_at_10": 0.7418
+      }
+    },
+    {
+      "name": "embeddinggemma-2-q8-mrl256",
+      "runtime": "llama.cpp Metal (-ngl 99 -fa on)",
+      "dims": 256,
+      "size_mb": 295.5,
+      "cold_load_s": 1.237,
+      "index_ch_per_s": 6.01,
+      "pr_20_chunks_s": 3.33,
+      "repo_1k_chunks_s": 166.4,
+      "query_p50_ms": 16.02,
+      "query_p95_ms": 18.97,
+      "peak_rss_mb": 516.6,
+      "metal_active": false,
+      "vector": {
+        "mrr_at_10": 0.7333,
+        "recall_at_1": 0.6,
+        "recall_at_5": 0.92,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.74
+      },
+      "hybrid": {
+        "mrr_at_10": 0.7133,
+        "recall_at_1": 0.56,
+        "recall_at_5": 0.92,
+        "recall_at_10": 0.92,
+        "ndcg_at_10": 0.7328
+      }
+    },
+    {
+      "name": "jina-code-v2-q4",
+      "runtime": "llama.cpp Metal (-ngl 99 -fa on)",
+      "dims": 768,
+      "size_mb": 104.4,
+      "cold_load_s": 0.383,
+      "index_ch_per_s": 8.53,
+      "pr_20_chunks_s": 2.34,
+      "repo_1k_chunks_s": 117.2,
+      "query_p50_ms": 10.36,
+      "query_p95_ms": 11.49,
+      "peak_rss_mb": 261.6,
+      "metal_active": false,
+      "vector": {
+        "mrr_at_10": 0.6824,
+        "recall_at_1": 0.6,
+        "recall_at_5": 0.8,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.6838
+      },
+      "hybrid": {
+        "mrr_at_10": 0.672,
+        "recall_at_1": 0.52,
+        "recall_at_5": 0.92,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.7127
+      }
+    },
+    {
+      "name": "qwen3-embedding-0.6b-q8",
+      "runtime": "llama.cpp Metal (-ngl 99 -fa on)",
+      "dims": 1024,
+      "size_mb": 609.5,
+      "cold_load_s": 1.772,
+      "index_ch_per_s": 3.18,
+      "pr_20_chunks_s": 6.29,
+      "repo_1k_chunks_s": 314.5,
+      "query_p50_ms": 22.4,
+      "query_p95_ms": 31.68,
+      "peak_rss_mb": 1213.8,
+      "metal_active": false,
+      "vector": {
+        "mrr_at_10": 0.582,
+        "recall_at_1": 0.4,
+        "recall_at_5": 0.88,
+        "recall_at_10": 0.92,
+        "ndcg_at_10": 0.6417
+      },
+      "hybrid": {
+        "mrr_at_10": 0.6902,
+        "recall_at_1": 0.52,
+        "recall_at_5": 0.92,
+        "recall_at_10": 1.0,
+        "ndcg_at_10": 0.7426
+      }
+    },
+    {
+      "name": "qwen3-embedding-0.6b-q8-mrl512",
+      "runtime": "llama.cpp Metal (-ngl 99 -fa on)",
+      "dims": 512,
+      "size_mb": 609.5,
+      "cold_load_s": 1.772,
+      "index_ch_per_s": 3.18,
+      "pr_20_chunks_s": 6.29,
+      "repo_1k_chunks_s": 314.5,
+      "query_p50_ms": 22.4,
+      "query_p95_ms": 31.68,
+      "peak_rss_mb": 1213.8,
+      "metal_active": false,
+      "vector": {
+        "mrr_at_10": 0.6083,
+        "recall_at_1": 0.44,
+        "recall_at_5": 0.84,
+        "recall_at_10": 0.92,
+        "ndcg_at_10": 0.6568
+      },
+      "hybrid": {
+        "mrr_at_10": 0.7178,
+        "recall_at_1": 0.6,
+        "recall_at_5": 0.88,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.7522
+      }
+    }
+  ]
+}
