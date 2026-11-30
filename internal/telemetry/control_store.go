@@ -65,17 +65,21 @@ type TurnRecord struct {
 
 // EventInput captures passive telemetry for one MCP tool invocation.
 type EventInput struct {
-	Tool      string   `json:"tool"`
-	Repo      string   `json:"repo,omitempty"`
-	Repos     []string `json:"repos,omitempty"`
-	AgentID   string   `json:"agent_id,omitempty"`
-	SessionID string   `json:"session_id,omitempty"`
-	Host      string   `json:"host,omitempty"`
-	Mode      string   `json:"mode,omitempty"`
-	LatencyMs int64    `json:"latency_ms"`
-	Hits      int      `json:"hits,omitempty"`
-	IsError   bool     `json:"is_error,omitempty"`
-	ErrorMsg  string   `json:"error_msg,omitempty"`
+	Tool         string   `json:"tool"`
+	Repo         string   `json:"repo,omitempty"`
+	Repos        []string `json:"repos,omitempty"`
+	AgentID      string   `json:"agent_id,omitempty"`
+	SessionID    string   `json:"session_id,omitempty"`
+	Host         string   `json:"host,omitempty"`
+	Mode         string   `json:"mode,omitempty"`
+	QueryPreview string   `json:"query_preview,omitempty"`
+	LatencyMs    int64    `json:"latency_ms"`
+	Hits         int      `json:"hits,omitempty"`
+	ZeroHits     bool     `json:"zero_hits,omitempty"`
+	Truncated    bool     `json:"truncated,omitempty"`
+	FallbackNote string   `json:"fallback_note,omitempty"`
+	IsError      bool     `json:"is_error,omitempty"`
+	ErrorMsg     string   `json:"error_msg,omitempty"`
 }
 
 // EventRecord is a persisted MCP tool call event.
@@ -88,12 +92,26 @@ type EventRecord struct {
 	SessionID    string   `json:"session_id,omitempty"`
 	Host         string   `json:"host,omitempty"`
 	Mode         string   `json:"mode,omitempty"`
+	QueryPreview string   `json:"query_preview,omitempty"`
 	LatencyMs    int64    `json:"latency_ms"`
 	Hits         int      `json:"hits,omitempty"`
+	ZeroHits     bool     `json:"zero_hits,omitempty"`
+	Truncated    bool     `json:"truncated,omitempty"`
+	FallbackNote string   `json:"fallback_note,omitempty"`
 	IsError      bool     `json:"is_error,omitempty"`
 	ErrorMsg     string   `json:"error_msg,omitempty"`
 	CreatedAt    int64    `json:"created_at"`
 	CreatedAtISO string   `json:"created_at_iso"`
+}
+
+// EventFilter filters ListEvents queries for evaluation and debugging.
+type EventFilter struct {
+	Tool         string
+	Repo         string
+	ErrorsOnly   bool
+	ZeroHitsOnly bool
+	MinLatencyMs int64
+	Limit        int
 }
 
 // RepoUsage tracks durable last-used and query counts per repository.
@@ -133,15 +151,17 @@ type AgentSessionSummary struct {
 
 // DashboardOverview aggregates top-level fleet KPIs.
 type DashboardOverview struct {
-	ActiveAgents15m int            `json:"active_agents_15m"`
-	ActiveAgents24h int            `json:"active_agents_24h"`
-	Turns24h        int            `json:"turns_24h"`
-	Queries24h      int            `json:"queries_24h"`
-	Errors24h       int            `json:"errors_24h"`
-	ErrorRatePct24h float64        `json:"error_rate_pct_24h"`
-	P50LatencyMs24h int64          `json:"p50_latency_ms_24h"`
-	P95LatencyMs24h int64          `json:"p95_latency_ms_24h"`
-	ToolCounts24h   map[string]int `json:"tool_counts_24h"`
+	ActiveAgents15m    int            `json:"active_agents_15m"`
+	ActiveAgents24h    int            `json:"active_agents_24h"`
+	Turns24h           int            `json:"turns_24h"`
+	Queries24h         int            `json:"queries_24h"`
+	Errors24h          int            `json:"errors_24h"`
+	ErrorRatePct24h    float64        `json:"error_rate_pct_24h"`
+	ZeroHitQueries24h  int            `json:"zero_hit_queries_24h"`
+	FallbackQueries24h int            `json:"fallback_queries_24h"`
+	P50LatencyMs24h    int64          `json:"p50_latency_ms_24h"`
+	P95LatencyMs24h    int64          `json:"p95_latency_ms_24h"`
+	ToolCounts24h      map[string]int `json:"tool_counts_24h"`
 }
 
 // ControlStore stores agent turns, passive MCP events, and per-repo usage in a
@@ -421,6 +441,10 @@ func (c *ControlStore) RecordEvent(ev EventInput) error {
 		return nil
 	}
 	now := time.Now().UTC()
+	qp := trimRunes(ev.QueryPreview, 120)
+	if qp != "" && memory.ScanSecrets(qp) != nil {
+		qp = "[redacted]"
+	}
 	rec := EventRecord{
 		ID:           newTimeSortedID("evt", now),
 		Tool:         trimRunes(ev.Tool, 80),
@@ -430,8 +454,12 @@ func (c *ControlStore) RecordEvent(ev EventInput) error {
 		SessionID:    trimRunes(ev.SessionID, 120),
 		Host:         trimRunes(ev.Host, 120),
 		Mode:         trimRunes(ev.Mode, 40),
+		QueryPreview: qp,
 		LatencyMs:    ev.LatencyMs,
 		Hits:         ev.Hits,
+		ZeroHits:     ev.ZeroHits,
+		Truncated:    ev.Truncated,
+		FallbackNote: trimRunes(ev.FallbackNote, 120),
 		IsError:      ev.IsError,
 		ErrorMsg:     trimRunes(ev.ErrorMsg, 240),
 		CreatedAt:    now.Unix(),
@@ -626,15 +654,24 @@ func (c *ControlStore) ListTurns(filter TurnFilter) ([]TurnRecord, error) {
 
 // RecentEvents returns the most recent MCP events sorted newest-first.
 func (c *ControlStore) RecentEvents(limit int) ([]EventRecord, error) {
+	return c.ListEvents(EventFilter{Limit: limit})
+}
+
+// ListEvents returns MCP events matching filter sorted newest-first.
+func (c *ControlStore) ListEvents(filter EventFilter) ([]EventRecord, error) {
 	if c == nil {
 		return nil, nil
 	}
+	limit := filter.Limit
 	if limit <= 0 {
 		limit = 50
 	}
 	if limit > 500 {
 		limit = 500
 	}
+	wantTool := strings.ToLower(strings.TrimSpace(filter.Tool))
+	wantRepo := strings.ToLower(strings.TrimSpace(filter.Repo))
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -643,9 +680,34 @@ func (c *ControlStore) RecentEvents(limit int) ([]EventRecord, error) {
 	var all []EventRecord
 	err := forEachDoc(c.eventsCol, func(_, doc []byte) error {
 		var rec EventRecord
-		if json.Unmarshal(doc, &rec) == nil {
-			all = append(all, rec)
+		if json.Unmarshal(doc, &rec) != nil {
+			return nil
 		}
+		if wantTool != "" && strings.ToLower(rec.Tool) != wantTool {
+			return nil
+		}
+		if wantRepo != "" && strings.ToLower(rec.Repo) != wantRepo {
+			matched := false
+			for _, r := range rec.Repos {
+				if strings.ToLower(r) == wantRepo {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return nil
+			}
+		}
+		if filter.ErrorsOnly && !rec.IsError {
+			return nil
+		}
+		if filter.ZeroHitsOnly && !rec.ZeroHits {
+			return nil
+		}
+		if filter.MinLatencyMs > 0 && rec.LatencyMs < filter.MinLatencyMs {
+			return nil
+		}
+		all = append(all, rec)
 		return nil
 	})
 	if err != nil {
@@ -759,6 +821,12 @@ func (c *ControlStore) DashboardSnapshot(now time.Time, turnLimit, eventLimit in
 			overview.Queries24h++
 			if e.IsError {
 				overview.Errors24h++
+			}
+			if e.ZeroHits {
+				overview.ZeroHitQueries24h++
+			}
+			if e.FallbackNote != "" {
+				overview.FallbackQueries24h++
 			}
 			if e.Tool != "" {
 				overview.ToolCounts24h[e.Tool]++

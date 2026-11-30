@@ -109,3 +109,7 @@ MCP="$HOME/.codex/skills/treedb-repo-mcp-search/scripts/mcp_call.py"
 # 5. Remove an unpinned repo early (requires --allow-write)
 "$MCP" --allow-write call remove_repo --arg repo=owner/repo --arg delete_data=true
 ```
+
+## Spotted Friction or a Tooling Bug?
+
+If a search returns unexpected zero-hits, high latency, sync errors, or missing ergonomics, switch to `treedb-mcp-evaluator` (`~/.codex/skills/treedb-mcp-evaluator/SKILL.md`) to run `eval_probe.py`, fix the root cause in `snissn/treedb-repo-mcp`, and verify the improvement live.

@@ -178,7 +178,8 @@ func (c *GitHubClient) doGraphQL(ctx context.Context, query string, vars map[str
 			Errors []graphQLError  `json:"errors"`
 		}
 		if err := json.Unmarshal(body, &env); err != nil {
-			return fmt.Errorf("decode github graphql envelope: %w", err)
+			lastErr = fmt.Errorf("decode github graphql envelope: %w", err)
+			continue
 		}
 		if len(env.Errors) > 0 {
 			msg := env.Errors[0].Message

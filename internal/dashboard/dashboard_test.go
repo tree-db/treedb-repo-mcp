@@ -89,4 +89,30 @@ func TestDashboardHTMLAndAPIs(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Dashboard test turn") {
 		t.Fatalf("GET /api/turns code=%d body=%s", rec.Code, rec.Body.String())
 	}
+
+	// GET /api/events with zero_hits filter and secret redaction
+	_ = md.ControlStore().RecordEvent(telemetry.EventInput{
+		Tool:         "search_code",
+		Repo:         "org/alpha",
+		QueryPreview: "nonexistent symbol",
+		ZeroHits:     true,
+		LatencyMs:    12,
+	})
+	_ = md.ControlStore().RecordEvent(telemetry.EventInput{
+		Tool:         "search_code",
+		Repo:         "org/alpha",
+		QueryPreview: "ghp_1234567890abcdefghij1234567890",
+		Hits:         1,
+		LatencyMs:    8,
+	})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/events?zero_hits=true", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "nonexistent symbol") {
+		t.Fatalf("GET /api/events?zero_hits=true code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/events", nil))
+	if strings.Contains(rec.Body.String(), "ghp_1234567890") || !strings.Contains(rec.Body.String(), "[redacted]") {
+		t.Fatalf("expected secret query_preview to be redacted in /api/events: %s", rec.Body.String())
+	}
 }

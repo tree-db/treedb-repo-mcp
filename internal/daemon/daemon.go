@@ -408,6 +408,13 @@ func (d *Daemon) RunLexicalFirstSync(ctx context.Context) error {
 			}
 		}
 	}
+
+	// Seal newly written text-v2 micro_posting_blocks immediately so Block-Max WAND
+	// lexical queries never hit bounded-candidate limits while waiting for GPU backfill.
+	// Store.Maintain skips vector rebuilds while EmbeddingPending(scope) is true.
+	if _, mErr := d.store.Maintain(ctx, true, false); mErr != nil && ctx.Err() == nil {
+		d.logf("[daemon] post-lexical-first maintain warning: %v", mErr)
+	}
 	return firstErr
 }
 

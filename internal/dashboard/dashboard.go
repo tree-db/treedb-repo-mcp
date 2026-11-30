@@ -51,6 +51,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleTurns(w, r)
 
+	case "/api/events":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleEvents(w, r)
+
 	case "/api/repos":
 		switch r.Method {
 		case http.MethodPost:
@@ -148,6 +155,39 @@ func (h *Handler) handleTurns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"turns": turns})
+}
+
+func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
+	cs := h.md.ControlStore()
+	if cs == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"events": []any{}})
+		return
+	}
+	limit := 100
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	var minLat int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("min_latency_ms")); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+			minLat = n
+		}
+	}
+	events, err := cs.ListEvents(telemetry.EventFilter{
+		Tool:         r.URL.Query().Get("tool"),
+		Repo:         r.URL.Query().Get("repo"),
+		ErrorsOnly:   strings.EqualFold(r.URL.Query().Get("errors_only"), "true"),
+		ZeroHitsOnly: strings.EqualFold(r.URL.Query().Get("zero_hits"), "true"),
+		MinLatencyMs: minLat,
+		Limit:        limit,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": events})
 }
 
 func (h *Handler) handleRegisterRepo(w http.ResponseWriter, r *http.Request) {

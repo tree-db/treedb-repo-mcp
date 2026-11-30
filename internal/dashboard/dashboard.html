@@ -251,6 +251,7 @@
             <th>Time</th>
             <th>Tool</th>
             <th>Repo</th>
+            <th>Query / Signal</th>
             <th>Agent</th>
             <th>Mode</th>
             <th>Hits</th>
@@ -440,7 +441,7 @@ function render(data) {
   document.getElementById('kpiStrip').innerHTML = `
     <div class="kpi"><div class="label">Active Agents</div><div class="val">${ov.active_agents_15m || 0}</div><div class="hint">${ov.active_agents_24h || 0} in last 24h</div></div>
     <div class="kpi"><div class="label">Agent Turns (24h)</div><div class="val">${ov.turns_24h || 0}</div><div class="hint">${(data.sessions || []).length} active session(s)</div></div>
-    <div class="kpi"><div class="label">MCP Queries (24h)</div><div class="val">${ov.queries_24h || 0}</div><div class="hint">err rate ${(ov.error_rate_pct_24h || 0).toFixed(1)}%</div></div>
+    <div class="kpi"><div class="label">MCP Queries (24h)</div><div class="val">${ov.queries_24h || 0}</div><div class="hint">err ${(ov.error_rate_pct_24h || 0).toFixed(1)}% · zero-hit ${ov.zero_hit_queries_24h || 0}</div></div>
     <div class="kpi"><div class="label">Latency (p50 / p95)</div><div class="val">${ov.p50_latency_ms_24h || 0} / ${ov.p95_latency_ms_24h || 0}ms</div><div class="hint">last 24h tool calls</div></div>
     <div class="kpi"><div class="label">Mounted Repos</div><div class="val">${data.repo_count || 0}</div><div class="hint">${qLen ? qLen + ' GPU backfilling' : 'all embeddings settled'}</div></div>
     <div class="kpi"><div class="label">Total Index Disk</div><div class="val">${diskGiB} GiB</div><div class="hint">${Number(data.total_disk_mib || 0).toFixed(0)} MiB across repos</div></div>
@@ -500,19 +501,28 @@ function render(data) {
 
   const evs = data.recent_events || [];
   document.getElementById('eventsBody').innerHTML = evs.length
-    ? evs.map(e => `
+    ? evs.map(e => {
+        let sig = e.query_preview ? `<span class="mono">${esc(e.query_preview)}</span>` : '<span class="muted">—</span>';
+        const tags = [];
+        if (e.zero_hits) tags.push('<span class="badge b-amber">zero-hit</span>');
+        if (e.truncated) tags.push('<span class="badge b-gray">truncated</span>');
+        if (e.fallback_note) tags.push(`<span class="badge b-blue" title="${esc(e.fallback_note)}">fallback</span>`);
+        if (tags.length) sig += `<div style="margin-top:2px;display:flex;gap:4px">${tags.join('')}</div>`;
+        return `
         <tr>
           <td class="mono muted" style="white-space:nowrap">${relTime(e.created_at_iso)}</td>
           <td class="mono"><strong>${esc(e.tool)}</strong></td>
           <td class="mono">${esc(e.repo || (e.repos && e.repos.join(', ')) || 'all')}</td>
+          <td>${sig}</td>
           <td class="mono muted">${esc(e.agent_id || '—')}</td>
           <td class="mono muted">${esc(e.mode || '—')}</td>
           <td class="mono">${e.hits || 0}</td>
           <td class="mono">${e.latency_ms || 0}ms</td>
           <td>${e.is_error ? `<span class="badge b-red" title="${esc(e.error_msg)}">error</span>` : `<span class="badge b-green">ok</span>`}</td>
         </tr>
-      `).join('')
-    : `<tr><td colspan="8" class="muted">No MCP tool calls logged yet.</td></tr>`;
+      `;
+      }).join('')
+    : `<tr><td colspan="9" class="muted">No MCP tool calls logged yet.</td></tr>`;
 }
 
 async function loadDashboard() {

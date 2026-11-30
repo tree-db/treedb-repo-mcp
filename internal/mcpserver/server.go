@@ -235,6 +235,9 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 		TargetRepo string   `json:"target_repo"`
 		GitHubRepo string   `json:"github_repo"`
 		Mode       string   `json:"mode"`
+		Query      string   `json:"query"`
+		Phrase     string   `json:"phrase"`
+		Name       string   `json:"name"`
 		AgentID    string   `json:"agent_id"`
 		SessionID  string   `json:"session_id"`
 		Host       string   `json:"host"`
@@ -263,34 +266,71 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 	if repo == "" {
 		repo = strings.TrimSpace(peek.GitHubRepo)
 	}
+	queryPreview := strings.TrimSpace(peek.Query)
+	if queryPreview == "" {
+		queryPreview = strings.TrimSpace(peek.Phrase)
+	}
+	if queryPreview == "" {
+		queryPreview = strings.TrimSpace(peek.Name)
+	}
 
 	hits := 0
+	truncated := false
+	fallbackNote := ""
+	actualMode := peek.Mode
 	errMsg := ""
 	if res.IsError && len(res.Content) > 0 {
 		errMsg = res.Content[0].Text
 	} else if !res.IsError && len(res.Content) > 0 {
 		var outPeek struct {
+			Mode     string            `json:"mode"`
 			Hits     []json.RawMessage `json:"hits"`
 			Symbols  []json.RawMessage `json:"symbols"`
 			Memories []json.RawMessage `json:"memories"`
+			Notes    []string          `json:"notes"`
+			Stats    *struct {
+				Truncated bool `json:"truncated"`
+			} `json:"stats"`
 		}
 		if json.Unmarshal([]byte(res.Content[0].Text), &outPeek) == nil {
 			hits = len(outPeek.Hits) + len(outPeek.Symbols) + len(outPeek.Memories)
+			if outPeek.Mode != "" {
+				actualMode = outPeek.Mode
+			}
+			if outPeek.Stats != nil {
+				truncated = outPeek.Stats.Truncated
+			}
+			for _, n := range outPeek.Notes {
+				if strings.Contains(n, "backfill") || strings.Contains(n, "fallback") || strings.Contains(n, "postfiltered") {
+					fallbackNote = n
+					break
+				}
+			}
 		}
 	}
 
+	isSearchTool := false
+	switch name {
+	case "search", "search_code", "search_github", "phrase_search", "find_symbol", "memory_recall":
+		isSearchTool = true
+	}
+
 	_ = cs.RecordEvent(telemetry.EventInput{
-		Tool:      name,
-		Repo:      repo,
-		Repos:     peek.Repos,
-		AgentID:   agentID,
-		SessionID: sessionID,
-		Host:      host,
-		Mode:      peek.Mode,
-		LatencyMs: dur.Milliseconds(),
-		Hits:      hits,
-		IsError:   res.IsError,
-		ErrorMsg:  errMsg,
+		Tool:         name,
+		Repo:         repo,
+		Repos:        peek.Repos,
+		AgentID:      agentID,
+		SessionID:    sessionID,
+		Host:         host,
+		Mode:         actualMode,
+		QueryPreview: queryPreview,
+		LatencyMs:    dur.Milliseconds(),
+		Hits:         hits,
+		ZeroHits:     isSearchTool && !res.IsError && hits == 0,
+		Truncated:    truncated,
+		FallbackNote: fallbackNote,
+		IsError:      res.IsError,
+		ErrorMsg:     errMsg,
 	})
 }
 
