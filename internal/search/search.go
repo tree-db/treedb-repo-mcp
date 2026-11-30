@@ -554,15 +554,14 @@ func searchHybridWithBudgetRetry(col *collections.Collection, opts collections.H
 	}
 	if isLexicalBudgetError(curErr) {
 		// One bounded step-up retry for ubiquitous high-DF terms (e.g. searching
-		// a repo's own name). CandidateLimit=2048 maps to a 131,072 internal scan
-		// cap on current gomap while keeping normal queries on the compact 256
-		// Block-Max WAND fast path. Once gomap adds HybridTextQuery.ScanCandidateLimit,
-		// this retry can set ScanCandidateLimit directly while keeping CandidateLimit compact.
+		// a repo's own name). Uses gomap's HybridTextQuery.ScanCandidateLimit so
+		// CandidateLimit (the Block-Max WAND top-K heap) stays compact while the
+		// internal text-v2 scoring ceiling expands to 262,144.
 		expOpts := opts
 		expText := *opts.Text
-		expText.CandidateLimit = max(2048, opts.Text.CandidateLimit*8)
+		expText.ScanCandidateLimit = max(262144, opts.Text.ScanCandidateLimit*4)
 		expText.MaxPostingsScanned = max(2<<20, opts.Text.MaxPostingsScanned*2)
-		if expText.CandidateLimit > opts.Text.CandidateLimit || expText.MaxPostingsScanned > opts.Text.MaxPostingsScanned {
+		if expText.ScanCandidateLimit > opts.Text.ScanCandidateLimit || expText.MaxPostingsScanned > opts.Text.MaxPostingsScanned {
 			expOpts.Text = &expText
 			expResp, expErr := searchHybridWithRetry(col, expOpts)
 			if expErr == nil {

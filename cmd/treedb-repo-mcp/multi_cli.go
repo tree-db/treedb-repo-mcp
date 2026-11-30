@@ -352,6 +352,10 @@ func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpO
 }
 
 func runMultiSync(ctx context.Context, registryPath string, fromCacheOnly, skipRepo, noMaintain bool) error {
+	return runMultiSyncWithFormat(ctx, registryPath, fromCacheOnly, skipRepo, noMaintain, false)
+}
+
+func runMultiSyncWithFormat(ctx context.Context, registryPath string, fromCacheOnly, skipRepo, noMaintain, asJSON bool) error {
 	reg, err := config.LoadRegistry(registryPath)
 	if err != nil {
 		return err
@@ -407,8 +411,14 @@ func runMultiSync(ctx context.Context, registryPath string, fromCacheOnly, skipR
 		}
 	}
 	rep := buildOfflineMultiStatus(resolved, sockPath, httpAddr)
-	b, _ := json.MarshalIndent(rep, "", "  ")
-	fmt.Println(string(b))
+	if asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return nil
+	}
+	for _, s := range rep.Summaries {
+		fmt.Printf("Synced %-24s health=%-6s files=%d syms=%d disk=%.1fMiB\n", s.Name, s.Health, s.FilesIndexed, s.SymbolCount, s.DiskMiB)
+	}
 	return nil
 }
 

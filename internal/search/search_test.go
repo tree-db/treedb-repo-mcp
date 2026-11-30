@@ -2783,7 +2783,7 @@ func TestSearchUnifiedEmbedsQueryOnce(t *testing.T) {
 	// 2. Unified across ["issues", "prs"] (2 concurrent GitHub sub-scopes) in vector mode must embed exactly once.
 	embedRequests.Store(0)
 	resSubset, err := eng.SearchUnified(ctx, search.UnifiedOptions{
-		Query:   "elastic electron chsh",
+		Query:   "elastic electron chsh bell",
 		Sources: []string{"issues", "prs"},
 		Mode:    "vector",
 		TopK:    10,
@@ -2793,6 +2793,19 @@ func TestSearchUnifiedEmbedsQueryOnce(t *testing.T) {
 	}
 	if got := embedRequests.Load(); got != 1 {
 		t.Fatalf("SearchUnified(issues,prs) invoked embedder %d times, want 1", got)
+	}
+	// Repeating the identical query must hit the LRU query-embedding cache (0 embedder requests).
+	embedRequests.Store(0)
+	if _, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+		Query:   "elastic electron chsh bell",
+		Sources: []string{"issues", "prs"},
+		Mode:    "vector",
+		TopK:    10,
+	}); err != nil {
+		t.Fatalf("SearchUnified(cached repeat): %v", err)
+	}
+	if got := embedRequests.Load(); got != 0 {
+		t.Fatalf("SearchUnified(cached repeat) invoked embedder %d times, want 0 (LRU cache hit)", got)
 	}
 
 	// 3. Scope mismatch in github sync_state must fail closed BEFORE calling embedder (0 HTTP requests).
@@ -3094,4 +3107,42 @@ func TestSearchUnifiedHybridWithEmptyGitHub(t *testing.T) {
 	}
 	defer roSt.Close()
 	verifyEmptyGH("ro", roSt)
+}
+
+func TestSearchSymbols_IncludeBody(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	if err := os.WriteFile(filepath.Join(repoDir, "sample_body.go"), []byte("package sample\n\n// ComputeBodySample returns 42.\nfunc ComputeBodySample() int {\n\treturn 42\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-sym-body")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	eng := search.NewEngine(st)
+	res, err := eng.SearchSymbols(ctx, search.SymbolOptions{
+		Name:        "ComputeBodySample",
+		DefsOnly:    true,
+		IncludeBody: true,
+		TopK:        5,
+	})
+	if err != nil {
+		t.Fatalf("SearchSymbols: %v", err)
+	}
+	if len(res.Hits) == 0 {
+		t.Fatalf("expected at least 1 symbol hit for ComputeBodySample")
+	}
+	if !strings.Contains(res.Hits[0].Body, "return 42") {
+		t.Fatalf("expected Body containing 'return 42', got %+v", res.Hits[0])
+	}
 }

@@ -1,0 +1,302 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+)
+
+const setupDirectiveHeader = "## TreeDB MCP Search & Memory Directive"
+
+func buildSetupDirective(httpURL string) string {
+	endpointNote := "the local `treedb` MCP server"
+	if strings.TrimSpace(httpURL) != "" {
+		endpointNote = fmt.Sprintf("the `treedb` MCP server (`%s`)", strings.TrimSpace(httpURL))
+	}
+	return setupDirectiveHeader + "\n\n" +
+		"- For ANY registered or GitHub repository, **prefer " + endpointNote + "** BEFORE running slow recursive local `grep`/`rg` scans or GitHub API pagination.\n" +
+		"- Start by calling `list_repos` (and `register_repo(github_repo=\"owner/repo\", pinned=false, wait_lexical_sec=15)` if a needed GitHub repo is not mounted).\n" +
+		"- Prefer `find_symbol(defs_only=true, include_body=true)` for symbol definitions, `search_code(response_mode=\"passage\")` for code/docs, `phrase_search` for exact strings/errors, and `search_github(exclude_bots=true)` + `get_github_thread` for issues/PRs. Pass `ref=\"HEAD\"` for commit-exact verification.\n" +
+		"- **When NOT to use remote MCP:** Do not rely on a remote/shared MCP server for uncommitted local working-tree edits, untracked files, or unpushed commits (remote mirrors only index pushed git commits) or for reading exact lines of a single local file you already have open for editing — use local file reads directly (or run a local stdio daemon with `fsnotify` for live dirty-tree indexing).\n" +
+		"- Use embedded Agentic Memory across sessions: `memory_pack` at task start, `memory_retain` (with `linked_paths`/`linked_symbols`) for durable decisions/gotchas (verify recalled claims against code), `memory_handoff` at session end, and `register_turn` at milestones.\n"
+}
+
+func runSetup(args []string) error {
+	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+	clientSel := fs.String("client", "auto", "Target client(s): auto, all, antigravity, codex, claude, cursor (comma-separated allowed)")
+	httpURL := fs.String("url", "", "Optional Streamable HTTP MCP URL (e.g. http://192.168.0.185:7337/mcp); omit for local stdio auto-start")
+	cfgPath := fs.String("config", "~/.config/treedb-mcp/repos.toml", "Multi-repo registry path passed to stdio `treedb-repo-mcp mcp --config`")
+	noDirective := fs.Bool("no-directive", false, "Skip adding the TreeDB MCP directive to GEMINI.md / AGENTS.md / CLAUDE.md")
+	dryRun := fs.Bool("dry-run", false, "Print planned configuration changes without writing files")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return fmt.Errorf("resolve home directory: %w", err)
+	}
+
+	clients, err := resolveSetupClients(home, *clientSel)
+	if err != nil {
+		return err
+	}
+
+	url := strings.TrimSpace(*httpURL)
+	regArg := strings.TrimSpace(*cfgPath)
+	if regArg == "" {
+		regArg = "~/.config/treedb-mcp/repos.toml"
+	}
+	directive := buildSetupDirective(url)
+
+	for _, c := range clients {
+		switch c {
+		case "antigravity":
+			p := filepath.Join(home, ".gemini", "config", "mcp_config.json")
+			entry := jsonMCPEntry(url, regArg, false)
+			if err := upsertJSONMCPServer(p, "treedb", entry, *dryRun); err != nil {
+				return err
+			}
+			if !*noDirective {
+				if err := ensureDirectiveFile(filepath.Join(home, ".gemini", "GEMINI.md"), directive, *dryRun); err != nil {
+					return err
+				}
+			}
+		case "codex":
+			p := filepath.Join(home, ".codex", "config.toml")
+			if err := upsertCodexTOMLMCP(p, url, regArg, *dryRun); err != nil {
+				return err
+			}
+			if !*noDirective {
+				if err := ensureDirectiveFile(filepath.Join(home, ".codex", "AGENTS.md"), directive, *dryRun); err != nil {
+					return err
+				}
+			}
+		case "claude":
+			p := filepath.Join(home, ".claude.json")
+			entry := jsonMCPEntry(url, regArg, true)
+			if err := upsertJSONMCPServer(p, "treedb", entry, *dryRun); err != nil {
+				return err
+			}
+			if !*noDirective {
+				if err := ensureDirectiveFile(filepath.Join(home, ".claude", "CLAUDE.md"), directive, *dryRun); err != nil {
+					return err
+				}
+			}
+		case "cursor":
+			p := filepath.Join(home, ".cursor", "mcp.json")
+			entry := jsonMCPEntry(url, regArg, false)
+			if err := upsertJSONMCPServer(p, "treedb", entry, *dryRun); err != nil {
+				return err
+			}
+		}
+	}
+
+	if *dryRun {
+		fmt.Printf("Dry run complete for client(s): %s (no files modified)\n", strings.Join(clients, ", "))
+	} else {
+		fmt.Printf("Configured TreeDB MCP for client(s): %s\n", strings.Join(clients, ", "))
+		if url == "" {
+			resolvedReg := config.ExpandHomePath(regArg)
+			if _, err := os.Stat(resolvedReg); os.IsNotExist(err) {
+				fmt.Printf("Next step: register a repository with `treedb-repo-mcp repo add \"$(pwd)\"`\n")
+			}
+		}
+	}
+	return nil
+}
+
+func resolveSetupClients(home, raw string) ([]string, error) {
+	sel := strings.ToLower(strings.TrimSpace(raw))
+	if sel == "" || sel == "auto" {
+		var detected []string
+		if pathExists(filepath.Join(home, ".gemini")) {
+			detected = append(detected, "antigravity")
+		}
+		if pathExists(filepath.Join(home, ".codex")) {
+			detected = append(detected, "codex")
+		}
+		if pathExists(filepath.Join(home, ".claude")) || pathExists(filepath.Join(home, ".claude.json")) {
+			detected = append(detected, "claude")
+		}
+		if pathExists(filepath.Join(home, ".cursor")) {
+			detected = append(detected, "cursor")
+		}
+		if len(detected) == 0 {
+			detected = []string{"antigravity"}
+		}
+		return detected, nil
+	}
+	if sel == "all" {
+		return []string{"antigravity", "codex", "claude", "cursor"}, nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, tok := range strings.Split(sel, ",") {
+		c := strings.ToLower(strings.TrimSpace(tok))
+		if c == "agy" {
+			c = "antigravity"
+		}
+		switch c {
+		case "antigravity", "codex", "claude", "cursor":
+			if !seen[c] {
+				seen[c] = true
+				out = append(out, c)
+			}
+		default:
+			return nil, fmt.Errorf("unsupported --client %q (want auto, all, antigravity, codex, claude, cursor)", tok)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no valid --client specified")
+	}
+	return out, nil
+}
+
+func pathExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func jsonMCPEntry(httpURL, cfgPath string, claudeHTTPType bool) map[string]any {
+	if httpURL != "" {
+		m := map[string]any{"url": httpURL}
+		if claudeHTTPType {
+			m["type"] = "http"
+		}
+		return m
+	}
+	return map[string]any{
+		"command": "treedb-repo-mcp",
+		"args":    []string{"mcp", "--config", cfgPath},
+	}
+}
+
+func upsertJSONMCPServer(path, serverName string, entry map[string]any, dryRun bool) error {
+	if dryRun {
+		fmt.Printf("[dry-run] upsert mcpServers.%s in %s\n", serverName, path)
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	root := map[string]any{}
+	if raw, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &root); err != nil {
+			return fmt.Errorf("parse %s: %w", path, err)
+		}
+	}
+	servers, ok := root["mcpServers"].(map[string]any)
+	if !ok || servers == nil {
+		servers = map[string]any{}
+		root["mcpServers"] = servers
+	}
+	servers[serverName] = entry
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	out = append(out, '\n')
+	if err := os.WriteFile(path, out, 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("  updated %s (mcpServers.%s)\n", path, serverName)
+	return nil
+}
+
+func upsertCodexTOMLMCP(path, httpURL, cfgPath string, dryRun bool) error {
+	if dryRun {
+		fmt.Printf("[dry-run] ensure [mcp_servers.treedb] in %s\n", path)
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	existing := ""
+	if raw, err := os.ReadFile(path); err == nil {
+		existing = string(raw)
+	}
+	var block string
+	if httpURL != "" {
+		block = fmt.Sprintf("[mcp_servers.treedb]\nurl = %q\n", httpURL)
+	} else {
+		block = fmt.Sprintf("[mcp_servers.treedb]\ncommand = \"treedb-repo-mcp\"\nargs = [\"mcp\", \"--config\", %q]\n", cfgPath)
+	}
+	if strings.Contains(existing, "[mcp_servers.treedb]") {
+		// Replace existing [mcp_servers.treedb] section cleanly up to next [section] or EOF.
+		lines := strings.Split(existing, "\n")
+		var out []string
+		skipping := false
+		replaced := false
+		for _, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "[mcp_servers.treedb]" {
+				skipping = true
+				if !replaced {
+					out = append(out, strings.TrimRight(block, "\n"))
+					replaced = true
+				}
+				continue
+			}
+			if skipping && strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+				skipping = false
+			}
+			if !skipping {
+				out = append(out, line)
+			}
+		}
+		updated := strings.TrimRight(strings.Join(out, "\n"), "\n") + "\n"
+		if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+			return err
+		}
+		fmt.Printf("  updated %s ([mcp_servers.treedb])\n", path)
+		return nil
+	}
+	sep := ""
+	if strings.TrimSpace(existing) != "" {
+		sep = "\n\n"
+	}
+	updated := strings.TrimRight(existing, "\n") + sep + block
+	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("  added [mcp_servers.treedb] to %s\n", path)
+	return nil
+}
+
+func ensureDirectiveFile(path, directive string, dryRun bool) error {
+	existing := ""
+	if raw, err := os.ReadFile(path); err == nil {
+		existing = string(raw)
+	}
+	if strings.Contains(existing, setupDirectiveHeader) || strings.Contains(existing, "## TreeDB Multi-Repo MCP & Agentic Memory Directive") {
+		if dryRun {
+			fmt.Printf("[dry-run] directive already present in %s\n", path)
+		} else {
+			fmt.Printf("  directive already present in %s\n", path)
+		}
+		return nil
+	}
+	if dryRun {
+		fmt.Printf("[dry-run] append TreeDB directive to %s\n", path)
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	sep := ""
+	if strings.TrimSpace(existing) != "" {
+		sep = "\n\n"
+	}
+	updated := strings.TrimRight(existing, "\n") + sep + directive
+	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("  added TreeDB directive to %s\n", path)
+	return nil
+}

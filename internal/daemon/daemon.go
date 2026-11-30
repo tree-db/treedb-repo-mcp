@@ -22,6 +22,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
+	"github.com/snissn/treedb-repo-mcp/internal/localembed"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -36,8 +37,9 @@ type StatusReport struct {
 	CurrentHeadSHA  string                      `json:"current_head_sha,omitempty"`
 	RepoSyncState   *store.SyncStateRecord      `json:"repo_sync_state,omitempty"`
 	GitHubSyncState *store.SyncStateRecord      `json:"github_sync_state,omitempty"`
-	Embedding       EmbeddingStatus             `json:"embedding"`
-	DiskUsageBytes  int64                       `json:"disk_usage_bytes"`
+	Embedding        EmbeddingStatus             `json:"embedding"`
+	ManagedEmbedders []localembed.InstanceStatus `json:"managed_embedders,omitempty"`
+	DiskUsageBytes   int64                       `json:"disk_usage_bytes"`
 	Collections     []store.IndexStorageSummary `json:"collections"`
 	Daemon          *DaemonRuntimeStatus        `json:"daemon,omitempty"`
 }
@@ -102,7 +104,8 @@ func buildStatusReportWithStorage(st *store.Store, rt *DaemonRuntimeStatus, cols
 			Model:      cfg.Embedding.Model,
 			Dimensions: cfg.Embedding.Dimensions,
 		},
-		DiskUsageBytes: diskBytes,
+		ManagedEmbedders: localembed.DefaultManager().Status(),
+		DiskUsageBytes:   diskBytes,
 		Collections:    cols,
 		Daemon:         rt,
 	}
@@ -1263,6 +1266,11 @@ func (d *Daemon) StartInitialSync(ctx context.Context) func() {
 			d.stateMu.Lock()
 			d.initialSyncing = false
 			d.stateMu.Unlock()
+			if d.store.HasEmbedder() {
+				go func() {
+					_ = d.store.WarmupVectorIndex(ctx)
+				}()
+			}
 		}()
 		if !hasRepo {
 			d.logf("[daemon] initial repository sync starting in background...")

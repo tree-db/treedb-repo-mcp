@@ -16,13 +16,14 @@ import (
 
 // SymbolOptions filters repo_symbols lookups via Engine.SearchSymbols / find_symbol.
 type SymbolOptions struct {
-	Name     string `json:"name"`
-	Ref      string `json:"ref,omitempty"`  // optional git commit SHA/ref for commit-exact fail-closed symbol search
-	Kind     string `json:"kind,omitempty"` // func, method, struct, interface, class, trait, enum, type, const, var, macro
-	Lang     string `json:"lang,omitempty"` // go, c, cpp, rust, python, typescript, javascript, java
-	TopDir   string `json:"top_dir,omitempty"`
-	DefsOnly bool   `json:"defs_only,omitempty"`
-	TopK     int    `json:"top_k,omitempty"`
+	Name        string `json:"name"`
+	Ref         string `json:"ref,omitempty"`  // optional git commit SHA/ref for commit-exact fail-closed symbol search
+	Kind        string `json:"kind,omitempty"` // func, method, struct, interface, class, trait, enum, type, const, var, macro
+	Lang        string `json:"lang,omitempty"` // go, c, cpp, rust, python, typescript, javascript, java
+	TopDir      string `json:"top_dir,omitempty"`
+	DefsOnly    bool   `json:"defs_only,omitempty"`
+	IncludeBody bool   `json:"include_body,omitempty"` // attach source body (capped at 80 lines) for single-hop edit prep
+	TopK        int    `json:"top_k,omitempty"`
 }
 
 // SymbolHit is one symbol definition or declaration returned by SearchSymbols.
@@ -40,6 +41,7 @@ type SymbolHit struct {
 	StartLine     int     `json:"start_line"`
 	EndLine       int     `json:"end_line"`
 	Sig           string  `json:"sig,omitempty"`
+	Body          string  `json:"body,omitempty"`
 	IsDef         bool    `json:"is_def"`
 	IsExported    bool    `json:"is_exported"`
 }
@@ -216,6 +218,9 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 				merged[i].Rank = i + 1
 			}
 			baseRes.Hits = merged
+			if opts.IncludeBody && len(baseRes.Hits) > 0 {
+				e.attachSymbolBodies(ctx, baseRes.Hits, opts.Ref)
+			}
 			baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
 			baseRes.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 			return baseRes, nil
@@ -383,8 +388,53 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 		})
 	}
 	resp.Hits = hits
+	if opts.IncludeBody && len(resp.Hits) > 0 {
+		e.attachSymbolBodies(ctx, resp.Hits, opts.Ref)
+	}
 	resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 	return resp, nil
+}
+
+const maxSymbolBodyLines = 80
+
+func (e *Engine) attachSymbolBodies(ctx context.Context, hits []SymbolHit, ref string) {
+	if e == nil || len(hits) == 0 {
+		return
+	}
+	for i := range hits {
+		h := &hits[i]
+		if h.Path == "" || h.StartLine <= 0 {
+			continue
+		}
+		endLine := h.EndLine
+		if endLine < h.StartLine {
+			endLine = h.StartLine
+		}
+		if endLine-h.StartLine+1 > maxSymbolBodyLines {
+			endLine = h.StartLine + maxSymbolBodyLines - 1
+		}
+		fc, err := e.GetFileContextAtRef(ctx, h.Path, ref, -1, h.StartLine, endLine)
+		if err != nil || len(fc.Chunks) == 0 {
+			continue
+		}
+		var outLines []string
+		for _, ch := range fc.Chunks {
+			lines := strings.Split(ch.Body, "\n")
+			chStart := ch.StartLine
+			if chStart <= 0 {
+				chStart = 1
+			}
+			for idx, line := range lines {
+				ln := chStart + idx
+				if ln >= h.StartLine && ln <= endLine {
+					outLines = append(outLines, line)
+				}
+			}
+		}
+		if len(outLines) > 0 {
+			h.Body = strings.TrimRight(strings.Join(outLines, "\n"), "\n")
+		}
+	}
 }
 
 func scoreSymbolCandidate(doc storedSymbolDoc, base float64) float64 {

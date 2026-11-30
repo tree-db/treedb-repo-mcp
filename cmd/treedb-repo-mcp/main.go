@@ -323,9 +323,13 @@ Usage:
   treedb-repo-mcp <command> [flags]
 
 Commands:
+  setup    Auto-wire MCP config & agent directives for Antigravity, Codex, Claude Code, and Cursor
   sync     One-shot incremental repo + GitHub sync and TreeDB text-v2 maintenance (supports --config for multi-repo)
   daemon   Run persistent sync daemon (fsnotify + git fast-forward poller + GitHub poller + Unix socket / Streamable HTTP MCP; supports --config)
   mcp      Run stdio MCP server (proxies to daemon by default, or use --readonly for direct RO mode; supports --config)
+  memory-serve  Run standalone zero-repo Agentic Memory MCP server (stdio or --http)
+  embed-warmup  Pre-download and verify managed local llama-server (Metal GPU on Apple Silicon)
+  embed-presets List built-in embedding model presets
   repo     Manage multi-repo registry: repo add <path>, repo remove <name>, repo list
   repos    Inspect multi-repo freshness/health status: repos status [--config ...] [--json]
   query    Run a quick CLI search against the indexed TreeDB store
@@ -345,6 +349,8 @@ func main() {
 
 	var err error
 	switch cmd {
+	case "setup":
+		err = runSetup(args)
 	case "sync":
 		err = runSync(args)
 	case "daemon":
@@ -397,12 +403,13 @@ func runSync(args []string) error {
 	fromCacheOnly := fs.Bool("gh-from-cache", false, "Index GitHub items from local JSONL cache without calling GitHub API")
 	skipRepo := fs.Bool("no-repo", false, "Skip local repository file indexing")
 	noMaintain := fs.Bool("no-maintain", false, "Skip TreeDB text-v2 posting-block sealing and storage compaction")
+	asJSON := fs.Bool("json", false, "Print full multi-repo status JSON instead of a compact summary")
 	_ = fs.Parse(args)
 
 	if strings.TrimSpace(cf.configPath) != "" {
 		ctx, cancel := signalContext()
 		defer cancel()
-		return runMultiSync(ctx, cf.configPath, *fromCacheOnly, *skipRepo, *noMaintain)
+		return runMultiSyncWithFormat(ctx, cf.configPath, *fromCacheOnly, *skipRepo, *noMaintain, *asJSON)
 	}
 
 	cfg, err := cf.toConfig()

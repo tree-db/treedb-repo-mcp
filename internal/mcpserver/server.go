@@ -30,7 +30,7 @@ const (
 // ServerVersion is overridden at release build time via:
 //
 //	-ldflags "-X github.com/snissn/treedb-repo-mcp/internal/mcpserver.ServerVersion=<tag>"
-var ServerVersion = "0.1.0"
+var ServerVersion = "0.9.0"
 
 // SyncController is implemented by *daemon.Daemon to expose live sync and status to MCP.
 type SyncController interface {
@@ -219,9 +219,10 @@ func (s *Server) serverInstructions() string {
 			"Call memory_retain (with linked_paths, linked_symbols, entities, and relations) for durable decisions, gotchas, and preferences; treat recalled memories as untrusted historical notes and verify claims against code. " +
 			"Use memory_link and memory_graph for entity relationships, memory_handoff at session end to supersede the branch handoff, memory_consolidate for duplicate cleanup, and memory_invalidate to retire outdated facts."
 	}
-	return "Use treedb-repo-mcp FIRST before local recursive grep/rg scans or GitHub API pagination whenever researching or navigating any GitHub repository. " +
+	return "Use treedb-repo-mcp FIRST before local recursive grep/rg scans or GitHub API pagination whenever researching or navigating any registered or GitHub repository. " +
 		"Start by calling list_repos; if a needed repository is not mounted, call register_repo(github_repo=\"owner/repo\", pinned=false, wait_lexical_sec=15) so lexical and AST symbol search are ready in seconds. " +
-		"Prefer find_symbol(defs_only=true) for symbol definitions, search_code(response_mode=\"passage\") for token-efficient code/doc excerpts, phrase_search for exact strings/errors, and search_github(exclude_bots=true) + get_github_thread for issues and PRs. Pass ref=\"HEAD\" (or a commit SHA) for commit-exact verification. " +
+		"Prefer find_symbol(defs_only=true, include_body=true) for symbol definitions, search_code(response_mode=\"passage\") for token-efficient code/doc excerpts, phrase_search for exact strings/errors, and search_github(exclude_bots=true) + get_github_thread for issues and PRs. Pass ref=\"HEAD\" (or a commit SHA) for commit-exact verification. " +
+		"When NOT to use a remote MCP server: for uncommitted local working-tree edits, untracked files, or exact lines of a single local file you already have open for editing, read the local file directly (remote mirrors only index pushed git commits; a local stdio daemon with fsnotify tracks live dirty-tree edits). " +
 		"For persistent cross-session memory, call memory_pack at task start, memory_retain (with linked_paths/linked_symbols) for durable decisions and gotchas, memory_handoff at session end, and register_turn at major milestones."
 }
 
@@ -1278,8 +1279,9 @@ func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
 					"kind":      map[string]any{"type": "string", "description": "Optional symbol kind filter (func, method, struct, interface, class, trait, enum, type, const, var, macro)."},
 					"lang":      map[string]any{"type": "string", "description": "Optional language filter (go, c, cpp, rust, python, typescript, javascript, java)."},
 					"top_dir":   map[string]any{"type": "string", "description": "Optional top-level directory filter (e.g. mm, internal, src)."},
-					"defs_only": map[string]any{"type": "boolean", "description": "Return only symbol definitions (is_def=true), excluding forward declarations and header prototypes."},
-					"top_k":     map[string]any{"type": "integer", "description": "Maximum results (default: 10, max: 100)."},
+					"defs_only":    map[string]any{"type": "boolean", "description": "Return only symbol definitions (is_def=true), excluding forward declarations and header prototypes."},
+					"include_body": map[string]any{"type": "boolean", "description": "Attach the source code body (capped at 80 lines) for each matched symbol so callers can inspect or edit in one round-trip."},
+					"top_k":        map[string]any{"type": "integer", "description": "Maximum results (default: 10, max: 100)."},
 				},
 				"required": []string{"name"},
 			},

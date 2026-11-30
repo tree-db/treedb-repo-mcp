@@ -352,8 +352,15 @@ func (s *Store) EmbedQuery(ctx context.Context, text string) ([]float32, error) 
 	if s.queryEmbedder == nil {
 		return nil, errors.New("store: embeddings are not configured")
 	}
+	fp := s.cfg.Embedding.Fingerprint()
+	if cached, ok := defaultQueryEmbedCache.Get(fp, text); ok {
+		return cached, nil
+	}
 	s.queryEmbMu.Lock()
 	defer s.queryEmbMu.Unlock()
+	if cached, ok := defaultQueryEmbedCache.Get(fp, text); ok {
+		return cached, nil
+	}
 	vecs, err := s.queryEmbedder.EmbedBatch(ctx, [][]byte{[]byte(text)})
 	if err != nil {
 		return nil, err
@@ -361,7 +368,32 @@ func (s *Store) EmbedQuery(ctx context.Context, text string) ([]float32, error) 
 	if len(vecs) != 1 {
 		return nil, fmt.Errorf("store: query embedder returned %d vectors, want 1", len(vecs))
 	}
+	defaultQueryEmbedCache.Put(fp, text, vecs[0])
 	return vecs[0], nil
+}
+
+// WarmupVectorIndex runs one lightweight quantized vector search probe on
+// RepoChunks so TreeDB's quantized vector pack and OS page cache are warm
+// before the first agent query arrives.
+func (s *Store) WarmupVectorIndex(ctx context.Context) error {
+	if s == nil || !s.HasEmbedder() || s.RepoChunks == nil || s.cfg.Embedding.Dimensions <= 0 {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	q := make([]float32, s.cfg.Embedding.Dimensions)
+	q[0] = 1.0
+	_, err := s.RepoChunks.SearchVectorIndex(collections.VectorIndexSearchOptions{
+		IndexName:                 VectorIndexName,
+		QuantizedIndexName:        VectorQuantizedIndexName,
+		Query:                     q,
+		TopK:                      1,
+		EfSearch:                  8,
+		QueryMode:                 collections.VectorIndexQueryModeQuantizedRerank,
+		QuantizedRerankCandidates: 4,
+	})
+	return err
 }
 
 // InsertBatchWithVectors writes a batch of non-vector retained JSON documents

@@ -50,9 +50,11 @@ func insertUbiquitousChunks(t *testing.T, st *store.Store, count int, withVec bo
 		// Decrease body length slightly as ordinal grows so later blocks have higher
 		// BM25 scores and Block-Max WAND must evaluate across all 4,200 candidates.
 		pad := strings.Repeat(" x", (count-i)/150)
+		path := fmt.Sprintf("pkg/file_%04d.go", i)
 		rec := map[string]any{
 			"id":            id,
-			"path":          fmt.Sprintf("pkg/file_%04d.go", i),
+			"parent_id":     store.EncodeParentID(path),
+			"path":          path,
 			"top_dir":       "pkg",
 			"ext":           "go",
 			"lang":          "go",
