@@ -213,6 +213,39 @@ func TestGlobalMemoryDualScopeMCP(t *testing.T) {
 		t.Fatalf("expected >=2 edges in 2-hop memory_graph fan-out, got %+v", gResp.Edges)
 	}
 
+	// 5b. Test memory_handoff, memory_pack, and memory_consolidate over MCP
+	txt, isErr = callMCPTool(t, srv, "memory_handoff", map[string]any{
+		"repo":       "snissn/alpha",
+		"branch":     "main",
+		"summary":    "Alpha cache tuning completed; ready for benchmark.",
+		"next_steps": []string{"Run unified-bench"},
+	})
+	if isErr {
+		t.Fatalf("memory_handoff failed: %s", txt)
+	}
+	txt, isErr = callMCPTool(t, srv, "memory_pack", map[string]any{
+		"query":      "cache zero-motion",
+		"branch":     "main",
+		"max_tokens": 800,
+	})
+	if isErr {
+		t.Fatalf("memory_pack failed: %s", txt)
+	}
+	var packResp memory.PackResponse
+	if err := json.Unmarshal([]byte(txt), &packResp); err != nil {
+		t.Fatalf("unmarshal memory_pack: %v\n%s", err, txt)
+	}
+	if packResp.Handoff == nil || packResp.EstimatedTokens > 800 || packResp.PackedMarkdown == "" {
+		t.Fatalf("unexpected memory_pack response: %+v", packResp)
+	}
+	txt, isErr = callMCPTool(t, srv, "memory_consolidate", map[string]any{
+		"repo":    "global",
+		"dry_run": true,
+	})
+	if isErr {
+		t.Fatalf("memory_consolidate failed: %s", txt)
+	}
+
 	// 6. Invalidate the global memory via repo="global"
 	txt, isErr = callMCPTool(t, srv, "memory_invalidate", map[string]any{
 		"repo":   "global",

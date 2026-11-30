@@ -852,6 +852,105 @@ func (s *Server) runFanOutGraph(
 	return merged, nil
 }
 
+func (s *Server) runFanOutMemoryPack(
+	ctx context.Context,
+	targets []RepoTarget,
+	opts memory.PackOptions,
+) (memory.PackResponse, error) {
+	if len(targets) == 1 {
+		res, err := targets[0].Memory.Pack(ctx, opts)
+		if err != nil {
+			return memory.PackResponse{}, err
+		}
+		if s.multiMode || targets[0].Name == "global" {
+			if res.Handoff != nil && res.Handoff.Repo == "" {
+				res.Handoff.Repo = targets[0].Name
+			}
+			for i := range res.Memories {
+				if res.Memories[i].Repo == "" {
+					res.Memories[i].Repo = targets[0].Name
+				}
+			}
+			for i := range res.RelatedEdges {
+				if res.RelatedEdges[i].Repo == "" {
+					res.RelatedEdges[i].Repo = targets[0].Name
+				}
+			}
+		}
+		return res, nil
+	}
+
+	start := time.Now()
+	type partResult struct {
+		name string
+		res  memory.PackResponse
+		err  error
+	}
+	parts := make([]partResult, len(targets))
+	var wg sync.WaitGroup
+	for i, t := range targets {
+		wg.Add(1)
+		go func(idx int, tgt RepoTarget) {
+			defer wg.Done()
+			r, err := tgt.Memory.Pack(ctx, opts)
+			parts[idx] = partResult{name: tgt.Name, res: r, err: err}
+		}(i, t)
+	}
+	wg.Wait()
+
+	var bestHandoff *memory.MemoryView
+	var allMems []memory.MemoryView
+	var allEdges []memory.EdgeView
+	var notes []string
+	var errs []string
+	for _, p := range parts {
+		if p.err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", p.name, p.err))
+			continue
+		}
+		if p.res.Handoff != nil {
+			h := *p.res.Handoff
+			h.Repo = p.name
+			if bestHandoff == nil || h.UpdatedAt > bestHandoff.UpdatedAt {
+				hc := h
+				bestHandoff = &hc
+			}
+		}
+		for _, mv := range p.res.Memories {
+			mv.Repo = p.name
+			allMems = append(allMems, mv)
+		}
+		for _, ev := range p.res.RelatedEdges {
+			ev.Repo = p.name
+			allEdges = append(allEdges, ev)
+		}
+		for _, n := range p.res.Notes {
+			notes = append(notes, fmt.Sprintf("[%s] %s", p.name, n))
+		}
+	}
+	if len(errs) == len(targets) {
+		return memory.PackResponse{}, errors.New(strings.Join(errs, "; "))
+	}
+	if len(errs) > 0 {
+		notes = append(notes, "partial repo errors: "+strings.Join(errs, "; "))
+	}
+	sort.SliceStable(allMems, func(i, j int) bool {
+		if allMems[i].Score != allMems[j].Score {
+			return allMems[i].Score > allMems[j].Score
+		}
+		return allMems[i].UpdatedAt > allMems[j].UpdatedAt
+	})
+	sort.SliceStable(allEdges, func(i, j int) bool {
+		if allEdges[i].Hop != allEdges[j].Hop {
+			return allEdges[i].Hop < allEdges[j].Hop
+		}
+		return allEdges[i].Confidence > allEdges[j].Confidence
+	})
+	merged := memory.BuildPackResponse(opts.Query, opts.Branch, opts.MaxTokens, bestHandoff, allMems, allEdges, notes)
+	merged.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+	return merged, nil
+}
+
 func (s *Server) buildMultiStatusReport() daemon.MultiStatusReport {
 	if s.multiCtrl != nil {
 		return s.multiCtrl.MultiStatus()

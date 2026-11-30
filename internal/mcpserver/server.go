@@ -681,6 +681,102 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		}
 		return jsonToolResult(res)
 
+	case "memory_handoff":
+		var sel struct {
+			Repo string `json:"repo,omitempty"`
+		}
+		if err := json.Unmarshal(args, &sel); err != nil {
+			return errToolResult("invalid arguments for memory_handoff: " + err.Error())
+		}
+		var input memory.HandoffInput
+		if err := json.Unmarshal(args, &input); err != nil {
+			return errToolResult("invalid arguments for memory_handoff: " + err.Error())
+		}
+		target, err := s.resolveMemoryTarget(sel.Repo, input.Namespace)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		if target.Name == "global" && strings.TrimSpace(input.Namespace) == "" {
+			input.Namespace = "global"
+		}
+		mv, err := target.Memory.Handoff(ctx, input)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		if s.multiMode || target.Name == "global" {
+			mv.Repo = target.Name
+		}
+		return jsonToolResult(mv)
+
+	case "memory_pack":
+		var sel repoSelector
+		if err := json.Unmarshal(args, &sel); err != nil {
+			return errToolResult("invalid arguments for memory_pack: " + err.Error())
+		}
+		var opts memory.PackOptions
+		if err := json.Unmarshal(args, &opts); err != nil {
+			return errToolResult("invalid arguments for memory_pack: " + err.Error())
+		}
+		targets, err := s.resolveMemorySearchTargets(sel, opts.Namespace)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		res, err := s.runFanOutMemoryPack(ctx, targets, opts)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+
+	case "memory_consolidate":
+		var sel struct {
+			Repo                  string `json:"repo,omitempty"`
+			IncludeTurnPromotions *bool  `json:"include_turn_promotions,omitempty"`
+		}
+		if err := json.Unmarshal(args, &sel); err != nil {
+			return errToolResult("invalid arguments for memory_consolidate: " + err.Error())
+		}
+		var opts memory.ConsolidateOptions
+		if err := json.Unmarshal(args, &opts); err != nil {
+			return errToolResult("invalid arguments for memory_consolidate: " + err.Error())
+		}
+		target, err := s.resolveMemoryTarget(sel.Repo, opts.Namespace)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		includeTurns := true
+		if sel.IncludeTurnPromotions != nil {
+			includeTurns = *sel.IncludeTurnPromotions
+		}
+		if includeTurns && s.dynCtrl != nil && s.dynCtrl.ControlStore() != nil {
+			filterRepo := target.Name
+			if filterRepo == "global" {
+				filterRepo = ""
+			}
+			if turns, tErr := s.dynCtrl.ControlStore().ListTurns(telemetry.TurnFilter{
+				Repo:   filterRepo,
+				Status: "done",
+				Limit:  30,
+			}); tErr == nil {
+				for _, t := range turns {
+					opts.RecentTurns = append(opts.RecentTurns, memory.TurnCandidate{
+						TurnID:       t.ID,
+						AgentID:      t.AgentID,
+						Repo:         t.Repo,
+						TaskRef:      t.TaskRef,
+						Branch:       t.Branch,
+						Summary:      t.Summary,
+						FilesTouched: t.FilesTouched,
+						CreatedAt:    t.CreatedAtISO,
+					})
+				}
+			}
+		}
+		res, err := target.Memory.Consolidate(ctx, opts)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+
 	case "sync_now":
 		targetRepo, doRepo, doGitHub, doMaintain, err := parseSyncNowParams(args)
 		if err != nil {
@@ -1297,6 +1393,65 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 					"max_edges":        map[string]any{"type": "integer", "description": "Maximum edges to return (default: 50, max: 200)."},
 				},
 				"required": []string{"entity"},
+			},
+		},
+		{
+			Name:        "memory_handoff",
+			Description: "Write or supersede the single active session handoff ledger for a repository/branch (summary, completed, blockers, next_steps, linked_paths) so the next agent session starts with crisp continuity.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":                map[string]any{"type": "string", "description": "Repository name or \"global\"."},
+					"namespace":           map[string]any{"type": "string", "description": "Optional memory namespace."},
+					"branch":              map[string]any{"type": "string", "description": "Git branch name (auto-detected or defaults to \"main\")."},
+					"task_ref":            map[string]any{"type": "string", "description": "Optional issue, PR, or sprint reference."},
+					"summary":             map[string]any{"type": "string", "description": "Concise summary of current state (required)."},
+					"completed":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Completed items in this session."},
+					"blockers":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Open blockers or caveats."},
+					"next_steps":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Concrete next actions for the following session."},
+					"linked_paths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Key files touched or relevant (enables code-drift checks)."},
+					"linked_symbols":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Key AST symbols."},
+					"entities":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Named entities to link into memory_edges."},
+					"source_agent_id":     map[string]any{"type": "string", "description": "Agent ID writing this handoff."},
+					"verification_status": map[string]any{"type": "string", "enum": []string{"unverified", "test_verified", "pr_merged", "owner_confirmed"}},
+					"ttl_seconds":         map[string]any{"type": "integer", "description": "TTL in seconds (default: 14 days; pass -1 for durable)."},
+				},
+				"required": []string{"summary"},
+			},
+		},
+		{
+			Name:        "memory_pack",
+			Description: "Assemble a strictly token-budgeted progressive context block (packed_markdown) combining the active branch handoff, top hybrid/lexical memories, git code-drift warnings, and 1–2 hop graph triples for cold-start agent turns.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":                      map[string]any{"type": "string", "description": "Optional repository name or \"global\"."},
+					"repos":                     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repos (may include \"global\")."},
+					"query":                     map[string]any{"type": "string", "description": "Optional task/topic query to rank relevant memories."},
+					"branch":                    map[string]any{"type": "string", "description": "Optional git branch to prioritize its active handoff."},
+					"namespace":                 map[string]any{"type": "string", "description": "Optional namespace filter."},
+					"max_tokens":                map[string]any{"type": "integer", "description": "Strict token budget (default: 1500, range 200..12000)."},
+					"include_handoff":           map[string]any{"type": "boolean", "description": "Include active session handoff first (default: true)."},
+					"graph_hops":                map[string]any{"type": "integer", "enum": []int{0, 1, 2}, "description": "Graph neighbor expansion hops (default: 1)."},
+					"exclude_injection_flagged": map[string]any{"type": "boolean", "description": "Exclude prompt-injection-flagged memories (default: true)."},
+					"ref":                       map[string]any{"type": "string", "description": "Optional git ref/SHA for drift checks."},
+					"as_of":                     map[string]any{"type": "string", "description": "Optional point-in-time validity timestamp."},
+				},
+			},
+		},
+		{
+			Name:        "memory_consolidate",
+			Description: "Deterministic, idempotent memory hygiene: archives active near-duplicates (preserving highest-verification winner), decays stale unverified memories without deleting audit history, and surfaces unpromoted completed agent turns for agent confirmation.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":                    map[string]any{"type": "string", "description": "Repository name or \"global\"."},
+					"namespace":               map[string]any{"type": "string", "description": "Optional namespace filter."},
+					"dry_run":                 map[string]any{"type": "boolean", "description": "Preview consolidation actions without mutating TreeDB (default: false)."},
+					"dedupe_threshold":        map[string]any{"type": "number", "description": "Jaccard token similarity threshold for near-duplicate archival (default: 0.80)."},
+					"stale_unverified_days":   map[string]any{"type": "integer", "description": "Soft-archive unaccessed unverified non-procedural memories older than N days (default: 30; -1 disables)."},
+					"include_turn_promotions": map[string]any{"type": "boolean", "description": "Surface unpromoted completed agent_turns as promotion candidates (default: true)."},
+				},
 			},
 		},
 		{

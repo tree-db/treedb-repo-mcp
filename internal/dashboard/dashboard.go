@@ -1,14 +1,17 @@
 package dashboard
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
 )
 
@@ -42,7 +45,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		h.handleDashboardJSON(w)
+		h.handleDashboardJSON(w, r)
 
 	case "/api/turns":
 		if r.Method != http.MethodGet {
@@ -82,6 +85,34 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleSyncRepo(w, r)
 
+	case "/api/memories":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleListMemories(w, r)
+
+	case "/api/memories/verify":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleVerifyMemory(w, r)
+
+	case "/api/memories/invalidate":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleInvalidateMemory(w, r)
+
+	case "/api/memories/consolidate":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleConsolidateMemories(w, r)
+
 	default:
 		http.NotFound(w, r)
 	}
@@ -94,7 +125,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func (h *Handler) handleDashboardJSON(w http.ResponseWriter) {
+func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	st := h.md.MultiStatus()
 	reg := h.md.RegistryConfigSnapshot()
@@ -113,6 +144,8 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter) {
 		overview, _, sessions, recentTurns, recentEvents = cs.DashboardSnapshot(now, 80, 80)
 	}
 
+	_, memSummary := h.collectMemories(r.Context(), "", "", "", false, "", false, 100)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"generated_at":     now.Format(time.RFC3339),
 		"default_repo":     st.DefaultRepo,
@@ -124,6 +157,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter) {
 		"total_disk_mib":   totalDiskMiB,
 		"backfill_queue":   st.BackfillQueue,
 		"overview":         overview,
+		"memory_summary":   memSummary,
 		"repos":            st.Summaries,
 		"sessions":         sessions,
 		"recent_turns":     recentTurns,
@@ -260,4 +294,237 @@ func (h *Handler) handleSyncRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "repo": mr.Name, "result": res})
+}
+
+type memorySummary struct {
+	Total                 int `json:"total"`
+	GlobalCount           int `json:"global_count"`
+	StaleCount            int `json:"stale_count"`
+	UnverifiedCount       int `json:"unverified_count"`
+	VerifiedCount         int `json:"verified_count"`
+	InjectionFlaggedCount int `json:"injection_flagged_count"`
+}
+
+func (h *Handler) resolveMemoryService(repo string) (*memory.Service, string, error) {
+	req := strings.TrimSpace(repo)
+	if strings.EqualFold(req, "global") {
+		if gm := h.md.GlobalMemory(); gm != nil {
+			return gm, "global", nil
+		}
+		return nil, "", http.ErrMissingFile
+	}
+	mr, err := h.md.GetRepo(req)
+	if err != nil {
+		return nil, "", err
+	}
+	return mr.Memory, mr.Name, nil
+}
+
+func (h *Handler) collectMemories(
+	ctx context.Context,
+	repoFilter, tierFilter, verFilter string,
+	staleOnly bool,
+	query string,
+	includeInactive bool,
+	limit int,
+) ([]memory.MemoryView, memorySummary) {
+	type target struct {
+		name string
+		svc  *memory.Service
+	}
+	var targets []target
+	reqRepo := strings.TrimSpace(repoFilter)
+	if reqRepo == "" || strings.EqualFold(reqRepo, "global") {
+		if gm := h.md.GlobalMemory(); gm != nil {
+			targets = append(targets, target{name: "global", svc: gm})
+		}
+	}
+	if !strings.EqualFold(reqRepo, "global") {
+		for _, mr := range h.md.Repos() {
+			if reqRepo != "" && !strings.EqualFold(mr.Name, reqRepo) {
+				continue
+			}
+			if mr.Memory != nil {
+				targets = append(targets, target{name: mr.Name, svc: mr.Memory})
+			}
+		}
+	}
+
+	var all []memory.MemoryView
+	var sum memorySummary
+	for _, t := range targets {
+		rec, err := t.svc.Recall(ctx, memory.RecallOptions{
+			Query:              strings.TrimSpace(query),
+			Mode:               "lexical",
+			Tier:               strings.TrimSpace(tierFilter),
+			VerificationStatus: strings.TrimSpace(verFilter),
+			IncludeInactive:    includeInactive,
+			TopK:               100,
+		})
+		if err != nil {
+			continue
+		}
+		for _, mv := range rec.Memories {
+			mv.Repo = t.name
+			sum.Total++
+			if t.name == "global" {
+				sum.GlobalCount++
+			}
+			if mv.StaleCodeWarning {
+				sum.StaleCount++
+			}
+			if mv.VerificationStatus == "unverified" || mv.VerificationStatus == "" {
+				sum.UnverifiedCount++
+			} else {
+				sum.VerifiedCount++
+			}
+			if mv.InjectionWarning {
+				sum.InjectionFlaggedCount++
+			}
+			if staleOnly && !mv.StaleCodeWarning {
+				continue
+			}
+			all = append(all, mv)
+		}
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		if all[i].StaleCodeWarning != all[j].StaleCodeWarning {
+			return all[i].StaleCodeWarning
+		}
+		return all[i].UpdatedAt > all[j].UpdatedAt
+	})
+	if limit > 0 && len(all) > limit {
+		all = all[:limit]
+	}
+	if all == nil {
+		all = []memory.MemoryView{}
+	}
+	return all, sum
+}
+
+func (h *Handler) handleListMemories(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := 100
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 200 {
+			limit = n
+		}
+	}
+	mems, sum := h.collectMemories(
+		r.Context(),
+		q.Get("repo"),
+		q.Get("tier"),
+		q.Get("verification"),
+		strings.EqualFold(q.Get("stale_only"), "true"),
+		q.Get("q"),
+		strings.EqualFold(q.Get("include_inactive"), "true"),
+		limit,
+	)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"memories": mems,
+		"summary":  sum,
+	})
+}
+
+func (h *Handler) handleVerifyMemory(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req struct {
+		Repo               string `json:"repo"`
+		ID                 string `json:"id"`
+		VerificationStatus string `json:"verification_status"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.VerificationStatus) == "" {
+		req.VerificationStatus = "owner_confirmed"
+	}
+	svc, name, err := h.resolveMemoryService(req.Repo)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	mv, err := svc.UpdateVerification(r.Context(), req.ID, req.VerificationStatus)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	mv.Repo = name
+	writeJSON(w, http.StatusOK, mv)
+}
+
+func (h *Handler) handleInvalidateMemory(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req struct {
+		Repo   string `json:"repo"`
+		ID     string `json:"id"`
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		req.Reason = "invalidated_via_dashboard"
+	}
+	svc, name, err := h.resolveMemoryService(req.Repo)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	mv, err := svc.Invalidate(r.Context(), memory.InvalidateInput{ID: req.ID, Reason: req.Reason})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	mv.Repo = name
+	writeJSON(w, http.StatusOK, mv)
+}
+
+func (h *Handler) handleConsolidateMemories(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req struct {
+		Repo   string `json:"repo"`
+		DryRun bool   `json:"dry_run"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Repo) == "" {
+		req.Repo = "global"
+	}
+	svc, name, err := h.resolveMemoryService(req.Repo)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	opts := memory.ConsolidateOptions{DryRun: req.DryRun}
+	if cs := h.md.ControlStore(); cs != nil {
+		filterRepo := name
+		if filterRepo == "global" {
+			filterRepo = ""
+		}
+		if turns, tErr := cs.ListTurns(telemetry.TurnFilter{Repo: filterRepo, Status: "done", Limit: 30}); tErr == nil {
+			for _, t := range turns {
+				opts.RecentTurns = append(opts.RecentTurns, memory.TurnCandidate{
+					TurnID:       t.ID,
+					AgentID:      t.AgentID,
+					Repo:         t.Repo,
+					TaskRef:      t.TaskRef,
+					Branch:       t.Branch,
+					Summary:      t.Summary,
+					FilesTouched: t.FilesTouched,
+					CreatedAt:    t.CreatedAtISO,
+				})
+			}
+		}
+	}
+	res, err := svc.Consolidate(r.Context(), opts)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }

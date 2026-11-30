@@ -12,6 +12,7 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
 )
 
@@ -114,5 +115,58 @@ func TestDashboardHTMLAndAPIs(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/events", nil))
 	if strings.Contains(rec.Body.String(), "ghp_1234567890") || !strings.Contains(rec.Body.String(), "[redacted]") {
 		t.Fatalf("expected secret query_preview to be redacted in /api/events: %s", rec.Body.String())
+	}
+
+	// Verify Memory & Drift Explorer HTML & zero-motion CSS
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	html := rec.Body.String()
+	if !strings.Contains(html, "Memory &amp; Drift Explorer") {
+		t.Fatalf("expected Memory & Drift Explorer in /dashboard HTML")
+	}
+	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") {
+		t.Fatalf("expected zero CSS animations/transitions in /dashboard HTML")
+	}
+
+	// Retain a global memory and test /api/memories, /api/memories/verify, /api/memories/consolidate, /api/memories/invalidate
+	mv, err := md.GlobalMemory().Retain(context.Background(), memory.RetainInput{
+		Namespace:          "global",
+		Kind:               "decision",
+		Title:              "Dashboard explorer test",
+		Body:               "Verify one-click promotion and invalidation from /dashboard.",
+		VerificationStatus: "unverified",
+	})
+	if err != nil {
+		t.Fatalf("GlobalMemory.Retain: %v", err)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/memories?repo=global", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), mv.ID) {
+		t.Fatalf("GET /api/memories code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// One-click verify -> owner_confirmed
+	verReq := httptest.NewRequest(http.MethodPost, "/api/memories/verify", strings.NewReader(`{"repo":"global","id":"`+mv.ID+`","verification_status":"owner_confirmed"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"owner_confirmed"`) {
+		t.Fatalf("POST /api/memories/verify code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Consolidate dry_run
+	consReq := httptest.NewRequest(http.MethodPost, "/api/memories/consolidate", strings.NewReader(`{"repo":"global","dry_run":true}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, consReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"dry_run":true`) {
+		t.Fatalf("POST /api/memories/consolidate code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// One-click invalidate
+	invReq := httptest.NewRequest(http.MethodPost, "/api/memories/invalidate", strings.NewReader(`{"repo":"global","id":"`+mv.ID+`","reason":"dashboard test"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, invReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"active":false`) {
+		t.Fatalf("POST /api/memories/invalidate code=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
