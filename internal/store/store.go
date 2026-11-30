@@ -38,6 +38,10 @@ const (
 	VectorQuantizedIndexName = "embedding_scalar_u8"
 )
 
+// ErrEmbeddingBackfillPending indicates a scope has been indexed lexically on a
+// vector-enabled store and is waiting for background GPU embedding backfill.
+var ErrEmbeddingBackfillPending = errors.New("embedding backfill in progress")
+
 // ConservativeStopWords filters only ultra-high-frequency English glue words
 // while preserving single letters and scientific/code tokens (e.g. a, e, s, h,
 // x, z, e0, e1, sb18, no, not, in, on, or, and).
@@ -58,10 +62,11 @@ type Store struct {
 	closeMu       sync.Mutex
 	closed        bool
 	manager       *collections.CollectionManager
-	embedder      embedding.Embedder
-	embMu         sync.Mutex
-	queryEmbedder embedding.Embedder
-	queryEmbMu    sync.Mutex
+	embedder       embedding.Embedder
+	embMu          sync.Mutex
+	queryEmbedder  embedding.Embedder
+	queryEmbMu     sync.Mutex
+	placeholderVec []float32
 
 	syncStateMu     sync.RWMutex
 	syncStateGen    uint64
@@ -240,6 +245,9 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 		}
 		s.embedder = emb
 		s.queryEmbedder = qEmb
+		ph := make([]float32, cfg.Embedding.Dimensions)
+		ph[0] = 1.0
+		s.placeholderVec = ph
 
 		if !readOnly {
 			effectiveMaxTokens := cfg.Embedding.MaxContextTokens
@@ -348,7 +356,16 @@ func (s *Store) InsertBatchWithVectors(col *collections.Collection, ids, retaine
 		_, err := col.InsertBatch(ids, retainedDocs)
 		return err
 	}
-	if len(vecs) != len(ids) {
+	if len(vecs) == 0 {
+		// Lexical-first Stage 1 on a vector-enabled ColumnStore collection:
+		// supply a shared L2-normalized unit-axis placeholder vector per row.
+		// Searches never touch the vector index while EmbeddingPending(scope) is true,
+		// and Stage 2 GPU backfill replaces all rows with real embeddings + ColumnAssetGC.
+		vecs = make([][]float32, len(ids))
+		for i := range vecs {
+			vecs[i] = s.placeholderVec
+		}
+	} else if len(vecs) != len(ids) {
 		return fmt.Errorf("store: InsertBatchWithVectors vector count mismatch (%d vs %d)", len(vecs), len(ids))
 	}
 	_, _, err := col.InsertBatchWithStatsValidatedFloat32Projection(
@@ -430,8 +447,17 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 		return stats, err
 	}
 	if s.HasEmbedder() {
-		if err := s.rebuildVectorIndexesContext(ctx, compact, s.RepoChunks, s.GHItems, s.GHComments); err != nil {
-			return stats, err
+		var readyCols []*collections.Collection
+		if !s.EmbeddingPending("repo") {
+			readyCols = append(readyCols, s.RepoChunks)
+		}
+		if !s.EmbeddingPending("github") {
+			readyCols = append(readyCols, s.GHItems, s.GHComments)
+		}
+		if len(readyCols) > 0 {
+			if err := s.rebuildVectorIndexesContext(ctx, compact, readyCols...); err != nil {
+				return stats, err
+			}
 		}
 	}
 	return stats, nil
@@ -964,6 +990,29 @@ func (s *Store) gcColumnAssets(ctx context.Context, col *collections.Collection)
 	return lastErr
 }
 
+// EmbeddingPending reports whether scope ("repo" or "github") has been indexed
+// lexically on an embedding-enabled store and is awaiting background embedding backfill.
+func (s *Store) EmbeddingPending(scope string) bool {
+	if !s.HasEmbedder() {
+		return false
+	}
+	rec, ok, err := s.GetSyncState(scope)
+	if err != nil || !ok {
+		return false
+	}
+	hasDocs := false
+	switch scope {
+	case "repo":
+		hasDocs = rec.FilesIndexed > 0 || rec.ChunksIndexed > 0
+	case "github":
+		hasDocs = rec.IssuesCount > 0 || rec.PRsCount > 0 || rec.CommentsCount > 0
+	}
+	if !hasDocs {
+		return false
+	}
+	return strings.TrimSpace(rec.EmbedProvider) == "" && strings.TrimSpace(rec.EmbedFingerprint) == ""
+}
+
 // VerifyEmbeddingForScope checks that indexed documents in scope ("repo" or "github")
 // were embedded with the currently configured embedding model before vector/hybrid search.
 func (s *Store) VerifyEmbeddingForScope(scope string) error {
@@ -984,12 +1033,36 @@ func (s *Store) VerifyEmbeddingForScope(scope string) error {
 	if !hasDocs {
 		return nil
 	}
+	if strings.TrimSpace(rec.EmbedProvider) == "" && strings.TrimSpace(rec.EmbedFingerprint) == "" {
+		return ErrEmbeddingBackfillPending
+	}
 	if !rec.MatchesEmbedding(s.cfg.Embedding) {
 		return fmt.Errorf("embedding model mismatch for %s (indexed with provider=%q model=%q dims=%d; current provider=%q model=%q dims=%d): run sync to re-embed existing corpus",
 			scope, rec.EmbedProvider, rec.EmbedModel, rec.EmbedDims,
 			s.cfg.Embedding.Provider, s.cfg.Embedding.Model, s.cfg.Embedding.Dimensions)
 	}
 	return nil
+}
+
+// NeedsEmbeddingBackfill reports whether this embedding-enabled store has not yet
+// completed embeddings for repo or (when enabled) github scopes.
+func (s *Store) NeedsEmbeddingBackfill() bool {
+	if !s.HasEmbedder() {
+		return false
+	}
+	if rec, ok, err := s.GetSyncState("repo"); err == nil {
+		if !ok || (rec.FilesIndexed == 0 && rec.ChunksIndexed == 0) || s.EmbeddingPending("repo") {
+			return true
+		}
+	}
+	if !s.cfg.DisableGitHub && strings.TrimSpace(s.cfg.GitHubRepo) != "" {
+		if _, ok, err := s.GetSyncState("github"); err == nil {
+			if !ok || s.EmbeddingPending("github") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // NeedsEmbeddingResync reports whether any indexed scope needs re-embedding due to

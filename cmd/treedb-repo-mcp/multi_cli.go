@@ -13,6 +13,7 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/dashboard"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -282,11 +283,12 @@ func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpO
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
-	md, err := daemon.NewMulti(resolved, sockPath, httpAddr, daemon.Options{Logf: log.Printf})
+	md, err := daemon.NewMultiWithRegistry(registryPath, reg, resolved, sockPath, httpAddr, daemon.Options{Logf: log.Printf})
 	if err != nil {
 		return err
 	}
 	defer md.Close()
+	md.SetDashboardHandler(dashboard.New(md))
 
 	srv, err := mcpserver.NewMultiFromDaemon(md)
 	if err != nil {

@@ -585,6 +585,10 @@ func normalizeQueryMode(mode string) collections.TextSearchQueryMode {
 	return collections.TextSearchQueryModeLiteral
 }
 
+const embeddingBackfillNote = "embedding_backfill_in_progress: using lexical search until background GPU embeddings complete"
+
+var errVectorBackfillPending = errors.New(`vector search unavailable while background GPU embedding backfill is in progress; omit mode or use mode="lexical"`)
+
 func (e *Engine) resolveSearchMode(requested string) (string, error) {
 	m := strings.ToLower(strings.TrimSpace(requested))
 	if m == "" {
@@ -1324,6 +1328,21 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		reqTopK = min(topK*8, 200)
 	}
 
+	if (mode == "vector" || mode == "hybrid") && !scopeVerified {
+		if err := e.store.VerifyEmbeddingForScope("repo"); err != nil {
+			if errors.Is(err, store.ErrEmbeddingBackfillPending) {
+				if mode == "vector" {
+					return resp, errVectorBackfillPending
+				}
+				mode = "lexical"
+				resp.Mode = "lexical"
+				resp.Notes = appendUniqueNotes(resp.Notes, embeddingBackfillNote)
+			} else {
+				return resp, err
+			}
+		}
+	}
+
 	var (
 		hResp      collections.HybridSearchResponse
 		execNotes  []string
@@ -1331,11 +1350,6 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	)
 	if mode == "vector" || mode == "hybrid" {
 		usedVector = true
-		if !scopeVerified {
-			if err := e.store.VerifyEmbeddingForScope("repo"); err != nil {
-				return resp, err
-			}
-		}
 		qVec := precomputedVec
 		if len(qVec) == 0 {
 			qVec, err = e.embedQuery(ctx, opts.Query)
@@ -1524,23 +1538,35 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 	}
 
 	var qVec []float32
+	var backfillNotes []string
 	if mode == "vector" || mode == "hybrid" {
 		if !scopeVerified {
 			if err := e.store.VerifyEmbeddingForScope("github"); err != nil {
-				return Response{}, err
+				if errors.Is(err, store.ErrEmbeddingBackfillPending) {
+					if mode == "vector" {
+						return Response{}, errVectorBackfillPending
+					}
+					mode = "lexical"
+					backfillNotes = append(backfillNotes, embeddingBackfillNote)
+				} else {
+					return Response{}, err
+				}
 			}
 		}
-		qVec = precomputedVec
-		if len(qVec) == 0 {
-			qVec, err = e.embedQuery(ctx, opts.Query)
-			if err != nil {
-				return Response{}, err
+		if mode == "vector" || mode == "hybrid" {
+			qVec = precomputedVec
+			if len(qVec) == 0 {
+				qVec, err = e.embedQuery(ctx, opts.Query)
+				if err != nil {
+					return Response{}, err
+				}
 			}
 		}
 	}
 
 	var itemHits, commentHits []Hit
 	var itemNotes, commentNotes []string
+	itemNotes = append(itemNotes, backfillNotes...)
 	var itemErr, commentErr error
 	var itemStats, commentStats *collections.HybridSearchStats
 	var itemExplain *collections.TextSearchExplain
@@ -2097,30 +2123,47 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 	}
 
 	var qVec []float32
+	var notes []string
 	scopeVerified := false
 	if mode == "hybrid" || mode == "vector" {
 		// Pre-verify requested embedding scopes before making any embedding HTTP call
 		// so scope mismatches fail closed immediately without wasted work.
+		backfillPending := false
 		if wantRepo {
 			if err := e.store.VerifyEmbeddingForScope("repo"); err != nil {
-				return Response{}, err
+				if errors.Is(err, store.ErrEmbeddingBackfillPending) {
+					backfillPending = true
+				} else {
+					return Response{}, err
+				}
 			}
 		}
 		if len(ghScopes) > 0 {
 			if err := e.store.VerifyEmbeddingForScope("github"); err != nil {
-				return Response{}, err
+				if errors.Is(err, store.ErrEmbeddingBackfillPending) {
+					backfillPending = true
+				} else {
+					return Response{}, err
+				}
 			}
 		}
-		scopeVerified = true
-		qVec, err = e.embedQuery(ctx, opts.Query)
-		if err != nil {
-			return Response{}, err
+		if backfillPending {
+			if mode == "vector" {
+				return Response{}, errVectorBackfillPending
+			}
+			mode = "lexical"
+			notes = appendUniqueNotes(notes, embeddingBackfillNote)
+		} else {
+			scopeVerified = true
+			qVec, err = e.embedQuery(ctx, opts.Query)
+			if err != nil {
+				return Response{}, err
+			}
 		}
 	}
 
 	var mu sync.Mutex
 	var lists [][]Hit
-	var notes []string
 	var totalCands, totalOmittedCap, totalOmittedPost int
 	var anyBudgetHit, anySubTruncated bool
 	var firstErr error

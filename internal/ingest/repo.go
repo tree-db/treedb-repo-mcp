@@ -63,8 +63,10 @@ type RepoSyncStats struct {
 
 // RepoSyncOptions configures repo ingestion logging and batching.
 type RepoSyncOptions struct {
-	BatchChunks int
-	Logf        func(format string, args ...any)
+	BatchChunks    int
+	SkipEmbeddings bool
+	ProgressFn     func(done, total int)
+	Logf           func(format string, args ...any)
 }
 
 // SyncRepo performs an incremental sync of all tracked + non-ignored files in
@@ -72,8 +74,9 @@ type RepoSyncOptions struct {
 // re-indexing only files whose SHA-256 changed.
 func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoSyncStats, error) {
 	cfg := st.Config()
+	useEmbeddings := st.HasEmbedder() && !opts.SkipEmbeddings
 	if opts.BatchChunks <= 0 {
-		if st.HasEmbedder() {
+		if useEmbeddings {
 			opts.BatchChunks = 512
 		} else {
 			opts.BatchChunks = 4096
@@ -142,7 +145,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		return stats, err
 	}
 
-	if st.HasEmbedder() {
+	if useEmbeddings {
 		if err := st.RebuildVectorIndexesContext(ctx, st.RepoChunks); err != nil {
 			return stats, fmt.Errorf("rebuild repo vector index: %w", err)
 		}
@@ -163,7 +166,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		cleanAfter := cleanBefore && gitHeadSHA(cfg.RepoDir) == stats.HeadSHA && gitWorkingTreeClean(cfg.RepoDir)
 		workingTreeClean = &cleanAfter
 	}
-	if err := st.PutSyncState("repo", store.SyncStateRecord{
+	rec := store.SyncStateRecord{
 		GitHubRepo:             cfg.GitHubRepo,
 		RepoDir:                cfg.RepoDir,
 		HeadSHA:                stats.HeadSHA,
@@ -173,12 +176,15 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		SymbolsIndexed:         totalSymbols,
 		FilesSkipped:           stats.FilesSkipped,
 		SyncedAt:               time.Now().UTC(),
-		EmbedProvider:          cfg.Embedding.Provider,
-		EmbedModel:             cfg.Embedding.Model,
-		EmbedDims:              cfg.Embedding.Dimensions,
-		EmbedFingerprint:       cfg.Embedding.Fingerprint(),
 		ChunkConfigFingerprint: cfg.ChunkConfigFingerprint(),
-	}); err != nil {
+	}
+	if useEmbeddings {
+		rec.EmbedProvider = cfg.Embedding.Provider
+		rec.EmbedModel = cfg.Embedding.Model
+		rec.EmbedDims = cfg.Embedding.Dimensions
+		rec.EmbedFingerprint = cfg.Embedding.Fingerprint()
+	}
+	if err := st.PutSyncState("repo", rec); err != nil {
 		return stats, fmt.Errorf("save repo sync state: %w", err)
 	}
 	return stats, nil
@@ -191,10 +197,16 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 	if opts.BatchChunks <= 0 {
 		opts.BatchChunks = 256
 	}
+	// If lexical-first backfill is still pending for this repo, keep incremental
+	// fsnotify updates lexical-only until the background GPU backfill runs.
+	if !opts.SkipEmbeddings && st.EmbeddingPending("repo") {
+		opts.SkipEmbeddings = true
+	}
+	useEmbeddings := st.HasEmbedder() && !opts.SkipEmbeddings
 	// If the embedding model/config changed since the last repo sync, perform a
 	// full reconciliation so unchanged files are re-embedded rather than mixing
 	// incompatible vectors in the same index.
-	if st.HasEmbedder() {
+	if useEmbeddings {
 		if prevState, hasState, err := st.GetSyncState("repo"); err == nil && hasState &&
 			(prevState.FilesIndexed > 0 || prevState.ChunksIndexed > 0) && !prevState.MatchesEmbedding(cfg.Embedding) {
 			return SyncRepo(ctx, st, opts)
@@ -287,7 +299,7 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 			return stats, err
 		}
 	}
-	if st.HasEmbedder() {
+	if useEmbeddings {
 		if err := st.RebuildVectorIndexesContext(ctx, st.RepoChunks); err != nil {
 			return stats, fmt.Errorf("rebuild repo vector index: %w", err)
 		}
@@ -311,10 +323,17 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 			prev.WorkingTreeClean = nil
 		}
 		prev.SyncedAt = time.Now().UTC()
-		prev.EmbedProvider = cfg.Embedding.Provider
-		prev.EmbedModel = cfg.Embedding.Model
-		prev.EmbedDims = cfg.Embedding.Dimensions
-		prev.EmbedFingerprint = cfg.Embedding.Fingerprint()
+		if useEmbeddings {
+			prev.EmbedProvider = cfg.Embedding.Provider
+			prev.EmbedModel = cfg.Embedding.Model
+			prev.EmbedDims = cfg.Embedding.Dimensions
+			prev.EmbedFingerprint = cfg.Embedding.Fingerprint()
+		} else {
+			prev.EmbedProvider = ""
+			prev.EmbedModel = ""
+			prev.EmbedDims = 0
+			prev.EmbedFingerprint = ""
+		}
 		prev.ChunkConfigFingerprint = cfg.ChunkConfigFingerprint()
 		if allMeta, err := loadAllRepoFileMeta(st); err == nil {
 			totalIndexed, totalChunks, totalSymbols := 0, 0, 0
@@ -475,7 +494,7 @@ type repoPreparedBatch struct {
 	err                    error
 }
 
-func prepareRepoBatch(ctx context.Context, st *store.Store, raw repoRawBatch) repoPreparedBatch {
+func prepareRepoBatch(ctx context.Context, st *store.Store, raw repoRawBatch, useEmbeddings bool) repoPreparedBatch {
 	prep := repoPreparedBatch{
 		parentsToReplace:       raw.parentsToReplace,
 		symbolParentsToReplace: raw.symbolParentsToReplace,
@@ -492,7 +511,7 @@ func prepareRepoBatch(ctx context.Context, st *store.Store, raw repoRawBatch) re
 	if len(raw.chunks) == 0 {
 		return prep
 	}
-	if st.HasEmbedder() {
+	if useEmbeddings {
 		texts := make([][]byte, len(raw.chunks))
 		for i := range raw.chunks {
 			texts[i] = raw.chunks[i].bodyText
@@ -619,7 +638,11 @@ func syncFileList(
 	opts RepoSyncOptions,
 ) error {
 	cfg := st.Config()
-	wantEmbedFP := cfg.Embedding.Fingerprint()
+	hasEmbedder := st.HasEmbedder() && !opts.SkipEmbeddings
+	wantEmbedFP := ""
+	if hasEmbedder {
+		wantEmbedFP = cfg.Embedding.Fingerprint()
+	}
 	wantChunkCfg := cfg.ChunkConfigFingerprint()
 
 	pipeCtx, pipeCancel := context.WithCancel(ctx)
@@ -645,7 +668,7 @@ func syncFileList(
 				if !ok {
 					return
 				}
-				prep := prepareRepoBatch(pipeCtx, st, raw)
+				prep := prepareRepoBatch(pipeCtx, st, raw, hasEmbedder)
 				if prep.err != nil {
 					select {
 					case preparedCh <- prep:
@@ -686,6 +709,9 @@ func syncFileList(
 			return err
 		}
 		appliedBatches++
+		if opts.ProgressFn != nil {
+			opts.ProgressFn(stats.FilesIndexed+stats.FilesUnchanged+stats.FilesSkipped, len(paths))
+		}
 		if opts.Logf != nil && stats.FilesIndexed-lastLogFiles >= 2000 {
 			lastLogFiles = stats.FilesIndexed
 			opts.Logf("repo sync: indexed=%d unchanged=%d skipped=%d chunks=%d symbols=%d", stats.FilesIndexed, stats.FilesUnchanged, stats.FilesSkipped, stats.ChunksWritten, stats.SymbolsWritten)
@@ -761,7 +787,6 @@ func syncFileList(
 		}
 	}
 
-	hasEmbedder := st.HasEmbedder()
 	hasSymbols := st.RepoSymbols != nil
 	var prevMetaSnap map[string]RepoFileMeta
 	if len(existingMeta) > 0 {

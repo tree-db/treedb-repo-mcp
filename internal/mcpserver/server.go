@@ -20,6 +20,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
 )
 
 const (
@@ -48,6 +49,22 @@ type Server struct {
 	targets   []RepoTarget
 	byLower   map[string]int
 	multiCtrl MultiSyncController
+	dynCtrl   DynamicMultiController
+}
+
+type reqMetaContextKey struct{}
+
+type requestAgentMeta struct {
+	AgentID   string
+	SessionID string
+	Host      string
+}
+
+func agentMetaFromContext(ctx context.Context) requestAgentMeta {
+	if v, ok := ctx.Value(reqMetaContextKey{}).(requestAgentMeta); ok {
+		return v
+	}
+	return requestAgentMeta{}
 }
 
 // New creates an MCP Server backed by st. If ctrl is nil (e.g. --readonly stdio),
@@ -197,15 +214,163 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 	if len(bytes.TrimSpace(args)) == 0 {
 		args = json.RawMessage("{}")
 	}
+	start := time.Now()
+	res := s.dispatchToolInner(ctx, name, args)
+	s.recordToolTelemetry(ctx, name, args, res, time.Since(start))
+	return res
+}
+
+func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json.RawMessage, res toolCallResult, dur time.Duration) {
+	if s.dynCtrl == nil {
+		return
+	}
+	cs := s.dynCtrl.ControlStore()
+	if cs == nil {
+		return
+	}
+	meta := agentMetaFromContext(ctx)
+	var peek struct {
+		Repo       string   `json:"repo"`
+		Repos      []string `json:"repos"`
+		TargetRepo string   `json:"target_repo"`
+		GitHubRepo string   `json:"github_repo"`
+		Mode       string   `json:"mode"`
+		AgentID    string   `json:"agent_id"`
+		SessionID  string   `json:"session_id"`
+		Host       string   `json:"host"`
+		AddedBy    string   `json:"added_by"`
+	}
+	_ = json.Unmarshal(args, &peek)
+	agentID := meta.AgentID
+	if agentID == "" {
+		agentID = peek.AgentID
+	}
+	if agentID == "" {
+		agentID = peek.AddedBy
+	}
+	sessionID := meta.SessionID
+	if sessionID == "" {
+		sessionID = peek.SessionID
+	}
+	host := meta.Host
+	if host == "" {
+		host = peek.Host
+	}
+	repo := strings.TrimSpace(peek.Repo)
+	if repo == "" {
+		repo = strings.TrimSpace(peek.TargetRepo)
+	}
+	if repo == "" {
+		repo = strings.TrimSpace(peek.GitHubRepo)
+	}
+
+	hits := 0
+	errMsg := ""
+	if res.IsError && len(res.Content) > 0 {
+		errMsg = res.Content[0].Text
+	} else if !res.IsError && len(res.Content) > 0 {
+		var outPeek struct {
+			Hits     []json.RawMessage `json:"hits"`
+			Symbols  []json.RawMessage `json:"symbols"`
+			Memories []json.RawMessage `json:"memories"`
+		}
+		if json.Unmarshal([]byte(res.Content[0].Text), &outPeek) == nil {
+			hits = len(outPeek.Hits) + len(outPeek.Symbols) + len(outPeek.Memories)
+		}
+	}
+
+	_ = cs.RecordEvent(telemetry.EventInput{
+		Tool:      name,
+		Repo:      repo,
+		Repos:     peek.Repos,
+		AgentID:   agentID,
+		SessionID: sessionID,
+		Host:      host,
+		Mode:      peek.Mode,
+		LatencyMs: dur.Milliseconds(),
+		Hits:      hits,
+		IsError:   res.IsError,
+		ErrorMsg:  errMsg,
+	})
+}
+
+func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.RawMessage) toolCallResult {
 	switch name {
 	case "list_repos":
 		rep := s.buildMultiStatusReport()
 		return jsonToolResult(map[string]any{
 			"multi_repo":     rep.MultiRepo,
+			"default_repo":   rep.DefaultRepo,
 			"repo_count":     rep.RepoCount,
 			"overall_health": rep.OverallHealth,
+			"backfill_queue": rep.BackfillQueue,
 			"repos":          rep.Summaries,
 		})
+
+	case "register_repo":
+		if s.dynCtrl == nil {
+			return errToolResult("register_repo is only available on a live multi-repo daemon")
+		}
+		var req daemon.RegisterRepoRequest
+		if err := json.Unmarshal(args, &req); err != nil {
+			return errToolResult("invalid arguments for register_repo: " + err.Error())
+		}
+		if req.AddedBy == "" {
+			req.AddedBy = agentMetaFromContext(ctx).AgentID
+		}
+		res, err := s.dynCtrl.RegisterRepo(ctx, req)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+
+	case "remove_repo":
+		if s.dynCtrl == nil {
+			return errToolResult("remove_repo is only available on a live multi-repo daemon")
+		}
+		var params struct {
+			Repo       string `json:"repo"`
+			Force      bool   `json:"force,omitempty"`
+			DeleteData bool   `json:"delete_data,omitempty"`
+		}
+		if err := json.Unmarshal(args, &params); err != nil {
+			return errToolResult("invalid arguments for remove_repo: " + err.Error())
+		}
+		if strings.TrimSpace(params.Repo) == "" {
+			return errToolResult("repo is required")
+		}
+		if err := s.dynCtrl.RemoveRepo(ctx, params.Repo, params.Force, params.DeleteData); err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(map[string]any{
+			"removed":     params.Repo,
+			"delete_data": params.DeleteData,
+			"ok":          true,
+		})
+
+	case "register_turn":
+		if s.dynCtrl == nil || s.dynCtrl.ControlStore() == nil {
+			return errToolResult("register_turn requires a multi-repo daemon with control_db_dir enabled")
+		}
+		var input telemetry.TurnInput
+		if err := json.Unmarshal(args, &input); err != nil {
+			return errToolResult("invalid arguments for register_turn: " + err.Error())
+		}
+		meta := agentMetaFromContext(ctx)
+		if input.AgentID == "" {
+			input.AgentID = meta.AgentID
+		}
+		if input.SessionID == "" {
+			input.SessionID = meta.SessionID
+		}
+		if input.Host == "" {
+			input.Host = meta.Host
+		}
+		rec, err := s.dynCtrl.ControlStore().RecordTurn(ctx, input)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(rec)
 
 	case "search":
 		var sel repoSelector
@@ -515,7 +680,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, X-Agent-Id, X-Session-Id, X-Agent-Host")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -541,7 +706,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(resp)
 		return
 	}
-	resp, err := s.HandleMessage(r.Context(), body)
+	reqCtx := r.Context()
+	if aid, sid, hst := strings.TrimSpace(r.Header.Get("X-Agent-Id")), strings.TrimSpace(r.Header.Get("X-Session-Id")), strings.TrimSpace(r.Header.Get("X-Agent-Host")); aid != "" || sid != "" || hst != "" {
+		reqCtx = context.WithValue(reqCtx, reqMetaContextKey{}, requestAgentMeta{
+			AgentID:   aid,
+			SessionID: sid,
+			Host:      hst,
+		})
+	}
+	resp, err := s.HandleMessage(reqCtx, body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -717,10 +890,61 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "list_repos",
-			Description: "List all repositories mounted in this server along with their HEAD vs indexed commit SHA, commit lag, watcher state, disk usage, symbol count, and health (green, syncing, stale, error).",
+			Description: "List all repositories mounted in this server along with their HEAD vs indexed commit SHA, commit lag, watcher state, disk usage, symbol count, pinned/auto-managed status, embedding backfill state, and health (green, syncing, stale, error).",
 			InputSchema: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
+			},
+		},
+		{
+			Name:        "register_repo",
+			Description: "Dynamically clone (shallow mirror) and mount a GitHub repository (owner/repo) or local path into the running multi-repo daemon with zero restart. Indexes lexically + AST symbols immediately (~5-30s) and queues background GPU embedding backfill automatically; unpinned repos auto-evict after repo_idle_ttl (default 14d).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"github_repo":      map[string]any{"type": "string", "description": "GitHub repository slug in \"owner/repo\" format (e.g. \"snissn/gomap\" or any accessible GitHub repo)."},
+					"path":             map[string]any{"type": "string", "description": "Optional existing local directory path on the server (omit to auto-clone github_repo into managed_mirrors_dir)."},
+					"name":             map[string]any{"type": "string", "description": "Optional canonical repo name (defaults to github_repo or directory basename)."},
+					"pinned":           map[string]any{"type": "boolean", "description": "If true, exempt this repo from automatic idle eviction (default: false for agent-added repos)."},
+					"disable_github":   map[string]any{"type": "boolean", "description": "Optional override to skip indexing GitHub issues/PRs/comments for this repo."},
+					"added_by":         map[string]any{"type": "string", "description": "Optional agent identifier recording who registered this repo."},
+					"wait_lexical_sec": map[string]any{"type": "integer", "description": "Seconds to wait for Stage 1 lexical+symbol indexing before returning (default: 15, max: 60)."},
+				},
+			},
+		},
+		{
+			Name:        "remove_repo",
+			Description: "Unmount a repository from the live multi-repo daemon, stop its watchers/pollers, and optionally delete its managed mirror and TreeDB data directory. Refuses to remove pinned repos unless force=true.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":        map[string]any{"type": "string", "description": "Repository name to remove."},
+					"force":       map[string]any{"type": "boolean", "description": "Allow removing a pinned repository (default: false)."},
+					"delete_data": map[string]any{"type": "boolean", "description": "Delete managed TreeDB data dir and managed mirror checkout (default: false for non-managed, always true for auto_managed)."},
+				},
+				"required": []string{"repo"},
+			},
+		},
+		{
+			Name:        "register_turn",
+			Description: "Record one structured agent turn into the server's TreeDB telemetry store so the owner activity dashboard (/dashboard) shows live fleet activity, current repo/branch/task, status, and next action. Built-in secret scanning rejects credentials.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"agent_id":      map[string]any{"type": "string", "description": "Stable agent identity (e.g. \"codex-185\", \"agy-laptop\", \"pi-gomap\")."},
+					"session_id":    map[string]any{"type": "string", "description": "Conversation or session identifier."},
+					"host":          map[string]any{"type": "string", "description": "Optional host machine name (e.g. \"host185\", \"laptop\")."},
+					"repo":          map[string]any{"type": "string", "description": "Repository being worked on (e.g. \"snissn/gomap\")."},
+					"task_ref":      map[string]any{"type": "string", "description": "Optional issue, PR, or packet reference (e.g. \"PR#82\", \"issue#412\")."},
+					"branch":        map[string]any{"type": "string", "description": "Optional active git branch."},
+					"head_sha":      map[string]any{"type": "string", "description": "Optional current git HEAD SHA."},
+					"status":        map[string]any{"type": "string", "enum": []string{"working", "blocked", "done", "failed", "idle"}, "description": "Current turn status (default: working)."},
+					"summary":       map[string]any{"type": "string", "description": "Concise 1-2 sentence summary of what this turn accomplished or investigated (no secrets/tokens)."},
+					"tools_used":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of key tools used this turn."},
+					"files_touched": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository-relative files edited or audited."},
+					"next_action":   map[string]any{"type": "string", "description": "Optional concise next step."},
+				},
+				"required": []string{"agent_id", "session_id", "summary"},
 			},
 		},
 		{

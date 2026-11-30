@@ -48,11 +48,11 @@ type ghPreparedBatch struct {
 	err                     error
 }
 
-func prepareGHChunkSlice(ctx context.Context, st *store.Store, label string, chunks []pendingChunk) (ids, docs [][]byte, vecs [][]float32, oversized int, err error) {
+func prepareGHChunkSlice(ctx context.Context, st *store.Store, label string, chunks []pendingChunk, useEmbeddings bool) (ids, docs [][]byte, vecs [][]float32, oversized int, err error) {
 	if len(chunks) == 0 {
 		return nil, nil, nil, 0, nil
 	}
-	if st.HasEmbedder() {
+	if useEmbeddings {
 		texts := make([][]byte, len(chunks))
 		for i := range chunks {
 			texts[i] = chunks[i].bodyText
@@ -79,20 +79,20 @@ func prepareGHChunkSlice(ctx context.Context, st *store.Store, label string, chu
 	return ids, docs, vecs, oversized, nil
 }
 
-func prepareGHBatch(ctx context.Context, st *store.Store, raw ghRawBatch) ghPreparedBatch {
+func prepareGHBatch(ctx context.Context, st *store.Store, raw ghRawBatch, useEmbeddings bool) ghPreparedBatch {
 	prep := ghPreparedBatch{
 		commentParentsToReplace: raw.commentParentsToReplace,
 		itemParentsToReplace:    raw.itemParentsToReplace,
 	}
 	var err error
 	var cmOversized, itemOversized int
-	prep.commentIDs, prep.commentDocs, prep.commentVecs, cmOversized, err = prepareGHChunkSlice(ctx, st, "gh_comments", raw.commentChunks)
+	prep.commentIDs, prep.commentDocs, prep.commentVecs, cmOversized, err = prepareGHChunkSlice(ctx, st, "gh_comments", raw.commentChunks, useEmbeddings)
 	prep.oversizedEmbedTexts += cmOversized
 	if err != nil {
 		prep.err = err
 		return prep
 	}
-	prep.itemIDs, prep.itemDocs, prep.itemVecs, itemOversized, err = prepareGHChunkSlice(ctx, st, "gh_items", raw.itemChunks)
+	prep.itemIDs, prep.itemDocs, prep.itemVecs, itemOversized, err = prepareGHChunkSlice(ctx, st, "gh_items", raw.itemChunks, useEmbeddings)
 	prep.oversizedEmbedTexts += itemOversized
 	if err != nil {
 		prep.err = err
@@ -139,16 +139,22 @@ func applyPreparedGHBatch(ctx context.Context, st *store.Store, prep ghPreparedB
 	return itemWritten, commentWritten, nil
 }
 
+// GitHubSyncOptions configures GitHub issue/PR/comment ingestion behavior.
+type GitHubSyncOptions struct {
+	SkipEmbeddings bool
+	ProgressFn     func(done, total int)
+}
+
 // IndexGitHubItems replaces (upsert via atomic chunk deletion + batch insert)
 // the given GitHub issues, PRs, and their comments/reviews into TreeDB.
 // Any previously indexed comments for an updated thread that were deleted or
 // emptied are reconciled and removed before inserting the surviving comments.
 func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) (int, int, error) {
-	iw, cw, _, err := indexGitHubItemsDetailed(ctx, st, items)
+	iw, cw, _, err := indexGitHubItemsDetailed(ctx, st, items, st.HasEmbedder())
 	return iw, cw, err
 }
 
-func indexGitHubItemsDetailed(ctx context.Context, st *store.Store, items []GitHubItem) (int, int, int, error) {
+func indexGitHubItemsDetailed(ctx context.Context, st *store.Store, items []GitHubItem, useEmbeddings bool) (int, int, int, error) {
 	if len(items) == 0 {
 		return 0, 0, 0, nil
 	}
@@ -194,7 +200,7 @@ func indexGitHubItemsDetailed(ctx context.Context, st *store.Store, items []GitH
 				if !ok {
 					return
 				}
-				prep := prepareGHBatch(pipeCtx, st, raw)
+				prep := prepareGHBatch(pipeCtx, st, raw, useEmbeddings)
 				if prep.err != nil {
 					select {
 					case preparedCh <- prep:
@@ -328,7 +334,10 @@ func indexGitHubItemsDetailed(ctx context.Context, st *store.Store, items []GitH
 			chunks = []chunking.Chunk{{ID: parentID + "#0", ParentID: parentID, Ordinal: 0, Kind: chunking.KindChunk, Text: body, StartOffset: 0, EndOffset: utf8.RuneCountInString(body)}}
 		}
 		snapSHA := gitHubItemSnapshotSHA256(it)
-		wantEmbedFP := cfg.Embedding.Fingerprint()
+		wantEmbedFP := ""
+		if useEmbeddings {
+			wantEmbedFP = cfg.Embedding.Fingerprint()
+		}
 		wantBotFP := cfg.BotConfigFingerprint()
 		labels := make([]string, 0, len(it.Labels))
 		for _, l := range it.Labels {
@@ -380,7 +389,7 @@ func indexGitHubItemsDetailed(ctx context.Context, st *store.Store, items []GitH
 				},
 			}
 			var itemEmbed []byte
-			if st.HasEmbedder() {
+			if useEmbeddings {
 				itemEmbed = formatGHItemEmbedText(it.Kind, it.Number, titleSanitized, labelsStr, ch.Text)
 			}
 			itemChunks = append(itemChunks, pendingChunk{
@@ -456,7 +465,7 @@ func indexGitHubItemsDetailed(ctx context.Context, st *store.Store, items []GitH
 					},
 				}
 				var cmEmbed []byte
-				if st.HasEmbedder() {
+				if useEmbeddings {
 					cmEmbed = formatGHCommentEmbedText(titleSanitized, reviewPathSanitized, ch.Text)
 				}
 				commentChunks = append(commentChunks, pendingChunk{
@@ -494,10 +503,17 @@ func indexGitHubItemsDetailed(ctx context.Context, st *store.Store, items []GitH
 // SyncGitHub performs an initial full fetch or incremental updatedAt sync of all
 // issues, PRs, reviews, and comments for cfg.GitHubRepo into st.
 func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, fromCacheOnly bool) (GitHubSyncStats, error) {
+	return SyncGitHubWithOptions(ctx, st, client, fromCacheOnly, GitHubSyncOptions{})
+}
+
+// SyncGitHubWithOptions performs a full or incremental GitHub sync with explicit
+// embedding/progress controls (used for two-stage lexical-first + GPU backfill).
+func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubClient, fromCacheOnly bool, opts GitHubSyncOptions) (GitHubSyncStats, error) {
 	cfg := st.Config()
 	if cfg.DisableGitHub || strings.TrimSpace(cfg.GitHubRepo) == "" {
 		return GitHubSyncStats{}, nil
 	}
+	useEmbeddings := st.HasEmbedder() && !opts.SkipEmbeddings
 	prev, hasPrev, _ := st.GetSyncState("github")
 	if hasPrev && strings.TrimSpace(prev.GitHubRepo) != "" &&
 		!strings.EqualFold(strings.TrimSpace(prev.GitHubRepo), strings.TrimSpace(cfg.GitHubRepo)) {
@@ -507,7 +523,7 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 	wantBotFP := cfg.BotConfigFingerprint()
 	wantChunkFP := cfg.ChunkConfigFingerprint()
 	hasIndexedGH := hasPrev && (prev.IssuesCount > 0 || prev.PRsCount > 0 || prev.CommentsCount > 0)
-	embedChanged := st.HasEmbedder() && hasIndexedGH && !prev.MatchesEmbedding(cfg.Embedding)
+	embedChanged := useEmbeddings && hasIndexedGH && (!prev.MatchesEmbedding(cfg.Embedding) || strings.TrimSpace(prev.EmbedFingerprint) == "")
 	botConfigChanged := hasIndexedGH && prev.BotConfigFingerprint != wantBotFP
 	chunkConfigChanged := hasIndexedGH && prev.ChunkConfigFingerprint != wantChunkFP
 	fullReindexNeeded := embedChanged || botConfigChanged || chunkConfigChanged
@@ -520,7 +536,7 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 		var stats GitHubSyncStats
 		stats.FromCacheOnly = true
 		if len(items) == 0 {
-			if st.HasEmbedder() {
+			if useEmbeddings {
 				if err := st.RebuildVectorIndexesContext(ctx, st.GHItems, st.GHComments); err != nil {
 					return stats, err
 				}
@@ -542,7 +558,7 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 			}
 			stats.CommentsFetched += len(it.Comments)
 		}
-		_, _, oversized, err := indexGitHubItemsDetailed(ctx, st, items)
+		_, _, oversized, err := indexGitHubItemsDetailed(ctx, st, items, useEmbeddings)
 		stats.OversizedEmbedTexts += oversized
 		if err != nil {
 			return stats, err
@@ -550,12 +566,12 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 		if stats.OversizedEmbedTexts > 0 && client != nil && client.Logf != nil {
 			client.Logf("warning: %d prepared github embedding texts exceeded embedder context window (max_context_tokens=%d); consider lowering --chunk-size", stats.OversizedEmbedTexts, cfg.Embedding.MaxContextTokens)
 		}
-		if st.HasEmbedder() {
+		if useEmbeddings {
 			if err := st.RebuildVectorIndexesContext(ctx, st.GHItems, st.GHComments); err != nil {
 				return stats, err
 			}
 		}
-		if err := st.PutSyncState("github", store.SyncStateRecord{
+		ghRec := store.SyncStateRecord{
 			GitHubRepo:             cfg.GitHubRepo,
 			IssuesCount:            stats.IssuesFetched,
 			PRsCount:               stats.PRsFetched,
@@ -563,13 +579,16 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 			LastIssueAt:            latestIssue,
 			LastPRAt:               latestPR,
 			SyncedAt:               time.Now().UTC(),
-			EmbedProvider:          cfg.Embedding.Provider,
-			EmbedModel:             cfg.Embedding.Model,
-			EmbedDims:              cfg.Embedding.Dimensions,
-			EmbedFingerprint:       cfg.Embedding.Fingerprint(),
 			BotConfigFingerprint:   wantBotFP,
 			ChunkConfigFingerprint: wantChunkFP,
-		}); err != nil {
+		}
+		if useEmbeddings {
+			ghRec.EmbedProvider = cfg.Embedding.Provider
+			ghRec.EmbedModel = cfg.Embedding.Model
+			ghRec.EmbedDims = cfg.Embedding.Dimensions
+			ghRec.EmbedFingerprint = cfg.Embedding.Fingerprint()
+		}
+		if err := st.PutSyncState("github", ghRec); err != nil {
 			return stats, fmt.Errorf("save github sync state: %w", err)
 		}
 		return stats, nil
@@ -589,7 +608,7 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 	if fullReindexNeeded {
 		cached, cacheErr := LoadGitHubCache(cfg.GitHubCacheDir())
 		if cacheErr == nil && len(cached) > 0 {
-			_, _, oversized, err := indexGitHubItemsDetailed(ctx, st, cached)
+			_, _, oversized, err := indexGitHubItemsDetailed(ctx, st, cached, useEmbeddings)
 			oversizedTotal += oversized
 			if err != nil {
 				return GitHubSyncStats{}, fmt.Errorf("re-index cached github items: %w", err)
@@ -600,7 +619,10 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 		}
 	}
 
-	wantEmbedFP := cfg.Embedding.Fingerprint()
+	wantEmbedFP := ""
+	if useEmbeddings {
+		wantEmbedFP = cfg.Embedding.Fingerprint()
+	}
 	seenIssues := make(map[int]struct{})
 	seenPRs := make(map[int]struct{})
 	totalFetchedComments := 0
@@ -626,7 +648,7 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 			snap := snapshots[i]
 			oldSnap, oldEmbedFP, oldBotFP, oldChunkFP, exists := snap.snapSHA, snap.embedFP, snap.botFP, snap.chunkFP, snap.exists
 			snapChanged := !exists || oldSnap == "" || oldSnap != snapSHA
-			embedNeedsUpdate := st.HasEmbedder() && (oldEmbedFP == "" || oldEmbedFP != wantEmbedFP)
+			embedNeedsUpdate := useEmbeddings && (oldEmbedFP == "" || oldEmbedFP != wantEmbedFP)
 			botNeedsUpdate := oldBotFP != wantBotFP
 			chunkNeedsUpdate := oldChunkFP != wantChunkFP
 			if !snapChanged && !embedNeedsUpdate && !botNeedsUpdate && !chunkNeedsUpdate {
@@ -659,7 +681,7 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 			}
 		}
 		if len(toIndex) > 0 {
-			_, _, oversized, err := indexGitHubItemsDetailed(ctx, st, toIndex)
+			_, _, oversized, err := indexGitHubItemsDetailed(ctx, st, toIndex, useEmbeddings)
 			oversizedTotal += oversized
 			if err != nil {
 				return err
@@ -687,7 +709,7 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 	if stats.LatestPRAt.After(latestPR) {
 		latestPR = stats.LatestPRAt
 	}
-	if st.HasEmbedder() {
+	if useEmbeddings {
 		if err := st.RebuildVectorIndexesContext(ctx, st.GHItems, st.GHComments); err != nil {
 			return stats, err
 		}
@@ -700,12 +722,14 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 		LastIssueAt:            latestIssue,
 		LastPRAt:               latestPR,
 		SyncedAt:               time.Now().UTC(),
-		EmbedProvider:          cfg.Embedding.Provider,
-		EmbedModel:             cfg.Embedding.Model,
-		EmbedDims:              cfg.Embedding.Dimensions,
-		EmbedFingerprint:       cfg.Embedding.Fingerprint(),
 		BotConfigFingerprint:   wantBotFP,
 		ChunkConfigFingerprint: wantChunkFP,
+	}
+	if useEmbeddings {
+		rec.EmbedProvider = cfg.Embedding.Provider
+		rec.EmbedModel = cfg.Embedding.Model
+		rec.EmbedDims = cfg.Embedding.Dimensions
+		rec.EmbedFingerprint = cfg.Embedding.Fingerprint()
 	}
 	if sinceIssue.IsZero() && sincePR.IsZero() {
 		rec.IssuesCount = len(seenIssues)

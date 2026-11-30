@@ -16,10 +16,105 @@ import (
 // RegistryConfig defines a multi-repository treedb-repo-mcp daemon configuration
 // loaded from repos.toml (or repos.json).
 type RegistryConfig struct {
-	SocketPath string       `json:"socket_path,omitempty"`
-	HTTPAddr   string       `json:"http_addr,omitempty"`
-	Defaults   RepoSettings `json:"defaults,omitempty"`
-	Repos      []RepoEntry  `json:"repos"`
+	SocketPath           string       `json:"socket_path,omitempty"`
+	HTTPAddr             string       `json:"http_addr,omitempty"`
+	DefaultRepo          string       `json:"default_repo,omitempty"`
+	ManagedMirrorsDir    string       `json:"managed_mirrors_dir,omitempty"`
+	ManagedDataDir       string       `json:"managed_data_dir,omitempty"`
+	ControlDBDir         string       `json:"control_db_dir,omitempty"`
+	AllowRepoAdmin       bool         `json:"allow_repo_admin,omitempty"`
+	RepoIdleTTL          string       `json:"repo_idle_ttl,omitempty"`
+	MaxManagedRepos      int          `json:"max_managed_repos,omitempty"`
+	LexicalFirstBackfill *bool        `json:"lexical_first_backfill,omitempty"`
+	Defaults             RepoSettings `json:"defaults,omitempty"`
+	Repos                []RepoEntry  `json:"repos"`
+}
+
+// EffectiveLexicalFirstBackfill returns whether new embedding-enabled repos
+// should index lexically first and backfill embeddings asynchronously (default: true).
+func (r RegistryConfig) EffectiveLexicalFirstBackfill() bool {
+	if r.LexicalFirstBackfill == nil {
+		return true
+	}
+	return *r.LexicalFirstBackfill
+}
+
+// EffectiveMaxManagedRepos returns the cap on unpinned auto-managed repos (default: 24).
+func (r RegistryConfig) EffectiveMaxManagedRepos() int {
+	if r.MaxManagedRepos <= 0 {
+		return 24
+	}
+	return r.MaxManagedRepos
+}
+
+// EffectiveRepoIdleTTL returns the parsed idle eviction TTL for unpinned auto-managed repos.
+// Defaults to 14d when AllowRepoAdmin is enabled and RepoIdleTTL is omitted; 0 disables eviction.
+func (r RegistryConfig) EffectiveRepoIdleTTL() (time.Duration, error) {
+	raw := strings.TrimSpace(r.RepoIdleTTL)
+	if raw == "" {
+		if r.AllowRepoAdmin {
+			return 14 * 24 * time.Hour, nil
+		}
+		return 0, nil
+	}
+	return ParseExtendedDuration(raw)
+}
+
+// ParseExtendedDuration parses Go durations plus day ("d") suffixes (e.g. "14d", "7d", "24h", "0s").
+func ParseExtendedDuration(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+	if strings.HasSuffix(s, "d") || strings.HasSuffix(s, "D") {
+		numStr := strings.TrimSpace(s[:len(s)-1])
+		days, err := strconv.ParseFloat(numStr, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid duration %q: %w", raw, err)
+		}
+		if days < 0 {
+			return 0, fmt.Errorf("duration %q must be >= 0", raw)
+		}
+		return time.Duration(days * float64(24*time.Hour)), nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q: %w", raw, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("duration %q must be >= 0", raw)
+	}
+	return d, nil
+}
+
+// ValidateGitHubRepoSlug strictly validates a GitHub "owner/repo" identifier.
+// Rejects path traversal, leading '-', URL schemes, whitespace, and shell metacharacters.
+func ValidateGitHubRepoSlug(slug string) (string, error) {
+	s := strings.TrimSpace(slug)
+	s = strings.TrimSuffix(s, ".git")
+	parts := strings.Split(s, "/")
+	if len(parts) != 2 {
+		return "", fmt.Errorf("invalid github_repo %q: expected \"owner/repo\"", slug)
+	}
+	owner, repo := parts[0], parts[1]
+	if !isSafeGitHubSlugPart(owner) || !isSafeGitHubSlugPart(repo) {
+		return "", fmt.Errorf("invalid github_repo %q: owner and repo must match [A-Za-z0-9._-]+ without leading '-' or '..'", slug)
+	}
+	return owner + "/" + repo, nil
+}
+
+func isSafeGitHubSlugPart(part string) bool {
+	if part == "" || len(part) > 100 || strings.HasPrefix(part, "-") || part == "." || part == ".." || strings.Contains(part, "..") {
+		return false
+	}
+	for i := 0; i < len(part); i++ {
+		c := part[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // RepoSettings holds per-repo or default overrides for indexing/polling behavior.
@@ -44,17 +139,25 @@ type RepoSettings struct {
 
 // RepoEntry registers one repository inside a RegistryConfig.
 type RepoEntry struct {
-	Name       string `json:"name,omitempty"`
-	Path       string `json:"path"`
-	GitHubRepo string `json:"github_repo,omitempty"`
-	DataDir    string `json:"data_dir,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Path        string `json:"path"`
+	GitHubRepo  string `json:"github_repo,omitempty"`
+	DataDir     string `json:"data_dir,omitempty"`
+	Pinned      bool   `json:"pinned,omitempty"`
+	AutoManaged bool   `json:"auto_managed,omitempty"`
+	AddedAt     string `json:"added_at,omitempty"`
+	AddedBy     string `json:"added_by,omitempty"`
 	RepoSettings
 }
 
 // NamedRepoConfig pairs a canonical registry repo name with its resolved Config.
 type NamedRepoConfig struct {
-	Name   string
-	Config Config
+	Name        string
+	Config      Config
+	Pinned      bool
+	AutoManaged bool
+	AddedAt     time.Time
+	AddedBy     string
 }
 
 // DefaultRegistryPath returns the default ~/.config/treedb-mcp/repos.toml path.
@@ -187,10 +290,73 @@ func SaveRegistry(path string, reg RegistryConfig) error {
 	return nil
 }
 
+// ResolveSingleRepoEntry resolves one RepoEntry against reg.Defaults into a validated NamedRepoConfig.
+func ResolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry) (NamedRepoConfig, error) {
+	repoPath := expandHomePath(entry.Path)
+	if repoPath == "" {
+		return NamedRepoConfig{}, errors.New("path is required")
+	}
+	cfg, err := DefaultConfig(repoPath)
+	if err != nil {
+		return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
+	}
+	if err := applyRepoSettings(&cfg, reg.Defaults); err != nil {
+		return NamedRepoConfig{}, fmt.Errorf("defaults: %w", err)
+	}
+	if strings.TrimSpace(entry.GitHubRepo) != "" {
+		cfg.GitHubRepo = strings.TrimSpace(entry.GitHubRepo)
+	}
+	if strings.TrimSpace(entry.DataDir) != "" {
+		cfg.DataDir = expandHomePath(entry.DataDir)
+	}
+	if err := applyRepoSettings(&cfg, entry.RepoSettings); err != nil {
+		return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
+	}
+	cfg.SocketPath = ""
+	cfg.HTTPAddr = ""
+
+	if err := cfg.ValidateGitPoll(); err != nil {
+		return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
+	}
+	if err := cfg.Embedding.Validate(); err != nil {
+		return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
+	}
+	if err := cfg.ValidateDurabilityProfile(); err != nil {
+		return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
+	}
+
+	name := strings.TrimSpace(entry.Name)
+	if name == "" {
+		if strings.TrimSpace(cfg.GitHubRepo) != "" {
+			name = strings.TrimSpace(cfg.GitHubRepo)
+		} else {
+			name = filepath.Base(cfg.RepoDir)
+		}
+	}
+	cfg.DataDir = CanonicalPath(cfg.DataDir)
+	var addedAt time.Time
+	if raw := strings.TrimSpace(entry.AddedAt); raw != "" {
+		if t, err := time.Parse(time.RFC3339, raw); err == nil {
+			addedAt = t.UTC()
+		}
+	}
+	return NamedRepoConfig{
+		Name:        name,
+		Config:      cfg,
+		Pinned:      entry.Pinned,
+		AutoManaged: entry.AutoManaged,
+		AddedAt:     addedAt,
+		AddedBy:     strings.TrimSpace(entry.AddedBy),
+	}, nil
+}
+
 // ResolveRepoConfigs resolves each RepoEntry in reg into a validated NamedRepoConfig.
 func ResolveRepoConfigs(reg RegistryConfig, registryPath string) ([]NamedRepoConfig, string, string, error) {
 	if len(reg.Repos) == 0 {
 		return nil, "", "", errors.New("registry contains no [[repos]] entries")
+	}
+	if _, err := reg.EffectiveRepoIdleTTL(); err != nil {
+		return nil, "", "", fmt.Errorf("repo_idle_ttl: %w", err)
 	}
 	sockPath := expandHomePath(reg.SocketPath)
 	if sockPath == "" {
@@ -203,66 +369,22 @@ func ResolveRepoConfigs(reg RegistryConfig, registryPath string) ([]NamedRepoCon
 	out := make([]NamedRepoConfig, 0, len(reg.Repos))
 
 	for i, entry := range reg.Repos {
-		repoPath := expandHomePath(entry.Path)
-		if repoPath == "" {
-			return nil, "", "", fmt.Errorf("repos[%d]: path is required", i)
-		}
-		cfg, err := DefaultConfig(repoPath)
+		item, err := ResolveSingleRepoEntry(reg, entry)
 		if err != nil {
-			return nil, "", "", fmt.Errorf("repos[%d] (%s): %w", i, entry.Path, err)
+			return nil, "", "", fmt.Errorf("repos[%d]: %w", i, err)
 		}
-		// Apply defaults first, then per-repo overrides.
-		if err := applyRepoSettings(&cfg, reg.Defaults); err != nil {
-			return nil, "", "", fmt.Errorf("defaults for repos[%d]: %w", i, err)
-		}
-		if strings.TrimSpace(entry.GitHubRepo) != "" {
-			cfg.GitHubRepo = strings.TrimSpace(entry.GitHubRepo)
-		}
-		if strings.TrimSpace(entry.DataDir) != "" {
-			cfg.DataDir = expandHomePath(entry.DataDir)
-		}
-		if err := applyRepoSettings(&cfg, entry.RepoSettings); err != nil {
-			return nil, "", "", fmt.Errorf("repos[%d] (%s): %w", i, entry.Path, err)
-		}
-		// Individual repo daemons inside MultiDaemon do not bind separate sockets/HTTP ports.
-		cfg.SocketPath = ""
-		cfg.HTTPAddr = ""
-
-		if err := cfg.ValidateGitPoll(); err != nil {
-			return nil, "", "", fmt.Errorf("repos[%d] (%s): %w", i, entry.Path, err)
-		}
-		if err := cfg.Embedding.Validate(); err != nil {
-			return nil, "", "", fmt.Errorf("repos[%d] (%s): %w", i, entry.Path, err)
-		}
-		if err := cfg.ValidateDurabilityProfile(); err != nil {
-			return nil, "", "", fmt.Errorf("repos[%d] (%s): %w", i, entry.Path, err)
-		}
-
-		name := strings.TrimSpace(entry.Name)
-		if name == "" {
-			if strings.TrimSpace(cfg.GitHubRepo) != "" {
-				name = strings.TrimSpace(cfg.GitHubRepo)
-			} else {
-				name = filepath.Base(cfg.RepoDir)
-			}
-		}
-		lowerName := strings.ToLower(name)
+		lowerName := strings.ToLower(item.Name)
 		if prev, dup := seenNames[lowerName]; dup {
-			return nil, "", "", fmt.Errorf("duplicate repo name %q (conflicts with %q)", name, prev)
+			return nil, "", "", fmt.Errorf("duplicate repo name %q (conflicts with %q)", item.Name, prev)
 		}
-		seenNames[lowerName] = name
+		seenNames[lowerName] = item.Name
 
-		cleanDataDir := CanonicalPath(cfg.DataDir)
-		cfg.DataDir = cleanDataDir
-		if prev, dup := seenDataDirs[cleanDataDir]; dup {
-			return nil, "", "", fmt.Errorf("repo %q shares data_dir %q with %q", name, cleanDataDir, prev)
+		if prev, dup := seenDataDirs[item.Config.DataDir]; dup {
+			return nil, "", "", fmt.Errorf("repo %q shares data_dir %q with %q", item.Name, item.Config.DataDir, prev)
 		}
-		seenDataDirs[cleanDataDir] = name
+		seenDataDirs[item.Config.DataDir] = item.Name
 
-		out = append(out, NamedRepoConfig{
-			Name:   name,
-			Config: cfg,
-		})
+		out = append(out, item)
 	}
 	return out, sockPath, httpAddr, nil
 }
@@ -583,6 +705,54 @@ func setRootTOMLKey(reg *RegistryConfig, key, valRaw string) error {
 			return fmt.Errorf("http_addr: %w", err)
 		}
 		reg.HTTPAddr = v
+	case "default_repo":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("default_repo: %w", err)
+		}
+		reg.DefaultRepo = v
+	case "managed_mirrors_dir":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("managed_mirrors_dir: %w", err)
+		}
+		reg.ManagedMirrorsDir = v
+	case "managed_data_dir":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("managed_data_dir: %w", err)
+		}
+		reg.ManagedDataDir = v
+	case "control_db_dir":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("control_db_dir: %w", err)
+		}
+		reg.ControlDBDir = v
+	case "allow_repo_admin":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("allow_repo_admin: %w", err)
+		}
+		reg.AllowRepoAdmin = v
+	case "repo_idle_ttl":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("repo_idle_ttl: %w", err)
+		}
+		reg.RepoIdleTTL = v
+	case "max_managed_repos":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("max_managed_repos: %w", err)
+		}
+		reg.MaxManagedRepos = int(v)
+	case "lexical_first_backfill":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("lexical_first_backfill: %w", err)
+		}
+		reg.LexicalFirstBackfill = &v
 	default:
 		return fmt.Errorf("unknown top-level key %q", key)
 	}
@@ -615,6 +785,30 @@ func setRepoTOMLKey(r *RepoEntry, key, valRaw string) error {
 			return fmt.Errorf("data_dir: %w", err)
 		}
 		r.DataDir = v
+	case "pinned":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("pinned: %w", err)
+		}
+		r.Pinned = v
+	case "auto_managed":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_managed: %w", err)
+		}
+		r.AutoManaged = v
+	case "added_at":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("added_at: %w", err)
+		}
+		r.AddedAt = v
+	case "added_by":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("added_by: %w", err)
+		}
+		r.AddedBy = v
 	default:
 		return setSettingsTOMLKey(&r.RepoSettings, key, valRaw)
 	}
@@ -953,6 +1147,30 @@ func FormatRegistryTOML(reg RegistryConfig) string {
 	if strings.TrimSpace(reg.HTTPAddr) != "" {
 		fmt.Fprintf(&b, "http_addr = %s\n", strconv.Quote(reg.HTTPAddr))
 	}
+	if strings.TrimSpace(reg.DefaultRepo) != "" {
+		fmt.Fprintf(&b, "default_repo = %s\n", strconv.Quote(reg.DefaultRepo))
+	}
+	if strings.TrimSpace(reg.ManagedMirrorsDir) != "" {
+		fmt.Fprintf(&b, "managed_mirrors_dir = %s\n", strconv.Quote(reg.ManagedMirrorsDir))
+	}
+	if strings.TrimSpace(reg.ManagedDataDir) != "" {
+		fmt.Fprintf(&b, "managed_data_dir = %s\n", strconv.Quote(reg.ManagedDataDir))
+	}
+	if strings.TrimSpace(reg.ControlDBDir) != "" {
+		fmt.Fprintf(&b, "control_db_dir = %s\n", strconv.Quote(reg.ControlDBDir))
+	}
+	if reg.AllowRepoAdmin {
+		fmt.Fprintf(&b, "allow_repo_admin = true\n")
+	}
+	if strings.TrimSpace(reg.RepoIdleTTL) != "" {
+		fmt.Fprintf(&b, "repo_idle_ttl = %s\n", strconv.Quote(reg.RepoIdleTTL))
+	}
+	if reg.MaxManagedRepos > 0 {
+		fmt.Fprintf(&b, "max_managed_repos = %d\n", reg.MaxManagedRepos)
+	}
+	if reg.LexicalFirstBackfill != nil {
+		fmt.Fprintf(&b, "lexical_first_backfill = %t\n", *reg.LexicalFirstBackfill)
+	}
 	if hasAnySettings(reg.Defaults) {
 		if b.Len() > 0 {
 			b.WriteByte('\n')
@@ -978,6 +1196,18 @@ func FormatRegistryTOML(reg RegistryConfig) string {
 		}
 		if strings.TrimSpace(r.DataDir) != "" {
 			fmt.Fprintf(&b, "data_dir = %s\n", strconv.Quote(r.DataDir))
+		}
+		if r.Pinned {
+			fmt.Fprintf(&b, "pinned = true\n")
+		}
+		if r.AutoManaged {
+			fmt.Fprintf(&b, "auto_managed = true\n")
+		}
+		if strings.TrimSpace(r.AddedAt) != "" {
+			fmt.Fprintf(&b, "added_at = %s\n", strconv.Quote(r.AddedAt))
+		}
+		if strings.TrimSpace(r.AddedBy) != "" {
+			fmt.Fprintf(&b, "added_by = %s\n", strconv.Quote(r.AddedBy))
 		}
 		writeSettingsTOML(&b, r.RepoSettings)
 		if r.Embedding != nil {

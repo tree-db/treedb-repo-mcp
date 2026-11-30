@@ -12,34 +12,50 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
 )
 
 // RepoSummary is a concise freshness and health snapshot for one mounted repository.
 type RepoSummary struct {
-	Name          string  `json:"name"`
-	RepoDir       string  `json:"repo_dir"`
-	GitHubRepo    string  `json:"github_repo,omitempty"`
-	HeadSHA       string  `json:"head_sha,omitempty"`
-	IndexedSHA    string  `json:"indexed_sha,omitempty"`
-	LagCommits    int     `json:"lag_commits"`
-	LagUnknown    bool    `json:"lag_unknown,omitempty"`
-	WatcherState  string  `json:"watcher_state"` // "watching", "degraded", "disabled", "stopped"
-	LastGitPoll   string  `json:"last_git_poll,omitempty"`
-	LastRepoSync  string  `json:"last_repo_sync,omitempty"`
-	LastGitHubPol string  `json:"last_gh_poll,omitempty"`
-	DiskMiB       float64 `json:"disk_mib"`
-	FilesIndexed  int     `json:"files_indexed"`
-	SymbolCount   int     `json:"symbol_count"`
-	Health        string  `json:"health"` // "green", "syncing", "stale", "error"
-	HealthReason  string  `json:"health_reason,omitempty"`
+	Name                 string  `json:"name"`
+	RepoDir              string  `json:"repo_dir"`
+	GitHubRepo           string  `json:"github_repo,omitempty"`
+	HeadSHA              string  `json:"head_sha,omitempty"`
+	IndexedSHA           string  `json:"indexed_sha,omitempty"`
+	LagCommits           int     `json:"lag_commits"`
+	LagUnknown           bool    `json:"lag_unknown,omitempty"`
+	WatcherState         string  `json:"watcher_state"` // "watching", "degraded", "disabled", "stopped"
+	LastGitPoll          string  `json:"last_git_poll,omitempty"`
+	LastRepoSync         string  `json:"last_repo_sync,omitempty"`
+	LastGitHubPol        string  `json:"last_gh_poll,omitempty"`
+	DiskMiB              float64 `json:"disk_mib"`
+	FilesIndexed         int     `json:"files_indexed"`
+	SymbolCount          int     `json:"symbol_count"`
+	Health               string  `json:"health"` // "green", "syncing", "stale", "error"
+	HealthReason         string  `json:"health_reason,omitempty"`
+	Pinned               bool    `json:"pinned"`
+	AutoManaged          bool    `json:"auto_managed,omitempty"`
+	AddedAt              string  `json:"added_at,omitempty"`
+	AddedBy              string  `json:"added_by,omitempty"`
+	LastUsedAt           string  `json:"last_used_at,omitempty"`
+	IdleDays             float64 `json:"idle_days,omitempty"`
+	Queries24h           int     `json:"queries_24h,omitempty"`
+	TotalQueries         int64   `json:"total_queries,omitempty"`
+	EmbeddingState       string  `json:"embedding_state,omitempty"` // "disabled", "pending", "backfilling", "ready", "error"
+	EmbeddingProgressPct float64 `json:"embedding_progress_pct,omitempty"`
+	EmbeddingChunksDone  int     `json:"embedding_chunks_done,omitempty"`
+	EmbeddingChunksTotal int     `json:"embedding_chunks_total,omitempty"`
+	EmbeddingError       string  `json:"embedding_error,omitempty"`
 }
 
 // MultiStatusReport aggregates health, freshness, and full StatusReport snapshots
@@ -48,8 +64,10 @@ type MultiStatusReport struct {
 	MultiRepo     bool                    `json:"multi_repo"`
 	SocketPath    string                  `json:"socket_path,omitempty"`
 	HTTPAddr      string                  `json:"http_addr,omitempty"`
+	DefaultRepo   string                  `json:"default_repo,omitempty"`
 	RepoCount     int                     `json:"repo_count"`
 	OverallHealth string                  `json:"overall_health"` // "green", "syncing", "stale", "error"
+	BackfillQueue []string                `json:"backfill_queue,omitempty"`
 	Summaries     []RepoSummary           `json:"summaries"`
 	Repos         map[string]StatusReport `json:"repos"`
 }
@@ -58,6 +76,71 @@ type MultiStatusReport struct {
 type MultiSyncResult struct {
 	Repos  map[string]SyncResult `json:"repos"`
 	Errors []string              `json:"errors,omitempty"`
+}
+
+// RegisterRepoRequest specifies parameters for dynamically mounting a repository.
+type RegisterRepoRequest struct {
+	GitHubRepo     string `json:"github_repo,omitempty"`
+	Path           string `json:"path,omitempty"`
+	Name           string `json:"name,omitempty"`
+	Pinned         bool   `json:"pinned,omitempty"`
+	DisableGitHub  *bool  `json:"disable_github,omitempty"`
+	AddedBy        string `json:"added_by,omitempty"`
+	WaitLexicalSec int    `json:"wait_lexical_sec,omitempty"`
+}
+
+// RegisterRepoResult reports the outcome of a dynamic RegisterRepo call.
+type RegisterRepoResult struct {
+	Name            string `json:"name"`
+	GitHubRepo      string `json:"github_repo,omitempty"`
+	RepoDir         string `json:"repo_dir"`
+	DataDir         string `json:"data_dir"`
+	Pinned          bool   `json:"pinned"`
+	AutoManaged     bool   `json:"auto_managed"`
+	AlreadyMounted  bool   `json:"already_mounted,omitempty"`
+	LexicalReady    bool   `json:"lexical_ready"`
+	EmbeddingState  string `json:"embedding_state"`
+	Message         string `json:"message"`
+}
+
+// BackfillStatus tracks live two-stage backfill state for one MountedRepo.
+type BackfillStatus struct {
+	mu          sync.RWMutex
+	State       string // "disabled", "pending", "backfilling", "ready", "error"
+	Done        int
+	Total       int
+	ProgressPct float64
+	LastError   string
+}
+
+func (e *BackfillStatus) Snapshot() (state string, done, total int, pct float64, lastErr string) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.State, e.Done, e.Total, e.ProgressPct, e.LastError
+}
+
+func (e *BackfillStatus) SetState(state, lastErr string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.State = state
+	e.LastError = lastErr
+	if state == "ready" {
+		e.ProgressPct = 100
+	}
+}
+
+func (e *BackfillStatus) SetProgress(done, total int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.Done = done
+	e.Total = total
+	if total > 0 {
+		pct := float64(done) * 100.0 / float64(total)
+		if pct > 100 {
+			pct = 100
+		}
+		e.ProgressPct = math.Round(pct*10) / 10
+	}
 }
 
 // ComputeRepoSummary derives a compact RepoSummary from a full StatusReport.
@@ -188,25 +271,60 @@ func combineOverallHealth(summaries []RepoSummary) string {
 
 // MountedRepo represents one isolated repository managed by a MultiDaemon.
 type MountedRepo struct {
-	Name   string
-	Store  *store.Store
-	Daemon *Daemon
-	Engine *search.Engine
+	Name        string
+	Store       *store.Store
+	Daemon      *Daemon
+	Engine      *search.Engine
+	Memory      *memory.Service
+	Pinned      bool
+	AutoManaged bool
+	AddedAt     time.Time
+	AddedBy     string
+	EmbedStatus BackfillStatus
+
+	cancel context.CancelFunc
+	wait   func()
 }
 
 // MultiDaemon coordinates multiple isolated per-repo Daemons behind a single
-// Unix socket and optional Streamable HTTP endpoint.
+// Unix socket and optional Streamable HTTP endpoint, with optional dynamic repo
+// registration, serialized GPU embedding backfill, idle eviction, and TreeDB telemetry.
 type MultiDaemon struct {
 	socketPath string
 	httpAddr   string
+	opts       Options
 	logf       func(format string, args ...any)
-	repos      []*MountedRepo
-	byLower    map[string]*MountedRepo
+
+	mu      sync.RWMutex
+	repos   []*MountedRepo
+	byLower map[string]*MountedRepo
+
+	regMu        sync.Mutex
+	registryPath string
+	regConfig    config.RegistryConfig
+
+	control          *telemetry.ControlStore
+	dashboardHandler http.Handler
+
+	bgMu  sync.Mutex
+	bgCtx context.Context
+
+	backfillMu     sync.Mutex
+	backfillCh     chan string
+	backfillQueued map[string]bool
+	backfillOrder  []string
+	backfillActive string
 }
 
 // NewMulti opens an isolated RW Store and Daemon for every entry in configs.
 // If any repository fails to open, previously opened stores are closed cleanly.
 func NewMulti(configs []config.NamedRepoConfig, socketPath, httpAddr string, opts Options) (*MultiDaemon, error) {
+	return NewMultiWithRegistry("", config.RegistryConfig{}, configs, socketPath, httpAddr, opts)
+}
+
+// NewMultiWithRegistry creates a MultiDaemon wired to a registry file and optional
+// TreeDB telemetry ControlStore for dynamic repo lifecycle and dashboard reporting.
+func NewMultiWithRegistry(registryPath string, reg config.RegistryConfig, configs []config.NamedRepoConfig, socketPath, httpAddr string, opts Options) (*MultiDaemon, error) {
 	if len(configs) == 0 {
 		return nil, errors.New("multi-daemon: at least one repository is required")
 	}
@@ -215,42 +333,41 @@ func NewMulti(configs []config.NamedRepoConfig, socketPath, httpAddr string, opt
 		logf = log.Printf
 	}
 	md := &MultiDaemon{
-		socketPath: strings.TrimSpace(socketPath),
-		httpAddr:   strings.TrimSpace(httpAddr),
-		logf:       logf,
-		repos:      make([]*MountedRepo, 0, len(configs)),
-		byLower:    make(map[string]*MountedRepo, len(configs)),
+		socketPath:     strings.TrimSpace(socketPath),
+		httpAddr:       strings.TrimSpace(httpAddr),
+		opts:           opts,
+		logf:           logf,
+		repos:          make([]*MountedRepo, 0, len(configs)),
+		byLower:        make(map[string]*MountedRepo, len(configs)),
+		registryPath:   strings.TrimSpace(registryPath),
+		regConfig:      reg,
+		backfillCh:     make(chan string, 128),
+		backfillQueued: make(map[string]bool),
 	}
+
+	controlDir := strings.TrimSpace(config.ExpandHomePath(reg.ControlDBDir))
+	if controlDir == "" && md.registryPath != "" {
+		controlDir = filepath.Join(filepath.Dir(config.ExpandHomePath(md.registryPath)), "control-db")
+	}
+	if controlDir != "" {
+		cs, err := telemetry.OpenControlStore(controlDir)
+		if err != nil {
+			return nil, fmt.Errorf("multi-daemon: open control store: %w", err)
+		}
+		md.control = cs
+	}
+
 	for _, item := range configs {
-		name := strings.TrimSpace(item.Name)
-		if name == "" {
+		mr, err := md.openMountedRepo(item)
+		if err != nil {
 			_ = md.Close()
-			return nil, errors.New("multi-daemon: empty repository name")
+			return nil, err
 		}
-		lower := strings.ToLower(name)
+		lower := strings.ToLower(mr.Name)
 		if _, dup := md.byLower[lower]; dup {
+			_ = mr.Store.Close()
 			_ = md.Close()
-			return nil, fmt.Errorf("multi-daemon: duplicate repository name %q", name)
-		}
-		st, err := store.Open(item.Config, false)
-		if err != nil {
-			_ = md.Close()
-			return nil, fmt.Errorf("open store for %q: %w", name, err)
-		}
-		repoLogf := func(format string, args ...any) {
-			logf("[%s] "+format, append([]any{name}, args...)...)
-		}
-		d, err := New(st, Options{GitHubClient: opts.GitHubClient, Logf: repoLogf})
-		if err != nil {
-			_ = st.Close()
-			_ = md.Close()
-			return nil, fmt.Errorf("init daemon for %q: %w", name, err)
-		}
-		mr := &MountedRepo{
-			Name:   name,
-			Store:  st,
-			Daemon: d,
-			Engine: d.Engine(),
+			return nil, fmt.Errorf("multi-daemon: duplicate repository name %q", mr.Name)
 		}
 		md.repos = append(md.repos, mr)
 		md.byLower[lower] = mr
@@ -258,69 +375,779 @@ func NewMulti(configs []config.NamedRepoConfig, socketPath, httpAddr string, opt
 	return md, nil
 }
 
-// Close closes every mounted repository's TreeDB store.
+func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo, error) {
+	name := strings.TrimSpace(item.Name)
+	if name == "" {
+		return nil, errors.New("multi-daemon: empty repository name")
+	}
+	st, err := store.Open(item.Config, false)
+	if err != nil {
+		return nil, fmt.Errorf("open store for %q: %w", name, err)
+	}
+	repoLogf := func(format string, args ...any) {
+		m.logf("[%s] "+format, append([]any{name}, args...)...)
+	}
+	d, err := New(st, Options{GitHubClient: m.opts.GitHubClient, Logf: repoLogf})
+	if err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("init daemon for %q: %w", name, err)
+	}
+	addedAt := item.AddedAt
+	if addedAt.IsZero() {
+		addedAt = time.Now().UTC()
+	}
+	mr := &MountedRepo{
+		Name:        name,
+		Store:       st,
+		Daemon:      d,
+		Engine:      d.Engine(),
+		Memory:      memory.NewService(st),
+		Pinned:      item.Pinned,
+		AutoManaged: item.AutoManaged,
+		AddedAt:     addedAt,
+		AddedBy:     item.AddedBy,
+	}
+	if !st.HasEmbedder() {
+		mr.EmbedStatus.SetState("disabled", "")
+	} else if st.NeedsEmbeddingBackfill() {
+		mr.EmbedStatus.SetState("pending", "")
+	} else {
+		mr.EmbedStatus.SetState("ready", "")
+	}
+	return mr, nil
+}
+
+// SetDashboardHandler registers the HTTP handler serving /dashboard and /api/*.
+func (m *MultiDaemon) SetDashboardHandler(h http.Handler) {
+	m.dashboardHandler = h
+}
+
+// ControlStore returns the TreeDB telemetry store (may be nil in standalone tests).
+func (m *MultiDaemon) ControlStore() *telemetry.ControlStore { return m.control }
+
+// DefaultRepo returns the configured default repository name (empty if unset).
+func (m *MultiDaemon) DefaultRepo() string {
+	m.regMu.Lock()
+	defer m.regMu.Unlock()
+	return strings.TrimSpace(m.regConfig.DefaultRepo)
+}
+
+// AllowRepoAdmin reports whether dynamic register_repo / remove_repo is enabled.
+func (m *MultiDaemon) AllowRepoAdmin() bool {
+	m.regMu.Lock()
+	defer m.regMu.Unlock()
+	return m.regConfig.AllowRepoAdmin
+}
+
+// RegistryConfigSnapshot returns a shallow copy of the current RegistryConfig.
+func (m *MultiDaemon) RegistryConfigSnapshot() config.RegistryConfig {
+	m.regMu.Lock()
+	defer m.regMu.Unlock()
+	return m.regConfig
+}
+
+// Close stops dynamic repos and closes every mounted repository's TreeDB store + ControlStore.
 func (m *MultiDaemon) Close() error {
+	m.mu.Lock()
+	repos := append([]*MountedRepo(nil), m.repos...)
+	m.repos = nil
+	m.byLower = make(map[string]*MountedRepo)
+	m.mu.Unlock()
+
 	var errs []error
-	for _, r := range m.repos {
-		if r != nil && r.Store != nil {
+	for _, r := range repos {
+		if r == nil {
+			continue
+		}
+		if r.cancel != nil {
+			r.cancel()
+		}
+		if r.wait != nil {
+			r.wait()
+		}
+		if r.Store != nil {
 			if err := r.Store.Close(); err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", r.Name, err))
 			}
 		}
 	}
+	if m.control != nil {
+		if err := m.control.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("control-db: %w", err))
+		}
+	}
 	return errors.Join(errs...)
 }
 
-// Repos returns all mounted repositories in registry order.
+// Repos returns a thread-safe snapshot of all mounted repositories in registry order.
 func (m *MultiDaemon) Repos() []*MountedRepo {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	out := make([]*MountedRepo, len(m.repos))
 	copy(out, m.repos)
 	return out
 }
 
+// GetRepo returns one mounted repository by case-insensitive name or unique suffix.
+func (m *MultiDaemon) GetRepo(name string) (*MountedRepo, error) {
+	return m.resolveRepoHTTP(name)
+}
+
 // StartBackgroundSync starts fsnotify watchers, git pollers, GitHub pollers,
-// and maintenance loops for every mounted repository.
+// maintenance loops, the serialized GPU backfill worker, and the idle reaper.
 func (m *MultiDaemon) StartBackgroundSync(ctx context.Context) func() {
-	waits := make([]func(), 0, len(m.repos))
-	for _, r := range m.repos {
-		waits = append(waits, r.Daemon.StartBackgroundSync(ctx))
+	m.bgMu.Lock()
+	m.bgCtx = ctx
+	m.bgMu.Unlock()
+
+	repos := m.Repos()
+	for _, r := range repos {
+		repoCtx, cancel := context.WithCancel(ctx)
+		r.cancel = cancel
+		r.wait = r.Daemon.StartBackgroundSync(repoCtx)
 	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		m.runBackfillWorker(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		m.runIdleReaper(ctx)
+	}()
+
 	return func() {
-		for _, w := range waits {
-			if w != nil {
-				w()
+		for _, r := range m.Repos() {
+			if r.cancel != nil {
+				r.cancel()
+			}
+			if r.wait != nil {
+				r.wait()
 			}
 		}
+		wg.Wait()
 	}
 }
 
 // StartInitialSync launches asynchronous startup synchronization for every mounted repository.
+// Embedding-enabled repos that have not yet been embedded run fast Stage 1 lexical-first
+// sync first and enqueue Stage 2 onto the serialized GPU backfill worker.
 func (m *MultiDaemon) StartInitialSync(ctx context.Context) func() {
-	waits := make([]func(), 0, len(m.repos))
-	for _, r := range m.repos {
-		waits = append(waits, r.Daemon.StartInitialSync(ctx))
-	}
-	return func() {
-		for _, w := range waits {
-			if w != nil {
-				w()
+	repos := m.Repos()
+	lexicalFirst := m.RegistryConfigSnapshot().EffectiveLexicalFirstBackfill()
+	var wg sync.WaitGroup
+	for _, r := range repos {
+		mr := r
+		if lexicalFirst && mr.Store.HasEmbedder() && mr.Store.NeedsEmbeddingBackfill() {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				mr.EmbedStatus.SetState("pending", "")
+				if err := mr.Daemon.RunLexicalFirstSync(ctx); err != nil && ctx.Err() == nil {
+					m.logf("[%s] startup lexical-first sync warning: %v", mr.Name, err)
+				}
+				m.enqueueBackfill(mr.Name)
+			}()
+			continue
+		}
+		waitFn := mr.Daemon.StartInitialSync(ctx)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if waitFn != nil {
+				waitFn()
 			}
+		}()
+	}
+	return wg.Wait
+}
+
+func (m *MultiDaemon) enqueueBackfill(name string) {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return
+	}
+	m.backfillMu.Lock()
+	if m.backfillQueued[lower] || strings.EqualFold(m.backfillActive, name) {
+		m.backfillMu.Unlock()
+		return
+	}
+	m.backfillQueued[lower] = true
+	m.backfillOrder = append(m.backfillOrder, name)
+	m.backfillMu.Unlock()
+
+	select {
+	case m.backfillCh <- name:
+	default:
+		m.logf("[backfill] queue full; skipping enqueue for %s", name)
+	}
+}
+
+// BackfillQueueSnapshot returns the currently active and queued repos awaiting GPU backfill.
+func (m *MultiDaemon) BackfillQueueSnapshot() []string {
+	m.backfillMu.Lock()
+	defer m.backfillMu.Unlock()
+	out := make([]string, 0, len(m.backfillOrder)+1)
+	if m.backfillActive != "" {
+		out = append(out, m.backfillActive)
+	}
+	for _, n := range m.backfillOrder {
+		if !strings.EqualFold(n, m.backfillActive) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func (m *MultiDaemon) runBackfillWorker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case name := <-m.backfillCh:
+			lower := strings.ToLower(strings.TrimSpace(name))
+			m.backfillMu.Lock()
+			delete(m.backfillQueued, lower)
+			filtered := m.backfillOrder[:0]
+			for _, item := range m.backfillOrder {
+				if !strings.EqualFold(item, name) {
+					filtered = append(filtered, item)
+				}
+			}
+			m.backfillOrder = filtered
+			m.backfillActive = name
+			m.backfillMu.Unlock()
+
+			mr, err := m.resolveRepoHTTP(name)
+			if err == nil && mr != nil && mr.Store.HasEmbedder() {
+				m.logf("[%s] starting background GPU embedding backfill", mr.Name)
+				mr.EmbedStatus.SetState("backfilling", "")
+				err := mr.Daemon.RunEmbeddingBackfill(ctx, func(done, total int) {
+					mr.EmbedStatus.SetProgress(done, total)
+				})
+				if err != nil {
+					if ctx.Err() == nil {
+						m.logf("[%s] background GPU embedding backfill error: %v", mr.Name, err)
+						mr.EmbedStatus.SetState("error", err.Error())
+					}
+				} else {
+					m.logf("[%s] background GPU embedding backfill complete; hybrid/vector search active", mr.Name)
+					mr.EmbedStatus.SetState("ready", "")
+				}
+			}
+
+			m.backfillMu.Lock()
+			m.backfillActive = ""
+			m.backfillMu.Unlock()
 		}
 	}
 }
 
+func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
+	ticker := time.NewTicker(1 * time.Hour)
+	defer ticker.Stop()
+	lastPrune := time.Time{}
+
+	runOnce := func() {
+		now := time.Now().UTC()
+		if m.control != nil && (lastPrune.IsZero() || now.Sub(lastPrune) >= 24*time.Hour) {
+			if de, dt, err := m.control.Prune(now, 30*24*time.Hour, 90*24*time.Hour); err == nil && (de > 0 || dt > 0) {
+				m.logf("[telemetry] pruned %d old mcp_events and %d old agent_turns", de, dt)
+			}
+			lastPrune = now
+		}
+		ttl, err := m.RegistryConfigSnapshot().EffectiveRepoIdleTTL()
+		if err != nil || ttl <= 0 {
+			return
+		}
+		usageMap := map[string]telemetry.RepoUsage{}
+		if m.control != nil {
+			usageMap = m.control.RepoUsageMap()
+		}
+		for _, mr := range m.Repos() {
+			if mr.Pinned || !mr.AutoManaged {
+				continue
+			}
+			lastActivity := mr.AddedAt
+			if u, ok := usageMap[strings.ToLower(mr.Name)]; ok && u.LastUsedAt > 0 {
+				t := time.Unix(u.LastUsedAt, 0).UTC()
+				if t.After(lastActivity) {
+					lastActivity = t
+				}
+			}
+			if !lastActivity.IsZero() && now.Sub(lastActivity) > ttl {
+				m.logf("[reaper] evicting idle auto-managed repo %s (idle %.1fd > ttl %s)", mr.Name, now.Sub(lastActivity).Hours()/24.0, ttl)
+				if err := m.RemoveRepo(ctx, mr.Name, false, true); err != nil {
+					m.logf("[reaper] evict %s failed: %v", mr.Name, err)
+				}
+			}
+		}
+	}
+
+	// One delayed pass 5 minutes after boot so stale repos from before restart are cleaned up.
+	bootTimer := time.NewTimer(5 * time.Minute)
+	defer bootTimer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-bootTimer.C:
+			runOnce()
+		case <-ticker.C:
+			runOnce()
+		}
+	}
+}
+
+// RegisterRepo dynamically clones (if needed), mounts, persists to repos.toml, runs
+// Stage 1 lexical-first indexing, and enqueues Stage 2 GPU embedding backfill.
+func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest) (RegisterRepoResult, error) {
+	if !m.AllowRepoAdmin() {
+		return RegisterRepoResult{}, errors.New("dynamic repo management is disabled (set allow_repo_admin = true in repos.toml)")
+	}
+
+	ghSlug := strings.TrimSpace(req.GitHubRepo)
+	localPath := strings.TrimSpace(config.ExpandHomePath(req.Path))
+	if ghSlug == "" && localPath == "" {
+		return RegisterRepoResult{}, errors.New("either github_repo (\"owner/repo\") or path is required")
+	}
+	if ghSlug != "" {
+		valid, err := config.ValidateGitHubRepoSlug(ghSlug)
+		if err != nil {
+			return RegisterRepoResult{}, err
+		}
+		ghSlug = valid
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		if ghSlug != "" {
+			name = ghSlug
+		} else {
+			name = filepath.Base(localPath)
+		}
+	}
+
+	// If already mounted, touch usage and optionally update pin state.
+	if existing, err := m.resolveRepoHTTP(name); err == nil && existing != nil {
+		if m.control != nil {
+			m.control.TouchRepo(existing.Name, req.AddedBy, "register_repo")
+		}
+		if req.Pinned && !existing.Pinned {
+			_ = m.SetRepoPinned(existing.Name, true)
+		}
+		embState, _, _, _, _ := existing.EmbedStatus.Snapshot()
+		return RegisterRepoResult{
+			Name:           existing.Name,
+			GitHubRepo:     existing.Store.Config().GitHubRepo,
+			RepoDir:        existing.Store.Config().RepoDir,
+			DataDir:        existing.Store.Config().DataDir,
+			Pinned:         existing.Pinned || req.Pinned,
+			AutoManaged:    existing.AutoManaged,
+			AlreadyMounted: true,
+			LexicalReady:   true,
+			EmbeddingState: embState,
+			Message:        fmt.Sprintf("repository %q is already mounted and ready", existing.Name),
+		}, nil
+	}
+
+	regSnap := m.RegistryConfigSnapshot()
+	// Enforce MaxManagedRepos cap on unpinned auto-managed repos.
+	if !req.Pinned {
+		unpinnedManaged := 0
+		for _, r := range m.Repos() {
+			if r.AutoManaged && !r.Pinned {
+				unpinnedManaged++
+			}
+		}
+		if capLimit := regSnap.EffectiveMaxManagedRepos(); unpinnedManaged >= capLimit {
+			return RegisterRepoResult{}, fmt.Errorf("auto-managed repo cap reached (%d/%d unpinned repos); remove an unused repo or raise max_managed_repos", unpinnedManaged, capLimit)
+		}
+	}
+
+	safeSlug := strings.ReplaceAll(strings.ToLower(name), "/", "__")
+	safeSlug = strings.ReplaceAll(safeSlug, " ", "_")
+	autoManaged := false
+
+	if localPath == "" {
+		mirrorsDir := strings.TrimSpace(config.ExpandHomePath(regSnap.ManagedMirrorsDir))
+		if mirrorsDir == "" {
+			if m.registryPath != "" {
+				mirrorsDir = filepath.Join(filepath.Dir(config.ExpandHomePath(m.registryPath)), "mirrors")
+			} else {
+				mirrorsDir = filepath.Join(os.TempDir(), "treedb-mcp-mirrors")
+			}
+		}
+		if err := os.MkdirAll(mirrorsDir, 0o755); err != nil {
+			return RegisterRepoResult{}, fmt.Errorf("create managed_mirrors_dir: %w", err)
+		}
+		dest := filepath.Join(mirrorsDir, safeSlug)
+		if err := ensureGitHubMirrorClone(ctx, ghSlug, dest); err != nil {
+			return RegisterRepoResult{}, err
+		}
+		localPath = dest
+		autoManaged = true
+	} else {
+		info, err := os.Stat(localPath)
+		if err != nil || !info.IsDir() {
+			return RegisterRepoResult{}, fmt.Errorf("local path %q is not an accessible directory", localPath)
+		}
+	}
+
+	dataBase := strings.TrimSpace(config.ExpandHomePath(regSnap.ManagedDataDir))
+	if dataBase == "" {
+		if m.registryPath != "" {
+			dataBase = filepath.Join(filepath.Dir(config.ExpandHomePath(m.registryPath)), "data")
+		} else {
+			dataBase = filepath.Join(os.TempDir(), "treedb-mcp-data")
+		}
+	}
+	if err := os.MkdirAll(dataBase, 0o755); err != nil {
+		return RegisterRepoResult{}, fmt.Errorf("create managed_data_dir: %w", err)
+	}
+	dataDir := filepath.Join(dataBase, safeSlug+"-db")
+
+	now := time.Now().UTC()
+	entry := config.RepoEntry{
+		Name:        name,
+		Path:        localPath,
+		GitHubRepo:  ghSlug,
+		DataDir:     dataDir,
+		Pinned:      req.Pinned,
+		AutoManaged: autoManaged,
+		AddedAt:     now.Format(time.RFC3339),
+		AddedBy:     strings.TrimSpace(req.AddedBy),
+		RepoSettings: config.RepoSettings{
+			DisableGitHub: req.DisableGitHub,
+		},
+	}
+
+	resolved, err := config.ResolveSingleRepoEntry(regSnap, entry)
+	if err != nil {
+		return RegisterRepoResult{}, fmt.Errorf("resolve repo config: %w", err)
+	}
+	mr, err := m.openMountedRepo(resolved)
+	if err != nil {
+		return RegisterRepoResult{}, err
+	}
+
+	// Mount under m.mu (check for concurrent duplicate race).
+	lower := strings.ToLower(mr.Name)
+	m.mu.Lock()
+	if _, dup := m.byLower[lower]; dup {
+		m.mu.Unlock()
+		_ = mr.Store.Close()
+		return RegisterRepoResult{}, fmt.Errorf("repository %q was mounted concurrently", mr.Name)
+	}
+	m.repos = append(m.repos, mr)
+	m.byLower[lower] = mr
+	m.mu.Unlock()
+
+	// Persist to repos.toml atomically.
+	if err := m.persistRegistryUpsert(entry); err != nil {
+		m.logf("[%s] warning: failed to persist repos.toml: %v", mr.Name, err)
+	}
+	if m.control != nil {
+		m.control.TouchRepo(mr.Name, req.AddedBy, "register_repo")
+	}
+
+	// Start per-repo background loops using daemon lifetime context.
+	m.bgMu.Lock()
+	parentCtx := m.bgCtx
+	m.bgMu.Unlock()
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	repoCtx, cancel := context.WithCancel(parentCtx)
+	mr.cancel = cancel
+	mr.wait = mr.Daemon.StartBackgroundSync(repoCtx)
+
+	// Stage 1: fast lexical-first sync, waiting up to wait_lexical_sec (default 15s, max 60s).
+	waitSec := req.WaitLexicalSec
+	if waitSec <= 0 {
+		waitSec = 15
+	}
+	if waitSec > 60 {
+		waitSec = 60
+	}
+	lexicalDone := make(chan error, 1)
+	lexicalFirst := regSnap.EffectiveLexicalFirstBackfill()
+	go func() {
+		var syncErr error
+		if lexicalFirst && mr.Store.HasEmbedder() {
+			mr.EmbedStatus.SetState("pending", "")
+			syncErr = mr.Daemon.RunLexicalFirstSync(repoCtx)
+			m.enqueueBackfill(mr.Name)
+		} else {
+			_, syncErr = mr.Daemon.TriggerSync(repoCtx, true, !mr.Store.Config().DisableGitHub, false)
+			if syncErr == nil && mr.Store.HasEmbedder() {
+				mr.EmbedStatus.SetState("ready", "")
+			}
+		}
+		lexicalDone <- syncErr
+	}()
+
+	lexicalReady := false
+	select {
+	case err := <-lexicalDone:
+		if err != nil {
+			m.logf("[%s] initial lexical sync warning: %v", mr.Name, err)
+		} else {
+			lexicalReady = true
+		}
+	case <-time.After(time.Duration(waitSec) * time.Second):
+	case <-ctx.Done():
+	}
+
+	embState, _, _, _, _ := mr.EmbedStatus.Snapshot()
+	msg := fmt.Sprintf("mounted %q; lexical + symbol search ready", mr.Name)
+	if !lexicalReady {
+		msg = fmt.Sprintf("mounted %q; lexical indexing finishing in background", mr.Name)
+	}
+	if embState == "pending" || embState == "backfilling" {
+		msg += " (GPU embedding backfill queued)"
+	}
+	return RegisterRepoResult{
+		Name:           mr.Name,
+		GitHubRepo:     mr.Store.Config().GitHubRepo,
+		RepoDir:        mr.Store.Config().RepoDir,
+		DataDir:        mr.Store.Config().DataDir,
+		Pinned:         mr.Pinned,
+		AutoManaged:    mr.AutoManaged,
+		LexicalReady:   lexicalReady,
+		EmbeddingState: embState,
+		Message:        msg,
+	}, nil
+}
+
+// SetRepoPinned updates a repository's pinned status live and persists it to repos.toml.
+func (m *MultiDaemon) SetRepoPinned(name string, pinned bool) error {
+	mr, err := m.resolveRepoHTTP(name)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	mr.Pinned = pinned
+	m.mu.Unlock()
+
+	m.regMu.Lock()
+	defer m.regMu.Unlock()
+	for i := range m.regConfig.Repos {
+		if strings.EqualFold(m.regConfig.Repos[i].Name, mr.Name) {
+			m.regConfig.Repos[i].Pinned = pinned
+		}
+	}
+	if m.registryPath != "" {
+		return config.SaveRegistry(m.registryPath, m.regConfig)
+	}
+	return nil
+}
+
+// RemoveRepo unmounts a repository, stops its background loops, closes its TreeDB
+// store, persists repos.toml, and optionally deletes managed mirror/data directories.
+func (m *MultiDaemon) RemoveRepo(_ context.Context, name string, force, deleteData bool) error {
+	if !m.AllowRepoAdmin() {
+		return errors.New("dynamic repo management is disabled (set allow_repo_admin = true in repos.toml)")
+	}
+	mr, err := m.resolveRepoHTTP(name)
+	if err != nil {
+		return err
+	}
+	if mr.Pinned && !force {
+		return fmt.Errorf("repository %q is pinned; pass force=true or unpin it first", mr.Name)
+	}
+
+	// Remove from active routing maps first so new queries stop targeting it.
+	m.mu.Lock()
+	delete(m.byLower, strings.ToLower(mr.Name))
+	kept := make([]*MountedRepo, 0, len(m.repos))
+	for _, r := range m.repos {
+		if r != mr {
+			kept = append(kept, r)
+		}
+	}
+	m.repos = kept
+	m.mu.Unlock()
+
+	if mr.cancel != nil {
+		mr.cancel()
+	}
+	if mr.wait != nil {
+		mr.wait()
+	}
+	if mr.Store != nil {
+		_ = mr.Store.Close()
+	}
+
+	if err := m.persistRegistryRemove(mr.Name); err != nil {
+		m.logf("[%s] warning: failed to update repos.toml on remove: %v", mr.Name, err)
+	}
+
+	if deleteData || mr.AutoManaged {
+		regSnap := m.RegistryConfigSnapshot()
+		dataBase := config.CanonicalPath(regSnap.ManagedDataDir)
+		mirrorsBase := config.CanonicalPath(regSnap.ManagedMirrorsDir)
+		if dataBase != "" && isStrictlyUnderDir(mr.Store.Config().DataDir, dataBase) {
+			if err := os.RemoveAll(mr.Store.Config().DataDir); err != nil {
+				m.logf("[%s] warning: remove managed data dir: %v", mr.Name, err)
+			}
+		}
+		if mr.AutoManaged && mirrorsBase != "" && isStrictlyUnderDir(mr.Store.Config().RepoDir, mirrorsBase) {
+			if err := os.RemoveAll(mr.Store.Config().RepoDir); err != nil {
+				m.logf("[%s] warning: remove managed mirror dir: %v", mr.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func isStrictlyUnderDir(target, baseDir string) bool {
+	if strings.TrimSpace(target) == "" || strings.TrimSpace(baseDir) == "" {
+		return false
+	}
+	t := config.CanonicalPath(target)
+	b := config.CanonicalPath(baseDir)
+	if t == "" || b == "" || t == b {
+		return false
+	}
+	rel, err := filepath.Rel(b, t)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func (m *MultiDaemon) persistRegistryUpsert(entry config.RepoEntry) error {
+	m.regMu.Lock()
+	defer m.regMu.Unlock()
+	replaced := false
+	for i := range m.regConfig.Repos {
+		if strings.EqualFold(m.regConfig.Repos[i].Name, entry.Name) {
+			m.regConfig.Repos[i] = entry
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		m.regConfig.Repos = append(m.regConfig.Repos, entry)
+	}
+	if m.registryPath == "" {
+		return nil
+	}
+	return config.SaveRegistry(m.registryPath, m.regConfig)
+}
+
+func (m *MultiDaemon) persistRegistryRemove(name string) error {
+	m.regMu.Lock()
+	defer m.regMu.Unlock()
+	kept := make([]config.RepoEntry, 0, len(m.regConfig.Repos))
+	for _, r := range m.regConfig.Repos {
+		if !strings.EqualFold(r.Name, name) {
+			kept = append(kept, r)
+		}
+	}
+	m.regConfig.Repos = kept
+	if m.registryPath == "" {
+		return nil
+	}
+	return config.SaveRegistry(m.registryPath, m.regConfig)
+}
+
+func ensureGitHubMirrorClone(ctx context.Context, slug, dest string) error {
+	if _, err := os.Stat(filepath.Join(dest, ".git")); err == nil {
+		// Mirror already exists; fetch latest safely.
+		fetchCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(fetchCtx, "git", "-C", dest, "fetch", "--prune", "--depth=50", "origin")
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		_ = cmd.Run()
+		return nil
+	}
+	_ = os.RemoveAll(dest)
+	cloneCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
+	defer cancel()
+
+	// Prefer `gh repo clone` when available so private repos (e.g. snissn/*) authenticate automatically.
+	if ghBin, err := exec.LookPath("gh"); err == nil {
+		cmd := exec.CommandContext(cloneCtx, ghBin, "repo", "clone", slug, dest, "--", "--depth=50", "--no-tags")
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		if out, err := cmd.CombinedOutput(); err == nil {
+			return nil
+		} else {
+			_ = os.RemoveAll(dest)
+			// Fall back to public HTTPS git clone in case gh isn't authenticated for public repos.
+			gitCmd := exec.CommandContext(cloneCtx, "git", "clone", "--depth=50", "--no-tags", "https://github.com/"+slug+".git", dest)
+			gitCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+			if gitOut, gitErr := gitCmd.CombinedOutput(); gitErr != nil {
+				_ = os.RemoveAll(dest)
+				return fmt.Errorf("clone %s failed (gh: %s; git: %s): %w", slug, strings.TrimSpace(string(out)), strings.TrimSpace(string(gitOut)), gitErr)
+			}
+			return nil
+		}
+	}
+
+	gitCmd := exec.CommandContext(cloneCtx, "git", "clone", "--depth=50", "--no-tags", "https://github.com/"+slug+".git", dest)
+	gitCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if out, err := gitCmd.CombinedOutput(); err != nil {
+		_ = os.RemoveAll(dest)
+		return fmt.Errorf("git clone %s failed (%s): %w", slug, strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
 // MultiStatus builds the unified MultiStatusReport across all mounted repositories.
 func (m *MultiDaemon) MultiStatus() MultiStatusReport {
-	summaries := make([]RepoSummary, len(m.repos))
-	reposMap := make(map[string]StatusReport, len(m.repos))
+	repos := m.Repos()
+	summaries := make([]RepoSummary, len(repos))
+	reposMap := make(map[string]StatusReport, len(repos))
+
+	usageMap := map[string]telemetry.RepoUsage{}
+	q24Map := map[string]int{}
+	if m.control != nil {
+		usageMap = m.control.RepoUsageMap()
+		_, q24Map, _, _, _ = m.control.DashboardSnapshot(time.Now().UTC(), 1, 1)
+	}
+	now := time.Now().UTC()
+
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	for i, r := range m.repos {
+	for i, r := range repos {
 		wg.Add(1)
 		go func(idx int, mr *MountedRepo) {
 			defer wg.Done()
 			rep := mr.Daemon.Status()
 			sum := ComputeRepoSummary(mr.Name, rep)
+			sum.Pinned = mr.Pinned
+			sum.AutoManaged = mr.AutoManaged
+			if !mr.AddedAt.IsZero() {
+				sum.AddedAt = mr.AddedAt.UTC().Format(time.RFC3339)
+			}
+			sum.AddedBy = mr.AddedBy
+			state, done, total, pct, lastErr := mr.EmbedStatus.Snapshot()
+			sum.EmbeddingState = state
+			sum.EmbeddingChunksDone = done
+			sum.EmbeddingChunksTotal = total
+			sum.EmbeddingProgressPct = pct
+			sum.EmbeddingError = lastErr
+
+			lower := strings.ToLower(mr.Name)
+			lastAct := mr.AddedAt
+			if u, ok := usageMap[lower]; ok {
+				sum.TotalQueries = u.TotalQueries
+				if u.LastUsedAt > 0 {
+					t := time.Unix(u.LastUsedAt, 0).UTC()
+					sum.LastUsedAt = t.Format(time.RFC3339)
+					if t.After(lastAct) {
+						lastAct = t
+					}
+				}
+			}
+			if !lastAct.IsZero() {
+				sum.IdleDays = math.Round((now.Sub(lastAct).Hours()/24.0)*10) / 10
+			}
+			sum.Queries24h = q24Map[lower]
+
 			mu.Lock()
 			summaries[idx] = sum
 			reposMap[mr.Name] = rep
@@ -332,8 +1159,10 @@ func (m *MultiDaemon) MultiStatus() MultiStatusReport {
 		MultiRepo:     true,
 		SocketPath:    m.socketPath,
 		HTTPAddr:      m.httpAddr,
-		RepoCount:     len(m.repos),
+		DefaultRepo:   m.DefaultRepo(),
+		RepoCount:     len(repos),
 		OverallHealth: combineOverallHealth(summaries),
+		BackfillQueue: m.BackfillQueueSnapshot(),
 		Summaries:     summaries,
 		Repos:         reposMap,
 	}
@@ -341,12 +1170,13 @@ func (m *MultiDaemon) MultiStatus() MultiStatusReport {
 
 // TriggerSyncAll runs TriggerSync across all mounted repositories concurrently.
 func (m *MultiDaemon) TriggerSyncAll(ctx context.Context, doRepo, doGitHub, doMaintain bool) (MultiSyncResult, error) {
+	repos := m.Repos()
 	out := MultiSyncResult{
-		Repos: make(map[string]SyncResult, len(m.repos)),
+		Repos: make(map[string]SyncResult, len(repos)),
 	}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	for _, r := range m.repos {
+	for _, r := range repos {
 		wg.Add(1)
 		go func(mr *MountedRepo) {
 			defer wg.Done()
@@ -400,6 +1230,17 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 		}
 		_ = json.NewEncoder(w).Encode(m.MultiStatus())
 	})
+	if m.dashboardHandler != nil {
+		mux.Handle("/dashboard", m.dashboardHandler)
+		mux.Handle("/api/", m.dashboardHandler)
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" {
+				http.Redirect(w, r, "/dashboard", http.StatusFound)
+				return
+			}
+			http.NotFound(w, r)
+		})
+	}
 
 	var servers []*http.Server
 	var listeners []net.Listener
@@ -421,7 +1262,7 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 		listeners = append(listeners, ln)
 		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 30 * time.Second}
 		servers = append(servers, srv)
-		m.logf("[multi-daemon] listening on unix://%s (%d repos)", m.socketPath, len(m.repos))
+		m.logf("[multi-daemon] listening on unix://%s (%d repos)", m.socketPath, len(m.Repos()))
 		go func() {
 			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- fmt.Errorf("unix serve: %w", err)
@@ -440,7 +1281,7 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 		listeners = append(listeners, ln)
 		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 30 * time.Second}
 		servers = append(servers, srv)
-		m.logf("[multi-daemon] listening on http://%s/mcp (%d repos; health: /health, status: /status)", ln.Addr().String(), len(m.repos))
+		m.logf("[multi-daemon] listening on http://%s/mcp (%d repos; dashboard: /dashboard, health: /health, status: /status)", ln.Addr().String(), len(m.Repos()))
 		go func() {
 			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- fmt.Errorf("http serve: %w", err)
@@ -474,6 +1315,8 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 
 func (m *MultiDaemon) resolveRepoHTTP(qRepo string) (*MountedRepo, error) {
 	lower := strings.ToLower(strings.TrimSpace(qRepo))
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	if mr, ok := m.byLower[lower]; ok {
 		return mr, nil
 	}

@@ -356,6 +356,110 @@ func (d *Daemon) triggerSync(ctx context.Context, doRepo, doGitHub, doMaintain, 
 	return res, nil
 }
 
+// RunLexicalFirstSync runs a fast Stage 1 lexical + AST symbol + optional GitHub
+// lexical sync (SkipEmbeddings=true) under d.syncMu so a newly mounted repo is
+// searchable in seconds before background GPU embedding backfill runs.
+func (d *Daemon) RunLexicalFirstSync(ctx context.Context) error {
+	d.syncMu.Lock()
+	defer d.syncMu.Unlock()
+
+	d.stateMu.Lock()
+	d.initialSyncing = true
+	d.stateMu.Unlock()
+	defer func() {
+		d.stateMu.Lock()
+		d.initialSyncing = false
+		d.stateMu.Unlock()
+	}()
+
+	var firstErr error
+	stats, err := ingest.SyncRepo(ctx, d.store, ingest.RepoSyncOptions{
+		SkipEmbeddings: true,
+		Logf:           d.logf,
+	})
+	if err != nil {
+		d.setRepoSyncResult(err, false)
+		firstErr = fmt.Errorf("lexical repo sync: %w", err)
+	} else {
+		d.setRepoSyncResult(nil, stats.FilesIndexed > 0 || stats.FilesDeleted > 0)
+	}
+
+	if !d.cfg.DisableGitHub && strings.TrimSpace(d.cfg.GitHubRepo) != "" {
+		if d.ghClient == nil {
+			c, cErr := ingest.NewGitHubClient("")
+			if cErr != nil {
+				d.setGitHubSyncResult(cErr, false)
+			} else {
+				c.Logf = d.logf
+				d.ghClient = c
+			}
+		}
+		if d.ghClient != nil {
+			gStats, gErr := ingest.SyncGitHubWithOptions(ctx, d.store, d.ghClient, false, ingest.GitHubSyncOptions{
+				SkipEmbeddings: true,
+			})
+			if gErr != nil {
+				d.setGitHubSyncResult(gErr, false)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("lexical github sync: %w", gErr)
+				}
+			} else {
+				d.setGitHubSyncResult(nil, gStats.IssuesFetched > 0 || gStats.PRsFetched > 0 || gStats.CommentsFetched > 0)
+			}
+		}
+	}
+	return firstErr
+}
+
+// RunEmbeddingBackfill runs Stage 2 GPU embedding backfill (SkipEmbeddings=false)
+// for repo and optional GitHub scopes, followed by Maintain to build vector
+// indexes and run ColumnAssetGC to reclaim Stage 1 placeholders.
+func (d *Daemon) RunEmbeddingBackfill(ctx context.Context, progressFn func(done, total int)) error {
+	d.syncMu.Lock()
+	defer d.syncMu.Unlock()
+
+	stats, err := ingest.SyncRepo(ctx, d.store, ingest.RepoSyncOptions{
+		SkipEmbeddings: false,
+		ProgressFn:     progressFn,
+		Logf:           d.logf,
+	})
+	if err != nil {
+		d.setRepoSyncResult(err, false)
+		return fmt.Errorf("repo embedding backfill: %w", err)
+	}
+	d.setRepoSyncResult(nil, stats.FilesIndexed > 0 || stats.FilesDeleted > 0)
+
+	if !d.cfg.DisableGitHub && strings.TrimSpace(d.cfg.GitHubRepo) != "" {
+		if d.ghClient == nil {
+			c, cErr := ingest.NewGitHubClient("")
+			if cErr != nil {
+				d.setGitHubSyncResult(cErr, false)
+				return fmt.Errorf("github client for backfill: %w", cErr)
+			}
+			c.Logf = d.logf
+			d.ghClient = c
+		}
+		gStats, gErr := ingest.SyncGitHubWithOptions(ctx, d.store, d.ghClient, false, ingest.GitHubSyncOptions{
+			SkipEmbeddings: false,
+		})
+		if gErr != nil {
+			d.setGitHubSyncResult(gErr, false)
+			return fmt.Errorf("github embedding backfill: %w", gErr)
+		}
+		d.setGitHubSyncResult(nil, gStats.IssuesFetched > 0 || gStats.PRsFetched > 0 || gStats.CommentsFetched > 0)
+	}
+
+	if _, err := d.store.Maintain(ctx, true, true); err != nil {
+		return fmt.Errorf("post-backfill maintain: %w", err)
+	}
+	d.stateMu.Lock()
+	d.lastMaintain = time.Now().UTC()
+	d.dirtyWrites = false
+	d.storageGen++
+	d.stateMu.Unlock()
+	return nil
+}
+
 // syncRepoLocked runs a full incremental SyncRepo while holding d.syncMu.
 func (d *Daemon) syncRepoLocked(ctx context.Context) (ingest.RepoSyncStats, error) {
 	fn := d.syncRepoFn

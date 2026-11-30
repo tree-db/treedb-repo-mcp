@@ -1,0 +1,532 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TreeDB Multi-Repo MCP — Owner Dashboard</title>
+<style>
+  :root {
+    --bg: #f7f7ea;
+    --surface: #efefdb;
+    --border: #d4d4b0;
+    --ink: #0b0b0b;
+    --muted: #4b4b44;
+    --green: #35b434;
+    --green-bg: #e2f5e2;
+    --blue: #3435b4;
+    --blue-bg: #e6e7f9;
+    --amber: #9a6700;
+    --amber-bg: #fdf0cc;
+    --red: #b42318;
+    --red-bg: #fde8e8;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 24px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
+  .brand .sub { color: var(--muted); font-size: 12px; font-family: var(--mono); }
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  button, input, select {
+    font-family: inherit;
+    font-size: 13px;
+    border: 1px solid var(--border);
+    background: #fff;
+    color: var(--ink);
+    padding: 6px 10px;
+    border-radius: 4px;
+  }
+  button { cursor: pointer; font-weight: 600; }
+  button.primary { background: var(--green); border-color: var(--green); color: #fff; }
+  button.secondary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  button.danger { background: #fff; color: var(--red); border-color: var(--red); }
+  button.sm { padding: 3px 8px; font-size: 12px; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  main { max-width: 1440px; margin: 0 auto; padding: 20px 24px 48px; }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 12px;
+    margin-bottom: 24px;
+  }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 12px 14px;
+  }
+  .kpi .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 700; }
+  .kpi .val { font-size: 24px; font-weight: 700; font-family: var(--mono); margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .kpi .hint { font-size: 11px; color: var(--muted); margin-top: 2px; font-family: var(--mono); }
+  section { margin-bottom: 28px; }
+  .sec-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .sec-head h2 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+  .table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: #fff;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th {
+    background: var(--surface);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  tr:last-child td { border-bottom: none; }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .muted { color: var(--muted); }
+  .badge {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 3px;
+    font-size: 11px;
+    font-weight: 700;
+    font-family: var(--mono);
+    white-space: nowrap;
+  }
+  .b-green { background: var(--green-bg); color: #166516; }
+  .b-blue { background: var(--blue-bg); color: var(--blue); }
+  .b-amber { background: var(--amber-bg); color: var(--amber); }
+  .b-red { background: var(--red-bg); color: var(--red); }
+  .b-gray { background: var(--surface); color: var(--muted); }
+  .prog { width: 96px; height: 7px; background: var(--surface); border: 1px solid var(--border); border-radius: 3px; overflow: hidden; margin-top: 3px; }
+  .prog-fill { height: 100%; background: var(--blue); }
+  .sessions { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+  .session-card {
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+  }
+  .session-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+  .session-summary { font-size: 13px; margin: 4px 0; }
+  .session-meta { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .form-inline { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .msg { font-size: 12px; font-family: var(--mono); padding: 4px 8px; border-radius: 4px; }
+  .msg-ok { background: var(--green-bg); color: #166516; }
+  .msg-err { background: var(--red-bg); color: var(--red); }
+  .actions { display: flex; gap: 4px; flex-wrap: nowrap; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true">
+      <rect x="13" y="21" width="6" height="9" fill="#0b0b0b"/>
+      <ellipse cx="16" cy="21" rx="8" ry="2.5" fill="#35b434" stroke="#0b0b0b" stroke-width="1.5"/>
+      <ellipse cx="16" cy="14" rx="11" ry="3" fill="#35b434" stroke="#0b0b0b" stroke-width="1.5"/>
+      <ellipse cx="16" cy="7" rx="7" ry="2.3" fill="#3435b4" stroke="#0b0b0b" stroke-width="1.5"/>
+    </svg>
+    <div>
+      <h1>TreeDB Multi-Repo MCP — Owner Dashboard</h1>
+      <div class="sub" id="serverMeta">loading…</div>
+    </div>
+  </div>
+  <div class="controls">
+    <span class="sub mono muted" id="lastUpdated"></span>
+    <button id="pauseBtn" onclick="togglePause()">Pause Auto-Refresh</button>
+    <button class="primary" onclick="loadDashboard()">Refresh Now</button>
+  </div>
+</header>
+
+<main>
+  <div class="kpis" id="kpiStrip"></div>
+
+  <section>
+    <div class="sec-head">
+      <h2>Mounted Repositories</h2>
+      <form class="form-inline" id="addRepoForm" onsubmit="return handleAddRepo(event)">
+        <input id="newRepoSlug" type="text" placeholder="owner/repo (e.g. snissn/gomap)" style="width:240px" required />
+        <label style="font-size:12px;display:flex;align-items:center;gap:4px">
+          <input id="newRepoPin" type="checkbox" /> Pin
+        </label>
+        <button type="submit" class="secondary" id="addRepoBtn">+ Add GitHub Repo</button>
+        <span id="repoActionMsg"></span>
+      </form>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Repository</th>
+            <th>Health</th>
+            <th>Embeddings (171 GPU)</th>
+            <th>Commit / Lag</th>
+            <th>Files / Symbols</th>
+            <th>Disk</th>
+            <th>Queries (24h / Total)</th>
+            <th>Retention</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="reposBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <h2>Active Agents &amp; Sessions (Last 24h)</h2>
+    </div>
+    <div class="sessions" id="sessionsGrid"></div>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <h2>Agent Turn Activity Feed</h2>
+      <div class="form-inline">
+        <input id="turnFilterQ" type="text" placeholder="Filter summary / task / agent…" oninput="renderTurns()" style="width:220px" />
+        <select id="turnFilterRepo" onchange="renderTurns()"><option value="">All Repos</option></select>
+        <select id="turnFilterStatus" onchange="renderTurns()">
+          <option value="">All Statuses</option>
+          <option value="working">working</option>
+          <option value="blocked">blocked</option>
+          <option value="done">done</option>
+          <option value="failed">failed</option>
+          <option value="idle">idle</option>
+        </select>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Agent / Host</th>
+            <th>Repo / Task</th>
+            <th>Status</th>
+            <th>Summary &amp; Next Action</th>
+          </tr>
+        </thead>
+        <tbody id="turnsBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <h2>Recent MCP Tool Calls</h2>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Tool</th>
+            <th>Repo</th>
+            <th>Agent</th>
+            <th>Mode</th>
+            <th>Hits</th>
+            <th>Latency</th>
+            <th>Result</th>
+          </tr>
+        </thead>
+        <tbody id="eventsBody"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+let paused = false;
+let state = null;
+
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function relTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  const sec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+  if (sec < 60) return sec + 's ago';
+  if (sec < 3600) return Math.floor(sec / 60) + 'm ago';
+  if (sec < 86400) return Math.floor(sec / 3600) + 'h ago';
+  return Math.floor(sec / 86400) + 'd ago';
+}
+
+function healthBadge(h) {
+  const cls = h === 'green' ? 'b-green' : h === 'syncing' ? 'b-blue' : h === 'stale' ? 'b-amber' : 'b-red';
+  return `<span class="badge ${cls}">${esc(h || 'unknown')}</span>`;
+}
+
+function statusBadge(s) {
+  const cls = s === 'done' ? 'b-green' : s === 'working' ? 'b-blue' : s === 'blocked' ? 'b-amber' : s === 'failed' ? 'b-red' : 'b-gray';
+  return `<span class="badge ${cls}">${esc(s || 'working')}</span>`;
+}
+
+function embedCell(r) {
+  const st = r.embedding_state || 'disabled';
+  if (st === 'ready') return `<span class="badge b-green">ready (hybrid)</span>`;
+  if (st === 'disabled') return `<span class="badge b-gray">lexical-only</span>`;
+  if (st === 'backfilling') {
+    const pct = Number(r.embedding_progress_pct || 0).toFixed(1);
+    return `<span class="badge b-blue">backfilling ${pct}%</span>
+      <div class="prog"><div class="prog-fill" style="width:${Math.min(100, pct)}%"></div></div>`;
+  }
+  if (st === 'pending') return `<span class="badge b-amber">lexical ready · GPU queued</span>`;
+  return `<span class="badge b-red" title="${esc(r.embedding_error)}">error</span>`;
+}
+
+function togglePause() {
+  paused = !paused;
+  document.getElementById('pauseBtn').textContent = paused ? 'Resume Auto-Refresh' : 'Pause Auto-Refresh';
+}
+
+function showRepoMsg(text, ok) {
+  const el = document.getElementById('repoActionMsg');
+  el.className = 'msg ' + (ok ? 'msg-ok' : 'msg-err');
+  el.textContent = text;
+}
+
+async function handleAddRepo(ev) {
+  ev.preventDefault();
+  const slug = document.getElementById('newRepoSlug').value.trim();
+  const pinned = document.getElementById('newRepoPin').checked;
+  if (!slug) return false;
+  const btn = document.getElementById('addRepoBtn');
+  btn.disabled = true;
+  showRepoMsg('Cloning & indexing lexically…', true);
+  try {
+    const resp = await fetch('/api/repos', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({github_repo: slug, pinned, wait_lexical_sec: 15})
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || resp.statusText);
+    document.getElementById('newRepoSlug').value = '';
+    showRepoMsg(data.message || ('Added ' + slug), true);
+    await loadDashboard();
+  } catch (e) {
+    showRepoMsg('Error: ' + e.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+  return false;
+}
+
+async function pinRepo(name, pinned) {
+  try {
+    const resp = await fetch('/api/repos/pin', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({repo: name, pinned})
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || resp.statusText);
+    showRepoMsg((pinned ? 'Pinned ' : 'Unpinned ') + name, true);
+    await loadDashboard();
+  } catch (e) {
+    showRepoMsg('Error: ' + e.message, false);
+  }
+}
+
+async function syncRepo(name) {
+  showRepoMsg('Syncing ' + name + '…', true);
+  try {
+    const resp = await fetch('/api/repos/sync', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({repo: name})
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || resp.statusText);
+    showRepoMsg('Synced ' + name, true);
+    await loadDashboard();
+  } catch (e) {
+    showRepoMsg('Error: ' + e.message, false);
+  }
+}
+
+async function removeRepo(name, pinned) {
+  if (!confirm(`Remove repository "${name}" from this server?`)) return;
+  try {
+    const q = new URLSearchParams({repo: name, force: pinned ? 'true' : 'false', delete_data: 'true'});
+    const resp = await fetch('/api/repos?' + q.toString(), {method: 'DELETE'});
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || resp.statusText);
+    showRepoMsg('Removed ' + name, true);
+    await loadDashboard();
+  } catch (e) {
+    showRepoMsg('Error: ' + e.message, false);
+  }
+}
+
+function renderTurns() {
+  const tbody = document.getElementById('turnsBody');
+  const turns = (state && state.recent_turns) || [];
+  const q = document.getElementById('turnFilterQ').value.trim().toLowerCase();
+  const repo = document.getElementById('turnFilterRepo').value.toLowerCase();
+  const status = document.getElementById('turnFilterStatus').value.toLowerCase();
+
+  const filtered = turns.filter(t => {
+    if (repo && (t.repo || '').toLowerCase() !== repo) return false;
+    if (status && (t.status || '').toLowerCase() !== status) return false;
+    if (q) {
+      const hay = `${t.agent_id} ${t.host} ${t.repo} ${t.task_ref} ${t.summary} ${t.next_action}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (!filtered.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="muted">No turns recorded yet. Agents report turns via the <code>register_turn</code> MCP tool.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = filtered.map(t => `
+    <tr>
+      <td class="mono muted" style="white-space:nowrap" title="${esc(t.created_at_iso)}">${relTime(t.created_at_iso)}</td>
+      <td><strong>${esc(t.agent_id)}</strong><div class="mono muted" style="font-size:11px">${esc(t.host || '—')} · ${esc((t.session_id || '').slice(0, 12))}</div></td>
+      <td class="mono">${esc(t.repo || '—')}${t.task_ref ? `<div class="muted" style="font-size:11px">${esc(t.task_ref)}</div>` : ''}</td>
+      <td>${statusBadge(t.status)}</td>
+      <td>
+        <div>${esc(t.summary)}</div>
+        ${t.next_action ? `<div class="muted" style="font-size:12px;margin-top:2px"><strong>Next:</strong> ${esc(t.next_action)}</div>` : ''}
+        ${(t.files_touched && t.files_touched.length) ? `<div class="mono muted" style="font-size:11px;margin-top:2px">${esc(t.files_touched.slice(0,5).join(', '))}</div>` : ''}
+      </td>
+    </tr>
+  `).join('');
+}
+
+function render(data) {
+  state = data;
+  document.getElementById('lastUpdated').textContent = 'Updated ' + relTime(data.generated_at);
+  const qLen = (data.backfill_queue || []).length;
+  document.getElementById('serverMeta').textContent =
+    `default: ${data.default_repo || 'none'} · idle TTL: ${data.repo_idle_ttl || '14d'} · GPU queue: ${qLen} · health: ${data.overall_health}`;
+
+  const ov = data.overview || {};
+  const diskGiB = (Number(data.total_disk_mib || 0) / 1024).toFixed(2);
+  document.getElementById('kpiStrip').innerHTML = `
+    <div class="kpi"><div class="label">Active Agents</div><div class="val">${ov.active_agents_15m || 0}</div><div class="hint">${ov.active_agents_24h || 0} in last 24h</div></div>
+    <div class="kpi"><div class="label">Agent Turns (24h)</div><div class="val">${ov.turns_24h || 0}</div><div class="hint">${(data.sessions || []).length} active session(s)</div></div>
+    <div class="kpi"><div class="label">MCP Queries (24h)</div><div class="val">${ov.queries_24h || 0}</div><div class="hint">err rate ${(ov.error_rate_pct_24h || 0).toFixed(1)}%</div></div>
+    <div class="kpi"><div class="label">Latency (p50 / p95)</div><div class="val">${ov.p50_latency_ms_24h || 0} / ${ov.p95_latency_ms_24h || 0}ms</div><div class="hint">last 24h tool calls</div></div>
+    <div class="kpi"><div class="label">Mounted Repos</div><div class="val">${data.repo_count || 0}</div><div class="hint">${qLen ? qLen + ' GPU backfilling' : 'all embeddings settled'}</div></div>
+    <div class="kpi"><div class="label">Total Index Disk</div><div class="val">${diskGiB} GiB</div><div class="hint">${Number(data.total_disk_mib || 0).toFixed(0)} MiB across repos</div></div>
+  `;
+
+  // Populate repo filter dropdown
+  const sel = document.getElementById('turnFilterRepo');
+  const prevSel = sel.value;
+  sel.innerHTML = '<option value="">All Repos</option>' + (data.repos || []).map(r => `<option value="${esc(r.name)}">${esc(r.name)}</option>`).join('');
+  sel.value = prevSel;
+
+  const ttlDays = Number(data.repo_idle_days || 14);
+  document.getElementById('reposBody').innerHTML = (data.repos || []).map(r => {
+    const sha = (r.indexed_sha || r.head_sha || '—').slice(0, 10);
+    const lag = r.lag_unknown ? '?' : (r.lag_commits || 0);
+    let ret = r.pinned
+      ? `<span class="badge b-green">pinned</span>`
+      : `<span class="badge b-gray">evicts in ${Math.max(0, ttlDays - Number(r.idle_days || 0)).toFixed(1)}d</span>`;
+    if (r.added_by) ret += `<div class="mono muted" style="font-size:11px">by ${esc(r.added_by)}</div>`;
+    return `
+      <tr>
+        <td><strong>${esc(r.name)}</strong><div class="mono muted" style="font-size:11px">${esc(r.repo_dir)}</div></td>
+        <td>${healthBadge(r.health)}${r.health_reason ? `<div class="muted" style="font-size:11px;max-width:220px">${esc(r.health_reason)}</div>` : ''}</td>
+        <td>${embedCell(r)}</td>
+        <td class="mono">${esc(sha)}<div class="muted" style="font-size:11px">lag: ${lag}</div></td>
+        <td class="mono">${(r.files_indexed || 0).toLocaleString()}<div class="muted" style="font-size:11px">${(r.symbol_count || 0).toLocaleString()} syms</div></td>
+        <td class="mono">${Number(r.disk_mib || 0).toFixed(1)} MiB</td>
+        <td class="mono">${r.queries_24h || 0} / ${r.total_queries || 0}<div class="muted" style="font-size:11px">${relTime(r.last_used_at)}</div></td>
+        <td>${ret}</td>
+        <td>
+          <div class="actions">
+            <button class="sm" onclick="syncRepo('${esc(r.name)}')">Sync</button>
+            <button class="sm" onclick="pinRepo('${esc(r.name)}', ${!r.pinned})">${r.pinned ? 'Unpin' : 'Pin'}</button>
+            ${data.allow_repo_admin ? `<button class="sm danger" onclick="removeRepo('${esc(r.name)}', ${!!r.pinned})">Remove</button>` : ''}
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join('');
+
+  const sessions = data.sessions || [];
+  document.getElementById('sessionsGrid').innerHTML = sessions.length
+    ? sessions.map(s => `
+        <div class="session-card">
+          <div class="session-top">
+            <strong>${esc(s.agent_id)}</strong>
+            ${statusBadge(s.status)}
+          </div>
+          <div class="session-meta">${esc(s.repo || '—')}${s.task_ref ? ' · ' + esc(s.task_ref) : ''} · ${esc(s.host || '—')}</div>
+          <div class="session-summary">${esc(s.summary || '')}</div>
+          <div class="session-meta">${s.turn_count || 0} turns · ${s.mcp_call_count || 0} calls · ${relTime(s.last_seen_iso)}</div>
+        </div>
+      `).join('')
+    : `<div class="muted">No active agent sessions in the last 24h.</div>`;
+
+  renderTurns();
+
+  const evs = data.recent_events || [];
+  document.getElementById('eventsBody').innerHTML = evs.length
+    ? evs.map(e => `
+        <tr>
+          <td class="mono muted" style="white-space:nowrap">${relTime(e.created_at_iso)}</td>
+          <td class="mono"><strong>${esc(e.tool)}</strong></td>
+          <td class="mono">${esc(e.repo || (e.repos && e.repos.join(', ')) || 'all')}</td>
+          <td class="mono muted">${esc(e.agent_id || '—')}</td>
+          <td class="mono muted">${esc(e.mode || '—')}</td>
+          <td class="mono">${e.hits || 0}</td>
+          <td class="mono">${e.latency_ms || 0}ms</td>
+          <td>${e.is_error ? `<span class="badge b-red" title="${esc(e.error_msg)}">error</span>` : `<span class="badge b-green">ok</span>`}</td>
+        </tr>
+      `).join('')
+    : `<tr><td colspan="8" class="muted">No MCP tool calls logged yet.</td></tr>`;
+}
+
+async function loadDashboard() {
+  try {
+    const resp = await fetch('/api/dashboard');
+    if (!resp.ok) throw new Error(resp.statusText);
+    render(await resp.json());
+  } catch (e) {
+    document.getElementById('serverMeta').textContent = 'Dashboard load error: ' + e.message;
+  }
+}
+
+loadDashboard();
+setInterval(() => { if (!paused) loadDashboard(); }, 10000);
+</script>
+</body>
+</html>

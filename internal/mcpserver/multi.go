@@ -14,6 +14,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
 )
 
 // MultiSyncController is implemented by *daemon.MultiDaemon to expose unified
@@ -21,6 +22,18 @@ import (
 type MultiSyncController interface {
 	MultiStatus() daemon.MultiStatusReport
 	TriggerSyncAll(ctx context.Context, doRepo, doGitHub, doMaintain bool) (daemon.MultiSyncResult, error)
+}
+
+// DynamicMultiController extends MultiSyncController with live dynamic repository
+// registration, removal, default_repo resolution, and TreeDB telemetry access.
+type DynamicMultiController interface {
+	MultiSyncController
+	Repos() []*daemon.MountedRepo
+	DefaultRepo() string
+	AllowRepoAdmin() bool
+	RegisterRepo(ctx context.Context, req daemon.RegisterRepoRequest) (daemon.RegisterRepoResult, error)
+	RemoveRepo(ctx context.Context, name string, force, deleteData bool) error
+	ControlStore() *telemetry.ControlStore
 }
 
 // RepoTarget binds a named repository's Store, Search Engine, Memory Service, and optional SyncController.
@@ -68,7 +81,7 @@ func NewMulti(targets []RepoTarget, multiCtrl MultiSyncController) (*Server, err
 			Ctrl:   t.Ctrl,
 		})
 	}
-	return &Server{
+	srv := &Server{
 		store:     norm[0].Store,
 		engine:    norm[0].Engine,
 		mem:       norm[0].Memory,
@@ -77,7 +90,11 @@ func NewMulti(targets []RepoTarget, multiCtrl MultiSyncController) (*Server, err
 		targets:   norm,
 		byLower:   byLower,
 		multiCtrl: multiCtrl,
-	}, nil
+	}
+	if dyn, ok := multiCtrl.(DynamicMultiController); ok {
+		srv.dynCtrl = dyn
+	}
+	return srv, nil
 }
 
 // NewMultiFromDaemon is a convenience constructor wiring a *daemon.MultiDaemon into an MCP Server.
@@ -92,6 +109,7 @@ func NewMultiFromDaemon(md *daemon.MultiDaemon) (*Server, error) {
 			Name:   mr.Name,
 			Store:  mr.Store,
 			Engine: mr.Engine,
+			Memory: mr.Memory,
 			Ctrl:   mr.Daemon,
 		})
 	}
@@ -104,6 +122,24 @@ type repoSelector struct {
 }
 
 func (s *Server) allTargets() []RepoTarget {
+	if s.dynCtrl != nil {
+		mounted := s.dynCtrl.Repos()
+		out := make([]RepoTarget, 0, len(mounted))
+		for _, mr := range mounted {
+			memSvc := mr.Memory
+			if memSvc == nil && mr.Store != nil {
+				memSvc = memory.NewService(mr.Store)
+			}
+			out = append(out, RepoTarget{
+				Name:   mr.Name,
+				Store:  mr.Store,
+				Engine: mr.Engine,
+				Memory: memSvc,
+				Ctrl:   mr.Daemon,
+			})
+		}
+		return out
+	}
 	if len(s.targets) > 0 {
 		return s.targets
 	}
@@ -150,10 +186,17 @@ func (s *Server) resolveOneTarget(requested string) (RepoTarget, error) {
 		if len(targets) == 1 {
 			return targets[0], nil
 		}
-		return RepoTarget{}, fmt.Errorf("repo is required in multi-repo mode; available repos: %s", strings.Join(s.availableRepoNames(), ", "))
+		if s.dynCtrl != nil {
+			if def := strings.TrimSpace(s.dynCtrl.DefaultRepo()); def != "" {
+				req = def
+			}
+		}
+		if req == "" {
+			return RepoTarget{}, fmt.Errorf("repo is required in multi-repo mode; available repos: %s", strings.Join(s.availableRepoNames(), ", "))
+		}
 	}
 	lower := strings.ToLower(req)
-	if s.byLower != nil {
+	if s.dynCtrl == nil && s.byLower != nil {
 		if idx, ok := s.byLower[lower]; ok {
 			return s.targets[idx], nil
 		}
