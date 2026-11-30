@@ -318,6 +318,11 @@ func ResolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry) (NamedRepoConfi
 	if err := cfg.ValidateGitPoll(); err != nil {
 		return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
 	}
+	if strings.TrimSpace(cfg.Embedding.Preset) != "" {
+		if err := ApplyEmbedPreset(&cfg.Embedding, cfg.Embedding.Preset); err != nil {
+			return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
+		}
+	}
 	if err := cfg.Embedding.Validate(); err != nil {
 		return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
 	}
@@ -915,6 +920,12 @@ func setSettingsTOMLKey(s *RepoSettings, key, valRaw string) error {
 
 func setEmbeddingTOMLKey(e *EmbeddingConfig, key, valRaw string) error {
 	switch key {
+	case "preset":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("preset: %w", err)
+		}
+		e.Preset = v
 	case "provider":
 		v, err := parseTOMLString(valRaw)
 		if err != nil {
@@ -1286,6 +1297,9 @@ func writeSettingsTOML(b *strings.Builder, s RepoSettings) {
 }
 
 func writeEmbeddingTOML(b *strings.Builder, e EmbeddingConfig) {
+	if strings.TrimSpace(e.Preset) != "" {
+		fmt.Fprintf(b, "preset = %s\n", strconv.Quote(strings.TrimSpace(e.Preset)))
+	}
 	fmt.Fprintf(b, "provider = %s\n", strconv.Quote(strings.TrimSpace(e.Provider)))
 	if e.Dimensions > 0 {
 		fmt.Fprintf(b, "dimensions = %d\n", e.Dimensions)

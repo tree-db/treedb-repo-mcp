@@ -35,6 +35,7 @@ const (
 // When Provider is empty, treedb-repo-mcp runs full-text BM25F + phrase/proximity
 // search with zero external model dependencies.
 type EmbeddingConfig struct {
+	Preset           string            `json:"preset,omitempty"`
 	Provider         string            `json:"provider,omitempty"`
 	Dimensions       int               `json:"dimensions,omitempty"`
 	BaseURL          string            `json:"base_url,omitempty"`

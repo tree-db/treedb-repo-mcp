@@ -1,0 +1,175 @@
+name: "TreeDB Incremental Index Engine"
+description: "Incrementally index a GitHub repository into a portable, SHA-256-verified TreeDB snapshot using fast CPU code embeddings (EmbeddingGemma 2, Jina Code V2, Qwen3-Embedding-0.6B, or lexical)."
+
+inputs:
+  embed-preset:
+    description: "Embedding preset: embeddinggemma-2 (default), embeddinggemma-2-q8, embeddinggemma-2-256, jina-code-v2, jina-code-v2-onnx, qwen3-embedding-0.6b, qwen3-embedding-0.6b-512, or lexical"
+    required: false
+    default: "embeddinggemma-2"
+  embed-dims:
+    description: "Optional Matryoshka dimension override (e.g. 256 for embeddinggemma-2, 512 for qwen3-embedding-0.6b)"
+    required: false
+    default: ""
+  embed-url:
+    description: "Optional external OpenAI-compatible embedding base URL (skips local CPU embedder startup)"
+    required: false
+    default: ""
+  embed-api-key-env:
+    description: "Optional env var name holding API key for external embed-url"
+    required: false
+    default: ""
+  release-tag:
+    description: "Rolling GitHub Release tag to publish treedb-index.tar.gz + treedb-snapshot-manifest.json"
+    required: false
+    default: "treedb-index-latest"
+  include-github:
+    description: "Also index GitHub issues, PRs, and review comments into the snapshot"
+    required: false
+    default: "false"
+  publish-release:
+    description: "Upload snapshot archive and manifest to GitHub Release (set false on PRs)"
+    required: false
+    default: "true"
+  treedb-bin:
+    description: "Optional path to prebuilt treedb-repo-mcp binary (if empty, installs latest release or builds from source)"
+    required: false
+    default: ""
+  github-token:
+    description: "GitHub token for release upload and optional GitHub issue/PR indexing"
+    required: false
+    default: "${{ github.token }}"
+
+outputs:
+  manifest-path:
+    description: "Path to treedb-snapshot-manifest.json"
+    value: "${{ steps.snapshot.outputs.manifest_path }}"
+  archive-path:
+    description: "Path to treedb-index.tar.gz"
+    value: "${{ steps.snapshot.outputs.archive_path }}"
+  indexed-sha:
+    description: "Git commit SHA indexed in the snapshot"
+    value: "${{ steps.snapshot.outputs.indexed_sha }}"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Cache TreeDB index state (incremental diff)
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/treedb-ci-data
+        key: treedb-index-${{ inputs.embed-preset }}-${{ inputs.embed-dims }}-${{ github.sha }}
+        restore-keys: |
+          treedb-index-${{ inputs.embed-preset }}-${{ inputs.embed-dims }}-
+
+    - name: Cache CPU embedding model weights
+      if: inputs.embed-preset != 'lexical' && inputs.embed-url == ''
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/treedb-embed-models
+        key: treedb-embed-model-${{ runner.os }}-${{ inputs.embed-preset }}
+
+    - name: Resolve treedb-repo-mcp binary
+      id: resolve-bin
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -n "${{ inputs.treedb-bin }}" ] && [ -x "${{ inputs.treedb-bin }}" ]; then
+          echo "bin=${{ inputs.treedb-bin }}" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        BIN="${RUNNER_TEMP}/treedb-repo-mcp"
+        if [ -f "${{ github.action_path }}/cmd/treedb-repo-mcp/main.go" ] && command -v go >/dev/null 2>&1; then
+          (cd "${{ github.action_path }}" && CGO_ENABLED=0 go build -trimpath -o "$BIN" ./cmd/treedb-repo-mcp)
+        else
+          curl -fsSL "https://raw.githubusercontent.com/snissn/treedb-repo-mcp/main/scripts/install.sh" | sh -s -- --dir "${RUNNER_TEMP}"
+        fi
+        chmod +x "$BIN"
+        echo "bin=$BIN" >> "$GITHUB_OUTPUT"
+
+    - name: Start CPU embedding server (when needed)
+      if: inputs.embed-preset != 'lexical' && inputs.embed-url == ''
+      shell: bash
+      env:
+        EMBED_THREADS: "4"
+        EMBED_PORT: "8089"
+      run: |
+        set -euo pipefail
+        PRESET="${{ inputs.embed-preset }}"
+        if [ "$PRESET" = "jina-code-v2-onnx" ]; then
+          python3 -m venv "${RUNNER_TEMP}/onnx-venv"
+          "${RUNNER_TEMP}/onnx-venv/bin/pip" install --quiet onnxruntime tokenizers numpy huggingface_hub
+          "${RUNNER_TEMP}/onnx-venv/bin/python3" "${{ github.action_path }}/scripts/ci_embed_onnx.py" \
+            --port 8089 --threads "$(nproc)" >/tmp/treedb-ci-embed.log 2>&1 &
+          echo $! > /tmp/treedb-ci-embed.pid
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8089/health >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+        else
+          bash "${{ github.action_path }}/scripts/ci_embed_llama.sh" "$PRESET"
+        fi
+
+    - name: Run incremental TreeDB snapshot
+      id: snapshot
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        DATA_DIR="${RUNNER_TEMP}/treedb-ci-data"
+        OUT_DIR="${RUNNER_TEMP}/treedb-ci-out"
+        mkdir -p "$DATA_DIR" "$OUT_DIR"
+
+        ARGS=(
+          snapshot
+          --repo "${GITHUB_WORKSPACE}"
+          --github-repo "${GITHUB_REPOSITORY}"
+          --data-dir "$DATA_DIR"
+          --out "$OUT_DIR"
+          --base-branch "${GITHUB_REF_NAME}"
+          --embed-preset "${{ inputs.embed-preset }}"
+        )
+        if [ -n "${{ inputs.embed-dims }}" ]; then
+          ARGS+=(--embed-dims "${{ inputs.embed-dims }}")
+        fi
+        if [ -n "${{ inputs.embed-url }}" ]; then
+          ARGS+=(--embed-url "${{ inputs.embed-url }}")
+        elif [ "${{ inputs.embed-preset }}" != "lexical" ]; then
+          ARGS+=(--embed-url "http://127.0.0.1:8089/v1")
+        fi
+        if [ -n "${{ inputs.embed-api-key-env }}" ]; then
+          ARGS+=(--embed-api-key-env "${{ inputs.embed-api-key-env }}")
+        fi
+        if [ "${{ inputs.include-github }}" = "true" ]; then
+          ARGS+=(--include-github=true)
+        fi
+
+        "${{ steps.resolve-bin.outputs.bin }}" "${ARGS[@]}" | tee "$OUT_DIR/snapshot-stdout.json"
+        echo "manifest_path=$OUT_DIR/treedb-snapshot-manifest.json" >> "$GITHUB_OUTPUT"
+        echo "archive_path=$OUT_DIR/treedb-index.tar.gz" >> "$GITHUB_OUTPUT"
+        SHA=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("indexed_sha",""))' "$OUT_DIR/treedb-snapshot-manifest.json")
+        echo "indexed_sha=$SHA" >> "$GITHUB_OUTPUT"
+
+    - name: Stop CPU embedding server
+      if: always() && inputs.embed-preset != 'lexical' && inputs.embed-url == ''
+      shell: bash
+      run: |
+        if [ -f /tmp/treedb-ci-embed.pid ]; then
+          kill "$(cat /tmp/treedb-ci-embed.pid)" 2>/dev/null || true
+          rm -f /tmp/treedb-ci-embed.pid
+        fi
+
+    - name: Publish snapshot to GitHub Release
+      if: inputs.publish-release == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        TAG="${{ inputs.release-tag }}"
+        MANIFEST="${{ steps.snapshot.outputs.manifest_path }}"
+        ARCHIVE="${{ steps.snapshot.outputs.archive_path }}"
+        if ! gh release view "$TAG" >/dev/null 2>&1; then
+          gh release create "$TAG" --title "TreeDB Index Snapshot (${TAG})" --notes "Automated incremental TreeDB code index snapshot (preset: ${{ inputs.embed-preset }})."
+        fi
+        gh release upload "$TAG" "$ARCHIVE" "$MANIFEST" --clobber

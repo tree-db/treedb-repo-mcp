@@ -1,0 +1,285 @@
+{
+  "corpus_chunks": 200,
+  "queries": 25,
+  "threads": 4,
+  "bm25_baseline": {
+    "mrr_at_10": 0.72,
+    "recall_at_1": 0.56,
+    "recall_at_5": 0.96,
+    "recall_at_10": 0.96,
+    "ndcg_at_10": 0.7659
+  },
+  "results": [
+    {
+      "name": "embeddinggemma-2-q8",
+      "dims": 768,
+      "runtime": "llama.cpp (-t 4)",
+      "hf_repo": "unsloth/embeddinggemma-2-GGUF",
+      "artifact": "embeddinggemma-2-Q8_0.gguf",
+      "artifact_mb": 295.5,
+      "cold_start_sec": 1.0,
+      "peak_rss_mb": 667.1,
+      "index_sec": 188.75,
+      "chunks_per_sec": 1.06,
+      "proj_1k_chunks_sec": 943.7,
+      "proj_20_chunk_pr_sec": 18.87,
+      "query_p50_ms": 34.4,
+      "query_p95_ms": 45.3,
+      "vector": {
+        "mrr_at_10": 0.7294,
+        "recall_at_1": 0.6,
+        "recall_at_5": 0.92,
+        "recall_at_10": 1.0,
+        "ndcg_at_10": 0.7704
+      },
+      "hybrid": {
+        "mrr_at_10": 0.8,
+        "recall_at_1": 0.68,
+        "recall_at_5": 0.96,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.796
+      }
+    },
+    {
+      "name": "embeddinggemma-2-q8-mrl256",
+      "dims": 256,
+      "runtime": "llama.cpp (-t 4)",
+      "hf_repo": "unsloth/embeddinggemma-2-GGUF",
+      "artifact": "embeddinggemma-2-Q8_0.gguf",
+      "artifact_mb": 295.5,
+      "cold_start_sec": 1.0,
+      "peak_rss_mb": 667.1,
+      "index_sec": 188.75,
+      "chunks_per_sec": 1.06,
+      "proj_1k_chunks_sec": 943.7,
+      "proj_20_chunk_pr_sec": 18.87,
+      "query_p50_ms": 34.4,
+      "query_p95_ms": 45.3,
+      "vector": {
+        "mrr_at_10": 0.7627,
+        "recall_at_1": 0.64,
+        "recall_at_5": 0.96,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.7722
+      },
+      "hybrid": {
+        "mrr_at_10": 0.77,
+        "recall_at_1": 0.64,
+        "recall_at_5": 0.96,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.7941
+      }
+    },
+    {
+      "name": "embeddinggemma-2-q4",
+      "dims": 768,
+      "runtime": "llama.cpp (-t 4)",
+      "hf_repo": "unsloth/embeddinggemma-2-GGUF",
+      "artifact": "embeddinggemma-2-UD-Q4_K_XL.gguf",
+      "artifact_mb": 167.5,
+      "cold_start_sec": 1.0,
+      "peak_rss_mb": 602.6,
+      "index_sec": 143.53,
+      "chunks_per_sec": 1.39,
+      "proj_1k_chunks_sec": 717.6,
+      "proj_20_chunk_pr_sec": 14.35,
+      "query_p50_ms": 22.1,
+      "query_p95_ms": 29.1,
+      "vector": {
+        "mrr_at_10": 0.7613,
+        "recall_at_1": 0.64,
+        "recall_at_5": 0.92,
+        "recall_at_10": 1.0,
+        "ndcg_at_10": 0.7871
+      },
+      "hybrid": {
+        "mrr_at_10": 0.7967,
+        "recall_at_1": 0.68,
+        "recall_at_5": 0.96,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.7943
+      }
+    },
+    {
+      "name": "embeddinggemma-2-q4-mrl256",
+      "dims": 256,
+      "runtime": "llama.cpp (-t 4)",
+      "hf_repo": "unsloth/embeddinggemma-2-GGUF",
+      "artifact": "embeddinggemma-2-UD-Q4_K_XL.gguf",
+      "artifact_mb": 167.5,
+      "cold_start_sec": 1.0,
+      "peak_rss_mb": 602.6,
+      "index_sec": 143.53,
+      "chunks_per_sec": 1.39,
+      "proj_1k_chunks_sec": 717.6,
+      "proj_20_chunk_pr_sec": 14.35,
+      "query_p50_ms": 22.1,
+      "query_p95_ms": 29.1,
+      "vector": {
+        "mrr_at_10": 0.7604,
+        "recall_at_1": 0.64,
+        "recall_at_5": 0.92,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.7699
+      },
+      "hybrid": {
+        "mrr_at_10": 0.78,
+        "recall_at_1": 0.64,
+        "recall_at_5": 0.96,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.7913
+      }
+    },
+    {
+      "name": "jina-code-v2-gguf-q4",
+      "dims": 768,
+      "runtime": "llama.cpp (-t 4)",
+      "hf_repo": "gaianet/jina-embeddings-v2-base-code-GGUF",
+      "artifact": "jina-embeddings-v2-base-code-Q4_K_M.gguf",
+      "artifact_mb": 104.4,
+      "cold_start_sec": 0.25,
+      "peak_rss_mb": 322.5,
+      "index_sec": 93.62,
+      "chunks_per_sec": 2.14,
+      "proj_1k_chunks_sec": 468.1,
+      "proj_20_chunk_pr_sec": 9.36,
+      "query_p50_ms": 14.1,
+      "query_p95_ms": 17.4,
+      "vector": {
+        "mrr_at_10": 0.6913,
+        "recall_at_1": 0.56,
+        "recall_at_5": 0.88,
+        "recall_at_10": 0.92,
+        "ndcg_at_10": 0.6961
+      },
+      "hybrid": {
+        "mrr_at_10": 0.7305,
+        "recall_at_1": 0.6,
+        "recall_at_5": 0.88,
+        "recall_at_10": 1.0,
+        "ndcg_at_10": 0.7688
+      }
+    },
+    {
+      "name": "qwen3-embedding-0.6b-q8",
+      "dims": 1024,
+      "runtime": "llama.cpp (-t 4)",
+      "hf_repo": "Qwen/Qwen3-Embedding-0.6B-GGUF",
+      "artifact": "Qwen3-Embedding-0.6B-Q8_0.gguf",
+      "artifact_mb": 609.5,
+      "cold_start_sec": 0.76,
+      "peak_rss_mb": 1255.4,
+      "index_sec": 389.76,
+      "chunks_per_sec": 0.51,
+      "proj_1k_chunks_sec": 1948.8,
+      "proj_20_chunk_pr_sec": 38.98,
+      "query_p50_ms": 88.8,
+      "query_p95_ms": 98.8,
+      "vector": {
+        "mrr_at_10": 0.6694,
+        "recall_at_1": 0.48,
+        "recall_at_5": 0.88,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.7197
+      },
+      "hybrid": {
+        "mrr_at_10": 0.7303,
+        "recall_at_1": 0.6,
+        "recall_at_5": 0.92,
+        "recall_at_10": 1.0,
+        "ndcg_at_10": 0.7726
+      }
+    },
+    {
+      "name": "qwen3-embedding-0.6b-q8-mrl512",
+      "dims": 512,
+      "runtime": "llama.cpp (-t 4)",
+      "hf_repo": "Qwen/Qwen3-Embedding-0.6B-GGUF",
+      "artifact": "Qwen3-Embedding-0.6B-Q8_0.gguf",
+      "artifact_mb": 609.5,
+      "cold_start_sec": 0.76,
+      "peak_rss_mb": 1255.4,
+      "index_sec": 389.76,
+      "chunks_per_sec": 0.51,
+      "proj_1k_chunks_sec": 1948.8,
+      "proj_20_chunk_pr_sec": 38.98,
+      "query_p50_ms": 88.8,
+      "query_p95_ms": 98.8,
+      "vector": {
+        "mrr_at_10": 0.6864,
+        "recall_at_1": 0.52,
+        "recall_at_5": 0.88,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.7239
+      },
+      "hybrid": {
+        "mrr_at_10": 0.7082,
+        "recall_at_1": 0.56,
+        "recall_at_5": 0.92,
+        "recall_at_10": 1.0,
+        "ndcg_at_10": 0.761
+      }
+    },
+    {
+      "name": "jina-code-v2-onnx-int8",
+      "dims": 768,
+      "runtime": "onnxruntime CPU (4t)",
+      "hf_repo": "jinaai/jina-embeddings-v2-base-code",
+      "artifact": "onnx/model_quantized.onnx",
+      "artifact_mb": 154.4,
+      "cold_start_sec": 0.3,
+      "peak_rss_mb": 1821.5,
+      "index_sec": 107.82,
+      "chunks_per_sec": 1.85,
+      "proj_1k_chunks_sec": 539.1,
+      "proj_20_chunk_pr_sec": 10.78,
+      "query_p50_ms": 7.2,
+      "query_p95_ms": 8.2,
+      "vector": {
+        "mrr_at_10": 0.6981,
+        "recall_at_1": 0.56,
+        "recall_at_5": 0.84,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.7233
+      },
+      "hybrid": {
+        "mrr_at_10": 0.739,
+        "recall_at_1": 0.6,
+        "recall_at_5": 0.92,
+        "recall_at_10": 1.0,
+        "ndcg_at_10": 0.7755
+      }
+    },
+    {
+      "name": "bge-m3-gpu-ref",
+      "dims": 1024,
+      "runtime": "GPU ref (RTX 5060 Ti)",
+      "hf_repo": "BAAI/bge-m3",
+      "artifact": "fp16-cuda",
+      "artifact_mb": 2270.0,
+      "cold_start_sec": 0.0,
+      "peak_rss_mb": 0.0,
+      "index_sec": 14.81,
+      "chunks_per_sec": 13.5,
+      "proj_1k_chunks_sec": 74.0,
+      "proj_20_chunk_pr_sec": 1.48,
+      "query_p50_ms": 1451.4,
+      "query_p95_ms": 2676.8,
+      "vector": {
+        "mrr_at_10": 0.6961,
+        "recall_at_1": 0.56,
+        "recall_at_5": 0.88,
+        "recall_at_10": 0.96,
+        "ndcg_at_10": 0.725
+      },
+      "hybrid": {
+        "mrr_at_10": 0.743,
+        "recall_at_1": 0.6,
+        "recall_at_5": 0.92,
+        "recall_at_10": 1.0,
+        "ndcg_at_10": 0.7646
+      }
+    }
+  ],
+  "errors": []
+}

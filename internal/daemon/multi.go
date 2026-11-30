@@ -21,6 +21,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
+	"github.com/snissn/treedb-repo-mcp/internal/snapshot"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
 )
@@ -80,27 +81,29 @@ type MultiSyncResult struct {
 
 // RegisterRepoRequest specifies parameters for dynamically mounting a repository.
 type RegisterRepoRequest struct {
-	GitHubRepo     string `json:"github_repo,omitempty"`
-	Path           string `json:"path,omitempty"`
-	Name           string `json:"name,omitempty"`
-	Pinned         bool   `json:"pinned,omitempty"`
-	DisableGitHub  *bool  `json:"disable_github,omitempty"`
-	AddedBy        string `json:"added_by,omitempty"`
-	WaitLexicalSec int    `json:"wait_lexical_sec,omitempty"`
+	GitHubRepo       string `json:"github_repo,omitempty"`
+	Path             string `json:"path,omitempty"`
+	Name             string `json:"name,omitempty"`
+	Pinned           bool   `json:"pinned,omitempty"`
+	DisableGitHub    *bool  `json:"disable_github,omitempty"`
+	AddedBy          string `json:"added_by,omitempty"`
+	WaitLexicalSec   int    `json:"wait_lexical_sec,omitempty"`
+	SkipSnapshotPull bool   `json:"skip_snapshot_pull,omitempty"`
 }
 
 // RegisterRepoResult reports the outcome of a dynamic RegisterRepo call.
 type RegisterRepoResult struct {
-	Name            string `json:"name"`
-	GitHubRepo      string `json:"github_repo,omitempty"`
-	RepoDir         string `json:"repo_dir"`
-	DataDir         string `json:"data_dir"`
-	Pinned          bool   `json:"pinned"`
-	AutoManaged     bool   `json:"auto_managed"`
-	AlreadyMounted  bool   `json:"already_mounted,omitempty"`
-	LexicalReady    bool   `json:"lexical_ready"`
-	EmbeddingState  string `json:"embedding_state"`
-	Message         string `json:"message"`
+	Name                 string `json:"name"`
+	GitHubRepo           string `json:"github_repo,omitempty"`
+	RepoDir              string `json:"repo_dir"`
+	DataDir              string `json:"data_dir"`
+	Pinned               bool   `json:"pinned"`
+	AutoManaged          bool   `json:"auto_managed"`
+	AlreadyMounted       bool   `json:"already_mounted,omitempty"`
+	HydratedFromSnapshot bool   `json:"hydrated_from_snapshot,omitempty"`
+	LexicalReady         bool   `json:"lexical_ready"`
+	EmbeddingState       string `json:"embedding_state"`
+	Message              string `json:"message"`
 }
 
 // BackfillStatus tracks live two-stage backfill state for one MountedRepo.
@@ -854,6 +857,28 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	if err != nil {
 		return RegisterRepoResult{}, fmt.Errorf("resolve repo config: %w", err)
 	}
+
+	hydratedFromSnapshot := false
+	if ghSlug != "" && !req.SkipSnapshotPull {
+		if _, statErr := os.Stat(resolved.Config.DBDir()); os.IsNotExist(statErr) {
+			pullCtx, pullCancel := context.WithTimeout(ctx, 20*time.Second)
+			pullRes, pullErr := snapshot.PullFromGitHubRelease(pullCtx, snapshot.PullOptions{
+				GitHubRepo:               ghSlug,
+				DestDataDir:              resolved.Config.DataDir,
+				StoreConfig:              resolved.Config,
+				ExpectedEmbedFingerprint: resolved.Config.Embedding.Fingerprint(),
+				APIBaseURL:               os.Getenv("TREEDB_MCP_SNAPSHOT_API_BASE"),
+			})
+			pullCancel()
+			if pullErr == nil {
+				hydratedFromSnapshot = true
+				m.logf("[%s] hydrated portable TreeDB snapshot from release (sha=%s, %d bytes)", name, pullRes.Manifest.IndexedSHA, pullRes.ArchiveBytes)
+			} else if !errors.Is(pullErr, snapshot.ErrSnapshotNotFound) {
+				m.logf("[%s] snapshot auto-hydration skipped: %v", name, pullErr)
+			}
+		}
+	}
+
 	mr, err := m.openMountedRepo(resolved)
 	if err != nil {
 		return RegisterRepoResult{}, err
@@ -902,7 +927,12 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	lexicalFirst := regSnap.EffectiveLexicalFirstBackfill()
 	go func() {
 		var syncErr error
-		if lexicalFirst && mr.Store.HasEmbedder() {
+		if hydratedFromSnapshot && mr.Store.HasEmbedder() && !mr.Store.NeedsEmbeddingBackfill() {
+			_, syncErr = mr.Daemon.TriggerSync(repoCtx, true, !mr.Store.Config().DisableGitHub, false)
+			if syncErr == nil {
+				mr.EmbedStatus.SetState("ready", "")
+			}
+		} else if lexicalFirst && mr.Store.HasEmbedder() {
 			mr.EmbedStatus.SetState("pending", "")
 			syncErr = mr.Daemon.RunLexicalFirstSync(repoCtx)
 			m.enqueueBackfill(mr.Name)
@@ -936,15 +966,16 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		msg += " (GPU embedding backfill queued)"
 	}
 	return RegisterRepoResult{
-		Name:           mr.Name,
-		GitHubRepo:     mr.Store.Config().GitHubRepo,
-		RepoDir:        mr.Store.Config().RepoDir,
-		DataDir:        mr.Store.Config().DataDir,
-		Pinned:         mr.Pinned,
-		AutoManaged:    mr.AutoManaged,
-		LexicalReady:   lexicalReady,
-		EmbeddingState: embState,
-		Message:        msg,
+		Name:                 mr.Name,
+		GitHubRepo:           mr.Store.Config().GitHubRepo,
+		RepoDir:              mr.Store.Config().RepoDir,
+		DataDir:              mr.Store.Config().DataDir,
+		Pinned:               mr.Pinned,
+		AutoManaged:          mr.AutoManaged,
+		HydratedFromSnapshot: hydratedFromSnapshot,
+		LexicalReady:         lexicalReady,
+		EmbeddingState:       embState,
+		Message:              msg,
 	}, nil
 }
 

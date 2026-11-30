@@ -1,0 +1,127 @@
+[
+  {
+    "id": "q01",
+    "query": "how does TreeDB column asset garbage collection retry on stale recoverable roots",
+    "expected_paths": ["internal/store/store.go"]
+  },
+  {
+    "id": "q02",
+    "query": "prevent prompt injection directives and detect leaked API keys or secrets in agent memory",
+    "expected_paths": ["internal/memory/secrets.go", "internal/memory/memory.go"]
+  },
+  {
+    "id": "q03",
+    "query": "bi-temporal as_of point in time validity filtering and soft verification ranking for memory recall",
+    "expected_paths": ["internal/memory/memory.go"]
+  },
+  {
+    "id": "q04",
+    "query": "how does dynamic repo registration serialize background GPU embedding backfill",
+    "expected_paths": ["internal/daemon/multi.go"]
+  },
+  {
+    "id": "q05",
+    "query": "automatic idle eviction of unpinned auto-managed repositories after TTL expires",
+    "expected_paths": ["internal/daemon/multi.go", "internal/config/registry.go"]
+  },
+  {
+    "id": "q06",
+    "query": "weighted reciprocal rank fusion combining BM25F text search with quantized vector reranking",
+    "expected_paths": ["internal/search/search.go"]
+  },
+  {
+    "id": "q07",
+    "query": "commit-exact git ref overlay search that fails closed when a commit SHA is invalid",
+    "expected_paths": ["internal/search/search.go", "internal/search/ref_overlay.go"]
+  },
+  {
+    "id": "q08",
+    "query": "route memory_retain and memory_recall to cross-repo global memory store",
+    "expected_paths": ["internal/mcpserver/multi.go", "internal/mcpserver/server.go", "internal/daemon/multi.go"]
+  },
+  {
+    "id": "q09",
+    "query": "TreeDB control database schema for recording agent turns and MCP query telemetry",
+    "expected_paths": ["internal/telemetry/control_store.go"]
+  },
+  {
+    "id": "q10",
+    "query": "embedded owner activity dashboard HTTP API endpoints for fleet status and turn feed",
+    "expected_paths": ["internal/dashboard/dashboard.go"]
+  },
+  {
+    "id": "q11",
+    "query": "extract AST function struct method and class symbol definitions across Go Python Rust and TypeScript",
+    "expected_paths": ["internal/ingest/symbols/extract.go", "internal/ingest/repo.go"]
+  },
+  {
+    "id": "q12",
+    "query": "placeholder unit vector synthesis when inserting lexical-first documents into a ColumnStore",
+    "expected_paths": ["internal/store/store.go"]
+  },
+  {
+    "id": "q13",
+    "query": "compute deterministic embedding config fingerprint to detect model or dimension mismatches",
+    "expected_paths": ["internal/config/config.go"]
+  },
+  {
+    "id": "q14",
+    "query": "parse and validate multi-repo repos.toml registry configuration and GitHub owner/repo slugs",
+    "expected_paths": ["internal/config/registry.go"]
+  },
+  {
+    "id": "q15",
+    "query": "retry truncated GitHub GraphQL responses and sync issues pull requests and review comments incrementally",
+    "expected_paths": ["internal/ingest/github.go"]
+  },
+  {
+    "id": "q16",
+    "query": "detect code drift on linked_paths using git diff between linked_commit_sha and HEAD",
+    "expected_paths": ["internal/memory/memory.go"]
+  },
+  {
+    "id": "q17",
+    "query": "write-time near-duplicate memory detection with warn and auto_supersede modes",
+    "expected_paths": ["internal/memory/memory.go"]
+  },
+  {
+    "id": "q18",
+    "query": "Streamable HTTP MCP JSON-RPC transport handler with X-Agent-Id and X-Session-Id headers",
+    "expected_paths": ["internal/mcpserver/server.go"]
+  },
+  {
+    "id": "q19",
+    "query": "filesystem fsnotify watcher with debounce and periodic remote git fast-forward polling",
+    "expected_paths": ["internal/daemon/daemon.go"]
+  },
+  {
+    "id": "q20",
+    "query": "lexical-first indexing followed by asynchronous background embedding backfill",
+    "expected_paths": ["internal/daemon/daemon.go", "internal/daemon/multi.go", "internal/ingest/repo.go"]
+  },
+  {
+    "id": "q21",
+    "query": "line-snapped focused passage extraction mode for reducing LLM context tokens",
+    "expected_paths": ["internal/search/search.go", "internal/search/passage.go"]
+  },
+  {
+    "id": "q22",
+    "query": "exact phrase and proximity slop search over positional postings with bot exclusion",
+    "expected_paths": ["internal/search/search.go"]
+  },
+  {
+    "id": "q23",
+    "query": "stdio proxy forwarding MCP JSON-RPC requests over a Unix domain socket to a daemon",
+    "expected_paths": ["internal/mcpserver/server.go"]
+  },
+  {
+    "id": "q24",
+    "query": "reconstruct chronological GitHub issue or PR thread with reviews and pagination",
+    "expected_paths": ["internal/search/search.go", "internal/mcpserver/server.go"]
+  },
+  {
+    "id": "q25",
+    "query": "CLI subcommands for daemon sync search and multi-repo config startup flags",
+    "expected_paths": ["cmd/treedb-repo-mcp/main.go"]
+  }
+]
