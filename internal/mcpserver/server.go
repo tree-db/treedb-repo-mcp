@@ -576,15 +576,18 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err := json.Unmarshal(args, &input); err != nil {
 			return errToolResult("invalid arguments for memory_retain: " + err.Error())
 		}
-		target, err := s.resolveOneTarget(sel.Repo)
+		target, err := s.resolveMemoryTarget(sel.Repo, input.Namespace)
 		if err != nil {
 			return errToolResult(err.Error())
+		}
+		if target.Name == "global" && strings.TrimSpace(input.Namespace) == "" {
+			input.Namespace = "global"
 		}
 		mv, err := target.Memory.Retain(ctx, input)
 		if err != nil {
 			return errToolResult(err.Error())
 		}
-		if s.multiMode {
+		if s.multiMode || target.Name == "global" {
 			mv.Repo = target.Name
 		}
 		return jsonToolResult(mv)
@@ -598,7 +601,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err := json.Unmarshal(args, &opts); err != nil {
 			return errToolResult("invalid arguments for memory_recall: " + err.Error())
 		}
-		targets, err := s.resolveSearchTargets(sel)
+		targets, err := s.resolveMemorySearchTargets(sel, opts.Namespace)
 		if err != nil {
 			return errToolResult(err.Error())
 		}
@@ -619,7 +622,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err := json.Unmarshal(args, &input); err != nil {
 			return errToolResult("invalid arguments for memory_invalidate: " + err.Error())
 		}
-		target, err := s.resolveOneTarget(sel.Repo)
+		target, err := s.resolveMemoryTarget(sel.Repo, "")
 		if err != nil {
 			return errToolResult(err.Error())
 		}
@@ -627,7 +630,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err != nil {
 			return errToolResult(err.Error())
 		}
-		if s.multiMode {
+		if s.multiMode || target.Name == "global" {
 			mv.Repo = target.Name
 		}
 		return jsonToolResult(mv)
@@ -1154,52 +1157,66 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 		},
 		{
 			Name:        "memory_retain",
-			Description: "Persist a durable code-linked agent memory (fact, decision, gotcha, preference, or procedure) inside TreeDB's agent_memories collection with built-in secret scanning and immutable versioning via supersedes_id.",
+			Description: "Persist a durable bi-temporal agent memory (fact, decision, gotcha, preference, or procedure) inside TreeDB's agent_memories collection with optional hybrid vector indexing, built-in secret scanning, prompt-injection detection, near-duplicate protection, and immutable versioning via supersedes_id. Use repo=\"global\" (or namespace=\"global\") for cross-repo/user memories.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":              map[string]any{"type": "string", "description": "Repository name (required when multiple repos are mounted)."},
-					"namespace":         map[string]any{"type": "string", "description": "Memory namespace (default: repo:<name>; e.g. \"global\", \"repo:snissn/gomap\", \"branch:feat\")."},
-					"kind":              map[string]any{"type": "string", "enum": []string{"fact", "decision", "gotcha", "preference", "procedure"}, "description": "Memory category (default: fact)."},
-					"title":             map[string]any{"type": "string", "description": "Short summary title."},
-					"body":              map[string]any{"type": "string", "description": "Memory content (max 64 KiB; secrets/tokens are automatically rejected)."},
-					"tags":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional tags for filtering and ranking."},
-					"linked_paths":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Repository-relative file paths this memory refers to (enables automatic code-drift warnings)."},
-					"linked_symbols":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "AST symbol names this memory refers to."},
-					"linked_commit_sha": map[string]any{"type": "string", "description": "Git commit SHA at which linked code was observed (auto-detected from HEAD if omitted)."},
-					"supersedes_id":     map[string]any{"type": "string", "description": "Optional prior memory ID to supersede with version+1 (marks prior version inactive)."},
-					"ttl_seconds":       map[string]any{"type": "integer", "description": "Optional expiration TTL in seconds (0 = durable)."},
+					"repo":                map[string]any{"type": "string", "description": "Repository name or \"global\" for cross-repo/user memories (required when multiple repos are mounted unless namespace=\"global\")."},
+					"namespace":           map[string]any{"type": "string", "description": "Memory namespace (default: repo:<name>, or \"global\" when repo=\"global\")."},
+					"kind":                map[string]any{"type": "string", "enum": []string{"fact", "decision", "gotcha", "preference", "procedure"}, "description": "Memory category (default: fact)."},
+					"tier":                map[string]any{"type": "string", "enum": []string{"handoff", "episodic", "semantic", "procedural"}, "description": "Memory lifecycle tier (default: procedural for kind=procedure, else semantic)."},
+					"title":               map[string]any{"type": "string", "description": "Short summary title."},
+					"body":                map[string]any{"type": "string", "description": "Memory content (max 64 KiB; secrets/tokens are automatically rejected)."},
+					"tags":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional tags for filtering and ranking."},
+					"linked_paths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Repository-relative file paths this memory refers to (enables automatic code-drift warnings)."},
+					"linked_symbols":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "AST symbol names this memory refers to."},
+					"linked_commit_sha":   map[string]any{"type": "string", "description": "Git commit SHA at which linked code was observed (auto-detected from HEAD if omitted)."},
+					"supersedes_id":       map[string]any{"type": "string", "description": "Optional prior memory ID to supersede with version+1 (marks prior version inactive)."},
+					"ttl_seconds":         map[string]any{"type": "integer", "description": "Optional expiration TTL in seconds (0 = durable)."},
+					"valid_from":          map[string]any{"type": "string", "description": "Optional RFC3339 or YYYY-MM-DD start of bi-temporal validity window (defaults to now)."},
+					"valid_until":         map[string]any{"type": "string", "description": "Optional RFC3339 or YYYY-MM-DD end of bi-temporal validity window (empty = open-ended)."},
+					"verification_status": map[string]any{"type": "string", "enum": []string{"unverified", "test_verified", "pr_merged", "owner_confirmed"}, "description": "Evidence/verification level for soft ranking (default: unverified)."},
+					"confidence":          map[string]any{"type": "number", "description": "Optional confidence score in (0, 1] (default: 0.7)."},
+					"source_turn_id":      map[string]any{"type": "string", "description": "Optional telemetry turn ID that produced this memory."},
+					"source_agent_id":     map[string]any{"type": "string", "description": "Optional agent ID that wrote this memory."},
+					"dedupe_mode":         map[string]any{"type": "string", "enum": []string{"warn", "auto_supersede", "off"}, "description": "Write-time near-duplicate handling within the same namespace+kind (default: warn)."},
 				},
 				"required": []string{"body"},
 			},
 		},
 		{
 			Name:        "memory_recall",
-			Description: "Search or filter retained code-linked agent memories with automatic git code-drift warnings (stale_code_warning and changed_paths) when linked files changed since linked_commit_sha.",
+			Description: "Search or filter retained agent memories with hybrid BM25F+vector retrieval (when configured), bi-temporal as_of point-in-time filtering, soft verification/recency ranking, prompt-injection framing, and automatic git code-drift warnings. Use repo=\"global\" for cross-repo memories or omit repo/repos to search all mounted repos + global.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":             map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode."},
-					"repos":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo recall."},
-					"query":            map[string]any{"type": "string", "description": "Optional lexical search query (omit to list by filters)."},
-					"namespace":        map[string]any{"type": "string", "description": "Optional namespace filter."},
-					"kind":             map[string]any{"type": "string", "enum": []string{"fact", "decision", "gotcha", "preference", "procedure"}, "description": "Optional kind filter."},
-					"tag":              map[string]any{"type": "string", "description": "Optional tag filter."},
-					"linked_path":      map[string]any{"type": "string", "description": "Optional linked repository-relative path filter."},
-					"ref":              map[string]any{"type": "string", "description": "Optional git ref/SHA against which to check code drift (defaults to repo HEAD; fails closed if invalid)."},
-					"include_inactive": map[string]any{"type": "boolean", "description": "Include superseded or invalidated memory versions (default: false)."},
-					"include_expired":  map[string]any{"type": "boolean", "description": "Include TTL-expired memories (default: false)."},
-					"top_k":            map[string]any{"type": "integer", "description": "Maximum memories to return (default: 10, max: 100)."},
+					"repo":                      map[string]any{"type": "string", "description": "Optional repository name or \"global\" in multi-repo mode."},
+					"repos":                     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names (may include \"global\") for cross-repo recall."},
+					"query":                     map[string]any{"type": "string", "description": "Optional search query (omit to list by filters)."},
+					"mode":                      map[string]any{"type": "string", "enum": []string{"hybrid", "lexical", "vector"}, "description": "Retrieval mode (default: hybrid when memory vectors are enabled, else lexical)."},
+					"namespace":                 map[string]any{"type": "string", "description": "Optional namespace filter."},
+					"kind":                      map[string]any{"type": "string", "enum": []string{"fact", "decision", "gotcha", "preference", "procedure"}, "description": "Optional kind filter."},
+					"tier":                      map[string]any{"type": "string", "enum": []string{"handoff", "episodic", "semantic", "procedural"}, "description": "Optional lifecycle tier filter."},
+					"verification_status":       map[string]any{"type": "string", "enum": []string{"unverified", "test_verified", "pr_merged", "owner_confirmed"}, "description": "Optional exact verification status filter."},
+					"min_confidence":            map[string]any{"type": "number", "description": "Optional minimum confidence score filter in (0, 1]."},
+					"as_of":                     map[string]any{"type": "string", "description": "Optional RFC3339 or YYYY-MM-DD point-in-time filter against valid_from..valid_until (also enables historical versions valid at that instant)."},
+					"tag":                       map[string]any{"type": "string", "description": "Optional tag filter."},
+					"linked_path":               map[string]any{"type": "string", "description": "Optional linked repository-relative path filter."},
+					"ref":                       map[string]any{"type": "string", "description": "Optional git ref/SHA against which to check code drift (defaults to repo HEAD; fails closed if invalid)."},
+					"include_inactive":          map[string]any{"type": "boolean", "description": "Include superseded or invalidated memory versions (default: false)."},
+					"include_expired":           map[string]any{"type": "boolean", "description": "Include TTL-expired memories (default: false)."},
+					"exclude_injection_flagged": map[string]any{"type": "boolean", "description": "Exclude memories flagged with prompt-injection signals (default: false)."},
+					"top_k":                     map[string]any{"type": "integer", "description": "Maximum memories to return (default: 10, max: 100)."},
 				},
 			},
 		},
 		{
 			Name:        "memory_invalidate",
-			Description: "Mark a retained agent memory inactive with an optional reason or superseded_by ID without deleting its audit history.",
+			Description: "Mark a retained agent memory inactive with an optional reason or superseded_by ID without deleting its audit history. Supports repo=\"global\".",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":          map[string]any{"type": "string", "description": "Repository name (required when multiple repos are mounted)."},
+					"repo":          map[string]any{"type": "string", "description": "Repository name or \"global\" (required when multiple repos are mounted)."},
 					"id":            map[string]any{"type": "string", "description": "Memory ID to invalidate."},
 					"reason":        map[string]any{"type": "string", "description": "Optional invalidation reason."},
 					"superseded_by": map[string]any{"type": "string", "description": "Optional replacement memory ID."},

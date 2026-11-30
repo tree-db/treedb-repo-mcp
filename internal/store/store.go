@@ -285,6 +285,24 @@ func (s *Store) ReadOnly() bool        { return s.readOnly }
 func (s *Store) HasEmbedder() bool     { return s.embedder != nil && s.queryEmbedder != nil }
 func (s *Store) QueryPrefix() string   { return s.cfg.Embedding.QueryPrefix }
 
+// HasMemoryVectors reports whether agent_memories has both an active embedder
+// and the ColumnStore + VectorIndex schema required for hybrid/vector recall.
+func (s *Store) HasMemoryVectors() bool {
+	if s == nil || !s.HasEmbedder() || s.AgentMemories == nil {
+		return false
+	}
+	meta := s.AgentMemories.Meta()
+	if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled {
+		return false
+	}
+	for _, vi := range meta.VectorIndexes {
+		if vi.Name == VectorIndexName && vi.Dimensions == s.cfg.Embedding.Dimensions {
+			return true
+		}
+	}
+	return false
+}
+
 // CountOversizedEmbedTexts checks each prepared embedding text (which already
 // includes contextual headers) against the embedder's context window using
 // HeaderReserveRunes=0 and returns how many texts exceed the conservative budget.
@@ -453,6 +471,9 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 		}
 		if !s.EmbeddingPending("github") {
 			readyCols = append(readyCols, s.GHItems, s.GHComments)
+		}
+		if s.HasMemoryVectors() {
+			readyCols = append(readyCols, s.AgentMemories)
 		}
 		if len(readyCols) > 0 {
 			if err := s.rebuildVectorIndexesContext(ctx, compact, readyCols...); err != nil {
@@ -711,13 +732,18 @@ func (s *Store) ensureCollections() error {
 				AllowArrayValuesInIndex: true,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
+				ColumnStore:             s.optionalColumnStore(),
 			},
 			Indexes: []collections.IndexDefinition{
 				{Name: "namespace", Field: "namespace", ValueType: collections.IndexValueString},
 				{Name: "kind", Field: "kind", ValueType: collections.IndexValueString},
+				{Name: "tier", Field: "tier", ValueType: collections.IndexValueString},
+				{Name: "verification_status", Field: "verification_status", ValueType: collections.IndexValueString},
 				{Name: "tags", Field: "tags", ValueType: collections.IndexValueString},
 				{Name: "linked_paths", Field: "linked_paths", ValueType: collections.IndexValueString},
 				{Name: "active", Field: "active", ValueType: collections.IndexValueBool},
+				{Name: "valid_from", Field: "valid_from", ValueType: collections.IndexValueInt64},
+				{Name: "valid_until", Field: "valid_until", ValueType: collections.IndexValueInt64},
 				{Name: "updated_at", Field: "updated_at", ValueType: collections.IndexValueInt64},
 			},
 			TextIndexes: []collections.TextIndexDefinition{{
@@ -733,6 +759,7 @@ func (s *Store) ensureCollections() error {
 					{Field: "body", Weight: 1.0},
 				},
 			}},
+			VectorIndexes: s.optionalVectorIndexes(),
 		},
 		{
 			Name: ColSyncState,

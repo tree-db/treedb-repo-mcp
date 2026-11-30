@@ -304,6 +304,8 @@ type MultiDaemon struct {
 	regConfig    config.RegistryConfig
 
 	control          *telemetry.ControlStore
+	globalStore      *store.Store
+	globalMem        *memory.Service
 	dashboardHandler http.Handler
 
 	bgMu  sync.Mutex
@@ -355,6 +357,23 @@ func NewMultiWithRegistry(registryPath string, reg config.RegistryConfig, config
 			return nil, fmt.Errorf("multi-daemon: open control store: %w", err)
 		}
 		md.control = cs
+
+		globalDir := filepath.Join(controlDir, "global-memory")
+		globalCfg := config.Config{
+			DataDir:       globalDir,
+			DisableGitHub: true,
+			DisableWatch:  true,
+		}
+		if reg.Defaults.Embedding != nil {
+			globalCfg.Embedding = *reg.Defaults.Embedding
+		}
+		gs, err := store.Open(globalCfg, false)
+		if err != nil {
+			_ = md.Close()
+			return nil, fmt.Errorf("multi-daemon: open global memory store: %w", err)
+		}
+		md.globalStore = gs
+		md.globalMem = memory.NewService(gs)
 	}
 
 	for _, item := range configs {
@@ -425,6 +444,9 @@ func (m *MultiDaemon) SetDashboardHandler(h http.Handler) {
 // ControlStore returns the TreeDB telemetry store (may be nil in standalone tests).
 func (m *MultiDaemon) ControlStore() *telemetry.ControlStore { return m.control }
 
+// GlobalMemory returns the cross-repo global memory service (may be nil when no control_db_dir is configured).
+func (m *MultiDaemon) GlobalMemory() *memory.Service { return m.globalMem }
+
 // DefaultRepo returns the configured default repository name (empty if unset).
 func (m *MultiDaemon) DefaultRepo() string {
 	m.regMu.Lock()
@@ -469,6 +491,11 @@ func (m *MultiDaemon) Close() error {
 			if err := r.Store.Close(); err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", r.Name, err))
 			}
+		}
+	}
+	if m.globalStore != nil {
+		if err := m.globalStore.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("global-memory: %w", err))
 		}
 	}
 	if m.control != nil {

@@ -34,6 +34,7 @@ type DynamicMultiController interface {
 	RegisterRepo(ctx context.Context, req daemon.RegisterRepoRequest) (daemon.RegisterRepoResult, error)
 	RemoveRepo(ctx context.Context, name string, force, deleteData bool) error
 	ControlStore() *telemetry.ControlStore
+	GlobalMemory() *memory.Service
 }
 
 // RepoTarget binds a named repository's Store, Search Engine, Memory Service, and optional SyncController.
@@ -271,6 +272,78 @@ func (s *Server) resolveSearchTargets(sel repoSelector) ([]RepoTarget, error) {
 		return out, nil
 	}
 	return s.allTargets(), nil
+}
+
+func (s *Server) globalMemoryTarget() (RepoTarget, bool) {
+	if s.dynCtrl != nil {
+		if gm := s.dynCtrl.GlobalMemory(); gm != nil {
+			return RepoTarget{
+				Name:   "global",
+				Memory: gm,
+			}, true
+		}
+	}
+	return RepoTarget{}, false
+}
+
+func (s *Server) resolveMemoryTarget(requestedRepo, namespace string) (RepoTarget, error) {
+	req := strings.TrimSpace(requestedRepo)
+	ns := strings.TrimSpace(namespace)
+	if strings.EqualFold(req, "global") {
+		if gt, ok := s.globalMemoryTarget(); ok {
+			return gt, nil
+		}
+		return RepoTarget{}, errors.New("global memory store is not configured (requires multi-repo mode with control_db_dir)")
+	}
+	if req == "" && strings.EqualFold(ns, "global") {
+		if gt, ok := s.globalMemoryTarget(); ok {
+			return gt, nil
+		}
+	}
+	return s.resolveOneTarget(req)
+}
+
+func (s *Server) resolveMemorySearchTargets(sel repoSelector, namespace string) ([]RepoTarget, error) {
+	if strings.TrimSpace(sel.Repo) != "" && len(sel.Repos) > 0 {
+		return nil, errors.New("specify either repo or repos, not both")
+	}
+	if strings.TrimSpace(sel.Repo) != "" {
+		t, err := s.resolveMemoryTarget(sel.Repo, namespace)
+		if err != nil {
+			return nil, err
+		}
+		return []RepoTarget{t}, nil
+	}
+	if len(sel.Repos) > 0 {
+		seen := make(map[string]struct{}, len(sel.Repos))
+		out := make([]RepoTarget, 0, len(sel.Repos))
+		for _, r := range sel.Repos {
+			t, err := s.resolveMemoryTarget(r, "")
+			if err != nil {
+				return nil, err
+			}
+			key := strings.ToLower(t.Name)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, t)
+		}
+		if len(out) == 0 {
+			return nil, errors.New("repos list resolved to no targets")
+		}
+		return out, nil
+	}
+	if strings.EqualFold(strings.TrimSpace(namespace), "global") {
+		if gt, ok := s.globalMemoryTarget(); ok {
+			return []RepoTarget{gt}, nil
+		}
+	}
+	targets := s.allTargets()
+	if gt, ok := s.globalMemoryTarget(); ok {
+		targets = append(append([]RepoTarget(nil), targets...), gt)
+	}
+	return targets, nil
 }
 
 func (s *Server) runFanOutResponse(
@@ -548,14 +621,27 @@ func (s *Server) runFanOutMemories(
 
 	merged := memory.RecallResponse{
 		Query:    strings.TrimSpace(opts.Query),
+		AsOf:     strings.TrimSpace(opts.AsOf),
 		Memories: []memory.MemoryView{},
 	}
 	all := make([]memory.MemoryView, 0)
 	var errs []string
+	var untrustedNotice string
 	for _, p := range parts {
 		if p.err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", p.name, p.err))
 			continue
+		}
+		if merged.Mode == "" {
+			merged.Mode = p.res.Mode
+		} else if p.res.Mode != "" && p.res.Mode != merged.Mode {
+			merged.Mode = "mixed"
+		}
+		if merged.AsOf == "" && p.res.AsOf != "" {
+			merged.AsOf = p.res.AsOf
+		}
+		if untrustedNotice == "" && p.res.UntrustedDataNotice != "" {
+			untrustedNotice = p.res.UntrustedDataNotice
 		}
 		for _, mv := range p.res.Memories {
 			mv.Repo = p.name
@@ -587,6 +673,9 @@ func (s *Server) runFanOutMemories(
 		all = all[:topK]
 	}
 	merged.Memories = all
+	if len(all) > 0 && untrustedNotice != "" {
+		merged.UntrustedDataNotice = untrustedNotice
+	}
 	merged.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 	return merged, nil
 }
