@@ -67,6 +67,7 @@ type MemoryRecord struct {
 	TagsText           string   `json:"tags_text,omitempty"`
 	LinkedPaths        []string `json:"linked_paths,omitempty"`
 	LinkedSymbols      []string `json:"linked_symbols,omitempty"`
+	Entities           []string `json:"entities,omitempty"`
 	LinkedText         string   `json:"linked_text,omitempty"`
 	LinkedCommitSHA    string   `json:"linked_commit_sha,omitempty"`
 	SourceTurnID       string   `json:"source_turn_id,omitempty"`
@@ -102,6 +103,7 @@ type MemoryView struct {
 	Tags               []string `json:"tags,omitempty"`
 	LinkedPaths        []string `json:"linked_paths,omitempty"`
 	LinkedSymbols      []string `json:"linked_symbols,omitempty"`
+	Entities           []string `json:"entities,omitempty"`
 	LinkedCommitSHA    string   `json:"linked_commit_sha,omitempty"`
 	SourceTurnID       string   `json:"source_turn_id,omitempty"`
 	SourceAgentID      string   `json:"source_agent_id,omitempty"`
@@ -125,21 +127,24 @@ type MemoryView struct {
 	InjectionSignals   []string `json:"injection_signals,omitempty"`
 	SimilarMemoryID    string   `json:"similar_memory_id,omitempty"`
 	DedupeNote         string   `json:"dedupe_note,omitempty"`
+	EdgesCreated       int      `json:"edges_created,omitempty"`
 }
 
 // RetainInput configures memory_retain.
 type RetainInput struct {
-	Namespace          string   `json:"namespace,omitempty"`
-	Kind               string   `json:"kind,omitempty"`
-	Tier               string   `json:"tier,omitempty"`
-	VerificationStatus string   `json:"verification_status,omitempty"`
-	Confidence         *float64 `json:"confidence,omitempty"`
-	Title              string   `json:"title,omitempty"`
-	Body               string   `json:"body"`
-	Tags               []string `json:"tags,omitempty"`
-	LinkedPaths        []string `json:"linked_paths,omitempty"`
-	LinkedSymbols      []string `json:"linked_symbols,omitempty"`
-	LinkedCommitSHA    string   `json:"linked_commit_sha,omitempty"`
+	Namespace          string          `json:"namespace,omitempty"`
+	Kind               string          `json:"kind,omitempty"`
+	Tier               string          `json:"tier,omitempty"`
+	VerificationStatus string          `json:"verification_status,omitempty"`
+	Confidence         *float64        `json:"confidence,omitempty"`
+	Title              string          `json:"title,omitempty"`
+	Body               string          `json:"body"`
+	Tags               []string        `json:"tags,omitempty"`
+	LinkedPaths        []string        `json:"linked_paths,omitempty"`
+	LinkedSymbols      []string        `json:"linked_symbols,omitempty"`
+	Entities           []string        `json:"entities,omitempty"`
+	Relations          []RelationInput `json:"relations,omitempty"`
+	LinkedCommitSHA    string          `json:"linked_commit_sha,omitempty"`
 	SourceTurnID       string   `json:"source_turn_id,omitempty"`
 	SourceAgentID      string   `json:"source_agent_id,omitempty"`
 	ValidFrom          string   `json:"valid_from,omitempty"`
@@ -165,6 +170,7 @@ type RecallOptions struct {
 	IncludeInactive         bool    `json:"include_inactive,omitempty"`
 	IncludeExpired          bool    `json:"include_expired,omitempty"`
 	ExcludeInjectionFlagged bool    `json:"exclude_injection_flagged,omitempty"`
+	GraphHops               int     `json:"graph_hops,omitempty"` // 0 (default), 1, or 2
 	TopK                    int     `json:"top_k,omitempty"`
 }
 
@@ -177,6 +183,8 @@ type RecallResponse struct {
 	UntrustedDataNotice string       `json:"untrusted_data_notice"`
 	ElapsedMs           float64      `json:"elapsed_ms"`
 	Memories            []MemoryView `json:"memories"`
+	RelatedEdges        []EdgeView   `json:"related_edges,omitempty"`
+	RelatedMemories     []MemoryView `json:"related_memories,omitempty"`
 	Notes               []string     `json:"notes,omitempty"`
 }
 
@@ -505,6 +513,12 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 		hasPrev = true
 	}
 
+	entities, _ := normalizeEntityList(in.Entities)
+	if len(entities) > 0 {
+		if err := ScanSecrets(entities...); err != nil {
+			return MemoryView{}, err
+		}
+	}
 	rec := MemoryRecord{
 		ID:                 newID,
 		Namespace:          ns,
@@ -518,7 +532,8 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 		TagsText:           strings.Join(tags, " "),
 		LinkedPaths:        linkedPaths,
 		LinkedSymbols:      linkedSymbols,
-		LinkedText:         strings.TrimSpace(strings.Join(append(append([]string(nil), linkedPaths...), linkedSymbols...), " ")),
+		Entities:           entities,
+		LinkedText:         strings.TrimSpace(strings.Join(append(append(append([]string(nil), linkedPaths...), linkedSymbols...), entities...), " ")),
 		LinkedCommitSHA:    linkedCommit,
 		SourceTurnID:       srcTurn,
 		SourceAgentID:      srcAgent,
@@ -532,12 +547,25 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 		ExpiresAt:          expiresAt,
 	}
 
+	edgesToUpsert, err := buildEdgesForMemory(rec, in.Relations)
+	if err != nil {
+		return MemoryView{}, err
+	}
+
 	if err := s.persistMemoryLocked(ctx, rec, false); err != nil {
 		return MemoryView{}, err
 	}
 	if hasPrev {
 		if err := s.persistMemoryLocked(ctx, prevRec, true); err != nil {
 			_ = s.store.AgentMemories.Delete([]byte(rec.ID))
+			return MemoryView{}, err
+		}
+		if err := s.deactivateEdgesForMemoryLocked(prevRec.ID, validFrom, nowUnix); err != nil {
+			return MemoryView{}, err
+		}
+	}
+	if len(edgesToUpsert) > 0 {
+		if err := s.upsertEdgesLocked(edgesToUpsert); err != nil {
 			return MemoryView{}, err
 		}
 	}
@@ -553,6 +581,7 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 	v := recordToView(rec, 0)
 	v.SimilarMemoryID = similarID
 	v.DedupeNote = dedupeNote
+	v.EdgesCreated = len(edgesToUpsert)
 	if sigs := ScanPromptInjection(rec.Title, rec.Body); len(sigs) > 0 {
 		v.InjectionWarning = true
 		v.InjectionSignals = sigs
@@ -685,6 +714,9 @@ func (s *Service) Invalidate(ctx context.Context, in InvalidateInput) (MemoryVie
 	}
 	rec.UpdatedAt = nowUnix
 	if err := s.persistMemoryLocked(ctx, rec, true); err != nil {
+		return MemoryView{}, err
+	}
+	if err := s.deactivateEdgesForMemoryLocked(rec.ID, rec.ValidUntil, nowUnix); err != nil {
 		return MemoryView{}, err
 	}
 	if s.store.HasMemoryVectors() {
@@ -1256,6 +1288,86 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		s.recordAccess(returnedIDs, nowUnix)
 	}
 	resp.Memories = views
+
+	// Optional 1–2 hop graph expansion from recalled memories.
+	if opts.GraphHops > 0 && len(views) > 0 && s.store.MemoryEdges != nil {
+		seenMem := make(map[string]struct{}, len(views))
+		seeds := make([]string, 0, len(views)*3)
+		for _, v := range views {
+			seenMem[v.ID] = struct{}{}
+			seeds = append(seeds, "memory:"+v.ID)
+			for _, lp := range v.LinkedPaths {
+				seeds = append(seeds, "path:"+lp)
+			}
+			for _, sym := range v.LinkedSymbols {
+				seeds = append(seeds, "symbol:"+sym)
+			}
+			seeds = append(seeds, v.Entities...)
+		}
+		// Seed explicit entity edges directly attached to each recalled memory_id too.
+		for _, v := range views {
+			if eids, err := s.store.MemoryEdges.FindByIndexValue("memory_id", v.ID); err == nil {
+				for _, eid := range eids {
+					if raw, gErr := s.store.MemoryEdges.Get(eid); gErr == nil && len(raw) > 0 {
+						var er EdgeRecord
+						if json.Unmarshal(raw, &er) == nil {
+							if !strings.HasPrefix(er.SrcEntity, "memory:") {
+								seeds = append(seeds, er.SrcEntity)
+							}
+							if !strings.HasPrefix(er.DstEntity, "memory:") {
+								seeds = append(seeds, er.DstEntity)
+							}
+						}
+					}
+				}
+			}
+		}
+		edges, _, discoveredMemIDs, gErr := s.traverseEdges(ctx, seeds, graphTraverseOpts{
+			Namespace:       nsFilter,
+			Direction:       "both",
+			Hops:            opts.GraphHops,
+			AsOfUnix:        asOfUnix,
+			IncludeInactive: opts.IncludeInactive,
+			MaxEdges:        defaultGraphEdges,
+		})
+		if gErr == nil && len(edges) > 0 {
+			resp.RelatedEdges = edges
+			maxRelated := min(topK, 10)
+			for _, mid := range discoveredMemIDs {
+				if len(resp.RelatedMemories) >= maxRelated {
+					break
+				}
+				if _, already := seenMem[mid]; already {
+					continue
+				}
+				raw, gErr := s.store.AgentMemories.Get([]byte(mid))
+				if gErr != nil || len(raw) == 0 {
+					continue
+				}
+				var rec MemoryRecord
+				if json.Unmarshal(raw, &rec) != nil {
+					continue
+				}
+				if !matchesFilters(rec) {
+					continue
+				}
+				rv := recordToView(rec, 0)
+				accCnt, accLast := s.getAccess(rec.ID, rec.AccessCount, rec.LastAccessedAt)
+				rv.AccessCount = accCnt
+				if accLast > 0 {
+					rv.LastAccessedAt = time.Unix(accLast, 0).UTC().Format(time.RFC3339)
+				}
+				if sigs := ScanPromptInjection(rec.Title, rec.Body); len(sigs) > 0 {
+					rv.InjectionWarning = true
+					rv.InjectionSignals = sigs
+				}
+				resp.RelatedMemories = append(resp.RelatedMemories, rv)
+			}
+		}
+	}
+	if len(resp.Memories) > 0 || len(resp.RelatedMemories) > 0 {
+		resp.UntrustedDataNotice = untrustedDataNotice
+	}
 	resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 	return resp, nil
 }
@@ -1371,6 +1483,7 @@ func recordToView(rec MemoryRecord, score float64) MemoryView {
 		Tags:               rec.Tags,
 		LinkedPaths:        rec.LinkedPaths,
 		LinkedSymbols:      rec.LinkedSymbols,
+		Entities:           rec.Entities,
 		LinkedCommitSHA:    rec.LinkedCommitSHA,
 		SourceTurnID:       rec.SourceTurnID,
 		SourceAgentID:      rec.SourceAgentID,

@@ -172,7 +172,48 @@ func TestGlobalMemoryDualScopeMCP(t *testing.T) {
 		t.Fatalf("expected both global and snissn/alpha in fan-out recall, got %v", reposSeen)
 	}
 
-	// 5. Invalidate the global memory via repo="global"
+	// 5. Test memory_link, memory_graph (2-hop), and memory_recall(graph_hops=2) on repo="global"
+	txt, isErr = callMCPTool(t, srv, "memory_link", map[string]any{
+		"repo":     "global",
+		"src":      "host185",
+		"relation": "tunnels_to",
+		"dst":      "host171",
+	})
+	if isErr {
+		t.Fatalf("memory_link 1 failed: %s", txt)
+	}
+	var e1 memory.EdgeView
+	if err := json.Unmarshal([]byte(txt), &e1); err != nil || e1.Repo != "global" || e1.Relation != "tunnels_to" {
+		t.Fatalf("unexpected memory_link 1 response: %s err=%v", txt, err)
+	}
+
+	txt, isErr = callMCPTool(t, srv, "memory_link", map[string]any{
+		"repo":     "global",
+		"src":      "host171",
+		"relation": "runs_model",
+		"dst":      "baai/bge-m3",
+	})
+	if isErr {
+		t.Fatalf("memory_link 2 failed: %s", txt)
+	}
+
+	// Cross-repo + global fan-out memory_graph (omit repo) finds both 1-hop and 2-hop edges!
+	txt, isErr = callMCPTool(t, srv, "memory_graph", map[string]any{
+		"entity": "host185",
+		"hops":   2,
+	})
+	if isErr {
+		t.Fatalf("memory_graph failed: %s", txt)
+	}
+	var gResp memory.GraphResponse
+	if err := json.Unmarshal([]byte(txt), &gResp); err != nil {
+		t.Fatalf("unmarshal memory_graph: %v\n%s", err, txt)
+	}
+	if len(gResp.Edges) < 2 {
+		t.Fatalf("expected >=2 edges in 2-hop memory_graph fan-out, got %+v", gResp.Edges)
+	}
+
+	// 6. Invalidate the global memory via repo="global"
 	txt, isErr = callMCPTool(t, srv, "memory_invalidate", map[string]any{
 		"repo":   "global",
 		"id":     gm.ID,

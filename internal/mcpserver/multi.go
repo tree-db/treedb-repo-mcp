@@ -583,10 +583,20 @@ func (s *Server) runFanOutMemories(
 		if err != nil {
 			return memory.RecallResponse{}, err
 		}
-		if s.multiMode {
+		if s.multiMode || targets[0].Name == "global" {
 			for i := range res.Memories {
 				if res.Memories[i].Repo == "" {
 					res.Memories[i].Repo = targets[0].Name
+				}
+			}
+			for i := range res.RelatedEdges {
+				if res.RelatedEdges[i].Repo == "" {
+					res.RelatedEdges[i].Repo = targets[0].Name
+				}
+			}
+			for i := range res.RelatedMemories {
+				if res.RelatedMemories[i].Repo == "" {
+					res.RelatedMemories[i].Repo = targets[0].Name
 				}
 			}
 		}
@@ -625,6 +635,10 @@ func (s *Server) runFanOutMemories(
 		Memories: []memory.MemoryView{},
 	}
 	all := make([]memory.MemoryView, 0)
+	var allEdges []memory.EdgeView
+	var allRelated []memory.MemoryView
+	seenEdge := make(map[string]struct{})
+	seenRel := make(map[string]struct{})
 	var errs []string
 	var untrustedNotice string
 	for _, p := range parts {
@@ -646,6 +660,22 @@ func (s *Server) runFanOutMemories(
 		for _, mv := range p.res.Memories {
 			mv.Repo = p.name
 			all = append(all, mv)
+		}
+		for _, ev := range p.res.RelatedEdges {
+			ev.Repo = p.name
+			key := p.name + "\x00" + ev.ID
+			if _, dup := seenEdge[key]; !dup {
+				seenEdge[key] = struct{}{}
+				allEdges = append(allEdges, ev)
+			}
+		}
+		for _, rm := range p.res.RelatedMemories {
+			rm.Repo = p.name
+			key := p.name + "\x00" + rm.ID
+			if _, dup := seenRel[key]; !dup {
+				seenRel[key] = struct{}{}
+				allRelated = append(allRelated, rm)
+			}
 		}
 		for _, note := range p.res.Notes {
 			merged.Notes = append(merged.Notes, fmt.Sprintf("[%s] %s", p.name, note))
@@ -673,8 +703,150 @@ func (s *Server) runFanOutMemories(
 		all = all[:topK]
 	}
 	merged.Memories = all
-	if len(all) > 0 && untrustedNotice != "" {
+	if len(allEdges) > 0 {
+		sort.SliceStable(allEdges, func(i, j int) bool {
+			if allEdges[i].Hop != allEdges[j].Hop {
+				return allEdges[i].Hop < allEdges[j].Hop
+			}
+			if allEdges[i].Confidence != allEdges[j].Confidence {
+				return allEdges[i].Confidence > allEdges[j].Confidence
+			}
+			return allEdges[i].ID < allEdges[j].ID
+		})
+		if len(allEdges) > 50 {
+			allEdges = allEdges[:50]
+		}
+		merged.RelatedEdges = allEdges
+	}
+	if len(allRelated) > 0 {
+		if len(allRelated) > 10 {
+			allRelated = allRelated[:10]
+		}
+		merged.RelatedMemories = allRelated
+	}
+	if (len(all) > 0 || len(merged.RelatedMemories) > 0) && untrustedNotice != "" {
 		merged.UntrustedDataNotice = untrustedNotice
+	}
+	merged.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+	return merged, nil
+}
+
+func (s *Server) runFanOutGraph(
+	ctx context.Context,
+	targets []RepoTarget,
+	opts memory.GraphQueryOptions,
+) (memory.GraphResponse, error) {
+	if len(targets) == 1 {
+		res, err := targets[0].Memory.QueryGraph(ctx, opts)
+		if err != nil {
+			return memory.GraphResponse{}, err
+		}
+		if s.multiMode || targets[0].Name == "global" {
+			for i := range res.Edges {
+				if res.Edges[i].Repo == "" {
+					res.Edges[i].Repo = targets[0].Name
+				}
+			}
+			for i := range res.Memories {
+				if res.Memories[i].Repo == "" {
+					res.Memories[i].Repo = targets[0].Name
+				}
+			}
+		}
+		return res, nil
+	}
+
+	start := time.Now()
+	type partResult struct {
+		name string
+		res  memory.GraphResponse
+		err  error
+	}
+	parts := make([]partResult, len(targets))
+	var wg sync.WaitGroup
+	for i, t := range targets {
+		wg.Add(1)
+		go func(idx int, tgt RepoTarget) {
+			defer wg.Done()
+			r, err := tgt.Memory.QueryGraph(ctx, opts)
+			parts[idx] = partResult{name: tgt.Name, res: r, err: err}
+		}(i, t)
+	}
+	wg.Wait()
+
+	merged := memory.GraphResponse{
+		Entity: strings.TrimSpace(opts.Entity),
+		Hops:   opts.Hops,
+		AsOf:   strings.TrimSpace(opts.AsOf),
+		Nodes:  []string{},
+		Edges:  []memory.EdgeView{},
+	}
+	if merged.Hops <= 0 {
+		merged.Hops = 1
+	}
+	nodeSet := make(map[string]struct{})
+	var allEdges []memory.EdgeView
+	var allMems []memory.MemoryView
+	var errs []string
+	var untrustedNotice string
+	for _, p := range parts {
+		if p.err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", p.name, p.err))
+			continue
+		}
+		if untrustedNotice == "" && p.res.UntrustedDataNotice != "" {
+			untrustedNotice = p.res.UntrustedDataNotice
+		}
+		for _, n := range p.res.Nodes {
+			nodeSet[n] = struct{}{}
+		}
+		for _, ev := range p.res.Edges {
+			ev.Repo = p.name
+			allEdges = append(allEdges, ev)
+		}
+		for _, mv := range p.res.Memories {
+			mv.Repo = p.name
+			allMems = append(allMems, mv)
+		}
+	}
+	if len(errs) == len(targets) {
+		return memory.GraphResponse{}, errors.New(strings.Join(errs, "; "))
+	}
+	if len(errs) > 0 {
+		merged.Notes = append(merged.Notes, "partial repo errors: "+strings.Join(errs, "; "))
+	}
+	for n := range nodeSet {
+		merged.Nodes = append(merged.Nodes, n)
+	}
+	sort.Strings(merged.Nodes)
+	sort.SliceStable(allEdges, func(i, j int) bool {
+		if allEdges[i].Hop != allEdges[j].Hop {
+			return allEdges[i].Hop < allEdges[j].Hop
+		}
+		if allEdges[i].Confidence != allEdges[j].Confidence {
+			return allEdges[i].Confidence > allEdges[j].Confidence
+		}
+		return allEdges[i].ID < allEdges[j].ID
+	})
+	maxEdges := opts.MaxEdges
+	if maxEdges <= 0 {
+		maxEdges = 50
+	}
+	if maxEdges > 200 {
+		maxEdges = 200
+	}
+	if len(allEdges) > maxEdges {
+		allEdges = allEdges[:maxEdges]
+	}
+	merged.Edges = allEdges
+	if len(allMems) > 0 {
+		if len(allMems) > 20 {
+			allMems = allMems[:20]
+		}
+		merged.Memories = allMems
+		if untrustedNotice != "" {
+			merged.UntrustedDataNotice = untrustedNotice
+		}
 	}
 	merged.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 	return merged, nil

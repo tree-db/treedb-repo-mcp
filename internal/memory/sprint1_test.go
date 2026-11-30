@@ -12,6 +12,14 @@ import (
 
 func floatPtr(v float64) *float64 { return &v }
 
+func openBenchMemoryStore(tmp string) (*store.Store, error) {
+	return store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+}
+
 func openTestMemoryStore(t *testing.T, withEmbedder bool) (*store.Store, config.Config) {
 	t.Helper()
 	tmp := t.TempDir()

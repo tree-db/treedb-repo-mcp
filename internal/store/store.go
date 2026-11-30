@@ -30,6 +30,7 @@ const (
 	ColGHItems       = "gh_items"
 	ColGHComments    = "gh_comments"
 	ColAgentMemories = "agent_memories"
+	ColMemoryEdges   = "memory_edges"
 	ColSyncState     = "sync_state"
 
 	TextIndexName            = "lexical"
@@ -79,6 +80,7 @@ type Store struct {
 	GHItems       *collections.Collection
 	GHComments    *collections.Collection
 	AgentMemories *collections.Collection
+	MemoryEdges   *collections.Collection
 	SyncState     *collections.Collection
 
 	// Immutable snapshots populated once during Open/ensureCollections so
@@ -762,6 +764,22 @@ func (s *Store) ensureCollections() error {
 			VectorIndexes: s.optionalVectorIndexes(),
 		},
 		{
+			Name: ColMemoryEdges,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatJSON,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "src_entity", Field: "src_entity", ValueType: collections.IndexValueString},
+				{Name: "dst_entity", Field: "dst_entity", ValueType: collections.IndexValueString},
+				{Name: "relation", Field: "relation", ValueType: collections.IndexValueString},
+				{Name: "memory_id", Field: "memory_id", ValueType: collections.IndexValueString},
+				{Name: "namespace", Field: "namespace", ValueType: collections.IndexValueString},
+				{Name: "active", Field: "active", ValueType: collections.IndexValueBool},
+			},
+		},
+		{
 			Name: ColSyncState,
 			Options: collections.CollectionOptions{
 				DocumentFormat:          collections.DocumentFormatJSON,
@@ -776,7 +794,7 @@ func (s *Store) ensureCollections() error {
 		col, err := s.manager.OpenCollection(meta.Name)
 		if errors.Is(err, collections.ErrCollectionNotFound) {
 			if s.readOnly {
-				if meta.Name == ColRepoSymbols || meta.Name == ColAgentMemories {
+				if meta.Name == ColRepoSymbols || meta.Name == ColAgentMemories || meta.Name == ColMemoryEdges {
 					continue
 				}
 				return fmt.Errorf("collection %q not found in read-only db %q", meta.Name, s.cfg.DBDir())
@@ -798,6 +816,7 @@ func (s *Store) ensureCollections() error {
 	s.GHItems = opened[ColGHItems]
 	s.GHComments = opened[ColGHComments]
 	s.AgentMemories = opened[ColAgentMemories]
+	s.MemoryEdges = opened[ColMemoryEdges]
 	s.SyncState = opened[ColSyncState]
 	s.colNames = map[*collections.Collection]string{
 		s.RepoChunks:    ColRepoChunks,
@@ -818,6 +837,9 @@ func (s *Store) ensureCollections() error {
 	if s.AgentMemories != nil {
 		s.colNames[s.AgentMemories] = ColAgentMemories
 		s.textAnalyzers[s.AgentMemories] = snapshotCollectionTextAnalyzer(s.AgentMemories)
+	}
+	if s.MemoryEdges != nil {
+		s.colNames[s.MemoryEdges] = ColMemoryEdges
 	}
 
 	if s.HasEmbedder() {

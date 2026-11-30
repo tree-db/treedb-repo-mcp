@@ -635,6 +635,52 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		}
 		return jsonToolResult(mv)
 
+	case "memory_link":
+		var sel struct {
+			Repo string `json:"repo,omitempty"`
+		}
+		if err := json.Unmarshal(args, &sel); err != nil {
+			return errToolResult("invalid arguments for memory_link: " + err.Error())
+		}
+		var input memory.LinkInput
+		if err := json.Unmarshal(args, &input); err != nil {
+			return errToolResult("invalid arguments for memory_link: " + err.Error())
+		}
+		target, err := s.resolveMemoryTarget(sel.Repo, input.Namespace)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		if target.Name == "global" && strings.TrimSpace(input.Namespace) == "" {
+			input.Namespace = "global"
+		}
+		ev, err := target.Memory.Link(ctx, input)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		if s.multiMode || target.Name == "global" {
+			ev.Repo = target.Name
+		}
+		return jsonToolResult(ev)
+
+	case "memory_graph":
+		var sel repoSelector
+		if err := json.Unmarshal(args, &sel); err != nil {
+			return errToolResult("invalid arguments for memory_graph: " + err.Error())
+		}
+		var opts memory.GraphQueryOptions
+		if err := json.Unmarshal(args, &opts); err != nil {
+			return errToolResult("invalid arguments for memory_graph: " + err.Error())
+		}
+		targets, err := s.resolveMemorySearchTargets(sel, opts.Namespace)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		res, err := s.runFanOutGraph(ctx, targets, opts)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+
 	case "sync_now":
 		targetRepo, doRepo, doGitHub, doMaintain, err := parseSyncNowParams(args)
 		if err != nil {
@@ -1168,8 +1214,10 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 					"title":               map[string]any{"type": "string", "description": "Short summary title."},
 					"body":                map[string]any{"type": "string", "description": "Memory content (max 64 KiB; secrets/tokens are automatically rejected)."},
 					"tags":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional tags for filtering and ranking."},
-					"linked_paths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Repository-relative file paths this memory refers to (enables automatic code-drift warnings)."},
-					"linked_symbols":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "AST symbol names this memory refers to."},
+					"linked_paths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Repository-relative file paths this memory refers to (auto-linked into memory_edges and enables git code-drift warnings)."},
+					"linked_symbols":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "AST symbol names this memory refers to (auto-linked into memory_edges)."},
+					"entities":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional named entities mentioned by this memory (auto-linked into memory_edges)."},
+					"relations":           map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{"src": map[string]any{"type": "string"}, "relation": map[string]any{"type": "string"}, "dst": map[string]any{"type": "string"}, "confidence": map[string]any{"type": "number"}, "valid_from": map[string]any{"type": "string"}, "valid_until": map[string]any{"type": "string"}}, "required": []string{"src", "relation", "dst"}}, "description": "Optional explicit directed entity-relation triples attached to this memory."},
 					"linked_commit_sha":   map[string]any{"type": "string", "description": "Git commit SHA at which linked code was observed (auto-detected from HEAD if omitted)."},
 					"supersedes_id":       map[string]any{"type": "string", "description": "Optional prior memory ID to supersede with version+1 (marks prior version inactive)."},
 					"ttl_seconds":         map[string]any{"type": "integer", "description": "Optional expiration TTL in seconds (0 = durable)."},
@@ -1206,8 +1254,49 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 					"include_inactive":          map[string]any{"type": "boolean", "description": "Include superseded or invalidated memory versions (default: false)."},
 					"include_expired":           map[string]any{"type": "boolean", "description": "Include TTL-expired memories (default: false)."},
 					"exclude_injection_flagged": map[string]any{"type": "boolean", "description": "Exclude memories flagged with prompt-injection signals (default: false)."},
+					"graph_hops":                map[string]any{"type": "integer", "enum": []int{0, 1, 2}, "description": "Optional 1–2 hop native entity-relation graph expansion over memory_edges (default: 0)."},
 					"top_k":                     map[string]any{"type": "integer", "description": "Maximum memories to return (default: 10, max: 100)."},
 				},
+			},
+		},
+		{
+			Name:        "memory_link",
+			Description: "Create or update a bi-temporal directed entity-relation edge (src --relation--> dst) in TreeDB's native memory_edges collection with built-in secret scanning. Supports repo=\"global\".",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":        map[string]any{"type": "string", "description": "Repository name or \"global\" (required when multiple repos are mounted unless namespace=\"global\")."},
+					"namespace":   map[string]any{"type": "string", "description": "Memory namespace (default: repo:<name>, or \"global\" when repo=\"global\")."},
+					"src":         map[string]any{"type": "string", "description": "Source entity identifier (e.g. \"host185\", \"path:internal/store/store.go\", \"symbol:Store.Maintain\")."},
+					"relation":    map[string]any{"type": "string", "description": "Directed relation verb (e.g. \"depends_on\", \"hosted_on\", \"fixes\", \"tunnels_to\")."},
+					"dst":         map[string]any{"type": "string", "description": "Destination entity identifier."},
+					"memory_id":   map[string]any{"type": "string", "description": "Optional provenance memory ID."},
+					"confidence":  map[string]any{"type": "number", "description": "Optional edge confidence in (0, 1] (default: 0.8)."},
+					"valid_from":  map[string]any{"type": "string", "description": "Optional RFC3339 or YYYY-MM-DD validity start."},
+					"valid_until": map[string]any{"type": "string", "description": "Optional RFC3339 or YYYY-MM-DD validity end."},
+				},
+				"required": []string{"src", "relation", "dst"},
+			},
+		},
+		{
+			Name:        "memory_graph",
+			Description: "Traverse 1–2 hops from an entity over TreeDB's native embedded memory_edges graph with bi-temporal as_of filtering and optional linked memory materialization (<2ms). Omit repo/repos to fan out across all mounted repos + global.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":             map[string]any{"type": "string", "description": "Optional repository name or \"global\"."},
+					"repos":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names (may include \"global\")."},
+					"entity":           map[string]any{"type": "string", "description": "Seed entity identifier (e.g. \"host185\", \"internal/store/store.go\", \"Store.Maintain\")."},
+					"relation":         map[string]any{"type": "string", "description": "Optional relation verb filter."},
+					"namespace":        map[string]any{"type": "string", "description": "Optional namespace filter."},
+					"direction":        map[string]any{"type": "string", "enum": []string{"both", "out", "in"}, "description": "Traversal direction (default: both)."},
+					"hops":             map[string]any{"type": "integer", "enum": []int{1, 2}, "description": "Number of BFS hops (1 or 2; default: 1)."},
+					"as_of":            map[string]any{"type": "string", "description": "Optional RFC3339 or YYYY-MM-DD point-in-time validity filter."},
+					"include_inactive": map[string]any{"type": "boolean", "description": "Include deactivated/superseded edges (default: false)."},
+					"include_memories": map[string]any{"type": "boolean", "description": "Materialize agent memories referenced by discovered edges (default: false)."},
+					"max_edges":        map[string]any{"type": "integer", "description": "Maximum edges to return (default: 50, max: 200)."},
+				},
+				"required": []string{"entity"},
 			},
 		},
 		{
