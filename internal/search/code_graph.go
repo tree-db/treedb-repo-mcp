@@ -179,14 +179,13 @@ type storedPackedCall struct {
 }
 
 type edgeQueryCtx struct {
-	view         *collections.CollectionReadView
-	packedV2     bool
-	masked       map[string]struct{}
-	maskedIDs    map[string]struct{}
-	ov           *commitOverlay
-	docCache     map[string]*storedCallerEdgesDoc
-	csr          *csrCallGraph
-	maskedPathID map[uint32]struct{}
+	view       *collections.CollectionReadView
+	nativeView *store.NativeGraphView
+	packedV2   bool
+	masked     map[string]struct{}
+	maskedIDs  map[string]struct{}
+	ov         *commitOverlay
+	docCache   map[string]*storedCallerEdgesDoc
 }
 
 func isPackedEdgesV2(col *collections.Collection) bool {
@@ -237,17 +236,7 @@ func normalizeCodeGraphTopK(k int) int {
 }
 
 func isTestSourcePath(p string) bool {
-	base := strings.ToLower(filepath.Base(p))
-	if strings.HasSuffix(base, "_test.go") ||
-		strings.HasSuffix(base, "_test.rs") ||
-		strings.HasSuffix(base, "_test.py") ||
-		strings.HasPrefix(base, "test_") ||
-		strings.Contains(base, ".test.") ||
-		strings.Contains(base, ".spec.") {
-		return true
-	}
-	norm := "/" + strings.ToLower(filepath.ToSlash(p)) + "/"
-	return strings.Contains(norm, "/test/") || strings.Contains(norm, "/tests/") || strings.Contains(norm, "/__tests__/")
+	return store.IsTestSourcePath(p)
 }
 
 func bareSymbolName(sym string) string {
@@ -392,40 +381,34 @@ func (e *Engine) codeGraphWithOverlay(
 		masked: masked,
 		ov:     ov,
 	}
-	if e.store.RepoEdges != nil {
-		if e.graphCacheEnabled.Load() {
-			csr, csrErr := e.getOrBuildGraphCache(ctx)
-			if csrErr != nil {
-				return resp, csrErr
-			}
-			if csr != nil {
-				if ov == nil || (csr.baseHeadSHA != "" && csr.baseHeadSHA == ov.BaseSHA && csr.baseSyncedAt.Equal(ov.BaseSyncedAt)) {
-					eqc.csr = csr
-					if len(masked) > 0 {
-						eqc.maskedPathID = csr.maskPaths(masked)
-					}
-				}
+	if len(masked) > 0 {
+		maskedIDs := make(map[string]struct{}, len(masked))
+		for p := range masked {
+			maskedIDs[store.EncodeParentID(p)] = struct{}{}
+		}
+		eqc.maskedIDs = maskedIDs
+	}
+	if e.store != nil {
+		if nv, nvErr := e.store.AcquireNativeGraphSnapshot(); nvErr == nil && nv != nil {
+			if nv.HasNativeData() {
+				eqc.nativeView = nv
+				defer func() { _ = nv.Close() }()
+			} else {
+				_ = nv.Close()
 			}
 		}
-		if eqc.csr == nil {
-			if len(masked) > 0 {
-				maskedIDs := make(map[string]struct{}, len(masked))
-				for p := range masked {
-					maskedIDs[store.EncodeParentID(p)] = struct{}{}
-				}
-				eqc.maskedIDs = maskedIDs
-			}
-			eqc.packedV2 = isPackedEdgesV2(e.store.RepoEdges)
-			if eqc.packedV2 {
-				eqc.docCache = make(map[string]*storedCallerEdgesDoc, 64)
-			}
-			view, viewErr := e.store.RepoEdges.OpenCollectionReadView()
-			if viewErr != nil {
-				return resp, viewErr
-			}
-			defer view.Close()
-			eqc.view = view
+	}
+	if eqc.nativeView == nil && e.store != nil && e.store.RepoEdges != nil {
+		eqc.packedV2 = isPackedEdgesV2(e.store.RepoEdges)
+		if eqc.packedV2 {
+			eqc.docCache = make(map[string]*storedCallerEdgesDoc, 64)
 		}
+		view, viewErr := e.store.RepoEdges.OpenCollectionReadView()
+		if viewErr != nil {
+			return resp, viewErr
+		}
+		defer view.Close()
+		eqc.view = view
 	}
 
 	// Fetch target symbol definitions for summary / blast_radius / callees disambiguation.
@@ -831,46 +814,60 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 		}
 	}
 
-	if eqc != nil && eqc.csr != nil {
-		g := eqc.csr
-		appendCSREdges := func(indices []uint32) {
-			for _, idx := range indices {
-				ed := g.edges[idx]
-				if len(eqc.maskedPathID) > 0 {
-					if _, skip := eqc.maskedPathID[ed.pathID]; skip {
-						continue
-					}
-				}
-				calleeName := g.strings[ed.calleeNameID]
-				calleeQual := g.strings[ed.calleeQualID]
-				if !strings.EqualFold(calleeName, bare) && !strings.EqualFold(calleeQual, sym) {
-					continue
-				}
-				if isQualified {
-					qLow := strings.ToLower(calleeQual)
-					if qLow != lowerSym && strings.ToLower(calleeName) != lowerBare {
-						continue
-					}
-				}
-				if !includeTests && ed.isTest {
-					continue
-				}
-				callerQual := g.strings[ed.callerQualID]
-				path := g.strings[ed.pathID]
-				line := int(ed.line)
-				dk := dedupKey{callerQual: callerQual, path: path, line: line}
-				if _, dup := seen[dk]; dup {
-					continue
-				}
-				seen[dk] = struct{}{}
-				out = append(out, g.edgeHit(ed))
+	if eqc != nil && eqc.nativeView != nil {
+		appendNativeEdge := func(ed store.NativeCodeGraphEdge) bool {
+			if ctx.Err() != nil {
+				return false
 			}
+			if !strings.EqualFold(ed.CalleeName, bare) && !strings.EqualFold(ed.CalleeQualifiedName, sym) {
+				return true
+			}
+			if isQualified {
+				qLow := strings.ToLower(ed.CalleeQualifiedName)
+				if qLow != lowerSym && strings.ToLower(ed.CalleeName) != lowerBare {
+					return true
+				}
+			}
+			if !includeTests && ed.IsTest {
+				return true
+			}
+			dk := dedupKey{callerQual: ed.CallerQualifiedName, path: ed.Path, line: ed.Line}
+			if _, dup := seen[dk]; dup {
+				return true
+			}
+			seen[dk] = struct{}{}
+			out = append(out, CodeGraphEdgeHit{
+				CallerName:          ed.CallerName,
+				CallerQualifiedName: ed.CallerQualifiedName,
+				CallerKind:          ed.CallerKind,
+				CallerStartLine:     ed.CallerStartLine,
+				CallerEndLine:       ed.CallerEndLine,
+				CalleeName:          ed.CalleeName,
+				CalleeQualifiedName: ed.CalleeQualifiedName,
+				Kind:                "calls",
+				Lang:                ed.Lang,
+				Path:                ed.Path,
+				Line:                ed.Line,
+				Snippet:             ed.Snippet,
+				IsTest:              ed.IsTest,
+				Hop:                 1,
+			})
+			return true
 		}
-		nonTestIdx, testIdx := g.callerEdgeIndices(lowerBare)
-		appendCSREdges(nonTestIdx)
+		if err := eqc.nativeView.ScanCallers(lowerBare, false, eqc.maskedIDs, appendNativeEdge); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		appendFiltered(ovNonTest)
 		if includeTests && (maxResults <= 0 || len(out) < maxResults) {
-			appendCSREdges(testIdx)
+			if err := eqc.nativeView.ScanTestCallers(lowerBare, eqc.maskedIDs, appendNativeEdge); err != nil {
+				return nil, err
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			appendFiltered(ovTest)
 		}
 	} else if eqc != nil && eqc.packedV2 && e.store != nil && e.store.RepoEdges != nil && eqc.view != nil {
@@ -968,38 +965,49 @@ func (e *Engine) lookupCallees(ctx context.Context, sym, pathFilter string, eqc 
 		line       int
 	}
 
-	if eqc != nil && eqc.csr != nil {
-		g := eqc.csr
-		indices := g.calleeEdgeIndices(lowerBare)
-		seen := make(map[dedupKey]struct{}, len(indices))
-		out := make([]CodeGraphEdgeHit, 0, len(indices))
-		for _, idx := range indices {
-			ed := g.edges[idx]
-			if len(eqc.maskedPathID) > 0 {
-				if _, skip := eqc.maskedPathID[ed.pathID]; skip {
-					continue
-				}
+	if eqc != nil && eqc.nativeView != nil {
+		seen := make(map[dedupKey]struct{}, 16)
+		out := make([]CodeGraphEdgeHit, 0, 16)
+		if err := eqc.nativeView.ScanCallees(lowerBare, eqc.maskedIDs, func(ed store.NativeCodeGraphEdge) bool {
+			if ctx.Err() != nil {
+				return false
 			}
-			callerQual := g.strings[ed.callerQualID]
-			callerName := g.strings[ed.callerNameID]
-			if isQualified && !strings.EqualFold(callerQual, sym) {
-				continue
+			if isQualified && !strings.EqualFold(ed.CallerQualifiedName, sym) {
+				return true
 			}
-			if !isQualified && !strings.EqualFold(callerName, bare) {
-				continue
+			if !isQualified && !strings.EqualFold(ed.CallerName, bare) {
+				return true
 			}
-			path := g.strings[ed.pathID]
-			if !matchesPathFilter(path, pathFilter) {
-				continue
+			if !matchesPathFilter(ed.Path, pathFilter) {
+				return true
 			}
-			calleeQual := g.strings[ed.calleeQualID]
-			line := int(ed.line)
-			dk := dedupKey{calleeQual: calleeQual, path: path, line: line}
+			dk := dedupKey{calleeQual: ed.CalleeQualifiedName, path: ed.Path, line: ed.Line}
 			if _, dup := seen[dk]; dup {
-				continue
+				return true
 			}
 			seen[dk] = struct{}{}
-			out = append(out, g.edgeHit(ed))
+			out = append(out, CodeGraphEdgeHit{
+				CallerName:          ed.CallerName,
+				CallerQualifiedName: ed.CallerQualifiedName,
+				CallerKind:          ed.CallerKind,
+				CallerStartLine:     ed.CallerStartLine,
+				CallerEndLine:       ed.CallerEndLine,
+				CalleeName:          ed.CalleeName,
+				CalleeQualifiedName: ed.CalleeQualifiedName,
+				Kind:                "calls",
+				Lang:                ed.Lang,
+				Path:                ed.Path,
+				Line:                ed.Line,
+				Snippet:             ed.Snippet,
+				IsTest:              ed.IsTest,
+				Hop:                 1,
+			})
+			return true
+		}); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		if eqc.ov != nil && !eqc.ov.isFastPath() {
 			for _, f := range eqc.ov.Files {

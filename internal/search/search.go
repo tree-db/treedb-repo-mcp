@@ -197,19 +197,9 @@ type UnifiedOptions struct {
 
 // Engine executes searches against a Store using TreeDB text-v2, hybrid, and snippet APIs.
 type Engine struct {
-	store             *store.Store
-	enclosingSpan     atomic.Pointer[EnclosingSpanFunc]
-	overlays          *commitOverlayCache
-	graphCacheEnabled atomic.Bool
-	graphCacheGen     atomic.Uint64
-	graphBuildMu      sync.Mutex
-	graphCacheMu      sync.RWMutex
-	graphCache        *csrCallGraph
-	textCacheEnabled  atomic.Bool
-	textCacheGen      atomic.Uint64
-	textBuildMu       sync.Mutex
-	textCacheMu       sync.RWMutex
-	textCache         *textHotIndex
+	store         *store.Store
+	enclosingSpan atomic.Pointer[EnclosingSpanFunc]
+	overlays      *commitOverlayCache
 }
 
 func NewEngine(st *store.Store) *Engine {
@@ -2011,24 +2001,6 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	maxPerParent := opts.MaxPerParent
 	if maxPerParent <= 0 {
 		maxPerParent = 2
-	}
-	if e.textCacheEnabled.Load() && col == e.store.RepoChunks && !opts.Explain {
-		idx, idxErr := e.getOrBuildTextCache(ctx)
-		if idxErr != nil {
-			return resp, idxErr
-		}
-		if idx != nil {
-			ov := opts.internalOverlay
-			if ov == nil || (idx.baseHeadSHA != "" && idx.baseHeadSHA == ov.BaseSHA && idx.baseSyncedAt.Equal(ov.BaseSyncedAt)) {
-				hotResp, handled, hotErr := e.phraseSearchHotIndex(ctx, idx, opts, effSlop, topK, maxPerParent, start)
-				if hotErr != nil {
-					return resp, hotErr
-				}
-				if handled {
-					return hotResp, nil
-				}
-			}
-		}
 	}
 	needsPostFilter := opts.BodyOnly || opts.ExactLiteral || opts.DedupeContent
 	reqTopK := topK

@@ -11,8 +11,9 @@ import (
 const SymbolsVersion = "v1"
 
 // EdgesVersion is stored on RepoFileMeta so incremental SyncRepo detects
-// outdated or missing AST call-graph extractions and backfills repo_edges cleanly.
-const EdgesVersion = "v2"
+// outdated or missing AST call-graph extractions and backfills native TreeDB
+// adjacency edges cleanly.
+const EdgesVersion = "v3"
 
 // MaxSourceBytes caps per-file AST parsing to avoid spending excessive CPU or
 // memory on giant generated/minified source blobs.

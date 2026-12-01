@@ -704,7 +704,6 @@ func OverlayCaller(s *Store) {
 
 	uncached := search.NewEngine(st)
 	cached := search.NewEngine(st)
-	cached.EnableGraphCache()
 
 	incFalse := false
 	incTrue := true
@@ -833,9 +832,8 @@ func OldCaller() {
 	}
 
 	eng := search.NewEngine(st)
-	eng.EnableGraphCache()
 
-	// Populate CSR cache.
+	// Query native B+Tree graph.
 	res1, err := eng.CodeGraph(ctx, search.CodeGraphOptions{Symbol: "TargetFn", Mode: "callers"})
 	if err != nil {
 		t.Fatalf("initial CodeGraph: %v", err)
@@ -844,7 +842,7 @@ func OldCaller() {
 		t.Fatalf("expected OldCaller initially, got %+v", res1.Callers)
 	}
 
-	// Mutate repo: remove OldCaller, add NewCaller, sync, and invalidate cache.
+	// Mutate repo: remove OldCaller, add NewCaller, sync.
 	write("pkg/base.go", `package pkg
 
 func TargetFn() {}
@@ -856,7 +854,6 @@ func NewCaller() {
 	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
 		t.Fatalf("second SyncRepo: %v", err)
 	}
-	eng.InvalidateGraphCache()
 
 	res2, err := eng.CodeGraph(ctx, search.CodeGraphOptions{Symbol: "TargetFn", Mode: "callers"})
 	if err != nil {
@@ -907,7 +904,6 @@ func CallerIter%d() {
 			wg.Wait()
 			t.Fatalf("SyncRepo iter %d: %v", iter, err)
 		}
-		eng.InvalidateGraphCache()
 	}
 	close(stopCh)
 	wg.Wait()
@@ -969,9 +965,8 @@ func CallerC1() {
 	}
 
 	eng := search.NewEngine(st)
-	eng.EnableGraphCache()
 
-	// Warm CSR cache at commit C1.
+	// Query at commit C1.
 	res1, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
 		Symbol: "TargetWM",
 		Mode:   "callers",
@@ -984,9 +979,7 @@ func CallerC1() {
 		t.Fatalf("expected CallerC1 at C1, got %+v", res1.Callers)
 	}
 
-	// Commit C2 replacing CallerC1 with CallerC2 and SyncRepo WITHOUT calling
-	// eng.InvalidateGraphCache(), simulating the race window between SyncRepo
-	// updating sync_state and daemon invalidation.
+	// Commit C2 replacing CallerC1 with CallerC2 and SyncRepo.
 	write("pkg/wm.go", `package pkg
 
 func TargetWM() {}
@@ -1057,7 +1050,6 @@ func SameLineCaller() {
 
 	uncached := search.NewEngine(st)
 	cached := search.NewEngine(st)
-	cached.EnableGraphCache()
 
 	opts := search.CodeGraphOptions{
 		Symbol: "SameLineCaller",
@@ -1123,7 +1115,6 @@ func WarmCaller() {
 	}
 
 	eng := search.NewEngine(st)
-	eng.EnableGraphCache()
 
 	res1, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
 		Symbol: "WarmTarget",
@@ -1156,9 +1147,6 @@ func WarmCaller() {
 	if rec2.HeadSHA != rec1.HeadSHA {
 		t.Fatalf("HeadSHA changed on no-op sync: %s != %s", rec2.HeadSHA, rec1.HeadSHA)
 	}
-
-	// Refresh watermark on the warm CSR cache without invalidating it.
-	eng.RefreshGraphCacheWatermark(rec2.HeadSHA, rec2.SyncedAt)
 
 	res2, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
 		Symbol: "WarmTarget",

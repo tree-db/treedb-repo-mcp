@@ -686,43 +686,53 @@ func EntryB() {
 		t.Fatalf("expected EdgesWritten == 5 (true call edge count, not doc count 3), got %d", stats1.EdgesWritten)
 	}
 
-	// Verify per-(file, caller) packed doc IDs are parentID#0 and parentID#1, and imports are excluded.
-	rawA0, err := st.RepoEdges.Get([]byte(store.EncodeParentID("pkg/a.go") + "#0"))
-	if err != nil || len(rawA0) == 0 {
-		t.Fatalf("expected packed repo_edges doc pkg/a.go#0, err=%v len=%d", err, len(rawA0))
+	// Verify native TreeDB B+Tree adjacency keyspace is populated and excludes import edges.
+	if !st.HasNativeCodeGraph() {
+		t.Fatalf("expected HasNativeCodeGraph=true after initial SyncRepo")
 	}
-	rawA1, err := st.RepoEdges.Get([]byte(store.EncodeParentID("pkg/a.go") + "#1"))
-	if err != nil || len(rawA1) == 0 {
-		t.Fatalf("expected packed repo_edges doc pkg/a.go#1, err=%v len=%d", err, len(rawA1))
+	countNativeCallers := func(calleeLower string) []store.NativeCodeGraphEdge {
+		t.Helper()
+		view, err := st.AcquireNativeGraphSnapshot()
+		if err != nil {
+			t.Fatalf("AcquireNativeGraphSnapshot: %v", err)
+		}
+		defer view.Close()
+		var out []store.NativeCodeGraphEdge
+		if err := view.ScanCallers(calleeLower, true, nil, func(e store.NativeCodeGraphEdge) bool {
+			out = append(out, e)
+			return true
+		}); err != nil {
+			t.Fatalf("ScanCallers(%q): %v", calleeLower, err)
+		}
+		return out
 	}
-	var packedA0 struct {
-		CallerName  string   `json:"cn"`
-		CallerLower string   `json:"cl"`
-		Lang        string   `json:"lg"`
-		Path        string   `json:"p"`
-		TopDir      string   `json:"td"`
-		ChunkParent string   `json:"chunk_parent"`
-		Callees     []string `json:"callees"`
-		Calls       map[string][]struct {
-			CalleeName string `json:"n"`
-		} `json:"m"`
+	countNativeCallees := func(callerLower string) []store.NativeCodeGraphEdge {
+		t.Helper()
+		view, err := st.AcquireNativeGraphSnapshot()
+		if err != nil {
+			t.Fatalf("AcquireNativeGraphSnapshot: %v", err)
+		}
+		defer view.Close()
+		var out []store.NativeCodeGraphEdge
+		if err := view.ScanCallees(callerLower, nil, func(e store.NativeCodeGraphEdge) bool {
+			out = append(out, e)
+			return true
+		}); err != nil {
+			t.Fatalf("ScanCallees(%q): %v", callerLower, err)
+		}
+		return out
 	}
-	if err := json.Unmarshal(rawA0, &packedA0); err != nil {
-		t.Fatalf("unmarshal packed repo_edges doc: %v", err)
+
+	entryACallees := countNativeCallees("entrya")
+	if len(entryACallees) != 3 {
+		t.Fatalf("expected 3 callees for entrya, got %d (%+v)", len(entryACallees), entryACallees)
 	}
-	if packedA0.Path != "pkg/a.go" || packedA0.Lang != "go" || packedA0.TopDir != "pkg" || packedA0.ChunkParent != "pkg/a.go" {
-		t.Fatalf("unexpected packed doc header: %+v", packedA0)
-	}
-	totalA0Calls := 0
-	for _, list := range packedA0.Calls {
-		totalA0Calls += len(list)
-	}
-	if packedA0.CallerName != "EntryA" || packedA0.CallerLower != "entrya" || totalA0Calls != 3 {
-		t.Fatalf("unexpected EntryA packed doc: %+v (totalCalls=%d)", packedA0, totalA0Calls)
-	}
-	for _, c := range packedA0.Callees {
-		if c == "fmt" {
-			t.Fatalf("import edge 'fmt' must not be indexed in callees: %v", packedA0.Callees)
+	for _, e := range entryACallees {
+		if e.Path != "pkg/a.go" || e.Lang != "go" || e.TopDir != "pkg" {
+			t.Fatalf("unexpected entrya edge header: %+v", e)
+		}
+		if e.CalleeName == "fmt" {
+			t.Fatalf("import edge 'fmt' must not be indexed in native code graph: %+v", entryACallees)
 		}
 	}
 
@@ -740,17 +750,15 @@ func EntryB() {
 			metaA.EdgesVersion, metaA.EdgeCount, symbols.EdgesVersion)
 	}
 
-	// Verify multi-key callees and scalar caller_lower index lookups.
-	ids, err := st.RepoEdges.FindByIndex("callees", "helperone")
-	if err != nil || len(ids) != 2 {
-		t.Fatalf("FindByIndex(callees, helperone): got %d ids (%v) err=%v, want 2", len(ids), ids, err)
+	// Verify reverse and forward native B+Tree lookups.
+	if callers := countNativeCallers("helperone"); len(callers) != 2 {
+		t.Fatalf("ScanCallers(helperone): got %d (%+v), want 2", len(callers), callers)
 	}
-	callerIDs, err := st.RepoEdges.FindByIndex("caller_lower", "entrya")
-	if err != nil || len(callerIDs) != 1 {
-		t.Fatalf("FindByIndex(caller_lower, entrya): got %d ids (%v) err=%v, want 1", len(callerIDs), callerIDs, err)
+	if callers := countNativeCallers("helpertwo"); len(callers) != 2 {
+		t.Fatalf("ScanCallers(helpertwo): got %d (%+v), want 2", len(callers), callers)
 	}
 
-	// Update pkg/a.go: shrink from 2 caller docs to 1 caller doc with 1 call (verifies DeleteChunkedDocuments removes #1).
+	// Update pkg/a.go: shrink from 4 edges to 1 edge (verifies old native keys are deleted).
 	writeFile("pkg/a.go", `package pkg
 
 func EntryA() {
@@ -766,18 +774,15 @@ func HelperThree() {}
 	if stats2.EdgesWritten != 1 {
 		t.Fatalf("expected EdgesWritten == 1 after updating pkg/a.go, got %d", stats2.EdgesWritten)
 	}
-	if rawA1After, err := st.RepoEdges.Get([]byte(store.EncodeParentID("pkg/a.go") + "#1")); err != nil || len(rawA1After) != 0 {
-		t.Fatalf("expected stale pkg/a.go#1 removed on update, got len=%d err=%v", len(rawA1After), err)
+	if callers := countNativeCallers("helpertwo"); len(callers) != 0 {
+		t.Fatalf("expected helpertwo removed from native graph, got %d", len(callers))
 	}
-	if ids, err := st.RepoEdges.FindByIndex("callees", "helpertwo"); err != nil || len(ids) != 0 {
-		t.Fatalf("expected helpertwo removed from callees index, got %d ids err=%v", len(ids), err)
-	}
-	if ids, err := st.RepoEdges.FindByIndex("callees", "helperthree"); err != nil || len(ids) != 1 {
-		t.Fatalf("expected helperthree in callees index, got %d ids err=%v", len(ids), err)
+	if callers := countNativeCallers("helperthree"); len(callers) != 1 {
+		t.Fatalf("expected helperthree in native graph, got %d", len(callers))
 	}
 
 	// Orphan self-heal: remove pkg/a.go from repo_files_meta, repo_chunks, and repo_symbols,
-	// leaving an orphaned packed doc in repo_edges, then re-sync to trigger ErrDocumentExists + DeleteChunkedDocuments self-heal.
+	// leaving native edges in place, then re-sync to verify idempotent replacement.
 	parentA := [][]byte{[]byte(store.EncodeParentID("pkg/a.go"))}
 	if _, err := st.RepoChunks.DeleteChunkedDocuments(parentA); err != nil {
 		t.Fatalf("delete repo_chunks for orphan self-heal: %v", err)
@@ -796,7 +801,7 @@ func HelperThree() {}
 		t.Fatalf("expected self-heal FilesIndexed=1 EdgesWritten=1, got %+v", statsHeal)
 	}
 
-	// Delete pkg/b.go and verify its packed doc + index entries are removed.
+	// Delete pkg/b.go and verify its native adjacency keys are removed.
 	if err := os.Remove(filepath.Join(repoDir, "pkg/b.go")); err != nil {
 		t.Fatal(err)
 	}
@@ -807,11 +812,8 @@ func HelperThree() {}
 	if statsDel.FilesDeleted != 1 {
 		t.Fatalf("expected FilesDeleted=1, got %+v", statsDel)
 	}
-	if rawB, err := st.RepoEdges.Get([]byte(store.EncodeParentID("pkg/b.go") + "#0")); err != nil || len(rawB) != 0 {
-		t.Fatalf("expected pkg/b.go#0 deleted from repo_edges, got len=%d err=%v", len(rawB), err)
-	}
-	if ids, err := st.RepoEdges.FindByIndex("callees", "helperone"); err != nil || len(ids) != 0 {
-		t.Fatalf("expected helperone index empty after deleting pkg/b.go, got %d ids err=%v", len(ids), err)
+	if callers := countNativeCallers("helperone"); len(callers) != 0 {
+		t.Fatalf("expected helperone empty after deleting pkg/b.go, got %d", len(callers))
 	}
 }
 
