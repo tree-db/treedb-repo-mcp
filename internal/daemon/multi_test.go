@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -157,5 +159,147 @@ func TestMultiDaemonSyncStatusAndLag(t *testing.T) {
 	cancel()
 	if err := <-serveErrCh; err != nil {
 		t.Fatalf("ServeWithReady error: %v", err)
+	}
+}
+
+func TestMultiDaemonRepoAliasesResolutionRegisterAndRemove(t *testing.T) {
+	tmp := t.TempDir()
+	makeRepo := func(dirName string) config.Config {
+		t.Helper()
+		dir := filepath.Join(tmp, dirName)
+		initTestGitRepo(t, dir, map[string]string{
+			"README.md": "# " + dirName + "\n",
+		})
+		cfg, err := config.DefaultConfig(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(tmp, "data-"+dirName)
+		cfg.DisableGitHub = true
+		cfg.DisableWatch = true
+		cfg.GitPollInterval = 0
+		return cfg
+	}
+
+	cfgAstra := makeRepo("astra-work")
+	cfgOther := makeRepo("other-repo")
+	cfgShared := makeRepo("shared-primary")
+
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		AllowRepoAdmin:    true,
+		ManagedMirrorsDir: filepath.Join(tmp, "mirrors"),
+		ManagedDataDir:    filepath.Join(tmp, "managed-data"),
+		Repos: []config.RepoEntry{
+			{Name: "snissn/astra-work", Path: cfgAstra.RepoDir, GitHubRepo: "snissn/astra-work", Aliases: []string{"snissn/kpx-work", "snissn/shared-alias", "org1/astra-work", "snissn/shared-primary"}},
+			{Name: "snissn/other-repo", Path: cfgOther.RepoDir, GitHubRepo: "snissn/other-repo", Aliases: []string{"snissn/shared-alias", "org2/ambig-sfx"}},
+			{Name: "snissn/shared-primary", Path: cfgShared.RepoDir, GitHubRepo: "snissn/shared-primary", Aliases: []string{"org3/ambig-sfx"}},
+		},
+	}
+
+	md, err := NewMultiWithRegistry(regPath, reg, []config.NamedRepoConfig{
+		{Name: "snissn/astra-work", Aliases: []string{"snissn/kpx-work", "snissn/shared-alias", "org1/astra-work", "snissn/shared-primary"}, Config: cfgAstra},
+		{Name: "snissn/other-repo", Aliases: []string{"snissn/shared-alias", "org2/ambig-sfx"}, Config: cfgOther},
+		{Name: "snissn/shared-primary", Aliases: []string{"org3/ambig-sfx"}, Config: cfgShared},
+	}, config.DefaultSocketPath(tmp, "alias.sock", "alias-test"), "", Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer md.Close()
+
+	// 1. Primary exact match (case-insensitive)
+	mr, err := md.GetRepo("SNISSN/ASTRA-WORK")
+	if err != nil || mr.Name != "snissn/astra-work" {
+		t.Fatalf("GetRepo primary = (%v, %v), want snissn/astra-work", mr, err)
+	}
+
+	// 2. Exact alias match (case-insensitive)
+	mr, err = md.GetRepo("SNISSN/KPX-WORK")
+	if err != nil || mr.Name != "snissn/astra-work" {
+		t.Fatalf("GetRepo exact alias = (%v, %v), want snissn/astra-work", mr, err)
+	}
+
+	// 3. Unambiguous suffix match across aliases ("kpx-work")
+	mr, err = md.GetRepo("kpx-work")
+	if err != nil || mr.Name != "snissn/astra-work" {
+		t.Fatalf("GetRepo alias suffix = (%v, %v), want snissn/astra-work", mr, err)
+	}
+
+	// 4. Suffix matching both primary and alias of the SAME repo is deduplicated (unambiguous)
+	mr, err = md.GetRepo("astra-work")
+	if err != nil || mr.Name != "snissn/astra-work" {
+		t.Fatalf("GetRepo dedup suffix = (%v, %v), want snissn/astra-work", mr, err)
+	}
+
+	// 5. Primary-over-alias precedence: "snissn/shared-primary" is primary of repo 3 AND alias of repo 1
+	mr, err = md.GetRepo("snissn/shared-primary")
+	if err != nil || mr.Name != "snissn/shared-primary" {
+		t.Fatalf("GetRepo primary-over-alias = (%v, %v), want snissn/shared-primary", mr, err)
+	}
+
+	// 6. Ambiguous exact alias rejection
+	if _, err := md.GetRepo("snissn/shared-alias"); err == nil || !strings.Contains(err.Error(), "ambiguous repo") {
+		t.Fatalf("expected ambiguous repo error for shared alias, got %v", err)
+	}
+
+	// 7. Ambiguous suffix across aliases rejection
+	if _, err := md.GetRepo("ambig-sfx"); err == nil || !strings.Contains(err.Error(), "ambiguous repo") {
+		t.Fatalf("expected ambiguous repo error for ambig-sfx, got %v", err)
+	}
+
+	// 8. MultiStatus exposes aliases in RepoSummary
+	st := md.MultiStatus()
+	foundAstra := false
+	for _, s := range st.Summaries {
+		if s.Name == "snissn/astra-work" {
+			foundAstra = true
+			want := []string{"snissn/kpx-work", "snissn/shared-alias", "org1/astra-work", "snissn/shared-primary"}
+			if !reflect.DeepEqual(s.Aliases, want) {
+				t.Fatalf("MultiStatus astra-work aliases = %v, want %v", s.Aliases, want)
+			}
+		}
+	}
+	if !foundAstra {
+		t.Fatal("expected snissn/astra-work in MultiStatus summaries")
+	}
+
+	// 9. RegisterRepo with aliased slug returns AlreadyMounted: true without cloning
+	ctx := context.Background()
+	regRes, err := md.RegisterRepo(ctx, RegisterRepoRequest{
+		GitHubRepo: "snissn/kpx-work",
+	})
+	if err != nil {
+		t.Fatalf("RegisterRepo aliased github_repo: %v", err)
+	}
+	if !regRes.AlreadyMounted || regRes.Name != "snissn/astra-work" {
+		t.Fatalf("expected AlreadyMounted=true Name=snissn/astra-work, got %+v", regRes)
+	}
+
+	// Also when Name differs from GitHubRepo and GitHubRepo matches an alias
+	regRes2, err := md.RegisterRepo(ctx, RegisterRepoRequest{
+		Name:       "custom-new-name",
+		GitHubRepo: "snissn/kpx-work",
+	})
+	if err != nil {
+		t.Fatalf("RegisterRepo custom name + aliased github_repo: %v", err)
+	}
+	if !regRes2.AlreadyMounted || regRes2.Name != "snissn/astra-work" {
+		t.Fatalf("expected AlreadyMounted=true Name=snissn/astra-work for ghSlug alias, got %+v", regRes2)
+	}
+
+	// 10. RemoveRepo cleans up aliasToRepos so unmounted repo's aliases no longer resolve,
+	// and previously ambiguous shared alias now resolves cleanly to the remaining repo.
+	if err := md.RemoveRepo(ctx, "snissn/astra-work", true, false); err != nil {
+		t.Fatalf("RemoveRepo astra-work: %v", err)
+	}
+	if _, err := md.GetRepo("snissn/kpx-work"); err == nil {
+		t.Fatal("expected unknown repo for removed alias snissn/kpx-work")
+	}
+	if _, err := md.GetRepo("kpx-work"); err == nil {
+		t.Fatal("expected unknown repo for removed alias suffix kpx-work")
+	}
+	mr, err = md.GetRepo("snissn/shared-alias")
+	if err != nil || mr.Name != "snissn/other-repo" {
+		t.Fatalf("after removing astra-work, snissn/shared-alias = (%v, %v), want snissn/other-repo", mr, err)
 	}
 }

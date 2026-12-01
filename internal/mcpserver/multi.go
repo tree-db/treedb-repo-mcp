@@ -39,11 +39,12 @@ type DynamicMultiController interface {
 
 // RepoTarget binds a named repository's Store, Search Engine, Memory Service, and optional SyncController.
 type RepoTarget struct {
-	Name   string
-	Store  *store.Store
-	Engine *search.Engine
-	Memory *memory.Service
-	Ctrl   SyncController
+	Name    string
+	Aliases []string
+	Store   *store.Store
+	Engine  *search.Engine
+	Memory  *memory.Service
+	Ctrl    SyncController
 }
 
 // NewMulti creates an MCP Server that routes queries across multiple mounted repositories.
@@ -74,12 +75,17 @@ func NewMulti(targets []RepoTarget, multiCtrl MultiSyncController) (*Server, err
 			memSvc = memory.NewService(t.Store)
 		}
 		byLower[lower] = len(norm)
+		var aliases []string
+		if len(t.Aliases) > 0 {
+			aliases = append([]string(nil), t.Aliases...)
+		}
 		norm = append(norm, RepoTarget{
-			Name:   name,
-			Store:  t.Store,
-			Engine: eng,
-			Memory: memSvc,
-			Ctrl:   t.Ctrl,
+			Name:    name,
+			Aliases: aliases,
+			Store:   t.Store,
+			Engine:  eng,
+			Memory:  memSvc,
+			Ctrl:    t.Ctrl,
 		})
 	}
 	srv := &Server{
@@ -106,12 +112,17 @@ func NewMultiFromDaemon(md *daemon.MultiDaemon) (*Server, error) {
 	mounted := md.Repos()
 	targets := make([]RepoTarget, 0, len(mounted))
 	for _, mr := range mounted {
+		var aliases []string
+		if len(mr.Aliases) > 0 {
+			aliases = append([]string(nil), mr.Aliases...)
+		}
 		targets = append(targets, RepoTarget{
-			Name:   mr.Name,
-			Store:  mr.Store,
-			Engine: mr.Engine,
-			Memory: mr.Memory,
-			Ctrl:   mr.Daemon,
+			Name:    mr.Name,
+			Aliases: aliases,
+			Store:   mr.Store,
+			Engine:  mr.Engine,
+			Memory:  mr.Memory,
+			Ctrl:    mr.Daemon,
 		})
 	}
 	return NewMulti(targets, md)
@@ -131,12 +142,17 @@ func (s *Server) allTargets() []RepoTarget {
 			if memSvc == nil && mr.Store != nil {
 				memSvc = memory.NewService(mr.Store)
 			}
+			var aliases []string
+			if len(mr.Aliases) > 0 {
+				aliases = append([]string(nil), mr.Aliases...)
+			}
 			out = append(out, RepoTarget{
-				Name:   mr.Name,
-				Store:  mr.Store,
-				Engine: mr.Engine,
-				Memory: memSvc,
-				Ctrl:   mr.Daemon,
+				Name:    mr.Name,
+				Aliases: aliases,
+				Store:   mr.Store,
+				Engine:  mr.Engine,
+				Memory:  memSvc,
+				Ctrl:    mr.Daemon,
 			})
 		}
 		return out
@@ -202,20 +218,53 @@ func (s *Server) resolveOneTarget(requested string) (RepoTarget, error) {
 			return s.targets[idx], nil
 		}
 	}
-	// Exact case-insensitive match first, then unambiguous GitHubRepo or "/<req>" suffix match.
+	// Resolution precedence:
+	// 1. Exact case-insensitive primary name.
+	// 2. Exact case-insensitive alias.
+	// 3. Exact case-insensitive GitHubRepo.
+	// 4. Unambiguous "/<req>" suffix across primary names and aliases.
+	var aliasMatches []RepoTarget
 	var ghMatches []RepoTarget
 	var suffixMatches []RepoTarget
+	suffix := "/" + lower
 	for _, t := range targets {
 		tl := strings.ToLower(t.Name)
 		if tl == lower {
 			return t, nil
 		}
+		aliasExact := false
+		suffixMatched := strings.HasSuffix(tl, suffix)
+		for _, alias := range t.Aliases {
+			al := strings.ToLower(strings.TrimSpace(alias))
+			if al == "" {
+				continue
+			}
+			if al == lower {
+				aliasExact = true
+			}
+			if !suffixMatched && strings.HasSuffix(al, suffix) {
+				suffixMatched = true
+			}
+		}
+		if aliasExact {
+			aliasMatches = append(aliasMatches, t)
+		}
 		if t.Store != nil && strings.EqualFold(strings.TrimSpace(t.Store.Config().GitHubRepo), req) {
 			ghMatches = append(ghMatches, t)
 		}
-		if strings.HasSuffix(tl, "/"+lower) {
+		if suffixMatched {
 			suffixMatches = append(suffixMatches, t)
 		}
+	}
+	if len(aliasMatches) == 1 {
+		return aliasMatches[0], nil
+	}
+	if len(aliasMatches) > 1 {
+		names := make([]string, len(aliasMatches))
+		for i, m := range aliasMatches {
+			names[i] = m.Name
+		}
+		return RepoTarget{}, fmt.Errorf("ambiguous repo %q matches %s; specify full name", requested, strings.Join(names, ", "))
 	}
 	if len(ghMatches) == 1 {
 		return ghMatches[0], nil
@@ -965,7 +1014,11 @@ func (s *Server) buildMultiStatusReport() daemon.MultiStatusReport {
 		} else {
 			rep = daemon.BuildStatusReport(t.Store, nil)
 		}
-		summaries[i] = daemon.ComputeRepoSummary(t.Name, rep)
+		sum := daemon.ComputeRepoSummary(t.Name, rep)
+		if len(t.Aliases) > 0 {
+			sum.Aliases = append([]string(nil), t.Aliases...)
+		}
+		summaries[i] = sum
 		reposMap[t.Name] = rep
 	}
 	overall := "green"

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -362,5 +363,143 @@ func TestMultiRepoCommitPinnedMCPQuery(t *testing.T) {
 	}
 	if !strings.Contains(txt, `"active": false`) {
 		t.Fatalf("expected active: false after invalidate, got: %s", txt)
+	}
+}
+
+func TestMultiRepoMCPAliasesAndListRepos(t *testing.T) {
+	tmp := t.TempDir()
+	repoAstra := filepath.Join(tmp, "astra-work")
+	repoOther := filepath.Join(tmp, "other")
+	if err := os.MkdirAll(repoAstra, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoOther, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoAstra, "planner.go"), []byte("package astra\n\nfunc AstraKernelPlan() string { return \"kpx_alias_token\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoOther, "other.go"), []byte("package other\n\nfunc OtherHelper() string { return \"other_token\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgAstra, err := config.DefaultConfig(repoAstra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgAstra.DataDir = filepath.Join(tmp, "data-astra")
+	cfgAstra.DisableGitHub = true
+	cfgAstra.DisableWatch = true
+	cfgAstra.GitPollInterval = 0
+
+	cfgOther, err := config.DefaultConfig(repoOther)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgOther.DataDir = filepath.Join(tmp, "data-other")
+	cfgOther.DisableGitHub = true
+	cfgOther.DisableWatch = true
+	cfgOther.GitPollInterval = 0
+
+	md, err := daemon.NewMulti([]config.NamedRepoConfig{
+		{Name: "snissn/astra-work", Aliases: []string{"snissn/kpx-work", "snissn/shared-alias"}, Config: cfgAstra},
+		{Name: "snissn/other", Aliases: []string{"snissn/shared-alias"}, Config: cfgOther},
+	}, config.DefaultSocketPath(tmp, "mcp-alias.sock", "mcp-alias"), "", daemon.Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+	defer md.Close()
+
+	if _, err := md.TriggerSyncAll(context.Background(), true, false, false); err != nil {
+		t.Fatalf("TriggerSyncAll: %v", err)
+	}
+
+	srv, err := NewMultiFromDaemon(md)
+	if err != nil {
+		t.Fatalf("NewMultiFromDaemon: %v", err)
+	}
+
+	// 1. list_repos exposes aliases on snissn/astra-work
+	txt, isErr := callToolJSON(t, srv, "list_repos", nil)
+	if isErr {
+		t.Fatalf("list_repos error: %s", txt)
+	}
+	var listResp struct {
+		Repos []daemon.RepoSummary `json:"repos"`
+	}
+	if err := json.Unmarshal([]byte(txt), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Repos) != 2 {
+		t.Fatalf("expected 2 repos, got %d", len(listResp.Repos))
+	}
+	wantAliases := []string{"snissn/kpx-work", "snissn/shared-alias"}
+	if !reflect.DeepEqual(listResp.Repos[0].Aliases, wantAliases) {
+		t.Fatalf("list_repos aliases = %v, want %v", listResp.Repos[0].Aliases, wantAliases)
+	}
+
+	// 2. search_code(repo="snissn/kpx-work") resolves via exact alias
+	txt, isErr = callToolJSON(t, srv, "search_code", map[string]any{
+		"repo":  "snissn/kpx-work",
+		"query": "AstraKernelPlan",
+	})
+	if isErr {
+		t.Fatalf("search_code exact alias error: %s", txt)
+	}
+	var codeRes search.Response
+	if err := json.Unmarshal([]byte(txt), &codeRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(codeRes.Hits) != 1 || codeRes.Hits[0].Repo != "snissn/astra-work" {
+		t.Fatalf("unexpected exact alias hits: %+v", codeRes.Hits)
+	}
+
+	// 3. search_code(repo="kpx-work") resolves via alias suffix
+	txt, isErr = callToolJSON(t, srv, "search_code", map[string]any{
+		"repo":  "kpx-work",
+		"query": "AstraKernelPlan",
+	})
+	if isErr {
+		t.Fatalf("search_code alias suffix error: %s", txt)
+	}
+	codeRes = search.Response{}
+	if err := json.Unmarshal([]byte(txt), &codeRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(codeRes.Hits) != 1 || codeRes.Hits[0].Repo != "snissn/astra-work" {
+		t.Fatalf("unexpected alias suffix hits: %+v", codeRes.Hits)
+	}
+
+	// 4. Ambiguous alias returns an error
+	txt, isErr = callToolJSON(t, srv, "search_code", map[string]any{
+		"repo":  "snissn/shared-alias",
+		"query": "AstraKernelPlan",
+	})
+	if !isErr || !strings.Contains(txt, "ambiguous repo") {
+		t.Fatalf("expected ambiguous repo error, got isErr=%v txt=%q", isErr, txt)
+	}
+
+	// 5. Non-multiCtrl fallback Server.buildMultiStatusReport also exposes aliases in list_repos
+	mounted := md.Repos()
+	fallbackSrv, err := NewMulti([]RepoTarget{
+		{Name: mounted[0].Name, Aliases: mounted[0].Aliases, Store: mounted[0].Store, Engine: mounted[0].Engine, Memory: mounted[0].Memory, Ctrl: mounted[0].Daemon},
+		{Name: mounted[1].Name, Aliases: mounted[1].Aliases, Store: mounted[1].Store, Engine: mounted[1].Engine, Memory: mounted[1].Memory, Ctrl: mounted[1].Daemon},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti fallback: %v", err)
+	}
+	txt, isErr = callToolJSON(t, fallbackSrv, "list_repos", nil)
+	if isErr {
+		t.Fatalf("fallback list_repos error: %s", txt)
+	}
+	listResp.Repos = nil
+	if err := json.Unmarshal([]byte(txt), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Repos) != 2 || !reflect.DeepEqual(listResp.Repos[0].Aliases, wantAliases) {
+		t.Fatalf("fallback list_repos aliases = %+v, want %v", listResp.Repos, wantAliases)
+	}
+	if tgt, err := fallbackSrv.resolveOneTarget("kpx-work"); err != nil || tgt.Name != "snissn/astra-work" {
+		t.Fatalf("fallback resolveOneTarget(kpx-work) = (%+v, %v), want snissn/astra-work", tgt, err)
 	}
 }

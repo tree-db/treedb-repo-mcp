@@ -28,35 +28,36 @@ import (
 
 // RepoSummary is a concise freshness and health snapshot for one mounted repository.
 type RepoSummary struct {
-	Name                 string  `json:"name"`
-	RepoDir              string  `json:"repo_dir"`
-	GitHubRepo           string  `json:"github_repo,omitempty"`
-	HeadSHA              string  `json:"head_sha,omitempty"`
-	IndexedSHA           string  `json:"indexed_sha,omitempty"`
-	LagCommits           int     `json:"lag_commits"`
-	LagUnknown           bool    `json:"lag_unknown,omitempty"`
-	WatcherState         string  `json:"watcher_state"` // "watching", "degraded", "disabled", "stopped"
-	LastGitPoll          string  `json:"last_git_poll,omitempty"`
-	LastRepoSync         string  `json:"last_repo_sync,omitempty"`
-	LastGitHubPol        string  `json:"last_gh_poll,omitempty"`
-	DiskMiB              float64 `json:"disk_mib"`
-	FilesIndexed         int     `json:"files_indexed"`
-	SymbolCount          int     `json:"symbol_count"`
-	Health               string  `json:"health"` // "green", "syncing", "stale", "error"
-	HealthReason         string  `json:"health_reason,omitempty"`
-	Pinned               bool    `json:"pinned"`
-	AutoManaged          bool    `json:"auto_managed,omitempty"`
-	AddedAt              string  `json:"added_at,omitempty"`
-	AddedBy              string  `json:"added_by,omitempty"`
-	LastUsedAt           string  `json:"last_used_at,omitempty"`
-	IdleDays             float64 `json:"idle_days,omitempty"`
-	Queries24h           int     `json:"queries_24h,omitempty"`
-	TotalQueries         int64   `json:"total_queries,omitempty"`
-	EmbeddingState       string  `json:"embedding_state,omitempty"` // "disabled", "pending", "backfilling", "ready", "error"
-	EmbeddingProgressPct float64 `json:"embedding_progress_pct,omitempty"`
-	EmbeddingChunksDone  int     `json:"embedding_chunks_done,omitempty"`
-	EmbeddingChunksTotal int     `json:"embedding_chunks_total,omitempty"`
-	EmbeddingError       string  `json:"embedding_error,omitempty"`
+	Name                 string   `json:"name"`
+	RepoDir              string   `json:"repo_dir"`
+	GitHubRepo           string   `json:"github_repo,omitempty"`
+	Aliases              []string `json:"aliases,omitempty"`
+	HeadSHA              string   `json:"head_sha,omitempty"`
+	IndexedSHA           string   `json:"indexed_sha,omitempty"`
+	LagCommits           int      `json:"lag_commits"`
+	LagUnknown           bool     `json:"lag_unknown,omitempty"`
+	WatcherState         string   `json:"watcher_state"` // "watching", "degraded", "disabled", "stopped"
+	LastGitPoll          string   `json:"last_git_poll,omitempty"`
+	LastRepoSync         string   `json:"last_repo_sync,omitempty"`
+	LastGitHubPol        string   `json:"last_gh_poll,omitempty"`
+	DiskMiB              float64  `json:"disk_mib"`
+	FilesIndexed         int      `json:"files_indexed"`
+	SymbolCount          int      `json:"symbol_count"`
+	Health               string   `json:"health"` // "green", "syncing", "stale", "error"
+	HealthReason         string   `json:"health_reason,omitempty"`
+	Pinned               bool     `json:"pinned"`
+	AutoManaged          bool     `json:"auto_managed,omitempty"`
+	AddedAt              string   `json:"added_at,omitempty"`
+	AddedBy              string   `json:"added_by,omitempty"`
+	LastUsedAt           string   `json:"last_used_at,omitempty"`
+	IdleDays             float64  `json:"idle_days,omitempty"`
+	Queries24h           int      `json:"queries_24h,omitempty"`
+	TotalQueries         int64    `json:"total_queries,omitempty"`
+	EmbeddingState       string   `json:"embedding_state,omitempty"` // "disabled", "pending", "backfilling", "ready", "error"
+	EmbeddingProgressPct float64  `json:"embedding_progress_pct,omitempty"`
+	EmbeddingChunksDone  int      `json:"embedding_chunks_done,omitempty"`
+	EmbeddingChunksTotal int      `json:"embedding_chunks_total,omitempty"`
+	EmbeddingError       string   `json:"embedding_error,omitempty"`
 }
 
 // MultiStatusReport aggregates health, freshness, and full StatusReport snapshots
@@ -275,6 +276,7 @@ func combineOverallHealth(summaries []RepoSummary) string {
 // MountedRepo represents one isolated repository managed by a MultiDaemon.
 type MountedRepo struct {
 	Name        string
+	Aliases     []string
 	Store       *store.Store
 	Daemon      *Daemon
 	Engine      *search.Engine
@@ -298,9 +300,10 @@ type MultiDaemon struct {
 	opts       Options
 	logf       func(format string, args ...any)
 
-	mu      sync.RWMutex
-	repos   []*MountedRepo
-	byLower map[string]*MountedRepo
+	mu           sync.RWMutex
+	repos        []*MountedRepo
+	byLower      map[string]*MountedRepo
+	aliasToRepos map[string][]*MountedRepo
 
 	regMu        sync.Mutex
 	registryPath string
@@ -344,6 +347,7 @@ func NewMultiWithRegistry(registryPath string, reg config.RegistryConfig, config
 		logf:           logf,
 		repos:          make([]*MountedRepo, 0, len(configs)),
 		byLower:        make(map[string]*MountedRepo, len(configs)),
+		aliasToRepos:   make(map[string][]*MountedRepo),
 		registryPath:   strings.TrimSpace(registryPath),
 		regConfig:      reg,
 		backfillCh:     make(chan string, 128),
@@ -386,15 +390,103 @@ func NewMultiWithRegistry(registryPath string, reg config.RegistryConfig, config
 			return nil, err
 		}
 		lower := strings.ToLower(mr.Name)
+		md.mu.Lock()
 		if _, dup := md.byLower[lower]; dup {
+			md.mu.Unlock()
 			_ = mr.Store.Close()
 			_ = md.Close()
 			return nil, fmt.Errorf("multi-daemon: duplicate repository name %q", mr.Name)
 		}
 		md.repos = append(md.repos, mr)
 		md.byLower[lower] = mr
+		md.registerAliasesLocked(mr)
+		md.mu.Unlock()
 	}
 	return md, nil
+}
+
+func normalizeMountedAliases(raw []string, name string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	nameLower := strings.ToLower(strings.TrimSpace(name))
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, a := range raw {
+		a = strings.TrimSpace(a)
+		if a == "" {
+			continue
+		}
+		lower := strings.ToLower(a)
+		if lower == nameLower {
+			continue
+		}
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		out = append(out, a)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (m *MultiDaemon) registerAliasesLocked(mr *MountedRepo) {
+	if mr == nil {
+		return
+	}
+	if m.aliasToRepos == nil {
+		m.aliasToRepos = make(map[string][]*MountedRepo)
+	}
+	for _, alias := range mr.Aliases {
+		lower := strings.ToLower(strings.TrimSpace(alias))
+		if lower == "" {
+			continue
+		}
+		existing := m.aliasToRepos[lower]
+		dup := false
+		for _, r := range existing {
+			if r == mr {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			m.aliasToRepos[lower] = append(existing, mr)
+		}
+	}
+}
+
+func (m *MultiDaemon) unregisterAliasesLocked(mr *MountedRepo) {
+	if mr == nil || len(m.aliasToRepos) == 0 {
+		return
+	}
+	for _, alias := range mr.Aliases {
+		lower := strings.ToLower(strings.TrimSpace(alias))
+		if lower == "" {
+			continue
+		}
+		list := m.aliasToRepos[lower]
+		if len(list) == 0 {
+			continue
+		}
+		kept := list[:0]
+		for _, r := range list {
+			if r != mr {
+				kept = append(kept, r)
+			}
+		}
+		for i := len(kept); i < len(list); i++ {
+			list[i] = nil
+		}
+		if len(kept) == 0 {
+			delete(m.aliasToRepos, lower)
+		} else {
+			m.aliasToRepos[lower] = kept
+		}
+	}
 }
 
 func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo, error) {
@@ -420,6 +512,7 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 	}
 	mr := &MountedRepo{
 		Name:        name,
+		Aliases:     normalizeMountedAliases(item.Aliases, name),
 		Store:       st,
 		Daemon:      d,
 		Engine:      d.Engine(),
@@ -477,6 +570,7 @@ func (m *MultiDaemon) Close() error {
 	repos := append([]*MountedRepo(nil), m.repos...)
 	m.repos = nil
 	m.byLower = make(map[string]*MountedRepo)
+	m.aliasToRepos = make(map[string][]*MountedRepo)
 	m.mu.Unlock()
 
 	var errs []error
@@ -759,8 +853,17 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		}
 	}
 
-	// If already mounted, touch usage and optionally update pin state.
-	if existing, err := m.resolveRepoHTTP(name); err == nil && existing != nil {
+	// If already mounted (matching primary name or alias via name or github_repo),
+	// touch usage and optionally update pin state instead of cloning a duplicate.
+	var existing *MountedRepo
+	if mr, err := m.resolveRepoHTTP(name); err == nil && mr != nil {
+		existing = mr
+	} else if ghSlug != "" && !strings.EqualFold(ghSlug, name) {
+		if mr, err := m.resolveRepoHTTP(ghSlug); err == nil && mr != nil {
+			existing = mr
+		}
+	}
+	if existing != nil {
 		if m.control != nil {
 			m.control.TouchRepo(existing.Name, req.AddedBy, "register_repo")
 		}
@@ -894,6 +997,7 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	}
 	m.repos = append(m.repos, mr)
 	m.byLower[lower] = mr
+	m.registerAliasesLocked(mr)
 	m.mu.Unlock()
 
 	// Persist to repos.toml atomically.
@@ -1019,6 +1123,7 @@ func (m *MultiDaemon) RemoveRepo(_ context.Context, name string, force, deleteDa
 	// Remove from active routing maps first so new queries stop targeting it.
 	m.mu.Lock()
 	delete(m.byLower, strings.ToLower(mr.Name))
+	m.unregisterAliasesLocked(mr)
 	kept := make([]*MountedRepo, 0, len(m.repos))
 	for _, r := range m.repos {
 		if r != mr {
@@ -1176,6 +1281,9 @@ func (m *MultiDaemon) MultiStatus() MultiStatusReport {
 			defer wg.Done()
 			rep := mr.Daemon.Status()
 			sum := ComputeRepoSummary(mr.Name, rep)
+			if len(mr.Aliases) > 0 {
+				sum.Aliases = append([]string(nil), mr.Aliases...)
+			}
 			sum.Pinned = mr.Pinned
 			sum.AutoManaged = mr.AutoManaged
 			if !mr.AddedAt.IsZero() {
@@ -1373,15 +1481,40 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 
 func (m *MultiDaemon) resolveRepoHTTP(qRepo string) (*MountedRepo, error) {
 	lower := strings.ToLower(strings.TrimSpace(qRepo))
+	if lower == "" {
+		return nil, fmt.Errorf("unknown repo %q", qRepo)
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	// 1. Exact case-insensitive primary name.
 	if mr, ok := m.byLower[lower]; ok {
 		return mr, nil
 	}
+	// 2. Exact case-insensitive alias.
+	if matches := m.aliasToRepos[lower]; len(matches) == 1 {
+		return matches[0], nil
+	} else if len(matches) > 1 {
+		return nil, fmt.Errorf("ambiguous repo %q", qRepo)
+	}
+	// 3. Unambiguous "/<suffix>" match across primary names and aliases.
 	var suffixMatches []*MountedRepo
+	seen := make(map[*MountedRepo]struct{})
+	suffix := "/" + lower
 	for _, mr := range m.repos {
-		if strings.HasSuffix(strings.ToLower(mr.Name), "/"+lower) {
-			suffixMatches = append(suffixMatches, mr)
+		matched := strings.HasSuffix(strings.ToLower(mr.Name), suffix)
+		if !matched {
+			for _, alias := range mr.Aliases {
+				if strings.HasSuffix(strings.ToLower(alias), suffix) {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			if _, dup := seen[mr]; !dup {
+				seen[mr] = struct{}{}
+				suffixMatches = append(suffixMatches, mr)
+			}
 		}
 	}
 	if len(suffixMatches) == 1 {
