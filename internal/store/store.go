@@ -46,6 +46,20 @@ const (
 // vector-enabled store and is waiting for background GPU embedding backfill.
 var ErrEmbeddingBackfillPending = errors.New("embedding backfill in progress")
 
+// IsReopenRequiredError reports whether err indicates TreeDB entered
+// command-WAL recovery-required / reopen-required state and must be closed and
+// reopened read-write before subsequent operations can proceed.
+func IsReopenRequiredError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, backenddb.ErrRecoveryRequired) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "reopen required") || strings.Contains(msg, "collectionwal: recovery required")
+}
+
 // ConservativeStopWords filters only ultra-high-frequency English glue words
 // while preserving single letters and scientific/code tokens (e.g. a, e, s, h,
 // x, z, e0, e1, sb18, no, not, in, on, or, and).

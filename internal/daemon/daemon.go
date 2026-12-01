@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -22,6 +23,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/localembed"
+	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -84,11 +86,21 @@ type SyncResult struct {
 
 // BuildStatusReport builds a StatusReport from any Store (RW daemon or RO direct).
 func BuildStatusReport(st *store.Store, rt *DaemonRuntimeStatus) StatusReport {
+	if st == nil {
+		return StatusReport{Daemon: rt}
+	}
 	cols, _ := st.StorageSummaries()
 	return buildStatusReportWithStorage(st, rt, cols, st.DiskUsageBytes())
 }
 
 func buildStatusReportWithStorage(st *store.Store, rt *DaemonRuntimeStatus, cols []store.IndexStorageSummary, diskBytes int64) StatusReport {
+	if st == nil {
+		return StatusReport{
+			DiskUsageBytes: diskBytes,
+			Collections:    cols,
+			Daemon:         rt,
+		}
+	}
 	cfg := st.Config()
 	rep := StatusReport{
 		RepoDir:        cfg.RepoDir,
@@ -118,16 +130,34 @@ func buildStatusReportWithStorage(st *store.Store, rt *DaemonRuntimeStatus, cols
 	return rep
 }
 
+const defaultReopenCooldown = 5 * time.Second
+
+type daemonRuntime struct {
+	store  *store.Store
+	engine *search.Engine
+	mem    *memory.Service
+}
+
 // Daemon owns the single read-write TreeDB Store for one repository, runs
 // realtime filesystem watching + periodic GitHub polling + TreeDB maintenance,
 // and exposes MCP and health HTTP endpoints over a Unix socket and optional TCP addr.
 type Daemon struct {
-	cfg        config.Config
-	store      *store.Store
-	engine     *search.Engine
-	ghClient   *ingest.GitHubClient
-	logf       func(format string, args ...any)
-	syncRepoFn func(context.Context, *store.Store, ingest.RepoSyncOptions) (ingest.RepoSyncStats, error)
+	cfg             config.Config
+	storeMu         sync.RWMutex
+	closed          bool
+	runtime         *daemonRuntime
+	ghClient        *ingest.GitHubClient
+	logf            func(format string, args ...any)
+	syncRepoFn      func(context.Context, *store.Store, ingest.RepoSyncOptions) (ingest.RepoSyncStats, error)
+	syncRepoPathsFn func(context.Context, *store.Store, []string, ingest.RepoSyncOptions) (ingest.RepoSyncStats, error)
+	syncGitHubFn    func(context.Context, *store.Store, *ingest.GitHubClient, bool, ingest.GitHubSyncOptions) (ingest.GitHubSyncStats, error)
+	maintainFn      func(context.Context, *store.Store, bool, bool) (collections.TextIndexMaintenanceManagerStats, error)
+
+	reopenCooldown    time.Duration
+	nowFn             func() time.Time
+	openStoreFn       func(config.Config, bool) (*store.Store, error)
+	lastReopenAttempt time.Time // protected by syncMu
+	storeNeedsReopen  atomic.Bool
 
 	gitPollMu sync.Mutex
 	syncMu    sync.Mutex
@@ -191,19 +221,256 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 		}
 	}
 	eng := search.NewEngine(st)
+	memSvc := memory.NewService(st)
 	return &Daemon{
-		cfg:        cfg,
-		store:      st,
-		engine:     eng,
-		ghClient:   ghClient,
-		logf:       logf,
-		syncRepoFn: ingest.SyncRepo,
-		startedAt:  time.Now().UTC(),
+		cfg: cfg,
+		runtime: &daemonRuntime{
+			store:  st,
+			engine: eng,
+			mem:    memSvc,
+		},
+		ghClient:       ghClient,
+		logf:           logf,
+		syncRepoFn:     ingest.SyncRepo,
+		reopenCooldown: defaultReopenCooldown,
+		nowFn:          time.Now,
+		openStoreFn:    store.Open,
+		startedAt:      time.Now().UTC(),
 	}, nil
 }
 
-func (d *Daemon) Store() *store.Store    { return d.store }
-func (d *Daemon) Engine() *search.Engine { return d.engine }
+func (d *Daemon) runtimeSnapshot() *daemonRuntime {
+	if d == nil {
+		return nil
+	}
+	d.storeMu.RLock()
+	rt := d.runtime
+	d.storeMu.RUnlock()
+	return rt
+}
+
+func (d *Daemon) Store() *store.Store {
+	if rt := d.runtimeSnapshot(); rt != nil {
+		return rt.store
+	}
+	return nil
+}
+
+func (d *Daemon) Engine() *search.Engine {
+	if rt := d.runtimeSnapshot(); rt != nil {
+		return rt.engine
+	}
+	return nil
+}
+
+func (d *Daemon) Memory() *memory.Service {
+	if rt := d.runtimeSnapshot(); rt != nil {
+		return rt.mem
+	}
+	return nil
+}
+
+func (d *Daemon) Config() config.Config {
+	if d == nil {
+		return config.Config{}
+	}
+	return d.cfg
+}
+
+// Close closes the currently active TreeDB Store and prevents future reopens.
+// Close is idempotent.
+func (d *Daemon) Close() error {
+	if d == nil {
+		return nil
+	}
+	d.storeMu.Lock()
+	d.closed = true
+	var oldStore *store.Store
+	if d.runtime != nil {
+		oldStore = d.runtime.store
+	}
+	d.runtime = &daemonRuntime{}
+	d.storeMu.Unlock()
+	if oldStore != nil {
+		return oldStore.Close()
+	}
+	return nil
+}
+
+// IsClosed reports whether the daemon has been closed.
+func (d *Daemon) IsClosed() bool {
+	if d == nil {
+		return true
+	}
+	d.storeMu.RLock()
+	closed := d.closed
+	d.storeMu.RUnlock()
+	return closed
+}
+
+func (d *Daemon) now() time.Time {
+	if d != nil && d.nowFn != nil {
+		return d.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (d *Daemon) openStore(cfg config.Config, readOnly bool) (*store.Store, error) {
+	if d != nil && d.openStoreFn != nil {
+		return d.openStoreFn(cfg, readOnly)
+	}
+	return store.Open(cfg, readOnly)
+}
+
+func (d *Daemon) invalidateStorageCache() {
+	d.storageMu.Lock()
+	d.storageCacheValid = false
+	d.storageMu.Unlock()
+
+	d.stateMu.Lock()
+	d.storageGen++
+	d.stateMu.Unlock()
+}
+
+// recoverStoreLocked closes the active TreeDB store (releasing its exclusive
+// LOCK) and reopens it read-write while holding d.syncMu, enforcing a bounded
+// cooldown between reopen attempts.
+func (d *Daemon) recoverStoreLocked(ctx context.Context) error {
+	d.storeNeedsReopen.Store(true)
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	now := d.now()
+	if d.reopenCooldown > 0 && !d.lastReopenAttempt.IsZero() {
+		if elapsed := now.Sub(d.lastReopenAttempt); elapsed >= 0 && elapsed < d.reopenCooldown {
+			return fmt.Errorf("store reopen cooldown active (%s remaining)", (d.reopenCooldown - elapsed).Round(time.Millisecond))
+		}
+	}
+	d.lastReopenAttempt = now
+
+	d.storeMu.Lock()
+	if d.closed {
+		d.storeMu.Unlock()
+		return errors.New("daemon is closed")
+	}
+	var oldStore *store.Store
+	if d.runtime != nil {
+		oldStore = d.runtime.store
+	}
+	d.runtime = &daemonRuntime{}
+	d.storeMu.Unlock()
+
+	if oldStore != nil {
+		d.logf("[daemon] closing store before reopen due to WAL recovery-required state")
+		if closeErr := oldStore.Close(); closeErr != nil {
+			d.logf("[daemon] close store during reopen warning: %v", closeErr)
+		}
+	}
+
+	newStore, openErr := d.openStore(d.cfg, false)
+	if openErr != nil {
+		d.storeNeedsReopen.Store(true)
+		d.invalidateStorageCache()
+		return fmt.Errorf("reopen store: %w", openErr)
+	}
+
+	newRT := &daemonRuntime{
+		store:  newStore,
+		engine: search.NewEngine(newStore),
+		mem:    memory.NewService(newStore),
+	}
+	d.storeMu.Lock()
+	if d.closed {
+		d.storeMu.Unlock()
+		_ = newStore.Close()
+		return errors.New("daemon is closed")
+	}
+	d.runtime = newRT
+	d.storeMu.Unlock()
+
+	d.storeNeedsReopen.Store(false)
+	d.invalidateStorageCache()
+	d.logf("[daemon] store reopened successfully")
+	return nil
+}
+
+func (d *Daemon) ensureStoreOpenLocked(ctx context.Context) error {
+	if !d.storeNeedsReopen.Load() && d.Store() != nil {
+		return nil
+	}
+	d.storeMu.RLock()
+	closed := d.closed
+	d.storeMu.RUnlock()
+	if closed {
+		return errors.New("daemon is closed")
+	}
+	return d.recoverStoreLocked(ctx)
+}
+
+func (d *Daemon) runStoreWriteLocked(ctx context.Context, fn func(st *store.Store) error) error {
+	if err := d.ensureStoreOpenLocked(ctx); err != nil {
+		return err
+	}
+	st := d.Store()
+	if st == nil {
+		return errors.New("daemon store is unavailable")
+	}
+	err := fn(st)
+	if err == nil || !store.IsReopenRequiredError(err) {
+		return err
+	}
+	d.storeNeedsReopen.Store(true)
+	if recErr := d.recoverStoreLocked(ctx); recErr != nil {
+		return fmt.Errorf("%w (reopen failed: %v)", err, recErr)
+	}
+	st = d.Store()
+	if st == nil {
+		return fmt.Errorf("%w (reopened store is nil)", err)
+	}
+	retryErr := fn(st)
+	if store.IsReopenRequiredError(retryErr) {
+		d.storeNeedsReopen.Store(true)
+	}
+	return retryErr
+}
+
+func (d *Daemon) syncRepo(ctx context.Context, st *store.Store, opts ingest.RepoSyncOptions) (ingest.RepoSyncStats, error) {
+	if d != nil && d.syncRepoFn != nil {
+		return d.syncRepoFn(ctx, st, opts)
+	}
+	return ingest.SyncRepo(ctx, st, opts)
+}
+
+func (d *Daemon) syncRepoPaths(ctx context.Context, st *store.Store, paths []string, opts ingest.RepoSyncOptions) (ingest.RepoSyncStats, error) {
+	if d != nil && d.syncRepoPathsFn != nil {
+		return d.syncRepoPathsFn(ctx, st, paths, opts)
+	}
+	return ingest.SyncRepoPaths(ctx, st, paths, opts)
+}
+
+func (d *Daemon) syncGitHub(ctx context.Context, st *store.Store, client *ingest.GitHubClient, fromCacheOnly bool, opts ingest.GitHubSyncOptions) (ingest.GitHubSyncStats, error) {
+	if d != nil && d.syncGitHubFn != nil {
+		return d.syncGitHubFn(ctx, st, client, fromCacheOnly, opts)
+	}
+	return ingest.SyncGitHubWithOptions(ctx, st, client, fromCacheOnly, opts)
+}
+
+func (d *Daemon) maintainStore(ctx context.Context, st *store.Store, force, compact bool) (collections.TextIndexMaintenanceManagerStats, error) {
+	if d != nil && d.maintainFn != nil {
+		return d.maintainFn(ctx, st, force, compact)
+	}
+	return st.Maintain(ctx, force, compact)
+}
+
+func (d *Daemon) maintainLocked(ctx context.Context, force, compact bool) (collections.TextIndexMaintenanceManagerStats, error) {
+	var stats collections.TextIndexMaintenanceManagerStats
+	err := d.runStoreWriteLocked(ctx, func(st *store.Store) error {
+		var mErr error
+		stats, mErr = d.maintainStore(ctx, st, force, compact)
+		return mErr
+	})
+	return stats, err
+}
 
 // Status returns a snapshot of the daemon and underlying TreeDB store status.
 func (d *Daemon) Status() StatusReport {
@@ -236,8 +503,27 @@ func (d *Daemon) Status() StatusReport {
 		rt.LastMaintain = d.lastMaintain.UTC().Format(time.RFC3339)
 	}
 	d.stateMu.Unlock()
+	st := d.Store()
+	if st == nil {
+		return StatusReport{
+			RepoDir:        d.cfg.RepoDir,
+			GitHubRepo:     d.cfg.GitHubRepo,
+			DataDir:        d.cfg.DataDir,
+			SocketPath:     d.cfg.SocketPath,
+			HTTPAddr:       d.cfg.HTTPAddr,
+			CurrentHeadSHA: ingest.GitHeadSHA(d.cfg.RepoDir),
+			Embedding: EmbeddingStatus{
+				Enabled:    d.cfg.Embedding.Enabled(),
+				Provider:   d.cfg.Embedding.Provider,
+				Model:      d.cfg.Embedding.Model,
+				Dimensions: d.cfg.Embedding.Dimensions,
+			},
+			ManagedEmbedders: localembed.DefaultManager().Status(),
+			Daemon:           rt,
+		}
+	}
 	cols, diskBytes := d.cachedStorageSnapshot()
-	return buildStatusReportWithStorage(d.store, rt, cols, diskBytes)
+	return buildStatusReportWithStorage(st, rt, cols, diskBytes)
 }
 
 func (d *Daemon) currentStorageGen() uint64 {
@@ -248,6 +534,10 @@ func (d *Daemon) currentStorageGen() uint64 {
 }
 
 func (d *Daemon) cachedDiskUsageBytes() int64 {
+	st := d.Store()
+	if st == nil {
+		return 0
+	}
 	d.storageMu.Lock()
 	defer d.storageMu.Unlock()
 
@@ -255,7 +545,7 @@ func (d *Daemon) cachedDiskUsageBytes() int64 {
 	if d.storageCacheValid && d.storageCacheGen == genBefore {
 		return d.storageCacheDisk
 	}
-	diskBytes := d.store.DiskUsageBytes()
+	diskBytes := st.DiskUsageBytes()
 	genAfter := d.currentStorageGen()
 	if genAfter == genBefore {
 		d.storageCacheValid = true
@@ -266,8 +556,12 @@ func (d *Daemon) cachedDiskUsageBytes() int64 {
 }
 
 func (d *Daemon) cachedStorageSnapshot() ([]store.IndexStorageSummary, int64) {
+	st := d.Store()
+	if st == nil {
+		return nil, 0
+	}
 	diskBytes := d.cachedDiskUsageBytes()
-	cols, err := d.store.StorageSummaries()
+	cols, err := st.StorageSummaries()
 	if err != nil {
 		d.logf("[daemon] storage summaries error: %v", err)
 	}
@@ -327,7 +621,12 @@ func (d *Daemon) triggerSync(ctx context.Context, doRepo, doGitHub, doMaintain, 
 			}
 		}
 		if d.ghClient != nil {
-			stats, err := ingest.SyncGitHub(ctx, d.store, d.ghClient, false)
+			var stats ingest.GitHubSyncStats
+			err := d.runStoreWriteLocked(ctx, func(st *store.Store) error {
+				var sErr error
+				stats, sErr = d.syncGitHub(ctx, st, d.ghClient, false, ingest.GitHubSyncOptions{})
+				return sErr
+			})
 			if err != nil {
 				d.setGitHubSyncResult(err, false)
 				res.Errors = append(res.Errors, fmt.Sprintf("github sync: %v", err))
@@ -339,7 +638,7 @@ func (d *Daemon) triggerSync(ctx context.Context, doRepo, doGitHub, doMaintain, 
 		}
 	}
 	if doMaintain {
-		mStats, err := d.store.Maintain(ctx, true, true)
+		mStats, err := d.maintainLocked(ctx, true, true)
 		if err != nil {
 			d.stateMu.Lock()
 			d.storageGen++
@@ -377,9 +676,14 @@ func (d *Daemon) RunLexicalFirstSync(ctx context.Context) error {
 	}()
 
 	var firstErr error
-	stats, err := ingest.SyncRepo(ctx, d.store, ingest.RepoSyncOptions{
-		SkipEmbeddings: true,
-		Logf:           d.logf,
+	var stats ingest.RepoSyncStats
+	err := d.runStoreWriteLocked(ctx, func(st *store.Store) error {
+		var sErr error
+		stats, sErr = d.syncRepo(ctx, st, ingest.RepoSyncOptions{
+			SkipEmbeddings: true,
+			Logf:           d.logf,
+		})
+		return sErr
 	})
 	if err != nil {
 		d.setRepoSyncResult(err, false)
@@ -399,8 +703,13 @@ func (d *Daemon) RunLexicalFirstSync(ctx context.Context) error {
 			}
 		}
 		if d.ghClient != nil {
-			gStats, gErr := ingest.SyncGitHubWithOptions(ctx, d.store, d.ghClient, false, ingest.GitHubSyncOptions{
-				SkipEmbeddings: true,
+			var gStats ingest.GitHubSyncStats
+			gErr := d.runStoreWriteLocked(ctx, func(st *store.Store) error {
+				var sErr error
+				gStats, sErr = d.syncGitHub(ctx, st, d.ghClient, false, ingest.GitHubSyncOptions{
+					SkipEmbeddings: true,
+				})
+				return sErr
 			})
 			if gErr != nil {
 				d.setGitHubSyncResult(gErr, false)
@@ -416,7 +725,7 @@ func (d *Daemon) RunLexicalFirstSync(ctx context.Context) error {
 	// Seal newly written text-v2 micro_posting_blocks immediately so Block-Max WAND
 	// lexical queries never hit bounded-candidate limits while waiting for GPU backfill.
 	// Store.Maintain skips vector rebuilds while EmbeddingPending(scope) is true.
-	if _, mErr := d.store.Maintain(ctx, true, false); mErr != nil && ctx.Err() == nil {
+	if _, mErr := d.maintainLocked(ctx, true, false); mErr != nil && ctx.Err() == nil {
 		d.logf("[daemon] post-lexical-first maintain warning: %v", mErr)
 	}
 	return firstErr
@@ -429,10 +738,15 @@ func (d *Daemon) RunEmbeddingBackfill(ctx context.Context, progressFn func(done,
 	d.syncMu.Lock()
 	defer d.syncMu.Unlock()
 
-	stats, err := ingest.SyncRepo(ctx, d.store, ingest.RepoSyncOptions{
-		SkipEmbeddings: false,
-		ProgressFn:     progressFn,
-		Logf:           d.logf,
+	var stats ingest.RepoSyncStats
+	err := d.runStoreWriteLocked(ctx, func(st *store.Store) error {
+		var sErr error
+		stats, sErr = d.syncRepo(ctx, st, ingest.RepoSyncOptions{
+			SkipEmbeddings: false,
+			ProgressFn:     progressFn,
+			Logf:           d.logf,
+		})
+		return sErr
 	})
 	if err != nil {
 		d.setRepoSyncResult(err, false)
@@ -450,8 +764,13 @@ func (d *Daemon) RunEmbeddingBackfill(ctx context.Context, progressFn func(done,
 			c.Logf = d.logf
 			d.ghClient = c
 		}
-		gStats, gErr := ingest.SyncGitHubWithOptions(ctx, d.store, d.ghClient, false, ingest.GitHubSyncOptions{
-			SkipEmbeddings: false,
+		var gStats ingest.GitHubSyncStats
+		gErr := d.runStoreWriteLocked(ctx, func(st *store.Store) error {
+			var sErr error
+			gStats, sErr = d.syncGitHub(ctx, st, d.ghClient, false, ingest.GitHubSyncOptions{
+				SkipEmbeddings: false,
+			})
+			return sErr
 		})
 		if gErr != nil {
 			d.setGitHubSyncResult(gErr, false)
@@ -460,7 +779,7 @@ func (d *Daemon) RunEmbeddingBackfill(ctx context.Context, progressFn func(done,
 		d.setGitHubSyncResult(nil, gStats.IssuesFetched > 0 || gStats.PRsFetched > 0 || gStats.CommentsFetched > 0)
 	}
 
-	if _, err := d.store.Maintain(ctx, true, true); err != nil {
+	if _, err := d.maintainLocked(ctx, true, true); err != nil {
 		return fmt.Errorf("post-backfill maintain: %w", err)
 	}
 	d.stateMu.Lock()
@@ -473,11 +792,12 @@ func (d *Daemon) RunEmbeddingBackfill(ctx context.Context, progressFn func(done,
 
 // syncRepoLocked runs a full incremental SyncRepo while holding d.syncMu.
 func (d *Daemon) syncRepoLocked(ctx context.Context) (ingest.RepoSyncStats, error) {
-	fn := d.syncRepoFn
-	if fn == nil {
-		fn = ingest.SyncRepo
-	}
-	stats, err := fn(ctx, d.store, ingest.RepoSyncOptions{Logf: d.logf})
+	var stats ingest.RepoSyncStats
+	err := d.runStoreWriteLocked(ctx, func(st *store.Store) error {
+		var sErr error
+		stats, sErr = d.syncRepo(ctx, st, ingest.RepoSyncOptions{Logf: d.logf})
+		return sErr
+	})
 	if err != nil {
 		d.setRepoSyncResult(err, false)
 		return stats, err
@@ -505,7 +825,11 @@ func (d *Daemon) repoIndexedHeadMismatch(currentHead string) bool {
 	if currentHead == "" {
 		return false
 	}
-	rec, ok, err := d.store.GetSyncState("repo")
+	st := d.Store()
+	if st == nil {
+		return false
+	}
+	rec, ok, err := st.GetSyncState("repo")
 	return err == nil && ok && rec.HeadSHA != "" && rec.HeadSHA != currentHead
 }
 
@@ -605,10 +929,17 @@ func (d *Daemon) pollGitAndSync(ctx context.Context, syncEvenIfUnchanged bool) (
 		if ctx.Err() == nil {
 			d.recordGitPollStatus(fetchErr, ingest.GitPullResult{})
 		}
-		if !syncEvenIfUnchanged && !d.isGitSyncPending() {
+		needsSync := syncEvenIfUnchanged || d.isGitSyncPending()
+		needsReopen := d.storeNeedsReopen.Load()
+		if !needsSync && !needsReopen {
 			return nil, nil, fetchErr, nil
 		}
 		d.syncMu.Lock()
+		if !needsSync && needsReopen {
+			reopenErr := d.ensureStoreOpenLocked(ctx)
+			d.syncMu.Unlock()
+			return nil, nil, fetchErr, reopenErr
+		}
 		stats, repoErr := d.syncRepoLocked(ctx)
 		d.syncMu.Unlock()
 		if repoErr != nil {
@@ -631,10 +962,22 @@ func (d *Daemon) pollGitAndSync(ctx context.Context, syncEvenIfUnchanged bool) (
 			d.recordGitPollStatus(nil, pullRes)
 		}
 		needSync := syncEvenIfUnchanged || d.isGitSyncPending() || d.repoIndexedHeadMismatch(plan.OldHeadSHA)
-		if !needSync {
+		needsReopen := d.storeNeedsReopen.Load()
+		if !needSync && !needsReopen {
 			return &pullRes, nil, nil, nil
 		}
 		d.syncMu.Lock()
+		if !needSync && needsReopen {
+			if recErr := d.ensureStoreOpenLocked(ctx); recErr != nil {
+				d.syncMu.Unlock()
+				return &pullRes, nil, nil, recErr
+			}
+			needSync = d.repoIndexedHeadMismatch(plan.OldHeadSHA)
+		}
+		if !needSync {
+			d.syncMu.Unlock()
+			return &pullRes, nil, nil, nil
+		}
 		stats, repoErr := d.syncRepoLocked(ctx)
 		d.syncMu.Unlock()
 		if repoErr != nil {
@@ -654,6 +997,13 @@ func (d *Daemon) pollGitAndSync(ctx context.Context, syncEvenIfUnchanged bool) (
 	var repoStats *ingest.RepoSyncStats
 	var repoErr error
 	needSync := pullRes.Updated || syncEvenIfUnchanged || d.isGitSyncPending() || d.repoIndexedHeadMismatch(pullRes.NewHeadSHA)
+	if !needSync && d.storeNeedsReopen.Load() {
+		if recErr := d.ensureStoreOpenLocked(ctx); recErr != nil {
+			repoErr = recErr
+		} else {
+			needSync = d.repoIndexedHeadMismatch(pullRes.NewHeadSHA)
+		}
+	}
 	if needSync {
 		stats, err := d.syncRepoLocked(ctx)
 		if err != nil {
@@ -764,22 +1114,31 @@ func (d *Daemon) runGitHubPoller(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			d.syncMu.Lock()
-			stats, err := ingest.SyncGitHub(ctx, d.store, d.ghClient, false)
-			d.syncMu.Unlock()
-			if err != nil {
-				if ctx.Err() == nil {
-					d.logf("[daemon] github poll error: %v", err)
-				}
-				d.setGitHubSyncResult(err, false)
-				continue
-			}
-			changed := stats.IssuesFetched > 0 || stats.PRsFetched > 0 || stats.CommentsFetched > 0
-			d.setGitHubSyncResult(nil, changed)
-			if changed {
-				d.logf("[daemon] github poll updated: issues=%d prs=%d comments=%d", stats.IssuesFetched, stats.PRsFetched, stats.CommentsFetched)
-			}
+			d.runGitHubPollTick(ctx)
 		}
+	}
+}
+
+func (d *Daemon) runGitHubPollTick(ctx context.Context) {
+	d.syncMu.Lock()
+	var stats ingest.GitHubSyncStats
+	err := d.runStoreWriteLocked(ctx, func(st *store.Store) error {
+		var sErr error
+		stats, sErr = d.syncGitHub(ctx, st, d.ghClient, false, ingest.GitHubSyncOptions{})
+		return sErr
+	})
+	d.syncMu.Unlock()
+	if err != nil {
+		if ctx.Err() == nil {
+			d.logf("[daemon] github poll error: %v", err)
+		}
+		d.setGitHubSyncResult(err, false)
+		return
+	}
+	changed := stats.IssuesFetched > 0 || stats.PRsFetched > 0 || stats.CommentsFetched > 0
+	d.setGitHubSyncResult(nil, changed)
+	if changed {
+		d.logf("[daemon] github poll updated: issues=%d prs=%d comments=%d", stats.IssuesFetched, stats.PRsFetched, stats.CommentsFetched)
 	}
 }
 
@@ -791,36 +1150,48 @@ func (d *Daemon) runMaintainLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			d.stateMu.Lock()
-			dirty := d.dirtyWrites
-			gen := d.writeGen
-			d.stateMu.Unlock()
-			if !dirty {
-				continue
-			}
+			d.runMaintenance(ctx)
+		}
+	}
+}
+
+func (d *Daemon) runMaintenance(ctx context.Context) {
+	d.stateMu.Lock()
+	dirty := d.dirtyWrites
+	gen := d.writeGen
+	d.stateMu.Unlock()
+	if !dirty {
+		if d.storeNeedsReopen.Load() {
 			d.syncMu.Lock()
-			mStats, err := d.store.Maintain(ctx, false, true)
+			err := d.ensureStoreOpenLocked(ctx)
 			d.syncMu.Unlock()
-			if err != nil {
-				d.stateMu.Lock()
-				d.storageGen++
-				d.stateMu.Unlock()
-				if ctx.Err() == nil {
-					d.logf("[daemon] maintain error: %v", err)
-				}
-				continue
-			}
-			d.stateMu.Lock()
-			d.lastMaintain = time.Now().UTC()
-			d.storageGen++
-			if d.writeGen == gen {
-				d.dirtyWrites = false
-			}
-			d.stateMu.Unlock()
-			if mStats.IndexesRewritten > 0 || mStats.StorageCompacted {
-				d.logf("[daemon] maintenance completed: collections=%d rewritten=%d compacted=%v", mStats.CollectionsScanned, mStats.IndexesRewritten, mStats.StorageCompacted)
+			if err != nil && ctx.Err() == nil {
+				d.logf("[daemon] maintain store reopen error: %v", err)
 			}
 		}
+		return
+	}
+	d.syncMu.Lock()
+	mStats, err := d.maintainLocked(ctx, false, true)
+	d.syncMu.Unlock()
+	if err != nil {
+		d.stateMu.Lock()
+		d.storageGen++
+		d.stateMu.Unlock()
+		if ctx.Err() == nil {
+			d.logf("[daemon] maintain error: %v", err)
+		}
+		return
+	}
+	d.stateMu.Lock()
+	d.lastMaintain = time.Now().UTC()
+	d.storageGen++
+	if d.writeGen == gen {
+		d.dirtyWrites = false
+	}
+	d.stateMu.Unlock()
+	if mStats.IndexesRewritten > 0 || mStats.StorageCompacted {
+		d.logf("[daemon] maintenance completed: collections=%d rewritten=%d compacted=%v", mStats.CollectionsScanned, mStats.IndexesRewritten, mStats.StorageCompacted)
 	}
 }
 
@@ -966,7 +1337,12 @@ func (d *Daemon) runRepoWatcher(ctx context.Context) {
 		clear(pendingPaths)
 
 		d.syncMu.Lock()
-		stats, err := ingest.SyncRepoPaths(ctx, d.store, paths, ingest.RepoSyncOptions{Logf: d.logf})
+		var stats ingest.RepoSyncStats
+		err := d.runStoreWriteLocked(ctx, func(st *store.Store) error {
+			var sErr error
+			stats, sErr = d.syncRepoPaths(ctx, st, paths, ingest.RepoSyncOptions{Logf: d.logf})
+			return sErr
+		})
 		d.syncMu.Unlock()
 		if err != nil {
 			d.setRepoSyncResult(err, false)
@@ -1255,13 +1631,19 @@ func (d *Daemon) StartInitialSync(ctx context.Context) func() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_, hasRepo, _ := d.store.GetSyncState("repo")
+		var hasRepo bool
+		var needMaintain bool
+		if st := d.Store(); st != nil {
+			_, hasRepo, _ = st.GetSyncState("repo")
+			needMaintain = !hasRepo || st.NeedsEmbeddingResync()
+		} else {
+			needMaintain = true
+		}
 		d.syncMu.Lock()
 		hasGHClient := d.ghClient != nil
 		d.syncMu.Unlock()
 		needRepo := true
 		needGitHub := !d.cfg.DisableGitHub && d.cfg.GitHubRepo != "" && hasGHClient
-		needMaintain := !hasRepo || d.store.NeedsEmbeddingResync()
 
 		d.stateMu.Lock()
 		d.initialSyncing = true
@@ -1270,10 +1652,10 @@ func (d *Daemon) StartInitialSync(ctx context.Context) func() {
 			d.stateMu.Lock()
 			d.initialSyncing = false
 			d.stateMu.Unlock()
-			if d.store.HasEmbedder() {
-				go func() {
-					_ = d.store.WarmupVectorIndex(ctx)
-				}()
+			if st := d.Store(); st != nil && st.HasEmbedder() {
+				go func(s *store.Store) {
+					_ = s.WarmupVectorIndex(ctx)
+				}(st)
 			}
 		}()
 		if !hasRepo {

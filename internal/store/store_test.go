@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -1939,5 +1940,26 @@ func BetaEntry() string {
 	}
 	if len(res.Hits) == 0 {
 		t.Fatalf("expected hit for alpha_unique_token after OpenForSync")
+	}
+}
+
+func TestIsReopenRequiredError(t *testing.T) {
+	if store.IsReopenRequiredError(nil) {
+		t.Fatal("expected false for nil error")
+	}
+	if store.IsReopenRequiredError(errors.New("transient 503")) {
+		t.Fatal("expected false for unrelated error")
+	}
+	if !store.IsReopenRequiredError(backenddb.ErrRecoveryRequired) {
+		t.Fatal("expected true for backenddb.ErrRecoveryRequired")
+	}
+	if !store.IsReopenRequiredError(fmt.Errorf("wrapped: %w", backenddb.ErrRecoveryRequired)) {
+		t.Fatal("expected true for wrapped backenddb.ErrRecoveryRequired")
+	}
+	if !store.IsReopenRequiredError(errors.New("collectionwal: recovery required: command wal post-append failure; reopen required")) {
+		t.Fatal("expected true for collectionwal recovery required error string")
+	}
+	if !store.IsReopenRequiredError(errors.New("COMMAND WAL FAILURE; REOPEN REQUIRED")) {
+		t.Fatal("expected case-insensitive match for reopen required")
 	}
 }

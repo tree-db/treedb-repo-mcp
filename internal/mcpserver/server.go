@@ -70,9 +70,9 @@ func agentMetaFromContext(ctx context.Context) requestAgentMeta {
 
 // New creates an MCP Server backed by st. If ctrl is nil (e.g. --readonly stdio),
 // status still works and sync_now reports that the server is read-only.
-// When ctrl exposes Engine() *search.Engine (e.g. daemon.Daemon), New reuses it
-// so single-repo /mcp shares the daemon's CSR graph cache and invalidation
-// lifecycle with /cli/* endpoints.
+// When ctrl exposes Engine()/Memory() (e.g. daemon.Daemon), New reuses them
+// so single-repo /mcp shares the daemon's CSR graph cache, memory service, and
+// reopen lifecycle with /cli/* endpoints.
 func New(st *store.Store, ctrl SyncController) *Server {
 	var eng *search.Engine
 	if ep, ok := ctrl.(interface{ Engine() *search.Engine }); ok {
@@ -81,20 +81,54 @@ func New(st *store.Store, ctrl SyncController) *Server {
 	if eng == nil {
 		eng = search.NewEngine(st)
 	}
+	var memSvc *memory.Service
+	if mp, ok := ctrl.(interface{ Memory() *memory.Service }); ok {
+		memSvc = mp.Memory()
+	}
+	if memSvc == nil {
+		memSvc = memory.NewService(st)
+	}
 	return &Server{
 		store:  st,
 		engine: eng,
-		mem:    memory.NewService(st),
+		mem:    memSvc,
 		ctrl:   ctrl,
 	}
 }
 
-// Engine returns the search.Engine backing this single-repo MCP Server.
-func (s *Server) Engine() *search.Engine {
+func (s *Server) activeStore() *store.Store {
 	if s == nil {
 		return nil
 	}
+	if sp, ok := s.ctrl.(interface{ Store() *store.Store }); ok {
+		return sp.Store()
+	}
+	return s.store
+}
+
+func (s *Server) activeEngine() *search.Engine {
+	if s == nil {
+		return nil
+	}
+	if ep, ok := s.ctrl.(interface{ Engine() *search.Engine }); ok {
+		return ep.Engine()
+	}
 	return s.engine
+}
+
+func (s *Server) activeMemory() *memory.Service {
+	if s == nil {
+		return nil
+	}
+	if mp, ok := s.ctrl.(interface{ Memory() *memory.Service }); ok {
+		return mp.Memory()
+	}
+	return s.mem
+}
+
+// Engine returns the active search.Engine backing this single-repo MCP Server.
+func (s *Server) Engine() *search.Engine {
+	return s.activeEngine()
 }
 
 type rpcRequest struct {
@@ -565,6 +599,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err != nil {
 			return errToolResult(err.Error())
 		}
+		if target.Engine == nil {
+			return errToolResult("repository search engine is temporarily unavailable (reopen pending)")
+		}
 		res, err := target.Engine.CodeGraph(ctx, opts)
 		if err != nil {
 			return errToolResult(err.Error())
@@ -573,23 +610,70 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		return jsonToolResult(res)
 
 	case "get_file_context":
-		var params struct {
-			Repo         string `json:"repo,omitempty"`
-			Ref          string `json:"ref,omitempty"`
+		type fileContextPathArg struct {
 			Path         string `json:"path"`
 			ChunkOrdinal *int   `json:"chunk_ordinal,omitempty"`
 			StartLine    int    `json:"start_line,omitempty"`
 			EndLine      int    `json:"end_line,omitempty"`
 		}
+		var params struct {
+			Repo         string               `json:"repo,omitempty"`
+			Ref          string               `json:"ref,omitempty"`
+			Path         string               `json:"path,omitempty"`
+			Paths        []fileContextPathArg `json:"paths,omitempty"`
+			ChunkOrdinal *int                 `json:"chunk_ordinal,omitempty"`
+			StartLine    int                  `json:"start_line,omitempty"`
+			EndLine      int                  `json:"end_line,omitempty"`
+		}
 		if err := json.Unmarshal(args, &params); err != nil {
 			return errToolResult("invalid arguments for get_file_context: " + err.Error())
 		}
-		if strings.TrimSpace(params.Path) == "" {
-			return errToolResult("path is required")
+		hasPath := strings.TrimSpace(params.Path) != ""
+		hasPaths := len(params.Paths) > 0
+		if hasPath && hasPaths {
+			return errToolResult("path and paths are mutually exclusive")
+		}
+		if !hasPath && !hasPaths {
+			return errToolResult("path or paths is required")
+		}
+		if hasPaths {
+			if len(params.Paths) > search.MaxFileContextBatch {
+				return errToolResult(fmt.Sprintf("paths exceeds maximum batch size of %d (got %d)", search.MaxFileContextBatch, len(params.Paths)))
+			}
+			reqs := make([]search.FileContextRequest, len(params.Paths))
+			for i, p := range params.Paths {
+				if strings.TrimSpace(p.Path) == "" {
+					return errToolResult(fmt.Sprintf("paths[%d].path is required", i))
+				}
+				reqs[i] = search.FileContextRequest{
+					Path:         p.Path,
+					StartLine:    p.StartLine,
+					EndLine:      p.EndLine,
+					ChunkOrdinal: p.ChunkOrdinal,
+				}
+			}
+			target, err := s.resolveOneTarget(params.Repo)
+			if err != nil {
+				return errToolResult(err.Error())
+			}
+			if target.Engine == nil {
+				return errToolResult("repository search engine is temporarily unavailable (reopen pending)")
+			}
+			batchResp, err := target.Engine.GetFilesContextAtRef(ctx, reqs, params.Ref)
+			if err != nil {
+				return errToolResult(err.Error())
+			}
+			if target.Name != "" && (s.multiMode || batchResp.Repo == "") {
+				batchResp.Repo = target.Name
+			}
+			return jsonToolResult(batchResp)
 		}
 		target, err := s.resolveOneTarget(params.Repo)
 		if err != nil {
 			return errToolResult(err.Error())
+		}
+		if target.Engine == nil {
+			return errToolResult("repository search engine is temporarily unavailable (reopen pending)")
 		}
 		ordinal := -1
 		if params.ChunkOrdinal != nil {
@@ -616,6 +700,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err != nil {
 			return errToolResult(err.Error())
 		}
+		if target.Engine == nil {
+			return errToolResult("repository search engine is temporarily unavailable (reopen pending)")
+		}
 		thread, err := target.Engine.GetGitHubThread(params.Number, params.ExcludeBots, params.Offset, params.Limit)
 		if err != nil {
 			return errToolResult(err.Error())
@@ -636,6 +723,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		target, err := s.resolveMemoryTarget(sel.Repo, input.Namespace)
 		if err != nil {
 			return errToolResult(err.Error())
+		}
+		if target.Memory == nil {
+			return errToolResult("repository memory service is temporarily unavailable (reopen pending)")
 		}
 		if target.Name == "global" && strings.TrimSpace(input.Namespace) == "" {
 			input.Namespace = "global"
@@ -683,6 +773,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err != nil {
 			return errToolResult(err.Error())
 		}
+		if target.Memory == nil {
+			return errToolResult("repository memory service is temporarily unavailable (reopen pending)")
+		}
 		mv, err := target.Memory.Invalidate(ctx, input)
 		if err != nil {
 			return errToolResult(err.Error())
@@ -706,6 +799,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		target, err := s.resolveMemoryTarget(sel.Repo, input.Namespace)
 		if err != nil {
 			return errToolResult(err.Error())
+		}
+		if target.Memory == nil {
+			return errToolResult("repository memory service is temporarily unavailable (reopen pending)")
 		}
 		if target.Name == "global" && strings.TrimSpace(input.Namespace) == "" {
 			input.Namespace = "global"
@@ -753,6 +849,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err != nil {
 			return errToolResult(err.Error())
 		}
+		if target.Memory == nil {
+			return errToolResult("repository memory service is temporarily unavailable (reopen pending)")
+		}
 		if target.Name == "global" && strings.TrimSpace(input.Namespace) == "" {
 			input.Namespace = "global"
 		}
@@ -799,6 +898,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		target, err := s.resolveMemoryTarget(sel.Repo, opts.Namespace)
 		if err != nil {
 			return errToolResult(err.Error())
+		}
+		if target.Memory == nil {
+			return errToolResult("repository memory service is temporarily unavailable (reopen pending)")
 		}
 		includeTurns := true
 		if sel.IncludeTurnPromotions != nil {
@@ -893,7 +995,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if s.ctrl != nil {
 			return jsonToolResult(s.ctrl.Status())
 		}
-		return jsonToolResult(daemon.BuildStatusReport(s.store, nil))
+		return jsonToolResult(daemon.BuildStatusReport(s.activeStore(), nil))
 
 	default:
 		return errToolResult("unknown tool: " + name)
@@ -1144,13 +1246,15 @@ func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"github_repo":      map[string]any{"type": "string", "description": "GitHub repository slug in \"owner/repo\" format (e.g. \"snissn/gomap\" or any accessible GitHub repo)."},
-					"path":             map[string]any{"type": "string", "description": "Optional existing local directory path on the server (omit to auto-clone github_repo into managed_mirrors_dir)."},
-					"name":             map[string]any{"type": "string", "description": "Optional canonical repo name (defaults to github_repo or directory basename)."},
-					"pinned":           map[string]any{"type": "boolean", "description": "If true, exempt this repo from automatic idle eviction (default: false for agent-added repos)."},
-					"disable_github":   map[string]any{"type": "boolean", "description": "Optional override to skip indexing GitHub issues/PRs/comments for this repo."},
-					"added_by":         map[string]any{"type": "string", "description": "Optional agent identifier recording who registered this repo."},
-					"wait_lexical_sec": map[string]any{"type": "integer", "description": "Seconds to wait for Stage 1 lexical+symbol indexing before returning (default: 15, max: 60)."},
+					"github_repo":        map[string]any{"type": "string", "description": "GitHub repository slug in \"owner/repo\" format (e.g. \"snissn/gomap\" or any accessible GitHub repo)."},
+					"path":               map[string]any{"type": "string", "description": "Optional existing local directory path on the server (omit to auto-clone github_repo into managed_mirrors_dir)."},
+					"name":               map[string]any{"type": "string", "description": "Optional canonical repo name (defaults to github_repo or directory basename)."},
+					"aliases":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional alternative repo names or slugs (merged onto existing repo if already mounted)."},
+					"include_extensions": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional extra file extensions to include when indexing (e.g. [\"json\", \"csv\"]). Fails closed on conflict if already mounted."},
+					"pinned":             map[string]any{"type": "boolean", "description": "If true, exempt this repo from automatic idle eviction (default: false for agent-added repos)."},
+					"disable_github":     map[string]any{"type": "boolean", "description": "Optional override to skip indexing GitHub issues/PRs/comments for this repo."},
+					"added_by":           map[string]any{"type": "string", "description": "Optional agent identifier recording who registered this repo."},
+					"wait_lexical_sec":   map[string]any{"type": "integer", "description": "Seconds to wait for Stage 1 lexical+symbol indexing before returning (default: 15, max: 60)."},
 				},
 			},
 		},
@@ -1348,18 +1452,32 @@ func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
 		},
 		{
 			Name:        "get_file_context",
-			Description: "Fetch indexed chunk(s) and surrounding context for a repository file path by chunk_ordinal (±1 neighbor) or line range [start_line, end_line]. Reports snapshot metadata plus explicit status and skip_reason (e.g. excluded_extension, too_large, empty_or_binary, not_found, not_indexed_yet) when no chunks are stored.",
+			Description: "Fetch indexed chunk(s) and surrounding context for a repository file path (or batch up to 16 paths under one consistent snapshot/ref) by chunk_ordinal (±1 neighbor) or line range [start_line, end_line]. Reports snapshot metadata plus explicit status and skip_reason (e.g. excluded_extension, too_large, empty_or_binary, not_found, not_indexed_yet) when no chunks are stored.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":          map[string]any{"type": "string", "description": "Repository name (required when multiple repos are mounted)."},
-					"ref":           map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD to read exact file context at that commit."},
-					"path":          map[string]any{"type": "string", "description": "Repository-relative file path."},
+					"repo": map[string]any{"type": "string", "description": "Repository name (required when multiple repos are mounted)."},
+					"ref":  map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD to read exact file context at that commit."},
+					"path": map[string]any{"type": "string", "description": "Repository-relative file path (mutually exclusive with paths)."},
+					"paths": map[string]any{
+						"type":     "array",
+						"maxItems": search.MaxFileContextBatch,
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"path":          map[string]any{"type": "string", "description": "Repository-relative file path."},
+								"start_line":    map[string]any{"type": "integer", "description": "Return chunks overlapping start_line..end_line."},
+								"end_line":      map[string]any{"type": "integer", "description": "End line (inclusive)."},
+								"chunk_ordinal": map[string]any{"type": "integer", "description": "Target chunk ordinal (returns ordinal-1..ordinal+1)."},
+							},
+							"required": []string{"path"},
+						},
+						"description": "Batch of up to 16 file context requests fetched under one consistent snapshot/ref (mutually exclusive with path).",
+					},
 					"chunk_ordinal": map[string]any{"type": "integer", "description": "Target chunk ordinal (returns ordinal-1..ordinal+1). Omit to fetch all or line-filtered chunks."},
 					"start_line":    map[string]any{"type": "integer", "description": "Return chunks overlapping start_line..end_line."},
 					"end_line":      map[string]any{"type": "integer", "description": "End line (inclusive)."},
 				},
-				"required": []string{"path"},
 			},
 		},
 		{

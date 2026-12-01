@@ -503,3 +503,196 @@ func TestMultiRepoMCPAliasesAndListRepos(t *testing.T) {
 		t.Fatalf("fallback resolveOneTarget(kpx-work) = (%+v, %v), want snissn/astra-work", tgt, err)
 	}
 }
+
+func TestMultiRepoMCPRegisterAliasesIncludeExtBatchContextAndRace(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmp := t.TempDir()
+	repoA := filepath.Join(tmp, "alpha")
+	repoB := filepath.Join(tmp, "beta")
+	for _, dir := range []string{repoA, filepath.Join(repoB, "pkg")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoA, "alpha.go"), []byte("package alpha\nfunc Alpha() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoB, "pkg", "one.go"), []byte("package pkg\nfunc One() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoB, "pkg", "two.json"), []byte("{\n  \"marker\": \"json_ext_mcp_token\"\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		SocketPath:        filepath.Join(tmp, "multi.sock"),
+		ManagedMirrorsDir: filepath.Join(tmp, "mirrors"),
+		ManagedDataDir:    filepath.Join(tmp, "data"),
+		AllowRepoAdmin:    true,
+		Defaults: config.RepoSettings{
+			DisableGitHub: &noGH,
+			DisableWatch:  &noWatch,
+		},
+		Repos: []config.RepoEntry{
+			{
+				Name:    "org/alpha",
+				Path:    repoA,
+				DataDir: filepath.Join(tmp, "data", "alpha-db"),
+				Pinned:  true,
+			},
+		},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer md.Close()
+
+	waitBG := md.StartBackgroundSync(ctx)
+	defer func() {
+		cancel()
+		waitBG()
+	}()
+
+	srv, err := NewMultiFromDaemon(md)
+	if err != nil {
+		t.Fatalf("NewMultiFromDaemon: %v", err)
+	}
+
+	rawReg, isErr := callToolJSON(t, srv, "register_repo", map[string]any{
+		"name":               "org/beta",
+		"path":               repoB,
+		"aliases":            []string{"beta-short", "BETA-ALT"},
+		"include_extensions": []string{".json"},
+		"wait_lexical_sec":   15,
+	})
+	if isErr {
+		t.Fatalf("register_repo org/beta error: %s", rawReg)
+	}
+	var regResp daemon.RegisterRepoResult
+	if err := json.Unmarshal([]byte(rawReg), &regResp); err != nil {
+		t.Fatalf("unmarshal register_repo: %v\nraw=%s", err, rawReg)
+	}
+	wantAliases := []string{"beta-short", "BETA-ALT"}
+	if regResp.Name != "org/beta" || !reflect.DeepEqual(regResp.Aliases, wantAliases) {
+		t.Fatalf("register_repo resp = %+v, want name=org/beta aliases=%v", regResp, wantAliases)
+	}
+	if !reflect.DeepEqual(regResp.IncludeExtensions, []string{"json"}) {
+		t.Fatalf("register_repo include_extensions = %v, want [json]", regResp.IncludeExtensions)
+	}
+
+	// Conflicting include_extensions on already-mounted repo must fail closed.
+	rawConflict, isErr := callToolJSON(t, srv, "register_repo", map[string]any{
+		"path":               repoB,
+		"include_extensions": []string{".yaml"},
+	})
+	if !isErr || !strings.Contains(strings.ToLower(rawConflict), "include_extensions") {
+		t.Fatalf("expected fail-closed include_extensions mismatch, isErr=%v raw=%s", isErr, rawConflict)
+	}
+
+	// Re-registering with extra alias merges cleanly without losing initial aliases.
+	rawMerge, isErr := callToolJSON(t, srv, "register_repo", map[string]any{
+		"name":    "org/beta",
+		"path":    repoB,
+		"aliases": []string{"beta-merged"},
+	})
+	if isErr {
+		t.Fatalf("register_repo alias merge error: %s", rawMerge)
+	}
+	var mergeResp struct {
+		Aliases []string `json:"aliases"`
+	}
+	if err := json.Unmarshal([]byte(rawMerge), &mergeResp); err != nil {
+		t.Fatalf("unmarshal merge resp: %v", err)
+	}
+	wantMerged := []string{"beta-short", "BETA-ALT", "beta-merged"}
+	if !reflect.DeepEqual(mergeResp.Aliases, wantMerged) {
+		t.Fatalf("merged aliases = %v, want %v", mergeResp.Aliases, wantMerged)
+	}
+
+	// Search by newly registered alias to verify both alias resolution and include_extensions indexing.
+	rawSearch, isErr := callToolJSON(t, srv, "search_code", map[string]any{
+		"repo":  "beta-short",
+		"query": "json_ext_mcp_token",
+	})
+	if isErr || !strings.Contains(rawSearch, "pkg/two.json") {
+		t.Fatalf("search_code via alias failed: isErr=%v raw=%s", isErr, rawSearch)
+	}
+
+	// Batch get_file_context via merged alias against multi-repo server.
+	rawBatch, isErr := callToolJSON(t, srv, "get_file_context", map[string]any{
+		"repo": "beta-merged",
+		"paths": []map[string]any{
+			{"path": "pkg/one.go", "start_line": 1, "end_line": 2},
+			{"path": "pkg/two.json", "start_line": 1, "end_line": 3},
+			{"path": "pkg/missing.go"},
+		},
+	})
+	if isErr {
+		t.Fatalf("batch get_file_context error: %s", rawBatch)
+	}
+	var batchResp struct {
+		Repo  string `json:"repo"`
+		Files []struct {
+			Path    string `json:"path"`
+			Content string `json:"content"`
+			Error   string `json:"error"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal([]byte(rawBatch), &batchResp); err != nil {
+		t.Fatalf("unmarshal batch get_file_context: %v\nraw=%s", err, rawBatch)
+	}
+	if batchResp.Repo != "org/beta" || len(batchResp.Files) != 3 {
+		t.Fatalf("unexpected batch response: %+v", batchResp)
+	}
+	if !strings.Contains(batchResp.Files[0].Content, "func One()") {
+		t.Fatalf("unexpected first file content: %+v", batchResp.Files[0])
+	}
+	if !strings.Contains(batchResp.Files[1].Content, "json_ext_mcp_token") {
+		t.Fatalf("unexpected second file content: %+v", batchResp.Files[1])
+	}
+	if batchResp.Files[2].Error == "" {
+		t.Fatalf("expected per-item error for missing.go, got %+v", batchResp.Files[2])
+	}
+
+	// Concurrent allTargets() reads and AddRepoAliases mutations under -race.
+	doneA := make(chan string, 1)
+	doneB := make(chan string, 1)
+	go func() {
+		for i := 0; i < 40; i++ {
+			targets := srv.allTargets()
+			if len(targets) < 2 {
+				doneA <- "expected >= 2 targets"
+				return
+			}
+		}
+		doneA <- ""
+	}()
+	go func() {
+		for i := 0; i < 40; i++ {
+			if err := md.AddRepoAliases("org/beta", []string{"race-alias"}); err != nil {
+				doneB <- err.Error()
+				return
+			}
+		}
+		doneB <- ""
+	}()
+	if msg := <-doneA; msg != "" {
+		t.Fatal(msg)
+	}
+	if msg := <-doneB; msg != "" {
+		t.Fatal(msg)
+	}
+}

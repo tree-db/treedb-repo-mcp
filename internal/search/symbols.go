@@ -53,7 +53,7 @@ type SymbolResponse struct {
 	Snapshot  *SnapshotInfo  `json:"snapshot,omitempty"`
 	Snapshots []SnapshotInfo `json:"snapshots,omitempty"`
 	Hits      []SymbolHit    `json:"hits"`
-	Notes     []string      `json:"notes,omitempty"`
+	Notes     []string       `json:"notes,omitempty"`
 }
 
 type storedSymbolDoc struct {

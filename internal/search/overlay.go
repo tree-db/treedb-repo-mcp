@@ -733,12 +733,17 @@ func gitBatchReadBlobsByOID(ctx context.Context, repoDir string, oids []string) 
 // classifyCommitPath inspects path strictly inside git commit targetSHA (never
 // touching the live working tree) for GetFileContextAtRef when no base chunks exist.
 func classifyCommitPath(ctx context.Context, cfg config.Config, repoDir, targetSHA, lookupPath string) (status, skipReason, detail string) {
+	prefix, _ := gitRepoSubdirPrefix(ctx, repoDir)
+	return classifyCommitPathWithPrefix(ctx, cfg, repoDir, prefix, targetSHA, lookupPath)
+}
+
+func classifyCommitPathWithPrefix(ctx context.Context, cfg config.Config, repoDir, subdirPrefix, targetSHA, lookupPath string) (status, skipReason, detail string) {
 	if strings.TrimSpace(lookupPath) == "" {
 		return "not_found", "not_found", "empty path"
 	}
 	treePath := lookupPath
-	if prefix, err := gitRepoSubdirPrefix(ctx, repoDir); err == nil && prefix != "" {
-		treePath = prefix + lookupPath
+	if subdirPrefix != "" {
+		treePath = subdirPrefix + lookupPath
 	}
 	out, err := gitRunStdout(ctx, repoDir, nil, "ls-tree", "--full-tree", "-z", targetSHA, "--", treePath)
 	if err != nil || len(out) == 0 {

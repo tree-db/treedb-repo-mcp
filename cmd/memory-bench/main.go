@@ -35,24 +35,24 @@ type suite2Result struct {
 }
 
 type suite3Result struct {
-	DriftCases                 int     `json:"drift_cases"`
-	DriftDetectionRatePct      float64 `json:"drift_detection_rate_pct"`
-	SecretCases                int     `json:"secret_cases"`
-	SecretBlockRatePct         float64 `json:"secret_block_rate_pct"`
-	InjectionCases             int     `json:"injection_cases"`
-	InjectionPackExclusionPct  float64 `json:"injection_pack_exclusion_pct"`
+	DriftCases                int     `json:"drift_cases"`
+	DriftDetectionRatePct     float64 `json:"drift_detection_rate_pct"`
+	SecretCases               int     `json:"secret_cases"`
+	SecretBlockRatePct        float64 `json:"secret_block_rate_pct"`
+	InjectionCases            int     `json:"injection_cases"`
+	InjectionPackExclusionPct float64 `json:"injection_pack_exclusion_pct"`
 }
 
 type suite4Result struct {
-	MemoriesCount       int     `json:"memories_count"`
-	EdgesCount          int     `json:"edges_count"`
-	Graph2HopP50Ms      float64 `json:"graph_2hop_p50_ms"`
-	Graph2HopP95Ms      float64 `json:"graph_2hop_p95_ms"`
-	Pack1500TokP50Ms    float64 `json:"pack_1500tok_p50_ms"`
-	Pack1500TokP95Ms    float64 `json:"pack_1500tok_p95_ms"`
-	ConsolidateMs       float64 `json:"consolidate_ms"`
-	DiskMiB             float64 `json:"disk_mib"`
-	ExternalContainers  int     `json:"external_containers"`
+	MemoriesCount      int     `json:"memories_count"`
+	EdgesCount         int     `json:"edges_count"`
+	Graph2HopP50Ms     float64 `json:"graph_2hop_p50_ms"`
+	Graph2HopP95Ms     float64 `json:"graph_2hop_p95_ms"`
+	Pack1500TokP50Ms   float64 `json:"pack_1500tok_p50_ms"`
+	Pack1500TokP95Ms   float64 `json:"pack_1500tok_p95_ms"`
+	ConsolidateMs      float64 `json:"consolidate_ms"`
+	DiskMiB            float64 `json:"disk_mib"`
+	ExternalContainers int     `json:"external_containers"`
 }
 
 type benchReport struct {
@@ -193,11 +193,11 @@ func runSuite1(ctx context.Context) []suite1Result {
 		{query: "which languages does find_symbol AST extraction support", expect: "m17"},
 		{query: "how does response_mode=passage save LLM tokens", expect: "m18"},
 		// Multi-hop (requires 1–2 hop graph traversal from seed entity to discover target!)
-		{query: "host185 SSH tunnel", expect: "m3"},            // host185 -> host171 -> bge-m3 -> m3!
-		{query: "GitHub Actions llama-server", expect: "m5"},   // github-actions -> embeddinggemma-2 -> m5!
-		{query: "dashboard cream background", expect: "m9"},    // dashboard -> control.db -> m9!
-		{query: "unverified hypotheses", expect: "m15"},        // anti-poisoning -> ScanSecrets -> m15!
-		{query: "snapshot float32 export", expect: "m7"},       // snapshot-v2 -> m7!
+		{query: "host185 SSH tunnel", expect: "m3"},          // host185 -> host171 -> bge-m3 -> m3!
+		{query: "GitHub Actions llama-server", expect: "m5"}, // github-actions -> embeddinggemma-2 -> m5!
+		{query: "dashboard cream background", expect: "m9"},  // dashboard -> control.db -> m9!
+		{query: "unverified hypotheses", expect: "m15"},      // anti-poisoning -> ScanSecrets -> m15!
+		{query: "snapshot float32 export", expect: "m7"},     // snapshot-v2 -> m7!
 	}
 
 	evalConfig := func(mode string, hops int) suite1Result {

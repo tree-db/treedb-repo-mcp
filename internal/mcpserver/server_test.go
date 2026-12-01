@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +20,8 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
+	"github.com/snissn/treedb-repo-mcp/internal/memory"
+	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -614,4 +618,487 @@ func TestServerReusesDaemonEngine(t *testing.T) {
 	if roSrv.Engine() == nil || roSrv.Engine() == d.Engine() {
 		t.Fatalf("expected standalone engine for nil ctrl, got %p (daemon=%p)", roSrv.Engine(), d.Engine())
 	}
+}
+
+type swappingRuntimeController struct {
+	mu  sync.RWMutex
+	st  *store.Store
+	eng *search.Engine
+	mem *memory.Service
+}
+
+func (c *swappingRuntimeController) Status() daemon.StatusReport {
+	c.mu.RLock()
+	st := c.st
+	c.mu.RUnlock()
+	return daemon.BuildStatusReport(st, nil)
+}
+
+func (c *swappingRuntimeController) TriggerSync(context.Context, bool, bool, bool) (daemon.SyncResult, error) {
+	return daemon.SyncResult{}, nil
+}
+
+func (c *swappingRuntimeController) Store() *store.Store {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.st
+}
+
+func (c *swappingRuntimeController) Engine() *search.Engine {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.eng
+}
+
+func (c *swappingRuntimeController) Memory() *memory.Service {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.mem
+}
+
+func (c *swappingRuntimeController) Swap(st *store.Store) {
+	c.mu.Lock()
+	c.st = st
+	c.eng = search.NewEngine(st)
+	c.mem = memory.NewService(st)
+	c.mu.Unlock()
+}
+
+func TestMCPServerTracksSwappedControllerRuntime(t *testing.T) {
+	ctx := context.Background()
+	makeSyncedStore := func(fileName, body string) *store.Store {
+		t.Helper()
+		repoDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoDir, fileName), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.DisableGitHub = true
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			_ = st.Close()
+			t.Fatal(err)
+		}
+		return st
+	}
+
+	st1 := makeSyncedStore("one.go", "package one\nfunc FirstRuntimeToken() {}\n")
+	defer st1.Close()
+	st2 := makeSyncedStore("two.go", "package two\nfunc SwappedRuntimeToken() {}\n")
+	defer st2.Close()
+
+	ctrl := &swappingRuntimeController{
+		st:  st1,
+		eng: search.NewEngine(st1),
+		mem: memory.NewService(st1),
+	}
+	srv := mcpserver.New(st1, ctrl)
+
+	ctrl.Swap(st2)
+	if srv.Engine() != ctrl.Engine() {
+		t.Fatalf("expected Server.Engine() to dynamically return swapped engine")
+	}
+	rawCall, err := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_code","arguments":{"query":"SwappedRuntimeToken"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawCall), "two.go") {
+		t.Fatalf("expected search_code on swapped runtime to hit two.go, got %s", string(rawCall))
+	}
+}
+
+func callMCPToolRaw(t *testing.T, srv *mcpserver.Server, name string, args map[string]any) (string, bool) {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      name,
+			"arguments": args,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := srv.HandleMessage(context.Background(), payload)
+	if err != nil {
+		t.Fatalf("HandleMessage(%s): %v", name, err)
+	}
+	var resp struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+			IsError bool `json:"isError"`
+		} `json:"result"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("decode %s response: %v\nraw=%s", name, err, string(raw))
+	}
+	if resp.Error != nil {
+		t.Fatalf("unexpected RPC error for %s: %+v", name, resp.Error)
+	}
+	if len(resp.Result.Content) == 0 {
+		t.Fatalf("empty content for %s", name)
+	}
+	return resp.Result.Content[0].Text, resp.Result.IsError
+}
+
+func TestMCPBatchGetFileContextSchemasValidationAndOverlay(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+
+	if err := os.WriteFile(filepath.Join(repoDir, "alpha.go"), []byte("package demo\n\nfunc Alpha() int {\n\treturn 1\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "remove_me.go"), []byte("package demo\n\nfunc RemoveMe() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var multiBuf strings.Builder
+	for i := 1; i <= 140; i++ {
+		fmt.Fprintf(&multiBuf, "line_%03d: detailed content payload padding line for multi-chunk stitching verification\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "multi.md"), []byte(multiBuf.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "base")
+	baseSHA := runGit("rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.DisableGitHub = true
+	cfg.ChunkSizeRunes = 900
+	cfg.ChunkOverlapRunes = 150
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Create a branch commit modifying/adding/deleting files without syncing base DB.
+	runGit("checkout", "-b", "feat/batch")
+	if err := os.WriteFile(filepath.Join(repoDir, "branch_only.go"), []byte("package demo\n\nfunc BranchOnly() string { return \"feat_batch_marker\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("rm", "-q", "remove_me.go")
+	runGit("add", ".")
+	runGit("commit", "-m", "feat")
+	featSHA := runGit("rev-parse", "HEAD")
+	runGit("checkout", "main")
+
+	srv := mcpserver.New(st, nil)
+
+	// 1. Verify register_repo & get_file_context schemas in tools/list.
+	rawList, err := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listResp map[string]any
+	if err := json.Unmarshal(rawList, &listResp); err != nil {
+		t.Fatal(err)
+	}
+	foundReg, foundCtx := false, false
+	for _, rawTool := range listResp["result"].(map[string]any)["tools"].([]any) {
+		tool := rawTool.(map[string]any)
+		schema := tool["inputSchema"].(map[string]any)
+		props := schema["properties"].(map[string]any)
+		switch tool["name"].(string) {
+		case "register_repo":
+			foundReg = true
+			if _, ok := props["aliases"]; !ok {
+				t.Fatal("register_repo schema missing aliases")
+			}
+			if _, ok := props["include_extensions"]; !ok {
+				t.Fatal("register_repo schema missing include_extensions")
+			}
+		case "get_file_context":
+			foundCtx = true
+			if req, hasReq := schema["required"]; hasReq && len(req.([]any)) > 0 {
+				t.Fatalf("get_file_context schema must not require path, got required=%v", req)
+			}
+			pathsProp, ok := props["paths"].(map[string]any)
+			if !ok {
+				t.Fatal("get_file_context schema missing paths")
+			}
+			if maxItems, _ := pathsProp["maxItems"].(float64); int(maxItems) != 16 {
+				t.Fatalf("expected paths maxItems=16, got %v", pathsProp["maxItems"])
+			}
+		}
+	}
+	if !foundReg || !foundCtx {
+		t.Fatalf("missing tools in tools/list: reg=%v ctx=%v", foundReg, foundCtx)
+	}
+
+	// 2. Single-path backward compatibility.
+	txt, isErr := callMCPToolRaw(t, srv, "get_file_context", map[string]any{
+		"path": "alpha.go",
+	})
+	if isErr {
+		t.Fatalf("single-path get_file_context error: %s", txt)
+	}
+	var singleResp search.FileContextResponse
+	if err := json.Unmarshal([]byte(txt), &singleResp); err != nil {
+		t.Fatal(err)
+	}
+	if singleResp.Status != "indexed" || len(singleResp.Chunks) != 1 || !strings.Contains(singleResp.Chunks[0].Body, "func Alpha") {
+		t.Fatalf("unexpected single-path FileContextResponse: %+v", singleResp)
+	}
+
+	// 3. Batch paths validation errors (fail closed).
+	for _, tc := range []struct {
+		name    string
+		args    map[string]any
+		wantSub string
+	}{
+		{
+			name:    "mutually_exclusive",
+			args:    map[string]any{"path": "alpha.go", "paths": []map[string]any{{"path": "multi.md"}}},
+			wantSub: "mutually exclusive",
+		},
+		{
+			name:    "neither_provided",
+			args:    map[string]any{},
+			wantSub: "required",
+		},
+		{
+			name:    "empty_paths_slice",
+			args:    map[string]any{"paths": []map[string]any{}},
+			wantSub: "required",
+		},
+		{
+			name:    "empty_item_path_with_index",
+			args:    map[string]any{"paths": []map[string]any{{"path": "alpha.go"}, {"path": "   "}}},
+			wantSub: "paths[1].path",
+		},
+		{
+			name: "exceeds_16",
+			args: func() map[string]any {
+				items := make([]map[string]any, 17)
+				for i := range items {
+					items[i] = map[string]any{"path": "alpha.go"}
+				}
+				return map[string]any{"paths": items}
+			}(),
+			wantSub: "16",
+		},
+		{
+			name:    "bad_ref_upfront",
+			args:    map[string]any{"ref": "nonexistent_ref_xyz", "paths": []map[string]any{{"path": "alpha.go"}}},
+			wantSub: "commit-pinned ref failed closed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, isErr := callMCPToolRaw(t, srv, "get_file_context", tc.args)
+			if !isErr || !strings.Contains(out, tc.wantSub) {
+				t.Fatalf("%s: expected isError=true containing %q, got isErr=%v out=%q", tc.name, tc.wantSub, isErr, out)
+			}
+		})
+	}
+
+	// 4. Batch paths without ref: valid files + missing sibling + multi-chunk overlap stitching.
+	txt, isErr = callMCPToolRaw(t, srv, "get_file_context", map[string]any{
+		"paths": []map[string]any{
+			{"path": "alpha.go", "chunk_ordinal": 0},
+			{"path": "multi.md"},
+			{"path": "does_not_exist.go"},
+		},
+	})
+	if isErr {
+		t.Fatalf("batch get_file_context failed: %s", txt)
+	}
+	var batchResp search.BatchFileContextResponse
+	if err := json.Unmarshal([]byte(txt), &batchResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(batchResp.Files) != 3 {
+		t.Fatalf("expected 3 files, got %d", len(batchResp.Files))
+	}
+	f0 := batchResp.Files[0]
+	if f0.Error != "" || f0.StartLine != 1 || f0.TotalLines < 5 || f0.ChunkOrdinal == nil || *f0.ChunkOrdinal != 0 || !strings.Contains(f0.Content, "func Alpha") {
+		t.Fatalf("unexpected files[0]: %+v", f0)
+	}
+	f1 := batchResp.Files[1]
+	if f1.Error != "" || f1.StartLine != 1 || f1.TotalLines != 140 || f1.EndLine != 140 {
+		t.Fatalf("unexpected multi.md batch item: start=%d end=%d total=%d err=%q", f1.StartLine, f1.EndLine, f1.TotalLines, f1.Error)
+	}
+	if strings.Count(f1.Content, "line_020:") != 1 || strings.Count(f1.Content, "line_140:") != 1 {
+		t.Fatalf("expected overlap-deduplicated multi.md content, got count(line_020)=%d count(line_140)=%d",
+			strings.Count(f1.Content, "line_020:"), strings.Count(f1.Content, "line_140:"))
+	}
+	f2 := batchResp.Files[2]
+	if f2.Error == "" || f2.Content != "" {
+		t.Fatalf("expected per-item error for missing sibling file, got %+v", f2)
+	}
+
+	// 5. Commit-pinned batch paths under single overlay ref=featSHA.
+	txt, isErr = callMCPToolRaw(t, srv, "get_file_context", map[string]any{
+		"ref": featSHA,
+		"paths": []map[string]any{
+			{"path": "alpha.go"},
+			{"path": "branch_only.go"},
+			{"path": "remove_me.go"},
+		},
+	})
+	if isErr {
+		t.Fatalf("commit-pinned batch get_file_context failed: %s", txt)
+	}
+	var refBatch search.BatchFileContextResponse
+	if err := json.Unmarshal([]byte(txt), &refBatch); err != nil {
+		t.Fatal(err)
+	}
+	if refBatch.Ref != featSHA || refBatch.Snapshot == nil || refBatch.Snapshot.VerifiedCommit != featSHA || refBatch.Snapshot.BaseCommit != baseSHA {
+		t.Fatalf("unexpected commit-pinned batch snapshot: %+v", refBatch.Snapshot)
+	}
+	if len(refBatch.Files) != 3 {
+		t.Fatalf("expected 3 files, got %d", len(refBatch.Files))
+	}
+	if refBatch.Files[0].Error != "" || !strings.Contains(refBatch.Files[0].Content, "func Alpha") {
+		t.Fatalf("unexpected ref alpha.go: %+v", refBatch.Files[0])
+	}
+	if refBatch.Files[1].Error != "" || !strings.Contains(refBatch.Files[1].Content, "feat_batch_marker") {
+		t.Fatalf("unexpected ref branch_only.go: %+v", refBatch.Files[1])
+	}
+	if refBatch.Files[2].Error == "" {
+		t.Fatalf("expected per-item error for deleted remove_me.go at featSHA, got %+v", refBatch.Files[2])
+	}
+}
+
+func BenchmarkGetFileContext(b *testing.B) {
+	ctx := context.Background()
+	repoDir := b.TempDir()
+	cmd := exec.Command("git", "-C", repoDir, "init", "-b", "main")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		b.Fatalf("git init: %v\n%s", err, string(out))
+	}
+	for i := 0; i < 16; i++ {
+		content := fmt.Sprintf("package bench\n\n// File %02d\nfunc BenchFn%02d() int {\n\treturn %d\n}\n", i, i, i)
+		if err := os.WriteFile(filepath.Join(repoDir, fmt.Sprintf("file_%02d.go", i)), []byte(content), 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	addCmd := exec.Command("git", "-C", repoDir, "add", ".")
+	if out, err := addCmd.CombinedOutput(); err != nil {
+		b.Fatalf("git add: %v\n%s", err, string(out))
+	}
+	commitCmd := exec.Command("git", "-C", repoDir, "commit", "-m", "bench")
+	commitCmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	if out, err := commitCmd.CombinedOutput(); err != nil {
+		b.Fatalf("git commit: %v\n%s", err, string(out))
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(b.TempDir(), "bench-db")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		b.Fatal(err)
+	}
+
+	srv := mcpserver.New(st, nil)
+	singlePayload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "get_file_context",
+			"arguments": map[string]any{"path": "file_00.go"},
+		},
+	})
+	batchItems := make([]map[string]any, 16)
+	for i := 0; i < 16; i++ {
+		batchItems[i] = map[string]any{"path": fmt.Sprintf("file_%02d.go", i)}
+	}
+	batch16Payload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "get_file_context",
+			"arguments": map[string]any{"paths": batchItems},
+		},
+	})
+	batch16RefPayload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "get_file_context",
+			"arguments": map[string]any{"ref": "HEAD", "paths": batchItems},
+		},
+	})
+
+	b.Run("single_path", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := srv.HandleMessage(ctx, singlePayload); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("batch_16_paths", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := srv.HandleMessage(ctx, batch16Payload); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("batch_16_paths_ref_HEAD", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := srv.HandleMessage(ctx, batch16RefPayload); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

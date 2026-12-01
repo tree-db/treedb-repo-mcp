@@ -269,10 +269,10 @@ func tsImportTarget(n *gotreesitter.Node, typ string, lang *gotreesitter.Languag
 }
 
 var tsNoiseByLang = map[string]map[string]struct{}{
-	"python": {"len": {}, "str": {}, "int": {}, "float": {}, "bool": {}, "list": {}, "dict": {}, "set": {}, "tuple": {}, "range": {}, "print": {}, "isinstance": {}, "type": {}, "super": {}},
+	"python":     {"len": {}, "str": {}, "int": {}, "float": {}, "bool": {}, "list": {}, "dict": {}, "set": {}, "tuple": {}, "range": {}, "print": {}, "isinstance": {}, "type": {}, "super": {}},
 	"javascript": {"require": {}, "Number": {}, "String": {}, "Boolean": {}, "Array": {}, "Object": {}},
 	"typescript": {"require": {}, "Number": {}, "String": {}, "Boolean": {}, "Array": {}, "Object": {}},
-	"rust": {"Some": {}, "None": {}, "Ok": {}, "Err": {}, "Box": {}, "Vec": {}},
+	"rust":       {"Some": {}, "None": {}, "Ok": {}, "Err": {}, "Box": {}, "Vec": {}},
 }
 
 func tsNoiseCall(langName, name, qual string) bool {

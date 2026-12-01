@@ -76,7 +76,8 @@ func (d *Daemon) handleCLIQuery(w http.ResponseWriter, r *http.Request) {
 		writeCLIError(w, http.StatusMethodNotAllowed, "method not allowed; use POST")
 		return
 	}
-	if d == nil || d.engine == nil {
+	eng := d.Engine()
+	if d == nil || eng == nil {
 		writeCLIError(w, http.StatusInternalServerError, "daemon search engine is unavailable")
 		return
 	}
@@ -100,7 +101,7 @@ func (d *Daemon) handleCLIQuery(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	switch target {
 	case "all", "unified":
-		res, err := d.engine.SearchUnified(ctx, search.UnifiedOptions{
+		res, err := eng.SearchUnified(ctx, search.UnifiedOptions{
 			Query:           q,
 			Ref:             req.Ref,
 			Mode:            req.Mode,
@@ -121,7 +122,7 @@ func (d *Daemon) handleCLIQuery(w http.ResponseWriter, r *http.Request) {
 		writeCLIJSON(w, res)
 
 	case "code":
-		res, err := d.engine.SearchCode(ctx, search.CodeOptions{
+		res, err := eng.SearchCode(ctx, search.CodeOptions{
 			Query:           q,
 			Ref:             req.Ref,
 			Mode:            req.Mode,
@@ -148,7 +149,7 @@ func (d *Daemon) handleCLIQuery(w http.ResponseWriter, r *http.Request) {
 			writeCLIError(w, http.StatusBadRequest, "--ref is not supported for --target github")
 			return
 		}
-		res, err := d.engine.SearchGitHub(ctx, search.GitHubOptions{
+		res, err := eng.SearchGitHub(ctx, search.GitHubOptions{
 			Query:           q,
 			Scope:           req.Scope,
 			Mode:            req.Mode,
@@ -174,7 +175,7 @@ func (d *Daemon) handleCLIQuery(w http.ResponseWriter, r *http.Request) {
 			writeCLIError(w, http.StatusBadRequest, "--response-mode is only supported for --target all, code, or github (not phrase)")
 			return
 		}
-		res, err := d.engine.PhraseSearch(ctx, search.PhraseOptions{
+		res, err := eng.PhraseSearch(ctx, search.PhraseOptions{
 			Phrase:      q,
 			Ref:         req.Ref,
 			Slop:        req.Slop,
@@ -197,7 +198,7 @@ func (d *Daemon) handleCLIQuery(w http.ResponseWriter, r *http.Request) {
 			writeCLIError(w, http.StatusBadRequest, "--response-mode is only supported for --target all, code, or github (not symbol)")
 			return
 		}
-		res, err := d.engine.SearchSymbols(ctx, search.SymbolOptions{
+		res, err := eng.SearchSymbols(ctx, search.SymbolOptions{
 			Name:     q,
 			Ref:      req.Ref,
 			Kind:     req.Kind,
@@ -222,7 +223,8 @@ func (d *Daemon) handleCLIGraph(w http.ResponseWriter, r *http.Request) {
 		writeCLIError(w, http.StatusMethodNotAllowed, "method not allowed; use POST")
 		return
 	}
-	if d == nil || d.engine == nil {
+	eng := d.Engine()
+	if d == nil || eng == nil {
 		writeCLIError(w, http.StatusInternalServerError, "daemon search engine is unavailable")
 		return
 	}
@@ -237,7 +239,7 @@ func (d *Daemon) handleCLIGraph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := d.engine.CodeGraph(r.Context(), opts)
+	res, err := eng.CodeGraph(r.Context(), opts)
 	if err != nil {
 		writeCLIError(w, http.StatusInternalServerError, err.Error())
 		return

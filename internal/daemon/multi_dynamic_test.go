@@ -4,10 +4,14 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/search"
 )
 
 func TestMultiDaemonDynamicRegisterBackfillAndRemove(t *testing.T) {
@@ -123,4 +127,444 @@ func TestMultiDaemonDynamicRegisterBackfillAndRemove(t *testing.T) {
 	if _, err := os.Stat(res.DataDir); !os.IsNotExist(err) {
 		t.Fatalf("expected managed data dir %q to be deleted, stat err=%v", res.DataDir, err)
 	}
+}
+
+func TestMultiDaemonRegisterRepoAliasesIncludeExtAndConcurrency(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmp := t.TempDir()
+	repoA := filepath.Join(tmp, "repoA")
+	repoB := filepath.Join(tmp, "repoB")
+	repoOther := filepath.Join(tmp, "repoOther")
+	for _, d := range []string{repoA, repoB, repoOther} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(repoA, "a.go"), []byte("package a\nfunc AlphaFunc() {}\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoB, "b.go"), []byte("package b\nfunc BetaFunc() {}\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoB, "config.json"), []byte(`{"marker":"json_ext_token_901"}`+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoB, "data.csv"), []byte("col\ncsv_ext_token_902\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoOther, "o.go"), []byte("package o\n"), 0o644)
+
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	// Note: repos[0] intentionally leaves Name == "" so we verify registry matching via GitHubRepo / canonical Path.
+	reg := config.RegistryConfig{
+		SocketPath:        filepath.Join(tmp, "multi.sock"),
+		ManagedMirrorsDir: filepath.Join(tmp, "mirrors"),
+		ManagedDataDir:    filepath.Join(tmp, "data"),
+		AllowRepoAdmin:    true,
+		Defaults: config.RepoSettings{
+			DisableGitHub: &noGH,
+			DisableWatch:  &noWatch,
+		},
+		Repos: []config.RepoEntry{
+			{
+				Name:       "",
+				Path:       repoA,
+				GitHubRepo: "org/alpha",
+				DataDir:    filepath.Join(tmp, "data", "alpha-db"),
+				Pinned:     true,
+			},
+		},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer md.Close()
+
+	waitBG := md.StartBackgroundSync(ctx)
+	defer func() {
+		cancel()
+		waitBG()
+	}()
+
+	// 1. Register new repoB with aliases and include_extensions.
+	res, err := md.RegisterRepo(ctx, RegisterRepoRequest{
+		Name:              "org/beta",
+		Path:              repoB,
+		Aliases:           []string{" org/beta-alias ", "BETA-ALIAS2", "org/beta-alias", "org/beta"},
+		IncludeExtensions: []string{".JSON", "csv", "json"},
+		WaitLexicalSec:    15,
+	})
+	if err != nil {
+		t.Fatalf("RegisterRepo beta: %v", err)
+	}
+	wantAliases := []string{"org/beta-alias", "BETA-ALIAS2"}
+	if !reflect.DeepEqual(res.Aliases, wantAliases) {
+		t.Fatalf("RegisterRepo aliases = %v, want %v", res.Aliases, wantAliases)
+	}
+	wantExts := []string{"csv", "json"}
+	if !reflect.DeepEqual(res.IncludeExtensions, wantExts) {
+		t.Fatalf("RegisterRepo include_extensions = %v, want %v", res.IncludeExtensions, wantExts)
+	}
+	if !res.LexicalReady {
+		t.Fatalf("expected LexicalReady=true, got %+v", res)
+	}
+
+	// Verify .json and .csv files were indexed because of include_extensions.
+	mrB, err := md.GetRepo("org/beta-alias")
+	if err != nil || mrB.Name != "org/beta" {
+		t.Fatalf("GetRepo alias = (%v, %v), want org/beta", mrB, err)
+	}
+	for _, tok := range []string{"json_ext_token_901", "csv_ext_token_902"} {
+		sRes, sErr := mrB.ActiveEngine().SearchCode(ctx, search.CodeOptions{Query: tok})
+		if sErr != nil || len(sRes.Hits) == 0 {
+			t.Fatalf("expected %s indexed via include_extensions, got res=%+v err=%v", tok, sRes, sErr)
+		}
+	}
+
+	// Verify repos.toml persisted aliases and include_extensions.
+	loadedReg, err := config.LoadRegistry(regPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry: %v", err)
+	}
+	if len(loadedReg.Repos) != 2 {
+		t.Fatalf("expected 2 repos in repos.toml, got %d", len(loadedReg.Repos))
+	}
+	if len(loadedReg.Repos[1].Aliases) != 2 || !reflect.DeepEqual(loadedReg.Repos[1].IncludeExtensions, []string{"csv", "json"}) {
+		t.Fatalf("unexpected persisted repos[1]: %+v", loadedReg.Repos[1])
+	}
+
+	// 2. Fail-closed on conflicting include_extensions for already-mounted repo.
+	if _, err := md.RegisterRepo(ctx, RegisterRepoRequest{
+		Name:              "org/beta",
+		Path:              repoB,
+		IncludeExtensions: []string{"xml"},
+	}); err == nil || !strings.Contains(err.Error(), "include_extensions") {
+		t.Fatalf("expected fail-closed include_extensions mismatch error, got %v", err)
+	}
+
+	// Normalized equivalent include_extensions on already-mounted repo succeeds.
+	reRes, err := md.RegisterRepo(ctx, RegisterRepoRequest{
+		Path:              repoB,
+		IncludeExtensions: []string{"CSV", ".json"},
+		Aliases:           []string{"org/beta-extra"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterRepo equivalent include_extensions failed: %v", err)
+	}
+	if !reRes.AlreadyMounted || !reflect.DeepEqual(reRes.IncludeExtensions, wantExts) {
+		t.Fatalf("unexpected re-register result: %+v", reRes)
+	}
+
+	// 3. Primary-name match on req.Aliases merges aliases without mounting duplicate.
+	aliasMatchRes, err := md.RegisterRepo(ctx, RegisterRepoRequest{
+		Name:    "beta-alias-name",
+		Path:    repoOther,
+		Aliases: []string{"org/beta", "org/beta-third"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterRepo primary-name alias match: %v", err)
+	}
+	if !aliasMatchRes.AlreadyMounted || aliasMatchRes.Name != "org/beta" {
+		t.Fatalf("expected AlreadyMounted org/beta via alias primary match, got %+v", aliasMatchRes)
+	}
+	if _, err := md.GetRepo("beta-alias-name"); err != nil {
+		t.Fatalf("expected merged Name alias beta-alias-name to resolve: %v", err)
+	}
+	if _, err := md.GetRepo("org/beta-third"); err != nil {
+		t.Fatalf("expected merged alias org/beta-third to resolve: %v", err)
+	}
+	if len(md.Repos()) != 2 {
+		t.Fatalf("expected still 2 mounted repos, got %d", len(md.Repos()))
+	}
+
+	// 4. Match already-mounted repoA by canonical path + merge aliases into r.Name == "" entry in repos.toml.
+	alphaRes, err := md.RegisterRepo(ctx, RegisterRepoRequest{
+		Name:    "alpha-custom-alias",
+		Path:    repoA,
+		Aliases: []string{"org/alpha-extra", "ORG/ALPHA-EXTRA"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterRepo alpha canonical path match: %v", err)
+	}
+	if !alphaRes.AlreadyMounted || alphaRes.Name != "org/alpha" {
+		t.Fatalf("expected AlreadyMounted org/alpha via canonical path, got %+v", alphaRes)
+	}
+	if err := md.SetRepoPinned("org/alpha", false); err != nil {
+		t.Fatalf("SetRepoPinned(r.Name==''): %v", err)
+	}
+	loadedReg, err = config.LoadRegistry(regPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry after alpha alias merge: %v", err)
+	}
+	if loadedReg.Repos[0].Pinned {
+		t.Fatalf("expected repos[0].Pinned=false persisted even with Name==''")
+	}
+	if !reflect.DeepEqual(loadedReg.Repos[0].Aliases, []string{"alpha-custom-alias", "org/alpha-extra"}) {
+		t.Fatalf("expected repos[0].Aliases persisted even with Name=='', got %v", loadedReg.Repos[0].Aliases)
+	}
+
+	// 5. Concurrent MultiStatus(), SnapshotAliases(), and AddRepoAliases() under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				_ = md.MultiStatus()
+				for _, mr := range md.Repos() {
+					_ = mr.SnapshotAliases()
+				}
+			}
+		}(g)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = md.AddRepoAliases("org/alpha", []string{"race-alias-1", "race-alias-2"})
+	}()
+	wg.Wait()
+
+	// 6. No-op persistence when registryPath == "".
+	cfgNoReg, err := config.DefaultConfig(repoOther)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgNoReg.DataDir = filepath.Join(tmp, "data-noreg")
+	cfgNoReg.DisableGitHub = true
+	cfgNoReg.DisableWatch = true
+	cfgNoReg.GitPollInterval = 0
+	mdNoReg, err := NewMulti([]config.NamedRepoConfig{{Name: "org/other", Config: cfgNoReg}}, "", "", Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMulti without registry: %v", err)
+	}
+	defer mdNoReg.Close()
+	if err := mdNoReg.AddRepoAliases("org/other", []string{"noreg-alias"}); err != nil {
+		t.Fatalf("AddRepoAliases without registry: %v", err)
+	}
+	if mr, err := mdNoReg.GetRepo("noreg-alias"); err != nil || mr.Name != "org/other" {
+		t.Fatalf("GetRepo noreg-alias = (%v, %v), want org/other", mr, err)
+	}
+}
+
+func TestMultiDaemonRegisterRepoInheritedDefaultIncludeExtensions(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmp := t.TempDir()
+	repoA := filepath.Join(tmp, "repoA")
+	repoB := filepath.Join(tmp, "repoB")
+	for _, d := range []string{repoA, repoB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(repoA, "a.csv"), []byte("col\nalpha_csv_tok\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoB, "b.csv"), []byte("col\nbeta_csv_tok\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoB, "b.json"), []byte(`{"k":"beta_json_tok"}`+"\n"), 0o644)
+
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		SocketPath:        filepath.Join(tmp, "multi.sock"),
+		ManagedMirrorsDir: filepath.Join(tmp, "mirrors"),
+		ManagedDataDir:    filepath.Join(tmp, "data"),
+		AllowRepoAdmin:    true,
+		Defaults: config.RepoSettings{
+			DisableGitHub:     &noGH,
+			DisableWatch:      &noWatch,
+			IncludeExtensions: []string{".CSV"},
+		},
+		Repos: []config.RepoEntry{
+			{
+				Name:    "org/alpha",
+				Path:    repoA,
+				DataDir: filepath.Join(tmp, "data", "alpha-db"),
+				Pinned:  true,
+			},
+		},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer md.Close()
+
+	waitBG := md.StartBackgroundSync(ctx)
+	defer func() {
+		cancel()
+		waitBG()
+	}()
+
+	// Initial mount passes only ".json", inheriting ".CSV" from reg.Defaults -> effective ["csv", "json"].
+	res1, err := md.RegisterRepo(ctx, RegisterRepoRequest{
+		Name:              "org/beta",
+		Path:              repoB,
+		IncludeExtensions: []string{".json"},
+		WaitLexicalSec:    15,
+	})
+	if err != nil {
+		t.Fatalf("initial RegisterRepo: %v", err)
+	}
+	wantExts := []string{"csv", "json"}
+	if !reflect.DeepEqual(res1.IncludeExtensions, wantExts) {
+		t.Fatalf("initial IncludeExtensions = %v, want %v", res1.IncludeExtensions, wantExts)
+	}
+
+	// Idempotent re-registration passing only ["json"] (plus new alias) must match inherited effective extensions.
+	res2, err := md.RegisterRepo(ctx, RegisterRepoRequest{
+		Name:              "org/beta",
+		Path:              repoB,
+		IncludeExtensions: []string{"json"},
+		Aliases:           []string{"beta-inherited-ok"},
+	})
+	if err != nil {
+		t.Fatalf("idempotent re-RegisterRepo with inherited defaults failed: %v", err)
+	}
+	if !res2.AlreadyMounted || !reflect.DeepEqual(res2.IncludeExtensions, wantExts) {
+		t.Fatalf("unexpected re-register result: %+v", res2)
+	}
+	if !reflect.DeepEqual(res2.Aliases, []string{"beta-inherited-ok"}) {
+		t.Fatalf("expected merged alias on re-register, got %v", res2.Aliases)
+	}
+
+	// Conflicting extension ["yaml"] -> effective ["csv", "yaml"] != ["csv", "json"] must still fail closed.
+	if _, err := md.RegisterRepo(ctx, RegisterRepoRequest{
+		Name:              "org/beta",
+		Path:              repoB,
+		IncludeExtensions: []string{"yaml"},
+	}); err == nil || !strings.Contains(err.Error(), "include_extensions") {
+		t.Fatalf("expected fail-closed conflict error for [csv yaml] vs [csv json], got %v", err)
+	}
+}
+
+func TestMultiDaemonBackfillWorkerRequeuesWhenActiveStoreNil(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmp := t.TempDir()
+	repoEmb := filepath.Join(tmp, "repo-emb")
+	repoLex := filepath.Join(tmp, "repo-lex")
+	for _, d := range []string{repoEmb, repoLex} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoEmb, "a.go"), []byte("package a\nfunc AlphaBackfillTarget() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoLex, "b.go"), []byte("package b\nfunc LexOnlyFunc() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	makeCfg := func(repoDir, dataDir string, withEmbedder bool) config.Config {
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = dataDir
+		cfg.DisableGitHub = true
+		cfg.DisableWatch = true
+		cfg.GitPollInterval = 0
+		cfg.MaintainInterval = 0
+		if withEmbedder {
+			cfg.Embedding = config.EmbeddingConfig{
+				Provider:   "hashing",
+				Dimensions: 64,
+				Normalize:  true,
+			}
+		}
+		return cfg
+	}
+
+	md, err := NewMulti([]config.NamedRepoConfig{
+		{Name: "org/emb", Config: makeCfg(repoEmb, filepath.Join(tmp, "data-emb"), true)},
+		{Name: "org/lex", Config: makeCfg(repoLex, filepath.Join(tmp, "data-lex"), false)},
+	}, "", "", Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+	md.backfillRequeueDelay = 10 * time.Millisecond
+
+	mrEmb, err := md.GetRepo("org/emb")
+	if err != nil {
+		_ = md.Close()
+		t.Fatalf("GetRepo org/emb: %v", err)
+	}
+
+	// Simulate transient ActiveStore() == nil window (e.g. during recoverStoreLocked).
+	mrEmb.Daemon.storeMu.Lock()
+	savedRT := mrEmb.Daemon.runtime
+	mrEmb.Daemon.runtime = &daemonRuntime{}
+	mrEmb.Daemon.storeMu.Unlock()
+
+	var restored sync.Once
+	restoreRuntime := func() {
+		restored.Do(func() {
+			mrEmb.Daemon.storeMu.Lock()
+			if !mrEmb.Daemon.closed {
+				mrEmb.Daemon.runtime = savedRT
+			} else if savedRT != nil && savedRT.store != nil {
+				_ = savedRT.store.Close()
+			}
+			mrEmb.Daemon.storeMu.Unlock()
+		})
+	}
+	t.Cleanup(func() {
+		restoreRuntime()
+		_ = md.Close()
+	})
+
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		md.runBackfillWorker(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-workerDone
+	}()
+
+	mrEmb.EmbedStatus.SetState("pending", "")
+	md.enqueueBackfill("org/lex")
+	md.enqueueBackfill("org/emb")
+
+	// Wait across multiple requeue cycles: org/lex (HasEmbedder()==false) should be skipped/dropped,
+	// while org/emb (ActiveStore()==nil) must remain queued and not move out of pending.
+	time.Sleep(60 * time.Millisecond)
+	q := md.BackfillQueueSnapshot()
+	if len(q) != 1 || q[0] != "org/emb" {
+		t.Fatalf("expected queue=[org/emb] during transient nil store, got %v", q)
+	}
+	if st, _, _, _, _ := mrEmb.EmbedStatus.Snapshot(); st != "pending" {
+		t.Fatalf("expected org/emb EmbedStatus=pending while store is nil, got %q", st)
+	}
+
+	// Restore active store: worker must pick up the requeued repo and complete backfill.
+	restoreRuntime()
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		st, _, _, _, errMsg := mrEmb.EmbedStatus.Snapshot()
+		if st == "error" {
+			t.Fatalf("unexpected backfill error after store restored: %s", errMsg)
+		}
+		if st == "ready" && len(md.BackfillQueueSnapshot()) == 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	st, _, _, _, errMsg := mrEmb.EmbedStatus.Snapshot()
+	t.Fatalf("timed out waiting for requeued backfill to finish (status=%q err=%q queue=%v)", st, errMsg, md.BackfillQueueSnapshot())
 }

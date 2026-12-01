@@ -145,28 +145,28 @@ type RetainInput struct {
 	Entities           []string        `json:"entities,omitempty"`
 	Relations          []RelationInput `json:"relations,omitempty"`
 	LinkedCommitSHA    string          `json:"linked_commit_sha,omitempty"`
-	SourceTurnID       string   `json:"source_turn_id,omitempty"`
-	SourceAgentID      string   `json:"source_agent_id,omitempty"`
-	ValidFrom          string   `json:"valid_from,omitempty"`
-	ValidUntil         string   `json:"valid_until,omitempty"`
-	SupersedesID       string   `json:"supersedes_id,omitempty"`
-	TTLSeconds         int64    `json:"ttl_seconds,omitempty"`
-	DedupeMode         string   `json:"dedupe_mode,omitempty"` // warn (default) | auto_supersede | off
+	SourceTurnID       string          `json:"source_turn_id,omitempty"`
+	SourceAgentID      string          `json:"source_agent_id,omitempty"`
+	ValidFrom          string          `json:"valid_from,omitempty"`
+	ValidUntil         string          `json:"valid_until,omitempty"`
+	SupersedesID       string          `json:"supersedes_id,omitempty"`
+	TTLSeconds         int64           `json:"ttl_seconds,omitempty"`
+	DedupeMode         string          `json:"dedupe_mode,omitempty"` // warn (default) | auto_supersede | off
 }
 
 // RecallOptions configures memory_recall.
 type RecallOptions struct {
-	Query              string  `json:"query,omitempty"`
-	Mode               string  `json:"mode,omitempty"` // "" (auto) | hybrid | vector | lexical
-	Namespace          string  `json:"namespace,omitempty"`
-	Kind               string  `json:"kind,omitempty"`
-	Tier               string  `json:"tier,omitempty"`
-	VerificationStatus string  `json:"verification_status,omitempty"`
-	Tag                string  `json:"tag,omitempty"`
-	LinkedPath         string  `json:"linked_path,omitempty"`
-	Ref                string  `json:"ref,omitempty"`
-	AsOf               string  `json:"as_of,omitempty"`
-	MinConfidence      float64 `json:"min_confidence,omitempty"`
+	Query                   string  `json:"query,omitempty"`
+	Mode                    string  `json:"mode,omitempty"` // "" (auto) | hybrid | vector | lexical
+	Namespace               string  `json:"namespace,omitempty"`
+	Kind                    string  `json:"kind,omitempty"`
+	Tier                    string  `json:"tier,omitempty"`
+	VerificationStatus      string  `json:"verification_status,omitempty"`
+	Tag                     string  `json:"tag,omitempty"`
+	LinkedPath              string  `json:"linked_path,omitempty"`
+	Ref                     string  `json:"ref,omitempty"`
+	AsOf                    string  `json:"as_of,omitempty"`
+	MinConfidence           float64 `json:"min_confidence,omitempty"`
 	IncludeInactive         bool    `json:"include_inactive,omitempty"`
 	IncludeExpired          bool    `json:"include_expired,omitempty"`
 	ExcludeInjectionFlagged bool    `json:"exclude_injection_flagged,omitempty"`
@@ -1026,9 +1026,9 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		}
 		fused := make(map[string]*candEntry, fetchK*2)
 		const (
-			memRRFK        = 60.0
-			memTextWeight  = 1.02
-			memVecWeight   = 1.00
+			memRRFK       = 60.0
+			memTextWeight = 1.02
+			memVecWeight  = 1.00
 		)
 
 		// 1. Vector leg (hybrid or vector mode) using TreeDB's column_graph SearchVectorIndex.

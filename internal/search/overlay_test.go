@@ -2,12 +2,16 @@ package search_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
@@ -545,5 +549,185 @@ func TestCommitPinnedOverlaySubdirRepoDir(t *testing.T) {
 	}
 	if ctxIgn.Status != "excluded" || ctxIgn.SkipReason != "excluded_extension" {
 		t.Fatalf("expected excluded_extension for ignored.bin in subdir RepoDir, got %+v", ctxIgn)
+	}
+}
+
+func TestGetFilesContextAtRef_ConcurrentChunkReplacementSnapshotConsistency(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	repoDir := t.TempDir()
+	siblingNames := []string{"sib0.md", "sib1.md", "sib2.md", "sib3.md"}
+	for _, name := range siblingNames {
+		if err := os.WriteFile(filepath.Join(repoDir, name), []byte("# "+name+"\nSibling line.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "grow.md"), []byte("# grow\ninitial\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "db")
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	buildChunkGen := func(prefix string, chunkCount int) ([][]byte, [][]byte, string) {
+		parentID := store.EncodeParentID("grow.md")
+		ids := make([][]byte, 0, chunkCount)
+		docs := make([][]byte, 0, chunkCount)
+		var full strings.Builder
+		for ord := 0; ord < chunkCount; ord++ {
+			id := fmt.Sprintf("%s#%d", parentID, ord)
+			line1 := fmt.Sprintf("%s_line_%02d_a", prefix, ord*2+1)
+			line2 := fmt.Sprintf("%s_line_%02d_b", prefix, ord*2+2)
+			body := line1 + "\n" + line2 + "\n"
+			full.WriteString(body)
+			doc := map[string]any{
+				"id":            id,
+				"path":          "grow.md",
+				"title":         "grow.md",
+				"chunk_parent":  parentID,
+				"chunk_ordinal": ord,
+				"chunk_kind":    "chunk",
+				"body":          body,
+				"meta": map[string]any{
+					"top_dir":     "(root)",
+					"sub_dir":     "(root)",
+					"ext":         "md",
+					"lang":        "markdown",
+					"start_line":  ord*2 + 1,
+					"end_line":    ord*2 + 2,
+					"chunk_count": chunkCount,
+					"updated_at":  int64(1700000000),
+				},
+			}
+			raw, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatalf("marshal chunk: %v", err)
+			}
+			ids = append(ids, []byte(id))
+			docs = append(docs, raw)
+		}
+		return ids, docs, full.String()
+	}
+
+	// Start with 12-chunk generation so ordinal > 9 sorting (#0..#11, not #0,#1,#10,#11,#2) is verified too.
+	genSmallIDs, genSmallDocs, genSmallFull := buildChunkGen("GENA", 2)
+	genLargeIDs, genLargeDocs, genLargeFull := buildChunkGen("GENB", 12)
+	parentID := [][]byte{[]byte(store.EncodeParentID("grow.md"))}
+
+	replaceChunks := func(ids, docs [][]byte) error {
+		if _, err := st.RepoChunks.DeleteChunkedDocuments(parentID); err != nil {
+			return err
+		}
+		return st.InsertBatchWithVectors(st.RepoChunks, ids, docs, nil)
+	}
+	if err := replaceChunks(genLargeIDs, genLargeDocs); err != nil {
+		t.Fatalf("seed 12-chunk generation: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	reqs := []search.FileContextRequest{
+		{Path: "sib0.md"},
+		{Path: "sib1.md"},
+		{Path: "grow.md"},
+		{Path: "sib2.md"},
+		{Path: "sib3.md"},
+	}
+
+	// Verify >10 chunk ordinal ordering deterministically before starting concurrent writer.
+	initialBatch, err := eng.GetFilesContextAtRef(ctx, reqs, "")
+	if err != nil {
+		t.Fatalf("initial GetFilesContextAtRef: %v", err)
+	}
+	if len(initialBatch.Files) != 5 || initialBatch.Files[2].Status != "indexed" || initialBatch.Files[2].Content != genLargeFull {
+		t.Fatalf("initial 12-chunk batch item mismatch:\ngot status=%q content=%q\nwant=%q",
+			initialBatch.Files[2].Status, initialBatch.Files[2].Content, genLargeFull)
+	}
+
+	var stopWriter atomic.Bool
+	writerErr := make(chan error, 1)
+	var writerWG sync.WaitGroup
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		useSmall := true
+		for !stopWriter.Load() {
+			var rErr error
+			if useSmall {
+				rErr = replaceChunks(genSmallIDs, genSmallDocs)
+			} else {
+				rErr = replaceChunks(genLargeIDs, genLargeDocs)
+			}
+			if rErr != nil {
+				writerErr <- rErr
+				return
+			}
+			useSmall = !useSmall
+		}
+		writerErr <- nil
+	}()
+
+	var sawIndexed atomic.Int32
+	deadline := time.Now().Add(4 * time.Second)
+	for i := 0; i < 200 && time.Now().Before(deadline); i++ {
+		resp, err := eng.GetFilesContextAtRef(ctx, reqs, "")
+		if err != nil {
+			stopWriter.Store(true)
+			writerWG.Wait()
+			t.Fatalf("GetFilesContextAtRef iter %d: %v", i, err)
+		}
+		if len(resp.Files) != 5 {
+			stopWriter.Store(true)
+			writerWG.Wait()
+			t.Fatalf("expected 5 files, got %d", len(resp.Files))
+		}
+		grow := resp.Files[2]
+		if grow.Status == "indexed" {
+			sawIndexed.Add(1)
+			switch grow.Content {
+			case genSmallFull:
+				if grow.EndLine != 4 || grow.TotalLines != 4 {
+					stopWriter.Store(true)
+					writerWG.Wait()
+					t.Fatalf("iter %d: GenA line bounds=(%d,%d), want (4,4)", i, grow.EndLine, grow.TotalLines)
+				}
+			case genLargeFull:
+				if grow.EndLine != 24 || grow.TotalLines != 24 {
+					stopWriter.Store(true)
+					writerWG.Wait()
+					t.Fatalf("iter %d: GenB line bounds=(%d,%d), want (24,24)", i, grow.EndLine, grow.TotalLines)
+				}
+			default:
+				stopWriter.Store(true)
+				writerWG.Wait()
+				t.Fatalf("iter %d: torn/truncated indexed snapshot for grow.md! status=%q end=%d total=%d content=%q",
+					i, grow.Status, grow.EndLine, grow.TotalLines, grow.Content)
+			}
+		} else if grow.Status != "unindexed" {
+			stopWriter.Store(true)
+			writerWG.Wait()
+			t.Fatalf("iter %d: unexpected status %q (%s)", i, grow.Status, grow.Error)
+		}
+	}
+
+	stopWriter.Store(true)
+	writerWG.Wait()
+	if err := <-writerErr; err != nil {
+		t.Fatalf("writer failed: %v", err)
+	}
+	if sawIndexed.Load() == 0 {
+		t.Fatal("expected to observe at least one indexed response during concurrent replacements")
 	}
 }

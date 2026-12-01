@@ -615,12 +615,13 @@ func runDaemon(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer st.Close()
 
 	d, err := daemon.New(st, daemon.Options{Logf: log.Printf})
 	if err != nil {
+		_ = st.Close()
 		return err
 	}
+	defer d.Close()
 
 	waitBG := d.StartBackgroundSync(ctx)
 	var waitInit func()

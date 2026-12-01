@@ -13,8 +13,8 @@ All 16 MCP tools exposed by `treedb-repo-mcp` (v0.3.0+) over Streamable HTTP (`P
 
 1. **`list_repos`** — Returns `multi_repo`, `default_repo`, `repo_count`, `overall_health`, `backfill_queue`, and per-repo summaries (`head_sha`, `indexed_sha`, `lag_commits`, `files_indexed`, `symbol_count`, `disk_mib`, `pinned`, `auto_managed`, `idle_days`, `queries_24h`, `embedding_state`, `embedding_progress_pct`).
 2. **`register_repo`** — Dynamically clones (shallow mirror) and mounts an arbitrary GitHub repo (`github_repo: "owner/repo"`) or local `path`.
-   - Params: `github_repo`, `path`, `name`, `pinned` (default `false`), `disable_github`, `added_by`, `wait_lexical_sec` (default `15`, max `60`).
-   - Runs Stage 1 lexical + AST symbol indexing immediately (~5–30s) and enqueues Stage 2 GPU embedding backfill automatically; unpinned repos auto-evict after `repo_idle_ttl` (default `14d`).
+   - Params: `github_repo`, `path`, `name`, `aliases`, `include_extensions`, `pinned` (default `false`), `disable_github`, `added_by`, `wait_lexical_sec` (default `15`, max `60`).
+   - Merges `aliases` onto already-mounted repos; fails closed if `include_extensions` conflicts with an already-mounted repo's configuration. Runs Stage 1 lexical + AST symbol indexing immediately (~5–30s) and enqueues Stage 2 GPU embedding backfill automatically; unpinned repos auto-evict after `repo_idle_ttl` (default `14d`).
 3. **`remove_repo`** — Unmounts a repo, stops its watchers/pollers, and optionally deletes its managed mirror + TreeDB data dir (`repo` required, `force`, `delete_data`). Refuses pinned repos unless `force: true`.
 4. **`register_turn`** — Persists one structured agent turn into `control.db` for the Owner Dashboard (`/dashboard`).
    - Required: `agent_id`, `session_id`, `summary`.
@@ -28,7 +28,7 @@ All 16 MCP tools exposed by `treedb-repo-mcp` (v0.3.0+) over Streamable HTTP (`P
 7. **`search_github`** — GitHub issues/PRs/reviews/comments search (`scope`, `state`, `author`, `exclude_bots`, `label`, `comment_kind`, `number_min`, `number_max`, `updated_after`, `updated_before`, `max_per_thread`).
 8. **`phrase_search`** — Native streaming Block-Max WAND exact/proximity phrase search (`phrase`, `slop`, `collection`, `top_dir`, `ext`, `exclude_bots`, `state`, `body_only`, `exact_literal`, `dedupe_content`, `top_k`, `max_per_parent`, `explain`).
 9. **`find_symbol`** — AST symbol lookup (`name`, `kind`, `lang`, `top_dir`, `defs_only`, `top_k`, `repo`, `repos`, `ref`).
-10. **`get_file_context`** — Fetch file chunks by `chunk_ordinal` (±1 neighbor) or `start_line`/`end_line` with explicit `status` and `skip_reason` (`repo`, `ref`, `path`).
+10. **`get_file_context`** — Fetch file chunks by `chunk_ordinal` (±1 neighbor) or `start_line`/`end_line` with explicit `status` and `skip_reason` (`repo`, `ref`, `path`), or batch up to 16 `{path, start_line, end_line, chunk_ordinal}` items via `paths` under a single consistent snapshot/`ref` (`path` and `paths` are mutually exclusive).
 11. **`get_github_thread`** — Reconstruct full issue/PR body + chronological comments/reviews (`repo`, `number`, `exclude_bots`, `offset`, `limit`).
 12. **`memory_retain`** — Persist code-linked agent memory with secret scanning & immutable versioning (`repo`, `namespace`, `kind`, `title`, `body`, `tags`, `linked_paths`, `linked_symbols`, `linked_commit_sha`, `supersedes_id`, `ttl_seconds`).
 13. **`memory_recall`** — Recall retained memories with automatic git code-drift warnings (`repo`, `repos`, `query`, `namespace`, `kind`, `tag`, `linked_path`, `ref`, `include_inactive`, `include_expired`, `top_k`).

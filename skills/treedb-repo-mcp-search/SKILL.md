@@ -27,11 +27,14 @@ When a task involves a GitHub repository (`owner/repo`):
    ```json
    {
      "github_repo": "owner/repo",
+     "aliases": ["optional-alias"],
+     "include_extensions": ["json"],
      "pinned": false,
      "added_by": "<your-agent-id>",
      "wait_lexical_sec": 15
    }
    ```
+   - Optional `aliases` merge onto existing mounts; optional `include_extensions` adds extra extensions on mount (and fails closed on mismatch if the repo is already mounted).
    - Never set `pinned: true` unless the user explicitly asks to keep the repo permanently; leaving `pinned: false` lets the 14-day idle reaper clean it up automatically once no longer needed.
    - Start querying immediately once `lexical_ready: true` (default mode and `mode: "hybrid"` automatically fall back to lexical search with a diagnostic note until background GPU backfill completes on `192.168.0.171`, then upgrade seamlessly to `hybrid`/`vector`).
 
@@ -40,7 +43,7 @@ When a task involves a GitHub repository (`owner/repo`):
 - **Always pass `repo: "owner/repo"`** (or `repos: ["owner/a", "owner/b"]` for cross-repo fan-out).
 - **Use `find_symbol` first for code navigation**: AST-extracted definitions/declarations across Go, C, C++, Rust, Python, TypeScript, JavaScript, and Java (`defs_only: true` ranks real definitions above prototypes/tests; pass `include_body: true` to fetch the definition source in a single round-trip).
 - **When NOT to use remote MCP**: Do not query a remote/shared server (like `host185`) for **uncommitted local working-tree edits, untracked files, or unpushed local commits**, or for reading exact lines of a single local file you already have open to edit — read the local file directly (remote mirrors only index pushed git commits; a local stdio `treedb-repo-mcp` daemon with `fsnotify` indexes live dirty-tree edits).
-- **Use `response_mode: "passage"`** for token-efficient line-snapped excerpts instead of full chunks.
+- **Use `response_mode: "passage"`** for token-efficient line-snapped excerpts instead of full chunks, and **`get_file_context(paths=[...])`** to batch up to 16 file/range reads under one consistent snapshot/`ref`.
 - **Use `ref: "<git_sha_or_HEAD>"`** whenever verifying claims against a specific commit or branch (fail-closed commit-exact overlay).
 - **Use `phrase_search`** for exact multi-word phrases, error strings, or identifiers (native Block-Max WAND positional postings; `body_only: true`, `exact_literal: true`, `dedupe_content: true`).
 - **Use `search_github`** with `exclude_bots: true` and reconstruct full threads with `get_github_thread` before citing.

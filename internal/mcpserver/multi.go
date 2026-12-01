@@ -112,16 +112,12 @@ func NewMultiFromDaemon(md *daemon.MultiDaemon) (*Server, error) {
 	mounted := md.Repos()
 	targets := make([]RepoTarget, 0, len(mounted))
 	for _, mr := range mounted {
-		var aliases []string
-		if len(mr.Aliases) > 0 {
-			aliases = append([]string(nil), mr.Aliases...)
-		}
 		targets = append(targets, RepoTarget{
 			Name:    mr.Name,
-			Aliases: aliases,
-			Store:   mr.Store,
-			Engine:  mr.Engine,
-			Memory:  mr.Memory,
+			Aliases: mr.SnapshotAliases(),
+			Store:   mr.ActiveStore(),
+			Engine:  mr.ActiveEngine(),
+			Memory:  mr.ActiveMemory(),
 			Ctrl:    mr.Daemon,
 		})
 	}
@@ -138,42 +134,59 @@ func (s *Server) allTargets() []RepoTarget {
 		mounted := s.dynCtrl.Repos()
 		out := make([]RepoTarget, 0, len(mounted))
 		for _, mr := range mounted {
-			memSvc := mr.Memory
-			if memSvc == nil && mr.Store != nil {
-				memSvc = memory.NewService(mr.Store)
-			}
-			var aliases []string
-			if len(mr.Aliases) > 0 {
-				aliases = append([]string(nil), mr.Aliases...)
-			}
 			out = append(out, RepoTarget{
 				Name:    mr.Name,
-				Aliases: aliases,
-				Store:   mr.Store,
-				Engine:  mr.Engine,
-				Memory:  memSvc,
+				Aliases: mr.SnapshotAliases(),
+				Store:   mr.ActiveStore(),
+				Engine:  mr.ActiveEngine(),
+				Memory:  mr.ActiveMemory(),
 				Ctrl:    mr.Daemon,
 			})
 		}
 		return out
 	}
 	if len(s.targets) > 0 {
-		return s.targets
+		out := make([]RepoTarget, len(s.targets))
+		for i, t := range s.targets {
+			if t.Ctrl != nil {
+				if rp, ok := t.Ctrl.(interface{ Store() *store.Store }); ok {
+					t.Store = rp.Store()
+				}
+				if rp, ok := t.Ctrl.(interface{ Engine() *search.Engine }); ok {
+					t.Engine = rp.Engine()
+				}
+				if rp, ok := t.Ctrl.(interface{ Memory() *memory.Service }); ok {
+					t.Memory = rp.Memory()
+				}
+			}
+			out[i] = t
+		}
+		return out
 	}
+	st := s.activeStore()
+	eng := s.activeEngine()
+	memSvc := s.activeMemory()
 	name := ""
-	if s.store != nil {
-		cfg := s.store.Config()
+	if st != nil {
+		cfg := st.Config()
 		if strings.TrimSpace(cfg.GitHubRepo) != "" {
 			name = strings.TrimSpace(cfg.GitHubRepo)
 		} else {
 			name = cfg.RepoDir
 		}
+	} else if s.ctrl != nil {
+		rep := s.ctrl.Status()
+		if strings.TrimSpace(rep.GitHubRepo) != "" {
+			name = strings.TrimSpace(rep.GitHubRepo)
+		} else {
+			name = rep.RepoDir
+		}
 	}
 	return []RepoTarget{{
 		Name:   name,
-		Store:  s.store,
-		Engine: s.engine,
-		Memory: s.mem,
+		Store:  st,
+		Engine: eng,
+		Memory: memSvc,
 		Ctrl:   s.ctrl,
 	}}
 }
@@ -214,8 +227,8 @@ func (s *Server) resolveOneTarget(requested string) (RepoTarget, error) {
 	}
 	lower := strings.ToLower(req)
 	if s.dynCtrl == nil && s.byLower != nil {
-		if idx, ok := s.byLower[lower]; ok {
-			return s.targets[idx], nil
+		if idx, ok := s.byLower[lower]; ok && idx < len(targets) {
+			return targets[idx], nil
 		}
 	}
 	// Resolution precedence:
@@ -403,6 +416,9 @@ func (s *Server) runFanOutResponse(
 	fn func(ctx context.Context, t RepoTarget) (search.Response, error),
 ) (search.Response, error) {
 	if len(targets) == 1 {
+		if targets[0].Engine == nil {
+			return search.Response{}, errors.New("repository search engine is temporarily unavailable (reopen pending)")
+		}
 		res, err := fn(ctx, targets[0])
 		if err != nil {
 			return search.Response{}, err
@@ -429,6 +445,10 @@ func (s *Server) runFanOutResponse(
 		wg.Add(1)
 		go func(idx int, tgt RepoTarget) {
 			defer wg.Done()
+			if tgt.Engine == nil {
+				parts[idx] = partResult{name: tgt.Name, err: errors.New("repository search engine is temporarily unavailable (reopen pending)")}
+				return
+			}
 			r, err := fn(ctx, tgt)
 			parts[idx] = partResult{name: tgt.Name, res: r, err: err}
 		}(i, t)
@@ -527,6 +547,9 @@ func (s *Server) runFanOutSymbols(
 	opts search.SymbolOptions,
 ) (search.SymbolResponse, error) {
 	if len(targets) == 1 {
+		if targets[0].Engine == nil {
+			return search.SymbolResponse{}, errors.New("repository search engine is temporarily unavailable (reopen pending)")
+		}
 		res, err := targets[0].Engine.SearchSymbols(ctx, opts)
 		if err != nil {
 			return search.SymbolResponse{}, err
@@ -553,6 +576,10 @@ func (s *Server) runFanOutSymbols(
 		wg.Add(1)
 		go func(idx int, tgt RepoTarget) {
 			defer wg.Done()
+			if tgt.Engine == nil {
+				parts[idx] = partResult{name: tgt.Name, err: errors.New("repository search engine is temporarily unavailable (reopen pending)")}
+				return
+			}
 			r, err := tgt.Engine.SearchSymbols(ctx, opts)
 			parts[idx] = partResult{name: tgt.Name, res: r, err: err}
 		}(i, t)
@@ -628,6 +655,9 @@ func (s *Server) runFanOutMemories(
 	opts memory.RecallOptions,
 ) (memory.RecallResponse, error) {
 	if len(targets) == 1 {
+		if targets[0].Memory == nil {
+			return memory.RecallResponse{}, errors.New("repository memory service is temporarily unavailable (reopen pending)")
+		}
 		res, err := targets[0].Memory.Recall(ctx, opts)
 		if err != nil {
 			return memory.RecallResponse{}, err
@@ -664,6 +694,10 @@ func (s *Server) runFanOutMemories(
 		wg.Add(1)
 		go func(idx int, tgt RepoTarget) {
 			defer wg.Done()
+			if tgt.Memory == nil {
+				parts[idx] = partResult{name: tgt.Name, err: errors.New("repository memory service is temporarily unavailable (reopen pending)")}
+				return
+			}
 			r, err := tgt.Memory.Recall(ctx, opts)
 			parts[idx] = partResult{name: tgt.Name, res: r, err: err}
 		}(i, t)
@@ -786,6 +820,9 @@ func (s *Server) runFanOutGraph(
 	opts memory.GraphQueryOptions,
 ) (memory.GraphResponse, error) {
 	if len(targets) == 1 {
+		if targets[0].Memory == nil {
+			return memory.GraphResponse{}, errors.New("repository memory service is temporarily unavailable (reopen pending)")
+		}
 		res, err := targets[0].Memory.QueryGraph(ctx, opts)
 		if err != nil {
 			return memory.GraphResponse{}, err
@@ -817,6 +854,10 @@ func (s *Server) runFanOutGraph(
 		wg.Add(1)
 		go func(idx int, tgt RepoTarget) {
 			defer wg.Done()
+			if tgt.Memory == nil {
+				parts[idx] = partResult{name: tgt.Name, err: errors.New("repository memory service is temporarily unavailable (reopen pending)")}
+				return
+			}
 			r, err := tgt.Memory.QueryGraph(ctx, opts)
 			parts[idx] = partResult{name: tgt.Name, res: r, err: err}
 		}(i, t)
@@ -907,6 +948,9 @@ func (s *Server) runFanOutMemoryPack(
 	opts memory.PackOptions,
 ) (memory.PackResponse, error) {
 	if len(targets) == 1 {
+		if targets[0].Memory == nil {
+			return memory.PackResponse{}, errors.New("repository memory service is temporarily unavailable (reopen pending)")
+		}
 		res, err := targets[0].Memory.Pack(ctx, opts)
 		if err != nil {
 			return memory.PackResponse{}, err
@@ -941,6 +985,10 @@ func (s *Server) runFanOutMemoryPack(
 		wg.Add(1)
 		go func(idx int, tgt RepoTarget) {
 			defer wg.Done()
+			if tgt.Memory == nil {
+				parts[idx] = partResult{name: tgt.Name, err: errors.New("repository memory service is temporarily unavailable (reopen pending)")}
+				return
+			}
 			r, err := tgt.Memory.Pack(ctx, opts)
 			parts[idx] = partResult{name: tgt.Name, res: r, err: err}
 		}(i, t)

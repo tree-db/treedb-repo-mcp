@@ -288,7 +288,7 @@ func (h *Handler) handleSyncRepo(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
-	res, err := mr.Daemon.TriggerSync(r.Context(), true, !mr.Store.Config().DisableGitHub, false)
+	res, err := mr.Daemon.TriggerSync(r.Context(), true, !mr.ActiveConfig().DisableGitHub, false)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "result": res})
 		return
@@ -317,7 +317,11 @@ func (h *Handler) resolveMemoryService(repo string) (*memory.Service, string, er
 	if err != nil {
 		return nil, "", err
 	}
-	return mr.Memory, mr.Name, nil
+	memSvc := mr.ActiveMemory()
+	if memSvc == nil {
+		return nil, "", http.ErrMissingFile
+	}
+	return memSvc, mr.Name, nil
 }
 
 func (h *Handler) collectMemories(
@@ -344,8 +348,8 @@ func (h *Handler) collectMemories(
 			if reqRepo != "" && !strings.EqualFold(mr.Name, reqRepo) {
 				continue
 			}
-			if mr.Memory != nil {
-				targets = append(targets, target{name: mr.Name, svc: mr.Memory})
+			if memSvc := mr.ActiveMemory(); memSvc != nil {
+				targets = append(targets, target{name: mr.Name, svc: memSvc})
 			}
 		}
 	}
