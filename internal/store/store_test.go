@@ -1824,3 +1824,120 @@ func Helper() {}
 		t.Fatalf("expected 1 caller Entry on upgraded store, got %+v", res2.Callers)
 	}
 }
+
+func TestOpenForSyncAndNeedsStorageCompaction(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg", "alpha.go"), []byte(`package pkg
+
+func AlphaEntry() string {
+	return "alpha_unique_token"
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg", "beta.go"), []byte(`package pkg
+
+func BetaEntry() string {
+	return "beta_unique_token"
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-open-for-sync")
+	cfg.DisableGitHub = true
+
+	st, err := store.OpenForSync(cfg)
+	if err != nil {
+		t.Fatalf("OpenForSync: %v", err)
+	}
+	if st.ReadOnly() {
+		t.Fatalf("expected OpenForSync store to be read-write")
+	}
+
+	needs, err := st.NeedsStorageCompaction()
+	if err != nil {
+		t.Fatalf("NeedsStorageCompaction (empty): %v", err)
+	}
+	if needs {
+		t.Fatalf("expected NeedsStorageCompaction=false on empty store")
+	}
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	needs, err = st.NeedsStorageCompaction()
+	if err != nil {
+		t.Fatalf("NeedsStorageCompaction (fresh sync): %v", err)
+	}
+	if needs {
+		t.Fatalf("expected NeedsStorageCompaction=false after fresh cold sync")
+	}
+
+	if err := st.CompactStorage(ctx); err != nil {
+		t.Fatalf("CompactStorage: %v", err)
+	}
+
+	// Deleting a file introduces tombstones/stale postings so NeedsStorageCompaction must become true.
+	if err := os.Remove(filepath.Join(repoDir, "pkg", "beta.go")); err != nil {
+		t.Fatal(err)
+	}
+	delStats, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("delete SyncRepo: %v", err)
+	}
+	if delStats.FilesDeleted != 1 {
+		t.Fatalf("expected FilesDeleted=1, got %d", delStats.FilesDeleted)
+	}
+	needs, err = st.NeedsStorageCompaction()
+	if err != nil {
+		t.Fatalf("NeedsStorageCompaction (after delete): %v", err)
+	}
+	if !needs {
+		t.Fatalf("expected NeedsStorageCompaction=true after file deletion")
+	}
+
+	mStats2, err := st.Maintain(ctx, true, true)
+	if err != nil {
+		t.Fatalf("Maintain(full): %v", err)
+	}
+	if !mStats2.StorageCompacted {
+		t.Fatalf("expected StorageCompacted=true when compact=true")
+	}
+	needs, err = st.NeedsStorageCompaction()
+	if err != nil {
+		t.Fatalf("NeedsStorageCompaction (after full maintain): %v", err)
+	}
+	if needs {
+		t.Fatalf("expected NeedsStorageCompaction=false after full Maintain")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close sync store: %v", err)
+	}
+
+	// Reopen read-only and verify remaining document is searchable and CompactStorage fails closed.
+	roSt, err := store.Open(cfg, true)
+	if err != nil {
+		t.Fatalf("reopen RO: %v", err)
+	}
+	defer roSt.Close()
+	if err := roSt.CompactStorage(ctx); err == nil {
+		t.Fatalf("expected CompactStorage on read-only store to fail")
+	}
+	eng := search.NewEngine(roSt)
+	res, err := eng.SearchCode(ctx, search.CodeOptions{Query: "alpha_unique_token", TopK: 5})
+	if err != nil {
+		t.Fatalf("SearchCode after OpenForSync: %v", err)
+	}
+	if len(res.Hits) == 0 {
+		t.Fatalf("expected hit for alpha_unique_token after OpenForSync")
+	}
+}

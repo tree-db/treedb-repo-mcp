@@ -227,7 +227,20 @@ func splitFormattedChunks(parentID, text, lang string, chunkCfg chunking.Config)
 	}
 	// Collapse redundant trailing sliver chunks that recursiveSpans can emit when
 	// the final window (len <= chunkCfg.Size) still contains a separator after overlap.
-	runeToByte := buildRuneToByteOffsets(text)
+	ascii := totalRunes == len(text)
+	var cursor runeByteCursor
+	if !ascii {
+		cursor = runeByteCursor{text: text}
+	}
+	sliceByRune := func(startOff, endOff int) string {
+		if ascii {
+			return text[startOff:endOff]
+		}
+		sb := cursor.byteOffset(startOff)
+		cursor.setMark(startOff, sb)
+		eb := cursor.byteOffset(endOff)
+		return text[sb:eb]
+	}
 	for len(chunks) >= 2 {
 		last := chunks[len(chunks)-1]
 		prev := chunks[len(chunks)-2]
@@ -235,7 +248,7 @@ func splitFormattedChunks(parentID, text, lang string, chunkCfg chunking.Config)
 			break
 		}
 		prev.EndOffset = last.EndOffset
-		prev.Text = text[runeToByte[prev.StartOffset]:runeToByte[prev.EndOffset]]
+		prev.Text = sliceByRune(prev.StartOffset, prev.EndOffset)
 		chunks[len(chunks)-2] = prev
 		chunks = chunks[:len(chunks)-1]
 	}
@@ -258,6 +271,9 @@ func splitFormattedChunks(parentID, text, lang string, chunkCfg chunking.Config)
 		return chunks, nil
 	}
 
+	if !ascii {
+		cursor = runeByteCursor{text: text}
+	}
 	var spans []runeSpan
 	start := 0
 	for start < totalRunes {
@@ -266,7 +282,7 @@ func splitFormattedChunks(parentID, text, lang string, chunkCfg chunking.Config)
 			break
 		}
 		windowEnd := min(totalRunes, start+chunkCfg.Size*3)
-		sub, subErr := chunking.SplitChunks(parentID, text[runeToByte[start]:runeToByte[windowEnd]], chunkCfg)
+		sub, subErr := chunking.SplitChunks(parentID, sliceByRune(start, windowEnd), chunkCfg)
 		if subErr != nil || len(sub) == 0 {
 			return chunks, nil
 		}
@@ -313,6 +329,9 @@ func splitFormattedChunks(parentID, text, lang string, chunkCfg chunking.Config)
 		start = nextStart
 	}
 
+	if !ascii {
+		cursor = runeByteCursor{text: text}
+	}
 	out := make([]chunking.Chunk, len(spans))
 	for i, sp := range spans {
 		out[i] = chunking.Chunk{
@@ -320,7 +339,7 @@ func splitFormattedChunks(parentID, text, lang string, chunkCfg chunking.Config)
 			ParentID:    parentID,
 			Ordinal:     i,
 			Kind:        chunking.KindChunk,
-			Text:        text[runeToByte[sp.start]:runeToByte[sp.end]],
+			Text:        sliceByRune(sp.start, sp.end),
 			StartOffset: sp.start,
 			EndOffset:   sp.end,
 		}

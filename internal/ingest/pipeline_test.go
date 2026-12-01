@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -811,5 +812,154 @@ func HelperThree() {}
 	}
 	if ids, err := st.RepoEdges.FindByIndex("callees", "helperone"); err != nil || len(ids) != 0 {
 		t.Fatalf("expected helperone index empty after deleting pkg/b.go, got %d ids err=%v", len(ids), err)
+	}
+}
+
+func TestSyncRepoMultiWorkerBoundedPipeline(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	pkgDir := filepath.Join(repoDir, "pkg")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const numFiles = 40
+	for i := 0; i < numFiles; i++ {
+		name := fmt.Sprintf("file_%02d.go", i)
+		src := fmt.Sprintf("package pkg\n\nfunc Func%02d() {\n\tSharedCallee()\n}\n", i)
+		if err := os.WriteFile(filepath.Join(pkgDir, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "shared.go"), []byte("package pkg\n\nfunc SharedCallee() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-multiworker")
+	cfg.DisableGitHub = true
+
+	st, err := store.OpenForSync(cfg)
+	if err != nil {
+		t.Fatalf("OpenForSync: %v", err)
+	}
+	defer st.Close()
+
+	stats1, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("SyncRepo multi-worker: %v", err)
+	}
+	if stats1.FilesIndexed != numFiles+1 {
+		t.Fatalf("FilesIndexed = %d, want %d", stats1.FilesIndexed, numFiles+1)
+	}
+	if stats1.EdgesWritten != numFiles {
+		t.Fatalf("EdgesWritten = %d, want %d", stats1.EdgesWritten, numFiles)
+	}
+	if needs, err := st.NeedsStorageCompaction(); err != nil || needs {
+		t.Fatalf("expected NeedsStorageCompaction=false after clean cold sync, got needs=%v err=%v", needs, err)
+	}
+
+	// Delete one file and verify tombstone detection.
+	if err := os.Remove(filepath.Join(pkgDir, "file_00.go")); err != nil {
+		t.Fatal(err)
+	}
+	stats2, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("incremental delete SyncRepo: %v", err)
+	}
+	if stats2.FilesDeleted != 1 {
+		t.Fatalf("FilesDeleted = %d, want 1", stats2.FilesDeleted)
+	}
+	if needs, err := st.NeedsStorageCompaction(); err != nil || !needs {
+		t.Fatalf("expected NeedsStorageCompaction=true after delete, got needs=%v err=%v", needs, err)
+	}
+}
+
+func TestSyncRepoUTF8StreamingLineOffsets(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	var sb strings.Builder
+	sb.WriteString("# 日本語ドキュメント — UTF-8 Streaming Cursor Test 🚀\n\n")
+	for i := 1; i <= 25; i++ {
+		fmt.Fprintf(&sb, "Line %02d │ テスト文字列 alpha_%02d — box┌─┐ emoji🎉🔥\n", i, i)
+	}
+	content := sb.String()
+	if err := os.WriteFile(filepath.Join(repoDir, "utf8.md"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-utf8-cursor")
+	cfg.DisableGitHub = true
+	cfg.ChunkSizeRunes = 160
+	cfg.ChunkOverlapRunes = 40
+
+	st, err := store.OpenForSync(cfg)
+	if err != nil {
+		t.Fatalf("OpenForSync: %v", err)
+	}
+	defer st.Close()
+
+	stats, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("SyncRepo utf8: %v", err)
+	}
+	if stats.ChunksWritten < 3 {
+		t.Fatalf("expected multiple overlapping chunks, got %d", stats.ChunksWritten)
+	}
+
+	// Build reference line starts to verify every stored chunk's StartLine/EndLine
+	// matches the exact byte position of its body text in the file.
+	lineStarts := []int{0}
+	for i := 0; i < len(content); i++ {
+		if content[i] == '\n' && i+1 < len(content) {
+			lineStarts = append(lineStarts, i+1)
+		}
+	}
+	byteToLine := func(off int) int {
+		lo, hi := 0, len(lineStarts)-1
+		for lo < hi {
+			mid := (lo + hi + 1) / 2
+			if lineStarts[mid] <= off {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		return lo + 1
+	}
+
+	for ord := 0; ord < stats.ChunksWritten; ord++ {
+		id := fmt.Sprintf("utf8.md#%d", ord)
+		raw, err := st.RepoChunks.Get([]byte(id))
+		if err != nil || len(raw) == 0 {
+			t.Fatalf("get chunk %s: len=%d err=%v", id, len(raw), err)
+		}
+		var doc struct {
+			Body string `json:"body"`
+			Meta struct {
+				StartLine int `json:"start_line"`
+				EndLine   int `json:"end_line"`
+			} `json:"meta"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal chunk %s: %v", id, err)
+		}
+		idx := strings.Index(content, doc.Body)
+		if idx < 0 {
+			t.Fatalf("chunk %s body not found verbatim in source", id)
+		}
+		wantStart := byteToLine(idx)
+		wantEnd := byteToLine(max(idx, idx+len(doc.Body)-1))
+		if doc.Meta.StartLine != wantStart || doc.Meta.EndLine != wantEnd {
+			t.Fatalf("chunk %s line mismatch: got [%d..%d], want [%d..%d] (body=%q)",
+				id, doc.Meta.StartLine, doc.Meta.EndLine, wantStart, wantEnd, doc.Body)
+		}
 	}
 }

@@ -139,8 +139,49 @@ func (r SyncStateRecord) MatchesEmbedding(e config.EmbeddingConfig) bool {
 		r.EmbedDims == e.Dimensions
 }
 
+type openOptions struct {
+	ReadOnly bool
+	BulkSync bool
+}
+
+func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync bool) treedb.Options {
+	opts := treedb.OptionsForSemantic(profile, dbDir)
+	opts.IndexOuterLeavesInValueLog = true
+	opts.ValueLog.PointerThreshold = 512
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	// Disable the 30s background index vacuum goroutine so index vacuuming
+	// runs deterministically inside explicit Maintain() -> CompactStorage
+	// rather than racing with long-running CommandWAL text rewrites
+	// (see snissn/gomap#5899).
+	opts.BackgroundIndexVacuumInterval = -1
+	// Disable background generational value-log maintenance so compaction
+	// runs deterministically inside explicit Maintain() -> CompactStorage.
+	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+	if bulkSync {
+		// Bound bulk-ingest read/frame cache memory so one-shot syncs keep peak
+		// RSS low without shrinking daemon/query serving caches or lowering
+		// TreeDB's default FlushThreshold (which would amplify COW leaf rewrites).
+		opts.LeafPageReadCacheEntries = 2048
+		opts.ValueLog.GroupedFrameCacheEntries = 512
+		opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
+	}
+	return opts
+}
+
 // Open opens (or initializes) the TreeDB store for cfg.
 func Open(cfg config.Config, readOnly bool) (*Store, error) {
+	return openWithOptions(cfg, openOptions{ReadOnly: readOnly})
+}
+
+// OpenForSync opens (or initializes) the TreeDB store in read-write mode with
+// bounded memtable and read-cache footprints tuned for bulk one-shot syncs.
+func OpenForSync(cfg config.Config) (*Store, error) {
+	return openWithOptions(cfg, openOptions{BulkSync: true})
+}
+
+func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
+	readOnly := openOpts.ReadOnly
 	if err := cfg.Embedding.Validate(); err != nil {
 		return nil, err
 	}
@@ -204,19 +245,7 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 				profile = treedb.ProfileCommandWALDurable
 			}
 		}
-		opts := treedb.OptionsForSemantic(profile, dbDir)
-		opts.IndexOuterLeavesInValueLog = true
-		opts.ValueLog.PointerThreshold = 512
-		opts.BackgroundCheckpointInterval = -1
-		opts.BackgroundCheckpointIdleDuration = -1
-		// Disable the 30s background index vacuum goroutine so index vacuuming
-		// runs deterministically inside explicit Maintain() -> CompactStorage
-		// rather than racing with long-running CommandWAL text rewrites
-		// (see snissn/gomap#5899).
-		opts.BackgroundIndexVacuumInterval = -1
-		// Disable background generational value-log maintenance so compaction
-		// runs deterministically inside explicit Maintain() -> CompactStorage.
-		opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+		opts := buildRWTreeDBOptions(profile, dbDir, openOpts.BulkSync)
 		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			return nil, fmt.Errorf("open treedb %q: %w", dbDir, err)
@@ -484,6 +513,20 @@ func (s *Store) SyncDurable() error {
 		}
 	}
 	return nil
+}
+
+// CompactStorage flushes all pending collection writes and runs TreeDB storage
+// compaction (reclaiming dead COW leaf_vlog/value_vlog segments) without
+// running text-v2 logical rewrites.
+func (s *Store) CompactStorage(ctx context.Context) error {
+	if s.readOnly {
+		return errors.New("store: cannot compact read-only store")
+	}
+	if err := s.manager.FlushAll(); err != nil {
+		return err
+	}
+	_, err := s.manager.CompactStorage(ctx, collections.CompactStorageOptions{})
+	return err
 }
 
 // Maintain runs TreeDB text-v2 logical rewrite (sealing posting blocks for
@@ -1367,6 +1410,22 @@ func (s *Store) StorageSummaries() ([]IndexStorageSummary, error) {
 		})
 	}
 	return out, nil
+}
+
+// NeedsStorageCompaction reports whether any text-v2 indexed collection has
+// tombstones (DeletedDocuments > 0) or stale postings (StalePostings > 0) that
+// benefit from storage compaction.
+func (s *Store) NeedsStorageCompaction() (bool, error) {
+	summaries, err := s.StorageSummaries()
+	if err != nil {
+		return false, err
+	}
+	for _, sum := range summaries {
+		if sum.DeletedDocuments > 0 || sum.StalePostings > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // DiskUsageBytes returns total on-disk bytes in the TreeDB directory.
