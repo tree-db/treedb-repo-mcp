@@ -181,8 +181,20 @@ func getIntoWithRetry(col *collections.Collection, id []byte) ([]byte, bool, err
 // document: [totalLen_le4][0x05]['d',0x00][payloadLen_le4][0x00][payload][0x00].
 // Passes validateBSONDocumentFast in O(1) with zero JSON/base64 overhead.
 func wrapBSONBinary(payload []byte) []byte {
+	return appendWrappedBSONBinary(nil, payload)
+}
+
+func appendWrappedBSONBinary(dst, payload []byte) []byte {
 	total := len(payload) + 13
-	doc := make([]byte, total)
+	start := len(dst)
+	if cap(dst)-start < total {
+		next := make([]byte, start+total, max(cap(dst)*2, start+total))
+		copy(next, dst)
+		dst = next
+	} else {
+		dst = dst[:start+total]
+	}
+	doc := dst[start : start+total]
 	binary.LittleEndian.PutUint32(doc[0:4], uint32(total))
 	doc[4] = 0x05 // bson.TypeBinary
 	doc[5] = 'd'
@@ -191,7 +203,7 @@ func wrapBSONBinary(payload []byte) []byte {
 	doc[11] = 0x00 // generic binary subtype
 	copy(doc[12:], payload)
 	doc[total-1] = 0x00
-	return doc
+	return dst
 }
 
 func unwrapBSONBinary(doc []byte) ([]byte, error) {
@@ -370,38 +382,47 @@ func decodeNativeParentManifest(raw []byte) ([][]byte, error) {
 	return out, nil
 }
 
-func encodeNativeRevGroupID(calleeLower string, isTest bool, parentID string) []byte {
+func appendNativeRevGroupID(dst []byte, calleeLower string, isTest bool, parentID string) []byte {
 	testByte := byte('0')
 	if isTest {
 		testByte = '1'
 	}
 	c := sanitizeKeyToken(calleeLower)
 	p := sanitizeKeyToken(parentID)
-	k := make([]byte, 0, 5+len(c)+len(p))
-	k = append(k, 'r', nativeCGSep)
-	k = append(k, c...)
-	k = append(k, nativeCGSep, testByte, nativeCGSep)
-	k = append(k, p...)
-	return k
+	dst = append(dst, 'r', nativeCGSep)
+	dst = append(dst, c...)
+	dst = append(dst, nativeCGSep, testByte, nativeCGSep)
+	dst = append(dst, p...)
+	return dst
+}
+
+func encodeNativeRevGroupID(calleeLower string, isTest bool, parentID string) []byte {
+	return appendNativeRevGroupID(nil, calleeLower, isTest, parentID)
+}
+
+func appendNativeFwdGroupID(dst []byte, callerLower, parentID string) []byte {
+	c := sanitizeKeyToken(callerLower)
+	p := sanitizeKeyToken(parentID)
+	dst = append(dst, 'f', nativeCGSep)
+	dst = append(dst, c...)
+	dst = append(dst, nativeCGSep)
+	dst = append(dst, p...)
+	return dst
 }
 
 func encodeNativeFwdGroupID(callerLower, parentID string) []byte {
-	c := sanitizeKeyToken(callerLower)
+	return appendNativeFwdGroupID(nil, callerLower, parentID)
+}
+
+func appendNativeParentManifestID(dst []byte, parentID string) []byte {
 	p := sanitizeKeyToken(parentID)
-	k := make([]byte, 0, 3+len(c)+len(p))
-	k = append(k, 'f', nativeCGSep)
-	k = append(k, c...)
-	k = append(k, nativeCGSep)
-	k = append(k, p...)
-	return k
+	dst = append(dst, 'p', nativeCGSep)
+	dst = append(dst, p...)
+	return dst
 }
 
 func encodeNativeParentManifestID(parentID string) []byte {
-	p := sanitizeKeyToken(parentID)
-	k := make([]byte, 0, 2+len(p))
-	k = append(k, 'p', nativeCGSep)
-	k = append(k, p...)
-	return k
+	return appendNativeParentManifestID(nil, parentID)
 }
 
 func (s *Store) collectNativeParentOwnedIDs(parents map[string]struct{}) ([][]byte, error) {
@@ -471,23 +492,39 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 		return nil
 	}
 
+	type kvSpan struct {
+		idOff, idLen   int
+		docOff, docLen int
+	}
 	type kvDoc struct {
 		id  []byte
 		doc []byte
 	}
-	type revGroupKey struct {
+	type normEdge struct {
+		edge        NativeCodeGraphEdge
+		callerLower string
 		calleeLower string
-		isTest      bool
 	}
 
-	items := make([]kvDoc, 0, len(updates)*8)
+	totalEdges := 0
+	for _, edges := range updates {
+		totalEdges += len(edges)
+	}
+	spans := make([]kvSpan, 0, max(len(updates)*8, totalEdges))
+	idSlab := make([]byte, 0, max(len(updates)*256, totalEdges*48))
+	docSlab := make([]byte, 0, max(len(updates)*1024, totalEdges*128))
 	var payloadScratch []byte
+	var normEdges []normEdge
+	var idxScratch []int
+	var groupBuf []NativeCodeGraphEdge
+	var ownedSpans [][2]int
+	var ownedIDs [][]byte
+
 	for parentID, edges := range updates {
 		if parentID == "" || len(edges) == 0 {
 			continue
 		}
-		revGroups := make(map[revGroupKey][]NativeCodeGraphEdge)
-		fwdGroups := make(map[string][]NativeCodeGraphEdge)
+		normEdges = normEdges[:0]
 		for _, e := range edges {
 			callerLower := e.CallerLower
 			if callerLower == "" {
@@ -500,43 +537,119 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 			if callerLower == "" || calleeLower == "" {
 				continue
 			}
-			rk := revGroupKey{calleeLower: calleeLower, isTest: e.IsTest}
-			revGroups[rk] = append(revGroups[rk], e)
-			fwdGroups[callerLower] = append(fwdGroups[callerLower], e)
+			normEdges = append(normEdges, normEdge{
+				edge:        e,
+				callerLower: callerLower,
+				calleeLower: calleeLower,
+			})
 		}
-		if len(revGroups) == 0 && len(fwdGroups) == 0 {
+		if len(normEdges) == 0 {
 			continue
 		}
-		ownedIDs := make([][]byte, 0, len(revGroups)+len(fwdGroups))
-		for rk, group := range revGroups {
-			id := encodeNativeRevGroupID(rk.calleeLower, rk.isTest, parentID)
-			payloadScratch = encodeNativeEdgeGroup(payloadScratch, group)
-			items = append(items, kvDoc{id: id, doc: wrapBSONBinary(payloadScratch)})
-			ownedIDs = append(ownedIDs, id)
+
+		ownedSpans = ownedSpans[:0]
+		// Group reverse edges by (calleeLower, isTest) via reusable sorted index slice.
+		idxScratch = idxScratch[:0]
+		for i := range normEdges {
+			idxScratch = append(idxScratch, i)
 		}
-		for callerLower, group := range fwdGroups {
-			id := encodeNativeFwdGroupID(callerLower, parentID)
-			payloadScratch = encodeNativeEdgeGroup(payloadScratch, group)
-			items = append(items, kvDoc{id: id, doc: wrapBSONBinary(payloadScratch)})
-			ownedIDs = append(ownedIDs, id)
+		sort.Slice(idxScratch, func(i, j int) bool {
+			a, b := &normEdges[idxScratch[i]], &normEdges[idxScratch[j]]
+			if a.calleeLower != b.calleeLower {
+				return a.calleeLower < b.calleeLower
+			}
+			return !a.edge.IsTest && b.edge.IsTest
+		})
+		for start := 0; start < len(idxScratch); {
+			first := &normEdges[idxScratch[start]]
+			end := start + 1
+			for end < len(idxScratch) {
+				cur := &normEdges[idxScratch[end]]
+				if cur.calleeLower != first.calleeLower || cur.edge.IsTest != first.edge.IsTest {
+					break
+				}
+				end++
+			}
+			groupBuf = groupBuf[:0]
+			for k := start; k < end; k++ {
+				groupBuf = append(groupBuf, normEdges[idxScratch[k]].edge)
+			}
+			idOff := len(idSlab)
+			idSlab = appendNativeRevGroupID(idSlab, first.calleeLower, first.edge.IsTest, parentID)
+			idLen := len(idSlab) - idOff
+			payloadScratch = encodeNativeEdgeGroup(payloadScratch, groupBuf)
+			docOff := len(docSlab)
+			docSlab = appendWrappedBSONBinary(docSlab, payloadScratch)
+			docLen := len(docSlab) - docOff
+			spans = append(spans, kvSpan{idOff: idOff, idLen: idLen, docOff: docOff, docLen: docLen})
+			ownedSpans = append(ownedSpans, [2]int{idOff, idLen})
+			start = end
 		}
-		mID := encodeNativeParentManifestID(parentID)
+
+		// Group forward edges by callerLower via reusable sorted index slice.
+		sort.Slice(idxScratch, func(i, j int) bool {
+			return normEdges[idxScratch[i]].callerLower < normEdges[idxScratch[j]].callerLower
+		})
+		for start := 0; start < len(idxScratch); {
+			first := &normEdges[idxScratch[start]]
+			end := start + 1
+			for end < len(idxScratch) && normEdges[idxScratch[end]].callerLower == first.callerLower {
+				end++
+			}
+			groupBuf = groupBuf[:0]
+			for k := start; k < end; k++ {
+				groupBuf = append(groupBuf, normEdges[idxScratch[k]].edge)
+			}
+			idOff := len(idSlab)
+			idSlab = appendNativeFwdGroupID(idSlab, first.callerLower, parentID)
+			idLen := len(idSlab) - idOff
+			payloadScratch = encodeNativeEdgeGroup(payloadScratch, groupBuf)
+			docOff := len(docSlab)
+			docSlab = appendWrappedBSONBinary(docSlab, payloadScratch)
+			docLen := len(docSlab) - docOff
+			spans = append(spans, kvSpan{idOff: idOff, idLen: idLen, docOff: docOff, docLen: docLen})
+			ownedSpans = append(ownedSpans, [2]int{idOff, idLen})
+			start = end
+		}
+
+		// Encode parent manifest using current idSlab slices before appending manifest ID.
+		ownedIDs = ownedIDs[:0]
+		for _, os := range ownedSpans {
+			ownedIDs = append(ownedIDs, idSlab[os[0]:os[0]+os[1]])
+		}
+		mIDOff := len(idSlab)
+		idSlab = appendNativeParentManifestID(idSlab, parentID)
+		mIDLen := len(idSlab) - mIDOff
 		payloadScratch = encodeNativeParentManifest(payloadScratch, ownedIDs)
-		items = append(items, kvDoc{id: mID, doc: wrapBSONBinary(payloadScratch)})
+		docOff := len(docSlab)
+		docSlab = appendWrappedBSONBinary(docSlab, payloadScratch)
+		docLen := len(docSlab) - docOff
+		spans = append(spans, kvSpan{idOff: mIDOff, idLen: mIDLen, docOff: docOff, docLen: docLen})
+	}
+
+	items := make([]kvDoc, len(spans))
+	for i, sp := range spans {
+		items[i] = kvDoc{
+			id:  idSlab[sp.idOff : sp.idOff+sp.idLen : sp.idOff+sp.idLen],
+			doc: docSlab[sp.docOff : sp.docOff+sp.docLen : sp.docOff+sp.docLen],
+		}
 	}
 	sort.Slice(items, func(i, j int) bool {
 		return bytes.Compare(items[i].id, items[j].id) < 0
 	})
 
-	cleanupParents := make(map[string]struct{}, len(replaceParents)+len(deletedParents))
-	for _, p := range replaceParents {
-		if p != "" {
-			cleanupParents[p] = struct{}{}
+	var cleanupParents map[string]struct{}
+	if len(replaceParents) > 0 || len(deletedParents) > 0 {
+		cleanupParents = make(map[string]struct{}, len(replaceParents)+len(deletedParents))
+		for _, p := range replaceParents {
+			if p != "" {
+				cleanupParents[p] = struct{}{}
+			}
 		}
-	}
-	for _, p := range deletedParents {
-		if p != "" {
-			cleanupParents[p] = struct{}{}
+		for _, p := range deletedParents {
+			if p != "" {
+				cleanupParents[p] = struct{}{}
+			}
 		}
 	}
 
@@ -547,33 +660,35 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 	if err != nil {
 		return err
 	}
-	oldIDSet := make(map[string]struct{}, len(oldIDs))
-	for _, id := range oldIDs {
-		oldIDSet[string(id)] = struct{}{}
-	}
-	newIDSet := make(map[string]struct{}, len(items))
-	for _, it := range items {
-		newIDSet[string(it.id)] = struct{}{}
+	var oldIDSet map[string]struct{}
+	if len(oldIDs) > 0 {
+		oldIDSet = make(map[string]struct{}, len(oldIDs))
+		for _, id := range oldIDs {
+			oldIDSet[string(id)] = struct{}{}
+		}
 	}
 
 	if len(items) > 0 {
 		var updateItems []collections.UpdateBatchItem
 		var updateSource []kvDoc
-		var insertIDs, insertDocs [][]byte
+		insertIDs := make([][]byte, 0, len(items))
+		insertDocs := make([][]byte, 0, len(items))
 		for _, it := range items {
-			if _, existed := oldIDSet[string(it.id)]; existed {
-				docCopy := it.doc
-				updateItems = append(updateItems, collections.UpdateBatchItem{
-					DocumentID: it.id,
-					Update: func([]byte) ([]byte, bool, error) {
-						return docCopy, true, nil
-					},
-				})
-				updateSource = append(updateSource, it)
-			} else {
-				insertIDs = append(insertIDs, it.id)
-				insertDocs = append(insertDocs, it.doc)
+			if len(oldIDSet) > 0 {
+				if _, existed := oldIDSet[string(it.id)]; existed {
+					docCopy := it.doc
+					updateItems = append(updateItems, collections.UpdateBatchItem{
+						DocumentID: it.id,
+						Update: func([]byte) ([]byte, bool, error) {
+							return docCopy, true, nil
+						},
+					})
+					updateSource = append(updateSource, it)
+					continue
+				}
 			}
+			insertIDs = append(insertIDs, it.id)
+			insertDocs = append(insertDocs, it.doc)
 		}
 
 		if len(updateItems) > 0 {
@@ -639,6 +754,10 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 	}
 
 	if len(oldIDs) > 0 {
+		newIDSet := make(map[string]struct{}, len(items))
+		for _, it := range items {
+			newIDSet[string(it.id)] = struct{}{}
+		}
 		stale := make([][]byte, 0, len(oldIDs))
 		for _, id := range oldIDs {
 			if _, kept := newIDSet[string(id)]; !kept {

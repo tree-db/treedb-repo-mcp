@@ -390,6 +390,30 @@ func TestSyncMaintainPlanFreshVsIncrementalAndModes(t *testing.T) {
 		t.Fatalf("cold sync plan = (%q, %q), want (%q, \"auto:skip\")", action, mode, syncMaintainSkip)
 	}
 
+	// 2b. Fresh cold sync with bloated leaf_vlog (> 256 MiB and > 2x value_vlog)
+	// must trigger auto:compact so huge repos reclaim COW leaf segments by default.
+	leafDir := filepath.Join(cfg.DBDir(), "leaf_vlog")
+	if err := os.MkdirAll(leafDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dummyLeaf := filepath.Join(leafDir, "dummy-bloat-test.log")
+	f, err := os.Create(dummyLeaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(260 << 20); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if a, m := resolveSyncMaintainPlan("", freshBefore, rStats1.FilesDeleted, st); a != syncMaintainCompactOnly || m != "auto:compact" {
+		_ = os.Remove(dummyLeaf)
+		t.Fatalf("bloated leaf_vlog cold sync plan = (%q, %q), want (%q, \"auto:compact\")", a, m, syncMaintainCompactOnly)
+	}
+	if err := os.Remove(dummyLeaf); err != nil {
+		t.Fatal(err)
+	}
+
 	// 3. Explicit overrides work as expected.
 	if a, m := resolveSyncMaintainPlan("full", freshBefore, 0, st); a != syncMaintainFull || m != "full" {
 		t.Fatalf("full override = (%q, %q), want (%q, \"full\")", a, m, syncMaintainFull)

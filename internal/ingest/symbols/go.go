@@ -1,6 +1,7 @@
 package symbols
 
 import (
+	"bytes"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -31,6 +32,7 @@ func extractGoWithEdges(path string, src []byte) ([]Symbol, []Edge, error) {
 		return nil, nil, err
 	}
 	baseOffset := fset.File(file.Pos()).Base()
+	const maxSliceBytes = 1024
 	sliceSrc := func(start, end token.Pos) string {
 		if !start.IsValid() || !end.IsValid() {
 			return ""
@@ -46,7 +48,35 @@ func extractGoWithEdges(path string, src []byte) ([]Symbol, []Edge, error) {
 		if s >= e {
 			return ""
 		}
-		return string(src[s:e])
+		sub := src[s:e]
+		if len(sub) > maxSliceBytes {
+			sub = sub[:maxSliceBytes]
+		}
+		return string(sub)
+	}
+	sliceFirstLine := func(start, end token.Pos) string {
+		if !start.IsValid() || !end.IsValid() {
+			return ""
+		}
+		s := int(start) - baseOffset
+		e := int(end) - baseOffset
+		if s < 0 {
+			s = 0
+		}
+		if e > len(src) {
+			e = len(src)
+		}
+		if s >= e {
+			return ""
+		}
+		sub := src[s:e]
+		if nl := bytes.IndexByte(sub, '\n'); nl >= 0 {
+			sub = sub[:nl]
+		}
+		if len(sub) > maxSliceBytes {
+			sub = sub[:maxSliceBytes]
+		}
+		return string(sub)
 	}
 
 	var out []Symbol
@@ -146,7 +176,7 @@ func extractGoWithEdges(path string, src []byte) ([]Symbol, []Edge, error) {
 						Kind:                "calls",
 						Lang:                "go",
 						Line:                line,
-						Snippet:             sliceSrc(call.Pos(), call.End()),
+						Snippet:             sliceFirstLine(call.Pos(), call.End()),
 					})
 					return true
 				})

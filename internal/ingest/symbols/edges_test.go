@@ -64,6 +64,19 @@ func Boot() error {
 	}
 }
 
+func TestReleaseIdlePoolsReinitializesLazily(t *testing.T) {
+	src := []byte("def helper():\n    return 1\n\ndef run():\n    return helper()\n")
+	syms1, edges1, err := ExtractWithEdges("python", "app/mod.py", src)
+	if err != nil || len(syms1) < 2 || len(edges1) == 0 {
+		t.Fatalf("initial ExtractWithEdges failed: syms=%d edges=%d err=%v", len(syms1), len(edges1), err)
+	}
+	ReleaseIdlePools()
+	syms2, edges2, err := ExtractWithEdges("python", "app/mod.py", src)
+	if err != nil || len(syms2) != len(syms1) || len(edges2) != len(edges1) {
+		t.Fatalf("post-release ExtractWithEdges mismatch: syms=%d/%d edges=%d/%d err=%v", len(syms2), len(syms1), len(edges2), len(edges1), err)
+	}
+}
+
 func TestExtractWithEdges_TreeSitterMultiLang(t *testing.T) {
 	cases := []struct {
 		lang       string

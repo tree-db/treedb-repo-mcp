@@ -179,7 +179,7 @@ func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync bool) t
 		// Bound bulk-ingest read/frame cache memory so one-shot syncs keep peak
 		// RSS low without shrinking daemon/query serving caches or lowering
 		// TreeDB's default FlushThreshold (which would amplify COW leaf rewrites).
-		opts.LeafPageReadCacheEntries = 2048
+		opts.LeafPageReadCacheEntries = 8192
 		opts.ValueLog.GroupedFrameCacheEntries = 512
 		opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
 	} else {
@@ -1458,6 +1458,52 @@ func (s *Store) NeedsStorageCompaction() (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+func dirBytes(dir string) int64 {
+	var total int64
+	_ = filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+// LeafLogBytes returns the total on-disk bytes in leaf_vlog (supporting both
+// direct DBDir/leaf_vlog and maindb/leaf_vlog layouts).
+func (s *Store) LeafLogBytes() int64 {
+	if s == nil {
+		return 0
+	}
+	dbDir := s.cfg.DBDir()
+	return dirBytes(filepath.Join(dbDir, "leaf_vlog")) + dirBytes(filepath.Join(dbDir, "maindb", "leaf_vlog"))
+}
+
+// ValueLogBytes returns the total on-disk bytes in value_vlog (supporting both
+// direct DBDir/value_vlog and maindb/value_vlog layouts).
+func (s *Store) ValueLogBytes() int64 {
+	if s == nil {
+		return 0
+	}
+	dbDir := s.cfg.DBDir()
+	return dirBytes(filepath.Join(dbDir, "value_vlog")) + dirBytes(filepath.Join(dbDir, "maindb", "value_vlog"))
+}
+
+// NeedsLeafCompaction reports whether accumulated COW leaf_vlog segments are
+// large enough (> 256 MiB and > 2x value_vlog) to warrant storage compaction
+// even after a fresh cold sync with zero tombstones.
+func (s *Store) NeedsLeafCompaction() bool {
+	if s == nil {
+		return false
+	}
+	leafBytes := s.LeafLogBytes()
+	if leafBytes <= 256<<20 {
+		return false
+	}
+	valBytes := s.ValueLogBytes()
+	return leafBytes > valBytes*2
 }
 
 // DiskUsageBytes returns total on-disk bytes in the TreeDB directory.

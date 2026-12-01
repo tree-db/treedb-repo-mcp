@@ -1,6 +1,7 @@
 package symbols
 
 import (
+	"bytes"
 	"strings"
 	"sync"
 
@@ -20,24 +21,44 @@ const (
 )
 
 type tsGrammarPool struct {
-	once   sync.Once
+	mu     sync.Mutex
 	loader func() *gotreesitter.Language
 	lang   *gotreesitter.Language
 	pool   *gotreesitter.ParserPool
 }
 
 func (g *tsGrammarPool) get() (*gotreesitter.Language, *gotreesitter.ParserPool) {
-	g.once.Do(func() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.lang == nil {
 		g.lang = g.loader()
-		if g.lang != nil {
-			g.pool = gotreesitter.NewParserPool(
-				g.lang,
-				gotreesitter.WithParserPoolTimeoutMicros(tsParseTimeoutMicros),
-				gotreesitter.WithParserPoolMemoryBudgetBytes(tsParseMemoryBudget),
-			)
-		}
-	})
+	}
+	if g.lang != nil && g.pool == nil {
+		g.pool = gotreesitter.NewParserPool(
+			g.lang,
+			gotreesitter.WithParserPoolTimeoutMicros(tsParseTimeoutMicros),
+			gotreesitter.WithParserPoolMemoryBudgetBytes(tsParseMemoryBudget),
+		)
+	}
 	return g.lang, g.pool
+}
+
+func (g *tsGrammarPool) release() {
+	g.mu.Lock()
+	g.pool = nil
+	g.lang = nil
+	g.mu.Unlock()
+}
+
+// ReleaseIdlePools drops cached tree-sitter grammar tables and parser pools
+// after a bulk sync so idle daemons do not retain multi-MiB parser arenas.
+// Subsequent incremental parses lazily re-initialize only the needed grammar.
+func ReleaseIdlePools() {
+	for _, gp := range tsPools {
+		if gp != nil {
+			gp.release()
+		}
+	}
 }
 
 var tsPools = map[string]*tsGrammarPool{
@@ -117,11 +138,26 @@ func sliceBetween(src []byte, startByte, endByte uint32) string {
 }
 
 func firstLineOfNode(n *gotreesitter.Node, src []byte) string {
-	txt := sliceBetween(src, n.StartByte(), n.EndByte())
-	if nl := strings.IndexByte(txt, '\n'); nl >= 0 {
-		return txt[:nl]
+	s := int(n.StartByte())
+	e := int(n.EndByte())
+	if s < 0 {
+		s = 0
 	}
-	return txt
+	if e > len(src) {
+		e = len(src)
+	}
+	if s >= e {
+		return ""
+	}
+	sub := src[s:e]
+	if nl := bytes.IndexByte(sub, '\n'); nl >= 0 {
+		sub = sub[:nl]
+	}
+	const maxFirstLineBytes = 1024
+	if len(sub) > maxFirstLineBytes {
+		sub = sub[:maxFirstLineBytes]
+	}
+	return string(sub)
 }
 
 // --- C and C++ ---

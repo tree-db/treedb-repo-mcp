@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -78,6 +79,7 @@ type RepoSyncOptions struct {
 func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoSyncStats, error) {
 	cfg := st.Config()
 	useEmbeddings := st.HasEmbedder() && !opts.SkipEmbeddings
+	callerBatchChunks := opts.BatchChunks
 	if opts.BatchChunks <= 0 {
 		if useEmbeddings {
 			opts.BatchChunks = 512
@@ -100,6 +102,14 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		return stats, fmt.Errorf("list repo files: %w", err)
 	}
 	stats.TotalSeen = len(files)
+	if callerBatchChunks <= 0 && !useEmbeddings {
+		switch {
+		case len(files) < 512:
+			opts.BatchChunks = 512
+		case len(files) < 2048:
+			opts.BatchChunks = 1024
+		}
+	}
 
 	// Load existing file metadata to diff incremental changes and detect deletions.
 	existingMeta, err := loadAllRepoFileMeta(st)
@@ -194,6 +204,8 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	if err := st.PutSyncState("repo", rec); err != nil {
 		return stats, fmt.Errorf("save repo sync state: %w", err)
 	}
+	symbols.ReleaseIdlePools()
+	debug.FreeOSMemory()
 	return stats, nil
 }
 
@@ -868,6 +880,7 @@ func syncFileList(
 	var batchSymbols []pendingSymbol
 	var batchEdges []pendingEdge
 	batchNativeEdgeCount := 0
+	batchRawBytes := 0
 	var batchMetas []RepoFileMeta
 	lastLogFiles := stats.FilesIndexed
 	submittedBatches := 0
@@ -918,7 +931,13 @@ func syncFileList(
 		batchSymbols = nil
 		batchEdges = nil
 		batchNativeEdgeCount = 0
+		batchRawBytes = 0
 		batchMetas = nil
+
+		if !hasEmbedder {
+			submittedBatches++
+			return applyPrep(prepareRepoBatch(ctx, st, raw, false))
+		}
 
 		for {
 			select {
@@ -1230,19 +1249,32 @@ func syncFileList(
 			batchEdgeParentsToReplace = append(batchEdgeParentsToReplace, res.edgeParentToReplace)
 		}
 		batchChunks = append(batchChunks, res.chunks...)
+		for i := range res.chunks {
+			batchRawBytes += len(res.chunks[i].docRaw)
+		}
 		batchSymbols = append(batchSymbols, res.symbols...)
+		for i := range res.symbols {
+			batchRawBytes += len(res.symbols[i].docRaw)
+		}
 		batchEdges = append(batchEdges, res.edges...)
 		for _, pe := range res.edges {
 			batchNativeEdgeCount += len(pe.edges)
 		}
 		batchMetas = append(batchMetas, res.meta)
-		if len(batchChunks) >= opts.BatchChunks || len(batchSymbols) >= opts.BatchChunks*8 || batchNativeEdgeCount >= opts.BatchChunks*64 || len(batchMetas) >= opts.BatchChunks {
+		if len(batchChunks) >= opts.BatchChunks || len(batchSymbols) >= opts.BatchChunks*8 || batchNativeEdgeCount >= 65536 || batchRawBytes >= 20<<20 || len(batchMetas) >= opts.BatchChunks {
 			return submitBatch()
 		}
 		return nil
 	}
 
-	numWorkers := min(runtime.GOMAXPROCS(0), 32)
+	maxWorkers := 8
+	switch {
+	case len(paths) < 256:
+		maxWorkers = 2
+	case len(paths) < 2048:
+		maxWorkers = 4
+	}
+	numWorkers := min(runtime.GOMAXPROCS(0), maxWorkers)
 	if numWorkers <= 1 || len(paths) < 16 {
 		for _, norm := range paths {
 			if err := ctx.Err(); err != nil {
