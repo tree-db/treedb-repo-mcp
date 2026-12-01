@@ -1,0 +1,27 @@
+# Smithery configuration for treedb-repo-mcp (https://smithery.ai/docs/config)
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      configPath:
+        type: string
+        default: "~/.config/treedb-mcp/repos.toml"
+        description: "Path to multi-repo repos.toml registry (used when repoPath is not set)."
+      repoPath:
+        type: string
+        description: "Optional single local git repository path (overrides configPath when set)."
+  commandFunction: |-
+    (config) => {
+      if (config && config.repoPath) {
+        return {
+          command: "treedb-repo-mcp",
+          args: ["mcp", "--repo", config.repoPath],
+        };
+      }
+      const cfg = (config && config.configPath) || "~/.config/treedb-mcp/repos.toml";
+      return {
+        command: "treedb-repo-mcp",
+        args: ["mcp", "--config", cfg],
+      };
+    }

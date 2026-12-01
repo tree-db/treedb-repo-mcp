@@ -5,14 +5,15 @@
 [![npm](https://img.shields.io/npm/v/@snissn/pi-treedb?label=%40snissn%2Fpi-treedb)](https://www.npmjs.com/package/@snissn/pi-treedb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 
-Commit-exact local code search, pure-Go AST symbols, GitHub issue/PR history, and code-linked agent memory in one static Go binary backed by **[TreeDB](https://treedb.dev)** — no JVM, no external database cluster, and zero stale-branch drift.
+Commit-exact local code search, pure-Go AST symbols & call-graph/blast-radius (`code_graph`), GitHub issue/PR history, and code-linked agent memory in one static Go binary backed by **[TreeDB](https://treedb.dev)** — no JVM, no external database cluster, and zero stale-branch drift.
 
 **[Website (`treedb.dev/agents`)](https://treedb.dev/agents)** · **[Benchmarks (`treedb.dev/benchmarks`)](https://treedb.dev/benchmarks)** · **[Client Setup (`docs/clients.md`)](docs/clients.md)** · **[`llms.txt`](https://treedb.dev/llms.txt)**
 
 ## Highlights
 
 - **Commit-pinned fail-closed overlay search (`ref`):** Pass any commit SHA, branch, or tag (`ref="HEAD"`) to verify exact feature-branch state via in-memory `git diff-tree` / `git cat-file` delta overlays (`verified_commit`, `drift: false`).
-- **Zero external models or services required:** Native TreeDB `text-v2` BM25F with Block-Max WAND pruning, streaming exact-phrase/proximity search, and pure-Go AST symbol definitions (`go/parser` + `gotreesitter`) run out of the box in ~`47 MiB` idle RAM.
+- **Zero external models or services required:** Native TreeDB `text-v2` BM25F with Block-Max WAND pruning, streaming exact-phrase/proximity search, pure-Go AST symbol definitions (`go/parser` + `gotreesitter`), and packed v2 AST call-graph / blast-radius traversal (`code_graph`) run out of the box in ~`47 MiB` idle RAM.
+- **Optional zero-dependency C99 CLI shim (`treedb-cli`):** Build via `make cli-shim` (`~30 KB` binary, `1.5–1.6 MiB` client RSS) for `1.11–1.83 ms` warm Unix-socket CLI queries without Go runtime startup overhead.
 - **Code-linked agent memory (`agent_memories`):** Persist namespace-scoped decisions and gotchas (`memory_retain`, `memory_recall`, `memory_invalidate`) with a fail-closed secret-scanning gate and automatic `stale_code_warning` flags when linked files change.
 - **Multi-repo control plane (`repos.toml`):** Watch and query multiple repositories under one multiplexed daemon (`repo add`, `repos status`, cross-repo fan-out, safe `--git-poll` fast-forwards, and incremental GitHub GraphQL sync with bot filtering).
 - **Optional semantic vector & hybrid RRF search:** Plug in any OpenAI-compatible `/v1/embeddings` endpoint (Ollama, vLLM, TEI, llama.cpp, OpenAI) for quantized `scalar_u8` + FP32 rerank hybrid retrieval.
@@ -49,6 +50,8 @@ pi install npm:@snissn/pi-treedb
 git clone https://github.com/snissn/treedb-repo-mcp.git
 cd treedb-repo-mcp
 go build -o ~/.local/bin/treedb-repo-mcp ./cmd/treedb-repo-mcp
+# Optional: build zero-dependency POSIX C99 Unix-socket CLI shim (~1.1–1.8 ms warm CLI, 1.5 MiB RSS)
+make cli-shim && cp bin/treedb-cli ~/.local/bin/treedb-cli
 ```
 
 ## Quickstart
@@ -146,11 +149,12 @@ On a reproducible 15-task suite (AST symbol lookup + targeted context fetch, cod
 
 ### Bare-Metal NVMe Comparison (vs. CodeGraph `v1.6.7` & CodeDB `v0.2.5864`)
 
-Head-to-head bare-metal Linux NVMe benchmarks comparing `treedb-repo-mcp` (with AST `code_graph`) against **`colbymchenry/codegraph` `v1.6.7`** (Rust kernel + SQLite) and **`justrach/codedb` `v0.2.5864`** (Zig) across `snissn/treedb-repo-mcp` (`171` files) and `snissn/gomap` (`13,319` files). See **[`benchmarks/vs-codegraph-codedb/README.md`](benchmarks/vs-codegraph-codedb/README.md)** for full tables, raw JSON, and caveats:
+Head-to-head bare-metal Linux NVMe benchmarks (`--iters 15`) comparing `treedb-repo-mcp` (Warm RPC, Thin C CLI `treedb-cli`, Warm Go CLI, and Cold `--direct`) against **`colbymchenry/codegraph` `v1.6.7`** (Rust kernel + SQLite) and **`justrach/codedb` `v0.2.5864`** (Zig) across `snissn/treedb-repo-mcp` (`185` files) and `snissn/gomap` (`13,320` files). See **[`benchmarks/vs-codegraph-codedb/README.md`](benchmarks/vs-codegraph-codedb/README.md)** for full tables, raw JSON, and caveats:
 
-- **Compressed Disk (`13,319` files):** **`250.5 MiB`** vs. CodeGraph `732.5 MiB` (**`2.92×` smaller**) and CodeDB `705.4 MiB` (**`2.82×` smaller**).
-- **Query Speed & RAM vs. CodeGraph (`13,319` files):** **`7.9×` faster** symbol lookup (`15.9` vs. `126.4 ms`, `3.2×` less RAM), **`2.23×` faster** call path (`575.7` vs. `1,282.5 ms`, `2.8×` less RAM), **`1.05 GiB` less peak indexing RAM**, and **`21.7×` smaller** bounded impact payload (`65.9 KB` vs. `1.43 MB`).
-- **Live Unindexed Feature-Branch Freshness:** **Only `treedb-repo-mcp` passes (`ref=HEAD`, `drift: false` in `25.4 ms` / `86.4 ms`)** — both CodeGraph and CodeDB return stale results until re-indexed. *(Honest caveat: CodeDB's Zig indexer `0.13 s` / `6.97 s` and persistent-daemon CLI `~0.9–1.2 ms` are faster for single-repo structural lookups.)*
+- **Compressed Disk (`13,320` files):** **`292.36 MiB`** (**#1 smallest**: **`2.51×` smaller** than CodeGraph `732.44 MiB` and **`2.41×` smaller** than CodeDB `705.48 MiB`).
+- **Cold Index & Peak RSS (`13,320` files):** **`19.00 s`** (`3.16×` faster than CodeGraph `60.10 s`) and **`1,202.7 MiB` peak RSS** (**#1 lowest**: **`3.66×` lower** than CodeGraph `4,396.0 MiB` and **`1.88×` lower** than CodeDB `2,265.0 MiB`).
+- **Warm RPC & Thin C CLI (`13,320` files):** Warm RPC hits **`0.20 ms`** symbol (`5.0×` < CodeDB, `664×` < CodeGraph), **`0.11 ms`** callers (`10.6×` < CodeDB, `1,101×` < CodeGraph), **`0.84 ms`** exact-phrase search (**#1**, `1.23×` < CodeDB `1.03 ms`, `97.2×` < CodeGraph `81.7 ms`), **`1.69 ms`** call path (`782×` < CodeGraph), and **`2.37 ms`** bounded impact (`57.1 KB` vs. CodeGraph's `1.43 MB` dump). Optional `treedb-cli` (`1.5–1.6 MiB` RSS) hits `1.11–1.83 ms` on symbol/callers/search (beating CodeDB callers on `gomap` and sweeping all 5 queries on `treedb-repo-mcp`).
+- **Live Unindexed Feature-Branch Freshness:** **Only `treedb-repo-mcp` passes (`ref=HEAD`, `drift: false` in `10.23 ms` first-query warm RPC / `2.68 ms` cached / `11.07 ms` `treedb-cli`)** — both CodeGraph and CodeDB return stale results until re-indexed. *(Honest caveat: CodeDB's Zig cold indexer `0.26 s` / `7.36 s` and `13.3k`-file warm `impact`/`callpath` `1.45` / `1.42 ms` remain fastest for single-repo structural lookups.)*
 
 ### Bare-Metal NVMe Comparison (vs. XERJ)
 
