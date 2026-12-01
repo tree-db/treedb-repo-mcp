@@ -12,10 +12,11 @@ Measures identically on clean local git clones:
      - blast_radius / impact / explain
      - call_path (A -> B)
      - phrase / full-text search
-     For treedb-repo-mcp, measures all three operating modes transparently:
+     For treedb-repo-mcp, measures all four operating modes transparently:
        a) treedb           — Cold Direct CLI (--direct, opens TreeDB fresh per call)
-       b) treedb_warm_cli  — Warm Daemon CLI (CLI proxies over Unix socket to running daemon)
-       c) treedb_warm_rpc  — Warm Persistent Unix-Socket RPC (direct /cli/query & /cli/graph,
+       b) treedb_warm_cli  — Warm Go Daemon CLI (Go CLI proxies over Unix socket to daemon)
+       c) treedb_thin_cli  — Thin C CLI (treedb-cli POSIX C99 Unix-socket shim, ~1.5 MiB RSS)
+       d) treedb_warm_rpc  — Warm Persistent Unix-Socket RPC (direct /cli/query & /cli/graph,
                              comparable to persistent MCP / CodeDB daemon-backed queries)
   4. Live unindexed feature-branch commit freshness test (commit a new caller without
      re-indexing and check whether each tool finds it and proves drift: false).
@@ -248,7 +249,7 @@ def add_unindexed_branch_commit(repo_dir: Path, pkg_rel: str, pkg_name: str, tar
     subprocess.run(["git", "-C", str(repo_dir), "commit", "-q", "-m", "bench: add unindexed branch caller"], check=True, env=env)
 
 
-def add_second_unindexed_branch_commit(repo_dir: Path, pkg_rel: str, pkg_name: str, target_sym: str):
+def add_extra_unindexed_branch_commit(repo_dir: Path, pkg_rel: str, pkg_name: str, target_sym: str, suffix: int):
     env = os.environ.copy()
     env.update(
         {
@@ -259,16 +260,19 @@ def add_second_unindexed_branch_commit(repo_dir: Path, pkg_rel: str, pkg_name: s
         }
     )
     new_file = repo_dir / pkg_rel
+    extra_lines = "\n".join(
+        f"func BenchFreshnessBranchCallSite{i}() {{ {target_sym}() }}" for i in range(2, suffix + 1)
+    )
     new_file.write_text(
         f"package {pkg_name}\n\n"
         f"// BenchFreshnessBranchCaller is committed on a feature branch without re-indexing.\n"
         f"func BenchFreshnessBranchCaller() {{ _ = {target_sym} }}\n"
         f"func BenchFreshnessBranchCallSite() {{ {target_sym}() }}\n"
-        f"func BenchFreshnessBranchCallSite2() {{ {target_sym}() }}\n",
+        f"{extra_lines}\n",
         encoding="utf-8",
     )
     subprocess.run(["git", "-C", str(repo_dir), "add", pkg_rel], check=True, env=env)
-    subprocess.run(["git", "-C", str(repo_dir), "commit", "-q", "-m", "bench: add second unindexed branch caller"], check=True, env=env)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-q", "-m", f"bench: add unindexed branch caller {suffix}"], check=True, env=env)
 
 
 def stop_codedb_daemon(cdb_bin: str, cdb_env: dict):
@@ -371,10 +375,13 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
         text=True,
     )
     warm_cli_queries = {}
+    thin_cli_queries = {}
     warm_rpc_queries = {}
     daemon_rss = {}
     warm_cli_fresh = {"found_new_caller": False, "elapsed_ms": None, "drift_false_proven": False}
+    thin_cli_fresh = {"found_new_caller": False, "elapsed_ms": None, "drift_false_proven": False}
     warm_rpc_fresh = {"found_new_caller": False, "elapsed_ms": None, "drift_false_proven": False}
+    tdb_cli_bin = bins.get("treedb_cli")
     try:
         if not wait_for_socket(sock_path, timeout_s=20.0):
             raise RuntimeError(f"treedb daemon socket did not become ready at {sock_path}")
@@ -386,6 +393,14 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
             "callpath": bench_query([tdb_bin, "graph", "--repo", str(repo_tdb), "--data-dir", str(tdb_data), "--socket", sock_path, "--mode", "call_path", "--symbol", path_from, "--target", path_to], iters=iters),
             "search": bench_query([tdb_bin, "query", "--repo", str(repo_tdb), "--data-dir", str(tdb_data), "--socket", sock_path, "--target", "phrase", phrase], iters=iters),
         }
+        if tdb_cli_bin:
+            thin_cli_queries = {
+                "symbol": bench_query([tdb_cli_bin, "query", "--repo", str(repo_tdb), "--data-dir", str(tdb_data), "--socket", sock_path, "--target", "symbol", "--defs-only", sym], iters=iters),
+                "callers": bench_query([tdb_cli_bin, "graph", "--repo", str(repo_tdb), "--data-dir", str(tdb_data), "--socket", sock_path, "--mode", "callers", "--symbol", sym], iters=iters),
+                "impact_or_explain": bench_query([tdb_cli_bin, "graph", "--repo", str(repo_tdb), "--data-dir", str(tdb_data), "--socket", sock_path, "--mode", "blast_radius", "--depth", "2", "--symbol", sym], iters=iters),
+                "callpath": bench_query([tdb_cli_bin, "graph", "--repo", str(repo_tdb), "--data-dir", str(tdb_data), "--socket", sock_path, "--mode", "call_path", "--symbol", path_from, "--target", path_to], iters=iters),
+                "search": bench_query([tdb_cli_bin, "query", "--repo", str(repo_tdb), "--data-dir", str(tdb_data), "--socket", sock_path, "--target", "phrase", phrase], iters=iters),
+            }
         warm_rpc_queries = {
             "symbol": bench_unix_rpc(sock_path, "/cli/query", {"target": "symbol", "query": sym, "defs_only": True, "top_k": 10}, iters=iters),
             "callers": bench_unix_rpc(sock_path, "/cli/graph", {"symbol": sym, "mode": "callers", "top_k": 25}, iters=iters),
@@ -410,13 +425,33 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
 
         # Add a second distinct unindexed commit before measuring warm CLI freshness so CLI
         # also measures uncached first-query new-commit overlay discovery.
-        add_second_unindexed_branch_commit(repo_tdb, fresh_rel, fresh_pkg, sym)
+        add_extra_unindexed_branch_commit(repo_tdb, fresh_rel, fresh_pkg, sym, 2)
         w_cli_f = run_timed([tdb_bin, "graph", "--repo", str(repo_tdb), "--data-dir", str(tdb_data), "--socket", sock_path, "--mode", "callers", "--symbol", sym, "--ref", "HEAD"])
         warm_cli_fresh = {
             "found_new_caller": "BenchFreshnessBranchCallSite2" in w_cli_f["stdout"],
             "elapsed_ms": round(w_cli_f["elapsed_s"] * 1000.0, 2),
             "drift_false_proven": '"drift": false' in w_cli_f["stdout"],
         }
+
+        if tdb_cli_bin:
+            add_extra_unindexed_branch_commit(repo_tdb, fresh_rel, fresh_pkg, sym, 3)
+            t_cli_f = run_timed([tdb_cli_bin, "graph", "--repo", str(repo_tdb), "--data-dir", str(tdb_data), "--socket", sock_path, "--mode", "callers", "--symbol", sym, "--ref", "HEAD"])
+            if t_cli_f["returncode"] != 0:
+                thin_cli_fresh = {
+                    "ok": False,
+                    "returncode": t_cli_f["returncode"],
+                    "stderr": t_cli_f["stderr"].strip()[:500],
+                    "found_new_caller": False,
+                    "elapsed_ms": round(t_cli_f["elapsed_s"] * 1000.0, 2),
+                    "drift_false_proven": False,
+                }
+            else:
+                thin_cli_fresh = {
+                    "ok": True,
+                    "found_new_caller": "BenchFreshnessBranchCallSite3" in t_cli_f["stdout"],
+                    "elapsed_ms": round(t_cli_f["elapsed_s"] * 1000.0, 2),
+                    "drift_false_proven": ('"drift":false' in t_cli_f["stdout"]) or ('"drift": false' in t_cli_f["stdout"]),
+                }
     finally:
         daemon_proc.terminate()
         try:
@@ -449,6 +484,16 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
         "queries": warm_cli_queries,
         "branch_freshness_without_reindex": warm_cli_fresh,
     }
+    if tdb_cli_bin:
+        out["tools"]["treedb_thin_cli"] = {
+            "index_ok": tdb_idx["returncode"] == 0,
+            "cold_index_s": round(tdb_idx["elapsed_s"], 3),
+            "index_peak_rss_mib": round(tdb_idx["peak_rss_mib"], 2) if tdb_idx["peak_rss_mib"] else None,
+            "disk_mib": tdb_disk,
+            "daemon_rss_mib": daemon_rss,
+            "queries": thin_cli_queries,
+            "branch_freshness_without_reindex": thin_cli_fresh,
+        }
     out["tools"]["treedb_warm_rpc"] = {
         "index_ok": tdb_idx["returncode"] == 0,
         "cold_index_s": round(tdb_idx["elapsed_s"], 3),
@@ -525,6 +570,7 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--treedb-bin", required=True)
+    ap.add_argument("--treedb-cli-bin", default="")
     ap.add_argument("--codegraph-bin", required=True)
     ap.add_argument("--codedb-bin", required=True)
     ap.add_argument("--work-dir", default="/tmp/bench_vs_cg_cdb/work")
@@ -536,6 +582,7 @@ def main():
 
     bins = {
         "treedb": args.treedb_bin,
+        "treedb_cli": args.treedb_cli_bin or None,
         "codegraph": args.codegraph_bin,
         "codedb": args.codedb_bin,
     }
