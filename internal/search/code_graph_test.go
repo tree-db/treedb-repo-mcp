@@ -2,9 +2,12 @@ package search_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"sync"
 	"testing"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
@@ -600,5 +603,572 @@ func Target()   {}
 	}
 	if okRes.PathFound == nil || !*okRes.PathFound || len(okRes.CallPath) != 2 {
 		t.Fatalf("expected 2-hop path A.Start->A.Close->SafeLeaf, got found=%v steps=%+v", okRes.PathFound, okRes.CallPath)
+	}
+}
+
+func TestCodeGraph_CSRCacheParityWithUncached(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("pkg/engine.go", `package pkg
+
+type Store struct{}
+
+func (s *Store) LeafWrite(k string) error {
+	return nil
+}
+
+func FlushBatch(s *Store, k string) error {
+	return s.LeafWrite(k)
+}
+
+func HandleInsert(s *Store, k string) error {
+	return FlushBatch(s, k)
+}
+
+func DirectCallerA(s *Store) { _ = s.LeafWrite("a") }
+func DirectCallerB(s *Store) { _ = s.LeafWrite("b") }
+`)
+	write("pkg/engine_test.go", `package pkg
+
+import "testing"
+
+func TestLeafWrite1(t *testing.T) {
+	var s Store
+	_ = s.LeafWrite("t1")
+}
+
+func TestLeafWrite2(t *testing.T) {
+	var s Store
+	_ = s.LeafWrite("t2")
+}
+`)
+	write("pkg/alt.go", `package pkg
+
+func HandleInsert(s *Store, k string) error {
+	return s.LeafWrite(k)
+}
+`)
+	write("pkg/foo#1.go", `package pkg
+
+func HashCaller(s *Store) {
+	_ = s.LeafWrite("h")
+}
+`)
+
+	runGit(t, repoDir, "init", "-b", "main")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "base")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Commit a change WITHOUT re-syncing so ref=HEAD exercises overlay masking + merging.
+	write("pkg/foo#1.go", `package pkg
+
+func HashCaller(s *Store) {}
+`)
+	write("pkg/overlay_caller.go", `package pkg
+
+func OverlayCaller(s *Store) {
+	_ = s.LeafWrite("ov")
+}
+`)
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "overlay mutation")
+
+	uncached := search.NewEngine(st)
+	cached := search.NewEngine(st)
+	cached.EnableGraphCache()
+
+	incFalse := false
+	incTrue := true
+	cases := []struct {
+		name string
+		opts search.CodeGraphOptions
+	}{
+		{
+			name: "summary",
+			opts: search.CodeGraphOptions{Symbol: "LeafWrite", Mode: "summary"},
+		},
+		{
+			name: "callers_all",
+			opts: search.CodeGraphOptions{Symbol: "LeafWrite", Mode: "callers", TopK: 25},
+		},
+		{
+			name: "callers_topk_shortcircuit",
+			opts: search.CodeGraphOptions{Symbol: "LeafWrite", Mode: "callers", TopK: 2},
+		},
+		{
+			name: "callers_no_tests",
+			opts: search.CodeGraphOptions{Symbol: "LeafWrite", Mode: "callers", IncludeTests: &incFalse, TopK: 25},
+		},
+		{
+			name: "callers_qualified",
+			opts: search.CodeGraphOptions{Symbol: "Store.LeafWrite", Mode: "callers", IncludeTests: &incTrue, TopK: 25},
+		},
+		{
+			name: "callees_all",
+			opts: search.CodeGraphOptions{Symbol: "HandleInsert", Mode: "callees"},
+		},
+		{
+			name: "callees_path_filter",
+			opts: search.CodeGraphOptions{Symbol: "HandleInsert", Path: "pkg/engine.go", Mode: "callees"},
+		},
+		{
+			name: "blast_radius",
+			opts: search.CodeGraphOptions{Symbol: "LeafWrite", Mode: "blast_radius", Depth: 2, TopK: 25},
+		},
+		{
+			name: "blast_radius_no_tests",
+			opts: search.CodeGraphOptions{Symbol: "LeafWrite", Mode: "blast_radius", Depth: 2, IncludeTests: &incFalse, TopK: 25},
+		},
+		{
+			name: "call_path_with_path_filter",
+			opts: search.CodeGraphOptions{Symbol: "HandleInsert", Target: "LeafWrite", Path: "pkg/engine.go", Mode: "call_path", Depth: 4},
+		},
+		{
+			name: "call_path_unreachable",
+			opts: search.CodeGraphOptions{Symbol: "HandleInsert", Target: "NoSuchFunc", Mode: "call_path", Depth: 4},
+		},
+		{
+			name: "ref_overlay_callers",
+			opts: search.CodeGraphOptions{Symbol: "LeafWrite", Mode: "callers", Ref: "HEAD", TopK: 25},
+		},
+		{
+			name: "ref_overlay_callees",
+			opts: search.CodeGraphOptions{Symbol: "OverlayCaller", Mode: "callees", Ref: "HEAD"},
+		},
+		{
+			name: "ref_overlay_summary",
+			opts: search.CodeGraphOptions{Symbol: "LeafWrite", Mode: "summary", Ref: "HEAD"},
+		},
+	}
+
+	ctx := context.Background()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := uncached.CodeGraph(ctx, tc.opts)
+			if err != nil {
+				t.Fatalf("uncached CodeGraph: %v", err)
+			}
+			got, err := cached.CodeGraph(ctx, tc.opts)
+			if err != nil {
+				t.Fatalf("cached CodeGraph: %v", err)
+			}
+			want.ElapsedMs = 0
+			got.ElapsedMs = 0
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("CSR cache mismatch vs uncached DB:\ngot:  %+v\nwant: %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestCodeGraph_CSRCacheInvalidationAndConcurrentGuard(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("pkg/base.go", `package pkg
+
+func TargetFn() {}
+
+func OldCaller() {
+	TargetFn()
+}
+`)
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	eng.EnableGraphCache()
+
+	// Populate CSR cache.
+	res1, err := eng.CodeGraph(ctx, search.CodeGraphOptions{Symbol: "TargetFn", Mode: "callers"})
+	if err != nil {
+		t.Fatalf("initial CodeGraph: %v", err)
+	}
+	if len(res1.Callers) != 1 || res1.Callers[0].CallerName != "OldCaller" {
+		t.Fatalf("expected OldCaller initially, got %+v", res1.Callers)
+	}
+
+	// Mutate repo: remove OldCaller, add NewCaller, sync, and invalidate cache.
+	write("pkg/base.go", `package pkg
+
+func TargetFn() {}
+
+func NewCaller() {
+	TargetFn()
+}
+`)
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("second SyncRepo: %v", err)
+	}
+	eng.InvalidateGraphCache()
+
+	res2, err := eng.CodeGraph(ctx, search.CodeGraphOptions{Symbol: "TargetFn", Mode: "callers"})
+	if err != nil {
+		t.Fatalf("post-invalidation CodeGraph: %v", err)
+	}
+	if len(res2.Callers) != 1 || res2.Callers[0].CallerName != "NewCaller" {
+		t.Fatalf("expected ONLY NewCaller after invalidation, got %+v", res2.Callers)
+	}
+
+	// Concurrent generation-guard stress: readers hammer CodeGraph while writer
+	// mutates files, syncs, and invalidates repeatedly.
+	var wg sync.WaitGroup
+	stopCh := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					if _, err := eng.CodeGraph(ctx, search.CodeGraphOptions{Symbol: "TargetFn", Mode: "callers"}); err != nil {
+						t.Errorf("concurrent CodeGraph callers: %v", err)
+						return
+					}
+					if _, err := eng.CodeGraph(ctx, search.CodeGraphOptions{Symbol: "TargetFn", Mode: "blast_radius", Depth: 2}); err != nil {
+						t.Errorf("concurrent CodeGraph blast_radius: %v", err)
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	const iterations = 6
+	for iter := 0; iter < iterations; iter++ {
+		write("pkg/base.go", fmt.Sprintf(`package pkg
+
+func TargetFn() {}
+
+func CallerIter%d() {
+	TargetFn()
+}
+`, iter))
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			close(stopCh)
+			wg.Wait()
+			t.Fatalf("SyncRepo iter %d: %v", iter, err)
+		}
+		eng.InvalidateGraphCache()
+	}
+	close(stopCh)
+	wg.Wait()
+
+	// Final state must reflect CallerIter5 with zero stale callers.
+	finalRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{Symbol: "TargetFn", Mode: "callers"})
+	if err != nil {
+		t.Fatalf("final CodeGraph: %v", err)
+	}
+	wantCaller := fmt.Sprintf("CallerIter%d", iterations-1)
+	if len(finalRes.Callers) != 1 || finalRes.Callers[0].CallerName != wantCaller {
+		t.Fatalf("expected ONLY %s after concurrent invalidations, got %+v", wantCaller, finalRes.Callers)
+	}
+}
+
+func TestCodeGraph_CSRCacheRefWatermarkFallbackOnStaleCache(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("pkg/wm.go", `package pkg
+
+func TargetWM() {}
+
+func CallerC1() {
+	TargetWM()
+}
+`)
+	runGit(t, repoDir, "init", "-b", "main")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "commit C1")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	eng.EnableGraphCache()
+
+	// Warm CSR cache at commit C1.
+	res1, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "TargetWM",
+		Mode:   "callers",
+		Ref:    "HEAD",
+	})
+	if err != nil {
+		t.Fatalf("C1 CodeGraph: %v", err)
+	}
+	if len(res1.Callers) != 1 || res1.Callers[0].CallerName != "CallerC1" {
+		t.Fatalf("expected CallerC1 at C1, got %+v", res1.Callers)
+	}
+
+	// Commit C2 replacing CallerC1 with CallerC2 and SyncRepo WITHOUT calling
+	// eng.InvalidateGraphCache(), simulating the race window between SyncRepo
+	// updating sync_state and daemon invalidation.
+	write("pkg/wm.go", `package pkg
+
+func TargetWM() {}
+
+func CallerC2() {
+	TargetWM()
+}
+`)
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "commit C2")
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("C2 SyncRepo: %v", err)
+	}
+
+	// Commit-pinned query at HEAD (C2) must detect CSR watermark mismatch and
+	// fall back to DB instead of returning stale C1 edges stamped with C2.
+	res2, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "TargetWM",
+		Mode:   "callers",
+		Ref:    "HEAD",
+	})
+	if err != nil {
+		t.Fatalf("C2 CodeGraph: %v", err)
+	}
+	if len(res2.Callers) != 1 || res2.Callers[0].CallerName != "CallerC2" {
+		t.Fatalf("expected fallback to DB returning ONLY CallerC2 at C2, got %+v", res2.Callers)
+	}
+}
+
+func TestCodeGraph_CSRCacheSameLineCalleesDeterministicParity(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	full := filepath.Join(repoDir, "pkg/sameline.go")
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(`package pkg
+
+func Zeta() {}
+func Alpha() {}
+func Middle() {}
+
+func SameLineCaller() {
+	Zeta(); Alpha(); Middle()
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	uncached := search.NewEngine(st)
+	cached := search.NewEngine(st)
+	cached.EnableGraphCache()
+
+	opts := search.CodeGraphOptions{
+		Symbol: "SameLineCaller",
+		Mode:   "callees",
+	}
+	want, err := uncached.CodeGraph(ctx, opts)
+	if err != nil {
+		t.Fatalf("uncached callees: %v", err)
+	}
+	got, err := cached.CodeGraph(ctx, opts)
+	if err != nil {
+		t.Fatalf("cached callees: %v", err)
+	}
+	want.ElapsedMs = 0
+	got.ElapsedMs = 0
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("same-line callees CSR vs uncached mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	}
+	if len(got.Callees) != 3 || got.Callees[0].CalleeQualifiedName != "Alpha" || got.Callees[1].CalleeQualifiedName != "Middle" || got.Callees[2].CalleeQualifiedName != "Zeta" {
+		t.Fatalf("expected deterministic [Alpha, Middle, Zeta] order on same line, got %+v", got.Callees)
+	}
+}
+
+func TestCodeGraph_CSRCacheWatermarkRefreshKeepsCacheWarm(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	full := filepath.Join(repoDir, "pkg/warm.go")
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(`package pkg
+
+func WarmTarget() {}
+
+func WarmCaller() {
+	WarmTarget()
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runGit(t, repoDir, "init", "-b", "main")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "base warm")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	eng.EnableGraphCache()
+
+	res1, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "WarmTarget",
+		Mode:   "callers",
+		Ref:    "HEAD",
+	})
+	if err != nil {
+		t.Fatalf("initial ref=HEAD CodeGraph: %v", err)
+	}
+	if len(res1.Callers) != 1 || res1.Callers[0].CallerName != "WarmCaller" {
+		t.Fatalf("expected WarmCaller, got %+v", res1.Callers)
+	}
+
+	// Simulate a watermark-only no-op SyncRepo (same HeadSHA, newer SyncedAt).
+	rec1, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok {
+		t.Fatalf("GetSyncState(repo): ok=%v err=%v", ok, err)
+	}
+	stats2, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("no-op SyncRepo: %v", err)
+	}
+	if stats2.FilesIndexed != 0 || stats2.FilesDeleted != 0 {
+		t.Fatalf("expected no-op SyncRepo, got %+v", stats2)
+	}
+	rec2, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok {
+		t.Fatalf("GetSyncState(repo) after no-op: ok=%v err=%v", ok, err)
+	}
+	if rec2.HeadSHA != rec1.HeadSHA {
+		t.Fatalf("HeadSHA changed on no-op sync: %s != %s", rec2.HeadSHA, rec1.HeadSHA)
+	}
+
+	// Refresh watermark on the warm CSR cache without invalidating it.
+	eng.RefreshGraphCacheWatermark(rec2.HeadSHA, rec2.SyncedAt)
+
+	res2, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "WarmTarget",
+		Mode:   "callers",
+		Ref:    "HEAD",
+	})
+	if err != nil {
+		t.Fatalf("post-refresh ref=HEAD CodeGraph: %v", err)
+	}
+	if len(res2.Callers) != 1 || res2.Callers[0].CallerName != "WarmCaller" {
+		t.Fatalf("expected WarmCaller after watermark refresh, got %+v", res2.Callers)
 	}
 }

@@ -2,6 +2,10 @@ package daemon_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -318,4 +322,314 @@ func TestDaemonGitPollWithFSNotifyWatcherIndexesNewDirectories(t *testing.T) {
 		resp, err := d.Engine().SearchCode(ctx, search.CodeOptions{Query: "local_watch_token_99312"})
 		return err == nil && len(resp.Hits) > 0
 	})
+}
+
+func TestDaemonCLIProxyQueryAndGraphOverUnix(t *testing.T) {
+	repoDir := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("pkg/service.go", `package pkg
+
+// Unique phrase: quantum telemetry beacon marker.
+func LeafAction(x string) error {
+	return nil
+}
+
+func MiddleStep(x string) error {
+	return LeafAction(x)
+}
+
+func EntryHandler(x string) error {
+	return MiddleStep(x)
+}
+`)
+	write("pkg/service_test.go", `package pkg
+
+import "testing"
+
+func TestLeafAction(t *testing.T) {
+	_ = LeafAction("test")
+}
+`)
+
+	runGit(t, repoDir, "init", "-b", "main")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-q", "-m", "initial")
+
+	// Keep socket path short for macOS 104-byte sun_path limit.
+	sockPath := filepath.Join(os.TempDir(), fmt.Sprintf("tdmcp-cli-%d.sock", time.Now().UnixNano()))
+	t.Cleanup(func() { _ = os.Remove(sockPath) })
+
+	// 1. Absent socket MUST return ErrDaemonUnavailable for both QueryOverUnix and GraphOverUnix.
+	if _, err := daemon.QueryOverUnix(context.Background(), sockPath, daemon.CLIQueryRequest{
+		Target: "code",
+		Query:  "LeafAction",
+	}); !errors.Is(err, daemon.ErrDaemonUnavailable) {
+		t.Fatalf("expected ErrDaemonUnavailable for missing socket (query), got %v", err)
+	}
+	if _, err := daemon.GraphOverUnix(context.Background(), sockPath, search.CodeGraphOptions{
+		Symbol: "LeafAction",
+		Mode:   "callers",
+	}); !errors.Is(err, daemon.ErrDaemonUnavailable) {
+		t.Fatalf("expected ErrDaemonUnavailable for missing socket (graph), got %v", err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "db")
+	cfg.SocketPath = sockPath
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+	cfg.MaintainInterval = 0
+	cfg.GitPollInterval = 0
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Commit a new caller WITHOUT re-syncing to verify --ref HEAD overlay through the daemon proxy.
+	write("pkg/extra.go", `package pkg
+
+func OverlayEntry(x string) error {
+	return LeafAction(x)
+}
+`)
+	runGit(t, repoDir, "add", "pkg/extra.go")
+	runGit(t, repoDir, "commit", "-q", "-m", "add overlay caller")
+
+	d, err := daemon.New(st, daemon.Options{Logf: t.Logf})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	readyCh := make(chan struct{})
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- d.ServeWithReady(ctx, http.NotFoundHandler(), func() {
+			close(readyCh)
+		})
+	}()
+	defer func() {
+		cancel()
+		if err := <-serveErrCh; err != nil {
+			t.Errorf("ServeWithReady: %v", err)
+		}
+	}()
+	<-readyCh
+
+	// 2. /cli/query: all, code, phrase, symbol
+	for _, target := range []string{"all", "code"} {
+		raw, err := daemon.QueryOverUnix(ctx, sockPath, daemon.CLIQueryRequest{
+			Target: target,
+			Query:  "LeafAction",
+			TopK:   5,
+		})
+		if err != nil {
+			t.Fatalf("QueryOverUnix target=%s: %v", target, err)
+		}
+		var res search.Response
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatalf("decode target=%s response: %v", target, err)
+		}
+		if len(res.Hits) == 0 {
+			t.Fatalf("expected hits for target=%s, got 0", target)
+		}
+	}
+
+	phraseRaw, err := daemon.QueryOverUnix(ctx, sockPath, daemon.CLIQueryRequest{
+		Target: "phrase",
+		Query:  "quantum telemetry beacon",
+		TopK:   5,
+	})
+	if err != nil {
+		t.Fatalf("QueryOverUnix phrase: %v", err)
+	}
+	var phraseRes search.Response
+	if err := json.Unmarshal(phraseRaw, &phraseRes); err != nil {
+		t.Fatalf("decode phrase response: %v", err)
+	}
+	if len(phraseRes.Hits) == 0 {
+		t.Fatalf("expected phrase hits, got 0")
+	}
+
+	symRaw, err := daemon.QueryOverUnix(ctx, sockPath, daemon.CLIQueryRequest{
+		Target:   "symbol",
+		Query:    "LeafAction",
+		DefsOnly: true,
+		TopK:     5,
+	})
+	if err != nil {
+		t.Fatalf("QueryOverUnix symbol: %v", err)
+	}
+	var symRes search.SymbolResponse
+	if err := json.Unmarshal(symRaw, &symRes); err != nil {
+		t.Fatalf("decode symbol response: %v", err)
+	}
+	if len(symRes.Hits) == 0 || symRes.Hits[0].Name != "LeafAction" {
+		t.Fatalf("expected LeafAction symbol hit, got %+v", symRes.Hits)
+	}
+
+	// 3. /cli/graph: summary, callers, callees, blast_radius, call_path, and ref=HEAD overlay
+	for _, tc := range []struct {
+		name  string
+		opts  search.CodeGraphOptions
+		check func(t *testing.T, r search.CodeGraphResponse)
+	}{
+		{
+			name: "summary",
+			opts: search.CodeGraphOptions{Symbol: "LeafAction", Mode: "summary"},
+			check: func(t *testing.T, r search.CodeGraphResponse) {
+				if len(r.Callers) < 2 {
+					t.Fatalf("expected >=2 callers in summary, got %+v", r.Callers)
+				}
+			},
+		},
+		{
+			name: "callers",
+			opts: search.CodeGraphOptions{Symbol: "LeafAction", Mode: "callers"},
+			check: func(t *testing.T, r search.CodeGraphResponse) {
+				if len(r.Callers) != 2 || r.Callers[0].CallerName != "MiddleStep" {
+					t.Fatalf("unexpected callers: %+v", r.Callers)
+				}
+			},
+		},
+		{
+			name: "callees",
+			opts: search.CodeGraphOptions{Symbol: "EntryHandler", Mode: "callees"},
+			check: func(t *testing.T, r search.CodeGraphResponse) {
+				if len(r.Callees) != 1 || r.Callees[0].CalleeName != "MiddleStep" {
+					t.Fatalf("unexpected callees: %+v", r.Callees)
+				}
+			},
+		},
+		{
+			name: "blast_radius",
+			opts: search.CodeGraphOptions{Symbol: "LeafAction", Mode: "blast_radius", Depth: 2},
+			check: func(t *testing.T, r search.CodeGraphResponse) {
+				if r.Impact == nil || r.Impact.TotalImpactedSymbols < 3 {
+					t.Fatalf("unexpected blast_radius impact: %+v", r.Impact)
+				}
+			},
+		},
+		{
+			name: "call_path",
+			opts: search.CodeGraphOptions{Symbol: "EntryHandler", Target: "LeafAction", Mode: "call_path", Depth: 5},
+			check: func(t *testing.T, r search.CodeGraphResponse) {
+				if r.PathFound == nil || !*r.PathFound || len(r.CallPath) != 2 {
+					t.Fatalf("expected 2-hop call_path, got found=%v steps=%+v", r.PathFound, r.CallPath)
+				}
+			},
+		},
+		{
+			name: "ref_head_overlay",
+			opts: search.CodeGraphOptions{Symbol: "LeafAction", Mode: "callers", Ref: "HEAD"},
+			check: func(t *testing.T, r search.CodeGraphResponse) {
+				found := false
+				for _, c := range r.Callers {
+					if c.CallerName == "OverlayEntry" {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatalf("expected OverlayEntry via ref=HEAD, got %+v", r.Callers)
+				}
+			},
+		},
+	} {
+		t.Run("graph_"+tc.name, func(t *testing.T) {
+			raw, err := daemon.GraphOverUnix(ctx, sockPath, tc.opts)
+			if err != nil {
+				t.Fatalf("GraphOverUnix %s: %v", tc.name, err)
+			}
+			var gr search.CodeGraphResponse
+			if err := json.Unmarshal(raw, &gr); err != nil {
+				t.Fatalf("decode %s: %v", tc.name, err)
+			}
+			tc.check(t, gr)
+		})
+	}
+
+	// 4. HTTP 4xx/5xx daemon errors MUST propagate and MUST NOT wrap ErrDaemonUnavailable.
+	if _, err := daemon.QueryOverUnix(ctx, sockPath, daemon.CLIQueryRequest{
+		Target: "bogus_target",
+		Query:  "LeafAction",
+	}); err == nil || errors.Is(err, daemon.ErrDaemonUnavailable) {
+		t.Fatalf("expected non-ErrDaemonUnavailable error for bad target, got %v", err)
+	}
+	if _, err := daemon.QueryOverUnix(ctx, sockPath, daemon.CLIQueryRequest{
+		Target: "code",
+		Query:  "LeafAction",
+		Ref:    "nonexistent_ref_deadbeef123456",
+	}); err == nil || errors.Is(err, daemon.ErrDaemonUnavailable) {
+		t.Fatalf("expected non-ErrDaemonUnavailable error for invalid ref, got %v", err)
+	}
+	if _, err := daemon.GraphOverUnix(ctx, sockPath, search.CodeGraphOptions{
+		Symbol: "LeafAction",
+		Mode:   "invalid_mode",
+	}); err == nil || errors.Is(err, daemon.ErrDaemonUnavailable) {
+		t.Fatalf("expected non-ErrDaemonUnavailable error for bad graph mode, got %v", err)
+	}
+
+	// 5. Daemon TriggerSync must invalidate the CSR graph cache so newly synced callers appear without --ref.
+	if _, err := d.TriggerSync(ctx, true, false, false); err != nil {
+		t.Fatalf("TriggerSync: %v", err)
+	}
+	postSyncRaw, err := daemon.GraphOverUnix(ctx, sockPath, search.CodeGraphOptions{
+		Symbol: "LeafAction",
+		Mode:   "callers",
+	})
+	if err != nil {
+		t.Fatalf("GraphOverUnix post-sync: %v", err)
+	}
+	var postSyncRes search.CodeGraphResponse
+	if err := json.Unmarshal(postSyncRaw, &postSyncRes); err != nil {
+		t.Fatalf("decode post-sync graph: %v", err)
+	}
+	foundSynced := false
+	for _, c := range postSyncRes.Callers {
+		if c.CallerName == "OverlayEntry" {
+			foundSynced = true
+		}
+	}
+	if !foundSynced {
+		t.Fatalf("expected OverlayEntry after daemon TriggerSync cache invalidation, got %+v", postSyncRes.Callers)
+	}
+
+	// 6. No-op TriggerSync (unchanged repo advancing SyncedAt) refreshes the CSR watermark cleanly.
+	if _, err := d.TriggerSync(ctx, true, false, false); err != nil {
+		t.Fatalf("no-op TriggerSync: %v", err)
+	}
+	postNoopRaw, err := daemon.GraphOverUnix(ctx, sockPath, search.CodeGraphOptions{
+		Symbol: "LeafAction",
+		Mode:   "callers",
+		Ref:    "HEAD",
+	})
+	if err != nil {
+		t.Fatalf("GraphOverUnix post-noop ref=HEAD: %v", err)
+	}
+	var postNoopRes search.CodeGraphResponse
+	if err := json.Unmarshal(postNoopRaw, &postNoopRes); err != nil {
+		t.Fatalf("decode post-noop graph: %v", err)
+	}
+	if len(postNoopRes.Callers) < 3 {
+		t.Fatalf("expected >=3 callers after no-op watermark refresh, got %+v", postNoopRes.Callers)
+	}
 }

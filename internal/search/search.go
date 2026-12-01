@@ -158,18 +158,18 @@ type GitHubOptions struct {
 
 // PhraseOptions configures exact phrase/proximity search over TreeDB text-v2 positions.
 type PhraseOptions struct {
-	Phrase        string `json:"phrase"`
-	Ref           string `json:"ref,omitempty"` // optional git commit SHA/ref for commit-exact fail-closed search (collection=repo)
-	Slop          int    `json:"slop,omitempty"`
-	Collection    string `json:"collection,omitempty"` // "repo" (default), "gh_items", "gh_comments"
-	TopDir        string `json:"top_dir,omitempty"`
-	Ext           string `json:"ext,omitempty"`
-	ExcludeBots   bool   `json:"exclude_bots,omitempty"`
-	State         string `json:"state,omitempty"`
-	BodyOnly      bool   `json:"body_only,omitempty"`
-	ExactLiteral  bool   `json:"exact_literal,omitempty"`
-	DedupeContent bool   `json:"dedupe_content,omitempty"`
-	TopK          int    `json:"top_k,omitempty"`
+	Phrase            string `json:"phrase"`
+	Ref               string `json:"ref,omitempty"` // optional git commit SHA/ref for commit-exact fail-closed search (collection=repo)
+	Slop              int    `json:"slop,omitempty"`
+	Collection        string `json:"collection,omitempty"` // "repo" (default), "gh_items", "gh_comments"
+	TopDir            string `json:"top_dir,omitempty"`
+	Ext               string `json:"ext,omitempty"`
+	ExcludeBots       bool   `json:"exclude_bots,omitempty"`
+	State             string `json:"state,omitempty"`
+	BodyOnly          bool   `json:"body_only,omitempty"`
+	ExactLiteral      bool   `json:"exact_literal,omitempty"`
+	DedupeContent     bool   `json:"dedupe_content,omitempty"`
+	TopK              int    `json:"top_k,omitempty"`
 	MaxPerParent      int    `json:"max_per_parent,omitempty"`
 	Explain           bool   `json:"explain,omitempty"`
 	internalFetchTopK int
@@ -196,9 +196,14 @@ type UnifiedOptions struct {
 
 // Engine executes searches against a Store using TreeDB text-v2, hybrid, and snippet APIs.
 type Engine struct {
-	store         *store.Store
-	enclosingSpan atomic.Pointer[EnclosingSpanFunc]
-	overlays      *commitOverlayCache
+	store             *store.Store
+	enclosingSpan     atomic.Pointer[EnclosingSpanFunc]
+	overlays          *commitOverlayCache
+	graphCacheEnabled atomic.Bool
+	graphCacheGen     atomic.Uint64
+	graphBuildMu      sync.Mutex
+	graphCacheMu      sync.RWMutex
+	graphCache        *csrCallGraph
 }
 
 func NewEngine(st *store.Store) *Engine {

@@ -21,27 +21,27 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
-	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/localembed"
+	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
 // StatusReport summarizes the live state of a repository store and optional daemon.
 type StatusReport struct {
-	RepoDir         string                      `json:"repo_dir"`
-	GitHubRepo      string                      `json:"github_repo,omitempty"`
-	DataDir         string                      `json:"data_dir"`
-	SocketPath      string                      `json:"socket_path,omitempty"`
-	HTTPAddr        string                      `json:"http_addr,omitempty"`
-	ReadOnly        bool                        `json:"read_only"`
-	CurrentHeadSHA  string                      `json:"current_head_sha,omitempty"`
-	RepoSyncState   *store.SyncStateRecord      `json:"repo_sync_state,omitempty"`
-	GitHubSyncState *store.SyncStateRecord      `json:"github_sync_state,omitempty"`
+	RepoDir          string                      `json:"repo_dir"`
+	GitHubRepo       string                      `json:"github_repo,omitempty"`
+	DataDir          string                      `json:"data_dir"`
+	SocketPath       string                      `json:"socket_path,omitempty"`
+	HTTPAddr         string                      `json:"http_addr,omitempty"`
+	ReadOnly         bool                        `json:"read_only"`
+	CurrentHeadSHA   string                      `json:"current_head_sha,omitempty"`
+	RepoSyncState    *store.SyncStateRecord      `json:"repo_sync_state,omitempty"`
+	GitHubSyncState  *store.SyncStateRecord      `json:"github_sync_state,omitempty"`
 	Embedding        EmbeddingStatus             `json:"embedding"`
 	ManagedEmbedders []localembed.InstanceStatus `json:"managed_embedders,omitempty"`
 	DiskUsageBytes   int64                       `json:"disk_usage_bytes"`
-	Collections     []store.IndexStorageSummary `json:"collections"`
-	Daemon          *DaemonRuntimeStatus        `json:"daemon,omitempty"`
+	Collections      []store.IndexStorageSummary `json:"collections"`
+	Daemon           *DaemonRuntimeStatus        `json:"daemon,omitempty"`
 }
 
 // EmbeddingStatus reports the active embedding configuration.
@@ -106,8 +106,8 @@ func buildStatusReportWithStorage(st *store.Store, rt *DaemonRuntimeStatus, cols
 		},
 		ManagedEmbedders: localembed.DefaultManager().Status(),
 		DiskUsageBytes:   diskBytes,
-		Collections:    cols,
-		Daemon:         rt,
+		Collections:      cols,
+		Daemon:           rt,
 	}
 	if rec, ok, err := st.GetSyncState("repo"); err == nil && ok {
 		rep.RepoSyncState = &rec
@@ -190,10 +190,12 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 			ghClient = c
 		}
 	}
+	eng := search.NewEngine(st)
+	eng.EnableGraphCache()
 	return &Daemon{
 		cfg:        cfg,
 		store:      st,
-		engine:     search.NewEngine(st),
+		engine:     eng,
 		ghClient:   ghClient,
 		logf:       logf,
 		syncRepoFn: ingest.SyncRepo,
@@ -510,11 +512,14 @@ func (d *Daemon) repoIndexedHeadMismatch(currentHead string) bool {
 
 func (d *Daemon) setRepoSyncResult(err error, changed bool) {
 	d.stateMu.Lock()
-	defer d.stateMu.Unlock()
 	d.lastRepoSync = time.Now().UTC()
 	if err != nil {
 		d.lastRepoError = err.Error()
 		d.storageGen++
+		d.stateMu.Unlock()
+		if d.engine != nil {
+			d.engine.InvalidateGraphCache()
+		}
 		return
 	}
 	d.lastRepoError = ""
@@ -523,6 +528,16 @@ func (d *Daemon) setRepoSyncResult(err error, changed bool) {
 		d.dirtyWrites = true
 		d.writeGen++
 		d.storageGen++
+	}
+	d.stateMu.Unlock()
+	if d.engine != nil {
+		if changed {
+			d.engine.InvalidateGraphCache()
+		} else if d.store != nil {
+			if rec, ok, recErr := d.store.GetSyncState("repo"); recErr == nil && ok {
+				d.engine.RefreshGraphCacheWatermark(rec.HeadSHA, rec.SyncedAt)
+			}
+		}
 	}
 }
 
@@ -1170,6 +1185,8 @@ func (d *Daemon) ServeWithReady(ctx context.Context, mcpHandler http.Handler, on
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(d.Status())
 	})
+	mux.HandleFunc("/cli/query", d.handleCLIQuery)
+	mux.HandleFunc("/cli/graph", d.handleCLIGraph)
 
 	var servers []*http.Server
 	var listeners []net.Listener

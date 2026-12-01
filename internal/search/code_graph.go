@@ -179,12 +179,14 @@ type storedPackedCall struct {
 }
 
 type edgeQueryCtx struct {
-	view      *collections.CollectionReadView
-	packedV2  bool
-	masked    map[string]struct{}
-	maskedIDs map[string]struct{}
-	ov        *commitOverlay
-	docCache  map[string]*storedCallerEdgesDoc
+	view         *collections.CollectionReadView
+	packedV2     bool
+	masked       map[string]struct{}
+	maskedIDs    map[string]struct{}
+	ov           *commitOverlay
+	docCache     map[string]*storedCallerEdgesDoc
+	csr          *csrCallGraph
+	maskedPathID map[uint32]struct{}
 }
 
 func isPackedEdgesV2(col *collections.Collection) bool {
@@ -382,33 +384,48 @@ func (e *Engine) codeGraphWithOverlay(
 	}
 
 	var masked map[string]struct{}
-	var maskedIDs map[string]struct{}
 	if ov != nil && !ov.isFastPath() {
 		masked = ov.MaskedPaths
-		if len(masked) > 0 {
-			maskedIDs = make(map[string]struct{}, len(masked))
-			for p := range masked {
-				maskedIDs[store.EncodeParentID(p)] = struct{}{}
-			}
-		}
 	}
 
 	eqc := &edgeQueryCtx{
-		masked:    masked,
-		maskedIDs: maskedIDs,
-		ov:        ov,
+		masked: masked,
+		ov:     ov,
 	}
 	if e.store.RepoEdges != nil {
-		eqc.packedV2 = isPackedEdgesV2(e.store.RepoEdges)
-		if eqc.packedV2 {
-			eqc.docCache = make(map[string]*storedCallerEdgesDoc, 64)
+		if e.graphCacheEnabled.Load() {
+			csr, csrErr := e.getOrBuildGraphCache(ctx)
+			if csrErr != nil {
+				return resp, csrErr
+			}
+			if csr != nil {
+				if ov == nil || (csr.baseHeadSHA != "" && csr.baseHeadSHA == ov.BaseSHA && csr.baseSyncedAt.Equal(ov.BaseSyncedAt)) {
+					eqc.csr = csr
+					if len(masked) > 0 {
+						eqc.maskedPathID = csr.maskPaths(masked)
+					}
+				}
+			}
 		}
-		view, viewErr := e.store.RepoEdges.OpenCollectionReadView()
-		if viewErr != nil {
-			return resp, viewErr
+		if eqc.csr == nil {
+			if len(masked) > 0 {
+				maskedIDs := make(map[string]struct{}, len(masked))
+				for p := range masked {
+					maskedIDs[store.EncodeParentID(p)] = struct{}{}
+				}
+				eqc.maskedIDs = maskedIDs
+			}
+			eqc.packedV2 = isPackedEdgesV2(e.store.RepoEdges)
+			if eqc.packedV2 {
+				eqc.docCache = make(map[string]*storedCallerEdgesDoc, 64)
+			}
+			view, viewErr := e.store.RepoEdges.OpenCollectionReadView()
+			if viewErr != nil {
+				return resp, viewErr
+			}
+			defer view.Close()
+			eqc.view = view
 		}
-		defer view.Close()
-		eqc.view = view
 	}
 
 	// Fetch target symbol definitions for summary / blast_radius / callees disambiguation.
@@ -814,7 +831,49 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 		}
 	}
 
-	if eqc != nil && eqc.packedV2 && e.store != nil && e.store.RepoEdges != nil && eqc.view != nil {
+	if eqc != nil && eqc.csr != nil {
+		g := eqc.csr
+		appendCSREdges := func(indices []uint32) {
+			for _, idx := range indices {
+				ed := g.edges[idx]
+				if len(eqc.maskedPathID) > 0 {
+					if _, skip := eqc.maskedPathID[ed.pathID]; skip {
+						continue
+					}
+				}
+				calleeName := g.strings[ed.calleeNameID]
+				calleeQual := g.strings[ed.calleeQualID]
+				if !strings.EqualFold(calleeName, bare) && !strings.EqualFold(calleeQual, sym) {
+					continue
+				}
+				if isQualified {
+					qLow := strings.ToLower(calleeQual)
+					if qLow != lowerSym && strings.ToLower(calleeName) != lowerBare {
+						continue
+					}
+				}
+				if !includeTests && ed.isTest {
+					continue
+				}
+				callerQual := g.strings[ed.callerQualID]
+				path := g.strings[ed.pathID]
+				line := int(ed.line)
+				dk := dedupKey{callerQual: callerQual, path: path, line: line}
+				if _, dup := seen[dk]; dup {
+					continue
+				}
+				seen[dk] = struct{}{}
+				out = append(out, g.edgeHit(ed))
+			}
+		}
+		nonTestIdx, testIdx := g.callerEdgeIndices(lowerBare)
+		appendCSREdges(nonTestIdx)
+		appendFiltered(ovNonTest)
+		if includeTests && (maxResults <= 0 || len(out) < maxResults) {
+			appendCSREdges(testIdx)
+			appendFiltered(ovTest)
+		}
+	} else if eqc != nil && eqc.packedV2 && e.store != nil && e.store.RepoEdges != nil && eqc.view != nil {
 		rawIDs, err := e.store.RepoEdges.FindByIndex("callees", lowerBare)
 		if err == nil && len(rawIDs) > 0 {
 			idSet := make(map[string]struct{}, len(rawIDs))
@@ -900,7 +959,101 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 
 func (e *Engine) lookupCallees(ctx context.Context, sym, pathFilter string, eqc *edgeQueryCtx) ([]CodeGraphEdgeHit, error) {
 	bare := bareSymbolName(sym)
+	lowerBare := strings.ToLower(bare)
 	isQualified := strings.ContainsAny(sym, ".:")
+
+	type dedupKey struct {
+		calleeQual string
+		path       string
+		line       int
+	}
+
+	if eqc != nil && eqc.csr != nil {
+		g := eqc.csr
+		indices := g.calleeEdgeIndices(lowerBare)
+		seen := make(map[dedupKey]struct{}, len(indices))
+		out := make([]CodeGraphEdgeHit, 0, len(indices))
+		for _, idx := range indices {
+			ed := g.edges[idx]
+			if len(eqc.maskedPathID) > 0 {
+				if _, skip := eqc.maskedPathID[ed.pathID]; skip {
+					continue
+				}
+			}
+			callerQual := g.strings[ed.callerQualID]
+			callerName := g.strings[ed.callerNameID]
+			if isQualified && !strings.EqualFold(callerQual, sym) {
+				continue
+			}
+			if !isQualified && !strings.EqualFold(callerName, bare) {
+				continue
+			}
+			path := g.strings[ed.pathID]
+			if !matchesPathFilter(path, pathFilter) {
+				continue
+			}
+			calleeQual := g.strings[ed.calleeQualID]
+			line := int(ed.line)
+			dk := dedupKey{calleeQual: calleeQual, path: path, line: line}
+			if _, dup := seen[dk]; dup {
+				continue
+			}
+			seen[dk] = struct{}{}
+			out = append(out, g.edgeHit(ed))
+		}
+		if eqc.ov != nil && !eqc.ov.isFastPath() {
+			for _, f := range eqc.ov.Files {
+				if f == nil || f.Status != "indexed" {
+					continue
+				}
+				for _, d := range f.Edges {
+					if d.Kind != "calls" {
+						continue
+					}
+					if isQualified && !strings.EqualFold(d.CallerQualifiedName, sym) {
+						continue
+					}
+					if !isQualified && !strings.EqualFold(d.CallerName, bare) {
+						continue
+					}
+					if !matchesPathFilter(d.Path, pathFilter) {
+						continue
+					}
+					dk := dedupKey{calleeQual: d.CalleeQualifiedName, path: d.Path, line: d.Line}
+					if _, dup := seen[dk]; dup {
+						continue
+					}
+					seen[dk] = struct{}{}
+					out = append(out, CodeGraphEdgeHit{
+						CallerName:          d.CallerName,
+						CallerQualifiedName: d.CallerQualifiedName,
+						CallerKind:          d.CallerKind,
+						CallerStartLine:     d.CallerStartLine,
+						CallerEndLine:       d.CallerEndLine,
+						CalleeName:          d.CalleeName,
+						CalleeQualifiedName: d.CalleeQualifiedName,
+						Kind:                d.Kind,
+						Lang:                d.Lang,
+						Path:                d.Path,
+						Line:                d.Line,
+						Snippet:             d.Snippet,
+						IsTest:              isTestSourcePath(d.Path),
+						Hop:                 1,
+					})
+				}
+			}
+		}
+		sort.SliceStable(out, func(i, j int) bool {
+			if out[i].Path != out[j].Path {
+				return out[i].Path < out[j].Path
+			}
+			if out[i].Line != out[j].Line {
+				return out[i].Line < out[j].Line
+			}
+			return out[i].CalleeQualifiedName < out[j].CalleeQualifiedName
+		})
+		return out, nil
+	}
 
 	docs, err := e.queryEdgesByIndex(ctx, eqc, "caller_lower", "caller_name", "caller_lower", sym)
 	if err != nil {
@@ -919,11 +1072,6 @@ func (e *Engine) lookupCallees(ctx context.Context, sym, pathFilter string, eqc 
 		}
 	}
 
-	type dedupKey struct {
-		calleeQual string
-		path       string
-		line       int
-	}
 	seen := make(map[dedupKey]struct{}, len(docs))
 	out := make([]CodeGraphEdgeHit, 0, len(docs))
 	for _, d := range docs {

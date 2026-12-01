@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -675,10 +676,25 @@ func runMCP(args []string) error {
 	return mcpserver.RunStdioProxy(ctx, cfg.SocketPath, autoArgs, os.Stdin, os.Stdout)
 }
 
+func printPrettyJSON(raw []byte) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, trimmed, "", "  "); err != nil {
+		fmt.Println(string(trimmed))
+		return nil
+	}
+	fmt.Println(buf.String())
+	return nil
+}
+
 func runQuery(args []string) error {
 	fs := flag.NewFlagSet("query", flag.ExitOnError)
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
+	direct := fs.Bool("direct", false, "Bypass running daemon Unix socket and open TreeDB directly in read-only mode")
 	target := fs.String("target", "all", "Search target: all, code, github, phrase, symbol")
 	ref := fs.String("ref", "", "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed overlay search")
 	mode := fs.String("mode", "lexical", "Search mode: lexical, hybrid, vector")
@@ -713,6 +729,39 @@ func runQuery(args []string) error {
 	if err != nil {
 		return err
 	}
+	ctx := context.Background()
+	if !*direct && cfg.SocketPath != "" {
+		raw, proxyErr := daemon.QueryOverUnix(ctx, cfg.SocketPath, daemon.CLIQueryRequest{
+			Target:          *target,
+			Query:           q,
+			Ref:             *ref,
+			Mode:            *mode,
+			VectorMode:      *vectorMode,
+			Operator:        *operator,
+			QueryMode:       *queryMode,
+			Fuzzy:           *fuzzy,
+			TopK:            *topK,
+			TopDir:          *topDir,
+			Ext:             *ext,
+			Lang:            *lang,
+			Kind:            *kind,
+			DefsOnly:        *defsOnly,
+			Scope:           *scope,
+			State:           *state,
+			ExcludeBots:     *excludeBots,
+			Slop:            *slop,
+			Collection:      *collection,
+			ResponseMode:    *responseMode,
+			MaxPassageRunes: *maxPassageRunes,
+			Explain:         *explain,
+		})
+		if proxyErr == nil {
+			return printPrettyJSON(raw)
+		}
+		if !errors.Is(proxyErr, daemon.ErrDaemonUnavailable) {
+			return proxyErr
+		}
+	}
 	st, err := store.Open(cfg, true)
 	if err != nil {
 		return err
@@ -720,7 +769,6 @@ func runQuery(args []string) error {
 	defer st.Close()
 
 	eng := search.NewEngine(st)
-	ctx := context.Background()
 	var res search.Response
 	switch strings.ToLower(*target) {
 	case "all", "unified":
@@ -824,6 +872,7 @@ func runGraph(args []string) error {
 	fs := flag.NewFlagSet("graph", flag.ExitOnError)
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
+	direct := fs.Bool("direct", false, "Bypass running daemon Unix socket and open TreeDB directly in read-only mode")
 	symbol := fs.String("symbol", "", "Target symbol name or qualified name (or pass as first positional arg)")
 	target := fs.String("target", "", "Destination symbol for --mode call_path")
 	pathFilter := fs.String("path", "", "Optional relative file path filter")
@@ -849,15 +898,8 @@ func runGraph(args []string) error {
 	if err != nil {
 		return err
 	}
-	st, err := store.Open(cfg, true)
-	if err != nil {
-		return err
-	}
-	defer st.Close()
-
-	eng := search.NewEngine(st)
 	incTests := !*noTests
-	res, err := eng.CodeGraph(context.Background(), search.CodeGraphOptions{
+	opts := search.CodeGraphOptions{
 		Symbol:       sym,
 		Target:       *target,
 		Path:         *pathFilter,
@@ -867,7 +909,25 @@ func runGraph(args []string) error {
 		IncludeBody:  *includeBody,
 		IncludeTests: &incTests,
 		TopK:         *topK,
-	})
+	}
+	ctx := context.Background()
+	if !*direct && cfg.SocketPath != "" {
+		raw, proxyErr := daemon.GraphOverUnix(ctx, cfg.SocketPath, opts)
+		if proxyErr == nil {
+			return printPrettyJSON(raw)
+		}
+		if !errors.Is(proxyErr, daemon.ErrDaemonUnavailable) {
+			return proxyErr
+		}
+	}
+	st, err := store.Open(cfg, true)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	eng := search.NewEngine(st)
+	res, err := eng.CodeGraph(ctx, opts)
 	if err != nil {
 		return err
 	}

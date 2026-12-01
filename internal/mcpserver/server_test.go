@@ -578,3 +578,40 @@ func TestMCPFindSymbolSchemaAndDispatch(t *testing.T) {
 		t.Fatalf("expected isError=true for empty find_symbol name, got %s", string(rawErrCall))
 	}
 }
+
+func TestServerReusesDaemonEngine(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+	cfg.GitPollInterval = 0
+	cfg.MaintainInterval = 0
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	d, err := daemon.New(st, daemon.Options{Logf: t.Logf})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+
+	srv := mcpserver.New(st, d)
+	if srv.Engine() != d.Engine() {
+		t.Fatalf("expected mcpserver.New to reuse daemon.Engine() (%p), got %p", d.Engine(), srv.Engine())
+	}
+
+	// Read-only / nil-controller server still initializes its own engine.
+	roSrv := mcpserver.New(st, nil)
+	if roSrv.Engine() == nil || roSrv.Engine() == d.Engine() {
+		t.Fatalf("expected standalone engine for nil ctrl, got %p (daemon=%p)", roSrv.Engine(), d.Engine())
+	}
+}

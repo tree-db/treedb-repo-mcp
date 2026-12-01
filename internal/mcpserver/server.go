@@ -48,9 +48,9 @@ type Server struct {
 	multiMode  bool
 	memoryOnly bool
 	targets    []RepoTarget
-	byLower   map[string]int
-	multiCtrl MultiSyncController
-	dynCtrl   DynamicMultiController
+	byLower    map[string]int
+	multiCtrl  MultiSyncController
+	dynCtrl    DynamicMultiController
 }
 
 type reqMetaContextKey struct{}
@@ -70,13 +70,31 @@ func agentMetaFromContext(ctx context.Context) requestAgentMeta {
 
 // New creates an MCP Server backed by st. If ctrl is nil (e.g. --readonly stdio),
 // status still works and sync_now reports that the server is read-only.
+// When ctrl exposes Engine() *search.Engine (e.g. daemon.Daemon), New reuses it
+// so single-repo /mcp shares the daemon's CSR graph cache and invalidation
+// lifecycle with /cli/* endpoints.
 func New(st *store.Store, ctrl SyncController) *Server {
+	var eng *search.Engine
+	if ep, ok := ctrl.(interface{ Engine() *search.Engine }); ok {
+		eng = ep.Engine()
+	}
+	if eng == nil {
+		eng = search.NewEngine(st)
+	}
 	return &Server{
 		store:  st,
-		engine: search.NewEngine(st),
+		engine: eng,
 		mem:    memory.NewService(st),
 		ctrl:   ctrl,
 	}
+}
+
+// Engine returns the search.Engine backing this single-repo MCP Server.
+func (s *Server) Engine() *search.Engine {
+	if s == nil {
+		return nil
+	}
+	return s.engine
 }
 
 type rpcRequest struct {
@@ -1294,13 +1312,13 @@ func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":      map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode."},
-					"repos":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo symbol lookup."},
-					"ref":       map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed symbol lookup."},
-					"name":      map[string]any{"type": "string", "description": "Symbol name or qualified name (e.g. shrink_folio_list, Store.FlushAll, Engine::flush)."},
-					"kind":      map[string]any{"type": "string", "description": "Optional symbol kind filter (func, method, struct, interface, class, trait, enum, type, const, var, macro)."},
-					"lang":      map[string]any{"type": "string", "description": "Optional language filter (go, c, cpp, rust, python, typescript, javascript, java)."},
-					"top_dir":   map[string]any{"type": "string", "description": "Optional top-level directory filter (e.g. mm, internal, src)."},
+					"repo":         map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode."},
+					"repos":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo symbol lookup."},
+					"ref":          map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed symbol lookup."},
+					"name":         map[string]any{"type": "string", "description": "Symbol name or qualified name (e.g. shrink_folio_list, Store.FlushAll, Engine::flush)."},
+					"kind":         map[string]any{"type": "string", "description": "Optional symbol kind filter (func, method, struct, interface, class, trait, enum, type, const, var, macro)."},
+					"lang":         map[string]any{"type": "string", "description": "Optional language filter (go, c, cpp, rust, python, typescript, javascript, java)."},
+					"top_dir":      map[string]any{"type": "string", "description": "Optional top-level directory filter (e.g. mm, internal, src)."},
 					"defs_only":    map[string]any{"type": "boolean", "description": "Return only symbol definitions (is_def=true), excluding forward declarations and header prototypes."},
 					"include_body": map[string]any{"type": "boolean", "description": "Attach the source code body (capped at 80 lines) for each matched symbol so callers can inspect or edit in one round-trip."},
 					"top_k":        map[string]any{"type": "integer", "description": "Maximum results (default: 10, max: 100)."},
