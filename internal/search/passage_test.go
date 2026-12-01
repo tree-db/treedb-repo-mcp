@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -354,6 +355,308 @@ func TestSearchResponseModes_PassageChunkCompactAndValidation(t *testing.T) {
 		}
 	}
 	<-done
+}
+
+func TestSliceRunesAroundSpan_WordAndSentenceSnapping(t *testing.T) {
+	spec := store.TextAnalyzerSpec{
+		Analyzer: store.TextAnalyzer,
+		Options:  &collections.TextAnalyzerOptions{Stemmer: "english"},
+	}
+
+	// Long single-line unwrapped Markdown paragraph (~1,600 runes).
+	body := strings.Repeat("Background architectural notes explain how the storage engine batches writes cleanly across segments. ", 6) +
+		"Previous sentence closes right before the key section. " +
+		"This focused sentence highlights cosmological_horizon_anchor and its exact boundary semantics in detail. " +
+		"Followup sentence adds extra context for readers inspecting the passage. " +
+		strings.Repeat("Trailing narrative discusses orthogonal compaction heuristics and background scheduling policies. ", 6)
+
+	p, sLine, eLine, _ := extractFocusedPassage(body, 12, "docs/theory.md", "cosmological_horizon_anchor", spec, 240, nil)
+	if sLine != 12 || eLine != 12 {
+		t.Fatalf("expected single-line range 12..12, got %d..%d", sLine, eLine)
+	}
+	if !strings.HasPrefix(p, "… ") || !strings.HasSuffix(p, " …") {
+		t.Fatalf("expected leading and trailing ellipsis markers, got %q", p)
+	}
+	if !strings.Contains(p, "cosmological_horizon_anchor") {
+		t.Fatalf("expected passage to preserve match anchor, got %q", p)
+	}
+	if gotRunes := utf8.RuneCountInString(p); gotRunes > 240 {
+		t.Fatalf("expected <= 240 runes including ellipses, got %d", gotRunes)
+	}
+	if len(p) > 240*2 {
+		t.Fatalf("expected <= 480 bytes including ellipses, got %d", len(p))
+	}
+
+	inner := strings.TrimSuffix(strings.TrimPrefix(p, "… "), " …")
+	idx := strings.Index(body, inner)
+	if idx <= 0 {
+		t.Fatalf("expected inner passage to be a strict interior substring of body; idx=%d inner=%q", idx, inner)
+	}
+	prevRune, _ := utf8.DecodeLastRuneInString(body[:idx])
+	if !unicode.IsSpace(prevRune) {
+		t.Fatalf("mid-word cut at start: char before inner is %q in %q", prevRune, p)
+	}
+	endIdx := idx + len(inner)
+	if endIdx < len(body) {
+		nextRune, _ := utf8.DecodeRuneInString(body[endIdx:])
+		if !unicode.IsSpace(nextRune) {
+			t.Fatalf("mid-word cut at end: char after inner is %q in %q", nextRune, p)
+		}
+	}
+
+	// Match near start of line: no leading ellipsis, clean trailing ellipsis.
+	pStart := sliceRunesAroundSpan(body, 0, 20, 120)
+	if strings.HasPrefix(pStart, "… ") {
+		t.Fatalf("unexpected leading ellipsis when match is at start: %q", pStart)
+	}
+	if !strings.HasSuffix(pStart, " …") {
+		t.Fatalf("expected trailing ellipsis when truncated at end: %q", pStart)
+	}
+	if utf8.RuneCountInString(pStart) > 120 || len(pStart) > 240 {
+		t.Fatalf("budget exceeded for start slice: runes=%d bytes=%d", utf8.RuneCountInString(pStart), len(pStart))
+	}
+
+	// Match near end of line: leading ellipsis, no trailing ellipsis.
+	pEnd := sliceRunesAroundSpan(body, len(body)-25, len(body), 120)
+	if !strings.HasPrefix(pEnd, "… ") {
+		t.Fatalf("expected leading ellipsis when truncated at start: %q", pEnd)
+	}
+	if strings.HasSuffix(pEnd, " …") {
+		t.Fatalf("unexpected trailing ellipsis when match is at end: %q", pEnd)
+	}
+	if utf8.RuneCountInString(pEnd) > 120 || len(pEnd) > 240 {
+		t.Fatalf("budget exceeded for end slice: runes=%d bytes=%d", utf8.RuneCountInString(pEnd), len(pEnd))
+	}
+
+	// Regression: when a match anchor fits exactly inside max_passage_runes=120
+	// ("alpha " + 109*"x" + " beta" = 120 runes) on a longer line, ellipsis reservation
+	// must drop markers rather than shrinking the window and dropping "beta".
+	exactAnchorLine := "leading context words " + "alpha " + strings.Repeat("x", 109) + " beta" + " trailing context words"
+	pExact, sEx, eEx, _ := extractFocusedPassage(exactAnchorLine, 3, "tight.md", "alpha beta", spec, 120, nil)
+	if sEx != 3 || eEx != 3 {
+		t.Fatalf("expected line range 3..3, got %d..%d", sEx, eEx)
+	}
+	if !strings.Contains(pExact, "alpha") || !strings.Contains(pExact, "beta") {
+		t.Fatalf("expected both alpha and beta to survive intact within 120 runes, got %q", pExact)
+	}
+	if gotRunes := utf8.RuneCountInString(pExact); gotRunes > 120 {
+		t.Fatalf("expected <= 120 runes, got %d (%q)", gotRunes, pExact)
+	}
+	if len(pExact) > 240 {
+		t.Fatalf("expected <= 240 bytes, got %d", len(pExact))
+	}
+}
+
+func TestSliceRunesAroundSpan_MinifiedNoWhitespaceFallback(t *testing.T) {
+	spec := store.TextAnalyzerSpec{
+		Analyzer: store.TextAnalyzer,
+		Options:  &collections.TextAnalyzerOptions{Stemmer: "english"},
+	}
+
+	minified := strings.Repeat("abcdefghij0123456789", 20) + "targetAnchorToken" + strings.Repeat("klmnopqrst9876543210", 20)
+	p, sLine, eLine, _ := extractFocusedPassage(minified, 1, "bundle.min.js", "targetAnchorToken", spec, 160, nil)
+	if sLine != 1 || eLine != 1 {
+		t.Fatalf("expected line range 1..1, got %d..%d", sLine, eLine)
+	}
+	if !utf8.ValidString(p) {
+		t.Fatalf("expected valid UTF-8 for minified fallback")
+	}
+	if !strings.HasPrefix(p, "… ") || !strings.HasSuffix(p, " …") {
+		t.Fatalf("expected ellipsis markers on truncated minified line, got %q", p)
+	}
+	if !strings.Contains(p, "targetAnchorToken") {
+		t.Fatalf("expected minified fallback to preserve match anchor, got %q", p)
+	}
+	if gotRunes := utf8.RuneCountInString(p); gotRunes > 160 {
+		t.Fatalf("expected <= 160 runes, got %d", gotRunes)
+	}
+	if len(p) > 320 {
+		t.Fatalf("expected <= 320 bytes, got %d", len(p))
+	}
+}
+
+func TestExtractFocusedPassage_MultiByteUnicodeByteCap(t *testing.T) {
+	spec := store.TextAnalyzerSpec{
+		Analyzer: store.TextAnalyzer,
+		Options:  &collections.TextAnalyzerOptions{Stemmer: "english"},
+	}
+
+	// Single-line multi-byte Unicode math paragraph (3-byte math operators + spaces).
+	// Each "∑∫∂∇∞≤≥∈∀ " token is 10 runes and 28 UTF-8 bytes (~2.8 bytes/rune).
+	mathToken := "∑∫∂∇∞≤≥∈∀ "
+	// Case A: totalRunes (275) <= maxRunes (300), but totalBytes (~730) > maxRunes*2 (600).
+	singleShortRunesHeavyBytes := strings.Repeat(mathToken, 13) + "einsteinTensor " + strings.Repeat(mathToken, 13)
+	pA, sA, eA, _ := extractFocusedPassage(singleShortRunesHeavyBytes, 7, "math.md", "einsteinTensor", spec, 300, nil)
+	if sA != 7 || eA != 7 {
+		t.Fatalf("Case A: expected line 7..7, got %d..%d", sA, eA)
+	}
+	if !utf8.ValidString(pA) || !strings.Contains(pA, "einsteinTensor") {
+		t.Fatalf("Case A: invalid or missing anchor: %q", pA)
+	}
+	if len(pA) > 300*2 {
+		t.Fatalf("Case A: expected len(pA) <= 600 bytes, got %d bytes (%d runes)", len(pA), utf8.RuneCountInString(pA))
+	}
+	if utf8.RuneCountInString(pA) > 300 {
+		t.Fatalf("Case A: expected <= 300 runes, got %d", utf8.RuneCountInString(pA))
+	}
+	innerA := strings.TrimSuffix(strings.TrimPrefix(pA, "… "), " …")
+	idxA := strings.Index(singleShortRunesHeavyBytes, innerA)
+	if idxA > 0 {
+		prevR, _ := utf8.DecodeLastRuneInString(singleShortRunesHeavyBytes[:idxA])
+		if !unicode.IsSpace(prevR) {
+			t.Fatalf("Case A: mid-word cut at start: prev=%q passage=%q", prevR, pA)
+		}
+	}
+	if idxA >= 0 && idxA+len(innerA) < len(singleShortRunesHeavyBytes) {
+		nextR, _ := utf8.DecodeRuneInString(singleShortRunesHeavyBytes[idxA+len(innerA):])
+		if !unicode.IsSpace(nextR) {
+			t.Fatalf("Case A: mid-word cut at end: next=%q passage=%q", nextR, pA)
+		}
+	}
+
+	// Case B: multi-line math document where total runes fit in maxRunes=400,
+	// but total UTF-8 bytes (~1,100) exceed maxBytes=800.
+	mathLines := make([]string, 0, 11)
+	for i := 0; i < 5; i++ {
+		mathLines = append(mathLines, strings.Repeat(mathToken, 3)+"∑∫∂∇")
+	}
+	mathLines = append(mathLines, "∑∫∂∇ einsteinTensor ∑∫∂∇")
+	for i := 0; i < 5; i++ {
+		mathLines = append(mathLines, strings.Repeat(mathToken, 3)+"≤≥∈∀")
+	}
+	multiMath := strings.Join(mathLines, "\n")
+	pM, sM, eM, _ := extractFocusedPassage(multiMath, 20, "math_multi.md", "einsteinTensor", spec, 400, nil)
+	if !utf8.ValidString(pM) || !strings.Contains(pM, "einsteinTensor") {
+		t.Fatalf("Case B: invalid or missing anchor: %q", pM)
+	}
+	if len(pM) > 400*2 {
+		t.Fatalf("Case B: expected multi-line len <= 800 bytes, got %d bytes (%d runes)", len(pM), utf8.RuneCountInString(pM))
+	}
+	if sM < 20 || eM < sM || eM > 20+len(mathLines)-1 {
+		t.Fatalf("Case B: invalid line range %d..%d", sM, eM)
+	}
+	wantMulti := strings.Join(mathLines[sM-20:eM-20+1], "\n")
+	if pM != wantMulti {
+		t.Fatalf("Case B: multi-line passage does not align with source lines [%d..%d]", sM, eM)
+	}
+
+	// Case C: enclosing-symbol fast return must also obey maxBytes=maxRunes*2.
+	enclosingAll := func(path string, line int) (int, int, string, bool) {
+		return 20, 20 + len(mathLines) - 1, "MathBlock", true
+	}
+	pEnc, _, _, symEnc := extractFocusedPassage(multiMath, 20, "math_multi.md", "einsteinTensor", spec, 400, enclosingAll)
+	if symEnc != "MathBlock" {
+		t.Fatalf("Case C: expected symbol MathBlock, got %q", symEnc)
+	}
+	if len(pEnc) > 400*2 {
+		t.Fatalf("Case C: enclosing-symbol path exceeded byte cap: got %d > 800", len(pEnc))
+	}
+	if !strings.Contains(pEnc, "einsteinTensor") {
+		t.Fatalf("Case C: enclosing-symbol path dropped anchor: %q", pEnc)
+	}
+}
+
+func TestEffectiveMaxPassageRunes_AdaptiveAndOverlayGuard(t *testing.T) {
+	cases := []struct {
+		requested int
+		topK      int
+		want      int
+	}{
+		{0, 1, 900},
+		{0, 3, 900},
+		{0, 5, 900},
+		{0, 6, 866},
+		{0, 8, 650},
+		{0, 10, 520},
+		{0, 12, 450},
+		{0, 50, 450},
+		{900, 8, 900},
+		{900, 20, 900},
+		{50, 8, 120},
+		{5000, 8, 4000},
+	}
+	for _, tc := range cases {
+		if got := effectiveMaxPassageRunes(tc.requested, tc.topK); got != tc.want {
+			t.Errorf("effectiveMaxPassageRunes(%d, %d) = %d, want %d", tc.requested, tc.topK, got, tc.want)
+		}
+	}
+
+	// End-to-end Engine verification: adaptive scaling for topK=8, explicit override,
+	// and guard against internalFetchTopK (used by ref=<sha> overlays) clamping topK=3.
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+	longDoc := strings.Repeat("Introductory context sentences about adaptive passage budgeting and inline rendering. ", 12) +
+		"The adaptiveTargetToken sits near the middle of a long paragraph so passage budget differences are observable. " +
+		strings.Repeat("Subsequent explanation sentences provide additional details beyond the target anchor. ", 12)
+	if err := os.WriteFile(filepath.Join(repoDir, "notes.md"), []byte(longDoc), 0o600); err != nil {
+		t.Fatalf("write notes.md: %v", err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := NewEngine(st)
+	ctx := context.Background()
+
+	// requested=0, topK=8 -> scaled to 650 runes (<= 1,300 bytes).
+	resp8, err := eng.SearchCode(ctx, CodeOptions{
+		Query:        "adaptiveTargetToken",
+		ResponseMode: ResponseModePassage,
+		TopK:         8,
+	})
+	if err != nil || len(resp8.Hits) == 0 {
+		t.Fatalf("SearchCode topK=8 failed: hits=%d err=%v", len(resp8.Hits), err)
+	}
+	p8 := resp8.Hits[0].Passage
+	if r8 := utf8.RuneCountInString(p8); r8 > 650 || r8 < 450 {
+		t.Fatalf("expected topK=8 adaptive passage in [450..650] runes, got %d runes (%q)", r8, p8)
+	}
+	if len(p8) > 650*2 {
+		t.Fatalf("expected topK=8 passage <= 1300 bytes, got %d", len(p8))
+	}
+
+	// Explicit max_passage_runes=900 with topK=8 is honored verbatim (> 650 runes, <= 900 runes).
+	respExplicit, err := eng.SearchCode(ctx, CodeOptions{
+		Query:           "adaptiveTargetToken",
+		ResponseMode:    ResponseModePassage,
+		TopK:            8,
+		MaxPassageRunes: 900,
+	})
+	if err != nil || len(respExplicit.Hits) == 0 {
+		t.Fatalf("SearchCode explicit 900 failed: hits=%d err=%v", len(respExplicit.Hits), err)
+	}
+	pExp := respExplicit.Hits[0].Passage
+	if rExp := utf8.RuneCountInString(pExp); rExp <= 650 || rExp > 900 {
+		t.Fatalf("expected explicit max_passage_runes=900 to produce (650..900] runes, got %d", rExp)
+	}
+
+	// Guard: requested=0, topK=3 with inflated internalFetchTopK=2000 (as set under ref=<sha> overlays)
+	// must NOT clamp the passage budget to 450 runes; it must stay at 900 runes.
+	respOverlay, err := eng.searchCodeWithVec(ctx, CodeOptions{
+		Query:             "adaptiveTargetToken",
+		ResponseMode:      ResponseModePassage,
+		TopK:              3,
+		internalFetchTopK: 2000,
+	}, nil, false, nil)
+	if err != nil || len(respOverlay.Hits) == 0 {
+		t.Fatalf("searchCodeWithVec overlay guard failed: hits=%d err=%v", len(respOverlay.Hits), err)
+	}
+	pOv := respOverlay.Hits[0].Passage
+	if rOv := utf8.RuneCountInString(pOv); rOv <= 650 || rOv > 900 {
+		t.Fatalf("expected topK=3 with internalFetchTopK=2000 to stay at 900-rune budget ((650..900] runes), got %d", rOv)
+	}
 }
 
 func BenchmarkExtractFocusedPassage(b *testing.B) {

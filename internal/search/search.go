@@ -1177,7 +1177,8 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 
 func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precomputedVec []float32, scopeVerified bool, preResolvedOv *commitOverlay) (Response, error) {
 	start := time.Now()
-	topK := normalizeTopK(opts.TopK)
+	requestedTopK := normalizeTopK(opts.TopK)
+	topK := requestedTopK
 	if opts.internalFetchTopK > 0 {
 		topK = opts.internalFetchTopK
 	}
@@ -1193,7 +1194,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	if err != nil {
 		return Response{}, err
 	}
-	df, err := makeDecodeFormat(opts.ResponseMode, opts.MaxPassageRunes, opts.Explain, e.getEnclosingSpanFunc())
+	df, err := makeDecodeFormatForTopK(opts.ResponseMode, opts.MaxPassageRunes, requestedTopK, opts.Explain, e.getEnclosingSpanFunc())
 	if err != nil {
 		return Response{}, err
 	}
@@ -1554,7 +1555,7 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 	if err != nil {
 		return Response{}, err
 	}
-	df, err := makeDecodeFormat(opts.ResponseMode, opts.MaxPassageRunes, opts.Explain, e.getEnclosingSpanFunc())
+	df, err := makeDecodeFormatForTopK(opts.ResponseMode, opts.MaxPassageRunes, topK, opts.Explain, e.getEnclosingSpanFunc())
 	if err != nil {
 		return Response{}, err
 	}
@@ -2107,7 +2108,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 	if err != nil {
 		return Response{}, err
 	}
-	df, err := makeDecodeFormat(opts.ResponseMode, opts.MaxPassageRunes, opts.Explain, e.getEnclosingSpanFunc())
+	df, err := makeDecodeFormatForTopK(opts.ResponseMode, opts.MaxPassageRunes, topK, opts.Explain, e.getEnclosingSpanFunc())
 	if err != nil {
 		return Response{}, err
 	}

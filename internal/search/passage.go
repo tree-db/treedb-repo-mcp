@@ -17,9 +17,21 @@ const (
 	ResponseModePassage = "passage"
 	ResponseModeChunk   = "chunk"
 
-	defaultMaxPassageRunes = 900
-	minMaxPassageRunes     = 120
-	maxMaxPassageRunes     = 4000
+	defaultMaxPassageRunes  = 900
+	minMaxPassageRunes      = 120
+	maxMaxPassageRunes      = 4000
+	adaptivePassageBudget   = 5200
+	adaptivePassageMinRunes = 450
+	adaptivePassageMinTopK  = 6
+	maxPassageBytesPerRune  = 2
+
+	passageEllipsisPrefix      = "… "
+	passageEllipsisSuffix      = " …"
+	passageEllipsisPrefixRunes = 2
+	passageEllipsisPrefixBytes = len(passageEllipsisPrefix)
+	passageEllipsisSuffixRunes = 2
+	passageEllipsisSuffixBytes = len(passageEllipsisSuffix)
+	sentenceSnapLookahead      = 32
 )
 
 // EnclosingSpanFunc optionally maps a (path, 1-based line) location to an
@@ -68,6 +80,23 @@ func normalizeMaxPassageRunes(n int) int {
 	return n
 }
 
+func effectiveMaxPassageRunes(requested, topK int) int {
+	if requested > 0 {
+		return normalizeMaxPassageRunes(requested)
+	}
+	if topK >= adaptivePassageMinTopK {
+		scaled := adaptivePassageBudget / topK
+		if scaled < adaptivePassageMinRunes {
+			return adaptivePassageMinRunes
+		}
+		if scaled > defaultMaxPassageRunes {
+			return defaultMaxPassageRunes
+		}
+		return scaled
+	}
+	return defaultMaxPassageRunes
+}
+
 func makeDecodeFormat(modeRaw string, maxPassageRunes int, explain bool, enclosing EnclosingSpanFunc) (decodeFormat, error) {
 	mode, err := normalizeResponseMode(modeRaw)
 	if err != nil {
@@ -79,6 +108,10 @@ func makeDecodeFormat(modeRaw string, maxPassageRunes int, explain bool, enclosi
 		explain:         explain,
 		enclosing:       enclosing,
 	}, nil
+}
+
+func makeDecodeFormatForTopK(modeRaw string, maxPassageRunes, topK int, explain bool, enclosing EnclosingSpanFunc) (decodeFormat, error) {
+	return makeDecodeFormat(modeRaw, effectiveMaxPassageRunes(maxPassageRunes, topK), explain, enclosing)
 }
 
 // applyHitBodyFormat applies response_mode formatting during hit decoding.
@@ -289,17 +322,24 @@ func findBestMatchAnchor(body string, spans []lineSpan, query string, spec store
 		return matches[0].start, matches[0].end, true, matchedTerms
 	}
 
-	// Score sliding windows against the actual passage rune budget:
+	// Score sliding windows against the actual passage rune and UTF-8 byte budgets:
 	// - When matches[l..r] lie on different lines, the window cost is the exact
-	//   line-aligned rune span covering both lines so the entire winning block
-	//   fits inside maxRunes.
-	// - When matches[l..r] lie on the same line, the cost is their rune span so
+	//   line-aligned rune/byte span covering both lines so the entire winning block
+	//   fits inside maxRunes and maxBytes.
+	// - When matches[l..r] lie on the same line, the cost is their rune/byte span so
 	//   single-line overflow slicing still selects the densest cluster.
+	maxBytes := maxRunes * maxPassageBytesPerRune
 	windowRunes := func(l, r int) int {
 		if matches[l].line == matches[r].line {
 			return matches[r].endRune - matches[l].startRune
 		}
 		return spans[matches[r].line].endRune - spans[matches[l].line].startRune
+	}
+	windowBytes := func(l, r int) int {
+		if matches[l].line == matches[r].line {
+			return matches[r].end - matches[l].start
+		}
+		return spans[matches[r].line].end - spans[matches[l].line].start
 	}
 
 	bestDistinct := 0
@@ -311,7 +351,7 @@ func findBestMatchAnchor(body string, spans []lineSpan, query string, spec store
 	left := 0
 	for right := 0; right < len(matches); right++ {
 		seen[matches[right].term]++
-		for left < right && windowRunes(left, right) > maxRunes {
+		for left < right && (windowRunes(left, right) > maxRunes || windowBytes(left, right) > maxBytes) {
 			t := matches[left].term
 			seen[t]--
 			if seen[t] == 0 {
@@ -358,37 +398,252 @@ func isBlankLine(body string, sp lineSpan) bool {
 	return strings.TrimSpace(body[sp.start:sp.end]) == ""
 }
 
+func isSentenceTerminator(r rune) bool {
+	return r == '.' || r == ';' || r == '!' || r == '?'
+}
+
+func fitRuneWindow(offsets []int, startRune, endRune, runeCap, byteCap int) (int, int) {
+	totalRunes := len(offsets) - 1
+	if runeCap <= 0 || byteCap <= 0 || totalRunes <= 0 {
+		return startRune, startRune
+	}
+	spanRunes := endRune - startRune
+	spanBytes := offsets[endRune] - offsets[startRune]
+	if spanRunes <= runeCap && spanBytes <= byteCap {
+		leadRunes := (runeCap - spanRunes) / 3
+		leadBytes := (byteCap - spanBytes) / 3
+		winStart := startRune
+		for winStart > 0 &&
+			(startRune-(winStart-1)) <= leadRunes &&
+			(offsets[startRune]-offsets[winStart-1]) <= leadBytes {
+			winStart--
+		}
+		winEnd := endRune
+		for winEnd < totalRunes &&
+			((winEnd+1)-winStart) <= runeCap &&
+			(offsets[winEnd+1]-offsets[winStart]) <= byteCap {
+			winEnd++
+		}
+		if winEnd == totalRunes {
+			for winStart > 0 &&
+				(winEnd-(winStart-1)) <= runeCap &&
+				(offsets[winEnd]-offsets[winStart-1]) <= byteCap {
+				winStart--
+			}
+		}
+		return winStart, winEnd
+	}
+	winStart := startRune
+	winEnd := winStart
+	for winEnd < totalRunes &&
+		((winEnd+1)-winStart) <= runeCap &&
+		(offsets[winEnd+1]-offsets[winStart]) <= byteCap {
+		winEnd++
+	}
+	return winStart, winEnd
+}
+
+func snapWindowStart(runes []rune, winStart, startRune int) int {
+	if winStart <= 0 || winStart >= startRune {
+		return winStart
+	}
+	var wordStart int
+	if unicode.IsSpace(runes[winStart-1]) || unicode.IsSpace(runes[winStart]) {
+		wordStart = winStart
+		for wordStart < startRune && unicode.IsSpace(runes[wordStart]) {
+			wordStart++
+		}
+	} else {
+		i := winStart
+		for i < startRune && !unicode.IsSpace(runes[i]) {
+			i++
+		}
+		if i >= startRune {
+			// No whitespace boundary between winStart and startRune (e.g. minified line
+			// or single long token): fall back to raw rune boundary at winStart.
+			return winStart
+		}
+		for i < startRune && unicode.IsSpace(runes[i]) {
+			i++
+		}
+		wordStart = i
+	}
+
+	// Prefer a sentence boundary ('. ', '; ', '! ', '? ') within a small lookahead,
+	// while staying strictly <= startRune so the match anchor is never dropped.
+	limit := min(startRune, wordStart+sentenceSnapLookahead)
+	for i := wordStart; i+1 < limit; i++ {
+		if isSentenceTerminator(runes[i]) && unicode.IsSpace(runes[i+1]) {
+			j := i + 1
+			for j < startRune && unicode.IsSpace(runes[j]) {
+				j++
+			}
+			if j <= startRune {
+				return j
+			}
+		}
+	}
+	return wordStart
+}
+
+func snapWindowEnd(runes []rune, winEnd, endRune int) int {
+	if winEnd >= len(runes) || winEnd < endRune {
+		return winEnd
+	}
+	wordEnd := -1
+	if unicode.IsSpace(runes[winEnd]) {
+		wordEnd = winEnd
+	} else {
+		for k := winEnd - 1; k >= endRune; k-- {
+			if unicode.IsSpace(runes[k]) {
+				wordEnd = k
+				break
+			}
+		}
+	}
+	if wordEnd < 0 {
+		// No whitespace boundary between endRune and winEnd (e.g. minified line):
+		// fall back to raw rune boundary at winEnd.
+		return winEnd
+	}
+	for wordEnd > endRune && unicode.IsSpace(runes[wordEnd-1]) {
+		wordEnd--
+	}
+
+	// Prefer a sentence boundary within a small lookback while staying >= endRune.
+	minLookback := max(endRune, wordEnd-sentenceSnapLookahead)
+	for k := wordEnd - 1; k >= minLookback; k-- {
+		if isSentenceTerminator(runes[k]) && k+1 < len(runes) && unicode.IsSpace(runes[k+1]) {
+			if k+1 >= endRune {
+				return k + 1
+			}
+		}
+	}
+	return wordEnd
+}
+
 func sliceRunesAroundSpan(s string, startByte, endByte, maxRunes int) string {
-	if maxRunes <= 0 || s == "" {
+	return sliceRunesAroundSpanBounded(s, startByte, endByte, maxRunes, maxRunes*maxPassageBytesPerRune)
+}
+
+func sliceRunesAroundSpanBounded(s string, startByte, endByte, maxRunes, maxBytes int) string {
+	if maxRunes <= 0 || maxBytes <= 0 || s == "" {
 		return ""
 	}
-	if utf8.RuneCountInString(s) <= maxRunes {
+	totalRunes := utf8.RuneCountInString(s)
+	if totalRunes <= maxRunes && len(s) <= maxBytes {
 		return s
 	}
+
 	startByte = min(max(startByte, 0), len(s))
 	endByte = min(max(endByte, startByte), len(s))
-	startRune := utf8.RuneCountInString(s[:startByte])
-	endRune := startRune + utf8.RuneCountInString(s[startByte:endByte])
-	totalRunes := utf8.RuneCountInString(s)
 
-	var winStart int
-	spanRunes := endRune - startRune
-	if spanRunes < maxRunes {
-		winStart = startRune - (maxRunes-spanRunes)/3
-	} else {
-		winStart = startRune
+	runes := make([]rune, 0, totalRunes)
+	offsets := make([]int, 0, totalRunes+1)
+	startRune := -1
+	endRune := -1
+	for i, r := range s {
+		if startRune < 0 && i >= startByte {
+			startRune = len(runes)
+		}
+		if endRune < 0 && i >= endByte {
+			endRune = len(runes)
+		}
+		runes = append(runes, r)
+		offsets = append(offsets, i)
 	}
-	if winStart < 0 {
-		winStart = 0
+	offsets = append(offsets, len(s))
+	if startRune < 0 {
+		startRune = len(runes)
 	}
-	winEnd := winStart + maxRunes
-	if winEnd > totalRunes {
-		winEnd = totalRunes
-		winStart = max(0, winEnd-maxRunes)
+	if endRune < 0 {
+		endRune = len(runes)
 	}
-	sb := runeIndexToByteOffset(s, winStart)
-	eb := runeIndexToByteOffset(s, winEnd)
-	return s[sb:eb]
+	if endRune < startRune {
+		endRune = startRune
+	}
+
+	// Size the raw window [winStart, winEnd] respecting both maxRunes and maxBytes,
+	// accounting for ellipsis markers ("… " / " …") inside the budget. When the
+	// match anchor itself fits inside (maxRunes, maxBytes), never let ellipsis
+	// reservation shrink the window below the anchor span; drop markers as needed.
+	anchorRunes := endRune - startRune
+	anchorBytes := offsets[endRune] - offsets[startRune]
+	anchorFits := anchorRunes <= maxRunes && anchorBytes <= maxBytes
+
+	needPrefix := false
+	needSuffix := false
+	winStart, winEnd := 0, totalRunes
+	for iter := 0; iter < 3; iter++ {
+		pRunes, pBytes := 0, 0
+		sRunes, sBytes := 0, 0
+		if needPrefix {
+			pRunes, pBytes = passageEllipsisPrefixRunes, passageEllipsisPrefixBytes
+		}
+		if needSuffix {
+			sRunes, sBytes = passageEllipsisSuffixRunes, passageEllipsisSuffixBytes
+		}
+		if anchorFits && (maxRunes-pRunes-sRunes < anchorRunes || maxBytes-pBytes-sBytes < anchorBytes) {
+			switch {
+			case needPrefix && maxRunes-passageEllipsisPrefixRunes >= anchorRunes && maxBytes-passageEllipsisPrefixBytes >= anchorBytes:
+				needSuffix = false
+				pRunes, pBytes = passageEllipsisPrefixRunes, passageEllipsisPrefixBytes
+				sRunes, sBytes = 0, 0
+			case needSuffix && maxRunes-passageEllipsisSuffixRunes >= anchorRunes && maxBytes-passageEllipsisSuffixBytes >= anchorBytes:
+				needPrefix = false
+				pRunes, pBytes = 0, 0
+				sRunes, sBytes = passageEllipsisSuffixRunes, passageEllipsisSuffixBytes
+			default:
+				needPrefix, needSuffix = false, false
+				pRunes, pBytes = 0, 0
+				sRunes, sBytes = 0, 0
+			}
+			winStart, winEnd = fitRuneWindow(offsets, startRune, endRune, maxRunes-pRunes-sRunes, maxBytes-pBytes-sBytes)
+			break
+		}
+		if pRunes+sRunes >= maxRunes || pBytes+sBytes >= maxBytes {
+			// Degenerate tiny budget: drop ellipsis markers and slice raw runes.
+			needPrefix, needSuffix = false, false
+			winStart, winEnd = fitRuneWindow(offsets, startRune, endRune, maxRunes, maxBytes)
+			break
+		}
+		winStart, winEnd = fitRuneWindow(offsets, startRune, endRune, maxRunes-pRunes-sRunes, maxBytes-pBytes-sBytes)
+		nextPrefix := winStart > 0
+		nextSuffix := winEnd < totalRunes
+		if nextPrefix == needPrefix && nextSuffix == needSuffix {
+			break
+		}
+		needPrefix = needPrefix || nextPrefix
+		needSuffix = needSuffix || nextSuffix
+	}
+
+	// Snap truncated edges to clean word/sentence boundaries while preserving the
+	// match anchor [startRune, endRune] and never expanding past [winStart, winEnd].
+	snappedStart, snappedEnd := winStart, winEnd
+	if snappedStart > 0 {
+		snappedStart = snapWindowStart(runes, snappedStart, startRune)
+	}
+	if snappedEnd < totalRunes {
+		snappedEnd = snapWindowEnd(runes, snappedEnd, endRune)
+	}
+	if snappedStart >= snappedEnd {
+		snappedStart, snappedEnd = winStart, winEnd
+	}
+
+	body := s[offsets[snappedStart]:offsets[snappedEnd]]
+	if !needPrefix && !needSuffix {
+		return body
+	}
+	var b strings.Builder
+	b.Grow(len(body) + passageEllipsisPrefixBytes + passageEllipsisSuffixBytes)
+	if needPrefix {
+		b.WriteString(passageEllipsisPrefix)
+	}
+	b.WriteString(body)
+	if needSuffix {
+		b.WriteString(passageEllipsisSuffix)
+	}
+	return b.String()
 }
 
 // extractFocusedPassage extracts a tight, boundary-snapped passage centered on
@@ -423,6 +678,7 @@ func extractFocusedPassageDetailed(
 		return "", 0, 0, "", nil
 	}
 	maxRunes = normalizeMaxPassageRunes(maxRunes)
+	maxBytes := maxRunes * maxPassageBytesPerRune
 	spans := splitLineSpans(body)
 	if len(spans) == 0 {
 		return "", 0, 0, "", nil
@@ -470,19 +726,20 @@ func extractFocusedPassageDetailed(
 					candHi--
 				}
 				cand := body[spans[candLo].start:spans[candHi].end]
-				if strings.TrimSpace(cand) != "" && spans[candHi].endRune-spans[candLo].startRune <= maxRunes {
+				if strings.TrimSpace(cand) != "" && spans[candHi].endRune-spans[candLo].startRune <= maxRunes && len(cand) <= maxBytes {
 					return cand, chunkStartLine + candLo, chunkStartLine + candHi, symbol, matchedTerms
 				}
 			}
 		}
 	}
 
-	// Single-line overflow guard (e.g. minified JS/JSON): slice safely on rune boundaries.
-	if anchorLo == anchorHi && spans[anchorLo].endRune-spans[anchorLo].startRune > maxRunes {
+	// Single-line overflow guard (e.g. unwrapped Markdown, minified JS/JSON, or
+	// multi-byte UTF-8 math lines): slice safely on word/sentence/rune boundaries.
+	if anchorLo == anchorHi && (spans[anchorLo].endRune-spans[anchorLo].startRune > maxRunes || spans[anchorLo].end-spans[anchorLo].start > maxBytes) {
 		anchorLineStr := body[spans[anchorLo].start:spans[anchorLo].end]
 		relStart := matchStart - spans[anchorLo].start
 		relEnd := matchEnd - spans[anchorLo].start
-		clipped := sliceRunesAroundSpan(anchorLineStr, relStart, relEnd, maxRunes)
+		clipped := sliceRunesAroundSpanBounded(anchorLineStr, relStart, relEnd, maxRunes, maxBytes)
 		if strings.TrimSpace(clipped) == "" {
 			return "", 0, 0, "", matchedTerms
 		}
@@ -493,13 +750,28 @@ func extractFocusedPassageDetailed(
 	}
 
 	// Retain the entire highest-density match block [anchorLo..anchorHi] when it
-	// fits within maxRunes, then expand line-by-line within [minBound, maxBound],
+	// fits within maxRunes and maxBytes, then expand line-by-line within [minBound, maxBound],
 	// snapping cleanly at blank-line boundaries once enough context is captured.
 	lo, hi := anchorLo, anchorHi
 	curRunes := spans[hi].endRune - spans[lo].startRune
-	if curRunes > maxRunes {
+	curBytes := spans[hi].end - spans[lo].start
+	if curRunes > maxRunes || curBytes > maxBytes {
 		hi = lo
 		curRunes = spans[lo].endRune - spans[lo].startRune
+		curBytes = spans[lo].end - spans[lo].start
+		if curRunes > maxRunes || curBytes > maxBytes {
+			anchorLineStr := body[spans[lo].start:spans[lo].end]
+			relStart := min(max(matchStart-spans[lo].start, 0), len(anchorLineStr))
+			relEnd := min(max(matchEnd-spans[lo].start, relStart), len(anchorLineStr))
+			clipped := sliceRunesAroundSpanBounded(anchorLineStr, relStart, relEnd, maxRunes, maxBytes)
+			if strings.TrimSpace(clipped) == "" {
+				return "", 0, 0, "", matchedTerms
+			}
+			if chunkStartLine > 0 {
+				return clipped, chunkStartLine + lo, chunkStartLine + lo, symbol, matchedTerms
+			}
+			return clipped, 0, 0, symbol, matchedTerms
+		}
 	}
 	stopUp, stopDown := false, false
 	minSoftRunes := maxRunes / 3
@@ -512,9 +784,10 @@ func extractFocusedPassageDetailed(
 			nextSp := spans[hi+1]
 			nextBlank := isBlankLine(body, nextSp)
 			nextRunes := nextSp.endRune - spans[lo].startRune
+			nextBytes := nextSp.end - spans[lo].start
 			if nextBlank && curRunes >= minSoftRunes {
 				stopDown = true
-			} else if nextRunes <= maxRunes {
+			} else if nextRunes <= maxRunes && nextBytes <= maxBytes {
 				hi++
 				curRunes = nextRunes
 				progressed = true
@@ -529,9 +802,10 @@ func extractFocusedPassageDetailed(
 			prevSp := spans[lo-1]
 			prevBlank := isBlankLine(body, prevSp)
 			nextRunes := spans[hi].endRune - prevSp.startRune
+			nextBytes := spans[hi].end - prevSp.start
 			if prevBlank && curRunes >= minSoftRunes {
 				stopUp = true
-			} else if nextRunes <= maxRunes {
+			} else if nextRunes <= maxRunes && nextBytes <= maxBytes {
 				lo--
 				curRunes = nextRunes
 				progressed = true
