@@ -192,6 +192,7 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 	}
 	eng := search.NewEngine(st)
 	eng.EnableGraphCache()
+	eng.EnableTextCache()
 	return &Daemon{
 		cfg:        cfg,
 		store:      st,
@@ -519,6 +520,7 @@ func (d *Daemon) setRepoSyncResult(err error, changed bool) {
 		d.stateMu.Unlock()
 		if d.engine != nil {
 			d.engine.InvalidateGraphCache()
+			d.engine.InvalidateTextCache()
 		}
 		return
 	}
@@ -533,9 +535,11 @@ func (d *Daemon) setRepoSyncResult(err error, changed bool) {
 	if d.engine != nil {
 		if changed {
 			d.engine.InvalidateGraphCache()
+			d.engine.InvalidateTextCache()
 		} else if d.store != nil {
 			if rec, ok, recErr := d.store.GetSyncState("repo"); recErr == nil && ok {
 				d.engine.RefreshGraphCacheWatermark(rec.HeadSHA, rec.SyncedAt)
+				d.engine.RefreshTextCacheWatermark(rec.HeadSHA, rec.SyncedAt)
 			}
 		}
 	}

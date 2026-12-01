@@ -173,6 +173,7 @@ type PhraseOptions struct {
 	MaxPerParent      int    `json:"max_per_parent,omitempty"`
 	Explain           bool   `json:"explain,omitempty"`
 	internalFetchTopK int
+	internalOverlay   *commitOverlay
 }
 
 // UnifiedOptions searches across repo files, GitHub issues, PRs, and comments concurrently.
@@ -204,6 +205,11 @@ type Engine struct {
 	graphBuildMu      sync.Mutex
 	graphCacheMu      sync.RWMutex
 	graphCache        *csrCallGraph
+	textCacheEnabled  atomic.Bool
+	textCacheGen      atomic.Uint64
+	textBuildMu       sync.Mutex
+	textCacheMu       sync.RWMutex
+	textCache         *textHotIndex
 }
 
 func NewEngine(st *store.Store) *Engine {
@@ -1867,6 +1873,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			if ov.isFastPath() {
 				baseOpts := opts
 				baseOpts.Ref = ""
+				baseOpts.internalOverlay = ov
 				res, err := e.PhraseSearch(ctx, baseOpts)
 				if err != nil {
 					return Response{}, err
@@ -1886,6 +1893,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			}
 			baseOpts := opts
 			baseOpts.Ref = ""
+			baseOpts.internalOverlay = ov
 			// Defer content deduplication until after masking and merging overlay hits
 			// so deleted duplicates neither hide surviving files nor leak in DuplicatePaths.
 			baseOpts.DedupeContent = false
@@ -2003,6 +2011,24 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	maxPerParent := opts.MaxPerParent
 	if maxPerParent <= 0 {
 		maxPerParent = 2
+	}
+	if e.textCacheEnabled.Load() && col == e.store.RepoChunks && !opts.Explain {
+		idx, idxErr := e.getOrBuildTextCache(ctx)
+		if idxErr != nil {
+			return resp, idxErr
+		}
+		if idx != nil {
+			ov := opts.internalOverlay
+			if ov == nil || (idx.baseHeadSHA != "" && idx.baseHeadSHA == ov.BaseSHA && idx.baseSyncedAt.Equal(ov.BaseSyncedAt)) {
+				hotResp, handled, hotErr := e.phraseSearchHotIndex(ctx, idx, opts, effSlop, topK, maxPerParent, start)
+				if hotErr != nil {
+					return resp, hotErr
+				}
+				if handled {
+					return hotResp, nil
+				}
+			}
+		}
 	}
 	needsPostFilter := opts.BodyOnly || opts.ExactLiteral || opts.DedupeContent
 	reqTopK := topK

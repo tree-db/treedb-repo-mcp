@@ -612,8 +612,23 @@ func OverlayEntry(x string) error {
 	if !foundSynced {
 		t.Fatalf("expected OverlayEntry after daemon TriggerSync cache invalidation, got %+v", postSyncRes.Callers)
 	}
+	postSyncPhraseRaw, err := daemon.QueryOverUnix(ctx, sockPath, daemon.CLIQueryRequest{
+		Target: "phrase",
+		Query:  "OverlayEntry",
+		TopK:   5,
+	})
+	if err != nil {
+		t.Fatalf("QueryOverUnix post-sync phrase: %v", err)
+	}
+	var postSyncPhraseRes search.Response
+	if err := json.Unmarshal(postSyncPhraseRaw, &postSyncPhraseRes); err != nil {
+		t.Fatalf("decode post-sync phrase: %v", err)
+	}
+	if len(postSyncPhraseRes.Hits) == 0 || postSyncPhraseRes.Hits[0].Path != "pkg/extra.go" {
+		t.Fatalf("expected OverlayEntry phrase hit in pkg/extra.go after TriggerSync invalidation, got %+v", postSyncPhraseRes.Hits)
+	}
 
-	// 6. No-op TriggerSync (unchanged repo advancing SyncedAt) refreshes the CSR watermark cleanly.
+	// 6. No-op TriggerSync (unchanged repo advancing SyncedAt) refreshes both CSR and hot text cache watermarks cleanly.
 	if _, err := d.TriggerSync(ctx, true, false, false); err != nil {
 		t.Fatalf("no-op TriggerSync: %v", err)
 	}
@@ -631,5 +646,21 @@ func OverlayEntry(x string) error {
 	}
 	if len(postNoopRes.Callers) < 3 {
 		t.Fatalf("expected >=3 callers after no-op watermark refresh, got %+v", postNoopRes.Callers)
+	}
+	postNoopPhraseRaw, err := daemon.QueryOverUnix(ctx, sockPath, daemon.CLIQueryRequest{
+		Target: "phrase",
+		Query:  "OverlayEntry",
+		Ref:    "HEAD",
+		TopK:   5,
+	})
+	if err != nil {
+		t.Fatalf("QueryOverUnix post-noop phrase ref=HEAD: %v", err)
+	}
+	var postNoopPhraseRes search.Response
+	if err := json.Unmarshal(postNoopPhraseRaw, &postNoopPhraseRes); err != nil {
+		t.Fatalf("decode post-noop phrase: %v", err)
+	}
+	if len(postNoopPhraseRes.Hits) == 0 || postNoopPhraseRes.Hits[0].Path != "pkg/extra.go" {
+		t.Fatalf("expected OverlayEntry phrase hit after no-op watermark refresh, got %+v", postNoopPhraseRes.Hits)
 	}
 }
