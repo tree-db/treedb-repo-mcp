@@ -55,6 +55,38 @@ type Server struct {
 
 type reqMetaContextKey struct{}
 
+type fileContextPathArg struct {
+	Path         string `json:"path"`
+	ChunkOrdinal *int   `json:"chunk_ordinal,omitempty"`
+	StartLine    int    `json:"start_line,omitempty"`
+	EndLine      int    `json:"end_line,omitempty"`
+}
+
+func (a *fileContextPathArg) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("paths item must be a string or object, got null")
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*a = fileContextPathArg{Path: s}
+		return nil
+	}
+	if trimmed[0] == '{' {
+		type fileContextPathArgAlias fileContextPathArg
+		var obj fileContextPathArgAlias
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return err
+		}
+		*a = fileContextPathArg(obj)
+		return nil
+	}
+	return errors.New("paths item must be a string or object")
+}
+
 type requestAgentMeta struct {
 	AgentID   string
 	SessionID string
@@ -610,12 +642,6 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		return jsonToolResult(res)
 
 	case "get_file_context":
-		type fileContextPathArg struct {
-			Path         string `json:"path"`
-			ChunkOrdinal *int   `json:"chunk_ordinal,omitempty"`
-			StartLine    int    `json:"start_line,omitempty"`
-			EndLine      int    `json:"end_line,omitempty"`
-		}
 		var params struct {
 			Repo         string               `json:"repo,omitempty"`
 			Ref          string               `json:"ref,omitempty"`
@@ -1463,16 +1489,24 @@ func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
 						"type":     "array",
 						"maxItems": search.MaxFileContextBatch,
 						"items": map[string]any{
-							"type": "object",
-							"properties": map[string]any{
-								"path":          map[string]any{"type": "string", "description": "Repository-relative file path."},
-								"start_line":    map[string]any{"type": "integer", "description": "Return chunks overlapping start_line..end_line."},
-								"end_line":      map[string]any{"type": "integer", "description": "End line (inclusive)."},
-								"chunk_ordinal": map[string]any{"type": "integer", "description": "Target chunk ordinal (returns ordinal-1..ordinal+1)."},
+							"oneOf": []map[string]any{
+								{
+									"type":        "string",
+									"description": "Repository-relative file path shorthand.",
+								},
+								{
+									"type": "object",
+									"properties": map[string]any{
+										"path":          map[string]any{"type": "string", "description": "Repository-relative file path."},
+										"start_line":    map[string]any{"type": "integer", "description": "Return chunks overlapping start_line..end_line."},
+										"end_line":      map[string]any{"type": "integer", "description": "End line (inclusive)."},
+										"chunk_ordinal": map[string]any{"type": "integer", "description": "Target chunk ordinal (returns ordinal-1..ordinal+1)."},
+									},
+									"required": []string{"path"},
+								},
 							},
-							"required": []string{"path"},
 						},
-						"description": "Batch of up to 16 file context requests fetched under one consistent snapshot/ref (mutually exclusive with path).",
+						"description": "Batch of up to 16 file context requests (each either a file path string or an object with path and optional line/chunk filters) fetched under one consistent snapshot/ref (mutually exclusive with path).",
 					},
 					"chunk_ordinal": map[string]any{"type": "integer", "description": "Target chunk ordinal (returns ordinal-1..ordinal+1). Omit to fetch all or line-filtered chunks."},
 					"start_line":    map[string]any{"type": "integer", "description": "Return chunks overlapping start_line..end_line."},

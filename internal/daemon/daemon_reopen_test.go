@@ -682,3 +682,229 @@ func TestDaemonAutoReopenPersistsStoreNeedsReopenOnCanceledContext(t *testing.T)
 		}
 	})
 }
+
+func TestDaemonVectorWarmupLifecycleAndCancellation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("triggers_and_cancels_on_close_and_reopen", func(t *testing.T) {
+		repoDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoDir, "doc.md"), []byte("# Warmup\n\nLifecycle warmup test content.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.DisableGitHub = true
+		cfg.DisableWatch = true
+		cfg.GitPollInterval = 0
+		cfg.MaintainInterval = 0
+		cfg.Embedding = config.EmbeddingConfig{
+			Provider:   "hashing",
+			Dimensions: 16,
+		}
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			_ = st.Close()
+			t.Fatalf("SyncRepo: %v", err)
+		}
+		if _, err := st.Maintain(ctx, true, false); err != nil {
+			_ = st.Close()
+			t.Fatalf("Maintain: %v", err)
+		}
+
+		d, err := New(st, Options{Logf: t.Logf})
+		if err != nil {
+			_ = st.Close()
+			t.Fatalf("daemon.New: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+		d.reopenCooldown = 0
+
+		var (
+			mu            sync.Mutex
+			warmupCalls   int
+			warmupStores  []*store.Store
+			blockCh       chan struct{}
+			startedCh     chan struct{}
+			exitedBefore  atomic.Bool
+			openAfterExit atomic.Bool
+		)
+		d.warmupFn = func(wCtx context.Context, wSt *store.Store) error {
+			mu.Lock()
+			warmupCalls++
+			callNum := warmupCalls
+			warmupStores = append(warmupStores, wSt)
+			blk := blockCh
+			started := startedCh
+			mu.Unlock()
+
+			if started != nil {
+				close(started)
+			}
+			if blk != nil {
+				select {
+				case <-blk:
+				case <-wCtx.Done():
+					if callNum == 1 {
+						exitedBefore.Store(true)
+					}
+					return wCtx.Err()
+				}
+			}
+			return wSt.WarmupVectorIndex(wCtx)
+		}
+
+		// 1. daemon.New must NEVER launch warm-up.
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		gotAtNew := warmupCalls
+		mu.Unlock()
+		if gotAtNew != 0 {
+			t.Fatalf("expected 0 warm-up calls after daemon.New, got %d", gotAtNew)
+		}
+
+		// 2. StartBackgroundSync triggers warm-up (covers --skip-initial-sync).
+		bgCtx, bgCancel := context.WithCancel(ctx)
+		waitBG := d.StartBackgroundSync(bgCtx)
+		bgCancel()
+		waitBG()
+		mu.Lock()
+		gotAfterBG := warmupCalls
+		mu.Unlock()
+		if gotAfterBG != 1 {
+			t.Fatalf("expected 1 warm-up call after StartBackgroundSync, got %d", gotAfterBG)
+		}
+
+		// 3. RunEmbeddingBackfill triggers warm-up.
+		if err := d.RunEmbeddingBackfill(ctx, nil); err != nil {
+			t.Fatalf("RunEmbeddingBackfill: %v", err)
+		}
+		d.cancelAndWaitWarmup()
+		mu.Lock()
+		gotAfterBackfill := warmupCalls
+		mu.Unlock()
+		if gotAfterBackfill != 2 {
+			t.Fatalf("expected 2 warm-up calls after RunEmbeddingBackfill, got %d", gotAfterBackfill)
+		}
+
+		// 4. Blocking warm-up started by StartInitialSync cancels and finishes BEFORE oldStore.Close() in recoverStoreLocked().
+		mu.Lock()
+		warmupCalls = 0
+		warmupStores = nil
+		blockCh = make(chan struct{})
+		startedCh = make(chan struct{})
+		mu.Unlock()
+
+		origStore := d.Store()
+		d.openStoreFn = func(cfg config.Config, ro bool) (*store.Store, error) {
+			openAfterExit.Store(exitedBefore.Load())
+			return store.Open(cfg, ro)
+		}
+
+		waitInit := d.StartInitialSync(ctx)
+		waitInit()
+		<-startedCh
+
+		// Reset started/block so post-reopen warm-up runs quickly or blocks until Close().
+		postStarted := make(chan struct{})
+		postBlock := make(chan struct{})
+		mu.Lock()
+		blockCh = postBlock
+		startedCh = postStarted
+		mu.Unlock()
+
+		d.syncMu.Lock()
+		recErr := d.recoverStoreLocked(ctx)
+		d.syncMu.Unlock()
+		if recErr != nil {
+			t.Fatalf("recoverStoreLocked: %v", recErr)
+		}
+		if !exitedBefore.Load() || !openAfterExit.Load() {
+			t.Fatalf("expected prior warm-up to cancel and exit before oldStore.Close/openStore (exited=%v openAfterExit=%v)",
+				exitedBefore.Load(), openAfterExit.Load())
+		}
+		<-postStarted
+		newStore := d.Store()
+		if newStore == nil || newStore == origStore {
+			t.Fatalf("expected new active store after reopen")
+		}
+
+		// 5. Daemon.Close() cancels the post-reopen blocking warm-up and awaits warmupWG cleanly.
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- d.Close()
+		}()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Daemon.Close: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			close(postBlock)
+			t.Fatal("Daemon.Close hung waiting for blocking warm-up cancellation")
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(warmupStores) != 2 || warmupStores[0] != origStore || warmupStores[1] != newStore {
+			t.Fatalf("expected warm-up on origStore then newStore, got %v", warmupStores)
+		}
+	})
+
+	t.Run("real_store_warmup_end_to_end_race", func(t *testing.T) {
+		repoDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoDir, "real.md"), []byte("# Real\n\nReal WarmupVectorIndex race coverage.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db-real")
+		cfg.DisableGitHub = true
+		cfg.DisableWatch = true
+		cfg.GitPollInterval = 0
+		cfg.MaintainInterval = 0
+		cfg.Embedding = config.EmbeddingConfig{
+			Provider:   "hashing",
+			Dimensions: 16,
+		}
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		d, err := New(st, Options{Logf: t.Logf})
+		if err != nil {
+			_ = st.Close()
+			t.Fatalf("daemon.New: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+		d.reopenCooldown = 0
+
+		waitInit := d.StartInitialSync(ctx)
+		waitInit()
+
+		bgCtx, bgCancel := context.WithCancel(ctx)
+		waitBG := d.StartBackgroundSync(bgCtx)
+
+		d.syncMu.Lock()
+		recErr := d.recoverStoreLocked(ctx)
+		d.syncMu.Unlock()
+		if recErr != nil {
+			bgCancel()
+			waitBG()
+			t.Fatalf("recoverStoreLocked: %v", recErr)
+		}
+
+		bgCancel()
+		waitBG()
+		if err := d.Close(); err != nil {
+			t.Fatalf("Daemon.Close: %v", err)
+		}
+	})
+}

@@ -428,9 +428,9 @@ func (s *Store) EmbedQuery(ctx context.Context, text string) ([]float32, error) 
 	return vecs[0], nil
 }
 
-// WarmupVectorIndex runs one lightweight quantized vector search probe on
-// RepoChunks so TreeDB's quantized vector pack and OS page cache are warm
-// before the first agent query arrives.
+// WarmupVectorIndex runs one lightweight vector search probe on RepoChunks so
+// TreeDB's quantized/packed vector assets and OS page cache are warm before the
+// first agent query arrives.
 func (s *Store) WarmupVectorIndex(ctx context.Context) error {
 	if s == nil || !s.HasEmbedder() || s.RepoChunks == nil || s.cfg.Embedding.Dimensions <= 0 {
 		return nil
@@ -438,17 +438,36 @@ func (s *Store) WarmupVectorIndex(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if err := s.VerifyEmbeddingForScope("repo"); err != nil {
+		return nil
+	}
+	ts, tsErr := s.RepoChunks.TextIndexStatus(TextIndexName)
+	if tsErr != nil || !ts.Ready || ts.FailClosed || ts.LiveDocuments == 0 {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	q := make([]float32, s.cfg.Embedding.Dimensions)
 	q[0] = 1.0
-	_, err := s.RepoChunks.SearchVectorIndex(collections.VectorIndexSearchOptions{
-		IndexName:                 VectorIndexName,
-		QuantizedIndexName:        VectorQuantizedIndexName,
-		Query:                     q,
-		TopK:                      1,
-		EfSearch:                  8,
-		QueryMode:                 collections.VectorIndexQueryModeQuantizedRerank,
-		QuantizedRerankCandidates: 4,
-	})
+	opts := collections.VectorIndexSearchOptions{
+		IndexName: VectorIndexName,
+		Query:     q,
+		TopK:      1,
+		EfSearch:  16,
+		StatsMode: collections.VectorIndexSearchStatsModeProduction,
+	}
+	if s.cfg.Embedding.EffectiveVectorMode() == config.VectorModeQuantizedRerank {
+		opts.QueryMode = collections.VectorIndexQueryModeQuantizedRerank
+		opts.QuantizedIndexName = VectorQuantizedIndexName
+		opts.QuantizedRerankCandidates = 4
+	}
+	var buf collections.VectorIndexSearchBuffer
+	defer buf.Reset()
+	_, err := s.RepoChunks.SearchVectorIndexWithBuffer(opts, &buf)
+	if errors.Is(err, collections.ErrVectorIndexSearchUnavailable) {
+		return nil
+	}
 	return err
 }
 

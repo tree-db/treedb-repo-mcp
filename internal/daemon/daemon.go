@@ -159,6 +159,11 @@ type Daemon struct {
 	lastReopenAttempt time.Time // protected by syncMu
 	storeNeedsReopen  atomic.Bool
 
+	warmupMu     sync.Mutex
+	warmupCancel context.CancelFunc
+	warmupWG     sync.WaitGroup
+	warmupFn     func(context.Context, *store.Store) error
+
 	gitPollMu sync.Mutex
 	syncMu    sync.Mutex
 
@@ -291,6 +296,7 @@ func (d *Daemon) Close() error {
 	}
 	d.runtime = &daemonRuntime{}
 	d.storeMu.Unlock()
+	d.cancelAndWaitWarmup()
 	if oldStore != nil {
 		return oldStore.Close()
 	}
@@ -360,6 +366,8 @@ func (d *Daemon) recoverStoreLocked(ctx context.Context) error {
 	d.runtime = &daemonRuntime{}
 	d.storeMu.Unlock()
 
+	d.cancelAndWaitWarmup()
+
 	if oldStore != nil {
 		d.logf("[daemon] closing store before reopen due to WAL recovery-required state")
 		if closeErr := oldStore.Close(); closeErr != nil {
@@ -391,7 +399,87 @@ func (d *Daemon) recoverStoreLocked(ctx context.Context) error {
 	d.storeNeedsReopen.Store(false)
 	d.invalidateStorageCache()
 	d.logf("[daemon] store reopened successfully")
+	d.startVectorWarmup(ctx)
 	return nil
+}
+
+func (d *Daemon) runVectorWarmup(ctx context.Context, st *store.Store) error {
+	if d != nil && d.warmupFn != nil {
+		return d.warmupFn(ctx, st)
+	}
+	if st == nil {
+		return nil
+	}
+	return st.WarmupVectorIndex(ctx)
+}
+
+func (d *Daemon) cancelAndWaitWarmup() {
+	if d == nil {
+		return
+	}
+	d.warmupMu.Lock()
+	if d.warmupCancel != nil {
+		d.warmupCancel()
+		d.warmupCancel = nil
+	}
+	d.warmupWG.Wait()
+	d.warmupMu.Unlock()
+}
+
+func (d *Daemon) startVectorWarmup(parentCtx context.Context) <-chan struct{} {
+	closedCh := make(chan struct{})
+	close(closedCh)
+	if d == nil {
+		return closedCh
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
+		return closedCh
+	}
+
+	d.warmupMu.Lock()
+	defer d.warmupMu.Unlock()
+
+	if d.warmupCancel != nil {
+		d.warmupCancel()
+		d.warmupCancel = nil
+	}
+	d.warmupWG.Wait()
+
+	if parentCtx.Err() != nil {
+		return closedCh
+	}
+
+	d.storeMu.RLock()
+	closed := d.closed
+	var st *store.Store
+	if d.runtime != nil {
+		st = d.runtime.store
+	}
+	d.storeMu.RUnlock()
+
+	if closed || st == nil {
+		return closedCh
+	}
+	if d.warmupFn == nil && !st.HasEmbedder() {
+		return closedCh
+	}
+
+	warmCtx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
+	d.warmupCancel = cancel
+	d.warmupWG.Add(1)
+	go func(s *store.Store, c context.Context, stop context.CancelFunc, finished chan struct{}) {
+		defer func() {
+			stop()
+			close(finished)
+			d.warmupWG.Done()
+		}()
+		_ = d.runVectorWarmup(c, s)
+	}(st, warmCtx, cancel, done)
+	return done
 }
 
 func (d *Daemon) ensureStoreOpenLocked(ctx context.Context) error {
@@ -787,6 +875,7 @@ func (d *Daemon) RunEmbeddingBackfill(ctx context.Context, progressFn func(done,
 	d.dirtyWrites = false
 	d.storageGen++
 	d.stateMu.Unlock()
+	d.startVectorWarmup(ctx)
 	return nil
 }
 
@@ -1087,7 +1176,12 @@ func (d *Daemon) StartBackgroundSync(ctx context.Context) func() {
 		}()
 	}
 
-	return wg.Wait
+	warmupDone := d.startVectorWarmup(ctx)
+
+	return func() {
+		wg.Wait()
+		<-warmupDone
+	}
 }
 
 func (d *Daemon) runGitPoller(ctx context.Context) {
@@ -1652,11 +1746,7 @@ func (d *Daemon) StartInitialSync(ctx context.Context) func() {
 			d.stateMu.Lock()
 			d.initialSyncing = false
 			d.stateMu.Unlock()
-			if st := d.Store(); st != nil && st.HasEmbedder() {
-				go func(s *store.Store) {
-					_ = s.WarmupVectorIndex(ctx)
-				}(st)
-			}
+			d.startVectorWarmup(ctx)
 		}()
 		if !hasRepo {
 			d.logf("[daemon] initial repository sync starting in background...")

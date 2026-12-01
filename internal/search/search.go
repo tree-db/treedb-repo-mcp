@@ -680,19 +680,37 @@ var vectorSearchBufPool = sync.Pool{
 	},
 }
 
-func buildVectorSearchOptions(qVec []float32, vectorCandLimit int, vectorMode string) collections.VectorIndexSearchOptions {
-	ef := max(256, vectorCandLimit*2)
+func defaultVectorCandidateBudget(reqTopK int, hasFilter bool) (candLimit, efSearch, rerankCands int) {
+	if hasFilter {
+		candLimit = max(reqTopK, min(2048, max(512, reqTopK*16)))
+		efSearch = max(candLimit, min(2048, max(512, candLimit)))
+		rerankCands = candLimit
+		return candLimit, efSearch, rerankCands
+	}
+	candLimit = max(reqTopK, min(256, max(64, reqTopK*4)))
+	efSearch = max(candLimit, min(384, max(128, candLimit*2)))
+	rerankCands = candLimit
+	return candLimit, efSearch, rerankCands
+}
+
+func buildVectorSearchOptions(qVec []float32, vectorCandLimit, efSearch, rerankCands int, vectorMode string) collections.VectorIndexSearchOptions {
+	if efSearch <= 0 {
+		efSearch = max(128, vectorCandLimit*2)
+	}
+	if rerankCands < vectorCandLimit {
+		rerankCands = vectorCandLimit
+	}
 	opts := collections.VectorIndexSearchOptions{
 		IndexName: store.VectorIndexName,
 		Query:     qVec,
 		TopK:      vectorCandLimit,
-		EfSearch:  ef,
+		EfSearch:  efSearch,
 		StatsMode: collections.VectorIndexSearchStatsModeProduction,
 	}
 	if vectorMode == config.VectorModeQuantizedRerank {
 		opts.QueryMode = collections.VectorIndexQueryModeQuantizedRerank
 		opts.QuantizedIndexName = store.VectorQuantizedIndexName
-		opts.QuantizedRerankCandidates = max(vectorCandLimit, 192)
+		opts.QuantizedRerankCandidates = rerankCands
 	}
 	return opts
 }
@@ -728,9 +746,13 @@ type vectorHybridRequest struct {
 	operator           collections.TextSearchOperator
 	fuzzy              collections.TextSearchFuzzyMode
 	qVec               []float32
+	embedFn            func(context.Context) ([]float32, error)
+	lexicalSearchFn    func(*collections.Collection, collections.HybridSearchOptions) (collections.HybridSearchResponse, []string, error)
 	textCandLimit      int
 	textMaxPostings    int
 	vectorCandLimit    int
+	efSearch           int
+	rerankCands        int
 	topK               int
 	maxChunksPerParent int
 }
@@ -773,17 +795,38 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 		tErr     error
 		vecCands []ownedVectorCandidate
 		vStats   collections.VectorIndexSearchStats
+		embedErr error
 		vErr     error
 		wg       sync.WaitGroup
 	)
 
-	// Vector leg: uses TreeDB's promoted 0-alloc SearchVectorIndexWithBuffer
-	// (Production stats mode) uniformly for both quantized_rerank and exact,
-	// with a bounded 2-attempt retry on transient prepared-cache close/stale races.
+	// Vector leg: in hybrid mode when no precomputed vector was provided, run
+	// query embedding inside this goroutine so embedding HTTP/compute overlaps
+	// with lexical WAND search from t=0. Uses TreeDB's promoted 0-alloc
+	// SearchVectorIndexWithBuffer (Production stats mode) uniformly for both
+	// quantized_rerank and exact, with a bounded 2-attempt retry on transient
+	// prepared-cache close/stale races.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		vOpts := buildVectorSearchOptions(req.qVec, req.vectorCandLimit, req.vectorMode)
+		qVec := req.qVec
+		if len(qVec) == 0 {
+			if req.embedFn == nil {
+				embedErr = errors.New("vector query embedding is required")
+				return
+			}
+			var err error
+			qVec, err = req.embedFn(ctx)
+			if err != nil {
+				embedErr = err
+				return
+			}
+			if len(qVec) == 0 {
+				embedErr = errors.New("query embedder returned empty vector")
+				return
+			}
+		}
+		vOpts := buildVectorSearchOptions(qVec, req.vectorCandLimit, req.efSearch, req.rerankCands, req.vectorMode)
 		const maxVectorAttempts = 2
 		for attempt := 0; attempt < maxVectorAttempts; attempt++ {
 			if ctx != nil {
@@ -821,10 +864,14 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 
 	// Lexical leg (hybrid mode only): text-only compact search with zero doc reads.
 	if req.mode == "hybrid" {
+		lexicalSearch := req.lexicalSearchFn
+		if lexicalSearch == nil {
+			lexicalSearch = searchHybridWithBudgetRetry
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			tResp, tNotes, tErr = searchHybridWithBudgetRetry(req.col, collections.HybridSearchOptions{
+			tResp, tNotes, tErr = lexicalSearch(req.col, collections.HybridSearchOptions{
 				Context:          ctx,
 				TopK:             req.textCandLimit,
 				ResultMode:       collections.HybridResultModeCompact,
@@ -847,6 +894,9 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 	notes := appendUniqueNotes(nil, tNotes...)
 	lexicalFallback := false
 	vectorFallback := false
+	if embedErr != nil {
+		return collections.HybridSearchResponse{}, notes, embedErr
+	}
 	if vErr != nil {
 		if req.mode == "hybrid" && isColumnGraphRebuildNeededError(vErr) {
 			if tErr != nil {
@@ -1420,19 +1470,6 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		return resp, nil
 	}
 
-	reqTopK := topK
-	if dedupeContent {
-		reqTopK = max(reqTopK, dedupeOverfetchTopK(topK))
-	}
-	if pathPrefix != "" {
-		reqTopK = max(reqTopK, min(topK*8, 200))
-	}
-	textCandLimit, textMaxPostings := defaultHybridTextCandidateBudget(reqTopK, pathPrefix != "" || filter != nil)
-	vectorCandLimit := max(256, reqTopK*16)
-	if pathPrefix != "" || filter != nil {
-		vectorCandLimit = max(1024, reqTopK*40)
-	}
-
 	if (mode == "vector" || mode == "hybrid") && !scopeVerified {
 		if err := e.store.VerifyEmbeddingForScope("repo"); err != nil {
 			if errors.Is(err, store.ErrEmbeddingBackfillPending) {
@@ -1448,6 +1485,23 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		}
 	}
 
+	hasFilter := pathPrefix != "" || filter != nil
+	reqTopK := topK
+	if dedupeContent {
+		reqTopK = max(reqTopK, dedupeOverfetchTopK(topK))
+	}
+	if pathPrefix != "" {
+		reqTopK = max(reqTopK, min(topK*8, 200))
+	}
+	if filter != nil && (mode == "vector" || mode == "hybrid") {
+		// Ordinary filtered vector hybrid is not yet supported in TreeDB; fetch larger
+		// unfiltered hybrid pool and apply filter on returned metadata honestly.
+		reqTopK = max(reqTopK, min(topK*10, 200))
+		resp.Notes = appendUniqueNotes(resp.Notes, "vector_hybrid_postfiltered_on_returned_candidates")
+	}
+	textCandLimit, textMaxPostings := defaultHybridTextCandidateBudget(reqTopK, hasFilter)
+	vectorCandLimit, vectorEfSearch, vectorRerankCands := defaultVectorCandidateBudget(reqTopK, hasFilter)
+
 	var (
 		hResp      collections.HybridSearchResponse
 		execNotes  []string
@@ -1456,17 +1510,22 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	if mode == "vector" || mode == "hybrid" {
 		usedVector = true
 		qVec := precomputedVec
+		var embedFn func(context.Context) ([]float32, error)
 		if len(qVec) == 0 {
-			qVec, err = e.embedQuery(ctx, opts.Query)
-			if err != nil {
-				return resp, err
+			if mode == "hybrid" {
+				query := opts.Query
+				embedFn = func(embedCtx context.Context) ([]float32, error) {
+					return e.embedQuery(embedCtx, query)
+				}
+			} else {
+				qVec, err = e.embedQuery(ctx, opts.Query)
+				if err != nil {
+					return resp, err
+				}
+				if len(qVec) == 0 {
+					return resp, errors.New("query embedder returned empty vector")
+				}
 			}
-		}
-		if filter != nil {
-			// Ordinary filtered vector hybrid is not yet supported in TreeDB; fetch larger
-			// unfiltered hybrid pool and apply filter on returned metadata honestly.
-			reqTopK = max(reqTopK, min(topK*10, 200))
-			resp.Notes = appendUniqueNotes(resp.Notes, "vector_hybrid_postfiltered_on_returned_candidates")
 		}
 		hResp, execNotes, err = executeVectorOrHybridSearch(ctx, vectorHybridRequest{
 			col:                e.store.RepoChunks,
@@ -1477,9 +1536,12 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			operator:           op,
 			fuzzy:              fuzzyMode,
 			qVec:               qVec,
+			embedFn:            embedFn,
 			textCandLimit:      textCandLimit,
 			textMaxPostings:    textMaxPostings,
 			vectorCandLimit:    vectorCandLimit,
+			efSearch:           vectorEfSearch,
+			rerankCands:        vectorRerankCands,
 			topK:               reqTopK,
 			maxChunksPerParent: maxPerFile,
 		})
@@ -3318,20 +3380,21 @@ func (e *Engine) runCollectionHybrid(
 	leaves []collections.HybridScalarFilter,
 	topK, maxPerParent int,
 ) (collections.HybridSearchResponse, []string, error) {
-	textCandLimit, textMaxPostings := defaultHybridTextCandidateBudget(topK, len(leaves) > 0)
-	vectorCandLimit := max(256, topK*16)
-	if len(leaves) > 0 {
-		textCandLimit = min(4096, max(2048, topK*64))
-		textMaxPostings = max(1<<20, textCandLimit*256)
-		vectorCandLimit = min(4096, max(2048, topK*64))
-	}
+	hasFilter := len(leaves) > 0
+	useVector := (mode == "vector" || mode == "hybrid") && len(qVec) > 0
 	reqTopK := topK
-	if len(leaves) > 0 && (mode == "vector" || mode == "hybrid") && len(qVec) > 0 {
-		reqTopK = min(topK*10, 200)
+	if hasFilter && useVector {
+		reqTopK = max(reqTopK, min(topK*10, 200))
 	}
+	textCandLimit, textMaxPostings := defaultHybridTextCandidateBudget(reqTopK, hasFilter)
+	if hasFilter {
+		textCandLimit = min(4096, max(2048, reqTopK*64))
+		textMaxPostings = max(1<<20, textCandLimit*256)
+	}
+	vectorCandLimit, vectorEfSearch, vectorRerankCands := defaultVectorCandidateBudget(reqTopK, hasFilter)
 	qMode := normalizeQueryMode(queryMode)
 	op := effectiveOperator(operator, query, qMode, e.store.TextAnalyzerFor(col))
-	if (mode == "vector" || mode == "hybrid") && len(qVec) > 0 {
+	if useVector {
 		return executeVectorOrHybridSearch(ctx, vectorHybridRequest{
 			col:                col,
 			mode:               mode,
@@ -3344,6 +3407,8 @@ func (e *Engine) runCollectionHybrid(
 			textCandLimit:      textCandLimit,
 			textMaxPostings:    textMaxPostings,
 			vectorCandLimit:    vectorCandLimit,
+			efSearch:           vectorEfSearch,
+			rerankCands:        vectorRerankCands,
 			topK:               reqTopK,
 			maxChunksPerParent: maxPerParent,
 		})

@@ -858,6 +858,27 @@ func TestMCPBatchGetFileContextSchemasValidationAndOverlay(t *testing.T) {
 			if maxItems, _ := pathsProp["maxItems"].(float64); int(maxItems) != 16 {
 				t.Fatalf("expected paths maxItems=16, got %v", pathsProp["maxItems"])
 			}
+			itemsProp, ok := pathsProp["items"].(map[string]any)
+			if !ok {
+				t.Fatal("get_file_context schema missing paths.items")
+			}
+			oneOf, ok := itemsProp["oneOf"].([]any)
+			if !ok || len(oneOf) != 2 {
+				t.Fatalf("expected paths.items.oneOf with 2 variants, got %+v", itemsProp["oneOf"])
+			}
+			sawString, sawObject := false, false
+			for _, rawOpt := range oneOf {
+				opt, _ := rawOpt.(map[string]any)
+				switch opt["type"] {
+				case "string":
+					sawString = true
+				case "object":
+					sawObject = true
+				}
+			}
+			if !sawString || !sawObject {
+				t.Fatalf("expected paths.items.oneOf to include string and object, got %+v", oneOf)
+			}
 		}
 	}
 	if !foundReg || !foundCtx {
@@ -904,6 +925,36 @@ func TestMCPBatchGetFileContextSchemasValidationAndOverlay(t *testing.T) {
 			name:    "empty_item_path_with_index",
 			args:    map[string]any{"paths": []map[string]any{{"path": "alpha.go"}, {"path": "   "}}},
 			wantSub: "paths[1].path",
+		},
+		{
+			name:    "empty_string_item_with_index",
+			args:    map[string]any{"paths": []string{"alpha.go", ""}},
+			wantSub: "paths[1].path is required",
+		},
+		{
+			name:    "whitespace_string_item",
+			args:    map[string]any{"paths": []string{"   "}},
+			wantSub: "paths[0].path is required",
+		},
+		{
+			name:    "null_item",
+			args:    map[string]any{"paths": []any{"alpha.go", nil}},
+			wantSub: "null",
+		},
+		{
+			name:    "invalid_type_number",
+			args:    map[string]any{"paths": []any{123}},
+			wantSub: "string or object",
+		},
+		{
+			name:    "invalid_type_bool",
+			args:    map[string]any{"paths": []any{true}},
+			wantSub: "string or object",
+		},
+		{
+			name:    "invalid_type_array",
+			args:    map[string]any{"paths": []any{[]string{"alpha.go"}}},
+			wantSub: "string or object",
 		},
 		{
 			name: "exceeds_16",
@@ -995,6 +1046,59 @@ func TestMCPBatchGetFileContextSchemasValidationAndOverlay(t *testing.T) {
 	}
 	if refBatch.Files[2].Error == "" {
 		t.Fatalf("expected per-item error for deleted remove_me.go at featSHA, got %+v", refBatch.Files[2])
+	}
+
+	// 6. Bare string array shorthand in batch get_file_context.
+	txt, isErr = callMCPToolRaw(t, srv, "get_file_context", map[string]any{
+		"paths": []string{"alpha.go", "multi.md", "does_not_exist.go"},
+	})
+	if isErr {
+		t.Fatalf("string-array batch get_file_context failed: %s", txt)
+	}
+	var strBatch search.BatchFileContextResponse
+	if err := json.Unmarshal([]byte(txt), &strBatch); err != nil {
+		t.Fatal(err)
+	}
+	if len(strBatch.Files) != 3 {
+		t.Fatalf("expected 3 files from string array, got %d", len(strBatch.Files))
+	}
+	if strBatch.Files[0].Error != "" || !strings.Contains(strBatch.Files[0].Content, "func Alpha") {
+		t.Fatalf("unexpected string-array files[0]: %+v", strBatch.Files[0])
+	}
+	if strBatch.Files[1].Error != "" || strBatch.Files[1].StartLine != 1 || strBatch.Files[1].TotalLines != 140 {
+		t.Fatalf("unexpected string-array files[1]: %+v", strBatch.Files[1])
+	}
+	if strBatch.Files[2].Error == "" || strBatch.Files[2].Content != "" {
+		t.Fatalf("expected per-item error for missing sibling in string array, got %+v", strBatch.Files[2])
+	}
+
+	// 7. Mixed string + object array in batch get_file_context.
+	txt, isErr = callMCPToolRaw(t, srv, "get_file_context", map[string]any{
+		"ref": featSHA,
+		"paths": []any{
+			"alpha.go",
+			map[string]any{"path": "multi.md", "start_line": 1, "end_line": 3},
+			"branch_only.go",
+		},
+	})
+	if isErr {
+		t.Fatalf("mixed string+object batch get_file_context failed: %s", txt)
+	}
+	var mixedBatch search.BatchFileContextResponse
+	if err := json.Unmarshal([]byte(txt), &mixedBatch); err != nil {
+		t.Fatal(err)
+	}
+	if len(mixedBatch.Files) != 3 {
+		t.Fatalf("expected 3 files from mixed array, got %d", len(mixedBatch.Files))
+	}
+	if mixedBatch.Files[0].Error != "" || !strings.Contains(mixedBatch.Files[0].Content, "func Alpha") {
+		t.Fatalf("unexpected mixed files[0]: %+v", mixedBatch.Files[0])
+	}
+	if mixedBatch.Files[1].Error != "" || !strings.Contains(mixedBatch.Files[1].Content, "line_001:") || mixedBatch.Files[1].StartLine != 1 {
+		t.Fatalf("unexpected mixed files[1]: %+v", mixedBatch.Files[1])
+	}
+	if mixedBatch.Files[2].Error != "" || !strings.Contains(mixedBatch.Files[2].Content, "feat_batch_marker") {
+		t.Fatalf("unexpected mixed files[2]: %+v", mixedBatch.Files[2])
 	}
 }
 

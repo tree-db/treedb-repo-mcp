@@ -1,11 +1,18 @@
 package search
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
 func TestFilterSingleDigitTokens(t *testing.T) {
@@ -98,4 +105,304 @@ func TestDefaultTextCandidateBudgetsPreserveWANDAndPostingsHeadroom(t *testing.T
 	if filteredPostings < 1<<20 {
 		t.Fatalf("filtered hybrid maxPostings = %d, want >= %d", filteredPostings, 1<<20)
 	}
+}
+
+func TestDefaultVectorCandidateBudget(t *testing.T) {
+	cases := []struct {
+		reqTopK   int
+		hasFilter bool
+		wantCand  int
+		wantEf    int
+		wantRer   int
+	}{
+		{reqTopK: 0, hasFilter: false, wantCand: 64, wantEf: 128, wantRer: 64},
+		{reqTopK: 1, hasFilter: false, wantCand: 64, wantEf: 128, wantRer: 64},
+		{reqTopK: 10, hasFilter: false, wantCand: 64, wantEf: 128, wantRer: 64},
+		{reqTopK: 19, hasFilter: false, wantCand: 76, wantEf: 152, wantRer: 76},
+		{reqTopK: 30, hasFilter: false, wantCand: 120, wantEf: 240, wantRer: 120},
+		{reqTopK: 64, hasFilter: false, wantCand: 256, wantEf: 384, wantRer: 256},
+		{reqTopK: 100, hasFilter: false, wantCand: 256, wantEf: 384, wantRer: 256},
+		{reqTopK: 256, hasFilter: false, wantCand: 256, wantEf: 384, wantRer: 256},
+		{reqTopK: 600, hasFilter: false, wantCand: 600, wantEf: 600, wantRer: 600},
+		{reqTopK: 0, hasFilter: true, wantCand: 512, wantEf: 512, wantRer: 512},
+		{reqTopK: 10, hasFilter: true, wantCand: 512, wantEf: 512, wantRer: 512},
+		{reqTopK: 30, hasFilter: true, wantCand: 512, wantEf: 512, wantRer: 512},
+		{reqTopK: 50, hasFilter: true, wantCand: 800, wantEf: 800, wantRer: 800},
+		{reqTopK: 100, hasFilter: true, wantCand: 1600, wantEf: 1600, wantRer: 1600},
+		{reqTopK: 200, hasFilter: true, wantCand: 2048, wantEf: 2048, wantRer: 2048},
+		{reqTopK: 2048, hasFilter: true, wantCand: 2048, wantEf: 2048, wantRer: 2048},
+		{reqTopK: 2500, hasFilter: true, wantCand: 2500, wantEf: 2500, wantRer: 2500},
+	}
+	for _, tc := range cases {
+		cand, ef, rer := defaultVectorCandidateBudget(tc.reqTopK, tc.hasFilter)
+		if cand != tc.wantCand || ef != tc.wantEf || rer != tc.wantRer {
+			t.Fatalf("defaultVectorCandidateBudget(%d, %v) = (%d, %d, %d), want (%d, %d, %d)",
+				tc.reqTopK, tc.hasFilter, cand, ef, rer, tc.wantCand, tc.wantEf, tc.wantRer)
+		}
+		if cand < tc.reqTopK || ef < cand || rer != cand {
+			t.Fatalf("defaultVectorCandidateBudget(%d, %v) violated budget invariants: cand=%d ef=%d rer=%d", tc.reqTopK, tc.hasFilter, cand, ef, rer)
+		}
+	}
+	for _, hasFilter := range []bool{false, true} {
+		for k := 0; k <= 3000; k++ {
+			cand, ef, rer := defaultVectorCandidateBudget(k, hasFilter)
+			if cand < k || rer != cand || ef < cand || cand <= 0 {
+				t.Fatalf("invariant broken at k=%d hasFilter=%v: cand=%d ef=%d rer=%d", k, hasFilter, cand, ef, rer)
+			}
+		}
+	}
+}
+
+func TestBuildVectorSearchOptionsWiringAndInvariants(t *testing.T) {
+	qVec := []float32{1, 0, 0, 0}
+
+	cand, ef, rer := defaultVectorCandidateBudget(19, false)
+	qOpts := buildVectorSearchOptions(qVec, cand, ef, rer, config.VectorModeQuantizedRerank)
+	if qOpts.TopK != 76 || qOpts.EfSearch != 152 || qOpts.QuantizedRerankCandidates != 76 ||
+		qOpts.QueryMode != collections.VectorIndexQueryModeQuantizedRerank ||
+		qOpts.QuantizedIndexName != store.VectorQuantizedIndexName ||
+		qOpts.StatsMode != collections.VectorIndexSearchStatsModeProduction {
+		t.Fatalf("unexpected unfiltered quantized_rerank options: %+v", qOpts)
+	}
+
+	fCand, fEf, fRer := defaultVectorCandidateBudget(100, true)
+	fOpts := buildVectorSearchOptions(qVec, fCand, fEf, fRer, config.VectorModeQuantizedRerank)
+	if fOpts.TopK != 1600 || fOpts.EfSearch != 1600 || fOpts.QuantizedRerankCandidates != 1600 {
+		t.Fatalf("unexpected filtered quantized_rerank options: %+v", fOpts)
+	}
+
+	eOpts := buildVectorSearchOptions(qVec, cand, ef, rer, config.VectorModeExact)
+	if eOpts.TopK != 76 || eOpts.EfSearch != 152 || eOpts.QuantizedRerankCandidates != 0 || eOpts.QueryMode != "" {
+		t.Fatalf("unexpected exact mode options: %+v", eOpts)
+	}
+
+	// Fallback clamps efSearch <= 0 and rerankCands < candLimit.
+	clamped := buildVectorSearchOptions(qVec, 64, 0, 16, config.VectorModeQuantizedRerank)
+	if clamped.EfSearch != 128 || clamped.QuantizedRerankCandidates != 64 {
+		t.Fatalf("expected clamped EfSearch=128 and QuantizedRerankCandidates=64, got %+v", clamped)
+	}
+}
+
+func TestVectorCandidateBudgetWiringSearchCodeAndCollectionHybrid(t *testing.T) {
+	ctx := context.Background()
+	st := openBudgetTestStore(t, true)
+	insertUbiquitousChunks(t, st, 200, true)
+	if _, err := st.Maintain(ctx, true, false); err != nil {
+		t.Fatalf("Maintain: %v", err)
+	}
+	eng := NewEngine(st)
+
+	// Unfiltered SearchCode TopK=3 -> reqTopK = 19 -> candLimit = 76, rerank = 76.
+	res3, err := eng.SearchCode(ctx, CodeOptions{Query: "ubiquitousword", Mode: "hybrid", TopK: 3})
+	if err != nil {
+		t.Fatalf("SearchCode(TopK=3): %v", err)
+	}
+	if res3.HybridStats == nil || res3.HybridStats.VectorCandidatesRequested != 76 || res3.HybridStats.VectorQuantizedRerankCandidates != 76 {
+		t.Fatalf("SearchCode(TopK=3) expected vectorCand=76 rerank=76, got %+v", res3.HybridStats)
+	}
+
+	// Unfiltered SearchCode TopK=10 -> reqTopK = 30 -> candLimit = 120, rerank = 120.
+	res10, err := eng.SearchCode(ctx, CodeOptions{Query: "ubiquitousword", Mode: "hybrid", TopK: 10})
+	if err != nil {
+		t.Fatalf("SearchCode(TopK=10): %v", err)
+	}
+	if res10.HybridStats == nil || res10.HybridStats.VectorCandidatesRequested != 120 || res10.HybridStats.VectorQuantizedRerankCandidates != 120 {
+		t.Fatalf("SearchCode(TopK=10) expected vectorCand=120 rerank=120, got %+v", res10.HybridStats)
+	}
+
+	// Filtered SearchCode TopK=10 -> reqTopK = max(30, 100) = 100 -> candLimit = 1600, rerank = 1600
+	// (capped at 200 live docs by the quantized scorer).
+	resFilt10, err := eng.SearchCode(ctx, CodeOptions{Query: "ubiquitousword", Mode: "hybrid", TopDir: "pkg", TopK: 10})
+	if err != nil {
+		t.Fatalf("SearchCode(filtered TopK=10): %v", err)
+	}
+	if resFilt10.HybridStats == nil || resFilt10.HybridStats.VectorCandidatesRequested != 1600 || resFilt10.HybridStats.VectorQuantizedRerankCandidates != 200 {
+		t.Fatalf("SearchCode(filtered TopK=10) expected vectorCand=1600 rerank=200 (corpus=200), got %+v", resFilt10.HybridStats)
+	}
+	if !slices.Contains(resFilt10.Notes, "vector_hybrid_postfiltered_on_returned_candidates") {
+		t.Fatalf("expected postfilter note on filtered hybrid SearchCode, got %v", resFilt10.Notes)
+	}
+
+	// runCollectionHybrid unfiltered TopK=10 -> reqTopK = 10 -> candLimit = 64, rerank = 64.
+	qVec := []float32{1, 0, 0, 0, 0, 0, 0, 0}
+	colUnfilt, _, err := eng.runCollectionHybrid(ctx, st.RepoChunks, "ubiquitousword", qVec, "hybrid", config.VectorModeQuantizedRerank, "", "", collections.TextSearchFuzzyOff, nil, 10, 2)
+	if err != nil {
+		t.Fatalf("runCollectionHybrid(unfiltered): %v", err)
+	}
+	if colUnfilt.Stats.VectorCandidatesRequested != 64 || colUnfilt.Stats.VectorQuantizedRerankCandidates != 64 {
+		t.Fatalf("runCollectionHybrid(unfiltered TopK=10) expected vectorCand=64 rerank=64, got %+v", colUnfilt.Stats)
+	}
+
+	// runCollectionHybrid filtered TopK=10 -> reqTopK = 100 -> candLimit = 1600, rerank = 1600
+	// (capped at 200 live docs by the quantized scorer).
+	leaves := []collections.HybridScalarFilter{{IndexName: "top_dir", Value: "pkg"}}
+	colFilt, _, err := eng.runCollectionHybrid(ctx, st.RepoChunks, "ubiquitousword", qVec, "hybrid", config.VectorModeQuantizedRerank, "", "", collections.TextSearchFuzzyOff, leaves, 10, 2)
+	if err != nil {
+		t.Fatalf("runCollectionHybrid(filtered): %v", err)
+	}
+	if colFilt.Stats.VectorCandidatesRequested != 1600 || colFilt.Stats.VectorQuantizedRerankCandidates != 200 {
+		t.Fatalf("runCollectionHybrid(filtered TopK=10) expected vectorCand=1600 rerank=200 (corpus=200), got %+v", colFilt.Stats)
+	}
+}
+
+func TestExecuteVectorOrHybridSearch_ConcurrentEmbedOverlapAndErrorHandling(t *testing.T) {
+	t.Run("concurrent_overlap_rendezvous", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		st := openBudgetTestStore(t, true)
+		insertUbiquitousChunks(t, st, 24, true)
+		if _, err := st.Maintain(ctx, true, false); err != nil {
+			t.Fatalf("Maintain: %v", err)
+		}
+
+		embedStarted := make(chan struct{})
+		lexicalStarted := make(chan struct{})
+
+		hResp, _, err := executeVectorOrHybridSearch(ctx, vectorHybridRequest{
+			col:        st.RepoChunks,
+			mode:       "hybrid",
+			vectorMode: config.VectorModeQuantizedRerank,
+			query:      "ubiquitousword",
+			queryMode:  collections.TextSearchQueryModeLiteral,
+			operator:   collections.TextSearchOperatorOR,
+			fuzzy:      collections.TextSearchFuzzyOff,
+			embedFn: func(embedCtx context.Context) ([]float32, error) {
+				close(embedStarted)
+				select {
+				case <-lexicalStarted:
+				case <-embedCtx.Done():
+					return nil, embedCtx.Err()
+				}
+				return []float32{1, 0, 0, 0, 0, 0, 0, 0}, nil
+			},
+			lexicalSearchFn: func(col *collections.Collection, opts collections.HybridSearchOptions) (collections.HybridSearchResponse, []string, error) {
+				close(lexicalStarted)
+				select {
+				case <-embedStarted:
+				case <-opts.Context.Done():
+					return collections.HybridSearchResponse{}, nil, opts.Context.Err()
+				}
+				return searchHybridWithBudgetRetry(col, opts)
+			},
+			textCandLimit:      64,
+			textMaxPostings:    1 << 20,
+			vectorCandLimit:    64,
+			efSearch:           128,
+			rerankCands:        64,
+			topK:               5,
+			maxChunksPerParent: 2,
+		})
+		if err != nil {
+			t.Fatalf("executeVectorOrHybridSearch rendezvous failed: %v", err)
+		}
+		if len(hResp.Results) != 5 {
+			t.Fatalf("expected 5 fused results, got %d", len(hResp.Results))
+		}
+	})
+
+	t.Run("embed_error_fails_closed_no_lexical_fallback", func(t *testing.T) {
+		ctx := context.Background()
+		st := openBudgetTestStore(t, true)
+		insertUbiquitousChunks(t, st, 16, true)
+		if _, err := st.Maintain(ctx, true, false); err != nil {
+			t.Fatalf("Maintain: %v", err)
+		}
+
+		// Even if the embed error message mimics column_graph_rebuild_needed and
+		// lexical search succeeds, embed failures must fail closed without lexicalFallback.
+		injectedErr := fmt.Errorf("%w: column_graph_rebuild_needed (simulated embed outage)", collections.ErrVectorIndexSearchUnavailable)
+		_, _, err := executeVectorOrHybridSearch(ctx, vectorHybridRequest{
+			col:        st.RepoChunks,
+			mode:       "hybrid",
+			vectorMode: config.VectorModeQuantizedRerank,
+			query:      "ubiquitousword",
+			queryMode:  collections.TextSearchQueryModeLiteral,
+			operator:   collections.TextSearchOperatorOR,
+			fuzzy:      collections.TextSearchFuzzyOff,
+			embedFn: func(context.Context) ([]float32, error) {
+				return nil, injectedErr
+			},
+			textCandLimit:      64,
+			textMaxPostings:    1 << 20,
+			vectorCandLimit:    64,
+			efSearch:           128,
+			rerankCands:        64,
+			topK:               5,
+			maxChunksPerParent: 2,
+		})
+		if !errors.Is(err, injectedErr) {
+			t.Fatalf("expected injected embed error, got %v", err)
+		}
+	})
+
+	t.Run("empty_embed_vector_fails_closed", func(t *testing.T) {
+		ctx := context.Background()
+		st := openBudgetTestStore(t, true)
+		insertUbiquitousChunks(t, st, 16, true)
+		if _, err := st.Maintain(ctx, true, false); err != nil {
+			t.Fatalf("Maintain: %v", err)
+		}
+
+		_, _, err := executeVectorOrHybridSearch(ctx, vectorHybridRequest{
+			col:        st.RepoChunks,
+			mode:       "hybrid",
+			vectorMode: config.VectorModeQuantizedRerank,
+			query:      "ubiquitousword",
+			queryMode:  collections.TextSearchQueryModeLiteral,
+			operator:   collections.TextSearchOperatorOR,
+			fuzzy:      collections.TextSearchFuzzyOff,
+			embedFn: func(context.Context) ([]float32, error) {
+				return []float32{}, nil
+			},
+			textCandLimit:      64,
+			textMaxPostings:    1 << 20,
+			vectorCandLimit:    64,
+			efSearch:           128,
+			rerankCands:        64,
+			topK:               5,
+			maxChunksPerParent: 2,
+		})
+		if err == nil || !strings.Contains(err.Error(), "empty vector") {
+			t.Fatalf("expected empty vector error, got %v", err)
+		}
+	})
+
+	t.Run("empty_collection_live_documents_zero_short_circuit", func(t *testing.T) {
+		ctx := context.Background()
+		st := openBudgetTestStore(t, true)
+		embedCalled := false
+		lexicalCalled := false
+		resp, _, err := executeVectorOrHybridSearch(ctx, vectorHybridRequest{
+			col:        st.RepoChunks,
+			mode:       "hybrid",
+			vectorMode: config.VectorModeQuantizedRerank,
+			query:      "ubiquitousword",
+			queryMode:  collections.TextSearchQueryModeLiteral,
+			operator:   collections.TextSearchOperatorOR,
+			fuzzy:      collections.TextSearchFuzzyOff,
+			embedFn: func(context.Context) ([]float32, error) {
+				embedCalled = true
+				return []float32{1, 0, 0, 0, 0, 0, 0, 0}, nil
+			},
+			lexicalSearchFn: func(*collections.Collection, collections.HybridSearchOptions) (collections.HybridSearchResponse, []string, error) {
+				lexicalCalled = true
+				return collections.HybridSearchResponse{}, nil, nil
+			},
+			textCandLimit:      64,
+			textMaxPostings:    1 << 20,
+			vectorCandLimit:    64,
+			efSearch:           128,
+			rerankCands:        64,
+			topK:               5,
+			maxChunksPerParent: 2,
+		})
+		if err != nil {
+			t.Fatalf("expected nil error on empty collection, got %v", err)
+		}
+		if len(resp.Results) != 0 || embedCalled || lexicalCalled {
+			t.Fatalf("expected short-circuit on LiveDocuments==0 without calling embed/lexical, got results=%d embedCalled=%v lexicalCalled=%v",
+				len(resp.Results), embedCalled, lexicalCalled)
+		}
+	})
 }

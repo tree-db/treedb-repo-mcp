@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2625,6 +2626,7 @@ func TestSearchVectorModeQuantizedRerankAndExact(t *testing.T) {
 	verifyModes := func(label string, s *store.Store) {
 		t.Helper()
 		eng := search.NewEngine(s)
+		codeHitsByMode := make(map[string][]string)
 
 		for _, vMode := range []string{"", config.VectorModeQuantizedRerank, config.VectorModeExact} {
 			for _, mode := range []string{"vector", "hybrid"} {
@@ -2640,6 +2642,15 @@ func TestSearchVectorModeQuantizedRerankAndExact(t *testing.T) {
 				if len(codeRes.Hits) == 0 {
 					t.Fatalf("%s SearchCode(mode=%s vector_mode=%q) returned 0 hits", label, mode, vMode)
 				}
+				ids := make([]string, len(codeRes.Hits))
+				for i, h := range codeRes.Hits {
+					ids[i] = h.ID
+				}
+				effVMode := vMode
+				if effVMode == "" {
+					effVMode = config.VectorModeQuantizedRerank
+				}
+				codeHitsByMode[mode+":"+effVMode] = ids
 				if codeRes.HybridStats == nil {
 					t.Fatalf("%s SearchCode(mode=%s vector_mode=%q) missing HybridStats", label, mode, vMode)
 				}
@@ -2682,6 +2693,14 @@ func TestSearchVectorModeQuantizedRerankAndExact(t *testing.T) {
 				if len(uRes.Hits) == 0 {
 					t.Fatalf("%s SearchUnified(mode=%s vector_mode=%q) returned 0 hits", label, mode, vMode)
 				}
+			}
+		}
+
+		for _, mode := range []string{"vector", "hybrid"} {
+			qHits := codeHitsByMode[mode+":"+config.VectorModeQuantizedRerank]
+			eHits := codeHitsByMode[mode+":"+config.VectorModeExact]
+			if !slices.Equal(qHits, eHits) {
+				t.Fatalf("%s %s quantized_rerank recall parity mismatch: quantized=%v exact=%v", label, mode, qHits, eHits)
 			}
 		}
 

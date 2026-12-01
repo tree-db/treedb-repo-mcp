@@ -1384,6 +1384,7 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 			_, syncErr = mr.Daemon.TriggerSync(repoCtx, true, !cfg.DisableGitHub, false)
 			if syncErr == nil {
 				mr.EmbedStatus.SetState("ready", "")
+				mr.Daemon.startVectorWarmup(repoCtx)
 			}
 		} else if lexicalFirst && hasEmb {
 			mr.EmbedStatus.SetState("pending", "")
@@ -1393,6 +1394,7 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 			_, syncErr = mr.Daemon.TriggerSync(repoCtx, true, !cfg.DisableGitHub, false)
 			if syncErr == nil && hasEmb {
 				mr.EmbedStatus.SetState("ready", "")
+				mr.Daemon.startVectorWarmup(repoCtx)
 			}
 		}
 		lexicalDone <- syncErr

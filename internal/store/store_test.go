@@ -1963,3 +1963,93 @@ func TestIsReopenRequiredError(t *testing.T) {
 		t.Fatal("expected case-insensitive match for reopen required")
 	}
 }
+
+func TestStoreWarmupVectorIndex(t *testing.T) {
+	ctx := context.Background()
+
+	var nilStore *store.Store
+	if err := nilStore.WarmupVectorIndex(ctx); err != nil {
+		t.Fatalf("nil Store.WarmupVectorIndex: %v", err)
+	}
+
+	// Non-embedder store skips cleanly.
+	noEmbCfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	noEmbCfg.DataDir = filepath.Join(t.TempDir(), "no-emb")
+	noEmbCfg.DisableGitHub = true
+	noEmbSt, err := store.Open(noEmbCfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := noEmbSt.WarmupVectorIndex(ctx); err != nil {
+		_ = noEmbSt.Close()
+		t.Fatalf("non-embedder WarmupVectorIndex: %v", err)
+	}
+	_ = noEmbSt.Close()
+
+	for _, vMode := range []string{config.VectorModeQuantizedRerank, config.VectorModeExact} {
+		t.Run("vector_mode_"+vMode, func(t *testing.T) {
+			repoDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(repoDir, "doc.md"), []byte("# Warmup\n\nVector warmup probe document.\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.DefaultConfig(repoDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.DataDir = filepath.Join(t.TempDir(), "emb-"+vMode)
+			cfg.DisableGitHub = true
+			cfg.Embedding = config.EmbeddingConfig{
+				Provider:   "hashing",
+				Dimensions: 16,
+				VectorMode: vMode,
+			}
+			st, err := store.Open(cfg, false)
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			defer st.Close()
+
+			// 1. LiveDocuments == 0 must skip cleanly without error.
+			if err := st.WarmupVectorIndex(ctx); err != nil {
+				t.Fatalf("WarmupVectorIndex on empty store: %v", err)
+			}
+
+			// 2. Stage 1 lexical-first (EmbeddingPending("repo")) must skip cleanly.
+			if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+				t.Fatalf("Stage 1 SyncRepo: %v", err)
+			}
+			if !st.EmbeddingPending("repo") {
+				t.Fatal("expected EmbeddingPending(\"repo\") == true after Stage 1")
+			}
+			if err := st.WarmupVectorIndex(ctx); err != nil {
+				t.Fatalf("WarmupVectorIndex during EmbeddingPending: %v", err)
+			}
+
+			// 3. Stage 2 embeddings before Maintain (ErrVectorIndexSearchUnavailable) must tolerate error.
+			if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{SkipEmbeddings: false}); err != nil {
+				t.Fatalf("Stage 2 SyncRepo: %v", err)
+			}
+			if err := st.WarmupVectorIndex(ctx); err != nil {
+				t.Fatalf("WarmupVectorIndex before Maintain: %v", err)
+			}
+
+			// 4. After Maintain, WarmupVectorIndex succeeds cleanly via SearchVectorIndexWithBuffer.
+			if _, err := st.Maintain(ctx, true, false); err != nil {
+				t.Fatalf("Maintain: %v", err)
+			}
+			if err := st.WarmupVectorIndex(ctx); err != nil {
+				t.Fatalf("WarmupVectorIndex after Maintain: %v", err)
+			}
+
+			// 5. Canceled context fails closed immediately.
+			canceledCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			if err := st.WarmupVectorIndex(canceledCtx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			}
+		})
+	}
+}
