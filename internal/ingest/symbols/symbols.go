@@ -12,7 +12,7 @@ const SymbolsVersion = "v1"
 
 // EdgesVersion is stored on RepoFileMeta so incremental SyncRepo detects
 // outdated or missing AST call-graph extractions and backfills repo_edges cleanly.
-const EdgesVersion = "v1"
+const EdgesVersion = "v2"
 
 // MaxSourceBytes caps per-file AST parsing to avoid spending excessive CPU or
 // memory on giant generated/minified source blobs.

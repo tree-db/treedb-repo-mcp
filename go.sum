@@ -58,8 +58,8 @@ github.com/snissn/compress v1.18.2-snissn.0.0.20261027080633-b3eec0dfcc70 h1:n/q
 github.com/snissn/compress v1.18.2-snissn.0.0.20261027080633-b3eec0dfcc70/go.mod h1:p4xiZN07JMUF5xuybNGkG+pozT12MAblxCx36z+PIYM=
 github.com/snissn/go-crc32-asm v0.0.0-20261024205709-cf438531a0f2 h1:jIsbmddbkhwZ1X8RTKLzquYLrwZ7bWLJWzwv9nTl8kk=
 github.com/snissn/go-crc32-asm v0.0.0-20261024205709-cf438531a0f2/go.mod h1:PDwKLbWpRDAN2IPbK9PxIgSx0YdwQaSOLWObRawQJ58=
-github.com/snissn/gomap v0.6.2-0.20261130201052-3fd44fea190d h1:pyNTO0qb13RaIT1xWStAfhEZ8jpttdOlM1dOdgFmn7g=
-github.com/snissn/gomap v0.6.2-0.20261130201052-3fd44fea190d/go.mod h1:x73LQPYg3X5CO5IHAKbMzfDY9AsVPWZL9qnrw414Rlw=
+github.com/snissn/gomap v0.6.2-0.20261201010547-dd3485ecef8d h1:Rxxkp77DmEl6O2d27bUCfeXHTy/8TYCJ0p4FMNrzrhE=
+github.com/snissn/gomap v0.6.2-0.20261201010547-dd3485ecef8d/go.mod h1:x73LQPYg3X5CO5IHAKbMzfDY9AsVPWZL9qnrw414Rlw=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
 github.com/tidwall/btree v1.8.1 h1:27ehoXvm5AG/g+1VxLS1SD3vRhp/H7LuEfwNvddEdmA=

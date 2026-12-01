@@ -17,6 +17,7 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest/symbols"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -619,5 +620,196 @@ func TestSyncRepoSelfHealsOrphanedChunksAfterInterruptedBatch(t *testing.T) {
 	chunkDoc, err := st.RepoChunks.Get([]byte(encParent + "#0"))
 	if err != nil || !bytes.Contains(chunkDoc, []byte("token_self_healed")) {
 		t.Fatalf("expected updated chunk content after self-heal, err=%v doc=%s", err, string(chunkDoc))
+	}
+}
+
+func TestSyncRepoPackedEdgesCreateUpdateDeleteSelfHeal(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile("pkg/a.go", `package pkg
+
+import "fmt"
+
+func EntryA() {
+	HelperOne()
+	HelperTwo()
+	fmt.Println("hi")
+}
+
+func EntryA2() {
+	HelperTwo()
+}
+
+func HelperOne() {}
+func HelperTwo() {}
+`)
+	writeFile("pkg/b.go", `package pkg
+
+func EntryB() {
+	HelperOne()
+}
+`)
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-packed-edges")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	stats1, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	// pkg/a.go has 2 caller funcs with 4 "calls" edges (HelperOne, HelperTwo, Println, HelperTwo; import "fmt" omitted).
+	// pkg/b.go has 1 caller func with 1 "calls" edge (HelperOne). Total = 5 call edges across 3 caller docs.
+	if stats1.EdgesWritten != 5 {
+		t.Fatalf("expected EdgesWritten == 5 (true call edge count, not doc count 3), got %d", stats1.EdgesWritten)
+	}
+
+	// Verify per-(file, caller) packed doc IDs are parentID#0 and parentID#1, and imports are excluded.
+	rawA0, err := st.RepoEdges.Get([]byte(store.EncodeParentID("pkg/a.go") + "#0"))
+	if err != nil || len(rawA0) == 0 {
+		t.Fatalf("expected packed repo_edges doc pkg/a.go#0, err=%v len=%d", err, len(rawA0))
+	}
+	rawA1, err := st.RepoEdges.Get([]byte(store.EncodeParentID("pkg/a.go") + "#1"))
+	if err != nil || len(rawA1) == 0 {
+		t.Fatalf("expected packed repo_edges doc pkg/a.go#1, err=%v len=%d", err, len(rawA1))
+	}
+	var packedA0 struct {
+		CallerName  string   `json:"cn"`
+		CallerLower string   `json:"cl"`
+		Lang        string   `json:"lg"`
+		Path        string   `json:"p"`
+		TopDir      string   `json:"td"`
+		ChunkParent string   `json:"chunk_parent"`
+		Callees     []string `json:"callees"`
+		Calls       map[string][]struct {
+			CalleeName string `json:"n"`
+		} `json:"m"`
+	}
+	if err := json.Unmarshal(rawA0, &packedA0); err != nil {
+		t.Fatalf("unmarshal packed repo_edges doc: %v", err)
+	}
+	if packedA0.Path != "pkg/a.go" || packedA0.Lang != "go" || packedA0.TopDir != "pkg" || packedA0.ChunkParent != "pkg/a.go" {
+		t.Fatalf("unexpected packed doc header: %+v", packedA0)
+	}
+	totalA0Calls := 0
+	for _, list := range packedA0.Calls {
+		totalA0Calls += len(list)
+	}
+	if packedA0.CallerName != "EntryA" || packedA0.CallerLower != "entrya" || totalA0Calls != 3 {
+		t.Fatalf("unexpected EntryA packed doc: %+v (totalCalls=%d)", packedA0, totalA0Calls)
+	}
+	for _, c := range packedA0.Callees {
+		if c == "fmt" {
+			t.Fatalf("import edge 'fmt' must not be indexed in callees: %v", packedA0.Callees)
+		}
+	}
+
+	// Verify RepoFileMeta.EdgeCount records true call edge count (4) and EdgesVersion == v2.
+	rawMetaA, err := st.RepoFilesMeta.Get([]byte(store.EncodeParentID("pkg/a.go")))
+	if err != nil || len(rawMetaA) == 0 {
+		t.Fatalf("get repo_files_meta pkg/a.go: err=%v len=%d", err, len(rawMetaA))
+	}
+	var metaA ingest.RepoFileMeta
+	if err := json.Unmarshal(rawMetaA, &metaA); err != nil {
+		t.Fatalf("unmarshal metaA: %v", err)
+	}
+	if metaA.EdgesVersion != symbols.EdgesVersion || metaA.EdgeCount != 4 {
+		t.Fatalf("metaA mismatch: got version=%q edge_count=%d, want version=%q edge_count=4",
+			metaA.EdgesVersion, metaA.EdgeCount, symbols.EdgesVersion)
+	}
+
+	// Verify multi-key callees and scalar caller_lower index lookups.
+	ids, err := st.RepoEdges.FindByIndex("callees", "helperone")
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("FindByIndex(callees, helperone): got %d ids (%v) err=%v, want 2", len(ids), ids, err)
+	}
+	callerIDs, err := st.RepoEdges.FindByIndex("caller_lower", "entrya")
+	if err != nil || len(callerIDs) != 1 {
+		t.Fatalf("FindByIndex(caller_lower, entrya): got %d ids (%v) err=%v, want 1", len(callerIDs), callerIDs, err)
+	}
+
+	// Update pkg/a.go: shrink from 2 caller docs to 1 caller doc with 1 call (verifies DeleteChunkedDocuments removes #1).
+	writeFile("pkg/a.go", `package pkg
+
+func EntryA() {
+	HelperThree()
+}
+
+func HelperThree() {}
+`)
+	stats2, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("update SyncRepo: %v", err)
+	}
+	if stats2.EdgesWritten != 1 {
+		t.Fatalf("expected EdgesWritten == 1 after updating pkg/a.go, got %d", stats2.EdgesWritten)
+	}
+	if rawA1After, err := st.RepoEdges.Get([]byte(store.EncodeParentID("pkg/a.go") + "#1")); err != nil || len(rawA1After) != 0 {
+		t.Fatalf("expected stale pkg/a.go#1 removed on update, got len=%d err=%v", len(rawA1After), err)
+	}
+	if ids, err := st.RepoEdges.FindByIndex("callees", "helpertwo"); err != nil || len(ids) != 0 {
+		t.Fatalf("expected helpertwo removed from callees index, got %d ids err=%v", len(ids), err)
+	}
+	if ids, err := st.RepoEdges.FindByIndex("callees", "helperthree"); err != nil || len(ids) != 1 {
+		t.Fatalf("expected helperthree in callees index, got %d ids err=%v", len(ids), err)
+	}
+
+	// Orphan self-heal: remove pkg/a.go from repo_files_meta, repo_chunks, and repo_symbols,
+	// leaving an orphaned packed doc in repo_edges, then re-sync to trigger ErrDocumentExists + DeleteChunkedDocuments self-heal.
+	parentA := [][]byte{[]byte(store.EncodeParentID("pkg/a.go"))}
+	if _, err := st.RepoChunks.DeleteChunkedDocuments(parentA); err != nil {
+		t.Fatalf("delete repo_chunks for orphan self-heal: %v", err)
+	}
+	if _, err := st.RepoSymbols.DeleteChunkedDocuments(parentA); err != nil {
+		t.Fatalf("delete repo_symbols for orphan self-heal: %v", err)
+	}
+	if _, err := st.RepoFilesMeta.DeleteBatch(parentA); err != nil {
+		t.Fatalf("delete repo_files_meta for orphan self-heal: %v", err)
+	}
+	statsHeal, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("self-heal SyncRepo: %v", err)
+	}
+	if statsHeal.FilesIndexed != 1 || statsHeal.EdgesWritten != 1 {
+		t.Fatalf("expected self-heal FilesIndexed=1 EdgesWritten=1, got %+v", statsHeal)
+	}
+
+	// Delete pkg/b.go and verify its packed doc + index entries are removed.
+	if err := os.Remove(filepath.Join(repoDir, "pkg/b.go")); err != nil {
+		t.Fatal(err)
+	}
+	statsDel, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("delete SyncRepo: %v", err)
+	}
+	if statsDel.FilesDeleted != 1 {
+		t.Fatalf("expected FilesDeleted=1, got %+v", statsDel)
+	}
+	if rawB, err := st.RepoEdges.Get([]byte(store.EncodeParentID("pkg/b.go") + "#0")); err != nil || len(rawB) != 0 {
+		t.Fatalf("expected pkg/b.go#0 deleted from repo_edges, got len=%d err=%v", len(rawB), err)
+	}
+	if ids, err := st.RepoEdges.FindByIndex("callees", "helperone"); err != nil || len(ids) != 0 {
+		t.Fatalf("expected helperone index empty after deleting pkg/b.go, got %d ids err=%v", len(ids), err)
 	}
 }

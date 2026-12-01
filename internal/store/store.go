@@ -60,11 +60,11 @@ type Store struct {
 	cfg      config.Config
 	readOnly bool
 
-	backend       *backenddb.DB
-	closeDB       func() error
-	closeMu       sync.Mutex
-	closed        bool
-	manager       *collections.CollectionManager
+	backend        *backenddb.DB
+	closeDB        func() error
+	closeMu        sync.Mutex
+	closed         bool
+	manager        *collections.CollectionManager
 	embedder       embedding.Embedder
 	embMu          sync.Mutex
 	queryEmbedder  embedding.Embedder
@@ -109,6 +109,7 @@ type SyncStateRecord struct {
 	ChunksIndexed          int       `json:"chunks_indexed,omitempty"`
 	SymbolsIndexed         int       `json:"symbols_indexed,omitempty"`
 	EdgesIndexed           int       `json:"edges_indexed,omitempty"`
+	EdgesBackfillPending   bool      `json:"edges_backfill_pending,omitempty"`
 	FilesSkipped           int       `json:"files_skipped,omitempty"`
 	IssuesCount            int       `json:"issues_count,omitempty"`
 	PRsCount               int       `json:"prs_count,omitempty"`
@@ -629,6 +630,70 @@ func (s *Store) optionalColumnStore() *collections.ColumnStoreConfig {
 	}
 }
 
+func repoEdgesV2Indexes() []collections.IndexDefinition {
+	return []collections.IndexDefinition{
+		{Name: "callees", Field: "callees", ValueType: collections.IndexValueString, MultiKey: true},
+		{Name: "caller_lower", Field: "cl", ValueType: collections.IndexValueString},
+		{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
+	}
+}
+
+func needsRepoEdgesV2Upgrade(meta collections.CollectionMeta) bool {
+	hasCallees, hasCallerLower, hasChunkParent := false, false, false
+	for _, idx := range meta.Indexes {
+		switch idx.Name {
+		case "callees":
+			if idx.Field == "callees" && (idx.MultiKey || meta.Options.AllowArrayValuesInIndex) {
+				hasCallees = true
+			}
+		case "caller_lower":
+			if idx.Field == "cl" {
+				hasCallerLower = true
+			}
+		case "chunk_parent":
+			if idx.Field == "chunk_parent" {
+				hasChunkParent = true
+			}
+		default:
+			return true
+		}
+	}
+	return !(hasCallees && hasCallerLower && hasChunkParent)
+}
+
+func upgradeRepoEdgesToV2(col *collections.Collection) error {
+	if _, err := col.DropAllIndexes(); err != nil {
+		return fmt.Errorf("drop legacy repo_edges indexes: %w", err)
+	}
+	const batchSize = 4096
+	for {
+		ids := make([][]byte, 0, batchSize)
+		_, err := col.ScanDocumentIDsFunc(batchSize, func(id []byte) (bool, error) {
+			ids = append(ids, append([]byte(nil), id...))
+			return true, nil
+		})
+		if err != nil {
+			return fmt.Errorf("scan legacy repo_edges docs: %w", err)
+		}
+		if len(ids) == 0 {
+			break
+		}
+		deleted, err := col.DeleteBatch(ids)
+		if err != nil {
+			return fmt.Errorf("delete legacy repo_edges docs: %w", err)
+		}
+		if deleted == 0 {
+			break
+		}
+	}
+	for _, idx := range repoEdgesV2Indexes() {
+		if _, err := col.CreateIndex(idx); err != nil {
+			return fmt.Errorf("create repo_edges v2 index %q: %w", idx.Name, err)
+		}
+	}
+	return nil
+}
+
 func (s *Store) ensureCollections() error {
 	metas := []*collections.CollectionMeta{
 		{
@@ -692,17 +757,11 @@ func (s *Store) ensureCollections() error {
 			Name: ColRepoEdges,
 			Options: collections.CollectionOptions{
 				DocumentFormat:          collections.DocumentFormatJSON,
+				AllowArrayValuesInIndex: true,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
-			Indexes: []collections.IndexDefinition{
-				{Name: "callee_name", Field: "callee_name", ValueType: collections.IndexValueString},
-				{Name: "callee_lower", Field: "callee_lower", ValueType: collections.IndexValueString},
-				{Name: "caller_name", Field: "caller_name", ValueType: collections.IndexValueString},
-				{Name: "caller_lower", Field: "caller_lower", ValueType: collections.IndexValueString},
-				{Name: "kind", Field: "kind", ValueType: collections.IndexValueString},
-				{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
-			},
+			Indexes: repoEdgesV2Indexes(),
 		},
 		{
 			Name: ColRepoFilesMeta,
@@ -887,6 +946,9 @@ func (s *Store) ensureCollections() error {
 		s.colNames[s.RepoSymbols] = ColRepoSymbols
 		s.textAnalyzers[s.RepoSymbols] = snapshotCollectionTextAnalyzer(s.RepoSymbols)
 	}
+	if s.RepoEdges != nil {
+		s.colNames[s.RepoEdges] = ColRepoEdges
+	}
 	if s.AgentMemories != nil {
 		s.colNames[s.AgentMemories] = ColAgentMemories
 		s.textAnalyzers[s.AgentMemories] = snapshotCollectionTextAnalyzer(s.AgentMemories)
@@ -926,6 +988,18 @@ func (s *Store) ensureCollections() error {
 			if !hasQuantized {
 				return fmt.Errorf("store: collection %q vector index %q is missing required quantized index %q (%s v1); rebuild data dir to upgrade schema", col.Meta().Name, VectorIndexName, VectorQuantizedIndexName, collections.QuantizedVectorCodecScalarU8)
 			}
+		}
+	}
+
+	if !s.readOnly && s.RepoEdges != nil && needsRepoEdgesV2Upgrade(s.RepoEdges.Meta()) {
+		if rec, ok, err := s.GetSyncState("repo"); err == nil && ok && rec.FilesIndexed > 0 {
+			rec.EdgesBackfillPending = true
+			if err := s.PutSyncState("repo", rec); err != nil {
+				return fmt.Errorf("mark edges_backfill_pending before %q v2 upgrade: %w", ColRepoEdges, err)
+			}
+		}
+		if err := upgradeRepoEdgesToV2(s.RepoEdges); err != nil {
+			return fmt.Errorf("upgrade collection %q to v2: %w", ColRepoEdges, err)
 		}
 	}
 	return nil
