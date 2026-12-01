@@ -333,6 +333,7 @@ Commands:
   repo     Manage multi-repo registry: repo add <path>, repo remove <name>, repo list
   repos    Inspect multi-repo freshness/health status: repos status [--config ...] [--json]
   query    Run a quick CLI search against the indexed TreeDB store
+  graph    Traverse the AST call graph (summary, callers, callees, blast_radius, call_path)
   status   Print store and TreeDB text-v2 storage status as JSON (supports --config)
   version  Print server version
 `, mcpserver.ServerVersion)
@@ -363,6 +364,8 @@ func main() {
 		err = runReposCommand(args)
 	case "query":
 		err = runQuery(args)
+	case "graph":
+		err = runGraph(args)
 	case "status":
 		err = runStatus(args)
 	case "embed-presets":
@@ -701,6 +704,62 @@ func runQuery(args []string) error {
 	default:
 		return fmt.Errorf("unsupported --target %q (want all, code, github, phrase, symbol)", *target)
 	}
+	if err != nil {
+		return err
+	}
+	b, _ := json.MarshalIndent(res, "", "  ")
+	fmt.Println(string(b))
+	return nil
+}
+
+func runGraph(args []string) error {
+	fs := flag.NewFlagSet("graph", flag.ExitOnError)
+	var cf commonFlags
+	bindCommonFlags(fs, &cf)
+	symbol := fs.String("symbol", "", "Target symbol name or qualified name (or pass as first positional arg)")
+	target := fs.String("target", "", "Destination symbol for --mode call_path")
+	pathFilter := fs.String("path", "", "Optional relative file path filter")
+	ref := fs.String("ref", "", "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed traversal")
+	mode := fs.String("mode", "summary", "Traversal mode: summary, callers, callees, blast_radius, impact, or call_path")
+	depth := fs.Int("depth", 0, "Max hop depth (blast_radius: 1..3; call_path: 1..6)")
+	includeBody := fs.Bool("include-body", false, "Attach target symbol source body")
+	noTests := fs.Bool("no-tests", false, "Exclude test-file callers")
+	topK := fs.Int("top-k", 25, "Maximum callers/callees/impact nodes")
+	_ = fs.Parse(args)
+
+	sym := strings.TrimSpace(*symbol)
+	if sym == "" && fs.NArg() > 0 {
+		sym = strings.TrimSpace(fs.Arg(0))
+	}
+	if sym == "" {
+		return errors.New("symbol is required (pass --symbol <name> or positional arg)")
+	}
+	if strings.TrimSpace(cf.configPath) != "" {
+		return errors.New("graph does not accept --config; pass --repo <path>")
+	}
+	cfg, err := cf.toConfig()
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(cfg, true)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	eng := search.NewEngine(st)
+	incTests := !*noTests
+	res, err := eng.CodeGraph(context.Background(), search.CodeGraphOptions{
+		Symbol:       sym,
+		Target:       *target,
+		Path:         *pathFilter,
+		Ref:          *ref,
+		Mode:         *mode,
+		Depth:        *depth,
+		IncludeBody:  *includeBody,
+		IncludeTests: &incTests,
+		TopK:         *topK,
+	})
 	if err != nil {
 		return err
 	}

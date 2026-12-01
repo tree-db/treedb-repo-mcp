@@ -134,12 +134,16 @@ func TestDaemonRealtimeWatchAndMCPTransports(t *testing.T) {
 		"method":  "tools/list",
 	})
 	tools := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 21 {
-		t.Fatalf("expected 21 MCP tools, got %d", len(tools))
+	if len(tools) != 22 {
+		t.Fatalf("expected 22 MCP tools, got %d", len(tools))
 	}
+	foundCodeGraph := false
 	for _, rawTool := range tools {
 		tool := rawTool.(map[string]any)
 		name := tool["name"].(string)
+		if name == "code_graph" {
+			foundCodeGraph = true
+		}
 		if name == "search" || name == "search_code" || name == "search_github" {
 			props := tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
 			vm, ok := props["vector_mode"].(map[string]any)
@@ -159,6 +163,9 @@ func TestDaemonRealtimeWatchAndMCPTransports(t *testing.T) {
 				t.Fatalf("tool %q unexpected fuzzy enum: %s", name, string(rawFzEnum))
 			}
 		}
+	}
+	if !foundCodeGraph {
+		t.Fatalf("expected code_graph tool in tools/list")
 	}
 
 	// 2. Test Stdio proxy over Unix socket (initialize + notification + search_code)

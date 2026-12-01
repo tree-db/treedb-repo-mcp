@@ -70,6 +70,7 @@ type overlayFile struct {
 	SubDir     string
 	Chunks     []overlayChunk
 	Symbols    []storedSymbolDoc
+	Edges      []storedEdgeDoc
 }
 
 type commitOverlay struct {
@@ -842,7 +843,7 @@ func buildOverlayFile(cfg config.Config, spec store.TextAnalyzerSpec, normPath s
 		})
 	}
 
-	extracted, _ := symbols.Extract(lang, normPath, raw)
+	extracted, extractedEdges, _ := symbols.ExtractWithEdges(lang, normPath, raw)
 	if len(extracted) > 0 {
 		f.Symbols = make([]storedSymbolDoc, 0, len(extracted))
 		for i, sym := range extracted {
@@ -860,6 +861,31 @@ func buildOverlayFile(cfg config.Config, spec store.TextAnalyzerSpec, normPath s
 				Sig:           sanitizeOverlayUTF8(sym.Sig),
 				IsDef:         sym.IsDef,
 				IsExported:    sym.IsExported,
+			})
+		}
+	}
+	if len(extractedEdges) > 0 {
+		f.Edges = make([]storedEdgeDoc, 0, len(extractedEdges))
+		for i, edge := range extractedEdges {
+			cName := sanitizeOverlayUTF8(edge.CallerName)
+			tName := sanitizeOverlayUTF8(edge.CalleeName)
+			f.Edges = append(f.Edges, storedEdgeDoc{
+				ID:                  chunking.ChildDocumentID(parentID, i),
+				CallerName:          cName,
+				CallerLower:         strings.ToLower(cName),
+				CallerQualifiedName: sanitizeOverlayUTF8(edge.CallerQualifiedName),
+				CallerKind:          edge.CallerKind,
+				CallerStartLine:     edge.CallerStartLine,
+				CallerEndLine:       edge.CallerEndLine,
+				CalleeName:          tName,
+				CalleeLower:         strings.ToLower(tName),
+				CalleeQualifiedName: sanitizeOverlayUTF8(edge.CalleeQualifiedName),
+				Kind:                edge.Kind,
+				Lang:                edge.Lang,
+				Path:                normPath,
+				TopDir:              topDir,
+				Line:                edge.Line,
+				Snippet:             sanitizeOverlayUTF8(edge.Snippet),
 			})
 		}
 	}

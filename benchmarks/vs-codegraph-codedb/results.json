@@ -1,0 +1,388 @@
+{
+  "host": {
+    "hostname": "mikers-B560-DS3H-AC-Y1",
+    "platform": "Linux-6.8.0-138-generic-x86_64-with-glibc2.35",
+    "cpu_count": 12,
+    "timestamp_utc": "2026-12-01T02:56:27Z"
+  },
+  "versions": {
+    "treedb": "treedb-repo-mcp 0.9.0",
+    "codegraph": "1.6.7",
+    "codedb": "codedb 0.2.5864"
+  },
+  "iters": 10,
+  "corpora": [
+    {
+      "corpus": {
+        "name": "treedb-repo-mcp",
+        "tracked_files": 171,
+        "head_sha": "16ae629",
+        "symbol": "SearchSymbols",
+        "callpath": "SearchUnified -> SearchCode",
+        "phrase": "commit-pinned ref failed closed"
+      },
+      "tools": {
+        "treedb": {
+          "index_ok": true,
+          "cold_index_s": 1.785,
+          "index_peak_rss_mib": 362.62,
+          "disk_mib": 7.84,
+          "queries": {
+            "symbol": {
+              "ok": true,
+              "p50_ms": 14.41,
+              "p95_ms": 14.95,
+              "min_ms": 14.26,
+              "peak_rss_mib": 39.75,
+              "stdout_bytes": 716,
+              "non_empty": true
+            },
+            "callers": {
+              "ok": true,
+              "p50_ms": 17.52,
+              "p95_ms": 18.17,
+              "min_ms": 16.9,
+              "peak_rss_mib": 42.5,
+              "stdout_bytes": 15065,
+              "non_empty": true
+            },
+            "impact_or_explain": {
+              "ok": true,
+              "p50_ms": 18.15,
+              "p95_ms": 18.64,
+              "min_ms": 17.81,
+              "peak_rss_mib": 43.0,
+              "stdout_bytes": 16144,
+              "non_empty": true
+            },
+            "callpath": {
+              "ok": true,
+              "p50_ms": 45.03,
+              "p95_ms": 45.73,
+              "min_ms": 44.41,
+              "peak_rss_mib": 53.38,
+              "stdout_bytes": 289,
+              "non_empty": true
+            },
+            "search": {
+              "ok": true,
+              "p50_ms": 22.32,
+              "p95_ms": 23.05,
+              "min_ms": 22.03,
+              "peak_rss_mib": 46.62,
+              "stdout_bytes": 7786,
+              "non_empty": true
+            }
+          },
+          "branch_freshness_without_reindex": {
+            "found_new_caller": true,
+            "elapsed_ms": 25.43,
+            "drift_false_proven": true
+          }
+        },
+        "codegraph": {
+          "index_ok": true,
+          "cold_index_s": 2.732,
+          "index_peak_rss_mib": 408.09,
+          "disk_mib": 15.25,
+          "queries": {
+            "symbol": {
+              "ok": true,
+              "p50_ms": 101.83,
+              "p95_ms": 107.06,
+              "min_ms": 99.79,
+              "peak_rss_mib": 79.27,
+              "stdout_bytes": 1457,
+              "non_empty": true
+            },
+            "callers": {
+              "ok": true,
+              "p50_ms": 87.19,
+              "p95_ms": 90.12,
+              "min_ms": 86.26,
+              "peak_rss_mib": 73.73,
+              "stdout_bytes": 1139,
+              "non_empty": true
+            },
+            "impact_or_explain": {
+              "ok": true,
+              "p50_ms": 85.93,
+              "p95_ms": 93.77,
+              "min_ms": 85.21,
+              "peak_rss_mib": 74.55,
+              "stdout_bytes": 12775,
+              "non_empty": true
+            },
+            "callpath": {
+              "ok": true,
+              "p50_ms": 219.96,
+              "p95_ms": 252.73,
+              "min_ms": 216.1,
+              "peak_rss_mib": 185.8,
+              "stdout_bytes": 12831,
+              "non_empty": true
+            },
+            "search": {
+              "ok": true,
+              "p50_ms": 81.96,
+              "p95_ms": 85.25,
+              "min_ms": 80.09,
+              "peak_rss_mib": 72.14,
+              "stdout_bytes": 1339,
+              "non_empty": true
+            }
+          },
+          "branch_freshness_without_reindex": {
+            "found_new_caller": false,
+            "elapsed_ms": 87.2,
+            "drift_false_proven": false
+          }
+        },
+        "codedb": {
+          "index_ok": true,
+          "cold_index_s": 0.132,
+          "index_peak_rss_mib": 77.8,
+          "disk_mib": 10.4,
+          "queries": {
+            "symbol": {
+              "ok": true,
+              "p50_ms": 0.91,
+              "p95_ms": 1.72,
+              "min_ms": 0.86,
+              "peak_rss_mib": 1.0,
+              "stdout_bytes": 282,
+              "non_empty": true
+            },
+            "callers": {
+              "ok": true,
+              "p50_ms": 0.94,
+              "p95_ms": 0.98,
+              "min_ms": 0.9,
+              "peak_rss_mib": 1.0,
+              "stdout_bytes": 5110,
+              "non_empty": true
+            },
+            "impact_or_explain": {
+              "ok": true,
+              "p50_ms": 0.96,
+              "p95_ms": 0.98,
+              "min_ms": 0.92,
+              "peak_rss_mib": 1.0,
+              "stdout_bytes": 5591,
+              "non_empty": true
+            },
+            "callpath": {
+              "ok": true,
+              "p50_ms": 0.93,
+              "p95_ms": 0.98,
+              "min_ms": 0.89,
+              "peak_rss_mib": 1.0,
+              "stdout_bytes": 65,
+              "non_empty": true
+            },
+            "search": {
+              "ok": true,
+              "p50_ms": 0.9,
+              "p95_ms": 0.92,
+              "min_ms": 0.89,
+              "peak_rss_mib": 1.0,
+              "stdout_bytes": 6757,
+              "non_empty": true
+            }
+          },
+          "branch_freshness_without_reindex": {
+            "found_new_caller": false,
+            "elapsed_ms": 1.51,
+            "drift_false_proven": false
+          }
+        }
+      }
+    },
+    {
+      "corpus": {
+        "name": "gomap",
+        "tracked_files": 13319,
+        "head_sha": "dd3485ec",
+        "symbol": "InsertBatch",
+        "callpath": "Open -> Checkpoint",
+        "phrase": "IndexOuterLeavesInValueLog"
+      },
+      "tools": {
+        "treedb": {
+          "index_ok": true,
+          "cold_index_s": 54.328,
+          "index_peak_rss_mib": 3232.28,
+          "disk_mib": 250.51,
+          "queries": {
+            "symbol": {
+              "ok": true,
+              "p50_ms": 15.92,
+              "p95_ms": 17.26,
+              "min_ms": 15.03,
+              "peak_rss_mib": 40.75,
+              "stdout_bytes": 2201,
+              "non_empty": true
+            },
+            "callers": {
+              "ok": true,
+              "p50_ms": 75.24,
+              "p95_ms": 79.53,
+              "min_ms": 74.43,
+              "peak_rss_mib": 93.0,
+              "stdout_bytes": 12500,
+              "non_empty": true
+            },
+            "impact_or_explain": {
+              "ok": true,
+              "p50_ms": 160.88,
+              "p95_ms": 162.76,
+              "min_ms": 158.99,
+              "peak_rss_mib": 146.12,
+              "stdout_bytes": 65934,
+              "non_empty": true
+            },
+            "callpath": {
+              "ok": true,
+              "p50_ms": 575.66,
+              "p95_ms": 596.09,
+              "min_ms": 570.68,
+              "peak_rss_mib": 193.38,
+              "stdout_bytes": 826,
+              "non_empty": true
+            },
+            "search": {
+              "ok": true,
+              "p50_ms": 146.92,
+              "p95_ms": 155.34,
+              "min_ms": 145.58,
+              "peak_rss_mib": 115.5,
+              "stdout_bytes": 13509,
+              "non_empty": true
+            }
+          },
+          "branch_freshness_without_reindex": {
+            "found_new_caller": true,
+            "elapsed_ms": 86.35,
+            "drift_false_proven": true
+          }
+        },
+        "codegraph": {
+          "index_ok": true,
+          "cold_index_s": 53.657,
+          "index_peak_rss_mib": 4283.57,
+          "disk_mib": 732.47,
+          "queries": {
+            "symbol": {
+              "ok": true,
+              "p50_ms": 126.42,
+              "p95_ms": 135.89,
+              "min_ms": 121.82,
+              "peak_rss_mib": 129.84,
+              "stdout_bytes": 9288,
+              "non_empty": true
+            },
+            "callers": {
+              "ok": true,
+              "p50_ms": 110.06,
+              "p95_ms": 113.16,
+              "min_ms": 107.31,
+              "peak_rss_mib": 124.36,
+              "stdout_bytes": 8115,
+              "non_empty": true
+            },
+            "impact_or_explain": {
+              "ok": true,
+              "p50_ms": 139.73,
+              "p95_ms": 142.73,
+              "min_ms": 136.81,
+              "peak_rss_mib": 149.11,
+              "stdout_bytes": 1428151,
+              "non_empty": true
+            },
+            "callpath": {
+              "ok": true,
+              "p50_ms": 1282.52,
+              "p95_ms": 1316.36,
+              "min_ms": 1274.54,
+              "peak_rss_mib": 544.13,
+              "stdout_bytes": 25130,
+              "non_empty": true
+            },
+            "search": {
+              "ok": true,
+              "p50_ms": 81.08,
+              "p95_ms": 85.01,
+              "min_ms": 79.79,
+              "peak_rss_mib": 71.48,
+              "stdout_bytes": 883,
+              "non_empty": true
+            }
+          },
+          "branch_freshness_without_reindex": {
+            "found_new_caller": false,
+            "elapsed_ms": 108.16,
+            "drift_false_proven": false
+          }
+        },
+        "codedb": {
+          "index_ok": true,
+          "cold_index_s": 6.97,
+          "index_peak_rss_mib": 2265.26,
+          "disk_mib": 705.42,
+          "queries": {
+            "symbol": {
+              "ok": true,
+              "p50_ms": 0.99,
+              "p95_ms": 1.22,
+              "min_ms": 0.95,
+              "peak_rss_mib": 1.0,
+              "stdout_bytes": 695,
+              "non_empty": true
+            },
+            "callers": {
+              "ok": true,
+              "p50_ms": 1.01,
+              "p95_ms": 1.08,
+              "min_ms": 0.99,
+              "peak_rss_mib": 1.0,
+              "stdout_bytes": 6339,
+              "non_empty": true
+            },
+            "impact_or_explain": {
+              "ok": true,
+              "p50_ms": 1.24,
+              "p95_ms": 1.31,
+              "min_ms": 1.2,
+              "peak_rss_mib": 1.0,
+              "stdout_bytes": 8812,
+              "non_empty": true
+            },
+            "callpath": {
+              "ok": true,
+              "p50_ms": 1.15,
+              "p95_ms": 1.23,
+              "min_ms": 1.11,
+              "peak_rss_mib": 1.0,
+              "stdout_bytes": 2319,
+              "non_empty": true
+            },
+            "search": {
+              "ok": true,
+              "p50_ms": 0.91,
+              "p95_ms": 0.93,
+              "min_ms": 0.86,
+              "peak_rss_mib": 1.0,
+              "stdout_bytes": 5112,
+              "non_empty": true
+            }
+          },
+          "branch_freshness_without_reindex": {
+            "found_new_caller": false,
+            "elapsed_ms": 2.6,
+            "drift_false_proven": false
+          }
+        }
+      }
+    }
+  ]
+}

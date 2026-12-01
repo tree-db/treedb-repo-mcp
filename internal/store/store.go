@@ -27,6 +27,7 @@ const (
 
 	ColRepoChunks    = "repo_chunks"
 	ColRepoSymbols   = "repo_symbols"
+	ColRepoEdges     = "repo_edges"
 	ColRepoFilesMeta = "repo_files_meta"
 	ColGHItems       = "gh_items"
 	ColGHComments    = "gh_comments"
@@ -77,6 +78,7 @@ type Store struct {
 
 	RepoChunks    *collections.Collection
 	RepoSymbols   *collections.Collection
+	RepoEdges     *collections.Collection
 	RepoFilesMeta *collections.Collection
 	GHItems       *collections.Collection
 	GHComments    *collections.Collection
@@ -106,6 +108,7 @@ type SyncStateRecord struct {
 	FilesIndexed           int       `json:"files_indexed,omitempty"`
 	ChunksIndexed          int       `json:"chunks_indexed,omitempty"`
 	SymbolsIndexed         int       `json:"symbols_indexed,omitempty"`
+	EdgesIndexed           int       `json:"edges_indexed,omitempty"`
 	FilesSkipped           int       `json:"files_skipped,omitempty"`
 	IssuesCount            int       `json:"issues_count,omitempty"`
 	PRsCount               int       `json:"prs_count,omitempty"`
@@ -686,6 +689,22 @@ func (s *Store) ensureCollections() error {
 			}},
 		},
 		{
+			Name: ColRepoEdges,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatJSON,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "callee_name", Field: "callee_name", ValueType: collections.IndexValueString},
+				{Name: "callee_lower", Field: "callee_lower", ValueType: collections.IndexValueString},
+				{Name: "caller_name", Field: "caller_name", ValueType: collections.IndexValueString},
+				{Name: "caller_lower", Field: "caller_lower", ValueType: collections.IndexValueString},
+				{Name: "kind", Field: "kind", ValueType: collections.IndexValueString},
+				{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
+			},
+		},
+		{
 			Name: ColRepoFilesMeta,
 			Options: collections.CollectionOptions{
 				DocumentFormat:          collections.DocumentFormatJSON,
@@ -827,7 +846,7 @@ func (s *Store) ensureCollections() error {
 		col, err := s.manager.OpenCollection(meta.Name)
 		if errors.Is(err, collections.ErrCollectionNotFound) {
 			if s.readOnly {
-				if meta.Name == ColRepoSymbols || meta.Name == ColAgentMemories || meta.Name == ColMemoryEdges {
+				if meta.Name == ColRepoSymbols || meta.Name == ColRepoEdges || meta.Name == ColAgentMemories || meta.Name == ColMemoryEdges {
 					continue
 				}
 				return fmt.Errorf("collection %q not found in read-only db %q", meta.Name, s.cfg.DBDir())
@@ -845,6 +864,7 @@ func (s *Store) ensureCollections() error {
 
 	s.RepoChunks = opened[ColRepoChunks]
 	s.RepoSymbols = opened[ColRepoSymbols]
+	s.RepoEdges = opened[ColRepoEdges]
 	s.RepoFilesMeta = opened[ColRepoFilesMeta]
 	s.GHItems = opened[ColGHItems]
 	s.GHComments = opened[ColGHComments]

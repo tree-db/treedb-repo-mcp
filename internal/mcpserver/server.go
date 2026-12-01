@@ -221,7 +221,7 @@ func (s *Server) serverInstructions() string {
 	}
 	return "Use treedb-repo-mcp FIRST before local recursive grep/rg scans or GitHub API pagination whenever researching or navigating any registered or GitHub repository. " +
 		"Start by calling list_repos; if a needed repository is not mounted, call register_repo(github_repo=\"owner/repo\", pinned=false, wait_lexical_sec=15) so lexical and AST symbol search are ready in seconds. " +
-		"Prefer find_symbol(defs_only=true, include_body=true) for symbol definitions, search_code(response_mode=\"passage\") for token-efficient code/doc excerpts, phrase_search for exact strings/errors, and search_github(exclude_bots=true) + get_github_thread for issues and PRs. Pass ref=\"HEAD\" (or a commit SHA) for commit-exact verification. " +
+		"Prefer find_symbol(defs_only=true, include_body=true) for symbol definitions, code_graph(symbol=..., mode=\"summary\"|\"callers\"|\"callees\"|\"blast_radius\"|\"call_path\") for AST call-graph / impact / call-chain traversal, search_code(response_mode=\"passage\") for token-efficient code/doc excerpts, phrase_search for exact strings/errors, and search_github(exclude_bots=true) + get_github_thread for issues and PRs. Pass ref=\"HEAD\" (or a commit SHA) for commit-exact verification. " +
 		"When NOT to use a remote MCP server: for uncommitted local working-tree edits, untracked files, or exact lines of a single local file you already have open for editing, read the local file directly (remote mirrors only index pushed git commits; a local stdio daemon with fsnotify tracks live dirty-tree edits). " +
 		"For persistent cross-session memory, call memory_pack at task start, memory_retain (with linked_paths/linked_symbols) for durable decisions and gotchas, memory_handoff at session end, and register_turn at major milestones."
 }
@@ -532,6 +532,26 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err != nil {
 			return errToolResult(err.Error())
 		}
+		return jsonToolResult(res)
+
+	case "code_graph":
+		var sel repoSelector
+		if err := json.Unmarshal(args, &sel); err != nil {
+			return errToolResult("invalid arguments for code_graph: " + err.Error())
+		}
+		var opts search.CodeGraphOptions
+		if err := json.Unmarshal(args, &opts); err != nil {
+			return errToolResult("invalid arguments for code_graph: " + err.Error())
+		}
+		target, err := s.resolveOneTarget(sel.Repo)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		res, err := target.Engine.CodeGraph(ctx, opts)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		res.Repo = target.Name
 		return jsonToolResult(res)
 
 	case "get_file_context":
@@ -1284,6 +1304,26 @@ func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
 					"top_k":        map[string]any{"type": "integer", "description": "Maximum results (default: 10, max: 100)."},
 				},
 				"required": []string{"name"},
+			},
+		},
+		{
+			Name:        "code_graph",
+			Description: "Traverse the AST call graph for a symbol: callers (who calls X), callees (what X calls), multi-hop blast_radius/impact (what breaks & which tests to run if X changes), shortest call_path (A -> B), or one-shot summary (definition + callers + callees + 2-hop impact). Supports fail-closed commit-pinned ref overlays.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":          map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode."},
+					"ref":           map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed call-graph traversal."},
+					"symbol":        map[string]any{"type": "string", "description": "Target symbol name or qualified name (e.g. SearchSymbols, Store.Close)."},
+					"target":        map[string]any{"type": "string", "description": "Destination symbol name for mode=call_path (shortest call chain symbol -> target)."},
+					"path":          map[string]any{"type": "string", "description": "Optional relative file path filter to disambiguate duplicate symbol names."},
+					"mode":          map[string]any{"type": "string", "enum": []string{"summary", "callers", "callees", "blast_radius", "impact", "call_path"}, "description": "Traversal mode: summary (default one-shot), callers, callees, blast_radius/impact, or call_path."},
+					"depth":         map[string]any{"type": "integer", "description": "Max hop depth (blast_radius: 1..3 default 2; call_path: 1..6 default 5)."},
+					"include_body":  map[string]any{"type": "boolean", "description": "Attach target symbol source body (capped at 80 lines) for single-hop context."},
+					"include_tests": map[string]any{"type": "boolean", "description": "Include test-file callers (default: true; set false to focus on production call sites)."},
+					"top_k":         map[string]any{"type": "integer", "description": "Maximum callers/callees/impact nodes returned (default: 25, max: 100)."},
+				},
+				"required": []string{"symbol"},
 			},
 		},
 		{

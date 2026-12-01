@@ -10,11 +10,19 @@ import (
 // pre-#57 or outdated symbol extractions and backfills repo_symbols cleanly.
 const SymbolsVersion = "v1"
 
+// EdgesVersion is stored on RepoFileMeta so incremental SyncRepo detects
+// outdated or missing AST call-graph extractions and backfills repo_edges cleanly.
+const EdgesVersion = "v1"
+
 // MaxSourceBytes caps per-file AST parsing to avoid spending excessive CPU or
 // memory on giant generated/minified source blobs.
 const MaxSourceBytes = 1 << 20
 
-const maxSigRunes = 240
+const (
+	maxSigRunes     = 240
+	maxSnippetRunes = 160
+	maxEdgesPerFile = 2000
+)
 
 // Symbol represents a single AST-extracted declaration or definition in a source file.
 type Symbol struct {
@@ -29,6 +37,21 @@ type Symbol struct {
 	IsExported    bool   `json:"is_exported"`
 }
 
+// Edge represents a single AST-extracted call or import edge inside a source file.
+type Edge struct {
+	CallerName          string `json:"caller_name"`
+	CallerQualifiedName string `json:"caller_qualified_name"`
+	CallerKind          string `json:"caller_kind"` // func, method, file
+	CallerStartLine     int    `json:"caller_start_line"`
+	CallerEndLine       int    `json:"caller_end_line"`
+	CalleeName          string `json:"callee_name"`
+	CalleeQualifiedName string `json:"callee_qualified_name"`
+	Kind                string `json:"kind"` // "calls" or "imports"
+	Lang                string `json:"lang"`
+	Line                int    `json:"line"` // 1-based inclusive
+	Snippet             string `json:"snippet,omitempty"`
+}
+
 // SupportedLang reports whether lang (or the extension of path) has an AST
 // symbol extractor enabled.
 func SupportedLang(lang, path string) bool {
@@ -39,28 +62,36 @@ func SupportedLang(lang, path string) bool {
 // path's extension when lang is empty) and returns deterministically ordered,
 // deduplicated symbols. Unsupported, empty, or oversized inputs return (nil, nil).
 func Extract(lang, path string, src []byte) ([]Symbol, error) {
+	syms, _, err := ExtractWithEdges(lang, path, src)
+	return syms, err
+}
+
+// ExtractWithEdges parses src in a single AST pass and returns both
+// deterministically ordered symbols and call/import edges.
+func ExtractWithEdges(lang, path string, src []byte) ([]Symbol, []Edge, error) {
 	if len(src) == 0 || len(src) > MaxSourceBytes {
-		return nil, nil
+		return nil, nil, nil
 	}
 	norm := normalizeLang(lang, path)
 	if norm == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	var syms []Symbol
+	var edges []Edge
 	var err error
 	switch norm {
 	case "go":
-		syms, err = extractGo(path, src)
+		syms, edges, err = extractGoWithEdges(path, src)
 	case "c", "cpp", "rust", "python", "typescript", "javascript", "java":
-		syms, err = extractTreeSitter(norm, path, src)
+		syms, edges, err = extractTreeSitterWithEdges(norm, path, src)
 	default:
-		return nil, nil
+		return nil, nil, nil
 	}
-	if err != nil && len(syms) == 0 {
-		return nil, err
+	if err != nil && len(syms) == 0 && len(edges) == 0 {
+		return nil, nil, err
 	}
-	return finalizeSymbols(norm, syms), nil
+	return finalizeSymbols(norm, syms), finalizeEdges(norm, edges), nil
 }
 
 func normalizeLang(lang, path string) string {
@@ -179,6 +210,99 @@ func finalizeSymbols(lang string, syms []Symbol) []Symbol {
 			return out[i].Kind < out[j].Kind
 		}
 		return out[i].QualifiedName < out[j].QualifiedName
+	})
+	return out
+}
+
+func compactSnippet(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+		s = s[:nl]
+	}
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return ""
+	}
+	s = strings.Join(fields, " ")
+	runes := []rune(s)
+	if len(runes) > maxSnippetRunes {
+		return strings.TrimSpace(string(runes[:maxSnippetRunes]))
+	}
+	return s
+}
+
+func finalizeEdges(lang string, edges []Edge) []Edge {
+	if len(edges) == 0 {
+		return nil
+	}
+	type dedupKey struct {
+		callerQual string
+		calleeName string
+		calleeQual string
+		kind       string
+		line       int
+	}
+	seen := make(map[dedupKey]struct{}, len(edges))
+	out := make([]Edge, 0, min(len(edges), maxEdgesPerFile))
+	for _, e := range edges {
+		e.CallerName = strings.TrimSpace(e.CallerName)
+		e.CalleeName = strings.TrimSpace(e.CalleeName)
+		if e.CallerName == "" || e.CalleeName == "" || e.CalleeName == "_" {
+			continue
+		}
+		if e.CallerQualifiedName == "" {
+			e.CallerQualifiedName = e.CallerName
+		}
+		if e.CalleeQualifiedName == "" {
+			e.CalleeQualifiedName = e.CalleeName
+		}
+		if e.Kind == "" {
+			e.Kind = "calls"
+		}
+		e.Lang = lang
+		if e.Line < 1 {
+			e.Line = 1
+		}
+		if e.CallerStartLine < 1 {
+			e.CallerStartLine = e.Line
+		}
+		if e.CallerEndLine < e.CallerStartLine {
+			e.CallerEndLine = e.CallerStartLine
+		}
+		e.Snippet = compactSnippet(e.Snippet)
+		k := dedupKey{
+			callerQual: e.CallerQualifiedName,
+			calleeName: e.CalleeName,
+			calleeQual: e.CalleeQualifiedName,
+			kind:       e.Kind,
+			line:       e.Line,
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, e)
+		if len(out) >= maxEdgesPerFile {
+			break
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Line != out[j].Line {
+			return out[i].Line < out[j].Line
+		}
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		if out[i].CallerQualifiedName != out[j].CallerQualifiedName {
+			return out[i].CallerQualifiedName < out[j].CallerQualifiedName
+		}
+		if out[i].CalleeQualifiedName != out[j].CalleeQualifiedName {
+			return out[i].CalleeQualifiedName < out[j].CalleeQualifiedName
+		}
+		return out[i].CalleeName < out[j].CalleeName
 	})
 	return out
 }

@@ -135,7 +135,7 @@ treedb-repo-mcp memory-serve --data-dir ~/.local/share/treedb-memory --http 127.
 ## TreeDB MCP Search & Memory Directive
 - Prefer the `treedb` MCP tools FIRST before local recursive grep/rg or GitHub API pagination.
 - Call `list_repos` first (and `register_repo(github_repo="owner/repo", pinned=false, wait_lexical_sec=15)` if a needed repo is not mounted).
-- Prefer `find_symbol(defs_only=true, include_body=true)` for definitions, `search_code(response_mode="passage")` for code/docs, `phrase_search` for exact strings, and `search_github(exclude_bots=true)` + `get_github_thread` for issues/PRs. Pass `ref="HEAD"` for commit-exact verification.
+- Prefer `find_symbol(defs_only=true, include_body=true)` for definitions, `code_graph(symbol=..., mode="summary"|"callers"|"callees"|"blast_radius"|"call_path")` for AST call-graph / impact traversal, `search_code(response_mode="passage")` for code/docs, `phrase_search` for exact strings, and `search_github(exclude_bots=true)` + `get_github_thread` for issues/PRs. Pass `ref="HEAD"` for commit-exact verification.
 - **When NOT to use remote MCP:** Do not rely on a remote/shared MCP server for uncommitted local edits, untracked files, or unpushed commits (remote mirrors only index pushed commits) or for exact lines of a single local file you already have open for editing — read the local file directly (or run a local stdio daemon with `fsnotify`).
 - For cross-session memory, call `memory_pack` at task start, `memory_retain` (with `linked_paths`/`linked_symbols`) for durable decisions/gotchas, `memory_handoff` at session end, and `register_turn` at milestones.
 ```
@@ -157,7 +157,7 @@ Persistent, namespace-scoped memory stored in TreeDB with automatic git drift de
 - `memory_recall`: Search active memories via BM25F (`query`), `namespace`, `kind`, `tag`, `linked_path`, `include_inactive`, `include_expired`, and optional `ref` (defaults to `HEAD`, failing closed if invalid). Automatically checks git drift against `ref` and flags `stale_code_warning: true` with `changed_paths` when linked files changed since `linked_commit_sha`.
 - `memory_invalidate`: Soft-delete a memory with an optional `reason` and `superseded_by` ID.
 
-## MCP Tools (21 Total)
+## MCP Tools (22 Total)
 
 | Tool | Purpose | Key Arguments |
 | --- | --- | --- |
@@ -169,7 +169,8 @@ Persistent, namespace-scoped memory stored in TreeDB with automatic git drift de
 | `search_code` | Search chunked repository files with per-file collapse | `query`, `repo`/`repos`, `ref`, `top_dir`, `sub_dir`, `ext`, `lang`, `path`, `path_prefix`, `mode`, `response_mode`, `max_chunks_per_file`, `top_k` |
 | `search_github` | Search GitHub issues, PRs, reviews, and comments | `query`, `repo`/`repos`, `scope`, `state`, `author`, `exclude_bots`, `label`, `comment_kind`, `number_min`/`max`, `updated_after`/`before`, `top_k` |
 | `phrase_search` | Native Block-Max WAND exact phrase and proximity (`slop`) search | `phrase`, `repo`/`repos`, `ref`, `slop`, `collection`, `top_dir`, `ext`, `exclude_bots`, `state`, `top_k` |
-| `find_symbol` | Pure-Go AST symbol-definition lookup (`go/parser` + `gotreesitter`) | `name`, `repo`/`repos`, `ref`, `kind`, `lang`, `top_dir`, `defs_only`, `top_k` |
+| `find_symbol` | Pure-Go AST symbol-definition lookup (`go/parser` + `gotreesitter`) | `name`, `repo`/`repos`, `ref`, `kind`, `lang`, `top_dir`, `defs_only`, `include_body`, `top_k` |
+| `code_graph` | AST call-graph traversal: callers, callees, blast-radius/impact, call paths, one-shot summary | `symbol`, `target`, `repo`, `ref`, `path`, `mode`, `depth`, `include_body`, `include_tests`, `top_k` |
 | `get_file_context` | Fetch indexed chunks or exact `ref` lines for a file path | `path`, `repo`, `ref`, `chunk_ordinal`, `start_line`, `end_line` |
 | `get_github_thread` | Reconstruct an issue/PR body and chronological comments/reviews | `number`, `repo`, `exclude_bots`, `offset`, `limit` |
 | `memory_pack` | Cold-start token-budgeted active handoff + hybrid memories + 1-hop graph | `query`, `repo`, `branch`, `max_tokens`, `ref` |
