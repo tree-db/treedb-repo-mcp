@@ -5,29 +5,26 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
+	"sort"
 	"strings"
-	"unicode/utf8"
+	"sync"
 
-	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/collections"
 )
 
 const (
-	nativeCGVersion      byte = 1
-	nativeCGPrefix            = "\x00cg/"
-	nativeCGMetaKey           = "\x00cg/m"
-	nativeCGRevPrefix         = "\x00cg/r/"
-	nativeCGFwdPrefix         = "\x00cg/f/"
-	nativeCGParentPrefix      = "\x00cg/p/"
-	nativeCGChunkPrefix       = "\x00cg/c/"
-	nativeCGFlagIsTest   byte = 1 << 0
-	nativeCGFlagChunked  byte = 1 << 1
-	nativeCGMaxInline         = 448
-	nativeCGChunkPayload      = 440
+	nativeCGVersion    byte = 2
+	nativeCGFlagIsTest byte = 1 << 0
+	nativeCGSep        byte = 0x1f // ASCII unit separator (strictly < 0x20 printable UTF-8)
+	nativeCGSepPrev    byte = 0x1e // Immediate lexicographic predecessor of nativeCGSep
 )
 
+var nativeCGMetaDocID = []byte{'m', nativeCGSep, 'r', 'e', 'a', 'd', 'y'}
+
 // NativeCodeGraphEdge is a compact, zero-JSON AST call-graph edge stored
-// natively in TreeDB's primary User B+Tree root under the \x00cg/ keyspace.
+// natively in TreeDB's index-free BSON collection `code_graph_adj`.
 type NativeCodeGraphEdge struct {
 	CallerName          string
 	CallerLower         string
@@ -47,20 +44,33 @@ type NativeCodeGraphEdge struct {
 	Snippet             string
 }
 
-// NativeGraphView wraps a TreeDB backend Snapshot for zero-sidecar B+Tree
-// prefix scans over the native \x00cg/ adjacency keyspace.
+// NativeGraphView wraps TreeDB's index-free `code_graph_adj` collection for
+// zero-sidecar B+Tree prefix scans over grouped binary adjacency records.
 type NativeGraphView struct {
-	snap *backenddb.Snapshot
+	col *collections.Collection
+	mu  *sync.RWMutex
 }
 
-// Close releases the underlying TreeDB snapshot.
+// HasNativeData reports whether the readiness marker exists in code_graph_adj.
+func (v *NativeGraphView) HasNativeData() bool {
+	if v == nil || v.col == nil {
+		return false
+	}
+	_, found, err := getIntoWithRetry(v.col, nativeCGMetaDocID)
+	return err == nil && found
+}
+
+// Close releases any resources associated with the view.
 func (v *NativeGraphView) Close() error {
-	if v == nil || v.snap == nil {
+	if v == nil {
 		return nil
 	}
-	err := v.snap.Close()
-	v.snap = nil
-	return err
+	if v.mu != nil {
+		v.mu.RUnlock()
+		v.mu = nil
+	}
+	v.col = nil
+	return nil
 }
 
 // IsTestSourcePath reports whether a repo-relative source path is a test file.
@@ -78,41 +88,125 @@ func IsTestSourcePath(path string) bool {
 	return strings.Contains(norm, "/test/") || strings.Contains(norm, "/tests/") || strings.Contains(norm, "/__tests__/")
 }
 
-// HasNativeCodeGraph reports whether this TreeDB store has the native \x00cg/
-// binary adjacency keyspace populated.
+// HasNativeCodeGraph reports whether this TreeDB store has the native
+// `code_graph_adj` adjacency collection populated and marked ready.
 func (s *Store) HasNativeCodeGraph() bool {
-	if s == nil || s.backend == nil {
+	if s == nil || s.CodeGraphAdj == nil {
 		return false
 	}
-	snap := s.backend.AcquireSnapshot()
-	if snap == nil {
-		return false
-	}
-	defer func() { _ = snap.Close() }()
-	val, err := snap.Get([]byte(nativeCGMetaKey))
-	return err == nil && len(val) >= 1 && val[0] == nativeCGVersion
+	_, found, err := getIntoWithRetry(s.CodeGraphAdj, nativeCGMetaDocID)
+	return err == nil && found
 }
 
-// AcquireNativeGraphSnapshot opens a consistent TreeDB snapshot for scanning
-// native \x00cg/ call-graph adjacency keys.
+// AcquireNativeGraphSnapshot returns a NativeGraphView backed by TreeDB's
+// `code_graph_adj` collection for zero-sidecar B+Tree prefix scans.
 func (s *Store) AcquireNativeGraphSnapshot() (*NativeGraphView, error) {
-	if s == nil || s.backend == nil {
-		return nil, errors.New("store: backend is nil")
+	if s == nil || s.CodeGraphAdj == nil {
+		return nil, errors.New("store: code_graph_adj collection is nil")
 	}
-	snap := s.backend.AcquireSnapshot()
-	if snap == nil {
-		return nil, errors.New("store: failed to acquire backend snapshot")
-	}
-	return &NativeGraphView{snap: snap}, nil
+	s.codeGraphMu.RLock()
+	return &NativeGraphView{col: s.CodeGraphAdj, mu: &s.codeGraphMu}, nil
 }
 
-// HasNativeData checks whether the snapshot contains the \x00cg/m marker.
-func (v *NativeGraphView) HasNativeData() bool {
-	if v == nil || v.snap == nil {
-		return false
+// sanitizeKeyToken injectively escapes '~' and control bytes < 0x20 so
+// nativeCGSep (0x1f) and nativeCGSepPrev (0x1e) remain strictly unambiguous
+// key separators without introducing collisions.
+func sanitizeKeyToken(s string) string {
+	needsEscape := false
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == '~' {
+			needsEscape = true
+			break
+		}
 	}
-	val, err := v.snap.Get([]byte(nativeCGMetaKey))
-	return err == nil && len(val) >= 1 && val[0] == nativeCGVersion
+	if !needsEscape {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == '~' {
+			fmt.Fprintf(&b, "~%02x", s[i])
+		} else {
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+func unescapeKeyToken(s string) string {
+	if strings.IndexByte(s, '~') < 0 {
+		return s
+	}
+	hexVal := func(c byte) (byte, bool) {
+		switch {
+		case c >= '0' && c <= '9':
+			return c - '0', true
+		case c >= 'a' && c <= 'f':
+			return c - 'a' + 10, true
+		case c >= 'A' && c <= 'F':
+			return c - 'A' + 10, true
+		default:
+			return 0, false
+		}
+	}
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '~' && i+2 < len(s) {
+			if hi, ok1 := hexVal(s[i+1]); ok1 {
+				if lo, ok2 := hexVal(s[i+2]); ok2 {
+					out = append(out, (hi<<4)|lo)
+					i += 2
+					continue
+				}
+			}
+		}
+		out = append(out, s[i])
+	}
+	return string(out)
+}
+
+func getIntoWithRetry(col *collections.Collection, id []byte) ([]byte, bool, error) {
+	for attempt := 0; attempt < 4; attempt++ {
+		doc, found, err := col.GetInto(id, nil)
+		if err != nil && isTransientNativeScanErr(err) && attempt < 3 {
+			continue
+		}
+		return doc, found, err
+	}
+	return nil, false, nil
+}
+
+// wrapBSONBinary wraps raw binary payload in a minimal 13-byte standard BSON
+// document: [totalLen_le4][0x05]['d',0x00][payloadLen_le4][0x00][payload][0x00].
+// Passes validateBSONDocumentFast in O(1) with zero JSON/base64 overhead.
+func wrapBSONBinary(payload []byte) []byte {
+	total := len(payload) + 13
+	doc := make([]byte, total)
+	binary.LittleEndian.PutUint32(doc[0:4], uint32(total))
+	doc[4] = 0x05 // bson.TypeBinary
+	doc[5] = 'd'
+	doc[6] = 0x00
+	binary.LittleEndian.PutUint32(doc[7:11], uint32(len(payload)))
+	doc[11] = 0x00 // generic binary subtype
+	copy(doc[12:], payload)
+	doc[total-1] = 0x00
+	return doc
+}
+
+func unwrapBSONBinary(doc []byte) ([]byte, error) {
+	if len(doc) < 13 || doc[4] != 0x05 || doc[5] != 'd' || doc[6] != 0x00 || doc[len(doc)-1] != 0x00 {
+		return nil, errors.New("malformed native code graph BSON envelope")
+	}
+	declaredLen := int(int32(binary.LittleEndian.Uint32(doc[0:4])))
+	if declaredLen != len(doc) {
+		return nil, errors.New("native code graph BSON length mismatch")
+	}
+	pLen := int(int32(binary.LittleEndian.Uint32(doc[7:11])))
+	if pLen < 0 || 12+pLen != len(doc)-1 {
+		return nil, errors.New("native code graph BSON payload length mismatch")
+	}
+	return doc[12 : 12+pLen], nil
 }
 
 func appendUvarintString(dst []byte, s string) []byte {
@@ -120,330 +214,281 @@ func appendUvarintString(dst []byte, s string) []byte {
 	return append(dst, s...)
 }
 
-func readUvarintString(buf []byte, pos int) (string, int, error) {
-	n, m := binary.Uvarint(buf[pos:])
-	if m <= 0 {
-		return "", pos, errors.New("corrupt uvarint length in native code graph edge")
+func readUvarintString(src []byte, pos int) (string, int, error) {
+	n, read := binary.Uvarint(src[pos:])
+	if read <= 0 {
+		return "", pos, errors.New("corrupt uvarint string length")
 	}
-	pos += m
-	if n > uint64(len(buf)-pos) {
-		return "", pos, errors.New("truncated string in native code graph edge")
+	pos += read
+	if n > uint64(len(src)-pos) {
+		return "", pos, errors.New("truncated uvarint string")
 	}
-	s := string(buf[pos : pos+int(n)])
-	return s, pos + int(n), nil
+	end := pos + int(n)
+	return string(src[pos:end]), end, nil
 }
 
-func truncateUTF8Bytes(s string, maxBytes int) string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		if maxBytes <= 0 {
-			return ""
-		}
-		return s
+// encodeNativeEdgeGroup encodes a group of call-graph edges belonging to the
+// same file (sharing Lang, Path, TopDir, IsTest) into a single lossless binary
+// payload. TreeDB stores payloads > 512 B natively in compressed value_vlog
+// grouped frames, so identity fields are never truncated.
+func encodeNativeEdgeGroup(dst []byte, edges []NativeCodeGraphEdge) []byte {
+	dst = dst[:0]
+	if len(edges) == 0 {
+		return dst
 	}
-	n := maxBytes
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
-}
-
-func encodeNativeCodeGraphEdgeValue(dst []byte, e NativeCodeGraphEdge) []byte {
-	const maxSnippetBytes = 120
-	snippet := truncateUTF8Bytes(e.Snippet, maxSnippetBytes)
-	out := append(dst[:0], nativeCGVersion)
+	first := edges[0]
 	var flags byte
-	if e.IsTest {
+	if first.IsTest {
 		flags |= nativeCGFlagIsTest
 	}
-	out = append(out, flags)
+	dst = append(dst, nativeCGVersion, flags)
+	dst = appendUvarintString(dst, first.Lang)
+	dst = appendUvarintString(dst, first.Path)
+	dst = appendUvarintString(dst, first.TopDir)
+	dst = binary.AppendUvarint(dst, uint64(len(edges)))
 	var nums [12]byte
-	binary.LittleEndian.PutUint32(nums[0:4], uint32(int32(e.CallerStartLine)))
-	binary.LittleEndian.PutUint32(nums[4:8], uint32(int32(e.CallerEndLine)))
-	binary.LittleEndian.PutUint32(nums[8:12], uint32(int32(e.Line)))
-	out = append(out, nums[:]...)
-	out = appendUvarintString(out, e.CallerName)
-	out = appendUvarintString(out, e.CallerQualifiedName)
-	out = appendUvarintString(out, e.CallerKind)
-	out = appendUvarintString(out, e.CalleeName)
-	out = appendUvarintString(out, e.CalleeQualifiedName)
-	out = appendUvarintString(out, e.Lang)
-	out = appendUvarintString(out, e.Path)
-	out = appendUvarintString(out, e.TopDir)
-	out = appendUvarintString(out, snippet)
-	return out
+	for _, e := range edges {
+		binary.LittleEndian.PutUint32(nums[0:4], uint32(int32(e.CallerStartLine)))
+		binary.LittleEndian.PutUint32(nums[4:8], uint32(int32(e.CallerEndLine)))
+		binary.LittleEndian.PutUint32(nums[8:12], uint32(int32(e.Line)))
+		dst = append(dst, nums[:]...)
+		dst = appendUvarintString(dst, e.CallerName)
+		dst = appendUvarintString(dst, e.CallerQualifiedName)
+		dst = appendUvarintString(dst, e.CallerKind)
+		dst = appendUvarintString(dst, e.CalleeName)
+		dst = appendUvarintString(dst, e.CalleeQualifiedName)
+		dst = appendUvarintString(dst, e.Snippet)
+	}
+	return dst
 }
 
-func encodeNativeChunkKey(ownerKey []byte, chunkIdx uint16) []byte {
-	k := make([]byte, 0, len(nativeCGChunkPrefix)+len(ownerKey)+3)
-	k = append(k, nativeCGChunkPrefix...)
-	k = append(k, ownerKey...)
-	k = append(k, 0)
-	var idxBuf [2]byte
-	binary.BigEndian.PutUint16(idxBuf[:], chunkIdx)
-	k = append(k, idxBuf[:]...)
-	return k
-}
-
-// writeNativeEdgeRecord writes an edge under ownerKey. Edges <= nativeCGMaxInline
-// are stored directly inline; oversized edges (e.g. deeply nested paths/symbols)
-// are split losslessly into inline continuation chunks under \x00cg/c/ so
-// identity fields are never truncated and backenddb.Batch.Set never exceeds
-// PointerThreshold.
-func writeNativeEdgeRecord(batch interface {
-	Set(key, value []byte) error
-}, pPrefix, ownerKey, fullVal []byte) error {
-	if len(fullVal) <= nativeCGMaxInline {
-		valCopy := append([]byte(nil), fullVal...)
-		if err := batch.Set(ownerKey, valCopy); err != nil {
-			return err
-		}
-		return batch.Set(encodeNativeParentEntryKey(pPrefix, ownerKey), nil)
-	}
-	// Chunked lossless envelope: [version(1)][flags|chunked(1)][numExtraChunks(2)][first chunk...]
-	firstLen := min(len(fullVal), nativeCGChunkPayload)
-	rem := fullVal[firstLen:]
-	numExtra := (len(rem) + nativeCGChunkPayload - 1) / nativeCGChunkPayload
-	head := make([]byte, 4+firstLen)
-	head[0] = nativeCGVersion
-	head[1] = nativeCGFlagChunked
-	binary.BigEndian.PutUint16(head[2:4], uint16(numExtra))
-	copy(head[4:], fullVal[:firstLen])
-	if err := batch.Set(ownerKey, head); err != nil {
-		return err
-	}
-	if err := batch.Set(encodeNativeParentEntryKey(pPrefix, ownerKey), nil); err != nil {
-		return err
-	}
-	for ci := 0; ci < numExtra; ci++ {
-		start := ci * nativeCGChunkPayload
-		end := min(start+nativeCGChunkPayload, len(rem))
-		cKey := encodeNativeChunkKey(ownerKey, uint16(ci))
-		cVal := append([]byte(nil), rem[start:end]...)
-		if err := batch.Set(cKey, cVal); err != nil {
-			return err
-		}
-		if err := batch.Set(encodeNativeParentEntryKey(pPrefix, cKey), nil); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (v *NativeGraphView) decodeEdgeRecord(ownerKey, raw []byte) (NativeCodeGraphEdge, error) {
-	if len(raw) >= 4 && raw[0] == nativeCGVersion && raw[1]&nativeCGFlagChunked != 0 {
-		numExtra := int(binary.BigEndian.Uint16(raw[2:4]))
-		buf := make([]byte, 0, len(raw)-4+numExtra*nativeCGChunkPayload)
-		buf = append(buf, raw[4:]...)
-		for ci := 0; ci < numExtra; ci++ {
-			cVal, err := v.snap.Get(encodeNativeChunkKey(ownerKey, uint16(ci)))
-			if err != nil {
-				return NativeCodeGraphEdge{}, err
-			}
-			buf = append(buf, cVal...)
-		}
-		return decodeNativeCodeGraphEdgeValue(buf)
-	}
-	return decodeNativeCodeGraphEdgeValue(raw)
-}
-
-func decodeNativeCodeGraphEdgeValue(raw []byte) (NativeCodeGraphEdge, error) {
-	if len(raw) < 14 {
-		return NativeCodeGraphEdge{}, errors.New("short native code graph edge value")
+func decodeNativeEdgeGroup(raw []byte, parentID string, fn func(NativeCodeGraphEdge) bool) (bool, error) {
+	if len(raw) < 2 {
+		return true, errors.New("short native code graph edge group")
 	}
 	if raw[0] != nativeCGVersion {
-		return NativeCodeGraphEdge{}, fmt.Errorf("unsupported native code graph edge version %d", raw[0])
+		return true, fmt.Errorf("unsupported native code graph version %d", raw[0])
 	}
-	e := NativeCodeGraphEdge{
-		IsTest:          raw[1]&nativeCGFlagIsTest != 0,
-		CallerStartLine: int(int32(binary.LittleEndian.Uint32(raw[2:6]))),
-		CallerEndLine:   int(int32(binary.LittleEndian.Uint32(raw[6:10]))),
-		Line:            int(int32(binary.LittleEndian.Uint32(raw[10:14]))),
-	}
-	pos := 14
+	isTest := raw[1]&nativeCGFlagIsTest != 0
+	pos := 2
+	var lang, path, topDir string
 	var err error
-	if e.CallerName, pos, err = readUvarintString(raw, pos); err != nil {
-		return NativeCodeGraphEdge{}, err
+	if lang, pos, err = readUvarintString(raw, pos); err != nil {
+		return true, err
 	}
-	if e.CallerQualifiedName, pos, err = readUvarintString(raw, pos); err != nil {
-		return NativeCodeGraphEdge{}, err
+	if path, pos, err = readUvarintString(raw, pos); err != nil {
+		return true, err
 	}
-	if e.CallerKind, pos, err = readUvarintString(raw, pos); err != nil {
-		return NativeCodeGraphEdge{}, err
+	if topDir, pos, err = readUvarintString(raw, pos); err != nil {
+		return true, err
 	}
-	if e.CalleeName, pos, err = readUvarintString(raw, pos); err != nil {
-		return NativeCodeGraphEdge{}, err
+	count, read := binary.Uvarint(raw[pos:])
+	if read <= 0 {
+		return true, errors.New("corrupt native code graph edge count")
 	}
-	if e.CalleeQualifiedName, pos, err = readUvarintString(raw, pos); err != nil {
-		return NativeCodeGraphEdge{}, err
+	pos += read
+	for i := uint64(0); i < count; i++ {
+		if len(raw)-pos < 12 {
+			return true, errors.New("truncated native code graph edge entry")
+		}
+		e := NativeCodeGraphEdge{
+			Lang:            lang,
+			Path:            path,
+			TopDir:          topDir,
+			ParentID:        parentID,
+			IsTest:          isTest,
+			CallerStartLine: int(int32(binary.LittleEndian.Uint32(raw[pos : pos+4]))),
+			CallerEndLine:   int(int32(binary.LittleEndian.Uint32(raw[pos+4 : pos+8]))),
+			Line:            int(int32(binary.LittleEndian.Uint32(raw[pos+8 : pos+12]))),
+		}
+		pos += 12
+		if e.CallerName, pos, err = readUvarintString(raw, pos); err != nil {
+			return true, err
+		}
+		if e.CallerQualifiedName, pos, err = readUvarintString(raw, pos); err != nil {
+			return true, err
+		}
+		if e.CallerKind, pos, err = readUvarintString(raw, pos); err != nil {
+			return true, err
+		}
+		if e.CalleeName, pos, err = readUvarintString(raw, pos); err != nil {
+			return true, err
+		}
+		if e.CalleeQualifiedName, pos, err = readUvarintString(raw, pos); err != nil {
+			return true, err
+		}
+		if e.Snippet, pos, err = readUvarintString(raw, pos); err != nil {
+			return true, err
+		}
+		if e.CallerQualifiedName == "" {
+			e.CallerQualifiedName = e.CallerName
+		}
+		if e.CalleeQualifiedName == "" {
+			e.CalleeQualifiedName = e.CalleeName
+		}
+		if !fn(e) {
+			return false, nil
+		}
 	}
-	if e.Lang, pos, err = readUvarintString(raw, pos); err != nil {
-		return NativeCodeGraphEdge{}, err
-	}
-	if e.Path, pos, err = readUvarintString(raw, pos); err != nil {
-		return NativeCodeGraphEdge{}, err
-	}
-	if e.TopDir, pos, err = readUvarintString(raw, pos); err != nil {
-		return NativeCodeGraphEdge{}, err
-	}
-	if e.Snippet, pos, err = readUvarintString(raw, pos); err != nil {
-		return NativeCodeGraphEdge{}, err
-	}
-	if e.CallerQualifiedName == "" {
-		e.CallerQualifiedName = e.CallerName
-	}
-	if e.CalleeQualifiedName == "" {
-		e.CalleeQualifiedName = e.CalleeName
-	}
-	return e, nil
+	return true, nil
 }
 
-func encodeNativeRevKey(calleeLower string, isTest bool, parentID, callerLower string, line int, seq uint32) []byte {
+func encodeNativeParentManifest(dst []byte, ownedIDs [][]byte) []byte {
+	dst = dst[:0]
+	dst = append(dst, nativeCGVersion)
+	dst = binary.AppendUvarint(dst, uint64(len(ownedIDs)))
+	for _, id := range ownedIDs {
+		dst = binary.AppendUvarint(dst, uint64(len(id)))
+		dst = append(dst, id...)
+	}
+	return dst
+}
+
+func decodeNativeParentManifest(raw []byte) ([][]byte, error) {
+	if len(raw) < 2 || raw[0] != nativeCGVersion {
+		return nil, errors.New("invalid native code graph parent manifest")
+	}
+	count, read := binary.Uvarint(raw[1:])
+	if read <= 0 {
+		return nil, errors.New("corrupt parent manifest count")
+	}
+	pos := 1 + read
+	out := make([][]byte, 0, min(count, 4096))
+	for i := uint64(0); i < count; i++ {
+		n, r := binary.Uvarint(raw[pos:])
+		if r <= 0 {
+			return nil, errors.New("corrupt parent manifest entry length")
+		}
+		pos += r
+		if n > uint64(len(raw)-pos) {
+			return nil, errors.New("truncated parent manifest entry")
+		}
+		end := pos + int(n)
+		out = append(out, append([]byte(nil), raw[pos:end]...))
+		pos = end
+	}
+	return out, nil
+}
+
+func encodeNativeRevGroupID(calleeLower string, isTest bool, parentID string) []byte {
 	testByte := byte('0')
 	if isTest {
 		testByte = '1'
 	}
-	k := make([]byte, 0, len(nativeCGRevPrefix)+len(calleeLower)+3+len(parentID)+1+len(callerLower)+9)
-	k = append(k, nativeCGRevPrefix...)
-	k = append(k, calleeLower...)
-	k = append(k, 0, testByte, 0)
-	k = append(k, parentID...)
-	k = append(k, 0)
-	k = append(k, callerLower...)
-	k = append(k, 0)
-	var tail [8]byte
-	binary.BigEndian.PutUint32(tail[0:4], uint32(max(line, 0)))
-	binary.BigEndian.PutUint32(tail[4:8], seq)
-	k = append(k, tail[:]...)
+	c := sanitizeKeyToken(calleeLower)
+	p := sanitizeKeyToken(parentID)
+	k := make([]byte, 0, 5+len(c)+len(p))
+	k = append(k, 'r', nativeCGSep)
+	k = append(k, c...)
+	k = append(k, nativeCGSep, testByte, nativeCGSep)
+	k = append(k, p...)
 	return k
 }
 
-func encodeNativeFwdKey(callerLower, parentID, calleeLower string, line int, seq uint32) []byte {
-	k := make([]byte, 0, len(nativeCGFwdPrefix)+len(callerLower)+1+len(parentID)+1+len(calleeLower)+9)
-	k = append(k, nativeCGFwdPrefix...)
-	k = append(k, callerLower...)
-	k = append(k, 0)
-	k = append(k, parentID...)
-	k = append(k, 0)
-	k = append(k, calleeLower...)
-	k = append(k, 0)
-	var tail [8]byte
-	binary.BigEndian.PutUint32(tail[0:4], uint32(max(line, 0)))
-	binary.BigEndian.PutUint32(tail[4:8], seq)
-	k = append(k, tail[:]...)
+func encodeNativeFwdGroupID(callerLower, parentID string) []byte {
+	c := sanitizeKeyToken(callerLower)
+	p := sanitizeKeyToken(parentID)
+	k := make([]byte, 0, 3+len(c)+len(p))
+	k = append(k, 'f', nativeCGSep)
+	k = append(k, c...)
+	k = append(k, nativeCGSep)
+	k = append(k, p...)
 	return k
 }
 
-func encodeNativeParentEntryPrefix(parentID string) []byte {
-	k := make([]byte, 0, len(nativeCGParentPrefix)+len(parentID)+1)
-	k = append(k, nativeCGParentPrefix...)
-	k = append(k, parentID...)
-	k = append(k, 0)
+func encodeNativeParentManifestID(parentID string) []byte {
+	p := sanitizeKeyToken(parentID)
+	k := make([]byte, 0, 2+len(p))
+	k = append(k, 'p', nativeCGSep)
+	k = append(k, p...)
 	return k
 }
 
-func encodeNativeParentEntryKey(parentPrefix, ownedKey []byte) []byte {
-	k := make([]byte, 0, len(parentPrefix)+len(ownedKey))
-	k = append(k, parentPrefix...)
-	k = append(k, ownedKey...)
-	return k
-}
-
-func prefixUpperBound(prefix []byte) []byte {
-	end := append([]byte(nil), prefix...)
-	for i := len(end) - 1; i >= 0; i-- {
-		if end[i] < 0xff {
-			end[i]++
-			return end[:i+1]
+func (s *Store) collectNativeParentOwnedIDs(parents map[string]struct{}) ([][]byte, error) {
+	if len(parents) == 0 {
+		return nil, nil
+	}
+	var out [][]byte
+	for p := range parents {
+		if p == "" {
+			continue
 		}
+		mID := encodeNativeParentManifestID(p)
+		doc, found, err := getIntoWithRetry(s.CodeGraphAdj, mID)
+		if err != nil {
+			return nil, fmt.Errorf("read native code graph parent manifest %q: %w", p, err)
+		}
+		if !found {
+			continue
+		}
+		payload, err := unwrapBSONBinary(doc)
+		if err == nil {
+			if owned, decErr := decodeNativeParentManifest(payload); decErr == nil {
+				out = append(out, owned...)
+			}
+		}
+		out = append(out, mID)
+	}
+	return out, nil
+}
+
+func (s *Store) deleteNativeIDsSorted(ids [][]byte) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		return bytes.Compare(ids[i], ids[j]) < 0
+	})
+	unique := ids[:0]
+	for _, id := range ids {
+		if len(unique) == 0 || !bytes.Equal(unique[len(unique)-1], id) {
+			unique = append(unique, id)
+		}
+	}
+	if _, err := s.CodeGraphAdj.DeleteBatch(unique); err != nil {
+		return fmt.Errorf("delete stale native code graph records: %w", err)
 	}
 	return nil
 }
 
-// ReplaceFileCodeGraphEdgesBatch atomically replaces native TreeDB B+Tree
-// call-graph adjacency keys for all updated and deleted parent files in one
-// backend batch.
-func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGraphEdge, deletedParents []string) error {
-	if s == nil || s.backend == nil {
+// ReplaceFileCodeGraphEdgesBatch replaces grouped binary call-graph adjacency
+// documents in TreeDB's `code_graph_adj` collection for all updated, replaced,
+// and deleted parent files. On cold syncs (replaceParents and deletedParents
+// empty), zero pre-read manifest lookups occur. On incremental updates, writes
+// and in-place updates commit before stale IDs are deleted while holding
+// codeGraphMu so concurrent readers and crashes never observe missing edges.
+func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGraphEdge, replaceParents []string, deletedParents []string) error {
+	if s == nil {
 		return nil
 	}
 	if s.readOnly {
 		return errors.New("store: cannot write native code graph in read-only mode")
 	}
-	if len(updates) == 0 && len(deletedParents) == 0 {
+	if s.CodeGraphAdj == nil {
+		return nil
+	}
+	if len(updates) == 0 && len(replaceParents) == 0 && len(deletedParents) == 0 {
 		return nil
 	}
 
-	// Collect unique parents whose old keys need cleanup.
-	cleanupParents := make(map[string]struct{}, len(updates)+len(deletedParents))
-	for p := range updates {
-		if p != "" {
-			cleanupParents[p] = struct{}{}
-		}
+	type kvDoc struct {
+		id  []byte
+		doc []byte
 	}
-	for _, p := range deletedParents {
-		if p != "" {
-			cleanupParents[p] = struct{}{}
-		}
+	type revGroupKey struct {
+		calleeLower string
+		isTest      bool
 	}
 
-	batch := s.backend.NewBatch()
-	if batch == nil {
-		return errors.New("store: backend NewBatch returned nil")
-	}
-	defer func() { _ = batch.Close() }()
-
-	// Delete previously owned r/f keys and parent index entries for every
-	// modified or deleted parent.
-	if len(cleanupParents) > 0 {
-		snap := s.backend.AcquireSnapshot()
-		if snap == nil {
-			return errors.New("store: failed to acquire backend snapshot for native code graph cleanup")
-		}
-		for p := range cleanupParents {
-			pPrefix := encodeNativeParentEntryPrefix(p)
-			it, itErr := snap.Iterator(pPrefix, prefixUpperBound(pPrefix))
-			if itErr != nil {
-				_ = snap.Close()
-				return fmt.Errorf("iterate native code graph parent %q: %w", p, itErr)
-			}
-			for it.Valid() {
-				k := it.Key()
-				if !bytes.HasPrefix(k, pPrefix) {
-					break
-				}
-				ownedKey := append([]byte(nil), k[len(pPrefix):]...)
-				pEntryKey := append([]byte(nil), k...)
-				if len(ownedKey) > 0 {
-					if err := batch.Delete(ownedKey); err != nil {
-						_ = it.Close()
-						_ = snap.Close()
-						return err
-					}
-				}
-				if err := batch.Delete(pEntryKey); err != nil {
-					_ = it.Close()
-					_ = snap.Close()
-					return err
-				}
-				it.Next()
-			}
-			err := it.Error()
-			_ = it.Close()
-			if err != nil {
-				_ = snap.Close()
-				return err
-			}
-		}
-		_ = snap.Close()
-	}
-
-	var valScratch []byte
+	items := make([]kvDoc, 0, len(updates)*8)
+	var payloadScratch []byte
 	for parentID, edges := range updates {
 		if parentID == "" || len(edges) == 0 {
 			continue
 		}
-		pPrefix := encodeNativeParentEntryPrefix(parentID)
-		for idx, e := range edges {
+		revGroups := make(map[revGroupKey][]NativeCodeGraphEdge)
+		fwdGroups := make(map[string][]NativeCodeGraphEdge)
+		for _, e := range edges {
 			callerLower := e.CallerLower
 			if callerLower == "" {
 				callerLower = strings.ToLower(e.CallerName)
@@ -455,82 +500,245 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 			if callerLower == "" || calleeLower == "" {
 				continue
 			}
-			valScratch = encodeNativeCodeGraphEdgeValue(valScratch, e)
-			seq := uint32(idx)
-			rKey := encodeNativeRevKey(calleeLower, e.IsTest, parentID, callerLower, e.Line, seq)
-			fKey := encodeNativeFwdKey(callerLower, parentID, calleeLower, e.Line, seq)
-			if err := writeNativeEdgeRecord(batch, pPrefix, rKey, valScratch); err != nil {
-				return err
+			rk := revGroupKey{calleeLower: calleeLower, isTest: e.IsTest}
+			revGroups[rk] = append(revGroups[rk], e)
+			fwdGroups[callerLower] = append(fwdGroups[callerLower], e)
+		}
+		if len(revGroups) == 0 && len(fwdGroups) == 0 {
+			continue
+		}
+		ownedIDs := make([][]byte, 0, len(revGroups)+len(fwdGroups))
+		for rk, group := range revGroups {
+			id := encodeNativeRevGroupID(rk.calleeLower, rk.isTest, parentID)
+			payloadScratch = encodeNativeEdgeGroup(payloadScratch, group)
+			items = append(items, kvDoc{id: id, doc: wrapBSONBinary(payloadScratch)})
+			ownedIDs = append(ownedIDs, id)
+		}
+		for callerLower, group := range fwdGroups {
+			id := encodeNativeFwdGroupID(callerLower, parentID)
+			payloadScratch = encodeNativeEdgeGroup(payloadScratch, group)
+			items = append(items, kvDoc{id: id, doc: wrapBSONBinary(payloadScratch)})
+			ownedIDs = append(ownedIDs, id)
+		}
+		mID := encodeNativeParentManifestID(parentID)
+		payloadScratch = encodeNativeParentManifest(payloadScratch, ownedIDs)
+		items = append(items, kvDoc{id: mID, doc: wrapBSONBinary(payloadScratch)})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return bytes.Compare(items[i].id, items[j].id) < 0
+	})
+
+	cleanupParents := make(map[string]struct{}, len(replaceParents)+len(deletedParents))
+	for _, p := range replaceParents {
+		if p != "" {
+			cleanupParents[p] = struct{}{}
+		}
+	}
+	for _, p := range deletedParents {
+		if p != "" {
+			cleanupParents[p] = struct{}{}
+		}
+	}
+
+	s.codeGraphMu.Lock()
+	defer s.codeGraphMu.Unlock()
+
+	oldIDs, err := s.collectNativeParentOwnedIDs(cleanupParents)
+	if err != nil {
+		return err
+	}
+	oldIDSet := make(map[string]struct{}, len(oldIDs))
+	for _, id := range oldIDs {
+		oldIDSet[string(id)] = struct{}{}
+	}
+	newIDSet := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		newIDSet[string(it.id)] = struct{}{}
+	}
+
+	if len(items) > 0 {
+		var updateItems []collections.UpdateBatchItem
+		var updateSource []kvDoc
+		var insertIDs, insertDocs [][]byte
+		for _, it := range items {
+			if _, existed := oldIDSet[string(it.id)]; existed {
+				docCopy := it.doc
+				updateItems = append(updateItems, collections.UpdateBatchItem{
+					DocumentID: it.id,
+					Update: func([]byte) ([]byte, bool, error) {
+						return docCopy, true, nil
+					},
+				})
+				updateSource = append(updateSource, it)
+			} else {
+				insertIDs = append(insertIDs, it.id)
+				insertDocs = append(insertDocs, it.doc)
 			}
-			if err := writeNativeEdgeRecord(batch, pPrefix, fKey, valScratch); err != nil {
-				return err
+		}
+
+		if len(updateItems) > 0 {
+			results, err := s.CodeGraphAdj.UpdateBatch(updateItems)
+			if err != nil {
+				return fmt.Errorf("update native code graph batch: %w", err)
+			}
+			for i, res := range results {
+				if !res.Matched {
+					insertIDs = append(insertIDs, updateSource[i].id)
+					insertDocs = append(insertDocs, updateSource[i].doc)
+				}
+			}
+		}
+
+		if len(insertIDs) > 0 {
+			if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(insertIDs, insertDocs); err != nil {
+				if errors.Is(err, collections.ErrDocumentExists) {
+					// Self-heal after an interrupted prior sync: overwrite/insert all
+					// updated parents' records first, then remove stale orphans.
+					allParents := make(map[string]struct{}, len(updates))
+					for p := range updates {
+						if p != "" {
+							allParents[p] = struct{}{}
+						}
+					}
+					extraOld, extraErr := s.collectNativeParentOwnedIDs(allParents)
+					if extraErr != nil {
+						return fmt.Errorf("self-heal read native code graph manifests: %w", extraErr)
+					}
+					oldIDs = append(oldIDs, extraOld...)
+					retryUpdate := make([]collections.UpdateBatchItem, len(insertIDs))
+					for i := range insertIDs {
+						docCopy := insertDocs[i]
+						retryUpdate[i] = collections.UpdateBatchItem{
+							DocumentID: insertIDs[i],
+							Update: func([]byte) ([]byte, bool, error) {
+								return docCopy, true, nil
+							},
+						}
+					}
+					results, upErr := s.CodeGraphAdj.UpdateBatch(retryUpdate)
+					if upErr != nil {
+						return fmt.Errorf("self-heal update native code graph batch: %w", upErr)
+					}
+					var missingIDs, missingDocs [][]byte
+					for i, res := range results {
+						if !res.Matched {
+							missingIDs = append(missingIDs, insertIDs[i])
+							missingDocs = append(missingDocs, insertDocs[i])
+						}
+					}
+					if len(missingIDs) > 0 {
+						if retryErr := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(missingIDs, missingDocs); retryErr != nil {
+							return fmt.Errorf("insert native code graph batch (retry after orphan cleanup): %w", retryErr)
+						}
+					}
+				} else {
+					return fmt.Errorf("insert native code graph batch: %w", err)
+				}
 			}
 		}
 	}
 
-	return batch.Write()
-}
-
-// MarkNativeCodeGraphReady writes the \x00cg/m marker even for repositories
-// with zero extracted edges so queries know the native B+Tree keyspace is
-// active and do not need to fall back to legacy RepoEdges.
-func (s *Store) MarkNativeCodeGraphReady() error {
-	if s == nil || s.backend == nil || s.readOnly {
-		return nil
-	}
-	batch := s.backend.NewBatch()
-	if batch == nil {
-		return errors.New("store: backend NewBatch returned nil")
-	}
-	defer func() { _ = batch.Close() }()
-	if err := batch.Set([]byte(nativeCGMetaKey), []byte{nativeCGVersion}); err != nil {
-		return err
-	}
-	return batch.Write()
-}
-
-// ClearNativeCodeGraph deletes all keys under the \x00cg/ prefix.
-func (s *Store) ClearNativeCodeGraph() error {
-	if s == nil || s.backend == nil || s.readOnly {
-		return nil
-	}
-	snap := s.backend.AcquireSnapshot()
-	if snap == nil {
-		return nil
-	}
-	start := []byte(nativeCGPrefix)
-	end := prefixUpperBound(start)
-	it, err := snap.Iterator(start, end)
-	if err != nil {
-		_ = snap.Close()
-		return err
-	}
-	var keys [][]byte
-	for it.Valid() {
-		k := append([]byte(nil), it.Key()...)
-		keys = append(keys, k)
-		it.Next()
-	}
-	itErr := it.Error()
-	_ = it.Close()
-	_ = snap.Close()
-	if itErr != nil {
-		return itErr
-	}
-	if len(keys) == 0 {
-		return nil
-	}
-	batch := s.backend.NewBatch()
-	if batch == nil {
-		return errors.New("store: backend NewBatch returned nil")
-	}
-	defer func() { _ = batch.Close() }()
-	for _, k := range keys {
-		if err := batch.Delete(k); err != nil {
+	if len(oldIDs) > 0 {
+		stale := make([][]byte, 0, len(oldIDs))
+		for _, id := range oldIDs {
+			if _, kept := newIDSet[string(id)]; !kept {
+				stale = append(stale, id)
+			}
+		}
+		if err := s.deleteNativeIDsSorted(stale); err != nil {
 			return err
 		}
 	}
-	return batch.Write()
+	return nil
+}
+
+// MarkNativeCodeGraphReady writes the readiness marker even for repositories
+// with zero extracted edges so queries know the native `code_graph_adj`
+// collection is active and do not fall back to legacy RepoEdges. It also
+// reclaims any legacy v3 `\x00cg/` UserRoot keys on in-place upgrades.
+func (s *Store) MarkNativeCodeGraphReady() error {
+	if s == nil || s.CodeGraphAdj == nil || s.readOnly {
+		return nil
+	}
+	doc := wrapBSONBinary([]byte{nativeCGVersion})
+	err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs([][]byte{nativeCGMetaDocID}, [][]byte{doc})
+	if err != nil && !errors.Is(err, collections.ErrDocumentExists) {
+		return err
+	}
+	s.cleanupLegacyUserRootCodeGraph()
+	return nil
+}
+
+func (s *Store) cleanupLegacyUserRootCodeGraph() {
+	if s == nil || s.backend == nil || s.readOnly {
+		return
+	}
+	hasLegacy, err := s.backend.Has([]byte("\x00cg/m"))
+	if err != nil || !hasLegacy {
+		return
+	}
+	prefix := []byte("\x00cg/")
+	end := []byte("\x00cg0")
+	snap := s.backend.AcquireSnapshot()
+	if snap == nil {
+		return
+	}
+	it, err := snap.Iterator(prefix, end)
+	if err != nil {
+		_ = snap.Close()
+		return
+	}
+	var keys [][]byte
+	for it.Valid() {
+		k := it.Key()
+		if !bytes.HasPrefix(k, prefix) {
+			break
+		}
+		keys = append(keys, append([]byte(nil), k...))
+		it.Next()
+	}
+	_ = it.Close()
+	_ = snap.Close()
+	if len(keys) == 0 {
+		return
+	}
+	batch := s.backend.NewBatch()
+	if batch == nil {
+		return
+	}
+	defer func() { _ = batch.Close() }()
+	for _, k := range keys {
+		_ = batch.Delete(k)
+	}
+	_ = batch.Write()
+}
+
+// ClearNativeCodeGraph deletes all records in `code_graph_adj`.
+func (s *Store) ClearNativeCodeGraph() error {
+	if s == nil || s.CodeGraphAdj == nil || s.readOnly {
+		return nil
+	}
+	const batchSize = 4096
+	for {
+		ids := make([][]byte, 0, batchSize)
+		_, err := s.CodeGraphAdj.ScanDocumentIDsFunc(batchSize, func(id []byte) (bool, error) {
+			ids = append(ids, append([]byte(nil), id...))
+			return true, nil
+		})
+		if err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		deleted, err := s.CodeGraphAdj.DeleteBatch(ids)
+		if err != nil {
+			return err
+		}
+		if deleted == 0 {
+			return nil
+		}
+	}
 }
 
 // ScanCallers performs a contiguous native TreeDB B+Tree prefix scan for
@@ -543,7 +751,7 @@ func (v *NativeGraphView) ScanCallers(
 	maskedParents map[string]struct{},
 	fn func(NativeCodeGraphEdge) bool,
 ) error {
-	if v == nil || v.snap == nil || calleeLower == "" || fn == nil {
+	if v == nil || v.col == nil || calleeLower == "" || fn == nil {
 		return nil
 	}
 	cont, err := v.scanCallerPartition(calleeLower, '0', maskedParents, fn)
@@ -560,11 +768,15 @@ func (v *NativeGraphView) ScanTestCallers(
 	maskedParents map[string]struct{},
 	fn func(NativeCodeGraphEdge) bool,
 ) error {
-	if v == nil || v.snap == nil || calleeLower == "" || fn == nil {
+	if v == nil || v.col == nil || calleeLower == "" || fn == nil {
 		return nil
 	}
 	_, err := v.scanCallerPartition(calleeLower, '1', maskedParents, fn)
 	return err
+}
+
+func isTransientNativeScanErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "concurrent modification")
 }
 
 func (v *NativeGraphView) scanCallerPartition(
@@ -573,38 +785,49 @@ func (v *NativeGraphView) scanCallerPartition(
 	maskedParents map[string]struct{},
 	fn func(NativeCodeGraphEdge) bool,
 ) (bool, error) {
-	prefix := make([]byte, 0, len(nativeCGRevPrefix)+len(calleeLower)+3)
-	prefix = append(prefix, nativeCGRevPrefix...)
-	prefix = append(prefix, calleeLower...)
-	prefix = append(prefix, 0, testByte, 0)
-	it, err := v.snap.Iterator(prefix, prefixUpperBound(prefix))
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = it.Close() }()
-	for it.Valid() {
-		k := it.Key()
-		if !bytes.HasPrefix(k, prefix) {
-			break
-		}
-		if len(maskedParents) > 0 {
-			rest := k[len(prefix):]
-			if sep := bytes.IndexByte(rest, 0); sep > 0 {
-				if _, skip := maskedParents[string(rest[:sep])]; skip {
-					it.Next()
-					continue
-				}
-			}
-		}
-		edge, decErr := v.decodeEdgeRecord(k, it.Value())
-		if decErr == nil {
-			if !fn(edge) {
+	c := sanitizeKeyToken(calleeLower)
+	prefix := make([]byte, 0, 5+len(c))
+	prefix = append(prefix, 'r', nativeCGSep)
+	prefix = append(prefix, c...)
+	prefix = append(prefix, nativeCGSep, testByte, nativeCGSep)
+
+	afterID := make([]byte, len(prefix))
+	copy(afterID, prefix)
+	afterID[len(afterID)-1] = nativeCGSepPrev
+
+	for attempt := 0; attempt < 4; attempt++ {
+		cont := true
+		yielded := false
+		_, err := v.col.ScanDocumentsAfterFunc(afterID, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
+			if !bytes.HasPrefix(rec.ID, prefix) {
 				return false, nil
 			}
+			parentID := unescapeKeyToken(string(rec.ID[len(prefix):]))
+			if len(maskedParents) > 0 {
+				if _, skip := maskedParents[parentID]; skip {
+					return true, nil
+				}
+			}
+			payload, uErr := unwrapBSONBinary(rec.Document)
+			if uErr != nil {
+				return true, nil
+			}
+			keepGoing, decErr := decodeNativeEdgeGroup(payload, parentID, func(e NativeCodeGraphEdge) bool {
+				yielded = true
+				return fn(e)
+			})
+			if decErr == nil && !keepGoing {
+				cont = false
+				return false, nil
+			}
+			return true, nil
+		})
+		if err != nil && !yielded && isTransientNativeScanErr(err) && attempt < 3 {
+			continue
 		}
-		it.Next()
+		return cont, err
 	}
-	return true, it.Error()
+	return true, nil
 }
 
 // ScanCallees performs a contiguous native TreeDB B+Tree prefix scan for
@@ -614,39 +837,48 @@ func (v *NativeGraphView) ScanCallees(
 	maskedParents map[string]struct{},
 	fn func(NativeCodeGraphEdge) bool,
 ) error {
-	if v == nil || v.snap == nil || callerLower == "" || fn == nil {
+	if v == nil || v.col == nil || callerLower == "" || fn == nil {
 		return nil
 	}
-	prefix := make([]byte, 0, len(nativeCGFwdPrefix)+len(callerLower)+1)
-	prefix = append(prefix, nativeCGFwdPrefix...)
-	prefix = append(prefix, callerLower...)
-	prefix = append(prefix, 0)
-	it, err := v.snap.Iterator(prefix, prefixUpperBound(prefix))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = it.Close() }()
-	for it.Valid() {
-		k := it.Key()
-		if !bytes.HasPrefix(k, prefix) {
-			break
-		}
-		if len(maskedParents) > 0 {
-			rest := k[len(prefix):]
-			if sep := bytes.IndexByte(rest, 0); sep > 0 {
-				if _, skip := maskedParents[string(rest[:sep])]; skip {
-					it.Next()
-					continue
+	c := sanitizeKeyToken(callerLower)
+	prefix := make([]byte, 0, 3+len(c))
+	prefix = append(prefix, 'f', nativeCGSep)
+	prefix = append(prefix, c...)
+	prefix = append(prefix, nativeCGSep)
+
+	afterID := make([]byte, len(prefix))
+	copy(afterID, prefix)
+	afterID[len(afterID)-1] = nativeCGSepPrev
+
+	for attempt := 0; attempt < 4; attempt++ {
+		yielded := false
+		_, err := v.col.ScanDocumentsAfterFunc(afterID, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
+			if !bytes.HasPrefix(rec.ID, prefix) {
+				return false, nil
+			}
+			parentID := unescapeKeyToken(string(rec.ID[len(prefix):]))
+			if len(maskedParents) > 0 {
+				if _, skip := maskedParents[parentID]; skip {
+					return true, nil
 				}
 			}
-		}
-		edge, decErr := v.decodeEdgeRecord(k, it.Value())
-		if decErr == nil {
-			if !fn(edge) {
-				return nil
+			payload, uErr := unwrapBSONBinary(rec.Document)
+			if uErr != nil {
+				return true, nil
 			}
+			keepGoing, decErr := decodeNativeEdgeGroup(payload, parentID, func(e NativeCodeGraphEdge) bool {
+				yielded = true
+				return fn(e)
+			})
+			if decErr == nil && !keepGoing {
+				return false, nil
+			}
+			return true, nil
+		})
+		if err != nil && !yielded && isTransientNativeScanErr(err) && attempt < 3 {
+			continue
 		}
-		it.Next()
+		return err
 	}
-	return it.Error()
+	return nil
 }

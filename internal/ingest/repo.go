@@ -772,17 +772,14 @@ func applyPreparedRepoBatch(
 		}
 	}
 	if len(prep.nativeEdgeUpdates) > 0 || len(prep.edgeParentsToReplace) > 0 {
-		var deletedParents []string
+		var replaceParents []string
 		if len(prep.edgeParentsToReplace) > 0 {
-			deletedParents = make([]string, 0, len(prep.edgeParentsToReplace))
-			for _, p := range prep.edgeParentsToReplace {
-				ps := string(p)
-				if _, hasNew := prep.nativeEdgeUpdates[ps]; !hasNew {
-					deletedParents = append(deletedParents, ps)
-				}
+			replaceParents = make([]string, len(prep.edgeParentsToReplace))
+			for i, p := range prep.edgeParentsToReplace {
+				replaceParents[i] = string(p)
 			}
 		}
-		if err := st.ReplaceFileCodeGraphEdgesBatch(prep.nativeEdgeUpdates, deletedParents); err != nil {
+		if err := st.ReplaceFileCodeGraphEdgesBatch(prep.nativeEdgeUpdates, replaceParents, nil); err != nil {
 			return fmt.Errorf("write native code graph edges batch: %w", err)
 		}
 	}
@@ -1239,7 +1236,7 @@ func syncFileList(
 			batchNativeEdgeCount += len(pe.edges)
 		}
 		batchMetas = append(batchMetas, res.meta)
-		if len(batchChunks) >= opts.BatchChunks || len(batchSymbols) >= opts.BatchChunks*8 || batchNativeEdgeCount >= opts.BatchChunks*8 || len(batchMetas) >= opts.BatchChunks {
+		if len(batchChunks) >= opts.BatchChunks || len(batchSymbols) >= opts.BatchChunks*8 || batchNativeEdgeCount >= opts.BatchChunks*64 || len(batchMetas) >= opts.BatchChunks {
 			return submitBatch()
 		}
 		return nil
@@ -1393,7 +1390,7 @@ func deleteRepoFiles(st *store.Store, paths []string, existingMeta map[string]Re
 		for i, p := range parentIDs {
 			parentStrs[i] = string(p)
 		}
-		if err := st.ReplaceFileCodeGraphEdgesBatch(nil, parentStrs); err != nil {
+		if err := st.ReplaceFileCodeGraphEdgesBatch(nil, nil, parentStrs); err != nil {
 			return deleted, err
 		}
 		if _, err := st.RepoFilesMeta.DeleteBatch(parentIDs); err != nil {
