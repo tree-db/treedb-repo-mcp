@@ -460,6 +460,11 @@ func TestMCPResponseModeSchemaAndPassageDispatch(t *testing.T) {
 		if _, ok := props["max_passage_runes"]; !ok {
 			t.Fatalf("tool %s missing max_passage_runes schema property", name)
 		}
+		if name == "search" || name == "search_code" {
+			if _, ok := props["dedupe_content"]; !ok {
+				t.Fatalf("tool %s missing dedupe_content schema property", name)
+			}
+		}
 	}
 	if found != 3 {
 		t.Fatalf("expected 3 tools checked, got %d", found)

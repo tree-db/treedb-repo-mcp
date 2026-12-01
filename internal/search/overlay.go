@@ -1261,6 +1261,9 @@ func (e *Engine) searchOverlayCode(
 				ChunkCount:   ch.ChunkCount,
 				MatchedTerms: matched,
 			}
+			if strings.TrimSpace(ch.Body) != "" {
+				h.contentHash = contentBodyHash(ch.Body)
+			}
 			applyHitBodyFormat(&h, ch.Body, ch.StartLine, ch.Path, opts.Query, spec, ovDF)
 			fileHits = append(fileHits, h)
 		}

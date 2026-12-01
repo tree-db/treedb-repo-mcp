@@ -2,6 +2,8 @@ package search
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
@@ -105,25 +108,27 @@ type Response struct {
 
 // CodeOptions filters repo_chunks search.
 type CodeOptions struct {
-	Query            string `json:"query"`
-	Ref              string `json:"ref,omitempty"`         // optional git commit SHA/ref for commit-exact fail-closed search
-	Mode             string `json:"mode,omitempty"`        // "lexical" (default), "hybrid", "vector"
-	VectorMode       string `json:"vector_mode,omitempty"` // "quantized_rerank" (default), "exact"
-	Operator         string `json:"operator,omitempty"`    // "or" (default), "and"
-	QueryMode        string `json:"query_mode,omitempty"`  // "literal" (default), "boolean"
-	Fuzzy            string `json:"fuzzy,omitempty"`       // "auto" (default), "off", "variants"
-	TopDir           string `json:"top_dir,omitempty"`
-	SubDir           string `json:"sub_dir,omitempty"`
-	Ext              string `json:"ext,omitempty"`
-	Lang             string `json:"lang,omitempty"`
-	Path             string `json:"path,omitempty"`
-	PathPrefix       string `json:"path_prefix,omitempty"`
-	TopK             int    `json:"top_k,omitempty"`
-	MaxChunksPerFile int    `json:"max_chunks_per_file,omitempty"`
-	ResponseMode     string `json:"response_mode,omitempty"`     // "compact" (default), "passage", "chunk"
-	MaxPassageRunes   int    `json:"max_passage_runes,omitempty"` // default 900 (clamped 120..4000)
-	Explain           bool   `json:"explain,omitempty"`
-	internalFetchTopK int
+	Query                      string `json:"query"`
+	Ref                        string `json:"ref,omitempty"`         // optional git commit SHA/ref for commit-exact fail-closed search
+	Mode                       string `json:"mode,omitempty"`        // "lexical" (default), "hybrid", "vector"
+	VectorMode                 string `json:"vector_mode,omitempty"` // "quantized_rerank" (default), "exact"
+	Operator                   string `json:"operator,omitempty"`    // "or" (default), "and"
+	QueryMode                  string `json:"query_mode,omitempty"`  // "literal" (default), "boolean"
+	Fuzzy                      string `json:"fuzzy,omitempty"`       // "auto" (default), "off", "variants"
+	TopDir                     string `json:"top_dir,omitempty"`
+	SubDir                     string `json:"sub_dir,omitempty"`
+	Ext                        string `json:"ext,omitempty"`
+	Lang                       string `json:"lang,omitempty"`
+	Path                       string `json:"path,omitempty"`
+	PathPrefix                 string `json:"path_prefix,omitempty"`
+	TopK                       int    `json:"top_k,omitempty"`
+	MaxChunksPerFile           int    `json:"max_chunks_per_file,omitempty"`
+	ResponseMode               string `json:"response_mode,omitempty"`     // "compact" (default), "passage", "chunk"
+	MaxPassageRunes            int    `json:"max_passage_runes,omitempty"` // default 900 (clamped 120..4000)
+	DedupeContent              *bool  `json:"dedupe_content,omitempty"`    // default true: collapse verbatim duplicate/mirror hits
+	Explain                    bool   `json:"explain,omitempty"`
+	internalFetchTopK          int
+	internalSkipArchivePenalty bool
 }
 
 // GitHubOptions filters gh_items and/or gh_comments search.
@@ -185,6 +190,7 @@ type UnifiedOptions struct {
 	MaxPerParent    int      `json:"max_per_parent,omitempty"`
 	ResponseMode    string   `json:"response_mode,omitempty"`     // "compact" (default), "passage", "chunk"
 	MaxPassageRunes int      `json:"max_passage_runes,omitempty"` // default 900 (clamped 120..4000)
+	DedupeContent   *bool    `json:"dedupe_content,omitempty"`    // default true: collapse verbatim duplicate/mirror repo hits
 	Explain         bool     `json:"explain,omitempty"`
 }
 
@@ -1199,6 +1205,8 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		return Response{}, err
 	}
 
+	dedupeContent := effectiveDedupeContent(opts.DedupeContent)
+
 	if preResolvedOv != nil || strings.TrimSpace(opts.Ref) != "" {
 		for attempt := 0; attempt < 2; attempt++ {
 			ov := preResolvedOv
@@ -1230,7 +1238,16 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			}
 			baseOpts := opts
 			baseOpts.Ref = ""
-			overfetch := min(topK+len(ov.MaskedPaths)*maxPerFile+16, 2000)
+			// Defer content deduplication and archive down-weighting until after
+			// masking ov.MaskedPaths and merging overlay hits so deleted duplicates
+			// never hide surviving files or leak into DuplicatePaths.
+			baseOpts.DedupeContent = boolPtr(false)
+			baseOpts.internalSkipArchivePenalty = true
+			baseTopK := topK
+			if dedupeContent {
+				baseTopK = dedupeOverfetchTopK(topK)
+			}
+			overfetch := min(baseTopK+len(ov.MaskedPaths)*maxPerFile+16, 2000)
 			baseOpts.internalFetchTopK = overfetch
 			baseRes, err := e.searchCodeWithVec(ctx, baseOpts, precomputedVec, scopeVerified, nil)
 			if err != nil {
@@ -1267,22 +1284,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 				}
 			}
 			merged := append(filtered, ovHits...)
-			sort.SliceStable(merged, func(i, j int) bool {
-				if merged[i].Score != merged[j].Score {
-					return merged[i].Score > merged[j].Score
-				}
-				if merged[i].Path != merged[j].Path {
-					return merged[i].Path < merged[j].Path
-				}
-				return merged[i].StartLine < merged[j].StartLine
-			})
-			hasMore := len(merged) > topK
-			if hasMore {
-				merged = merged[:topK]
-			}
-			for i := range merged {
-				merged[i].Rank = i + 1
-			}
+			merged, omittedDedup, hasMore := finalizeCodeHits(merged, topK, dedupeContent, df.mode == ResponseModePassage, false)
 			baseRes.Hits = merged
 			baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
 			baseRes.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
@@ -1295,6 +1297,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 				omitCap = baseRes.Stats.OmittedByParentCap
 				omitPost = baseRes.Stats.OmittedByPostFilter
 			}
+			omitPost += omittedDedup
 			baseRes.Stats = buildResultStats(merged, cands+len(ovHits), omitCap, omitPost, hasMore || baseTruncated, budgetHit)
 			projectResponseForMode(&baseRes, df)
 			return baseRes, nil
@@ -1331,14 +1334,18 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 
 	// Pure lexical with Explain requested and no scalar filter/pathPrefix -> direct SearchText to surface full TextSearchExplain!
 	if mode == "lexical" && opts.Explain && filter == nil && pathPrefix == "" {
-		candLimit, maxPostings := defaultDirectTextCandidateBudget(topK)
+		reqTopK := topK
+		if dedupeContent {
+			reqTopK = dedupeOverfetchTopK(topK)
+		}
+		candLimit, maxPostings := defaultDirectTextCandidateBudget(reqTopK)
 		tResp, notes, err := searchTextWithBudgetRetry(e.store.RepoChunks, collections.TextSearchOptions{
 			IndexName:            store.TextIndexName,
 			Query:                opts.Query,
 			QueryMode:            qMode,
 			Operator:             op,
 			Fuzzy:                fuzzyMode,
-			TopK:                 topK * maxPerFile,
+			TopK:                 reqTopK * maxPerFile,
 			CandidateLimit:       candLimit,
 			MaxPostingsScanned:   maxPostings,
 			IncludeDocuments:     true,
@@ -1352,8 +1359,9 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		resp.Explain = tResp.Explain
 		resp.TextStats = &tResp.Stats
 		decoded := decodeRepoTextResultsWithFormat(repoSpec, tResp.Results, opts.Query, df)
-		collapsed, omittedCap, moreAfterTopK := collapseCodeHitsDetailed(decoded, topK, maxPerFile)
-		collapsed = e.boostSingleIdentifierDefs(ctx, opts, collapsed, topK, maxPerFile, repoSpec, df)
+		collapsed, omittedCap, moreAfterCollapse := collapseCodeHitsDetailed(decoded, reqTopK, maxPerFile)
+		collapsed = e.boostSingleIdentifierDefs(ctx, opts, collapsed, max(reqTopK, len(collapsed)+maxSingleIdentBoost), maxPerFile, repoSpec, df)
+		collapsed, omittedDedup, moreAfterFinal := finalizeCodeHits(collapsed, topK, dedupeContent, df.mode == ResponseModePassage, opts.internalSkipArchivePenalty)
 		resp.Hits = collapsed
 		projectResponseForMode(&resp, df)
 		cands := int(tResp.Stats.CandidatesScored)
@@ -1363,19 +1371,22 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		budgetHit := tResp.Stats.Truncated || (candLimit > 0 && int(tResp.Stats.TextCandidatesReturned) >= candLimit)
 		blockMaxScorePruned := tResp.Stats.TextBlockMaxThresholds > 0 && tResp.Stats.TextPostingBlocksSkipped > tResp.Stats.TextScalarPostingBlocksSkipped
 		retrievalTruncated := int(tResp.Stats.CandidatesScored) > len(tResp.Results) || blockMaxScorePruned
-		resp.Stats = buildResultStats(resp.Hits, cands, omittedCap, 0, moreAfterTopK || retrievalTruncated, budgetHit)
+		resp.Stats = buildResultStats(resp.Hits, cands, omittedCap, omittedDedup, moreAfterCollapse || moreAfterFinal || retrievalTruncated, budgetHit)
 		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 		return resp, nil
 	}
 
-	textCandLimit, textMaxPostings := defaultHybridTextCandidateBudget(topK, pathPrefix != "" || filter != nil)
-	vectorCandLimit := max(256, topK*16)
-	if pathPrefix != "" || filter != nil {
-		vectorCandLimit = max(1024, topK*40)
-	}
 	reqTopK := topK
+	if dedupeContent {
+		reqTopK = max(reqTopK, dedupeOverfetchTopK(topK))
+	}
 	if pathPrefix != "" {
-		reqTopK = min(topK*8, 200)
+		reqTopK = max(reqTopK, min(topK*8, 200))
+	}
+	textCandLimit, textMaxPostings := defaultHybridTextCandidateBudget(reqTopK, pathPrefix != "" || filter != nil)
+	vectorCandLimit := max(256, reqTopK*16)
+	if pathPrefix != "" || filter != nil {
+		vectorCandLimit = max(1024, reqTopK*40)
 	}
 
 	if (mode == "vector" || mode == "hybrid") && !scopeVerified {
@@ -1410,7 +1421,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		if filter != nil {
 			// Ordinary filtered vector hybrid is not yet supported in TreeDB; fetch larger
 			// unfiltered hybrid pool and apply filter on returned metadata honestly.
-			reqTopK = min(topK*10, 200)
+			reqTopK = max(reqTopK, min(topK*10, 200))
 			resp.Notes = appendUniqueNotes(resp.Notes, "vector_hybrid_postfiltered_on_returned_candidates")
 		}
 		hResp, execNotes, err = executeVectorOrHybridSearch(ctx, vectorHybridRequest{
@@ -1463,7 +1474,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	omittedPost := 0
 	moreAfterTopK := false
 	if pathPrefix != "" || (filter != nil && usedVector) {
-		filtered := make([]Hit, 0, topK)
+		filtered := make([]Hit, 0, len(hits))
 		for _, h := range hits {
 			if pathPrefix != "" && !strings.HasPrefix(h.Path, pathPrefix) {
 				omittedPost++
@@ -1473,17 +1484,17 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 				omittedPost++
 				continue
 			}
-			if len(filtered) >= topK {
-				moreAfterTopK = true
-				continue
-			}
-			h.Rank = len(filtered) + 1
 			filtered = append(filtered, h)
 		}
 		hits = filtered
 	}
 	if mode != "vector" {
-		hits = e.boostSingleIdentifierDefs(ctx, opts, hits, topK, maxPerFile, repoSpec, df)
+		hits = e.boostSingleIdentifierDefs(ctx, opts, hits, max(reqTopK, len(hits)+maxSingleIdentBoost), maxPerFile, repoSpec, df)
+	}
+	hits, omittedDedup, moreAfterFinal := finalizeCodeHits(hits, topK, dedupeContent, df.mode == ResponseModePassage, opts.internalSkipArchivePenalty)
+	omittedPost += omittedDedup
+	if moreAfterFinal {
+		moreAfterTopK = true
 	}
 	resp.Hits = hits
 	summaryLimit := textCandLimit
@@ -2256,6 +2267,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 				MaxChunksPerFile: maxPerParent,
 				ResponseMode:     df.mode,
 				MaxPassageRunes:  df.maxPassageRunes,
+				DedupeContent:    opts.DedupeContent,
 				Explain:          opts.Explain,
 			}, qVec, scopeVerified, pinnedOverlay)
 			addResp(r, err)
@@ -2884,6 +2896,9 @@ func decodeRepoHybridResultsWithFormat(spec store.TextAnalyzerSpec, results []co
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
 			TextMatches:  tm,
 		}
+		if strings.TrimSpace(d.Body) != "" {
+			h.contentHash = contentBodyHash(d.Body)
+		}
 		applyHitBodyFormat(&h, d.Body, d.Meta.StartLine, d.Path, query, spec, df)
 		out = append(out, h)
 	}
@@ -2917,6 +2932,9 @@ func decodeRepoTextResultsWithFormat(spec store.TextAnalyzerSpec, results []coll
 			ChunkOrdinal: chunkOrdinalPtr(d.ChunkOrdinal, d.Meta.ChunkCount, string(r.DocumentID)),
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
+		}
+		if strings.TrimSpace(d.Body) != "" {
+			h.contentHash = contentBodyHash(d.Body)
 		}
 		applyHitBodyFormat(&h, d.Body, d.Meta.StartLine, d.Path, query, spec, df)
 		if (df.mode != ResponseModePassage || df.explain) && len(h.MatchedTerms) == 0 {
@@ -3459,6 +3477,248 @@ func collapseCodeHitsDetailed(hits []Hit, topK, maxPerFile int) ([]Hit, int, boo
 		out = append(out, h)
 	}
 	return out, omittedCap, moreAfterTopK
+}
+
+const (
+	archivePathScoreMultiplier = 0.85
+	minPassageDedupRunes       = 80
+)
+
+func boolPtr(v bool) *bool {
+	return &v
+}
+
+func effectiveDedupeContent(p *bool) bool {
+	if p == nil {
+		return true
+	}
+	return *p
+}
+
+func dedupeOverfetchTopK(topK int) int {
+	if topK >= 200 {
+		return topK
+	}
+	return min(max(topK*3, topK+16), 200)
+}
+
+// IsArchiveOrMirrorPath reports whether p resides inside a mirror/archive
+// directory segment (sources/, historical/, archive/, archives/, vendor/,
+// third_party/, snapshots/).
+func IsArchiveOrMirrorPath(p string) bool {
+	return isArchiveOrMirrorPath(p)
+}
+
+// isArchiveOrMirrorPath reports whether p resides inside a mirror/archive
+// directory segment (sources/, historical/, archive/, archives/, vendor/,
+// third_party/, snapshots/), matching both leading and nested segments
+// case-insensitively on a slash-normalized path.
+func isArchiveOrMirrorPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), `\`, "/"))
+	norm = strings.TrimPrefix(norm, "./")
+	norm = strings.TrimPrefix(norm, "/")
+	lastSlash := strings.LastIndexByte(norm, '/')
+	if lastSlash < 0 {
+		return false
+	}
+	for _, seg := range strings.Split(norm[:lastSlash], "/") {
+		switch seg {
+		case "sources", "historical", "archive", "archives", "vendor", "third_party", "snapshots":
+			return true
+		}
+	}
+	return false
+}
+
+func isProsePath(p string) bool {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(p))) {
+	case ".md", ".mdx", ".markdown", ".txt", ".rst", ".tex", ".org", ".adoc":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizedPassageHash(path, passage string) string {
+	if utf8.RuneCountInString(passage) < minPassageDedupRunes {
+		return ""
+	}
+	if !isProsePath(path) {
+		norm := strings.TrimSpace(strings.ReplaceAll(passage, "\r\n", "\n"))
+		if utf8.RuneCountInString(norm) < minPassageDedupRunes {
+			return ""
+		}
+		sum := sha256.Sum256([]byte("code\x00" + norm))
+		return hex.EncodeToString(sum[:16])
+	}
+	var b strings.Builder
+	b.Grow(len(passage))
+	inSpace := true
+	runeCount := 0
+	for _, r := range passage {
+		if unicode.IsSpace(r) {
+			if !inSpace {
+				b.WriteByte(' ')
+				runeCount++
+				inSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		runeCount++
+		inSpace = false
+	}
+	norm := b.String()
+	if strings.HasSuffix(norm, " ") {
+		norm = norm[:len(norm)-1]
+		runeCount--
+	}
+	if runeCount < minPassageDedupRunes {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("prose\x00" + norm))
+	return hex.EncodeToString(sum[:16])
+}
+
+func applyArchiveDownWeight(hits []Hit) {
+	for i := range hits {
+		if hits[i].Source == "repo" && isArchiveOrMirrorPath(hits[i].Path) {
+			if hits[i].Score > 0 {
+				hits[i].Score *= archivePathScoreMultiplier
+			} else if hits[i].Score < 0 {
+				hits[i].Score /= archivePathScoreMultiplier
+			}
+		}
+	}
+}
+
+func sortCodeHits(hits []Hit) {
+	sort.SliceStable(hits, func(i, j int) bool {
+		if hits[i].Score != hits[j].Score {
+			return hits[i].Score > hits[j].Score
+		}
+		if hits[i].Path != hits[j].Path {
+			return hits[i].Path < hits[j].Path
+		}
+		return hits[i].StartLine < hits[j].StartLine
+	})
+}
+
+func dedupeCodeHits(hits []Hit, usePassageHash bool) ([]Hit, int) {
+	if len(hits) <= 1 {
+		return hits, 0
+	}
+	seenContent := make(map[string]int, len(hits))
+	var seenPassage map[string]int
+	if usePassageHash {
+		seenPassage = make(map[string]int, len(hits))
+	}
+	deduped := make([]Hit, 0, len(hits))
+	omitted := 0
+	for _, h := range hits {
+		if h.Source != "repo" {
+			deduped = append(deduped, h)
+			continue
+		}
+		ch := h.contentHash
+		var ph string
+		if usePassageHash {
+			ph = normalizedPassageHash(h.Path, h.Passage)
+		}
+		prevIdx := -1
+		if ch != "" {
+			if idx, ok := seenContent[ch]; ok {
+				prevIdx = idx
+			}
+		}
+		if prevIdx < 0 && ph != "" {
+			if idx, ok := seenPassage[ph]; ok {
+				prevIdx = idx
+			}
+		}
+		if prevIdx >= 0 {
+			omitted++
+			prev := deduped[prevIdx]
+			prevArchive := isArchiveOrMirrorPath(prev.Path)
+			curArchive := isArchiveOrMirrorPath(h.Path)
+			if prevArchive && !curArchive {
+				bestScore := prev.Score
+				if h.Score > bestScore {
+					bestScore = h.Score
+				}
+				dups := append([]string(nil), prev.DuplicatePaths...)
+				if prev.Path != "" && prev.Path != h.Path {
+					dups = appendUniqueString(dups, prev.Path)
+				}
+				for _, dp := range h.DuplicatePaths {
+					if dp != "" && dp != h.Path {
+						dups = appendUniqueString(dups, dp)
+					}
+				}
+				h.Score = bestScore
+				h.DuplicatePaths = dups
+				deduped[prevIdx] = h
+			} else {
+				if h.Score > prev.Score {
+					deduped[prevIdx].Score = h.Score
+				}
+				if h.Path != "" && deduped[prevIdx].Path != h.Path {
+					deduped[prevIdx].DuplicatePaths = appendUniqueString(deduped[prevIdx].DuplicatePaths, h.Path)
+				}
+				for _, dp := range h.DuplicatePaths {
+					if dp != "" && dp != deduped[prevIdx].Path {
+						deduped[prevIdx].DuplicatePaths = appendUniqueString(deduped[prevIdx].DuplicatePaths, dp)
+					}
+				}
+			}
+			if ch != "" {
+				if _, ok := seenContent[ch]; !ok {
+					seenContent[ch] = prevIdx
+				}
+			}
+			if ph != "" {
+				if _, ok := seenPassage[ph]; !ok {
+					seenPassage[ph] = prevIdx
+				}
+			}
+			continue
+		}
+		idx := len(deduped)
+		deduped = append(deduped, h)
+		if ch != "" {
+			seenContent[ch] = idx
+		}
+		if ph != "" {
+			seenPassage[ph] = idx
+		}
+	}
+	return deduped, omitted
+}
+
+func finalizeCodeHits(hits []Hit, topK int, dedupeContent, usePassageHash, skipArchivePenalty bool) ([]Hit, int, bool) {
+	if !skipArchivePenalty {
+		applyArchiveDownWeight(hits)
+	}
+	sortCodeHits(hits)
+	omittedDedup := 0
+	if dedupeContent && len(hits) > 1 {
+		hits, omittedDedup = dedupeCodeHits(hits, usePassageHash)
+		if omittedDedup > 0 {
+			sortCodeHits(hits)
+		}
+	}
+	moreAfterTopK := false
+	if topK > 0 && len(hits) > topK {
+		hits = hits[:topK]
+		moreAfterTopK = true
+	}
+	for i := range hits {
+		hits[i].Rank = i + 1
+	}
+	return hits, omittedDedup, moreAfterTopK
 }
 
 func normalizeTopDirFilter(raw string) string {

@@ -604,6 +604,11 @@ func (e *Engine) boostSingleIdentifierDefs(
 		return hits
 	}
 	sort.Slice(defs, func(i, j int) bool {
+		iArch := isArchiveOrMirrorPath(defs[i].doc.Path)
+		jArch := isArchiveOrMirrorPath(defs[j].doc.Path)
+		if iArch != jArch {
+			return !iArch
+		}
 		if defs[i].score != defs[j].score {
 			return defs[i].score > defs[j].score
 		}
@@ -771,6 +776,9 @@ func (e *Engine) fetchRepoChunkForLine(
 		ChunkOrdinal: &ord,
 		ChunkCount:   bestDoc.Meta.ChunkCount,
 		UpdatedAt:    formatUnix(bestDoc.Meta.UpdatedAt),
+	}
+	if strings.TrimSpace(bestDoc.Body) != "" {
+		h.contentHash = contentBodyHash(bestDoc.Body)
 	}
 	applyHitBodyFormat(&h, bestDoc.Body, bestDoc.Meta.StartLine, bestDoc.Path, query, repoSpec, df)
 	if h.Symbol == "" {
