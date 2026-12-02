@@ -2,7 +2,7 @@
 
 End-to-end LLM-in-the-loop coding and SRE agent evaluations measuring **`treedb-repo-mcp` (`0.9.0`)** with exact API token accounting (no synthetic `len/4` estimates), Harbor ATIF-v1.6 trajectory logging, and incremental `--resume` caching.
 
-Raw machine-readable results: [`results.json`](results.json) · Runner: [`run_agent_evals.py`](run_agent_evals.py) · Harbor DinD adapter: [`harbor_adapter/treedb_harbor_agent.py`](harbor_adapter/treedb_harbor_agent.py).
+Raw machine-readable results: [`results.json`](results.json) · Runner: [`run_agent_evals.py`](run_agent_evals.py) · Harbor DinD adapter: [`harbor_adapter/treedb_harbor_agent.py`](harbor_adapter/treedb_harbor_agent.py) · 3-Model × 4-Suite `--code-only` (`N=20`) scorecards: [`fast5/README.md`](fast5/README.md).
 
 ## Experimental Arms
 

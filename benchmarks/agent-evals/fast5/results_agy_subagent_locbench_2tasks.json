@@ -1,0 +1,67 @@
+{
+  "scipy__scipy-5647": {
+    "task_id": "scipy__scipy-5647",
+    "repo": "scipy/scipy",
+    "repo_slug": "scipy__scipy__ccb338fa05",
+    "predicted_files": [
+      "scipy/spatial/ckdtree/src/query.cxx"
+    ],
+    "gold_files": [
+      "benchmarks/benchmarks/spatial.py",
+      "scipy/spatial/ckdtree.pyx",
+      "scipy/spatial/ckdtree/src/build.cxx",
+      "scipy/spatial/ckdtree/src/ckdtree_decl.h",
+      "scipy/spatial/ckdtree/src/ckdtree_methods.h",
+      "scipy/spatial/ckdtree/src/count_neighbors.cxx",
+      "scipy/spatial/ckdtree/src/query.cxx",
+      "scipy/spatial/ckdtree/src/query_ball_point.cxx",
+      "scipy/spatial/ckdtree/src/query_ball_tree.cxx",
+      "scipy/spatial/ckdtree/src/query_pairs.cxx",
+      "scipy/spatial/ckdtree/src/sparse_distances.cxx"
+    ],
+    "grade": {
+      "score": 0.1667,
+      "pass": false,
+      "precision": 1.0,
+      "file_recall": 0.0909,
+      "file_f1": 0.1667,
+      "exact_all_files": false,
+      "symbol_recall": 0.0,
+      "n_gold_files": 11,
+      "n_pred_files": 1,
+      "n_matched": 1
+    }
+  },
+  "scikit-learn__scikit-learn-24076": {
+    "task_id": "scikit-learn__scikit-learn-24076",
+    "repo": "scikit-learn/scikit-learn",
+    "repo_slug": "scikit-learn__scikit-learn__30bf6f39a7",
+    "predicted_files": [
+      "sklearn/neighbors/_classification.py"
+    ],
+    "gold_files": [
+      ".gitignore",
+      "doc/whats_new/v1.3.rst",
+      "setup.cfg",
+      "setup.py",
+      "sklearn/metrics/_pairwise_distances_reduction/__init__.py",
+      "sklearn/metrics/_pairwise_distances_reduction/_argkmin.pyx.tp",
+      "sklearn/metrics/_pairwise_distances_reduction/_argkmin_classmode.pyx.tp",
+      "sklearn/metrics/_pairwise_distances_reduction/_dispatcher.py",
+      "sklearn/neighbors/_base.py",
+      "sklearn/neighbors/_classification.py"
+    ],
+    "grade": {
+      "score": 0.1818,
+      "pass": false,
+      "precision": 1.0,
+      "file_recall": 0.1,
+      "file_f1": 0.1818,
+      "exact_all_files": false,
+      "symbol_recall": 0.0,
+      "n_gold_files": 10,
+      "n_pred_files": 1,
+      "n_matched": 1
+    }
+  }
+}

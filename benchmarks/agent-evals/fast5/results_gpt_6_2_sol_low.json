@@ -1,0 +1,1646 @@
+{
+  "meta": {
+    "harness": "codex-cli",
+    "model": "gpt-6.2-sol",
+    "reasoning_effort": "low",
+    "timestamp_utc": "2026-12-02T18:25:45Z",
+    "locbench_v1_treedb_commit": "811876eaf9b7400f70fa89abb6fc8d71241888ca",
+    "note": "Suites codescalebench/swebench_pro_hard/swe_polybench from v12; locbench_v1 TreeDB arm re-run on merged main 811876e."
+  },
+  "suites": {
+    "codescalebench": {
+      "vanilla": {
+        "ccx-migration-289": {
+          "task_id": "ccx-migration-289",
+          "repo": "sg-evals/bazel--8.0.0",
+          "metrics": {
+            "prompt_tokens": 163134,
+            "cached_input_tokens": 132608,
+            "uncached_input_tokens": 30526,
+            "cache_write_tokens": 0,
+            "output_tokens": 5769,
+            "reasoning_output_tokens": 71,
+            "total_tokens": 168903,
+            "turns": 1,
+            "tool_calls": 6,
+            "treedb_tool_calls": 0,
+            "shell_calls": 6,
+            "wall_s": 130.202,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 6
+            },
+            "tool_bytes": {
+              "shell": 47016
+            }
+          },
+          "grade": {
+            "score": 0.5317,
+            "pass": true,
+            "file_f1": 0.5714,
+            "file_recall": 0.9231,
+            "symbol_recall": 0.8889,
+            "chain_recall": 0.0,
+            "error": ""
+          }
+        },
+        "ccx-crossorg-295": {
+          "task_id": "ccx-crossorg-295",
+          "repo": "sg-evals/cockroach--v24.3.0",
+          "metrics": {
+            "prompt_tokens": 313593,
+            "cached_input_tokens": 269184,
+            "uncached_input_tokens": 44409,
+            "cache_write_tokens": 0,
+            "output_tokens": 6260,
+            "reasoning_output_tokens": 41,
+            "total_tokens": 319853,
+            "turns": 1,
+            "tool_calls": 9,
+            "treedb_tool_calls": 0,
+            "shell_calls": 9,
+            "wall_s": 143.976,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 9
+            },
+            "tool_bytes": {
+              "shell": 80393
+            }
+          },
+          "grade": {
+            "score": 0.4116,
+            "pass": false,
+            "file_f1": 0.6047,
+            "file_recall": 1.0,
+            "symbol_recall": 0.5152,
+            "chain_recall": 0.3077,
+            "error": ""
+          }
+        },
+        "ccx-crossorg-288": {
+          "task_id": "ccx-crossorg-288",
+          "repo": "sg-evals/beam--v2.62.0",
+          "metrics": {
+            "prompt_tokens": 108097,
+            "cached_input_tokens": 81408,
+            "uncached_input_tokens": 26689,
+            "cache_write_tokens": 0,
+            "output_tokens": 2970,
+            "reasoning_output_tokens": 49,
+            "total_tokens": 111067,
+            "turns": 1,
+            "tool_calls": 4,
+            "treedb_tool_calls": 0,
+            "shell_calls": 4,
+            "wall_s": 71.129,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 4
+            },
+            "tool_bytes": {
+              "shell": 37884
+            }
+          },
+          "grade": {
+            "score": 0.729,
+            "pass": true,
+            "file_f1": 0.6486,
+            "file_recall": 0.6316,
+            "symbol_recall": 0.6923,
+            "chain_recall": 0.0,
+            "error": ""
+          }
+        },
+        "ccx-platform-291": {
+          "task_id": "ccx-platform-291",
+          "repo": "sg-evals/elasticsearch--v8.17.0",
+          "metrics": {
+            "prompt_tokens": 194093,
+            "cached_input_tokens": 164224,
+            "uncached_input_tokens": 29869,
+            "cache_write_tokens": 0,
+            "output_tokens": 7253,
+            "reasoning_output_tokens": 93,
+            "total_tokens": 201346,
+            "turns": 1,
+            "tool_calls": 8,
+            "treedb_tool_calls": 0,
+            "shell_calls": 8,
+            "wall_s": 160.451,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 8
+            },
+            "tool_bytes": {
+              "shell": 53028
+            }
+          },
+          "grade": {
+            "score": 0.5511,
+            "pass": true,
+            "file_f1": 0.4675,
+            "file_recall": 0.9474,
+            "symbol_recall": 0.9474,
+            "chain_recall": 0.0,
+            "error": ""
+          }
+        },
+        "ccx-compliance-286": {
+          "task_id": "ccx-compliance-286",
+          "repo": "sg-evals/tidb--v8.5.0",
+          "metrics": {
+            "prompt_tokens": 215557,
+            "cached_input_tokens": 178048,
+            "uncached_input_tokens": 37509,
+            "cache_write_tokens": 0,
+            "output_tokens": 5592,
+            "reasoning_output_tokens": 74,
+            "total_tokens": 221149,
+            "turns": 1,
+            "tool_calls": 7,
+            "treedb_tool_calls": 0,
+            "shell_calls": 7,
+            "wall_s": 125.179,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 7
+            },
+            "tool_bytes": {
+              "shell": 65716
+            }
+          },
+          "grade": {
+            "score": 0.7617,
+            "pass": true,
+            "file_f1": 0.9286,
+            "file_recall": 0.8667,
+            "symbol_recall": 0.8,
+            "chain_recall": 0.8182,
+            "error": ""
+          }
+        }
+      },
+      "treedb": {
+        "ccx-compliance-286": {
+          "task_id": "ccx-compliance-286",
+          "repo": "sg-evals/tidb--v8.5.0",
+          "metrics": {
+            "prompt_tokens": 97215,
+            "cached_input_tokens": 61056,
+            "uncached_input_tokens": 36159,
+            "cache_write_tokens": 0,
+            "output_tokens": 3577,
+            "reasoning_output_tokens": 32,
+            "total_tokens": 100792,
+            "turns": 1,
+            "tool_calls": 5,
+            "treedb_tool_calls": 5,
+            "shell_calls": 0,
+            "wall_s": 81.868,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:phrase_search": 1,
+              "mcp:find_symbol": 1,
+              "mcp:code_graph": 1,
+              "mcp:search_code": 1,
+              "mcp:get_file_context": 1
+            },
+            "tool_bytes": {
+              "mcp:phrase_search": 13481,
+              "mcp:find_symbol": 7540,
+              "mcp:code_graph": 17794,
+              "mcp:search_code": 5743,
+              "mcp:get_file_context": 17063
+            }
+          },
+          "grade": {
+            "score": 0.764,
+            "pass": true,
+            "file_f1": 0.9286,
+            "file_recall": 0.8667,
+            "symbol_recall": 0.7,
+            "chain_recall": 0.7273,
+            "error": ""
+          }
+        },
+        "ccx-platform-291": {
+          "task_id": "ccx-platform-291",
+          "repo": "sg-evals/elasticsearch--v8.17.0",
+          "metrics": {
+            "prompt_tokens": 128386,
+            "cached_input_tokens": 73088,
+            "uncached_input_tokens": 55298,
+            "cache_write_tokens": 0,
+            "output_tokens": 3880,
+            "reasoning_output_tokens": 18,
+            "total_tokens": 132266,
+            "turns": 1,
+            "tool_calls": 6,
+            "treedb_tool_calls": 6,
+            "shell_calls": 0,
+            "wall_s": 90.258,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:search_code": 2,
+              "mcp:find_symbol": 1,
+              "mcp:phrase_search": 1,
+              "mcp:code_graph": 1,
+              "mcp:get_file_context": 1
+            },
+            "tool_bytes": {
+              "mcp:search_code": 17415,
+              "mcp:find_symbol": 5574,
+              "mcp:phrase_search": 7910,
+              "mcp:code_graph": 23148,
+              "mcp:get_file_context": 15966
+            }
+          },
+          "grade": {
+            "score": 0.6389,
+            "pass": true,
+            "file_f1": 0.766,
+            "file_recall": 0.9474,
+            "symbol_recall": 0.9474,
+            "chain_recall": 0.0,
+            "error": ""
+          }
+        },
+        "ccx-migration-289": {
+          "task_id": "ccx-migration-289",
+          "repo": "sg-evals/bazel--8.0.0",
+          "metrics": {
+            "prompt_tokens": 145194,
+            "cached_input_tokens": 120064,
+            "uncached_input_tokens": 25130,
+            "cache_write_tokens": 0,
+            "output_tokens": 4481,
+            "reasoning_output_tokens": 69,
+            "total_tokens": 149675,
+            "turns": 1,
+            "tool_calls": 6,
+            "treedb_tool_calls": 6,
+            "shell_calls": 0,
+            "wall_s": 104.517,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:search_code": 1,
+              "mcp:find_symbol": 1,
+              "mcp:phrase_search": 2,
+              "mcp:code_graph": 1,
+              "mcp:get_file_context": 1
+            },
+            "tool_bytes": {
+              "mcp:search_code": 4060,
+              "mcp:find_symbol": 12335,
+              "mcp:phrase_search": 7127,
+              "mcp:code_graph": 22609,
+              "mcp:get_file_context": 16505
+            }
+          },
+          "grade": {
+            "score": 0.5714,
+            "pass": true,
+            "file_f1": 0.619,
+            "file_recall": 1.0,
+            "symbol_recall": 0.8889,
+            "chain_recall": 0.0,
+            "error": ""
+          }
+        },
+        "ccx-crossorg-288": {
+          "task_id": "ccx-crossorg-288",
+          "repo": "sg-evals/beam--v2.62.0",
+          "metrics": {
+            "prompt_tokens": 216913,
+            "cached_input_tokens": 152192,
+            "uncached_input_tokens": 64721,
+            "cache_write_tokens": 0,
+            "output_tokens": 4517,
+            "reasoning_output_tokens": 72,
+            "total_tokens": 221430,
+            "turns": 1,
+            "tool_calls": 10,
+            "treedb_tool_calls": 7,
+            "shell_calls": 3,
+            "wall_s": 109.326,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:search_code": 2,
+              "mcp:phrase_search": 1,
+              "mcp:find_symbol": 2,
+              "mcp:code_graph": 1,
+              "shell": 3,
+              "mcp:get_file_context": 1
+            },
+            "tool_bytes": {
+              "mcp:search_code": 5908,
+              "mcp:phrase_search": 7381,
+              "mcp:find_symbol": 18901,
+              "mcp:code_graph": 22664,
+              "shell": 17943,
+              "mcp:get_file_context": 17982
+            }
+          },
+          "grade": {
+            "score": 0.7755,
+            "pass": true,
+            "file_f1": 0.6341,
+            "file_recall": 0.6842,
+            "symbol_recall": 0.8462,
+            "chain_recall": 0.0,
+            "error": ""
+          }
+        },
+        "ccx-crossorg-295": {
+          "task_id": "ccx-crossorg-295",
+          "repo": "sg-evals/cockroach--v24.3.0",
+          "metrics": {
+            "prompt_tokens": 190203,
+            "cached_input_tokens": 143360,
+            "uncached_input_tokens": 46843,
+            "cache_write_tokens": 0,
+            "output_tokens": 6915,
+            "reasoning_output_tokens": 198,
+            "total_tokens": 197118,
+            "turns": 1,
+            "tool_calls": 7,
+            "treedb_tool_calls": 6,
+            "shell_calls": 1,
+            "wall_s": 154.353,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:search_code": 1,
+              "mcp:find_symbol": 2,
+              "mcp:phrase_search": 1,
+              "mcp:code_graph": 1,
+              "mcp:get_file_context": 1,
+              "shell": 1
+            },
+            "tool_bytes": {
+              "mcp:search_code": 3419,
+              "mcp:find_symbol": 29396,
+              "mcp:phrase_search": 338,
+              "mcp:code_graph": 16563,
+              "mcp:get_file_context": 18832,
+              "shell": 41
+            }
+          },
+          "grade": {
+            "score": 0.5195,
+            "pass": true,
+            "file_f1": 0.6667,
+            "file_recall": 1.0,
+            "symbol_recall": 0.4545,
+            "chain_recall": 0.7692,
+            "error": ""
+          }
+        }
+      }
+    },
+    "swebench_pro_hard": {
+      "vanilla": {
+        "instance_flipt-io__flipt-3d5a345f94c2adc8a0eaa102c189c08ad4c0f8e8": {
+          "task_id": "instance_flipt-io__flipt-3d5a345f94c2adc8a0eaa102c189c08ad4c0f8e8",
+          "repo": "flipt-io/flipt",
+          "metrics": {
+            "prompt_tokens": 190919,
+            "cached_input_tokens": 155392,
+            "uncached_input_tokens": 35527,
+            "cache_write_tokens": 0,
+            "output_tokens": 1182,
+            "reasoning_output_tokens": 126,
+            "total_tokens": 192101,
+            "turns": 1,
+            "tool_calls": 6,
+            "treedb_tool_calls": 0,
+            "shell_calls": 6,
+            "wall_s": 37.076,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 6
+            },
+            "tool_bytes": {
+              "shell": 60120
+            }
+          },
+          "grade": {
+            "score": 0.6667,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.5,
+            "file_f1": 0.6667,
+            "exact_all_files": false,
+            "symbol_recall": 0.3846,
+            "n_gold_files": 16,
+            "n_pred_files": 8,
+            "n_matched": 8
+          }
+        },
+        "instance_future-architect__vuls-ef2be3d6ea4c0a13674aaab08b182eca4e2b9a17-v264a82e2f4818e30f5a25e4da53b27ba119f62b5": {
+          "task_id": "instance_future-architect__vuls-ef2be3d6ea4c0a13674aaab08b182eca4e2b9a17-v264a82e2f4818e30f5a25e4da53b27ba119f62b5",
+          "repo": "future-architect/vuls",
+          "metrics": {
+            "prompt_tokens": 298867,
+            "cached_input_tokens": 253696,
+            "uncached_input_tokens": 45171,
+            "cache_write_tokens": 0,
+            "output_tokens": 1209,
+            "reasoning_output_tokens": 91,
+            "total_tokens": 300076,
+            "turns": 1,
+            "tool_calls": 6,
+            "treedb_tool_calls": 0,
+            "shell_calls": 6,
+            "wall_s": 40.782,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 6
+            },
+            "tool_bytes": {
+              "shell": 72156
+            }
+          },
+          "grade": {
+            "score": 0.6667,
+            "pass": true,
+            "precision": 0.6667,
+            "file_recall": 0.6667,
+            "file_f1": 0.6667,
+            "exact_all_files": false,
+            "symbol_recall": 0.5,
+            "n_gold_files": 6,
+            "n_pred_files": 6,
+            "n_matched": 4
+          }
+        },
+        "instance_navidrome__navidrome-bf2bcb12799b21069f137749e0c331f761d1f693": {
+          "task_id": "instance_navidrome__navidrome-bf2bcb12799b21069f137749e0c331f761d1f693",
+          "repo": "navidrome/navidrome",
+          "metrics": {
+            "prompt_tokens": 178899,
+            "cached_input_tokens": 145920,
+            "uncached_input_tokens": 32979,
+            "cache_write_tokens": 0,
+            "output_tokens": 1342,
+            "reasoning_output_tokens": 253,
+            "total_tokens": 180241,
+            "turns": 1,
+            "tool_calls": 6,
+            "treedb_tool_calls": 0,
+            "shell_calls": 6,
+            "wall_s": 39.777,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 6
+            },
+            "tool_bytes": {
+              "shell": 55413
+            }
+          },
+          "grade": {
+            "score": 0.8421,
+            "pass": true,
+            "precision": 0.8889,
+            "file_recall": 0.8,
+            "file_f1": 0.8421,
+            "exact_all_files": false,
+            "symbol_recall": 0.7647,
+            "n_gold_files": 10,
+            "n_pred_files": 9,
+            "n_matched": 8
+          }
+        },
+        "instance_tutao__tutanota-f373ac3808deefce8183dad8d16729839cc330c1-v2939aa9f4356f0dc9f523ee5ce19d09e08ab979b": {
+          "task_id": "instance_tutao__tutanota-f373ac3808deefce8183dad8d16729839cc330c1-v2939aa9f4356f0dc9f523ee5ce19d09e08ab979b",
+          "repo": "tutao/tutanota",
+          "metrics": {
+            "prompt_tokens": 261391,
+            "cached_input_tokens": 219392,
+            "uncached_input_tokens": 41999,
+            "cache_write_tokens": 0,
+            "output_tokens": 1773,
+            "reasoning_output_tokens": 236,
+            "total_tokens": 263164,
+            "turns": 1,
+            "tool_calls": 8,
+            "treedb_tool_calls": 0,
+            "shell_calls": 8,
+            "wall_s": 52.556,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 8
+            },
+            "tool_bytes": {
+              "shell": 92715
+            }
+          },
+          "grade": {
+            "score": 0.9412,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.8889,
+            "file_f1": 0.9412,
+            "exact_all_files": false,
+            "symbol_recall": 0.8889,
+            "n_gold_files": 9,
+            "n_pred_files": 8,
+            "n_matched": 8
+          }
+        },
+        "instance_ansible__ansible-d33bedc48fdd933b5abd65a77c081876298e2f07-v0f01c69f1e2528b935359cfe578530722bca2c59": {
+          "task_id": "instance_ansible__ansible-d33bedc48fdd933b5abd65a77c081876298e2f07-v0f01c69f1e2528b935359cfe578530722bca2c59",
+          "repo": "ansible/ansible",
+          "metrics": {
+            "prompt_tokens": 100971,
+            "cached_input_tokens": 75008,
+            "uncached_input_tokens": 25963,
+            "cache_write_tokens": 0,
+            "output_tokens": 737,
+            "reasoning_output_tokens": 73,
+            "total_tokens": 101708,
+            "turns": 1,
+            "tool_calls": 4,
+            "treedb_tool_calls": 0,
+            "shell_calls": 4,
+            "wall_s": 24.162,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 4
+            },
+            "tool_bytes": {
+              "shell": 35385
+            }
+          },
+          "grade": {
+            "score": 0.4444,
+            "pass": false,
+            "precision": 1.0,
+            "file_recall": 0.2857,
+            "file_f1": 0.4444,
+            "exact_all_files": false,
+            "symbol_recall": 0.1429,
+            "n_gold_files": 7,
+            "n_pred_files": 2,
+            "n_matched": 2
+          }
+        }
+      },
+      "treedb": {
+        "instance_navidrome__navidrome-bf2bcb12799b21069f137749e0c331f761d1f693": {
+          "task_id": "instance_navidrome__navidrome-bf2bcb12799b21069f137749e0c331f761d1f693",
+          "repo": "navidrome/navidrome",
+          "metrics": {
+            "prompt_tokens": 93628,
+            "cached_input_tokens": 42752,
+            "uncached_input_tokens": 50876,
+            "cache_write_tokens": 0,
+            "output_tokens": 1005,
+            "reasoning_output_tokens": 105,
+            "total_tokens": 94633,
+            "turns": 1,
+            "tool_calls": 5,
+            "treedb_tool_calls": 5,
+            "shell_calls": 0,
+            "wall_s": 32.745,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:find_symbol": 1,
+              "mcp:phrase_search": 1,
+              "mcp:code_graph": 1,
+              "mcp:search_code": 1,
+              "mcp:get_file_context": 1
+            },
+            "tool_bytes": {
+              "mcp:find_symbol": 11114,
+              "mcp:phrase_search": 5176,
+              "mcp:code_graph": 12934,
+              "mcp:search_code": 11138,
+              "mcp:get_file_context": 12464
+            }
+          },
+          "grade": {
+            "score": 0.8421,
+            "pass": true,
+            "precision": 0.8889,
+            "file_recall": 0.8,
+            "file_f1": 0.8421,
+            "exact_all_files": false,
+            "symbol_recall": 0.7059,
+            "n_gold_files": 10,
+            "n_pred_files": 9,
+            "n_matched": 8
+          }
+        },
+        "instance_ansible__ansible-d33bedc48fdd933b5abd65a77c081876298e2f07-v0f01c69f1e2528b935359cfe578530722bca2c59": {
+          "task_id": "instance_ansible__ansible-d33bedc48fdd933b5abd65a77c081876298e2f07-v0f01c69f1e2528b935359cfe578530722bca2c59",
+          "repo": "ansible/ansible",
+          "metrics": {
+            "prompt_tokens": 89367,
+            "cached_input_tokens": 72448,
+            "uncached_input_tokens": 16919,
+            "cache_write_tokens": 0,
+            "output_tokens": 650,
+            "reasoning_output_tokens": 18,
+            "total_tokens": 90017,
+            "turns": 1,
+            "tool_calls": 4,
+            "treedb_tool_calls": 4,
+            "shell_calls": 0,
+            "wall_s": 24.283,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:phrase_search": 1,
+              "mcp:find_symbol": 1,
+              "mcp:code_graph": 1,
+              "mcp:get_file_context": 1
+            },
+            "tool_bytes": {
+              "mcp:phrase_search": 5835,
+              "mcp:find_symbol": 8891,
+              "mcp:code_graph": 12609,
+              "mcp:get_file_context": 14691
+            }
+          },
+          "grade": {
+            "score": 0.4444,
+            "pass": false,
+            "precision": 1.0,
+            "file_recall": 0.2857,
+            "file_f1": 0.4444,
+            "exact_all_files": false,
+            "symbol_recall": 0.2857,
+            "n_gold_files": 7,
+            "n_pred_files": 2,
+            "n_matched": 2
+          }
+        },
+        "instance_future-architect__vuls-ef2be3d6ea4c0a13674aaab08b182eca4e2b9a17-v264a82e2f4818e30f5a25e4da53b27ba119f62b5": {
+          "task_id": "instance_future-architect__vuls-ef2be3d6ea4c0a13674aaab08b182eca4e2b9a17-v264a82e2f4818e30f5a25e4da53b27ba119f62b5",
+          "repo": "future-architect/vuls",
+          "metrics": {
+            "prompt_tokens": 121101,
+            "cached_input_tokens": 102784,
+            "uncached_input_tokens": 18317,
+            "cache_write_tokens": 0,
+            "output_tokens": 882,
+            "reasoning_output_tokens": 78,
+            "total_tokens": 121983,
+            "turns": 1,
+            "tool_calls": 5,
+            "treedb_tool_calls": 5,
+            "shell_calls": 0,
+            "wall_s": 29.621,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:phrase_search": 2,
+              "mcp:find_symbol": 1,
+              "mcp:code_graph": 1,
+              "mcp:get_file_context": 1
+            },
+            "tool_bytes": {
+              "mcp:phrase_search": 6430,
+              "mcp:find_symbol": 8952,
+              "mcp:code_graph": 11998,
+              "mcp:get_file_context": 14318
+            }
+          },
+          "grade": {
+            "score": 0.7273,
+            "pass": true,
+            "precision": 0.8,
+            "file_recall": 0.6667,
+            "file_f1": 0.7273,
+            "exact_all_files": false,
+            "symbol_recall": 0.5,
+            "n_gold_files": 6,
+            "n_pred_files": 5,
+            "n_matched": 4
+          }
+        },
+        "instance_flipt-io__flipt-3d5a345f94c2adc8a0eaa102c189c08ad4c0f8e8": {
+          "task_id": "instance_flipt-io__flipt-3d5a345f94c2adc8a0eaa102c189c08ad4c0f8e8",
+          "repo": "flipt-io/flipt",
+          "metrics": {
+            "prompt_tokens": 115124,
+            "cached_input_tokens": 62080,
+            "uncached_input_tokens": 53044,
+            "cache_write_tokens": 0,
+            "output_tokens": 784,
+            "reasoning_output_tokens": 0,
+            "total_tokens": 115908,
+            "turns": 1,
+            "tool_calls": 6,
+            "treedb_tool_calls": 6,
+            "shell_calls": 0,
+            "wall_s": 27.028,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:phrase_search": 2,
+              "mcp:search_code": 1,
+              "mcp:find_symbol": 1,
+              "mcp:code_graph": 1,
+              "mcp:get_file_context": 1
+            },
+            "tool_bytes": {
+              "mcp:phrase_search": 6823,
+              "mcp:search_code": 3678,
+              "mcp:find_symbol": 4807,
+              "mcp:code_graph": 10880,
+              "mcp:get_file_context": 11142
+            }
+          },
+          "grade": {
+            "score": 0.6667,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.5,
+            "file_f1": 0.6667,
+            "exact_all_files": false,
+            "symbol_recall": 0.3846,
+            "n_gold_files": 16,
+            "n_pred_files": 8,
+            "n_matched": 8
+          }
+        },
+        "instance_tutao__tutanota-f373ac3808deefce8183dad8d16729839cc330c1-v2939aa9f4356f0dc9f523ee5ce19d09e08ab979b": {
+          "task_id": "instance_tutao__tutanota-f373ac3808deefce8183dad8d16729839cc330c1-v2939aa9f4356f0dc9f523ee5ce19d09e08ab979b",
+          "repo": "tutao/tutanota",
+          "metrics": {
+            "prompt_tokens": 120184,
+            "cached_input_tokens": 87040,
+            "uncached_input_tokens": 33144,
+            "cache_write_tokens": 0,
+            "output_tokens": 1152,
+            "reasoning_output_tokens": 52,
+            "total_tokens": 121336,
+            "turns": 1,
+            "tool_calls": 6,
+            "treedb_tool_calls": 6,
+            "shell_calls": 0,
+            "wall_s": 36.032,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:phrase_search": 2,
+              "mcp:search_code": 1,
+              "mcp:find_symbol": 1,
+              "mcp:code_graph": 1,
+              "mcp:get_file_context": 1
+            },
+            "tool_bytes": {
+              "mcp:phrase_search": 11345,
+              "mcp:search_code": 4450,
+              "mcp:find_symbol": 4220,
+              "mcp:code_graph": 12710,
+              "mcp:get_file_context": 17998
+            }
+          },
+          "grade": {
+            "score": 0.9412,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.8889,
+            "file_f1": 0.9412,
+            "exact_all_files": false,
+            "symbol_recall": 0.8889,
+            "n_gold_files": 9,
+            "n_pred_files": 8,
+            "n_matched": 8
+          }
+        }
+      }
+    },
+    "swe_polybench": {
+      "vanilla": {
+        "apolloconfig__apollo-4464": {
+          "task_id": "apolloconfig__apollo-4464",
+          "repo": "apolloconfig/apollo",
+          "metrics": {
+            "prompt_tokens": 127734,
+            "cached_input_tokens": 68480,
+            "uncached_input_tokens": 59254,
+            "cache_write_tokens": 0,
+            "output_tokens": 902,
+            "reasoning_output_tokens": 19,
+            "total_tokens": 128636,
+            "turns": 1,
+            "tool_calls": 4,
+            "treedb_tool_calls": 0,
+            "shell_calls": 4,
+            "wall_s": 29.971,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 4
+            },
+            "tool_bytes": {
+              "shell": 407050
+            }
+          },
+          "grade": {
+            "score": 0.75,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.6,
+            "file_f1": 0.75,
+            "exact_all_files": false,
+            "symbol_recall": 0.5714,
+            "n_gold_files": 15,
+            "n_pred_files": 9,
+            "n_matched": 9
+          }
+        },
+        "google__gson-2420": {
+          "task_id": "google__gson-2420",
+          "repo": "google/gson",
+          "metrics": {
+            "prompt_tokens": 122882,
+            "cached_input_tokens": 94592,
+            "uncached_input_tokens": 28290,
+            "cache_write_tokens": 0,
+            "output_tokens": 1078,
+            "reasoning_output_tokens": 134,
+            "total_tokens": 123960,
+            "turns": 1,
+            "tool_calls": 5,
+            "treedb_tool_calls": 0,
+            "shell_calls": 5,
+            "wall_s": 32.099,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 5
+            },
+            "tool_bytes": {
+              "shell": 29889
+            }
+          },
+          "grade": {
+            "score": 0.4,
+            "pass": false,
+            "precision": 0.5,
+            "file_recall": 0.3333,
+            "file_f1": 0.4,
+            "exact_all_files": false,
+            "symbol_recall": 0.5,
+            "n_gold_files": 9,
+            "n_pred_files": 6,
+            "n_matched": 3
+          }
+        },
+        "apache__dubbo-5356": {
+          "task_id": "apache__dubbo-5356",
+          "repo": "apache/dubbo",
+          "metrics": {
+            "prompt_tokens": 119689,
+            "cached_input_tokens": 91648,
+            "uncached_input_tokens": 28041,
+            "cache_write_tokens": 0,
+            "output_tokens": 1607,
+            "reasoning_output_tokens": 31,
+            "total_tokens": 121296,
+            "turns": 1,
+            "tool_calls": 4,
+            "treedb_tool_calls": 0,
+            "shell_calls": 4,
+            "wall_s": 41.937,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 4
+            },
+            "tool_bytes": {
+              "shell": 40225
+            }
+          },
+          "grade": {
+            "score": 0.9778,
+            "pass": true,
+            "precision": 0.9565,
+            "file_recall": 1.0,
+            "file_f1": 0.9778,
+            "exact_all_files": true,
+            "symbol_recall": 0.5714,
+            "n_gold_files": 22,
+            "n_pred_files": 23,
+            "n_matched": 22
+          }
+        },
+        "apache__rocketmq-5008": {
+          "task_id": "apache__rocketmq-5008",
+          "repo": "apache/rocketmq",
+          "metrics": {
+            "prompt_tokens": 84570,
+            "cached_input_tokens": 59776,
+            "uncached_input_tokens": 24794,
+            "cache_write_tokens": 0,
+            "output_tokens": 535,
+            "reasoning_output_tokens": 0,
+            "total_tokens": 85105,
+            "turns": 1,
+            "tool_calls": 3,
+            "treedb_tool_calls": 0,
+            "shell_calls": 3,
+            "wall_s": 21.943,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 3
+            },
+            "tool_bytes": {
+              "shell": 8206
+            }
+          },
+          "grade": {
+            "score": 0.25,
+            "pass": false,
+            "precision": 1.0,
+            "file_recall": 0.1429,
+            "file_f1": 0.25,
+            "exact_all_files": false,
+            "symbol_recall": 0.0,
+            "n_gold_files": 7,
+            "n_pred_files": 1,
+            "n_matched": 1
+          }
+        },
+        "sveltejs__svelte-1190": {
+          "task_id": "sveltejs__svelte-1190",
+          "repo": "sveltejs/svelte",
+          "metrics": {
+            "prompt_tokens": 130584,
+            "cached_input_tokens": 99968,
+            "uncached_input_tokens": 30616,
+            "cache_write_tokens": 0,
+            "output_tokens": 986,
+            "reasoning_output_tokens": 84,
+            "total_tokens": 131570,
+            "turns": 1,
+            "tool_calls": 5,
+            "treedb_tool_calls": 0,
+            "shell_calls": 5,
+            "wall_s": 30.693,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 5
+            },
+            "tool_bytes": {
+              "shell": 38842
+            }
+          },
+          "grade": {
+            "score": 0.6667,
+            "pass": true,
+            "precision": 0.6667,
+            "file_recall": 0.6667,
+            "file_f1": 0.6667,
+            "exact_all_files": false,
+            "symbol_recall": 1.0,
+            "n_gold_files": 6,
+            "n_pred_files": 6,
+            "n_matched": 4
+          }
+        }
+      },
+      "treedb": {
+        "apache__dubbo-5356": {
+          "task_id": "apache__dubbo-5356",
+          "repo": "apache/dubbo",
+          "metrics": {
+            "prompt_tokens": 129323,
+            "cached_input_tokens": 102528,
+            "uncached_input_tokens": 26795,
+            "cache_write_tokens": 0,
+            "output_tokens": 2042,
+            "reasoning_output_tokens": 56,
+            "total_tokens": 131365,
+            "turns": 1,
+            "tool_calls": 6,
+            "treedb_tool_calls": 6,
+            "shell_calls": 0,
+            "wall_s": 53.071,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:phrase_search": 2,
+              "mcp:find_symbol": 2,
+              "mcp:code_graph": 1,
+              "mcp:get_file_context": 1
+            },
+            "tool_bytes": {
+              "mcp:phrase_search": 13886,
+              "mcp:find_symbol": 33120,
+              "mcp:code_graph": 19092,
+              "mcp:get_file_context": 14592
+            }
+          },
+          "grade": {
+            "score": 0.9778,
+            "pass": true,
+            "precision": 0.9565,
+            "file_recall": 1.0,
+            "file_f1": 0.9778,
+            "exact_all_files": true,
+            "symbol_recall": 0.4286,
+            "n_gold_files": 22,
+            "n_pred_files": 23,
+            "n_matched": 22
+          }
+        },
+        "google__gson-2420": {
+          "task_id": "google__gson-2420",
+          "repo": "google/gson",
+          "metrics": {
+            "prompt_tokens": 87790,
+            "cached_input_tokens": 70912,
+            "uncached_input_tokens": 16878,
+            "cache_write_tokens": 0,
+            "output_tokens": 722,
+            "reasoning_output_tokens": 0,
+            "total_tokens": 88512,
+            "turns": 1,
+            "tool_calls": 4,
+            "treedb_tool_calls": 4,
+            "shell_calls": 0,
+            "wall_s": 25.279,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:phrase_search": 1,
+              "mcp:find_symbol": 1,
+              "mcp:code_graph": 1,
+              "mcp:get_file_context": 1
+            },
+            "tool_bytes": {
+              "mcp:phrase_search": 3933,
+              "mcp:find_symbol": 9041,
+              "mcp:code_graph": 6045,
+              "mcp:get_file_context": 6309
+            }
+          },
+          "grade": {
+            "score": 0.5,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.3333,
+            "file_f1": 0.5,
+            "exact_all_files": false,
+            "symbol_recall": 0.5,
+            "n_gold_files": 9,
+            "n_pred_files": 3,
+            "n_matched": 3
+          }
+        },
+        "sveltejs__svelte-1190": {
+          "task_id": "sveltejs__svelte-1190",
+          "repo": "sveltejs/svelte",
+          "metrics": {
+            "prompt_tokens": 90723,
+            "cached_input_tokens": 72960,
+            "uncached_input_tokens": 17763,
+            "cache_write_tokens": 0,
+            "output_tokens": 818,
+            "reasoning_output_tokens": 67,
+            "total_tokens": 91541,
+            "turns": 1,
+            "tool_calls": 4,
+            "treedb_tool_calls": 4,
+            "shell_calls": 0,
+            "wall_s": 26.684,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:find_symbol": 1,
+              "mcp:phrase_search": 1,
+              "mcp:code_graph": 1,
+              "mcp:get_file_context": 1
+            },
+            "tool_bytes": {
+              "mcp:find_symbol": 11052,
+              "mcp:phrase_search": 2568,
+              "mcp:code_graph": 12852,
+              "mcp:get_file_context": 14180
+            }
+          },
+          "grade": {
+            "score": 0.8333,
+            "pass": true,
+            "precision": 0.8333,
+            "file_recall": 0.8333,
+            "file_f1": 0.8333,
+            "exact_all_files": false,
+            "symbol_recall": 1.0,
+            "n_gold_files": 6,
+            "n_pred_files": 6,
+            "n_matched": 5
+          }
+        },
+        "apolloconfig__apollo-4464": {
+          "task_id": "apolloconfig__apollo-4464",
+          "repo": "apolloconfig/apollo",
+          "metrics": {
+            "prompt_tokens": 164688,
+            "cached_input_tokens": 142848,
+            "uncached_input_tokens": 21840,
+            "cache_write_tokens": 0,
+            "output_tokens": 1190,
+            "reasoning_output_tokens": 93,
+            "total_tokens": 165878,
+            "turns": 1,
+            "tool_calls": 7,
+            "treedb_tool_calls": 6,
+            "shell_calls": 1,
+            "wall_s": 36.917,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:find_symbol": 1,
+              "mcp:search_code": 1,
+              "mcp:phrase_search": 2,
+              "mcp:code_graph": 1,
+              "mcp:get_file_context": 1,
+              "shell": 1
+            },
+            "tool_bytes": {
+              "mcp:find_symbol": 9747,
+              "mcp:search_code": 6208,
+              "mcp:phrase_search": 12906,
+              "mcp:code_graph": 17772,
+              "mcp:get_file_context": 14371,
+              "shell": 166
+            }
+          },
+          "grade": {
+            "score": 0.75,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.6,
+            "file_f1": 0.75,
+            "exact_all_files": false,
+            "symbol_recall": 0.5714,
+            "n_gold_files": 15,
+            "n_pred_files": 9,
+            "n_matched": 9
+          }
+        },
+        "apache__rocketmq-5008": {
+          "task_id": "apache__rocketmq-5008",
+          "repo": "apache/rocketmq",
+          "metrics": {
+            "prompt_tokens": 125485,
+            "cached_input_tokens": 107392,
+            "uncached_input_tokens": 18093,
+            "cache_write_tokens": 0,
+            "output_tokens": 855,
+            "reasoning_output_tokens": 141,
+            "total_tokens": 126340,
+            "turns": 1,
+            "tool_calls": 6,
+            "treedb_tool_calls": 6,
+            "shell_calls": 0,
+            "wall_s": 29.091,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:search_code": 1,
+              "mcp:phrase_search": 2,
+              "mcp:find_symbol": 1,
+              "mcp:code_graph": 1,
+              "mcp:get_file_context": 1
+            },
+            "tool_bytes": {
+              "mcp:search_code": 375,
+              "mcp:phrase_search": 6803,
+              "mcp:find_symbol": 10786,
+              "mcp:code_graph": 16336,
+              "mcp:get_file_context": 5621
+            }
+          },
+          "grade": {
+            "score": 0.2222,
+            "pass": false,
+            "precision": 0.5,
+            "file_recall": 0.1429,
+            "file_f1": 0.2222,
+            "exact_all_files": false,
+            "symbol_recall": 0.125,
+            "n_gold_files": 7,
+            "n_pred_files": 2,
+            "n_matched": 1
+          }
+        }
+      }
+    },
+    "locbench_v1": {
+      "vanilla": {
+        "ctc-oss__fapolicy-analyzer-809": {
+          "task_id": "ctc-oss__fapolicy-analyzer-809",
+          "repo": "ctc-oss/fapolicy-analyzer",
+          "metrics": {
+            "prompt_tokens": 289283,
+            "cached_input_tokens": 226944,
+            "uncached_input_tokens": 62339,
+            "cache_write_tokens": 0,
+            "output_tokens": 1693,
+            "reasoning_output_tokens": 69,
+            "total_tokens": 290976,
+            "turns": 1,
+            "tool_calls": 8,
+            "treedb_tool_calls": 0,
+            "shell_calls": 8,
+            "wall_s": 55.547,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 8
+            },
+            "tool_bytes": {
+              "shell": 74460
+            }
+          },
+          "grade": {
+            "score": 0.88,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.7857,
+            "file_f1": 0.88,
+            "exact_all_files": false,
+            "symbol_recall": 0.5,
+            "n_gold_files": 14,
+            "n_pred_files": 11,
+            "n_matched": 11
+          }
+        },
+        "sancus-tee__sancus-compiler-36": {
+          "task_id": "sancus-tee__sancus-compiler-36",
+          "repo": "sancus-tee/sancus-compiler",
+          "metrics": {
+            "prompt_tokens": 52566,
+            "cached_input_tokens": 43136,
+            "uncached_input_tokens": 9430,
+            "cache_write_tokens": 0,
+            "output_tokens": 302,
+            "reasoning_output_tokens": 0,
+            "total_tokens": 52868,
+            "turns": 1,
+            "tool_calls": 2,
+            "treedb_tool_calls": 0,
+            "shell_calls": 2,
+            "wall_s": 13.416,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 2
+            },
+            "tool_bytes": {
+              "shell": 13075
+            }
+          },
+          "grade": {
+            "score": 0.1818,
+            "pass": false,
+            "precision": 1.0,
+            "file_recall": 0.1,
+            "file_f1": 0.1818,
+            "exact_all_files": false,
+            "symbol_recall": 0.0,
+            "n_gold_files": 10,
+            "n_pred_files": 1,
+            "n_matched": 1
+          }
+        },
+        "scipy__scipy-5647": {
+          "task_id": "scipy__scipy-5647",
+          "repo": "scipy/scipy",
+          "metrics": {
+            "prompt_tokens": 218784,
+            "cached_input_tokens": 160128,
+            "uncached_input_tokens": 58656,
+            "cache_write_tokens": 0,
+            "output_tokens": 806,
+            "reasoning_output_tokens": 42,
+            "total_tokens": 219590,
+            "turns": 1,
+            "tool_calls": 7,
+            "treedb_tool_calls": 0,
+            "shell_calls": 7,
+            "wall_s": 37.738,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 7
+            },
+            "tool_bytes": {
+              "shell": 35491
+            }
+          },
+          "grade": {
+            "score": 0.1667,
+            "pass": false,
+            "precision": 1.0,
+            "file_recall": 0.0909,
+            "file_f1": 0.1667,
+            "exact_all_files": false,
+            "symbol_recall": 0.0,
+            "n_gold_files": 11,
+            "n_pred_files": 1,
+            "n_matched": 1
+          }
+        },
+        "scikit-learn__scikit-learn-24076": {
+          "task_id": "scikit-learn__scikit-learn-24076",
+          "repo": "scikit-learn/scikit-learn",
+          "metrics": {
+            "prompt_tokens": 141671,
+            "cached_input_tokens": 126464,
+            "uncached_input_tokens": 15207,
+            "cache_write_tokens": 0,
+            "output_tokens": 1133,
+            "reasoning_output_tokens": 20,
+            "total_tokens": 142804,
+            "turns": 1,
+            "tool_calls": 5,
+            "treedb_tool_calls": 0,
+            "shell_calls": 5,
+            "wall_s": 34.873,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 5
+            },
+            "tool_bytes": {
+              "shell": 24886
+            }
+          },
+          "grade": {
+            "score": 0.8235,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.7,
+            "file_f1": 0.8235,
+            "exact_all_files": false,
+            "symbol_recall": 0.8,
+            "n_gold_files": 10,
+            "n_pred_files": 7,
+            "n_matched": 7
+          }
+        },
+        "webcompat__webcompat.com-2731": {
+          "task_id": "webcompat__webcompat.com-2731",
+          "repo": "webcompat/webcompat.com",
+          "metrics": {
+            "prompt_tokens": 136034,
+            "cached_input_tokens": 112768,
+            "uncached_input_tokens": 23266,
+            "cache_write_tokens": 0,
+            "output_tokens": 936,
+            "reasoning_output_tokens": 43,
+            "total_tokens": 136970,
+            "turns": 1,
+            "tool_calls": 4,
+            "treedb_tool_calls": 0,
+            "shell_calls": 4,
+            "wall_s": 28.846,
+            "returncode": 0,
+            "tool_counts": {
+              "shell": 4
+            },
+            "tool_bytes": {
+              "shell": 66534
+            }
+          },
+          "grade": {
+            "score": 0.8421,
+            "pass": true,
+            "precision": 0.8889,
+            "file_recall": 0.8,
+            "file_f1": 0.8421,
+            "exact_all_files": false,
+            "symbol_recall": 0.1667,
+            "n_gold_files": 10,
+            "n_pred_files": 9,
+            "n_matched": 8
+          }
+        }
+      },
+      "treedb": {
+        "sancus-tee__sancus-compiler-36": {
+          "task_id": "sancus-tee__sancus-compiler-36",
+          "repo": "sancus-tee/sancus-compiler",
+          "metrics": {
+            "prompt_tokens": 80704,
+            "cached_input_tokens": 57216,
+            "uncached_input_tokens": 23488,
+            "cache_write_tokens": 0,
+            "output_tokens": 447,
+            "reasoning_output_tokens": 0,
+            "total_tokens": 81151,
+            "turns": 1,
+            "tool_calls": 5,
+            "treedb_tool_calls": 5,
+            "shell_calls": 0,
+            "wall_s": 17.876,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:find_symbol": 1,
+              "mcp:search_code": 1,
+              "mcp:phrase_search": 1,
+              "mcp:get_file_context": 1,
+              "mcp:code_graph": 1
+            },
+            "tool_bytes": {
+              "mcp:find_symbol": 6082,
+              "mcp:search_code": 1357,
+              "mcp:phrase_search": 500,
+              "mcp:get_file_context": 2704,
+              "mcp:code_graph": 891
+            }
+          },
+          "grade": {
+            "score": 0.1818,
+            "pass": false,
+            "precision": 1.0,
+            "file_recall": 0.1,
+            "file_f1": 0.1818,
+            "exact_all_files": false,
+            "symbol_recall": 0.0,
+            "n_gold_files": 10,
+            "n_pred_files": 1,
+            "n_matched": 1
+          }
+        },
+        "webcompat__webcompat.com-2731": {
+          "task_id": "webcompat__webcompat.com-2731",
+          "repo": "webcompat/webcompat.com",
+          "metrics": {
+            "prompt_tokens": 118568,
+            "cached_input_tokens": 86784,
+            "uncached_input_tokens": 31784,
+            "cache_write_tokens": 0,
+            "output_tokens": 859,
+            "reasoning_output_tokens": 22,
+            "total_tokens": 119427,
+            "turns": 1,
+            "tool_calls": 6,
+            "treedb_tool_calls": 6,
+            "shell_calls": 0,
+            "wall_s": 28.965,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:search_code": 1,
+              "mcp:find_symbol": 1,
+              "mcp:phrase_search": 2,
+              "mcp:code_graph": 1,
+              "mcp:get_file_context": 1
+            },
+            "tool_bytes": {
+              "mcp:search_code": 1490,
+              "mcp:find_symbol": 2210,
+              "mcp:phrase_search": 23838,
+              "mcp:code_graph": 5202,
+              "mcp:get_file_context": 15359
+            }
+          },
+          "grade": {
+            "score": 0.9474,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.9,
+            "file_f1": 0.9474,
+            "exact_all_files": false,
+            "symbol_recall": 0.3333,
+            "n_gold_files": 10,
+            "n_pred_files": 9,
+            "n_matched": 9
+          }
+        },
+        "scipy__scipy-5647": {
+          "task_id": "scipy__scipy-5647",
+          "repo": "scipy/scipy",
+          "metrics": {
+            "prompt_tokens": 148195,
+            "cached_input_tokens": 116608,
+            "uncached_input_tokens": 31587,
+            "cache_write_tokens": 0,
+            "output_tokens": 1274,
+            "reasoning_output_tokens": 448,
+            "total_tokens": 149469,
+            "turns": 1,
+            "tool_calls": 7,
+            "treedb_tool_calls": 7,
+            "shell_calls": 0,
+            "wall_s": 39.112,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:search_code": 1,
+              "mcp:find_symbol": 1,
+              "mcp:phrase_search": 1,
+              "mcp:code_graph": 1,
+              "mcp:get_file_context": 3
+            },
+            "tool_bytes": {
+              "mcp:search_code": 1881,
+              "mcp:find_symbol": 9702,
+              "mcp:phrase_search": 400,
+              "mcp:code_graph": 2676,
+              "mcp:get_file_context": 24999
+            }
+          },
+          "grade": {
+            "score": 0.1667,
+            "pass": false,
+            "precision": 1.0,
+            "file_recall": 0.0909,
+            "file_f1": 0.1667,
+            "exact_all_files": false,
+            "symbol_recall": 0.0,
+            "n_gold_files": 11,
+            "n_pred_files": 1,
+            "n_matched": 1
+          }
+        },
+        "scikit-learn__scikit-learn-24076": {
+          "task_id": "scikit-learn__scikit-learn-24076",
+          "repo": "scikit-learn/scikit-learn",
+          "metrics": {
+            "prompt_tokens": 155735,
+            "cached_input_tokens": 123008,
+            "uncached_input_tokens": 32727,
+            "cache_write_tokens": 0,
+            "output_tokens": 1288,
+            "reasoning_output_tokens": 183,
+            "total_tokens": 157023,
+            "turns": 1,
+            "tool_calls": 7,
+            "treedb_tool_calls": 6,
+            "shell_calls": 1,
+            "wall_s": 38.654,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:find_symbol": 1,
+              "mcp:phrase_search": 1,
+              "mcp:search_code": 2,
+              "mcp:code_graph": 1,
+              "mcp:get_file_context": 1,
+              "shell": 1
+            },
+            "tool_bytes": {
+              "mcp:find_symbol": 9273,
+              "mcp:phrase_search": 4877,
+              "mcp:search_code": 2176,
+              "mcp:code_graph": 13167,
+              "mcp:get_file_context": 11339,
+              "shell": 4610
+            }
+          },
+          "grade": {
+            "score": 0.6667,
+            "pass": true,
+            "precision": 0.75,
+            "file_recall": 0.6,
+            "file_f1": 0.6667,
+            "exact_all_files": false,
+            "symbol_recall": 0.6,
+            "n_gold_files": 10,
+            "n_pred_files": 8,
+            "n_matched": 6
+          }
+        },
+        "ctc-oss__fapolicy-analyzer-809": {
+          "task_id": "ctc-oss__fapolicy-analyzer-809",
+          "repo": "ctc-oss/fapolicy-analyzer",
+          "metrics": {
+            "prompt_tokens": 220677,
+            "cached_input_tokens": 186496,
+            "uncached_input_tokens": 34181,
+            "cache_write_tokens": 0,
+            "output_tokens": 1418,
+            "reasoning_output_tokens": 158,
+            "total_tokens": 222095,
+            "turns": 1,
+            "tool_calls": 7,
+            "treedb_tool_calls": 6,
+            "shell_calls": 1,
+            "wall_s": 47.184,
+            "returncode": 0,
+            "tool_counts": {
+              "mcp:find_symbol": 2,
+              "mcp:phrase_search": 1,
+              "mcp:search_code": 1,
+              "mcp:code_graph": 1,
+              "mcp:get_file_context": 1,
+              "shell": 1
+            },
+            "tool_bytes": {
+              "mcp:find_symbol": 18517,
+              "mcp:phrase_search": 4376,
+              "mcp:search_code": 878,
+              "mcp:code_graph": 12678,
+              "mcp:get_file_context": 12496,
+              "shell": 743
+            }
+          },
+          "grade": {
+            "score": 0.5714,
+            "pass": true,
+            "precision": 0.8571,
+            "file_recall": 0.4286,
+            "file_f1": 0.5714,
+            "exact_all_files": false,
+            "symbol_recall": 0.0,
+            "n_gold_files": 14,
+            "n_pred_files": 7,
+            "n_matched": 6
+          }
+        }
+      }
+    }
+  }
+}

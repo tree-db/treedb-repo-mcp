@@ -1,0 +1,1567 @@
+{
+  "meta": {
+    "model": "gemini-4-hydrogen",
+    "thinking_level": "MEDIUM",
+    "timestamp_utc": "2026-12-02T08:03:03Z"
+  },
+  "suites": {
+    "codescalebench": {
+      "vanilla": {
+        "ccx-migration-289": {
+          "task_id": "ccx-migration-289",
+          "repo": "sg-evals/bazel--8.0.0",
+          "metrics": {
+            "prompt_tokens": 267367,
+            "output_tokens": 6585,
+            "thought_tokens": 3379,
+            "total_tokens": 277331,
+            "turns": 14,
+            "tool_calls": 42,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 71.617,
+            "tool_counts": {
+              "list_dir": 7,
+              "grep_search": 13,
+              "read_file": 21,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.6314,
+            "pass": true,
+            "file_f1": 0.5116,
+            "file_recall": 0.8462,
+            "symbol_recall": 0.8889,
+            "chain_recall": 0.125,
+            "error": ""
+          }
+        },
+        "ccx-platform-291": {
+          "task_id": "ccx-platform-291",
+          "repo": "sg-evals/elasticsearch--v8.17.0",
+          "metrics": {
+            "prompt_tokens": 123912,
+            "output_tokens": 5349,
+            "thought_tokens": 2269,
+            "total_tokens": 131530,
+            "turns": 14,
+            "tool_calls": 24,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 74.119,
+            "tool_counts": {
+              "list_dir": 11,
+              "grep_search": 3,
+              "read_file": 9,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.5112,
+            "pass": true,
+            "file_f1": 0.4658,
+            "file_recall": 0.8947,
+            "symbol_recall": 0.7368,
+            "chain_recall": 0.0,
+            "error": ""
+          }
+        },
+        "ccx-compliance-286": {
+          "task_id": "ccx-compliance-286",
+          "repo": "sg-evals/tidb--v8.5.0",
+          "metrics": {
+            "prompt_tokens": 267528,
+            "output_tokens": 4104,
+            "thought_tokens": 2989,
+            "total_tokens": 274621,
+            "turns": 14,
+            "tool_calls": 37,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 75.62,
+            "tool_counts": {
+              "list_dir": 5,
+              "grep_search": 19,
+              "read_file": 12,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.7913,
+            "pass": true,
+            "file_f1": 0.9286,
+            "file_recall": 0.8667,
+            "symbol_recall": 0.8,
+            "chain_recall": 0.6364,
+            "error": ""
+          }
+        },
+        "ccx-crossorg-295": {
+          "task_id": "ccx-crossorg-295",
+          "repo": "sg-evals/cockroach--v24.3.0",
+          "metrics": {
+            "prompt_tokens": 473040,
+            "output_tokens": 6033,
+            "thought_tokens": 3525,
+            "total_tokens": 482598,
+            "turns": 14,
+            "tool_calls": 49,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 85.22,
+            "tool_counts": {
+              "list_dir": 5,
+              "grep_search": 11,
+              "read_file": 32,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.5389,
+            "pass": true,
+            "file_f1": 0.5714,
+            "file_recall": 0.9231,
+            "symbol_recall": 0.5455,
+            "chain_recall": 0.5385,
+            "error": ""
+          }
+        },
+        "ccx-crossorg-288": {
+          "task_id": "ccx-crossorg-288",
+          "repo": "sg-evals/beam--v2.62.0",
+          "metrics": {
+            "prompt_tokens": 169595,
+            "output_tokens": 6573,
+            "thought_tokens": 5837,
+            "total_tokens": 182005,
+            "turns": 14,
+            "tool_calls": 50,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 91.409,
+            "tool_counts": {
+              "list_dir": 11,
+              "grep_search": 29,
+              "read_file": 9,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.8331,
+            "pass": true,
+            "file_f1": 0.6531,
+            "file_recall": 0.8421,
+            "symbol_recall": 0.9231,
+            "chain_recall": 0.0,
+            "error": ""
+          }
+        }
+      },
+      "treedb": {
+        "ccx-migration-289": {
+          "task_id": "ccx-migration-289",
+          "repo": "sg-evals/bazel--8.0.0",
+          "metrics": {
+            "prompt_tokens": 164412,
+            "output_tokens": 5849,
+            "thought_tokens": 3787,
+            "total_tokens": 174048,
+            "turns": 9,
+            "tool_calls": 30,
+            "treedb_tool_calls": 29,
+            "compactions": 0,
+            "wall_s": 74.715,
+            "tool_counts": {
+              "treedb_find_symbol": 13,
+              "treedb_search_code": 5,
+              "treedb_code_graph": 1,
+              "treedb_phrase_search": 4,
+              "treedb_get_file_context": 6,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_find_symbol": 15551,
+              "treedb_search_code": 13598,
+              "treedb_code_graph": 6500,
+              "treedb_phrase_search": 10360,
+              "treedb_get_file_context": 39000,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.6198,
+            "pass": true,
+            "file_f1": 0.6875,
+            "file_recall": 0.8462,
+            "symbol_recall": 0.6667,
+            "chain_recall": 0.125,
+            "error": ""
+          }
+        },
+        "ccx-platform-291": {
+          "task_id": "ccx-platform-291",
+          "repo": "sg-evals/elasticsearch--v8.17.0",
+          "metrics": {
+            "prompt_tokens": 136810,
+            "output_tokens": 8925,
+            "thought_tokens": 3151,
+            "total_tokens": 148886,
+            "turns": 8,
+            "tool_calls": 32,
+            "treedb_tool_calls": 23,
+            "compactions": 0,
+            "wall_s": 86.626,
+            "tool_counts": {
+              "treedb_find_symbol": 13,
+              "treedb_search_code": 2,
+              "treedb_phrase_search": 1,
+              "list_dir": 6,
+              "treedb_code_graph": 2,
+              "grep_search": 2,
+              "treedb_get_file_context": 5,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_find_symbol": 28159,
+              "treedb_search_code": 5811,
+              "treedb_phrase_search": 4707,
+              "list_dir": 3909,
+              "treedb_code_graph": 6420,
+              "grep_search": 3868,
+              "treedb_get_file_context": 32500,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.5935,
+            "pass": true,
+            "file_f1": 0.4595,
+            "file_recall": 0.8947,
+            "symbol_recall": 0.8947,
+            "chain_recall": 0.125,
+            "error": ""
+          }
+        },
+        "ccx-crossorg-295": {
+          "task_id": "ccx-crossorg-295",
+          "repo": "sg-evals/cockroach--v24.3.0",
+          "metrics": {
+            "prompt_tokens": 228305,
+            "output_tokens": 6385,
+            "thought_tokens": 2615,
+            "total_tokens": 237305,
+            "turns": 10,
+            "tool_calls": 31,
+            "treedb_tool_calls": 26,
+            "compactions": 0,
+            "wall_s": 67.201,
+            "tool_counts": {
+              "treedb_find_symbol": 15,
+              "treedb_search_code": 5,
+              "treedb_code_graph": 2,
+              "list_dir": 4,
+              "treedb_get_file_context": 4,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_find_symbol": 52450,
+              "treedb_search_code": 13988,
+              "treedb_code_graph": 8366,
+              "list_dir": 511,
+              "treedb_get_file_context": 26118,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.559,
+            "pass": true,
+            "file_f1": 0.7429,
+            "file_recall": 1.0,
+            "symbol_recall": 0.4545,
+            "chain_recall": 0.5385,
+            "error": ""
+          }
+        },
+        "ccx-compliance-286": {
+          "task_id": "ccx-compliance-286",
+          "repo": "sg-evals/tidb--v8.5.0",
+          "metrics": {
+            "prompt_tokens": 216782,
+            "output_tokens": 7780,
+            "thought_tokens": 3057,
+            "total_tokens": 227619,
+            "turns": 10,
+            "tool_calls": 38,
+            "treedb_tool_calls": 17,
+            "compactions": 0,
+            "wall_s": 94.855,
+            "tool_counts": {
+              "treedb_find_symbol": 5,
+              "treedb_phrase_search": 7,
+              "list_dir": 4,
+              "treedb_search_code": 1,
+              "treedb_code_graph": 1,
+              "grep_search": 3,
+              "treedb_get_file_context": 3,
+              "read_file": 13,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_find_symbol": 17500,
+              "treedb_phrase_search": 19407,
+              "list_dir": 279,
+              "treedb_search_code": 3313,
+              "treedb_code_graph": 6500,
+              "grep_search": 11535,
+              "treedb_get_file_context": 19500,
+              "read_file": 19233,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.689,
+            "pass": true,
+            "file_f1": 0.9286,
+            "file_recall": 0.8667,
+            "symbol_recall": 0.5,
+            "chain_recall": 0.7273,
+            "error": ""
+          }
+        },
+        "ccx-crossorg-288": {
+          "task_id": "ccx-crossorg-288",
+          "repo": "sg-evals/beam--v2.62.0",
+          "metrics": {
+            "prompt_tokens": 139502,
+            "output_tokens": 7545,
+            "thought_tokens": 5242,
+            "total_tokens": 152289,
+            "turns": 10,
+            "tool_calls": 42,
+            "treedb_tool_calls": 25,
+            "compactions": 0,
+            "wall_s": 100.456,
+            "tool_counts": {
+              "treedb_find_symbol": 10,
+              "treedb_search_code": 8,
+              "treedb_phrase_search": 6,
+              "list_dir": 10,
+              "grep_search": 6,
+              "treedb_get_file_context": 1,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_find_symbol": 13410,
+              "treedb_search_code": 2756,
+              "treedb_phrase_search": 30000,
+              "list_dir": 4543,
+              "grep_search": 3772,
+              "treedb_get_file_context": 6618,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.8835,
+            "pass": true,
+            "file_f1": 0.7273,
+            "file_recall": 0.8421,
+            "symbol_recall": 1.0,
+            "chain_recall": 0.0,
+            "error": ""
+          }
+        }
+      }
+    },
+    "swebench_pro_hard": {
+      "vanilla": {
+        "instance_navidrome__navidrome-bf2bcb12799b21069f137749e0c331f761d1f693": {
+          "task_id": "instance_navidrome__navidrome-bf2bcb12799b21069f137749e0c331f761d1f693",
+          "repo": "navidrome/navidrome",
+          "metrics": {
+            "prompt_tokens": 129689,
+            "output_tokens": 729,
+            "thought_tokens": 2820,
+            "total_tokens": 133238,
+            "turns": 14,
+            "tool_calls": 14,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 57.604,
+            "tool_counts": {
+              "grep_search": 4,
+              "list_dir": 1,
+              "read_file": 8,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.8889,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.8,
+            "file_f1": 0.8889,
+            "exact_all_files": false,
+            "symbol_recall": 0.1765,
+            "n_gold_files": 10,
+            "n_pred_files": 8,
+            "n_matched": 8
+          }
+        },
+        "instance_flipt-io__flipt-3d5a345f94c2adc8a0eaa102c189c08ad4c0f8e8": {
+          "task_id": "instance_flipt-io__flipt-3d5a345f94c2adc8a0eaa102c189c08ad4c0f8e8",
+          "repo": "flipt-io/flipt",
+          "metrics": {
+            "prompt_tokens": 147039,
+            "output_tokens": 1199,
+            "thought_tokens": 2089,
+            "total_tokens": 150327,
+            "turns": 15,
+            "tool_calls": 23,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 59.86,
+            "tool_counts": {
+              "grep_search": 8,
+              "list_dir": 3,
+              "read_file": 11,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.6087,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.4375,
+            "file_f1": 0.6087,
+            "exact_all_files": false,
+            "symbol_recall": 0.4615,
+            "n_gold_files": 16,
+            "n_pred_files": 7,
+            "n_matched": 7
+          }
+        },
+        "instance_tutao__tutanota-f373ac3808deefce8183dad8d16729839cc330c1-v2939aa9f4356f0dc9f523ee5ce19d09e08ab979b": {
+          "task_id": "instance_tutao__tutanota-f373ac3808deefce8183dad8d16729839cc330c1-v2939aa9f4356f0dc9f523ee5ce19d09e08ab979b",
+          "repo": "tutao/tutanota",
+          "metrics": {
+            "prompt_tokens": 155549,
+            "output_tokens": 983,
+            "thought_tokens": 3672,
+            "total_tokens": 160204,
+            "turns": 14,
+            "tool_calls": 14,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 61.184,
+            "tool_counts": {
+              "grep_search": 6,
+              "read_file": 7,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.9412,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.8889,
+            "file_f1": 0.9412,
+            "exact_all_files": false,
+            "symbol_recall": 0.8889,
+            "n_gold_files": 9,
+            "n_pred_files": 8,
+            "n_matched": 8
+          }
+        },
+        "instance_ansible__ansible-d33bedc48fdd933b5abd65a77c081876298e2f07-v0f01c69f1e2528b935359cfe578530722bca2c59": {
+          "task_id": "instance_ansible__ansible-d33bedc48fdd933b5abd65a77c081876298e2f07-v0f01c69f1e2528b935359cfe578530722bca2c59",
+          "repo": "ansible/ansible",
+          "metrics": {
+            "prompt_tokens": 139480,
+            "output_tokens": 1125,
+            "thought_tokens": 3315,
+            "total_tokens": 143920,
+            "turns": 14,
+            "tool_calls": 21,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 60.69,
+            "tool_counts": {
+              "grep_search": 8,
+              "read_file": 9,
+              "list_dir": 3,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.4444,
+            "pass": false,
+            "precision": 1.0,
+            "file_recall": 0.2857,
+            "file_f1": 0.4444,
+            "exact_all_files": false,
+            "symbol_recall": 0.2143,
+            "n_gold_files": 7,
+            "n_pred_files": 2,
+            "n_matched": 2
+          }
+        },
+        "instance_future-architect__vuls-ef2be3d6ea4c0a13674aaab08b182eca4e2b9a17-v264a82e2f4818e30f5a25e4da53b27ba119f62b5": {
+          "task_id": "instance_future-architect__vuls-ef2be3d6ea4c0a13674aaab08b182eca4e2b9a17-v264a82e2f4818e30f5a25e4da53b27ba119f62b5",
+          "repo": "future-architect/vuls",
+          "metrics": {
+            "prompt_tokens": 319200,
+            "output_tokens": 1337,
+            "thought_tokens": 2789,
+            "total_tokens": 323326,
+            "turns": 14,
+            "tool_calls": 35,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 79.353,
+            "tool_counts": {
+              "list_dir": 5,
+              "grep_search": 7,
+              "read_file": 22,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.5,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.3333,
+            "file_f1": 0.5,
+            "exact_all_files": false,
+            "symbol_recall": 0.5,
+            "n_gold_files": 6,
+            "n_pred_files": 2,
+            "n_matched": 2
+          }
+        }
+      },
+      "treedb": {
+        "instance_future-architect__vuls-ef2be3d6ea4c0a13674aaab08b182eca4e2b9a17-v264a82e2f4818e30f5a25e4da53b27ba119f62b5": {
+          "task_id": "instance_future-architect__vuls-ef2be3d6ea4c0a13674aaab08b182eca4e2b9a17-v264a82e2f4818e30f5a25e4da53b27ba119f62b5",
+          "repo": "future-architect/vuls",
+          "metrics": {
+            "prompt_tokens": 187286,
+            "output_tokens": 1582,
+            "thought_tokens": 2097,
+            "total_tokens": 190965,
+            "turns": 11,
+            "tool_calls": 24,
+            "treedb_tool_calls": 21,
+            "compactions": 0,
+            "wall_s": 48.453,
+            "tool_counts": {
+              "treedb_search_code": 5,
+              "treedb_phrase_search": 8,
+              "treedb_code_graph": 1,
+              "list_dir": 1,
+              "treedb_find_symbol": 1,
+              "treedb_get_file_context": 6,
+              "grep_search": 1,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_search_code": 9436,
+              "treedb_phrase_search": 8124,
+              "treedb_code_graph": 6500,
+              "list_dir": 104,
+              "treedb_find_symbol": 7000,
+              "treedb_get_file_context": 32891,
+              "grep_search": 82
+            }
+          },
+          "grade": {
+            "score": 0.5,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.3333,
+            "file_f1": 0.5,
+            "exact_all_files": false,
+            "symbol_recall": 0.5,
+            "n_gold_files": 6,
+            "n_pred_files": 2,
+            "n_matched": 2
+          }
+        },
+        "instance_ansible__ansible-d33bedc48fdd933b5abd65a77c081876298e2f07-v0f01c69f1e2528b935359cfe578530722bca2c59": {
+          "task_id": "instance_ansible__ansible-d33bedc48fdd933b5abd65a77c081876298e2f07-v0f01c69f1e2528b935359cfe578530722bca2c59",
+          "repo": "ansible/ansible",
+          "metrics": {
+            "prompt_tokens": 158632,
+            "output_tokens": 1783,
+            "thought_tokens": 4048,
+            "total_tokens": 164463,
+            "turns": 10,
+            "tool_calls": 21,
+            "treedb_tool_calls": 20,
+            "compactions": 0,
+            "wall_s": 55.949,
+            "tool_counts": {
+              "treedb_find_symbol": 4,
+              "treedb_phrase_search": 5,
+              "treedb_search_code": 4,
+              "treedb_code_graph": 1,
+              "treedb_get_file_context": 6,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_find_symbol": 12353,
+              "treedb_phrase_search": 8375,
+              "treedb_search_code": 7099,
+              "treedb_code_graph": 6500,
+              "treedb_get_file_context": 33211,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.4444,
+            "pass": false,
+            "precision": 1.0,
+            "file_recall": 0.2857,
+            "file_f1": 0.4444,
+            "exact_all_files": false,
+            "symbol_recall": 0.1429,
+            "n_gold_files": 7,
+            "n_pred_files": 2,
+            "n_matched": 2
+          }
+        },
+        "instance_navidrome__navidrome-bf2bcb12799b21069f137749e0c331f761d1f693": {
+          "task_id": "instance_navidrome__navidrome-bf2bcb12799b21069f137749e0c331f761d1f693",
+          "repo": "navidrome/navidrome",
+          "metrics": {
+            "prompt_tokens": 174008,
+            "output_tokens": 1660,
+            "thought_tokens": 2663,
+            "total_tokens": 178331,
+            "turns": 10,
+            "tool_calls": 23,
+            "treedb_tool_calls": 18,
+            "compactions": 0,
+            "wall_s": 53.055,
+            "tool_counts": {
+              "treedb_phrase_search": 10,
+              "treedb_search_code": 1,
+              "list_dir": 2,
+              "treedb_get_file_context": 5,
+              "grep_search": 2,
+              "treedb_code_graph": 1,
+              "treedb_find_symbol": 1,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_phrase_search": 23263,
+              "treedb_search_code": 2714,
+              "list_dir": 1352,
+              "treedb_get_file_context": 30133,
+              "grep_search": 8066,
+              "treedb_code_graph": 6500,
+              "treedb_find_symbol": 7118,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.8421,
+            "pass": true,
+            "precision": 0.8889,
+            "file_recall": 0.8,
+            "file_f1": 0.8421,
+            "exact_all_files": false,
+            "symbol_recall": 0.7647,
+            "n_gold_files": 10,
+            "n_pred_files": 9,
+            "n_matched": 8
+          }
+        },
+        "instance_flipt-io__flipt-3d5a345f94c2adc8a0eaa102c189c08ad4c0f8e8": {
+          "task_id": "instance_flipt-io__flipt-3d5a345f94c2adc8a0eaa102c189c08ad4c0f8e8",
+          "repo": "flipt-io/flipt",
+          "metrics": {
+            "prompt_tokens": 169625,
+            "output_tokens": 2185,
+            "thought_tokens": 2612,
+            "total_tokens": 174422,
+            "turns": 10,
+            "tool_calls": 41,
+            "treedb_tool_calls": 19,
+            "compactions": 0,
+            "wall_s": 75.498,
+            "tool_counts": {
+              "treedb_phrase_search": 12,
+              "treedb_find_symbol": 2,
+              "treedb_search_code": 1,
+              "treedb_code_graph": 1,
+              "treedb_get_file_context": 3,
+              "list_dir": 2,
+              "grep_search": 10,
+              "read_file": 9,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_phrase_search": 7925,
+              "treedb_find_symbol": 5632,
+              "treedb_search_code": 2515,
+              "treedb_code_graph": 6500,
+              "treedb_get_file_context": 13135,
+              "list_dir": 124,
+              "grep_search": 14607,
+              "read_file": 15542,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.6087,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.4375,
+            "file_f1": 0.6087,
+            "exact_all_files": false,
+            "symbol_recall": 0.4615,
+            "n_gold_files": 16,
+            "n_pred_files": 7,
+            "n_matched": 7
+          }
+        },
+        "instance_tutao__tutanota-f373ac3808deefce8183dad8d16729839cc330c1-v2939aa9f4356f0dc9f523ee5ce19d09e08ab979b": {
+          "task_id": "instance_tutao__tutanota-f373ac3808deefce8183dad8d16729839cc330c1-v2939aa9f4356f0dc9f523ee5ce19d09e08ab979b",
+          "repo": "tutao/tutanota",
+          "metrics": {
+            "prompt_tokens": 205043,
+            "output_tokens": 2211,
+            "thought_tokens": 7778,
+            "total_tokens": 215032,
+            "turns": 10,
+            "tool_calls": 32,
+            "treedb_tool_calls": 31,
+            "compactions": 0,
+            "wall_s": 71.266,
+            "tool_counts": {
+              "treedb_search_code": 13,
+              "treedb_phrase_search": 9,
+              "treedb_find_symbol": 2,
+              "treedb_get_file_context": 6,
+              "treedb_code_graph": 1,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_search_code": 15615,
+              "treedb_phrase_search": 17922,
+              "treedb_find_symbol": 10450,
+              "treedb_get_file_context": 33638,
+              "treedb_code_graph": 6500,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.9412,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.8889,
+            "file_f1": 0.9412,
+            "exact_all_files": false,
+            "symbol_recall": 0.8889,
+            "n_gold_files": 9,
+            "n_pred_files": 8,
+            "n_matched": 8
+          }
+        }
+      }
+    },
+    "swe_polybench": {
+      "vanilla": {
+        "google__gson-2420": {
+          "task_id": "google__gson-2420",
+          "repo": "google/gson",
+          "metrics": {
+            "prompt_tokens": 141885,
+            "output_tokens": 1291,
+            "thought_tokens": 1895,
+            "total_tokens": 145071,
+            "turns": 14,
+            "tool_calls": 28,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 48.003,
+            "tool_counts": {
+              "list_dir": 5,
+              "grep_search": 8,
+              "read_file": 14,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.5,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.3333,
+            "file_f1": 0.5,
+            "exact_all_files": false,
+            "symbol_recall": 0.5,
+            "n_gold_files": 9,
+            "n_pred_files": 3,
+            "n_matched": 3
+          }
+        },
+        "apolloconfig__apollo-4464": {
+          "task_id": "apolloconfig__apollo-4464",
+          "repo": "apolloconfig/apollo",
+          "metrics": {
+            "prompt_tokens": 162248,
+            "output_tokens": 2032,
+            "thought_tokens": 3310,
+            "total_tokens": 167590,
+            "turns": 14,
+            "tool_calls": 27,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 64.324,
+            "tool_counts": {
+              "list_dir": 4,
+              "grep_search": 6,
+              "read_file": 16,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.9655,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.9333,
+            "file_f1": 0.9655,
+            "exact_all_files": false,
+            "symbol_recall": 0.4286,
+            "n_gold_files": 15,
+            "n_pred_files": 14,
+            "n_matched": 14
+          }
+        },
+        "sveltejs__svelte-1190": {
+          "task_id": "sveltejs__svelte-1190",
+          "repo": "sveltejs/svelte",
+          "metrics": {
+            "prompt_tokens": 147798,
+            "output_tokens": 1234,
+            "thought_tokens": 3236,
+            "total_tokens": 152268,
+            "turns": 14,
+            "tool_calls": 19,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 61.032,
+            "tool_counts": {
+              "list_dir": 2,
+              "grep_search": 4,
+              "read_file": 12,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.9091,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.8333,
+            "file_f1": 0.9091,
+            "exact_all_files": false,
+            "symbol_recall": 1.0,
+            "n_gold_files": 6,
+            "n_pred_files": 5,
+            "n_matched": 5
+          }
+        },
+        "apache__rocketmq-5008": {
+          "task_id": "apache__rocketmq-5008",
+          "repo": "apache/rocketmq",
+          "metrics": {
+            "prompt_tokens": 167318,
+            "output_tokens": 1618,
+            "thought_tokens": 6391,
+            "total_tokens": 175327,
+            "turns": 13,
+            "tool_calls": 33,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 68.28,
+            "tool_counts": {
+              "grep_search": 10,
+              "read_file": 19,
+              "list_dir": 3,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.25,
+            "pass": false,
+            "precision": 1.0,
+            "file_recall": 0.1429,
+            "file_f1": 0.25,
+            "exact_all_files": false,
+            "symbol_recall": 0.125,
+            "n_gold_files": 7,
+            "n_pred_files": 1,
+            "n_matched": 1
+          }
+        },
+        "apache__dubbo-5356": {
+          "task_id": "apache__dubbo-5356",
+          "repo": "apache/dubbo",
+          "metrics": {
+            "prompt_tokens": 194974,
+            "output_tokens": 4360,
+            "thought_tokens": 2911,
+            "total_tokens": 202245,
+            "turns": 10,
+            "tool_calls": 54,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 279.099,
+            "tool_counts": {
+              "read_file": 15,
+              "grep_search": 38,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.9778,
+            "pass": true,
+            "precision": 0.9565,
+            "file_recall": 1.0,
+            "file_f1": 0.9778,
+            "exact_all_files": true,
+            "symbol_recall": 0.5714,
+            "n_gold_files": 22,
+            "n_pred_files": 23,
+            "n_matched": 22
+          }
+        }
+      },
+      "treedb": {
+        "apache__rocketmq-5008": {
+          "task_id": "apache__rocketmq-5008",
+          "repo": "apache/rocketmq",
+          "metrics": {
+            "prompt_tokens": 138833,
+            "output_tokens": 2030,
+            "thought_tokens": 4329,
+            "total_tokens": 145192,
+            "turns": 9,
+            "tool_calls": 26,
+            "treedb_tool_calls": 16,
+            "compactions": 0,
+            "wall_s": 61.601,
+            "tool_counts": {
+              "treedb_find_symbol": 4,
+              "treedb_phrase_search": 5,
+              "treedb_search_code": 2,
+              "treedb_get_file_context": 4,
+              "treedb_code_graph": 1,
+              "read_file": 3,
+              "grep_search": 5,
+              "list_dir": 1,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_find_symbol": 5336,
+              "treedb_phrase_search": 6021,
+              "treedb_search_code": 3975,
+              "treedb_get_file_context": 15202,
+              "treedb_code_graph": 6500,
+              "read_file": 9693,
+              "grep_search": 3635,
+              "list_dir": 302,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.8571,
+            "pass": true,
+            "precision": 0.8571,
+            "file_recall": 0.8571,
+            "file_f1": 0.8571,
+            "exact_all_files": false,
+            "symbol_recall": 0.125,
+            "n_gold_files": 7,
+            "n_pred_files": 7,
+            "n_matched": 6
+          }
+        },
+        "apache__dubbo-5356": {
+          "task_id": "apache__dubbo-5356",
+          "repo": "apache/dubbo",
+          "metrics": {
+            "prompt_tokens": 155452,
+            "output_tokens": 3860,
+            "thought_tokens": 1308,
+            "total_tokens": 160620,
+            "turns": 11,
+            "tool_calls": 14,
+            "treedb_tool_calls": 13,
+            "compactions": 0,
+            "wall_s": 53.413,
+            "tool_counts": {
+              "treedb_find_symbol": 1,
+              "treedb_get_file_context": 8,
+              "treedb_phrase_search": 4,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_find_symbol": 7000,
+              "treedb_get_file_context": 46016,
+              "treedb_phrase_search": 7433
+            }
+          },
+          "grade": {
+            "score": 1.0,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 1.0,
+            "file_f1": 1.0,
+            "exact_all_files": true,
+            "symbol_recall": 0.6429,
+            "n_gold_files": 22,
+            "n_pred_files": 22,
+            "n_matched": 22
+          }
+        },
+        "apolloconfig__apollo-4464": {
+          "task_id": "apolloconfig__apollo-4464",
+          "repo": "apolloconfig/apollo",
+          "metrics": {
+            "prompt_tokens": 160614,
+            "output_tokens": 3146,
+            "thought_tokens": 3656,
+            "total_tokens": 167416,
+            "turns": 10,
+            "tool_calls": 33,
+            "treedb_tool_calls": 28,
+            "compactions": 0,
+            "wall_s": 59.793,
+            "tool_counts": {
+              "treedb_phrase_search": 13,
+              "treedb_search_code": 2,
+              "treedb_find_symbol": 4,
+              "treedb_code_graph": 3,
+              "treedb_get_file_context": 6,
+              "list_dir": 3,
+              "grep_search": 1,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_phrase_search": 24759,
+              "treedb_search_code": 7395,
+              "treedb_find_symbol": 8595,
+              "treedb_code_graph": 2221,
+              "treedb_get_file_context": 33343,
+              "list_dir": 777,
+              "grep_search": 2196,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.9655,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.9333,
+            "file_f1": 0.9655,
+            "exact_all_files": false,
+            "symbol_recall": 0.5714,
+            "n_gold_files": 15,
+            "n_pred_files": 14,
+            "n_matched": 14
+          }
+        },
+        "google__gson-2420": {
+          "task_id": "google__gson-2420",
+          "repo": "google/gson",
+          "metrics": {
+            "prompt_tokens": 106611,
+            "output_tokens": 1465,
+            "thought_tokens": 2931,
+            "total_tokens": 111007,
+            "turns": 8,
+            "tool_calls": 26,
+            "treedb_tool_calls": 7,
+            "compactions": 0,
+            "wall_s": 50.309,
+            "tool_counts": {
+              "treedb_phrase_search": 2,
+              "treedb_search_code": 2,
+              "treedb_code_graph": 1,
+              "treedb_get_file_context": 2,
+              "list_dir": 2,
+              "read_file": 10,
+              "grep_search": 6,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_phrase_search": 1970,
+              "treedb_search_code": 6555,
+              "treedb_code_graph": 6500,
+              "treedb_get_file_context": 8237,
+              "list_dir": 421,
+              "read_file": 20773,
+              "grep_search": 11622,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.5,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.3333,
+            "file_f1": 0.5,
+            "exact_all_files": false,
+            "symbol_recall": 0.5,
+            "n_gold_files": 9,
+            "n_pred_files": 3,
+            "n_matched": 3
+          }
+        },
+        "sveltejs__svelte-1190": {
+          "task_id": "sveltejs__svelte-1190",
+          "repo": "sveltejs/svelte",
+          "metrics": {
+            "prompt_tokens": 153649,
+            "output_tokens": 1884,
+            "thought_tokens": 3859,
+            "total_tokens": 159392,
+            "turns": 10,
+            "tool_calls": 28,
+            "treedb_tool_calls": 14,
+            "compactions": 0,
+            "wall_s": 54.628,
+            "tool_counts": {
+              "treedb_phrase_search": 1,
+              "treedb_search_code": 2,
+              "treedb_find_symbol": 3,
+              "grep_search": 10,
+              "list_dir": 3,
+              "treedb_get_file_context": 7,
+              "treedb_code_graph": 1,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_phrase_search": 931,
+              "treedb_search_code": 3024,
+              "treedb_find_symbol": 12980,
+              "grep_search": 7465,
+              "list_dir": 217,
+              "treedb_get_file_context": 38485,
+              "treedb_code_graph": 5337,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.9091,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.8333,
+            "file_f1": 0.9091,
+            "exact_all_files": false,
+            "symbol_recall": 1.0,
+            "n_gold_files": 6,
+            "n_pred_files": 5,
+            "n_matched": 5
+          }
+        }
+      }
+    },
+    "locbench_v1": {
+      "vanilla": {
+        "ctc-oss__fapolicy-analyzer-809": {
+          "task_id": "ctc-oss__fapolicy-analyzer-809",
+          "repo": "ctc-oss/fapolicy-analyzer",
+          "metrics": {
+            "prompt_tokens": 255346,
+            "output_tokens": 1869,
+            "thought_tokens": 2743,
+            "total_tokens": 259958,
+            "turns": 14,
+            "tool_calls": 30,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 62.291,
+            "tool_counts": {
+              "list_dir": 5,
+              "grep_search": 5,
+              "read_file": 19,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.5714,
+            "pass": true,
+            "precision": 0.8571,
+            "file_recall": 0.4286,
+            "file_f1": 0.5714,
+            "exact_all_files": false,
+            "symbol_recall": 0.25,
+            "n_gold_files": 14,
+            "n_pred_files": 7,
+            "n_matched": 6
+          }
+        },
+        "sancus-tee__sancus-compiler-36": {
+          "task_id": "sancus-tee__sancus-compiler-36",
+          "repo": "sancus-tee/sancus-compiler",
+          "metrics": {
+            "prompt_tokens": 20998,
+            "output_tokens": 516,
+            "thought_tokens": 769,
+            "total_tokens": 22283,
+            "turns": 7,
+            "tool_calls": 12,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 49.766,
+            "tool_counts": {
+              "grep_search": 4,
+              "read_file": 4,
+              "list_dir": 3,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.1818,
+            "pass": false,
+            "precision": 1.0,
+            "file_recall": 0.1,
+            "file_f1": 0.1818,
+            "exact_all_files": false,
+            "symbol_recall": 0.0,
+            "n_gold_files": 10,
+            "n_pred_files": 1,
+            "n_matched": 1
+          }
+        },
+        "scikit-learn__scikit-learn-24076": {
+          "task_id": "scikit-learn__scikit-learn-24076",
+          "repo": "scikit-learn/scikit-learn",
+          "metrics": {
+            "prompt_tokens": 161753,
+            "output_tokens": 1003,
+            "thought_tokens": 5001,
+            "total_tokens": 167757,
+            "turns": 13,
+            "tool_calls": 23,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 71.76,
+            "tool_counts": {
+              "grep_search": 10,
+              "read_file": 10,
+              "list_dir": 2,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.1818,
+            "pass": false,
+            "precision": 1.0,
+            "file_recall": 0.1,
+            "file_f1": 0.1818,
+            "exact_all_files": false,
+            "symbol_recall": 0.3,
+            "n_gold_files": 10,
+            "n_pred_files": 1,
+            "n_matched": 1
+          }
+        },
+        "webcompat__webcompat.com-2731": {
+          "task_id": "webcompat__webcompat.com-2731",
+          "repo": "webcompat/webcompat.com",
+          "metrics": {
+            "prompt_tokens": 325711,
+            "output_tokens": 2102,
+            "thought_tokens": 3542,
+            "total_tokens": 331355,
+            "turns": 14,
+            "tool_calls": 38,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 69.206,
+            "tool_counts": {
+              "grep_search": 12,
+              "list_dir": 1,
+              "read_file": 24,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.8889,
+            "pass": true,
+            "precision": 1.0,
+            "file_recall": 0.8,
+            "file_f1": 0.8889,
+            "exact_all_files": false,
+            "symbol_recall": 0.0833,
+            "n_gold_files": 10,
+            "n_pred_files": 8,
+            "n_matched": 8
+          }
+        },
+        "scipy__scipy-5647": {
+          "task_id": "scipy__scipy-5647",
+          "repo": "scipy/scipy",
+          "metrics": {
+            "prompt_tokens": 242041,
+            "output_tokens": 1094,
+            "thought_tokens": 15786,
+            "total_tokens": 258921,
+            "turns": 14,
+            "tool_calls": 22,
+            "treedb_tool_calls": 0,
+            "compactions": 0,
+            "wall_s": 132.834,
+            "tool_counts": {
+              "list_dir": 2,
+              "read_file": 14,
+              "grep_search": 5,
+              "submit_answer": 1
+            }
+          },
+          "grade": {
+            "score": 0.2857,
+            "pass": false,
+            "precision": 0.6667,
+            "file_recall": 0.1818,
+            "file_f1": 0.2857,
+            "exact_all_files": false,
+            "symbol_recall": 0.0,
+            "n_gold_files": 11,
+            "n_pred_files": 3,
+            "n_matched": 2
+          }
+        }
+      },
+      "treedb": {
+        "ctc-oss__fapolicy-analyzer-809": {
+          "task_id": "ctc-oss__fapolicy-analyzer-809",
+          "repo": "ctc-oss/fapolicy-analyzer",
+          "metrics": {
+            "prompt_tokens": 194752,
+            "output_tokens": 2254,
+            "thought_tokens": 3726,
+            "total_tokens": 200732,
+            "turns": 10,
+            "tool_calls": 28,
+            "treedb_tool_calls": 10,
+            "compactions": 0,
+            "wall_s": 77.144,
+            "tool_counts": {
+              "treedb_phrase_search": 4,
+              "treedb_search_code": 2,
+              "treedb_find_symbol": 2,
+              "treedb_code_graph": 1,
+              "treedb_get_file_context": 1,
+              "read_file": 17,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_phrase_search": 2625,
+              "treedb_search_code": 5492,
+              "treedb_find_symbol": 12888,
+              "treedb_code_graph": 6500,
+              "treedb_get_file_context": 6500,
+              "read_file": 53740,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.5455,
+            "pass": true,
+            "precision": 0.75,
+            "file_recall": 0.4286,
+            "file_f1": 0.5455,
+            "exact_all_files": false,
+            "symbol_recall": 0.25,
+            "n_gold_files": 14,
+            "n_pred_files": 8,
+            "n_matched": 6
+          }
+        },
+        "sancus-tee__sancus-compiler-36": {
+          "task_id": "sancus-tee__sancus-compiler-36",
+          "repo": "sancus-tee/sancus-compiler",
+          "metrics": {
+            "prompt_tokens": 27211,
+            "output_tokens": 715,
+            "thought_tokens": 1421,
+            "total_tokens": 29347,
+            "turns": 5,
+            "tool_calls": 14,
+            "treedb_tool_calls": 8,
+            "compactions": 0,
+            "wall_s": 26.088,
+            "tool_counts": {
+              "treedb_phrase_search": 3,
+              "treedb_search_code": 2,
+              "treedb_find_symbol": 2,
+              "grep_search": 4,
+              "treedb_get_file_context": 1,
+              "list_dir": 1,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_phrase_search": 1432,
+              "treedb_search_code": 2987,
+              "treedb_find_symbol": 7435,
+              "grep_search": 1889,
+              "treedb_get_file_context": 2876,
+              "list_dir": 94,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.1818,
+            "pass": false,
+            "precision": 1.0,
+            "file_recall": 0.1,
+            "file_f1": 0.1818,
+            "exact_all_files": false,
+            "symbol_recall": 0.0,
+            "n_gold_files": 10,
+            "n_pred_files": 1,
+            "n_matched": 1
+          }
+        },
+        "scikit-learn__scikit-learn-24076": {
+          "task_id": "scikit-learn__scikit-learn-24076",
+          "repo": "scikit-learn/scikit-learn",
+          "metrics": {
+            "prompt_tokens": 74114,
+            "output_tokens": 1011,
+            "thought_tokens": 1896,
+            "total_tokens": 77021,
+            "turns": 7,
+            "tool_calls": 16,
+            "treedb_tool_calls": 15,
+            "compactions": 0,
+            "wall_s": 35.9,
+            "tool_counts": {
+              "treedb_phrase_search": 7,
+              "treedb_find_symbol": 3,
+              "treedb_search_code": 2,
+              "treedb_code_graph": 1,
+              "treedb_get_file_context": 2,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_phrase_search": 10810,
+              "treedb_find_symbol": 7741,
+              "treedb_search_code": 2862,
+              "treedb_code_graph": 6500,
+              "treedb_get_file_context": 11154,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.1818,
+            "pass": false,
+            "precision": 1.0,
+            "file_recall": 0.1,
+            "file_f1": 0.1818,
+            "exact_all_files": false,
+            "symbol_recall": 0.3,
+            "n_gold_files": 10,
+            "n_pred_files": 1,
+            "n_matched": 1
+          }
+        },
+        "webcompat__webcompat.com-2731": {
+          "task_id": "webcompat__webcompat.com-2731",
+          "repo": "webcompat/webcompat.com",
+          "metrics": {
+            "prompt_tokens": 178986,
+            "output_tokens": 1744,
+            "thought_tokens": 2771,
+            "total_tokens": 183501,
+            "turns": 10,
+            "tool_calls": 20,
+            "treedb_tool_calls": 13,
+            "compactions": 0,
+            "wall_s": 48.017,
+            "tool_counts": {
+              "treedb_phrase_search": 3,
+              "treedb_search_code": 2,
+              "grep_search": 5,
+              "treedb_get_file_context": 7,
+              "list_dir": 1,
+              "treedb_find_symbol": 1,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_phrase_search": 6384,
+              "treedb_search_code": 5206,
+              "grep_search": 17734,
+              "treedb_get_file_context": 42404,
+              "list_dir": 35,
+              "treedb_find_symbol": 7000,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.8421,
+            "pass": true,
+            "precision": 0.8889,
+            "file_recall": 0.8,
+            "file_f1": 0.8421,
+            "exact_all_files": false,
+            "symbol_recall": 0.3333,
+            "n_gold_files": 10,
+            "n_pred_files": 9,
+            "n_matched": 8
+          }
+        },
+        "scipy__scipy-5647": {
+          "task_id": "scipy__scipy-5647",
+          "repo": "scipy/scipy",
+          "metrics": {
+            "prompt_tokens": 164889,
+            "output_tokens": 1641,
+            "thought_tokens": 10471,
+            "total_tokens": 177001,
+            "turns": 10,
+            "tool_calls": 24,
+            "treedb_tool_calls": 20,
+            "compactions": 0,
+            "wall_s": 93.929,
+            "tool_counts": {
+              "treedb_get_file_context": 8,
+              "list_dir": 2,
+              "treedb_search_code": 1,
+              "treedb_find_symbol": 1,
+              "treedb_phrase_search": 10,
+              "grep_search": 1,
+              "submit_answer": 1
+            },
+            "tool_bytes": {
+              "treedb_get_file_context": 36772,
+              "list_dir": 475,
+              "treedb_search_code": 2570,
+              "treedb_find_symbol": 41,
+              "treedb_phrase_search": 9313,
+              "grep_search": 667,
+              "submit_answer": 66
+            }
+          },
+          "grade": {
+            "score": 0.2857,
+            "pass": false,
+            "precision": 0.6667,
+            "file_recall": 0.1818,
+            "file_f1": 0.2857,
+            "exact_all_files": false,
+            "symbol_recall": 0.0,
+            "n_gold_files": 11,
+            "n_pred_files": 3,
+            "n_matched": 2
+          }
+        }
+      }
+    }
+  }
+}
