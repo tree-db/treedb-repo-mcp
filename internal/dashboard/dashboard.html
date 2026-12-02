@@ -300,6 +300,231 @@
     font-family: var(--mono);
     margin-right: 4px;
   }
+
+  /* Option C: Pure scalable Repo Swimlanes (zero CSS motion) */
+  .swimlanes {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+    gap: 12px;
+    align-items: start;
+    padding: 12px;
+  }
+  .repo-lane {
+    background: #fbfaf4;
+    border: 1px solid #d5d1c1;
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .repo-lane-head {
+    padding: 9px 11px;
+    background: #f0eee3;
+    border-bottom: 1px solid #d5d1c1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .repo-lane-title {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .repo-lane-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .repo-lane-body {
+    padding: 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .agent-card {
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--green);
+    border-radius: 5px;
+    padding: 9px 10px;
+  }
+  .agent-card.needs-attention {
+    border-left-color: var(--amber);
+    background: #fffdf8;
+  }
+  .agent-card.is-inactive-card {
+    border-left-color: #b5b2a4;
+    background: #fcfcf6;
+  }
+  .ac-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+  }
+  .ac-name {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ac-age {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .ac-tags {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    margin-bottom: 5px;
+  }
+  .ac-branch {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 220px;
+  }
+  .ac-summary {
+    font-size: 12.5px;
+    color: var(--ink);
+    line-height: 1.42;
+    margin-bottom: 8px;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .ac-summary.is-empty {
+    color: var(--muted);
+    font-style: italic;
+  }
+  .ac-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .ac-cache {
+    color: var(--green);
+    font-weight: 700;
+  }
+  .ac-cache.mid { color: #2837a8; }
+  .ac-cache.low { color: var(--amber); }
+  .ac-actions {
+    display: inline-flex;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .ac-actions button {
+    padding: 2px 7px;
+    font-size: 11px;
+  }
+  .ac-sub-live {
+    margin: 5px 0 6px;
+    padding: 4px 7px;
+    border-left: 2px solid var(--green);
+    background: #ebf7ee;
+    border-radius: 3px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: #166630;
+  }
+  details.ac-sub-done {
+    margin-top: 6px;
+  }
+  details.ac-sub-done > summary {
+    cursor: pointer;
+    list-style: none;
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    background: #fbfaf4;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 2px 7px;
+  }
+  details.ac-sub-done > summary::-webkit-details-marker { display: none; }
+  .ac-sub-item {
+    margin-top: 5px;
+    padding: 5px 7px;
+    background: #fbfaf4;
+    border-left: 2px solid #cfcbb9;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: #3a3934;
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  details.lane-more > summary {
+    cursor: pointer;
+    list-style: none;
+    text-align: center;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    border: 1px dashed #cfcbb9;
+    border-radius: 4px;
+    padding: 5px 8px;
+    background: #ffffff;
+  }
+  details.lane-more > summary::-webkit-details-marker { display: none; }
+  details.lane-more > .lane-more-list {
+    margin-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  details.inactive-drawer {
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    margin-top: 10px;
+  }
+  details.inactive-drawer > summary {
+    cursor: pointer;
+    list-style: none;
+    padding: 9px 12px;
+    background: #fbfaf4;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  details.inactive-drawer > summary::-webkit-details-marker { display: none; }
+  .inactive-grid {
+    padding: 10px;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    gap: 8px;
+    border-top: 1px solid var(--border);
+  }
   pre.cmd-snippet {
     margin: 6px 0 0;
     padding: 8px 10px;
@@ -477,48 +702,18 @@
     <div class="agent-partition is-active" id="activeAgentsPartition">
       <div class="partition-bar">
         <span><span class="dot live" style="margin-right:6px"></span>Active Now <span class="badge b-green" id="activeAgentsCountBadge" style="margin-left:4px">0</span></span>
-        <span class="partition-hint" id="activeAgentsHint">Autonomous task runs (including CI/timer waits), active leases, and live push streams</span>
+        <span class="partition-hint" id="activeAgentsHint">Grouped by repo &middot; active runs, live subagents, leases, and push streams</span>
       </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Repo / Branch / Task</th>
-              <th>Agent / Host</th>
-              <th>Current Work / Last Tool</th>
-              <th>State &amp; Push Channel</th>
-              <th>Leases &amp; Inbox</th>
-              <th>Last Seen</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody id="activeAgentsBody"></tbody>
-        </table>
-      </div>
+      <div class="swimlanes" id="activeAgentsBody"></div>
     </div>
 
-    <div class="agent-partition is-inactive" id="inactiveAgentsPartition">
-      <div class="partition-bar">
-        <span><span class="dot" style="margin-right:6px"></span>Inactive / Recent <span class="badge b-gray" id="inactiveAgentsCountBadge" style="margin-left:4px">0</span></span>
-        <span class="partition-hint">Task/run finished, idle, or disconnected &middot; pushed messages queue for piggyback delivery on next call</span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Repo / Branch / Task</th>
-              <th>Agent / Host</th>
-              <th>Last Work / Tool</th>
-              <th>State &amp; Push Channel</th>
-              <th>Leases &amp; Inbox</th>
-              <th>Last Seen</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody id="inactiveAgentsBody"></tbody>
-        </table>
-      </div>
-    </div>
+    <details class="inactive-drawer" id="inactiveAgentsPartition">
+      <summary>
+        <span><span class="dot" style="margin-right:6px"></span>Inactive / Recent <span class="badge b-gray" id="inactiveAgentsCountBadge" style="margin-left:4px">0</span> <span class="muted" style="font-weight:400;margin-left:6px">▸ click to expand</span></span>
+        <span class="partition-hint">Finished, idle, or disconnected &middot; dead rows auto-expire cleanly</span>
+      </summary>
+      <div class="inactive-grid" id="inactiveAgentsBody"></div>
+    </details>
 
     <details style="margin-top:8px">
       <summary>Connect an agent for instant low-resource push (SSE / Long-Poll / MCP Piggyback)</summary>
@@ -1294,62 +1489,98 @@ async function loadAgents() {
   }
 }
 
-function renderAgentRow(a, isChild) {
-  const aliases = (a.alias_ids && a.alias_ids.length) ? 'aka ' + a.alias_ids.slice(0, 2).join(', ') : '';
-  const meta = [a.host || '', a.client || '', a.model || '', aliases, a.session_id ? a.session_id.slice(0, 12) : ''].filter(Boolean).join(' · ');
-  const leasesBadges = [];
-  if (a.active_lease_count > 0) leasesBadges.push(`<span class="badge b-green">${a.active_lease_count} active lease</span>`);
-  if (a.stale_lease_count > 0) leasesBadges.push(`<span class="badge b-amber">${a.stale_lease_count} stale</span>`);
-  if (a.unread_count > 0) {
-    const cls = a.urgent_unread_count > 0 ? 'b-red' : 'b-blue';
-    leasesBadges.push(`<span class="badge ${cls}">${a.unread_count} unread${a.urgent_unread_count ? ' (' + a.urgent_unread_count + ' urgent)' : ''}</span>`);
-  }
-  const hasTok = Number(a.token_total || 0) > 0 || Number(a.token_input_total || 0) > 0;
-  const tokLine = hasTok
-    ? `<div class="mono" style="font-size:11px;margin-top:3px"><span class="badge ${Number(a.token_cache_hit_pct || 0) >= 60 ? 'b-green' : (Number(a.token_cache_hit_pct || 0) >= 25 ? 'b-blue' : 'b-amber')}">cache ${Number(a.token_cache_hit_pct || 0).toFixed(1)}%</span> <span class="muted">${fmtTokens(a.token_total || (Number(a.token_input_total || 0) + Number(a.token_output_total || 0)))} tok (${fmtTokens(a.token_cache_read || 0)} cached / ${fmtTokens(a.token_output_total || 0)} out${a.llm_calls ? ' · ' + a.llm_calls + ' LLM' : ''})</span></div>`
-    : '';
+function shortModel(m) {
+  const s = (m || '').trim();
+  if (!s) return '';
+  return s
+    .replace(/^gemini-4-/, '')
+    .replace(/-tiered-/, '-')
+    .replace(/-medium$/, '-med')
+    .replace(/-high$/, '-hi')
+    .replace(/^claude-/, '');
+}
+
+function renderAgentCard(a, kids, showRepoLabel) {
   const pushHint = a.push_connected
     ? `Instant live push (${(a.push_transports || ['sse']).join('+')})`
     : (a.delivery_channel === 'piggyback' ? 'Piggyback push on next MCP call' : 'Queued in inbox');
-  const rowCls = [a.is_active ? '' : 'inactive-row', isChild ? 'subagent-row' : ''].filter(Boolean).join(' ');
-  const btnCls = a.is_active ? 'sm secondary' : 'sm';
-  const roleBadge = isChild
-    ? `<span class="badge b-gray" style="margin-left:4px">${esc(a.subagent_role || 'subagent')}</span>`
-    : (a.subagent_count > 0 ? `<span class="badge b-blue" style="margin-left:4px">${a.subagent_count} subagent${a.subagent_count === 1 ? '' : 's'}${a.active_subagent_count ? ' (' + a.active_subagent_count + ' active)' : ''}</span>` : '');
-  const prefix = isChild ? '<span class="subagent-branch">↳</span>' : '';
+  const needsAttn = a.status === 'blocked' || a.status === 'failed' || a.urgent_unread_count > 0 || a.stale_lease_count > 0;
+  const cardCls = ['agent-card', !a.is_active ? 'is-inactive-card' : (needsAttn ? 'needs-attention' : '')].filter(Boolean).join(' ');
+
+  const tags = [];
+  if (showRepoLabel && a.repo) tags.push(`<span class="badge b-gray">${esc(a.repo)}</span>`);
+  if (a.status === 'blocked' || a.status === 'failed') tags.push(`<span class="badge b-amber">${esc(a.status.toUpperCase())}</span>`);
+  if (a.task_ref) tags.push(`<span class="badge b-blue">${esc(a.task_ref)}</span>`);
+  if (a.branch) tags.push(`<span class="ac-branch" title="${esc(a.branch)}">${esc(a.branch)}</span>`);
+  if (a.push_connected) tags.push(`<span class="badge b-green">live push</span>`);
+  if (a.active_lease_count > 0) tags.push(`<span class="badge b-green">${a.active_lease_count} lease</span>`);
+  if (a.stale_lease_count > 0) tags.push(`<span class="badge b-amber">${a.stale_lease_count} stale</span>`);
+  if (a.unread_count > 0) {
+    const cls = a.urgent_unread_count > 0 ? 'b-red' : 'b-blue';
+    tags.push(`<span class="badge ${cls}">${a.unread_count} unread</span>`);
+  }
+
+  const hasTok = Number(a.token_total || 0) > 0 || Number(a.token_input_total || 0) > 0;
+  const tokTotal = a.token_total || (Number(a.token_input_total || 0) + Number(a.token_output_total || 0));
+  const pct = Number(a.token_cache_hit_pct || 0);
+  const pctCls = pct >= 60 ? '' : (pct >= 25 ? ' mid' : ' low');
+
+  const footParts = [];
+  if (hasTok) {
+    footParts.push(`<span class="ac-cache${pctCls}" title="${fmtTokens(a.token_cache_read || 0)} cached / ${fmtTokens(a.token_output_total || 0)} out · ${a.llm_calls || 0} LLM calls">${pct.toFixed(1)}%</span>`);
+    footParts.push(`<span>${fmtTokens(tokTotal)}</span>`);
+  }
+  if (a.model) footParts.push(`<span title="${esc(a.model)}">${esc(shortModel(a.model))}</span>`);
+  if (a.last_tool) footParts.push(`<span>${esc(a.last_tool)}</span>`);
+  else if (!hasTok && a.client) footParts.push(`<span>${esc(a.client)}</span>`);
+
+  const liveKids = (kids || []).filter(k => !!k.is_active);
+  const doneKids = (kids || []).filter(k => !k.is_active);
+  const liveKidsHTML = liveKids.map(k => {
+    const kTok = Number(k.token_total || 0) > 0 ? ' · ' + fmtTokens(k.token_total) : '';
+    return `<div class="ac-sub-live">↳ active: <strong>${esc(k.subagent_role || k.agent_id)}</strong> · ${relTime(k.last_seen_iso)}${kTok}</div>`;
+  }).join('');
+  let doneKidsHTML = '';
+  if (doneKids.length > 0) {
+    const firstLabel = doneKids.length === 1
+      ? `1 finished subagent: ${doneKids[0].subagent_role || doneKids[0].agent_id}`
+      : `${doneKids.length} finished subagents`;
+    doneKidsHTML = `
+      <details class="ac-sub-done">
+        <summary>↳ ${esc(firstLabel)} ▸</summary>
+        ${doneKids.map(k => {
+          const kTok = Number(k.token_total || 0) > 0
+            ? `${Number(k.token_cache_hit_pct || 0).toFixed(1)}% · ${fmtTokens(k.token_total)}`
+            : (k.status || 'idle');
+          return `<div class="ac-sub-item"><span><strong>${esc(k.subagent_role || k.agent_id)}</strong> (${esc(k.agent_id)})</span><span>${esc(kTok)} · ${relTime(k.last_seen_iso)}</span></div>`;
+        }).join('')}
+      </details>
+    `;
+  }
+
+  const metaTitle = [a.host, a.client, a.model, (a.alias_ids && a.alias_ids.length) ? 'aka ' + a.alias_ids.join(', ') : '', a.session_id].filter(Boolean).join(' · ');
+  const summaryHTML = a.summary
+    ? `<div class="ac-summary" title="${esc(a.summary)}">${esc(a.summary)}</div>`
+    : `<div class="ac-summary is-empty">${a.is_active ? 'Active session (no checkpoint summary yet)' : 'Completed / idle session'}</div>`;
+
   return `
-    <tr class="${rowCls}">
-      <td class="mono">
-        <strong>${esc(a.repo || '—')}</strong>
-        ${(a.branch || a.task_ref) ? `<div class="muted" style="font-size:11px">${esc([a.branch, a.task_ref].filter(Boolean).join(' · '))}</div>` : ''}
-      </td>
-      <td>
-        ${prefix}<strong>${esc(a.agent_id)}</strong>${roleBadge}
-        ${meta ? `<div class="mono muted" style="font-size:11px">${esc(meta)}</div>` : ''}
-      </td>
-      <td>
-        ${a.summary ? `<div>${esc(a.summary)}</div>` : '<div class="muted">—</div>'}
-        <div class="mono muted" style="font-size:11px;margin-top:2px">
-          ${a.status ? esc(a.status) : ''}${a.last_tool ? ' · last: ' + esc(a.last_tool) : ''}${(a.turn_count || a.call_count) ? ` · ${a.turn_count || 0} checkpoints / ${a.call_count || 0} calls` : ''}
-        </div>
-        ${tokLine}
-      </td>
-      <td>
-        <div>${agentStateBadge(a)}</div>
-        <div style="margin-top:3px">${pushChannelBadge(a)}</div>
-      </td>
-      <td>
-        ${leasesBadges.length ? `<div style="display:flex;gap:4px;flex-wrap:wrap">${leasesBadges.join('')}</div>` : '<span class="muted">—</span>'}
-        ${(a.leased_resources && a.leased_resources.length) ? `<div class="mono muted" style="font-size:11px;margin-top:2px">${esc(a.leased_resources.slice(0, 2).join(', '))}</div>` : ''}
-      </td>
-      <td class="mono muted" style="white-space:nowrap" title="${esc(a.last_seen_iso || '')}">${relTime(a.last_seen_iso)}</td>
-      <td>
-        <div class="actions">
-          <button class="${btnCls}" data-agent="${esc(a.agent_id)}" data-repo="${esc(a.repo || '')}" data-task="${esc(a.task_ref || '')}" data-hint="${esc(pushHint)}" onclick="openQuickPushBtn(this)">Push Message</button>
+    <article class="${cardCls}">
+      <div class="ac-top">
+        <span class="ac-name" title="${esc(metaTitle)}">${esc(a.agent_id)}</span>
+        <span class="ac-age" title="${esc(a.last_seen_iso || '')}">${relTime(a.last_seen_iso)}</span>
+      </div>
+      ${tags.length ? `<div class="ac-tags">${tags.join('')}</div>` : ''}
+      ${summaryHTML}
+      ${liveKidsHTML}
+      <div class="ac-foot">
+        <span>${footParts.join(' · ') || esc(a.status || '—')}</span>
+        <span class="ac-actions">
+          <button class="sm" data-agent="${esc(a.agent_id)}" data-repo="${esc(a.repo || '')}" data-task="${esc(a.task_ref || '')}" data-hint="${esc(pushHint)}" onclick="openQuickPushBtn(this)">Msg</button>
           <button class="sm" data-agent="${esc(a.agent_id)}" onclick="filterByAgent(this.dataset.agent)">Filter</button>
-        </div>
-      </td>
-    </tr>
+        </span>
+      </div>
+      ${doneKidsHTML}
+    </article>
   `;
 }
 
@@ -1357,7 +1588,6 @@ function groupAgentsWithSubagents(allAgents, wantActive) {
   const byID = new Map();
   (allAgents || []).forEach(a => byID.set((a.agent_id || '').toLowerCase(), a));
   const childrenByParent = new Map();
-  const rendered = new Set();
   (allAgents || []).forEach(a => {
     const pid = (a.parent_agent_id || '').toLowerCase();
     if (pid && byID.has(pid) && pid !== (a.agent_id || '').toLowerCase()) {
@@ -1365,35 +1595,22 @@ function groupAgentsWithSubagents(allAgents, wantActive) {
       childrenByParent.get(pid).push(a);
     }
   });
-  const rows = [];
+  const top = [];
   (allAgents || []).forEach(a => {
     const idLow = (a.agent_id || '').toLowerCase();
     const pid = (a.parent_agent_id || '').toLowerCase();
     const hasParent = pid && byID.has(pid) && pid !== idLow;
-    if (hasParent) return; // rendered underneath its parent
+    if (hasParent) return;
     if (!!a.is_active !== wantActive) return;
-    rows.push({agent: a, isChild: false});
-    rendered.add(idLow);
-    const kids = childrenByParent.get(idLow) || [];
-    kids.forEach(ch => {
-      rows.push({agent: ch, isChild: true});
-      rendered.add((ch.agent_id || '').toLowerCase());
-    });
+    top.push({agent: a, children: childrenByParent.get(idLow) || []});
   });
-  // Fallback for any orphaned subagent whose parent wasn't in the same partition.
-  (allAgents || []).forEach(a => {
-    const idLow = (a.agent_id || '').toLowerCase();
-    if (!rendered.has(idLow) && !!a.is_active === wantActive) {
-      rows.push({agent: a, isChild: !!a.parent_agent_id});
-    }
-  });
-  return rows;
+  return top;
 }
 
 function renderAgentsTable(agents) {
   const all = agents || [];
-  const activeRows = groupAgentsWithSubagents(all, true);
-  const inactiveRows = groupAgentsWithSubagents(all, false);
+  const activeGroups = groupAgentsWithSubagents(all, true);
+  const inactiveGroups = groupAgentsWithSubagents(all, false);
   const liveCount = all.filter(a => !!a.is_active && !!a.push_connected).length;
   const stFilter = (document.getElementById('agentFilterState').value || '').trim();
 
@@ -1401,20 +1618,66 @@ function renderAgentsTable(agents) {
   const inactivePart = document.getElementById('inactiveAgentsPartition');
   activePart.classList.toggle('hidden', stFilter === 'inactive' || stFilter === 'stale');
   inactivePart.classList.toggle('hidden', stFilter === 'active_only' || stFilter === 'push_ready');
+  if (stFilter === 'inactive' || stFilter === 'stale') inactivePart.open = true;
 
-  document.getElementById('activeAgentsCountBadge').textContent = String(activeRows.filter(r => r.agent.is_active).length);
-  document.getElementById('activeAgentsHint').textContent = liveCount > 0
-    ? `${liveCount} live SSE/wait push stream(s) connected`
-    : 'Autonomous task runs (including CI/timer waits), subagents, active leases, and live push streams';
-  document.getElementById('inactiveAgentsCountBadge').textContent = String(inactiveRows.length);
+  // Group active top-level agents into Repo Swimlanes (sorted busiest-first, then alphabetical).
+  const lanesMap = new Map();
+  activeGroups.forEach(item => {
+    const repoKey = (item.agent.repo || '').trim() || 'Other / Unscoped';
+    if (!lanesMap.has(repoKey)) lanesMap.set(repoKey, []);
+    lanesMap.get(repoKey).push(item);
+  });
+  const lanes = Array.from(lanesMap.entries()).sort((a, b) => {
+    if (a[0] === 'Other / Unscoped') return 1;
+    if (b[0] === 'Other / Unscoped') return -1;
+    if (b[1].length !== a[1].length) return b[1].length - a[1].length;
+    return a[0].localeCompare(b[0]);
+  });
 
-  document.getElementById('activeAgentsBody').innerHTML = activeRows.length
-    ? activeRows.map(r => renderAgentRow(r.agent, r.isChild)).join('')
-    : `<tr><td colspan="7" class="muted">No agents currently active in this scope. Agents become active automatically via zero-token harness hooks, task-start checkpoints (<code>register_turn status="working"</code>), MCP work calls, active leases, or <code>treedb-repo-mcp agent watch</code>.</td></tr>`;
+  document.getElementById('activeAgentsCountBadge').textContent = String(activeGroups.length);
+  document.getElementById('activeAgentsHint').textContent = lanes.length
+    ? `${lanes.length} repo lane${lanes.length === 1 ? '' : 's'}${liveCount ? ' · ' + liveCount + ' live SSE push' : ''}`
+    : 'Grouped by repo · active runs, live subagents, leases, and push streams';
+  document.getElementById('inactiveAgentsCountBadge').textContent = String(inactiveGroups.length);
 
-  document.getElementById('inactiveAgentsBody').innerHTML = inactiveRows.length
-    ? inactiveRows.map(r => renderAgentRow(r.agent, r.isChild)).join('')
-    : `<tr><td colspan="7" class="muted">No inactive or recently completed agents in this scope/window.</td></tr>`;
+  const LANE_VISIBLE_CAP = 4;
+  if (!lanes.length) {
+    document.getElementById('activeAgentsBody').innerHTML =
+      `<div class="muted" style="grid-column:1/-1;padding:8px 2px">No agents currently active in this scope. Agents appear automatically via zero-token harness hooks, task-start checkpoints (<code>register_turn status="working"</code>), active leases, or <code>treedb-repo-mcp agent watch</code>.</div>`;
+  } else {
+    document.getElementById('activeAgentsBody').innerHTML = lanes.map(([repoName, items]) => {
+      // Sort blocked/attention workers to the top of each lane, then freshest first.
+      items.sort((x, y) => {
+        const ax = (x.agent.status === 'blocked' || x.agent.status === 'failed' || x.agent.urgent_unread_count > 0) ? 0 : 1;
+        const ay = (y.agent.status === 'blocked' || y.agent.status === 'failed' || y.agent.urgent_unread_count > 0) ? 0 : 1;
+        if (ax !== ay) return ax - ay;
+        return (y.agent.last_seen_at || 0) - (x.agent.last_seen_at || 0);
+      });
+      const visible = items.slice(0, LANE_VISIBLE_CAP);
+      const overflow = items.slice(LANE_VISIBLE_CAP);
+      const laneTok = items.reduce((s, it) => s + Number(it.agent.token_total || 0), 0);
+      const tokPill = laneTok > 0 ? `<span class="mono muted" style="font-size:11px">${fmtTokens(laneTok)}</span>` : '';
+      const overflowHTML = overflow.length
+        ? `<details class="lane-more"><summary>+ ${overflow.length} more worker${overflow.length === 1 ? '' : 's'} in ${esc(repoName)} ▸</summary><div class="lane-more-list">${overflow.map(it => renderAgentCard(it.agent, it.children, false)).join('')}</div></details>`
+        : '';
+      return `
+        <section class="repo-lane">
+          <div class="repo-lane-head">
+            <span class="repo-lane-title" title="${esc(repoName)}">${esc(repoName)}</span>
+            <span class="repo-lane-meta">${tokPill}<span class="badge b-green">${items.length} active</span></span>
+          </div>
+          <div class="repo-lane-body">
+            ${visible.map(it => renderAgentCard(it.agent, it.children, false)).join('')}
+            ${overflowHTML}
+          </div>
+        </section>
+      `;
+    }).join('');
+  }
+
+  document.getElementById('inactiveAgentsBody').innerHTML = inactiveGroups.length
+    ? inactiveGroups.map(it => renderAgentCard(it.agent, it.children, true)).join('')
+    : `<div class="muted" style="grid-column:1/-1;padding:4px 2px">No inactive or recently completed agents in this scope/window.</div>`;
 }
 
 function updateActiveAgentPickers(agents) {
@@ -1899,6 +2162,7 @@ function switchAnalyticsTab(tab) {
 
 function fmtTokens(n) {
   const v = Number(n || 0);
+  if (v >= 1000000000) return (v / 1000000000).toFixed(2) + 'B';
   if (v >= 1000000) return (v / 1000000).toFixed(1) + 'M';
   if (v >= 1000) return (v / 1000).toFixed(1) + 'k';
   return String(v);
