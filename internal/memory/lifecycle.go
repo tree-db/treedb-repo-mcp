@@ -339,6 +339,7 @@ func (s *Service) Pack(ctx context.Context, opts PackOptions) (PackResponse, err
 		AsOf:                    opts.AsOf,
 		VerificationStatus:      opts.VerificationStatus,
 		MinConfidence:           opts.MinConfidence,
+		ExcludeHandoffs:         true,
 		ExcludeInjectionFlagged: excludeInj,
 		GraphHops:               graphHops,
 		TopK:                    20,

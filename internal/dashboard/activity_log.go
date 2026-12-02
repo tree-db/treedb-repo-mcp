@@ -1,0 +1,363 @@
+package dashboard
+
+import (
+	"encoding/csv"
+	"encoding/json"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/snissn/treedb-repo-mcp/internal/memory"
+	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
+)
+
+// ActivityLogEntry is one chronological item in the unified Activity Log
+// (separating operational activity — task checkpoints, session handoffs, and
+// lease lifecycle events — from the evergreen Knowledge Base).
+type ActivityLogEntry struct {
+	ID           string   `json:"id"`
+	Type         string   `json:"type"` // checkpoint | handoff | lease
+	Repo         string   `json:"repo,omitempty"`
+	AgentID      string   `json:"agent_id,omitempty"`
+	SessionID    string   `json:"session_id,omitempty"`
+	Branch       string   `json:"branch,omitempty"`
+	TaskRef      string   `json:"task_ref,omitempty"`
+	Status       string   `json:"status,omitempty"`
+	Title        string   `json:"title,omitempty"`
+	Summary      string   `json:"summary"`
+	NextAction   string   `json:"next_action,omitempty"`
+	FilesTouched []string `json:"files_touched,omitempty"`
+	CreatedAt    int64    `json:"created_at"`
+	CreatedAtISO string   `json:"created_at_iso"`
+}
+
+func (h *Handler) handleActivityLog(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	repoFilter := strings.TrimSpace(q.Get("repo"))
+	typeFilter := strings.ToLower(strings.TrimSpace(q.Get("type")))
+	agentFilter := strings.TrimSpace(q.Get("agent"))
+	statusFilter := strings.ToLower(strings.TrimSpace(q.Get("status")))
+	textFilter := strings.TrimSpace(q.Get("q"))
+	now := time.Now().UTC()
+	sinceUnix := parseSinceMinutesParam(q.Get("since_minutes"), now)
+	if sinceUnix == 0 && strings.TrimSpace(q.Get("window")) != "" {
+		if _, dur := parseWindowParam(q.Get("window")); dur > 0 {
+			sinceUnix = now.Add(-dur).Unix()
+		}
+	}
+	limit := 120
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 300 {
+			limit = n
+		}
+	}
+
+	wantType := func(t string) bool {
+		return typeFilter == "" || typeFilter == "all" || typeFilter == t
+	}
+
+	var entries []ActivityLogEntry
+	counts := map[string]int{
+		"checkpoint": 0,
+		"handoff":    0,
+		"lease":      0,
+	}
+
+	// 1. Task/run checkpoints (agent_turns via TreeDB secondary/range indexes).
+	if wantType("checkpoint") {
+		if h.md != nil && h.md.ControlStore() != nil {
+			turns, err := h.md.ControlStore().ListTurns(telemetry.TurnFilter{
+				Repo:      repoFilter,
+				AgentID:   agentFilter,
+				Status:    statusFilter,
+				Query:     textFilter,
+				SinceUnix: sinceUnix,
+				Limit:     limit,
+			})
+			if err == nil {
+				for _, t := range turns {
+					counts["checkpoint"]++
+					entries = append(entries, ActivityLogEntry{
+						ID:           t.ID,
+						Type:         "checkpoint",
+						Repo:         t.Repo,
+						AgentID:      t.AgentID,
+						SessionID:    t.SessionID,
+						Branch:       t.Branch,
+						TaskRef:      t.TaskRef,
+						Status:       t.Status,
+						Summary:      t.Summary,
+						NextAction:   t.NextAction,
+						FilesTouched: t.FilesTouched,
+						CreatedAt:    t.CreatedAt,
+						CreatedAtISO: t.CreatedAtISO,
+					})
+				}
+			}
+		} else if coordSvc := h.coordService(); coordSvc != nil {
+			sinceMin := 0
+			if sinceUnix > 0 {
+				sinceMin = int(now.Sub(time.Unix(sinceUnix, 0)).Minutes())
+			}
+			_, turns := coordSvc.ListTurnsAndSessions(repoFilter, agentFilter, statusFilter, sinceMin, limit)
+			qLow := strings.ToLower(textFilter)
+			for _, t := range turns {
+				if qLow != "" {
+					hay := strings.ToLower(t.AgentID + " " + t.Repo + " " + t.TaskRef + " " + t.Branch + " " + t.Summary + " " + t.NextAction)
+					if !strings.Contains(hay, qLow) {
+						continue
+					}
+				}
+				counts["checkpoint"]++
+				entries = append(entries, ActivityLogEntry{
+					ID:           t.ID,
+					Type:         "checkpoint",
+					Repo:         t.Repo,
+					AgentID:      t.AgentID,
+					SessionID:    t.SessionID,
+					Branch:       t.Branch,
+					TaskRef:      t.TaskRef,
+					Status:       t.Status,
+					Summary:      t.Summary,
+					NextAction:   t.NextAction,
+					FilesTouched: t.FilesTouched,
+					CreatedAt:    t.CreatedAt,
+					CreatedAtISO: t.CreatedAtISO,
+				})
+			}
+		}
+	}
+
+	// 2. Session handoffs (tier="handoff" — kept out of the evergreen Knowledge Base).
+	if wantType("handoff") {
+		handoffs, _ := h.collectMemories(r.Context(), repoFilter, "handoff", "", false, textFilter, true, limit)
+		agentLow := strings.ToLower(agentFilter)
+		for _, mv := range handoffs {
+			ts := parseISOUnix(mv.UpdatedAt)
+			if ts == 0 {
+				ts = parseISOUnix(mv.CreatedAt)
+			}
+			if sinceUnix > 0 && ts > 0 && ts < sinceUnix {
+				continue
+			}
+			if agentLow != "" && !strings.Contains(strings.ToLower(mv.SourceAgentID), agentLow) {
+				continue
+			}
+			st := "active"
+			if !mv.Active {
+				st = "superseded"
+			}
+			if statusFilter != "" && statusFilter != st {
+				continue
+			}
+			var branch, taskRef string
+			for _, tag := range mv.Tags {
+				if strings.HasPrefix(tag, "branch:") {
+					branch = strings.TrimPrefix(tag, "branch:")
+				} else if strings.HasPrefix(tag, "task:") {
+					taskRef = strings.TrimPrefix(tag, "task:")
+				}
+			}
+			iso := mv.UpdatedAt
+			if iso == "" {
+				iso = mv.CreatedAt
+			}
+			counts["handoff"]++
+			entries = append(entries, ActivityLogEntry{
+				ID:           mv.ID,
+				Type:         "handoff",
+				Repo:         mv.Repo,
+				AgentID:      mv.SourceAgentID,
+				Branch:       branch,
+				TaskRef:      taskRef,
+				Status:       st,
+				Title:        mv.Title,
+				Summary:      mv.Body,
+				FilesTouched: mv.LinkedPaths,
+				CreatedAt:    ts,
+				CreatedAtISO: iso,
+			})
+		}
+	}
+
+	// 3. Cooperative lease lifecycle events (active/stale/released/overridden).
+	if wantType("lease") {
+		if coordSvc := h.coordService(); coordSvc != nil {
+			leases := coordSvc.ListLeases(r.Context(), coord.LeaseFilter{
+				Repo:    repoFilter,
+				AgentID: agentFilter,
+				Status:  statusFilter,
+				Limit:   limit,
+			})
+			qLow := strings.ToLower(textFilter)
+			for _, l := range leases {
+				ts := l.LastHeartbeatAt
+				iso := l.LastHeartbeatISO
+				if ts == 0 {
+					ts = l.AcquiredAt
+					iso = l.AcquiredAtISO
+				}
+				if sinceUnix > 0 && ts > 0 && ts < sinceUnix {
+					continue
+				}
+				summary := l.Summary
+				if summary == "" {
+					summary = "Lease on " + l.Resource
+				}
+				if qLow != "" {
+					hay := strings.ToLower(l.Resource + " " + l.Repo + " " + l.HolderAgentID + " " + l.Branch + " " + l.TaskRef + " " + summary)
+					if !strings.Contains(hay, qLow) {
+						continue
+					}
+				}
+				counts["lease"]++
+				entries = append(entries, ActivityLogEntry{
+					ID:           l.LeaseID,
+					Type:         "lease",
+					Repo:         l.Repo,
+					AgentID:      l.HolderAgentID,
+					SessionID:    l.HolderSessionID,
+					Branch:       l.Branch,
+					TaskRef:      l.TaskRef,
+					Status:       l.State,
+					Title:        l.Resource,
+					Summary:      summary,
+					FilesTouched: l.OwnedPaths,
+					CreatedAt:    ts,
+					CreatedAtISO: iso,
+				})
+			}
+		}
+	}
+
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].CreatedAt != entries[j].CreatedAt {
+			return entries[i].CreatedAt > entries[j].CreatedAt
+		}
+		return entries[i].ID > entries[j].ID
+	})
+	if len(entries) > limit {
+		entries = entries[:limit]
+	}
+
+	if strings.EqualFold(strings.TrimSpace(q.Get("format")), "csv") {
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="treedb_activity_log.csv"`)
+		cw := csv.NewWriter(w)
+		_ = cw.Write([]string{"created_at", "type", "repo", "agent_id", "status", "branch", "task_ref", "title", "summary", "next_action"})
+		for _, e := range entries {
+			_ = cw.Write([]string{e.CreatedAtISO, e.Type, e.Repo, e.AgentID, e.Status, e.Branch, e.TaskRef, e.Title, e.Summary, e.NextAction})
+		}
+		cw.Flush()
+		return
+	}
+
+	counts["total"] = len(entries)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"entries": entries,
+		"counts":  counts,
+	})
+}
+
+func parseISOUnix(iso string) int64 {
+	s := strings.TrimSpace(iso)
+	if s == "" {
+		return 0
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.Unix()
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.Unix()
+	}
+	return 0
+}
+
+func (h *Handler) handlePurgeMemories(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req struct {
+		Confirm string `json:"confirm"`
+		Repo    string `json:"repo"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(req.Confirm), "purge") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": `confirm must be "purge"`})
+		return
+	}
+	repoFilter := strings.TrimSpace(req.Repo)
+	type target struct {
+		name string
+		svc  *memory.Service
+	}
+	var targets []target
+	if h.md == nil {
+		if h.standaloneMem != nil && (repoFilter == "" || strings.EqualFold(repoFilter, "global")) {
+			targets = append(targets, target{name: "global", svc: h.standaloneMem})
+		}
+	} else {
+		if repoFilter == "" || strings.EqualFold(repoFilter, "global") {
+			if gm := h.md.GlobalMemory(); gm != nil {
+				targets = append(targets, target{name: "global", svc: gm})
+			}
+		}
+		if !strings.EqualFold(repoFilter, "global") {
+			for _, mr := range h.md.Repos() {
+				if repoFilter != "" && !strings.EqualFold(mr.Name, repoFilter) {
+					continue
+				}
+				if memSvc := mr.ActiveMemory(); memSvc != nil {
+					targets = append(targets, target{name: mr.Name, svc: memSvc})
+				}
+			}
+		}
+	}
+	byRepo := make(map[string]int)
+	totalDeleted := 0
+	for _, t := range targets {
+		n, err := t.svc.PurgeAll(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": t.name + ": " + err.Error()})
+			return
+		}
+		if n > 0 {
+			byRepo[t.name] = n
+			totalDeleted += n
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted": totalDeleted,
+		"by_repo": byRepo,
+	})
+}
+
+func (h *Handler) handlePruneAgents(w http.ResponseWriter, r *http.Request) {
+	coordSvc := h.coordService()
+	if coordSvc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "coordination service unavailable"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req struct {
+		OlderThanSec     int64 `json:"older_than_sec"`
+		RemoveDuplicates *bool `json:"remove_duplicates"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	removeDup := true
+	if req.RemoveDuplicates != nil {
+		removeDup = *req.RemoveDuplicates
+	}
+	pruned, err := coordSvc.PruneStalePresence(r.Context(), req.OlderThanSec, removeDup)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pruned": pruned,
+	})
+}

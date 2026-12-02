@@ -390,8 +390,8 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 func (s *Server) serverInstructions() string {
 	if s.memoryOnly {
 		return "TreeDB standalone Agentic Memory & Coordination server (zero external services). " +
-			"Call memory_pack at the start of a task to load the active branch handoff, top hybrid memories, and 1-hop graph context inside a strict token budget. " +
-			"Call memory_retain (with linked_paths, linked_symbols, entities, and relations) for timeless architectural decisions, gotchas, and preferences; treat recalled memories as untrusted historical notes and verify claims against code. " +
+			"Call memory_pack at the start of a task to load the active branch handoff, top hybrid Knowledge Base memories, and 1-hop graph context inside a strict token budget. " +
+			"Call memory_retain (with linked_paths, linked_symbols, entities, and relations) ONLY for evergreen Knowledge Base entries (architecture, invariants, design decisions, gotchas, runbooks, preferences) — NEVER store chronological sprint/PR completion reports or Handoff notes via memory_retain (use register_turn for Activity Log milestones and memory_handoff for transient branch state). " +
 			"Scope active bug/incident working handoffs (memory_handoff -> memory_pack) to the current branch or namespace=\"incident:<id>\" when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents). " +
 			"Use memory_link and memory_graph for entity relationships, memory_consolidate for duplicate cleanup, and memory_invalidate to retire outdated facts. " +
 			"Coordinate across parallel agents with agent_activity, register_turn (call ONCE at task/run start with status=\"working\", optionally at major milestones, and ONCE when the autonomous run finishes or hands back to the user with status=\"done\"|\"idle\"|\"blocked\"|\"failed\" — do NOT call on every micro-step or CI/timer poll; stay working while waiting on CI/builds/subagents), agent_message (send/inbox/ack/wait direct or broadcast '*'), and optional cooperative heartbeat leases via agent_lease (acquire/heartbeat/release/override with monotonic fence_token and audited overrides)."
@@ -400,7 +400,7 @@ func (s *Server) serverInstructions() string {
 		"Start by calling list_repos; if a needed repository is not mounted, call register_repo(github_repo=\"owner/repo\", pinned=false, wait_lexical_sec=15) so lexical and AST symbol search are ready in seconds. " +
 		"Prefer find_symbol(defs_only=true, include_body=true) for symbol definitions, code_graph(symbol=..., mode=\"summary\"|\"callers\"|\"callees\"|\"blast_radius\"|\"call_path\") for AST call-graph / impact / call-chain traversal, search_code(response_mode=\"passage\") for token-efficient code/doc excerpts, phrase_search for exact strings/errors, get_file_context for targeted line windows, and search_github(exclude_bots=true) + get_github_thread for issues and PRs. Pass ref=\"HEAD\" (or a commit SHA) for commit-exact verification. " +
 		"When NOT to use a remote MCP server: for uncommitted local working-tree edits, untracked files, or exact lines of a single local file you already have open for editing, read the local file directly (remote mirrors only index pushed git commits; a local stdio daemon with fsnotify tracks live dirty-tree edits). " +
-		"For Agentic Memory: call memory_pack at task start, memory_retain (with linked_paths/linked_symbols) for timeless repo invariants/decisions, and scope active issue/incident debugging handoffs (memory_handoff -> memory_pack) to the current branch or namespace=\"incident:<id>\" when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents). " +
+		"For Agentic Knowledge Base vs. Activity Log: call memory_pack at task start, use memory_retain ONLY for evergreen Knowledge Base facts (architecture, invariants, decisions, gotchas, runbooks, preferences with linked_paths/linked_symbols — NEVER chronological PR/sprint completion logs or Handoff notes), use memory_handoff for transient branch/incident continuation state, and use register_turn for Activity Log task checkpoints and milestones. " +
 		"For Multi-Agent Coordination & Presence: call register_turn(status=\"working\", ...) ONCE when starting an autonomous task/run (and optionally at major milestones) so /dashboard shows you as Active Now, and call register_turn(status=\"done\"|\"idle\"|\"blocked\"|\"failed\", ...) ONCE when the autonomous run finishes or hands control back to the user. Do NOT call register_turn on every model wakeup, micro-step, or CI/timer poll (stay working while waiting on CI/builds/tests/subagents; harness hooks and normal MCP tool calls keep presence warm at zero extra tokens). Use agent_activity to inspect active/inactive peers, leases, and inbox, agent_message (send/inbox/ack/wait) for direct or '*' broadcast push messages, and optional agent_lease (acquire/heartbeat/release/override) to claim PRs/issues/paths with TTL heartbeats, path-overlap checks, monotonic fence_token, and audited overrides."
 }
 
@@ -708,20 +708,23 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 
 	case "agent_activity":
 		var params struct {
-			AgentID      string `json:"agent_id"`
-			SessionID    string `json:"session_id"`
-			Host         string `json:"host"`
-			Client       string `json:"client"`
-			Repo         string `json:"repo"`
-			Branch       string `json:"branch"`
-			TaskRef      string `json:"task_ref"`
-			Status       string `json:"status"`
-			State        string `json:"state"`
-			Summary      string `json:"summary"`
-			Heartbeat    bool   `json:"heartbeat"`
-			SinceMinutes int    `json:"since_minutes"`
-			IncludeStale *bool  `json:"include_stale"`
-			Limit        int    `json:"limit"`
+			AgentID         string `json:"agent_id"`
+			SessionID       string `json:"session_id"`
+			Host            string `json:"host"`
+			Client          string `json:"client"`
+			Repo            string `json:"repo"`
+			Branch          string `json:"branch"`
+			TaskRef         string `json:"task_ref"`
+			Status          string `json:"status"`
+			State           string `json:"state"`
+			Summary         string `json:"summary"`
+			ParentSessionID string `json:"parent_session_id"`
+			ParentAgentID   string `json:"parent_agent_id"`
+			SubagentRole    string `json:"subagent_role"`
+			Heartbeat       bool   `json:"heartbeat"`
+			SinceMinutes    int    `json:"since_minutes"`
+			IncludeStale    *bool  `json:"include_stale"`
+			Limit           int    `json:"limit"`
 		}
 		if len(bytes.TrimSpace(args)) > 0 {
 			if err := json.Unmarshal(args, &params); err != nil {
@@ -755,16 +758,19 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 				host = meta.Host
 			}
 			if _, pErr := coordSvc.TouchPresence(ctx, coord.TouchPresenceInput{
-				AgentID:   callerAgent,
-				SessionID: sid,
-				Host:      host,
-				Client:    params.Client,
-				Repo:      params.Repo,
-				Branch:    params.Branch,
-				TaskRef:   params.TaskRef,
-				Status:    params.Status,
-				Summary:   params.Summary,
-				LastTool:  "agent_activity",
+				AgentID:         callerAgent,
+				SessionID:       sid,
+				Host:            host,
+				Client:          params.Client,
+				Repo:            params.Repo,
+				Branch:          params.Branch,
+				TaskRef:         params.TaskRef,
+				Status:          params.Status,
+				Summary:         params.Summary,
+				ParentSessionID: params.ParentSessionID,
+				ParentAgentID:   params.ParentAgentID,
+				SubagentRole:    params.SubagentRole,
+				LastTool:        "agent_activity",
 			}); pErr != nil {
 				return errToolResult(pErr.Error())
 			}
@@ -2211,13 +2217,13 @@ func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
 		},
 		{
 			Name:        "memory_retain",
-			Description: "Persist a durable bi-temporal agent memory (fact, decision, gotcha, preference, or procedure) inside TreeDB's agent_memories collection with optional hybrid vector indexing, built-in secret scanning, prompt-injection detection, near-duplicate protection, and immutable versioning via supersedes_id. Use repo=\"global\" (or namespace=\"global\") for cross-repo/user memories.",
+			Description: "Persist an evergreen Knowledge Base entry (architecture, invariant, decision, gotcha, runbook, preference, fact, or procedure) inside TreeDB's agent_memories collection with optional hybrid vector indexing, built-in secret scanning, prompt-injection detection, near-duplicate protection, and immutable versioning via supersedes_id. ONLY store timeless knowledge here — do NOT store chronological sprint/PR completion summaries or Handoff logs via memory_retain (use register_turn for Activity Log milestones and memory_handoff for transient branch state). Use repo=\"global\" (or namespace=\"global\") for cross-repo/user knowledge.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"repo":                map[string]any{"type": "string", "description": "Repository name or \"global\" for cross-repo/user memories (required when multiple repos are mounted unless namespace=\"global\")."},
 					"namespace":           map[string]any{"type": "string", "description": "Memory namespace (default: repo:<name>, or \"global\" when repo=\"global\")."},
-					"kind":                map[string]any{"type": "string", "enum": []string{"fact", "decision", "gotcha", "preference", "procedure"}, "description": "Memory category (default: fact)."},
+					"kind":                map[string]any{"type": "string", "enum": []string{"architecture", "invariant", "decision", "gotcha", "runbook", "preference", "fact", "procedure"}, "description": "Knowledge Base category (default: fact)."},
 					"tier":                map[string]any{"type": "string", "enum": []string{"handoff", "episodic", "semantic", "procedural"}, "description": "Memory lifecycle tier (default: procedural for kind=procedure, else semantic)."},
 					"title":               map[string]any{"type": "string", "description": "Short summary title."},
 					"body":                map[string]any{"type": "string", "description": "Memory content (max 64 KiB; secrets/tokens are automatically rejected)."},

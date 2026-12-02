@@ -124,7 +124,8 @@ func TestDashboardHTMLAndAPIs(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
 	html := rec.Body.String()
 	for _, marker := range []string{
-		"Memory &amp; Drift Explorer",
+		"Knowledge Base",
+		"Unified Activity Log",
 		"Cooperative Leases &amp; Heartbeats",
 		"Agent Messages &amp; Broadcasts",
 		"Global Scope",

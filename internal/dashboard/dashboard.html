@@ -286,6 +286,18 @@
     background: #fbfbf4;
     color: #3a3a34;
   }
+  tr.subagent-row td {
+    background: #f8f8ef;
+  }
+  tr.subagent-row td:first-child {
+    padding-left: 26px;
+    border-left: 3px solid var(--border);
+  }
+  .subagent-branch {
+    color: var(--muted);
+    font-family: var(--mono);
+    margin-right: 4px;
+  }
   pre.cmd-snippet {
     margin: 6px 0 0;
     padding: 8px 10px;
@@ -411,9 +423,9 @@
     <a href="#leasesPanel">Leases</a>
     <a href="#messagesPanel">Messages</a>
     <a href="#sessionsSection">Sessions</a>
-    <a href="#turnsSection">Turns</a>
+    <a href="#turnsSection">Activity Log</a>
     <a href="#eventsSection" id="navEvents">Tool Calls</a>
-    <a href="#memoryPanel">Memory</a>
+    <a href="#memoryPanel">Knowledge Base</a>
     <a href="#schemaPanel">TreeDB Indexes</a>
   </nav>
 </div>
@@ -434,6 +446,7 @@
         </select>
         <select id="agentFilterRepo" onchange="loadAgents()"><option value="">All Repos</option></select>
         <input id="agentFilterQ" type="text" placeholder="Search agent, host, task…" oninput="debouncedLoadAgents()" style="width:180px" />
+        <button class="sm" type="button" onclick="pruneDeadAgents()" title="Remove expired dead rows and split duplicates">Prune Dead Rows</button>
         <button class="sm secondary" type="button" onclick="openQuickPush('*', '', '', 'Broadcast to all active agents')">+ Broadcast (*)</button>
       </div>
     </div>
@@ -664,19 +677,29 @@
 
   <section id="turnsSection">
     <div class="sec-head">
-      <h2>Agent Turn Activity Feed</h2>
+      <h2>Unified Activity Log <span class="muted" style="font-size:12px;font-weight:500">(Checkpoints &middot; Session Handoffs &middot; Leases)</span></h2>
       <div class="filters">
-        <input id="turnFilterQ" type="text" placeholder="Search turns (text-v2)…" oninput="debouncedLoadTurns()" style="width:190px" />
-        <input id="turnFilterAgent" type="text" placeholder="Filter agent…" oninput="debouncedLoadTurns()" style="width:125px" />
         <select id="turnFilterRepo" onchange="loadTurns()"><option value="">All Repos</option></select>
+        <select id="activityFilterType" onchange="loadTurns()">
+          <option value="">All Activity Types</option>
+          <option value="checkpoint">Checkpoints / Milestones</option>
+          <option value="handoff">Session Handoffs</option>
+          <option value="lease">Lease Events</option>
+        </select>
         <select id="turnFilterStatus" onchange="loadTurns()">
           <option value="">All Statuses</option>
           <option value="working">working</option>
+          <option value="active">active</option>
           <option value="blocked">blocked</option>
           <option value="done">done</option>
           <option value="failed">failed</option>
           <option value="idle">idle</option>
+          <option value="superseded">superseded</option>
+          <option value="released">released</option>
+          <option value="stale">stale</option>
         </select>
+        <input id="turnFilterAgent" type="text" placeholder="Filter agent…" oninput="debouncedLoadTurns()" style="width:120px" />
+        <input id="turnFilterQ" type="text" placeholder="Search activity log…" oninput="debouncedLoadTurns()" style="width:175px" />
         <button class="sm" type="button" onclick="exportTurnsCSV()">Export CSV</button>
       </div>
     </div>
@@ -685,8 +708,9 @@
         <thead>
           <tr>
             <th>Time</th>
-            <th>Agent / Host</th>
-            <th>Repo / Task</th>
+            <th>Type</th>
+            <th>Agent</th>
+            <th>Repo / Branch / Task</th>
             <th>Status</th>
             <th>Summary &amp; Next Action</th>
           </tr>
@@ -871,23 +895,26 @@
 
   <section class="panel" id="memoryPanel">
     <div class="panel-head">
-      <h2>Memory &amp; Drift Explorer</h2>
+      <h2>Knowledge Base <span class="muted" style="font-size:12px;font-weight:500">(Evergreen Memory &middot; Drift-Checked &middot; Handoffs &amp; Milestones Live in Activity Log)</span></h2>
       <div class="filters">
-        <select id="memFilterRepo" onchange="loadMemories()"><option value="">All Scopes</option><option value="global">global</option></select>
+        <select id="memFilterRepo" onchange="loadMemories()"><option value="">All Repos &amp; Global</option><option value="global">global</option></select>
         <select id="memFilterKind" onchange="loadMemories()">
-          <option value="">All Kinds</option>
-          <option value="fact">fact</option>
+          <option value="">All Categories</option>
+          <option value="architecture">architecture</option>
+          <option value="invariant">invariant</option>
           <option value="decision">decision</option>
           <option value="gotcha">gotcha</option>
+          <option value="runbook">runbook</option>
           <option value="preference">preference</option>
+          <option value="fact">fact</option>
           <option value="procedure">procedure</option>
         </select>
         <select id="memFilterTier" onchange="loadMemories()">
-          <option value="">All Tiers</option>
-          <option value="handoff">handoff</option>
+          <option value="">Evergreen KB (Excl. Handoffs)</option>
           <option value="semantic">semantic</option>
           <option value="procedural">procedural</option>
           <option value="episodic">episodic</option>
+          <option value="handoff">handoff (transient)</option>
         </select>
         <select id="memFilterVer" onchange="loadMemories()">
           <option value="">All Verification</option>
@@ -897,8 +924,8 @@
           <option value="unverified">unverified</option>
         </select>
         <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="memStaleOnly" onchange="loadMemories()"> Stale drift only</label>
-        <input type="text" id="memSearch" placeholder="Search memories…" oninput="debouncedLoadMemories()" style="width:160px">
-        <button class="sm secondary" type="button" onclick="toggleBox('addMemBox')">+ Add Memory</button>
+        <input type="text" id="memSearch" placeholder="Search knowledge base…" oninput="debouncedLoadMemories()" style="width:165px">
+        <button class="sm secondary" type="button" onclick="toggleBox('addMemBox')">+ Add Knowledge</button>
         <button class="sm" onclick="consolidateMemories(true)">Dry-Run Consolidate</button>
         <button class="sm" onclick="consolidateMemories(false)">Consolidate</button>
       </div>
@@ -907,18 +934,21 @@
       <div class="compose-row">
         <select id="memNewRepo"><option value="global">global</option></select>
         <select id="memNewKind">
+          <option value="architecture">architecture</option>
+          <option value="invariant">invariant</option>
           <option value="decision">decision</option>
-          <option value="fact">fact</option>
           <option value="gotcha">gotcha</option>
-          <option value="procedure">procedure</option>
+          <option value="runbook">runbook</option>
           <option value="preference">preference</option>
+          <option value="fact">fact</option>
+          <option value="procedure">procedure</option>
         </select>
-        <input id="memNewTitle" type="text" placeholder="Short title" style="width:220px" required />
+        <input id="memNewTitle" type="text" placeholder="Short evergreen title" style="width:220px" required />
         <input id="memNewPaths" type="text" placeholder="Linked paths (comma-separated, optional)" style="flex:1;min-width:200px" />
       </div>
       <div class="compose-row">
-        <input id="memNewBody" type="text" placeholder="Durable memory note (owner_confirmed; secret-scanned)…" style="flex:1;min-width:260px" required />
-        <button type="submit" class="primary" id="addMemBtn">Save Memory</button>
+        <input id="memNewBody" type="text" placeholder="Evergreen architecture fact, invariant, decision, or gotcha (owner_confirmed; secret-scanned)…" style="flex:1;min-width:260px" required />
+        <button type="submit" class="primary" id="addMemBtn">Save to Knowledge Base</button>
       </div>
     </form>
     <div id="memActionMsg" class="msg" style="margin-bottom:8px"></div>
@@ -1262,8 +1292,25 @@ async function loadAgents() {
   }
 }
 
-function renderAgentRow(a) {
-  const meta = [a.host || '', a.client || '', a.model || '', a.session_id ? a.session_id.slice(0, 12) : ''].filter(Boolean).join(' · ');
+async function pruneDeadAgents() {
+  try {
+    const resp = await fetch('/api/agents/prune', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({older_than_sec: 86400, remove_duplicates: true}),
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.error || resp.statusText);
+    showAgentMsg(`Pruned ${d.pruned || 0} expired/duplicate presence row(s).`, true);
+    await Promise.all([loadDashboard(), loadAgents()]);
+  } catch (e) {
+    showAgentMsg('Prune failed: ' + e.message, false);
+  }
+}
+
+function renderAgentRow(a, isChild) {
+  const aliases = (a.alias_ids && a.alias_ids.length) ? 'aka ' + a.alias_ids.slice(0, 2).join(', ') : '';
+  const meta = [a.host || '', a.client || '', a.model || '', aliases, a.session_id ? a.session_id.slice(0, 12) : ''].filter(Boolean).join(' · ');
   const leasesBadges = [];
   if (a.active_lease_count > 0) leasesBadges.push(`<span class="badge b-green">${a.active_lease_count} active lease</span>`);
   if (a.stale_lease_count > 0) leasesBadges.push(`<span class="badge b-amber">${a.stale_lease_count} stale</span>`);
@@ -1278,12 +1325,16 @@ function renderAgentRow(a) {
   const pushHint = a.push_connected
     ? `Instant live push (${(a.push_transports || ['sse']).join('+')})`
     : (a.delivery_channel === 'piggyback' ? 'Piggyback push on next MCP call' : 'Queued in inbox');
-  const rowCls = a.is_active ? '' : 'inactive-row';
+  const rowCls = [a.is_active ? '' : 'inactive-row', isChild ? 'subagent-row' : ''].filter(Boolean).join(' ');
   const btnCls = a.is_active ? 'sm secondary' : 'sm';
+  const roleBadge = isChild
+    ? `<span class="badge b-gray" style="margin-left:4px">${esc(a.subagent_role || 'subagent')}</span>`
+    : (a.subagent_count > 0 ? `<span class="badge b-blue" style="margin-left:4px">${a.subagent_count} subagent${a.subagent_count === 1 ? '' : 's'}${a.active_subagent_count ? ' (' + a.active_subagent_count + ' active)' : ''}</span>` : '');
+  const prefix = isChild ? '<span class="subagent-branch">↳</span>' : '';
   return `
     <tr class="${rowCls}">
       <td>
-        <strong>${esc(a.agent_id)}</strong>
+        ${prefix}<strong>${esc(a.agent_id)}</strong>${roleBadge}
         ${meta ? `<div class="mono muted" style="font-size:11px">${esc(meta)}</div>` : ''}
       </td>
       <td>
@@ -1316,10 +1367,48 @@ function renderAgentRow(a) {
   `;
 }
 
+function groupAgentsWithSubagents(allAgents, wantActive) {
+  const byID = new Map();
+  (allAgents || []).forEach(a => byID.set((a.agent_id || '').toLowerCase(), a));
+  const childrenByParent = new Map();
+  const rendered = new Set();
+  (allAgents || []).forEach(a => {
+    const pid = (a.parent_agent_id || '').toLowerCase();
+    if (pid && byID.has(pid) && pid !== (a.agent_id || '').toLowerCase()) {
+      if (!childrenByParent.has(pid)) childrenByParent.set(pid, []);
+      childrenByParent.get(pid).push(a);
+    }
+  });
+  const rows = [];
+  (allAgents || []).forEach(a => {
+    const idLow = (a.agent_id || '').toLowerCase();
+    const pid = (a.parent_agent_id || '').toLowerCase();
+    const hasParent = pid && byID.has(pid) && pid !== idLow;
+    if (hasParent) return; // rendered underneath its parent
+    if (!!a.is_active !== wantActive) return;
+    rows.push({agent: a, isChild: false});
+    rendered.add(idLow);
+    const kids = childrenByParent.get(idLow) || [];
+    kids.forEach(ch => {
+      rows.push({agent: ch, isChild: true});
+      rendered.add((ch.agent_id || '').toLowerCase());
+    });
+  });
+  // Fallback for any orphaned subagent whose parent wasn't in the same partition.
+  (allAgents || []).forEach(a => {
+    const idLow = (a.agent_id || '').toLowerCase();
+    if (!rendered.has(idLow) && !!a.is_active === wantActive) {
+      rows.push({agent: a, isChild: !!a.parent_agent_id});
+    }
+  });
+  return rows;
+}
+
 function renderAgentsTable(agents) {
-  const active = (agents || []).filter(a => !!a.is_active);
-  const inactive = (agents || []).filter(a => !a.is_active);
-  const liveCount = active.filter(a => !!a.push_connected).length;
+  const all = agents || [];
+  const activeRows = groupAgentsWithSubagents(all, true);
+  const inactiveRows = groupAgentsWithSubagents(all, false);
+  const liveCount = all.filter(a => !!a.is_active && !!a.push_connected).length;
   const stFilter = (document.getElementById('agentFilterState').value || '').trim();
 
   const activePart = document.getElementById('activeAgentsPartition');
@@ -1327,18 +1416,18 @@ function renderAgentsTable(agents) {
   activePart.classList.toggle('hidden', stFilter === 'inactive' || stFilter === 'stale');
   inactivePart.classList.toggle('hidden', stFilter === 'active_only' || stFilter === 'push_ready');
 
-  document.getElementById('activeAgentsCountBadge').textContent = String(active.length);
+  document.getElementById('activeAgentsCountBadge').textContent = String(activeRows.filter(r => r.agent.is_active).length);
   document.getElementById('activeAgentsHint').textContent = liveCount > 0
     ? `${liveCount} live SSE/wait push stream(s) connected`
-    : 'Autonomous task runs (including CI/timer waits), active leases, and live push streams';
-  document.getElementById('inactiveAgentsCountBadge').textContent = String(inactive.length);
+    : 'Autonomous task runs (including CI/timer waits), subagents, active leases, and live push streams';
+  document.getElementById('inactiveAgentsCountBadge').textContent = String(inactiveRows.length);
 
-  document.getElementById('activeAgentsBody').innerHTML = active.length
-    ? active.map(renderAgentRow).join('')
+  document.getElementById('activeAgentsBody').innerHTML = activeRows.length
+    ? activeRows.map(r => renderAgentRow(r.agent, r.isChild)).join('')
     : `<tr><td colspan="7" class="muted">No agents currently active in this scope. Agents become active automatically via zero-token harness hooks, task-start checkpoints (<code>register_turn status="working"</code>), MCP work calls, active leases, or <code>treedb-repo-mcp agent watch</code>.</td></tr>`;
 
-  document.getElementById('inactiveAgentsBody').innerHTML = inactive.length
-    ? inactive.map(renderAgentRow).join('')
+  document.getElementById('inactiveAgentsBody').innerHTML = inactiveRows.length
+    ? inactiveRows.map(r => renderAgentRow(r.agent, r.isChild)).join('')
     : `<tr><td colspan="7" class="muted">No inactive or recently completed agents in this scope/window.</td></tr>`;
 }
 
@@ -1735,7 +1824,7 @@ async function ackMessageBtn(btn) {
   }
 }
 
-// --- Server-Side Indexed Turns ---
+// --- Unified Activity Log (Checkpoints + Session Handoffs + Leases) ---
 
 function buildTurnsQueryParams() {
   const params = new URLSearchParams();
@@ -1743,48 +1832,58 @@ function buildTurnsQueryParams() {
   const agent = document.getElementById('turnFilterAgent').value.trim();
   const repo = document.getElementById('turnFilterRepo').value || globalRepo;
   const status = document.getElementById('turnFilterStatus').value;
+  const actType = (document.getElementById('activityFilterType') || {}).value || '';
   if (q) params.set('q', q);
-  if (agent) params.set('agent_id', agent);
+  if (agent) params.set('agent', agent);
   if (repo) params.set('repo', repo);
   if (status) params.set('status', status);
+  if (actType) params.set('type', actType);
   if (globalWindow && globalWindow !== 'all') params.set('window', globalWindow);
-  params.set('limit', '100');
+  params.set('limit', '120');
   return params;
 }
 
 async function loadTurns() {
   try {
-    const resp = await fetch('/api/turns?' + buildTurnsQueryParams().toString());
+    const resp = await fetch('/api/activity-log?' + buildTurnsQueryParams().toString());
     if (!resp.ok) throw new Error(resp.statusText);
     const data = await resp.json();
-    renderTurnsTable(data.turns || []);
+    renderTurnsTable(data.entries || []);
   } catch (e) {
-    document.getElementById('turnsBody').innerHTML = `<tr><td colspan="5" class="muted">Failed to load turns: ${esc(e.message)}</td></tr>`;
+    document.getElementById('turnsBody').innerHTML = `<tr><td colspan="6" class="muted">Failed to load activity log: ${esc(e.message)}</td></tr>`;
   }
 }
 
 function exportTurnsCSV() {
   const p = buildTurnsQueryParams();
   p.set('format', 'csv');
-  window.location.href = '/api/turns?' + p.toString();
+  window.location.href = '/api/activity-log?' + p.toString();
 }
 
-function renderTurnsTable(turns) {
+function activityTypeBadge(t) {
+  if (t === 'handoff') return '<span class="badge b-amber">handoff</span>';
+  if (t === 'lease') return '<span class="badge b-blue">lease</span>';
+  return '<span class="badge b-green">checkpoint</span>';
+}
+
+function renderTurnsTable(entries) {
   const tbody = document.getElementById('turnsBody');
-  if (!turns.length) {
-    tbody.innerHTML = `<tr><td colspan="5" class="muted">No matching turns in this scope/window. Agents report turns via <code>register_turn</code>.</td></tr>`;
+  if (!entries.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="muted">No matching activity in this repo/window. Agents log checkpoints via <code>register_turn</code>, session handoffs via <code>memory_handoff</code>, and leases via <code>agent_lease</code>.</td></tr>`;
     return;
   }
-  tbody.innerHTML = turns.map(t => `
+  tbody.innerHTML = entries.map(e => `
     <tr>
-      <td class="mono muted" style="white-space:nowrap" title="${esc(t.created_at_iso)}">${relTime(t.created_at_iso)}</td>
-      <td><strong>${esc(t.agent_id)}</strong><div class="mono muted" style="font-size:11px">${esc(t.host || '—')} · ${esc((t.session_id || '').slice(0, 12))}</div></td>
-      <td class="mono">${esc(t.repo || '—')}${t.task_ref ? `<div class="muted" style="font-size:11px">${esc(t.task_ref)}</div>` : ''}</td>
-      <td>${statusBadge(t.status)}</td>
+      <td class="mono muted" style="white-space:nowrap" title="${esc(e.created_at_iso || '')}">${relTime(e.created_at_iso)}</td>
+      <td>${activityTypeBadge(e.type)}</td>
+      <td><strong>${esc(e.agent_id || '—')}</strong>${e.session_id ? `<div class="mono muted" style="font-size:11px">${esc(e.session_id.slice(0, 12))}</div>` : ''}</td>
+      <td class="mono"><strong>${esc(e.repo || '—')}</strong>${(e.branch || e.task_ref) ? `<div class="muted" style="font-size:11px">${esc([e.branch, e.task_ref].filter(Boolean).join(' · '))}</div>` : ''}</td>
+      <td>${statusBadge(e.status || 'done')}</td>
       <td>
-        <div>${esc(t.summary)}</div>
-        ${t.next_action ? `<div class="muted" style="font-size:12px;margin-top:2px"><strong>Next:</strong> ${esc(t.next_action)}</div>` : ''}
-        ${(t.files_touched && t.files_touched.length) ? `<div class="mono muted" style="font-size:11px;margin-top:2px">${esc(t.files_touched.slice(0,5).join(', '))}</div>` : ''}
+        ${e.title ? `<div style="font-weight:600;margin-bottom:2px">${esc(e.title)}</div>` : ''}
+        <div>${esc((e.summary || '').slice(0, 420))}${(e.summary || '').length > 420 ? '…' : ''}</div>
+        ${e.next_action ? `<div class="muted" style="font-size:12px;margin-top:2px"><strong>Next:</strong> ${esc(e.next_action)}</div>` : ''}
+        ${(e.files_touched && e.files_touched.length) ? `<div class="mono muted" style="font-size:11px;margin-top:2px">${esc(e.files_touched.slice(0,5).join(', '))}</div>` : ''}
       </td>
     </tr>
   `).join('');
@@ -2264,8 +2363,8 @@ function render(data) {
     <div class="kpi"><div class="label">Prompt Cache</div><div class="val">${Number(as.token_input_total || 0) > 0 ? Number(as.token_cache_hit_pct || 0).toFixed(1) + '%' : '—'}</div><div class="hint">${Number(as.token_total || 0) > 0 ? fmtTokens(as.token_cache_read || 0) + ' cached / ' + fmtTokens(as.token_total || 0) + ' total tok' : 'populated by harness hooks'}</div></div>
     <div class="kpi"><div class="label">Active Leases</div><div class="val">${ls.active_count || 0}</div><div class="hint">${ls.stale_count || 0} stale · ${ls.total_count || 0} total</div></div>
     <div class="kpi"><div class="label">Agent Messages</div><div class="val">${mgs.total_count || 0}</div><div class="hint">${mgs.unacked_count || 0} unacked · ${mgs.urgent_count || 0} urgent</div></div>
-    <div class="kpi"><div class="label">Task Checkpoints (${winLabel})</div><div class="val">${ov.turns_24h || 0}</div><div class="hint">${(data.sessions || []).length} active session(s)</div></div>
-    <div class="kpi"><div class="label">Agent Memories</div><div class="val">${ms.total || 0}</div><div class="hint">${ms.verified_count || 0} verified · ${ms.stale_count || 0} stale drift</div></div>
+    <div class="kpi"><div class="label">Activity Log (${winLabel})</div><div class="val">${ov.turns_24h || 0}</div><div class="hint">${(data.sessions || []).length} active session(s)</div></div>
+    <div class="kpi"><div class="label">Knowledge Base</div><div class="val">${ms.total || 0}</div><div class="hint">${ms.verified_count || 0} verified · ${ms.stale_count || 0} stale drift</div></div>
   `;
   if (!standalone) {
     const totalTok = Number(ov.total_req_tokens_24h || 0) + Number(ov.total_resp_tokens_24h || 0);

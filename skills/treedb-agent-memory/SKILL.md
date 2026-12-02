@@ -8,14 +8,16 @@ description: "Use TreeDB (treedb-repo-mcp) as your persistent agent memory, know
 
 Use TreeDB's embedded bi-temporal `agent_memories` collection and `<1 ms` `memory_edges` graph (inside `treedb-repo-mcp`) so coding agents retain verified engineering knowledge and execute clean context-compaction handoffs without external databases or bloated `AGENTS.md`/`CLAUDE.md` files.
 
-## Core Scoping Rule (Critical)
+## Core Scoping Rule: Knowledge Base vs. Activity Log (Critical)
 
-1. **Timeless repository knowledge → repo-wide memory (`memory_retain`):**
-   - Store durable architectural invariants, build/test commands, design decisions, and non-obvious gotchas in `repo="<owner/repo>"` (or `repo="global"` for user preferences).
-   - **Always attach `linked_paths` / `linked_symbols`** so TreeDB checks git drift on recall and automatically emits `stale_code_warning: true` (`[STALE CODE]`) if linked files changed.
-2. **Active debugging, incident, or issue working state → strictly scoped (`namespace` / `branch`):**
-   - **NEVER** store transient fault hypotheses or active incident root-cause guesses in global repo memory (`namespace="default"`), which causes cross-incident confirmation bias when two distinct bugs hit the same service.
-   - Always isolate active bug/incident/PR working memory to **`namespace="incident:<id>"`** or **`branch="<issue-branch>"`** using `memory_handoff` → `memory_pack`.
+1. **Evergreen Knowledge Base (`memory_retain`):**
+   - Store **ONLY** timeless, reusable knowledge: `architecture`, `invariant`, `decision` (ADRs), `gotcha`, `runbook`, `preference`, or verified domain `fact` in `repo="<owner/repo>"` (or `repo="global"` for user preferences).
+   - **NEVER** store chronological sprint/tier/PR completion logs or `"Handoff (...)"` notes via `memory_retain` — those belong in the **Activity Log** (`register_turn`) and **Session Handoffs** (`memory_handoff`), respectively.
+   - **Always attach `linked_paths` / `linked_symbols`** on code-linked knowledge so TreeDB checks git drift on recall and emits `[STALE CODE]` only when genuine architectural facts need review.
+2. **Chronological Activity & Milestones (`register_turn` → Activity Log):**
+   - Record autonomous task/run starts, major milestones, PR merges, and completion summaries via `register_turn` (not `memory_retain`).
+3. **Transient Working State & Compaction Handoffs (`memory_handoff` → Activity Log + `memory_pack`):**
+   - Isolate active bug/incident/PR working memory to **`namespace="incident:<id>"`** or **`branch="<issue-branch>"`** using `memory_handoff` → `memory_pack`. Handoffs appear in the Activity Log and `memory_pack` without polluting the Knowledge Base.
 
 ## Workflow
 

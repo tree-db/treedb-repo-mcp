@@ -177,7 +177,9 @@ if cwd and os.path.isdir(cwd):
     except Exception:
         pass
 
-# Build stable, collision-free agent_id per conversation/session.
+# Build stable, cwd-independent agent_id per conversation/session so changing
+# working directories never creates duplicate agent rows (repo/branch are sent
+# as mutable metadata fields).
 prefix = {
     "antigravity": "agy",
     "codex": "codex",
@@ -186,13 +188,13 @@ prefix = {
 agent_id = agent_hint.strip()
 if not agent_id:
     short_sid = re.sub(r"[^a-zA-Z0-9]", "", session_id)[:8].lower()
-    repo_short = repo.split("/")[-1].lower() if repo else re.sub(r"[^a-zA-Z0-9-]", "", host_short.lower())[:12]
     if short_sid:
-        agent_id = f"{prefix}-{repo_short}-{short_sid}"
+        agent_id = f"{prefix}-{short_sid}"
     else:
-        agent_id = f"{prefix}-{repo_short}"
+        host_slug = re.sub(r"[^a-zA-Z0-9-]", "", host_short.lower())[:12] or "local"
+        agent_id = f"{prefix}-{host_slug}"
 
-# Local throttle + incremental transcript token/cache cursor per agent_id:
+# Local throttle + incremental transcript token/cache + subagent cursor per agent_id:
 # skip redundant same-state heartbeats within THROTTLE_SEC, but ALWAYS fire
 # immediately on state transition (working <-> idle/failed) or repo change.
 state_dir = os.environ.get("TREEDB_HOOK_STATE_DIR", "/tmp/treedb-agent-hook")
@@ -221,22 +223,59 @@ try:
 except Exception:
     prev = {}
 
-# Incrementally scan newly appended bytes of the harness transcript for LLM token
-# and prompt-cache usage (0 extra agent tokens; O(delta) seek() in <2ms).
+# Incrementally scan newly appended bytes of the harness transcript for:
+#  - LLM token & prompt-cache usage (0 extra tokens; O(delta) seek() in <2ms)
+#  - Exact model ID (even when hook stdin reports modelName="auto")
+#  - Parent <-> child subagent relationships (Antigravity invoke_subagent / Codex parent_thread_id)
 tok_in = int(prev.get("tok_in", 0) or 0)
 tok_cache_read = int(prev.get("tok_cache_read", 0) or 0)
 tok_cache_write = int(prev.get("tok_cache_write", 0) or 0)
 tok_out = int(prev.get("tok_out", 0) or 0)
 llm_calls = int(prev.get("llm_calls", 0) or 0)
 t_offset = int(prev.get("t_offset", 0) or 0)
+detected_model = str(prev.get("model", "") or "")
+parent_session_id = str(prev.get("parent_session_id", "") or "")
+subagent_children = list(prev.get("subagent_children") or [])
+pending_roles = list(prev.get("pending_roles") or [])
 if prev.get("t_path", "") != transcript_path:
     tok_in = tok_cache_read = tok_cache_write = tok_out = llm_calls = t_offset = 0
+    detected_model = ""
+    parent_session_id = ""
+    subagent_children = []
+    pending_roles = []
+
+def _unquote_arg(v):
+    s = str(v or "").strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            return str(json.loads(s)).strip()
+        except Exception:
+            return s.strip('"')
+    return s
+
+def _add_child(children, child_sid, role):
+    cid = str(child_sid or "").strip()
+    if not cid or cid == session_id:
+        return
+    r = str(role or "").strip()[:80]
+    for item in children:
+        if str(item.get("session_id", "")).lower() == cid.lower():
+            if not item.get("role") and r:
+                item["role"] = r
+            return
+    if len(children) < 64:
+        entry = {"session_id": cid}
+        if r:
+            entry["role"] = r
+        children.append(entry)
 
 if transcript_path and os.path.isfile(transcript_path):
     try:
         fsize = os.path.getsize(transcript_path)
         if fsize < t_offset:
             tok_in = tok_cache_read = tok_cache_write = tok_out = llm_calls = t_offset = 0
+            subagent_children = []
+            pending_roles = []
         if fsize > t_offset:
             with open(transcript_path, "rb") as tf:
                 tf.seek(t_offset)
@@ -248,7 +287,13 @@ if transcript_path and os.path.isfile(transcript_path):
                 t_offset += last_nl + 1
                 chunk = chunk[: last_nl + 1]
                 for raw_line in chunk.splitlines():
-                    if b"token" not in raw_line and b"usage" not in raw_line:
+                    if (
+                        b"token" not in raw_line
+                        and b"usage" not in raw_line
+                        and b"subagent" not in raw_line
+                        and b"session_meta" not in raw_line
+                        and b"parent_thread_id" not in raw_line
+                    ):
                         continue
                     try:
                         obj = json.loads(raw_line.decode("utf-8", errors="ignore"))
@@ -256,10 +301,47 @@ if transcript_path and os.path.isfile(transcript_path):
                         continue
                     if not isinstance(obj, dict):
                         continue
-                    # 1. Antigravity PLANNER_RESPONSE: input_tokens (uncached) + cache_read_tokens + output_tokens
+
+                    # 0a. Antigravity subagent creation output: "Created the following subagent:\n{ \"conversationId\": \"...\" }"
+                    content = obj.get("content")
+                    if isinstance(content, str) and "Created the following subagent:" in content:
+                        m = re.search(r'"conversationId"\s*:\s*"([^"]+)"', content)
+                        if m:
+                            role = pending_roles.pop(0) if pending_roles else ""
+                            _add_child(subagent_children, m.group(1), role)
+                        continue
+
+                    # 0b. Codex session_meta parent_thread_id for spawned subagents
+                    if obj.get("type") == "session_meta" and not parent_session_id:
+                        pl = obj.get("payload")
+                        if isinstance(pl, dict):
+                            for src_key in ("source", "thread_source"):
+                                src_val = pl.get(src_key)
+                                if isinstance(src_val, dict):
+                                    s_raw = json.dumps(src_val)
+                                    pm = re.search(r'"parent_thread_id"\s*:\s*"([^"]+)"', s_raw)
+                                    if pm:
+                                        parent_session_id = pm.group(1)
+                                        break
+                        continue
+
+                    # 1. Antigravity PLANNER_RESPONSE: input_tokens (uncached) + cache_read_tokens + output_tokens + exact model + invoke_subagent calls
                     if obj.get("type") == "PLANNER_RESPONSE" or (
                         "cache_read_tokens" in obj and "input_tokens" in obj
                     ):
+                        m_val = str(obj.get("model") or "").strip()
+                        if m_val and m_val.lower() != "auto":
+                            detected_model = m_val
+                        tcalls = obj.get("tool_calls")
+                        if isinstance(tcalls, list):
+                            for tc in tcalls:
+                                if isinstance(tc, dict) and tc.get("name") == "invoke_subagent":
+                                    targs = tc.get("args")
+                                    role = ""
+                                    if isinstance(targs, dict):
+                                        role = _unquote_arg(targs.get("Role") or targs.get("role") or targs.get("TypeName") or "")
+                                    if len(pending_roles) < 32:
+                                        pending_roles.append(role)
                         uncached = int(obj.get("input_tokens") or 0)
                         cached = int(obj.get("cache_read_tokens") or 0)
                         cwrite = int(obj.get("cache_write_tokens") or obj.get("cache_creation_input_tokens") or 0)
@@ -308,6 +390,9 @@ if transcript_path and os.path.isfile(transcript_path):
     except Exception:
         pass
 
+if not model_name and detected_model:
+    model_name = detected_model
+
 if state_file:
     try:
         with open(state_file, "w", encoding="utf-8") as f:
@@ -324,6 +409,10 @@ if state_file:
                     "tok_cache_write": tok_cache_write,
                     "tok_out": tok_out,
                     "llm_calls": llm_calls,
+                    "model": detected_model,
+                    "parent_session_id": parent_session_id,
+                    "subagent_children": subagent_children,
+                    "pending_roles": pending_roles[-16:],
                 },
                 f,
             )
@@ -343,6 +432,10 @@ if model_name:
     body["model"] = model_name
 if last_tool:
     body["last_tool"] = last_tool
+if parent_session_id:
+    body["parent_session_id"] = parent_session_id
+if subagent_children:
+    body["subagent_children"] = subagent_children
 if tok_in > 0 or tok_out > 0 or tok_cache_read > 0:
     body["token_input_total"] = tok_in
     body["token_cache_read"] = tok_cache_read

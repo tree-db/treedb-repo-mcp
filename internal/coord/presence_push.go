@@ -28,10 +28,11 @@ const (
 	presenceCacheTTLSec     = 30 * 60
 	maxPiggySeqEntries      = 512
 
-	// onlineThresholdSec marks an agent as "online" if seen within 5 minutes.
-	onlineThresholdSec = 5 * 60
-	// activeThresholdSec marks an agent as "active" if seen within 15 minutes.
-	activeThresholdSec = 15 * 60
+	// onlineThresholdSec marks an agent as "online" if seen within 3 minutes.
+	onlineThresholdSec = 3 * 60
+	// activeThresholdSec marks a hook-less agent as "active" if seen within 6 minutes
+	// (active leases, live push streams, and active subagents keep an agent active longer).
+	activeThresholdSec = 6 * 60
 )
 
 // AgentPresenceRecord is a durable presence record stored in TreeDB's
@@ -61,33 +62,41 @@ type AgentPresenceRecord struct {
 	TokenCacheRead   int64    `json:"token_cache_read,omitempty"`
 	TokenCacheWrite  int64    `json:"token_cache_write,omitempty"`
 	TokenOutputTotal int64    `json:"token_output_total,omitempty"`
-	TokenTotal       int64    `json:"token_total,omitempty"`
-	TokenCacheHitPct float64  `json:"token_cache_hit_pct,omitempty"`
-	LLMCalls         int64    `json:"llm_calls,omitempty"`
+	TokenTotal       int64          `json:"token_total,omitempty"`
+	TokenCacheHitPct float64        `json:"token_cache_hit_pct,omitempty"`
+	LLMCalls         int64          `json:"llm_calls,omitempty"`
+	ParentSessionID  string         `json:"parent_session_id,omitempty"`
+	ParentAgentID    string         `json:"parent_agent_id,omitempty"`
+	SubagentRole     string         `json:"subagent_role,omitempty"`
+	SubagentChildren []SubagentLink `json:"subagent_children,omitempty"`
 }
 
 // TouchPresenceInput updates an agent's presence record (explicit heartbeat or passive tool touch).
 type TouchPresenceInput struct {
-	AgentID          string   `json:"agent_id"`
-	SessionID        string   `json:"session_id,omitempty"`
-	Host             string   `json:"host,omitempty"`
-	Client           string   `json:"client,omitempty"`
-	Model            string   `json:"model,omitempty"`
-	Repo             string   `json:"repo,omitempty"`
-	Branch           string   `json:"branch,omitempty"`
-	TaskRef          string   `json:"task_ref,omitempty"`
-	Status           string   `json:"status,omitempty"`
-	Summary          string   `json:"summary,omitempty"`
-	LastTool         string   `json:"last_tool,omitempty"`
-	Capabilities     []string `json:"capabilities,omitempty"`
-	TokenInputTotal  int64    `json:"token_input_total,omitempty"`
-	TokenCacheRead   int64    `json:"token_cache_read,omitempty"`
-	TokenCacheWrite  int64    `json:"token_cache_write,omitempty"`
-	TokenOutputTotal int64    `json:"token_output_total,omitempty"`
-	TokenTotal       int64    `json:"token_total,omitempty"`
-	LLMCalls         int64    `json:"llm_calls,omitempty"`
-	IncCalls         bool     `json:"-"`
-	IncTurns         bool     `json:"-"`
+	AgentID          string         `json:"agent_id"`
+	SessionID        string         `json:"session_id,omitempty"`
+	Host             string         `json:"host,omitempty"`
+	Client           string         `json:"client,omitempty"`
+	Model            string         `json:"model,omitempty"`
+	Repo             string         `json:"repo,omitempty"`
+	Branch           string         `json:"branch,omitempty"`
+	TaskRef          string         `json:"task_ref,omitempty"`
+	Status           string         `json:"status,omitempty"`
+	Summary          string         `json:"summary,omitempty"`
+	LastTool         string         `json:"last_tool,omitempty"`
+	Capabilities     []string       `json:"capabilities,omitempty"`
+	TokenInputTotal  int64          `json:"token_input_total,omitempty"`
+	TokenCacheRead   int64          `json:"token_cache_read,omitempty"`
+	TokenCacheWrite  int64          `json:"token_cache_write,omitempty"`
+	TokenOutputTotal int64          `json:"token_output_total,omitempty"`
+	TokenTotal       int64          `json:"token_total,omitempty"`
+	LLMCalls         int64          `json:"llm_calls,omitempty"`
+	ParentSessionID  string         `json:"parent_session_id,omitempty"`
+	ParentAgentID    string         `json:"parent_agent_id,omitempty"`
+	SubagentRole     string         `json:"subagent_role,omitempty"`
+	SubagentChildren []SubagentLink `json:"subagent_children,omitempty"`
+	IncCalls         bool           `json:"-"`
+	IncTurns         bool           `json:"-"`
 }
 
 // ExternalSessionHint allows callers (such as ControlStore) to merge turn/MCP
@@ -149,10 +158,17 @@ type AgentSummary struct {
 	TokenCacheWrite   int64    `json:"token_cache_write,omitempty"`
 	TokenOutputTotal  int64    `json:"token_output_total,omitempty"`
 	TokenTotal        int64    `json:"token_total,omitempty"`
-	TokenCacheHitPct  float64  `json:"token_cache_hit_pct,omitempty"`
-	LLMCalls          int64    `json:"llm_calls,omitempty"`
-	LastSeenAt        int64    `json:"last_seen_at"`
-	LastSeenISO       string   `json:"last_seen_iso"`
+	TokenCacheHitPct    float64        `json:"token_cache_hit_pct,omitempty"`
+	LLMCalls            int64          `json:"llm_calls,omitempty"`
+	AliasIDs            []string       `json:"alias_ids,omitempty"`
+	ParentSessionID     string         `json:"parent_session_id,omitempty"`
+	ParentAgentID       string         `json:"parent_agent_id,omitempty"`
+	SubagentRole        string         `json:"subagent_role,omitempty"`
+	SubagentChildren    []SubagentLink `json:"subagent_children,omitempty"`
+	SubagentCount       int            `json:"subagent_count,omitempty"`
+	ActiveSubagentCount int            `json:"active_subagent_count,omitempty"`
+	LastSeenAt          int64          `json:"last_seen_at"`
+	LastSeenISO         string         `json:"last_seen_iso"`
 }
 
 // AgentListSummary aggregates top-level active/inactive agent counts for KPI cards.
@@ -449,9 +465,10 @@ type presenceState struct {
 	cacheMu sync.Mutex
 	cache   map[string]presenceCacheEntry
 
-	msgSeq       atomic.Uint64
-	piggyMu      sync.Mutex
-	piggyLastSeq map[string]uint64
+	msgSeq        atomic.Uint64
+	lastAutoPrune atomic.Int64
+	piggyMu       sync.Mutex
+	piggyLastSeq  map[string]uint64
 }
 
 func newPresenceState() *presenceState {
@@ -713,6 +730,18 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	}
 	if in.LLMCalls > 0 {
 		rec.LLMCalls = in.LLMCalls
+	}
+	if v := trimRunes(in.ParentSessionID, 120); v != "" {
+		rec.ParentSessionID = v
+	}
+	if v := trimRunes(in.ParentAgentID, 120); v != "" {
+		rec.ParentAgentID = v
+	}
+	if v := trimRunes(in.SubagentRole, 80); v != "" {
+		rec.SubagentRole = v
+	}
+	if len(in.SubagentChildren) > 0 {
+		rec.SubagentChildren = mergeSubagentLinks(rec.SubagentChildren, in.SubagentChildren)
 	}
 	rec.LastSeenAt = nowUnix
 	rec.LastSeenISO = nowISO
@@ -1191,6 +1220,14 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		return a
 	}
 
+	// Lazy automatic expiry for dead presence rows (at most once every 10 minutes).
+	if !s.readOnly && s.presenceCol != nil {
+		lastPrune := s.presence.lastAutoPrune.Load()
+		if nowUnix-lastPrune >= autoPruneIntervalSec && s.presence.lastAutoPrune.CompareAndSwap(lastPrune, nowUnix) {
+			_, _ = s.PruneStalePresence(ctx, presenceExpirySec, false)
+		}
+	}
+
 	// 1. Load persisted agent_presence via TreeDB secondary/range indexes.
 	var presRecords []AgentPresenceRecord
 	s.mu.Lock()
@@ -1265,6 +1302,10 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		a.TokenTotal = rec.TokenTotal
 		a.TokenCacheHitPct = rec.TokenCacheHitPct
 		a.LLMCalls = rec.LLMCalls
+		a.ParentSessionID = rec.ParentSessionID
+		a.ParentAgentID = rec.ParentAgentID
+		a.SubagentRole = rec.SubagentRole
+		a.SubagentChildren = mergeSubagentLinks(a.SubagentChildren, rec.SubagentChildren)
 		a.LastSeenAt = rec.LastSeenAt
 		a.LastSeenISO = rec.LastSeenISO
 	}
@@ -1327,6 +1368,18 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			}
 			if rec.LLMCalls > 0 {
 				a.LLMCalls = rec.LLMCalls
+			}
+			if rec.ParentSessionID != "" {
+				a.ParentSessionID = rec.ParentSessionID
+			}
+			if rec.ParentAgentID != "" {
+				a.ParentAgentID = rec.ParentAgentID
+			}
+			if rec.SubagentRole != "" {
+				a.SubagentRole = rec.SubagentRole
+			}
+			if len(rec.SubagentChildren) > 0 {
+				a.SubagentChildren = mergeSubagentLinks(a.SubagentChildren, rec.SubagentChildren)
 			}
 		}
 		if rec.CallCount > a.CallCount {
@@ -1472,17 +1525,11 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		}
 	}
 
-	// 6. Compute final state, delivery_channel, summary counts, and filter.
-	var summary AgentListSummary
-	var out []AgentSummary
-	for _, a := range byAgent {
-		if repoLow != "" && strings.ToLower(a.Repo) != repoLow && !a.PushConnected && a.ActiveLeaseCount == 0 && a.StaleLeaseCount == 0 {
-			continue
-		}
-		if opts.SinceUnix > 0 && a.LastSeenAt > 0 && a.LastSeenAt < opts.SinceUnix && !a.PushConnected && a.ActiveLeaseCount == 0 {
-			continue
-		}
+	// 6. Coalesce duplicate identities sharing a canonical session_id, compute
+	//    active/inactive state, resolve parent <-> child subagent links, and filter.
+	coalesced := coalesceAgentsBySession(byAgent)
 
+	for _, a := range coalesced {
 		age := nowUnix - a.LastSeenAt
 		if a.PushConnected {
 			a.IsActive = true
@@ -1497,7 +1544,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			}
 			a.DeliveryChannel = "piggyback"
 		} else if isInactiveTurnStatus(a.Status) {
-			// Turn ended (done/idle/failed/inactive) or stream disconnected (offline):
+			// Autonomous run ended (done/idle/failed/inactive) or stream disconnected (offline):
 			// immediately classify as inactive even if recently seen.
 			a.IsActive = false
 			if a.StaleLeaseCount > 0 {
@@ -1530,6 +1577,20 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			} else {
 				a.DeliveryChannel = "inbox_only"
 			}
+		}
+	}
+
+	// Resolve parent <-> child subagent links (and keep parents with active children active).
+	resolveSubagentLinks(coalesced)
+
+	var summary AgentListSummary
+	var out []AgentSummary
+	for _, a := range coalesced {
+		if repoLow != "" && strings.ToLower(a.Repo) != repoLow && !a.PushConnected && a.ActiveLeaseCount == 0 && a.StaleLeaseCount == 0 && a.ActiveSubagentCount == 0 {
+			continue
+		}
+		if opts.SinceUnix > 0 && a.LastSeenAt > 0 && a.LastSeenAt < opts.SinceUnix && !a.PushConnected && a.ActiveLeaseCount == 0 && a.ActiveSubagentCount == 0 {
+			continue
 		}
 
 		summary.TotalCount++
@@ -1579,7 +1640,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			}
 		}
 		if qLow != "" {
-			hay := strings.ToLower(a.AgentID + " " + a.Host + " " + a.Repo + " " + a.TaskRef + " " + a.Branch + " " + a.Summary + " " + a.Client + " " + a.LastTool)
+			hay := strings.ToLower(a.AgentID + " " + strings.Join(a.AliasIDs, " ") + " " + a.Host + " " + a.Repo + " " + a.TaskRef + " " + a.Branch + " " + a.Summary + " " + a.Client + " " + a.Model + " " + a.LastTool + " " + a.SubagentRole + " " + a.ParentAgentID)
 			if !strings.Contains(hay, qLow) {
 				continue
 			}

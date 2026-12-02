@@ -32,11 +32,14 @@ const (
 )
 
 var validKinds = map[string]bool{
-	"fact":       true,
-	"decision":   true,
-	"gotcha":     true,
-	"preference": true,
-	"procedure":  true,
+	"architecture": true,
+	"invariant":    true,
+	"decision":     true,
+	"gotcha":       true,
+	"runbook":      true,
+	"preference":   true,
+	"fact":         true,
+	"procedure":    true,
 }
 
 var validTiers = map[string]bool{
@@ -169,6 +172,7 @@ type RecallOptions struct {
 	MinConfidence           float64 `json:"min_confidence,omitempty"`
 	IncludeInactive         bool    `json:"include_inactive,omitempty"`
 	IncludeExpired          bool    `json:"include_expired,omitempty"`
+	ExcludeHandoffs         bool    `json:"exclude_handoffs,omitempty"`
 	ExcludeInjectionFlagged bool    `json:"exclude_injection_flagged,omitempty"`
 	GraphHops               int     `json:"graph_hops,omitempty"` // 0 (default), 1, or 2
 	TopK                    int     `json:"top_k,omitempty"`
@@ -763,10 +767,51 @@ func effectiveTier(rec MemoryRecord) string {
 	if rec.Tier != "" {
 		return rec.Tier
 	}
-	if rec.Kind == "procedure" {
+	if rec.Kind == "procedure" || rec.Kind == "runbook" {
 		return "procedural"
 	}
 	return "semantic"
+}
+
+// PurgeAll deletes all documents from agent_memories in this store and flushes
+// durably. Intended for explicit administrative Knowledge Base resets.
+func (s *Service) PurgeAll(_ context.Context) (int, error) {
+	if s == nil || s.store == nil || s.store.AgentMemories == nil {
+		return 0, errors.New("memory store is unavailable")
+	}
+	if s.store.ReadOnly() {
+		return 0, errors.New("memory store is read-only")
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	var keys [][]byte
+	var afterID []byte
+	for {
+		more, err := s.store.AgentMemories.ScanDocumentsAfterFunc(afterID, 256, func(doc collections.DocumentRecord) (bool, error) {
+			k := append([]byte(nil), doc.ID...)
+			keys = append(keys, k)
+			afterID = k
+			return true, nil
+		})
+		if err != nil {
+			return 0, err
+		}
+		if !more {
+			break
+		}
+	}
+	deleted := 0
+	for _, k := range keys {
+		if err := s.store.AgentMemories.Delete(k); err == nil {
+			deleted++
+		}
+	}
+	if deleted > 0 {
+		if err := s.store.SyncDurable(); err != nil {
+			return deleted, err
+		}
+	}
+	return deleted, nil
 }
 
 func effectiveVerification(rec MemoryRecord) string {
@@ -926,6 +971,9 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 			return false
 		}
 		if tierFilter != "" && effectiveTier(rec) != tierFilter {
+			return false
+		}
+		if opts.ExcludeHandoffs && effectiveTier(rec) == "handoff" {
 			return false
 		}
 		if verFilter != "" && effectiveVerification(rec) != verFilter {

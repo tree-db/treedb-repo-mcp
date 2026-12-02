@@ -1,0 +1,481 @@
+package coord
+
+import (
+	"context"
+	"encoding/json"
+	"sort"
+	"strings"
+)
+
+const (
+	// presenceExpirySec automatically expires dead inactive presence records
+	// after 7 days of inactivity (unless holding an active lease or push stream).
+	presenceExpirySec = 7 * 24 * 60 * 60
+	// autoPruneIntervalSec throttles automatic lazy dead-row expiry.
+	autoPruneIntervalSec = 10 * 60
+)
+
+// SubagentLink declares a parent -> child subagent relationship discovered
+// passively from harness transcripts (e.g. Antigravity invoke_subagent) or
+// reported explicitly.
+type SubagentLink struct {
+	SessionID string `json:"session_id,omitempty"`
+	AgentID   string `json:"agent_id,omitempty"`
+	Role      string `json:"role,omitempty"`
+}
+
+func isCanonicalSessionID(sid string) bool {
+	s := strings.TrimSpace(sid)
+	if len(s) < 8 {
+		return false
+	}
+	// Avoid merging generic placeholder session IDs.
+	low := strings.ToLower(s)
+	switch low {
+	case "default", "unknown", "none", "local", "session", "session-1", "sess-1":
+		return false
+	}
+	return true
+}
+
+func isHarnessHookClient(client string) bool {
+	switch strings.ToLower(strings.TrimSpace(client)) {
+	case "antigravity", "codex", "claude-code", "agent-hook":
+		return true
+	default:
+		return false
+	}
+}
+
+func isGeneratedHookAgentID(agentID, sessionID string) bool {
+	aid := strings.ToLower(strings.TrimSpace(agentID))
+	sid := strings.ToLower(strings.TrimSpace(sessionID))
+	if aid == "" {
+		return true
+	}
+	// Strip non-alnum from sid prefix (8 chars) to match agy-<sid8>, agy-<repo>-<sid8>, codex-<sid8>, etc.
+	var sb strings.Builder
+	for _, r := range sid {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			sb.WriteRune(r)
+			if sb.Len() == 8 {
+				break
+			}
+		}
+	}
+	shortSID := sb.String()
+	if shortSID != "" && strings.HasSuffix(aid, "-"+shortSID) {
+		if strings.HasPrefix(aid, "agy-") || strings.HasPrefix(aid, "codex-") || strings.HasPrefix(aid, "claude-") || strings.HasPrefix(aid, "agent-hook-") {
+			return true
+		}
+	}
+	return aid == "antigravity" || aid == "codex" || aid == "claude-code"
+}
+
+func mergeSubagentLinks(dst, src []SubagentLink) []SubagentLink {
+	if len(src) == 0 {
+		return dst
+	}
+	seen := make(map[string]int, len(dst)+len(src))
+	out := make([]SubagentLink, 0, len(dst)+len(src))
+	add := func(l SubagentLink) {
+		sid := strings.TrimSpace(l.SessionID)
+		aid := strings.TrimSpace(l.AgentID)
+		role := trimRunes(l.Role, 80)
+		if sid == "" && aid == "" {
+			return
+		}
+		key := strings.ToLower(sid)
+		if key == "" {
+			key = "aid:" + strings.ToLower(aid)
+		}
+		if idx, ok := seen[key]; ok {
+			if out[idx].Role == "" && role != "" {
+				out[idx].Role = role
+			}
+			if out[idx].AgentID == "" && aid != "" {
+				out[idx].AgentID = aid
+			}
+			if out[idx].SessionID == "" && sid != "" {
+				out[idx].SessionID = sid
+			}
+			return
+		}
+		if len(out) >= 64 {
+			return
+		}
+		seen[key] = len(out)
+		out = append(out, SubagentLink{SessionID: sid, AgentID: aid, Role: role})
+	}
+	for _, l := range dst {
+		add(l)
+	}
+	for _, l := range src {
+		add(l)
+	}
+	return out
+}
+
+// coalesceAgentsBySession merges duplicate agent records that share the same
+// canonical session_id (e.g., an automatic harness hook row `agy-<sid8>` and an
+// explicit `register_turn` row `agy-gomap-wave-b` from the same conversation).
+// This prevents split active/inactive states and double-counted token totals.
+func coalesceAgentsBySession(byAgent map[string]*AgentSummary) []*AgentSummary {
+	groups := make(map[string][]*AgentSummary, len(byAgent))
+	var standalone []*AgentSummary
+	for _, a := range byAgent {
+		if a == nil {
+			continue
+		}
+		if isCanonicalSessionID(a.SessionID) {
+			key := strings.ToLower(strings.TrimSpace(a.SessionID))
+			groups[key] = append(groups[key], a)
+		} else {
+			standalone = append(standalone, a)
+		}
+	}
+
+	result := make([]*AgentSummary, 0, len(groups)+len(standalone))
+	result = append(result, standalone...)
+
+	for _, members := range groups {
+		if len(members) == 1 {
+			result = append(result, members[0])
+			continue
+		}
+		// Sort deterministically: most recently seen first, then AgentID.
+		sort.Slice(members, func(i, j int) bool {
+			if members[i].LastSeenAt != members[j].LastSeenAt {
+				return members[i].LastSeenAt > members[j].LastSeenAt
+			}
+			return members[i].AgentID < members[j].AgentID
+		})
+
+		// Pick the friendliest display AgentID: prefer non-generated names (e.g.
+		// agy-gomap-wave-b) over generated hook IDs (agy-90dbc0c1), breaking ties
+		// by most recently seen.
+		primaryName := members[0].AgentID
+		bestFriendlySeen := int64(-1)
+		for _, m := range members {
+			if !isGeneratedHookAgentID(m.AgentID, m.SessionID) && m.LastSeenAt > bestFriendlySeen {
+				primaryName = m.AgentID
+				bestFriendlySeen = m.LastSeenAt
+			}
+		}
+
+		// Pick authoritative live status: if a harness hook member exists and is
+		// recent (within 60s of the newest event or newer), its status (especially
+		// Stop fullyIdle=true -> idle) is authoritative.
+		freshest := members[0].LastSeenAt
+		authStatus := members[0].Status
+		var bestHook *AgentSummary
+		for _, m := range members {
+			if isHarnessHookClient(m.Client) {
+				if bestHook == nil || m.LastSeenAt > bestHook.LastSeenAt {
+					bestHook = m
+				}
+			}
+		}
+		if bestHook != nil && (bestHook.LastSeenAt >= freshest-60 || isInactiveTurnStatus(bestHook.Status)) && bestHook.LastSeenAt >= freshest-120 {
+			authStatus = bestHook.Status
+		}
+
+		merged := &AgentSummary{
+			AgentID:     primaryName,
+			SessionID:   members[0].SessionID,
+			Status:      authStatus,
+			LastSeenAt:  members[0].LastSeenAt,
+			LastSeenISO: members[0].LastSeenISO,
+		}
+
+		aliasSet := make(map[string]bool)
+		transportSet := make(map[string]bool)
+		leaseResSet := make(map[string]bool)
+		for _, m := range members {
+			if !strings.EqualFold(m.AgentID, primaryName) && m.AgentID != "" {
+				aliasSet[m.AgentID] = true
+			}
+			for _, al := range m.AliasIDs {
+				if !strings.EqualFold(al, primaryName) && al != "" {
+					aliasSet[al] = true
+				}
+			}
+			if merged.Host == "" && m.Host != "" {
+				merged.Host = m.Host
+			}
+			if merged.Client == "" && m.Client != "" {
+				merged.Client = m.Client
+			} else if !isHarnessHookClient(merged.Client) && isHarnessHookClient(m.Client) {
+				merged.Client = m.Client
+			}
+			if merged.Model == "" && m.Model != "" {
+				merged.Model = m.Model
+			}
+			if merged.Repo == "" && m.Repo != "" {
+				merged.Repo = m.Repo
+			}
+			if merged.Branch == "" && m.Branch != "" {
+				merged.Branch = m.Branch
+			}
+			if merged.TaskRef == "" && m.TaskRef != "" {
+				merged.TaskRef = m.TaskRef
+			}
+			if merged.Summary == "" && m.Summary != "" {
+				merged.Summary = m.Summary
+			}
+			if merged.LastTool == "" && m.LastTool != "" {
+				merged.LastTool = m.LastTool
+			}
+			if merged.ParentSessionID == "" && m.ParentSessionID != "" {
+				merged.ParentSessionID = m.ParentSessionID
+			}
+			if merged.ParentAgentID == "" && m.ParentAgentID != "" {
+				merged.ParentAgentID = m.ParentAgentID
+			}
+			if merged.SubagentRole == "" && m.SubagentRole != "" {
+				merged.SubagentRole = m.SubagentRole
+			}
+			merged.SubagentChildren = mergeSubagentLinks(merged.SubagentChildren, m.SubagentChildren)
+
+			if m.PushConnected {
+				merged.PushConnected = true
+			}
+			merged.PushStreams += m.PushStreams
+			for _, tr := range m.PushTransports {
+				transportSet[tr] = true
+			}
+			merged.ActiveLeaseCount += m.ActiveLeaseCount
+			merged.StaleLeaseCount += m.StaleLeaseCount
+			for _, lr := range m.LeasedResources {
+				leaseResSet[lr] = true
+			}
+			merged.UnreadCount += m.UnreadCount
+			merged.UrgentUnreadCount += m.UrgentUnreadCount
+			merged.TurnCount += m.TurnCount
+			merged.CallCount += m.CallCount
+
+			// Take the highest monotonic token snapshot (same conversation transcript,
+			// so summing would double-count!).
+			if m.TokenTotal > merged.TokenTotal || (m.TokenTotal == merged.TokenTotal && m.TokenInputTotal > merged.TokenInputTotal) {
+				merged.TokenInputTotal = m.TokenInputTotal
+				merged.TokenCacheRead = m.TokenCacheRead
+				merged.TokenCacheWrite = m.TokenCacheWrite
+				merged.TokenOutputTotal = m.TokenOutputTotal
+				merged.TokenTotal = m.TokenTotal
+				merged.TokenCacheHitPct = m.TokenCacheHitPct
+			}
+			if m.LLMCalls > merged.LLMCalls {
+				merged.LLMCalls = m.LLMCalls
+			}
+		}
+		for al := range aliasSet {
+			merged.AliasIDs = append(merged.AliasIDs, al)
+		}
+		sort.Strings(merged.AliasIDs)
+		for tr := range transportSet {
+			merged.PushTransports = append(merged.PushTransports, tr)
+		}
+		sort.Strings(merged.PushTransports)
+		for lr := range leaseResSet {
+			merged.LeasedResources = append(merged.LeasedResources, lr)
+		}
+		sort.Strings(merged.LeasedResources)
+		result = append(result, merged)
+	}
+	return result
+}
+
+// resolveSubagentLinks resolves parent <-> child relationships across coalesced
+// agents, propagates roles from parent transcripts onto child rows, and keeps
+// parents with active subagents visible in Active Now.
+func resolveSubagentLinks(agents []*AgentSummary) {
+	bySession := make(map[string]*AgentSummary, len(agents))
+	byID := make(map[string]*AgentSummary, len(agents)*2)
+	for _, a := range agents {
+		if a == nil {
+			continue
+		}
+		if sid := strings.ToLower(strings.TrimSpace(a.SessionID)); sid != "" {
+			bySession[sid] = a
+		}
+		byID[strings.ToLower(strings.TrimSpace(a.AgentID))] = a
+		for _, al := range a.AliasIDs {
+			byID[strings.ToLower(strings.TrimSpace(al))] = a
+		}
+	}
+
+	// 1. Propagate parent -> child hints declared in parent.SubagentChildren.
+	for _, parent := range agents {
+		if parent == nil || len(parent.SubagentChildren) == 0 {
+			continue
+		}
+		for _, ch := range parent.SubagentChildren {
+			var child *AgentSummary
+			if sid := strings.ToLower(strings.TrimSpace(ch.SessionID)); sid != "" {
+				child = bySession[sid]
+			}
+			if child == nil && ch.AgentID != "" {
+				child = byID[strings.ToLower(strings.TrimSpace(ch.AgentID))]
+			}
+			if child == nil || child == parent {
+				continue
+			}
+			if child.ParentSessionID == "" && parent.SessionID != "" {
+				child.ParentSessionID = parent.SessionID
+			}
+			if child.ParentAgentID == "" {
+				child.ParentAgentID = parent.AgentID
+			}
+			if child.SubagentRole == "" && ch.Role != "" {
+				child.SubagentRole = ch.Role
+			}
+		}
+	}
+
+	// 2. Resolve ParentAgentID from ParentSessionID (e.g. Codex parent_thread_id)
+	//    and count children per parent.
+	for _, child := range agents {
+		if child == nil {
+			continue
+		}
+		var parent *AgentSummary
+		if psid := strings.ToLower(strings.TrimSpace(child.ParentSessionID)); psid != "" {
+			parent = bySession[psid]
+		}
+		if parent == nil && child.ParentAgentID != "" {
+			parent = byID[strings.ToLower(strings.TrimSpace(child.ParentAgentID))]
+		}
+		if parent == nil || parent == child {
+			continue
+		}
+		child.ParentAgentID = parent.AgentID
+		if child.ParentSessionID == "" && parent.SessionID != "" {
+			child.ParentSessionID = parent.SessionID
+		}
+		parent.SubagentCount++
+		if child.IsActive {
+			parent.ActiveSubagentCount++
+		}
+	}
+
+	// 3. Keep any parent with an active child subagent in Active Now.
+	for _, parent := range agents {
+		if parent != nil && parent.ActiveSubagentCount > 0 && !parent.IsActive {
+			parent.IsActive = true
+			if parent.State == "inactive" || parent.State == "offline" {
+				parent.State = "active"
+			}
+		}
+	}
+}
+
+// PruneStalePresence deletes expired inactive presence records (older than
+// maxAgeSec, defaulting to 7 days) and optionally removes redundant split
+// duplicate records sharing the same canonical session_id. Records with active
+// leases or live push streams are never pruned.
+func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeDuplicates bool) (int, error) {
+	if s == nil || s.readOnly || s.presenceCol == nil {
+		return 0, nil
+	}
+	if maxAgeSec <= 0 {
+		maxAgeSec = presenceExpirySec
+	}
+	nowUnix := s.now().Unix()
+	cutoff := nowUnix - maxAgeSec
+
+	// Protect agents with live push streams or active leases.
+	protected := make(map[string]bool)
+	if s.broker != nil {
+		for _, snap := range s.broker.Snapshot() {
+			protected[strings.ToLower(strings.TrimSpace(snap.AgentID))] = true
+		}
+	}
+	if s.leaseCol != nil {
+		for _, l := range s.ListLeases(context.Background(), LeaseFilter{Status: "active", Limit: 500}) {
+			protected[strings.ToLower(strings.TrimSpace(l.HolderAgentID))] = true
+		}
+	}
+
+	s.mu.Lock()
+	var all []AgentPresenceRecord
+	_ = forEachDoc(s.presenceCol, func(_, val []byte) error {
+		var rec AgentPresenceRecord
+		if json.Unmarshal(val, &rec) == nil && rec.AgentLower != "" {
+			all = append(all, rec)
+		}
+		return nil
+	})
+	s.mu.Unlock()
+
+	toDelete := make(map[string]bool)
+
+	// 1. Mark expired dead rows.
+	for _, rec := range all {
+		if protected[rec.AgentLower] {
+			continue
+		}
+		if rec.LastSeenAt > 0 && rec.LastSeenAt < cutoff {
+			toDelete[rec.AgentLower] = true
+		}
+	}
+
+	// 2. Optionally remove older split-identity duplicates for the same canonical session_id.
+	if removeDuplicates {
+		bySess := make(map[string][]AgentPresenceRecord)
+		for _, rec := range all {
+			if toDelete[rec.AgentLower] || !isCanonicalSessionID(rec.SessionID) {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(rec.SessionID))
+			bySess[key] = append(bySess[key], rec)
+		}
+		for _, members := range bySess {
+			if len(members) <= 1 {
+				continue
+			}
+			// Keep the single best record (prefer freshest hook client with tokens,
+			// otherwise freshest record overall).
+			sort.Slice(members, func(i, j int) bool {
+				hi := isHarnessHookClient(members[i].Client)
+				hj := isHarnessHookClient(members[j].Client)
+				if hi != hj {
+					return hi
+				}
+				if members[i].LastSeenAt != members[j].LastSeenAt {
+					return members[i].LastSeenAt > members[j].LastSeenAt
+				}
+				return members[i].TokenTotal > members[j].TokenTotal
+			})
+			for _, dup := range members[1:] {
+				if !protected[dup.AgentLower] {
+					toDelete[dup.AgentLower] = true
+				}
+			}
+		}
+	}
+
+	if len(toDelete) == 0 {
+		return 0, nil
+	}
+
+	s.mu.Lock()
+	deleted := 0
+	for low := range toDelete {
+		if err := s.presenceCol.Delete([]byte(low)); err == nil {
+			deleted++
+		}
+	}
+	if deleted > 0 {
+		_ = s.flushLocked()
+	}
+	s.mu.Unlock()
+
+	if deleted > 0 {
+		s.presence.cacheMu.Lock()
+		for low := range toDelete {
+			delete(s.presence.cache, low)
+		}
+		s.presence.cacheMu.Unlock()
+	}
+	return deleted, nil
+}

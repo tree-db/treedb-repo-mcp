@@ -162,6 +162,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleConsolidateMemories(w, r)
 
+	case "/api/memories/purge":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handlePurgeMemories(w, r)
+
+	case "/api/activity-log":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleActivityLog(w, r)
+
 	case "/api/leases":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -234,6 +248,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.handleAgentHeartbeat(w, r)
+
+	case "/api/agents/prune":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handlePruneAgents(w, r)
 
 	case "/api/activity":
 		if r.Method != http.MethodGet {
@@ -839,6 +860,7 @@ func (h *Handler) collectMemories(
 			Tier:               strings.TrimSpace(tierFilter),
 			VerificationStatus: strings.TrimSpace(verFilter),
 			IncludeInactive:    includeInactive,
+			ExcludeHandoffs:    strings.TrimSpace(tierFilter) == "",
 			TopK:               100,
 		})
 		if err != nil {
