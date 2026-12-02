@@ -267,8 +267,10 @@ func coalesceAgentsBySession(byAgent map[string]*AgentSummary) []*AgentSummary {
 				merged.TokenTotal = m.TokenTotal
 				merged.TokenCacheHitPct = m.TokenCacheHitPct
 			}
-			if m.LLMCalls > merged.LLMCalls {
+			if m.LLMCalls > merged.LLMCalls || (m.LLMCalls == merged.LLMCalls && m.LLMCacheHits > merged.LLMCacheHits) {
 				merged.LLMCalls = m.LLMCalls
+				merged.LLMCacheHits = m.LLMCacheHits
+				merged.LLMCacheHitPct = m.LLMCacheHitPct
 			}
 		}
 		for al := range aliasSet {

@@ -65,6 +65,8 @@ type AgentPresenceRecord struct {
 	TokenTotal       int64          `json:"token_total,omitempty"`
 	TokenCacheHitPct float64        `json:"token_cache_hit_pct,omitempty"`
 	LLMCalls         int64          `json:"llm_calls,omitempty"`
+	LLMCacheHits     int64          `json:"llm_cache_hits,omitempty"`
+	LLMCacheHitPct   float64        `json:"llm_cache_hit_pct,omitempty"`
 	ParentSessionID  string         `json:"parent_session_id,omitempty"`
 	ParentAgentID    string         `json:"parent_agent_id,omitempty"`
 	SubagentRole     string         `json:"subagent_role,omitempty"`
@@ -91,6 +93,7 @@ type TouchPresenceInput struct {
 	TokenOutputTotal int64          `json:"token_output_total,omitempty"`
 	TokenTotal       int64          `json:"token_total,omitempty"`
 	LLMCalls         int64          `json:"llm_calls,omitempty"`
+	LLMCacheHits     int64          `json:"llm_cache_hits,omitempty"`
 	ParentSessionID  string         `json:"parent_session_id,omitempty"`
 	ParentAgentID    string         `json:"parent_agent_id,omitempty"`
 	SubagentRole     string         `json:"subagent_role,omitempty"`
@@ -160,6 +163,8 @@ type AgentSummary struct {
 	TokenTotal        int64    `json:"token_total,omitempty"`
 	TokenCacheHitPct    float64        `json:"token_cache_hit_pct,omitempty"`
 	LLMCalls            int64          `json:"llm_calls,omitempty"`
+	LLMCacheHits        int64          `json:"llm_cache_hits,omitempty"`
+	LLMCacheHitPct      float64        `json:"llm_cache_hit_pct,omitempty"`
 	AliasIDs            []string       `json:"alias_ids,omitempty"`
 	ParentSessionID     string         `json:"parent_session_id,omitempty"`
 	ParentAgentID       string         `json:"parent_agent_id,omitempty"`
@@ -188,6 +193,8 @@ type AgentListSummary struct {
 	TokenTotal         int64   `json:"token_total,omitempty"`
 	TokenCacheHitPct   float64 `json:"token_cache_hit_pct,omitempty"`
 	LLMCalls           int64   `json:"llm_calls,omitempty"`
+	LLMCacheHits       int64   `json:"llm_cache_hits,omitempty"`
+	LLMCacheHitPct     float64 `json:"llm_cache_hit_pct,omitempty"`
 }
 
 // PushSubscription represents one low-resource live message push stream
@@ -730,6 +737,15 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	}
 	if in.LLMCalls > 0 {
 		rec.LLMCalls = in.LLMCalls
+		if in.LLMCacheHits >= 0 {
+			hits := in.LLMCacheHits
+			if hits > rec.LLMCalls {
+				hits = rec.LLMCalls
+			}
+			rec.LLMCacheHits = hits
+			pct := float64(hits) * 100.0 / float64(rec.LLMCalls)
+			rec.LLMCacheHitPct = float64(int(pct*10+0.5)) / 10.0
+		}
 	}
 	if v := trimRunes(in.ParentSessionID, 120); v != "" {
 		rec.ParentSessionID = v
@@ -1302,6 +1318,8 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		a.TokenTotal = rec.TokenTotal
 		a.TokenCacheHitPct = rec.TokenCacheHitPct
 		a.LLMCalls = rec.LLMCalls
+		a.LLMCacheHits = rec.LLMCacheHits
+		a.LLMCacheHitPct = rec.LLMCacheHitPct
 		a.ParentSessionID = rec.ParentSessionID
 		a.ParentAgentID = rec.ParentAgentID
 		a.SubagentRole = rec.SubagentRole
@@ -1368,6 +1386,8 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			}
 			if rec.LLMCalls > 0 {
 				a.LLMCalls = rec.LLMCalls
+				a.LLMCacheHits = rec.LLMCacheHits
+				a.LLMCacheHitPct = rec.LLMCacheHitPct
 			}
 			if rec.ParentSessionID != "" {
 				a.ParentSessionID = rec.ParentSessionID
@@ -1600,6 +1620,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		summary.TokenOutputTotal += a.TokenOutputTotal
 		summary.TokenTotal += a.TokenTotal
 		summary.LLMCalls += a.LLMCalls
+		summary.LLMCacheHits += a.LLMCacheHits
 		if a.PushConnected {
 			summary.PushConnectedCount++
 		}
@@ -1653,6 +1674,14 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			pct = 100.0
 		}
 		summary.TokenCacheHitPct = float64(int(pct*10+0.5)) / 10.0
+	}
+	if summary.LLMCalls > 0 {
+		hits := summary.LLMCacheHits
+		if hits > summary.LLMCalls {
+			hits = summary.LLMCalls
+		}
+		pct := float64(hits) * 100.0 / float64(summary.LLMCalls)
+		summary.LLMCacheHitPct = float64(int(pct*10+0.5)) / 10.0
 	}
 
 	stateRank := func(a AgentSummary) int {

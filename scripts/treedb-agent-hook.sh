@@ -232,13 +232,15 @@ tok_cache_read = int(prev.get("tok_cache_read", 0) or 0)
 tok_cache_write = int(prev.get("tok_cache_write", 0) or 0)
 tok_out = int(prev.get("tok_out", 0) or 0)
 llm_calls = int(prev.get("llm_calls", 0) or 0)
+llm_cache_hits = int(prev.get("llm_cache_hits", 0) or 0)
 t_offset = int(prev.get("t_offset", 0) or 0)
 detected_model = str(prev.get("model", "") or "")
 parent_session_id = str(prev.get("parent_session_id", "") or "")
 subagent_children = list(prev.get("subagent_children") or [])
 pending_roles = list(prev.get("pending_roles") or [])
-if prev.get("t_path", "") != transcript_path:
-    tok_in = tok_cache_read = tok_cache_write = tok_out = llm_calls = t_offset = 0
+# Bump state schema v=2 so existing sessions backfill llm_cache_hits cleanly once.
+if prev.get("t_path", "") != transcript_path or int(prev.get("v", 0) or 0) < 2:
+    tok_in = tok_cache_read = tok_cache_write = tok_out = llm_calls = llm_cache_hits = t_offset = 0
     detected_model = ""
     parent_session_id = ""
     subagent_children = []
@@ -273,7 +275,7 @@ if transcript_path and os.path.isfile(transcript_path):
     try:
         fsize = os.path.getsize(transcript_path)
         if fsize < t_offset:
-            tok_in = tok_cache_read = tok_cache_write = tok_out = llm_calls = t_offset = 0
+            tok_in = tok_cache_read = tok_cache_write = tok_out = llm_calls = llm_cache_hits = t_offset = 0
             subagent_children = []
             pending_roles = []
         if fsize > t_offset:
@@ -352,6 +354,8 @@ if transcript_path and os.path.isfile(transcript_path):
                             tok_cache_write += cwrite
                             tok_out += out_t
                             llm_calls += 1
+                            if cached > 0:
+                                llm_cache_hits += 1
                         continue
                     # 2. Codex event_msg token_count (cumulative total_token_usage)
                     payload = obj.get("payload")
@@ -359,17 +363,22 @@ if transcript_path and os.path.isfile(transcript_path):
                         info = payload.get("info")
                         if isinstance(info, dict):
                             tot = info.get("total_token_usage")
+                            last_u = info.get("last_token_usage")
                             if isinstance(tot, dict):
                                 ci = int(tot.get("input_tokens") or 0)
                                 cr = int(tot.get("cached_input_tokens") or 0)
                                 cw = int(tot.get("cache_write_input_tokens") or 0)
                                 co = int(tot.get("output_tokens") or 0)
                                 if ci > 0 or cr > 0 or co > 0:
+                                    prev_cr = tok_cache_read
                                     tok_in = max(ci, cr)
                                     tok_cache_read = cr
                                     tok_cache_write = cw
                                     tok_out = co
                                     llm_calls += 1
+                                    last_cached = int(last_u.get("cached_input_tokens") or 0) if isinstance(last_u, dict) else 0
+                                    if last_cached > 0 or cr > prev_cr:
+                                        llm_cache_hits += 1
                         continue
                     # 3. Claude Code assistant message.usage
                     msg = obj.get("message")
@@ -387,6 +396,8 @@ if transcript_path and os.path.isfile(transcript_path):
                             tok_cache_write += cwrite
                             tok_out += out_t
                             llm_calls += 1
+                            if cached > 0:
+                                llm_cache_hits += 1
     except Exception:
         pass
 
@@ -398,6 +409,7 @@ if state_file:
         with open(state_file, "w", encoding="utf-8") as f:
             json.dump(
                 {
+                    "v": 2,
                     "ts": now,
                     "status": status,
                     "repo": repo,
@@ -409,6 +421,7 @@ if state_file:
                     "tok_cache_write": tok_cache_write,
                     "tok_out": tok_out,
                     "llm_calls": llm_calls,
+                    "llm_cache_hits": llm_cache_hits,
                     "model": detected_model,
                     "parent_session_id": parent_session_id,
                     "subagent_children": subagent_children,
@@ -445,6 +458,7 @@ if tok_in > 0 or tok_out > 0 or tok_cache_read > 0:
     body["token_total"] = tok_in + tok_out
     if llm_calls > 0:
         body["llm_calls"] = llm_calls
+        body["llm_cache_hits"] = llm_cache_hits
 
 req = urllib.request.Request(
     f"{base_url}/api/agents/heartbeat",

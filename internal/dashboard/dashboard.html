@@ -1527,7 +1527,10 @@ function renderAgentCard(a, kids, showRepoLabel) {
 
   const footParts = [];
   if (hasTok) {
-    footParts.push(`<span class="ac-cache${pctCls}" title="${fmtTokens(a.token_cache_read || 0)} cached / ${fmtTokens(a.token_output_total || 0)} out · ${a.llm_calls || 0} LLM calls">${pct.toFixed(1)}%</span>`);
+    const pHits = Number(a.llm_cache_hits || 0);
+    const pCalls = Number(a.llm_calls || 0);
+    const pHint = pCalls > 0 ? ` · ${pHits.toLocaleString()}/${pCalls.toLocaleString()} prompts cached (${Number(a.llm_cache_hit_pct || 0).toFixed(1)}%)` : '';
+    footParts.push(`<span class="ac-cache${pctCls}" title="${fmtTokens(a.token_cache_read || 0)} cached / ${fmtTokens(a.token_output_total || 0)} out${pHint}">${pct.toFixed(1)}%</span>`);
     footParts.push(`<span>${fmtTokens(tokTotal)}</span>`);
   }
   if (a.model) footParts.push(`<span title="${esc(a.model)}">${esc(shortModel(a.model))}</span>`);
@@ -2624,9 +2627,14 @@ function render(data) {
   const activeCount = Number(as.active_total_count || 0);
   const inactiveCount = Number(as.inactive_count || 0);
 
+  const promptCalls = Number(as.llm_calls || 0);
+  const promptHits = Number(as.llm_cache_hits || 0);
+  const promptHitLine = promptCalls > 0
+    ? `<br>${promptHits.toLocaleString()} / ${promptCalls.toLocaleString()} prompts cached (${Number(as.llm_cache_hit_pct || 0).toFixed(1)}%)`
+    : '';
   let kpis = `
     <div class="kpi"><div class="label">Active Agents</div><div class="val">${activeCount}</div><div class="hint">${as.push_connected_count || 0} live push · ${inactiveCount} inactive (${winLabel})</div></div>
-    <div class="kpi"><div class="label">Prompt Cache</div><div class="val">${Number(as.token_input_total || 0) > 0 ? Number(as.token_cache_hit_pct || 0).toFixed(1) + '%' : '—'}</div><div class="hint">${Number(as.token_total || 0) > 0 ? fmtTokens(as.token_cache_read || 0) + ' cached / ' + fmtTokens(as.token_total || 0) + ' total tok' : 'populated by harness hooks'}</div></div>
+    <div class="kpi"><div class="label">Prompt Cache</div><div class="val">${Number(as.token_input_total || 0) > 0 ? Number(as.token_cache_hit_pct || 0).toFixed(1) + '%' : '—'}</div><div class="hint">${Number(as.token_total || 0) > 0 ? fmtTokens(as.token_cache_read || 0) + ' cached / ' + fmtTokens(as.token_total || 0) + ' total tok' + promptHitLine : 'populated by harness hooks'}</div></div>
     <div class="kpi"><div class="label">Active Leases</div><div class="val">${ls.active_count || 0}</div><div class="hint">${ls.stale_count || 0} stale · ${ls.total_count || 0} total</div></div>
     <div class="kpi"><div class="label">Agent Messages</div><div class="val">${mgs.total_count || 0}</div><div class="hint">${mgs.unacked_count || 0} unacked · ${mgs.urgent_count || 0} urgent</div></div>
     <div class="kpi"><div class="label">Activity Log (${winLabel})</div><div class="val">${ov.turns_24h || 0}</div><div class="hint">${(data.sessions || []).length} active session(s)</div></div>

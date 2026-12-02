@@ -265,11 +265,11 @@ func TestHarnessHookScriptLifecycle(t *testing.T) {
 	if len(agents) != 1 || !agents[0].IsActive || agents[0].Status != "working" || agents[0].Client != "antigravity" || sum.ActiveTotalCount != 1 {
 		t.Fatalf("expected 1 active working antigravity agent, got agents=%+v sum=%+v", agents, sum)
 	}
-	// Total input = (10000+0) + (2000+18000) = 30000; cache_read = 18000 -> 60.0% hit rate; output = 500; total = 30500.
-	if agents[0].TokenInputTotal != 30000 || agents[0].TokenCacheRead != 18000 || agents[0].TokenOutputTotal != 500 || agents[0].TokenTotal != 30500 || agents[0].TokenCacheHitPct != 60.0 || agents[0].LLMCalls != 2 || agents[0].Model != "gemini-4-carbon" {
+	// Total input = (10000+0) + (2000+18000) = 30000; cache_read = 18000 -> 60.0% hit rate; output = 500; total = 30500; 1/2 prompts cached (50.0%).
+	if agents[0].TokenInputTotal != 30000 || agents[0].TokenCacheRead != 18000 || agents[0].TokenOutputTotal != 500 || agents[0].TokenTotal != 30500 || agents[0].TokenCacheHitPct != 60.0 || agents[0].LLMCalls != 2 || agents[0].LLMCacheHits != 1 || agents[0].LLMCacheHitPct != 50.0 || agents[0].Model != "gemini-4-carbon" {
 		t.Fatalf("unexpected token/cache stats on agent: %+v", agents[0])
 	}
-	if sum.TokenCacheHitPct != 60.0 || sum.TokenTotal != 30500 || sum.TokenCacheRead != 18000 {
+	if sum.TokenCacheHitPct != 60.0 || sum.TokenTotal != 30500 || sum.TokenCacheRead != 18000 || sum.LLMCacheHits != 1 || sum.LLMCalls != 2 || sum.LLMCacheHitPct != 50.0 {
 		t.Fatalf("unexpected fleet token/cache summary: %+v", sum)
 	}
 
@@ -300,8 +300,8 @@ func TestHarnessHookScriptLifecycle(t *testing.T) {
 	if len(agents) != 1 || agents[0].IsActive || agents[0].Status != "idle" || sum.InactiveCount != 1 {
 		t.Fatalf("expected agent to transition to inactive idle when fullyIdle=true, got agents=%+v sum=%+v", agents, sum)
 	}
-	// Total input = 30000 + (1000+19000) = 50000; cache_read = 37000 -> 74.0%; output = 600; total = 50600; llm_calls = 3.
-	if agents[0].TokenInputTotal != 50000 || agents[0].TokenCacheRead != 37000 || agents[0].TokenOutputTotal != 600 || agents[0].TokenTotal != 50600 || agents[0].TokenCacheHitPct != 74.0 || agents[0].LLMCalls != 3 {
+	// Total input = 30000 + (1000+19000) = 50000; cache_read = 37000 -> 74.0%; output = 600; total = 50600; llm_calls = 3; 2/3 prompts cached (66.7%).
+	if agents[0].TokenInputTotal != 50000 || agents[0].TokenCacheRead != 37000 || agents[0].TokenOutputTotal != 600 || agents[0].TokenTotal != 50600 || agents[0].TokenCacheHitPct != 74.0 || agents[0].LLMCalls != 3 || agents[0].LLMCacheHits != 2 || agents[0].LLMCacheHitPct != 66.7 {
 		t.Fatalf("expected incremental delta token stats on Stop, got %+v", agents[0])
 	}
 }
