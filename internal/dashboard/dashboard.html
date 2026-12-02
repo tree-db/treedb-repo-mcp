@@ -236,6 +236,56 @@
   .dot.live { background: var(--green); }
   .dot.active { background: var(--blue); }
   .dot.stale { background: var(--amber); }
+  .agent-partition {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: #fff;
+    overflow: hidden;
+  }
+  .agent-partition.is-active {
+    border-left: 3px solid var(--green);
+  }
+  .agent-partition.is-inactive {
+    margin-top: 12px;
+    border-left: 3px solid var(--border);
+  }
+  .partition-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 12px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+  }
+  .agent-partition.is-active .partition-bar {
+    background: var(--green-bg);
+    color: #166516;
+  }
+  .agent-partition.is-inactive .partition-bar {
+    background: var(--surface);
+    color: var(--muted);
+  }
+  .partition-bar .partition-hint {
+    font-size: 11px;
+    font-weight: 500;
+    text-transform: none;
+    letter-spacing: 0;
+    font-family: var(--mono);
+    color: var(--muted);
+  }
+  .agent-partition .table-wrap {
+    border: none;
+    border-radius: 0;
+  }
+  tr.inactive-row td {
+    background: #fbfbf4;
+    color: #3a3a34;
+  }
   pre.cmd-snippet {
     margin: 6px 0 0;
     padding: 8px 10px;
@@ -290,8 +340,8 @@
     <span id="scopeMsg" class="msg"></span>
   </div>
   <nav class="nav-links" aria-label="Dashboard sections">
-    <a href="#reposSection" id="navRepos">Repos</a>
     <a href="#agentsSection">Agents</a>
+    <a href="#reposSection" id="navRepos">Repos</a>
     <a href="#leasesPanel">Leases</a>
     <a href="#messagesPanel">Messages</a>
     <a href="#sessionsSection">Sessions</a>
@@ -304,6 +354,100 @@
 
 <main>
   <div class="kpis" id="kpiStrip"></div>
+
+  <section class="panel" id="agentsSection">
+    <div class="sec-head">
+      <h2>Active Agents &amp; Live Push</h2>
+      <div class="filters">
+        <select id="agentFilterState" onchange="loadAgents()">
+          <option value="">All (Active + Inactive)</option>
+          <option value="active_only">Active Only</option>
+          <option value="push_ready">Push-Ready (SSE / Wait)</option>
+          <option value="inactive">Inactive Only</option>
+          <option value="stale">Stale Leases</option>
+        </select>
+        <select id="agentFilterRepo" onchange="loadAgents()"><option value="">All Repos</option></select>
+        <input id="agentFilterQ" type="text" placeholder="Search agent, host, task…" oninput="debouncedLoadAgents()" style="width:180px" />
+        <button class="sm secondary" type="button" onclick="openQuickPush('*', '', '', 'Broadcast to all active agents')">+ Broadcast (*)</button>
+      </div>
+    </div>
+
+    <form class="compose-box hidden" id="quickPushBox" onsubmit="return handleQuickPush(event)">
+      <div class="compose-row">
+        <span class="badge b-blue" id="quickPushTargetBadge">Push to *</span>
+        <input id="quickPushFrom" type="text" value="owner" placeholder="From (owner)" style="width:110px" />
+        <input id="quickPushTo" type="text" value="*" list="activeAgentOptions" placeholder="Target agent ID or *" style="width:170px" required />
+        <select id="quickPushPriority">
+          <option value="normal">normal</option>
+          <option value="high">high</option>
+          <option value="urgent" selected>urgent</option>
+        </select>
+        <input id="quickPushRepo" type="text" placeholder="Repo (optional)" style="width:155px" />
+        <input id="quickPushTask" type="text" placeholder="Task / PR (optional)" style="width:120px" />
+        <input id="quickPushSubject" type="text" placeholder="Subject (optional)" style="flex:1;min-width:150px" />
+      </div>
+      <div class="compose-row">
+        <input id="quickPushBody" type="text" placeholder="Instruction or message to push to this agent…" style="flex:1;min-width:260px" required />
+        <button type="submit" class="primary" id="quickPushBtn">Push Message</button>
+        <button type="button" class="sm" onclick="closeQuickPush()">Close</button>
+      </div>
+    </form>
+    <div id="agentActionMsg" class="msg" style="margin-bottom:8px"></div>
+
+    <div class="agent-partition is-active" id="activeAgentsPartition">
+      <div class="partition-bar">
+        <span><span class="dot live" style="margin-right:6px"></span>Active Now <span class="badge b-green" id="activeAgentsCountBadge" style="margin-left:4px">0</span></span>
+        <span class="partition-hint" id="activeAgentsHint">Working turns, active leases, and live push streams</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Agent / Host</th>
+              <th>State &amp; Push Channel</th>
+              <th>Repo / Branch / Task</th>
+              <th>Current Work / Last Tool</th>
+              <th>Leases &amp; Inbox</th>
+              <th>Last Seen</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="activeAgentsBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="agent-partition is-inactive" id="inactiveAgentsPartition">
+      <div class="partition-bar">
+        <span><span class="dot" style="margin-right:6px"></span>Inactive / Recent <span class="badge b-gray" id="inactiveAgentsCountBadge" style="margin-left:4px">0</span></span>
+        <span class="partition-hint">Turn ended or disconnected &middot; pushed messages queue for piggyback delivery on next turn</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Agent / Host</th>
+              <th>State &amp; Push Channel</th>
+              <th>Repo / Branch / Task</th>
+              <th>Last Turn / Tool</th>
+              <th>Leases &amp; Inbox</th>
+              <th>Last Seen</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="inactiveAgentsBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <details style="margin-top:8px">
+      <summary>Connect an agent for instant low-resource push (SSE / Long-Poll / MCP Piggyback)</summary>
+      <div class="muted" style="font-size:12px;margin-top:4px">
+        MCP agents register active on turn start (<code>register_turn status="working"</code>) and inactive on turn end (<code>status="done"|"idle"</code>), and receive unread messages automatically via zero-cost piggyback on their next tool call. For instant zero-polling push (~4 KiB RAM, 0% idle CPU), attach an SSE stream or watch daemon:
+      </div>
+      <pre class="cmd-snippet" id="pushConnectSnippet"></pre>
+    </details>
+  </section>
 
   <section id="reposSection">
     <div class="sec-head">
@@ -335,70 +479,6 @@
         <tbody id="reposBody"></tbody>
       </table>
     </div>
-  </section>
-
-  <section class="panel" id="agentsSection">
-    <div class="sec-head">
-      <h2>Active Agents &amp; Live Push</h2>
-      <div class="filters">
-        <select id="agentFilterState" onchange="loadAgents()">
-          <option value="">All in Window</option>
-          <option value="active_or_online">Online &amp; Active</option>
-          <option value="push_ready">Push-Ready (SSE / Wait)</option>
-          <option value="online">Online Only</option>
-          <option value="stale">Stale Leases</option>
-        </select>
-        <select id="agentFilterRepo" onchange="loadAgents()"><option value="">All Repos</option></select>
-        <input id="agentFilterQ" type="text" placeholder="Search agent, host, task…" oninput="debouncedLoadAgents()" style="width:180px" />
-        <button class="sm secondary" type="button" onclick="openQuickPush('*', '', '', 'Broadcast to all active agents')">+ Broadcast (*)</button>
-      </div>
-    </div>
-
-    <form class="compose-box hidden" id="quickPushBox" onsubmit="return handleQuickPush(event)">
-      <div class="compose-row">
-        <span class="badge b-blue" id="quickPushTargetBadge">Push to *</span>
-        <input id="quickPushFrom" type="text" value="owner" placeholder="From (owner)" style="width:110px" />
-        <input id="quickPushTo" type="text" value="*" list="activeAgentOptions" placeholder="Target agent ID or *" style="width:170px" required />
-        <select id="quickPushPriority">
-          <option value="normal">normal</option>
-          <option value="high">high</option>
-          <option value="urgent" selected>urgent</option>
-        </select>
-        <input id="quickPushRepo" type="text" placeholder="Repo (optional)" style="width:155px" />
-        <input id="quickPushTask" type="text" placeholder="Task / PR (optional)" style="width:120px" />
-        <input id="quickPushSubject" type="text" placeholder="Subject (optional)" style="flex:1;min-width:150px" />
-      </div>
-      <div class="compose-row">
-        <input id="quickPushBody" type="text" placeholder="Instruction or message to push to this agent…" style="flex:1;min-width:260px" required />
-        <button type="submit" class="primary" id="quickPushBtn">Push Message</button>
-        <button type="button" class="sm" onclick="closeQuickPush()">Close</button>
-      </div>
-    </form>
-    <div id="agentActionMsg" class="msg" style="margin-bottom:8px"></div>
-
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Agent / Host</th>
-            <th>State &amp; Push Channel</th>
-            <th>Repo / Branch / Task</th>
-            <th>Current Work / Last Tool</th>
-            <th>Leases &amp; Inbox</th>
-            <th>Last Seen</th>
-            <th>Actions</th>
-          </tr>
-        </thead>
-        <tbody id="agentsBody"></tbody>
-      </table>
-    </div>
-    <details style="margin-top:6px">
-      <summary>Connect an agent for instant low-resource push (SSE / Long-Poll / MCP Piggyback)</summary>
-      <div class="muted" style="font-size:12px;margin-top:4px">
-        MCP agents receive unread messages automatically via zero-cost piggyback on their next tool call. For instant zero-polling push (~4 KiB RAM, 0% idle CPU), attach an SSE stream or watch daemon:
-      </div>
-      <pre class="cmd-snippet" id="pushConnectSnippet"></pre>
-    </details>
   </section>
 
   <section class="panel" id="leasesPanel">
@@ -933,10 +1013,18 @@ async function removeRepo(name, pinned) {
 // --- Active Agents & Live Push ---
 
 function agentStateBadge(a) {
-  const st = a.state || 'idle';
-  const dotCls = a.push_connected ? 'live' : (st === 'online' || st === 'active') ? 'active' : st === 'stale' ? 'stale' : '';
-  const cls = st === 'online' ? 'b-green' : st === 'active' ? 'b-blue' : st === 'stale' ? 'b-amber' : 'b-gray';
-  return `<span class="badge ${cls}"><span class="dot ${dotCls}" style="margin-right:4px"></span>${esc(st)}</span>`;
+  const st = a.state || 'inactive';
+  if (a.is_active) {
+    const dotCls = a.push_connected ? 'live' : 'active';
+    const cls = st === 'online' ? 'b-green' : 'b-blue';
+    const label = a.push_connected ? 'online' : (a.status && a.status !== 'online' ? st + ' · ' + a.status : st);
+    return `<span class="badge ${cls}"><span class="dot ${dotCls}" style="margin-right:4px"></span>${esc(label)}</span>`;
+  }
+  if (st === 'stale') {
+    return `<span class="badge b-amber"><span class="dot stale" style="margin-right:4px"></span>stale</span>`;
+  }
+  const sub = a.status && a.status !== 'inactive' && a.status !== 'idle' ? ' · ' + a.status : '';
+  return `<span class="badge b-gray"><span class="dot" style="margin-right:4px"></span>inactive${esc(sub)}</span>`;
 }
 
 function pushChannelBadge(a) {
@@ -979,59 +1067,79 @@ async function loadAgents() {
   }
 }
 
-function renderAgentsTable(agents) {
-  const tbody = document.getElementById('agentsBody');
-  if (!agents.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="muted">No active agents in this scope/window. Agents appear automatically via MCP calls, <code>register_turn</code>, <code>agent_lease</code>, or <code>treedb-repo-mcp agent watch</code>.</td></tr>`;
-    return;
+function renderAgentRow(a) {
+  const meta = [a.host || '', a.client || '', a.session_id ? a.session_id.slice(0, 12) : ''].filter(Boolean).join(' · ');
+  const leasesBadges = [];
+  if (a.active_lease_count > 0) leasesBadges.push(`<span class="badge b-green">${a.active_lease_count} active lease</span>`);
+  if (a.stale_lease_count > 0) leasesBadges.push(`<span class="badge b-amber">${a.stale_lease_count} stale</span>`);
+  if (a.unread_count > 0) {
+    const cls = a.urgent_unread_count > 0 ? 'b-red' : 'b-blue';
+    leasesBadges.push(`<span class="badge ${cls}">${a.unread_count} unread${a.urgent_unread_count ? ' (' + a.urgent_unread_count + ' urgent)' : ''}</span>`);
   }
-  tbody.innerHTML = agents.map(a => {
-    const meta = [a.host || '', a.client || '', a.session_id ? a.session_id.slice(0, 12) : ''].filter(Boolean).join(' · ');
-    const scopeLine = [a.repo || 'global', a.branch || '', a.task_ref || ''].filter(Boolean).join(' · ');
-    const leasesBadges = [];
-    if (a.active_lease_count > 0) leasesBadges.push(`<span class="badge b-green">${a.active_lease_count} active lease</span>`);
-    if (a.stale_lease_count > 0) leasesBadges.push(`<span class="badge b-amber">${a.stale_lease_count} stale</span>`);
-    if (a.unread_count > 0) {
-      const cls = a.urgent_unread_count > 0 ? 'b-red' : 'b-blue';
-      leasesBadges.push(`<span class="badge ${cls}">${a.unread_count} unread${a.urgent_unread_count ? ' (' + a.urgent_unread_count + ' urgent)' : ''}</span>`);
-    }
-    const pushHint = a.push_connected
-      ? `Instant live push (${(a.push_transports || ['sse']).join('+')})`
-      : (a.delivery_channel === 'piggyback' ? 'Piggyback push on next MCP call' : 'Queued in inbox');
-    return `
-      <tr>
-        <td>
-          <strong>${esc(a.agent_id)}</strong>
-          ${meta ? `<div class="mono muted" style="font-size:11px">${esc(meta)}</div>` : ''}
-        </td>
-        <td>
-          <div>${agentStateBadge(a)}</div>
-          <div style="margin-top:3px">${pushChannelBadge(a)}</div>
-        </td>
-        <td class="mono">
-          <strong>${esc(a.repo || '—')}</strong>
-          ${(a.branch || a.task_ref) ? `<div class="muted" style="font-size:11px">${esc([a.branch, a.task_ref].filter(Boolean).join(' · '))}</div>` : ''}
-        </td>
-        <td>
-          ${a.summary ? `<div>${esc(a.summary)}</div>` : '<div class="muted">—</div>'}
-          <div class="mono muted" style="font-size:11px;margin-top:2px">
-            ${a.status ? esc(a.status) : ''}${a.last_tool ? ' · last: ' + esc(a.last_tool) : ''}${(a.turn_count || a.call_count) ? ` · ${a.turn_count || 0} turns / ${a.call_count || 0} calls` : ''}
-          </div>
-        </td>
-        <td>
-          ${leasesBadges.length ? `<div style="display:flex;gap:4px;flex-wrap:wrap">${leasesBadges.join('')}</div>` : '<span class="muted">—</span>'}
-          ${(a.leased_resources && a.leased_resources.length) ? `<div class="mono muted" style="font-size:11px;margin-top:2px">${esc(a.leased_resources.slice(0, 2).join(', '))}</div>` : ''}
-        </td>
-        <td class="mono muted" style="white-space:nowrap" title="${esc(a.last_seen_iso || '')}">${relTime(a.last_seen_iso)}</td>
-        <td>
-          <div class="actions">
-            <button class="sm secondary" data-agent="${esc(a.agent_id)}" data-repo="${esc(a.repo || '')}" data-task="${esc(a.task_ref || '')}" data-hint="${esc(pushHint)}" onclick="openQuickPushBtn(this)">Push Message</button>
-            <button class="sm" data-agent="${esc(a.agent_id)}" onclick="filterByAgent(this.dataset.agent)">Filter</button>
-          </div>
-        </td>
-      </tr>
-    `;
-  }).join('');
+  const pushHint = a.push_connected
+    ? `Instant live push (${(a.push_transports || ['sse']).join('+')})`
+    : (a.delivery_channel === 'piggyback' ? 'Piggyback push on next MCP call' : 'Queued in inbox');
+  const rowCls = a.is_active ? '' : 'inactive-row';
+  const btnCls = a.is_active ? 'sm secondary' : 'sm';
+  return `
+    <tr class="${rowCls}">
+      <td>
+        <strong>${esc(a.agent_id)}</strong>
+        ${meta ? `<div class="mono muted" style="font-size:11px">${esc(meta)}</div>` : ''}
+      </td>
+      <td>
+        <div>${agentStateBadge(a)}</div>
+        <div style="margin-top:3px">${pushChannelBadge(a)}</div>
+      </td>
+      <td class="mono">
+        <strong>${esc(a.repo || '—')}</strong>
+        ${(a.branch || a.task_ref) ? `<div class="muted" style="font-size:11px">${esc([a.branch, a.task_ref].filter(Boolean).join(' · '))}</div>` : ''}
+      </td>
+      <td>
+        ${a.summary ? `<div>${esc(a.summary)}</div>` : '<div class="muted">—</div>'}
+        <div class="mono muted" style="font-size:11px;margin-top:2px">
+          ${a.status ? esc(a.status) : ''}${a.last_tool ? ' · last: ' + esc(a.last_tool) : ''}${(a.turn_count || a.call_count) ? ` · ${a.turn_count || 0} turns / ${a.call_count || 0} calls` : ''}
+        </div>
+      </td>
+      <td>
+        ${leasesBadges.length ? `<div style="display:flex;gap:4px;flex-wrap:wrap">${leasesBadges.join('')}</div>` : '<span class="muted">—</span>'}
+        ${(a.leased_resources && a.leased_resources.length) ? `<div class="mono muted" style="font-size:11px;margin-top:2px">${esc(a.leased_resources.slice(0, 2).join(', '))}</div>` : ''}
+      </td>
+      <td class="mono muted" style="white-space:nowrap" title="${esc(a.last_seen_iso || '')}">${relTime(a.last_seen_iso)}</td>
+      <td>
+        <div class="actions">
+          <button class="${btnCls}" data-agent="${esc(a.agent_id)}" data-repo="${esc(a.repo || '')}" data-task="${esc(a.task_ref || '')}" data-hint="${esc(pushHint)}" onclick="openQuickPushBtn(this)">Push Message</button>
+          <button class="sm" data-agent="${esc(a.agent_id)}" onclick="filterByAgent(this.dataset.agent)">Filter</button>
+        </div>
+      </td>
+    </tr>
+  `;
+}
+
+function renderAgentsTable(agents) {
+  const active = (agents || []).filter(a => !!a.is_active);
+  const inactive = (agents || []).filter(a => !a.is_active);
+  const liveCount = active.filter(a => !!a.push_connected).length;
+  const stFilter = (document.getElementById('agentFilterState').value || '').trim();
+
+  const activePart = document.getElementById('activeAgentsPartition');
+  const inactivePart = document.getElementById('inactiveAgentsPartition');
+  activePart.classList.toggle('hidden', stFilter === 'inactive' || stFilter === 'stale');
+  inactivePart.classList.toggle('hidden', stFilter === 'active_only' || stFilter === 'push_ready');
+
+  document.getElementById('activeAgentsCountBadge').textContent = String(active.length);
+  document.getElementById('activeAgentsHint').textContent = liveCount > 0
+    ? `${liveCount} live SSE/wait push stream(s) connected`
+    : 'Working turns, active leases, and live push streams';
+  document.getElementById('inactiveAgentsCountBadge').textContent = String(inactive.length);
+
+  document.getElementById('activeAgentsBody').innerHTML = active.length
+    ? active.map(renderAgentRow).join('')
+    : `<tr><td colspan="7" class="muted">No agents currently active in this scope. Agents become active automatically on turn start (<code>register_turn status="working"</code>), MCP work calls, active leases, or <code>treedb-repo-mcp agent watch</code>.</td></tr>`;
+
+  document.getElementById('inactiveAgentsBody').innerHTML = inactive.length
+    ? inactive.map(renderAgentRow).join('')
+    : `<tr><td colspan="7" class="muted">No inactive or recently completed agents in this scope/window.</td></tr>`;
 }
 
 function updateActiveAgentPickers(agents) {
@@ -1669,11 +1777,11 @@ function render(data) {
   const mgs = data.messages_summary || {};
   const diskGiB = (Number(data.total_disk_mib || 0) / 1024).toFixed(2);
   const winLabel = globalWindow === 'all' ? 'All' : globalWindow;
-  const activeCount = Math.max(ov.active_agents_15m || 0, (as.online_count || 0) + (as.active_count || 0));
-  const totalAgents = Math.max(ov.active_agents_24h || 0, as.total_count || 0);
+  const activeCount = Number(as.active_total_count || 0);
+  const inactiveCount = Number(as.inactive_count || 0);
 
   let kpis = `
-    <div class="kpi"><div class="label">Active Agents</div><div class="val">${activeCount}</div><div class="hint">${as.push_connected_count || 0} live push · ${totalAgents} in ${winLabel}</div></div>
+    <div class="kpi"><div class="label">Active Agents</div><div class="val">${activeCount}</div><div class="hint">${as.push_connected_count || 0} live push · ${inactiveCount} inactive (${winLabel})</div></div>
     <div class="kpi"><div class="label">Active Leases</div><div class="val">${ls.active_count || 0}</div><div class="hint">${ls.stale_count || 0} stale · ${ls.total_count || 0} total</div></div>
     <div class="kpi"><div class="label">Agent Messages</div><div class="val">${mgs.total_count || 0}</div><div class="hint">${mgs.unacked_count || 0} unacked · ${mgs.urgent_count || 0} urgent</div></div>
     <div class="kpi"><div class="label">Agent Turns (${winLabel})</div><div class="val">${ov.turns_24h || 0}</div><div class="hint">${(data.sessions || []).length} active session(s)</div></div>

@@ -148,11 +148,19 @@ func (s *Server) attachPiggybackMessages(ctx context.Context, toolName string, a
 		return
 	}
 	// Record low-resource passive presence (throttled in-memory -> 30s TreeDB flush).
+	// For active work tools (not lifecycle status tools), mark agent as "working"
+	// so starting a turn immediately shows up as Active; lifecycle tools
+	// (register_turn, agent_activity) control their own explicit active/inactive status.
+	passiveStatus := ""
+	if toolName != "register_turn" && toolName != "agent_activity" {
+		passiveStatus = "working"
+	}
 	coordSvc.TouchPresencePassive(coord.TouchPresenceInput{
 		AgentID:      agentID,
 		SessionID:    sessionID,
 		Host:         host,
 		Repo:         repo,
+		Status:       passiveStatus,
 		LastTool:     toolName,
 		Capabilities: []string{"piggyback", "mcp"},
 		IncCalls:     true,

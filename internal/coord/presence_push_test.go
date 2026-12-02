@@ -337,3 +337,61 @@ func TestPiggybackDoesNotStrandOlderUndeliveredBeyond25(t *testing.T) {
 	}
 }
 
+func TestTurnStartEndAndSSEDisconnectTransitions(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 16, 30, 0, 0, time.UTC)
+	svc.SetNowFunc(func() time.Time { return now })
+
+	// 1. Turn start (working) -> immediately active.
+	if _, err := svc.RecordTurn(ctx, TurnInput{
+		AgentID:   "agy-worker",
+		SessionID: "sess-1",
+		Repo:      "snissn/gomap",
+		Status:    "working",
+		Summary:   "Starting PR implementation",
+	}); err != nil {
+		t.Fatalf("RecordTurn start: %v", err)
+	}
+	agents, sum := svc.ListActiveAgents(ctx, ActiveAgentsOptions{})
+	if len(agents) != 1 || !agents[0].IsActive || sum.ActiveTotalCount != 1 || sum.InactiveCount != 0 {
+		t.Fatalf("expected active agent on turn start, got sum=%+v agents=%+v", sum, agents)
+	}
+
+	// 2. Turn end (done) 5 seconds later -> immediately inactive (not stuck active for 15m).
+	now = now.Add(5 * time.Second)
+	if _, err := svc.RecordTurn(ctx, TurnInput{
+		AgentID:   "agy-worker",
+		SessionID: "sess-1",
+		Repo:      "snissn/gomap",
+		Status:    "done",
+		Summary:   "Merged PR and deployed",
+	}); err != nil {
+		t.Fatalf("RecordTurn end: %v", err)
+	}
+	agents, sum = svc.ListActiveAgents(ctx, ActiveAgentsOptions{})
+	if len(agents) != 1 || agents[0].IsActive || agents[0].State != "inactive" || sum.ActiveTotalCount != 0 || sum.InactiveCount != 1 {
+		t.Fatalf("expected inactive agent immediately on turn end, got sum=%+v agents=%+v", sum, agents)
+	}
+
+	// 3. SSE watch connect -> active+push_connected; disconnect -> immediately inactive/offline.
+	_, unsub, err := svc.SubscribeMessages("watch-probe", "watch", "", "host185", "snissn/gomap")
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	agents, sum = svc.ListActiveAgents(ctx, ActiveAgentsOptions{State: "active_only"})
+	if len(agents) != 1 || agents[0].AgentID != "watch-probe" || !agents[0].IsActive || sum.ActiveTotalCount != 1 {
+		t.Fatalf("expected watch-probe active while connected, got sum=%+v agents=%+v", sum, agents)
+	}
+
+	unsub()
+	agents, sum = svc.ListActiveAgents(ctx, ActiveAgentsOptions{})
+	if sum.ActiveTotalCount != 0 || sum.InactiveCount != 2 {
+		t.Fatalf("expected 0 active and 2 inactive immediately after SSE disconnect, got sum=%+v agents=%+v", sum, agents)
+	}
+}
+
+

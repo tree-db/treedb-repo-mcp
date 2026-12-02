@@ -1,3 +1,4 @@
+import { hostname } from "node:os";
 import { realpathSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -132,6 +133,38 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
     let mountedReposLoaded = false;
     let mountedRepos: MountedRepoEntry[] = [];
     let mountedReposInFlight: Promise<void> | undefined;
+    let lastPresenceClient: TreeDBClient | undefined;
+    let lastPresenceRepo: string | undefined;
+    const piAgentID = process.env.TREEDB_AGENT_ID?.trim() || `pi-${hostname()}-${process.pid}`;
+    const piSessionID = `pi-${process.pid}`;
+    const piHost = hostname();
+
+    const isAutoPresence = (): boolean => !envFlagDisabled("TREEDB_PI_AUTO_PRESENCE");
+
+    const emitTurnPresence = async (
+      client: TreeDBClient | undefined,
+      status: "working" | "idle",
+      repo?: string,
+    ): Promise<void> => {
+      if (!client || !isAutoPresence()) return;
+      try {
+        await client.callTool(
+          "agent_activity",
+          {
+            agent_id: piAgentID,
+            session_id: piSessionID,
+            host: piHost,
+            client: "pi",
+            heartbeat: true,
+            status,
+            ...(repo ? { repo } : {}),
+          },
+          AbortSignal.timeout(1500),
+        );
+      } catch {
+        // Presence updates are best-effort and must never fail an agent turn.
+      }
+    };
 
     pi.registerFlag("treedb-url", {
       description: "Streamable HTTP URL for treedb-repo-mcp (e.g. http://127.0.0.1:7337/mcp)",
@@ -748,11 +781,12 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       },
     });
 
-    // Prompt-cache-safe first-turn memory recall hook
+    // Prompt-cache-safe first-turn memory recall + active turn presence hook
     pi.on("before_agent_start", async (event, ctx) => {
-      if (!isAutoMemoryRecall()) return undefined;
       // Fast-path: reuse cached block on subsequent turns with zero git/MCP subprocess overhead.
       if (memoryCache.isLoaded()) {
+        void emitTurnPresence(lastPresenceClient, "working", lastPresenceRepo);
+        if (!isAutoMemoryRecall()) return undefined;
         const cached = memoryCache.getCached();
         if (!cached) return undefined;
         return { systemPrompt: `${event.systemPrompt}\n\n${cached}` };
@@ -771,6 +805,14 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       const targetInfo = await resolveWorkspaceTarget(client, git, hookSignal);
       const envRepo = process.env.TREEDB_MCP_REPO?.trim();
       const targetRepoName = envRepo || (targetInfo.multiRepo ? targetInfo.matchedRepoName : undefined);
+      lastPresenceClient = client;
+      lastPresenceRepo = targetRepoName;
+      void emitTurnPresence(client, "working", targetRepoName);
+
+      if (!isAutoMemoryRecall()) {
+        memoryCache.markEmpty();
+        return undefined;
+      }
 
       // Require a workspace match (or explicit TREEDB_MCP_REPO override) before implicit
       // memory recall, even on single-repo remote HTTP servers, so unrelated project memories
@@ -802,13 +844,19 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       };
     });
 
+    // Mark agent inactive cleanly at the end of every agent turn
+    pi.on("agent_end", async () => {
+      await emitTurnPresence(lastPresenceClient, "idle", lastPresenceRepo);
+    });
+
     // Refresh cached memory block after context compaction
     pi.on("session_compact", () => {
       memoryCache.invalidate();
     });
 
-    // Cleanly tear down managed stdio client on session shutdown
+    // Cleanly mark inactive and tear down managed stdio client on session shutdown
     pi.on("session_shutdown", async () => {
+      await emitTurnPresence(lastPresenceClient, "idle", lastPresenceRepo);
       if (managedClient && managedClient !== opts.client) {
         await managedClient.close();
         managedClient = undefined;

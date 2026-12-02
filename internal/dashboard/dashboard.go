@@ -388,9 +388,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 	}
 
 	activeAgents, agentSummary := h.collectActiveAgents(r.Context(), now, windowDur, repoFilter, "", "", 100, teleSessions, coordSessions)
-	if agentSummary.OnlineCount+agentSummary.ActiveCount > overview.ActiveAgents15m {
-		overview.ActiveAgents15m = agentSummary.OnlineCount + agentSummary.ActiveCount
-	}
+	overview.ActiveAgents15m = agentSummary.ActiveTotalCount
 	if agentSummary.TotalCount > overview.ActiveAgents24h {
 		overview.ActiveAgents24h = agentSummary.TotalCount
 	}

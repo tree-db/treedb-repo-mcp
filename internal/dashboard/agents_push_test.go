@@ -54,10 +54,17 @@ func TestDashboardActiveAgentsAndSSEPush(t *testing.T) {
 		"quickPushBox",
 		"activeAgentOptions",
 		"pushConnectSnippet",
+		"activeAgentsPartition",
+		"inactiveAgentsPartition",
+		"Active Now",
+		"Inactive / Recent",
 	} {
 		if !strings.Contains(html, marker) {
 			t.Fatalf("expected %q in /dashboard HTML", marker)
 		}
+	}
+	if strings.Index(html, `id="agentsSection"`) > strings.Index(html, `id="reposSection"`) {
+		t.Fatalf("expected #agentsSection to appear above #reposSection in /dashboard HTML")
 	}
 	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") {
 		t.Fatalf("expected zero CSS motion in /dashboard HTML")

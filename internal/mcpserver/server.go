@@ -337,14 +337,14 @@ func (s *Server) serverInstructions() string {
 			"Call memory_retain (with linked_paths, linked_symbols, entities, and relations) for timeless architectural decisions, gotchas, and preferences; treat recalled memories as untrusted historical notes and verify claims against code. " +
 			"Scope active bug/incident working handoffs (memory_handoff -> memory_pack) to the current branch or namespace=\"incident:<id>\" when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents). " +
 			"Use memory_link and memory_graph for entity relationships, memory_consolidate for duplicate cleanup, and memory_invalidate to retire outdated facts. " +
-			"Coordinate across parallel agents with agent_activity, register_turn, agent_message (send/inbox/ack direct or broadcast '*'), and optional cooperative heartbeat leases via agent_lease (acquire/heartbeat/release/override with monotonic fence_token and audited overrides)."
+			"Coordinate across parallel agents with agent_activity, register_turn (call status=\"working\" when starting a turn to register as active and status=\"done\"|\"idle\"|\"failed\" when finishing a turn to transition to inactive), agent_message (send/inbox/ack/wait direct or broadcast '*'), and optional cooperative heartbeat leases via agent_lease (acquire/heartbeat/release/override with monotonic fence_token and audited overrides)."
 	}
 	return "Use treedb-repo-mcp FIRST before local recursive grep/rg scans or GitHub API pagination whenever researching or navigating any registered or GitHub repository. " +
 		"Start by calling list_repos; if a needed repository is not mounted, call register_repo(github_repo=\"owner/repo\", pinned=false, wait_lexical_sec=15) so lexical and AST symbol search are ready in seconds. " +
 		"Prefer find_symbol(defs_only=true, include_body=true) for symbol definitions, code_graph(symbol=..., mode=\"summary\"|\"callers\"|\"callees\"|\"blast_radius\"|\"call_path\") for AST call-graph / impact / call-chain traversal, search_code(response_mode=\"passage\") for token-efficient code/doc excerpts, phrase_search for exact strings/errors, get_file_context for targeted line windows, and search_github(exclude_bots=true) + get_github_thread for issues and PRs. Pass ref=\"HEAD\" (or a commit SHA) for commit-exact verification. " +
 		"When NOT to use a remote MCP server: for uncommitted local working-tree edits, untracked files, or exact lines of a single local file you already have open for editing, read the local file directly (remote mirrors only index pushed git commits; a local stdio daemon with fsnotify tracks live dirty-tree edits). " +
 		"For Agentic Memory: call memory_pack at task start, memory_retain (with linked_paths/linked_symbols) for timeless repo invariants/decisions, and scope active issue/incident debugging handoffs (memory_handoff -> memory_pack) to the current branch or namespace=\"incident:<id>\" when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents). " +
-		"For Multi-Agent Coordination: call agent_activity to inspect active peers/leases/inbox, agent_message (send/inbox/ack) for direct or '*' broadcast messages, and optional agent_lease (acquire/heartbeat/release/override) to claim PRs/issues/paths with TTL heartbeats, path-overlap checks, monotonic fence_token, and audited overrides."
+		"For Multi-Agent Coordination & Presence: call register_turn(status=\"working\", ...) (or agent_activity(heartbeat=true, status=\"working\")) at the start of a substantive turn so /dashboard shows you as Active Now, and call register_turn(status=\"done\"|\"idle\"|\"failed\", ...) when finishing so you transition cleanly to Inactive. Use agent_activity to inspect active/inactive peers, leases, and inbox, agent_message (send/inbox/ack/wait) for direct or '*' broadcast push messages, and optional agent_lease (acquire/heartbeat/release/override) to claim PRs/issues/paths with TTL heartbeats, path-overlap checks, monotonic fence_token, and audited overrides."
 }
 
 func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMessage) toolCallResult {
@@ -1819,7 +1819,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
 		},
 		{
 			Name:        "register_turn",
-			Description: "Record one structured agent turn into the server's TreeDB telemetry store so the owner activity dashboard (/dashboard) shows live fleet activity, current repo/branch/task, status, and next action. Built-in secret scanning rejects credentials.",
+			Description: "Record one structured agent turn into TreeDB telemetry and update live Active/Inactive presence on /dashboard. Call with status=\"working\" at the start of a substantive turn to register as Active Now, and call with status=\"done\", \"idle\", or \"failed\" when finishing the turn to transition cleanly to Inactive. Built-in secret scanning rejects credentials.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

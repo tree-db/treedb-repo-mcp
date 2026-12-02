@@ -413,6 +413,14 @@ test("extension auto-pins HEAD ref, caches first-turn memories, refreshes on com
     assert.equal(recallCount, 2);
     assert.match(turn3.systemPrompt, /mem_2/);
 
+    // 5b. agent_end marks presence inactive (status="idle") after before_agent_start marked active ("working").
+    const endHandlers = harness.handlers.get("agent_end") ?? [];
+    assert.equal(endHandlers.length, 1);
+    await endHandlers[0]!({ type: "agent_end" }, ctx);
+    const presenceCalls = mock.calls.filter((c) => c.name === "agent_activity" && c.arguments.heartbeat === true);
+    assert.ok(presenceCalls.some((c) => c.arguments.status === "working"));
+    assert.ok(presenceCalls.some((c) => c.arguments.status === "idle"));
+
     // 6. Verify OTel span attributes recorded for treedb.mcp.search.
     const searchSpan = recordedSpans.find((s) => s.name === "treedb.mcp.search");
     assert.ok(searchSpan);

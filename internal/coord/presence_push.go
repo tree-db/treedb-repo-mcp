@@ -113,7 +113,8 @@ type AgentSummary struct {
 	Branch            string   `json:"branch,omitempty"`
 	TaskRef           string   `json:"task_ref,omitempty"`
 	Status            string   `json:"status"`
-	State             string   `json:"state"` // online | active | idle | stale | offline
+	State             string   `json:"state"`     // online | active | inactive | stale | offline
+	IsActive          bool     `json:"is_active"` // true when live-push connected, holding an active lease, or inside an active turn
 	Summary           string   `json:"summary,omitempty"`
 	LastTool          string   `json:"last_tool,omitempty"`
 	PushConnected     bool     `json:"push_connected"`
@@ -131,11 +132,13 @@ type AgentSummary struct {
 	LastSeenISO       string   `json:"last_seen_iso"`
 }
 
-// AgentListSummary aggregates top-level active agent counts for KPI cards.
+// AgentListSummary aggregates top-level active/inactive agent counts for KPI cards.
 type AgentListSummary struct {
 	OnlineCount        int `json:"online_count"`
 	PushConnectedCount int `json:"push_connected_count"`
 	ActiveCount        int `json:"active_count"`
+	ActiveTotalCount   int `json:"active_total_count"`
+	InactiveCount      int `json:"inactive_count"`
 	IdleCount          int `json:"idle_count"`
 	StaleCount         int `json:"stale_count"`
 	TotalCount         int `json:"total_count"`
@@ -357,6 +360,15 @@ func (b *pushBroker) Publish(rec MessageRecord) []string {
 	return out
 }
 
+func (b *pushBroker) StreamCount(agentLower string) int {
+	if b == nil {
+		return 0
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return len(b.byAgent[agentLower])
+}
+
 func (b *pushBroker) Snapshot() map[string]brokerAgentSnapshot {
 	out := make(map[string]brokerAgentSnapshot)
 	if b == nil {
@@ -423,10 +435,19 @@ func newPresenceState() *presenceState {
 
 func normalizePresenceStatus(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "online", "working", "idle", "blocked", "done", "failed", "offline":
+	case "online", "active", "working", "idle", "inactive", "blocked", "done", "failed", "offline":
 		return strings.ToLower(strings.TrimSpace(raw))
 	default:
 		return "working"
+	}
+}
+
+func isInactiveTurnStatus(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "done", "idle", "inactive", "failed", "offline":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -467,7 +488,7 @@ func (s *Service) SubscribeMessages(agentID, transport, sessionID, host, repo st
 		return nil, nil, errors.New("agent_id is required to subscribe")
 	}
 	now := s.now()
-	sub, unsub := s.broker.Subscribe(aid, transport, sessionID, host, repo, now.Unix())
+	sub, rawUnsub := s.broker.Subscribe(aid, transport, sessionID, host, repo, now.Unix())
 	if !s.readOnly {
 		s.TouchPresencePassive(TouchPresenceInput{
 			AgentID:      aid,
@@ -477,6 +498,29 @@ func (s *Service) SubscribeMessages(agentID, transport, sessionID, host, repo st
 			Status:       "online",
 			Client:       transport,
 			Capabilities: []string{transport},
+		})
+	}
+	var once sync.Once
+	unsub := func() {
+		once.Do(func() {
+			rawUnsub()
+			if s.readOnly || s.broker == nil {
+				return
+			}
+			// When the last live push stream for this agent disconnects, mark
+			// stream-driven "online" presence as "offline" so disconnected
+			// watchers immediately move to the Inactive partition.
+			if s.broker.StreamCount(sub.AgentLower) == 0 {
+				s.presence.cacheMu.Lock()
+				cur, hasCur := s.presence.cache[sub.AgentLower]
+				s.presence.cacheMu.Unlock()
+				if !hasCur || cur.rec.Status == "" || cur.rec.Status == "online" {
+					_, _ = s.upsertPresence(TouchPresenceInput{
+						AgentID: aid,
+						Status:  "offline",
+					}, true, false)
+				}
+			}
 		})
 	}
 	return sub, unsub, nil
@@ -1355,22 +1399,46 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 
 		age := nowUnix - a.LastSeenAt
 		if a.PushConnected {
+			a.IsActive = true
 			a.State = "online"
 			a.DeliveryChannel = "live_push"
-		} else if a.Status == "offline" {
-			a.State = "offline"
-			a.DeliveryChannel = "inbox_only"
-		} else if a.ActiveLeaseCount > 0 || (a.LastSeenAt > 0 && age <= onlineThresholdSec && a.Status != "done" && a.Status != "idle") {
-			a.State = "online"
+		} else if a.ActiveLeaseCount > 0 {
+			a.IsActive = true
+			if a.LastSeenAt > 0 && age <= onlineThresholdSec && !isInactiveTurnStatus(a.Status) {
+				a.State = "online"
+			} else {
+				a.State = "active"
+			}
 			a.DeliveryChannel = "piggyback"
+		} else if isInactiveTurnStatus(a.Status) {
+			// Turn ended (done/idle/failed/inactive) or stream disconnected (offline):
+			// immediately classify as inactive even if recently seen.
+			a.IsActive = false
+			if a.StaleLeaseCount > 0 {
+				a.State = "stale"
+			} else {
+				a.State = "inactive"
+			}
+			if a.CallCount > 0 || a.TurnCount > 0 {
+				a.DeliveryChannel = "piggyback"
+			} else {
+				a.DeliveryChannel = "inbox_only"
+			}
 		} else if a.LastSeenAt > 0 && age <= activeThresholdSec {
-			a.State = "active"
+			a.IsActive = true
+			if age <= onlineThresholdSec {
+				a.State = "online"
+			} else {
+				a.State = "active"
+			}
 			a.DeliveryChannel = "piggyback"
 		} else if a.StaleLeaseCount > 0 {
+			a.IsActive = false
 			a.State = "stale"
 			a.DeliveryChannel = "inbox_only"
 		} else {
-			a.State = "idle"
+			a.IsActive = false
+			a.State = "inactive"
 			if a.CallCount > 0 || a.TurnCount > 0 {
 				a.DeliveryChannel = "piggyback"
 			} else {
@@ -1381,6 +1449,11 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		summary.TotalCount++
 		if a.PushConnected {
 			summary.PushConnectedCount++
+		}
+		if a.IsActive {
+			summary.ActiveTotalCount++
+		} else {
+			summary.InactiveCount++
 		}
 		switch a.State {
 		case "online":
@@ -1400,8 +1473,12 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			if !a.PushConnected {
 				continue
 			}
-		case "active_or_online":
-			if a.State != "online" && a.State != "active" {
+		case "active_or_online", "active_only":
+			if !a.IsActive {
+				continue
+			}
+		case "inactive", "idle":
+			if a.IsActive {
 				continue
 			}
 		default:
