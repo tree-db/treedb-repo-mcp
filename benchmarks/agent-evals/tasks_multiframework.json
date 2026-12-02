@@ -1,0 +1,114 @@
+{
+  "suite": "token_diet_v2_multiframework",
+  "description": "8 nuanced multi-hop codebase engineering tasks across snissn/gomap (Go, ~7.6k files) and open-telemetry/opentelemetry-demo (polyglot 15-service microservices, 609 files) for real LLM-in-the-loop evaluation across Claude Code, Codex CLI, and Gemini 3 Flash.",
+  "tasks": [
+    {
+      "task_id": "gomap_01_outer_leaves_vlog",
+      "repo": "snissn/gomap",
+      "difficulty": "medium",
+      "prompt": "In this repository, trace where `IndexOuterLeavesInValueLog` is defined, propagated into the TreeDB backend/caching configuration, and where it affects leaf page persistence or compaction. Return a concise JSON object with keys: `definition_file`, `propagation_files` (list of files), `key_symbols` (list of symbols), and `summary`.",
+      "expected_files": [
+        "TreeDB/options.go",
+        "TreeDB/db/options.go"
+      ],
+      "expected_symbols": [
+        "IndexOuterLeavesInValueLog"
+      ]
+    },
+    {
+      "task_id": "otel_01_ad_cpu_flag",
+      "repo": "open-telemetry/opentelemetry-demo",
+      "difficulty": "easy",
+      "prompt": "In the `ad` service, trace how high-CPU fault injection is triggered from the gRPC request handler down to the worker thread implementation. Return a concise JSON object with keys: `definition_files` (list), `feature_flag`, `key_symbols` (list), and `summary`.",
+      "expected_files": [
+        "src/ad/src/main/java/oteldemo/AdService.java",
+        "src/ad/src/main/java/oteldemo/problempattern/CPULoad.java"
+      ],
+      "expected_symbols": [
+        "getAds",
+        "CPULoad",
+        "adHighCpu"
+      ]
+    },
+    {
+      "task_id": "gomap_02_insertbatch_callers",
+      "repo": "snissn/gomap",
+      "difficulty": "medium",
+      "prompt": "Find the definition of `InsertBatch` in TreeDB collections, list its direct production callers and benchmark callers, and explain the fast-path / compression interaction during batch insertion. Return a concise JSON object with keys: `definition_file`, `caller_files` (list), `key_symbols` (list), and `summary`.",
+      "expected_files": [
+        "TreeDB/collections"
+      ],
+      "expected_symbols": [
+        "InsertBatch"
+      ]
+    },
+    {
+      "task_id": "otel_02_cart_failure_mechanism",
+      "repo": "open-telemetry/opentelemetry-demo",
+      "difficulty": "medium",
+      "prompt": "Trace how the `cart` service implements the `cartFailure` feature flag and what downstream store operation it breaks when enabled. Return a concise JSON object with keys: `definition_files` (list), `feature_flag`, `key_symbols` (list), and `summary`.",
+      "expected_files": [
+        "src/cart/src/services/CartService.cs"
+      ],
+      "expected_symbols": [
+        "cartFailure",
+        "EmptyCart"
+      ]
+    },
+    {
+      "task_id": "gomap_03_vlog_gc_reachability",
+      "repo": "snissn/gomap",
+      "difficulty": "hard",
+      "prompt": "Trace how `ValueLogGC` determines which value-log segments are unreferenced and safe to delete, including how it scans index pointers and coordinates with active snapshots or checkpoints. Return a concise JSON object with keys: `definition_file`, `related_files` (list), `key_symbols` (list), and `summary`.",
+      "expected_files": [
+        "TreeDB/db/vlog_gc.go"
+      ],
+      "expected_symbols": [
+        "ValueLogGC"
+      ]
+    },
+    {
+      "task_id": "otel_03_product_catalog_sku_fault",
+      "repo": "open-telemetry/opentelemetry-demo",
+      "difficulty": "medium",
+      "prompt": "In `product-catalog`, identify which specific product SKU triggers a fault when the catalog failure feature flag is enabled, and cite the exact Go file and handler function. Return a concise JSON object with keys: `definition_files` (list), `feature_flag`, `sku`, `key_symbols` (list), and `summary`.",
+      "expected_files": [
+        "src/product-catalog/main.go"
+      ],
+      "expected_symbols": [
+        "productCatalogFailure",
+        "OLJCESPC7Z",
+        "GetProduct"
+      ]
+    },
+    {
+      "task_id": "gomap_04_checkpoint_to_open_path",
+      "repo": "snissn/gomap",
+      "difficulty": "hard",
+      "prompt": "Explain the lifecycle relationship between `Open` and `Checkpoint` in TreeDB (specifically in `TreeDB/db` and `TreeDB/caching`), including how WAL replay and commit-state durability interact on reopen. Return a concise JSON object with keys: `definition_files` (list), `key_symbols` (list), and `summary`.",
+      "expected_files": [
+        "TreeDB/db",
+        "TreeDB/caching"
+      ],
+      "expected_symbols": [
+        "Open",
+        "Checkpoint"
+      ]
+    },
+    {
+      "task_id": "otel_04_checkout_to_payment_flow",
+      "repo": "open-telemetry/opentelemetry-demo",
+      "difficulty": "hard",
+      "prompt": "Trace a checkout request from `checkout` (`PlaceOrder`) to `payment` (`charge`), including how payment failures are injected via feature flags and how errors propagate back to checkout. Return a concise JSON object with keys: `definition_files` (list), `feature_flag`, `key_symbols` (list), and `summary`.",
+      "expected_files": [
+        "src/checkout/main.go",
+        "src/payment/charge.js"
+      ],
+      "expected_symbols": [
+        "PlaceOrder",
+        "charge",
+        "paymentFailure"
+      ]
+    }
+  ]
+}

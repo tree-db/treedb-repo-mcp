@@ -17,7 +17,8 @@
     "treedb": "treedb-repo-mcp 0.9.0",
     "codegraph": "1.6.7",
     "codedb": "codedb 0.2.5864",
-    "xerj": "xerj v1.0.0-rc.105"
+    "xerj": "xerj v1.0.0-rc.105",
+    "codebase_memory": "codebase-memory-mcp 0.12.1"
   },
   "iters": 10,
   "tiers": [
@@ -235,6 +236,125 @@
               },
               "disk_mib": 224.96,
               "error": "tes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 516636\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 32\n\tMinor (reclaiming a frame) page faults: 2350269\n\tVoluntary context switches: 8744475\n\tInvoluntary context switches: 979601\n\tSwaps: 0\n\tFile system inputs: 5656\n\tFile system outputs: 265536\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 3\n"
+            },
+            "codebase_memory": {
+              "survived_cap": true,
+              "oom_killed": false,
+              "cold_index_s": 39.358,
+              "index_peak_rss_mib": 11.26,
+              "cgroup_peak_mib": 3191.63,
+              "proc_peaks_mib": {
+                "vm_hwm_mib": 2964.84,
+                "vm_rss_mib": 2917.12,
+                "rss_anon_mib": 2899.38,
+                "rss_file_mib": 112.08
+              },
+              "disk_mib": 1159.96,
+              "daemon_rss_mib": {
+                "vm_hwm_mib": 125.3,
+                "vm_rss_mib": 42.54,
+                "rss_anon_mib": 35.25,
+                "rss_file_mib": 7.29
+              },
+              "queries_mcp_rpc": {
+                "symbol": {
+                  "ok": true,
+                  "p50_ms": 54.93,
+                  "p95_ms": 55.14,
+                  "min_ms": 54.13,
+                  "stdout_bytes": 471,
+                  "non_empty": true
+                },
+                "callers": {
+                  "ok": true,
+                  "p50_ms": 11.55,
+                  "p95_ms": 11.74,
+                  "min_ms": 11.42,
+                  "stdout_bytes": 453,
+                  "non_empty": true
+                },
+                "impact_or_explain": {
+                  "ok": true,
+                  "p50_ms": 11.66,
+                  "p95_ms": 11.88,
+                  "min_ms": 11.57,
+                  "stdout_bytes": 578,
+                  "non_empty": true
+                },
+                "callpath": {
+                  "ok": true,
+                  "p50_ms": 318.09,
+                  "p95_ms": 319.55,
+                  "min_ms": 316.28,
+                  "stdout_bytes": 231,
+                  "non_empty": true
+                },
+                "search": {
+                  "ok": true,
+                  "p50_ms": 323.27,
+                  "p95_ms": 341.96,
+                  "min_ms": 315.82,
+                  "stdout_bytes": 3733,
+                  "non_empty": true
+                }
+              },
+              "queries_cli": {
+                "symbol": {
+                  "ok": true,
+                  "oom_killed": false,
+                  "p50_ms": 578.07,
+                  "p95_ms": 580.73,
+                  "min_ms": 576.45,
+                  "peak_rss_mib": 16.15,
+                  "stdout_bytes": 466,
+                  "non_empty": true
+                },
+                "callers": {
+                  "ok": true,
+                  "oom_killed": false,
+                  "p50_ms": 579.33,
+                  "p95_ms": 587.96,
+                  "min_ms": 575.36,
+                  "peak_rss_mib": 16.15,
+                  "stdout_bytes": 448,
+                  "non_empty": true
+                },
+                "impact_or_explain": {
+                  "ok": true,
+                  "oom_killed": false,
+                  "p50_ms": 578.26,
+                  "p95_ms": 594.37,
+                  "min_ms": 573.99,
+                  "peak_rss_mib": 16.15,
+                  "stdout_bytes": 573,
+                  "non_empty": true
+                },
+                "callpath": {
+                  "ok": true,
+                  "oom_killed": false,
+                  "p50_ms": 829.63,
+                  "p95_ms": 836.08,
+                  "min_ms": 825.84,
+                  "peak_rss_mib": 16.15,
+                  "stdout_bytes": 226,
+                  "non_empty": true
+                },
+                "search": {
+                  "ok": true,
+                  "oom_killed": false,
+                  "p50_ms": 829.11,
+                  "p95_ms": 831.05,
+                  "min_ms": 824.29,
+                  "peak_rss_mib": 16.15,
+                  "stdout_bytes": 3728,
+                  "non_empty": true
+                }
+              },
+              "branch_freshness_without_reindex": {
+                "found_new_caller": false,
+                "elapsed_ms": 2.77,
+                "drift_false_proven": false
+              }
             }
           }
         },
@@ -448,6 +568,24 @@
               },
               "disk_mib": 469.76,
               "error": "es): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 1144528\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 8\n\tMinor (reclaiming a frame) page faults: 3601307\n\tVoluntary context switches: 31727295\n\tInvoluntary context switches: 4792428\n\tSwaps: 0\n\tFile system inputs: 808\n\tFile system outputs: 185336\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 1\n"
+            },
+            "codebase_memory": {
+              "survived_cap": false,
+              "fail_stage": "cold_index",
+              "returncode": 1,
+              "oom_killed": true,
+              "timed_out": false,
+              "cold_index_s": 9.705,
+              "index_peak_rss_mib": 11.26,
+              "cgroup_peak_mib": 4096.0,
+              "proc_peaks_mib": {
+                "vm_hwm_mib": 3992.15,
+                "vm_rss_mib": 3892.82,
+                "rss_anon_mib": 3882.75,
+                "rss_file_mib": 10.07
+              },
+              "disk_mib": 2.03,
+              "error": "hared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 11532\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 291\n\tVoluntary context switches: 402\n\tInvoluntary context switches: 496\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 24\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 1\n"
             }
           }
         }
@@ -773,6 +911,125 @@
               },
               "disk_mib": 237.54,
               "error": "bytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 512932\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 2313110\n\tVoluntary context switches: 8746227\n\tInvoluntary context switches: 888609\n\tSwaps: 0\n\tFile system inputs: 432\n\tFile system outputs: 265464\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 3\n"
+            },
+            "codebase_memory": {
+              "survived_cap": true,
+              "oom_killed": false,
+              "cold_index_s": 39.337,
+              "index_peak_rss_mib": 11.66,
+              "cgroup_peak_mib": 3169.27,
+              "proc_peaks_mib": {
+                "vm_hwm_mib": 2954.74,
+                "vm_rss_mib": 2894.99,
+                "rss_anon_mib": 2877.24,
+                "rss_file_mib": 112.08
+              },
+              "disk_mib": 1160.77,
+              "daemon_rss_mib": {
+                "vm_hwm_mib": 126.21,
+                "vm_rss_mib": 43.7,
+                "rss_anon_mib": 36.41,
+                "rss_file_mib": 7.29
+              },
+              "queries_mcp_rpc": {
+                "symbol": {
+                  "ok": true,
+                  "p50_ms": 54.9,
+                  "p95_ms": 55.28,
+                  "min_ms": 54.42,
+                  "stdout_bytes": 471,
+                  "non_empty": true
+                },
+                "callers": {
+                  "ok": true,
+                  "p50_ms": 11.45,
+                  "p95_ms": 11.56,
+                  "min_ms": 11.39,
+                  "stdout_bytes": 453,
+                  "non_empty": true
+                },
+                "impact_or_explain": {
+                  "ok": true,
+                  "p50_ms": 11.7,
+                  "p95_ms": 11.9,
+                  "min_ms": 11.6,
+                  "stdout_bytes": 578,
+                  "non_empty": true
+                },
+                "callpath": {
+                  "ok": true,
+                  "p50_ms": 321.12,
+                  "p95_ms": 323.51,
+                  "min_ms": 316.77,
+                  "stdout_bytes": 231,
+                  "non_empty": true
+                },
+                "search": {
+                  "ok": true,
+                  "p50_ms": 330.17,
+                  "p95_ms": 342.28,
+                  "min_ms": 324.4,
+                  "stdout_bytes": 3733,
+                  "non_empty": true
+                }
+              },
+              "queries_cli": {
+                "symbol": {
+                  "ok": true,
+                  "oom_killed": false,
+                  "p50_ms": 581.2,
+                  "p95_ms": 604.88,
+                  "min_ms": 575.5,
+                  "peak_rss_mib": 16.16,
+                  "stdout_bytes": 466,
+                  "non_empty": true
+                },
+                "callers": {
+                  "ok": true,
+                  "oom_killed": false,
+                  "p50_ms": 577.04,
+                  "p95_ms": 590.0,
+                  "min_ms": 572.81,
+                  "peak_rss_mib": 16.16,
+                  "stdout_bytes": 448,
+                  "non_empty": true
+                },
+                "impact_or_explain": {
+                  "ok": true,
+                  "oom_killed": false,
+                  "p50_ms": 579.03,
+                  "p95_ms": 584.27,
+                  "min_ms": 574.33,
+                  "peak_rss_mib": 16.15,
+                  "stdout_bytes": 573,
+                  "non_empty": true
+                },
+                "callpath": {
+                  "ok": true,
+                  "oom_killed": false,
+                  "p50_ms": 828.39,
+                  "p95_ms": 836.89,
+                  "min_ms": 825.21,
+                  "peak_rss_mib": 16.15,
+                  "stdout_bytes": 226,
+                  "non_empty": true
+                },
+                "search": {
+                  "ok": true,
+                  "oom_killed": false,
+                  "p50_ms": 827.94,
+                  "p95_ms": 837.75,
+                  "min_ms": 824.24,
+                  "peak_rss_mib": 16.15,
+                  "stdout_bytes": 3728,
+                  "non_empty": true
+                }
+              },
+              "branch_freshness_without_reindex": {
+                "found_new_caller": false,
+                "elapsed_ms": 6.55,
+                "drift_false_proven": false
+              }
             }
           }
         },
@@ -1039,10 +1296,133 @@
               },
               "disk_mib": 3348.74,
               "error": "Average stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 1136748\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 270\n\tMinor (reclaiming a frame) page faults: 19291328\n\tVoluntary context switches: 32030530\n\tInvoluntary context switches: 7567128\n\tSwaps: 0\n\tFile system inputs: 1392528\n\tFile system outputs: 2166920\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 3\n"
+            },
+            "codebase_memory": {
+              "survived_cap": true,
+              "oom_killed": false,
+              "cold_index_s": 646.385,
+              "index_peak_rss_mib": 11.26,
+              "cgroup_peak_mib": 23323.74,
+              "proc_peaks_mib": {
+                "vm_hwm_mib": 19147.1,
+                "vm_rss_mib": 19113.59,
+                "rss_anon_mib": 19101.93,
+                "rss_file_mib": 107.64
+              },
+              "disk_mib": 13578.14,
+              "daemon_rss_mib": {
+                "vm_hwm_mib": 367.84,
+                "vm_rss_mib": 258.46,
+                "rss_anon_mib": 251.17,
+                "rss_file_mib": 7.29
+              },
+              "queries_mcp_rpc": {
+                "symbol": {
+                  "ok": true,
+                  "p50_ms": 1084.66,
+                  "p95_ms": 1116.37,
+                  "min_ms": 1066.45,
+                  "stdout_bytes": 458,
+                  "non_empty": true
+                },
+                "callers": {
+                  "ok": true,
+                  "p50_ms": 12.21,
+                  "p95_ms": 12.35,
+                  "min_ms": 12.15,
+                  "stdout_bytes": 277,
+                  "non_empty": true
+                },
+                "impact_or_explain": {
+                  "ok": true,
+                  "p50_ms": 12.49,
+                  "p95_ms": 21.88,
+                  "min_ms": 12.36,
+                  "stdout_bytes": 714,
+                  "non_empty": true
+                },
+                "callpath": {
+                  "ok": true,
+                  "p50_ms": 5374.04,
+                  "p95_ms": 5502.13,
+                  "min_ms": 5245.34,
+                  "stdout_bytes": 193,
+                  "non_empty": true
+                },
+                "search": {
+                  "ok": true,
+                  "p50_ms": 2775.86,
+                  "p95_ms": 2800.65,
+                  "min_ms": 2724.8,
+                  "stdout_bytes": 420,
+                  "non_empty": true
+                }
+              },
+              "queries_cli": {
+                "symbol": {
+                  "ok": true,
+                  "oom_killed": false,
+                  "p50_ms": 1582.48,
+                  "p95_ms": 1593.4,
+                  "min_ms": 1580.69,
+                  "peak_rss_mib": 16.15,
+                  "stdout_bytes": 453,
+                  "non_empty": true
+                },
+                "callers": {
+                  "ok": true,
+                  "oom_killed": false,
+                  "p50_ms": 580.64,
+                  "p95_ms": 599.4,
+                  "min_ms": 575.68,
+                  "peak_rss_mib": 16.15,
+                  "stdout_bytes": 272,
+                  "non_empty": true
+                },
+                "impact_or_explain": {
+                  "ok": true,
+                  "oom_killed": false,
+                  "p50_ms": 579.59,
+                  "p95_ms": 582.16,
+                  "min_ms": 576.78,
+                  "peak_rss_mib": 16.15,
+                  "stdout_bytes": 709,
+                  "non_empty": true
+                },
+                "callpath": {
+                  "ok": true,
+                  "oom_killed": false,
+                  "p50_ms": 5832.96,
+                  "p95_ms": 5839.14,
+                  "min_ms": 5583.17,
+                  "peak_rss_mib": 16.15,
+                  "stdout_bytes": 188,
+                  "non_empty": true
+                },
+                "search": {
+                  "ok": true,
+                  "oom_killed": false,
+                  "p50_ms": 3205.44,
+                  "p95_ms": 3334.29,
+                  "min_ms": 3080.58,
+                  "peak_rss_mib": 16.16,
+                  "stdout_bytes": 415,
+                  "non_empty": true
+                }
+              },
+              "branch_freshness_without_reindex": {
+                "found_new_caller": false,
+                "elapsed_ms": 18.04,
+                "drift_false_proven": false
+              }
             }
           }
         }
       ]
     }
-  ]
+  ],
+  "last_merged_engines": [
+    "codebase_memory"
+  ],
+  "last_merged_utc": "2026-12-02T01:19:45Z"
 }

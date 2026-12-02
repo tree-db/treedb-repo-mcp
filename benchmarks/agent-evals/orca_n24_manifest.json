@@ -1,0 +1,2602 @@
+{
+  "source": "ORCA-bench/ORCA-bench (arXiv:2607.28545) + open-telemetry/opentelemetry-demo@2.2.0",
+  "sanitization": "Excluded pre/post-incident control windows; stripped feature_flag, description, cause, mechanism, signal_layer, and feature_flag_flagd_* metrics; verified zero leakage via automated assertion.",
+  "count": 23,
+  "tasks": [
+    {
+      "task_id": "d5-d4dep-cartfailure-on-03-easy_ttd480m_period_same-period",
+      "incident_file": "d5-d4dep-cartFailure-on.json",
+      "difficulty": "easy",
+      "scenario": "d5-d4dep",
+      "user_facing_issue": "On the cart page, clicking Place Order sits for about 15 seconds and then returns an HTTP 504 timeout on POST /api/checkout; the shopper stays on the cart page, never reaches the confirmation screen, and the cart still shows the items.",
+      "reported_styled": "sometime in the afternoon today",
+      "ground_truth": {
+        "feature_flag": "cartFailure",
+        "gold_files": [
+          "src/cart/src/Program.cs",
+          "src/cart/src/cartstore/ValkeyCartStore.cs",
+          "src/cart/src/services/CartService.cs",
+          "src/checkout/main.go"
+        ],
+        "mechanism_summary": "A feature flag made `CartService.EmptyCartAsync` route through `_badCartStore`, a `ValkeyCartStore` wired to the unreachable host `badhost:1234`; the connection attempt threw `SocketException`, was rewrapped as `RpcException(FailedPrecondition, \"Can't access cart storage\u2026\")`, and every `EmptyCart` RPC (called by checkout at order finalization) hung \u2014 the frontend surfaced HTTP 504 timeouts on `POST /api/checkout` and `DELETE /api/cart`."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "dotnet_exceptions",
+            "defining_labels": {
+              "error_type": "SocketException",
+              "service_name": "cart"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(dotnet_exceptions_total{service_name=\"cart\",error_type=\"SocketException\"}[2m])",
+                "onset_utc": "2026-04-23 19:00:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "dotnet_exceptions",
+            "defining_labels": {
+              "error_type": "TaskCanceledException",
+              "service_name": "cart"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(dotnet_exceptions_total{service_name=\"cart\",error_type=\"TaskCanceledException\"}[2m])",
+                "onset_utc": "2026-04-23 19:00:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_client_duration_milliseconds_sum) / rate(rpc_client_duration_milliseconds",
+            "defining_labels": {
+              "rpc_method": "EmptyCart",
+              "service_name": "checkout"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(rpc_client_duration_milliseconds_sum{service_name=\"checkout\", rpc_method=\"EmptyCart\"}[5m]) / rate(rpc_client_duration_milliseconds_count{service_name=\"checkout\", rpc_method=\"EmptyCart\"}[5m])",
+                "onset_utc": "2026-04-23 18:54:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "kafka_consumer_bytes_consumed_rate",
+            "defining_labels": {
+              "service_name": "fraud-detection",
+              "topic": "orders"
+            },
+            "variants": [
+              {
+                "type": "collapsed",
+                "query": "kafka_consumer_bytes_consumed_rate{topic=\"orders\",service_name=\"fraud-detection\"}",
+                "onset_utc": "2026-04-23 18:56:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "[2026-04-23T18:58:40.731Z] \"POST /api/checkout HTTP/1.1\" 504 UT response_timeout - \"-\" 380 24 15003 - \"-\" \"python-requests/2.32.5\" \"13bbac02-02a2-9812-a8cc-15b40bc5f00b\" \"frontend-proxy:8080\" \"172.18.0.27:8080\" frontend 172.18.0.29:41144 172.18.0.29:8080 172.18.0.28:42900 - -",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/checkout",
+            "url.full": "http://frontend-proxy:8080/api/checkout",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "destination.address": "172.18.0.27",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          },
+          {
+            "body": "Wasn't able to connect to redis",
+            "severity.text": "Error",
+            "severity.number": "17",
+            "instrumentationScope.name": "cart.cartstore.ValkeyCartStore",
+            "traceId": "1dd3a2182754a0215a74f9d4018e716a",
+            "spanId": "7130f2a0ab074897",
+            "resource.service.name": "cart",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.telemetry.sdk.language": "dotnet"
+          },
+          {
+            "body": "Error status code '{StatusCode}' with detail '{Detail}' raised.",
+            "severity.text": "Information",
+            "severity.number": "9",
+            "StatusCode": "FailedPrecondition",
+            "Detail": "Can't access cart storage. System.ApplicationException: Wasn't able to connect to redis\n   at cart.cartstore.ValkeyCartStore.EnsureRedisConnected() in /usr/src/app/src/cartstore/ValkeyCartStore.cs:line 101\n   at cart.cartstore.ValkeyCartStore.EmptyCartAsync(String userId) in /usr/src/app/src/cartstore/ValkeyCartStore.cs:line 194",
+            "instrumentationScope.name": "Grpc.AspNetCore.Server.ServerCallHandler",
+            "traceId": "1dd3a2182754a0215a74f9d4018e716a",
+            "spanId": "7130f2a0ab074897",
+            "resource.service.name": "cart",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.telemetry.sdk.language": "dotnet"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d5-ic2-adfailure-on-04-easy_ttd480m_range30m_off+60m",
+      "incident_file": "d5-ic2-adFailure-on.json",
+      "difficulty": "easy",
+      "scenario": "d5-ic",
+      "user_facing_issue": "On product detail and checkout confirmation pages, the yellow ad banner intermittently appears as a blank yellow strip with no ad text and no clickable link, and there is no visible error message.",
+      "reported_styled": "between 10:56 AM and 11:56 AM today ET",
+      "ground_truth": {
+        "feature_flag": "adFailure",
+        "gold_files": [
+          "src/ad/src/main/java/oteldemo/AdService.java"
+        ],
+        "mechanism_summary": "A feature flag in the ad service's `GetAds` handler threw `StatusRuntimeException(Status.UNAVAILABLE)` on ~10% of calls (`random.nextInt(10) == 0`); the frontend `/api/data` route caught the gRPC error and returned HTTP 500, but React Query's default `adList = []` fallback masked the failure in the UI \u2014 the yellow ad banner silently rendered blank rather than showing an error."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "rpc_server_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "14",
+              "rpc_method": "GetAds",
+              "rpc_service": "oteldemo.AdService",
+              "service_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rpc_server_duration_milliseconds_count{service_name=\"ad\",rpc_service=\"oteldemo.AdService\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"14\"}",
+                "onset_utc": "2026-04-23 14:32:00 UTC"
+              },
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rpc_server_duration_milliseconds_sum{service_name=\"ad\",rpc_service=\"oteldemo.AdService\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"14\"}",
+                "onset_utc": "2026-04-23 14:37:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_server_response_size_bytes",
+            "defining_labels": {
+              "rpc_grpc_status_code": "14",
+              "rpc_method": "GetAds",
+              "rpc_service": "oteldemo.AdService",
+              "service_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rpc_server_response_size_bytes_count{service_name=\"ad\",rpc_service=\"oteldemo.AdService\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"14\"}",
+                "onset_utc": "2026-04-23 14:32:00 UTC"
+              },
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rpc_server_response_size_bytes_sum{service_name=\"ad\",rpc_service=\"oteldemo.AdService\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"14\"}",
+                "onset_utc": "2026-04-23 14:32:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "app_frontend_requests",
+            "defining_labels": {
+              "status": "500",
+              "target": "/api/data"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "app_frontend_requests_total{status=\"500\",target=\"/api/data\"}",
+                "onset_utc": "2026-04-23 14:32:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "http_client_duration_milliseconds",
+            "defining_labels": {
+              "http_method": "GET",
+              "http_status_code": "500",
+              "service_name": "load-generator"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "http_client_duration_milliseconds_count{service_name=\"load-generator\",http_method=\"GET\",http_status_code=\"500\"}",
+                "onset_utc": null
+              },
+              {
+                "type": "spiked",
+                "query": "http_client_duration_milliseconds_sum{service_name=\"load-generator\",http_method=\"GET\",http_status_code=\"500\"}",
+                "onset_utc": "2026-04-23 14:32:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "container_memory_usage_total_bytes",
+            "defining_labels": {
+              "container_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "container_memory_usage_total_bytes{container_name=\"ad\"}",
+                "onset_utc": "2026-04-23 14:31:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "[2026-04-23T14:30:35.940Z] \"GET /api/data?contextKeys=travel HTTP/1.1\" 500 - via_upstream - \"-\" 0 21 22 21 \"-\" \"python-requests/2.32.5\" \"b81a8261-9783-9438-a5f2-34f3abf6533c\" \"frontend-proxy:8080\" \"172.18.0.27:8080\" frontend",
+            "event.name": "proxy.access",
+            "url.full": "http://frontend-proxy:8080/api/data?contextKeys=travel",
+            "url.path": "/api/data?contextKeys=travel",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log",
+            "traceId": "9f51b74430ba0c5f7f28f000f0a92631",
+            "spanId": "43f0b1a051dc9458"
+          },
+          {
+            "body": "GetAds Failed with status Status{code=UNAVAILABLE, description=null, cause=null}",
+            "severity.text": "WARN",
+            "severity.number": "13",
+            "instrumentationScope.name": "oteldemo.AdService",
+            "resource.service.name": "ad",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.telemetry.sdk.language": "java",
+            "resource.telemetry.distro.name": "opentelemetry-java-instrumentation",
+            "traceId": "9f51b74430ba0c5f7f28f000f0a92631",
+            "spanId": "aeb3456df5f6d877"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d6-big-productcatalogfailure-on-05-easy_ttd1440m_day_same-day",
+      "incident_file": "d6-big-productCatalogFailure-on.json",
+      "difficulty": "easy",
+      "scenario": "d6-big",
+      "user_facing_issue": "Viewing the National Park Foundation Explorascope detail page for SKU OLJCESPC7Z shows a 500 error instead of the product information.",
+      "reported_styled": "sometime yesterday",
+      "ground_truth": {
+        "feature_flag": "productCatalogFailure",
+        "gold_files": [
+          "src/checkout/main.go",
+          "src/frontend/gateways/rpc/ProductCatalog.gateway.ts",
+          "src/frontend/pages/api/recommendations.ts",
+          "src/product-catalog/main.go",
+          "src/recommendation/recommendation_server.py"
+        ],
+        "mechanism_summary": "A feature flag made the product-catalog `GetProduct` RPC return gRPC `Internal` whenever the requested SKU was `OLJCESPC7Z`; the frontend (product page, cart enrichment, recommendation enrichment) and the checkout service all call `GetProduct` unguarded, so the single-SKU failure cascaded into HTTP 500s on `/api/products/OLJCESPC7Z`, `/api/cart`, `/api/recommendations`, and `/api/checkout`."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "rpc_server_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "13",
+              "rpc_method": "GetProduct",
+              "service_name": "product-catalog"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(rpc_server_duration_milliseconds_count{rpc_method=\"GetProduct\",rpc_grpc_status_code=\"13\",service_name=\"product-catalog\"}[5m])",
+                "onset_utc": "2026-04-24 17:06:00 UTC"
+              },
+              {
+                "type": "spiked",
+                "query": "rate(rpc_server_duration_milliseconds_sum{rpc_method=\"GetProduct\",rpc_grpc_status_code=\"13\",service_name=\"product-catalog\"}[5m])",
+                "onset_utc": "2026-04-24 17:06:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_server_requests_per_rpc",
+            "defining_labels": {
+              "rpc_grpc_status_code": "13",
+              "rpc_method": "GetProduct",
+              "service_name": "product-catalog"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(rpc_server_requests_per_rpc_count{rpc_method=\"GetProduct\",rpc_grpc_status_code=\"13\",service_name=\"product-catalog\"}[5m])",
+                "onset_utc": "2026-04-24 17:06:00 UTC"
+              },
+              {
+                "type": "spiked",
+                "query": "rate(rpc_server_requests_per_rpc_sum{rpc_method=\"GetProduct\",rpc_grpc_status_code=\"13\",service_name=\"product-catalog\"}[5m])",
+                "onset_utc": "2026-04-24 17:06:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_client_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "13",
+              "rpc_method": "GetProduct",
+              "service_name": "checkout"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(rpc_client_duration_milliseconds_count{rpc_method=\"GetProduct\",rpc_grpc_status_code=\"13\",service_name=\"checkout\"}[5m])",
+                "onset_utc": "2026-04-24 17:06:00 UTC"
+              },
+              {
+                "type": "spiked",
+                "query": "rate(rpc_client_duration_milliseconds_sum{rpc_method=\"GetProduct\",rpc_grpc_status_code=\"13\",service_name=\"checkout\"}[5m])",
+                "onset_utc": "2026-04-24 17:06:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "app_frontend_requests",
+            "defining_labels": {
+              "method": "GET",
+              "status": "500",
+              "target": "/api/products/OLJCESPC7Z"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(app_frontend_requests_total{status=\"500\",target=\"/api/products/OLJCESPC7Z\",method=\"GET\"}[5m])",
+                "onset_utc": "2026-04-24 17:06:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "\"GET /api/products/OLJCESPC7Z HTTP/1.1\" 500 - via_upstream - \"-\" 0 21 7 7 ...",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/products/OLJCESPC7Z",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          },
+          {
+            "body": "\"GET /api/recommendations?productIds={product_id} HTTP/1.1\" 500 - via_upstream - \"-\" 0 21 ...",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/recommendations?productIds={product_id}",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          },
+          {
+            "body": "\"POST /api/checkout HTTP/1.1\" 500 - via_upstream - \"-\" 395 21 28 27 ...",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/checkout",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d2-cc1-admanualgc-on-03-easy_ttd480m_range30m_off+60m",
+      "incident_file": "d2-cc1-adManualGc-on.json",
+      "difficulty": "easy",
+      "scenario": "d2-cc",
+      "user_facing_issue": "The yellow promotion banner on product detail and checkout confirmation pages can stay blank for several seconds before the ad text and link appear, and there is no visible error message.",
+      "reported_styled": "between 11:03 AM and 12:03 PM today ET",
+      "ground_truth": {
+        "feature_flag": "adManualGc",
+        "gold_files": [
+          "src/ad/src/main/java/oteldemo/AdService.java",
+          "src/ad/src/main/java/oteldemo/problempattern/GarbageCollectionTrigger.java"
+        ],
+        "mechanism_summary": "A feature flag read on every `GetAds` RPC instantiated a `GarbageCollectionTrigger` that forced a full (major) GC on a recurring 10-second schedule; the resulting stop-the-world pauses elevated `jvm_gc_duration_seconds` and shifted memory usage on the `ad` service container."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "container_memory_percent_ratio",
+            "defining_labels": {
+              "container_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "container_memory_percent_ratio{container_name=\"ad\"}",
+                "onset_utc": "2026-04-20 14:34:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "container_memory_usage_total_bytes",
+            "defining_labels": {
+              "container_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "container_memory_usage_total_bytes{container_name=\"ad\"}",
+                "onset_utc": "2026-04-20 14:34:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "jvm_memory_used_after_last_gc_bytes",
+            "defining_labels": {
+              "jvm_memory_pool_name": "Tenured Gen",
+              "jvm_memory_type": "heap",
+              "service_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "jvm_memory_used_after_last_gc_bytes{service_name=\"ad\", jvm_memory_pool_name=\"Tenured Gen\", jvm_memory_type=\"heap\"}",
+                "onset_utc": "2026-04-20 14:46:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "jvm_gc_duration_seconds",
+            "defining_labels": {
+              "jvm_gc_name": "MarkSweepCompact",
+              "service_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(jvm_gc_duration_seconds_sum{service_name=\"ad\", jvm_gc_name=\"MarkSweepCompact\"}[2m])",
+                "onset_utc": "2026-04-20 14:47:00 UTC"
+              },
+              {
+                "type": "spiked",
+                "query": "rate(jvm_gc_duration_seconds_count{service_name=\"ad\", jvm_gc_name=\"MarkSweepCompact\"}[2m])",
+                "onset_utc": "2026-04-20 14:47:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "Feature Flag <REDACTED_FLAG> enabled, performing a manual gc now",
+            "severity.text": "WARN",
+            "severity.number": "13",
+            "instrumentationScope.name": "oteldemo.AdService",
+            "resource.service.name": "ad",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.process.runtime.name": "OpenJDK Runtime Environment",
+            "resource.process.runtime.version": "21.0.9+10-LTS",
+            "resource.telemetry.sdk.language": "java",
+            "resource.telemetry.distro.name": "opentelemetry-java-instrumentation",
+            "resource.telemetry.distro.version": "2.23.0",
+            "traceId": "e04d1772b30b51ad1cc996ab89188e6d",
+            "spanId": "ef2b9f9e2413ced8"
+          },
+          {
+            "body": "Triggering a manual garbage collection, next one in 10 seconds.",
+            "severity.text": "INFO",
+            "severity.number": "9",
+            "instrumentationScope.name": "oteldemo.problempattern.GarbageCollectionTrigger",
+            "resource.service.name": "ad",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.process.runtime.name": "OpenJDK Runtime Environment",
+            "resource.process.runtime.version": "21.0.9+10-LTS",
+            "resource.telemetry.sdk.language": "java",
+            "resource.telemetry.distro.name": "opentelemetry-java-instrumentation",
+            "resource.telemetry.distro.version": "2.23.0",
+            "traceId": "e04d1772b30b51ad1cc996ab89188e6d",
+            "spanId": "ef2b9f9e2413ced8"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d1-n1-loadgeneratorfloodhomepage-on-03-easy_ttd1440m_day_same-day",
+      "incident_file": "d1-n1-loadGeneratorFloodHomepage-on.json",
+      "difficulty": "easy",
+      "scenario": "d1-n",
+      "user_facing_issue": "The OpenTelemetry Demo homepage is noticeably slow to load and respond for shoppers visiting the storefront, and no explicit error message is shown.",
+      "reported_styled": "sometime yesterday",
+      "ground_truth": {
+        "feature_flag": "loadGeneratorFloodHomepage",
+        "gold_files": [
+          ".env",
+          "src/flagd/demo.flagd.json",
+          "src/load-generator/locustfile.py"
+        ],
+        "mechanism_summary": "A feature flag in the load generator's `locustfile.py` activated a `flood_home` Locust task (weighted 5/32, ~16% of selection per cycle) that fired `flood_count = 100` rapid GETs to the frontend homepage; outbound HTTP request rate from the load generator spiked, driving container CPU and network traffic on the frontend and frontend-proxy containers above baseline."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "traces_span_metrics_calls",
+            "defining_labels": {
+              "service_name": "load-generator"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "sum(rate(traces_span_metrics_calls_total{service_name=\"load-generator\"}[5m]))",
+                "onset_utc": "2026-04-19 20:50:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "container_cpu_utilization_ratio",
+            "defining_labels": {
+              "container_name": "frontend-proxy"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "container_cpu_utilization_ratio{container_name=\"frontend-proxy\"}",
+                "onset_utc": "2026-04-19 20:49:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "container_network_io_usage_rx_bytes",
+            "defining_labels": {
+              "container_name": "frontend-proxy"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(container_network_io_usage_rx_bytes_total{container_name=\"frontend-proxy\"}[5m])",
+                "onset_utc": "2026-04-19 20:49:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "container_cpu_utilization_ratio",
+            "defining_labels": {
+              "container_name": "frontend"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "container_cpu_utilization_ratio{container_name=\"frontend\"}",
+                "onset_utc": "2026-04-19 20:49:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "kafka_consumer_records_lag",
+            "defining_labels": {
+              "service_name": "fraud-detection",
+              "topic": "orders"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "kafka_consumer_records_lag{topic=\"orders\",service_name=\"fraud-detection\"}",
+                "onset_utc": "2026-04-19 20:53:00 UTC"
+              },
+              {
+                "type": "spiked",
+                "query": "kafka_consumer_records_lag_max{topic=\"orders\",service_name=\"fraud-detection\"}",
+                "onset_utc": "2026-04-19 20:53:00 UTC"
+              },
+              {
+                "type": "spiked",
+                "query": "kafka_consumer_records_lag_avg{topic=\"orders\",service_name=\"fraud-detection\"}",
+                "onset_utc": "2026-04-19 20:53:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "User flooding homepage 100 times",
+            "severity.text": "INFO",
+            "resource.service.name": "load-generator",
+            "instrumentationScope.name": "root",
+            "code.file.path": "/usr/src/app/locustfile.py",
+            "code.function.name": "flood_home",
+            "code.line.number": "223",
+            "traceId": "99d251380a7301aa3af0d862ee96de8d",
+            "spanId": "943da7200f0b7d91"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d2-d1dep-cartfailure-on-05-easy_ttd60m_at_off+10m",
+      "incident_file": "d2-d1dep-cartFailure-on.json",
+      "difficulty": "easy",
+      "scenario": "d2-d1dep",
+      "user_facing_issue": "Cart checkout hangs for about 15 seconds after clicking Place Order, then times out and never reaches the order confirmation page; the shopper stays on the cart and the cart is not emptied.",
+      "reported_styled": "at 5:19 PM today ET",
+      "ground_truth": {
+        "feature_flag": "cartFailure",
+        "gold_files": [
+          "src/cart/src/Program.cs",
+          "src/cart/src/cartstore/ValkeyCartStore.cs",
+          "src/cart/src/services/CartService.cs",
+          "src/checkout/main.go"
+        ],
+        "mechanism_summary": "A feature flag made `CartService.EmptyCartAsync` route through `_badCartStore`, a `ValkeyCartStore` wired to the unreachable host `badhost:1234`; the connection attempt threw `SocketException`, was rewrapped as `RpcException(FailedPrecondition, \"Can't access cart storage\u2026\")`, and every `EmptyCart` RPC (called by checkout at order finalization) hung \u2014 the frontend surfaced HTTP 504 timeouts on `POST /api/checkout` and `DELETE /api/cart`."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "container_cpu_utilization_ratio",
+            "defining_labels": {
+              "container_name": "cart"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "container_cpu_utilization_ratio{container_name=\"cart\"}",
+                "onset_utc": "2026-04-20 21:11:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "container_memory_usage_total_bytes",
+            "defining_labels": {
+              "container_name": "cart"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "container_memory_usage_total_bytes{container_name=\"cart\"}",
+                "onset_utc": "2026-04-20 21:11:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_client_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "0",
+              "rpc_method": "EmptyCart",
+              "service_name": "checkout"
+            },
+            "variants": [
+              {
+                "type": "collapsed",
+                "query": "rate(rpc_client_duration_milliseconds_count{service_name=\"checkout\",rpc_method=\"EmptyCart\",rpc_grpc_status_code=\"0\"}[5m])",
+                "onset_utc": "2026-04-20 20:58:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "kafka_consumer_bytes_consumed",
+            "defining_labels": {
+              "topic": "orders"
+            },
+            "variants": [
+              {
+                "type": "collapsed",
+                "query": "rate(kafka_consumer_bytes_consumed_total{topic=\"orders\"}[5m])",
+                "onset_utc": "2026-04-20 20:58:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "[2026-04-20T21:10:16.891Z] \"POST /api/checkout HTTP/1.1\" 504 UT response_timeout - \"-\" 388 24 15000 - \"-\" \"python-requests/2.32.5\" \"51a1c50a-aae4-9f34-a007-bc1cc79bd191\" \"frontend-proxy:8080\" \"172.18.0.27:8080\" frontend 172.18.0.29:51780 172.18.0.29:8080 172.18.0.28:42912 - -",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/checkout",
+            "url.full": "http://frontend-proxy:8080/api/checkout",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "destination.address": "172.18.0.27",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          },
+          {
+            "body": "Wasn't able to connect to redis",
+            "severity.text": "Error",
+            "severity.number": "17",
+            "instrumentationScope.name": "cart.cartstore.ValkeyCartStore",
+            "traceId": "9cc6277fa9093cda3b77af2ecb275bb6",
+            "spanId": "24ac200bdf8854a5",
+            "resource.service.name": "cart",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.telemetry.sdk.language": "dotnet"
+          },
+          {
+            "body": "Error status code '{StatusCode}' with detail '{Detail}' raised.",
+            "severity.text": "Information",
+            "severity.number": "9",
+            "StatusCode": "FailedPrecondition",
+            "Detail": "Can't access cart storage. System.ApplicationException: Wasn't able to connect to redis\n   at cart.cartstore.ValkeyCartStore.EnsureRedisConnected() in /usr/src/app/src/cartstore/ValkeyCartStore.cs:line 101\n   at cart.cartstore.ValkeyCartStore.EmptyCartAsync(String userId) in /usr/src/app/src/cartstore/ValkeyCartStore.cs:line 194",
+            "instrumentationScope.name": "Grpc.AspNetCore.Server.ServerCallHandler",
+            "traceId": "9cc6277fa9093cda3b77af2ecb275bb6",
+            "spanId": "24ac200bdf8854a5",
+            "resource.service.name": "cart",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.telemetry.sdk.language": "dotnet"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d4-d3dep-productcatalogfailure-on-11-easy_ttd15m_at_off+10m",
+      "incident_file": "d4-d3dep-productCatalogFailure-on.json",
+      "difficulty": "easy",
+      "scenario": "d4-d3dep",
+      "user_facing_issue": "The recommendations section on product pages can disappear and return HTTP 500 when National Park Foundation Explorascope is included in the suggested items.",
+      "reported_styled": "at 3:02 PM today ET",
+      "ground_truth": {
+        "feature_flag": "productCatalogFailure",
+        "gold_files": [
+          "src/checkout/main.go",
+          "src/frontend/gateways/rpc/ProductCatalog.gateway.ts",
+          "src/frontend/pages/api/recommendations.ts",
+          "src/product-catalog/main.go",
+          "src/recommendation/recommendation_server.py"
+        ],
+        "mechanism_summary": "A feature flag made the product-catalog `GetProduct` RPC return gRPC `Internal` whenever the requested SKU was `OLJCESPC7Z`; the frontend (product page, cart enrichment, recommendation enrichment) and the checkout service all call `GetProduct` unguarded, so the single-SKU failure cascaded into HTTP 500s on `/api/products/OLJCESPC7Z`, `/api/cart`, `/api/recommendations`, and `/api/checkout`."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "rpc_server_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "13",
+              "rpc_method": "GetProduct",
+              "service_name": "product-catalog"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(rpc_server_duration_milliseconds_count{rpc_method=\"GetProduct\",rpc_grpc_status_code=\"13\",service_name=\"product-catalog\"}[5m])",
+                "onset_utc": "2026-04-22 18:54:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "traces_span_metrics_calls",
+            "defining_labels": {
+              "service_name": "product-catalog",
+              "span_name": "oteldemo.ProductCatalogService/GetProduct",
+              "status_code": "STATUS_CODE_ERROR"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(traces_span_metrics_calls_total{service_name=\"product-catalog\", span_name=\"oteldemo.ProductCatalogService/GetProduct\", status_code=\"STATUS_CODE_ERROR\"}[5m])",
+                "onset_utc": "2026-04-22 18:54:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "app_frontend_requests",
+            "defining_labels": {
+              "method": "GET",
+              "status": "200",
+              "target": "/api/products/OLJCESPC7Z"
+            },
+            "variants": [
+              {
+                "type": "collapsed",
+                "query": "rate(app_frontend_requests_total{status=\"200\",target=\"/api/products/OLJCESPC7Z\",method=\"GET\"}[5m])",
+                "onset_utc": "2026-04-22 18:53:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "traces_span_metrics_calls",
+            "defining_labels": {
+              "service_name": "frontend-proxy",
+              "span_name": "GET",
+              "status_code": "STATUS_CODE_ERROR"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(traces_span_metrics_calls_total{service_name=\"frontend-proxy\", span_name=\"GET\", status_code=\"STATUS_CODE_ERROR\"}[5m])",
+                "onset_utc": "2026-04-22 18:54:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "traces_span_metrics_duration_milliseconds",
+            "defining_labels": {
+              "service_name": "product-catalog",
+              "span_name": "oteldemo.ProductCatalogService/GetProduct",
+              "status_code": "STATUS_CODE_ERROR"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(traces_span_metrics_duration_milliseconds_count{service_name=\"product-catalog\", span_name=\"oteldemo.ProductCatalogService/GetProduct\", status_code=\"STATUS_CODE_ERROR\"}[5m])",
+                "onset_utc": "2026-04-22 18:54:00 UTC"
+              },
+              {
+                "type": "spiked",
+                "query": "rate(traces_span_metrics_duration_milliseconds_bucket{service_name=\"product-catalog\", span_name=\"oteldemo.ProductCatalogService/GetProduct\", status_code=\"STATUS_CODE_ERROR\"}[5m])",
+                "onset_utc": "2026-04-22 18:54:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "\"GET /api/products/OLJCESPC7Z HTTP/1.1\" 500 - via_upstream - \"-\" 0 21 7 7 ...",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/products/OLJCESPC7Z",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          },
+          {
+            "body": "\"GET /api/recommendations?productIds={product_id} HTTP/1.1\" 500 - via_upstream - \"-\" 0 21 ...",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/recommendations?productIds={product_id}",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d1-i2-adfailure-on-03-easy_ttd480m_period_same-period",
+      "incident_file": "d1-i2-adFailure-on.json",
+      "difficulty": "easy",
+      "scenario": "d1-i",
+      "user_facing_issue": "The yellow ad banner on product detail and checkout confirmation pages sometimes renders as a blank yellow box with no ad text and no link, and no visible error message is shown.",
+      "reported_styled": "sometime in the afternoon today",
+      "ground_truth": {
+        "feature_flag": "adFailure",
+        "gold_files": [
+          "src/ad/src/main/java/oteldemo/AdService.java",
+          "src/frontend/gateways/rpc/Ad.gateway.ts",
+          "src/frontend/pages/api/data.ts"
+        ],
+        "mechanism_summary": "A feature flag in the ad service's `GetAds` handler threw `StatusRuntimeException(Status.UNAVAILABLE)` on ~10% of calls (`random.nextInt(10) == 0`); the frontend `/api/data` route caught the gRPC error and returned HTTP 500, but React Query's default `adList = []` fallback masked the failure in the UI \u2014 the yellow ad banner silently rendered blank rather than showing an error."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "rpc_server_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "14",
+              "rpc_method": "GetAds",
+              "rpc_service": "oteldemo.AdService",
+              "service_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(rpc_server_duration_milliseconds_count{rpc_service=\"oteldemo.AdService\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"14\",service_name=\"ad\"}[5m])",
+                "onset_utc": "2026-04-19 16:41:00 UTC"
+              },
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(rpc_server_duration_milliseconds_sum{rpc_service=\"oteldemo.AdService\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"14\",service_name=\"ad\"}[5m])",
+                "onset_utc": "2026-04-19 16:41:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "traces_span_metrics_calls",
+            "defining_labels": {
+              "service_name": "ad",
+              "span_kind": "SPAN_KIND_SERVER",
+              "span_name": "oteldemo.AdService/GetAds",
+              "status_code": "STATUS_CODE_ERROR"
+            },
+            "variants": [
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(traces_span_metrics_calls_total{service_name=\"ad\",span_name=\"oteldemo.AdService/GetAds\",span_kind=\"SPAN_KIND_SERVER\",status_code=\"STATUS_CODE_ERROR\"}[5m])",
+                "onset_utc": "2026-04-19 16:40:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "http_server_duration_milliseconds",
+            "defining_labels": {
+              "http_method": "GET",
+              "http_status_code": "500",
+              "service_name": "frontend"
+            },
+            "variants": [
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(http_server_duration_milliseconds_count{http_status_code=\"500\",service_name=\"frontend\",http_method=\"GET\"}[5m])",
+                "onset_utc": "2026-04-19 16:41:00 UTC"
+              },
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(http_server_duration_milliseconds_sum{http_status_code=\"500\",service_name=\"frontend\",http_method=\"GET\"}[5m])",
+                "onset_utc": "2026-04-19 16:41:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "[2026-04-19T16:37:08.414Z] \"GET /api/data?contextKeys=telescopes HTTP/1.1\" 500 - via_upstream - \"-\" 0 21 27 26 \"-\" \"python-requests/2.32.5\" \"6261b255-4f6c-9a2d-b2d6-0da5a59774b5\" \"frontend-proxy:8080\" \"172.18.0.27:8080\" frontend 172.18.0.29:41088 172.18.0.29:8080 172.18.0.28:42900 - -",
+            "event.name": "proxy.access",
+            "url.full": "http://frontend-proxy:8080/api/data?contextKeys=telescopes",
+            "url.path": "/api/data?contextKeys=telescopes",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "destination.address": "172.18.0.27",
+            "source.address": "172.18.0.28",
+            "server.address": "172.18.0.29:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log",
+            "traceId": "4a9c115c071f58e00205700b7ff2b852",
+            "spanId": "bf1dc411e2a87489"
+          },
+          {
+            "body": "GetAds Failed with status Status{code=UNAVAILABLE, description=null, cause=null}",
+            "severity.text": "WARN",
+            "severity.number": "13",
+            "instrumentationScope.name": "oteldemo.AdService",
+            "resource.service.name": "ad",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.telemetry.sdk.language": "java",
+            "resource.telemetry.distro.name": "opentelemetry-java-instrumentation",
+            "traceId": "4a9c115c071f58e00205700b7ff2b852",
+            "spanId": "c8be6b167e3936cb"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d6-big-cartfailure-on-02-medium_ttd60m_range30m_off+10m",
+      "incident_file": "d6-big-cartFailure-on.json",
+      "difficulty": "medium",
+      "scenario": "d6-big",
+      "user_facing_issue": "placing an order freezes, then fails",
+      "reported_styled": "between 1:15 PM and 2:15 PM today ET",
+      "ground_truth": {
+        "feature_flag": "cartFailure",
+        "gold_files": [
+          "src/cart/src/Program.cs",
+          "src/cart/src/cartstore/ValkeyCartStore.cs",
+          "src/cart/src/services/CartService.cs",
+          "src/checkout/main.go"
+        ],
+        "mechanism_summary": "A feature flag made `CartService.EmptyCartAsync` route through `_badCartStore`, a `ValkeyCartStore` wired to the unreachable host `badhost:1234`; the connection attempt threw `SocketException`, was rewrapped as `RpcException(FailedPrecondition, \"Can't access cart storage\u2026\")`, and every `EmptyCart` RPC (called by checkout at order finalization) hung \u2014 the frontend surfaced HTTP 504 timeouts on `POST /api/checkout` and `DELETE /api/cart`."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "container_cpu_utilization_ratio",
+            "defining_labels": {
+              "container_name": "cart"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "container_cpu_utilization_ratio{container_name=\"cart\"}",
+                "onset_utc": "2026-04-24 17:35:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "dotnet_thread_pool_work_item_count",
+            "defining_labels": {
+              "service_name": "cart"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(dotnet_thread_pool_work_item_count_total{service_name=\"cart\"}[5m])",
+                "onset_utc": "2026-04-24 17:36:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_client_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "9",
+              "rpc_method": "EmptyCart",
+              "rpc_service": "oteldemo.CartService",
+              "service_name": "checkout"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(rpc_client_duration_milliseconds_count{service_name=\"checkout\",rpc_grpc_status_code=\"9\",rpc_method=\"EmptyCart\",rpc_service=\"oteldemo.CartService\"}[5m])",
+                "onset_utc": "2026-04-24 17:39:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "kafka_consumer_bytes_consumed_rate",
+            "defining_labels": {
+              "topic": "orders"
+            },
+            "variants": [
+              {
+                "type": "collapsed",
+                "query": "kafka_consumer_bytes_consumed_rate{topic=\"orders\"}",
+                "onset_utc": "2026-04-24 17:36:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "[2026-04-24T17:40:35.522Z] \"POST /api/checkout HTTP/1.1\" 504 UT response_timeout - \"-\" 386 24 14999 - \"-\" \"python-requests/2.32.5\" \"f6bdcccd-b1a5-96ab-b164-d95975778d2a\" \"frontend-proxy:8080\" \"172.18.0.27:8080\" frontend 172.18.0.29:36634 172.18.0.29:8080 172.18.0.28:42900 - -",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/checkout",
+            "url.full": "http://frontend-proxy:8080/api/checkout",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "destination.address": "172.18.0.27",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          },
+          {
+            "body": "Wasn't able to connect to redis",
+            "severity.text": "Error",
+            "severity.number": "17",
+            "instrumentationScope.name": "cart.cartstore.ValkeyCartStore",
+            "traceId": "fd443f414b372b4648d20fbb8159b043",
+            "spanId": "b089f6c296fba19a",
+            "resource.service.name": "cart",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.telemetry.sdk.language": "dotnet"
+          },
+          {
+            "body": "Error status code '{StatusCode}' with detail '{Detail}' raised.",
+            "severity.text": "Information",
+            "severity.number": "9",
+            "StatusCode": "FailedPrecondition",
+            "Detail": "Can't access cart storage. System.ApplicationException: Wasn't able to connect to redis\n   at cart.cartstore.ValkeyCartStore.EnsureRedisConnected() in /usr/src/app/src/cartstore/ValkeyCartStore.cs:line 101\n   at cart.cartstore.ValkeyCartStore.EmptyCartAsync(String userId) in /usr/src/app/src/cartstore/ValkeyCartStore.cs:line 194",
+            "instrumentationScope.name": "Grpc.AspNetCore.Server.ServerCallHandler",
+            "traceId": "fd443f414b372b4648d20fbb8159b043",
+            "spanId": "b089f6c296fba19a",
+            "resource.service.name": "cart",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.telemetry.sdk.language": "dotnet"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d5-ic2-adfailure-on-03-medium_ttd480m_at_off+10m",
+      "incident_file": "d5-ic2-adFailure-on.json",
+      "difficulty": "medium",
+      "scenario": "d5-ic",
+      "user_facing_issue": "ad banner sometimes loads with no content",
+      "reported_styled": "at 10:36 AM today ET",
+      "ground_truth": {
+        "feature_flag": "adFailure",
+        "gold_files": [
+          "src/ad/src/main/java/oteldemo/AdService.java"
+        ],
+        "mechanism_summary": "A feature flag in the ad service's `GetAds` handler threw `StatusRuntimeException(Status.UNAVAILABLE)` on ~10% of calls (`random.nextInt(10) == 0`); the frontend `/api/data` route caught the gRPC error and returned HTTP 500, but React Query's default `adList = []` fallback masked the failure in the UI \u2014 the yellow ad banner silently rendered blank rather than showing an error."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "rpc_server_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "14",
+              "rpc_method": "GetAds",
+              "rpc_service": "oteldemo.AdService",
+              "service_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rpc_server_duration_milliseconds_count{service_name=\"ad\",rpc_service=\"oteldemo.AdService\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"14\"}",
+                "onset_utc": "2026-04-23 14:32:00 UTC"
+              },
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rpc_server_duration_milliseconds_sum{service_name=\"ad\",rpc_service=\"oteldemo.AdService\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"14\"}",
+                "onset_utc": "2026-04-23 14:37:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_server_response_size_bytes",
+            "defining_labels": {
+              "rpc_grpc_status_code": "14",
+              "rpc_method": "GetAds",
+              "rpc_service": "oteldemo.AdService",
+              "service_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rpc_server_response_size_bytes_count{service_name=\"ad\",rpc_service=\"oteldemo.AdService\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"14\"}",
+                "onset_utc": "2026-04-23 14:32:00 UTC"
+              },
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rpc_server_response_size_bytes_sum{service_name=\"ad\",rpc_service=\"oteldemo.AdService\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"14\"}",
+                "onset_utc": "2026-04-23 14:32:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "app_frontend_requests",
+            "defining_labels": {
+              "status": "500",
+              "target": "/api/data"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "app_frontend_requests_total{status=\"500\",target=\"/api/data\"}",
+                "onset_utc": "2026-04-23 14:32:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "http_client_duration_milliseconds",
+            "defining_labels": {
+              "http_method": "GET",
+              "http_status_code": "500",
+              "service_name": "load-generator"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "http_client_duration_milliseconds_count{service_name=\"load-generator\",http_method=\"GET\",http_status_code=\"500\"}",
+                "onset_utc": null
+              },
+              {
+                "type": "spiked",
+                "query": "http_client_duration_milliseconds_sum{service_name=\"load-generator\",http_method=\"GET\",http_status_code=\"500\"}",
+                "onset_utc": "2026-04-23 14:32:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "container_memory_usage_total_bytes",
+            "defining_labels": {
+              "container_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "container_memory_usage_total_bytes{container_name=\"ad\"}",
+                "onset_utc": "2026-04-23 14:31:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "[2026-04-23T14:30:35.940Z] \"GET /api/data?contextKeys=travel HTTP/1.1\" 500 - via_upstream - \"-\" 0 21 22 21 \"-\" \"python-requests/2.32.5\" \"b81a8261-9783-9438-a5f2-34f3abf6533c\" \"frontend-proxy:8080\" \"172.18.0.27:8080\" frontend",
+            "event.name": "proxy.access",
+            "url.full": "http://frontend-proxy:8080/api/data?contextKeys=travel",
+            "url.path": "/api/data?contextKeys=travel",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log",
+            "traceId": "9f51b74430ba0c5f7f28f000f0a92631",
+            "spanId": "43f0b1a051dc9458"
+          },
+          {
+            "body": "GetAds Failed with status Status{code=UNAVAILABLE, description=null, cause=null}",
+            "severity.text": "WARN",
+            "severity.number": "13",
+            "instrumentationScope.name": "oteldemo.AdService",
+            "resource.service.name": "ad",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.telemetry.sdk.language": "java",
+            "resource.telemetry.distro.name": "opentelemetry-java-instrumentation",
+            "traceId": "9f51b74430ba0c5f7f28f000f0a92631",
+            "spanId": "aeb3456df5f6d877"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d4-d3dep-paymentunreachable-on-03-medium_ttd1440m_day_same-day",
+      "incident_file": "d4-d3dep-paymentUnreachable-on.json",
+      "difficulty": "medium",
+      "scenario": "d4-d3dep",
+      "user_facing_issue": "order submission fails immediately",
+      "reported_styled": "sometime yesterday",
+      "ground_truth": {
+        "feature_flag": "paymentUnreachable",
+        "gold_files": [
+          "src/checkout/main.go"
+        ],
+        "mechanism_summary": "A feature flag read in the checkout service's `chargeCard` rebuilt the payment gRPC client against the unresolvable host `badAddress:50051`; the subsequent `paymentService.Charge()` failed DNS lookup and returned gRPC `Unavailable`, `PlaceOrder` returned `codes.Internal`, and the frontend surfaced HTTP 500s on `POST /api/checkout`."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "rpc_client_duration_milliseconds",
+            "defining_labels": {
+              "job": "opentelemetry-demo/checkout",
+              "rpc_grpc_status_code": "0",
+              "rpc_method": "Charge"
+            },
+            "variants": [
+              {
+                "type": "collapsed",
+                "query": "rate(rpc_client_duration_milliseconds_count{rpc_grpc_status_code=\"0\",rpc_method=\"Charge\",job=\"opentelemetry-demo/checkout\"}[5m])",
+                "onset_utc": "2026-04-22 21:24:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_client_duration_milliseconds",
+            "defining_labels": {
+              "job": "opentelemetry-demo/checkout",
+              "rpc_grpc_status_code": "14",
+              "rpc_method": "Charge"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(rpc_client_duration_milliseconds_count{rpc_grpc_status_code=\"14\",rpc_method=\"Charge\",job=\"opentelemetry-demo/checkout\"}[5m])",
+                "onset_utc": "2026-04-22 21:24:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "kafka_consumer_bytes_consumed_rate",
+            "defining_labels": {},
+            "variants": [
+              {
+                "type": "collapsed",
+                "query": "kafka_consumer_bytes_consumed_rate",
+                "onset_utc": "2026-04-22 21:21:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "app_confirmation_counter",
+            "defining_labels": {},
+            "variants": [
+              {
+                "type": "collapsed",
+                "query": "rate(app_confirmation_counter_total[5m])",
+                "onset_utc": "2026-04-22 21:24:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "otlp_exporter_exported",
+            "defining_labels": {
+              "service_name": "fraud-detection",
+              "type": "log"
+            },
+            "variants": [
+              {
+                "type": "collapsed",
+                "query": "rate(otlp_exporter_exported_total{service_name=\"fraud-detection\", type=\"log\"}[5m])",
+                "onset_utc": "2026-04-22 21:24:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "[2026-04-22T21:22:56.660Z] \"POST /api/checkout HTTP/1.1\" 500 - via_upstream - \"-\" 372 21 37 36 \"-\" \"python-requests/2.32.5\" \"39765a6c-ead4-9254-b089-6d267091fe68\" \"frontend-proxy:8080\" \"172.18.0.27:8080\" frontend 172.18.0.29:60672 172.18.0.29:8080 172.18.0.28:42900 - -",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/checkout",
+            "url.full": "http://frontend-proxy:8080/api/checkout",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d3-ic1-loadgeneratorfloodhomepage-on-02-medium_ttd60m_range30m_off+10m",
+      "incident_file": "d3-ic1-loadGeneratorFloodHomepage-on.json",
+      "difficulty": "medium",
+      "scenario": "d3-ic",
+      "user_facing_issue": "landing experience is unusually slow",
+      "reported_styled": "between 10:39 AM and 11:39 AM today ET",
+      "ground_truth": {
+        "feature_flag": "loadGeneratorFloodHomepage",
+        "gold_files": [
+          ".env",
+          "src/flagd/demo.flagd.json",
+          "src/load-generator/locustfile.py"
+        ],
+        "mechanism_summary": "A feature flag in the load generator's `locustfile.py` activated a `flood_home` Locust task (weighted 5/32, ~16% of selection per cycle) that fired `flood_count = 100` rapid GETs to the frontend homepage; outbound HTTP request rate from the load generator spiked, driving container CPU and network traffic on the frontend and frontend-proxy containers above baseline."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "container_network_io_usage_rx_bytes",
+            "defining_labels": {
+              "container_name": "load-generator"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(container_network_io_usage_rx_bytes_total{container_name=\"load-generator\"}[5m])",
+                "onset_utc": "2026-04-21 15:00:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "container_network_io_usage_tx_bytes",
+            "defining_labels": {
+              "container_name": "load-generator"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(container_network_io_usage_tx_bytes_total{container_name=\"load-generator\"}[5m])",
+                "onset_utc": "2026-04-21 15:01:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "container_network_io_usage_rx_bytes",
+            "defining_labels": {
+              "container_name": "frontend-proxy"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(container_network_io_usage_rx_bytes_total{container_name=\"frontend-proxy\"}[5m])",
+                "onset_utc": "2026-04-21 15:00:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "container_network_io_usage_rx_bytes",
+            "defining_labels": {
+              "container_name": "frontend"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(container_network_io_usage_rx_bytes_total{container_name=\"frontend\"}[5m])",
+                "onset_utc": "2026-04-21 15:00:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "jaeger_storage_bulk_index_attempts",
+            "defining_labels": {},
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "sum(rate(jaeger_storage_bulk_index_attempts_total[5m]))",
+                "onset_utc": "2026-04-21 15:01:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "User flooding homepage 100 times",
+            "severity.text": "INFO",
+            "resource.service.name": "load-generator",
+            "instrumentationScope.name": "root",
+            "code.file.path": "/usr/src/app/locustfile.py",
+            "code.function.name": "flood_home",
+            "code.line.number": "223",
+            "traceId": "450cbb92d45db5145f52cadf7f0efd23",
+            "spanId": "1e43ecaba40b4994"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d1-c1-admanualgc-on-02-medium_ttd15m_at_off+10m",
+      "incident_file": "d1-c1-adManualGc-on.json",
+      "difficulty": "medium",
+      "scenario": "d1-c",
+      "user_facing_issue": "ad banner is loading slowly",
+      "reported_styled": "at 7:49 PM today ET",
+      "ground_truth": {
+        "feature_flag": "adManualGc",
+        "gold_files": [
+          "src/ad/src/main/java/oteldemo/AdService.java",
+          "src/ad/src/main/java/oteldemo/problempattern/GarbageCollectionTrigger.java"
+        ],
+        "mechanism_summary": "A feature flag read on every `GetAds` RPC instantiated a `GarbageCollectionTrigger` that forced a full (major) GC on a recurring 10-second schedule; the resulting stop-the-world pauses elevated `jvm_gc_duration_seconds` and shifted memory usage on the `ad` service container."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "jvm_gc_duration_seconds",
+            "defining_labels": {
+              "jvm_gc_action": "end of major GC",
+              "service_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(jvm_gc_duration_seconds_sum{service_name=\"ad\",jvm_gc_action=\"end of major GC\"}[5m])",
+                "onset_utc": "2026-04-19 23:41:00 UTC"
+              },
+              {
+                "type": "spiked",
+                "query": "rate(jvm_gc_duration_seconds_count{service_name=\"ad\",jvm_gc_action=\"end of major GC\"}[5m])",
+                "onset_utc": "2026-04-19 23:41:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "jvm_memory_used_bytes",
+            "defining_labels": {
+              "jvm_memory_pool_name": "Tenured Gen",
+              "service_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "jvm_memory_used_bytes{service_name=\"ad\",jvm_memory_pool_name=\"Tenured Gen\"}",
+                "onset_utc": "2026-04-19 23:41:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_server_duration_milliseconds_sum)/rate(rpc_server_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "0",
+              "rpc_method": "GetAds",
+              "service_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(rpc_server_duration_milliseconds_sum{service_name=\"ad\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"0\"}[2m])/rate(rpc_server_duration_milliseconds_count{service_name=\"ad\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"0\"}[2m])",
+                "onset_utc": "2026-04-19 23:42:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "http_server_duration_milliseconds_sum)/rate(http_server_duration_milliseconds",
+            "defining_labels": {
+              "http_method": "GET",
+              "http_status_code": "200",
+              "net_host_name": "frontend-proxy",
+              "service_name": "frontend"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(http_server_duration_milliseconds_sum{service_name=\"frontend\",http_method=\"GET\",http_status_code=\"200\",net_host_name=\"frontend-proxy\"}[2m])/rate(http_server_duration_milliseconds_count{service_name=\"frontend\",http_method=\"GET\",http_status_code=\"200\",net_host_name=\"frontend-proxy\"}[2m])",
+                "onset_utc": "2026-04-19 23:41:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "Feature Flag <REDACTED_FLAG> enabled, performing a manual gc now",
+            "severity.text": "WARN",
+            "severity.number": "13",
+            "instrumentationScope.name": "oteldemo.AdService",
+            "resource.service.name": "ad",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.process.runtime.name": "OpenJDK Runtime Environment",
+            "resource.process.runtime.version": "21.0.9+10-LTS",
+            "resource.telemetry.sdk.language": "java",
+            "resource.telemetry.distro.name": "opentelemetry-java-instrumentation",
+            "resource.telemetry.distro.version": "2.23.0",
+            "traceId": "6e897d7f5ce034c4584cbf2ec5c8cbd0",
+            "spanId": "9d1f4d15638e8d75"
+          },
+          {
+            "body": "Triggering a manual garbage collection, next one in 10 seconds.",
+            "severity.text": "INFO",
+            "severity.number": "9",
+            "instrumentationScope.name": "oteldemo.problempattern.GarbageCollectionTrigger",
+            "resource.service.name": "ad",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.process.runtime.name": "OpenJDK Runtime Environment",
+            "resource.process.runtime.version": "21.0.9+10-LTS",
+            "resource.telemetry.sdk.language": "java",
+            "resource.telemetry.distro.name": "opentelemetry-java-instrumentation",
+            "resource.telemetry.distro.version": "2.23.0",
+            "traceId": "6e897d7f5ce034c4584cbf2ec5c8cbd0",
+            "spanId": "9d1f4d15638e8d75"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d1-i1-imageslowload-on-02-medium_ttd480m_period_previous-period",
+      "incident_file": "d1-i1-imageSlowLoad-on.json",
+      "difficulty": "medium",
+      "scenario": "d1-i",
+      "user_facing_issue": "product thumbnails are loading very slowly",
+      "reported_styled": "sometime in the early morning today",
+      "ground_truth": {
+        "feature_flag": "imageSlowLoad",
+        "gold_files": [
+          "src/frontend-proxy/envoy.tmpl.yaml",
+          "src/frontend/components/ProductCard/ProductCard.tsx"
+        ],
+        "mechanism_summary": "A feature flag in the frontend `ProductCard` React component added an `x-envoy-fault-delay-request` header (plus `Cache-Control: no-cache`) to every product-image fetch; Envoy honored the fault-injection header and artificially delayed each `GET /images/products/<picture>` response, so product thumbnails took seconds to render."
+      },
+      "sanitized_telemetry": {
+        "metrics": [],
+        "logs": []
+      }
+    },
+    {
+      "task_id": "d2-cc1-adfailure-on-02-medium_ttd1440m_day_same-day",
+      "incident_file": "d2-cc1-adFailure-on.json",
+      "difficulty": "medium",
+      "scenario": "d2-cc",
+      "user_facing_issue": "promotional banner content is intermittently missing",
+      "reported_styled": "sometime yesterday",
+      "ground_truth": {
+        "feature_flag": "adFailure",
+        "gold_files": [
+          "src/ad/src/main/java/oteldemo/AdService.java",
+          "src/frontend/gateways/rpc/Ad.gateway.ts",
+          "src/frontend/pages/api/data.ts"
+        ],
+        "mechanism_summary": "A feature flag in the ad service's `GetAds` handler threw `StatusRuntimeException(Status.UNAVAILABLE)` on ~10% of calls (`random.nextInt(10) == 0`); the frontend `/api/data` route caught the gRPC error and returned HTTP 500, but React Query's default `adList = []` fallback masked the failure in the UI \u2014 the yellow ad banner silently rendered blank rather than showing an error."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "rpc_server_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "14",
+              "rpc_method": "GetAds",
+              "rpc_service": "oteldemo.AdService"
+            },
+            "variants": [
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(rpc_server_duration_milliseconds_count{rpc_service=\"oteldemo.AdService\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"14\"}[5m])",
+                "onset_utc": "2026-04-20 15:12:00 UTC"
+              },
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(rpc_server_duration_milliseconds_sum{rpc_service=\"oteldemo.AdService\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"14\"}[5m])",
+                "onset_utc": "2026-04-20 15:12:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_server_response_size_bytes",
+            "defining_labels": {
+              "rpc_grpc_status_code": "14",
+              "rpc_service": "oteldemo.AdService"
+            },
+            "variants": [
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(rpc_server_response_size_bytes_count{rpc_service=\"oteldemo.AdService\",rpc_grpc_status_code=\"14\"}[5m])",
+                "onset_utc": "2026-04-20 15:12:00 UTC"
+              },
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(rpc_server_response_size_bytes_sum{rpc_service=\"oteldemo.AdService\",rpc_grpc_status_code=\"14\"}[5m])",
+                "onset_utc": "2026-04-20 15:12:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "app_frontend_requests",
+            "defining_labels": {
+              "method": "GET",
+              "status": "500",
+              "target": "/api/data"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(app_frontend_requests_total{method=\"GET\",target=\"/api/data\",status=\"500\"}[5m])",
+                "onset_utc": "2026-04-20 15:11:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "http_client_duration_milliseconds",
+            "defining_labels": {
+              "http_status_code": "500",
+              "net_peer_name": "frontend-proxy",
+              "service_name": "load-generator"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(http_client_duration_milliseconds_count{service_name=\"load-generator\",http_status_code=\"500\",net_peer_name=\"frontend-proxy\"}[5m])",
+                "onset_utc": "2026-04-20 15:10:00 UTC"
+              },
+              {
+                "type": "spiked",
+                "query": "rate(http_client_duration_milliseconds_sum{service_name=\"load-generator\",http_status_code=\"500\",net_peer_name=\"frontend-proxy\"}[5m])",
+                "onset_utc": "2026-04-20 15:10:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "[2026-04-20T15:09:27.734Z] \"GET /api/data?contextKeys=travel HTTP/1.1\" 500 - via_upstream - \"-\" 0 21 48 48 \"-\" \"python-requests/2.32.5\" \"5570480f-1ad2-9163-aac4-ff388352596a\" \"frontend-proxy:8080\" \"172.18.0.27:8080\" frontend",
+            "event.name": "proxy.access",
+            "url.full": "http://frontend-proxy:8080/api/data?contextKeys=travel",
+            "url.path": "/api/data?contextKeys=travel",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log",
+            "traceId": "78b32363779706cd748895d77f56d844",
+            "spanId": "a9714bdfc6d2fb07"
+          },
+          {
+            "body": "GetAds Failed with status Status{code=UNAVAILABLE, description=null, cause=null}",
+            "severity.text": "WARN",
+            "severity.number": "13",
+            "instrumentationScope.name": "oteldemo.AdService",
+            "resource.service.name": "ad",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.telemetry.sdk.language": "java",
+            "resource.telemetry.distro.name": "opentelemetry-java-instrumentation",
+            "traceId": "78b32363779706cd748895d77f56d844",
+            "spanId": "99899da46f430d35"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d1-n1-loadgeneratorfloodhomepage-on-00-hard_ttd480m_at_off+10m",
+      "incident_file": "d1-n1-loadGeneratorFloodHomepage-on.json",
+      "difficulty": "hard",
+      "scenario": "d1-n",
+      "user_facing_issue": "users are having issues with homepage",
+      "reported_styled": "at 4:58 PM yesterday ET",
+      "ground_truth": {
+        "feature_flag": "loadGeneratorFloodHomepage",
+        "gold_files": [
+          ".env",
+          "src/flagd/demo.flagd.json",
+          "src/load-generator/locustfile.py"
+        ],
+        "mechanism_summary": "A feature flag in the load generator's `locustfile.py` activated a `flood_home` Locust task (weighted 5/32, ~16% of selection per cycle) that fired `flood_count = 100` rapid GETs to the frontend homepage; outbound HTTP request rate from the load generator spiked, driving container CPU and network traffic on the frontend and frontend-proxy containers above baseline."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "traces_span_metrics_calls",
+            "defining_labels": {
+              "service_name": "load-generator"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "sum(rate(traces_span_metrics_calls_total{service_name=\"load-generator\"}[5m]))",
+                "onset_utc": "2026-04-19 20:50:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "container_cpu_utilization_ratio",
+            "defining_labels": {
+              "container_name": "frontend-proxy"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "container_cpu_utilization_ratio{container_name=\"frontend-proxy\"}",
+                "onset_utc": "2026-04-19 20:49:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "container_network_io_usage_rx_bytes",
+            "defining_labels": {
+              "container_name": "frontend-proxy"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(container_network_io_usage_rx_bytes_total{container_name=\"frontend-proxy\"}[5m])",
+                "onset_utc": "2026-04-19 20:49:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "container_cpu_utilization_ratio",
+            "defining_labels": {
+              "container_name": "frontend"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "container_cpu_utilization_ratio{container_name=\"frontend\"}",
+                "onset_utc": "2026-04-19 20:49:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "kafka_consumer_records_lag",
+            "defining_labels": {
+              "service_name": "fraud-detection",
+              "topic": "orders"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "kafka_consumer_records_lag{topic=\"orders\",service_name=\"fraud-detection\"}",
+                "onset_utc": "2026-04-19 20:53:00 UTC"
+              },
+              {
+                "type": "spiked",
+                "query": "kafka_consumer_records_lag_max{topic=\"orders\",service_name=\"fraud-detection\"}",
+                "onset_utc": "2026-04-19 20:53:00 UTC"
+              },
+              {
+                "type": "spiked",
+                "query": "kafka_consumer_records_lag_avg{topic=\"orders\",service_name=\"fraud-detection\"}",
+                "onset_utc": "2026-04-19 20:53:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "User flooding homepage 100 times",
+            "severity.text": "INFO",
+            "resource.service.name": "load-generator",
+            "instrumentationScope.name": "root",
+            "code.file.path": "/usr/src/app/locustfile.py",
+            "code.function.name": "flood_home",
+            "code.line.number": "223",
+            "traceId": "99d251380a7301aa3af0d862ee96de8d",
+            "spanId": "943da7200f0b7d91"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d5-d4dep-paymentunreachable-on-00-hard_ttd480m_range30m_off+60m",
+      "incident_file": "d5-d4dep-paymentUnreachable-on.json",
+      "difficulty": "hard",
+      "scenario": "d5-d4dep",
+      "user_facing_issue": "users are having trouble checking out",
+      "reported_styled": "between 5:58 PM and 6:58 PM yesterday ET",
+      "ground_truth": {
+        "feature_flag": "paymentUnreachable",
+        "gold_files": [
+          "src/checkout/main.go"
+        ],
+        "mechanism_summary": "A feature flag read in the checkout service's `chargeCard` rebuilt the payment gRPC client against the unresolvable host `badAddress:50051`; the subsequent `paymentService.Charge()` failed DNS lookup and returned gRPC `Unavailable`, `PlaceOrder` returned `codes.Internal`, and the frontend surfaced HTTP 500s on `POST /api/checkout`."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "go_goroutine",
+            "defining_labels": {
+              "service_name": "checkout"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "go_goroutine_count{service_name=\"checkout\"}",
+                "onset_utc": "2026-04-23 21:31:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_client_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "14",
+              "rpc_method": "Charge",
+              "service_name": "checkout"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(rpc_client_duration_milliseconds_count{service_name=\"checkout\",rpc_method=\"Charge\",rpc_grpc_status_code=\"14\"}[5m])",
+                "onset_utc": "2026-04-23 21:31:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "traces_span_metrics_calls",
+            "defining_labels": {
+              "service_name": "payment",
+              "span_name": "oteldemo.PaymentService/Charge",
+              "status_code": "STATUS_CODE_UNSET"
+            },
+            "variants": [
+              {
+                "type": "collapsed",
+                "query": "rate(traces_span_metrics_calls_total{service_name=\"payment\",span_name=\"oteldemo.PaymentService/Charge\",status_code=\"STATUS_CODE_UNSET\"}[5m])",
+                "onset_utc": "2026-04-23 21:31:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_client_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "0",
+              "rpc_method": "Charge",
+              "service_name": "checkout"
+            },
+            "variants": [
+              {
+                "type": "collapsed",
+                "query": "rate(rpc_client_duration_milliseconds_count{service_name=\"checkout\",rpc_method=\"Charge\",rpc_grpc_status_code=\"0\"}[5m])",
+                "onset_utc": "2026-04-23 21:32:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "[2026-04-23T21:29:24.247Z] \"POST /api/checkout HTTP/1.1\" 500 - via_upstream - \"-\" 388 21 51 50 \"-\" \"python-requests/2.32.5\" \"affffe95-29c8-947f-a716-816f80c95937\" \"frontend-proxy:8080\" \"172.18.0.27:8080\" frontend 172.18.0.29:33986 172.18.0.29:8080 172.18.0.28:42900 - -",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/checkout",
+            "url.full": "http://frontend-proxy:8080/api/checkout",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d1-i2-adfailure-on-01-hard_ttd480m_period_previous-period",
+      "incident_file": "d1-i2-adFailure-on.json",
+      "difficulty": "hard",
+      "scenario": "d1-i",
+      "user_facing_issue": "shoppers see problems with ads",
+      "reported_styled": "sometime in the morning today",
+      "ground_truth": {
+        "feature_flag": "adFailure",
+        "gold_files": [
+          "src/ad/src/main/java/oteldemo/AdService.java",
+          "src/frontend/gateways/rpc/Ad.gateway.ts",
+          "src/frontend/pages/api/data.ts"
+        ],
+        "mechanism_summary": "A feature flag in the ad service's `GetAds` handler threw `StatusRuntimeException(Status.UNAVAILABLE)` on ~10% of calls (`random.nextInt(10) == 0`); the frontend `/api/data` route caught the gRPC error and returned HTTP 500, but React Query's default `adList = []` fallback masked the failure in the UI \u2014 the yellow ad banner silently rendered blank rather than showing an error."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "rpc_server_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "14",
+              "rpc_method": "GetAds",
+              "rpc_service": "oteldemo.AdService",
+              "service_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(rpc_server_duration_milliseconds_count{rpc_service=\"oteldemo.AdService\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"14\",service_name=\"ad\"}[5m])",
+                "onset_utc": "2026-04-19 16:41:00 UTC"
+              },
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(rpc_server_duration_milliseconds_sum{rpc_service=\"oteldemo.AdService\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"14\",service_name=\"ad\"}[5m])",
+                "onset_utc": "2026-04-19 16:41:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "traces_span_metrics_calls",
+            "defining_labels": {
+              "service_name": "ad",
+              "span_kind": "SPAN_KIND_SERVER",
+              "span_name": "oteldemo.AdService/GetAds",
+              "status_code": "STATUS_CODE_ERROR"
+            },
+            "variants": [
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(traces_span_metrics_calls_total{service_name=\"ad\",span_name=\"oteldemo.AdService/GetAds\",span_kind=\"SPAN_KIND_SERVER\",status_code=\"STATUS_CODE_ERROR\"}[5m])",
+                "onset_utc": "2026-04-19 16:40:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "http_server_duration_milliseconds",
+            "defining_labels": {
+              "http_method": "GET",
+              "http_status_code": "500",
+              "service_name": "frontend"
+            },
+            "variants": [
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(http_server_duration_milliseconds_count{http_status_code=\"500\",service_name=\"frontend\",http_method=\"GET\"}[5m])",
+                "onset_utc": "2026-04-19 16:41:00 UTC"
+              },
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(http_server_duration_milliseconds_sum{http_status_code=\"500\",service_name=\"frontend\",http_method=\"GET\"}[5m])",
+                "onset_utc": "2026-04-19 16:41:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "[2026-04-19T16:37:08.414Z] \"GET /api/data?contextKeys=telescopes HTTP/1.1\" 500 - via_upstream - \"-\" 0 21 27 26 \"-\" \"python-requests/2.32.5\" \"6261b255-4f6c-9a2d-b2d6-0da5a59774b5\" \"frontend-proxy:8080\" \"172.18.0.27:8080\" frontend 172.18.0.29:41088 172.18.0.29:8080 172.18.0.28:42900 - -",
+            "event.name": "proxy.access",
+            "url.full": "http://frontend-proxy:8080/api/data?contextKeys=telescopes",
+            "url.path": "/api/data?contextKeys=telescopes",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "destination.address": "172.18.0.27",
+            "source.address": "172.18.0.28",
+            "server.address": "172.18.0.29:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log",
+            "traceId": "4a9c115c071f58e00205700b7ff2b852",
+            "spanId": "bf1dc411e2a87489"
+          },
+          {
+            "body": "GetAds Failed with status Status{code=UNAVAILABLE, description=null, cause=null}",
+            "severity.text": "WARN",
+            "severity.number": "13",
+            "instrumentationScope.name": "oteldemo.AdService",
+            "resource.service.name": "ad",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.telemetry.sdk.language": "java",
+            "resource.telemetry.distro.name": "opentelemetry-java-instrumentation",
+            "traceId": "4a9c115c071f58e00205700b7ff2b852",
+            "spanId": "c8be6b167e3936cb"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d6-big-productcatalogfailure-on-01-hard_ttd15m_at_off+10m",
+      "incident_file": "d6-big-productCatalogFailure-on.json",
+      "difficulty": "hard",
+      "scenario": "d6-big",
+      "user_facing_issue": "shoppers cannot use their cart",
+      "reported_styled": "at 1:14 PM today ET",
+      "ground_truth": {
+        "feature_flag": "productCatalogFailure",
+        "gold_files": [
+          "src/checkout/main.go",
+          "src/frontend/gateways/rpc/ProductCatalog.gateway.ts",
+          "src/frontend/pages/api/recommendations.ts",
+          "src/product-catalog/main.go",
+          "src/recommendation/recommendation_server.py"
+        ],
+        "mechanism_summary": "A feature flag made the product-catalog `GetProduct` RPC return gRPC `Internal` whenever the requested SKU was `OLJCESPC7Z`; the frontend (product page, cart enrichment, recommendation enrichment) and the checkout service all call `GetProduct` unguarded, so the single-SKU failure cascaded into HTTP 500s on `/api/products/OLJCESPC7Z`, `/api/cart`, `/api/recommendations`, and `/api/checkout`."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "rpc_server_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "13",
+              "rpc_method": "GetProduct",
+              "service_name": "product-catalog"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(rpc_server_duration_milliseconds_count{rpc_method=\"GetProduct\",rpc_grpc_status_code=\"13\",service_name=\"product-catalog\"}[5m])",
+                "onset_utc": "2026-04-24 17:06:00 UTC"
+              },
+              {
+                "type": "spiked",
+                "query": "rate(rpc_server_duration_milliseconds_sum{rpc_method=\"GetProduct\",rpc_grpc_status_code=\"13\",service_name=\"product-catalog\"}[5m])",
+                "onset_utc": "2026-04-24 17:06:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_server_requests_per_rpc",
+            "defining_labels": {
+              "rpc_grpc_status_code": "13",
+              "rpc_method": "GetProduct",
+              "service_name": "product-catalog"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(rpc_server_requests_per_rpc_count{rpc_method=\"GetProduct\",rpc_grpc_status_code=\"13\",service_name=\"product-catalog\"}[5m])",
+                "onset_utc": "2026-04-24 17:06:00 UTC"
+              },
+              {
+                "type": "spiked",
+                "query": "rate(rpc_server_requests_per_rpc_sum{rpc_method=\"GetProduct\",rpc_grpc_status_code=\"13\",service_name=\"product-catalog\"}[5m])",
+                "onset_utc": "2026-04-24 17:06:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_client_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "13",
+              "rpc_method": "GetProduct",
+              "service_name": "checkout"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(rpc_client_duration_milliseconds_count{rpc_method=\"GetProduct\",rpc_grpc_status_code=\"13\",service_name=\"checkout\"}[5m])",
+                "onset_utc": "2026-04-24 17:06:00 UTC"
+              },
+              {
+                "type": "spiked",
+                "query": "rate(rpc_client_duration_milliseconds_sum{rpc_method=\"GetProduct\",rpc_grpc_status_code=\"13\",service_name=\"checkout\"}[5m])",
+                "onset_utc": "2026-04-24 17:06:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "app_frontend_requests",
+            "defining_labels": {
+              "method": "GET",
+              "status": "500",
+              "target": "/api/products/OLJCESPC7Z"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(app_frontend_requests_total{status=\"500\",target=\"/api/products/OLJCESPC7Z\",method=\"GET\"}[5m])",
+                "onset_utc": "2026-04-24 17:06:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "\"GET /api/products/OLJCESPC7Z HTTP/1.1\" 500 - via_upstream - \"-\" 0 21 7 7 ...",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/products/OLJCESPC7Z",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          },
+          {
+            "body": "\"GET /api/recommendations?productIds={product_id} HTTP/1.1\" 500 - via_upstream - \"-\" 0 21 ...",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/recommendations?productIds={product_id}",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          },
+          {
+            "body": "\"POST /api/checkout HTTP/1.1\" 500 - via_upstream - \"-\" 395 21 28 27 ...",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/checkout",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d2-d1dep-cartfailure-on-00-hard_ttd480m_period_same-period",
+      "incident_file": "d2-d1dep-cartFailure-on.json",
+      "difficulty": "hard",
+      "scenario": "d2-d1dep",
+      "user_facing_issue": "users are having issues with checkout",
+      "reported_styled": "sometime in the evening yesterday",
+      "ground_truth": {
+        "feature_flag": "cartFailure",
+        "gold_files": [
+          "src/cart/src/Program.cs",
+          "src/cart/src/cartstore/ValkeyCartStore.cs",
+          "src/cart/src/services/CartService.cs",
+          "src/checkout/main.go"
+        ],
+        "mechanism_summary": "A feature flag made `CartService.EmptyCartAsync` route through `_badCartStore`, a `ValkeyCartStore` wired to the unreachable host `badhost:1234`; the connection attempt threw `SocketException`, was rewrapped as `RpcException(FailedPrecondition, \"Can't access cart storage\u2026\")`, and every `EmptyCart` RPC (called by checkout at order finalization) hung \u2014 the frontend surfaced HTTP 504 timeouts on `POST /api/checkout` and `DELETE /api/cart`."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "container_cpu_utilization_ratio",
+            "defining_labels": {
+              "container_name": "cart"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "container_cpu_utilization_ratio{container_name=\"cart\"}",
+                "onset_utc": "2026-04-20 21:11:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "container_memory_usage_total_bytes",
+            "defining_labels": {
+              "container_name": "cart"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "container_memory_usage_total_bytes{container_name=\"cart\"}",
+                "onset_utc": "2026-04-20 21:11:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_client_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "0",
+              "rpc_method": "EmptyCart",
+              "service_name": "checkout"
+            },
+            "variants": [
+              {
+                "type": "collapsed",
+                "query": "rate(rpc_client_duration_milliseconds_count{service_name=\"checkout\",rpc_method=\"EmptyCart\",rpc_grpc_status_code=\"0\"}[5m])",
+                "onset_utc": "2026-04-20 20:58:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "kafka_consumer_bytes_consumed",
+            "defining_labels": {
+              "topic": "orders"
+            },
+            "variants": [
+              {
+                "type": "collapsed",
+                "query": "rate(kafka_consumer_bytes_consumed_total{topic=\"orders\"}[5m])",
+                "onset_utc": "2026-04-20 20:58:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "[2026-04-20T21:10:16.891Z] \"POST /api/checkout HTTP/1.1\" 504 UT response_timeout - \"-\" 388 24 15000 - \"-\" \"python-requests/2.32.5\" \"51a1c50a-aae4-9f34-a007-bc1cc79bd191\" \"frontend-proxy:8080\" \"172.18.0.27:8080\" frontend 172.18.0.29:51780 172.18.0.29:8080 172.18.0.28:42912 - -",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/checkout",
+            "url.full": "http://frontend-proxy:8080/api/checkout",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "destination.address": "172.18.0.27",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          },
+          {
+            "body": "Wasn't able to connect to redis",
+            "severity.text": "Error",
+            "severity.number": "17",
+            "instrumentationScope.name": "cart.cartstore.ValkeyCartStore",
+            "traceId": "9cc6277fa9093cda3b77af2ecb275bb6",
+            "spanId": "24ac200bdf8854a5",
+            "resource.service.name": "cart",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.telemetry.sdk.language": "dotnet"
+          },
+          {
+            "body": "Error status code '{StatusCode}' with detail '{Detail}' raised.",
+            "severity.text": "Information",
+            "severity.number": "9",
+            "StatusCode": "FailedPrecondition",
+            "Detail": "Can't access cart storage. System.ApplicationException: Wasn't able to connect to redis\n   at cart.cartstore.ValkeyCartStore.EnsureRedisConnected() in /usr/src/app/src/cartstore/ValkeyCartStore.cs:line 101\n   at cart.cartstore.ValkeyCartStore.EmptyCartAsync(String userId) in /usr/src/app/src/cartstore/ValkeyCartStore.cs:line 194",
+            "instrumentationScope.name": "Grpc.AspNetCore.Server.ServerCallHandler",
+            "traceId": "9cc6277fa9093cda3b77af2ecb275bb6",
+            "spanId": "24ac200bdf8854a5",
+            "resource.service.name": "cart",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.telemetry.sdk.language": "dotnet"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d1-c1-admanualgc-on-00-hard_ttd60m_at_off+10m",
+      "incident_file": "d1-c1-adManualGc-on.json",
+      "difficulty": "hard",
+      "scenario": "d1-c",
+      "user_facing_issue": "users are having issues with ads",
+      "reported_styled": "at 7:49 PM today ET",
+      "ground_truth": {
+        "feature_flag": "adManualGc",
+        "gold_files": [
+          "src/ad/src/main/java/oteldemo/AdService.java",
+          "src/ad/src/main/java/oteldemo/problempattern/GarbageCollectionTrigger.java"
+        ],
+        "mechanism_summary": "A feature flag read on every `GetAds` RPC instantiated a `GarbageCollectionTrigger` that forced a full (major) GC on a recurring 10-second schedule; the resulting stop-the-world pauses elevated `jvm_gc_duration_seconds` and shifted memory usage on the `ad` service container."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "jvm_gc_duration_seconds",
+            "defining_labels": {
+              "jvm_gc_action": "end of major GC",
+              "service_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(jvm_gc_duration_seconds_sum{service_name=\"ad\",jvm_gc_action=\"end of major GC\"}[5m])",
+                "onset_utc": "2026-04-19 23:41:00 UTC"
+              },
+              {
+                "type": "spiked",
+                "query": "rate(jvm_gc_duration_seconds_count{service_name=\"ad\",jvm_gc_action=\"end of major GC\"}[5m])",
+                "onset_utc": "2026-04-19 23:41:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "jvm_memory_used_bytes",
+            "defining_labels": {
+              "jvm_memory_pool_name": "Tenured Gen",
+              "service_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "jvm_memory_used_bytes{service_name=\"ad\",jvm_memory_pool_name=\"Tenured Gen\"}",
+                "onset_utc": "2026-04-19 23:41:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_server_duration_milliseconds_sum)/rate(rpc_server_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "0",
+              "rpc_method": "GetAds",
+              "service_name": "ad"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(rpc_server_duration_milliseconds_sum{service_name=\"ad\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"0\"}[2m])/rate(rpc_server_duration_milliseconds_count{service_name=\"ad\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"0\"}[2m])",
+                "onset_utc": "2026-04-19 23:42:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "http_server_duration_milliseconds_sum)/rate(http_server_duration_milliseconds",
+            "defining_labels": {
+              "http_method": "GET",
+              "http_status_code": "200",
+              "net_host_name": "frontend-proxy",
+              "service_name": "frontend"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(http_server_duration_milliseconds_sum{service_name=\"frontend\",http_method=\"GET\",http_status_code=\"200\",net_host_name=\"frontend-proxy\"}[2m])/rate(http_server_duration_milliseconds_count{service_name=\"frontend\",http_method=\"GET\",http_status_code=\"200\",net_host_name=\"frontend-proxy\"}[2m])",
+                "onset_utc": "2026-04-19 23:41:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "Feature Flag <REDACTED_FLAG> enabled, performing a manual gc now",
+            "severity.text": "WARN",
+            "severity.number": "13",
+            "instrumentationScope.name": "oteldemo.AdService",
+            "resource.service.name": "ad",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.process.runtime.name": "OpenJDK Runtime Environment",
+            "resource.process.runtime.version": "21.0.9+10-LTS",
+            "resource.telemetry.sdk.language": "java",
+            "resource.telemetry.distro.name": "opentelemetry-java-instrumentation",
+            "resource.telemetry.distro.version": "2.23.0",
+            "traceId": "6e897d7f5ce034c4584cbf2ec5c8cbd0",
+            "spanId": "9d1f4d15638e8d75"
+          },
+          {
+            "body": "Triggering a manual garbage collection, next one in 10 seconds.",
+            "severity.text": "INFO",
+            "severity.number": "9",
+            "instrumentationScope.name": "oteldemo.problempattern.GarbageCollectionTrigger",
+            "resource.service.name": "ad",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.process.runtime.name": "OpenJDK Runtime Environment",
+            "resource.process.runtime.version": "21.0.9+10-LTS",
+            "resource.telemetry.sdk.language": "java",
+            "resource.telemetry.distro.name": "opentelemetry-java-instrumentation",
+            "resource.telemetry.distro.version": "2.23.0",
+            "traceId": "6e897d7f5ce034c4584cbf2ec5c8cbd0",
+            "spanId": "9d1f4d15638e8d75"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d2-cc1-adfailure-on-01-hard_ttd1440m_day_same-day",
+      "incident_file": "d2-cc1-adFailure-on.json",
+      "difficulty": "hard",
+      "scenario": "d2-cc",
+      "user_facing_issue": "shoppers are seeing ad placement trouble",
+      "reported_styled": "sometime yesterday",
+      "ground_truth": {
+        "feature_flag": "adFailure",
+        "gold_files": [
+          "src/ad/src/main/java/oteldemo/AdService.java",
+          "src/frontend/gateways/rpc/Ad.gateway.ts",
+          "src/frontend/pages/api/data.ts"
+        ],
+        "mechanism_summary": "A feature flag in the ad service's `GetAds` handler threw `StatusRuntimeException(Status.UNAVAILABLE)` on ~10% of calls (`random.nextInt(10) == 0`); the frontend `/api/data` route caught the gRPC error and returned HTTP 500, but React Query's default `adList = []` fallback masked the failure in the UI \u2014 the yellow ad banner silently rendered blank rather than showing an error."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "rpc_server_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "14",
+              "rpc_method": "GetAds",
+              "rpc_service": "oteldemo.AdService"
+            },
+            "variants": [
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(rpc_server_duration_milliseconds_count{rpc_service=\"oteldemo.AdService\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"14\"}[5m])",
+                "onset_utc": "2026-04-20 15:12:00 UTC"
+              },
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(rpc_server_duration_milliseconds_sum{rpc_service=\"oteldemo.AdService\",rpc_method=\"GetAds\",rpc_grpc_status_code=\"14\"}[5m])",
+                "onset_utc": "2026-04-20 15:12:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_server_response_size_bytes",
+            "defining_labels": {
+              "rpc_grpc_status_code": "14",
+              "rpc_service": "oteldemo.AdService"
+            },
+            "variants": [
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(rpc_server_response_size_bytes_count{rpc_service=\"oteldemo.AdService\",rpc_grpc_status_code=\"14\"}[5m])",
+                "onset_utc": "2026-04-20 15:12:00 UTC"
+              },
+              {
+                "type": "created (fixed after human verification)",
+                "query": "rate(rpc_server_response_size_bytes_sum{rpc_service=\"oteldemo.AdService\",rpc_grpc_status_code=\"14\"}[5m])",
+                "onset_utc": "2026-04-20 15:12:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "app_frontend_requests",
+            "defining_labels": {
+              "method": "GET",
+              "status": "500",
+              "target": "/api/data"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(app_frontend_requests_total{method=\"GET\",target=\"/api/data\",status=\"500\"}[5m])",
+                "onset_utc": "2026-04-20 15:11:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "http_client_duration_milliseconds",
+            "defining_labels": {
+              "http_status_code": "500",
+              "net_peer_name": "frontend-proxy",
+              "service_name": "load-generator"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(http_client_duration_milliseconds_count{service_name=\"load-generator\",http_status_code=\"500\",net_peer_name=\"frontend-proxy\"}[5m])",
+                "onset_utc": "2026-04-20 15:10:00 UTC"
+              },
+              {
+                "type": "spiked",
+                "query": "rate(http_client_duration_milliseconds_sum{service_name=\"load-generator\",http_status_code=\"500\",net_peer_name=\"frontend-proxy\"}[5m])",
+                "onset_utc": "2026-04-20 15:10:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "[2026-04-20T15:09:27.734Z] \"GET /api/data?contextKeys=travel HTTP/1.1\" 500 - via_upstream - \"-\" 0 21 48 48 \"-\" \"python-requests/2.32.5\" \"5570480f-1ad2-9163-aac4-ff388352596a\" \"frontend-proxy:8080\" \"172.18.0.27:8080\" frontend",
+            "event.name": "proxy.access",
+            "url.full": "http://frontend-proxy:8080/api/data?contextKeys=travel",
+            "url.path": "/api/data?contextKeys=travel",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log",
+            "traceId": "78b32363779706cd748895d77f56d844",
+            "spanId": "a9714bdfc6d2fb07"
+          },
+          {
+            "body": "GetAds Failed with status Status{code=UNAVAILABLE, description=null, cause=null}",
+            "severity.text": "WARN",
+            "severity.number": "13",
+            "instrumentationScope.name": "oteldemo.AdService",
+            "resource.service.name": "ad",
+            "resource.service.namespace": "opentelemetry-demo",
+            "resource.service.version": "2.2.0",
+            "resource.telemetry.sdk.language": "java",
+            "resource.telemetry.distro.name": "opentelemetry-java-instrumentation",
+            "traceId": "78b32363779706cd748895d77f56d844",
+            "spanId": "99899da46f430d35"
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "d3-d2dep-productcatalogfailure-on-00-hard_ttd480m_range30m_off+10m",
+      "incident_file": "d3-d2dep-productCatalogFailure-on.json",
+      "difficulty": "hard",
+      "scenario": "d3-d2dep",
+      "user_facing_issue": "shoppers run into product page issues",
+      "reported_styled": "between 2:25 PM and 3:25 PM today ET",
+      "ground_truth": {
+        "feature_flag": "productCatalogFailure",
+        "gold_files": [
+          "src/checkout/main.go",
+          "src/frontend/gateways/rpc/ProductCatalog.gateway.ts",
+          "src/frontend/pages/api/recommendations.ts",
+          "src/product-catalog/main.go",
+          "src/recommendation/recommendation_server.py"
+        ],
+        "mechanism_summary": "A feature flag made the product-catalog `GetProduct` RPC return gRPC `Internal` whenever the requested SKU was `OLJCESPC7Z`; the frontend (product page, cart enrichment, recommendation enrichment) and the checkout service all call `GetProduct` unguarded, so the single-SKU failure cascaded into HTTP 500s on `/api/products/OLJCESPC7Z`, `/api/cart`, `/api/recommendations`, and `/api/checkout`."
+      },
+      "sanitized_telemetry": {
+        "metrics": [
+          {
+            "metric_family": "rpc_server_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "13",
+              "rpc_method": "GetProduct",
+              "service_name": "product-catalog"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(rpc_server_duration_milliseconds_count{service_name=\"product-catalog\",rpc_method=\"GetProduct\",rpc_grpc_status_code=\"13\"}[5m])",
+                "onset_utc": "2026-04-21 18:48:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_client_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "13",
+              "rpc_method": "GetProduct",
+              "service_name": "checkout"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(rpc_client_duration_milliseconds_count{service_name=\"checkout\",rpc_method=\"GetProduct\",rpc_grpc_status_code=\"13\"}[5m])",
+                "onset_utc": "2026-04-21 18:50:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "app_frontend_requests",
+            "defining_labels": {
+              "method": "GET",
+              "status": "500",
+              "target": "/api/products/OLJCESPC7Z"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(app_frontend_requests_total{method=\"GET\",status=\"500\",target=\"/api/products/OLJCESPC7Z\"}[5m])",
+                "onset_utc": "2026-04-21 18:48:00 UTC"
+              }
+            ]
+          },
+          {
+            "metric_family": "rpc_server_duration_milliseconds",
+            "defining_labels": {
+              "rpc_grpc_status_code": "13",
+              "rpc_method": "PlaceOrder",
+              "service_name": "checkout"
+            },
+            "variants": [
+              {
+                "type": "spiked",
+                "query": "rate(rpc_server_duration_milliseconds_count{service_name=\"checkout\",rpc_method=\"PlaceOrder\",rpc_grpc_status_code=\"13\"}[5m])",
+                "onset_utc": "2026-04-21 18:50:00 UTC"
+              }
+            ]
+          }
+        ],
+        "logs": [
+          {
+            "body": "\"GET /api/products/OLJCESPC7Z HTTP/1.1\" 500 - via_upstream - \"-\" 0 21 7 7 ...",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/products/OLJCESPC7Z",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          },
+          {
+            "body": "\"GET /api/recommendations?productIds={product_id} HTTP/1.1\" 500 - via_upstream - \"-\" 0 21 ...",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/recommendations?productIds={product_id}",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          },
+          {
+            "body": "\"POST /api/checkout HTTP/1.1\" 500 - via_upstream - \"-\" 395 21 28 27 ...",
+            "severity": "",
+            "event.name": "proxy.access",
+            "url.path": "/api/checkout",
+            "upstream.cluster": "frontend",
+            "upstream.host": "172.18.0.27:8080",
+            "user_agent.original": "python-requests/2.32.5",
+            "resource.service.name": "frontend-proxy",
+            "resource.log_name": "otel_envoy_access_log"
+          }
+        ]
+      }
+    }
+  ]
+}

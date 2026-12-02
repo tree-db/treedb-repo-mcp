@@ -9,7 +9,8 @@
     "treedb": "treedb-repo-mcp 0.9.0",
     "codegraph": "1.6.7",
     "codedb": "codedb 0.2.5864",
-    "xerj": "xerj v1.0.0-rc.105"
+    "xerj": "xerj v1.0.0-rc.105",
+    "codebase_memory": "codebase-memory-mcp 0.12.1"
   },
   "iters": 15,
   "corpora": [
@@ -550,6 +551,143 @@
           "branch_freshness_without_reindex": {
             "found_new_caller": true,
             "elapsed_ms": 26.12,
+            "drift_false_proven": false
+          }
+        },
+        "codebase_memory": {
+          "index_ok": true,
+          "cold_index_s": 2.817,
+          "index_peak_rss_mib": 385.21,
+          "cgroup_peak_mib": 385.21,
+          "index_proc_peaks_mib": {
+            "VmHWM": 303.08,
+            "VmRSS": 300.46,
+            "RssAnon": 283.52,
+            "RssFile": 46.55
+          },
+          "disk_mib": 25.47,
+          "daemon_rss_mib": {
+            "VmHWM": 34.79,
+            "VmRSS": 23.06,
+            "RssAnon": 15.77,
+            "RssFile": 7.29
+          },
+          "queries": {
+            "symbol": {
+              "ok": true,
+              "p50_ms": 577.78,
+              "p95_ms": 586.9,
+              "min_ms": 572.24,
+              "peak_rss_mib": 16.15,
+              "stdout_bytes": 762,
+              "non_empty": true
+            },
+            "callers": {
+              "ok": true,
+              "p50_ms": 584.14,
+              "p95_ms": 612.51,
+              "min_ms": 578.5,
+              "peak_rss_mib": 16.15,
+              "stdout_bytes": 507,
+              "non_empty": true
+            },
+            "impact_or_explain": {
+              "ok": true,
+              "p50_ms": 580.87,
+              "p95_ms": 592.76,
+              "min_ms": 576.77,
+              "peak_rss_mib": 16.15,
+              "stdout_bytes": 636,
+              "non_empty": true
+            },
+            "callpath": {
+              "ok": true,
+              "p50_ms": 580.01,
+              "p95_ms": 589.95,
+              "min_ms": 577.49,
+              "peak_rss_mib": 16.15,
+              "stdout_bytes": 286,
+              "non_empty": true
+            },
+            "search": {
+              "ok": true,
+              "p50_ms": 581.28,
+              "p95_ms": 602.2,
+              "min_ms": 578.61,
+              "peak_rss_mib": 16.16,
+              "stdout_bytes": 1431,
+              "non_empty": true
+            }
+          },
+          "branch_freshness_without_reindex": {
+            "found_new_caller": false,
+            "elapsed_ms": 591.7,
+            "drift_false_proven": false
+          }
+        },
+        "codebase_memory_mcp_rpc": {
+          "index_ok": true,
+          "cold_index_s": 2.817,
+          "index_peak_rss_mib": 385.21,
+          "cgroup_peak_mib": 385.21,
+          "index_proc_peaks_mib": {
+            "VmHWM": 303.08,
+            "VmRSS": 300.46,
+            "RssAnon": 283.52,
+            "RssFile": 46.55
+          },
+          "disk_mib": 25.47,
+          "daemon_rss_mib": {
+            "VmHWM": 34.79,
+            "VmRSS": 23.06,
+            "RssAnon": 15.77,
+            "RssFile": 7.29
+          },
+          "queries": {
+            "symbol": {
+              "ok": true,
+              "p50_ms": 11.87,
+              "p95_ms": 11.98,
+              "min_ms": 11.8,
+              "stdout_bytes": 767,
+              "non_empty": true
+            },
+            "callers": {
+              "ok": true,
+              "p50_ms": 10.99,
+              "p95_ms": 11.09,
+              "min_ms": 10.913,
+              "stdout_bytes": 512,
+              "non_empty": true
+            },
+            "impact_or_explain": {
+              "ok": true,
+              "p50_ms": 11.04,
+              "p95_ms": 18.06,
+              "min_ms": 10.904,
+              "stdout_bytes": 641,
+              "non_empty": true
+            },
+            "callpath": {
+              "ok": true,
+              "p50_ms": 16.34,
+              "p95_ms": 16.93,
+              "min_ms": 16.079,
+              "stdout_bytes": 294,
+              "non_empty": true
+            },
+            "search": {
+              "ok": true,
+              "p50_ms": 22.76,
+              "p95_ms": 23.08,
+              "min_ms": 22.494,
+              "stdout_bytes": 1436,
+              "non_empty": true
+            }
+          },
+          "branch_freshness_without_reindex": {
+            "found_new_caller": false,
+            "elapsed_ms": 8.88,
             "drift_false_proven": false
           }
         }
@@ -1094,8 +1232,149 @@
             "elapsed_ms": 706.08,
             "drift_false_proven": false
           }
+        },
+        "codebase_memory": {
+          "index_ok": true,
+          "cold_index_s": 57.241,
+          "index_peak_rss_mib": 8076.49,
+          "cgroup_peak_mib": 8076.49,
+          "index_proc_peaks_mib": {
+            "VmHWM": 7324.88,
+            "VmRSS": 7307.22,
+            "RssAnon": 7287.91,
+            "RssFile": 113.3
+          },
+          "disk_mib": 3012.27,
+          "daemon_rss_mib": {
+            "VmHWM": 161.61,
+            "VmRSS": 25.42,
+            "RssAnon": 18.13,
+            "RssFile": 7.29
+          },
+          "queries": {
+            "symbol": {
+              "ok": true,
+              "p50_ms": 577.96,
+              "p95_ms": 597.52,
+              "min_ms": 574.36,
+              "peak_rss_mib": 16.15,
+              "stdout_bytes": 1462,
+              "non_empty": true
+            },
+            "callers": {
+              "ok": true,
+              "p50_ms": 578.72,
+              "p95_ms": 590.55,
+              "min_ms": 572.82,
+              "peak_rss_mib": 16.15,
+              "stdout_bytes": 1067,
+              "non_empty": true
+            },
+            "impact_or_explain": {
+              "ok": true,
+              "p50_ms": 577.84,
+              "p95_ms": 583.11,
+              "min_ms": 575.25,
+              "peak_rss_mib": 16.16,
+              "stdout_bytes": 1067,
+              "non_empty": true
+            },
+            "callpath": {
+              "ok": true,
+              "p50_ms": 1079.02,
+              "p95_ms": 1084.64,
+              "min_ms": 1074.05,
+              "peak_rss_mib": 16.15,
+              "stdout_bytes": 286,
+              "non_empty": true
+            },
+            "search": {
+              "ok": true,
+              "p50_ms": 829.31,
+              "p95_ms": 834.33,
+              "min_ms": 825.47,
+              "peak_rss_mib": 16.15,
+              "stdout_bytes": 3497,
+              "non_empty": true
+            }
+          },
+          "branch_freshness_without_reindex": {
+            "found_new_caller": false,
+            "elapsed_ms": 617.95,
+            "drift_false_proven": false
+          }
+        },
+        "codebase_memory_mcp_rpc": {
+          "index_ok": true,
+          "cold_index_s": 57.241,
+          "index_peak_rss_mib": 8076.49,
+          "cgroup_peak_mib": 8076.49,
+          "index_proc_peaks_mib": {
+            "VmHWM": 7324.88,
+            "VmRSS": 7307.22,
+            "RssAnon": 7287.91,
+            "RssFile": 113.3
+          },
+          "disk_mib": 3012.27,
+          "daemon_rss_mib": {
+            "VmHWM": 161.61,
+            "VmRSS": 25.42,
+            "RssAnon": 18.13,
+            "RssFile": 7.29
+          },
+          "queries": {
+            "symbol": {
+              "ok": true,
+              "p50_ms": 85.5,
+              "p95_ms": 88.23,
+              "min_ms": 84.746,
+              "stdout_bytes": 1467,
+              "non_empty": true
+            },
+            "callers": {
+              "ok": true,
+              "p50_ms": 11.28,
+              "p95_ms": 11.7,
+              "min_ms": 11.147,
+              "stdout_bytes": 1094,
+              "non_empty": true
+            },
+            "impact_or_explain": {
+              "ok": true,
+              "p50_ms": 11.24,
+              "p95_ms": 18.58,
+              "min_ms": 11.213,
+              "stdout_bytes": 1094,
+              "non_empty": true
+            },
+            "callpath": {
+              "ok": true,
+              "p50_ms": 638.43,
+              "p95_ms": 670.16,
+              "min_ms": 629.442,
+              "stdout_bytes": 294,
+              "non_empty": true
+            },
+            "search": {
+              "ok": true,
+              "p50_ms": 426.46,
+              "p95_ms": 434.49,
+              "min_ms": 412.002,
+              "stdout_bytes": 3502,
+              "non_empty": true
+            }
+          },
+          "branch_freshness_without_reindex": {
+            "found_new_caller": false,
+            "elapsed_ms": 6.47,
+            "drift_false_proven": false
+          }
         }
       }
     }
-  ]
+  ],
+  "last_merged_engines": [
+    "codebase_memory"
+  ],
+  "last_merged_utc": "2026-12-02T01:15:02Z"
 }
