@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 )
 
@@ -46,32 +46,32 @@ type SendMessageInput struct {
 
 // MessageRecord is a persisted agent-to-agent message stored in TreeDB.
 type MessageRecord struct {
-	ID           string           `json:"id"`
-	FromAgentID  string           `json:"from_agent_id"`
-	FromLower    string           `json:"from_lower,omitempty"`
-	ToAgentID    string           `json:"to_agent_id"`
-	ToLower      string           `json:"to_lower,omitempty"`
-	Broadcast    bool             `json:"broadcast,omitempty"`
-	Subject      string           `json:"subject,omitempty"`
-	Body         string           `json:"body"`
-	Repo         string           `json:"repo,omitempty"`
-	RepoLower    string           `json:"repo_lower,omitempty"`
-	TaskRef      string           `json:"task_ref,omitempty"`
-	ThreadID     string           `json:"thread_id,omitempty"`
-	ThreadLower  string           `json:"thread_lower,omitempty"`
-	Priority     string           `json:"priority"`
-	CreatedAt          int64            `json:"created_at"`
-	CreatedAtISO       string           `json:"created_at_iso"`
-	ExpiresAt          int64            `json:"expires_at"`
-	ExpiresAtISO       string           `json:"expires_at_iso"`
-	AckBy              map[string]int64 `json:"ack_by,omitempty"`
-	AckCount           int              `json:"ack_count"`
-	Unread             bool             `json:"unread,omitempty"`
-	DeliveredBy        map[string]int64 `json:"delivered_by,omitempty"`
-	DeliveredCount     int              `json:"delivered_count,omitempty"`
-	PushedLiveTo       []string         `json:"pushed_live_to,omitempty"`
-	PushedLiveCount    int              `json:"pushed_live_count,omitempty"`
-	DeliveryMode       string           `json:"delivery_mode,omitempty"` // live_push | piggyback | queued
+	ID              string           `json:"id"`
+	FromAgentID     string           `json:"from_agent_id"`
+	FromLower       string           `json:"from_lower,omitempty"`
+	ToAgentID       string           `json:"to_agent_id"`
+	ToLower         string           `json:"to_lower,omitempty"`
+	Broadcast       bool             `json:"broadcast,omitempty"`
+	Subject         string           `json:"subject,omitempty"`
+	Body            string           `json:"body"`
+	Repo            string           `json:"repo,omitempty"`
+	RepoLower       string           `json:"repo_lower,omitempty"`
+	TaskRef         string           `json:"task_ref,omitempty"`
+	ThreadID        string           `json:"thread_id,omitempty"`
+	ThreadLower     string           `json:"thread_lower,omitempty"`
+	Priority        string           `json:"priority"`
+	CreatedAt       int64            `json:"created_at"`
+	CreatedAtISO    string           `json:"created_at_iso"`
+	ExpiresAt       int64            `json:"expires_at"`
+	ExpiresAtISO    string           `json:"expires_at_iso"`
+	AckBy           map[string]int64 `json:"ack_by,omitempty"`
+	AckCount        int              `json:"ack_count"`
+	Unread          bool             `json:"unread,omitempty"`
+	DeliveredBy     map[string]int64 `json:"delivered_by,omitempty"`
+	DeliveredCount  int              `json:"delivered_count,omitempty"`
+	PushedLiveTo    []string         `json:"pushed_live_to,omitempty"`
+	PushedLiveCount int              `json:"pushed_live_count,omitempty"`
+	DeliveryMode    string           `json:"delivery_mode,omitempty"` // live_push | piggyback | queued
 }
 
 // InboxOptions filters agent_message(action="inbox").
@@ -750,7 +750,7 @@ func (s *Service) sendMessageLocked(in SendMessageInput, flush bool) (MessageRec
 	}
 	populateMessageLowerFields(&rec)
 
-	raw, err := json.Marshal(rec)
+	raw, err := jsoncodec.Marshal(rec)
 	if err != nil {
 		return MessageRecord{}, err
 	}
@@ -771,7 +771,7 @@ func (s *Service) sendMessageLocked(in SendMessageInput, flush bool) (MessageRec
 				rec.DeliveredBy[strings.ToLower(target)] = now.Unix()
 			}
 			rec.DeliveredCount = len(rec.DeliveredBy)
-			if updated, mErr := json.Marshal(rec); mErr == nil {
+			if updated, mErr := jsoncodec.Marshal(rec); mErr == nil {
 				_ = putDoc(s.msgCol, []byte(rec.ID), updated)
 			}
 		}
@@ -848,7 +848,7 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 		s.stats.recordFullScan()
 		_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
 			var rec MessageRecord
-			if json.Unmarshal(doc, &rec) == nil {
+			if DecodeMessageRecord(doc, &rec) == nil {
 				candidates = append(candidates, rec)
 			}
 			return nil
@@ -914,7 +914,7 @@ func (s *Service) countUnreadLocked(agentID string, nowUnix int64) int {
 		s.stats.recordFullScan()
 		_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
 			var rec MessageRecord
-			if json.Unmarshal(doc, &rec) == nil {
+			if DecodeMessageRecord(doc, &rec) == nil {
 				candidates = append(candidates, rec)
 			}
 			return nil
@@ -1012,7 +1012,7 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 			s.stats.recordFullScan()
 			_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
 				var rec MessageRecord
-				if json.Unmarshal(doc, &rec) == nil {
+				if DecodeMessageRecord(doc, &rec) == nil {
 					candidates = append(candidates, rec)
 				}
 				return nil
@@ -1106,7 +1106,7 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 			continue
 		}
 		var rec MessageRecord
-		if err := json.Unmarshal(raw, &rec); err != nil {
+		if err := DecodeMessageRecord(raw, &rec); err != nil {
 			res.Missing = append(res.Missing, id)
 			continue
 		}
@@ -1116,7 +1116,7 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 		if _, already := rec.AckBy[agentLower]; !already {
 			rec.AckBy[agentLower] = nowUnix
 			rec.AckCount = len(rec.AckBy)
-			updated, err := json.Marshal(rec)
+			updated, err := jsoncodec.Marshal(rec)
 			if err != nil {
 				return res, err
 			}
@@ -1163,7 +1163,7 @@ func (s *Service) findPathConflictsLocked(excludeKey, repo, agentID string, owne
 		s.stats.recordFullScan()
 		_ = forEachDoc(s.leaseCol, func(_, doc []byte) error {
 			var other LeaseRecord
-			if json.Unmarshal(doc, &other) == nil {
+			if DecodeLeaseRecord(doc, &other) == nil {
 				candidates = append(candidates, other)
 			}
 			return nil
@@ -1226,7 +1226,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 	var existing LeaseRecord
 	hasExisting := false
 	if raw, err := s.leaseCol.Get([]byte(key)); err == nil && len(raw) > 0 {
-		if err := json.Unmarshal(raw, &existing); err == nil {
+		if err := DecodeLeaseRecord(raw, &existing); err == nil {
 			existing = hydrateLease(existing, now)
 			hasExisting = true
 		}
@@ -1280,7 +1280,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 				existing.OwnedPaths = ownedPaths
 			}
 			populateLeaseLowerFields(&existing)
-			raw, err := json.Marshal(existing)
+			raw, err := jsoncodec.Marshal(existing)
 			if err != nil {
 				return LeaseResult{}, err
 			}
@@ -1378,7 +1378,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 		OverrideHistory:  history,
 	}
 	populateLeaseLowerFields(&rec)
-	raw, err := json.Marshal(rec)
+	raw, err := jsoncodec.Marshal(rec)
 	if err != nil {
 		return LeaseResult{}, err
 	}
@@ -1451,7 +1451,7 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 		}, nil
 	}
 	var rec LeaseRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	if err := DecodeLeaseRecord(raw, &rec); err != nil {
 		return LeaseResult{}, err
 	}
 	rec = hydrateLease(rec, now)
@@ -1519,7 +1519,7 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 	}
 	populateLeaseLowerFields(&rec)
 
-	updated, err := json.Marshal(rec)
+	updated, err := jsoncodec.Marshal(rec)
 	if err != nil {
 		return LeaseResult{}, err
 	}
@@ -1574,7 +1574,7 @@ func (s *Service) ReleaseLease(_ context.Context, in ReleaseLeaseInput) (LeaseRe
 		}, nil
 	}
 	var rec LeaseRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	if err := DecodeLeaseRecord(raw, &rec); err != nil {
 		return LeaseResult{}, err
 	}
 	rec = hydrateLease(rec, now)
@@ -1598,7 +1598,7 @@ func (s *Service) ReleaseLease(_ context.Context, in ReleaseLeaseInput) (LeaseRe
 	rec.ReleaseReason = reason
 	rec.ReleaseHeadSHA = headSHA
 
-	updated, err := json.Marshal(rec)
+	updated, err := jsoncodec.Marshal(rec)
 	if err != nil {
 		return LeaseResult{}, err
 	}
@@ -1657,7 +1657,7 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 	var existing LeaseRecord
 	hasExisting := false
 	if raw, err := s.leaseCol.Get([]byte(key)); err == nil && len(raw) > 0 {
-		if err := json.Unmarshal(raw, &existing); err == nil {
+		if err := DecodeLeaseRecord(raw, &existing); err == nil {
 			existing = hydrateLease(existing, now)
 			hasExisting = true
 		}
@@ -1755,7 +1755,7 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 	}
 	populateLeaseLowerFields(&rec)
 
-	raw, err := json.Marshal(rec)
+	raw, err := jsoncodec.Marshal(rec)
 	if err != nil {
 		return LeaseResult{}, err
 	}
@@ -1811,7 +1811,7 @@ func (s *Service) InspectLease(_ context.Context, resource string) (*LeaseRecord
 		return nil, nil
 	}
 	var rec LeaseRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	if err := DecodeLeaseRecord(raw, &rec); err != nil {
 		return nil, err
 	}
 	hydrated := hydrateLease(rec, now)
@@ -1883,7 +1883,7 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 		s.stats.recordFullScan()
 		_ = forEachDoc(s.leaseCol, func(_, doc []byte) error {
 			var rec LeaseRecord
-			if json.Unmarshal(doc, &rec) == nil {
+			if DecodeLeaseRecord(doc, &rec) == nil {
 				candidates = append(candidates, rec)
 			}
 			return nil
@@ -1998,7 +1998,7 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 		CreatedAt:    now.Unix(),
 		CreatedAtISO: now.Format(time.RFC3339),
 	}
-	raw, err := json.Marshal(rec)
+	raw, err := jsoncodec.Marshal(rec)
 	if err != nil {
 		s.mu.Unlock()
 		return TurnRecord{}, err
@@ -2054,7 +2054,7 @@ func (s *Service) ListTurnsAndSessions(repo, agentID, status string, sinceMinute
 	sessMap := make(map[string]*SessionSummary)
 	_ = forEachDoc(s.turnCol, func(_, doc []byte) error {
 		var rec TurnRecord
-		if err := json.Unmarshal(doc, &rec); err != nil {
+		if err := DecodeTurnRecord(doc, &rec); err != nil {
 			return nil
 		}
 		if cutoff > 0 && rec.CreatedAt < cutoff {

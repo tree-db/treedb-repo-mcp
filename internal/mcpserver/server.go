@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +21,7 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -110,31 +110,6 @@ type fileContextPathArg struct {
 	StartLine    int    `json:"start_line,omitempty"`
 	EndLine      int    `json:"end_line,omitempty"`
 	Full         bool   `json:"full,omitempty"`
-}
-
-func (a *fileContextPathArg) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return errors.New("paths item must be a string or object, got null")
-	}
-	if trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return err
-		}
-		*a = fileContextPathArg{Path: s}
-		return nil
-	}
-	if trimmed[0] == '{' {
-		type fileContextPathArgAlias fileContextPathArg
-		var obj fileContextPathArgAlias
-		if err := json.Unmarshal(trimmed, &obj); err != nil {
-			return err
-		}
-		*a = fileContextPathArg(obj)
-		return nil
-	}
-	return errors.New("paths item must be a string or object")
 }
 
 type requestAgentMeta struct {
@@ -264,10 +239,10 @@ func (s *Server) Engine() *search.Engine {
 }
 
 type rpcRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
+	JSONRPC string               `json:"jsonrpc"`
+	ID      jsoncodec.RawMessage `json:"id,omitempty"`
+	Method  string               `json:"method"`
+	Params  jsoncodec.RawMessage `json:"params,omitempty"`
 }
 
 type rpcError struct {
@@ -276,10 +251,10 @@ type rpcError struct {
 }
 
 type rpcResponse struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Result  any             `json:"result,omitempty"`
-	Error   *rpcError       `json:"error,omitempty"`
+	JSONRPC string               `json:"jsonrpc"`
+	ID      jsoncodec.RawMessage `json:"id,omitempty"`
+	Result  any                  `json:"result,omitempty"`
+	Error   *rpcError            `json:"error,omitempty"`
 }
 
 type toolDefinition struct {
@@ -289,8 +264,8 @@ type toolDefinition struct {
 }
 
 type toolCallParams struct {
-	Name      string          `json:"name"`
-	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Name      string               `json:"name"`
+	Arguments jsoncodec.RawMessage `json:"arguments,omitempty"`
 }
 
 type toolContent struct {
@@ -311,26 +286,26 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 		return nil, nil
 	}
 	var req rpcRequest
-	if err := json.Unmarshal(trimmed, &req); err != nil {
+	if err := decodeRPCRequest(trimmed, &req); err != nil {
 		resp := rpcResponse{
 			JSONRPC: "2.0",
-			ID:      json.RawMessage("null"),
+			ID:      jsoncodec.RawMessage("null"),
 			Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
 		}
-		return json.Marshal(resp)
+		return jsoncodec.Marshal(resp)
 	}
 	isNotification := len(bytes.TrimSpace(req.ID)) == 0
 	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
 		id := req.ID
 		if len(bytes.TrimSpace(id)) == 0 {
-			id = json.RawMessage("null")
+			id = jsoncodec.RawMessage("null")
 		}
 		resp := rpcResponse{
 			JSONRPC: "2.0",
 			ID:      id,
 			Error:   &rpcError{Code: -32600, Message: `invalid request: jsonrpc must be "2.0" and method is required`},
 		}
-		return json.Marshal(resp)
+		return jsoncodec.Marshal(resp)
 	}
 
 	var result any
@@ -339,16 +314,8 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 	switch req.Method {
 	case "initialize":
 		proto := "2025-03-26"
-		var initParams struct {
-			ProtocolVersion string `json:"protocolVersion"`
-			ClientInfo      *struct {
-				Name    string `json:"name"`
-				Version string `json:"version"`
-				Model   string `json:"model,omitempty"`
-			} `json:"clientInfo,omitempty"`
-			Meta map[string]any `json:"_meta,omitempty"`
-		}
-		if len(req.Params) > 0 && json.Unmarshal(req.Params, &initParams) == nil {
+		var initParams initializeParams
+		if len(req.Params) > 0 && decodeInitializeParams(req.Params, &initParams) == nil {
 			switch initParams.ProtocolVersion {
 			case "2025-06-18", "2025-03-26", "2024-11-05":
 				proto = initParams.ProtocolVersion
@@ -404,7 +371,7 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 		result = map[string]any{"tools": toolDefinitions(s.hasAnyEmbedder(), s.memoryOnly, s.isCodeOnly(ctx), s.multiMode)}
 	case "tools/call":
 		var params toolCallParams
-		if err := json.Unmarshal(req.Params, &params); err != nil {
+		if err := decodeToolCallParams(req.Params, &params); err != nil {
 			rErr = &rpcError{Code: -32602, Message: "invalid tools/call params: " + err.Error()}
 		} else {
 			result = s.dispatchTool(ctx, params.Name, params.Arguments)
@@ -425,7 +392,7 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 		Result:  result,
 		Error:   rErr,
 	}
-	return json.Marshal(resp)
+	return jsoncodec.Marshal(resp)
 }
 
 func (s *Server) serverInstructions() string {
@@ -458,9 +425,9 @@ func (s *Server) serverInstructionsFor(ctx context.Context) string {
 		"For Multi-Agent Coordination & Presence: call register_turn(status=\"working\", ...) ONCE when starting an autonomous task/run (and optionally at major milestones) so /dashboard shows you as Active Now, and call register_turn(status=\"done\"|\"idle\"|\"blocked\"|\"failed\", ...) ONCE when the autonomous run finishes or hands control back to the user. Do NOT call register_turn on every model wakeup, micro-step, or CI/timer poll (stay working while waiting on CI/builds/tests/subagents; harness hooks and normal MCP tool calls keep presence warm at zero extra tokens). Use agent_activity to inspect active/inactive peers, leases, and inbox, agent_message (send/inbox/ack/wait) for direct or '*' broadcast push messages, and optional agent_lease (acquire/heartbeat/release/override) to claim PRs/issues/paths with TTL heartbeats, path-overlap checks, monotonic fence_token, and audited overrides."
 }
 
-func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMessage) toolCallResult {
+func (s *Server) dispatchTool(ctx context.Context, name string, args jsoncodec.RawMessage) toolCallResult {
 	if len(bytes.TrimSpace(args)) == 0 {
-		args = json.RawMessage("{}")
+		args = jsoncodec.RawMessage("{}")
 	}
 	start := time.Now()
 	res := s.dispatchToolInner(ctx, name, args)
@@ -469,7 +436,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 	return res
 }
 
-func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json.RawMessage, res toolCallResult, dur time.Duration) {
+func (s *Server) recordToolTelemetry(ctx context.Context, name string, args jsoncodec.RawMessage, res toolCallResult, dur time.Duration) {
 	if s.dynCtrl == nil {
 		return
 	}
@@ -509,24 +476,8 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 			meta.Model = bound.Model
 		}
 	}
-	var peek struct {
-		Repo          string   `json:"repo"`
-		Repos         []string `json:"repos"`
-		TargetRepo    string   `json:"target_repo"`
-		GitHubRepo    string   `json:"github_repo"`
-		Mode          string   `json:"mode"`
-		Query         string   `json:"query"`
-		Phrase        string   `json:"phrase"`
-		Name          string   `json:"name"`
-		AgentID       string   `json:"agent_id"`
-		FromAgentID   string   `json:"from_agent_id"`
-		SourceAgentID string   `json:"source_agent_id"`
-		SessionID     string   `json:"session_id"`
-		Host          string   `json:"host"`
-		AddedBy       string   `json:"added_by"`
-		Model         string   `json:"model"`
-	}
-	_ = json.Unmarshal(args, &peek)
+	var peek telemetryArgPeek
+	_ = decodeTelemetryArgPeek(args, &peek)
 	agentID := meta.AgentID
 	if agentID == "" {
 		agentID = peek.AgentID
@@ -592,24 +543,13 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 	if res.IsError && respText != "" {
 		errMsg = respText
 	} else if !res.IsError && respText != "" {
-		var outPeek struct {
-			Mode     string            `json:"mode"`
-			Hits     []json.RawMessage `json:"hits"`
-			Symbols  []json.RawMessage `json:"symbols"`
-			Memories []json.RawMessage `json:"memories"`
-			Notes    []string          `json:"notes"`
-			Stats    *struct {
-				Truncated bool `json:"truncated"`
-			} `json:"stats"`
-		}
-		if json.Unmarshal([]byte(respText), &outPeek) == nil {
-			hits = len(outPeek.Hits) + len(outPeek.Symbols) + len(outPeek.Memories)
+		var outPeek telemetryOutPeek
+		if decodeTelemetryOutPeek([]byte(respText), &outPeek) == nil {
+			hits = outPeek.HitCount
 			if outPeek.Mode != "" {
 				actualMode = outPeek.Mode
 			}
-			if outPeek.Stats != nil {
-				truncated = outPeek.Stats.Truncated
-			}
+			truncated = outPeek.Truncated
 			for _, n := range outPeek.Notes {
 				if strings.Contains(n, "backfill") || strings.Contains(n, "fallback") || strings.Contains(n, "postfiltered") {
 					fallbackNote = n
@@ -658,7 +598,7 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 	})
 }
 
-func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.RawMessage) toolCallResult {
+func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsoncodec.RawMessage) toolCallResult {
 	if s.memoryOnly {
 		if !isMemoryOnlyTool(name) {
 			return errToolResult(fmt.Sprintf("tool %q is unavailable in memory-serve mode", name))
@@ -683,7 +623,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 			return errToolResult("register_repo is only available on a live multi-repo daemon")
 		}
 		var req daemon.RegisterRepoRequest
-		if err := json.Unmarshal(args, &req); err != nil {
+		if err := daemon.DecodeRegisterRepoRequest(args, &req); err != nil {
 			return errToolResult("invalid arguments for register_repo: " + err.Error())
 		}
 		if req.AddedBy == "" {
@@ -699,12 +639,8 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if s.dynCtrl == nil {
 			return errToolResult("remove_repo is only available on a live multi-repo daemon")
 		}
-		var params struct {
-			Repo       string `json:"repo"`
-			Force      bool   `json:"force,omitempty"`
-			DeleteData bool   `json:"delete_data,omitempty"`
-		}
-		if err := json.Unmarshal(args, &params); err != nil {
+		var params removeRepoParams
+		if err := decodeRemoveRepoParams(args, &params); err != nil {
 			return errToolResult("invalid arguments for remove_repo: " + err.Error())
 		}
 		if strings.TrimSpace(params.Repo) == "" {
@@ -721,7 +657,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 
 	case "register_turn":
 		var input telemetry.TurnInput
-		if err := json.Unmarshal(args, &input); err != nil {
+		if err := telemetry.DecodeTurnInput(args, &input); err != nil {
 			return errToolResult("invalid arguments for register_turn: " + err.Error())
 		}
 		meta := agentMetaFromContext(ctx)
@@ -765,27 +701,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		return jsonToolResult(rec)
 
 	case "agent_activity":
-		var params struct {
-			AgentID         string `json:"agent_id"`
-			SessionID       string `json:"session_id"`
-			Host            string `json:"host"`
-			Client          string `json:"client"`
-			Repo            string `json:"repo"`
-			Branch          string `json:"branch"`
-			TaskRef         string `json:"task_ref"`
-			Status          string `json:"status"`
-			State           string `json:"state"`
-			Summary         string `json:"summary"`
-			ParentSessionID string `json:"parent_session_id"`
-			ParentAgentID   string `json:"parent_agent_id"`
-			SubagentRole    string `json:"subagent_role"`
-			Heartbeat       bool   `json:"heartbeat"`
-			SinceMinutes    int    `json:"since_minutes"`
-			IncludeStale    *bool  `json:"include_stale"`
-			Limit           int    `json:"limit"`
-		}
+		var params agentActivityParams
 		if len(bytes.TrimSpace(args)) > 0 {
-			if err := json.Unmarshal(args, &params); err != nil {
+			if err := decodeAgentActivityParams(args, &params); err != nil {
 				return errToolResult("invalid arguments for agent_activity: " + err.Error())
 			}
 		}
@@ -951,27 +869,8 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		return jsonToolResult(resp)
 
 	case "agent_message":
-		var params struct {
-			Action         string   `json:"action"`
-			FromAgentID    string   `json:"from_agent_id"`
-			ToAgentID      string   `json:"to_agent_id"`
-			AgentID        string   `json:"agent_id"`
-			Subject        string   `json:"subject"`
-			Body           string   `json:"body"`
-			Repo           string   `json:"repo"`
-			TaskRef        string   `json:"task_ref"`
-			ThreadID       string   `json:"thread_id"`
-			Priority       string   `json:"priority"`
-			TTLSec         int64    `json:"ttl_sec"`
-			UnreadOnly     *bool    `json:"unread_only"`
-			IncludeExpired bool     `json:"include_expired"`
-			Limit          int      `json:"limit"`
-			MessageID      string   `json:"message_id"`
-			MessageIDs     []string `json:"message_ids"`
-			TimeoutSec     int      `json:"timeout_sec"`
-			AfterID        string   `json:"after_id"`
-		}
-		if err := json.Unmarshal(args, &params); err != nil {
+		var params agentMessageParams
+		if err := decodeAgentMessageParams(args, &params); err != nil {
 			return errToolResult("invalid arguments for agent_message: " + err.Error())
 		}
 		meta := agentMetaFromContext(ctx)
@@ -1086,27 +985,8 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		}
 
 	case "agent_lease":
-		var params struct {
-			Action      string   `json:"action"`
-			Resource    string   `json:"resource"`
-			Repo        string   `json:"repo"`
-			AgentID     string   `json:"agent_id"`
-			SessionID   string   `json:"session_id"`
-			Host        string   `json:"host"`
-			LeaseID     string   `json:"lease_id"`
-			Branch      string   `json:"branch"`
-			TaskRef     string   `json:"task_ref"`
-			Summary     string   `json:"summary"`
-			OwnedPaths  []string `json:"owned_paths"`
-			TTLSec      int64    `json:"ttl_sec"`
-			Reason      string   `json:"reason"`
-			HeadSHA     string   `json:"head_sha"`
-			Force       bool     `json:"force"`
-			ReleaseOnly bool     `json:"release_only"`
-			Status      string   `json:"status"`
-			Limit       int      `json:"limit"`
-		}
-		if err := json.Unmarshal(args, &params); err != nil {
+		var params agentLeaseParams
+		if err := decodeAgentLeaseParams(args, &params); err != nil {
 			return errToolResult("invalid arguments for agent_lease: " + err.Error())
 		}
 		meta := agentMetaFromContext(ctx)
@@ -1216,11 +1096,11 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 
 	case "search":
 		var sel repoSelector
-		if err := json.Unmarshal(args, &sel); err != nil {
+		if err := decodeRepoSelector(args, &sel); err != nil {
 			return errToolResult("invalid arguments for search: " + err.Error())
 		}
 		var opts search.UnifiedOptions
-		if err := json.Unmarshal(args, &opts); err != nil {
+		if err := search.DecodeUnifiedOptions(args, &opts); err != nil {
 			return errToolResult("invalid arguments for search: " + err.Error())
 		}
 		targets, err := s.resolveSearchTargets(sel)
@@ -1238,11 +1118,11 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 
 	case "search_code":
 		var sel repoSelector
-		if err := json.Unmarshal(args, &sel); err != nil {
+		if err := decodeRepoSelector(args, &sel); err != nil {
 			return errToolResult("invalid arguments for search_code: " + err.Error())
 		}
 		var opts search.CodeOptions
-		if err := json.Unmarshal(args, &opts); err != nil {
+		if err := search.DecodeCodeOptions(args, &opts); err != nil {
 			return errToolResult("invalid arguments for search_code: " + err.Error())
 		}
 		if strings.TrimSpace(opts.ResponseMode) == "" && !opts.Explain {
@@ -1279,11 +1159,11 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 
 	case "search_github":
 		var sel repoSelector
-		if err := json.Unmarshal(args, &sel); err != nil {
+		if err := decodeRepoSelector(args, &sel); err != nil {
 			return errToolResult("invalid arguments for search_github: " + err.Error())
 		}
 		var opts search.GitHubOptions
-		if err := json.Unmarshal(args, &opts); err != nil {
+		if err := search.DecodeGitHubOptions(args, &opts); err != nil {
 			return errToolResult("invalid arguments for search_github: " + err.Error())
 		}
 		targets, err := s.resolveSearchTargets(sel)
@@ -1301,11 +1181,11 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 
 	case "phrase_search":
 		var sel repoSelector
-		if err := json.Unmarshal(args, &sel); err != nil {
+		if err := decodeRepoSelector(args, &sel); err != nil {
 			return errToolResult("invalid arguments for phrase_search: " + err.Error())
 		}
 		var opts search.PhraseOptions
-		if err := json.Unmarshal(args, &opts); err != nil {
+		if err := search.DecodePhraseOptions(args, &opts); err != nil {
 			return errToolResult("invalid arguments for phrase_search: " + err.Error())
 		}
 		if strings.TrimSpace(opts.ResponseMode) == "" && !opts.Explain {
@@ -1335,11 +1215,11 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 
 	case "find_symbol":
 		var sel repoSelector
-		if err := json.Unmarshal(args, &sel); err != nil {
+		if err := decodeRepoSelector(args, &sel); err != nil {
 			return errToolResult("invalid arguments for find_symbol: " + err.Error())
 		}
 		var opts search.SymbolOptions
-		if err := json.Unmarshal(args, &opts); err != nil {
+		if err := search.DecodeSymbolOptions(args, &opts); err != nil {
 			return errToolResult("invalid arguments for find_symbol: " + err.Error())
 		}
 		if opts.TopK == 0 && (strings.TrimSpace(opts.Name) != "" || strings.TrimSpace(opts.Query) != "" || len(opts.Names) > 0) {
@@ -1365,11 +1245,11 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 
 	case "code_graph":
 		var sel repoSelector
-		if err := json.Unmarshal(args, &sel); err != nil {
+		if err := decodeRepoSelector(args, &sel); err != nil {
 			return errToolResult("invalid arguments for code_graph: " + err.Error())
 		}
 		var opts search.CodeGraphOptions
-		if err := json.Unmarshal(args, &opts); err != nil {
+		if err := search.DecodeCodeGraphOptions(args, &opts); err != nil {
 			return errToolResult("invalid arguments for code_graph: " + err.Error())
 		}
 		if opts.TopK == 0 {
@@ -1391,17 +1271,8 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		return jsonToolResult(res)
 
 	case "get_file_context":
-		var params struct {
-			Repo         string               `json:"repo,omitempty"`
-			Ref          string               `json:"ref,omitempty"`
-			Path         string               `json:"path,omitempty"`
-			Paths        []fileContextPathArg `json:"paths,omitempty"`
-			ChunkOrdinal *int                 `json:"chunk_ordinal,omitempty"`
-			StartLine    int                  `json:"start_line,omitempty"`
-			EndLine      int                  `json:"end_line,omitempty"`
-			Full         bool                 `json:"full,omitempty"`
-		}
-		if err := json.Unmarshal(args, &params); err != nil {
+		var params getFileContextParams
+		if err := decodeGetFileContextParams(args, &params); err != nil {
 			return errToolResult("invalid arguments for get_file_context: " + err.Error())
 		}
 		hasPath := strings.TrimSpace(params.Path) != ""
@@ -1489,14 +1360,8 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		return jsonToolResult(ctxResp)
 
 	case "get_github_thread":
-		var params struct {
-			Repo        string `json:"repo,omitempty"`
-			Number      int    `json:"number"`
-			ExcludeBots bool   `json:"exclude_bots,omitempty"`
-			Offset      int    `json:"offset,omitempty"`
-			Limit       int    `json:"limit,omitempty"`
-		}
-		if err := json.Unmarshal(args, &params); err != nil {
+		var params getGitHubThreadParams
+		if err := decodeGetGitHubThreadParams(args, &params); err != nil {
 			return errToolResult("invalid arguments for get_github_thread: " + err.Error())
 		}
 		target, err := s.resolveOneTarget(params.Repo)
@@ -1513,17 +1378,15 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		return jsonToolResult(thread)
 
 	case "memory_retain":
-		var sel struct {
-			Repo string `json:"repo,omitempty"`
-		}
-		if err := json.Unmarshal(args, &sel); err != nil {
+		repoName, err := decodeRepoOnly(args)
+		if err != nil {
 			return errToolResult("invalid arguments for memory_retain: " + err.Error())
 		}
 		var input memory.RetainInput
-		if err := json.Unmarshal(args, &input); err != nil {
+		if err := memory.DecodeRetainInput(args, &input); err != nil {
 			return errToolResult("invalid arguments for memory_retain: " + err.Error())
 		}
-		target, err := s.resolveMemoryTarget(sel.Repo, input.Namespace)
+		target, err := s.resolveMemoryTarget(repoName, input.Namespace)
 		if err != nil {
 			return errToolResult(err.Error())
 		}
@@ -1544,11 +1407,11 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 
 	case "memory_recall":
 		var sel repoSelector
-		if err := json.Unmarshal(args, &sel); err != nil {
+		if err := decodeRepoSelector(args, &sel); err != nil {
 			return errToolResult("invalid arguments for memory_recall: " + err.Error())
 		}
 		var opts memory.RecallOptions
-		if err := json.Unmarshal(args, &opts); err != nil {
+		if err := memory.DecodeRecallOptions(args, &opts); err != nil {
 			return errToolResult("invalid arguments for memory_recall: " + err.Error())
 		}
 		targets, err := s.resolveMemorySearchTargets(sel, opts.Namespace)
@@ -1562,17 +1425,15 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		return jsonToolResult(res)
 
 	case "memory_invalidate":
-		var sel struct {
-			Repo string `json:"repo,omitempty"`
-		}
-		if err := json.Unmarshal(args, &sel); err != nil {
+		repoName, err := decodeRepoOnly(args)
+		if err != nil {
 			return errToolResult("invalid arguments for memory_invalidate: " + err.Error())
 		}
 		var input memory.InvalidateInput
-		if err := json.Unmarshal(args, &input); err != nil {
+		if err := memory.DecodeInvalidateInput(args, &input); err != nil {
 			return errToolResult("invalid arguments for memory_invalidate: " + err.Error())
 		}
-		target, err := s.resolveMemoryTarget(sel.Repo, "")
+		target, err := s.resolveMemoryTarget(repoName, "")
 		if err != nil {
 			return errToolResult(err.Error())
 		}
@@ -1589,17 +1450,15 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		return jsonToolResult(mv)
 
 	case "memory_link":
-		var sel struct {
-			Repo string `json:"repo,omitempty"`
-		}
-		if err := json.Unmarshal(args, &sel); err != nil {
+		repoName, err := decodeRepoOnly(args)
+		if err != nil {
 			return errToolResult("invalid arguments for memory_link: " + err.Error())
 		}
 		var input memory.LinkInput
-		if err := json.Unmarshal(args, &input); err != nil {
+		if err := memory.DecodeLinkInput(args, &input); err != nil {
 			return errToolResult("invalid arguments for memory_link: " + err.Error())
 		}
-		target, err := s.resolveMemoryTarget(sel.Repo, input.Namespace)
+		target, err := s.resolveMemoryTarget(repoName, input.Namespace)
 		if err != nil {
 			return errToolResult(err.Error())
 		}
@@ -1620,11 +1479,11 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 
 	case "memory_graph":
 		var sel repoSelector
-		if err := json.Unmarshal(args, &sel); err != nil {
+		if err := decodeRepoSelector(args, &sel); err != nil {
 			return errToolResult("invalid arguments for memory_graph: " + err.Error())
 		}
 		var opts memory.GraphQueryOptions
-		if err := json.Unmarshal(args, &opts); err != nil {
+		if err := memory.DecodeGraphQueryOptions(args, &opts); err != nil {
 			return errToolResult("invalid arguments for memory_graph: " + err.Error())
 		}
 		targets, err := s.resolveMemorySearchTargets(sel, opts.Namespace)
@@ -1638,17 +1497,15 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		return jsonToolResult(res)
 
 	case "memory_handoff":
-		var sel struct {
-			Repo string `json:"repo,omitempty"`
-		}
-		if err := json.Unmarshal(args, &sel); err != nil {
+		repoName, err := decodeRepoOnly(args)
+		if err != nil {
 			return errToolResult("invalid arguments for memory_handoff: " + err.Error())
 		}
 		var input memory.HandoffInput
-		if err := json.Unmarshal(args, &input); err != nil {
+		if err := memory.DecodeHandoffInput(args, &input); err != nil {
 			return errToolResult("invalid arguments for memory_handoff: " + err.Error())
 		}
-		target, err := s.resolveMemoryTarget(sel.Repo, input.Namespace)
+		target, err := s.resolveMemoryTarget(repoName, input.Namespace)
 		if err != nil {
 			return errToolResult(err.Error())
 		}
@@ -1669,11 +1526,11 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 
 	case "memory_pack":
 		var sel repoSelector
-		if err := json.Unmarshal(args, &sel); err != nil {
+		if err := decodeRepoSelector(args, &sel); err != nil {
 			return errToolResult("invalid arguments for memory_pack: " + err.Error())
 		}
 		var opts memory.PackOptions
-		if err := json.Unmarshal(args, &opts); err != nil {
+		if err := memory.DecodePackOptions(args, &opts); err != nil {
 			return errToolResult("invalid arguments for memory_pack: " + err.Error())
 		}
 		targets, err := s.resolveMemorySearchTargets(sel, opts.Namespace)
@@ -1687,15 +1544,12 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		return jsonToolResult(res)
 
 	case "memory_consolidate":
-		var sel struct {
-			Repo                  string `json:"repo,omitempty"`
-			IncludeTurnPromotions *bool  `json:"include_turn_promotions,omitempty"`
-		}
-		if err := json.Unmarshal(args, &sel); err != nil {
+		var sel memoryConsolidateSel
+		if err := decodeMemoryConsolidateSel(args, &sel); err != nil {
 			return errToolResult("invalid arguments for memory_consolidate: " + err.Error())
 		}
 		var opts memory.ConsolidateOptions
-		if err := json.Unmarshal(args, &opts); err != nil {
+		if err := memory.DecodeConsolidateOptions(args, &opts); err != nil {
 			return errToolResult("invalid arguments for memory_consolidate: " + err.Error())
 		}
 		target, err := s.resolveMemoryTarget(sel.Repo, opts.Namespace)
@@ -1750,7 +1604,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 			}
 			res, syncErr := s.multiCtrl.TriggerSyncAll(ctx, doRepo, doGitHub, doMaintain)
 			if syncErr != nil {
-				raw, _ := json.MarshalIndent(res, "", "  ")
+				raw, _ := jsoncodec.MarshalIndent(res, "", "  ")
 				return toolCallResult{
 					Content: []toolContent{{Type: "text", Text: fmt.Sprintf("sync completed with errors: %v\n%s", syncErr, string(raw))}},
 					IsError: true,
@@ -1767,7 +1621,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		}
 		res, err := target.Ctrl.TriggerSync(ctx, doRepo, doGitHub, doMaintain)
 		if err != nil {
-			raw, _ := json.MarshalIndent(res, "", "  ")
+			raw, _ := jsoncodec.MarshalIndent(res, "", "  ")
 			return toolCallResult{
 				Content: []toolContent{{Type: "text", Text: fmt.Sprintf("sync completed with errors: %v\n%s", err, string(raw))}},
 				IsError: true,
@@ -1776,14 +1630,12 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		return jsonToolResult(res)
 
 	case "status":
-		var params struct {
-			Repo string `json:"repo,omitempty"`
-		}
-		if err := json.Unmarshal(args, &params); err != nil {
+		repoName, err := decodeRepoOnly(args)
+		if err != nil {
 			return errToolResult("invalid arguments for status: " + err.Error())
 		}
-		if strings.TrimSpace(params.Repo) != "" {
-			target, err := s.resolveOneTarget(params.Repo)
+		if strings.TrimSpace(repoName) != "" {
+			target, err := s.resolveOneTarget(repoName)
 			if err != nil {
 				return errToolResult(err.Error())
 			}
@@ -1941,7 +1793,7 @@ func compactCodeGraphForMCP(resp *search.CodeGraphResponse, hasRef bool, multiMo
 
 func jsonToolResult(v any) toolCallResult {
 	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
+	enc := jsoncodec.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
 		return errToolResult("encode result: " + err.Error())
@@ -1989,10 +1841,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
-		resp := rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "empty request body"}}
+		resp := rpcResponse{JSONRPC: "2.0", ID: jsoncodec.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "empty request body"}}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(resp)
+		_ = jsoncodec.NewEncoder(w).Encode(resp)
 		return
 	}
 	reqCtx := r.Context()
@@ -2003,12 +1855,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reqCtx = withCodeOnly(reqCtx, true)
 	}
 	mcpSess := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
-	var methodPeek struct {
-		Method string `json:"method"`
-	}
-	_ = json.Unmarshal(body, &methodPeek)
 	assignedSess := ""
-	if methodPeek.Method == "initialize" && mcpSess == "" {
+	if decodeRPCMethodPeek(body) == "initialize" && mcpSess == "" {
 		mcpSess = newMCPSessionID()
 		assignedSess = mcpSess
 	}
@@ -2128,17 +1976,14 @@ func RunStdioProxyWithCodeOnly(ctx context.Context, sockPath string, autoStartAr
 			req.Header.Set("X-TreeDB-Code-Only", "1")
 		}
 		writeProxyErr := func(msg string) error {
-			var peek struct {
-				ID json.RawMessage `json:"id"`
-			}
-			if json.Unmarshal(line, &peek) == nil && len(bytes.TrimSpace(peek.ID)) == 0 {
+			id, idErr := decodeRPCIDPeek(line)
+			if idErr == nil && len(bytes.TrimSpace(id)) == 0 {
 				return nil // notification
 			}
-			id := peek.ID
 			if len(bytes.TrimSpace(id)) == 0 {
-				id = json.RawMessage("null")
+				id = jsoncodec.RawMessage("null")
 			}
-			b, _ := json.Marshal(rpcResponse{
+			b, _ := jsoncodec.Marshal(rpcResponse{
 				JSONRPC: "2.0",
 				ID:      id,
 				Error:   &rpcError{Code: -32000, Message: msg},

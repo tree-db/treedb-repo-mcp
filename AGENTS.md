@@ -9,6 +9,13 @@
   - `commitOverlayCache` (`<= 500` changed git files, `<= 32 MiB` aggregate delta, LRU `16` commits) for unindexed `ref=<sha>` git diffs.
   - `syncStateCache` (2 tiny watermark records) and bounded query-embedding LRU.
 
+## JSON Policy (Mandatory)
+
+- **NEVER** import stdlib `"encoding/json"` in non-test production Go files under `internal/` or `cmd/` (test files `*_test.go` may import it strictly as a test oracle).
+- **Exclusive JSON decoding:** Use **`github.com/buger/jsonparser`** (via `internal/jsoncodec` decode helpers) **exclusively for all JSON decoding** in production code. Do NOT use `encoding/json` or `goccy/go-json` decoding (`Unmarshal*`, `NewDecoder`, `Decoder`).
+- **Exclusive JSON encoding:** Use **`internal/jsoncodec`** (`Marshal`, `MarshalIndent`, `NewEncoder`, `Indent`, `Compact`, `RawMessage`, backed by `github.com/goccy/go-json`) **exclusively for all JSON encoding**. Only `internal/jsoncodec/encode.go` may import `"github.com/goccy/go-json"` directly.
+- **CI enforcement:** Permanently enforced by `TestEnforceJSONPolicyAST` in `internal/jsoncodec/json_policy_test.go`.
+
 ## Build & Test Conventions
 
 - Always pass `GOWORK=off` when running `go test`, `go vet`, or `go build` in this repo.

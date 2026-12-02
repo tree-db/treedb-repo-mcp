@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -33,7 +34,9 @@ func TestDoGraphQLRetriesTruncatedEnvelope(t *testing.T) {
 		} `json:"viewer"`
 	}
 	var stats GitHubSyncStats
-	if err := client.doGraphQL(context.Background(), "query { viewer { login } }", nil, &out, &stats); err != nil {
+	if err := client.doGraphQL(context.Background(), "query { viewer { login } }", nil, func(data []byte) error {
+		return json.Unmarshal(data, &out)
+	}, &stats); err != nil {
 		t.Fatalf("doGraphQL failed after retry: %v", err)
 	}
 	if out.Viewer.Login != "snissn" || attempts.Load() != 2 {

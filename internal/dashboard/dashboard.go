@@ -4,7 +4,6 @@ import (
 	"context"
 	_ "embed"
 	"encoding/csv"
-	"encoding/json"
 	"io"
 	"net/http"
 	"sort"
@@ -13,10 +12,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/buger/jsonparser"
 	"github.com/snissn/compress/gzip"
 
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
@@ -338,7 +339,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_ = jsoncodec.NewEncoder(w).Encode(v)
 }
 
 func parseWindowParam(raw string) (string, time.Duration) {
@@ -854,8 +855,13 @@ func (h *Handler) handleRegisterRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	body, err := jsoncodec.ReadAllAndTrim(r.Body, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
 	var req daemon.RegisterRepoRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := daemon.DecodeRegisterRepoRequest(body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
 		return
 	}
@@ -895,11 +901,26 @@ func (h *Handler) handlePinRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	var req struct {
-		Repo   string `json:"repo"`
-		Pinned bool   `json:"pinned"`
+	body, err := jsoncodec.ReadAllAndTrim(r.Body, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var req struct {
+		Repo   string
+		Pinned bool
+	}
+	var scratch []byte
+	if err := jsoncodec.DecodeObjectStrict(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		var fErr error
+		switch string(key) {
+		case "repo":
+			req.Repo, fErr = jsoncodec.String(val, dt, &scratch)
+		case "pinned":
+			req.Pinned, fErr = jsoncodec.Bool(val, dt)
+		}
+		return fErr
+	}); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
 		return
 	}
@@ -916,10 +937,23 @@ func (h *Handler) handleSyncRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	var req struct {
-		Repo string `json:"repo"`
+	body, err := jsoncodec.ReadAllAndTrim(r.Body, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var req struct {
+		Repo string
+	}
+	var scratch []byte
+	if err := jsoncodec.DecodeObjectStrict(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		if string(key) == "repo" {
+			var fErr error
+			req.Repo, fErr = jsoncodec.String(val, dt, &scratch)
+			return fErr
+		}
+		return nil
+	}); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
 		return
 	}
@@ -1114,19 +1148,50 @@ func (h *Handler) handleListMemories(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleRetainMemory(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	var req struct {
-		Repo               string   `json:"repo"`
-		Namespace          string   `json:"namespace"`
-		Kind               string   `json:"kind"`
-		Tier               string   `json:"tier"`
-		Title              string   `json:"title"`
-		Body               string   `json:"body"`
-		Tags               []string `json:"tags"`
-		LinkedPaths        []string `json:"linked_paths"`
-		LinkedSymbols      []string `json:"linked_symbols"`
-		VerificationStatus string   `json:"verification_status"`
+	body, err := jsoncodec.ReadAllAndTrim(r.Body, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var req struct {
+		Repo               string
+		Namespace          string
+		Kind               string
+		Tier               string
+		Title              string
+		Body               string
+		Tags               []string
+		LinkedPaths        []string
+		LinkedSymbols      []string
+		VerificationStatus string
+	}
+	var scratch []byte
+	if err := jsoncodec.DecodeObjectStrict(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		var fErr error
+		switch string(key) {
+		case "repo":
+			req.Repo, fErr = jsoncodec.String(val, dt, &scratch)
+		case "namespace":
+			req.Namespace, fErr = jsoncodec.String(val, dt, &scratch)
+		case "kind":
+			req.Kind, fErr = jsoncodec.String(val, dt, &scratch)
+		case "tier":
+			req.Tier, fErr = jsoncodec.String(val, dt, &scratch)
+		case "title":
+			req.Title, fErr = jsoncodec.String(val, dt, &scratch)
+		case "body":
+			req.Body, fErr = jsoncodec.String(val, dt, &scratch)
+		case "tags":
+			req.Tags, fErr = jsoncodec.StringSlice(val, dt, &scratch)
+		case "linked_paths":
+			req.LinkedPaths, fErr = jsoncodec.StringSlice(val, dt, &scratch)
+		case "linked_symbols":
+			req.LinkedSymbols, fErr = jsoncodec.StringSlice(val, dt, &scratch)
+		case "verification_status":
+			req.VerificationStatus, fErr = jsoncodec.String(val, dt, &scratch)
+		}
+		return fErr
+	}); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
 		return
 	}
@@ -1165,12 +1230,29 @@ func (h *Handler) handleRetainMemory(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleVerifyMemory(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	var req struct {
-		Repo               string `json:"repo"`
-		ID                 string `json:"id"`
-		VerificationStatus string `json:"verification_status"`
+	body, err := jsoncodec.ReadAllAndTrim(r.Body, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var req struct {
+		Repo               string
+		ID                 string
+		VerificationStatus string
+	}
+	var scratch []byte
+	if err := jsoncodec.DecodeObjectStrict(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		var fErr error
+		switch string(key) {
+		case "repo":
+			req.Repo, fErr = jsoncodec.String(val, dt, &scratch)
+		case "id":
+			req.ID, fErr = jsoncodec.String(val, dt, &scratch)
+		case "verification_status":
+			req.VerificationStatus, fErr = jsoncodec.String(val, dt, &scratch)
+		}
+		return fErr
+	}); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
 		return
 	}
@@ -1193,12 +1275,29 @@ func (h *Handler) handleVerifyMemory(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleInvalidateMemory(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	var req struct {
-		Repo   string `json:"repo"`
-		ID     string `json:"id"`
-		Reason string `json:"reason"`
+	body, err := jsoncodec.ReadAllAndTrim(r.Body, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var req struct {
+		Repo   string
+		ID     string
+		Reason string
+	}
+	var scratch []byte
+	if err := jsoncodec.DecodeObjectStrict(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		var fErr error
+		switch string(key) {
+		case "repo":
+			req.Repo, fErr = jsoncodec.String(val, dt, &scratch)
+		case "id":
+			req.ID, fErr = jsoncodec.String(val, dt, &scratch)
+		case "reason":
+			req.Reason, fErr = jsoncodec.String(val, dt, &scratch)
+		}
+		return fErr
+	}); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
 		return
 	}
@@ -1221,11 +1320,26 @@ func (h *Handler) handleInvalidateMemory(w http.ResponseWriter, r *http.Request)
 
 func (h *Handler) handleConsolidateMemories(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	var req struct {
-		Repo   string `json:"repo"`
-		DryRun bool   `json:"dry_run"`
+	body, err := jsoncodec.ReadAllAndTrim(r.Body, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var req struct {
+		Repo   string
+		DryRun bool
+	}
+	var scratch []byte
+	if err := jsoncodec.DecodeObjectStrict(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		var fErr error
+		switch string(key) {
+		case "repo":
+			req.Repo, fErr = jsoncodec.String(val, dt, &scratch)
+		case "dry_run":
+			req.DryRun, fErr = jsoncodec.Bool(val, dt)
+		}
+		return fErr
+	}); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
 		return
 	}
@@ -1315,8 +1429,13 @@ func (h *Handler) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	body, err := jsoncodec.ReadAllAndTrim(r.Body, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
 	var req coord.AcquireLeaseInput
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := coord.DecodeAcquireLeaseInput(body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
 		return
 	}
@@ -1345,8 +1464,13 @@ func (h *Handler) handleOverrideLease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	body, err := jsoncodec.ReadAllAndTrim(r.Body, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
 	var req coord.OverrideLeaseInput
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := coord.DecodeOverrideLeaseInput(body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
 		return
 	}
@@ -1375,8 +1499,13 @@ func (h *Handler) handleReleaseLease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	body, err := jsoncodec.ReadAllAndTrim(r.Body, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
 	var req coord.ReleaseLeaseInput
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := coord.DecodeReleaseLeaseInput(body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
 		return
 	}
@@ -1480,8 +1609,13 @@ func (h *Handler) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	body, err := jsoncodec.ReadAllAndTrim(r.Body, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
 	var req coord.SendMessageInput
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := coord.DecodeSendMessageInput(body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
 		return
 	}
@@ -1503,8 +1637,13 @@ func (h *Handler) handleAckMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	body, err := jsoncodec.ReadAllAndTrim(r.Body, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
 	var req coord.AckInput
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := coord.DecodeAckInput(body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
 		return
 	}

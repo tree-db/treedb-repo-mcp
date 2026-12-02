@@ -2,7 +2,6 @@ package memory
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -577,7 +576,7 @@ func (s *Service) Consolidate(ctx context.Context, opts ConsolidateOptions) (Con
 		more, err := s.store.AgentMemories.ScanDocumentsAfterFunc(afterID, 256, func(dr collections.DocumentRecord) (bool, error) {
 			lastID = append(lastID[:0], dr.ID...)
 			var rec MemoryRecord
-			if json.Unmarshal(dr.Document, &rec) != nil || !rec.Active {
+			if DecodeMemoryRecord(dr.Document, &rec) != nil || !rec.Active {
 				return true, nil
 			}
 			if rec.ExpiresAt > 0 && rec.ExpiresAt <= nowUnix {
@@ -797,7 +796,7 @@ func (s *Service) UpdateVerification(ctx context.Context, id, status string) (Me
 		return MemoryView{}, fmt.Errorf("memory %q not found", id)
 	}
 	var rec MemoryRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	if err := DecodeMemoryRecord(raw, &rec); err != nil {
 		return MemoryView{}, fmt.Errorf("decode memory %q: %w", id, err)
 	}
 	rec.VerificationStatus = st

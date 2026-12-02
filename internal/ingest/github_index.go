@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -13,10 +12,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/collections/chunking"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -70,7 +71,7 @@ func prepareGHChunkSlice(ctx context.Context, st *store.Store, label string, chu
 	docs = make([][]byte, len(chunks))
 	for i := range chunks {
 		ids[i] = chunks[i].id
-		raw, mErr := json.Marshal(chunks[i].doc)
+		raw, mErr := jsoncodec.Marshal(chunks[i].doc)
 		if mErr != nil {
 			return nil, nil, nil, oversized, mErr
 		}
@@ -785,7 +786,7 @@ func gitHubItemSnapshotSHA256(it GitHubItem) string {
 		})
 		canon.Comments = cms
 	}
-	raw, _ := json.Marshal(canon)
+	raw, _ := jsoncodec.Marshal(canon)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
@@ -802,24 +803,32 @@ func parseGHItemSnapshot(raw []byte) ghItemSnapshot {
 	if len(raw) == 0 {
 		return ghItemSnapshot{}
 	}
-	var probe struct {
-		Meta struct {
-			SnapshotSHA256         string `json:"snapshot_sha256"`
-			EmbedFingerprint       string `json:"embed_fingerprint"`
-			BotConfigFingerprint   string `json:"bot_config_fingerprint"`
-			ChunkConfigFingerprint string `json:"chunk_config_fingerprint"`
-		} `json:"meta"`
-	}
-	if json.Unmarshal(raw, &probe) != nil {
+	var snap ghItemSnapshot
+	var scratch []byte
+	err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		if string(key) != "meta" || dt != jsonparser.Object {
+			return nil
+		}
+		return jsoncodec.DecodeObject(val, func(mk, mv []byte, mdt jsonparser.ValueType) error {
+			var fErr error
+			switch string(mk) {
+			case "snapshot_sha256":
+				snap.snapSHA, fErr = jsoncodec.String(mv, mdt, &scratch)
+			case "embed_fingerprint":
+				snap.embedFP, fErr = jsoncodec.String(mv, mdt, &scratch)
+			case "bot_config_fingerprint":
+				snap.botFP, fErr = jsoncodec.String(mv, mdt, &scratch)
+			case "chunk_config_fingerprint":
+				snap.chunkFP, fErr = jsoncodec.String(mv, mdt, &scratch)
+			}
+			return fErr
+		})
+	})
+	if err != nil {
 		return ghItemSnapshot{exists: true}
 	}
-	return ghItemSnapshot{
-		snapSHA: probe.Meta.SnapshotSHA256,
-		embedFP: probe.Meta.EmbedFingerprint,
-		botFP:   probe.Meta.BotConfigFingerprint,
-		chunkFP: probe.Meta.ChunkConfigFingerprint,
-		exists:  true,
-	}
+	snap.exists = true
+	return snap
 }
 
 func lookupGHItemSnapshotsBatch(st *store.Store, items []GitHubItem) []ghItemSnapshot {

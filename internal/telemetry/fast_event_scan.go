@@ -2,11 +2,53 @@ package telemetry
 
 import (
 	"bytes"
-	"encoding/json"
 	"strings"
 
 	"github.com/buger/jsonparser"
 )
+
+func decodeJSONParserInt64(raw []byte, dt jsonparser.ValueType, dst *int64) bool {
+	switch dt {
+	case jsonparser.Null:
+		*dst = 0
+		return true
+	case jsonparser.Number:
+		v, err := jsonparser.ParseInt(raw)
+		if err != nil {
+			return false
+		}
+		*dst = v
+		return true
+	default:
+		return false
+	}
+}
+
+func decodeJSONParserInt(raw []byte, dt jsonparser.ValueType, dst *int) bool {
+	var v int64
+	if !decodeJSONParserInt64(raw, dt, &v) {
+		return false
+	}
+	*dst = int(v)
+	return true
+}
+
+func decodeJSONParserBool(raw []byte, dt jsonparser.ValueType, dst *bool) bool {
+	switch dt {
+	case jsonparser.Null:
+		*dst = false
+		return true
+	case jsonparser.Boolean:
+		v, err := jsonparser.ParseBoolean(raw)
+		if err != nil {
+			return false
+		}
+		*dst = v
+		return true
+	default:
+		return false
+	}
+}
 
 func decodeJSONParserString(raw []byte, dt jsonparser.ValueType, scratch *[]byte, dst *string) bool {
 	switch dt {
@@ -70,7 +112,7 @@ func decodeJSONParserStringSlice(raw []byte, dt jsonparser.ValueType, scratch *[
 // eventOverviewDoc using github.com/buger/jsonparser (matching gomap/TreeDB's
 // hot-path JSON parser), skipping large preview/argument fields (args_sanitized,
 // response_preview, query_preview, user_agent) without reflection or double-pass
-// validation. Falls back to encoding/json.Unmarshal on any parse error.
+// validation.
 func unmarshalEventOverviewFast(data []byte, out *eventOverviewDoc) bool {
 	*out = eventOverviewDoc{}
 	var scratch []byte
@@ -101,47 +143,23 @@ func unmarshalEventOverviewFast(data []byte, out *eventOverviewDoc) bool {
 		case "model":
 			parseOK = decodeJSONParserString(value, dataType, &scratch, &out.Model)
 		case "est_req_tokens":
-			if v, pErr := jsonparser.ParseInt(value); pErr == nil {
-				out.EstReqTokens = int(v)
-			} else {
-				parseOK = false
-			}
+			parseOK = decodeJSONParserInt(value, dataType, &out.EstReqTokens)
 		case "est_resp_tokens":
-			if v, pErr := jsonparser.ParseInt(value); pErr == nil {
-				out.EstRespTokens = int(v)
-			} else {
-				parseOK = false
-			}
+			parseOK = decodeJSONParserInt(value, dataType, &out.EstRespTokens)
 		case "latency_ms":
-			if v, pErr := jsonparser.ParseInt(value); pErr == nil {
-				out.LatencyMs = v
-			} else {
-				parseOK = false
-			}
+			parseOK = decodeJSONParserInt64(value, dataType, &out.LatencyMs)
 		case "zero_hits":
-			if v, pErr := jsonparser.ParseBoolean(value); pErr == nil {
-				out.ZeroHits = v
-			} else {
-				parseOK = false
-			}
+			parseOK = decodeJSONParserBool(value, dataType, &out.ZeroHits)
 		case "fallback_note":
 			parseOK = decodeJSONParserString(value, dataType, &scratch, &out.FallbackNote)
 		case "is_error":
-			if v, pErr := jsonparser.ParseBoolean(value); pErr == nil {
-				out.IsError = v
-			} else {
-				parseOK = false
-			}
+			parseOK = decodeJSONParserBool(value, dataType, &out.IsError)
 		case "error_type":
 			parseOK = decodeJSONParserString(value, dataType, &scratch, &out.ErrorType)
 		case "error_msg":
 			parseOK = decodeJSONParserString(value, dataType, &scratch, &out.ErrorMsg)
 		case "created_at":
-			if v, pErr := jsonparser.ParseInt(value); pErr == nil {
-				out.CreatedAt = v
-			} else {
-				parseOK = false
-			}
+			parseOK = decodeJSONParserInt64(value, dataType, &out.CreatedAt)
 		case "created_at_iso":
 			parseOK = decodeJSONParserString(value, dataType, &scratch, &out.CreatedAtISO)
 		}
@@ -149,7 +167,7 @@ func unmarshalEventOverviewFast(data []byte, out *eventOverviewDoc) bool {
 	})
 	if err != nil || !parseOK {
 		*out = eventOverviewDoc{}
-		return json.Unmarshal(data, out) == nil
+		return false
 	}
 	return true
 }
@@ -190,41 +208,17 @@ func unmarshalEventSessionFast(data []byte, out *eventSessionDoc) bool {
 		case "model":
 			parseOK = decodeJSONParserString(value, dataType, &scratch, &out.Model)
 		case "est_req_tokens":
-			if v, pErr := jsonparser.ParseInt(value); pErr == nil {
-				out.EstReqTokens = int(v)
-			} else {
-				parseOK = false
-			}
+			parseOK = decodeJSONParserInt(value, dataType, &out.EstReqTokens)
 		case "est_resp_tokens":
-			if v, pErr := jsonparser.ParseInt(value); pErr == nil {
-				out.EstRespTokens = int(v)
-			} else {
-				parseOK = false
-			}
+			parseOK = decodeJSONParserInt(value, dataType, &out.EstRespTokens)
 		case "latency_ms":
-			if v, pErr := jsonparser.ParseInt(value); pErr == nil {
-				out.LatencyMs = v
-			} else {
-				parseOK = false
-			}
+			parseOK = decodeJSONParserInt64(value, dataType, &out.LatencyMs)
 		case "zero_hits":
-			if v, pErr := jsonparser.ParseBoolean(value); pErr == nil {
-				out.ZeroHits = v
-			} else {
-				parseOK = false
-			}
+			parseOK = decodeJSONParserBool(value, dataType, &out.ZeroHits)
 		case "is_error":
-			if v, pErr := jsonparser.ParseBoolean(value); pErr == nil {
-				out.IsError = v
-			} else {
-				parseOK = false
-			}
+			parseOK = decodeJSONParserBool(value, dataType, &out.IsError)
 		case "created_at":
-			if v, pErr := jsonparser.ParseInt(value); pErr == nil {
-				out.CreatedAt = v
-			} else {
-				parseOK = false
-			}
+			parseOK = decodeJSONParserInt64(value, dataType, &out.CreatedAt)
 		case "created_at_iso":
 			parseOK = decodeJSONParserString(value, dataType, &scratch, &out.CreatedAtISO)
 		}
@@ -232,7 +226,7 @@ func unmarshalEventSessionFast(data []byte, out *eventSessionDoc) bool {
 	})
 	if err != nil || !parseOK {
 		*out = eventSessionDoc{}
-		return json.Unmarshal(data, out) == nil
+		return false
 	}
 	return true
 }
@@ -264,11 +258,7 @@ func unmarshalEventTouchFast(data []byte, out *eventSessionTouchDoc) bool {
 		case "repos":
 			parseOK = decodeJSONParserStringSlice(value, dataType, &scratch, &out.Repos)
 		case "created_at":
-			if v, pErr := jsonparser.ParseInt(value); pErr == nil {
-				out.CreatedAt = v
-			} else {
-				parseOK = false
-			}
+			parseOK = decodeJSONParserInt64(value, dataType, &out.CreatedAt)
 		case "created_at_iso":
 			parseOK = decodeJSONParserString(value, dataType, &scratch, &out.CreatedAtISO)
 		}
@@ -276,7 +266,7 @@ func unmarshalEventTouchFast(data []byte, out *eventSessionTouchDoc) bool {
 	})
 	if err != nil || !parseOK {
 		*out = eventSessionTouchDoc{}
-		return json.Unmarshal(data, out) == nil
+		return false
 	}
 	return true
 }
@@ -417,7 +407,7 @@ func unmarshalEventRepoOnlyFast(data []byte, out *eventRepoOnlyDoc) bool {
 	})
 	if err != nil || !parseOK {
 		*out = eventRepoOnlyDoc{}
-		return json.Unmarshal(data, out) == nil
+		return false
 	}
 	return true
 }

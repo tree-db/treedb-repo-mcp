@@ -3,14 +3,16 @@ package search
 import (
 	"container/heap"
 	"context"
-	"encoding/json"
 	"errors"
 	"path"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/collections"
+
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
 func hasFileListFilter(opts CodeOptions) bool {
@@ -302,13 +304,29 @@ func (e *Engine) listCodeFilesWithOverlay(ctx context.Context, opts CodeOptions,
 					return true, nil
 				}
 				var meta struct {
-					SkippedReason string `json:"skipped_reason"`
-					Ext           string `json:"ext"`
-					Lang          string `json:"lang"`
-					TopDir        string `json:"top_dir"`
-					SubDir        string `json:"sub_dir"`
+					SkippedReason string
+					Ext           string
+					Lang          string
+					TopDir        string
+					SubDir        string
 				}
-				if err := json.Unmarshal(rec.Document, &meta); err != nil {
+				var scratch []byte
+				if err := jsoncodec.DecodeObject(rec.Document, func(key, val []byte, dt jsonparser.ValueType) error {
+					var fErr error
+					switch string(key) {
+					case "skipped_reason":
+						meta.SkippedReason, fErr = jsoncodec.String(val, dt, &scratch)
+					case "ext":
+						meta.Ext, fErr = jsoncodec.String(val, dt, &scratch)
+					case "lang":
+						meta.Lang, fErr = jsoncodec.String(val, dt, &scratch)
+					case "top_dir":
+						meta.TopDir, fErr = jsoncodec.String(val, dt, &scratch)
+					case "sub_dir":
+						meta.SubDir, fErr = jsoncodec.String(val, dt, &scratch)
+					}
+					return fErr
+				}); err != nil {
 					return true, nil
 				}
 				if meta.SkippedReason != "" {

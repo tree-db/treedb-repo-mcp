@@ -3,7 +3,6 @@ package localembed
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +19,10 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/buger/jsonparser"
+
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
 const (
@@ -495,7 +498,7 @@ func (m *Manager) postEmbeddings(ctx context.Context, baseURL, modelName string,
 	if spec.SendDimensions && spec.Dimensions > 0 {
 		payload["dimensions"] = spec.Dimensions
 	}
-	rawBody, err := json.Marshal(payload)
+	rawBody, err := jsoncodec.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
@@ -513,21 +516,54 @@ func (m *Manager) postEmbeddings(ctx context.Context, baseURL, modelName string,
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return nil, fmt.Errorf("localembed: HTTP %d from /v1/embeddings: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
-	var parsed struct {
-		Data []struct {
-			Index     int       `json:"index"`
-			Embedding []float32 `json:"embedding"`
-		} `json:"data"`
+	respRaw, err := jsoncodec.ReadAllAndTrim(resp.Body, 0)
+	if err != nil {
+		return nil, fmt.Errorf("localembed: read /v1/embeddings: %w", err)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	type embedRow struct {
+		Index     int
+		Embedding []float32
+	}
+	var rows []embedRow
+	if err := jsoncodec.DecodeObjectStrict(respRaw, func(key, val []byte, dt jsonparser.ValueType) error {
+		if string(key) != "data" {
+			return nil
+		}
+		if dt == jsonparser.Null {
+			return nil
+		}
+		if dt != jsonparser.Array {
+			return fmt.Errorf("expected data array, got %s", dt)
+		}
+		return jsoncodec.DecodeArray(val, func(elem []byte, elemType jsonparser.ValueType) error {
+			if elemType != jsonparser.Object {
+				return fmt.Errorf("expected embedding row object, got %s", elemType)
+			}
+			var r embedRow
+			if err := jsoncodec.DecodeObject(elem, func(k, v []byte, vdt jsonparser.ValueType) error {
+				var fErr error
+				switch string(k) {
+				case "index":
+					r.Index, fErr = jsoncodec.Int(v, vdt)
+				case "embedding":
+					r.Embedding, fErr = jsoncodec.Float32Slice(v, vdt)
+				}
+				return fErr
+			}); err != nil {
+				return err
+			}
+			rows = append(rows, r)
+			return nil
+		})
+	}); err != nil {
 		return nil, fmt.Errorf("localembed: decode /v1/embeddings: %w", err)
 	}
-	if len(parsed.Data) != len(inputs) {
-		return nil, fmt.Errorf("localembed: got %d embeddings for %d inputs", len(parsed.Data), len(inputs))
+	if len(rows) != len(inputs) {
+		return nil, fmt.Errorf("localembed: got %d embeddings for %d inputs", len(rows), len(inputs))
 	}
-	sort.Slice(parsed.Data, func(i, j int) bool { return parsed.Data[i].Index < parsed.Data[j].Index })
-	out := make([][]float32, len(parsed.Data))
-	for i, row := range parsed.Data {
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Index < rows[j].Index })
+	out := make([][]float32, len(rows))
+	for i, row := range rows {
 		vec := row.Embedding
 		if spec.Dimensions > 0 && len(vec) > spec.Dimensions {
 			vec = vec[:spec.Dimensions]

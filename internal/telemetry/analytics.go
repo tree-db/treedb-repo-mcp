@@ -1,13 +1,13 @@
 package telemetry
 
 import (
-	"encoding/json"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 )
 
@@ -192,12 +192,12 @@ func SanitizeJSONPayload(raw []byte, maxRunes int) string {
 	if trimmed == "" || trimmed == "{}" {
 		return ""
 	}
-	var parsed any
-	if err := json.Unmarshal(raw, &parsed); err != nil {
+	parsed, err := jsoncodec.DecodeAny(raw)
+	if err != nil {
 		return SanitizeTextPreview(trimmed, maxRunes)
 	}
 	sanitized := sanitizeValue(parsed, 0)
-	b, err := json.Marshal(sanitized)
+	b, err := jsoncodec.Marshal(sanitized)
 	if err != nil {
 		return ""
 	}
@@ -1175,7 +1175,7 @@ func (c *ControlStore) ListSessionCalls(sessionID string, limit int) ([]EventRec
 			c.idxStats.recordFullScan()
 			_ = forEachDoc(c.eventsCol, func(_, doc []byte) error {
 				var rec EventRecord
-				if json.Unmarshal(doc, &rec) == nil {
+				if DecodeEventRecord(doc, &rec) == nil {
 					candidates = append(candidates, rec)
 				}
 				return nil

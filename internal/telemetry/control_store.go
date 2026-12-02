@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -20,6 +19,7 @@ import (
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -187,14 +187,14 @@ type AgentSessionSummary struct {
 
 // DashboardOverview aggregates top-level fleet KPIs.
 type DashboardOverview struct {
-	ActiveAgents15m    int            `json:"active_agents_15m"`
-	ActiveAgents24h    int            `json:"active_agents_24h"`
-	Turns24h           int            `json:"turns_24h"`
-	Queries24h         int            `json:"queries_24h"`
-	Errors24h          int            `json:"errors_24h"`
-	ErrorRatePct24h    float64        `json:"error_rate_pct_24h"`
-	ZeroHitQueries24h  int            `json:"zero_hit_queries_24h"`
-	FallbackQueries24h int            `json:"fallback_queries_24h"`
+	ActiveAgents15m    int             `json:"active_agents_15m"`
+	ActiveAgents24h    int             `json:"active_agents_24h"`
+	Turns24h           int             `json:"turns_24h"`
+	Queries24h         int             `json:"queries_24h"`
+	Errors24h          int             `json:"errors_24h"`
+	ErrorRatePct24h    float64         `json:"error_rate_pct_24h"`
+	ZeroHitQueries24h  int             `json:"zero_hit_queries_24h"`
+	FallbackQueries24h int             `json:"fallback_queries_24h"`
 	P50LatencyMs24h    int64           `json:"p50_latency_ms_24h"`
 	P95LatencyMs24h    int64           `json:"p95_latency_ms_24h"`
 	TotalReqTokens24h  int64           `json:"total_req_tokens_24h"`
@@ -501,7 +501,7 @@ func (c *ControlStore) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, 
 		CreatedAt:    now.Unix(),
 		CreatedAtISO: now.Format(time.RFC3339),
 	}
-	raw, err := json.Marshal(rec)
+	raw, err := jsoncodec.Marshal(rec)
 	if err != nil {
 		return TurnRecord{}, err
 	}
@@ -598,7 +598,7 @@ func (c *ControlStore) RecordEvent(ev EventInput) error {
 		CreatedAt:          now.Unix(),
 		CreatedAtISO:       now.Format(time.RFC3339),
 	}
-	raw, err := json.Marshal(rec)
+	raw, err := jsoncodec.Marshal(rec)
 	if err != nil {
 		return err
 	}
@@ -652,7 +652,7 @@ func (c *ControlStore) touchRepoLocked(repo, agentID, tool string, now time.Time
 	var u RepoUsage
 	existing, err := c.usageCol.Get([]byte(key))
 	if err == nil && len(existing) > 0 {
-		_ = json.Unmarshal(existing, &u)
+		_ = DecodeRepoUsage(existing, &u)
 	}
 	if u.Repo == "" {
 		u.Repo = strings.TrimSpace(repo)
@@ -668,7 +668,7 @@ func (c *ControlStore) touchRepoLocked(repo, agentID, tool string, now time.Time
 	if strings.TrimSpace(tool) != "" {
 		u.LastTool = strings.TrimSpace(tool)
 	}
-	raw, err := json.Marshal(u)
+	raw, err := jsoncodec.Marshal(u)
 	if err != nil {
 		return err
 	}
@@ -720,7 +720,7 @@ func (c *ControlStore) RepoUsageMap() map[string]RepoUsage {
 	}
 	_ = forEachDoc(c.usageCol, func(id, doc []byte) error {
 		var u RepoUsage
-		if json.Unmarshal(doc, &u) == nil {
+		if DecodeRepoUsage(doc, &u) == nil {
 			out[strings.ToLower(string(id))] = u
 		}
 		return nil
@@ -838,7 +838,7 @@ func (c *ControlStore) ListTurns(filter TurnFilter) ([]TurnRecord, error) {
 		c.idxStats.recordFullScan()
 		err := forEachDoc(c.turnsCol, func(_, doc []byte) error {
 			var rec TurnRecord
-			if json.Unmarshal(doc, &rec) == nil {
+			if DecodeTurnRecord(doc, &rec) == nil {
 				candidates = append(candidates, rec)
 			}
 			return nil
@@ -1060,7 +1060,7 @@ func (c *ControlStore) ListEvents(filter EventFilter) ([]EventRecord, error) {
 			c.idxStats.recordFullScan()
 			err := forEachDoc(c.eventsCol, func(_, doc []byte) error {
 				var rec EventRecord
-				if json.Unmarshal(doc, &rec) == nil {
+				if DecodeEventRecord(doc, &rec) == nil {
 					candidates = append(candidates, rec)
 				}
 				return nil
@@ -1193,7 +1193,7 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 			Limit: maxSingleSnapshotScan,
 		}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
 			var rec TurnRecord
-			if json.Unmarshal(doc.Document, &rec) == nil {
+			if DecodeTurnRecord(doc.Document, &rec) == nil {
 				if rec.CreatedAt >= cutWindow {
 					turns = append(turns, rec)
 				}
@@ -1251,7 +1251,7 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 			c.idxStats.recordFullScan()
 			_ = forEachDoc(c.turnsCol, func(_, doc []byte) error {
 				var rec TurnRecord
-				if json.Unmarshal(doc, &rec) == nil {
+				if DecodeTurnRecord(doc, &rec) == nil {
 					if wantRepo != "" && strings.ToLower(rec.Repo) != wantRepo {
 						return nil
 					}
@@ -1364,7 +1364,7 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 				}
 				buf = raw
 				var full EventRecord
-				if json.Unmarshal(raw, &full) == nil {
+				if DecodeEventRecord(raw, &full) == nil {
 					recentEvents = append(recentEvents, full)
 				}
 			}
@@ -1393,7 +1393,7 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 			for i := 0; i < topN; i++ {
 				slot := (ringTotal - 1 - i) % eventLimit
 				var full EventRecord
-				if json.Unmarshal(ringDocs[slot], &full) == nil {
+				if DecodeEventRecord(ringDocs[slot], &full) == nil {
 					recentEvents = append(recentEvents, full)
 				}
 			}
@@ -1411,7 +1411,7 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 					}
 					buf = raw
 					var full EventRecord
-					if json.Unmarshal(raw, &full) == nil {
+					if DecodeEventRecord(raw, &full) == nil {
 						recentEvents = append(recentEvents, full)
 					}
 				}
@@ -1561,7 +1561,7 @@ func (c *ControlStore) AgentSessionSummaries(now time.Time, window time.Duration
 			Limit: maxSingleSnapshotScan,
 		}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
 			var rec TurnRecord
-			if json.Unmarshal(doc.Document, &rec) == nil && rec.CreatedAt >= cutWindow {
+			if DecodeTurnRecord(doc.Document, &rec) == nil && rec.CreatedAt >= cutWindow {
 				turns = append(turns, rec)
 			}
 			return true, nil
@@ -1617,7 +1617,7 @@ func (c *ControlStore) AgentSessionSummaries(now time.Time, window time.Duration
 			c.idxStats.recordFullScan()
 			_ = forEachDoc(c.turnsCol, func(_, doc []byte) error {
 				var rec TurnRecord
-				if json.Unmarshal(doc, &rec) == nil {
+				if DecodeTurnRecord(doc, &rec) == nil {
 					if wantRepo != "" && strings.ToLower(rec.Repo) != wantRepo {
 						return nil
 					}
@@ -1877,7 +1877,7 @@ func (c *ControlStore) Prune(now time.Time, eventRetention, turnRetention time.D
 			c.idxStats.recordFullScan()
 			_ = forEachDoc(c.eventsCol, func(id, doc []byte) error {
 				var rec EventRecord
-				if json.Unmarshal(doc, &rec) == nil && rec.CreatedAt > 0 && rec.CreatedAt < cut {
+				if DecodeEventRecord(doc, &rec) == nil && rec.CreatedAt > 0 && rec.CreatedAt < cut {
 					delIDs = append(delIDs, append([]byte(nil), id...))
 				}
 				return nil
@@ -1903,7 +1903,7 @@ func (c *ControlStore) Prune(now time.Time, eventRetention, turnRetention time.D
 			c.idxStats.recordFullScan()
 			_ = forEachDoc(c.turnsCol, func(id, doc []byte) error {
 				var rec TurnRecord
-				if json.Unmarshal(doc, &rec) == nil && rec.CreatedAt > 0 && rec.CreatedAt < cut {
+				if DecodeTurnRecord(doc, &rec) == nil && rec.CreatedAt > 0 && rec.CreatedAt < cut {
 					delIDs = append(delIDs, append([]byte(nil), id...))
 				}
 				return nil

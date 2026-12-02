@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +26,7 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest/symbols"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -284,7 +284,7 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		parentID := store.EncodeParentID(norm)
 		if raw, err := st.RepoFilesMeta.Get([]byte(parentID)); err == nil && len(raw) > 0 {
 			var m RepoFileMeta
-			if json.Unmarshal(raw, &m) == nil {
+			if decodeRepoFileMeta(raw, &m) == nil {
 				existing[norm] = m
 			}
 		}
@@ -453,7 +453,7 @@ func buildPendingSymbolAndEdgeDocs(parentID, normPath, topDir, lang string, raw 
 				ChunkOrdinal:  i,
 				ChunkKind:     chunking.KindChunk,
 			}
-			docRaw, err := json.Marshal(&doc)
+			docRaw, err := jsoncodec.Marshal(&doc)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -576,7 +576,7 @@ func buildPendingSymbolDocs(parentID, normPath, topDir, lang string, raw []byte)
 			ChunkOrdinal:  i,
 			ChunkKind:     chunking.KindChunk,
 		}
-		docRaw, err := json.Marshal(&doc)
+		docRaw, err := jsoncodec.Marshal(&doc)
 		if err != nil {
 			return nil, err
 		}
@@ -701,7 +701,7 @@ func prepareRepoBatch(ctx context.Context, st *store.Store, raw repoRawBatch, us
 			prep.docs[i] = raw.chunks[i].docRaw
 			continue
 		}
-		docRaw, err := json.Marshal(raw.chunks[i].doc)
+		docRaw, err := jsoncodec.Marshal(raw.chunks[i].doc)
 		if err != nil {
 			prep.err = err
 			return prep
@@ -1162,7 +1162,7 @@ func syncFileList(
 					UpdatedAt:  updatedAt,
 				},
 			}
-			docRaw, err := json.Marshal(&doc)
+			docRaw, err := jsoncodec.Marshal(&doc)
 			if err != nil {
 				return processedRepoFile{norm: norm, err: err}
 			}
@@ -1450,7 +1450,7 @@ func upsertRepoFileMetasBatch(st *store.Store, existingMeta map[string]RepoFileM
 	var updates []updateEntry
 	for _, m := range metas {
 		id := []byte(store.EncodeParentID(m.Path))
-		raw, err := json.Marshal(m)
+		raw, err := jsoncodec.Marshal(m)
 		if err != nil {
 			return err
 		}
@@ -1515,7 +1515,7 @@ func loadAllRepoFileMeta(st *store.Store) (map[string]RepoFileMeta, error) {
 		more, err := st.RepoFilesMeta.ScanDocumentsAfterFunc(afterID, pageSize, func(rec collections.DocumentRecord) (bool, error) {
 			lastID = append(lastID[:0], rec.ID...)
 			var m RepoFileMeta
-			if err := json.Unmarshal(rec.Document, &m); err == nil && m.Path != "" {
+			if err := decodeRepoFileMeta(rec.Document, &m); err == nil && m.Path != "" {
 				out[m.Path] = m
 			}
 			return true, nil

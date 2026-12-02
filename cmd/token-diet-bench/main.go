@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,8 +14,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/buger/jsonparser"
+
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -138,7 +140,7 @@ func percentile(vals []float64, p float64) float64 {
 // internal/mcpserver/server.go (jsonToolResult) so byte/token counts match
 // the production MCP payload delivered into an agent context window.
 func marshalMCPPayload(v any) ([]byte, error) {
-	return json.MarshalIndent(v, "", "  ")
+	return jsoncodec.MarshalIndent(v, "", "  ")
 }
 
 func isSnapshotVerified(snap *search.SnapshotInfo, expectedSHA string) bool {
@@ -782,7 +784,7 @@ func main() {
 		os.Exit(1)
 	}
 	var tasks []TaskSpec
-	if err := json.Unmarshal(rawTasks, &tasks); err != nil {
+	if err := decodeTaskSpecs(rawTasks, &tasks); err != nil {
 		fmt.Fprintf(os.Stderr, "parse tasks %s: %v\n", *tasksPath, err)
 		os.Exit(1)
 	}
@@ -808,7 +810,7 @@ func main() {
 	rep.OutJSONPath = *outJSON
 	rep.OutMDPath = *outMD
 
-	jsonBytes, err := json.MarshalIndent(rep, "", "  ")
+	jsonBytes, err := jsoncodec.MarshalIndent(rep, "", "  ")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "marshal report: %v\n", err)
 		os.Exit(1)
@@ -855,4 +857,44 @@ func main() {
 			rep.Summary.Tasks,
 		)
 	}
+}
+
+func decodeTaskSpecs(raw []byte, out *[]TaskSpec) error {
+	trimmed := bytes.TrimSpace(raw)
+	if !jsoncodec.Valid(trimmed) {
+		return jsoncodec.ErrInvalidJSON
+	}
+	var scratch []byte
+	return jsoncodec.DecodeArray(trimmed, func(elem []byte, dt jsonparser.ValueType) error {
+		if dt != jsonparser.Object {
+			return fmt.Errorf("expected task spec object, got %s", dt)
+		}
+		var ts TaskSpec
+		if err := jsoncodec.DecodeObject(elem, func(k, v []byte, vdt jsonparser.ValueType) error {
+			var fErr error
+			switch string(k) {
+			case "id":
+				ts.ID, fErr = jsoncodec.String(v, vdt, &scratch)
+			case "category":
+				ts.Category, fErr = jsoncodec.String(v, vdt, &scratch)
+			case "description":
+				ts.Description, fErr = jsoncodec.String(v, vdt, &scratch)
+			case "query":
+				ts.Query, fErr = jsoncodec.String(v, vdt, &scratch)
+			case "grep_pattern":
+				ts.GrepPattern, fErr = jsoncodec.String(v, vdt, &scratch)
+			case "expected_path":
+				ts.ExpectedPath, fErr = jsoncodec.String(v, vdt, &scratch)
+			case "ref":
+				ts.Ref, fErr = jsoncodec.String(v, vdt, &scratch)
+			case "fetch_context":
+				ts.FetchContext, fErr = jsoncodec.Bool(v, vdt)
+			}
+			return fErr
+		}); err != nil {
+			return err
+		}
+		*out = append(*out, ts)
+		return nil
+	})
 }

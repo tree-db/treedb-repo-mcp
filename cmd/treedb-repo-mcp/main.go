@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,6 +21,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/localembed"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
@@ -668,7 +668,7 @@ func runSync(args []string) error {
 	if err := st.Close(); err != nil {
 		return fmt.Errorf("close store: %w", err)
 	}
-	b, _ := json.MarshalIndent(rep, "", "  ")
+	b, _ := jsoncodec.MarshalIndent(rep, "", "  ")
 	fmt.Println(string(b))
 	return nil
 }
@@ -776,7 +776,7 @@ func printPrettyJSON(raw []byte) error {
 		return nil
 	}
 	var buf bytes.Buffer
-	if err := json.Indent(&buf, trimmed, "", "  "); err != nil {
+	if err := jsoncodec.Indent(&buf, trimmed, "", "  "); err != nil {
 		fmt.Println(string(trimmed))
 		return nil
 	}
@@ -948,7 +948,7 @@ func runQuery(args []string) error {
 		if symErr != nil {
 			return symErr
 		}
-		b, _ := json.MarshalIndent(symRes, "", "  ")
+		b, _ := jsoncodec.MarshalIndent(symRes, "", "  ")
 		fmt.Println(string(b))
 		return nil
 	default:
@@ -957,7 +957,7 @@ func runQuery(args []string) error {
 	if err != nil {
 		return err
 	}
-	b, _ := json.MarshalIndent(res, "", "  ")
+	b, _ := jsoncodec.MarshalIndent(res, "", "  ")
 	fmt.Println(string(b))
 	return nil
 }
@@ -1025,7 +1025,7 @@ func runGraph(args []string) error {
 	if err != nil {
 		return err
 	}
-	b, _ := json.MarshalIndent(res, "", "  ")
+	b, _ := jsoncodec.MarshalIndent(res, "", "  ")
 	fmt.Println(string(b))
 	return nil
 }
@@ -1058,7 +1058,7 @@ func runStatus(args []string) error {
 		} else {
 			rep = buildOfflineMultiStatus(resolved, sockPath, httpAddr)
 		}
-		b, _ := json.MarshalIndent(rep, "", "  ")
+		b, _ := jsoncodec.MarshalIndent(rep, "", "  ")
 		fmt.Println(string(b))
 		return nil
 	}
@@ -1074,7 +1074,7 @@ func runStatus(args []string) error {
 	defer st.Close()
 
 	rep := daemon.BuildStatusReport(st, nil)
-	b, _ := json.MarshalIndent(rep, "", "  ")
+	b, _ := jsoncodec.MarshalIndent(rep, "", "  ")
 	fmt.Println(string(b))
 	return nil
 }

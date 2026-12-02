@@ -3,7 +3,6 @@ package daemon
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 )
 
@@ -63,12 +63,12 @@ type cliErrorResponse struct {
 func writeCLIError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(cliErrorResponse{Error: msg})
+	_ = jsoncodec.NewEncoder(w).Encode(cliErrorResponse{Error: msg})
 }
 
 func writeCLIJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(v)
+	_ = jsoncodec.NewEncoder(w).Encode(v)
 }
 
 func (d *Daemon) handleCLIQuery(w http.ResponseWriter, r *http.Request) {
@@ -81,9 +81,13 @@ func (d *Daemon) handleCLIQuery(w http.ResponseWriter, r *http.Request) {
 		writeCLIError(w, http.StatusInternalServerError, "daemon search engine is unavailable")
 		return
 	}
+	rawBody, err := jsoncodec.ReadAllAndTrim(r.Body, maxCLIRequestBodyBytes)
+	if err != nil {
+		writeCLIError(w, http.StatusBadRequest, fmt.Sprintf("read query request JSON: %v", err))
+		return
+	}
 	var req CLIQueryRequest
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxCLIRequestBodyBytes))
-	if err := dec.Decode(&req); err != nil {
+	if err := decodeCLIQueryRequest(rawBody, &req); err != nil {
 		writeCLIError(w, http.StatusBadRequest, fmt.Sprintf("invalid query request JSON: %v", err))
 		return
 	}
@@ -228,9 +232,13 @@ func (d *Daemon) handleCLIGraph(w http.ResponseWriter, r *http.Request) {
 		writeCLIError(w, http.StatusInternalServerError, "daemon search engine is unavailable")
 		return
 	}
+	rawBody, err := jsoncodec.ReadAllAndTrim(r.Body, maxCLIRequestBodyBytes)
+	if err != nil {
+		writeCLIError(w, http.StatusBadRequest, fmt.Sprintf("read graph request JSON: %v", err))
+		return
+	}
 	var opts search.CodeGraphOptions
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxCLIRequestBodyBytes))
-	if err := dec.Decode(&opts); err != nil {
+	if err := search.DecodeCodeGraphOptions(rawBody, &opts); err != nil {
 		writeCLIError(w, http.StatusBadRequest, fmt.Sprintf("invalid graph request JSON: %v", err))
 		return
 	}
@@ -270,7 +278,7 @@ func postCLIJSONOverUnix(ctx context.Context, sockPath, endpoint string, payload
 		ctx = context.Background()
 	}
 
-	body, err := json.Marshal(payload)
+	body, err := jsoncodec.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("encode request: %w", err)
 	}
@@ -315,7 +323,7 @@ func postCLIJSONOverUnix(ctx context.Context, sockPath, endpoint string, payload
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var errResp cliErrorResponse
-		if json.Unmarshal(respBytes, &errResp) == nil && strings.TrimSpace(errResp.Error) != "" {
+		if decodeCLIErrorResponse(respBytes, &errResp) == nil && strings.TrimSpace(errResp.Error) != "" {
 			return nil, errors.New(strings.TrimSpace(errResp.Error))
 		}
 		msg := strings.TrimSpace(string(respBytes))

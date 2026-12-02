@@ -3,7 +3,6 @@ package daemon
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -21,6 +20,7 @@ import (
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/snapshot"
@@ -1772,7 +1772,7 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		st := m.MultiStatus()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		_ = jsoncodec.NewEncoder(w).Encode(map[string]any{
 			"ok":             st.OverallHealth != "error",
 			"multi_repo":     true,
 			"repo_count":     st.RepoCount,
@@ -1786,13 +1786,13 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 			mr, err := m.resolveRepoHTTP(qRepo)
 			if err != nil {
 				w.WriteHeader(http.StatusNotFound)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+				_ = jsoncodec.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 				return
 			}
-			_ = json.NewEncoder(w).Encode(mr.Daemon.Status())
+			_ = jsoncodec.NewEncoder(w).Encode(mr.Daemon.Status())
 			return
 		}
-		_ = json.NewEncoder(w).Encode(m.MultiStatus())
+		_ = jsoncodec.NewEncoder(w).Encode(m.MultiStatus())
 	})
 	if m.dashboardHandler != nil {
 		mux.Handle("/dashboard", m.dashboardHandler)
@@ -1960,7 +1960,7 @@ func FetchMultiStatusOverUnix(ctx context.Context, sockPath string) (MultiStatus
 		return MultiStatusReport{}, fmt.Errorf("daemon /status HTTP %d: %s", resp.StatusCode, strings.TrimSpace(buf.String()))
 	}
 	var out MultiStatusReport
-	if err := json.Unmarshal(buf.Bytes(), &out); err != nil {
+	if err := decodeMultiStatusReport(buf.Bytes(), &out); err != nil {
 		return MultiStatusReport{}, fmt.Errorf("decode multi-status: %w", err)
 	}
 	if !out.MultiRepo {

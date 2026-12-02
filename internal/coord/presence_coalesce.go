@@ -2,7 +2,6 @@ package coord
 
 import (
 	"context"
-	"encoding/json"
 	"sort"
 	"strings"
 )
@@ -405,7 +404,7 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 	var all []AgentPresenceRecord
 	_ = forEachDoc(s.presenceCol, func(_, val []byte) error {
 		var rec AgentPresenceRecord
-		if json.Unmarshal(val, &rec) == nil && rec.AgentLower != "" {
+		if DecodeAgentPresenceRecord(val, &rec) == nil && rec.AgentLower != "" {
 			all = append(all, rec)
 		}
 		return nil

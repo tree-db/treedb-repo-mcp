@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -13,6 +12,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
 const (
@@ -311,14 +312,14 @@ func (s *Service) upsertEdgesLocked(edges []EdgeRecord) error {
 		// Preserve original CreatedAt on upsert and delete prior version cleanly.
 		if raw, err := s.store.MemoryEdges.Get(idBytes); err == nil && len(raw) > 0 {
 			var prev EdgeRecord
-			if json.Unmarshal(raw, &prev) == nil && prev.CreatedAt > 0 {
+			if DecodeEdgeRecord(raw, &prev) == nil && prev.CreatedAt > 0 {
 				e.CreatedAt = prev.CreatedAt
 			}
 			if delErr := s.store.MemoryEdges.Delete(idBytes); delErr != nil {
 				return fmt.Errorf("replace edge %q: %w", e.ID, delErr)
 			}
 		}
-		doc, err := json.Marshal(e)
+		doc, err := jsoncodec.Marshal(e)
 		if err != nil {
 			return fmt.Errorf("encode edge %q: %w", e.ID, err)
 		}
@@ -349,7 +350,7 @@ func (s *Service) deactivateEdgesForMemoryLocked(memoryID string, validUntil, no
 			continue
 		}
 		var rec EdgeRecord
-		if json.Unmarshal(raw, &rec) != nil || !rec.Active {
+		if DecodeEdgeRecord(raw, &rec) != nil || !rec.Active {
 			continue
 		}
 		rec.Active = false
@@ -629,7 +630,7 @@ func (s *Service) traverseEdges(ctx context.Context, seedEntities []string, opts
 				continue
 			}
 			var rec EdgeRecord
-			if json.Unmarshal(docRes.Document, &rec) != nil {
+			if DecodeEdgeRecord(docRes.Document, &rec) != nil {
 				continue
 			}
 			if !matchesEdge(rec) {
@@ -755,7 +756,7 @@ func (s *Service) QueryGraph(ctx context.Context, opts GraphQueryOptions) (Graph
 				continue
 			}
 			var rec MemoryRecord
-			if json.Unmarshal(raw, &rec) != nil {
+			if DecodeMemoryRecord(raw, &rec) != nil {
 				continue
 			}
 			if asOfUnix > 0 {

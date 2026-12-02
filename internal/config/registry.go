@@ -2,7 +2,6 @@ package config
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +10,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/buger/jsonparser"
+
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
 // RegistryConfig defines a multi-repository treedb-repo-mcp daemon configuration
@@ -237,7 +240,7 @@ func LoadRegistry(path string) (RegistryConfig, error) {
 	}
 	var reg RegistryConfig
 	if strings.EqualFold(filepath.Ext(path), ".json") || bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
-		if err := json.Unmarshal(raw, &reg); err != nil {
+		if err := decodeRegistryConfigJSON(raw, &reg); err != nil {
 			return RegistryConfig{}, fmt.Errorf("parse json registry %q: %w", path, err)
 		}
 		return reg, nil
@@ -249,6 +252,197 @@ func LoadRegistry(path string) (RegistryConfig, error) {
 	return reg, nil
 }
 
+func decodeEmbeddingConfigJSON(data []byte) (*EmbeddingConfig, error) {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var e EmbeddingConfig
+	var scratch []byte
+	err := jsoncodec.DecodeObject(trimmed, func(key, val []byte, dt jsonparser.ValueType) error {
+		var fErr error
+		switch string(key) {
+		case "preset":
+			e.Preset, fErr = jsoncodec.String(val, dt, &scratch)
+		case "provider":
+			e.Provider, fErr = jsoncodec.String(val, dt, &scratch)
+		case "managed":
+			e.Managed, fErr = jsoncodec.Bool(val, dt)
+		case "idle_ttl":
+			e.IdleTTL, fErr = jsoncodec.String(val, dt, &scratch)
+		case "dimensions":
+			e.Dimensions, fErr = jsoncodec.Int(val, dt)
+		case "base_url":
+			e.BaseURL, fErr = jsoncodec.String(val, dt, &scratch)
+		case "model":
+			e.Model, fErr = jsoncodec.String(val, dt, &scratch)
+		case "api_key_env":
+			e.APIKeyEnv, fErr = jsoncodec.String(val, dt, &scratch)
+		case "batch_size":
+			e.BatchSize, fErr = jsoncodec.Int(val, dt)
+		case "normalize":
+			e.Normalize, fErr = jsoncodec.Bool(val, dt)
+		case "send_dimensions":
+			e.SendDimensions, fErr = jsoncodec.Bool(val, dt)
+		case "encoding_format":
+			e.EncodingFormat, fErr = jsoncodec.String(val, dt, &scratch)
+		case "vector_mode":
+			e.VectorMode, fErr = jsoncodec.String(val, dt, &scratch)
+		case "max_context_tokens":
+			e.MaxContextTokens, fErr = jsoncodec.Int(val, dt)
+		case "query_prefix":
+			e.QueryPrefix, fErr = jsoncodec.String(val, dt, &scratch)
+		case "extra_options":
+			e.ExtraOptions, fErr = jsoncodec.StringMap(val, dt)
+		}
+		return fErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &e, nil
+}
+
+func decodeRepoSettingsField(s *RepoSettings, key, val []byte, dt jsonparser.ValueType, scratch *[]byte) (bool, error) {
+	var err error
+	switch string(key) {
+	case "disable_github":
+		s.DisableGitHub, err = jsoncodec.BoolPtr(val, dt)
+	case "disable_watch":
+		s.DisableWatch, err = jsoncodec.BoolPtr(val, dt)
+	case "git_poll_interval":
+		s.GitPollInterval, err = jsoncodec.String(val, dt, scratch)
+	case "git_remote":
+		s.GitRemote, err = jsoncodec.String(val, dt, scratch)
+	case "git_branch":
+		s.GitBranch, err = jsoncodec.String(val, dt, scratch)
+	case "github_poll_interval":
+		s.GitHubPollInterval, err = jsoncodec.String(val, dt, scratch)
+	case "watch_debounce":
+		s.WatchDebounce, err = jsoncodec.String(val, dt, scratch)
+	case "maintain_interval":
+		s.MaintainInterval, err = jsoncodec.String(val, dt, scratch)
+	case "max_file_bytes":
+		s.MaxFileBytes, err = jsoncodec.Int64(val, dt)
+	case "chunk_size_runes":
+		s.ChunkSizeRunes, err = jsoncodec.Int(val, dt)
+	case "chunk_overlap_runes":
+		s.ChunkOverlapRunes, err = jsoncodec.Int(val, dt)
+	case "include_extensions":
+		s.IncludeExtensions, err = jsoncodec.StringSlice(val, dt, scratch)
+	case "exclude_extensions":
+		s.ExcludeExtensions, err = jsoncodec.StringSlice(val, dt, scratch)
+	case "bot_logins":
+		s.BotLogins, err = jsoncodec.StringSlice(val, dt, scratch)
+	case "durability_profile":
+		s.DurabilityProfile, err = jsoncodec.String(val, dt, scratch)
+	case "embedding":
+		if dt == jsonparser.Null {
+			s.Embedding = nil
+		} else if dt == jsonparser.Object {
+			s.Embedding, err = decodeEmbeddingConfigJSON(val)
+		} else {
+			err = fmt.Errorf("expected embedding object, got %s", dt)
+		}
+	default:
+		return false, nil
+	}
+	return true, err
+}
+
+func decodeRepoSettingsJSON(data []byte, out *RepoSettings) error {
+	var scratch []byte
+	return jsoncodec.DecodeObject(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		_, err := decodeRepoSettingsField(out, key, val, dt, &scratch)
+		return err
+	})
+}
+
+func decodeRepoEntryJSON(data []byte, out *RepoEntry) error {
+	var scratch []byte
+	return jsoncodec.DecodeObject(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "name":
+			out.Name, err = jsoncodec.String(val, dt, &scratch)
+		case "path":
+			out.Path, err = jsoncodec.String(val, dt, &scratch)
+		case "github_repo":
+			out.GitHubRepo, err = jsoncodec.String(val, dt, &scratch)
+		case "aliases":
+			out.Aliases, err = jsoncodec.StringSlice(val, dt, &scratch)
+		case "data_dir":
+			out.DataDir, err = jsoncodec.String(val, dt, &scratch)
+		case "pinned":
+			out.Pinned, err = jsoncodec.Bool(val, dt)
+		case "auto_managed":
+			out.AutoManaged, err = jsoncodec.Bool(val, dt)
+		case "added_at":
+			out.AddedAt, err = jsoncodec.String(val, dt, &scratch)
+		case "added_by":
+			out.AddedBy, err = jsoncodec.String(val, dt, &scratch)
+		default:
+			_, err = decodeRepoSettingsField(&out.RepoSettings, key, val, dt, &scratch)
+		}
+		return err
+	})
+}
+
+func decodeRegistryConfigJSON(raw []byte, reg *RegistryConfig) error {
+	var scratch []byte
+	return jsoncodec.DecodeObjectStrict(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "socket_path":
+			reg.SocketPath, err = jsoncodec.String(val, dt, &scratch)
+		case "http_addr":
+			reg.HTTPAddr, err = jsoncodec.String(val, dt, &scratch)
+		case "default_repo":
+			reg.DefaultRepo, err = jsoncodec.String(val, dt, &scratch)
+		case "managed_mirrors_dir":
+			reg.ManagedMirrorsDir, err = jsoncodec.String(val, dt, &scratch)
+		case "managed_data_dir":
+			reg.ManagedDataDir, err = jsoncodec.String(val, dt, &scratch)
+		case "control_db_dir":
+			reg.ControlDBDir, err = jsoncodec.String(val, dt, &scratch)
+		case "allow_repo_admin":
+			reg.AllowRepoAdmin, err = jsoncodec.Bool(val, dt)
+		case "repo_idle_ttl":
+			reg.RepoIdleTTL, err = jsoncodec.String(val, dt, &scratch)
+		case "max_managed_repos":
+			reg.MaxManagedRepos, err = jsoncodec.Int(val, dt)
+		case "lexical_first_backfill":
+			reg.LexicalFirstBackfill, err = jsoncodec.BoolPtr(val, dt)
+		case "defaults":
+			if dt == jsonparser.Object {
+				err = decodeRepoSettingsJSON(val, &reg.Defaults)
+			} else if dt != jsonparser.Null {
+				err = fmt.Errorf("expected defaults object, got %s", dt)
+			}
+		case "repos":
+			if dt == jsonparser.Null {
+				reg.Repos = nil
+			} else if dt == jsonparser.Array {
+				reg.Repos = make([]RepoEntry, 0)
+				err = jsoncodec.DecodeArray(val, func(elem []byte, elemType jsonparser.ValueType) error {
+					var entry RepoEntry
+					if elemType != jsonparser.Object {
+						return fmt.Errorf("expected repo entry object, got %s", elemType)
+					}
+					if eErr := decodeRepoEntryJSON(elem, &entry); eErr != nil {
+						return eErr
+					}
+					reg.Repos = append(reg.Repos, entry)
+					return nil
+				})
+			} else {
+				err = fmt.Errorf("expected repos array, got %s", dt)
+			}
+		}
+		return err
+	})
+}
+
 // SaveRegistry atomically writes reg to path (.json if extension is .json, otherwise TOML).
 func SaveRegistry(path string, reg RegistryConfig) error {
 	path = expandHomePath(path)
@@ -258,7 +452,7 @@ func SaveRegistry(path string, reg RegistryConfig) error {
 	var data []byte
 	var err error
 	if strings.EqualFold(filepath.Ext(path), ".json") {
-		data, err = json.MarshalIndent(reg, "", "  ")
+		data, err = jsoncodec.MarshalIndent(reg, "", "  ")
 		if err != nil {
 			return err
 		}

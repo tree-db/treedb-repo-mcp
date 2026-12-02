@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,7 +16,10 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/buger/jsonparser"
+
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
 const defaultAgentServerURL = "http://127.0.0.1:7337"
@@ -98,10 +100,73 @@ func runAgentList(args []string) error {
 		return printPrettyJSON(body)
 	}
 	var out struct {
-		Agents  []coord.AgentSummary   `json:"agents"`
-		Summary coord.AgentListSummary `json:"summary"`
+		Agents  []coord.AgentSummary
+		Summary coord.AgentListSummary
 	}
-	if err := json.Unmarshal(body, &out); err != nil {
+	var scratch []byte
+	if err := jsoncodec.DecodeObjectStrict(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		switch string(key) {
+		case "agents":
+			if dt == jsonparser.Array {
+				return jsoncodec.DecodeArray(val, func(elem []byte, elemType jsonparser.ValueType) error {
+					if elemType != jsonparser.Object {
+						return fmt.Errorf("expected agent object, got %s", elemType)
+					}
+					var a coord.AgentSummary
+					if err := jsoncodec.DecodeObject(elem, func(k, v []byte, vdt jsonparser.ValueType) error {
+						var fErr error
+						switch string(k) {
+						case "agent_id":
+							a.AgentID, fErr = jsoncodec.String(v, vdt, &scratch)
+						case "state":
+							a.State, fErr = jsoncodec.String(v, vdt, &scratch)
+						case "delivery_channel":
+							a.DeliveryChannel, fErr = jsoncodec.String(v, vdt, &scratch)
+						case "push_connected":
+							a.PushConnected, fErr = jsoncodec.Bool(v, vdt)
+						case "push_transports":
+							a.PushTransports, fErr = jsoncodec.StringSlice(v, vdt, &scratch)
+						case "repo":
+							a.Repo, fErr = jsoncodec.String(v, vdt, &scratch)
+						case "unread_count":
+							a.UnreadCount, fErr = jsoncodec.Int(v, vdt)
+						case "active_lease_count":
+							a.ActiveLeaseCount, fErr = jsoncodec.Int(v, vdt)
+						case "stale_lease_count":
+							a.StaleLeaseCount, fErr = jsoncodec.Int(v, vdt)
+						case "last_seen_iso":
+							a.LastSeenISO, fErr = jsoncodec.String(v, vdt, &scratch)
+						case "summary":
+							a.Summary, fErr = jsoncodec.String(v, vdt, &scratch)
+						}
+						return fErr
+					}); err != nil {
+						return err
+					}
+					out.Agents = append(out.Agents, a)
+					return nil
+				})
+			}
+		case "summary":
+			if dt == jsonparser.Object {
+				return jsoncodec.DecodeObject(val, func(k, v []byte, vdt jsonparser.ValueType) error {
+					var fErr error
+					switch string(k) {
+					case "total_count":
+						out.Summary.TotalCount, fErr = jsoncodec.Int(v, vdt)
+					case "online_count":
+						out.Summary.OnlineCount, fErr = jsoncodec.Int(v, vdt)
+					case "push_connected_count":
+						out.Summary.PushConnectedCount, fErr = jsoncodec.Int(v, vdt)
+					case "active_count":
+						out.Summary.ActiveCount, fErr = jsoncodec.Int(v, vdt)
+					}
+					return fErr
+				})
+			}
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	fmt.Printf("Active Agents (%d total: %d online, %d live-push, %d active)\n\n",
@@ -157,7 +222,7 @@ func runAgentSend(args []string) error {
 		Subject:     strings.TrimSpace(*subject),
 		Body:        msgBody,
 	}
-	raw, _ := json.Marshal(payload)
+	raw, _ := jsoncodec.Marshal(payload)
 	endpoint := resolveAgentBaseURL(*baseURL) + "/api/messages"
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Post(endpoint, "application/json", bytes.NewReader(raw))
@@ -176,7 +241,7 @@ func runAgentSend(args []string) error {
 		return printPrettyJSON(respBody)
 	}
 	var rec coord.MessageRecord
-	if err := json.Unmarshal(respBody, &rec); err != nil {
+	if err := coord.DecodeMessageRecord(respBody, &rec); err != nil {
 		return err
 	}
 	if rec.DeliveryMode == "live_push" && rec.PushedLiveCount > 0 {
@@ -205,7 +270,7 @@ func runAgentHeartbeat(args []string) error {
 	if strings.TrimSpace(*agentID) == "" {
 		return errors.New("--agent-id is required")
 	}
-	raw, _ := json.Marshal(coord.TouchPresenceInput{
+	raw, _ := jsoncodec.Marshal(coord.TouchPresenceInput{
 		AgentID: strings.TrimSpace(*agentID),
 		Host:    strings.TrimSpace(*hostFlag),
 		Client:  strings.TrimSpace(*clientName),
@@ -339,7 +404,7 @@ func runAgentWatch(args []string) error {
 				lastID = evID
 			}
 			var msg coord.MessageRecord
-			if err := json.Unmarshal([]byte(payload), &msg); err != nil {
+			if err := coord.DecodeMessageRecord([]byte(payload), &msg); err != nil {
 				return false
 			}
 			if msg.ID != "" {
@@ -355,7 +420,7 @@ func runAgentWatch(args []string) error {
 				runWatchExecHook(ctx, *execCmd, msg, payload)
 			}
 			if *autoAck && msg.ID != "" {
-				ackRaw, _ := json.Marshal(coord.AckInput{AgentID: aid, MessageID: msg.ID})
+				ackRaw, _ := jsoncodec.Marshal(coord.AckInput{AgentID: aid, MessageID: msg.ID})
 				if ackResp, aErr := ackClient.Post(base+"/api/messages/ack", "application/json", bytes.NewReader(ackRaw)); aErr == nil {
 					_ = ackResp.Body.Close()
 				}

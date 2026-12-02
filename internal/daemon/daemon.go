@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -22,6 +21,7 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/localembed"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
@@ -1631,7 +1631,7 @@ func (d *Daemon) ServeWithReady(ctx context.Context, mcpHandler http.Handler, on
 	mux.Handle("/mcp", mcpHandler)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		_ = jsoncodec.NewEncoder(w).Encode(map[string]any{
 			"ok":          true,
 			"repo_dir":    d.cfg.RepoDir,
 			"github_repo": d.cfg.GitHubRepo,
@@ -1640,7 +1640,7 @@ func (d *Daemon) ServeWithReady(ctx context.Context, mcpHandler http.Handler, on
 	})
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(d.Status())
+		_ = jsoncodec.NewEncoder(w).Encode(d.Status())
 	})
 	mux.HandleFunc("/cli/query", d.handleCLIQuery)
 	mux.HandleFunc("/cli/graph", d.handleCLIGraph)

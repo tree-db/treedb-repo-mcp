@@ -2,7 +2,6 @@ package dashboard
 
 import (
 	"encoding/csv"
-	"encoding/json"
 	"net/http"
 	"sort"
 	"strconv"
@@ -10,7 +9,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/buger/jsonparser"
+
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
 )
@@ -300,11 +302,26 @@ func parseISOUnix(iso string) int64 {
 
 func (h *Handler) handlePurgeMemories(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	var req struct {
-		Confirm string `json:"confirm"`
-		Repo    string `json:"repo"`
+	body, err := jsoncodec.ReadAllAndTrim(r.Body, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var req struct {
+		Confirm string
+		Repo    string
+	}
+	var scratch []byte
+	if err := jsoncodec.DecodeObjectStrict(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		var fErr error
+		switch string(key) {
+		case "confirm":
+			req.Confirm, fErr = jsoncodec.String(val, dt, &scratch)
+		case "repo":
+			req.Repo, fErr = jsoncodec.String(val, dt, &scratch)
+		}
+		return fErr
+	}); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
 		return
 	}
@@ -366,10 +383,21 @@ func (h *Handler) handlePruneAgents(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req struct {
-		OlderThanSec     int64 `json:"older_than_sec"`
-		RemoveDuplicates *bool `json:"remove_duplicates"`
+		OlderThanSec     int64
+		RemoveDuplicates *bool
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	if body, err := jsoncodec.ReadAllAndTrim(r.Body, 0); err == nil && len(body) > 0 {
+		_ = jsoncodec.DecodeObjectStrict(body, func(key, val []byte, dt jsonparser.ValueType) error {
+			var fErr error
+			switch string(key) {
+			case "older_than_sec":
+				req.OlderThanSec, fErr = jsoncodec.Int64(val, dt)
+			case "remove_duplicates":
+				req.RemoveDuplicates, fErr = jsoncodec.BoolPtr(val, dt)
+			}
+			return fErr
+		})
+	}
 	removeDup := true
 	if req.RemoveDuplicates != nil {
 		removeDup = *req.RemoveDuplicates

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,6 +15,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
 	"github.com/snissn/treedb-repo-mcp/internal/dashboard"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -229,7 +229,7 @@ func runReposStatus(args []string) error {
 		report = buildOfflineMultiStatus(resolved, sockPath, httpAddr)
 	}
 	if *asJSON {
-		b, _ := json.MarshalIndent(report, "", "  ")
+		b, _ := jsoncodec.MarshalIndent(report, "", "  ")
 		fmt.Println(string(b))
 		return nil
 	}
@@ -436,7 +436,7 @@ func runMultiSyncWithFormat(ctx context.Context, registryPath string, fromCacheO
 	}
 	rep := buildOfflineMultiStatus(resolved, sockPath, httpAddr)
 	if asJSON {
-		b, _ := json.MarshalIndent(rep, "", "  ")
+		b, _ := jsoncodec.MarshalIndent(rep, "", "  ")
 		fmt.Println(string(b))
 		return nil
 	}

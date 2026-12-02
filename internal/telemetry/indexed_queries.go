@@ -1,7 +1,6 @@
 package telemetry
 
 import (
-	"encoding/json"
 	"sort"
 	"strings"
 	"sync"
@@ -163,7 +162,7 @@ func (c *ControlStore) canonicalRepoLocked(raw string) string {
 	key := strings.ToLower(trimmed)
 	if doc, err := c.usageCol.Get([]byte(key)); err == nil && len(doc) > 0 {
 		var u RepoUsage
-		if json.Unmarshal(doc, &u) == nil && strings.TrimSpace(u.Repo) != "" {
+		if DecodeRepoUsage(doc, &u) == nil && strings.TrimSpace(u.Repo) != "" {
 			return strings.TrimSpace(u.Repo)
 		}
 	}
@@ -215,7 +214,7 @@ func (c *ControlStore) loadTurnsByIDsLocked(ids [][]byte) []TurnRecord {
 		}
 		buf = raw
 		var rec TurnRecord
-		if json.Unmarshal(raw, &rec) == nil {
+		if DecodeTurnRecord(raw, &rec) == nil {
 			out = append(out, rec)
 		}
 	}
@@ -235,7 +234,7 @@ func (c *ControlStore) loadTurnsReverseLimitLocked(ids [][]byte, limit int, matc
 		}
 		buf = raw
 		var rec TurnRecord
-		if json.Unmarshal(raw, &rec) != nil {
+		if DecodeTurnRecord(raw, &rec) != nil {
 			continue
 		}
 		if match(rec) {
@@ -261,7 +260,7 @@ func (c *ControlStore) loadEventsByIDsLocked(ids [][]byte) []EventRecord {
 		}
 		buf = raw
 		var rec EventRecord
-		if json.Unmarshal(raw, &rec) == nil {
+		if DecodeEventRecord(raw, &rec) == nil {
 			out = append(out, rec)
 		}
 	}
@@ -281,7 +280,7 @@ func (c *ControlStore) loadEventsReverseLimitLocked(ids [][]byte, limit int, mat
 		}
 		buf = raw
 		var rec EventRecord
-		if json.Unmarshal(raw, &rec) != nil {
+		if DecodeEventRecord(raw, &rec) != nil {
 			continue
 		}
 		if match(rec) {

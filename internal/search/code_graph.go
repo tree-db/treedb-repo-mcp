@@ -2,7 +2,6 @@ package search
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -115,18 +115,18 @@ type storedEdgeDoc struct {
 }
 
 type storedCallerEdgesDoc struct {
-	CallerName          string                     `json:"cn"`
-	CallerLower         string                     `json:"cl"`
-	CallerQualifiedName string                     `json:"cq"`
-	CallerKind          string                     `json:"ck"`
-	CallerStartLine     int                        `json:"cs"`
-	CallerEndLine       int                        `json:"ce"`
-	Lang                string                     `json:"lg"`
-	Path                string                     `json:"p"`
-	TopDir              string                     `json:"td"`
-	ChunkParent         string                     `json:"chunk_parent"`
-	Callees             []string                   `json:"callees"`
-	CallsRaw            map[string]json.RawMessage `json:"m"`
+	CallerName          string                          `json:"cn"`
+	CallerLower         string                          `json:"cl"`
+	CallerQualifiedName string                          `json:"cq"`
+	CallerKind          string                          `json:"ck"`
+	CallerStartLine     int                             `json:"cs"`
+	CallerEndLine       int                             `json:"ce"`
+	Lang                string                          `json:"lg"`
+	Path                string                          `json:"p"`
+	TopDir              string                          `json:"td"`
+	ChunkParent         string                          `json:"chunk_parent"`
+	Callees             []string                        `json:"callees"`
+	CallsRaw            map[string]jsoncodec.RawMessage `json:"m"`
 
 	decoded map[string][]storedPackedCall
 }
@@ -145,7 +145,7 @@ func (d *storedCallerEdgesDoc) callsForCallee(lower string) []storedPackedCall {
 		return nil
 	}
 	var calls []storedPackedCall
-	if json.Unmarshal(raw, &calls) != nil {
+	if decodeStoredPackedCalls(raw, &calls) != nil {
 		return nil
 	}
 	if d.decoded == nil {
@@ -281,7 +281,7 @@ func forEachEdgeDocWithView(ctx context.Context, view *collections.CollectionRea
 				continue
 			}
 			var doc storedEdgeDoc
-			if json.Unmarshal(r.Document, &doc) != nil {
+			if decodeStoredEdgeDoc(r.Document, &doc) != nil {
 				continue
 			}
 			if doc.ID == "" {
@@ -886,7 +886,7 @@ func (e *Engine) fetchPackedCallerDocs(ctx context.Context, eqc *edgeQueryCtx, i
 					continue
 				}
 				var callerDoc storedCallerEdgesDoc
-				if json.Unmarshal(r.Document, &callerDoc) != nil {
+				if decodeStoredCallerEdgesDoc(r.Document, &callerDoc) != nil {
 					fetched[docID] = nil
 					if len(eqc.docCache) < maxPackedCallerDocCache {
 						eqc.docCache[docID] = nil

@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -22,6 +21,7 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -333,7 +333,7 @@ func formatMemoryEmbedText(title, kind, tier string, tags []string, body string)
 // when HasMemoryVectors() is enabled. For replacements of existing IDs on ColumnStore
 // collections, deletes first then inserts with vector to preserve schema invariants.
 func (s *Service) persistMemoryLocked(ctx context.Context, rec MemoryRecord, isReplace bool) error {
-	raw, err := json.Marshal(&rec)
+	raw, err := jsoncodec.Marshal(&rec)
 	if err != nil {
 		return fmt.Errorf("encode memory: %w", err)
 	}
@@ -552,7 +552,7 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 		if len(rawPrev) == 0 {
 			return MemoryView{}, fmt.Errorf("supersedes_id %q not found", supersedes)
 		}
-		if err := json.Unmarshal(rawPrev, &prevRec); err != nil {
+		if err := DecodeMemoryRecord(rawPrev, &prevRec); err != nil {
 			return MemoryView{}, fmt.Errorf("decode superseded memory %q: %w", supersedes, err)
 		}
 		if prevRec.SupersededBy != "" {
@@ -659,7 +659,7 @@ func (s *Service) findNearDuplicateLocked(ns, title, body string, nowUnix int64)
 			continue
 		}
 		var rec MemoryRecord
-		if json.Unmarshal(raw, &rec) != nil || !rec.Active {
+		if DecodeMemoryRecord(raw, &rec) != nil || !rec.Active {
 			continue
 		}
 		if rec.ExpiresAt > 0 && rec.ExpiresAt <= nowUnix {
@@ -753,7 +753,7 @@ func (s *Service) Invalidate(ctx context.Context, in InvalidateInput) (MemoryVie
 		return MemoryView{}, fmt.Errorf("memory %q not found", id)
 	}
 	var rec MemoryRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	if err := DecodeMemoryRecord(raw, &rec); err != nil {
 		return MemoryView{}, fmt.Errorf("decode memory %q: %w", id, err)
 	}
 	nowUnix := time.Now().UTC().Unix()
@@ -1215,7 +1215,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 					continue
 				}
 				var rec MemoryRecord
-				if json.Unmarshal(r.Document, &rec) != nil {
+				if DecodeMemoryRecord(r.Document, &rec) != nil {
 					continue
 				}
 				id := rec.ID
@@ -1243,7 +1243,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 				if err != nil || len(raw) == 0 {
 					continue
 				}
-				if json.Unmarshal(raw, &ce.rec) != nil {
+				if DecodeMemoryRecord(raw, &ce.rec) != nil {
 					continue
 				}
 			}
@@ -1277,7 +1277,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 				more, scanErr := s.store.AgentMemories.ScanDocumentsAfterFunc(afterID, pageSize, func(doc collections.DocumentRecord) (bool, error) {
 					lastID = append(lastID[:0], doc.ID...)
 					var rec MemoryRecord
-					if json.Unmarshal(doc.Document, &rec) == nil && matchesFilters(rec) {
+					if DecodeMemoryRecord(doc.Document, &rec) == nil && matchesFilters(rec) {
 						matched = append(matched, scoredRec{rec: rec, score: float64(rec.UpdatedAt)})
 					}
 					return true, nil
@@ -1300,7 +1300,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 				continue
 			}
 			var rec MemoryRecord
-			if json.Unmarshal(raw, &rec) != nil {
+			if DecodeMemoryRecord(raw, &rec) != nil {
 				continue
 			}
 			if !matchesFilters(rec) {
@@ -1405,7 +1405,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 				for _, eid := range eids {
 					if raw, gErr := s.store.MemoryEdges.Get(eid); gErr == nil && len(raw) > 0 {
 						var er EdgeRecord
-						if json.Unmarshal(raw, &er) == nil {
+						if DecodeEdgeRecord(raw, &er) == nil {
 							if !strings.HasPrefix(er.SrcEntity, "memory:") {
 								seeds = append(seeds, er.SrcEntity)
 							}
@@ -1440,7 +1440,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 					continue
 				}
 				var rec MemoryRecord
-				if json.Unmarshal(raw, &rec) != nil {
+				if DecodeMemoryRecord(raw, &rec) != nil {
 					continue
 				}
 				if !matchesFilters(rec) {

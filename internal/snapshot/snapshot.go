@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,9 +18,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/buger/jsonparser"
 	"github.com/snissn/compress/gzip"
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -61,8 +62,8 @@ type Manifest struct {
 }
 
 type exportedRow struct {
-	ID  string          `json:"id"`
-	Doc json.RawMessage `json:"doc"`
+	ID  string               `json:"id"`
+	Doc jsoncodec.RawMessage `json:"doc"`
 }
 
 // ExportStore exports all logical collections (sync_state, repo_chunks, repo_symbols,
@@ -134,7 +135,7 @@ func ExportStore(ctx context.Context, st *store.Store, outDir string, m Manifest
 	}
 
 	// Write a copy of manifest.json inside the archive (without archive_sha256/bytes).
-	innerManifestBytes, err := json.MarshalIndent(m, "", "  ")
+	innerManifestBytes, err := jsoncodec.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return Manifest{}, err
 	}
@@ -230,7 +231,7 @@ func ExportStore(ctx context.Context, st *store.Store, outDir string, m Manifest
 	m.ArchiveSHA256 = hex.EncodeToString(hasher.Sum(nil))
 	m.ArchiveBytes = cw.n
 
-	manifestBytes, err := json.MarshalIndent(m, "", "  ")
+	manifestBytes, err := jsoncodec.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return Manifest{}, err
 	}
@@ -320,9 +321,9 @@ func exportCollection(ctx context.Context, col *collections.Collection, name str
 
 			row := exportedRow{
 				ID:  string(rec.ID),
-				Doc: json.RawMessage(docOut),
+				Doc: jsoncodec.RawMessage(docOut),
 			}
-			line, err := json.Marshal(row)
+			line, err := jsoncodec.Marshal(row)
 			if err != nil {
 				return false, err
 			}
@@ -367,20 +368,20 @@ func splitEmbeddingFromJSON(raw []byte) ([]byte, []float32, bool) {
 	if !bytes.Contains(raw, []byte(`"embedding"`)) {
 		return raw, nil, false
 	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	obj, err := jsoncodec.DecodeRawMap(raw)
+	if err != nil {
 		return raw, nil, false
 	}
 	embRaw, ok := obj["embedding"]
 	if !ok || len(embRaw) == 0 || string(embRaw) == "null" {
 		return raw, nil, false
 	}
-	var vec []float32
-	if err := json.Unmarshal(embRaw, &vec); err != nil || len(vec) == 0 {
+	vec, err := jsoncodec.DecodeFloat32Slice(embRaw)
+	if err != nil || len(vec) == 0 {
 		return raw, nil, false
 	}
 	delete(obj, "embedding")
-	stripped, err := json.Marshal(obj)
+	stripped, err := jsoncodec.Marshal(obj)
 	if err != nil {
 		return raw, nil, false
 	}
@@ -468,7 +469,7 @@ func ImportStore(ctx context.Context, archivePath, expectedSHA256 string, cfg co
 	if err != nil {
 		return Manifest{}, fmt.Errorf("snapshot: read archive manifest.json: %w", err)
 	}
-	if err := json.Unmarshal(manifestRaw, &m); err != nil {
+	if err := decodeManifestJSON(manifestRaw, &m); err != nil {
 		return Manifest{}, fmt.Errorf("snapshot: decode archive manifest.json: %w", err)
 	}
 
@@ -571,7 +572,7 @@ func importCollection(ctx context.Context, st *store.Store, col *collections.Col
 			continue
 		}
 		var row exportedRow
-		if err := json.Unmarshal(line, &row); err != nil {
+		if err := decodeExportedRowJSON(line, &row); err != nil {
 			return fmt.Errorf("decode row: %w", err)
 		}
 		ids = append(ids, []byte(row.ID))
@@ -747,8 +748,12 @@ func PullFromGitHubRelease(ctx context.Context, opts PullOptions) (PullResult, e
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return PullResult{}, fmt.Errorf("snapshot: github release API status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
+	relBody, err := jsoncodec.ReadAllAndTrim(resp.Body, 4<<20)
+	if err != nil {
+		return PullResult{}, fmt.Errorf("snapshot: read release JSON: %w", err)
+	}
 	var rel ghRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+	if err := decodeGHReleaseJSON(relBody, &rel); err != nil {
 		return PullResult{}, fmt.Errorf("snapshot: decode release JSON: %w", err)
 	}
 
@@ -776,7 +781,7 @@ func PullFromGitHubRelease(ctx context.Context, opts PullOptions) (PullResult, e
 		return PullResult{}, fmt.Errorf("snapshot: download manifest: %w", err)
 	}
 	var m Manifest
-	if err := json.Unmarshal(manifestRaw, &m); err != nil {
+	if err := decodeManifestJSON(manifestRaw, &m); err != nil {
 		return PullResult{}, fmt.Errorf("snapshot: parse manifest: %w", err)
 	}
 	if wantFP := strings.TrimSpace(opts.ExpectedEmbedFingerprint); wantFP != "" && !opts.AllowFingerprintMismatch {
@@ -891,4 +896,108 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	c.n += int64(n)
 	return n, err
+}
+
+func decodeManifestJSON(raw []byte, m *Manifest) error {
+	var scratch []byte
+	return jsoncodec.DecodeObjectStrict(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "schema_version":
+			m.SchemaVersion, err = jsoncodec.Int(val, dt)
+		case "github_repo":
+			m.GitHubRepo, err = jsoncodec.String(val, dt, &scratch)
+		case "indexed_sha":
+			m.IndexedSHA, err = jsoncodec.String(val, dt, &scratch)
+		case "base_branch":
+			m.BaseBranch, err = jsoncodec.String(val, dt, &scratch)
+		case "files_indexed":
+			m.FilesIndexed, err = jsoncodec.Int(val, dt)
+		case "chunks_indexed":
+			m.ChunksIndexed, err = jsoncodec.Int(val, dt)
+		case "symbols_indexed":
+			m.SymbolsIndexed, err = jsoncodec.Int(val, dt)
+		case "collection_counts":
+			m.CollectionCounts, err = jsoncodec.IntMap(val, dt)
+		case "embed_preset":
+			m.EmbedPreset, err = jsoncodec.String(val, dt, &scratch)
+		case "embed_provider":
+			m.EmbedProvider, err = jsoncodec.String(val, dt, &scratch)
+		case "embed_model":
+			m.EmbedModel, err = jsoncodec.String(val, dt, &scratch)
+		case "embed_dims":
+			m.EmbedDims, err = jsoncodec.Int(val, dt)
+		case "embed_fingerprint":
+			m.EmbedFingerprint, err = jsoncodec.String(val, dt, &scratch)
+		case "archive_name":
+			m.ArchiveName, err = jsoncodec.String(val, dt, &scratch)
+		case "archive_sha256":
+			m.ArchiveSHA256, err = jsoncodec.String(val, dt, &scratch)
+		case "archive_bytes":
+			m.ArchiveBytes, err = jsoncodec.Int64(val, dt)
+		case "created_at":
+			m.CreatedAt, err = jsoncodec.String(val, dt, &scratch)
+		}
+		return err
+	})
+}
+
+func decodeExportedRowJSON(raw []byte, row *exportedRow) error {
+	var scratch []byte
+	return jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "id":
+			row.ID, err = jsoncodec.String(val, dt, &scratch)
+		case "doc":
+			row.Doc = jsoncodec.RawValue(val, dt)
+		}
+		return err
+	})
+}
+
+func decodeGHReleaseJSON(raw []byte, rel *ghRelease) error {
+	var scratch []byte
+	return jsoncodec.DecodeObjectStrict(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "tag_name":
+			rel.TagName, err = jsoncodec.String(val, dt, &scratch)
+		case "assets":
+			if dt == jsonparser.Null {
+				rel.Assets = nil
+				return nil
+			}
+			if dt != jsonparser.Array {
+				return fmt.Errorf("expected assets array, got %s", dt)
+			}
+			err = jsoncodec.DecodeArray(val, func(elem []byte, elemType jsonparser.ValueType) error {
+				if elemType != jsonparser.Object {
+					return fmt.Errorf("expected asset object, got %s", elemType)
+				}
+				var a struct {
+					Name               string `json:"name"`
+					URL                string `json:"url"`
+					BrowserDownloadURL string `json:"browser_download_url"`
+				}
+				if aErr := jsoncodec.DecodeObject(elem, func(k, v []byte, vdt jsonparser.ValueType) error {
+					var fErr error
+					switch string(k) {
+					case "name":
+						a.Name, fErr = jsoncodec.String(v, vdt, &scratch)
+					case "url":
+						a.URL, fErr = jsoncodec.String(v, vdt, &scratch)
+					case "browser_download_url":
+						a.BrowserDownloadURL, fErr = jsoncodec.String(v, vdt, &scratch)
+					}
+					return fErr
+				}); aErr != nil {
+					return aErr
+				}
+				rel.Assets = append(rel.Assets, a)
+				return nil
+			})
+		}
+		return err
+	})
 }

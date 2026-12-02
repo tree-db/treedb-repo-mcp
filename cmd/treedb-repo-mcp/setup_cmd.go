@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -10,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/skills"
 )
 
@@ -218,8 +218,12 @@ func upsertJSONMCPServer(path, serverName string, entry map[string]any, dryRun b
 	}
 	root := map[string]any{}
 	if raw, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-		if err := json.Unmarshal(raw, &root); err != nil {
+		parsed, err := jsoncodec.DecodeMap(raw)
+		if err != nil {
 			return fmt.Errorf("parse %s: %w", path, err)
+		}
+		if parsed != nil {
+			root = parsed
 		}
 	}
 	servers, ok := root["mcpServers"].(map[string]any)
@@ -228,7 +232,7 @@ func upsertJSONMCPServer(path, serverName string, entry map[string]any, dryRun b
 		root["mcpServers"] = servers
 	}
 	servers[serverName] = entry
-	out, err := json.MarshalIndent(root, "", "  ")
+	out, err := jsoncodec.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return err
 	}

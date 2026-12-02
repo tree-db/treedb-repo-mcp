@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,12 +12,14 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/buger/jsonparser"
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/collections/embedding"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	_ "github.com/snissn/treedb-repo-mcp/internal/localembed"
 )
 
@@ -339,11 +340,11 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) Config() config.Config                      { return s.cfg }
-func (s *Store) ReadOnly() bool                             { return s.readOnly }
-func (s *Store) HasEmbedder() bool                          { return s.embedder != nil && s.queryEmbedder != nil }
-func (s *Store) QueryPrefix() string                        { return s.cfg.Embedding.QueryPrefix }
-func (s *Store) Manager() *collections.CollectionManager    { return s.manager }
+func (s *Store) Config() config.Config                   { return s.cfg }
+func (s *Store) ReadOnly() bool                          { return s.readOnly }
+func (s *Store) HasEmbedder() bool                       { return s.embedder != nil && s.queryEmbedder != nil }
+func (s *Store) QueryPrefix() string                     { return s.cfg.Embedding.QueryPrefix }
+func (s *Store) Manager() *collections.CollectionManager { return s.manager }
 
 // HasMemoryVectors reports whether agent_memories has both an active embedder
 // and the ColumnStore + VectorIndex schema required for hybrid/vector recall.
@@ -1371,7 +1372,7 @@ func (s *Store) GetSyncState(key string) (SyncStateRecord, bool, error) {
 		return SyncStateRecord{}, false, nil
 	}
 	var rec SyncStateRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	if err := DecodeSyncStateRecord(raw, &rec); err != nil {
 		return SyncStateRecord{}, false, err
 	}
 	s.syncStateMu.Lock()
@@ -1383,10 +1384,67 @@ func (s *Store) GetSyncState(key string) (SyncStateRecord, bool, error) {
 	return rec, true, nil
 }
 
+// DecodeSyncStateRecord decodes a SyncStateRecord JSON document using buger/jsonparser.
+func DecodeSyncStateRecord(raw []byte, rec *SyncStateRecord) error {
+	var scratch []byte
+	return jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "schema_version":
+			rec.SchemaVersion, err = jsoncodec.Int(val, dt)
+		case "github_repo":
+			rec.GitHubRepo, err = jsoncodec.String(val, dt, &scratch)
+		case "repo_dir":
+			rec.RepoDir, err = jsoncodec.String(val, dt, &scratch)
+		case "head_sha":
+			rec.HeadSHA, err = jsoncodec.String(val, dt, &scratch)
+		case "working_tree_clean":
+			rec.WorkingTreeClean, err = jsoncodec.BoolPtr(val, dt)
+		case "files_indexed":
+			rec.FilesIndexed, err = jsoncodec.Int(val, dt)
+		case "chunks_indexed":
+			rec.ChunksIndexed, err = jsoncodec.Int(val, dt)
+		case "symbols_indexed":
+			rec.SymbolsIndexed, err = jsoncodec.Int(val, dt)
+		case "edges_indexed":
+			rec.EdgesIndexed, err = jsoncodec.Int(val, dt)
+		case "edges_backfill_pending":
+			rec.EdgesBackfillPending, err = jsoncodec.Bool(val, dt)
+		case "files_skipped":
+			rec.FilesSkipped, err = jsoncodec.Int(val, dt)
+		case "issues_count":
+			rec.IssuesCount, err = jsoncodec.Int(val, dt)
+		case "prs_count":
+			rec.PRsCount, err = jsoncodec.Int(val, dt)
+		case "comments_count":
+			rec.CommentsCount, err = jsoncodec.Int(val, dt)
+		case "last_issue_at":
+			rec.LastIssueAt, err = jsoncodec.DecodeTime(val, dt)
+		case "last_pr_at":
+			rec.LastPRAt, err = jsoncodec.DecodeTime(val, dt)
+		case "synced_at":
+			rec.SyncedAt, err = jsoncodec.DecodeTime(val, dt)
+		case "embed_provider":
+			rec.EmbedProvider, err = jsoncodec.String(val, dt, &scratch)
+		case "embed_model":
+			rec.EmbedModel, err = jsoncodec.String(val, dt, &scratch)
+		case "embed_dims":
+			rec.EmbedDims, err = jsoncodec.Int(val, dt)
+		case "embed_fingerprint":
+			rec.EmbedFingerprint, err = jsoncodec.String(val, dt, &scratch)
+		case "bot_config_fingerprint":
+			rec.BotConfigFingerprint, err = jsoncodec.String(val, dt, &scratch)
+		case "chunk_config_fingerprint":
+			rec.ChunkConfigFingerprint, err = jsoncodec.String(val, dt, &scratch)
+		}
+		return err
+	})
+}
+
 // PutSyncState upserts one named state document in sync_state.
 func (s *Store) PutSyncState(key string, rec SyncStateRecord) error {
 	rec.SchemaVersion = SchemaVersion
-	raw, err := json.Marshal(rec)
+	raw, err := jsoncodec.Marshal(rec)
 	if err != nil {
 		return err
 	}

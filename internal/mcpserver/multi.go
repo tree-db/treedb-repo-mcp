@@ -2,7 +2,6 @@ package mcpserver
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -10,7 +9,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/buger/jsonparser"
+
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -1088,41 +1090,61 @@ func (s *Server) buildMultiStatusReport() daemon.MultiStatusReport {
 	}
 }
 
-func parseSyncNowParams(args json.RawMessage) (targetRepo string, doRepo, doGitHub, doMaintain bool, err error) {
-	var raw struct {
-		TargetRepo string          `json:"target_repo,omitempty"`
-		Repository string          `json:"repository,omitempty"`
-		Repo       json.RawMessage `json:"repo,omitempty"`
-		GitHub     *bool           `json:"github,omitempty"`
-		Maintain   bool            `json:"maintain,omitempty"`
-	}
-	if err := json.Unmarshal(args, &raw); err != nil {
-		return "", false, false, false, err
-	}
+func parseSyncNowParams(args jsoncodec.RawMessage) (targetRepo string, doRepo, doGitHub, doMaintain bool, err error) {
 	doRepo = true
 	doGitHub = true
-	if raw.GitHub != nil {
-		doGitHub = *raw.GitHub
+	var repoVal []byte
+	var repoType jsonparser.ValueType
+	var hasRepo bool
+	var targetRaw, repositoryRaw string
+	var ghPtr *bool
+	var scratch []byte
+
+	if err := jsoncodec.DecodeObjectStrict(args, func(key, val []byte, dt jsonparser.ValueType) error {
+		var fErr error
+		switch string(key) {
+		case "target_repo":
+			targetRaw, fErr = jsoncodec.String(val, dt, &scratch)
+		case "repository":
+			repositoryRaw, fErr = jsoncodec.String(val, dt, &scratch)
+		case "repo":
+			hasRepo = true
+			repoVal = val
+			repoType = dt
+		case "github":
+			ghPtr, fErr = jsoncodec.BoolPtr(val, dt)
+		case "maintain":
+			doMaintain, fErr = jsoncodec.Bool(val, dt)
+		}
+		return fErr
+	}); err != nil {
+		return "", false, false, false, err
 	}
-	doMaintain = raw.Maintain
-	targetRepo = strings.TrimSpace(raw.TargetRepo)
+	if ghPtr != nil {
+		doGitHub = *ghPtr
+	}
+	targetRepo = strings.TrimSpace(targetRaw)
 	if targetRepo == "" {
-		targetRepo = strings.TrimSpace(raw.Repository)
+		targetRepo = strings.TrimSpace(repositoryRaw)
 	}
-	trimmedRepo := strings.TrimSpace(string(raw.Repo))
-	if trimmedRepo != "" && trimmedRepo != "null" {
-		var b bool
-		if bErr := json.Unmarshal(raw.Repo, &b); bErr == nil {
-			doRepo = b
-		} else {
-			var str string
-			if sErr := json.Unmarshal(raw.Repo, &str); sErr == nil {
-				if targetRepo == "" {
-					targetRepo = strings.TrimSpace(str)
-				}
-			} else {
+	if hasRepo && repoType != jsonparser.Null {
+		switch repoType {
+		case jsonparser.Boolean:
+			b, bErr := jsoncodec.Bool(repoVal, repoType)
+			if bErr != nil {
 				return "", false, false, false, fmt.Errorf("repo must be boolean or repository name string")
 			}
+			doRepo = b
+		case jsonparser.String:
+			str, sErr := jsoncodec.String(repoVal, repoType, &scratch)
+			if sErr != nil {
+				return "", false, false, false, fmt.Errorf("repo must be boolean or repository name string")
+			}
+			if targetRepo == "" {
+				targetRepo = strings.TrimSpace(str)
+			}
+		default:
+			return "", false, false, false, fmt.Errorf("repo must be boolean or repository name string")
 		}
 	}
 	return targetRepo, doRepo, doGitHub, doMaintain, nil

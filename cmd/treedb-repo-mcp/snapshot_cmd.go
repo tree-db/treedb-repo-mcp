@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/snapshot"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -22,7 +22,7 @@ func runEmbedPresets(args []string) error {
 
 	presets := config.ListEmbedPresets()
 	if *asJSON {
-		enc := json.NewEncoder(os.Stdout)
+		enc := jsoncodec.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(map[string]any{
 			"default": config.DefaultEmbedPreset,
@@ -109,7 +109,7 @@ func runSnapshot(args []string) error {
 		return err
 	}
 
-	enc := json.NewEncoder(os.Stdout)
+	enc := jsoncodec.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(m)
 }
@@ -159,7 +159,7 @@ func runPull(args []string) error {
 	if err != nil {
 		return err
 	}
-	enc := json.NewEncoder(os.Stdout)
+	enc := jsoncodec.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(res)
 }

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -80,7 +80,7 @@ func main() {
 	if err := os.MkdirAll(filepath.Dir(*outJSON), 0o755); err != nil {
 		panic(err)
 	}
-	rawJSON, _ := json.MarshalIndent(rep, "", "  ")
+	rawJSON, _ := jsoncodec.MarshalIndent(rep, "", "  ")
 	if err := os.WriteFile(*outJSON, append(rawJSON, '\n'), 0o644); err != nil {
 		panic(err)
 	}
@@ -503,7 +503,7 @@ func runSuite4(ctx context.Context) suite4Result {
 			CreatedAt:          nowUnix - 3600,
 			UpdatedAt:          nowUnix - 3600,
 		}
-		raw, _ := json.Marshal(rec)
+		raw, _ := jsoncodec.Marshal(rec)
 		mIDs = append(mIDs, []byte(id))
 		mDocs = append(mDocs, raw)
 		if len(mIDs) == 200 {
@@ -519,7 +519,7 @@ func runSuite4(ctx context.Context) suite4Result {
 		src := fmt.Sprintf("node-%04d", i%2000)
 		dst := fmt.Sprintf("node-%04d", (i*7+13)%2000)
 		eid := fmt.Sprintf("edge-scale-%05d", i)
-		raw, _ := json.Marshal(memory.EdgeRecord{
+		raw, _ := jsoncodec.Marshal(memory.EdgeRecord{
 			ID:         eid,
 			SrcEntity:  src,
 			SrcLabel:   src,

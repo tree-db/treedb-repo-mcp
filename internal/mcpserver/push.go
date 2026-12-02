@@ -2,13 +2,13 @@ package mcpserver
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
 type mcpSessionIDContextKey struct{}
@@ -146,7 +146,7 @@ type toolAgentPeek struct {
 	Action        string `json:"action"`
 }
 
-func (s *Server) resolveCallerAgent(ctx context.Context, args json.RawMessage) (agentID, sessionID, host, repo, action string) {
+func (s *Server) resolveCallerAgent(ctx context.Context, args jsoncodec.RawMessage) (agentID, sessionID, host, repo, action string) {
 	meta := agentMetaFromContext(ctx)
 	mcpSess := mcpSessionIDFromContext(ctx)
 	if meta.AgentID == "" && mcpSess != "" {
@@ -163,7 +163,7 @@ func (s *Server) resolveCallerAgent(ctx context.Context, args json.RawMessage) (
 	}
 	var peek toolAgentPeek
 	if len(args) > 0 {
-		_ = json.Unmarshal(args, &peek)
+		_ = decodeToolAgentPeek(args, &peek)
 	}
 	agentID = strings.TrimSpace(meta.AgentID)
 	if agentID == "" {
@@ -207,7 +207,7 @@ func (s *Server) resolveCallerAgent(ctx context.Context, args json.RawMessage) (
 // attachPiggybackMessages appends unread pushed messages as Content[1] so
 // Content[0] remains pure JSON for backward compatibility while every LLM/MCP
 // client immediately receives user and peer push messages with zero polling.
-func (s *Server) attachPiggybackMessages(ctx context.Context, toolName string, args json.RawMessage, res *toolCallResult) {
+func (s *Server) attachPiggybackMessages(ctx context.Context, toolName string, args jsoncodec.RawMessage, res *toolCallResult) {
 	if s == nil || res == nil || res.IsError {
 		return
 	}
@@ -349,7 +349,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 				"data":   msg,
 			},
 		}
-		raw, mErr := json.Marshal(payload)
+		raw, mErr := jsoncodec.Marshal(payload)
 		if mErr != nil {
 			return true
 		}

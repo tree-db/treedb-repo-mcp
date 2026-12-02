@@ -1,11 +1,12 @@
 package coord
 
 import (
-	"encoding/json"
 	"strings"
 	"sync"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
 // IndexTelemetrySnapshot reports live TreeDB secondary-index utilization.
@@ -307,8 +308,8 @@ func (s *Service) backfillNormalizedFieldsLocked() error {
 		var updates []upd
 		_ = forEachDoc(s.msgCol, func(id, doc []byte) error {
 			var rec MessageRecord
-			if json.Unmarshal(doc, &rec) == nil && populateMessageLowerFields(&rec) {
-				if raw, err := json.Marshal(rec); err == nil {
+			if DecodeMessageRecord(doc, &rec) == nil && populateMessageLowerFields(&rec) {
+				if raw, err := jsoncodec.Marshal(rec); err == nil {
 					updates = append(updates, upd{id: append([]byte(nil), id...), raw: raw})
 				}
 			}
@@ -329,8 +330,8 @@ func (s *Service) backfillNormalizedFieldsLocked() error {
 		var updates []upd
 		_ = forEachDoc(s.leaseCol, func(id, doc []byte) error {
 			var rec LeaseRecord
-			if json.Unmarshal(doc, &rec) == nil && populateLeaseLowerFields(&rec) {
-				if raw, err := json.Marshal(rec); err == nil {
+			if DecodeLeaseRecord(doc, &rec) == nil && populateLeaseLowerFields(&rec) {
+				if raw, err := jsoncodec.Marshal(rec); err == nil {
 					updates = append(updates, upd{id: append([]byte(nil), id...), raw: raw})
 				}
 			}
@@ -397,7 +398,7 @@ func (s *Service) loadMessagesByIDsLocked(ids [][]byte) []MessageRecord {
 		}
 		buf = raw
 		var rec MessageRecord
-		if json.Unmarshal(raw, &rec) == nil {
+		if DecodeMessageRecord(raw, &rec) == nil {
 			out = append(out, rec)
 		}
 	}
@@ -417,7 +418,7 @@ func (s *Service) loadLeasesByIDsLocked(ids [][]byte) []LeaseRecord {
 		}
 		buf = raw
 		var rec LeaseRecord
-		if json.Unmarshal(raw, &rec) == nil {
+		if DecodeLeaseRecord(raw, &rec) == nil {
 			out = append(out, rec)
 		}
 	}

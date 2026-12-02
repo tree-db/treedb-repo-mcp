@@ -2,7 +2,6 @@ package search
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"path"
 	"path/filepath"
@@ -113,7 +112,7 @@ func forEachSymbolDoc(ctx context.Context, col *collections.Collection, ids [][]
 				continue
 			}
 			var doc storedSymbolDoc
-			if json.Unmarshal(r.Document, &doc) != nil {
+			if decodeStoredSymbolDoc(r.Document, &doc) != nil {
 				continue
 			}
 			if doc.ID == "" {
@@ -695,7 +694,7 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 					continue
 				}
 				var doc storedSymbolDoc
-				if json.Unmarshal(r.Document, &doc) != nil {
+				if decodeStoredSymbolDoc(r.Document, &doc) != nil {
 					continue
 				}
 				if doc.ID == "" {
@@ -1152,7 +1151,7 @@ func (e *Engine) fetchRepoChunkForLine(
 			continue
 		}
 		var doc repoChunkDoc
-		if json.Unmarshal(r.Document, &doc) != nil {
+		if decodeRepoChunkDoc(r.Document, &doc) != nil {
 			continue
 		}
 		docID := string(r.ID)
@@ -1351,7 +1350,7 @@ func (e *Engine) expandReceiverMethodsInPackage(
 					continue
 				}
 				var doc storedSymbolDoc
-				if json.Unmarshal(r.Document, &doc) != nil || (wantDefsOnly && !doc.IsDef) {
+				if decodeStoredSymbolDoc(r.Document, &doc) != nil || (wantDefsOnly && !doc.IsDef) {
 					continue
 				}
 				if path.Dir(filepath.ToSlash(doc.Path)) != pkgDir {

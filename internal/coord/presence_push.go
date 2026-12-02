@@ -2,7 +2,6 @@ package coord
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 )
 
@@ -38,30 +38,30 @@ const (
 // AgentPresenceRecord is a durable presence record stored in TreeDB's
 // agent_presence collection (keyed by agent_lower).
 type AgentPresenceRecord struct {
-	AgentID      string   `json:"agent_id"`
-	AgentLower   string   `json:"agent_lower"`
-	SessionID    string   `json:"session_id,omitempty"`
-	Host             string   `json:"host,omitempty"`
-	Client           string   `json:"client,omitempty"`
-	Model            string   `json:"model,omitempty"`
-	Repo             string   `json:"repo,omitempty"`
-	RepoLower        string   `json:"repo_lower,omitempty"`
-	Branch           string   `json:"branch,omitempty"`
-	TaskRef          string   `json:"task_ref,omitempty"`
-	Status           string   `json:"status"` // online | working | idle | blocked | done | offline
-	Summary          string   `json:"summary,omitempty"`
-	LastTool         string   `json:"last_tool,omitempty"`
-	Capabilities     []string `json:"capabilities,omitempty"`
-	FirstSeenAt      int64    `json:"first_seen_at"`
-	FirstSeenISO     string   `json:"first_seen_iso"`
-	LastSeenAt       int64    `json:"last_seen_at"`
-	LastSeenISO      string   `json:"last_seen_iso"`
-	CallCount        int64    `json:"call_count"`
-	TurnCount        int64    `json:"turn_count"`
-	TokenInputTotal  int64    `json:"token_input_total,omitempty"`
-	TokenCacheRead   int64    `json:"token_cache_read,omitempty"`
-	TokenCacheWrite  int64    `json:"token_cache_write,omitempty"`
-	TokenOutputTotal int64    `json:"token_output_total,omitempty"`
+	AgentID          string         `json:"agent_id"`
+	AgentLower       string         `json:"agent_lower"`
+	SessionID        string         `json:"session_id,omitempty"`
+	Host             string         `json:"host,omitempty"`
+	Client           string         `json:"client,omitempty"`
+	Model            string         `json:"model,omitempty"`
+	Repo             string         `json:"repo,omitempty"`
+	RepoLower        string         `json:"repo_lower,omitempty"`
+	Branch           string         `json:"branch,omitempty"`
+	TaskRef          string         `json:"task_ref,omitempty"`
+	Status           string         `json:"status"` // online | working | idle | blocked | done | offline
+	Summary          string         `json:"summary,omitempty"`
+	LastTool         string         `json:"last_tool,omitempty"`
+	Capabilities     []string       `json:"capabilities,omitempty"`
+	FirstSeenAt      int64          `json:"first_seen_at"`
+	FirstSeenISO     string         `json:"first_seen_iso"`
+	LastSeenAt       int64          `json:"last_seen_at"`
+	LastSeenISO      string         `json:"last_seen_iso"`
+	CallCount        int64          `json:"call_count"`
+	TurnCount        int64          `json:"turn_count"`
+	TokenInputTotal  int64          `json:"token_input_total,omitempty"`
+	TokenCacheRead   int64          `json:"token_cache_read,omitempty"`
+	TokenCacheWrite  int64          `json:"token_cache_write,omitempty"`
+	TokenOutputTotal int64          `json:"token_output_total,omitempty"`
 	TokenTotal       int64          `json:"token_total,omitempty"`
 	TokenCacheHitPct float64        `json:"token_cache_hit_pct,omitempty"`
 	LLMCalls         int64          `json:"llm_calls,omitempty"`
@@ -132,35 +132,35 @@ type ActiveAgentsOptions struct {
 // AgentSummary is the unified view of one active or recent agent across
 // presence, live push subscriptions, sessions, leases, and unread mail.
 type AgentSummary struct {
-	AgentID           string   `json:"agent_id"`
-	SessionID         string   `json:"session_id,omitempty"`
-	Host              string   `json:"host,omitempty"`
-	Client            string   `json:"client,omitempty"`
-	Model             string   `json:"model,omitempty"`
-	Repo              string   `json:"repo,omitempty"`
-	Branch            string   `json:"branch,omitempty"`
-	TaskRef           string   `json:"task_ref,omitempty"`
-	Status            string   `json:"status"`
-	State             string   `json:"state"`     // online | active | inactive | stale | offline
-	IsActive          bool     `json:"is_active"` // true when live-push connected, holding an active lease, or inside an active run
-	Summary           string   `json:"summary,omitempty"`
-	LastTool          string   `json:"last_tool,omitempty"`
-	PushConnected     bool     `json:"push_connected"`
-	PushStreams       int      `json:"push_streams"`
-	PushTransports    []string `json:"push_transports,omitempty"`
-	DeliveryChannel   string   `json:"delivery_channel"` // live_push | piggyback | inbox_only
-	ActiveLeaseCount  int      `json:"active_lease_count"`
-	StaleLeaseCount   int      `json:"stale_lease_count"`
-	LeasedResources   []string `json:"leased_resources,omitempty"`
-	UnreadCount       int      `json:"unread_count"`
-	UrgentUnreadCount int      `json:"urgent_unread_count"`
-	TurnCount         int      `json:"turn_count"`
-	CallCount         int64    `json:"call_count"`
-	TokenInputTotal   int64    `json:"token_input_total,omitempty"`
-	TokenCacheRead    int64    `json:"token_cache_read,omitempty"`
-	TokenCacheWrite   int64    `json:"token_cache_write,omitempty"`
-	TokenOutputTotal  int64    `json:"token_output_total,omitempty"`
-	TokenTotal        int64    `json:"token_total,omitempty"`
+	AgentID             string         `json:"agent_id"`
+	SessionID           string         `json:"session_id,omitempty"`
+	Host                string         `json:"host,omitempty"`
+	Client              string         `json:"client,omitempty"`
+	Model               string         `json:"model,omitempty"`
+	Repo                string         `json:"repo,omitempty"`
+	Branch              string         `json:"branch,omitempty"`
+	TaskRef             string         `json:"task_ref,omitempty"`
+	Status              string         `json:"status"`
+	State               string         `json:"state"`     // online | active | inactive | stale | offline
+	IsActive            bool           `json:"is_active"` // true when live-push connected, holding an active lease, or inside an active run
+	Summary             string         `json:"summary,omitempty"`
+	LastTool            string         `json:"last_tool,omitempty"`
+	PushConnected       bool           `json:"push_connected"`
+	PushStreams         int            `json:"push_streams"`
+	PushTransports      []string       `json:"push_transports,omitempty"`
+	DeliveryChannel     string         `json:"delivery_channel"` // live_push | piggyback | inbox_only
+	ActiveLeaseCount    int            `json:"active_lease_count"`
+	StaleLeaseCount     int            `json:"stale_lease_count"`
+	LeasedResources     []string       `json:"leased_resources,omitempty"`
+	UnreadCount         int            `json:"unread_count"`
+	UrgentUnreadCount   int            `json:"urgent_unread_count"`
+	TurnCount           int            `json:"turn_count"`
+	CallCount           int64          `json:"call_count"`
+	TokenInputTotal     int64          `json:"token_input_total,omitempty"`
+	TokenCacheRead      int64          `json:"token_cache_read,omitempty"`
+	TokenCacheWrite     int64          `json:"token_cache_write,omitempty"`
+	TokenOutputTotal    int64          `json:"token_output_total,omitempty"`
+	TokenTotal          int64          `json:"token_total,omitempty"`
 	TokenCacheHitPct    float64        `json:"token_cache_hit_pct,omitempty"`
 	LLMCalls            int64          `json:"llm_calls,omitempty"`
 	LLMCacheHits        int64          `json:"llm_cache_hits,omitempty"`
@@ -643,7 +643,7 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	} else if s.presenceCol != nil {
 		s.mu.RLock()
 		if raw, err := s.presenceCol.Get([]byte(low)); err == nil && len(raw) > 0 {
-			_ = json.Unmarshal(raw, &rec)
+			_ = DecodeAgentPresenceRecord(raw, &rec)
 		}
 		s.mu.RUnlock()
 	}
@@ -773,7 +773,7 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 
 	persistedAt := cached.lastPersisted
 	if dueForPersist && s.presenceCol != nil && !s.readOnly {
-		raw, err := json.Marshal(rec)
+		raw, err := jsoncodec.Marshal(rec)
 		if err != nil {
 			return rec, err
 		}
@@ -876,17 +876,17 @@ func (p *presenceState) setPiggySeqLocked(low string, seq uint64) {
 
 // WaitMessagesOptions configures low-resource blocking long-poll message wait.
 type WaitMessagesOptions struct {
-	AgentID        string
-	Repo           string
-	ThreadID       string
-	Priority       string
-	AfterID        string
-	Timeout        time.Duration
-	Transport      string
-	SessionID      string
-	Host           string
-	MarkDelivered  bool
-	Limit          int
+	AgentID       string
+	Repo          string
+	ThreadID      string
+	Priority      string
+	AfterID       string
+	Timeout       time.Duration
+	Transport     string
+	SessionID     string
+	Host          string
+	MarkDelivered bool
+	Limit         int
 }
 
 // WaitMessagesResult is returned by WaitForMessages.
@@ -1083,7 +1083,7 @@ func (s *Service) PopPiggybackMessages(ctx context.Context, agentID string, limi
 		s.stats.recordFullScan()
 		_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
 			var rec MessageRecord
-			if json.Unmarshal(doc, &rec) == nil {
+			if DecodeMessageRecord(doc, &rec) == nil {
 				candidates = append(candidates, rec)
 			}
 			return nil
@@ -1154,7 +1154,7 @@ func (s *Service) MarkDelivered(_ context.Context, agentID string, messageIDs []
 			continue
 		}
 		var rec MessageRecord
-		if json.Unmarshal(raw, &rec) != nil {
+		if DecodeMessageRecord(raw, &rec) != nil {
 			continue
 		}
 		if rec.DeliveredBy == nil {
@@ -1170,7 +1170,7 @@ func (s *Service) MarkDelivered(_ context.Context, agentID string, messageIDs []
 					rec.DeliveryMode = "delivered"
 				}
 			}
-			if updated, err := json.Marshal(rec); err == nil {
+			if updated, err := jsoncodec.Marshal(rec); err == nil {
 				if putDoc(s.msgCol, []byte(id), updated) == nil {
 					changed = true
 				}
@@ -1197,7 +1197,7 @@ func (s *Service) loadPresenceByIDsLocked(ids [][]byte) []AgentPresenceRecord {
 		}
 		buf = raw
 		var rec AgentPresenceRecord
-		if json.Unmarshal(raw, &rec) == nil {
+		if DecodeAgentPresenceRecord(raw, &rec) == nil {
 			out = append(out, rec)
 		}
 	}
@@ -1291,7 +1291,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			s.stats.recordFullScan()
 			_ = forEachDoc(s.presenceCol, func(_, doc []byte) error {
 				var rec AgentPresenceRecord
-				if json.Unmarshal(doc, &rec) == nil {
+				if DecodeAgentPresenceRecord(doc, &rec) == nil {
 					presRecords = append(presRecords, rec)
 				}
 				return nil

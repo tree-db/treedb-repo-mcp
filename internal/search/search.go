@@ -2,7 +2,6 @@ package search
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -2822,7 +2821,7 @@ func (e *Engine) GetFilesContextAtRef(ctx context.Context, reqs []FileContextReq
 						continue
 					}
 					var doc repoChunkDoc
-					if err := json.Unmarshal(r.Document, &doc); err != nil {
+					if err := decodeRepoChunkDoc(r.Document, &doc); err != nil {
 						continue
 					}
 					docsByID[string(r.ID)] = doc
@@ -3390,7 +3389,7 @@ func readFileContextFromView(ctx context.Context, view *collections.CollectionRe
 			continue
 		}
 		var doc repoChunkDoc
-		if err := json.Unmarshal(r.Document, &doc); err != nil {
+		if err := decodeRepoChunkDoc(r.Document, &doc); err != nil {
 			continue
 		}
 		if startLine > 0 && doc.Meta.EndLine < startLine {
@@ -3495,7 +3494,7 @@ func (e *Engine) GetGitHubThread(number int, excludeBots bool, offset, limit int
 			continue
 		}
 		var d ghItemDoc
-		if json.Unmarshal(r.Document, &d) == nil {
+		if decodeGHItemDoc(r.Document, &d) == nil {
 			itemDocs = append(itemDocs, d)
 		}
 	}
@@ -3534,7 +3533,7 @@ func (e *Engine) GetGitHubThread(number int, excludeBots bool, offset, limit int
 			continue
 		}
 		var d ghCommentDoc
-		if json.Unmarshal(r.Document, &d) != nil {
+		if decodeGHCommentDoc(r.Document, &d) != nil {
 			continue
 		}
 		if excludeBots && d.Meta.IsBot {
@@ -3769,7 +3768,7 @@ func decodeRepoHybridResultsWithFormat(spec store.TextAnalyzerSpec, results []co
 	out := make([]Hit, 0, len(results))
 	for _, r := range results {
 		var d repoChunkDoc
-		if !r.DocumentFound || json.Unmarshal(r.Document, &d) != nil {
+		if !r.DocumentFound || decodeRepoChunkDoc(r.Document, &d) != nil {
 			continue
 		}
 		sk, tm := firstScoreKind(r.Sources)
@@ -3808,7 +3807,7 @@ func decodeRepoTextResultsWithFormat(spec store.TextAnalyzerSpec, results []coll
 	out := make([]Hit, 0, len(results))
 	for _, r := range results {
 		var d repoChunkDoc
-		if len(r.Document) == 0 || json.Unmarshal(r.Document, &d) != nil {
+		if len(r.Document) == 0 || decodeRepoChunkDoc(r.Document, &d) != nil {
 			continue
 		}
 		h := Hit{
@@ -3848,7 +3847,7 @@ func decodeGHItemHybridResultsWithFormat(spec store.TextAnalyzerSpec, results []
 	out := make([]Hit, 0, len(results))
 	for _, r := range results {
 		var d ghItemDoc
-		if !r.DocumentFound || json.Unmarshal(r.Document, &d) != nil {
+		if !r.DocumentFound || decodeGHItemDoc(r.Document, &d) != nil {
 			continue
 		}
 		sk, tm := firstScoreKind(r.Sources)
@@ -3884,7 +3883,7 @@ func decodeGHItemTextResultsWithFormat(spec store.TextAnalyzerSpec, results []co
 	out := make([]Hit, 0, len(results))
 	for _, r := range results {
 		var d ghItemDoc
-		if len(r.Document) == 0 || json.Unmarshal(r.Document, &d) != nil {
+		if len(r.Document) == 0 || decodeGHItemDoc(r.Document, &d) != nil {
 			continue
 		}
 		h := Hit{
@@ -3918,7 +3917,7 @@ func decodeGHCommentHybridResultsWithFormat(spec store.TextAnalyzerSpec, results
 	out := make([]Hit, 0, len(results))
 	for _, r := range results {
 		var d ghCommentDoc
-		if !r.DocumentFound || json.Unmarshal(r.Document, &d) != nil {
+		if !r.DocumentFound || decodeGHCommentDoc(r.Document, &d) != nil {
 			continue
 		}
 		sk, tm := firstScoreKind(r.Sources)
@@ -3955,7 +3954,7 @@ func decodeGHCommentTextResultsWithFormat(spec store.TextAnalyzerSpec, results [
 	out := make([]Hit, 0, len(results))
 	for _, r := range results {
 		var d ghCommentDoc
-		if len(r.Document) == 0 || json.Unmarshal(r.Document, &d) != nil {
+		if len(r.Document) == 0 || decodeGHCommentDoc(r.Document, &d) != nil {
 			continue
 		}
 		h := Hit{
@@ -4241,7 +4240,7 @@ func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult) 
 	switch colName {
 	case store.ColRepoChunks:
 		var d repoChunkDoc
-		if json.Unmarshal(r.Document, &d) != nil {
+		if decodeRepoChunkDoc(r.Document, &d) != nil {
 			return Hit{}, "", nil, 0, false
 		}
 		sk, tm := firstScoreKind(r.Sources)
@@ -4271,7 +4270,7 @@ func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult) 
 		}, d.Body, fields, d.Meta.StartLine, true
 	case store.ColGHItems:
 		var d ghItemDoc
-		if json.Unmarshal(r.Document, &d) != nil {
+		if decodeGHItemDoc(r.Document, &d) != nil {
 			return Hit{}, "", nil, 0, false
 		}
 		sk, tm := firstScoreKind(r.Sources)
@@ -4301,7 +4300,7 @@ func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult) 
 		}, d.Body, fields, 0, true
 	case store.ColGHComments:
 		var d ghCommentDoc
-		if json.Unmarshal(r.Document, &d) != nil {
+		if decodeGHCommentDoc(r.Document, &d) != nil {
 			return Hit{}, "", nil, 0, false
 		}
 		sk, tm := firstScoreKind(r.Sources)
@@ -4338,7 +4337,7 @@ func decodeOneTextPhraseDoc(colName string, r collections.TextSearchResult) (Hit
 	switch colName {
 	case store.ColRepoChunks:
 		var d repoChunkDoc
-		if json.Unmarshal(r.Document, &d) != nil {
+		if decodeRepoChunkDoc(r.Document, &d) != nil {
 			return Hit{}, "", nil, 0, false
 		}
 		fields := []struct{ name, text string }{
@@ -4367,7 +4366,7 @@ func decodeOneTextPhraseDoc(colName string, r collections.TextSearchResult) (Hit
 		}, d.Body, fields, d.Meta.StartLine, true
 	case store.ColGHItems:
 		var d ghItemDoc
-		if json.Unmarshal(r.Document, &d) != nil {
+		if decodeGHItemDoc(r.Document, &d) != nil {
 			return Hit{}, "", nil, 0, false
 		}
 		fields := []struct{ name, text string }{
@@ -4396,7 +4395,7 @@ func decodeOneTextPhraseDoc(colName string, r collections.TextSearchResult) (Hit
 		}, d.Body, fields, 0, true
 	case store.ColGHComments:
 		var d ghCommentDoc
-		if json.Unmarshal(r.Document, &d) != nil {
+		if decodeGHCommentDoc(r.Document, &d) != nil {
 			return Hit{}, "", nil, 0, false
 		}
 		fields := []struct{ name, text string }{

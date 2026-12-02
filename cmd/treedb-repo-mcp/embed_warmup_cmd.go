@@ -1,13 +1,13 @@
 package main
 
 import (
-	"encoding/json"
 	"flag"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/localembed"
 )
 
@@ -69,7 +69,7 @@ func runEmbedWarmup(args []string) error {
 			"elapsed_ms": elapsed.Milliseconds(),
 			"status":     st,
 		}
-		b, _ := json.MarshalIndent(out, "", "  ")
+		b, _ := jsoncodec.MarshalIndent(out, "", "  ")
 		fmt.Println(string(b))
 		return nil
 	}

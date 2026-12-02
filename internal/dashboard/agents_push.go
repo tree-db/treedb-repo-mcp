@@ -2,7 +2,6 @@ package dashboard
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
 )
 
@@ -114,8 +114,13 @@ func (h *Handler) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	body, err := jsoncodec.ReadAllAndTrim(r.Body, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
 	var req coord.TouchPresenceInput
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := coord.DecodeTouchPresenceInput(body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
 		return
 	}
@@ -178,7 +183,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	connPayload, _ := json.Marshal(map[string]any{
+	connPayload, _ := jsoncodec.Marshal(map[string]any{
 		"agent_id":     agentID,
 		"transport":    transport,
 		"repo":         repo,
@@ -188,7 +193,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 	flusher.Flush()
 
 	writeMsg := func(msg coord.MessageRecord) bool {
-		raw, mErr := json.Marshal(msg)
+		raw, mErr := jsoncodec.Marshal(msg)
 		if mErr != nil {
 			return true
 		}

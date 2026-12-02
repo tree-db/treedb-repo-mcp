@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
 const defaultGitHubGraphQLEndpoint = "https://api.github.com/graphql"
@@ -121,8 +122,8 @@ type graphQLError struct {
 	Type    string `json:"type"`
 }
 
-func (c *GitHubClient) doGraphQL(ctx context.Context, query string, vars map[string]any, out any, stats *GitHubSyncStats) error {
-	payload, err := json.Marshal(graphQLRequest{Query: query, Variables: vars})
+func (c *GitHubClient) doGraphQL(ctx context.Context, query string, vars map[string]any, decodeData func(data []byte) error, stats *GitHubSyncStats) error {
+	payload, err := jsoncodec.Marshal(graphQLRequest{Query: query, Variables: vars})
 	if err != nil {
 		return err
 	}
@@ -173,11 +174,8 @@ func (c *GitHubClient) doGraphQL(ctx context.Context, query string, vars map[str
 			return fmt.Errorf("github graphql HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
 
-		var env struct {
-			Data   json.RawMessage `json:"data"`
-			Errors []graphQLError  `json:"errors"`
-		}
-		if err := json.Unmarshal(body, &env); err != nil {
+		var env gqlEnvelope
+		if err := decodeGraphQLEnvelope(body, &env); err != nil {
 			lastErr = fmt.Errorf("decode github graphql envelope: %w", err)
 			continue
 		}
@@ -189,7 +187,7 @@ func (c *GitHubClient) doGraphQL(ctx context.Context, query string, vars map[str
 			}
 			return fmt.Errorf("github graphql error: %s", msg)
 		}
-		if err := json.Unmarshal(env.Data, out); err != nil {
+		if err := decodeData(env.Data); err != nil {
 			return fmt.Errorf("decode github graphql data: %w", err)
 		}
 		if stats != nil {
@@ -518,48 +516,22 @@ func (c *GitHubClient) FetchUpdatedSince(
 func (c *GitHubClient) fetchIssues(ctx context.Context, owner, name string, since time.Time, onBatch func([]GitHubItem) error, stats *GitHubSyncStats) error {
 	var cursor any = nil
 	for {
-		var resp struct {
-			RateLimit  gqlRateLimit `json:"rateLimit"`
-			Repository struct {
-				Issues struct {
-					PageInfo gqlPageInfo `json:"pageInfo"`
-					Nodes    []struct {
-						ID        string     `json:"id"`
-						Number    int        `json:"number"`
-						Title     string     `json:"title"`
-						Body      string     `json:"body"`
-						State     string     `json:"state"`
-						URL       string     `json:"url"`
-						CreatedAt time.Time  `json:"createdAt"`
-						UpdatedAt time.Time  `json:"updatedAt"`
-						Author    *gqlAuthor `json:"author"`
-						Labels    struct {
-							PageInfo gqlPageInfo `json:"pageInfo"`
-							Nodes    []struct {
-								Name string `json:"name"`
-							} `json:"nodes"`
-						} `json:"labels"`
-						Comments struct {
-							PageInfo gqlPageInfo      `json:"pageInfo"`
-							Nodes    []gqlCommentNode `json:"nodes"`
-						} `json:"comments"`
-					} `json:"nodes"`
-				} `json:"issues"`
-			} `json:"repository"`
-		}
+		var resp gqlIssuesPageResp
 		if err := c.doGraphQL(ctx, issuesPageQuery, map[string]any{
 			"owner":  owner,
 			"name":   name,
 			"cursor": cursor,
-		}, &resp, stats); err != nil {
+		}, func(data []byte) error {
+			return decodeGQLIssuesPage(data, &resp)
+		}, stats); err != nil {
 			return fmt.Errorf("fetch issues page: %w", err)
 		}
 		stats.GraphQLCostTotal += resp.RateLimit.Cost
 		stats.RateRemaining = resp.RateLimit.Remaining
 
-		batch := make([]GitHubItem, 0, len(resp.Repository.Issues.Nodes))
+		batch := make([]GitHubItem, 0, len(resp.Nodes))
 		reachedWatermark := false
-		for _, n := range resp.Repository.Issues.Nodes {
+		for _, n := range resp.Nodes {
 			if !since.IsZero() && n.UpdatedAt.Before(since.Add(-time.Second)) {
 				reachedWatermark = true
 				break
@@ -567,10 +539,8 @@ func (c *GitHubClient) fetchIssues(ctx context.Context, owner, name string, sinc
 			if n.UpdatedAt.After(stats.LatestIssueAt) {
 				stats.LatestIssueAt = n.UpdatedAt
 			}
-			labels := make([]string, 0, len(n.Labels.Nodes))
-			for _, l := range n.Labels.Nodes {
-				labels = append(labels, l.Name)
-			}
+			labels := make([]string, 0, len(n.Labels.Values))
+			labels = append(labels, n.Labels.Values...)
 			if n.Labels.PageInfo.HasNextPage && n.Labels.PageInfo.EndCursor != "" {
 				extraLabels, err := c.fetchMoreLabels(ctx, n.ID, n.Labels.PageInfo.EndCursor, stats)
 				if err != nil {
@@ -624,10 +594,10 @@ func (c *GitHubClient) fetchIssues(ctx context.Context, owner, name string, sinc
 		if stats.IssuesFetched > 0 && stats.IssuesFetched%250 == 0 {
 			c.logf("github sync: issues=%d comments=%d gql_req=%d rate_rem=%d", stats.IssuesFetched, stats.CommentsFetched, stats.GraphQLRequests, stats.RateRemaining)
 		}
-		if reachedWatermark || !resp.Repository.Issues.PageInfo.HasNextPage || resp.Repository.Issues.PageInfo.EndCursor == "" {
+		if reachedWatermark || !resp.PageInfo.HasNextPage || resp.PageInfo.EndCursor == "" {
 			break
 		}
-		cursor = resp.Repository.Issues.PageInfo.EndCursor
+		cursor = resp.PageInfo.EndCursor
 	}
 	return nil
 }
@@ -635,63 +605,22 @@ func (c *GitHubClient) fetchIssues(ctx context.Context, owner, name string, sinc
 func (c *GitHubClient) fetchPRs(ctx context.Context, owner, name string, since time.Time, onBatch func([]GitHubItem) error, stats *GitHubSyncStats) error {
 	var cursor any = nil
 	for {
-		var resp struct {
-			RateLimit  gqlRateLimit `json:"rateLimit"`
-			Repository struct {
-				PullRequests struct {
-					PageInfo gqlPageInfo `json:"pageInfo"`
-					Nodes    []struct {
-						ID        string     `json:"id"`
-						Number    int        `json:"number"`
-						Title     string     `json:"title"`
-						Body      string     `json:"body"`
-						State     string     `json:"state"`
-						URL       string     `json:"url"`
-						CreatedAt time.Time  `json:"createdAt"`
-						UpdatedAt time.Time  `json:"updatedAt"`
-						MergedAt  *time.Time `json:"mergedAt"`
-						Author    *gqlAuthor `json:"author"`
-						Labels    struct {
-							PageInfo gqlPageInfo `json:"pageInfo"`
-							Nodes    []struct {
-								Name string `json:"name"`
-							} `json:"nodes"`
-						} `json:"labels"`
-						Files struct {
-							PageInfo gqlPageInfo `json:"pageInfo"`
-							Nodes    []struct {
-								Path string `json:"path"`
-							} `json:"nodes"`
-						} `json:"files"`
-						Comments struct {
-							PageInfo gqlPageInfo      `json:"pageInfo"`
-							Nodes    []gqlCommentNode `json:"nodes"`
-						} `json:"comments"`
-						Reviews struct {
-							PageInfo gqlPageInfo     `json:"pageInfo"`
-							Nodes    []gqlReviewNode `json:"nodes"`
-						} `json:"reviews"`
-						ReviewThreads struct {
-							PageInfo gqlPageInfo           `json:"pageInfo"`
-							Nodes    []gqlReviewThreadNode `json:"nodes"`
-						} `json:"reviewThreads"`
-					} `json:"nodes"`
-				} `json:"pullRequests"`
-			} `json:"repository"`
-		}
+		var resp gqlPRsPageResp
 		if err := c.doGraphQL(ctx, prsPageQuery, map[string]any{
 			"owner":  owner,
 			"name":   name,
 			"cursor": cursor,
-		}, &resp, stats); err != nil {
+		}, func(data []byte) error {
+			return decodeGQLPRsPage(data, &resp)
+		}, stats); err != nil {
 			return fmt.Errorf("fetch prs page: %w", err)
 		}
 		stats.GraphQLCostTotal += resp.RateLimit.Cost
 		stats.RateRemaining = resp.RateLimit.Remaining
 
-		batch := make([]GitHubItem, 0, len(resp.Repository.PullRequests.Nodes))
+		batch := make([]GitHubItem, 0, len(resp.Nodes))
 		reachedWatermark := false
-		for _, n := range resp.Repository.PullRequests.Nodes {
+		for _, n := range resp.Nodes {
 			if !since.IsZero() && n.UpdatedAt.Before(since.Add(-time.Second)) {
 				reachedWatermark = true
 				break
@@ -699,10 +628,8 @@ func (c *GitHubClient) fetchPRs(ctx context.Context, owner, name string, since t
 			if n.UpdatedAt.After(stats.LatestPRAt) {
 				stats.LatestPRAt = n.UpdatedAt
 			}
-			labels := make([]string, 0, len(n.Labels.Nodes))
-			for _, l := range n.Labels.Nodes {
-				labels = append(labels, l.Name)
-			}
+			labels := make([]string, 0, len(n.Labels.Values))
+			labels = append(labels, n.Labels.Values...)
 			if n.Labels.PageInfo.HasNextPage && n.Labels.PageInfo.EndCursor != "" {
 				extraLabels, err := c.fetchMoreLabels(ctx, n.ID, n.Labels.PageInfo.EndCursor, stats)
 				if err != nil {
@@ -710,10 +637,8 @@ func (c *GitHubClient) fetchPRs(ctx context.Context, owner, name string, since t
 				}
 				labels = append(labels, extraLabels...)
 			}
-			files := make([]string, 0, len(n.Files.Nodes))
-			for _, f := range n.Files.Nodes {
-				files = append(files, f.Path)
-			}
+			files := make([]string, 0, len(n.Files.Values))
+			files = append(files, n.Files.Values...)
 			if n.Files.PageInfo.HasNextPage && n.Files.PageInfo.EndCursor != "" {
 				extraFiles, err := c.fetchMorePRFiles(ctx, n.ID, n.Files.PageInfo.EndCursor, stats)
 				if err != nil {
@@ -847,10 +772,10 @@ func (c *GitHubClient) fetchPRs(ctx context.Context, owner, name string, since t
 		if stats.PRsFetched > 0 && stats.PRsFetched%240 == 0 {
 			c.logf("github sync: prs=%d comments=%d gql_req=%d rate_rem=%d", stats.PRsFetched, stats.CommentsFetched, stats.GraphQLRequests, stats.RateRemaining)
 		}
-		if reachedWatermark || !resp.Repository.PullRequests.PageInfo.HasNextPage || resp.Repository.PullRequests.PageInfo.EndCursor == "" {
+		if reachedWatermark || !resp.PageInfo.HasNextPage || resp.PageInfo.EndCursor == "" {
 			break
 		}
-		cursor = resp.Repository.PullRequests.PageInfo.EndCursor
+		cursor = resp.PageInfo.EndCursor
 	}
 	return nil
 }
@@ -858,24 +783,19 @@ func (c *GitHubClient) fetchPRs(ctx context.Context, owner, name string, since t
 func (c *GitHubClient) fetchMoreComments(ctx context.Context, nodeID, cursor string, stats *GitHubSyncStats) ([]GitHubComment, error) {
 	var out []GitHubComment
 	for cursor != "" {
-		var resp struct {
-			RateLimit gqlRateLimit `json:"rateLimit"`
-			Node      struct {
-				Comments struct {
-					PageInfo gqlPageInfo      `json:"pageInfo"`
-					Nodes    []gqlCommentNode `json:"nodes"`
-				} `json:"comments"`
-			} `json:"node"`
-		}
+		var rl gqlRateLimit
+		var conn gqlCommentsConn
 		if err := c.doGraphQL(ctx, moreIssueCommentsQuery, map[string]any{
 			"id":     nodeID,
 			"cursor": cursor,
-		}, &resp, stats); err != nil {
+		}, func(data []byte) error {
+			return decodeGQLNodeComments(data, &rl, &conn)
+		}, stats); err != nil {
 			return nil, fmt.Errorf("fetch extra comments for %s: %w", nodeID, err)
 		}
-		stats.GraphQLCostTotal += resp.RateLimit.Cost
-		stats.RateRemaining = resp.RateLimit.Remaining
-		for _, cm := range resp.Node.Comments.Nodes {
+		stats.GraphQLCostTotal += rl.Cost
+		stats.RateRemaining = rl.Remaining
+		for _, cm := range conn.Nodes {
 			out = append(out, GitHubComment{
 				ID:          cm.ID,
 				CommentKind: "issue_comment",
@@ -887,10 +807,10 @@ func (c *GitHubClient) fetchMoreComments(ctx context.Context, nodeID, cursor str
 				UpdatedAt:   cm.UpdatedAt,
 			})
 		}
-		if !resp.Node.Comments.PageInfo.HasNextPage {
+		if !conn.PageInfo.HasNextPage {
 			break
 		}
-		cursor = resp.Node.Comments.PageInfo.EndCursor
+		cursor = conn.PageInfo.EndCursor
 	}
 	return out, nil
 }
@@ -898,34 +818,27 @@ func (c *GitHubClient) fetchMoreComments(ctx context.Context, nodeID, cursor str
 func (c *GitHubClient) fetchMorePRFiles(ctx context.Context, prNodeID, cursor string, stats *GitHubSyncStats) ([]string, error) {
 	var out []string
 	for cursor != "" {
-		var resp struct {
-			RateLimit gqlRateLimit `json:"rateLimit"`
-			Node      struct {
-				Files struct {
-					PageInfo gqlPageInfo `json:"pageInfo"`
-					Nodes    []struct {
-						Path string `json:"path"`
-					} `json:"nodes"`
-				} `json:"files"`
-			} `json:"node"`
-		}
+		var rl gqlRateLimit
+		var conn gqlStringFieldConn
 		if err := c.doGraphQL(ctx, morePRFilesQuery, map[string]any{
 			"id":     prNodeID,
 			"cursor": cursor,
-		}, &resp, stats); err != nil {
+		}, func(data []byte) error {
+			return decodeGQLNodeStringFieldConn(data, "files", "path", &rl, &conn)
+		}, stats); err != nil {
 			return nil, fmt.Errorf("fetch extra PR files for %s: %w", prNodeID, err)
 		}
-		stats.GraphQLCostTotal += resp.RateLimit.Cost
-		stats.RateRemaining = resp.RateLimit.Remaining
-		for _, f := range resp.Node.Files.Nodes {
-			if f.Path != "" {
-				out = append(out, f.Path)
+		stats.GraphQLCostTotal += rl.Cost
+		stats.RateRemaining = rl.Remaining
+		for _, p := range conn.Values {
+			if p != "" {
+				out = append(out, p)
 			}
 		}
-		if !resp.Node.Files.PageInfo.HasNextPage {
+		if !conn.PageInfo.HasNextPage {
 			break
 		}
-		cursor = resp.Node.Files.PageInfo.EndCursor
+		cursor = conn.PageInfo.EndCursor
 	}
 	return out, nil
 }
@@ -933,34 +846,27 @@ func (c *GitHubClient) fetchMorePRFiles(ctx context.Context, prNodeID, cursor st
 func (c *GitHubClient) fetchMoreLabels(ctx context.Context, nodeID, cursor string, stats *GitHubSyncStats) ([]string, error) {
 	var out []string
 	for cursor != "" {
-		var resp struct {
-			RateLimit gqlRateLimit `json:"rateLimit"`
-			Node      struct {
-				Labels struct {
-					PageInfo gqlPageInfo `json:"pageInfo"`
-					Nodes    []struct {
-						Name string `json:"name"`
-					} `json:"nodes"`
-				} `json:"labels"`
-			} `json:"node"`
-		}
+		var rl gqlRateLimit
+		var conn gqlStringFieldConn
 		if err := c.doGraphQL(ctx, moreLabelsQuery, map[string]any{
 			"id":     nodeID,
 			"cursor": cursor,
-		}, &resp, stats); err != nil {
+		}, func(data []byte) error {
+			return decodeGQLNodeStringFieldConn(data, "labels", "name", &rl, &conn)
+		}, stats); err != nil {
 			return nil, fmt.Errorf("fetch extra labels for %s: %w", nodeID, err)
 		}
-		stats.GraphQLCostTotal += resp.RateLimit.Cost
-		stats.RateRemaining = resp.RateLimit.Remaining
-		for _, l := range resp.Node.Labels.Nodes {
-			if l.Name != "" {
-				out = append(out, l.Name)
+		stats.GraphQLCostTotal += rl.Cost
+		stats.RateRemaining = rl.Remaining
+		for _, name := range conn.Values {
+			if name != "" {
+				out = append(out, name)
 			}
 		}
-		if !resp.Node.Labels.PageInfo.HasNextPage {
+		if !conn.PageInfo.HasNextPage {
 			break
 		}
-		cursor = resp.Node.Labels.PageInfo.EndCursor
+		cursor = conn.PageInfo.EndCursor
 	}
 	return out, nil
 }
@@ -968,28 +874,23 @@ func (c *GitHubClient) fetchMoreLabels(ctx context.Context, nodeID, cursor strin
 func (c *GitHubClient) fetchMorePRReviews(ctx context.Context, prNodeID, cursor string, stats *GitHubSyncStats) ([]gqlReviewNode, error) {
 	var out []gqlReviewNode
 	for cursor != "" {
-		var resp struct {
-			RateLimit gqlRateLimit `json:"rateLimit"`
-			Node      struct {
-				Reviews struct {
-					PageInfo gqlPageInfo     `json:"pageInfo"`
-					Nodes    []gqlReviewNode `json:"nodes"`
-				} `json:"reviews"`
-			} `json:"node"`
-		}
+		var rl gqlRateLimit
+		var conn gqlReviewsConn
 		if err := c.doGraphQL(ctx, morePRReviewsQuery, map[string]any{
 			"id":     prNodeID,
 			"cursor": cursor,
-		}, &resp, stats); err != nil {
+		}, func(data []byte) error {
+			return decodeGQLNodeReviews(data, &rl, &conn)
+		}, stats); err != nil {
 			return nil, fmt.Errorf("fetch extra PR reviews for %s: %w", prNodeID, err)
 		}
-		stats.GraphQLCostTotal += resp.RateLimit.Cost
-		stats.RateRemaining = resp.RateLimit.Remaining
-		out = append(out, resp.Node.Reviews.Nodes...)
-		if !resp.Node.Reviews.PageInfo.HasNextPage {
+		stats.GraphQLCostTotal += rl.Cost
+		stats.RateRemaining = rl.Remaining
+		out = append(out, conn.Nodes...)
+		if !conn.PageInfo.HasNextPage {
 			break
 		}
-		cursor = resp.Node.Reviews.PageInfo.EndCursor
+		cursor = conn.PageInfo.EndCursor
 	}
 	return out, nil
 }
@@ -997,28 +898,23 @@ func (c *GitHubClient) fetchMorePRReviews(ctx context.Context, prNodeID, cursor 
 func (c *GitHubClient) fetchMorePRReviewThreads(ctx context.Context, prNodeID, cursor string, stats *GitHubSyncStats) ([]gqlReviewThreadNode, error) {
 	var out []gqlReviewThreadNode
 	for cursor != "" {
-		var resp struct {
-			RateLimit gqlRateLimit `json:"rateLimit"`
-			Node      struct {
-				ReviewThreads struct {
-					PageInfo gqlPageInfo           `json:"pageInfo"`
-					Nodes    []gqlReviewThreadNode `json:"nodes"`
-				} `json:"reviewThreads"`
-			} `json:"node"`
-		}
+		var rl gqlRateLimit
+		var conn gqlReviewThreadsConn
 		if err := c.doGraphQL(ctx, morePRReviewThreadsQuery, map[string]any{
 			"id":     prNodeID,
 			"cursor": cursor,
-		}, &resp, stats); err != nil {
+		}, func(data []byte) error {
+			return decodeGQLNodeReviewThreads(data, &rl, &conn)
+		}, stats); err != nil {
 			return nil, fmt.Errorf("fetch extra PR reviewThreads for %s: %w", prNodeID, err)
 		}
-		stats.GraphQLCostTotal += resp.RateLimit.Cost
-		stats.RateRemaining = resp.RateLimit.Remaining
-		out = append(out, resp.Node.ReviewThreads.Nodes...)
-		if !resp.Node.ReviewThreads.PageInfo.HasNextPage {
+		stats.GraphQLCostTotal += rl.Cost
+		stats.RateRemaining = rl.Remaining
+		out = append(out, conn.Nodes...)
+		if !conn.PageInfo.HasNextPage {
 			break
 		}
-		cursor = resp.Node.ReviewThreads.PageInfo.EndCursor
+		cursor = conn.PageInfo.EndCursor
 	}
 	return out, nil
 }
@@ -1026,24 +922,19 @@ func (c *GitHubClient) fetchMorePRReviewThreads(ctx context.Context, prNodeID, c
 func (c *GitHubClient) fetchMoreReviewThreadComments(ctx context.Context, threadNodeID, path string, line int, cursor string, stats *GitHubSyncStats) ([]GitHubComment, error) {
 	var out []GitHubComment
 	for cursor != "" {
-		var resp struct {
-			RateLimit gqlRateLimit `json:"rateLimit"`
-			Node      struct {
-				Comments struct {
-					PageInfo gqlPageInfo      `json:"pageInfo"`
-					Nodes    []gqlCommentNode `json:"nodes"`
-				} `json:"comments"`
-			} `json:"node"`
-		}
+		var rl gqlRateLimit
+		var conn gqlCommentsConn
 		if err := c.doGraphQL(ctx, moreReviewThreadCommentsQuery, map[string]any{
 			"id":     threadNodeID,
 			"cursor": cursor,
-		}, &resp, stats); err != nil {
+		}, func(data []byte) error {
+			return decodeGQLNodeComments(data, &rl, &conn)
+		}, stats); err != nil {
 			return nil, fmt.Errorf("fetch extra review thread comments for %s: %w", threadNodeID, err)
 		}
-		stats.GraphQLCostTotal += resp.RateLimit.Cost
-		stats.RateRemaining = resp.RateLimit.Remaining
-		for _, cm := range resp.Node.Comments.Nodes {
+		stats.GraphQLCostTotal += rl.Cost
+		stats.RateRemaining = rl.Remaining
+		for _, cm := range conn.Nodes {
 			out = append(out, GitHubComment{
 				ID:          cm.ID,
 				CommentKind: "review_comment",
@@ -1057,10 +948,10 @@ func (c *GitHubClient) fetchMoreReviewThreadComments(ctx context.Context, thread
 				UpdatedAt:   cm.UpdatedAt,
 			})
 		}
-		if !resp.Node.Comments.PageInfo.HasNextPage {
+		if !conn.PageInfo.HasNextPage {
 			break
 		}
-		cursor = resp.Node.Comments.PageInfo.EndCursor
+		cursor = conn.PageInfo.EndCursor
 	}
 	return out, nil
 }
@@ -1080,7 +971,7 @@ func AppendGitHubCache(cacheDir string, items []GitHubItem) error {
 		return err
 	}
 	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
+	enc := jsoncodec.NewEncoder(&buf)
 	for _, it := range items {
 		if err := enc.Encode(it); err != nil {
 			_ = f.Close()
@@ -1119,7 +1010,7 @@ func LoadGitHubCache(cacheDir string) ([]GitHubItem, error) {
 			continue
 		}
 		var it GitHubItem
-		if err := json.Unmarshal(line, &it); err != nil {
+		if err := decodeGitHubItem(line, &it); err != nil {
 			continue
 		}
 		key := fmt.Sprintf("%s:%d", it.Kind, it.Number)
