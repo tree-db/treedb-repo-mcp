@@ -675,6 +675,7 @@ func runDaemon(args []string) error {
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
 	skipInitialSync := fs.Bool("skip-initial-sync", false, "Do not run initial incremental sync before opening MCP listeners")
+	httpBestEffort := fs.Bool("http-best-effort", false, "Keep running on Unix socket if --http bind fails (used by stdio auto-start)")
 	_ = fs.Parse(args)
 
 	defer applyAutoMemoryLimit(false)()
@@ -682,7 +683,7 @@ func runDaemon(args []string) error {
 	if strings.TrimSpace(cf.configPath) != "" {
 		ctx, cancel := signalContext()
 		defer cancel()
-		return runMultiDaemon(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *skipInitialSync)
+		return runMultiDaemon(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *skipInitialSync, *httpBestEffort)
 	}
 
 	cfg, err := cf.toConfig()

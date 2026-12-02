@@ -416,6 +416,7 @@ type MultiDaemon struct {
 	globalStore      *store.Store
 	globalMem        *memory.Service
 	dashboardHandler http.Handler
+	httpBestEffort   bool
 
 	bgMu  sync.Mutex
 	bgCtx context.Context
@@ -640,6 +641,12 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 // SetDashboardHandler registers the HTTP handler serving /dashboard and /api/*.
 func (m *MultiDaemon) SetDashboardHandler(h http.Handler) {
 	m.dashboardHandler = h
+}
+
+// SetHTTPBestEffort allows ServeWithReady to log and continue on Unix-socket
+// IPC if the TCP HTTP/dashboard bind address is already in use.
+func (m *MultiDaemon) SetHTTPBestEffort(v bool) {
+	m.httpBestEffort = v
 }
 
 // ControlStore returns the TreeDB telemetry store (may be nil in standalone tests).
@@ -1815,20 +1822,25 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 	if m.httpAddr != "" {
 		ln, err := net.Listen("tcp", m.httpAddr)
 		if err != nil {
-			for _, l := range listeners {
-				_ = l.Close()
+			if m.httpBestEffort && len(listeners) > 0 {
+				m.logf("[multi-daemon] warning: HTTP/dashboard listener failed on %q (%v); continuing on unix://%s", m.httpAddr, err, m.socketPath)
+			} else {
+				for _, l := range listeners {
+					_ = l.Close()
+				}
+				return fmt.Errorf("listen tcp %q: %w", m.httpAddr, err)
 			}
-			return fmt.Errorf("listen tcp %q: %w", m.httpAddr, err)
+		} else {
+			listeners = append(listeners, ln)
+			srv := &http.Server{Handler: mux, ReadHeaderTimeout: 30 * time.Second}
+			servers = append(servers, srv)
+			m.logf("[multi-daemon] listening on http://%s/mcp (%d repos; dashboard: /dashboard, health: /health, status: /status)", ln.Addr().String(), len(m.Repos()))
+			go func() {
+				if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					errCh <- fmt.Errorf("http serve: %w", err)
+				}
+			}()
 		}
-		listeners = append(listeners, ln)
-		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 30 * time.Second}
-		servers = append(servers, srv)
-		m.logf("[multi-daemon] listening on http://%s/mcp (%d repos; dashboard: /dashboard, health: /health, status: /status)", ln.Addr().String(), len(m.Repos()))
-		go func() {
-			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errCh <- fmt.Errorf("http serve: %w", err)
-			}
-		}()
 	}
 
 	if len(servers) == 0 {

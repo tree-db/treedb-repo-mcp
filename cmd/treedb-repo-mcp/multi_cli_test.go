@@ -94,3 +94,49 @@ func TestRepoAdd_AppleSiliconDefaultManagedEmbedding(t *testing.T) {
 		t.Fatalf("expected nil embedding with --lexical-only, got %+v", regLex.Defaults.Embedding)
 	}
 }
+
+func TestRepoAdd_OptInDashboardHTTP(t *testing.T) {
+	t.Setenv("TREEDB_MCP_DISABLE_AUTO_EMBED", "1")
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "demo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default new registry stays private 0600 Unix-socket-only (http_addr empty).
+	cfgDef := filepath.Join(tmp, "repos-default.toml")
+	if err := runRepoAdd([]string{repoDir, "--config", cfgDef, "--no-github"}); err != nil {
+		t.Fatalf("runRepoAdd default: %v", err)
+	}
+	regDef, err := config.LoadRegistry(cfgDef)
+	if err != nil {
+		t.Fatalf("LoadRegistry default: %v", err)
+	}
+	if regDef.HTTPAddr != "" {
+		t.Fatalf("expected empty default http_addr for Unix-socket-only isolation, got %q", regDef.HTTPAddr)
+	}
+
+	// --http opts in and persists http_addr in repos.toml.
+	if err := runRepoAdd([]string{repoDir, "--config", cfgDef, "--no-github", "--http", "127.0.0.1:7337"}); err != nil {
+		t.Fatalf("runRepoAdd --http: %v", err)
+	}
+	regHTTP, err := config.LoadRegistry(cfgDef)
+	if err != nil {
+		t.Fatalf("LoadRegistry --http: %v", err)
+	}
+	if regHTTP.HTTPAddr != "127.0.0.1:7337" {
+		t.Fatalf("expected http_addr=127.0.0.1:7337, got %q", regHTTP.HTTPAddr)
+	}
+
+	// --no-http clears http_addr cleanly.
+	if err := runRepoAdd([]string{repoDir, "--config", cfgDef, "--no-github", "--no-http"}); err != nil {
+		t.Fatalf("runRepoAdd --no-http: %v", err)
+	}
+	regCleared, err := config.LoadRegistry(cfgDef)
+	if err != nil {
+		t.Fatalf("LoadRegistry --no-http: %v", err)
+	}
+	if regCleared.HTTPAddr != "" {
+		t.Fatalf("expected cleared http_addr with --no-http, got %q", regCleared.HTTPAddr)
+	}
+}

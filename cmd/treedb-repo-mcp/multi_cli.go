@@ -87,6 +87,8 @@ func runRepoAdd(args []string) error {
 	noGitHub := fs.Bool("no-github", false, "Disable GitHub indexing for this repo")
 	noWatch := fs.Bool("no-watch", false, "Disable fsnotify watching for this repo")
 	gitPoll := fs.String("git-poll", "", "Optional git poll interval override (e.g. 60s, 0s)")
+	httpBind := fs.String("http", "", "Opt-in HTTP/dashboard bind address to persist in repos.toml (e.g. 127.0.0.1:7337); omit for private 0600 Unix socket only")
+	noHTTP := fs.Bool("no-http", false, "Clear http_addr in repos.toml so the daemon listens only on its private 0600 Unix socket")
 	embedPreset := fs.String("embed-preset", "", "Optional default embedding preset for a new registry (e.g. auto, embeddinggemma-2, jina-code-v2, lexical)")
 	embedManaged := fs.Bool("embed-managed", false, "Enable managed local llama-server embeddings in [defaults.embedding]")
 	lexicalOnly := fs.Bool("lexical-only", false, "Disable automatic Apple Silicon Metal embeddings when creating a new registry")
@@ -123,6 +125,18 @@ func runRepoAdd(args []string) error {
 		return err
 	}
 	autoEnabledAppleMetal := false
+	enabledDashboardAddr := ""
+	needSave := false
+	if *noHTTP {
+		if strings.TrimSpace(reg.HTTPAddr) != "" {
+			reg.HTTPAddr = ""
+			needSave = true
+		}
+	} else if addr := strings.TrimSpace(*httpBind); addr != "" {
+		reg.HTTPAddr = addr
+		enabledDashboardAddr = addr
+		needSave = true
+	}
 	if isNewRegistry && reg.Defaults.Embedding == nil {
 		preset := strings.TrimSpace(*embedPreset)
 		if !*lexicalOnly && preset == "" && !*embedManaged &&
@@ -147,13 +161,19 @@ func runRepoAdd(args []string) error {
 			}
 			if emb.Enabled() {
 				reg.Defaults.Embedding = &emb
-				if err := config.SaveRegistry(*cfgPath, reg); err != nil {
-					return err
-				}
+				needSave = true
 			}
 		}
 	}
+	if needSave {
+		if err := config.SaveRegistry(*cfgPath, reg); err != nil {
+			return err
+		}
+	}
 	fmt.Printf("Registered %q (%s) in %s (%d repo(s) total)\n", added.Name, added.Path, *cfgPath, len(reg.Repos))
+	if enabledDashboardAddr != "" {
+		fmt.Printf("Enabled web dashboard & Memory Explorer at http://%s/dashboard (unauthenticated TCP listener; pass --no-http to disable)\n", enabledDashboardAddr)
+	}
 	if autoEnabledAppleMetal {
 		fmt.Printf("Enabled Apple Silicon Metal embeddings by default (preset=%s, idle_ttl=5m; pass --lexical-only to disable)\n", config.DefaultEmbedPreset)
 	}
@@ -306,7 +326,7 @@ func shortCommit(sha string) string {
 	return sha
 }
 
-func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpOverride string, skipInitialSync bool) error {
+func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpOverride string, skipInitialSync, httpBestEffort bool) error {
 	reg, err := config.LoadRegistry(registryPath)
 	if err != nil {
 		return err
@@ -331,6 +351,7 @@ func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpO
 	}
 	defer md.Close()
 	md.SetDashboardHandler(dashboard.New(md))
+	md.SetHTTPBestEffort(httpBestEffort)
 
 	srv, err := mcpserver.NewMultiFromDaemon(md)
 	if err != nil {
@@ -469,7 +490,7 @@ func runMultiMCP(ctx context.Context, registryPath, sockOverride, httpOverride s
 	if !noAutoStart {
 		autoArgs = []string{"daemon", "--config", config.CanonicalPath(registryPath), "--socket", sockPath}
 		if httpAddr != "" {
-			autoArgs = append(autoArgs, "--http", httpAddr)
+			autoArgs = append(autoArgs, "--http", httpAddr, "--http-best-effort")
 		}
 	}
 	return mcpserver.RunStdioProxy(ctx, sockPath, autoArgs, os.Stdin, os.Stdout)
