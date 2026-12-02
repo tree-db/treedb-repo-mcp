@@ -220,6 +220,222 @@ func SanitizeTextPreview(raw string, maxRunes int) string {
 	return trimRunes(s, maxRunes)
 }
 
+func computeFailureGroupsOverview(events []eventOverviewDoc) []FailureGroup {
+	type key struct {
+		errType string
+		tool    string
+	}
+	groups := make(map[key]*FailureGroup)
+	for _, e := range events {
+		if !e.IsError {
+			continue
+		}
+		et := strings.TrimSpace(e.ErrorType)
+		if et == "" {
+			et = ClassifyErrorType(e.ErrorMsg)
+		}
+		if et == "" {
+			et = "internal_error"
+		}
+		k := key{errType: et, tool: e.Tool}
+		g := groups[k]
+		if g == nil {
+			g = &FailureGroup{
+				ErrorType:   et,
+				Tool:        e.Tool,
+				LastSeenAt:  e.CreatedAt,
+				LastSeenISO: e.CreatedAtISO,
+				SampleError: e.ErrorMsg,
+			}
+			groups[k] = g
+		}
+		g.Count++
+		if e.CreatedAt > g.LastSeenAt {
+			g.LastSeenAt = e.CreatedAt
+			g.LastSeenISO = e.CreatedAtISO
+			if e.ErrorMsg != "" {
+				g.SampleError = e.ErrorMsg
+			}
+		}
+		if len(g.RecentErrors) < 5 {
+			g.RecentErrors = append(g.RecentErrors, FailureSample{
+				EventID:      e.ID,
+				CreatedAtISO: e.CreatedAtISO,
+				Repo:         e.Repo,
+				AgentID:      e.AgentID,
+				ClientName:   e.ClientName,
+				SessionID:    e.SessionID,
+				ErrorMsg:     e.ErrorMsg,
+			})
+		}
+	}
+	out := make([]FailureGroup, 0, len(groups))
+	for _, g := range groups {
+		out = append(out, *g)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].LastSeenAt > out[j].LastSeenAt
+	})
+	if len(out) > 25 {
+		out = out[:25]
+	}
+	return out
+}
+
+func computeClientBreakdownOverview(events []eventOverviewDoc) []ClientMetrics {
+	type acc struct {
+		clientName string
+		harness    string
+		version    string
+		count      int
+		errors     int
+		reqToks    int64
+		respToks   int64
+		lats       []int64
+		models     map[string]struct{}
+	}
+	byClient := make(map[string]*acc)
+	for _, e := range events {
+		cname := strings.TrimSpace(e.ClientName)
+		harness := strings.TrimSpace(e.Harness)
+		if cname == "" {
+			if harness != "" {
+				cname = harness
+			} else if e.AgentID != "" {
+				cname = e.AgentID
+			} else {
+				cname = "unknown"
+			}
+		}
+		k := strings.ToLower(cname) + "|" + strings.ToLower(harness)
+		a := byClient[k]
+		if a == nil {
+			a = &acc{
+				clientName: cname,
+				harness:    harness,
+				version:    e.ClientVersion,
+				models:     make(map[string]struct{}),
+			}
+			byClient[k] = a
+		}
+		a.count++
+		if e.IsError {
+			a.errors++
+		}
+		if a.version == "" && e.ClientVersion != "" {
+			a.version = e.ClientVersion
+		}
+		a.reqToks += int64(e.EstReqTokens)
+		a.respToks += int64(e.EstRespTokens)
+		a.lats = append(a.lats, e.LatencyMs)
+		if m := strings.TrimSpace(e.Model); m != "" {
+			a.models[m] = struct{}{}
+		}
+	}
+	out := make([]ClientMetrics, 0, len(byClient))
+	for _, a := range byClient {
+		sort.Slice(a.lats, func(i, j int) bool { return a.lats[i] < a.lats[j] })
+		var p50, p95 int64
+		if len(a.lats) > 0 {
+			p50 = a.lats[len(a.lats)/2]
+			p95 = a.lats[int(float64(len(a.lats)-1)*0.95)]
+		}
+		var errRate float64
+		if a.count > 0 {
+			errRate = float64(a.errors) * 100.0 / float64(a.count)
+		}
+		var models []string
+		for m := range a.models {
+			models = append(models, m)
+		}
+		sort.Strings(models)
+		out = append(out, ClientMetrics{
+			ClientName:      a.clientName,
+			Harness:         a.harness,
+			ClientVersion:   a.version,
+			Count:           a.count,
+			Errors:          a.errors,
+			ErrorRatePct:    errRate,
+			P50Ms:           p50,
+			P95Ms:           p95,
+			TotalReqTokens:  a.reqToks,
+			TotalRespTokens: a.respToks,
+			Models:          models,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].ClientName < out[j].ClientName
+	})
+	return out
+}
+
+func computeModelBreakdownOverview(events []eventOverviewDoc) []ModelMetrics {
+	type acc struct {
+		model    string
+		count    int
+		errors   int
+		reqToks  int64
+		respToks int64
+		lats     []int64
+	}
+	byModel := make(map[string]*acc)
+	for _, e := range events {
+		m := strings.TrimSpace(e.Model)
+		if m == "" {
+			continue
+		}
+		k := strings.ToLower(m)
+		a := byModel[k]
+		if a == nil {
+			a = &acc{model: m}
+			byModel[k] = a
+		}
+		a.count++
+		if e.IsError {
+			a.errors++
+		}
+		a.reqToks += int64(e.EstReqTokens)
+		a.respToks += int64(e.EstRespTokens)
+		a.lats = append(a.lats, e.LatencyMs)
+	}
+	out := make([]ModelMetrics, 0, len(byModel))
+	for _, a := range byModel {
+		sort.Slice(a.lats, func(i, j int) bool { return a.lats[i] < a.lats[j] })
+		var p50, p95 int64
+		if len(a.lats) > 0 {
+			p50 = a.lats[len(a.lats)/2]
+			p95 = a.lats[int(float64(len(a.lats)-1)*0.95)]
+		}
+		var errRate float64
+		if a.count > 0 {
+			errRate = float64(a.errors) * 100.0 / float64(a.count)
+		}
+		out = append(out, ModelMetrics{
+			Model:           a.model,
+			Count:           a.count,
+			Errors:          a.errors,
+			ErrorRatePct:    errRate,
+			P50Ms:           p50,
+			P95Ms:           p95,
+			TotalReqTokens:  a.reqToks,
+			TotalRespTokens: a.respToks,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Model < out[j].Model
+	})
+	return out
+}
+
 func computeFailureGroups(events []EventRecord) []FailureGroup {
 	type key struct {
 		errType string
@@ -559,8 +775,153 @@ func groupToolCallSessions(events []EventRecord) []ToolCallSessionSummary {
 	return out
 }
 
+// eventSessionDoc is a slim projection of EventRecord for session grouping,
+// skipping large ArgsSanitized/ResponsePreview/QueryPreview/ErrorMsg fields.
+type eventSessionDoc struct {
+	ID                 string   `json:"id"`
+	Tool               string   `json:"tool"`
+	Repo               string   `json:"repo,omitempty"`
+	Repos              []string `json:"repos,omitempty"`
+	AgentID            string   `json:"agent_id,omitempty"`
+	SessionID          string   `json:"session_id,omitempty"`
+	TransportSessionID string   `json:"transport_session_id,omitempty"`
+	Host               string   `json:"host,omitempty"`
+	ClientName         string   `json:"client_name,omitempty"`
+	ClientVersion      string   `json:"client_version,omitempty"`
+	Harness            string   `json:"harness,omitempty"`
+	Model              string   `json:"model,omitempty"`
+	EstReqTokens       int      `json:"est_req_tokens,omitempty"`
+	EstRespTokens      int      `json:"est_resp_tokens,omitempty"`
+	LatencyMs          int64    `json:"latency_ms"`
+	ZeroHits           bool     `json:"zero_hits,omitempty"`
+	IsError            bool     `json:"is_error,omitempty"`
+	CreatedAt          int64    `json:"created_at"`
+	CreatedAtISO       string   `json:"created_at_iso"`
+}
+
+func effectiveSessionKeyDoc(e eventSessionDoc) string {
+	if s := strings.TrimSpace(e.SessionID); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(e.TransportSessionID); s != "" {
+		return s
+	}
+	bucket := e.CreatedAt / 1800
+	if a := strings.TrimSpace(e.AgentID); a != "" {
+		return "agent:" + strings.ToLower(a) + ":" + time.Unix(bucket*1800, 0).UTC().Format("20060102T1504")
+	}
+	if c := strings.TrimSpace(e.ClientName); c != "" {
+		return "client:" + strings.ToLower(c) + ":" + time.Unix(bucket*1800, 0).UTC().Format("20060102T1504")
+	}
+	return "stateless:" + time.Unix(bucket*1800, 0).UTC().Format("20060102T1504")
+}
+
+func groupToolCallSessionsDocs(events []eventSessionDoc) []ToolCallSessionSummary {
+	type acc struct {
+		sum   ToolCallSessionSummary
+		repos map[string]struct{}
+		tools map[string]struct{}
+	}
+	bySess := make(map[string]*acc)
+	for _, e := range events {
+		sid := effectiveSessionKeyDoc(e)
+		a := bySess[sid]
+		if a == nil {
+			a = &acc{
+				sum: ToolCallSessionSummary{
+					SessionID:          sid,
+					TransportSessionID: e.TransportSessionID,
+					AgentID:            e.AgentID,
+					Host:               e.Host,
+					ClientName:         e.ClientName,
+					ClientVersion:      e.ClientVersion,
+					Harness:            e.Harness,
+					Model:              e.Model,
+					FirstSeenAt:        e.CreatedAt,
+					FirstSeenISO:       e.CreatedAtISO,
+					LastSeenAt:         e.CreatedAt,
+					LastSeenISO:        e.CreatedAtISO,
+				},
+				repos: make(map[string]struct{}),
+				tools: make(map[string]struct{}),
+			}
+			bySess[sid] = a
+		}
+		a.sum.CallCount++
+		if e.IsError {
+			a.sum.ErrorCount++
+		}
+		if e.ZeroHits {
+			a.sum.ZeroHitCount++
+		}
+		a.sum.TotalDurationMs += e.LatencyMs
+		a.sum.TotalReqTokens += int64(e.EstReqTokens)
+		a.sum.TotalRespTokens += int64(e.EstRespTokens)
+		if e.CreatedAt < a.sum.FirstSeenAt {
+			a.sum.FirstSeenAt = e.CreatedAt
+			a.sum.FirstSeenISO = e.CreatedAtISO
+		}
+		if e.CreatedAt >= a.sum.LastSeenAt {
+			a.sum.LastSeenAt = e.CreatedAt
+			a.sum.LastSeenISO = e.CreatedAtISO
+			if e.AgentID != "" {
+				a.sum.AgentID = e.AgentID
+			}
+			if e.Host != "" {
+				a.sum.Host = e.Host
+			}
+			if e.ClientName != "" {
+				a.sum.ClientName = e.ClientName
+			}
+			if e.ClientVersion != "" {
+				a.sum.ClientVersion = e.ClientVersion
+			}
+			if e.Harness != "" {
+				a.sum.Harness = e.Harness
+			}
+			if e.Model != "" {
+				a.sum.Model = e.Model
+			}
+			if e.TransportSessionID != "" {
+				a.sum.TransportSessionID = e.TransportSessionID
+			}
+		}
+		if e.Repo != "" {
+			a.repos[e.Repo] = struct{}{}
+		}
+		for _, r := range e.Repos {
+			if r != "" {
+				a.repos[r] = struct{}{}
+			}
+		}
+		if e.Tool != "" {
+			a.tools[e.Tool] = struct{}{}
+		}
+	}
+	out := make([]ToolCallSessionSummary, 0, len(bySess))
+	for _, a := range bySess {
+		for r := range a.repos {
+			a.sum.Repos = append(a.sum.Repos, r)
+		}
+		sort.Strings(a.sum.Repos)
+		for t := range a.tools {
+			a.sum.Tools = append(a.sum.Tools, t)
+		}
+		sort.Strings(a.sum.Tools)
+		out = append(out, a.sum)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].LastSeenAt != out[j].LastSeenAt {
+			return out[i].LastSeenAt > out[j].LastSeenAt
+		}
+		return out[i].SessionID < out[j].SessionID
+	})
+	return out
+}
+
 // ListToolCallSessions returns MCP tool-call sessions grouped by session_id /
-// transport session / implicit stateless window using TreeDB secondary indexes.
+// transport session / implicit stateless window using TreeDB secondary indexes
+// and a slim single-snapshot scan.
 func (c *ControlStore) ListToolCallSessions(now time.Time, window time.Duration, filter ToolCallSessionFilter) []ToolCallSessionSummary {
 	if c == nil {
 		return []ToolCallSessionSummary{}
@@ -576,18 +937,178 @@ func (c *ControlStore) ListToolCallSessions(now time.Time, window time.Duration,
 	if window > 0 {
 		sinceUnix = now.Add(-window).Unix()
 	}
-	events, err := c.ListEvents(EventFilter{
-		Repo:       filter.Repo,
-		ClientName: filter.ClientName,
-		Model:      filter.Model,
-		AgentID:    filter.AgentID,
-		SinceUnix:  sinceUnix,
-		Limit:      2000,
-	})
-	if err != nil {
+
+	const maxEvents = 2000
+	wantRepoRaw := strings.TrimSpace(filter.Repo)
+	wantRepo := strings.ToLower(wantRepoRaw)
+	wantClientRaw := strings.TrimSpace(filter.ClientName)
+	wantClient := strings.ToLower(wantClientRaw)
+	wantModelRaw := strings.TrimSpace(filter.Model)
+	wantModel := strings.ToLower(wantModelRaw)
+	wantAgent := strings.ToLower(strings.TrimSpace(filter.AgentID))
+
+	matches := func(e eventSessionDoc) bool {
+		if sinceUnix > 0 && e.CreatedAt < sinceUnix {
+			return false
+		}
+		if wantRepo != "" {
+			ok := strings.ToLower(e.Repo) == wantRepo
+			if !ok {
+				for _, r := range e.Repos {
+					if strings.ToLower(r) == wantRepo {
+						ok = true
+						break
+					}
+				}
+			}
+			if !ok {
+				return false
+			}
+		}
+		if wantAgent != "" && !strings.Contains(strings.ToLower(e.AgentID), wantAgent) {
+			return false
+		}
+		if wantClient != "" && !strings.Contains(strings.ToLower(e.ClientName+" "+e.Harness), wantClient) {
+			return false
+		}
+		if wantModel != "" && !strings.Contains(strings.ToLower(e.Model), wantModel) {
+			return false
+		}
+		return true
+	}
+
+	var docs []eventSessionDoc
+	c.mu.RLock()
+	if c.closed || c.eventsCol == nil {
+		c.mu.RUnlock()
 		return []ToolCallSessionSummary{}
 	}
-	sessions := groupToolCallSessions(events)
+
+	// Single-snapshot fast path when only the time window is active (default /api/sessions).
+	fastScanned := false
+	if sinceUnix > 0 && wantRepoRaw == "" && wantClientRaw == "" && wantModelRaw == "" && wantAgent == "" {
+		truncated, err := c.eventsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: sinceUnix, Inclusive: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
+			Limit: maxEvents + 1,
+		}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+			var e eventSessionDoc
+			if unmarshalEventSessionFast(doc.Document, &e) && e.CreatedAt >= sinceUnix {
+				docs = append(docs, e)
+			}
+			return true, nil
+		})
+		if err == nil && !truncated && len(docs) <= maxEvents {
+			c.idxStats.recordIndexed(ColMCPEvents, "created_at")
+			fastScanned = true
+		} else {
+			docs = docs[:0]
+		}
+	}
+
+	if !fastScanned {
+		var idSets [][][]byte
+		var usedIdx []string
+		if wantClientRaw != "" {
+			if ids, err := c.eventsCol.FindByIndexValue("client_name", wantClientRaw); err == nil {
+				if wantClient != wantClientRaw {
+					if lowIDs, err2 := c.eventsCol.FindByIndexValue("client_name", wantClient); err2 == nil {
+						ids = unionBytes(ids, lowIDs)
+					}
+				}
+				idSets = append(idSets, ids)
+				usedIdx = append(usedIdx, "client_name")
+			}
+		}
+		if wantModelRaw != "" {
+			if ids, err := c.eventsCol.FindByIndexValue("model", wantModelRaw); err == nil {
+				if wantModel != wantModelRaw {
+					if lowIDs, err2 := c.eventsCol.FindByIndexValue("model", wantModel); err2 == nil {
+						ids = unionBytes(ids, lowIDs)
+					}
+				}
+				idSets = append(idSets, ids)
+				usedIdx = append(usedIdx, "model")
+			}
+		}
+		if wantRepoRaw != "" {
+			if ids, idxs, ok := c.lookupRepoIndexIDsLocked(c.eventsCol, wantRepoRaw, true); ok {
+				idSets = append(idSets, ids)
+				usedIdx = append(usedIdx, idxs...)
+			}
+		}
+		if sinceUnix > 0 {
+			if ids, _, err := c.eventsCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
+				Lower: collections.IndexRangeBound{Value: sinceUnix, Inclusive: true},
+				Upper: collections.IndexRangeBound{Unbounded: true},
+			}); err == nil {
+				idSets = append(idSets, ids)
+				usedIdx = append(usedIdx, "created_at")
+			}
+		}
+
+		if len(idSets) == 1 && len(usedIdx) == 1 && usedIdx[0] == "created_at" {
+			c.idxStats.recordIndexed(ColMCPEvents, "created_at")
+			ids := idSets[0]
+			var buf []byte
+			for i := len(ids) - 1; i >= 0 && len(docs) < maxEvents; i-- {
+				raw, found, err := c.eventsCol.GetInto(ids[i], buf[:0])
+				if err != nil || !found || len(raw) == 0 {
+					continue
+				}
+				buf = raw
+				var e eventSessionDoc
+				if unmarshalEventSessionFast(raw, &e) && matches(e) {
+					docs = append(docs, e)
+				}
+			}
+		} else if len(idSets) > 0 {
+			c.idxStats.recordIndexed(ColMCPEvents, usedIdx...)
+			ids := intersectBytes(idSets)
+			var buf []byte
+			for _, id := range ids {
+				raw, found, err := c.eventsCol.GetInto(id, buf[:0])
+				if err != nil || !found || len(raw) == 0 {
+					continue
+				}
+				buf = raw
+				var e eventSessionDoc
+				if unmarshalEventSessionFast(raw, &e) && matches(e) {
+					docs = append(docs, e)
+				}
+			}
+			if len(docs) > maxEvents {
+				sort.Slice(docs, func(i, j int) bool {
+					if docs[i].CreatedAt != docs[j].CreatedAt {
+						return docs[i].CreatedAt > docs[j].CreatedAt
+					}
+					return docs[i].ID > docs[j].ID
+				})
+				docs = docs[:maxEvents]
+			}
+		} else {
+			c.idxStats.recordFullScan()
+			_ = forEachDoc(c.eventsCol, func(_, raw []byte) error {
+				var e eventSessionDoc
+				if unmarshalEventSessionFast(raw, &e) && matches(e) {
+					docs = append(docs, e)
+				}
+				return nil
+			})
+			if len(docs) > maxEvents {
+				sort.Slice(docs, func(i, j int) bool {
+					if docs[i].CreatedAt != docs[j].CreatedAt {
+						return docs[i].CreatedAt > docs[j].CreatedAt
+					}
+					return docs[i].ID > docs[j].ID
+				})
+				docs = docs[:maxEvents]
+			}
+		}
+	}
+	c.mu.RUnlock()
+
+	sessions := groupToolCallSessionsDocs(docs)
 	qLow := strings.ToLower(strings.TrimSpace(filter.Query))
 	if qLow != "" {
 		filtered := make([]ToolCallSessionSummary, 0, len(sessions))
@@ -626,9 +1147,9 @@ func (c *ControlStore) ListSessionCalls(sessionID string, limit int) ([]EventRec
 		limit = 500
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
 	if c.closed || c.eventsCol == nil {
+		c.mu.RUnlock()
 		return []EventRecord{}, nil
 	}
 
@@ -661,6 +1182,7 @@ func (c *ControlStore) ListSessionCalls(sessionID string, limit int) ([]EventRec
 			})
 		}
 	}
+	c.mu.RUnlock()
 
 	var out []EventRecord
 	for _, e := range candidates {

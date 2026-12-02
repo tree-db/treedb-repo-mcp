@@ -5,11 +5,15 @@ import (
 	_ "embed"
 	"encoding/csv"
 	"encoding/json"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/snissn/compress/gzip"
 
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
@@ -57,7 +61,62 @@ func (h *Handler) coordService() *coord.Service {
 	return nil
 }
 
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		gz, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return gz
+	},
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz          *gzip.Writer
+	wroteHeader bool
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	g.Header().Del("Content-Length")
+	g.Header().Set("Content-Encoding", "gzip")
+	g.Header().Add("Vary", "Accept-Encoding")
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	return g.gz.Write(p)
+}
+
+func shouldGzipRequest(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	switch r.URL.Path {
+	case "/api/messages/stream", "/api/messages/wait":
+		return false
+	}
+	return strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if shouldGzipRequest(r) {
+		gz := gzipWriterPool.Get().(*gzip.Writer)
+		gz.Reset(w)
+		gw := &gzipResponseWriter{ResponseWriter: w, gz: gz}
+		defer func() {
+			if gw.wroteHeader {
+				_ = gz.Close()
+			}
+			gz.Reset(io.Discard)
+			gzipWriterPool.Put(gz)
+		}()
+		w = gw
+	}
 	switch r.URL.Path {
 	case "/dashboard", "/dashboard/":
 		if r.Method != http.MethodGet {
@@ -353,6 +412,32 @@ func summarizeMessages(msgs []coord.MessageRecord) messageSummary {
 	return s
 }
 
+func filterLeasesByStatus(all []coord.LeaseRecord, status string, limit int) []coord.LeaseRecord {
+	st := strings.ToLower(strings.TrimSpace(status))
+	if st == "" {
+		st = "open"
+	}
+	out := make([]coord.LeaseRecord, 0, min(len(all), limit))
+	for _, l := range all {
+		switch st {
+		case "all":
+		case "open":
+			if l.State != "active" && l.State != "stale" {
+				continue
+			}
+		default:
+			if l.State != st {
+				continue
+			}
+		}
+		out = append(out, l)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
 func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	q := r.URL.Query()
@@ -377,8 +462,65 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 	var recentTurns any = []any{}
 	var recentEvents any = []any{}
 
+	// Fan out independent data legs concurrently (memories, leases+messages, telemetry+status).
+	var wg sync.WaitGroup
+	var memSummary memorySummary
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, memSummary = h.collectMemories(r.Context(), repoFilter, "", "", false, "", false, 100)
+	}()
+
+	var leases []coord.LeaseRecord
+	var lSum leaseSummary
+	var recentMessages []coord.MessageRecord
+	var mSum messageSummary
+	if coordSvc := h.coordService(); coordSvc != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			allLeases := coordSvc.ListLeases(r.Context(), coord.LeaseFilter{Repo: repoFilter, Status: "all", Limit: 200})
+			lSum = summarizeLeases(allLeases)
+			leases = filterLeasesByStatus(allLeases, "open", 100)
+			var msgSince int64
+			if windowDur > 0 {
+				msgSince = now.Add(-windowDur).Unix()
+			}
+			recentMessages = coordSvc.ListMessages(r.Context(), coord.MessageListOptions{
+				Repo:      repoFilter,
+				SinceUnix: msgSince,
+				Limit:     100,
+			})
+			mSum = summarizeMessages(recentMessages)
+		}()
+	}
+
 	if h.md != nil {
-		st := h.md.MultiStatus()
+		var q24Map map[string]int
+		if cs := h.md.ControlStore(); cs != nil {
+			ov, qMap, sess, turns, evs := cs.DashboardSnapshotFiltered(now, windowDur, repoFilter, 80, 80)
+			overview = ov
+			sessions = sess
+			teleSessions = sess
+			recentTurns = turns
+			recentEvents = evs
+			if windowDur == 24*time.Hour && repoFilter == "" {
+				q24Map = qMap
+			}
+		}
+		// MultiStatusWithQueries24h and collectActiveAgents are independent once
+		// DashboardSnapshotFiltered has produced teleSessions + q24Map.
+		var st daemon.MultiStatusReport
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st = h.md.MultiStatusWithQueries24h(q24Map)
+		}()
+		var activeAgents []coord.AgentSummary
+		var agentSummary coord.AgentListSummary
+		activeAgents, agentSummary = h.collectActiveAgents(r.Context(), now, windowDur, repoFilter, "", "", 100, teleSessions, coordSessions)
+		wg.Wait()
+
 		reg := h.md.RegistryConfigSnapshot()
 		ttl, _ := reg.EffectiveRepoIdleTTL()
 		defaultRepo = st.DefaultRepo
@@ -392,63 +534,76 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		for _, s := range st.Summaries {
 			totalDiskMiB += s.DiskMiB
 		}
-		if cs := h.md.ControlStore(); cs != nil {
-			ov, _, sess, turns, evs := cs.DashboardSnapshotFiltered(now, windowDur, repoFilter, 80, 80)
-			overview = ov
-			sessions = sess
-			teleSessions = sess
-			recentTurns = turns
-			recentEvents = evs
+
+		overview.ActiveAgents15m = agentSummary.ActiveTotalCount
+		if agentSummary.TotalCount > overview.ActiveAgents24h {
+			overview.ActiveAgents24h = agentSummary.TotalCount
 		}
-	} else {
-		mode = "memory-serve"
-		if coordSvc := h.coordService(); coordSvc != nil {
-			sinceMin := int(windowDur.Minutes())
-			csess, cturns := coordSvc.ListTurnsAndSessions(repoFilter, "", "", sinceMin, 80)
-			sessions = csess
-			coordSessions = csess
-			recentTurns = cturns
-			overview.Turns24h = len(cturns)
-			active15m := map[string]struct{}{}
-			activeWin := map[string]struct{}{}
-			cutoff15m := now.Add(-15 * time.Minute).Unix()
-			for _, ss := range csess {
-				activeWin[ss.AgentID] = struct{}{}
-				if ss.LastSeenAt >= cutoff15m {
-					active15m[ss.AgentID] = struct{}{}
-				}
+		if leases == nil {
+			leases = []coord.LeaseRecord{}
+		}
+		if recentMessages == nil {
+			recentMessages = []coord.MessageRecord{}
+		}
+		if backfillQueue == nil {
+			backfillQueue = []string{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"generated_at":      now.Format(time.RFC3339),
+			"mode":              mode,
+			"active_repo":       repoFilter,
+			"active_window":     windowLabel,
+			"default_repo":      defaultRepo,
+			"allow_repo_admin":  allowRepoAdmin,
+			"repo_idle_ttl":     repoIdleTTL,
+			"repo_idle_days":    repoIdleDays,
+			"overall_health":    overallHealth,
+			"repo_count":        repoCount,
+			"total_disk_mib":    totalDiskMiB,
+			"backfill_queue":    backfillQueue,
+			"overview":          overview,
+			"tool_descriptions": mcpserver.ToolDescriptions(),
+			"agent_summary":     agentSummary,
+			"active_agents":     activeAgents,
+			"memory_summary":    memSummary,
+			"lease_summary":     lSum,
+			"leases":            leases,
+			"messages_summary":  mSum,
+			"recent_messages":   recentMessages,
+			"repos":             repoSummaries,
+			"sessions":          sessions,
+			"recent_turns":      recentTurns,
+			"recent_events":     recentEvents,
+		})
+		return
+	}
+
+	mode = "memory-serve"
+	if coordSvc := h.coordService(); coordSvc != nil {
+		sinceMin := int(windowDur.Minutes())
+		csess, cturns := coordSvc.ListTurnsAndSessions(repoFilter, "", "", sinceMin, 80)
+		sessions = csess
+		coordSessions = csess
+		recentTurns = cturns
+		overview.Turns24h = len(cturns)
+		active15m := map[string]struct{}{}
+		activeWin := map[string]struct{}{}
+		cutoff15m := now.Add(-15 * time.Minute).Unix()
+		for _, ss := range csess {
+			activeWin[ss.AgentID] = struct{}{}
+			if ss.LastSeenAt >= cutoff15m {
+				active15m[ss.AgentID] = struct{}{}
 			}
-			overview.ActiveAgents15m = len(active15m)
-			overview.ActiveAgents24h = len(activeWin)
 		}
+		overview.ActiveAgents15m = len(active15m)
+		overview.ActiveAgents24h = len(activeWin)
 	}
 
 	activeAgents, agentSummary := h.collectActiveAgents(r.Context(), now, windowDur, repoFilter, "", "", 100, teleSessions, coordSessions)
+	wg.Wait()
 	overview.ActiveAgents15m = agentSummary.ActiveTotalCount
 	if agentSummary.TotalCount > overview.ActiveAgents24h {
 		overview.ActiveAgents24h = agentSummary.TotalCount
-	}
-
-	_, memSummary := h.collectMemories(r.Context(), repoFilter, "", "", false, "", false, 100)
-
-	var leases []coord.LeaseRecord
-	var lSum leaseSummary
-	var recentMessages []coord.MessageRecord
-	var mSum messageSummary
-	if coordSvc := h.coordService(); coordSvc != nil {
-		allLeases := coordSvc.ListLeases(r.Context(), coord.LeaseFilter{Repo: repoFilter, Status: "all", Limit: 200})
-		lSum = summarizeLeases(allLeases)
-		leases = coordSvc.ListLeases(r.Context(), coord.LeaseFilter{Repo: repoFilter, Status: "open", Limit: 100})
-		var msgSince int64
-		if windowDur > 0 {
-			msgSince = now.Add(-windowDur).Unix()
-		}
-		recentMessages = coordSvc.ListMessages(r.Context(), coord.MessageListOptions{
-			Repo:      repoFilter,
-			SinceUnix: msgSince,
-			Limit:     100,
-		})
-		mSum = summarizeMessages(recentMessages)
 	}
 	if leases == nil {
 		leases = []coord.LeaseRecord{}
@@ -461,31 +616,31 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"generated_at":     now.Format(time.RFC3339),
-		"mode":             mode,
-		"active_repo":      repoFilter,
-		"active_window":    windowLabel,
-		"default_repo":     defaultRepo,
-		"allow_repo_admin": allowRepoAdmin,
-		"repo_idle_ttl":    repoIdleTTL,
-		"repo_idle_days":   repoIdleDays,
-		"overall_health":   overallHealth,
-		"repo_count":       repoCount,
-		"total_disk_mib":   totalDiskMiB,
-		"backfill_queue":   backfillQueue,
+		"generated_at":      now.Format(time.RFC3339),
+		"mode":              mode,
+		"active_repo":       repoFilter,
+		"active_window":     windowLabel,
+		"default_repo":      defaultRepo,
+		"allow_repo_admin":  allowRepoAdmin,
+		"repo_idle_ttl":     repoIdleTTL,
+		"repo_idle_days":    repoIdleDays,
+		"overall_health":    overallHealth,
+		"repo_count":        repoCount,
+		"total_disk_mib":    totalDiskMiB,
+		"backfill_queue":    backfillQueue,
 		"overview":          overview,
 		"tool_descriptions": mcpserver.ToolDescriptions(),
 		"agent_summary":     agentSummary,
-		"active_agents":    activeAgents,
-		"memory_summary":   memSummary,
-		"lease_summary":    lSum,
-		"leases":           leases,
-		"messages_summary": mSum,
-		"recent_messages":  recentMessages,
-		"repos":            repoSummaries,
-		"sessions":         sessions,
-		"recent_turns":     recentTurns,
-		"recent_events":    recentEvents,
+		"active_agents":     activeAgents,
+		"memory_summary":    memSummary,
+		"lease_summary":     lSum,
+		"leases":            leases,
+		"messages_summary":  mSum,
+		"recent_messages":   recentMessages,
+		"repos":             repoSummaries,
+		"sessions":          sessions,
+		"recent_turns":      recentTurns,
+		"recent_events":     recentEvents,
 	})
 }
 
@@ -851,22 +1006,41 @@ func (h *Handler) collectMemories(
 		}
 	}
 
+	results := make([][]memory.MemoryView, len(targets))
+	opts := memory.RecallOptions{
+		Query:              strings.TrimSpace(query),
+		Mode:               "lexical",
+		Tier:               strings.TrimSpace(tierFilter),
+		VerificationStatus: strings.TrimSpace(verFilter),
+		IncludeInactive:    includeInactive,
+		ExcludeHandoffs:    strings.TrimSpace(tierFilter) == "",
+		TopK:               100,
+	}
+	if len(targets) <= 1 {
+		for i, t := range targets {
+			if rec, err := t.svc.Recall(ctx, opts); err == nil {
+				results[i] = rec.Memories
+			}
+		}
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(len(targets))
+		for i, t := range targets {
+			i, t := i, t
+			go func() {
+				defer wg.Done()
+				if rec, err := t.svc.Recall(ctx, opts); err == nil {
+					results[i] = rec.Memories
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
 	var all []memory.MemoryView
 	var sum memorySummary
-	for _, t := range targets {
-		rec, err := t.svc.Recall(ctx, memory.RecallOptions{
-			Query:              strings.TrimSpace(query),
-			Mode:               "lexical",
-			Tier:               strings.TrimSpace(tierFilter),
-			VerificationStatus: strings.TrimSpace(verFilter),
-			IncludeInactive:    includeInactive,
-			ExcludeHandoffs:    strings.TrimSpace(tierFilter) == "",
-			TopK:               100,
-		})
-		if err != nil {
-			continue
-		}
-		for _, mv := range rec.Memories {
+	for i, t := range targets {
+		for _, mv := range results[i] {
 			mv.Repo = t.name
 			sum.Total++
 			if t.name == "global" {
@@ -1124,13 +1298,7 @@ func (h *Handler) handleListLeases(w http.ResponseWriter, r *http.Request) {
 		Limit:   500,
 	})
 	sum := summarizeLeases(all)
-	items := coordSvc.ListLeases(r.Context(), coord.LeaseFilter{
-		Repo:    q.Get("repo"),
-		AgentID: q.Get("agent_id"),
-		Status:  status,
-		Query:   q.Get("q"),
-		Limit:   limit,
-	})
+	items := filterLeasesByStatus(all, status, limit)
 	if items == nil {
 		items = []coord.LeaseRecord{}
 	}
@@ -1414,7 +1582,7 @@ func (h *Handler) handleActivity(w http.ResponseWriter, r *http.Request) {
 
 	if h.md != nil && h.md.ControlStore() != nil {
 		cs := h.md.ControlStore()
-		_, _, sessions, _, _ := cs.DashboardSnapshotFiltered(now, winDur, repo, 80, 0)
+		sessions := cs.AgentSessionSummaries(now, winDur, repo)
 		filteredSessions := make([]telemetry.AgentSessionSummary, 0)
 		statusLow := strings.ToLower(status)
 		for _, ss := range sessions {

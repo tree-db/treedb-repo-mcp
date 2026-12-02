@@ -197,12 +197,22 @@ func (s *Service) InspectCollections() []CollectionIndexInfo {
 	if s == nil {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	snap := s.stats.snapshot()
-	cols := []*collections.Collection{s.msgCol, s.leaseCol, s.turnCol, s.presenceCol}
+	type colEntry struct {
+		col   *collections.Collection
+		count int
+	}
+	cols := []colEntry{
+		{s.msgCol, int(s.msgCount.Load())},
+		{s.leaseCol, int(s.leaseCount.Load())},
+		{s.turnCol, int(s.turnCount.Load())},
+		{s.presenceCol, int(s.presenceCount.Load())},
+	}
 	var out []CollectionIndexInfo
-	for _, col := range cols {
+	for _, entry := range cols {
+		col := entry.col
 		if col == nil {
 			continue
 		}
@@ -211,11 +221,16 @@ func (s *Service) InspectCollections() []CollectionIndexInfo {
 		if fmtStr == "" {
 			fmtStr = string(collections.DocumentFormatJSON)
 		}
-		count := 0
-		_ = forEachDoc(col, func(_, _ []byte) error {
-			count++
-			return nil
-		})
+		count := entry.count
+		if s.readOnly {
+			count = 0
+			_ = forEachDoc(col, func(_, _ []byte) error {
+				count++
+				return nil
+			})
+		} else if count < 0 {
+			count = 0
+		}
 		info := CollectionIndexInfo{
 			Name:           meta.Name,
 			DocumentFormat: fmtStr,
@@ -374,11 +389,13 @@ func (s *Service) loadMessagesByIDsLocked(ids [][]byte) []MessageRecord {
 		return nil
 	}
 	out := make([]MessageRecord, 0, len(ids))
+	var buf []byte
 	for _, id := range ids {
-		raw, err := s.msgCol.Get(id)
-		if err != nil || len(raw) == 0 {
+		raw, found, err := s.msgCol.GetInto(id, buf[:0])
+		if err != nil || !found || len(raw) == 0 {
 			continue
 		}
+		buf = raw
 		var rec MessageRecord
 		if json.Unmarshal(raw, &rec) == nil {
 			out = append(out, rec)
@@ -392,11 +409,13 @@ func (s *Service) loadLeasesByIDsLocked(ids [][]byte) []LeaseRecord {
 		return nil
 	}
 	out := make([]LeaseRecord, 0, len(ids))
+	var buf []byte
 	for _, id := range ids {
-		raw, err := s.leaseCol.Get(id)
-		if err != nil || len(raw) == 0 {
+		raw, found, err := s.leaseCol.GetInto(id, buf[:0])
+		if err != nil || !found || len(raw) == 0 {
 			continue
 		}
+		buf = raw
 		var rec LeaseRecord
 		if json.Unmarshal(raw, &rec) == nil {
 			out = append(out, rec)

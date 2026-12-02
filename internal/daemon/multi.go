@@ -1646,15 +1646,30 @@ func ensureGitHubMirrorClone(ctx context.Context, slug, dest string) error {
 
 // MultiStatus builds the unified MultiStatusReport across all mounted repositories.
 func (m *MultiDaemon) MultiStatus() MultiStatusReport {
+	var q24Map map[string]int
+	if m.control != nil {
+		q24Map = m.control.RepoQueries24h(time.Now().UTC())
+	}
+	return m.MultiStatusWithQueries24h(q24Map)
+}
+
+// MultiStatusWithQueries24h builds the unified MultiStatusReport reusing a
+// precomputed 24h per-repo query map (avoiding duplicate mcp_events scans when
+// called alongside ControlStore.DashboardSnapshotFiltered).
+func (m *MultiDaemon) MultiStatusWithQueries24h(q24Map map[string]int) MultiStatusReport {
 	repos := m.Repos()
 	summaries := make([]RepoSummary, len(repos))
 	reposMap := make(map[string]StatusReport, len(repos))
 
 	usageMap := map[string]telemetry.RepoUsage{}
-	q24Map := map[string]int{}
 	if m.control != nil {
 		usageMap = m.control.RepoUsageMap()
-		_, q24Map, _, _, _ = m.control.DashboardSnapshot(time.Now().UTC(), 1, 1)
+		if q24Map == nil {
+			q24Map = m.control.RepoQueries24h(time.Now().UTC())
+		}
+	}
+	if q24Map == nil {
+		q24Map = map[string]int{}
 	}
 	now := time.Now().UTC()
 

@@ -641,11 +641,11 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	if hasCached {
 		rec = cached.rec
 	} else if s.presenceCol != nil {
-		s.mu.Lock()
+		s.mu.RLock()
 		if raw, err := s.presenceCol.Get([]byte(low)); err == nil && len(raw) > 0 {
 			_ = json.Unmarshal(raw, &rec)
 		}
-		s.mu.Unlock()
+		s.mu.RUnlock()
 	}
 
 	prevRepo := rec.RepoLower
@@ -778,7 +778,11 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 			return rec, err
 		}
 		s.mu.Lock()
-		err = putDoc(s.presenceCol, []byte(low), raw)
+		inserted, pErr := putDocTrack(s.presenceCol, []byte(low), raw)
+		err = pErr
+		if err == nil && inserted {
+			s.presenceCount.Add(1)
+		}
 		if err == nil && flush {
 			err = s.flushLocked()
 		}
@@ -1070,7 +1074,7 @@ func (s *Service) PopPiggybackMessages(ctx context.Context, agentID string, limi
 
 	// Query all candidate messages for agentID via TreeDB's to_lower + broadcast
 	// secondary indexes, filter undelivered unread BEFORE applying limit.
-	s.mu.Lock()
+	s.mu.RLock()
 	nowUnix := s.now().Unix()
 	var candidates []MessageRecord
 	if ids, ok := s.findMessageIDsForAgentLocked(aid); ok {
@@ -1085,7 +1089,7 @@ func (s *Service) PopPiggybackMessages(ctx context.Context, agentID string, limi
 			return nil
 		})
 	}
-	s.mu.Unlock()
+	s.mu.RUnlock()
 
 	var undelivered []MessageRecord
 	for _, m := range candidates {
@@ -1185,11 +1189,13 @@ func (s *Service) loadPresenceByIDsLocked(ids [][]byte) []AgentPresenceRecord {
 		return nil
 	}
 	out := make([]AgentPresenceRecord, 0, len(ids))
+	var buf []byte
 	for _, id := range ids {
-		raw, err := s.presenceCol.Get(id)
-		if err != nil || len(raw) == 0 {
+		raw, found, err := s.presenceCol.GetInto(id, buf[:0])
+		if err != nil || !found || len(raw) == 0 {
 			continue
 		}
+		buf = raw
 		var rec AgentPresenceRecord
 		if json.Unmarshal(raw, &rec) == nil {
 			out = append(out, rec)
@@ -1246,7 +1252,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 
 	// 1. Load persisted agent_presence via TreeDB secondary/range indexes.
 	var presRecords []AgentPresenceRecord
-	s.mu.Lock()
+	s.mu.RLock()
 	if s.presenceCol != nil {
 		var idSets [][][]byte
 		var usedIdx []string
@@ -1292,7 +1298,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			})
 		}
 	}
-	s.mu.Unlock()
+	s.mu.RUnlock()
 
 	for _, rec := range presRecords {
 		a := ensure(rec.AgentID)

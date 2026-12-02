@@ -1576,11 +1576,8 @@ func listRepoFiles(repoDir string) ([]string, error) {
 }
 
 func gitHeadSHA(repoDir string) string {
-	out, err := exec.Command("git", "-C", repoDir, "rev-parse", "HEAD").Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
+	sha, _ := ResolveGitHeadFast(context.Background(), repoDir)
+	return sha
 }
 
 func splitDirHierarchy(normPath string) (string, string) {

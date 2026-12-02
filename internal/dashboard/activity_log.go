@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
@@ -59,28 +60,63 @@ func (h *Handler) handleActivityLog(w http.ResponseWriter, r *http.Request) {
 		return typeFilter == "" || typeFilter == "all" || typeFilter == t
 	}
 
-	var entries []ActivityLogEntry
-	counts := map[string]int{
-		"checkpoint": 0,
-		"handoff":    0,
-		"lease":      0,
-	}
+	var (
+		wg                sync.WaitGroup
+		checkpointEntries []ActivityLogEntry
+		handoffEntries    []ActivityLogEntry
+		leaseEntries      []ActivityLogEntry
+	)
 
 	// 1. Task/run checkpoints (agent_turns via TreeDB secondary/range indexes).
 	if wantType("checkpoint") {
-		if h.md != nil && h.md.ControlStore() != nil {
-			turns, err := h.md.ControlStore().ListTurns(telemetry.TurnFilter{
-				Repo:      repoFilter,
-				AgentID:   agentFilter,
-				Status:    statusFilter,
-				Query:     textFilter,
-				SinceUnix: sinceUnix,
-				Limit:     limit,
-			})
-			if err == nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if h.md != nil && h.md.ControlStore() != nil {
+				turns, err := h.md.ControlStore().ListTurns(telemetry.TurnFilter{
+					Repo:      repoFilter,
+					AgentID:   agentFilter,
+					Status:    statusFilter,
+					Query:     textFilter,
+					SinceUnix: sinceUnix,
+					Limit:     limit,
+				})
+				if err == nil {
+					checkpointEntries = make([]ActivityLogEntry, 0, len(turns))
+					for _, t := range turns {
+						checkpointEntries = append(checkpointEntries, ActivityLogEntry{
+							ID:           t.ID,
+							Type:         "checkpoint",
+							Repo:         t.Repo,
+							AgentID:      t.AgentID,
+							SessionID:    t.SessionID,
+							Branch:       t.Branch,
+							TaskRef:      t.TaskRef,
+							Status:       t.Status,
+							Summary:      t.Summary,
+							NextAction:   t.NextAction,
+							FilesTouched: t.FilesTouched,
+							CreatedAt:    t.CreatedAt,
+							CreatedAtISO: t.CreatedAtISO,
+						})
+					}
+				}
+			} else if coordSvc := h.coordService(); coordSvc != nil {
+				sinceMin := 0
+				if sinceUnix > 0 {
+					sinceMin = int(now.Sub(time.Unix(sinceUnix, 0)).Minutes())
+				}
+				_, turns := coordSvc.ListTurnsAndSessions(repoFilter, agentFilter, statusFilter, sinceMin, limit)
+				qLow := strings.ToLower(textFilter)
+				checkpointEntries = make([]ActivityLogEntry, 0, len(turns))
 				for _, t := range turns {
-					counts["checkpoint"]++
-					entries = append(entries, ActivityLogEntry{
+					if qLow != "" {
+						hay := strings.ToLower(t.AgentID + " " + t.Repo + " " + t.TaskRef + " " + t.Branch + " " + t.Summary + " " + t.NextAction)
+						if !strings.Contains(hay, qLow) {
+							continue
+						}
+					}
+					checkpointEntries = append(checkpointEntries, ActivityLogEntry{
 						ID:           t.ID,
 						Type:         "checkpoint",
 						Repo:         t.Repo,
@@ -97,141 +133,127 @@ func (h *Handler) handleActivityLog(w http.ResponseWriter, r *http.Request) {
 					})
 				}
 			}
-		} else if coordSvc := h.coordService(); coordSvc != nil {
-			sinceMin := 0
-			if sinceUnix > 0 {
-				sinceMin = int(now.Sub(time.Unix(sinceUnix, 0)).Minutes())
-			}
-			_, turns := coordSvc.ListTurnsAndSessions(repoFilter, agentFilter, statusFilter, sinceMin, limit)
-			qLow := strings.ToLower(textFilter)
-			for _, t := range turns {
-				if qLow != "" {
-					hay := strings.ToLower(t.AgentID + " " + t.Repo + " " + t.TaskRef + " " + t.Branch + " " + t.Summary + " " + t.NextAction)
-					if !strings.Contains(hay, qLow) {
-						continue
-					}
-				}
-				counts["checkpoint"]++
-				entries = append(entries, ActivityLogEntry{
-					ID:           t.ID,
-					Type:         "checkpoint",
-					Repo:         t.Repo,
-					AgentID:      t.AgentID,
-					SessionID:    t.SessionID,
-					Branch:       t.Branch,
-					TaskRef:      t.TaskRef,
-					Status:       t.Status,
-					Summary:      t.Summary,
-					NextAction:   t.NextAction,
-					FilesTouched: t.FilesTouched,
-					CreatedAt:    t.CreatedAt,
-					CreatedAtISO: t.CreatedAtISO,
-				})
-			}
-		}
+		}()
 	}
 
 	// 2. Session handoffs (tier="handoff" — kept out of the evergreen Knowledge Base).
 	if wantType("handoff") {
-		handoffs, _ := h.collectMemories(r.Context(), repoFilter, "handoff", "", false, textFilter, true, limit)
-		agentLow := strings.ToLower(agentFilter)
-		for _, mv := range handoffs {
-			ts := parseISOUnix(mv.UpdatedAt)
-			if ts == 0 {
-				ts = parseISOUnix(mv.CreatedAt)
-			}
-			if sinceUnix > 0 && ts > 0 && ts < sinceUnix {
-				continue
-			}
-			if agentLow != "" && !strings.Contains(strings.ToLower(mv.SourceAgentID), agentLow) {
-				continue
-			}
-			st := "active"
-			if !mv.Active {
-				st = "superseded"
-			}
-			if statusFilter != "" && statusFilter != st {
-				continue
-			}
-			var branch, taskRef string
-			for _, tag := range mv.Tags {
-				if strings.HasPrefix(tag, "branch:") {
-					branch = strings.TrimPrefix(tag, "branch:")
-				} else if strings.HasPrefix(tag, "task:") {
-					taskRef = strings.TrimPrefix(tag, "task:")
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			handoffs, _ := h.collectMemories(r.Context(), repoFilter, "handoff", "", false, textFilter, true, limit)
+			agentLow := strings.ToLower(agentFilter)
+			for _, mv := range handoffs {
+				ts := parseISOUnix(mv.UpdatedAt)
+				if ts == 0 {
+					ts = parseISOUnix(mv.CreatedAt)
 				}
+				if sinceUnix > 0 && ts > 0 && ts < sinceUnix {
+					continue
+				}
+				if agentLow != "" && !strings.Contains(strings.ToLower(mv.SourceAgentID), agentLow) {
+					continue
+				}
+				st := "active"
+				if !mv.Active {
+					st = "superseded"
+				}
+				if statusFilter != "" && statusFilter != st {
+					continue
+				}
+				var branch, taskRef string
+				for _, tag := range mv.Tags {
+					if strings.HasPrefix(tag, "branch:") {
+						branch = strings.TrimPrefix(tag, "branch:")
+					} else if strings.HasPrefix(tag, "task:") {
+						taskRef = strings.TrimPrefix(tag, "task:")
+					}
+				}
+				iso := mv.UpdatedAt
+				if iso == "" {
+					iso = mv.CreatedAt
+				}
+				handoffEntries = append(handoffEntries, ActivityLogEntry{
+					ID:           mv.ID,
+					Type:         "handoff",
+					Repo:         mv.Repo,
+					AgentID:      mv.SourceAgentID,
+					Branch:       branch,
+					TaskRef:      taskRef,
+					Status:       st,
+					Title:        mv.Title,
+					Summary:      mv.Body,
+					FilesTouched: mv.LinkedPaths,
+					CreatedAt:    ts,
+					CreatedAtISO: iso,
+				})
 			}
-			iso := mv.UpdatedAt
-			if iso == "" {
-				iso = mv.CreatedAt
-			}
-			counts["handoff"]++
-			entries = append(entries, ActivityLogEntry{
-				ID:           mv.ID,
-				Type:         "handoff",
-				Repo:         mv.Repo,
-				AgentID:      mv.SourceAgentID,
-				Branch:       branch,
-				TaskRef:      taskRef,
-				Status:       st,
-				Title:        mv.Title,
-				Summary:      mv.Body,
-				FilesTouched: mv.LinkedPaths,
-				CreatedAt:    ts,
-				CreatedAtISO: iso,
-			})
-		}
+		}()
 	}
 
 	// 3. Cooperative lease lifecycle events (active/stale/released/overridden).
 	if wantType("lease") {
 		if coordSvc := h.coordService(); coordSvc != nil {
-			leases := coordSvc.ListLeases(r.Context(), coord.LeaseFilter{
-				Repo:    repoFilter,
-				AgentID: agentFilter,
-				Status:  statusFilter,
-				Limit:   limit,
-			})
-			qLow := strings.ToLower(textFilter)
-			for _, l := range leases {
-				ts := l.LastHeartbeatAt
-				iso := l.LastHeartbeatISO
-				if ts == 0 {
-					ts = l.AcquiredAt
-					iso = l.AcquiredAtISO
-				}
-				if sinceUnix > 0 && ts > 0 && ts < sinceUnix {
-					continue
-				}
-				summary := l.Summary
-				if summary == "" {
-					summary = "Lease on " + l.Resource
-				}
-				if qLow != "" {
-					hay := strings.ToLower(l.Resource + " " + l.Repo + " " + l.HolderAgentID + " " + l.Branch + " " + l.TaskRef + " " + summary)
-					if !strings.Contains(hay, qLow) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				leases := coordSvc.ListLeases(r.Context(), coord.LeaseFilter{
+					Repo:    repoFilter,
+					AgentID: agentFilter,
+					Status:  statusFilter,
+					Limit:   limit,
+				})
+				qLow := strings.ToLower(textFilter)
+				for _, l := range leases {
+					ts := l.LastHeartbeatAt
+					iso := l.LastHeartbeatISO
+					if ts == 0 {
+						ts = l.AcquiredAt
+						iso = l.AcquiredAtISO
+					}
+					if sinceUnix > 0 && ts > 0 && ts < sinceUnix {
 						continue
 					}
+					summary := l.Summary
+					if summary == "" {
+						summary = "Lease on " + l.Resource
+					}
+					if qLow != "" {
+						hay := strings.ToLower(l.Resource + " " + l.Repo + " " + l.HolderAgentID + " " + l.Branch + " " + l.TaskRef + " " + summary)
+						if !strings.Contains(hay, qLow) {
+							continue
+						}
+					}
+					leaseEntries = append(leaseEntries, ActivityLogEntry{
+						ID:           l.LeaseID,
+						Type:         "lease",
+						Repo:         l.Repo,
+						AgentID:      l.HolderAgentID,
+						SessionID:    l.HolderSessionID,
+						Branch:       l.Branch,
+						TaskRef:      l.TaskRef,
+						Status:       l.State,
+						Title:        l.Resource,
+						Summary:      summary,
+						FilesTouched: l.OwnedPaths,
+						CreatedAt:    ts,
+						CreatedAtISO: iso,
+					})
 				}
-				counts["lease"]++
-				entries = append(entries, ActivityLogEntry{
-					ID:           l.LeaseID,
-					Type:         "lease",
-					Repo:         l.Repo,
-					AgentID:      l.HolderAgentID,
-					SessionID:    l.HolderSessionID,
-					Branch:       l.Branch,
-					TaskRef:      l.TaskRef,
-					Status:       l.State,
-					Title:        l.Resource,
-					Summary:      summary,
-					FilesTouched: l.OwnedPaths,
-					CreatedAt:    ts,
-					CreatedAtISO: iso,
-				})
-			}
+			}()
 		}
 	}
+
+	wg.Wait()
+	counts := map[string]int{
+		"checkpoint": len(checkpointEntries),
+		"handoff":    len(handoffEntries),
+		"lease":      len(leaseEntries),
+	}
+	entries := make([]ActivityLogEntry, 0, len(checkpointEntries)+len(handoffEntries)+len(leaseEntries))
+	entries = append(entries, checkpointEntries...)
+	entries = append(entries, handoffEntries...)
+	entries = append(entries, leaseEntries...)
 
 	sort.SliceStable(entries, func(i, j int) bool {
 		if entries[i].CreatedAt != entries[j].CreatedAt {

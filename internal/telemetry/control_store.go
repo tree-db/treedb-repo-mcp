@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
@@ -218,9 +219,12 @@ type ControlStore struct {
 	usageCol  *collections.Collection
 	coord     *coord.Service
 
-	mu       sync.Mutex
-	closed   bool
-	idxStats telemetryIndexStats
+	mu          sync.RWMutex
+	closed      bool
+	idxStats    telemetryIndexStats
+	turnsCount  atomic.Int64
+	eventsCount atomic.Int64
+	usageCount  atomic.Int64
 }
 
 // OpenControlStore opens or creates the TreeDB control store at dir.
@@ -354,7 +358,22 @@ func (c *ControlStore) ensureCollections() error {
 	c.turnsCol = opened[ColAgentTurns]
 	c.eventsCol = opened[ColMCPEvents]
 	c.usageCol = opened[ColRepoUsage]
+	c.turnsCount.Store(countDocs(c.turnsCol))
+	c.eventsCount.Store(countDocs(c.eventsCol))
+	c.usageCount.Store(countDocs(c.usageCol))
 	return nil
+}
+
+func countDocs(col *collections.Collection) int64 {
+	if col == nil {
+		return 0
+	}
+	var n int64
+	_ = forEachDoc(col, func(_, _ []byte) error {
+		n++
+		return nil
+	})
+	return n
 }
 
 // Close flushes, checkpoints, and closes the control store.
@@ -496,6 +515,7 @@ func (c *ControlStore) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, 
 		c.mu.Unlock()
 		return TurnRecord{}, fmt.Errorf("telemetry: insert turn: %w", err)
 	}
+	c.turnsCount.Add(1)
 	if rec.Repo != "" {
 		_ = c.touchRepoLocked(rec.Repo, rec.AgentID, "register_turn", now, false)
 	}
@@ -591,6 +611,7 @@ func (c *ControlStore) RecordEvent(ev EventInput) error {
 	if _, err := c.eventsCol.Insert([]byte(rec.ID), raw); err != nil {
 		return err
 	}
+	c.eventsCount.Add(1)
 	touched := make(map[string]struct{})
 	if rec.Repo != "" {
 		touched[strings.ToLower(rec.Repo)] = struct{}{}
@@ -653,6 +674,9 @@ func (c *ControlStore) touchRepoLocked(repo, agentID, tool string, now time.Time
 	}
 	if len(existing) == 0 {
 		_, err = c.usageCol.Insert([]byte(key), raw)
+		if err == nil {
+			c.usageCount.Add(1)
+		}
 		return err
 	}
 	_, _, err = c.usageCol.Update([]byte(key), func([]byte) ([]byte, bool, error) {
@@ -689,8 +713,8 @@ func (c *ControlStore) RepoUsageMap() map[string]RepoUsage {
 	if c == nil {
 		return out
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	if c.closed {
 		return out
 	}
@@ -723,13 +747,37 @@ func (c *ControlStore) ListTurns(filter TurnFilter) ([]TurnRecord, error) {
 	wantStatus := strings.ToLower(strings.TrimSpace(filter.Status))
 	wantQ := strings.ToLower(strings.TrimSpace(filter.Query))
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	matchesTurn := func(rec TurnRecord) bool {
+		if filter.SinceUnix > 0 && rec.CreatedAt < filter.SinceUnix {
+			return false
+		}
+		if wantRepo != "" && strings.ToLower(rec.Repo) != wantRepo {
+			return false
+		}
+		if wantAgent != "" && !strings.Contains(strings.ToLower(rec.AgentID), wantAgent) {
+			return false
+		}
+		if wantStatus != "" && strings.ToLower(rec.Status) != wantStatus {
+			return false
+		}
+		if wantQ != "" {
+			hay := strings.ToLower(rec.Summary + " " + rec.TaskRef + " " + rec.AgentID + " " + rec.Repo + " " + rec.NextAction + " " + rec.Host)
+			if !strings.Contains(hay, wantQ) {
+				return false
+			}
+		}
+		return true
+	}
+
+	c.mu.RLock()
 	if c.closed {
+		c.mu.RUnlock()
 		return nil, nil
 	}
 
 	var candidates []TurnRecord
+	var fastOrdered []TurnRecord
+	usedFastReverse := false
 	usedIndexed := false
 	// Prefer exact scalar index intersection first (repo, status, created_at) so
 	// repo/status/window filters are never truncated by global text-search top-K.
@@ -756,7 +804,14 @@ func (c *ControlStore) ListTurns(filter TurnFilter) ([]TurnRecord, error) {
 			usedIdx = append(usedIdx, "created_at")
 		}
 	}
-	if len(idSets) > 0 {
+	if len(idSets) == 1 && len(usedIdx) == 1 && usedIdx[0] == "created_at" {
+		// FindByIndexRange returns IDs sorted ascending by (created_at, id).
+		// Traverse newest-first and stop as soon as we have limit matches.
+		c.idxStats.recordIndexed(ColAgentTurns, "created_at")
+		fastOrdered = c.loadTurnsReverseLimitLocked(idSets[0], limit, matchesTurn)
+		usedFastReverse = true
+		usedIndexed = true
+	} else if len(idSets) > 0 {
 		c.idxStats.recordIndexed(ColAgentTurns, usedIdx...)
 		candidates = c.loadTurnsByIDsLocked(intersectBytes(idSets))
 		usedIndexed = true
@@ -773,7 +828,8 @@ func (c *ControlStore) ListTurns(filter TurnFilter) ([]TurnRecord, error) {
 			Upper: collections.IndexRangeBound{Unbounded: true},
 		}); err == nil && len(ids) >= limit {
 			c.idxStats.recordIndexed(ColAgentTurns, "created_at")
-			candidates = c.loadTurnsByIDsLocked(ids)
+			fastOrdered = c.loadTurnsReverseLimitLocked(ids, limit, matchesTurn)
+			usedFastReverse = true
 			usedIndexed = true
 		}
 	}
@@ -788,31 +844,21 @@ func (c *ControlStore) ListTurns(filter TurnFilter) ([]TurnRecord, error) {
 			return nil
 		})
 		if err != nil {
+			c.mu.RUnlock()
 			return nil, err
 		}
 	}
+	c.mu.RUnlock()
 
-	var all []TurnRecord
+	if usedFastReverse {
+		return fastOrdered, nil
+	}
+
+	all := make([]TurnRecord, 0, min(len(candidates), limit))
 	for _, rec := range candidates {
-		if filter.SinceUnix > 0 && rec.CreatedAt < filter.SinceUnix {
-			continue
+		if matchesTurn(rec) {
+			all = append(all, rec)
 		}
-		if wantRepo != "" && strings.ToLower(rec.Repo) != wantRepo {
-			continue
-		}
-		if wantAgent != "" && !strings.Contains(strings.ToLower(rec.AgentID), wantAgent) {
-			continue
-		}
-		if wantStatus != "" && strings.ToLower(rec.Status) != wantStatus {
-			continue
-		}
-		if wantQ != "" {
-			hay := strings.ToLower(rec.Summary + " " + rec.TaskRef + " " + rec.AgentID + " " + rec.Repo + " " + rec.NextAction + " " + rec.Host)
-			if !strings.Contains(hay, wantQ) {
-				continue
-			}
-		}
-		all = append(all, rec)
 	}
 	sort.Slice(all, func(i, j int) bool {
 		if all[i].CreatedAt != all[j].CreatedAt {
@@ -859,9 +905,52 @@ func (c *ControlStore) ListEvents(filter EventFilter) ([]EventRecord, error) {
 	wantModel := strings.ToLower(wantModelRaw)
 	wantQ := strings.ToLower(strings.TrimSpace(filter.Query))
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	matchesEvent := func(rec EventRecord) bool {
+		if filter.SinceUnix > 0 && rec.CreatedAt < filter.SinceUnix {
+			return false
+		}
+		if wantTool != "" && strings.ToLower(rec.Tool) != wantTool {
+			return false
+		}
+		if wantRepo != "" && !eventMatchesRepo(rec, wantRepo) {
+			return false
+		}
+		if wantAgent != "" && !strings.Contains(strings.ToLower(rec.AgentID), wantAgent) {
+			return false
+		}
+		if wantSessionRaw != "" && strings.TrimSpace(rec.SessionID) != wantSessionRaw && strings.TrimSpace(rec.TransportSessionID) != wantSessionRaw {
+			return false
+		}
+		if wantErrType != "" && strings.ToLower(rec.ErrorType) != wantErrType && strings.ToLower(ClassifyErrorType(rec.ErrorMsg)) != wantErrType {
+			return false
+		}
+		if wantClient != "" && !strings.Contains(strings.ToLower(rec.ClientName+" "+rec.Harness), wantClient) {
+			return false
+		}
+		if wantModel != "" && !strings.Contains(strings.ToLower(rec.Model), wantModel) {
+			return false
+		}
+		if filter.ErrorsOnly && !rec.IsError {
+			return false
+		}
+		if filter.ZeroHitsOnly && !rec.ZeroHits {
+			return false
+		}
+		if filter.MinLatencyMs > 0 && rec.LatencyMs < filter.MinLatencyMs {
+			return false
+		}
+		if wantQ != "" {
+			hay := strings.ToLower(rec.Tool + " " + rec.Repo + " " + rec.QueryPreview + " " + rec.ArgsSanitized + " " + rec.AgentID + " " + rec.ClientName + " " + rec.Harness + " " + rec.Model + " " + rec.ErrorType + " " + rec.ErrorMsg + " " + rec.FallbackNote)
+			if !strings.Contains(hay, wantQ) {
+				return false
+			}
+		}
+		return true
+	}
+
+	c.mu.RLock()
 	if c.closed {
+		c.mu.RUnlock()
 		return nil, nil
 	}
 
@@ -941,7 +1030,15 @@ func (c *ControlStore) ListEvents(filter EventFilter) ([]EventRecord, error) {
 	}
 
 	var candidates []EventRecord
-	if len(idSets) > 0 {
+	var fastOrdered []EventRecord
+	usedFastReverse := false
+	if len(idSets) == 1 && len(usedIdx) == 1 && usedIdx[0] == "created_at" {
+		// FindByIndexRange returns IDs sorted ascending by (created_at, id).
+		// Traverse newest-first and stop as soon as we collect limit matching events.
+		c.idxStats.recordIndexed(ColMCPEvents, "created_at")
+		fastOrdered = c.loadEventsReverseLimitLocked(idSets[0], limit, matchesEvent)
+		usedFastReverse = true
+	} else if len(idSets) > 0 {
 		c.idxStats.recordIndexed(ColMCPEvents, usedIdx...)
 		candidates = c.loadEventsByIDsLocked(intersectBytes(idSets))
 	} else {
@@ -954,7 +1051,8 @@ func (c *ControlStore) ListEvents(filter EventFilter) ([]EventRecord, error) {
 				Upper: collections.IndexRangeBound{Unbounded: true},
 			}); err == nil && len(ids) >= limit {
 				c.idxStats.recordIndexed(ColMCPEvents, "created_at")
-				candidates = c.loadEventsByIDsLocked(ids)
+				fastOrdered = c.loadEventsReverseLimitLocked(ids, limit, matchesEvent)
+				usedFastReverse = true
 				usedRange = true
 			}
 		}
@@ -968,62 +1066,22 @@ func (c *ControlStore) ListEvents(filter EventFilter) ([]EventRecord, error) {
 				return nil
 			})
 			if err != nil {
+				c.mu.RUnlock()
 				return nil, err
 			}
 		}
 	}
+	c.mu.RUnlock()
 
-	var all []EventRecord
+	if usedFastReverse {
+		return fastOrdered, nil
+	}
+
+	all := make([]EventRecord, 0, min(len(candidates), limit))
 	for _, rec := range candidates {
-		if filter.SinceUnix > 0 && rec.CreatedAt < filter.SinceUnix {
-			continue
+		if matchesEvent(rec) {
+			all = append(all, rec)
 		}
-		if wantTool != "" && strings.ToLower(rec.Tool) != wantTool {
-			continue
-		}
-		if wantRepo != "" && strings.ToLower(rec.Repo) != wantRepo {
-			matched := false
-			for _, r := range rec.Repos {
-				if strings.ToLower(r) == wantRepo {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-		}
-		if wantAgent != "" && !strings.Contains(strings.ToLower(rec.AgentID), wantAgent) {
-			continue
-		}
-		if wantSessionRaw != "" && strings.TrimSpace(rec.SessionID) != wantSessionRaw && strings.TrimSpace(rec.TransportSessionID) != wantSessionRaw {
-			continue
-		}
-		if wantErrType != "" && strings.ToLower(rec.ErrorType) != wantErrType && strings.ToLower(ClassifyErrorType(rec.ErrorMsg)) != wantErrType {
-			continue
-		}
-		if wantClient != "" && !strings.Contains(strings.ToLower(rec.ClientName+" "+rec.Harness), wantClient) {
-			continue
-		}
-		if wantModel != "" && !strings.Contains(strings.ToLower(rec.Model), wantModel) {
-			continue
-		}
-		if filter.ErrorsOnly && !rec.IsError {
-			continue
-		}
-		if filter.ZeroHitsOnly && !rec.ZeroHits {
-			continue
-		}
-		if filter.MinLatencyMs > 0 && rec.LatencyMs < filter.MinLatencyMs {
-			continue
-		}
-		if wantQ != "" {
-			hay := strings.ToLower(rec.Tool + " " + rec.Repo + " " + rec.QueryPreview + " " + rec.ArgsSanitized + " " + rec.AgentID + " " + rec.ClientName + " " + rec.Harness + " " + rec.Model + " " + rec.ErrorType + " " + rec.ErrorMsg + " " + rec.FallbackNote)
-			if !strings.Contains(hay, wantQ) {
-				continue
-			}
-		}
-		all = append(all, rec)
 	}
 	sort.Slice(all, func(i, j int) bool {
 		if all[i].CreatedAt != all[j].CreatedAt {
@@ -1042,6 +1100,46 @@ func (c *ControlStore) ListEvents(filter EventFilter) ([]EventRecord, error) {
 func (c *ControlStore) DashboardSnapshot(now time.Time, turnLimit, eventLimit int) (DashboardOverview, map[string]int, []AgentSessionSummary, []TurnRecord, []EventRecord) {
 	return c.DashboardSnapshotFiltered(now, 24*time.Hour, "", turnLimit, eventLimit)
 }
+
+// eventOverviewDoc is a slim projection of EventRecord for overview aggregation,
+// skipping large preview/argument fields (ArgsSanitized, ResponsePreview,
+// QueryPreview, UserAgent) that are only needed for the newest eventLimit rows.
+type eventOverviewDoc struct {
+	ID            string   `json:"id"`
+	Tool          string   `json:"tool"`
+	Repo          string   `json:"repo,omitempty"`
+	Repos         []string `json:"repos,omitempty"`
+	AgentID       string   `json:"agent_id,omitempty"`
+	SessionID     string   `json:"session_id,omitempty"`
+	ClientName    string   `json:"client_name,omitempty"`
+	ClientVersion string   `json:"client_version,omitempty"`
+	Harness       string   `json:"harness,omitempty"`
+	Model         string   `json:"model,omitempty"`
+	EstReqTokens  int      `json:"est_req_tokens,omitempty"`
+	EstRespTokens int      `json:"est_resp_tokens,omitempty"`
+	LatencyMs     int64    `json:"latency_ms"`
+	ZeroHits      bool     `json:"zero_hits,omitempty"`
+	FallbackNote  string   `json:"fallback_note,omitempty"`
+	IsError       bool     `json:"is_error,omitempty"`
+	ErrorType     string   `json:"error_type,omitempty"`
+	ErrorMsg      string   `json:"error_msg,omitempty"`
+	CreatedAt     int64    `json:"created_at"`
+	CreatedAtISO  string   `json:"created_at_iso"`
+}
+
+func overviewDocMatchesRepo(rec eventOverviewDoc, wantRepoLower string) bool {
+	if strings.ToLower(rec.Repo) == wantRepoLower {
+		return true
+	}
+	for _, r := range rec.Repos {
+		if strings.ToLower(r) == wantRepoLower {
+			return true
+		}
+	}
+	return false
+}
+
+const maxSingleSnapshotScan = 100_000
 
 // DashboardSnapshotFiltered computes overview KPIs, per-repo query counts, tool
 // breakdown, active sessions, recent turns, and recent events scoped to window
@@ -1068,15 +1166,59 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 	wantRepoRaw := strings.TrimSpace(repo)
 	wantRepo := strings.ToLower(wantRepoRaw)
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	var turns []TurnRecord
+	var overviewEvents []eventOverviewDoc
+	var recentEvents []EventRecord
+	turnsAscSorted := false
+	eventsAscSorted := false
+
+	// Keep raw JSON bytes in a fixed-size circular ring for the newest eventLimit
+	// events when scanning in ascending index order so we only full-unmarshal
+	// EventRecord (including large ArgsSanitized/ResponsePreview) for the tail.
+	var ringDocs [][]byte
+	ringTotal := 0
+
+	c.mu.RLock()
 	if c.closed {
+		c.mu.RUnlock()
 		return overview, repoQueries24h, nil, nil, nil
 	}
 
-	// Load turns via created_at range and/or repo secondary index.
-	var turns []TurnRecord
-	{
+	// 1. Load turns via created_at range (single-snapshot fast path when repo == "")
+	// or secondary index intersection.
+	if cutWindow > 0 && wantRepoRaw == "" {
+		truncated, err := c.turnsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: cutWindow, Inclusive: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
+			Limit: maxSingleSnapshotScan,
+		}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+			var rec TurnRecord
+			if json.Unmarshal(doc.Document, &rec) == nil {
+				if rec.CreatedAt >= cutWindow {
+					turns = append(turns, rec)
+				}
+			}
+			return true, nil
+		})
+		if err == nil && !truncated {
+			c.idxStats.recordIndexed(ColAgentTurns, "created_at")
+			turnsAscSorted = true
+		} else {
+			turns = turns[:0]
+			if ids, _, rErr := c.turnsCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
+				Lower: collections.IndexRangeBound{Value: cutWindow, Inclusive: true},
+				Upper: collections.IndexRangeBound{Unbounded: true},
+			}); rErr == nil {
+				c.idxStats.recordIndexed(ColAgentTurns, "created_at")
+				for _, rec := range c.loadTurnsByIDsLocked(ids) {
+					if rec.CreatedAt >= cutWindow {
+						turns = append(turns, rec)
+					}
+				}
+				turnsAscSorted = true
+			}
+		}
+	} else {
 		var idSets [][][]byte
 		var usedIdx []string
 		if cutWindow > 0 {
@@ -1123,9 +1265,37 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 		}
 	}
 
-	// Load events via created_at range and/or repo+repos secondary indexes.
-	var events []EventRecord
-	{
+	// 2. Load events via created_at single-snapshot range scan (slim projection +
+	// circular tail buffer for full EventRecord decode) or secondary indexes.
+	usedRingFull := false
+	if cutWindow > 0 && wantRepoRaw == "" {
+		ringDocs = make([][]byte, eventLimit)
+		truncated, err := c.eventsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: cutWindow, Inclusive: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
+			Limit: maxSingleSnapshotScan,
+		}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+			var rec eventOverviewDoc
+			if unmarshalEventOverviewFast(doc.Document, &rec) {
+				if rec.CreatedAt >= cutWindow {
+					overviewEvents = append(overviewEvents, rec)
+					slot := ringTotal % eventLimit
+					ringDocs[slot] = append(ringDocs[slot][:0], doc.Document...)
+					ringTotal++
+				}
+			}
+			return true, nil
+		})
+		if err == nil && !truncated {
+			c.idxStats.recordIndexed(ColMCPEvents, "created_at")
+			eventsAscSorted = true
+			usedRingFull = true
+		} else {
+			overviewEvents = overviewEvents[:0]
+			ringTotal = 0
+		}
+	}
+	if !usedRingFull {
 		var idSets [][][]byte
 		var usedIdx []string
 		if cutWindow > 0 {
@@ -1145,45 +1315,110 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 		}
 		if len(idSets) > 0 {
 			c.idxStats.recordIndexed(ColMCPEvents, usedIdx...)
-			for _, rec := range c.loadEventsByIDsLocked(intersectBytes(idSets)) {
-				if wantRepo != "" && !eventMatchesRepo(rec, wantRepo) {
+			ids := intersectBytes(idSets)
+			var buf []byte
+			for _, id := range ids {
+				raw, found, gErr := c.eventsCol.GetInto(id, buf[:0])
+				if gErr != nil || !found || len(raw) == 0 {
+					continue
+				}
+				buf = raw
+				var rec eventOverviewDoc
+				if !unmarshalEventOverviewFast(raw, &rec) {
+					continue
+				}
+				if wantRepo != "" && !overviewDocMatchesRepo(rec, wantRepo) {
 					continue
 				}
 				if cutWindow > 0 && rec.CreatedAt < cutWindow {
 					continue
 				}
-				events = append(events, rec)
+				overviewEvents = append(overviewEvents, rec)
 			}
 		} else {
 			c.idxStats.recordFullScan()
 			_ = forEachDoc(c.eventsCol, func(_, doc []byte) error {
-				var rec EventRecord
-				if json.Unmarshal(doc, &rec) == nil {
-					if wantRepo != "" && !eventMatchesRepo(rec, wantRepo) {
+				var rec eventOverviewDoc
+				if unmarshalEventOverviewFast(doc, &rec) {
+					if wantRepo != "" && !overviewDocMatchesRepo(rec, wantRepo) {
 						return nil
 					}
 					if cutWindow > 0 && rec.CreatedAt < cutWindow {
 						return nil
 					}
-					events = append(events, rec)
+					overviewEvents = append(overviewEvents, rec)
 				}
 				return nil
 			})
 		}
+		// Sort overviewEvents newest-first and load full EventRecord only for top eventLimit.
+		sortOverviewEventsDesc(overviewEvents)
+		topN := min(len(overviewEvents), eventLimit)
+		if topN > 0 {
+			recentEvents = make([]EventRecord, 0, topN)
+			var buf []byte
+			for i := 0; i < topN; i++ {
+				raw, found, gErr := c.eventsCol.GetInto([]byte(overviewEvents[i].ID), buf[:0])
+				if gErr != nil || !found || len(raw) == 0 {
+					continue
+				}
+				buf = raw
+				var full EventRecord
+				if json.Unmarshal(raw, &full) == nil {
+					recentEvents = append(recentEvents, full)
+				}
+			}
+		}
+	}
+	c.mu.RUnlock()
+
+	// Order turns newest-first (O(N) reverse if already ascending from index).
+	if turnsAscSorted && isTurnsAsc(turns) {
+		reverseTurns(turns)
+	} else {
+		sort.Slice(turns, func(i, j int) bool {
+			if turns[i].CreatedAt != turns[j].CreatedAt {
+				return turns[i].CreatedAt > turns[j].CreatedAt
+			}
+			return turns[i].ID > turns[j].ID
+		})
 	}
 
-	sort.Slice(turns, func(i, j int) bool {
-		if turns[i].CreatedAt != turns[j].CreatedAt {
-			return turns[i].CreatedAt > turns[j].CreatedAt
+	// Order overviewEvents newest-first and decode newest eventLimit full EventRecords.
+	if usedRingFull {
+		if eventsAscSorted && isOverviewEventsAsc(overviewEvents) {
+			reverseOverviewEvents(overviewEvents)
+			topN := min(ringTotal, eventLimit)
+			recentEvents = make([]EventRecord, 0, topN)
+			for i := 0; i < topN; i++ {
+				slot := (ringTotal - 1 - i) % eventLimit
+				var full EventRecord
+				if json.Unmarshal(ringDocs[slot], &full) == nil {
+					recentEvents = append(recentEvents, full)
+				}
+			}
+		} else {
+			sortOverviewEventsDesc(overviewEvents)
+			topN := min(len(overviewEvents), eventLimit)
+			if topN > 0 {
+				c.mu.RLock()
+				recentEvents = make([]EventRecord, 0, topN)
+				var buf []byte
+				for i := 0; i < topN; i++ {
+					raw, found, gErr := c.eventsCol.GetInto([]byte(overviewEvents[i].ID), buf[:0])
+					if gErr != nil || !found || len(raw) == 0 {
+						continue
+					}
+					buf = raw
+					var full EventRecord
+					if json.Unmarshal(raw, &full) == nil {
+						recentEvents = append(recentEvents, full)
+					}
+				}
+				c.mu.RUnlock()
+			}
 		}
-		return turns[i].ID > turns[j].ID
-	})
-	sort.Slice(events, func(i, j int) bool {
-		if events[i].CreatedAt != events[j].CreatedAt {
-			return events[i].CreatedAt > events[j].CreatedAt
-		}
-		return events[i].ID > events[j].ID
-	})
+	}
 
 	agents15m := make(map[string]struct{})
 	agentsWindow := make(map[string]struct{})
@@ -1218,8 +1453,8 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 		}
 	}
 
-	var latencies []int64
-	for _, e := range events {
+	latencies := make([]int64, 0, len(overviewEvents))
+	for _, e := range overviewEvents {
 		overview.Queries24h++
 		if e.IsError {
 			overview.Errors24h++
@@ -1274,10 +1509,10 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 		p95Idx := int(float64(len(latencies)-1) * 0.95)
 		overview.P95LatencyMs24h = latencies[p95Idx]
 	}
-	overview.ToolBreakdown = computeToolBreakdown(events)
-	overview.FailureGroups = computeFailureGroups(events)
-	overview.ClientBreakdown = computeClientBreakdown(events)
-	overview.ModelBreakdown = computeModelBreakdown(events)
+	overview.ToolBreakdown = computeToolBreakdownOverview(overviewEvents)
+	overview.FailureGroups = computeFailureGroupsOverview(overviewEvents)
+	overview.ClientBreakdown = computeClientBreakdownOverview(overviewEvents)
+	overview.ModelBreakdown = computeModelBreakdownOverview(overviewEvents)
 
 	sessionList := make([]AgentSessionSummary, 0, len(sessions))
 	for _, s := range sessions {
@@ -1289,10 +1524,321 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 	if len(turns) > turnLimit {
 		turns = turns[:turnLimit]
 	}
-	if len(events) > eventLimit {
-		events = events[:eventLimit]
+	if len(recentEvents) > eventLimit {
+		recentEvents = recentEvents[:eventLimit]
 	}
-	return overview, repoQueries24h, sessionList, turns, events
+	return overview, repoQueries24h, sessionList, turns, recentEvents
+}
+
+// AgentSessionSummaries computes per-agent session summaries (turns + MCP call
+// counts) without materializing full EventRecords or computing tool/failure
+// breakdowns. Used by /api/agents to avoid redundant overview aggregation.
+func (c *ControlStore) AgentSessionSummaries(now time.Time, window time.Duration, repo string) []AgentSessionSummary {
+	if c == nil {
+		return nil
+	}
+	var cutWindow int64
+	if window > 0 {
+		cutWindow = now.Add(-window).Unix()
+	}
+	wantRepoRaw := strings.TrimSpace(repo)
+	wantRepo := strings.ToLower(wantRepoRaw)
+
+	var turns []TurnRecord
+	turnsAscSorted := false
+
+	c.mu.RLock()
+	if c.closed {
+		c.mu.RUnlock()
+		return nil
+	}
+
+	// 1. Load turns in window.
+	if cutWindow > 0 && wantRepoRaw == "" {
+		truncated, err := c.turnsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: cutWindow, Inclusive: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
+			Limit: maxSingleSnapshotScan,
+		}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+			var rec TurnRecord
+			if json.Unmarshal(doc.Document, &rec) == nil && rec.CreatedAt >= cutWindow {
+				turns = append(turns, rec)
+			}
+			return true, nil
+		})
+		if err == nil && !truncated {
+			c.idxStats.recordIndexed(ColAgentTurns, "created_at")
+			turnsAscSorted = true
+		} else {
+			turns = turns[:0]
+			if ids, _, rErr := c.turnsCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
+				Lower: collections.IndexRangeBound{Value: cutWindow, Inclusive: true},
+				Upper: collections.IndexRangeBound{Unbounded: true},
+			}); rErr == nil {
+				c.idxStats.recordIndexed(ColAgentTurns, "created_at")
+				for _, rec := range c.loadTurnsByIDsLocked(ids) {
+					if rec.CreatedAt >= cutWindow {
+						turns = append(turns, rec)
+					}
+				}
+				turnsAscSorted = true
+			}
+		}
+	} else {
+		var idSets [][][]byte
+		var usedIdx []string
+		if cutWindow > 0 {
+			if ids, _, err := c.turnsCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
+				Lower: collections.IndexRangeBound{Value: cutWindow, Inclusive: true},
+				Upper: collections.IndexRangeBound{Unbounded: true},
+			}); err == nil {
+				idSets = append(idSets, ids)
+				usedIdx = append(usedIdx, "created_at")
+			}
+		}
+		if wantRepoRaw != "" {
+			if ids, idxs, ok := c.lookupRepoIndexIDsLocked(c.turnsCol, wantRepoRaw, false); ok {
+				idSets = append(idSets, ids)
+				usedIdx = append(usedIdx, idxs...)
+			}
+		}
+		if len(idSets) > 0 {
+			c.idxStats.recordIndexed(ColAgentTurns, usedIdx...)
+			for _, rec := range c.loadTurnsByIDsLocked(intersectBytes(idSets)) {
+				if wantRepo != "" && strings.ToLower(rec.Repo) != wantRepo {
+					continue
+				}
+				if cutWindow > 0 && rec.CreatedAt < cutWindow {
+					continue
+				}
+				turns = append(turns, rec)
+			}
+		} else {
+			c.idxStats.recordFullScan()
+			_ = forEachDoc(c.turnsCol, func(_, doc []byte) error {
+				var rec TurnRecord
+				if json.Unmarshal(doc, &rec) == nil {
+					if wantRepo != "" && strings.ToLower(rec.Repo) != wantRepo {
+						return nil
+					}
+					if cutWindow > 0 && rec.CreatedAt < cutWindow {
+						return nil
+					}
+					turns = append(turns, rec)
+				}
+				return nil
+			})
+		}
+	}
+
+	if len(turns) == 0 {
+		c.mu.RUnlock()
+		return nil
+	}
+
+	if turnsAscSorted && isTurnsAsc(turns) {
+		reverseTurns(turns)
+	} else {
+		sort.Slice(turns, func(i, j int) bool {
+			if turns[i].CreatedAt != turns[j].CreatedAt {
+				return turns[i].CreatedAt > turns[j].CreatedAt
+			}
+			return turns[i].ID > turns[j].ID
+		})
+	}
+
+	sessions := make(map[string]*AgentSessionSummary, len(turns))
+	for _, t := range turns {
+		key := t.AgentID + "::" + t.SessionID
+		s, ok := sessions[key]
+		if !ok {
+			sessions[key] = &AgentSessionSummary{
+				AgentID:     t.AgentID,
+				SessionID:   t.SessionID,
+				Host:        t.Host,
+				Repo:        t.Repo,
+				TaskRef:     t.TaskRef,
+				Status:      t.Status,
+				Summary:     t.Summary,
+				NextAction:  t.NextAction,
+				LastSeenAt:  t.CreatedAt,
+				LastSeenISO: t.CreatedAtISO,
+				TurnCount:   1,
+			}
+		} else {
+			s.TurnCount++
+		}
+	}
+
+	// 2. Count matching MCP events per discovered turn session using zero-alloc
+	// jsonparser field scanning in a single TreeDB snapshot.
+	var keyBuf []byte
+	scannedEvents := false
+	if cutWindow > 0 && wantRepoRaw == "" {
+		truncated, err := c.eventsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: cutWindow, Inclusive: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
+			Limit: maxSingleSnapshotScan,
+		}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+			applyEventTouchZeroAlloc(doc.Document, cutWindow, wantRepo, sessions, &keyBuf)
+			return true, nil
+		})
+		if err == nil && !truncated {
+			c.idxStats.recordIndexed(ColMCPEvents, "created_at")
+			scannedEvents = true
+		}
+	}
+	if !scannedEvents {
+		var idSets [][][]byte
+		var usedIdx []string
+		if cutWindow > 0 {
+			if ids, _, err := c.eventsCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
+				Lower: collections.IndexRangeBound{Value: cutWindow, Inclusive: true},
+				Upper: collections.IndexRangeBound{Unbounded: true},
+			}); err == nil {
+				idSets = append(idSets, ids)
+				usedIdx = append(usedIdx, "created_at")
+			}
+		}
+		if wantRepoRaw != "" {
+			if ids, idxs, ok := c.lookupRepoIndexIDsLocked(c.eventsCol, wantRepoRaw, true); ok {
+				idSets = append(idSets, ids)
+				usedIdx = append(usedIdx, idxs...)
+			}
+		}
+		if len(idSets) > 0 {
+			c.idxStats.recordIndexed(ColMCPEvents, usedIdx...)
+			var buf []byte
+			for _, id := range intersectBytes(idSets) {
+				raw, found, gErr := c.eventsCol.GetInto(id, buf[:0])
+				if gErr != nil || !found || len(raw) == 0 {
+					continue
+				}
+				buf = raw
+				applyEventTouchZeroAlloc(raw, cutWindow, wantRepo, sessions, &keyBuf)
+			}
+		} else {
+			c.idxStats.recordFullScan()
+			_ = forEachDoc(c.eventsCol, func(_, doc []byte) error {
+				applyEventTouchZeroAlloc(doc, cutWindow, wantRepo, sessions, &keyBuf)
+				return nil
+			})
+		}
+	}
+	c.mu.RUnlock()
+
+	sessionList := make([]AgentSessionSummary, 0, len(sessions))
+	for _, s := range sessions {
+		sessionList = append(sessionList, *s)
+	}
+	sort.Slice(sessionList, func(i, j int) bool {
+		return sessionList[i].LastSeenAt > sessionList[j].LastSeenAt
+	})
+	return sessionList
+}
+
+// RepoQueries24h returns per-repo MCP query counts over the last 24h using a
+// single-snapshot slim scan without loading turns or building breakdowns.
+func (c *ControlStore) RepoQueries24h(now time.Time) map[string]int {
+	out := make(map[string]int)
+	if c == nil {
+		return out
+	}
+	cut24h := now.Add(-24 * time.Hour).Unix()
+	tally := func(r eventRepoOnlyDoc) {
+		repoLow := strings.ToLower(strings.TrimSpace(r.Repo))
+		if repoLow != "" {
+			out[repoLow]++
+		}
+		for _, rr := range r.Repos {
+			k := strings.ToLower(strings.TrimSpace(rr))
+			if k != "" && k != repoLow {
+				out[k]++
+			}
+		}
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.eventsCol == nil {
+		return out
+	}
+	truncated, err := c.eventsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
+		Lower: collections.IndexRangeBound{Value: cut24h, Inclusive: true},
+		Upper: collections.IndexRangeBound{Unbounded: true},
+		Limit: maxSingleSnapshotScan,
+	}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+		var r eventRepoOnlyDoc
+		if unmarshalEventRepoOnlyFast(doc.Document, &r) {
+			tally(r)
+		}
+		return true, nil
+	})
+	if err == nil && !truncated {
+		c.idxStats.recordIndexed(ColMCPEvents, "created_at")
+		return out
+	}
+	clear(out)
+	if ids, _, rErr := c.eventsCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
+		Lower: collections.IndexRangeBound{Value: cut24h, Inclusive: true},
+		Upper: collections.IndexRangeBound{Unbounded: true},
+	}); rErr == nil {
+		c.idxStats.recordIndexed(ColMCPEvents, "created_at")
+		var buf []byte
+		for _, id := range ids {
+			raw, found, gErr := c.eventsCol.GetInto(id, buf[:0])
+			if gErr != nil || !found || len(raw) == 0 {
+				continue
+			}
+			buf = raw
+			var r eventRepoOnlyDoc
+			if unmarshalEventRepoOnlyFast(raw, &r) {
+				tally(r)
+			}
+		}
+	}
+	return out
+}
+
+func isTurnsAsc(turns []TurnRecord) bool {
+	for i := 1; i < len(turns); i++ {
+		if turns[i].CreatedAt < turns[i-1].CreatedAt ||
+			(turns[i].CreatedAt == turns[i-1].CreatedAt && turns[i].ID < turns[i-1].ID) {
+			return false
+		}
+	}
+	return true
+}
+
+func reverseTurns(turns []TurnRecord) {
+	for i, j := 0, len(turns)-1; i < j; i, j = i+1, j-1 {
+		turns[i], turns[j] = turns[j], turns[i]
+	}
+}
+
+func isOverviewEventsAsc(events []eventOverviewDoc) bool {
+	for i := 1; i < len(events); i++ {
+		if events[i].CreatedAt < events[i-1].CreatedAt ||
+			(events[i].CreatedAt == events[i-1].CreatedAt && events[i].ID < events[i-1].ID) {
+			return false
+		}
+	}
+	return true
+}
+
+func reverseOverviewEvents(events []eventOverviewDoc) {
+	for i, j := 0, len(events)-1; i < j; i, j = i+1, j-1 {
+		events[i], events[j] = events[j], events[i]
+	}
+}
+
+func sortOverviewEventsDesc(events []eventOverviewDoc) {
+	sort.Slice(events, func(i, j int) bool {
+		if events[i].CreatedAt != events[j].CreatedAt {
+			return events[i].CreatedAt > events[j].CreatedAt
+		}
+		return events[i].ID > events[j].ID
+	})
 }
 
 func eventMatchesRepo(rec EventRecord, wantRepoLower string) bool {
@@ -1338,8 +1884,9 @@ func (c *ControlStore) Prune(now time.Time, eventRetention, turnRetention time.D
 			})
 		}
 		for _, id := range delIDs {
-			if dErr := c.eventsCol.Delete(id); dErr == nil {
+			if deleted, dErr := c.eventsCol.DeleteDocument(id); dErr == nil && deleted {
 				deletedEvents++
+				c.eventsCount.Add(-1)
 			}
 		}
 	}
@@ -1363,8 +1910,9 @@ func (c *ControlStore) Prune(now time.Time, eventRetention, turnRetention time.D
 			})
 		}
 		for _, id := range delIDs {
-			if dErr := c.turnsCol.Delete(id); dErr == nil {
+			if deleted, dErr := c.turnsCol.DeleteDocument(id); dErr == nil && deleted {
 				deletedTurns++
+				c.turnsCount.Add(-1)
 			}
 		}
 	}

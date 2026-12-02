@@ -207,14 +207,42 @@ func (c *ControlStore) loadTurnsByIDsLocked(ids [][]byte) []TurnRecord {
 		return nil
 	}
 	out := make([]TurnRecord, 0, len(ids))
+	var buf []byte
 	for _, id := range ids {
-		raw, err := c.turnsCol.Get(id)
-		if err != nil || len(raw) == 0 {
+		raw, found, err := c.turnsCol.GetInto(id, buf[:0])
+		if err != nil || !found || len(raw) == 0 {
 			continue
 		}
+		buf = raw
 		var rec TurnRecord
 		if json.Unmarshal(raw, &rec) == nil {
 			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+func (c *ControlStore) loadTurnsReverseLimitLocked(ids [][]byte, limit int, match func(TurnRecord) bool) []TurnRecord {
+	if len(ids) == 0 || c.turnsCol == nil || limit <= 0 {
+		return nil
+	}
+	out := make([]TurnRecord, 0, min(len(ids), limit))
+	var buf []byte
+	for i := len(ids) - 1; i >= 0; i-- {
+		raw, found, err := c.turnsCol.GetInto(ids[i], buf[:0])
+		if err != nil || !found || len(raw) == 0 {
+			continue
+		}
+		buf = raw
+		var rec TurnRecord
+		if json.Unmarshal(raw, &rec) != nil {
+			continue
+		}
+		if match(rec) {
+			out = append(out, rec)
+			if len(out) >= limit {
+				break
+			}
 		}
 	}
 	return out
@@ -225,14 +253,42 @@ func (c *ControlStore) loadEventsByIDsLocked(ids [][]byte) []EventRecord {
 		return nil
 	}
 	out := make([]EventRecord, 0, len(ids))
+	var buf []byte
 	for _, id := range ids {
-		raw, err := c.eventsCol.Get(id)
-		if err != nil || len(raw) == 0 {
+		raw, found, err := c.eventsCol.GetInto(id, buf[:0])
+		if err != nil || !found || len(raw) == 0 {
 			continue
 		}
+		buf = raw
 		var rec EventRecord
 		if json.Unmarshal(raw, &rec) == nil {
 			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+func (c *ControlStore) loadEventsReverseLimitLocked(ids [][]byte, limit int, match func(EventRecord) bool) []EventRecord {
+	if len(ids) == 0 || c.eventsCol == nil || limit <= 0 {
+		return nil
+	}
+	out := make([]EventRecord, 0, min(len(ids), limit))
+	var buf []byte
+	for i := len(ids) - 1; i >= 0; i-- {
+		raw, found, err := c.eventsCol.GetInto(ids[i], buf[:0])
+		if err != nil || !found || len(raw) == 0 {
+			continue
+		}
+		buf = raw
+		var rec EventRecord
+		if json.Unmarshal(raw, &rec) != nil {
+			continue
+		}
+		if match(rec) {
+			out = append(out, rec)
+			if len(out) >= limit {
+				break
+			}
 		}
 	}
 	return out
@@ -300,22 +356,30 @@ func (c *ControlStore) SchemaHealth() SchemaHealthReport {
 	}
 	rep.BackfilledIndexes = backfilled
 
-	c.mu.Lock()
+	c.mu.RLock()
 	if !c.closed {
-		for _, col := range []*collections.Collection{c.turnsCol, c.eventsCol, c.usageCol} {
-			if col == nil {
+		type colCount struct {
+			col   *collections.Collection
+			count int
+		}
+		cols := []colCount{
+			{c.turnsCol, int(c.turnsCount.Load())},
+			{c.eventsCol, int(c.eventsCount.Load())},
+			{c.usageCol, int(c.usageCount.Load())},
+		}
+		for _, cc := range cols {
+			if cc.col == nil {
 				continue
 			}
-			meta := col.Meta()
+			meta := cc.col.Meta()
 			fmtStr := string(meta.Options.DocumentFormat)
 			if fmtStr == "" {
 				fmtStr = string(collections.DocumentFormatJSON)
 			}
-			count := 0
-			_ = forEachDoc(col, func(_, _ []byte) error {
-				count++
-				return nil
-			})
+			count := cc.count
+			if count < 0 {
+				count = 0
+			}
 			info := coord.CollectionIndexInfo{
 				Name:           meta.Name,
 				DocumentFormat: fmtStr,
@@ -338,13 +402,81 @@ func (c *ControlStore) SchemaHealth() SchemaHealthReport {
 			rep.Collections = append(rep.Collections, info)
 		}
 	}
-	c.mu.Unlock()
+	c.mu.RUnlock()
 
 	rep.Collections = append(rep.Collections, coordCols...)
 	sort.Slice(rep.Collections, func(i, j int) bool {
 		return rep.Collections[i].Name < rep.Collections[j].Name
 	})
 	return rep
+}
+
+// computeToolBreakdownOverview summarizes per-tool metrics from slim overview projections.
+func computeToolBreakdownOverview(events []eventOverviewDoc) []ToolMetrics {
+	type acc struct {
+		count    int
+		errors   int
+		zeroHits int
+		reqToks  int64
+		respToks int64
+		lats     []int64
+	}
+	byTool := make(map[string]*acc)
+	for _, e := range events {
+		name := strings.TrimSpace(e.Tool)
+		if name == "" {
+			continue
+		}
+		a, ok := byTool[name]
+		if !ok {
+			a = &acc{}
+			byTool[name] = a
+		}
+		a.count++
+		if e.IsError {
+			a.errors++
+		}
+		if e.ZeroHits {
+			a.zeroHits++
+		}
+		a.reqToks += int64(e.EstReqTokens)
+		a.respToks += int64(e.EstRespTokens)
+		a.lats = append(a.lats, e.LatencyMs)
+	}
+	out := make([]ToolMetrics, 0, len(byTool))
+	for name, a := range byTool {
+		sort.Slice(a.lats, func(i, j int) bool { return a.lats[i] < a.lats[j] })
+		var p50, p95 int64
+		if len(a.lats) > 0 {
+			p50 = a.lats[len(a.lats)/2]
+			p95 = a.lats[int(float64(len(a.lats)-1)*0.95)]
+		}
+		var errRate float64
+		var avgResp int64
+		if a.count > 0 {
+			errRate = float64(a.errors) * 100.0 / float64(a.count)
+			avgResp = a.respToks / int64(a.count)
+		}
+		out = append(out, ToolMetrics{
+			Tool:            name,
+			Count:           a.count,
+			Errors:          a.errors,
+			ErrorRatePct:    errRate,
+			ZeroHits:        a.zeroHits,
+			P50Ms:           p50,
+			P95Ms:           p95,
+			TotalReqTokens:  a.reqToks,
+			TotalRespTokens: a.respToks,
+			AvgRespTokens:   avgResp,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Tool < out[j].Tool
+	})
+	return out
 }
 
 // ComputeToolBreakdown summarizes per-tool counts, errors, zero-hits, latencies, and token volume.

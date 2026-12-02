@@ -21,6 +21,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -450,7 +451,7 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 			linkedCommit = strings.ToLower(linkedCommitInput)
 		}
 	} else if (len(linkedPaths) > 0 || len(linkedSymbols) > 0) && repoDir != "" {
-		if head, err := gitResolveCommit(ctx, repoDir, "HEAD"); err == nil {
+		if head, ok := ingest.ResolveGitHeadFast(ctx, repoDir); ok {
 			linkedCommit = head
 		}
 	}
@@ -935,7 +936,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		}
 		targetSHA = sha
 	} else if repoDir != "" {
-		if sha, err := gitResolveCommit(ctx, repoDir, "HEAD"); err == nil {
+		if sha, ok := ingest.ResolveGitHeadFast(ctx, repoDir); ok {
 			targetSHA = sha
 		}
 	}

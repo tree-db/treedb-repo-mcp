@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -311,9 +312,13 @@ type Service struct {
 	broker   *pushBroker
 	presence *presenceState
 
-	mu    sync.Mutex
-	nowFn func() time.Time
-	stats indexStatsTracker
+	mu            sync.RWMutex
+	nowFn         func() time.Time
+	stats         indexStatsTracker
+	msgCount      atomic.Int64
+	leaseCount    atomic.Int64
+	turnCount     atomic.Int64
+	presenceCount atomic.Int64
 }
 
 // OpenOnManager attaches the coordination collections to an existing TreeDB CollectionManager.
@@ -452,8 +457,24 @@ func (s *Service) ensureCollections() error {
 		if err := s.backfillNormalizedFieldsLocked(); err != nil {
 			return fmt.Errorf("coord: backfill normalized index fields: %w", err)
 		}
+		s.msgCount.Store(countColDocs(s.msgCol))
+		s.leaseCount.Store(countColDocs(s.leaseCol))
+		s.turnCount.Store(countColDocs(s.turnCol))
+		s.presenceCount.Store(countColDocs(s.presenceCol))
 	}
 	return nil
+}
+
+func countColDocs(col *collections.Collection) int64 {
+	if col == nil {
+		return 0
+	}
+	var n int64
+	_ = forEachDoc(col, func(_, _ []byte) error {
+		n++
+		return nil
+	})
+	return n
 }
 
 func (s *Service) flushLocked() error {
@@ -630,15 +651,20 @@ func forEachDoc(col *collections.Collection, fn func(id, doc []byte) error) erro
 }
 
 func putDoc(col *collections.Collection, key []byte, raw []byte) error {
+	_, err := putDocTrack(col, key, raw)
+	return err
+}
+
+func putDocTrack(col *collections.Collection, key []byte, raw []byte) (inserted bool, err error) {
 	existing, err := col.Get(key)
 	if err != nil || len(existing) == 0 {
 		_, err = col.Insert(key, raw)
-		return err
+		return err == nil, err
 	}
 	_, _, err = col.Update(key, func([]byte) ([]byte, bool, error) {
 		return raw, true, nil
 	})
-	return err
+	return false, err
 }
 
 func hydrateLease(rec LeaseRecord, now time.Time) LeaseRecord {
@@ -731,6 +757,7 @@ func (s *Service) sendMessageLocked(in SendMessageInput, flush bool) (MessageRec
 	if _, err := s.msgCol.Insert([]byte(rec.ID), raw); err != nil {
 		return MessageRecord{}, fmt.Errorf("coord: insert message: %w", err)
 	}
+	s.msgCount.Add(1)
 	// Attempt non-blocking live push first and record delivery ONLY for
 	// subscribers whose stream actually accepted the message (respecting repo
 	// filter and channel buffer capacity).
@@ -809,8 +836,7 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 	threadLower := strings.ToLower(strings.TrimSpace(opts.ThreadID))
 	prioLower := strings.ToLower(strings.TrimSpace(opts.Priority))
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
 	nowUnix := s.now().Unix()
 
 	var all []MessageRecord
@@ -828,6 +854,7 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 			return nil
 		})
 	}
+	s.mu.RUnlock()
 	for _, rec := range candidates {
 		if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
 			continue
@@ -923,8 +950,7 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 	prioLower := strings.ToLower(strings.TrimSpace(opts.Priority))
 	queryLower := strings.ToLower(strings.TrimSpace(opts.Query))
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
 	nowUnix := s.now().Unix()
 
 	// Build candidate ID sets using normalized TreeDB secondary indexes (intersection).
@@ -993,6 +1019,7 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 			})
 		}
 	}
+	s.mu.RUnlock()
 
 	var out []MessageRecord
 	for _, rec := range candidates {
@@ -1355,8 +1382,10 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 	if err != nil {
 		return LeaseResult{}, err
 	}
-	if err := putDoc(s.leaseCol, []byte(key), raw); err != nil {
+	if inserted, err := putDocTrack(s.leaseCol, []byte(key), raw); err != nil {
 		return LeaseResult{}, err
+	} else if inserted {
+		s.leaseCount.Add(1)
 	}
 	if tookOverStale && prevHolder != "" {
 		_, _ = s.sendMessageLocked(SendMessageInput{
@@ -1730,8 +1759,10 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 	if err != nil {
 		return LeaseResult{}, err
 	}
-	if err := putDoc(s.leaseCol, []byte(key), raw); err != nil {
+	if inserted, err := putDocTrack(s.leaseCol, []byte(key), raw); err != nil {
 		return LeaseResult{}, err
+	} else if inserted {
+		s.leaseCount.Add(1)
 	}
 	if prevHolder != "" && !strings.EqualFold(prevHolder, agentID) {
 		actionDesc := "overridden and taken over"
@@ -1772,9 +1803,10 @@ func (s *Service) InspectLease(_ context.Context, resource string) (*LeaseRecord
 	if key == "" {
 		return nil, errors.New("resource is required")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
 	raw, err := s.leaseCol.Get([]byte(key))
+	now := s.now()
+	s.mu.RUnlock()
 	if err != nil || len(raw) == 0 {
 		return nil, nil
 	}
@@ -1782,7 +1814,7 @@ func (s *Service) InspectLease(_ context.Context, resource string) (*LeaseRecord
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return nil, err
 	}
-	hydrated := hydrateLease(rec, s.now())
+	hydrated := hydrateLease(rec, now)
 	return &hydrated, nil
 }
 
@@ -1806,8 +1838,7 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 		statusLower = "open"
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
 	now := s.now()
 
 	var idSets [][][]byte
@@ -1858,6 +1889,7 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 			return nil
 		})
 	}
+	s.mu.RUnlock()
 
 	var out []LeaseRecord
 	for _, rec := range candidates {
@@ -1975,6 +2007,7 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 		s.mu.Unlock()
 		return TurnRecord{}, fmt.Errorf("coord: insert turn: %w", err)
 	}
+	s.turnCount.Add(1)
 	if err := s.flushLocked(); err != nil {
 		s.mu.Unlock()
 		return rec, err
@@ -2011,8 +2044,7 @@ func (s *Service) ListTurnsAndSessions(repo, agentID, status string, sinceMinute
 	agentLower := strings.ToLower(strings.TrimSpace(agentID))
 	statusLower := strings.ToLower(strings.TrimSpace(status))
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
 	var cutoff int64
 	if sinceMinutes > 0 {
 		cutoff = s.now().Add(-time.Duration(sinceMinutes) * time.Minute).Unix()
@@ -2063,6 +2095,7 @@ func (s *Service) ListTurnsAndSessions(repo, agentID, status string, sinceMinute
 		}
 		return nil
 	})
+	s.mu.RUnlock()
 
 	sort.Slice(turns, func(i, j int) bool {
 		if turns[i].CreatedAt != turns[j].CreatedAt {

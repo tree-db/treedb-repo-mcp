@@ -1,13 +1,16 @@
 package dashboard
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
@@ -338,4 +341,60 @@ func TestStandaloneDashboardHandler(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Standalone turn") {
 		t.Fatalf("standalone GET /api/activity code=%d body=%s", rec.Code, rec.Body.String())
 	}
+
+	// Verify pooled gzip encoding when Accept-Encoding: gzip is requested.
+	gzReq := httptest.NewRequest(http.MethodGet, "/api/dashboard", nil)
+	gzReq.Header.Set("Accept-Encoding", "gzip, deflate")
+	gzRec := httptest.NewRecorder()
+	h.ServeHTTP(gzRec, gzReq)
+	if gzRec.Code != http.StatusOK || gzRec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzipped 200 response, got code=%d enc=%q", gzRec.Code, gzRec.Header().Get("Content-Encoding"))
+	}
+	zr, err := gzip.NewReader(gzRec.Body)
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	raw, err := io.ReadAll(zr)
+	_ = zr.Close()
+	if err != nil || !strings.Contains(string(raw), `"mode":"memory-serve"`) {
+		t.Fatalf("unexpected gunzipped body: err=%v body=%s", err, string(raw))
+	}
+
+	// Verify concurrent reads + writes across all endpoints pass cleanly under -race.
+	paths := []string{
+		"/api/dashboard",
+		"/api/activity-log",
+		"/api/memories",
+		"/api/agents",
+		"/api/leases",
+		"/api/messages",
+		"/api/schema-health",
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		for _, p := range paths {
+			p := p
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				req := httptest.NewRequest(http.MethodGet, p, nil)
+				req.Header.Set("Accept-Encoding", "gzip")
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				if w.Code != http.StatusOK {
+					t.Errorf("concurrent GET %s returned %d", p, w.Code)
+				}
+			}()
+		}
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = coordSvc.SendMessage(context.Background(), coord.SendMessageInput{
+			FromAgentID: "owner",
+			ToAgentID:   "solo-agent",
+			Body:        "concurrent ping",
+		})
+	}()
+	wg.Wait()
 }

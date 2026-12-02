@@ -93,7 +93,7 @@ func (h *Handler) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	var teleSess []telemetry.AgentSessionSummary
 	var coordSess []coord.SessionSummary
 	if h.md != nil && h.md.ControlStore() != nil {
-		_, _, teleSess, _, _ = h.md.ControlStore().DashboardSnapshotFiltered(now, winDur, repo, 80, 0)
+		teleSess = h.md.ControlStore().AgentSessionSummaries(now, winDur, repo)
 	} else if coordSvc := h.coordService(); coordSvc != nil {
 		sinceMin := int(winDur.Minutes())
 		coordSess, _ = coordSvc.ListTurnsAndSessions(repo, "", "", sinceMin, 80)
