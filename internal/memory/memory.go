@@ -205,6 +205,13 @@ type accessStat struct {
 	lastAccess int64
 }
 
+const maxDriftCacheEntries = 256
+
+type driftCacheKey struct {
+	fromSHA string
+	toSHA   string
+}
+
 // Service manages code-linked and global agent memories backed by a Store's agent_memories collection.
 type Service struct {
 	store   *store.Store
@@ -212,14 +219,57 @@ type Service struct {
 
 	accessMu sync.RWMutex
 	access   map[string]accessStat
+
+	subdirOnce   sync.Once
+	subdirPrefix string
+
+	driftMu    sync.RWMutex
+	driftCache map[driftCacheKey]commitDriftCheck
 }
 
 // NewService creates a memory Service bound to st.
 func NewService(st *store.Store) *Service {
 	return &Service{
-		store:  st,
-		access: make(map[string]accessStat),
+		store:      st,
+		access:     make(map[string]accessStat),
+		driftCache: make(map[driftCacheKey]commitDriftCheck),
 	}
+}
+
+func (s *Service) cachedSubdirPrefix(ctx context.Context, repoDir string) string {
+	s.subdirOnce.Do(func() {
+		s.subdirPrefix = gitSubdirPrefix(ctx, repoDir)
+	})
+	return s.subdirPrefix
+}
+
+func (s *Service) cachedCommitDrift(ctx context.Context, repoDir, fromSHA, toSHA string) (commitDriftCheck, error) {
+	key := driftCacheKey{fromSHA: fromSHA, toSHA: toSHA}
+	s.driftMu.RLock()
+	dc, ok := s.driftCache[key]
+	s.driftMu.RUnlock()
+	if ok {
+		return dc, nil
+	}
+	subdir := s.cachedSubdirPrefix(ctx, repoDir)
+	dc, err := computeCommitDrift(ctx, repoDir, subdir, fromSHA, toSHA)
+	if err != nil {
+		return commitDriftCheck{}, err
+	}
+	// Reachable git commit pairs are content-addressed and immutable forever;
+	// skip caching unreachable commits so later git fetches heal immediately.
+	if !dc.unreachable {
+		s.driftMu.Lock()
+		if s.driftCache == nil {
+			s.driftCache = make(map[driftCacheKey]commitDriftCheck)
+		}
+		if len(s.driftCache) >= maxDriftCacheEntries {
+			clear(s.driftCache)
+		}
+		s.driftCache[key] = dc
+		s.driftMu.Unlock()
+	}
+	return dc, nil
 }
 
 func (s *Service) defaultNamespace() string {
@@ -1273,9 +1323,8 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		matched = matched[:topK]
 	}
 
-	// Cache git diff checks per LinkedCommitSHA within this Recall call.
-	var subdirPrefix string
-	subdirChecked := false
+	// Cache git diff checks per LinkedCommitSHA within this Recall call (backed by
+	// Service's bounded immutable commit-pair cache across Recall calls).
 	diffCache := make(map[string]commitDriftCheck)
 	returnedIDs := make([]string, 0, len(matched))
 
@@ -1299,14 +1348,10 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		if targetSHA != "" && len(m.rec.LinkedPaths) > 0 && m.rec.LinkedCommitSHA != "" {
 			v.CheckedCommitSHA = targetSHA
 			if m.rec.LinkedCommitSHA != targetSHA {
-				if !subdirChecked {
-					subdirPrefix = gitSubdirPrefix(ctx, repoDir)
-					subdirChecked = true
-				}
 				dc, ok := diffCache[m.rec.LinkedCommitSHA]
 				if !ok {
 					var driftErr error
-					dc, driftErr = computeCommitDrift(ctx, repoDir, subdirPrefix, m.rec.LinkedCommitSHA, targetSHA)
+					dc, driftErr = s.cachedCommitDrift(ctx, repoDir, m.rec.LinkedCommitSHA, targetSHA)
 					if driftErr != nil {
 						return RecallResponse{}, driftErr
 					}
