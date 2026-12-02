@@ -1,89 +1,81 @@
-# Head-to-Head Benchmark: `treedb-repo-mcp` vs. CodeGraph (`v1.6.7`) vs. CodeDB (`v0.2.5864`)
+# Head-to-Head Benchmark: `treedb-repo-mcp` (100% Pure TreeDB) vs. CodeGraph (`v1.6.7`) vs. CodeDB (`v0.2.5864`) vs. XERJ (`v1.0.0-rc.105`)
 
-Reproducible bare-metal Linux NVMe comparison on `mikers-B560-DS3H-AC-Y1` (Intel Core i5-11400F, 12 threads, Linux 6.8 `x86_64`, `15` measured iterations per query after warmup) comparing:
+Reproducible bare-metal Linux NVMe comparison on `mikers-B560-DS3H-AC-Y1` (Intel Core i5-11400F, 12 threads, Linux 6.8 `x86_64`, `15` measured iterations per query after warmup) comparing four local code-search / code-graph engines:
 
-- **`treedb-repo-mcp`** (`0.9.0` at `cdbf5db`, pure Go `CGO_ENABLED=0`, persistent TreeDB COW B+Tree + packed v2 call graph + lazy CSR daemon cache + pointer-free lazy hot text/phrase cache + parallel `text_v2` position encoding)
+- **`treedb-repo-mcp`** (`0.9.0` at `ae30014`, pure Go `CGO_ENABLED=0`, **100% pure TreeDB native storage — zero in-RAM sidecar indexes**, persistent TreeDB COW B+Tree + grouped BSON `code_graph_adj` adjacency collection + native `text_v2` phrase/position indexes with `snissn/gomap#6012` and `snissn/gomap#6021`, served purely through TreeDB's bounded `LeafPageReadCache` and `GroupedFrameCache`)
   - Measured across **all four operating modes** transparently:
-    1. **Warm RPC** (`/cli/query`, `/cli/graph` over persistent Unix socket — directly comparable to persistent MCP server / CodeDB's daemon-backed CLI)
-    2. **Thin C CLI** (`treedb-cli`, zero-dependency POSIX C99 Unix-socket shim — `~1.5–1.6 MiB` client RSS, no Go runtime startup)
+    1. **Warm RPC** (`/cli/query`, `/cli/graph` over persistent Unix socket — directly comparable to persistent MCP server / XERJ HTTP RPC / CodeDB's daemon-backed CLI)
+    2. **Thin C CLI** (`treedb-cli`, zero-dependency POSIX C99 Unix-socket shim — `1.5–1.6 MiB` client RSS, no Go runtime startup)
     3. **Warm Go CLI** (`treedb-repo-mcp query`/`graph` auto-proxying over the daemon Unix socket — `~21 MiB` client RSS)
     4. **Cold Direct** (`treedb-repo-mcp query`/`graph --direct`, opening TreeDB fresh per invocation)
 - **CodeGraph** (`colbymchenry/codegraph` `v1.6.7`, Rust kernel + SQLite, bundled Node.js runtime)
 - **CodeDB** (`justrach/codedb` `v0.2.5864`, pure Zig, startup in-memory index + background daemon)
+- **XERJ** (`xerj-org/xerj` `v1.0.0-rc.105`, Rust Elasticsearch-compatible search server, run in `--embed-mode lexical --disable-feedback` with `?request_cache=false` on warm HTTP `/_search` queries; **no AST call graph** — reports `N/A` on `callers`, `impact`, and `callpath`)
 
-Raw machine-readable output: [`results.json`](results.json) · Harness: [`run_compare.py`](run_compare.py).
+Raw machine-readable output: [`results.json`](results.json) · Harness: [`run_compare.py`](run_compare.py) · Large-monorepo two-tier (`4 GiB` + `24 GiB` no-swap) survival proof (`kubernetes` 32k & `linux` 97k files): [`../laptop-survival/`](../laptop-survival/).
 
 ---
 
-## 1. Corpus 1 — Medium Go Repo (`snissn/treedb-repo-mcp`, `185` tracked files, `cdbf5db`)
+## 1. Corpus 1 — Medium Go Repo (`snissn/treedb-repo-mcp`, `187` tracked files, `ae30014`)
 
-| Metric | TreeDB Warm RPC | TreeDB Thin C CLI | TreeDB Warm Go CLI | TreeDB Cold `--direct` | CodeGraph `v1.6.7` | CodeDB `v0.2.5864` | Takeaway |
+| Metric | TreeDB Warm RPC | TreeDB Thin C CLI | TreeDB Cold `--direct` | CodeGraph `v1.6.7` | CodeDB `v0.2.5864` | XERJ `v1.0.0-rc.105` (HTTP / CLI) | Takeaway |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| **Cold Index Time** | **1.29 s** (`1.293 s`) | **1.29 s** | **1.29 s** | **1.29 s** | 3.31 s | **0.26 s** (`0.264 s`) | TreeDB **`2.56×` faster** than CodeGraph; CodeDB Zig fastest |
-| **Index Disk (`du`)** | **9.63 MiB** | **9.63 MiB** | **9.63 MiB** | **9.63 MiB** | 17.97 MiB | 11.68 MiB | **TreeDB #1 smallest** (`1.87×` < CodeGraph, `1.21×` < CodeDB) |
-| **Index Peak RSS** | 276.5 MiB | 276.5 MiB | 276.5 MiB | 276.5 MiB | 601.7 MiB | **81.8 MiB** | TreeDB `2.18×` lower than CodeGraph; daemon steady RSS `88.8 MiB` |
-| **Symbol Lookup (`p50`)** | **0.12 ms** | 1.23 ms (`1.5 MiB`) | 15.31 ms (`21.0 MiB`) | 24.37 ms (`41.9 MiB`) | 180.10 ms (`79.4 MiB`) | 1.85 ms\* (`1.0 MiB`) | **TreeDB Warm RPC #1** (`15.4×` < CodeDB, `1,501×` < CodeGraph); Thin C CLI `1.50×` < CodeDB |
-| **Callers (`p50`)** | **0.11 ms** | 1.20 ms (`1.6 MiB`) | 14.19 ms (`21.0 MiB`) | 34.21 ms (`46.6 MiB`) | 146.83 ms (`74.3 MiB`) | 2.21 ms\* | **TreeDB Warm RPC #1** (`20.1×` < CodeDB, `1,335×` < CodeGraph); Thin C CLI `1.84×` < CodeDB |
-| **Blast Radius / Impact / Explain (`p50`)** | **0.18 ms** | 1.28 ms (`1.6 MiB`) | 6.44 ms (`21.1 MiB`) | 38.83 ms (`47.8 MiB`) | 141.15 ms (`75.1 MiB`) | 3.17 ms\* | **TreeDB Warm RPC #1** (`17.6×` < CodeDB, `784×` < CodeGraph); Thin C CLI `2.48×` < CodeDB |
-| **Call Path `SearchUnified -> SearchCode` (`p50`)** | **0.42 ms** | 1.51 ms (`1.5 MiB`) | 6.38 ms (`21.2 MiB`) | 58.74 ms (`54.8 MiB`) | 398.36 ms (`188.2 MiB`) | 2.59 ms\* | **TreeDB Warm RPC #1** (`6.17×` < CodeDB, `948×` < CodeGraph); Thin C CLI `1.72×` < CodeDB |
-| **Exact Phrase / Search (`p50`)** | **2.36 ms** | 3.52 ms (`1.5 MiB`) | 8.50 ms (`21.0 MiB`) | 39.11 ms (`50.6 MiB`) | 149.02 ms (`72.8 MiB`) | 3.58 ms\* | **TreeDB Warm RPC #1** (`1.52×` < CodeDB, `63.1×` < CodeGraph); Thin C CLI `1.02×` < CodeDB |
-| **Unindexed Feature-Branch Freshness** | **PASS (`8.06 ms` 1st-query / `2.56 ms` cached, `drift: false`)** | **PASS (`9.04 ms`, `drift: false`)** | **PASS (`13.92 ms`, `drift: false`)** | **PASS (`30.14 ms`, `drift: false`)** | FAIL (stale) | FAIL (stale) | **Only TreeDB finds new branch caller without re-indexing** |
+| **Cold Index Time** | **0.91 s** (`0.912 s`) | 0.91 s | 0.91 s | 3.09 s (`3.085 s`) | **0.20 s** (`0.203 s`) | 6.44 s (`6.435 s`) | TreeDB **`3.38×` faster** than CodeGraph, **`7.06×` faster** than XERJ |
+| **Index Disk (`du`)** | 12.01 MiB | 12.01 MiB | 12.01 MiB | 18.77 MiB | 11.97 MiB | **6.58 MiB** | XERJ smallest on 187 files (no AST call graph); TreeDB `1.56×` < CodeGraph |
+| **Index Peak RSS (`ru_maxrss` / `RssAnon`)** | 196.6 MiB (`156.4 MiB` anon) | 196.6 MiB | 196.6 MiB | 568.8 MiB (`493.3 MiB` anon) | **82.5 MiB** (`66.4 MiB` anon) | 556.0 MiB (`334.3 MiB` srv anon) | TreeDB **`2.89×` lower** than CodeGraph, **`2.83×` lower** than XERJ |
+| **Steady Daemon RSS (`VmRSS` / `RssAnon`)** | **83.1 MiB** (`47.4 MiB` anon) | 83.1 MiB | N/A | N/A | N/A\* | 170.8 MiB (`135.7 MiB` anon) | TreeDB daemon **`2.05×` lower** than XERJ |
+| **Symbol Lookup (`p50`)** | **0.13 ms** | 1.43 ms (`1.5 MiB`) | 17.00 ms (`41.0 MiB`) | 111.82 ms (`79.0 MiB`) | 1.02 ms\* (`1.0 MiB`) | 0.36 ms / 24.50 ms (`29.1 MiB`) | **TreeDB Warm RPC #1** (`2.77×` < XERJ HTTP, `7.85×` < CodeDB, `860×` < CodeGraph) |
+| **Callers (`p50`)** | **0.17 ms** | 1.47 ms (`1.6 MiB`) | 16.66 ms (`41.4 MiB`) | 95.94 ms (`74.1 MiB`) | 1.14 ms\* | N/A (no AST call graph) | **TreeDB Warm RPC #1** (`6.71×` < CodeDB, `564×` < CodeGraph) |
+| **Blast Radius / Impact / Explain (`p50`)** | **0.28 ms** | 1.63 ms (`1.6 MiB`) | 16.30 ms (`42.3 MiB`) | 93.37 ms (`74.6 MiB`) | 1.13 ms\* | N/A (no AST call graph) | **TreeDB Warm RPC #1** (`4.04×` < CodeDB, `333×` < CodeGraph) |
+| **Call Path `SearchUnified -> SearchCode` (`p50`)** | 1.49 ms | 2.92 ms (`1.5 MiB`) | 18.77 ms (`44.0 MiB`) | 254.91 ms (`191.5 MiB`) | **1.18 ms\*** | N/A (no AST call graph) | TreeDB Warm RPC **`171×` faster** than CodeGraph |
+| **Exact Phrase / Search (`p50`)** | 2.62 ms | 4.08 ms (`1.6 MiB`) | 25.48 ms (`51.9 MiB`) | 94.05 ms (`71.7 MiB`) | **1.16 ms\*** | 1.60 ms / 27.62 ms (`32.6 MiB`) | TreeDB Warm RPC **`35.9×` faster** than CodeGraph, `100%` native `text_v2` |
+| **Unindexed Feature-Branch Freshness** | **PASS (`9.23 ms` 1st / `3.02 ms` cached, `drift: false`)** | **PASS (`10.30 ms`, `drift: false`)** | **PASS (`25.02 ms`, `drift: false`)** | FAIL (stale) | FAIL (stale) | No git overlay\*\* | **Only TreeDB proves `drift: false` without re-indexing** |
 
-> On `snissn/treedb-repo-mcp`, **both** TreeDB Warm RPC (`1.52×–20.1×` faster) **and** TreeDB Thin C CLI (`treedb-cli`, `1.20–3.52 ms` vs. `1.85–3.58 ms`) beat CodeDB across all 5 queries.
+*(TreeDB Warm Go CLI on `treedb-repo-mcp`: `7.06 ms` symbol, `7.05 ms` callers, `7.24 ms` blast radius, `8.26 ms` call path, `9.65 ms` phrase, `15.53 ms` freshness PASS, `~20.8 MiB` client RSS.)*
 
 ---
 
-## 2. Corpus 2 — Large Systems Repo (`snissn/gomap`, `13,320` tracked files, `b016a56e`)
+## 2. Corpus 2 — Large Systems Repo (`snissn/gomap`, `13,346` tracked files, `af7b10e`)
 
-| Metric | TreeDB Warm RPC | TreeDB Thin C CLI | TreeDB Warm Go CLI | TreeDB Cold `--direct` | CodeGraph `v1.6.7` | CodeDB `v0.2.5864` | Takeaway |
+| Metric | TreeDB Warm RPC | TreeDB Thin C CLI | TreeDB Cold `--direct` | CodeGraph `v1.6.7` | CodeDB `v0.2.5864` | XERJ `v1.0.0-rc.105` (HTTP / CLI) | Takeaway |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| **Cold Index Time** | **19.00 s** (`18.995 s`) | **19.00 s** | **19.00 s** | **19.00 s** | 60.10 s | **7.36 s** (`7.362 s`) | TreeDB **`3.16×` faster** than CodeGraph; CodeDB Zig fastest |
-| **Index Disk (`du`)** | **292.36 MiB** | **292.36 MiB** | **292.36 MiB** | **292.36 MiB** | 732.44 MiB | 705.48 MiB | **TreeDB #1 smallest** (`2.51×` < CodeGraph, `2.41×` < CodeDB) |
-| **Index Peak RSS** | **1,202.7 MiB** | **1,202.7 MiB** | **1,202.7 MiB** | **1,202.7 MiB** | 4,396.0 MiB | 2,265.0 MiB | **TreeDB #1 lowest RSS** (`3.66×` < CodeGraph, `1.88×` < CodeDB); daemon steady `614.9 MiB` `VmRSS` (`770.3 MiB` `VmHWM`) |
-| **Symbol Lookup (`p50`)** | **0.20 ms** | 1.26 ms (`1.5 MiB`) | 6.08 ms (`21.2 MiB`) | 15.12 ms (`44.1 MiB`) | 132.71 ms (`128.6 MiB`) | 1.00 ms\* | **TreeDB Warm RPC #1** (`5.0×` < CodeDB, `664×` < CodeGraph) |
-| **Callers (`p50`)** | **0.11 ms** | **1.11 ms** (`1.6 MiB`) | 5.94 ms (`21.0 MiB`) | 30.28 ms (`57.2 MiB`) | 121.15 ms (`122.9 MiB`) | 1.17 ms\* | **TreeDB Warm RPC #1** (`10.6×` < CodeDB, `1,101×` < CodeGraph); Thin C CLI beats CodeDB (`1.11` vs. `1.17 ms`) |
-| **Blast Radius / Impact / Explain (`p50`)** | 2.37 ms (`57.1 KB`) | 3.90 ms (`1.6 MiB`) | 9.33 ms (`66.0 KB`) | 350.95 ms (`179.5 MiB`, `66.0 KB`) | 147.74 ms (**1.43 MB** dump) | **1.45 ms\*** (`8.8 KB`) | TreeDB Warm RPC `62.3×` faster & `25.0×` smaller payload than CodeGraph |
-| **Call Path `Open -> Checkpoint` (`p50`)** | 1.69 ms | 2.89 ms (`1.5 MiB`) | 7.90 ms (`20.9 MiB`) | 394.38 ms (`190.5 MiB`) | 1,321.37 ms (`544.3 MiB`) | **1.42 ms\*** | TreeDB Warm RPC `782×` faster than CodeGraph; Thin C CLI `457×` faster |
-| **Exact Phrase / Search (`p50`)** | **0.84 ms** | 1.83 ms (`1.6 MiB`) | 6.70 ms (`21.0 MiB`) | 62.02 ms (`110.1 MiB`) | 81.67 ms (`70.8 MiB`) | 1.03 ms\* | **TreeDB Warm RPC #1** (`1.23×` < CodeDB, `97.2×` < CodeGraph); beats CodeGraph **even cold** (`1.32×`) |
-| **Unindexed Feature-Branch Freshness** | **PASS (`10.23 ms` 1st-query / `2.68 ms` cached, `drift: false`)** | **PASS (`11.07 ms`, `drift: false`)** | **PASS (`16.23 ms`, `drift: false`)** | **PASS (`40.97 ms`, `drift: false`)** | FAIL (stale) | FAIL (stale) | **Only TreeDB proves `drift: false` on a `13.3k`-file repo without re-indexing** |
+| **Cold Index Time** | **26.46 s** (`26.462 s`) | 26.46 s | 26.46 s | 77.51 s (`77.505 s`) | **5.33 s** (`5.332 s`) | 437.17 s (`7.3 min`)\*\*\* | TreeDB **`2.93×` faster** than CodeGraph, **`16.5×` faster** than XERJ |
+| **Index Disk (`du`)** | **331.73 MiB** | 331.73 MiB | 331.73 MiB | 736.39 MiB | 705.58 MiB | 1,395.60 MiB | **TreeDB #1 smallest** (`2.13×` < CodeDB, `2.22×` < CodeGraph, **`4.21×` < XERJ**) |
+| **Index Peak RSS (`ru_maxrss` / `RssAnon`)** | **1,106.8 MiB** (`969.0 MiB` anon) | 1,106.8 MiB | 1,106.8 MiB | 4,437.5 MiB (`4,113.4 MiB` anon) | 2,279.4 MiB (`2,277.6 MiB` anon) | 7,247.2 MiB (`6,138.5 MiB` srv anon) | **TreeDB #1 lowest RSS** (`2.06×` < CodeDB, `4.01×` < CodeGraph, **`6.55×` < XERJ**) |
+| **Steady Daemon RSS (`VmRSS` / `RssAnon`)** | **179.4 MiB** (`110.4 MiB` anon) | 179.4 MiB | N/A | N/A | N/A\* | 3,270.4 MiB (`3,008.6 MiB` anon) | TreeDB daemon **`18.2×` lower RAM** than XERJ (`27.2×` lower `RssAnon`) |
+| **Symbol Lookup (`p50`)** | **0.48 ms** | 3.56 ms (`1.5 MiB`) | 28.00 ms (`43.8 MiB`) | 130.51 ms (`130.0 MiB`) | 0.94 ms\* (`1.0 MiB`) | 3.30 ms / 732.17 ms (`108.7 MiB`) | **TreeDB Warm RPC #1** (`1.96×` < CodeDB, `6.88×` < XERJ HTTP, `272×` < CodeGraph) |
+| **Callers (`p50`)** | **0.40 ms** | 3.22 ms (`1.6 MiB`) | 28.14 ms (`42.4 MiB`) | 116.70 ms (`124.1 MiB`) | 1.00 ms\* | N/A (no AST call graph) | **TreeDB Warm RPC #1** (`2.50×` < CodeDB, `292×` < CodeGraph) |
+| **Blast Radius / Impact / Explain (`p50`)** | 7.28 ms (`57.4 KB`) | 11.33 ms (`1.6 MiB`) | 39.99 ms (`53.4 MiB`, `66.3 KB`) | 150.52 ms (**1.44 MB** dump) | **1.21 ms\*** (`8.8 KB`) | N/A (no AST call graph) | TreeDB Warm RPC **`20.7×` faster** & **`25.1×` smaller payload** than CodeGraph |
+| **Call Path `Open -> Checkpoint` (`p50`)** | 4.72 ms | 8.10 ms (`1.5 MiB`) | 35.10 ms (`46.9 MiB`) | 1,379.49 ms (`543.4 MiB`) | **1.13 ms\*** | N/A (no AST call graph) | TreeDB Warm RPC **`292×` faster** than CodeGraph; Cold `--direct` **`39.3×` faster** |
+| **Exact Phrase / Search (`p50`)** | 25.48 ms | 28.37 ms (`1.6 MiB`) | 97.76 ms (`110.0 MiB`) | 80.75 ms (`70.7 MiB`) | **0.90 ms\*** | 6.39 ms / 711.04 ms (`110.9 MiB`) | TreeDB Warm RPC **`3.17×` faster** than CodeGraph (`100%` native `text_v2`) |
+| **Unindexed Feature-Branch Freshness** | **PASS (`23.62 ms` 1st / `8.33 ms` cached, `drift: false`)** | **PASS (`30.37 ms`, `drift: false`)** | **PASS (`52.15 ms`, `drift: false`)** | FAIL (stale) | FAIL (stale) | FAIL (stale) | **Only TreeDB proves `drift: false` on `13.3k` files without re-indexing** |
+
+*(TreeDB Warm Go CLI on `gomap`: `12.51 ms` symbol, `12.43 ms` callers, `21.13 ms` blast radius, `15.60 ms` call path, `40.15 ms` phrase, `38.81 ms` freshness PASS, `~20.8 MiB` client RSS.)*
 
 ---
 
-## 3. Optimization Progression on `snissn/gomap` (`13.3k` files)
+## 3. Capabilities & Honest Trade-Offs
 
-Comparing the initial v0.9.0 baseline (`07a1b9d` / `16ae629`) against `cdbf5db` (Wave 1: packed v2 call-graph edges `#92`, upstream parallel `text_v2` analysis `gomap#6008`, `OpenForSync` + zero-alloc streaming cursor + bounded GC `#97`, warm Unix-socket daemon CLI proxy + compact lazy CSR cache `#101`; Wave 2: parallel `text_v2` position encoding `gomap#6011` / `#111`, zero-dependency C99 `treedb-cli` shim `#109`, and pointer-free lazy hot text/phrase cache `#110`):
-
-| Metric (`gomap`) | Baseline (`16ae629`) | Current Cold `--direct` (`cdbf5db`) | Current Thin C CLI (`cdbf5db`) | Current Warm RPC (`cdbf5db`) | Improvement |
-| --- | ---: | ---: | ---: | ---: | --- |
-| **Cold Index Time** | 54.33 s | **19.00 s** | — | — | **`2.86×` faster** (`-65.0%`) |
-| **Index Peak RSS** | 3,232.3 MiB | **1,202.7 MiB** | — | — | **`2.69×` lower** (`-62.8%`) |
-| **Symbol Lookup (`p50`)** | 15.92 ms | 15.12 ms | 1.26 ms (`12.6×`) | **0.20 ms** | **`79.6×` faster** warm |
-| **Callers (`p50`)** | 75.24 ms | **30.28 ms** (`2.48×`) | 1.11 ms (`67.8×`) | **0.11 ms** | **`684×` faster** warm |
-| **Blast Radius / Impact (`p50`)** | 160.88 ms | 350.95 ms | 3.90 ms (`41.3×`) | **2.37 ms** | **`67.9×` faster** warm |
-| **Call Path `Open -> Checkpoint` (`p50`)** | 575.66 ms | **394.38 ms** (`1.46×`) | 2.89 ms (`199×`) | **1.69 ms** | **`341×` faster** warm |
-| **Exact Phrase Search (`p50`)** | 146.92 ms | **62.02 ms** (`2.37×`) | 1.83 ms (`80.3×`) | **0.84 ms** | **`175×` faster** warm |
-| **Unindexed Branch Freshness (1st query)** | 86.35 ms | **40.97 ms** (`2.11×`) | 11.07 ms (`7.80×`) | **10.23 ms** (`2.68 ms` cached) | **`8.44×` faster** warm first-query |
-
----
-
-## 4. Capabilities & Honest Trade-Offs
-
-| Capability | `treedb-repo-mcp` | CodeGraph `v1.6.7` | CodeDB `v0.2.5864` |
-| --- | :---: | :---: | :---: |
-| AST Symbols + Callers + Callees + Blast Radius + Call Path | **Yes** (`code_graph` + `find_symbol`) | Yes | Yes (`explain`/`callers`/`callpath`) |
-| **Commit-Pinned Fail-Closed `ref=<sha>` Branch Overlay** | **Yes (`drift: false`)** | No | No |
-| **GitHub Issues / PRs / Reviews + Bot Filtering** | **Yes (`0%` bot leaks)** | No | No |
-| **Code-Linked Agent Memory + `[STALE CODE]` Drift Warning** | **Yes (8 memory tools)** | No | No |
-| **100% Local Privacy by Default** | **Yes** | Yes | Hybrid `context` defaults to hosted embeddings (`--local` required) |
-| **Persistent Compressed Disk Footprint (`13.3k` files)** | **292.4 MiB** | 732.4 MiB | 705.5 MiB |
-| **Indexing Peak RSS (`13.3k` files)** | **1,202.7 MiB** | 4,396.0 MiB | 2,265.0 MiB |
+| Capability | `treedb-repo-mcp` (Pure TreeDB) | CodeGraph `v1.6.7` | CodeDB `v0.2.5864` | XERJ `v1.0.0-rc.105` |
+| --- | :---: | :---: | :---: | :---: |
+| AST Symbols + Callers + Callees + Blast Radius + Call Path | **Yes** (`code_graph` + `find_symbol`) | Yes | Yes (`explain`/`callers`/`callpath`) | Symbols only (no AST call graph) |
+| **Commit-Pinned Fail-Closed `ref=<sha>` Branch Overlay** | **Yes (`drift: false`)** | No | No | No |
+| **Zero In-RAM Sidecar Indexes (Bounded Native Cache Only)** | **Yes (`179.4 MiB` steady RSS on `13.3k` files)** | No (`4.33 GiB` index RSS) | No (in-RAM daemon grows with repo) | No (`3.19 GiB` steady RSS on `13.3k` files) |
+| **GitHub Issues / PRs / Reviews + Bot Filtering** | **Yes (`0%` bot leaks)** | No | No | No |
+| **Code-Linked Agent Memory + `[STALE CODE]` Drift Warning** | **Yes (8 memory tools)** | No | No | No |
+| **100% Local Privacy by Default** | **Yes** | Yes | Hybrid `context` defaults to hosted embeddings (`--local` required) | Requires `--disable-feedback` to opt out of auto field-report |
+| **Persistent Compressed Disk Footprint (`13.3k` files)** | **331.7 MiB** | 736.4 MiB | 705.6 MiB | 1,395.6 MiB |
+| **Indexing Peak RSS (`13.3k` files)** | **1,106.8 MiB** | 4,437.5 MiB | 2,279.4 MiB | 7,247.2 MiB |
 
 ### Honest Caveats
-- **\*Daemon-backed vs. cold CLI opens:** CodeDB's CLI communicates with a persistent in-memory background daemon (hence `~1.0–1.5 ms` CLI latency on `gomap` and `1.0 MiB` client RSS; the daemon itself holds the in-memory index in RAM). CodeGraph opens SQLite fresh per invocation. For `treedb-repo-mcp`, we report all four modes side-by-side: **Cold `--direct`** (no daemon), **Warm Go CLI** (Go binary proxying over the daemon Unix socket — `~6–15 ms`, `21 MiB` client RSS), **Thin C CLI** (`treedb-cli`, zero-dependency POSIX C99 Unix-socket shim — `1.11–3.90 ms`, `1.5–1.6 MiB` client RSS), and **Warm RPC** (direct persistent Unix-socket JSON-RPC, matching MCP server latency — `0.11–2.37 ms`, `88.8 MiB` / `614.9 MiB` steady daemon `VmRSS`).
-- **Uncached new-commit freshness methodology:** Warm RPC (`8.06 ms` / `10.23 ms`), Thin C CLI (`9.04 ms` / `11.07 ms`), and Warm Go CLI (`13.92 ms` / `16.23 ms`) are each measured on three **distinct** newly committed unindexed feature-branch commits with zero prior warmup for that commit, so each reflects true first-query commit-overlay discovery and AST analysis; subsequent cached-overlay RPC queries against the same commit are reported separately (`2.56 ms` / `2.68 ms`).
-- **Where CodeDB shines:** Pure Zig cold indexing (`0.26 s` / `7.36 s`) and warm `impact`/`callpath` queries on `13.3k` files (`1.45 ms` / `1.42 ms`) are genuinely fast for single-repo structural navigation.
-- **Where CodeGraph shines:** Single-tool `codegraph_explore` UX and framework-aware web-route tracing.
-- **Where TreeDB wins decisively:** `#1` smallest compressed disk footprint (`2.41×–2.51×` smaller at `13.3k` files), `#1` lowest indexing peak RSS at `13.3k` files (`1.88×` lower than CodeDB, `3.66×` lower than CodeGraph), `#1` fastest warm symbol (`0.12–0.20 ms`), callers (`0.11 ms`), and exact-phrase search (`0.84 ms` on `13.3k` files — beating CodeDB `1.03 ms` by `1.23×` and CodeGraph `81.67 ms` by `97.2×`), `treedb-cli` (`1.5–1.6 MiB` RSS) beating CodeDB across all 5 queries on `treedb-repo-mcp` and on `callers` on `gomap` (`1.11` vs. `1.17 ms`), `2.56×–3.16×` faster cold indexing than CodeGraph, `25.0×` smaller bounded impact payloads than CodeGraph (no `1.43 MB` token bomb), the **only** engine passing live unindexed feature-branch commit freshness (`10.23 ms` first-query warm RPC, `2.68 ms` cached, `drift: false`), plus native GitHub PR/issue archaeology and drift-checked agentic memory in one static binary.
+- **\*Daemon-backed vs. cold CLI opens:** CodeDB's CLI talks to a persistent in-memory background daemon (`~0.9–1.2 ms` CLI latency on `gomap`, `1.0 MiB` client RSS; the daemon holds the full index in RAM). CodeGraph opens SQLite fresh per invocation. XERJ runs a persistent HTTP server (`3,270.4 MiB` `VmRSS` on `gomap`), so we report both XERJ Warm HTTP RPC (`?request_cache=false`, `_source: false, fields: ["_passage"]`) and XERJ CLI (`xerj def` / `xerj search`). For `treedb-repo-mcp`, we report all four modes side-by-side: **Warm RPC**, **Thin C CLI** (`treedb-cli`), **Warm Go CLI**, and **Cold `--direct`**.
+- **\*\*XERJ branch freshness on `treedb-repo-mcp`:** XERJ has no git-overlay freshness (confirmed `FAIL` on `gomap`). On `treedb-repo-mcp`, `run_compare.py` itself is tracked in the repo and contains the literal string `"bench_freshness_tmp.go"`, causing `xerj search` to match `run_compare.py` rather than the newly committed branch file.
+- **\*\*\*XERJ `autoindex` on `gomap`:** XERJ indexed `1.36 GiB` of data in `437.17 s` (`7.08 GiB` combined peak RSS) and served all symbol and phrase queries cleanly (`ok: true`), though `xerj autoindex` exited non-zero (`index_ok: false`) due to skipped/errored files in the `13.3k`-file repo.
+- **Where each engine shines:**
+  - **CodeDB** shines on pure Zig indexing speed (`0.20 s` / `5.33 s`) and sub-millisecond in-RAM queries (`0.90–1.21 ms`) on repos that fit comfortably in RAM.
+  - **XERJ** shines on Elasticsearch-compatible full-text HTTP search (`1.60 ms` / `6.39 ms` warm HTTP with `?request_cache=false`) when RAM (`3.19 GiB` daemon RSS on `13.3k` files) and disk (`1.36 GiB`) are unconstrained and AST call-graph traversal is not needed.
+  - **CodeGraph** shines on single-tool `codegraph_explore` UX and framework-aware route tracing.
+  - **TreeDB (`treedb-repo-mcp`)** wins decisively on **disk footprint** (`331.7 MiB` on `13.3k` files — `2.13×` < CodeDB, `2.22×` < CodeGraph, `4.21×` < XERJ), **indexing peak RSS** (`1,106.8 MiB` — `2.06×` < CodeDB, `4.01×` < CodeGraph, `6.55×` < XERJ), **steady daemon RAM** (`179.4 MiB` vs XERJ's `3,270.4 MiB` — **`18.2×` lower**), **#1 fastest warm `symbol` (`0.13–0.48 ms`) and `callers` (`0.17–0.40 ms`)**, **only engine passing commit-exact `drift: false` branch freshness**, and **the only engine surviving 32k–97k-file monorepos inside a `4 GiB` no-swap cap** (see [`../laptop-survival/`](../laptop-survival/)).
 
 ---
 
@@ -96,6 +88,7 @@ python3 benchmarks/vs-codegraph-codedb/run_compare.py \
   --treedb-cli-bin ./bin/treedb-cli \
   --codegraph-bin /path/to/codegraph \
   --codedb-bin /path/to/codedb \
+  --xerj-bin /path/to/xerj \
   --repo-mcp-src /path/to/treedb-repo-mcp-repo \
   --gomap-src /path/to/gomap-repo \
   --iters 15 \

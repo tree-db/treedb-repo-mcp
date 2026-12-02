@@ -29,35 +29,110 @@ import os
 import platform
 import re
 import shutil
+import signal
 import socket
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
 MAX_RSS_RE = re.compile(r"Maximum resident set size \(kbytes\):\s*(\d+)")
 
 
-def run_timed(cmd, cwd=None, env=None, timeout=600):
+def find_descendants(root_pid: int):
+    out = []
+    q = [root_pid]
+    while q:
+        pid = q.pop()
+        try:
+            for tid in os.listdir(f"/proc/{pid}/task"):
+                with open(f"/proc/{pid}/task/{tid}/children", "r", encoding="utf-8") as fh:
+                    for c in fh.read().split():
+                        cp = int(c)
+                        out.append(cp)
+                        q.append(cp)
+        except OSError:
+            pass
+    return out
+
+
+def run_timed(cmd, cwd=None, env=None, timeout=600, track_proc_peaks=False):
     full_cmd = ["/usr/bin/time", "-v"] + cmd
     t0 = time.perf_counter()
-    proc = subprocess.run(
-        full_cmd,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=timeout,
-    )
-    elapsed_s = time.perf_counter() - t0
-    m = MAX_RSS_RE.search(proc.stderr)
+    if not track_proc_peaks:
+        proc = subprocess.run(
+            full_cmd,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+        elapsed_s = time.perf_counter() - t0
+        m = MAX_RSS_RE.search(proc.stderr)
+        rss_mib = (int(m.group(1)) / 1024.0) if m else None
+        return {
+            "returncode": proc.returncode,
+            "elapsed_s": elapsed_s,
+            "peak_rss_mib": rss_mib,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+        }
+
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out_f, \
+         tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err_f:
+        p = subprocess.Popen(
+            full_cmd,
+            cwd=cwd,
+            env=env,
+            stdout=out_f,
+            stderr=err_f,
+            start_new_session=True,
+        )
+        peaks = {"VmHWM": 0.0, "VmRSS": 0.0, "RssAnon": 0.0, "RssFile": 0.0}
+        deadline = t0 + timeout
+        while p.poll() is None:
+            if time.perf_counter() > deadline:
+                for cp in reversed(find_descendants(p.pid)):
+                    try:
+                        os.kill(cp, signal.SIGKILL)
+                    except OSError:
+                        pass
+                try:
+                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise subprocess.TimeoutExpired(full_cmd, timeout)
+            for cp in find_descendants(p.pid):
+                st = read_proc_rss_mib(cp)
+                for k in peaks:
+                    if st.get(k, 0.0) > peaks[k]:
+                        peaks[k] = st[k]
+            time.sleep(0.05)
+        elapsed_s = time.perf_counter() - t0
+        p.wait()
+        out_f.seek(0)
+        err_f.seek(0)
+        stdout = out_f.read()
+        stderr = err_f.read()
+    m = MAX_RSS_RE.search(stderr)
     rss_mib = (int(m.group(1)) / 1024.0) if m else None
     return {
-        "returncode": proc.returncode,
+        "returncode": p.returncode,
         "elapsed_s": elapsed_s,
         "peak_rss_mib": rss_mib,
-        "stdout": proc.stdout,
-        "stderr": proc.stderr,
+        "proc_peaks_mib": {k: round(v, 2) for k, v in peaks.items() if v > 0},
+        "stdout": stdout,
+        "stderr": stderr,
     }
 
 
@@ -189,11 +264,76 @@ def bench_unix_rpc(sock_path: str, endpoint: str, payload: dict, warmup: int = 3
     }
 
 
+def bench_http_rpc(host: str, port: int, endpoint: str, payload: dict, warmup: int = 3, iters: int = 15):
+    body = json.dumps(payload).encode("utf-8")
+    conn = http.client.HTTPConnection(host, port, timeout=30)
+    headers = {"Content-Type": "application/json"}
+    last_resp = b""
+    try:
+        for _ in range(warmup):
+            conn.request("POST", endpoint, body=body, headers=headers)
+            resp = conn.getresponse()
+            last_resp = resp.read()
+            if resp.status != 200:
+                return {
+                    "ok": False,
+                    "status": resp.status,
+                    "error": last_resp.decode("utf-8", "ignore")[:300],
+                    "p50_ms": None,
+                    "p95_ms": None,
+                }
+        times_ms = []
+        for _ in range(iters):
+            t0 = time.perf_counter()
+            conn.request("POST", endpoint, body=body, headers=headers)
+            resp = conn.getresponse()
+            last_resp = resp.read()
+            dt = (time.perf_counter() - t0) * 1000.0
+            if resp.status != 200:
+                return {
+                    "ok": False,
+                    "status": resp.status,
+                    "error": last_resp.decode("utf-8", "ignore")[:300],
+                    "p50_ms": None,
+                    "p95_ms": None,
+                }
+            times_ms.append(dt)
+    finally:
+        conn.close()
+    text = last_resp.decode("utf-8", "ignore")
+    return {
+        "ok": True,
+        "p50_ms": percentile(times_ms, 50),
+        "p95_ms": percentile(times_ms, 95),
+        "min_ms": round(min(times_ms), 3),
+        "stdout_bytes": len(last_resp),
+        "non_empty": len(text.strip()) > 0,
+        "_last_stdout": text,
+    }
+
+
+def wait_for_http(host: str, port: int, timeout_s: float = 20.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            conn = http.client.HTTPConnection(host, port, timeout=1.0)
+            conn.request("GET", "/")
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            if resp.status < 500:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.05)
+    return False
+
+
 def read_proc_rss_mib(pid: int) -> dict:
     out = {}
     try:
         for line in Path(f"/proc/{pid}/status").read_text().splitlines():
-            if line.startswith(("VmRSS:", "VmHWM:")):
+            if line.startswith(("VmRSS:", "VmHWM:", "RssAnon:", "RssFile:")):
                 k, v = line.split(":", 1)
                 out[k] = round(int(v.strip().split()[0]) / 1024.0, 2)
     except OSError:
@@ -336,7 +476,7 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
     # ---- 1. TreeDB (treedb-repo-mcp): Cold Direct + Warm Daemon CLI + Warm Unix-Socket RPC ----
     tdb_data = c_root / "data_treedb"
     tdb_bin = bins["treedb"]
-    tdb_idx = run_timed([tdb_bin, "sync", "--repo", str(repo_tdb), "--data-dir", str(tdb_data), "--no-github"])
+    tdb_idx = run_timed([tdb_bin, "sync", "--repo", str(repo_tdb), "--data-dir", str(tdb_data), "--no-github"], track_proc_peaks=True)
     tdb_disk = dir_size_mib(tdb_data)
 
     # 1a. Cold Direct CLI (--direct bypasses any daemon socket)
@@ -467,6 +607,7 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
         "index_ok": tdb_idx["returncode"] == 0,
         "cold_index_s": round(tdb_idx["elapsed_s"], 3),
         "index_peak_rss_mib": round(tdb_idx["peak_rss_mib"], 2) if tdb_idx["peak_rss_mib"] else None,
+        "index_proc_peaks_mib": tdb_idx.get("proc_peaks_mib", {}),
         "disk_mib": tdb_disk,
         "queries": tdb_cold_queries,
         "branch_freshness_without_reindex": {
@@ -479,6 +620,7 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
         "index_ok": tdb_idx["returncode"] == 0,
         "cold_index_s": round(tdb_idx["elapsed_s"], 3),
         "index_peak_rss_mib": round(tdb_idx["peak_rss_mib"], 2) if tdb_idx["peak_rss_mib"] else None,
+        "index_proc_peaks_mib": tdb_idx.get("proc_peaks_mib", {}),
         "disk_mib": tdb_disk,
         "daemon_rss_mib": daemon_rss,
         "queries": warm_cli_queries,
@@ -489,6 +631,7 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
             "index_ok": tdb_idx["returncode"] == 0,
             "cold_index_s": round(tdb_idx["elapsed_s"], 3),
             "index_peak_rss_mib": round(tdb_idx["peak_rss_mib"], 2) if tdb_idx["peak_rss_mib"] else None,
+            "index_proc_peaks_mib": tdb_idx.get("proc_peaks_mib", {}),
             "disk_mib": tdb_disk,
             "daemon_rss_mib": daemon_rss,
             "queries": thin_cli_queries,
@@ -498,6 +641,7 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
         "index_ok": tdb_idx["returncode"] == 0,
         "cold_index_s": round(tdb_idx["elapsed_s"], 3),
         "index_peak_rss_mib": round(tdb_idx["peak_rss_mib"], 2) if tdb_idx["peak_rss_mib"] else None,
+        "index_proc_peaks_mib": tdb_idx.get("proc_peaks_mib", {}),
         "disk_mib": tdb_disk,
         "daemon_rss_mib": daemon_rss,
         "queries": strip_internal_keys(warm_rpc_queries),
@@ -506,7 +650,7 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
 
     # ---- 2. CodeGraph (colbymchenry/codegraph) ----
     cg_bin = bins["codegraph"]
-    cg_idx = run_timed([cg_bin, "init", "-y", "--local-only", str(repo_cg)])
+    cg_idx = run_timed([cg_bin, "init", "-y", "--local-only", str(repo_cg)], track_proc_peaks=True)
     cg_disk = dir_size_mib(repo_cg / ".codegraph")
     cg_queries = {
         "symbol": bench_query([cg_bin, "node", "-p", str(repo_cg), sym], cwd=str(repo_cg), iters=iters),
@@ -521,6 +665,7 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
         "index_ok": cg_idx["returncode"] == 0,
         "cold_index_s": round(cg_idx["elapsed_s"], 3),
         "index_peak_rss_mib": round(cg_idx["peak_rss_mib"], 2) if cg_idx["peak_rss_mib"] else None,
+        "index_proc_peaks_mib": cg_idx.get("proc_peaks_mib", {}),
         "disk_mib": cg_disk,
         "queries": cg_queries,
         "branch_freshness_without_reindex": {
@@ -538,7 +683,7 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
     cdb_env["HOME"] = str(cdb_home)
     cdb_env["CODEDB_NO_TELEMETRY"] = "1"
     try:
-        cdb_idx = run_timed([cdb_bin, str(repo_cdb), "reindex", "--no-telemetry"], env=cdb_env)
+        cdb_idx = run_timed([cdb_bin, str(repo_cdb), "reindex", "--no-telemetry"], env=cdb_env, track_proc_peaks=True)
         cdb_disk = dir_size_mib(cdb_home / ".codedb")
         cdb_queries = {
             "symbol": bench_query([cdb_bin, str(repo_cdb), "symbol", sym, "--no-telemetry"], env=cdb_env, iters=iters),
@@ -553,6 +698,7 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
             "index_ok": cdb_idx["returncode"] == 0,
             "cold_index_s": round(cdb_idx["elapsed_s"], 3),
             "index_peak_rss_mib": round(cdb_idx["peak_rss_mib"], 2) if cdb_idx["peak_rss_mib"] else None,
+            "index_proc_peaks_mib": cdb_idx.get("proc_peaks_mib", {}),
             "disk_mib": cdb_disk,
             "queries": cdb_queries,
             "branch_freshness_without_reindex": {
@@ -564,6 +710,172 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
     finally:
         stop_codedb_daemon(cdb_bin, cdb_env)
 
+    # ---- 4. XERJ (xerj-org/xerj, lexical mode, no AST call graph) ----
+    xerj_bin = bins.get("xerj")
+    if xerj_bin:
+        repo_xerj = c_root / "repo_xerj"
+        xerj_data = c_root / "data_xerj"
+        xerj_data.mkdir()
+        git_clone_clean(src, repo_xerj)
+        xerj_env = os.environ.copy()
+        xerj_env["XERJ_DISABLE_FEEDBACK"] = "true"
+        xerj_env["XERJ_NO_AUTOSTART"] = "1"
+        port = 19210 if name == "treedb-repo-mcp" else 19211
+        url = f"http://127.0.0.1:{port}"
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            if probe.connect_ex(("127.0.0.1", port)) == 0:
+                raise RuntimeError(f"port {port} is already in use; refusing to benchmark an existing XERJ instance")
+        srv_err_path = c_root / "xerj_srv.stderr"
+        srv_err_fh = open(srv_err_path, "w", encoding="utf-8")
+        xerj_proc = subprocess.Popen(
+            [
+                xerj_bin,
+                "--insecure",
+                "--port",
+                str(port),
+                "-d",
+                str(xerj_data),
+                "--embed-mode",
+                "lexical",
+                "--disable-feedback",
+            ],
+            env=xerj_env,
+            stdout=subprocess.DEVNULL,
+            stderr=srv_err_fh,
+            start_new_session=True,
+        )
+        try:
+            if not wait_for_http("127.0.0.1", port, timeout_s=20.0):
+                raise RuntimeError(f"xerj node failed to start on {url}")
+            if xerj_proc.poll() is not None:
+                raise RuntimeError(f"xerj node exited during startup with code {xerj_proc.returncode}")
+            idx_err_path = c_root / "xerj_idx.stderr"
+            with open(idx_err_path, "w", encoding="utf-8") as idx_err_fh:
+                idx_p = subprocess.Popen(
+                    [
+                        "/usr/bin/time",
+                        "-v",
+                        xerj_bin,
+                        "autoindex",
+                        str(repo_xerj),
+                        "--url",
+                        url,
+                        "--prefix",
+                        "ax",
+                        "--yes",
+                        "--disable-feedback",
+                    ],
+                    env=xerj_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=idx_err_fh,
+                    start_new_session=True,
+                )
+                t0 = time.perf_counter()
+                idx_deadline = t0 + 1800
+                srv_peaks = {"VmHWM": 0.0, "VmRSS": 0.0, "RssAnon": 0.0, "RssFile": 0.0}
+                while idx_p.poll() is None:
+                    if time.perf_counter() > idx_deadline:
+                        for cp in reversed(find_descendants(idx_p.pid)):
+                            try:
+                                os.kill(cp, signal.SIGKILL)
+                            except OSError:
+                                pass
+                        try:
+                            os.killpg(os.getpgid(idx_p.pid), signal.SIGKILL)
+                        except OSError:
+                            pass
+                        try:
+                            idx_p.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        raise subprocess.TimeoutExpired(["xerj", "autoindex"], 1800)
+                    st = read_proc_rss_mib(xerj_proc.pid)
+                    for k in srv_peaks:
+                        if st.get(k, 0.0) > srv_peaks[k]:
+                            srv_peaks[k] = st[k]
+                    time.sleep(0.05)
+                xerj_idx_s = time.perf_counter() - t0
+            idx_err = idx_err_path.read_text(encoding="utf-8", errors="ignore")
+            m = MAX_RSS_RE.search(idx_err)
+            cli_rss = round(int(m.group(1)) / 1024.0, 2) if m else 0.0
+            st_end = read_proc_rss_mib(xerj_proc.pid)
+            for k in srv_peaks:
+                if st_end.get(k, 0.0) > srv_peaks[k]:
+                    srv_peaks[k] = st_end[k]
+            xerj_disk = dir_size_mib(xerj_data)
+            xerj_daemon_rss = read_proc_rss_mib(xerj_proc.pid)
+            na_entry = {"ok": False, "na": True, "reason": "no AST call graph", "p50_ms": None, "p95_ms": None}
+            xerj_cli_queries = {
+                "symbol": bench_query([xerj_bin, "def", "--url", url, "--prefix", "ax", "--json", sym], env=xerj_env, iters=iters),
+                "callers": dict(na_entry, peak_rss_mib=None),
+                "impact_or_explain": dict(na_entry, peak_rss_mib=None),
+                "callpath": dict(na_entry, peak_rss_mib=None),
+                "search": bench_query([xerj_bin, "search", "--url", url, "--prefix", "ax", "--json", phrase], env=xerj_env, iters=iters),
+            }
+            xerj_rpc_queries = {
+                "symbol": bench_http_rpc(
+                    "127.0.0.1",
+                    port,
+                    "/ax-*/_search?request_cache=false",
+                    {"size": 10, "_source": ["path", "name", "kind", "start_line"], "query": {"match": {"name": sym}}},
+                    iters=iters,
+                ),
+                "callers": dict(na_entry),
+                "impact_or_explain": dict(na_entry),
+                "callpath": dict(na_entry),
+                "search": bench_http_rpc(
+                    "127.0.0.1",
+                    port,
+                    "/ax-*/_search?request_cache=false",
+                    {"size": 10, "_source": False, "fields": ["_passage"], "query": {"query_string": {"query": f"\"{phrase}\""}}},
+                    iters=iters,
+                ),
+            }
+            add_unindexed_branch_commit(repo_xerj, fresh_rel, fresh_pkg, sym)
+            x_fresh = run_timed([xerj_bin, "search", "--url", url, "--prefix", "ax", "--json", "BenchFreshnessBranchCallSite"], env=xerj_env)
+            combined_peak = round(srv_peaks["VmHWM"] + cli_rss, 2)
+            xerj_fresh_obj = {
+                "found_new_caller": Path(fresh_rel).name in x_fresh["stdout"],
+                "elapsed_ms": round(x_fresh["elapsed_s"] * 1000.0, 2),
+                "drift_false_proven": False,
+            }
+            out["tools"]["xerj"] = {
+                "index_ok": idx_p.returncode == 0,
+                "cold_index_s": round(xerj_idx_s, 3),
+                "index_peak_rss_mib": combined_peak,
+                "index_server_peaks_mib": {k: round(v, 2) for k, v in srv_peaks.items()},
+                "index_client_ru_maxrss_mib": cli_rss,
+                "disk_mib": xerj_disk,
+                "daemon_rss_mib": xerj_daemon_rss,
+                "queries": xerj_cli_queries,
+                "branch_freshness_without_reindex": xerj_fresh_obj,
+            }
+            out["tools"]["xerj_warm_rpc"] = {
+                "index_ok": idx_p.returncode == 0,
+                "cold_index_s": round(xerj_idx_s, 3),
+                "index_peak_rss_mib": combined_peak,
+                "index_server_peaks_mib": {k: round(v, 2) for k, v in srv_peaks.items()},
+                "index_client_ru_maxrss_mib": cli_rss,
+                "disk_mib": xerj_disk,
+                "daemon_rss_mib": xerj_daemon_rss,
+                "queries": strip_internal_keys(xerj_rpc_queries),
+                "branch_freshness_without_reindex": xerj_fresh_obj,
+            }
+        finally:
+            try:
+                os.killpg(os.getpgid(xerj_proc.pid), signal.SIGTERM)
+            except OSError:
+                xerj_proc.terminate()
+            try:
+                xerj_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(xerj_proc.pid), signal.SIGKILL)
+                except OSError:
+                    xerj_proc.kill()
+                xerj_proc.wait()
+            srv_err_fh.close()
+
     return out
 
 
@@ -573,6 +885,7 @@ def main():
     ap.add_argument("--treedb-cli-bin", default="")
     ap.add_argument("--codegraph-bin", required=True)
     ap.add_argument("--codedb-bin", required=True)
+    ap.add_argument("--xerj-bin", default="")
     ap.add_argument("--work-dir", default="/tmp/bench_vs_cg_cdb/work")
     ap.add_argument("--out", default="/tmp/bench_vs_cg_cdb/results.json")
     ap.add_argument("--iters", type=int, default=15)
@@ -585,6 +898,7 @@ def main():
         "treedb_cli": args.treedb_cli_bin or None,
         "codegraph": args.codegraph_bin,
         "codedb": args.codedb_bin,
+        "xerj": args.xerj_bin or None,
     }
     corpora = [
         {
@@ -620,6 +934,7 @@ def main():
             "treedb": subprocess.check_output([args.treedb_bin, "version"], text=True).strip(),
             "codegraph": subprocess.check_output([args.codegraph_bin, "--version"], text=True).strip(),
             "codedb": subprocess.check_output([args.codedb_bin, "--version"], text=True).strip(),
+            **({"xerj": subprocess.check_output([args.xerj_bin, "--version"], text=True).strip()} if args.xerj_bin else {}),
         },
         "iters": args.iters,
         "corpora": [],
