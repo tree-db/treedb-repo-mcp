@@ -2,8 +2,6 @@ package search
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +16,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/collections/chunking"
+	"github.com/zeebo/xxh3"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -4527,11 +4526,14 @@ func normalizedPassageHash(path, passage string) string {
 		if utf8.RuneCountInString(norm) < minPassageDedupRunes {
 			return ""
 		}
-		sum := sha256.Sum256([]byte("code\x00" + norm))
-		return hex.EncodeToString(sum[:16])
+		var h xxh3.Hasher
+		_, _ = h.WriteString("code\x00")
+		_, _ = h.WriteString(norm)
+		return formatXXH3Hex128(h.Sum128())
 	}
 	var b strings.Builder
-	b.Grow(len(passage))
+	b.Grow(len("prose\x00") + len(passage))
+	b.WriteString("prose\x00")
 	inSpace := true
 	runeCount := 0
 	for _, r := range passage {
@@ -4555,8 +4557,7 @@ func normalizedPassageHash(path, passage string) string {
 	if runeCount < minPassageDedupRunes {
 		return ""
 	}
-	sum := sha256.Sum256([]byte("prose\x00" + norm))
-	return hex.EncodeToString(sum[:16])
+	return formatXXH3Hex128(xxh3.HashString128(norm))
 }
 
 func applyArchiveDownWeight(hits []Hit) {

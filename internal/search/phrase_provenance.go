@@ -1,7 +1,6 @@
 package search
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -13,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/zeebo/xxh3"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 )
@@ -232,10 +232,16 @@ func analyzePhraseMatch(fields []struct{ name, text string }, chunkStartLine int
 	return info
 }
 
+func formatXXH3Hex128(sum xxh3.Uint128) string {
+	raw := sum.Bytes()
+	var hexBuf [32]byte
+	hex.Encode(hexBuf[:], raw[:])
+	return string(hexBuf[:])
+}
+
 func contentBodyHash(body string) string {
 	norm := strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n"))
-	sum := sha256.Sum256([]byte(norm))
-	return hex.EncodeToString(sum[:16])
+	return formatXXH3Hex128(xxh3.HashString128(norm))
 }
 
 // normalizeSafeRelPath cleans a caller-supplied repo-relative path and reports

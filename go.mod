@@ -8,6 +8,7 @@ require (
 	github.com/odvcencio/gotreesitter v0.58.0
 	github.com/snissn/compress v1.18.2-snissn.0.0.20261027080633-b3eec0dfcc70
 	github.com/snissn/gomap v0.6.2-0.20261201204723-af7b10ea3c19
+	github.com/zeebo/xxh3 v1.1.0
 )
 
 require (
@@ -22,7 +23,6 @@ require (
 	github.com/tidwall/match v1.1.1 // indirect
 	github.com/tidwall/pretty v1.2.0 // indirect
 	github.com/tphakala/simd v1.0.22 // indirect
-	github.com/zeebo/xxh3 v1.1.0 // indirect
 	go.mongodb.org/mongo-driver/v2 v2.6.0 // indirect
 	golang.org/x/sys v0.41.0 // indirect
 )
