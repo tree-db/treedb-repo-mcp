@@ -1,0 +1,144 @@
+{
+  "name": "treedb-repo-mcp-dashboard-and-coord",
+  "description": "Realistic dashboard + MCP coordination query mix with global repo filter, error/zero-hit triage, inbox lookup, and lease scans.",
+  "scale_docs": {
+    "agent_turns": 3000,
+    "mcp_events": 6000,
+    "agent_messages": 2000,
+    "agent_leases": 500
+  },
+  "queries": [
+    {
+      "name": "turns_by_repo_and_status",
+      "collection": "agent_turns",
+      "weight": 5,
+      "filters": [
+        { "field": "repo", "op": "eq", "value": "snissn/gomap" },
+        { "field": "status", "op": "eq", "value": "working" }
+      ],
+      "sort_field": "created_at",
+      "sort_desc": true,
+      "limit": 50
+    },
+    {
+      "name": "turns_recent_window",
+      "collection": "agent_turns",
+      "weight": 4,
+      "filters": [
+        { "field": "created_at", "op": "gte", "min": 1796080000 }
+      ],
+      "sort_field": "created_at",
+      "sort_desc": true,
+      "limit": 80
+    },
+    {
+      "name": "turns_text_search",
+      "collection": "agent_turns",
+      "weight": 2,
+      "filters": [
+        { "field": "summary", "op": "text", "value": "verification" }
+      ],
+      "limit": 50
+    },
+    {
+      "name": "events_by_repo_and_tool",
+      "collection": "mcp_events",
+      "weight": 6,
+      "filters": [
+        { "field": "repo", "op": "eq", "value": "snissn/gomap" },
+        { "field": "tool", "op": "eq", "value": "search_code" }
+      ],
+      "sort_field": "created_at",
+      "sort_desc": true,
+      "limit": 80
+    },
+    {
+      "name": "events_errors_by_repo",
+      "collection": "mcp_events",
+      "weight": 4,
+      "filters": [
+        { "field": "repo", "op": "eq", "value": "snissn/gomap" },
+        { "field": "is_error", "op": "eq", "value": true }
+      ],
+      "limit": 50
+    },
+    {
+      "name": "events_zero_hits",
+      "collection": "mcp_events",
+      "weight": 3,
+      "filters": [
+        { "field": "zero_hits", "op": "eq", "value": true }
+      ],
+      "limit": 50
+    },
+    {
+      "name": "events_multi_repo_fanout",
+      "collection": "mcp_events",
+      "weight": 3,
+      "filters": [
+        { "field": "repos", "op": "eq", "value": "snissn/gomap" }
+      ],
+      "limit": 50
+    },
+    {
+      "name": "events_recent_window",
+      "collection": "mcp_events",
+      "weight": 6,
+      "filters": [
+        { "field": "created_at", "op": "gte", "min": 1796160000 }
+      ],
+      "sort_field": "created_at",
+      "sort_desc": true,
+      "limit": 80
+    },
+    {
+      "name": "messages_inbox_direct",
+      "collection": "agent_messages",
+      "weight": 5,
+      "filters": [
+        { "field": "to_agent_id", "op": "eq" }
+      ],
+      "sort_field": "created_at",
+      "sort_desc": true,
+      "limit": 50
+    },
+    {
+      "name": "messages_by_repo_and_priority",
+      "collection": "agent_messages",
+      "weight": 4,
+      "filters": [
+        { "field": "repo", "op": "eq", "value": "snissn/gomap" },
+        { "field": "priority", "op": "eq", "value": "urgent" }
+      ],
+      "limit": 50
+    },
+    {
+      "name": "messages_by_thread",
+      "collection": "agent_messages",
+      "weight": 2,
+      "filters": [
+        { "field": "thread_id", "op": "eq" }
+      ],
+      "limit": 50
+    },
+    {
+      "name": "leases_open_by_repo",
+      "collection": "agent_leases",
+      "weight": 5,
+      "filters": [
+        { "field": "repo", "op": "eq", "value": "snissn/gomap" },
+        { "field": "state", "op": "eq", "value": "active" }
+      ],
+      "limit": 50
+    },
+    {
+      "name": "leases_by_holder",
+      "collection": "agent_leases",
+      "weight": 3,
+      "filters": [
+        { "field": "holder_agent_id", "op": "eq" }
+      ],
+      "limit": 50
+    }
+  ]
+}

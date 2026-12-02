@@ -47,13 +47,17 @@ type SendMessageInput struct {
 type MessageRecord struct {
 	ID           string           `json:"id"`
 	FromAgentID  string           `json:"from_agent_id"`
+	FromLower    string           `json:"from_lower,omitempty"`
 	ToAgentID    string           `json:"to_agent_id"`
+	ToLower      string           `json:"to_lower,omitempty"`
 	Broadcast    bool             `json:"broadcast,omitempty"`
 	Subject      string           `json:"subject,omitempty"`
 	Body         string           `json:"body"`
 	Repo         string           `json:"repo,omitempty"`
+	RepoLower    string           `json:"repo_lower,omitempty"`
 	TaskRef      string           `json:"task_ref,omitempty"`
 	ThreadID     string           `json:"thread_id,omitempty"`
+	ThreadLower  string           `json:"thread_lower,omitempty"`
 	Priority     string           `json:"priority"`
 	CreatedAt    int64            `json:"created_at"`
 	CreatedAtISO string           `json:"created_at_iso"`
@@ -88,7 +92,10 @@ type MessageListOptions struct {
 	AgentID        string
 	Repo           string
 	TaskRef        string
+	ThreadID       string
 	Priority       string
+	Query          string
+	SinceUnix      int64
 	IncludeExpired bool
 	Limit          int
 }
@@ -123,9 +130,11 @@ type LeaseOverrideEvent struct {
 type LeaseRecord struct {
 	Resource         string               `json:"resource"`
 	Repo             string               `json:"repo,omitempty"`
+	RepoLower        string               `json:"repo_lower,omitempty"`
 	LeaseID          string               `json:"lease_id"`
 	FenceToken       int64                `json:"fence_token"`
 	HolderAgentID    string               `json:"holder_agent_id"`
+	HolderLower      string               `json:"holder_lower,omitempty"`
 	HolderSessionID  string               `json:"holder_session_id,omitempty"`
 	HolderHost       string               `json:"holder_host,omitempty"`
 	Branch           string               `json:"branch,omitempty"`
@@ -209,6 +218,7 @@ type LeaseFilter struct {
 	Repo    string `json:"repo,omitempty"`
 	AgentID string `json:"agent_id,omitempty"`
 	Status  string `json:"status,omitempty"` // active | stale | open (active+stale) | released | overridden | all
+	Query   string `json:"query,omitempty"`
 	Limit   int    `json:"limit,omitempty"`
 }
 
@@ -294,6 +304,7 @@ type Service struct {
 
 	mu    sync.Mutex
 	nowFn func() time.Time
+	stats indexStatsTracker
 }
 
 // OpenOnManager attaches the coordination collections to an existing TreeDB CollectionManager.
@@ -345,8 +356,15 @@ func (s *Service) ensureCollections() error {
 			},
 			Indexes: []collections.IndexDefinition{
 				{Name: "to_agent_id", Field: "to_agent_id", ValueType: collections.IndexValueString},
+				{Name: "to_lower", Field: "to_lower", ValueType: collections.IndexValueString},
 				{Name: "from_agent_id", Field: "from_agent_id", ValueType: collections.IndexValueString},
+				{Name: "from_lower", Field: "from_lower", ValueType: collections.IndexValueString},
+				{Name: "broadcast", Field: "broadcast", ValueType: collections.IndexValueBool},
 				{Name: "repo", Field: "repo", ValueType: collections.IndexValueString},
+				{Name: "repo_lower", Field: "repo_lower", ValueType: collections.IndexValueString},
+				{Name: "priority", Field: "priority", ValueType: collections.IndexValueString},
+				{Name: "thread_id", Field: "thread_id", ValueType: collections.IndexValueString},
+				{Name: "thread_lower", Field: "thread_lower", ValueType: collections.IndexValueString},
 				{Name: "created_at", Field: "created_at", ValueType: collections.IndexValueInt64},
 			},
 		},
@@ -359,7 +377,9 @@ func (s *Service) ensureCollections() error {
 			},
 			Indexes: []collections.IndexDefinition{
 				{Name: "repo", Field: "repo", ValueType: collections.IndexValueString},
+				{Name: "repo_lower", Field: "repo_lower", ValueType: collections.IndexValueString},
 				{Name: "holder_agent_id", Field: "holder_agent_id", ValueType: collections.IndexValueString},
+				{Name: "holder_lower", Field: "holder_lower", ValueType: collections.IndexValueString},
 				{Name: "state", Field: "state", ValueType: collections.IndexValueString},
 				{Name: "expires_at", Field: "expires_at", ValueType: collections.IndexValueInt64},
 			},
@@ -374,6 +394,7 @@ func (s *Service) ensureCollections() error {
 			Indexes: []collections.IndexDefinition{
 				{Name: "agent_id", Field: "agent_id", ValueType: collections.IndexValueString},
 				{Name: "repo", Field: "repo", ValueType: collections.IndexValueString},
+				{Name: "status", Field: "status", ValueType: collections.IndexValueString},
 				{Name: "created_at", Field: "created_at", ValueType: collections.IndexValueInt64},
 			},
 		},
@@ -394,11 +415,19 @@ func (s *Service) ensureCollections() error {
 		if err != nil {
 			return fmt.Errorf("coord: open collection %q: %w", meta.Name, err)
 		}
+		if err := ensureCollectionIndexes(col, meta.Name, meta.Indexes, s.readOnly, &s.stats); err != nil {
+			return fmt.Errorf("coord: reconcile indexes for %q: %w", meta.Name, err)
+		}
 		opened[meta.Name] = col
 	}
 	s.msgCol = opened[ColAgentMessages]
 	s.leaseCol = opened[ColAgentLeases]
 	s.turnCol = opened[ColCoordTurns]
+	if !s.readOnly {
+		if err := s.backfillNormalizedFieldsLocked(); err != nil {
+			return fmt.Errorf("coord: backfill normalized index fields: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -667,6 +696,7 @@ func (s *Service) sendMessageLocked(in SendMessageInput, flush bool) (MessageRec
 		ExpiresAt:    exp.Unix(),
 		ExpiresAtISO: exp.Format(time.RFC3339),
 	}
+	populateMessageLowerFields(&rec)
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		return MessageRecord{}, err
@@ -736,28 +766,37 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 
 	var all []MessageRecord
 	unreadTotal := 0
-	_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
-		var rec MessageRecord
-		if err := json.Unmarshal(doc, &rec); err != nil {
+	var candidates []MessageRecord
+	if ids, ok := s.findMessageIDsForAgentLocked(agentID); ok {
+		candidates = s.loadMessagesByIDsLocked(ids)
+	} else {
+		s.stats.recordFullScan()
+		_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
+			var rec MessageRecord
+			if json.Unmarshal(doc, &rec) == nil {
+				candidates = append(candidates, rec)
+			}
 			return nil
-		}
+		})
+	}
+	for _, rec := range candidates {
 		if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
-			return nil
+			continue
 		}
 		if !messageMatchesAgent(rec, agentLower) {
-			return nil
+			continue
 		}
 		if repoLower != "" && strings.ToLower(rec.Repo) != repoLower {
-			return nil
+			continue
 		}
 		if taskLower != "" && strings.ToLower(rec.TaskRef) != taskLower {
-			return nil
+			continue
 		}
 		if threadLower != "" && strings.ToLower(rec.ThreadID) != threadLower {
-			return nil
+			continue
 		}
 		if prioLower != "" && strings.ToLower(rec.Priority) != prioLower {
-			return nil
+			continue
 		}
 		unread := isUnreadForAgent(rec, agentLower)
 		rec.Unread = unread
@@ -765,11 +804,10 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 			unreadTotal++
 		}
 		if unreadOnly && !unread {
-			return nil
+			continue
 		}
 		all = append(all, rec)
-		return nil
-	})
+	}
 
 	sort.Slice(all, func(i, j int) bool {
 		if all[i].CreatedAt != all[j].CreatedAt {
@@ -793,19 +831,27 @@ func (s *Service) countUnreadLocked(agentID string, nowUnix int64) int {
 		return 0
 	}
 	count := 0
-	_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
-		var rec MessageRecord
-		if err := json.Unmarshal(doc, &rec); err != nil {
+	var candidates []MessageRecord
+	if ids, ok := s.findMessageIDsForAgentLocked(agentID); ok {
+		candidates = s.loadMessagesByIDsLocked(ids)
+	} else {
+		s.stats.recordFullScan()
+		_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
+			var rec MessageRecord
+			if json.Unmarshal(doc, &rec) == nil {
+				candidates = append(candidates, rec)
+			}
 			return nil
-		}
+		})
+	}
+	for _, rec := range candidates {
 		if rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
-			return nil
+			continue
 		}
 		if messageMatchesAgent(rec, agentLower) && isUnreadForAgent(rec, agentLower) {
 			count++
 		}
-		return nil
-	})
+	}
 	return count
 }
 
@@ -824,39 +870,115 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 	agentLower := strings.ToLower(strings.TrimSpace(opts.AgentID))
 	repoLower := strings.ToLower(strings.TrimSpace(opts.Repo))
 	taskLower := strings.ToLower(strings.TrimSpace(opts.TaskRef))
+	threadLower := strings.ToLower(strings.TrimSpace(opts.ThreadID))
 	prioLower := strings.ToLower(strings.TrimSpace(opts.Priority))
+	queryLower := strings.ToLower(strings.TrimSpace(opts.Query))
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	nowUnix := s.now().Unix()
 
-	var out []MessageRecord
-	_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
-		var rec MessageRecord
-		if err := json.Unmarshal(doc, &rec); err != nil {
-			return nil
+	// Build candidate ID sets using normalized TreeDB secondary indexes (intersection).
+	var idSets [][][]byte
+	var usedIdx []string
+	canUseNormalized := !s.readOnly || (collectionHasIndex(s.msgCol, "repo_lower") && collectionHasIndex(s.msgCol, "to_lower") && collectionHasIndex(s.msgCol, "from_lower") && collectionHasIndex(s.msgCol, "thread_lower"))
+	if canUseNormalized {
+		if threadLower != "" {
+			if ids, err := s.msgCol.FindByIndexValue("thread_lower", threadLower); err == nil {
+				idSets = append(idSets, ids)
+				usedIdx = append(usedIdx, "thread_lower")
+			}
 		}
+		if repoLower != "" {
+			if ids, err := s.msgCol.FindByIndexValue("repo_lower", repoLower); err == nil {
+				idSets = append(idSets, ids)
+				usedIdx = append(usedIdx, "repo_lower")
+			}
+		}
+		if prioLower != "" {
+			if ids, err := s.msgCol.FindByIndexValue("priority", prioLower); err == nil {
+				idSets = append(idSets, ids)
+				usedIdx = append(usedIdx, "priority")
+			}
+		}
+		if agentLower != "" {
+			toIDs, err1 := s.msgCol.FindByIndexValue("to_lower", agentLower)
+			fromIDs, err2 := s.msgCol.FindByIndexValue("from_lower", agentLower)
+			bcastIDs, err3 := s.msgCol.FindByIndexValue("broadcast", true)
+			if err1 == nil && err2 == nil && err3 == nil {
+				idSets = append(idSets, unionIDSets(toIDs, fromIDs, bcastIDs))
+				usedIdx = append(usedIdx, "to_lower", "from_lower", "broadcast")
+			}
+		}
+	}
+	if opts.SinceUnix > 0 {
+		if ids, _, err := s.msgCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: opts.SinceUnix, Inclusive: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
+		}); err == nil {
+			idSets = append(idSets, ids)
+			usedIdx = append(usedIdx, "created_at")
+		}
+	}
+
+	var candidates []MessageRecord
+	if len(idSets) > 0 {
+		s.stats.recordIndexed(ColAgentMessages, usedIdx...)
+		candidates = s.loadMessagesByIDsLocked(intersectIDSets(idSets))
+	} else {
+		// Unfiltered list: bound by recent 30d created_at range first via TreeDB index.
+		if ids, _, err := s.msgCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: nowUnix - MaxMessageTTLSec, Inclusive: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
+		}); err == nil && (len(ids) > 0 || !opts.IncludeExpired) {
+			s.stats.recordIndexed(ColAgentMessages, "created_at")
+			candidates = s.loadMessagesByIDsLocked(ids)
+		} else {
+			s.stats.recordFullScan()
+			_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
+				var rec MessageRecord
+				if json.Unmarshal(doc, &rec) == nil {
+					candidates = append(candidates, rec)
+				}
+				return nil
+			})
+		}
+	}
+
+	var out []MessageRecord
+	for _, rec := range candidates {
 		if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
-			return nil
+			continue
+		}
+		if opts.SinceUnix > 0 && rec.CreatedAt < opts.SinceUnix {
+			continue
 		}
 		if agentLower != "" &&
 			strings.ToLower(rec.FromAgentID) != agentLower &&
 			strings.ToLower(rec.ToAgentID) != agentLower &&
 			!rec.Broadcast {
-			return nil
+			continue
 		}
 		if repoLower != "" && strings.ToLower(rec.Repo) != repoLower {
-			return nil
+			continue
 		}
 		if taskLower != "" && strings.ToLower(rec.TaskRef) != taskLower {
-			return nil
+			continue
+		}
+		if threadLower != "" && strings.ToLower(rec.ThreadID) != threadLower {
+			continue
 		}
 		if prioLower != "" && strings.ToLower(rec.Priority) != prioLower {
-			return nil
+			continue
+		}
+		if queryLower != "" {
+			hay := strings.ToLower(rec.Subject + " " + rec.Body + " " + rec.FromAgentID + " " + rec.ToAgentID + " " + rec.TaskRef + " " + rec.ThreadID)
+			if !strings.Contains(hay, queryLower) {
+				continue
+			}
 		}
 		out = append(out, rec)
-		return nil
-	})
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAt != out[j].CreatedAt {
 			return out[i].CreatedAt > out[j].CreatedAt
@@ -943,29 +1065,49 @@ func (s *Service) findPathConflictsLocked(excludeKey, repo, agentID string, owne
 	}
 	repoLower := strings.ToLower(strings.TrimSpace(repo))
 	var conflicts []LeaseRecord
-	_ = forEachDoc(s.leaseCol, func(docID, doc []byte) error {
-		if string(docID) == excludeKey {
-			return nil
+
+	// Use normalized TreeDB repo_lower ∩ state="active" indexes for exact,
+	// case-insensitive conflict detection across mixed-case repo spellings.
+	var candidates []LeaseRecord
+	canUseNormalized := !s.readOnly || collectionHasIndex(s.leaseCol, "repo_lower")
+	if canUseNormalized {
+		repoIDs, err1 := s.leaseCol.FindByIndexValue("repo_lower", repoLower)
+		activeIDs, err2 := s.leaseCol.FindByIndexValue("state", "active")
+		if err1 == nil && err2 == nil {
+			s.stats.recordIndexed(ColAgentLeases, "repo_lower", "state")
+			candidates = s.loadLeasesByIDsLocked(intersectIDSets([][][]byte{repoIDs, activeIDs}))
+		} else {
+			canUseNormalized = false
 		}
-		var other LeaseRecord
-		if err := json.Unmarshal(doc, &other); err != nil {
+	}
+	if !canUseNormalized {
+		s.stats.recordFullScan()
+		_ = forEachDoc(s.leaseCol, func(_, doc []byte) error {
+			var other LeaseRecord
+			if json.Unmarshal(doc, &other) == nil {
+				candidates = append(candidates, other)
+			}
 			return nil
+		})
+	}
+	for _, other := range candidates {
+		if normalizeResourceKey(other.Resource) == excludeKey {
+			continue
 		}
 		other = hydrateLease(other, now)
 		if other.State != "active" {
-			return nil
+			continue
 		}
 		if strings.ToLower(strings.TrimSpace(other.Repo)) != repoLower {
-			return nil
+			continue
 		}
 		if strings.EqualFold(other.HolderAgentID, agentID) {
-			return nil
+			continue
 		}
 		if pathSlicesOverlap(ownedPaths, other.OwnedPaths) {
 			conflicts = append(conflicts, other)
 		}
-		return nil
-	})
+	}
 	return conflicts
 }
 
@@ -1058,6 +1200,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 			if len(ownedPaths) > 0 {
 				existing.OwnedPaths = ownedPaths
 			}
+			populateLeaseLowerFields(&existing)
 			raw, err := json.Marshal(existing)
 			if err != nil {
 				return LeaseResult{}, err
@@ -1155,6 +1298,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 		HeartbeatCount:   1,
 		OverrideHistory:  history,
 	}
+	populateLeaseLowerFields(&rec)
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		return LeaseResult{}, err
@@ -1292,6 +1436,7 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 	if len(ownedPaths) > 0 {
 		rec.OwnedPaths = ownedPaths
 	}
+	populateLeaseLowerFields(&rec)
 
 	updated, err := json.Marshal(rec)
 	if err != nil {
@@ -1527,6 +1672,7 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 			OverrideHistory:  history,
 		}
 	}
+	populateLeaseLowerFields(&rec)
 
 	raw, err := json.Marshal(rec)
 	if err != nil {
@@ -1603,6 +1749,7 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 	repoLower := strings.ToLower(strings.TrimSpace(f.Repo))
 	agentLower := strings.ToLower(strings.TrimSpace(f.AgentID))
 	statusLower := strings.ToLower(strings.TrimSpace(f.Status))
+	queryLower := strings.ToLower(strings.TrimSpace(f.Query))
 	if statusLower == "" {
 		statusLower = "open"
 	}
@@ -1611,33 +1758,83 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 	defer s.mu.Unlock()
 	now := s.now()
 
-	var out []LeaseRecord
-	_ = forEachDoc(s.leaseCol, func(_, doc []byte) error {
-		var rec LeaseRecord
-		if err := json.Unmarshal(doc, &rec); err != nil {
-			return nil
+	var idSets [][][]byte
+	var usedIdx []string
+	canUseNormalized := !s.readOnly || (collectionHasIndex(s.leaseCol, "repo_lower") && collectionHasIndex(s.leaseCol, "holder_lower"))
+	if canUseNormalized {
+		if repoLower != "" {
+			if ids, err := s.leaseCol.FindByIndexValue("repo_lower", repoLower); err == nil {
+				idSets = append(idSets, ids)
+				usedIdx = append(usedIdx, "repo_lower")
+			}
 		}
+		if agentLower != "" {
+			if ids, err := s.leaseCol.FindByIndexValue("holder_lower", agentLower); err == nil {
+				idSets = append(idSets, ids)
+				usedIdx = append(usedIdx, "holder_lower")
+			}
+		}
+	}
+	switch statusLower {
+	case "open", "active", "stale":
+		// Open/stale leases are persisted with state="active" until release/override;
+		// hydrateLease computes live staleness from expires_at.
+		activeIDs, err1 := s.leaseCol.FindByIndexValue("state", "active")
+		staleIDs, err2 := s.leaseCol.FindByIndexValue("state", "stale")
+		if err1 == nil && err2 == nil {
+			idSets = append(idSets, unionIDSets(activeIDs, staleIDs))
+			usedIdx = append(usedIdx, "state")
+		}
+	case "released", "overridden":
+		if ids, err := s.leaseCol.FindByIndexValue("state", statusLower); err == nil {
+			idSets = append(idSets, ids)
+			usedIdx = append(usedIdx, "state")
+		}
+	}
+
+	var candidates []LeaseRecord
+	if len(idSets) > 0 {
+		s.stats.recordIndexed(ColAgentLeases, usedIdx...)
+		candidates = s.loadLeasesByIDsLocked(intersectIDSets(idSets))
+	} else {
+		s.stats.recordFullScan()
+		_ = forEachDoc(s.leaseCol, func(_, doc []byte) error {
+			var rec LeaseRecord
+			if json.Unmarshal(doc, &rec) == nil {
+				candidates = append(candidates, rec)
+			}
+			return nil
+		})
+	}
+
+	var out []LeaseRecord
+	for _, rec := range candidates {
 		rec = hydrateLease(rec, now)
 		if repoLower != "" && strings.ToLower(rec.Repo) != repoLower {
-			return nil
+			continue
 		}
 		if agentLower != "" && strings.ToLower(rec.HolderAgentID) != agentLower {
-			return nil
+			continue
 		}
 		switch statusLower {
 		case "all":
 		case "open":
 			if rec.State != "active" && rec.State != "stale" {
-				return nil
+				continue
 			}
 		default:
 			if rec.State != statusLower {
-				return nil
+				continue
+			}
+		}
+		if queryLower != "" {
+			hay := strings.ToLower(rec.Resource + " " + rec.Repo + " " + rec.HolderAgentID + " " + rec.Branch + " " + rec.TaskRef + " " + rec.Summary + " " + strings.Join(rec.OwnedPaths, " "))
+			if !strings.Contains(hay, queryLower) {
+				continue
 			}
 		}
 		out = append(out, rec)
-		return nil
-	})
+	}
 
 	stateRank := func(st string) int {
 		switch st {

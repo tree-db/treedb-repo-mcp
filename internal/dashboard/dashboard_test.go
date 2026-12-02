@@ -127,6 +127,8 @@ func TestDashboardHTMLAndAPIs(t *testing.T) {
 		"Memory &amp; Drift Explorer",
 		"Cooperative Leases &amp; Heartbeats",
 		"Agent Messages &amp; Broadcasts",
+		"Global Scope",
+		"TreeDB Schema &amp; Index Health",
 	} {
 		if !strings.Contains(html, marker) {
 			t.Fatalf("expected %q in /dashboard HTML", marker)
@@ -240,6 +242,55 @@ func TestDashboardHTMLAndAPIs(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/activity?repo=org/alpha", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"pr:3848"`) || !strings.Contains(rec.Body.String(), "Dashboard test turn") {
 		t.Fatalf("GET /api/activity code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Global repo & window scoped GET /api/dashboard
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/dashboard?repo=org/alpha&window=1h", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"active_repo":"org/alpha"`) || !strings.Contains(rec.Body.String(), `"active_window":"1h"`) {
+		t.Fatalf("GET /api/dashboard?repo=org/alpha&window=1h code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// CSV exports for turns and events
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/events?repo=org/alpha&zero_hits=true&format=csv", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "text/csv") || !strings.Contains(rec.Body.String(), "nonexistent symbol") {
+		t.Fatalf("GET /api/events format=csv code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/turns?repo=org/alpha&format=csv", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "text/csv") || !strings.Contains(rec.Body.String(), "Dashboard test turn") {
+		t.Fatalf("GET /api/turns format=csv code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// POST /api/leases/acquire (new lease + conflict check)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/leases/acquire", strings.NewReader(`{"resource":"issue:77","repo":"org/alpha","agent_id":"owner","summary":"Triaging issue 77","ttl_sec":120}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"issue:77"`) {
+		t.Fatalf("POST /api/leases/acquire code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/leases/acquire", strings.NewReader(`{"resource":"issue:77","repo":"org/alpha","agent_id":"other-agent","ttl_sec":120}`)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on conflicting lease acquire, got code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// POST /api/memories/retain
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/memories/retain", strings.NewReader(`{"repo":"global","kind":"decision","title":"Dashboard retain","body":"Retained directly from dashboard UI."}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"owner_confirmed"`) {
+		t.Fatalf("POST /api/memories/retain code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// GET /api/schema-health reports live TreeDB collections & indexed query hits
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/schema-health", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"mcp_events"`) || !strings.Contains(rec.Body.String(), `"zero_hits"`) {
+		t.Fatalf("GET /api/schema-health code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var sh map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &sh); err != nil || int(sh["indexed_queries"].(float64)) == 0 {
+		t.Fatalf("expected indexed_queries > 0 in /api/schema-health, got %s", rec.Body.String())
 	}
 }
 

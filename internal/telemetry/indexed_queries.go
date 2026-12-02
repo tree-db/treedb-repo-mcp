@@ -1,0 +1,398 @@
+package telemetry
+
+import (
+	"encoding/json"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+// ToolMetrics summarizes per-tool call volume, reliability, and latency.
+type ToolMetrics struct {
+	Tool     string `json:"tool"`
+	Count    int    `json:"count"`
+	Errors   int    `json:"errors"`
+	ZeroHits int    `json:"zero_hits"`
+	P50Ms    int64  `json:"p50_ms"`
+	P95Ms    int64  `json:"p95_ms"`
+}
+
+// SchemaHealthReport exposes live TreeDB collection schemas, indexes, document
+// counts, and secondary-index hit telemetry for /api/schema-health.
+type SchemaHealthReport struct {
+	GeneratedAt       string                      `json:"generated_at"`
+	IndexedQueries    int64                       `json:"indexed_queries"`
+	FullScanQueries   int64                       `json:"full_scan_queries"`
+	IndexHitRatePct   float64                     `json:"index_hit_rate_pct"`
+	BackfilledIndexes []string                    `json:"backfilled_indexes,omitempty"`
+	Collections       []coord.CollectionIndexInfo `json:"collections"`
+}
+
+type telemetryIndexStats struct {
+	mu         sync.Mutex
+	indexed    int64
+	fullScans  int64
+	perIndex   map[string]int64
+	backfilled []string
+}
+
+func (s *telemetryIndexStats) recordIndexed(colName string, indexes ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.indexed++
+	if s.perIndex == nil {
+		s.perIndex = make(map[string]int64)
+	}
+	for _, idx := range indexes {
+		if idx != "" {
+			s.perIndex[colName+"."+idx]++
+		}
+	}
+}
+
+func (s *telemetryIndexStats) recordFullScan() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fullScans++
+}
+
+func (s *telemetryIndexStats) recordBackfill(colName, idxName string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.backfilled = append(s.backfilled, colName+"."+idxName)
+}
+
+func ensureControlIndexes(col *collections.Collection, colName string, want []collections.IndexDefinition, stats *telemetryIndexStats) error {
+	if col == nil || len(want) == 0 {
+		return nil
+	}
+	meta := col.Meta()
+	have := make(map[string]bool, len(meta.Indexes))
+	for _, idx := range meta.Indexes {
+		have[idx.Name] = true
+	}
+	for _, def := range want {
+		if have[def.Name] {
+			continue
+		}
+		if _, err := col.CreateIndex(def); err != nil {
+			return err
+		}
+		if stats != nil {
+			stats.recordBackfill(colName, def.Name)
+		}
+	}
+	return nil
+}
+
+func intersectBytes(sets [][][]byte) [][]byte {
+	if len(sets) == 0 {
+		return nil
+	}
+	if len(sets) == 1 {
+		return sets[0]
+	}
+	smallest := 0
+	for i := 1; i < len(sets); i++ {
+		if len(sets[i]) < len(sets[smallest]) {
+			smallest = i
+		}
+	}
+	if len(sets[smallest]) == 0 {
+		return nil
+	}
+	cur := make(map[string][]byte, len(sets[smallest]))
+	for _, id := range sets[smallest] {
+		cur[string(id)] = id
+	}
+	for i, s := range sets {
+		if i == smallest {
+			continue
+		}
+		next := make(map[string][]byte, len(cur))
+		for _, id := range s {
+			if prev, ok := cur[string(id)]; ok {
+				next[string(id)] = prev
+			}
+		}
+		cur = next
+		if len(cur) == 0 {
+			return nil
+		}
+	}
+	out := make([][]byte, 0, len(cur))
+	for _, id := range cur {
+		out = append(out, id)
+	}
+	return out
+}
+
+func unionBytes(sets ...[][]byte) [][]byte {
+	seen := make(map[string]struct{})
+	var out [][]byte
+	for _, s := range sets {
+		for _, id := range s {
+			k := string(id)
+			if _, ok := seen[k]; !ok {
+				seen[k] = struct{}{}
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+// canonicalRepoLocked resolves a case-insensitive repo name to its stored case
+// using repo_usage metadata so exact TreeDB string indexes match mixed-case
+// slugs such as "snissn/JSONBench".
+func (c *ControlStore) canonicalRepoLocked(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || c.usageCol == nil {
+		return trimmed
+	}
+	key := strings.ToLower(trimmed)
+	if doc, err := c.usageCol.Get([]byte(key)); err == nil && len(doc) > 0 {
+		var u RepoUsage
+		if json.Unmarshal(doc, &u) == nil && strings.TrimSpace(u.Repo) != "" {
+			return strings.TrimSpace(u.Repo)
+		}
+	}
+	return trimmed
+}
+
+func (c *ControlStore) lookupRepoIndexIDsLocked(col *collections.Collection, rawRepo string, includeReposArray bool) ([][]byte, []string, bool) {
+	canon := c.canonicalRepoLocked(rawRepo)
+	low := strings.ToLower(strings.TrimSpace(rawRepo))
+	ids, err := col.FindByIndexValue("repo", canon)
+	if err != nil {
+		return nil, nil, false
+	}
+	used := []string{"repo"}
+	if low != canon {
+		if lowIDs, err2 := col.FindByIndexValue("repo", low); err2 == nil {
+			ids = unionBytes(ids, lowIDs)
+		}
+	}
+	if strings.TrimSpace(rawRepo) != canon && strings.TrimSpace(rawRepo) != low {
+		if rawIDs, err2 := col.FindByIndexValue("repo", strings.TrimSpace(rawRepo)); err2 == nil {
+			ids = unionBytes(ids, rawIDs)
+		}
+	}
+	if includeReposArray {
+		if arrIDs, err2 := col.FindByIndexValue("repos", canon); err2 == nil {
+			used = append(used, "repos")
+			ids = unionBytes(ids, arrIDs)
+			if low != canon {
+				if arrLow, err3 := col.FindByIndexValue("repos", low); err3 == nil {
+					ids = unionBytes(ids, arrLow)
+				}
+			}
+		}
+	}
+	return ids, used, true
+}
+
+func (c *ControlStore) loadTurnsByIDsLocked(ids [][]byte) []TurnRecord {
+	if len(ids) == 0 || c.turnsCol == nil {
+		return nil
+	}
+	out := make([]TurnRecord, 0, len(ids))
+	for _, id := range ids {
+		raw, err := c.turnsCol.Get(id)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		var rec TurnRecord
+		if json.Unmarshal(raw, &rec) == nil {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+func (c *ControlStore) loadEventsByIDsLocked(ids [][]byte) []EventRecord {
+	if len(ids) == 0 || c.eventsCol == nil {
+		return nil
+	}
+	out := make([]EventRecord, 0, len(ids))
+	for _, id := range ids {
+		raw, err := c.eventsCol.Get(id)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		var rec EventRecord
+		if json.Unmarshal(raw, &rec) == nil {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+func (c *ControlStore) searchTurnsTextLocked(query string, limit int) ([]TurnRecord, bool) {
+	if c.turnsCol == nil || strings.TrimSpace(query) == "" {
+		return nil, false
+	}
+	const maxCompleteTopK = 500
+	resp, err := c.turnsCol.SearchText(collections.TextSearchOptions{
+		IndexName: store.TextIndexName,
+		Query:     strings.TrimSpace(query),
+		TopK:      maxCompleteTopK,
+	})
+	if err != nil || len(resp.Results) == 0 {
+		return nil, false
+	}
+	// If SearchText hit the TopK ceiling, the result set may be truncated relative
+	// to newest-first ordering or additional filters; decline shortcut so caller
+	// uses complete scalar index intersection or full scan.
+	if len(resp.Results) >= maxCompleteTopK {
+		return nil, false
+	}
+	ids := make([][]byte, 0, len(resp.Results))
+	for _, hit := range resp.Results {
+		ids = append(ids, hit.DocumentID)
+	}
+	c.idxStats.recordIndexed(ColAgentTurns, store.TextIndexName)
+	return c.loadTurnsByIDsLocked(ids), true
+}
+
+// SchemaHealth inspects all control.db TreeDB collections (telemetry + coord)
+// and returns live index metadata, document counts, and index hit-rate telemetry.
+func (c *ControlStore) SchemaHealth() SchemaHealthReport {
+	rep := SchemaHealthReport{
+		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	if c == nil {
+		return rep
+	}
+
+	c.idxStats.mu.Lock()
+	ctrlIndexed := c.idxStats.indexed
+	ctrlFull := c.idxStats.fullScans
+	ctrlPerIdx := make(map[string]int64, len(c.idxStats.perIndex))
+	for k, v := range c.idxStats.perIndex {
+		ctrlPerIdx[k] = v
+	}
+	backfilled := append([]string(nil), c.idxStats.backfilled...)
+	c.idxStats.mu.Unlock()
+
+	var coordStats coord.IndexTelemetrySnapshot
+	var coordCols []coord.CollectionIndexInfo
+	if c.coord != nil {
+		coordStats = c.coord.IndexStats()
+		coordCols = c.coord.InspectCollections()
+		backfilled = append(backfilled, coordStats.BackfilledIndexes...)
+	}
+
+	rep.IndexedQueries = ctrlIndexed + coordStats.IndexedQueries
+	rep.FullScanQueries = ctrlFull + coordStats.FullScanQueries
+	if total := rep.IndexedQueries + rep.FullScanQueries; total > 0 {
+		rep.IndexHitRatePct = float64(rep.IndexedQueries) * 100.0 / float64(total)
+	}
+	rep.BackfilledIndexes = backfilled
+
+	c.mu.Lock()
+	if !c.closed {
+		for _, col := range []*collections.Collection{c.turnsCol, c.eventsCol, c.usageCol} {
+			if col == nil {
+				continue
+			}
+			meta := col.Meta()
+			fmtStr := string(meta.Options.DocumentFormat)
+			if fmtStr == "" {
+				fmtStr = string(collections.DocumentFormatJSON)
+			}
+			count := 0
+			_ = forEachDoc(col, func(_, _ []byte) error {
+				count++
+				return nil
+			})
+			info := coord.CollectionIndexInfo{
+				Name:           meta.Name,
+				DocumentFormat: fmtStr,
+				DocumentCount:  count,
+				Indexes:        make([]coord.CollectionIndexDetail, 0, len(meta.Indexes)),
+			}
+			for _, idx := range meta.Indexes {
+				info.Indexes = append(info.Indexes, coord.CollectionIndexDetail{
+					Name:      idx.Name,
+					Field:     idx.Field,
+					ValueType: string(idx.ValueType),
+					MultiKey:  idx.MultiKey,
+					Unique:    idx.Unique,
+					Hits:      ctrlPerIdx[meta.Name+"."+idx.Name],
+				})
+			}
+			for _, ti := range meta.TextIndexes {
+				info.TextIndexes = append(info.TextIndexes, ti.Name)
+			}
+			rep.Collections = append(rep.Collections, info)
+		}
+	}
+	c.mu.Unlock()
+
+	rep.Collections = append(rep.Collections, coordCols...)
+	sort.Slice(rep.Collections, func(i, j int) bool {
+		return rep.Collections[i].Name < rep.Collections[j].Name
+	})
+	return rep
+}
+
+// ComputeToolBreakdown summarizes per-tool counts, errors, zero-hits, and p50/p95 latencies.
+func computeToolBreakdown(events []EventRecord) []ToolMetrics {
+	type acc struct {
+		count    int
+		errors   int
+		zeroHits int
+		lats     []int64
+	}
+	byTool := make(map[string]*acc)
+	for _, e := range events {
+		name := strings.TrimSpace(e.Tool)
+		if name == "" {
+			continue
+		}
+		a, ok := byTool[name]
+		if !ok {
+			a = &acc{}
+			byTool[name] = a
+		}
+		a.count++
+		if e.IsError {
+			a.errors++
+		}
+		if e.ZeroHits {
+			a.zeroHits++
+		}
+		a.lats = append(a.lats, e.LatencyMs)
+	}
+	out := make([]ToolMetrics, 0, len(byTool))
+	for name, a := range byTool {
+		sort.Slice(a.lats, func(i, j int) bool { return a.lats[i] < a.lats[j] })
+		var p50, p95 int64
+		if len(a.lats) > 0 {
+			p50 = a.lats[len(a.lats)/2]
+			p95 = a.lats[int(float64(len(a.lats)-1)*0.95)]
+		}
+		out = append(out, ToolMetrics{
+			Tool:     name,
+			Count:    a.count,
+			Errors:   a.errors,
+			ZeroHits: a.zeroHits,
+			P50Ms:    p50,
+			P95Ms:    p95,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Tool < out[j].Tool
+	})
+	return out
+}

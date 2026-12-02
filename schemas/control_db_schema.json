@@ -1,0 +1,104 @@
+{
+  "version": 1,
+  "name": "treedb-repo-mcp-control-db",
+  "description": "TreeDB control.db schema backing Owner Dashboard telemetry, activity discovery, messaging, and cooperative heartbeat leases.",
+  "collections": [
+    {
+      "name": "agent_turns",
+      "document_format": "json",
+      "description": "Structured agent progress turns recorded via register_turn.",
+      "fields": [
+        { "name": "agent_id", "type": "string", "cardinality": 12, "skewed": true },
+        { "name": "session_id", "type": "string", "cardinality": 40, "skewed": true },
+        { "name": "repo", "type": "string", "cardinality": 10, "skewed": true, "sample_values": ["snissn/gomap", "snissn/physics", "snissn/treedb-repo-mcp", "snissn/treedb-site", "snissn/treedb-strategy", "snissn/astra-work", "snissn/JSONBench"] },
+        { "name": "status", "type": "string", "cardinality": 5, "skewed": true, "sample_values": ["working", "done", "blocked", "failed", "idle"] },
+        { "name": "summary", "type": "text", "cardinality": 200 },
+        { "name": "created_at", "type": "int64" }
+      ],
+      "indexes": [
+        { "name": "agent_id", "field": "agent_id", "value_type": "string" },
+        { "name": "session_id", "field": "session_id", "value_type": "string" },
+        { "name": "repo", "field": "repo", "value_type": "string" },
+        { "name": "status", "field": "status", "value_type": "string" },
+        { "name": "created_at", "field": "created_at", "value_type": "int64" }
+      ],
+      "text_indexes": [
+        {
+          "name": "text_v2",
+          "store_positions": false,
+          "fields": [
+            { "field": "summary", "weight": 3.0 },
+            { "field": "task_ref", "weight": 2.0 },
+            { "field": "agent_id", "weight": 1.5 },
+            { "field": "repo", "weight": 1.5 },
+            { "field": "host", "weight": 1.0 }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mcp_events",
+      "document_format": "json",
+      "description": "Passive MCP tool-call telemetry logged on every tool dispatch.",
+      "fields": [
+        { "name": "tool", "type": "string", "cardinality": 18, "skewed": true, "sample_values": ["search_code", "find_symbol", "code_graph", "get_file_context", "phrase_search", "memory_pack", "memory_recall", "agent_lease", "agent_message", "agent_activity"] },
+        { "name": "repo", "type": "string", "cardinality": 10, "skewed": true, "sample_values": ["snissn/gomap", "snissn/physics", "snissn/treedb-repo-mcp", "snissn/treedb-site", "snissn/treedb-strategy", "snissn/astra-work", "snissn/JSONBench"] },
+        { "name": "repos", "type": "array_string", "cardinality": 10, "skewed": true, "sample_values": ["snissn/gomap", "snissn/physics", "snissn/treedb-repo-mcp", "snissn/treedb-site"] },
+        { "name": "agent_id", "type": "string", "cardinality": 12, "skewed": true },
+        { "name": "is_error", "type": "bool", "skewed": true },
+        { "name": "zero_hits", "type": "bool", "skewed": true },
+        { "name": "latency_ms", "type": "int64", "min_int": 1, "max_int": 400 },
+        { "name": "created_at", "type": "int64" }
+      ],
+      "indexes": [
+        { "name": "tool", "field": "tool", "value_type": "string" },
+        { "name": "repo", "field": "repo", "value_type": "string" },
+        { "name": "repos", "field": "repos", "value_type": "string", "multi_key": true },
+        { "name": "agent_id", "field": "agent_id", "value_type": "string" },
+        { "name": "is_error", "field": "is_error", "value_type": "bool" },
+        { "name": "zero_hits", "field": "zero_hits", "value_type": "bool" },
+        { "name": "created_at", "field": "created_at", "value_type": "int64" }
+      ]
+    },
+    {
+      "name": "agent_messages",
+      "document_format": "json",
+      "description": "Direct and broadcast inter-agent messages.",
+      "fields": [
+        { "name": "from_agent_id", "type": "string", "cardinality": 12, "skewed": true },
+        { "name": "to_agent_id", "type": "string", "cardinality": 12, "skewed": true },
+        { "name": "broadcast", "type": "bool", "skewed": true },
+        { "name": "repo", "type": "string", "cardinality": 10, "skewed": true, "sample_values": ["snissn/gomap", "snissn/physics", "snissn/treedb-repo-mcp", "snissn/treedb-site"] },
+        { "name": "priority", "type": "string", "cardinality": 3, "skewed": true, "sample_values": ["normal", "high", "urgent"] },
+        { "name": "thread_id", "type": "string", "cardinality": 40 },
+        { "name": "created_at", "type": "int64" }
+      ],
+      "indexes": [
+        { "name": "to_agent_id", "field": "to_agent_id", "value_type": "string" },
+        { "name": "from_agent_id", "field": "from_agent_id", "value_type": "string" },
+        { "name": "broadcast", "field": "broadcast", "value_type": "bool" },
+        { "name": "repo", "field": "repo", "value_type": "string" },
+        { "name": "priority", "field": "priority", "value_type": "string" },
+        { "name": "thread_id", "field": "thread_id", "value_type": "string" },
+        { "name": "created_at", "field": "created_at", "value_type": "int64" }
+      ]
+    },
+    {
+      "name": "agent_leases",
+      "document_format": "json",
+      "description": "Cooperative heartbeat leases with monotonic fence tokens and path-overlap checks.",
+      "fields": [
+        { "name": "repo", "type": "string", "cardinality": 10, "skewed": true, "sample_values": ["snissn/gomap", "snissn/physics", "snissn/treedb-repo-mcp", "snissn/treedb-site"] },
+        { "name": "holder_agent_id", "type": "string", "cardinality": 12, "skewed": true },
+        { "name": "state", "type": "string", "cardinality": 4, "skewed": true, "sample_values": ["active", "stale", "released", "overridden"] },
+        { "name": "expires_at", "type": "int64" }
+      ],
+      "indexes": [
+        { "name": "repo", "field": "repo", "value_type": "string" },
+        { "name": "holder_agent_id", "field": "holder_agent_id", "value_type": "string" },
+        { "name": "state", "field": "state", "value_type": "string" },
+        { "name": "expires_at", "field": "expires_at", "value_type": "int64" }
+      ]
+    }
+  ]
+}

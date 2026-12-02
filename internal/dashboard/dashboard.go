@@ -3,6 +3,7 @@ package dashboard
 import (
 	"context"
 	_ "embed"
+	"encoding/csv"
 	"encoding/json"
 	"net/http"
 	"sort"
@@ -20,8 +21,9 @@ import (
 var dashboardHTML []byte
 
 // Handler serves the embedded Owner Activity Dashboard (/dashboard) and JSON
-// control/telemetry/coordination APIs (/api/dashboard, /api/turns, /api/repos*,
-// /api/memories*, /api/leases*, /api/messages*, /api/activity).
+// control/telemetry/coordination APIs (/api/dashboard, /api/turns, /api/events,
+// /api/repos*, /api/memories*, /api/leases*, /api/messages*, /api/activity,
+// /api/schema-health).
 type Handler struct {
 	md              *daemon.MultiDaemon
 	standaloneMem   *memory.Service
@@ -117,6 +119,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleListMemories(w, r)
 
+	case "/api/memories/retain":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleRetainMemory(w, r)
+
 	case "/api/memories/verify":
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -144,6 +153,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.handleListLeases(w, r)
+
+	case "/api/leases/acquire":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleAcquireLease(w, r)
 
 	case "/api/leases/override":
 		if r.Method != http.MethodPost {
@@ -183,6 +199,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleActivity(w, r)
 
+	case "/api/schema-health":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleSchemaHealth(w, r)
+
 	default:
 		http.NotFound(w, r)
 	}
@@ -193,6 +216,30 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func parseWindowParam(raw string) (string, time.Duration) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "15m":
+		return "15m", 15 * time.Minute
+	case "1h":
+		return "1h", time.Hour
+	case "7d":
+		return "7d", 7 * 24 * time.Hour
+	case "all":
+		return "all", 0
+	default:
+		return "24h", 24 * time.Hour
+	}
+}
+
+func parseSinceMinutesParam(q string, now time.Time) int64 {
+	if raw := strings.TrimSpace(q); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return now.Add(-time.Duration(n) * time.Minute).Unix()
+		}
+	}
+	return 0
 }
 
 type leaseSummary struct {
@@ -244,6 +291,10 @@ func summarizeMessages(msgs []coord.MessageRecord) messageSummary {
 
 func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
+	q := r.URL.Query()
+	repoFilter := strings.TrimSpace(q.Get("repo"))
+	windowLabel, windowDur := parseWindowParam(q.Get("window"))
+
 	mode := "multi-repo"
 	overallHealth := "green"
 	defaultRepo := ""
@@ -276,7 +327,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 			totalDiskMiB += s.DiskMiB
 		}
 		if cs := h.md.ControlStore(); cs != nil {
-			ov, _, sess, turns, evs := cs.DashboardSnapshot(now, 80, 80)
+			ov, _, sess, turns, evs := cs.DashboardSnapshotFiltered(now, windowDur, repoFilter, 80, 80)
 			overview = ov
 			sessions = sess
 			recentTurns = turns
@@ -285,35 +336,44 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 	} else {
 		mode = "memory-serve"
 		if coordSvc := h.coordService(); coordSvc != nil {
-			csess, cturns := coordSvc.ListTurnsAndSessions("", "", "", 24*60, 80)
+			sinceMin := int(windowDur.Minutes())
+			csess, cturns := coordSvc.ListTurnsAndSessions(repoFilter, "", "", sinceMin, 80)
 			sessions = csess
 			recentTurns = cturns
 			overview.Turns24h = len(cturns)
 			active15m := map[string]struct{}{}
-			active24h := map[string]struct{}{}
+			activeWin := map[string]struct{}{}
 			cutoff15m := now.Add(-15 * time.Minute).Unix()
 			for _, ss := range csess {
-				active24h[ss.AgentID] = struct{}{}
+				activeWin[ss.AgentID] = struct{}{}
 				if ss.LastSeenAt >= cutoff15m {
 					active15m[ss.AgentID] = struct{}{}
 				}
 			}
 			overview.ActiveAgents15m = len(active15m)
-			overview.ActiveAgents24h = len(active24h)
+			overview.ActiveAgents24h = len(activeWin)
 		}
 	}
 
-	_, memSummary := h.collectMemories(r.Context(), "", "", "", false, "", false, 100)
+	_, memSummary := h.collectMemories(r.Context(), repoFilter, "", "", false, "", false, 100)
 
 	var leases []coord.LeaseRecord
 	var lSum leaseSummary
 	var recentMessages []coord.MessageRecord
 	var mSum messageSummary
 	if coordSvc := h.coordService(); coordSvc != nil {
-		allLeases := coordSvc.ListLeases(r.Context(), coord.LeaseFilter{Status: "all", Limit: 200})
+		allLeases := coordSvc.ListLeases(r.Context(), coord.LeaseFilter{Repo: repoFilter, Status: "all", Limit: 200})
 		lSum = summarizeLeases(allLeases)
-		leases = coordSvc.ListLeases(r.Context(), coord.LeaseFilter{Status: "open", Limit: 100})
-		recentMessages = coordSvc.ListMessages(r.Context(), coord.MessageListOptions{Limit: 100})
+		leases = coordSvc.ListLeases(r.Context(), coord.LeaseFilter{Repo: repoFilter, Status: "open", Limit: 100})
+		var msgSince int64
+		if windowDur > 0 {
+			msgSince = now.Add(-windowDur).Unix()
+		}
+		recentMessages = coordSvc.ListMessages(r.Context(), coord.MessageListOptions{
+			Repo:      repoFilter,
+			SinceUnix: msgSince,
+			Limit:     100,
+		})
 		mSum = summarizeMessages(recentMessages)
 	}
 	if leases == nil {
@@ -329,6 +389,8 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"generated_at":     now.Format(time.RFC3339),
 		"mode":             mode,
+		"active_repo":      repoFilter,
+		"active_window":    windowLabel,
 		"default_repo":     defaultRepo,
 		"allow_repo_admin": allowRepoAdmin,
 		"repo_idle_ttl":    repoIdleTTL,
@@ -351,12 +413,21 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleTurns(w http.ResponseWriter, r *http.Request) {
+	now := time.Now().UTC()
+	q := r.URL.Query()
 	limit := 100
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 500 {
 			limit = n
 		}
 	}
+	sinceUnix := parseSinceMinutesParam(q.Get("since_minutes"), now)
+	if sinceUnix == 0 && strings.TrimSpace(q.Get("window")) != "" {
+		if _, dur := parseWindowParam(q.Get("window")); dur > 0 {
+			sinceUnix = now.Add(-dur).Unix()
+		}
+	}
+
 	if h.md != nil {
 		cs := h.md.ControlStore()
 		if cs == nil {
@@ -364,68 +435,121 @@ func (h *Handler) handleTurns(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		turns, err := cs.ListTurns(telemetry.TurnFilter{
-			Repo:    r.URL.Query().Get("repo"),
-			AgentID: r.URL.Query().Get("agent_id"),
-			Status:  r.URL.Query().Get("status"),
-			Query:   r.URL.Query().Get("q"),
-			Limit:   limit,
+			Repo:      q.Get("repo"),
+			AgentID:   q.Get("agent_id"),
+			Status:    q.Get("status"),
+			Query:     q.Get("q"),
+			SinceUnix: sinceUnix,
+			Limit:     limit,
 		})
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"turns": turns})
+		if turns == nil {
+			turns = []telemetry.TurnRecord{}
+		}
+		if strings.EqualFold(q.Get("format"), "csv") {
+			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+			w.Header().Set("Content-Disposition", `attachment; filename="treedb-turns.csv"`)
+			cw := csv.NewWriter(w)
+			_ = cw.Write([]string{"created_at_iso", "agent_id", "host", "session_id", "repo", "task_ref", "status", "summary", "next_action"})
+			for _, t := range turns {
+				_ = cw.Write([]string{t.CreatedAtISO, t.AgentID, t.Host, t.SessionID, t.Repo, t.TaskRef, t.Status, t.Summary, t.NextAction})
+			}
+			cw.Flush()
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"turns": turns, "count": len(turns)})
 		return
 	}
 	if coordSvc := h.coordService(); coordSvc != nil {
+		sinceMin := 0
+		if sinceUnix > 0 {
+			sinceMin = int(now.Sub(time.Unix(sinceUnix, 0)).Minutes())
+		}
 		_, turns := coordSvc.ListTurnsAndSessions(
-			r.URL.Query().Get("repo"),
-			r.URL.Query().Get("agent_id"),
-			r.URL.Query().Get("status"),
-			0,
+			q.Get("repo"),
+			q.Get("agent_id"),
+			q.Get("status"),
+			sinceMin,
 			limit,
 		)
-		writeJSON(w, http.StatusOK, map[string]any{"turns": turns})
+		writeJSON(w, http.StatusOK, map[string]any{"turns": turns, "count": len(turns)})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"turns": []any{}})
+	writeJSON(w, http.StatusOK, map[string]any{"turns": []any{}, "count": 0})
 }
 
 func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if h.md == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"events": []any{}})
+		writeJSON(w, http.StatusOK, map[string]any{"events": []any{}, "count": 0})
 		return
 	}
 	cs := h.md.ControlStore()
 	if cs == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"events": []any{}})
+		writeJSON(w, http.StatusOK, map[string]any{"events": []any{}, "count": 0})
 		return
 	}
+	now := time.Now().UTC()
+	q := r.URL.Query()
 	limit := 100
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 500 {
 			limit = n
 		}
 	}
 	var minLat int64
-	if raw := strings.TrimSpace(r.URL.Query().Get("min_latency_ms")); raw != "" {
+	if raw := strings.TrimSpace(q.Get("min_latency_ms")); raw != "" {
 		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
 			minLat = n
 		}
 	}
+	sinceUnix := parseSinceMinutesParam(q.Get("since_minutes"), now)
+	if sinceUnix == 0 && strings.TrimSpace(q.Get("window")) != "" {
+		if _, dur := parseWindowParam(q.Get("window")); dur > 0 {
+			sinceUnix = now.Add(-dur).Unix()
+		}
+	}
 	events, err := cs.ListEvents(telemetry.EventFilter{
-		Tool:         r.URL.Query().Get("tool"),
-		Repo:         r.URL.Query().Get("repo"),
-		ErrorsOnly:   strings.EqualFold(r.URL.Query().Get("errors_only"), "true"),
-		ZeroHitsOnly: strings.EqualFold(r.URL.Query().Get("zero_hits"), "true"),
+		Tool:         q.Get("tool"),
+		Repo:         q.Get("repo"),
+		AgentID:      q.Get("agent_id"),
+		Query:        q.Get("q"),
+		ErrorsOnly:   strings.EqualFold(q.Get("errors_only"), "true"),
+		ZeroHitsOnly: strings.EqualFold(q.Get("zero_hits"), "true"),
 		MinLatencyMs: minLat,
+		SinceUnix:    sinceUnix,
 		Limit:        limit,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+	if events == nil {
+		events = []telemetry.EventRecord{}
+	}
+	if strings.EqualFold(q.Get("format"), "csv") {
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="treedb-mcp-events.csv"`)
+		cw := csv.NewWriter(w)
+		_ = cw.Write([]string{"created_at_iso", "tool", "repo", "agent_id", "mode", "hits", "zero_hits", "latency_ms", "is_error", "query_preview", "error_msg"})
+		for _, e := range events {
+			repo := e.Repo
+			if repo == "" && len(e.Repos) > 0 {
+				repo = strings.Join(e.Repos, ";")
+			}
+			_ = cw.Write([]string{
+				e.CreatedAtISO, e.Tool, repo, e.AgentID, e.Mode,
+				strconv.Itoa(e.Hits), strconv.FormatBool(e.ZeroHits),
+				strconv.FormatInt(e.LatencyMs, 10), strconv.FormatBool(e.IsError),
+				e.QueryPreview, e.ErrorMsg,
+			})
+		}
+		cw.Flush()
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": events, "count": len(events)})
 }
 
 func (h *Handler) handleRegisterRepo(w http.ResponseWriter, r *http.Request) {
@@ -533,7 +657,7 @@ func (h *Handler) resolveMemoryService(repo string) (*memory.Service, string, er
 		return nil, "", http.ErrMissingFile
 	}
 	req := strings.TrimSpace(repo)
-	if strings.EqualFold(req, "global") {
+	if req == "" || strings.EqualFold(req, "global") {
 		if gm := h.md.GlobalMemory(); gm != nil {
 			return gm, "global", nil
 		}
@@ -656,10 +780,71 @@ func (h *Handler) handleListMemories(w http.ResponseWriter, r *http.Request) {
 		strings.EqualFold(q.Get("include_inactive"), "true"),
 		limit,
 	)
+	kindFilter := strings.ToLower(strings.TrimSpace(q.Get("kind")))
+	if kindFilter != "" {
+		filtered := make([]memory.MemoryView, 0, len(mems))
+		for _, m := range mems {
+			if strings.ToLower(m.Kind) == kindFilter {
+				filtered = append(filtered, m)
+			}
+		}
+		mems = filtered
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"memories": mems,
 		"summary":  sum,
 	})
+}
+
+func (h *Handler) handleRetainMemory(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req struct {
+		Repo               string   `json:"repo"`
+		Namespace          string   `json:"namespace"`
+		Kind               string   `json:"kind"`
+		Tier               string   `json:"tier"`
+		Title              string   `json:"title"`
+		Body               string   `json:"body"`
+		Tags               []string `json:"tags"`
+		LinkedPaths        []string `json:"linked_paths"`
+		LinkedSymbols      []string `json:"linked_symbols"`
+		VerificationStatus string   `json:"verification_status"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
+	svc, name, err := h.resolveMemoryService(req.Repo)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	ns := strings.TrimSpace(req.Namespace)
+	if ns == "" && name == "global" {
+		ns = "global"
+	}
+	ver := strings.TrimSpace(req.VerificationStatus)
+	if ver == "" {
+		ver = "owner_confirmed"
+	}
+	mv, err := svc.Retain(r.Context(), memory.RetainInput{
+		Namespace:          ns,
+		Kind:               req.Kind,
+		Tier:               req.Tier,
+		Title:              req.Title,
+		Body:               req.Body,
+		Tags:               req.Tags,
+		LinkedPaths:        req.LinkedPaths,
+		LinkedSymbols:      req.LinkedSymbols,
+		VerificationStatus: ver,
+		SourceAgentID:      "owner",
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	mv.Repo = name
+	writeJSON(w, http.StatusOK, mv)
 }
 
 func (h *Handler) handleVerifyMemory(w http.ResponseWriter, r *http.Request) {
@@ -767,7 +952,7 @@ func (h *Handler) handleConsolidateMemories(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, res)
 }
 
-// --- Coordination APIs: Leases, Messages, and Unified Activity ---
+// --- Coordination APIs: Leases, Messages, Unified Activity & Schema Health ---
 
 func (h *Handler) handleListLeases(w http.ResponseWriter, r *http.Request) {
 	coordSvc := h.coordService()
@@ -793,6 +978,7 @@ func (h *Handler) handleListLeases(w http.ResponseWriter, r *http.Request) {
 		Repo:    q.Get("repo"),
 		AgentID: q.Get("agent_id"),
 		Status:  "all",
+		Query:   q.Get("q"),
 		Limit:   500,
 	})
 	sum := summarizeLeases(all)
@@ -800,6 +986,7 @@ func (h *Handler) handleListLeases(w http.ResponseWriter, r *http.Request) {
 		Repo:    q.Get("repo"),
 		AgentID: q.Get("agent_id"),
 		Status:  status,
+		Query:   q.Get("q"),
 		Limit:   limit,
 	})
 	if items == nil {
@@ -809,6 +996,36 @@ func (h *Handler) handleListLeases(w http.ResponseWriter, r *http.Request) {
 		"leases":  items,
 		"summary": sum,
 	})
+}
+
+func (h *Handler) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
+	coordSvc := h.coordService()
+	if coordSvc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "coordination service unavailable"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req coord.AcquireLeaseInput
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.AgentID) == "" {
+		req.AgentID = "owner"
+	}
+	res, err := coordSvc.AcquireLease(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if !res.OK {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":  res.Guidance,
+			"result": res,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (h *Handler) handleOverrideLease(w http.ResponseWriter, r *http.Request) {
@@ -877,6 +1094,7 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	now := time.Now().UTC()
 	q := r.URL.Query()
 	limit := 100
 	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
@@ -885,6 +1103,12 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	includeExpired := strings.EqualFold(q.Get("include_expired"), "true")
+	sinceUnix := parseSinceMinutesParam(q.Get("since_minutes"), now)
+	if sinceUnix == 0 && strings.TrimSpace(q.Get("window")) != "" {
+		if _, dur := parseWindowParam(q.Get("window")); dur > 0 {
+			sinceUnix = now.Add(-dur).Unix()
+		}
+	}
 	agentID := strings.TrimSpace(q.Get("agent_id"))
 	if agentID != "" && strings.EqualFold(q.Get("inbox"), "true") {
 		var unreadOnly *bool
@@ -896,6 +1120,7 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 			AgentID:        agentID,
 			Repo:           q.Get("repo"),
 			TaskRef:        q.Get("task_ref"),
+			ThreadID:       q.Get("thread_id"),
 			Priority:       q.Get("priority"),
 			UnreadOnly:     unreadOnly,
 			IncludeExpired: includeExpired,
@@ -922,7 +1147,10 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		AgentID:        agentID,
 		Repo:           q.Get("repo"),
 		TaskRef:        q.Get("task_ref"),
+		ThreadID:       q.Get("thread_id"),
 		Priority:       q.Get("priority"),
+		Query:          q.Get("q"),
+		SinceUnix:      sinceUnix,
 		IncludeExpired: includeExpired,
 		Limit:          limit,
 	})
@@ -1035,30 +1263,30 @@ func (h *Handler) handleActivity(w http.ResponseWriter, r *http.Request) {
 
 	if h.md != nil && h.md.ControlStore() != nil {
 		cs := h.md.ControlStore()
-		_, _, sessions, _, _ := cs.DashboardSnapshot(now, 80, 0)
-		filteredSessions := make([]telemetry.AgentSessionSummary, 0)
-		repoLow := strings.ToLower(repo)
-		statusLow := strings.ToLower(status)
-		var cutoff int64
+		var winDur time.Duration
 		if sinceMin > 0 {
-			cutoff = now.Add(-time.Duration(sinceMin) * time.Minute).Unix()
+			winDur = time.Duration(sinceMin) * time.Minute
+		} else {
+			winDur = 24 * time.Hour
 		}
+		_, _, sessions, _, _ := cs.DashboardSnapshotFiltered(now, winDur, repo, 80, 0)
+		filteredSessions := make([]telemetry.AgentSessionSummary, 0)
+		statusLow := strings.ToLower(status)
 		for _, ss := range sessions {
-			if cutoff > 0 && ss.LastSeenAt < cutoff {
-				continue
-			}
-			if repoLow != "" && strings.ToLower(ss.Repo) != repoLow {
-				continue
-			}
 			if statusLow != "" && strings.ToLower(ss.Status) != statusLow {
 				continue
 			}
 			filteredSessions = append(filteredSessions, ss)
 		}
+		var sinceUnix int64
+		if sinceMin > 0 {
+			sinceUnix = now.Add(-time.Duration(sinceMin) * time.Minute).Unix()
+		}
 		turns, _ := cs.ListTurns(telemetry.TurnFilter{
-			Repo:   repo,
-			Status: status,
-			Limit:  limit,
+			Repo:      repo,
+			Status:    status,
+			SinceUnix: sinceUnix,
+			Limit:     limit,
 		})
 		if turns == nil {
 			turns = []telemetry.TurnRecord{}
@@ -1075,4 +1303,25 @@ func (h *Handler) handleActivity(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleSchemaHealth(w http.ResponseWriter, r *http.Request) {
+	if h.md != nil && h.md.ControlStore() != nil {
+		writeJSON(w, http.StatusOK, h.md.ControlStore().SchemaHealth())
+		return
+	}
+	rep := telemetry.SchemaHealthReport{
+		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	if coordSvc := h.coordService(); coordSvc != nil {
+		st := coordSvc.IndexStats()
+		rep.IndexedQueries = st.IndexedQueries
+		rep.FullScanQueries = st.FullScanQueries
+		if total := st.IndexedQueries + st.FullScanQueries; total > 0 {
+			rep.IndexHitRatePct = float64(st.IndexedQueries) * 100.0 / float64(total)
+		}
+		rep.BackfilledIndexes = st.BackfilledIndexes
+		rep.Collections = coordSvc.InspectCollections()
+	}
+	writeJSON(w, http.StatusOK, rep)
 }

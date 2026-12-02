@@ -38,7 +38,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 16px 24px;
+    padding: 14px 24px;
     border-bottom: 1px solid var(--border);
     background: var(--surface);
   }
@@ -46,20 +46,29 @@
   .brand h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
   .brand .sub { color: var(--muted); font-size: 12px; font-family: var(--mono); }
   .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .scope-bar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 24px;
+    border-bottom: 1px solid var(--border);
+    background: #fff;
+  }
+  .scope-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .scope-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 700; }
   .nav-links {
     display: flex;
     flex-wrap: wrap;
     gap: 14px;
-    padding: 8px 24px;
-    border-bottom: 1px solid var(--border);
-    background: #fff;
     font-size: 12px;
     font-weight: 600;
   }
-  .nav-links a {
-    color: var(--muted);
-    text-decoration: none;
-  }
+  .nav-links a { color: var(--muted); text-decoration: none; }
   .nav-links a:hover { color: var(--ink); text-decoration: underline; }
   button, input, select, textarea {
     font-family: inherit;
@@ -67,7 +76,7 @@
     border: 1px solid var(--border);
     background: #fff;
     color: var(--ink);
-    padding: 6px 10px;
+    padding: 5px 9px;
     border-radius: 4px;
   }
   button { cursor: pointer; font-weight: 600; }
@@ -77,30 +86,30 @@
   button.warn { background: var(--amber-bg); color: var(--amber); border-color: var(--amber); }
   button.sm { padding: 3px 8px; font-size: 12px; }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
-  main { max-width: 1440px; margin: 0 auto; padding: 20px 24px 48px; }
+  main { max-width: 1480px; margin: 0 auto; padding: 18px 24px 56px; }
   .kpis {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-    gap: 12px;
-    margin-bottom: 24px;
+    grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
+    gap: 10px;
+    margin-bottom: 22px;
   }
   .kpi {
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 6px;
-    padding: 12px 14px;
+    padding: 11px 13px;
   }
   .kpi .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 700; }
-  .kpi .val { font-size: 24px; font-weight: 700; font-family: var(--mono); margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .kpi .val { font-size: 22px; font-weight: 700; font-family: var(--mono); margin-top: 3px; font-variant-numeric: tabular-nums; }
   .kpi .hint { font-size: 11px; color: var(--muted); margin-top: 2px; font-family: var(--mono); }
-  section { margin-bottom: 28px; }
+  section { margin-bottom: 26px; scroll-margin-top: 56px; }
   .sec-head, .panel-head {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    margin-bottom: 10px;
+    margin-bottom: 9px;
   }
   .sec-head h2, .panel-head h2 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
   .filters { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
@@ -127,6 +136,7 @@
     white-space: nowrap;
   }
   tr:last-child td { border-bottom: none; }
+  tr.focused-row td { background: var(--green-bg); }
   .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
   .muted { color: var(--muted); }
   .badge {
@@ -145,7 +155,7 @@
   .b-gray { background: var(--surface); color: var(--muted); }
   .prog { width: 96px; height: 7px; background: var(--surface); border: 1px solid var(--border); border-radius: 3px; overflow: hidden; margin-top: 3px; }
   .prog-fill { height: 100%; background: var(--blue); }
-  .sessions { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+  .sessions { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 10px; }
   .session-card {
     background: #fff;
     border: 1px solid var(--border);
@@ -172,6 +182,20 @@
   .msg-ok { background: var(--green-bg); color: #166516; }
   .msg-err { background: var(--red-bg); color: var(--red); }
   .actions { display: flex; gap: 4px; flex-wrap: nowrap; }
+  .chip-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .tool-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 4px 8px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: #fff;
+    cursor: pointer;
+  }
+  .tool-chip.active { background: var(--blue-bg); border-color: var(--blue); color: var(--blue); }
   .path-chip {
     display: inline-block;
     font-family: var(--mono);
@@ -182,6 +206,18 @@
     padding: 1px 5px;
     margin: 2px 3px 0 0;
   }
+  .idx-chip {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 11px;
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    padding: 1px 6px;
+    margin: 2px 4px 2px 0;
+  }
+  .idx-chip.hot { background: var(--green-bg); border-color: var(--green); color: #166516; }
+  details summary { cursor: pointer; font-size: 11px; color: var(--blue); font-family: var(--mono); margin-top: 3px; }
   .hidden { display: none; }
 </style>
 </head>
@@ -206,15 +242,34 @@
   </div>
 </header>
 
-<nav class="nav-links" aria-label="Dashboard sections">
-  <a href="#reposSection" id="navRepos">Repositories</a>
-  <a href="#leasesPanel">Leases &amp; Heartbeats</a>
-  <a href="#messagesPanel">Agent Messages</a>
-  <a href="#sessionsSection">Active Sessions</a>
-  <a href="#turnsSection">Turn Activity</a>
-  <a href="#eventsSection" id="navEvents">Tool Calls</a>
-  <a href="#memoryPanel">Memory &amp; Drift Explorer</a>
-</nav>
+<div class="scope-bar">
+  <div class="scope-controls">
+    <span class="scope-label">Global Scope</span>
+    <select id="globalRepo" onchange="onGlobalScopeChange()" aria-label="Filter dashboard by repository">
+      <option value="">All Repositories</option>
+    </select>
+    <select id="globalWindow" onchange="onGlobalScopeChange()" aria-label="Time window">
+      <option value="15m">Last 15m</option>
+      <option value="1h">Last 1h</option>
+      <option value="24h" selected>Last 24h</option>
+      <option value="7d">Last 7d</option>
+      <option value="all">All Time</option>
+    </select>
+    <button class="sm" id="clearScopeBtn" onclick="clearGlobalScope()" style="display:none">Clear Scope</button>
+    <button class="sm" onclick="copyScopeLink()">Copy Link</button>
+    <span id="scopeMsg" class="msg"></span>
+  </div>
+  <nav class="nav-links" aria-label="Dashboard sections">
+    <a href="#reposSection" id="navRepos">Repos</a>
+    <a href="#leasesPanel">Leases</a>
+    <a href="#messagesPanel">Messages</a>
+    <a href="#sessionsSection">Sessions</a>
+    <a href="#turnsSection">Turns</a>
+    <a href="#eventsSection" id="navEvents">Tool Calls</a>
+    <a href="#memoryPanel">Memory</a>
+    <a href="#schemaPanel">TreeDB Indexes</a>
+  </nav>
+</div>
 
 <main>
   <div class="kpis" id="kpiStrip"></div>
@@ -223,7 +278,7 @@
     <div class="sec-head">
       <h2>Mounted Repositories</h2>
       <form class="form-inline" id="addRepoForm" onsubmit="return handleAddRepo(event)">
-        <input id="newRepoSlug" type="text" placeholder="owner/repo (e.g. snissn/gomap)" style="width:240px" required />
+        <input id="newRepoSlug" type="text" placeholder="owner/repo (e.g. snissn/gomap)" style="width:230px" required />
         <label style="font-size:12px;display:flex;align-items:center;gap:4px">
           <input id="newRepoPin" type="checkbox" /> Pin
         </label>
@@ -264,10 +319,25 @@
           <option value="all">All Leases</option>
         </select>
         <select id="leaseFilterRepo" onchange="loadLeases()"><option value="">All Repos</option></select>
-        <input id="leaseFilterAgent" type="text" placeholder="Filter holder…" oninput="loadLeases()" style="width:150px" />
-        <button class="sm" onclick="loadLeases()">Reload Leases</button>
+        <input id="leaseFilterAgent" type="text" placeholder="Filter holder…" oninput="loadLeases()" style="width:130px" />
+        <input id="leaseFilterQ" type="text" placeholder="Search resource / path…" oninput="loadLeases()" style="width:170px" />
+        <button class="sm secondary" type="button" onclick="toggleBox('claimLeaseBox')">+ Claim Lease</button>
       </div>
     </div>
+    <form class="compose-box hidden" id="claimLeaseBox" onsubmit="return handleClaimLease(event)">
+      <div class="compose-row">
+        <input id="leaseNewResource" type="text" placeholder="Resource (e.g. pr:3848 or issue:42)" style="width:220px" required />
+        <input id="leaseNewRepo" type="text" placeholder="Repo (optional)" style="width:170px" />
+        <input id="leaseNewAgent" type="text" value="owner" placeholder="Holder agent_id" style="width:130px" />
+        <input id="leaseNewBranch" type="text" placeholder="Branch (optional)" style="width:150px" />
+        <input id="leaseNewTTL" type="number" value="300" min="15" max="86400" style="width:85px" title="TTL seconds" />
+      </div>
+      <div class="compose-row">
+        <input id="leaseNewPaths" type="text" placeholder="Owned paths (comma-separated, e.g. internal/coord/, internal/dashboard/)" style="flex:1;min-width:240px" />
+        <input id="leaseNewSummary" type="text" placeholder="Short summary of work…" style="flex:1;min-width:200px" />
+        <button type="submit" class="primary" id="claimLeaseBtn">Acquire Lease</button>
+      </div>
+    </form>
     <div id="leaseActionMsg" class="msg" style="margin-bottom:8px"></div>
     <div class="table-wrap">
       <table>
@@ -297,7 +367,9 @@
           <option value="high">high</option>
           <option value="normal">normal</option>
         </select>
-        <input id="msgFilterAgent" type="text" placeholder="Filter agent…" oninput="loadMessages()" style="width:150px" />
+        <input id="msgFilterAgent" type="text" placeholder="Filter agent…" oninput="loadMessages()" style="width:125px" />
+        <input id="msgFilterThread" type="text" placeholder="Thread ID…" oninput="loadMessages()" style="width:120px" />
+        <input id="msgFilterQ" type="text" placeholder="Search body / subject…" oninput="loadMessages()" style="width:165px" />
         <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px">
           <input id="msgIncludeExpired" type="checkbox" onchange="loadMessages()" /> Expired
         </label>
@@ -305,16 +377,17 @@
     </div>
     <form class="compose-box" id="sendMessageForm" onsubmit="return handleSendMessage(event)">
       <div class="compose-row">
-        <input id="msgFrom" type="text" value="owner" placeholder="From (default: owner)" style="width:130px" />
-        <input id="msgTo" type="text" value="*" placeholder="To agent ID or * (broadcast)" style="width:180px" required />
+        <input id="msgFrom" type="text" value="owner" placeholder="From (default: owner)" style="width:120px" />
+        <input id="msgTo" type="text" value="*" placeholder="To agent ID or *" style="width:160px" required />
         <select id="msgPriority">
           <option value="normal">normal</option>
           <option value="high">high</option>
           <option value="urgent">urgent</option>
         </select>
-        <input id="msgRepo" type="text" placeholder="Repo (optional)" style="width:160px" />
-        <input id="msgTaskRef" type="text" placeholder="Task / PR (optional)" style="width:140px" />
-        <input id="msgSubject" type="text" placeholder="Subject" style="flex:1;min-width:180px" />
+        <input id="msgRepo" type="text" placeholder="Repo (optional)" style="width:155px" />
+        <input id="msgTaskRef" type="text" placeholder="Task / PR" style="width:115px" />
+        <input id="msgThreadId" type="text" placeholder="Thread ID" style="width:115px" />
+        <input id="msgSubject" type="text" placeholder="Subject" style="flex:1;min-width:160px" />
       </div>
       <div class="compose-row">
         <input id="msgBody" type="text" placeholder="Message body to send to agent(s)…" style="flex:1;min-width:260px" required />
@@ -341,7 +414,7 @@
 
   <section id="sessionsSection">
     <div class="sec-head">
-      <h2>Active Agents &amp; Sessions (Last 24h)</h2>
+      <h2 id="sessionsHeading">Active Agents &amp; Sessions</h2>
     </div>
     <div class="sessions" id="sessionsGrid"></div>
   </section>
@@ -349,10 +422,11 @@
   <section id="turnsSection">
     <div class="sec-head">
       <h2>Agent Turn Activity Feed</h2>
-      <div class="form-inline">
-        <input id="turnFilterQ" type="text" placeholder="Filter summary / task / agent…" oninput="renderTurns()" style="width:220px" />
-        <select id="turnFilterRepo" onchange="renderTurns()"><option value="">All Repos</option></select>
-        <select id="turnFilterStatus" onchange="renderTurns()">
+      <div class="filters">
+        <input id="turnFilterQ" type="text" placeholder="Search turns (text-v2)…" oninput="debouncedLoadTurns()" style="width:190px" />
+        <input id="turnFilterAgent" type="text" placeholder="Filter agent…" oninput="debouncedLoadTurns()" style="width:125px" />
+        <select id="turnFilterRepo" onchange="loadTurns()"><option value="">All Repos</option></select>
+        <select id="turnFilterStatus" onchange="loadTurns()">
           <option value="">All Statuses</option>
           <option value="working">working</option>
           <option value="blocked">blocked</option>
@@ -360,6 +434,7 @@
           <option value="failed">failed</option>
           <option value="idle">idle</option>
         </select>
+        <button class="sm" type="button" onclick="exportTurnsCSV()">Export CSV</button>
       </div>
     </div>
     <div class="table-wrap">
@@ -381,7 +456,27 @@
   <section id="eventsSection">
     <div class="sec-head">
       <h2>Recent MCP Tool Calls</h2>
+      <div class="filters">
+        <select id="evFilterTool" onchange="loadEvents()"><option value="">All Tools</option></select>
+        <select id="evFilterRepo" onchange="loadEvents()"><option value="">All Repos</option></select>
+        <input id="evFilterAgent" type="text" placeholder="Filter agent…" oninput="debouncedLoadEvents()" style="width:120px" />
+        <input id="evFilterQ" type="text" placeholder="Search query / error…" oninput="debouncedLoadEvents()" style="width:165px" />
+        <select id="evFilterLat" onchange="loadEvents()">
+          <option value="">Any Latency</option>
+          <option value="20">&ge; 20ms</option>
+          <option value="100">&ge; 100ms</option>
+          <option value="500">&ge; 500ms</option>
+        </select>
+        <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px">
+          <input id="evErrorsOnly" type="checkbox" onchange="loadEvents()" /> Errors
+        </label>
+        <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px">
+          <input id="evZeroHitsOnly" type="checkbox" onchange="loadEvents()" /> Zero-hit
+        </label>
+        <button class="sm" type="button" onclick="exportEventsCSV()">Export CSV</button>
+      </div>
     </div>
+    <div class="chip-strip" id="toolBreakdownStrip"></div>
     <div class="table-wrap">
       <table>
         <thead>
@@ -407,6 +502,14 @@
       <h2>Memory &amp; Drift Explorer</h2>
       <div class="filters">
         <select id="memFilterRepo" onchange="loadMemories()"><option value="">All Scopes</option><option value="global">global</option></select>
+        <select id="memFilterKind" onchange="loadMemories()">
+          <option value="">All Kinds</option>
+          <option value="fact">fact</option>
+          <option value="decision">decision</option>
+          <option value="gotcha">gotcha</option>
+          <option value="preference">preference</option>
+          <option value="procedure">procedure</option>
+        </select>
         <select id="memFilterTier" onchange="loadMemories()">
           <option value="">All Tiers</option>
           <option value="handoff">handoff</option>
@@ -422,11 +525,30 @@
           <option value="unverified">unverified</option>
         </select>
         <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="memStaleOnly" onchange="loadMemories()"> Stale drift only</label>
-        <input type="text" id="memSearch" placeholder="Search memories…" oninput="loadMemories()" style="width:170px">
+        <input type="text" id="memSearch" placeholder="Search memories…" oninput="debouncedLoadMemories()" style="width:160px">
+        <button class="sm secondary" type="button" onclick="toggleBox('addMemBox')">+ Add Memory</button>
         <button class="sm" onclick="consolidateMemories(true)">Dry-Run Consolidate</button>
         <button class="sm" onclick="consolidateMemories(false)">Consolidate</button>
       </div>
     </div>
+    <form class="compose-box hidden" id="addMemBox" onsubmit="return handleRetainMemory(event)">
+      <div class="compose-row">
+        <select id="memNewRepo"><option value="global">global</option></select>
+        <select id="memNewKind">
+          <option value="decision">decision</option>
+          <option value="fact">fact</option>
+          <option value="gotcha">gotcha</option>
+          <option value="procedure">procedure</option>
+          <option value="preference">preference</option>
+        </select>
+        <input id="memNewTitle" type="text" placeholder="Short title" style="width:220px" required />
+        <input id="memNewPaths" type="text" placeholder="Linked paths (comma-separated, optional)" style="flex:1;min-width:200px" />
+      </div>
+      <div class="compose-row">
+        <input id="memNewBody" type="text" placeholder="Durable memory note (owner_confirmed; secret-scanned)…" style="flex:1;min-width:260px" required />
+        <button type="submit" class="primary" id="addMemBtn">Save Memory</button>
+      </div>
+    </form>
     <div id="memActionMsg" class="msg" style="margin-bottom:8px"></div>
     <div class="table-wrap">
       <table>
@@ -444,16 +566,62 @@
       </table>
     </div>
   </section>
+
+  <section class="panel" id="schemaPanel">
+    <div class="sec-head">
+      <h2>TreeDB Schema &amp; Index Health (<code>control.db</code>)</h2>
+      <div class="filters">
+        <span class="mono muted" style="font-size:12px" id="schemaHealthSummary">loading…</span>
+        <button class="sm" type="button" onclick="loadSchemaHealth()">Refresh Index Stats</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Collection</th>
+            <th>Format</th>
+            <th>Documents</th>
+            <th>Secondary &amp; Multi-Key Indexes (Live Hits)</th>
+            <th>Text Indexes</th>
+          </tr>
+        </thead>
+        <tbody id="schemaBody"></tbody>
+      </table>
+    </div>
+  </section>
 </main>
 
 <script>
 let paused = false;
 let state = null;
+let globalRepo = '';
+let globalWindow = '24h';
+
+(function initFromURL() {
+  const sp = new URLSearchParams(window.location.search);
+  globalRepo = (sp.get('repo') || '').trim();
+  const w = (sp.get('window') || '24h').trim();
+  if (['15m', '1h', '24h', '7d', 'all'].includes(w)) globalWindow = w;
+  document.getElementById('globalWindow').value = globalWindow;
+})();
 
 function esc(s) {
   return String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
+
+function debounce(fn, ms) {
+  let t = null;
+  return function() {
+    clearTimeout(t);
+    t = setTimeout(fn, ms);
+  };
+}
+
+const debouncedLoadTurns = debounce(() => loadTurns(), 180);
+const debouncedLoadEvents = debounce(() => loadEvents(), 180);
+const debouncedLoadMemories = debounce(() => loadMemories(), 180);
 
 function relTime(iso) {
   if (!iso) return '—';
@@ -511,6 +679,10 @@ function togglePause() {
   document.getElementById('pauseBtn').textContent = paused ? 'Resume Auto-Refresh' : 'Pause Auto-Refresh';
 }
 
+function toggleBox(id) {
+  document.getElementById(id).classList.toggle('hidden');
+}
+
 function showMsg(elId, text, ok) {
   const el = document.getElementById(elId);
   if (!el) return;
@@ -522,6 +694,68 @@ function showRepoMsg(text, ok) { showMsg('repoActionMsg', text, ok); }
 function showLeaseMsg(text, ok) { showMsg('leaseActionMsg', text, ok); }
 function showMessageMsg(text, ok) { showMsg('msgActionMsg', text, ok); }
 function showMemMsg(text, ok) { showMsg('memActionMsg', text, ok); }
+
+function syncURL() {
+  const sp = new URLSearchParams();
+  if (globalRepo) sp.set('repo', globalRepo);
+  if (globalWindow && globalWindow !== '24h') sp.set('window', globalWindow);
+  const qs = sp.toString();
+  const url = window.location.pathname + (qs ? '?' + qs : '') + window.location.hash;
+  window.history.replaceState(null, '', url);
+  document.getElementById('clearScopeBtn').style.display = (globalRepo || globalWindow !== '24h') ? '' : 'none';
+}
+
+function applyGlobalRepoToPanelSelectors(repoVal) {
+  ['leaseFilterRepo', 'msgFilterRepo', 'turnFilterRepo', 'evFilterRepo'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = repoVal;
+  });
+  const mSel = document.getElementById('memFilterRepo');
+  if (mSel) mSel.value = repoVal;
+  // Pre-fill compose forms with focused repo for convenience
+  const lr = document.getElementById('leaseNewRepo');
+  if (lr && (!lr.value || lr.dataset.auto === '1')) { lr.value = repoVal; lr.dataset.auto = '1'; }
+  const mr = document.getElementById('msgRepo');
+  if (mr && (!mr.value || mr.dataset.auto === '1')) { mr.value = repoVal; mr.dataset.auto = '1'; }
+  const nm = document.getElementById('memNewRepo');
+  if (nm && repoVal) nm.value = repoVal;
+}
+
+function onGlobalScopeChange() {
+  globalRepo = document.getElementById('globalRepo').value;
+  globalWindow = document.getElementById('globalWindow').value;
+  applyGlobalRepoToPanelSelectors(globalRepo);
+  syncURL();
+  refreshAll();
+}
+
+function focusRepo(name) {
+  globalRepo = (globalRepo === name) ? '' : name;
+  document.getElementById('globalRepo').value = globalRepo;
+  applyGlobalRepoToPanelSelectors(globalRepo);
+  syncURL();
+  refreshAll();
+}
+
+function clearGlobalScope() {
+  globalRepo = '';
+  globalWindow = '24h';
+  document.getElementById('globalRepo').value = '';
+  document.getElementById('globalWindow').value = '24h';
+  applyGlobalRepoToPanelSelectors('');
+  syncURL();
+  refreshAll();
+}
+
+function copyScopeLink() {
+  syncURL();
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(window.location.href).then(() => {
+      showMsg('scopeMsg', 'Copied filtered URL', true);
+      setTimeout(() => showMsg('scopeMsg', '', true), 2500);
+    });
+  }
+}
 
 async function handleAddRepo(ev) {
   ev.preventDefault();
@@ -541,7 +775,7 @@ async function handleAddRepo(ev) {
     if (!resp.ok) throw new Error(data.error || resp.statusText);
     document.getElementById('newRepoSlug').value = '';
     showRepoMsg(data.message || ('Added ' + slug), true);
-    await loadDashboard();
+    await refreshAll();
   } catch (e) {
     showRepoMsg('Error: ' + e.message, false);
   } finally {
@@ -591,7 +825,7 @@ async function removeRepo(name, pinned) {
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || resp.statusText);
     showRepoMsg('Removed ' + name, true);
-    await loadDashboard();
+    await refreshAll();
   } catch (e) {
     showRepoMsg('Error: ' + e.message, false);
   }
@@ -602,11 +836,13 @@ async function removeRepo(name, pinned) {
 async function loadLeases() {
   const params = new URLSearchParams();
   const st = document.getElementById('leaseFilterStatus').value;
-  const repo = document.getElementById('leaseFilterRepo').value;
+  const repo = document.getElementById('leaseFilterRepo').value || globalRepo;
   const agent = document.getElementById('leaseFilterAgent').value.trim();
+  const q = document.getElementById('leaseFilterQ').value.trim();
   if (st) params.set('status', st);
   if (repo) params.set('repo', repo);
   if (agent) params.set('agent_id', agent);
+  if (q) params.set('q', q);
   try {
     const resp = await fetch('/api/leases?' + params.toString());
     if (!resp.ok) throw new Error(resp.statusText);
@@ -617,10 +853,43 @@ async function loadLeases() {
   }
 }
 
+async function handleClaimLease(ev) {
+  ev.preventDefault();
+  const resource = document.getElementById('leaseNewResource').value.trim();
+  const repo = document.getElementById('leaseNewRepo').value.trim();
+  const agent_id = document.getElementById('leaseNewAgent').value.trim() || 'owner';
+  const branch = document.getElementById('leaseNewBranch').value.trim();
+  const ttl_sec = Number(document.getElementById('leaseNewTTL').value || 300);
+  const pathsRaw = document.getElementById('leaseNewPaths').value.trim();
+  const owned_paths = pathsRaw ? pathsRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+  const summary = document.getElementById('leaseNewSummary').value.trim();
+  const btn = document.getElementById('claimLeaseBtn');
+  btn.disabled = true;
+  try {
+    const resp = await fetch('/api/leases/acquire', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({resource, repo, agent_id, branch, owned_paths, summary, ttl_sec})
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.error || resp.statusText);
+    document.getElementById('leaseNewResource').value = '';
+    document.getElementById('leaseNewSummary').value = '';
+    document.getElementById('leaseNewPaths').value = '';
+    showLeaseMsg(`Acquired "${resource}" (fence #${d.lease ? d.lease.fence_token : 1}) as ${agent_id}.`, true);
+    await Promise.all([loadDashboard(), loadLeases(), loadSchemaHealth()]);
+  } catch (e) {
+    showLeaseMsg('Claim failed: ' + e.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+  return false;
+}
+
 function renderLeasesTable(leases) {
   const tbody = document.getElementById('leasesBody');
   if (!leases.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="muted">No matching leases. Agents acquire optional cooperative leases via <code>agent_lease(action="acquire")</code>.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="muted">No matching leases. Click <strong>+ Claim Lease</strong> or call <code>agent_lease(action="acquire")</code>.</td></tr>`;
     return;
   }
   tbody.innerHTML = leases.map(l => {
@@ -699,12 +968,7 @@ async function overrideLeaseBtn(btn, releaseOnly) {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
-        resource,
-        repo,
-        agent_id: agentId,
-        reason: reason.trim(),
-        force,
-        release_only: releaseOnly
+        resource, repo, agent_id: agentId, reason: reason.trim(), force, release_only: releaseOnly
       })
     });
     const d = await resp.json();
@@ -721,13 +985,18 @@ async function overrideLeaseBtn(btn, releaseOnly) {
 
 async function loadMessages() {
   const params = new URLSearchParams();
-  const repo = document.getElementById('msgFilterRepo').value;
+  const repo = document.getElementById('msgFilterRepo').value || globalRepo;
   const priority = document.getElementById('msgFilterPriority').value;
   const agent = document.getElementById('msgFilterAgent').value.trim();
+  const thread = document.getElementById('msgFilterThread').value.trim();
+  const q = document.getElementById('msgFilterQ').value.trim();
   const incExp = document.getElementById('msgIncludeExpired').checked;
   if (repo) params.set('repo', repo);
   if (priority) params.set('priority', priority);
   if (agent) params.set('agent_id', agent);
+  if (thread) params.set('thread_id', thread);
+  if (q) params.set('q', q);
+  if (globalWindow && globalWindow !== 'all') params.set('window', globalWindow);
   if (incExp) params.set('include_expired', 'true');
   try {
     const resp = await fetch('/api/messages?' + params.toString());
@@ -742,7 +1011,7 @@ async function loadMessages() {
 function renderMessagesTable(msgs) {
   const tbody = document.getElementById('messagesBody');
   if (!msgs.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="muted">No messages yet. Send a message above or use <code>agent_message(action="send")</code>.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="muted">No matching messages. Send one above or use <code>agent_message(action="send")</code>.</td></tr>`;
     return;
   }
   tbody.innerHTML = msgs.map(m => {
@@ -763,7 +1032,7 @@ function renderMessagesTable(msgs) {
         <td>
           ${m.subject ? `<div><strong>${esc(m.subject)}</strong></div>` : ''}
           <div style="font-size:13px;margin-top:2px;white-space:pre-wrap">${esc(m.body)}</div>
-          ${m.thread_id ? `<div class="mono muted" style="font-size:11px;margin-top:2px">thread: ${esc(m.thread_id)}</div>` : ''}
+          ${m.thread_id ? `<div class="mono muted" style="font-size:11px;margin-top:2px">thread: <a href="#messagesPanel" data-thread="${esc(m.thread_id)}" onclick="filterThread(this);return false;">${esc(m.thread_id)}</a></div>` : ''}
         </td>
         <td class="mono muted" style="font-size:11px">
           ${m.ack_count || 0} ack(s)
@@ -771,12 +1040,29 @@ function renderMessagesTable(msgs) {
         </td>
         <td>
           <div class="actions">
+            <button class="sm" data-to="${esc(m.from_agent_id)}" data-repo="${esc(m.repo || '')}" data-task="${esc(m.task_ref || '')}" data-thread="${esc(m.thread_id || m.id)}" data-subject="${esc(m.subject || '')}" onclick="replyMessageBtn(this)">Reply</button>
             <button class="sm" data-msg-id="${esc(m.id)}" onclick="ackMessageBtn(this)">Ack</button>
           </div>
         </td>
       </tr>
     `;
   }).join('');
+}
+
+function filterThread(el) {
+  document.getElementById('msgFilterThread').value = el.dataset.thread || '';
+  loadMessages();
+}
+
+function replyMessageBtn(btn) {
+  document.getElementById('msgTo').value = btn.dataset.to || '*';
+  document.getElementById('msgRepo').value = btn.dataset.repo || '';
+  document.getElementById('msgRepo').dataset.auto = '0';
+  document.getElementById('msgTaskRef').value = btn.dataset.task || '';
+  document.getElementById('msgThreadId').value = btn.dataset.thread || '';
+  const subj = btn.dataset.subject || '';
+  document.getElementById('msgSubject').value = subj.startsWith('Re:') ? subj : (subj ? 'Re: ' + subj : 'Re: thread');
+  document.getElementById('msgBody').focus();
 }
 
 async function handleSendMessage(ev) {
@@ -786,6 +1072,7 @@ async function handleSendMessage(ev) {
   const priority = document.getElementById('msgPriority').value;
   const repo = document.getElementById('msgRepo').value.trim();
   const taskRef = document.getElementById('msgTaskRef').value.trim();
+  const threadId = document.getElementById('msgThreadId').value.trim();
   const subject = document.getElementById('msgSubject').value.trim();
   const body = document.getElementById('msgBody').value.trim();
   if (!to || !body) return false;
@@ -796,13 +1083,7 @@ async function handleSendMessage(ev) {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
-        from_agent_id: from,
-        to_agent_id: to,
-        priority,
-        repo,
-        task_ref: taskRef,
-        subject,
-        body
+        from_agent_id: from, to_agent_id: to, priority, repo, task_ref: taskRef, thread_id: threadId, subject, body
       })
     });
     const d = await resp.json();
@@ -810,7 +1091,7 @@ async function handleSendMessage(ev) {
     document.getElementById('msgSubject').value = '';
     document.getElementById('msgBody').value = '';
     showMessageMsg(`Sent message ${d.id} to ${d.broadcast ? 'all agents (*)' : d.to_agent_id}.`, true);
-    await Promise.all([loadDashboard(), loadMessages()]);
+    await Promise.all([loadDashboard(), loadMessages(), loadSchemaHealth()]);
   } catch (e) {
     showMessageMsg('Send failed: ' + e.message, false);
   } finally {
@@ -837,28 +1118,47 @@ async function ackMessageBtn(btn) {
   }
 }
 
-function renderTurns() {
+// --- Server-Side Indexed Turns ---
+
+function buildTurnsQueryParams() {
+  const params = new URLSearchParams();
+  const q = document.getElementById('turnFilterQ').value.trim();
+  const agent = document.getElementById('turnFilterAgent').value.trim();
+  const repo = document.getElementById('turnFilterRepo').value || globalRepo;
+  const status = document.getElementById('turnFilterStatus').value;
+  if (q) params.set('q', q);
+  if (agent) params.set('agent_id', agent);
+  if (repo) params.set('repo', repo);
+  if (status) params.set('status', status);
+  if (globalWindow && globalWindow !== 'all') params.set('window', globalWindow);
+  params.set('limit', '100');
+  return params;
+}
+
+async function loadTurns() {
+  try {
+    const resp = await fetch('/api/turns?' + buildTurnsQueryParams().toString());
+    if (!resp.ok) throw new Error(resp.statusText);
+    const data = await resp.json();
+    renderTurnsTable(data.turns || []);
+  } catch (e) {
+    document.getElementById('turnsBody').innerHTML = `<tr><td colspan="5" class="muted">Failed to load turns: ${esc(e.message)}</td></tr>`;
+  }
+}
+
+function exportTurnsCSV() {
+  const p = buildTurnsQueryParams();
+  p.set('format', 'csv');
+  window.location.href = '/api/turns?' + p.toString();
+}
+
+function renderTurnsTable(turns) {
   const tbody = document.getElementById('turnsBody');
-  const turns = (state && state.recent_turns) || [];
-  const q = document.getElementById('turnFilterQ').value.trim().toLowerCase();
-  const repo = document.getElementById('turnFilterRepo').value.toLowerCase();
-  const status = document.getElementById('turnFilterStatus').value.toLowerCase();
-
-  const filtered = turns.filter(t => {
-    if (repo && (t.repo || '').toLowerCase() !== repo) return false;
-    if (status && (t.status || '').toLowerCase() !== status) return false;
-    if (q) {
-      const hay = `${t.agent_id} ${t.host} ${t.repo} ${t.task_ref} ${t.summary} ${t.next_action}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
-
-  if (!filtered.length) {
-    tbody.innerHTML = `<tr><td colspan="5" class="muted">No turns recorded yet. Agents report turns via the <code>register_turn</code> MCP tool.</td></tr>`;
+  if (!turns.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="muted">No matching turns in this scope/window. Agents report turns via <code>register_turn</code>.</td></tr>`;
     return;
   }
-  tbody.innerHTML = filtered.map(t => `
+  tbody.innerHTML = turns.map(t => `
     <tr>
       <td class="mono muted" style="white-space:nowrap" title="${esc(t.created_at_iso)}">${relTime(t.created_at_iso)}</td>
       <td><strong>${esc(t.agent_id)}</strong><div class="mono muted" style="font-size:11px">${esc(t.host || '—')} · ${esc((t.session_id || '').slice(0, 12))}</div></td>
@@ -873,16 +1173,160 @@ function renderTurns() {
   `).join('');
 }
 
-function syncRepoSelect(id, repos, includeGlobal) {
+// --- Server-Side Indexed MCP Tool Calls ---
+
+function buildEventsQueryParams() {
+  const params = new URLSearchParams();
+  const tool = document.getElementById('evFilterTool').value;
+  const repo = document.getElementById('evFilterRepo').value || globalRepo;
+  const agent = document.getElementById('evFilterAgent').value.trim();
+  const q = document.getElementById('evFilterQ').value.trim();
+  const lat = document.getElementById('evFilterLat').value;
+  const errs = document.getElementById('evErrorsOnly').checked;
+  const zh = document.getElementById('evZeroHitsOnly').checked;
+  if (tool) params.set('tool', tool);
+  if (repo) params.set('repo', repo);
+  if (agent) params.set('agent_id', agent);
+  if (q) params.set('q', q);
+  if (lat) params.set('min_latency_ms', lat);
+  if (errs) params.set('errors_only', 'true');
+  if (zh) params.set('zero_hits', 'true');
+  if (globalWindow && globalWindow !== 'all') params.set('window', globalWindow);
+  params.set('limit', '100');
+  return params;
+}
+
+async function loadEvents() {
+  if (state && state.mode === 'memory-serve') return;
+  try {
+    const resp = await fetch('/api/events?' + buildEventsQueryParams().toString());
+    if (!resp.ok) throw new Error(resp.statusText);
+    const data = await resp.json();
+    renderEventsTable(data.events || []);
+  } catch (e) {
+    document.getElementById('eventsBody').innerHTML = `<tr><td colspan="9" class="muted">Failed to load events: ${esc(e.message)}</td></tr>`;
+  }
+}
+
+function exportEventsCSV() {
+  const p = buildEventsQueryParams();
+  p.set('format', 'csv');
+  window.location.href = '/api/events?' + p.toString();
+}
+
+function selectToolFilter(tool) {
+  const sel = document.getElementById('evFilterTool');
+  sel.value = (sel.value === tool) ? '' : tool;
+  loadEvents();
+  if (state && state.overview) renderToolBreakdown(state.overview.tool_breakdown || []);
+}
+
+function renderToolBreakdown(tools) {
+  const strip = document.getElementById('toolBreakdownStrip');
+  const activeTool = document.getElementById('evFilterTool').value;
+  if (!tools.length) {
+    strip.innerHTML = '';
+    return;
+  }
+  strip.innerHTML = tools.slice(0, 12).map(t => `
+    <button type="button" class="tool-chip ${activeTool === t.tool ? 'active' : ''}" data-tool="${esc(t.tool)}" onclick="selectToolFilter(this.dataset.tool)">
+      <strong>${esc(t.tool)}</strong>
+      <span>${t.count}x</span>
+      <span class="muted">p50 ${t.p50_ms}ms / p95 ${t.p95_ms}ms</span>
+      ${t.errors ? `<span class="badge b-red">${t.errors} err</span>` : ''}
+      ${t.zero_hits ? `<span class="badge b-amber">${t.zero_hits} 0-hit</span>` : ''}
+    </button>
+  `).join('');
+}
+
+function renderEventsTable(evs) {
+  const tbody = document.getElementById('eventsBody');
+  tbody.innerHTML = evs.length
+    ? evs.map(e => {
+        let sig = e.query_preview ? `<span class="mono">${esc(e.query_preview)}</span>` : '<span class="muted">—</span>';
+        const tags = [];
+        if (e.zero_hits) tags.push('<span class="badge b-amber">zero-hit</span>');
+        if (e.truncated) tags.push('<span class="badge b-gray">truncated</span>');
+        if (e.fallback_note) tags.push(`<span class="badge b-blue" title="${esc(e.fallback_note)}">fallback</span>`);
+        if (tags.length) sig += `<div style="margin-top:2px;display:flex;gap:4px">${tags.join('')}</div>`;
+        return `
+        <tr>
+          <td class="mono muted" style="white-space:nowrap" title="${esc(e.created_at_iso)}">${relTime(e.created_at_iso)}</td>
+          <td class="mono"><strong>${esc(e.tool)}</strong></td>
+          <td class="mono">${esc(e.repo || (e.repos && e.repos.join(', ')) || 'all')}</td>
+          <td>${sig}</td>
+          <td class="mono muted">${esc(e.agent_id || '—')}</td>
+          <td class="mono muted">${esc(e.mode || '—')}</td>
+          <td class="mono">${e.hits || 0}</td>
+          <td class="mono">${e.latency_ms || 0}ms</td>
+          <td>${e.is_error ? `<span class="badge b-red" title="${esc(e.error_msg)}">error</span>` : `<span class="badge b-green">ok</span>`}</td>
+        </tr>
+      `;
+      }).join('')
+    : `<tr><td colspan="9" class="muted">No matching MCP tool calls in this scope/window.</td></tr>`;
+}
+
+// --- TreeDB Schema & Index Health ---
+
+async function loadSchemaHealth() {
+  try {
+    const resp = await fetch('/api/schema-health');
+    if (!resp.ok) throw new Error(resp.statusText);
+    const d = await resp.json();
+    const total = (d.indexed_queries || 0) + (d.full_scan_queries || 0);
+    const rate = total > 0 ? Number(d.index_hit_rate_pct || 0).toFixed(1) + '%' : '—';
+    const bf = (d.backfilled_indexes && d.backfilled_indexes.length)
+      ? ` · auto-backfilled: ${d.backfilled_indexes.join(', ')}`
+      : '';
+    document.getElementById('schemaHealthSummary').textContent =
+      `Indexed queries: ${d.indexed_queries || 0} · Full scans: ${d.full_scan_queries || 0} · Index hit rate: ${rate}${bf}`;
+
+    const cols = d.collections || [];
+    document.getElementById('schemaBody').innerHTML = cols.length
+      ? cols.map(c => {
+          const idxs = (c.indexes || []).map(idx => {
+            const mk = idx.multi_key ? ' [mk]' : '';
+            const hot = (idx.hits || 0) > 0 ? ' hot' : '';
+            return `<span class="idx-chip${hot}" title="field=${esc(idx.field)} type=${esc(idx.value_type)}">${esc(idx.name)}${mk} (${idx.hits || 0})</span>`;
+          }).join('');
+          const texts = (c.text_indexes || []).map(t => `<span class="badge b-blue">${esc(t)}</span>`).join(' ');
+          return `
+            <tr>
+              <td class="mono"><strong>${esc(c.name)}</strong></td>
+              <td class="mono">${esc(c.document_format || 'json')}</td>
+              <td class="mono">${(c.document_count || 0).toLocaleString()}</td>
+              <td>${idxs || '<span class="muted">primary key only</span>'}</td>
+              <td>${texts || '<span class="muted">—</span>'}</td>
+            </tr>
+          `;
+        }).join('')
+      : `<tr><td colspan="5" class="muted">No TreeDB collections inspected.</td></tr>`;
+  } catch (e) {
+    document.getElementById('schemaHealthSummary').textContent = 'Schema health unavailable: ' + e.message;
+  }
+}
+
+function syncRepoSelect(id, repos, mode) {
   const sel = document.getElementById(id);
   if (!sel) return;
   const prev = sel.value;
-  let opts = includeGlobal
-    ? '<option value="">All Scopes</option><option value="global">global</option>'
-    : '<option value="">All Repos</option>';
+  let opts = '';
+  if (mode === 'global_only_first') {
+    opts = '<option value="global">global</option>';
+  } else if (mode === 'with_global') {
+    opts = '<option value="">All Scopes</option><option value="global">global</option>';
+  } else if (mode === 'all_repositories') {
+    opts = '<option value="">All Repositories</option>';
+  } else {
+    opts = '<option value="">All Repos</option>';
+  }
   opts += (repos || []).map(r => `<option value="${esc(r.name)}">${esc(r.name)}</option>`).join('');
   sel.innerHTML = opts;
-  sel.value = prev;
+  if (id === 'globalRepo') {
+    sel.value = globalRepo;
+  } else {
+    sel.value = prev || globalRepo;
+  }
 }
 
 function render(data) {
@@ -896,55 +1340,76 @@ function render(data) {
   document.getElementById('navRepos').classList.toggle('hidden', standalone);
   document.getElementById('navEvents').classList.toggle('hidden', standalone);
 
+  const scopeTag = globalRepo ? ` · scope: ${globalRepo}` : '';
   if (standalone) {
     document.getElementById('pageTitle').textContent = 'TreeDB Memory & Coordination — Owner Dashboard';
-    document.getElementById('serverMeta').textContent = `mode: memory-serve · health: ${data.overall_health}`;
+    document.getElementById('serverMeta').textContent = `mode: memory-serve · window: ${globalWindow}${scopeTag} · health: ${data.overall_health}`;
   } else {
     document.getElementById('pageTitle').textContent = 'TreeDB Multi-Repo MCP — Owner Dashboard';
     document.getElementById('serverMeta').textContent =
-      `default: ${data.default_repo || 'none'} · idle TTL: ${data.repo_idle_ttl || '14d'} · GPU queue: ${qLen} · health: ${data.overall_health}`;
+      `default: ${data.default_repo || 'none'} · window: ${globalWindow}${scopeTag} · GPU queue: ${qLen} · health: ${data.overall_health}`;
   }
+
+  document.getElementById('sessionsHeading').textContent =
+    `Active Agents & Sessions (${globalWindow === 'all' ? 'All Time' : 'Last ' + globalWindow}${globalRepo ? ' · ' + globalRepo : ''})`;
 
   const ov = data.overview || {};
   const ms = data.memory_summary || {};
   const ls = data.lease_summary || {};
   const mgs = data.messages_summary || {};
   const diskGiB = (Number(data.total_disk_mib || 0) / 1024).toFixed(2);
+  const winLabel = globalWindow === 'all' ? 'All' : globalWindow;
 
   let kpis = `
-    <div class="kpi"><div class="label">Active Agents</div><div class="val">${ov.active_agents_15m || 0}</div><div class="hint">${ov.active_agents_24h || 0} in last 24h</div></div>
+    <div class="kpi"><div class="label">Active Agents</div><div class="val">${ov.active_agents_15m || 0}</div><div class="hint">${ov.active_agents_24h || 0} in ${winLabel}</div></div>
     <div class="kpi"><div class="label">Active Leases</div><div class="val">${ls.active_count || 0}</div><div class="hint">${ls.stale_count || 0} stale · ${ls.total_count || 0} total</div></div>
     <div class="kpi"><div class="label">Agent Messages</div><div class="val">${mgs.total_count || 0}</div><div class="hint">${mgs.unacked_count || 0} unacked · ${mgs.urgent_count || 0} urgent</div></div>
-    <div class="kpi"><div class="label">Agent Turns (24h)</div><div class="val">${ov.turns_24h || 0}</div><div class="hint">${(data.sessions || []).length} active session(s)</div></div>
+    <div class="kpi"><div class="label">Agent Turns (${winLabel})</div><div class="val">${ov.turns_24h || 0}</div><div class="hint">${(data.sessions || []).length} active session(s)</div></div>
     <div class="kpi"><div class="label">Agent Memories</div><div class="val">${ms.total || 0}</div><div class="hint">${ms.verified_count || 0} verified · ${ms.stale_count || 0} stale drift</div></div>
   `;
   if (!standalone) {
     kpis += `
-      <div class="kpi"><div class="label">MCP Queries (24h)</div><div class="val">${ov.queries_24h || 0}</div><div class="hint">err ${(ov.error_rate_pct_24h || 0).toFixed(1)}% · p50 ${ov.p50_latency_ms_24h || 0}ms</div></div>
+      <div class="kpi"><div class="label">MCP Queries (${winLabel})</div><div class="val">${ov.queries_24h || 0}</div><div class="hint">err ${(ov.error_rate_pct_24h || 0).toFixed(1)}% · p50 ${ov.p50_latency_ms_24h || 0}ms / p95 ${ov.p95_latency_ms_24h || 0}ms</div></div>
       <div class="kpi"><div class="label">Mounted Repos</div><div class="val">${data.repo_count || 0}</div><div class="hint">${diskGiB} GiB · ${qLen ? qLen + ' GPU queued' : 'settled'}</div></div>
     `;
   }
   document.getElementById('kpiStrip').innerHTML = kpis;
 
-  // Populate repo filter dropdowns
+  // Populate repo & tool filter dropdowns
   const repos = data.repos || [];
-  syncRepoSelect('turnFilterRepo', repos, false);
-  syncRepoSelect('leaseFilterRepo', repos, false);
-  syncRepoSelect('msgFilterRepo', repos, false);
-  syncRepoSelect('memFilterRepo', repos, true);
+  syncRepoSelect('globalRepo', repos, 'all_repositories');
+  syncRepoSelect('turnFilterRepo', repos, '');
+  syncRepoSelect('evFilterRepo', repos, '');
+  syncRepoSelect('leaseFilterRepo', repos, '');
+  syncRepoSelect('msgFilterRepo', repos, '');
+  syncRepoSelect('memFilterRepo', repos, 'with_global');
+  syncRepoSelect('memNewRepo', repos, 'global_only_first');
+
+  const toolSel = document.getElementById('evFilterTool');
+  const prevTool = toolSel.value;
+  const tools = (ov.tool_breakdown || []).map(t => t.tool);
+  toolSel.innerHTML = '<option value="">All Tools</option>' + tools.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('');
+  toolSel.value = prevTool;
+
+  renderToolBreakdown(ov.tool_breakdown || []);
 
   if (!standalone) {
     const ttlDays = Number(data.repo_idle_days || 14);
     document.getElementById('reposBody').innerHTML = repos.map(r => {
       const sha = (r.indexed_sha || r.head_sha || '—').slice(0, 10);
       const lag = r.lag_unknown ? '?' : (r.lag_commits || 0);
+      const isFocused = globalRepo && globalRepo.toLowerCase() === r.name.toLowerCase();
       let ret = r.pinned
         ? `<span class="badge b-green">pinned</span>`
         : `<span class="badge b-gray">evicts in ${Math.max(0, ttlDays - Number(r.idle_days || 0)).toFixed(1)}d</span>`;
       if (r.added_by) ret += `<div class="mono muted" style="font-size:11px">by ${esc(r.added_by)}</div>`;
       return `
-        <tr>
-          <td><strong>${esc(r.name)}</strong><div class="mono muted" style="font-size:11px">${esc(r.repo_dir)}</div></td>
+        <tr class="${isFocused ? 'focused-row' : ''}">
+          <td>
+            <a href="#" data-repo="${esc(r.name)}" onclick="focusRepo(this.dataset.repo);return false;" style="color:inherit;text-decoration:none"><strong>${esc(r.name)}</strong></a>
+            ${isFocused ? '<span class="badge b-green" style="margin-left:4px">focused</span>' : ''}
+            <div class="mono muted" style="font-size:11px">${esc(r.repo_dir)}</div>
+          </td>
           <td>${healthBadge(r.health)}${r.health_reason ? `<div class="muted" style="font-size:11px;max-width:220px">${esc(r.health_reason)}</div>` : ''}</td>
           <td>${embedCell(r)}</td>
           <td class="mono">${esc(sha)}<div class="muted" style="font-size:11px">lag: ${lag}</div></td>
@@ -954,9 +1419,10 @@ function render(data) {
           <td>${ret}</td>
           <td>
             <div class="actions">
-              <button class="sm" onclick="syncRepo('${esc(r.name)}')">Sync</button>
-              <button class="sm" onclick="pinRepo('${esc(r.name)}', ${!r.pinned})">${r.pinned ? 'Unpin' : 'Pin'}</button>
-              ${data.allow_repo_admin ? `<button class="sm danger" onclick="removeRepo('${esc(r.name)}', ${!!r.pinned})">Remove</button>` : ''}
+              <button class="sm ${isFocused ? 'primary' : ''}" data-repo="${esc(r.name)}" onclick="focusRepo(this.dataset.repo)">${isFocused ? 'Unfocus' : 'Filter'}</button>
+              <button class="sm" data-repo="${esc(r.name)}" onclick="syncRepo(this.dataset.repo)">Sync</button>
+              <button class="sm" data-repo="${esc(r.name)}" data-pinned="${!r.pinned}" onclick="pinRepo(this.dataset.repo, this.dataset.pinned === 'true')">${r.pinned ? 'Unpin' : 'Pin'}</button>
+              ${data.allow_repo_admin ? `<button class="sm danger" data-repo="${esc(r.name)}" data-pinned="${!!r.pinned}" onclick="removeRepo(this.dataset.repo, this.dataset.pinned === 'true')">Remove</button>` : ''}
             </div>
           </td>
         </tr>
@@ -977,36 +1443,7 @@ function render(data) {
           <div class="session-meta">${s.turn_count || 0} turns · ${s.mcp_call_count || 0} calls · ${relTime(s.last_seen_iso)}</div>
         </div>
       `).join('')
-    : `<div class="muted">No active agent sessions in the last 24h.</div>`;
-
-  renderTurns();
-
-  if (!standalone) {
-    const evs = data.recent_events || [];
-    document.getElementById('eventsBody').innerHTML = evs.length
-      ? evs.map(e => {
-          let sig = e.query_preview ? `<span class="mono">${esc(e.query_preview)}</span>` : '<span class="muted">—</span>';
-          const tags = [];
-          if (e.zero_hits) tags.push('<span class="badge b-amber">zero-hit</span>');
-          if (e.truncated) tags.push('<span class="badge b-gray">truncated</span>');
-          if (e.fallback_note) tags.push(`<span class="badge b-blue" title="${esc(e.fallback_note)}">fallback</span>`);
-          if (tags.length) sig += `<div style="margin-top:2px;display:flex;gap:4px">${tags.join('')}</div>`;
-          return `
-          <tr>
-            <td class="mono muted" style="white-space:nowrap">${relTime(e.created_at_iso)}</td>
-            <td class="mono"><strong>${esc(e.tool)}</strong></td>
-            <td class="mono">${esc(e.repo || (e.repos && e.repos.join(', ')) || 'all')}</td>
-            <td>${sig}</td>
-            <td class="mono muted">${esc(e.agent_id || '—')}</td>
-            <td class="mono muted">${esc(e.mode || '—')}</td>
-            <td class="mono">${e.hits || 0}</td>
-            <td class="mono">${e.latency_ms || 0}ms</td>
-            <td>${e.is_error ? `<span class="badge b-red" title="${esc(e.error_msg)}">error</span>` : `<span class="badge b-green">ok</span>`}</td>
-          </tr>
-        `;
-        }).join('')
-      : `<tr><td colspan="9" class="muted">No MCP tool calls logged yet.</td></tr>`;
-  }
+    : `<div class="muted">No active agent sessions in this scope/window.</div>`;
 }
 
 function verBadge(v) {
@@ -1016,12 +1453,14 @@ function verBadge(v) {
 
 async function loadMemories() {
   const params = new URLSearchParams();
-  const repo = document.getElementById('memFilterRepo').value;
+  const repo = document.getElementById('memFilterRepo').value || globalRepo;
+  const kind = document.getElementById('memFilterKind').value;
   const tier = document.getElementById('memFilterTier').value;
   const ver = document.getElementById('memFilterVer').value;
   const stale = document.getElementById('memStaleOnly').checked;
   const q = document.getElementById('memSearch').value.trim();
   if (repo) params.set('repo', repo);
+  if (kind) params.set('kind', kind);
   if (tier) params.set('tier', tier);
   if (ver) params.set('verification', ver);
   if (stale) params.set('stale_only', 'true');
@@ -1036,7 +1475,17 @@ async function loadMemories() {
           const badges = [];
           if (m.stale_code_warning) badges.push(`<span class="badge b-amber" title="${esc(m.stale_code_reason || '')}">stale drift${(m.changed_paths && m.changed_paths.length) ? ': ' + esc(m.changed_paths.slice(0,2).join(', ')) : ''}</span>`);
           if (m.injection_warning) badges.push(`<span class="badge b-red">injection signal</span>`);
-          const snippet = (m.body || '').length > 180 ? m.body.slice(0, 180) + '…' : (m.body || '');
+          const fullBody = m.body || '';
+          const snippet = fullBody.length > 180 ? fullBody.slice(0, 180) + '…' : fullBody;
+          const hasDetails = fullBody.length > 180 || (m.linked_paths && m.linked_paths.length) || (m.linked_symbols && m.linked_symbols.length);
+          const detailsHtml = hasDetails ? `
+            <details>
+              <summary>Inspect full memory &amp; anchors</summary>
+              <div style="white-space:pre-wrap;margin-top:4px;font-size:12px">${esc(fullBody)}</div>
+              ${(m.linked_paths && m.linked_paths.length) ? `<div style="margin-top:4px">${m.linked_paths.map(p => `<span class="path-chip">${esc(p)}</span>`).join('')}</div>` : ''}
+              ${(m.linked_symbols && m.linked_symbols.length) ? `<div class="mono muted" style="font-size:11px;margin-top:3px">symbols: ${esc(m.linked_symbols.join(', '))}</div>` : ''}
+              ${m.linked_commit_sha ? `<div class="mono muted" style="font-size:11px;margin-top:2px">commit: ${esc(m.linked_commit_sha.slice(0, 12))}</div>` : ''}
+            </details>` : '';
           return `
             <tr>
               <td class="mono"><strong>${esc(m.repo || 'global')}</strong><div class="muted" style="font-size:11px">${esc(m.namespace || '')}</div></td>
@@ -1046,12 +1495,13 @@ async function loadMemories() {
                 <div><strong>${esc(m.title || m.id)}</strong></div>
                 <div class="muted" style="font-size:12px;margin-top:2px">${esc(snippet)}</div>
                 ${badges.length ? `<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">${badges.join('')}</div>` : ''}
+                ${detailsHtml}
               </td>
               <td class="mono muted" style="white-space:nowrap">${relTime(m.updated_at)}</td>
               <td>
                 <div class="actions">
-                  ${m.verification_status !== 'owner_confirmed' ? `<button class="sm" onclick="verifyMemory('${esc(m.repo || 'global')}', '${esc(m.id)}')">Verify</button>` : ''}
-                  <button class="sm danger" onclick="invalidateMemory('${esc(m.repo || 'global')}', '${esc(m.id)}')">Invalidate</button>
+                  ${m.verification_status !== 'owner_confirmed' ? `<button class="sm" data-repo="${esc(m.repo || 'global')}" data-id="${esc(m.id)}" onclick="verifyMemory(this.dataset.repo, this.dataset.id)">Verify</button>` : ''}
+                  <button class="sm danger" data-repo="${esc(m.repo || 'global')}" data-id="${esc(m.id)}" onclick="invalidateMemory(this.dataset.repo, this.dataset.id)">Invalidate</button>
                 </div>
               </td>
             </tr>
@@ -1061,6 +1511,37 @@ async function loadMemories() {
   } catch (e) {
     showMemMsg('Failed to load memories: ' + e.message, false);
   }
+}
+
+async function handleRetainMemory(ev) {
+  ev.preventDefault();
+  const repo = document.getElementById('memNewRepo').value || 'global';
+  const kind = document.getElementById('memNewKind').value || 'decision';
+  const title = document.getElementById('memNewTitle').value.trim();
+  const pathsRaw = document.getElementById('memNewPaths').value.trim();
+  const linked_paths = pathsRaw ? pathsRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+  const body = document.getElementById('memNewBody').value.trim();
+  const btn = document.getElementById('addMemBtn');
+  btn.disabled = true;
+  try {
+    const resp = await fetch('/api/memories/retain', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({repo, kind, title, body, linked_paths, verification_status: 'owner_confirmed'})
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.error || resp.statusText);
+    document.getElementById('memNewTitle').value = '';
+    document.getElementById('memNewBody').value = '';
+    document.getElementById('memNewPaths').value = '';
+    showMemMsg(`Saved memory ${d.id} in ${repo} (owner_confirmed).`, true);
+    await Promise.all([loadDashboard(), loadMemories()]);
+  } catch (e) {
+    showMemMsg('Save failed: ' + e.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+  return false;
 }
 
 async function verifyMemory(repo, id) {
@@ -1096,7 +1577,7 @@ async function invalidateMemory(repo, id) {
 }
 
 async function consolidateMemories(dryRun) {
-  const repo = document.getElementById('memFilterRepo').value || 'global';
+  const repo = document.getElementById('memFilterRepo').value || globalRepo || 'global';
   try {
     const resp = await fetch('/api/memories/consolidate', {
       method: 'POST',
@@ -1113,8 +1594,11 @@ async function consolidateMemories(dryRun) {
 }
 
 async function loadDashboard() {
+  const params = new URLSearchParams();
+  if (globalRepo) params.set('repo', globalRepo);
+  if (globalWindow) params.set('window', globalWindow);
   try {
-    const resp = await fetch('/api/dashboard');
+    const resp = await fetch('/api/dashboard?' + params.toString());
     if (!resp.ok) throw new Error(resp.statusText);
     render(await resp.json());
   } catch (e) {
@@ -1123,8 +1607,22 @@ async function loadDashboard() {
 }
 
 async function refreshAll() {
-  await Promise.all([loadDashboard(), loadLeases(), loadMessages(), loadMemories()]);
+  syncURL();
+  await loadDashboard();
+  await Promise.all([loadLeases(), loadMessages(), loadTurns(), loadEvents(), loadMemories(), loadSchemaHealth()]);
 }
+
+document.addEventListener('keydown', ev => {
+  const tag = (ev.target && ev.target.tagName) || '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+    if (ev.key === 'Escape') ev.target.blur();
+    return;
+  }
+  if (ev.key === 'r') {
+    ev.preventDefault();
+    refreshAll();
+  }
+});
 
 refreshAll();
 setInterval(() => { if (!paused) refreshAll(); }, 10000);

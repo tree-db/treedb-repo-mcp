@@ -287,3 +287,54 @@ func TestLeaseRenewalPathConflictRejected(t *testing.T) {
 		t.Fatalf("expected disjoint HeartbeatLease renewal to succeed, got %+v err=%v", hbOK, err)
 	}
 }
+
+func TestMixedCaseRepoConflictAndMixedCaseInbox(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// Mixed-case repo lease in "snissn/JSONBench" must block overlapping path acquire in "snissn/jsonbench".
+	res1, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "pr:501",
+		Repo:       "snissn/JSONBench",
+		AgentID:    "Agent-Alpha",
+		OwnedPaths: []string{"cmd/bench/"},
+		TTLSec:     120,
+	})
+	if err != nil || !res1.OK || !res1.Acquired {
+		t.Fatalf("acquire mixed-case repo: %+v err=%v", res1, err)
+	}
+	res2, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "pr:502",
+		Repo:       "snissn/jsonbench",
+		AgentID:    "agent-beta",
+		OwnedPaths: []string{"cmd/bench/main.go"},
+		TTLSec:     120,
+	})
+	if err != nil || res2.OK || res2.Conflict != "OVERLAPPING_PATH_LEASE" {
+		t.Fatalf("expected mixed-case OVERLAPPING_PATH_LEASE conflict, got %+v err=%v", res2, err)
+	}
+
+	// Message addressed to "Agent-Alpha" must appear in inbox polled as "agent-alpha".
+	if _, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "Agent-Beta",
+		ToAgentID:   "Agent-Alpha",
+		Repo:        "snissn/JSONBench",
+		Subject:     "Case check",
+		Body:        "Checking case-insensitive indexed inbox.",
+	}); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	inbox, err := svc.Inbox(ctx, InboxOptions{AgentID: "agent-alpha"})
+	if err != nil || inbox.UnreadCount != 1 || len(inbox.Messages) != 1 {
+		t.Fatalf("expected 1 unread message for lowercase agent-alpha, got %+v err=%v", inbox, err)
+	}
+	msgs := svc.ListMessages(ctx, MessageListOptions{Repo: "snissn/jsonbench", AgentID: "agent-alpha"})
+	if len(msgs) != 1 {
+		t.Fatalf("expected ListMessages mixed-case repo+agent hit, got %d", len(msgs))
+	}
+	leases := svc.ListLeases(ctx, LeaseFilter{Repo: "snissn/jsonbench", AgentID: "agent-alpha", Status: "active"})
+	if len(leases) != 1 {
+		t.Fatalf("expected ListLeases mixed-case repo+holder hit, got %d", len(leases))
+	}
+}
