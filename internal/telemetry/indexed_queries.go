@@ -13,14 +13,18 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
-// ToolMetrics summarizes per-tool call volume, reliability, and latency.
+// ToolMetrics summarizes per-tool call volume, reliability, latency, and estimated tokens.
 type ToolMetrics struct {
-	Tool     string `json:"tool"`
-	Count    int    `json:"count"`
-	Errors   int    `json:"errors"`
-	ZeroHits int    `json:"zero_hits"`
-	P50Ms    int64  `json:"p50_ms"`
-	P95Ms    int64  `json:"p95_ms"`
+	Tool            string  `json:"tool"`
+	Count           int     `json:"count"`
+	Errors          int     `json:"errors"`
+	ErrorRatePct    float64 `json:"error_rate_pct"`
+	ZeroHits        int     `json:"zero_hits"`
+	P50Ms           int64   `json:"p50_ms"`
+	P95Ms           int64   `json:"p95_ms"`
+	TotalReqTokens  int64   `json:"total_req_tokens"`
+	TotalRespTokens int64   `json:"total_resp_tokens"`
+	AvgRespTokens   int64   `json:"avg_resp_tokens"`
 }
 
 // SchemaHealthReport exposes live TreeDB collection schemas, indexes, document
@@ -343,12 +347,14 @@ func (c *ControlStore) SchemaHealth() SchemaHealthReport {
 	return rep
 }
 
-// ComputeToolBreakdown summarizes per-tool counts, errors, zero-hits, and p50/p95 latencies.
+// ComputeToolBreakdown summarizes per-tool counts, errors, zero-hits, latencies, and token volume.
 func computeToolBreakdown(events []EventRecord) []ToolMetrics {
 	type acc struct {
 		count    int
 		errors   int
 		zeroHits int
+		reqToks  int64
+		respToks int64
 		lats     []int64
 	}
 	byTool := make(map[string]*acc)
@@ -369,6 +375,8 @@ func computeToolBreakdown(events []EventRecord) []ToolMetrics {
 		if e.ZeroHits {
 			a.zeroHits++
 		}
+		a.reqToks += int64(e.EstReqTokens)
+		a.respToks += int64(e.EstRespTokens)
 		a.lats = append(a.lats, e.LatencyMs)
 	}
 	out := make([]ToolMetrics, 0, len(byTool))
@@ -379,13 +387,23 @@ func computeToolBreakdown(events []EventRecord) []ToolMetrics {
 			p50 = a.lats[len(a.lats)/2]
 			p95 = a.lats[int(float64(len(a.lats)-1)*0.95)]
 		}
+		var errRate float64
+		var avgResp int64
+		if a.count > 0 {
+			errRate = float64(a.errors) * 100.0 / float64(a.count)
+			avgResp = a.respToks / int64(a.count)
+		}
 		out = append(out, ToolMetrics{
-			Tool:     name,
-			Count:    a.count,
-			Errors:   a.errors,
-			ZeroHits: a.zeroHits,
-			P50Ms:    p50,
-			P95Ms:    p95,
+			Tool:            name,
+			Count:           a.count,
+			Errors:          a.errors,
+			ErrorRatePct:    errRate,
+			ZeroHits:        a.zeroHits,
+			P50Ms:           p50,
+			P95Ms:           p95,
+			TotalReqTokens:  a.reqToks,
+			TotalRespTokens: a.respToks,
+			AvgRespTokens:   avgResp,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {

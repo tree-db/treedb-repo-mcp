@@ -297,6 +297,72 @@
     overflow-x: auto;
     white-space: pre;
   }
+  .tab-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 8px;
+  }
+  .tab-btn {
+    font-size: 12px;
+    padding: 4px 10px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--ink);
+  }
+  .tab-btn.active {
+    background: var(--blue);
+    border-color: var(--blue);
+    color: #fff;
+  }
+  .analytics-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .call-inspector {
+    margin-top: 6px;
+    padding: 8px 10px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    font-size: 12px;
+  }
+  .payload-pre {
+    margin: 4px 0 0;
+    padding: 6px 8px;
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    font-family: var(--mono);
+    font-size: 11px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 200px;
+    overflow-y: auto;
+  }
+  .trace-box {
+    margin-top: 10px;
+    border: 1px solid var(--blue);
+    border-radius: 6px;
+    background: #fff;
+    overflow: hidden;
+  }
+  .trace-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    background: var(--blue-bg);
+    color: var(--blue);
+    font-size: 12px;
+    font-weight: 700;
+  }
   details summary { cursor: pointer; font-size: 11px; color: var(--blue); font-family: var(--mono); margin-top: 3px; }
   .hidden { display: none; }
 </style>
@@ -397,7 +463,7 @@
     <div class="agent-partition is-active" id="activeAgentsPartition">
       <div class="partition-bar">
         <span><span class="dot live" style="margin-right:6px"></span>Active Now <span class="badge b-green" id="activeAgentsCountBadge" style="margin-left:4px">0</span></span>
-        <span class="partition-hint" id="activeAgentsHint">Working turns, active leases, and live push streams</span>
+        <span class="partition-hint" id="activeAgentsHint">Autonomous task runs (including CI/timer waits), active leases, and live push streams</span>
       </div>
       <div class="table-wrap">
         <table>
@@ -420,7 +486,7 @@
     <div class="agent-partition is-inactive" id="inactiveAgentsPartition">
       <div class="partition-bar">
         <span><span class="dot" style="margin-right:6px"></span>Inactive / Recent <span class="badge b-gray" id="inactiveAgentsCountBadge" style="margin-left:4px">0</span></span>
-        <span class="partition-hint">Turn ended or disconnected &middot; pushed messages queue for piggyback delivery on next turn</span>
+        <span class="partition-hint">Task/run finished, idle, or disconnected &middot; pushed messages queue for piggyback delivery on next call</span>
       </div>
       <div class="table-wrap">
         <table>
@@ -632,12 +698,15 @@
 
   <section id="eventsSection">
     <div class="sec-head">
-      <h2>Recent MCP Tool Calls</h2>
+      <h2>MCP Tool Call Analytics &amp; Sessions</h2>
       <div class="filters">
         <select id="evFilterTool" onchange="loadEvents()"><option value="">All Tools</option></select>
         <select id="evFilterRepo" onchange="loadEvents()"><option value="">All Repos</option></select>
-        <input id="evFilterAgent" type="text" placeholder="Filter agent…" oninput="debouncedLoadEvents()" style="width:120px" />
-        <input id="evFilterQ" type="text" placeholder="Search query / error…" oninput="debouncedLoadEvents()" style="width:165px" />
+        <select id="evFilterClient" onchange="loadEvents();loadToolSessions()"><option value="">All Clients</option></select>
+        <select id="evFilterModel" onchange="loadEvents();loadToolSessions()"><option value="">All Models</option></select>
+        <select id="evFilterErrType" onchange="loadEvents()"><option value="">All Error Types</option></select>
+        <input id="evFilterAgent" type="text" placeholder="Filter agent…" oninput="debouncedLoadEvents()" style="width:115px" />
+        <input id="evFilterQ" type="text" placeholder="Search query / args / error…" oninput="debouncedLoadEvents()" style="width:165px" />
         <select id="evFilterLat" onchange="loadEvents()">
           <option value="">Any Latency</option>
           <option value="20">&ge; 20ms</option>
@@ -653,24 +722,150 @@
         <button class="sm" type="button" onclick="exportEventsCSV()">Export CSV</button>
       </div>
     </div>
+
+    <div class="tab-bar" role="tablist" aria-label="Tool call analytics views">
+      <button type="button" class="tab-btn active" id="tabBtnCalls" onclick="switchAnalyticsTab('calls')">Call Log &amp; Inspector</button>
+      <button type="button" class="tab-btn" id="tabBtnHealth" onclick="switchAnalyticsTab('health')">Tool Health &amp; Latency</button>
+      <button type="button" class="tab-btn" id="tabBtnFailures" onclick="switchAnalyticsTab('failures')">Failure Groups <span class="badge b-red" id="failureGroupsBadge" style="margin-left:4px;display:none">0</span></button>
+      <button type="button" class="tab-btn" id="tabBtnClients" onclick="switchAnalyticsTab('clients')">Clients &amp; Models</button>
+      <button type="button" class="tab-btn" id="tabBtnSessions" onclick="switchAnalyticsTab('sessions')">Call-by-Call Sessions</button>
+    </div>
+
     <div class="chip-strip" id="toolBreakdownStrip"></div>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Time</th>
-            <th>Tool</th>
-            <th>Repo</th>
-            <th>Query / Signal</th>
-            <th>Agent</th>
-            <th>Mode</th>
-            <th>Hits</th>
-            <th>Latency</th>
-            <th>Result</th>
-          </tr>
-        </thead>
-        <tbody id="eventsBody"></tbody>
-      </table>
+
+    <div id="analyticsTabCalls">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Tool</th>
+              <th>Repo</th>
+              <th>Query / Call Inspector</th>
+              <th>Client / Model / Agent</th>
+              <th>Hits</th>
+              <th>Est. Tokens</th>
+              <th>Latency</th>
+              <th>Result</th>
+            </tr>
+          </thead>
+          <tbody id="eventsBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="analyticsTabHealth" class="hidden">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Tool</th>
+              <th>Calls</th>
+              <th>Errors</th>
+              <th>Error %</th>
+              <th>Zero-Hit %</th>
+              <th>p50 Latency</th>
+              <th>p95 Latency</th>
+              <th>Avg Resp Tokens</th>
+              <th>Total Est. Tokens</th>
+            </tr>
+          </thead>
+          <tbody id="toolHealthBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="analyticsTabFailures" class="hidden">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Error Type</th>
+              <th>Tool</th>
+              <th>Count</th>
+              <th>Last Seen</th>
+              <th>Exact Error Messages &amp; Occurrences</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="failureGroupsBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="analyticsTabClients" class="hidden">
+      <div class="analytics-grid">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Client / Harness</th>
+                <th>Calls</th>
+                <th>Error %</th>
+                <th>p50 / p95</th>
+                <th>Est. Tokens</th>
+                <th>Models</th>
+              </tr>
+            </thead>
+            <tbody id="clientsBody"></tbody>
+          </table>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Model</th>
+                <th>Calls</th>
+                <th>Error %</th>
+                <th>p50 / p95</th>
+                <th>Est. Tokens</th>
+              </tr>
+            </thead>
+            <tbody id="modelsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div id="analyticsTabSessions" class="hidden">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Session / Conversation</th>
+              <th>Client / Model / Agent</th>
+              <th>Repos &amp; Tools</th>
+              <th>Calls / Errors</th>
+              <th>Est. Tokens</th>
+              <th>Duration / Last Seen</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="toolSessionsBody"></tbody>
+        </table>
+      </div>
+      <div id="sessionTraceBox" class="trace-box hidden">
+        <div class="trace-head">
+          <span id="sessionTraceTitle">Session Trace</span>
+          <button type="button" class="sm" onclick="closeSessionTrace()">Close Trace</button>
+        </div>
+        <div class="table-wrap" style="border:none;border-radius:0">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Time</th>
+                <th>Tool &amp; Args / Response</th>
+                <th>Repo</th>
+                <th>Tokens</th>
+                <th>Duration</th>
+                <th>Result</th>
+              </tr>
+            </thead>
+            <tbody id="sessionTraceBody"></tbody>
+          </table>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -1068,7 +1263,7 @@ async function loadAgents() {
 }
 
 function renderAgentRow(a) {
-  const meta = [a.host || '', a.client || '', a.session_id ? a.session_id.slice(0, 12) : ''].filter(Boolean).join(' · ');
+  const meta = [a.host || '', a.client || '', a.model || '', a.session_id ? a.session_id.slice(0, 12) : ''].filter(Boolean).join(' · ');
   const leasesBadges = [];
   if (a.active_lease_count > 0) leasesBadges.push(`<span class="badge b-green">${a.active_lease_count} active lease</span>`);
   if (a.stale_lease_count > 0) leasesBadges.push(`<span class="badge b-amber">${a.stale_lease_count} stale</span>`);
@@ -1076,6 +1271,10 @@ function renderAgentRow(a) {
     const cls = a.urgent_unread_count > 0 ? 'b-red' : 'b-blue';
     leasesBadges.push(`<span class="badge ${cls}">${a.unread_count} unread${a.urgent_unread_count ? ' (' + a.urgent_unread_count + ' urgent)' : ''}</span>`);
   }
+  const hasTok = Number(a.token_total || 0) > 0 || Number(a.token_input_total || 0) > 0;
+  const tokLine = hasTok
+    ? `<div class="mono" style="font-size:11px;margin-top:3px"><span class="badge ${Number(a.token_cache_hit_pct || 0) >= 60 ? 'b-green' : (Number(a.token_cache_hit_pct || 0) >= 25 ? 'b-blue' : 'b-amber')}">cache ${Number(a.token_cache_hit_pct || 0).toFixed(1)}%</span> <span class="muted">${fmtTokens(a.token_total || (Number(a.token_input_total || 0) + Number(a.token_output_total || 0)))} tok (${fmtTokens(a.token_cache_read || 0)} cached / ${fmtTokens(a.token_output_total || 0)} out${a.llm_calls ? ' · ' + a.llm_calls + ' LLM' : ''})</span></div>`
+    : '';
   const pushHint = a.push_connected
     ? `Instant live push (${(a.push_transports || ['sse']).join('+')})`
     : (a.delivery_channel === 'piggyback' ? 'Piggyback push on next MCP call' : 'Queued in inbox');
@@ -1098,8 +1297,9 @@ function renderAgentRow(a) {
       <td>
         ${a.summary ? `<div>${esc(a.summary)}</div>` : '<div class="muted">—</div>'}
         <div class="mono muted" style="font-size:11px;margin-top:2px">
-          ${a.status ? esc(a.status) : ''}${a.last_tool ? ' · last: ' + esc(a.last_tool) : ''}${(a.turn_count || a.call_count) ? ` · ${a.turn_count || 0} turns / ${a.call_count || 0} calls` : ''}
+          ${a.status ? esc(a.status) : ''}${a.last_tool ? ' · last: ' + esc(a.last_tool) : ''}${(a.turn_count || a.call_count) ? ` · ${a.turn_count || 0} checkpoints / ${a.call_count || 0} calls` : ''}
         </div>
+        ${tokLine}
       </td>
       <td>
         ${leasesBadges.length ? `<div style="display:flex;gap:4px;flex-wrap:wrap">${leasesBadges.join('')}</div>` : '<span class="muted">—</span>'}
@@ -1130,12 +1330,12 @@ function renderAgentsTable(agents) {
   document.getElementById('activeAgentsCountBadge').textContent = String(active.length);
   document.getElementById('activeAgentsHint').textContent = liveCount > 0
     ? `${liveCount} live SSE/wait push stream(s) connected`
-    : 'Working turns, active leases, and live push streams';
+    : 'Autonomous task runs (including CI/timer waits), active leases, and live push streams';
   document.getElementById('inactiveAgentsCountBadge').textContent = String(inactive.length);
 
   document.getElementById('activeAgentsBody').innerHTML = active.length
     ? active.map(renderAgentRow).join('')
-    : `<tr><td colspan="7" class="muted">No agents currently active in this scope. Agents become active automatically on turn start (<code>register_turn status="working"</code>), MCP work calls, active leases, or <code>treedb-repo-mcp agent watch</code>.</td></tr>`;
+    : `<tr><td colspan="7" class="muted">No agents currently active in this scope. Agents become active automatically via zero-token harness hooks, task-start checkpoints (<code>register_turn status="working"</code>), MCP work calls, active leases, or <code>treedb-repo-mcp agent watch</code>.</td></tr>`;
 
   document.getElementById('inactiveAgentsBody').innerHTML = inactive.length
     ? inactive.map(renderAgentRow).join('')
@@ -1592,10 +1792,40 @@ function renderTurnsTable(turns) {
 
 // --- Server-Side Indexed MCP Tool Calls ---
 
+let activeAnalyticsTab = 'calls';
+let toolDescriptions = {};
+
+function switchAnalyticsTab(tab) {
+  activeAnalyticsTab = tab;
+  const map = {
+    calls: ['analyticsTabCalls', 'tabBtnCalls'],
+    health: ['analyticsTabHealth', 'tabBtnHealth'],
+    failures: ['analyticsTabFailures', 'tabBtnFailures'],
+    clients: ['analyticsTabClients', 'tabBtnClients'],
+    sessions: ['analyticsTabSessions', 'tabBtnSessions'],
+  };
+  Object.keys(map).forEach(k => {
+    const [panelId, btnId] = map[k];
+    document.getElementById(panelId).classList.toggle('hidden', k !== tab);
+    document.getElementById(btnId).classList.toggle('active', k === tab);
+  });
+  if (tab === 'sessions') loadToolSessions();
+}
+
+function fmtTokens(n) {
+  const v = Number(n || 0);
+  if (v >= 1000000) return (v / 1000000).toFixed(1) + 'M';
+  if (v >= 1000) return (v / 1000).toFixed(1) + 'k';
+  return String(v);
+}
+
 function buildEventsQueryParams() {
   const params = new URLSearchParams();
   const tool = document.getElementById('evFilterTool').value;
   const repo = document.getElementById('evFilterRepo').value || globalRepo;
+  const client = document.getElementById('evFilterClient').value;
+  const model = document.getElementById('evFilterModel').value;
+  const errType = document.getElementById('evFilterErrType').value;
   const agent = document.getElementById('evFilterAgent').value.trim();
   const q = document.getElementById('evFilterQ').value.trim();
   const lat = document.getElementById('evFilterLat').value;
@@ -1603,6 +1833,9 @@ function buildEventsQueryParams() {
   const zh = document.getElementById('evZeroHitsOnly').checked;
   if (tool) params.set('tool', tool);
   if (repo) params.set('repo', repo);
+  if (client) params.set('client_name', client);
+  if (model) params.set('model', model);
+  if (errType) params.set('error_type', errType);
   if (agent) params.set('agent_id', agent);
   if (q) params.set('q', q);
   if (lat) params.set('min_latency_ms', lat);
@@ -1634,8 +1867,29 @@ function exportEventsCSV() {
 function selectToolFilter(tool) {
   const sel = document.getElementById('evFilterTool');
   sel.value = (sel.value === tool) ? '' : tool;
+  switchAnalyticsTab('calls');
   loadEvents();
   if (state && state.overview) renderToolBreakdown(state.overview.tool_breakdown || []);
+}
+
+function filterFailureGroup(tool, errType) {
+  document.getElementById('evFilterTool').value = tool || '';
+  document.getElementById('evFilterErrType').value = errType || '';
+  document.getElementById('evErrorsOnly').checked = true;
+  switchAnalyticsTab('calls');
+  loadEvents();
+}
+
+function filterByClient(clientName) {
+  document.getElementById('evFilterClient').value = clientName || '';
+  switchAnalyticsTab('calls');
+  loadEvents();
+}
+
+function filterByModel(modelName) {
+  document.getElementById('evFilterModel').value = modelName || '';
+  switchAnalyticsTab('calls');
+  loadEvents();
 }
 
 function renderToolBreakdown(tools) {
@@ -1643,6 +1897,7 @@ function renderToolBreakdown(tools) {
   const activeTool = document.getElementById('evFilterTool').value;
   if (!tools.length) {
     strip.innerHTML = '';
+    document.getElementById('toolHealthBody').innerHTML = `<tr><td colspan="9" class="muted">No tool calls recorded in this scope/window.</td></tr>`;
     return;
   }
   strip.innerHTML = tools.slice(0, 12).map(t => `
@@ -1650,10 +1905,225 @@ function renderToolBreakdown(tools) {
       <strong>${esc(t.tool)}</strong>
       <span>${t.count}x</span>
       <span class="muted">p50 ${t.p50_ms}ms / p95 ${t.p95_ms}ms</span>
+      ${t.total_resp_tokens ? `<span class="muted">~${fmtTokens(t.total_resp_tokens)} tok</span>` : ''}
       ${t.errors ? `<span class="badge b-red">${t.errors} err</span>` : ''}
       ${t.zero_hits ? `<span class="badge b-amber">${t.zero_hits} 0-hit</span>` : ''}
     </button>
   `).join('');
+
+  document.getElementById('toolHealthBody').innerHTML = tools.map(t => {
+    const zhPct = t.count > 0 ? (t.zero_hits * 100 / t.count).toFixed(1) : '0.0';
+    const errPct = Number(t.error_rate_pct || 0).toFixed(1);
+    const totalTok = Number(t.total_req_tokens || 0) + Number(t.total_resp_tokens || 0);
+    const desc = toolDescriptions[t.tool] || '';
+    return `
+      <tr>
+        <td>
+          <a href="#" data-tool="${esc(t.tool)}" onclick="selectToolFilter(this.dataset.tool);return false;" class="mono"><strong>${esc(t.tool)}</strong></a>
+          ${desc ? `<div class="muted" style="font-size:11px;max-width:360px">${esc(desc.slice(0, 110))}${desc.length > 110 ? '…' : ''}</div>` : ''}
+        </td>
+        <td class="mono">${t.count}</td>
+        <td class="mono">${t.errors ? `<span class="badge b-red">${t.errors}</span>` : '0'}</td>
+        <td class="mono">${errPct}%</td>
+        <td class="mono">${zhPct}%</td>
+        <td class="mono">${t.p50_ms || 0}ms</td>
+        <td class="mono">${t.p95_ms || 0}ms</td>
+        <td class="mono">~${fmtTokens(t.avg_resp_tokens || 0)}</td>
+        <td class="mono">~${fmtTokens(totalTok)}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderFailureGroups(groups) {
+  const badge = document.getElementById('failureGroupsBadge');
+  const totalErrs = (groups || []).reduce((acc, g) => acc + (g.count || 0), 0);
+  badge.textContent = String(totalErrs);
+  badge.style.display = totalErrs > 0 ? '' : 'none';
+
+  const tbody = document.getElementById('failureGroupsBody');
+  if (!groups || !groups.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="muted">Zero tool errors in this scope/window.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = groups.map(g => {
+    const recents = (g.recent_errors || []).map(r =>
+      `<div class="mono" style="font-size:11px;margin-top:3px">[${esc(relTime(r.created_at_iso))}] ${esc(r.repo || '—')} · ${esc(r.client_name || r.agent_id || '—')}: ${esc(r.error_msg)}</div>`
+    ).join('');
+    return `
+      <tr>
+        <td><span class="badge b-red">${esc(g.error_type || 'internal_error')}</span></td>
+        <td class="mono"><strong>${esc(g.tool)}</strong></td>
+        <td class="mono"><strong>${g.count}</strong></td>
+        <td class="mono muted" style="white-space:nowrap">${relTime(g.last_seen_iso)}</td>
+        <td>
+          <div class="mono" style="font-size:12px">${esc(g.sample_error || '')}</div>
+          ${recents ? `<details><summary>Show ${g.recent_errors.length} recent occurrence(s)</summary>${recents}</details>` : ''}
+        </td>
+        <td>
+          <button type="button" class="sm" data-tool="${esc(g.tool)}" data-err="${esc(g.error_type)}" onclick="filterFailureGroup(this.dataset.tool, this.dataset.err)">Inspect</button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderClientsAndModels(clients, models) {
+  const cb = document.getElementById('clientsBody');
+  cb.innerHTML = (clients && clients.length)
+    ? clients.map(c => `
+        <tr>
+          <td>
+            <a href="#" data-client="${esc(c.client_name)}" onclick="filterByClient(this.dataset.client);return false;" class="mono"><strong>${esc(c.client_name)}</strong></a>
+            ${c.client_version ? `<span class="mono muted" style="font-size:11px"> v${esc(c.client_version)}</span>` : ''}
+            ${c.harness ? `<div><span class="badge b-blue">${esc(c.harness)}</span></div>` : ''}
+          </td>
+          <td class="mono">${c.count}</td>
+          <td class="mono">${Number(c.error_rate_pct || 0).toFixed(1)}%</td>
+          <td class="mono">${c.p50_ms || 0} / ${c.p95_ms || 0}ms</td>
+          <td class="mono">~${fmtTokens((c.total_req_tokens || 0) + (c.total_resp_tokens || 0))}</td>
+          <td class="mono muted" style="font-size:11px">${(c.models && c.models.length) ? esc(c.models.join(', ')) : '—'}</td>
+        </tr>
+      `).join('')
+    : `<tr><td colspan="6" class="muted">No client metadata captured in this scope/window yet.</td></tr>`;
+
+  const mb = document.getElementById('modelsBody');
+  mb.innerHTML = (models && models.length)
+    ? models.map(m => `
+        <tr>
+          <td class="mono"><a href="#" data-model="${esc(m.model)}" onclick="filterByModel(this.dataset.model);return false;"><strong>${esc(m.model)}</strong></a></td>
+          <td class="mono">${m.count}</td>
+          <td class="mono">${Number(m.error_rate_pct || 0).toFixed(1)}%</td>
+          <td class="mono">${m.p50_ms || 0} / ${m.p95_ms || 0}ms</td>
+          <td class="mono">~${fmtTokens((m.total_req_tokens || 0) + (m.total_resp_tokens || 0))}</td>
+        </tr>
+      `).join('')
+    : `<tr><td colspan="5" class="muted">No model metadata reported yet (clients report via <code>X-Model</code> header or MCP <code>initialize</code> metadata).</td></tr>`;
+}
+
+async function loadToolSessions() {
+  if (state && state.mode === 'memory-serve') return;
+  const params = new URLSearchParams();
+  const repo = document.getElementById('evFilterRepo').value || globalRepo;
+  const client = document.getElementById('evFilterClient').value;
+  const model = document.getElementById('evFilterModel').value;
+  const agent = document.getElementById('evFilterAgent').value.trim();
+  const q = document.getElementById('evFilterQ').value.trim();
+  if (repo) params.set('repo', repo);
+  if (client) params.set('client', client);
+  if (model) params.set('model', model);
+  if (agent) params.set('agent_id', agent);
+  if (q) params.set('q', q);
+  if (globalWindow && globalWindow !== 'all') params.set('window', globalWindow);
+  try {
+    const resp = await fetch('/api/sessions?' + params.toString());
+    if (!resp.ok) throw new Error(resp.statusText);
+    const data = await resp.json();
+    renderToolSessionsTable(data.sessions || []);
+  } catch (e) {
+    document.getElementById('toolSessionsBody').innerHTML = `<tr><td colspan="7" class="muted">Failed to load sessions: ${esc(e.message)}</td></tr>`;
+  }
+}
+
+function renderToolSessionsTable(sessions) {
+  const tbody = document.getElementById('toolSessionsBody');
+  if (!sessions.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted">No grouped tool-call sessions in this scope/window.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = sessions.map(s => {
+    const who = [s.client_name ? (s.client_name + (s.client_version ? ' v' + s.client_version : '')) : '', s.harness || '', s.model || '', s.agent_id || ''].filter(Boolean).join(' · ');
+    const tok = Number(s.total_req_tokens || 0) + Number(s.total_resp_tokens || 0);
+    return `
+      <tr>
+        <td class="mono">
+          <strong>${esc(s.session_id.slice(0, 28))}</strong>
+          ${s.transport_session_id && s.transport_session_id !== s.session_id ? `<div class="muted" style="font-size:11px">mcp: ${esc(s.transport_session_id.slice(0, 18))}</div>` : ''}
+        </td>
+        <td class="mono" style="font-size:12px">${esc(who || '—')}</td>
+        <td class="mono" style="font-size:11px">
+          <div>${esc((s.repos && s.repos.length) ? s.repos.slice(0, 3).join(', ') : '—')}</div>
+          <div class="muted">${esc((s.tools || []).slice(0, 4).join(', '))}</div>
+        </td>
+        <td class="mono">
+          ${s.call_count} calls
+          ${s.error_count ? `<span class="badge b-red" style="margin-left:4px">${s.error_count} err</span>` : ''}
+          ${s.zero_hit_count ? `<span class="badge b-amber" style="margin-left:4px">${s.zero_hit_count} 0-hit</span>` : ''}
+        </td>
+        <td class="mono">~${fmtTokens(tok)}</td>
+        <td class="mono muted" style="white-space:nowrap">
+          ${s.total_duration_ms || 0}ms total
+          <div style="font-size:11px">${relTime(s.last_seen_iso)}</div>
+        </td>
+        <td>
+          <button type="button" class="sm secondary" data-sid="${esc(s.session_id)}" onclick="inspectSessionCalls(this.dataset.sid)">Inspect Calls</button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function inspectSessionCalls(sid) {
+  const box = document.getElementById('sessionTraceBox');
+  const tbody = document.getElementById('sessionTraceBody');
+  document.getElementById('sessionTraceTitle').textContent = `Session Call-by-Call Trace: ${sid}`;
+  box.classList.remove('hidden');
+  tbody.innerHTML = `<tr><td colspan="7" class="muted">Loading chronological calls…</td></tr>`;
+  try {
+    const resp = await fetch('/api/sessions/calls?session_id=' + encodeURIComponent(sid));
+    if (!resp.ok) throw new Error(resp.statusText);
+    const data = await resp.json();
+    const calls = data.calls || [];
+    tbody.innerHTML = calls.length
+      ? calls.map((c, idx) => `
+          <tr>
+            <td class="mono muted">${idx + 1}</td>
+            <td class="mono muted" style="white-space:nowrap" title="${esc(c.created_at_iso)}">${relTime(c.created_at_iso)}</td>
+            <td>
+              <div class="mono"><strong>${esc(c.tool)}</strong>${c.query_preview ? ' · ' + esc(c.query_preview) : ''}</div>
+              ${renderCallInspector(c)}
+            </td>
+            <td class="mono">${esc(c.repo || (c.repos && c.repos.join(', ')) || 'all')}</td>
+            <td class="mono" style="white-space:nowrap">~${fmtTokens(c.est_req_tokens || 0)} / ${fmtTokens(c.est_resp_tokens || 0)}</td>
+            <td class="mono">${c.latency_ms || 0}ms</td>
+            <td>${c.is_error ? `<span class="badge b-red">${esc(c.error_type || 'error')}</span>` : `<span class="badge b-green">ok</span>`}</td>
+          </tr>
+        `).join('')
+      : `<tr><td colspan="7" class="muted">No calls found for session ${esc(sid)}.</td></tr>`;
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted">Error loading session calls: ${esc(e.message)}</td></tr>`;
+  }
+}
+
+function closeSessionTrace() {
+  document.getElementById('sessionTraceBox').classList.add('hidden');
+}
+
+function renderCallInspector(e) {
+  const desc = toolDescriptions[e.tool] || '';
+  const hasDetail = e.args_sanitized || e.response_preview || e.error_msg || e.user_agent || e.session_id || desc;
+  if (!hasDetail) return '';
+  const metaParts = [
+    e.session_id ? 'session=' + e.session_id : '',
+    e.transport_session_id && e.transport_session_id !== e.session_id ? 'mcp_session=' + e.transport_session_id : '',
+    e.client_name ? 'client=' + e.client_name + (e.client_version ? '@' + e.client_version : '') : '',
+    e.harness ? 'harness=' + e.harness : '',
+    e.model ? 'model=' + e.model : '',
+    e.user_agent ? 'ua=' + e.user_agent : '',
+    (e.request_bytes || e.response_bytes) ? `bytes=${e.request_bytes || 0} in / ${e.response_bytes || 0} out` : '',
+  ].filter(Boolean).join(' · ');
+  return `
+    <details>
+      <summary>Inspect call</summary>
+      <div class="call-inspector">
+        ${desc ? `<div class="muted" style="margin-bottom:4px"><strong>Tool:</strong> ${esc(desc)}</div>` : ''}
+        ${metaParts ? `<div class="mono muted" style="font-size:11px;margin-bottom:4px">${esc(metaParts)}</div>` : ''}
+        ${e.args_sanitized ? `<div><strong>Sanitized Arguments</strong><pre class="payload-pre">${esc(e.args_sanitized)}</pre></div>` : ''}
+        ${e.response_preview ? `<div style="margin-top:6px"><strong>Response Preview</strong><pre class="payload-pre">${esc(e.response_preview)}</pre></div>` : ''}
+        ${e.error_msg ? `<div style="margin-top:6px"><strong>Error (${esc(e.error_type || 'error')})</strong><pre class="payload-pre" style="border-color:var(--red);color:var(--red)">${esc(e.error_msg)}</pre></div>` : ''}
+      </div>
+    </details>
+  `;
 }
 
 function renderEventsTable(evs) {
@@ -1666,17 +2136,26 @@ function renderEventsTable(evs) {
         if (e.truncated) tags.push('<span class="badge b-gray">truncated</span>');
         if (e.fallback_note) tags.push(`<span class="badge b-blue" title="${esc(e.fallback_note)}">fallback</span>`);
         if (tags.length) sig += `<div style="margin-top:2px;display:flex;gap:4px">${tags.join('')}</div>`;
+        sig += renderCallInspector(e);
+        const who = [
+          e.client_name ? (e.client_name + (e.harness && e.harness !== e.client_name ? ' (' + e.harness + ')' : '')) : (e.harness || ''),
+          e.model || '',
+          e.agent_id || '',
+        ].filter(Boolean);
+        const tokStr = (e.est_req_tokens || e.est_resp_tokens)
+          ? `~${fmtTokens(e.est_req_tokens || 0)} / ${fmtTokens(e.est_resp_tokens || 0)}`
+          : '—';
         return `
         <tr>
           <td class="mono muted" style="white-space:nowrap" title="${esc(e.created_at_iso)}">${relTime(e.created_at_iso)}</td>
-          <td class="mono"><strong>${esc(e.tool)}</strong></td>
+          <td class="mono"><strong>${esc(e.tool)}</strong>${e.mode ? `<div class="muted" style="font-size:11px">${esc(e.mode)}</div>` : ''}</td>
           <td class="mono">${esc(e.repo || (e.repos && e.repos.join(', ')) || 'all')}</td>
           <td>${sig}</td>
-          <td class="mono muted">${esc(e.agent_id || '—')}</td>
-          <td class="mono muted">${esc(e.mode || '—')}</td>
+          <td class="mono muted" style="font-size:11px">${who.length ? esc(who.join(' · ')) : '—'}</td>
           <td class="mono">${e.hits || 0}</td>
+          <td class="mono muted" style="white-space:nowrap">${tokStr}</td>
           <td class="mono">${e.latency_ms || 0}ms</td>
-          <td>${e.is_error ? `<span class="badge b-red" title="${esc(e.error_msg)}">error</span>` : `<span class="badge b-green">ok</span>`}</td>
+          <td>${e.is_error ? `<span class="badge b-red" title="${esc(e.error_msg)}">${esc(e.error_type || 'error')}</span>` : `<span class="badge b-green">ok</span>`}</td>
         </tr>
       `;
       }).join('')
@@ -1782,14 +2261,16 @@ function render(data) {
 
   let kpis = `
     <div class="kpi"><div class="label">Active Agents</div><div class="val">${activeCount}</div><div class="hint">${as.push_connected_count || 0} live push · ${inactiveCount} inactive (${winLabel})</div></div>
+    <div class="kpi"><div class="label">Prompt Cache</div><div class="val">${Number(as.token_input_total || 0) > 0 ? Number(as.token_cache_hit_pct || 0).toFixed(1) + '%' : '—'}</div><div class="hint">${Number(as.token_total || 0) > 0 ? fmtTokens(as.token_cache_read || 0) + ' cached / ' + fmtTokens(as.token_total || 0) + ' total tok' : 'populated by harness hooks'}</div></div>
     <div class="kpi"><div class="label">Active Leases</div><div class="val">${ls.active_count || 0}</div><div class="hint">${ls.stale_count || 0} stale · ${ls.total_count || 0} total</div></div>
     <div class="kpi"><div class="label">Agent Messages</div><div class="val">${mgs.total_count || 0}</div><div class="hint">${mgs.unacked_count || 0} unacked · ${mgs.urgent_count || 0} urgent</div></div>
-    <div class="kpi"><div class="label">Agent Turns (${winLabel})</div><div class="val">${ov.turns_24h || 0}</div><div class="hint">${(data.sessions || []).length} active session(s)</div></div>
+    <div class="kpi"><div class="label">Task Checkpoints (${winLabel})</div><div class="val">${ov.turns_24h || 0}</div><div class="hint">${(data.sessions || []).length} active session(s)</div></div>
     <div class="kpi"><div class="label">Agent Memories</div><div class="val">${ms.total || 0}</div><div class="hint">${ms.verified_count || 0} verified · ${ms.stale_count || 0} stale drift</div></div>
   `;
   if (!standalone) {
+    const totalTok = Number(ov.total_req_tokens_24h || 0) + Number(ov.total_resp_tokens_24h || 0);
     kpis += `
-      <div class="kpi"><div class="label">MCP Queries (${winLabel})</div><div class="val">${ov.queries_24h || 0}</div><div class="hint">err ${(ov.error_rate_pct_24h || 0).toFixed(1)}% · p50 ${ov.p50_latency_ms_24h || 0}ms / p95 ${ov.p95_latency_ms_24h || 0}ms</div></div>
+      <div class="kpi"><div class="label">MCP Queries (${winLabel})</div><div class="val">${ov.queries_24h || 0}</div><div class="hint">err ${(ov.error_rate_pct_24h || 0).toFixed(1)}% · p50 ${ov.p50_latency_ms_24h || 0}ms / p95 ${ov.p95_latency_ms_24h || 0}ms${totalTok ? ' · ~' + fmtTokens(totalTok) + ' tok' : ''}</div></div>
       <div class="kpi"><div class="label">Mounted Repos</div><div class="val">${data.repo_count || 0}</div><div class="hint">${diskGiB} GiB · ${qLen ? qLen + ' GPU queued' : 'settled'}</div></div>
     `;
   }
@@ -1820,13 +2301,35 @@ curl -N "${origin}/api/messages/stream?agent_id=my-agent"
 curl -s "${origin}/api/messages/wait?agent_id=my-agent&timeout_sec=25"`;
   }
 
+  toolDescriptions = data.tool_descriptions || {};
+
   const toolSel = document.getElementById('evFilterTool');
   const prevTool = toolSel.value;
   const tools = (ov.tool_breakdown || []).map(t => t.tool);
   toolSel.innerHTML = '<option value="">All Tools</option>' + tools.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('');
   toolSel.value = prevTool;
 
+  const clientSel = document.getElementById('evFilterClient');
+  const prevClient = clientSel.value;
+  const clientNames = (ov.client_breakdown || []).map(c => c.client_name).filter(Boolean);
+  clientSel.innerHTML = '<option value="">All Clients</option>' + clientNames.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+  clientSel.value = prevClient;
+
+  const modelSel = document.getElementById('evFilterModel');
+  const prevModel = modelSel.value;
+  const modelNames = (ov.model_breakdown || []).map(m => m.model).filter(Boolean);
+  modelSel.innerHTML = '<option value="">All Models</option>' + modelNames.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+  modelSel.value = prevModel;
+
+  const errSel = document.getElementById('evFilterErrType');
+  const prevErr = errSel.value;
+  const errTypes = Array.from(new Set((ov.failure_groups || []).map(g => g.error_type).filter(Boolean)));
+  errSel.innerHTML = '<option value="">All Error Types</option>' + errTypes.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('');
+  errSel.value = prevErr;
+
   renderToolBreakdown(ov.tool_breakdown || []);
+  renderFailureGroups(ov.failure_groups || []);
+  renderClientsAndModels(ov.client_breakdown || [], ov.model_breakdown || []);
 
   if (!standalone) {
     const ttlDays = Number(data.repo_idle_days || 14);
@@ -2051,7 +2554,7 @@ async function loadDashboard() {
 async function refreshAll() {
   syncURL();
   await loadDashboard();
-  await Promise.all([loadAgents(), loadLeases(), loadMessages(), loadTurns(), loadEvents(), loadMemories(), loadSchemaHealth()]);
+  await Promise.all([loadAgents(), loadLeases(), loadMessages(), loadTurns(), loadEvents(), loadToolSessions(), loadMemories(), loadSchemaHealth()]);
 }
 
 document.addEventListener('keydown', ev => {

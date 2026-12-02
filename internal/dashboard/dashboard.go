@@ -13,6 +13,7 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
 )
@@ -87,6 +88,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.handleEvents(w, r)
+
+	case "/api/sessions":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleToolCallSessions(w, r)
+
+	case "/api/sessions/calls":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleSessionCalls(w, r)
 
 	case "/api/repos":
 		switch r.Method {
@@ -437,8 +452,9 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		"repo_count":       repoCount,
 		"total_disk_mib":   totalDiskMiB,
 		"backfill_queue":   backfillQueue,
-		"overview":         overview,
-		"agent_summary":    agentSummary,
+		"overview":          overview,
+		"tool_descriptions": mcpserver.ToolDescriptions(),
+		"agent_summary":     agentSummary,
 		"active_agents":    activeAgents,
 		"memory_summary":   memSummary,
 		"lease_summary":    lSum,
@@ -555,6 +571,10 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		Tool:         q.Get("tool"),
 		Repo:         q.Get("repo"),
 		AgentID:      q.Get("agent_id"),
+		SessionID:    q.Get("session_id"),
+		ErrorType:    q.Get("error_type"),
+		ClientName:   q.Get("client_name"),
+		Model:        q.Get("model"),
 		Query:        q.Get("q"),
 		ErrorsOnly:   strings.EqualFold(q.Get("errors_only"), "true"),
 		ZeroHitsOnly: strings.EqualFold(q.Get("zero_hits"), "true"),
@@ -573,16 +593,19 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 		w.Header().Set("Content-Disposition", `attachment; filename="treedb-mcp-events.csv"`)
 		cw := csv.NewWriter(w)
-		_ = cw.Write([]string{"created_at_iso", "tool", "repo", "agent_id", "mode", "hits", "zero_hits", "latency_ms", "is_error", "query_preview", "error_msg"})
+		_ = cw.Write([]string{"created_at_iso", "tool", "repo", "agent_id", "session_id", "client_name", "harness", "model", "mode", "hits", "zero_hits", "latency_ms", "est_req_tokens", "est_resp_tokens", "is_error", "error_type", "query_preview", "error_msg"})
 		for _, e := range events {
 			repo := e.Repo
 			if repo == "" && len(e.Repos) > 0 {
 				repo = strings.Join(e.Repos, ";")
 			}
 			_ = cw.Write([]string{
-				e.CreatedAtISO, e.Tool, repo, e.AgentID, e.Mode,
+				e.CreatedAtISO, e.Tool, repo, e.AgentID, e.SessionID,
+				e.ClientName, e.Harness, e.Model, e.Mode,
 				strconv.Itoa(e.Hits), strconv.FormatBool(e.ZeroHits),
-				strconv.FormatInt(e.LatencyMs, 10), strconv.FormatBool(e.IsError),
+				strconv.FormatInt(e.LatencyMs, 10),
+				strconv.Itoa(e.EstReqTokens), strconv.Itoa(e.EstRespTokens),
+				strconv.FormatBool(e.IsError), e.ErrorType,
 				e.QueryPreview, e.ErrorMsg,
 			})
 		}
@@ -590,6 +613,63 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": events, "count": len(events)})
+}
+
+func (h *Handler) handleToolCallSessions(w http.ResponseWriter, r *http.Request) {
+	if h.md == nil || h.md.ControlStore() == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": []any{}, "count": 0})
+		return
+	}
+	now := time.Now().UTC()
+	q := r.URL.Query()
+	_, winDur := parseWindowParam(q.Get("window"))
+	limit := 50
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 200 {
+			limit = n
+		}
+	}
+	sessions := h.md.ControlStore().ListToolCallSessions(now, winDur, telemetry.ToolCallSessionFilter{
+		Repo:       q.Get("repo"),
+		ClientName: q.Get("client"),
+		Model:      q.Get("model"),
+		AgentID:    q.Get("agent_id"),
+		Query:      q.Get("q"),
+		Limit:      limit,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sessions": sessions,
+		"count":    len(sessions),
+	})
+}
+
+func (h *Handler) handleSessionCalls(w http.ResponseWriter, r *http.Request) {
+	if h.md == nil || h.md.ControlStore() == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"calls": []any{}, "count": 0})
+		return
+	}
+	q := r.URL.Query()
+	sid := strings.TrimSpace(q.Get("session_id"))
+	if sid == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session_id query param is required"})
+		return
+	}
+	limit := 200
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 500 {
+			limit = n
+		}
+	}
+	calls, err := h.md.ControlStore().ListSessionCalls(sid, limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id": sid,
+		"calls":      calls,
+		"count":      len(calls),
+	})
 }
 
 func (h *Handler) handleRegisterRepo(w http.ResponseWriter, r *http.Request) {

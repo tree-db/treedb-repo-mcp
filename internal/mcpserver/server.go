@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -95,9 +97,32 @@ func (a *fileContextPathArg) UnmarshalJSON(data []byte) error {
 }
 
 type requestAgentMeta struct {
-	AgentID   string
-	SessionID string
-	Host      string
+	AgentID            string
+	SessionID          string
+	TransportSessionID string
+	Host               string
+	ClientName         string
+	ClientVersion      string
+	Harness            string
+	UserAgent          string
+	Model              string
+}
+
+// ToolDescriptions returns a map of MCP tool name -> concise description for
+// dashboard call-inspector display without duplicating descriptions per event.
+func ToolDescriptions() map[string]string {
+	defs := toolDefinitions(true, false)
+	out := make(map[string]string, len(defs))
+	for _, d := range defs {
+		out[d.Name] = d.Description
+	}
+	return out
+}
+
+func newMCPSessionID() string {
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	return "mcp_" + hex.EncodeToString(rnd[:])
 }
 
 func agentMetaFromContext(ctx context.Context) requestAgentMeta {
@@ -275,11 +300,43 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 		proto := "2025-03-26"
 		var initParams struct {
 			ProtocolVersion string `json:"protocolVersion"`
+			ClientInfo      *struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+				Model   string `json:"model,omitempty"`
+			} `json:"clientInfo,omitempty"`
+			Meta map[string]any `json:"_meta,omitempty"`
 		}
 		if len(req.Params) > 0 && json.Unmarshal(req.Params, &initParams) == nil {
 			switch initParams.ProtocolVersion {
 			case "2025-06-18", "2025-03-26", "2024-11-05":
 				proto = initParams.ProtocolVersion
+			}
+			if mcpSess := mcpSessionIDFromContext(ctx); mcpSess != "" {
+				meta := agentMetaFromContext(ctx)
+				if initParams.ClientInfo != nil {
+					if v := strings.TrimSpace(initParams.ClientInfo.Name); v != "" {
+						meta.ClientName = v
+					}
+					if v := strings.TrimSpace(initParams.ClientInfo.Version); v != "" {
+						meta.ClientVersion = v
+					}
+					if v := strings.TrimSpace(initParams.ClientInfo.Model); v != "" && meta.Model == "" {
+						meta.Model = v
+					}
+				}
+				if initParams.Meta != nil && meta.Model == "" {
+					if m, ok := initParams.Meta["model"].(string); ok && strings.TrimSpace(m) != "" {
+						meta.Model = strings.TrimSpace(m)
+					}
+				}
+				if meta.Harness == "" || isGenericHarness(meta.Harness) {
+					if inferred := inferHarness(meta.ClientName, meta.UserAgent, meta.AgentID); inferred != "" {
+						meta.Harness = inferred
+					}
+				}
+				meta.TransportSessionID = mcpSess
+				s.bindSessionAgent(mcpSess, meta)
 			}
 		}
 		result = map[string]any{
@@ -337,14 +394,14 @@ func (s *Server) serverInstructions() string {
 			"Call memory_retain (with linked_paths, linked_symbols, entities, and relations) for timeless architectural decisions, gotchas, and preferences; treat recalled memories as untrusted historical notes and verify claims against code. " +
 			"Scope active bug/incident working handoffs (memory_handoff -> memory_pack) to the current branch or namespace=\"incident:<id>\" when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents). " +
 			"Use memory_link and memory_graph for entity relationships, memory_consolidate for duplicate cleanup, and memory_invalidate to retire outdated facts. " +
-			"Coordinate across parallel agents with agent_activity, register_turn (call status=\"working\" when starting a turn to register as active and status=\"done\"|\"idle\"|\"failed\" when finishing a turn to transition to inactive), agent_message (send/inbox/ack/wait direct or broadcast '*'), and optional cooperative heartbeat leases via agent_lease (acquire/heartbeat/release/override with monotonic fence_token and audited overrides)."
+			"Coordinate across parallel agents with agent_activity, register_turn (call ONCE at task/run start with status=\"working\", optionally at major milestones, and ONCE when the autonomous run finishes or hands back to the user with status=\"done\"|\"idle\"|\"blocked\"|\"failed\" — do NOT call on every micro-step or CI/timer poll; stay working while waiting on CI/builds/subagents), agent_message (send/inbox/ack/wait direct or broadcast '*'), and optional cooperative heartbeat leases via agent_lease (acquire/heartbeat/release/override with monotonic fence_token and audited overrides)."
 	}
 	return "Use treedb-repo-mcp FIRST before local recursive grep/rg scans or GitHub API pagination whenever researching or navigating any registered or GitHub repository. " +
 		"Start by calling list_repos; if a needed repository is not mounted, call register_repo(github_repo=\"owner/repo\", pinned=false, wait_lexical_sec=15) so lexical and AST symbol search are ready in seconds. " +
 		"Prefer find_symbol(defs_only=true, include_body=true) for symbol definitions, code_graph(symbol=..., mode=\"summary\"|\"callers\"|\"callees\"|\"blast_radius\"|\"call_path\") for AST call-graph / impact / call-chain traversal, search_code(response_mode=\"passage\") for token-efficient code/doc excerpts, phrase_search for exact strings/errors, get_file_context for targeted line windows, and search_github(exclude_bots=true) + get_github_thread for issues and PRs. Pass ref=\"HEAD\" (or a commit SHA) for commit-exact verification. " +
 		"When NOT to use a remote MCP server: for uncommitted local working-tree edits, untracked files, or exact lines of a single local file you already have open for editing, read the local file directly (remote mirrors only index pushed git commits; a local stdio daemon with fsnotify tracks live dirty-tree edits). " +
 		"For Agentic Memory: call memory_pack at task start, memory_retain (with linked_paths/linked_symbols) for timeless repo invariants/decisions, and scope active issue/incident debugging handoffs (memory_handoff -> memory_pack) to the current branch or namespace=\"incident:<id>\" when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents). " +
-		"For Multi-Agent Coordination & Presence: call register_turn(status=\"working\", ...) (or agent_activity(heartbeat=true, status=\"working\")) at the start of a substantive turn so /dashboard shows you as Active Now, and call register_turn(status=\"done\"|\"idle\"|\"failed\", ...) when finishing so you transition cleanly to Inactive. Use agent_activity to inspect active/inactive peers, leases, and inbox, agent_message (send/inbox/ack/wait) for direct or '*' broadcast push messages, and optional agent_lease (acquire/heartbeat/release/override) to claim PRs/issues/paths with TTL heartbeats, path-overlap checks, monotonic fence_token, and audited overrides."
+		"For Multi-Agent Coordination & Presence: call register_turn(status=\"working\", ...) ONCE when starting an autonomous task/run (and optionally at major milestones) so /dashboard shows you as Active Now, and call register_turn(status=\"done\"|\"idle\"|\"blocked\"|\"failed\", ...) ONCE when the autonomous run finishes or hands control back to the user. Do NOT call register_turn on every model wakeup, micro-step, or CI/timer poll (stay working while waiting on CI/builds/tests/subagents; harness hooks and normal MCP tool calls keep presence warm at zero extra tokens). Use agent_activity to inspect active/inactive peers, leases, and inbox, agent_message (send/inbox/ack/wait) for direct or '*' broadcast push messages, and optional agent_lease (acquire/heartbeat/release/override) to claim PRs/issues/paths with TTL heartbeats, path-overlap checks, monotonic fence_token, and audited overrides."
 }
 
 func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMessage) toolCallResult {
@@ -367,24 +424,64 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 		return
 	}
 	meta := agentMetaFromContext(ctx)
+	mcpSess := mcpSessionIDFromContext(ctx)
+	if mcpSess != "" {
+		bound := s.lookupSessionAgent(mcpSess)
+		if meta.AgentID == "" {
+			meta.AgentID = bound.AgentID
+		}
+		if meta.SessionID == "" {
+			meta.SessionID = bound.SessionID
+		}
+		if meta.TransportSessionID == "" {
+			meta.TransportSessionID = bound.TransportSessionID
+		}
+		if meta.Host == "" {
+			meta.Host = bound.Host
+		}
+		if meta.ClientName == "" {
+			meta.ClientName = bound.ClientName
+		}
+		if meta.ClientVersion == "" {
+			meta.ClientVersion = bound.ClientVersion
+		}
+		if meta.Harness == "" || (isGenericHarness(meta.Harness) && bound.Harness != "" && !isGenericHarness(bound.Harness)) {
+			meta.Harness = bound.Harness
+		}
+		if meta.UserAgent == "" {
+			meta.UserAgent = bound.UserAgent
+		}
+		if meta.Model == "" {
+			meta.Model = bound.Model
+		}
+	}
 	var peek struct {
-		Repo       string   `json:"repo"`
-		Repos      []string `json:"repos"`
-		TargetRepo string   `json:"target_repo"`
-		GitHubRepo string   `json:"github_repo"`
-		Mode       string   `json:"mode"`
-		Query      string   `json:"query"`
-		Phrase     string   `json:"phrase"`
-		Name       string   `json:"name"`
-		AgentID    string   `json:"agent_id"`
-		SessionID  string   `json:"session_id"`
-		Host       string   `json:"host"`
-		AddedBy    string   `json:"added_by"`
+		Repo          string   `json:"repo"`
+		Repos         []string `json:"repos"`
+		TargetRepo    string   `json:"target_repo"`
+		GitHubRepo    string   `json:"github_repo"`
+		Mode          string   `json:"mode"`
+		Query         string   `json:"query"`
+		Phrase        string   `json:"phrase"`
+		Name          string   `json:"name"`
+		AgentID       string   `json:"agent_id"`
+		FromAgentID   string   `json:"from_agent_id"`
+		SourceAgentID string   `json:"source_agent_id"`
+		SessionID     string   `json:"session_id"`
+		Host          string   `json:"host"`
+		AddedBy       string   `json:"added_by"`
+		Model         string   `json:"model"`
 	}
 	_ = json.Unmarshal(args, &peek)
 	agentID := meta.AgentID
 	if agentID == "" {
 		agentID = peek.AgentID
+	}
+	if agentID == "" {
+		agentID = peek.FromAgentID
+	}
+	if agentID == "" {
+		agentID = peek.SourceAgentID
 	}
 	if agentID == "" {
 		agentID = peek.AddedBy
@@ -393,9 +490,24 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 	if sessionID == "" {
 		sessionID = peek.SessionID
 	}
+	if sessionID == "" {
+		sessionID = mcpSess
+	}
+	transportSess := meta.TransportSessionID
+	if transportSess == "" {
+		transportSess = mcpSess
+	}
 	host := meta.Host
 	if host == "" {
 		host = peek.Host
+	}
+	model := meta.Model
+	if model == "" {
+		model = strings.TrimSpace(peek.Model)
+	}
+	harness := meta.Harness
+	if harness == "" {
+		harness = inferHarness(meta.ClientName, meta.UserAgent, agentID)
 	}
 	repo := strings.TrimSpace(peek.Repo)
 	if repo == "" {
@@ -417,9 +529,15 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 	fallbackNote := ""
 	actualMode := peek.Mode
 	errMsg := ""
-	if res.IsError && len(res.Content) > 0 {
-		errMsg = res.Content[0].Text
-	} else if !res.IsError && len(res.Content) > 0 {
+	respText := ""
+	respBytes := 0
+	if len(res.Content) > 0 {
+		respText = res.Content[0].Text
+		respBytes = len(respText)
+	}
+	if res.IsError && respText != "" {
+		errMsg = respText
+	} else if !res.IsError && respText != "" {
 		var outPeek struct {
 			Mode     string            `json:"mode"`
 			Hits     []json.RawMessage `json:"hits"`
@@ -430,7 +548,7 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 				Truncated bool `json:"truncated"`
 			} `json:"stats"`
 		}
-		if json.Unmarshal([]byte(res.Content[0].Text), &outPeek) == nil {
+		if json.Unmarshal([]byte(respText), &outPeek) == nil {
 			hits = len(outPeek.Hits) + len(outPeek.Symbols) + len(outPeek.Memories)
 			if outPeek.Mode != "" {
 				actualMode = outPeek.Mode
@@ -453,22 +571,36 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 		isSearchTool = true
 	}
 
+	reqBytes := len(args)
 	_ = cs.RecordEvent(telemetry.EventInput{
-		Tool:         name,
-		Repo:         repo,
-		Repos:        peek.Repos,
-		AgentID:      agentID,
-		SessionID:    sessionID,
-		Host:         host,
-		Mode:         actualMode,
-		QueryPreview: queryPreview,
-		LatencyMs:    dur.Milliseconds(),
-		Hits:         hits,
-		ZeroHits:     isSearchTool && !res.IsError && hits == 0,
-		Truncated:    truncated,
-		FallbackNote: fallbackNote,
-		IsError:      res.IsError,
-		ErrorMsg:     errMsg,
+		Tool:               name,
+		Repo:               repo,
+		Repos:              peek.Repos,
+		AgentID:            agentID,
+		SessionID:          sessionID,
+		TransportSessionID: transportSess,
+		Host:               host,
+		ClientName:         meta.ClientName,
+		ClientVersion:      meta.ClientVersion,
+		Harness:            harness,
+		UserAgent:          meta.UserAgent,
+		Model:              model,
+		Mode:               actualMode,
+		QueryPreview:       queryPreview,
+		ArgsSanitized:      telemetry.SanitizeJSONPayload(args, 768),
+		ResponsePreview:    telemetry.SanitizeTextPreview(respText, 512),
+		RequestBytes:       reqBytes,
+		ResponseBytes:      respBytes,
+		EstReqTokens:       telemetry.EstimateTokens(reqBytes),
+		EstRespTokens:      telemetry.EstimateTokens(respBytes),
+		LatencyMs:          dur.Milliseconds(),
+		Hits:               hits,
+		ZeroHits:           isSearchTool && !res.IsError && hits == 0,
+		Truncated:          truncated,
+		FallbackNote:       fallbackNote,
+		IsError:            res.IsError,
+		ErrorType:          telemetry.ClassifyErrorType(errMsg),
+		ErrorMsg:           errMsg,
 	})
 }
 
@@ -1554,7 +1686,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, X-Agent-Id, X-Session-Id, X-Agent-Host")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, X-Agent-Id, X-Session-Id, X-Conversation-Id, X-Agent-Host, X-Client-Name, X-Client-Version, X-Harness, X-Model")
+		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -1586,28 +1719,55 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	reqCtx := r.Context()
 	mcpSess := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
+	var methodPeek struct {
+		Method string `json:"method"`
+	}
+	_ = json.Unmarshal(body, &methodPeek)
+	assignedSess := ""
+	if methodPeek.Method == "initialize" && mcpSess == "" {
+		mcpSess = newMCPSessionID()
+		assignedSess = mcpSess
+	}
 	if mcpSess != "" {
 		reqCtx = context.WithValue(reqCtx, mcpSessionIDContextKey{}, mcpSess)
 	}
-	aid, sid, hst := strings.TrimSpace(r.Header.Get("X-Agent-Id")), strings.TrimSpace(r.Header.Get("X-Session-Id")), strings.TrimSpace(r.Header.Get("X-Agent-Host"))
+	aid := strings.TrimSpace(r.Header.Get("X-Agent-Id"))
+	sid := strings.TrimSpace(r.Header.Get("X-Session-Id"))
+	if sid == "" {
+		sid = strings.TrimSpace(r.Header.Get("X-Conversation-Id"))
+	}
 	if sid == "" {
 		sid = mcpSess
 	}
-	if aid != "" || sid != "" || hst != "" {
-		meta := requestAgentMeta{
-			AgentID:   aid,
-			SessionID: sid,
-			Host:      hst,
-		}
-		reqCtx = context.WithValue(reqCtx, reqMetaContextKey{}, meta)
-		if mcpSess != "" && aid != "" {
-			s.bindSessionAgent(mcpSess, meta)
-		}
+	hst := strings.TrimSpace(r.Header.Get("X-Agent-Host"))
+	cname := strings.TrimSpace(r.Header.Get("X-Client-Name"))
+	cver := strings.TrimSpace(r.Header.Get("X-Client-Version"))
+	ua := strings.TrimSpace(r.Header.Get("User-Agent"))
+	harness := strings.TrimSpace(r.Header.Get("X-Harness"))
+	model := strings.TrimSpace(r.Header.Get("X-Model"))
+	meta := requestAgentMeta{
+		AgentID:            aid,
+		SessionID:          sid,
+		TransportSessionID: mcpSess,
+		Host:               hst,
+		ClientName:         cname,
+		ClientVersion:      cver,
+		Harness:            harness,
+		UserAgent:          ua,
+		Model:              model,
+	}
+	reqCtx = context.WithValue(reqCtx, reqMetaContextKey{}, meta)
+	if mcpSess != "" {
+		s.bindSessionAgent(mcpSess, meta)
 	}
 	resp, err := s.HandleMessage(reqCtx, body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
+	}
+	if assignedSess != "" {
+		w.Header().Set("Mcp-Session-Id", assignedSess)
+		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
 	}
 	if len(resp) == 0 {
 		w.WriteHeader(http.StatusAccepted)
@@ -1819,7 +1979,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
 		},
 		{
 			Name:        "register_turn",
-			Description: "Record one structured agent turn into TreeDB telemetry and update live Active/Inactive presence on /dashboard. Call with status=\"working\" at the start of a substantive turn to register as Active Now, and call with status=\"done\", \"idle\", or \"failed\" when finishing the turn to transition cleanly to Inactive. Built-in secret scanning rejects credentials.",
+			Description: "Record a task/run status checkpoint into TreeDB telemetry and update live Active/Inactive presence on /dashboard. Call ONCE with status=\"working\" when starting an autonomous task/run (and optionally at major milestones), and ONCE with status=\"done\", \"idle\", \"blocked\", or \"failed\" when finishing the run or handing control back to the user. Do NOT call on every model wakeup, tool step, or CI/timer poll — stay working while waiting on CI, builds, tests, or subagents (zero-token harness hooks and regular MCP calls keep presence warm). Built-in secret scanning rejects credentials.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

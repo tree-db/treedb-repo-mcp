@@ -22,7 +22,14 @@ func mcpSessionIDFromContext(ctx context.Context) string {
 
 func (s *Server) bindSessionAgent(mcpSessionID string, meta requestAgentMeta) {
 	mcpSessionID = strings.TrimSpace(mcpSessionID)
-	if s == nil || mcpSessionID == "" || strings.TrimSpace(meta.AgentID) == "" {
+	if s == nil || mcpSessionID == "" {
+		return
+	}
+	if strings.TrimSpace(meta.AgentID) == "" &&
+		strings.TrimSpace(meta.ClientName) == "" &&
+		strings.TrimSpace(meta.Harness) == "" &&
+		strings.TrimSpace(meta.Model) == "" &&
+		strings.TrimSpace(meta.UserAgent) == "" {
 		return
 	}
 	s.sessionMu.Lock()
@@ -46,10 +53,75 @@ func (s *Server) bindSessionAgent(mcpSessionID string, meta requestAgentMeta) {
 	if meta.SessionID != "" {
 		prev.SessionID = meta.SessionID
 	}
+	if meta.TransportSessionID != "" {
+		prev.TransportSessionID = meta.TransportSessionID
+	} else if prev.TransportSessionID == "" {
+		prev.TransportSessionID = mcpSessionID
+	}
 	if meta.Host != "" {
 		prev.Host = meta.Host
 	}
+	if meta.ClientName != "" {
+		prev.ClientName = meta.ClientName
+	}
+	if meta.ClientVersion != "" {
+		prev.ClientVersion = meta.ClientVersion
+	}
+	if meta.Harness != "" && (prev.Harness == "" || isGenericHarness(prev.Harness) || !isGenericHarness(meta.Harness)) {
+		prev.Harness = meta.Harness
+	}
+	if meta.UserAgent != "" {
+		prev.UserAgent = meta.UserAgent
+	}
+	if meta.Model != "" {
+		prev.Model = meta.Model
+	}
 	s.sessionAgents[mcpSessionID] = prev
+}
+
+func isGenericHarness(h string) bool {
+	switch strings.ToLower(strings.TrimSpace(h)) {
+	case "", "go-http", "node", "python", "curl":
+		return true
+	default:
+		return false
+	}
+}
+
+func inferHarness(clientName, userAgent, agentID string) string {
+	hay := strings.ToLower(strings.TrimSpace(clientName + " " + userAgent + " " + agentID))
+	if hay == "" {
+		return ""
+	}
+	switch {
+	case strings.Contains(hay, "antigravity") || strings.Contains(hay, "agy-"):
+		return "antigravity"
+	case strings.Contains(hay, "codex"):
+		return "codex"
+	case strings.Contains(hay, "claude"):
+		return "claude-code"
+	case strings.Contains(hay, "cursor"):
+		return "cursor"
+	case strings.Contains(hay, "pi-treedb") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(agentID)), "pi-"):
+		return "pi"
+	case strings.Contains(hay, "windsurf"):
+		return "windsurf"
+	case strings.Contains(hay, "vscode") || strings.Contains(hay, "copilot"):
+		return "vscode"
+	case strings.Contains(hay, "curl"):
+		return "curl"
+	case strings.Contains(hay, "python"):
+		return "python"
+	case strings.Contains(hay, "go-http-client"):
+		return "go-http"
+	case strings.Contains(hay, "node") || strings.Contains(hay, "undici"):
+		return "node"
+	default:
+		if strings.TrimSpace(clientName) != "" {
+			return strings.ToLower(strings.TrimSpace(clientName))
+		}
+		return ""
+	}
 }
 
 func (s *Server) lookupSessionAgent(mcpSessionID string) requestAgentMeta {

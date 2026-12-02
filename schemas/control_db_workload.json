@@ -93,6 +93,50 @@
       "limit": 80
     },
     {
+      "name": "events_by_session",
+      "collection": "mcp_events",
+      "weight": 5,
+      "filters": [
+        { "field": "session_id", "op": "eq" }
+      ],
+      "sort_field": "created_at",
+      "sort_desc": false,
+      "limit": 200
+    },
+    {
+      "name": "events_by_error_type",
+      "collection": "mcp_events",
+      "weight": 4,
+      "filters": [
+        { "field": "error_type", "op": "eq", "value": "unknown_repo" }
+      ],
+      "sort_field": "created_at",
+      "sort_desc": true,
+      "limit": 50
+    },
+    {
+      "name": "events_by_client",
+      "collection": "mcp_events",
+      "weight": 3,
+      "filters": [
+        { "field": "client_name", "op": "eq", "value": "antigravity-cli" }
+      ],
+      "sort_field": "created_at",
+      "sort_desc": true,
+      "limit": 80
+    },
+    {
+      "name": "events_by_model",
+      "collection": "mcp_events",
+      "weight": 3,
+      "filters": [
+        { "field": "model", "op": "eq", "value": "gemini-4-carbon" }
+      ],
+      "sort_field": "created_at",
+      "sort_desc": true,
+      "limit": 80
+    },
+    {
       "name": "messages_inbox_direct",
       "collection": "agent_messages",
       "weight": 5,

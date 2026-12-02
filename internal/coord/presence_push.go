@@ -40,39 +40,54 @@ type AgentPresenceRecord struct {
 	AgentID      string   `json:"agent_id"`
 	AgentLower   string   `json:"agent_lower"`
 	SessionID    string   `json:"session_id,omitempty"`
-	Host         string   `json:"host,omitempty"`
-	Client       string   `json:"client,omitempty"`
-	Repo         string   `json:"repo,omitempty"`
-	RepoLower    string   `json:"repo_lower,omitempty"`
-	Branch       string   `json:"branch,omitempty"`
-	TaskRef      string   `json:"task_ref,omitempty"`
-	Status       string   `json:"status"` // online | working | idle | blocked | done | offline
-	Summary      string   `json:"summary,omitempty"`
-	LastTool     string   `json:"last_tool,omitempty"`
-	Capabilities []string `json:"capabilities,omitempty"`
-	FirstSeenAt  int64    `json:"first_seen_at"`
-	FirstSeenISO string   `json:"first_seen_iso"`
-	LastSeenAt   int64    `json:"last_seen_at"`
-	LastSeenISO  string   `json:"last_seen_iso"`
-	CallCount    int64    `json:"call_count"`
-	TurnCount    int64    `json:"turn_count"`
+	Host             string   `json:"host,omitempty"`
+	Client           string   `json:"client,omitempty"`
+	Model            string   `json:"model,omitempty"`
+	Repo             string   `json:"repo,omitempty"`
+	RepoLower        string   `json:"repo_lower,omitempty"`
+	Branch           string   `json:"branch,omitempty"`
+	TaskRef          string   `json:"task_ref,omitempty"`
+	Status           string   `json:"status"` // online | working | idle | blocked | done | offline
+	Summary          string   `json:"summary,omitempty"`
+	LastTool         string   `json:"last_tool,omitempty"`
+	Capabilities     []string `json:"capabilities,omitempty"`
+	FirstSeenAt      int64    `json:"first_seen_at"`
+	FirstSeenISO     string   `json:"first_seen_iso"`
+	LastSeenAt       int64    `json:"last_seen_at"`
+	LastSeenISO      string   `json:"last_seen_iso"`
+	CallCount        int64    `json:"call_count"`
+	TurnCount        int64    `json:"turn_count"`
+	TokenInputTotal  int64    `json:"token_input_total,omitempty"`
+	TokenCacheRead   int64    `json:"token_cache_read,omitempty"`
+	TokenCacheWrite  int64    `json:"token_cache_write,omitempty"`
+	TokenOutputTotal int64    `json:"token_output_total,omitempty"`
+	TokenTotal       int64    `json:"token_total,omitempty"`
+	TokenCacheHitPct float64  `json:"token_cache_hit_pct,omitempty"`
+	LLMCalls         int64    `json:"llm_calls,omitempty"`
 }
 
 // TouchPresenceInput updates an agent's presence record (explicit heartbeat or passive tool touch).
 type TouchPresenceInput struct {
-	AgentID      string   `json:"agent_id"`
-	SessionID    string   `json:"session_id,omitempty"`
-	Host         string   `json:"host,omitempty"`
-	Client       string   `json:"client,omitempty"`
-	Repo         string   `json:"repo,omitempty"`
-	Branch       string   `json:"branch,omitempty"`
-	TaskRef      string   `json:"task_ref,omitempty"`
-	Status       string   `json:"status,omitempty"`
-	Summary      string   `json:"summary,omitempty"`
-	LastTool     string   `json:"last_tool,omitempty"`
-	Capabilities []string `json:"capabilities,omitempty"`
-	IncCalls     bool     `json:"-"`
-	IncTurns     bool     `json:"-"`
+	AgentID          string   `json:"agent_id"`
+	SessionID        string   `json:"session_id,omitempty"`
+	Host             string   `json:"host,omitempty"`
+	Client           string   `json:"client,omitempty"`
+	Model            string   `json:"model,omitempty"`
+	Repo             string   `json:"repo,omitempty"`
+	Branch           string   `json:"branch,omitempty"`
+	TaskRef          string   `json:"task_ref,omitempty"`
+	Status           string   `json:"status,omitempty"`
+	Summary          string   `json:"summary,omitempty"`
+	LastTool         string   `json:"last_tool,omitempty"`
+	Capabilities     []string `json:"capabilities,omitempty"`
+	TokenInputTotal  int64    `json:"token_input_total,omitempty"`
+	TokenCacheRead   int64    `json:"token_cache_read,omitempty"`
+	TokenCacheWrite  int64    `json:"token_cache_write,omitempty"`
+	TokenOutputTotal int64    `json:"token_output_total,omitempty"`
+	TokenTotal       int64    `json:"token_total,omitempty"`
+	LLMCalls         int64    `json:"llm_calls,omitempty"`
+	IncCalls         bool     `json:"-"`
+	IncTurns         bool     `json:"-"`
 }
 
 // ExternalSessionHint allows callers (such as ControlStore) to merge turn/MCP
@@ -109,12 +124,13 @@ type AgentSummary struct {
 	SessionID         string   `json:"session_id,omitempty"`
 	Host              string   `json:"host,omitempty"`
 	Client            string   `json:"client,omitempty"`
+	Model             string   `json:"model,omitempty"`
 	Repo              string   `json:"repo,omitempty"`
 	Branch            string   `json:"branch,omitempty"`
 	TaskRef           string   `json:"task_ref,omitempty"`
 	Status            string   `json:"status"`
 	State             string   `json:"state"`     // online | active | inactive | stale | offline
-	IsActive          bool     `json:"is_active"` // true when live-push connected, holding an active lease, or inside an active turn
+	IsActive          bool     `json:"is_active"` // true when live-push connected, holding an active lease, or inside an active run
 	Summary           string   `json:"summary,omitempty"`
 	LastTool          string   `json:"last_tool,omitempty"`
 	PushConnected     bool     `json:"push_connected"`
@@ -128,20 +144,34 @@ type AgentSummary struct {
 	UrgentUnreadCount int      `json:"urgent_unread_count"`
 	TurnCount         int      `json:"turn_count"`
 	CallCount         int64    `json:"call_count"`
+	TokenInputTotal   int64    `json:"token_input_total,omitempty"`
+	TokenCacheRead    int64    `json:"token_cache_read,omitempty"`
+	TokenCacheWrite   int64    `json:"token_cache_write,omitempty"`
+	TokenOutputTotal  int64    `json:"token_output_total,omitempty"`
+	TokenTotal        int64    `json:"token_total,omitempty"`
+	TokenCacheHitPct  float64  `json:"token_cache_hit_pct,omitempty"`
+	LLMCalls          int64    `json:"llm_calls,omitempty"`
 	LastSeenAt        int64    `json:"last_seen_at"`
 	LastSeenISO       string   `json:"last_seen_iso"`
 }
 
 // AgentListSummary aggregates top-level active/inactive agent counts for KPI cards.
 type AgentListSummary struct {
-	OnlineCount        int `json:"online_count"`
-	PushConnectedCount int `json:"push_connected_count"`
-	ActiveCount        int `json:"active_count"`
-	ActiveTotalCount   int `json:"active_total_count"`
-	InactiveCount      int `json:"inactive_count"`
-	IdleCount          int `json:"idle_count"`
-	StaleCount         int `json:"stale_count"`
-	TotalCount         int `json:"total_count"`
+	OnlineCount        int     `json:"online_count"`
+	PushConnectedCount int     `json:"push_connected_count"`
+	ActiveCount        int     `json:"active_count"`
+	ActiveTotalCount   int     `json:"active_total_count"`
+	InactiveCount      int     `json:"inactive_count"`
+	IdleCount          int     `json:"idle_count"`
+	StaleCount         int     `json:"stale_count"`
+	TotalCount         int     `json:"total_count"`
+	TokenInputTotal    int64   `json:"token_input_total,omitempty"`
+	TokenCacheRead     int64   `json:"token_cache_read,omitempty"`
+	TokenCacheWrite    int64   `json:"token_cache_write,omitempty"`
+	TokenOutputTotal   int64   `json:"token_output_total,omitempty"`
+	TokenTotal         int64   `json:"token_total,omitempty"`
+	TokenCacheHitPct   float64 `json:"token_cache_hit_pct,omitempty"`
+	LLMCalls           int64   `json:"llm_calls,omitempty"`
 }
 
 // PushSubscription represents one low-resource live message push stream
@@ -618,6 +648,9 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	if v := trimRunes(in.Client, 60); v != "" {
 		rec.Client = v
 	}
+	if v := trimRunes(in.Model, 80); v != "" {
+		rec.Model = v
+	}
 	if v := trimRunes(in.Repo, 160); v != "" {
 		rec.Repo = v
 		rec.RepoLower = strings.ToLower(v)
@@ -649,6 +682,37 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	}
 	if in.IncTurns {
 		rec.TurnCount++
+	}
+	if in.TokenInputTotal > 0 || in.TokenCacheRead > 0 || in.TokenCacheWrite > 0 || in.TokenOutputTotal > 0 || in.TokenTotal > 0 {
+		if in.TokenInputTotal >= 0 {
+			rec.TokenInputTotal = in.TokenInputTotal
+		}
+		if in.TokenCacheRead >= 0 {
+			rec.TokenCacheRead = in.TokenCacheRead
+		}
+		if in.TokenCacheWrite >= 0 {
+			rec.TokenCacheWrite = in.TokenCacheWrite
+		}
+		if in.TokenOutputTotal >= 0 {
+			rec.TokenOutputTotal = in.TokenOutputTotal
+		}
+		if in.TokenTotal > 0 {
+			rec.TokenTotal = in.TokenTotal
+		} else {
+			rec.TokenTotal = rec.TokenInputTotal + rec.TokenOutputTotal
+		}
+		if rec.TokenInputTotal > 0 {
+			pct := float64(rec.TokenCacheRead) * 100.0 / float64(rec.TokenInputTotal)
+			if pct > 100.0 {
+				pct = 100.0
+			}
+			rec.TokenCacheHitPct = float64(int(pct*10+0.5)) / 10.0
+		} else {
+			rec.TokenCacheHitPct = 0
+		}
+	}
+	if in.LLMCalls > 0 {
+		rec.LLMCalls = in.LLMCalls
 	}
 	rec.LastSeenAt = nowUnix
 	rec.LastSeenISO = nowISO
@@ -1185,6 +1249,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		a.SessionID = rec.SessionID
 		a.Host = rec.Host
 		a.Client = rec.Client
+		a.Model = rec.Model
 		a.Repo = rec.Repo
 		a.Branch = rec.Branch
 		a.TaskRef = rec.TaskRef
@@ -1193,6 +1258,13 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		a.LastTool = rec.LastTool
 		a.CallCount = rec.CallCount
 		a.TurnCount = int(rec.TurnCount)
+		a.TokenInputTotal = rec.TokenInputTotal
+		a.TokenCacheRead = rec.TokenCacheRead
+		a.TokenCacheWrite = rec.TokenCacheWrite
+		a.TokenOutputTotal = rec.TokenOutputTotal
+		a.TokenTotal = rec.TokenTotal
+		a.TokenCacheHitPct = rec.TokenCacheHitPct
+		a.LLMCalls = rec.LLMCalls
 		a.LastSeenAt = rec.LastSeenAt
 		a.LastSeenISO = rec.LastSeenISO
 	}
@@ -1224,6 +1296,9 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			if rec.Client != "" {
 				a.Client = rec.Client
 			}
+			if rec.Model != "" {
+				a.Model = rec.Model
+			}
 			if rec.Repo != "" {
 				a.Repo = rec.Repo
 			}
@@ -1241,6 +1316,17 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			}
 			if rec.LastTool != "" {
 				a.LastTool = rec.LastTool
+			}
+			if rec.TokenTotal > 0 || rec.TokenInputTotal > 0 {
+				a.TokenInputTotal = rec.TokenInputTotal
+				a.TokenCacheRead = rec.TokenCacheRead
+				a.TokenCacheWrite = rec.TokenCacheWrite
+				a.TokenOutputTotal = rec.TokenOutputTotal
+				a.TokenTotal = rec.TokenTotal
+				a.TokenCacheHitPct = rec.TokenCacheHitPct
+			}
+			if rec.LLMCalls > 0 {
+				a.LLMCalls = rec.LLMCalls
 			}
 		}
 		if rec.CallCount > a.CallCount {
@@ -1447,6 +1533,12 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		}
 
 		summary.TotalCount++
+		summary.TokenInputTotal += a.TokenInputTotal
+		summary.TokenCacheRead += a.TokenCacheRead
+		summary.TokenCacheWrite += a.TokenCacheWrite
+		summary.TokenOutputTotal += a.TokenOutputTotal
+		summary.TokenTotal += a.TokenTotal
+		summary.LLMCalls += a.LLMCalls
 		if a.PushConnected {
 			summary.PushConnectedCount++
 		}
@@ -1493,6 +1585,13 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			}
 		}
 		out = append(out, *a)
+	}
+	if summary.TokenInputTotal > 0 {
+		pct := float64(summary.TokenCacheRead) * 100.0 / float64(summary.TokenInputTotal)
+		if pct > 100.0 {
+			pct = 100.0
+		}
+		summary.TokenCacheHitPct = float64(int(pct*10+0.5)) / 10.0
 	}
 
 	stateRank := func(a AgentSummary) int {

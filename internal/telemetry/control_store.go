@@ -66,43 +66,69 @@ type TurnRecord struct {
 
 // EventInput captures passive telemetry for one MCP tool invocation.
 type EventInput struct {
-	Tool         string   `json:"tool"`
-	Repo         string   `json:"repo,omitempty"`
-	Repos        []string `json:"repos,omitempty"`
-	AgentID      string   `json:"agent_id,omitempty"`
-	SessionID    string   `json:"session_id,omitempty"`
-	Host         string   `json:"host,omitempty"`
-	Mode         string   `json:"mode,omitempty"`
-	QueryPreview string   `json:"query_preview,omitempty"`
-	LatencyMs    int64    `json:"latency_ms"`
-	Hits         int      `json:"hits,omitempty"`
-	ZeroHits     bool     `json:"zero_hits,omitempty"`
-	Truncated    bool     `json:"truncated,omitempty"`
-	FallbackNote string   `json:"fallback_note,omitempty"`
-	IsError      bool     `json:"is_error,omitempty"`
-	ErrorMsg     string   `json:"error_msg,omitempty"`
+	Tool               string   `json:"tool"`
+	Repo               string   `json:"repo,omitempty"`
+	Repos              []string `json:"repos,omitempty"`
+	AgentID            string   `json:"agent_id,omitempty"`
+	SessionID          string   `json:"session_id,omitempty"`
+	TransportSessionID string   `json:"transport_session_id,omitempty"`
+	Host               string   `json:"host,omitempty"`
+	ClientName         string   `json:"client_name,omitempty"`
+	ClientVersion      string   `json:"client_version,omitempty"`
+	Harness            string   `json:"harness,omitempty"`
+	UserAgent          string   `json:"user_agent,omitempty"`
+	Model              string   `json:"model,omitempty"`
+	Mode               string   `json:"mode,omitempty"`
+	QueryPreview       string   `json:"query_preview,omitempty"`
+	ArgsSanitized      string   `json:"args_sanitized,omitempty"`
+	ResponsePreview    string   `json:"response_preview,omitempty"`
+	RequestBytes       int      `json:"request_bytes,omitempty"`
+	ResponseBytes      int      `json:"response_bytes,omitempty"`
+	EstReqTokens       int      `json:"est_req_tokens,omitempty"`
+	EstRespTokens      int      `json:"est_resp_tokens,omitempty"`
+	LatencyMs          int64    `json:"latency_ms"`
+	Hits               int      `json:"hits,omitempty"`
+	ZeroHits           bool     `json:"zero_hits,omitempty"`
+	Truncated          bool     `json:"truncated,omitempty"`
+	FallbackNote       string   `json:"fallback_note,omitempty"`
+	IsError            bool     `json:"is_error,omitempty"`
+	ErrorType          string   `json:"error_type,omitempty"`
+	ErrorMsg           string   `json:"error_msg,omitempty"`
 }
 
 // EventRecord is a persisted MCP tool call event.
 type EventRecord struct {
-	ID           string   `json:"id"`
-	Tool         string   `json:"tool"`
-	Repo         string   `json:"repo,omitempty"`
-	Repos        []string `json:"repos,omitempty"`
-	AgentID      string   `json:"agent_id,omitempty"`
-	SessionID    string   `json:"session_id,omitempty"`
-	Host         string   `json:"host,omitempty"`
-	Mode         string   `json:"mode,omitempty"`
-	QueryPreview string   `json:"query_preview,omitempty"`
-	LatencyMs    int64    `json:"latency_ms"`
-	Hits         int      `json:"hits,omitempty"`
-	ZeroHits     bool     `json:"zero_hits,omitempty"`
-	Truncated    bool     `json:"truncated,omitempty"`
-	FallbackNote string   `json:"fallback_note,omitempty"`
-	IsError      bool     `json:"is_error,omitempty"`
-	ErrorMsg     string   `json:"error_msg,omitempty"`
-	CreatedAt    int64    `json:"created_at"`
-	CreatedAtISO string   `json:"created_at_iso"`
+	ID                 string   `json:"id"`
+	Tool               string   `json:"tool"`
+	Repo               string   `json:"repo,omitempty"`
+	Repos              []string `json:"repos,omitempty"`
+	AgentID            string   `json:"agent_id,omitempty"`
+	SessionID          string   `json:"session_id,omitempty"`
+	TransportSessionID string   `json:"transport_session_id,omitempty"`
+	Host               string   `json:"host,omitempty"`
+	ClientName         string   `json:"client_name,omitempty"`
+	ClientVersion      string   `json:"client_version,omitempty"`
+	Harness            string   `json:"harness,omitempty"`
+	UserAgent          string   `json:"user_agent,omitempty"`
+	Model              string   `json:"model,omitempty"`
+	Mode               string   `json:"mode,omitempty"`
+	QueryPreview       string   `json:"query_preview,omitempty"`
+	ArgsSanitized      string   `json:"args_sanitized,omitempty"`
+	ResponsePreview    string   `json:"response_preview,omitempty"`
+	RequestBytes       int      `json:"request_bytes,omitempty"`
+	ResponseBytes      int      `json:"response_bytes,omitempty"`
+	EstReqTokens       int      `json:"est_req_tokens,omitempty"`
+	EstRespTokens      int      `json:"est_resp_tokens,omitempty"`
+	LatencyMs          int64    `json:"latency_ms"`
+	Hits               int      `json:"hits,omitempty"`
+	ZeroHits           bool     `json:"zero_hits,omitempty"`
+	Truncated          bool     `json:"truncated,omitempty"`
+	FallbackNote       string   `json:"fallback_note,omitempty"`
+	IsError            bool     `json:"is_error,omitempty"`
+	ErrorType          string   `json:"error_type,omitempty"`
+	ErrorMsg           string   `json:"error_msg,omitempty"`
+	CreatedAt          int64    `json:"created_at"`
+	CreatedAtISO       string   `json:"created_at_iso"`
 }
 
 // EventFilter filters ListEvents queries for evaluation and debugging.
@@ -110,6 +136,10 @@ type EventFilter struct {
 	Tool         string
 	Repo         string
 	AgentID      string
+	SessionID    string
+	ErrorType    string
+	ClientName   string
+	Model        string
 	Query        string
 	ErrorsOnly   bool
 	ZeroHitsOnly bool
@@ -164,10 +194,15 @@ type DashboardOverview struct {
 	ErrorRatePct24h    float64        `json:"error_rate_pct_24h"`
 	ZeroHitQueries24h  int            `json:"zero_hit_queries_24h"`
 	FallbackQueries24h int            `json:"fallback_queries_24h"`
-	P50LatencyMs24h    int64          `json:"p50_latency_ms_24h"`
-	P95LatencyMs24h    int64          `json:"p95_latency_ms_24h"`
-	ToolCounts24h      map[string]int `json:"tool_counts_24h"`
-	ToolBreakdown      []ToolMetrics  `json:"tool_breakdown,omitempty"`
+	P50LatencyMs24h    int64           `json:"p50_latency_ms_24h"`
+	P95LatencyMs24h    int64           `json:"p95_latency_ms_24h"`
+	TotalReqTokens24h  int64           `json:"total_req_tokens_24h"`
+	TotalRespTokens24h int64           `json:"total_resp_tokens_24h"`
+	ToolCounts24h      map[string]int  `json:"tool_counts_24h"`
+	ToolBreakdown      []ToolMetrics   `json:"tool_breakdown,omitempty"`
+	FailureGroups      []FailureGroup  `json:"failure_groups,omitempty"`
+	ClientBreakdown    []ClientMetrics `json:"client_breakdown,omitempty"`
+	ModelBreakdown     []ModelMetrics  `json:"model_breakdown,omitempty"`
 }
 
 // ControlStore stores agent turns, passive MCP events, and per-repo usage in a
@@ -280,6 +315,10 @@ func (c *ControlStore) ensureCollections() error {
 				{Name: "repo", Field: "repo", ValueType: collections.IndexValueString},
 				{Name: "repos", Field: "repos", ValueType: collections.IndexValueString, MultiKey: true},
 				{Name: "agent_id", Field: "agent_id", ValueType: collections.IndexValueString},
+				{Name: "session_id", Field: "session_id", ValueType: collections.IndexValueString},
+				{Name: "error_type", Field: "error_type", ValueType: collections.IndexValueString},
+				{Name: "client_name", Field: "client_name", ValueType: collections.IndexValueString},
+				{Name: "model", Field: "model", ValueType: collections.IndexValueString},
 				{Name: "is_error", Field: "is_error", ValueType: collections.IndexValueBool},
 				{Name: "zero_hits", Field: "zero_hits", ValueType: collections.IndexValueBool},
 				{Name: "created_at", Field: "created_at", ValueType: collections.IndexValueInt64},
@@ -494,25 +533,50 @@ func (c *ControlStore) RecordEvent(ev EventInput) error {
 	if qp != "" && memory.ScanSecrets(qp) != nil {
 		qp = "[redacted]"
 	}
+	errType := trimRunes(ev.ErrorType, 60)
+	if ev.IsError && errType == "" {
+		errType = ClassifyErrorType(ev.ErrorMsg)
+	}
+	estReq := ev.EstReqTokens
+	if estReq == 0 && ev.RequestBytes > 0 {
+		estReq = EstimateTokens(ev.RequestBytes)
+	}
+	estResp := ev.EstRespTokens
+	if estResp == 0 && ev.ResponseBytes > 0 {
+		estResp = EstimateTokens(ev.ResponseBytes)
+	}
 	rec := EventRecord{
-		ID:           newTimeSortedID("evt", now),
-		Tool:         trimRunes(ev.Tool, 80),
-		Repo:         trimRunes(ev.Repo, 160),
-		Repos:        capStringSlice(ev.Repos, 24, 160),
-		AgentID:      trimRunes(ev.AgentID, 120),
-		SessionID:    trimRunes(ev.SessionID, 120),
-		Host:         trimRunes(ev.Host, 120),
-		Mode:         trimRunes(ev.Mode, 40),
-		QueryPreview: qp,
-		LatencyMs:    ev.LatencyMs,
-		Hits:         ev.Hits,
-		ZeroHits:     ev.ZeroHits,
-		Truncated:    ev.Truncated,
-		FallbackNote: trimRunes(ev.FallbackNote, 120),
-		IsError:      ev.IsError,
-		ErrorMsg:     trimRunes(ev.ErrorMsg, 240),
-		CreatedAt:    now.Unix(),
-		CreatedAtISO: now.Format(time.RFC3339),
+		ID:                 newTimeSortedID("evt", now),
+		Tool:               trimRunes(ev.Tool, 80),
+		Repo:               trimRunes(ev.Repo, 160),
+		Repos:              capStringSlice(ev.Repos, 24, 160),
+		AgentID:            trimRunes(ev.AgentID, 120),
+		SessionID:          trimRunes(ev.SessionID, 120),
+		TransportSessionID: trimRunes(ev.TransportSessionID, 120),
+		Host:               trimRunes(ev.Host, 120),
+		ClientName:         trimRunes(ev.ClientName, 80),
+		ClientVersion:      trimRunes(ev.ClientVersion, 40),
+		Harness:            trimRunes(ev.Harness, 60),
+		UserAgent:          trimRunes(ev.UserAgent, 160),
+		Model:              trimRunes(ev.Model, 80),
+		Mode:               trimRunes(ev.Mode, 40),
+		QueryPreview:       qp,
+		ArgsSanitized:      SanitizeTextPreview(ev.ArgsSanitized, 768),
+		ResponsePreview:    SanitizeTextPreview(ev.ResponsePreview, 512),
+		RequestBytes:       ev.RequestBytes,
+		ResponseBytes:      ev.ResponseBytes,
+		EstReqTokens:       estReq,
+		EstRespTokens:      estResp,
+		LatencyMs:          ev.LatencyMs,
+		Hits:               ev.Hits,
+		ZeroHits:           ev.ZeroHits,
+		Truncated:          ev.Truncated,
+		FallbackNote:       trimRunes(ev.FallbackNote, 120),
+		IsError:            ev.IsError,
+		ErrorType:          errType,
+		ErrorMsg:           SanitizeTextPreview(ev.ErrorMsg, 320),
+		CreatedAt:          now.Unix(),
+		CreatedAtISO:       now.Format(time.RFC3339),
 	}
 	raw, err := json.Marshal(rec)
 	if err != nil {
@@ -777,8 +841,8 @@ func (c *ControlStore) ListEvents(filter EventFilter) ([]EventRecord, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	if limit > 500 {
-		limit = 500
+	if limit > 2000 {
+		limit = 2000
 	}
 	wantToolRaw := strings.TrimSpace(filter.Tool)
 	wantTool := strings.ToLower(wantToolRaw)
@@ -786,6 +850,13 @@ func (c *ControlStore) ListEvents(filter EventFilter) ([]EventRecord, error) {
 	wantRepo := strings.ToLower(wantRepoRaw)
 	wantAgentRaw := strings.TrimSpace(filter.AgentID)
 	wantAgent := strings.ToLower(wantAgentRaw)
+	wantSessionRaw := strings.TrimSpace(filter.SessionID)
+	wantErrTypeRaw := strings.TrimSpace(filter.ErrorType)
+	wantErrType := strings.ToLower(wantErrTypeRaw)
+	wantClientRaw := strings.TrimSpace(filter.ClientName)
+	wantClient := strings.ToLower(wantClientRaw)
+	wantModelRaw := strings.TrimSpace(filter.Model)
+	wantModel := strings.ToLower(wantModelRaw)
 	wantQ := strings.ToLower(strings.TrimSpace(filter.Query))
 
 	c.mu.Lock()
@@ -796,6 +867,40 @@ func (c *ControlStore) ListEvents(filter EventFilter) ([]EventRecord, error) {
 
 	var idSets [][][]byte
 	var usedIdx []string
+	if wantSessionRaw != "" {
+		if ids, err := c.eventsCol.FindByIndexValue("session_id", wantSessionRaw); err == nil {
+			idSets = append(idSets, ids)
+			usedIdx = append(usedIdx, "session_id")
+		}
+	}
+	if wantErrTypeRaw != "" {
+		if ids, err := c.eventsCol.FindByIndexValue("error_type", wantErrType); err == nil {
+			idSets = append(idSets, ids)
+			usedIdx = append(usedIdx, "error_type")
+		}
+	}
+	if wantClientRaw != "" {
+		if ids, err := c.eventsCol.FindByIndexValue("client_name", wantClientRaw); err == nil {
+			if wantClient != wantClientRaw {
+				if lowIDs, err2 := c.eventsCol.FindByIndexValue("client_name", wantClient); err2 == nil {
+					ids = unionBytes(ids, lowIDs)
+				}
+			}
+			idSets = append(idSets, ids)
+			usedIdx = append(usedIdx, "client_name")
+		}
+	}
+	if wantModelRaw != "" {
+		if ids, err := c.eventsCol.FindByIndexValue("model", wantModelRaw); err == nil {
+			if wantModel != wantModelRaw {
+				if lowIDs, err2 := c.eventsCol.FindByIndexValue("model", wantModel); err2 == nil {
+					ids = unionBytes(ids, lowIDs)
+				}
+			}
+			idSets = append(idSets, ids)
+			usedIdx = append(usedIdx, "model")
+		}
+	}
 	if wantToolRaw != "" {
 		if ids, err := c.eventsCol.FindByIndexValue("tool", wantTool); err == nil {
 			if wantToolRaw != wantTool {
@@ -891,6 +996,18 @@ func (c *ControlStore) ListEvents(filter EventFilter) ([]EventRecord, error) {
 		if wantAgent != "" && !strings.Contains(strings.ToLower(rec.AgentID), wantAgent) {
 			continue
 		}
+		if wantSessionRaw != "" && strings.TrimSpace(rec.SessionID) != wantSessionRaw && strings.TrimSpace(rec.TransportSessionID) != wantSessionRaw {
+			continue
+		}
+		if wantErrType != "" && strings.ToLower(rec.ErrorType) != wantErrType && strings.ToLower(ClassifyErrorType(rec.ErrorMsg)) != wantErrType {
+			continue
+		}
+		if wantClient != "" && !strings.Contains(strings.ToLower(rec.ClientName+" "+rec.Harness), wantClient) {
+			continue
+		}
+		if wantModel != "" && !strings.Contains(strings.ToLower(rec.Model), wantModel) {
+			continue
+		}
 		if filter.ErrorsOnly && !rec.IsError {
 			continue
 		}
@@ -901,7 +1018,7 @@ func (c *ControlStore) ListEvents(filter EventFilter) ([]EventRecord, error) {
 			continue
 		}
 		if wantQ != "" {
-			hay := strings.ToLower(rec.Tool + " " + rec.Repo + " " + rec.QueryPreview + " " + rec.AgentID + " " + rec.ErrorMsg + " " + rec.FallbackNote)
+			hay := strings.ToLower(rec.Tool + " " + rec.Repo + " " + rec.QueryPreview + " " + rec.ArgsSanitized + " " + rec.AgentID + " " + rec.ClientName + " " + rec.Harness + " " + rec.Model + " " + rec.ErrorType + " " + rec.ErrorMsg + " " + rec.FallbackNote)
 			if !strings.Contains(hay, wantQ) {
 				continue
 			}
@@ -1116,6 +1233,8 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 		if e.Tool != "" {
 			overview.ToolCounts24h[e.Tool]++
 		}
+		overview.TotalReqTokens24h += int64(e.EstReqTokens)
+		overview.TotalRespTokens24h += int64(e.EstRespTokens)
 		latencies = append(latencies, e.LatencyMs)
 		if e.Repo != "" {
 			repoQueries24h[strings.ToLower(e.Repo)]++
@@ -1156,6 +1275,9 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 		overview.P95LatencyMs24h = latencies[p95Idx]
 	}
 	overview.ToolBreakdown = computeToolBreakdown(events)
+	overview.FailureGroups = computeFailureGroups(events)
+	overview.ClientBreakdown = computeClientBreakdown(events)
+	overview.ModelBreakdown = computeModelBreakdown(events)
 
 	sessionList := make([]AgentSessionSummary, 0, len(sessions))
 	for _, s := range sessions {
