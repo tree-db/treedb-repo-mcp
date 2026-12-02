@@ -290,8 +290,10 @@
     background: #f8f8ef;
   }
   tr.subagent-row td:first-child {
-    padding-left: 26px;
     border-left: 3px solid var(--border);
+  }
+  tr.subagent-row td:nth-child(2) {
+    padding-left: 22px;
   }
   .subagent-branch {
     color: var(--muted);
@@ -482,10 +484,10 @@
         <table>
           <thead>
             <tr>
-              <th>Agent / Host</th>
-              <th>State &amp; Push Channel</th>
               <th>Repo / Branch / Task</th>
+              <th>Agent / Host</th>
               <th>Current Work / Last Tool</th>
+              <th>State &amp; Push Channel</th>
               <th>Leases &amp; Inbox</th>
               <th>Last Seen</th>
               <th>Actions</th>
@@ -505,10 +507,10 @@
         <table>
           <thead>
             <tr>
-              <th>Agent / Host</th>
-              <th>State &amp; Push Channel</th>
               <th>Repo / Branch / Task</th>
-              <th>Last Turn / Tool</th>
+              <th>Agent / Host</th>
+              <th>Last Work / Tool</th>
+              <th>State &amp; Push Channel</th>
               <th>Leases &amp; Inbox</th>
               <th>Last Seen</th>
               <th>Actions</th>
@@ -1333,17 +1335,13 @@ function renderAgentRow(a, isChild) {
   const prefix = isChild ? '<span class="subagent-branch">↳</span>' : '';
   return `
     <tr class="${rowCls}">
-      <td>
-        ${prefix}<strong>${esc(a.agent_id)}</strong>${roleBadge}
-        ${meta ? `<div class="mono muted" style="font-size:11px">${esc(meta)}</div>` : ''}
-      </td>
-      <td>
-        <div>${agentStateBadge(a)}</div>
-        <div style="margin-top:3px">${pushChannelBadge(a)}</div>
-      </td>
       <td class="mono">
         <strong>${esc(a.repo || '—')}</strong>
         ${(a.branch || a.task_ref) ? `<div class="muted" style="font-size:11px">${esc([a.branch, a.task_ref].filter(Boolean).join(' · '))}</div>` : ''}
+      </td>
+      <td>
+        ${prefix}<strong>${esc(a.agent_id)}</strong>${roleBadge}
+        ${meta ? `<div class="mono muted" style="font-size:11px">${esc(meta)}</div>` : ''}
       </td>
       <td>
         ${a.summary ? `<div>${esc(a.summary)}</div>` : '<div class="muted">—</div>'}
@@ -1351,6 +1349,10 @@ function renderAgentRow(a, isChild) {
           ${a.status ? esc(a.status) : ''}${a.last_tool ? ' · last: ' + esc(a.last_tool) : ''}${(a.turn_count || a.call_count) ? ` · ${a.turn_count || 0} checkpoints / ${a.call_count || 0} calls` : ''}
         </div>
         ${tokLine}
+      </td>
+      <td>
+        <div>${agentStateBadge(a)}</div>
+        <div style="margin-top:3px">${pushChannelBadge(a)}</div>
       </td>
       <td>
         ${leasesBadges.length ? `<div style="display:flex;gap:4px;flex-wrap:wrap">${leasesBadges.join('')}</div>` : '<span class="muted">—</span>'}
