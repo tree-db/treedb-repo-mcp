@@ -169,7 +169,10 @@ func TestMCPPiggybackPushAndSSENotifications(t *testing.T) {
 		"priority":      "high",
 		"body":          "Live SSE push works!",
 	})
-	if !strings.Contains(sendRes[0].Text, `"delivery_mode": "live_push"`) {
+	var sendPayload struct {
+		DeliveryMode string `json:"delivery_mode"`
+	}
+	if err := json.Unmarshal([]byte(sendRes[0].Text), &sendPayload); err != nil || sendPayload.DeliveryMode != "live_push" {
 		t.Fatalf("expected delivery_mode=live_push for SSE-connected agent, got: %s", sendRes[0].Text)
 	}
 

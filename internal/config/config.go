@@ -432,9 +432,14 @@ var defaultIncludedExts = map[string]string{
 	".tex":        "latex",
 	".bib":        "bibtex",
 	".py":         "python",
+	".pyx":        "python",
+	".pxd":        "python",
+	".pxi":        "python",
 	".lean":       "lean",
 	".v":          "coq",
 	".go":         "go",
+	".mod":        "gomod",
+	".work":       "gowork",
 	".rs":         "rust",
 	".ts":         "typescript",
 	".tsx":        "typescript",
@@ -442,6 +447,9 @@ var defaultIncludedExts = map[string]string{
 	".jsx":        "javascript",
 	".mjs":        "javascript",
 	".cjs":        "javascript",
+	".svelte":     "svelte",
+	".vue":        "vue",
+	".astro":      "astro",
 	".c":          "c",
 	".h":          "c",
 	".cc":         "cpp",
@@ -450,6 +458,15 @@ var defaultIncludedExts = map[string]string{
 	".hpp":        "cpp",
 	".java":       "java",
 	".kt":         "kotlin",
+	".groovy":     "groovy",
+	".gradle":     "groovy",
+	".cs":         "csharp",
+	".fs":         "fsharp",
+	".dart":       "dart",
+	".clj":        "clojure",
+	".erl":        "erlang",
+	".hrl":        "erlang",
+	".f90":        "fortran",
 	".rb":         "ruby",
 	".php":        "php",
 	".sh":         "shell",
@@ -460,6 +477,10 @@ var defaultIncludedExts = map[string]string{
 	".toml":       "toml",
 	".ini":        "ini",
 	".cfg":        "ini",
+	".cue":        "cue",
+	".bzl":        "starlark",
+	".bazel":      "starlark",
+	".cmake":      "cmake",
 	".sql":        "sql",
 	".graphql":    "graphql",
 	".gql":        "graphql",
@@ -476,9 +497,13 @@ var defaultIncludedExts = map[string]string{
 	".exs":        "elixir",
 	".lua":        "lua",
 	".css":        "css",
+	".scss":       "css",
+	".less":       "css",
 	".html":       "html",
 	".htm":        "html",
 	".xml":        "xml",
+	".glade":      "xml",
+	".ui":         "xml",
 	".sol":        "solidity",
 	".dockerfile": "dockerfile",
 }
@@ -486,6 +511,8 @@ var defaultIncludedExts = map[string]string{
 var defaultIncludedBaseNames = map[string]string{
 	"makefile":   "makefile",
 	"dockerfile": "dockerfile",
+	"build":      "starlark",
+	"workspace":  "starlark",
 	"readme":     "text",
 	"license":    "text",
 	"todo":       "text",
@@ -538,6 +565,26 @@ func (c Config) ClassifyRepoFile(relPath string) (string, string, bool, string) 
 	}
 	if lang, ok := defaultIncludedExts[ext]; ok {
 		return strings.TrimPrefix(ext, "."), lang, true, ""
+	}
+	switch ext {
+	case ".tp", ".in", ".tmpl", ".src":
+		innerExt := strings.ToLower(filepath.Ext(strings.TrimSuffix(base, ext)))
+		if innerExt != "" {
+			if _, ex := defaultExcludedExts[innerExt]; !ex {
+				excluded := false
+				for _, uex := range c.ExcludeExtensions {
+					if normalizeExt(uex) == innerExt {
+						excluded = true
+						break
+					}
+				}
+				if !excluded {
+					if innerLang, ok := defaultIncludedExts[innerExt]; ok {
+						return strings.TrimPrefix(innerExt, "."), innerLang, true, ""
+					}
+				}
+			}
+		}
 	}
 	if ext == "" {
 		if lang, ok := defaultIncludedBaseNames[base]; ok {

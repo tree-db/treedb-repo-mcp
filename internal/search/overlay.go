@@ -1135,6 +1135,12 @@ func (e *Engine) searchOverlayCode(
 		if pathPrefix != "" && !strings.HasPrefix(f.Path, pathPrefix) {
 			continue
 		}
+		if v := strings.TrimSpace(opts.PathGlob); v != "" && !matchPathGlob(f.Path, v) {
+			continue
+		}
+		if opts.ExcludeTests && isTestSourcePath(f.Path) {
+			continue
+		}
 
 		var fileHits []Hit
 		for _, ch := range f.Chunks {
@@ -1289,12 +1295,15 @@ func (e *Engine) searchOverlayCode(
 func (e *Engine) searchOverlayPhrase(
 	ov *commitOverlay,
 	opts PhraseOptions,
+	df decodeFormat,
 	spec store.TextAnalyzerSpec,
 	maxPerParent int,
 ) []Hit {
 	if ov == nil || len(ov.Files) == 0 {
 		return nil
 	}
+	ovDF := df
+	ovDF.enclosing = ov.enclosingSpan
 	phrase := strings.TrimSpace(opts.Phrase)
 	qToks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, phrase)
 	if err != nil || len(qToks) == 0 {
@@ -1312,6 +1321,9 @@ func (e *Engine) searchOverlayPhrase(
 			continue
 		}
 		if extFilter != "" && strings.ToLower(f.Ext) != extFilter {
+			continue
+		}
+		if opts.ExcludeTests && isTestSourcePath(f.Path) {
 			continue
 		}
 		var fileHits []Hit
@@ -1361,11 +1373,16 @@ func (e *Engine) searchOverlayPhrase(
 				contentHash:  contentBodyHash(ch.Body),
 			}
 			if matchField == "body" {
-				ml, me, ex := lineSpanAndExcerpt(ch.Body, ch.StartLine, startB, endB)
+				exBudget := 240
+				if ovDF.mode == ResponseModeLocations {
+					exBudget = locationsMaxExcerptRune
+				}
+				ml, me, ex := lineSpanAndExcerpt(ch.Body, ch.StartLine, startB, endB, exBudget)
 				h.MatchLine = ml
 				h.MatchEndLine = me
 				h.MatchExcerpt = ex
 			}
+			applyHitBodyFormat(&h, ch.Body, ch.StartLine, ch.Path, phrase, spec, ovDF)
 			fileHits = append(fileHits, h)
 		}
 		if maxPerParent > 0 && len(fileHits) > maxPerParent {
@@ -1390,7 +1407,10 @@ func truncateUTF8Runes(s string, maxRunes int) string {
 	return s
 }
 
-func lineSpanAndExcerpt(body string, chunkStartLine, startByte, endByte int) (int, int, string) {
+func lineSpanAndExcerpt(body string, chunkStartLine, startByte, endByte, maxRunes int) (int, int, string) {
+	if maxRunes <= 0 {
+		maxRunes = 240
+	}
 	if startByte < 0 || startByte > len(body) {
 		return chunkStartLine, chunkStartLine, ""
 	}
@@ -1409,7 +1429,20 @@ func lineSpanAndExcerpt(body string, chunkStartLine, startByte, endByte int) (in
 	if lineEndRel >= 0 {
 		lineEnd = endByte + lineEndRel
 	}
-	excerpt := truncateUTF8Runes(strings.TrimSpace(body[lineStart:lineEnd]), 240)
+	rawLine := body[lineStart:lineEnd]
+	trimmedLeft := strings.TrimLeft(rawLine, " \t\r\n")
+	leadBytes := len(rawLine) - len(trimmedLeft)
+	exRaw := strings.TrimRight(trimmedLeft, " \t\r\n")
+	relByte := startByte - lineStart - leadBytes
+	if relByte < 0 {
+		relByte = 0
+	}
+	if relByte > len(exRaw) {
+		relByte = len(exRaw)
+	}
+	anchorRune := utf8.RuneCountInString(exRaw[:relByte])
+	matchLen := max(1, utf8.RuneCountInString(body[startByte:endByte]))
+	excerpt := cropRunesAroundAnchor(exRaw, anchorRune, matchLen, maxRunes)
 	return startLine, endLine, excerpt
 }
 
@@ -1424,6 +1457,14 @@ func (e *Engine) searchOverlaySymbols(ov *commitOverlay, opts SymbolOptions) []S
 	kindFilter := strings.ToLower(strings.TrimSpace(opts.Kind))
 	langFilter := strings.ToLower(strings.TrimSpace(opts.Lang))
 	topDirFilter := normalizeTopDirFilter(opts.TopDir)
+	pathPrefixFilter := strings.TrimPrefix(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(opts.PathPrefix)), "./"), "/")
+	var exactPathSet map[string]struct{}
+	if normPaths := normalizeSymbolOutlinePaths(opts); len(normPaths) > 0 {
+		exactPathSet = make(map[string]struct{}, len(normPaths))
+		for _, p := range normPaths {
+			exactPathSet[p] = struct{}{}
+		}
+	}
 
 	var symSpec store.TextAnalyzerSpec
 	if e != nil && e.store != nil {
@@ -1465,6 +1506,14 @@ func (e *Engine) searchOverlaySymbols(ov *commitOverlay, opts SymbolOptions) []S
 	var tier1, tier2, tier3 []SymbolHit
 	for _, f := range ov.Files {
 		if f == nil || f.Status != "indexed" || len(f.Symbols) == 0 {
+			continue
+		}
+		if len(exactPathSet) > 0 {
+			if _, ok := exactPathSet[f.Path]; !ok {
+				continue
+			}
+		}
+		if pathPrefixFilter != "" && !strings.HasPrefix(f.Path, pathPrefixFilter) {
 			continue
 		}
 		for _, doc := range f.Symbols {

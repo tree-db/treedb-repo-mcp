@@ -8,23 +8,21 @@ description: "Use the local or shared treedb-repo-mcp server FIRST before runnin
 
 Use `treedb` MCP tools **first** whenever navigating, debugging, or researching any registered or GitHub repository instead of running broad recursive `grep`/`rg` loops, reading whole files, or paginating the GitHub API.
 
-## Tool Order (Follow Automatically)
+## 3-Step Token-Efficient Workflow (Follow Automatically)
 
 1. **Check mounted repositories (`list_repos`):**
    - Call `list_repos` first. If a needed GitHub repository is not mounted yet, call `register_repo(github_repo="owner/repo", pinned=false, wait_lexical_sec=15)` so lexical and AST symbol search are ready in seconds (unused unpinned repos auto-evict after 14 days).
-2. **Jump straight to definitions (`find_symbol`):**
-   - Call `find_symbol(name=..., defs_only=true, include_body=true)` to locate exact function, method, struct, class, or type definitions across Go, C, C++, Rust, Python, TypeScript, JavaScript, and Java without grepping test noise.
-3. **Trace call chains and blast radius (`code_graph`):**
-   - Call `code_graph(symbol=..., mode="summary"|"callers"|"callees"|"blast_radius"|"call_path", target=..., depth=2)` for sub-millisecond AST call-graph and impact traversal.
-4. **Search passages and exact literals (`search_code`, `phrase_search`):**
-   - Call `search_code(query=..., response_mode="passage")` for compact line-snapped code/doc excerpts.
-   - Call `phrase_search(phrase=...)` for exact error strings, log templates, or multi-word literals (native Block-Max WAND positional search).
-5. **Read only the lines you need (`get_file_context`):**
-   - Call `get_file_context(path=..., start_line=..., end_line=...)` (or batch `paths=[...]`) to inspect only the relevant ~40–80 line window.
-6. **Verify exact branch/commit state (`ref`):**
-   - Pass `ref="HEAD"` (or any commit SHA, branch, or tag) whenever verifying claims against a specific commit or unindexed feature branch. TreeDB computes an in-memory `git diff-tree` + `git cat-file` overlay and proves `drift: false` (failing closed instead of serving stale code).
-7. **GitHub issues, PRs, and reviews (`search_github`, `get_github_thread`):**
-   - Always pass `exclude_bots=true` and reconstruct full discussion threads with `get_github_thread` before citing.
+2. **Step 1 — Discover & Graph in Parallel (compact unique-file payloads):**
+   - Call `find_symbol(name=...|names=[...], defs_only=true, include_body=true, top_k=8)` to locate exact definitions **with their source body and `caller_files` in one hop**.
+   - Call `code_graph(symbols=[...], mode="call_tree", path_prefix=...)` (or `mode="summary"|"callers"|"callees"|"blast_radius"|"call_path"`) to trace BOTH 2-hop upstream callers and 2-hop downstream callees with resolved `Receiver.Method` targets in one call.
+   - Call `phrase_search(phrase=...|phrases=[...], response_mode="locations", top_k=20)` and `search_code(query=..., response_mode="locations", top_k=12)` for compact unique-file discovery, or omit `query` and pass `search_code(path_prefix=..., path_glob="*pat1*,*pat2*", exclude_tests=true)` for fast TreeDB B-tree prefix/glob file listing without shell `find`/`rg --files`.
+3. **Step 2 — Batch File Outlines & Targeted Reads (`find_symbol(paths=[...])` + `get_file_context(paths=[...])`):**
+   - Call `find_symbol(paths=[...])` on candidate files to get complete AST symbol outlines (`QualifiedName`, `kind`, `start_line..end_line`, `sig`) in one call without reading whole files.
+   - Then batch only the needed line spans into **one** `get_file_context(paths=[{"path": "...", "start_line": ..., "end_line": ...}, ...])` call (~60–100 lines per window).
+4. **Step 3 — Verify & Stop (plus Commit-Pinned `ref` & GitHub):**
+   - Conclude as soon as target files, symbols, and call chains are verified.
+   - Pass `ref="HEAD"` (or any commit SHA, branch, or tag) whenever verifying claims against a specific commit or unindexed feature branch.
+   - For GitHub issues/PRs (`search_github`, `get_github_thread`), always pass `exclude_bots=true`.
 
 ## When NOT to Use a Remote MCP Server
 

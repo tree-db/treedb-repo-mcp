@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 
@@ -1158,5 +1159,166 @@ func WarmCaller() {
 	}
 	if len(res2.Callers) != 1 || res2.Callers[0].CallerName != "WarmCaller" {
 		t.Fatalf("expected WarmCaller after watermark refresh, got %+v", res2.Callers)
+	}
+}
+
+func TestCodeGraph_PathPrefixFiltersCallersAndBlastRadius(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("core/target.go", `package core
+func SharedTarget() {}
+`)
+	write("a/caller.go", `package a
+import "core"
+func CallerA() { core.SharedTarget() }
+func TopA() { CallerA() }
+`)
+	write("b/caller.go", `package b
+import "core"
+func CallerB() { core.SharedTarget() }
+func TopB() { CallerB() }
+`)
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+
+	// mode="callers" with path_prefix="b/" and TopK=1 must return CallerB even if a/ sorts first.
+	callersRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol:     "SharedTarget",
+		Mode:       "callers",
+		PathPrefix: "b/",
+		TopK:       1,
+	})
+	if err != nil {
+		t.Fatalf("callers with path_prefix: %v", err)
+	}
+	if len(callersRes.Callers) != 1 || callersRes.Callers[0].CallerName != "CallerB" {
+		t.Fatalf("expected only CallerB under b/, got %+v", callersRes.Callers)
+	}
+
+	// mode="blast_radius" with path_prefix="b/" must exclude a/ callers.
+	blastRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol:     "SharedTarget",
+		Mode:       "blast_radius",
+		Depth:      2,
+		PathPrefix: "b/",
+	})
+	if err != nil {
+		t.Fatalf("blast_radius with path_prefix: %v", err)
+	}
+	if len(blastRes.BlastRadius) == 0 {
+		t.Fatalf("expected non-empty blast_radius under b/")
+	}
+	for _, hit := range blastRes.BlastRadius {
+		if !strings.HasPrefix(hit.Path, "b/") {
+			t.Fatalf("blast_radius leaked non-b/ caller: %+v", hit)
+		}
+	}
+}
+
+func TestCodeGraph_CallTreePreservesSameNamedReceiverMethodsAcrossPackages(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("pkga/service.go", `package pkga
+
+type Service struct{}
+
+func (s *Service) Run() {
+	helperA()
+}
+
+func helperA() {}
+`)
+	write("pkgb/service.go", `package pkgb
+
+type Service struct{}
+
+func (s *Service) Run() {
+	helperB()
+}
+
+func helperB() {}
+`)
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	res, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "Service",
+		Mode:   "call_tree",
+		Depth:  2,
+	})
+	if err != nil {
+		t.Fatalf("call_tree Service: %v", err)
+	}
+
+	var sawA, sawB bool
+	for _, step := range res.CallTree {
+		if step.Path == "pkga/service.go" && step.To == "helperA" {
+			sawA = true
+		}
+		if step.Path == "pkgb/service.go" && step.To == "helperB" {
+			sawB = true
+		}
+	}
+	if !sawA || !sawB {
+		t.Fatalf("expected call_tree to expand both pkga/service.go->helperA and pkgb/service.go->helperB, got %+v", res.CallTree)
 	}
 }

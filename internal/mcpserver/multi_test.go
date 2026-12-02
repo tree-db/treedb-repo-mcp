@@ -349,7 +349,7 @@ func TestMultiRepoCommitPinnedMCPQuery(t *testing.T) {
 	if isErr {
 		t.Fatalf("memory_recall error: %s", txt)
 	}
-	if !strings.Contains(txt, `"stale_code_warning": true`) || !strings.Contains(txt, `"wal.go"`) {
+	if (!strings.Contains(txt, `"stale_code_warning":true`) && !strings.Contains(txt, `"stale_code_warning": true`)) || !strings.Contains(txt, `"wal.go"`) {
 		t.Fatalf("expected stale_code_warning on wal.go at featSHA, got: %s", txt)
 	}
 
@@ -361,7 +361,7 @@ func TestMultiRepoCommitPinnedMCPQuery(t *testing.T) {
 	if isErr {
 		t.Fatalf("memory_invalidate error: %s", txt)
 	}
-	if !strings.Contains(txt, `"active": false`) {
+	if !strings.Contains(txt, `"active":false`) && !strings.Contains(txt, `"active": false`) {
 		t.Fatalf("expected active: false after invalidate, got: %s", txt)
 	}
 }

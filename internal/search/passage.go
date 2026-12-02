@@ -13,11 +13,13 @@ import (
 )
 
 const (
-	ResponseModeCompact = "compact"
-	ResponseModePassage = "passage"
-	ResponseModeChunk   = "chunk"
+	ResponseModeLocations = "locations"
+	ResponseModeCompact   = "compact"
+	ResponseModePassage   = "passage"
+	ResponseModeChunk     = "chunk"
 
 	defaultMaxPassageRunes  = 900
+	locationsMaxExcerptRune = 160
 	minMaxPassageRunes      = 120
 	maxMaxPassageRunes      = 4000
 	adaptivePassageBudget   = 5200
@@ -58,12 +60,14 @@ func normalizeResponseMode(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", ResponseModeCompact:
 		return ResponseModeCompact, nil
+	case ResponseModeLocations:
+		return ResponseModeLocations, nil
 	case ResponseModePassage:
 		return ResponseModePassage, nil
 	case ResponseModeChunk:
 		return ResponseModeChunk, nil
 	default:
-		return "", fmt.Errorf("unsupported response_mode %q (want compact, passage, or chunk)", raw)
+		return "", fmt.Errorf("unsupported response_mode %q (want locations, compact, passage, or chunk)", raw)
 	}
 }
 
@@ -120,6 +124,24 @@ func makeDecodeFormatForTopK(modeRaw string, maxPassageRunes, topK int, explain 
 // metadata before final serialization.
 func applyHitBodyFormat(h *Hit, body string, chunkStartLine int, path, query string, spec store.TextAnalyzerSpec, df decodeFormat) {
 	switch df.mode {
+	case ResponseModeLocations:
+		ex, mStart, mEnd, sym, terms := extractLocationMatch(body, chunkStartLine, path, query, spec, locationsMaxExcerptRune, df.enclosing, df.explain)
+		if mStart > 0 && h.MatchLine == 0 {
+			h.MatchLine = mStart
+			h.MatchEndLine = mEnd
+		}
+		if sym != "" && h.Symbol == "" {
+			h.Symbol = sym
+		}
+		if h.MatchExcerpt == "" && ex != "" {
+			h.MatchExcerpt = ex
+		}
+		h.Snippet = ""
+		h.Passage = ""
+		h.Body = ""
+		if df.explain && len(h.MatchedTerms) == 0 && len(terms) > 0 {
+			h.MatchedTerms = terms
+		}
 	case ResponseModePassage:
 		passage, pStart, pEnd, sym, terms := extractFocusedPassageDetailed(body, chunkStartLine, path, query, spec, df.maxPassageRunes, df.enclosing, df.explain)
 		h.Passage = passage
@@ -147,27 +169,69 @@ func applyHitBodyFormat(h *Hit, body string, chunkStartLine int, path, query str
 	}
 }
 
-// projectResponseForMode enforces the final serialization contract for
-// response_mode="passage" after all post-filters and parent collapses complete.
+// projectResponseForMode enforces the final serialization contract after all
+// post-filters and parent collapses complete.
 func projectResponseForMode(resp *Response, df decodeFormat) {
-	if resp == nil || df.mode != ResponseModePassage {
+	if resp == nil {
 		return
 	}
-	if !df.explain {
-		resp.HybridStats = nil
-		resp.TextStats = nil
-	}
-	for i := range resp.Hits {
-		h := &resp.Hits[i]
-		h.Snippet = ""
-		h.Body = ""
+	switch df.mode {
+	case ResponseModeLocations:
 		if !df.explain {
-			h.MatchedTerms = nil
-			h.TextMatches = nil
-			h.MatchFields = nil
-			h.MatchExcerpt = ""
+			resp.HybridStats = nil
+			resp.TextStats = nil
+		}
+		for i := range resp.Hits {
+			h := &resp.Hits[i]
+			if h.MatchExcerpt == "" {
+				src := strings.TrimSpace(h.Snippet)
+				if src == "" {
+					src = strings.TrimSpace(h.Passage)
+				}
+				if len(src) > locationsMaxExcerptRune {
+					runes := []rune(src)
+					if len(runes) > locationsMaxExcerptRune {
+						src = string(runes[:locationsMaxExcerptRune])
+					}
+				}
+				h.MatchExcerpt = src
+			}
+			h.ScoreKind = ""
+			h.Ext = ""
+			h.Lang = ""
+			h.Snippet = ""
+			h.Passage = ""
+			h.Body = ""
+			h.ChunkOrdinal = nil
 			h.ChunkCount = 0
-			h.UpdatedAt = ""
+			if h.Source == "repo" {
+				h.ID = ""
+				h.Title = ""
+				h.UpdatedAt = ""
+			}
+			if !df.explain {
+				h.MatchedTerms = nil
+				h.TextMatches = nil
+				h.MatchFields = nil
+			}
+		}
+	case ResponseModePassage:
+		if !df.explain {
+			resp.HybridStats = nil
+			resp.TextStats = nil
+		}
+		for i := range resp.Hits {
+			h := &resp.Hits[i]
+			h.Snippet = ""
+			h.Body = ""
+			if !df.explain {
+				h.MatchedTerms = nil
+				h.TextMatches = nil
+				h.MatchFields = nil
+				h.MatchExcerpt = ""
+				h.ChunkCount = 0
+				h.UpdatedAt = ""
+			}
 		}
 	}
 }
@@ -224,6 +288,134 @@ func splitLineSpans(body string) []lineSpan {
 		}
 	}
 	return spans
+}
+
+func extractLocationMatch(
+	body string,
+	chunkStartLine int,
+	path, query string,
+	spec store.TextAnalyzerSpec,
+	maxRunes int,
+	enclosing EnclosingSpanFunc,
+	collectTerms bool,
+) (string, int, int, string, []string) {
+	if strings.TrimSpace(body) == "" {
+		return "", 0, 0, "", nil
+	}
+	if maxRunes <= 0 {
+		maxRunes = locationsMaxExcerptRune
+	}
+	if chunkStartLine <= 0 {
+		chunkStartLine = 1
+	}
+	spans := splitLineSpans(body)
+	if len(spans) == 0 {
+		return "", 0, 0, "", nil
+	}
+	anchorStartByte, anchorEndByte, hasMatch, terms := findBestMatchAnchor(body, spans, query, spec, maxRunes, collectTerms)
+	aStart, aEnd := 0, 0
+	if hasMatch {
+		aStart = lineIndexForOffset(spans, anchorStartByte)
+		endByte := anchorEndByte
+		if endByte > anchorStartByte {
+			endByte--
+		}
+		aEnd = lineIndexForOffset(spans, endByte)
+	} else {
+		for i, sp := range spans {
+			if strings.TrimSpace(body[sp.start:sp.end]) != "" {
+				aStart = i
+				break
+			}
+		}
+		aEnd = aStart
+	}
+	endIdx := aStart
+	if aEnd > aStart && aStart+1 < len(spans) {
+		endIdx = aStart + 1
+	} else if aStart+1 < len(spans) {
+		cand := strings.TrimSpace(strings.ReplaceAll(body[spans[aStart].start:spans[aStart+1].end], "\r\n", "\n"))
+		if utf8.RuneCountInString(cand) <= maxRunes {
+			endIdx = aStart + 1
+		}
+	}
+	matchLine := chunkStartLine + aStart
+	matchEndLine := chunkStartLine + endIdx
+	sym := ""
+	if enclosing != nil && path != "" {
+		if _, _, sName, ok := enclosing(path, matchLine); ok {
+			sym = sName
+		}
+	}
+	rawSeg := body[spans[aStart].start:spans[endIdx].end]
+	trimmedLeft := strings.TrimLeft(rawSeg, " \t\r\n")
+	leadBytes := len(rawSeg) - len(trimmedLeft)
+	exRaw := strings.TrimRight(trimmedLeft, " \t\r\n")
+	anchorRune := 0
+	matchLenRunes := 1
+	if hasMatch {
+		relByte := anchorStartByte - spans[aStart].start - leadBytes
+		if relByte < 0 {
+			relByte = 0
+		}
+		if relByte > len(exRaw) {
+			relByte = len(exRaw)
+		}
+		anchorRune = utf8.RuneCountInString(strings.ReplaceAll(exRaw[:relByte], "\r\n", "\n"))
+		sB := max(0, min(anchorStartByte, len(body)))
+		eB := max(sB, min(anchorEndByte, len(body)))
+		if ml := utf8.RuneCountInString(body[sB:eB]); ml > 0 {
+			matchLenRunes = ml
+		}
+	}
+	ex := cropRunesAroundAnchor(exRaw, anchorRune, matchLenRunes, maxRunes)
+	return ex, matchLine, matchEndLine, sym, terms
+}
+
+// cropRunesAroundAnchor crops s to at most maxRunes runes while ensuring the
+// match at anchorRune remains inside the returned excerpt.
+func cropRunesAroundAnchor(s string, anchorRune, anchorLenRunes, maxRunes int) string {
+	norm := strings.ReplaceAll(s, "\r\n", "\n")
+	if maxRunes <= 0 {
+		return norm
+	}
+	runes := []rune(norm)
+	if len(runes) <= maxRunes {
+		return norm
+	}
+	if anchorRune < 0 {
+		anchorRune = 0
+	}
+	if anchorRune >= len(runes) {
+		anchorRune = len(runes) - 1
+	}
+	if anchorLenRunes <= 0 {
+		anchorLenRunes = 1
+	}
+	if anchorRune+min(anchorLenRunes, maxRunes) <= maxRunes {
+		if maxRunes == 1 {
+			return string(runes[:1])
+		}
+		return strings.TrimRight(string(runes[:maxRunes-1]), " \t") + "…"
+	}
+	if maxRunes <= 2 {
+		return string(runes[anchorRune : anchorRune+1])
+	}
+	inner := maxRunes - 2
+	lead := inner / 4
+	startR := anchorRune - lead
+	if startR < 0 {
+		startR = 0
+	}
+	if startR+inner >= len(runes) {
+		tailBudget := maxRunes - 1
+		startR = len(runes) - tailBudget
+		if startR < 0 {
+			startR = 0
+		}
+		return "…" + strings.TrimLeft(string(runes[startR:]), " \t")
+	}
+	return "…" + strings.TrimSpace(string(runes[startR:startR+inner])) + "…"
 }
 
 func findBestMatchAnchor(body string, spans []lineSpan, query string, spec store.TextAnalyzerSpec, maxRunes int, collectTerms bool) (int, int, bool, []string) {

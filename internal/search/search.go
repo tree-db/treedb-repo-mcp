@@ -26,12 +26,12 @@ import (
 // Hit is one normalized search result across repo code/docs, GitHub issues,
 // GitHub PRs, or GitHub comments/reviews.
 type Hit struct {
-	ID               string                        `json:"id"`
+	ID               string                        `json:"id,omitempty"`
 	Repo             string                        `json:"repo,omitempty"`
-	Source           string                        `json:"source"` // "repo", "issue", "pr", "comment"
+	Source           string                        `json:"source,omitempty"` // "repo", "issue", "pr", "comment"
 	Rank             int                           `json:"rank"`
-	Score            float64                       `json:"score"`
-	ScoreKind        string                        `json:"score_kind"`
+	Score            float64                       `json:"score,omitempty"`
+	ScoreKind        string                        `json:"score_kind,omitempty"`
 	Title            string                        `json:"title,omitempty"`
 	Path             string                        `json:"path,omitempty"`
 	Ext              string                        `json:"ext,omitempty"`
@@ -122,6 +122,8 @@ type CodeOptions struct {
 	Lang                       string `json:"lang,omitempty"`
 	Path                       string `json:"path,omitempty"`
 	PathPrefix                 string `json:"path_prefix,omitempty"`
+	PathGlob                   string `json:"path_glob,omitempty"`
+	ExcludeTests               bool   `json:"exclude_tests,omitempty"`
 	TopK                       int    `json:"top_k,omitempty"`
 	MaxChunksPerFile           int    `json:"max_chunks_per_file,omitempty"`
 	ResponseMode               string `json:"response_mode,omitempty"`     // "compact" (default), "passage", "chunk"
@@ -159,20 +161,24 @@ type GitHubOptions struct {
 
 // PhraseOptions configures exact phrase/proximity search over TreeDB text-v2 positions.
 type PhraseOptions struct {
-	Phrase            string `json:"phrase"`
-	Ref               string `json:"ref,omitempty"` // optional git commit SHA/ref for commit-exact fail-closed search (collection=repo)
-	Slop              int    `json:"slop,omitempty"`
-	Collection        string `json:"collection,omitempty"` // "repo" (default), "gh_items", "gh_comments"
-	TopDir            string `json:"top_dir,omitempty"`
-	Ext               string `json:"ext,omitempty"`
-	ExcludeBots       bool   `json:"exclude_bots,omitempty"`
-	State             string `json:"state,omitempty"`
-	BodyOnly          bool   `json:"body_only,omitempty"`
-	ExactLiteral      bool   `json:"exact_literal,omitempty"`
-	DedupeContent     bool   `json:"dedupe_content,omitempty"`
-	TopK              int    `json:"top_k,omitempty"`
-	MaxPerParent      int    `json:"max_per_parent,omitempty"`
-	Explain           bool   `json:"explain,omitempty"`
+	Phrase            string   `json:"phrase,omitempty"`
+	Phrases           []string `json:"phrases,omitempty"` // batch exact phrases (up to 6) searched in one call
+	Ref               string   `json:"ref,omitempty"`     // optional git commit SHA/ref for commit-exact fail-closed search (collection=repo)
+	Slop              int      `json:"slop,omitempty"`
+	Collection        string   `json:"collection,omitempty"` // "repo" (default), "gh_items", "gh_comments"
+	TopDir            string   `json:"top_dir,omitempty"`
+	Ext               string   `json:"ext,omitempty"`
+	ExcludeBots       bool     `json:"exclude_bots,omitempty"`
+	ExcludeTests      bool     `json:"exclude_tests,omitempty"`
+	State             string   `json:"state,omitempty"`
+	BodyOnly          bool     `json:"body_only,omitempty"`
+	ExactLiteral      bool     `json:"exact_literal,omitempty"`
+	DedupeContent     bool     `json:"dedupe_content,omitempty"`
+	TopK              int      `json:"top_k,omitempty"`
+	MaxPerParent      int      `json:"max_per_parent,omitempty"`
+	ResponseMode      string   `json:"response_mode,omitempty"`     // "locations", "compact" (default), "passage", "chunk"
+	MaxPassageRunes   int      `json:"max_passage_runes,omitempty"` // default 900 (clamped 120..4000)
+	Explain           bool     `json:"explain,omitempty"`
 	internalFetchTopK int
 	internalOverlay   *commitOverlay
 }
@@ -1272,6 +1278,9 @@ func extractSnippet(body, query string, analyzer collections.TextAnalyzer, analy
 // SearchCode searches repo_chunks using TreeDB Text-v2, IndexStatePostfilter,
 // MaxChunksPerParent, and optional vector RRF.
 func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, error) {
+	if strings.TrimSpace(opts.Query) == "" && hasFileListFilter(opts) {
+		return e.listCodeFiles(ctx, opts, time.Now())
+	}
 	return e.searchCodeWithVec(ctx, opts, nil, false, nil)
 }
 
@@ -1380,6 +1389,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			merged := append(filtered, ovHits...)
 			merged, omittedDedup, hasMore := finalizeCodeHits(merged, topK, dedupeContent, df.mode == ResponseModePassage, false)
 			baseRes.Hits = merged
+			projectResponseForMode(&baseRes, df)
 			baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
 			baseRes.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 			var budgetHit, baseTruncated bool
@@ -1426,8 +1436,10 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		return Response{}, err
 	}
 
-	// Pure lexical with Explain requested and no scalar filter/pathPrefix -> direct SearchText to surface full TextSearchExplain!
-	if mode == "lexical" && opts.Explain && filter == nil && pathPrefix == "" {
+	pathGlob := strings.TrimSpace(opts.PathGlob)
+
+	// Pure lexical with Explain requested and no scalar filter/pathPrefix/pathGlob/excludeTests -> direct SearchText to surface full TextSearchExplain!
+	if mode == "lexical" && opts.Explain && filter == nil && pathPrefix == "" && pathGlob == "" && !opts.ExcludeTests {
 		reqTopK := topK
 		if dedupeContent {
 			reqTopK = dedupeOverfetchTopK(topK)
@@ -1490,7 +1502,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	if dedupeContent {
 		reqTopK = max(reqTopK, dedupeOverfetchTopK(topK))
 	}
-	if pathPrefix != "" {
+	if pathPrefix != "" || pathGlob != "" || opts.ExcludeTests {
 		reqTopK = max(reqTopK, min(topK*8, 200))
 	}
 	if filter != nil && (mode == "vector" || mode == "hybrid") {
@@ -1579,10 +1591,18 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	hits := decodeRepoHybridResultsWithFormat(repoSpec, hResp.Results, opts.Query, df)
 	omittedPost := 0
 	moreAfterTopK := false
-	if pathPrefix != "" || (filter != nil && usedVector) {
+	if pathPrefix != "" || pathGlob != "" || opts.ExcludeTests || (filter != nil && usedVector) {
 		filtered := make([]Hit, 0, len(hits))
 		for _, h := range hits {
 			if pathPrefix != "" && !strings.HasPrefix(h.Path, pathPrefix) {
+				omittedPost++
+				continue
+			}
+			if pathGlob != "" && !matchPathGlob(h.Path, pathGlob) {
+				omittedPost++
+				continue
+			}
+			if opts.ExcludeTests && isTestSourcePath(h.Path) {
 				omittedPost++
 				continue
 			}
@@ -1947,9 +1967,144 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 // lanes, optionally combined with scalar filters and MaxChunksPerParent.
 func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response, error) {
 	start := time.Now()
+	if len(opts.Phrases) > 0 {
+		seenP := make(map[string]struct{}, len(opts.Phrases)+1)
+		uniqueP := make([]string, 0, len(opts.Phrases)+1)
+		addP := func(raw string) {
+			p := strings.TrimSpace(raw)
+			if p == "" {
+				return
+			}
+			keyP := p
+			if !opts.ExactLiteral {
+				keyP = strings.ToLower(p)
+			}
+			if _, ok := seenP[keyP]; ok {
+				return
+			}
+			seenP[keyP] = struct{}{}
+			uniqueP = append(uniqueP, p)
+		}
+		if opts.Phrase != "" {
+			addP(opts.Phrase)
+		}
+		for _, p := range opts.Phrases {
+			addP(p)
+			if len(uniqueP) >= 6 {
+				break
+			}
+		}
+		if len(uniqueP) > 0 {
+			topK := normalizeTopK(opts.TopK)
+			perPTopK := min(max(topK, 10), 25)
+			type mergedHit struct {
+				hit     Hit
+				matches int
+			}
+			byKey := make(map[string]int, topK)
+			entries := make([]mergedHit, 0, topK)
+			var snap *SnapshotInfo
+			var notes []string
+			sumCands, sumOmitCap, sumOmitPost := 0, 0, 0
+			anySubTrunc, anyBudgetHit := false, false
+			pinnedRef := opts.Ref
+			if strings.TrimSpace(opts.Ref) != "" {
+				ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
+				if ovErr != nil {
+					return Response{}, ovErr
+				}
+				if ov != nil && ov.TargetSHA != "" {
+					pinnedRef = ov.TargetSHA
+				}
+			}
+			locUniqueFile := strings.EqualFold(strings.TrimSpace(opts.ResponseMode), ResponseModeLocations) && opts.MaxPerParent == 1
+			for _, p := range uniqueP {
+				sub := opts
+				sub.Ref = pinnedRef
+				sub.Phrase = p
+				sub.Phrases = nil
+				sub.TopK = perPTopK
+				subRes, err := e.PhraseSearch(ctx, sub)
+				if err != nil {
+					return Response{}, err
+				}
+				if snap == nil {
+					snap = subRes.Snapshot
+				}
+				notes = appendUniqueNotes(notes, subRes.Notes...)
+				if subRes.Stats != nil {
+					sumCands += subRes.Stats.CandidatesEvaluated
+					sumOmitCap += subRes.Stats.OmittedByParentCap
+					sumOmitPost += subRes.Stats.OmittedByPostFilter
+					if subRes.Stats.Truncated {
+						anySubTrunc = true
+					}
+					if subRes.Stats.CandidateBudgetExhausted {
+						anyBudgetHit = true
+					}
+				}
+				for _, h := range subRes.Hits {
+					var key string
+					if h.Path != "" {
+						key = h.Path
+						if !locUniqueFile {
+							key = fmt.Sprintf("%s#%d", h.Path, h.MatchLine)
+						}
+					} else if locUniqueFile && h.Number > 0 {
+						key = fmt.Sprintf("gh:%d", h.Number)
+					} else {
+						key = fmt.Sprintf("%s:%d:%s:%s", h.Source, h.Number, h.ID, h.URL)
+					}
+					if idx, exists := byKey[key]; exists {
+						entries[idx].matches++
+						if h.Score > entries[idx].hit.Score {
+							entries[idx].hit.Score = h.Score
+						}
+					} else {
+						byKey[key] = len(entries)
+						entries = append(entries, mergedHit{hit: h, matches: 1})
+					}
+				}
+			}
+			sort.SliceStable(entries, func(i, j int) bool {
+				if entries[i].matches != entries[j].matches {
+					return entries[i].matches > entries[j].matches
+				}
+				iTest := isTestSourcePath(entries[i].hit.Path)
+				jTest := isTestSourcePath(entries[j].hit.Path)
+				if iTest != jTest {
+					return !iTest
+				}
+				return entries[i].hit.Score > entries[j].hit.Score
+			})
+			totalEntries := len(entries)
+			more := totalEntries > topK
+			if more {
+				entries = entries[:topK]
+			}
+			hits := make([]Hit, len(entries))
+			for i, ent := range entries {
+				ent.hit.Rank = i + 1
+				hits[i] = ent.hit
+			}
+			return Response{
+				Query:     strings.Join(uniqueP, " | "),
+				Mode:      "phrase",
+				ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
+				Snapshot:  snap,
+				Notes:     notes,
+				Stats:     buildResultStats(hits, max(sumCands, totalEntries), sumOmitCap, sumOmitPost, more || anySubTrunc, anyBudgetHit),
+				Hits:      hits,
+			}, nil
+		}
+	}
 	topK := normalizeTopK(opts.TopK)
 	if opts.internalFetchTopK > 0 {
 		topK = opts.internalFetchTopK
+	}
+	df, dfErr := makeDecodeFormatForTopK(opts.ResponseMode, opts.MaxPassageRunes, topK, opts.Explain, e.getEnclosingSpanFunc())
+	if dfErr != nil {
+		return Response{}, dfErr
 	}
 	colName := strings.ToLower(strings.TrimSpace(opts.Collection))
 	if colName == "" {
@@ -2011,7 +2166,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 				filtered = append(filtered, h)
 			}
 			spec := e.store.TextAnalyzerFor(e.store.RepoChunks)
-			ovHits := e.searchOverlayPhrase(ov, opts, spec, maxPerParent)
+			ovHits := e.searchOverlayPhrase(ov, opts, df, spec, maxPerParent)
 			merged := append(filtered, ovHits...)
 			sort.SliceStable(merged, func(i, j int) bool {
 				if merged[i].Score != merged[j].Score {
@@ -2047,6 +2202,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 				merged[i].Rank = i + 1
 			}
 			baseRes.Hits = merged
+			projectResponseForMode(&baseRes, df)
 			baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
 			baseRes.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 			var budgetHit, baseTruncated bool
@@ -2107,10 +2263,12 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	if maxPerParent <= 0 {
 		maxPerParent = 2
 	}
-	needsPostFilter := opts.BodyOnly || opts.ExactLiteral || opts.DedupeContent
+	needsPostFilter := opts.BodyOnly || opts.ExactLiteral || opts.DedupeContent || opts.ExcludeTests
 	reqTopK := topK
 	if needsPostFilter {
 		reqTopK = min(max(topK*8, 64), 400)
+	} else if df.mode == ResponseModeLocations && colName == "repo" {
+		reqTopK = min(max(topK*3, 48), 200)
 	}
 
 	const phraseCandLimit = 4096
@@ -2133,7 +2291,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		}
 		resp.Explain = tResp.Explain
 		resp.TextStats = &tResp.Stats
-		hits, omittedCap, omittedPost, moreAfterTopK := decodePhraseTextResultsForCollection(e.store.CollectionName(col), e.store.TextAnalyzerFor(col), tResp.Results, opts, effSlop, topK, maxPerParent)
+		hits, omittedCap, omittedPost, moreAfterTopK := decodePhraseTextResultsForCollection(e.store.CollectionName(col), e.store.TextAnalyzerFor(col), df, tResp.Results, opts, effSlop, topK, maxPerParent)
 		resp.Hits = hits
 		cands := int(tResp.Stats.TextPhraseCandidatesChecked)
 		if cands == 0 {
@@ -2155,6 +2313,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			blockMaxScorePruned ||
 			(needsPostFilter && len(tResp.Results) >= fetchTopK)
 		resp.Stats = buildResultStats(resp.Hits, cands, omittedCap, omittedPost, moreAfterTopK || retrievalTruncated, budgetHit)
+		projectResponseForMode(&resp, df)
 		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 		return resp, nil
 	}
@@ -2191,7 +2350,16 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	if needsPostFilter {
 		applyParentCap = maxPerParent
 	}
-	hits, omittedCap, omittedPost, moreAfterTopK := decodePhraseHybridResultsForCollection(e.store.CollectionName(col), e.store.TextAnalyzerFor(col), hResp.Results, opts, effSlop, topK, applyParentCap)
+	hits, omittedCap, omittedPost, moreAfterTopK := decodePhraseHybridResultsForCollection(e.store.CollectionName(col), e.store.TextAnalyzerFor(col), df, hResp.Results, opts, effSlop, topK, applyParentCap)
+	if df.mode == ResponseModeLocations && colName == "repo" && !opts.ExcludeTests && len(hits) > 1 {
+		// Surface production files ahead of test files while preserving BM25 order within each group.
+		sort.SliceStable(hits, func(i, j int) bool {
+			return !isTestSourcePath(hits[i].Path) && isTestSourcePath(hits[j].Path)
+		})
+		for i := range hits {
+			hits[i].Rank = i + 1
+		}
+	}
 	resp.Hits = hits
 	cands := int(hResp.Stats.TextPhraseCandidatesChecked)
 	if cands == 0 {
@@ -2208,6 +2376,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		(len(leaves) == 0 && int(hResp.Stats.TextPhraseCandidatesMatched) > len(hResp.Results)+collapseRej) ||
 		(needsPostFilter && len(hResp.Results) >= reqTopK)
 	resp.Stats = buildResultStats(resp.Hits, cands, totalOmittedCap, omittedPost, moreAfterTopK || retrievalTruncated, budgetHit)
+	projectResponseForMode(&resp, df)
 	resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 	return resp, nil
 }
@@ -2430,7 +2599,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 
 // FileChunkView is returned by GetFileContext.
 type FileChunkView struct {
-	Path         string `json:"path"`
+	Path         string `json:"path,omitempty"`
 	ChunkOrdinal int    `json:"chunk_ordinal"`
 	ChunkCount   int    `json:"chunk_count"`
 	Heading      string `json:"heading,omitempty"`
@@ -2834,18 +3003,68 @@ func buildFileContextItem(path string, totalLines int, req FileContextRequest, m
 		item.Error = "file is indexed but no chunks match the requested ordinal or line range"
 		return item
 	}
-	item.StartLine = matched[0].StartLine
-	item.EndLine = matched[len(matched)-1].EndLine
-	if item.TotalLines < item.EndLine {
-		item.TotalLines = item.EndLine
+	if req.ChunkOrdinal == nil && (req.StartLine > 0 || req.EndLine > 0) {
+		content, actualStart, actualEnd := sliceStitchedChunksToRange(matched, req.StartLine, req.EndLine)
+		item.StartLine = actualStart
+		item.EndLine = actualEnd
+		item.Content = content
+	} else {
+		item.StartLine = matched[0].StartLine
+		item.EndLine = matched[len(matched)-1].EndLine
+		item.Content = stitchChunkContents(matched)
 	}
-	item.Content = stitchChunkContents(matched)
+	if item.TotalLines < matched[len(matched)-1].EndLine {
+		item.TotalLines = matched[len(matched)-1].EndLine
+	}
 	ord := matched[0].ChunkOrdinal
 	if req.ChunkOrdinal != nil {
 		ord = *req.ChunkOrdinal
 	}
 	item.ChunkOrdinal = &ord
 	return item
+}
+
+func sliceStitchedChunksToRange(chunks []FileChunkView, startLine, endLine int) (string, int, int) {
+	if len(chunks) == 0 {
+		return "", 0, 0
+	}
+	stitched := stitchChunkContents(chunks)
+	baseStart := chunks[0].StartLine
+	if baseStart <= 0 {
+		baseStart = 1
+	}
+	lines := strings.Split(stitched, "\n")
+	// Avoid counting a trailing empty element from a final '\n' as an extra line.
+	hasTrailingNL := len(lines) > 1 && lines[len(lines)-1] == ""
+	if hasTrailingNL {
+		lines = lines[:len(lines)-1]
+	}
+	totalSpan := len(lines)
+	if totalSpan == 0 {
+		return "", baseStart, baseStart
+	}
+	baseEnd := baseStart + totalSpan - 1
+	lo := baseStart
+	if startLine > lo {
+		lo = startLine
+	}
+	hi := baseEnd
+	if endLine > 0 && endLine < hi {
+		hi = endLine
+	}
+	if lo > hi {
+		lo = baseStart
+		hi = baseEnd
+	}
+	fromIdx := lo - baseStart
+	toIdx := hi - baseStart + 1
+	if fromIdx < 0 {
+		fromIdx = 0
+	}
+	if toIdx > len(lines) {
+		toIdx = len(lines)
+	}
+	return strings.Join(lines[fromIdx:toIdx], "\n"), lo, hi
 }
 
 func stitchChunkContents(chunks []FileChunkView) string {
@@ -3041,6 +3260,17 @@ func (e *Engine) GetFileContextAtRef(ctx context.Context, path, ref string, ordi
 						Body:         ch.Body,
 					})
 				}
+				if ordinal < 0 && (startLine > 0 || endLine > 0) && len(out) > 0 {
+					content, actualStart, actualEnd := sliceStitchedChunksToRange(out, startLine, endLine)
+					out = []FileChunkView{{
+						Path:         lookupPath,
+						ChunkOrdinal: out[0].ChunkOrdinal,
+						ChunkCount:   out[0].ChunkCount,
+						StartLine:    actualStart,
+						EndLine:      actualEnd,
+						Body:         content,
+					}}
+				}
 				resp.Chunks = out
 				if len(out) == 0 {
 					resp.Detail = "file is indexed at commit but no chunks match the requested ordinal or line range"
@@ -3179,6 +3409,17 @@ func readFileContextFromView(ctx context.Context, view *collections.CollectionRe
 			EndLine:      doc.Meta.EndLine,
 			Body:         doc.Body,
 		})
+	}
+	if ordinal < 0 && (startLine > 0 || endLine > 0) && len(out) > 0 {
+		content, actualStart, actualEnd := sliceStitchedChunksToRange(out, startLine, endLine)
+		out = []FileChunkView{{
+			Path:         lookupPath,
+			ChunkOrdinal: out[0].ChunkOrdinal,
+			ChunkCount:   out[0].ChunkCount,
+			StartLine:    actualStart,
+			EndLine:      actualEnd,
+			Body:         content,
+		}}
 	}
 	return lookupPath, out, true, nil
 }
@@ -3780,6 +4021,8 @@ func phraseParentKey(h Hit) string {
 
 type phraseCollector struct {
 	opts          PhraseOptions
+	spec          store.TextAnalyzerSpec
+	df            decodeFormat
 	effSlop       int
 	topK          int
 	maxPerParent  int
@@ -3793,9 +4036,11 @@ type phraseCollector struct {
 	moreAfterTopK bool
 }
 
-func newPhraseCollector(spec store.TextAnalyzerSpec, opts PhraseOptions, effSlop, topK, maxPerParent int) *phraseCollector {
+func newPhraseCollector(spec store.TextAnalyzerSpec, df decodeFormat, opts PhraseOptions, effSlop, topK, maxPerParent int) *phraseCollector {
 	return &phraseCollector{
 		opts:         opts,
+		spec:         spec,
+		df:           df,
 		effSlop:      effSlop,
 		topK:         topK,
 		maxPerParent: maxPerParent,
@@ -3807,10 +4052,61 @@ func newPhraseCollector(spec store.TextAnalyzerSpec, opts PhraseOptions, effSlop
 	}
 }
 
+func extractPhraseLocationLines(body string, chunkStartLine, matchLine, matchEndLine int, phrase string, maxRunes int) string {
+	if body == "" || matchLine <= 0 {
+		return ""
+	}
+	if chunkStartLine <= 0 {
+		chunkStartLine = 1
+	}
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+	idx := matchLine - chunkStartLine
+	if idx < 0 || idx >= len(lines) {
+		return ""
+	}
+	endIdx := idx
+	if matchEndLine > matchLine {
+		endIdx = matchEndLine - chunkStartLine
+		if endIdx > idx+1 {
+			endIdx = idx + 1
+		}
+		if endIdx >= len(lines) {
+			endIdx = len(lines) - 1
+		}
+	}
+	ex := strings.TrimSpace(strings.Join(lines[idx:endIdx+1], "\n"))
+	if maxRunes > 0 && utf8.RuneCountInString(ex) > maxRunes {
+		anchorRune := 0
+		anchorLen := 1
+		needle := strings.TrimSpace(phrase)
+		if needle != "" {
+			lowEx := strings.ToLower(ex)
+			lowNeedle := strings.ToLower(needle)
+			pos := strings.Index(lowEx, lowNeedle)
+			if pos < 0 {
+				if fields := strings.Fields(lowNeedle); len(fields) > 0 {
+					lowNeedle = fields[0]
+					pos = strings.Index(lowEx, lowNeedle)
+				}
+			}
+			if pos >= 0 {
+				anchorRune = utf8.RuneCountInString(lowEx[:pos])
+				anchorLen = max(1, utf8.RuneCountInString(lowNeedle))
+			}
+		}
+		ex = cropRunesAroundAnchor(ex, anchorRune, anchorLen, maxRunes)
+	}
+	return ex
+}
+
 // add processes one decoded phrase candidate in a single pass: exact_literal &
 // body_only checks, dedupe_content against already-accepted hits, max_per_parent
 // enforcement (across repo, gh_items, and gh_comments), and topK capping.
 func (c *phraseCollector) add(h Hit, body string, fields []struct{ name, text string }, startLine int) {
+	if c.opts.ExcludeTests && h.Source == "repo" && isTestSourcePath(h.Path) {
+		c.omittedPost++
+		return
+	}
 	info := analyzePhraseMatch(fields, startLine, c.opts.Phrase, c.effSlop, c.opts.ExactLiteral, c.analyzer, c.analyzerOpts)
 	if c.opts.ExactLiteral && !info.matched {
 		c.omittedPost++
@@ -3859,16 +4155,41 @@ func (c *phraseCollector) add(h Hit, body string, fields []struct{ name, text st
 		h.MatchLine = info.matchLine
 		h.MatchEndLine = info.matchEndLine
 	}
-	if info.matchExcerpt != "" {
-		h.MatchExcerpt = info.matchExcerpt
-	}
-	if info.snippet != "" {
-		h.Snippet = info.snippet
-	} else {
-		snip, terms := extractSnippet(body, c.opts.Phrase, c.analyzer, c.analyzerOpts)
-		h.Snippet = snip
-		if len(h.MatchedTerms) == 0 {
-			h.MatchedTerms = terms
+	switch c.df.mode {
+	case ResponseModeLocations:
+		if c.df.enclosing != nil && h.Path != "" && h.MatchLine > 0 {
+			if _, _, sym, ok := c.df.enclosing(h.Path, h.MatchLine); ok && sym != "" {
+				h.Symbol = sym
+			}
+		}
+		if ex := extractPhraseLocationLines(body, startLine, h.MatchLine, h.MatchEndLine, c.opts.Phrase, locationsMaxExcerptRune); ex != "" {
+			h.MatchExcerpt = ex
+		} else {
+			applyHitBodyFormat(&h, body, startLine, h.Path, c.opts.Phrase, c.spec, c.df)
+			if h.MatchExcerpt == "" && info.matchExcerpt != "" {
+				h.MatchExcerpt = info.matchExcerpt
+			}
+		}
+		h.Snippet = ""
+		h.Passage = ""
+		h.Body = ""
+	case ResponseModePassage:
+		applyHitBodyFormat(&h, body, startLine, h.Path, c.opts.Phrase, c.spec, c.df)
+	default:
+		if info.matchExcerpt != "" {
+			h.MatchExcerpt = info.matchExcerpt
+		}
+		if info.snippet != "" {
+			h.Snippet = info.snippet
+		} else {
+			snip, terms := extractSnippet(body, c.opts.Phrase, c.analyzer, c.analyzerOpts)
+			h.Snippet = snip
+			if len(h.MatchedTerms) == 0 {
+				h.MatchedTerms = terms
+			}
+		}
+		if c.df.mode == ResponseModeChunk {
+			h.Body = body
 		}
 	}
 	h.Rank = len(c.out) + 1
@@ -3878,8 +4199,8 @@ func (c *phraseCollector) add(h Hit, body string, fields []struct{ name, text st
 	c.out = append(c.out, h)
 }
 
-func decodePhraseHybridResultsForCollection(colName string, spec store.TextAnalyzerSpec, results []collections.HybridSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool) {
-	c := newPhraseCollector(spec, opts, effSlop, topK, maxPerParent)
+func decodePhraseHybridResultsForCollection(colName string, spec store.TextAnalyzerSpec, df decodeFormat, results []collections.HybridSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool) {
+	c := newPhraseCollector(spec, df, opts, effSlop, topK, maxPerParent)
 	for _, r := range results {
 		if !r.DocumentFound || len(r.Document) == 0 {
 			continue
@@ -3893,8 +4214,8 @@ func decodePhraseHybridResultsForCollection(colName string, spec store.TextAnaly
 	return c.out, c.omittedCap, c.omittedPost, c.moreAfterTopK
 }
 
-func decodePhraseTextResultsForCollection(colName string, spec store.TextAnalyzerSpec, results []collections.TextSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool) {
-	c := newPhraseCollector(spec, opts, effSlop, topK, maxPerParent)
+func decodePhraseTextResultsForCollection(colName string, spec store.TextAnalyzerSpec, df decodeFormat, results []collections.TextSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool) {
+	c := newPhraseCollector(spec, df, opts, effSlop, topK, maxPerParent)
 	for _, r := range results {
 		if len(r.Document) == 0 {
 			continue
@@ -4419,6 +4740,9 @@ func collapseHitsByThreadDetailed(hits []Hit, topK, maxPerThread int) ([]Hit, in
 }
 
 func hitMatchesCodeOpts(h Hit, cfg config.Config, opts CodeOptions) bool {
+	if opts.ExcludeTests && isTestSourcePath(h.Path) {
+		return false
+	}
 	parts := strings.Split(strings.TrimPrefix(h.Path, "./"), "/")
 	topDir := "(root)"
 	subDir := "(root)"
@@ -4459,6 +4783,9 @@ func hitMatchesCodeOpts(h Hit, cfg config.Config, opts CodeOptions) bool {
 		}
 	}
 	if v := strings.TrimSpace(opts.Path); v != "" && h.Path != v {
+		return false
+	}
+	if v := strings.TrimSpace(opts.PathGlob); v != "" && !matchPathGlob(h.Path, v) {
 		return false
 	}
 	return true

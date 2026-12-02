@@ -605,6 +605,9 @@ func (s *Server) runFanOutSymbols(
 			errs = append(errs, fmt.Sprintf("%s: %v", p.name, p.err))
 			continue
 		}
+		if merged.Query == "" && p.res.Query != "" {
+			merged.Query = p.res.Query
+		}
 		if p.res.Snapshot != nil {
 			snap := *p.res.Snapshot
 			if snap.Repo == "" {

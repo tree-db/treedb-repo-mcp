@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
@@ -16,34 +19,40 @@ import (
 
 // SymbolOptions filters repo_symbols lookups via Engine.SearchSymbols / find_symbol.
 type SymbolOptions struct {
-	Name        string `json:"name"`
-	Ref         string `json:"ref,omitempty"`  // optional git commit SHA/ref for commit-exact fail-closed symbol search
-	Kind        string `json:"kind,omitempty"` // func, method, struct, interface, class, trait, enum, type, const, var, macro
-	Lang        string `json:"lang,omitempty"` // go, c, cpp, rust, python, typescript, javascript, java
-	TopDir      string `json:"top_dir,omitempty"`
-	DefsOnly    bool   `json:"defs_only,omitempty"`
-	IncludeBody bool   `json:"include_body,omitempty"` // attach source body (capped at 80 lines) for single-hop edit prep
-	TopK        int    `json:"top_k,omitempty"`
+	Name        string   `json:"name,omitempty"`
+	Names       []string `json:"names,omitempty"`       // batch symbol names (up to 10) resolved in one call
+	Query       string   `json:"query,omitempty"`       // alias for name
+	Path        string   `json:"path,omitempty"`        // exact file path filter or single-file outline mode when name/query is empty
+	Paths       []string `json:"paths,omitempty"`       // batch file paths filter or multi-file outline mode when name/query is empty
+	PathPrefix  string   `json:"path_prefix,omitempty"` // optional directory/path prefix filter
+	Ref         string   `json:"ref,omitempty"`         // optional git commit SHA/ref for commit-exact fail-closed symbol search
+	Kind        string   `json:"kind,omitempty"`        // func, method, struct, interface, class, trait, enum, type, const, var, macro
+	Lang        string   `json:"lang,omitempty"`        // go, c, cpp, rust, python, typescript, javascript, java
+	TopDir      string   `json:"top_dir,omitempty"`
+	DefsOnly    bool     `json:"defs_only,omitempty"`
+	IncludeBody bool     `json:"include_body,omitempty"` // attach source body (capped at 80 lines) for single-hop edit prep
+	TopK        int      `json:"top_k,omitempty"`
 }
 
 // SymbolHit is one symbol definition or declaration returned by SearchSymbols.
 type SymbolHit struct {
-	Rank          int     `json:"rank"`
-	Repo          string  `json:"repo,omitempty"`
-	Score         float64 `json:"score"`
-	MatchKind     string  `json:"match_kind"` // "exact", "qualified", "exact_ci", "lexical"
-	Name          string  `json:"name"`
-	QualifiedName string  `json:"qualified_name"`
-	Kind          string  `json:"kind"`
-	Lang          string  `json:"lang"`
-	Path          string  `json:"path"`
-	TopDir        string  `json:"top_dir,omitempty"`
-	StartLine     int     `json:"start_line"`
-	EndLine       int     `json:"end_line"`
-	Sig           string  `json:"sig,omitempty"`
-	Body          string  `json:"body,omitempty"`
-	IsDef         bool    `json:"is_def"`
-	IsExported    bool    `json:"is_exported"`
+	Rank          int      `json:"rank,omitempty"`
+	Repo          string   `json:"repo,omitempty"`
+	Score         float64  `json:"score,omitempty"`
+	MatchKind     string   `json:"match_kind,omitempty"` // "exact", "qualified", "exact_ci", "lexical", "outline"
+	Name          string   `json:"name"`
+	QualifiedName string   `json:"qualified_name,omitempty"`
+	Kind          string   `json:"kind"`
+	Lang          string   `json:"lang,omitempty"`
+	Path          string   `json:"path"`
+	TopDir        string   `json:"top_dir,omitempty"`
+	StartLine     int      `json:"start_line"`
+	EndLine       int      `json:"end_line"`
+	Sig           string   `json:"sig,omitempty"`
+	Body          string   `json:"body,omitempty"`
+	CallerFiles   []string `json:"caller_files,omitempty"`
+	IsDef         bool     `json:"is_def,omitempty"`
+	IsExported    bool     `json:"is_exported,omitempty"`
 }
 
 // SymbolResponse is returned by Engine.SearchSymbols.
@@ -124,12 +133,350 @@ func (e *Engine) SearchSymbols(ctx context.Context, opts SymbolOptions) (SymbolR
 	return e.searchSymbolsWithMask(ctx, opts, nil)
 }
 
+func normalizeSymbolOutlinePaths(opts SymbolOptions) []string {
+	seen := make(map[string]struct{}, len(opts.Paths)+1)
+	out := make([]string, 0, len(opts.Paths)+1)
+	add := func(raw string) {
+		p := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(raw)), "./")
+		p = strings.TrimPrefix(p, "/")
+		if p == "" {
+			return
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	if opts.Path != "" {
+		add(opts.Path)
+	}
+	for _, p := range opts.Paths {
+		add(p)
+		if len(out) >= 24 {
+			break
+		}
+	}
+	return out
+}
+
+func matchesSymbolPathOpts(docPath string, exactSet map[string]struct{}, pathPrefix string) bool {
+	if len(exactSet) > 0 {
+		p := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(docPath)), "./")
+		if _, ok := exactSet[p]; !ok {
+			return false
+		}
+	}
+	if pathPrefix != "" {
+		p := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(docPath)), "./")
+		if !strings.HasPrefix(p, pathPrefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) outlineSymbolsByPaths(ctx context.Context, opts SymbolOptions, paths []string, start time.Time) (SymbolResponse, error) {
+	resp := SymbolResponse{
+		Query:    "",
+		Snapshot: e.currentSnapshot(),
+		Hits:     []SymbolHit{},
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return resp, err
+	}
+	topK := opts.TopK
+	if topK <= 0 {
+		topK = 60
+	}
+	if topK > 250 {
+		topK = 250
+	}
+	maxPerFile := topK
+	if len(paths) > 1 {
+		maxPerFile = 25
+	}
+
+	if strings.TrimSpace(opts.Ref) != "" {
+		for attempt := 0; attempt < 2; attempt++ {
+			ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
+			if ovErr != nil {
+				return SymbolResponse{}, ovErr
+			}
+			outResp, err := e.outlineSymbolsByPathsWithOverlay(ctx, opts, paths, topK, maxPerFile, ov, start)
+			if err != nil {
+				return SymbolResponse{}, err
+			}
+			if !e.verifyOverlayBaseStable(ov) {
+				if attempt == 0 {
+					continue
+				}
+				return SymbolResponse{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
+			}
+			outResp.Snapshot = ov.stampSnapshot(outResp.Snapshot)
+			outResp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+			return outResp, nil
+		}
+	}
+	return e.outlineSymbolsByPathsWithOverlay(ctx, opts, paths, topK, maxPerFile, nil, start)
+}
+
+func (e *Engine) outlineSymbolsByPathsWithOverlay(
+	ctx context.Context,
+	opts SymbolOptions,
+	paths []string,
+	topK, maxPerFile int,
+	ov *commitOverlay,
+	start time.Time,
+) (SymbolResponse, error) {
+	resp := SymbolResponse{
+		Snapshot: e.currentSnapshot(),
+	}
+	kindFilter := strings.ToLower(strings.TrimSpace(opts.Kind))
+	langFilter := strings.ToLower(strings.TrimSpace(opts.Lang))
+	collectForPath := func(p string) ([]SymbolHit, error) {
+		var docs []storedSymbolDoc
+		if ov != nil && !ov.isFastPath() {
+			if f, ok := ov.Files[p]; ok {
+				if f != nil && f.Status == "indexed" {
+					docs = append(docs, f.Symbols...)
+				}
+			} else if _, masked := ov.MaskedPaths[p]; !masked && e.store != nil && e.store.RepoSymbols != nil {
+				ids, err := e.store.RepoSymbols.FindByIndexValue("chunk_parent", store.EncodeParentID(p))
+				if err != nil {
+					return nil, err
+				}
+				if err := forEachSymbolDoc(ctx, e.store.RepoSymbols, ids, func(doc storedSymbolDoc) {
+					docs = append(docs, doc)
+				}); err != nil {
+					return nil, err
+				}
+			}
+		} else if e.store != nil && e.store.RepoSymbols != nil {
+			ids, err := e.store.RepoSymbols.FindByIndexValue("chunk_parent", store.EncodeParentID(p))
+			if err != nil {
+				return nil, err
+			}
+			if err := forEachSymbolDoc(ctx, e.store.RepoSymbols, ids, func(doc storedSymbolDoc) {
+				docs = append(docs, doc)
+			}); err != nil {
+				return nil, err
+			}
+		}
+		defKeys := make(map[string]struct{}, len(docs))
+		symOutlineKey := func(d storedSymbolDoc) string {
+			qn := strings.ToLower(strings.TrimSpace(d.QualifiedName))
+			if qn == "" {
+				qn = strings.ToLower(strings.TrimSpace(d.Name))
+			}
+			return qn + "|" + strings.ToLower(strings.TrimSpace(d.Kind))
+		}
+		for _, d := range docs {
+			if d.IsDef {
+				defKeys[symOutlineKey(d)] = struct{}{}
+			}
+		}
+		fileHits := make([]SymbolHit, 0, len(docs))
+		for _, d := range docs {
+			if kindFilter != "" && strings.ToLower(d.Kind) != kindFilter {
+				continue
+			}
+			if langFilter != "" && strings.ToLower(d.Lang) != langFilter {
+				continue
+			}
+			if opts.DefsOnly && !d.IsDef {
+				continue
+			}
+			if !opts.DefsOnly && !d.IsDef {
+				if _, hasMatchingDef := defKeys[symOutlineKey(d)]; hasMatchingDef {
+					continue
+				}
+			}
+			fileHits = append(fileHits, SymbolHit{
+				MatchKind:     "outline",
+				Name:          d.Name,
+				QualifiedName: d.QualifiedName,
+				Kind:          d.Kind,
+				Lang:          d.Lang,
+				Path:          d.Path,
+				TopDir:        d.TopDir,
+				StartLine:     d.StartLine,
+				EndLine:       d.EndLine,
+				Sig:           d.Sig,
+				IsDef:         d.IsDef,
+				IsExported:    d.IsExported,
+			})
+		}
+		sort.SliceStable(fileHits, func(i, j int) bool {
+			if fileHits[i].StartLine != fileHits[j].StartLine {
+				return fileHits[i].StartLine < fileHits[j].StartLine
+			}
+			return fileHits[i].Name < fileHits[j].Name
+		})
+		if len(fileHits) > maxPerFile {
+			// Prefer exported/functions/methods/types over unexported vars when capping.
+			sort.SliceStable(fileHits, func(i, j int) bool {
+				iPri := outlineSymbolPriority(fileHits[i])
+				jPri := outlineSymbolPriority(fileHits[j])
+				if iPri != jPri {
+					return iPri > jPri
+				}
+				return fileHits[i].StartLine < fileHits[j].StartLine
+			})
+			fileHits = fileHits[:maxPerFile]
+			sort.SliceStable(fileHits, func(i, j int) bool {
+				return fileHits[i].StartLine < fileHits[j].StartLine
+			})
+		}
+		return fileHits, nil
+	}
+
+	all := make([]SymbolHit, 0, min(topK, len(paths)*12))
+	for _, p := range paths {
+		fh, err := collectForPath(p)
+		if err != nil {
+			return resp, err
+		}
+		all = append(all, fh...)
+		if len(all) >= topK {
+			all = all[:topK]
+			break
+		}
+	}
+	if opts.IncludeBody && len(all) > 0 {
+		if len(paths) == 1 && len(all) <= 3 {
+			e.attachSymbolBodies(ctx, all, opts.Ref)
+		} else {
+			resp.Notes = append(resp.Notes, "include_body skipped in multi-symbol outline mode; use get_file_context for targeted line spans")
+		}
+	}
+	resp.Hits = all
+	resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+	return resp, nil
+}
+
+func outlineSymbolPriority(h SymbolHit) int {
+	pri := 0
+	if h.IsExported {
+		pri += 10
+	}
+	switch strings.ToLower(h.Kind) {
+	case "func", "method", "class", "struct", "interface", "trait", "enum", "type":
+		pri += 5
+	}
+	return pri
+}
+
 func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, excludePaths map[string]struct{}) (SymbolResponse, error) {
 	start := time.Now()
+	if len(opts.Names) > 0 {
+		seenNames := make(map[string]struct{}, len(opts.Names)+1)
+		uniqueNames := make([]string, 0, len(opts.Names)+1)
+		addN := func(raw string) {
+			n := strings.TrimSpace(raw)
+			if n == "" {
+				return
+			}
+			if _, ok := seenNames[n]; ok {
+				return
+			}
+			seenNames[n] = struct{}{}
+			uniqueNames = append(uniqueNames, n)
+		}
+		if opts.Name != "" {
+			addN(opts.Name)
+		} else if opts.Query != "" {
+			addN(opts.Query)
+		}
+		for _, n := range opts.Names {
+			addN(n)
+			if len(uniqueNames) >= 10 {
+				break
+			}
+		}
+		if len(uniqueNames) > 0 {
+			perNameTopK := 4
+			if opts.TopK > 0 && opts.TopK/len(uniqueNames) > perNameTopK {
+				perNameTopK = min(opts.TopK/len(uniqueNames), 10)
+			}
+			maxTotal := opts.TopK
+			if maxTotal <= 0 {
+				maxTotal = min(max(len(uniqueNames)*4, 12), 50)
+			}
+			if maxTotal > 100 {
+				maxTotal = 100
+			}
+			merged := make([]SymbolHit, 0, maxTotal)
+			seenHit := make(map[string]struct{}, maxTotal)
+			var snap *SnapshotInfo
+			var notes []string
+			pinnedRef := opts.Ref
+			if strings.TrimSpace(opts.Ref) != "" {
+				ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
+				if ovErr != nil {
+					return SymbolResponse{}, ovErr
+				}
+				if ov != nil && ov.TargetSHA != "" {
+					pinnedRef = ov.TargetSHA
+				}
+			}
+			for _, n := range uniqueNames {
+				sub := opts
+				sub.Ref = pinnedRef
+				sub.Name = n
+				sub.Names = nil
+				sub.Query = ""
+				sub.TopK = perNameTopK
+				subRes, err := e.searchSymbolsWithMask(ctx, sub, excludePaths)
+				if err != nil {
+					return SymbolResponse{}, err
+				}
+				if snap == nil {
+					snap = subRes.Snapshot
+				}
+				notes = appendUniqueNotes(notes, subRes.Notes...)
+				for _, h := range subRes.Hits {
+					hk := h.Path + "#" + h.QualifiedName + "#" + h.Name + "#" + strconv.Itoa(h.StartLine)
+					if _, dup := seenHit[hk]; dup {
+						continue
+					}
+					seenHit[hk] = struct{}{}
+					merged = append(merged, h)
+					if len(merged) >= maxTotal {
+						break
+					}
+				}
+				if len(merged) >= maxTotal {
+					break
+				}
+			}
+			for i := range merged {
+				merged[i].Rank = i + 1
+			}
+			return SymbolResponse{
+				Query:     strings.Join(uniqueNames, ", "),
+				ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
+				Snapshot:  snap,
+				Notes:     notes,
+				Hits:      merged,
+			}, nil
+		}
+	}
 	query := strings.TrimSpace(opts.Name)
 	if query == "" {
+		query = strings.TrimSpace(opts.Query)
+	}
+	outlinePaths := normalizeSymbolOutlinePaths(opts)
+	if query == "" {
+		if len(outlinePaths) > 0 {
+			return e.outlineSymbolsByPaths(ctx, opts, outlinePaths, start)
+		}
 		return SymbolResponse{}, errors.New("name is required")
 	}
+	opts.Name = query
 	resp := SymbolResponse{
 		Query:    query,
 		Snapshot: e.currentSnapshot(),
@@ -236,6 +583,14 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 	kindFilter := strings.ToLower(strings.TrimSpace(opts.Kind))
 	langFilter := strings.ToLower(strings.TrimSpace(opts.Lang))
 	topDirFilter := normalizeTopDirFilter(opts.TopDir)
+	pathPrefixFilter := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(opts.PathPrefix)), "./")
+	var exactPathSet map[string]struct{}
+	if len(outlinePaths) > 0 {
+		exactPathSet = make(map[string]struct{}, len(outlinePaths))
+		for _, p := range outlinePaths {
+			exactPathSet[p] = struct{}{}
+		}
+	}
 
 	type scoredCand struct {
 		doc       storedSymbolDoc
@@ -248,6 +603,9 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 			if _, masked := excludePaths[doc.Path]; masked {
 				return
 			}
+		}
+		if !matchesSymbolPathOpts(doc.Path, exactPathSet, pathPrefixFilter) {
+			return
 		}
 		if kindFilter != "" && strings.ToLower(doc.Kind) != kindFilter {
 			return
@@ -306,13 +664,20 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 		}
 	}
 
-	// Tier 3: Lexical BM25 fallback over name/qualified_name/sig/path only when
-	// neither exact nor case-insensitive scalar lookup matched.
-	if len(byID) == 0 {
+	// Tier 3: Lexical BM25 fallback over name/qualified_name/sig/path when
+	// exact lookup missed OR only matched generated protobuf/gRPC stubs.
+	allGen := len(byID) > 0
+	for _, c := range byID {
+		if !isGeneratedCodePath(c.doc.Path) {
+			allGen = false
+			break
+		}
+	}
+	if len(byID) == 0 || allGen {
 		candLimit, maxPostings := defaultDirectTextCandidateBudget(max(topK*4, 40))
 		tResp, _, err := searchTextWithBudgetRetry(e.store.RepoSymbols, collections.TextSearchOptions{
 			IndexName:          store.TextIndexName,
-			Query:              query,
+			Query:              expandSymbolLexicalQuery(query),
 			QueryMode:          collections.TextSearchQueryModeLiteral,
 			Operator:           collections.TextSearchOperatorOR,
 			TopK:               max(topK*4, 40),
@@ -321,24 +686,27 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 			IncludeDocuments:   true,
 		})
 		if err != nil {
-			return resp, err
-		}
-		for _, r := range tResp.Results {
-			if len(r.Document) == 0 {
-				continue
+			if len(byID) == 0 {
+				return resp, err
 			}
-			var doc storedSymbolDoc
-			if json.Unmarshal(r.Document, &doc) != nil {
-				continue
+		} else {
+			for _, r := range tResp.Results {
+				if len(r.Document) == 0 {
+					continue
+				}
+				var doc storedSymbolDoc
+				if json.Unmarshal(r.Document, &doc) != nil {
+					continue
+				}
+				if doc.ID == "" {
+					doc.ID = string(r.DocumentID)
+				}
+				bm25 := r.Score
+				if bm25 > 50.0 {
+					bm25 = 50.0
+				}
+				addCand(doc, "lexical", bm25)
 			}
-			if doc.ID == "" {
-				doc.ID = string(r.DocumentID)
-			}
-			bm25 := r.Score
-			if bm25 > 50.0 {
-				bm25 = 50.0
-			}
-			addCand(doc, "lexical", bm25)
 		}
 	}
 
@@ -443,6 +811,8 @@ func scoreSymbolCandidate(doc storedSymbolDoc, base float64) float64 {
 		sc += 30.0
 	}
 	switch {
+	case isGeneratedCodePath(doc.Path):
+		sc -= 15.0
 	case isTestPath(doc.Path):
 		// Demote test files below implementation and header files.
 	case isHeaderPath(doc.Path):
@@ -462,6 +832,50 @@ func scoreSymbolCandidate(doc storedSymbolDoc, base float64) float64 {
 		sc += 1.5
 	}
 	return sc
+}
+
+func isGeneratedCodePath(p string) bool {
+	lower := strings.ToLower(filepath.ToSlash(p))
+	return strings.HasSuffix(lower, ".pb.go") ||
+		strings.HasSuffix(lower, "_pb2.py") ||
+		strings.HasSuffix(lower, ".pb.cc") ||
+		strings.HasSuffix(lower, ".pb.h") ||
+		strings.HasSuffix(lower, ".gen.go") ||
+		strings.Contains(lower, "/proto/")
+}
+
+func expandSymbolLexicalQuery(q string) string {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return ""
+	}
+	seen := map[string]struct{}{strings.ToLower(q): {}}
+	parts := []string{q}
+	var cur []rune
+	runes := []rune(q)
+	flush := func() {
+		if len(cur) >= 2 {
+			w := string(cur)
+			lw := strings.ToLower(w)
+			if _, ok := seen[lw]; !ok {
+				seen[lw] = struct{}{}
+				parts = append(parts, w)
+			}
+		}
+		cur = cur[:0]
+	}
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+		if i > 0 && len(cur) > 0 && unicode.IsUpper(r) && (unicode.IsLower(runes[i-1]) || (i+1 < len(runes) && unicode.IsLower(runes[i+1]))) {
+			flush()
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return strings.Join(parts, " ")
 }
 
 func isHeaderPath(p string) bool {
@@ -528,6 +942,9 @@ func isSingleCodeIdentifier(raw string) bool {
 }
 
 func symbolMatchesCodeOpts(doc storedSymbolDoc, opts CodeOptions) bool {
+	if opts.ExcludeTests && isTestSourcePath(doc.Path) {
+		return false
+	}
 	if v := normalizeTopDirFilter(opts.TopDir); v != "" && doc.TopDir != v {
 		return false
 	}
@@ -561,6 +978,9 @@ func symbolMatchesCodeOpts(doc storedSymbolDoc, opts CodeOptions) bool {
 		return false
 	}
 	if v := strings.TrimSpace(opts.PathPrefix); v != "" && !strings.HasPrefix(doc.Path, v) {
+		return false
+	}
+	if v := strings.TrimSpace(opts.PathGlob); v != "" && !matchPathGlob(doc.Path, v) {
 		return false
 	}
 	return true
@@ -828,4 +1248,232 @@ func (e *Engine) defaultEnclosingSpan(path string, line int) (int, int, string, 
 		name = best.Name
 	}
 	return best.StartLine, best.EndLine, name, true
+}
+
+// expandReceiverMethodsInPackage resolves receiver methods (Type.Method or
+// Type::Method) for a struct/class/interface/trait/enum/type definition across
+// all sibling files in the same package directory, retaining each method's
+// actual definition path.
+func (e *Engine) expandReceiverMethodsInPackage(
+	ctx context.Context,
+	typeHit SymbolHit,
+	ref string,
+	includeTests bool,
+	maxMethods int,
+	start time.Time,
+) []SymbolHit {
+	if e == nil || typeHit.Name == "" || typeHit.Path == "" || maxMethods <= 0 {
+		return nil
+	}
+	normTypePath := filepath.ToSlash(typeHit.Path)
+	pkgDir := path.Dir(normTypePath)
+	pkgPaths := []string{normTypePath}
+	seenPaths := map[string]struct{}{normTypePath: {}}
+
+	listOpts := CodeOptions{
+		ExcludeTests: !includeTests,
+		Ref:          ref,
+		TopK:         32,
+	}
+	if pkgDir == "." {
+		listOpts.TopDir = "(root)"
+	} else {
+		listOpts.PathPrefix = pkgDir + "/"
+	}
+	if flRes, err := e.listCodeFiles(ctx, listOpts, start); err == nil {
+		for _, fh := range flRes.Hits {
+			p := filepath.ToSlash(fh.Path)
+			if p == "" || path.Dir(p) != pkgDir {
+				continue
+			}
+			if _, dup := seenPaths[p]; dup {
+				continue
+			}
+			seenPaths[p] = struct{}{}
+			pkgPaths = append(pkgPaths, p)
+			if len(pkgPaths) >= 24 {
+				break
+			}
+		}
+	}
+
+	recvName := strings.TrimSpace(typeHit.QualifiedName)
+	if recvName == "" {
+		recvName = typeHit.Name
+	}
+	prefixDot := recvName + "."
+	prefixColon := recvName + "::"
+	wantDefsOnly := !strings.EqualFold(typeHit.Kind, "interface") && !strings.EqualFold(typeHit.Kind, "trait")
+	found := make([]SymbolHit, 0, min(maxMethods, 12))
+	seenMethod := make(map[string]struct{}, maxMethods)
+	addMethod := func(m SymbolHit) bool {
+		qn := strings.TrimSpace(m.QualifiedName)
+		if qn == "" || (!strings.HasPrefix(qn, prefixDot) && !strings.HasPrefix(qn, prefixColon)) {
+			return false
+		}
+		mk := qn + "|" + m.Path
+		if _, dup := seenMethod[mk]; dup {
+			return false
+		}
+		seenMethod[mk] = struct{}{}
+		found = append(found, m)
+		return len(found) >= maxMethods
+	}
+
+	if outRes, err := e.outlineSymbolsByPaths(ctx, SymbolOptions{
+		Paths:    pkgPaths,
+		DefsOnly: wantDefsOnly,
+		Ref:      ref,
+		TopK:     200,
+	}, pkgPaths, start); err == nil {
+		for _, m := range outRes.Hits {
+			if addMethod(m) {
+				return found
+			}
+		}
+	}
+
+	// Fallback for large packages (>24 files): lexical lookup on RepoSymbols for the receiver type name.
+	if len(found) < maxMethods && strings.TrimSpace(ref) == "" && e.store != nil && e.store.RepoSymbols != nil {
+		candLimit, maxPostings := defaultDirectTextCandidateBudget(40)
+		if tResp, _, err := searchTextWithBudgetRetry(e.store.RepoSymbols, collections.TextSearchOptions{
+			IndexName:          store.TextIndexName,
+			Query:              recvName,
+			QueryMode:          collections.TextSearchQueryModeLiteral,
+			Operator:           collections.TextSearchOperatorOR,
+			TopK:               40,
+			CandidateLimit:     candLimit,
+			MaxPostingsScanned: maxPostings,
+			IncludeDocuments:   true,
+		}); err == nil {
+			for _, r := range tResp.Results {
+				if len(r.Document) == 0 {
+					continue
+				}
+				var doc storedSymbolDoc
+				if json.Unmarshal(r.Document, &doc) != nil || (wantDefsOnly && !doc.IsDef) {
+					continue
+				}
+				if path.Dir(filepath.ToSlash(doc.Path)) != pkgDir {
+					continue
+				}
+				if !includeTests && isTestSourcePath(doc.Path) {
+					continue
+				}
+				if addMethod(SymbolHit{
+					Name:          doc.Name,
+					QualifiedName: doc.QualifiedName,
+					Kind:          doc.Kind,
+					Lang:          doc.Lang,
+					Path:          doc.Path,
+					TopDir:        doc.TopDir,
+					StartLine:     doc.StartLine,
+					EndLine:       doc.EndLine,
+					Sig:           doc.Sig,
+					IsDef:         doc.IsDef,
+					IsExported:    doc.IsExported,
+				}) {
+					break
+				}
+			}
+		}
+	}
+	return found
+}
+
+// AttachSymbolCallerFiles enriches the top maxHits symbol hits with up to
+// maxFiles distinct non-test production caller file paths via the in-memory
+// CSR call graph (or RepoEdges view). Callers must invoke this only at the
+// top-level MCP boundary (never recursively from SearchSymbols).
+func (e *Engine) AttachSymbolCallerFiles(ctx context.Context, hits []SymbolHit, maxHits, maxFiles int) {
+	if e == nil || e.store == nil || len(hits) == 0 || maxHits <= 0 || maxFiles <= 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	eqc := &edgeQueryCtx{}
+	if nv, nvErr := e.store.AcquireNativeGraphSnapshot(); nvErr == nil && nv != nil {
+		if nv.HasNativeData() {
+			eqc.nativeView = nv
+			defer func() { _ = nv.Close() }()
+		} else {
+			_ = nv.Close()
+		}
+	}
+	if eqc.nativeView == nil {
+		if e.store.RepoEdges == nil {
+			return
+		}
+		eqc.packedV2 = isPackedEdgesV2(e.store.RepoEdges)
+		if eqc.packedV2 {
+			eqc.docCache = make(map[string]*storedCallerEdgesDoc, 32)
+		}
+		view, err := e.store.RepoEdges.OpenCollectionReadView()
+		if err != nil {
+			return
+		}
+		defer view.Close()
+		eqc.view = view
+	}
+
+	limit := min(len(hits), maxHits)
+	now := time.Now()
+	for i := 0; i < limit; i++ {
+		h := &hits[i]
+		targets := make([]string, 0, 9)
+		seenT := make(map[string]struct{}, 9)
+		addTarget := func(s string) {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				return
+			}
+			if _, ok := seenT[s]; ok {
+				return
+			}
+			seenT[s] = struct{}{}
+			targets = append(targets, s)
+		}
+		if h.QualifiedName != "" {
+			addTarget(h.QualifiedName)
+		}
+		addTarget(h.Name)
+
+		switch strings.ToLower(h.Kind) {
+		case "struct", "class", "interface", "trait", "enum", "type":
+			if h.Path != "" {
+				for _, m := range e.expandReceiverMethodsInPackage(ctx, *h, "", false, 8, now) {
+					addTarget(m.QualifiedName)
+				}
+			}
+		}
+
+		seenFiles := make(map[string]struct{}, maxFiles)
+		files := make([]string, 0, maxFiles)
+		for _, tgt := range targets {
+			if len(files) >= maxFiles {
+				break
+			}
+			callers, err := e.lookupCallers(ctx, tgt, false, 16, eqc)
+			if err != nil {
+				continue
+			}
+			for _, c := range callers {
+				if c.Path == "" || c.Path == h.Path {
+					continue
+				}
+				if _, ok := seenFiles[c.Path]; ok {
+					continue
+				}
+				seenFiles[c.Path] = struct{}{}
+				files = append(files, c.Path)
+				if len(files) >= maxFiles {
+					break
+				}
+			}
+		}
+		if len(files) > 0 {
+			h.CallerFiles = files
+		}
+	}
 }

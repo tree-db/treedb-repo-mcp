@@ -24,13 +24,17 @@ func TestParseGitHubRemoteURL(t *testing.T) {
 
 func TestClassifyRepoFileExcludesNumericAndBinary(t *testing.T) {
 	cfg := Config{BotLogins: DefaultBotLogins()}
-	include := []string{"README.md", "src/main.go", "proofs/Bell.lean", "paper/main.tex", "sim/run.py", "Makefile"}
+	include := []string{
+		"README.md", "src/main.go", "proofs/Bell.lean", "paper/main.tex", "sim/run.py", "Makefile",
+		"sklearn/metrics/_argkmin.pyx.tp", "scipy/linalg/cython_blas.pyx", "scipy/special/loops.c.src",
+		"config/flipt.schema.cue", "go.mod", "ui/window.glade", "pkg/BUILD", "defs.bzl", "Comp.svelte",
+	}
 	for _, p := range include {
 		if _, _, ok, reason := cfg.ClassifyRepoFile(p); !ok {
 			t.Fatalf("expected %q included, skipped: %s", p, reason)
 		}
 	}
-	exclude := []string{"results.json", "scan.csv", "data.npz", "out.f64le", "paper.pdf", "plot.png", "run.log", "notes.md.bak-20250918"}
+	exclude := []string{"results.json", "data.json.in", "scan.csv", "data.npz", "out.f64le", "paper.pdf", "plot.png", "run.log", "notes.md.bak-20250918"}
 	for _, p := range exclude {
 		if _, _, ok, _ := cfg.ClassifyRepoFile(p); ok {
 			t.Fatalf("expected %q excluded by default", p)

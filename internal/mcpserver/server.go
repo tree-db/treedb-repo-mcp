@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -45,30 +46,70 @@ type SyncController interface {
 // Server implements a JSON-RPC 2.0 Model Context Protocol (MCP) server over
 // Streamable HTTP (/mcp) and newline-delimited stdio.
 type Server struct {
-	store      *store.Store
-	engine     *search.Engine
-	mem        *memory.Service
-	coordMu    sync.Mutex
-	coord      *coord.Service
-	coordStore *store.Store
-	ctrl       SyncController
-	multiMode  bool
-	memoryOnly bool
-	targets    []RepoTarget
-	byLower    map[string]int
+	store         *store.Store
+	engine        *search.Engine
+	mem           *memory.Service
+	coordMu       sync.Mutex
+	coord         *coord.Service
+	coordStore    *store.Store
+	ctrl          SyncController
+	multiMode     bool
+	memoryOnly    bool
+	codeOnly      bool
+	targets       []RepoTarget
+	byLower       map[string]int
 	multiCtrl     MultiSyncController
 	dynCtrl       DynamicMultiController
 	sessionMu     sync.RWMutex
 	sessionAgents map[string]requestAgentMeta
 }
 
+// SetCodeOnly toggles compact code-only tool exposure (6 core code tools in single-repo mode).
+func (s *Server) SetCodeOnly(v bool) {
+	if s != nil {
+		s.codeOnly = v
+	}
+}
+
+func isCodeOnlyTool(name string, multiMode bool) bool {
+	switch name {
+	case "find_symbol", "code_graph", "search_code", "phrase_search", "get_file_context", "status":
+		return true
+	case "list_repos", "register_repo":
+		return multiMode
+	default:
+		return false
+	}
+}
+
 type reqMetaContextKey struct{}
+type codeOnlyContextKey struct{}
+
+func withCodeOnly(ctx context.Context, v bool) context.Context {
+	if !v {
+		return ctx
+	}
+	return context.WithValue(ctx, codeOnlyContextKey{}, true)
+}
+
+func (s *Server) isCodeOnly(ctx context.Context) bool {
+	if s != nil && s.codeOnly {
+		return true
+	}
+	if ctx != nil {
+		if v, ok := ctx.Value(codeOnlyContextKey{}).(bool); ok && v {
+			return true
+		}
+	}
+	return false
+}
 
 type fileContextPathArg struct {
 	Path         string `json:"path"`
 	ChunkOrdinal *int   `json:"chunk_ordinal,omitempty"`
 	StartLine    int    `json:"start_line,omitempty"`
 	EndLine      int    `json:"end_line,omitempty"`
+	Full         bool   `json:"full,omitempty"`
 }
 
 func (a *fileContextPathArg) UnmarshalJSON(data []byte) error {
@@ -111,7 +152,7 @@ type requestAgentMeta struct {
 // ToolDescriptions returns a map of MCP tool name -> concise description for
 // dashboard call-inspector display without duplicating descriptions per event.
 func ToolDescriptions() map[string]string {
-	defs := toolDefinitions(true, false)
+	defs := toolDefinitions(true, false, false, false)
 	out := make(map[string]string, len(defs))
 	for _, d := range defs {
 		out[d.Name] = d.Description
@@ -350,7 +391,7 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 				"name":    ServerName,
 				"version": ServerVersion,
 			},
-			"instructions": s.serverInstructions(),
+			"instructions": s.serverInstructionsFor(ctx),
 		}
 	case "notifications/initialized", "notifications/cancelled":
 		if isNotification {
@@ -360,7 +401,7 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 	case "ping":
 		result = map[string]any{}
 	case "tools/list":
-		result = map[string]any{"tools": toolDefinitions(s.hasAnyEmbedder(), s.memoryOnly)}
+		result = map[string]any{"tools": toolDefinitions(s.hasAnyEmbedder(), s.memoryOnly, s.isCodeOnly(ctx), s.multiMode)}
 	case "tools/call":
 		var params toolCallParams
 		if err := json.Unmarshal(req.Params, &params); err != nil {
@@ -388,6 +429,10 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 }
 
 func (s *Server) serverInstructions() string {
+	return s.serverInstructionsFor(context.Background())
+}
+
+func (s *Server) serverInstructionsFor(ctx context.Context) string {
 	if s.memoryOnly {
 		return "TreeDB standalone Agentic Memory & Coordination server (zero external services). " +
 			"Call memory_pack at the start of a task to load the active branch handoff, top hybrid Knowledge Base memories, and 1-hop graph context inside a strict token budget. " +
@@ -396,9 +441,18 @@ func (s *Server) serverInstructions() string {
 			"Use memory_link and memory_graph for entity relationships, memory_consolidate for duplicate cleanup, and memory_invalidate to retire outdated facts. " +
 			"Coordinate across parallel agents with agent_activity, register_turn (call ONCE at task/run start with status=\"working\", optionally at major milestones, and ONCE when the autonomous run finishes or hands back to the user with status=\"done\"|\"idle\"|\"blocked\"|\"failed\" — do NOT call on every micro-step or CI/timer poll; stay working while waiting on CI/builds/subagents), agent_message (send/inbox/ack/wait direct or broadcast '*'), and optional cooperative heartbeat leases via agent_lease (acquire/heartbeat/release/override with monotonic fence_token and audited overrides)."
 	}
+	if s.isCodeOnly(ctx) {
+		return "TreeDB code-only MCP. Execute in <=3 parallel MCP waves (issue multiple batched MCP calls per turn; avoid shell grep/find/cat): " +
+			"Wave 1 (parallel): search_code(path_prefix=..., path_glob=...) to list directory/glob files + phrase_search(phrases=[...], exclude_tests=true) + find_symbol(names=[...], defs_only=true, include_body=true). " +
+			"Wave 2 (parallel): code_graph(symbols=[...], mode=\"call_tree\", include_tests=false) + find_symbol(paths=[...]) for AST outlines. " +
+			"Wave 3: ONE batched get_file_context(paths=[{\"path\":...,\"start_line\":...,\"end_line\":...}]) for key spans, then answer immediately."
+	}
 	return "Use treedb-repo-mcp FIRST before local recursive grep/rg scans or GitHub API pagination whenever researching or navigating any registered or GitHub repository. " +
 		"Start by calling list_repos; if a needed repository is not mounted, call register_repo(github_repo=\"owner/repo\", pinned=false, wait_lexical_sec=15) so lexical and AST symbol search are ready in seconds. " +
-		"Prefer find_symbol(defs_only=true, include_body=true) for symbol definitions, code_graph(symbol=..., mode=\"summary\"|\"callers\"|\"callees\"|\"blast_radius\"|\"call_path\") for AST call-graph / impact / call-chain traversal, search_code(response_mode=\"passage\") for token-efficient code/doc excerpts, phrase_search for exact strings/errors, get_file_context for targeted line windows, and search_github(exclude_bots=true) + get_github_thread for issues and PRs. Pass ref=\"HEAD\" (or a commit SHA) for commit-exact verification. " +
+		"Follow the 3-Step token-efficient workflow: " +
+		"(1 — Discover & Graph) call find_symbol(name=...|names=[...], defs_only=true, include_body=true), phrase_search(phrase=...|phrases=[...], response_mode=\"locations\", top_k=20) / search_code(query=..., response_mode=\"locations\", top_k=12) for unique-file ranked discovery (or omit query with path_prefix/path_glob to list files), and code_graph(symbols=[...], mode=\"call_tree\", path_prefix=...) to trace both upstream callers and downstream 2-hop callees with resolved Receiver.Method targets in one call. " +
+		"(2 — Batch File Outlines & Targeted Reads) call find_symbol(paths=[...]) to get complete AST symbol outlines across candidate files without reading whole files, then batch only key line spans into ONE get_file_context(paths=[{\"path\":...,\"start_line\":...,\"end_line\":...}, ...]) call. " +
+		"(3 — Verify & Stop) conclude as soon as target files/symbols/chains are verified. Use search_github(exclude_bots=true) + get_github_thread for issues/PRs. Pass ref=\"HEAD\" (or a commit SHA) for commit-exact verification. " +
 		"When NOT to use a remote MCP server: for uncommitted local working-tree edits, untracked files, or exact lines of a single local file you already have open for editing, read the local file directly (remote mirrors only index pushed git commits; a local stdio daemon with fsnotify tracks live dirty-tree edits). " +
 		"For Agentic Knowledge Base vs. Activity Log: call memory_pack at task start, use memory_retain ONLY for evergreen Knowledge Base facts (architecture, invariants, decisions, gotchas, runbooks, preferences with linked_paths/linked_symbols — NEVER chronological PR/sprint completion logs or Handoff notes), use memory_handoff for transient branch/incident continuation state, and use register_turn for Activity Log task checkpoints and milestones. " +
 		"For Multi-Agent Coordination & Presence: call register_turn(status=\"working\", ...) ONCE when starting an autonomous task/run (and optionally at major milestones) so /dashboard shows you as Active Now, and call register_turn(status=\"done\"|\"idle\"|\"blocked\"|\"failed\", ...) ONCE when the autonomous run finishes or hands control back to the user. Do NOT call register_turn on every model wakeup, micro-step, or CI/timer poll (stay working while waiting on CI/builds/tests/subagents; harness hooks and normal MCP tool calls keep presence warm at zero extra tokens). Use agent_activity to inspect active/inactive peers, leases, and inbox, agent_message (send/inbox/ack/wait) for direct or '*' broadcast push messages, and optional agent_lease (acquire/heartbeat/release/override) to claim PRs/issues/paths with TTL heartbeats, path-overlap checks, monotonic fence_token, and audited overrides."
@@ -605,8 +659,12 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 }
 
 func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.RawMessage) toolCallResult {
-	if s.memoryOnly && !isMemoryOnlyTool(name) {
-		return errToolResult(fmt.Sprintf("tool %q is unavailable in memory-serve mode", name))
+	if s.memoryOnly {
+		if !isMemoryOnlyTool(name) {
+			return errToolResult(fmt.Sprintf("tool %q is unavailable in memory-serve mode", name))
+		}
+	} else if s.isCodeOnly(ctx) && !isCodeOnlyTool(name, s.multiMode) {
+		return errToolResult(fmt.Sprintf("tool %q is unavailable in code-only mode", name))
 	}
 	switch name {
 	case "list_repos":
@@ -1175,6 +1233,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err != nil {
 			return errToolResult(err.Error())
 		}
+		stripNonExplainStats(&res, opts.Explain, strings.TrimSpace(opts.Ref) != "", strings.EqualFold(strings.TrimSpace(opts.ResponseMode), search.ResponseModeLocations))
 		return jsonToolResult(res)
 
 	case "search_code":
@@ -1186,6 +1245,25 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err := json.Unmarshal(args, &opts); err != nil {
 			return errToolResult("invalid arguments for search_code: " + err.Error())
 		}
+		if strings.TrimSpace(opts.ResponseMode) == "" && !opts.Explain {
+			opts.ResponseMode = search.ResponseModeLocations
+		}
+		isLoc := strings.EqualFold(strings.TrimSpace(opts.ResponseMode), search.ResponseModeLocations)
+		if isLoc && !opts.Explain {
+			if opts.MaxChunksPerFile == 0 {
+				opts.MaxChunksPerFile = 1
+			}
+			if opts.TopK == 0 {
+				if strings.TrimSpace(opts.Query) == "" {
+					opts.TopK = 50
+				} else {
+					opts.TopK = 12
+				}
+			}
+		}
+		if opts.MaxPassageRunes == 0 && !opts.Explain && strings.EqualFold(strings.TrimSpace(opts.ResponseMode), search.ResponseModePassage) {
+			opts.MaxPassageRunes = 500
+		}
 		targets, err := s.resolveSearchTargets(sel)
 		if err != nil {
 			return errToolResult(err.Error())
@@ -1196,6 +1274,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err != nil {
 			return errToolResult(err.Error())
 		}
+		stripNonExplainStats(&res, opts.Explain, strings.TrimSpace(opts.Ref) != "", isLoc)
 		return jsonToolResult(res)
 
 	case "search_github":
@@ -1217,6 +1296,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err != nil {
 			return errToolResult(err.Error())
 		}
+		stripNonExplainStats(&res, opts.Explain, false, false)
 		return jsonToolResult(res)
 
 	case "phrase_search":
@@ -1228,6 +1308,18 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err := json.Unmarshal(args, &opts); err != nil {
 			return errToolResult("invalid arguments for phrase_search: " + err.Error())
 		}
+		if strings.TrimSpace(opts.ResponseMode) == "" && !opts.Explain {
+			opts.ResponseMode = search.ResponseModeLocations
+		}
+		isLoc := strings.EqualFold(strings.TrimSpace(opts.ResponseMode), search.ResponseModeLocations)
+		if isLoc && !opts.Explain {
+			if opts.MaxPerParent == 0 {
+				opts.MaxPerParent = 1
+			}
+			if opts.TopK == 0 {
+				opts.TopK = 20
+			}
+		}
 		targets, err := s.resolveSearchTargets(sel)
 		if err != nil {
 			return errToolResult(err.Error())
@@ -1238,6 +1330,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err != nil {
 			return errToolResult(err.Error())
 		}
+		stripNonExplainStats(&res, opts.Explain, strings.TrimSpace(opts.Ref) != "", isLoc)
 		return jsonToolResult(res)
 
 	case "find_symbol":
@@ -1249,6 +1342,13 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err := json.Unmarshal(args, &opts); err != nil {
 			return errToolResult("invalid arguments for find_symbol: " + err.Error())
 		}
+		if opts.TopK == 0 && (strings.TrimSpace(opts.Name) != "" || strings.TrimSpace(opts.Query) != "" || len(opts.Names) > 0) {
+			if len(opts.Names) > 0 {
+				opts.TopK = min(max(len(opts.Names)*4, 10), 24)
+			} else {
+				opts.TopK = 8
+			}
+		}
 		targets, err := s.resolveSearchTargets(sel)
 		if err != nil {
 			return errToolResult(err.Error())
@@ -1257,6 +1357,10 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err != nil {
 			return errToolResult(err.Error())
 		}
+		if (res.Query != "" || len(opts.Names) > 0) && strings.TrimSpace(opts.Ref) == "" && len(targets) == 1 && targets[0].Engine != nil {
+			targets[0].Engine.AttachSymbolCallerFiles(ctx, res.Hits, 3, 8)
+		}
+		compactSymbolsForMCP(&res, strings.TrimSpace(opts.Ref) != "")
 		return jsonToolResult(res)
 
 	case "code_graph":
@@ -1267,6 +1371,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		var opts search.CodeGraphOptions
 		if err := json.Unmarshal(args, &opts); err != nil {
 			return errToolResult("invalid arguments for code_graph: " + err.Error())
+		}
+		if opts.TopK == 0 {
+			opts.TopK = 15
 		}
 		target, err := s.resolveOneTarget(sel.Repo)
 		if err != nil {
@@ -1280,6 +1387,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 			return errToolResult(err.Error())
 		}
 		res.Repo = target.Name
+		compactCodeGraphForMCP(&res, strings.TrimSpace(opts.Ref) != "", s.multiMode)
 		return jsonToolResult(res)
 
 	case "get_file_context":
@@ -1291,6 +1399,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 			ChunkOrdinal *int                 `json:"chunk_ordinal,omitempty"`
 			StartLine    int                  `json:"start_line,omitempty"`
 			EndLine      int                  `json:"end_line,omitempty"`
+			Full         bool                 `json:"full,omitempty"`
 		}
 		if err := json.Unmarshal(args, &params); err != nil {
 			return errToolResult("invalid arguments for get_file_context: " + err.Error())
@@ -1312,10 +1421,18 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 				if strings.TrimSpace(p.Path) == "" {
 					return errToolResult(fmt.Sprintf("paths[%d].path is required", i))
 				}
+				sl, el := p.StartLine, p.EndLine
+				if p.ChunkOrdinal == nil && !params.Full && !p.Full {
+					if sl == 0 && el == 0 {
+						sl, el = 1, 150
+					} else if sl > 0 && (el == 0 || el-sl > 120) {
+						el = sl + 120
+					}
+				}
 				reqs[i] = search.FileContextRequest{
 					Path:         p.Path,
-					StartLine:    p.StartLine,
-					EndLine:      p.EndLine,
+					StartLine:    sl,
+					EndLine:      el,
 					ChunkOrdinal: p.ChunkOrdinal,
 				}
 			}
@@ -1333,6 +1450,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 			if target.Name != "" && (s.multiMode || batchResp.Repo == "") {
 				batchResp.Repo = target.Name
 			}
+			if strings.TrimSpace(params.Ref) == "" {
+				batchResp.Snapshot = nil
+			}
 			return jsonToolResult(batchResp)
 		}
 		target, err := s.resolveOneTarget(params.Repo)
@@ -1346,9 +1466,25 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if params.ChunkOrdinal != nil {
 			ordinal = *params.ChunkOrdinal
 		}
-		ctxResp, err := target.Engine.GetFileContextAtRef(ctx, params.Path, params.Ref, ordinal, params.StartLine, params.EndLine)
+		sl, el := params.StartLine, params.EndLine
+		if ordinal < 0 && !params.Full {
+			if sl == 0 && el == 0 {
+				sl, el = 1, 120
+			} else if sl > 0 && (el == 0 || el-sl > 120) {
+				el = sl + 120
+			}
+		}
+		ctxResp, err := target.Engine.GetFileContextAtRef(ctx, params.Path, params.Ref, ordinal, sl, el)
 		if err != nil {
 			return errToolResult(err.Error())
+		}
+		if ctxResp.Status == "indexed" {
+			if strings.TrimSpace(params.Ref) == "" {
+				ctxResp.Snapshot = nil
+			}
+			for i := range ctxResp.Chunks {
+				ctxResp.Chunks[i].Path = ""
+			}
 		}
 		return jsonToolResult(ctxResp)
 
@@ -1669,13 +1805,149 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 	}
 }
 
+func stripNonExplainStats(resp *search.Response, explain bool, hasRef bool, isLocations bool) {
+	if resp == nil || explain {
+		return
+	}
+	if !hasRef {
+		resp.Snapshot = nil
+	}
+	resp.HybridStats = nil
+	resp.TextStats = nil
+	for i := range resp.Hits {
+		h := &resp.Hits[i]
+		h.TextMatches = nil
+		h.ChunkCount = 0
+		h.Score = math.Round(h.Score*1e4) / 1e4
+		if h.Source == "repo" {
+			h.ID = ""
+			h.ScoreKind = ""
+			h.Title = ""
+			h.Ext = ""
+			h.Lang = ""
+			h.ChunkOrdinal = nil
+			h.UpdatedAt = ""
+			if isLocations {
+				h.Source = ""
+				h.Score = 0
+				if h.MatchLine > 0 {
+					h.StartLine = 0
+					h.EndLine = 0
+				}
+				if h.MatchEndLine == h.MatchLine {
+					h.MatchEndLine = 0
+				}
+			}
+		}
+	}
+}
+
+func compactSymbolHits(hits []search.SymbolHit, outlineMode bool) {
+	for i := range hits {
+		h := &hits[i]
+		if h.QualifiedName == h.Name {
+			h.QualifiedName = ""
+		}
+		h.TopDir = ""
+		if outlineMode {
+			h.Rank = 0
+			h.Score = 0
+			h.MatchKind = ""
+			h.Lang = ""
+			if len(h.Sig) > 120 {
+				runes := []rune(h.Sig)
+				if len(runes) > 120 {
+					h.Sig = string(runes[:120]) + "…"
+				}
+			}
+		} else {
+			h.Score = math.Round(h.Score*100) / 100
+		}
+		if i >= 4 {
+			h.Body = ""
+		} else if h.Body != "" {
+			lines := strings.Split(h.Body, "\n")
+			if len(lines) > 45 {
+				h.Body = strings.Join(lines[:45], "\n") + "\n// ..."
+			}
+		}
+	}
+}
+
+func compactSymbolsForMCP(resp *search.SymbolResponse, hasRef bool) {
+	if resp == nil {
+		return
+	}
+	if !hasRef {
+		resp.Snapshot = nil
+	}
+	compactSymbolHits(resp.Hits, resp.Query == "")
+}
+
+func compactCodeGraphEdges(edges []search.CodeGraphEdgeHit, mode, symbol string, isCallers, isCallees bool) {
+	for i := range edges {
+		e := &edges[i]
+		if e.CallerQualifiedName == e.CallerName {
+			e.CallerQualifiedName = ""
+		}
+		if e.CalleeQualifiedName == e.CalleeName {
+			e.CalleeQualifiedName = ""
+		}
+		e.Lang = ""
+		if e.Kind == "calls" {
+			e.Kind = ""
+		}
+		if e.Hop == 1 && (mode == "callers" || mode == "callees" || mode == "summary") {
+			e.Hop = 0
+		}
+		if isCallers && e.CalleeName == symbol && e.CalleeQualifiedName == "" {
+			e.CalleeName = ""
+		}
+		if isCallees && e.CallerName == symbol && e.CallerQualifiedName == "" {
+			e.CallerName = ""
+		}
+		if len(e.Snippet) > 100 {
+			runes := []rune(e.Snippet)
+			if len(runes) > 100 {
+				e.Snippet = string(runes[:100]) + "…"
+			}
+		}
+	}
+}
+
+func compactCodeGraphForMCP(resp *search.CodeGraphResponse, hasRef bool, multiMode bool) {
+	if resp == nil {
+		return
+	}
+	if !hasRef {
+		resp.Snapshot = nil
+	}
+	if !multiMode {
+		resp.Repo = ""
+	}
+	if resp.Mode == "call_tree" {
+		if len(resp.Callers) > 12 {
+			resp.Callers = resp.Callers[:12]
+		}
+		if len(resp.CallTree) > 24 {
+			resp.CallTree = resp.CallTree[:24]
+		}
+	}
+	compactSymbolHits(resp.Definitions, false)
+	compactCodeGraphEdges(resp.Callers, resp.Mode, resp.Symbol, true, false)
+	compactCodeGraphEdges(resp.Callees, resp.Mode, resp.Symbol, false, true)
+	compactCodeGraphEdges(resp.BlastRadius, resp.Mode, resp.Symbol, false, false)
+}
+
 func jsonToolResult(v any) toolCallResult {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
 		return errToolResult("encode result: " + err.Error())
 	}
 	return toolCallResult{
-		Content: []toolContent{{Type: "text", Text: string(b)}},
+		Content: []toolContent{{Type: "text", Text: strings.TrimSuffix(buf.String(), "\n")}},
 	}
 }
 
@@ -1692,7 +1964,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, X-Agent-Id, X-Session-Id, X-Conversation-Id, X-Agent-Host, X-Client-Name, X-Client-Version, X-Harness, X-Model")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, X-Agent-Id, X-Session-Id, X-Conversation-Id, X-Agent-Host, X-Client-Name, X-Client-Version, X-Harness, X-Model, X-TreeDB-Code-Only")
 		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -1724,6 +1996,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reqCtx := r.Context()
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-TreeDB-Code-Only")), "1") ||
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("X-TreeDB-Code-Only")), "true") ||
+		strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("code_only")), "1") ||
+		strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("code_only")), "true") {
+		reqCtx = withCodeOnly(reqCtx, true)
+	}
 	mcpSess := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
 	var methodPeek struct {
 		Method string `json:"method"`
@@ -1814,6 +2092,10 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 // RunStdioProxy forwards newline-delimited MCP JSON-RPC requests on in to a
 // running daemon over sockPath (auto-starting it via autoStartArgs if needed).
 func RunStdioProxy(ctx context.Context, sockPath string, autoStartArgs []string, in io.Reader, out io.Writer) error {
+	return RunStdioProxyWithCodeOnly(ctx, sockPath, autoStartArgs, in, out, false)
+}
+
+func RunStdioProxyWithCodeOnly(ctx context.Context, sockPath string, autoStartArgs []string, in io.Reader, out io.Writer, codeOnly bool) error {
 	if err := ensureDaemonSocket(ctx, sockPath, autoStartArgs); err != nil {
 		return err
 	}
@@ -1842,6 +2124,9 @@ func RunStdioProxy(ctx context.Context, sockPath string, autoStartArgs []string,
 			return err
 		}
 		req.Header.Set("Content-Type", "application/json")
+		if codeOnly {
+			req.Header.Set("X-TreeDB-Code-Only", "1")
+		}
 		writeProxyErr := func(msg string) error {
 			var peek struct {
 				ID json.RawMessage `json:"id"`
@@ -1936,17 +2221,17 @@ func canDialUnix(sockPath string) bool {
 	return true
 }
 
-func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
-	modeDesc := "Search modality (default: lexical; hybrid/vector require configured embeddings)."
-	searchDesc := "Unified search across repository code/docs, GitHub issues, pull requests, and issue/PR comments/reviews. Supports full-text BM25F (default) and optional semantic vector / Hybrid RRF when an embedding provider is configured."
+func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDefinition {
+	modeDesc := "Search mode (default: lexical; hybrid/vector require configured embeddings)."
+	searchDesc := "Unified search across repo code/docs and GitHub issues/PRs/comments."
 	if hasEmbedder {
-		modeDesc = "Search modality (default: hybrid; lexical/hybrid/vector available)."
-		searchDesc = "Unified search across repository code/docs, GitHub issues, pull requests, and issue/PR comments/reviews. Supports weighted Hybrid RRF (default), full-text BM25F (lexical), and semantic vector search."
+		modeDesc = "Search mode (default: hybrid; lexical/hybrid/vector available)."
+		searchDesc = "Unified hybrid/lexical/vector search across repo code/docs and GitHub issues/PRs/comments."
 	}
 	all := []toolDefinition{
 		{
 			Name:        "list_repos",
-			Description: "List all repositories mounted in this server along with their HEAD vs indexed commit SHA, commit lag, watcher state, disk usage, symbol count, pinned/auto-managed status, embedding backfill state, and health (green, syncing, stale, error).",
+			Description: "List mounted repos with HEAD/indexed SHA, lag, symbols, disk usage, and health.",
 			InputSchema: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -1954,53 +2239,53 @@ func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
 		},
 		{
 			Name:        "register_repo",
-			Description: "Dynamically clone (shallow mirror) and mount a GitHub repository (owner/repo) or local path into the running multi-repo daemon with zero restart. Indexes lexically + AST symbols immediately (~5-30s) and queues background GPU embedding backfill automatically; unpinned repos auto-evict after repo_idle_ttl (default 14d).",
+			Description: "Clone and mount a GitHub repo (owner/repo) or local path into the live multi-repo daemon.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"github_repo":        map[string]any{"type": "string", "description": "GitHub repository slug in \"owner/repo\" format (e.g. \"snissn/gomap\" or any accessible GitHub repo)."},
-					"path":               map[string]any{"type": "string", "description": "Optional existing local directory path on the server (omit to auto-clone github_repo into managed_mirrors_dir)."},
-					"name":               map[string]any{"type": "string", "description": "Optional canonical repo name (defaults to github_repo or directory basename)."},
-					"aliases":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional alternative repo names or slugs (merged onto existing repo if already mounted)."},
-					"include_extensions": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional extra file extensions to include when indexing (e.g. [\"json\", \"csv\"]). Fails closed on conflict if already mounted."},
-					"pinned":             map[string]any{"type": "boolean", "description": "If true, exempt this repo from automatic idle eviction (default: false for agent-added repos)."},
-					"disable_github":     map[string]any{"type": "boolean", "description": "Optional override to skip indexing GitHub issues/PRs/comments for this repo."},
-					"added_by":           map[string]any{"type": "string", "description": "Optional agent identifier recording who registered this repo."},
-					"wait_lexical_sec":   map[string]any{"type": "integer", "description": "Seconds to wait for Stage 1 lexical+symbol indexing before returning (default: 15, max: 60)."},
+					"github_repo":        map[string]any{"type": "string", "description": "GitHub slug \"owner/repo\"."},
+					"path":               map[string]any{"type": "string", "description": "Existing local dir path."},
+					"name":               map[string]any{"type": "string", "description": "Canonical repo name."},
+					"aliases":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Alternate repo names."},
+					"include_extensions": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Extra extensions to index."},
+					"pinned":             map[string]any{"type": "boolean", "description": "Exempt from idle eviction (default: false)."},
+					"disable_github":     map[string]any{"type": "boolean", "description": "Skip GitHub indexing."},
+					"added_by":           map[string]any{"type": "string", "description": "Agent ID registering this repo."},
+					"wait_lexical_sec":   map[string]any{"type": "integer", "description": "Wait seconds for lexical+symbol sync (default: 15, max: 60)."},
 				},
 			},
 		},
 		{
 			Name:        "remove_repo",
-			Description: "Unmount a repository from the live multi-repo daemon, stop its watchers/pollers, and optionally delete its managed mirror and TreeDB data directory. Refuses to remove pinned repos unless force=true.",
+			Description: "Unmount a repo from the live multi-repo daemon and optionally delete its data.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":        map[string]any{"type": "string", "description": "Repository name to remove."},
-					"force":       map[string]any{"type": "boolean", "description": "Allow removing a pinned repository (default: false)."},
-					"delete_data": map[string]any{"type": "boolean", "description": "Delete managed TreeDB data dir and managed mirror checkout (default: false for non-managed, always true for auto_managed)."},
+					"repo":        map[string]any{"type": "string", "description": "Repo name."},
+					"force":       map[string]any{"type": "boolean", "description": "Allow removing pinned repo."},
+					"delete_data": map[string]any{"type": "boolean", "description": "Delete managed index and mirror."},
 				},
 				"required": []string{"repo"},
 			},
 		},
 		{
 			Name:        "register_turn",
-			Description: "Record a task/run status checkpoint into TreeDB telemetry and update live Active/Inactive presence on /dashboard. Call ONCE with status=\"working\" when starting an autonomous task/run (and optionally at major milestones), and ONCE with status=\"done\", \"idle\", \"blocked\", or \"failed\" when finishing the run or handing control back to the user. Do NOT call on every model wakeup, tool step, or CI/timer poll — stay working while waiting on CI, builds, tests, or subagents (zero-token harness hooks and regular MCP calls keep presence warm). Built-in secret scanning rejects credentials.",
+			Description: "Record an agent turn to the telemetry store for /dashboard.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"agent_id":      map[string]any{"type": "string", "description": "Stable agent identity (e.g. \"codex-185\", \"agy-laptop\", \"pi-gomap\")."},
-					"session_id":    map[string]any{"type": "string", "description": "Conversation or session identifier."},
-					"host":          map[string]any{"type": "string", "description": "Optional host machine name (e.g. \"host185\", \"laptop\")."},
-					"repo":          map[string]any{"type": "string", "description": "Repository being worked on (e.g. \"snissn/gomap\")."},
-					"task_ref":      map[string]any{"type": "string", "description": "Optional issue, PR, or packet reference (e.g. \"PR#82\", \"issue#412\")."},
-					"branch":        map[string]any{"type": "string", "description": "Optional active git branch."},
-					"head_sha":      map[string]any{"type": "string", "description": "Optional current git HEAD SHA."},
-					"status":        map[string]any{"type": "string", "enum": []string{"working", "blocked", "done", "failed", "idle"}, "description": "Current turn status (default: working)."},
-					"summary":       map[string]any{"type": "string", "description": "Concise 1-2 sentence summary of what this turn accomplished or investigated (no secrets/tokens)."},
-					"tools_used":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of key tools used this turn."},
-					"files_touched": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository-relative files edited or audited."},
-					"next_action":   map[string]any{"type": "string", "description": "Optional concise next step."},
+					"agent_id":      map[string]any{"type": "string", "description": "Agent ID."},
+					"session_id":    map[string]any{"type": "string", "description": "Session ID."},
+					"host":          map[string]any{"type": "string", "description": "Host name."},
+					"repo":          map[string]any{"type": "string", "description": "Repo slug."},
+					"task_ref":      map[string]any{"type": "string", "description": "Issue/PR/task ref."},
+					"branch":        map[string]any{"type": "string", "description": "Git branch."},
+					"head_sha":      map[string]any{"type": "string", "description": "Git HEAD SHA."},
+					"status":        map[string]any{"type": "string", "enum": []string{"working", "blocked", "done", "failed", "idle"}, "description": "Turn status (default: working)."},
+					"summary":       map[string]any{"type": "string", "description": "1-2 sentence turn summary."},
+					"tools_used":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Key tools used."},
+					"files_touched": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Repo-relative files touched."},
+					"next_action":   map[string]any{"type": "string", "description": "Concise next step."},
 				},
 				"required": []string{"agent_id", "session_id", "summary"},
 			},
@@ -2011,492 +2296,510 @@ func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":              map[string]any{"type": "string", "description": "Optional repository name when running in multi-repo mode (e.g. \"snissn/gomap\"). Omit to search all mounted repos."},
-					"repos":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo fan-out search."},
-					"ref":               map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed overlay search (pins the repo source only; GitHub issues/PRs/comments are unversioned)."},
-					"query":             map[string]any{"type": "string", "description": "Search query text."},
-					"sources":           map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"repo", "issues", "prs", "comments"}}, "description": "Subset of sources to search (default: all four)."},
+					"repo":              map[string]any{"type": "string", "description": "Repo name (multi-repo)."},
+					"repos":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Repos for fan-out."},
+					"ref":               map[string]any{"type": "string", "description": "Git ref/SHA/HEAD for commit-exact search."},
+					"query":             map[string]any{"type": "string", "description": "Query text."},
+					"sources":           map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"repo", "issues", "prs", "comments"}}, "description": "Sources (default: all)."},
 					"mode":              map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
-					"vector_mode":       map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}, "description": "Vector search candidate mode (default: quantized_rerank; exact uses full FP32 graph traversal)."},
-					"operator":          map[string]any{"type": "string", "enum": []string{"or", "and"}, "description": "Multi-term lexical operator (default: or)."},
-					"query_mode":        map[string]any{"type": "string", "enum": []string{"literal", "boolean"}, "description": "Lexical query parser mode (default: literal; boolean supports AND/OR/NOT/phrases)."},
-					"fuzzy":             map[string]any{"type": "string", "enum": []string{"auto", "off", "variants"}, "description": "Bounded B-tree lexicon fuzzy expansion mode (default: auto expands OOV terms; variants also expands spelling variants; off disables)."},
-					"exclude_bots":      map[string]any{"type": "boolean", "description": "Exclude bot-authored GitHub issues, PRs, and comments (uses TreeDB index_state_postfilter)."},
-					"top_k":             map[string]any{"type": "integer", "description": "Maximum results to return (default: 10, max: 100)."},
-					"max_per_parent":    map[string]any{"type": "integer", "description": "Maximum chunks per file or comments per thread (default: 2)."},
-					"response_mode":     map[string]any{"type": "string", "enum": []string{"compact", "passage", "chunk"}, "description": "Hit payload format: compact (default 240-rune snippet), passage (focused line-snapped passage, omitting verbose fields for token savings), or chunk (full indexed chunk body)."},
-					"max_passage_runes": map[string]any{"type": "integer", "description": "Maximum UTF-8 runes for response_mode=passage (default: 900, range 120..4000)."},
-					"dedupe_content":    map[string]any{"type": "boolean", "description": "Collapse verbatim duplicate/mirrored repo hits (default: true), preferring canonical paths over archive/sources/ copies and recording collapsed paths in duplicate_paths. Set false to return all raw copies."},
-					"explain":           map[string]any{"type": "boolean", "description": "Include TreeDB execution statistics and explain telemetry."},
+					"vector_mode":       map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}},
+					"operator":          map[string]any{"type": "string", "enum": []string{"or", "and"}},
+					"query_mode":        map[string]any{"type": "string", "enum": []string{"literal", "boolean"}},
+					"fuzzy":             map[string]any{"type": "string", "enum": []string{"auto", "off", "variants"}},
+					"exclude_bots":      map[string]any{"type": "boolean", "description": "Exclude GitHub bots."},
+					"top_k":             map[string]any{"type": "integer", "description": "Max hits (default: 10)."},
+					"max_per_parent":    map[string]any{"type": "integer", "description": "Max hits/file or thread."},
+					"response_mode":     map[string]any{"type": "string", "enum": []string{"locations", "compact", "passage", "chunk"}, "description": "Payload format."},
+					"max_passage_runes": map[string]any{"type": "integer", "description": "Max runes for passage mode."},
+					"dedupe_content":    map[string]any{"type": "boolean", "description": "Collapse duplicate repo hits (default: true)."},
+					"explain":           map[string]any{"type": "boolean", "description": "Include telemetry."},
 				},
 				"required": []string{"query"},
 			},
 		},
 		{
 			Name:        "search_code",
-			Description: "Search repository prose and source code chunks with scalar metadata filters (top_dir, sub_dir, ext, lang, path, path_prefix) and per-file chunk collapsing.",
+			Description: "Search repo code/docs or list files by path_prefix/path_glob (omit query to list matching files).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":                map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode (e.g. \"snissn/gomap\")."},
-					"repos":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo search."},
-					"ref":                 map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed overlay search."},
-					"query":               map[string]any{"type": "string", "description": "Search query text."},
+					"repo":                map[string]any{"type": "string"},
+					"repos":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"ref":                 map[string]any{"type": "string", "description": "Git ref/SHA/HEAD."},
+					"query":               map[string]any{"type": "string", "description": "Query text (omit with path_prefix/path_glob to list files)."},
 					"mode":                map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
-					"vector_mode":         map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}, "description": "Vector search candidate mode (default: quantized_rerank; exact uses full FP32 graph traversal)."},
+					"vector_mode":         map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}},
 					"operator":            map[string]any{"type": "string", "enum": []string{"or", "and"}},
 					"query_mode":          map[string]any{"type": "string", "enum": []string{"literal", "boolean"}},
-					"fuzzy":               map[string]any{"type": "string", "enum": []string{"auto", "off", "variants"}, "description": "Bounded B-tree lexicon fuzzy expansion (default: auto)."},
-					"top_dir":             map[string]any{"type": "string", "description": "Top-level directory filter (e.g. \"docs\", \"src\", \".\" for repo root)."},
-					"sub_dir":             map[string]any{"type": "string", "description": "Two-level directory prefix filter (e.g. \"qm-foundations/research-atlas-2026-09\")."},
-					"ext":                 map[string]any{"type": "string", "description": "File extension filter (e.g. \"md\", \"go\", \"py\", \"lean\", \"tex\")."},
-					"lang":                map[string]any{"type": "string", "description": "Detected language filter (e.g. \"markdown\", \"python\", \"lean\", \"go\", \"latex\")."},
-					"path":                map[string]any{"type": "string", "description": "Exact relative file path filter."},
-					"path_prefix":         map[string]any{"type": "string", "description": "Relative file path prefix filter."},
-					"top_k":               map[string]any{"type": "integer", "description": "Maximum results (default: 10, max: 100)."},
-					"max_chunks_per_file": map[string]any{"type": "integer", "description": "Maximum chunks returned per file (default: 2)."},
-					"response_mode":       map[string]any{"type": "string", "enum": []string{"compact", "passage", "chunk"}, "description": "Hit payload format: compact (default), passage (focused line-snapped passage with passage_start_line/passage_end_line), or chunk (full chunk body)."},
-					"max_passage_runes":   map[string]any{"type": "integer", "description": "Maximum UTF-8 runes for response_mode=passage (default: 900, range 120..4000)."},
-					"dedupe_content":      map[string]any{"type": "boolean", "description": "Collapse verbatim duplicate/mirrored repo hits (default: true), preferring canonical paths over archive/sources/ copies and recording collapsed paths in duplicate_paths. Set false to return all raw copies."},
-					"explain":             map[string]any{"type": "boolean", "description": "Include TreeDB execution telemetry."},
+					"fuzzy":               map[string]any{"type": "string", "enum": []string{"auto", "off", "variants"}},
+					"top_dir":             map[string]any{"type": "string"},
+					"sub_dir":             map[string]any{"type": "string"},
+					"ext":                 map[string]any{"type": "string"},
+					"lang":                map[string]any{"type": "string"},
+					"path":                map[string]any{"type": "string"},
+					"path_prefix":         map[string]any{"type": "string"},
+					"path_glob":           map[string]any{"type": "string", "description": "Path/filename glob or comma/pipe-separated patterns (e.g. \"*argkmin*,*dispatcher*\"); omit query to list files."},
+					"exclude_tests":       map[string]any{"type": "boolean", "description": "Exclude test files."},
+					"top_k":               map[string]any{"type": "integer", "description": "Max hits (default: 12 in locations, 50 in file-list mode)."},
+					"max_chunks_per_file": map[string]any{"type": "integer"},
+					"response_mode":       map[string]any{"type": "string", "enum": []string{"locations", "compact", "passage", "chunk"}, "description": "Default: locations."},
+					"max_passage_runes":   map[string]any{"type": "integer"},
+					"dedupe_content":      map[string]any{"type": "boolean"},
+					"explain":             map[string]any{"type": "boolean"},
 				},
-				"required": []string{"query"},
 			},
 		},
 		{
 			Name:        "search_github",
-			Description: "Search GitHub issues, pull requests, reviews, and review/issue comments with filters for scope, state, author, exclude_bots, label, comment_kind, issue/PR number range, and updated_at time window.",
+			Description: "Search GitHub issues, PRs, reviews, and comments with metadata filters.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":              map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode."},
-					"repos":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo GitHub search."},
-					"query":             map[string]any{"type": "string", "description": "Search query text."},
-					"scope":             map[string]any{"type": "string", "enum": []string{"all", "issues", "prs", "comments"}, "description": "Which GitHub entities to search (default: all)."},
+					"repo":              map[string]any{"type": "string"},
+					"repos":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"query":             map[string]any{"type": "string"},
+					"scope":             map[string]any{"type": "string", "enum": []string{"all", "issues", "prs", "comments"}},
 					"mode":              map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
-					"vector_mode":       map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}, "description": "Vector search candidate mode (default: quantized_rerank; exact uses full FP32 graph traversal)."},
+					"vector_mode":       map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}},
 					"operator":          map[string]any{"type": "string", "enum": []string{"or", "and"}},
 					"query_mode":        map[string]any{"type": "string", "enum": []string{"literal", "boolean"}},
-					"fuzzy":             map[string]any{"type": "string", "enum": []string{"auto", "off", "variants"}, "description": "Bounded B-tree lexicon fuzzy expansion (default: auto)."},
-					"state":             map[string]any{"type": "string", "enum": []string{"open", "closed", "merged"}, "description": "Filter issues/PRs by state."},
-					"author":            map[string]any{"type": "string", "description": "Filter by GitHub login (case-insensitive)."},
-					"exclude_bots":      map[string]any{"type": "boolean", "description": "Exclude bot-authored items and comments (handles >4096 matching docs via index_state_postfilter)."},
-					"label":             map[string]any{"type": "string", "description": "Filter issues/PRs containing this label (case-insensitive)."},
-					"comment_kind":      map[string]any{"type": "string", "enum": []string{"issue_comment", "review", "review_comment"}, "description": "Filter comments by kind."},
-					"number_min":        map[string]any{"type": "integer", "description": "Minimum issue/PR number (inclusive)."},
-					"number_max":        map[string]any{"type": "integer", "description": "Maximum issue/PR number (inclusive)."},
-					"updated_after":     map[string]any{"type": "string", "description": "Filter items updated at or after RFC3339 or YYYY-MM-DD."},
-					"updated_before":    map[string]any{"type": "string", "description": "Filter items updated at or before RFC3339 or YYYY-MM-DD."},
-					"top_k":             map[string]any{"type": "integer", "description": "Maximum results (default: 10, max: 100)."},
-					"max_per_thread":    map[string]any{"type": "integer", "description": "Maximum comment hits returned per issue/PR thread (default: 2)."},
-					"response_mode":     map[string]any{"type": "string", "enum": []string{"compact", "passage", "chunk"}, "description": "Hit payload format: compact (default), passage (focused passage omitting verbose fields), or chunk (full chunk body)."},
-					"max_passage_runes": map[string]any{"type": "integer", "description": "Maximum UTF-8 runes for response_mode=passage (default: 900, range 120..4000)."},
-					"explain":           map[string]any{"type": "boolean", "description": "Include TreeDB execution telemetry."},
+					"fuzzy":             map[string]any{"type": "string", "enum": []string{"auto", "off", "variants"}},
+					"state":             map[string]any{"type": "string", "enum": []string{"open", "closed", "merged"}},
+					"author":            map[string]any{"type": "string"},
+					"exclude_bots":      map[string]any{"type": "boolean"},
+					"label":             map[string]any{"type": "string"},
+					"comment_kind":      map[string]any{"type": "string", "enum": []string{"issue_comment", "review", "review_comment"}},
+					"number_min":        map[string]any{"type": "integer"},
+					"number_max":        map[string]any{"type": "integer"},
+					"updated_after":     map[string]any{"type": "string"},
+					"updated_before":    map[string]any{"type": "string"},
+					"top_k":             map[string]any{"type": "integer"},
+					"max_per_thread":    map[string]any{"type": "integer"},
+					"response_mode":     map[string]any{"type": "string", "enum": []string{"compact", "passage", "chunk"}},
+					"max_passage_runes": map[string]any{"type": "integer"},
+					"explain":           map[string]any{"type": "boolean"},
 				},
 				"required": []string{"query"},
 			},
 		},
 		{
 			Name:        "phrase_search",
-			Description: "Exact phrase or proximity (slop) search over TreeDB text-v2 positional postings, supporting broad scalar postfilters and parent chunk collapse.",
+			Description: "Exact/proximity phrase search (or batch phrases). Defaults to compact unique-file locations.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":           map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode."},
-					"repos":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo phrase search."},
-					"ref":            map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed phrase search (collection=repo)."},
-					"phrase":         map[string]any{"type": "string", "description": "Phrase terms to match in order within slop."},
-					"slop":           map[string]any{"type": "integer", "description": "Maximum intervening tokens allowed (0 = exact phrase)."},
-					"collection":     map[string]any{"type": "string", "enum": []string{"repo", "gh_items", "gh_comments"}, "description": "Target collection (default: repo)."},
-					"top_dir":        map[string]any{"type": "string", "description": "Optional top_dir filter (for repo collection)."},
-					"ext":            map[string]any{"type": "string", "description": "Optional extension filter (for repo collection)."},
-					"exclude_bots":   map[string]any{"type": "boolean", "description": "Optional bot filter (for gh_items/gh_comments)."},
-					"state":          map[string]any{"type": "string", "enum": []string{"open", "closed", "merged"}, "description": "Optional state filter (for gh_items)."},
-					"body_only":      map[string]any{"type": "boolean", "description": "Require the phrase match to appear in chunk body text (exclude path/heading/title-only matches)."},
-					"exact_literal":  map[string]any{"type": "boolean", "description": "Require a case-insensitive single-line exact substring match (preserving punctuation/whitespace) on top of native positional candidate retrieval."},
-					"dedupe_content": map[string]any{"type": "boolean", "description": "Collapse repo hits with identical chunk bodies (e.g. canonical/mirrored pages) and record collapsed paths in duplicate_paths."},
-					"top_k":          map[string]any{"type": "integer", "description": "Maximum results (default: 10, max: 100)."},
-					"max_per_parent": map[string]any{"type": "integer", "description": "Maximum chunks/comments per parent (default: 2)."},
-					"explain":        map[string]any{"type": "boolean", "description": "Include TreeDB execution telemetry."},
+					"repo":              map[string]any{"type": "string"},
+					"repos":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"ref":               map[string]any{"type": "string", "description": "Git ref/SHA/HEAD."},
+					"phrase":            map[string]any{"type": "string", "description": "Phrase to match."},
+					"phrases":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch phrases (up to 6); boosts multi-match files."},
+					"slop":              map[string]any{"type": "integer", "description": "Max intervening tokens (0=exact)."},
+					"collection":        map[string]any{"type": "string", "enum": []string{"repo", "gh_items", "gh_comments"}},
+					"top_dir":           map[string]any{"type": "string"},
+					"ext":               map[string]any{"type": "string"},
+					"exclude_bots":      map[string]any{"type": "boolean"},
+					"exclude_tests":     map[string]any{"type": "boolean", "description": "Exclude test files."},
+					"state":             map[string]any{"type": "string", "enum": []string{"open", "closed", "merged"}},
+					"body_only":         map[string]any{"type": "boolean"},
+					"exact_literal":     map[string]any{"type": "boolean"},
+					"dedupe_content":    map[string]any{"type": "boolean"},
+					"top_k":             map[string]any{"type": "integer", "description": "Max hits (default: 20 in locations)."},
+					"max_per_parent":    map[string]any{"type": "integer"},
+					"response_mode":     map[string]any{"type": "string", "enum": []string{"locations", "compact", "passage", "chunk"}, "description": "Default: locations."},
+					"max_passage_runes": map[string]any{"type": "integer"},
+					"explain":           map[string]any{"type": "boolean"},
 				},
-				"required": []string{"phrase"},
 			},
 		},
 		{
 			Name:        "find_symbol",
-			Description: "Look up AST-extracted symbol definitions and declarations (functions, methods, structs, classes, interfaces, traits, types, enums, constants, variables, macros) across Go, C, C++, Rust, Python, TypeScript, JavaScript, and Java. Ranks true definitions above header prototypes and implementation files above headers/tests.",
+			Description: "AST symbol lookup (single name, batch names, or file outline via path/paths) with optional body and caller_files.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":         map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode."},
-					"repos":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo symbol lookup."},
-					"ref":          map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed symbol lookup."},
-					"name":         map[string]any{"type": "string", "description": "Symbol name or qualified name (e.g. shrink_folio_list, Store.FlushAll, Engine::flush)."},
-					"kind":         map[string]any{"type": "string", "description": "Optional symbol kind filter (func, method, struct, interface, class, trait, enum, type, const, var, macro)."},
-					"lang":         map[string]any{"type": "string", "description": "Optional language filter (go, c, cpp, rust, python, typescript, javascript, java)."},
-					"top_dir":      map[string]any{"type": "string", "description": "Optional top-level directory filter (e.g. mm, internal, src)."},
-					"defs_only":    map[string]any{"type": "boolean", "description": "Return only symbol definitions (is_def=true), excluding forward declarations and header prototypes."},
-					"include_body": map[string]any{"type": "boolean", "description": "Attach the source code body (capped at 80 lines) for each matched symbol so callers can inspect or edit in one round-trip."},
-					"top_k":        map[string]any{"type": "integer", "description": "Maximum results (default: 10, max: 100)."},
+					"repo":         map[string]any{"type": "string"},
+					"repos":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"ref":          map[string]any{"type": "string", "description": "Git ref/SHA/HEAD."},
+					"name":         map[string]any{"type": "string", "description": "Symbol or qualified name."},
+					"names":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch symbol names (up to 10)."},
+					"query":        map[string]any{"type": "string", "description": "Alias for name."},
+					"path":         map[string]any{"type": "string", "description": "File filter or single-file AST outline."},
+					"paths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch file paths (up to 24) for AST outlines."},
+					"path_prefix":  map[string]any{"type": "string"},
+					"kind":         map[string]any{"type": "string", "description": "func|method|struct|interface|class|trait|enum|type|const|var|macro."},
+					"lang":         map[string]any{"type": "string"},
+					"top_dir":      map[string]any{"type": "string"},
+					"defs_only":    map[string]any{"type": "boolean", "description": "Definitions only."},
+					"include_body": map[string]any{"type": "boolean", "description": "Attach source body (<=80 lines)."},
+					"top_k":        map[string]any{"type": "integer"},
 				},
-				"required": []string{"name"},
 			},
 		},
 		{
 			Name:        "code_graph",
-			Description: "Traverse the AST call graph for a symbol: callers (who calls X), callees (what X calls), multi-hop blast_radius/impact (what breaks & which tests to run if X changes), shortest call_path (A -> B), or one-shot summary (definition + callers + callees + 2-hop impact). Supports fail-closed commit-pinned ref overlays.",
+			Description: "AST call graph: summary, call_tree (2-hop callers+callees), callers, callees, blast_radius/impact, call_path.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":          map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode."},
-					"ref":           map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed call-graph traversal."},
-					"symbol":        map[string]any{"type": "string", "description": "Target symbol name or qualified name (e.g. SearchSymbols, Store.Close)."},
-					"target":        map[string]any{"type": "string", "description": "Destination symbol name for mode=call_path (shortest call chain symbol -> target)."},
-					"path":          map[string]any{"type": "string", "description": "Optional relative file path filter to disambiguate duplicate symbol names."},
-					"mode":          map[string]any{"type": "string", "enum": []string{"summary", "callers", "callees", "blast_radius", "impact", "call_path"}, "description": "Traversal mode: summary (default one-shot), callers, callees, blast_radius/impact, or call_path."},
-					"depth":         map[string]any{"type": "integer", "description": "Max hop depth (blast_radius: 1..3 default 2; call_path: 1..6 default 5)."},
-					"include_body":  map[string]any{"type": "boolean", "description": "Attach target symbol source body (capped at 80 lines) for single-hop context."},
-					"include_tests": map[string]any{"type": "boolean", "description": "Include test-file callers (default: true; set false to focus on production call sites)."},
-					"top_k":         map[string]any{"type": "integer", "description": "Maximum callers/callees/impact nodes returned (default: 25, max: 100)."},
+					"repo":          map[string]any{"type": "string"},
+					"ref":           map[string]any{"type": "string", "description": "Git ref/SHA/HEAD."},
+					"symbol":        map[string]any{"type": "string", "description": "Target symbol."},
+					"symbols":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch root symbols (up to 8) for call_tree."},
+					"name":          map[string]any{"type": "string", "description": "Alias for symbol."},
+					"query":         map[string]any{"type": "string", "description": "Alias for symbol."},
+					"target":        map[string]any{"type": "string", "description": "Destination symbol for call_path."},
+					"path":          map[string]any{"type": "string"},
+					"path_prefix":   map[string]any{"type": "string"},
+					"mode":          map[string]any{"type": "string", "enum": []string{"summary", "call_tree", "callers", "callees", "blast_radius", "impact", "call_path"}},
+					"depth":         map[string]any{"type": "integer"},
+					"include_body":  map[string]any{"type": "boolean"},
+					"include_tests": map[string]any{"type": "boolean"},
+					"top_k":         map[string]any{"type": "integer"},
 				},
-				"required": []string{"symbol"},
 			},
 		},
 		{
 			Name:        "get_file_context",
-			Description: "Fetch indexed chunk(s) and surrounding context for a repository file path (or batch up to 16 paths under one consistent snapshot/ref) by chunk_ordinal (±1 neighbor) or line range [start_line, end_line]. Reports snapshot metadata plus explicit status and skip_reason (e.g. excluded_extension, too_large, empty_or_binary, not_found, not_indexed_yet) when no chunks are stored.",
+			Description: "Fetch indexed file lines/chunks for a path (default 1..120 unless full=true) or batch up to 16 paths.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo": map[string]any{"type": "string", "description": "Repository name (required when multiple repos are mounted)."},
-					"ref":  map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD to read exact file context at that commit."},
-					"path": map[string]any{"type": "string", "description": "Repository-relative file path (mutually exclusive with paths)."},
+					"repo": map[string]any{"type": "string"},
+					"ref":  map[string]any{"type": "string", "description": "Git ref/SHA/HEAD."},
+					"path": map[string]any{"type": "string", "description": "Relative path (exclusive with paths)."},
 					"paths": map[string]any{
 						"type":     "array",
 						"maxItems": search.MaxFileContextBatch,
 						"items": map[string]any{
 							"oneOf": []map[string]any{
-								{
-									"type":        "string",
-									"description": "Repository-relative file path shorthand.",
-								},
+								{"type": "string"},
 								{
 									"type": "object",
 									"properties": map[string]any{
-										"path":          map[string]any{"type": "string", "description": "Repository-relative file path."},
-										"start_line":    map[string]any{"type": "integer", "description": "Return chunks overlapping start_line..end_line."},
-										"end_line":      map[string]any{"type": "integer", "description": "End line (inclusive)."},
-										"chunk_ordinal": map[string]any{"type": "integer", "description": "Target chunk ordinal (returns ordinal-1..ordinal+1)."},
+										"path":          map[string]any{"type": "string"},
+										"start_line":    map[string]any{"type": "integer"},
+										"end_line":      map[string]any{"type": "integer"},
+										"chunk_ordinal": map[string]any{"type": "integer"},
 									},
 									"required": []string{"path"},
 								},
 							},
 						},
-						"description": "Batch of up to 16 file context requests (each either a file path string or an object with path and optional line/chunk filters) fetched under one consistent snapshot/ref (mutually exclusive with path).",
+						"description": "Batch up to 16 path strings or {path,start_line,end_line}.",
 					},
-					"chunk_ordinal": map[string]any{"type": "integer", "description": "Target chunk ordinal (returns ordinal-1..ordinal+1). Omit to fetch all or line-filtered chunks."},
-					"start_line":    map[string]any{"type": "integer", "description": "Return chunks overlapping start_line..end_line."},
-					"end_line":      map[string]any{"type": "integer", "description": "End line (inclusive)."},
+					"chunk_ordinal": map[string]any{"type": "integer"},
+					"start_line":    map[string]any{"type": "integer"},
+					"end_line":      map[string]any{"type": "integer"},
+					"full":          map[string]any{"type": "boolean", "description": "Bypass 1..120 line default."},
 				},
 			},
 		},
 		{
 			Name:        "get_github_thread",
-			Description: "Reconstruct a GitHub issue or pull request body along with its chronological comments, reviews, and inline review comments (with optional bot filtering and pagination).",
+			Description: "Reconstruct a GitHub issue/PR body and chronological comments/reviews.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":         map[string]any{"type": "string", "description": "Repository name (required when multiple repos are mounted)."},
-					"number":       map[string]any{"type": "integer", "description": "GitHub issue or pull request number."},
-					"exclude_bots": map[string]any{"type": "boolean", "description": "Omit bot-authored comments/reviews."},
-					"offset":       map[string]any{"type": "integer", "description": "Pagination offset into chronological comments (default: 0)."},
-					"limit":        map[string]any{"type": "integer", "description": "Maximum comments to return (default: 30)."},
+					"repo":         map[string]any{"type": "string"},
+					"number":       map[string]any{"type": "integer"},
+					"exclude_bots": map[string]any{"type": "boolean"},
+					"offset":       map[string]any{"type": "integer"},
+					"limit":        map[string]any{"type": "integer"},
 				},
 				"required": []string{"number"},
 			},
 		},
 		{
 			Name:        "memory_retain",
-			Description: "Persist an evergreen Knowledge Base entry (architecture, invariant, decision, gotcha, runbook, preference, fact, or procedure) inside TreeDB's agent_memories collection with optional hybrid vector indexing, built-in secret scanning, prompt-injection detection, near-duplicate protection, and immutable versioning via supersedes_id. ONLY store timeless knowledge here — do NOT store chronological sprint/PR completion summaries or Handoff logs via memory_retain (use register_turn for Activity Log milestones and memory_handoff for transient branch state). Use repo=\"global\" (or namespace=\"global\") for cross-repo/user knowledge.",
+			Description: "Persist a bi-temporal agent memory (fact/decision/gotcha/preference/procedure) in TreeDB.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":                map[string]any{"type": "string", "description": "Repository name or \"global\" for cross-repo/user memories (required when multiple repos are mounted unless namespace=\"global\")."},
-					"namespace":           map[string]any{"type": "string", "description": "Memory namespace (default: repo:<name>, or \"global\" when repo=\"global\")."},
-					"kind":                map[string]any{"type": "string", "enum": []string{"architecture", "invariant", "decision", "gotcha", "runbook", "preference", "fact", "procedure"}, "description": "Knowledge Base category (default: fact)."},
-					"tier":                map[string]any{"type": "string", "enum": []string{"handoff", "episodic", "semantic", "procedural"}, "description": "Memory lifecycle tier (default: procedural for kind=procedure, else semantic)."},
-					"title":               map[string]any{"type": "string", "description": "Short summary title."},
-					"body":                map[string]any{"type": "string", "description": "Memory content (max 64 KiB; secrets/tokens are automatically rejected)."},
-					"tags":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional tags for filtering and ranking."},
-					"linked_paths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Repository-relative file paths this memory refers to (auto-linked into memory_edges and enables git code-drift warnings)."},
-					"linked_symbols":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "AST symbol names this memory refers to (auto-linked into memory_edges)."},
-					"entities":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional named entities mentioned by this memory (auto-linked into memory_edges)."},
-					"relations":           map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{"src": map[string]any{"type": "string"}, "relation": map[string]any{"type": "string"}, "dst": map[string]any{"type": "string"}, "confidence": map[string]any{"type": "number"}, "valid_from": map[string]any{"type": "string"}, "valid_until": map[string]any{"type": "string"}}, "required": []string{"src", "relation", "dst"}}, "description": "Optional explicit directed entity-relation triples attached to this memory."},
-					"linked_commit_sha":   map[string]any{"type": "string", "description": "Git commit SHA at which linked code was observed (auto-detected from HEAD if omitted)."},
-					"supersedes_id":       map[string]any{"type": "string", "description": "Optional prior memory ID to supersede with version+1 (marks prior version inactive)."},
-					"ttl_seconds":         map[string]any{"type": "integer", "description": "Optional expiration TTL in seconds (0 = durable)."},
-					"valid_from":          map[string]any{"type": "string", "description": "Optional RFC3339 or YYYY-MM-DD start of bi-temporal validity window (defaults to now)."},
-					"valid_until":         map[string]any{"type": "string", "description": "Optional RFC3339 or YYYY-MM-DD end of bi-temporal validity window (empty = open-ended)."},
-					"verification_status": map[string]any{"type": "string", "enum": []string{"unverified", "test_verified", "pr_merged", "owner_confirmed"}, "description": "Evidence/verification level for soft ranking (default: unverified)."},
-					"confidence":          map[string]any{"type": "number", "description": "Optional confidence score in (0, 1] (default: 0.7)."},
-					"source_turn_id":      map[string]any{"type": "string", "description": "Optional telemetry turn ID that produced this memory."},
-					"source_agent_id":     map[string]any{"type": "string", "description": "Optional agent ID that wrote this memory."},
-					"dedupe_mode":         map[string]any{"type": "string", "enum": []string{"warn", "auto_supersede", "off"}, "description": "Write-time near-duplicate handling within the same namespace+kind (default: warn)."},
+					"repo":                map[string]any{"type": "string", "description": "Repo name or \"global\"."},
+					"namespace":           map[string]any{"type": "string"},
+					"kind":                map[string]any{"type": "string", "enum": []string{"architecture", "invariant", "decision", "gotcha", "runbook", "preference", "fact", "procedure"}},
+					"tier":                map[string]any{"type": "string", "enum": []string{"handoff", "episodic", "semantic", "procedural"}},
+					"title":               map[string]any{"type": "string"},
+					"body":                map[string]any{"type": "string"},
+					"tags":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"linked_paths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"linked_symbols":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"entities":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"relations":           map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{"src": map[string]any{"type": "string"}, "relation": map[string]any{"type": "string"}, "dst": map[string]any{"type": "string"}, "confidence": map[string]any{"type": "number"}, "valid_from": map[string]any{"type": "string"}, "valid_until": map[string]any{"type": "string"}}, "required": []string{"src", "relation", "dst"}}},
+					"linked_commit_sha":   map[string]any{"type": "string"},
+					"supersedes_id":       map[string]any{"type": "string"},
+					"ttl_seconds":         map[string]any{"type": "integer"},
+					"valid_from":          map[string]any{"type": "string"},
+					"valid_until":         map[string]any{"type": "string"},
+					"verification_status": map[string]any{"type": "string", "enum": []string{"unverified", "test_verified", "pr_merged", "owner_confirmed"}},
+					"confidence":          map[string]any{"type": "number"},
+					"source_turn_id":      map[string]any{"type": "string"},
+					"source_agent_id":     map[string]any{"type": "string"},
+					"dedupe_mode":         map[string]any{"type": "string", "enum": []string{"warn", "auto_supersede", "off"}},
 				},
 				"required": []string{"body"},
 			},
 		},
 		{
 			Name:        "memory_recall",
-			Description: "Search or filter retained agent memories with hybrid BM25F+vector retrieval (when configured), bi-temporal as_of point-in-time filtering, soft verification/recency ranking, prompt-injection framing, and automatic git code-drift warnings. Use repo=\"global\" for cross-repo memories or omit repo/repos to search all mounted repos + global.",
+			Description: "Search/filter retained agent memories with bi-temporal as_of and git code-drift checks.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":                      map[string]any{"type": "string", "description": "Optional repository name or \"global\" in multi-repo mode."},
-					"repos":                     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names (may include \"global\") for cross-repo recall."},
-					"query":                     map[string]any{"type": "string", "description": "Optional search query (omit to list by filters)."},
-					"mode":                      map[string]any{"type": "string", "enum": []string{"hybrid", "lexical", "vector"}, "description": "Retrieval mode (default: hybrid when memory vectors are enabled, else lexical)."},
-					"namespace":                 map[string]any{"type": "string", "description": "Optional namespace filter."},
-					"kind":                      map[string]any{"type": "string", "enum": []string{"fact", "decision", "gotcha", "preference", "procedure"}, "description": "Optional kind filter."},
-					"tier":                      map[string]any{"type": "string", "enum": []string{"handoff", "episodic", "semantic", "procedural"}, "description": "Optional lifecycle tier filter."},
-					"verification_status":       map[string]any{"type": "string", "enum": []string{"unverified", "test_verified", "pr_merged", "owner_confirmed"}, "description": "Optional exact verification status filter."},
-					"min_confidence":            map[string]any{"type": "number", "description": "Optional minimum confidence score filter in (0, 1]."},
-					"as_of":                     map[string]any{"type": "string", "description": "Optional RFC3339 or YYYY-MM-DD point-in-time filter against valid_from..valid_until (also enables historical versions valid at that instant)."},
-					"tag":                       map[string]any{"type": "string", "description": "Optional tag filter."},
-					"linked_path":               map[string]any{"type": "string", "description": "Optional linked repository-relative path filter."},
-					"ref":                       map[string]any{"type": "string", "description": "Optional git ref/SHA against which to check code drift (defaults to repo HEAD; fails closed if invalid)."},
-					"include_inactive":          map[string]any{"type": "boolean", "description": "Include superseded or invalidated memory versions (default: false)."},
-					"include_expired":           map[string]any{"type": "boolean", "description": "Include TTL-expired memories (default: false)."},
-					"exclude_injection_flagged": map[string]any{"type": "boolean", "description": "Exclude memories flagged with prompt-injection signals (default: false)."},
-					"graph_hops":                map[string]any{"type": "integer", "enum": []int{0, 1, 2}, "description": "Optional 1–2 hop native entity-relation graph expansion over memory_edges (default: 0)."},
-					"top_k":                     map[string]any{"type": "integer", "description": "Maximum memories to return (default: 10, max: 100)."},
+					"repo":                      map[string]any{"type": "string"},
+					"repos":                     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"query":                     map[string]any{"type": "string"},
+					"mode":                      map[string]any{"type": "string", "enum": []string{"hybrid", "lexical", "vector"}},
+					"namespace":                 map[string]any{"type": "string"},
+					"kind":                      map[string]any{"type": "string", "enum": []string{"fact", "decision", "gotcha", "preference", "procedure"}},
+					"tier":                      map[string]any{"type": "string", "enum": []string{"handoff", "episodic", "semantic", "procedural"}},
+					"verification_status":       map[string]any{"type": "string", "enum": []string{"unverified", "test_verified", "pr_merged", "owner_confirmed"}},
+					"min_confidence":            map[string]any{"type": "number"},
+					"as_of":                     map[string]any{"type": "string"},
+					"tag":                       map[string]any{"type": "string"},
+					"linked_path":               map[string]any{"type": "string"},
+					"ref":                       map[string]any{"type": "string"},
+					"include_inactive":          map[string]any{"type": "boolean"},
+					"include_expired":           map[string]any{"type": "boolean"},
+					"exclude_injection_flagged": map[string]any{"type": "boolean"},
+					"graph_hops":                map[string]any{"type": "integer", "enum": []int{0, 1, 2}},
+					"top_k":                     map[string]any{"type": "integer"},
 				},
 			},
 		},
 		{
 			Name:        "memory_link",
-			Description: "Create or update a bi-temporal directed entity-relation edge (src --relation--> dst) in TreeDB's native memory_edges collection with built-in secret scanning. Supports repo=\"global\".",
+			Description: "Create/update a bi-temporal entity-relation edge (src --relation--> dst).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":        map[string]any{"type": "string", "description": "Repository name or \"global\" (required when multiple repos are mounted unless namespace=\"global\")."},
-					"namespace":   map[string]any{"type": "string", "description": "Memory namespace (default: repo:<name>, or \"global\" when repo=\"global\")."},
-					"src":         map[string]any{"type": "string", "description": "Source entity identifier (e.g. \"host185\", \"path:internal/store/store.go\", \"symbol:Store.Maintain\")."},
-					"relation":    map[string]any{"type": "string", "description": "Directed relation verb (e.g. \"depends_on\", \"hosted_on\", \"fixes\", \"tunnels_to\")."},
-					"dst":         map[string]any{"type": "string", "description": "Destination entity identifier."},
-					"memory_id":   map[string]any{"type": "string", "description": "Optional provenance memory ID."},
-					"confidence":  map[string]any{"type": "number", "description": "Optional edge confidence in (0, 1] (default: 0.8)."},
-					"valid_from":  map[string]any{"type": "string", "description": "Optional RFC3339 or YYYY-MM-DD validity start."},
-					"valid_until": map[string]any{"type": "string", "description": "Optional RFC3339 or YYYY-MM-DD validity end."},
+					"repo":        map[string]any{"type": "string"},
+					"namespace":   map[string]any{"type": "string"},
+					"src":         map[string]any{"type": "string"},
+					"relation":    map[string]any{"type": "string"},
+					"dst":         map[string]any{"type": "string"},
+					"memory_id":   map[string]any{"type": "string"},
+					"confidence":  map[string]any{"type": "number"},
+					"valid_from":  map[string]any{"type": "string"},
+					"valid_until": map[string]any{"type": "string"},
 				},
 				"required": []string{"src", "relation", "dst"},
 			},
 		},
 		{
 			Name:        "memory_graph",
-			Description: "Traverse 1–2 hops from an entity over TreeDB's native embedded memory_edges graph with bi-temporal as_of filtering and optional linked memory materialization (<2ms). Omit repo/repos to fan out across all mounted repos + global.",
+			Description: "Traverse 1-2 hops from an entity over memory_edges with bi-temporal filtering.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":             map[string]any{"type": "string", "description": "Optional repository name or \"global\"."},
-					"repos":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names (may include \"global\")."},
-					"entity":           map[string]any{"type": "string", "description": "Seed entity identifier (e.g. \"host185\", \"internal/store/store.go\", \"Store.Maintain\")."},
-					"relation":         map[string]any{"type": "string", "description": "Optional relation verb filter."},
-					"namespace":        map[string]any{"type": "string", "description": "Optional namespace filter."},
-					"direction":        map[string]any{"type": "string", "enum": []string{"both", "out", "in"}, "description": "Traversal direction (default: both)."},
-					"hops":             map[string]any{"type": "integer", "enum": []int{1, 2}, "description": "Number of BFS hops (1 or 2; default: 1)."},
-					"as_of":            map[string]any{"type": "string", "description": "Optional RFC3339 or YYYY-MM-DD point-in-time validity filter."},
-					"include_inactive": map[string]any{"type": "boolean", "description": "Include deactivated/superseded edges (default: false)."},
-					"include_memories": map[string]any{"type": "boolean", "description": "Materialize agent memories referenced by discovered edges (default: false)."},
-					"max_edges":        map[string]any{"type": "integer", "description": "Maximum edges to return (default: 50, max: 200)."},
+					"repo":             map[string]any{"type": "string"},
+					"repos":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"entity":           map[string]any{"type": "string"},
+					"relation":         map[string]any{"type": "string"},
+					"namespace":        map[string]any{"type": "string"},
+					"direction":        map[string]any{"type": "string", "enum": []string{"both", "out", "in"}},
+					"hops":             map[string]any{"type": "integer", "enum": []int{1, 2}},
+					"as_of":            map[string]any{"type": "string"},
+					"include_inactive": map[string]any{"type": "boolean"},
+					"include_memories": map[string]any{"type": "boolean"},
+					"max_edges":        map[string]any{"type": "integer"},
 				},
 				"required": []string{"entity"},
 			},
 		},
 		{
 			Name:        "memory_handoff",
-			Description: "Write or supersede the single active session handoff ledger for a repository/branch (summary, completed, blockers, next_steps, linked_paths) so the next agent session starts with crisp continuity.",
+			Description: "Write or supersede the active session handoff ledger for a repo/branch.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":                map[string]any{"type": "string", "description": "Repository name or \"global\"."},
-					"namespace":           map[string]any{"type": "string", "description": "Optional memory namespace."},
-					"branch":              map[string]any{"type": "string", "description": "Git branch name (auto-detected or defaults to \"main\")."},
-					"task_ref":            map[string]any{"type": "string", "description": "Optional issue, PR, or sprint reference."},
-					"summary":             map[string]any{"type": "string", "description": "Concise summary of current state (required)."},
-					"completed":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Completed items in this session."},
-					"blockers":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Open blockers or caveats."},
-					"next_steps":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Concrete next actions for the following session."},
-					"linked_paths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Key files touched or relevant (enables code-drift checks)."},
-					"linked_symbols":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Key AST symbols."},
-					"entities":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Named entities to link into memory_edges."},
-					"source_agent_id":     map[string]any{"type": "string", "description": "Agent ID writing this handoff."},
+					"repo":                map[string]any{"type": "string"},
+					"namespace":           map[string]any{"type": "string"},
+					"branch":              map[string]any{"type": "string"},
+					"task_ref":            map[string]any{"type": "string"},
+					"summary":             map[string]any{"type": "string"},
+					"completed":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"blockers":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"next_steps":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"linked_paths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"linked_symbols":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"entities":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"source_agent_id":     map[string]any{"type": "string"},
 					"verification_status": map[string]any{"type": "string", "enum": []string{"unverified", "test_verified", "pr_merged", "owner_confirmed"}},
-					"ttl_seconds":         map[string]any{"type": "integer", "description": "TTL in seconds (default: 14 days; pass -1 for durable)."},
+					"ttl_seconds":         map[string]any{"type": "integer"},
 				},
 				"required": []string{"summary"},
 			},
 		},
 		{
 			Name:        "memory_pack",
-			Description: "Assemble a strictly token-budgeted progressive context block (packed_markdown) combining the active branch handoff, top hybrid/lexical memories, git code-drift warnings, and 1–2 hop graph triples for cold-start agent turns.",
+			Description: "Assemble a token-budgeted context block (handoff + top memories + drift + graph).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":                      map[string]any{"type": "string", "description": "Optional repository name or \"global\"."},
-					"repos":                     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repos (may include \"global\")."},
-					"query":                     map[string]any{"type": "string", "description": "Optional task/topic query to rank relevant memories."},
-					"branch":                    map[string]any{"type": "string", "description": "Optional git branch to prioritize its active handoff."},
-					"namespace":                 map[string]any{"type": "string", "description": "Optional namespace filter."},
-					"max_tokens":                map[string]any{"type": "integer", "description": "Strict token budget (default: 1500, range 200..12000)."},
-					"include_handoff":           map[string]any{"type": "boolean", "description": "Include active session handoff first (default: true)."},
-					"graph_hops":                map[string]any{"type": "integer", "enum": []int{0, 1, 2}, "description": "Graph neighbor expansion hops (default: 1)."},
-					"exclude_injection_flagged": map[string]any{"type": "boolean", "description": "Exclude prompt-injection-flagged memories (default: true)."},
-					"ref":                       map[string]any{"type": "string", "description": "Optional git ref/SHA for drift checks."},
-					"as_of":                     map[string]any{"type": "string", "description": "Optional point-in-time validity timestamp."},
+					"repo":                      map[string]any{"type": "string"},
+					"repos":                     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"query":                     map[string]any{"type": "string"},
+					"branch":                    map[string]any{"type": "string"},
+					"namespace":                 map[string]any{"type": "string"},
+					"max_tokens":                map[string]any{"type": "integer"},
+					"include_handoff":           map[string]any{"type": "boolean"},
+					"graph_hops":                map[string]any{"type": "integer", "enum": []int{0, 1, 2}},
+					"exclude_injection_flagged": map[string]any{"type": "boolean"},
+					"ref":                       map[string]any{"type": "string"},
+					"as_of":                     map[string]any{"type": "string"},
 				},
 			},
 		},
 		{
 			Name:        "memory_consolidate",
-			Description: "Deterministic, idempotent memory hygiene: archives active near-duplicates (preserving highest-verification winner), decays stale unverified memories without deleting audit history, and surfaces unpromoted completed agent turns for agent confirmation.",
+			Description: "Dedupe active memories, decay stale unverified entries, and surface turn promotions.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":                    map[string]any{"type": "string", "description": "Repository name or \"global\"."},
-					"namespace":               map[string]any{"type": "string", "description": "Optional namespace filter."},
-					"dry_run":                 map[string]any{"type": "boolean", "description": "Preview consolidation actions without mutating TreeDB (default: false)."},
-					"dedupe_threshold":        map[string]any{"type": "number", "description": "Jaccard token similarity threshold for near-duplicate archival (default: 0.80)."},
-					"stale_unverified_days":   map[string]any{"type": "integer", "description": "Soft-archive unaccessed unverified non-procedural memories older than N days (default: 30; -1 disables)."},
-					"include_turn_promotions": map[string]any{"type": "boolean", "description": "Surface unpromoted completed agent_turns as promotion candidates (default: true)."},
+					"repo":                    map[string]any{"type": "string"},
+					"namespace":               map[string]any{"type": "string"},
+					"dry_run":                 map[string]any{"type": "boolean"},
+					"dedupe_threshold":        map[string]any{"type": "number"},
+					"stale_unverified_days":   map[string]any{"type": "integer"},
+					"include_turn_promotions": map[string]any{"type": "boolean"},
 				},
 			},
 		},
 		{
 			Name:        "memory_invalidate",
-			Description: "Mark a retained agent memory inactive with an optional reason or superseded_by ID without deleting its audit history. Supports repo=\"global\".",
+			Description: "Mark a memory inactive without deleting its audit history.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":          map[string]any{"type": "string", "description": "Repository name or \"global\" (required when multiple repos are mounted)."},
-					"id":            map[string]any{"type": "string", "description": "Memory ID to invalidate."},
-					"reason":        map[string]any{"type": "string", "description": "Optional invalidation reason."},
-					"superseded_by": map[string]any{"type": "string", "description": "Optional replacement memory ID."},
+					"repo":          map[string]any{"type": "string"},
+					"id":            map[string]any{"type": "string"},
+					"reason":        map[string]any{"type": "string"},
+					"superseded_by": map[string]any{"type": "string"},
 				},
 				"required": []string{"id"},
 			},
 		},
 		{
 			Name:        "agent_activity",
-			Description: "Discover active agents (with live SSE/piggyback push reachability, unread counts, and lease counts), sessions, recent turns, active/stale leases, and (when agent_id is supplied) unread inbox messages in one call. Pass heartbeat=true with agent_id to announce your own live presence at the same time.",
+			Description: "Inspect active agents, sessions, recent turns, active/stale leases, and unread inbox. Pass heartbeat=true with agent_id to record live presence.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"agent_id":      map[string]any{"type": "string", "description": "Optional calling agent ID (returns unread_count/unread_messages and records presence when heartbeat=true)."},
-					"heartbeat":     map[string]any{"type": "boolean", "description": "When true with agent_id, explicitly records/updates this agent's durable presence record."},
-					"session_id":    map[string]any{"type": "string", "description": "Optional session identifier (used with heartbeat=true)."},
-					"host":          map[string]any{"type": "string", "description": "Optional host machine name (used with heartbeat=true)."},
-					"client":        map[string]any{"type": "string", "description": "Optional client label such as claude-code, codex, antigravity, pi (used with heartbeat=true)."},
-					"repo":          map[string]any{"type": "string", "description": "Optional repository filter (e.g. \"snissn/gomap\")."},
-					"branch":        map[string]any{"type": "string", "description": "Optional active git branch (used with heartbeat=true)."},
-					"task_ref":      map[string]any{"type": "string", "description": "Optional PR or issue reference (used with heartbeat=true)."},
-					"summary":       map[string]any{"type": "string", "description": "Optional concise status note (used with heartbeat=true)."},
-					"status":        map[string]any{"type": "string", "enum": []string{"online", "working", "blocked", "done", "failed", "idle", "offline"}, "description": "Optional session/turn status filter (or presence status when heartbeat=true)."},
-					"state":         map[string]any{"type": "string", "enum": []string{"all", "online", "active", "active_or_online", "push_ready", "idle", "stale"}, "description": "Optional active_agents liveness/push filter."},
-					"since_minutes": map[string]any{"type": "integer", "description": "Optional lookback window in minutes for active agents, sessions, and turns."},
-					"include_stale": map[string]any{"type": "boolean", "description": "Include expired/stale leases alongside active leases (default: true)."},
-					"limit":         map[string]any{"type": "integer", "description": "Maximum recent turns to return (default: 25, max: 200)."},
+					"agent_id":      map[string]any{"type": "string"},
+					"heartbeat":     map[string]any{"type": "boolean"},
+					"session_id":    map[string]any{"type": "string"},
+					"host":          map[string]any{"type": "string"},
+					"client":        map[string]any{"type": "string"},
+					"repo":          map[string]any{"type": "string"},
+					"branch":        map[string]any{"type": "string"},
+					"task_ref":      map[string]any{"type": "string"},
+					"summary":       map[string]any{"type": "string"},
+					"status":        map[string]any{"type": "string", "enum": []string{"online", "working", "blocked", "done", "failed", "idle", "offline"}},
+					"state":         map[string]any{"type": "string", "enum": []string{"all", "online", "active", "active_or_online", "push_ready", "idle", "stale"}},
+					"since_minutes": map[string]any{"type": "integer"},
+					"include_stale": map[string]any{"type": "boolean"},
+					"limit":         map[string]any{"type": "integer"},
 				},
 			},
 		},
 		{
 			Name:        "agent_message",
-			Description: "Send, read, acknowledge, or wait for durable agent-to-agent and user-to-agent messages (direct to an agent_id or broadcast to \"*\"). Messages push immediately to SSE/wait subscribers and automatically piggyback onto the recipient's next MCP tool response when idle. Secret-scanned before persistence.",
+			Description: "Send, read inbox, ack, or wait for durable agent/user messages (direct agent_id or \"*\" broadcast; SSE/piggyback push; secret-scanned).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":          map[string]any{"type": "string", "enum": []string{"send", "inbox", "ack", "wait"}, "description": "Operation: send a message, read inbox, ack message ID(s), or wait (low-resource blocking wait up to 30s for new messages)."},
-					"from_agent_id":   map[string]any{"type": "string", "description": "Sender agent ID (required for action=\"send\")."},
-					"to_agent_id":     map[string]any{"type": "string", "description": "Recipient agent ID or \"*\" / \"all\" for fleet broadcast (required for action=\"send\")."},
-					"agent_id":        map[string]any{"type": "string", "description": "Calling agent ID (required for action=\"inbox\", \"ack\", and \"wait\")."},
-					"subject":         map[string]any{"type": "string", "description": "Optional concise subject line."},
-					"body":            map[string]any{"type": "string", "description": "Message content (required for action=\"send\"; secret-scanned)."},
-					"repo":            map[string]any{"type": "string", "description": "Optional repository scope or filter."},
-					"task_ref":        map[string]any{"type": "string", "description": "Optional PR, issue, or task reference (e.g. \"PR#3848\")."},
-					"thread_id":       map[string]any{"type": "string", "description": "Optional conversation thread identifier."},
-					"priority":        map[string]any{"type": "string", "enum": []string{"normal", "high", "urgent"}, "description": "Message priority (default: normal)."},
-					"ttl_sec":         map[string]any{"type": "integer", "description": "Message TTL in seconds (default: 7 days, max: 30 days)."},
-					"unread_only":     map[string]any{"type": "boolean", "description": "For action=\"inbox\": return only unacknowledged messages (default: true)."},
-					"include_expired": map[string]any{"type": "boolean", "description": "For action=\"inbox\": include expired messages (default: false)."},
-					"limit":           map[string]any{"type": "integer", "description": "Maximum messages to return (default: 20, max: 100)."},
-					"message_id":      map[string]any{"type": "string", "description": "Single message ID to acknowledge (action=\"ack\")."},
-					"message_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Multiple message IDs to acknowledge (action=\"ack\")."},
-					"timeout_sec":     map[string]any{"type": "integer", "description": "For action=\"wait\": max seconds to block waiting for push delivery (default: 20, max: 30)."},
-					"after_id":        map[string]any{"type": "string", "description": "For action=\"wait\": only return messages newer than this message ID."},
+					"action":          map[string]any{"type": "string", "enum": []string{"send", "inbox", "ack", "wait"}},
+					"from_agent_id":   map[string]any{"type": "string"},
+					"to_agent_id":     map[string]any{"type": "string", "description": "Recipient agent_id or \"*\" broadcast."},
+					"agent_id":        map[string]any{"type": "string"},
+					"subject":         map[string]any{"type": "string"},
+					"body":            map[string]any{"type": "string"},
+					"repo":            map[string]any{"type": "string"},
+					"task_ref":        map[string]any{"type": "string"},
+					"thread_id":       map[string]any{"type": "string"},
+					"priority":        map[string]any{"type": "string", "enum": []string{"normal", "high", "urgent"}},
+					"ttl_sec":         map[string]any{"type": "integer"},
+					"unread_only":     map[string]any{"type": "boolean"},
+					"include_expired": map[string]any{"type": "boolean"},
+					"limit":           map[string]any{"type": "integer"},
+					"message_id":      map[string]any{"type": "string"},
+					"message_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"timeout_sec":     map[string]any{"type": "integer"},
+					"after_id":        map[string]any{"type": "string"},
 				},
 				"required": []string{"action"},
 			},
 		},
 		{
 			Name:        "agent_lease",
-			Description: "Optional cooperative heartbeat lease service for claiming PRs, issues, branches, or path scopes (e.g. resource=\"snissn/gomap#PR-3848\"). Includes monotonic fence_token, path-overlap collision checks, automatic stale expiry if heartbeats stop, and audited override/retire with automatic notification to the previous holder.",
+			Description: "Cooperative heartbeat lease for claiming PRs, issues, branches, or paths with monotonic fence_token, path-overlap checks, and audited overrides.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":       map[string]any{"type": "string", "enum": []string{"acquire", "heartbeat", "release", "override", "inspect", "list"}, "description": "Lease operation."},
-					"resource":     map[string]any{"type": "string", "description": "Canonical lease key (e.g. \"snissn/gomap#PR-3848\", \"issue:412\", \"branch:feat/foo\")."},
-					"repo":         map[string]any{"type": "string", "description": "Optional repository name (enables owned_paths overlap detection and filtering)."},
-					"agent_id":     map[string]any{"type": "string", "description": "Stable agent identity claiming, renewing, releasing, or overriding the lease."},
-					"session_id":   map[string]any{"type": "string", "description": "Optional session identifier."},
-					"host":         map[string]any{"type": "string", "description": "Optional host machine name."},
-					"lease_id":     map[string]any{"type": "string", "description": "Optional lease_id returned by acquire (recommended on heartbeat/release so superseded leases fail fast)."},
-					"branch":       map[string]any{"type": "string", "description": "Optional active git branch."},
-					"task_ref":     map[string]any{"type": "string", "description": "Optional PR or issue reference."},
-					"summary":      map[string]any{"type": "string", "description": "Concise description of work being performed under this lease."},
-					"owned_paths":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional repo-relative files/directories this agent intends to edit (detects overlapping active leases in the same repo)."},
-					"ttl_sec":      map[string]any{"type": "integer", "description": "Lease heartbeat TTL in seconds (default: 300, range: 15..86400). Must heartbeat before expiry or lease becomes stale."},
-					"reason":       map[string]any{"type": "string", "description": "Required audited reason for action=\"override\"; optional release note for action=\"release\"."},
-					"head_sha":     map[string]any{"type": "string", "description": "Optional final commit SHA recorded on action=\"release\"."},
-					"force":        map[string]any{"type": "boolean", "description": "Required (true) for action=\"override\" when overriding an actively heartbeating (non-stale) lease."},
-					"release_only": map[string]any{"type": "boolean", "description": "For action=\"override\": revoke/retire the lease without acquiring it for agent_id."},
-					"status":       map[string]any{"type": "string", "enum": []string{"open", "active", "stale", "released", "overridden", "all"}, "description": "For action=\"list\": status filter (default: open = active + stale)."},
-					"limit":        map[string]any{"type": "integer", "description": "For action=\"list\": maximum leases to return (default: 100)."},
+					"action":       map[string]any{"type": "string", "enum": []string{"acquire", "heartbeat", "release", "override", "inspect", "list"}},
+					"resource":     map[string]any{"type": "string", "description": "Canonical key e.g. \"snissn/gomap#PR-3848\"."},
+					"repo":         map[string]any{"type": "string"},
+					"agent_id":     map[string]any{"type": "string"},
+					"session_id":   map[string]any{"type": "string"},
+					"host":         map[string]any{"type": "string"},
+					"lease_id":     map[string]any{"type": "string"},
+					"branch":       map[string]any{"type": "string"},
+					"task_ref":     map[string]any{"type": "string"},
+					"summary":      map[string]any{"type": "string"},
+					"owned_paths":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"ttl_sec":      map[string]any{"type": "integer"},
+					"reason":       map[string]any{"type": "string"},
+					"head_sha":     map[string]any{"type": "string"},
+					"force":        map[string]any{"type": "boolean"},
+					"release_only": map[string]any{"type": "boolean"},
+					"status":       map[string]any{"type": "string", "enum": []string{"open", "active", "stale", "released", "overridden", "all"}},
+					"limit":        map[string]any{"type": "integer"},
 				},
 				"required": []string{"action"},
 			},
 		},
 		{
 			Name:        "sync_now",
-			Description: "Trigger an immediate incremental repository sync (including safe remote fast-forward when git polling is enabled), GitHub updatedAt sync, and/or TreeDB text-v2 maintenance/compaction on the live daemon.",
+			Description: "Trigger incremental repo sync, GitHub sync, and/or TreeDB maintenance.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"target_repo": map[string]any{"type": "string", "description": "Optional repository name in multi-repo mode; omit to sync all mounted repositories."},
-					"repo":        map[string]any{"type": "boolean", "description": "Run incremental local repository sync (default: true)."},
-					"github":      map[string]any{"type": "boolean", "description": "Run incremental GitHub issues/PRs/comments sync (default: true)."},
-					"maintain":    map[string]any{"type": "boolean", "description": "Force TreeDB text-v2 posting-block sealing and storage compaction (default: false)."},
+					"target_repo": map[string]any{"type": "string"},
+					"repo":        map[string]any{"type": "boolean"},
+					"github":      map[string]any{"type": "boolean"},
+					"maintain":    map[string]any{"type": "boolean"},
 				},
 			},
 		},
 		{
 			Name:        "status",
-			Description: "Report repository HEAD vs indexed HEAD, GitHub sync watermarks, daemon watcher/poller health, embedding config, disk usage, and O(1) TreeDB text-v2 index status counters. In multi-repo mode, returns unified status across all mounted repos unless repo is specified.",
+			Description: "Report repo HEAD vs indexed SHA, sync health, disk usage, and index counters.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo": map[string]any{"type": "string", "description": "Optional repository name to inspect a single repository's detailed status."},
+					"repo": map[string]any{"type": "string"},
 				},
 			},
 		},
 	}
-	if !memoryOnly {
-		return all
-	}
-	out := make([]toolDefinition, 0, 8)
-	for _, td := range all {
-		if isMemoryOnlyTool(td.Name) {
-			out = append(out, td)
+	if memoryOnly {
+		out := make([]toolDefinition, 0, 8)
+		for _, td := range all {
+			if isMemoryOnlyTool(td.Name) {
+				out = append(out, td)
+			}
 		}
+		return out
 	}
-	return out
+	if codeOnly {
+		out := make([]toolDefinition, 0, 8)
+		for _, td := range all {
+			if isCodeOnlyTool(td.Name, multiMode) {
+				out = append(out, td)
+			}
+		}
+		return out
+	}
+	return all
 }
