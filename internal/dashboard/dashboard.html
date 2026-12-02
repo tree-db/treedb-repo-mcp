@@ -453,7 +453,7 @@
       </div>
     </div>
 
-    <form class="compose-box hidden" id="quickPushBox" onsubmit="return handleQuickPush(event)">
+    <form class="compose-box hidden" id="quickPushBox" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" onsubmit="return handleQuickPush(event)">
       <div class="compose-row">
         <span class="badge b-blue" id="quickPushTargetBadge">Push to *</span>
         <input id="quickPushFrom" type="text" value="owner" placeholder="From (owner)" style="width:110px" />
@@ -533,7 +533,7 @@
   <section id="reposSection">
     <div class="sec-head">
       <h2>Mounted Repositories</h2>
-      <form class="form-inline" id="addRepoForm" onsubmit="return handleAddRepo(event)">
+      <form class="form-inline" id="addRepoForm" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" onsubmit="return handleAddRepo(event)">
         <input id="newRepoSlug" type="text" placeholder="owner/repo (e.g. snissn/gomap)" style="width:230px" required />
         <label style="font-size:12px;display:flex;align-items:center;gap:4px">
           <input id="newRepoPin" type="checkbox" /> Pin
@@ -580,7 +580,7 @@
         <button class="sm secondary" type="button" onclick="toggleBox('claimLeaseBox')">+ Claim Lease</button>
       </div>
     </div>
-    <form class="compose-box hidden" id="claimLeaseBox" onsubmit="return handleClaimLease(event)">
+    <form class="compose-box hidden" id="claimLeaseBox" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" onsubmit="return handleClaimLease(event)">
       <div class="compose-row">
         <input id="leaseNewResource" type="text" placeholder="Resource (e.g. pr:3848 or issue:42)" style="width:220px" required />
         <input id="leaseNewRepo" type="text" placeholder="Repo (optional)" style="width:170px" />
@@ -631,7 +631,7 @@
         </label>
       </div>
     </div>
-    <form class="compose-box" id="sendMessageForm" onsubmit="return handleSendMessage(event)">
+    <form class="compose-box" id="sendMessageForm" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" onsubmit="return handleSendMessage(event)">
       <div class="chip-strip" id="msgQuickTargets" style="margin-bottom:2px"></div>
       <datalist id="activeAgentOptions"><option value="*">Broadcast to all agents</option></datalist>
       <div class="compose-row">
@@ -932,7 +932,7 @@
         <button class="sm" onclick="consolidateMemories(false)">Consolidate</button>
       </div>
     </div>
-    <form class="compose-box hidden" id="addMemBox" onsubmit="return handleRetainMemory(event)">
+    <form class="compose-box hidden" id="addMemBox" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" onsubmit="return handleRetainMemory(event)">
       <div class="compose-row">
         <select id="memNewRepo"><option value="global">global</option></select>
         <select id="memNewKind">
@@ -1082,6 +1082,7 @@ function embedCell(r) {
 function togglePause() {
   paused = !paused;
   document.getElementById('pauseBtn').textContent = paused ? 'Resume Auto-Refresh' : 'Pause Auto-Refresh';
+  updateLastUpdatedLabel();
 }
 
 function toggleBox(id) {
@@ -2326,10 +2327,26 @@ function syncRepoSelect(id, repos, mode) {
   }
 }
 
+let lastRefreshMs = 0;
+
+function updateLastUpdatedLabel() {
+  const el = document.getElementById('lastUpdated');
+  if (!el || !lastRefreshMs) return;
+  const sec = Math.max(0, Math.floor((Date.now() - lastRefreshMs) / 1000));
+  let age;
+  if (sec < 60) age = sec + 's ago';
+  else if (sec < 3600) age = Math.floor(sec / 60) + 'm ago';
+  else if (sec < 86400) age = Math.floor(sec / 3600) + 'h ago';
+  else age = Math.floor(sec / 86400) + 'd ago';
+  el.textContent = 'Updated ' + age + (paused ? ' (paused)' : '');
+  el.title = 'Last refreshed at ' + new Date(lastRefreshMs).toLocaleTimeString();
+}
+
 function render(data) {
   state = data;
   const standalone = data.mode === 'memory-serve';
-  document.getElementById('lastUpdated').textContent = 'Updated ' + relTime(data.generated_at);
+  lastRefreshMs = Date.now();
+  updateLastUpdatedLabel();
   const qLen = (data.backfill_queue || []).length;
 
   document.getElementById('reposSection').classList.toggle('hidden', standalone);
@@ -2671,6 +2688,7 @@ document.addEventListener('keydown', ev => {
 });
 
 refreshAll();
+setInterval(updateLastUpdatedLabel, 1000);
 setInterval(() => { if (!paused) refreshAll(); }, 10000);
 </script>
 </body>
