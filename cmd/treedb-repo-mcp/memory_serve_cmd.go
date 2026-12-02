@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/dashboard"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
 	"github.com/snissn/treedb-repo-mcp/pkg/agentmemory"
 )
@@ -74,6 +75,17 @@ func runMemoryServe(args []string) error {
 
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", eng.MCPHandler())
+	dash := dashboard.NewStandalone(eng.MemoryService(), eng.CoordService())
+	mux.Handle("/dashboard", dash)
+	mux.Handle("/dashboard/", dash)
+	mux.Handle("/api/", dash)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "/dashboard", http.StatusTemporaryRedirect)
+			return
+		}
+		http.NotFound(w, r)
+	})
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -91,7 +103,7 @@ func runMemoryServe(args []string) error {
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		fmt.Fprintf(os.Stderr, "[memory-serve] listening on http://%s/mcp (health: /health, vectors=%v)\n", addr, eng.HasVectors())
+		fmt.Fprintf(os.Stderr, "[memory-serve] listening on http://%s/mcp (dashboard: /dashboard, health: /health, vectors=%v)\n", addr, eng.HasVectors())
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

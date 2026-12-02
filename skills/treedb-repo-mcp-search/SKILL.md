@@ -30,6 +30,6 @@ Use `treedb` MCP tools **first** whenever navigating, debugging, or researching 
 
 - Do not rely on a **remote/shared** MCP server for uncommitted local working-tree edits, untracked files, or unpushed commits (remote mirrors only index pushed commits), or for exact lines of a single local file you already have open for editing — read the local file directly (a local stdio `treedb-repo-mcp` daemon with `fsnotify` indexes live local edits automatically).
 
-## Pairing with Agent Memory
+## Pairing with Agent Memory & Multi-Agent Coordination
 
-- Pair this search playbook with the **`treedb-agent-memory`** skill (`memory_pack`, `memory_retain`, and issue/incident-scoped `memory_handoff` → `memory_pack`) so multi-step investigations compact cleanly without losing verified file and symbol anchors.
+- Pair this search playbook with the **`treedb-agent-memory`** skill (`memory_pack`, `memory_retain`, issue/incident-scoped `memory_handoff` → `memory_pack`, plus multi-agent `agent_activity`, `agent_message`, and optional heartbeat `agent_lease`) so multi-step investigations compact cleanly and parallel agents avoid duplicate or colliding edits.

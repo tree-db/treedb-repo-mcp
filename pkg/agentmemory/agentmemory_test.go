@@ -77,8 +77,28 @@ func TestEmbeddedAgentMemoryEngineAndMCPHandler(t *testing.T) {
 			Tools []map[string]any `json:"tools"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || len(env.Result.Tools) != 8 {
-		t.Fatalf("expected 8 tools from MCPHandler, got %d err=%v", len(env.Result.Tools), err)
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || len(env.Result.Tools) != 12 {
+		t.Fatalf("expected 12 tools from MCPHandler, got %d err=%v", len(env.Result.Tools), err)
+	}
+
+	// Verify embedded coordination APIs (leases + messaging) persist across reopen
+	acq, err := eng.AcquireLease(ctx, agentmemory.AcquireLeaseInput{
+		Resource: "pr:3848",
+		AgentID:  "agent-alpha",
+		Summary:  "Working on PR 3848",
+		TTLSec:   120,
+	})
+	if err != nil || !acq.Acquired || acq.Lease == nil || acq.Lease.FenceToken != 1 {
+		t.Fatalf("AcquireLease: %+v err=%v", acq, err)
+	}
+	msg, err := eng.SendMessage(ctx, agentmemory.SendMessageInput{
+		FromAgentID: "agent-alpha",
+		ToAgentID:   "agent-beta",
+		Subject:     "Heads up",
+		Body:        "Claimed PR 3848",
+	})
+	if err != nil || msg.ID == "" {
+		t.Fatalf("SendMessage: %+v err=%v", msg, err)
 	}
 
 	if err := eng.Close(); err != nil {
@@ -102,5 +122,16 @@ func TestEmbeddedAgentMemoryEngineAndMCPHandler(t *testing.T) {
 	g, err := eng2.QueryGraph(ctx, agentmemory.GraphQueryOptions{Entity: "TreeDB", Hops: 1})
 	if err != nil || len(g.Edges) == 0 {
 		t.Fatalf("QueryGraph after reopen: edges=%d err=%v", len(g.Edges), err)
+	}
+	leaseAfter, err := eng2.InspectLease(ctx, "pr:3848")
+	if err != nil || leaseAfter == nil || leaseAfter.HolderAgentID != "agent-alpha" || leaseAfter.FenceToken != 1 {
+		t.Fatalf("InspectLease after reopen: %+v err=%v", leaseAfter, err)
+	}
+	inboxAfter, err := eng2.Inbox(ctx, agentmemory.InboxOptions{AgentID: "agent-beta"})
+	if err != nil || inboxAfter.UnreadCount != 1 {
+		t.Fatalf("Inbox after reopen: %+v err=%v", inboxAfter, err)
+	}
+	if _, err := eng2.AckMessages(ctx, agentmemory.AckInput{AgentID: "agent-beta", MessageID: msg.ID}); err != nil {
+		t.Fatalf("AckMessages: %v", err)
 	}
 }

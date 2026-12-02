@@ -18,6 +18,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -175,6 +176,7 @@ type ControlStore struct {
 	turnsCol  *collections.Collection
 	eventsCol *collections.Collection
 	usageCol  *collections.Collection
+	coord     *coord.Service
 
 	mu     sync.Mutex
 	closed bool
@@ -212,7 +214,21 @@ func OpenControlStore(dir string) (*ControlStore, error) {
 		_ = cs.Close()
 		return nil, err
 	}
+	coordSvc, err := coord.OpenOnManager(mgr, cs.SyncDurable, false)
+	if err != nil {
+		_ = cs.Close()
+		return nil, err
+	}
+	cs.coord = coordSvc
 	return cs, nil
+}
+
+// Coord returns the shared agent messaging, lease, and coordination service backed by control.db.
+func (c *ControlStore) Coord() *coord.Service {
+	if c == nil {
+		return nil
+	}
+	return c.coord
 }
 
 func (c *ControlStore) ensureCollections() error {

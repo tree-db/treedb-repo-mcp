@@ -14,7 +14,7 @@ Commit-exact local code search, pure-Go AST symbols & call-graph/blast-radius (`
 - **Commit-pinned fail-closed overlay search (`ref`):** Pass any commit SHA, branch, or tag (`ref="HEAD"`) to verify exact feature-branch state via in-memory `git diff-tree` / `git cat-file` delta overlays (`verified_commit`, `drift: false`).
 - **Zero external models or services required:** Native TreeDB `text-v2` BM25F with Block-Max WAND pruning, streaming exact-phrase/proximity search, pure-Go AST symbol definitions (`go/parser` + `gotreesitter`), and packed v2 AST call-graph / blast-radius traversal (`code_graph`) run out of the box in ~`47 MiB` idle RAM.
 - **Optional zero-dependency C99 CLI shim (`treedb-cli`):** Build via `make cli-shim` (`~30 KB` binary, `1.5–1.6 MiB` client RSS) for `1.11–1.83 ms` warm Unix-socket CLI queries without Go runtime startup overhead.
-- **Code-linked agent memory (`agent_memories`):** Persist namespace-scoped decisions and gotchas (`memory_retain`, `memory_recall`, `memory_invalidate`) with a fail-closed secret-scanning gate and automatic `stale_code_warning` flags when linked files change.
+- **Code-linked agent memory & multi-agent coordination (`agent_memories`, `agent_leases`, `agent_messages`):** Persist namespace-scoped decisions, handoffs, and entity graphs (`memory_pack`, `memory_retain`, `memory_recall`, `memory_handoff`, `memory_graph`, `memory_invalidate`) with a fail-closed secret-scanning gate and automatic `stale_code_warning` flags when linked files change — plus built-in cross-agent activity discovery (`agent_activity`), direct/broadcast messaging (`agent_message`), optional cooperative heartbeat leases with path-overlap checks and audited overrides (`agent_lease`), and an embedded web `/dashboard` UI (in both multi-repo `daemon --http` and standalone `memory-serve --http`).
 - **Multi-repo control plane (`repos.toml`):** Watch and query multiple repositories under one multiplexed daemon (`repo add`, `repos status`, cross-repo fan-out, safe `--git-poll` fast-forwards, and incremental GitHub GraphQL sync with bot filtering).
 - **Optional semantic vector & hybrid RRF search:** Plug in any OpenAI-compatible `/v1/embeddings` endpoint (Ollama, vLLM, TEI, llama.cpp, OpenAI) for quantized `scalar_u8` + FP32 rerank hybrid retrieval.
 
@@ -195,24 +195,37 @@ Out of the box, `treedb-repo-mcp` runs **without embeddings**. When optional sem
 
 *Honest trade-offs:* XERJ remains faster at lexical-only ingest on small BEIR JSONL corpora (`1.1–2.8 s`), stores smaller lexical-only BEIR indexes and structured CSV/JSONL dumps, and leads warm cached single-index BM25 QPS at `183 MiB`. On the earlier pre-AST benchmark snapshot (`3a9af51b`), XERJ also led Linux kernel `symbol_def` MRR@10 (`1.000` vs `0.6548`); pure-Go AST `find_symbol` (`repo_symbols`, zero vector embeddings) and `response_mode="passage"` have since shipped on `main` to address symbol-definition lookup and compact passage extraction directly.
 
-## MCP Tools (13 Total)
+## MCP Tools (25 Total; 12 in Standalone `memory-serve`)
 
 | Tool | Description | Key Filters / Parameters |
 | --- | --- | --- |
 | `list_repos` | List registered repositories and live freshness, commit lag, and watcher health in multi-repo mode | *(none)* |
+| `register_repo` / `remove_repo` | Dynamically mount or remove a GitHub repository in multi-repo mode | `github_repo`, `pinned`, `wait_lexical_sec`, `repo`, `force`, `delete_data` |
+| `register_turn` | Log structured agent progress/session telemetry visible to peers and `/dashboard` | `agent_id`, `session_id`, `repo`, `task_ref`, `branch`, `status`, `summary`, `files_touched`, `next_action` |
+| `agent_activity` | Discover live peer activity: active sessions, recent turns, active/stale leases, and unread inbox | `repo`, `agent_id`, `status`, `since_minutes`, `include_stale`, `limit` |
+| `agent_message` | Send, read, or acknowledge direct or broadcast (`*`) inter-agent messages (secret-scanned) | `action` (`send`/`inbox`/`ack`), `from_agent_id`, `to_agent_id`, `subject`, `body`, `repo`, `task_ref`, `thread_id`, `priority`, `ttl_sec`, `unread_only`, `message_id`/`message_ids` |
+| `agent_lease` | Optional cooperative heartbeat lease service with path-overlap checks, monotonic `fence_token`, and audited overrides | `action` (`acquire`/`heartbeat`/`release`/`override`/`inspect`/`list`), `resource`, `repo`, `agent_id`, `lease_id`, `branch`, `owned_paths`, `summary`, `ttl_sec`, `reason`, `force`, `release_only` |
 | `search` | Unified search across repo code/docs, issues, PRs, and comments (supports commit-pinned `ref` overlay) | `repo`/`repos`, `ref`, `sources`, `mode` (`lexical`/`hybrid`/`vector`), `vector_mode` (`quantized_rerank`/`exact`), `operator`, `query_mode`, `fuzzy` (`auto`/`off`/`variants`), `response_mode` (`compact`/`passage`/`chunk`), `max_passage_runes`, `exclude_bots`, `top_k`, `max_per_parent`, `explain` |
 | `search_code` | Search chunked repository files with per-file collapse and optional commit-pinned `ref` overlay | `repo`/`repos`, `ref`, `top_dir`, `sub_dir`, `ext`, `lang`, `path`, `path_prefix`, `mode`, `vector_mode`, `operator`, `query_mode`, `fuzzy` (`auto`/`off`/`variants`), `response_mode` (`compact`/`passage`/`chunk`), `max_passage_runes`, `max_chunks_per_file`, `explain` |
 | `search_github` | Search GitHub issues, PRs, reviews, and comments | `repo`/`repos`, `scope`, `mode`, `vector_mode`, `operator`, `query_mode`, `fuzzy` (`auto`/`off`/`variants`), `response_mode` (`compact`/`passage`/`chunk`), `max_passage_runes`, `state`, `author`, `exclude_bots`, `label`, `comment_kind`, `number_min`, `number_max`, `updated_after`, `updated_before`, `max_per_thread` |
 | `phrase_search` | Native streaming Block-Max WAND exact phrase and proximity (`slop`) search via TreeDB text-v2 positions | `repo`/`repos`, `ref`, `phrase`, `slop`, `collection` (`repo`/`gh_items`/`gh_comments`), `top_dir`, `ext`, `exclude_bots`, `state` |
 | `find_symbol` | Pure-Go AST symbol-definition lookup (`go/parser` + MIT `gotreesitter` grammars for C, C++, Rust, Python, TypeScript, JavaScript, Java) | `repo`/`repos`, `ref`, `name`, `kind`, `lang`, `top_dir`, `defs_only`, `include_body`, `top_k` |
 | `code_graph` | AST call-graph traversal: callers, callees, multi-hop blast-radius/impact, shortest call path (`A -> B`), and one-shot summary with commit-pinned `ref` overlay | `repo`, `ref`, `symbol`, `target`, `path`, `mode`, `depth`, `include_body`, `include_tests`, `top_k` |
-| `get_file_context` | Fetch indexed chunks or exact commit-pinned `ref` lines for a path by `chunk_ordinal` (±1 neighbor) or `[start_line, end_line]` | `repo`, `ref`, `path`, `chunk_ordinal`, `start_line`, `end_line` |
+| `get_file_context` | Fetch indexed chunks or exact commit-pinned `ref` lines for a path by `chunk_ordinal` (±1 neighbor) or `[start_line, end_line]` | `repo`, `ref`, `path`, `paths`, `chunk_ordinal`, `start_line`, `end_line` |
 | `get_github_thread` | Reconstruct an issue/PR body + chronological comments/reviews | `repo`, `number`, `exclude_bots`, `offset`, `limit` |
-| `memory_retain` | Persist a code-linked agent memory in TreeDB (`agent_memories`) with fail-closed secret scanning, optional TTL, and immutable `supersedes_id` versioning | `repo`, `body`, `namespace`, `kind` (`fact`/`decision`/`gotcha`/`preference`/`procedure`), `title`, `tags`, `linked_paths`, `linked_symbols`, `linked_commit_sha`, `ttl_seconds`, `supersedes_id` |
-| `memory_recall` | Recall active agent memories using BM25F + TreeDB scalar pre-filtering with automatic git `diff-tree` staleness warnings (`stale_code_warning`, `changed_paths`) checked against `ref` | `repo`/`repos`, `ref`, `query`, `namespace`, `kind`, `tag`, `linked_path`, `top_k`, `include_inactive`, `include_expired` |
-| `memory_invalidate` | Soft-invalidate an outdated or superseded agent memory without erasing audit history | `repo`, `id`, `reason`, `superseded_by` |
+| `memory_retain` / `memory_recall` / `memory_pack` | Persist, recall, or token-budgeted assemble code-linked bi-temporal memories with automatic git `diff-tree` staleness warnings (`stale_code_warning`) | `repo`/`repos`, `ref`, `query`, `namespace`, `kind`, `tier`, `linked_paths`, `linked_symbols`, `max_tokens`, `graph_hops`, `supersedes_id` |
+| `memory_handoff` / `memory_link` / `memory_graph` / `memory_consolidate` / `memory_invalidate` | Scoped compaction handoffs, entity-relation knowledge graph traversal, deduplication/consolidation, and audited soft-invalidation | `repo`, `namespace`, `branch`, `summary`, `completed`, `next_steps`, `src`/`relation`/`dst`, `entity`, `hops`, `dry_run`, `id`, `reason` |
 | `sync_now` | Trigger immediate incremental repo sync, GitHub sync, and/or TreeDB maintenance | `target_repo`, `repo`, `github`, `maintain` |
 | `status` | Report repo HEAD vs indexed HEAD, GitHub watermarks, watcher/poller telemetry, disk usage, and O(1) TreeDB text-v2 status counters | `repo` |
+
+### Embedded Web Dashboard (`/dashboard`)
+
+When running with `--http` (`treedb-repo-mcp daemon --config ... --http 127.0.0.1:7337` or `treedb-repo-mcp memory-serve --http 127.0.0.1:7338`), open `http://<addr>/dashboard` to inspect and manage:
+
+- **Cooperative Leases & Heartbeats:** Live active/stale leases, monotonic fence tokens, owned paths, TTL countdowns, override audit history, and interactive **Override** / **Retire** controls (`GET /api/leases`, `POST /api/leases/override`, `POST /api/leases/release`).
+- **Agent Messages & Broadcasts:** Full inbox/broadcast feed with priority and ack tracking, plus an inline compose form to message individual agents or broadcast (`*`) directly from the browser (`GET/POST /api/messages`, `POST /api/messages/ack`).
+- **Active Agents, Turn Feed & Unified Activity (`GET /api/activity`):** Live session cards, filterable turn log, and (in multi-repo mode) mounted repo health, GPU embedding backfill progress, and MCP tool-call latency telemetry.
+- **Memory & Drift Explorer:** Search/filter retained memories, spot `[STALE CODE]` drift warnings, and verify, consolidate, or invalidate entries in one click.
 
 ## CLI Quick Query
 

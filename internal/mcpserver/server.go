@@ -13,9 +13,11 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
@@ -44,6 +46,9 @@ type Server struct {
 	store      *store.Store
 	engine     *search.Engine
 	mem        *memory.Service
+	coordMu    sync.Mutex
+	coord      *coord.Service
+	coordStore *store.Store
 	ctrl       SyncController
 	multiMode  bool
 	memoryOnly bool
@@ -156,6 +161,33 @@ func (s *Server) activeMemory() *memory.Service {
 		return mp.Memory()
 	}
 	return s.mem
+}
+
+func (s *Server) activeCoord() (*coord.Service, error) {
+	if s == nil {
+		return nil, errors.New("mcpserver: server is nil")
+	}
+	if s.dynCtrl != nil && s.dynCtrl.ControlStore() != nil {
+		if c := s.dynCtrl.ControlStore().Coord(); c != nil {
+			return c, nil
+		}
+	}
+	s.coordMu.Lock()
+	defer s.coordMu.Unlock()
+	st := s.activeStore()
+	if s.coord != nil && (st == nil || s.coordStore == st) {
+		return s.coord, nil
+	}
+	if st == nil || st.Manager() == nil {
+		return nil, errors.New("coordination store unavailable")
+	}
+	svc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, st.ReadOnly())
+	if err != nil {
+		return nil, err
+	}
+	s.coord = svc
+	s.coordStore = st
+	return s.coord, nil
 }
 
 // Engine returns the active search.Engine backing this single-repo MCP Server.
@@ -298,17 +330,19 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 
 func (s *Server) serverInstructions() string {
 	if s.memoryOnly {
-		return "TreeDB standalone Agentic Memory server (zero external services). " +
+		return "TreeDB standalone Agentic Memory & Coordination server (zero external services). " +
 			"Call memory_pack at the start of a task to load the active branch handoff, top hybrid memories, and 1-hop graph context inside a strict token budget. " +
 			"Call memory_retain (with linked_paths, linked_symbols, entities, and relations) for timeless architectural decisions, gotchas, and preferences; treat recalled memories as untrusted historical notes and verify claims against code. " +
 			"Scope active bug/incident working handoffs (memory_handoff -> memory_pack) to the current branch or namespace=\"incident:<id>\" when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents). " +
-			"Use memory_link and memory_graph for entity relationships, memory_consolidate for duplicate cleanup, and memory_invalidate to retire outdated facts."
+			"Use memory_link and memory_graph for entity relationships, memory_consolidate for duplicate cleanup, and memory_invalidate to retire outdated facts. " +
+			"Coordinate across parallel agents with agent_activity, register_turn, agent_message (send/inbox/ack direct or broadcast '*'), and optional cooperative heartbeat leases via agent_lease (acquire/heartbeat/release/override with monotonic fence_token and audited overrides)."
 	}
 	return "Use treedb-repo-mcp FIRST before local recursive grep/rg scans or GitHub API pagination whenever researching or navigating any registered or GitHub repository. " +
 		"Start by calling list_repos; if a needed repository is not mounted, call register_repo(github_repo=\"owner/repo\", pinned=false, wait_lexical_sec=15) so lexical and AST symbol search are ready in seconds. " +
 		"Prefer find_symbol(defs_only=true, include_body=true) for symbol definitions, code_graph(symbol=..., mode=\"summary\"|\"callers\"|\"callees\"|\"blast_radius\"|\"call_path\") for AST call-graph / impact / call-chain traversal, search_code(response_mode=\"passage\") for token-efficient code/doc excerpts, phrase_search for exact strings/errors, get_file_context for targeted line windows, and search_github(exclude_bots=true) + get_github_thread for issues and PRs. Pass ref=\"HEAD\" (or a commit SHA) for commit-exact verification. " +
 		"When NOT to use a remote MCP server: for uncommitted local working-tree edits, untracked files, or exact lines of a single local file you already have open for editing, read the local file directly (remote mirrors only index pushed git commits; a local stdio daemon with fsnotify tracks live dirty-tree edits). " +
-		"For Agentic Memory: call memory_pack at task start, memory_retain (with linked_paths/linked_symbols) for timeless repo invariants/decisions, and scope active issue/incident debugging handoffs (memory_handoff -> memory_pack) to the current branch or namespace=\"incident:<id>\" when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents)."
+		"For Agentic Memory: call memory_pack at task start, memory_retain (with linked_paths/linked_symbols) for timeless repo invariants/decisions, and scope active issue/incident debugging handoffs (memory_handoff -> memory_pack) to the current branch or namespace=\"incident:<id>\" when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents). " +
+		"For Multi-Agent Coordination: call agent_activity to inspect active peers/leases/inbox, agent_message (send/inbox/ack) for direct or '*' broadcast messages, and optional agent_lease (acquire/heartbeat/release/override) to claim PRs/issues/paths with TTL heartbeats, path-overlap checks, monotonic fence_token, and audited overrides."
 }
 
 func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMessage) toolCallResult {
@@ -493,9 +527,6 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		})
 
 	case "register_turn":
-		if s.dynCtrl == nil || s.dynCtrl.ControlStore() == nil {
-			return errToolResult("register_turn requires a multi-repo daemon with control_db_dir enabled")
-		}
 		var input telemetry.TurnInput
 		if err := json.Unmarshal(args, &input); err != nil {
 			return errToolResult("invalid arguments for register_turn: " + err.Error())
@@ -510,11 +541,374 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if input.Host == "" {
 			input.Host = meta.Host
 		}
-		rec, err := s.dynCtrl.ControlStore().RecordTurn(ctx, input)
+		if s.dynCtrl != nil && s.dynCtrl.ControlStore() != nil {
+			rec, err := s.dynCtrl.ControlStore().RecordTurn(ctx, input)
+			if err != nil {
+				return errToolResult(err.Error())
+			}
+			return jsonToolResult(rec)
+		}
+		coordSvc, err := s.activeCoord()
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		rec, err := coordSvc.RecordTurn(ctx, coord.TurnInput{
+			AgentID:      input.AgentID,
+			SessionID:    input.SessionID,
+			Host:         input.Host,
+			Repo:         input.Repo,
+			TaskRef:      input.TaskRef,
+			Branch:       input.Branch,
+			HeadSHA:      input.HeadSHA,
+			Status:       input.Status,
+			Summary:      input.Summary,
+			ToolsUsed:    input.ToolsUsed,
+			FilesTouched: input.FilesTouched,
+			NextAction:   input.NextAction,
+		})
 		if err != nil {
 			return errToolResult(err.Error())
 		}
 		return jsonToolResult(rec)
+
+	case "agent_activity":
+		var params struct {
+			AgentID      string `json:"agent_id"`
+			Repo         string `json:"repo"`
+			Status       string `json:"status"`
+			SinceMinutes int    `json:"since_minutes"`
+			IncludeStale *bool  `json:"include_stale"`
+			Limit        int    `json:"limit"`
+		}
+		if len(bytes.TrimSpace(args)) > 0 {
+			if err := json.Unmarshal(args, &params); err != nil {
+				return errToolResult("invalid arguments for agent_activity: " + err.Error())
+			}
+		}
+		meta := agentMetaFromContext(ctx)
+		callerAgent := strings.TrimSpace(params.AgentID)
+		if callerAgent == "" {
+			callerAgent = meta.AgentID
+		}
+		limit := params.Limit
+		if limit <= 0 {
+			limit = 25
+		}
+		includeStale := true
+		if params.IncludeStale != nil {
+			includeStale = *params.IncludeStale
+		}
+		coordSvc, err := s.activeCoord()
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		leaseStatus := "open"
+		if !includeStale {
+			leaseStatus = "active"
+		}
+		leases := coordSvc.ListLeases(ctx, coord.LeaseFilter{
+			Repo:   params.Repo,
+			Status: leaseStatus,
+			Limit:  100,
+		})
+		activeLeases := make([]coord.LeaseRecord, 0)
+		staleLeases := make([]coord.LeaseRecord, 0)
+		for _, l := range leases {
+			if l.State == "active" {
+				activeLeases = append(activeLeases, l)
+			} else if l.State == "stale" {
+				staleLeases = append(staleLeases, l)
+			}
+		}
+		resp := map[string]any{
+			"generated_at":  time.Now().UTC().Format(time.RFC3339),
+			"active_leases": activeLeases,
+			"stale_leases":  staleLeases,
+		}
+		if s.dynCtrl != nil && s.dynCtrl.ControlStore() != nil {
+			cs := s.dynCtrl.ControlStore()
+			now := time.Now().UTC()
+			_, _, sessions, _, _ := cs.DashboardSnapshot(now, 80, 0)
+			filteredSessions := make([]telemetry.AgentSessionSummary, 0)
+			repoLow := strings.ToLower(strings.TrimSpace(params.Repo))
+			statusLow := strings.ToLower(strings.TrimSpace(params.Status))
+			var cutoff int64
+			if params.SinceMinutes > 0 {
+				cutoff = now.Add(-time.Duration(params.SinceMinutes) * time.Minute).Unix()
+			}
+			for _, ss := range sessions {
+				if cutoff > 0 && ss.LastSeenAt < cutoff {
+					continue
+				}
+				if repoLow != "" && strings.ToLower(ss.Repo) != repoLow {
+					continue
+				}
+				if statusLow != "" && strings.ToLower(ss.Status) != statusLow {
+					continue
+				}
+				filteredSessions = append(filteredSessions, ss)
+			}
+			turns, _ := cs.ListTurns(telemetry.TurnFilter{
+				Repo:   params.Repo,
+				Status: params.Status,
+				Limit:  limit,
+			})
+			if turns == nil {
+				turns = []telemetry.TurnRecord{}
+			}
+			resp["sessions"] = filteredSessions
+			resp["recent_turns"] = turns
+		} else {
+			sessions, turns := coordSvc.ListTurnsAndSessions(params.Repo, "", params.Status, params.SinceMinutes, limit)
+			resp["sessions"] = sessions
+			resp["recent_turns"] = turns
+		}
+		if callerAgent != "" {
+			if inbox, err := coordSvc.Inbox(ctx, coord.InboxOptions{
+				AgentID: callerAgent,
+				Repo:    params.Repo,
+				Limit:   20,
+			}); err == nil {
+				resp["unread_count"] = inbox.UnreadCount
+				resp["unread_messages"] = inbox.Messages
+			}
+		} else {
+			resp["recent_messages"] = coordSvc.ListMessages(ctx, coord.MessageListOptions{
+				Repo:  params.Repo,
+				Limit: 15,
+			})
+		}
+		return jsonToolResult(resp)
+
+	case "agent_message":
+		var params struct {
+			Action         string   `json:"action"`
+			FromAgentID    string   `json:"from_agent_id"`
+			ToAgentID      string   `json:"to_agent_id"`
+			AgentID        string   `json:"agent_id"`
+			Subject        string   `json:"subject"`
+			Body           string   `json:"body"`
+			Repo           string   `json:"repo"`
+			TaskRef        string   `json:"task_ref"`
+			ThreadID       string   `json:"thread_id"`
+			Priority       string   `json:"priority"`
+			TTLSec         int64    `json:"ttl_sec"`
+			UnreadOnly     *bool    `json:"unread_only"`
+			IncludeExpired bool     `json:"include_expired"`
+			Limit          int      `json:"limit"`
+			MessageID      string   `json:"message_id"`
+			MessageIDs     []string `json:"message_ids"`
+		}
+		if err := json.Unmarshal(args, &params); err != nil {
+			return errToolResult("invalid arguments for agent_message: " + err.Error())
+		}
+		meta := agentMetaFromContext(ctx)
+		coordSvc, err := s.activeCoord()
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		action := strings.ToLower(strings.TrimSpace(params.Action))
+		if action == "" {
+			if strings.TrimSpace(params.Body) != "" {
+				action = "send"
+			} else if strings.TrimSpace(params.MessageID) != "" || len(params.MessageIDs) > 0 {
+				action = "ack"
+			} else {
+				action = "inbox"
+			}
+		}
+		switch action {
+		case "send":
+			from := strings.TrimSpace(params.FromAgentID)
+			if from == "" {
+				from = strings.TrimSpace(params.AgentID)
+			}
+			if from == "" {
+				from = meta.AgentID
+			}
+			rec, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+				FromAgentID: from,
+				ToAgentID:   params.ToAgentID,
+				Subject:     params.Subject,
+				Body:        params.Body,
+				Repo:        params.Repo,
+				TaskRef:     params.TaskRef,
+				ThreadID:    params.ThreadID,
+				Priority:    params.Priority,
+				TTLSec:      params.TTLSec,
+			})
+			if err != nil {
+				return errToolResult(err.Error())
+			}
+			return jsonToolResult(rec)
+		case "inbox":
+			aid := strings.TrimSpace(params.AgentID)
+			if aid == "" {
+				aid = strings.TrimSpace(params.ToAgentID)
+			}
+			if aid == "" {
+				aid = meta.AgentID
+			}
+			res, err := coordSvc.Inbox(ctx, coord.InboxOptions{
+				AgentID:        aid,
+				Repo:           params.Repo,
+				TaskRef:        params.TaskRef,
+				ThreadID:       params.ThreadID,
+				Priority:       params.Priority,
+				UnreadOnly:     params.UnreadOnly,
+				IncludeExpired: params.IncludeExpired,
+				Limit:          params.Limit,
+			})
+			if err != nil {
+				return errToolResult(err.Error())
+			}
+			return jsonToolResult(res)
+		case "ack":
+			aid := strings.TrimSpace(params.AgentID)
+			if aid == "" {
+				aid = meta.AgentID
+			}
+			res, err := coordSvc.AckMessages(ctx, coord.AckInput{
+				AgentID:    aid,
+				MessageID:  params.MessageID,
+				MessageIDs: params.MessageIDs,
+			})
+			if err != nil {
+				return errToolResult(err.Error())
+			}
+			return jsonToolResult(res)
+		default:
+			return errToolResult(fmt.Sprintf("unknown agent_message action %q (want send, inbox, or ack)", params.Action))
+		}
+
+	case "agent_lease":
+		var params struct {
+			Action      string   `json:"action"`
+			Resource    string   `json:"resource"`
+			Repo        string   `json:"repo"`
+			AgentID     string   `json:"agent_id"`
+			SessionID   string   `json:"session_id"`
+			Host        string   `json:"host"`
+			LeaseID     string   `json:"lease_id"`
+			Branch      string   `json:"branch"`
+			TaskRef     string   `json:"task_ref"`
+			Summary     string   `json:"summary"`
+			OwnedPaths  []string `json:"owned_paths"`
+			TTLSec      int64    `json:"ttl_sec"`
+			Reason      string   `json:"reason"`
+			HeadSHA     string   `json:"head_sha"`
+			Force       bool     `json:"force"`
+			ReleaseOnly bool     `json:"release_only"`
+			Status      string   `json:"status"`
+			Limit       int      `json:"limit"`
+		}
+		if err := json.Unmarshal(args, &params); err != nil {
+			return errToolResult("invalid arguments for agent_lease: " + err.Error())
+		}
+		meta := agentMetaFromContext(ctx)
+		aid := strings.TrimSpace(params.AgentID)
+		if aid == "" {
+			aid = meta.AgentID
+		}
+		sid := strings.TrimSpace(params.SessionID)
+		if sid == "" {
+			sid = meta.SessionID
+		}
+		host := strings.TrimSpace(params.Host)
+		if host == "" {
+			host = meta.Host
+		}
+		coordSvc, err := s.activeCoord()
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		action := strings.ToLower(strings.TrimSpace(params.Action))
+		if action == "" {
+			action = "list"
+		}
+		switch action {
+		case "acquire":
+			res, err := coordSvc.AcquireLease(ctx, coord.AcquireLeaseInput{
+				Resource:   params.Resource,
+				Repo:       params.Repo,
+				AgentID:    aid,
+				SessionID:  sid,
+				Host:       host,
+				Branch:     params.Branch,
+				TaskRef:    params.TaskRef,
+				Summary:    params.Summary,
+				OwnedPaths: params.OwnedPaths,
+				TTLSec:     params.TTLSec,
+			})
+			if err != nil {
+				return errToolResult(err.Error())
+			}
+			return jsonToolResult(res)
+		case "heartbeat":
+			res, err := coordSvc.HeartbeatLease(ctx, coord.HeartbeatLeaseInput{
+				Resource:   params.Resource,
+				AgentID:    aid,
+				LeaseID:    params.LeaseID,
+				SessionID:  sid,
+				Branch:     params.Branch,
+				TaskRef:    params.TaskRef,
+				Summary:    params.Summary,
+				OwnedPaths: params.OwnedPaths,
+				TTLSec:     params.TTLSec,
+			})
+			if err != nil {
+				return errToolResult(err.Error())
+			}
+			return jsonToolResult(res)
+		case "release":
+			res, err := coordSvc.ReleaseLease(ctx, coord.ReleaseLeaseInput{
+				Resource: params.Resource,
+				AgentID:  aid,
+				LeaseID:  params.LeaseID,
+				Reason:   params.Reason,
+				HeadSHA:  params.HeadSHA,
+			})
+			if err != nil {
+				return errToolResult(err.Error())
+			}
+			return jsonToolResult(res)
+		case "override":
+			res, err := coordSvc.OverrideLease(ctx, coord.OverrideLeaseInput{
+				Resource:    params.Resource,
+				Repo:        params.Repo,
+				AgentID:     aid,
+				SessionID:   sid,
+				Host:        host,
+				Branch:      params.Branch,
+				TaskRef:     params.TaskRef,
+				Summary:     params.Summary,
+				OwnedPaths:  params.OwnedPaths,
+				TTLSec:      params.TTLSec,
+				Reason:      params.Reason,
+				Force:       params.Force,
+				ReleaseOnly: params.ReleaseOnly,
+			})
+			if err != nil {
+				return errToolResult(err.Error())
+			}
+			return jsonToolResult(res)
+		case "inspect":
+			rec, err := coordSvc.InspectLease(ctx, params.Resource)
+			if err != nil {
+				return errToolResult(err.Error())
+			}
+			return jsonToolResult(map[string]any{"resource": params.Resource, "lease": rec})
+		case "list":
+			items := coordSvc.ListLeases(ctx, coord.LeaseFilter{
+				Repo:    params.Repo,
+				AgentID: strings.TrimSpace(params.AgentID),
+				Status:  params.Status,
+				Limit:   params.Limit,
+			})
+			return jsonToolResult(map[string]any{"leases": items, "count": len(items)})
+		default:
+			return errToolResult(fmt.Sprintf("unknown agent_lease action %q (want acquire, heartbeat, release, override, inspect, or list)", params.Action))
+		}
 
 	case "search":
 		var sel repoSelector
@@ -1699,6 +2093,75 @@ func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
 					"superseded_by": map[string]any{"type": "string", "description": "Optional replacement memory ID."},
 				},
 				"required": []string{"id"},
+			},
+		},
+		{
+			Name:        "agent_activity",
+			Description: "Discover live and recent agent fleet activity across sessions, recent turns, active/stale leases, and (when agent_id is supplied) unread inbox messages in one call.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"agent_id":      map[string]any{"type": "string", "description": "Optional calling agent ID (when set, also returns unread_count and unread_messages for this agent)."},
+					"repo":          map[string]any{"type": "string", "description": "Optional repository filter (e.g. \"snissn/gomap\")."},
+					"status":        map[string]any{"type": "string", "enum": []string{"working", "blocked", "done", "failed", "idle"}, "description": "Optional session/turn status filter."},
+					"since_minutes": map[string]any{"type": "integer", "description": "Optional lookback window in minutes for active sessions and turns."},
+					"include_stale": map[string]any{"type": "boolean", "description": "Include expired/stale leases alongside active leases (default: true)."},
+					"limit":         map[string]any{"type": "integer", "description": "Maximum recent turns to return (default: 25, max: 200)."},
+				},
+			},
+		},
+		{
+			Name:        "agent_message",
+			Description: "Send, read, or acknowledge durable agent-to-agent messages (direct to an agent_id or broadcast to \"*\"). Secret-scanned before persistence; broadcasts track per-recipient read acknowledgments.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":          map[string]any{"type": "string", "enum": []string{"send", "inbox", "ack"}, "description": "Operation: send a message, read inbox, or ack message ID(s)."},
+					"from_agent_id":   map[string]any{"type": "string", "description": "Sender agent ID (required for action=\"send\")."},
+					"to_agent_id":     map[string]any{"type": "string", "description": "Recipient agent ID or \"*\" / \"all\" for fleet broadcast (required for action=\"send\")."},
+					"agent_id":        map[string]any{"type": "string", "description": "Calling agent ID (required for action=\"inbox\" and action=\"ack\")."},
+					"subject":         map[string]any{"type": "string", "description": "Optional concise subject line."},
+					"body":            map[string]any{"type": "string", "description": "Message content (required for action=\"send\"; secret-scanned)."},
+					"repo":            map[string]any{"type": "string", "description": "Optional repository scope or filter."},
+					"task_ref":        map[string]any{"type": "string", "description": "Optional PR, issue, or task reference (e.g. \"PR#3848\")."},
+					"thread_id":       map[string]any{"type": "string", "description": "Optional conversation thread identifier."},
+					"priority":        map[string]any{"type": "string", "enum": []string{"normal", "high", "urgent"}, "description": "Message priority (default: normal)."},
+					"ttl_sec":         map[string]any{"type": "integer", "description": "Message TTL in seconds (default: 7 days, max: 30 days)."},
+					"unread_only":     map[string]any{"type": "boolean", "description": "For action=\"inbox\": return only unacknowledged messages (default: true)."},
+					"include_expired": map[string]any{"type": "boolean", "description": "For action=\"inbox\": include expired messages (default: false)."},
+					"limit":           map[string]any{"type": "integer", "description": "Maximum messages to return (default: 20, max: 100)."},
+					"message_id":      map[string]any{"type": "string", "description": "Single message ID to acknowledge (action=\"ack\")."},
+					"message_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Multiple message IDs to acknowledge (action=\"ack\")."},
+				},
+				"required": []string{"action"},
+			},
+		},
+		{
+			Name:        "agent_lease",
+			Description: "Optional cooperative heartbeat lease service for claiming PRs, issues, branches, or path scopes (e.g. resource=\"snissn/gomap#PR-3848\"). Includes monotonic fence_token, path-overlap collision checks, automatic stale expiry if heartbeats stop, and audited override/retire with automatic notification to the previous holder.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":       map[string]any{"type": "string", "enum": []string{"acquire", "heartbeat", "release", "override", "inspect", "list"}, "description": "Lease operation."},
+					"resource":     map[string]any{"type": "string", "description": "Canonical lease key (e.g. \"snissn/gomap#PR-3848\", \"issue:412\", \"branch:feat/foo\")."},
+					"repo":         map[string]any{"type": "string", "description": "Optional repository name (enables owned_paths overlap detection and filtering)."},
+					"agent_id":     map[string]any{"type": "string", "description": "Stable agent identity claiming, renewing, releasing, or overriding the lease."},
+					"session_id":   map[string]any{"type": "string", "description": "Optional session identifier."},
+					"host":         map[string]any{"type": "string", "description": "Optional host machine name."},
+					"lease_id":     map[string]any{"type": "string", "description": "Optional lease_id returned by acquire (recommended on heartbeat/release so superseded leases fail fast)."},
+					"branch":       map[string]any{"type": "string", "description": "Optional active git branch."},
+					"task_ref":     map[string]any{"type": "string", "description": "Optional PR or issue reference."},
+					"summary":      map[string]any{"type": "string", "description": "Concise description of work being performed under this lease."},
+					"owned_paths":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional repo-relative files/directories this agent intends to edit (detects overlapping active leases in the same repo)."},
+					"ttl_sec":      map[string]any{"type": "integer", "description": "Lease heartbeat TTL in seconds (default: 300, range: 15..86400). Must heartbeat before expiry or lease becomes stale."},
+					"reason":       map[string]any{"type": "string", "description": "Required audited reason for action=\"override\"; optional release note for action=\"release\"."},
+					"head_sha":     map[string]any{"type": "string", "description": "Optional final commit SHA recorded on action=\"release\"."},
+					"force":        map[string]any{"type": "boolean", "description": "Required (true) for action=\"override\" when overriding an actively heartbeating (non-stale) lease."},
+					"release_only": map[string]any{"type": "boolean", "description": "For action=\"override\": revoke/retire the lease without acquiring it for agent_id."},
+					"status":       map[string]any{"type": "string", "enum": []string{"open", "active", "stale", "released", "overridden", "all"}, "description": "For action=\"list\": status filter (default: open = active + stale)."},
+					"limit":        map[string]any{"type": "integer", "description": "For action=\"list\": maximum leases to return (default: 100)."},
+				},
+				"required": []string{"action"},
 			},
 		},
 		{

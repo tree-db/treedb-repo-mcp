@@ -339,10 +339,11 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) Config() config.Config { return s.cfg }
-func (s *Store) ReadOnly() bool        { return s.readOnly }
-func (s *Store) HasEmbedder() bool     { return s.embedder != nil && s.queryEmbedder != nil }
-func (s *Store) QueryPrefix() string   { return s.cfg.Embedding.QueryPrefix }
+func (s *Store) Config() config.Config                      { return s.cfg }
+func (s *Store) ReadOnly() bool                             { return s.readOnly }
+func (s *Store) HasEmbedder() bool                          { return s.embedder != nil && s.queryEmbedder != nil }
+func (s *Store) QueryPrefix() string                        { return s.cfg.Embedding.QueryPrefix }
+func (s *Store) Manager() *collections.CollectionManager    { return s.manager }
 
 // HasMemoryVectors reports whether agent_memories has both an active embedder
 // and the ColumnStore + VectorIndex schema required for hybrid/vector recall.

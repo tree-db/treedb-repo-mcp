@@ -11,8 +11,10 @@ import (
 	"testing"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
 	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
 )
 
@@ -117,12 +119,18 @@ func TestDashboardHTMLAndAPIs(t *testing.T) {
 		t.Fatalf("expected secret query_preview to be redacted in /api/events: %s", rec.Body.String())
 	}
 
-	// Verify Memory & Drift Explorer HTML & zero-motion CSS
+	// Verify Memory & Drift Explorer + Leases + Messages HTML & zero-motion CSS
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
 	html := rec.Body.String()
-	if !strings.Contains(html, "Memory &amp; Drift Explorer") {
-		t.Fatalf("expected Memory & Drift Explorer in /dashboard HTML")
+	for _, marker := range []string{
+		"Memory &amp; Drift Explorer",
+		"Cooperative Leases &amp; Heartbeats",
+		"Agent Messages &amp; Broadcasts",
+	} {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("expected %q in /dashboard HTML", marker)
+		}
 	}
 	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") {
 		t.Fatalf("expected zero CSS animations/transitions in /dashboard HTML")
@@ -168,5 +176,114 @@ func TestDashboardHTMLAndAPIs(t *testing.T) {
 	h.ServeHTTP(rec, invReq)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"active":false`) {
 		t.Fatalf("POST /api/memories/invalidate code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Leases & Messages coordination endpoints
+	coordSvc := md.ControlStore().Coord()
+	if _, err := coordSvc.AcquireLease(context.Background(), coord.AcquireLeaseInput{
+		Resource:   "pr:3848",
+		Repo:       "org/alpha",
+		AgentID:    "agent-a",
+		Summary:    "Implementing feature",
+		OwnedPaths: []string{"internal/a/"},
+		TTLSec:     120,
+	}); err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/leases?status=open", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"pr:3848"`) {
+		t.Fatalf("GET /api/leases code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Override active lease without force -> 409 Conflict
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/leases/override", strings.NewReader(`{"resource":"pr:3848","agent_id":"owner","reason":"urgent hotfix","force":false}`)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when overriding active lease without force, got code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Override active lease with force -> 200 OK & notifies displaced holder
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/leases/override", strings.NewReader(`{"resource":"pr:3848","agent_id":"owner","reason":"urgent hotfix","force":true}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"fence_token":2`) {
+		t.Fatalf("POST /api/leases/override force=true code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Verify agent-a received override notification via /api/messages
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/messages?agent_id=agent-a&inbox=true", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Lease overridden: pr:3848") {
+		t.Fatalf("expected override notification in agent-a inbox: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Send broadcast message via POST /api/messages and ack via POST /api/messages/ack
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/messages", strings.NewReader(`{"to_agent_id":"*","priority":"high","repo":"org/alpha","subject":"Freeze","body":"Rebase before pushing"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/messages code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var sent coord.MessageRecord
+	if err := json.Unmarshal(rec.Body.Bytes(), &sent); err != nil || !sent.Broadcast || sent.FromAgentID != "owner" {
+		t.Fatalf("unexpected sent message: %+v err=%v", sent, err)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/messages/ack", strings.NewReader(`{"agent_id":"agent-b","message_id":"`+sent.ID+`"}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), sent.ID) {
+		t.Fatalf("POST /api/messages/ack code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Unified GET /api/activity
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/activity?repo=org/alpha", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"pr:3848"`) || !strings.Contains(rec.Body.String(), "Dashboard test turn") {
+		t.Fatalf("GET /api/activity code=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestStandaloneDashboardHandler(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{DataDir: filepath.Join(tmp, "mem")}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	memSvc := memory.NewService(st)
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+
+	if _, err := coordSvc.RecordTurn(context.Background(), coord.TurnInput{
+		AgentID:   "solo-agent",
+		SessionID: "s1",
+		Status:    "working",
+		Summary:   "Standalone turn",
+	}); err != nil {
+		t.Fatalf("RecordTurn: %v", err)
+	}
+	if _, err := coordSvc.AcquireLease(context.Background(), coord.AcquireLeaseInput{
+		Resource: "issue:99",
+		AgentID:  "solo-agent",
+		TTLSec:   120,
+	}); err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+
+	h := NewStandalone(memSvc, coordSvc)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/dashboard", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"mode":"memory-serve"`) || !strings.Contains(rec.Body.String(), `"issue:99"`) {
+		t.Fatalf("standalone GET /api/dashboard code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/activity", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Standalone turn") {
+		t.Fatalf("standalone GET /api/activity code=%d body=%s", rec.Code, rec.Body.String())
 	}
 }

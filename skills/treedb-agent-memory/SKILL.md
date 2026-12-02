@@ -1,10 +1,10 @@
 ---
 name: treedb-agent-memory
-description: "Use TreeDB (treedb-repo-mcp) as your persistent agent memory, knowledge graph, and scoped handoff brain. Activate at task start to recall verified repo invariants via memory_pack, whenever discovering timeless architecture facts/gotchas to retain them with linked_paths and [STALE CODE] drift checks, and when compacting context or handing off an active bug/incident using namespace-scoped memory_handoff -> memory_pack."
+description: "Use TreeDB (treedb-repo-mcp) as your persistent agent memory, knowledge graph, scoped handoff brain, and multi-agent coordination bus. Activate at task start to recall verified repo invariants via memory_pack and check peer activity via agent_activity, whenever discovering timeless architecture facts/gotchas to retain them with linked_paths and [STALE CODE] drift checks, when compacting context or handing off via memory_handoff -> memory_pack, and when coordinating across parallel agents with agent_message and optional heartbeat agent_lease."
 ---
 <!-- treedb-managed-skill: v1 -->
 
-# TreeDB Scoped & Drift-Checked Agent Memory
+# TreeDB Scoped & Drift-Checked Agent Memory + Multi-Agent Coordination
 
 Use TreeDB's embedded bi-temporal `agent_memories` collection and `<1 ms` `memory_edges` graph (inside `treedb-repo-mcp`) so coding agents retain verified engineering knowledge and execute clean context-compaction handoffs without external databases or bloated `AGENTS.md`/`CLAUDE.md` files.
 
@@ -61,3 +61,18 @@ Before compacting context, ending a session, or handing off an active investigat
 ```
 
 The fresh-context continuation then calls `memory_pack` with the same `namespace`/`branch` (`max_tokens: 600–1200`) to resume immediately without re-reading raw logs or grep dumps.
+
+### 4. Multi-Agent Coordination: Activity, Messaging & Optional Heartbeat Leases
+
+When multiple agents may work on the same repository, PR, or incident in parallel, use TreeDB's built-in coordination tools (backed by the same TreeDB store — works in both full `treedb-repo-mcp` and standalone `memory-serve`, and visible live in `/dashboard`):
+
+1. **Discover active peers (`agent_activity`):**
+   - Call `agent_activity(repo="<owner/repo>", agent_id="<your-agent-id>")` before claiming work to see active sessions, recent turns (`register_turn`), active/stale leases, and your unread inbox count in one call.
+2. **Direct & broadcast messaging (`agent_message`):**
+   - Send updates, review requests, or blocker alerts via `agent_message(action="send", from_agent_id="<you>", to_agent_id="<peer>" | "*", repo=..., task_ref=..., priority="normal"|"high"|"urgent", subject=..., body=...)`.
+   - Poll your unread inbox with `agent_message(action="inbox", agent_id="<you>")` and acknowledge handled items via `agent_message(action="ack", agent_id="<you>", message_ids=[...])`.
+3. **Optional cooperative heartbeat leases (`agent_lease`):**
+   - **Claim before editing shared work:** `agent_lease(action="acquire", resource="pr:3848", repo="<owner/repo>", agent_id="<you>", branch=..., owned_paths=["internal/foo/"], summary="...", ttl_sec=300)`. TreeDB checks both exact resource collisions and `owned_paths` prefix overlaps, and assigns a monotonic `fence_token`.
+   - **Heartbeat regularly:** Renew before `ttl_sec` elapses with `agent_lease(action="heartbeat", resource="pr:3848", agent_id="<you>", lease_id=...)`. If heartbeats stop past TTL, the lease automatically transitions to `stale` so peers can safely take over.
+   - **Release cleanly:** Call `agent_lease(action="release", resource="pr:3848", agent_id="<you>", head_sha=..., reason="PR merged")` when done.
+   - **Audited override / retire:** If a lease is `stale`, `acquire` or `override` takes over automatically (incrementing `fence_token`). Overriding an **active** lease requires `action="override"` with `force=true` and an explicit `reason` (or `release_only=true` to retire without acquiring); TreeDB records the override in `override_history` and automatically sends an `urgent` notification message to the displaced holder's inbox.

@@ -1,0 +1,289 @@
+package coord
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	treedb "github.com/snissn/gomap/TreeDB"
+	"github.com/snissn/gomap/TreeDB/collections"
+)
+
+func openTestCoord(t *testing.T) (*Service, func()) {
+	t.Helper()
+	dbDir := filepath.Join(t.TempDir(), "db")
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open treedb: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	svc, err := OpenOnManager(mgr, func() error {
+		if err := mgr.FlushAll(); err != nil {
+			return err
+		}
+		return backend.Checkpoint()
+	}, false)
+	if err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("OpenOnManager: %v", err)
+	}
+	cleanup := func() {
+		_ = mgr.FlushAll()
+		_ = backend.Checkpoint()
+		_ = mgr.Close()
+		_ = closeFn()
+	}
+	return svc, cleanup
+}
+
+func TestLeaseLifecycleHeartbeatStaleTakeoverAndOverride(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	now := time.Date(2026, 12, 1, 20, 0, 0, 0, time.UTC)
+	svc.SetNowFunc(func() time.Time { return now })
+	ctx := context.Background()
+
+	// 1. Agent A acquires lease on PR 3848.
+	resA, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "snissn/gomap#PR-3848",
+		Repo:       "snissn/gomap",
+		AgentID:    "agent-a",
+		SessionID:  "sess-1",
+		Branch:     "feat/pr-3848",
+		TaskRef:    "PR#3848",
+		Summary:    "Implementing flush optimization",
+		OwnedPaths: []string{"TreeDB/db/flush.go", "TreeDB/caching"},
+		TTLSec:     120,
+	})
+	if err != nil || !resA.OK || !resA.Acquired || resA.Lease == nil || resA.Lease.FenceToken != 1 {
+		t.Fatalf("acquire A failed: res=%+v err=%v", resA, err)
+	}
+
+	// 2. Agent B fails to acquire the same resource while active.
+	resB, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource: "snissn/gomap#PR-3848",
+		Repo:     "snissn/gomap",
+		AgentID:  "agent-b",
+		Summary:  "Trying to work on PR 3848",
+	})
+	if err != nil || resB.Acquired || resB.Conflict != "ACTIVE_LEASE_HELD" || resB.CurrentHolder == nil {
+		t.Fatalf("expected ACTIVE_LEASE_HELD for B, got res=%+v err=%v", resB, err)
+	}
+
+	// 3. Agent B also gets blocked on overlapping owned_paths in the same repo.
+	resPath, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "snissn/gomap#PR-3900",
+		Repo:       "snissn/gomap",
+		AgentID:    "agent-b",
+		OwnedPaths: []string{"TreeDB/caching/memtable.go"},
+	})
+	if err != nil || resPath.Acquired || resPath.Conflict != "OVERLAPPING_PATH_LEASE" || len(resPath.ConflictingLeases) != 1 {
+		t.Fatalf("expected OVERLAPPING_PATH_LEASE, got res=%+v err=%v", resPath, err)
+	}
+
+	// 4. Agent A heartbeats after 60s -> extends expiry and increments heartbeat count.
+	now = now.Add(60 * time.Second)
+	hb, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+		Resource: "snissn/gomap#PR-3848",
+		AgentID:  "agent-a",
+		LeaseID:  resA.Lease.LeaseID,
+		Summary:  "Running benchmarks",
+	})
+	if err != nil || !hb.OK || !hb.Renewed || hb.Lease.HeartbeatCount != 2 || hb.Lease.ExpiresInSec != 120 {
+		t.Fatalf("heartbeat A failed: res=%+v err=%v", hb, err)
+	}
+
+	// 5. Override on active lease without force=true is safely rejected.
+	ovNoForce, err := svc.OverrideLease(ctx, OverrideLeaseInput{
+		Resource: "snissn/gomap#PR-3848",
+		AgentID:  "agent-b",
+		Reason:   "Taking over urgently",
+		Force:    false,
+	})
+	if err != nil || ovNoForce.Overridden || ovNoForce.Conflict != "OVERRIDE_REQUIRES_FORCE" {
+		t.Fatalf("expected OVERRIDE_REQUIRES_FORCE, got res=%+v err=%v", ovNoForce, err)
+	}
+
+	// 6. Explicit forced override succeeds, bumps fence token, audits reason, and messages agent-a.
+	ovForce, err := svc.OverrideLease(ctx, OverrideLeaseInput{
+		Resource: "snissn/gomap#PR-3848",
+		AgentID:  "agent-b",
+		Reason:   "Owner reassigned PR 3848 to agent-b",
+		Force:    true,
+		TTLSec:   90,
+	})
+	if err != nil || !ovForce.OK || !ovForce.Overridden || !ovForce.Acquired || ovForce.Lease.FenceToken != 2 || len(ovForce.Lease.OverrideHistory) != 1 {
+		t.Fatalf("forced override failed: res=%+v err=%v", ovForce, err)
+	}
+
+	// Old holder's heartbeat now fails with LEASE_SUPERSEDED and reports the unread urgent message!
+	hbStale, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+		Resource: "snissn/gomap#PR-3848",
+		AgentID:  "agent-a",
+		LeaseID:  resA.Lease.LeaseID,
+	})
+	if err != nil || hbStale.OK || hbStale.Conflict != "LEASE_SUPERSEDED" || hbStale.UnreadMessages != 1 {
+		t.Fatalf("expected LEASE_SUPERSEDED + 1 unread message for agent-a, got res=%+v err=%v", hbStale, err)
+	}
+
+	// 7. Advance clock past B's 90s TTL -> lease goes stale -> Agent C can take over without force.
+	now = now.Add(120 * time.Second)
+	inspected, err := svc.InspectLease(ctx, "snissn/gomap#PR-3848")
+	if err != nil || inspected == nil || inspected.State != "stale" || !inspected.IsStale {
+		t.Fatalf("expected stale lease after TTL, got %+v err=%v", inspected, err)
+	}
+
+	resC, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource: "snissn/gomap#PR-3848",
+		Repo:     "snissn/gomap",
+		AgentID:  "agent-c",
+		Summary:  "Resuming after agent-b went stale",
+	})
+	if err != nil || !resC.OK || !resC.Acquired || !resC.TookOverStale || resC.PreviousHolder != "agent-b" || resC.Lease.FenceToken != 3 {
+		t.Fatalf("expected stale takeover by C, got res=%+v err=%v", resC, err)
+	}
+
+	// 8. Clean release by C.
+	rel, err := svc.ReleaseLease(ctx, ReleaseLeaseInput{
+		Resource: "snissn/gomap#PR-3848",
+		AgentID:  "agent-c",
+		LeaseID:  resC.Lease.LeaseID,
+		Reason:   "PR 3848 merged",
+		HeadSHA:  "abc1234",
+	})
+	if err != nil || !rel.OK || !rel.Released || rel.Lease.State != "released" {
+		t.Fatalf("release C failed: res=%+v err=%v", rel, err)
+	}
+}
+
+func TestMessagingBroadcastAckAndSecretGate(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// Secret scanning blocks credentials in message body.
+	if _, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "agent-a",
+		ToAgentID:   "agent-b",
+		Body:        "Here is my token ghp_1234567890abcdefghijklmnopqrstuvwxyz1234",
+	}); err == nil {
+		t.Fatalf("expected secret scanner to reject GitHub token in agent message")
+	}
+
+	// Direct message + broadcast message.
+	m1, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "agent-a",
+		ToAgentID:   "agent-b",
+		Subject:     "Rebase heads-up",
+		Body:        "Just merged PR 3848; rebase before pushing.",
+		Repo:        "snissn/gomap",
+		TaskRef:     "PR#3848",
+		Priority:    "high",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage direct: %v", err)
+	}
+	m2, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "agent-a",
+		ToAgentID:   "*",
+		Subject:     "Fleet freeze",
+		Body:        "Hold benchmark runs on host185 for 10m.",
+	})
+	if err != nil || !m2.Broadcast {
+		t.Fatalf("SendMessage broadcast: %+v err=%v", m2, err)
+	}
+
+	// Agent B sees both unread; Agent C sees only the broadcast.
+	inboxB, err := svc.Inbox(ctx, InboxOptions{AgentID: "agent-b"})
+	if err != nil || inboxB.UnreadCount != 2 || len(inboxB.Messages) != 2 {
+		t.Fatalf("unexpected inboxB: %+v err=%v", inboxB, err)
+	}
+	inboxC, err := svc.Inbox(ctx, InboxOptions{AgentID: "agent-c"})
+	if err != nil || inboxC.UnreadCount != 1 || len(inboxC.Messages) != 1 || inboxC.Messages[0].ID != m2.ID {
+		t.Fatalf("unexpected inboxC: %+v err=%v", inboxC, err)
+	}
+
+	// Acking broadcast for B leaves it unread for C.
+	ackB, err := svc.AckMessages(ctx, AckInput{AgentID: "agent-b", MessageIDs: []string{m1.ID, m2.ID}})
+	if err != nil || len(ackB.Acked) != 2 {
+		t.Fatalf("AckMessages B: %+v err=%v", ackB, err)
+	}
+	inboxB2, _ := svc.Inbox(ctx, InboxOptions{AgentID: "agent-b"})
+	if inboxB2.UnreadCount != 0 || len(inboxB2.Messages) != 0 {
+		t.Fatalf("expected 0 unread for B after ack, got %+v", inboxB2)
+	}
+	inboxC2, _ := svc.Inbox(ctx, InboxOptions{AgentID: "agent-c"})
+	if inboxC2.UnreadCount != 1 || !strings.Contains(inboxC2.Messages[0].Body, "host185") {
+		t.Fatalf("expected broadcast still unread for C, got %+v", inboxC2)
+	}
+}
+
+func TestLeaseRenewalPathConflictRejected(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// Two agents acquire disjoint resources and disjoint paths in the same repo.
+	resA, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "pr:101",
+		Repo:       "snissn/gomap",
+		AgentID:    "agent-a",
+		OwnedPaths: []string{"TreeDB/db/"},
+		TTLSec:     120,
+	})
+	if err != nil || !resA.OK || !resA.Acquired {
+		t.Fatalf("acquire A: %+v err=%v", resA, err)
+	}
+	resB, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "pr:102",
+		Repo:       "snissn/gomap",
+		AgentID:    "agent-b",
+		OwnedPaths: []string{"TreeDB/node/"},
+		TTLSec:     120,
+	})
+	if err != nil || !resB.OK || !resB.Acquired {
+		t.Fatalf("acquire B: %+v err=%v", resB, err)
+	}
+
+	// Agent B tries to expand owned_paths over Agent A's path via HeartbeatLease -> rejected!
+	hbConflict, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+		Resource:   "pr:102",
+		AgentID:    "agent-b",
+		LeaseID:    resB.Lease.LeaseID,
+		OwnedPaths: []string{"TreeDB/node/", "TreeDB/db/flush.go"},
+	})
+	if err != nil || hbConflict.OK || hbConflict.Conflict != "OVERLAPPING_PATH_LEASE" || len(hbConflict.ConflictingLeases) != 1 {
+		t.Fatalf("expected HeartbeatLease path conflict, got %+v err=%v", hbConflict, err)
+	}
+
+	// Agent B tries to expand owned_paths over Agent A's path via same-holder AcquireLease -> rejected!
+	acqConflict, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "pr:102",
+		Repo:       "snissn/gomap",
+		AgentID:    "agent-b",
+		OwnedPaths: []string{"TreeDB/"},
+		TTLSec:     120,
+	})
+	if err != nil || acqConflict.OK || acqConflict.Conflict != "OVERLAPPING_PATH_LEASE" || len(acqConflict.ConflictingLeases) != 1 {
+		t.Fatalf("expected same-holder AcquireLease path conflict, got %+v err=%v", acqConflict, err)
+	}
+
+	// Disjoint heartbeat renewal still succeeds and preserves original non-conflicting paths.
+	hbOK, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+		Resource:   "pr:102",
+		AgentID:    "agent-b",
+		LeaseID:    resB.Lease.LeaseID,
+		OwnedPaths: []string{"TreeDB/node/", "TreeDB/caching/"},
+	})
+	if err != nil || !hbOK.OK || !hbOK.Renewed {
+		t.Fatalf("expected disjoint HeartbeatLease renewal to succeed, got %+v err=%v", hbOK, err)
+	}
+}

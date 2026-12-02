@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -40,6 +41,24 @@ type (
 	ConsolidateAction   = memory.ConsolidateAction
 	PromotionCandidate  = memory.PromotionCandidate
 	ConsolidateResponse = memory.ConsolidateResponse
+
+	// Agent coordination (activity, messaging, and optional heartbeat leases).
+	SendMessageInput    = coord.SendMessageInput
+	MessageRecord       = coord.MessageRecord
+	InboxOptions        = coord.InboxOptions
+	InboxResponse       = coord.InboxResponse
+	AckInput            = coord.AckInput
+	AckResult           = coord.AckResult
+	AcquireLeaseInput   = coord.AcquireLeaseInput
+	HeartbeatLeaseInput = coord.HeartbeatLeaseInput
+	ReleaseLeaseInput   = coord.ReleaseLeaseInput
+	OverrideLeaseInput  = coord.OverrideLeaseInput
+	LeaseFilter         = coord.LeaseFilter
+	LeaseRecord         = coord.LeaseRecord
+	LeaseResult         = coord.LeaseResult
+	CoordTurnInput      = coord.TurnInput
+	CoordTurnRecord     = coord.TurnRecord
+	SessionSummary      = coord.SessionSummary
 )
 
 // Options configures an embedded TreeDB Agentic Memory Engine.
@@ -56,10 +75,11 @@ type Options struct {
 	ReadOnly bool
 }
 
-// Engine is a self-contained embedded TreeDB Agentic Memory instance.
+// Engine is a self-contained embedded TreeDB Agentic Memory + Coordination instance.
 type Engine struct {
 	store *store.Store
 	svc   *memory.Service
+	coord *coord.Service
 	mcp   *mcpserver.Server
 }
 
@@ -87,10 +107,16 @@ func Open(opts Options) (*Engine, error) {
 		return nil, fmt.Errorf("agentmemory: open store: %w", err)
 	}
 	svc := memory.NewService(st)
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, opts.ReadOnly)
+	if err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("agentmemory: open coord: %w", err)
+	}
 	return &Engine{
 		store: st,
 		svc:   svc,
-		mcp:   mcpserver.NewMemoryOnly(st, svc),
+		coord: coordSvc,
+		mcp:   mcpserver.NewMemoryOnlyWithCoord(st, svc, coordSvc),
 	}, nil
 }
 
@@ -151,4 +177,50 @@ func (e *Engine) Pack(ctx context.Context, opts PackOptions) (PackResponse, erro
 
 func (e *Engine) Consolidate(ctx context.Context, opts ConsolidateOptions) (ConsolidateResponse, error) {
 	return e.svc.Consolidate(ctx, opts)
+}
+
+// Service returns the underlying memory.Service (for dashboard or advanced wiring).
+func (e *Engine) MemoryService() *memory.Service { return e.svc }
+
+// CoordService returns the underlying coordination service (activity, messaging, leases).
+func (e *Engine) CoordService() *coord.Service { return e.coord }
+
+func (e *Engine) SendMessage(ctx context.Context, in SendMessageInput) (MessageRecord, error) {
+	return e.coord.SendMessage(ctx, in)
+}
+
+func (e *Engine) Inbox(ctx context.Context, opts InboxOptions) (InboxResponse, error) {
+	return e.coord.Inbox(ctx, opts)
+}
+
+func (e *Engine) AckMessages(ctx context.Context, in AckInput) (AckResult, error) {
+	return e.coord.AckMessages(ctx, in)
+}
+
+func (e *Engine) AcquireLease(ctx context.Context, in AcquireLeaseInput) (LeaseResult, error) {
+	return e.coord.AcquireLease(ctx, in)
+}
+
+func (e *Engine) HeartbeatLease(ctx context.Context, in HeartbeatLeaseInput) (LeaseResult, error) {
+	return e.coord.HeartbeatLease(ctx, in)
+}
+
+func (e *Engine) ReleaseLease(ctx context.Context, in ReleaseLeaseInput) (LeaseResult, error) {
+	return e.coord.ReleaseLease(ctx, in)
+}
+
+func (e *Engine) OverrideLease(ctx context.Context, in OverrideLeaseInput) (LeaseResult, error) {
+	return e.coord.OverrideLease(ctx, in)
+}
+
+func (e *Engine) InspectLease(ctx context.Context, resource string) (*LeaseRecord, error) {
+	return e.coord.InspectLease(ctx, resource)
+}
+
+func (e *Engine) ListLeases(ctx context.Context, filter LeaseFilter) []LeaseRecord {
+	return e.coord.ListLeases(ctx, filter)
+}
+
+func (e *Engine) RecordTurn(ctx context.Context, in CoordTurnInput) (CoordTurnRecord, error) {
+	return e.coord.RecordTurn(ctx, in)
 }
