@@ -6,24 +6,32 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/skills"
 )
 
-const setupDirectiveHeader = "## TreeDB MCP Search & Memory Directive"
+const (
+	setupDirectiveHeader = "## TreeDB MCP Search & Memory Directive"
+	setupDirectiveStart  = "<!-- treedb-directive:start -->"
+	setupDirectiveEnd    = "<!-- treedb-directive:end -->"
+)
 
 func buildSetupDirective(httpURL string) string {
 	endpointNote := "the local `treedb` MCP server"
 	if strings.TrimSpace(httpURL) != "" {
 		endpointNote = fmt.Sprintf("the `treedb` MCP server (`%s`)", strings.TrimSpace(httpURL))
 	}
-	return setupDirectiveHeader + "\n\n" +
+	return setupDirectiveStart + "\n" +
+		setupDirectiveHeader + "\n\n" +
 		"- For ANY registered or GitHub repository, **prefer " + endpointNote + "** BEFORE running slow recursive local `grep`/`rg` scans or GitHub API pagination.\n" +
 		"- Start by calling `list_repos` (and `register_repo(github_repo=\"owner/repo\", pinned=false, wait_lexical_sec=15)` if a needed GitHub repo is not mounted).\n" +
-		"- Prefer `find_symbol(defs_only=true, include_body=true)` for symbol definitions, `search_code(response_mode=\"passage\")` for code/docs, `phrase_search` for exact strings/errors, and `search_github(exclude_bots=true)` + `get_github_thread` for issues/PRs. Pass `ref=\"HEAD\"` for commit-exact verification.\n" +
+		"- Prefer `find_symbol(defs_only=true, include_body=true)` for symbol definitions, `code_graph(symbol=..., mode=\"summary\"|\"callers\"|\"callees\"|\"blast_radius\"|\"call_path\")` for AST call-graph / impact traversal, `search_code(response_mode=\"passage\")` for code/docs, `phrase_search` for exact strings/errors, `get_file_context` for targeted line windows, and `search_github(exclude_bots=true)` + `get_github_thread` for issues/PRs. Pass `ref=\"HEAD\"` for commit-exact verification.\n" +
 		"- **When NOT to use remote MCP:** Do not rely on a remote/shared MCP server for uncommitted local working-tree edits, untracked files, or unpushed commits (remote mirrors only index pushed git commits) or for reading exact lines of a single local file you already have open for editing — use local file reads directly (or run a local stdio daemon with `fsnotify` for live dirty-tree indexing).\n" +
-		"- Use embedded Agentic Memory across sessions: `memory_pack` at task start, `memory_retain` (with `linked_paths`/`linked_symbols`) for durable decisions/gotchas (verify recalled claims against code), `memory_handoff` at session end, and `register_turn` at milestones.\n"
+		"- Use embedded Agentic Memory the right way: call `memory_pack` at task start, `memory_retain` (with `linked_paths`/`linked_symbols`) for timeless repo invariants/decisions (verify `[STALE CODE]` warnings against `HEAD`), and scope active bug/incident handoffs (`memory_handoff` → `memory_pack`) to the current branch or `namespace=\"incident:<id>\"` when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents).\n" +
+		setupDirectiveEnd + "\n"
 }
 
 func runSetup(args []string) error {
@@ -31,7 +39,9 @@ func runSetup(args []string) error {
 	clientSel := fs.String("client", "auto", "Target client(s): auto, all, antigravity, codex, claude, cursor (comma-separated allowed)")
 	httpURL := fs.String("url", "", "Optional Streamable HTTP MCP URL (e.g. http://192.168.0.185:7337/mcp); omit for local stdio auto-start")
 	cfgPath := fs.String("config", "~/.config/treedb-mcp/repos.toml", "Multi-repo registry path passed to stdio `treedb-repo-mcp mcp --config`")
-	noDirective := fs.Bool("no-directive", false, "Skip adding the TreeDB MCP directive to GEMINI.md / AGENTS.md / CLAUDE.md")
+	noDirective := fs.Bool("no-directive", false, "Skip adding the TreeDB MCP directive to GEMINI.md / AGENTS.md / CLAUDE.md / Cursor rules")
+	noSkills := fs.Bool("no-skills", false, "Skip installing bundled treedb-repo-mcp-search & treedb-agent-memory skills")
+	forceSkills := fs.Bool("force-skills", false, "Overwrite existing user-customized SKILL.md files with bundled TreeDB skills")
 	dryRun := fs.Bool("dry-run", false, "Print planned configuration changes without writing files")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -67,6 +77,11 @@ func runSetup(args []string) error {
 					return err
 				}
 			}
+			if !*noSkills {
+				if err := installBundledSkills(filepath.Join(home, ".gemini", "skills"), *forceSkills, *dryRun); err != nil {
+					return err
+				}
+			}
 		case "codex":
 			p := filepath.Join(home, ".codex", "config.toml")
 			if err := upsertCodexTOMLMCP(p, url, regArg, *dryRun); err != nil {
@@ -74,6 +89,11 @@ func runSetup(args []string) error {
 			}
 			if !*noDirective {
 				if err := ensureDirectiveFile(filepath.Join(home, ".codex", "AGENTS.md"), directive, *dryRun); err != nil {
+					return err
+				}
+			}
+			if !*noSkills {
+				if err := installBundledSkills(filepath.Join(home, ".codex", "skills"), *forceSkills, *dryRun); err != nil {
 					return err
 				}
 			}
@@ -88,11 +108,21 @@ func runSetup(args []string) error {
 					return err
 				}
 			}
+			if !*noSkills {
+				if err := installBundledSkills(filepath.Join(home, ".claude", "skills"), *forceSkills, *dryRun); err != nil {
+					return err
+				}
+			}
 		case "cursor":
 			p := filepath.Join(home, ".cursor", "mcp.json")
 			entry := jsonMCPEntry(url, regArg, false)
 			if err := upsertJSONMCPServer(p, "treedb", entry, *dryRun); err != nil {
 				return err
+			}
+			if !*noDirective {
+				if err := ensureCursorRuleFile(filepath.Join(home, ".cursor", "rules", "treedb.mdc"), directive, *dryRun); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -269,17 +299,114 @@ func upsertCodexTOMLMCP(path, httpURL, cfgPath string, dryRun bool) error {
 	return nil
 }
 
+func installBundledSkills(skillsDir string, force, dryRun bool) error {
+	bundled := skills.BundledSkills()
+	names := make([]string, 0, len(bundled))
+	for name := range bundled {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		dst := filepath.Join(skillsDir, name, "SKILL.md")
+		content := bundled[name]
+		if existing, err := os.ReadFile(dst); err == nil {
+			if !force && !strings.Contains(string(existing), skills.ManagedSkillMarker) {
+				if dryRun {
+					fmt.Printf("[dry-run] preserve custom skill %s (pass --force-skills to overwrite)\n", dst)
+				} else {
+					fmt.Printf("  preserved custom skill %s (pass --force-skills to overwrite)\n", dst)
+				}
+				continue
+			}
+			if string(existing) == content {
+				continue
+			}
+		}
+		if dryRun {
+			fmt.Printf("[dry-run] install skill %s -> %s\n", name, dst)
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {
+			return err
+		}
+		fmt.Printf("  installed skill %s -> %s\n", name, dst)
+	}
+	return nil
+}
+
+func ensureCursorRuleFile(path, directive string, dryRun bool) error {
+	content := "---\ndescription: TreeDB MCP commit-exact code search, AST call graph, and scoped agent memory\nalwaysApply: true\n---\n\n" + directive
+	if existing, err := os.ReadFile(path); err == nil && string(existing) == content {
+		return nil
+	}
+	if dryRun {
+		fmt.Printf("[dry-run] write Cursor rule %s\n", path)
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("  wrote Cursor rule %s\n", path)
+	return nil
+}
+
 func ensureDirectiveFile(path, directive string, dryRun bool) error {
 	existing := ""
 	if raw, err := os.ReadFile(path); err == nil {
 		existing = string(raw)
 	}
-	if strings.Contains(existing, setupDirectiveHeader) || strings.Contains(existing, "## TreeDB Multi-Repo MCP & Agentic Memory Directive") {
+	// Preserve custom multi-repo fleet directives verbatim.
+	if strings.Contains(existing, "## TreeDB Multi-Repo MCP & Agentic Memory Directive") {
 		if dryRun {
-			fmt.Printf("[dry-run] directive already present in %s\n", path)
+			fmt.Printf("[dry-run] custom fleet directive already present in %s\n", path)
 		} else {
-			fmt.Printf("  directive already present in %s\n", path)
+			fmt.Printf("  custom fleet directive already present in %s\n", path)
 		}
+		return nil
+	}
+	// Idempotently replace managed directive block (with or without explicit markers).
+	if sIdx := strings.Index(existing, setupDirectiveStart); sIdx >= 0 {
+		if eIdx := strings.Index(existing[sIdx:], setupDirectiveEnd); eIdx >= 0 {
+			endPos := sIdx + eIdx + len(setupDirectiveEnd)
+			if endPos < len(existing) && existing[endPos] == '\n' {
+				endPos++
+			}
+			updated := existing[:sIdx] + directive + existing[endPos:]
+			if updated == existing {
+				return nil
+			}
+			if dryRun {
+				fmt.Printf("[dry-run] update TreeDB directive in %s\n", path)
+				return nil
+			}
+			if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+				return err
+			}
+			fmt.Printf("  updated TreeDB directive in %s\n", path)
+			return nil
+		}
+	}
+	if hIdx := strings.Index(existing, setupDirectiveHeader); hIdx >= 0 {
+		rest := existing[hIdx+len(setupDirectiveHeader):]
+		endPos := len(existing)
+		if nextH := strings.Index(rest, "\n## "); nextH >= 0 {
+			endPos = hIdx + len(setupDirectiveHeader) + nextH + 1
+		}
+		updated := existing[:hIdx] + directive + existing[endPos:]
+		if dryRun {
+			fmt.Printf("[dry-run] upgrade legacy TreeDB directive in %s\n", path)
+			return nil
+		}
+		if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+			return err
+		}
+		fmt.Printf("  upgraded legacy TreeDB directive in %s\n", path)
 		return nil
 	}
 	if dryRun {

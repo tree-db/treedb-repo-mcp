@@ -381,7 +381,8 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       promptSnippet:
         "treedb_search: Commit-pinned BM25F/hybrid search over repo code, docs, and GitHub issues/PRs (auto-pins git HEAD).",
       promptGuidelines: [
-        "Prefer treedb_find_symbol for locating function/type definitions and treedb_search (passage mode) before reading full files.",
+        "Prefer treedb_find_symbol for locating function/type definitions, treedb_code_graph for callers/callees/blast_radius/call_path, and treedb_search (passage mode) before reading full files.",
+        "Scope active issue/incident debugging handoffs via treedb_memory_handoff -> treedb_memory_pack using the current branch or namespace=\"incident:<id>\" when compacting context or handing off.",
         "Pass ref=\"\" only if you explicitly want unpinned index search; otherwise HEAD is verified automatically.",
       ],
       executionMode: "parallel",
@@ -627,7 +628,105 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       },
     });
 
-    // 8. Freshness & health status
+    // 8. AST call-graph & blast-radius traversal
+    pi.registerTool({
+      name: "treedb_code_graph",
+      label: "TreeDB Code Graph",
+      description:
+        "AST call-graph traversal (summary, callers, callees, blast_radius, call_path) backed by TreeDB with automatic HEAD commit pinning.",
+      promptSnippet:
+        "treedb_code_graph: Sub-millisecond commit-pinned AST callers, callees, blast_radius, and call_path traversal.",
+      executionMode: "parallel",
+      parameters: Type.Object({
+        symbol: Type.String({ description: "Source symbol name." }),
+        mode: Type.Union([
+          Type.Literal("summary"),
+          Type.Literal("callers"),
+          Type.Literal("callees"),
+          Type.Literal("blast_radius"),
+          Type.Literal("call_path"),
+        ]),
+        target: Type.Optional(Type.String({ description: "Target symbol name (required for call_path)." })),
+        depth: Type.Optional(Type.Integer({ minimum: 1, maximum: 6 })),
+        include_tests: Type.Optional(Type.Boolean()),
+        top_k: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
+        repo: Type.Optional(Type.String()),
+        ref: Type.Optional(Type.String()),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        return invokeMcp({
+          piToolName: "treedb_code_graph",
+          mcpToolName: "code_graph",
+          args: params,
+          ctx,
+          signal,
+          supportsRef: true,
+          supportsSingleRepoAutoSelect: true,
+        });
+      },
+    });
+
+    // 9. Token-budgeted cold-start / post-compaction memory pack
+    pi.registerTool({
+      name: "treedb_memory_pack",
+      label: "TreeDB Memory Pack",
+      description:
+        "Recall active branch or incident-scoped handoff plus top hybrid memories and 1-hop graph context inside a strict token budget.",
+      promptSnippet:
+        "treedb_memory_pack: Token-budgeted recall of active scoped handoff and code-linked memories.",
+      executionMode: "parallel",
+      parameters: Type.Object({
+        query: Type.String({ description: "Concise task topic or error signature." }),
+        repo: Type.Optional(Type.String()),
+        namespace: Type.Optional(Type.String({ description: "Optional scope (e.g. incident:<id>)." })),
+        branch: Type.Optional(Type.String({ description: "Branch or scoped handoff key." })),
+        max_tokens: Type.Optional(Type.Integer({ minimum: 100, maximum: 8000 })),
+        ref: Type.Optional(Type.String()),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        return invokeMcp({
+          piToolName: "treedb_memory_pack",
+          mcpToolName: "memory_pack",
+          args: params,
+          ctx,
+          signal,
+          supportsRef: true,
+          supportsSingleRepoAutoSelect: true,
+        });
+      },
+    });
+
+    // 10. Scoped branch/incident session handoff
+    pi.registerTool({
+      name: "treedb_memory_handoff",
+      label: "TreeDB Memory Handoff",
+      description:
+        "Persist a compact, scoped working-memory handoff for the current branch or incident namespace before compacting context or ending a session.",
+      promptSnippet:
+        "treedb_memory_handoff: Save a scoped branch/incident handoff for fresh-context continuation.",
+      executionMode: "parallel",
+      parameters: Type.Object({
+        summary: Type.String({ description: "Concise verified status, suspect files/symbols, and key evidence." }),
+        repo: Type.Optional(Type.String()),
+        namespace: Type.Optional(Type.String({ description: "Optional scope (e.g. incident:<id>)." })),
+        branch: Type.Optional(Type.String({ description: "Branch or incident handoff key." })),
+        completed: Type.Optional(Type.Array(Type.String())),
+        next_steps: Type.Optional(Type.Array(Type.String())),
+        linked_paths: Type.Optional(Type.Array(Type.String())),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        return invokeMcp({
+          piToolName: "treedb_memory_handoff",
+          mcpToolName: "memory_handoff",
+          args: params,
+          ctx,
+          signal,
+          supportsSingleRepoAutoSelect: true,
+        });
+      },
+    });
+
+    // 11. Freshness & health status
     pi.registerTool({
       name: "treedb_status",
       label: "TreeDB Status",

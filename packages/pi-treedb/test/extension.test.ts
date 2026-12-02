@@ -313,7 +313,10 @@ test("extension auto-pins HEAD ref, caches first-turn memories, refreshes on com
       },
     })(harness.pi);
 
-    assert.equal(harness.tools.size, 8);
+    assert.equal(harness.tools.size, 11);
+    assert.ok(harness.tools.has("treedb_code_graph"));
+    assert.ok(harness.tools.has("treedb_memory_pack"));
+    assert.ok(harness.tools.has("treedb_memory_handoff"));
     assert.ok(harness.commands.has("treedb-stats"));
     assert.ok(harness.commands.has("treedb-status"));
     assert.ok(harness.commands.has("treedb-refresh"));

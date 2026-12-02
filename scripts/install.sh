@@ -9,6 +9,7 @@
 #   TREEDB_MCP_REPO         GitHub owner/repo (default: snissn/treedb-repo-mcp)
 #   TREEDB_MCP_BASE_URL     Custom release download base URL (for mirrors/testing)
 #   TREEDB_MCP_SKIP_EXEC    Set to 1 to skip running `treedb-repo-mcp version` after install
+#   TREEDB_MCP_AUTO_SETUP   Set to 1 to automatically run `treedb-repo-mcp setup` (wires MCP + skills + directives)
 
 set -eu
 
@@ -17,6 +18,7 @@ INSTALL_DIR="${TREEDB_MCP_INSTALL_DIR:-${HOME}/.local/bin}"
 VERSION="${TREEDB_MCP_VERSION:-latest}"
 BASE_URL="${TREEDB_MCP_BASE_URL:-}"
 SKIP_EXEC="${TREEDB_MCP_SKIP_EXEC:-0}"
+AUTO_SETUP="${TREEDB_MCP_AUTO_SETUP:-0}"
 
 say() {
   printf '%s\n' "$*"
@@ -187,6 +189,17 @@ main() {
   say "Installed ${target_bin}"
   if [ "$SKIP_EXEC" != "1" ]; then
     "$target_bin" version || true
+  fi
+
+  if [ "$AUTO_SETUP" = "1" ] && [ "$SKIP_EXEC" != "1" ]; then
+    say ""
+    say "Running treedb-repo-mcp setup (wiring MCP + bundled search & scoped-memory skills + directives)..."
+    "$target_bin" setup || true
+  else
+    say ""
+    say "Next — configure MCP + bundled search & scoped-memory skills (recommended):"
+    say "  ${target_bin} setup"
+    say "  ${target_bin} repo add \"\$(pwd)\" && ${target_bin} sync"
   fi
 
   case ":${PATH:-}:" in

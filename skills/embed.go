@@ -1,0 +1,21 @@
+package skills
+
+import _ "embed"
+
+//go:embed treedb-repo-mcp-search/SKILL.md
+var SearchSkillMD string
+
+//go:embed treedb-agent-memory/SKILL.md
+var MemorySkillMD string
+
+// ManagedSkillMarker identifies TreeDB-managed skills that `treedb-repo-mcp setup`
+// can safely upgrade in place without clobbering user-customized skills.
+const ManagedSkillMarker = "<!-- treedb-managed-skill:"
+
+// BundledSkills returns the canonical portable skills embedded in the binary.
+func BundledSkills() map[string]string {
+	return map[string]string{
+		"treedb-repo-mcp-search": SearchSkillMD,
+		"treedb-agent-memory":    MemorySkillMD,
+	}
+}

@@ -1,6 +1,28 @@
 # TreeDB & TreeDB for Agents (treedb.dev)
 
-> Compressed copy-on-write B+Tree engine (Memtable + Command WAL + Dictionary-ZSTD outer leaves + compressed secondary, lexical text, and HNSW vector indexes + multi-node Raft + Mongo gateway) and commit-exact Model Context Protocol (MCP) server for multi-repository code search, AST symbols, GitHub history, and code-linked agent memory.
+> Compressed copy-on-write B+Tree engine (Memtable + Command WAL + Dictionary-ZSTD outer leaves + compressed secondary, lexical text, and HNSW vector indexes + multi-node Raft + Mongo gateway) and commit-exact Model Context Protocol (MCP) server for multi-repository code search, AST symbols, AST call graphs, GitHub history, and scoped code-linked agent memory.
+
+## Agent Self-Install Playbook (Run All 4 Steps — Do Not Skip Skills/Directive)
+
+Pairing `treedb-repo-mcp` with its search and scoped-memory skills is critical (in our benchmarks, adding the skills/directive lifted ORCA-Bench RCA from `65.2%` to `87.0%` and SWE-bench Verified from `50.0%` to `75.0%` vs. raw MCP alone). Always run all 4 steps:
+
+```sh
+# 1. Install the static binary (SHA-256 verified)
+curl -fsSL https://treedb.dev/install.sh | sh
+
+# 2. Wire MCP config + install bundled skills (treedb-repo-mcp-search & treedb-agent-memory)
+#    + write client directive (CLAUDE.md / AGENTS.md / GEMINI.md / .cursor/rules/treedb.mdc)
+treedb-repo-mcp setup
+
+# 3. Register and index the current workspace
+treedb-repo-mcp repo add "$(pwd)"
+treedb-repo-mcp sync
+
+# 4. Verify green health and zero commit lag
+treedb-repo-mcp repos status
+```
+
+*(Non-interactive 1-liner: `TREEDB_MCP_AUTO_SETUP=1 sh -c "$(curl -fsSL https://treedb.dev/install.sh)" && treedb-repo-mcp repo add "$(pwd)" && treedb-repo-mcp sync`.)*
 
 ## Install TreeDB for Agents (`treedb-repo-mcp`)
 
@@ -137,7 +159,7 @@ treedb-repo-mcp memory-serve --data-dir ~/.local/share/treedb-memory --http 127.
 - Call `list_repos` first (and `register_repo(github_repo="owner/repo", pinned=false, wait_lexical_sec=15)` if a needed repo is not mounted).
 - Prefer `find_symbol(defs_only=true, include_body=true)` for definitions, `code_graph(symbol=..., mode="summary"|"callers"|"callees"|"blast_radius"|"call_path")` for AST call-graph / impact traversal, `search_code(response_mode="passage")` for code/docs, `phrase_search` for exact strings, and `search_github(exclude_bots=true)` + `get_github_thread` for issues/PRs. Pass `ref="HEAD"` for commit-exact verification.
 - **When NOT to use remote MCP:** Do not rely on a remote/shared MCP server for uncommitted local edits, untracked files, or unpushed commits (remote mirrors only index pushed commits) or for exact lines of a single local file you already have open for editing — read the local file directly (or run a local stdio daemon with `fsnotify`).
-- For cross-session memory, call `memory_pack` at task start, `memory_retain` (with `linked_paths`/`linked_symbols`) for durable decisions/gotchas, `memory_handoff` at session end, and `register_turn` at milestones.
+- For cross-session memory, call `memory_pack` at task start, `memory_retain` (with `linked_paths`/`linked_symbols`) for timeless repo invariants/decisions, and scope active issue/incident debugging handoffs (`memory_handoff` → `memory_pack`) to the current branch or `namespace="incident:<id>"` when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents).
 ```
 
 ## Commit-Pinned Fail-Closed Queries (`ref`)

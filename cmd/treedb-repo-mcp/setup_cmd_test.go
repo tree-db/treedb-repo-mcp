@@ -89,4 +89,65 @@ func TestRunSetupAllClientsIdempotentAndPreservesExisting(t *testing.T) {
 	if !strings.Contains(string(codexTOML2), `url = "http://127.0.0.1:7337/mcp"`) || strings.Count(string(codexTOML2), "[mcp_servers.treedb]") != 1 {
 		t.Fatalf("unexpected codex HTTP config.toml: %s", string(codexTOML2))
 	}
+
+	// 4. Verify bundled skills installed for claude, codex, antigravity, and Cursor rule created.
+	for _, skillDir := range []string{
+		filepath.Join(home, ".gemini", "skills"),
+		filepath.Join(home, ".codex", "skills"),
+		filepath.Join(home, ".claude", "skills"),
+	} {
+		for _, sname := range []string{"treedb-repo-mcp-search", "treedb-agent-memory"} {
+			raw, err := os.ReadFile(filepath.Join(skillDir, sname, "SKILL.md"))
+			if err != nil {
+				t.Fatalf("expected bundled skill %s in %s: %v", sname, skillDir, err)
+			}
+			if !strings.Contains(string(raw), "treedb-managed-skill:") {
+				t.Fatalf("expected managed marker in %s/%s", skillDir, sname)
+			}
+		}
+	}
+	cursorRule, err := os.ReadFile(filepath.Join(home, ".cursor", "rules", "treedb.mdc"))
+	if err != nil {
+		t.Fatalf("expected Cursor rule treedb.mdc: %v", err)
+	}
+	if !strings.Contains(string(cursorRule), "alwaysApply: true") || !strings.Contains(string(cursorRule), "code_graph") {
+		t.Fatalf("unexpected Cursor rule: %s", string(cursorRule))
+	}
+}
+
+func TestRunSetupPreservesCustomSkillAndUpgradesLegacyDirective(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	customSkillPath := filepath.Join(home, ".codex", "skills", "treedb-repo-mcp-search", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(customSkillPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(customSkillPath, []byte("# Custom User Skill\nkeep custom LAN settings\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	legacyAgents := filepath.Join(home, ".codex", "AGENTS.md")
+	if err := os.WriteFile(legacyAgents, []byte("# Intro\n\n## TreeDB MCP Search & Memory Directive\n\n- old line without code_graph\n\n## Other Section\nkeep other\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runSetup([]string{"--client", "codex"}); err != nil {
+		t.Fatalf("runSetup: %v", err)
+	}
+	gotSkill, _ := os.ReadFile(customSkillPath)
+	if !strings.Contains(string(gotSkill), "keep custom LAN settings") {
+		t.Fatalf("expected custom skill preserved without --force-skills, got: %s", string(gotSkill))
+	}
+	gotAgents, _ := os.ReadFile(legacyAgents)
+	if !strings.Contains(string(gotAgents), "code_graph") || !strings.Contains(string(gotAgents), "keep other") || strings.Contains(string(gotAgents), "old line without code_graph") {
+		t.Fatalf("expected legacy directive upgraded cleanly, got: %s", string(gotAgents))
+	}
+
+	if err := runSetup([]string{"--client", "codex", "--force-skills"}); err != nil {
+		t.Fatalf("runSetup --force-skills: %v", err)
+	}
+	gotSkill2, _ := os.ReadFile(customSkillPath)
+	if !strings.Contains(string(gotSkill2), "treedb-managed-skill:") {
+		t.Fatalf("expected --force-skills to overwrite custom skill")
+	}
 }

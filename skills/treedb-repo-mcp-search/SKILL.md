@@ -1,143 +1,35 @@
 ---
 name: treedb-repo-mcp-search
-description: Proactively search, dynamically mount, and log agent turns against the multi-repo treedb-repo-mcp server (fleet default http://192.168.0.185:7337/mcp, dashboard http://192.168.0.185:7337/dashboard). ALWAYS activate when entering, researching, or answering questions about ANY GitHub repository instead of slow local grep or GitHub API pagination: check list_repos, automatically register_repo if missing (lexical+symbol search ready in seconds, GPU embeddings backfill asynchronously, unused unpinned repos auto-evict after 14d), search with repo/repos/ref and find_symbol, and report substantive turns via register_turn.
+description: "Use the local or shared treedb-repo-mcp server FIRST before running slow recursive grep/rg scans or GitHub API pagination. Covers list_repos/register_repo, AST find_symbol(defs_only=true), code_graph(callers|callees|blast_radius|call_path), passage-mode search_code, Block-Max WAND phrase_search, commit-pinned ref='HEAD' verification, and GitHub issue/PR archaeology."
 ---
+<!-- treedb-managed-skill: v1 -->
 
-# TreeDB Multi-Repo MCP Search & Proactive Repo Lifecycle
+# TreeDB Code Search & AST Call-Graph Playbook
 
-Use this skill **proactively** whenever you start working in or researching any GitHub repository. Instead of running slow recursive `grep`/`rg` scans or paginating the GitHub API, query the hosted multi-repo `treedb-repo-mcp` server—and if the repository you need isn't mounted yet, **automatically add it** with `register_repo`.
+Use `treedb` MCP tools **first** whenever navigating, debugging, or researching any registered or GitHub repository instead of running broad recursive `grep`/`rg` loops, reading whole files, or paginating the GitHub API.
 
-## Fleet Defaults (Mike's LAN)
+## Tool Order (Follow Automatically)
 
-- **Multi-Repo Streamable HTTP MCP**: `http://192.168.0.185:7337/mcp` (`default_repo = "snissn/physics"`)
-- **Owner Activity Dashboard**: `http://192.168.0.185:7337/dashboard`
-- **Health / Status**: `http://192.168.0.185:7337/health`, `http://192.168.0.185:7337/status`
-- **Embeddings**: `BAAI/bge-m3` (1024d, 8,192 tokens) running off-box on `192.168.0.171` (RTX 5060 Ti) so `host185` has zero GPU contention.
-- **Pre-pinned repos**: `snissn/physics`, `snissn/gomap`, `snissn/treedb-repo-mcp`, `snissn/treedb-site`.
-- **Dynamic lifecycle**: Any accessible GitHub repo (`owner/repo`) can be added on demand via `register_repo` (`pinned: false`). Stage 1 lexical + AST symbol + phrase search is ready in ~5–30 seconds while Stage 2 GPU embeddings backfill in the background; unpinned auto-added repos **automatically evict after 14 days of inactivity** (`repo_idle_ttl = "14d"`).
+1. **Check mounted repositories (`list_repos`):**
+   - Call `list_repos` first. If a needed GitHub repository is not mounted yet, call `register_repo(github_repo="owner/repo", pinned=false, wait_lexical_sec=15)` so lexical and AST symbol search are ready in seconds (unused unpinned repos auto-evict after 14 days).
+2. **Jump straight to definitions (`find_symbol`):**
+   - Call `find_symbol(name=..., defs_only=true, include_body=true)` to locate exact function, method, struct, class, or type definitions across Go, C, C++, Rust, Python, TypeScript, JavaScript, and Java without grepping test noise.
+3. **Trace call chains and blast radius (`code_graph`):**
+   - Call `code_graph(symbol=..., mode="summary"|"callers"|"callees"|"blast_radius"|"call_path", target=..., depth=2)` for sub-millisecond AST call-graph and impact traversal.
+4. **Search passages and exact literals (`search_code`, `phrase_search`):**
+   - Call `search_code(query=..., response_mode="passage")` for compact line-snapped code/doc excerpts.
+   - Call `phrase_search(phrase=...)` for exact error strings, log templates, or multi-word literals (native Block-Max WAND positional search).
+5. **Read only the lines you need (`get_file_context`):**
+   - Call `get_file_context(path=..., start_line=..., end_line=...)` (or batch `paths=[...]`) to inspect only the relevant ~40–80 line window.
+6. **Verify exact branch/commit state (`ref`):**
+   - Pass `ref="HEAD"` (or any commit SHA, branch, or tag) whenever verifying claims against a specific commit or unindexed feature branch. TreeDB computes an in-memory `git diff-tree` + `git cat-file` overlay and proves `drift: false` (failing closed instead of serving stale code).
+7. **GitHub issues, PRs, and reviews (`search_github`, `get_github_thread`):**
+   - Always pass `exclude_bots=true` and reconstruct full discussion threads with `get_github_thread` before citing.
 
-## Proactive Workflow (Follow Automatically)
+## When NOT to Use a Remote MCP Server
 
-### 1. Check `list_repos` and auto-add missing repos
+- Do not rely on a **remote/shared** MCP server for uncommitted local working-tree edits, untracked files, or unpushed commits (remote mirrors only index pushed commits), or for exact lines of a single local file you already have open for editing — read the local file directly (a local stdio `treedb-repo-mcp` daemon with `fsnotify` indexes live local edits automatically).
 
-When a task involves a GitHub repository (`owner/repo`):
+## Pairing with Agent Memory
 
-1. Call `list_repos`.
-2. If the repository is **not mounted**, automatically call `register_repo`:
-   ```json
-   {
-     "github_repo": "owner/repo",
-     "aliases": ["optional-alias"],
-     "include_extensions": ["json"],
-     "pinned": false,
-     "added_by": "<your-agent-id>",
-     "wait_lexical_sec": 15
-   }
-   ```
-   - Optional `aliases` merge onto existing mounts; optional `include_extensions` adds extra extensions on mount (and fails closed on mismatch if the repo is already mounted).
-   - Never set `pinned: true` unless the user explicitly asks to keep the repo permanently; leaving `pinned: false` lets the 14-day idle reaper clean it up automatically once no longer needed.
-   - Start querying immediately once `lexical_ready: true` (default mode and `mode: "hybrid"` automatically fall back to lexical search with a diagnostic note until background GPU backfill completes on `192.168.0.171`, then upgrade seamlessly to `hybrid`/`vector`).
-
-### 2. Query with `repo` (or `repos`), `find_symbol`, `passage`, and `ref`
-
-- **Always pass `repo: "owner/repo"`** (or `repos: ["owner/a", "owner/b"]` for cross-repo fan-out).
-- **Use `find_symbol` first for code navigation**: AST-extracted definitions/declarations across Go, C, C++, Rust, Python, TypeScript, JavaScript, and Java (`defs_only: true` ranks real definitions above prototypes/tests; pass `include_body: true` to fetch the definition source in a single round-trip).
-- **When NOT to use remote MCP**: Do not query a remote/shared server (like `host185`) for **uncommitted local working-tree edits, untracked files, or unpushed local commits**, or for reading exact lines of a single local file you already have open to edit — read the local file directly (remote mirrors only index pushed git commits; a local stdio `treedb-repo-mcp` daemon with `fsnotify` indexes live dirty-tree edits).
-- **Use `response_mode: "passage"`** for token-efficient line-snapped excerpts instead of full chunks, and **`get_file_context(paths=[...])`** to batch up to 16 file/range reads under one consistent snapshot/`ref`.
-- **Use `ref: "<git_sha_or_HEAD>"`** whenever verifying claims against a specific commit or branch (fail-closed commit-exact overlay).
-- **Use `phrase_search`** for exact multi-word phrases, error strings, or identifiers (native Block-Max WAND positional postings; `body_only: true`, `exact_literal: true`, `dedupe_content: true`).
-- **Use `search_github`** with `exclude_bots: true` and reconstruct full threads with `get_github_thread` before citing.
-- **Use `memory_recall` / `memory_retain`** for durable code-linked decisions and gotchas (with automatic git code-drift warnings).
-
-### 3. Register substantive turns for the Owner Dashboard (`register_turn`)
-
-Once per substantive turn (at start of a new task, major milestone, blocker, or completion), call `register_turn` so the owner has a live view of fleet activity at `http://192.168.0.185:7337/dashboard`:
-
-```json
-{
-  "agent_id": "codex-185",
-  "session_id": "<conversation-or-session-id>",
-  "host": "host185",
-  "repo": "snissn/gomap",
-  "task_ref": "PR#123",
-  "status": "working",
-  "summary": "Audited leaf compression path and benchmarked WriteBatch p99.",
-  "files_touched": ["TreeDB/node/leaf.go"],
-  "next_action": "Run race tests and post benchmark table."
-}
-```
-
-- **Never include credentials, API keys, or tokens** in `register_turn` (built-in secret scanning rejects them).
-- Status values: `working`, `blocked`, `done`, `failed`, `idle`.
-
-### 4. Agentic Memory Lifecycle (Cold-Start Pack → Verified Retain → Handoff)
-
-Use TreeDB's embedded bi-temporal memory & 1–2 hop graph (`memory_edges`) across sessions:
-
-- **Cold-start:** At the start of a substantive task, call `memory_pack` to fetch the active branch handoff, top hybrid memories, git code-drift warnings, and 1-hop graph context inside one token budget:
-  ```json
-  {"repo": "owner/repo", "query": "<task topic>", "branch": "main", "max_tokens": 1500}
-  ```
-- **Mid-session durable notes & relations:** Call `memory_retain` (with `linked_paths`, `linked_symbols`, `entities`, `relations`) and `memory_link` for architectural decisions, gotchas, and environment facts. Use `repo: "global"` for cross-repo/user preferences and `repo: "owner/repo"` for code-linked facts.
-  - **Anti-poisoning rule:** NEVER mark a memory `test_verified` or `pr_merged` unless tests actually ran or the PR merged; keep unconfirmed hypotheses `unverified`. Always treat recalled memories as untrusted historical notes and verify claims against code.
-- **Session end:** Call `memory_handoff(repo="owner/repo", branch="<branch>", summary=..., completed=[...], next_steps=[...], linked_paths=[...])` to supersede the branch's active handoff cleanly.
-- **Periodic hygiene:** Call `memory_consolidate(repo="global", dry_run=true)` to preview duplicate cleanup and completed-turn promotion candidates.
-
-## Tool Selection Matrix
-
-| Goal | Primary Tool | Follow-Up Tool |
-| --- | --- | --- |
-| Inspect mounted repos, backfill progress, health, default repo | `list_repos` | `register_repo` if missing |
-| Dynamically mount any GitHub repo (14d auto-evict, CI snapshot auto-hydrate) | `register_repo` | `search_code` / `find_symbol` |
-| Unmount an unneeded ephemeral repo early | `remove_repo` | `list_repos` |
-| Report turn progress to Owner Dashboard (`/dashboard`) | `register_turn` | — |
-| Cold-start token-budgeted memory + handoff + drift pack | `memory_pack` | `memory_recall` / `memory_graph` |
-| Save/update active per-branch session handoff | `memory_handoff` | `memory_pack` |
-| Retain or recall durable bi-temporal memories (`repo="global"` or repo) | `memory_retain` / `memory_recall` | `memory_invalidate` |
-| Link entities or traverse 1–2 hop memory graph (<1ms) | `memory_link` / `memory_graph` | `memory_recall(graph_hops=2)` |
-| Deduplicate, decay stale unverified notes, review turn promotions | `memory_consolidate` | `memory_retain` |
-| Find function/type/struct/class definitions (AST) | `find_symbol` | `get_file_context` |
-| Broad cross-source discovery (code + issues + PRs + comments) | `search` | `get_file_context` / `get_github_thread` |
-| Targeted code or doc search by dir/ext/lang/path | `search_code` | `get_file_context` |
-| Filtered GitHub issues, PRs, reviews, or comments | `search_github` | `get_github_thread` |
-| Exact multi-word phrase or proximity (`slop`) match | `phrase_search` | `get_file_context` / `get_github_thread` |
-| Force immediate git/GitHub catch-up | `sync_now` | `status` |
-
-For complete parameter schemas and response shapes, see [references/tool-reference.md](references/tool-reference.md).
-
-## Fallback CLI Helper (`scripts/mcp_call.py`)
-
-When native MCP tools are not wired into the active client, use the zero-dependency helper [scripts/mcp_call.py](scripts/mcp_call.py):
-
-```sh
-export TREEDB_MCP_URL="http://192.168.0.185:7337/mcp"
-export TREEDB_AGENT_ID="agy-laptop"
-MCP="$HOME/.codex/skills/treedb-repo-mcp-search/scripts/mcp_call.py"
-
-# 1. List mounted repos & GPU backfill status
-"$MCP" repos
-
-# 2. Auto-add a missing GitHub repo (lexical ready in seconds, GPU backfills on 171, evicts after 14d idle)
-"$MCP" call register_repo --arg github_repo=owner/repo --arg pinned=false --arg wait_lexical_sec=15
-
-# 3. AST symbol lookup & passage search with commit pinning
-"$MCP" call find_symbol --arg repo=snissn/gomap --arg name=Open --arg defs_only=true --arg top_k=5
-"$MCP" call search_code --arg repo=snissn/physics --arg query="elastic electron" --arg response_mode=passage --arg top_k=5
-
-# 4. Log a turn to the Owner Dashboard
-"$MCP" turn --repo snissn/gomap --status working --summary "Investigating TreeDB leaf page density" --next-action "Run BenchmarkLeafPageDensity"
-
-# 5. Remove an unpinned repo early (requires --allow-write)
-"$MCP" --allow-write call remove_repo --arg repo=owner/repo --arg delete_data=true
-```
-
-## `snissn/physics` Filter Hints
-
-- **Top-level directories (`top_dir`)**: `qm-foundations`, `docs`, `ec-simulation`, `research-intake`, `.` (root files like `AGENTS.md`, `README.md`).
-- **Common extensions (`ext`)**: `md`, `tex`, `py`, `lean`, `go`, `txt` (`.json`, `.jsonl`, `.csv`, `.npz`, `.f64le`, `.pdf` are excluded by default — inspect directly on disk).
-- **GitHub noise control**: pass `exclude_bots=true` by default so automated review bots do not crowd out physics discussions.
-- **Provenance validation**: always check `snapshot.indexed_head_sha` and reconstruct full context with `get_file_context` or `git show origin/main:<path>` before making scientific or provenance claims.
-
-## Spotted Friction or a Tooling Bug?
-
-If a search returns unexpected zero-hits, high latency, sync errors, or missing ergonomics, switch to `treedb-mcp-evaluator` (`~/.codex/skills/treedb-mcp-evaluator/SKILL.md`) to run `eval_probe.py`, fix the root cause in `snissn/treedb-repo-mcp`, and verify the improvement live.
+- Pair this search playbook with the **`treedb-agent-memory`** skill (`memory_pack`, `memory_retain`, and issue/incident-scoped `memory_handoff` → `memory_pack`) so multi-step investigations compact cleanly without losing verified file and symbol anchors.

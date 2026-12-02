@@ -224,15 +224,16 @@ treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target git
 treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target phrase "elastic electron"
 ```
 
-## Bundled Agent Skills
+## Bundled Agent Skills (Installed Automatically by `treedb-repo-mcp setup`)
 
-Portable agent skills under `skills/` (compatible with Antigravity, Codex, Claude Code, and Pi):
+Portable agent skills embedded in the binary and stored under `skills/` (compatible with Antigravity, Codex, Claude Code, Cursor, and Pi):
 
-- [`skills/treedb-repo-mcp-search`](skills/treedb-repo-mcp-search/SKILL.md) — Search playbook, O(1) `status` checks, native Block-Max WAND `phrase_search`, filters, context reconstruction, and helper script [`scripts/mcp_call.py`](skills/treedb-repo-mcp-search/scripts/mcp_call.py).
+- [`skills/treedb-repo-mcp-search`](skills/treedb-repo-mcp-search/SKILL.md) — Search & AST call-graph playbook (`find_symbol` → `code_graph` → `search_code(passage)` → `phrase_search` → `get_file_context` + commit-pinned `ref="HEAD"`).
+- [`skills/treedb-agent-memory`](skills/treedb-agent-memory/SKILL.md) — Scoped & drift-checked memory playbook (`memory_pack`, `memory_retain` with `linked_paths` for timeless invariants, and `namespace="incident:<id>"` / `branch` scoped `memory_handoff` → `memory_pack` for active debugging/compaction handoffs).
 - [`skills/treedb-repo-mcp-ops`](skills/treedb-repo-mcp-ops/SKILL.md) — Installation, indexing, optional semantic embeddings, MCP client wiring, daemon supervision, and safe store regeneration.
 
 ```bash
-cp -R skills/treedb-repo-mcp-search skills/treedb-repo-mcp-ops ~/.codex/skills/
+treedb-repo-mcp setup   # installs MCP config + both search & memory skills + client directives automatically
 ```
 
 ## License

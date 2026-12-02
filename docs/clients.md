@@ -2,22 +2,21 @@
 
 Configure **`treedb-repo-mcp`** across Claude Code, OpenAI Codex, Cursor, Pi, or any MCP client supporting stdio or Streamable HTTP.
 
-## 1. Install `treedb-repo-mcp`
+## 1. Install & Auto-Configure "The Right Way" (Recommended)
 
-Static `CGO_ENABLED=0` binary (Linux/macOS, `amd64`/`arm64`, SHA-256 verified):
+Static `CGO_ENABLED=0` binary (Linux/macOS, `amd64`/`arm64`, SHA-256 verified) + 1-command client setup that wires MCP **and** installs the bundled **`treedb-repo-mcp-search`** and **`treedb-agent-memory`** skills plus client directives (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, and `~/.cursor/rules/treedb.mdc`):
 
 ```sh
 curl -fsSL https://treedb.dev/install.sh | sh
-```
-
-Register your repositories once in `~/.config/treedb-mcp/repos.toml`:
-
-```sh
-treedb-repo-mcp repo add /path/to/repo-a
-treedb-repo-mcp repo add /path/to/repo-b --no-github
-treedb-repo-mcp sync --config ~/.config/treedb-mcp/repos.toml
+treedb-repo-mcp setup          # auto-detects Claude Code, Codex, Cursor, Antigravity (MCP + skills + directive)
+treedb-repo-mcp repo add "$(pwd)"
+treedb-repo-mcp sync
 treedb-repo-mcp repos status
 ```
+
+> **Why `treedb-repo-mcp setup` matters:** In our end-to-end benchmarks, pairing TreeDB MCP with the bundled search & scoped-memory skills lifted ORCA-Bench RCA from `65.2%` to **`87.0%`** (`0%` path hallucinations) and SWE-bench Verified gold-file hit from `50.0%` to **`75.0%`** (`0` regressions, `-27.3%` fewer tokens per solved issue) compared to raw MCP without skills. Existing custom `SKILL.md` files are preserved unless you pass `--force-skills`.
+
+Target a specific client with `--client claude|codex|cursor|antigravity|all`, or point at a shared daemon with `--url http://127.0.0.1:7337/mcp`. Manual per-client configs below are for reference if you manage configs by hand:
 
 ---
 
