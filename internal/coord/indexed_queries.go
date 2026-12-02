@@ -200,7 +200,7 @@ func (s *Service) InspectCollections() []CollectionIndexInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snap := s.stats.snapshot()
-	cols := []*collections.Collection{s.msgCol, s.leaseCol, s.turnCol}
+	cols := []*collections.Collection{s.msgCol, s.leaseCol, s.turnCol, s.presenceCol}
 	var out []CollectionIndexInfo
 	for _, col := range cols {
 		if col == nil {

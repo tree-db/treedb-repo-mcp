@@ -66,11 +66,12 @@ The fresh-context continuation then calls `memory_pack` with the same `namespace
 
 When multiple agents may work on the same repository, PR, or incident in parallel, use TreeDB's built-in coordination tools (backed by the same TreeDB store — works in both full `treedb-repo-mcp` and standalone `memory-serve`, and visible live in `/dashboard`):
 
-1. **Discover active peers (`agent_activity`):**
-   - Call `agent_activity(repo="<owner/repo>", agent_id="<your-agent-id>")` before claiming work to see active sessions, recent turns (`register_turn`), active/stale leases, and your unread inbox count in one call.
-2. **Direct & broadcast messaging (`agent_message`):**
+1. **Discover active peers & announce presence (`agent_activity`):**
+   - Call `agent_activity(repo="<owner/repo>", agent_id="<your-agent-id>", heartbeat=true, status="working", summary="...")` to announce your live presence and see the unified `active_agents` roster (including live SSE/piggyback push reachability, unread counts, active/stale leases, recent turns, and your unread inbox) in one call.
+2. **Direct, broadcast & low-resource push messaging (`agent_message`):**
    - Send updates, review requests, or blocker alerts via `agent_message(action="send", from_agent_id="<you>", to_agent_id="<peer>" | "*", repo=..., task_ref=..., priority="normal"|"high"|"urgent", subject=..., body=...)`.
-   - Poll your unread inbox with `agent_message(action="inbox", agent_id="<you>")` and acknowledge handled items via `agent_message(action="ack", agent_id="<you>", message_ids=[...])`.
+   - **Zero-polling push delivery:** Any message sent by the user (from `/dashboard` Active Agents or Messages) or a peer agent is pushed immediately over SSE (`GET /api/messages/stream` or `GET /mcp` SSE or `treedb-repo-mcp agent watch --agent-id <you> --url <server>`), delivered via HTTP long-poll (`GET /api/messages/wait` or `agent_message(action="wait", timeout_sec=20)`), AND **automatically piggybacked** onto the recipient's next MCP tool response when idle (O(1) zero-I/O check when no mail is pending).
+   - Poll explicitly with `agent_message(action="inbox", agent_id="<you>")` and acknowledge handled items via `agent_message(action="ack", agent_id="<you>", message_ids=[...])`.
 3. **Optional cooperative heartbeat leases (`agent_lease`):**
    - **Claim before editing shared work:** `agent_lease(action="acquire", resource="pr:3848", repo="<owner/repo>", agent_id="<you>", branch=..., owned_paths=["internal/foo/"], summary="...", ttl_sec=300)`. TreeDB checks both exact resource collisions and `owned_paths` prefix overlaps, and assigns a monotonic `fence_token`.
    - **Heartbeat regularly:** Renew before `ttl_sec` elapses with `agent_lease(action="heartbeat", resource="pr:3848", agent_id="<you>", lease_id=...)`. If heartbeats stop past TTL, the lease automatically transitions to `stale` so peers can safely take over.

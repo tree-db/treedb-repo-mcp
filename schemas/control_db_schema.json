@@ -99,6 +99,22 @@
         { "name": "state", "field": "state", "value_type": "string" },
         { "name": "expires_at", "field": "expires_at", "value_type": "int64" }
       ]
+    },
+    {
+      "name": "agent_presence",
+      "document_format": "json",
+      "description": "Active agent presence records backing unified fleet visibility and low-resource push routing.",
+      "fields": [
+        { "name": "agent_lower", "type": "string", "cardinality": 40, "skewed": true },
+        { "name": "repo_lower", "type": "string", "cardinality": 10, "skewed": true, "sample_values": ["snissn/gomap", "snissn/physics", "snissn/treedb-repo-mcp", "snissn/treedb-site"] },
+        { "name": "status", "type": "string", "cardinality": 6, "skewed": true, "sample_values": ["online", "working", "idle", "blocked", "done", "offline"] },
+        { "name": "last_seen_at", "type": "int64" }
+      ],
+      "indexes": [
+        { "name": "repo_lower", "field": "repo_lower", "value_type": "string" },
+        { "name": "status", "field": "status", "value_type": "string" },
+        { "name": "last_seen_at", "field": "last_seen_at", "value_type": "int64" }
+      ]
     }
   ]
 }

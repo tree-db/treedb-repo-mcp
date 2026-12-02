@@ -329,6 +329,9 @@ func (c *ControlStore) Close() error {
 		return nil
 	}
 	c.closed = true
+	if c.coord != nil {
+		c.coord.Close()
+	}
 	var errs []error
 	if c.manager != nil {
 		if err := c.manager.FlushAll(); err != nil {
@@ -446,18 +449,37 @@ func (c *ControlStore) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, 
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
+		c.mu.Unlock()
 		return TurnRecord{}, errors.New("telemetry: control store closed")
 	}
 	if _, err := c.turnsCol.Insert([]byte(rec.ID), raw); err != nil {
+		c.mu.Unlock()
 		return TurnRecord{}, fmt.Errorf("telemetry: insert turn: %w", err)
 	}
 	if rec.Repo != "" {
 		_ = c.touchRepoLocked(rec.Repo, rec.AgentID, "register_turn", now, false)
 	}
 	if err := c.syncDurableLocked(); err != nil {
+		c.mu.Unlock()
 		return rec, err
+	}
+	coordSvc := c.coord
+	c.mu.Unlock()
+
+	if coordSvc != nil {
+		coordSvc.TouchPresencePassive(coord.TouchPresenceInput{
+			AgentID:   rec.AgentID,
+			SessionID: rec.SessionID,
+			Host:      rec.Host,
+			Repo:      rec.Repo,
+			Branch:    rec.Branch,
+			TaskRef:   rec.TaskRef,
+			Status:    rec.Status,
+			Summary:   rec.Summary,
+			LastTool:  "register_turn",
+			IncTurns:  true,
+		})
 	}
 	return rec, nil
 }

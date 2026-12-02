@@ -5,7 +5,8 @@
     "agent_turns": 3000,
     "mcp_events": 6000,
     "agent_messages": 2000,
-    "agent_leases": 500
+    "agent_leases": 500,
+    "agent_presence": 400
   },
   "queries": [
     {
@@ -137,6 +138,27 @@
       "weight": 3,
       "filters": [
         { "field": "holder_agent_id", "op": "eq" }
+      ],
+      "limit": 50
+    },
+    {
+      "name": "presence_active_window",
+      "collection": "agent_presence",
+      "weight": 5,
+      "filters": [
+        { "field": "last_seen_at", "op": "gte", "min": 1796160000 }
+      ],
+      "sort_field": "last_seen_at",
+      "sort_desc": true,
+      "limit": 100
+    },
+    {
+      "name": "presence_by_repo_and_status",
+      "collection": "agent_presence",
+      "weight": 4,
+      "filters": [
+        { "field": "repo_lower", "op": "eq", "value": "snissn/gomap" },
+        { "field": "status", "op": "eq", "value": "working" }
       ],
       "limit": 50
     }

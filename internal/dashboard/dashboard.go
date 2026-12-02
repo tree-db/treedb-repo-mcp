@@ -192,6 +192,34 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleAckMessage(w, r)
 
+	case "/api/messages/stream":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleMessageStream(w, r)
+
+	case "/api/messages/wait":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleMessageWait(w, r)
+
+	case "/api/agents":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleListAgents(w, r)
+
+	case "/api/agents/heartbeat":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleAgentHeartbeat(w, r)
+
 	case "/api/activity":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -308,6 +336,8 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 
 	var overview telemetry.DashboardOverview
 	var sessions any = []any{}
+	var teleSessions []telemetry.AgentSessionSummary
+	var coordSessions []coord.SessionSummary
 	var recentTurns any = []any{}
 	var recentEvents any = []any{}
 
@@ -330,6 +360,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 			ov, _, sess, turns, evs := cs.DashboardSnapshotFiltered(now, windowDur, repoFilter, 80, 80)
 			overview = ov
 			sessions = sess
+			teleSessions = sess
 			recentTurns = turns
 			recentEvents = evs
 		}
@@ -339,6 +370,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 			sinceMin := int(windowDur.Minutes())
 			csess, cturns := coordSvc.ListTurnsAndSessions(repoFilter, "", "", sinceMin, 80)
 			sessions = csess
+			coordSessions = csess
 			recentTurns = cturns
 			overview.Turns24h = len(cturns)
 			active15m := map[string]struct{}{}
@@ -353,6 +385,14 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 			overview.ActiveAgents15m = len(active15m)
 			overview.ActiveAgents24h = len(activeWin)
 		}
+	}
+
+	activeAgents, agentSummary := h.collectActiveAgents(r.Context(), now, windowDur, repoFilter, "", "", 100, teleSessions, coordSessions)
+	if agentSummary.OnlineCount+agentSummary.ActiveCount > overview.ActiveAgents15m {
+		overview.ActiveAgents15m = agentSummary.OnlineCount + agentSummary.ActiveCount
+	}
+	if agentSummary.TotalCount > overview.ActiveAgents24h {
+		overview.ActiveAgents24h = agentSummary.TotalCount
 	}
 
 	_, memSummary := h.collectMemories(r.Context(), repoFilter, "", "", false, "", false, 100)
@@ -400,6 +440,8 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		"total_disk_mib":   totalDiskMiB,
 		"backfill_queue":   backfillQueue,
 		"overview":         overview,
+		"agent_summary":    agentSummary,
+		"active_agents":    activeAgents,
 		"memory_summary":   memSummary,
 		"lease_summary":    lSum,
 		"leases":           leases,
@@ -1261,14 +1303,17 @@ func (h *Handler) handleActivity(w http.ResponseWriter, r *http.Request) {
 		"recent_messages": recentMessages,
 	}
 
+	var winDur time.Duration
+	if sinceMin > 0 {
+		winDur = time.Duration(sinceMin) * time.Minute
+	} else {
+		winDur = 24 * time.Hour
+	}
+	var teleSessions []telemetry.AgentSessionSummary
+	var coordSessions []coord.SessionSummary
+
 	if h.md != nil && h.md.ControlStore() != nil {
 		cs := h.md.ControlStore()
-		var winDur time.Duration
-		if sinceMin > 0 {
-			winDur = time.Duration(sinceMin) * time.Minute
-		} else {
-			winDur = 24 * time.Hour
-		}
 		_, _, sessions, _, _ := cs.DashboardSnapshotFiltered(now, winDur, repo, 80, 0)
 		filteredSessions := make([]telemetry.AgentSessionSummary, 0)
 		statusLow := strings.ToLower(status)
@@ -1278,6 +1323,7 @@ func (h *Handler) handleActivity(w http.ResponseWriter, r *http.Request) {
 			}
 			filteredSessions = append(filteredSessions, ss)
 		}
+		teleSessions = filteredSessions
 		var sinceUnix int64
 		if sinceMin > 0 {
 			sinceUnix = now.Add(-time.Duration(sinceMin) * time.Minute).Unix()
@@ -1295,12 +1341,16 @@ func (h *Handler) handleActivity(w http.ResponseWriter, r *http.Request) {
 		resp["recent_turns"] = turns
 	} else if coordSvc != nil {
 		sessions, turns := coordSvc.ListTurnsAndSessions(repo, agentID, status, sinceMin, limit)
+		coordSessions = sessions
 		resp["sessions"] = sessions
 		resp["recent_turns"] = turns
 	} else {
 		resp["sessions"] = []any{}
 		resp["recent_turns"] = []any{}
 	}
+	activeAgents, agentSummary := h.collectActiveAgents(r.Context(), now, winDur, repo, q.Get("state"), q.Get("q"), 100, teleSessions, coordSessions)
+	resp["active_agents"] = activeAgents
+	resp["agent_summary"] = agentSummary
 
 	writeJSON(w, http.StatusOK, resp)
 }

@@ -1,0 +1,310 @@
+package dashboard
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
+)
+
+func (h *Handler) collectActiveAgents(
+	ctx context.Context,
+	now time.Time,
+	windowDur time.Duration,
+	repoFilter, stateFilter, queryFilter string,
+	limit int,
+	telemetrySessions []telemetry.AgentSessionSummary,
+	coordSessions []coord.SessionSummary,
+) ([]coord.AgentSummary, coord.AgentListSummary) {
+	coordSvc := h.coordService()
+	if coordSvc == nil {
+		return []coord.AgentSummary{}, coord.AgentListSummary{}
+	}
+	var sinceUnix int64
+	if windowDur > 0 {
+		sinceUnix = now.Add(-windowDur).Unix()
+	}
+	var hints []coord.ExternalSessionHint
+	for _, s := range telemetrySessions {
+		hints = append(hints, coord.ExternalSessionHint{
+			AgentID:      s.AgentID,
+			SessionID:    s.SessionID,
+			Host:         s.Host,
+			Repo:         s.Repo,
+			TaskRef:      s.TaskRef,
+			Status:       s.Status,
+			Summary:      s.Summary,
+			LastSeenAt:   s.LastSeenAt,
+			LastSeenISO:  s.LastSeenISO,
+			TurnCount:    s.TurnCount,
+			MCPCallCount: s.MCPCallCount,
+		})
+	}
+	for _, s := range coordSessions {
+		hints = append(hints, coord.ExternalSessionHint{
+			AgentID:     s.AgentID,
+			SessionID:   s.SessionID,
+			Host:        s.Host,
+			Repo:        s.Repo,
+			Branch:      s.Branch,
+			TaskRef:     s.TaskRef,
+			Status:      s.Status,
+			Summary:     s.Summary,
+			LastSeenAt:  s.LastSeenAt,
+			LastSeenISO: s.LastSeenISO,
+			TurnCount:   s.TurnCount,
+		})
+	}
+	return coordSvc.ListActiveAgents(ctx, coord.ActiveAgentsOptions{
+		Repo:             repoFilter,
+		State:            stateFilter,
+		Query:            queryFilter,
+		SinceUnix:        sinceUnix,
+		Limit:            limit,
+		ExternalSessions: hints,
+	})
+}
+
+func (h *Handler) handleListAgents(w http.ResponseWriter, r *http.Request) {
+	now := time.Now().UTC()
+	q := r.URL.Query()
+	repo := strings.TrimSpace(q.Get("repo"))
+	state := strings.TrimSpace(q.Get("state"))
+	query := strings.TrimSpace(q.Get("q"))
+	limit := 100
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 300 {
+			limit = n
+		}
+	}
+	_, winDur := parseWindowParam(q.Get("window"))
+	if raw := strings.TrimSpace(q.Get("since_minutes")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			winDur = time.Duration(n) * time.Minute
+		}
+	}
+
+	var teleSess []telemetry.AgentSessionSummary
+	var coordSess []coord.SessionSummary
+	if h.md != nil && h.md.ControlStore() != nil {
+		_, _, teleSess, _, _ = h.md.ControlStore().DashboardSnapshotFiltered(now, winDur, repo, 80, 0)
+	} else if coordSvc := h.coordService(); coordSvc != nil {
+		sinceMin := int(winDur.Minutes())
+		coordSess, _ = coordSvc.ListTurnsAndSessions(repo, "", "", sinceMin, 80)
+	}
+
+	agents, sum := h.collectActiveAgents(r.Context(), now, winDur, repo, state, query, limit, teleSess, coordSess)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"generated_at": now.Format(time.RFC3339),
+		"agents":       agents,
+		"summary":      sum,
+	})
+}
+
+func (h *Handler) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
+	coordSvc := h.coordService()
+	if coordSvc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "coordination service unavailable"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req coord.TouchPresenceInput
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
+	rec, err := coordSvc.TouchPresence(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+// handleMessageStream serves ultra-low-resource Server-Sent Events (SSE) push
+// delivery on GET /api/messages/stream?agent_id=<id>&repo=...&deliver_unread=true.
+// Idle connections block on a single Go channel with ~4 KiB RAM and 0% CPU.
+func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
+	coordSvc := h.coordService()
+	if coordSvc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "coordination service unavailable"})
+		return
+	}
+	q := r.URL.Query()
+	agentID := strings.TrimSpace(q.Get("agent_id"))
+	if agentID == "" {
+		agentID = strings.TrimSpace(r.Header.Get("X-Agent-Id"))
+	}
+	if agentID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "agent_id query param or X-Agent-Id header is required"})
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
+		return
+	}
+
+	repo := strings.TrimSpace(q.Get("repo"))
+	host := strings.TrimSpace(q.Get("host"))
+	if host == "" {
+		host = strings.TrimSpace(r.Header.Get("X-Agent-Host"))
+	}
+	sessionID := strings.TrimSpace(q.Get("session_id"))
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.Header.Get("X-Session-Id"))
+	}
+	transport := strings.TrimSpace(q.Get("transport"))
+	if transport == "" {
+		transport = "sse"
+	}
+
+	sub, unsub, err := coordSvc.SubscribeMessages(agentID, transport, sessionID, host, repo)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	defer unsub()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	connPayload, _ := json.Marshal(map[string]any{
+		"agent_id":     agentID,
+		"transport":    transport,
+		"repo":         repo,
+		"connected_at": time.Now().UTC().Format(time.RFC3339),
+	})
+	_, _ = fmt.Fprintf(w, "event: connected\ndata: %s\n\n", string(connPayload))
+	flusher.Flush()
+
+	writeMsg := func(msg coord.MessageRecord) bool {
+		raw, mErr := json.Marshal(msg)
+		if mErr != nil {
+			return true
+		}
+		if _, wErr := fmt.Fprintf(w, "event: message\nid: %s\ndata: %s\n\n", msg.ID, string(raw)); wErr != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
+	lastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if lastEventID == "" {
+		lastEventID = strings.TrimSpace(q.Get("after_id"))
+	}
+	if !strings.EqualFold(q.Get("deliver_unread"), "false") {
+		unreadOnly := true
+		if inbox, iErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
+			AgentID:    agentID,
+			Repo:       repo,
+			UnreadOnly: &unreadOnly,
+			Limit:      50,
+		}); iErr == nil && len(inbox.Messages) > 0 {
+			var deliveredIDs []string
+			for i := len(inbox.Messages) - 1; i >= 0; i-- {
+				m := inbox.Messages[i]
+				if lastEventID != "" && m.ID <= lastEventID {
+					continue
+				}
+				if !writeMsg(m) {
+					return
+				}
+				deliveredIDs = append(deliveredIDs, m.ID)
+			}
+			if len(deliveredIDs) > 0 {
+				coordSvc.MarkDelivered(r.Context(), agentID, deliveredIDs, transport)
+			}
+		}
+	}
+
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+	repoLow := strings.ToLower(repo)
+
+	for {
+		select {
+		case msg, open := <-sub.Ch:
+			if !open {
+				return
+			}
+			if repoLow != "" && msg.Repo != "" && strings.ToLower(msg.Repo) != repoLow {
+				continue
+			}
+			if !writeMsg(msg) {
+				return
+			}
+		case <-ticker.C:
+			if _, wErr := fmt.Fprintf(w, ": keepalive %d\n\n", time.Now().UTC().Unix()); wErr != nil {
+				return
+			}
+			flusher.Flush()
+		case <-coordSvc.BrokerClosedCh():
+			return
+		case <-r.Context().Done():
+			return
+		}
+	}
+}
+
+// handleMessageWait serves low-resource HTTP long-polling on
+// GET /api/messages/wait?agent_id=<id>&timeout_sec=25.
+func (h *Handler) handleMessageWait(w http.ResponseWriter, r *http.Request) {
+	coordSvc := h.coordService()
+	if coordSvc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "coordination service unavailable"})
+		return
+	}
+	q := r.URL.Query()
+	agentID := strings.TrimSpace(q.Get("agent_id"))
+	if agentID == "" {
+		agentID = strings.TrimSpace(r.Header.Get("X-Agent-Id"))
+	}
+	if agentID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "agent_id query param or X-Agent-Id header is required"})
+		return
+	}
+	timeoutSec := 25
+	if raw := strings.TrimSpace(q.Get("timeout_sec")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 60 {
+			timeoutSec = n
+		}
+	}
+	limit := 20
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 100 {
+			limit = n
+		}
+	}
+	res, err := coordSvc.WaitForMessages(r.Context(), coord.WaitMessagesOptions{
+		AgentID:       agentID,
+		Repo:          q.Get("repo"),
+		ThreadID:      q.Get("thread_id"),
+		Priority:      q.Get("priority"),
+		AfterID:       q.Get("after_id"),
+		Timeout:       time.Duration(timeoutSec) * time.Second,
+		Transport:     "longpoll",
+		SessionID:     strings.TrimSpace(r.Header.Get("X-Session-Id")),
+		Host:          strings.TrimSpace(r.Header.Get("X-Agent-Host")),
+		MarkDelivered: true,
+		Limit:         limit,
+	})
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}

@@ -54,8 +54,10 @@ type Server struct {
 	memoryOnly bool
 	targets    []RepoTarget
 	byLower    map[string]int
-	multiCtrl  MultiSyncController
-	dynCtrl    DynamicMultiController
+	multiCtrl     MultiSyncController
+	dynCtrl       DynamicMultiController
+	sessionMu     sync.RWMutex
+	sessionAgents map[string]requestAgentMeta
 }
 
 type reqMetaContextKey struct{}
@@ -352,6 +354,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 	start := time.Now()
 	res := s.dispatchToolInner(ctx, name, args)
 	s.recordToolTelemetry(ctx, name, args, res, time.Since(start))
+	s.attachPiggybackMessages(ctx, name, args, &res)
 	return res
 }
 
@@ -574,8 +577,16 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 	case "agent_activity":
 		var params struct {
 			AgentID      string `json:"agent_id"`
+			SessionID    string `json:"session_id"`
+			Host         string `json:"host"`
+			Client       string `json:"client"`
 			Repo         string `json:"repo"`
+			Branch       string `json:"branch"`
+			TaskRef      string `json:"task_ref"`
 			Status       string `json:"status"`
+			State        string `json:"state"`
+			Summary      string `json:"summary"`
+			Heartbeat    bool   `json:"heartbeat"`
 			SinceMinutes int    `json:"since_minutes"`
 			IncludeStale *bool  `json:"include_stale"`
 			Limit        int    `json:"limit"`
@@ -602,6 +613,30 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 		if err != nil {
 			return errToolResult(err.Error())
 		}
+		if params.Heartbeat && callerAgent != "" {
+			sid := strings.TrimSpace(params.SessionID)
+			if sid == "" {
+				sid = meta.SessionID
+			}
+			host := strings.TrimSpace(params.Host)
+			if host == "" {
+				host = meta.Host
+			}
+			if _, pErr := coordSvc.TouchPresence(ctx, coord.TouchPresenceInput{
+				AgentID:   callerAgent,
+				SessionID: sid,
+				Host:      host,
+				Client:    params.Client,
+				Repo:      params.Repo,
+				Branch:    params.Branch,
+				TaskRef:   params.TaskRef,
+				Status:    params.Status,
+				Summary:   params.Summary,
+				LastTool:  "agent_activity",
+			}); pErr != nil {
+				return errToolResult(pErr.Error())
+			}
+		}
 		leaseStatus := "open"
 		if !includeStale {
 			leaseStatus = "active"
@@ -620,24 +655,25 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 				staleLeases = append(staleLeases, l)
 			}
 		}
+		now := time.Now().UTC()
+		var sinceUnix int64
+		if params.SinceMinutes > 0 {
+			sinceUnix = now.Add(-time.Duration(params.SinceMinutes) * time.Minute).Unix()
+		}
 		resp := map[string]any{
-			"generated_at":  time.Now().UTC().Format(time.RFC3339),
+			"generated_at":  now.Format(time.RFC3339),
 			"active_leases": activeLeases,
 			"stale_leases":  staleLeases,
 		}
+		var extSessions []coord.ExternalSessionHint
 		if s.dynCtrl != nil && s.dynCtrl.ControlStore() != nil {
 			cs := s.dynCtrl.ControlStore()
-			now := time.Now().UTC()
 			_, _, sessions, _, _ := cs.DashboardSnapshot(now, 80, 0)
 			filteredSessions := make([]telemetry.AgentSessionSummary, 0)
 			repoLow := strings.ToLower(strings.TrimSpace(params.Repo))
 			statusLow := strings.ToLower(strings.TrimSpace(params.Status))
-			var cutoff int64
-			if params.SinceMinutes > 0 {
-				cutoff = now.Add(-time.Duration(params.SinceMinutes) * time.Minute).Unix()
-			}
 			for _, ss := range sessions {
-				if cutoff > 0 && ss.LastSeenAt < cutoff {
+				if sinceUnix > 0 && ss.LastSeenAt < sinceUnix {
 					continue
 				}
 				if repoLow != "" && strings.ToLower(ss.Repo) != repoLow {
@@ -647,11 +683,25 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 					continue
 				}
 				filteredSessions = append(filteredSessions, ss)
+				extSessions = append(extSessions, coord.ExternalSessionHint{
+					AgentID:      ss.AgentID,
+					SessionID:    ss.SessionID,
+					Host:         ss.Host,
+					Repo:         ss.Repo,
+					TaskRef:      ss.TaskRef,
+					Status:       ss.Status,
+					Summary:      ss.Summary,
+					LastSeenAt:   ss.LastSeenAt,
+					LastSeenISO:  ss.LastSeenISO,
+					TurnCount:    ss.TurnCount,
+					MCPCallCount: ss.MCPCallCount,
+				})
 			}
 			turns, _ := cs.ListTurns(telemetry.TurnFilter{
-				Repo:   params.Repo,
-				Status: params.Status,
-				Limit:  limit,
+				Repo:      params.Repo,
+				Status:    params.Status,
+				SinceUnix: sinceUnix,
+				Limit:     limit,
 			})
 			if turns == nil {
 				turns = []telemetry.TurnRecord{}
@@ -660,9 +710,33 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 			resp["recent_turns"] = turns
 		} else {
 			sessions, turns := coordSvc.ListTurnsAndSessions(params.Repo, "", params.Status, params.SinceMinutes, limit)
+			for _, ss := range sessions {
+				extSessions = append(extSessions, coord.ExternalSessionHint{
+					AgentID:     ss.AgentID,
+					SessionID:   ss.SessionID,
+					Host:        ss.Host,
+					Repo:        ss.Repo,
+					Branch:      ss.Branch,
+					TaskRef:     ss.TaskRef,
+					Status:      ss.Status,
+					Summary:     ss.Summary,
+					LastSeenAt:  ss.LastSeenAt,
+					LastSeenISO: ss.LastSeenISO,
+					TurnCount:   ss.TurnCount,
+				})
+			}
 			resp["sessions"] = sessions
 			resp["recent_turns"] = turns
 		}
+		activeAgents, agentSummary := coordSvc.ListActiveAgents(ctx, coord.ActiveAgentsOptions{
+			Repo:             params.Repo,
+			State:            params.State,
+			SinceUnix:        sinceUnix,
+			Limit:            100,
+			ExternalSessions: extSessions,
+		})
+		resp["active_agents"] = activeAgents
+		resp["agent_summary"] = agentSummary
 		if callerAgent != "" {
 			if inbox, err := coordSvc.Inbox(ctx, coord.InboxOptions{
 				AgentID: callerAgent,
@@ -698,6 +772,8 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 			Limit          int      `json:"limit"`
 			MessageID      string   `json:"message_id"`
 			MessageIDs     []string `json:"message_ids"`
+			TimeoutSec     int      `json:"timeout_sec"`
+			AfterID        string   `json:"after_id"`
 		}
 		if err := json.Unmarshal(args, &params); err != nil {
 			return errToolResult("invalid arguments for agent_message: " + err.Error())
@@ -777,8 +853,40 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 				return errToolResult(err.Error())
 			}
 			return jsonToolResult(res)
+		case "wait":
+			aid := strings.TrimSpace(params.AgentID)
+			if aid == "" {
+				aid = strings.TrimSpace(params.ToAgentID)
+			}
+			if aid == "" {
+				aid = meta.AgentID
+			}
+			timeoutSec := params.TimeoutSec
+			if timeoutSec <= 0 {
+				timeoutSec = 20
+			}
+			if timeoutSec > 30 {
+				timeoutSec = 30
+			}
+			res, err := coordSvc.WaitForMessages(ctx, coord.WaitMessagesOptions{
+				AgentID:       aid,
+				Repo:          params.Repo,
+				ThreadID:      params.ThreadID,
+				Priority:      params.Priority,
+				AfterID:       params.AfterID,
+				Timeout:       time.Duration(timeoutSec) * time.Second,
+				Transport:     "mcp-wait",
+				SessionID:     meta.SessionID,
+				Host:          meta.Host,
+				MarkDelivered: true,
+				Limit:         params.Limit,
+			})
+			if err != nil {
+				return errToolResult(err.Error())
+			}
+			return jsonToolResult(res)
 		default:
-			return errToolResult(fmt.Sprintf("unknown agent_message action %q (want send, inbox, or ack)", params.Action))
+			return errToolResult(fmt.Sprintf("unknown agent_message action %q (want send, inbox, ack, or wait)", params.Action))
 		}
 
 	case "agent_lease":
@@ -1440,17 +1548,22 @@ func errToolResult(msg string) toolCallResult {
 	}
 }
 
-// ServeHTTP implements Streamable HTTP MCP transport on POST /mcp.
+// ServeHTTP implements Streamable HTTP MCP transport on POST /mcp and
+// low-resource Server-Sent Events push delivery on GET /mcp.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, X-Agent-Id, X-Session-Id, X-Agent-Host")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, X-Agent-Id, X-Session-Id, X-Agent-Host")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if r.Method == http.MethodGet {
+		s.serveMCPSSE(w, r)
+		return
+	}
 	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed; use POST /mcp with JSON-RPC 2.0", http.StatusMethodNotAllowed)
+		http.Error(w, "method not allowed; use POST /mcp with JSON-RPC 2.0 or GET /mcp for SSE push", http.StatusMethodNotAllowed)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
@@ -1472,12 +1585,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reqCtx := r.Context()
-	if aid, sid, hst := strings.TrimSpace(r.Header.Get("X-Agent-Id")), strings.TrimSpace(r.Header.Get("X-Session-Id")), strings.TrimSpace(r.Header.Get("X-Agent-Host")); aid != "" || sid != "" || hst != "" {
-		reqCtx = context.WithValue(reqCtx, reqMetaContextKey{}, requestAgentMeta{
+	mcpSess := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
+	if mcpSess != "" {
+		reqCtx = context.WithValue(reqCtx, mcpSessionIDContextKey{}, mcpSess)
+	}
+	aid, sid, hst := strings.TrimSpace(r.Header.Get("X-Agent-Id")), strings.TrimSpace(r.Header.Get("X-Session-Id")), strings.TrimSpace(r.Header.Get("X-Agent-Host"))
+	if sid == "" {
+		sid = mcpSess
+	}
+	if aid != "" || sid != "" || hst != "" {
+		meta := requestAgentMeta{
 			AgentID:   aid,
 			SessionID: sid,
 			Host:      hst,
-		})
+		}
+		reqCtx = context.WithValue(reqCtx, reqMetaContextKey{}, meta)
+		if mcpSess != "" && aid != "" {
+			s.bindSessionAgent(mcpSess, meta)
+		}
 	}
 	resp, err := s.HandleMessage(reqCtx, body)
 	if err != nil {
@@ -2097,14 +2222,22 @@ func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
 		},
 		{
 			Name:        "agent_activity",
-			Description: "Discover live and recent agent fleet activity across sessions, recent turns, active/stale leases, and (when agent_id is supplied) unread inbox messages in one call.",
+			Description: "Discover active agents (with live SSE/piggyback push reachability, unread counts, and lease counts), sessions, recent turns, active/stale leases, and (when agent_id is supplied) unread inbox messages in one call. Pass heartbeat=true with agent_id to announce your own live presence at the same time.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"agent_id":      map[string]any{"type": "string", "description": "Optional calling agent ID (when set, also returns unread_count and unread_messages for this agent)."},
+					"agent_id":      map[string]any{"type": "string", "description": "Optional calling agent ID (returns unread_count/unread_messages and records presence when heartbeat=true)."},
+					"heartbeat":     map[string]any{"type": "boolean", "description": "When true with agent_id, explicitly records/updates this agent's durable presence record."},
+					"session_id":    map[string]any{"type": "string", "description": "Optional session identifier (used with heartbeat=true)."},
+					"host":          map[string]any{"type": "string", "description": "Optional host machine name (used with heartbeat=true)."},
+					"client":        map[string]any{"type": "string", "description": "Optional client label such as claude-code, codex, antigravity, pi (used with heartbeat=true)."},
 					"repo":          map[string]any{"type": "string", "description": "Optional repository filter (e.g. \"snissn/gomap\")."},
-					"status":        map[string]any{"type": "string", "enum": []string{"working", "blocked", "done", "failed", "idle"}, "description": "Optional session/turn status filter."},
-					"since_minutes": map[string]any{"type": "integer", "description": "Optional lookback window in minutes for active sessions and turns."},
+					"branch":        map[string]any{"type": "string", "description": "Optional active git branch (used with heartbeat=true)."},
+					"task_ref":      map[string]any{"type": "string", "description": "Optional PR or issue reference (used with heartbeat=true)."},
+					"summary":       map[string]any{"type": "string", "description": "Optional concise status note (used with heartbeat=true)."},
+					"status":        map[string]any{"type": "string", "enum": []string{"online", "working", "blocked", "done", "failed", "idle", "offline"}, "description": "Optional session/turn status filter (or presence status when heartbeat=true)."},
+					"state":         map[string]any{"type": "string", "enum": []string{"all", "online", "active", "active_or_online", "push_ready", "idle", "stale"}, "description": "Optional active_agents liveness/push filter."},
+					"since_minutes": map[string]any{"type": "integer", "description": "Optional lookback window in minutes for active agents, sessions, and turns."},
 					"include_stale": map[string]any{"type": "boolean", "description": "Include expired/stale leases alongside active leases (default: true)."},
 					"limit":         map[string]any{"type": "integer", "description": "Maximum recent turns to return (default: 25, max: 200)."},
 				},
@@ -2112,14 +2245,14 @@ func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
 		},
 		{
 			Name:        "agent_message",
-			Description: "Send, read, or acknowledge durable agent-to-agent messages (direct to an agent_id or broadcast to \"*\"). Secret-scanned before persistence; broadcasts track per-recipient read acknowledgments.",
+			Description: "Send, read, acknowledge, or wait for durable agent-to-agent and user-to-agent messages (direct to an agent_id or broadcast to \"*\"). Messages push immediately to SSE/wait subscribers and automatically piggyback onto the recipient's next MCP tool response when idle. Secret-scanned before persistence.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":          map[string]any{"type": "string", "enum": []string{"send", "inbox", "ack"}, "description": "Operation: send a message, read inbox, or ack message ID(s)."},
+					"action":          map[string]any{"type": "string", "enum": []string{"send", "inbox", "ack", "wait"}, "description": "Operation: send a message, read inbox, ack message ID(s), or wait (low-resource blocking wait up to 30s for new messages)."},
 					"from_agent_id":   map[string]any{"type": "string", "description": "Sender agent ID (required for action=\"send\")."},
 					"to_agent_id":     map[string]any{"type": "string", "description": "Recipient agent ID or \"*\" / \"all\" for fleet broadcast (required for action=\"send\")."},
-					"agent_id":        map[string]any{"type": "string", "description": "Calling agent ID (required for action=\"inbox\" and action=\"ack\")."},
+					"agent_id":        map[string]any{"type": "string", "description": "Calling agent ID (required for action=\"inbox\", \"ack\", and \"wait\")."},
 					"subject":         map[string]any{"type": "string", "description": "Optional concise subject line."},
 					"body":            map[string]any{"type": "string", "description": "Message content (required for action=\"send\"; secret-scanned)."},
 					"repo":            map[string]any{"type": "string", "description": "Optional repository scope or filter."},
@@ -2132,6 +2265,8 @@ func toolDefinitions(hasEmbedder, memoryOnly bool) []toolDefinition {
 					"limit":           map[string]any{"type": "integer", "description": "Maximum messages to return (default: 20, max: 100)."},
 					"message_id":      map[string]any{"type": "string", "description": "Single message ID to acknowledge (action=\"ack\")."},
 					"message_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Multiple message IDs to acknowledge (action=\"ack\")."},
+					"timeout_sec":     map[string]any{"type": "integer", "description": "For action=\"wait\": max seconds to block waiting for push delivery (default: 20, max: 30)."},
+					"after_id":        map[string]any{"type": "string", "description": "For action=\"wait\": only return messages newer than this message ID."},
 				},
 				"required": []string{"action"},
 			},

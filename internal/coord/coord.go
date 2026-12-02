@@ -59,13 +59,18 @@ type MessageRecord struct {
 	ThreadID     string           `json:"thread_id,omitempty"`
 	ThreadLower  string           `json:"thread_lower,omitempty"`
 	Priority     string           `json:"priority"`
-	CreatedAt    int64            `json:"created_at"`
-	CreatedAtISO string           `json:"created_at_iso"`
-	ExpiresAt    int64            `json:"expires_at"`
-	ExpiresAtISO string           `json:"expires_at_iso"`
-	AckBy        map[string]int64 `json:"ack_by,omitempty"`
-	AckCount     int              `json:"ack_count"`
-	Unread       bool             `json:"unread,omitempty"`
+	CreatedAt          int64            `json:"created_at"`
+	CreatedAtISO       string           `json:"created_at_iso"`
+	ExpiresAt          int64            `json:"expires_at"`
+	ExpiresAtISO       string           `json:"expires_at_iso"`
+	AckBy              map[string]int64 `json:"ack_by,omitempty"`
+	AckCount           int              `json:"ack_count"`
+	Unread             bool             `json:"unread,omitempty"`
+	DeliveredBy        map[string]int64 `json:"delivered_by,omitempty"`
+	DeliveredCount     int              `json:"delivered_count,omitempty"`
+	PushedLiveTo       []string         `json:"pushed_live_to,omitempty"`
+	PushedLiveCount    int              `json:"pushed_live_count,omitempty"`
+	DeliveryMode       string           `json:"delivery_mode,omitempty"` // live_push | piggyback | queued
 }
 
 // InboxOptions filters agent_message(action="inbox").
@@ -298,9 +303,13 @@ type Service struct {
 	flushFn  func() error
 	readOnly bool
 
-	msgCol   *collections.Collection
-	leaseCol *collections.Collection
-	turnCol  *collections.Collection
+	msgCol      *collections.Collection
+	leaseCol    *collections.Collection
+	turnCol     *collections.Collection
+	presenceCol *collections.Collection
+
+	broker   *pushBroker
+	presence *presenceState
 
 	mu    sync.Mutex
 	nowFn func() time.Time
@@ -316,6 +325,8 @@ func OpenOnManager(mgr *collections.CollectionManager, flushFn func() error, rea
 		manager:  mgr,
 		flushFn:  flushFn,
 		readOnly: readOnly,
+		broker:   newPushBroker(),
+		presence: newPresenceState(),
 		nowFn:    func() time.Time { return time.Now().UTC() },
 	}
 	if err := s.ensureCollections(); err != nil {
@@ -398,6 +409,19 @@ func (s *Service) ensureCollections() error {
 				{Name: "created_at", Field: "created_at", ValueType: collections.IndexValueInt64},
 			},
 		},
+		{
+			Name: ColAgentPresence,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatJSON,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "repo_lower", Field: "repo_lower", ValueType: collections.IndexValueString},
+				{Name: "status", Field: "status", ValueType: collections.IndexValueString},
+				{Name: "last_seen_at", Field: "last_seen_at", ValueType: collections.IndexValueInt64},
+			},
+		},
 	}
 
 	opened := make(map[string]*collections.Collection, len(metas))
@@ -423,6 +447,7 @@ func (s *Service) ensureCollections() error {
 	s.msgCol = opened[ColAgentMessages]
 	s.leaseCol = opened[ColAgentLeases]
 	s.turnCol = opened[ColCoordTurns]
+	s.presenceCol = opened[ColAgentPresence]
 	if !s.readOnly {
 		if err := s.backfillNormalizedFieldsLocked(); err != nil {
 			return fmt.Errorf("coord: backfill normalized index fields: %w", err)
@@ -695,8 +720,10 @@ func (s *Service) sendMessageLocked(in SendMessageInput, flush bool) (MessageRec
 		CreatedAtISO: now.Format(time.RFC3339),
 		ExpiresAt:    exp.Unix(),
 		ExpiresAtISO: exp.Format(time.RFC3339),
+		DeliveryMode: "queued",
 	}
 	populateMessageLowerFields(&rec)
+
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		return MessageRecord{}, err
@@ -704,10 +731,32 @@ func (s *Service) sendMessageLocked(in SendMessageInput, flush bool) (MessageRec
 	if _, err := s.msgCol.Insert([]byte(rec.ID), raw); err != nil {
 		return MessageRecord{}, fmt.Errorf("coord: insert message: %w", err)
 	}
+	// Attempt non-blocking live push first and record delivery ONLY for
+	// subscribers whose stream actually accepted the message (respecting repo
+	// filter and channel buffer capacity).
+	if s.broker != nil {
+		if accepted := s.broker.Publish(rec); len(accepted) > 0 {
+			rec.PushedLiveTo = accepted
+			rec.PushedLiveCount = len(accepted)
+			rec.DeliveryMode = "live_push"
+			rec.DeliveredBy = make(map[string]int64, len(accepted))
+			for _, target := range accepted {
+				rec.DeliveredBy[strings.ToLower(target)] = now.Unix()
+			}
+			rec.DeliveredCount = len(rec.DeliveredBy)
+			if updated, mErr := json.Marshal(rec); mErr == nil {
+				_ = putDoc(s.msgCol, []byte(rec.ID), updated)
+			}
+		}
+	}
 	if flush {
 		if err := s.flushLocked(); err != nil {
 			return rec, err
 		}
+	}
+	// Bump sequence for O(1) piggyback push fast-path.
+	if s.presence != nil {
+		s.presence.msgSeq.Add(1)
 	}
 	return rec, nil
 }
@@ -1054,6 +1103,9 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 	if changed {
 		if err := s.flushLocked(); err != nil {
 			return res, err
+		}
+		if s.presence != nil {
+			s.presence.msgSeq.Add(1)
 		}
 	}
 	return res, nil
@@ -1896,7 +1948,6 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := s.now()
 	rec := TurnRecord{
 		ID:           newID("turn", now),
@@ -1917,14 +1968,31 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 	}
 	raw, err := json.Marshal(rec)
 	if err != nil {
+		s.mu.Unlock()
 		return TurnRecord{}, err
 	}
 	if _, err := s.turnCol.Insert([]byte(rec.ID), raw); err != nil {
+		s.mu.Unlock()
 		return TurnRecord{}, fmt.Errorf("coord: insert turn: %w", err)
 	}
 	if err := s.flushLocked(); err != nil {
+		s.mu.Unlock()
 		return rec, err
 	}
+	s.mu.Unlock()
+
+	s.TouchPresencePassive(TouchPresenceInput{
+		AgentID:   rec.AgentID,
+		SessionID: rec.SessionID,
+		Host:      rec.Host,
+		Repo:      rec.Repo,
+		Branch:    rec.Branch,
+		TaskRef:   rec.TaskRef,
+		Status:    rec.Status,
+		Summary:   rec.Summary,
+		LastTool:  "register_turn",
+		IncTurns:  true,
+	})
 	return rec, nil
 }
 

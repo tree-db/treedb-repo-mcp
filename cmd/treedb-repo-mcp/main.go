@@ -333,6 +333,7 @@ Commands:
   daemon   Run persistent sync daemon (fsnotify + git fast-forward poller + GitHub poller + Unix socket / Streamable HTTP MCP; supports --config)
   mcp      Run stdio MCP server (proxies to daemon by default, or use --readonly for direct RO mode; supports --config)
   memory-serve  Run standalone zero-repo Agentic Memory MCP server (stdio or --http)
+  agent    Active agent fleet & low-resource push CLI: agent watch|list|send|heartbeat
   embed-warmup  Pre-download and verify managed local llama-server (Metal GPU on Apple Silicon)
   embed-presets List built-in embedding model presets
   repo     Manage multi-repo registry: repo add <path>, repo remove <name>, repo list
@@ -383,6 +384,8 @@ func main() {
 		err = runPull(args)
 	case "memory-serve":
 		err = runMemoryServe(args)
+	case "agent":
+		err = runAgentCommand(args)
 	case "version", "--version", "-v":
 		fmt.Printf("%s %s\n", mcpserver.ServerName, mcpserver.ServerVersion)
 		return

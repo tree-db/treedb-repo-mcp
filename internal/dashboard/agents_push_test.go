@@ -1,0 +1,208 @@
+package dashboard
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/snissn/treedb-repo-mcp/internal/memory"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+func TestDashboardActiveAgentsAndSSEPush(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "mem-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	h := NewStandalone(memory.NewService(st), coordSvc)
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	// 1. Verify HTML includes Active Agents & Live Push UI with zero CSS motion.
+	resp, err := http.Get(ts.URL + "/dashboard")
+	if err != nil {
+		t.Fatalf("GET /dashboard: %v", err)
+	}
+	var htmlBuf bytes.Buffer
+	_, _ = htmlBuf.ReadFrom(resp.Body)
+	resp.Body.Close()
+	html := htmlBuf.String()
+	for _, marker := range []string{
+		"Active Agents &amp; Live Push",
+		"quickPushBox",
+		"activeAgentOptions",
+		"pushConnectSnippet",
+	} {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("expected %q in /dashboard HTML", marker)
+		}
+	}
+	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") {
+		t.Fatalf("expected zero CSS motion in /dashboard HTML")
+	}
+
+	// 2. Heartbeat a presence-only agent via POST /api/agents/heartbeat.
+	hbResp, err := http.Post(ts.URL+"/api/agents/heartbeat", "application/json", strings.NewReader(`{
+		"agent_id":"agy-laptop",
+		"host":"macbook",
+		"client":"antigravity",
+		"repo":"snissn/gomap",
+		"branch":"main",
+		"task_ref":"PR#6053",
+		"status":"working",
+		"summary":"Implementing active agent push"
+	}`))
+	if err != nil || hbResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/agents/heartbeat err=%v status=%v", err, hbResp)
+	}
+	hbResp.Body.Close()
+
+	// 3. Connect a second agent via GET /api/messages/stream SSE.
+	sseCtx, cancelSSE := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/messages/stream?agent_id=codex-185&repo=snissn/gomap&host=host185", nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /api/messages/stream: %v", err)
+	}
+	defer sseResp.Body.Close()
+	if ct := sseResp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("expected text/event-stream, got %q", ct)
+	}
+
+	connectedCh := make(chan struct{}, 1)
+	msgCh := make(chan coord.MessageRecord, 2)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		var eventType string
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "event: ") {
+				eventType = strings.TrimPrefix(line, "event: ")
+			} else if strings.HasPrefix(line, "data: ") {
+				data := strings.TrimPrefix(line, "data: ")
+				if eventType == "connected" {
+					select {
+					case connectedCh <- struct{}{}:
+					default:
+					}
+				} else if eventType == "message" {
+					var m coord.MessageRecord
+					if json.Unmarshal([]byte(data), &m) == nil {
+						msgCh <- m
+					}
+				}
+			}
+		}
+	}()
+
+	select {
+	case <-connectedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for SSE connected event")
+	}
+
+	// 4. GET /api/agents should list both agents, with codex-185 push_connected=true first.
+	agResp, err := http.Get(ts.URL + "/api/agents?repo=snissn/gomap")
+	if err != nil {
+		t.Fatalf("GET /api/agents: %v", err)
+	}
+	var agPayload struct {
+		Agents  []coord.AgentSummary   `json:"agents"`
+		Summary coord.AgentListSummary `json:"summary"`
+	}
+	if err := json.NewDecoder(agResp.Body).Decode(&agPayload); err != nil {
+		t.Fatalf("decode /api/agents: %v", err)
+	}
+	agResp.Body.Close()
+	if len(agPayload.Agents) != 2 || agPayload.Summary.PushConnectedCount != 1 || agPayload.Summary.OnlineCount != 2 {
+		t.Fatalf("unexpected /api/agents payload: sum=%+v agents=%+v", agPayload.Summary, agPayload.Agents)
+	}
+	if agPayload.Agents[0].AgentID != "codex-185" || !agPayload.Agents[0].PushConnected {
+		t.Fatalf("expected push-connected agent first, got %+v", agPayload.Agents[0])
+	}
+
+	// 5. User pushes a message via POST /api/messages -> delivered instantly over SSE!
+	sendResp, err := http.Post(ts.URL+"/api/messages", "application/json", strings.NewReader(`{
+		"from_agent_id":"owner",
+		"to_agent_id":"codex-185",
+		"repo":"snissn/gomap",
+		"priority":"urgent",
+		"subject":"Website push",
+		"body":"Switch focus to PR #6055 now."
+	}`))
+	if err != nil || sendResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/messages err=%v status=%v", err, sendResp)
+	}
+	var sent coord.MessageRecord
+	_ = json.NewDecoder(sendResp.Body).Decode(&sent)
+	sendResp.Body.Close()
+	if sent.DeliveryMode != "live_push" || sent.PushedLiveCount != 1 {
+		t.Fatalf("expected live_push delivery receipt, got %+v", sent)
+	}
+
+	select {
+	case pushed := <-msgCh:
+		if pushed.ID != sent.ID || pushed.Body != "Switch focus to PR #6055 now." {
+			t.Fatalf("unexpected SSE pushed message: %+v", pushed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for SSE push message")
+	}
+
+	// 6. Test HTTP long-poll GET /api/messages/wait waking immediately on POST /api/messages.
+	waitDone := make(chan coord.WaitMessagesResult, 1)
+	go func() {
+		wResp, wErr := http.Get(ts.URL + "/api/messages/wait?agent_id=waiter-1&timeout_sec=5")
+		if wErr != nil {
+			t.Errorf("GET /api/messages/wait: %v", wErr)
+			return
+		}
+		defer wResp.Body.Close()
+		var wr coord.WaitMessagesResult
+		_ = json.NewDecoder(wResp.Body).Decode(&wr)
+		waitDone <- wr
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+	pResp, err := http.Post(ts.URL+"/api/messages", "application/json", strings.NewReader(`{
+		"from_agent_id":"owner",
+		"to_agent_id":"waiter-1",
+		"body":"Wake up waiter!"
+	}`))
+	if err != nil {
+		t.Fatalf("POST /api/messages waiter: %v", err)
+	}
+	pResp.Body.Close()
+
+	select {
+	case wr := <-waitDone:
+		if !wr.Pushed || len(wr.Messages) != 1 || wr.Messages[0].Body != "Wake up waiter!" {
+			t.Fatalf("unexpected long-poll result: %+v", wr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for long-poll push")
+	}
+}
