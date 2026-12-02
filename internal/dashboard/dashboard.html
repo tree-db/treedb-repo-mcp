@@ -548,7 +548,7 @@
           <tr>
             <th>Repository</th>
             <th>Health</th>
-            <th>Embeddings (171 GPU)</th>
+            <th>Vector Embeddings</th>
             <th>Commit / Lag</th>
             <th>Files / Symbols</th>
             <th>Disk</th>
@@ -1075,7 +1075,7 @@ function embedCell(r) {
     return `<span class="badge b-blue">backfilling ${pct}%</span>
       <div class="prog"><div class="prog-fill" style="width:${Math.min(100, pct)}%"></div></div>`;
   }
-  if (st === 'pending') return `<span class="badge b-amber">lexical ready · GPU queued</span>`;
+  if (st === 'pending') return `<span class="badge b-amber">lexical ready · embedding queued</span>`;
   return `<span class="badge b-red" title="${esc(r.embedding_error)}">error</span>`;
 }
 
@@ -2361,7 +2361,7 @@ function render(data) {
   } else {
     document.getElementById('pageTitle').textContent = 'TreeDB Multi-Repo MCP — Owner Dashboard';
     document.getElementById('serverMeta').textContent =
-      `default: ${data.default_repo || 'none'} · window: ${globalWindow}${scopeTag} · GPU queue: ${qLen} · health: ${data.overall_health}`;
+      `default: ${data.default_repo || 'none'} · window: ${globalWindow}${scopeTag} · embedding backfill queue: ${qLen} · health: ${data.overall_health}`;
   }
 
   document.getElementById('sessionsHeading').textContent =
@@ -2389,7 +2389,7 @@ function render(data) {
     const totalTok = Number(ov.total_req_tokens_24h || 0) + Number(ov.total_resp_tokens_24h || 0);
     kpis += `
       <div class="kpi"><div class="label">MCP Queries (${winLabel})</div><div class="val">${ov.queries_24h || 0}</div><div class="hint">err ${(ov.error_rate_pct_24h || 0).toFixed(1)}% · p50 ${ov.p50_latency_ms_24h || 0}ms / p95 ${ov.p95_latency_ms_24h || 0}ms${totalTok ? ' · ~' + fmtTokens(totalTok) + ' tok' : ''}</div></div>
-      <div class="kpi"><div class="label">Mounted Repos</div><div class="val">${data.repo_count || 0}</div><div class="hint">${diskGiB} GiB · ${qLen ? qLen + ' GPU queued' : 'settled'}</div></div>
+      <div class="kpi"><div class="label">Mounted Repos</div><div class="val">${data.repo_count || 0}</div><div class="hint">${diskGiB} GiB · ${qLen ? qLen + ' embedding backfill queued' : 'embeddings up to date'}</div></div>
     `;
   }
   document.getElementById('kpiStrip').innerHTML = kpis;
