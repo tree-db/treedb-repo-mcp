@@ -11,6 +11,9 @@ const (
 	// presenceExpirySec automatically expires dead inactive presence records
 	// after 7 days of inactivity (unless holding an active lease or push stream).
 	presenceExpirySec = 7 * 24 * 60 * 60
+	// deadNoTurnExpirySec expires ephemeral hook/probe rows with zero turns
+	// after 24 hours of inactivity so dead rows clean themselves up automatically.
+	deadNoTurnExpirySec = 24 * 60 * 60
 	// autoPruneIntervalSec throttles automatic lazy dead-row expiry.
 	autoPruneIntervalSec = 10 * 60
 )
@@ -409,17 +412,23 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 
 	toDelete := make(map[string]bool)
 
-	// 1. Mark expired dead rows.
+	// 1. Mark expired dead rows (24h for ephemeral zero-turn rows, maxAgeSec for all others).
+	shortCutoff := nowUnix - deadNoTurnExpirySec
+	if cutoff > shortCutoff {
+		shortCutoff = cutoff
+	}
 	for _, rec := range all {
 		if protected[rec.AgentLower] {
 			continue
 		}
-		if rec.LastSeenAt > 0 && rec.LastSeenAt < cutoff {
+		if rec.LastSeenAt > 0 && (rec.LastSeenAt < cutoff || (rec.TurnCount == 0 && rec.LastSeenAt < shortCutoff)) {
 			toDelete[rec.AgentLower] = true
 		}
 	}
 
-	// 2. Optionally remove older split-identity duplicates for the same canonical session_id.
+	// 2. Optionally remove redundant split-identity duplicates for the same
+	//    canonical session_id, preserving the friendly non-generated agent row
+	//    (which carries summary/task_ref/repo) and the freshest hook row.
 	if removeDuplicates {
 		bySess := make(map[string][]AgentPresenceRecord)
 		for _, rec := range all {
@@ -433,20 +442,32 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 			if len(members) <= 1 {
 				continue
 			}
-			// Keep the single best record (prefer freshest hook client with tokens,
-			// otherwise freshest record overall).
-			sort.Slice(members, func(i, j int) bool {
-				hi := isHarnessHookClient(members[i].Client)
-				hj := isHarnessHookClient(members[j].Client)
-				if hi != hj {
-					return hi
+			var hookRows, friendlyRows []AgentPresenceRecord
+			for _, m := range members {
+				if isGeneratedHookAgentID(m.AgentID, m.SessionID) {
+					hookRows = append(hookRows, m)
+				} else {
+					friendlyRows = append(friendlyRows, m)
 				}
-				if members[i].LastSeenAt != members[j].LastSeenAt {
-					return members[i].LastSeenAt > members[j].LastSeenAt
+			}
+			// Keep at most 1 freshest generated hook row and 1 freshest friendly row
+			// while recent; if a session has been inactive >1h, keep only the single best row.
+			sortByFresh := func(s []AgentPresenceRecord) {
+				sort.Slice(s, func(i, j int) bool {
+					if s[i].LastSeenAt != s[j].LastSeenAt {
+						return s[i].LastSeenAt > s[j].LastSeenAt
+					}
+					return s[i].TokenTotal > s[j].TokenTotal
+				})
+			}
+			sortByFresh(hookRows)
+			sortByFresh(friendlyRows)
+			for _, dup := range hookRows[min(1, len(hookRows)):] {
+				if !protected[dup.AgentLower] {
+					toDelete[dup.AgentLower] = true
 				}
-				return members[i].TokenTotal > members[j].TokenTotal
-			})
-			for _, dup := range members[1:] {
+			}
+			for _, dup := range friendlyRows[min(1, len(friendlyRows)):] {
 				if !protected[dup.AgentLower] {
 					toDelete[dup.AgentLower] = true
 				}

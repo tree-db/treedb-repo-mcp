@@ -156,10 +156,13 @@ func TestKnowledgeBaseVsActivityLogAndPurge(t *testing.T) {
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
 	html := rec.Body.String()
-	for _, marker := range []string{"Unified Activity Log", "Knowledge Base", "activityFilterType", "Prune Dead Rows", "groupAgentsWithSubagents"} {
+	for _, marker := range []string{"Unified Activity Log", "Knowledge Base", "activityFilterType", "groupAgentsWithSubagents"} {
 		if !strings.Contains(html, marker) {
 			t.Fatalf("expected %q in /dashboard HTML", marker)
 		}
+	}
+	if strings.Contains(html, "Prune Dead Rows") {
+		t.Fatalf("expected Prune Dead Rows button to be removed (dead rows expire automatically)")
 	}
 	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") {
 		t.Fatalf("expected zero CSS motion in /dashboard HTML")

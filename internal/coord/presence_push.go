@@ -1220,11 +1220,11 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		return a
 	}
 
-	// Lazy automatic expiry for dead presence rows (at most once every 10 minutes).
+	// Lazy automatic expiry + duplicate cleanup for dead presence rows (at most once every 10 minutes).
 	if !s.readOnly && s.presenceCol != nil {
 		lastPrune := s.presence.lastAutoPrune.Load()
 		if nowUnix-lastPrune >= autoPruneIntervalSec && s.presence.lastAutoPrune.CompareAndSwap(lastPrune, nowUnix) {
-			_, _ = s.PruneStalePresence(ctx, presenceExpirySec, false)
+			_, _ = s.PruneStalePresence(ctx, presenceExpirySec, true)
 		}
 	}
 

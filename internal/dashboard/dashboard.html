@@ -448,7 +448,6 @@
         </select>
         <select id="agentFilterRepo" onchange="loadAgents()"><option value="">All Repos</option></select>
         <input id="agentFilterQ" type="text" placeholder="Search agent, host, task…" oninput="debouncedLoadAgents()" style="width:180px" />
-        <button class="sm" type="button" onclick="pruneDeadAgents()" title="Remove expired dead rows and split duplicates">Prune Dead Rows</button>
         <button class="sm secondary" type="button" onclick="openQuickPush('*', '', '', 'Broadcast to all active agents')">+ Broadcast (*)</button>
       </div>
     </div>
@@ -1292,22 +1291,6 @@ async function loadAgents() {
     if (!st && !q) updateActiveAgentPickers(data.agents || []);
   } catch (e) {
     showAgentMsg('Failed to load active agents: ' + e.message, false);
-  }
-}
-
-async function pruneDeadAgents() {
-  try {
-    const resp = await fetch('/api/agents/prune', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({older_than_sec: 86400, remove_duplicates: true}),
-    });
-    const d = await resp.json();
-    if (!resp.ok) throw new Error(d.error || resp.statusText);
-    showAgentMsg(`Pruned ${d.pruned || 0} expired/duplicate presence row(s).`, true);
-    await Promise.all([loadDashboard(), loadAgents()]);
-  } catch (e) {
-    showAgentMsg('Prune failed: ' + e.message, false);
   }
 }
 
