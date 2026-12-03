@@ -23,21 +23,22 @@ const (
 
 // HandoffInput configures memory_handoff.
 type HandoffInput struct {
-	Namespace          string   `json:"namespace,omitempty"`
-	Branch             string   `json:"branch,omitempty"`
-	TaskRef            string   `json:"task_ref,omitempty"`
-	Summary            string   `json:"summary"`
-	Completed          []string `json:"completed,omitempty"`
-	Blockers           []string `json:"blockers,omitempty"`
-	NextSteps          []string `json:"next_steps,omitempty"`
-	LinkedPaths        []string `json:"linked_paths,omitempty"`
-	LinkedSymbols      []string `json:"linked_symbols,omitempty"`
-	Entities           []string `json:"entities,omitempty"`
-	LinkedCommitSHA    string   `json:"linked_commit_sha,omitempty"`
-	SourceAgentID      string   `json:"source_agent_id,omitempty"`
-	SourceTurnID       string   `json:"source_turn_id,omitempty"`
-	VerificationStatus string   `json:"verification_status,omitempty"`
-	TTLSeconds         int64    `json:"ttl_seconds,omitempty"`
+	Namespace          string            `json:"namespace,omitempty"`
+	Branch             string            `json:"branch,omitempty"`
+	TaskRef            string            `json:"task_ref,omitempty"`
+	Summary            string            `json:"summary"`
+	Completed          []string          `json:"completed,omitempty"`
+	Blockers           []string          `json:"blockers,omitempty"`
+	NextSteps          []string          `json:"next_steps,omitempty"`
+	LinkedPaths        []string          `json:"linked_paths,omitempty"`
+	LinkedSymbols      []string          `json:"linked_symbols,omitempty"`
+	Entities           []string          `json:"entities,omitempty"`
+	LinkedCommitSHA    string            `json:"linked_commit_sha,omitempty"`
+	LinkedFileHashes   map[string]string `json:"linked_file_hashes,omitempty"`
+	SourceAgentID      string            `json:"source_agent_id,omitempty"`
+	SourceTurnID       string            `json:"source_turn_id,omitempty"`
+	VerificationStatus string            `json:"verification_status,omitempty"`
+	TTLSeconds         int64             `json:"ttl_seconds,omitempty"`
 }
 
 // PackOptions configures memory_pack.
@@ -252,6 +253,7 @@ func (s *Service) Handoff(ctx context.Context, in HandoffInput) (MemoryView, err
 		LinkedSymbols:      in.LinkedSymbols,
 		Entities:           in.Entities,
 		LinkedCommitSHA:    in.LinkedCommitSHA,
+		LinkedFileHashes:   in.LinkedFileHashes,
 		SourceAgentID:      in.SourceAgentID,
 		SourceTurnID:       in.SourceTurnID,
 		SupersedesID:       prevID,
@@ -512,7 +514,11 @@ func formatMemoryMarkdown(mv MemoryView, maxBodyTokens int) string {
 		meta = append([]string{mv.Repo}, meta...)
 	}
 	if mv.StaleCodeWarning {
-		meta = append(meta, "STALE_CODE_DRIFT")
+		if strings.Contains(mv.StaleCodeReason, "[STALE_DOC_DRIFT]") {
+			meta = append(meta, "[STALE_DOC_DRIFT]")
+		} else {
+			meta = append(meta, "STALE_CODE_DRIFT")
+		}
 	}
 	title := mv.Title
 	if title == "" {

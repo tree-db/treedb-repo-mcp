@@ -438,6 +438,72 @@ func TestMCPDocsProfileMultiRepoAndDynamicRegisterCorpus(t *testing.T) {
 	if found.SourceKind != config.SourceKindCorpus || found.IndexPDFs == nil || !*found.IndexPDFs || found.MaxDocBytes != 67108864 || found.PDFOCR != "off" {
 		t.Fatalf("persisted RepoEntry mismatch: %+v", found)
 	}
+
+	// Security regression: remote MCP register_repo MUST reject pdf_ocr="cmd" and pdf_ocr_cmd.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{
+			name: "pdf_ocr=cmd",
+			args: map[string]any{
+				"path":        corpusDir,
+				"name":        "cmd-rejected-1",
+				"source_kind": "corpus",
+				"pdf_ocr":     "cmd",
+			},
+		},
+		{
+			name: "pdf_ocr_cmd",
+			args: map[string]any{
+				"path":        corpusDir,
+				"name":        "cmd-rejected-2",
+				"source_kind": "corpus",
+				"pdf_ocr_cmd": "echo pwned {image}",
+			},
+		},
+	} {
+		env := callMCPToolFull(t, srv, "register_repo", tc.args)
+		if !env.Result.IsError || !strings.Contains(env.Result.Content[0].Text, "not via remote MCP register_repo") {
+			t.Fatalf("expected remote MCP rejection for %s, got %+v", tc.name, env)
+		}
+	}
+
+	// Verify register_repo schema enum omits "cmd".
+	listReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)))
+	listReq.Header.Set("Content-Type", "application/json")
+	listRec := httptest.NewRecorder()
+	srv.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("tools/list HTTP %d: %s", listRec.Code, listRec.Body.String())
+	}
+	var listResp struct {
+		Result struct {
+			Tools []struct {
+				Name        string         `json:"name"`
+				InputSchema map[string]any `json:"inputSchema"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("decode tools/list: %v", err)
+	}
+	for _, tool := range listResp.Result.Tools {
+		if tool.Name != "register_repo" {
+			continue
+		}
+		props, _ := tool.InputSchema["properties"].(map[string]any)
+		ocrProp, _ := props["pdf_ocr"].(map[string]any)
+		enumVals, _ := ocrProp["enum"].([]any)
+		for _, v := range enumVals {
+			if s, _ := v.(string); s == "cmd" {
+				t.Fatalf("MCP register_repo pdf_ocr schema must NOT advertise \"cmd\": %v", enumVals)
+			}
+		}
+		if _, hasCmd := props["pdf_ocr_cmd"]; hasCmd {
+			t.Fatalf("MCP register_repo schema must NOT advertise pdf_ocr_cmd")
+		}
+	}
 }
 
 func boolPtr(v bool) *bool { return &v }

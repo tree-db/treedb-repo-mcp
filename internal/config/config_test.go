@@ -276,3 +276,108 @@ func TestSourceKindAutoDetectAndPDFClassification(t *testing.T) {
 		t.Fatalf("expected ValidateSourceKind error for invalid_kind")
 	}
 }
+
+func TestPDFOCRConfigAndRegistrySettings(t *testing.T) {
+	corpusDir := t.TempDir()
+	cfg, err := DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EffectivePDFOCR() != "auto" {
+		t.Fatalf("default EffectivePDFOCR = %q, want auto", cfg.EffectivePDFOCR())
+	}
+	if cfg.EffectivePDFOCRConcurrency() != DefaultPDFOCRConcurrency || cfg.EffectivePDFOCRConcurrency() != 2 {
+		t.Fatalf("default EffectivePDFOCRConcurrency = %d, want 2", cfg.EffectivePDFOCRConcurrency())
+	}
+	if cfg.EffectivePDFOCRMaxPages() != DefaultPDFOCRMaxPages || cfg.EffectivePDFOCRMaxPages() != 200 {
+		t.Fatalf("default EffectivePDFOCRMaxPages = %d, want 200", cfg.EffectivePDFOCRMaxPages())
+	}
+	if cfg.EffectivePDFOCRTimeout() != DefaultPDFOCRTimeout || cfg.EffectivePDFOCRTimeout() != 60*time.Second {
+		t.Fatalf("default EffectivePDFOCRTimeout = %v, want 60s", cfg.EffectivePDFOCRTimeout())
+	}
+
+	// Setting PDFOCRCmd without explicit PDFOCR selects "cmd" automatically
+	// and changes PDFExtractConfigFingerprint without affecting code files.
+	baseFP := cfg.PDFExtractConfigFingerprint()
+	cfg.PDFOCRCmd = "my-ocr --img {image}"
+	if cfg.EffectivePDFOCR() != "cmd" {
+		t.Fatalf("EffectivePDFOCR with PDFOCRCmd = %q, want cmd", cfg.EffectivePDFOCR())
+	}
+	cmdFP := cfg.PDFExtractConfigFingerprint()
+	if cmdFP == baseFP {
+		t.Fatalf("PDFExtractConfigFingerprint must change when PDFOCRCmd changes: %q", cmdFP)
+	}
+	cfg.PDFOCRMaxPages = 50
+	if cfg.PDFExtractConfigFingerprint() == cmdFP {
+		t.Fatalf("PDFExtractConfigFingerprint must change when PDFOCRMaxPages changes")
+	}
+	maxPagesFP := cfg.PDFExtractConfigFingerprint()
+	cfg.PDFOCRConcurrency = 4
+	if cfg.PDFExtractConfigFingerprint() == maxPagesFP {
+		t.Fatalf("PDFExtractConfigFingerprint must change when PDFOCRConcurrency changes")
+	}
+
+	// Registry TOML round-trip preserves all PDF OCR settings.
+	regPath := filepath.Join(t.TempDir(), "repos.toml")
+	entry := RepoEntry{
+		Name: "docs",
+		Path: corpusDir,
+		RepoSettings: RepoSettings{
+			PDFOCR:            "cmd",
+			PDFOCRCmd:         "custom-ocr {image}",
+			PDFOCRConcurrency: 3,
+			PDFOCRMaxPages:    120,
+			PDFOCRTimeout:     "45s",
+		},
+	}
+	if _, _, err := AddRepoToRegistry(regPath, entry); err != nil {
+		t.Fatalf("AddRepoToRegistry: %v", err)
+	}
+	loaded, err := LoadRegistry(regPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry: %v", err)
+	}
+	resolved, _, _, err := ResolveRepoConfigs(loaded, regPath)
+	if err != nil || len(resolved) != 1 {
+		t.Fatalf("ResolveRepoConfigs: err=%v len=%d", err, len(resolved))
+	}
+	rc := resolved[0].Config
+	if rc.EffectivePDFOCR() != "cmd" || rc.EffectivePDFOCRCmd() != "custom-ocr {image}" ||
+		rc.EffectivePDFOCRConcurrency() != 3 || rc.EffectivePDFOCRMaxPages() != 120 ||
+		rc.EffectivePDFOCRTimeout() != 45*time.Second {
+		t.Fatalf("unexpected resolved PDF OCR config: %+v", rc)
+	}
+
+	// ValidatePDFOCR rejects invalid modes, cmd mismatches, and negative bounds.
+	badCases := []struct {
+		name string
+		cfg  Config
+	}{
+		{"bogus_mode", Config{PDFOCR: "bogus"}},
+		{"cmd_without_cmd_string", Config{PDFOCR: "cmd"}},
+		{"off_with_cmd", Config{PDFOCR: "off", PDFOCRCmd: "my-ocr {image}"}},
+		{"auto_with_cmd", Config{PDFOCR: "auto", PDFOCRCmd: "my-ocr {image}"}},
+		{"all_with_cmd", Config{PDFOCR: "all", PDFOCRCmd: "my-ocr {image}"}},
+		{"neg_concurrency", Config{PDFOCRConcurrency: -1}},
+		{"neg_max_pages", Config{PDFOCRMaxPages: -5}},
+		{"neg_timeout", Config{PDFOCRTimeout: -1 * time.Second}},
+	}
+	for _, tc := range badCases {
+		if err := tc.cfg.ValidatePDFOCR(); err == nil {
+			t.Fatalf("ValidatePDFOCR(%s) expected error, got nil", tc.name)
+		}
+	}
+	// Valid combinations pass ValidatePDFOCR.
+	for _, okCfg := range []Config{
+		{},
+		{PDFOCR: "auto"},
+		{PDFOCR: "all"},
+		{PDFOCR: "off"},
+		{PDFOCR: "cmd", PDFOCRCmd: "my-ocr {image}"},
+		{PDFOCRCmd: "my-ocr {image}"},
+	} {
+		if err := okCfg.ValidatePDFOCR(); err != nil {
+			t.Fatalf("ValidatePDFOCR(%+v) unexpected error: %v", okCfg, err)
+		}
+	}
+}

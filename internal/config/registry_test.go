@@ -584,3 +584,105 @@ query_prefix = "task: code retrieval | query: "
 		t.Fatalf("mixed explicit code-prefix corpus QueryPrefix = %q, want explicit per-source override preserved", got)
 	}
 }
+
+func TestRegistryPDFOCRValidationAndOverride(t *testing.T) {
+	tmp := t.TempDir()
+	docsDir := filepath.Join(tmp, "docs")
+	if err := os.MkdirAll(docsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Invalid pdf_ocr mode or mismatched cmd fails ResolveRepoConfigs.
+	for name, body := range map[string]string{
+		"bogus": `
+[[sources]]
+name = "d"
+path = "` + docsDir + `"
+pdf_ocr = "bogus"
+`,
+		"cmd_missing": `
+[[sources]]
+name = "d"
+path = "` + docsDir + `"
+pdf_ocr = "cmd"
+`,
+		"off_with_cmd": `
+[[sources]]
+name = "d"
+path = "` + docsDir + `"
+pdf_ocr = "off"
+pdf_ocr_cmd = "my-ocr {image}"
+`,
+		"neg_timeout": `
+[[sources]]
+name = "d"
+path = "` + docsDir + `"
+pdf_ocr_timeout = "-5s"
+`,
+	} {
+		p := filepath.Join(tmp, name+".toml")
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		reg, err := LoadRegistry(p)
+		if err != nil {
+			t.Fatalf("%s LoadRegistry: %v", name, err)
+		}
+		if _, _, _, err := ResolveRepoConfigs(reg, p); err == nil {
+			t.Fatalf("%s expected ResolveRepoConfigs validation error, got nil", name)
+		}
+	}
+
+	// 2. Repo-level pdf_ocr="off" cleanly overrides defaults pdf_ocr="cmd" + pdf_ocr_cmd.
+	overrideTOML := `
+[defaults]
+pdf_ocr = "cmd"
+pdf_ocr_cmd = "default-ocr {image}"
+
+[[sources]]
+name = "docs-off"
+path = "` + docsDir + `"
+pdf_ocr = "off"
+`
+	ovPath := filepath.Join(tmp, "override.toml")
+	if err := os.WriteFile(ovPath, []byte(overrideTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := LoadRegistry(ovPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry override: %v", err)
+	}
+	res, _, _, err := ResolveRepoConfigs(reg, ovPath)
+	if err != nil || len(res) != 1 {
+		t.Fatalf("ResolveRepoConfigs override: err=%v len=%d", err, len(res))
+	}
+	if res[0].Config.EffectivePDFOCR() != "off" || res[0].Config.EffectivePDFOCRCmd() != "" {
+		t.Fatalf("expected pdf_ocr=off with cleared default cmd, got %+v", res[0].Config)
+	}
+
+	// 3. Repo-level pdf_ocr_cmd without explicit pdf_ocr overrides [defaults] pdf_ocr="auto" -> "cmd".
+	inferCmdTOML := `
+[defaults]
+pdf_ocr = "auto"
+
+[[sources]]
+name = "docs-cmd"
+path = "` + docsDir + `"
+pdf_ocr_cmd = "custom-ocr {{image}} {{page}}"
+`
+	inferPath := filepath.Join(tmp, "infer_cmd.toml")
+	if err := os.WriteFile(inferPath, []byte(inferCmdTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	regInfer, err := LoadRegistry(inferPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry infer_cmd: %v", err)
+	}
+	resInfer, _, _, err := ResolveRepoConfigs(regInfer, inferPath)
+	if err != nil || len(resInfer) != 1 {
+		t.Fatalf("ResolveRepoConfigs infer_cmd: err=%v len=%d", err, len(resInfer))
+	}
+	if resInfer[0].Config.EffectivePDFOCR() != "cmd" || resInfer[0].Config.EffectivePDFOCRCmd() != "custom-ocr {{image}} {{page}}" {
+		t.Fatalf("expected inferred pdf_ocr=cmd, got %+v", resInfer[0].Config)
+	}
+}

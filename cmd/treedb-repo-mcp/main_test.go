@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -635,6 +636,65 @@ func TestResolveCLIProfile(t *testing.T) {
 		}
 		if err != nil || got != tc.want {
 			t.Fatalf("resolveCLIProfile(%q, %v) = (%q, %v), want (%q, nil)", tc.profile, tc.codeOnly, got, err, tc.want)
+		}
+	}
+}
+
+func TestPDFOCRCLIFlagsAndDaemonAutoStartArgs(t *testing.T) {
+	corpusDir := t.TempDir()
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf commonFlags
+	bindCommonFlags(fs, &cf)
+	if err := fs.Parse([]string{
+		"--repo", corpusDir,
+		"--pdf-ocr", "cmd",
+		"--pdf-ocr-cmd", "my-ocr-bin {image}",
+		"--pdf-ocr-concurrency", "3",
+		"--pdf-ocr-max-pages", "75",
+		"--pdf-ocr-timeout", "30s",
+	}); err != nil {
+		t.Fatalf("parse pdf-ocr flags: %v", err)
+	}
+	cfg, err := cf.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig: %v", err)
+	}
+	if cfg.EffectivePDFOCR() != "cmd" || cfg.EffectivePDFOCRCmd() != "my-ocr-bin {image}" ||
+		cfg.EffectivePDFOCRConcurrency() != 3 || cfg.EffectivePDFOCRMaxPages() != 75 ||
+		cfg.EffectivePDFOCRTimeout() != 30*time.Second {
+		t.Fatalf("unexpected PDF OCR config from flags: %+v", cfg)
+	}
+	args := cf.daemonAutoStartArgs(cfg)
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--pdf-ocr cmd",
+		"--pdf-ocr-cmd my-ocr-bin {image}",
+		"--pdf-ocr-concurrency 3",
+		"--pdf-ocr-max-pages 75",
+		"--pdf-ocr-timeout 30s",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in daemonAutoStartArgs, got: %s", want, joined)
+		}
+	}
+
+	// Invalid PDF OCR CLI flag combinations must fail closed in toConfig.
+	for name, badArgs := range map[string][]string{
+		"bogus_mode":      {"--repo", corpusDir, "--pdf-ocr", "bogus"},
+		"cmd_without_cmd": {"--repo", corpusDir, "--pdf-ocr", "cmd"},
+		"off_with_cmd":    {"--repo", corpusDir, "--pdf-ocr", "off", "--pdf-ocr-cmd", "my-ocr {image}"},
+		"neg_concurrency": {"--repo", corpusDir, "--pdf-ocr-concurrency", "-1"},
+		"neg_max_pages":   {"--repo", corpusDir, "--pdf-ocr-max-pages", "-10"},
+		"neg_timeout":     {"--repo", corpusDir, "--pdf-ocr-timeout", "-5s"},
+	} {
+		badFS := flag.NewFlagSet("mcp", flag.ContinueOnError)
+		var badCF commonFlags
+		bindCommonFlags(badFS, &badCF)
+		if err := badFS.Parse(badArgs); err != nil {
+			t.Fatalf("%s parse: %v", name, err)
+		}
+		if _, err := badCF.toConfig(); err == nil {
+			t.Fatalf("%s expected toConfig validation error, got nil", name)
 		}
 	}
 }

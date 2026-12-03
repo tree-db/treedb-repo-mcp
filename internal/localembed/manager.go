@@ -27,16 +27,26 @@ import (
 
 const (
 	DefaultIdleTTL = 5 * time.Minute
+
+	// ServerModeEmbedding runs llama-server in embedding mode (--embedding --pooling).
+	ServerModeEmbedding = "embedding"
+	// ServerModeChat runs llama-server in chat/vision completions mode (no --embedding/--pooling).
+	ServerModeChat = "chat"
 )
 
-// Spec defines a managed local llama-server embedding configuration.
+// Spec defines a managed local llama-server configuration (embedding or vision/chat).
 type Spec struct {
 	Preset          string
 	Model           string
 	HuggingFaceRepo string
 	ArtifactFile    string
 	ExpectedSHA256  string
-	Pooling         string // "mean" (default) or "last"
+	MMProjFilename  string   // optional multimodal projector GGUF filename or absolute path
+	MMProjURL       string   // optional explicit download URL for multimodal projector
+	MMProjSHA256    string   // optional expected SHA-256 digest for multimodal projector
+	ServerMode      string   // "" / "embedding" (default) or "chat"
+	ExtraServerArgs []string // optional additional llama-server CLI arguments
+	Pooling         string   // "mean" (default) or "last" (embedding mode only)
 	ContextTokens   int
 	Dimensions      int
 	SendDimensions  bool
@@ -45,6 +55,19 @@ type Spec struct {
 	IdleTTL         time.Duration
 	CacheDir        string
 	UseGPU          *bool // nil => auto (true on darwin/arm64, false otherwise)
+}
+
+func (s Spec) effectiveServerMode() string {
+	switch strings.ToLower(strings.TrimSpace(s.ServerMode)) {
+	case ServerModeChat:
+		return ServerModeChat
+	default:
+		return ServerModeEmbedding
+	}
+}
+
+func (s Spec) isChatMode() bool {
+	return s.effectiveServerMode() == ServerModeChat
 }
 
 func (s Spec) effectivePooling() string {
@@ -82,8 +105,15 @@ func (s Spec) instanceKey() string {
 	if artifact == "" {
 		artifact = strings.TrimSpace(s.Model)
 	}
-	return fmt.Sprintf("%s|%s|%d|%t|%s",
+	base := fmt.Sprintf("%s|%s|%d|%t|%s",
 		artifact, s.effectivePooling(), s.effectiveContextTokens(), s.effectiveUseGPU(), strings.TrimSpace(s.CacheDir))
+	mode := s.effectiveServerMode()
+	mmproj := strings.TrimSpace(s.MMProjFilename)
+	if mode == ServerModeEmbedding && mmproj == "" && len(s.ExtraServerArgs) == 0 {
+		return base
+	}
+	return fmt.Sprintf("%s|mode=%s|mmproj=%s|args=%s",
+		base, mode, mmproj, strings.Join(s.ExtraServerArgs, "\x00"))
 }
 
 // InstanceStatus reports the live runtime state of a managed llama-server child.
@@ -174,6 +204,22 @@ func (m *Manager) Warmup(ctx context.Context, spec Spec) (InstanceStatus, error)
 	st := inst.statusLocked()
 	inst.mu.Unlock()
 	return st, nil
+}
+
+// WithEndpoint lazily starts or wakes the managed llama-server for spec,
+// holds an in-flight lease while invoking fn(baseURL), and resets the idle
+// auto-sleep timer once fn completes.
+func (m *Manager) WithEndpoint(ctx context.Context, spec Spec, fn func(baseURL string) error) error {
+	if fn == nil {
+		return nil
+	}
+	inst := m.getOrCreate(spec)
+	baseURL, err := m.acquireForRequest(ctx, inst)
+	if err != nil {
+		return err
+	}
+	defer m.releaseAfterRequest(inst)
+	return fn(baseURL)
 }
 
 // Embed generates embeddings for texts using the managed llama-server, lazily
@@ -394,6 +440,64 @@ func (m *Manager) ensureAwake(ctx context.Context, inst *managedInstance) (strin
 	}
 }
 
+func buildLlamaServerArgs(modelPath, mmprojPath string, port int, spec Spec) []string {
+	ctxTokens := spec.effectiveContextTokens()
+	if ctxTokens > 8192 {
+		// Keep default local KV/embedding workspace bounded on laptops.
+		ctxTokens = 8192
+	}
+	if spec.isChatMode() {
+		args := []string{"-m", modelPath}
+		if strings.TrimSpace(mmprojPath) != "" {
+			args = append(args, "--mmproj", mmprojPath)
+		}
+		args = append(args,
+			"-c", strconv.Itoa(ctxTokens),
+			"--host", "127.0.0.1",
+			"--port", strconv.Itoa(port),
+		)
+		if spec.effectiveUseGPU() {
+			args = append(args, "-ngl", "99", "-fa", "on")
+		} else {
+			threads := runtime.NumCPU()
+			if threads < 1 {
+				threads = 4
+			}
+			args = append(args, "-t", strconv.Itoa(threads))
+		}
+		if len(spec.ExtraServerArgs) > 0 {
+			args = append(args, spec.ExtraServerArgs...)
+		}
+		return args
+	}
+
+	args := []string{
+		"-m", modelPath,
+		"--embedding",
+		"--pooling", spec.effectivePooling(),
+		"-c", strconv.Itoa(ctxTokens),
+		"-ub", "2048",
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(port),
+	}
+	if strings.TrimSpace(mmprojPath) != "" {
+		args = append(args, "--mmproj", mmprojPath)
+	}
+	if spec.effectiveUseGPU() {
+		args = append(args, "-ngl", "99", "-fa", "on", "-b", "4096")
+	} else {
+		threads := runtime.NumCPU()
+		if threads < 1 {
+			threads = 4
+		}
+		args = append(args, "-t", strconv.Itoa(threads), "-b", "2048")
+	}
+	if len(spec.ExtraServerArgs) > 0 {
+		args = append(args, spec.ExtraServerArgs...)
+	}
+	return args
+}
+
 func (m *Manager) startChild(ctx context.Context, spec Spec) (*exec.Cmd, <-chan error, string, int, error) {
 	llamaBin, err := EnsureLlamaServer(ctx, spec.CacheDir)
 	if err != nil {
@@ -407,35 +511,20 @@ func (m *Manager) startChild(ctx context.Context, spec Spec) (*exec.Cmd, <-chan 
 	if err != nil {
 		return nil, nil, "", 0, err
 	}
+	mmprojPath := ""
+	if strings.TrimSpace(spec.MMProjFilename) != "" {
+		mmprojPath, err = EnsureArtifact(ctx, spec.CacheDir, spec.HuggingFaceRepo, spec.MMProjFilename, spec.MMProjURL, spec.MMProjSHA256)
+		if err != nil {
+			return nil, nil, "", 0, err
+		}
+	}
 
 	port, err := reserveLoopbackPort()
 	if err != nil {
 		return nil, nil, "", 0, fmt.Errorf("localembed: reserve port: %w", err)
 	}
 
-	ctxTokens := spec.effectiveContextTokens()
-	if ctxTokens > 8192 {
-		// Keep default local KV/embedding workspace bounded on laptops.
-		ctxTokens = 8192
-	}
-	args := []string{
-		"-m", modelPath,
-		"--embedding",
-		"--pooling", spec.effectivePooling(),
-		"-c", strconv.Itoa(ctxTokens),
-		"-ub", "2048",
-		"--host", "127.0.0.1",
-		"--port", strconv.Itoa(port),
-	}
-	if spec.effectiveUseGPU() {
-		args = append(args, "-ngl", "99", "-fa", "on", "-b", "4096")
-	} else {
-		threads := runtime.NumCPU()
-		if threads < 1 {
-			threads = 4
-		}
-		args = append(args, "-t", strconv.Itoa(threads), "-b", "2048")
-	}
+	args := buildLlamaServerArgs(modelPath, mmprojPath, port, spec)
 
 	cmd := exec.Command(llamaBin, args...)
 	env := os.Environ()

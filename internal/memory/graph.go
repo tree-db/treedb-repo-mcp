@@ -402,8 +402,14 @@ func buildEdgesForMemory(rec MemoryRecord, relations []RelationInput) ([]EdgeRec
 		})
 	}
 
+	seenBasePaths := make(map[string]struct{}, len(rec.LinkedPaths))
 	for _, p := range rec.LinkedPaths {
-		addAuto("refers_to_file", "path:"+strings.ToLower(p), "path:"+p)
+		base, _ := SplitPathPageAnchor(p)
+		if _, dup := seenBasePaths[base]; dup {
+			continue
+		}
+		seenBasePaths[base] = struct{}{}
+		addAuto("refers_to_file", "path:"+strings.ToLower(base), "path:"+base)
 	}
 	for _, sym := range rec.LinkedSymbols {
 		addAuto("refers_to_symbol", "symbol:"+strings.ToLower(sym), "symbol:"+sym)

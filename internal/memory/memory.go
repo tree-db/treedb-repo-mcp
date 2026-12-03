@@ -60,103 +60,107 @@ var validVerificationStatuses = map[string]bool{
 
 // MemoryRecord is the persisted document stored inside TreeDB's agent_memories collection.
 type MemoryRecord struct {
-	ID                 string   `json:"id"`
-	Namespace          string   `json:"namespace"`
-	Kind               string   `json:"kind"`
-	Tier               string   `json:"tier,omitempty"`
-	VerificationStatus string   `json:"verification_status,omitempty"`
-	Confidence         float64  `json:"confidence,omitempty"`
-	Title              string   `json:"title,omitempty"`
-	Body               string   `json:"body"`
-	Tags               []string `json:"tags,omitempty"`
-	TagsText           string   `json:"tags_text,omitempty"`
-	LinkedPaths        []string `json:"linked_paths,omitempty"`
-	LinkedSymbols      []string `json:"linked_symbols,omitempty"`
-	Entities           []string `json:"entities,omitempty"`
-	LinkedText         string   `json:"linked_text,omitempty"`
-	LinkedCommitSHA    string   `json:"linked_commit_sha,omitempty"`
-	SourceTurnID       string   `json:"source_turn_id,omitempty"`
-	SourceAgentID      string   `json:"source_agent_id,omitempty"`
-	Version            int      `json:"version"`
-	SupersedesID       string   `json:"supersedes_id,omitempty"`
-	SupersededBy       string   `json:"superseded_by,omitempty"`
-	InvalidatedReason  string   `json:"invalidated_reason,omitempty"`
-	Active             bool     `json:"active"`
-	ValidFrom          int64    `json:"valid_from,omitempty"`
-	ValidUntil         int64    `json:"valid_until,omitempty"`
-	CreatedAt          int64    `json:"created_at"`
-	UpdatedAt          int64    `json:"updated_at"`
-	ExpiresAt          int64    `json:"expires_at,omitempty"`
-	AccessCount        int64    `json:"access_count,omitempty"`
-	LastAccessedAt     int64    `json:"last_accessed_at,omitempty"`
+	ID                 string            `json:"id"`
+	Namespace          string            `json:"namespace"`
+	Kind               string            `json:"kind"`
+	Tier               string            `json:"tier,omitempty"`
+	VerificationStatus string            `json:"verification_status,omitempty"`
+	Confidence         float64           `json:"confidence,omitempty"`
+	Title              string            `json:"title,omitempty"`
+	Body               string            `json:"body"`
+	Tags               []string          `json:"tags,omitempty"`
+	TagsText           string            `json:"tags_text,omitempty"`
+	LinkedPaths        []string          `json:"linked_paths,omitempty"`
+	LinkedPathAnchors  []string          `json:"linked_path_anchors,omitempty"`
+	LinkedSymbols      []string          `json:"linked_symbols,omitempty"`
+	Entities           []string          `json:"entities,omitempty"`
+	LinkedText         string            `json:"linked_text,omitempty"`
+	LinkedCommitSHA    string            `json:"linked_commit_sha,omitempty"`
+	LinkedFileHashes   map[string]string `json:"linked_file_hashes,omitempty"`
+	SourceTurnID       string            `json:"source_turn_id,omitempty"`
+	SourceAgentID      string            `json:"source_agent_id,omitempty"`
+	Version            int               `json:"version"`
+	SupersedesID       string            `json:"supersedes_id,omitempty"`
+	SupersededBy       string            `json:"superseded_by,omitempty"`
+	InvalidatedReason  string            `json:"invalidated_reason,omitempty"`
+	Active             bool              `json:"active"`
+	ValidFrom          int64             `json:"valid_from,omitempty"`
+	ValidUntil         int64             `json:"valid_until,omitempty"`
+	CreatedAt          int64             `json:"created_at"`
+	UpdatedAt          int64             `json:"updated_at"`
+	ExpiresAt          int64             `json:"expires_at,omitempty"`
+	AccessCount        int64             `json:"access_count,omitempty"`
+	LastAccessedAt     int64             `json:"last_accessed_at,omitempty"`
 }
 
 // MemoryView is the external representation returned by Retain, Recall, and Invalidate,
 // enriched with optional code-drift telemetry, bi-temporal validity, injection warnings,
 // deduplication hints, and multi-repo provenance.
 type MemoryView struct {
-	ID                 string   `json:"id"`
-	Repo               string   `json:"repo,omitempty"`
-	Score              float64  `json:"score,omitempty"`
-	Namespace          string   `json:"namespace"`
-	Kind               string   `json:"kind"`
-	Tier               string   `json:"tier"`
-	VerificationStatus string   `json:"verification_status"`
-	Confidence         float64  `json:"confidence"`
-	Title              string   `json:"title,omitempty"`
-	Body               string   `json:"body"`
-	Tags               []string `json:"tags,omitempty"`
-	LinkedPaths        []string `json:"linked_paths,omitempty"`
-	LinkedSymbols      []string `json:"linked_symbols,omitempty"`
-	Entities           []string `json:"entities,omitempty"`
-	LinkedCommitSHA    string   `json:"linked_commit_sha,omitempty"`
-	SourceTurnID       string   `json:"source_turn_id,omitempty"`
-	SourceAgentID      string   `json:"source_agent_id,omitempty"`
-	Version            int      `json:"version"`
-	SupersedesID       string   `json:"supersedes_id,omitempty"`
-	SupersededBy       string   `json:"superseded_by,omitempty"`
-	InvalidatedReason  string   `json:"invalidated_reason,omitempty"`
-	Active             bool     `json:"active"`
-	ValidFrom          string   `json:"valid_from,omitempty"`
-	ValidUntil         string   `json:"valid_until,omitempty"`
-	CreatedAt          string   `json:"created_at"`
-	UpdatedAt          string   `json:"updated_at"`
-	ExpiresAt          string   `json:"expires_at,omitempty"`
-	AccessCount        int64    `json:"access_count,omitempty"`
-	LastAccessedAt     string   `json:"last_accessed_at,omitempty"`
-	StaleCodeWarning   bool     `json:"stale_code_warning,omitempty"`
-	StaleCodeReason    string   `json:"stale_code_reason,omitempty"`
-	ChangedPaths       []string `json:"changed_paths,omitempty"`
-	CheckedCommitSHA   string   `json:"checked_commit_sha,omitempty"`
-	InjectionWarning   bool     `json:"injection_warning,omitempty"`
-	InjectionSignals   []string `json:"injection_signals,omitempty"`
-	SimilarMemoryID    string   `json:"similar_memory_id,omitempty"`
-	DedupeNote         string   `json:"dedupe_note,omitempty"`
-	EdgesCreated       int      `json:"edges_created,omitempty"`
+	ID                 string            `json:"id"`
+	Repo               string            `json:"repo,omitempty"`
+	Score              float64           `json:"score,omitempty"`
+	Namespace          string            `json:"namespace"`
+	Kind               string            `json:"kind"`
+	Tier               string            `json:"tier"`
+	VerificationStatus string            `json:"verification_status"`
+	Confidence         float64           `json:"confidence"`
+	Title              string            `json:"title,omitempty"`
+	Body               string            `json:"body"`
+	Tags               []string          `json:"tags,omitempty"`
+	LinkedPaths        []string          `json:"linked_paths,omitempty"`
+	LinkedSymbols      []string          `json:"linked_symbols,omitempty"`
+	Entities           []string          `json:"entities,omitempty"`
+	LinkedCommitSHA    string            `json:"linked_commit_sha,omitempty"`
+	LinkedFileHashes   map[string]string `json:"linked_file_hashes,omitempty"`
+	SourceTurnID       string            `json:"source_turn_id,omitempty"`
+	SourceAgentID      string            `json:"source_agent_id,omitempty"`
+	Version            int               `json:"version"`
+	SupersedesID       string            `json:"supersedes_id,omitempty"`
+	SupersededBy       string            `json:"superseded_by,omitempty"`
+	InvalidatedReason  string            `json:"invalidated_reason,omitempty"`
+	Active             bool              `json:"active"`
+	ValidFrom          string            `json:"valid_from,omitempty"`
+	ValidUntil         string            `json:"valid_until,omitempty"`
+	CreatedAt          string            `json:"created_at"`
+	UpdatedAt          string            `json:"updated_at"`
+	ExpiresAt          string            `json:"expires_at,omitempty"`
+	AccessCount        int64             `json:"access_count,omitempty"`
+	LastAccessedAt     string            `json:"last_accessed_at,omitempty"`
+	StaleCodeWarning   bool              `json:"stale_code_warning,omitempty"`
+	StaleCodeReason    string            `json:"stale_code_reason,omitempty"`
+	ChangedPaths       []string          `json:"changed_paths,omitempty"`
+	CheckedCommitSHA   string            `json:"checked_commit_sha,omitempty"`
+	InjectionWarning   bool              `json:"injection_warning,omitempty"`
+	InjectionSignals   []string          `json:"injection_signals,omitempty"`
+	SimilarMemoryID    string            `json:"similar_memory_id,omitempty"`
+	DedupeNote         string            `json:"dedupe_note,omitempty"`
+	EdgesCreated       int               `json:"edges_created,omitempty"`
 }
 
 // RetainInput configures memory_retain.
 type RetainInput struct {
-	Namespace          string          `json:"namespace,omitempty"`
-	Kind               string          `json:"kind,omitempty"`
-	Tier               string          `json:"tier,omitempty"`
-	VerificationStatus string          `json:"verification_status,omitempty"`
-	Confidence         *float64        `json:"confidence,omitempty"`
-	Title              string          `json:"title,omitempty"`
-	Body               string          `json:"body"`
-	Tags               []string        `json:"tags,omitempty"`
-	LinkedPaths        []string        `json:"linked_paths,omitempty"`
-	LinkedSymbols      []string        `json:"linked_symbols,omitempty"`
-	Entities           []string        `json:"entities,omitempty"`
-	Relations          []RelationInput `json:"relations,omitempty"`
-	LinkedCommitSHA    string          `json:"linked_commit_sha,omitempty"`
-	SourceTurnID       string          `json:"source_turn_id,omitempty"`
-	SourceAgentID      string          `json:"source_agent_id,omitempty"`
-	ValidFrom          string          `json:"valid_from,omitempty"`
-	ValidUntil         string          `json:"valid_until,omitempty"`
-	SupersedesID       string          `json:"supersedes_id,omitempty"`
-	TTLSeconds         int64           `json:"ttl_seconds,omitempty"`
-	DedupeMode         string          `json:"dedupe_mode,omitempty"` // warn (default) | auto_supersede | off
+	Namespace          string            `json:"namespace,omitempty"`
+	Kind               string            `json:"kind,omitempty"`
+	Tier               string            `json:"tier,omitempty"`
+	VerificationStatus string            `json:"verification_status,omitempty"`
+	Confidence         *float64          `json:"confidence,omitempty"`
+	Title              string            `json:"title,omitempty"`
+	Body               string            `json:"body"`
+	Tags               []string          `json:"tags,omitempty"`
+	LinkedPaths        []string          `json:"linked_paths,omitempty"`
+	LinkedSymbols      []string          `json:"linked_symbols,omitempty"`
+	Entities           []string          `json:"entities,omitempty"`
+	Relations          []RelationInput   `json:"relations,omitempty"`
+	LinkedCommitSHA    string            `json:"linked_commit_sha,omitempty"`
+	LinkedFileHashes   map[string]string `json:"linked_file_hashes,omitempty"`
+	SourceTurnID       string            `json:"source_turn_id,omitempty"`
+	SourceAgentID      string            `json:"source_agent_id,omitempty"`
+	ValidFrom          string            `json:"valid_from,omitempty"`
+	ValidUntil         string            `json:"valid_until,omitempty"`
+	SupersedesID       string            `json:"supersedes_id,omitempty"`
+	TTLSeconds         int64             `json:"ttl_seconds,omitempty"`
+	DedupeMode         string            `json:"dedupe_mode,omitempty"` // warn (default) | auto_supersede | off
 }
 
 // RecallOptions configures memory_recall.
@@ -652,6 +656,19 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 			return MemoryView{}, err
 		}
 	}
+
+	linkedFileHashes, err := s.captureLinkedFileHashes(linkedPaths, in.LinkedFileHashes)
+	if err != nil {
+		return MemoryView{}, err
+	}
+
+	indexedLinkedPaths, anchoredLinkedPaths := buildIndexedLinkedPaths(linkedPaths)
+
+	linkedTextParts := make([]string, 0, len(indexedLinkedPaths)+len(linkedSymbols)+len(entities))
+	linkedTextParts = append(linkedTextParts, indexedLinkedPaths...)
+	linkedTextParts = append(linkedTextParts, linkedSymbols...)
+	linkedTextParts = append(linkedTextParts, entities...)
+
 	rec := MemoryRecord{
 		ID:                 newID,
 		Namespace:          ns,
@@ -663,11 +680,13 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 		Body:               body,
 		Tags:               tags,
 		TagsText:           strings.Join(tags, " "),
-		LinkedPaths:        linkedPaths,
+		LinkedPaths:        indexedLinkedPaths,
+		LinkedPathAnchors:  anchoredLinkedPaths,
 		LinkedSymbols:      linkedSymbols,
 		Entities:           entities,
-		LinkedText:         strings.TrimSpace(strings.Join(append(append(append([]string(nil), linkedPaths...), linkedSymbols...), entities...), " ")),
+		LinkedText:         strings.TrimSpace(strings.Join(linkedTextParts, " ")),
 		LinkedCommitSHA:    linkedCommit,
+		LinkedFileHashes:   linkedFileHashes,
 		SourceTurnID:       srcTurn,
 		SourceAgentID:      srcAgent,
 		Version:            version,
@@ -1036,12 +1055,15 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 	}
 	tagFilter := strings.ToLower(strings.TrimSpace(opts.Tag))
 	linkedPathFilter := ""
+	linkedPathFilterBase := ""
+	linkedPathFilterAnchor := ""
 	if strings.TrimSpace(opts.LinkedPath) != "" {
 		normPath, err := normalizeOnePathStrict(opts.LinkedPath)
 		if err != nil {
 			return RecallResponse{}, fmt.Errorf("invalid linked_path: %w", err)
 		}
 		linkedPathFilter = normPath
+		linkedPathFilterBase, linkedPathFilterAnchor = SplitPathPageAnchor(normPath)
 	}
 
 	nowUnix := time.Now().UTC().Unix()
@@ -1135,10 +1157,16 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		}
 		if linkedPathFilter != "" {
 			found := false
-			for _, lp := range rec.LinkedPaths {
+			for _, lp := range rec.displayLinkedPaths() {
 				if lp == linkedPathFilter {
 					found = true
 					break
+				}
+				if linkedPathFilterAnchor == "" {
+					if lpBase, _ := SplitPathPageAnchor(lp); lpBase == linkedPathFilterBase {
+						found = true
+						break
+					}
 				}
 			}
 			if !found {
@@ -1421,9 +1449,12 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 	}
 
 	// Cache git diff checks per LinkedCommitSHA within this Recall call (backed by
-	// Service's bounded immutable commit-pair cache across Recall calls).
+	// Service's bounded immutable commit-pair cache across Recall calls), and cache
+	// repo_files_meta SHA-256 lookups for non-git / untracked document drift checks.
 	diffCache := make(map[string]commitDriftCheck)
+	fileHashCache := make(map[string]string)
 	returnedIDs := make([]string, 0, len(matched))
+	explicitGitRef := strings.TrimSpace(opts.Ref) != ""
 
 	views := make([]MemoryView, 0, len(matched))
 	for _, m := range matched {
@@ -1459,9 +1490,14 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 					v.StaleCodeReason = fmt.Sprintf("linked commit %s is unreachable in git", shortSHA(m.rec.LinkedCommitSHA))
 				} else {
 					var changed []string
-					for _, lp := range m.rec.LinkedPaths {
-						if _, hit := dc.changed[lp]; hit {
-							changed = append(changed, lp)
+					seenChanged := make(map[string]struct{})
+					for _, lp := range m.rec.displayLinkedPaths() {
+						lpBase, _ := SplitPathPageAnchor(lp)
+						if _, hit := dc.changed[lpBase]; hit {
+							if _, dup := seenChanged[lp]; !dup {
+								seenChanged[lp] = struct{}{}
+								changed = append(changed, lp)
+							}
 						}
 					}
 					if len(changed) > 0 {
@@ -1469,6 +1505,42 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 						v.StaleCodeWarning = true
 						v.ChangedPaths = changed
 						v.StaleCodeReason = fmt.Sprintf("%d linked file(s) changed between %s and %s", len(changed), shortSHA(m.rec.LinkedCommitSHA), shortSHA(targetSHA))
+					}
+				}
+			}
+		}
+		// Non-git corpus or untracked document SHA-256 drift check via repo_files_meta.
+		// Runs independently of git commit drift (when no explicit git ref was supplied)
+		// so memories linked to both git-tracked files and untracked PDFs report all drift.
+		if !explicitGitRef && len(m.rec.LinkedFileHashes) > 0 {
+			drifted := s.detectDocHashDrift(m.rec.LinkedFileHashes, fileHashCache)
+			if len(drifted) > 0 {
+				docReason := fmt.Sprintf("[STALE_DOC_DRIFT] %d linked document(s) changed or removed since memory capture", len(drifted))
+				if !v.StaleCodeWarning {
+					v.StaleCodeWarning = true
+					v.ChangedPaths = drifted
+					v.StaleCodeReason = docReason
+				} else {
+					seenPaths := make(map[string]struct{}, len(v.ChangedPaths)+len(drifted))
+					merged := make([]string, 0, len(v.ChangedPaths)+len(drifted))
+					for _, p := range v.ChangedPaths {
+						if _, dup := seenPaths[p]; !dup {
+							seenPaths[p] = struct{}{}
+							merged = append(merged, p)
+						}
+					}
+					for _, p := range drifted {
+						if _, dup := seenPaths[p]; !dup {
+							seenPaths[p] = struct{}{}
+							merged = append(merged, p)
+						}
+					}
+					sort.Strings(merged)
+					v.ChangedPaths = merged
+					if v.StaleCodeReason == "" {
+						v.StaleCodeReason = docReason
+					} else {
+						v.StaleCodeReason += "; " + docReason
 					}
 				}
 			}
@@ -1489,7 +1561,8 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 			seenMem[v.ID] = struct{}{}
 			seeds = append(seeds, "memory:"+v.ID)
 			for _, lp := range v.LinkedPaths {
-				seeds = append(seeds, "path:"+lp)
+				base, _ := SplitPathPageAnchor(lp)
+				seeds = append(seeds, "path:"+base)
 			}
 			for _, sym := range v.LinkedSymbols {
 				seeds = append(seeds, "symbol:"+sym)
@@ -1684,10 +1757,11 @@ func recordToView(rec MemoryRecord, score float64) MemoryView {
 		Title:              rec.Title,
 		Body:               rec.Body,
 		Tags:               rec.Tags,
-		LinkedPaths:        rec.LinkedPaths,
+		LinkedPaths:        rec.displayLinkedPaths(),
 		LinkedSymbols:      rec.LinkedSymbols,
 		Entities:           rec.Entities,
 		LinkedCommitSHA:    rec.LinkedCommitSHA,
+		LinkedFileHashes:   rec.LinkedFileHashes,
 		SourceTurnID:       rec.SourceTurnID,
 		SourceAgentID:      rec.SourceAgentID,
 		Version:            rec.Version,
@@ -1753,8 +1827,178 @@ func normalizeStringSlice(items []string, lower bool) []string {
 	return out
 }
 
+// SplitPathPageAnchor splits a trailing PDF page anchor ("#pN" or "#page=N",
+// where N is a positive integer) from raw, returning the base path and
+// canonical lowercase anchor (or "" if no valid PDF page anchor is present).
+// Anchors are only stripped for .pdf base paths (case-insensitive) so literal
+// non-PDF filenames containing "#pN" are preserved unchanged.
+func SplitPathPageAnchor(raw string) (basePath string, anchor string) {
+	s := strings.TrimSpace(raw)
+	idx := strings.LastIndexByte(s, '#')
+	if idx < 0 || idx == len(s)-1 {
+		return s, ""
+	}
+	base := s[:idx]
+	if !strings.HasSuffix(strings.ToLower(base), ".pdf") {
+		return s, ""
+	}
+	frag := s[idx+1:]
+	lower := strings.ToLower(frag)
+	var prefix, digits string
+	switch {
+	case strings.HasPrefix(lower, "page="):
+		prefix = "#page="
+		digits = lower[len("page="):]
+	case strings.HasPrefix(lower, "p"):
+		prefix = "#p"
+		digits = lower[1:]
+	default:
+		return s, ""
+	}
+	if len(digits) == 0 {
+		return s, ""
+	}
+	nonZero := false
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return s, ""
+		}
+		if digits[i] != '0' {
+			nonZero = true
+		}
+	}
+	if !nonZero {
+		return s, ""
+	}
+	return base, prefix + digits
+}
+
+func (s *Service) lookupRepoFileSHA256(basePath string) string {
+	if s == nil || s.store == nil || s.store.RepoFilesMeta == nil || strings.TrimSpace(basePath) == "" {
+		return ""
+	}
+	raw, err := doccodec.GetJSON(s.store.RepoFilesMeta, []byte(store.EncodeParentID(basePath)))
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	var meta ingest.RepoFileMeta
+	if err := ingest.DecodeRepoFileMeta(raw, &meta); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(meta.SHA256)
+}
+
+func (s *Service) captureLinkedFileHashes(linkedPaths []string, provided map[string]string) (map[string]string, error) {
+	var out map[string]string
+	for rawKey, rawHash := range provided {
+		normKey, err := normalizeOnePathStrict(rawKey)
+		if err != nil {
+			return nil, fmt.Errorf("invalid linked_file_hashes key %q: %w", rawKey, err)
+		}
+		base, _ := SplitPathPageAnchor(normKey)
+		hashVal := strings.TrimSpace(rawHash)
+		if hashVal == "" {
+			continue
+		}
+		if err := ScanSecrets(base, hashVal); err != nil {
+			return nil, err
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[base] = hashVal
+	}
+	if len(linkedPaths) > 0 && s != nil && s.store != nil && s.store.RepoFilesMeta != nil {
+		for _, lp := range linkedPaths {
+			base, _ := SplitPathPageAnchor(lp)
+			if _, exists := out[base]; exists {
+				continue
+			}
+			if sha := s.lookupRepoFileSHA256(base); sha != "" {
+				if out == nil {
+					out = make(map[string]string)
+				}
+				out[base] = sha
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func (rec MemoryRecord) displayLinkedPaths() []string {
+	if len(rec.LinkedPathAnchors) > 0 {
+		return rec.LinkedPathAnchors
+	}
+	return rec.LinkedPaths
+}
+
+// buildIndexedLinkedPaths builds the TreeDB-indexed linked_paths slice and the
+// optional display slice. When any path carries a page anchor (#pN / #page=N),
+// indexed includes both the anchored path and its stripped base path so TreeDB
+// scalar index filtering works for BOTH bare and anchored lookups before top-K
+// truncation, while anchored preserves the exact user-supplied paths for display.
+// When no path has a page anchor, anchored is nil (0 extra JSON bytes).
+func buildIndexedLinkedPaths(normalized []string) (indexed []string, anchored []string) {
+	if len(normalized) == 0 {
+		return nil, nil
+	}
+	hasAnchor := false
+	for _, lp := range normalized {
+		if _, anchor := SplitPathPageAnchor(lp); anchor != "" {
+			hasAnchor = true
+			break
+		}
+	}
+	if !hasAnchor {
+		return normalized, nil
+	}
+	seen := make(map[string]struct{}, len(normalized)*2)
+	indexed = make([]string, 0, len(normalized)*2)
+	for _, lp := range normalized {
+		if _, dup := seen[lp]; !dup {
+			seen[lp] = struct{}{}
+			indexed = append(indexed, lp)
+		}
+		if base, anchor := SplitPathPageAnchor(lp); anchor != "" && base != "" {
+			if _, dup := seen[base]; !dup {
+				seen[base] = struct{}{}
+				indexed = append(indexed, base)
+			}
+		}
+	}
+	return indexed, normalized
+}
+
+func (s *Service) detectDocHashDrift(stored map[string]string, cache map[string]string) []string {
+	if len(stored) == 0 || s == nil || s.store == nil || s.store.RepoFilesMeta == nil {
+		return nil
+	}
+	var drifted []string
+	for rawPath, wantSHA := range stored {
+		base, _ := SplitPathPageAnchor(rawPath)
+		want := strings.TrimSpace(wantSHA)
+		if base == "" || want == "" {
+			continue
+		}
+		curSHA, cached := cache[base]
+		if !cached {
+			curSHA = s.lookupRepoFileSHA256(base)
+			cache[base] = curSHA
+		}
+		if curSHA == "" || !strings.EqualFold(curSHA, want) {
+			drifted = append(drifted, base)
+		}
+	}
+	sort.Strings(drifted)
+	return drifted
+}
+
 func normalizeOnePathStrict(raw string) (string, error) {
-	p := strings.TrimSpace(raw)
+	base, anchor := SplitPathPageAnchor(strings.TrimSpace(raw))
+	p := strings.TrimSpace(base)
 	if p == "" {
 		return "", errors.New("empty path")
 	}
@@ -1770,7 +2014,7 @@ func normalizeOnePathStrict(raw string) (string, error) {
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
 		return "", fmt.Errorf("path %q escapes repository root", raw)
 	}
-	return cleaned, nil
+	return cleaned + anchor, nil
 }
 
 func normalizeLinkedPathsStrict(items []string) ([]string, error) {

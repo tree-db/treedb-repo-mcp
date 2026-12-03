@@ -142,6 +142,10 @@ type RepoSettings struct {
 	MaxDocBytes          int64            `json:"max_doc_bytes,omitempty"`
 	PDFExtractor         string           `json:"pdf_extractor,omitempty"`
 	PDFOCR               string           `json:"pdf_ocr,omitempty"`
+	PDFOCRCmd            string           `json:"pdf_ocr_cmd,omitempty"`
+	PDFOCRConcurrency    int              `json:"pdf_ocr_concurrency,omitempty"`
+	PDFOCRMaxPages       int              `json:"pdf_ocr_max_pages,omitempty"`
+	PDFOCRTimeout        string           `json:"pdf_ocr_timeout,omitempty"`
 	PDFMaxPages          int              `json:"pdf_max_pages,omitempty"`
 	PDFMaxExtractedBytes int64            `json:"pdf_max_extracted_bytes,omitempty"`
 	PDFChunkSizeRunes    int              `json:"pdf_chunk_size_runes,omitempty"`
@@ -355,6 +359,14 @@ func decodeRepoSettingsField(s *RepoSettings, key, val []byte, dt jsonparser.Val
 		s.PDFExtractor, err = jsoncodec.String(val, dt, scratch)
 	case "pdf_ocr":
 		s.PDFOCR, err = jsoncodec.String(val, dt, scratch)
+	case "pdf_ocr_cmd":
+		s.PDFOCRCmd, err = jsoncodec.String(val, dt, scratch)
+	case "pdf_ocr_concurrency":
+		s.PDFOCRConcurrency, err = jsoncodec.Int(val, dt)
+	case "pdf_ocr_max_pages":
+		s.PDFOCRMaxPages, err = jsoncodec.Int(val, dt)
+	case "pdf_ocr_timeout":
+		s.PDFOCRTimeout, err = jsoncodec.String(val, dt, scratch)
 	case "pdf_max_pages":
 		s.PDFMaxPages, err = jsoncodec.Int(val, dt)
 	case "pdf_max_extracted_bytes":
@@ -772,7 +784,48 @@ func applyRepoSettings(cfg *Config, s RepoSettings) error {
 		cfg.PDFExtractor = strings.TrimSpace(s.PDFExtractor)
 	}
 	if strings.TrimSpace(s.PDFOCR) != "" {
+		normOCR := strings.ToLower(strings.TrimSpace(s.PDFOCR))
 		cfg.PDFOCR = strings.TrimSpace(s.PDFOCR)
+		// If a repo explicitly switches away from "cmd" without setting a new
+		// pdf_ocr_cmd on the same entry, clear any inherited default pdf_ocr_cmd.
+		if (normOCR == "off" || normOCR == "auto" || normOCR == "all") && strings.TrimSpace(s.PDFOCRCmd) == "" {
+			cfg.PDFOCRCmd = ""
+		}
+	}
+	if strings.TrimSpace(s.PDFOCRCmd) != "" {
+		cfg.PDFOCRCmd = strings.TrimSpace(s.PDFOCRCmd)
+		// If this entry specifies pdf_ocr_cmd without an explicit pdf_ocr mode,
+		// infer "cmd" cleanly (overriding any inherited default like "auto").
+		if strings.TrimSpace(s.PDFOCR) == "" {
+			cfg.PDFOCR = "cmd"
+		}
+	}
+	if s.PDFOCRConcurrency < 0 {
+		return fmt.Errorf("pdf_ocr_concurrency must be >= 0, got %d", s.PDFOCRConcurrency)
+	}
+	if s.PDFOCRConcurrency > 0 {
+		cfg.PDFOCRConcurrency = s.PDFOCRConcurrency
+	}
+	if s.PDFOCRMaxPages < 0 {
+		return fmt.Errorf("pdf_ocr_max_pages must be >= 0, got %d", s.PDFOCRMaxPages)
+	}
+	if s.PDFOCRMaxPages > 0 {
+		cfg.PDFOCRMaxPages = s.PDFOCRMaxPages
+	}
+	if strings.TrimSpace(s.PDFOCRTimeout) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(s.PDFOCRTimeout))
+		if err != nil {
+			return fmt.Errorf("parse pdf_ocr_timeout %q: %w", s.PDFOCRTimeout, err)
+		}
+		if d < 0 {
+			return fmt.Errorf("pdf_ocr_timeout must be >= 0, got %s", d)
+		}
+		if d > 0 {
+			cfg.PDFOCRTimeout = d
+		}
+	}
+	if err := cfg.ValidatePDFOCR(); err != nil {
+		return err
 	}
 	if s.PDFMaxPages < 0 {
 		return fmt.Errorf("pdf_max_pages must be >= 0, got %d", s.PDFMaxPages)
@@ -1269,6 +1322,30 @@ func setSettingsTOMLKey(s *RepoSettings, key, valRaw string) error {
 			return fmt.Errorf("%s: %w", key, err)
 		}
 		s.PDFOCR = v
+	case "pdf_ocr_cmd":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.PDFOCRCmd = v
+	case "pdf_ocr_concurrency":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.PDFOCRConcurrency = int(v)
+	case "pdf_ocr_max_pages":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.PDFOCRMaxPages = int(v)
+	case "pdf_ocr_timeout":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.PDFOCRTimeout = v
 	case "pdf_max_pages":
 		v, err := parseTOMLInt64(valRaw)
 		if err != nil {
@@ -1646,6 +1723,10 @@ func hasAnySettings(s RepoSettings) bool {
 		s.MaxDocBytes > 0 ||
 		strings.TrimSpace(s.PDFExtractor) != "" ||
 		strings.TrimSpace(s.PDFOCR) != "" ||
+		strings.TrimSpace(s.PDFOCRCmd) != "" ||
+		s.PDFOCRConcurrency > 0 ||
+		s.PDFOCRMaxPages > 0 ||
+		strings.TrimSpace(s.PDFOCRTimeout) != "" ||
 		s.PDFMaxPages > 0 ||
 		s.PDFMaxExtractedBytes > 0 ||
 		s.PDFChunkSizeRunes > 0 ||
@@ -1713,6 +1794,18 @@ func writeSettingsTOML(b *strings.Builder, s RepoSettings) {
 	}
 	if strings.TrimSpace(s.PDFOCR) != "" {
 		fmt.Fprintf(b, "pdf_ocr = %s\n", strconv.Quote(s.PDFOCR))
+	}
+	if strings.TrimSpace(s.PDFOCRCmd) != "" {
+		fmt.Fprintf(b, "pdf_ocr_cmd = %s\n", strconv.Quote(s.PDFOCRCmd))
+	}
+	if s.PDFOCRConcurrency > 0 {
+		fmt.Fprintf(b, "pdf_ocr_concurrency = %d\n", s.PDFOCRConcurrency)
+	}
+	if s.PDFOCRMaxPages > 0 {
+		fmt.Fprintf(b, "pdf_ocr_max_pages = %d\n", s.PDFOCRMaxPages)
+	}
+	if strings.TrimSpace(s.PDFOCRTimeout) != "" {
+		fmt.Fprintf(b, "pdf_ocr_timeout = %s\n", strconv.Quote(s.PDFOCRTimeout))
 	}
 	if s.PDFMaxPages > 0 {
 		fmt.Fprintf(b, "pdf_max_pages = %d\n", s.PDFMaxPages)

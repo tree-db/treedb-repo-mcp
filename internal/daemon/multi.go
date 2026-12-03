@@ -94,6 +94,10 @@ type RegisterRepoRequest struct {
 	IndexPDFs         *bool    `json:"index_pdfs,omitempty"`
 	MaxDocBytes       int64    `json:"max_doc_bytes,omitempty"`
 	PDFOCR            string   `json:"pdf_ocr,omitempty"`
+	PDFOCRCmd         string   `json:"pdf_ocr_cmd,omitempty"`
+	PDFOCRConcurrency int      `json:"pdf_ocr_concurrency,omitempty"`
+	PDFOCRMaxPages    int      `json:"pdf_ocr_max_pages,omitempty"`
+	PDFOCRTimeout     string   `json:"pdf_ocr_timeout,omitempty"`
 	Pinned            bool     `json:"pinned,omitempty"`
 	DisableGitHub     *bool    `json:"disable_github,omitempty"`
 	AddedBy           string   `json:"added_by,omitempty"`
@@ -1424,10 +1428,27 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		return RegisterRepoResult{}, fmt.Errorf("max_doc_bytes must be >= 0, got %d", req.MaxDocBytes)
 	}
 	normPDFOCR := strings.ToLower(strings.TrimSpace(req.PDFOCR))
-	switch normPDFOCR {
-	case "", "auto", "all", "off", "cmd":
-	default:
-		return RegisterRepoResult{}, fmt.Errorf("invalid pdf_ocr %q (want auto, all, off, or cmd)", req.PDFOCR)
+	normPDFOCRCmd := strings.TrimSpace(req.PDFOCRCmd)
+	if normPDFOCRCmd != "" || normPDFOCR == "cmd" {
+		return RegisterRepoResult{}, errors.New("pdf_ocr_cmd / pdf_ocr=cmd must be configured locally via CLI flags or repos.toml, not via dynamic register_repo")
+	}
+	normPDFOCRTimeout := strings.TrimSpace(req.PDFOCRTimeout)
+	var parsedOCRTimeout time.Duration
+	if normPDFOCRTimeout != "" {
+		d, err := time.ParseDuration(normPDFOCRTimeout)
+		if err != nil {
+			return RegisterRepoResult{}, fmt.Errorf("invalid pdf_ocr_timeout %q: %w", req.PDFOCRTimeout, err)
+		}
+		parsedOCRTimeout = d
+	}
+	if err := (config.Config{
+		PDFOCR:            req.PDFOCR,
+		PDFOCRCmd:         normPDFOCRCmd,
+		PDFOCRConcurrency: req.PDFOCRConcurrency,
+		PDFOCRMaxPages:    req.PDFOCRMaxPages,
+		PDFOCRTimeout:     parsedOCRTimeout,
+	}).ValidatePDFOCR(); err != nil {
+		return RegisterRepoResult{}, err
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
@@ -1495,6 +1516,32 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 				"repository %q is already mounted with pdf_ocr=%q, which conflicts with requested %q; remove_repo first to change pdf_ocr",
 				existing.Name, existingCfg.EffectivePDFOCR(), normPDFOCR,
 			)
+		}
+		if normPDFOCRCmd != "" && normPDFOCRCmd != existingCfg.EffectivePDFOCRCmd() {
+			return RegisterRepoResult{}, fmt.Errorf(
+				"repository %q is already mounted with pdf_ocr_cmd=%q, which conflicts with requested %q; remove_repo first to change pdf_ocr_cmd",
+				existing.Name, existingCfg.EffectivePDFOCRCmd(), normPDFOCRCmd,
+			)
+		}
+		if req.PDFOCRConcurrency > 0 && req.PDFOCRConcurrency != existingCfg.EffectivePDFOCRConcurrency() {
+			return RegisterRepoResult{}, fmt.Errorf(
+				"repository %q is already mounted with pdf_ocr_concurrency=%d, which conflicts with requested %d; remove_repo first to change pdf_ocr_concurrency",
+				existing.Name, existingCfg.EffectivePDFOCRConcurrency(), req.PDFOCRConcurrency,
+			)
+		}
+		if req.PDFOCRMaxPages > 0 && req.PDFOCRMaxPages != existingCfg.EffectivePDFOCRMaxPages() {
+			return RegisterRepoResult{}, fmt.Errorf(
+				"repository %q is already mounted with pdf_ocr_max_pages=%d, which conflicts with requested %d; remove_repo first to change pdf_ocr_max_pages",
+				existing.Name, existingCfg.EffectivePDFOCRMaxPages(), req.PDFOCRMaxPages,
+			)
+		}
+		if normPDFOCRTimeout != "" {
+			if reqTimeout, tErr := time.ParseDuration(normPDFOCRTimeout); tErr == nil && reqTimeout > 0 && reqTimeout != existingCfg.EffectivePDFOCRTimeout() {
+				return RegisterRepoResult{}, fmt.Errorf(
+					"repository %q is already mounted with pdf_ocr_timeout=%s, which conflicts with requested %s; remove_repo first to change pdf_ocr_timeout",
+					existing.Name, existingCfg.EffectivePDFOCRTimeout(), reqTimeout,
+				)
+			}
 		}
 
 		mergeAliases := make([]string, 0, len(req.Aliases)+2)
@@ -1608,11 +1655,18 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 			IndexPDFs:         req.IndexPDFs,
 			MaxDocBytes:       req.MaxDocBytes,
 			PDFOCR:            normPDFOCR,
+			PDFOCRCmd:         strings.TrimSpace(req.PDFOCRCmd),
+			PDFOCRConcurrency: req.PDFOCRConcurrency,
+			PDFOCRMaxPages:    req.PDFOCRMaxPages,
+			PDFOCRTimeout:     normPDFOCRTimeout,
 		},
 	}
 
 	resolved, err := config.ResolveSingleRepoEntry(regSnap, entry)
 	if err != nil {
+		return RegisterRepoResult{}, fmt.Errorf("resolve repo config: %w", err)
+	}
+	if err := resolved.Config.ValidatePDFOCR(); err != nil {
 		return RegisterRepoResult{}, fmt.Errorf("resolve repo config: %w", err)
 	}
 

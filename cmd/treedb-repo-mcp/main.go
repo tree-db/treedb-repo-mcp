@@ -37,6 +37,10 @@ type commonFlags struct {
 	maxDocBytes         int64
 	pdfExtractor        string
 	pdfOCR              string
+	pdfOCRCmd           string
+	pdfOCRConcurrency   int
+	pdfOCRMaxPages      int
+	pdfOCRTimeout       time.Duration
 	pdfMaxPages         int
 	pdfChunkSize        int
 	pdfChunkOverlap     int
@@ -85,6 +89,10 @@ func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.Int64Var(&f.maxDocBytes, "max-doc-bytes", config.DefaultMaxDocBytes, "Maximum single PDF/document file size in bytes")
 	fs.StringVar(&f.pdfExtractor, "pdf-extractor", "", "PDF extractor backend (auto, liteparse, pdftotext, or off)")
 	fs.StringVar(&f.pdfOCR, "pdf-ocr", "", "PDF OCR mode (auto, all, off, or cmd)")
+	fs.StringVar(&f.pdfOCRCmd, "pdf-ocr-cmd", "", "External CLI OCR harness command template (use {image} placeholder or omit to pass PNG as final arg)")
+	fs.IntVar(&f.pdfOCRConcurrency, "pdf-ocr-concurrency", config.DefaultPDFOCRConcurrency, "Maximum concurrent OCR page requests per PDF")
+	fs.IntVar(&f.pdfOCRMaxPages, "pdf-ocr-max-pages", config.DefaultPDFOCRMaxPages, "Maximum pages OCR'd per PDF document")
+	fs.DurationVar(&f.pdfOCRTimeout, "pdf-ocr-timeout", config.DefaultPDFOCRTimeout, "Per-page OCR execution timeout")
 	fs.IntVar(&f.pdfMaxPages, "pdf-max-pages", config.DefaultPDFMaxPages, "Maximum PDF pages extracted per document")
 	fs.IntVar(&f.pdfChunkSize, "pdf-chunk-size", config.DefaultPDFChunkSizeRunes, "Target PDF chunk size in runes")
 	fs.IntVar(&f.pdfChunkOverlap, "pdf-chunk-overlap", config.DefaultPDFChunkOverlapRunes, "PDF chunk overlap in runes")
@@ -225,6 +233,18 @@ func (f commonFlags) toConfig() (config.Config, error) {
 	if strings.TrimSpace(f.pdfOCR) != "" {
 		cfg.PDFOCR = strings.TrimSpace(f.pdfOCR)
 	}
+	if strings.TrimSpace(f.pdfOCRCmd) != "" {
+		cfg.PDFOCRCmd = strings.TrimSpace(f.pdfOCRCmd)
+	}
+	if f.pdfOCRConcurrency != 0 {
+		cfg.PDFOCRConcurrency = f.pdfOCRConcurrency
+	}
+	if f.pdfOCRMaxPages != 0 {
+		cfg.PDFOCRMaxPages = f.pdfOCRMaxPages
+	}
+	if f.pdfOCRTimeout != 0 {
+		cfg.PDFOCRTimeout = f.pdfOCRTimeout
+	}
 	if f.pdfMaxPages > 0 {
 		cfg.PDFMaxPages = f.pdfMaxPages
 	}
@@ -258,6 +278,9 @@ func (f commonFlags) toConfig() (config.Config, error) {
 	if err := cfg.ValidateDurabilityProfile(); err != nil {
 		return config.Config{}, err
 	}
+	if err := cfg.ValidatePDFOCR(); err != nil {
+		return config.Config{}, err
+	}
 	return cfg, nil
 }
 
@@ -289,18 +312,27 @@ func (f commonFlags) daemonAutoStartArgs(cfg config.Config) []string {
 		cfg.EffectivePDFMaxPages() != config.DefaultPDFMaxPages ||
 		cfg.EffectivePDFChunkSizeRunes() != config.DefaultPDFChunkSizeRunes ||
 		cfg.EffectivePDFChunkOverlapRunes() != config.DefaultPDFChunkOverlapRunes ||
-		cfg.PDFExtractor != "" || cfg.PDFOCR != "" {
+		cfg.PDFExtractor != "" || cfg.PDFOCR != "" || cfg.PDFOCRCmd != "" ||
+		cfg.EffectivePDFOCRConcurrency() != config.DefaultPDFOCRConcurrency ||
+		cfg.EffectivePDFOCRMaxPages() != config.DefaultPDFOCRMaxPages ||
+		cfg.EffectivePDFOCRTimeout() != config.DefaultPDFOCRTimeout {
 		args = append(args,
 			"--max-doc-bytes", strconv.FormatInt(cfg.EffectiveMaxDocBytes(), 10),
 			"--pdf-max-pages", strconv.Itoa(cfg.EffectivePDFMaxPages()),
 			"--pdf-chunk-size", strconv.Itoa(cfg.EffectivePDFChunkSizeRunes()),
 			"--pdf-chunk-overlap", strconv.Itoa(cfg.EffectivePDFChunkOverlapRunes()),
+			"--pdf-ocr-concurrency", strconv.Itoa(cfg.EffectivePDFOCRConcurrency()),
+			"--pdf-ocr-max-pages", strconv.Itoa(cfg.EffectivePDFOCRMaxPages()),
+			"--pdf-ocr-timeout", cfg.EffectivePDFOCRTimeout().String(),
 		)
 		if cfg.PDFExtractor != "" {
 			args = append(args, "--pdf-extractor", cfg.PDFExtractor)
 		}
 		if cfg.PDFOCR != "" {
 			args = append(args, "--pdf-ocr", cfg.PDFOCR)
+		}
+		if cfg.PDFOCRCmd != "" {
+			args = append(args, "--pdf-ocr-cmd", cfg.PDFOCRCmd)
 		}
 	}
 	if cfg.HTTPAddr != "" {

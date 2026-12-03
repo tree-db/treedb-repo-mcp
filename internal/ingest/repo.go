@@ -80,6 +80,7 @@ type RepoSyncOptions struct {
 	BatchChunks    int
 	SkipEmbeddings bool
 	PDFExtractor   extract.PDFExtractor
+	PageOCR        extract.PageOCR
 	ProgressFn     func(done, total int)
 	Logf           func(format string, args ...any)
 }
@@ -1111,8 +1112,12 @@ func syncFileList(
 	numWorkers := min(runtime.GOMAXPROCS(0), maxWorkers)
 
 	pdfExtractor := opts.PDFExtractor
+	pageOCR := opts.PageOCR
 	if pdfExtractor == nil && cfg.EffectiveIndexPDFs() {
 		pdfExtractor = extract.NewDefaultExtractor(cfg.EffectivePDFExtractor())
+		if pageOCR == nil {
+			pageOCR = buildDefaultPageOCR(cfg)
+		}
 	}
 	pdfSem := make(chan struct{}, min(2, max(1, numWorkers)))
 
@@ -1154,7 +1159,7 @@ func syncFileList(
 		shaHex := hex.EncodeToString(sum[:])
 		wantExtractorVersion := ""
 		if pdfExtractor != nil {
-			wantExtractorVersion = pdfExtractor.Version()
+			wantExtractorVersion = extract.FormatExtractorVersionWithOCR(pdfExtractor.Version(), cfg.EffectivePDFOCR(), pageOCR)
 		}
 		wantExtractCfg := cfg.PDFExtractConfigFingerprint()
 		prev, hadPrev := prevMetaSnap[norm]
@@ -1188,6 +1193,11 @@ func syncFileList(
 			MaxPages:          cfg.EffectivePDFMaxPages(),
 			MaxExtractedBytes: cfg.EffectivePDFMaxExtractedBytes(),
 			OCRMode:           cfg.EffectivePDFOCR(),
+			OCR:               pageOCR,
+			OCRConcurrency:    cfg.EffectivePDFOCRConcurrency(),
+			OCRMaxPages:       cfg.EffectivePDFOCRMaxPages(),
+			OCRTimeout:        cfg.EffectivePDFOCRTimeout(),
+			OCRCmd:            cfg.EffectivePDFOCRCmd(),
 		}
 		doc, extErr := extract.SafeExtract(pipeCtx, pdfExtractor, snapPath, extOpts)
 		if pipeCtx.Err() != nil {
@@ -1264,6 +1274,11 @@ func syncFileList(
 				return buildSkippedPDFMeta("truncated_no_text", pageCount)
 			case errors.Is(extErr, extract.ErrCorruptPDF):
 				return buildSkippedPDFMeta("corrupt_pdf", pageCount)
+			case errors.Is(extErr, extract.ErrOCRTransient), errors.Is(extErr, extract.ErrOCRRecursionGuard):
+				// Transient OCR errors and recursion guard rejections must NOT wipe
+				// existing chunks/outlines AND must return an error so sync_state
+				// HeadCommit is NOT falsely marked clean past a failed PDF.
+				return processedRepoFile{norm: norm, err: fmt.Errorf("extract pdf %s: %w", norm, extErr)}
 			default:
 				// Transient/I/O/timeout extraction failures must NOT wipe existing chunks/outlines.
 				return processedRepoFile{norm: norm, err: fmt.Errorf("extract pdf %s: %w", norm, extErr)}
@@ -2351,6 +2366,34 @@ func writePDFSnapshotTemp(raw []byte) (string, error) {
 		return "", err
 	}
 	return snapPath, nil
+}
+
+func buildDefaultPageOCR(cfg config.Config) extract.PageOCR {
+	extMode := cfg.EffectivePDFExtractor()
+	if extMode == "off" || extMode == "pdftotext" {
+		return nil
+	}
+	mode := cfg.EffectivePDFOCR()
+	if mode == "off" {
+		return nil
+	}
+	if mode == "cmd" || cfg.EffectivePDFOCRCmd() != "" {
+		return &extract.HarnessPageOCR{
+			Command: cfg.EffectivePDFOCRCmd(),
+			Timeout: cfg.EffectivePDFOCRTimeout(),
+		}
+	}
+	switch mode {
+	case "auto", "all":
+		// Construction is zero-cost; LlamaPageOCR lazily starts managed
+		// LightOnOCR-3-0.8B llama-server ONLY when a PDF actually has complex
+		// pages to OCR.
+		return &extract.LlamaPageOCR{
+			Timeout: cfg.EffectivePDFOCRTimeout(),
+		}
+	default:
+		return nil
+	}
 }
 
 // gitWorkingTreeClean reports true iff repoDir is a git working tree with zero

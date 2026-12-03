@@ -154,9 +154,18 @@ func EnsureLlamaServer(ctx context.Context, cacheDir string) (string, error) {
 	return binPath, nil
 }
 
-// EnsureModel resolves or downloads a GGUF embedding model from HuggingFace
-// into <cacheDir>/gguf/<artifactFile>.
+// EnsureModel resolves or downloads a GGUF model from HuggingFace into
+// <cacheDir>/gguf/<artifactFile>.
 func EnsureModel(ctx context.Context, cacheDir, hfRepo, artifactFile, expectedSHA256 string) (string, error) {
+	return EnsureArtifact(ctx, cacheDir, hfRepo, artifactFile, "", expectedSHA256)
+}
+
+// EnsureArtifact resolves or downloads a GGUF model or multimodal projector
+// artifact into <cacheDir>/gguf/<basename>. If artifactFile is an absolute path,
+// it is validated in place without downloading. If explicitURL is non-empty it
+// is used as the download URL; otherwise the HuggingFace resolve URL is built
+// from hfRepo and artifactFile.
+func EnsureArtifact(ctx context.Context, cacheDir, hfRepo, artifactFile, explicitURL, expectedSHA256 string) (string, error) {
 	if strings.TrimSpace(artifactFile) == "" {
 		return "", errors.New("localembed: empty model artifact filename")
 	}
@@ -178,11 +187,14 @@ func EnsureModel(ctx context.Context, cacheDir, hfRepo, artifactFile, expectedSH
 	if info, err := os.Stat(dst); err == nil && !info.IsDir() && info.Size() > 0 {
 		return dst, nil
 	}
-	if strings.TrimSpace(hfRepo) == "" {
-		return "", fmt.Errorf("localembed: model %q not found in %s and no hf_repo configured", artifactFile, ggufDir)
-	}
 
-	url := fmt.Sprintf("https://huggingface.co/%s/resolve/main/%s", strings.Trim(hfRepo, "/"), strings.TrimPrefix(artifactFile, "/"))
+	url := strings.TrimSpace(explicitURL)
+	if url == "" {
+		if strings.TrimSpace(hfRepo) == "" {
+			return "", fmt.Errorf("localembed: model %q not found in %s and no hf_repo configured", artifactFile, ggufDir)
+		}
+		url = fmt.Sprintf("https://huggingface.co/%s/resolve/main/%s", strings.Trim(hfRepo, "/"), strings.TrimPrefix(artifactFile, "/"))
+	}
 	tmpFile, err := os.CreateTemp(ggufDir, "model-*.gguf.tmp")
 	if err != nil {
 		return "", fmt.Errorf("create temp model file: %w", err)
@@ -191,10 +203,14 @@ func EnsureModel(ctx context.Context, cacheDir, hfRepo, artifactFile, expectedSH
 	_ = tmpFile.Close()
 	defer os.Remove(tmpPath)
 
-	fmt.Fprintf(os.Stderr, "[localembed] downloading %s from %s...\n", artifactFile, hfRepo)
+	srcLabel := hfRepo
+	if srcLabel == "" {
+		srcLabel = url
+	}
+	fmt.Fprintf(os.Stderr, "[localembed] downloading %s from %s...\n", artifactFile, srcLabel)
 	gotSHA, err := downloadFileWithSHA256(ctx, url, tmpPath)
 	if err != nil {
-		return "", fmt.Errorf("download model %s/%s: %w", hfRepo, artifactFile, err)
+		return "", fmt.Errorf("download model %s/%s: %w", srcLabel, artifactFile, err)
 	}
 	if expectedSHA256 != "" && !strings.EqualFold(gotSHA, expectedSHA256) {
 		return "", fmt.Errorf("SHA-256 mismatch for %s: got %s want %s", artifactFile, gotSHA, expectedSHA256)

@@ -30,12 +30,15 @@ const (
 	SourceKindGitRepo = "git_repo"
 	SourceKindCorpus  = "corpus"
 
-	DefaultOpenAICompatBatchSize       = 128
-	DefaultMaxDocBytes           int64 = 128 << 20 // 128 MiB max per binary document (e.g. PDF)
-	DefaultPDFMaxPages           int   = 2500
-	DefaultPDFMaxExtractedBytes  int64 = 16 << 20 // 16 MiB cap on extracted text per PDF
-	DefaultPDFChunkSizeRunes     int   = 1500
-	DefaultPDFChunkOverlapRunes  int   = 220
+	DefaultOpenAICompatBatchSize               = 128
+	DefaultMaxDocBytes           int64         = 128 << 20 // 128 MiB max per binary document (e.g. PDF)
+	DefaultPDFMaxPages           int           = 2500
+	DefaultPDFMaxExtractedBytes  int64         = 16 << 20 // 16 MiB cap on extracted text per PDF
+	DefaultPDFChunkSizeRunes     int           = 1500
+	DefaultPDFChunkOverlapRunes  int           = 220
+	DefaultPDFOCRConcurrency     int           = 2
+	DefaultPDFOCRMaxPages        int           = 200
+	DefaultPDFOCRTimeout         time.Duration = 60 * time.Second
 )
 
 // EmbeddingConfig selects an optional semantic embedding backend registered in
@@ -247,6 +250,10 @@ type Config struct {
 	MaxDocBytes          int64           `json:"max_doc_bytes,omitempty"`
 	PDFExtractor         string          `json:"pdf_extractor,omitempty"`
 	PDFOCR               string          `json:"pdf_ocr,omitempty"`
+	PDFOCRCmd            string          `json:"pdf_ocr_cmd,omitempty"`
+	PDFOCRConcurrency    int             `json:"pdf_ocr_concurrency,omitempty"`
+	PDFOCRMaxPages       int             `json:"pdf_ocr_max_pages,omitempty"`
+	PDFOCRTimeout        time.Duration   `json:"pdf_ocr_timeout,omitempty"`
 	PDFMaxPages          int             `json:"pdf_max_pages,omitempty"`
 	PDFMaxExtractedBytes int64           `json:"pdf_max_extracted_bytes,omitempty"`
 	PDFChunkSizeRunes    int             `json:"pdf_chunk_size_runes,omitempty"`
@@ -322,6 +329,9 @@ func DefaultConfig(repoDir string) (Config, error) {
 		PDFMaxExtractedBytes: DefaultPDFMaxExtractedBytes,
 		PDFChunkSizeRunes:    DefaultPDFChunkSizeRunes,
 		PDFChunkOverlapRunes: DefaultPDFChunkOverlapRunes,
+		PDFOCRConcurrency:    DefaultPDFOCRConcurrency,
+		PDFOCRMaxPages:       DefaultPDFOCRMaxPages,
+		PDFOCRTimeout:        DefaultPDFOCRTimeout,
 		WatchDebounce:        1200 * time.Millisecond,
 		GitPollInterval:      60 * time.Second,
 		GitHubPollInterval:   60 * time.Second,
@@ -460,21 +470,88 @@ func (c Config) EffectivePDFExtractor() string {
 func (c Config) EffectivePDFOCR() string {
 	v := strings.ToLower(strings.TrimSpace(c.PDFOCR))
 	if v == "" {
+		if strings.TrimSpace(c.PDFOCRCmd) != "" {
+			return "cmd"
+		}
 		return "auto"
 	}
 	return v
 }
 
+// EffectivePDFOCRCmd returns the trimmed external CLI OCR harness command template.
+func (c Config) EffectivePDFOCRCmd() string {
+	return strings.TrimSpace(c.PDFOCRCmd)
+}
+
+// EffectivePDFOCRConcurrency returns the per-document OCR page concurrency cap.
+func (c Config) EffectivePDFOCRConcurrency() int {
+	if c.PDFOCRConcurrency > 0 {
+		return c.PDFOCRConcurrency
+	}
+	return DefaultPDFOCRConcurrency
+}
+
+// EffectivePDFOCRMaxPages returns the maximum number of pages OCR'd per PDF document.
+func (c Config) EffectivePDFOCRMaxPages() int {
+	if c.PDFOCRMaxPages > 0 {
+		return c.PDFOCRMaxPages
+	}
+	return DefaultPDFOCRMaxPages
+}
+
+// EffectivePDFOCRTimeout returns the per-page OCR execution timeout.
+func (c Config) EffectivePDFOCRTimeout() time.Duration {
+	if c.PDFOCRTimeout > 0 {
+		return c.PDFOCRTimeout
+	}
+	return DefaultPDFOCRTimeout
+}
+
+// ValidatePDFOCR checks that PDF OCR mode, harness command, concurrency,
+// page cap, and timeout settings are valid and mutually consistent.
+func (c Config) ValidatePDFOCR() error {
+	rawMode := strings.ToLower(strings.TrimSpace(c.PDFOCR))
+	switch rawMode {
+	case "", "auto", "all", "off", "cmd":
+	default:
+		return fmt.Errorf("invalid pdf_ocr %q (want auto, all, off, or cmd)", c.PDFOCR)
+	}
+	hasCmd := strings.TrimSpace(c.PDFOCRCmd) != ""
+	if rawMode == "cmd" && !hasCmd {
+		return fmt.Errorf(`pdf_ocr="cmd" requires a non-empty pdf_ocr_cmd`)
+	}
+	if (rawMode == "off" || rawMode == "auto" || rawMode == "all") && hasCmd {
+		return fmt.Errorf("pdf_ocr_cmd cannot be combined with pdf_ocr=%q (use pdf_ocr=\"cmd\" or omit pdf_ocr)", rawMode)
+	}
+	if c.PDFOCRConcurrency < 0 {
+		return fmt.Errorf("pdf_ocr_concurrency must be >= 0, got %d", c.PDFOCRConcurrency)
+	}
+	if c.PDFOCRMaxPages < 0 {
+		return fmt.Errorf("pdf_ocr_max_pages must be >= 0, got %d", c.PDFOCRMaxPages)
+	}
+	if c.PDFOCRTimeout < 0 {
+		return fmt.Errorf("pdf_ocr_timeout must be >= 0, got %s", c.PDFOCRTimeout)
+	}
+	return nil
+}
+
 // PDFExtractConfigFingerprint returns a deterministic identifier of PDF
-// extraction settings (extractor mode, OCR mode, max pages, max extracted
-// bytes) so changing extraction caps or OCR mode re-extracts PDFs without
-// invalidating code files.
+// extraction settings (extractor mode, OCR mode/cmd/caps, max pages, max
+// extracted bytes) so changing extraction or OCR settings re-extracts PDFs
+// without invalidating code files.
 func (c Config) PDFExtractConfigFingerprint() string {
-	return fmt.Sprintf("v1|%s|%s|%d|%d",
+	cmdFP := ""
+	if cmd := c.EffectivePDFOCRCmd(); cmd != "" {
+		cmdFP = shortHash(cmd)
+	}
+	return fmt.Sprintf("v2|%s|%s|%d|%d|%s|%d|%d",
 		c.EffectivePDFExtractor(),
 		c.EffectivePDFOCR(),
 		c.EffectivePDFMaxPages(),
 		c.EffectivePDFMaxExtractedBytes(),
+		cmdFP,
+		c.EffectivePDFOCRConcurrency(),
+		c.EffectivePDFOCRMaxPages(),
 	)
 }
 

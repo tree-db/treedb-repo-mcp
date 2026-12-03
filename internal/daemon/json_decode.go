@@ -103,6 +103,14 @@ func DecodeRegisterRepoRequest(data []byte, req *RegisterRepoRequest) error {
 			req.MaxDocBytes, err = jsoncodec.Int64(val, dt)
 		case "pdf_ocr":
 			req.PDFOCR, err = jsoncodec.String(val, dt, &scratch)
+		case "pdf_ocr_cmd":
+			req.PDFOCRCmd, err = jsoncodec.String(val, dt, &scratch)
+		case "pdf_ocr_concurrency":
+			req.PDFOCRConcurrency, err = jsoncodec.Int(val, dt)
+		case "pdf_ocr_max_pages":
+			req.PDFOCRMaxPages, err = jsoncodec.Int(val, dt)
+		case "pdf_ocr_timeout":
+			req.PDFOCRTimeout, err = jsoncodec.String(val, dt, &scratch)
 		case "pinned":
 			req.Pinned, err = jsoncodec.Bool(val, dt)
 		case "disable_github":

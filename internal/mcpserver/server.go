@@ -830,6 +830,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if err := daemon.DecodeRegisterRepoRequest(args, &req); err != nil {
 			return errToolResult("invalid arguments for register_repo: " + err.Error())
 		}
+		if strings.TrimSpace(req.PDFOCRCmd) != "" || strings.EqualFold(strings.TrimSpace(req.PDFOCR), "cmd") {
+			return errToolResult("pdf_ocr_cmd / pdf_ocr=cmd must be configured locally via CLI flags or repos.toml, not via remote MCP register_repo")
+		}
 		if req.AddedBy == "" {
 			req.AddedBy = agentMetaFromContext(ctx).AgentID
 		}
@@ -2686,7 +2689,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"source_kind":        map[string]any{"type": "string", "enum": []string{"git_repo", "corpus"}},
 					"index_pdfs":         map[string]any{"type": "boolean"},
 					"max_doc_bytes":      map[string]any{"type": "integer"},
-					"pdf_ocr":            map[string]any{"type": "string", "enum": []string{"auto", "all", "off", "cmd"}},
+					"pdf_ocr":            map[string]any{"type": "string", "enum": []string{"auto", "all", "off"}},
 					"pinned":             map[string]any{"type": "boolean"},
 					"disable_github":     map[string]any{"type": "boolean"},
 					"added_by":           map[string]any{"type": "string"},
