@@ -138,36 +138,38 @@ func TestIncrementalSyncPreservesLiveVectorAndHybridSearch(t *testing.T) {
 		}
 	}
 
-	// Self-healing test: simulate a partial-failure / crash state where
-	// RepoChunks was mutated without rebuilding the vector index, then run a
-	// zero-delta SyncRepo and confirm it heals column_graph automatically.
+	// Online-delta & self-healing test: insert directly into RepoChunks without
+	// calling RebuildVectorIndexes; with OnlineDeltaMaxVectors > 0, online_delta
+	// serves the new vector live immediately under quantized_rerank, and a
+	// zero-delta SyncRepo keeps the index consistent.
 	vecs, err := st.EmbedTexts(ctx, [][]byte{[]byte("direct stale mutation test")})
 	if err != nil {
 		t.Fatalf("EmbedTexts: %v", err)
 	}
 	rawDoc, err := json.Marshal(map[string]any{
+		"id":            "direct.md#0",
 		"path":          "direct.md",
 		"title":         "Direct",
 		"heading":       "",
 		"body":          "direct stale mutation test",
 		"chunk_parent":  "direct.md",
 		"chunk_ordinal": 0,
-		"embedding":     vecs[0],
 		"meta":          map[string]any{"updated_at": time.Now().Unix()},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.RepoChunks.InsertBatch([][]byte{[]byte("direct.md#0")}, [][]byte{rawDoc}); err != nil {
-		t.Fatalf("direct InsertBatch: %v", err)
+	if err := st.InsertBatchWithVectors(st.RepoChunks, [][]byte{[]byte("direct.md#0")}, [][]byte{rawDoc}, vecs); err != nil {
+		t.Fatalf("direct InsertBatchWithVectors: %v", err)
 	}
 	statusBefore, err := st.RepoChunks.VectorIndexStatus(store.VectorIndexName)
 	if err != nil {
 		t.Fatalf("VectorIndexStatus before heal: %v", err)
 	}
-	if !statusBefore.RebuildNeeded {
-		t.Fatalf("expected RebuildNeeded=true after direct mutation, got %+v", statusBefore)
+	if !statusBefore.OnlineDeltaActive || statusBefore.OnlineDeltaVectors != 1 {
+		t.Fatalf("expected active online_delta with 1 vector after direct mutation, got %+v", statusBefore)
 	}
+	assertCodeHitsContain("via online_delta before SyncRepo", "direct stale mutation test", "direct.md")
 	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
 		t.Fatalf("self-healing SyncRepo: %v", err)
 	}

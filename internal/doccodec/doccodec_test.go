@@ -157,6 +157,12 @@ func TestDocCodecRoundTripBothFormats(t *testing.T) {
 			// SearchText + MaterializeTextResults + SearchHybrid + MaterializeHybridResults.
 			ctx := context.Background()
 			fetchOpts := doccodec.DocumentFetchOptionsExcludingEmbedding(ctx, col)
+			if len(fetchOpts.ExcludePaths) != 1 || fetchOpts.ExcludePaths[0] != "embedding" {
+				t.Fatalf("DocumentFetchOptionsExcludingEmbedding(%s) ExcludePaths=%v, want [embedding]", tc.name, fetchOpts.ExcludePaths)
+			}
+			if gotStrat := doccodec.HybridScalarFilterStrategy(col); gotStrat != collections.HybridScalarFilterStrategyIndexStatePostfilter {
+				t.Fatalf("HybridScalarFilterStrategy(%s) = %q, want %q", tc.name, gotStrat, collections.HybridScalarFilterStrategyIndexStatePostfilter)
+			}
 			tResp, err := col.SearchText(collections.TextSearchOptions{
 				IndexName:            "lexical",
 				Query:                "waveguide",

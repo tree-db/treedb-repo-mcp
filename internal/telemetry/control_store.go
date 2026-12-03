@@ -822,16 +822,38 @@ func (c *ControlStore) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, 
 	c.turnsMu.Lock()
 	_, insertErr := doccodec.InsertJSON(c.turnsCol, []byte(rec.ID), raw)
 	c.turnsMu.Unlock()
-	if insertErr != nil {
+	if insertErr != nil && (isRetriableRootPublishErr(insertErr) || errors.Is(insertErr, collections.ErrConcurrentMutation)) {
+		// Under heavy concurrent multi-collection writes (e.g., tight-loop
+		// RecordEvent traffic), an indexed + text-v2 turn insert can starve on
+		// optimistic ordered-root CAS retries. Retry once under the writer-only
+		// writeMu fence (dashboard readers remain unblocked).
 		c.writeMu.RUnlock()
-		c.mu.RUnlock()
-		return TurnRecord{}, fmt.Errorf("telemetry: insert turn: %w", insertErr)
+		c.writeMu.Lock()
+		c.turnsMu.Lock()
+		_, insertErr = doccodec.InsertJSON(c.turnsCol, []byte(rec.ID), raw)
+		c.turnsMu.Unlock()
+		if insertErr != nil {
+			c.writeMu.Unlock()
+			c.mu.RUnlock()
+			return TurnRecord{}, fmt.Errorf("telemetry: insert turn: %w", insertErr)
+		}
+		c.turnsCount.Add(1)
+		if rec.Repo != "" {
+			_ = c.touchRepoLocked(rec.Repo, rec.AgentID, "register_turn", now, false)
+		}
+		c.writeMu.Unlock()
+	} else {
+		if insertErr != nil {
+			c.writeMu.RUnlock()
+			c.mu.RUnlock()
+			return TurnRecord{}, fmt.Errorf("telemetry: insert turn: %w", insertErr)
+		}
+		c.turnsCount.Add(1)
+		if rec.Repo != "" {
+			_ = c.touchRepoLocked(rec.Repo, rec.AgentID, "register_turn", now, false)
+		}
+		c.writeMu.RUnlock()
 	}
-	c.turnsCount.Add(1)
-	if rec.Repo != "" {
-		_ = c.touchRepoLocked(rec.Repo, rec.AgentID, "register_turn", now, false)
-	}
-	c.writeMu.RUnlock()
 	if err := c.syncDurable(); err != nil {
 		c.mu.RUnlock()
 		return rec, err
@@ -922,10 +944,40 @@ func (c *ControlStore) RecordEvent(ev EventInput) error {
 		return nil
 	}
 	c.writeMu.RLock()
-	defer c.writeMu.RUnlock()
 	c.eventsMu.Lock()
 	_, insertErr := doccodec.InsertJSON(c.eventsCol, []byte(rec.ID), raw)
 	c.eventsMu.Unlock()
+	if insertErr != nil && (isRetriableRootPublishErr(insertErr) || errors.Is(insertErr, collections.ErrConcurrentMutation)) {
+		c.writeMu.RUnlock()
+		c.writeMu.Lock()
+		c.eventsMu.Lock()
+		_, insertErr = doccodec.InsertJSON(c.eventsCol, []byte(rec.ID), raw)
+		c.eventsMu.Unlock()
+		if insertErr != nil {
+			c.writeMu.Unlock()
+			return insertErr
+		}
+		c.eventsCount.Add(1)
+		touched := make(map[string]struct{})
+		if rec.Repo != "" {
+			touched[strings.ToLower(rec.Repo)] = struct{}{}
+			_ = c.touchRepoLocked(rec.Repo, rec.AgentID, rec.Tool, now, true)
+		}
+		for _, r := range rec.Repos {
+			key := strings.ToLower(strings.TrimSpace(r))
+			if key == "" {
+				continue
+			}
+			if _, dup := touched[key]; dup {
+				continue
+			}
+			touched[key] = struct{}{}
+			_ = c.touchRepoLocked(r, rec.AgentID, rec.Tool, now, true)
+		}
+		c.writeMu.Unlock()
+		return nil
+	}
+	defer c.writeMu.RUnlock()
 	if insertErr != nil {
 		return insertErr
 	}

@@ -256,3 +256,28 @@ func TestStorageHygiene_ContextCancellationAbortsWalk(t *testing.T) {
 		t.Fatalf("expected InspectDirStorageHygieneContext to record cancellation error, got %+v", rep)
 	}
 }
+
+func TestControlStore_InspectStorageHygienePropagatesLeafPackUnsupported(t *testing.T) {
+	ctx := context.Background()
+	cs, err := OpenControlStore(filepath.Join(t.TempDir(), "control"))
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer cs.Close()
+
+	cs.leafPackUnsupported.Store(true)
+	rep := cs.InspectStorageHygiene(ctx)
+	if !rep.LeafPackUnsupported {
+		t.Fatalf("expected ControlStore.InspectStorageHygiene to propagate LeafPackUnsupported=true")
+	}
+	wantReclaimable := store.CompactStorageDebtBytes(rep.CompactDebt)
+	if rep.CompactDebt.LeafPackBytes > 0 {
+		wantReclaimable -= rep.CompactDebt.LeafPackBytes
+		if wantReclaimable < 0 {
+			wantReclaimable = 0
+		}
+	}
+	if rep.CompactReclaimableBytes != wantReclaimable {
+		t.Fatalf("CompactReclaimableBytes=%d, want %d (debt=%+v)", rep.CompactReclaimableBytes, wantReclaimable, rep.CompactDebt)
+	}
+}

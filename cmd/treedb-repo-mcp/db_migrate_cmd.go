@@ -1,6 +1,10 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,8 +14,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/buger/jsonparser"
+	"github.com/snissn/compress/gzip"
+	"github.com/snissn/compress/zstd"
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -21,32 +29,291 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
-// hybridSearchJSONCollections lists the 4 hybrid-searchable collections that
-// stay on DocumentFormatJSON when targeting template-v1 (unless explicitly
-// overridden via --format-override), preserving TreeDB's native
-// HybridScalarFilterStrategyIndexStatePostfilter (which requires persisted
-// scalar index state) and ColumnStore float32 vector projection.
-var hybridSearchJSONCollections = []string{
-	store.ColRepoChunks,
-	store.ColGHItems,
-	store.ColGHComments,
-	store.ColAgentMemories,
-}
-
 func effectiveFormatOverrides(targetFormat collections.DocumentFormat, userOverrides map[string]collections.DocumentFormat) map[string]collections.DocumentFormat {
-	if targetFormat != collections.DocumentFormatTemplateV1 && len(userOverrides) == 0 {
+	if len(userOverrides) == 0 {
 		return nil
 	}
-	out := make(map[string]collections.DocumentFormat, len(userOverrides)+len(hybridSearchJSONCollections))
-	if targetFormat == collections.DocumentFormatTemplateV1 {
-		for _, name := range hybridSearchJSONCollections {
-			out[name] = collections.DocumentFormatJSON
-		}
-	}
+	out := make(map[string]collections.DocumentFormat, len(userOverrides))
 	for k, v := range userOverrides {
 		out[k] = v
 	}
 	return out
+}
+
+type jsonlRewriteTracker struct {
+	mu              sync.Mutex
+	rewritten       bool
+	originalSHA256  string
+	rewrittenSHA256 string
+}
+
+func (t *jsonlRewriteTracker) snapshot() (rewritten bool, origSHA, outSHA string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.rewritten, t.originalSHA256, t.rewrittenSHA256
+}
+
+func detectStreamCompression(br *bufio.Reader, explicit collections.JSONLCompression) (collections.JSONLCompression, error) {
+	if explicit != "" {
+		return explicit, nil
+	}
+	hdr, err := br.Peek(4)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, bufio.ErrBufferFull) {
+		return "", err
+	}
+	if len(hdr) >= 4 && hdr[0] == 0x28 && hdr[1] == 0xB5 && hdr[2] == 0x2F && hdr[3] == 0xFD {
+		return collections.JSONLCompressionZstd, nil
+	}
+	if len(hdr) >= 2 && hdr[0] == 0x1F && hdr[1] == 0x8B {
+		return collections.JSONLCompressionGzip, nil
+	}
+	return collections.JSONLCompressionNone, nil
+}
+
+func readFullLineInto(br *bufio.Reader, scratch []byte) ([]byte, []byte, bool, error) {
+	scratch = scratch[:0]
+	for {
+		frag, err := br.ReadSlice('\n')
+		scratch = append(scratch, frag...)
+		if err == nil {
+			n := len(scratch)
+			if n > 0 && scratch[n-1] == '\n' {
+				n--
+			}
+			if n > 0 && scratch[n-1] == '\r' {
+				n--
+			}
+			return scratch[:n], scratch, false, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			if len(scratch) == 0 {
+				return nil, scratch, true, nil
+			}
+			n := len(scratch)
+			if n > 0 && scratch[n-1] == '\r' {
+				n--
+			}
+			return scratch[:n], scratch, false, nil
+		}
+		return nil, scratch, false, err
+	}
+}
+
+func rewriteCollectionLineForTypedStorage(
+	line []byte,
+	targetFmt collections.DocumentFormat,
+	overrides map[string]collections.DocumentFormat,
+	preserveBSON bool,
+	preserveTypedStorage bool,
+) ([]byte, bool, error) {
+	colName, err := jsonparser.GetString(line, "name")
+	if err != nil || colName == "" {
+		colName, _ = jsonparser.GetString(line, "meta", "name")
+	}
+	if colName == "" {
+		return line, false, nil
+	}
+	enabled, err := jsonparser.GetBoolean(line, "meta", "options", "column_store", "enabled")
+	if err != nil || !enabled {
+		return line, false, nil
+	}
+	retainedPolicy, err := jsonparser.GetString(line, "meta", "options", "column_store", "retained_payload")
+	if err != nil || retainedPolicy != string(collections.ColumnRetainedPayloadNonColumn) {
+		return line, false, nil
+	}
+
+	srcFmtStr, _ := jsonparser.GetString(line, "meta", "options", "document_format")
+	srcFmt := collections.DocumentFormat(srcFmtStr)
+	if srcFmt == "" {
+		srcFmt = collections.DocumentFormatJSON
+	}
+	effectiveFmt := expectedMigratedFormat(colName, srcFmt, true, targetFmt, overrides, preserveBSON, preserveTypedStorage)
+	var wantEncoding string
+	switch effectiveFmt {
+	case collections.DocumentFormatTemplateV1:
+		wantEncoding = string(collections.ColumnRetainedPayloadEncodingTemplateV1)
+	case collections.DocumentFormatJSON:
+		wantEncoding = string(collections.ColumnRetainedPayloadEncodingJSON)
+	default:
+		return line, false, nil
+	}
+
+	out := line
+	changed := false
+	curEncoding, _ := jsonparser.GetString(out, "meta", "options", "column_store", "retained_payload_encoding")
+	if curEncoding != wantEncoding {
+		updated, setErr := jsonparser.Set(out, []byte(strconv.Quote(wantEncoding)), "meta", "options", "column_store", "retained_payload_encoding")
+		if setErr != nil {
+			return nil, false, fmt.Errorf("update retained_payload_encoding for %q: %w", colName, setErr)
+		}
+		out = updated
+		changed = true
+	}
+
+	// When migrating vector-enabled collections to TemplateV1, also upgrade
+	// legacy OnlineDeltaMaxVectors=0 definitions so migrated DBs benefit from
+	// online_delta incremental HNSW serving without manual schema recreation.
+	if effectiveFmt == collections.DocumentFormatTemplateV1 {
+		var idxOffsets []int
+		idx := 0
+		_, arrErr := jsonparser.ArrayEach(out, func(value []byte, _ jsonparser.ValueType, _ int, _ error) {
+			strat, _ := jsonparser.GetString(value, "strategy")
+			maxVecs, mvErr := jsonparser.GetInt(value, "online_delta_max_vectors")
+			if strat == string(collections.VectorIndexStrategyColumnGraph) && (mvErr != nil || maxVecs <= 0) {
+				idxOffsets = append(idxOffsets, idx)
+			}
+			idx++
+		}, "meta", "vector_indexes")
+		if arrErr == nil && len(idxOffsets) > 0 {
+			maxVecBytes := []byte(strconv.Itoa(store.DefaultOnlineDeltaMaxVectors))
+			for _, i := range idxOffsets {
+				idxKey := fmt.Sprintf("[%d]", i)
+				updated, setErr := jsonparser.Set(out, maxVecBytes, "meta", "vector_indexes", idxKey, "online_delta_max_vectors")
+				if setErr != nil {
+					return nil, false, fmt.Errorf("update online_delta_max_vectors for %q[%d]: %w", colName, i, setErr)
+				}
+				out = updated
+				changed = true
+			}
+		}
+	}
+
+	return out, changed, nil
+}
+
+// wrapJSONLImportStreamForTypedStorage streams a JSONL export into an
+// uncompressed reader for ImportManagerJSONL, updating ColumnStore non-column
+// RetainedPayloadEncoding (and upgrading legacy OnlineDeltaMaxVectors=0 on
+// TemplateV1 migrations) while verifying the source trailer SHA-256 and
+// recomputing the output trailer SHA-256 whenever collection metadata changes.
+func wrapJSONLImportStreamForTypedStorage(
+	src io.Reader,
+	compression collections.JSONLCompression,
+	targetFmt collections.DocumentFormat,
+	overrides map[string]collections.DocumentFormat,
+	preserveBSON bool,
+	preserveTypedStorage bool,
+) (io.ReadCloser, *jsonlRewriteTracker) {
+	pr, pw := io.Pipe()
+	tracker := &jsonlRewriteTracker{}
+
+	go func() {
+		var closeErr error
+		defer func() {
+			_ = pw.CloseWithError(closeErr)
+		}()
+
+		peekBR := bufio.NewReaderSize(src, 256*1024)
+		comp, err := detectStreamCompression(peekBR, compression)
+		if err != nil {
+			closeErr = err
+			return
+		}
+
+		var lineBR *bufio.Reader
+		switch comp {
+		case collections.JSONLCompressionNone:
+			lineBR = peekBR
+		case collections.JSONLCompressionZstd:
+			zr, zErr := zstd.NewReader(peekBR)
+			if zErr != nil {
+				closeErr = fmt.Errorf("open zstd stream: %w", zErr)
+				return
+			}
+			defer zr.Close()
+			lineBR = bufio.NewReaderSize(zr, 256*1024)
+		case collections.JSONLCompressionGzip:
+			gr, gErr := gzip.NewReader(peekBR)
+			if gErr != nil {
+				closeErr = fmt.Errorf("open gzip stream: %w", gErr)
+				return
+			}
+			defer func() { _ = gr.Close() }()
+			lineBR = bufio.NewReaderSize(gr, 256*1024)
+		default:
+			closeErr = fmt.Errorf("unsupported jsonl compression %q", comp)
+			return
+		}
+
+		origHasher := sha256.New()
+		outHasher := sha256.New()
+		rewritten := false
+		var scratch []byte
+		nl := []byte{'\n'}
+
+		for {
+			line, nextScratch, eof, rErr := readFullLineInto(lineBR, scratch)
+			scratch = nextScratch
+			if rErr != nil {
+				closeErr = rErr
+				return
+			}
+			if eof {
+				return
+			}
+			trimmed := bytes.TrimSpace(line)
+			recType, typeErr := jsonparser.GetString(trimmed, "type")
+			emit := line
+			if typeErr == nil {
+				switch recType {
+				case "doc":
+					_, _ = origHasher.Write(line)
+					_, _ = origHasher.Write(nl)
+					_, _ = outHasher.Write(line)
+					_, _ = outHasher.Write(nl)
+				case "collection":
+					_, _ = origHasher.Write(line)
+					_, _ = origHasher.Write(nl)
+					nextLine, changed, rwErr := rewriteCollectionLineForTypedStorage(trimmed, targetFmt, overrides, preserveBSON, preserveTypedStorage)
+					if rwErr != nil {
+						closeErr = rwErr
+						return
+					}
+					if changed {
+						rewritten = true
+						emit = nextLine
+					}
+					_, _ = outHasher.Write(emit)
+					_, _ = outHasher.Write(nl)
+				case "trailer":
+					origHex := hex.EncodeToString(origHasher.Sum(nil))
+					outHex := hex.EncodeToString(outHasher.Sum(nil))
+					if trailerSHA, sErr := jsonparser.GetString(trimmed, "sha256"); sErr == nil {
+						if !strings.EqualFold(origHex, trailerSHA) {
+							closeErr = fmt.Errorf("source jsonl trailer sha256 mismatch (got %s, want %s)", origHex, trailerSHA)
+							return
+						}
+					}
+					tracker.mu.Lock()
+					tracker.rewritten = rewritten
+					tracker.originalSHA256 = origHex
+					tracker.rewrittenSHA256 = outHex
+					tracker.mu.Unlock()
+					if rewritten {
+						updated, sErr := jsonparser.Set(trimmed, []byte(strconv.Quote(outHex)), "sha256")
+						if sErr != nil {
+							closeErr = fmt.Errorf("update trailer sha256: %w", sErr)
+							return
+						}
+						emit = updated
+					}
+				}
+			}
+			if _, wErr := pw.Write(emit); wErr != nil {
+				closeErr = wErr
+				return
+			}
+			if _, wErr := pw.Write(nl); wErr != nil {
+				closeErr = wErr
+				return
+			}
+		}
+	}()
+
+	return pr, tracker
 }
 
 type optionalBoolFlag struct {
@@ -529,7 +796,7 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 	var preserveBSON optionalBoolFlag
 	fs.Var(&preserveBSON, "preserve-bson", "Keep BSON collections in BSON format when --target-format is set (default true)")
 	var preserveTypedStorage optionalBoolFlag
-	fs.Var(&preserveTypedStorage, "preserve-typed-storage", "Keep typed-storage/ColumnStore collections on source format when --target-format=template-v1 (default true)")
+	fs.Var(&preserveTypedStorage, "preserve-typed-storage", "Keep typed-storage/ColumnStore collections on source format when --target-format=template-v1 (default false)")
 	fs.Var(&preserveTypedStorage, "preserve-column-store", "Alias for --preserve-typed-storage")
 	batchSize := fs.Int("batch-size", 2048, "Insert batch size per collection")
 	allowOverwrite := fs.Bool("allow-overwrite", false, "Allow importing into existing non-empty target collections")
@@ -573,47 +840,71 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		profile = detectPersistedProfile(dstDir)
 	}
 
+	preserveBSONVal := targetFormat != ""
+	if p := preserveBSON.ptr(); p != nil {
+		preserveBSONVal = *p
+	}
+	preserveTypedVal := false
+	if p := preserveTypedStorage.ptr(); p != nil {
+		preserveTypedVal = *p
+	}
+	inComp := collections.JSONLCompression(strings.ToLower(strings.TrimSpace(*compression)))
 	importOpts := collections.ImportJSONLOptions{
 		TargetDocumentFormat:      targetFormat,
 		CollectionFormatOverrides: overrides,
-		PreserveBSON:              preserveBSON.ptr(),
-		PreserveTypedStorage:      preserveTypedStorage.ptr(),
-		Compression:               collections.JSONLCompression(strings.ToLower(strings.TrimSpace(*compression))),
+		PreserveBSON:              &preserveBSONVal,
+		PreserveTypedStorage:      &preserveTypedVal,
+		Compression:               collections.JSONLCompressionNone,
 		BatchSize:                 *batchSize,
 		AllowOverwrite:            *allowOverwrite,
 		RebuildVectorIndexes:      rebuildVectorIndexes.ptr(),
 		FlushAndCheckpoint:        flushAndCheckpoint.ptr(),
 	}
 
-	runOnce := func(targetDir string, p treedb.Profile) (collections.ImportJSONLStats, error) {
+	runOnce := func(targetDir string, p treedb.Profile) (collections.ImportJSONLStats, string, error) {
 		var reader io.Reader = stdin
 		var inFile *os.File
 		if inPath != "-" {
 			f, err := os.Open(config.ExpandHomePath(inPath))
 			if err != nil {
-				return collections.ImportJSONLStats{}, fmt.Errorf("open input %q: %w", inPath, err)
+				return collections.ImportJSONLStats{}, "", fmt.Errorf("open input %q: %w", inPath, err)
 			}
 			inFile = f
 			reader = f
 			defer func() { _ = inFile.Close() }()
 		}
+		wrappedReader, tracker := wrapJSONLImportStreamForTypedStorage(
+			reader,
+			inComp,
+			targetFormat,
+			overrides,
+			preserveBSONVal,
+			preserveTypedVal,
+		)
+		defer func() { _ = wrappedReader.Close() }()
+
 		backend, cleanup, err := openTreeDBRW(targetDir, p)
 		if err != nil {
-			return collections.ImportJSONLStats{}, fmt.Errorf("open target db %q: %w", targetDir, err)
+			return collections.ImportJSONLStats{}, "", fmt.Errorf("open target db %q: %w", targetDir, err)
 		}
 		mgr := collections.NewCollectionManager(backend)
-		stats, impErr := collections.ImportManagerJSONL(mgr, reader, importOpts)
+		stats, impErr := collections.ImportManagerJSONL(mgr, wrappedReader, importOpts)
 		closeErr := errors.Join(mgr.Close(), cleanup())
 		if impErr != nil {
-			return stats, impErr
+			return stats, "", impErr
 		}
 		if closeErr != nil {
-			return stats, closeErr
+			return stats, "", closeErr
 		}
-		return stats, nil
+		_, origSHA, _ := tracker.snapshot()
+		if origSHA == "" {
+			origSHA = stats.SHA256
+		}
+		return stats, origSHA, nil
 	}
 
 	var stats collections.ImportJSONLStats
+	var verifiedSHA string
 	if useStaging {
 		parentDir := filepath.Dir(dstDir)
 		if err := os.MkdirAll(parentDir, 0o755); err != nil {
@@ -633,7 +924,7 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 			}
 		}()
 
-		stats, err = runOnce(stagingDir, profile)
+		stats, verifiedSHA, err = runOnce(stagingDir, profile)
 		if err != nil && durMode == config.DurabilityProfileAuto && inPath != "-" && profile != treedb.ProfileCommandWALDurable && isCommandWALRequiredErr(err) {
 			_ = os.RemoveAll(stagingDir)
 			stagingDir = ""
@@ -643,7 +934,7 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 			}
 			stagingDir = nextStage
 			profile = treedb.ProfileCommandWALDurable
-			stats, err = runOnce(stagingDir, profile)
+			stats, verifiedSHA, err = runOnce(stagingDir, profile)
 		}
 		if err != nil {
 			return err
@@ -656,7 +947,7 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		keepStaging = true
 		syncDirBestEffort(parentDir)
 	} else {
-		stats, err = runOnce(dstDir, profile)
+		stats, verifiedSHA, err = runOnce(dstDir, profile)
 		if err != nil {
 			return err
 		}
@@ -673,7 +964,7 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		Collections:       stats.Collections,
 		Documents:         stats.Documents,
 		BytesRead:         stats.BytesRead,
-		SHA256:            stats.SHA256,
+		SHA256:            verifiedSHA,
 		DurationMs:        float64(stats.Duration.Microseconds()) / 1000.0,
 		CollectionCounts:  stats.CollectionCounts,
 		CollectionFormats: formats,
@@ -700,7 +991,7 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 	var preserveBSON optionalBoolFlag
 	fs.Var(&preserveBSON, "preserve-bson", "Keep BSON collections in BSON format (default true)")
 	var preserveTypedStorage optionalBoolFlag
-	fs.Var(&preserveTypedStorage, "preserve-typed-storage", "Keep typed-storage/ColumnStore collections on source format when --target-format=template-v1 (default true)")
+	fs.Var(&preserveTypedStorage, "preserve-typed-storage", "Keep typed-storage/ColumnStore collections on source format when --target-format=template-v1 (default false)")
 	fs.Var(&preserveTypedStorage, "preserve-column-store", "Alias for --preserve-typed-storage")
 	batchSize := fs.Int("batch-size", 2048, "Insert batch size per collection")
 	backupDirFlag := fs.String("backup-dir", "", "Optional directory in which to place the timestamped pre-migration backup (default: sibling <db>.bak.<timestamp>)")
@@ -876,15 +1167,17 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 	if p := preserveBSON.ptr(); p != nil {
 		preserveBSONVal = *p
 	}
-	// Match gomap's ImportManagerJSONL default: PreserveTypedStorage defaults to
-	// targetFormat == DocumentFormatTemplateV1 when not explicitly set.
-	preserveTypedVal := targetFormat == collections.DocumentFormatTemplateV1
+	// Migrate typed-storage/ColumnStore collections to TemplateV1 +
+	// ColumnRetainedPayloadEncodingTemplateV1 by default unless explicitly
+	// pinned via --preserve-typed-storage=true.
+	preserveTypedVal := false
 	if p := preserveTypedStorage.ptr(); p != nil {
 		preserveTypedVal = *p
 	}
 	overrides := effectiveFormatOverrides(targetFormat, formatOverrides.overrides)
 
 	var impStats collections.ImportJSONLStats
+	var rwTracker *jsonlRewriteTracker
 	if err := func() error {
 		inFile, oErr := os.Open(jsonlPath)
 		if oErr != nil {
@@ -892,18 +1185,29 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 		}
 		defer func() { _ = inFile.Close() }()
 
+		wrappedReader, tracker := wrapJSONLImportStreamForTypedStorage(
+			inFile,
+			comp,
+			targetFormat,
+			overrides,
+			preserveBSONVal,
+			preserveTypedVal,
+		)
+		rwTracker = tracker
+		defer func() { _ = wrappedReader.Close() }()
+
 		backend, cleanup, openErr := openTreeDBRW(stagingDir, targetProfile)
 		if openErr != nil {
 			return fmt.Errorf("open staging db %q: %w", stagingDir, openErr)
 		}
 		mgr := collections.NewCollectionManager(backend)
 		var impErr error
-		impStats, impErr = collections.ImportManagerJSONL(mgr, inFile, collections.ImportJSONLOptions{
+		impStats, impErr = collections.ImportManagerJSONL(mgr, wrappedReader, collections.ImportJSONLOptions{
 			TargetDocumentFormat:      targetFormat,
 			CollectionFormatOverrides: overrides,
 			PreserveBSON:              &preserveBSONVal,
 			PreserveTypedStorage:      &preserveTypedVal,
-			Compression:               comp,
+			Compression:               collections.JSONLCompressionNone,
 			BatchSize:                 *batchSize,
 			AllowOverwrite:            false,
 			RebuildVectorIndexes:      &trueVal,
@@ -921,7 +1225,15 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	if impStats.SHA256 != expStats.SHA256 {
+	rewritten, origSHA, outSHA := rwTracker.snapshot()
+	if origSHA != "" && origSHA != expStats.SHA256 {
+		return fmt.Errorf("sha256 mismatch between export (%s) and pre-rewrite import (%s)", expStats.SHA256, origSHA)
+	}
+	if rewritten {
+		if impStats.SHA256 != outSHA {
+			return fmt.Errorf("sha256 mismatch between rewritten stream (%s) and import (%s)", outSHA, impStats.SHA256)
+		}
+	} else if impStats.SHA256 != expStats.SHA256 {
 		return fmt.Errorf("sha256 mismatch between export (%s) and import (%s)", expStats.SHA256, impStats.SHA256)
 	}
 	if impStats.Collections != expStats.Collections || impStats.Documents != expStats.Documents {
@@ -930,7 +1242,7 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 	}
 
 	// Step 3: Reopen staging DB fresh read-only and verify EVERY collection's
-	// exact document count and persisted DocumentFormat.
+	// exact document count, persisted DocumentFormat, and ColumnStore encoding.
 	verifiedFormats := make(map[string]string, len(srcFormats))
 	if err := func() error {
 		backend, cleanup, openErr := openTreeDBRO(stagingDir)
@@ -971,6 +1283,18 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 			wantFmt := expectedMigratedFormat(name, srcFmt, srcHasTypedStorage[name], targetFormat, overrides, preserveBSONVal, preserveTypedVal)
 			if gotFmt != wantFmt {
 				return fmt.Errorf("collection %q format mismatch after reopen: got %q, want %q", name, gotFmt, wantFmt)
+			}
+			if cs := meta.Options.ColumnStore; cs != nil && cs.Enabled && cs.RetainedPayload == collections.ColumnRetainedPayloadNonColumn {
+				var wantEnc collections.ColumnRetainedPayloadEncoding
+				switch gotFmt {
+				case collections.DocumentFormatTemplateV1:
+					wantEnc = collections.ColumnRetainedPayloadEncodingTemplateV1
+				case collections.DocumentFormatJSON:
+					wantEnc = collections.ColumnRetainedPayloadEncodingJSON
+				}
+				if wantEnc != "" && cs.RetainedPayloadEncoding != wantEnc {
+					return fmt.Errorf("collection %q column_store retained_payload_encoding=%q after reopen, want %q", name, cs.RetainedPayloadEncoding, wantEnc)
+				}
 			}
 			verifiedFormats[name] = string(gotFmt)
 		}

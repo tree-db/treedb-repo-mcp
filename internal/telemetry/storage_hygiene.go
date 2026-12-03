@@ -60,23 +60,25 @@ type StorageWarning struct {
 // DBStorageHygiene summarizes on-disk storage breakdown, orphaned directories,
 // column-asset segment health, CompactStoragePlan debt, and warnings for one DB.
 type DBStorageHygiene struct {
-	Target                    string                       `json:"target"`
-	RootDir                   string                       `json:"root_dir,omitempty"`
-	DBDir                     string                       `json:"db_dir"`
-	TotalBytes                int64                        `json:"total_bytes"`
-	IndexDBBytes              int64                        `json:"index_db_bytes"`
-	LeafLogBytes              int64                        `json:"leaf_vlog_bytes"`
-	ValueLogBytes             int64                        `json:"value_vlog_bytes"`
-	ColumnAssetsBytes         int64                        `json:"column_assets_bytes"`
-	ColumnAssetSegmentFiles   int                          `json:"column_asset_segment_files"`
-	ReclaimableColumnSegments int                          `json:"reclaimable_column_segments"`
-	ReclaimableColumnBytes    int64                        `json:"reclaimable_column_bytes"`
-	CompactReclaimableBytes   int64                        `json:"compact_reclaimable_bytes"`
-	CompactBloatRatio         float64                      `json:"compact_bloat_ratio,omitempty"`
-	CompactDebt               backenddb.CompactStorageDebt `json:"compact_debt"`
-	OrphanedDirs              []OrphanedDirInfo            `json:"orphaned_dirs,omitempty"`
-	Warnings                  []StorageWarning             `json:"warnings,omitempty"`
-	Errors                    []string                     `json:"errors,omitempty"`
+	Target                    string                                             `json:"target"`
+	RootDir                   string                                             `json:"root_dir,omitempty"`
+	DBDir                     string                                             `json:"db_dir"`
+	TotalBytes                int64                                              `json:"total_bytes"`
+	IndexDBBytes              int64                                              `json:"index_db_bytes"`
+	LeafLogBytes              int64                                              `json:"leaf_vlog_bytes"`
+	ValueLogBytes             int64                                              `json:"value_vlog_bytes"`
+	ColumnAssetsBytes         int64                                              `json:"column_assets_bytes"`
+	ColumnAssetSegmentFiles   int                                                `json:"column_asset_segment_files"`
+	ReclaimableColumnSegments int                                                `json:"reclaimable_column_segments"`
+	ReclaimableColumnBytes    int64                                              `json:"reclaimable_column_bytes"`
+	CompactReclaimableBytes   int64                                              `json:"compact_reclaimable_bytes"`
+	CompactBloatRatio         float64                                            `json:"compact_bloat_ratio,omitempty"`
+	LeafPackUnsupported       bool                                               `json:"leaf_pack_unsupported,omitempty"`
+	CompactDebt               backenddb.CompactStorageDebt                       `json:"compact_debt"`
+	TypedStorageDebt          map[string]collections.TypedStorageCompactionStats `json:"typed_storage_debt,omitempty"`
+	OrphanedDirs              []OrphanedDirInfo                                  `json:"orphaned_dirs,omitempty"`
+	Warnings                  []StorageWarning                                   `json:"warnings,omitempty"`
+	Errors                    []string                                           `json:"errors,omitempty"`
 }
 
 // StorageHygieneReport aggregates storage hygiene across control-db and all
@@ -276,6 +278,41 @@ func evaluateDBStorageWarnings(db *DBStorageHygiene) {
 		})
 	}
 
+	if len(db.TypedStorageDebt) > 0 {
+		colNames := make([]string, 0, len(db.TypedStorageDebt))
+		for name := range db.TypedStorageDebt {
+			colNames = append(colNames, name)
+		}
+		sort.Strings(colNames)
+		for _, colName := range colNames {
+			ts := db.TypedStorageDebt[colName]
+			if !ts.Enabled {
+				continue
+			}
+			if ts.RemainingPartCompactionDebt {
+				db.Warnings = append(db.Warnings, StorageWarning{
+					Target:   db.Target,
+					Kind:     "typed_storage_part_fragmentation",
+					Severity: "warning",
+					Path:     filepath.Join(db.DBDir, "column_assets", colName),
+					Count:    ts.LivePartsBefore,
+					Message:  fmt.Sprintf("%s: typed-storage collection %q has %d live parts (%d mutation parts) exceeding compaction threshold", db.Target, colName, ts.LivePartsBefore, ts.MutationPartsBefore),
+				})
+			}
+			if ts.RemainingRewriteSegments > 0 && ts.RemainingRewriteBytes >= StorageWarnColumnAssetReclaimBytes {
+				db.Warnings = append(db.Warnings, StorageWarning{
+					Target:   db.Target,
+					Kind:     "column_asset_rewrite_reclaimable",
+					Severity: "warning",
+					Path:     filepath.Join(db.DBDir, "column_assets", colName),
+					Bytes:    ts.RemainingRewriteBytes,
+					Count:    ts.RemainingRewriteSegments,
+					Message:  fmt.Sprintf("%s: typed-storage collection %q has %d mixed segment(s) with %s rewrite-reclaimable bytes", db.Target, colName, ts.RemainingRewriteSegments, formatBytesMiB(ts.RemainingRewriteBytes)),
+				})
+			}
+		}
+	}
+
 	coreBytes := db.IndexDBBytes + db.LeafLogBytes + db.ValueLogBytes
 	if coreBytes <= 0 {
 		coreBytes = db.TotalBytes - db.ColumnAssetsBytes
@@ -357,8 +394,16 @@ func (c *ControlStore) InspectStorageHygiene(ctx context.Context) DBStorageHygie
 		if err != nil {
 			out.Errors = append(out.Errors, "compact_storage_plan: "+err.Error())
 		} else {
+			out.LeafPackUnsupported = c.leafPackUnsupported.Load()
 			out.CompactDebt = plan.Storage.RemainingDebt
-			out.CompactReclaimableBytes = store.CompactStorageDebtBytes(plan.Storage.RemainingDebt)
+			reclaimable := store.CompactStorageDebtBytes(plan.Storage.RemainingDebt)
+			if out.LeafPackUnsupported && plan.Storage.RemainingDebt.LeafPackBytes > 0 {
+				reclaimable -= plan.Storage.RemainingDebt.LeafPackBytes
+				if reclaimable < 0 {
+					reclaimable = 0
+				}
+			}
+			out.CompactReclaimableBytes = reclaimable
 		}
 	}
 	c.mu.RUnlock()
@@ -416,7 +461,9 @@ func InspectStoreStorageHygiene(ctx context.Context, target string, st *store.St
 		ReclaimableColumnSegments: snap.ReclaimableColumnSegments,
 		ReclaimableColumnBytes:    snap.ReclaimableColumnBytes,
 		CompactReclaimableBytes:   snap.CompactReclaimableBytes,
+		LeafPackUnsupported:       snap.LeafPackUnsupported,
 		CompactDebt:               snap.CompactDebt,
+		TypedStorageDebt:          snap.TypedStorageDebt,
 		OrphanedDirs:              orphans,
 	}
 	if snap.ColumnAssetGCError != "" {

@@ -174,12 +174,13 @@ func TestDBMigrateFormat_RepoStoreWithVectorsAndBSON(t *testing.T) {
 		t.Fatalf("unexpected empty summary: %+v", summary)
 	}
 
-	// Verify exact 10-collection format policy for vector-enabled repo store.
+	// Verify exact 10-collection format policy for vector-enabled repo store:
+	// all 9 non-BSON collections migrate to template-v1, only code_graph_adj stays bson.
 	wantFormats := map[string]string{
-		store.ColRepoChunks:    "json", // Hybrid IndexStatePostfilter + ColumnStore float32 vectors
-		store.ColGHItems:       "json",
-		store.ColGHComments:    "json",
-		store.ColAgentMemories: "json",
+		store.ColRepoChunks:    "template-v1",
+		store.ColGHItems:       "template-v1",
+		store.ColGHComments:    "template-v1",
+		store.ColAgentMemories: "template-v1",
 		store.ColCodeGraphAdj:  "bson", // BSON preserved!
 		store.ColRepoSymbols:   "template-v1",
 		store.ColRepoEdges:     "template-v1",
@@ -196,12 +197,25 @@ func TestDBMigrateFormat_RepoStoreWithVectorsAndBSON(t *testing.T) {
 		}
 	}
 
-	// Step 3: Reopen migrated store and verify search, vectors, symbols, code graph, memory, and new writes!
+	// Step 3: Reopen migrated store and verify ColumnStore encoding, search, vectors, symbols, code graph, memory, and new writes!
 	stAfter, err := store.Open(cfg, false)
 	if err != nil {
 		t.Fatalf("reopen migrated vector store: %v", err)
 	}
 	defer stAfter.Close()
+
+	for _, col := range []*collections.Collection{stAfter.RepoChunks, stAfter.GHItems, stAfter.GHComments, stAfter.AgentMemories} {
+		meta := col.Meta()
+		if meta.Options.DocumentFormat != collections.DocumentFormatTemplateV1 {
+			t.Fatalf("post-migration %s DocumentFormat=%q, want template-v1", meta.Name, meta.Options.DocumentFormat)
+		}
+		if cs := meta.Options.ColumnStore; cs == nil || !cs.Enabled || cs.RetainedPayloadEncoding != collections.ColumnRetainedPayloadEncodingTemplateV1 {
+			t.Fatalf("post-migration %s ColumnStore=%+v, want RetainedPayloadEncoding=template-v1", meta.Name, cs)
+		}
+		if len(meta.VectorIndexes) == 0 || meta.VectorIndexes[0].OnlineDeltaMaxVectors != store.DefaultOnlineDeltaMaxVectors {
+			t.Fatalf("post-migration %s VectorIndexes=%+v, want OnlineDeltaMaxVectors=%d", meta.Name, meta.VectorIndexes, store.DefaultOnlineDeltaMaxVectors)
+		}
+	}
 
 	engAfter := search.NewEngine(stAfter)
 	if res, err := engAfter.SearchCode(ctx, search.CodeOptions{Query: "WaveguideSolver", Mode: "vector", TopK: 5}); err != nil || len(res.Hits) == 0 {
@@ -251,12 +265,12 @@ func TestDBMigrateFormat_LexicalRepoStoreAllEligibleUpgraded(t *testing.T) {
 	}
 
 	// Verify exact 10-collection format policy for lexical repo store:
-	// 5 eligible collections -> template-v1, 4 hybrid-searchable collections -> json, code_graph_adj -> bson.
+	// all 9 non-BSON collections -> template-v1, code_graph_adj -> bson.
 	wantFormats := map[string]string{
-		store.ColRepoChunks:    "json",
-		store.ColGHItems:       "json",
-		store.ColGHComments:    "json",
-		store.ColAgentMemories: "json",
+		store.ColRepoChunks:    "template-v1",
+		store.ColGHItems:       "template-v1",
+		store.ColGHComments:    "template-v1",
+		store.ColAgentMemories: "template-v1",
 		store.ColCodeGraphAdj:  "bson",
 		store.ColRepoSymbols:   "template-v1",
 		store.ColRepoEdges:     "template-v1",

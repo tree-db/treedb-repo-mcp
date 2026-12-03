@@ -437,7 +437,9 @@ func isColumnGraphRebuildNeededError(err error) bool {
 	if !errors.Is(err, collections.ErrHybridSearchIndexUnavailable) && !errors.Is(err, collections.ErrVectorIndexSearchUnavailable) {
 		return false
 	}
-	return strings.Contains(msg, "column_graph_rebuild_needed")
+	return strings.Contains(msg, "column_graph_rebuild_needed") ||
+		strings.Contains(msg, "exceeded OnlineDeltaMaxVectors") ||
+		strings.Contains(msg, "compact or rebuild index")
 }
 
 func filterSingleDigitTokens(query string) (string, bool) {

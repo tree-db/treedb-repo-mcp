@@ -625,6 +625,93 @@ func TestSyncRepoSelfHealsOrphanedChunksAfterInterruptedBatch(t *testing.T) {
 	}
 }
 
+func TestSyncRepoSelfHealOrphanedChunksPreservesEdgesOnlySiblingFile(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	orphanPath := "docs/orphan.md"
+	keepPath := "pkg/keep.go"
+	if err := os.MkdirAll(filepath.Join(repoDir, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, orphanPath), []byte("# Orphan\n\nInitial orphan body.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, keepPath), []byte("package pkg\n\nfunc KeepUnchangedChunk() int { return HelperKeep() }\nfunc HelperKeep() int { return 42 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-orphan-keep")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 16,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+
+	// 1. Create an orphaned chunk conflict for docs/orphan.md by removing only
+	//    its repo_files_meta record and modifying the file.
+	encOrphan := store.EncodeParentID(orphanPath)
+	if _, err := st.RepoFilesMeta.DeleteBatch([][]byte{[]byte(encOrphan)}); err != nil {
+		t.Fatalf("delete orphan repo_files_meta: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, orphanPath), []byte("# Orphan\n\nHealed orphan token_orphan_fixed.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Downgrade pkg/keep.go's EdgesVersion in repo_files_meta while leaving
+	//    its content unchanged so it joins the same prepared batch in prep.metas
+	//    as an edges-only update (zero replacement chunks in prep.ids).
+	encKeep := store.EncodeParentID(keepPath)
+	rawKeepMeta, err := doccodec.GetJSON(st.RepoFilesMeta, []byte(encKeep))
+	if err != nil || len(rawKeepMeta) == 0 {
+		t.Fatalf("load keep repo_files_meta: len=%d err=%v", len(rawKeepMeta), err)
+	}
+	var keepMeta map[string]any
+	if err := json.Unmarshal(rawKeepMeta, &keepMeta); err != nil {
+		t.Fatalf("unmarshal keep meta: %v", err)
+	}
+	keepMeta["edges_version"] = 0
+	updatedKeepMeta, err := json.Marshal(keepMeta)
+	if err != nil {
+		t.Fatalf("marshal keep meta: %v", err)
+	}
+	if _, _, err := doccodec.UpdateJSON(st.RepoFilesMeta, []byte(encKeep), updatedKeepMeta); err != nil {
+		t.Fatalf("update keep repo_files_meta: %v", err)
+	}
+
+	// 3. SyncRepo triggers the orphan retry on docs/orphan.md in the same batch
+	//    as the edges-only pkg/keep.go update. pkg/keep.go's existing chunks MUST
+	//    remain intact!
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	orphanDoc, err := st.RepoChunks.Get([]byte(encOrphan + "#0"))
+	if err != nil || !bytes.Contains(orphanDoc, []byte("token_orphan_fixed")) {
+		t.Fatalf("expected healed orphan chunk, err=%v doc=%s", err, string(orphanDoc))
+	}
+	keepDoc, err := st.RepoChunks.Get([]byte(encKeep + "#0"))
+	if err != nil || len(keepDoc) == 0 || !bytes.Contains(keepDoc, []byte("KeepUnchangedChunk")) {
+		t.Fatalf("edges-only sibling file chunks were lost during orphan retry! err=%v doc=%s", err, string(keepDoc))
+	}
+}
+
 func TestSyncRepoPackedEdgesCreateUpdateDeleteSelfHeal(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()

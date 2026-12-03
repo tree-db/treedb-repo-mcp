@@ -162,7 +162,11 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	if useEmbeddings {
 		needsVectorRebuild := stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || stats.ChunksWritten > 0
 		if !needsVectorRebuild && st.RepoChunks != nil {
-			if vs, vsErr := st.RepoChunks.VectorIndexStatus(store.VectorIndexName); vsErr != nil || !vs.Loaded || vs.RebuildNeeded {
+			var liveDocs uint64
+			if ts, tsErr := st.RepoChunks.TextIndexStatus(store.TextIndexName); tsErr == nil && ts.Ready && !ts.FailClosed {
+				liveDocs = ts.LiveDocuments
+			}
+			if vs, vsErr := st.RepoChunks.VectorIndexStatus(store.VectorIndexName); vsErr != nil || store.ShouldRebuildVectorIndex(vs, liveDocs, false) {
 				needsVectorRebuild = true
 			}
 		}
@@ -359,7 +363,11 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 	if useEmbeddings {
 		needsVectorRebuild := stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || stats.ChunksWritten > 0
 		if !needsVectorRebuild && st.RepoChunks != nil {
-			if vs, vsErr := st.RepoChunks.VectorIndexStatus(store.VectorIndexName); vsErr != nil || !vs.Loaded || vs.RebuildNeeded {
+			var liveDocs uint64
+			if ts, tsErr := st.RepoChunks.TextIndexStatus(store.TextIndexName); tsErr == nil && ts.Ready && !ts.FailClosed {
+				liveDocs = ts.LiveDocuments
+			}
+			if vs, vsErr := st.RepoChunks.VectorIndexStatus(store.VectorIndexName); vsErr != nil || store.ShouldRebuildVectorIndex(vs, liveDocs, false) {
 				needsVectorRebuild = true
 			}
 		}
@@ -738,18 +746,35 @@ func prepareRepoBatch(ctx context.Context, st *store.Store, raw repoRawBatch, us
 	return prep
 }
 
-func uniqueBatchParents(metas []RepoFileMeta) [][]byte {
-	allParents := make([][]byte, 0, len(metas))
-	seenParents := make(map[string]struct{}, len(metas))
-	for _, m := range metas {
-		enc := store.EncodeParentID(m.Path)
-		if _, ok := seenParents[enc]; ok {
+func uniqueChildParents(ids [][]byte) [][]byte {
+	parents := make([][]byte, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		parent, _, ok := chunking.ParseChildID(string(id))
+		if !ok || parent == "" {
 			continue
 		}
-		seenParents[enc] = struct{}{}
-		allParents = append(allParents, []byte(enc))
+		if _, dup := seen[parent]; dup {
+			continue
+		}
+		seen[parent] = struct{}{}
+		parents = append(parents, []byte(parent))
 	}
-	return allParents
+	return parents
+}
+
+func isInsertDuplicateOrphanError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, collections.ErrDocumentExists) {
+		return true
+	}
+	// On TemplateV1 + TextIndexV2 collections in CommandWAL mode, text-v2
+	// planning can observe an already-live document ordinal before primary-root
+	// duplicate preflight runs; no mutation was applied, so orphan cleanup +
+	// retry is safe.
+	return strings.Contains(err.Error(), "live text-v2 ordinal already exists for insert")
 }
 
 func applyPreparedRepoBatch(
@@ -772,12 +797,13 @@ func applyPreparedRepoBatch(
 	}
 	if len(prep.ids) > 0 {
 		if err := st.InsertBatchWithVectors(st.RepoChunks, prep.ids, prep.docs, prep.vecs); err != nil {
-			if errors.Is(err, collections.ErrDocumentExists) && len(prep.metas) > 0 {
+			chunkParents := uniqueChildParents(prep.ids)
+			if isInsertDuplicateOrphanError(err) && len(chunkParents) > 0 {
 				// Self-heal after an interrupted prior sync that persisted chunks
-				// before writing repo_files_meta: clear any orphaned chunks for all
-				// parents in this batch and retry the insert once.
-				allParents := uniqueBatchParents(prep.metas)
-				if _, delErr := doccodec.DeleteChunkedDocuments(st.RepoChunks, allParents); delErr != nil {
+				// before writing repo_files_meta: clear orphaned chunks ONLY for
+				// parents represented in prep.ids (never unrelated symbol/edge-only
+				// entries in prep.metas) and retry the insert once.
+				if _, delErr := doccodec.DeleteChunkedDocuments(st.RepoChunks, chunkParents); delErr != nil {
 					return fmt.Errorf("delete orphaned repo chunks after exists conflict: %w", delErr)
 				}
 				if retryErr := st.InsertBatchWithVectors(st.RepoChunks, prep.ids, prep.docs, prep.vecs); retryErr != nil {
@@ -796,9 +822,9 @@ func applyPreparedRepoBatch(
 		}
 		if len(prep.symbolIDs) > 0 {
 			if _, err := doccodec.InsertBatchJSON(st.RepoSymbols, prep.symbolIDs, prep.symbolDocs); err != nil {
-				if errors.Is(err, collections.ErrDocumentExists) && len(prep.metas) > 0 {
-					allParents := uniqueBatchParents(prep.metas)
-					if _, delErr := doccodec.DeleteChunkedDocuments(st.RepoSymbols, allParents); delErr != nil {
+				symbolParents := uniqueChildParents(prep.symbolIDs)
+				if isInsertDuplicateOrphanError(err) && len(symbolParents) > 0 {
+					if _, delErr := doccodec.DeleteChunkedDocuments(st.RepoSymbols, symbolParents); delErr != nil {
 						return fmt.Errorf("delete orphaned repo symbols after exists conflict: %w", delErr)
 					}
 					if _, retryErr := doccodec.InsertBatchJSON(st.RepoSymbols, prep.symbolIDs, prep.symbolDocs); retryErr != nil {

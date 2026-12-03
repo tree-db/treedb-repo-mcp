@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
@@ -179,6 +180,183 @@ func TestHitChunkOrdinalZeroSerialized(t *testing.T) {
 	}
 }
 
+// openLegacyNoOnlineDeltaStore pre-creates repo_chunks, gh_items, and gh_comments
+// with legacy JSON + OnlineDeltaMaxVectors=0 so fallback-to-lexical tests can
+// deterministically trigger column_graph_rebuild_needed on a 1-doc mutation.
+func openLegacyNoOnlineDeltaStore(t *testing.T, cfg config.Config) *store.Store {
+	t.Helper()
+	dbDir := cfg.DBDir()
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		t.Fatalf("mkdir db dir: %v", err)
+	}
+	opts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, dbDir)
+	opts.IndexOuterLeavesInValueLog = true
+	opts.ValueLog.PointerThreshold = 512
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+	backend, closeDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open legacy backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	dims := cfg.Embedding.Dimensions
+	colStore := func() *collections.ColumnStoreConfig {
+		return &collections.ColumnStoreConfig{
+			Enabled:                 true,
+			RetainedPayload:         collections.ColumnRetainedPayloadNonColumn,
+			RetainedPayloadEncoding: collections.ColumnRetainedPayloadEncodingJSON,
+			Columns: []collections.ColumnStoreColumn{{
+				Name:       "embedding",
+				Path:       "embedding",
+				Owner:      collections.TypedStorageOwnerColumnPart,
+				ValueType:  collections.ColumnStoreValueFloat32Vector,
+				VectorDims: dims,
+			}},
+		}
+	}
+	vecIndexes := func() []collections.VectorIndexDefinition {
+		return []collections.VectorIndexDefinition{{
+			Name:                  store.VectorIndexName,
+			Field:                 "embedding",
+			Dimensions:            dims,
+			Metric:                collections.VectorMetricCosine,
+			Strategy:              collections.VectorIndexStrategyColumnGraph,
+			M:                     24,
+			EfConstruction:        200,
+			OnlineDeltaMaxVectors: 1, // Tiny delta cap so a 2-doc mutation overflows into rebuild-needed.
+			QuantizedIndexes: []collections.QuantizedVectorIndexDefinition{{
+				Name:    store.VectorQuantizedIndexName,
+				Codec:   collections.QuantizedVectorCodecScalarU8,
+				Version: 1,
+				ScalarU8Calibration: &collections.ScalarU8CalibrationConfig{
+					Mode:     collections.ScalarU8CalibrationModePerGranuleAlpha,
+					Grouping: collections.ScalarU8CalibrationGroupingStorageLayoutGranule,
+					AlphaPolicy: collections.ScalarU8AlphaPolicy{
+						Name:        collections.ScalarU8AlphaPolicyAbsQuantile,
+						QuantilePPM: collections.ScalarU8AlphaPolicyAbsQuantilePPM999,
+					},
+				},
+			}},
+		}}
+	}
+	legacyMetas := []*collections.CollectionMeta{
+		{
+			Name: store.ColRepoChunks,
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+				ColumnStore:    colStore(),
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "top_dir", Field: "meta.top_dir", ValueType: collections.IndexValueString},
+				{Name: "sub_dir", Field: "meta.sub_dir", ValueType: collections.IndexValueString},
+				{Name: "ext", Field: "meta.ext", ValueType: collections.IndexValueString},
+				{Name: "lang", Field: "meta.lang", ValueType: collections.IndexValueString},
+				{Name: "path", Field: "path", ValueType: collections.IndexValueString},
+				{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
+				{Name: "updated_at", Field: "meta.updated_at", ValueType: collections.IndexValueInt64},
+			},
+			TextIndexes: []collections.TextIndexDefinition{{
+				Name:            store.TextIndexName,
+				Version:         collections.TextIndexVersionV2,
+				Analyzer:        store.TextAnalyzer,
+				AnalyzerOptions: store.TextAnalyzerOptions(),
+				StorePositions:  true,
+				Fields: []collections.TextIndexField{
+					{Field: "title", Weight: 3.0},
+					{Field: "heading", Weight: 2.5},
+					{Field: "path", Weight: 2.0},
+					{Field: "body", Weight: 1.0},
+				},
+			}},
+			VectorIndexes: vecIndexes(),
+		},
+		{
+			Name: store.ColGHItems,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatJSON,
+				AllowArrayValuesInIndex: true,
+				ColumnStore:             colStore(),
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "kind", Field: "meta.kind", ValueType: collections.IndexValueString},
+				{Name: "number", Field: "meta.number", ValueType: collections.IndexValueInt64},
+				{Name: "state", Field: "meta.state", ValueType: collections.IndexValueString},
+				{Name: "author", Field: "meta.author", ValueType: collections.IndexValueString},
+				{Name: "is_bot", Field: "meta.is_bot", ValueType: collections.IndexValueBool},
+				{Name: "labels", Field: "meta.labels", ValueType: collections.IndexValueString},
+				{Name: "created_at", Field: "meta.created_at", ValueType: collections.IndexValueInt64},
+				{Name: "updated_at", Field: "meta.updated_at", ValueType: collections.IndexValueInt64},
+				{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
+			},
+			TextIndexes: []collections.TextIndexDefinition{{
+				Name:            store.TextIndexName,
+				Version:         collections.TextIndexVersionV2,
+				Analyzer:        store.TextAnalyzer,
+				AnalyzerOptions: store.TextAnalyzerOptions(),
+				StorePositions:  true,
+				Fields: []collections.TextIndexField{
+					{Field: "title", Weight: 3.5},
+					{Field: "labels_text", Weight: 2.0},
+					{Field: "files_changed", Weight: 1.5},
+					{Field: "body", Weight: 1.0},
+				},
+			}},
+			VectorIndexes: vecIndexes(),
+		},
+		{
+			Name: store.ColGHComments,
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+				ColumnStore:    colStore(),
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "parent_kind", Field: "meta.parent_kind", ValueType: collections.IndexValueString},
+				{Name: "parent_number", Field: "meta.parent_number", ValueType: collections.IndexValueInt64},
+				{Name: "comment_kind", Field: "meta.comment_kind", ValueType: collections.IndexValueString},
+				{Name: "author", Field: "meta.author", ValueType: collections.IndexValueString},
+				{Name: "is_bot", Field: "meta.is_bot", ValueType: collections.IndexValueBool},
+				{Name: "created_at", Field: "meta.created_at", ValueType: collections.IndexValueInt64},
+				{Name: "updated_at", Field: "meta.updated_at", ValueType: collections.IndexValueInt64},
+				{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
+			},
+			TextIndexes: []collections.TextIndexDefinition{{
+				Name:            store.TextIndexName,
+				Version:         collections.TextIndexVersionV2,
+				Analyzer:        store.TextAnalyzer,
+				AnalyzerOptions: store.TextAnalyzerOptions(),
+				StorePositions:  true,
+				Fields: []collections.TextIndexField{
+					{Field: "parent_title", Weight: 1.5},
+					{Field: "review_path", Weight: 1.5},
+					{Field: "body", Weight: 1.0},
+				},
+			}},
+			VectorIndexes: vecIndexes(),
+		},
+	}
+	for _, m := range legacyMetas {
+		if _, err := mgr.CreateCollection(m); err != nil {
+			_ = mgr.Close()
+			_ = closeDB()
+			t.Fatalf("create legacy %s: %v", m.Name, err)
+		}
+	}
+	if err := mgr.Close(); err != nil {
+		_ = closeDB()
+		t.Fatalf("close legacy mgr: %v", err)
+	}
+	if err := closeDB(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("reopen legacy store: %v", err)
+	}
+	return st
+}
+
 func TestHybridFallbackOnColumnGraphRebuildNeeded(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
@@ -196,35 +374,49 @@ func TestHybridFallbackOnColumnGraphRebuildNeeded(t *testing.T) {
 		Dimensions: 32,
 	}
 
-	st, err := store.Open(cfg, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := openLegacyNoOnlineDeltaStore(t, cfg)
 	defer st.Close()
 
 	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
 		t.Fatal(err)
 	}
 
-	// Mutate RepoChunks directly without rebuilding the vector graph so it enters column_graph_rebuild_needed.
-	vecs, err := st.EmbedTexts(ctx, [][]byte{[]byte("direct stale mutation for rebuild window")})
+	// Mutate RepoChunks directly with 2 docs (overflowing OnlineDeltaMaxVectors=1)
+	// without rebuilding the vector graph so it enters the rebuild-needed window.
+	vecs, err := st.EmbedTexts(ctx, [][]byte{
+		[]byte("direct stale mutation for rebuild window 1"),
+		[]byte("direct stale mutation for rebuild window 2"),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawDoc, err := json.Marshal(map[string]any{
-		"id":            "stale.md#0",
-		"path":          "stale.md",
-		"title":         "Stale",
+	rawDoc1, err := json.Marshal(map[string]any{
+		"id":            "stale1.md#0",
+		"path":          "stale1.md",
+		"title":         "Stale 1",
 		"heading":       "",
-		"body":          "direct stale mutation for rebuild window",
-		"chunk_parent":  "stale.md",
+		"body":          "direct stale mutation for rebuild window 1",
+		"chunk_parent":  "stale1.md",
 		"chunk_ordinal": 0,
 		"meta":          map[string]any{"chunk_count": 1, "updated_at": 1700000000},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertBatchWithVectors(st.RepoChunks, [][]byte{[]byte("stale.md#0")}, [][]byte{rawDoc}, vecs); err != nil {
+	rawDoc2, err := json.Marshal(map[string]any{
+		"id":            "stale2.md#0",
+		"path":          "stale2.md",
+		"title":         "Stale 2",
+		"heading":       "",
+		"body":          "direct stale mutation for rebuild window 2",
+		"chunk_parent":  "stale2.md",
+		"chunk_ordinal": 0,
+		"meta":          map[string]any{"chunk_count": 1, "updated_at": 1700000001},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertBatchWithVectors(st.RepoChunks, [][]byte{[]byte("stale1.md#0"), []byte("stale2.md#0")}, [][]byte{rawDoc1, rawDoc2}, vecs); err != nil {
 		t.Fatalf("InsertBatchWithVectors: %v", err)
 	}
 
@@ -287,10 +479,7 @@ func TestSearchUnifiedPropagatesNotes(t *testing.T) {
 		Dimensions: 32,
 	}
 
-	st, err := store.Open(cfg, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := openLegacyNoOnlineDeltaStore(t, cfg)
 	defer st.Close()
 
 	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
@@ -323,23 +512,31 @@ func TestSearchUnifiedPropagatesNotes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Put BOTH RepoChunks and GHItems/GHComments into column_graph_rebuild_needed.
-	vecs, err := st.EmbedTexts(ctx, [][]byte{[]byte("trigger rebuild")})
+	// Put BOTH RepoChunks and GHItems into delta-overflow rebuild-needed window (OnlineDeltaMaxVectors=1).
+	vecs, err := st.EmbedTexts(ctx, [][]byte{[]byte("trigger rebuild 1"), []byte("trigger rebuild 2")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	staleRepoDoc, _ := json.Marshal(map[string]any{
-		"id": "stale_r.md#0", "path": "stale_r.md", "title": "Stale", "body": "trigger rebuild",
-		"chunk_parent": "stale_r.md", "chunk_ordinal": 0, "meta": map[string]any{"chunk_count": 1},
+	staleRepoDoc1, _ := json.Marshal(map[string]any{
+		"id": "stale_r1.md#0", "path": "stale_r1.md", "title": "Stale 1", "body": "trigger rebuild 1",
+		"chunk_parent": "stale_r1.md", "chunk_ordinal": 0, "meta": map[string]any{"chunk_count": 1},
 	})
-	if err := st.InsertBatchWithVectors(st.RepoChunks, [][]byte{[]byte("stale_r.md#0")}, [][]byte{staleRepoDoc}, vecs); err != nil {
+	staleRepoDoc2, _ := json.Marshal(map[string]any{
+		"id": "stale_r2.md#0", "path": "stale_r2.md", "title": "Stale 2", "body": "trigger rebuild 2",
+		"chunk_parent": "stale_r2.md", "chunk_ordinal": 0, "meta": map[string]any{"chunk_count": 1},
+	})
+	if err := st.InsertBatchWithVectors(st.RepoChunks, [][]byte{[]byte("stale_r1.md#0"), []byte("stale_r2.md#0")}, [][]byte{staleRepoDoc1, staleRepoDoc2}, vecs); err != nil {
 		t.Fatal(err)
 	}
-	staleGHDoc, _ := json.Marshal(map[string]any{
-		"id": "issue:999#0", "kind": "issue", "number": 999, "title": "Stale GH", "body": "trigger rebuild",
+	staleGHDoc1, _ := json.Marshal(map[string]any{
+		"id": "issue:998#0", "kind": "issue", "number": 998, "title": "Stale GH 1", "body": "trigger rebuild 1",
+		"chunk_parent": "issue:998", "chunk_ordinal": 0, "meta": map[string]any{"kind": "issue", "number": int64(998), "chunk_count": 1},
+	})
+	staleGHDoc2, _ := json.Marshal(map[string]any{
+		"id": "issue:999#0", "kind": "issue", "number": 999, "title": "Stale GH 2", "body": "trigger rebuild 2",
 		"chunk_parent": "issue:999", "chunk_ordinal": 0, "meta": map[string]any{"kind": "issue", "number": int64(999), "chunk_count": 1},
 	})
-	if err := st.InsertBatchWithVectors(st.GHItems, [][]byte{[]byte("issue:999#0")}, [][]byte{staleGHDoc}, vecs); err != nil {
+	if err := st.InsertBatchWithVectors(st.GHItems, [][]byte{[]byte("issue:998#0"), []byte("issue:999#0")}, [][]byte{staleGHDoc1, staleGHDoc2}, vecs); err != nil {
 		t.Fatal(err)
 	}
 

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -43,6 +44,18 @@ const (
 	TextAnalyzer             = collections.TextAnalyzerCode
 	VectorIndexName          = "embedding_graph"
 	VectorQuantizedIndexName = "embedding_scalar_u8"
+
+	// DefaultOnlineDeltaMaxVectors configures the in-memory + persisted online
+	// delta buffer for column_graph vector indexes so small incremental polls are
+	// served immediately under quantized_rerank without full HNSW rebuilds.
+	DefaultOnlineDeltaMaxVectors = 4096
+	// OnlineDeltaRebuildMinVectors is the live delta vector count at which
+	// incremental maintenance triggers a full column_graph HNSW rebuild.
+	OnlineDeltaRebuildMinVectors = 1024
+	// OnlineDeltaRebuildMinTombstoneRatio is the fraction of base graph nodes
+	// tombstoned in online_delta at which incremental maintenance triggers a
+	// full column_graph HNSW rebuild.
+	OnlineDeltaRebuildMinTombstoneRatio = 0.15
 )
 
 // ErrEmbeddingBackfillPending indicates a scope has been indexed lexically on a
@@ -89,11 +102,12 @@ type Store struct {
 	queryEmbMu     sync.Mutex
 	placeholderVec []float32
 
-	syncStateMu     sync.RWMutex
-	syncStateGen    uint64
-	syncStateCache  map[string]SyncStateRecord
-	syncStateLoaded map[string]bool
-	codeGraphMu     sync.RWMutex
+	syncStateMu         sync.RWMutex
+	syncStateGen        uint64
+	syncStateCache      map[string]SyncStateRecord
+	syncStateLoaded     map[string]bool
+	codeGraphMu         sync.RWMutex
+	leafPackUnsupported atomic.Bool
 
 	RepoChunks    *collections.Collection
 	RepoSymbols   *collections.Collection
@@ -500,13 +514,24 @@ func (s *Store) InsertBatchWithVectors(col *collections.Collection, ids, retaine
 	} else if len(vecs) != len(ids) {
 		return fmt.Errorf("store: InsertBatchWithVectors vector count mismatch (%d vs %d)", len(vecs), len(ids))
 	}
+	docs := retainedDocs
+	if doccodec.IsTemplateV1(col) {
+		docs = make([][]byte, len(retainedDocs))
+		for i, raw := range retainedDocs {
+			enc, err := collections.EncodeTemplateV1DocumentJSON(raw)
+			if err != nil {
+				return fmt.Errorf("store: encode template-v1 doc %d: %w", i, err)
+			}
+			docs[i] = enc
+		}
+	}
 	_, _, err := col.InsertBatchWithStatsValidatedFloat32Projection(
 		ids,
-		retainedDocs,
+		docs,
 		"embedding",
 		collections.VectorMetricCosine,
 		vecs,
-		retainedDocs,
+		docs,
 	)
 	return err
 }
@@ -561,8 +586,61 @@ func (s *Store) SyncDurable() error {
 	return nil
 }
 
+func defaultStorageCompactionOptions() collections.CompactStorageOptions {
+	return collections.CompactStorageOptions{
+		Mode:                               backenddb.CompactStorageFull,
+		LeafPackForce:                      false,
+		LeafPackMinExpectedReclaimBytes:    64 << 10,
+		LeafPackMinExpectedReclaimRatioPPM: 250_000,
+	}
+}
+
+func compactStorageHasUnsupportedLeafPack(phases []backenddb.CompactStoragePhaseStats) bool {
+	for _, p := range phases {
+		if (strings.HasPrefix(p.Name, "leaf-generation-pack") || strings.HasPrefix(p.Name, "settle-leaf-generation-pack")) &&
+			p.Status == backenddb.CompactStoragePhaseStatusUnsupported {
+			return true
+		}
+	}
+	return false
+}
+
+// settleRetiringLeafGenerations converges the alternate durable fallback root
+// slot and physically reclaims any leaf_vlog generations left in state="retiring"
+// after CompactStorage packs outer leaves post-vacuum.
+func (s *Store) settleRetiringLeafGenerations(ctx context.Context, storage *backenddb.CompactStorageStats) error {
+	if s == nil || s.backend == nil || storage == nil {
+		return nil
+	}
+	if compactStorageHasUnsupportedLeafPack(storage.Phases) {
+		s.leafPackUnsupported.Store(true)
+	}
+	if storage.RemainingDebt.LeafGCGenerations == 0 &&
+		storage.RemainingDebt.LeafGCBytes == 0 &&
+		storage.LeafGenerationGC.GenerationsRetiring == 0 {
+		return nil
+	}
+	gcStats, err := s.backend.LeafGenerationGC(ctx, backenddb.LeafGenerationGCOptions{
+		ConvergeFallback:           true,
+		DetachSealedCurrentWriters: true,
+	})
+	if err != nil {
+		return fmt.Errorf("settle retiring leaf generations: %w", err)
+	}
+	storage.LeafGenerationGC.GenerationsRetiring = gcStats.GenerationsRetiring
+	storage.LeafGenerationGC.GenerationsDeleted += gcStats.GenerationsDeleted
+	storage.LeafGenerationGC.FilesDeleted += gcStats.FilesDeleted
+	storage.LeafGenerationGC.BytesDeleted += gcStats.BytesDeleted
+	if gcStats.GenerationsRetiring == 0 {
+		storage.RemainingDebt.LeafGCGenerations = 0
+		storage.RemainingDebt.LeafGCBytes = 0
+	}
+	return nil
+}
+
 // CompactStorage flushes all pending collection writes and runs TreeDB storage
-// compaction (reclaiming dead COW leaf_vlog/value_vlog segments) without
+// compaction (reclaiming dead COW leaf_vlog/value_vlog segments, coalescing
+// fragmented typed-storage parts, and vacuuming index.db slack) without
 // running text-v2 logical rewrites.
 func (s *Store) CompactStorage(ctx context.Context) error {
 	if s.readOnly {
@@ -571,12 +649,17 @@ func (s *Store) CompactStorage(ctx context.Context) error {
 	if err := s.manager.FlushAll(); err != nil {
 		return err
 	}
-	_, err := s.manager.CompactStorage(ctx, collections.CompactStorageOptions{})
-	return err
+	res, err := s.manager.CompactStorage(ctx, defaultStorageCompactionOptions())
+	if err != nil {
+		return err
+	}
+	return s.settleRetiringLeafGenerations(ctx, &res.Storage)
 }
 
 // Maintain runs TreeDB text-v2 logical rewrite (sealing posting blocks for
-// optimal Block-Max WAND pruning + purging tombstones) and optional storage compaction.
+// optimal Block-Max WAND pruning + purging tombstones), debt-driven storage
+// compaction (including typed-storage coalescing and index.db online vacuum),
+// and delta-gated vector index maintenance.
 func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collections.TextIndexMaintenanceManagerStats, error) {
 	if s.readOnly {
 		return collections.TextIndexMaintenanceManagerStats{}, errors.New("store: cannot maintain read-only store")
@@ -585,12 +668,19 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 		return collections.TextIndexMaintenanceManagerStats{}, err
 	}
 	opts := collections.TextIndexMaintenanceOptions{
-		Force:                force,
-		RunStorageCompaction: compact,
+		Force:                             force,
+		RunStorageCompaction:              compact,
+		RunStorageCompactionOnStorageDebt: compact,
+		StorageCompactionOptions:          defaultStorageCompactionOptions(),
 	}
 	stats, err := s.manager.MaintainTextIndexes(ctx, opts)
 	if err != nil {
 		return stats, err
+	}
+	if stats.StorageCompacted && stats.StorageCompaction != nil {
+		if err := s.settleRetiringLeafGenerations(ctx, &stats.StorageCompaction.Storage); err != nil {
+			return stats, err
+		}
 	}
 	if s.HasEmbedder() {
 		var readyCols []*collections.Collection
@@ -604,7 +694,7 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 			readyCols = append(readyCols, s.AgentMemories)
 		}
 		if len(readyCols) > 0 {
-			if err := s.rebuildVectorIndexesContext(ctx, compact, readyCols...); err != nil {
+			if err := s.rebuildVectorIndexesContext(ctx, force, compact, readyCols...); err != nil {
 				return stats, err
 			}
 		}
@@ -731,13 +821,14 @@ func (s *Store) optionalVectorIndexes() []collections.VectorIndexDefinition {
 		return nil
 	}
 	return []collections.VectorIndexDefinition{{
-		Name:           VectorIndexName,
-		Field:          "embedding",
-		Dimensions:     s.cfg.Embedding.Dimensions,
-		Metric:         collections.VectorMetricCosine,
-		Strategy:       collections.VectorIndexStrategyColumnGraph,
-		M:              24,
-		EfConstruction: 200,
+		Name:                  VectorIndexName,
+		Field:                 "embedding",
+		Dimensions:            s.cfg.Embedding.Dimensions,
+		Metric:                collections.VectorMetricCosine,
+		Strategy:              collections.VectorIndexStrategyColumnGraph,
+		M:                     24,
+		EfConstruction:        200,
+		OnlineDeltaMaxVectors: DefaultOnlineDeltaMaxVectors,
 		QuantizedIndexes: []collections.QuantizedVectorIndexDefinition{{
 			Name:    VectorQuantizedIndexName,
 			Codec:   collections.QuantizedVectorCodecScalarU8,
@@ -761,7 +852,7 @@ func (s *Store) optionalColumnStore() *collections.ColumnStoreConfig {
 	return &collections.ColumnStoreConfig{
 		Enabled:                 true,
 		RetainedPayload:         collections.ColumnRetainedPayloadNonColumn,
-		RetainedPayloadEncoding: collections.ColumnRetainedPayloadEncodingJSON,
+		RetainedPayloadEncoding: collections.ColumnRetainedPayloadEncodingTemplateV1,
 		Columns: []collections.ColumnStoreColumn{
 			{
 				Name:       "embedding",
@@ -839,17 +930,16 @@ func upgradeRepoEdgesToV2(col *collections.Collection) error {
 }
 
 func (s *Store) ensureCollections() error {
-	// Keep the 4 hybrid-searchable collections (repo_chunks, gh_items, gh_comments,
-	// agent_memories) on DocumentFormatJSON consistently both with and without
-	// embeddings so TreeDB's native HybridScalarFilterStrategyIndexStatePostfilter
-	// (which requires persisted scalar index state) and ColumnStore float32 vector
-	// projection both remain active. All other 5 JSON repo collections use
-	// DocumentFormatTemplateV1; code_graph_adj stays DocumentFormatBSON.
+	// All 9 non-BSON repo collections use DocumentFormatTemplateV1 (alongside
+	// the 7 control/coord collections = 16 total TemplateV1 collections), with
+	// ColumnRetainedPayloadEncodingTemplateV1 on the 4 vector-enabled
+	// ColumnStore collections; only code_graph_adj stays DocumentFormatBSON.
+	// Reopening pre-existing DocumentFormatJSON stores remains supported.
 	metas := []*collections.CollectionMeta{
 		{
 			Name: ColRepoChunks,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 				ColumnStore:             s.optionalColumnStore(),
@@ -924,7 +1014,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColGHItems,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				AllowArrayValuesInIndex: true,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
@@ -959,7 +1049,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColGHComments,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 				ColumnStore:             s.optionalColumnStore(),
@@ -991,7 +1081,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColAgentMemories,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				AllowArrayValuesInIndex: true,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
@@ -1164,23 +1254,73 @@ func (s *Store) ensureCollections() error {
 	return nil
 }
 
+// ShouldRebuildVectorIndex reports whether a declared column_graph vector index
+// should run a full RebuildVectorIndex pass given its current status and live
+// document count. When a base graph exists (BaseGraphGeneration > 0) and
+// online_delta is active, small incremental mutations are served directly via
+// quantized_rerank + online_delta without full HNSW rebuilds until delta count
+// or tombstone ratio crosses production thresholds (or force is true).
+func ShouldRebuildVectorIndex(status collections.VectorIndexStatus, liveDocs uint64, force bool) bool {
+	if status.Loaded && !status.RebuildNeeded && !status.OnlineDeltaActive {
+		return false
+	}
+	if force {
+		return true
+	}
+	if status.BaseGraphGeneration == 0 {
+		return true
+	}
+	if !status.OnlineDeltaActive {
+		return !status.Loaded || status.RebuildNeeded
+	}
+	if status.Definition.OnlineDeltaMaxVectors > 0 && status.OnlineDeltaVectors >= status.Definition.OnlineDeltaMaxVectors {
+		return true
+	}
+	if status.OnlineDeltaVectors >= OnlineDeltaRebuildMinVectors {
+		return true
+	}
+	if status.OnlineDeltaTombstones > 0 {
+		baseNodes := uint64(status.Stats.Nodes)
+		if baseNodes == 0 {
+			withTombstones := liveDocs + uint64(status.OnlineDeltaTombstones)
+			if withTombstones > uint64(status.OnlineDeltaVectors) {
+				baseNodes = withTombstones - uint64(status.OnlineDeltaVectors)
+			} else {
+				baseNodes = uint64(status.OnlineDeltaTombstones)
+			}
+		}
+		if baseNodes > 0 && float64(status.OnlineDeltaTombstones)/float64(baseNodes) >= OnlineDeltaRebuildMinTombstoneRatio {
+			return true
+		}
+	}
+	return false
+}
+
 // RebuildVectorIndexes flushes pending collection writes, rebuilds any vector
-// graph index that is unloaded or stale (column_graph_rebuild_needed), and runs
-// ColumnAssetGC to reclaim superseded column/graph asset segments.
+// graph index that requires a full rebuild under the online_delta policy, and
+// runs ColumnAssetGC to reclaim superseded column/graph asset segments.
 func (s *Store) RebuildVectorIndexes(cols ...*collections.Collection) error {
 	return s.RebuildVectorIndexesContext(context.Background(), cols...)
 }
 
 // RebuildVectorIndexesContext flushes pending collection writes, rebuilds any
-// vector graph index that is unloaded or stale (column_graph_rebuild_needed),
-// and runs ColumnAssetGC on collections whose vector graph was rebuilt.
-// Steady-state calls where all provided collections are already Loaded and not
-// RebuildNeeded perform zero Checkpoint or ColumnAssetGC work.
+// vector graph index that requires a full rebuild under the online_delta policy
+// (initial build, overflow, >= 1024 delta vectors, >= 15% tombstones, or legacy
+// non-delta index), and runs ColumnAssetGC on collections whose vector graph
+// was rebuilt. Small delta-served polls perform zero rebuild, Checkpoint, or
+// ColumnAssetGC work.
 func (s *Store) RebuildVectorIndexesContext(ctx context.Context, cols ...*collections.Collection) error {
-	return s.rebuildVectorIndexesContext(ctx, false, cols...)
+	return s.rebuildVectorIndexesContext(ctx, false, false, cols...)
 }
 
-func (s *Store) rebuildVectorIndexesContext(ctx context.Context, gcAll bool, cols ...*collections.Collection) error {
+// ForceRebuildVectorIndexesContext flushes pending collection writes and forces
+// a full vector graph rebuild (folding any active online_delta) plus
+// single-generation ColumnAssetGC for every non-clean collection in cols.
+func (s *Store) ForceRebuildVectorIndexesContext(ctx context.Context, cols ...*collections.Collection) error {
+	return s.rebuildVectorIndexesContext(ctx, true, true, cols...)
+}
+
+func (s *Store) rebuildVectorIndexesContext(ctx context.Context, force bool, gcAll bool, cols ...*collections.Collection) error {
 	if s.readOnly || !s.HasEmbedder() {
 		return nil
 	}
@@ -1202,25 +1342,29 @@ func (s *Store) rebuildVectorIndexesContext(ctx context.Context, gcAll bool, col
 			continue
 		}
 		rebuilt := false
+		var liveDocs uint64
 		// Skip vector index rebuild on empty collections (0 live docs): SearchCode/SearchGitHub
 		// already short-circuit empty collections via TextIndexStatus, and gomap's
 		// per_granule_alpha quantized asset builder rejects 0-row scalar alpha parts.
-		if ts, tsErr := col.TextIndexStatus(TextIndexName); tsErr == nil && ts.Ready && !ts.FailClosed && ts.LiveDocuments == 0 {
-			// Release any cached prepared search handles (O(1) no-op if empty) and,
-			// if a previously populated collection has an active column manifest,
-			// allow dry-run-gated ColumnAssetGC to reclaim superseded segments.
-			if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
-				return fmt.Errorf("close vector prepared search cache on %s: %w", col.Meta().Name, err)
-			}
-			if cs := col.Meta().Options.ColumnStore; gcAll && cs != nil && cs.Enabled && cs.ActiveManifest != nil {
-				if dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true}); dryErr != nil || dry.SegmentsEligible > 0 {
-					gcCols = append(gcCols, col)
+		if ts, tsErr := col.TextIndexStatus(TextIndexName); tsErr == nil && ts.Ready && !ts.FailClosed {
+			liveDocs = ts.LiveDocuments
+			if ts.LiveDocuments == 0 {
+				// Release any cached prepared search handles (O(1) no-op if empty) and,
+				// if a previously populated collection has an active column manifest,
+				// allow dry-run-gated ColumnAssetGC to reclaim superseded segments.
+				if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+					return fmt.Errorf("close vector prepared search cache on %s: %w", col.Meta().Name, err)
 				}
+				if cs := col.Meta().Options.ColumnStore; gcAll && cs != nil && cs.Enabled && cs.ActiveManifest != nil {
+					if dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true}); dryErr != nil || dry.SegmentsEligible > 0 {
+						gcCols = append(gcCols, col)
+					}
+				}
+				continue
 			}
-			continue
 		}
 		status, statusErr := col.VectorIndexStatus(VectorIndexName)
-		if statusErr != nil || !status.Loaded || status.RebuildNeeded {
+		if statusErr != nil || ShouldRebuildVectorIndex(status, liveDocs, force) {
 			if _, err := col.RebuildVectorIndex(VectorIndexName); err != nil {
 				return fmt.Errorf("rebuild vector index on %s: %w", col.Meta().Name, err)
 			}
@@ -1244,12 +1388,11 @@ func (s *Store) rebuildVectorIndexesContext(ctx context.Context, gcAll bool, col
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Issue a single Checkpoint to settle asynchronous durable-root publications
-	// across all rebuilt collections before running ColumnAssetGC.
-	if s.backend != nil {
-		if err := s.backend.Checkpoint(); err != nil {
-			return err
-		}
+	// Advance the shared durable fallback root past superseded column/graph
+	// generations so ColumnAssetGC physically reclaims old HNSW assets and
+	// leaves at most one active graph generation on disk.
+	if err := gcCols[0].AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		return fmt.Errorf("advance column asset durable fallback: %w", err)
 	}
 	for _, col := range gcCols {
 		if err := ctx.Err(); err != nil {
@@ -1769,21 +1912,24 @@ func CompactStorageDebtBytes(d backenddb.CompactStorageDebt) int64 {
 // StorageHygieneSnapshot captures live on-disk size breakdown, column-asset
 // segment health, and TreeDB CompactStoragePlan debt for one Store.
 type StorageHygieneSnapshot struct {
-	DataDir                   string                       `json:"data_dir,omitempty"`
-	DBDir                     string                       `json:"db_dir"`
-	TotalBytes                int64                        `json:"total_bytes"`
-	IndexDBBytes              int64                        `json:"index_db_bytes"`
-	LeafLogBytes              int64                        `json:"leaf_vlog_bytes"`
-	ValueLogBytes             int64                        `json:"value_vlog_bytes"`
-	ColumnAssetsBytes         int64                        `json:"column_assets_bytes"`
-	ColumnAssetSegmentFiles   int                          `json:"column_asset_segment_files"`
-	ReclaimableColumnSegments int                          `json:"reclaimable_column_segments"`
-	ReclaimableColumnBytes    int64                        `json:"reclaimable_column_bytes"`
-	HasCompactPlan            bool                         `json:"has_compact_plan"`
-	CompactDebt               backenddb.CompactStorageDebt `json:"compact_debt"`
-	CompactReclaimableBytes   int64                        `json:"compact_reclaimable_bytes"`
-	CompactPlanError          string                       `json:"compact_plan_error,omitempty"`
-	ColumnAssetGCError        string                       `json:"column_asset_gc_error,omitempty"`
+	DataDir                   string                                             `json:"data_dir,omitempty"`
+	DBDir                     string                                             `json:"db_dir"`
+	TotalBytes                int64                                              `json:"total_bytes"`
+	IndexDBBytes              int64                                              `json:"index_db_bytes"`
+	LeafLogBytes              int64                                              `json:"leaf_vlog_bytes"`
+	ValueLogBytes             int64                                              `json:"value_vlog_bytes"`
+	ColumnAssetsBytes         int64                                              `json:"column_assets_bytes"`
+	ColumnAssetSegmentFiles   int                                                `json:"column_asset_segment_files"`
+	ReclaimableColumnSegments int                                                `json:"reclaimable_column_segments"`
+	ReclaimableColumnBytes    int64                                              `json:"reclaimable_column_bytes"`
+	HasCompactPlan            bool                                               `json:"has_compact_plan"`
+	HasCompactDebt            bool                                               `json:"has_compact_debt,omitempty"`
+	LeafPackUnsupported       bool                                               `json:"leaf_pack_unsupported,omitempty"`
+	CompactDebt               backenddb.CompactStorageDebt                       `json:"compact_debt"`
+	TypedStorageDebt          map[string]collections.TypedStorageCompactionStats `json:"typed_storage_debt,omitempty"`
+	CompactReclaimableBytes   int64                                              `json:"compact_reclaimable_bytes"`
+	CompactPlanError          string                                             `json:"compact_plan_error,omitempty"`
+	ColumnAssetGCError        string                                             `json:"column_asset_gc_error,omitempty"`
 }
 
 // InspectStorageHygiene inspects on-disk footprint, dry-run ColumnAssetGC
@@ -1822,7 +1968,7 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 			continue
 		}
 		cs := col.Meta().Options.ColumnStore
-		if cs == nil || !cs.Enabled {
+		if cs == nil || !cs.Enabled || cs.ActiveManifest == nil {
 			continue
 		}
 		dry, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true})
@@ -1844,8 +1990,18 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 			snap.CompactPlanError = err.Error()
 		} else {
 			snap.HasCompactPlan = true
+			snap.HasCompactDebt = plan.HasDebt()
+			snap.LeafPackUnsupported = s.leafPackUnsupported.Load()
 			snap.CompactDebt = plan.Storage.RemainingDebt
-			snap.CompactReclaimableBytes = CompactStorageDebtBytes(plan.Storage.RemainingDebt)
+			snap.TypedStorageDebt = plan.TypedStorage
+			reclaimable := CompactStorageDebtBytes(plan.Storage.RemainingDebt)
+			if snap.LeafPackUnsupported && plan.Storage.RemainingDebt.LeafPackBytes > 0 {
+				reclaimable -= plan.Storage.RemainingDebt.LeafPackBytes
+				if reclaimable < 0 {
+					reclaimable = 0
+				}
+			}
+			snap.CompactReclaimableBytes = reclaimable
 		}
 	}
 	return snap

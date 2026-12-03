@@ -26,12 +26,11 @@ func IsJSON(col *collections.Collection) bool {
 }
 
 // DocumentFetchOptionsExcludingEmbedding returns DocumentFetchOptions that
-// exclude the "embedding" path when col stores raw JSON (which may have a
-// float32 ColumnStore embedding column). For DocumentFormatTemplateV1 and
-// DocumentFormatBSON collections, gomap rejects JSON document projection and
-// no embedding column exists, so ExcludePaths is omitted.
+// exclude the "embedding" path on JSON and TemplateV1 collections (avoiding
+// float32 ColumnStore embedding reconstruction during reads). For
+// DocumentFormatBSON collections, ExcludePaths is omitted.
 func DocumentFetchOptionsExcludingEmbedding(ctx context.Context, col *collections.Collection) collections.DocumentFetchOptions {
-	if IsJSON(col) {
+	if IsJSON(col) || IsTemplateV1(col) {
 		return collections.DocumentFetchOptions{
 			Context:      ctx,
 			ExcludePaths: []string{"embedding"},
@@ -43,14 +42,21 @@ func DocumentFetchOptionsExcludingEmbedding(ctx context.Context, col *collection
 }
 
 // HybridScalarFilterStrategy returns the optimal TreeDB hybrid scalar filter
-// strategy supported by col's document format. DocumentFormatJSON persists
-// scalar index state and supports IndexStatePostfilter; DocumentFormatTemplateV1
-// does not persist scalar index state so Prefilter is used.
+// strategy supported by col's document format. Both DocumentFormatJSON and
+// DocumentFormatTemplateV1 support native IndexStatePostfilter.
 func HybridScalarFilterStrategy(col *collections.Collection) collections.HybridScalarFilterStrategy {
-	if IsJSON(col) {
+	if IsJSON(col) || IsTemplateV1(col) {
 		return collections.HybridScalarFilterStrategyIndexStatePostfilter
 	}
 	return collections.HybridScalarFilterStrategyPrefilter
+}
+
+// isTemplateV1StoredBytes reports whether raw begins with TreeDB's stored
+// TemplateV1 binary magic header ("TD1D"). Projected fetches (ExcludePaths)
+// and ColumnStore reconstructions already return materialized JSON bytes, so
+// callers can skip redundant materializer snapshot setup and decoding.
+func isTemplateV1StoredBytes(raw []byte) bool {
+	return len(raw) >= 4 && raw[0] == 'T' && raw[1] == 'D' && raw[2] == '1' && raw[3] == 'D'
 }
 
 func hasScalarIndex(col *collections.Collection, name string) bool {
@@ -310,7 +316,7 @@ func UpdateBatchJSON(col *collections.Collection, ids, rawJSONDocs [][]byte) ([]
 }
 
 // GetJSON reads a single document from col and materializes it to JSON when
-// col uses DocumentFormatTemplateV1.
+// col uses DocumentFormatTemplateV1 and returns stored TD1D bytes.
 func GetJSON(col *collections.Collection, id []byte) ([]byte, error) {
 	if col == nil {
 		return nil, nil
@@ -319,7 +325,7 @@ func GetJSON(col *collections.Collection, id []byte) ([]byte, error) {
 	if err != nil || len(raw) == 0 {
 		return raw, err
 	}
-	if !IsTemplateV1(col) {
+	if !IsTemplateV1(col) || !isTemplateV1StoredBytes(raw) {
 		return raw, nil
 	}
 	return col.StoredDocumentJSON(raw)
@@ -368,7 +374,7 @@ func (r *Reader) Close() error {
 // For DocumentFormatTemplateV1 collections, the returned slice aliases r's
 // internal scratch buffer and is valid until the next call to JSON or GetIntoJSON.
 func (r *Reader) JSON(raw []byte) ([]byte, error) {
-	if len(raw) == 0 || r == nil || !r.templateV1 {
+	if len(raw) == 0 || r == nil || !r.templateV1 || !isTemplateV1StoredBytes(raw) {
 		return raw, nil
 	}
 	out, err := r.mat.MaterializeJSONInto(r.buf[:0], raw)
@@ -449,9 +455,20 @@ func ForEachJSON(col *collections.Collection, pageSize int, fn func(id, jsonDoc 
 }
 
 // MaterializeFetchResults converts DocumentFetchResult payloads in-place to
-// JSON when col uses DocumentFormatTemplateV1. It is a no-op for JSON collections.
+// JSON when col uses DocumentFormatTemplateV1 and any result contains stored
+// TD1D bytes. Already-materialized JSON payloads (e.g., from ExcludePaths
+// projection or ColumnStore reconstruction) are returned without overhead.
 func MaterializeFetchResults(col *collections.Collection, results []collections.DocumentFetchResult) error {
 	if len(results) == 0 || !IsTemplateV1(col) {
+		return nil
+	}
+	totalRaw := 0
+	for i := range results {
+		if results[i].Found && isTemplateV1StoredBytes(results[i].Document) {
+			totalRaw += len(results[i].Document)
+		}
+	}
+	if totalRaw == 0 {
 		return nil
 	}
 	mat, err := col.NewStoredDocumentJSONMaterializer()
@@ -460,16 +477,10 @@ func MaterializeFetchResults(col *collections.Collection, results []collections.
 	}
 	defer mat.Close()
 
-	totalRaw := 0
-	for i := range results {
-		if results[i].Found {
-			totalRaw += len(results[i].Document)
-		}
-	}
 	arena := make([]byte, 0, totalRaw*2+len(results)*32)
 	var scratch []byte
 	for i := range results {
-		if !results[i].Found || len(results[i].Document) == 0 {
+		if !results[i].Found || !isTemplateV1StoredBytes(results[i].Document) {
 			continue
 		}
 		doc, err := mat.MaterializeJSONInto(scratch[:0], results[i].Document)
@@ -485,9 +496,19 @@ func MaterializeFetchResults(col *collections.Collection, results []collections.
 }
 
 // MaterializeTextResults converts TextSearchResult payloads in-place to JSON
-// when col uses DocumentFormatTemplateV1. It is a no-op for JSON collections.
+// when col uses DocumentFormatTemplateV1 and any result contains stored TD1D
+// bytes. Already-materialized JSON payloads are returned without overhead.
 func MaterializeTextResults(col *collections.Collection, results []collections.TextSearchResult) error {
 	if len(results) == 0 || !IsTemplateV1(col) {
+		return nil
+	}
+	totalRaw := 0
+	for i := range results {
+		if isTemplateV1StoredBytes(results[i].Document) {
+			totalRaw += len(results[i].Document)
+		}
+	}
+	if totalRaw == 0 {
 		return nil
 	}
 	mat, err := col.NewStoredDocumentJSONMaterializer()
@@ -496,17 +517,10 @@ func MaterializeTextResults(col *collections.Collection, results []collections.T
 	}
 	defer mat.Close()
 
-	totalRaw := 0
-	for i := range results {
-		totalRaw += len(results[i].Document)
-	}
-	if totalRaw == 0 {
-		return nil
-	}
 	arena := make([]byte, 0, totalRaw*2+len(results)*32)
 	var scratch []byte
 	for i := range results {
-		if len(results[i].Document) == 0 {
+		if !isTemplateV1StoredBytes(results[i].Document) {
 			continue
 		}
 		doc, err := mat.MaterializeJSONInto(scratch[:0], results[i].Document)
@@ -522,9 +536,19 @@ func MaterializeTextResults(col *collections.Collection, results []collections.T
 }
 
 // MaterializeHybridResults converts HybridSearchResult payloads in-place to
-// JSON when col uses DocumentFormatTemplateV1. It is a no-op for JSON collections.
+// JSON when col uses DocumentFormatTemplateV1 and any result contains stored
+// TD1D bytes. Already-materialized JSON payloads are returned without overhead.
 func MaterializeHybridResults(col *collections.Collection, results []collections.HybridSearchResult) error {
 	if len(results) == 0 || !IsTemplateV1(col) {
+		return nil
+	}
+	totalRaw := 0
+	for i := range results {
+		if results[i].DocumentFound && isTemplateV1StoredBytes(results[i].Document) {
+			totalRaw += len(results[i].Document)
+		}
+	}
+	if totalRaw == 0 {
 		return nil
 	}
 	mat, err := col.NewStoredDocumentJSONMaterializer()
@@ -533,19 +557,10 @@ func MaterializeHybridResults(col *collections.Collection, results []collections
 	}
 	defer mat.Close()
 
-	totalRaw := 0
-	for i := range results {
-		if results[i].DocumentFound {
-			totalRaw += len(results[i].Document)
-		}
-	}
-	if totalRaw == 0 {
-		return nil
-	}
 	arena := make([]byte, 0, totalRaw*2+len(results)*32)
 	var scratch []byte
 	for i := range results {
-		if !results[i].DocumentFound || len(results[i].Document) == 0 {
+		if !results[i].DocumentFound || !isTemplateV1StoredBytes(results[i].Document) {
 			continue
 		}
 		doc, err := mat.MaterializeJSONInto(scratch[:0], results[i].Document)
