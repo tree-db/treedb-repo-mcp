@@ -355,12 +355,25 @@ func TestMultiDaemon_MaintainControlStorePostPruneAndPeriodic(t *testing.T) {
 
 	cs := md.ControlStore()
 	pad := strings.Repeat("daemon-churn-", 32)
+	// Populate the secondary-indexed event fields so post-prune index debt is
+	// structurally deterministic (CollectionRootPages >= 16 and span ratio >> 1.2x)
+	// even on slower CI runners where TreeDB's 250ms background pruner recycles
+	// index pages during the write loop and keeps freelist reclaimable pages < 64.
 	for i := 0; i < 600; i++ {
 		if err := cs.RecordEvent(telemetry.EventInput{
-			Tool:          "search_code",
-			Repo:          "org/demo",
-			ArgsSanitized: fmt.Sprintf(`{"i":%d,"p":"%s"}`, i, pad),
-			LatencyMs:     3,
+			Tool:            "search_code",
+			Repo:            "org/demo",
+			AgentID:         fmt.Sprintf("agent-%03d", i%64),
+			SessionID:       fmt.Sprintf("sess-%03d", i%64),
+			ClientName:      fmt.Sprintf("client-%02d", i%8),
+			Model:           fmt.Sprintf("model-%02d", i%8),
+			ErrorType:       fmt.Sprintf("err-%02d", i%8),
+			QueryPreview:    fmt.Sprintf("query-%04d-%s", i, pad[:64]),
+			ArgsSanitized:   fmt.Sprintf(`{"i":%d,"p":"%s"}`, i, pad),
+			ResponsePreview: fmt.Sprintf(`{"i":%d,"r":"%s"}`, i, pad[:256]),
+			LatencyMs:       3,
+			IsError:         i%2 == 0,
+			ZeroHits:        i%3 == 0,
 		}); err != nil {
 			t.Fatalf("RecordEvent %d: %v", i, err)
 		}
