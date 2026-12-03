@@ -233,6 +233,8 @@ type ControlStore struct {
 	eventsCount         atomic.Int64
 	usageCount          atomic.Int64
 	leafPackUnsupported atomic.Bool
+	repoCanonicalizer   atomic.Pointer[func(string) string]
+	repoAliasesResolver atomic.Pointer[func(string) []string]
 }
 
 // OpenControlStore opens or creates the TreeDB control store at dir.
@@ -283,6 +285,184 @@ func (c *ControlStore) Coord() *coord.Service {
 		return nil
 	}
 	return c.coord
+}
+
+// SetRepoCanonicalizer registers a thread-safe repository canonicalizer on
+// ControlStore and propagates it to the embedded coord.Service if present.
+func (c *ControlStore) SetRepoCanonicalizer(fn func(string) string) {
+	if c == nil {
+		return
+	}
+	if fn == nil {
+		c.repoCanonicalizer.Store(nil)
+	} else {
+		c.repoCanonicalizer.Store(&fn)
+	}
+	if c.coord != nil {
+		c.coord.SetRepoCanonicalizer(fn)
+	}
+}
+
+// SetRepoAliasesResolver registers a thread-safe repository alias resolver on
+// ControlStore and propagates it to the embedded coord.Service if present.
+func (c *ControlStore) SetRepoAliasesResolver(fn func(string) []string) {
+	if c == nil {
+		return
+	}
+	if fn == nil {
+		c.repoAliasesResolver.Store(nil)
+	} else {
+		c.repoAliasesResolver.Store(&fn)
+	}
+	if c.coord != nil {
+		c.coord.SetRepoAliasesResolver(fn)
+	}
+}
+
+func (c *ControlStore) canonicalizeRepo(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if c != nil {
+		if fnPtr := c.repoCanonicalizer.Load(); fnPtr != nil && *fnPtr != nil {
+			if canon := strings.TrimSpace((*fnPtr)(trimmed)); canon != "" {
+				return canon
+			}
+		}
+	}
+	return trimmed
+}
+
+func (c *ControlStore) repoAliases(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	canon := c.canonicalizeRepo(trimmed)
+	seen := make(map[string]struct{}, 4)
+	out := make([]string, 0, 4)
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		if _, dup := seen[v]; dup {
+			return
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	add(canon)
+	add(trimmed)
+	if c != nil {
+		if fnPtr := c.repoAliasesResolver.Load(); fnPtr != nil && *fnPtr != nil {
+			for _, a := range (*fnPtr)(canon) {
+				add(a)
+			}
+			if !strings.EqualFold(trimmed, canon) {
+				for _, a := range (*fnPtr)(trimmed) {
+					add(a)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (c *ControlStore) repoMatchKeys(raw string) []string {
+	aliases := c.repoAliases(raw)
+	if len(aliases) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(aliases))
+	out := make([]string, 0, len(aliases))
+	for _, a := range aliases {
+		low := strings.ToLower(strings.TrimSpace(a))
+		if low == "" {
+			continue
+		}
+		if _, dup := seen[low]; dup {
+			continue
+		}
+		seen[low] = struct{}{}
+		out = append(out, low)
+	}
+	return out
+}
+
+func (c *ControlStore) repoMatchesKeys(recordRepo string, matchKeys []string) bool {
+	if len(matchKeys) == 0 {
+		return true
+	}
+	recLow := strings.ToLower(strings.TrimSpace(recordRepo))
+	if recLow == "" {
+		return false
+	}
+	for _, k := range matchKeys {
+		if recLow == k {
+			return true
+		}
+	}
+	if canonLow := strings.ToLower(c.canonicalizeRepo(recordRepo)); canonLow != "" && canonLow != recLow {
+		for _, k := range matchKeys {
+			if canonLow == k {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *ControlStore) canonicalizeReposSlice(in []string, maxItems, maxRunes int) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(in), maxItems))
+	seen := make(map[string]struct{}, len(in))
+	for _, s := range in {
+		t := trimRunes(c.canonicalizeRepo(s), maxRunes)
+		if t == "" {
+			continue
+		}
+		low := strings.ToLower(t)
+		if _, dup := seen[low]; dup {
+			continue
+		}
+		seen[low] = struct{}{}
+		out = append(out, t)
+		if len(out) >= maxItems {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (c *ControlStore) eventMatchesRepoKeys(rec EventRecord, wantKeys []string) bool {
+	if c.repoMatchesKeys(rec.Repo, wantKeys) {
+		return true
+	}
+	for _, r := range rec.Repos {
+		if c.repoMatchesKeys(r, wantKeys) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *ControlStore) overviewDocMatchesRepoKeys(rec eventOverviewDoc, wantKeys []string) bool {
+	if c.repoMatchesKeys(rec.Repo, wantKeys) {
+		return true
+	}
+	for _, r := range rec.Repos {
+		if c.repoMatchesKeys(r, wantKeys) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *ControlStore) ensureCollections() error {
@@ -796,7 +976,7 @@ func (c *ControlStore) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, 
 		AgentID:      agentID,
 		SessionID:    sessionID,
 		Host:         trimRunes(in.Host, 120),
-		Repo:         trimRunes(in.Repo, 160),
+		Repo:         trimRunes(c.canonicalizeRepo(in.Repo), 160),
 		TaskRef:      trimRunes(in.TaskRef, 160),
 		Branch:       trimRunes(in.Branch, 160),
 		HeadSHA:      trimRunes(in.HeadSHA, 64),
@@ -903,8 +1083,8 @@ func (c *ControlStore) RecordEvent(ev EventInput) error {
 	rec := EventRecord{
 		ID:                 newTimeSortedID("evt", now),
 		Tool:               trimRunes(ev.Tool, 80),
-		Repo:               trimRunes(ev.Repo, 160),
-		Repos:              capStringSlice(ev.Repos, 24, 160),
+		Repo:               trimRunes(c.canonicalizeRepo(ev.Repo), 160),
+		Repos:              c.canonicalizeReposSlice(ev.Repos, 24, 160),
 		AgentID:            trimRunes(ev.AgentID, 120),
 		SessionID:          trimRunes(ev.SessionID, 120),
 		TransportSessionID: trimRunes(ev.TransportSessionID, 120),
@@ -1003,7 +1183,11 @@ func (c *ControlStore) RecordEvent(ev EventInput) error {
 
 // TouchRepo records activity for repo without incrementing query counts.
 func (c *ControlStore) TouchRepo(repo, agentID, tool string) {
-	if c == nil || strings.TrimSpace(repo) == "" {
+	if c == nil {
+		return
+	}
+	canon := c.canonicalizeRepo(repo)
+	if canon == "" {
 		return
 	}
 	c.mu.RLock()
@@ -1013,11 +1197,12 @@ func (c *ControlStore) TouchRepo(repo, agentID, tool string) {
 	}
 	c.writeMu.RLock()
 	defer c.writeMu.RUnlock()
-	_ = c.touchRepoLocked(repo, agentID, tool, time.Now().UTC(), false)
+	_ = c.touchRepoLocked(canon, agentID, tool, time.Now().UTC(), false)
 }
 
 func (c *ControlStore) touchRepoLocked(repo, agentID, tool string, now time.Time, incQuery bool) error {
-	key := strings.ToLower(strings.TrimSpace(repo))
+	canon := c.canonicalizeRepo(repo)
+	key := strings.ToLower(strings.TrimSpace(canon))
 	if key == "" {
 		return nil
 	}
@@ -1029,7 +1214,7 @@ func (c *ControlStore) touchRepoLocked(repo, agentID, tool string, now time.Time
 		_ = DecodeRepoUsage(existing, &u)
 	}
 	if u.Repo == "" {
-		u.Repo = strings.TrimSpace(repo)
+		u.Repo = canon
 	}
 	u.LastUsedAt = now.Unix()
 	u.UpdatedAt = now.Unix()
@@ -1073,7 +1258,8 @@ func forEachDoc(col *collections.Collection, fn func(id, doc []byte) error) erro
 	return err
 }
 
-// RepoUsageMap returns all persisted repo usage records keyed by lowercase repo name.
+// RepoUsageMap returns all persisted repo usage records keyed by canonical lowercase
+// repo name, merging legacy alias rows into canonical repo totals.
 func (c *ControlStore) RepoUsageMap() map[string]RepoUsage {
 	out := make(map[string]RepoUsage)
 	if c == nil {
@@ -1088,9 +1274,46 @@ func (c *ControlStore) RepoUsageMap() map[string]RepoUsage {
 	defer c.usageMu.RUnlock()
 	_ = forEachDoc(c.usageCol, func(id, doc []byte) error {
 		var u RepoUsage
-		if DecodeRepoUsage(doc, &u) == nil {
-			out[strings.ToLower(string(id))] = u
+		if DecodeRepoUsage(doc, &u) != nil {
+			return nil
 		}
+		rawName := strings.TrimSpace(u.Repo)
+		if rawName == "" {
+			rawName = strings.TrimSpace(string(id))
+		}
+		canon := c.canonicalizeRepo(rawName)
+		if canon == "" {
+			return nil
+		}
+		key := strings.ToLower(canon)
+		existing, ok := out[key]
+		if !ok {
+			u.Repo = canon
+			out[key] = u
+			return nil
+		}
+		existing.TotalQueries += u.TotalQueries
+		if u.LastUsedAt > existing.LastUsedAt {
+			existing.LastUsedAt = u.LastUsedAt
+			if u.LastAgentID != "" {
+				existing.LastAgentID = u.LastAgentID
+			}
+			if u.LastTool != "" {
+				existing.LastTool = u.LastTool
+			}
+		} else {
+			if existing.LastAgentID == "" && u.LastAgentID != "" {
+				existing.LastAgentID = u.LastAgentID
+			}
+			if existing.LastTool == "" && u.LastTool != "" {
+				existing.LastTool = u.LastTool
+			}
+		}
+		if u.UpdatedAt > existing.UpdatedAt {
+			existing.UpdatedAt = u.UpdatedAt
+		}
+		existing.Repo = canon
+		out[key] = existing
 		return nil
 	})
 	return out
@@ -1110,7 +1333,7 @@ func (c *ControlStore) ListTurns(filter TurnFilter) ([]TurnRecord, error) {
 		limit = 500
 	}
 	wantRepoRaw := strings.TrimSpace(filter.Repo)
-	wantRepo := strings.ToLower(wantRepoRaw)
+	wantRepoKeys := c.repoMatchKeys(wantRepoRaw)
 	wantAgent := strings.ToLower(strings.TrimSpace(filter.AgentID))
 	wantStatus := strings.ToLower(strings.TrimSpace(filter.Status))
 	wantQ := strings.ToLower(strings.TrimSpace(filter.Query))
@@ -1119,7 +1342,7 @@ func (c *ControlStore) ListTurns(filter TurnFilter) ([]TurnRecord, error) {
 		if filter.SinceUnix > 0 && rec.CreatedAt < filter.SinceUnix {
 			return false
 		}
-		if wantRepo != "" && strings.ToLower(rec.Repo) != wantRepo {
+		if len(wantRepoKeys) > 0 && !c.repoMatchesKeys(rec.Repo, wantRepoKeys) {
 			return false
 		}
 		if wantAgent != "" && !strings.Contains(strings.ToLower(rec.AgentID), wantAgent) {
@@ -1264,7 +1487,7 @@ func (c *ControlStore) ListEvents(filter EventFilter) ([]EventRecord, error) {
 	wantToolRaw := strings.TrimSpace(filter.Tool)
 	wantTool := strings.ToLower(wantToolRaw)
 	wantRepoRaw := strings.TrimSpace(filter.Repo)
-	wantRepo := strings.ToLower(wantRepoRaw)
+	wantRepoKeys := c.repoMatchKeys(wantRepoRaw)
 	wantAgentRaw := strings.TrimSpace(filter.AgentID)
 	wantAgent := strings.ToLower(wantAgentRaw)
 	wantSessionRaw := strings.TrimSpace(filter.SessionID)
@@ -1283,7 +1506,7 @@ func (c *ControlStore) ListEvents(filter EventFilter) ([]EventRecord, error) {
 		if wantTool != "" && strings.ToLower(rec.Tool) != wantTool {
 			return false
 		}
-		if wantRepo != "" && !eventMatchesRepo(rec, wantRepo) {
+		if len(wantRepoKeys) > 0 && !c.eventMatchesRepoKeys(rec, wantRepoKeys) {
 			return false
 		}
 		if wantAgent != "" && !strings.Contains(strings.ToLower(rec.AgentID), wantAgent) {
@@ -1538,7 +1761,7 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 	}
 	cut15m := now.Add(-15 * time.Minute).Unix()
 	wantRepoRaw := strings.TrimSpace(repo)
-	wantRepo := strings.ToLower(wantRepoRaw)
+	wantRepoKeys := c.repoMatchKeys(wantRepoRaw)
 
 	var turns []TurnRecord
 	var overviewEvents []eventOverviewDoc
@@ -1625,7 +1848,7 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 		if len(idSets) > 0 {
 			c.idxStats.recordIndexed(ColAgentTurns, usedIdx...)
 			for _, rec := range c.loadTurnsByIDsLocked(intersectBytes(idSets)) {
-				if wantRepo != "" && strings.ToLower(rec.Repo) != wantRepo {
+				if len(wantRepoKeys) > 0 && !c.repoMatchesKeys(rec.Repo, wantRepoKeys) {
 					continue
 				}
 				if cutWindow > 0 && rec.CreatedAt < cutWindow {
@@ -1638,7 +1861,7 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 			_ = forEachDoc(c.turnsCol, func(_, doc []byte) error {
 				var rec TurnRecord
 				if DecodeTurnRecord(doc, &rec) == nil {
-					if wantRepo != "" && strings.ToLower(rec.Repo) != wantRepo {
+					if len(wantRepoKeys) > 0 && !c.repoMatchesKeys(rec.Repo, wantRepoKeys) {
 						return nil
 					}
 					if cutWindow > 0 && rec.CreatedAt < cutWindow {
@@ -1727,7 +1950,7 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 					if !unmarshalEventOverviewFast(raw, &rec) {
 						continue
 					}
-					if wantRepo != "" && !overviewDocMatchesRepo(rec, wantRepo) {
+					if len(wantRepoKeys) > 0 && !c.overviewDocMatchesRepoKeys(rec, wantRepoKeys) {
 						continue
 					}
 					if cutWindow > 0 && rec.CreatedAt < cutWindow {
@@ -1742,7 +1965,7 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 			_ = forEachDoc(c.eventsCol, func(_, doc []byte) error {
 				var rec eventOverviewDoc
 				if unmarshalEventOverviewFast(doc, &rec) {
-					if wantRepo != "" && !overviewDocMatchesRepo(rec, wantRepo) {
+					if len(wantRepoKeys) > 0 && !c.overviewDocMatchesRepoKeys(rec, wantRepoKeys) {
 						return nil
 					}
 					if cutWindow > 0 && rec.CreatedAt < cutWindow {
@@ -1852,7 +2075,7 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 				AgentID:     t.AgentID,
 				SessionID:   t.SessionID,
 				Host:        t.Host,
-				Repo:        t.Repo,
+				Repo:        c.canonicalizeRepo(t.Repo),
 				TaskRef:     t.TaskRef,
 				Status:      t.Status,
 				Summary:     t.Summary,
@@ -1884,14 +2107,26 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 		overview.TotalReqTokens24h += int64(e.EstReqTokens)
 		overview.TotalRespTokens24h += int64(e.EstRespTokens)
 		latencies = append(latencies, e.LatencyMs)
-		if e.Repo != "" {
-			repoQueries24h[strings.ToLower(e.Repo)]++
+		eRepoLow := strings.ToLower(c.canonicalizeRepo(e.Repo))
+		if eRepoLow != "" {
+			repoQueries24h[eRepoLow]++
 		}
+		var seenExtra map[string]struct{}
 		for _, r := range e.Repos {
-			k := strings.ToLower(strings.TrimSpace(r))
-			if k != "" && k != strings.ToLower(e.Repo) {
-				repoQueries24h[k]++
+			k := strings.ToLower(c.canonicalizeRepo(r))
+			if k == "" || k == eRepoLow {
+				continue
 			}
+			if len(e.Repos) > 1 {
+				if seenExtra == nil {
+					seenExtra = make(map[string]struct{}, len(e.Repos))
+				}
+				if _, dup := seenExtra[k]; dup {
+					continue
+				}
+				seenExtra[k] = struct{}{}
+			}
+			repoQueries24h[k]++
 		}
 		if e.AgentID != "" {
 			agentsWindow[e.AgentID] = struct{}{}
@@ -1955,7 +2190,7 @@ func (c *ControlStore) AgentSessionSummaries(now time.Time, window time.Duration
 		cutWindow = now.Add(-window).Unix()
 	}
 	wantRepoRaw := strings.TrimSpace(repo)
-	wantRepo := strings.ToLower(wantRepoRaw)
+	wantRepoKeys := c.repoMatchKeys(wantRepoRaw)
 
 	var turns []TurnRecord
 	turnsAscSorted := false
@@ -2030,7 +2265,7 @@ func (c *ControlStore) AgentSessionSummaries(now time.Time, window time.Duration
 		if len(idSets) > 0 {
 			c.idxStats.recordIndexed(ColAgentTurns, usedIdx...)
 			for _, rec := range c.loadTurnsByIDsLocked(intersectBytes(idSets)) {
-				if wantRepo != "" && strings.ToLower(rec.Repo) != wantRepo {
+				if len(wantRepoKeys) > 0 && !c.repoMatchesKeys(rec.Repo, wantRepoKeys) {
 					continue
 				}
 				if cutWindow > 0 && rec.CreatedAt < cutWindow {
@@ -2043,7 +2278,7 @@ func (c *ControlStore) AgentSessionSummaries(now time.Time, window time.Duration
 			_ = forEachDoc(c.turnsCol, func(_, doc []byte) error {
 				var rec TurnRecord
 				if DecodeTurnRecord(doc, &rec) == nil {
-					if wantRepo != "" && strings.ToLower(rec.Repo) != wantRepo {
+					if len(wantRepoKeys) > 0 && !c.repoMatchesKeys(rec.Repo, wantRepoKeys) {
 						return nil
 					}
 					if cutWindow > 0 && rec.CreatedAt < cutWindow {
@@ -2082,7 +2317,7 @@ func (c *ControlStore) AgentSessionSummaries(now time.Time, window time.Duration
 				AgentID:     t.AgentID,
 				SessionID:   t.SessionID,
 				Host:        t.Host,
-				Repo:        t.Repo,
+				Repo:        c.canonicalizeRepo(t.Repo),
 				TaskRef:     t.TaskRef,
 				Status:      t.Status,
 				Summary:     t.Summary,
@@ -2114,7 +2349,7 @@ func (c *ControlStore) AgentSessionSummaries(now time.Time, window time.Duration
 				if mErr != nil {
 					return true, nil
 				}
-				applyEventTouchZeroAlloc(jsonDoc, cutWindow, wantRepo, sessions, &keyBuf)
+				applyEventTouchZeroAllocKeys(jsonDoc, cutWindow, wantRepoKeys, sessions, &keyBuf)
 				return true, nil
 			})
 			_ = evtReader.Close()
@@ -2154,14 +2389,14 @@ func (c *ControlStore) AgentSessionSummaries(now time.Time, window time.Duration
 					if gErr != nil || !found || len(raw) == 0 {
 						continue
 					}
-					applyEventTouchZeroAlloc(raw, cutWindow, wantRepo, sessions, &keyBuf)
+					applyEventTouchZeroAllocKeys(raw, cutWindow, wantRepoKeys, sessions, &keyBuf)
 				}
 				_ = evtReader.Close()
 			}
 		} else {
 			c.idxStats.recordFullScan()
 			_ = forEachDoc(c.eventsCol, func(_, doc []byte) error {
-				applyEventTouchZeroAlloc(doc, cutWindow, wantRepo, sessions, &keyBuf)
+				applyEventTouchZeroAllocKeys(doc, cutWindow, wantRepoKeys, sessions, &keyBuf)
 				return nil
 			})
 		}
@@ -2188,15 +2423,26 @@ func (c *ControlStore) RepoQueries24h(now time.Time) map[string]int {
 	}
 	cut24h := now.Add(-24 * time.Hour).Unix()
 	tally := func(r eventRepoOnlyDoc) {
-		repoLow := strings.ToLower(strings.TrimSpace(r.Repo))
+		repoLow := strings.ToLower(c.canonicalizeRepo(r.Repo))
 		if repoLow != "" {
 			out[repoLow]++
 		}
+		var seenExtra map[string]struct{}
 		for _, rr := range r.Repos {
-			k := strings.ToLower(strings.TrimSpace(rr))
-			if k != "" && k != repoLow {
-				out[k]++
+			k := strings.ToLower(c.canonicalizeRepo(rr))
+			if k == "" || k == repoLow {
+				continue
 			}
+			if len(r.Repos) > 1 {
+				if seenExtra == nil {
+					seenExtra = make(map[string]struct{}, len(r.Repos))
+				}
+				if _, dup := seenExtra[k]; dup {
+					continue
+				}
+				seenExtra[k] = struct{}{}
+			}
+			out[k]++
 		}
 	}
 

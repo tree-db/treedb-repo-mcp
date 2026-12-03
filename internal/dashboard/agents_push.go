@@ -74,7 +74,7 @@ func (h *Handler) collectActiveAgents(
 func (h *Handler) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	q := r.URL.Query()
-	repo := strings.TrimSpace(q.Get("repo"))
+	repo := h.canonicalRepoFilter(q.Get("repo"))
 	state := strings.TrimSpace(q.Get("state"))
 	query := strings.TrimSpace(q.Get("q"))
 	limit := 100
@@ -156,7 +156,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	repo := strings.TrimSpace(q.Get("repo"))
+	repo := h.canonicalRepoFilter(q.Get("repo"))
 	host := strings.TrimSpace(q.Get("host"))
 	if host == "" {
 		host = strings.TrimSpace(r.Header.Get("X-Agent-Host"))
@@ -212,6 +212,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		unreadOnly := true
 		if inbox, iErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
 			AgentID:    agentID,
+			SessionID:  sessionID,
 			Repo:       repo,
 			UnreadOnly: &unreadOnly,
 			Limit:      50,
@@ -228,7 +229,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 				deliveredIDs = append(deliveredIDs, m.ID)
 			}
 			if len(deliveredIDs) > 0 {
-				coordSvc.MarkDelivered(r.Context(), agentID, deliveredIDs, transport)
+				coordSvc.MarkDeliveredForSession(r.Context(), agentID, sessionID, deliveredIDs, transport)
 			}
 		}
 	}
@@ -243,7 +244,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
-			if repoLow != "" && msg.Repo != "" && strings.ToLower(msg.Repo) != repoLow {
+			if repoLow != "" && msg.Repo != "" && strings.ToLower(h.canonicalRepoFilter(msg.Repo)) != repoLow {
 				continue
 			}
 			if !writeMsg(msg) {
@@ -291,15 +292,19 @@ func (h *Handler) handleMessageWait(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
+	sessionID := strings.TrimSpace(q.Get("session_id"))
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.Header.Get("X-Session-Id"))
+	}
 	res, err := coordSvc.WaitForMessages(r.Context(), coord.WaitMessagesOptions{
 		AgentID:       agentID,
-		Repo:          q.Get("repo"),
+		Repo:          h.canonicalRepoFilter(q.Get("repo")),
 		ThreadID:      q.Get("thread_id"),
 		Priority:      q.Get("priority"),
 		AfterID:       q.Get("after_id"),
 		Timeout:       time.Duration(timeoutSec) * time.Second,
 		Transport:     "longpoll",
-		SessionID:     strings.TrimSpace(r.Header.Get("X-Session-Id")),
+		SessionID:     sessionID,
 		Host:          strings.TrimSpace(r.Header.Get("X-Agent-Host")),
 		MarkDelivered: true,
 		Limit:         limit,

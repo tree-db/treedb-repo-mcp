@@ -696,3 +696,53 @@ func TestMultiRepoMCPRegisterAliasesIncludeExtBatchContextAndRace(t *testing.T) 
 		t.Fatal(msg)
 	}
 }
+
+func TestRepoAliasesFromEntriesIncludesUnambiguousAliasAndGitHubSuffixes(t *testing.T) {
+	entries := []repoCanonicalEntry{
+		{
+			Name:       "org/new",
+			Aliases:    []string{"org/old", "org/other", "shared-alias"},
+			GitHubRepo: "org/gh-alias",
+		},
+		{
+			Name:    "org/other",
+			Aliases: []string{"shared-alias"},
+		},
+	}
+	got := repoAliasesFromEntries(entries, "org/new")
+	has := func(want string) bool {
+		for _, v := range got {
+			if v == want {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{"org/new", "new", "org/old", "old", "org/gh-alias", "gh-alias"} {
+		if !has(want) {
+			t.Fatalf("repoAliasesFromEntries(org/new) = %v, missing %q", got, want)
+		}
+	}
+	for _, forbid := range []string{"org/other", "other", "shared-alias"} {
+		if has(forbid) {
+			t.Fatalf("repoAliasesFromEntries(org/new) = %v, must NOT contain colliding/ambiguous %q", got, forbid)
+		}
+	}
+
+	// Verify reserved "global" is excluded from mounted repo team/global, and
+	// primary suffix team/project beats workspace/a's github_repo="org/project"
+	// (matching resolveOneTarget precedence).
+	precEntries := []repoCanonicalEntry{
+		{Name: "team/global"},
+		{Name: "team/project"},
+		{Name: "workspace/a", GitHubRepo: "org/project"},
+	}
+	if canon, _ := canonicalRepoFromEntries(precEntries, "project"); canon != "team/project" {
+		t.Fatalf("canonicalRepoFromEntries(project) = %q, want team/project", canon)
+	}
+	for _, v := range repoAliasesFromEntries(precEntries, "team/global") {
+		if strings.EqualFold(v, "global") {
+			t.Fatalf("repoAliasesFromEntries(team/global) must NOT include reserved \"global\"")
+		}
+	}
+}

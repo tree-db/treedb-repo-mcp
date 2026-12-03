@@ -33,6 +33,8 @@ type DynamicMultiController interface {
 	Repos() []*daemon.MountedRepo
 	DefaultRepo() string
 	AllowRepoAdmin() bool
+	CanonicalRepoName(raw string) string
+	RepoAliasesFor(raw string) []string
 	RegisterRepo(ctx context.Context, req daemon.RegisterRepoRequest) (daemon.RegisterRepoResult, error)
 	RemoveRepo(ctx context.Context, name string, force, deleteData bool) error
 	ControlStore() *telemetry.ControlStore
@@ -103,6 +105,7 @@ func NewMulti(targets []RepoTarget, multiCtrl MultiSyncController) (*Server, err
 	if dyn, ok := multiCtrl.(DynamicMultiController); ok {
 		srv.dynCtrl = dyn
 	}
+	srv.refreshRepoEntriesLocked()
 	return srv, nil
 }
 
@@ -209,6 +212,289 @@ func (s *Server) availableRepoNames() []string {
 		names = append(names, t.Name)
 	}
 	return names
+}
+
+type repoCanonicalEntry struct {
+	Name       string
+	Aliases    []string
+	GitHubRepo string
+}
+
+func snapshotRepoCanonicalEntries(targets []RepoTarget) []repoCanonicalEntry {
+	if len(targets) == 0 {
+		return nil
+	}
+	entries := make([]repoCanonicalEntry, 0, len(targets))
+	for _, t := range targets {
+		name := strings.TrimSpace(t.Name)
+		gh := ""
+		if t.Store != nil {
+			gh = strings.TrimSpace(t.Store.Config().GitHubRepo)
+		}
+		if name == "" && gh == "" {
+			continue
+		}
+		var aliases []string
+		if len(t.Aliases) > 0 {
+			aliases = append([]string(nil), t.Aliases...)
+		}
+		entries = append(entries, repoCanonicalEntry{
+			Name:       name,
+			Aliases:    aliases,
+			GitHubRepo: gh,
+		})
+	}
+	return entries
+}
+
+func canonicalRepoFromEntries(entries []repoCanonicalEntry, raw string) (string, *repoCanonicalEntry) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.EqualFold(trimmed, "global") {
+		return "global", nil
+	}
+	if len(entries) == 0 {
+		return trimmed, nil
+	}
+	lower := strings.ToLower(trimmed)
+	suffix := "/" + lower
+	var aliasMatch *repoCanonicalEntry
+	aliasAmbig := false
+	var ghMatch *repoCanonicalEntry
+	ghAmbig := false
+	var suffixMatch *repoCanonicalEntry
+	suffixAmbig := false
+	var ghSuffixMatch *repoCanonicalEntry
+	ghSuffixAmbig := false
+	for i := range entries {
+		e := &entries[i]
+		nameLow := strings.ToLower(e.Name)
+		if nameLow != "" && nameLow == lower {
+			return e.Name, e
+		}
+		aliasExact := false
+		suffixHit := nameLow != "" && strings.HasSuffix(nameLow, suffix)
+		for _, a := range e.Aliases {
+			al := strings.ToLower(strings.TrimSpace(a))
+			if al == "" {
+				continue
+			}
+			if al == lower {
+				aliasExact = true
+			}
+			if !suffixHit && strings.HasSuffix(al, suffix) {
+				suffixHit = true
+			}
+		}
+		if aliasExact {
+			if aliasMatch != nil && aliasMatch != e {
+				aliasAmbig = true
+			} else {
+				aliasMatch = e
+			}
+		}
+		if suffixHit {
+			if suffixMatch != nil && suffixMatch != e {
+				suffixAmbig = true
+			} else {
+				suffixMatch = e
+			}
+		}
+		ghLow := strings.ToLower(e.GitHubRepo)
+		if ghLow != "" {
+			if ghLow == lower {
+				if ghMatch != nil && ghMatch != e {
+					ghAmbig = true
+				} else {
+					ghMatch = e
+				}
+			}
+			if strings.HasSuffix(ghLow, suffix) {
+				if ghSuffixMatch != nil && ghSuffixMatch != e {
+					ghSuffixAmbig = true
+				} else {
+					ghSuffixMatch = e
+				}
+			}
+		}
+	}
+	if aliasMatch != nil {
+		if aliasAmbig {
+			return trimmed, nil
+		}
+		return aliasMatch.Name, aliasMatch
+	}
+	if ghMatch != nil {
+		if ghAmbig {
+			return trimmed, nil
+		}
+		if ghMatch.Name != "" {
+			return ghMatch.Name, ghMatch
+		}
+		return ghMatch.GitHubRepo, ghMatch
+	}
+	if suffixMatch != nil {
+		if suffixAmbig {
+			return trimmed, nil
+		}
+		if suffixMatch.Name != "" {
+			return suffixMatch.Name, suffixMatch
+		}
+		return suffixMatch.GitHubRepo, suffixMatch
+	}
+	if ghSuffixMatch != nil && !ghSuffixAmbig {
+		if ghSuffixMatch.Name != "" {
+			return ghSuffixMatch.Name, ghSuffixMatch
+		}
+		return ghSuffixMatch.GitHubRepo, ghSuffixMatch
+	}
+	return trimmed, nil
+}
+
+func repoAliasesFromEntries(entries []repoCanonicalEntry, raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.EqualFold(trimmed, "global") {
+		return []string{"global"}
+	}
+	_, matched := canonicalRepoFromEntries(entries, trimmed)
+	if matched == nil {
+		return []string{trimmed}
+	}
+	seen := make(map[string]struct{}, 4+len(matched.Aliases))
+	out := make([]string, 0, 4+len(matched.Aliases))
+	addIfUnique := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		k := strings.ToLower(v)
+		// Never allow a mounted repo (e.g. "team/global") to absorb the
+		// reserved cross-repo "global" namespace into its alias set.
+		if k == "global" {
+			return
+		}
+		if _, dup := seen[k]; dup {
+			return
+		}
+		// Only include names/aliases that resolve uniquely back to matched under
+		// canonicalRepoFromEntries precedence so colliding or ambiguous aliases
+		// never leak another repository's records.
+		if _, resolved := canonicalRepoFromEntries(entries, v); resolved != matched {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, v)
+	}
+	addWithSuffix := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		addIfUnique(v)
+		if idx := strings.LastIndex(v, "/"); idx >= 0 && idx+1 < len(v) {
+			addIfUnique(v[idx+1:])
+		}
+	}
+	addWithSuffix(matched.Name)
+	for _, a := range matched.Aliases {
+		addWithSuffix(a)
+	}
+	addWithSuffix(matched.GitHubRepo)
+	addIfUnique(trimmed)
+	return out
+}
+
+// refreshRepoEntriesLocked atomically publishes the server's static/single-repo
+// canonical entry snapshot so canonicalRepoName and repoAliasesFor stay live
+// across SwapStore without acquiring s.runtimeMu. Caller must hold s.runtimeMu
+// (or be in a constructor before publication).
+func (s *Server) refreshRepoEntriesLocked() {
+	if s == nil || s.dynCtrl != nil {
+		return
+	}
+	entries := snapshotRepoCanonicalEntries(s.allTargets())
+	s.repoEntries.Store(&entries)
+}
+
+func (s *Server) loadStaticRepoEntries() []repoCanonicalEntry {
+	if s == nil {
+		return nil
+	}
+	if ptr := s.repoEntries.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
+}
+
+// canonicalRepoNameLocked resolves raw to its canonical mounted repo name without
+// substituting default_repo on empty input. Caller must hold s.runtimeMu.RLock().
+func (s *Server) canonicalRepoNameLocked(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.EqualFold(trimmed, "global") {
+		return "global"
+	}
+	if s == nil {
+		return trimmed
+	}
+	if s.dynCtrl != nil {
+		return s.dynCtrl.CanonicalRepoName(trimmed)
+	}
+	entries := s.loadStaticRepoEntries()
+	if len(entries) == 0 {
+		entries = snapshotRepoCanonicalEntries(s.allTargets())
+	}
+	canon, _ := canonicalRepoFromEntries(entries, trimmed)
+	return canon
+}
+
+// canonicalRepoName resolves raw to its canonical mounted repo name safely from
+// any context (with or without s.runtimeMu held, including coord callbacks,
+// recordToolTelemetry, and serveMCPSSE). Empty input always returns "".
+func (s *Server) canonicalRepoName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.EqualFold(trimmed, "global") {
+		return "global"
+	}
+	if s == nil {
+		return trimmed
+	}
+	if s.dynCtrl != nil {
+		return s.dynCtrl.CanonicalRepoName(trimmed)
+	}
+	entries := s.loadStaticRepoEntries()
+	canon, _ := canonicalRepoFromEntries(entries, trimmed)
+	return canon
+}
+
+// repoAliasesFor returns the deduplicated canonical + unambiguous alias keys for
+// raw safely from any context (with or without s.runtimeMu held).
+func (s *Server) repoAliasesFor(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.EqualFold(trimmed, "global") {
+		return []string{"global"}
+	}
+	if s == nil {
+		return []string{trimmed}
+	}
+	if s.dynCtrl != nil {
+		return s.dynCtrl.RepoAliasesFor(trimmed)
+	}
+	entries := s.loadStaticRepoEntries()
+	return repoAliasesFromEntries(entries, trimmed)
 }
 
 func (s *Server) resolveOneTarget(requested string) (RepoTarget, error) {

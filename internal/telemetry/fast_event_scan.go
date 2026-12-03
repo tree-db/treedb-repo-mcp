@@ -271,14 +271,65 @@ func unmarshalEventTouchFast(data []byte, out *eventSessionTouchDoc) bool {
 	return true
 }
 
+func bytesMatchAnyRepoLower(raw []byte, wantLowerKeys []string) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	for _, want := range wantLowerKeys {
+		if len(raw) != len(want) {
+			continue
+		}
+		match := true
+		for i := 0; i < len(raw); i++ {
+			b := raw[i]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != want[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func stringMatchesAnyRepoLower(s string, wantLowerKeys []string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" {
+		return false
+	}
+	for _, want := range wantLowerKeys {
+		if low == want {
+			return true
+		}
+	}
+	return false
+}
+
 // applyEventTouchZeroAlloc updates sessions[agentID::sessionID] directly from
 // raw JSON bytes using jsonparser with zero string allocations in the common
 // unescaped case (allocating CreatedAtISO only when an event advances LastSeenAt).
 func applyEventTouchZeroAlloc(data []byte, cutWindow int64, wantRepoLower string, sessions map[string]*AgentSessionSummary, keyBuf *[]byte) {
+	if wantRepoLower == "" {
+		applyEventTouchZeroAllocKeys(data, cutWindow, nil, sessions, keyBuf)
+		return
+	}
+	keys := [1]string{wantRepoLower}
+	applyEventTouchZeroAllocKeys(data, cutWindow, keys[:], sessions, keyBuf)
+}
+
+// applyEventTouchZeroAllocKeys is the multi-alias version of applyEventTouchZeroAlloc
+// supporting canonical + legacy alias repo matching with zero allocations in the fast path.
+func applyEventTouchZeroAllocKeys(data []byte, cutWindow int64, wantRepoKeys []string, sessions map[string]*AgentSessionSummary, keyBuf *[]byte) {
 	var agentRaw, sessRaw, repoRaw, reposRaw, isoRaw []byte
 	var createdAt int64
 	hasRepos := false
 	needFallback := false
+	filterRepo := len(wantRepoKeys) > 0
 
 	err := jsonparser.ObjectEach(data, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
 		switch string(key) {
@@ -297,14 +348,14 @@ func applyEventTouchZeroAlloc(data []byte, cutWindow int64, wantRepoLower string
 				sessRaw = value
 			}
 		case "repo":
-			if wantRepoLower != "" && dataType == jsonparser.String {
+			if filterRepo && dataType == jsonparser.String {
 				if bytes.IndexByte(value, '\\') >= 0 {
 					needFallback = true
 				}
 				repoRaw = value
 			}
 		case "repos":
-			if wantRepoLower != "" && dataType == jsonparser.Array {
+			if filterRepo && dataType == jsonparser.Array {
 				hasRepos = true
 				reposRaw = value
 			}
@@ -329,11 +380,11 @@ func applyEventTouchZeroAlloc(data []byte, cutWindow int64, wantRepoLower string
 		if e.AgentID == "" || e.SessionID == "" || (cutWindow > 0 && e.CreatedAt < cutWindow) {
 			return
 		}
-		if wantRepoLower != "" {
-			matched := strings.ToLower(e.Repo) == wantRepoLower
+		if filterRepo {
+			matched := stringMatchesAnyRepoLower(e.Repo, wantRepoKeys)
 			if !matched {
 				for _, r := range e.Repos {
-					if strings.ToLower(r) == wantRepoLower {
+					if stringMatchesAnyRepoLower(r, wantRepoKeys) {
 						matched = true
 						break
 					}
@@ -356,11 +407,11 @@ func applyEventTouchZeroAlloc(data []byte, cutWindow int64, wantRepoLower string
 	if len(agentRaw) == 0 || len(sessRaw) == 0 || (cutWindow > 0 && createdAt < cutWindow) {
 		return
 	}
-	if wantRepoLower != "" {
-		matched := len(repoRaw) == len(wantRepoLower) && strings.EqualFold(string(repoRaw), wantRepoLower)
+	if filterRepo {
+		matched := bytesMatchAnyRepoLower(repoRaw, wantRepoKeys)
 		if !matched && hasRepos {
 			_, _ = jsonparser.ArrayEach(reposRaw, func(elem []byte, dt jsonparser.ValueType, _ int, _ error) {
-				if !matched && dt == jsonparser.String && len(elem) == len(wantRepoLower) && strings.EqualFold(string(elem), wantRepoLower) {
+				if !matched && dt == jsonparser.String && bytesMatchAnyRepoLower(elem, wantRepoKeys) {
 					matched = true
 				}
 			})

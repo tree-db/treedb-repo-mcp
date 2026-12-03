@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -59,6 +60,7 @@ type Server struct {
 	codeOnly          bool
 	targets           []RepoTarget
 	byLower           map[string]int
+	repoEntries       atomic.Pointer[[]repoCanonicalEntry]
 	multiCtrl         MultiSyncController
 	dynCtrl           DynamicMultiController
 	sessionMu         sync.RWMutex
@@ -172,12 +174,14 @@ func New(st *store.Store, ctrl SyncController) *Server {
 	if memSvc == nil {
 		memSvc = memory.NewService(st)
 	}
-	return &Server{
+	srv := &Server{
 		store:  st,
 		engine: eng,
 		mem:    memSvc,
 		ctrl:   ctrl,
 	}
+	srv.refreshRepoEntriesLocked()
+	return srv
 }
 
 func (s *Server) activeStore() *store.Store {
@@ -232,6 +236,8 @@ func (s *Server) activeCoord() (*coord.Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	svc.SetRepoCanonicalizer(s.canonicalRepoName)
+	svc.SetRepoAliasesResolver(s.repoAliasesFor)
 	s.coord = svc
 	s.coordStore = st
 	return s.coord, nil
@@ -279,6 +285,7 @@ func (s *Server) SwapStore(newStore *store.Store) error {
 	s.store = newStore
 	s.engine = newEngine
 	s.mem = newMem
+	s.refreshRepoEntriesLocked()
 
 	s.coordMu.Lock()
 	oldCoord := s.coord
@@ -564,13 +571,7 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 	if agentID == "" {
 		agentID = peek.AddedBy
 	}
-	sessionID := meta.SessionID
-	if sessionID == "" {
-		sessionID = peek.SessionID
-	}
-	if sessionID == "" {
-		sessionID = mcpSess
-	}
+	sessionID := s.resolveEffectiveSessionID(ctx, peek.SessionID)
 	transportSess := meta.TransportSessionID
 	if transportSess == "" {
 		transportSess = mcpSess
@@ -593,6 +594,24 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 	}
 	if repo == "" {
 		repo = strings.TrimSpace(peek.GitHubRepo)
+	}
+	repo = s.canonicalRepoName(repo)
+	var canonRepos []string
+	if len(peek.Repos) > 0 {
+		seen := make(map[string]struct{}, len(peek.Repos))
+		canonRepos = make([]string, 0, len(peek.Repos))
+		for _, r := range peek.Repos {
+			cr := s.canonicalRepoName(r)
+			if cr == "" {
+				continue
+			}
+			low := strings.ToLower(cr)
+			if _, dup := seen[low]; dup {
+				continue
+			}
+			seen[low] = struct{}{}
+			canonRepos = append(canonRepos, cr)
+		}
 	}
 	queryPreview := strings.TrimSpace(peek.Query)
 	if queryPreview == "" {
@@ -642,7 +661,7 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 	_ = cs.RecordEvent(telemetry.EventInput{
 		Tool:               name,
 		Repo:               repo,
-		Repos:              peek.Repos,
+		Repos:              canonRepos,
 		AgentID:            agentID,
 		SessionID:          sessionID,
 		TransportSessionID: transportSess,
@@ -737,12 +756,11 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if input.AgentID == "" {
 			input.AgentID = meta.AgentID
 		}
-		if input.SessionID == "" {
-			input.SessionID = meta.SessionID
-		}
+		input.SessionID = s.resolveEffectiveSessionID(ctx, input.SessionID)
 		if input.Host == "" {
 			input.Host = meta.Host
 		}
+		input.Repo = s.canonicalRepoNameLocked(input.Repo)
 		if s.dynCtrl != nil && s.dynCtrl.ControlStore() != nil {
 			rec, err := s.dynCtrl.ControlStore().RecordTurn(ctx, input)
 			if err != nil {
@@ -785,6 +803,8 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if callerAgent == "" {
 			callerAgent = meta.AgentID
 		}
+		callerSession := s.resolveEffectiveSessionID(ctx, params.SessionID)
+		params.Repo = s.canonicalRepoNameLocked(params.Repo)
 		limit := params.Limit
 		if limit <= 0 {
 			limit = 25
@@ -798,17 +818,13 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			return errToolResult(err.Error())
 		}
 		if params.Heartbeat && callerAgent != "" {
-			sid := strings.TrimSpace(params.SessionID)
-			if sid == "" {
-				sid = meta.SessionID
-			}
 			host := strings.TrimSpace(params.Host)
 			if host == "" {
 				host = meta.Host
 			}
 			if _, pErr := coordSvc.TouchPresence(ctx, coord.TouchPresenceInput{
 				AgentID:         callerAgent,
-				SessionID:       sid,
+				SessionID:       callerSession,
 				Host:            host,
 				Client:          params.Client,
 				Repo:            params.Repo,
@@ -863,6 +879,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 				if sinceUnix > 0 && ss.LastSeenAt < sinceUnix {
 					continue
 				}
+				ss.Repo = s.canonicalRepoNameLocked(ss.Repo)
 				if repoLow != "" && strings.ToLower(ss.Repo) != repoLow {
 					continue
 				}
@@ -926,9 +943,10 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		resp["agent_summary"] = agentSummary
 		if callerAgent != "" {
 			if inbox, err := coordSvc.Inbox(ctx, coord.InboxOptions{
-				AgentID: callerAgent,
-				Repo:    params.Repo,
-				Limit:   20,
+				AgentID:   callerAgent,
+				SessionID: callerSession,
+				Repo:      params.Repo,
+				Limit:     20,
 			}); err == nil {
 				resp["unread_count"] = inbox.UnreadCount
 				resp["unread_messages"] = inbox.Messages
@@ -947,6 +965,8 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			return errToolResult("invalid arguments for agent_message: " + err.Error())
 		}
 		meta := agentMetaFromContext(ctx)
+		params.Repo = s.canonicalRepoNameLocked(params.Repo)
+		sid := s.resolveEffectiveSessionID(ctx, params.SessionID)
 		coordSvc, err := s.activeCoord()
 		if err != nil {
 			return errToolResult(err.Error())
@@ -971,15 +991,16 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 				from = meta.AgentID
 			}
 			rec, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
-				FromAgentID: from,
-				ToAgentID:   params.ToAgentID,
-				Subject:     params.Subject,
-				Body:        params.Body,
-				Repo:        params.Repo,
-				TaskRef:     params.TaskRef,
-				ThreadID:    params.ThreadID,
-				Priority:    params.Priority,
-				TTLSec:      params.TTLSec,
+				FromAgentID:   from,
+				FromSessionID: sid,
+				ToAgentID:     params.ToAgentID,
+				Subject:       params.Subject,
+				Body:          params.Body,
+				Repo:          params.Repo,
+				TaskRef:       params.TaskRef,
+				ThreadID:      params.ThreadID,
+				Priority:      params.Priority,
+				TTLSec:        params.TTLSec,
 			})
 			if err != nil {
 				return errToolResult(err.Error())
@@ -995,6 +1016,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 			res, err := coordSvc.Inbox(ctx, coord.InboxOptions{
 				AgentID:        aid,
+				SessionID:      sid,
 				Repo:           params.Repo,
 				TaskRef:        params.TaskRef,
 				ThreadID:       params.ThreadID,
@@ -1014,6 +1036,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 			res, err := coordSvc.AckMessages(ctx, coord.AckInput{
 				AgentID:    aid,
+				SessionID:  sid,
 				MessageID:  params.MessageID,
 				MessageIDs: params.MessageIDs,
 			})
@@ -1044,7 +1067,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 				AfterID:       params.AfterID,
 				Timeout:       time.Duration(timeoutSec) * time.Second,
 				Transport:     "mcp-wait",
-				SessionID:     meta.SessionID,
+				SessionID:     sid,
 				Host:          meta.Host,
 				MarkDelivered: true,
 				Limit:         params.Limit,
@@ -1063,14 +1086,12 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			return errToolResult("invalid arguments for agent_lease: " + err.Error())
 		}
 		meta := agentMetaFromContext(ctx)
+		params.Repo = s.canonicalRepoNameLocked(params.Repo)
 		aid := strings.TrimSpace(params.AgentID)
 		if aid == "" {
 			aid = meta.AgentID
 		}
-		sid := strings.TrimSpace(params.SessionID)
-		if sid == "" {
-			sid = meta.SessionID
-		}
+		sid := s.resolveEffectiveSessionID(ctx, params.SessionID)
 		host := strings.TrimSpace(params.Host)
 		if host == "" {
 			host = meta.Host
@@ -1119,11 +1140,12 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			return jsonToolResult(res)
 		case "release":
 			res, err := coordSvc.ReleaseLease(ctx, coord.ReleaseLeaseInput{
-				Resource: params.Resource,
-				AgentID:  aid,
-				LeaseID:  params.LeaseID,
-				Reason:   params.Reason,
-				HeadSHA:  params.HeadSHA,
+				Resource:  params.Resource,
+				AgentID:   aid,
+				SessionID: sid,
+				LeaseID:   params.LeaseID,
+				Reason:    params.Reason,
+				HeadSHA:   params.HeadSHA,
 			})
 			if err != nil {
 				return errToolResult(err.Error())
@@ -1150,6 +1172,21 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 			return jsonToolResult(res)
 		case "inspect":
+			if strings.TrimSpace(params.Resource) == "" && strings.TrimSpace(params.LeaseID) != "" {
+				rec, err := coordSvc.InspectLeaseByID(ctx, params.LeaseID)
+				if err != nil {
+					return errToolResult(err.Error())
+				}
+				resolvedResource := ""
+				if rec != nil {
+					resolvedResource = rec.Resource
+				}
+				return jsonToolResult(map[string]any{
+					"resource": resolvedResource,
+					"lease_id": params.LeaseID,
+					"lease":    rec,
+				})
+			}
 			rec, err := coordSvc.InspectLease(ctx, params.Resource)
 			if err != nil {
 				return errToolResult(err.Error())
@@ -2658,6 +2695,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 					"from_agent_id":   map[string]any{"type": "string"},
 					"to_agent_id":     map[string]any{"type": "string", "description": "Recipient agent_id or \"*\" broadcast."},
 					"agent_id":        map[string]any{"type": "string"},
+					"session_id":      map[string]any{"type": "string"},
 					"subject":         map[string]any{"type": "string"},
 					"body":            map[string]any{"type": "string"},
 					"repo":            map[string]any{"type": "string"},
@@ -2683,7 +2721,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 				"type": "object",
 				"properties": map[string]any{
 					"action":       map[string]any{"type": "string", "enum": []string{"acquire", "heartbeat", "release", "override", "inspect", "list"}},
-					"resource":     map[string]any{"type": "string", "description": "Canonical key e.g. \"snissn/gomap#PR-3848\"."},
+					"resource":     map[string]any{"type": "string", "description": "Canonical key e.g. \"snissn/gomap#PR-3848\" (optional for heartbeat/release/inspect with lease_id)."},
 					"repo":         map[string]any{"type": "string"},
 					"agent_id":     map[string]any{"type": "string"},
 					"session_id":   map[string]any{"type": "string"},

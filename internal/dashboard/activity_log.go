@@ -39,7 +39,7 @@ type ActivityLogEntry struct {
 
 func (h *Handler) handleActivityLog(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	repoFilter := strings.TrimSpace(q.Get("repo"))
+	repoFilter := h.canonicalRepoFilter(q.Get("repo"))
 	typeFilter := strings.ToLower(strings.TrimSpace(q.Get("type")))
 	agentFilter := strings.TrimSpace(q.Get("agent"))
 	statusFilter := strings.ToLower(strings.TrimSpace(q.Get("status")))
@@ -329,7 +329,7 @@ func (h *Handler) handlePurgeMemories(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": `confirm must be "purge"`})
 		return
 	}
-	repoFilter := strings.TrimSpace(req.Repo)
+	repoFilter := h.canonicalRepoFilter(req.Repo)
 	type target struct {
 		name string
 		svc  *memory.Service

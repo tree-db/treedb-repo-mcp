@@ -390,6 +390,7 @@ type agentMessageParams struct {
 	FromAgentID    string
 	ToAgentID      string
 	AgentID        string
+	SessionID      string
 	Subject        string
 	Body           string
 	Repo           string
@@ -420,6 +421,8 @@ func decodeAgentMessageParams(data []byte, out *agentMessageParams) error {
 			out.ToAgentID, err = jsoncodec.String(val, dt, &scratch)
 		case "agent_id":
 			out.AgentID, err = jsoncodec.String(val, dt, &scratch)
+		case "session_id":
+			out.SessionID, err = jsoncodec.String(val, dt, &scratch)
 		case "subject":
 			out.Subject, err = jsoncodec.String(val, dt, &scratch)
 		case "body":

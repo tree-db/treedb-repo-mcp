@@ -817,11 +817,17 @@ func effectiveSessionKeyDoc(e eventSessionDoc) string {
 	return "stateless:" + time.Unix(bucket*1800, 0).UTC().Format("20060102T1504")
 }
 
-func groupToolCallSessionsDocs(events []eventSessionDoc) []ToolCallSessionSummary {
+func groupToolCallSessionsDocs(events []eventSessionDoc, canonFn func(string) string) []ToolCallSessionSummary {
 	type acc struct {
 		sum   ToolCallSessionSummary
 		repos map[string]struct{}
 		tools map[string]struct{}
+	}
+	normRepo := func(r string) string {
+		if canonFn != nil {
+			return canonFn(r)
+		}
+		return strings.TrimSpace(r)
 	}
 	bySess := make(map[string]*acc)
 	for _, e := range events {
@@ -887,12 +893,12 @@ func groupToolCallSessionsDocs(events []eventSessionDoc) []ToolCallSessionSummar
 				a.sum.TransportSessionID = e.TransportSessionID
 			}
 		}
-		if e.Repo != "" {
-			a.repos[e.Repo] = struct{}{}
+		if r := normRepo(e.Repo); r != "" {
+			a.repos[r] = struct{}{}
 		}
 		for _, r := range e.Repos {
-			if r != "" {
-				a.repos[r] = struct{}{}
+			if cr := normRepo(r); cr != "" {
+				a.repos[cr] = struct{}{}
 			}
 		}
 		if e.Tool != "" {
@@ -941,7 +947,7 @@ func (c *ControlStore) ListToolCallSessions(now time.Time, window time.Duration,
 
 	const maxEvents = 2000
 	wantRepoRaw := strings.TrimSpace(filter.Repo)
-	wantRepo := strings.ToLower(wantRepoRaw)
+	wantRepoKeys := c.repoMatchKeys(wantRepoRaw)
 	wantClientRaw := strings.TrimSpace(filter.ClientName)
 	wantClient := strings.ToLower(wantClientRaw)
 	wantModelRaw := strings.TrimSpace(filter.Model)
@@ -952,11 +958,11 @@ func (c *ControlStore) ListToolCallSessions(now time.Time, window time.Duration,
 		if sinceUnix > 0 && e.CreatedAt < sinceUnix {
 			return false
 		}
-		if wantRepo != "" {
-			ok := strings.ToLower(e.Repo) == wantRepo
+		if len(wantRepoKeys) > 0 {
+			ok := c.repoMatchesKeys(e.Repo, wantRepoKeys)
 			if !ok {
 				for _, r := range e.Repos {
-					if strings.ToLower(r) == wantRepo {
+					if c.repoMatchesKeys(r, wantRepoKeys) {
 						ok = true
 						break
 					}
@@ -1128,7 +1134,7 @@ func (c *ControlStore) ListToolCallSessions(now time.Time, window time.Duration,
 	c.eventsMu.RUnlock()
 	c.mu.RUnlock()
 
-	sessions := groupToolCallSessionsDocs(docs)
+	sessions := groupToolCallSessionsDocs(docs, c.canonicalizeRepo)
 	qLow := strings.ToLower(strings.TrimSpace(filter.Query))
 	if qLow != "" {
 		filtered := make([]ToolCallSessionSummary, 0, len(sessions))

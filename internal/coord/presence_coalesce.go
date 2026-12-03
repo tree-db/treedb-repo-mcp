@@ -251,8 +251,9 @@ func coalesceAgentsBySession(byAgent map[string]*AgentSummary) []*AgentSummary {
 			for _, lr := range m.LeasedResources {
 				leaseResSet[lr] = true
 			}
-			merged.UnreadCount += m.UnreadCount
-			merged.UrgentUnreadCount += m.UrgentUnreadCount
+			// UnreadCount and UrgentUnreadCount are computed AFTER session coalescing
+			// in ListActiveAgents using each coalesced agent's unified session identity
+			// to avoid N× double-counting across session aliases.
 			merged.TurnCount += m.TurnCount
 			merged.CallCount += m.CallCount
 
@@ -455,8 +456,10 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 					friendlyRows = append(friendlyRows, m)
 				}
 			}
-			// Keep at most 1 freshest generated hook row and 1 freshest friendly row
-			// while recent; if a session has been inactive >1h, keep only the single best row.
+			// Keep all active/recent friendly aliases (seen within 24h) so unified
+			// session mailboxes, acks, and piggyback delivery never lose live alias
+			// bindings; prune redundant stale hook rows (>1h) and stale friendly
+			// duplicates (>24h).
 			sortByFresh := func(s []AgentPresenceRecord) {
 				sort.Slice(s, func(i, j int) bool {
 					if s[i].LastSeenAt != s[j].LastSeenAt {
@@ -468,12 +471,12 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 			sortByFresh(hookRows)
 			sortByFresh(friendlyRows)
 			for _, dup := range hookRows[min(1, len(hookRows)):] {
-				if !protected[dup.AgentLower] {
+				if !protected[dup.AgentLower] && dup.LastSeenAt > 0 && nowUnix-dup.LastSeenAt > 3600 {
 					toDelete[dup.AgentLower] = true
 				}
 			}
 			for _, dup := range friendlyRows[min(1, len(friendlyRows)):] {
-				if !protected[dup.AgentLower] {
+				if !protected[dup.AgentLower] && dup.LastSeenAt > 0 && nowUnix-dup.LastSeenAt > deadNoTurnExpirySec {
 					toDelete[dup.AgentLower] = true
 				}
 			}

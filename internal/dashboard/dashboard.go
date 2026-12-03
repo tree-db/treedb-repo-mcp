@@ -568,10 +568,24 @@ func filterLeasesByStatus(all []coord.LeaseRecord, status string, limit int) []c
 	return out
 }
 
+func (h *Handler) canonicalRepoFilter(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.EqualFold(trimmed, "global") {
+		return "global"
+	}
+	if h != nil && h.md != nil {
+		return h.md.CanonicalRepoName(trimmed)
+	}
+	return trimmed
+}
+
 func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	q := r.URL.Query()
-	repoFilter := strings.TrimSpace(q.Get("repo"))
+	repoFilter := h.canonicalRepoFilter(q.Get("repo"))
 	windowLabel, windowDur := parseWindowParam(q.Get("window"))
 
 	mode := "multi-repo"
@@ -1154,7 +1168,7 @@ func (h *Handler) collectMemories(
 		svc  *memory.Service
 	}
 	var targets []target
-	reqRepo := strings.TrimSpace(repoFilter)
+	reqRepo := h.canonicalRepoFilter(repoFilter)
 	if h.md == nil {
 		if h.standaloneMem != nil && (reqRepo == "" || strings.EqualFold(reqRepo, "global")) {
 			targets = append(targets, target{name: "global", svc: h.standaloneMem})
@@ -1694,7 +1708,8 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		}
 		inbox, err := coordSvc.Inbox(r.Context(), coord.InboxOptions{
 			AgentID:        agentID,
-			Repo:           q.Get("repo"),
+			SessionID:      strings.TrimSpace(q.Get("session_id")),
+			Repo:           h.canonicalRepoFilter(q.Get("repo")),
 			TaskRef:        q.Get("task_ref"),
 			ThreadID:       q.Get("thread_id"),
 			Priority:       q.Get("priority"),
@@ -1799,7 +1814,7 @@ func (h *Handler) handleActivity(w http.ResponseWriter, r *http.Request) {
 	coordSvc := h.coordService()
 	now := time.Now().UTC()
 	q := r.URL.Query()
-	repo := strings.TrimSpace(q.Get("repo"))
+	repo := h.canonicalRepoFilter(q.Get("repo"))
 	status := strings.TrimSpace(q.Get("status"))
 	agentID := strings.TrimSpace(q.Get("agent_id"))
 	limit := 50

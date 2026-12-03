@@ -154,15 +154,19 @@ func unionBytes(sets ...[][]byte) [][]byte {
 	return out
 }
 
-// canonicalRepoLocked resolves a case-insensitive repo name to its stored case
-// using repo_usage metadata so exact TreeDB string indexes match mixed-case
-// slugs such as "snissn/JSONBench".
+// canonicalRepoLocked resolves a case-insensitive repo name or alias to its
+// canonical name and stored casing using repo_usage metadata so exact TreeDB
+// string indexes match mixed-case slugs such as "snissn/JSONBench".
 func (c *ControlStore) canonicalRepoLocked(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || c.usageCol == nil {
-		return trimmed
+	if trimmed == "" {
+		return ""
 	}
-	key := strings.ToLower(trimmed)
+	canon := c.canonicalizeRepo(trimmed)
+	if c.usageCol == nil {
+		return canon
+	}
+	key := strings.ToLower(canon)
 	c.usageMu.RLock()
 	doc, err := doccodec.GetJSON(c.usageCol, []byte(key))
 	c.usageMu.RUnlock()
@@ -172,39 +176,113 @@ func (c *ControlStore) canonicalRepoLocked(raw string) string {
 			return strings.TrimSpace(u.Repo)
 		}
 	}
-	return trimmed
+	return canon
+}
+
+func (c *ControlStore) storedUsageCasingLocked(name string) string {
+	if c == nil || c.usageCol == nil {
+		return ""
+	}
+	key := strings.ToLower(strings.TrimSpace(name))
+	if key == "" {
+		return ""
+	}
+	c.usageMu.RLock()
+	doc, err := doccodec.GetJSON(c.usageCol, []byte(key))
+	c.usageMu.RUnlock()
+	if err == nil && len(doc) > 0 {
+		var u RepoUsage
+		if DecodeRepoUsage(doc, &u) == nil {
+			return strings.TrimSpace(u.Repo)
+		}
+	}
+	return ""
 }
 
 func (c *ControlStore) lookupRepoIndexIDsLocked(col *collections.Collection, rawRepo string, includeReposArray bool) ([][]byte, []string, bool) {
+	seen := make(map[string]struct{}, 6)
+	candidates := make([]string, 0, 6)
+	addCand := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		if _, dup := seen[v]; dup {
+			return
+		}
+		seen[v] = struct{}{}
+		candidates = append(candidates, v)
+	}
 	canon := c.canonicalRepoLocked(rawRepo)
-	low := strings.ToLower(strings.TrimSpace(rawRepo))
-	ids, err := col.FindByIndexValue("repo", canon)
-	if err != nil {
+	addCand(canon)
+	addCand(strings.ToLower(canon))
+	addCand(rawRepo)
+	addCand(strings.ToLower(strings.TrimSpace(rawRepo)))
+	for _, alias := range c.repoAliases(rawRepo) {
+		addCand(alias)
+		addCand(strings.ToLower(alias))
+		if stored := c.storedUsageCasingLocked(alias); stored != "" {
+			addCand(stored)
+		}
+	}
+	// Also probe any observed mixed-case legacy repo spellings persisted in
+	// repo_usage (tiny collection: 1 doc per repo) that map to the same canonical
+	// repo or match keys, ensuring exact-case TreeDB repo/repos indexes match
+	// legacy rows such as "Team/Old".
+	if c.usageCol != nil {
+		matchKeys := c.repoMatchKeys(rawRepo)
+		canonLow := strings.ToLower(strings.TrimSpace(canon))
+		c.usageMu.RLock()
+		_ = forEachDoc(c.usageCol, func(_, doc []byte) error {
+			var u RepoUsage
+			if DecodeRepoUsage(doc, &u) != nil {
+				return nil
+			}
+			rawStored := strings.TrimSpace(u.Repo)
+			if rawStored == "" {
+				return nil
+			}
+			if (canonLow != "" && strings.EqualFold(c.canonicalizeRepo(rawStored), canonLow)) ||
+				c.repoMatchesKeys(rawStored, matchKeys) {
+				addCand(rawStored)
+				addCand(strings.ToLower(rawStored))
+			}
+			return nil
+		})
+		c.usageMu.RUnlock()
+	}
+	if len(candidates) == 0 {
 		return nil, nil, false
 	}
+
+	var idSets [][][]byte
+	for _, cand := range candidates {
+		cIDs, err := col.FindByIndexValue("repo", cand)
+		if err != nil {
+			return nil, nil, false
+		}
+		if len(cIDs) > 0 {
+			idSets = append(idSets, cIDs)
+		}
+	}
 	used := []string{"repo"}
-	if low != canon {
-		if lowIDs, err2 := col.FindByIndexValue("repo", low); err2 == nil {
-			ids = unionBytes(ids, lowIDs)
-		}
-	}
-	if strings.TrimSpace(rawRepo) != canon && strings.TrimSpace(rawRepo) != low {
-		if rawIDs, err2 := col.FindByIndexValue("repo", strings.TrimSpace(rawRepo)); err2 == nil {
-			ids = unionBytes(ids, rawIDs)
-		}
-	}
 	if includeReposArray {
-		if arrIDs, err2 := col.FindByIndexValue("repos", canon); err2 == nil {
-			used = append(used, "repos")
-			ids = unionBytes(ids, arrIDs)
-			if low != canon {
-				if arrLow, err3 := col.FindByIndexValue("repos", low); err3 == nil {
-					ids = unionBytes(ids, arrLow)
-				}
+		usedRepos := false
+		for _, cand := range candidates {
+			arrIDs, err := col.FindByIndexValue("repos", cand)
+			if err != nil {
+				continue
+			}
+			usedRepos = true
+			if len(arrIDs) > 0 {
+				idSets = append(idSets, arrIDs)
 			}
 		}
+		if usedRepos {
+			used = append(used, "repos")
+		}
 	}
-	return ids, used, true
+	return unionBytes(idSets...), used, true
 }
 
 func (c *ControlStore) loadTurnsByIDsLocked(ids [][]byte) []TurnRecord {
