@@ -203,40 +203,10 @@ func (f commonFlags) toConfig() (config.Config, error) {
 		cfg.BotLogins = append(cfg.BotLogins, bots...)
 	}
 	cfg.DurabilityProfile = strings.TrimSpace(f.durabilityProfile)
-	if strings.TrimSpace(f.embedPreset) != "" || strings.TrimSpace(f.embedProvider) != "" || f.embedManaged {
-		preset := strings.TrimSpace(f.embedPreset)
-		if preset == "" && f.embedManaged && strings.TrimSpace(f.embedProvider) == "" {
-			preset = config.DefaultEmbedPreset
-		}
-		cfg.Embedding = config.EmbeddingConfig{
-			Preset:           preset,
-			Provider:         strings.TrimSpace(f.embedProvider),
-			Managed:          f.embedManaged,
-			IdleTTL:          strings.TrimSpace(f.embedIdleTTL),
-			Dimensions:       f.embedDims,
-			BaseURL:          strings.TrimSpace(f.embedURL),
-			Model:            strings.TrimSpace(f.embedModel),
-			APIKeyEnv:        strings.TrimSpace(f.embedAPIEnv),
-			BatchSize:        f.embedBatch,
-			Normalize:        f.embedNorm,
-			SendDimensions:   f.embedSendDims,
-			EncodingFormat:   strings.TrimSpace(f.embedEncodingFormat),
-			VectorMode:       strings.TrimSpace(f.embedVectorMode),
-			MaxContextTokens: f.embedMaxTokens,
-			QueryPrefix:      f.embedQueryPrefix,
-		}
-		if preset != "" {
-			// When preset is used with default embedBatch (128), let the preset set its tuned batch size.
-			if f.embedBatch == config.DefaultOpenAICompatBatchSize && os.Getenv("TREEDB_MCP_EMBED_BATCH_SIZE") == "" {
-				cfg.Embedding.BatchSize = 0
-			}
-			if err := config.ApplyEmbedPreset(&cfg.Embedding, preset); err != nil {
-				return config.Config{}, err
-			}
-		}
-		if err := cfg.Embedding.Validate(); err != nil {
-			return config.Config{}, err
-		}
+	if embCfg, err := f.buildEmbeddingConfig(); err != nil {
+		return config.Config{}, err
+	} else {
+		cfg.Embedding = embCfg
 	}
 	if err := cfg.ValidateDurabilityProfile(); err != nil {
 		return config.Config{}, err
@@ -342,6 +312,8 @@ Commands:
   graph    Traverse the AST call graph (summary, callers, callees, blast_radius, call_path)
   status   Print store and TreeDB text-v2 storage status as JSON (supports --config)
   db       TreeDB JSONL export/import & in-place format migration: db export-jsonl|import-jsonl|migrate-format
+  pack     Build a portable, zstd-compressed physical TreeDB release pack (treedb-index-<shortsha>.tar.zst)
+  verify-pack  Verify a physical TreeDB release pack (checksums, manifest parity, safe extract, RO smoke query)
   version  Print server version
 `, mcpserver.ServerVersion)
 }
@@ -383,6 +355,10 @@ func main() {
 		err = runSnapshot(args)
 	case "pull":
 		err = runPull(args)
+	case "pack":
+		err = runPack(args)
+	case "verify-pack":
+		err = runVerifyPack(args)
 	case "memory-serve":
 		err = runMemoryServe(args)
 	case "agent":
@@ -401,6 +377,9 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}

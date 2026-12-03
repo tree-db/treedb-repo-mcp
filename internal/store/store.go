@@ -612,6 +612,61 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 	return stats, nil
 }
 
+// Checkpoint flushes all pending collection writes and commits an explicit
+// TreeDB backend checkpoint barrier. It rejects nil, closed, or read-only
+// stores so callers cannot silently assume a durable checkpoint occurred.
+func (s *Store) Checkpoint() error {
+	if s == nil {
+		return errors.New("store: cannot checkpoint nil store")
+	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed {
+		return errors.New("store: cannot checkpoint closed store")
+	}
+	if s.readOnly {
+		return errors.New("store: cannot checkpoint read-only store")
+	}
+	if s.manager == nil || s.backend == nil {
+		return errors.New("store: cannot checkpoint uninitialized store")
+	}
+	if err := s.manager.FlushAll(); err != nil {
+		return err
+	}
+	return s.backend.Checkpoint()
+}
+
+// PreparePortableSnapshot flushes, maintains/compacts text and vector indexes,
+// and executes an explicit TreeDB Checkpoint barrier so both command_wal_durable
+// (including lexical-only stores) and no_wal_fast stores have a complete durable
+// physical image prior to closing and WAL exclusion.
+func (s *Store) PreparePortableSnapshot(ctx context.Context) error {
+	if s == nil {
+		return errors.New("store: cannot prepare portable snapshot on nil store")
+	}
+	s.closeMu.RLock()
+	closed := s.closed
+	readOnly := s.readOnly
+	uninitialized := s.manager == nil || s.backend == nil
+	s.closeMu.RUnlock()
+	if closed {
+		return errors.New("store: cannot prepare portable snapshot on closed store")
+	}
+	if readOnly {
+		return errors.New("store: cannot prepare portable snapshot on read-only store")
+	}
+	if uninitialized {
+		return errors.New("store: cannot prepare portable snapshot on uninitialized store")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, err := s.Maintain(ctx, true, true); err != nil {
+		return err
+	}
+	return s.Checkpoint()
+}
+
 // TextAnalyzerOptions returns the persisted analyzer options used by all text indexes.
 func TextAnalyzerOptions() *collections.TextAnalyzerOptions {
 	return &collections.TextAnalyzerOptions{
