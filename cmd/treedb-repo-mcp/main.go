@@ -903,8 +903,8 @@ func runQueryWithWriters(ctx context.Context, args []string, stdout, stderr io.W
 		}
 	}
 	var st *store.Store
-	if isPackMode && len(resolvedPack.RemoteSegments) > 0 {
-		st, err = store.OpenReadOnlyWithRemoteSegments(cfg, resolvedPack.RemoteSegments)
+	if isPackMode && (len(resolvedPack.RemoteSegments) > 0 || len(resolvedPack.RemoteColumnAssets) > 0) {
+		st, err = store.OpenReadOnlyWithRemoteAssets(cfg, resolvedPack.RemoteSegments, resolvedPack.RemoteColumnAssets)
 		if err != nil {
 			resolvedPack.CloseRangeReaders()
 			return err

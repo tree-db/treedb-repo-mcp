@@ -474,7 +474,7 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 				_ = tmpMetaFile.Close()
 				return PackResult{}, err
 			}
-			if IsRemoteValueLogPath(src.archivePath) {
+			if IsRemoteRangePath(src.archivePath) {
 				relNoPrefix := strings.TrimPrefix(src.archivePath, "treedb/")
 				assetName := "treedb-seg-" + stem + "-" + strings.ReplaceAll(relNoPrefix, "/", "-")
 				if err := ValidateArchiveBaseName(assetName); err != nil {

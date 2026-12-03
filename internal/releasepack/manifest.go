@@ -61,6 +61,21 @@ func IsRemoteValueLogPath(archivePath string) bool {
 	return strings.HasPrefix(p, "treedb/leaf_vlog/") || strings.HasPrefix(p, "treedb/value_vlog/")
 }
 
+// IsRemoteColumnAssetPath reports whether archivePath (e.g.
+// "treedb/column_assets/<ns>/assets/segments/segment-000001.tca") is an
+// immutable typed-column or vector-graph asset file eligible for on-demand
+// HTTP Range fetching.
+func IsRemoteColumnAssetPath(archivePath string) bool {
+	p := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(archivePath), "\\", "/")), "./")
+	return strings.HasPrefix(p, "treedb/column_assets/") && len(p) > len("treedb/column_assets/")
+}
+
+// IsRemoteRangePath reports whether archivePath is eligible for on-demand HTTP
+// Range fetching (value-log/leaf-log segments or column_assets/ files).
+func IsRemoteRangePath(archivePath string) bool {
+	return IsRemoteValueLogPath(archivePath) || IsRemoteColumnAssetPath(archivePath)
+}
+
 // Manifest describes a portable, SHA-256-verified physical TreeDB release pack.
 type Manifest struct {
 	FormatVersion            int                  `json:"format_version"`

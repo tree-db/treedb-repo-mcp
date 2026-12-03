@@ -156,19 +156,20 @@ func buildExplicitPackEmbeddingConfig(cf commonFlags, explicit map[string]bool) 
 }
 
 type resolvedPackSource struct {
-	DataDir        string
-	Repo           string
-	Tag            string
-	ArchiveSHA256  string
-	IndexedSHA     string
-	IsRemote       bool
-	RemoteRange    bool
-	FetchOpts      releasepack.FetchOptions
-	RangeFetchOpts releasepack.FetchRemoteRangeOptions
-	RemoteSegments []treedb.RemoteValueLogSegment
-	RangeReaders   []*releasepack.HTTPRangeReaderAt
-	PackSource     string
-	ReleasePin     func()
+	DataDir            string
+	Repo               string
+	Tag                string
+	ArchiveSHA256      string
+	IndexedSHA         string
+	IsRemote           bool
+	RemoteRange        bool
+	FetchOpts          releasepack.FetchOptions
+	RangeFetchOpts     releasepack.FetchRemoteRangeOptions
+	RemoteSegments     []treedb.RemoteValueLogSegment
+	RemoteColumnAssets []treedb.RemoteColumnAsset
+	RangeReaders       []*releasepack.HTTPRangeReaderAt
+	PackSource         string
+	ReleasePin         func()
 }
 
 func (r *resolvedPackSource) CloseRangeReaders() {
@@ -182,6 +183,7 @@ func (r *resolvedPackSource) CloseRangeReaders() {
 	}
 	r.RangeReaders = nil
 	r.RemoteSegments = nil
+	r.RemoteColumnAssets = nil
 }
 
 func (r *resolvedPackSource) Release() {
@@ -276,19 +278,20 @@ func resolvePackSource(ctx context.Context, pf packFlags, embedCfg config.Embedd
 			packSrc = fRes.Repo + "@" + fRes.Tag
 		}
 		return resolvedPackSource{
-			DataDir:        fRes.PackDir,
-			Repo:           fRes.Repo,
-			Tag:            fRes.Tag,
-			ArchiveSHA256:  fRes.ArchiveSHA256,
-			IndexedSHA:     fRes.IndexedSHA,
-			IsRemote:       true,
-			RemoteRange:    true,
-			FetchOpts:      rangeOpts.FetchOptions,
-			RangeFetchOpts: rangeOpts,
-			RemoteSegments: fRes.RemoteSegments,
-			RangeReaders:   fRes.RangeReaders,
-			PackSource:     packSrc,
-			ReleasePin:     fRes.ReleasePin,
+			DataDir:            fRes.PackDir,
+			Repo:               fRes.Repo,
+			Tag:                fRes.Tag,
+			ArchiveSHA256:      fRes.ArchiveSHA256,
+			IndexedSHA:         fRes.IndexedSHA,
+			IsRemote:           true,
+			RemoteRange:        true,
+			FetchOpts:          rangeOpts.FetchOptions,
+			RangeFetchOpts:     rangeOpts,
+			RemoteSegments:     fRes.RemoteSegments,
+			RemoteColumnAssets: fRes.RemoteColumnAssets,
+			RangeReaders:       fRes.RangeReaders,
+			PackSource:         packSrc,
+			ReleasePin:         fRes.ReleasePin,
 		}, nil
 	}
 
@@ -332,8 +335,8 @@ func buildReadOnlyPackConfigFromResolved(r resolvedPackSource, embedCfg config.E
 
 func openResolvedPackStore(r resolvedPackSource, embedCfg config.EmbeddingConfig) (*store.Store, error) {
 	cfg := buildReadOnlyPackConfigFromResolved(r, embedCfg)
-	if len(r.RemoteSegments) > 0 {
-		return store.OpenReadOnlyWithRemoteSegments(cfg, r.RemoteSegments)
+	if len(r.RemoteSegments) > 0 || len(r.RemoteColumnAssets) > 0 {
+		return store.OpenReadOnlyWithRemoteAssets(cfg, r.RemoteSegments, r.RemoteColumnAssets)
 	}
 	return store.Open(cfg, true)
 }
@@ -428,6 +431,7 @@ func (c *packSyncController) RefreshNow(ctx context.Context) (bool, releasepack.
 
 	var res releasepack.FetchResult
 	var remoteSegs []treedb.RemoteValueLogSegment
+	var remoteColAssets []treedb.RemoteColumnAsset
 	var closeReaders func()
 	if c.remoteRange {
 		ropts := c.rangeFetchOpts
@@ -439,6 +443,7 @@ func (c *packSyncController) RefreshNow(ctx context.Context) (bool, releasepack.
 		}
 		res = rres.FetchResult
 		remoteSegs = rres.RemoteSegments
+		remoteColAssets = rres.RemoteColumnAssets
 		closeReaders = rres.CloseReaders
 	} else {
 		opts := c.fetchOpts
@@ -470,8 +475,8 @@ func (c *packSyncController) RefreshNow(ctx context.Context) (bool, releasepack.
 	newCfg.Embedding = c.embedCfg
 	var newStore *store.Store
 	var err error
-	if len(remoteSegs) > 0 {
-		newStore, err = store.OpenReadOnlyWithRemoteSegments(newCfg, remoteSegs)
+	if len(remoteSegs) > 0 || len(remoteColAssets) > 0 {
+		newStore, err = store.OpenReadOnlyWithRemoteAssets(newCfg, remoteSegs, remoteColAssets)
 	} else {
 		newStore, err = store.Open(newCfg, true)
 	}

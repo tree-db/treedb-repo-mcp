@@ -41,6 +41,7 @@ type FetchRemoteRangeResult struct {
 	LocalBytesDownloaded int64
 	RemoteSegmentBytes   int64
 	RemoteSegments       []treedb.RemoteValueLogSegment
+	RemoteColumnAssets   []treedb.RemoteColumnAsset
 	RangeReaders         []*HTTPRangeReaderAt
 	SharedBlockCache     *SharedRangeBlockCache
 	DiskBlockCache       *DiskRangeBlockCache
@@ -58,6 +59,7 @@ func (r *FetchRemoteRangeResult) CloseReaders() {
 	}
 	r.RangeReaders = nil
 	r.RemoteSegments = nil
+	r.RemoteColumnAssets = nil
 }
 
 // AggregateRangeStats returns summed HTTP Range telemetry across all segments.
@@ -206,7 +208,7 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 	var remoteEntries []FileEntry
 	var localBytes, remoteBytes int64
 	for _, fe := range m.Files {
-		if IsRemoteValueLogPath(fe.Path) {
+		if IsRemoteRangePath(fe.Path) {
 			remoteEntries = append(remoteEntries, fe)
 			remoteBytes += fe.Bytes
 		} else {
@@ -215,7 +217,7 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 		}
 	}
 	if len(remoteEntries) == 0 {
-		return FetchRemoteRangeResult{}, errors.New("releasepack: manifest has no remote value_vlog/leaf_vlog segments")
+		return FetchRemoteRangeResult{}, errors.New("releasepack: manifest has no remote value_vlog/leaf_vlog/column_assets entries")
 	}
 
 	limit := opts.MaxBytes
@@ -316,6 +318,7 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 	sharedCache := NewSharedRangeBlockCache(opts.CacheBytes)
 	diskCache := NewDiskRangeBlockCache(filepath.Join(genDir, rangeDiskBlocksDirName), opts.DiskCacheBytes)
 	remoteSegs := make([]treedb.RemoteValueLogSegment, 0, len(remoteEntries))
+	var remoteColAssets []treedb.RemoteColumnAsset
 	readers := make([]*HTTPRangeReaderAt, 0, len(remoteEntries))
 	for _, re := range remoteEntries {
 		segURL := baseURL + "/" + strings.TrimLeft(re.Path, "/")
@@ -340,12 +343,22 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 			return FetchRemoteRangeResult{}, err
 		}
 		readers = append(readers, rr)
-		remoteSegs = append(remoteSegs, treedb.RemoteValueLogSegment{
-			Path:   strings.TrimPrefix(re.Path, "treedb/"),
-			Size:   re.Bytes,
-			Reader: rr,
-			Closer: rr,
-		})
+		relPath := strings.TrimPrefix(re.Path, "treedb/")
+		if IsRemoteColumnAssetPath(re.Path) {
+			remoteColAssets = append(remoteColAssets, treedb.RemoteColumnAsset{
+				Path:   relPath,
+				Size:   re.Bytes,
+				Reader: rr,
+				Closer: rr,
+			})
+		} else {
+			remoteSegs = append(remoteSegs, treedb.RemoteValueLogSegment{
+				Path:   relPath,
+				Size:   re.Bytes,
+				Reader: rr,
+				Closer: rr,
+			})
+		}
 	}
 
 	res := FetchRemoteRangeResult{
@@ -364,6 +377,7 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 		LocalBytesDownloaded: localBytes,
 		RemoteSegmentBytes:   remoteBytes,
 		RemoteSegments:       remoteSegs,
+		RemoteColumnAssets:   remoteColAssets,
 		RangeReaders:         readers,
 		SharedBlockCache:     sharedCache,
 		DiskBlockCache:       diskCache,
@@ -523,6 +537,7 @@ func fetchRemoteRangeFromGitHubRelease(ctx context.Context, spec string, opts Fe
 	sharedCache := NewSharedRangeBlockCache(opts.CacheBytes)
 	diskCache := NewDiskRangeBlockCache(filepath.Join(genDir, rangeDiskBlocksDirName), opts.DiskCacheBytes)
 	remoteSegs := make([]treedb.RemoteValueLogSegment, 0, len(m.RemoteSegments))
+	var remoteColAssets []treedb.RemoteColumnAsset
 	readers := make([]*HTTPRangeReaderAt, 0, len(m.RemoteSegments))
 	for _, seg := range m.RemoteSegments {
 		segURL := rel.assetURL(seg.AssetName, token)
@@ -556,12 +571,22 @@ func fetchRemoteRangeFromGitHubRelease(ctx context.Context, spec string, opts Fe
 			return FetchRemoteRangeResult{}, err
 		}
 		readers = append(readers, rr)
-		remoteSegs = append(remoteSegs, treedb.RemoteValueLogSegment{
-			Path:   strings.TrimPrefix(seg.Path, "treedb/"),
-			Size:   seg.Bytes,
-			Reader: rr,
-			Closer: rr,
-		})
+		relPath := strings.TrimPrefix(seg.Path, "treedb/")
+		if IsRemoteColumnAssetPath(seg.Path) {
+			remoteColAssets = append(remoteColAssets, treedb.RemoteColumnAsset{
+				Path:   relPath,
+				Size:   seg.Bytes,
+				Reader: rr,
+				Closer: rr,
+			})
+		} else {
+			remoteSegs = append(remoteSegs, treedb.RemoteValueLogSegment{
+				Path:   relPath,
+				Size:   seg.Bytes,
+				Reader: rr,
+				Closer: rr,
+			})
+		}
 	}
 
 	res := FetchRemoteRangeResult{
@@ -580,6 +605,7 @@ func fetchRemoteRangeFromGitHubRelease(ctx context.Context, spec string, opts Fe
 		LocalBytesDownloaded: m.RemoteIndexArchiveBytes,
 		RemoteSegmentBytes:   remoteBytes,
 		RemoteSegments:       remoteSegs,
+		RemoteColumnAssets:   remoteColAssets,
 		RangeReaders:         readers,
 		SharedBlockCache:     sharedCache,
 		DiskBlockCache:       diskCache,

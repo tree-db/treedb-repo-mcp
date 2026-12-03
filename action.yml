@@ -387,7 +387,7 @@ runs:
                 st = name[len("treedb-index-meta-"):-len(".tar.zst")]
                 if st not in retained_stems:
                     print(name)
-            elif name.startswith("treedb-seg-") and name.endswith(".log"):
+            elif name.startswith("treedb-seg-") and (name.endswith(".log") or name.endswith(".tca")):
                 if not any(name.startswith("treedb-seg-" + st + "-") for st in retained_stems):
                     print(name)
         ' "$ARCHIVE_NAME" "$RETAIN")"
