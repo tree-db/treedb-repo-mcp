@@ -37,3 +37,4 @@ jobs:
           pack-format: physical
           release-tag: treedb-index-latest
           retain-assets: "3"
+          publish-remote-range: "true"
