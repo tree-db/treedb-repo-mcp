@@ -568,3 +568,125 @@ func TestMultiDaemonBackfillWorkerRequeuesWhenActiveStoreNil(t *testing.T) {
 	st, _, _, _, errMsg := mrEmb.EmbedStatus.Snapshot()
 	t.Fatalf("timed out waiting for requeued backfill to finish (status=%q err=%q queue=%v)", st, errMsg, md.BackfillQueueSnapshot())
 }
+
+func TestMultiDaemonRegisterLocalPDFCorpusAndValidation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "base")
+	if err := os.MkdirAll(filepath.Join(baseDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	corpusDir := filepath.Join(tmp, "papers")
+	if err := os.MkdirAll(corpusDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corpusDir, "overview.md"), []byte("# Papers\n\ncorpus_dynamic_mount_token\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	regPath := filepath.Join(tmp, "repos.toml")
+	disableGH := true
+	reg := config.RegistryConfig{
+		SocketPath:        filepath.Join(tmp, "multi.sock"),
+		AllowRepoAdmin:    true,
+		ManagedDataDir:    filepath.Join(tmp, "data"),
+		ManagedMirrorsDir: filepath.Join(tmp, "mirrors"),
+		ControlDBDir:      filepath.Join(tmp, "control"),
+		Repos: []config.RepoEntry{
+			{
+				Name:         "base",
+				Path:         baseDir,
+				DataDir:      filepath.Join(tmp, "data", "base"),
+				Pinned:       true,
+				RepoSettings: config.RepoSettings{DisableGitHub: &disableGH},
+			},
+		},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sockPath, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := NewMultiWithRegistry(regPath, reg, resolved, sockPath, httpAddr, Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer md.Close()
+
+	// Invalid source_kind / pdf_ocr / max_doc_bytes must fail closed.
+	if _, err := md.RegisterRepo(ctx, RegisterRepoRequest{Path: corpusDir, SourceKind: "invalid"}); err == nil {
+		t.Fatalf("expected error for invalid source_kind")
+	}
+	if _, err := md.RegisterRepo(ctx, RegisterRepoRequest{Path: corpusDir, PDFOCR: "bogus"}); err == nil {
+		t.Fatalf("expected error for invalid pdf_ocr")
+	}
+	if _, err := md.RegisterRepo(ctx, RegisterRepoRequest{Path: corpusDir, MaxDocBytes: -1}); err == nil {
+		t.Fatalf("expected error for negative max_doc_bytes")
+	}
+
+	// Valid dynamic corpus registration persists to repos.toml and mounts with PDF config applied.
+	wantPDFs := true
+	res, err := md.RegisterRepo(ctx, RegisterRepoRequest{
+		Path:           corpusDir,
+		Name:           "local-papers",
+		SourceKind:     "corpus",
+		IndexPDFs:      &wantPDFs,
+		MaxDocBytes:    32 << 20,
+		PDFOCR:         "off",
+		WaitLexicalSec: 10,
+	})
+	if err != nil {
+		t.Fatalf("RegisterRepo corpus: %v", err)
+	}
+	if res.SourceKind != config.SourceKindCorpus || !res.IndexPDFs || !res.LexicalReady {
+		t.Fatalf("unexpected RegisterRepoResult: %+v", res)
+	}
+
+	mr, err := md.GetRepo("local-papers")
+	if err != nil {
+		t.Fatalf("GetRepo local-papers: %v", err)
+	}
+	activeCfg := mr.ActiveConfig()
+	if !activeCfg.IsCorpus() || !activeCfg.EffectiveIndexPDFs() || activeCfg.MaxDocBytes != 32<<20 || activeCfg.PDFOCR != "off" {
+		t.Fatalf("unexpected active config: %+v", activeCfg)
+	}
+
+	loaded, err := config.LoadRegistry(regPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry: %v", err)
+	}
+	var entry *config.RepoEntry
+	for i := range loaded.Repos {
+		if loaded.Repos[i].Name == "local-papers" {
+			entry = &loaded.Repos[i]
+			break
+		}
+	}
+	if entry == nil {
+		t.Fatalf("local-papers missing from persisted repos.toml")
+	}
+	if entry.SourceKind != config.SourceKindCorpus || entry.IndexPDFs == nil || !*entry.IndexPDFs || entry.MaxDocBytes != 32<<20 || entry.PDFOCR != "off" {
+		t.Fatalf("persisted entry mismatch: %+v", entry)
+	}
+
+	// Re-registering an already-mounted repo with conflicting PDF/corpus settings must return an error.
+	falseVal := false
+	for name, conflictReq := range map[string]RegisterRepoRequest{
+		"source_kind":   {Path: corpusDir, SourceKind: "git_repo"},
+		"index_pdfs":    {Path: corpusDir, IndexPDFs: &falseVal},
+		"max_doc_bytes": {Path: corpusDir, MaxDocBytes: 64 << 20},
+		"pdf_ocr":       {Path: corpusDir, PDFOCR: "all"},
+	} {
+		if _, err := md.RegisterRepo(ctx, conflictReq); err == nil || !strings.Contains(err.Error(), "conflicts") {
+			t.Fatalf("expected conflict error for %s re-registration, got %v", name, err)
+		}
+	}
+}

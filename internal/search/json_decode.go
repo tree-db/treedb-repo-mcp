@@ -5,6 +5,7 @@ import (
 
 	"github.com/buger/jsonparser"
 
+	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
@@ -153,6 +154,26 @@ func decodeRepoChunkDoc(data []byte, doc *repoChunkDoc) error {
 						doc.Meta.ChunkCount, mErr = jsoncodec.Int(mv, mdt)
 					case "updated_at":
 						doc.Meta.UpdatedAt, mErr = jsoncodec.Int64(mv, mdt)
+					case "media_kind":
+						doc.Meta.MediaKind, mErr = jsoncodec.String(mv, mdt, &scratch)
+					case "start_page":
+						doc.Meta.StartPage, mErr = jsoncodec.Int(mv, mdt)
+					case "end_page":
+						doc.Meta.EndPage, mErr = jsoncodec.Int(mv, mdt)
+					case "page_label":
+						doc.Meta.PageLabel, mErr = jsoncodec.String(mv, mdt, &scratch)
+					case "author":
+						doc.Meta.Author, mErr = jsoncodec.String(mv, mdt, &scratch)
+					case "is_references":
+						doc.Meta.IsReferences, mErr = jsoncodec.Bool(mv, mdt)
+					case "bbox":
+						if mdt == jsonparser.Object {
+							var bb extract.BBox
+							mErr = decodeExtractBBox(mv, &bb, &scratch)
+							if mErr == nil {
+								doc.Meta.BBox = &bb
+							}
+						}
 					}
 					return mErr
 				})
@@ -358,6 +379,12 @@ func DecodeCodeOptions(data []byte, out *CodeOptions) error {
 			out.PathGlob, err = jsoncodec.String(val, dt, &scratch)
 		case "exclude_tests":
 			out.ExcludeTests, err = jsoncodec.Bool(val, dt)
+		case "author":
+			out.Author, err = jsoncodec.String(val, dt, &scratch)
+		case "page_min":
+			out.PageMin, err = jsoncodec.Int(val, dt)
+		case "page_max":
+			out.PageMax, err = jsoncodec.Int(val, dt)
 		case "top_k":
 			out.TopK, err = jsoncodec.Int(val, dt)
 		case "max_chunks_per_file":
@@ -536,6 +563,12 @@ func DecodeUnifiedOptions(data []byte, out *UnifiedOptions) error {
 			out.Fuzzy, err = jsoncodec.String(val, dt, &scratch)
 		case "exclude_bots":
 			out.ExcludeBots, err = jsoncodec.Bool(val, dt)
+		case "author":
+			out.Author, err = jsoncodec.String(val, dt, &scratch)
+		case "page_min":
+			out.PageMin, err = jsoncodec.Int(val, dt)
+		case "page_max":
+			out.PageMax, err = jsoncodec.Int(val, dt)
 		case "top_k":
 			out.TopK, err = jsoncodec.Int(val, dt)
 		case "max_per_parent":
@@ -624,6 +657,145 @@ func DecodeCodeGraphOptions(data []byte, out *CodeGraphOptions) error {
 			out.IncludeTests, err = jsoncodec.BoolPtr(val, dt)
 		case "top_k":
 			out.TopK, err = jsoncodec.Int(val, dt)
+		}
+		return err
+	})
+}
+
+func decodeExtractBBox(data []byte, out *extract.BBox, scratch *[]byte) error {
+	*out = extract.BBox{}
+	return jsoncodec.DecodeObject(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "page":
+			out.Page, err = jsoncodec.Int(val, dt)
+		case "x0":
+			out.X0, err = jsoncodec.Float64(val, dt)
+		case "y0":
+			out.Y0, err = jsoncodec.Float64(val, dt)
+		case "x1":
+			out.X1, err = jsoncodec.Float64(val, dt)
+		case "y1":
+			out.Y1, err = jsoncodec.Float64(val, dt)
+		case "kind":
+			out.Kind, err = jsoncodec.String(val, dt, scratch)
+		}
+		return err
+	})
+}
+
+type storedPageChunkMap struct {
+	PageNum   int
+	PageLabel string
+	ChunkIDs  []string
+	StartLine int
+	EndLine   int
+	StartByte int
+	EndByte   int
+	OCRUsed   bool
+	Complex   bool
+}
+
+type storedDocOutline struct {
+	Path             string
+	DocTitle         string
+	DocAuthor        string
+	PageCount        int
+	ExtractorVersion string
+	ComplexPages     []int
+	Outline          []extract.OutlineNode
+	Pages            []storedPageChunkMap
+}
+
+func decodeStoredDocOutline(data []byte, out *storedDocOutline) error {
+	*out = storedDocOutline{}
+	var scratch []byte
+	return jsoncodec.DecodeObject(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "path":
+			out.Path, err = jsoncodec.String(val, dt, &scratch)
+		case "doc_title":
+			out.DocTitle, err = jsoncodec.String(val, dt, &scratch)
+		case "doc_author":
+			out.DocAuthor, err = jsoncodec.String(val, dt, &scratch)
+		case "page_count":
+			out.PageCount, err = jsoncodec.Int(val, dt)
+		case "extractor_version":
+			out.ExtractorVersion, err = jsoncodec.String(val, dt, &scratch)
+		case "complex_pages":
+			if dt == jsonparser.Array {
+				err = jsoncodec.DecodeArray(val, func(elem []byte, edt jsonparser.ValueType) error {
+					n, nErr := jsoncodec.Int(elem, edt)
+					if nErr != nil {
+						return nErr
+					}
+					out.ComplexPages = append(out.ComplexPages, n)
+					return nil
+				})
+			}
+		case "outline":
+			if dt == jsonparser.Array {
+				err = jsoncodec.DecodeArray(val, func(elem []byte, edt jsonparser.ValueType) error {
+					if edt != jsonparser.Object {
+						return nil
+					}
+					var node extract.OutlineNode
+					if nErr := jsoncodec.DecodeObject(elem, func(k, v []byte, vdt jsonparser.ValueType) error {
+						var fErr error
+						switch string(k) {
+						case "title":
+							node.Title, fErr = jsoncodec.String(v, vdt, &scratch)
+						case "level":
+							node.Level, fErr = jsoncodec.Int(v, vdt)
+						case "page":
+							node.Page, fErr = jsoncodec.Int(v, vdt)
+						}
+						return fErr
+					}); nErr != nil {
+						return nErr
+					}
+					out.Outline = append(out.Outline, node)
+					return nil
+				})
+			}
+		case "pages":
+			if dt == jsonparser.Array {
+				err = jsoncodec.DecodeArray(val, func(elem []byte, edt jsonparser.ValueType) error {
+					if edt != jsonparser.Object {
+						return nil
+					}
+					var pm storedPageChunkMap
+					if pErr := jsoncodec.DecodeObject(elem, func(k, v []byte, vdt jsonparser.ValueType) error {
+						var fErr error
+						switch string(k) {
+						case "page_num":
+							pm.PageNum, fErr = jsoncodec.Int(v, vdt)
+						case "page_label":
+							pm.PageLabel, fErr = jsoncodec.String(v, vdt, &scratch)
+						case "chunk_ids":
+							pm.ChunkIDs, fErr = jsoncodec.StringSlice(v, vdt, &scratch)
+						case "start_line":
+							pm.StartLine, fErr = jsoncodec.Int(v, vdt)
+						case "end_line":
+							pm.EndLine, fErr = jsoncodec.Int(v, vdt)
+						case "start_byte":
+							pm.StartByte, fErr = jsoncodec.Int(v, vdt)
+						case "end_byte":
+							pm.EndByte, fErr = jsoncodec.Int(v, vdt)
+						case "ocr_used":
+							pm.OCRUsed, fErr = jsoncodec.Bool(v, vdt)
+						case "complex":
+							pm.Complex, fErr = jsoncodec.Bool(v, vdt)
+						}
+						return fErr
+					}); pErr != nil {
+						return pErr
+					}
+					out.Pages = append(out.Pages, pm)
+					return nil
+				})
+			}
 		}
 		return err
 	})

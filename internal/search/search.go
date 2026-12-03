@@ -19,6 +19,7 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -38,6 +39,13 @@ type Hit struct {
 	Heading          string                        `json:"heading,omitempty"`
 	StartLine        int                           `json:"start_line,omitempty"`
 	EndLine          int                           `json:"end_line,omitempty"`
+	StartPage        int                           `json:"start_page,omitempty"`
+	EndPage          int                           `json:"end_page,omitempty"`
+	PageLabel        string                        `json:"page_label,omitempty"`
+	BBox             *extract.BBox                 `json:"bbox,omitempty"`
+	DocTitle         string                        `json:"doc_title,omitempty"`
+	MediaKind        string                        `json:"media_kind,omitempty"`
+	IsReferences     bool                          `json:"is_references,omitempty"`
 	ChunkOrdinal     *int                          `json:"chunk_ordinal,omitempty"`
 	ChunkCount       int                           `json:"chunk_count,omitempty"`
 	Number           int                           `json:"number,omitempty"`
@@ -124,6 +132,9 @@ type CodeOptions struct {
 	PathPrefix                 string `json:"path_prefix,omitempty"`
 	PathGlob                   string `json:"path_glob,omitempty"`
 	ExcludeTests               bool   `json:"exclude_tests,omitempty"`
+	Author                     string `json:"author,omitempty"`
+	PageMin                    int    `json:"page_min,omitempty"`
+	PageMax                    int    `json:"page_max,omitempty"`
 	TopK                       int    `json:"top_k,omitempty"`
 	MaxChunksPerFile           int    `json:"max_chunks_per_file,omitempty"`
 	ResponseMode               string `json:"response_mode,omitempty"`     // "compact" (default), "passage", "chunk"
@@ -194,6 +205,9 @@ type UnifiedOptions struct {
 	QueryMode       string   `json:"query_mode,omitempty"`
 	Fuzzy           string   `json:"fuzzy,omitempty"` // "auto" (default), "off", "variants"
 	ExcludeBots     bool     `json:"exclude_bots,omitempty"`
+	Author          string   `json:"author,omitempty"`
+	PageMin         int      `json:"page_min,omitempty"`
+	PageMax         int      `json:"page_max,omitempty"`
 	TopK            int      `json:"top_k,omitempty"`
 	MaxPerParent    int      `json:"max_per_parent,omitempty"`
 	ResponseMode    string   `json:"response_mode,omitempty"`     // "compact" (default), "passage", "chunk"
@@ -1364,6 +1378,19 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			if mode == "vector" {
 				return Response{}, errors.New("commit-pinned ref failed closed: pure vector mode cannot search uncommitted/diffed overlay files without drift; use lexical or hybrid mode")
 			}
+			hasPDFMetaFilter := strings.TrimSpace(opts.Author) != "" || opts.PageMin > 0 || opts.PageMax > 0
+			if hasPDFMetaFilter {
+				if pdfPath, hasChangedPDF := ov.firstChangedPDF(); hasChangedPDF {
+					refLabel := strings.TrimSpace(opts.Ref)
+					if refLabel == "" {
+						refLabel = ov.TargetSHA
+					}
+					return Response{}, fmt.Errorf(
+						"commit-pinned ref failed closed: pdf page/author filters cannot be served for ref %q because PDF %q changed relative to indexed commit %s",
+						refLabel, pdfPath, ov.BaseSHA,
+					)
+				}
+			}
 			baseOpts := opts
 			baseOpts.Ref = ""
 			// Defer content deduplication and archive down-weighting until after
@@ -1395,7 +1422,10 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 				filtered = append(filtered, h)
 			}
 			spec := e.store.TextAnalyzerFor(e.store.RepoChunks)
-			ovHits := e.searchOverlayCode(ov, opts, df, spec, maxPerFile)
+			var ovHits []Hit
+			if strings.TrimSpace(opts.Author) == "" && opts.PageMin <= 0 && opts.PageMax <= 0 {
+				ovHits = e.searchOverlayCode(ov, opts, df, spec, maxPerFile)
+			}
 			if mode == "hybrid" && len(ovHits) > 0 {
 				sort.SliceStable(ovHits, func(i, j int) bool {
 					if ovHits[i].Score != ovHits[j].Score {
@@ -1462,9 +1492,17 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	}
 
 	pathGlob := strings.TrimSpace(opts.PathGlob)
+	if opts.PageMin < 0 || opts.PageMax < 0 {
+		return Response{}, errors.New("page_min and page_max must be >= 0")
+	}
+	if opts.PageMin > 0 && opts.PageMax > 0 && opts.PageMax < opts.PageMin {
+		return Response{}, fmt.Errorf("page_max (%d) must be >= page_min (%d)", opts.PageMax, opts.PageMin)
+	}
+	authorFilter := strings.ToLower(strings.TrimSpace(opts.Author))
+	hasPDFMetaFilter := authorFilter != "" || opts.PageMin > 0 || opts.PageMax > 0
 
-	// Pure lexical with Explain requested and no scalar filter/pathPrefix/pathGlob/excludeTests -> direct SearchText to surface full TextSearchExplain!
-	if mode == "lexical" && opts.Explain && filter == nil && pathPrefix == "" && pathGlob == "" && !opts.ExcludeTests {
+	// Pure lexical with Explain requested and no scalar filter/pathPrefix/pathGlob/excludeTests/PDF meta filter -> direct SearchText to surface full TextSearchExplain!
+	if mode == "lexical" && opts.Explain && filter == nil && pathPrefix == "" && pathGlob == "" && !opts.ExcludeTests && !hasPDFMetaFilter {
 		reqTopK := topK
 		if dedupeContent {
 			reqTopK = dedupeOverfetchTopK(topK)
@@ -1527,8 +1565,16 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	if dedupeContent {
 		reqTopK = max(reqTopK, dedupeOverfetchTopK(topK))
 	}
-	if pathPrefix != "" || pathGlob != "" || opts.ExcludeTests {
+	if pathPrefix != "" || pathGlob != "" || opts.ExcludeTests || hasPDFMetaFilter {
 		reqTopK = max(reqTopK, min(topK*8, 200))
+	}
+	hasPageFilter := opts.PageMin > 0 || opts.PageMax > 0
+	hybridMaxPerParent := maxPerFile
+	if hasPageFilter {
+		// Defer per-file collapse until after page-range post-filtering so
+		// higher-scoring chunks on other pages cannot shadow chunks in [PageMin, PageMax].
+		hybridMaxPerParent = 0
+		reqTopK = max(reqTopK, min(topK*16, 400))
 	}
 	if filter != nil && (mode == "vector" || mode == "hybrid") {
 		// Ordinary filtered vector hybrid is not yet supported in TreeDB; fetch larger
@@ -1580,13 +1626,13 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			efSearch:           vectorEfSearch,
 			rerankCands:        vectorRerankCands,
 			topK:               reqTopK,
-			maxChunksPerParent: maxPerFile,
+			maxChunksPerParent: hybridMaxPerParent,
 		})
 	} else {
 		hOpts := collections.HybridSearchOptions{
 			Context:              ctx,
 			TopK:                 reqTopK,
-			MaxChunksPerParent:   maxPerFile,
+			MaxChunksPerParent:   hybridMaxPerParent,
 			IncludeDocuments:     true,
 			DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx, e.store.RepoChunks),
 			Text: &collections.HybridTextQuery{
@@ -1616,7 +1662,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	hits := decodeRepoHybridResultsWithFormat(repoSpec, hResp.Results, opts.Query, df)
 	omittedPost := 0
 	moreAfterTopK := false
-	if pathPrefix != "" || pathGlob != "" || opts.ExcludeTests || (filter != nil && usedVector) {
+	if pathPrefix != "" || pathGlob != "" || opts.ExcludeTests || hasPDFMetaFilter || (filter != nil && usedVector) {
 		filtered := make([]Hit, 0, len(hits))
 		for _, h := range hits {
 			if pathPrefix != "" && !strings.HasPrefix(h.Path, pathPrefix) {
@@ -1631,6 +1677,18 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 				omittedPost++
 				continue
 			}
+			if authorFilter != "" && !strings.Contains(strings.ToLower(h.Author), authorFilter) {
+				omittedPost++
+				continue
+			}
+			if opts.PageMin > 0 && (h.StartPage <= 0 || max(h.EndPage, h.StartPage) < opts.PageMin) {
+				omittedPost++
+				continue
+			}
+			if opts.PageMax > 0 && (h.StartPage <= 0 || h.StartPage > opts.PageMax) {
+				omittedPost++
+				continue
+			}
 			if filter != nil && usedVector && !hitMatchesCodeOpts(h, e.store.Config(), opts) {
 				omittedPost++
 				continue
@@ -1639,7 +1697,15 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		}
 		hits = filtered
 	}
-	if mode != "vector" {
+	omittedCapExtra := 0
+	if hasPageFilter {
+		var moreAfterCap bool
+		hits, omittedCapExtra, moreAfterCap = collapseCodeHitsDetailed(hits, reqTopK, maxPerFile)
+		if moreAfterCap {
+			moreAfterTopK = true
+		}
+	}
+	if mode != "vector" && !hasPDFMetaFilter {
 		hits = e.boostSingleIdentifierDefs(ctx, opts, hits, max(reqTopK, len(hits)+maxSingleIdentBoost), maxPerFile, repoSpec, df)
 	}
 	hits, omittedDedup, moreAfterFinal := finalizeCodeHits(hits, topK, dedupeContent, df.mode == ResponseModePassage, opts.internalSkipArchivePenalty)
@@ -1659,10 +1725,10 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	if !moreAfterTopK && (hybridTrunc || afterFilter > len(hResp.Results)+collapseRej) {
 		moreAfterTopK = true
 	}
-	if !moreAfterTopK && (pathPrefix != "" || (filter != nil && usedVector)) && len(hResp.Results) >= reqTopK {
+	if !moreAfterTopK && (pathPrefix != "" || hasPDFMetaFilter || (filter != nil && usedVector)) && len(hResp.Results) >= reqTopK {
 		moreAfterTopK = true
 	}
-	resp.Stats = buildResultStats(resp.Hits, cands, collapseRej, omittedPost, moreAfterTopK, budgetHit)
+	resp.Stats = buildResultStats(resp.Hits, cands, collapseRej+omittedCapExtra, omittedPost, moreAfterTopK, budgetHit)
 	if opts.Explain && mode == "lexical" {
 		// Also attach lightweight lexical explain for query terms/path diagnostics
 		// without re-fetching documents.
@@ -2434,6 +2500,12 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 	if _, err := normalizeFuzzyMode(opts.Fuzzy); err != nil {
 		return Response{}, err
 	}
+	if opts.PageMin < 0 || opts.PageMax < 0 {
+		return Response{}, errors.New("page_min and page_max must be >= 0")
+	}
+	if opts.PageMin > 0 && opts.PageMax > 0 && opts.PageMax < opts.PageMin {
+		return Response{}, fmt.Errorf("page_max (%d) must be >= page_min (%d)", opts.PageMax, opts.PageMin)
+	}
 	wantRepo, wantIssues, wantPRs, wantComments := false, false, false, false
 	if len(opts.Sources) == 0 {
 		wantRepo, wantIssues, wantPRs, wantComments = true, true, true, true
@@ -2453,6 +2525,11 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 			}
 		}
 	}
+	if opts.PageMin > 0 || opts.PageMax > 0 {
+		// GitHub issues/PRs/comments do not carry PDF page numbers; exclude them
+		// whenever page_min or page_max is requested, even when explicitly listed in sources.
+		wantIssues, wantPRs, wantComments = false, false, false
+	}
 	maxPerParent := opts.MaxPerParent
 	if maxPerParent <= 0 {
 		maxPerParent = 2
@@ -2469,6 +2546,14 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 		}
 		if mode == "vector" && !ov.isFastPath() {
 			return Response{}, errors.New("commit-pinned ref failed closed: pure vector mode cannot search uncommitted/diffed overlay files without drift; use lexical or hybrid mode")
+		}
+		if !ov.isFastPath() && (strings.TrimSpace(opts.Author) != "" || opts.PageMin > 0 || opts.PageMax > 0) {
+			if pdfPath, hasChangedPDF := ov.firstChangedPDF(); hasChangedPDF {
+				return Response{}, fmt.Errorf(
+					"commit-pinned ref failed closed: pdf page/author filters cannot be served for ref %q because PDF %q changed relative to indexed commit %s",
+					strings.TrimSpace(opts.Ref), pdfPath, ov.BaseSHA,
+				)
+			}
 		}
 		pinnedOverlay = ov
 	}
@@ -2571,6 +2656,9 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 				Operator:         opts.Operator,
 				QueryMode:        opts.QueryMode,
 				Fuzzy:            opts.Fuzzy,
+				Author:           opts.Author,
+				PageMin:          opts.PageMin,
+				PageMax:          opts.PageMax,
 				TopK:             topK,
 				MaxChunksPerFile: maxPerParent,
 				ResponseMode:     df.mode,
@@ -2595,6 +2683,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 				Operator:        opts.Operator,
 				QueryMode:       opts.QueryMode,
 				Fuzzy:           opts.Fuzzy,
+				Author:          opts.Author,
 				ExcludeBots:     opts.ExcludeBots,
 				TopK:            topK,
 				MaxPerThread:    maxPerParent,
@@ -2628,27 +2717,82 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 	return resp, nil
 }
 
+// DefaultPDFPageSliceCap limits default page-range slices returned by
+// GetFileContextWithOptions unless Full is true.
+const DefaultPDFPageSliceCap = 10
+
 // FileChunkView is returned by GetFileContext.
 type FileChunkView struct {
-	Path         string `json:"path,omitempty"`
-	ChunkOrdinal int    `json:"chunk_ordinal"`
-	ChunkCount   int    `json:"chunk_count"`
-	Heading      string `json:"heading,omitempty"`
-	StartLine    int    `json:"start_line"`
-	EndLine      int    `json:"end_line"`
-	Body         string `json:"body"`
+	Path         string        `json:"path,omitempty"`
+	ChunkOrdinal int           `json:"chunk_ordinal"`
+	ChunkCount   int           `json:"chunk_count"`
+	Heading      string        `json:"heading,omitempty"`
+	StartLine    int           `json:"start_line"`
+	EndLine      int           `json:"end_line"`
+	StartPage    int           `json:"start_page,omitempty"`
+	EndPage      int           `json:"end_page,omitempty"`
+	PageLabel    string        `json:"page_label,omitempty"`
+	BBox         *extract.BBox `json:"bbox,omitempty"`
+	MediaKind    string        `json:"media_kind,omitempty"`
+	IsReferences bool          `json:"is_references,omitempty"`
+	Body         string        `json:"body"`
 }
 
-// FileContextResponse is returned by GetFileContextDetailed and the MCP
-// get_file_context tool. It distinguishes indexed files from excluded, missing,
-// and not-yet-indexed paths.
+// PageChunkSummary summarizes one indexed PDF page inside DocOutlineView.
+type PageChunkSummary struct {
+	PageNum    int    `json:"page_num"`
+	PageLabel  string `json:"page_label,omitempty"`
+	FirstChunk string `json:"first_chunk,omitempty"`
+	LastChunk  string `json:"last_chunk,omitempty"`
+	ChunkCount int    `json:"chunk_count,omitempty"`
+	StartLine  int    `json:"start_line,omitempty"`
+	EndLine    int    `json:"end_line,omitempty"`
+	OCRUsed    bool   `json:"ocr_used,omitempty"`
+	Complex    bool   `json:"complex,omitempty"`
+}
+
+// DocOutlineView is the O(1) PDF table-of-contents and page-map summary served
+// directly from TreeDB's doc_outlines collection.
+type DocOutlineView struct {
+	DocTitle         string                `json:"doc_title,omitempty"`
+	DocAuthor        string                `json:"doc_author,omitempty"`
+	PageCount        int                   `json:"page_count"`
+	ExtractorVersion string                `json:"extractor_version,omitempty"`
+	ComplexPages     []int                 `json:"complex_pages,omitempty"`
+	Outline          []extract.OutlineNode `json:"outline,omitempty"`
+	Pages            []PageChunkSummary    `json:"pages,omitempty"`
+}
+
+// FileContextOptions configures GetFileContextWithOptions for both code files
+// (line/chunk slicing) and PDF documents (O(1) doc_outlines outline & page slicing).
+type FileContextOptions struct {
+	Path         string `json:"path"`
+	Ref          string `json:"ref,omitempty"`
+	ChunkOrdinal *int   `json:"chunk_ordinal,omitempty"`
+	StartLine    int    `json:"start_line,omitempty"`
+	EndLine      int    `json:"end_line,omitempty"`
+	StartPage    int    `json:"start_page,omitempty"`
+	EndPage      int    `json:"end_page,omitempty"`
+	Outline      bool   `json:"outline,omitempty"`
+	Full         bool   `json:"full,omitempty"`
+}
+
+// FileContextResponse is returned by GetFileContextDetailed, GetFileContextWithOptions,
+// and the MCP get_file_context tool. It distinguishes indexed files from excluded,
+// missing, and not-yet-indexed paths.
 type FileContextResponse struct {
-	Path       string          `json:"path"`
-	Status     string          `json:"status"`                // "indexed", "excluded", "not_found", "unindexed"
-	SkipReason string          `json:"skip_reason,omitempty"` // e.g. "excluded_extension", "too_large", "empty_or_binary", "not_found", "not_indexed_yet"
-	Detail     string          `json:"detail,omitempty"`
-	Snapshot   *SnapshotInfo   `json:"snapshot,omitempty"`
-	Chunks     []FileChunkView `json:"chunks"`
+	Path         string          `json:"path"`
+	Status       string          `json:"status"`                // "indexed", "excluded", "not_found", "unindexed"
+	SkipReason   string          `json:"skip_reason,omitempty"` // e.g. "excluded_extension", "too_large", "empty_or_binary", "not_found", "not_indexed_yet"
+	Detail       string          `json:"detail,omitempty"`
+	Snapshot     *SnapshotInfo   `json:"snapshot,omitempty"`
+	Outline      *DocOutlineView `json:"outline,omitempty"`
+	PageCount    int             `json:"page_count,omitempty"`
+	StartPage    int             `json:"start_page,omitempty"`
+	EndPage      int             `json:"end_page,omitempty"`
+	ComplexPages []int           `json:"complex_pages,omitempty"`
+	Notes        []string        `json:"notes,omitempty"`
+	Chunks       []FileChunkView `json:"chunks"`
 }
 
 // MaxFileContextBatch is the maximum number of paths supported by GetFilesContextAtRef.
@@ -3355,29 +3499,444 @@ func (e *Engine) GetFileContextAtRef(ctx context.Context, path, ref string, ordi
 	return FileContextResponse{}, errors.New("commit-pinned ref failed closed: unable to obtain stable base snapshot")
 }
 
-// GetFileContextDetailed returns indexed chunks for path along with snapshot
-// identity and explicit status/skip_reason when no chunks are stored.
-func (e *Engine) GetFileContextDetailed(path string, ordinal int, startLine, endLine int) (FileContextResponse, error) {
-	trimmed := strings.TrimSpace(path)
-	resp := FileContextResponse{
-		Path:     trimmed,
-		Snapshot: e.currentSnapshot(),
-		Chunks:   []FileChunkView{},
+// isPDFPath reports whether path has a .pdf extension (case-insensitive).
+func isPDFPath(p string) bool {
+	return strings.EqualFold(filepath.Ext(strings.TrimSpace(p)), ".pdf")
+}
+
+func (e *Engine) lookupDocOutline(lookupPath, trimmed string) (string, *storedDocOutline, bool, error) {
+	if e == nil || e.store == nil || e.store.DocOutlines == nil {
+		return lookupPath, nil, false, nil
 	}
+	raw, err := doccodec.GetJSON(e.store.DocOutlines, []byte(store.EncodeParentID(lookupPath)))
+	resolved := lookupPath
+	if (err != nil || len(raw) == 0) && lookupPath != trimmed {
+		if raw2, err2 := doccodec.GetJSON(e.store.DocOutlines, []byte(store.EncodeParentID(trimmed))); err2 == nil && len(raw2) > 0 {
+			raw = raw2
+			err = nil
+			resolved = trimmed
+		}
+	}
+	if err != nil {
+		return resolved, nil, false, err
+	}
+	if len(raw) == 0 {
+		return resolved, nil, false, nil
+	}
+	var rec storedDocOutline
+	if err := decodeStoredDocOutline(raw, &rec); err != nil {
+		return resolved, nil, false, err
+	}
+	if rec.Path != "" {
+		resolved = rec.Path
+	}
+	return resolved, &rec, true, nil
+}
+
+func buildDocOutlineView(rec *storedDocOutline) (*DocOutlineView, []int) {
+	if rec == nil {
+		return nil, nil
+	}
+	pages := make([]PageChunkSummary, 0, len(rec.Pages))
+	complexSet := make(map[int]struct{}, len(rec.ComplexPages))
+	var complexPages []int
+	for _, cp := range rec.ComplexPages {
+		if cp > 0 {
+			if _, ok := complexSet[cp]; !ok {
+				complexSet[cp] = struct{}{}
+				complexPages = append(complexPages, cp)
+			}
+		}
+	}
+	for _, pm := range rec.Pages {
+		sum := PageChunkSummary{
+			PageNum:    pm.PageNum,
+			PageLabel:  pm.PageLabel,
+			ChunkCount: len(pm.ChunkIDs),
+			StartLine:  pm.StartLine,
+			EndLine:    pm.EndLine,
+			OCRUsed:    pm.OCRUsed,
+			Complex:    pm.Complex,
+		}
+		if len(pm.ChunkIDs) > 0 {
+			sum.FirstChunk = pm.ChunkIDs[0]
+			sum.LastChunk = pm.ChunkIDs[len(pm.ChunkIDs)-1]
+		}
+		if pm.Complex && pm.PageNum > 0 {
+			if _, ok := complexSet[pm.PageNum]; !ok {
+				complexSet[pm.PageNum] = struct{}{}
+				complexPages = append(complexPages, pm.PageNum)
+			}
+		}
+		pages = append(pages, sum)
+	}
+	sort.Ints(complexPages)
+	outlineNodes := make([]extract.OutlineNode, len(rec.Outline))
+	copy(outlineNodes, rec.Outline)
+	return &DocOutlineView{
+		DocTitle:         rec.DocTitle,
+		DocAuthor:        rec.DocAuthor,
+		PageCount:        rec.PageCount,
+		ExtractorVersion: rec.ExtractorVersion,
+		ComplexPages:     complexPages,
+		Outline:          outlineNodes,
+		Pages:            pages,
+	}, complexPages
+}
+
+// selectChunkIDsForPageRange extracts the exact deduplicated chunk IDs covering
+// [startPage, endPage] directly from a doc_outlines record in O(1) TreeDB reads
+// (no repo_chunks prefix scan required).
+func selectChunkIDsForPageRange(rec *storedDocOutline, startPage, endPage int) [][]byte {
+	if rec == nil || len(rec.Pages) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var ids [][]byte
+	// Binary search to first page >= startPage when Pages is sorted.
+	lo := sort.Search(len(rec.Pages), func(i int) bool {
+		return rec.Pages[i].PageNum >= startPage
+	})
+	for i := lo; i < len(rec.Pages); i++ {
+		pm := rec.Pages[i]
+		if pm.PageNum > endPage {
+			break
+		}
+		for _, cid := range pm.ChunkIDs {
+			if _, dup := seen[cid]; dup {
+				continue
+			}
+			seen[cid] = struct{}{}
+			ids = append(ids, []byte(cid))
+		}
+	}
+	return ids
+}
+
+func fetchChunksByIDs(ctx context.Context, col *collections.Collection, wantedIDs [][]byte) ([]FileChunkView, error) {
+	if len(wantedIDs) == 0 {
+		return []FileChunkView{}, nil
+	}
+	view, err := col.OpenCollectionReadView()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = view.Close() }()
+	fetched, _, err := fetchProjectedDocsFromView(ctx, col, view, wantedIDs)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FileChunkView, 0, len(fetched))
+	for _, r := range fetched {
+		if !r.Found || len(r.Document) == 0 {
+			continue
+		}
+		var doc repoChunkDoc
+		if err := decodeRepoChunkDoc(r.Document, &doc); err != nil {
+			continue
+		}
+		out = append(out, fileChunkViewFromDoc(doc))
+	}
+	return out, nil
+}
+
+func fileChunkViewFromDoc(doc repoChunkDoc) FileChunkView {
+	return FileChunkView{
+		Path:         doc.Path,
+		ChunkOrdinal: doc.ChunkOrdinal,
+		ChunkCount:   doc.Meta.ChunkCount,
+		Heading:      doc.Heading,
+		StartLine:    doc.Meta.StartLine,
+		EndLine:      doc.Meta.EndLine,
+		StartPage:    doc.Meta.StartPage,
+		EndPage:      doc.Meta.EndPage,
+		PageLabel:    doc.Meta.PageLabel,
+		BBox:         doc.Meta.BBox,
+		MediaKind:    doc.Meta.MediaKind,
+		IsReferences: doc.Meta.IsReferences,
+		Body:         doc.Body,
+	}
+}
+
+// GetFileContextWithOptions returns indexed chunks, PDF outlines, and/or O(1)
+// page-range slices strictly from TreeDB (compatible with zero-clone --pack).
+func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContextOptions) (FileContextResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if opts.StartLine < 0 || opts.EndLine < 0 {
+		return FileContextResponse{}, errors.New("start_line and end_line must be >= 0")
+	}
+	if opts.StartLine > 0 && opts.EndLine > 0 && opts.EndLine < opts.StartLine {
+		return FileContextResponse{}, fmt.Errorf("end_line (%d) must be >= start_line (%d)", opts.EndLine, opts.StartLine)
+	}
+	if opts.StartPage < 0 || opts.EndPage < 0 {
+		return FileContextResponse{}, errors.New("start_page and end_page must be >= 0")
+	}
+	if opts.StartPage > 0 && opts.EndPage > 0 && opts.EndPage < opts.StartPage {
+		return FileContextResponse{}, fmt.Errorf("end_page (%d) must be >= start_page (%d)", opts.EndPage, opts.StartPage)
+	}
+	if opts.ChunkOrdinal != nil && *opts.ChunkOrdinal < 0 {
+		return FileContextResponse{}, errors.New("chunk_ordinal must be >= 0")
+	}
+
+	trimmed := strings.TrimSpace(opts.Path)
 	lookupPath := trimmed
 	if norm, ok := normalizeSafeRelPath(trimmed); ok {
 		lookupPath = norm
+	}
+
+	hasExplicitLine := opts.StartLine > 0 || opts.EndLine > 0
+	hasExplicitPage := opts.StartPage > 0 || opts.EndPage > 0
+	hasExplicitOrdinal := opts.ChunkOrdinal != nil
+	pdfPath := isPDFPath(lookupPath)
+	trimmedRef := strings.TrimSpace(opts.Ref)
+
+	// If commit-pinned ref is requested and no PDF-only feature is requested, delegate directly.
+	if trimmedRef != "" && !opts.Outline && !hasExplicitPage && !pdfPath {
+		ord := -1
+		if opts.ChunkOrdinal != nil {
+			ord = *opts.ChunkOrdinal
+		}
+		return e.GetFileContextAtRef(ctx, opts.Path, opts.Ref, ord, opts.StartLine, opts.EndLine)
+	}
+
+	// Honor commit-pinned ref BEFORE any PDF outline/page fast path: validate ref,
+	// fail closed if the PDF differs from indexed HEAD, and verify base stability.
+	var pinnedOv *commitOverlay
+	if trimmedRef != "" {
+		ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
+		if ovErr != nil {
+			return FileContextResponse{}, ovErr
+		}
+		if !ov.isFastPath() {
+			if _, changed := ov.Files[lookupPath]; changed {
+				return FileContextResponse{}, fmt.Errorf(
+					"commit-pinned ref %q failed closed: PDF outline/page context is unavailable because %q differs from indexed HEAD %s",
+					trimmedRef, lookupPath, ov.BaseSHA,
+				)
+			}
+		}
+		pinnedOv = ov
+	}
+
+	var savedOutline *DocOutlineView
+	var savedPageCount int
+	var savedComplexPages []int
+
+	finalizeRef := func(resp FileContextResponse) (FileContextResponse, error) {
+		if pinnedOv == nil {
+			return resp, nil
+		}
+		if resp.Status == "indexed" && (pdfPath || isPDFPath(resp.Path) || savedOutline != nil || resp.Outline != nil) {
+			verifyPath := resp.Path
+			if norm, ok := normalizeSafeRelPath(verifyPath); ok {
+				verifyPath = norm
+			}
+			if verifyErr := e.verifyIndexedPDFMatchesCommit(ctx, trimmedRef, pinnedOv.TargetSHA, verifyPath); verifyErr != nil {
+				return FileContextResponse{}, verifyErr
+			}
+		}
+		if !e.verifyOverlayBaseStable(pinnedOv) {
+			return FileContextResponse{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
+		}
+		resp.Snapshot = pinnedOv.stampSnapshot(resp.Snapshot)
+		return resp, nil
+	}
+
+	// Fast O(1) doc_outlines path for PDFs, outline requests, or page-range slices.
+	if opts.Outline || hasExplicitPage || (pdfPath && !hasExplicitLine && !hasExplicitOrdinal && !opts.Full) {
+		resolvedPath, rec, hasOutline, err := e.lookupDocOutline(lookupPath, trimmed)
+		if err != nil {
+			return FileContextResponse{}, err
+		}
+		if hasOutline && rec != nil {
+			outlineView, complexPages := buildDocOutlineView(rec)
+			if opts.Outline {
+				savedOutline = outlineView
+			}
+			savedPageCount = rec.PageCount
+			savedComplexPages = complexPages
+			resp := FileContextResponse{
+				Path:         resolvedPath,
+				Status:       "indexed",
+				Snapshot:     e.currentSnapshot(),
+				PageCount:    rec.PageCount,
+				ComplexPages: complexPages,
+				Chunks:       []FileChunkView{},
+			}
+
+			// Pure outline request without page/line/chunk/full args: O(1) read, zero chunk fetches.
+			if opts.Outline && !hasExplicitPage && !hasExplicitLine && !hasExplicitOrdinal && !opts.Full {
+				resp.Outline = outlineView
+				return finalizeRef(resp)
+			}
+
+			// Smart PDF default (no explicit line/page/chunk/full): return outline + pages 1..2.
+			smartDefault := pdfPath && !opts.Outline && !hasExplicitPage && !hasExplicitLine && !hasExplicitOrdinal && !opts.Full
+			if opts.Outline || smartDefault {
+				resp.Outline = outlineView
+			}
+
+			if smartDefault || hasExplicitPage {
+				startP := opts.StartPage
+				endP := opts.EndPage
+				if smartDefault {
+					startP = 1
+					endP = 2
+					if rec.PageCount > 0 && endP > rec.PageCount {
+						endP = rec.PageCount
+					}
+				} else {
+					if startP == 0 {
+						startP = 1
+					}
+					if endP == 0 {
+						endP = startP
+					}
+					if rec.PageCount > 0 && endP > rec.PageCount {
+						endP = rec.PageCount
+					}
+					if !opts.Full && endP >= startP && endP-startP+1 > DefaultPDFPageSliceCap {
+						endP = startP + DefaultPDFPageSliceCap - 1
+						resp.Notes = append(resp.Notes, fmt.Sprintf("page range clamped to %d pages; pass full=true to fetch more", DefaultPDFPageSliceCap))
+					}
+				}
+				wantedIDs := selectChunkIDsForPageRange(rec, startP, endP)
+				chunks, err := fetchChunksByIDs(ctx, e.store.RepoChunks, wantedIDs)
+				if err != nil {
+					return FileContextResponse{}, err
+				}
+				resp.StartPage = startP
+				resp.EndPage = endP
+				resp.Chunks = chunks
+				if len(chunks) == 0 {
+					resp.Detail = fmt.Sprintf("document is indexed (%d pages) but no chunks match pages %d..%d", rec.PageCount, startP, endP)
+				}
+				return finalizeRef(resp)
+			}
+		} else if hasExplicitPage || opts.Outline {
+			// Fallback for stores without doc_outlines (or non-PDF paths): read chunks from RepoChunks.
+			view, err := e.store.RepoChunks.OpenCollectionReadView()
+			if err != nil {
+				return FileContextResponse{}, err
+			}
+			resolvedPath, allChunks, found, err := readFileContextFromView(ctx, e.store.RepoChunks, view, lookupPath, trimmed, -1, 0, 0)
+			_ = view.Close()
+			if err != nil {
+				return FileContextResponse{}, err
+			}
+			if !found {
+				if pinnedOv != nil {
+					cfg := e.store.Config()
+					status, skipReason, detail := classifyCommitPath(ctx, cfg, cfg.RepoDir, pinnedOv.TargetSHA, lookupPath)
+					return finalizeRef(FileContextResponse{
+						Path:       lookupPath,
+						Status:     status,
+						SkipReason: skipReason,
+						Detail:     detail,
+						Snapshot:   e.currentSnapshot(),
+						Chunks:     []FileChunkView{},
+					})
+				}
+				status, skipReason, detail := classifyUnindexedFileWithStore(e.store, e.store.Config(), trimmed)
+				return FileContextResponse{
+					Path:       trimmed,
+					Status:     status,
+					SkipReason: skipReason,
+					Detail:     detail,
+					Snapshot:   e.currentSnapshot(),
+					Chunks:     []FileChunkView{},
+				}, nil
+			}
+			resp := FileContextResponse{
+				Path:     resolvedPath,
+				Status:   "indexed",
+				Snapshot: e.currentSnapshot(),
+				Chunks:   []FileChunkView{},
+			}
+			if opts.Outline && !hasExplicitPage {
+				resp.Detail = "no persisted doc_outline found for this path"
+				return finalizeRef(resp)
+			}
+			startP := opts.StartPage
+			if startP == 0 {
+				startP = 1
+			}
+			endP := opts.EndPage
+			if endP == 0 {
+				endP = startP
+			}
+			if !opts.Full && endP-startP+1 > DefaultPDFPageSliceCap {
+				endP = startP + DefaultPDFPageSliceCap - 1
+				resp.Notes = append(resp.Notes, fmt.Sprintf("page range clamped to %d pages; pass full=true to fetch more", DefaultPDFPageSliceCap))
+			}
+			var filtered []FileChunkView
+			for _, ch := range allChunks {
+				if ch.StartPage <= 0 {
+					continue
+				}
+				chEnd := max(ch.EndPage, ch.StartPage)
+				if chEnd < startP || ch.StartPage > endP {
+					continue
+				}
+				filtered = append(filtered, ch)
+			}
+			resp.StartPage = startP
+			resp.EndPage = endP
+			resp.Chunks = filtered
+			if len(filtered) == 0 {
+				resp.Detail = fmt.Sprintf("file is indexed but no chunks match pages %d..%d", startP, endP)
+			}
+			return finalizeRef(resp)
+		}
+	}
+
+	// Standard line/ordinal/full path (preserving any Outline/PageCount/ComplexPages resolved above).
+	ordinal := -1
+	if opts.ChunkOrdinal != nil {
+		ordinal = *opts.ChunkOrdinal
+	}
+	if trimmedRef != "" && pinnedOv == nil {
+		resp, err := e.GetFileContextAtRef(ctx, opts.Path, opts.Ref, ordinal, opts.StartLine, opts.EndLine)
+		if err != nil {
+			return FileContextResponse{}, err
+		}
+		if savedOutline != nil {
+			resp.Outline = savedOutline
+		}
+		if savedPageCount > 0 && resp.PageCount == 0 {
+			resp.PageCount = savedPageCount
+		}
+		if len(savedComplexPages) > 0 && len(resp.ComplexPages) == 0 {
+			resp.ComplexPages = savedComplexPages
+		}
+		return resp, nil
+	}
+	resp := FileContextResponse{
+		Path:         trimmed,
+		Snapshot:     e.currentSnapshot(),
+		Outline:      savedOutline,
+		PageCount:    savedPageCount,
+		ComplexPages: savedComplexPages,
+		Chunks:       []FileChunkView{},
 	}
 	view, err := e.store.RepoChunks.OpenCollectionReadView()
 	if err != nil {
 		return FileContextResponse{}, err
 	}
-	resolvedPath, chunks, found, err := readFileContextFromView(context.Background(), e.store.RepoChunks, view, lookupPath, trimmed, ordinal, startLine, endLine)
+	resolvedPath, chunks, found, err := readFileContextFromView(ctx, e.store.RepoChunks, view, lookupPath, trimmed, ordinal, opts.StartLine, opts.EndLine)
 	_ = view.Close()
 	if err != nil {
 		return FileContextResponse{}, err
 	}
 	if !found {
+		if pinnedOv != nil {
+			cfg := e.store.Config()
+			resp.Path = lookupPath
+			resp.Status, resp.SkipReason, resp.Detail = classifyCommitPath(ctx, cfg, cfg.RepoDir, pinnedOv.TargetSHA, lookupPath)
+			return finalizeRef(resp)
+		}
 		resp.Status, resp.SkipReason, resp.Detail = classifyUnindexedFileWithStore(e.store, e.store.Config(), trimmed)
 		return resp, nil
 	}
@@ -3387,7 +3946,24 @@ func (e *Engine) GetFileContextDetailed(path string, ordinal int, startLine, end
 	if len(chunks) == 0 {
 		resp.Detail = "file is indexed but no chunks match the requested ordinal or line range"
 	}
-	return resp, nil
+	return finalizeRef(resp)
+}
+
+// GetFileContextDetailed returns indexed chunks for path along with snapshot
+// identity and explicit status/skip_reason when no chunks are stored.
+// When called on an indexed PDF with ordinal < 0 and startLine == endLine == 0,
+// returns the smart PDF default (document outline + pages 1..2).
+func (e *Engine) GetFileContextDetailed(path string, ordinal int, startLine, endLine int) (FileContextResponse, error) {
+	opts := FileContextOptions{
+		Path:      path,
+		StartLine: startLine,
+		EndLine:   endLine,
+	}
+	if ordinal >= 0 {
+		o := ordinal
+		opts.ChunkOrdinal = &o
+	}
+	return e.GetFileContextWithOptions(context.Background(), opts)
 }
 
 func readFileContextFromView(ctx context.Context, col *collections.Collection, view *collections.CollectionReadView, lookupPath, trimmed string, ordinal, startLine, endLine int) (string, []FileChunkView, bool, error) {
@@ -3431,15 +4007,7 @@ func readFileContextFromView(ctx context.Context, col *collections.Collection, v
 		if endLine > 0 && doc.Meta.StartLine > endLine {
 			continue
 		}
-		out = append(out, FileChunkView{
-			Path:         doc.Path,
-			ChunkOrdinal: doc.ChunkOrdinal,
-			ChunkCount:   doc.Meta.ChunkCount,
-			Heading:      doc.Heading,
-			StartLine:    doc.Meta.StartLine,
-			EndLine:      doc.Meta.EndLine,
-			Body:         doc.Body,
-		})
+		out = append(out, fileChunkViewFromDoc(doc))
 	}
 	if ordinal < 0 && (startLine > 0 || endLine > 0) && len(out) > 0 {
 		content, actualStart, actualEnd := sliceStitchedChunksToRange(out, startLine, endLine)
@@ -3457,8 +4025,21 @@ func readFileContextFromView(ctx context.Context, col *collections.Collection, v
 
 // GetFileContext returns stored chunk(s) for a repo path, optionally filtered by
 // ordinal (with ±neighbor expansion) or overlapping [startLine, endLine].
+// Legacy chunk-only callers with ordinal < 0 and startLine <= 0 && endLine <= 0
+// receive all indexed chunks (including full PDFs) rather than smart-default truncation.
 func (e *Engine) GetFileContext(path string, ordinal int, startLine, endLine int) ([]FileChunkView, error) {
-	resp, err := e.GetFileContextDetailed(path, ordinal, startLine, endLine)
+	opts := FileContextOptions{
+		Path:      path,
+		StartLine: startLine,
+		EndLine:   endLine,
+	}
+	if ordinal >= 0 {
+		o := ordinal
+		opts.ChunkOrdinal = &o
+	} else if startLine <= 0 && endLine <= 0 {
+		opts.Full = true
+	}
+	resp, err := e.GetFileContextWithOptions(context.Background(), opts)
 	if err != nil {
 		return nil, err
 	}
@@ -3717,15 +4298,41 @@ type repoChunkDoc struct {
 	ChunkParent  string `json:"chunk_parent"`
 	ChunkOrdinal int    `json:"chunk_ordinal"`
 	Meta         struct {
-		TopDir     string `json:"top_dir"`
-		SubDir     string `json:"sub_dir"`
-		Ext        string `json:"ext"`
-		Lang       string `json:"lang"`
-		StartLine  int    `json:"start_line"`
-		EndLine    int    `json:"end_line"`
-		ChunkCount int    `json:"chunk_count"`
-		UpdatedAt  int64  `json:"updated_at"`
+		TopDir       string        `json:"top_dir"`
+		SubDir       string        `json:"sub_dir"`
+		Ext          string        `json:"ext"`
+		Lang         string        `json:"lang"`
+		StartLine    int           `json:"start_line"`
+		EndLine      int           `json:"end_line"`
+		ChunkCount   int           `json:"chunk_count"`
+		UpdatedAt    int64         `json:"updated_at"`
+		MediaKind    string        `json:"media_kind,omitempty"`
+		StartPage    int           `json:"start_page,omitempty"`
+		EndPage      int           `json:"end_page,omitempty"`
+		PageLabel    string        `json:"page_label,omitempty"`
+		BBox         *extract.BBox `json:"bbox,omitempty"`
+		Author       string        `json:"author,omitempty"`
+		IsReferences bool          `json:"is_references,omitempty"`
 	} `json:"meta"`
+}
+
+func populateRepoHitPDFMeta(h *Hit, d *repoChunkDoc) {
+	if h == nil || d == nil {
+		return
+	}
+	if d.Meta.MediaKind == "" && d.Meta.StartPage == 0 && d.Meta.EndPage == 0 && d.Meta.Author == "" && !d.Meta.IsReferences && d.Meta.BBox == nil {
+		return
+	}
+	h.MediaKind = d.Meta.MediaKind
+	h.StartPage = d.Meta.StartPage
+	h.EndPage = d.Meta.EndPage
+	h.PageLabel = d.Meta.PageLabel
+	h.BBox = d.Meta.BBox
+	h.Author = d.Meta.Author
+	h.IsReferences = d.Meta.IsReferences
+	if d.Meta.MediaKind == "pdf" || d.Meta.StartPage > 0 {
+		h.DocTitle = d.Title
+	}
 }
 
 type ghItemDoc struct {
@@ -3826,6 +4433,7 @@ func decodeRepoHybridResultsWithFormat(spec store.TextAnalyzerSpec, results []co
 		if strings.TrimSpace(d.Body) != "" {
 			h.contentHash = contentBodyHash(d.Body)
 		}
+		populateRepoHitPDFMeta(&h, &d)
 		applyHitBodyFormat(&h, d.Body, d.Meta.StartLine, d.Path, query, spec, df)
 		out = append(out, h)
 	}
@@ -3863,6 +4471,7 @@ func decodeRepoTextResultsWithFormat(spec store.TextAnalyzerSpec, results []coll
 		if strings.TrimSpace(d.Body) != "" {
 			h.contentHash = contentBodyHash(d.Body)
 		}
+		populateRepoHitPDFMeta(&h, &d)
 		applyHitBodyFormat(&h, d.Body, d.Meta.StartLine, d.Path, query, spec, df)
 		if (df.mode != ResponseModePassage || df.explain) && len(h.MatchedTerms) == 0 {
 			h.MatchedTerms = r.MatchedTerms
@@ -4194,11 +4803,18 @@ func (c *phraseCollector) add(h Hit, body string, fields []struct{ name, text st
 			}
 		}
 		if ex := extractPhraseLocationLines(body, startLine, h.MatchLine, h.MatchEndLine, c.opts.Phrase, locationsMaxExcerptRune); ex != "" {
+			if prefix := formatPDFHitPrefix(&h); prefix != "" && !strings.HasPrefix(ex, prefix) {
+				ex = prefix + " " + ex
+			}
 			h.MatchExcerpt = ex
 		} else {
 			applyHitBodyFormat(&h, body, startLine, h.Path, c.opts.Phrase, c.spec, c.df)
 			if h.MatchExcerpt == "" && info.matchExcerpt != "" {
-				h.MatchExcerpt = info.matchExcerpt
+				ex := info.matchExcerpt
+				if prefix := formatPDFHitPrefix(&h); prefix != "" && !strings.HasPrefix(ex, prefix) {
+					ex = prefix + " " + ex
+				}
+				h.MatchExcerpt = ex
 			}
 		}
 		h.Snippet = ""
@@ -4283,7 +4899,7 @@ func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult) 
 			{name: "title", text: d.Title},
 			{name: "path", text: d.Path},
 		}
-		return Hit{
+		h := Hit{
 			ID:           string(r.ID),
 			Source:       "repo",
 			Rank:         r.Rank,
@@ -4300,7 +4916,9 @@ func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult) 
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
 			TextMatches:  tm,
-		}, d.Body, fields, d.Meta.StartLine, true
+		}
+		populateRepoHitPDFMeta(&h, &d)
+		return h, d.Body, fields, d.Meta.StartLine, true
 	case store.ColGHItems:
 		var d ghItemDoc
 		if decodeGHItemDoc(r.Document, &d) != nil {
@@ -4379,7 +4997,7 @@ func decodeOneTextPhraseDoc(colName string, r collections.TextSearchResult) (Hit
 			{name: "title", text: d.Title},
 			{name: "path", text: d.Path},
 		}
-		return Hit{
+		h := Hit{
 			ID:           string(r.DocumentID),
 			Source:       "repo",
 			Rank:         r.Rank,
@@ -4396,7 +5014,9 @@ func decodeOneTextPhraseDoc(colName string, r collections.TextSearchResult) (Hit
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
 			MatchedTerms: r.MatchedTerms,
-		}, d.Body, fields, d.Meta.StartLine, true
+		}
+		populateRepoHitPDFMeta(&h, &d)
+		return h, d.Body, fields, d.Meta.StartLine, true
 	case store.ColGHItems:
 		var d ghItemDoc
 		if decodeGHItemDoc(r.Document, &d) != nil {

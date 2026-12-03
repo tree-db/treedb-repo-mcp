@@ -530,7 +530,7 @@ func runPackMCPWithIO(
 	cf commonFlags,
 	explicit map[string]bool,
 	refreshInterval time.Duration,
-	codeOnly bool,
+	profile string,
 	stdin io.Reader,
 	stdout io.Writer,
 	stderr io.Writer,
@@ -558,8 +558,11 @@ func runPackMCPWithIO(
 	ctrl := newPackSyncController(resolved, embedCfg, st, stderr)
 	srv := mcpserver.New(st, ctrl)
 	ctrl.srv = srv
-	if codeOnly {
-		srv.SetCodeOnly(true)
+	if err := srv.SetProfile(profile); err != nil {
+		_ = st.Close()
+		resolved.CloseRangeReaders()
+		resolved.Release()
+		return err
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)

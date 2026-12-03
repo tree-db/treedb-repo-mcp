@@ -3,6 +3,7 @@ package search
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -118,14 +119,59 @@ func makeDecodeFormatForTopK(modeRaw string, maxPassageRunes, topK int, explain 
 	return makeDecodeFormat(modeRaw, effectiveMaxPassageRunes(maxPassageRunes, topK), explain, enclosing)
 }
 
+// formatPDFPageCitation formats a 1-based PDF page range concisely (e.g. "p.4",
+// "pp.4-5", or "p.2 (ii)" when a non-numeric page label differs from the page number).
+func formatPDFPageCitation(startPage, endPage int, pageLabel string) string {
+	if startPage <= 0 {
+		return ""
+	}
+	var base string
+	if endPage > startPage {
+		base = fmt.Sprintf("pp.%d-%d", startPage, endPage)
+	} else {
+		base = fmt.Sprintf("p.%d", startPage)
+	}
+	lbl := strings.TrimSpace(pageLabel)
+	if lbl != "" && lbl != strconv.Itoa(startPage) {
+		return fmt.Sprintf("%s (%s)", base, lbl)
+	}
+	return base
+}
+
+func formatPDFHitPrefix(h *Hit) string {
+	if h == nil || (h.MediaKind != "pdf" && h.StartPage <= 0) {
+		return ""
+	}
+	pageCite := formatPDFPageCitation(h.StartPage, h.EndPage, h.PageLabel)
+	heading := strings.TrimSpace(h.Heading)
+	switch {
+	case pageCite != "" && heading != "":
+		return "[" + pageCite + " | " + heading + "]"
+	case pageCite != "":
+		return "[" + pageCite + "]"
+	case heading != "":
+		return "[" + heading + "]"
+	default:
+		return ""
+	}
+}
+
+func isPDFHit(h *Hit) bool {
+	return h != nil && (h.MediaKind == "pdf" || h.StartPage > 0)
+}
+
 // applyHitBodyFormat applies response_mode formatting during hit decoding.
 // Metadata stripping for "passage" mode is deferred to projectResponseForMode
 // so post-filters (e.g. updated_after/before on GitHub hits) still see full
 // metadata before final serialization.
 func applyHitBodyFormat(h *Hit, body string, chunkStartLine int, path, query string, spec store.TextAnalyzerSpec, df decodeFormat) {
+	enclosing := df.enclosing
+	if isPDFHit(h) {
+		enclosing = nil
+	}
 	switch df.mode {
 	case ResponseModeLocations:
-		ex, mStart, mEnd, sym, terms := extractLocationMatch(body, chunkStartLine, path, query, spec, locationsMaxExcerptRune, df.enclosing, df.explain)
+		ex, mStart, mEnd, sym, terms := extractLocationMatch(body, chunkStartLine, path, query, spec, locationsMaxExcerptRune, enclosing, df.explain)
 		if mStart > 0 && h.MatchLine == 0 {
 			h.MatchLine = mStart
 			h.MatchEndLine = mEnd
@@ -136,6 +182,9 @@ func applyHitBodyFormat(h *Hit, body string, chunkStartLine int, path, query str
 		if h.MatchExcerpt == "" && ex != "" {
 			h.MatchExcerpt = ex
 		}
+		if prefix := formatPDFHitPrefix(h); prefix != "" && h.MatchExcerpt != "" && !strings.HasPrefix(h.MatchExcerpt, prefix) {
+			h.MatchExcerpt = prefix + " " + h.MatchExcerpt
+		}
 		h.Snippet = ""
 		h.Passage = ""
 		h.Body = ""
@@ -143,7 +192,10 @@ func applyHitBodyFormat(h *Hit, body string, chunkStartLine int, path, query str
 			h.MatchedTerms = terms
 		}
 	case ResponseModePassage:
-		passage, pStart, pEnd, sym, terms := extractFocusedPassageDetailed(body, chunkStartLine, path, query, spec, df.maxPassageRunes, df.enclosing, df.explain)
+		passage, pStart, pEnd, sym, terms := extractFocusedPassageDetailed(body, chunkStartLine, path, query, spec, df.maxPassageRunes, enclosing, df.explain)
+		if prefix := formatPDFHitPrefix(h); prefix != "" && passage != "" && !strings.HasPrefix(passage, prefix) {
+			passage = prefix + "\n" + passage
+		}
 		h.Passage = passage
 		h.PassageStartLine = pStart
 		h.PassageEndLine = pEnd

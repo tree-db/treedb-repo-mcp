@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -14,14 +16,19 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/buger/jsonparser"
+
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
@@ -31,7 +38,29 @@ import (
 
 const (
 	ServerName = "treedb-repo-mcp"
+
+	ProfileFull = "full"
+	ProfileCode = "code"
+	ProfileDocs = "docs"
+
+	maxIncludeImagePages = 3
+	includeImageDPI      = 150
 )
+
+// NormalizeProfile validates and normalizes an MCP tool profile name.
+// Accepts "", "full", "code" (or "code-only"), and "docs" (or "doc").
+func NormalizeProfile(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", ProfileFull:
+		return ProfileFull, nil
+	case ProfileCode, "code-only", "code_only":
+		return ProfileCode, nil
+	case ProfileDocs, "doc":
+		return ProfileDocs, nil
+	default:
+		return "", fmt.Errorf("invalid MCP profile %q (want code, docs, or full)", raw)
+	}
+}
 
 // ServerVersion is overridden at release build time via:
 //
@@ -58,6 +87,7 @@ type Server struct {
 	multiMode         bool
 	memoryOnly        bool
 	codeOnly          bool
+	profile           string
 	targets           []RepoTarget
 	byLower           map[string]int
 	repoEntries       atomic.Pointer[[]repoCanonicalEntry]
@@ -75,7 +105,25 @@ type Server struct {
 func (s *Server) SetCodeOnly(v bool) {
 	if s != nil {
 		s.codeOnly = v
+		if v {
+			s.profile = ProfileCode
+		} else if s.profile == ProfileCode {
+			s.profile = ProfileFull
+		}
 	}
+}
+
+// SetProfile configures the server's default MCP tool profile ("full", "code", or "docs").
+func (s *Server) SetProfile(profile string) error {
+	norm, err := NormalizeProfile(profile)
+	if err != nil {
+		return err
+	}
+	if s != nil {
+		s.profile = norm
+		s.codeOnly = norm == ProfileCode
+	}
+	return nil
 }
 
 func isCodeOnlyTool(name string, multiMode bool) bool {
@@ -89,26 +137,58 @@ func isCodeOnlyTool(name string, multiMode bool) bool {
 	}
 }
 
+func isDocsProfileTool(name string, multiMode bool) bool {
+	switch name {
+	case "search", "phrase_search", "get_file_context", "list_repos", "status":
+		return true
+	case "register_repo":
+		return multiMode
+	default:
+		return false
+	}
+}
+
 type reqMetaContextKey struct{}
 type codeOnlyContextKey struct{}
+type profileContextKey struct{}
 
 func withCodeOnly(ctx context.Context, v bool) context.Context {
 	if !v {
 		return ctx
 	}
-	return context.WithValue(ctx, codeOnlyContextKey{}, true)
+	return withProfile(ctx, ProfileCode)
+}
+
+func withProfile(ctx context.Context, profile string) context.Context {
+	norm, err := NormalizeProfile(profile)
+	if err != nil || norm == ProfileFull {
+		return ctx
+	}
+	return context.WithValue(ctx, profileContextKey{}, norm)
+}
+
+func (s *Server) activeProfile(ctx context.Context) string {
+	if s != nil {
+		if s.profile != "" && s.profile != ProfileFull {
+			return s.profile
+		}
+		if s.codeOnly {
+			return ProfileCode
+		}
+	}
+	if ctx != nil {
+		if p, ok := ctx.Value(profileContextKey{}).(string); ok && p != "" {
+			return p
+		}
+		if v, ok := ctx.Value(codeOnlyContextKey{}).(bool); ok && v {
+			return ProfileCode
+		}
+	}
+	return ProfileFull
 }
 
 func (s *Server) isCodeOnly(ctx context.Context) bool {
-	if s != nil && s.codeOnly {
-		return true
-	}
-	if ctx != nil {
-		if v, ok := ctx.Value(codeOnlyContextKey{}).(bool); ok && v {
-			return true
-		}
-	}
-	return false
+	return s.activeProfile(ctx) == ProfileCode
 }
 
 type fileContextPathArg struct {
@@ -135,7 +215,7 @@ type requestAgentMeta struct {
 // ToolDescriptions returns a map of MCP tool name -> concise description for
 // dashboard call-inspector display without duplicating descriptions per event.
 func ToolDescriptions() map[string]string {
-	defs := toolDefinitions(true, false, false, false)
+	defs := toolDefinitions(true, false, ProfileFull, false)
 	out := make(map[string]string, len(defs))
 	for _, d := range defs {
 		out[d.Name] = d.Description
@@ -346,8 +426,10 @@ type toolCallParams struct {
 }
 
 type toolContent struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+	Data     string `json:"data,omitempty"`
 }
 
 type toolCallResult struct {
@@ -448,7 +530,7 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 		s.runtimeMu.RLock()
 		hasEmb := s.hasAnyEmbedder()
 		s.runtimeMu.RUnlock()
-		result = map[string]any{"tools": toolDefinitions(hasEmb, s.memoryOnly, s.isCodeOnly(ctx), s.multiMode)}
+		result = map[string]any{"tools": toolDefinitions(hasEmb, s.memoryOnly, s.activeProfile(ctx), s.multiMode)}
 	case "tools/call":
 		var params toolCallParams
 		if err := decodeToolCallParams(req.Params, &params); err != nil {
@@ -488,11 +570,16 @@ func (s *Server) serverInstructionsFor(ctx context.Context) string {
 			"Use memory_link and memory_graph for entity relationships, memory_consolidate for duplicate cleanup, and memory_invalidate to retire outdated facts. " +
 			"Coordinate across parallel agents with agent_activity, register_turn (call ONCE at task/run start with status=\"working\", optionally at major milestones, and ONCE when the autonomous run finishes or hands back to the user with status=\"done\"|\"idle\"|\"blocked\"|\"failed\" — do NOT call on every micro-step or CI/timer poll; stay working while waiting on CI/builds/subagents), agent_message (send/inbox/ack/wait direct or broadcast '*'), and optional cooperative heartbeat leases via agent_lease (acquire/heartbeat/release/override with monotonic fence_token and audited overrides)."
 	}
-	if s.isCodeOnly(ctx) {
+	if s.activeProfile(ctx) == ProfileCode {
 		return "TreeDB code-only MCP. Execute in <=3 parallel MCP waves (issue multiple batched MCP calls per turn; avoid shell grep/find/cat): " +
 			"Wave 1 (parallel): search_code(path_prefix=..., path_glob=...) to list directory/glob files + phrase_search(phrases=[...], exclude_tests=true) + find_symbol(names=[...], defs_only=true, include_body=true). " +
 			"Wave 2 (parallel): code_graph(symbols=[...], mode=\"call_tree\", include_tests=false) + find_symbol(paths=[...]) for AST outlines. " +
 			"Wave 3: ONE batched get_file_context(paths=[{\"path\":...,\"start_line\":...,\"end_line\":...}]) for key spans, then answer immediately."
+	}
+	if s.activeProfile(ctx) == ProfileDocs {
+		return "TreeDB docs MCP. Start with list_repos (or register_repo(path=..., source_kind=\"corpus\", index_pdfs=true) to mount a local PDF folder). " +
+			"Use search(query=..., author=..., page_min=..., page_max=..., response_mode=\"passage\") or phrase_search for exact quotes. " +
+			"Inspect PDFs via get_file_context(path=..., outline=true) for O(1) TOC + page map, then get_file_context(path=..., start_page=..., end_page=..., include_image=true) (<=3 pages for rendered PNG inspection)."
 	}
 	return "Use treedb-repo-mcp FIRST before local recursive grep/rg scans or GitHub API pagination whenever researching or navigating any registered or GitHub repository. " +
 		"Start by calling list_repos; if a needed repository is not mounted, call register_repo(github_repo=\"owner/repo\", pinned=false, wait_lexical_sec=15) so lexical and AST symbol search are ready in seconds. " +
@@ -711,8 +798,17 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if !isMemoryOnlyTool(name) {
 			return errToolResult(fmt.Sprintf("tool %q is unavailable in memory-serve mode", name))
 		}
-	} else if s.isCodeOnly(ctx) && !isCodeOnlyTool(name, s.multiMode) {
-		return errToolResult(fmt.Sprintf("tool %q is unavailable in code-only mode", name))
+	} else {
+		switch s.activeProfile(ctx) {
+		case ProfileCode:
+			if !isCodeOnlyTool(name, s.multiMode) {
+				return errToolResult(fmt.Sprintf("tool %q is unavailable in code-only mode", name))
+			}
+		case ProfileDocs:
+			if !isDocsProfileTool(name, s.multiMode) {
+				return errToolResult(fmt.Sprintf("tool %q is unavailable in docs profile", name))
+			}
+		}
 	}
 	switch name {
 	case "list_repos":
@@ -1487,6 +1583,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			return errToolResult("path or paths is required")
 		}
 		if hasPaths {
+			if params.IncludeImage || params.Outline || params.StartPage > 0 || params.EndPage > 0 {
+				return errToolResult("outline, start_page, end_page, and include_image are only supported with single-path `path` (not batch `paths`)")
+			}
 			if len(params.Paths) > search.MaxFileContextBatch {
 				return errToolResult(fmt.Sprintf("paths exceeds maximum batch size of %d (got %d)", search.MaxFileContextBatch, len(params.Paths)))
 			}
@@ -1536,19 +1635,50 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if target.Engine == nil {
 			return errToolResult("repository search engine is temporarily unavailable (reopen pending)")
 		}
+		if params.StartPage < 0 || params.EndPage < 0 {
+			return errToolResult("start_page and end_page must be >= 0")
+		}
+		if params.StartPage > 0 && params.EndPage > 0 && params.EndPage < params.StartPage {
+			return errToolResult(fmt.Sprintf("end_page (%d) must be >= start_page (%d)", params.EndPage, params.StartPage))
+		}
+		isPDFReq := isPDFPath(params.Path) || params.Outline || params.StartPage > 0 || params.EndPage > 0 || params.IncludeImage
+		if params.IncludeImage && (params.StartPage > 0 || params.EndPage > 0) {
+			imgStart := params.StartPage
+			if imgStart == 0 {
+				imgStart = 1
+			}
+			imgEnd := params.EndPage
+			if imgEnd == 0 {
+				imgEnd = imgStart
+			}
+			if imgEnd-imgStart+1 > maxIncludeImagePages {
+				return errToolResult(fmt.Sprintf("include_image supports at most %d pages per call (requested %d..%d); narrow start_page..end_page", maxIncludeImagePages, imgStart, imgEnd))
+			}
+		}
 		ordinal := -1
 		if params.ChunkOrdinal != nil {
 			ordinal = *params.ChunkOrdinal
 		}
 		sl, el := params.StartLine, params.EndLine
-		if ordinal < 0 && !params.Full {
+		if !isPDFReq && ordinal < 0 && !params.Full {
 			if sl == 0 && el == 0 {
 				sl, el = 1, 120
 			} else if sl > 0 && (el == 0 || el-sl > 120) {
 				el = sl + 120
 			}
 		}
-		ctxResp, err := target.Engine.GetFileContextAtRef(ctx, params.Path, params.Ref, ordinal, sl, el)
+		fcOpts := search.FileContextOptions{
+			Path:         params.Path,
+			Ref:          params.Ref,
+			ChunkOrdinal: params.ChunkOrdinal,
+			StartLine:    sl,
+			EndLine:      el,
+			StartPage:    params.StartPage,
+			EndPage:      params.EndPage,
+			Outline:      params.Outline,
+			Full:         params.Full,
+		}
+		ctxResp, err := target.Engine.GetFileContextWithOptions(ctx, fcOpts)
 		if err != nil {
 			return errToolResult(err.Error())
 		}
@@ -1560,7 +1690,85 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 				ctxResp.Chunks[i].Path = ""
 			}
 		}
-		return jsonToolResult(ctxResp)
+		if !params.IncludeImage {
+			return jsonToolResult(ctxResp)
+		}
+		var imgBlocks []toolContent
+		if ctxResp.Status == "indexed" {
+			if !isPDFPath(ctxResp.Path) {
+				ctxResp.Notes = append(ctxResp.Notes, "include_image skipped: path is not a PDF")
+			} else {
+				renderPages := resolveIncludeImagePages(params.StartPage, params.EndPage, ctxResp.StartPage, ctxResp.EndPage, ctxResp.PageCount)
+				if len(renderPages) > maxIncludeImagePages {
+					return errToolResult(fmt.Sprintf("include_image supports at most %d pages per call; narrow start_page..end_page", maxIncludeImagePages))
+				}
+				if len(renderPages) == 0 {
+					ctxResp.Notes = append(ctxResp.Notes, "include_image skipped: no PDF page range resolved for path")
+				} else {
+					var repoDir string
+					if target.Store != nil {
+						repoDir = target.Store.Config().RepoDir
+					}
+					localPDF, ok := resolveLocalPDFPath(repoDir, ctxResp.Path)
+					if !ok {
+						ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: local PDF file not present on disk (repo-less --pack mode or missing source); returning indexed text only")
+					} else {
+						var maxDocBytes int64
+						if target.Store != nil {
+							maxDocBytes = target.Store.Config().EffectiveMaxDocBytes()
+						}
+						indexedSHA := lookupIndexedFileSHA256(target.Store, ctxResp.Path)
+						rawPDF, gotSHA, readErr := readBoundedPDFWithSHA256(localPDF, maxDocBytes)
+						switch {
+						case readErr != nil:
+							ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: "+readErr.Error()+"; returning indexed text only")
+						case indexedSHA == "" || !strings.EqualFold(gotSHA, indexedSHA):
+							ctxResp.Notes = append(ctxResp.Notes, "include_image skipped: local PDF modified since last sync; re-sync to render updated pages")
+						default:
+							tmpDir, tmpErr := os.MkdirTemp("", "treedb-pdf-img-*")
+							if tmpErr != nil {
+								ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: "+tmpErr.Error())
+							} else {
+								defer os.RemoveAll(tmpDir)
+								snapPath := filepath.Join(tmpDir, "snapshot.pdf")
+								if wErr := os.WriteFile(snapPath, rawPDF, 0o600); wErr != nil {
+									ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: "+wErr.Error()+"; returning indexed text only")
+								} else {
+									rendered, rErr := extract.RenderPagesPNG(ctx, "", snapPath, renderPages, includeImageDPI, tmpDir)
+									if rErr != nil {
+										ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: "+rErr.Error()+"; returning indexed text only")
+									} else {
+										for _, pn := range renderPages {
+											pngPath, exists := rendered[pn]
+											if !exists {
+												continue
+											}
+											rawPNG, readErr := os.ReadFile(pngPath)
+											if readErr != nil || len(rawPNG) == 0 {
+												continue
+											}
+											imgBlocks = append(imgBlocks, toolContent{
+												Type:     "image",
+												MimeType: "image/png",
+												Data:     base64.StdEncoding.EncodeToString(rawPNG),
+											})
+										}
+										if len(imgBlocks) == 0 {
+											ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: no PNG images generated; returning indexed text only")
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		res := jsonToolResult(ctxResp)
+		if !res.IsError && len(imgBlocks) > 0 {
+			res.Content = append(res.Content, imgBlocks...)
+		}
+		return res
 
 	case "get_github_thread":
 		var params getGitHubThreadParams
@@ -2015,13 +2223,124 @@ func errToolResult(msg string) toolCallResult {
 	}
 }
 
+func isPDFPath(p string) bool {
+	return strings.EqualFold(filepath.Ext(strings.TrimSpace(p)), ".pdf")
+}
+
+func resolveIncludeImagePages(reqStart, reqEnd, respStart, respEnd, pageCount int) []int {
+	s, e := reqStart, reqEnd
+	if s == 0 && e == 0 {
+		s, e = respStart, respEnd
+	}
+	if s == 0 && e == 0 {
+		if pageCount > 0 {
+			s = 1
+			e = min(2, pageCount)
+		} else {
+			return nil
+		}
+	}
+	if s == 0 {
+		s = 1
+	}
+	if e == 0 {
+		e = s
+	}
+	if pageCount > 0 && e > pageCount {
+		e = pageCount
+	}
+	if s > e || s <= 0 {
+		return nil
+	}
+	out := make([]int, 0, e-s+1)
+	for p := s; p <= e; p++ {
+		out = append(out, p)
+	}
+	return out
+}
+
+func resolveLocalPDFPath(repoDir, relPath string) (string, bool) {
+	if strings.TrimSpace(repoDir) == "" {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(relPath)
+	if trimmed == "" || filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+		return "", false
+	}
+	norm := filepath.ToSlash(filepath.Clean(strings.ReplaceAll(trimmed, `\`, "/")))
+	if norm == "." || norm == ".." || strings.HasPrefix(norm, "../") || strings.HasPrefix(norm, "/") {
+		return "", false
+	}
+	realRoot, err := filepath.EvalSymlinks(repoDir)
+	if err != nil {
+		return "", false
+	}
+	cand := filepath.Join(realRoot, filepath.FromSlash(norm))
+	realCand, err := filepath.EvalSymlinks(cand)
+	if err != nil {
+		return "", false
+	}
+	if realCand != realRoot && !strings.HasPrefix(realCand, realRoot+string(filepath.Separator)) {
+		return "", false
+	}
+	info, err := os.Stat(realCand)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	return realCand, true
+}
+
+func lookupIndexedFileSHA256(st *store.Store, normPath string) string {
+	if st == nil || st.RepoFilesMeta == nil || strings.TrimSpace(normPath) == "" {
+		return ""
+	}
+	raw, err := doccodec.GetJSON(st.RepoFilesMeta, []byte(store.EncodeParentID(normPath)))
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	var sha string
+	var scratch []byte
+	_ = jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		if string(key) == "sha256" {
+			sha, _ = jsoncodec.String(val, dt, &scratch)
+		}
+		return nil
+	})
+	return strings.TrimSpace(sha)
+}
+
+func readBoundedPDFWithSHA256(path string, maxBytes int64) ([]byte, string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = f.Close() }()
+	var raw []byte
+	if maxBytes > 0 {
+		raw, err = io.ReadAll(io.LimitReader(f, maxBytes+1))
+		if err != nil {
+			return nil, "", err
+		}
+		if int64(len(raw)) > maxBytes {
+			return nil, "", fmt.Errorf("local PDF exceeds max_doc_bytes (%d)", maxBytes)
+		}
+	} else {
+		raw, err = io.ReadAll(f)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	sum := sha256.Sum256(raw)
+	return raw, hex.EncodeToString(sum[:]), nil
+}
+
 // ServeHTTP implements Streamable HTTP MCP transport on POST /mcp and
 // low-resource Server-Sent Events push delivery on GET /mcp.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, X-Agent-Id, X-Session-Id, X-Conversation-Id, X-Agent-Host, X-Client-Name, X-Client-Version, X-Harness, X-Model, X-TreeDB-Code-Only")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, X-Agent-Id, X-Session-Id, X-Conversation-Id, X-Agent-Host, X-Client-Name, X-Client-Version, X-Harness, X-Model, X-TreeDB-Code-Only, X-TreeDB-Profile")
 		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -2053,7 +2372,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reqCtx := r.Context()
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-TreeDB-Code-Only")), "1") ||
+	if rawProf := strings.TrimSpace(r.Header.Get("X-TreeDB-Profile")); rawProf != "" {
+		normProf, pErr := NormalizeProfile(rawProf)
+		if pErr != nil {
+			http.Error(w, pErr.Error(), http.StatusBadRequest)
+			return
+		}
+		if normProf != ProfileFull {
+			reqCtx = withProfile(reqCtx, normProf)
+		}
+	} else if rawProf := strings.TrimSpace(r.URL.Query().Get("profile")); rawProf != "" {
+		normProf, pErr := NormalizeProfile(rawProf)
+		if pErr != nil {
+			http.Error(w, pErr.Error(), http.StatusBadRequest)
+			return
+		}
+		if normProf != ProfileFull {
+			reqCtx = withProfile(reqCtx, normProf)
+		}
+	} else if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-TreeDB-Code-Only")), "1") ||
 		strings.EqualFold(strings.TrimSpace(r.Header.Get("X-TreeDB-Code-Only")), "true") ||
 		strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("code_only")), "1") ||
 		strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("code_only")), "true") {
@@ -2147,10 +2484,22 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 // RunStdioProxy forwards newline-delimited MCP JSON-RPC requests on in to a
 // running daemon over sockPath (auto-starting it via autoStartArgs if needed).
 func RunStdioProxy(ctx context.Context, sockPath string, autoStartArgs []string, in io.Reader, out io.Writer) error {
-	return RunStdioProxyWithCodeOnly(ctx, sockPath, autoStartArgs, in, out, false)
+	return RunStdioProxyWithProfile(ctx, sockPath, autoStartArgs, in, out, ProfileFull)
 }
 
 func RunStdioProxyWithCodeOnly(ctx context.Context, sockPath string, autoStartArgs []string, in io.Reader, out io.Writer, codeOnly bool) error {
+	profile := ProfileFull
+	if codeOnly {
+		profile = ProfileCode
+	}
+	return RunStdioProxyWithProfile(ctx, sockPath, autoStartArgs, in, out, profile)
+}
+
+func RunStdioProxyWithProfile(ctx context.Context, sockPath string, autoStartArgs []string, in io.Reader, out io.Writer, profile string) error {
+	normProfile, err := NormalizeProfile(profile)
+	if err != nil {
+		return err
+	}
 	if err := ensureDaemonSocket(ctx, sockPath, autoStartArgs); err != nil {
 		return err
 	}
@@ -2179,7 +2528,10 @@ func RunStdioProxyWithCodeOnly(ctx context.Context, sockPath string, autoStartAr
 			return err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if codeOnly {
+		if normProfile != ProfileFull {
+			req.Header.Set("X-TreeDB-Profile", normProfile)
+		}
+		if normProfile == ProfileCode {
 			req.Header.Set("X-TreeDB-Code-Only", "1")
 		}
 		writeProxyErr := func(msg string) error {
@@ -2273,12 +2625,12 @@ func canDialUnix(sockPath string) bool {
 	return true
 }
 
-func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDefinition {
+func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode bool) []toolDefinition {
 	modeDesc := "Mode (default: lexical; hybrid/vector require configured embeddings)."
-	searchDesc := "Unified search across repo code/docs and GitHub issues/PRs/comments."
+	searchDesc := "Unified search across repo code/docs and GitHub."
 	if hasEmbedder {
 		modeDesc = "Mode (default: hybrid; lexical/hybrid/vector available)."
-		searchDesc = "Unified hybrid/lexical/vector search across repo code/docs and GitHub issues/PRs/comments."
+		searchDesc = "Unified hybrid/lexical/vector search across repo code/docs and GitHub."
 	}
 	readOnlyAnn := &toolAnnotations{
 		ReadOnlyHint:    boolPtr(true),
@@ -2321,20 +2673,24 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		},
 		{
 			Name:        "register_repo",
-			Description: "Clone and mount a GitHub repo (owner/repo) or local path into the live multi-repo daemon.",
+			Description: "Clone/mount a GitHub repo or local path/corpus into the live multi-repo daemon.",
 			Annotations: networkAdminAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"github_repo":        map[string]any{"type": "string", "description": "GitHub slug \"owner/repo\"."},
-					"path":               map[string]any{"type": "string", "description": "Existing local dir path."},
-					"name":               map[string]any{"type": "string", "description": "Canonical repo name."},
-					"aliases":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Alternate repo names."},
-					"include_extensions": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Extra extensions to index."},
-					"pinned":             map[string]any{"type": "boolean", "description": "Exempt from idle eviction (default: false)."},
-					"disable_github":     map[string]any{"type": "boolean", "description": "Skip GitHub indexing."},
-					"added_by":           map[string]any{"type": "string", "description": "Agent ID registering this repo."},
-					"wait_lexical_sec":   map[string]any{"type": "integer", "description": "Wait seconds for lexical+symbol sync (default: 15, max: 60)."},
+					"github_repo":        map[string]any{"type": "string", "description": "GitHub slug owner/repo."},
+					"path":               map[string]any{"type": "string", "description": "Local dir path."},
+					"name":               map[string]any{"type": "string"},
+					"aliases":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"include_extensions": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"source_kind":        map[string]any{"type": "string", "enum": []string{"git_repo", "corpus"}},
+					"index_pdfs":         map[string]any{"type": "boolean"},
+					"max_doc_bytes":      map[string]any{"type": "integer"},
+					"pdf_ocr":            map[string]any{"type": "string", "enum": []string{"auto", "all", "off", "cmd"}},
+					"pinned":             map[string]any{"type": "boolean"},
+					"disable_github":     map[string]any{"type": "boolean"},
+					"added_by":           map[string]any{"type": "string"},
+					"wait_lexical_sec":   map[string]any{"type": "integer"},
 				},
 			},
 		},
@@ -2382,23 +2738,26 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":              map[string]any{"type": "string", "description": "Repo name (multi-repo)."},
-					"repos":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Repos for fan-out."},
-					"ref":               map[string]any{"type": "string", "description": "Git ref/SHA/HEAD for commit-exact search."},
-					"query":             map[string]any{"type": "string", "description": "Query text."},
-					"sources":           map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"repo", "issues", "prs", "comments"}}, "description": "Sources (default: all)."},
+					"repo":              map[string]any{"type": "string"},
+					"repos":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"ref":               map[string]any{"type": "string"},
+					"query":             map[string]any{"type": "string"},
+					"sources":           map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"repo", "issues", "prs", "comments"}}},
 					"mode":              map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
 					"vector_mode":       map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}},
 					"operator":          map[string]any{"type": "string", "enum": []string{"or", "and"}},
 					"query_mode":        map[string]any{"type": "string", "enum": []string{"literal", "boolean"}},
 					"fuzzy":             map[string]any{"type": "string", "enum": []string{"auto", "off", "variants"}},
-					"exclude_bots":      map[string]any{"type": "boolean", "description": "Exclude GitHub bots."},
-					"top_k":             map[string]any{"type": "integer", "description": "Max hits (default: 10)."},
-					"max_per_parent":    map[string]any{"type": "integer", "description": "Max hits/file or thread."},
-					"response_mode":     map[string]any{"type": "string", "enum": []string{"locations", "compact", "passage", "chunk"}, "description": "Payload format."},
-					"max_passage_runes": map[string]any{"type": "integer", "description": "Max runes for passage mode."},
-					"dedupe_content":    map[string]any{"type": "boolean", "description": "Collapse duplicate repo hits (default: true)."},
-					"explain":           map[string]any{"type": "boolean", "description": "Include telemetry."},
+					"exclude_bots":      map[string]any{"type": "boolean"},
+					"author":            map[string]any{"type": "string"},
+					"page_min":          map[string]any{"type": "integer"},
+					"page_max":          map[string]any{"type": "integer"},
+					"top_k":             map[string]any{"type": "integer"},
+					"max_per_parent":    map[string]any{"type": "integer"},
+					"response_mode":     map[string]any{"type": "string", "enum": []string{"locations", "compact", "passage", "chunk"}},
+					"max_passage_runes": map[string]any{"type": "integer"},
+					"dedupe_content":    map[string]any{"type": "boolean"},
+					"explain":           map[string]any{"type": "boolean"},
 				},
 				"required": []string{"query"},
 			},
@@ -2412,8 +2771,8 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 				"properties": map[string]any{
 					"repo":                map[string]any{"type": "string"},
 					"repos":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"ref":                 map[string]any{"type": "string", "description": "Git ref/SHA."},
-					"query":               map[string]any{"type": "string", "description": "Query (omit to list files)."},
+					"ref":                 map[string]any{"type": "string"},
+					"query":               map[string]any{"type": "string"},
 					"mode":                map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
 					"vector_mode":         map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}},
 					"operator":            map[string]any{"type": "string", "enum": []string{"or", "and"}},
@@ -2425,11 +2784,14 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 					"lang":                map[string]any{"type": "string"},
 					"path":                map[string]any{"type": "string"},
 					"path_prefix":         map[string]any{"type": "string"},
-					"path_glob":           map[string]any{"type": "string", "description": "Comma/pipe globs (e.g. \"*foo*,*bar*\")."},
+					"path_glob":           map[string]any{"type": "string"},
 					"exclude_tests":       map[string]any{"type": "boolean"},
-					"top_k":               map[string]any{"type": "integer", "description": "Max hits (default: 12; 50 list)."},
+					"author":              map[string]any{"type": "string"},
+					"page_min":            map[string]any{"type": "integer"},
+					"page_max":            map[string]any{"type": "integer"},
+					"top_k":               map[string]any{"type": "integer"},
 					"max_chunks_per_file": map[string]any{"type": "integer"},
-					"response_mode":       map[string]any{"type": "string", "enum": []string{"locations", "compact", "passage", "chunk"}, "description": "Default: locations."},
+					"response_mode":       map[string]any{"type": "string", "enum": []string{"locations", "compact", "passage", "chunk"}},
 					"max_passage_runes":   map[string]any{"type": "integer"},
 					"dedupe_content":      map[string]any{"type": "boolean"},
 					"explain":             map[string]any{"type": "boolean"},
@@ -2574,14 +2936,14 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		},
 		{
 			Name:        "get_file_context",
-			Description: "Fetch file lines/chunks (default 1..120) or batch <=16 paths.",
+			Description: "Fetch file lines/chunks, PDF outline/pages (+<=3 PNGs), or batch <=16 paths.",
 			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"repo": map[string]any{"type": "string"},
-					"ref":  map[string]any{"type": "string", "description": "Git ref/SHA."},
-					"path": map[string]any{"type": "string", "description": "File path."},
+					"ref":  map[string]any{"type": "string"},
+					"path": map[string]any{"type": "string"},
 					"paths": map[string]any{
 						"type":     "array",
 						"maxItems": search.MaxFileContextBatch,
@@ -2600,12 +2962,15 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 								},
 							},
 						},
-						"description": "Batch <=16 paths or {path,start_line,end_line}.",
 					},
 					"chunk_ordinal": map[string]any{"type": "integer"},
 					"start_line":    map[string]any{"type": "integer"},
 					"end_line":      map[string]any{"type": "integer"},
-					"full":          map[string]any{"type": "boolean", "description": "Full file."},
+					"start_page":    map[string]any{"type": "integer"},
+					"end_page":      map[string]any{"type": "integer"},
+					"outline":       map[string]any{"type": "boolean"},
+					"include_image": map[string]any{"type": "boolean"},
+					"full":          map[string]any{"type": "boolean"},
 				},
 			},
 		},
@@ -2923,10 +3288,19 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		}
 		return out
 	}
-	if codeOnly {
+	switch profile {
+	case ProfileCode:
 		out := make([]toolDefinition, 0, 8)
 		for _, td := range all {
 			if isCodeOnlyTool(td.Name, multiMode) {
+				out = append(out, td)
+			}
+		}
+		return out
+	case ProfileDocs:
+		out := make([]toolDefinition, 0, 6)
+		for _, td := range all {
+			if isDocsProfileTool(td.Name, multiMode) {
 				out = append(out, td)
 			}
 		}

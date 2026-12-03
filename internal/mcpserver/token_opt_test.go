@@ -223,6 +223,39 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 		t.Fatalf("expected memory_recall to be rejected in code-only mode")
 	}
 
+	// 9b. SetProfile("docs") exposes lean 5-tool doc surface (<6000 B) omitting AST/GitHub/memory tools.
+	if err := srv.SetProfile(mcpserver.ProfileDocs); err != nil {
+		t.Fatalf("SetProfile(docs): %v", err)
+	}
+	docsResp, err := srv.HandleMessage(ctx, []byte(listReq))
+	if err != nil {
+		t.Fatalf("tools/list docs: %v", err)
+	}
+	if len(docsResp) >= 6000 {
+		t.Fatalf("expected docs profile tools/list <6000 B, got %d B", len(docsResp))
+	}
+	var parsedDocs struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(docsResp, &parsedDocs); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsedDocs.Result.Tools) != 5 {
+		t.Fatalf("expected 5 docs-profile tools in single-repo mode, got %d: %+v", len(parsedDocs.Result.Tools), parsedDocs.Result.Tools)
+	}
+	for _, banned := range []string{"find_symbol", "code_graph", "search_github", "memory_recall"} {
+		if _, isErr = callMCPToolRaw(t, srv, banned, map[string]any{}); !isErr {
+			t.Fatalf("expected %s to be rejected in docs profile", banned)
+		}
+	}
+	if err := srv.SetProfile(mcpserver.ProfileFull); err != nil {
+		t.Fatalf("SetProfile(full): %v", err)
+	}
+
 	// 10. Multi-file outline skips include_body with a note; batch get_file_context clamps default lines to 1..150 and strips chunk path.
 	txt, isErr = callMCPToolRaw(t, srv, "find_symbol", map[string]any{
 		"paths":        []string{"sample.go", "caller.go"},
@@ -263,18 +296,18 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 		t.Fatalf("expected files mode with caller.go and sample.go, got: %s", txt)
 	}
 
-	// 12. Per-client X-TreeDB-Code-Only HTTP header scopes 6-tool exposure without mutating the shared 26-tool server.
+	// 12. Per-client X-TreeDB-Code-Only and X-TreeDB-Profile HTTP headers scope tool exposure without mutating the shared 26-tool server.
 	fullSrv := mcpserver.New(st, nil)
-	doList := func(codeOnlyHeader bool) int {
+	doList := func(headerKey, headerVal string) (int, int) {
 		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader([]byte(listReq)))
 		req.Header.Set("Content-Type", "application/json")
-		if codeOnlyHeader {
-			req.Header.Set("X-TreeDB-Code-Only", "1")
+		if headerKey != "" {
+			req.Header.Set(headerKey, headerVal)
 		}
 		rec := httptest.NewRecorder()
 		fullSrv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("ServeHTTP codeOnly=%v status=%d body=%s", codeOnlyHeader, rec.Code, rec.Body.String())
+			t.Fatalf("ServeHTTP %s=%s status=%d body=%s", headerKey, headerVal, rec.Code, rec.Body.String())
 		}
 		var out struct {
 			Result struct {
@@ -286,13 +319,19 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 			t.Fatal(err)
 		}
-		return len(out.Result.Tools)
+		return len(out.Result.Tools), rec.Body.Len()
 	}
-	if got := doList(true); got != 6 {
-		t.Fatalf("expected 6 tools with X-TreeDB-Code-Only: 1, got %d", got)
+	if got, wire := doList("X-TreeDB-Code-Only", "1"); got != 6 || wire >= 6000 {
+		t.Fatalf("expected 6 tools (<6000 B) with X-TreeDB-Code-Only: 1, got count=%d wire=%d B", got, wire)
 	}
-	if got := doList(false); got != 26 {
-		t.Fatalf("expected full server to remain at 26 tools for normal clients, got %d", got)
+	if got, wire := doList("X-TreeDB-Profile", "code"); got != 6 || wire >= 6000 {
+		t.Fatalf("expected 6 tools (<6000 B) with X-TreeDB-Profile: code, got count=%d wire=%d B", got, wire)
+	}
+	if got, wire := doList("X-TreeDB-Profile", "docs"); got != 5 || wire >= 6000 {
+		t.Fatalf("expected 5 tools (<6000 B) with X-TreeDB-Profile: docs, got count=%d wire=%d B", got, wire)
+	}
+	if got, wire := doList("", ""); got != 26 || wire >= 25000 {
+		t.Fatalf("expected full server to remain at 26 tools (<25000 B) for normal clients, got count=%d wire=%d B", got, wire)
 	}
 }
 
@@ -318,6 +357,22 @@ func BenchmarkMCPToolsListAndWireCompaction(b *testing.B) {
 	b.Run("tools_list_code_only_6", func(b *testing.B) {
 		srv := mcpserver.New(nil, nil)
 		srv.SetCodeOnly(true)
+		var nBytes int
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			raw, err := srv.HandleMessage(ctx, listReq)
+			if err != nil {
+				b.Fatal(err)
+			}
+			nBytes = len(raw)
+		}
+		b.ReportMetric(float64(nBytes), "wire_bytes")
+	})
+
+	b.Run("tools_list_docs_5", func(b *testing.B) {
+		srv := mcpserver.New(nil, nil)
+		_ = srv.SetProfile(mcpserver.ProfileDocs)
 		var nBytes int
 		b.ReportAllocs()
 		b.ResetTimer()

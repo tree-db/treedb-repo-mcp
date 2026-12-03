@@ -607,3 +607,34 @@ func TestCorpusAndPDFFlagsAndDaemonAutoStartArgs(t *testing.T) {
 		t.Fatalf("explicit --embed-query-prefix on corpus overwritten: got %q", cfg6.Embedding.QueryPrefix)
 	}
 }
+
+func TestResolveCLIProfile(t *testing.T) {
+	cases := []struct {
+		profile  string
+		codeOnly bool
+		want     string
+		wantErr  bool
+	}{
+		{"", false, "full", false},
+		{"full", false, "full", false},
+		{"code", false, "code", false},
+		{"docs", false, "docs", false},
+		{"", true, "code", false},
+		{"code", true, "code", false},
+		{"full", true, "code", false},
+		{"docs", true, "", true},
+		{"invalid", false, "", true},
+	}
+	for _, tc := range cases {
+		got, err := resolveCLIProfile(tc.profile, tc.codeOnly)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("resolveCLIProfile(%q, %v) = %q, want error", tc.profile, tc.codeOnly, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Fatalf("resolveCLIProfile(%q, %v) = (%q, %v), want (%q, nil)", tc.profile, tc.codeOnly, got, err, tc.want)
+		}
+	}
+}

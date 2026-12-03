@@ -90,6 +90,10 @@ type RegisterRepoRequest struct {
 	Name              string   `json:"name,omitempty"`
 	Aliases           []string `json:"aliases,omitempty"`
 	IncludeExtensions []string `json:"include_extensions,omitempty"`
+	SourceKind        string   `json:"source_kind,omitempty"`
+	IndexPDFs         *bool    `json:"index_pdfs,omitempty"`
+	MaxDocBytes       int64    `json:"max_doc_bytes,omitempty"`
+	PDFOCR            string   `json:"pdf_ocr,omitempty"`
 	Pinned            bool     `json:"pinned,omitempty"`
 	DisableGitHub     *bool    `json:"disable_github,omitempty"`
 	AddedBy           string   `json:"added_by,omitempty"`
@@ -103,6 +107,8 @@ type RegisterRepoResult struct {
 	GitHubRepo           string   `json:"github_repo,omitempty"`
 	Aliases              []string `json:"aliases,omitempty"`
 	IncludeExtensions    []string `json:"include_extensions,omitempty"`
+	SourceKind           string   `json:"source_kind,omitempty"`
+	IndexPDFs            bool     `json:"index_pdfs,omitempty"`
 	RepoDir              string   `json:"repo_dir"`
 	DataDir              string   `json:"data_dir"`
 	Pinned               bool     `json:"pinned"`
@@ -1410,6 +1416,19 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	if err != nil {
 		return RegisterRepoResult{}, err
 	}
+	normSourceKind, err := config.NormalizeSourceKind(req.SourceKind)
+	if err != nil {
+		return RegisterRepoResult{}, err
+	}
+	if req.MaxDocBytes < 0 {
+		return RegisterRepoResult{}, fmt.Errorf("max_doc_bytes must be >= 0, got %d", req.MaxDocBytes)
+	}
+	normPDFOCR := strings.ToLower(strings.TrimSpace(req.PDFOCR))
+	switch normPDFOCR {
+	case "", "auto", "all", "off", "cmd":
+	default:
+		return RegisterRepoResult{}, fmt.Errorf("invalid pdf_ocr %q (want auto, all, off, or cmd)", req.PDFOCR)
+	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		if ghSlug != "" {
@@ -1453,6 +1472,30 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 				)
 			}
 		}
+		if normSourceKind != "" && normSourceKind != existingCfg.ResolvedSourceKind() {
+			return RegisterRepoResult{}, fmt.Errorf(
+				"repository %q is already mounted with source_kind=%q, which conflicts with requested %q; remove_repo first to change source_kind",
+				existing.Name, existingCfg.ResolvedSourceKind(), normSourceKind,
+			)
+		}
+		if req.IndexPDFs != nil && *req.IndexPDFs != existingCfg.EffectiveIndexPDFs() {
+			return RegisterRepoResult{}, fmt.Errorf(
+				"repository %q is already mounted with index_pdfs=%t, which conflicts with requested %t; remove_repo first to change index_pdfs",
+				existing.Name, existingCfg.EffectiveIndexPDFs(), *req.IndexPDFs,
+			)
+		}
+		if req.MaxDocBytes > 0 && req.MaxDocBytes != existingCfg.EffectiveMaxDocBytes() {
+			return RegisterRepoResult{}, fmt.Errorf(
+				"repository %q is already mounted with max_doc_bytes=%d, which conflicts with requested %d; remove_repo first to change max_doc_bytes",
+				existing.Name, existingCfg.EffectiveMaxDocBytes(), req.MaxDocBytes,
+			)
+		}
+		if normPDFOCR != "" && normPDFOCR != existingCfg.EffectivePDFOCR() {
+			return RegisterRepoResult{}, fmt.Errorf(
+				"repository %q is already mounted with pdf_ocr=%q, which conflicts with requested %q; remove_repo first to change pdf_ocr",
+				existing.Name, existingCfg.EffectivePDFOCR(), normPDFOCR,
+			)
+		}
 
 		mergeAliases := make([]string, 0, len(req.Aliases)+2)
 		mergeAliases = append(mergeAliases, req.Aliases...)
@@ -1479,6 +1522,8 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 			GitHubRepo:        existingCfg.GitHubRepo,
 			Aliases:           existing.SnapshotAliases(),
 			IncludeExtensions: existingExts,
+			SourceKind:        existingCfg.ResolvedSourceKind(),
+			IndexPDFs:         existingCfg.EffectiveIndexPDFs(),
 			RepoDir:           existingCfg.RepoDir,
 			DataDir:           existingCfg.DataDir,
 			Pinned:            existing.IsPinned() || req.Pinned,
@@ -1559,6 +1604,10 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		RepoSettings: config.RepoSettings{
 			DisableGitHub:     req.DisableGitHub,
 			IncludeExtensions: reqExts,
+			SourceKind:        normSourceKind,
+			IndexPDFs:         req.IndexPDFs,
+			MaxDocBytes:       req.MaxDocBytes,
+			PDFOCR:            normPDFOCR,
 		},
 	}
 
@@ -1712,6 +1761,8 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		GitHubRepo:           mrCfg.GitHubRepo,
 		Aliases:              mr.SnapshotAliases(),
 		IncludeExtensions:    normalizeIncludeExtensions(mrCfg.IncludeExtensions),
+		SourceKind:           mrCfg.ResolvedSourceKind(),
+		IndexPDFs:            mrCfg.EffectiveIndexPDFs(),
 		RepoDir:              mrCfg.RepoDir,
 		DataDir:              mrCfg.DataDir,
 		Pinned:               mr.IsPinned(),

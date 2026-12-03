@@ -331,7 +331,7 @@ func shortCommit(sha string) string {
 	return sha
 }
 
-func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpOverride string, skipInitialSync, httpBestEffort, codeOnly bool) error {
+func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpOverride string, skipInitialSync, httpBestEffort bool, profile string) error {
 	reg, err := config.LoadRegistry(registryPath)
 	if err != nil {
 		return err
@@ -362,8 +362,8 @@ func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpO
 	if err != nil {
 		return err
 	}
-	if codeOnly {
-		srv.SetCodeOnly(true)
+	if err := srv.SetProfile(profile); err != nil {
+		return err
 	}
 	waitBG := md.StartBackgroundSync(ctx)
 	var waitInit func()
@@ -451,7 +451,7 @@ func runMultiSyncWithFormat(ctx context.Context, registryPath string, fromCacheO
 	return nil
 }
 
-func runMultiMCP(ctx context.Context, registryPath, sockOverride, httpOverride string, readOnly, noAutoStart, codeOnly bool) error {
+func runMultiMCP(ctx context.Context, registryPath, sockOverride, httpOverride string, readOnly, noAutoStart bool, profile string) error {
 	reg, err := config.LoadRegistry(registryPath)
 	if err != nil {
 		return err
@@ -491,8 +491,8 @@ func runMultiMCP(ctx context.Context, registryPath, sockOverride, httpOverride s
 		if err != nil {
 			return err
 		}
-		if codeOnly {
-			srv.SetCodeOnly(true)
+		if err := srv.SetProfile(profile); err != nil {
+			return err
 		}
 		return srv.ServeStdio(ctx, os.Stdin, os.Stdout)
 	}
@@ -504,5 +504,5 @@ func runMultiMCP(ctx context.Context, registryPath, sockOverride, httpOverride s
 			autoArgs = append(autoArgs, "--http", httpAddr, "--http-best-effort")
 		}
 	}
-	return mcpserver.RunStdioProxyWithCodeOnly(ctx, sockPath, autoArgs, os.Stdin, os.Stdout, codeOnly)
+	return mcpserver.RunStdioProxyWithProfile(ctx, sockPath, autoArgs, os.Stdin, os.Stdout, profile)
 }

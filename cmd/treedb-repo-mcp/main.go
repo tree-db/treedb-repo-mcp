@@ -83,7 +83,7 @@ func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.sourceKind, "source-kind", "", "Source kind (auto, git_repo, or corpus)")
 	fs.Var(&f.indexPDFs, "index-pdfs", "Enable or disable PDF indexing (default: false for git_repo, true for corpus)")
 	fs.Int64Var(&f.maxDocBytes, "max-doc-bytes", config.DefaultMaxDocBytes, "Maximum single PDF/document file size in bytes")
-	fs.StringVar(&f.pdfExtractor, "pdf-extractor", "", "PDF extractor backend (auto, pdftotext, or off)")
+	fs.StringVar(&f.pdfExtractor, "pdf-extractor", "", "PDF extractor backend (auto, liteparse, pdftotext, or off)")
 	fs.StringVar(&f.pdfOCR, "pdf-ocr", "", "PDF OCR mode (auto, all, off, or cmd)")
 	fs.IntVar(&f.pdfMaxPages, "pdf-max-pages", config.DefaultPDFMaxPages, "Maximum PDF pages extracted per document")
 	fs.IntVar(&f.pdfChunkSize, "pdf-chunk-size", config.DefaultPDFChunkSizeRunes, "Target PDF chunk size in runes")
@@ -733,21 +733,42 @@ func runSync(args []string) error {
 	return nil
 }
 
+func resolveCLIProfile(profileFlag string, codeOnly bool) (string, error) {
+	raw := strings.TrimSpace(profileFlag)
+	norm, err := mcpserver.NormalizeProfile(raw)
+	if err != nil {
+		return "", err
+	}
+	if codeOnly {
+		if raw != "" && norm != mcpserver.ProfileCode && norm != mcpserver.ProfileFull {
+			return "", fmt.Errorf("--code-only cannot be combined with --profile=%s", raw)
+		}
+		return mcpserver.ProfileCode, nil
+	}
+	return norm, nil
+}
+
 func runDaemon(args []string) error {
 	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
 	skipInitialSync := fs.Bool("skip-initial-sync", false, "Do not run initial incremental sync before opening MCP listeners")
 	httpBestEffort := fs.Bool("http-best-effort", false, "Keep running on Unix socket if --http bind fails (used by stdio auto-start)")
-	codeOnly := fs.Bool("code-only", false, "Expose only the 6 core code navigation MCP tools for minimal schema token overhead")
+	codeOnly := fs.Bool("code-only", false, "Alias for --profile=code (expose only core code navigation MCP tools)")
+	profileFlag := fs.String("profile", "", "MCP tool profile: full (default), code, or docs")
 	_ = fs.Parse(args)
+
+	profile, err := resolveCLIProfile(*profileFlag, *codeOnly)
+	if err != nil {
+		return err
+	}
 
 	defer applyAutoMemoryLimit(false)()
 
 	if strings.TrimSpace(cf.configPath) != "" {
 		ctx, cancel := signalContext()
 		defer cancel()
-		return runMultiDaemon(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *skipInitialSync, *httpBestEffort, *codeOnly)
+		return runMultiDaemon(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *skipInitialSync, *httpBestEffort, profile)
 	}
 
 	cfg, err := cf.toConfig()
@@ -772,8 +793,8 @@ func runDaemon(args []string) error {
 	waitBG := d.StartBackgroundSync(ctx)
 	var waitInit func()
 	srv := mcpserver.New(st, d)
-	if *codeOnly {
-		srv.SetCodeOnly(true)
+	if err := srv.SetProfile(profile); err != nil {
+		return err
 	}
 	serveErr := d.ServeWithReady(ctx, srv, func() {
 		if !*skipInitialSync {
@@ -803,19 +824,25 @@ func runMCPWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, s
 	bindPackFlags(fs, &pf)
 	readOnly := fs.Bool("readonly", false, "Open TreeDB directly in read-only mode without connecting to or starting a daemon")
 	noAutoStart := fs.Bool("no-autostart", false, "Do not auto-start the daemon if the Unix socket is not listening")
-	codeOnly := fs.Bool("code-only", false, "Expose only the 6 core code navigation MCP tools for minimal schema token overhead")
+	codeOnly := fs.Bool("code-only", false, "Alias for --profile=code (expose only core code navigation MCP tools)")
+	profileFlag := fs.String("profile", "", "MCP tool profile: full (default), code, or docs")
 	refreshInterval := fs.Duration("refresh-interval", 0, "Optional background release-pack manifest refresh interval in --pack mode (0 disables polling)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
+	profile, err := resolveCLIProfile(*profileFlag, *codeOnly)
+	if err != nil {
+		return err
+	}
+
 	if strings.TrimSpace(pf.pack) != "" {
 		explicit := collectExplicitFlags(fs)
-		return runPackMCPWithIO(ctx, pf, cf, explicit, *refreshInterval, *codeOnly, stdin, stdout, stderr, onListen)
+		return runPackMCPWithIO(ctx, pf, cf, explicit, *refreshInterval, profile, stdin, stdout, stderr, onListen)
 	}
 
 	if strings.TrimSpace(cf.configPath) != "" {
-		return runMultiMCP(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *readOnly, *noAutoStart, *codeOnly)
+		return runMultiMCP(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *readOnly, *noAutoStart, profile)
 	}
 
 	cfg, err := cf.toConfig()
@@ -830,8 +857,8 @@ func runMCPWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, s
 		}
 		defer st.Close()
 		srv := mcpserver.New(st, nil)
-		if *codeOnly {
-			srv.SetCodeOnly(true)
+		if err := srv.SetProfile(profile); err != nil {
+			return err
 		}
 		return srv.ServeStdio(ctx, stdin, stdout)
 	}
@@ -840,7 +867,7 @@ func runMCPWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, s
 	if !*noAutoStart {
 		autoArgs = cf.daemonAutoStartArgs(cfg)
 	}
-	return mcpserver.RunStdioProxyWithCodeOnly(ctx, cfg.SocketPath, autoArgs, stdin, stdout, *codeOnly)
+	return mcpserver.RunStdioProxyWithProfile(ctx, cfg.SocketPath, autoArgs, stdin, stdout, profile)
 }
 
 func printPrettyJSON(raw []byte) error {

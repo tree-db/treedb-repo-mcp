@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -19,10 +21,12 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/collections/chunking"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest/symbols"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -83,6 +87,28 @@ type commitOverlay struct {
 
 func (o *commitOverlay) isFastPath() bool {
 	return o == nil || len(o.MaskedPaths) == 0
+}
+
+// firstChangedPDF returns the first lexicographically sorted `.pdf` path that
+// was added, modified, or renamed-in relative to the indexed base commit.
+// Pure deletions are excluded because base-result masking already removes them.
+func (o *commitOverlay) firstChangedPDF() (string, bool) {
+	if o == nil || len(o.MaskedPaths) == 0 {
+		return "", false
+	}
+	var changed string
+	for p := range o.MaskedPaths {
+		if !isPDFPath(p) {
+			continue
+		}
+		if f, ok := o.Files[p]; ok && f != nil && f.Status == "deleted" {
+			continue
+		}
+		if changed == "" || p < changed {
+			changed = p
+		}
+	}
+	return changed, changed != ""
 }
 
 func (o *commitOverlay) stampSnapshot(snap *SnapshotInfo) *SnapshotInfo {
@@ -233,6 +259,127 @@ func gitResolveCommitSHA(ctx context.Context, repoDir, ref string) (string, erro
 		return "", fmt.Errorf("resolve git ref %q: empty commit SHA", ref)
 	}
 	return sha, nil
+}
+
+// gitHashCommitBlobBounded streams `git cat-file blob <targetSHA>:<treePath>`
+// through SHA-256 while bounding reads to maxBytes so large/hostile blobs never
+// buffer into memory.
+func gitHashCommitBlobBounded(ctx context.Context, repoDir, targetSHA, lookupPath string, maxBytes int64) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if maxBytes <= 0 {
+		maxBytes = config.DefaultMaxDocBytes
+	}
+	prefix, err := gitRepoSubdirPrefix(ctx, repoDir)
+	if err != nil {
+		return "", err
+	}
+	treePath := lookupPath
+	if prefix != "" {
+		treePath = prefix + lookupPath
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, "git", "-C", repoDir, "cat-file", "blob", targetSHA+":"+treePath)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+
+	readDone := make(chan struct{})
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		select {
+		case <-runCtx.Done():
+			_ = stdout.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		case <-readDone:
+		}
+	}()
+
+	h := sha256.New()
+	n, copyErr := io.Copy(h, io.LimitReader(stdout, maxBytes+1))
+	close(readDone)
+	<-cancelDone
+
+	tooLarge := n > maxBytes
+	if tooLarge && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	waitErr := cmd.Wait()
+	if runCtx.Err() != nil {
+		return "", runCtx.Err()
+	}
+	if tooLarge {
+		return "", fmt.Errorf("git blob %s:%s exceeds max_doc_bytes (%d)", targetSHA[:min(12, len(targetSHA))], treePath, maxBytes)
+	}
+	if copyErr != nil {
+		return "", copyErr
+	}
+	if waitErr != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return "", fmt.Errorf("%w: %s", waitErr, msg)
+		}
+		return "", waitErr
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (e *Engine) lookupIndexedRepoFileSHA256(normPath string) string {
+	if e == nil || e.store == nil || e.store.RepoFilesMeta == nil || strings.TrimSpace(normPath) == "" {
+		return ""
+	}
+	raw, err := doccodec.GetJSON(e.store.RepoFilesMeta, []byte(store.EncodeParentID(normPath)))
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	sha, err := jsonparser.GetString(raw, "sha256")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(sha)
+}
+
+// verifyIndexedPDFMatchesCommit verifies that the indexed PDF revision recorded
+// in repo_files_meta matches the exact git blob at targetSHA before stamping a
+// commit-pinned PDF response. This prevents a retained PDF from an earlier
+// commit (e.g. preserved during extractor unavailability) from being stamped with
+// a newer commit SHA.
+func (e *Engine) verifyIndexedPDFMatchesCommit(ctx context.Context, refLabel, targetSHA, normPath string) error {
+	if e == nil || e.store == nil {
+		return fmt.Errorf("commit-pinned ref %q failed closed: store unavailable", refLabel)
+	}
+	indexedSHA := e.lookupIndexedRepoFileSHA256(normPath)
+	if indexedSHA == "" {
+		return fmt.Errorf("commit-pinned ref %q failed closed: indexed PDF %q has no recorded SHA-256 in repo_files_meta", refLabel, normPath)
+	}
+	cfg := e.store.Config()
+	repoDir := strings.TrimSpace(cfg.RepoDir)
+	if repoDir == "" {
+		return fmt.Errorf("commit-pinned ref %q failed closed: repository directory unavailable for PDF verification", refLabel)
+	}
+	blobSHA, err := gitHashCommitBlobBounded(ctx, repoDir, targetSHA, normPath, cfg.EffectiveMaxDocBytes())
+	if err != nil {
+		return fmt.Errorf("commit-pinned ref %q failed closed: verify git blob for %q at %s: %w", refLabel, normPath, targetSHA[:min(12, len(targetSHA))], err)
+	}
+	if !strings.EqualFold(indexedSHA, blobSHA) {
+		return fmt.Errorf(
+			"commit-pinned ref %q failed closed: indexed PDF %q (sha256=%s) does not match commit %s blob (sha256=%s); re-sync required",
+			refLabel, normPath, indexedSHA[:min(12, len(indexedSHA))], targetSHA[:min(12, len(targetSHA))], blobSHA[:min(12, len(blobSHA))],
+		)
+	}
+	return nil
 }
 
 // verifyOverlayBaseStable confirms the base index sync_state has not shifted
@@ -1027,6 +1174,9 @@ func (e *Engine) searchOverlayCode(
 	maxPerFile int,
 ) []Hit {
 	if ov == nil || len(ov.Files) == 0 {
+		return nil
+	}
+	if strings.TrimSpace(opts.Author) != "" || opts.PageMin > 0 || opts.PageMax > 0 {
 		return nil
 	}
 	qMode := normalizeQueryMode(opts.QueryMode)

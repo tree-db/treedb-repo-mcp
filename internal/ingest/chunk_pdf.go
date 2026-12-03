@@ -26,6 +26,7 @@ type PageChunkMap struct {
 	StartByte int      `json:"start_byte,omitempty"`
 	EndByte   int      `json:"end_byte,omitempty"`
 	OCRUsed   bool     `json:"ocr_used,omitempty"`
+	Complex   bool     `json:"complex,omitempty"`
 }
 
 // DocOutlineRecord is persisted in TreeDB's doc_outlines collection (TemplateV1)
@@ -36,6 +37,7 @@ type DocOutlineRecord struct {
 	DocAuthor        string                `json:"doc_author,omitempty"`
 	PageCount        int                   `json:"page_count"`
 	ExtractorVersion string                `json:"extractor_version,omitempty"`
+	ComplexPages     []int                 `json:"complex_pages,omitempty"`
 	Outline          []extract.OutlineNode `json:"outline,omitempty"`
 	Pages            []PageChunkMap        `json:"pages,omitempty"`
 }
@@ -58,6 +60,21 @@ func DecodeDocOutlineRecord(data []byte, out *DocOutlineRecord) error {
 			out.PageCount, err = jsoncodec.Int(val, dt)
 		case "extractor_version":
 			out.ExtractorVersion, err = jsoncodec.String(val, dt, &scratch)
+		case "complex_pages":
+			if dt == jsonparser.Null {
+				return nil
+			}
+			if dt != jsonparser.Array {
+				return fmt.Errorf("expected complex_pages array, got %s", dt)
+			}
+			err = jsoncodec.DecodeArray(val, func(elem []byte, elemType jsonparser.ValueType) error {
+				n, nErr := jsoncodec.Int(elem, elemType)
+				if nErr != nil {
+					return nErr
+				}
+				out.ComplexPages = append(out.ComplexPages, n)
+				return nil
+			})
 		case "outline":
 			if dt == jsonparser.Null {
 				return nil
@@ -118,6 +135,8 @@ func DecodeDocOutlineRecord(data []byte, out *DocOutlineRecord) error {
 						pm.EndByte, fErr = jsoncodec.Int(v, vdt)
 					case "ocr_used":
 						pm.OCRUsed, fErr = jsoncodec.Bool(v, vdt)
+					case "complex":
+						pm.Complex, fErr = jsoncodec.Bool(v, vdt)
 					}
 					return fErr
 				}); pErr != nil {
@@ -164,6 +183,7 @@ type pdfPageSpan struct {
 	startLine int
 	endLine   int
 	ocrUsed   bool
+	complex   bool
 	firstBBox *extract.BBox
 }
 
@@ -214,6 +234,7 @@ func ChunkExtractedPDF(parentID, normPath string, doc *extract.ExtractedDoc, cfg
 			startByte: startByte,
 			endByte:   endByte,
 			ocrUsed:   p.OCRUsed,
+			complex:   p.Complex,
 			firstBBox: firstBBox,
 		})
 	}
@@ -282,7 +303,11 @@ func ChunkExtractedPDF(parentID, normPath string, doc *extract.ExtractedDoc, cfg
 	}
 
 	pageMaps := make([]PageChunkMap, len(pageSpans))
+	var complexPages []int
 	for i, ps := range pageSpans {
+		if ps.complex {
+			complexPages = append(complexPages, ps.pageNum)
+		}
 		pageMaps[i] = PageChunkMap{
 			PageNum:   ps.pageNum,
 			PageLabel: ps.pageLabel,
@@ -291,6 +316,7 @@ func ChunkExtractedPDF(parentID, normPath string, doc *extract.ExtractedDoc, cfg
 			StartByte: ps.startByte,
 			EndByte:   ps.endByte,
 			OCRUsed:   ps.ocrUsed,
+			Complex:   ps.complex,
 		}
 	}
 
@@ -387,6 +413,7 @@ func ChunkExtractedPDF(parentID, normPath string, doc *extract.ExtractedDoc, cfg
 			DocAuthor:        author,
 			PageCount:        pageCount,
 			ExtractorVersion: doc.ExtractorVersion,
+			ComplexPages:     complexPages,
 			Outline:          outlineCopy,
 			Pages:            pageMaps,
 		},

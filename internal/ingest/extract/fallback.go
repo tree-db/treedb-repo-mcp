@@ -58,13 +58,28 @@ type FallbackExtractor struct {
 	resolvedBin string
 }
 
-// NewDefaultExtractor creates the default Phase 1 backend-agnostic extractor.
+// NewDefaultExtractor creates the default PDF extractor for mode:
+//   - "", "auto": LiteParseExtractor with FallbackExtractor fallback when lit is unavailable/offline
+//   - "liteparse", "lit": explicit LiteParseExtractor (no silent pdftotext fallback)
+//   - "pdftotext": FallbackExtractor using pdftotext only
+//   - "off": FallbackExtractor disabled (returns ErrExtractorUnavailable)
 func NewDefaultExtractor(mode string) PDFExtractor {
 	m := strings.ToLower(strings.TrimSpace(mode))
-	if m == "" {
-		m = "auto"
+	switch m {
+	case "off", "pdftotext":
+		return &FallbackExtractor{Mode: m}
+	case "", "auto":
+		return &LiteParseExtractor{
+			Mode:     "auto",
+			Fallback: &FallbackExtractor{Mode: "auto"},
+		}
+	case "liteparse", "lit":
+		return &LiteParseExtractor{
+			Mode: "liteparse",
+		}
+	default:
+		return &FallbackExtractor{Mode: m}
 	}
-	return &FallbackExtractor{Mode: m}
 }
 
 func (e *FallbackExtractor) resolvePDFToText() string {

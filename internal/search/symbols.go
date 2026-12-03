@@ -945,6 +945,9 @@ func isSingleCodeIdentifier(raw string) bool {
 }
 
 func symbolMatchesCodeOpts(doc storedSymbolDoc, opts CodeOptions) bool {
+	if strings.TrimSpace(opts.Author) != "" || opts.PageMin > 0 || opts.PageMax > 0 {
+		return false
+	}
 	if opts.ExcludeTests && isTestSourcePath(doc.Path) {
 		return false
 	}

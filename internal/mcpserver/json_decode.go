@@ -552,6 +552,10 @@ type getFileContextParams struct {
 	ChunkOrdinal *int
 	StartLine    int
 	EndLine      int
+	StartPage    int
+	EndPage      int
+	Outline      bool
+	IncludeImage bool
 	Full         bool
 }
 
@@ -588,6 +592,14 @@ func decodeGetFileContextParams(data []byte, out *getFileContextParams) error {
 			out.StartLine, err = jsoncodec.Int(val, dt)
 		case "end_line":
 			out.EndLine, err = jsoncodec.Int(val, dt)
+		case "start_page":
+			out.StartPage, err = jsoncodec.Int(val, dt)
+		case "end_page":
+			out.EndPage, err = jsoncodec.Int(val, dt)
+		case "outline":
+			out.Outline, err = jsoncodec.Bool(val, dt)
+		case "include_image":
+			out.IncludeImage, err = jsoncodec.Bool(val, dt)
 		case "full":
 			out.Full, err = jsoncodec.Bool(val, dt)
 		}

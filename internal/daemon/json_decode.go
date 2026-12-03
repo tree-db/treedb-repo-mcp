@@ -95,6 +95,14 @@ func DecodeRegisterRepoRequest(data []byte, req *RegisterRepoRequest) error {
 			req.Aliases, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "include_extensions":
 			req.IncludeExtensions, err = jsoncodec.StringSlice(val, dt, &scratch)
+		case "source_kind":
+			req.SourceKind, err = jsoncodec.String(val, dt, &scratch)
+		case "index_pdfs":
+			req.IndexPDFs, err = jsoncodec.BoolPtr(val, dt)
+		case "max_doc_bytes":
+			req.MaxDocBytes, err = jsoncodec.Int64(val, dt)
+		case "pdf_ocr":
+			req.PDFOCR, err = jsoncodec.String(val, dt, &scratch)
 		case "pinned":
 			req.Pinned, err = jsoncodec.Bool(val, dt)
 		case "disable_github":

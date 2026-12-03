@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"fmt"
 	"path"
 	"path/filepath"
 	"strings"
@@ -23,7 +24,10 @@ func hasFileListFilter(opts CodeOptions) bool {
 		strings.TrimSpace(opts.SubDir) != "" ||
 		strings.TrimSpace(opts.Ext) != "" ||
 		strings.TrimSpace(opts.Lang) != "" ||
-		strings.TrimSpace(opts.Path) != ""
+		strings.TrimSpace(opts.Path) != "" ||
+		strings.TrimSpace(opts.Author) != "" ||
+		opts.PageMin > 0 ||
+		opts.PageMax > 0
 }
 
 // matchPathGlob matches relPath against one or more comma- or pipe-separated
@@ -112,6 +116,12 @@ func (e *Engine) listCodeFiles(ctx context.Context, opts CodeOptions, start time
 	if err := ctx.Err(); err != nil {
 		return Response{}, err
 	}
+	if opts.PageMin < 0 || opts.PageMax < 0 {
+		return Response{}, errors.New("page_min and page_max must be >= 0")
+	}
+	if opts.PageMin > 0 && opts.PageMax > 0 && opts.PageMax < opts.PageMin {
+		return Response{}, fmt.Errorf("page_max (%d) must be >= page_min (%d)", opts.PageMax, opts.PageMin)
+	}
 	topK := opts.TopK
 	if topK <= 0 {
 		topK = 50
@@ -120,11 +130,20 @@ func (e *Engine) listCodeFiles(ctx context.Context, opts CodeOptions, start time
 		topK = 100
 	}
 
+	hasPDFMetaFilter := strings.TrimSpace(opts.Author) != "" || opts.PageMin > 0 || opts.PageMax > 0
 	if strings.TrimSpace(opts.Ref) != "" {
 		for attempt := 0; attempt < 2; attempt++ {
 			ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
 			if ovErr != nil {
 				return Response{}, ovErr
+			}
+			if hasPDFMetaFilter && !ov.isFastPath() {
+				if pdfPath, hasChangedPDF := ov.firstChangedPDF(); hasChangedPDF {
+					return Response{}, fmt.Errorf(
+						"commit-pinned ref failed closed: pdf page/author filters cannot be served for ref %q because PDF %q changed relative to indexed commit %s",
+						strings.TrimSpace(opts.Ref), pdfPath, ov.BaseSHA,
+					)
+				}
 			}
 			res, err := e.listCodeFilesWithOverlay(ctx, opts, topK, ov, start)
 			if err != nil {
@@ -194,6 +213,9 @@ func (e *Engine) listCodeFilesWithOverlay(ctx context.Context, opts CodeOptions,
 	extFilter := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opts.Ext), "."))
 	langFilter := strings.ToLower(strings.TrimSpace(opts.Lang))
 	globFilter := strings.TrimSpace(opts.PathGlob)
+	authorFilter := strings.ToLower(strings.TrimSpace(opts.Author))
+	hasPageFilter := opts.PageMin > 0 || opts.PageMax > 0
+	hasPDFMetaFilter := authorFilter != "" || hasPageFilter
 
 	seekPrefix := ""
 	switch {
@@ -320,6 +342,8 @@ func (e *Engine) listCodeFilesWithOverlay(ctx context.Context, opts CodeOptions,
 					Lang          string
 					TopDir        string
 					SubDir        string
+					DocAuthor     string
+					PageCount     int
 				}
 				var scratch []byte
 				if err := jsoncodec.DecodeObject(docBytes, func(key, val []byte, dt jsonparser.ValueType) error {
@@ -335,6 +359,10 @@ func (e *Engine) listCodeFilesWithOverlay(ctx context.Context, opts CodeOptions,
 						meta.TopDir, fErr = jsoncodec.String(val, dt, &scratch)
 					case "sub_dir":
 						meta.SubDir, fErr = jsoncodec.String(val, dt, &scratch)
+					case "doc_author":
+						meta.DocAuthor, fErr = jsoncodec.String(val, dt, &scratch)
+					case "page_count":
+						meta.PageCount, fErr = jsoncodec.Int(val, dt)
 					}
 					return fErr
 				}); err != nil {
@@ -345,6 +373,20 @@ func (e *Engine) listCodeFilesWithOverlay(ctx context.Context, opts CodeOptions,
 				}
 				if !matchesMetaFilters(meta.Ext, meta.Lang, meta.TopDir, meta.SubDir) {
 					return true, nil
+				}
+				if authorFilter != "" {
+					if meta.DocAuthor == "" || !strings.Contains(strings.ToLower(meta.DocAuthor), authorFilter) {
+						return true, nil
+					}
+				}
+				if hasPageFilter {
+					// Non-PDFs have PageCount == 0 and are excluded; PDFs span [1, PageCount].
+					if meta.PageCount <= 0 {
+						return true, nil
+					}
+					if opts.PageMin > 0 && meta.PageCount < opts.PageMin {
+						return true, nil
+					}
 				}
 				addPath(p, false)
 				return true, nil
@@ -359,7 +401,7 @@ func (e *Engine) listCodeFilesWithOverlay(ctx context.Context, opts CodeOptions,
 		}
 	}
 
-	if ov != nil && !ov.isFastPath() {
+	if ov != nil && !ov.isFastPath() && !hasPDFMetaFilter {
 		for p, f := range ov.Files {
 			if f == nil || f.Status != "indexed" {
 				continue
