@@ -1167,6 +1167,29 @@ func (m *MultiDaemon) maintainControlStore(ctx context.Context, now time.Time, d
 	}
 }
 
+func (m *MultiDaemon) maintainGlobalMemory(ctx context.Context) {
+	if m == nil || m.globalMem == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	st, err := m.globalMem.MaintainIfNeeded(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			m.logf("[memory] maintain global-memory failed: %v", err)
+		}
+		return
+	}
+	if st.Compacted {
+		m.logf("[memory] compacted global-memory: %d -> %d bytes (reclaimed %d bytes, %dms)",
+			st.BeforeBytes, st.AfterBytes, st.ReclaimedBytes, st.DurationMs)
+	}
+}
+
 func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 	ticker := time.NewTicker(1 * time.Hour)
 	defer ticker.Stop()
@@ -1176,6 +1199,7 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 		now := time.Now().UTC()
 		doPrune := lastPrune.IsZero() || now.Sub(lastPrune) >= 24*time.Hour
 		m.maintainControlStore(ctx, now, doPrune)
+		m.maintainGlobalMemory(ctx)
 		if doPrune {
 			lastPrune = now
 		}

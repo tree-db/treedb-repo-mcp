@@ -237,6 +237,85 @@ func NewService(st *store.Store) *Service {
 	}
 }
 
+// MaintainStats summarizes one debt-gated global-memory maintenance pass.
+type MaintainStats struct {
+	Compacted      bool  `json:"compacted"`
+	BeforeBytes    int64 `json:"before_bytes"`
+	AfterBytes     int64 `json:"after_bytes"`
+	ReclaimedBytes int64 `json:"reclaimed_bytes"`
+	DurationMs     int64 `json:"duration_ms"`
+}
+
+// MaintainIfNeeded inspects storage hygiene without blocking readers and, when
+// actionable compaction, typed-storage part fragmentation, or reclaimable/unknown
+// column-asset debt exists, runs Store.Maintain(ctx, false, true) under s.writeMu.
+func (s *Service) MaintainIfNeeded(ctx context.Context) (MaintainStats, error) {
+	if s == nil || s.store == nil || s.store.ReadOnly() {
+		return MaintainStats{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return MaintainStats{}, err
+	}
+	snap := s.store.InspectStorageHygiene(ctx)
+	if err := ctx.Err(); err != nil {
+		return MaintainStats{}, err
+	}
+	// Note: repairable unknown-segment states (live protected bytes inside an
+	// unknown segment) are already signaled via ts.RemainingPartCompactionDebt
+	// by CompactStoragePlan; unrepairable fail-closed reachability states
+	// remain alert-only to avoid futile hourly maintenance retries.
+	needsMaintain := snap.ReclaimableColumnSegments > 0 ||
+		snap.CompactReclaimableBytes >= 256<<10
+	if !needsMaintain {
+		for _, ts := range snap.TypedStorageDebt {
+			if ts.Enabled && (ts.RemainingPartCompactionDebt || ts.RemainingRewriteSegments > 0 || ts.RemainingGCSegments > 0) {
+				needsMaintain = true
+				break
+			}
+		}
+	}
+	if !needsMaintain {
+		if textNeeds, err := s.store.NeedsStorageCompaction(); err == nil && textNeeds {
+			needsMaintain = true
+		}
+	}
+	if !needsMaintain {
+		return MaintainStats{
+			BeforeBytes: snap.TotalBytes,
+			AfterBytes:  snap.TotalBytes,
+		}, nil
+	}
+
+	start := time.Now()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return MaintainStats{}, err
+	}
+	beforeBytes := s.store.DiskUsageBytes()
+	if _, err := s.store.Maintain(ctx, false, true); err != nil {
+		return MaintainStats{
+			BeforeBytes: beforeBytes,
+			DurationMs:  time.Since(start).Milliseconds(),
+		}, err
+	}
+	afterBytes := s.store.DiskUsageBytes()
+	reclaimed := beforeBytes - afterBytes
+	if reclaimed < 0 {
+		reclaimed = 0
+	}
+	return MaintainStats{
+		Compacted:      true,
+		BeforeBytes:    beforeBytes,
+		AfterBytes:     afterBytes,
+		ReclaimedBytes: reclaimed,
+		DurationMs:     time.Since(start).Milliseconds(),
+	}, nil
+}
+
 func (s *Service) cachedSubdirPrefix(ctx context.Context, repoDir string) string {
 	s.subdirOnce.Do(func() {
 		s.subdirPrefix = gitSubdirPrefix(ctx, repoDir)

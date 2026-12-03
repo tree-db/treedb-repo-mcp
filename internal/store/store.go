@@ -1934,9 +1934,11 @@ type StorageHygieneSnapshot struct {
 	ValueLogBytes             int64                                              `json:"value_vlog_bytes"`
 	ColumnAssetsBytes         int64                                              `json:"column_assets_bytes"`
 	ColumnAssetSegmentFiles   int                                                `json:"column_asset_segment_files"`
-	ReclaimableColumnSegments int                                                `json:"reclaimable_column_segments"`
-	ReclaimableColumnBytes    int64                                              `json:"reclaimable_column_bytes"`
-	HasCompactPlan            bool                                               `json:"has_compact_plan"`
+	ReclaimableColumnSegments    int                                                `json:"reclaimable_column_segments"`
+	ReclaimableColumnBytes       int64                                              `json:"reclaimable_column_bytes"`
+	UnknownColumnSegments        int                                                `json:"unknown_column_segments,omitempty"`
+	IncompleteColumnReachability int                                                `json:"incomplete_column_reachability,omitempty"`
+	HasCompactPlan               bool                                               `json:"has_compact_plan"`
 	HasCompactDebt            bool                                               `json:"has_compact_debt,omitempty"`
 	LeafPackUnsupported       bool                                               `json:"leaf_pack_unsupported,omitempty"`
 	CompactDebt               backenddb.CompactStorageDebt                       `json:"compact_debt"`
@@ -1994,6 +1996,10 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 		}
 		snap.ReclaimableColumnSegments += dry.SegmentsEligible
 		snap.ReclaimableColumnBytes += dry.BytesEligible
+		snap.UnknownColumnSegments += dry.Plan.Segments.Unknown
+		if !dry.Plan.Complete {
+			snap.IncompleteColumnReachability++
+		}
 	}
 
 	if ctx.Err() == nil {

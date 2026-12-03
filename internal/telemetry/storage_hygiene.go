@@ -69,9 +69,11 @@ type DBStorageHygiene struct {
 	ValueLogBytes             int64                                              `json:"value_vlog_bytes"`
 	ColumnAssetsBytes         int64                                              `json:"column_assets_bytes"`
 	ColumnAssetSegmentFiles   int                                                `json:"column_asset_segment_files"`
-	ReclaimableColumnSegments int                                                `json:"reclaimable_column_segments"`
-	ReclaimableColumnBytes    int64                                              `json:"reclaimable_column_bytes"`
-	CompactReclaimableBytes   int64                                              `json:"compact_reclaimable_bytes"`
+	ReclaimableColumnSegments    int                                                `json:"reclaimable_column_segments"`
+	ReclaimableColumnBytes       int64                                              `json:"reclaimable_column_bytes"`
+	UnknownColumnSegments        int                                                `json:"unknown_column_segments,omitempty"`
+	IncompleteColumnReachability int                                                `json:"incomplete_column_reachability,omitempty"`
+	CompactReclaimableBytes      int64                                              `json:"compact_reclaimable_bytes"`
 	CompactBloatRatio         float64                                            `json:"compact_bloat_ratio,omitempty"`
 	LeafPackUnsupported       bool                                               `json:"leaf_pack_unsupported,omitempty"`
 	CompactDebt               backenddb.CompactStorageDebt                       `json:"compact_debt"`
@@ -263,6 +265,25 @@ func evaluateDBStorageWarnings(db *DBStorageHygiene) {
 			Bytes:    db.ColumnAssetsBytes,
 			Count:    db.ColumnAssetSegmentFiles,
 			Message:  fmt.Sprintf("%s: column_assets has %d segment files (> %d threshold, %s)", db.Target, db.ColumnAssetSegmentFiles, StorageWarnColumnAssetSegmentFiles, formatBytesMiB(db.ColumnAssetsBytes)),
+		})
+	}
+
+	if db.UnknownColumnSegments > 0 || db.IncompleteColumnReachability > 0 {
+		count := db.UnknownColumnSegments
+		var msg string
+		if db.UnknownColumnSegments > 0 {
+			msg = fmt.Sprintf("%s: column_assets reachability incomplete across %d collection(s) (%d unknown segment(s)); ColumnAssetGC is fail-closed until evacuated", db.Target, db.IncompleteColumnReachability, db.UnknownColumnSegments)
+		} else {
+			count = db.IncompleteColumnReachability
+			msg = fmt.Sprintf("%s: column_assets reachability incomplete across %d collection(s) (missing/uncertain/out-of-bounds refs or unconvertible pins); ColumnAssetGC is fail-closed", db.Target, db.IncompleteColumnReachability)
+		}
+		db.Warnings = append(db.Warnings, StorageWarning{
+			Target:   db.Target,
+			Kind:     "column_reachability_incomplete",
+			Severity: "critical",
+			Path:     filepath.Join(db.DBDir, "column_assets"),
+			Count:    count,
+			Message:  msg,
 		})
 	}
 
@@ -458,9 +479,11 @@ func InspectStoreStorageHygiene(ctx context.Context, target string, st *store.St
 		ValueLogBytes:             snap.ValueLogBytes,
 		ColumnAssetsBytes:         snap.ColumnAssetsBytes,
 		ColumnAssetSegmentFiles:   snap.ColumnAssetSegmentFiles,
-		ReclaimableColumnSegments: snap.ReclaimableColumnSegments,
-		ReclaimableColumnBytes:    snap.ReclaimableColumnBytes,
-		CompactReclaimableBytes:   snap.CompactReclaimableBytes,
+		ReclaimableColumnSegments:    snap.ReclaimableColumnSegments,
+		ReclaimableColumnBytes:       snap.ReclaimableColumnBytes,
+		UnknownColumnSegments:        snap.UnknownColumnSegments,
+		IncompleteColumnReachability: snap.IncompleteColumnReachability,
+		CompactReclaimableBytes:      snap.CompactReclaimableBytes,
 		LeafPackUnsupported:       snap.LeafPackUnsupported,
 		CompactDebt:               snap.CompactDebt,
 		TypedStorageDebt:          snap.TypedStorageDebt,

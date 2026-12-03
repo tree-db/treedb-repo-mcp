@@ -281,3 +281,28 @@ func TestControlStore_InspectStorageHygienePropagatesLeafPackUnsupported(t *test
 		t.Fatalf("CompactReclaimableBytes=%d, want %d (debt=%+v)", rep.CompactReclaimableBytes, wantReclaimable, rep.CompactDebt)
 	}
 }
+
+func TestEvaluateDBStorageWarnings_CriticalOnIncompleteColumnReachability(t *testing.T) {
+	db := DBStorageHygiene{
+		Target:                       "snissn/gomap",
+		DBDir:                        "/tmp/gomap/treedb",
+		UnknownColumnSegments:        1,
+		IncompleteColumnReachability: 1,
+	}
+	evaluateDBStorageWarnings(&db)
+	found := false
+	for _, w := range db.Warnings {
+		if w.Kind == "column_reachability_incomplete" {
+			found = true
+			if w.Severity != "critical" {
+				t.Fatalf("expected severity=critical, got %q", w.Severity)
+			}
+			if w.Count != 1 {
+				t.Fatalf("expected count=1, got %d", w.Count)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected column_reachability_incomplete warning, got %+v", db.Warnings)
+	}
+}
