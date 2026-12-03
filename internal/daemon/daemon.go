@@ -36,6 +36,8 @@ type StatusReport struct {
 	SocketPath       string                      `json:"socket_path,omitempty"`
 	HTTPAddr         string                      `json:"http_addr,omitempty"`
 	ReadOnly         bool                        `json:"read_only"`
+	PackTag          string                      `json:"pack_tag,omitempty"`
+	PackSource       string                      `json:"pack_source,omitempty"`
 	CurrentHeadSHA   string                      `json:"current_head_sha,omitempty"`
 	RepoSyncState    *store.SyncStateRecord      `json:"repo_sync_state,omitempty"`
 	GitHubSyncState  *store.SyncStateRecord      `json:"github_sync_state,omitempty"`
@@ -102,6 +104,10 @@ func buildStatusReportWithStorage(st *store.Store, rt *DaemonRuntimeStatus, cols
 		}
 	}
 	cfg := st.Config()
+	headSHA := ""
+	if strings.TrimSpace(cfg.RepoDir) != "" {
+		headSHA = ingest.GitHeadSHA(cfg.RepoDir)
+	}
 	rep := StatusReport{
 		RepoDir:        cfg.RepoDir,
 		GitHubRepo:     cfg.GitHubRepo,
@@ -109,7 +115,9 @@ func buildStatusReportWithStorage(st *store.Store, rt *DaemonRuntimeStatus, cols
 		SocketPath:     cfg.SocketPath,
 		HTTPAddr:       cfg.HTTPAddr,
 		ReadOnly:       st.ReadOnly(),
-		CurrentHeadSHA: ingest.GitHeadSHA(cfg.RepoDir),
+		PackTag:        strings.TrimSpace(cfg.PackTag),
+		PackSource:     strings.TrimSpace(cfg.PackSource),
+		CurrentHeadSHA: headSHA,
 		Embedding: EmbeddingStatus{
 			Enabled:    st.HasEmbedder(),
 			Provider:   cfg.Embedding.Provider,
@@ -123,6 +131,9 @@ func buildStatusReportWithStorage(st *store.Store, rt *DaemonRuntimeStatus, cols
 	}
 	if rec, ok, err := st.GetSyncState("repo"); err == nil && ok {
 		rep.RepoSyncState = &rec
+		if strings.TrimSpace(cfg.RepoDir) == "" && rep.CurrentHeadSHA == "" {
+			rep.CurrentHeadSHA = strings.TrimSpace(rec.HeadSHA)
+		}
 	}
 	if rec, ok, err := st.GetSyncState("github"); err == nil && ok {
 		rep.GitHubSyncState = &rec

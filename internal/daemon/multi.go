@@ -22,6 +22,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
+	"github.com/snissn/treedb-repo-mcp/internal/releasepack"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/snapshot"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -1365,21 +1366,37 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	hydratedFromSnapshot := false
 	if ghSlug != "" && !req.SkipSnapshotPull {
 		if _, statErr := os.Stat(resolved.Config.DBDir()); os.IsNotExist(statErr) {
-			pullCtx, pullCancel := context.WithTimeout(ctx, 20*time.Second)
-			pullRes, pullErr := snapshot.PullFromGitHubRelease(pullCtx, snapshot.PullOptions{
-				GitHubRepo:               ghSlug,
-				DestDataDir:              resolved.Config.DataDir,
-				StoreConfig:              resolved.Config,
-				ExpectedEmbedFingerprint: resolved.Config.Embedding.Fingerprint(),
-				APIBaseURL:               os.Getenv("TREEDB_MCP_SNAPSHOT_API_BASE"),
-			})
-			pullCancel()
-			if pullErr == nil {
-				hydratedFromSnapshot = true
-				m.logf("[%s] hydrated portable TreeDB snapshot from release (sha=%s, %d bytes)", name, pullRes.Manifest.IndexedSHA, pullRes.ArchiveBytes)
-			} else if !errors.Is(pullErr, snapshot.ErrSnapshotNotFound) {
-				m.logf("[%s] snapshot auto-hydration skipped: %v", name, pullErr)
+			packAPIBase := strings.TrimSpace(os.Getenv("TREEDB_MCP_RELEASEPACK_API_BASE"))
+			if packAPIBase == "" {
+				packAPIBase = strings.TrimSpace(os.Getenv("TREEDB_MCP_SNAPSHOT_API_BASE"))
 			}
+			pullCtx, pullCancel := context.WithTimeout(ctx, 60*time.Second)
+			packRes, packErr := releasepack.FetchIntoDir(pullCtx, releasepack.FetchOptions{
+				Repo:                     ghSlug,
+				ExpectedEmbedFingerprint: resolved.Config.Embedding.Fingerprint(),
+				APIBaseURL:               packAPIBase,
+			}, resolved.Config.DataDir)
+			if packErr == nil {
+				hydratedFromSnapshot = true
+				m.logf("[%s] hydrated physical TreeDB release pack (sha=%s, %d bytes)", name, packRes.IndexedSHA, packRes.ArchiveBytes)
+			} else if errors.Is(packErr, releasepack.ErrPackNotFound) {
+				pullRes, pullErr := snapshot.PullFromGitHubRelease(pullCtx, snapshot.PullOptions{
+					GitHubRepo:               ghSlug,
+					DestDataDir:              resolved.Config.DataDir,
+					StoreConfig:              resolved.Config,
+					ExpectedEmbedFingerprint: resolved.Config.Embedding.Fingerprint(),
+					APIBaseURL:               os.Getenv("TREEDB_MCP_SNAPSHOT_API_BASE"),
+				})
+				if pullErr == nil {
+					hydratedFromSnapshot = true
+					m.logf("[%s] hydrated portable TreeDB snapshot from release (sha=%s, %d bytes)", name, pullRes.Manifest.IndexedSHA, pullRes.ArchiveBytes)
+				} else if !errors.Is(pullErr, snapshot.ErrSnapshotNotFound) {
+					m.logf("[%s] snapshot auto-hydration skipped: %v", name, pullErr)
+				}
+			} else {
+				m.logf("[%s] physical release-pack auto-hydration skipped (no legacy fallback): %v", name, packErr)
+			}
+			pullCancel()
 		}
 	}
 

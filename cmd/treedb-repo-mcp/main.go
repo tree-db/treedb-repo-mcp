@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -314,6 +315,8 @@ Commands:
   db       TreeDB JSONL export/import & in-place format migration: db export-jsonl|import-jsonl|migrate-format
   pack     Build a portable, zstd-compressed physical TreeDB release pack (treedb-index-<shortsha>.tar.zst)
   verify-pack  Verify a physical TreeDB release pack (checksums, manifest parity, safe extract, RO smoke query)
+  fetch    Fetch, verify, and cache a physical TreeDB release pack from GitHub Releases (<owner>/<repo>[@<tag>])
+  cache    Inspect or prune the local physical release-pack cache: cache ls|prune
   version  Print server version
 `, mcpserver.ServerVersion)
 }
@@ -359,6 +362,10 @@ func main() {
 		err = runPack(args)
 	case "verify-pack":
 		err = runVerifyPack(args)
+	case "fetch":
+		err = runFetch(args)
+	case "cache":
+		err = runCache(args)
 	case "memory-serve":
 		err = runMemoryServe(args)
 	case "agent":
@@ -711,17 +718,32 @@ func runDaemon(args []string) error {
 }
 
 func runMCP(args []string) error {
-	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+	ctx, cancel := signalContext()
+	defer cancel()
+	return runMCPWithIO(ctx, args, os.Stdin, os.Stdout, os.Stderr, nil)
+}
+
+func runMCPWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, onListen func(addr string)) error {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
+	var pf packFlags
+	bindPackFlags(fs, &pf)
 	readOnly := fs.Bool("readonly", false, "Open TreeDB directly in read-only mode without connecting to or starting a daemon")
 	noAutoStart := fs.Bool("no-autostart", false, "Do not auto-start the daemon if the Unix socket is not listening")
 	codeOnly := fs.Bool("code-only", false, "Expose only the 6 core code navigation MCP tools for minimal schema token overhead")
-	_ = fs.Parse(args)
+	refreshInterval := fs.Duration("refresh-interval", 0, "Optional background release-pack manifest refresh interval in --pack mode (0 disables polling)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(pf.pack) != "" {
+		explicit := collectExplicitFlags(fs)
+		return runPackMCPWithIO(ctx, pf, cf, explicit, *refreshInterval, *codeOnly, stdin, stdout, stderr, onListen)
+	}
 
 	if strings.TrimSpace(cf.configPath) != "" {
-		ctx, cancel := signalContext()
-		defer cancel()
 		return runMultiMCP(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *readOnly, *noAutoStart, *codeOnly)
 	}
 
@@ -729,8 +751,6 @@ func runMCP(args []string) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := signalContext()
-	defer cancel()
 
 	if *readOnly {
 		st, err := store.Open(cfg, true)
@@ -742,34 +762,47 @@ func runMCP(args []string) error {
 		if *codeOnly {
 			srv.SetCodeOnly(true)
 		}
-		return srv.ServeStdio(ctx, os.Stdin, os.Stdout)
+		return srv.ServeStdio(ctx, stdin, stdout)
 	}
 
 	var autoArgs []string
 	if !*noAutoStart {
 		autoArgs = cf.daemonAutoStartArgs(cfg)
 	}
-	return mcpserver.RunStdioProxyWithCodeOnly(ctx, cfg.SocketPath, autoArgs, os.Stdin, os.Stdout, *codeOnly)
+	return mcpserver.RunStdioProxyWithCodeOnly(ctx, cfg.SocketPath, autoArgs, stdin, stdout, *codeOnly)
 }
 
 func printPrettyJSON(raw []byte) error {
+	return printPrettyJSONTo(os.Stdout, raw)
+}
+
+func printPrettyJSONTo(w io.Writer, raw []byte) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil
 	}
 	var buf bytes.Buffer
 	if err := jsoncodec.Indent(&buf, trimmed, "", "  "); err != nil {
-		fmt.Println(string(trimmed))
+		fmt.Fprintln(w, string(trimmed))
 		return nil
 	}
-	fmt.Println(buf.String())
+	fmt.Fprintln(w, buf.String())
 	return nil
 }
 
 func runQuery(args []string) error {
-	fs := flag.NewFlagSet("query", flag.ExitOnError)
+	ctx, cancel := signalContext()
+	defer cancel()
+	return runQueryWithWriters(ctx, args, os.Stdout, os.Stderr)
+}
+
+func runQueryWithWriters(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("query", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
+	var pf packFlags
+	bindPackFlags(fs, &pf)
 	direct := fs.Bool("direct", false, "Bypass running daemon Unix socket and open TreeDB directly in read-only mode")
 	target := fs.String("target", "all", "Search target: all, code, github, phrase, symbol")
 	ref := fs.String("ref", "", "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed overlay search")
@@ -792,21 +825,50 @@ func runQuery(args []string) error {
 	responseMode := fs.String("response-mode", "", "Response format: compact (default), passage, chunk")
 	maxPassageRunes := fs.Int("max-passage-runes", 0, "Maximum UTF-8 runes for --response-mode=passage (default: 900)")
 	explain := fs.Bool("explain", false, "Include TreeDB execution telemetry")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	q := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if q == "" {
 		return errors.New("query text is required")
 	}
-	if strings.TrimSpace(cf.configPath) != "" {
-		return errors.New("query does not accept --config; use `treedb-repo-mcp mcp --config ...` or pass `--repo <path>`")
+
+	var cfg config.Config
+	var err error
+	var releasePackPin func()
+	defer func() {
+		if releasePackPin != nil {
+			releasePackPin()
+		}
+	}()
+	isPackMode := strings.TrimSpace(pf.pack) != ""
+	if isPackMode {
+		explicit := collectExplicitFlags(fs)
+		if err := validatePackFlagExclusion(explicit); err != nil {
+			return err
+		}
+		embedCfg, err := buildExplicitPackEmbeddingConfig(cf, explicit)
+		if err != nil {
+			return err
+		}
+		resolved, err := resolvePackSource(ctx, pf, embedCfg)
+		if err != nil {
+			return err
+		}
+		releasePackPin = resolved.ReleasePin
+		cfg = buildReadOnlyPackConfigFromResolved(resolved, embedCfg)
+	} else {
+		if strings.TrimSpace(cf.configPath) != "" {
+			return errors.New("query does not accept --config; use `treedb-repo-mcp mcp --config ...` or pass `--repo <path>`")
+		}
+		cfg, err = cf.toConfig()
+		if err != nil {
+			return err
+		}
 	}
-	cfg, err := cf.toConfig()
-	if err != nil {
-		return err
-	}
-	ctx := context.Background()
-	if !*direct && cfg.SocketPath != "" {
+
+	if !isPackMode && !*direct && cfg.SocketPath != "" {
 		raw, proxyErr := daemon.QueryOverUnix(ctx, cfg.SocketPath, daemon.CLIQueryRequest{
 			Target:          *target,
 			Query:           q,
@@ -832,7 +894,7 @@ func runQuery(args []string) error {
 			Explain:         *explain,
 		})
 		if proxyErr == nil {
-			return printPrettyJSON(raw)
+			return printPrettyJSONTo(stdout, raw)
 		}
 		if !errors.Is(proxyErr, daemon.ErrDaemonUnavailable) {
 			return proxyErr
@@ -931,7 +993,7 @@ func runQuery(args []string) error {
 			return symErr
 		}
 		b, _ := jsoncodec.MarshalIndent(symRes, "", "  ")
-		fmt.Println(string(b))
+		fmt.Fprintln(stdout, string(b))
 		return nil
 	default:
 		return fmt.Errorf("unsupported --target %q (want all, code, github, phrase, symbol)", *target)
@@ -940,7 +1002,7 @@ func runQuery(args []string) error {
 		return err
 	}
 	b, _ := jsoncodec.MarshalIndent(res, "", "  ")
-	fmt.Println(string(b))
+	fmt.Fprintln(stdout, string(b))
 	return nil
 }
 
@@ -1013,10 +1075,47 @@ func runGraph(args []string) error {
 }
 
 func runStatus(args []string) error {
-	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	ctx, cancel := signalContext()
+	defer cancel()
+	return runStatusWithWriters(ctx, args, os.Stdout, os.Stderr)
+}
+
+func runStatusWithWriters(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
-	_ = fs.Parse(args)
+	var pf packFlags
+	bindPackFlags(fs, &pf)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(pf.pack) != "" {
+		explicit := collectExplicitFlags(fs)
+		if err := validatePackFlagExclusion(explicit); err != nil {
+			return err
+		}
+		embedCfg, err := buildExplicitPackEmbeddingConfig(cf, explicit)
+		if err != nil {
+			return err
+		}
+		resolved, err := resolvePackSource(ctx, pf, embedCfg)
+		if err != nil {
+			return err
+		}
+		defer resolved.Release()
+		cfg := buildReadOnlyPackConfigFromResolved(resolved, embedCfg)
+		st, err := store.Open(cfg, true)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		rep := daemon.BuildStatusReport(st, nil)
+		b, _ := jsoncodec.MarshalIndent(rep, "", "  ")
+		fmt.Fprintln(stdout, string(b))
+		return nil
+	}
 
 	if strings.TrimSpace(cf.configPath) != "" {
 		reg, err := config.LoadRegistry(cf.configPath)
@@ -1032,7 +1131,7 @@ func runStatus(args []string) error {
 		}
 		var rep daemon.MultiStatusReport
 		if sockPath != "" {
-			if liveRep, err := daemon.FetchMultiStatusOverUnix(context.Background(), sockPath); err == nil {
+			if liveRep, err := daemon.FetchMultiStatusOverUnix(ctx, sockPath); err == nil {
 				rep = liveRep
 			} else {
 				rep = buildOfflineMultiStatus(resolved, sockPath, httpAddr)
@@ -1041,7 +1140,7 @@ func runStatus(args []string) error {
 			rep = buildOfflineMultiStatus(resolved, sockPath, httpAddr)
 		}
 		b, _ := jsoncodec.MarshalIndent(rep, "", "  ")
-		fmt.Println(string(b))
+		fmt.Fprintln(stdout, string(b))
 		return nil
 	}
 
@@ -1057,6 +1156,6 @@ func runStatus(args []string) error {
 
 	rep := daemon.BuildStatusReport(st, nil)
 	b, _ := jsoncodec.MarshalIndent(rep, "", "  ")
-	fmt.Println(string(b))
+	fmt.Fprintln(stdout, string(b))
 	return nil
 }

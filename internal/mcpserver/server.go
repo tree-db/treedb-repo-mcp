@@ -46,6 +46,7 @@ type SyncController interface {
 // Server implements a JSON-RPC 2.0 Model Context Protocol (MCP) server over
 // Streamable HTTP (/mcp) and newline-delimited stdio.
 type Server struct {
+	runtimeMu     sync.RWMutex
 	store         *store.Store
 	engine        *search.Engine
 	mem           *memory.Service
@@ -235,7 +236,61 @@ func (s *Server) activeCoord() (*coord.Service, error) {
 
 // Engine returns the active search.Engine backing this single-repo MCP Server.
 func (s *Server) Engine() *search.Engine {
+	if s == nil {
+		return nil
+	}
+	s.runtimeMu.RLock()
+	defer s.runtimeMu.RUnlock()
 	return s.activeEngine()
+}
+
+// Store returns the active store.Store backing this single-repo MCP Server.
+func (s *Server) Store() *store.Store {
+	if s == nil {
+		return nil
+	}
+	s.runtimeMu.RLock()
+	defer s.runtimeMu.RUnlock()
+	return s.activeStore()
+}
+
+// SwapStore atomically replaces the single-repo server's active store, search
+// engine, and memory service after draining all in-flight tool executions under
+// runtimeMu, clears cached coord handles, and closes the previous store.
+func (s *Server) SwapStore(newStore *store.Store) error {
+	if s == nil {
+		return errors.New("mcpserver: server is nil")
+	}
+	if newStore == nil {
+		return errors.New("mcpserver: new store is nil")
+	}
+	if s.multiMode {
+		return errors.New("mcpserver: SwapStore is only supported in single-repo mode")
+	}
+
+	newEngine := search.NewEngine(newStore)
+	newMem := memory.NewService(newStore)
+
+	s.runtimeMu.Lock()
+	oldStore := s.store
+	s.store = newStore
+	s.engine = newEngine
+	s.mem = newMem
+
+	s.coordMu.Lock()
+	oldCoord := s.coord
+	s.coord = nil
+	s.coordStore = nil
+	s.coordMu.Unlock()
+	s.runtimeMu.Unlock()
+
+	if oldCoord != nil {
+		oldCoord.Close()
+	}
+	if oldStore != nil && oldStore != newStore {
+		return oldStore.Close()
+	}
+	return nil
 }
 
 type rpcRequest struct {
@@ -368,7 +423,10 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 	case "ping":
 		result = map[string]any{}
 	case "tools/list":
-		result = map[string]any{"tools": toolDefinitions(s.hasAnyEmbedder(), s.memoryOnly, s.isCodeOnly(ctx), s.multiMode)}
+		s.runtimeMu.RLock()
+		hasEmb := s.hasAnyEmbedder()
+		s.runtimeMu.RUnlock()
+		result = map[string]any{"tools": toolDefinitions(hasEmb, s.memoryOnly, s.isCodeOnly(ctx), s.multiMode)}
 	case "tools/call":
 		var params toolCallParams
 		if err := decodeToolCallParams(req.Params, &params); err != nil {
@@ -430,9 +488,20 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args jsoncodec.R
 		args = jsoncodec.RawMessage("{}")
 	}
 	start := time.Now()
-	res := s.dispatchToolInner(ctx, name, args)
+	var res toolCallResult
+	if name == "sync_now" {
+		// sync_now may call Server.SwapStore (which acquires runtimeMu.Lock),
+		// so dispatch sync_now without holding runtimeMu.RLock across TriggerSync.
+		res = s.dispatchToolInner(ctx, name, args)
+	} else {
+		s.runtimeMu.RLock()
+		res = s.dispatchToolInner(ctx, name, args)
+		s.runtimeMu.RUnlock()
+	}
 	s.recordToolTelemetry(ctx, name, args, res, time.Since(start))
+	s.runtimeMu.RLock()
 	s.attachPiggybackMessages(ctx, name, args, &res)
+	s.runtimeMu.RUnlock()
 	return res
 }
 
@@ -1612,7 +1681,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 			return jsonToolResult(res)
 		}
+		s.runtimeMu.RLock()
 		target, err := s.resolveOneTarget(targetRepo)
+		s.runtimeMu.RUnlock()
 		if err != nil {
 			return errToolResult(err.Error())
 		}

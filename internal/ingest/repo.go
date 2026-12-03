@@ -160,8 +160,16 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	}
 
 	if useEmbeddings {
-		if err := st.RebuildVectorIndexesContext(ctx, st.RepoChunks); err != nil {
-			return stats, fmt.Errorf("rebuild repo vector index: %w", err)
+		needsVectorRebuild := stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || stats.ChunksWritten > 0
+		if !needsVectorRebuild && st.RepoChunks != nil {
+			if vs, vsErr := st.RepoChunks.VectorIndexStatus(store.VectorIndexName); vsErr != nil || !vs.Loaded || vs.RebuildNeeded {
+				needsVectorRebuild = true
+			}
+		}
+		if needsVectorRebuild {
+			if err := st.RebuildVectorIndexesContext(ctx, st.RepoChunks); err != nil {
+				return stats, fmt.Errorf("rebuild repo vector index: %w", err)
+			}
 		}
 	}
 
@@ -349,8 +357,16 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		}
 	}
 	if useEmbeddings {
-		if err := st.RebuildVectorIndexesContext(ctx, st.RepoChunks); err != nil {
-			return stats, fmt.Errorf("rebuild repo vector index: %w", err)
+		needsVectorRebuild := stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || stats.ChunksWritten > 0
+		if !needsVectorRebuild && st.RepoChunks != nil {
+			if vs, vsErr := st.RepoChunks.VectorIndexStatus(store.VectorIndexName); vsErr != nil || !vs.Loaded || vs.RebuildNeeded {
+				needsVectorRebuild = true
+			}
+		}
+		if needsVectorRebuild {
+			if err := st.RebuildVectorIndexesContext(ctx, st.RepoChunks); err != nil {
+				return stats, fmt.Errorf("rebuild repo vector index: %w", err)
+			}
 		}
 	}
 	if stats.FilesIndexed > 0 || stats.FilesDeleted > 0 {

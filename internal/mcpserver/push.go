@@ -287,7 +287,9 @@ func formatPiggybackPush(agentID string, msgs []coord.MessageRecord) string {
 // stream so compatible agents receive zero-polling JSON-RPC 2.0
 // notifications/message frames the instant a user or peer sends a message.
 func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
+	s.runtimeMu.RLock()
 	coordSvc, err := s.activeCoord()
+	s.runtimeMu.RUnlock()
 	if err != nil || coordSvc == nil {
 		http.Error(w, "coordination service unavailable", http.StatusServiceUnavailable)
 		return

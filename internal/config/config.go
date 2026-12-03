@@ -231,7 +231,42 @@ type Config struct {
 	ExcludeExtensions  []string        `json:"exclude_extensions,omitempty"`
 	BotLogins          []string        `json:"bot_logins,omitempty"`
 	DurabilityProfile  string          `json:"durability_profile,omitempty"`
+	PackTag            string          `json:"pack_tag,omitempty"`
+	PackSource         string          `json:"pack_source,omitempty"`
 	Embedding          EmbeddingConfig `json:"embedding,omitempty"`
+}
+
+// DefaultPackCacheDir returns the default local cache directory for fetched
+// physical TreeDB release packs (~/.cache/treedb-repo-mcp/packs).
+func DefaultPackCacheDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		home = os.TempDir()
+	}
+	return filepath.Join(home, ".cache", "treedb-repo-mcp", "packs")
+}
+
+// ReadOnlyPackConfig returns a repo-less, read-only Config for serving a local
+// or fetched physical TreeDB release pack with zero local git directory,
+// watcher/GitHub sync disabled, and zero Embedding config (ignoring ambient
+// TREEDB_MCP_EMBED_* environment variables unless explicitly overridden).
+func ReadOnlyPackConfig(packDataDir, githubRepo, packTag string) Config {
+	dataDir := strings.TrimSpace(packDataDir)
+	if dataDir != "" {
+		dataDir = filepath.Clean(dataDir)
+	}
+	return Config{
+		RepoDir:           "",
+		GitHubRepo:        strings.TrimSpace(githubRepo),
+		DataDir:           dataDir,
+		MaxFileBytes:      2 << 20,
+		ChunkSizeRunes:    3000,
+		ChunkOverlapRunes: 300,
+		DisableGitHub:     true,
+		DisableWatch:      true,
+		BotLogins:         DefaultBotLogins(),
+		PackTag:           strings.TrimSpace(packTag),
+	}
 }
 
 // DefaultConfig returns sensible defaults for any GitHub repository: prose &

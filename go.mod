@@ -10,6 +10,7 @@ require (
 	github.com/snissn/compress v1.18.2-snissn.0.0.20261027080633-b3eec0dfcc70
 	github.com/snissn/gomap v0.6.2-0.20261202231402-4072a835f020
 	github.com/zeebo/xxh3 v1.1.0
+	golang.org/x/sys v0.41.0
 )
 
 require (
@@ -25,5 +26,4 @@ require (
 	github.com/tidwall/pretty v1.2.0 // indirect
 	github.com/tphakala/simd v1.0.22 // indirect
 	go.mongodb.org/mongo-driver/v2 v2.6.0 // indirect
-	golang.org/x/sys v0.41.0 // indirect
 )

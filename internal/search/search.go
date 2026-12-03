@@ -70,6 +70,7 @@ type Hit struct {
 // to search and context responses so callers can verify provenance inline.
 type SnapshotInfo struct {
 	Repo           string `json:"repo,omitempty"`
+	PackTag        string `json:"pack_tag,omitempty"`
 	IndexedHeadSHA string `json:"indexed_head_sha,omitempty"`
 	RepoSyncedAt   string `json:"repo_synced_at,omitempty"`
 	GitHubSyncedAt string `json:"github_synced_at,omitempty"`
@@ -248,7 +249,9 @@ func (e *Engine) currentSnapshot() *SnapshotInfo {
 		return nil
 	}
 	cfg := e.store.Config()
-	snap := &SnapshotInfo{}
+	snap := &SnapshotInfo{
+		PackTag: strings.TrimSpace(cfg.PackTag),
+	}
 	var repoRec, ghRec store.SyncStateRecord
 	hasRepoRec := false
 	if rec, ok, err := e.store.GetSyncState("repo"); err == nil && ok {
