@@ -1,5 +1,5 @@
 name: "TreeDB Incremental Index Engine"
-description: "Incrementally index a GitHub repository into a portable, SHA-256-verified TreeDB snapshot using fast CPU code embeddings (EmbeddingGemma 2, Jina Code V2, Qwen3-Embedding-0.6B, or lexical)."
+description: "Incrementally index a GitHub repository into a verified, SHA-versioned physical TreeDB release pack (or legacy logical snapshot) using fast CPU code embeddings (EmbeddingGemma 2, Jina Code V2, Qwen3-Embedding-0.6B, or lexical)."
 
 inputs:
   embed-preset:
@@ -19,36 +19,54 @@ inputs:
     required: false
     default: ""
   release-tag:
-    description: "Rolling GitHub Release tag to publish treedb-index.tar.gz + treedb-snapshot-manifest.json"
+    description: "Rolling GitHub Release tag to publish the TreeDB release pack (physical: treedb-index-<shortsha>.tar.zst + treedb-index-manifest.json + treedb-index.sha256; legacy: treedb-index.tar.gz + treedb-snapshot-manifest.json)"
     required: false
     default: "treedb-index-latest"
+  pack-format:
+    description: "Release pack format: physical (default, ready-to-query physical TreeDB .tar.zst pack) or legacy (logical JSONL treedb-index.tar.gz snapshot)"
+    required: false
+    default: "physical"
+  retain-assets:
+    description: "Number of historical treedb-index-*.tar.zst archives to retain on the rolling release tag for in-flight readers before deleting older ones (clamped to >= 1)"
+    required: false
+    default: "3"
+  bootstrap-from-release:
+    description: "When actions/cache misses in physical mode, attempt best-effort bootstrap from the last published release pack before incremental sync"
+    required: false
+    default: "true"
   include-github:
-    description: "Also index GitHub issues, PRs, and review comments into the snapshot"
+    description: "Also index GitHub issues, PRs, and review comments into the pack"
     required: false
     default: "false"
   publish-release:
-    description: "Upload snapshot archive and manifest to GitHub Release (set false on PRs)"
+    description: "Upload pack/snapshot archive and manifest to GitHub Release (set false on PRs)"
     required: false
     default: "true"
   treedb-bin:
-    description: "Optional path to prebuilt treedb-repo-mcp binary (if empty, installs latest release or builds from source)"
+    description: "Optional path to prebuilt treedb-repo-mcp binary (if empty, builds from source when Go is present or installs latest release)"
     required: false
     default: ""
   github-token:
-    description: "GitHub token for release upload and optional GitHub issue/PR indexing"
+    description: "GitHub token for release upload, release bootstrap, and optional GitHub issue/PR indexing"
     required: false
     default: "${{ github.token }}"
 
 outputs:
   manifest-path:
-    description: "Path to treedb-snapshot-manifest.json"
+    description: "Path to treedb-index-manifest.json (physical) or treedb-snapshot-manifest.json (legacy)"
     value: "${{ steps.snapshot.outputs.manifest_path }}"
   archive-path:
-    description: "Path to treedb-index.tar.gz"
+    description: "Path to treedb-index-<shortsha>.tar.zst (physical) or treedb-index.tar.gz (legacy)"
     value: "${{ steps.snapshot.outputs.archive_path }}"
+  checksum-path:
+    description: "Path to treedb-index.sha256 (physical mode; empty in legacy mode)"
+    value: "${{ steps.snapshot.outputs.checksum_path }}"
   indexed-sha:
-    description: "Git commit SHA indexed in the snapshot"
+    description: "Git commit SHA indexed in the release pack or snapshot"
     value: "${{ steps.snapshot.outputs.indexed_sha }}"
+  pack-format:
+    description: "Effective pack format produced (physical or legacy)"
+    value: "${{ steps.snapshot.outputs.pack_format }}"
 
 runs:
   using: "composite"
@@ -71,15 +89,18 @@ runs:
     - name: Resolve treedb-repo-mcp binary
       id: resolve-bin
       shell: bash
+      env:
+        INPUT_TREEDB_BIN: ${{ inputs.treedb-bin }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        if [ -n "${{ inputs.treedb-bin }}" ] && [ -x "${{ inputs.treedb-bin }}" ]; then
-          echo "bin=${{ inputs.treedb-bin }}" >> "$GITHUB_OUTPUT"
+        if [ -n "$INPUT_TREEDB_BIN" ] && [ -x "$INPUT_TREEDB_BIN" ]; then
+          echo "bin=$INPUT_TREEDB_BIN" >> "$GITHUB_OUTPUT"
           exit 0
         fi
         BIN="${RUNNER_TEMP}/treedb-repo-mcp"
-        if [ -f "${{ github.action_path }}/cmd/treedb-repo-mcp/main.go" ] && command -v go >/dev/null 2>&1; then
-          (cd "${{ github.action_path }}" && CGO_ENABLED=0 go build -trimpath -o "$BIN" ./cmd/treedb-repo-mcp)
+        if [ -f "${ACTION_PATH}/cmd/treedb-repo-mcp/main.go" ] && command -v go >/dev/null 2>&1; then
+          (cd "${ACTION_PATH}" && GONOSUMDB="${GONOSUMDB:-github.com/snissn/gomap}" GOWORK=off CGO_ENABLED=0 go build -trimpath -o "$BIN" ./cmd/treedb-repo-mcp)
         else
           curl -fsSL "https://raw.githubusercontent.com/snissn/treedb-repo-mcp/main/scripts/install.sh" | sh -s -- --dir "${RUNNER_TEMP}"
         fi
@@ -92,13 +113,14 @@ runs:
       env:
         EMBED_THREADS: "4"
         EMBED_PORT: "8089"
+        PRESET: ${{ inputs.embed-preset }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        PRESET="${{ inputs.embed-preset }}"
         if [ "$PRESET" = "jina-code-v2-onnx" ]; then
           python3 -m venv "${RUNNER_TEMP}/onnx-venv"
           "${RUNNER_TEMP}/onnx-venv/bin/pip" install --quiet onnxruntime tokenizers numpy huggingface_hub
-          "${RUNNER_TEMP}/onnx-venv/bin/python3" "${{ github.action_path }}/scripts/ci_embed_onnx.py" \
+          "${RUNNER_TEMP}/onnx-venv/bin/python3" "${ACTION_PATH}/scripts/ci_embed_onnx.py" \
             --port 8089 --threads "$(nproc)" >/tmp/treedb-ci-embed.log 2>&1 &
           echo $! > /tmp/treedb-ci-embed.pid
           for i in $(seq 1 60); do
@@ -106,49 +128,162 @@ runs:
             sleep 0.5
           done
         else
-          bash "${{ github.action_path }}/scripts/ci_embed_llama.sh" "$PRESET"
+          bash "${ACTION_PATH}/scripts/ci_embed_llama.sh" "$PRESET"
         fi
 
-    - name: Run incremental TreeDB snapshot
+    - name: Bootstrap TreeDB index from release (cache miss)
+      if: inputs.pack-format == 'physical' && inputs.bootstrap-from-release == 'true'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        TREEDB_BIN: ${{ steps.resolve-bin.outputs.bin }}
+        TAG: ${{ inputs.release-tag }}
+        EMBED_PRESET: ${{ inputs.embed-preset }}
+        EMBED_DIMS: ${{ inputs.embed-dims }}
+        EMBED_URL: ${{ inputs.embed-url }}
+      run: |
+        set -euo pipefail
+        DATA_DIR="${RUNNER_TEMP}/treedb-ci-data"
+        mkdir -p "$DATA_DIR"
+        if [ -f "$DATA_DIR/treedb/index.db" ]; then
+          echo "[treedb-action] cache hit: $DATA_DIR/treedb/index.db exists; skipping release bootstrap"
+          exit 0
+        fi
+        FETCH_ARGS=(
+          fetch
+          "${GITHUB_REPOSITORY}@${TAG}"
+          --into "$DATA_DIR"
+          --yes
+          --allow-fingerprint-mismatch=false
+        )
+        if [ "$EMBED_PRESET" != "lexical" ] && [ -n "$EMBED_PRESET" ]; then
+          FETCH_ARGS+=(--embed-preset "$EMBED_PRESET")
+          if [ -n "$EMBED_DIMS" ]; then
+            FETCH_ARGS+=(--embed-dims "$EMBED_DIMS")
+          fi
+          if [ -n "$EMBED_URL" ]; then
+            FETCH_ARGS+=(--embed-url "$EMBED_URL")
+          else
+            FETCH_ARGS+=(--embed-url "http://127.0.0.1:8089/v1")
+          fi
+        fi
+        echo "[treedb-action] cache miss: attempting best-effort bootstrap from ${GITHUB_REPOSITORY}@${TAG}"
+        if ! "$TREEDB_BIN" "${FETCH_ARGS[@]}"; then
+          echo "[treedb-action] release bootstrap failed or unavailable; wiping partial data dir for clean cold sync"
+          rm -rf "$DATA_DIR"
+          mkdir -p "$DATA_DIR"
+        fi
+
+    - name: Run incremental TreeDB pack / snapshot
       id: snapshot
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
+        TREEDB_BIN: ${{ steps.resolve-bin.outputs.bin }}
+        PACK_FORMAT: ${{ inputs.pack-format }}
+        TAG: ${{ inputs.release-tag }}
+        EMBED_PRESET: ${{ inputs.embed-preset }}
+        EMBED_DIMS: ${{ inputs.embed-dims }}
+        EMBED_URL: ${{ inputs.embed-url }}
+        EMBED_API_KEY_ENV: ${{ inputs.embed-api-key-env }}
+        INCLUDE_GITHUB: ${{ inputs.include-github }}
       run: |
         set -euo pipefail
         DATA_DIR="${RUNNER_TEMP}/treedb-ci-data"
         OUT_DIR="${RUNNER_TEMP}/treedb-ci-out"
+        rm -rf "$OUT_DIR"
         mkdir -p "$DATA_DIR" "$OUT_DIR"
 
-        ARGS=(
-          snapshot
-          --repo "${GITHUB_WORKSPACE}"
-          --github-repo "${GITHUB_REPOSITORY}"
-          --data-dir "$DATA_DIR"
-          --out "$OUT_DIR"
-          --base-branch "${GITHUB_REF_NAME}"
-          --embed-preset "${{ inputs.embed-preset }}"
-        )
-        if [ -n "${{ inputs.embed-dims }}" ]; then
-          ARGS+=(--embed-dims "${{ inputs.embed-dims }}")
-        fi
-        if [ -n "${{ inputs.embed-url }}" ]; then
-          ARGS+=(--embed-url "${{ inputs.embed-url }}")
-        elif [ "${{ inputs.embed-preset }}" != "lexical" ]; then
-          ARGS+=(--embed-url "http://127.0.0.1:8089/v1")
-        fi
-        if [ -n "${{ inputs.embed-api-key-env }}" ]; then
-          ARGS+=(--embed-api-key-env "${{ inputs.embed-api-key-env }}")
-        fi
-        if [ "${{ inputs.include-github }}" = "true" ]; then
-          ARGS+=(--include-github=true)
-        fi
+        case "$PACK_FORMAT" in
+          physical)
+            ARGS=(
+              pack
+              --sync
+              --repo "${GITHUB_WORKSPACE}"
+              --github-repo "${GITHUB_REPOSITORY}"
+              --data-dir "$DATA_DIR"
+              --out "$OUT_DIR"
+              --git-ref "${GITHUB_REF}"
+              --tag "$TAG"
+              --embed-preset "$EMBED_PRESET"
+            )
+            if [ -n "${GITHUB_RUN_ID:-}" ]; then
+              ARGS+=(--archive-suffix "r${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-1}")
+            fi
+            if [ -n "$EMBED_DIMS" ]; then
+              ARGS+=(--embed-dims "$EMBED_DIMS")
+            fi
+            if [ -n "$EMBED_URL" ]; then
+              ARGS+=(--embed-url "$EMBED_URL")
+            elif [ "$EMBED_PRESET" != "lexical" ]; then
+              ARGS+=(--embed-url "http://127.0.0.1:8089/v1")
+            fi
+            if [ -n "$EMBED_API_KEY_ENV" ]; then
+              ARGS+=(--embed-api-key-env "$EMBED_API_KEY_ENV")
+            fi
+            if [ "$INCLUDE_GITHUB" = "true" ]; then
+              ARGS+=(--include-github=true)
+            fi
 
-        "${{ steps.resolve-bin.outputs.bin }}" "${ARGS[@]}" | tee "$OUT_DIR/snapshot-stdout.json"
-        echo "manifest_path=$OUT_DIR/treedb-snapshot-manifest.json" >> "$GITHUB_OUTPUT"
-        echo "archive_path=$OUT_DIR/treedb-index.tar.gz" >> "$GITHUB_OUTPUT"
-        SHA=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("indexed_sha",""))' "$OUT_DIR/treedb-snapshot-manifest.json")
-        echo "indexed_sha=$SHA" >> "$GITHUB_OUTPUT"
+            "$TREEDB_BIN" "${ARGS[@]}" | tee "$OUT_DIR/pack-stdout.json"
+
+            # Fail-closed verification gate before uploading anything to GitHub Releases.
+            "$TREEDB_BIN" verify-pack --dir "$OUT_DIR" | tee "$OUT_DIR/verify-pack-stdout.json"
+
+            MANIFEST_PATH="$OUT_DIR/treedb-index-manifest.json"
+            CHECKSUM_PATH="$OUT_DIR/treedb-index.sha256"
+            ARCHIVE_NAME=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("archive_name",""))' "$MANIFEST_PATH")
+            if [ -z "$ARCHIVE_NAME" ]; then
+              echo "::error::treedb-index-manifest.json is missing archive_name" >&2
+              exit 1
+            fi
+            ARCHIVE_PATH="$OUT_DIR/$ARCHIVE_NAME"
+            SHA=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("indexed_sha",""))' "$MANIFEST_PATH")
+
+            echo "manifest_path=$MANIFEST_PATH" >> "$GITHUB_OUTPUT"
+            echo "archive_path=$ARCHIVE_PATH" >> "$GITHUB_OUTPUT"
+            echo "checksum_path=$CHECKSUM_PATH" >> "$GITHUB_OUTPUT"
+            echo "indexed_sha=$SHA" >> "$GITHUB_OUTPUT"
+            echo "pack_format=physical" >> "$GITHUB_OUTPUT"
+            ;;
+          legacy)
+            ARGS=(
+              snapshot
+              --repo "${GITHUB_WORKSPACE}"
+              --github-repo "${GITHUB_REPOSITORY}"
+              --data-dir "$DATA_DIR"
+              --out "$OUT_DIR"
+              --base-branch "${GITHUB_REF_NAME}"
+              --embed-preset "$EMBED_PRESET"
+            )
+            if [ -n "$EMBED_DIMS" ]; then
+              ARGS+=(--embed-dims "$EMBED_DIMS")
+            fi
+            if [ -n "$EMBED_URL" ]; then
+              ARGS+=(--embed-url "$EMBED_URL")
+            elif [ "$EMBED_PRESET" != "lexical" ]; then
+              ARGS+=(--embed-url "http://127.0.0.1:8089/v1")
+            fi
+            if [ -n "$EMBED_API_KEY_ENV" ]; then
+              ARGS+=(--embed-api-key-env "$EMBED_API_KEY_ENV")
+            fi
+            if [ "$INCLUDE_GITHUB" = "true" ]; then
+              ARGS+=(--include-github=true)
+            fi
+
+            "$TREEDB_BIN" "${ARGS[@]}" | tee "$OUT_DIR/snapshot-stdout.json"
+            echo "manifest_path=$OUT_DIR/treedb-snapshot-manifest.json" >> "$GITHUB_OUTPUT"
+            echo "archive_path=$OUT_DIR/treedb-index.tar.gz" >> "$GITHUB_OUTPUT"
+            echo "checksum_path=" >> "$GITHUB_OUTPUT"
+            SHA=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("indexed_sha",""))' "$OUT_DIR/treedb-snapshot-manifest.json")
+            echo "indexed_sha=$SHA" >> "$GITHUB_OUTPUT"
+            echo "pack_format=legacy" >> "$GITHUB_OUTPUT"
+            ;;
+          *)
+            echo "::error::unsupported pack-format '$PACK_FORMAT' (expected 'physical' or 'legacy')" >&2
+            exit 1
+            ;;
+        esac
 
     - name: Stop CPU embedding server
       if: always() && inputs.embed-preset != 'lexical' && inputs.embed-url == ''
@@ -159,17 +294,74 @@ runs:
           rm -f /tmp/treedb-ci-embed.pid
         fi
 
-    - name: Publish snapshot to GitHub Release
+    - name: Publish pack / snapshot to GitHub Release
       if: inputs.publish-release == 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: ${{ inputs.release-tag }}
+        PACK_FORMAT: ${{ steps.snapshot.outputs.pack_format }}
+        EMBED_PRESET: ${{ inputs.embed-preset }}
+        INPUT_RETAIN_ASSETS: ${{ inputs.retain-assets }}
+        MANIFEST: ${{ steps.snapshot.outputs.manifest_path }}
+        ARCHIVE: ${{ steps.snapshot.outputs.archive_path }}
+        CHECKSUM: ${{ steps.snapshot.outputs.checksum_path }}
       run: |
         set -euo pipefail
-        TAG="${{ inputs.release-tag }}"
-        MANIFEST="${{ steps.snapshot.outputs.manifest_path }}"
-        ARCHIVE="${{ steps.snapshot.outputs.archive_path }}"
         if ! gh release view "$TAG" >/dev/null 2>&1; then
-          gh release create "$TAG" --title "TreeDB Index Snapshot (${TAG})" --notes "Automated incremental TreeDB code index snapshot (preset: ${{ inputs.embed-preset }})."
+          gh release create "$TAG" --latest=false --title "TreeDB Index Pack (${TAG})" --notes "Automated incremental TreeDB code index release pack (format: ${PACK_FORMAT}, preset: ${EMBED_PRESET})." \
+            || gh release view "$TAG" >/dev/null 2>&1
         fi
-        gh release upload "$TAG" "$ARCHIVE" "$MANIFEST" --clobber
+
+        if [ "$PACK_FORMAT" = "physical" ]; then
+          ARCHIVE_NAME="$(basename "$ARCHIVE")"
+          ARCHIVE_CHECKSUM="$(dirname "$ARCHIVE")/${ARCHIVE_NAME}.sha256"
+          cp "$CHECKSUM" "$ARCHIVE_CHECKSUM"
+
+          # Non-clobbering publish order:
+          # 1. Upload SHA-versioned archive + generation-specific checksum sidecar first (--clobber keeps same-SHA reruns idempotent without touching older SHA generations).
+          gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE_CHECKSUM" --clobber
+          # 2. Flip treedb-index-manifest.json once both generation-versioned assets are live.
+          gh release upload "$TAG" "$MANIFEST" --clobber
+          # 3. Update the convenience treedb-index.sha256 sidecar after the manifest flip (in-flight readers resolve their generation-specific .tar.zst.sha256).
+          gh release upload "$TAG" "$CHECKSUM" --clobber
+
+          # 4. Prune older superseded treedb-index-*.tar.zst assets (and their paired .sha256 sidecars), clamping retain >= 1 and explicitly exempting the just-uploaded archive.
+          RETAIN="${INPUT_RETAIN_ASSETS:-3}"
+          if ! [[ "$RETAIN" =~ ^[0-9]+$ ]] || [ "$RETAIN" -lt 1 ]; then
+            RETAIN=1
+          fi
+          OLD_ASSETS="$(gh release view "$TAG" --json assets | python3 -c '
+        import json, sys
+
+        data = json.load(sys.stdin)
+        current = sys.argv[1]
+        retain = max(1, int(sys.argv[2]))
+        raw_assets = [a for a in (data.get("assets") or []) if isinstance(a.get("name"), str)]
+        all_names = {a["name"] for a in raw_assets}
+        archives = [
+            a for a in raw_assets
+            if a["name"].startswith("treedb-index-")
+            and a["name"].endswith(".tar.zst")
+            and a["name"] != current
+        ]
+        archives.sort(
+            key=lambda a: (a.get("updatedAt") or "", a.get("createdAt") or "", a.get("name") or ""),
+            reverse=True,
+        )
+        keep_others = max(0, retain - 1)
+        for a in archives[keep_others:]:
+            name = a["name"]
+            print(name)
+            cs_name = name + ".sha256"
+            if cs_name in all_names:
+                print(cs_name)
+        ' "$ARCHIVE_NAME" "$RETAIN")"
+          while IFS= read -r NAME; do
+            [ -n "$NAME" ] || continue
+            gh release delete-asset "$TAG" "$NAME" -y
+          done <<< "$OLD_ASSETS"
+        else
+          gh release upload "$TAG" "$ARCHIVE" "$MANIFEST" --clobber
+        fi

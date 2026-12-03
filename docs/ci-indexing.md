@@ -1,17 +1,26 @@
-# GitHub CI Automatic Incremental Indexing & CPU Code-Embedder Presets
+# GitHub CI Physical Release Packs & Incremental Indexing
 
-`treedb-repo-mcp` includes a reusable GitHub Action ([`action.yml`](../action.yml)) and portable snapshot commands (`snapshot` / `pull`) so repositories automatically maintain up-to-date hybrid TreeDB indexes on every push — and multi-repo MCP servers can auto-hydrate them in seconds via `register_repo`.
+`treedb-repo-mcp` includes a reusable GitHub Action ([`action.yml`](../action.yml)) and portable physical release-pack commands (`pack`, `verify-pack`, `fetch`, `cache`, `--pack`) so repositories automatically publish verified, ready-to-query TreeDB databases to GitHub Releases on every push — and any laptop, coding agent, or multi-repo MCP server can query them in seconds with **zero `git clone`** and **zero re-indexing**.
 
-## Quick Start (GitHub Actions)
+See [`.github/workflows/treedb-index.yml`](../.github/workflows/treedb-index.yml) for the live dogfood workflow publishing `snissn/treedb-repo-mcp`'s own physical pack on every push to `main`.
+
+## 2-Step Workflow
+
+### Step 1: Publish Verified Physical Packs in CI
 
 Add `.github/workflows/treedb-index.yml` to any repository:
 
 ```yaml
-name: TreeDB Incremental Index
+name: TreeDB Physical Index
+
 on:
   push:
     branches: [main]
   workflow_dispatch:
+
+concurrency:
+  group: treedb-index-main
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -25,16 +34,104 @@ jobs:
           fetch-depth: 0
       - uses: snissn/treedb-repo-mcp@main
         with:
-          embed-preset: embeddinggemma-2   # default; or jina-code-v2, qwen3-embedding-0.6b, lexical
+          embed-preset: lexical          # or embeddinggemma-2 (default), jina-code-v2, qwen3-embedding-0.6b
+          pack-format: physical          # default: verified SHA-versioned .tar.zst physical TreeDB
           release-tag: treedb-index-latest
+          retain-assets: "3"
 ```
 
-### How Incremental Indexing Works
-1. **Cache restore:** `actions/cache` restores the previous TreeDB `data-dir` from the last commit on `main`.
-2. **Model cache:** `actions/cache` caches the quantized GGUF/ONNX weights (`~/.cache/treedb-embed-models/`), so warm runs have ~0s model download time.
-3. **Incremental diff:** `treedb-repo-mcp snapshot` diffs `indexed_sha..HEAD` and only re-chunks and re-embeds modified files (typically **~14 seconds** for a 20-chunk PR diff on a 4-vCPU runner with `embeddinggemma-2`!).
-4. **Atomic release publish:** Uploads `treedb-index.tar.gz` and SHA-256-verified `treedb-snapshot-manifest.json` to the rolling `treedb-index-latest` GitHub Release.
-5. **Instant hydration:** Any `treedb-repo-mcp` multi-repo daemon calling `register_repo` (or CLI `treedb-repo-mcp pull`) automatically checks `treedb-index-latest`, verifies SHA-256 + embedding fingerprint compatibility, and hydrates the TreeDB index in seconds.
+### Step 2: Query from Any Laptop or Agent (Zero Clone)
+
+Serve the published physical pack directly over MCP (stdio or Streamable HTTP) with optional background hot-swap refresh, run one-shot CLI queries, or let a multi-repo daemon auto-hydrate via `register_repo`:
+
+```bash
+# Serve MCP over stdio with zero git clone and automatic 60s background hot-swap refresh
+treedb-repo-mcp mcp --pack owner/repo --refresh-interval 60s
+
+# Or serve over Streamable HTTP (exposes /mcp and /health)
+treedb-repo-mcp mcp --pack owner/repo --refresh-interval 60s --http 127.0.0.1:7337
+
+# One-shot zero-clone CLI queries (BM25F, AST symbols, exact phrase)
+treedb-repo-mcp query --pack owner/repo --target code "SyncRepo"
+treedb-repo-mcp query --pack owner/repo --target symbol --defs-only "PackPhysicalStore"
+treedb-repo-mcp status --pack owner/repo
+
+# Pre-fetch / pin a specific tag or inspect/prune the local pack cache (~/.cache/treedb-repo-mcp/packs)
+treedb-repo-mcp fetch owner/repo@treedb-index-latest
+treedb-repo-mcp fetch owner/repo@v1.0.0
+treedb-repo-mcp fetch owner/repo@v1.0.0 --offline
+treedb-repo-mcp cache ls
+treedb-repo-mcp cache prune --budget-bytes 4294967296
+```
+
+In multi-repo daemon mode, calling `register_repo(github_repo="owner/repo")` on first registration (when the repository's local TreeDB `DBDir` does not yet exist) automatically checks for a verified physical release pack on `treedb-index-latest` first (falling back to legacy snapshots or local indexing when absent) and hydrates the store in seconds; existing local stores are preserved and updated incrementally instead.
+
+## How Physical Release-Pack CI Works
+
+1. **Incremental cache restore:** `actions/cache@v4` restores the previous TreeDB `data-dir` from the prior commit on `main`, and caches quantized GGUF/ONNX model weights (`~/.cache/treedb-embed-models/`) for non-lexical presets.
+2. **Cache-miss release bootstrap (`bootstrap-from-release: "true"`):** When `actions/cache` misses (e.g., after GitHub's 7-day cache expiration) and `$DATA_DIR/treedb/index.db` is absent in `physical` mode, the action runs a best-effort:
+   ```bash
+   treedb-repo-mcp fetch "${GITHUB_REPOSITORY}@${TAG}" --into "$DATA_DIR" --yes --allow-fingerprint-mismatch=false
+   ```
+   (passing `GITHUB_TOKEN` and matching `--embed-preset` / `--embed-dims` / `--embed-url` when non-lexical). If bootstrap fails (first run, 404, or embedding fingerprint changed), any partial `$DATA_DIR` is wiped cleanly before proceeding to a cold `pack --sync`.
+3. **Incremental diff + deterministic physical pack:** `treedb-repo-mcp pack --sync` diffs `indexed_sha..HEAD`, runs `Maintain` + `Checkpoint` to produce a WAL-excluded portable physical TreeDB directory, and packages it into:
+   - `treedb-index-<shortsha>.tar.zst` (deterministic streaming zstd tar archive)
+   - `treedb-index-manifest.json` (format/schema metadata, per-file SHA-256 inventory, archive SHA-256, and embedding fingerprint)
+   - `treedb-index.sha256` (standard SHA-256 checksum sidecar)
+4. **Fail-closed verification gate:** Before uploading anything to GitHub Releases, the action runs `treedb-repo-mcp verify-pack --dir "$OUT_DIR"`, verifying archive checksums, bounded streaming extraction, embedded-vs-outer manifest equality, per-file digests, read-only TreeDB open, and a live smoke query.
+5. **Non-clobbering atomic release publish:**
+   - Creates the rolling release `$TAG` with `--latest=false` if missing (so rolling index tags never hijack `/releases/latest` binary installers).
+   - Uploads the unique generation-versioned `treedb-index-<shortsha>-r<run_id>-<attempt>.tar.zst` and its paired checksum sidecar `treedb-index-<shortsha>-r<run_id>-<attempt>.tar.zst.sha256` **first** (`gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE_CHECKSUM" --clobber` — every run/rerun gets a distinct filename so previously published manifest generations are never overwritten).
+   - Flips `treedb-index-manifest.json` with `--clobber` only **after** both generation-versioned assets are live, then updates the convenience `treedb-index.sha256` sidecar (in-flight readers resolve their manifest's generation-specific `.tar.zst.sha256` sidecar first and fall back to `treedb-index.sha256`).
+   - Clamps `retain-assets` to `>= 1`, keeps the just-uploaded archive (explicitly exempted) plus the newest remaining `treedb-index-*.tar.zst` assets up to `retain-assets` total (reducing torn-read risk for in-flight downloaders when `retain-assets >= 2`), and deletes older superseded archives (along with their paired `.tar.zst.sha256` sidecars) via `gh release delete-asset`.
+
+### Building & Verifying Packs Locally
+
+```bash
+# Sync + checkpoint + emit physical pack artifacts
+treedb-repo-mcp pack --sync \
+  --repo /path/to/repo \
+  --github-repo owner/repo \
+  --data-dir /tmp/treedb-data \
+  --out /tmp/treedb-out \
+  --git-ref refs/heads/main \
+  --tag treedb-index-latest \
+  --embed-preset lexical
+
+# Verify archive checksums, manifest integrity, read-only open, and smoke query
+treedb-repo-mcp verify-pack --dir /tmp/treedb-out
+```
+
+## Action Inputs & Outputs
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `pack-format` | `physical` | `physical` (verified SHA-versioned `.tar.zst` physical TreeDB pack) or `legacy` (logical JSONL `treedb-index.tar.gz` snapshot). |
+| `retain-assets` | `"3"` | Number of historical `treedb-index-*.tar.zst` archives retained on the rolling release tag (clamped to `>= 1`, always exempting the just-uploaded archive). |
+| `bootstrap-from-release` | `"true"` | Best-effort `fetch --into` bootstrap from `$TAG` when `actions/cache` misses in `physical` mode. |
+| `embed-preset` | `embeddinggemma-2` | Embedding preset (`embeddinggemma-2`, `embeddinggemma-2-q8`, `embeddinggemma-2-256`, `jina-code-v2`, `jina-code-v2-onnx`, `qwen3-embedding-0.6b`, `qwen3-embedding-0.6b-512`, or `lexical`). |
+| `embed-dims` | `""` | Optional Matryoshka dimension override. |
+| `embed-url` | `""` | Optional external OpenAI-compatible embedding base URL (skips local CPU embedder startup). |
+| `embed-api-key-env` | `""` | Optional env var name holding the API key for `embed-url`. |
+| `release-tag` | `treedb-index-latest` | Rolling GitHub Release tag for publishing pack/snapshot assets. |
+| `include-github` | `"false"` | Also index GitHub issues, PRs, and review comments. |
+| `publish-release` | `"true"` | Upload artifacts to GitHub Release (set `"false"` on PR dry runs). |
+| `treedb-bin` | `""` | Optional path to prebuilt `treedb-repo-mcp` binary. |
+| `github-token` | `${{ github.token }}` | Token for release upload, bootstrap fetch, and optional GitHub indexing. |
+
+Outputs: `manifest-path`, `archive-path`, `checksum-path` (physical mode), `indexed-sha`, and `pack-format`.
+
+### Legacy Snapshot Fallback (`pack-format: legacy`)
+
+Callers that still consume logical JSONL snapshots (`treedb-index.tar.gz` + `treedb-snapshot-manifest.json` via `treedb-repo-mcp snapshot` / `treedb-repo-mcp pull`) can opt into the legacy format without changing workflows:
+
+```yaml
+- uses: snissn/treedb-repo-mcp@main
+  with:
+    pack-format: legacy
+    embed-preset: embeddinggemma-2
+    release-tag: treedb-index-latest
+```
 
 ## Supported CPU/CI Embedding Presets
 

@@ -34,6 +34,7 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 	doSync := fs.Bool("sync", false, "Sync repository before checkpointing and packing (default: false)")
 	gitRef := fs.String("git-ref", "", "Optional git ref label recorded in the manifest (e.g. refs/heads/main)")
 	tag := fs.String("tag", "", "Optional release tag label recorded in the manifest (e.g. treedb-index-latest)")
+	archiveSuffix := fs.String("archive-suffix", "", "Optional immutable generation suffix appended before .tar.zst (e.g. r12345-1 for same-SHA CI reruns)")
 	builtAtRaw := fs.String("built-at", "", "Optional RFC 3339 UTC timestamp recorded in the manifest (defaults deterministically to max source file mtime)")
 	doCheckpoint := fs.Bool("checkpoint", true, "Run Maintain + Checkpoint on an existing store before packing (applies when --sync=false; default: true)")
 	includeGitHub := fs.Bool("include-github", false, "When --sync is set, also sync GitHub issues/PRs/comments (default: false)")
@@ -60,6 +61,7 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 	packOpts.TreeDBRepoMCPVersion = mcpserver.ServerVersion
 	packOpts.GitRef = strings.TrimSpace(*gitRef)
 	packOpts.Tag = strings.TrimSpace(*tag)
+	packOpts.ArchiveSuffix = strings.TrimSpace(*archiveSuffix)
 	if raw := strings.TrimSpace(*builtAtRaw); raw != "" {
 		ts, err := time.Parse(time.RFC3339, raw)
 		if err != nil {

@@ -41,6 +41,7 @@ type PackOptions struct {
 	GitRef               string
 	Tag                  string
 	IndexedSHA           string
+	ArchiveSuffix        string    // optional generation suffix (e.g. r<run_id>-<attempt>) for immutable same-SHA reruns
 	BuiltAt              time.Time // defaults deterministically to max source file mtime (UTC second) when zero
 	FilesIndexed         int
 	ChunksIndexed        int
@@ -99,7 +100,7 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 		return PackResult{}, fmt.Errorf("releasepack: TreeDB index %q must be a regular file (not a symlink)", indexPath)
 	}
 
-	archiveName, err := ArchiveNameForSHA(opts.IndexedSHA)
+	archiveName, err := ArchiveNameForSHAWithSuffix(opts.IndexedSHA, opts.ArchiveSuffix)
 	if err != nil {
 		return PackResult{}, err
 	}

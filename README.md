@@ -15,7 +15,8 @@ Commit-exact local code search, pure-Go AST symbols & call-graph/blast-radius (`
 - **Zero external models or services required:** Native TreeDB `text-v2` BM25F with Block-Max WAND pruning, streaming exact-phrase/proximity search, pure-Go AST symbol definitions (`go/parser` + `gotreesitter`), and packed v2 AST call-graph / blast-radius traversal (`code_graph`) run out of the box in ~`47 MiB` idle RAM.
 - **Optional zero-dependency C99 CLI shim (`treedb-cli`):** Build via `make cli-shim` (`~30 KB` binary, `1.5–1.6 MiB` client RSS) for `1.11–1.83 ms` warm Unix-socket CLI queries without Go runtime startup overhead.
 - **Code-linked agent memory & multi-agent coordination (`agent_memories`, `agent_leases`, `agent_messages`):** Persist namespace-scoped decisions, handoffs, and entity graphs (`memory_pack`, `memory_retain`, `memory_recall`, `memory_handoff`, `memory_graph`, `memory_invalidate`) with a fail-closed secret-scanning gate and automatic `stale_code_warning` flags when linked files change — plus built-in cross-agent activity discovery (`agent_activity`), direct/broadcast messaging (`agent_message`), optional cooperative heartbeat leases with path-overlap checks and audited overrides (`agent_lease`), and an embedded web `/dashboard` UI (in both multi-repo `daemon --http` and standalone `memory-serve --http`).
-- **Multi-repo control plane (`repos.toml`):** Watch and query multiple repositories under one multiplexed daemon (`repo add`, `repos status`, cross-repo fan-out, safe `--git-poll` fast-forwards, and incremental GitHub GraphQL sync with bot filtering).
+- **Multi-repo control plane (`repos.toml`):** Watch and query multiple repositories under one multiplexed daemon (`repo add`, `repos status`, cross-repo fan-out, safe `--git-poll` fast-forwards, incremental GitHub GraphQL sync with bot filtering, and automatic physical release-pack hydration on `register_repo`).
+- **Zero-clone physical release packs (CI publish → instant MCP):** Publish verified, SHA-versioned physical TreeDB packs (`.tar.zst` + manifest + `.sha256`) from GitHub Actions via [`action.yml`](action.yml) and query any repo with zero `git clone` (`treedb-repo-mcp mcp --pack owner/repo --refresh-interval 60s`, `query --pack`, `fetch`, `cache`). See [`docs/ci-indexing.md`](docs/ci-indexing.md).
 - **Optional semantic vector & hybrid RRF search:** Plug in any OpenAI-compatible `/v1/embeddings` endpoint (Ollama, vLLM, TEI, llama.cpp, OpenAI) for quantized `scalar_u8` + FP32 rerank hybrid retrieval.
 
 ## Install
@@ -55,6 +56,28 @@ make cli-shim && cp bin/treedb-cli ~/.local/bin/treedb-cli
 ```
 
 ## Quickstart
+
+### Zero-Clone Physical Release Packs (CI Publish → Instant MCP)
+
+1. **Publish verified physical packs in CI:** Add the workflow from **[`docs/ci-indexing.md`](docs/ci-indexing.md)** (`uses: snissn/treedb-repo-mcp@main`; see this repo's dogfood example in [`.github/workflows/treedb-index.yml`](.github/workflows/treedb-index.yml), which uses local `uses: ./`) to incrementally sync, run fail-closed `verify-pack`, and non-clobberingly publish generation-versioned `treedb-index-<shortsha>-r<run>-<attempt>.tar.zst` + `treedb-index-manifest.json` + checksum sidecars to a rolling GitHub Release (with automatic cache-miss release bootstrap and `pack-format: legacy` opt-in fallback).
+2. **Query with zero `git clone`:**
+
+```bash
+# Serve MCP over stdio (or add --http 127.0.0.1:7337) with automatic 60s hot-swap refresh
+treedb-repo-mcp mcp --pack snissn/treedb-repo-mcp --refresh-interval 60s
+
+# One-shot zero-clone CLI queries and pack status
+treedb-repo-mcp query --pack snissn/treedb-repo-mcp --target code "PackPhysicalStore"
+treedb-repo-mcp query --pack snissn/treedb-repo-mcp --target symbol --defs-only "VerifyPack"
+treedb-repo-mcp status --pack snissn/treedb-repo-mcp
+
+# Pre-fetch into the local pack cache or inspect / prune cached generations
+treedb-repo-mcp fetch snissn/treedb-repo-mcp@treedb-index-latest
+treedb-repo-mcp cache ls
+treedb-repo-mcp cache prune --budget-bytes 4294967296
+```
+
+Multi-repo daemons calling `register_repo(github_repo="owner/repo")` also auto-hydrate published physical packs before falling back to local indexing.
 
 ### Multi-Repo Control Plane (Recommended)
 

@@ -531,7 +531,14 @@ func downloadAndExtractVerified(
 	}
 
 	checksumPath := ""
-	if csURL := rel.assetURL(ChecksumFileName, token); csURL != "" {
+	// Prefer the generation-specific checksum sidecar (<archive>.sha256) so
+	// rolling release updates never race with an in-flight reader fetching an
+	// older manifest while the shared treedb-index.sha256 pointer updates.
+	csURL := rel.assetURL(outerManifest.ArchiveName+".sha256", token)
+	if csURL == "" {
+		csURL = rel.assetURL(ChecksumFileName, token)
+	}
+	if csURL != "" {
 		csRaw, err := downloadAssetBytes(ctx, client, apiBase, csURL, token, maxChecksumReadBytes)
 		if err != nil {
 			return fmt.Errorf("releasepack: download checksum sidecar: %w", err)

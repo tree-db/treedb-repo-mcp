@@ -91,6 +91,36 @@ func ArchiveNameForSHA(indexedSHA string) (string, error) {
 	return name, nil
 }
 
+// ArchiveNameForSHAWithSuffix returns the SHA-versioned archive basename with
+// an optional generation suffix (e.g. CI run ID + attempt) inserted before
+// ".tar.zst" so reruns at the same commit SHA produce distinct immutable assets
+// without overwriting assets referenced by an already-published manifest.
+func ArchiveNameForSHAWithSuffix(indexedSHA, suffix string) (string, error) {
+	base, err := ArchiveNameForSHA(indexedSHA)
+	if err != nil {
+		return "", err
+	}
+	suf := strings.ToLower(strings.TrimSpace(suffix))
+	if suf == "" {
+		return base, nil
+	}
+	if len(suf) > 64 {
+		return "", fmt.Errorf("releasepack: archive suffix %q exceeds 64 chars", suffix)
+	}
+	for i := 0; i < len(suf); i++ {
+		c := suf[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || (c == '.' && i > 0)
+		if !ok {
+			return "", fmt.Errorf("releasepack: invalid archive suffix %q", suffix)
+		}
+	}
+	name := strings.TrimSuffix(base, ".tar.zst") + "-" + suf + ".tar.zst"
+	if err := ValidateArchiveBaseName(name); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
 // ValidateArchiveBaseName validates that name is a single safe filename with no
 // directory separators, traversal sequences, drive prefixes, control characters,
 // or NUL bytes before joining with any directory path.
