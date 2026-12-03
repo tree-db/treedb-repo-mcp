@@ -303,6 +303,7 @@ func TestDaemonAutoReopenAllWritePaths(t *testing.T) {
 	t.Run("RunLexicalFirstSync_SyncRepo_GitHub_Maintain", func(t *testing.T) {
 		d, _ := newReopenTestDaemon(t, true)
 		d.reopenCooldown = 0
+		d.cfg.SourceKind = config.SourceKindGitRepo
 		d.cfg.DisableGitHub = false
 		d.cfg.GitHubRepo = "org/repo"
 		ghClient, err := ingest.NewGitHubClient("https://example.invalid/graphql")
@@ -349,6 +350,7 @@ func TestDaemonAutoReopenAllWritePaths(t *testing.T) {
 	t.Run("RunEmbeddingBackfill_SyncRepo_GitHub_Maintain", func(t *testing.T) {
 		d, _ := newReopenTestDaemon(t, true)
 		d.reopenCooldown = 0
+		d.cfg.SourceKind = config.SourceKindGitRepo
 		d.cfg.DisableGitHub = false
 		d.cfg.GitHubRepo = "org/repo"
 		ghClient, err := ingest.NewGitHubClient("https://example.invalid/graphql")
@@ -392,6 +394,7 @@ func TestDaemonAutoReopenAllWritePaths(t *testing.T) {
 	t.Run("TriggerSync_GitHub_Maintain_And_Poller_And_Maintenance", func(t *testing.T) {
 		d, _ := newReopenTestDaemon(t, true)
 		d.reopenCooldown = 0
+		d.cfg.SourceKind = config.SourceKindGitRepo
 		d.cfg.DisableGitHub = false
 		d.cfg.GitHubRepo = "org/repo"
 		ghClient, err := ingest.NewGitHubClient("https://example.invalid/graphql")

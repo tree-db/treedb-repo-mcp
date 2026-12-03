@@ -480,3 +480,130 @@ func TestRunSyncProfilesAndSmartMaintain(t *testing.T) {
 		}
 	}
 }
+
+func TestCorpusAndPDFFlagsAndDaemonAutoStartArgs(t *testing.T) {
+	corpusDir := t.TempDir()
+	gitDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(gitDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. --dir alias + corpus auto-detection + corpus-aware embedding preset prefix + PDF flags propagate.
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf commonFlags
+	bindCommonFlags(fs, &cf)
+	if err := fs.Parse([]string{
+		"--dir", corpusDir,
+		"--source-kind", "corpus",
+		"--max-doc-bytes", "67108864",
+		"--pdf-extractor", "pdftotext",
+		"--pdf-ocr", "off",
+		"--pdf-max-pages", "500",
+		"--pdf-chunk-size", "1400",
+		"--pdf-chunk-overlap", "200",
+		"--embed-preset", "embeddinggemma-2",
+	}); err != nil {
+		t.Fatalf("parse corpus flags: %v", err)
+	}
+	cfg, err := cf.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig corpus: %v", err)
+	}
+	if cfg.RepoDir != corpusDir || !cfg.IsCorpus() || !cfg.EffectiveIndexPDFs() {
+		t.Fatalf("unexpected corpus config: repo=%q kind=%q indexPDFs=%v", cfg.RepoDir, cfg.ResolvedSourceKind(), cfg.EffectiveIndexPDFs())
+	}
+	if cfg.Embedding.QueryPrefix != "task: search result | query: " {
+		t.Fatalf("expected corpus QueryPrefix, got %q", cfg.Embedding.QueryPrefix)
+	}
+	args := cf.daemonAutoStartArgs(cfg)
+	for k, want := range map[string]string{
+		"--source-kind":       "corpus",
+		"--max-doc-bytes":     "67108864",
+		"--pdf-extractor":     "pdftotext",
+		"--pdf-ocr":           "off",
+		"--pdf-max-pages":     "500",
+		"--pdf-chunk-size":    "1400",
+		"--pdf-chunk-overlap": "200",
+	} {
+		i := slices.Index(args, k)
+		if i < 0 || i+1 >= len(args) || args[i+1] != want {
+			t.Fatalf("expected %s %s in auto-start args, got %v", k, want, args)
+		}
+	}
+
+	// 2. Explicit --index-pdfs=false on corpus overrides auto-enable and propagates.
+	fs2 := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf2 commonFlags
+	bindCommonFlags(fs2, &cf2)
+	if err := fs2.Parse([]string{"--dir", corpusDir, "--index-pdfs=false"}); err != nil {
+		t.Fatalf("parse index-pdfs=false: %v", err)
+	}
+	cfg2, err := cf2.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig index-pdfs=false: %v", err)
+	}
+	if cfg2.EffectiveIndexPDFs() {
+		t.Fatalf("expected EffectiveIndexPDFs=false with --index-pdfs=false")
+	}
+	args2 := cf2.daemonAutoStartArgs(cfg2)
+	if !slices.Contains(args2, "--index-pdfs=false") {
+		t.Fatalf("expected --index-pdfs=false in auto-start args, got %v", args2)
+	}
+
+	// 3. Explicit --index-pdfs on git repo forces PDF indexing on while preserving git query prefix.
+	fs3 := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf3 commonFlags
+	bindCommonFlags(fs3, &cf3)
+	if err := fs3.Parse([]string{"--repo", gitDir, "--index-pdfs", "--embed-preset", "embeddinggemma-2"}); err != nil {
+		t.Fatalf("parse git + index-pdfs: %v", err)
+	}
+	cfg3, err := cf3.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig git + index-pdfs: %v", err)
+	}
+	if cfg3.IsCorpus() || !cfg3.EffectiveIndexPDFs() {
+		t.Fatalf("expected git_repo with EffectiveIndexPDFs=true, got corpus=%v indexPDFs=%v", cfg3.IsCorpus(), cfg3.EffectiveIndexPDFs())
+	}
+	if cfg3.Embedding.QueryPrefix != "task: code retrieval | query: " {
+		t.Fatalf("git repo QueryPrefix changed unexpectedly: got %q", cfg3.Embedding.QueryPrefix)
+	}
+	args3 := cf3.daemonAutoStartArgs(cfg3)
+	if !slices.Contains(args3, "--index-pdfs=true") {
+		t.Fatalf("expected --index-pdfs=true in auto-start args, got %v", args3)
+	}
+
+	// 4. Invalid --source-kind fails closed.
+	fs4 := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf4 commonFlags
+	bindCommonFlags(fs4, &cf4)
+	if err := fs4.Parse([]string{"--dir", corpusDir, "--source-kind", "bogus"}); err != nil {
+		t.Fatalf("parse bogus source-kind: %v", err)
+	}
+	if _, err := cf4.toConfig(); err == nil {
+		t.Fatalf("expected toConfig error for invalid --source-kind")
+	}
+
+	// 5. --pack cannot be combined with --dir (alias for --repo).
+	if err := validatePackFlagExclusion(map[string]bool{"dir": true}); err == nil {
+		t.Fatalf("expected validatePackFlagExclusion to reject --dir with --pack")
+	}
+
+	// 6. Explicit --embed-query-prefix on corpus is preserved even if equal to code retrieval default.
+	fs6 := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf6 commonFlags
+	bindCommonFlags(fs6, &cf6)
+	if err := fs6.Parse([]string{
+		"--dir", corpusDir,
+		"--embed-preset", "embeddinggemma-2",
+		"--embed-query-prefix", "task: code retrieval | query: ",
+	}); err != nil {
+		t.Fatalf("parse explicit corpus query prefix: %v", err)
+	}
+	cfg6, err := cf6.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig explicit corpus query prefix: %v", err)
+	}
+	if cfg6.Embedding.QueryPrefix != "task: code retrieval | query: " {
+		t.Fatalf("explicit --embed-query-prefix on corpus overwritten: got %q", cfg6.Embedding.QueryPrefix)
+	}
+}

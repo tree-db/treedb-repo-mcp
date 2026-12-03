@@ -1665,8 +1665,9 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		cfg := mr.ActiveConfig()
 		hasEmb := st != nil && st.HasEmbedder()
 		needsBackfill := st != nil && st.NeedsEmbeddingBackfill()
+		doGitHub := !cfg.DisableGitHub && !cfg.IsCorpus()
 		if hydratedFromSnapshot && hasEmb && !needsBackfill {
-			_, syncErr = mr.Daemon.TriggerSync(repoCtx, true, !cfg.DisableGitHub, false)
+			_, syncErr = mr.Daemon.TriggerSync(repoCtx, true, doGitHub, false)
 			if syncErr == nil {
 				mr.EmbedStatus.SetState("ready", "")
 				mr.Daemon.startVectorWarmup(repoCtx)
@@ -1676,7 +1677,7 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 			syncErr = mr.Daemon.RunLexicalFirstSync(repoCtx)
 			m.enqueueBackfill(mr.Name)
 		} else {
-			_, syncErr = mr.Daemon.TriggerSync(repoCtx, true, !cfg.DisableGitHub, false)
+			_, syncErr = mr.Daemon.TriggerSync(repoCtx, true, doGitHub, false)
 			if syncErr == nil && hasEmb {
 				mr.EmbedStatus.SetState("ready", "")
 				mr.Daemon.startVectorWarmup(repoCtx)

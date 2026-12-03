@@ -756,6 +756,11 @@ func decodeGitHubItem(data []byte, it *GitHubItem) error {
 	})
 }
 
+// DecodeRepoFileMeta decodes a persisted RepoFileMeta JSON document using buger/jsonparser.
+func DecodeRepoFileMeta(data []byte, m *RepoFileMeta) error {
+	return decodeRepoFileMeta(data, m)
+}
+
 func decodeRepoFileMeta(data []byte, m *RepoFileMeta) error {
 	*m = RepoFileMeta{}
 	var scratch []byte
@@ -796,6 +801,22 @@ func decodeRepoFileMeta(data []byte, m *RepoFileMeta) error {
 			m.EdgesVersion, err = jsoncodec.String(val, dt, &scratch)
 		case "edge_count":
 			m.EdgeCount, err = jsoncodec.Int(val, dt)
+		case "doc_title":
+			m.DocTitle, err = jsoncodec.String(val, dt, &scratch)
+		case "doc_author":
+			m.DocAuthor, err = jsoncodec.String(val, dt, &scratch)
+		case "page_count":
+			m.PageCount, err = jsoncodec.Int(val, dt)
+		case "extractor_version":
+			m.ExtractorVersion, err = jsoncodec.String(val, dt, &scratch)
+		case "extract_config_fingerprint":
+			m.ExtractConfigFingerprint, err = jsoncodec.String(val, dt, &scratch)
+		case "extraction_quality":
+			m.ExtractionQuality, err = jsoncodec.String(val, dt, &scratch)
+		case "complex_page_count":
+			m.ComplexPageCount, err = jsoncodec.Int(val, dt)
+		case "outline_count":
+			m.OutlineCount, err = jsoncodec.Int(val, dt)
 		}
 		return err
 	})

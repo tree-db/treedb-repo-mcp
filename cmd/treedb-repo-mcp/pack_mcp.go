@@ -64,6 +64,9 @@ func validatePackFlagExclusion(explicit map[string]bool) error {
 	if explicit["repo"] {
 		conflicts = append(conflicts, "--repo")
 	}
+	if explicit["dir"] {
+		conflicts = append(conflicts, "--dir")
+	}
 	if explicit["data-dir"] {
 		conflicts = append(conflicts, "--data-dir")
 	}

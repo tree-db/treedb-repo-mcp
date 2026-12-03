@@ -160,6 +160,11 @@ func runRepoAdd(args []string) error {
 				return err
 			}
 			if emb.Enabled() {
+				// Leave QueryPrefix unset in shared [defaults.embedding] so each
+				// resolved git_repo or corpus entry selects its source-kind prefix.
+				if strings.TrimSpace(emb.Preset) != "" {
+					emb.QueryPrefix = ""
+				}
 				reg.Defaults.Embedding = &emb
 				needSave = true
 			}
@@ -406,7 +411,7 @@ func runMultiSyncWithFormat(ctx context.Context, registryPath string, fromCacheO
 				item.Name, rStats.TotalSeen, rStats.FilesIndexed, rStats.FilesUnchanged,
 				rStats.FilesDeleted, rStats.ChunksWritten, rStats.HeadSHA)
 		}
-		if !item.Config.DisableGitHub && item.Config.GitHubRepo != "" {
+		if !item.Config.IsCorpus() && !item.Config.DisableGitHub && item.Config.GitHubRepo != "" {
 			var client *ingest.GitHubClient
 			if !fromCacheOnly {
 				client, err = ingest.NewGitHubClient("")

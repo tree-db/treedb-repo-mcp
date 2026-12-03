@@ -105,7 +105,7 @@ func buildStatusReportWithStorage(st *store.Store, rt *DaemonRuntimeStatus, cols
 	}
 	cfg := st.Config()
 	headSHA := ""
-	if strings.TrimSpace(cfg.RepoDir) != "" {
+	if !cfg.IsCorpus() && strings.TrimSpace(cfg.RepoDir) != "" {
 		headSHA = ingest.GitHeadSHA(cfg.RepoDir)
 	}
 	rep := StatusReport{
@@ -213,6 +213,20 @@ type Options struct {
 	Logf         func(format string, args ...any)
 }
 
+func githubSyncAllowedForConfig(cfg config.Config) bool {
+	if cfg.IsCorpus() || cfg.DisableGitHub || strings.TrimSpace(cfg.GitHubRepo) == "" {
+		return false
+	}
+	return true
+}
+
+func (d *Daemon) githubSyncAllowed() bool {
+	if d == nil {
+		return false
+	}
+	return githubSyncAllowedForConfig(d.cfg)
+}
+
 // New creates a Daemon bound to an already-opened RW Store.
 func New(st *store.Store, opts Options) (*Daemon, error) {
 	if st == nil {
@@ -227,7 +241,7 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 	}
 	cfg := st.Config()
 	ghClient := opts.GitHubClient
-	if ghClient == nil && !cfg.DisableGitHub && cfg.GitHubRepo != "" {
+	if ghClient == nil && githubSyncAllowedForConfig(cfg) {
 		c, err := ingest.NewGitHubClient("")
 		if err != nil {
 			logf("[daemon] github client disabled (no token/gh auth): %v", err)
@@ -676,7 +690,7 @@ func (d *Daemon) TriggerSync(ctx context.Context, doRepo, doGitHub, doMaintain b
 
 func (d *Daemon) triggerSync(ctx context.Context, doRepo, doGitHub, doMaintain, pollGit bool) (SyncResult, error) {
 	var res SyncResult
-	if doRepo && pollGit && d.cfg.GitPollInterval > 0 {
+	if doRepo && pollGit && !d.cfg.IsCorpus() && d.cfg.GitPollInterval > 0 {
 		pullRes, repoStats, gitErr, repoErr := d.pollGitAndSync(ctx, true)
 		res.GitPull = pullRes
 		if gitErr != nil {
@@ -708,7 +722,7 @@ func (d *Daemon) triggerSync(ctx context.Context, doRepo, doGitHub, doMaintain, 
 			res.Repo = &stats
 		}
 	}
-	if doGitHub && !d.cfg.DisableGitHub && d.cfg.GitHubRepo != "" {
+	if doGitHub && d.githubSyncAllowed() {
 		if d.ghClient == nil {
 			c, err := ingest.NewGitHubClient("")
 			if err != nil {
@@ -791,7 +805,7 @@ func (d *Daemon) RunLexicalFirstSync(ctx context.Context) error {
 		d.setRepoSyncResult(nil, stats.FilesIndexed > 0 || stats.FilesDeleted > 0)
 	}
 
-	if !d.cfg.DisableGitHub && strings.TrimSpace(d.cfg.GitHubRepo) != "" {
+	if d.githubSyncAllowed() {
 		if d.ghClient == nil {
 			c, cErr := ingest.NewGitHubClient("")
 			if cErr != nil {
@@ -853,7 +867,7 @@ func (d *Daemon) RunEmbeddingBackfill(ctx context.Context, progressFn func(done,
 	}
 	d.setRepoSyncResult(nil, stats.FilesIndexed > 0 || stats.FilesDeleted > 0)
 
-	if !d.cfg.DisableGitHub && strings.TrimSpace(d.cfg.GitHubRepo) != "" {
+	if d.githubSyncAllowed() {
 		if d.ghClient == nil {
 			c, cErr := ingest.NewGitHubClient("")
 			if cErr != nil {
@@ -1154,7 +1168,7 @@ func (d *Daemon) StartBackgroundSync(ctx context.Context) func() {
 		}()
 	}
 
-	if d.cfg.GitPollInterval > 0 {
+	if !d.cfg.IsCorpus() && d.cfg.GitPollInterval > 0 {
 		d.stateMu.Lock()
 		d.gitPolling = true
 		d.stateMu.Unlock()
@@ -1168,7 +1182,7 @@ func (d *Daemon) StartBackgroundSync(ctx context.Context) func() {
 	d.syncMu.Lock()
 	hasGHClient := d.ghClient != nil
 	d.syncMu.Unlock()
-	if !d.cfg.DisableGitHub && d.cfg.GitHubRepo != "" && hasGHClient && d.cfg.GitHubPollInterval > 0 {
+	if d.githubSyncAllowed() && hasGHClient && d.cfg.GitHubPollInterval > 0 {
 		d.stateMu.Lock()
 		d.githubPolling = true
 		d.stateMu.Unlock()
@@ -1748,7 +1762,7 @@ func (d *Daemon) StartInitialSync(ctx context.Context) func() {
 		hasGHClient := d.ghClient != nil
 		d.syncMu.Unlock()
 		needRepo := true
-		needGitHub := !d.cfg.DisableGitHub && d.cfg.GitHubRepo != "" && hasGHClient
+		needGitHub := d.githubSyncAllowed() && hasGHClient
 
 		d.stateMu.Lock()
 		d.initialSyncing = true

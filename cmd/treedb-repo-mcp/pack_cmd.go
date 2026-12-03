@@ -269,6 +269,10 @@ func runVerifyPackWithWriters(ctx context.Context, args []string, stdout, stderr
 }
 
 func (f commonFlags) buildEmbeddingConfig() (config.EmbeddingConfig, error) {
+	return f.buildEmbeddingConfigForSourceKind(config.SourceKindGitRepo)
+}
+
+func (f commonFlags) buildEmbeddingConfigForSourceKind(sourceKind string) (config.EmbeddingConfig, error) {
 	if strings.TrimSpace(f.embedPreset) == "" && strings.TrimSpace(f.embedProvider) == "" && !f.embedManaged {
 		return config.EmbeddingConfig{}, nil
 	}
@@ -293,12 +297,16 @@ func (f commonFlags) buildEmbeddingConfig() (config.EmbeddingConfig, error) {
 		MaxContextTokens: f.embedMaxTokens,
 		QueryPrefix:      f.embedQueryPrefix,
 	}
+	explicitQueryPrefix := f.embedQueryPrefix
 	if preset != "" {
 		if f.embedBatch == config.DefaultOpenAICompatBatchSize && os.Getenv("TREEDB_MCP_EMBED_BATCH_SIZE") == "" {
 			emb.BatchSize = 0
 		}
-		if err := config.ApplyEmbedPreset(&emb, preset); err != nil {
+		if err := config.ApplyEmbedPresetForSourceKind(&emb, preset, sourceKind); err != nil {
 			return config.EmbeddingConfig{}, err
+		}
+		if strings.TrimSpace(explicitQueryPrefix) != "" {
+			emb.QueryPrefix = explicitQueryPrefix
 		}
 	}
 	if err := emb.Validate(); err != nil {

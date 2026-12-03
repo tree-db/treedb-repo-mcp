@@ -2951,7 +2951,7 @@ func (e *Engine) GetFilesContextAtRef(ctx context.Context, reqs []FileContextReq
 					if norm, ok := normalizeSafeRelPath(plan.trimmed); ok {
 						itemPath = norm
 					}
-					status, skipReason, detail = classifyUnindexedFile(cfg, plan.trimmed)
+					status, skipReason, detail = classifyUnindexedFileWithStore(e.store, cfg, plan.trimmed)
 				}
 				files[i] = FileContextItem{
 					Path:       itemPath,
@@ -3378,7 +3378,7 @@ func (e *Engine) GetFileContextDetailed(path string, ordinal int, startLine, end
 		return FileContextResponse{}, err
 	}
 	if !found {
-		resp.Status, resp.SkipReason, resp.Detail = classifyUnindexedFile(e.store.Config(), trimmed)
+		resp.Status, resp.SkipReason, resp.Detail = classifyUnindexedFileWithStore(e.store, e.store.Config(), trimmed)
 		return resp, nil
 	}
 	resp.Path = resolvedPath

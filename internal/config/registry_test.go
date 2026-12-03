@@ -395,3 +395,192 @@ aliases = [
 		t.Fatalf("json aliases = %v, want %v (auto-detected origin should be deduped)", jsonResolved[0].Aliases, wantJSON)
 	}
 }
+
+func TestRegistrySourcesAliasAndPDFCorpusSettings(t *testing.T) {
+	tmp := t.TempDir()
+	docsDir := filepath.Join(tmp, "papers")
+	gitDir := filepath.Join(tmp, "code")
+	if err := os.MkdirAll(docsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(gitDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tomlSrc := `
+[defaults]
+max_doc_bytes = 67108864
+pdf_max_pages = 500
+pdf_max_extracted_bytes = 8388608
+pdf_chunk_size_runes = 1400
+pdf_chunk_overlap_runes = 200
+
+[[sources]]
+name = "research-papers"
+path = "` + docsDir + `"
+data_dir = "` + filepath.Join(tmp, "data-papers") + `"
+source_kind = "corpus"
+pdf_extractor = "pdftotext"
+pdf_ocr = "off"
+[sources.embedding]
+preset = "embeddinggemma-2"
+
+[[sources]]
+name = "code-repo"
+path = "` + gitDir + `"
+data_dir = "` + filepath.Join(tmp, "data-code") + `"
+index_pdfs = true
+[sources.embedding]
+preset = "embeddinggemma-2"
+`
+	tomlPath := filepath.Join(tmp, "sources.toml")
+	if err := os.WriteFile(tomlPath, []byte(tomlSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := LoadRegistry(tomlPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry TOML [[sources]]: %v", err)
+	}
+	resolved, _, _, err := ResolveRepoConfigs(reg, tomlPath)
+	if err != nil {
+		t.Fatalf("ResolveRepoConfigs TOML [[sources]]: %v", err)
+	}
+	if len(resolved) != 2 {
+		t.Fatalf("resolved count = %d, want 2", len(resolved))
+	}
+	papersCfg := resolved[0].Config
+	if papersCfg.ResolvedSourceKind() != SourceKindCorpus || !papersCfg.EffectiveIndexPDFs() {
+		t.Fatalf("papersCfg source_kind=%q index_pdfs=%v", papersCfg.ResolvedSourceKind(), papersCfg.EffectiveIndexPDFs())
+	}
+	if papersCfg.MaxDocBytes != 67108864 || papersCfg.PDFMaxPages != 500 || papersCfg.PDFMaxExtractedBytes != 8388608 ||
+		papersCfg.PDFChunkSizeRunes != 1400 || papersCfg.PDFChunkOverlapRunes != 200 ||
+		papersCfg.PDFExtractor != "pdftotext" || papersCfg.PDFOCR != "off" {
+		t.Fatalf("papersCfg PDF settings mismatch: %+v", papersCfg)
+	}
+	if papersCfg.Embedding.QueryPrefix != "task: search result | query: " {
+		t.Fatalf("papersCfg corpus QueryPrefix = %q, want document search prefix", papersCfg.Embedding.QueryPrefix)
+	}
+
+	codeCfg := resolved[1].Config
+	if codeCfg.ResolvedSourceKind() != SourceKindGitRepo || !codeCfg.EffectiveIndexPDFs() {
+		t.Fatalf("codeCfg source_kind=%q index_pdfs=%v", codeCfg.ResolvedSourceKind(), codeCfg.EffectiveIndexPDFs())
+	}
+	if codeCfg.Embedding.QueryPrefix != "task: code retrieval | query: " {
+		t.Fatalf("codeCfg git QueryPrefix = %q, want code retrieval prefix", codeCfg.Embedding.QueryPrefix)
+	}
+
+	// Save & reload TOML round-trip preserves all PDF settings.
+	resaved := filepath.Join(tmp, "resaved.toml")
+	if err := SaveRegistry(resaved, reg); err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+	reg2, err := LoadRegistry(resaved)
+	if err != nil {
+		t.Fatalf("LoadRegistry resaved: %v", err)
+	}
+	resolved2, _, _, err := ResolveRepoConfigs(reg2, resaved)
+	if err != nil {
+		t.Fatalf("ResolveRepoConfigs resaved: %v", err)
+	}
+	if resolved2[0].Config.MaxDocBytes != 67108864 || resolved2[0].Config.PDFChunkSizeRunes != 1400 || resolved2[0].Config.PDFExtractor != "pdftotext" {
+		t.Fatalf("TOML round-trip lost PDF settings: %+v", resolved2[0].Config)
+	}
+
+	// JSON "sources" alias + explicit index_pdfs=false on corpus.
+	jsonPath := filepath.Join(tmp, "sources.json")
+	jsonSrc := `{
+  "sources": [
+    {
+      "name": "papers-nopdf",
+      "path": "` + docsDir + `",
+      "data_dir": "` + filepath.Join(tmp, "data-papers-json") + `",
+      "source_kind": "corpus",
+      "index_pdfs": false,
+      "max_doc_bytes": 33554432,
+      "pdf_chunk_size_runes": 1200,
+      "pdf_chunk_overlap_runes": 180
+    }
+  ]
+}`
+	if err := os.WriteFile(jsonPath, []byte(jsonSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	jReg, err := LoadRegistry(jsonPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry JSON sources: %v", err)
+	}
+	jRes, _, _, err := ResolveRepoConfigs(jReg, jsonPath)
+	if err != nil {
+		t.Fatalf("ResolveRepoConfigs JSON sources: %v", err)
+	}
+	if len(jRes) != 1 || jRes[0].Config.EffectiveIndexPDFs() {
+		t.Fatalf("expected JSON sources entry with index_pdfs=false, got %+v", jRes)
+	}
+	if jRes[0].Config.MaxDocBytes != 33554432 || jRes[0].Config.PDFChunkSizeRunes != 1200 || jRes[0].Config.PDFChunkOverlapRunes != 180 {
+		t.Fatalf("JSON PDF settings mismatch: %+v", jRes[0].Config)
+	}
+
+	// Mixed registry where [defaults.embedding] persisted embeddinggemma-2's default code query_prefix:
+	// git_repo keeps the code prefix, corpus gets the document search prefix, and an explicit custom
+	// query_prefix override wins untouched.
+	mixedTOML := `
+[defaults.embedding]
+preset = "embeddinggemma-2"
+provider = "managed_llama"
+dimensions = 768
+query_prefix = "task: code retrieval | query: "
+
+[[repos]]
+name = "git-code"
+path = "` + gitDir + `"
+data_dir = "` + filepath.Join(tmp, "data-mixed-git") + `"
+
+[[sources]]
+name = "local-corpus"
+path = "` + docsDir + `"
+data_dir = "` + filepath.Join(tmp, "data-mixed-corpus") + `"
+
+[[sources]]
+name = "custom-corpus"
+path = "` + docsDir + `"
+data_dir = "` + filepath.Join(tmp, "data-mixed-custom") + `"
+[sources.embedding]
+preset = "embeddinggemma-2"
+query_prefix = "custom-doc-prefix: "
+
+[[sources]]
+name = "explicit-code-prefix-corpus"
+path = "` + docsDir + `"
+data_dir = "` + filepath.Join(tmp, "data-mixed-explicit-code") + `"
+[sources.embedding]
+preset = "embeddinggemma-2"
+query_prefix = "task: code retrieval | query: "
+`
+	mixedPath := filepath.Join(tmp, "mixed.toml")
+	if err := os.WriteFile(mixedPath, []byte(mixedTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mixedReg, err := LoadRegistry(mixedPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry mixed: %v", err)
+	}
+	mixedRes, _, _, err := ResolveRepoConfigs(mixedReg, mixedPath)
+	if err != nil {
+		t.Fatalf("ResolveRepoConfigs mixed: %v", err)
+	}
+	if len(mixedRes) != 4 {
+		t.Fatalf("mixed resolved count = %d, want 4", len(mixedRes))
+	}
+	if got := mixedRes[0].Config.Embedding.QueryPrefix; got != "task: code retrieval | query: " {
+		t.Fatalf("mixed git_repo QueryPrefix = %q, want code retrieval prefix", got)
+	}
+	if got := mixedRes[1].Config.Embedding.QueryPrefix; got != "task: search result | query: " {
+		t.Fatalf("mixed corpus QueryPrefix = %q, want document search prefix", got)
+	}
+	if got := mixedRes[2].Config.Embedding.QueryPrefix; got != "custom-doc-prefix: " {
+		t.Fatalf("mixed custom QueryPrefix = %q, want custom override preserved", got)
+	}
+	if got := mixedRes[3].Config.Embedding.QueryPrefix; got != "task: code retrieval | query: " {
+		t.Fatalf("mixed explicit code-prefix corpus QueryPrefix = %q, want explicit per-source override preserved", got)
+	}
+}

@@ -32,6 +32,14 @@ import (
 type commonFlags struct {
 	configPath          string
 	repoDir             string
+	sourceKind          string
+	indexPDFs           optionalBoolFlag
+	maxDocBytes         int64
+	pdfExtractor        string
+	pdfOCR              string
+	pdfMaxPages         int
+	pdfChunkSize        int
+	pdfChunkOverlap     int
 	githubRepo          string
 	dataDir             string
 	socketPath          string
@@ -70,7 +78,16 @@ type commonFlags struct {
 
 func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.configPath, "config", "", "Path to multi-repo registry config (repos.toml or repos.json)")
-	fs.StringVar(&f.repoDir, "repo", ".", "Path to local git repository checkout")
+	fs.StringVar(&f.repoDir, "repo", ".", "Path to local git repository checkout or document corpus directory")
+	fs.StringVar(&f.repoDir, "dir", ".", "Alias for --repo (local git repository or document corpus directory)")
+	fs.StringVar(&f.sourceKind, "source-kind", "", "Source kind (auto, git_repo, or corpus)")
+	fs.Var(&f.indexPDFs, "index-pdfs", "Enable or disable PDF indexing (default: false for git_repo, true for corpus)")
+	fs.Int64Var(&f.maxDocBytes, "max-doc-bytes", config.DefaultMaxDocBytes, "Maximum single PDF/document file size in bytes")
+	fs.StringVar(&f.pdfExtractor, "pdf-extractor", "", "PDF extractor backend (auto, pdftotext, or off)")
+	fs.StringVar(&f.pdfOCR, "pdf-ocr", "", "PDF OCR mode (auto, all, off, or cmd)")
+	fs.IntVar(&f.pdfMaxPages, "pdf-max-pages", config.DefaultPDFMaxPages, "Maximum PDF pages extracted per document")
+	fs.IntVar(&f.pdfChunkSize, "pdf-chunk-size", config.DefaultPDFChunkSizeRunes, "Target PDF chunk size in runes")
+	fs.IntVar(&f.pdfChunkOverlap, "pdf-chunk-overlap", config.DefaultPDFChunkOverlapRunes, "PDF chunk overlap in runes")
 	fs.StringVar(&f.githubRepo, "github-repo", "", "GitHub owner/repo (auto-detected from git remote origin if empty)")
 	fs.StringVar(&f.dataDir, "data-dir", "", "Persistent TreeDB & cache directory (default: ~/.local/share/treedb-repo-mcp/<slug>-<hash>)")
 	fs.StringVar(&f.socketPath, "socket", "", "Unix domain socket path for daemon/proxy IPC")
@@ -188,6 +205,35 @@ func (f commonFlags) toConfig() (config.Config, error) {
 	if f.maxFileBytes > 0 {
 		cfg.MaxFileBytes = f.maxFileBytes
 	}
+	if strings.TrimSpace(f.sourceKind) != "" {
+		normKind, err := config.NormalizeSourceKind(f.sourceKind)
+		if err != nil {
+			return config.Config{}, err
+		}
+		cfg.SourceKind = normKind
+	}
+	if f.indexPDFs.set {
+		cfg.SetIndexPDFs(f.indexPDFs.val)
+	}
+	cfg.IndexPDFs = cfg.EffectiveIndexPDFs()
+	if f.maxDocBytes > 0 {
+		cfg.MaxDocBytes = f.maxDocBytes
+	}
+	if strings.TrimSpace(f.pdfExtractor) != "" {
+		cfg.PDFExtractor = strings.TrimSpace(f.pdfExtractor)
+	}
+	if strings.TrimSpace(f.pdfOCR) != "" {
+		cfg.PDFOCR = strings.TrimSpace(f.pdfOCR)
+	}
+	if f.pdfMaxPages > 0 {
+		cfg.PDFMaxPages = f.pdfMaxPages
+	}
+	if f.pdfChunkSize > 0 {
+		cfg.PDFChunkSizeRunes = f.pdfChunkSize
+	}
+	if f.pdfChunkOverlap > 0 {
+		cfg.PDFChunkOverlapRunes = f.pdfChunkOverlap
+	}
 	if f.chunkSize > 0 {
 		cfg.ChunkSizeRunes = f.chunkSize
 	}
@@ -204,7 +250,7 @@ func (f commonFlags) toConfig() (config.Config, error) {
 		cfg.BotLogins = append(cfg.BotLogins, bots...)
 	}
 	cfg.DurabilityProfile = strings.TrimSpace(f.durabilityProfile)
-	if embCfg, err := f.buildEmbeddingConfig(); err != nil {
+	if embCfg, err := f.buildEmbeddingConfigForSourceKind(cfg.ResolvedSourceKind()); err != nil {
 		return config.Config{}, err
 	} else {
 		cfg.Embedding = embCfg
@@ -231,6 +277,31 @@ func (f commonFlags) daemonAutoStartArgs(cfg config.Config) []string {
 	}
 	if cfg.GitHubRepo != "" {
 		args = append(args, "--github-repo", cfg.GitHubRepo)
+	}
+	if cfg.SourceKind != "" {
+		args = append(args, "--source-kind", cfg.SourceKind)
+	}
+	if cfg.IndexPDFsOverride != nil {
+		args = append(args, "--index-pdfs="+strconv.FormatBool(*cfg.IndexPDFsOverride))
+	}
+	if cfg.EffectiveIndexPDFs() ||
+		cfg.EffectiveMaxDocBytes() != config.DefaultMaxDocBytes ||
+		cfg.EffectivePDFMaxPages() != config.DefaultPDFMaxPages ||
+		cfg.EffectivePDFChunkSizeRunes() != config.DefaultPDFChunkSizeRunes ||
+		cfg.EffectivePDFChunkOverlapRunes() != config.DefaultPDFChunkOverlapRunes ||
+		cfg.PDFExtractor != "" || cfg.PDFOCR != "" {
+		args = append(args,
+			"--max-doc-bytes", strconv.FormatInt(cfg.EffectiveMaxDocBytes(), 10),
+			"--pdf-max-pages", strconv.Itoa(cfg.EffectivePDFMaxPages()),
+			"--pdf-chunk-size", strconv.Itoa(cfg.EffectivePDFChunkSizeRunes()),
+			"--pdf-chunk-overlap", strconv.Itoa(cfg.EffectivePDFChunkOverlapRunes()),
+		)
+		if cfg.PDFExtractor != "" {
+			args = append(args, "--pdf-extractor", cfg.PDFExtractor)
+		}
+		if cfg.PDFOCR != "" {
+			args = append(args, "--pdf-ocr", cfg.PDFOCR)
+		}
 	}
 	if cfg.HTTPAddr != "" {
 		args = append(args, "--http", cfg.HTTPAddr)
@@ -605,7 +676,7 @@ func runSync(args []string) error {
 			rStats.FilesDeleted, rStats.FilesSkipped, rStats.ChunksWritten, rStats.HeadSHA)
 	}
 
-	if !cfg.DisableGitHub && cfg.GitHubRepo != "" {
+	if !cfg.IsCorpus() && !cfg.DisableGitHub && cfg.GitHubRepo != "" {
 		var client *ingest.GitHubClient
 		if !*fromCacheOnly {
 			client, err = ingest.NewGitHubClient("")

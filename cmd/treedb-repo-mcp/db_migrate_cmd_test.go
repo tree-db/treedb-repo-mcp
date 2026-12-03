@@ -174,8 +174,8 @@ func TestDBMigrateFormat_RepoStoreWithVectorsAndBSON(t *testing.T) {
 		t.Fatalf("unexpected empty summary: %+v", summary)
 	}
 
-	// Verify exact 10-collection format policy for vector-enabled repo store:
-	// all 9 non-BSON collections migrate to template-v1, only code_graph_adj stays bson.
+	// Verify exact 11-collection format policy for vector-enabled repo store:
+	// all 10 non-BSON collections migrate to template-v1, only code_graph_adj stays bson.
 	wantFormats := map[string]string{
 		store.ColRepoChunks:    "template-v1",
 		store.ColGHItems:       "template-v1",
@@ -185,6 +185,7 @@ func TestDBMigrateFormat_RepoStoreWithVectorsAndBSON(t *testing.T) {
 		store.ColRepoSymbols:   "template-v1",
 		store.ColRepoEdges:     "template-v1",
 		store.ColRepoFilesMeta: "template-v1",
+		store.ColDocOutlines:   "template-v1",
 		store.ColMemoryEdges:   "template-v1",
 		store.ColSyncState:     "template-v1",
 	}
@@ -264,8 +265,8 @@ func TestDBMigrateFormat_LexicalRepoStoreAllEligibleUpgraded(t *testing.T) {
 		t.Fatalf("parse summary: %v", err)
 	}
 
-	// Verify exact 10-collection format policy for lexical repo store:
-	// all 9 non-BSON collections -> template-v1, code_graph_adj -> bson.
+	// Verify exact 11-collection format policy for lexical repo store:
+	// all 10 non-BSON collections -> template-v1, code_graph_adj -> bson.
 	wantFormats := map[string]string{
 		store.ColRepoChunks:    "template-v1",
 		store.ColGHItems:       "template-v1",
@@ -275,6 +276,7 @@ func TestDBMigrateFormat_LexicalRepoStoreAllEligibleUpgraded(t *testing.T) {
 		store.ColRepoSymbols:   "template-v1",
 		store.ColRepoEdges:     "template-v1",
 		store.ColRepoFilesMeta: "template-v1",
+		store.ColDocOutlines:   "template-v1",
 		store.ColMemoryEdges:   "template-v1",
 		store.ColSyncState:     "template-v1",
 	}

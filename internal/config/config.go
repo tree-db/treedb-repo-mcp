@@ -27,7 +27,15 @@ const (
 	DurabilityProfileCommandWALDurable = "command_wal_durable"
 	DurabilityProfileNoWALFast         = "no_wal_fast"
 
-	DefaultOpenAICompatBatchSize = 128
+	SourceKindGitRepo = "git_repo"
+	SourceKindCorpus  = "corpus"
+
+	DefaultOpenAICompatBatchSize       = 128
+	DefaultMaxDocBytes           int64 = 128 << 20 // 128 MiB max per binary document (e.g. PDF)
+	DefaultPDFMaxPages           int   = 2500
+	DefaultPDFMaxExtractedBytes  int64 = 16 << 20 // 16 MiB cap on extracted text per PDF
+	DefaultPDFChunkSizeRunes     int   = 1500
+	DefaultPDFChunkOverlapRunes  int   = 220
 )
 
 // EmbeddingConfig selects an optional semantic embedding backend registered in
@@ -211,29 +219,39 @@ func (e EmbeddingConfig) OptionsMap() map[string]string {
 
 // Config configures indexing, realtime sync, and MCP serving for one repository.
 type Config struct {
-	RepoDir            string          `json:"repo_dir"`
-	GitHubRepo         string          `json:"github_repo"` // owner/name; auto-detected from origin if empty
-	DataDir            string          `json:"data_dir"`    // persistent TreeDB + gh-cache dir
-	SocketPath         string          `json:"socket_path"` // per-repo daemon Unix socket
-	HTTPAddr           string          `json:"http_addr"`   // optional Streamable HTTP bind addr
-	MaxFileBytes       int64           `json:"max_file_bytes"`
-	ChunkSizeRunes     int             `json:"chunk_size_runes"`
-	ChunkOverlapRunes  int             `json:"chunk_overlap_runes"`
-	WatchDebounce      time.Duration   `json:"watch_debounce"`
-	GitPollInterval    time.Duration   `json:"git_poll_interval,omitempty"`
-	GitRemote          string          `json:"git_remote,omitempty"`
-	GitBranch          string          `json:"git_branch,omitempty"`
-	GitHubPollInterval time.Duration   `json:"github_poll_interval"`
-	MaintainInterval   time.Duration   `json:"maintain_interval"`
-	DisableGitHub      bool            `json:"disable_github"`
-	DisableWatch       bool            `json:"disable_watch"`
-	IncludeExtensions  []string        `json:"include_extensions,omitempty"`
-	ExcludeExtensions  []string        `json:"exclude_extensions,omitempty"`
-	BotLogins          []string        `json:"bot_logins,omitempty"`
-	DurabilityProfile  string          `json:"durability_profile,omitempty"`
-	PackTag            string          `json:"pack_tag,omitempty"`
-	PackSource         string          `json:"pack_source,omitempty"`
-	Embedding          EmbeddingConfig `json:"embedding,omitempty"`
+	RepoDir              string          `json:"repo_dir"`
+	GitHubRepo           string          `json:"github_repo"` // owner/name; auto-detected from origin if empty
+	DataDir              string          `json:"data_dir"`    // persistent TreeDB + gh-cache dir
+	SocketPath           string          `json:"socket_path"` // per-repo daemon Unix socket
+	HTTPAddr             string          `json:"http_addr"`   // optional Streamable HTTP bind addr
+	MaxFileBytes         int64           `json:"max_file_bytes"`
+	ChunkSizeRunes       int             `json:"chunk_size_runes"`
+	ChunkOverlapRunes    int             `json:"chunk_overlap_runes"`
+	WatchDebounce        time.Duration   `json:"watch_debounce"`
+	GitPollInterval      time.Duration   `json:"git_poll_interval,omitempty"`
+	GitRemote            string          `json:"git_remote,omitempty"`
+	GitBranch            string          `json:"git_branch,omitempty"`
+	GitHubPollInterval   time.Duration   `json:"github_poll_interval"`
+	MaintainInterval     time.Duration   `json:"maintain_interval"`
+	DisableGitHub        bool            `json:"disable_github"`
+	DisableWatch         bool            `json:"disable_watch"`
+	IncludeExtensions    []string        `json:"include_extensions,omitempty"`
+	ExcludeExtensions    []string        `json:"exclude_extensions,omitempty"`
+	BotLogins            []string        `json:"bot_logins,omitempty"`
+	DurabilityProfile    string          `json:"durability_profile,omitempty"`
+	PackTag              string          `json:"pack_tag,omitempty"`
+	PackSource           string          `json:"pack_source,omitempty"`
+	SourceKind           string          `json:"source_kind,omitempty"`
+	IndexPDFs            bool            `json:"index_pdfs,omitempty"`
+	IndexPDFsOverride    *bool           `json:"index_pdfs_override,omitempty"`
+	MaxDocBytes          int64           `json:"max_doc_bytes,omitempty"`
+	PDFExtractor         string          `json:"pdf_extractor,omitempty"`
+	PDFOCR               string          `json:"pdf_ocr,omitempty"`
+	PDFMaxPages          int             `json:"pdf_max_pages,omitempty"`
+	PDFMaxExtractedBytes int64           `json:"pdf_max_extracted_bytes,omitempty"`
+	PDFChunkSizeRunes    int             `json:"pdf_chunk_size_runes,omitempty"`
+	PDFChunkOverlapRunes int             `json:"pdf_chunk_overlap_runes,omitempty"`
+	Embedding            EmbeddingConfig `json:"embedding,omitempty"`
 }
 
 // DefaultPackCacheDir returns the default local cache directory for fetched
@@ -292,19 +310,172 @@ func DefaultConfig(repoDir string) (Config, error) {
 	sockPath := DefaultSocketPath(filepath.Join(home, ".cache", "treedb-repo-mcp"), slug+"-"+hash+".sock", hash)
 
 	return Config{
-		RepoDir:            absRepo,
-		GitHubRepo:         ghRepo,
-		DataDir:            dataDir,
-		SocketPath:         sockPath,
-		MaxFileBytes:       2 << 20, // 2 MiB max per prose/code file
-		ChunkSizeRunes:     3000,
-		ChunkOverlapRunes:  300,
-		WatchDebounce:      1200 * time.Millisecond,
-		GitPollInterval:    60 * time.Second,
-		GitHubPollInterval: 60 * time.Second,
-		MaintainInterval:   5 * time.Minute,
-		BotLogins:          DefaultBotLogins(),
+		RepoDir:              absRepo,
+		GitHubRepo:           ghRepo,
+		DataDir:              dataDir,
+		SocketPath:           sockPath,
+		MaxFileBytes:         2 << 20, // 2 MiB max per prose/code file
+		MaxDocBytes:          DefaultMaxDocBytes,
+		ChunkSizeRunes:       3000,
+		ChunkOverlapRunes:    300,
+		PDFMaxPages:          DefaultPDFMaxPages,
+		PDFMaxExtractedBytes: DefaultPDFMaxExtractedBytes,
+		PDFChunkSizeRunes:    DefaultPDFChunkSizeRunes,
+		PDFChunkOverlapRunes: DefaultPDFChunkOverlapRunes,
+		WatchDebounce:        1200 * time.Millisecond,
+		GitPollInterval:      60 * time.Second,
+		GitHubPollInterval:   60 * time.Second,
+		MaintainInterval:     5 * time.Minute,
+		BotLogins:            DefaultBotLogins(),
 	}, nil
+}
+
+// DetectSourceKind inspects repoDir and returns SourceKindGitRepo when a ".git"
+// directory or gitfile exists at the root, or SourceKindCorpus otherwise.
+// Empty repoDir defaults to SourceKindGitRepo (e.g. read-only pack configs).
+func DetectSourceKind(repoDir string) string {
+	dir := strings.TrimSpace(repoDir)
+	if dir == "" {
+		return SourceKindGitRepo
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+		return SourceKindGitRepo
+	}
+	return SourceKindCorpus
+}
+
+// NormalizeSourceKind normalizes a user-supplied source_kind value into
+// "" (auto), SourceKindGitRepo ("git_repo"), or SourceKindCorpus ("corpus").
+func NormalizeSourceKind(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return "", nil
+	case SourceKindGitRepo, "git":
+		return SourceKindGitRepo, nil
+	case SourceKindCorpus:
+		return SourceKindCorpus, nil
+	default:
+		return "", fmt.Errorf("unsupported source_kind %q (want %q, %q, or \"auto\")", raw, SourceKindGitRepo, SourceKindCorpus)
+	}
+}
+
+// ResolvedSourceKind returns the effective source kind ("git_repo" or "corpus"),
+// auto-detecting from RepoDir when SourceKind is empty or "auto".
+func (c Config) ResolvedSourceKind() string {
+	norm, err := NormalizeSourceKind(c.SourceKind)
+	if err == nil && norm != "" {
+		return norm
+	}
+	return DetectSourceKind(c.RepoDir)
+}
+
+// ValidateSourceKind rejects unknown source_kind values.
+func (c Config) ValidateSourceKind() error {
+	_, err := NormalizeSourceKind(c.SourceKind)
+	return err
+}
+
+// IsCorpus reports whether this config resolves to a local non-git document corpus.
+func (c Config) IsCorpus() bool {
+	return c.ResolvedSourceKind() == SourceKindCorpus
+}
+
+// SetIndexPDFs explicitly forces PDF indexing on or off, overriding auto-resolution.
+func (c *Config) SetIndexPDFs(v bool) {
+	if c == nil {
+		return
+	}
+	c.IndexPDFs = v
+	b := v
+	c.IndexPDFsOverride = &b
+}
+
+// EffectiveIndexPDFs reports whether PDF files should be indexed. Explicit overrides
+// take precedence; otherwise PDFs default to false for git_repo and true for corpus.
+func (c Config) EffectiveIndexPDFs() bool {
+	if c.IndexPDFsOverride != nil {
+		return *c.IndexPDFsOverride
+	}
+	if c.IndexPDFs {
+		return true
+	}
+	return c.ResolvedSourceKind() == SourceKindCorpus
+}
+
+// EffectiveMaxDocBytes returns the max file size in bytes allowed for PDF/document files.
+func (c Config) EffectiveMaxDocBytes() int64 {
+	if c.MaxDocBytes > 0 {
+		return c.MaxDocBytes
+	}
+	return DefaultMaxDocBytes
+}
+
+// EffectivePDFMaxPages returns the maximum number of PDF pages extracted per document.
+func (c Config) EffectivePDFMaxPages() int {
+	if c.PDFMaxPages > 0 {
+		return c.PDFMaxPages
+	}
+	return DefaultPDFMaxPages
+}
+
+// EffectivePDFMaxExtractedBytes returns the maximum extracted UTF-8 bytes per PDF.
+func (c Config) EffectivePDFMaxExtractedBytes() int64 {
+	if c.PDFMaxExtractedBytes > 0 {
+		return c.PDFMaxExtractedBytes
+	}
+	return DefaultPDFMaxExtractedBytes
+}
+
+// EffectivePDFChunkSizeRunes returns the target chunk size in runes for PDF documents.
+func (c Config) EffectivePDFChunkSizeRunes() int {
+	if c.PDFChunkSizeRunes > 0 {
+		return c.PDFChunkSizeRunes
+	}
+	return DefaultPDFChunkSizeRunes
+}
+
+// EffectivePDFChunkOverlapRunes returns the chunk overlap in runes for PDF documents.
+func (c Config) EffectivePDFChunkOverlapRunes() int {
+	size := c.EffectivePDFChunkSizeRunes()
+	overlap := c.PDFChunkOverlapRunes
+	if overlap <= 0 {
+		overlap = DefaultPDFChunkOverlapRunes
+	}
+	if overlap >= size {
+		overlap = size / 5
+	}
+	return overlap
+}
+
+// EffectivePDFExtractor returns the normalized PDF extractor mode ("auto", "pdftotext", "off", or backend name).
+func (c Config) EffectivePDFExtractor() string {
+	v := strings.ToLower(strings.TrimSpace(c.PDFExtractor))
+	if v == "" {
+		return "auto"
+	}
+	return v
+}
+
+// EffectivePDFOCR returns the normalized PDF OCR mode ("auto", "all", "off", or "cmd").
+func (c Config) EffectivePDFOCR() string {
+	v := strings.ToLower(strings.TrimSpace(c.PDFOCR))
+	if v == "" {
+		return "auto"
+	}
+	return v
+}
+
+// PDFExtractConfigFingerprint returns a deterministic identifier of PDF
+// extraction settings (extractor mode, OCR mode, max pages, max extracted
+// bytes) so changing extraction caps or OCR mode re-extracts PDFs without
+// invalidating code files.
+func (c Config) PDFExtractConfigFingerprint() string {
+	return fmt.Sprintf("v1|%s|%s|%d|%d",
+		c.EffectivePDFExtractor(),
+		c.EffectivePDFOCR(),
+		c.EffectivePDFMaxPages(),
+		c.EffectivePDFMaxExtractedBytes(),
+	)
 }
 
 // ValidateGitPoll checks that optional remote git polling settings are safe.
@@ -430,6 +601,7 @@ func (c Config) BotConfigFingerprint() string {
 }
 
 // ChunkConfigFingerprint returns a deterministic identifier of chunking strategy and sizing.
+// When PDF indexing is disabled, the fingerprint remains 100% identical to code-repo v2.
 func (c Config) ChunkConfigFingerprint() string {
 	size := c.ChunkSizeRunes
 	if size <= 0 {
@@ -439,7 +611,11 @@ func (c Config) ChunkConfigFingerprint() string {
 	if overlap < 0 || overlap >= size {
 		overlap = size / 10
 	}
-	return fmt.Sprintf("v2|start|snap:%d:%d", size, overlap)
+	base := fmt.Sprintf("v2|start|snap:%d:%d", size, overlap)
+	if !c.EffectiveIndexPDFs() {
+		return base
+	}
+	return fmt.Sprintf("%s|pdf:%d:%d", base, c.EffectivePDFChunkSizeRunes(), c.EffectivePDFChunkOverlapRunes())
 }
 
 func (c Config) IsBotLogin(login string) bool {
@@ -578,6 +754,12 @@ func (c Config) ClassifyRepoFile(relPath string) (string, string, bool, string) 
 	if strings.Contains(base, ".bak-") || strings.HasSuffix(base, ".part") {
 		return "", "", false, "backup_or_part"
 	}
+	if strings.HasPrefix(base, "~$") ||
+		strings.HasSuffix(base, ".crdownload") ||
+		strings.HasSuffix(base, ".download") ||
+		strings.HasSuffix(base, ".tmp") {
+		return "", "", false, "temp_or_lock"
+	}
 
 	ext := strings.ToLower(filepath.Ext(base))
 	for _, ex := range c.ExcludeExtensions {
@@ -594,6 +776,9 @@ func (c Config) ClassifyRepoFile(relPath string) (string, string, bool, string) 
 			}
 			return e, lang, true, ""
 		}
+	}
+	if ext == ".pdf" && c.EffectiveIndexPDFs() {
+		return "pdf", "pdf", true, ""
 	}
 	if _, excluded := defaultExcludedExts[ext]; excluded {
 		return strings.TrimPrefix(ext, "."), "", false, "excluded_default"

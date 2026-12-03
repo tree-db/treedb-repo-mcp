@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -179,5 +181,98 @@ func TestEmbeddingConfigValidationFingerprintAndOptionsMap(t *testing.T) {
 	cfg := Config{ChunkSizeRunes: 1200, ChunkOverlapRunes: 120}
 	if got := cfg.ChunkConfigFingerprint(); got != "v2|start|snap:1200:120" {
 		t.Fatalf("ChunkConfigFingerprint() = %q, want %q", got, "v2|start|snap:1200:120")
+	}
+}
+
+func TestSourceKindAutoDetectAndPDFClassification(t *testing.T) {
+	gitDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(gitDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	corpusDir := t.TempDir()
+
+	gitCfg, err := DefaultConfig(gitDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig(gitDir): %v", err)
+	}
+	if got := gitCfg.ResolvedSourceKind(); got != SourceKindGitRepo {
+		t.Fatalf("gitDir ResolvedSourceKind = %q, want %q", got, SourceKindGitRepo)
+	}
+	if gitCfg.IsCorpus() {
+		t.Fatalf("expected gitDir IsCorpus=false")
+	}
+	if gitCfg.EffectiveIndexPDFs() {
+		t.Fatalf("expected gitDir EffectiveIndexPDFs=false by default")
+	}
+	if _, _, ok, reason := gitCfg.ClassifyRepoFile("papers/test.pdf"); ok || reason != "excluded_default" {
+		t.Fatalf("expected gitDir to exclude .pdf by default, got ok=%v reason=%q", ok, reason)
+	}
+	if got := gitCfg.ChunkConfigFingerprint(); got != "v2|start|snap:3000:300" {
+		t.Fatalf("gitDir ChunkConfigFingerprint = %q, want byte-identical v2|start|snap:3000:300", got)
+	}
+	if gitCfg.EffectiveMaxDocBytes() != DefaultMaxDocBytes {
+		t.Fatalf("EffectiveMaxDocBytes = %d, want %d", gitCfg.EffectiveMaxDocBytes(), DefaultMaxDocBytes)
+	}
+	if gitCfg.EffectivePDFMaxPages() != DefaultPDFMaxPages || gitCfg.EffectivePDFMaxExtractedBytes() != DefaultPDFMaxExtractedBytes {
+		t.Fatalf("unexpected default PDF limits: pages=%d bytes=%d", gitCfg.EffectivePDFMaxPages(), gitCfg.EffectivePDFMaxExtractedBytes())
+	}
+	if gitCfg.EffectivePDFChunkSizeRunes() != DefaultPDFChunkSizeRunes || gitCfg.EffectivePDFChunkOverlapRunes() != DefaultPDFChunkOverlapRunes {
+		t.Fatalf("unexpected default PDF chunk sizing: %d/%d", gitCfg.EffectivePDFChunkSizeRunes(), gitCfg.EffectivePDFChunkOverlapRunes())
+	}
+
+	// Forcing IndexPDFs=true on a git repo enables .pdf and appends PDF chunk sizing to fingerprint.
+	gitCfg.SetIndexPDFs(true)
+	if !gitCfg.EffectiveIndexPDFs() {
+		t.Fatalf("expected EffectiveIndexPDFs=true after SetIndexPDFs(true)")
+	}
+	if ext, lang, ok, reason := gitCfg.ClassifyRepoFile("papers/test.pdf"); !ok || ext != "pdf" || lang != "pdf" || reason != "" {
+		t.Fatalf("expected .pdf included when IndexPDFs=true, got ext=%q lang=%q ok=%v reason=%q", ext, lang, ok, reason)
+	}
+	if got := gitCfg.ChunkConfigFingerprint(); got != "v2|start|snap:3000:300|pdf:1500:220" {
+		t.Fatalf("PDF-enabled ChunkConfigFingerprint = %q, want v2|start|snap:3000:300|pdf:1500:220", got)
+	}
+
+	// Non-git corpus dir auto-detects "corpus" and enables PDFs by default.
+	corpusCfg, err := DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig(corpusDir): %v", err)
+	}
+	if got := corpusCfg.ResolvedSourceKind(); got != SourceKindCorpus {
+		t.Fatalf("corpusDir ResolvedSourceKind = %q, want %q", got, SourceKindCorpus)
+	}
+	if !corpusCfg.IsCorpus() {
+		t.Fatalf("expected corpusDir IsCorpus=true")
+	}
+	if !corpusCfg.EffectiveIndexPDFs() {
+		t.Fatalf("expected corpusDir EffectiveIndexPDFs=true by default")
+	}
+	if ext, lang, ok, _ := corpusCfg.ClassifyRepoFile("manual.PDF"); !ok || ext != "pdf" || lang != "pdf" {
+		t.Fatalf("expected corpusDir to include manual.PDF, got ext=%q lang=%q ok=%v", ext, lang, ok)
+	}
+	// Temp download and office lock files must always be ignored.
+	for _, tempPath := range []string{"report.pdf.crdownload", "file.download", "draft.tmp", "~$budget.docx", "dir/~$notes.pdf"} {
+		if _, _, ok, reason := corpusCfg.ClassifyRepoFile(tempPath); ok || reason != "temp_or_lock" {
+			t.Fatalf("expected %q ignored as temp_or_lock, got ok=%v reason=%q", tempPath, ok, reason)
+		}
+	}
+	// Explicit IndexPDFs=false override on a corpus disables PDF indexing and restores git fingerprint parity.
+	corpusCfg.SetIndexPDFs(false)
+	if corpusCfg.EffectiveIndexPDFs() {
+		t.Fatalf("expected EffectiveIndexPDFs=false after SetIndexPDFs(false)")
+	}
+	if _, _, ok, _ := corpusCfg.ClassifyRepoFile("manual.pdf"); ok {
+		t.Fatalf("expected manual.pdf excluded when SetIndexPDFs(false)")
+	}
+	if got := corpusCfg.ChunkConfigFingerprint(); got != "v2|start|snap:3000:300" {
+		t.Fatalf("ChunkConfigFingerprint with IndexPDFs=false = %q, want v2|start|snap:3000:300", got)
+	}
+
+	// Explicit SourceKind alias "git" normalizes to "git_repo"; bogus fails validation.
+	norm, err := NormalizeSourceKind("git")
+	if err != nil || norm != SourceKindGitRepo {
+		t.Fatalf("NormalizeSourceKind(git) = %q, %v; want %q", norm, err, SourceKindGitRepo)
+	}
+	if err := (Config{SourceKind: "invalid_kind"}).ValidateSourceKind(); err == nil {
+		t.Fatalf("expected ValidateSourceKind error for invalid_kind")
 	}
 }

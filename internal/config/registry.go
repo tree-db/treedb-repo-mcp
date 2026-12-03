@@ -122,22 +122,31 @@ func isSafeGitHubSlugPart(part string) bool {
 
 // RepoSettings holds per-repo or default overrides for indexing/polling behavior.
 type RepoSettings struct {
-	DisableGitHub      *bool            `json:"disable_github,omitempty"`
-	DisableWatch       *bool            `json:"disable_watch,omitempty"`
-	GitPollInterval    string           `json:"git_poll_interval,omitempty"`
-	GitRemote          string           `json:"git_remote,omitempty"`
-	GitBranch          string           `json:"git_branch,omitempty"`
-	GitHubPollInterval string           `json:"github_poll_interval,omitempty"`
-	WatchDebounce      string           `json:"watch_debounce,omitempty"`
-	MaintainInterval   string           `json:"maintain_interval,omitempty"`
-	MaxFileBytes       int64            `json:"max_file_bytes,omitempty"`
-	ChunkSizeRunes     int              `json:"chunk_size_runes,omitempty"`
-	ChunkOverlapRunes  int              `json:"chunk_overlap_runes,omitempty"`
-	IncludeExtensions  []string         `json:"include_extensions,omitempty"`
-	ExcludeExtensions  []string         `json:"exclude_extensions,omitempty"`
-	BotLogins          []string         `json:"bot_logins,omitempty"`
-	DurabilityProfile  string           `json:"durability_profile,omitempty"`
-	Embedding          *EmbeddingConfig `json:"embedding,omitempty"`
+	DisableGitHub        *bool            `json:"disable_github,omitempty"`
+	DisableWatch         *bool            `json:"disable_watch,omitempty"`
+	GitPollInterval      string           `json:"git_poll_interval,omitempty"`
+	GitRemote            string           `json:"git_remote,omitempty"`
+	GitBranch            string           `json:"git_branch,omitempty"`
+	GitHubPollInterval   string           `json:"github_poll_interval,omitempty"`
+	WatchDebounce        string           `json:"watch_debounce,omitempty"`
+	MaintainInterval     string           `json:"maintain_interval,omitempty"`
+	MaxFileBytes         int64            `json:"max_file_bytes,omitempty"`
+	ChunkSizeRunes       int              `json:"chunk_size_runes,omitempty"`
+	ChunkOverlapRunes    int              `json:"chunk_overlap_runes,omitempty"`
+	IncludeExtensions    []string         `json:"include_extensions,omitempty"`
+	ExcludeExtensions    []string         `json:"exclude_extensions,omitempty"`
+	BotLogins            []string         `json:"bot_logins,omitempty"`
+	DurabilityProfile    string           `json:"durability_profile,omitempty"`
+	SourceKind           string           `json:"source_kind,omitempty"`
+	IndexPDFs            *bool            `json:"index_pdfs,omitempty"`
+	MaxDocBytes          int64            `json:"max_doc_bytes,omitempty"`
+	PDFExtractor         string           `json:"pdf_extractor,omitempty"`
+	PDFOCR               string           `json:"pdf_ocr,omitempty"`
+	PDFMaxPages          int              `json:"pdf_max_pages,omitempty"`
+	PDFMaxExtractedBytes int64            `json:"pdf_max_extracted_bytes,omitempty"`
+	PDFChunkSizeRunes    int              `json:"pdf_chunk_size_runes,omitempty"`
+	PDFChunkOverlapRunes int              `json:"pdf_chunk_overlap_runes,omitempty"`
+	Embedding            *EmbeddingConfig `json:"embedding,omitempty"`
 }
 
 // RepoEntry registers one repository inside a RegistryConfig.
@@ -336,6 +345,24 @@ func decodeRepoSettingsField(s *RepoSettings, key, val []byte, dt jsonparser.Val
 		s.BotLogins, err = jsoncodec.StringSlice(val, dt, scratch)
 	case "durability_profile":
 		s.DurabilityProfile, err = jsoncodec.String(val, dt, scratch)
+	case "source_kind":
+		s.SourceKind, err = jsoncodec.String(val, dt, scratch)
+	case "index_pdfs":
+		s.IndexPDFs, err = jsoncodec.BoolPtr(val, dt)
+	case "max_doc_bytes":
+		s.MaxDocBytes, err = jsoncodec.Int64(val, dt)
+	case "pdf_extractor":
+		s.PDFExtractor, err = jsoncodec.String(val, dt, scratch)
+	case "pdf_ocr":
+		s.PDFOCR, err = jsoncodec.String(val, dt, scratch)
+	case "pdf_max_pages":
+		s.PDFMaxPages, err = jsoncodec.Int(val, dt)
+	case "pdf_max_extracted_bytes":
+		s.PDFMaxExtractedBytes, err = jsoncodec.Int64(val, dt)
+	case "pdf_chunk_size_runes":
+		s.PDFChunkSizeRunes, err = jsoncodec.Int(val, dt)
+	case "pdf_chunk_overlap_runes":
+		s.PDFChunkOverlapRunes, err = jsoncodec.Int(val, dt)
 	case "embedding":
 		if dt == jsonparser.Null {
 			s.Embedding = nil
@@ -419,11 +446,10 @@ func decodeRegistryConfigJSON(raw []byte, reg *RegistryConfig) error {
 			} else if dt != jsonparser.Null {
 				err = fmt.Errorf("expected defaults object, got %s", dt)
 			}
-		case "repos":
+		case "repos", "sources":
 			if dt == jsonparser.Null {
-				reg.Repos = nil
+				// Preserve already-parsed entries if the other alias was present.
 			} else if dt == jsonparser.Array {
-				reg.Repos = make([]RepoEntry, 0)
 				err = jsoncodec.DecodeArray(val, func(elem []byte, elemType jsonparser.ValueType) error {
 					var entry RepoEntry
 					if elemType != jsonparser.Object {
@@ -436,7 +462,7 @@ func decodeRegistryConfigJSON(raw []byte, reg *RegistryConfig) error {
 					return nil
 				})
 			} else {
-				err = fmt.Errorf("expected repos array, got %s", dt)
+				err = fmt.Errorf("expected %s array, got %s", string(key), dt)
 			}
 		}
 		return err
@@ -512,12 +538,23 @@ func ResolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry) (NamedRepoConfi
 	cfg.SocketPath = ""
 	cfg.HTTPAddr = ""
 
+	if err := cfg.ValidateSourceKind(); err != nil {
+		return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
+	}
+	cfg.IndexPDFs = cfg.EffectiveIndexPDFs()
 	if err := cfg.ValidateGitPoll(); err != nil {
 		return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
 	}
+	explicitEntryQueryPrefix := ""
+	if entry.RepoSettings.Embedding != nil && strings.TrimSpace(entry.RepoSettings.Embedding.QueryPrefix) != "" {
+		explicitEntryQueryPrefix = entry.RepoSettings.Embedding.QueryPrefix
+	}
 	if strings.TrimSpace(cfg.Embedding.Preset) != "" {
-		if err := ApplyEmbedPreset(&cfg.Embedding, cfg.Embedding.Preset); err != nil {
+		if err := ApplyEmbedPresetForSourceKind(&cfg.Embedding, cfg.Embedding.Preset, cfg.ResolvedSourceKind()); err != nil {
 			return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
+		}
+		if explicitEntryQueryPrefix != "" {
+			cfg.Embedding.QueryPrefix = explicitEntryQueryPrefix
 		}
 	}
 	if err := cfg.Embedding.Validate(); err != nil {
@@ -715,6 +752,52 @@ func applyRepoSettings(cfg *Config, s RepoSettings) error {
 	if strings.TrimSpace(s.DurabilityProfile) != "" {
 		cfg.DurabilityProfile = strings.TrimSpace(s.DurabilityProfile)
 	}
+	if strings.TrimSpace(s.SourceKind) != "" {
+		normKind, err := NormalizeSourceKind(s.SourceKind)
+		if err != nil {
+			return err
+		}
+		cfg.SourceKind = normKind
+	}
+	if s.IndexPDFs != nil {
+		cfg.SetIndexPDFs(*s.IndexPDFs)
+	}
+	if s.MaxDocBytes < 0 {
+		return fmt.Errorf("max_doc_bytes must be >= 0, got %d", s.MaxDocBytes)
+	}
+	if s.MaxDocBytes > 0 {
+		cfg.MaxDocBytes = s.MaxDocBytes
+	}
+	if strings.TrimSpace(s.PDFExtractor) != "" {
+		cfg.PDFExtractor = strings.TrimSpace(s.PDFExtractor)
+	}
+	if strings.TrimSpace(s.PDFOCR) != "" {
+		cfg.PDFOCR = strings.TrimSpace(s.PDFOCR)
+	}
+	if s.PDFMaxPages < 0 {
+		return fmt.Errorf("pdf_max_pages must be >= 0, got %d", s.PDFMaxPages)
+	}
+	if s.PDFMaxPages > 0 {
+		cfg.PDFMaxPages = s.PDFMaxPages
+	}
+	if s.PDFMaxExtractedBytes < 0 {
+		return fmt.Errorf("pdf_max_extracted_bytes must be >= 0, got %d", s.PDFMaxExtractedBytes)
+	}
+	if s.PDFMaxExtractedBytes > 0 {
+		cfg.PDFMaxExtractedBytes = s.PDFMaxExtractedBytes
+	}
+	if s.PDFChunkSizeRunes < 0 {
+		return fmt.Errorf("pdf_chunk_size_runes must be >= 0, got %d", s.PDFChunkSizeRunes)
+	}
+	if s.PDFChunkSizeRunes > 0 {
+		cfg.PDFChunkSizeRunes = s.PDFChunkSizeRunes
+	}
+	if s.PDFChunkOverlapRunes < 0 {
+		return fmt.Errorf("pdf_chunk_overlap_runes must be >= 0, got %d", s.PDFChunkOverlapRunes)
+	}
+	if s.PDFChunkOverlapRunes > 0 {
+		cfg.PDFChunkOverlapRunes = s.PDFChunkOverlapRunes
+	}
 	if s.Embedding != nil {
 		cfg.Embedding = *s.Embedding
 	}
@@ -840,7 +923,7 @@ func ParseRegistryTOML(src string) (RegistryConfig, error) {
 		if strings.HasPrefix(line, "[[") && strings.HasSuffix(line, "]]") {
 			hdr := strings.TrimSpace(line[2 : len(line)-2])
 			switch hdr {
-			case "repos":
+			case "repos", "sources":
 				reg.Repos = append(reg.Repos, RepoEntry{})
 				curRepoIdx = len(reg.Repos) - 1
 				section = "repo"
@@ -859,9 +942,9 @@ func ParseRegistryTOML(src string) (RegistryConfig, error) {
 				if reg.Defaults.Embedding == nil {
 					reg.Defaults.Embedding = &EmbeddingConfig{Normalize: true}
 				}
-			case "repos.embedding":
+			case "repos.embedding", "sources.embedding":
 				if curRepoIdx < 0 {
-					return RegistryConfig{}, fmt.Errorf("line %d: [repos.embedding] must follow a [[repos]] section", lineNo)
+					return RegistryConfig{}, fmt.Errorf("line %d: [%s] must follow a [[repos]] or [[sources]] section", lineNo, hdr)
 				}
 				section = "repo.embedding"
 				if reg.Repos[curRepoIdx].Embedding == nil {
@@ -1156,6 +1239,60 @@ func setSettingsTOMLKey(s *RepoSettings, key, valRaw string) error {
 			return fmt.Errorf("%s: %w", key, err)
 		}
 		s.DurabilityProfile = v
+	case "source_kind":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.SourceKind = v
+	case "index_pdfs":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.IndexPDFs = &v
+	case "max_doc_bytes":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.MaxDocBytes = v
+	case "pdf_extractor":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.PDFExtractor = v
+	case "pdf_ocr":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.PDFOCR = v
+	case "pdf_max_pages":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.PDFMaxPages = int(v)
+	case "pdf_max_extracted_bytes":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.PDFMaxExtractedBytes = v
+	case "pdf_chunk_size_runes", "pdf_chunk_size":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.PDFChunkSizeRunes = int(v)
+	case "pdf_chunk_overlap_runes", "pdf_chunk_overlap":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.PDFChunkOverlapRunes = int(v)
 	default:
 		return fmt.Errorf("unknown key %q", key)
 	}
@@ -1504,6 +1641,15 @@ func hasAnySettings(s RepoSettings) bool {
 		len(s.ExcludeExtensions) > 0 ||
 		len(s.BotLogins) > 0 ||
 		strings.TrimSpace(s.DurabilityProfile) != "" ||
+		strings.TrimSpace(s.SourceKind) != "" ||
+		s.IndexPDFs != nil ||
+		s.MaxDocBytes > 0 ||
+		strings.TrimSpace(s.PDFExtractor) != "" ||
+		strings.TrimSpace(s.PDFOCR) != "" ||
+		s.PDFMaxPages > 0 ||
+		s.PDFMaxExtractedBytes > 0 ||
+		s.PDFChunkSizeRunes > 0 ||
+		s.PDFChunkOverlapRunes > 0 ||
 		s.Embedding != nil
 }
 
@@ -1552,6 +1698,33 @@ func writeSettingsTOML(b *strings.Builder, s RepoSettings) {
 	}
 	if strings.TrimSpace(s.DurabilityProfile) != "" {
 		fmt.Fprintf(b, "durability_profile = %s\n", strconv.Quote(s.DurabilityProfile))
+	}
+	if strings.TrimSpace(s.SourceKind) != "" {
+		fmt.Fprintf(b, "source_kind = %s\n", strconv.Quote(s.SourceKind))
+	}
+	if s.IndexPDFs != nil {
+		fmt.Fprintf(b, "index_pdfs = %t\n", *s.IndexPDFs)
+	}
+	if s.MaxDocBytes > 0 {
+		fmt.Fprintf(b, "max_doc_bytes = %d\n", s.MaxDocBytes)
+	}
+	if strings.TrimSpace(s.PDFExtractor) != "" {
+		fmt.Fprintf(b, "pdf_extractor = %s\n", strconv.Quote(s.PDFExtractor))
+	}
+	if strings.TrimSpace(s.PDFOCR) != "" {
+		fmt.Fprintf(b, "pdf_ocr = %s\n", strconv.Quote(s.PDFOCR))
+	}
+	if s.PDFMaxPages > 0 {
+		fmt.Fprintf(b, "pdf_max_pages = %d\n", s.PDFMaxPages)
+	}
+	if s.PDFMaxExtractedBytes > 0 {
+		fmt.Fprintf(b, "pdf_max_extracted_bytes = %d\n", s.PDFMaxExtractedBytes)
+	}
+	if s.PDFChunkSizeRunes > 0 {
+		fmt.Fprintf(b, "pdf_chunk_size_runes = %d\n", s.PDFChunkSizeRunes)
+	}
+	if s.PDFChunkOverlapRunes > 0 {
+		fmt.Fprintf(b, "pdf_chunk_overlap_runes = %d\n", s.PDFChunkOverlapRunes)
 	}
 }
 
