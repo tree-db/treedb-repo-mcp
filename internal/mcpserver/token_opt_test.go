@@ -188,7 +188,7 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 		t.Fatalf("expected sample.go and caller.go in batch phrase_search, got: %s", txt)
 	}
 
-	// 9. Compact full 25-tool schema (<25000 B) and SetCodeOnly(true) (6 tools, <6000 B).
+	// 9. Compact full 26-tool schema (<25000 B) and SetCodeOnly(true) (6 tools, <6000 B).
 	listReq := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
 	fullResp, err := srv.HandleMessage(ctx, []byte(listReq))
 	if err != nil {
@@ -263,7 +263,7 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 		t.Fatalf("expected files mode with caller.go and sample.go, got: %s", txt)
 	}
 
-	// 12. Per-client X-TreeDB-Code-Only HTTP header scopes 6-tool exposure without mutating the shared 25-tool server.
+	// 12. Per-client X-TreeDB-Code-Only HTTP header scopes 6-tool exposure without mutating the shared 26-tool server.
 	fullSrv := mcpserver.New(st, nil)
 	doList := func(codeOnlyHeader bool) int {
 		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader([]byte(listReq)))
@@ -291,8 +291,8 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 	if got := doList(true); got != 6 {
 		t.Fatalf("expected 6 tools with X-TreeDB-Code-Only: 1, got %d", got)
 	}
-	if got := doList(false); got != 25 {
-		t.Fatalf("expected full server to remain at 25 tools for normal clients, got %d", got)
+	if got := doList(false); got != 26 {
+		t.Fatalf("expected full server to remain at 26 tools for normal clients, got %d", got)
 	}
 }
 
@@ -300,7 +300,7 @@ func BenchmarkMCPToolsListAndWireCompaction(b *testing.B) {
 	ctx := context.Background()
 	listReq := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 
-	b.Run("tools_list_full_25", func(b *testing.B) {
+	b.Run("tools_list_full_26", func(b *testing.B) {
 		srv := mcpserver.New(nil, nil)
 		var nBytes int
 		b.ReportAllocs()

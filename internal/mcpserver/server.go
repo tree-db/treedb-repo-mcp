@@ -46,23 +46,26 @@ type SyncController interface {
 // Server implements a JSON-RPC 2.0 Model Context Protocol (MCP) server over
 // Streamable HTTP (/mcp) and newline-delimited stdio.
 type Server struct {
-	runtimeMu     sync.RWMutex
-	store         *store.Store
-	engine        *search.Engine
-	mem           *memory.Service
-	coordMu       sync.Mutex
-	coord         *coord.Service
-	coordStore    *store.Store
-	ctrl          SyncController
-	multiMode     bool
-	memoryOnly    bool
-	codeOnly      bool
-	targets       []RepoTarget
-	byLower       map[string]int
-	multiCtrl     MultiSyncController
-	dynCtrl       DynamicMultiController
-	sessionMu     sync.RWMutex
-	sessionAgents map[string]requestAgentMeta
+	runtimeMu         sync.RWMutex
+	store             *store.Store
+	engine            *search.Engine
+	mem               *memory.Service
+	coordMu           sync.Mutex
+	coord             *coord.Service
+	coordStore        *store.Store
+	ctrl              SyncController
+	multiMode         bool
+	memoryOnly        bool
+	codeOnly          bool
+	targets           []RepoTarget
+	byLower           map[string]int
+	multiCtrl         MultiSyncController
+	dynCtrl           DynamicMultiController
+	sessionMu         sync.RWMutex
+	sessionAgents     map[string]requestAgentMeta
+	ghRefreshMu       sync.Mutex
+	ghRefreshInflight map[string]*ghRefreshCall
+	ghRefreshLastOK   map[string]time.Time
 }
 
 // SetCodeOnly toggles compact code-only tool exposure (6 core code tools in single-repo mode).
@@ -489,9 +492,10 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args jsoncodec.R
 	}
 	start := time.Now()
 	var res toolCallResult
-	if name == "sync_now" {
-		// sync_now may call Server.SwapStore (which acquires runtimeMu.Lock),
-		// so dispatch sync_now without holding runtimeMu.RLock across TriggerSync.
+	if name == "sync_now" || name == "list_github_open" {
+		// sync_now and list_github_open (with max_age_sec refresh) may call
+		// TriggerSync -> Server.SwapStore (which acquires runtimeMu.Lock),
+		// so dispatch without holding runtimeMu.RLock across TriggerSync.
 		res = s.dispatchToolInner(ctx, name, args)
 	} else {
 		s.runtimeMu.RLock()
@@ -630,7 +634,7 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 
 	isSearchTool := false
 	switch name {
-	case "search", "search_code", "search_github", "phrase_search", "find_symbol", "memory_recall":
+	case "search", "search_code", "search_github", "list_github_open", "phrase_search", "find_symbol", "memory_recall":
 		isSearchTool = true
 	}
 
@@ -1247,6 +1251,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		}
 		stripNonExplainStats(&res, opts.Explain, false, false)
 		return jsonToolResult(res)
+
+	case "list_github_open":
+		return s.handleListGitHubOpen(ctx, args)
 
 	case "phrase_search":
 		var sel repoSelector
@@ -2267,13 +2274,13 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		},
 		{
 			Name:        "search_github",
-			Description: "Search GitHub issues, PRs, reviews, and comments with metadata filters.",
+			Description: "Search GitHub issues/PRs/reviews/comments; omit query with state, scope=issues|prs, label, author, exclude_bots, number_min/max, or updated_after/before to list issues/PRs.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"repo":              map[string]any{"type": "string"},
 					"repos":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"query":             map[string]any{"type": "string"},
+					"query":             map[string]any{"type": "string", "description": "Optional when filtering issues/PRs by state, scope, label, author, exclude_bots, number, or updated_at."},
 					"scope":             map[string]any{"type": "string", "enum": []string{"all", "issues", "prs", "comments"}},
 					"mode":              map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
 					"vector_mode":       map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}},
@@ -2295,7 +2302,29 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 					"max_passage_runes": map[string]any{"type": "integer"},
 					"explain":           map[string]any{"type": "boolean"},
 				},
-				"required": []string{"query"},
+			},
+		},
+		{
+			Name:        "list_github_open",
+			Description: "List GitHub issues/PRs directly from TreeDB secondary indexes (optional single-flight refresh via max_age_sec).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":                 map[string]any{"type": "string"},
+					"repos":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"scope":                map[string]any{"type": "string", "enum": []string{"all", "issues", "prs"}},
+					"state":                map[string]any{"type": "string", "enum": []string{"open", "closed", "merged", "all"}},
+					"label":                map[string]any{"type": "string"},
+					"author":               map[string]any{"type": "string"},
+					"exclude_bots":         map[string]any{"type": "boolean"},
+					"number_min":           map[string]any{"type": "integer"},
+					"number_max":           map[string]any{"type": "integer"},
+					"updated_after":        map[string]any{"type": "string"},
+					"updated_before":       map[string]any{"type": "string"},
+					"limit":                map[string]any{"type": "integer"},
+					"include_body_preview": map[string]any{"type": "boolean"},
+					"max_age_sec":          map[string]any{"type": "integer", "description": "Single-flight GitHub refresh if cache older than N sec."},
+				},
 			},
 		},
 		{

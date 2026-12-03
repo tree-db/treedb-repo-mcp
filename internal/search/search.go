@@ -1690,6 +1690,9 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 // SearchGitHub searches gh_items and/or gh_comments with full scalar filtering
 // (including broad exclude_bots via TreeDB index_state_postfilter).
 func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response, error) {
+	if strings.TrimSpace(opts.Query) == "" {
+		return e.searchGitHubEmptyQuery(ctx, opts)
+	}
 	return e.searchGitHubWithVec(ctx, opts, nil, false)
 }
 

@@ -518,6 +518,9 @@ func (s *Server) runFanOutResponse(
 		if allHits[i].Score != allHits[j].Score {
 			return allHits[i].Score > allHits[j].Score
 		}
+		if merged.Mode == "indexed_list" && allHits[i].Number != allHits[j].Number {
+			return allHits[i].Number > allHits[j].Number
+		}
 		if allHits[i].Repo != allHits[j].Repo {
 			return allHits[i].Repo < allHits[j].Repo
 		}

@@ -271,15 +271,23 @@ func decodeTelemetryOutPeek(data []byte, out *telemetryOutPeek) error {
 		switch string(key) {
 		case "mode":
 			out.Mode, err = jsoncodec.String(val, dt, &scratch)
-		case "hits", "symbols", "memories":
+		case "hits", "symbols", "memories", "items":
 			out.HitCount += countJSONArrayElements(val, dt)
 		case "notes":
 			out.Notes, err = jsoncodec.StringSlice(val, dt, &scratch)
+		case "truncated":
+			if dt == jsonparser.Boolean {
+				if b, bErr := jsoncodec.Bool(val, dt); bErr == nil && b {
+					out.Truncated = true
+				}
+			}
 		case "stats":
 			if dt == jsonparser.Object {
 				_ = jsoncodec.DecodeObject(val, func(sk, sv []byte, sdt jsonparser.ValueType) error {
 					if string(sk) == "truncated" {
-						out.Truncated, _ = jsoncodec.Bool(sv, sdt)
+						if b, bErr := jsoncodec.Bool(sv, sdt); bErr == nil && b {
+							out.Truncated = true
+						}
 					}
 					return nil
 				})

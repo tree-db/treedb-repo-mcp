@@ -429,6 +429,40 @@ func DecodeGitHubOptions(data []byte, out *GitHubOptions) error {
 	})
 }
 
+// DecodeGitHubOpenOptions decodes GitHubOpenOptions JSON payload strictly.
+func DecodeGitHubOpenOptions(data []byte, out *GitHubOpenOptions) error {
+	*out = GitHubOpenOptions{}
+	var scratch []byte
+	return jsoncodec.DecodeObjectStrict(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "scope":
+			out.Scope, err = jsoncodec.String(val, dt, &scratch)
+		case "state":
+			out.State, err = jsoncodec.String(val, dt, &scratch)
+		case "label":
+			out.Label, err = jsoncodec.String(val, dt, &scratch)
+		case "author":
+			out.Author, err = jsoncodec.String(val, dt, &scratch)
+		case "exclude_bots":
+			out.ExcludeBots, err = jsoncodec.Bool(val, dt)
+		case "number_min":
+			out.NumberMin, err = jsoncodec.Int(val, dt)
+		case "number_max":
+			out.NumberMax, err = jsoncodec.Int(val, dt)
+		case "updated_after":
+			out.UpdatedAfter, err = jsoncodec.String(val, dt, &scratch)
+		case "updated_before":
+			out.UpdatedBefore, err = jsoncodec.String(val, dt, &scratch)
+		case "limit":
+			out.Limit, err = jsoncodec.Int(val, dt)
+		case "include_body_preview":
+			out.IncludeBodyPreview, err = jsoncodec.Bool(val, dt)
+		}
+		return err
+	})
+}
+
 // DecodePhraseOptions decodes PhraseOptions JSON payload strictly.
 func DecodePhraseOptions(data []byte, out *PhraseOptions) error {
 	*out = PhraseOptions{}
