@@ -650,7 +650,16 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 
 		c.syncMu.Lock()
 		compactRes, compactErr := c.manager.CompactStorage(ctx, opts)
+		recheckPlan := false
+		if compactErr == nil && ctx.Err() == nil {
+			recheckPlan = c.settleRetiringLeafGenerationsLocked(ctx, &compactRes.Storage)
+		}
 		c.syncMu.Unlock()
+		if recheckPlan && ctx.Err() == nil {
+			if postPlan, postErr := c.manager.CompactStoragePlan(ctx, opts); postErr == nil {
+				compactRes.Storage.RemainingDebt = postPlan.Storage.RemainingDebt
+			}
+		}
 		c.writeMu.Unlock()
 
 		if compactErr != nil {
@@ -699,6 +708,38 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 	}
 	stats.DurationMs = time.Since(start).Milliseconds()
 	return stats, nil
+}
+
+// settleRetiringLeafGenerationsLocked converges the alternate durable fallback
+// root slot and reclaims any leaf-log generations left in state="retiring"
+// after CompactStorage. When post-vacuum settle-leaf-generation-pack packs a
+// generation that crossed LeafPackMinExpectedReclaimBytes only after
+// index-vacuum, TreeDB's internal settle-leaf-generation-gc runs without
+// ConvergeFallback and leaves the packed source generation retiring behind the
+// pre-pack fallback slot until a subsequent CompactStorage call.
+//
+// Caller must hold c.compactMu, c.mu.RLock, c.writeMu.Lock, and c.syncMu.Lock.
+func (c *ControlStore) settleRetiringLeafGenerationsLocked(ctx context.Context, storage *backenddb.CompactStorageStats) bool {
+	if c == nil || c.backend == nil || storage == nil {
+		return false
+	}
+	if storage.RemainingDebt.LeafGCGenerations == 0 &&
+		storage.RemainingDebt.LeafGCBytes == 0 &&
+		storage.LeafGenerationGC.GenerationsRetiring == 0 {
+		return false
+	}
+	gcStats, err := c.backend.LeafGenerationGC(ctx, backenddb.LeafGenerationGCOptions{
+		ConvergeFallback:           true,
+		DetachSealedCurrentWriters: true,
+	})
+	if err != nil {
+		return false
+	}
+	storage.LeafGenerationGC.GenerationsRetiring = gcStats.GenerationsRetiring
+	storage.LeafGenerationGC.GenerationsDeleted += gcStats.GenerationsDeleted
+	storage.LeafGenerationGC.FilesDeleted += gcStats.FilesDeleted
+	storage.LeafGenerationGC.BytesDeleted += gcStats.BytesDeleted
+	return true
 }
 
 func newTimeSortedID(prefix string, now time.Time) string {

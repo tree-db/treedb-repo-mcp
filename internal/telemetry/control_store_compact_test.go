@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -635,5 +637,113 @@ func TestControlStore_CompactIfNeeded_ConcurrentCloseSafety(t *testing.T) {
 		if err != nil || st.Compacted {
 			t.Fatalf("iter %d post-Close CompactIfNeeded = (%+v, %v), want no-op nil error", iter, st, err)
 		}
+	}
+}
+
+func TestControlStore_CompactIfNeeded_SettlesRetiringFallbackLeafGeneration(t *testing.T) {
+	dir := t.TempDir()
+	cs, err := OpenControlStore(dir)
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	ctx := context.Background()
+	pad := strings.Repeat("fallback-retire-", 32)
+	for i := 0; i < 600; i++ {
+		if err := cs.RecordEvent(EventInput{
+			Tool:            "search_code",
+			Repo:            "org/demo",
+			AgentID:         fmt.Sprintf("agent-%03d", i%64),
+			SessionID:       fmt.Sprintf("sess-%03d", i%64),
+			ClientName:      fmt.Sprintf("client-%02d", i%8),
+			Model:           fmt.Sprintf("model-%02d", i%8),
+			ErrorType:       fmt.Sprintf("err-%02d", i%8),
+			QueryPreview:    fmt.Sprintf("query-%04d-%s", i, pad[:64]),
+			ArgsSanitized:   fmt.Sprintf(`{"i":%d,"p":"%s"}`, i, pad),
+			ResponsePreview: fmt.Sprintf(`{"i":%d,"r":"%s"}`, i, pad[:256]),
+			LatencyMs:       3,
+			IsError:         i%2 == 0,
+			ZeroHits:        i%3 == 0,
+		}); err != nil {
+			t.Fatalf("RecordEvent %d: %v", i, err)
+		}
+		if (i+1)%150 == 0 {
+			if err := cs.SyncDurable(); err != nil {
+				t.Fatalf("SyncDurable: %v", err)
+			}
+		}
+	}
+
+	// Prune all 600 events and publish a single checkpoint so the current root
+	// drops the sealed event generations while the alternate durable fallback
+	// root slot still references them (mirroring the state left by
+	// CompactStorage's post-vacuum settle-leaf-generation-pack).
+	delEvents, _, err := cs.Prune(time.Now().UTC().Add(100*24*time.Hour), 30*24*time.Hour, 90*24*time.Hour)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if delEvents != 600 {
+		t.Fatalf("Prune deleted %d events, want 600", delEvents)
+	}
+	if err := cs.SyncDurable(); err != nil {
+		t.Fatalf("SyncDurable after prune: %v", err)
+	}
+
+	// Ordinary LeafGenerationGC (ConvergeFallback: false) leaves those dead
+	// sealed generations in state="retiring" behind the fallback slot.
+	ordinaryGC, err := cs.backend.LeafGenerationGC(ctx, backenddb.LeafGenerationGCOptions{
+		DetachSealedCurrentWriters: true,
+	})
+	if err != nil {
+		t.Fatalf("ordinary LeafGenerationGC: %v", err)
+	}
+	if ordinaryGC.GenerationsRetiring == 0 {
+		t.Fatalf("expected ordinary LeafGenerationGC without ConvergeFallback to leave retiring generations behind fallback slot, got %+v", ordinaryGC)
+	}
+
+	// settleRetiringLeafGenerationsLocked must converge the fallback slot and
+	// reclaim those retiring generations in one pass.
+	storageStats := backenddb.CompactStorageStats{
+		LeafGenerationGC: ordinaryGC,
+		RemainingDebt: backenddb.CompactStorageDebt{
+			LeafGCGenerations: ordinaryGC.GenerationsRetiring,
+		},
+	}
+	cs.compactMu.Lock()
+	cs.mu.RLock()
+	cs.writeMu.Lock()
+	cs.syncMu.Lock()
+	settled := cs.settleRetiringLeafGenerationsLocked(ctx, &storageStats)
+	cs.syncMu.Unlock()
+	cs.writeMu.Unlock()
+	cs.mu.RUnlock()
+	cs.compactMu.Unlock()
+
+	if !settled {
+		t.Fatalf("expected settleRetiringLeafGenerationsLocked to run and settle retiring generations")
+	}
+	if storageStats.LeafGenerationGC.GenerationsRetiring != 0 {
+		t.Fatalf("expected GenerationsRetiring=0 after fallback-converging settle, got %+v", storageStats.LeafGenerationGC)
+	}
+	if storageStats.LeafGenerationGC.GenerationsDeleted <= ordinaryGC.GenerationsDeleted || storageStats.LeafGenerationGC.BytesDeleted <= ordinaryGC.BytesDeleted {
+		t.Fatalf("expected fallback-converging settle to reclaim retiring generations, ordinary=%+v settled=%+v", ordinaryGC, storageStats.LeafGenerationGC)
+	}
+
+	// Full CompactIfNeeded followed immediately by a second CompactIfNeeded must
+	// compact once and then be a strict idempotent no-op.
+	st1, err := cs.CompactIfNeeded(ctx)
+	if err != nil {
+		t.Fatalf("CompactIfNeeded(1): %v", err)
+	}
+	if !st1.Compacted {
+		t.Fatalf("expected first CompactIfNeeded to compact remaining index debt, got %+v", st1)
+	}
+	st2, err := cs.CompactIfNeeded(ctx)
+	if err != nil {
+		t.Fatalf("CompactIfNeeded(2): %v", err)
+	}
+	if st2.Compacted || st2.Deferred {
+		t.Fatalf("expected second CompactIfNeeded to be an idempotent no-op, got %+v", st2)
 	}
 }
