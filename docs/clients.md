@@ -125,6 +125,11 @@ Any Streamable HTTP client connects to:
 }
 ```
 
+Streamable HTTP transport details:
+- **Session-bound `GET /mcp` SSE push:** Clients may open `GET /mcp` with `Mcp-Session-Id` (or `X-Session-Id` / `agent_id`) to receive zero-polling JSON-RPC `notifications/message` pushes; once any `POST /mcp` tool call identifies the session's `agent_id`, the open SSE stream automatically rebinds and replays unread messages.
+- **Official MCP tool annotations:** All 26 exposed tools declare standard MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so clients can auto-approve read-only search/listing tools (`search`, `search_code`, `search_github`, `list_github_open`, `find_symbol`, `code_graph`, `get_file_context`, `get_github_thread`, `memory_recall`, `memory_pack`, etc.).
+- **TreeDB-indexed GitHub listing:** Use `list_github_open` (with optional `max_age_sec` single-flight refresh) or empty-query filtered `search_github` to inspect open issues/PRs without shelling out to `gh`.
+
 ---
 
 ## 7. Registry Metadata & Agent Setup Manifest

@@ -99,7 +99,8 @@ type Store struct {
 	embedder       embedding.Embedder
 	embMu          sync.Mutex
 	queryEmbedder  embedding.Embedder
-	queryEmbMu     sync.Mutex
+	queryEmbOnce   sync.Once
+	queryEmbSem    chan struct{}
 	placeholderVec []float32
 
 	syncStateMu         sync.RWMutex
@@ -447,18 +448,66 @@ func (s *Store) EmbedTexts(ctx context.Context, texts [][]byte) ([][]float32, er
 	return s.embedder.EmbedBatch(ctx, texts)
 }
 
+func (s *Store) acquireQueryEmbedSlot(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.queryEmbOnce.Do(func() {
+		s.queryEmbSem = make(chan struct{}, 1)
+	})
+	select {
+	case s.queryEmbSem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-s.queryEmbSem
+			return nil, err
+		}
+		return func() { <-s.queryEmbSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *Store) expectedQueryEmbedDims() int {
+	if s.cfg.Embedding.Dimensions > 0 {
+		return s.cfg.Embedding.Dimensions
+	}
+	if s.queryEmbedder != nil {
+		return s.queryEmbedder.Dimensions()
+	}
+	return 0
+}
+
+func (s *Store) validateQueryEmbedVector(vec []float32, wantDims int) error {
+	if len(vec) == 0 {
+		return errors.New("store: query embedder returned empty vector")
+	}
+	if wantDims > 0 && len(vec) != wantDims {
+		return fmt.Errorf("store: query embedder returned vector dim %d, want %d", len(vec), wantDims)
+	}
+	return nil
+}
+
 // EmbedQuery embeds a single search query using the dedicated query embedder so
 // live searches never block behind bulk ingest EmbedTexts calls.
 func (s *Store) EmbedQuery(ctx context.Context, text string) ([]float32, error) {
-	if s.queryEmbedder == nil {
+	if s == nil || s.queryEmbedder == nil {
 		return nil, errors.New("store: embeddings are not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	fp := s.cfg.Embedding.Fingerprint()
 	if cached, ok := defaultQueryEmbedCache.Get(fp, text); ok {
 		return cached, nil
 	}
-	s.queryEmbMu.Lock()
-	defer s.queryEmbMu.Unlock()
+	release, err := s.acquireQueryEmbedSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	if cached, ok := defaultQueryEmbedCache.Get(fp, text); ok {
 		return cached, nil
 	}
@@ -469,8 +518,96 @@ func (s *Store) EmbedQuery(ctx context.Context, text string) ([]float32, error) 
 	if len(vecs) != 1 {
 		return nil, fmt.Errorf("store: query embedder returned %d vectors, want 1", len(vecs))
 	}
+	if err := s.validateQueryEmbedVector(vecs[0], s.expectedQueryEmbedDims()); err != nil {
+		return nil, err
+	}
 	defaultQueryEmbedCache.Put(fp, text, vecs[0])
 	return vecs[0], nil
+}
+
+// EmbedQueryBatch embeds a batch of query texts using the dedicated query
+// embedder and bounded defaultQueryEmbedCache. All cache hits are served
+// without waiting on the query-embedder slot; remaining unique cache misses are
+// embedded in a single EmbedBatch RPC under a context-aware semaphore with a
+// cache double-check.
+func (s *Store) EmbedQueryBatch(ctx context.Context, texts []string) ([][]float32, error) {
+	if s == nil || s.queryEmbedder == nil {
+		return nil, errors.New("store: embeddings are not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	fp := s.cfg.Embedding.Fingerprint()
+	out := make([][]float32, len(texts))
+	var missIdx []int
+	for i, text := range texts {
+		if cached, ok := defaultQueryEmbedCache.Get(fp, text); ok {
+			out[i] = cached
+			continue
+		}
+		missIdx = append(missIdx, i)
+	}
+	if len(missIdx) == 0 {
+		return out, nil
+	}
+
+	release, err := s.acquireQueryEmbedSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	uniqueMissIdx := make(map[string][]int, len(missIdx))
+	uniqueTexts := make([]string, 0, len(missIdx))
+	missBytes := make([][]byte, 0, len(missIdx))
+	for _, idx := range missIdx {
+		text := texts[idx]
+		if existing, dup := uniqueMissIdx[text]; dup {
+			uniqueMissIdx[text] = append(existing, idx)
+			continue
+		}
+		if cached, ok := defaultQueryEmbedCache.Get(fp, text); ok {
+			out[idx] = cached
+			continue
+		}
+		uniqueMissIdx[text] = []int{idx}
+		uniqueTexts = append(uniqueTexts, text)
+		missBytes = append(missBytes, []byte(text))
+	}
+	if len(missBytes) == 0 {
+		return out, nil
+	}
+
+	vecs, err := s.queryEmbedder.EmbedBatch(ctx, missBytes)
+	if err != nil {
+		return nil, err
+	}
+	if len(vecs) != len(uniqueTexts) {
+		return nil, fmt.Errorf("store: query embedder returned %d vectors, want %d", len(vecs), len(uniqueTexts))
+	}
+	wantDims := s.expectedQueryEmbedDims()
+	for j := range uniqueTexts {
+		if err := s.validateQueryEmbedVector(vecs[j], wantDims); err != nil {
+			return nil, err
+		}
+	}
+	for j, text := range uniqueTexts {
+		vec := vecs[j]
+		defaultQueryEmbedCache.Put(fp, text, vec)
+		for k, idx := range uniqueMissIdx[text] {
+			if k == 0 {
+				out[idx] = vec
+				continue
+			}
+			cloned := make([]float32, len(vec))
+			copy(cloned, vec)
+			out[idx] = cloned
+		}
+	}
+	return out, nil
 }
 
 // WarmupVectorIndex runs one lightweight vector search probe on RepoChunks so

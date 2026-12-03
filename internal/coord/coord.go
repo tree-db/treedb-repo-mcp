@@ -780,6 +780,11 @@ func clampMessageTTL(sec int64) int64 {
 	return sec
 }
 
+// NormalizeResourceKey returns the canonical lowercase trimmed key for a lease resource.
+func NormalizeResourceKey(resource string) string {
+	return normalizeResourceKey(resource)
+}
+
 func normalizeResourceKey(resource string) string {
 	return strings.ToLower(strings.TrimSpace(resource))
 }

@@ -1182,6 +1182,18 @@ func (s *Service) cachedCanonicalSessionLower(agentLower string) string {
 	return ""
 }
 
+// ResolveSessionIdentity resolves (agentID, sessionID) into a canonical
+// lowercase session ID (empty if non-canonical) and the deduplicated set of
+// lowercase agent IDs bound to that canonical session.
+func (s *Service) ResolveSessionIdentity(agentID, sessionID string) (canonSessionLower string, aliasLowers map[string]struct{}) {
+	if s == nil {
+		return s.resolveSessionIdentityLocked(agentID, sessionID)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resolveSessionIdentityLocked(agentID, sessionID)
+}
+
 // resolveSessionIdentityLocked resolves (agentID, sessionID) into a canonical
 // lowercase session ID (empty unless isCanonicalSessionID is true!) and the
 // deduplicated set of lowercase agent IDs bound to that canonical session.

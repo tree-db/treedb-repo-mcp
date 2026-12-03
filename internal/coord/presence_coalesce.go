@@ -26,6 +26,12 @@ type SubagentLink struct {
 	Role      string `json:"role,omitempty"`
 }
 
+// IsCanonicalSessionID reports whether sid is a specific, non-placeholder
+// session identifier safe to coalesce across agent aliases.
+func IsCanonicalSessionID(sid string) bool {
+	return isCanonicalSessionID(sid)
+}
+
 func isCanonicalSessionID(sid string) bool {
 	s := strings.TrimSpace(sid)
 	if len(s) < 8 {

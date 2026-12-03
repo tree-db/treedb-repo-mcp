@@ -26,12 +26,24 @@ treedb-repo-mcp memory-serve \
   --embed-preset embeddinggemma-2
 ```
 
-`memory-serve` exposes the 8 pure Agentic Memory tools:
-`memory_retain`, `memory_recall`, `memory_invalidate`, `memory_link`, `memory_graph`, `memory_handoff`, `memory_pack`, `memory_consolidate`.
+`memory-serve` exposes 12 tools: the 8 pure Agentic Memory tools (`memory_retain`, `memory_recall`, `memory_invalidate`, `memory_link`, `memory_graph`, `memory_handoff`, `memory_pack`, `memory_consolidate`) plus the 4 built-in multi-agent coordination tools (`register_turn`, `agent_activity`, `agent_message`, `agent_lease`).
 
 ---
 
-## 2. Embed in Any Go App (`pkg/agentmemory`)
+## 2. Multi-Agent Coordination & Semantic Overlap Detection
+
+Both full `treedb-repo-mcp` and standalone `memory-serve` include TreeDB-native coordination collections (`agent_messages`, `agent_leases`, `coord_turns`, `agent_presence`) exposed via MCP and `/dashboard`:
+
+- **Canonical Repo Alias Normalization:** Registered repo aliases and unambiguous short names normalize to canonical `owner/repo` across `register_turn`, `agent_activity`, `agent_message`, and `agent_lease`, while indexed reads union canonical and legacy alias rows transparently.
+- **Session-Bound Unified Inbox & Self-Broadcast Suppression:** Agent aliases sharing a canonical `session_id` read and acknowledge a single unified mailbox, and broadcast messages (`*`) suppress self-echo across the sender's session aliases.
+- **Streamable HTTP `GET /mcp` Session-Bound SSE Push:** Clients opening `GET /mcp` with `Mcp-Session-Id` (or `X-Session-Id`) receive live JSON-RPC `notifications/message` pushes; once `POST /mcp` binds the session's `agent_id`, the SSE stream rebinds automatically and replays unread messages.
+- **Compact `agent_activity`:** `include_subagent_children` defaults to `"active_only"` (also accepts `"all"` or `"none"`) alongside `active_subagent_count` / `historical_subagent_count` summaries so peer discovery stays token-efficient.
+- **`lease_id`-Only Lease Ops:** `agent_lease` `heartbeat`, `release`, and `inspect` accept `lease_id` alone (resolved via TreeDB's `lease_id` secondary index) without repeating `resource`, and honor canonical session ownership across agent aliases.
+- **Automatic Semantic Overlap Warnings:** On vector-enabled repositories, `agent_lease(action="acquire")` and `register_turn(status="working")` embed the task summary alongside active peer leases, active/online peer sessions, and open GitHub issues/PRs in the same canonical repo in a single cached batched RPC (`512`-entry bounded LRU, `500ms` fail-open budget). High-similarity matches (`cosine >= 0.78`, excluding self/session aliases and explicitly referenced `#<number>` issues) are returned in `semantic_overlaps` plus a `[TREEDB SEMANTIC OVERLAP: ...]` notice block (zero-cost no-op on lexical-only repos).
+
+---
+
+## 3. Embed in Any Go App (`pkg/agentmemory`)
 
 ```go
 eng, err := agentmemory.Open(agentmemory.Options{
@@ -61,7 +73,7 @@ fmt.Println(pack.PackedMarkdown)
 
 ---
 
-## 3. Reproducible Benchmarks
+## 4. Reproducible Benchmarks
 
 Run the self-contained 4-suite benchmark (LoCoMo-style multi-session & multi-hop QA, LongMemEval-style temporal supersede & `as_of`, coding-agent git drift & anti-poisoning, and 10k-edge scale/footprint):
 
