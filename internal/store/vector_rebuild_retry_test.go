@@ -1,0 +1,225 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+)
+
+func TestIsRetryableVectorIndexRebuildError(t *testing.T) {
+	manifestProgressErr := errors.New(`collections: concurrent schema modification detected for "agent_memories" [stage=root_descriptor_system_delta diff=manifest_progress]`)
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "nil error",
+			err:  nil,
+			want: false,
+		},
+		{
+			name: "ErrConcurrentMutation",
+			err:  collections.ErrConcurrentMutation,
+			want: true,
+		},
+		{
+			name: "wrapped ErrConcurrentMutation",
+			err:  fmt.Errorf("rebuild: %w", collections.ErrConcurrentMutation),
+			want: true,
+		},
+		{
+			name: "manifest progress concurrent schema modification",
+			err:  manifestProgressErr,
+			want: true,
+		},
+		{
+			name: "real schema diff indexes blocks retry",
+			err:  errors.New(`collections: concurrent schema modification detected for "agent_memories" [stage=root_descriptor_system_delta diff=indexes]`),
+			want: false,
+		},
+		{
+			name: "real schema diff vector_indexes blocks retry",
+			err:  errors.New(`collections: concurrent schema modification detected for "agent_memories" [stage=root_descriptor_system_delta diff=vector_indexes]`),
+			want: false,
+		},
+		{
+			name: "plain schema modification without manifest_progress blocks retry",
+			err:  errors.New(`collections: concurrent schema modification detected for "agent_memories"`),
+			want: false,
+		},
+		{
+			name: "ErrCommitAmbiguous blocks retry",
+			err:  errors.Join(manifestProgressErr, collections.ErrCommitAmbiguous),
+			want: false,
+		},
+		{
+			name: "ErrClosed blocks retry",
+			err:  errors.Join(collections.ErrConcurrentMutation, backenddb.ErrClosed),
+			want: false,
+		},
+		{
+			name: "ErrReadOnly blocks retry",
+			err:  errors.Join(manifestProgressErr, backenddb.ErrReadOnly),
+			want: false,
+		},
+		{
+			name: "ErrRecoveryRequired blocks retry",
+			err:  errors.Join(manifestProgressErr, backenddb.ErrRecoveryRequired),
+			want: false,
+		},
+		{
+			name: "context canceled blocks retry",
+			err:  errors.Join(manifestProgressErr, context.Canceled),
+			want: false,
+		},
+		{
+			name: "context deadline exceeded blocks retry",
+			err:  errors.Join(manifestProgressErr, context.DeadlineExceeded),
+			want: false,
+		},
+		{
+			name: "os.ErrClosed blocks retry",
+			err:  errors.Join(manifestProgressErr, os.ErrClosed),
+			want: false,
+		},
+		{
+			name: "os.PathError blocks retry",
+			err:  errors.Join(manifestProgressErr, &os.PathError{Op: "sync", Path: "/tmp/seg", Err: syscall.EIO}),
+			want: false,
+		},
+		{
+			name: "syscall.Errno blocks retry",
+			err:  errors.Join(manifestProgressErr, syscall.EIO),
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRetryableVectorIndexRebuildError(tc.err); got != tc.want {
+				t.Fatalf("isRetryableVectorIndexRebuildError(%v) = %t, want %t", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStore_RebuildVectorIndexesContext_ConcurrentAutoCompactionAndMaintain(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Config{
+		DataDir: filepath.Join(t.TempDir(), "mem-store"),
+		Embedding: config.EmbeddingConfig{
+			Provider:   "hashing",
+			Dimensions: 16,
+		},
+	}
+	st, err := Open(cfg, false)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	insertDoc := func(id, body string) error {
+		doc := []byte(fmt.Sprintf(`{"id":%q,"namespace":"global","kind":"invariant","title":%q,"body":%q,"active":true}`, id, id, body))
+		vecs, err := st.EmbedTexts(ctx, [][]byte{[]byte(body)})
+		if err != nil {
+			return err
+		}
+		return st.InsertBatchWithVectors(st.AgentMemories, [][]byte{[]byte(id)}, [][]byte{doc}, vecs)
+	}
+
+	// Seed an initial base graph so subsequent deletes cross gomap's 20%
+	// online-delta tombstone auto-compaction threshold.
+	for i := 0; i < 4; i++ {
+		if err := insertDoc(fmt.Sprintf("seed-%d", i), fmt.Sprintf("seed memory body %d", i)); err != nil {
+			t.Fatalf("seed insert %d: %v", i, err)
+		}
+	}
+	if err := st.RebuildVectorIndexesContext(ctx, st.AgentMemories); err != nil {
+		t.Fatalf("initial RebuildVectorIndexesContext: %v", err)
+	}
+
+	// Drive concurrent background CompactVectorIndex (mirroring gomap's
+	// maybeTriggerAutoCompaction) and concurrent Maintain alongside foreground
+	// delete+insert+RebuildVectorIndexesContext cycles.
+	stopCh := make(chan struct{})
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			_, _ = st.AgentMemories.CompactVectorIndex(ctx, VectorIndexName)
+		}
+	}()
+
+	maintErrCh := make(chan error, 1)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		for i := 0; i < 4; i++ {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			if _, err := st.Maintain(ctx, false, true); err != nil {
+				select {
+				case maintErrCh <- err:
+				default:
+				}
+				return
+			}
+		}
+	}()
+
+	for i := 0; i < 8; i++ {
+		id := fmt.Sprintf("seed-%d", i%4)
+		if err := st.AgentMemories.Delete([]byte(id)); err != nil {
+			close(stopCh)
+			bgWG.Wait()
+			t.Fatalf("Delete(%s) iter %d: %v", id, i, err)
+		}
+		if err := insertDoc(id, fmt.Sprintf("updated memory body %d", i)); err != nil {
+			close(stopCh)
+			bgWG.Wait()
+			t.Fatalf("insertDoc(%s) iter %d: %v", id, i, err)
+		}
+		if err := st.RebuildVectorIndexesContext(ctx, st.AgentMemories); err != nil {
+			close(stopCh)
+			bgWG.Wait()
+			t.Fatalf("RebuildVectorIndexesContext iter %d: %v", i, err)
+		}
+	}
+
+	close(stopCh)
+	bgWG.Wait()
+	select {
+	case err := <-maintErrCh:
+		t.Fatalf("concurrent Maintain failed: %v", err)
+	default:
+	}
+
+	if _, err := st.Maintain(ctx, false, true); err != nil {
+		t.Fatalf("final Maintain: %v", err)
+	}
+	snap := st.InspectStorageHygiene(ctx)
+	if snap.ReclaimableColumnSegments != 0 || snap.UnknownColumnSegments != 0 || snap.IncompleteColumnReachability != 0 {
+		t.Fatalf("expected clean column-asset hygiene after concurrent compaction/maintain, got reclaimable=%d unknown=%d incomplete=%d",
+			snap.ReclaimableColumnSegments, snap.UnknownColumnSegments, snap.IncompleteColumnReachability)
+	}
+}
