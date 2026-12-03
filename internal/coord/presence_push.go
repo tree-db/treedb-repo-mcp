@@ -123,59 +123,61 @@ type ExternalSessionHint struct {
 
 // ActiveAgentsOptions configures unified active-agent discovery.
 type ActiveAgentsOptions struct {
-	Repo             string
-	State            string // "" / "all" | "online" | "active" | "push_ready" | "idle" | "stale"
-	Query            string
-	SinceUnix        int64
-	Limit            int
-	ExternalSessions []ExternalSessionHint
+	Repo                    string
+	State                   string // "" / "all" | "online" | "active" | "push_ready" | "idle" | "stale"
+	Query                   string
+	SinceUnix               int64
+	Limit                   int
+	ExternalSessions        []ExternalSessionHint
+	IncludeSubagentChildren string // "" / "all" | "active_only" | "none"
 }
 
 // AgentSummary is the unified view of one active or recent agent across
 // presence, live push subscriptions, sessions, leases, and unread mail.
 type AgentSummary struct {
-	AgentID             string         `json:"agent_id"`
-	SessionID           string         `json:"session_id,omitempty"`
-	Host                string         `json:"host,omitempty"`
-	Client              string         `json:"client,omitempty"`
-	Model               string         `json:"model,omitempty"`
-	Repo                string         `json:"repo,omitempty"`
-	Branch              string         `json:"branch,omitempty"`
-	TaskRef             string         `json:"task_ref,omitempty"`
-	Status              string         `json:"status"`
-	State               string         `json:"state"`     // online | active | inactive | stale | offline
-	IsActive            bool           `json:"is_active"` // true when live-push connected, holding an active lease, or inside an active run
-	Summary             string         `json:"summary,omitempty"`
-	LastTool            string         `json:"last_tool,omitempty"`
-	PushConnected       bool           `json:"push_connected"`
-	PushStreams         int            `json:"push_streams"`
-	PushTransports      []string       `json:"push_transports,omitempty"`
-	DeliveryChannel     string         `json:"delivery_channel"` // live_push | piggyback | inbox_only
-	ActiveLeaseCount    int            `json:"active_lease_count"`
-	StaleLeaseCount     int            `json:"stale_lease_count"`
-	LeasedResources     []string       `json:"leased_resources,omitempty"`
-	UnreadCount         int            `json:"unread_count"`
-	UrgentUnreadCount   int            `json:"urgent_unread_count"`
-	TurnCount           int            `json:"turn_count"`
-	CallCount           int64          `json:"call_count"`
-	TokenInputTotal     int64          `json:"token_input_total,omitempty"`
-	TokenCacheRead      int64          `json:"token_cache_read,omitempty"`
-	TokenCacheWrite     int64          `json:"token_cache_write,omitempty"`
-	TokenOutputTotal    int64          `json:"token_output_total,omitempty"`
-	TokenTotal          int64          `json:"token_total,omitempty"`
-	TokenCacheHitPct    float64        `json:"token_cache_hit_pct,omitempty"`
-	LLMCalls            int64          `json:"llm_calls,omitempty"`
-	LLMCacheHits        int64          `json:"llm_cache_hits,omitempty"`
-	LLMCacheHitPct      float64        `json:"llm_cache_hit_pct,omitempty"`
-	AliasIDs            []string       `json:"alias_ids,omitempty"`
-	ParentSessionID     string         `json:"parent_session_id,omitempty"`
-	ParentAgentID       string         `json:"parent_agent_id,omitempty"`
-	SubagentRole        string         `json:"subagent_role,omitempty"`
-	SubagentChildren    []SubagentLink `json:"subagent_children,omitempty"`
-	SubagentCount       int            `json:"subagent_count,omitempty"`
-	ActiveSubagentCount int            `json:"active_subagent_count,omitempty"`
-	LastSeenAt          int64          `json:"last_seen_at"`
-	LastSeenISO         string         `json:"last_seen_iso"`
+	AgentID                 string         `json:"agent_id"`
+	SessionID               string         `json:"session_id,omitempty"`
+	Host                    string         `json:"host,omitempty"`
+	Client                  string         `json:"client,omitempty"`
+	Model                   string         `json:"model,omitempty"`
+	Repo                    string         `json:"repo,omitempty"`
+	Branch                  string         `json:"branch,omitempty"`
+	TaskRef                 string         `json:"task_ref,omitempty"`
+	Status                  string         `json:"status"`
+	State                   string         `json:"state"`     // online | active | inactive | stale | offline
+	IsActive                bool           `json:"is_active"` // true when live-push connected, holding an active lease, or inside an active run
+	Summary                 string         `json:"summary,omitempty"`
+	LastTool                string         `json:"last_tool,omitempty"`
+	PushConnected           bool           `json:"push_connected"`
+	PushStreams             int            `json:"push_streams"`
+	PushTransports          []string       `json:"push_transports,omitempty"`
+	DeliveryChannel         string         `json:"delivery_channel"` // live_push | piggyback | inbox_only
+	ActiveLeaseCount        int            `json:"active_lease_count"`
+	StaleLeaseCount         int            `json:"stale_lease_count"`
+	LeasedResources         []string       `json:"leased_resources,omitempty"`
+	UnreadCount             int            `json:"unread_count"`
+	UrgentUnreadCount       int            `json:"urgent_unread_count"`
+	TurnCount               int            `json:"turn_count"`
+	CallCount               int64          `json:"call_count"`
+	TokenInputTotal         int64          `json:"token_input_total,omitempty"`
+	TokenCacheRead          int64          `json:"token_cache_read,omitempty"`
+	TokenCacheWrite         int64          `json:"token_cache_write,omitempty"`
+	TokenOutputTotal        int64          `json:"token_output_total,omitempty"`
+	TokenTotal              int64          `json:"token_total,omitempty"`
+	TokenCacheHitPct        float64        `json:"token_cache_hit_pct,omitempty"`
+	LLMCalls                int64          `json:"llm_calls,omitempty"`
+	LLMCacheHits            int64          `json:"llm_cache_hits,omitempty"`
+	LLMCacheHitPct          float64        `json:"llm_cache_hit_pct,omitempty"`
+	AliasIDs                []string       `json:"alias_ids,omitempty"`
+	ParentSessionID         string         `json:"parent_session_id,omitempty"`
+	ParentAgentID           string         `json:"parent_agent_id,omitempty"`
+	SubagentRole            string         `json:"subagent_role,omitempty"`
+	SubagentChildren        []SubagentLink `json:"subagent_children,omitempty"`
+	SubagentCount           int            `json:"subagent_count,omitempty"`
+	ActiveSubagentCount     int            `json:"active_subagent_count,omitempty"`
+	HistoricalSubagentCount int            `json:"historical_subagent_count,omitempty"`
+	LastSeenAt              int64          `json:"last_seen_at"`
+	LastSeenISO             string         `json:"last_seen_iso"`
 }
 
 // AgentListSummary aggregates top-level active/inactive agent counts for KPI cards.
@@ -202,15 +204,55 @@ type AgentListSummary struct {
 // PushSubscription represents one low-resource live message push stream
 // (SSE, MCP Streamable HTTP SSE, or HTTP long-poll).
 type PushSubscription struct {
-	ID          uint64
-	AgentID     string
-	AgentLower  string
-	Transport   string // sse | mcp-sse | longpoll | watch
-	SessionID   string
-	Host        string
-	Repo        string
-	ConnectedAt int64
-	Ch          chan MessageRecord
+	ID               uint64
+	AgentID          string
+	AgentLower       string
+	MCPSessionID     string
+	MCPSessionLower  string
+	Transport        string // sse | mcp-sse | longpoll | watch
+	SessionID        string
+	Host             string
+	Repo             string
+	ConnectedAt      int64
+	BindGen          uint64
+	ServerBindSeq    uint64
+	DeliverUnread    bool
+	AfterID          string
+	supersededAgents map[string]struct{}
+	Ch               chan MessageRecord
+}
+
+// SubscribeSessionOptions configures a session-bound live push subscription,
+// including SSE replay controls preserved across deferred identity binding.
+type SubscribeSessionOptions struct {
+	MCPSessionID  string
+	AgentID       string
+	Transport     string
+	SessionID     string
+	Host          string
+	Repo          string
+	DeliverUnread *bool  // nil defaults to true
+	AfterID       string // exclusive cursor (Last-Event-ID / after_id)
+	ServerBindSeq uint64 // optional monotonic binding sequence from server
+}
+
+type reboundSubInfo struct {
+	ID              uint64
+	AgentID         string
+	AgentLower      string
+	OldAgentID      string
+	OldAgentLower   string
+	MCPSessionLower string
+	SessionID       string
+	Transport       string
+	Host            string
+	Repo            string
+	BindGen         uint64
+	DeliverUnread   bool
+	AfterID         string
+	WasUnbound      bool
+	AgentChanged    bool
+	SessionChanged  bool
 }
 
 type brokerAgentSnapshot struct {
@@ -224,17 +266,19 @@ type brokerAgentSnapshot struct {
 }
 
 type pushBroker struct {
-	mu      sync.RWMutex
-	nextID  uint64
-	closed  bool
-	closeCh chan struct{}
-	byAgent map[string]map[uint64]*PushSubscription
+	mu        sync.RWMutex
+	nextID    uint64
+	closed    bool
+	closeCh   chan struct{}
+	byAgent   map[string]map[uint64]*PushSubscription
+	bySession map[string]map[uint64]*PushSubscription
 }
 
 func newPushBroker() *pushBroker {
 	return &pushBroker{
-		closeCh: make(chan struct{}),
-		byAgent: make(map[string]map[uint64]*PushSubscription),
+		closeCh:   make(chan struct{}),
+		byAgent:   make(map[string]map[uint64]*PushSubscription),
+		bySession: make(map[string]map[uint64]*PushSubscription),
 	}
 }
 
@@ -249,12 +293,25 @@ func (b *pushBroker) Close() {
 	}
 	b.closed = true
 	close(b.closeCh)
+	closedIDs := make(map[uint64]struct{})
 	for _, m := range b.byAgent {
-		for _, sub := range m {
-			close(sub.Ch)
+		for id, sub := range m {
+			if _, seen := closedIDs[id]; !seen {
+				closedIDs[id] = struct{}{}
+				close(sub.Ch)
+			}
+		}
+	}
+	for _, m := range b.bySession {
+		for id, sub := range m {
+			if _, seen := closedIDs[id]; !seen {
+				closedIDs[id] = struct{}{}
+				close(sub.Ch)
+			}
 		}
 	}
 	b.byAgent = make(map[string]map[uint64]*PushSubscription)
+	b.bySession = make(map[string]map[uint64]*PushSubscription)
 }
 
 func (b *pushBroker) ClosedCh() <-chan struct{} {
@@ -267,8 +324,30 @@ func (b *pushBroker) ClosedCh() <-chan struct{} {
 }
 
 func (b *pushBroker) Subscribe(agentID, transport, sessionID, host, repo string, nowUnix int64) (*PushSubscription, func()) {
-	trimmed := trimRunes(agentID, 120)
-	low := strings.ToLower(trimmed)
+	sub, rawUnsub := b.SubscribeSession("", agentID, transport, sessionID, host, repo, nowUnix)
+	return sub, func() {
+		_, _, _ = rawUnsub()
+	}
+}
+
+// SubscribeSession registers a live push subscription keyed by agentID (if non-empty)
+// and/or mcpSessionID (if non-empty). When agentID is empty (unbound GET /mcp stream),
+// the subscription is indexed ONLY in bySession (never in byAgent) so unbound streams
+// never produce ghost rows in ListActiveAgents or /dashboard.
+// The returned unsub reads the current (possibly rebound) subscription identity strictly
+// under b.mu.Lock(), removes it from both indexes, closes sub.Ch once, and returns the
+// final (agentID, agentLower, sessionID).
+func (b *pushBroker) SubscribeSession(mcpSessionID, agentID, transport, sessionID, host, repo string, nowUnix int64) (*PushSubscription, func() (finalAgentID, finalAgentLower, finalSessionID string)) {
+	return b.SubscribeSessionWithReplay(mcpSessionID, agentID, transport, sessionID, host, repo, true, "", 0, nowUnix)
+}
+
+func (b *pushBroker) SubscribeSessionWithReplay(mcpSessionID, agentID, transport, sessionID, host, repo string, deliverUnread bool, afterID string, serverBindSeq uint64, nowUnix int64) (*PushSubscription, func() (finalAgentID, finalAgentLower, finalSessionID string)) {
+	trimmedAgent := trimRunes(agentID, 120)
+	agentLow := strings.ToLower(trimmedAgent)
+	trimmedMCPSess := trimRunes(mcpSessionID, 120)
+	mcpSessLow := strings.ToLower(trimmedMCPSess)
+	trimmedSess := trimRunes(sessionID, 120)
+	trimmedAfter := strings.TrimSpace(afterID)
 	if transport == "" {
 		transport = "sse"
 	}
@@ -277,45 +356,306 @@ func (b *pushBroker) Subscribe(agentID, transport, sessionID, host, repo string,
 		b.mu.Unlock()
 		ch := make(chan MessageRecord)
 		close(ch)
-		return &PushSubscription{AgentID: trimmed, AgentLower: low, Transport: transport, Ch: ch}, func() {}
+		return &PushSubscription{
+			AgentID:         trimmedAgent,
+			AgentLower:      agentLow,
+			MCPSessionID:    trimmedMCPSess,
+			MCPSessionLower: mcpSessLow,
+			Transport:       transport,
+			SessionID:       trimmedSess,
+			ServerBindSeq:   serverBindSeq,
+			DeliverUnread:   deliverUnread,
+			AfterID:         trimmedAfter,
+			Ch:              ch,
+		}, func() (string, string, string) { return trimmedAgent, agentLow, trimmedSess }
 	}
 	b.nextID++
 	sub := &PushSubscription{
-		ID:          b.nextID,
-		AgentID:     trimmed,
-		AgentLower:  low,
-		Transport:   transport,
-		SessionID:   trimRunes(sessionID, 120),
-		Host:        trimRunes(host, 120),
-		Repo:        trimRunes(repo, 160),
-		ConnectedAt: nowUnix,
-		Ch:          make(chan MessageRecord, 32),
+		ID:              b.nextID,
+		AgentID:         trimmedAgent,
+		AgentLower:      agentLow,
+		MCPSessionID:    trimmedMCPSess,
+		MCPSessionLower: mcpSessLow,
+		Transport:       transport,
+		SessionID:       trimmedSess,
+		Host:            trimRunes(host, 120),
+		Repo:            trimRunes(repo, 160),
+		ConnectedAt:     nowUnix,
+		ServerBindSeq:   serverBindSeq,
+		DeliverUnread:   deliverUnread,
+		AfterID:         trimmedAfter,
+		Ch:              make(chan MessageRecord, 32),
 	}
-	m := b.byAgent[low]
-	if m == nil {
-		m = make(map[uint64]*PushSubscription, 1)
-		b.byAgent[low] = m
+	if agentLow != "" {
+		m := b.byAgent[agentLow]
+		if m == nil {
+			m = make(map[uint64]*PushSubscription, 1)
+			b.byAgent[agentLow] = m
+		}
+		m[sub.ID] = sub
 	}
-	m[sub.ID] = sub
+	if mcpSessLow != "" {
+		m := b.bySession[mcpSessLow]
+		if m == nil {
+			m = make(map[uint64]*PushSubscription, 1)
+			b.bySession[mcpSessLow] = m
+		}
+		m[sub.ID] = sub
+	}
 	b.mu.Unlock()
 
 	var once sync.Once
-	unsub := func() {
+	var retAgentID, retAgentLower, retSessionID string
+	unsub := func() (string, string, string) {
 		once.Do(func() {
 			b.mu.Lock()
 			defer b.mu.Unlock()
-			if subs, ok := b.byAgent[low]; ok {
-				if _, exists := subs[sub.ID]; exists {
-					delete(subs, sub.ID)
-					close(sub.Ch)
-				}
-				if len(subs) == 0 {
-					delete(b.byAgent, low)
+			retAgentID = sub.AgentID
+			retAgentLower = sub.AgentLower
+			retSessionID = sub.SessionID
+			removed := false
+			if sub.AgentLower != "" {
+				if subs, ok := b.byAgent[sub.AgentLower]; ok {
+					if _, exists := subs[sub.ID]; exists {
+						delete(subs, sub.ID)
+						removed = true
+					}
+					if len(subs) == 0 {
+						delete(b.byAgent, sub.AgentLower)
+					}
 				}
 			}
+			if sub.MCPSessionLower != "" {
+				if subs, ok := b.bySession[sub.MCPSessionLower]; ok {
+					if _, exists := subs[sub.ID]; exists {
+						delete(subs, sub.ID)
+						removed = true
+					}
+					if len(subs) == 0 {
+						delete(b.bySession, sub.MCPSessionLower)
+					}
+				}
+			}
+			if removed {
+				close(sub.Ch)
+			}
 		})
+		return retAgentID, retAgentLower, retSessionID
 	}
 	return sub, unsub
+}
+
+// RebindSession moves all live subscriptions registered under mcpSessionID into
+// byAgent[newAgentLower] and updates their metadata strictly under b.mu.Lock().
+func (b *pushBroker) RebindSession(mcpSessionID, newAgentID, newSessionID, host, repo string) []reboundSubInfo {
+	return b.RebindSessionVersioned(mcpSessionID, newAgentID, newSessionID, host, repo, 0)
+}
+
+// RebindSessionVersioned moves live subscriptions registered under mcpSessionID
+// into byAgent[newAgentLower] under b.mu.Lock(), rejecting stale out-of-order
+// calls whose non-zero bindSeq is older than sub.ServerBindSeq.
+func (b *pushBroker) RebindSessionVersioned(mcpSessionID, newAgentID, newSessionID, host, repo string, bindSeq uint64) []reboundSubInfo {
+	if b == nil {
+		return nil
+	}
+	mcpSessLow := strings.ToLower(trimRunes(mcpSessionID, 120))
+	newAgentTrim := trimRunes(newAgentID, 120)
+	newAgentLow := strings.ToLower(newAgentTrim)
+	if mcpSessLow == "" || newAgentLow == "" {
+		return nil
+	}
+	newSessTrim := trimRunes(newSessionID, 120)
+	hostTrim := trimRunes(host, 120)
+	repoTrim := trimRunes(repo, 160)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil
+	}
+	subs := b.bySession[mcpSessLow]
+	if len(subs) == 0 {
+		return nil
+	}
+	out := make([]reboundSubInfo, 0, len(subs))
+	for _, sub := range subs {
+		if bindSeq > 0 && bindSeq < sub.ServerBindSeq {
+			// Stale out-of-order rebind; a newer session binding already won.
+			continue
+		}
+		if bindSeq > sub.ServerBindSeq {
+			sub.ServerBindSeq = bindSeq
+		}
+		oldAgentID := sub.AgentID
+		oldAgentLow := sub.AgentLower
+		oldSess := sub.SessionID
+		oldSessLow := strings.ToLower(strings.TrimSpace(oldSess))
+		wasUnbound := oldAgentLow == ""
+		agentChanged := oldAgentLow != newAgentLow
+		if agentChanged {
+			if oldAgentLow != "" {
+				if oldMap, ok := b.byAgent[oldAgentLow]; ok {
+					delete(oldMap, sub.ID)
+					if len(oldMap) == 0 {
+						delete(b.byAgent, oldAgentLow)
+					}
+				}
+				if sub.supersededAgents == nil {
+					sub.supersededAgents = make(map[string]struct{}, 2)
+				}
+				sub.supersededAgents[oldAgentLow] = struct{}{}
+			}
+			delete(sub.supersededAgents, newAgentLow)
+			sub.AgentID = newAgentTrim
+			sub.AgentLower = newAgentLow
+			dst := b.byAgent[newAgentLow]
+			if dst == nil {
+				dst = make(map[uint64]*PushSubscription, 1)
+				b.byAgent[newAgentLow] = dst
+			}
+			dst[sub.ID] = sub
+		} else if sub.AgentID != newAgentTrim {
+			sub.AgentID = newAgentTrim
+		}
+		if newSessTrim != "" && (sub.SessionID == "" || strings.EqualFold(sub.SessionID, sub.MCPSessionID) || isCanonicalSessionID(newSessTrim)) {
+			sub.SessionID = newSessTrim
+		}
+		if hostTrim != "" && sub.Host == "" {
+			sub.Host = hostTrim
+		}
+		if repoTrim != "" && sub.Repo == "" {
+			sub.Repo = repoTrim
+		}
+		newSessLow := strings.ToLower(strings.TrimSpace(sub.SessionID))
+		sessionChanged := sub.SessionID != oldSess
+		if wasUnbound || agentChanged || sessionChanged {
+			sub.BindGen++
+		}
+		// Atomically drain any pre-rebind buffered messages from sub.Ch under
+		// b.mu.Lock() (all senders hold b.mu.RLock()) when a bound stream moves
+		// to a different agent or session so superseded mail never leaks.
+		if (oldAgentLow != "" && oldAgentLow != newAgentLow) || (oldSessLow != "" && newSessLow != "" && oldSessLow != newSessLow) {
+			for {
+				select {
+				case <-sub.Ch:
+				default:
+					goto doneDrainRebind
+				}
+			}
+		doneDrainRebind:
+		}
+		out = append(out, reboundSubInfo{
+			ID:              sub.ID,
+			AgentID:         sub.AgentID,
+			AgentLower:      sub.AgentLower,
+			OldAgentID:      oldAgentID,
+			OldAgentLower:   oldAgentLow,
+			MCPSessionLower: sub.MCPSessionLower,
+			SessionID:       sub.SessionID,
+			Transport:       sub.Transport,
+			Host:            sub.Host,
+			Repo:            sub.Repo,
+			BindGen:         sub.BindGen,
+			DeliverUnread:   sub.DeliverUnread,
+			AfterID:         sub.AfterID,
+			WasUnbound:      wasUnbound,
+			AgentChanged:    agentChanged,
+			SessionChanged:  sessionChanged,
+		})
+	}
+	return out
+}
+
+// SubscriptionMatchesBindGen reports whether subID is still registered and
+// matches expectedBindGen (and agentLower when provided) under b.mu.RLock().
+func (b *pushBroker) SubscriptionMatchesBindGen(mcpSessionLower, agentLower string, subID, expectedBindGen uint64) bool {
+	if b == nil || subID == 0 {
+		return false
+	}
+	mcpSessLow := strings.ToLower(strings.TrimSpace(mcpSessionLower))
+	agentLow := strings.ToLower(strings.TrimSpace(agentLower))
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return false
+	}
+	var sub *PushSubscription
+	if mcpSessLow != "" {
+		sub = b.bySession[mcpSessLow][subID]
+	}
+	if sub == nil && agentLow != "" {
+		sub = b.byAgent[agentLow][subID]
+	}
+	if sub == nil || sub.BindGen != expectedBindGen {
+		return false
+	}
+	if agentLow != "" && sub.AgentLower != agentLow {
+		return false
+	}
+	return true
+}
+
+func (b *pushBroker) subscriptionIdentity(mcpSessionID, agentID string, subID uint64) (agentLower, sessionID, repo string, superseded map[string]struct{}, ok bool) {
+	if b == nil || subID == 0 {
+		return "", "", "", nil, false
+	}
+	mcpSessLow := strings.ToLower(strings.TrimSpace(mcpSessionID))
+	agentLow := strings.ToLower(strings.TrimSpace(agentID))
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return "", "", "", nil, false
+	}
+	var sub *PushSubscription
+	if mcpSessLow != "" {
+		sub = b.bySession[mcpSessLow][subID]
+	} else if agentLow != "" {
+		sub = b.byAgent[agentLow][subID]
+	}
+	if sub == nil || sub.AgentLower == "" {
+		return "", "", "", nil, false
+	}
+	if len(sub.supersededAgents) > 0 {
+		superseded = make(map[string]struct{}, len(sub.supersededAgents))
+		for k := range sub.supersededAgents {
+			superseded[k] = struct{}{}
+		}
+	}
+	return sub.AgentLower, sub.SessionID, sub.Repo, superseded, true
+}
+
+// TryDeliverToSubscription performs a non-blocking send onto a live subscription
+// under b.mu.RLock() only if the subscription still matches expectedBindGen (and
+// agentLower when provided), so catch-up replay can never race with unsub(),
+// Close(), or a concurrent RebindSession moving the stream to a new identity.
+func (b *pushBroker) TryDeliverToSubscription(mcpSessionLower, agentLower string, subID, expectedBindGen uint64, rec MessageRecord) bool {
+	if b == nil || subID == 0 {
+		return false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return false
+	}
+	var sub *PushSubscription
+	if mcpSessionLower != "" {
+		sub = b.bySession[mcpSessionLower][subID]
+	}
+	if sub == nil && agentLower != "" {
+		sub = b.byAgent[agentLower][subID]
+	}
+	if sub == nil || sub.BindGen != expectedBindGen {
+		return false
+	}
+	if agentLower != "" && sub.AgentLower != agentLower {
+		return false
+	}
+	select {
+	case sub.Ch <- rec:
+		return true
+	default:
+		return false
+	}
 }
 
 func (b *pushBroker) canonicalSessionForAgent(agentLower string) string {
@@ -375,11 +715,14 @@ func (b *pushBroker) identitySnapshot() (bySess map[string][]string, byAgent map
 	bySess = make(map[string][]string, len(b.byAgent))
 	byAgent = make(map[string]string, len(b.byAgent))
 	for low, subs := range b.byAgent {
+		if low == "" || len(subs) == 0 {
+			continue
+		}
 		var bestSess string
 		var bestConn int64 = -1
 		var seenSess map[string]struct{}
 		for _, sub := range subs {
-			if !isCanonicalSessionID(sub.SessionID) {
+			if sub.AgentLower == "" || !isCanonicalSessionID(sub.SessionID) {
 				continue
 			}
 			sessLow := strings.ToLower(strings.TrimSpace(sub.SessionID))
@@ -694,6 +1037,19 @@ func (b *pushBroker) StreamCount(agentLower string) int {
 	return len(b.byAgent[agentLower])
 }
 
+func (b *pushBroker) SessionStreamCount(mcpSessionLower string) int {
+	if b == nil {
+		return 0
+	}
+	key := strings.ToLower(strings.TrimSpace(mcpSessionLower))
+	if key == "" {
+		return 0
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return len(b.bySession[key])
+}
+
 func (b *pushBroker) Snapshot() map[string]brokerAgentSnapshot {
 	out := make(map[string]brokerAgentSnapshot)
 	if b == nil {
@@ -702,12 +1058,15 @@ func (b *pushBroker) Snapshot() map[string]brokerAgentSnapshot {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	for low, subs := range b.byAgent {
-		if len(subs) == 0 {
+		if low == "" || len(subs) == 0 {
 			continue
 		}
 		var snap brokerAgentSnapshot
 		seenT := make(map[string]struct{}, 3)
 		for _, sub := range subs {
+			if sub.AgentLower == "" || sub.AgentID == "" {
+				continue
+			}
 			if snap.AgentID == "" {
 				snap.AgentID = sub.AgentID
 			}
@@ -728,6 +1087,9 @@ func (b *pushBroker) Snapshot() map[string]brokerAgentSnapshot {
 				seenT[sub.Transport] = struct{}{}
 				snap.Transports = append(snap.Transports, sub.Transport)
 			}
+		}
+		if snap.Streams == 0 || snap.AgentID == "" {
+			continue
 		}
 		sort.Strings(snap.Transports)
 		out[low] = snap
@@ -945,40 +1307,80 @@ func (s *Service) SubscribeMessages(agentID, transport, sessionID, host, repo st
 	if aid == "" {
 		return nil, nil, errors.New("agent_id is required to subscribe")
 	}
-	canonRepo := trimRunes(s.canonicalizeRepo(repo), 160)
-	now := s.now()
-	sub, rawUnsub := s.broker.Subscribe(aid, transport, sessionID, host, canonRepo, now.Unix())
-	if s.presence != nil && isCanonicalSessionID(sessionID) {
-		s.presence.msgSeq.Add(1)
+	return s.SubscribeSessionMessages("", aid, transport, sessionID, host, repo)
+}
+
+// SubscribeSessionMessages opens a live push subscription bound to mcpSessionID
+// and optionally agentID. When agentID is empty (unbound GET /mcp Streamable HTTP
+// SSE stream), ZERO presence records are written and no synthetic agent row is
+// inserted until RebindSessionPush binds a real agent identity.
+func (s *Service) SubscribeSessionMessages(mcpSessionID, agentID, transport, sessionID, host, repo string) (*PushSubscription, func(), error) {
+	return s.SubscribeSessionWithOptions(SubscribeSessionOptions{
+		MCPSessionID: mcpSessionID,
+		AgentID:      agentID,
+		Transport:    transport,
+		SessionID:    sessionID,
+		Host:         host,
+		Repo:         repo,
+	})
+}
+
+// SubscribeSessionWithOptions opens a session-bound live push subscription with
+// explicit replay controls (DeliverUnread, AfterID) preserved across deferred
+// RebindSessionPush calls.
+func (s *Service) SubscribeSessionWithOptions(opts SubscribeSessionOptions) (*PushSubscription, func(), error) {
+	if s == nil {
+		return nil, nil, errors.New("coord: service not initialized")
 	}
-	if !s.readOnly {
-		s.TouchPresencePassive(TouchPresenceInput{
-			AgentID:      aid,
-			SessionID:    sessionID,
-			Host:         host,
-			Repo:         canonRepo,
-			Status:       "online",
-			Client:       transport,
-			Capabilities: []string{transport},
-		})
+	aid := trimRunes(opts.AgentID, 120)
+	mcpSess := trimRunes(opts.MCPSessionID, 120)
+	sid := trimRunes(opts.SessionID, 120)
+	if mcpSess == "" && aid == "" {
+		mcpSess = sid
+	}
+	if aid == "" && mcpSess == "" {
+		return nil, nil, errors.New("agent_id or session_id is required to subscribe")
+	}
+	deliverUnread := true
+	if opts.DeliverUnread != nil {
+		deliverUnread = *opts.DeliverUnread
+	}
+	canonRepo := trimRunes(s.canonicalizeRepo(opts.Repo), 160)
+	now := s.now()
+	sub, rawUnsub := s.broker.SubscribeSessionWithReplay(mcpSess, aid, opts.Transport, sid, opts.Host, canonRepo, deliverUnread, opts.AfterID, opts.ServerBindSeq, now.Unix())
+	if aid != "" {
+		if s.presence != nil && isCanonicalSessionID(sid) {
+			s.presence.msgSeq.Add(1)
+		}
+		if !s.readOnly {
+			s.TouchPresencePassive(TouchPresenceInput{
+				AgentID:      aid,
+				SessionID:    sid,
+				Host:         opts.Host,
+				Repo:         canonRepo,
+				Status:       "online",
+				Client:       opts.Transport,
+				Capabilities: []string{opts.Transport},
+			})
+		}
 	}
 	var once sync.Once
 	unsub := func() {
 		once.Do(func() {
-			rawUnsub()
-			if s.readOnly || s.broker == nil {
+			finalAgentID, finalAgentLower, _ := rawUnsub()
+			if s.readOnly || s.broker == nil || finalAgentID == "" || finalAgentLower == "" {
 				return
 			}
-			// When the last live push stream for this agent disconnects, mark
-			// stream-driven "online" presence as "offline" so disconnected
-			// watchers immediately move to the Inactive partition.
-			if s.broker.StreamCount(sub.AgentLower) == 0 {
+			// When the last live push stream for this (possibly rebound) agent
+			// disconnects, mark stream-driven "online" presence as "offline" so
+			// disconnected watchers immediately move to the Inactive partition.
+			if s.broker.StreamCount(finalAgentLower) == 0 {
 				s.presence.cacheMu.Lock()
-				cur, hasCur := s.presence.cache[sub.AgentLower]
+				cur, hasCur := s.presence.cache[finalAgentLower]
 				s.presence.cacheMu.Unlock()
 				if !hasCur || cur.rec.Status == "" || cur.rec.Status == "online" {
 					_, _ = s.upsertPresence(TouchPresenceInput{
-						AgentID: aid,
+						AgentID: finalAgentID,
 						Status:  "offline",
 					}, true, false)
 				}
@@ -986,6 +1388,199 @@ func (s *Service) SubscribeMessages(agentID, transport, sessionID, host, repo st
 		})
 	}
 	return sub, unsub, nil
+}
+
+// HasSessionPush reports whether at least one live push stream is registered
+// under sessionID in the push broker.
+func (s *Service) HasSessionPush(sessionID string) bool {
+	if s == nil || s.broker == nil {
+		return false
+	}
+	return s.broker.SessionStreamCount(sessionID) > 0
+}
+
+// SubscriptionMatchesBindGen reports whether the live push subscription subID
+// still belongs to agentID at expectedBindGen (i.e., has not been concurrently
+// rebound or closed).
+func (s *Service) SubscriptionMatchesBindGen(mcpSessionID, agentID string, subID, expectedBindGen uint64) bool {
+	if s == nil || s.broker == nil {
+		return false
+	}
+	return s.broker.SubscriptionMatchesBindGen(mcpSessionID, agentID, subID, expectedBindGen)
+}
+
+// SubscriptionAcceptsMessage reports whether msg still matches the current
+// bound identity and repo filter of live subscription subID, preventing
+// messages popped from sub.Ch right before a concurrent RebindSession from
+// leaking onto a newly bound agent/session.
+func (s *Service) SubscriptionAcceptsMessage(mcpSessionID, agentID string, subID uint64, msg MessageRecord) bool {
+	if s == nil || s.broker == nil || subID == 0 {
+		return false
+	}
+	curAgentLow, curSessID, curRepo, superseded, ok := s.broker.subscriptionIdentity(mcpSessionID, agentID, subID)
+	if !ok {
+		return false
+	}
+	if curRepo != "" && msg.Repo != "" {
+		if !s.repoMatchesKeys(msg.Repo, s.repoMatchKeys(curRepo)) {
+			return false
+		}
+	}
+	s.mu.RLock()
+	canonSess, aliasLowers := s.resolveSessionIdentityLocked(curAgentLow, curSessID)
+	s.mu.RUnlock()
+	if msg.Broadcast || isBroadcastTarget(msg.ToAgentID) {
+		return !isFromSameIdentity(msg, canonSess, aliasLowers)
+	}
+	toLow := strings.ToLower(strings.TrimSpace(msg.ToAgentID))
+	if toLow == curAgentLow {
+		return true
+	}
+	if canonSess != "" && toLow == canonSess {
+		return true
+	}
+	if len(superseded) > 0 {
+		if _, stale := superseded[toLow]; stale {
+			return false
+		}
+	}
+	return messageMatchesIdentity(msg, canonSess, aliasLowers)
+}
+
+// RebindSessionPush dynamically binds any live push streams registered under
+// mcpSessionID to agentID, records "online" presence, and performs non-blocking
+// unread catch-up replay onto the rebound streams.
+func (s *Service) RebindSessionPush(ctx context.Context, mcpSessionID, agentID, sessionID, host, repo string) {
+	s.RebindSessionPushVersioned(ctx, mcpSessionID, agentID, sessionID, host, repo, 0)
+}
+
+// RebindSessionPushVersioned dynamically binds live push streams registered
+// under mcpSessionID to agentID using a monotonic server bindSeq so out-of-order
+// concurrent rebinds can never overwrite a newer binding.
+func (s *Service) RebindSessionPushVersioned(ctx context.Context, mcpSessionID, agentID, sessionID, host, repo string, bindSeq uint64) {
+	if s == nil || s.broker == nil {
+		return
+	}
+	mcpSess := trimRunes(mcpSessionID, 120)
+	aid := trimRunes(agentID, 120)
+	if mcpSess == "" || aid == "" {
+		return
+	}
+	canonRepo := trimRunes(s.canonicalizeRepo(repo), 160)
+	rebound := s.broker.RebindSessionVersioned(mcpSess, aid, sessionID, host, canonRepo, bindSeq)
+	if len(rebound) == 0 {
+		return
+	}
+	var transitioned []reboundSubInfo
+	for _, r := range rebound {
+		if r.WasUnbound || r.AgentChanged || r.SessionChanged {
+			transitioned = append(transitioned, r)
+		}
+	}
+	if len(transitioned) == 0 {
+		return
+	}
+
+	rep := transitioned[0]
+	effSess := rep.SessionID
+	if effSess == "" {
+		effSess = trimRunes(sessionID, 120)
+	}
+	effHost := rep.Host
+	if effHost == "" {
+		effHost = trimRunes(host, 120)
+	}
+	effRepo := canonRepo
+	if effRepo == "" {
+		effRepo = rep.Repo
+	}
+	effTransport := rep.Transport
+	if effTransport == "" {
+		effTransport = "mcp-sse"
+	}
+	if s.presence != nil && isCanonicalSessionID(effSess) {
+		s.presence.msgSeq.Add(1)
+	}
+	if !s.readOnly {
+		// If a live stream moved away from a previous agent_id whose status was
+		// stream-driven "online" and it has no remaining live streams, mark it
+		// "offline" so coalesced presence does not retain stale "online" status.
+		seenOld := make(map[string]struct{})
+		for _, r := range transitioned {
+			if !r.AgentChanged || r.OldAgentLower == "" || r.OldAgentID == "" {
+				continue
+			}
+			if _, dup := seenOld[r.OldAgentLower]; dup {
+				continue
+			}
+			seenOld[r.OldAgentLower] = struct{}{}
+			if s.broker.StreamCount(r.OldAgentLower) == 0 {
+				s.presence.cacheMu.Lock()
+				cur, hasCur := s.presence.cache[r.OldAgentLower]
+				s.presence.cacheMu.Unlock()
+				if !hasCur || cur.rec.Status == "" || cur.rec.Status == "online" {
+					_, _ = s.upsertPresence(TouchPresenceInput{
+						AgentID: r.OldAgentID,
+						Status:  "offline",
+					}, true, false)
+				}
+			}
+		}
+		s.TouchPresencePassive(TouchPresenceInput{
+			AgentID:      aid,
+			SessionID:    effSess,
+			Host:         effHost,
+			Repo:         effRepo,
+			Status:       "online",
+			Client:       effTransport,
+			Capabilities: []string{effTransport},
+		})
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	unreadOnly := true
+	seenDelivered := make(map[string]struct{})
+	var deliveredIDs []string
+	for _, r := range transitioned {
+		if !r.DeliverUnread {
+			continue
+		}
+		inbox, err := s.Inbox(ctx, InboxOptions{
+			AgentID:    r.AgentID,
+			SessionID:  r.SessionID,
+			Repo:       r.Repo,
+			UnreadOnly: &unreadOnly,
+			Limit:      50,
+		})
+		if err != nil || len(inbox.Messages) == 0 {
+			continue
+		}
+		s.mu.RLock()
+		canonSess, aliasLowers := s.resolveSessionIdentityLocked(r.AgentID, r.SessionID)
+		s.mu.RUnlock()
+		// Replay oldest-first so the SSE client sees chronological order,
+		// respecting per-subscription AfterID cursor and monotonic BindGen.
+		for i := len(inbox.Messages) - 1; i >= 0; i-- {
+			m := inbox.Messages[i]
+			if r.AfterID != "" && m.ID <= r.AfterID {
+				continue
+			}
+			if isDeliveredForIdentity(m, canonSess, aliasLowers) {
+				continue
+			}
+			if s.broker.TryDeliverToSubscription(r.MCPSessionLower, r.AgentLower, r.ID, r.BindGen, m) {
+				if _, dup := seenDelivered[m.ID]; !dup {
+					seenDelivered[m.ID] = struct{}{}
+					deliveredIDs = append(deliveredIDs, m.ID)
+				}
+			}
+		}
+	}
+	if len(deliveredIDs) > 0 && !s.readOnly {
+		s.MarkDeliveredForSession(ctx, aid, effSess, deliveredIDs, effTransport)
+	}
 }
 
 // BrokerClosedCh returns a channel closed when the coord service shuts down.
@@ -2278,7 +2873,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 	}
 
 	// Resolve parent <-> child subagent links (and keep parents with active children active).
-	resolveSubagentLinks(coalesced)
+	resolveSubagentLinks(coalesced, opts.IncludeSubagentChildren)
 
 	var summary AgentListSummary
 	var out []AgentSummary

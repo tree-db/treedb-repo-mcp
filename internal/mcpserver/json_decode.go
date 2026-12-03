@@ -321,23 +321,24 @@ func decodeRemoveRepoParams(data []byte, out *removeRepoParams) error {
 }
 
 type agentActivityParams struct {
-	AgentID         string
-	SessionID       string
-	Host            string
-	Client          string
-	Repo            string
-	Branch          string
-	TaskRef         string
-	Status          string
-	State           string
-	Summary         string
-	ParentSessionID string
-	ParentAgentID   string
-	SubagentRole    string
-	Heartbeat       bool
-	SinceMinutes    int
-	IncludeStale    *bool
-	Limit           int
+	AgentID                 string
+	SessionID               string
+	Host                    string
+	Client                  string
+	Repo                    string
+	Branch                  string
+	TaskRef                 string
+	Status                  string
+	State                   string
+	Summary                 string
+	ParentSessionID         string
+	ParentAgentID           string
+	SubagentRole            string
+	Heartbeat               bool
+	SinceMinutes            int
+	IncludeStale            *bool
+	IncludeSubagentChildren string
+	Limit                   int
 }
 
 func decodeAgentActivityParams(data []byte, out *agentActivityParams) error {
@@ -378,6 +379,25 @@ func decodeAgentActivityParams(data []byte, out *agentActivityParams) error {
 			out.SinceMinutes, err = jsoncodec.Int(val, dt)
 		case "include_stale":
 			out.IncludeStale, err = jsoncodec.BoolPtr(val, dt)
+		case "include_subagent_children":
+			switch dt {
+			case jsonparser.Null:
+				out.IncludeSubagentChildren = ""
+			case jsonparser.Boolean:
+				var b bool
+				b, err = jsoncodec.Bool(val, dt)
+				if err == nil {
+					if b {
+						out.IncludeSubagentChildren = "all"
+					} else {
+						out.IncludeSubagentChildren = "none"
+					}
+				}
+			case jsonparser.String:
+				out.IncludeSubagentChildren, err = jsoncodec.String(val, dt, &scratch)
+			default:
+				err = fmt.Errorf("expected include_subagent_children string or boolean, got %s", dt)
+			}
 		case "limit":
 			out.Limit, err = jsoncodec.Int(val, dt)
 		}

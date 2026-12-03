@@ -65,6 +65,7 @@ type Server struct {
 	dynCtrl           DynamicMultiController
 	sessionMu         sync.RWMutex
 	sessionAgents     map[string]requestAgentMeta
+	sessionBindSeq    uint64
 	ghRefreshMu       sync.Mutex
 	ghRefreshInflight map[string]*ghRefreshCall
 	ghRefreshLastOK   map[string]time.Time
@@ -128,6 +129,7 @@ type requestAgentMeta struct {
 	Harness            string
 	UserAgent          string
 	Model              string
+	BindSeq            uint64
 }
 
 // ToolDescriptions returns a map of MCP tool name -> concise description for
@@ -322,10 +324,20 @@ type rpcResponse struct {
 	Error   *rpcError            `json:"error,omitempty"`
 }
 
+type toolAnnotations struct {
+	ReadOnlyHint    *bool `json:"readOnlyHint,omitempty"`
+	DestructiveHint *bool `json:"destructiveHint,omitempty"`
+	IdempotentHint  *bool `json:"idempotentHint,omitempty"`
+	OpenWorldHint   *bool `json:"openWorldHint,omitempty"`
+}
+
+func boolPtr(v bool) *bool { return &v }
+
 type toolDefinition struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Name        string           `json:"name"`
+	Description string           `json:"description"`
+	InputSchema map[string]any   `json:"inputSchema"`
+	Annotations *toolAnnotations `json:"annotations,omitempty"`
 }
 
 type toolCallParams struct {
@@ -498,6 +510,12 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args jsoncodec.R
 		args = jsoncodec.RawMessage("{}")
 	}
 	start := time.Now()
+	if name == "agent_activity" && !s.isCodeOnly(ctx) {
+		// Pre-bind session identity & dynamically rebind any live GET /mcp SSE
+		// stream strictly outside runtimeMu and sessionMu so ListActiveAgents
+		// sees push_connected=true on the very first agent_activity call.
+		_, _, _, _, _ = s.resolveCallerAgent(ctx, args)
+	}
 	var res toolCallResult
 	if name == "sync_now" || name == "list_github_open" {
 		// sync_now and list_github_open (with max_age_sec refresh) may call
@@ -510,9 +528,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args jsoncodec.R
 		s.runtimeMu.RUnlock()
 	}
 	s.recordToolTelemetry(ctx, name, args, res, time.Since(start))
-	s.runtimeMu.RLock()
 	s.attachPiggybackMessages(ctx, name, args, &res)
-	s.runtimeMu.RUnlock()
 	return res
 }
 
@@ -799,12 +815,25 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 		}
 		meta := agentMetaFromContext(ctx)
+		mcpSess := mcpSessionIDFromContext(ctx)
 		callerAgent := strings.TrimSpace(params.AgentID)
 		if callerAgent == "" {
 			callerAgent = meta.AgentID
 		}
+		if callerAgent == "" && mcpSess != "" {
+			callerAgent = strings.TrimSpace(s.lookupSessionAgent(mcpSess).AgentID)
+		}
 		callerSession := s.resolveEffectiveSessionID(ctx, params.SessionID)
 		params.Repo = s.canonicalRepoNameLocked(params.Repo)
+		includeSubagentChildren := strings.ToLower(strings.TrimSpace(params.IncludeSubagentChildren))
+		if includeSubagentChildren == "" {
+			includeSubagentChildren = "active_only"
+		}
+		switch includeSubagentChildren {
+		case "active_only", "all", "none":
+		default:
+			return errToolResult(fmt.Sprintf("invalid include_subagent_children %q (want active_only, all, or none)", params.IncludeSubagentChildren))
+		}
 		limit := params.Limit
 		if limit <= 0 {
 			limit = 25
@@ -817,11 +846,14 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if err != nil {
 			return errToolResult(err.Error())
 		}
+		host := strings.TrimSpace(params.Host)
+		if host == "" {
+			host = meta.Host
+		}
+		if host == "" && mcpSess != "" {
+			host = strings.TrimSpace(s.lookupSessionAgent(mcpSess).Host)
+		}
 		if params.Heartbeat && callerAgent != "" {
-			host := strings.TrimSpace(params.Host)
-			if host == "" {
-				host = meta.Host
-			}
 			if _, pErr := coordSvc.TouchPresence(ctx, coord.TouchPresenceInput{
 				AgentID:         callerAgent,
 				SessionID:       callerSession,
@@ -933,11 +965,12 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			resp["recent_turns"] = turns
 		}
 		activeAgents, agentSummary := coordSvc.ListActiveAgents(ctx, coord.ActiveAgentsOptions{
-			Repo:             params.Repo,
-			State:            params.State,
-			SinceUnix:        sinceUnix,
-			Limit:            100,
-			ExternalSessions: extSessions,
+			Repo:                    params.Repo,
+			State:                   params.State,
+			SinceUnix:               sinceUnix,
+			Limit:                   100,
+			ExternalSessions:        extSessions,
+			IncludeSubagentChildren: includeSubagentChildren,
 		})
 		resp["active_agents"] = activeAgents
 		resp["agent_summary"] = agentSummary
@@ -2006,6 +2039,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqCtx = context.WithValue(reqCtx, reqMetaContextKey{}, meta)
 	if mcpSess != "" {
 		s.bindSessionAgent(mcpSess, meta)
+	} else if sid != "" && aid != "" {
+		s.rebindExistingSessionPushUnlocked(sid, aid, hst)
 	}
 	resp, err := s.HandleMessage(reqCtx, body)
 	if err != nil {
@@ -2182,16 +2217,46 @@ func canDialUnix(sockPath string) bool {
 }
 
 func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDefinition {
-	modeDesc := "Search mode (default: lexical; hybrid/vector require configured embeddings)."
+	modeDesc := "Mode (default: lexical; hybrid/vector require configured embeddings)."
 	searchDesc := "Unified search across repo code/docs and GitHub issues/PRs/comments."
 	if hasEmbedder {
-		modeDesc = "Search mode (default: hybrid; lexical/hybrid/vector available)."
+		modeDesc = "Mode (default: hybrid; lexical/hybrid/vector available)."
 		searchDesc = "Unified hybrid/lexical/vector search across repo code/docs and GitHub issues/PRs/comments."
+	}
+	readOnlyAnn := &toolAnnotations{
+		ReadOnlyHint:    boolPtr(true),
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  boolPtr(true),
+		OpenWorldHint:   boolPtr(false),
+	}
+	activityAnn := &toolAnnotations{
+		ReadOnlyHint:    boolPtr(false),
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  boolPtr(true),
+		OpenWorldHint:   boolPtr(false),
+	}
+	localWriteAnn := &toolAnnotations{
+		ReadOnlyHint:    boolPtr(false),
+		DestructiveHint: boolPtr(false),
+		OpenWorldHint:   boolPtr(false),
+	}
+	networkAdminAnn := &toolAnnotations{
+		ReadOnlyHint:    boolPtr(false),
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  boolPtr(true),
+		OpenWorldHint:   boolPtr(true),
+	}
+	destructiveAdminAnn := &toolAnnotations{
+		ReadOnlyHint:    boolPtr(false),
+		DestructiveHint: boolPtr(true),
+		IdempotentHint:  boolPtr(true),
+		OpenWorldHint:   boolPtr(false),
 	}
 	all := []toolDefinition{
 		{
 			Name:        "list_repos",
-			Description: "List mounted repos with HEAD/indexed SHA, lag, symbols, disk usage, and health.",
+			Description: "List mounted repos with SHA, lag, symbols, disk, and health.",
+			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -2200,6 +2265,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "register_repo",
 			Description: "Clone and mount a GitHub repo (owner/repo) or local path into the live multi-repo daemon.",
+			Annotations: networkAdminAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2218,6 +2284,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "remove_repo",
 			Description: "Unmount a repo from the live multi-repo daemon and optionally delete its data.",
+			Annotations: destructiveAdminAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2231,6 +2298,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "register_turn",
 			Description: "Record an agent turn to the telemetry store for /dashboard.",
+			Annotations: localWriteAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2253,6 +2321,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "search",
 			Description: searchDesc,
+			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2279,14 +2348,15 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		},
 		{
 			Name:        "search_code",
-			Description: "Search repo code/docs or list files by path_prefix/path_glob (omit query to list matching files).",
+			Description: "Search repo code/docs, or omit query to list matched files.",
+			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"repo":                map[string]any{"type": "string"},
 					"repos":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"ref":                 map[string]any{"type": "string", "description": "Git ref/SHA/HEAD."},
-					"query":               map[string]any{"type": "string", "description": "Query text (omit with path_prefix/path_glob to list files)."},
+					"ref":                 map[string]any{"type": "string", "description": "Git ref/SHA."},
+					"query":               map[string]any{"type": "string", "description": "Query (omit to list files)."},
 					"mode":                map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
 					"vector_mode":         map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}},
 					"operator":            map[string]any{"type": "string", "enum": []string{"or", "and"}},
@@ -2298,9 +2368,9 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 					"lang":                map[string]any{"type": "string"},
 					"path":                map[string]any{"type": "string"},
 					"path_prefix":         map[string]any{"type": "string"},
-					"path_glob":           map[string]any{"type": "string", "description": "Path/filename glob or comma/pipe-separated patterns (e.g. \"*argkmin*,*dispatcher*\"); omit query to list files."},
-					"exclude_tests":       map[string]any{"type": "boolean", "description": "Exclude test files."},
-					"top_k":               map[string]any{"type": "integer", "description": "Max hits (default: 12 in locations, 50 in file-list mode)."},
+					"path_glob":           map[string]any{"type": "string", "description": "Comma/pipe globs (e.g. \"*foo*,*bar*\")."},
+					"exclude_tests":       map[string]any{"type": "boolean"},
+					"top_k":               map[string]any{"type": "integer", "description": "Max hits (default: 12; 50 list)."},
 					"max_chunks_per_file": map[string]any{"type": "integer"},
 					"response_mode":       map[string]any{"type": "string", "enum": []string{"locations", "compact", "passage", "chunk"}, "description": "Default: locations."},
 					"max_passage_runes":   map[string]any{"type": "integer"},
@@ -2312,6 +2382,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "search_github",
 			Description: "Search GitHub issues/PRs/reviews/comments; omit query with state, scope=issues|prs, label, author, exclude_bots, number_min/max, or updated_after/before to list issues/PRs.",
+			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2344,6 +2415,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "list_github_open",
 			Description: "List GitHub issues/PRs directly from TreeDB secondary indexes (optional single-flight refresh via max_age_sec).",
+			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2366,26 +2438,27 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		},
 		{
 			Name:        "phrase_search",
-			Description: "Exact/proximity phrase search (or batch phrases). Defaults to compact unique-file locations.",
+			Description: "Exact/proximity phrase search (single or batch phrases).",
+			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"repo":              map[string]any{"type": "string"},
 					"repos":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"ref":               map[string]any{"type": "string", "description": "Git ref/SHA/HEAD."},
-					"phrase":            map[string]any{"type": "string", "description": "Phrase to match."},
-					"phrases":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch phrases (up to 6); boosts multi-match files."},
-					"slop":              map[string]any{"type": "integer", "description": "Max intervening tokens (0=exact)."},
+					"ref":               map[string]any{"type": "string", "description": "Git ref/SHA."},
+					"phrase":            map[string]any{"type": "string"},
+					"phrases":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch phrases (<=6)."},
+					"slop":              map[string]any{"type": "integer", "description": "Max token gap (0=exact)."},
 					"collection":        map[string]any{"type": "string", "enum": []string{"repo", "gh_items", "gh_comments"}},
 					"top_dir":           map[string]any{"type": "string"},
 					"ext":               map[string]any{"type": "string"},
 					"exclude_bots":      map[string]any{"type": "boolean"},
-					"exclude_tests":     map[string]any{"type": "boolean", "description": "Exclude test files."},
+					"exclude_tests":     map[string]any{"type": "boolean"},
 					"state":             map[string]any{"type": "string", "enum": []string{"open", "closed", "merged"}},
 					"body_only":         map[string]any{"type": "boolean"},
 					"exact_literal":     map[string]any{"type": "boolean"},
 					"dedupe_content":    map[string]any{"type": "boolean"},
-					"top_k":             map[string]any{"type": "integer", "description": "Max hits (default: 20 in locations)."},
+					"top_k":             map[string]any{"type": "integer", "description": "Max hits (default: 20)."},
 					"max_per_parent":    map[string]any{"type": "integer"},
 					"response_mode":     map[string]any{"type": "string", "enum": []string{"locations", "compact", "passage", "chunk"}, "description": "Default: locations."},
 					"max_passage_runes": map[string]any{"type": "integer"},
@@ -2395,41 +2468,43 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		},
 		{
 			Name:        "find_symbol",
-			Description: "AST symbol lookup (single name, batch names, or file outline via path/paths) with optional body and caller_files.",
+			Description: "AST symbol lookup (name/names) or file outlines (path/paths).",
+			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"repo":         map[string]any{"type": "string"},
 					"repos":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"ref":          map[string]any{"type": "string", "description": "Git ref/SHA/HEAD."},
-					"name":         map[string]any{"type": "string", "description": "Symbol or qualified name."},
-					"names":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch symbol names (up to 10)."},
-					"query":        map[string]any{"type": "string", "description": "Alias for name."},
-					"path":         map[string]any{"type": "string", "description": "File filter or single-file AST outline."},
-					"paths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch file paths (up to 24) for AST outlines."},
+					"ref":          map[string]any{"type": "string", "description": "Git ref/SHA."},
+					"name":         map[string]any{"type": "string", "description": "Symbol name."},
+					"names":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch names (<=10)."},
+					"query":        map[string]any{"type": "string", "description": "Name alias."},
+					"path":         map[string]any{"type": "string", "description": "File filter/outline."},
+					"paths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch outline paths (<=24)."},
 					"path_prefix":  map[string]any{"type": "string"},
-					"kind":         map[string]any{"type": "string", "description": "func|method|struct|interface|class|trait|enum|type|const|var|macro."},
+					"kind":         map[string]any{"type": "string", "description": "func|method|struct|interface|class|type|const|var."},
 					"lang":         map[string]any{"type": "string"},
 					"top_dir":      map[string]any{"type": "string"},
-					"defs_only":    map[string]any{"type": "boolean", "description": "Definitions only."},
-					"include_body": map[string]any{"type": "boolean", "description": "Attach source body (<=80 lines)."},
+					"defs_only":    map[string]any{"type": "boolean"},
+					"include_body": map[string]any{"type": "boolean", "description": "Source body (<=80 lines)."},
 					"top_k":        map[string]any{"type": "integer"},
 				},
 			},
 		},
 		{
 			Name:        "code_graph",
-			Description: "AST call graph: summary, call_tree (2-hop callers+callees), callers, callees, blast_radius/impact, call_path.",
+			Description: "AST call graph: summary, call_tree, callers, callees, blast_radius, call_path.",
+			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"repo":          map[string]any{"type": "string"},
-					"ref":           map[string]any{"type": "string", "description": "Git ref/SHA/HEAD."},
-					"symbol":        map[string]any{"type": "string", "description": "Target symbol."},
-					"symbols":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch root symbols (up to 8) for call_tree."},
-					"name":          map[string]any{"type": "string", "description": "Alias for symbol."},
-					"query":         map[string]any{"type": "string", "description": "Alias for symbol."},
-					"target":        map[string]any{"type": "string", "description": "Destination symbol for call_path."},
+					"ref":           map[string]any{"type": "string", "description": "Git ref/SHA."},
+					"symbol":        map[string]any{"type": "string"},
+					"symbols":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch call_tree roots (<=8)."},
+					"name":          map[string]any{"type": "string", "description": "Symbol alias."},
+					"query":         map[string]any{"type": "string", "description": "Symbol alias."},
+					"target":        map[string]any{"type": "string", "description": "call_path target."},
 					"path":          map[string]any{"type": "string"},
 					"path_prefix":   map[string]any{"type": "string"},
 					"mode":          map[string]any{"type": "string", "enum": []string{"summary", "call_tree", "callers", "callees", "blast_radius", "impact", "call_path"}},
@@ -2442,13 +2517,14 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		},
 		{
 			Name:        "get_file_context",
-			Description: "Fetch indexed file lines/chunks for a path (default 1..120 unless full=true) or batch up to 16 paths.",
+			Description: "Fetch file lines/chunks (default 1..120) or batch <=16 paths.",
+			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"repo": map[string]any{"type": "string"},
-					"ref":  map[string]any{"type": "string", "description": "Git ref/SHA/HEAD."},
-					"path": map[string]any{"type": "string", "description": "Relative path (exclusive with paths)."},
+					"ref":  map[string]any{"type": "string", "description": "Git ref/SHA."},
+					"path": map[string]any{"type": "string", "description": "File path."},
 					"paths": map[string]any{
 						"type":     "array",
 						"maxItems": search.MaxFileContextBatch,
@@ -2467,18 +2543,19 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 								},
 							},
 						},
-						"description": "Batch up to 16 path strings or {path,start_line,end_line}.",
+						"description": "Batch <=16 paths or {path,start_line,end_line}.",
 					},
 					"chunk_ordinal": map[string]any{"type": "integer"},
 					"start_line":    map[string]any{"type": "integer"},
 					"end_line":      map[string]any{"type": "integer"},
-					"full":          map[string]any{"type": "boolean", "description": "Bypass 1..120 line default."},
+					"full":          map[string]any{"type": "boolean", "description": "Full file."},
 				},
 			},
 		},
 		{
 			Name:        "get_github_thread",
 			Description: "Reconstruct a GitHub issue/PR body and chronological comments/reviews.",
+			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2494,6 +2571,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "memory_retain",
 			Description: "Persist a bi-temporal agent memory (fact/decision/gotcha/preference/procedure) in TreeDB.",
+			Annotations: localWriteAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2525,6 +2603,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "memory_recall",
 			Description: "Search/filter retained agent memories with bi-temporal as_of and git code-drift checks.",
+			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2552,6 +2631,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "memory_link",
 			Description: "Create/update a bi-temporal entity-relation edge (src --relation--> dst).",
+			Annotations: localWriteAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2571,6 +2651,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "memory_graph",
 			Description: "Traverse 1-2 hops from an entity over memory_edges with bi-temporal filtering.",
+			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2592,6 +2673,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "memory_handoff",
 			Description: "Write or supersede the active session handoff ledger for a repo/branch.",
+			Annotations: localWriteAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2616,6 +2698,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "memory_pack",
 			Description: "Assemble a token-budgeted context block (handoff + top memories + drift + graph).",
+			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2636,6 +2719,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "memory_consolidate",
 			Description: "Dedupe active memories, decay stale unverified entries, and surface turn promotions.",
+			Annotations: localWriteAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2651,6 +2735,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "memory_invalidate",
 			Description: "Mark a memory inactive without deleting its audit history.",
+			Annotations: localWriteAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2665,29 +2750,32 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "agent_activity",
 			Description: "Inspect active agents, sessions, recent turns, active/stale leases, and unread inbox. Pass heartbeat=true with agent_id to record live presence.",
+			Annotations: activityAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"agent_id":      map[string]any{"type": "string"},
-					"heartbeat":     map[string]any{"type": "boolean"},
-					"session_id":    map[string]any{"type": "string"},
-					"host":          map[string]any{"type": "string"},
-					"client":        map[string]any{"type": "string"},
-					"repo":          map[string]any{"type": "string"},
-					"branch":        map[string]any{"type": "string"},
-					"task_ref":      map[string]any{"type": "string"},
-					"summary":       map[string]any{"type": "string"},
-					"status":        map[string]any{"type": "string", "enum": []string{"online", "working", "blocked", "done", "failed", "idle", "offline"}},
-					"state":         map[string]any{"type": "string", "enum": []string{"all", "online", "active", "active_or_online", "push_ready", "idle", "stale"}},
-					"since_minutes": map[string]any{"type": "integer"},
-					"include_stale": map[string]any{"type": "boolean"},
-					"limit":         map[string]any{"type": "integer"},
+					"agent_id":                  map[string]any{"type": "string"},
+					"heartbeat":                 map[string]any{"type": "boolean"},
+					"session_id":                map[string]any{"type": "string"},
+					"host":                      map[string]any{"type": "string"},
+					"client":                    map[string]any{"type": "string"},
+					"repo":                      map[string]any{"type": "string"},
+					"branch":                    map[string]any{"type": "string"},
+					"task_ref":                  map[string]any{"type": "string"},
+					"summary":                   map[string]any{"type": "string"},
+					"status":                    map[string]any{"type": "string", "enum": []string{"online", "working", "blocked", "done", "failed", "idle", "offline"}},
+					"state":                     map[string]any{"type": "string", "enum": []string{"all", "online", "active", "active_or_online", "push_ready", "idle", "stale"}},
+					"since_minutes":             map[string]any{"type": "integer"},
+					"include_stale":             map[string]any{"type": "boolean"},
+					"include_subagent_children": map[string]any{"type": "string", "enum": []string{"active_only", "all", "none"}, "description": "Subagent links (default: active_only)."},
+					"limit":                     map[string]any{"type": "integer"},
 				},
 			},
 		},
 		{
 			Name:        "agent_message",
 			Description: "Send, read inbox, ack, or wait for durable agent/user messages (direct agent_id or \"*\" broadcast; SSE/piggyback push; secret-scanned).",
+			Annotations: localWriteAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2717,6 +2805,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "agent_lease",
 			Description: "Cooperative heartbeat lease for claiming PRs, issues, branches, or paths with monotonic fence_token, path-overlap checks, and audited overrides.",
+			Annotations: localWriteAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2745,6 +2834,7 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		{
 			Name:        "sync_now",
 			Description: "Trigger incremental repo sync, GitHub sync, and/or TreeDB maintenance.",
+			Annotations: networkAdminAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2757,7 +2847,8 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		},
 		{
 			Name:        "status",
-			Description: "Report repo HEAD vs indexed SHA, sync health, disk usage, and index counters.",
+			Description: "Report HEAD/indexed SHA, sync health, disk, and index counts.",
+			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

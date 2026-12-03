@@ -1206,3 +1206,158 @@ func BenchmarkGetFileContext(b *testing.B) {
 		}
 	})
 }
+
+func TestMCPToolAnnotationsAll26Tools(t *testing.T) {
+	ctx := context.Background()
+	srv := mcpserver.New(nil, nil)
+	rawList, err := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	if err != nil {
+		t.Fatalf("tools/list: %v", err)
+	}
+	if len(rawList) >= 25000 {
+		t.Fatalf("expected full 26-tool tools/list < 25000 B, got %d B", len(rawList))
+	}
+
+	type ann struct {
+		ReadOnlyHint    *bool `json:"readOnlyHint"`
+		DestructiveHint *bool `json:"destructiveHint"`
+		IdempotentHint  *bool `json:"idempotentHint"`
+		OpenWorldHint   *bool `json:"openWorldHint"`
+	}
+	var parsed struct {
+		Result struct {
+			Tools []struct {
+				Name        string `json:"name"`
+				Annotations *ann   `json:"annotations"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rawList, &parsed); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	if len(parsed.Result.Tools) != 26 {
+		t.Fatalf("expected 26 tools, got %d", len(parsed.Result.Tools))
+	}
+
+	readOnlyTools := map[string]bool{
+		"list_repos":        true,
+		"search":            true,
+		"search_code":       true,
+		"search_github":     true,
+		"list_github_open":  true,
+		"phrase_search":     true,
+		"find_symbol":       true,
+		"code_graph":        true,
+		"get_file_context":  true,
+		"get_github_thread": true,
+		"memory_recall":     true,
+		"memory_graph":      true,
+		"memory_pack":       true,
+		"status":            true,
+	}
+	localWriteTools := map[string]bool{
+		"register_turn":      true,
+		"agent_message":      true,
+		"agent_lease":        true,
+		"memory_retain":      true,
+		"memory_link":        true,
+		"memory_handoff":     true,
+		"memory_consolidate": true,
+		"memory_invalidate":  true,
+	}
+	networkAdminTools := map[string]bool{
+		"sync_now":      true,
+		"register_repo": true,
+	}
+
+	readOnlyCount := 0
+	for _, tool := range parsed.Result.Tools {
+		a := tool.Annotations
+		if a == nil {
+			t.Fatalf("tool %q missing annotations", tool.Name)
+		}
+		switch {
+		case readOnlyTools[tool.Name]:
+			readOnlyCount++
+			if a.ReadOnlyHint == nil || !*a.ReadOnlyHint ||
+				a.DestructiveHint == nil || *a.DestructiveHint ||
+				a.IdempotentHint == nil || !*a.IdempotentHint ||
+				a.OpenWorldHint == nil || *a.OpenWorldHint {
+				t.Fatalf("read-only tool %q has unexpected annotations: %+v", tool.Name, a)
+			}
+		case tool.Name == "agent_activity":
+			if a.ReadOnlyHint == nil || *a.ReadOnlyHint ||
+				a.DestructiveHint == nil || *a.DestructiveHint ||
+				a.IdempotentHint == nil || !*a.IdempotentHint ||
+				a.OpenWorldHint == nil || *a.OpenWorldHint {
+				t.Fatalf("agent_activity has unexpected annotations: %+v", a)
+			}
+		case localWriteTools[tool.Name]:
+			if a.ReadOnlyHint == nil || *a.ReadOnlyHint ||
+				a.DestructiveHint == nil || *a.DestructiveHint ||
+				a.OpenWorldHint == nil || *a.OpenWorldHint {
+				t.Fatalf("local write tool %q has unexpected annotations: %+v", tool.Name, a)
+			}
+		case networkAdminTools[tool.Name]:
+			if a.ReadOnlyHint == nil || *a.ReadOnlyHint ||
+				a.DestructiveHint == nil || *a.DestructiveHint ||
+				a.IdempotentHint == nil || !*a.IdempotentHint ||
+				a.OpenWorldHint == nil || !*a.OpenWorldHint {
+				t.Fatalf("network admin tool %q has unexpected annotations: %+v", tool.Name, a)
+			}
+		case tool.Name == "remove_repo":
+			if a.ReadOnlyHint == nil || *a.ReadOnlyHint ||
+				a.DestructiveHint == nil || !*a.DestructiveHint ||
+				a.IdempotentHint == nil || !*a.IdempotentHint ||
+				a.OpenWorldHint == nil || *a.OpenWorldHint {
+				t.Fatalf("remove_repo has unexpected annotations: %+v", a)
+			}
+		default:
+			t.Fatalf("unexpected/unclassified tool %q in tools/list", tool.Name)
+		}
+	}
+	if readOnlyCount != 14 {
+		t.Fatalf("expected 14 pure read-only tools, got %d", readOnlyCount)
+	}
+
+	// Verify code-only mode (6 tools) stays < 6000 B and all 6 tools carry readOnly annotations.
+	srv.SetCodeOnly(true)
+	codeList, err := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`))
+	if err != nil {
+		t.Fatalf("tools/list codeOnly: %v", err)
+	}
+	if len(codeList) >= 6000 {
+		t.Fatalf("expected code-only tools/list < 6000 B, got %d B", len(codeList))
+	}
+	parsed.Result.Tools = nil
+	if err := json.Unmarshal(codeList, &parsed); err != nil {
+		t.Fatalf("unmarshal codeOnly tools/list: %v", err)
+	}
+	if len(parsed.Result.Tools) != 6 {
+		t.Fatalf("expected 6 code-only tools, got %d", len(parsed.Result.Tools))
+	}
+	for _, tool := range parsed.Result.Tools {
+		if tool.Annotations == nil || tool.Annotations.ReadOnlyHint == nil || !*tool.Annotations.ReadOnlyHint {
+			t.Fatalf("code-only tool %q missing readOnlyHint=true: %+v", tool.Name, tool.Annotations)
+		}
+	}
+
+	// Verify memory-only mode exposes 12 tools, all with non-nil annotations.
+	memSrv := mcpserver.NewMemoryOnly(nil, nil)
+	memList, err := memSrv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`))
+	if err != nil {
+		t.Fatalf("tools/list memoryOnly: %v", err)
+	}
+	parsed.Result.Tools = nil
+	if err := json.Unmarshal(memList, &parsed); err != nil {
+		t.Fatalf("unmarshal memoryOnly tools/list: %v", err)
+	}
+	if len(parsed.Result.Tools) != 12 {
+		t.Fatalf("expected 12 memory-only tools, got %d", len(parsed.Result.Tools))
+	}
+	for _, tool := range parsed.Result.Tools {
+		if tool.Annotations == nil {
+			t.Fatalf("memory-only tool %q missing annotations", tool.Name)
+		}
+	}
+}

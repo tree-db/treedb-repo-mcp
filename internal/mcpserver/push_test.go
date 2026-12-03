@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -183,5 +185,713 @@ func TestMCPPiggybackPushAndSSENotifications(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timed out waiting for GET /mcp SSE push notification")
+	}
+}
+
+func TestMCPStreamableHTTPGetSessionSSEAndDynamicRebind(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "mem-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	srv := mcpserver.NewMemoryOnly(st, memory.NewService(st))
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	postMCP := func(headers map[string]string, name string, args map[string]any) (string, http.Header) {
+		t.Helper()
+		payload := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      name,
+				"arguments": args,
+			},
+		}
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /mcp %s: %v", name, err)
+		}
+		defer resp.Body.Close()
+		var env struct {
+			Result struct {
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+				IsError bool `json:"isError"`
+			} `json:"result"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+			t.Fatalf("decode %s: %v", name, err)
+		}
+		if env.Result.IsError || len(env.Result.Content) == 0 {
+			t.Fatalf("tool %s failed: %+v", name, env.Result)
+		}
+		return env.Result.Content[0].Text, resp.Header
+	}
+
+	// 0a. GET /mcp with NONE of agent_id / X-Agent-Id / Mcp-Session-Id / X-Session-Id still returns 400.
+	badResp, err := http.Get(ts.URL + "/mcp")
+	if err != nil {
+		t.Fatalf("GET /mcp bare: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for bare GET /mcp, got %d", badResp.StatusCode)
+	}
+
+	// 0b. GET /mcp with ONLY X-Session-Id returns 200 text/event-stream and creates zero ghost rows.
+	xSessCtx, cancelXSess := context.WithTimeout(context.Background(), 3*time.Second)
+	xReq, _ := http.NewRequestWithContext(xSessCtx, http.MethodGet, ts.URL+"/mcp", nil)
+	xReq.Header.Set("X-Session-Id", "x-sess-only-1234")
+	xReq.Header.Set("Accept", "text/event-stream")
+	xResp, err := http.DefaultClient.Do(xReq)
+	if err != nil {
+		cancelXSess()
+		t.Fatalf("GET /mcp X-Session-Id: %v", err)
+	}
+	if xResp.StatusCode != http.StatusOK || !strings.Contains(xResp.Header.Get("Content-Type"), "text/event-stream") {
+		_ = xResp.Body.Close()
+		cancelXSess()
+		t.Fatalf("expected 200 text/event-stream for X-Session-Id, got status=%d ct=%q", xResp.StatusCode, xResp.Header.Get("Content-Type"))
+	}
+	cancelXSess()
+	_ = xResp.Body.Close()
+
+	// 1. Standard MCP Streamable HTTP handshake: POST /mcp initialize (NO X-Agent-Id) -> extract Mcp-Session-Id.
+	initBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"codex-rmcp","version":"1.0"}}}`)
+	initReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(initBody))
+	initReq.Header.Set("Content-Type", "application/json")
+	initResp, err := http.DefaultClient.Do(initReq)
+	if err != nil {
+		t.Fatalf("POST /mcp initialize: %v", err)
+	}
+	_ = initResp.Body.Close()
+	if initResp.StatusCode != http.StatusOK {
+		t.Fatalf("initialize status=%d", initResp.StatusCode)
+	}
+	mcpSess := strings.TrimSpace(initResp.Header.Get("Mcp-Session-Id"))
+	if mcpSess == "" {
+		t.Fatal("expected non-empty Mcp-Session-Id header from initialize")
+	}
+
+	// 2. Open GET /mcp with ONLY Mcp-Session-Id + Accept: text/event-stream -> MUST return 200 OK SSE!
+	sseCtx, cancelSSE := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp", nil)
+	sseReq.Header.Set("Mcp-Session-Id", mcpSess)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /mcp with Mcp-Session-Id: %v", err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for GET /mcp with Mcp-Session-Id, got %d", sseResp.StatusCode)
+	}
+	if ct := sseResp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("expected text/event-stream, got %q", ct)
+	}
+
+	connectedCh := make(chan string, 1)
+	dataCh := make(chan string, 8)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, ": connected ") {
+				select {
+				case connectedCh <- line:
+				default:
+				}
+			} else if strings.HasPrefix(line, "data: ") {
+				dataCh <- strings.TrimPrefix(line, "data: ")
+			}
+		}
+	}()
+
+	select {
+	case connLine := <-connectedCh:
+		want := ": connected session_id=" + mcpSess + " transport=mcp-sse"
+		if connLine != want {
+			t.Fatalf("unexpected connected SSE comment: got %q, want %q", connLine, want)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial SSE connected line")
+	}
+
+	// 3. Verify ZERO ghost "session:..." rows appear in agent_activity while unbound.
+	obsTxt, _ := postMCP(nil, "agent_activity", map[string]any{})
+	var obsResp struct {
+		ActiveAgents []coord.AgentSummary `json:"active_agents"`
+	}
+	if err := json.Unmarshal([]byte(obsTxt), &obsResp); err != nil {
+		t.Fatalf("decode observer agent_activity: %v", err)
+	}
+	if len(obsResp.ActiveAgents) != 0 {
+		t.Fatalf("expected zero ghost agent rows while GET /mcp is unbound, got %+v", obsResp.ActiveAgents)
+	}
+
+	// 4. Pre-send message to codex-stream BEFORE rebind -> queued.
+	preTxt, _ := postMCP(nil, "agent_message", map[string]any{
+		"action":        "send",
+		"from_agent_id": "owner",
+		"to_agent_id":   "codex-stream",
+		"priority":      "high",
+		"body":          "Catch-up message sent before rebind",
+	})
+	var preSend struct {
+		DeliveryMode string `json:"delivery_mode"`
+	}
+	if err := json.Unmarshal([]byte(preTxt), &preSend); err != nil || preSend.DeliveryMode != "queued" {
+		t.Fatalf("expected queued before rebind, got: %s", preTxt)
+	}
+
+	// 5. Send POST /mcp agent_activity(heartbeat=true, agent_id="codex-stream") with SAME Mcp-Session-Id ->
+	//    triggers dynamic rebind + immediate catch-up delivery onto the ALREADY-OPEN GET /mcp SSE stream!
+	bindTxt, _ := postMCP(
+		map[string]string{"Mcp-Session-Id": mcpSess},
+		"agent_activity",
+		map[string]any{
+			"heartbeat": true,
+			"agent_id":  "codex-stream",
+		},
+	)
+	var bindResp struct {
+		ActiveAgents []coord.AgentSummary `json:"active_agents"`
+	}
+	if err := json.Unmarshal([]byte(bindTxt), &bindResp); err != nil {
+		t.Fatalf("decode rebind agent_activity: %v", err)
+	}
+	var boundCodex *coord.AgentSummary
+	for i := range bindResp.ActiveAgents {
+		if strings.HasPrefix(strings.ToLower(bindResp.ActiveAgents[i].AgentID), "session:") {
+			t.Fatalf("unexpected ghost session row after rebind: %+v", bindResp.ActiveAgents[i])
+		}
+		if bindResp.ActiveAgents[i].AgentID == "codex-stream" {
+			a := bindResp.ActiveAgents[i]
+			boundCodex = &a
+		}
+	}
+	if boundCodex == nil || !boundCodex.PushConnected || boundCodex.PushStreams != 1 || boundCodex.DeliveryChannel != "live_push" {
+		t.Fatalf("expected codex-stream push_connected immediately on rebind agent_activity, got %+v (all=%+v)", boundCodex, bindResp.ActiveAgents)
+	}
+
+	select {
+	case raw := <-dataCh:
+		if !strings.Contains(raw, `"method":"notifications/message"`) || !strings.Contains(raw, "Catch-up message sent before rebind") {
+			t.Fatalf("unexpected catch-up SSE frame: %s", raw)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for catch-up message on already-open GET /mcp SSE stream")
+	}
+
+	// 6. Send a second live message to codex-stream -> delivery_mode == "live_push" and arrives on same SSE stream!
+	liveTxt, _ := postMCP(nil, "agent_message", map[string]any{
+		"action":        "send",
+		"from_agent_id": "owner",
+		"to_agent_id":   "codex-stream",
+		"priority":      "urgent",
+		"body":          "Real-time live message after rebind",
+	})
+	var liveSend struct {
+		DeliveryMode string `json:"delivery_mode"`
+	}
+	if err := json.Unmarshal([]byte(liveTxt), &liveSend); err != nil || liveSend.DeliveryMode != "live_push" {
+		t.Fatalf("expected delivery_mode=live_push after rebind, got: %s", liveTxt)
+	}
+
+	select {
+	case raw := <-dataCh:
+		if !strings.Contains(raw, `"method":"notifications/message"`) || !strings.Contains(raw, "Real-time live message after rebind") {
+			t.Fatalf("unexpected live SSE frame: %s", raw)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for live message on rebound GET /mcp SSE stream")
+	}
+
+	// 7. Cancel SSE context -> server runs unsub(), removes rebound sub from both maps, marks codex-stream offline!
+	cancelSSE()
+	_ = sseResp.Body.Close()
+	select {
+	case <-readerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SSE reader goroutine did not exit after cancel")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var afterAgent *coord.AgentSummary
+	for time.Now().Before(deadline) {
+		afterTxt, _ := postMCP(nil, "agent_activity", map[string]any{})
+		var afterResp struct {
+			ActiveAgents []coord.AgentSummary `json:"active_agents"`
+		}
+		if err := json.Unmarshal([]byte(afterTxt), &afterResp); err == nil {
+			for i := range afterResp.ActiveAgents {
+				if afterResp.ActiveAgents[i].AgentID == "codex-stream" {
+					a := afterResp.ActiveAgents[i]
+					afterAgent = &a
+				}
+			}
+		}
+		if afterAgent != nil && !afterAgent.PushConnected && afterAgent.PushStreams == 0 && afterAgent.Status == "offline" && !afterAgent.IsActive {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if afterAgent == nil || afterAgent.PushConnected || afterAgent.PushStreams != 0 || afterAgent.Status != "offline" || afterAgent.IsActive {
+		t.Fatalf("expected codex-stream cleanly offline with 0 streams after SSE disconnect, got %+v", afterAgent)
+	}
+}
+
+func TestMCPStreamableHTTPDeferredBindPreservesReplayControls(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "mem-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	srv := mcpserver.NewMemoryOnly(st, memory.NewService(st))
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	initSession := func() string {
+		t.Helper()
+		initBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"codex-rmcp","version":"1.0"}}}`)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(initBody))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /mcp initialize: %v", err)
+		}
+		_ = resp.Body.Close()
+		sid := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id"))
+		if resp.StatusCode != http.StatusOK || sid == "" {
+			t.Fatalf("initialize failed: status=%d sid=%q", resp.StatusCode, sid)
+		}
+		return sid
+	}
+
+	postMCP := func(headers map[string]string, name string, args map[string]any) string {
+		t.Helper()
+		payload := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      name,
+				"arguments": args,
+			},
+		}
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /mcp %s: %v", name, err)
+		}
+		defer resp.Body.Close()
+		var env struct {
+			Result struct {
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+				IsError bool `json:"isError"`
+			} `json:"result"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+			t.Fatalf("decode %s: %v", name, err)
+		}
+		if env.Result.IsError || len(env.Result.Content) == 0 {
+			t.Fatalf("tool %s failed: %+v", name, env.Result)
+		}
+		return env.Result.Content[0].Text
+	}
+
+	openSSE := func(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, <-chan string, <-chan struct{}) {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		req.Header.Set("Accept", "text/event-stream")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", rawURL, err)
+		}
+		if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+			_ = resp.Body.Close()
+			t.Fatalf("GET %s unexpected status=%d ct=%q", rawURL, resp.StatusCode, resp.Header.Get("Content-Type"))
+		}
+		connectedCh := make(chan string, 1)
+		dataCh := make(chan string, 8)
+		doneCh := make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			sc := bufio.NewScanner(resp.Body)
+			for sc.Scan() {
+				line := sc.Text()
+				if strings.HasPrefix(line, ": connected ") {
+					select {
+					case connectedCh <- line:
+					default:
+					}
+				} else if strings.HasPrefix(line, "data: ") {
+					dataCh <- strings.TrimPrefix(line, "data: ")
+				}
+			}
+		}()
+		select {
+		case <-connectedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for SSE connected line on %s", rawURL)
+		}
+		return resp, dataCh, doneCh
+	}
+
+	// 1. deliver_unread=false skips historical catch-up on deferred bind, does NOT mark
+	//    historical mail delivered, and still delivers subsequent live messages.
+	t.Run("deliver_unread_false", func(t *testing.T) {
+		const agentID = "codex-noreplay"
+		preTxt := postMCP(nil, "agent_message", map[string]any{
+			"action":        "send",
+			"from_agent_id": "owner",
+			"to_agent_id":   agentID,
+			"body":          "Historical unread must NOT replay when deliver_unread=false",
+		})
+		var preMsg coord.MessageRecord
+		if err := json.Unmarshal([]byte(preTxt), &preMsg); err != nil {
+			t.Fatalf("decode preMsg: %v", err)
+		}
+
+		mcpSess := initSession()
+		sseCtx, cancelSSE := context.WithTimeout(context.Background(), 10*time.Second)
+		sseResp, dataCh, doneCh := openSSE(sseCtx, ts.URL+"/mcp?deliver_unread=false", map[string]string{
+			"Mcp-Session-Id": mcpSess,
+		})
+		defer func() {
+			cancelSSE()
+			_ = sseResp.Body.Close()
+			<-doneCh
+		}()
+
+		// Deferred identity bind via POST /mcp agent_activity.
+		postMCP(map[string]string{"Mcp-Session-Id": mcpSess}, "agent_activity", map[string]any{
+			"heartbeat": true,
+			"agent_id":  agentID,
+		})
+
+		// Historical message MUST NOT be replayed onto SSE.
+		select {
+		case unexpected := <-dataCh:
+			t.Fatalf("deliver_unread=false replayed historical message on deferred bind: %s", unexpected)
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		// Historical message MUST NOT be falsely marked delivered in inbox.
+		inboxTxt := postMCP(nil, "agent_message", map[string]any{
+			"action":   "inbox",
+			"agent_id": agentID,
+		})
+		var inbox struct {
+			Messages []coord.MessageRecord `json:"messages"`
+		}
+		if err := json.Unmarshal([]byte(inboxTxt), &inbox); err != nil {
+			t.Fatalf("decode inbox: %v", err)
+		}
+		foundPre := false
+		for _, m := range inbox.Messages {
+			if m.ID == preMsg.ID {
+				foundPre = true
+				if m.DeliveredCount != 0 {
+					t.Fatalf("expected historical message DeliveredCount=0 with deliver_unread=false, got %d", m.DeliveredCount)
+				}
+			}
+		}
+		if !foundPre {
+			t.Fatalf("expected historical message %s in inbox", preMsg.ID)
+		}
+
+		// Subsequent live message MUST still arrive in real time!
+		liveTxt := postMCP(nil, "agent_message", map[string]any{
+			"action":        "send",
+			"from_agent_id": "owner",
+			"to_agent_id":   agentID,
+			"body":          "Fresh live push after deliver_unread=false bind",
+		})
+		var liveMsg coord.MessageRecord
+		if err := json.Unmarshal([]byte(liveTxt), &liveMsg); err != nil || liveMsg.DeliveryMode != "live_push" {
+			t.Fatalf("expected live_push after bind, got: %s", liveTxt)
+		}
+		select {
+		case raw := <-dataCh:
+			if !strings.Contains(raw, "Fresh live push after deliver_unread=false bind") {
+				t.Fatalf("unexpected SSE live frame: %s", raw)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for live message after deliver_unread=false bind")
+		}
+	})
+
+	// 2. Last-Event-ID header and ?after_id= query param both replay ONLY messages
+	//    strictly newer than the cursor across deferred identity binding.
+	for _, tc := range []struct {
+		name      string
+		agentID   string
+		useHeader bool
+	}{
+		{name: "last_event_id_header", agentID: "codex-cursor-hdr", useHeader: true},
+		{name: "after_id_query", agentID: "codex-cursor-qry", useHeader: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m1Txt := postMCP(nil, "agent_message", map[string]any{
+				"action":        "send",
+				"from_agent_id": "owner",
+				"to_agent_id":   tc.agentID,
+				"body":          "Older message at cursor M1",
+			})
+			var m1 coord.MessageRecord
+			if err := json.Unmarshal([]byte(m1Txt), &m1); err != nil {
+				t.Fatalf("decode m1: %v", err)
+			}
+			time.Sleep(2 * time.Millisecond)
+			m2Txt := postMCP(nil, "agent_message", map[string]any{
+				"action":        "send",
+				"from_agent_id": "owner",
+				"to_agent_id":   tc.agentID,
+				"body":          "Newer message strictly after cursor M2",
+			})
+			var m2 coord.MessageRecord
+			if err := json.Unmarshal([]byte(m2Txt), &m2); err != nil {
+				t.Fatalf("decode m2: %v", err)
+			}
+			if m2.ID <= m1.ID {
+				t.Fatalf("expected m2.ID (%s) > m1.ID (%s)", m2.ID, m1.ID)
+			}
+
+			mcpSess := initSession()
+			sseCtx, cancelSSE := context.WithTimeout(context.Background(), 10*time.Second)
+			url := ts.URL + "/mcp"
+			hdrs := map[string]string{"Mcp-Session-Id": mcpSess}
+			if tc.useHeader {
+				hdrs["Last-Event-ID"] = m1.ID
+			} else {
+				url += "?after_id=" + m1.ID
+			}
+			sseResp, dataCh, doneCh := openSSE(sseCtx, url, hdrs)
+			defer func() {
+				cancelSSE()
+				_ = sseResp.Body.Close()
+				<-doneCh
+			}()
+
+			// Deferred bind -> replays ONLY M2, skips M1.
+			postMCP(map[string]string{"Mcp-Session-Id": mcpSess}, "agent_activity", map[string]any{
+				"heartbeat": true,
+				"agent_id":  tc.agentID,
+			})
+
+			select {
+			case raw := <-dataCh:
+				if !strings.Contains(raw, m2.ID) || strings.Contains(raw, m1.ID) {
+					t.Fatalf("expected ONLY m2 (%s) replayed, got: %s", m2.ID, raw)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for m2 replay after cursor")
+			}
+
+			select {
+			case extra := <-dataCh:
+				t.Fatalf("unexpected extra SSE frame (m1 must not replay): %s", extra)
+			case <-time.After(150 * time.Millisecond):
+			}
+
+			// Verify M1 remains undelivered (DeliveredCount==0) while M2 is marked delivered (DeliveredCount==1).
+			inboxTxt := postMCP(nil, "agent_message", map[string]any{
+				"action":   "inbox",
+				"agent_id": tc.agentID,
+			})
+			var inbox struct {
+				Messages []coord.MessageRecord `json:"messages"`
+			}
+			if err := json.Unmarshal([]byte(inboxTxt), &inbox); err != nil {
+				t.Fatalf("decode inbox: %v", err)
+			}
+			var gotM1, gotM2 *coord.MessageRecord
+			for i := range inbox.Messages {
+				switch inbox.Messages[i].ID {
+				case m1.ID:
+					m := inbox.Messages[i]
+					gotM1 = &m
+				case m2.ID:
+					m := inbox.Messages[i]
+					gotM2 = &m
+				}
+			}
+			if gotM1 == nil || gotM1.DeliveredCount != 0 {
+				t.Fatalf("expected skipped M1 DeliveredCount=0, got %+v", gotM1)
+			}
+			if gotM2 == nil || gotM2.DeliveredCount != 1 {
+				t.Fatalf("expected replayed M2 DeliveredCount=1, got %+v", gotM2)
+			}
+		})
+	}
+}
+
+func TestMCPAgentActivityCompactSubagentChildrenDefault(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "mem-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	ctx := context.Background()
+	const parentSess = "11111111-aaaa-4bbb-8ccc-000000000000"
+	histLinks := make([]coord.SubagentLink, 0, 64)
+	for i := 0; i < 64; i++ {
+		if i%2 == 0 {
+			// Session-only hook format (empty AgentID, long role description matching real sessions).
+			histLinks = append(histLinks, coord.SubagentLink{
+				SessionID: fmt.Sprintf("22222222-bbbb-4ccc-8ddd-%012d", i),
+				Role:      fmt.Sprintf("Completed Historical Wave Subagent Worker Role Number %02d — benchmark verification", i),
+			})
+		} else {
+			histLinks = append(histLinks, coord.SubagentLink{
+				SessionID: fmt.Sprintf("22222222-bbbb-4ccc-8ddd-%012d", i),
+				AgentID:   fmt.Sprintf("agy-historical-subagent-worker-%02d", i),
+				Role:      fmt.Sprintf("Completed Historical Wave Subagent Auditor Role Number %02d — contract check", i),
+			})
+		}
+	}
+	if _, err := coordSvc.TouchPresence(ctx, coord.TouchPresenceInput{
+		AgentID:          "agy-coordinator-parent",
+		SessionID:        parentSess,
+		Client:           "antigravity",
+		Repo:             "snissn/treedb-repo-mcp",
+		Status:           "idle",
+		SubagentChildren: histLinks,
+	}); err != nil {
+		t.Fatalf("TouchPresence parent: %v", err)
+	}
+	if _, err := coordSvc.TouchPresence(ctx, coord.TouchPresenceInput{
+		AgentID:         "agy-active-child-65",
+		SessionID:       "33333333-cccc-4ddd-8eee-000000000065",
+		ParentSessionID: parentSess,
+		Client:          "antigravity",
+		Repo:            "snissn/treedb-repo-mcp",
+		Status:          "working",
+	}); err != nil {
+		t.Fatalf("TouchPresence active child: %v", err)
+	}
+
+	srv := mcpserver.NewMemoryOnlyWithCoord(st, memory.NewService(st), coordSvc)
+
+	callActivity := func(args map[string]any) (string, bool) {
+		t.Helper()
+		return callMCPToolRaw(t, srv, "agent_activity", args)
+	}
+	parseParent := func(raw string) coord.AgentSummary {
+		t.Helper()
+		var out struct {
+			ActiveAgents []coord.AgentSummary `json:"active_agents"`
+		}
+		if err := json.Unmarshal([]byte(raw), &out); err != nil {
+			t.Fatalf("unmarshal agent_activity: %v", err)
+		}
+		for _, a := range out.ActiveAgents {
+			if a.AgentID == "agy-coordinator-parent" {
+				return a
+			}
+		}
+		t.Fatalf("parent agent missing from agent_activity: %s", raw)
+		return coord.AgentSummary{}
+	}
+
+	// 1. Default agent_activity: compact (< 4 KB), exact counts 65/1/64, is_active=true, <=1 subagent_children.
+	defTxt, isErr := callActivity(map[string]any{})
+	if isErr {
+		t.Fatalf("default agent_activity error: %s", defTxt)
+	}
+	if len(defTxt) >= 4096 {
+		t.Fatalf("expected default agent_activity < 4096 B, got %d B", len(defTxt))
+	}
+	pDef := parseParent(defTxt)
+	if pDef.SubagentCount != 65 || pDef.ActiveSubagentCount != 1 || pDef.HistoricalSubagentCount != 64 || !pDef.IsActive {
+		t.Fatalf("default agent_activity unexpected parent: %+v", pDef)
+	}
+	if len(pDef.SubagentChildren) > 1 {
+		t.Fatalf("default agent_activity expected <=1 subagent_children, got %d", len(pDef.SubagentChildren))
+	}
+
+	// 2. include_subagent_children="none" and boolean false omit subagent_children while keeping exact counts.
+	for _, val := range []any{"none", false} {
+		noneTxt, isErr := callActivity(map[string]any{"include_subagent_children": val})
+		if isErr {
+			t.Fatalf("include_subagent_children=%v error: %s", val, noneTxt)
+		}
+		if strings.Contains(noneTxt, `"subagent_children"`) {
+			t.Fatalf("include_subagent_children=%v should omit subagent_children key: %s", val, noneTxt)
+		}
+		pNone := parseParent(noneTxt)
+		if pNone.SubagentCount != 65 || pNone.ActiveSubagentCount != 1 || pNone.HistoricalSubagentCount != 64 || !pNone.IsActive {
+			t.Fatalf("include_subagent_children=%v unexpected parent: %+v", val, pNone)
+		}
+	}
+
+	// 3. include_subagent_children="all" and boolean true return all 64 stored links (> 8 KB).
+	for _, val := range []any{"all", true} {
+		allTxt, isErr := callActivity(map[string]any{"include_subagent_children": val})
+		if isErr {
+			t.Fatalf("include_subagent_children=%v error: %s", val, allTxt)
+		}
+		if len(allTxt) <= 8192 {
+			t.Fatalf("include_subagent_children=%v expected > 8192 B with all 64 links, got %d B", val, len(allTxt))
+		}
+		pAll := parseParent(allTxt)
+		if len(pAll.SubagentChildren) != 64 || pAll.SubagentCount != 65 || pAll.ActiveSubagentCount != 1 || pAll.HistoricalSubagentCount != 64 {
+			t.Fatalf("include_subagent_children=%v unexpected parent: len=%d counts=%d/%d/%d",
+				val, len(pAll.SubagentChildren), pAll.SubagentCount, pAll.ActiveSubagentCount, pAll.HistoricalSubagentCount)
+		}
+	}
+
+	// 4. Invalid string value returns clean MCP tool error.
+	if errTxt, isErr := callActivity(map[string]any{"include_subagent_children": "invalid"}); !isErr {
+		t.Fatalf("expected error for invalid include_subagent_children, got: %s", errTxt)
 	}
 }

@@ -2,6 +2,8 @@ package coord
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -394,4 +396,455 @@ func TestTurnStartEndAndSSEDisconnectTransitions(t *testing.T) {
 	}
 }
 
+func TestSessionBoundSubscribeZeroGhostRowsAndDynamicRebind(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
 
+	ctx := context.Background()
+	const mcpSess = "mcp_sess_unbound_001"
+
+	// 1. Subscribe unbound GET /mcp stream (agentID == "") -> zero ghost rows.
+	sub, unsub, err := svc.SubscribeSessionMessages(mcpSess, "", "mcp-sse", mcpSess, "host185", "snissn/gomap")
+	if err != nil {
+		t.Fatalf("SubscribeSessionMessages: %v", err)
+	}
+	if svc.broker.SessionStreamCount(mcpSess) != 1 {
+		t.Fatalf("expected SessionStreamCount=1, got %d", svc.broker.SessionStreamCount(mcpSess))
+	}
+	if snaps := svc.broker.Snapshot(); len(snaps) != 0 {
+		t.Fatalf("expected zero broker snapshots for unbound session stream, got %+v", snaps)
+	}
+	agents, sum := svc.ListActiveAgents(ctx, ActiveAgentsOptions{})
+	if len(agents) != 0 || sum.TotalCount != 0 {
+		t.Fatalf("expected zero ghost rows in ListActiveAgents while unbound, got sum=%+v agents=%+v", sum, agents)
+	}
+
+	// 2. Pre-send message to codex-stream BEFORE rebind -> queued.
+	pendingMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "codex-stream",
+		Repo:        "snissn/gomap",
+		Priority:    "high",
+		Body:        "Pending before rebind",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage pending: %v", err)
+	}
+	if pendingMsg.DeliveryMode != "queued" || pendingMsg.PushedLiveCount != 0 {
+		t.Fatalf("expected queued before rebind, got mode=%q count=%d", pendingMsg.DeliveryMode, pendingMsg.PushedLiveCount)
+	}
+
+	// 3. Dynamically rebind mcpSess -> codex-stream -> presence online + catch-up replay onto sub.Ch.
+	svc.RebindSessionPush(ctx, mcpSess, "codex-stream", mcpSess, "host185", "")
+	if svc.broker.StreamCount("codex-stream") != 1 {
+		t.Fatalf("expected StreamCount(codex-stream)=1 after rebind, got %d", svc.broker.StreamCount("codex-stream"))
+	}
+	select {
+	case got := <-sub.Ch:
+		if got.ID != pendingMsg.ID || got.Body != pendingMsg.Body {
+			t.Fatalf("unexpected catch-up message after rebind: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for catch-up replay after RebindSessionPush")
+	}
+
+	// Calling RebindSessionPush again with the same identity is idempotent (no duplicate catch-up).
+	svc.RebindSessionPush(ctx, mcpSess, "codex-stream", mcpSess, "host185", "")
+	select {
+	case dup := <-sub.Ch:
+		t.Fatalf("unexpected duplicate message on idempotent RebindSessionPush: %+v", dup)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	agents, _ = svc.ListActiveAgents(ctx, ActiveAgentsOptions{})
+	if len(agents) != 1 || agents[0].AgentID != "codex-stream" || !agents[0].PushConnected || !agents[0].IsActive {
+		t.Fatalf("expected codex-stream push_connected & active after rebind, got %+v", agents)
+	}
+
+	// 4. Send a second live message -> arrives live_push on the same stream.
+	liveMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "codex-stream",
+		Repo:        "snissn/gomap",
+		Body:        "Live after rebind",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage live: %v", err)
+	}
+	if liveMsg.DeliveryMode != "live_push" || liveMsg.PushedLiveCount != 1 {
+		t.Fatalf("expected live_push after rebind, got mode=%q count=%d", liveMsg.DeliveryMode, liveMsg.PushedLiveCount)
+	}
+	select {
+	case got := <-sub.Ch:
+		if got.ID != liveMsg.ID {
+			t.Fatalf("expected live message %s, got %+v", liveMsg.ID, got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for live message after rebind")
+	}
+
+	// 5. Rebinding to a new agent moves the stream cleanly from old byAgent bucket to new bucket.
+	svc.RebindSessionPush(ctx, mcpSess, "codex-stream-v2", mcpSess, "host185", "")
+	if svc.broker.StreamCount("codex-stream") != 0 || svc.broker.StreamCount("codex-stream-v2") != 1 {
+		t.Fatalf("expected stream moved to codex-stream-v2, got old=%d new=%d",
+			svc.broker.StreamCount("codex-stream"), svc.broker.StreamCount("codex-stream-v2"))
+	}
+
+	// 6. Unsubscribe cleans BOTH byAgent (using final rebound agent) AND bySession, and marks offline.
+	unsub()
+	if svc.broker.StreamCount("codex-stream-v2") != 0 || svc.broker.SessionStreamCount(mcpSess) != 0 {
+		t.Fatalf("expected both byAgent and bySession empty after unsub, got agent=%d session=%d",
+			svc.broker.StreamCount("codex-stream-v2"), svc.broker.SessionStreamCount(mcpSess))
+	}
+	agents, _ = svc.ListActiveAgents(ctx, ActiveAgentsOptions{})
+	var foundV2 *AgentSummary
+	for i := range agents {
+		if agents[i].AgentID == "codex-stream-v2" {
+			foundV2 = &agents[i]
+			break
+		}
+		for _, al := range agents[i].AliasIDs {
+			if al == "codex-stream-v2" {
+				foundV2 = &agents[i]
+				break
+			}
+		}
+	}
+	if foundV2 == nil || foundV2.PushConnected || foundV2.IsActive || foundV2.Status != "offline" {
+		t.Fatalf("expected codex-stream-v2 offline and inactive after unsub, got %+v (all=%+v)", foundV2, agents)
+	}
+}
+
+func TestSessionRebindAndUnsubscribeConcurrentRace(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+
+	ctx := context.Background()
+	const workers = 16
+	for i := 0; i < workers; i++ {
+		_, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "owner",
+			ToAgentID:   fmt.Sprintf("race-agent-%d", i),
+			Body:        "queued catch-up payload",
+		})
+		if err != nil {
+			t.Fatalf("seed message %d: %v", i, err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		i := i
+		mcpSess := fmt.Sprintf("mcp_race_%02d", i)
+		aid := fmt.Sprintf("race-agent-%d", i)
+		sub, unsub, err := svc.SubscribeSessionMessages(mcpSess, "", "mcp-sse", mcpSess, "host1", "")
+		if err != nil {
+			t.Fatalf("SubscribeSessionMessages %d: %v", i, err)
+		}
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			for range sub.Ch {
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			svc.RebindSessionPush(ctx, mcpSess, aid, mcpSess, "host1", "")
+			_, _ = svc.SendMessage(ctx, SendMessageInput{
+				FromAgentID: "owner",
+				ToAgentID:   aid,
+				Body:        "live race msg",
+			})
+			_ = svc.broker.Snapshot()
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Duration(i%5) * time.Millisecond)
+			unsub()
+		}()
+	}
+	wg.Wait()
+
+	for i := 0; i < workers; i++ {
+		mcpSess := fmt.Sprintf("mcp_race_%02d", i)
+		aid := fmt.Sprintf("race-agent-%d", i)
+		if got := svc.broker.StreamCount(aid); got != 0 {
+			t.Fatalf("leaked byAgent subscription for %s: %d", aid, got)
+		}
+		if got := svc.broker.SessionStreamCount(mcpSess); got != 0 {
+			t.Fatalf("leaked bySession subscription for %s: %d", mcpSess, got)
+		}
+	}
+}
+
+func TestTryDeliverToSubscriptionRejectsStaleBindGen(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+
+	const mcpSess = "mcp_bindgen_001"
+	sub, unsub, err := svc.SubscribeSessionMessages(mcpSess, "", "mcp-sse", mcpSess, "host1", "")
+	if err != nil {
+		t.Fatalf("SubscribeSessionMessages: %v", err)
+	}
+	defer unsub()
+
+	// Rebind 1: unbound -> agent-a (BindGen becomes 1).
+	r1 := svc.broker.RebindSession(mcpSess, "agent-a", mcpSess, "host1", "")
+	if len(r1) != 1 || r1[0].BindGen != 1 || r1[0].AgentLower != "agent-a" {
+		t.Fatalf("expected BindGen=1 for agent-a, got %+v", r1)
+	}
+
+	// Rebind 2 (concurrent rebind): agent-a -> agent-b (BindGen becomes 2).
+	r2 := svc.broker.RebindSession(mcpSess, "agent-b", mcpSess, "host1", "")
+	if len(r2) != 1 || r2[0].BindGen != 2 || r2[0].AgentLower != "agent-b" {
+		t.Fatalf("expected BindGen=2 for agent-b, got %+v", r2)
+	}
+
+	// Stale catch-up from Rebind 1 (expectedBindGen=1) MUST be rejected and NOT enqueued.
+	if ok := svc.broker.TryDeliverToSubscription(
+		r1[0].MCPSessionLower,
+		r1[0].AgentLower,
+		r1[0].ID,
+		r1[0].BindGen,
+		MessageRecord{ID: "msg_stale_a", Body: "for agent-a only"},
+	); ok {
+		t.Fatal("expected TryDeliverToSubscription to reject stale BindGen=1 after rebind to BindGen=2")
+	}
+	// Mismatched agentLower with current BindGen MUST also be rejected.
+	if ok := svc.broker.TryDeliverToSubscription(
+		r2[0].MCPSessionLower,
+		"agent-a",
+		r2[0].ID,
+		r2[0].BindGen,
+		MessageRecord{ID: "msg_wrong_agent", Body: "wrong agent"},
+	); ok {
+		t.Fatal("expected TryDeliverToSubscription to reject mismatched agentLower")
+	}
+	select {
+	case leaked := <-sub.Ch:
+		t.Fatalf("stale/mismatched message leaked onto rebound sub.Ch: %+v", leaked)
+	default:
+	}
+
+	// Current BindGen=2 + agent-b succeeds and delivers onto sub.Ch.
+	if ok := svc.broker.TryDeliverToSubscription(
+		r2[0].MCPSessionLower,
+		r2[0].AgentLower,
+		r2[0].ID,
+		r2[0].BindGen,
+		MessageRecord{ID: "msg_fresh_b", Body: "for agent-b"},
+	); !ok {
+		t.Fatal("expected TryDeliverToSubscription with matching BindGen=2 to succeed")
+	}
+	select {
+	case got := <-sub.Ch:
+		if got.ID != "msg_fresh_b" {
+			t.Fatalf("expected msg_fresh_b, got %+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out reading msg_fresh_b from sub.Ch")
+	}
+}
+
+func TestRebindSessionPushVersionedRejectsOutOfOrderBindSeq(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+
+	ctx := context.Background()
+	const mcpSess = "mcp_order_001"
+
+	// Seed an unread message for agent-older before rebind.
+	olderMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "agent-older",
+		Body:        "stale mail for agent-older",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage older: %v", err)
+	}
+
+	sub, unsub, err := svc.SubscribeSessionMessages(mcpSess, "", "mcp-sse", mcpSess, "host1", "")
+	if err != nil {
+		t.Fatalf("SubscribeSessionMessages: %v", err)
+	}
+	defer unsub()
+
+	// Newer binding (bindSeq=2 -> agent-newer) arrives at broker first.
+	svc.RebindSessionPushVersioned(ctx, mcpSess, "agent-newer", mcpSess, "host1", "", 2)
+	if svc.broker.StreamCount("agent-newer") != 1 || svc.broker.StreamCount("agent-older") != 0 {
+		t.Fatalf("expected stream bound to agent-newer at bindSeq=2, got newer=%d older=%d",
+			svc.broker.StreamCount("agent-newer"), svc.broker.StreamCount("agent-older"))
+	}
+
+	// Out-of-order older binding (bindSeq=1 -> agent-older) arrives late -> MUST be rejected!
+	svc.RebindSessionPushVersioned(ctx, mcpSess, "agent-older", mcpSess, "host1", "", 1)
+	if svc.broker.StreamCount("agent-newer") != 1 || svc.broker.StreamCount("agent-older") != 0 {
+		t.Fatalf("stale bindSeq=1 clobbered bindSeq=2: newer=%d older=%d",
+			svc.broker.StreamCount("agent-newer"), svc.broker.StreamCount("agent-older"))
+	}
+	select {
+	case leaked := <-sub.Ch:
+		t.Fatalf("stale bindSeq=1 replayed agent-older mail onto agent-newer stream: %+v", leaked)
+	case <-time.After(50 * time.Millisecond):
+	}
+	olderInbox, err := svc.Inbox(ctx, InboxOptions{AgentID: "agent-older"})
+	if err != nil || len(olderInbox.Messages) != 1 || olderInbox.Messages[0].ID != olderMsg.ID || olderInbox.Messages[0].DeliveredCount != 0 {
+		t.Fatalf("stale bindSeq=1 should leave olderMsg undelivered, got err=%v inbox=%+v", err, olderInbox)
+	}
+
+	// Live message to agent-newer still pushes onto sub.Ch.
+	newerLive, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "agent-newer",
+		Body:        "live for agent-newer",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage newer: %v", err)
+	}
+	select {
+	case got := <-sub.Ch:
+		if got.ID != newerLive.ID {
+			t.Fatalf("expected %s, got %+v", newerLive.ID, got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for live message to agent-newer")
+	}
+
+	// Strictly newer bindSeq=3 -> agent-newest IS accepted.
+	svc.RebindSessionPushVersioned(ctx, mcpSess, "agent-newest", mcpSess, "host1", "", 3)
+	if svc.broker.StreamCount("agent-newest") != 1 || svc.broker.StreamCount("agent-newer") != 0 {
+		t.Fatalf("expected bindSeq=3 to rebind to agent-newest, got newest=%d newer=%d",
+			svc.broker.StreamCount("agent-newest"), svc.broker.StreamCount("agent-newer"))
+	}
+}
+
+func TestSubscriptionMatchesBindGen(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+
+	const mcpSess = "mcp_matchgen_001"
+	sub, unsub, err := svc.SubscribeSessionWithOptions(SubscribeSessionOptions{
+		MCPSessionID:  mcpSess,
+		AgentID:       "agent-init",
+		Transport:     "mcp-sse",
+		SessionID:     mcpSess,
+		Host:          "host1",
+		ServerBindSeq: 1,
+	})
+	if err != nil {
+		t.Fatalf("SubscribeSessionWithOptions: %v", err)
+	}
+
+	// Initially matches BindGen=0 for agent-init, rejects wrong agent or BindGen=1.
+	if !svc.SubscriptionMatchesBindGen(mcpSess, "agent-init", sub.ID, 0) {
+		t.Fatal("expected SubscriptionMatchesBindGen=true for agent-init at BindGen=0 before rebind")
+	}
+	if svc.SubscriptionMatchesBindGen(mcpSess, "agent-other", sub.ID, 0) {
+		t.Fatal("expected SubscriptionMatchesBindGen=false for mismatched agent")
+	}
+	if svc.SubscriptionMatchesBindGen(mcpSess, "agent-init", sub.ID, 1) {
+		t.Fatal("expected SubscriptionMatchesBindGen=false for future BindGen=1")
+	}
+
+	// Immediately after RebindSessionVersioned -> BindGen increments to 1, so BindGen=0 returns false!
+	rebound := svc.broker.RebindSessionVersioned(mcpSess, "agent-rebound", mcpSess, "host1", "", 2)
+	if len(rebound) != 1 || rebound[0].BindGen != 1 {
+		t.Fatalf("expected rebound BindGen=1, got %+v", rebound)
+	}
+	if svc.SubscriptionMatchesBindGen(mcpSess, "agent-init", sub.ID, 0) {
+		t.Fatal("expected SubscriptionMatchesBindGen=false for old agent-init at BindGen=0 after rebind")
+	}
+	if !svc.SubscriptionMatchesBindGen(mcpSess, "agent-rebound", sub.ID, 1) {
+		t.Fatal("expected SubscriptionMatchesBindGen=true for agent-rebound at BindGen=1")
+	}
+
+	// After unsub(), SubscriptionMatchesBindGen returns false.
+	unsub()
+	if svc.SubscriptionMatchesBindGen(mcpSess, "agent-rebound", sub.ID, 1) {
+		t.Fatal("expected SubscriptionMatchesBindGen=false after unsub")
+	}
+}
+
+func TestRebindDrainsBufferedMessagesAndFiltersPoppedStaleMail(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+
+	ctx := context.Background()
+	const mcpSess = "mcp_drain_001"
+
+	sub, unsub, err := svc.SubscribeSessionMessages(mcpSess, "", "mcp-sse", mcpSess, "host1", "")
+	if err != nil {
+		t.Fatalf("SubscribeSessionMessages: %v", err)
+	}
+	defer unsub()
+
+	// 1. Bind stream to agent-a and send a live message that stays buffered on sub.Ch.
+	svc.RebindSessionPushVersioned(ctx, mcpSess, "agent-a", mcpSess, "host1", "", 1)
+	msgForA, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "agent-a",
+		Body:        "buffered mail for agent-a",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage for agent-a: %v", err)
+	}
+	if len(sub.Ch) != 1 {
+		t.Fatalf("expected 1 buffered message for agent-a on sub.Ch before rebind, got %d", len(sub.Ch))
+	}
+	if !svc.SubscriptionAcceptsMessage(mcpSess, "", sub.ID, msgForA) {
+		t.Fatal("expected SubscriptionAcceptsMessage=true for agent-a while bound to agent-a")
+	}
+
+	// 2. Rebind the stream to agent-b -> must drain agent-a's buffered message from sub.Ch!
+	rebound := svc.broker.RebindSessionVersioned(mcpSess, "agent-b", mcpSess, "host1", "", 2)
+	if len(rebound) != 1 || rebound[0].AgentLower != "agent-b" {
+		t.Fatalf("expected rebound to agent-b, got %+v", rebound)
+	}
+	if got := len(sub.Ch); got != 0 {
+		t.Fatalf("expected sub.Ch drained to 0 after rebinding agent-a -> agent-b, got %d", got)
+	}
+
+	// 3. Even if msgForA had been popped right before rebind, SubscriptionAcceptsMessage
+	//    rejects msgForA and accepts msgForB!
+	if svc.SubscriptionAcceptsMessage(mcpSess, "", sub.ID, msgForA) {
+		t.Fatal("expected SubscriptionAcceptsMessage=false for superseded agent-a message after rebind to agent-b")
+	}
+	msgForB := MessageRecord{
+		ID:          "msg_for_b",
+		FromAgentID: "owner",
+		ToAgentID:   "agent-b",
+		Body:        "fresh mail for agent-b",
+	}
+	if !svc.SubscriptionAcceptsMessage(mcpSess, "", sub.ID, msgForB) {
+		t.Fatal("expected SubscriptionAcceptsMessage=true for agent-b message after rebind to agent-b")
+	}
+
+	// 4. Also verify RebindSessionPushVersioned (which persists presence for agent-b on mcpSess)
+	//    still rejects msgForA via superseded tracking and accepts live mail for agent-b.
+	svc.RebindSessionPushVersioned(ctx, mcpSess, "agent-b", mcpSess, "host1", "", 3)
+	if svc.SubscriptionAcceptsMessage(mcpSess, "", sub.ID, msgForA) {
+		t.Fatal("expected SubscriptionAcceptsMessage=false for superseded agent-a even after agent-b presence persisted on same mcpSess")
+	}
+	liveForB, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "agent-b",
+		Body:        "live for agent-b",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage for agent-b: %v", err)
+	}
+	select {
+	case got := <-sub.Ch:
+		if got.ID != liveForB.ID || !svc.SubscriptionAcceptsMessage(mcpSess, "", sub.ID, got) {
+			t.Fatalf("expected accepted live message for agent-b (%s), got %+v", liveForB.ID, got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for agent-b live message")
+	}
+}

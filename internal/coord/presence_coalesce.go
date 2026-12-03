@@ -291,9 +291,11 @@ func coalesceAgentsBySession(byAgent map[string]*AgentSummary) []*AgentSummary {
 }
 
 // resolveSubagentLinks resolves parent <-> child relationships across coalesced
-// agents, propagates roles from parent transcripts onto child rows, and keeps
-// parents with active subagents visible in Active Now.
-func resolveSubagentLinks(agents []*AgentSummary) {
+// agents, propagates roles from parent transcripts onto child rows, computes
+// deduplicated total/active/historical subagent counts, keeps parents with
+// active subagents visible in Active Now, and optionally compacts each parent's
+// SubagentChildren slice according to includeChildren (""/"all" | "active_only" | "none").
+func resolveSubagentLinks(agents []*AgentSummary, includeChildren string) {
 	bySession := make(map[string]*AgentSummary, len(agents))
 	byID := make(map[string]*AgentSummary, len(agents)*2)
 	for _, a := range agents {
@@ -303,10 +305,28 @@ func resolveSubagentLinks(agents []*AgentSummary) {
 		if sid := strings.ToLower(strings.TrimSpace(a.SessionID)); sid != "" {
 			bySession[sid] = a
 		}
-		byID[strings.ToLower(strings.TrimSpace(a.AgentID))] = a
-		for _, al := range a.AliasIDs {
-			byID[strings.ToLower(strings.TrimSpace(al))] = a
+		if aid := strings.ToLower(strings.TrimSpace(a.AgentID)); aid != "" {
+			byID[aid] = a
 		}
+		for _, al := range a.AliasIDs {
+			if alLow := strings.ToLower(strings.TrimSpace(al)); alLow != "" {
+				byID[alLow] = a
+			}
+		}
+	}
+
+	matchLinkChild := func(parent *AgentSummary, ch SubagentLink) *AgentSummary {
+		var child *AgentSummary
+		if sid := strings.ToLower(strings.TrimSpace(ch.SessionID)); sid != "" {
+			child = bySession[sid]
+		}
+		if child == nil && ch.AgentID != "" {
+			child = byID[strings.ToLower(strings.TrimSpace(ch.AgentID))]
+		}
+		if child == parent {
+			return nil
+		}
+		return child
 	}
 
 	// 1. Propagate parent -> child hints declared in parent.SubagentChildren.
@@ -315,14 +335,8 @@ func resolveSubagentLinks(agents []*AgentSummary) {
 			continue
 		}
 		for _, ch := range parent.SubagentChildren {
-			var child *AgentSummary
-			if sid := strings.ToLower(strings.TrimSpace(ch.SessionID)); sid != "" {
-				child = bySession[sid]
-			}
-			if child == nil && ch.AgentID != "" {
-				child = byID[strings.ToLower(strings.TrimSpace(ch.AgentID))]
-			}
-			if child == nil || child == parent {
+			child := matchLinkChild(parent, ch)
+			if child == nil {
 				continue
 			}
 			if child.ParentSessionID == "" && parent.SessionID != "" {
@@ -338,7 +352,9 @@ func resolveSubagentLinks(agents []*AgentSummary) {
 	}
 
 	// 2. Resolve ParentAgentID from ParentSessionID (e.g. Codex parent_thread_id)
-	//    and count children per parent.
+	//    and build the deduplicated set of live child AgentSummary rows per parent.
+	liveChildren := make(map[*AgentSummary]map[*AgentSummary]struct{}, len(agents))
+	childParent := make(map[*AgentSummary]*AgentSummary, len(agents))
 	for _, child := range agents {
 		if child == nil {
 			continue
@@ -357,19 +373,91 @@ func resolveSubagentLinks(agents []*AgentSummary) {
 		if child.ParentSessionID == "" && parent.SessionID != "" {
 			child.ParentSessionID = parent.SessionID
 		}
-		parent.SubagentCount++
-		if child.IsActive {
-			parent.ActiveSubagentCount++
+		set := liveChildren[parent]
+		if set == nil {
+			set = make(map[*AgentSummary]struct{}, 2)
+			liveChildren[parent] = set
 		}
+		set[child] = struct{}{}
+		childParent[child] = parent
 	}
 
-	// 3. Keep any parent with an active child subagent in Active Now.
+	// 3. Compute deduplicated total, active, and historical subagent counts per
+	//    parent across live child rows and stored SubagentChildren links.
+	for _, parent := range agents {
+		if parent == nil {
+			continue
+		}
+		live := liveChildren[parent]
+		var histKeys map[string]struct{}
+		for _, ch := range parent.SubagentChildren {
+			if child := matchLinkChild(parent, ch); child != nil {
+				if childParent[child] == nil {
+					if live == nil {
+						live = make(map[*AgentSummary]struct{}, 2)
+						liveChildren[parent] = live
+					}
+					live[child] = struct{}{}
+					childParent[child] = parent
+				}
+				continue
+			}
+			key := ""
+			if sid := strings.ToLower(strings.TrimSpace(ch.SessionID)); sid != "" {
+				key = "sid:" + sid
+			} else if aid := strings.ToLower(strings.TrimSpace(ch.AgentID)); aid != "" {
+				key = "aid:" + aid
+			}
+			if key == "" {
+				continue
+			}
+			if histKeys == nil {
+				histKeys = make(map[string]struct{}, len(parent.SubagentChildren))
+			}
+			histKeys[key] = struct{}{}
+		}
+		total := len(live) + len(histKeys)
+		active := 0
+		for child := range live {
+			if child.IsActive {
+				active++
+			}
+		}
+		parent.SubagentCount = total
+		parent.ActiveSubagentCount = active
+		parent.HistoricalSubagentCount = total - active
+	}
+
+	// 4. Keep any parent with an active child subagent in Active Now (before pruning).
 	for _, parent := range agents {
 		if parent != nil && parent.ActiveSubagentCount > 0 && !parent.IsActive {
 			parent.IsActive = true
 			if parent.State == "inactive" || parent.State == "offline" {
 				parent.State = "active"
 			}
+		}
+	}
+
+	// 5. Filter SubagentChildren payload per includeChildren mode.
+	switch strings.ToLower(strings.TrimSpace(includeChildren)) {
+	case "none":
+		for _, parent := range agents {
+			if parent != nil {
+				parent.SubagentChildren = nil
+			}
+		}
+	case "active_only":
+		for _, parent := range agents {
+			if parent == nil || len(parent.SubagentChildren) == 0 {
+				continue
+			}
+			var activeLinks []SubagentLink
+			for _, ch := range parent.SubagentChildren {
+				if child := matchLinkChild(parent, ch); child != nil && child.IsActive {
+					activeLinks = append(activeLinks, ch)
+				}
+			}
+			parent.SubagentChildren = activeLinks
 		}
 	}
 }
