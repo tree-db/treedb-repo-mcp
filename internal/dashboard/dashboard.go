@@ -127,30 +127,80 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 	scanCtx, cancel := context.WithTimeout(context.Background(), scanTimeout)
 	defer cancel()
 
-	var dbs []telemetry.DBStorageHygiene
+	var tasks []func(context.Context) telemetry.DBStorageHygiene
 	if h.md != nil {
-		if cs := h.md.ControlStore(); cs != nil && scanCtx.Err() == nil {
-			dbs = append(dbs, cs.InspectStorageHygiene(scanCtx))
+		if cs := h.md.ControlStore(); cs != nil {
+			c := cs
+			tasks = append(tasks, func(tctx context.Context) telemetry.DBStorageHygiene {
+				return c.InspectStorageHygiene(tctx)
+			})
 		}
-		if gs := h.md.GlobalStore(); gs != nil && scanCtx.Err() == nil {
-			dbs = append(dbs, telemetry.InspectStoreStorageHygiene(scanCtx, "global-memory", gs))
+		if gs := h.md.GlobalStore(); gs != nil {
+			g := gs
+			tasks = append(tasks, func(tctx context.Context) telemetry.DBStorageHygiene {
+				return telemetry.InspectStoreStorageHygiene(tctx, "global-memory", g)
+			})
 		}
 		for _, mr := range h.md.Repos() {
-			if scanCtx.Err() != nil {
-				break
-			}
 			if mr == nil {
 				continue
 			}
+			repoName := mr.Name
 			if st := mr.ActiveStore(); st != nil {
-				dbs = append(dbs, telemetry.InspectStoreStorageHygiene(scanCtx, mr.Name, st))
+				s := st
+				tasks = append(tasks, func(tctx context.Context) telemetry.DBStorageHygiene {
+					return telemetry.InspectStoreStorageHygiene(tctx, repoName, s)
+				})
 			} else {
 				cfg := mr.ActiveConfig()
 				if strings.TrimSpace(cfg.DataDir) != "" {
-					dbs = append(dbs, telemetry.InspectDirStorageHygieneContext(scanCtx, mr.Name, cfg.DataDir, cfg.DBDir()))
+					dataDir := cfg.DataDir
+					dbDir := cfg.DBDir()
+					tasks = append(tasks, func(tctx context.Context) telemetry.DBStorageHygiene {
+						return telemetry.InspectDirStorageHygieneContext(tctx, repoName, dataDir, dbDir)
+					})
 				}
 			}
 		}
+	}
+
+	dbs := make([]telemetry.DBStorageHygiene, len(tasks))
+	if len(tasks) > 0 {
+		// Isolate per-DB scan deadlines when the fleet budget is >= 2s so one
+		// slow/syncing repository cannot starve the rest of the fleet into an
+		// empty 0-byte report, while preserving tight timeout unit tests.
+		perDBTimeout := scanTimeout
+		if scanTimeout >= 2*time.Second {
+			half := scanTimeout / 2
+			if half < 8*time.Second {
+				half = 8 * time.Second
+			}
+			if half < perDBTimeout {
+				perDBTimeout = half
+			}
+		}
+		workers := 4
+		if len(tasks) < workers {
+			workers = len(tasks)
+		}
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(tasks) || scanCtx.Err() != nil {
+						return
+					}
+					dbCtx, dbCancel := context.WithTimeout(scanCtx, perDBTimeout)
+					dbs[idx] = tasks[idx](dbCtx)
+					dbCancel()
+				}
+			}()
+		}
+		wg.Wait()
 	}
 
 	if scanCtx.Err() != nil {
