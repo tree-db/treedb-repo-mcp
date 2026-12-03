@@ -174,8 +174,9 @@ func (r SyncStateRecord) MatchesEmbedding(e config.EmbeddingConfig) bool {
 }
 
 type openOptions struct {
-	ReadOnly bool
-	BulkSync bool
+	ReadOnly       bool
+	BulkSync       bool
+	RemoteSegments []treedb.RemoteValueLogSegment
 }
 
 func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync bool) treedb.Options {
@@ -214,6 +215,16 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 	return openWithOptions(cfg, openOptions{ReadOnly: readOnly})
 }
 
+// OpenReadOnlyWithRemoteSegments opens the TreeDB store in read-only mode using
+// caller-supplied remote value-log and leaf-log segments (e.g. HTTP Range
+// readers) so only index.db and small metadata files are required on local disk.
+func OpenReadOnlyWithRemoteSegments(cfg config.Config, remoteSegments []treedb.RemoteValueLogSegment) (*Store, error) {
+	return openWithOptions(cfg, openOptions{
+		ReadOnly:       true,
+		RemoteSegments: remoteSegments,
+	})
+}
+
 // OpenForSync opens (or initializes) the TreeDB store in read-write mode with
 // bounded memtable and read-cache footprints tuned for bulk one-shot syncs.
 func OpenForSync(cfg config.Config) (*Store, error) {
@@ -247,6 +258,9 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 		}
 		opts.ValueLog.GroupedFrameCacheEntries = 8192
 		opts.ValueLog.GroupedFrameCacheMaxBytes = 128 << 20
+		if len(openOpts.RemoteSegments) > 0 {
+			opts.ValueLog.RemoteSegments = append([]treedb.RemoteValueLogSegment(nil), openOpts.RemoteSegments...)
+		}
 		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			return nil, fmt.Errorf("open treedb read-only %q: %w", dbDir, err)

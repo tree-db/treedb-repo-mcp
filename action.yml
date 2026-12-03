@@ -42,6 +42,10 @@ inputs:
     description: "Upload pack/snapshot archive and manifest to GitHub Release (set false on PRs)"
     required: false
     default: "true"
+  publish-remote-range:
+    description: "In physical mode, also emit and upload the tiny index-only archive (treedb-index-meta-*.tar.zst) and per-segment .log assets so clients can query via --remote-range over HTTP Range without downloading the full pack"
+    required: false
+    default: "false"
   treedb-bin:
     description: "Optional path to prebuilt treedb-repo-mcp binary (if empty, builds from source when Go is present or installs latest release)"
     required: false
@@ -187,6 +191,7 @@ runs:
         EMBED_URL: ${{ inputs.embed-url }}
         EMBED_API_KEY_ENV: ${{ inputs.embed-api-key-env }}
         INCLUDE_GITHUB: ${{ inputs.include-github }}
+        PUBLISH_REMOTE_RANGE: ${{ inputs.publish-remote-range }}
       run: |
         set -euo pipefail
         DATA_DIR="${RUNNER_TEMP}/treedb-ci-data"
@@ -223,6 +228,9 @@ runs:
             fi
             if [ "$INCLUDE_GITHUB" = "true" ]; then
               ARGS+=(--include-github=true)
+            fi
+            if [ "${PUBLISH_REMOTE_RANGE:-false}" = "true" ]; then
+              ARGS+=(--emit-remote-layout=true)
             fi
 
             "$TREEDB_BIN" "${ARGS[@]}" | tee "$OUT_DIR/pack-stdout.json"
@@ -304,6 +312,7 @@ runs:
         PACK_FORMAT: ${{ steps.snapshot.outputs.pack_format }}
         EMBED_PRESET: ${{ inputs.embed-preset }}
         INPUT_RETAIN_ASSETS: ${{ inputs.retain-assets }}
+        PUBLISH_REMOTE_RANGE: ${{ inputs.publish-remote-range }}
         MANIFEST: ${{ steps.snapshot.outputs.manifest_path }}
         ARCHIVE: ${{ steps.snapshot.outputs.archive_path }}
         CHECKSUM: ${{ steps.snapshot.outputs.checksum_path }}
@@ -322,7 +331,18 @@ runs:
           # Non-clobbering publish order:
           # 1. Upload SHA-versioned archive + generation-specific checksum sidecar first (--clobber keeps same-SHA reruns idempotent without touching older SHA generations).
           gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE_CHECKSUM" --clobber
-          # 2. Flip treedb-index-manifest.json once both generation-versioned assets are live.
+          if [ "${PUBLISH_REMOTE_RANGE:-false}" = "true" ]; then
+            OUT_DIR="$(dirname "$ARCHIVE")"
+            EXTRA_ASSETS=()
+            while IFS= read -r EXTRA_NAME; do
+              [ -n "$EXTRA_NAME" ] || continue
+              EXTRA_ASSETS+=("$OUT_DIR/$EXTRA_NAME")
+            done < <(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print("\n".join(([m["remote_index_archive_name"]] if m.get("remote_index_archive_name") else []) + [s["asset_name"] for s in (m.get("remote_segments") or []) if s.get("asset_name")]))' "$MANIFEST")
+            if [ "${#EXTRA_ASSETS[@]}" -gt 0 ]; then
+              gh release upload "$TAG" "${EXTRA_ASSETS[@]}" --clobber
+            fi
+          fi
+          # 2. Flip treedb-index-manifest.json once all generation-versioned assets are live.
           gh release upload "$TAG" "$MANIFEST" --clobber
           # 3. Update the convenience treedb-index.sha256 sidecar after the manifest flip (in-flight readers resolve their generation-specific .tar.zst.sha256).
           gh release upload "$TAG" "$CHECKSUM" --clobber
@@ -343,6 +363,7 @@ runs:
         archives = [
             a for a in raw_assets
             if a["name"].startswith("treedb-index-")
+            and not a["name"].startswith("treedb-index-meta-")
             and a["name"].endswith(".tar.zst")
             and a["name"] != current
         ]
@@ -351,12 +372,24 @@ runs:
             reverse=True,
         )
         keep_others = max(0, retain - 1)
+        def stem_of(arch_name):
+            return arch_name[len("treedb-index-"):-len(".tar.zst")]
+        retained_stems = {stem_of(current)} | {stem_of(a["name"]) for a in archives[:keep_others]}
         for a in archives[keep_others:]:
             name = a["name"]
             print(name)
             cs_name = name + ".sha256"
             if cs_name in all_names:
                 print(cs_name)
+        for a in raw_assets:
+            name = a["name"]
+            if name.startswith("treedb-index-meta-") and name.endswith(".tar.zst"):
+                st = name[len("treedb-index-meta-"):-len(".tar.zst")]
+                if st not in retained_stems:
+                    print(name)
+            elif name.startswith("treedb-seg-") and name.endswith(".log"):
+                if not any(name.startswith("treedb-seg-" + st + "-") for st in retained_stems):
+                    print(name)
         ' "$ARCHIVE_NAME" "$RETAIN")"
           while IFS= read -r NAME; do
             [ -n "$NAME" ] || continue

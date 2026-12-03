@@ -39,34 +39,60 @@ type FileEntry struct {
 	SHA256 string `json:"sha256"`
 }
 
+// RemoteSegmentEntry describes one individually addressable leaf_vlog or
+// value_vlog segment asset published alongside the index-only archive for HTTP
+// Range reads.
+type RemoteSegmentEntry struct {
+	Path      string `json:"path"`
+	AssetName string `json:"asset_name"`
+	Bytes     int64  `json:"bytes"`
+	SHA256    string `json:"sha256"`
+}
+
+// IsRemoteValueLogPath reports whether archivePath (e.g.
+// "treedb/leaf_vlog/value-l255-000001.log" or
+// "treedb/value_vlog/value-l0-000001.log") is an immutable value-log or
+// leaf-log segment eligible for on-demand HTTP Range fetching.
+func IsRemoteValueLogPath(archivePath string) bool {
+	p := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(archivePath), "\\", "/")), "./")
+	if !strings.HasSuffix(p, ".log") {
+		return false
+	}
+	return strings.HasPrefix(p, "treedb/leaf_vlog/") || strings.HasPrefix(p, "treedb/value_vlog/")
+}
+
 // Manifest describes a portable, SHA-256-verified physical TreeDB release pack.
 type Manifest struct {
-	FormatVersion          int         `json:"format_version"`
-	PackKind               string      `json:"pack_kind"`
-	SchemaVersion          int         `json:"schema_version"`
-	TreeDBRepoMCPVersion   string      `json:"treedb_repo_mcp_version,omitempty"`
-	GoMapModuleVersion     string      `json:"gomap_module_version,omitempty"`
-	Repo                   string      `json:"repo,omitempty"`
-	GitRef                 string      `json:"git_ref,omitempty"`
-	Tag                    string      `json:"tag,omitempty"`
-	IndexedSHA             string      `json:"indexed_sha,omitempty"`
-	BuiltAt                string      `json:"built_at"`
-	DurabilityProfile      string      `json:"durability_profile,omitempty"`
-	WALExcluded            bool        `json:"wal_excluded"`
-	IndexOuterLeavesInVLog bool        `json:"index_outer_leaves_in_vlog"`
-	FilesIndexed           int         `json:"files_indexed,omitempty"`
-	ChunksIndexed          int         `json:"chunks_indexed,omitempty"`
-	SymbolsIndexed         int         `json:"symbols_indexed,omitempty"`
-	EmbedPreset            string      `json:"embed_preset,omitempty"`
-	EmbedProvider          string      `json:"embed_provider,omitempty"`
-	EmbedModel             string      `json:"embed_model,omitempty"`
-	EmbedDims              int         `json:"embed_dims,omitempty"`
-	EmbedFingerprint       string      `json:"embed_fingerprint,omitempty"`
-	ArchiveName            string      `json:"archive_name"`
-	ArchiveSHA256          string      `json:"archive_sha256,omitempty"`
-	ArchiveBytes           int64       `json:"archive_bytes,omitempty"`
-	UnpackedBytes          int64       `json:"unpacked_bytes"`
-	Files                  []FileEntry `json:"files"`
+	FormatVersion            int                  `json:"format_version"`
+	PackKind                 string               `json:"pack_kind"`
+	SchemaVersion            int                  `json:"schema_version"`
+	TreeDBRepoMCPVersion     string               `json:"treedb_repo_mcp_version,omitempty"`
+	GoMapModuleVersion       string               `json:"gomap_module_version,omitempty"`
+	Repo                     string               `json:"repo,omitempty"`
+	GitRef                   string               `json:"git_ref,omitempty"`
+	Tag                      string               `json:"tag,omitempty"`
+	IndexedSHA               string               `json:"indexed_sha,omitempty"`
+	BuiltAt                  string               `json:"built_at"`
+	DurabilityProfile        string               `json:"durability_profile,omitempty"`
+	WALExcluded              bool                 `json:"wal_excluded"`
+	IndexOuterLeavesInVLog   bool                 `json:"index_outer_leaves_in_vlog"`
+	FilesIndexed             int                  `json:"files_indexed,omitempty"`
+	ChunksIndexed            int                  `json:"chunks_indexed,omitempty"`
+	SymbolsIndexed           int                  `json:"symbols_indexed,omitempty"`
+	EmbedPreset              string               `json:"embed_preset,omitempty"`
+	EmbedProvider            string               `json:"embed_provider,omitempty"`
+	EmbedModel               string               `json:"embed_model,omitempty"`
+	EmbedDims                int                  `json:"embed_dims,omitempty"`
+	EmbedFingerprint         string               `json:"embed_fingerprint,omitempty"`
+	ArchiveName              string               `json:"archive_name"`
+	ArchiveSHA256            string               `json:"archive_sha256,omitempty"`
+	ArchiveBytes             int64                `json:"archive_bytes,omitempty"`
+	RemoteIndexArchiveName   string               `json:"remote_index_archive_name,omitempty"`
+	RemoteIndexArchiveSHA256 string               `json:"remote_index_archive_sha256,omitempty"`
+	RemoteIndexArchiveBytes  int64                `json:"remote_index_archive_bytes,omitempty"`
+	RemoteSegments           []RemoteSegmentEntry `json:"remote_segments,omitempty"`
+	UnpackedBytes            int64                `json:"unpacked_bytes"`
+	Files                    []FileEntry          `json:"files"`
 }
 
 // ArchiveNameForSHA returns the deterministic SHA-versioned archive basename:
@@ -222,6 +248,48 @@ func ParseManifestJSON(raw []byte) (Manifest, error) {
 			m.ArchiveSHA256, fErr = jsoncodec.String(val, dt, &scratch)
 		case "archive_bytes":
 			m.ArchiveBytes, fErr = jsoncodec.Int64(val, dt)
+		case "remote_index_archive_name":
+			m.RemoteIndexArchiveName, fErr = jsoncodec.String(val, dt, &scratch)
+		case "remote_index_archive_sha256":
+			m.RemoteIndexArchiveSHA256, fErr = jsoncodec.String(val, dt, &scratch)
+		case "remote_index_archive_bytes":
+			m.RemoteIndexArchiveBytes, fErr = jsoncodec.Int64(val, dt)
+		case "remote_segments":
+			if dt == jsonparser.Null {
+				m.RemoteSegments = nil
+				return nil
+			}
+			if dt != jsonparser.Array {
+				return fmt.Errorf("releasepack: expected remote_segments array, got %s", dt)
+			}
+			segs := make([]RemoteSegmentEntry, 0)
+			fErr = jsoncodec.DecodeArray(val, func(elem []byte, elemType jsonparser.ValueType) error {
+				if elemType != jsonparser.Object {
+					return fmt.Errorf("releasepack: expected remote segment object, got %s", elemType)
+				}
+				var se RemoteSegmentEntry
+				if eErr := jsoncodec.DecodeObject(elem, func(ek, ev []byte, edt jsonparser.ValueType) error {
+					var innerErr error
+					switch string(ek) {
+					case "path":
+						se.Path, innerErr = jsoncodec.String(ev, edt, &scratch)
+					case "asset_name":
+						se.AssetName, innerErr = jsoncodec.String(ev, edt, &scratch)
+					case "bytes":
+						se.Bytes, innerErr = jsoncodec.Int64(ev, edt)
+					case "sha256":
+						se.SHA256, innerErr = jsoncodec.String(ev, edt, &scratch)
+					}
+					return innerErr
+				}); eErr != nil {
+					return eErr
+				}
+				segs = append(segs, se)
+				return nil
+			})
+			if fErr == nil {
+				m.RemoteSegments = segs
+			}
 		case "unpacked_bytes":
 			m.UnpackedBytes, fErr = jsoncodec.Int64(val, dt)
 		case "files":

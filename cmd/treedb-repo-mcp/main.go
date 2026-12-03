@@ -837,6 +837,7 @@ func runQueryWithWriters(ctx context.Context, args []string, stdout, stderr io.W
 	var cfg config.Config
 	var err error
 	var releasePackPin func()
+	var resolvedPack resolvedPackSource
 	defer func() {
 		if releasePackPin != nil {
 			releasePackPin()
@@ -856,6 +857,7 @@ func runQueryWithWriters(ctx context.Context, args []string, stdout, stderr io.W
 		if err != nil {
 			return err
 		}
+		resolvedPack = resolved
 		releasePackPin = resolved.ReleasePin
 		cfg = buildReadOnlyPackConfigFromResolved(resolved, embedCfg)
 	} else {
@@ -900,9 +902,18 @@ func runQueryWithWriters(ctx context.Context, args []string, stdout, stderr io.W
 			return proxyErr
 		}
 	}
-	st, err := store.Open(cfg, true)
-	if err != nil {
-		return err
+	var st *store.Store
+	if isPackMode && len(resolvedPack.RemoteSegments) > 0 {
+		st, err = store.OpenReadOnlyWithRemoteSegments(cfg, resolvedPack.RemoteSegments)
+		if err != nil {
+			resolvedPack.CloseRangeReaders()
+			return err
+		}
+	} else {
+		st, err = store.Open(cfg, true)
+		if err != nil {
+			return err
+		}
 	}
 	defer st.Close()
 
@@ -1105,9 +1116,9 @@ func runStatusWithWriters(ctx context.Context, args []string, stdout, stderr io.
 			return err
 		}
 		defer resolved.Release()
-		cfg := buildReadOnlyPackConfigFromResolved(resolved, embedCfg)
-		st, err := store.Open(cfg, true)
+		st, err := openResolvedPackStore(resolved, embedCfg)
 		if err != nil {
+			resolved.CloseRangeReaders()
 			return err
 		}
 		defer st.Close()

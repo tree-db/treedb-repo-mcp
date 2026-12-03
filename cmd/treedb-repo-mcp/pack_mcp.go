@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	treedb "github.com/snissn/gomap/TreeDB"
+
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
@@ -24,21 +26,27 @@ import (
 )
 
 type packFlags struct {
-	pack     string
-	cacheDir string
-	apiBase  string
-	maxBytes int64
-	yes      bool
-	offline  bool
+	pack            string
+	cacheDir        string
+	apiBase         string
+	maxBytes        int64
+	yes             bool
+	offline         bool
+	remoteRange     bool
+	rangeBlockBytes int64
+	rangeCacheBytes int64
 }
 
 func bindPackFlags(fs *flag.FlagSet, pf *packFlags) {
-	fs.StringVar(&pf.pack, "pack", "", "Serve or query a physical TreeDB release pack in repo-less read-only mode (<local-dir> or <owner>/<repo>[@<tag>])")
+	fs.StringVar(&pf.pack, "pack", "", "Serve or query a physical TreeDB release pack in repo-less read-only mode (<local-dir>, <owner>/<repo>[@<tag>], or https://... base URL)")
 	fs.StringVar(&pf.cacheDir, "cache-dir", envString("TREEDB_MCP_PACK_CACHE_DIR", config.DefaultPackCacheDir()), "Pack cache root directory for --pack remote fetches")
 	fs.StringVar(&pf.apiBase, "api-base", os.Getenv("TREEDB_MCP_RELEASEPACK_API_BASE"), "Optional GitHub API base URL override for --pack remote fetches")
 	fs.Int64Var(&pf.maxBytes, "max-bytes", releasepack.DefaultMaxFetchBytes, "Pre-download size guardrail in bytes for --pack remote fetches (default: 512 MiB)")
 	fs.BoolVar(&pf.yes, "yes", false, "Bypass --max-bytes guardrail when fetching remote --pack")
 	fs.BoolVar(&pf.offline, "offline", false, "Serve remote --pack from local cache only; never make network requests")
+	fs.BoolVar(&pf.remoteRange, "remote-range", false, "Download only index.db + metadata locally and read value_vlog/leaf_vlog on demand via HTTP Range requests (auto-enabled for http(s):// --pack URLs)")
+	fs.Int64Var(&pf.rangeBlockBytes, "range-block-bytes", releasepack.DefaultRangeBlockBytes, "Aligned HTTP Range fetch block size in bytes for --remote-range (default: 128 KiB)")
+	fs.Int64Var(&pf.rangeCacheBytes, "range-cache-bytes", releasepack.DefaultRangeCacheBytes, "Total in-memory HTTP Range block cache budget in bytes for --remote-range (default: 64 MiB)")
 }
 
 func collectExplicitFlags(fs *flag.FlagSet) map[string]bool {
@@ -146,15 +154,32 @@ func buildExplicitPackEmbeddingConfig(cf commonFlags, explicit map[string]bool) 
 }
 
 type resolvedPackSource struct {
-	DataDir       string
-	Repo          string
-	Tag           string
-	ArchiveSHA256 string
-	IndexedSHA    string
-	IsRemote      bool
-	FetchOpts     releasepack.FetchOptions
-	PackSource    string
-	ReleasePin    func()
+	DataDir        string
+	Repo           string
+	Tag            string
+	ArchiveSHA256  string
+	IndexedSHA     string
+	IsRemote       bool
+	RemoteRange    bool
+	FetchOpts      releasepack.FetchOptions
+	RangeFetchOpts releasepack.FetchRemoteRangeOptions
+	RemoteSegments []treedb.RemoteValueLogSegment
+	RangeReaders   []*releasepack.HTTPRangeReaderAt
+	PackSource     string
+	ReleasePin     func()
+}
+
+func (r *resolvedPackSource) CloseRangeReaders() {
+	if r == nil {
+		return
+	}
+	for _, rr := range r.RangeReaders {
+		if rr != nil {
+			_ = rr.Close()
+		}
+	}
+	r.RangeReaders = nil
+	r.RemoteSegments = nil
 }
 
 func (r *resolvedPackSource) Release() {
@@ -217,8 +242,55 @@ func resolvePackSource(ctx context.Context, pf packFlags, embedCfg config.Embedd
 		return res, nil
 	}
 
+	if releasepack.IsHTTPPackURL(spec) || pf.remoteRange {
+		if pf.offline {
+			return resolvedPackSource{}, errors.New("--remote-range / HTTP URL --pack cannot be combined with --offline")
+		}
+		if !releasepack.IsHTTPPackURL(spec) {
+			if _, err := releasepack.ParsePackTarget(spec, ""); err != nil {
+				return resolvedPackSource{}, fmt.Errorf("invalid --pack %q (expected existing local pack directory, <owner>/<repo>[@<tag>], or http(s):// base URL): %w", spec, err)
+			}
+		}
+		rangeOpts := releasepack.FetchRemoteRangeOptions{
+			FetchOptions: releasepack.FetchOptions{
+				Spec:                     spec,
+				CacheDir:                 strings.TrimSpace(pf.cacheDir),
+				MaxBytes:                 pf.maxBytes,
+				Yes:                      pf.yes,
+				ExpectedEmbedFingerprint: embedCfg.Fingerprint(),
+				APIBaseURL:               strings.TrimSpace(pf.apiBase),
+				PinGeneration:            true,
+			},
+			BlockSize:  pf.rangeBlockBytes,
+			CacheBytes: pf.rangeCacheBytes,
+		}
+		fRes, err := releasepack.FetchRemoteRange(ctx, rangeOpts)
+		if err != nil {
+			return resolvedPackSource{}, err
+		}
+		packSrc := spec
+		if !releasepack.IsHTTPPackURL(spec) && fRes.Repo != "" {
+			packSrc = fRes.Repo + "@" + fRes.Tag
+		}
+		return resolvedPackSource{
+			DataDir:        fRes.PackDir,
+			Repo:           fRes.Repo,
+			Tag:            fRes.Tag,
+			ArchiveSHA256:  fRes.ArchiveSHA256,
+			IndexedSHA:     fRes.IndexedSHA,
+			IsRemote:       true,
+			RemoteRange:    true,
+			FetchOpts:      rangeOpts.FetchOptions,
+			RangeFetchOpts: rangeOpts,
+			RemoteSegments: fRes.RemoteSegments,
+			RangeReaders:   fRes.RangeReaders,
+			PackSource:     packSrc,
+			ReleasePin:     fRes.ReleasePin,
+		}, nil
+	}
+
 	if _, err := releasepack.ParsePackTarget(spec, ""); err != nil {
-		return resolvedPackSource{}, fmt.Errorf("invalid --pack %q (expected existing local pack directory or <owner>/<repo>[@<tag>]): %w", spec, err)
+		return resolvedPackSource{}, fmt.Errorf("invalid --pack %q (expected existing local pack directory, <owner>/<repo>[@<tag>], or http(s):// base URL): %w", spec, err)
 	}
 
 	fetchOpts := releasepack.FetchOptions{
@@ -255,12 +327,22 @@ func buildReadOnlyPackConfigFromResolved(r resolvedPackSource, embedCfg config.E
 	return cfg
 }
 
+func openResolvedPackStore(r resolvedPackSource, embedCfg config.EmbeddingConfig) (*store.Store, error) {
+	cfg := buildReadOnlyPackConfigFromResolved(r, embedCfg)
+	if len(r.RemoteSegments) > 0 {
+		return store.OpenReadOnlyWithRemoteSegments(cfg, r.RemoteSegments)
+	}
+	return store.Open(cfg, true)
+}
+
 type packSyncController struct {
 	mu                sync.Mutex
 	statusMu          sync.RWMutex
 	cachedStatus      daemon.StatusReport
 	isRemote          bool
+	remoteRange       bool
 	fetchOpts         releasepack.FetchOptions
+	rangeFetchOpts    releasepack.FetchRemoteRangeOptions
 	embedCfg          config.EmbeddingConfig
 	packSource        string
 	currentArchiveSHA string
@@ -277,7 +359,9 @@ func newPackSyncController(resolved resolvedPackSource, embedCfg config.Embeddin
 	return &packSyncController{
 		cachedStatus:      daemon.BuildStatusReport(initialStore, nil),
 		isRemote:          resolved.IsRemote,
+		remoteRange:       resolved.RemoteRange,
 		fetchOpts:         resolved.FetchOpts,
+		rangeFetchOpts:    resolved.RangeFetchOpts,
 		embedCfg:          embedCfg,
 		packSource:        resolved.PackSource,
 		currentArchiveSHA: resolved.ArchiveSHA256,
@@ -339,12 +423,29 @@ func (c *packSyncController) RefreshNow(ctx context.Context) (bool, releasepack.
 		return false, releasepack.FetchResult{}, errors.New("refresh is unavailable in --offline mode")
 	}
 
-	opts := c.fetchOpts
-	opts.Refresh = true
-	opts.PinGeneration = true
-	res, err := releasepack.Fetch(ctx, opts)
-	if err != nil {
-		return false, releasepack.FetchResult{}, err
+	var res releasepack.FetchResult
+	var remoteSegs []treedb.RemoteValueLogSegment
+	var closeReaders func()
+	if c.remoteRange {
+		ropts := c.rangeFetchOpts
+		ropts.Refresh = true
+		ropts.PinGeneration = true
+		rres, err := releasepack.FetchRemoteRange(ctx, ropts)
+		if err != nil {
+			return false, releasepack.FetchResult{}, err
+		}
+		res = rres.FetchResult
+		remoteSegs = rres.RemoteSegments
+		closeReaders = rres.CloseReaders
+	} else {
+		opts := c.fetchOpts
+		opts.Refresh = true
+		opts.PinGeneration = true
+		var err error
+		res, err = releasepack.Fetch(ctx, opts)
+		if err != nil {
+			return false, releasepack.FetchResult{}, err
+		}
 	}
 	newPin := res.ReleasePin
 	res.ReleasePin = nil
@@ -352,6 +453,9 @@ func (c *packSyncController) RefreshNow(ctx context.Context) (bool, releasepack.
 	newGenDir := filepath.Base(res.PackDir)
 	newTargetDir := filepath.Dir(res.PackDir)
 	if strings.EqualFold(res.ArchiveSHA256, c.currentArchiveSHA) && newGenDir == c.currentGenDir && newTargetDir == c.targetDir {
+		if closeReaders != nil {
+			closeReaders()
+		}
 		if newPin != nil {
 			newPin()
 		}
@@ -361,8 +465,17 @@ func (c *packSyncController) RefreshNow(ctx context.Context) (bool, releasepack.
 	newCfg := config.ReadOnlyPackConfig(res.PackDir, res.Repo, res.Tag)
 	newCfg.PackSource = c.packSource
 	newCfg.Embedding = c.embedCfg
-	newStore, err := store.Open(newCfg, true)
+	var newStore *store.Store
+	var err error
+	if len(remoteSegs) > 0 {
+		newStore, err = store.OpenReadOnlyWithRemoteSegments(newCfg, remoteSegs)
+	} else {
+		newStore, err = store.Open(newCfg, true)
+	}
 	if err != nil {
+		if closeReaders != nil {
+			closeReaders()
+		}
 		if newPin != nil {
 			newPin()
 		}
@@ -424,9 +537,9 @@ func runPackMCPWithIO(
 		return err
 	}
 
-	cfg := buildReadOnlyPackConfigFromResolved(resolved, embedCfg)
-	st, err := store.Open(cfg, true)
+	st, err := openResolvedPackStore(resolved, embedCfg)
 	if err != nil {
+		resolved.CloseRangeReaders()
 		resolved.Release()
 		return err
 	}

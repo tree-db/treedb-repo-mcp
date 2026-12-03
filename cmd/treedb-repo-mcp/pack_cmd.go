@@ -38,6 +38,7 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 	builtAtRaw := fs.String("built-at", "", "Optional RFC 3339 UTC timestamp recorded in the manifest (defaults deterministically to max source file mtime)")
 	doCheckpoint := fs.Bool("checkpoint", true, "Run Maintain + Checkpoint on an existing store before packing (applies when --sync=false; default: true)")
 	includeGitHub := fs.Bool("include-github", false, "When --sync is set, also sync GitHub issues/PRs/comments (default: false)")
+	emitRemoteLayout := fs.Bool("emit-remote-layout", false, "Also emit tiny index-only archive (treedb-index-meta-*.tar.zst) and per-segment .log assets for HTTP Range queries")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -62,6 +63,7 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 	packOpts.GitRef = strings.TrimSpace(*gitRef)
 	packOpts.Tag = strings.TrimSpace(*tag)
 	packOpts.ArchiveSuffix = strings.TrimSpace(*archiveSuffix)
+	packOpts.EmitRemoteLayout = *emitRemoteLayout
 	if raw := strings.TrimSpace(*builtAtRaw); raw != "" {
 		ts, err := time.Parse(time.RFC3339, raw)
 		if err != nil {

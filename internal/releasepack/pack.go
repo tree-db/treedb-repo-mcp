@@ -51,14 +51,21 @@ type PackOptions struct {
 	EmbedModel           string
 	EmbedDims            int
 	EmbedFingerprint     string
+	// EmitRemoteLayout, when true, additionally emits a tiny index-only archive
+	// (treedb-index-meta-*.tar.zst, excluding leaf_vlog/*.log and value_vlog/*.log)
+	// plus flat per-segment .log assets so clients can open the pack over HTTP
+	// Range requests without downloading the full archive.
+	EmitRemoteLayout bool
 }
 
 // PackResult describes the artifacts emitted by PackPhysicalStore.
 type PackResult struct {
-	Manifest     Manifest `json:"manifest"`
-	ArchivePath  string   `json:"archive_path"`
-	ManifestPath string   `json:"manifest_path"`
-	ChecksumPath string   `json:"checksum_path"`
+	Manifest               Manifest `json:"manifest"`
+	ArchivePath            string   `json:"archive_path"`
+	ManifestPath           string   `json:"manifest_path"`
+	ChecksumPath           string   `json:"checksum_path"`
+	RemoteIndexArchivePath string   `json:"remote_index_archive_path,omitempty"`
+	RemoteSegmentPaths     []string `json:"remote_segment_paths,omitempty"`
 }
 
 // PackPhysicalStore packages a closed, checkpointed physical TreeDB directory
@@ -405,6 +412,134 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 	manifest.ArchiveSHA256 = hex.EncodeToString(archiveHasher.Sum(nil))
 	manifest.ArchiveBytes = cw.n
 
+	var extraTmpPaths []string
+	cleanupExtraTmps := true
+	defer func() {
+		if cleanupExtraTmps {
+			for _, p := range extraTmpPaths {
+				_ = os.Remove(p)
+			}
+		}
+	}()
+
+	var extraCommits []stagedCommit
+	var remoteIndexArchivePath string
+	var remoteSegmentPaths []string
+
+	if opts.EmitRemoteLayout {
+		stem := strings.TrimSuffix(strings.TrimPrefix(archiveName, "treedb-index-"), ".tar.zst")
+		metaArchiveName := "treedb-index-meta-" + stem + ".tar.zst"
+		if err := ValidateArchiveBaseName(metaArchiveName); err != nil {
+			return PackResult{}, err
+		}
+
+		// Stage tiny index-only archive (all non-remote-segment files).
+		tmpMetaFile, err := os.CreateTemp(outDir, ".treedb-pack-meta-*.tmp")
+		if err != nil {
+			return PackResult{}, fmt.Errorf("releasepack: create temp remote index archive: %w", err)
+		}
+		tmpMetaPath := tmpMetaFile.Name()
+		extraTmpPaths = append(extraTmpPaths, tmpMetaPath)
+
+		metaBW := bufio.NewWriterSize(tmpMetaFile, 256<<10)
+		metaHasher := sha256.New()
+		metaCW := &countingWriter{w: io.MultiWriter(metaBW, metaHasher)}
+		metaZW, err := zstd.NewWriter(metaCW, zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			_ = tmpMetaFile.Close()
+			return PackResult{}, fmt.Errorf("releasepack: init remote index zstd encoder: %w", err)
+		}
+		metaTW := tar.NewWriter(metaZW)
+
+		for _, dir := range sortedDirs {
+			if err := metaTW.WriteHeader(&tar.Header{
+				Typeflag: tar.TypeDir,
+				Name:     dir + "/",
+				Mode:     0o755,
+				ModTime:  fixedEpoch,
+				Format:   tar.FormatPAX,
+			}); err != nil {
+				_ = metaTW.Close()
+				_ = metaZW.Close()
+				_ = tmpMetaFile.Close()
+				return PackResult{}, fmt.Errorf("releasepack: write remote index dir header %q: %w", dir, err)
+			}
+		}
+
+		var remoteSegs []RemoteSegmentEntry
+		for _, src := range sources {
+			if err := ctx.Err(); err != nil {
+				_ = metaTW.Close()
+				_ = metaZW.Close()
+				_ = tmpMetaFile.Close()
+				return PackResult{}, err
+			}
+			if IsRemoteValueLogPath(src.archivePath) {
+				relNoPrefix := strings.TrimPrefix(src.archivePath, "treedb/")
+				assetName := "treedb-seg-" + stem + "-" + strings.ReplaceAll(relNoPrefix, "/", "-")
+				if err := ValidateArchiveBaseName(assetName); err != nil {
+					_ = metaTW.Close()
+					_ = metaZW.Close()
+					_ = tmpMetaFile.Close()
+					return PackResult{}, err
+				}
+				tmpSegPath, copyErr := stageCopiedFile(outDir, ".treedb-pack-seg-*.tmp", src.absPath, src.entry.Bytes, copyBuf)
+				if copyErr != nil {
+					_ = metaTW.Close()
+					_ = metaZW.Close()
+					_ = tmpMetaFile.Close()
+					return PackResult{}, fmt.Errorf("releasepack: stage remote segment %q: %w", src.archivePath, copyErr)
+				}
+				extraTmpPaths = append(extraTmpPaths, tmpSegPath)
+				dstSegPath := filepath.Join(outDir, assetName)
+				extraCommits = append(extraCommits, stagedCommit{tmpPath: tmpSegPath, dstPath: dstSegPath})
+				remoteSegmentPaths = append(remoteSegmentPaths, dstSegPath)
+				remoteSegs = append(remoteSegs, RemoteSegmentEntry{
+					Path:      src.archivePath,
+					AssetName: assetName,
+					Bytes:     src.entry.Bytes,
+					SHA256:    src.entry.SHA256,
+				})
+				continue
+			}
+			if err := writeSourceFileToTar(metaTW, src.absPath, src.archivePath, src.entry, fixedEpoch, copyBuf, fileHasher); err != nil {
+				_ = metaTW.Close()
+				_ = metaZW.Close()
+				_ = tmpMetaFile.Close()
+				return PackResult{}, err
+			}
+		}
+
+		if err := metaTW.Close(); err != nil {
+			_ = metaZW.Close()
+			_ = tmpMetaFile.Close()
+			return PackResult{}, fmt.Errorf("releasepack: close remote index tar writer: %w", err)
+		}
+		if err := metaZW.Close(); err != nil {
+			_ = tmpMetaFile.Close()
+			return PackResult{}, fmt.Errorf("releasepack: close remote index zstd writer: %w", err)
+		}
+		if err := metaBW.Flush(); err != nil {
+			_ = tmpMetaFile.Close()
+			return PackResult{}, fmt.Errorf("releasepack: flush remote index archive: %w", err)
+		}
+		if err := tmpMetaFile.Chmod(0o644); err != nil {
+			_ = tmpMetaFile.Close()
+			return PackResult{}, fmt.Errorf("releasepack: chmod remote index archive: %w", err)
+		}
+		if err := tmpMetaFile.Close(); err != nil {
+			return PackResult{}, fmt.Errorf("releasepack: close remote index archive: %w", err)
+		}
+
+		manifest.RemoteIndexArchiveName = metaArchiveName
+		manifest.RemoteIndexArchiveSHA256 = hex.EncodeToString(metaHasher.Sum(nil))
+		manifest.RemoteIndexArchiveBytes = metaCW.n
+		manifest.RemoteSegments = remoteSegs
+
+		remoteIndexArchivePath = filepath.Join(outDir, metaArchiveName)
+		extraCommits = append(extraCommits, stagedCommit{tmpPath: tmpMetaPath, dstPath: remoteIndexArchivePath})
+	}
+
 	outerManifestBytes, err := EncodeManifestJSON(manifest)
 	if err != nil {
 		return PackResult{}, err
@@ -440,26 +575,66 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 	manifestPath := filepath.Join(outDir, ManifestFileName)
 	checksumPath := filepath.Join(outDir, ChecksumFileName)
 
-	// Commit archive -> checksum -> manifest with backup-and-rollback so any
-	// mid-commit rename failure restores previously published files intact.
-	commits := []stagedCommit{
-		{tmpPath: tmpArchivePath, dstPath: archivePath},
-		{tmpPath: tmpChecksumPath, dstPath: checksumPath},
-		{tmpPath: tmpManifestPath, dstPath: manifestPath},
-	}
+	// Commit archive + optional remote assets -> checksum -> manifest with
+	// backup-and-rollback so any mid-commit rename failure restores previously
+	// published files intact.
+	commits := make([]stagedCommit, 0, 3+len(extraCommits))
+	commits = append(commits, stagedCommit{tmpPath: tmpArchivePath, dstPath: archivePath})
+	commits = append(commits, extraCommits...)
+	commits = append(commits,
+		stagedCommit{tmpPath: tmpChecksumPath, dstPath: checksumPath},
+		stagedCommit{tmpPath: tmpManifestPath, dstPath: manifestPath},
+	)
 	if err := commitStagedFiles(outDir, commits); err != nil {
 		return PackResult{}, err
 	}
 	cleanupArchiveTmp = false
+	cleanupExtraTmps = false
 	cleanupChecksumTmp = false
 	cleanupManifestTmp = false
 
 	return PackResult{
-		Manifest:     manifest,
-		ArchivePath:  archivePath,
-		ManifestPath: manifestPath,
-		ChecksumPath: checksumPath,
+		Manifest:               manifest,
+		ArchivePath:            archivePath,
+		ManifestPath:           manifestPath,
+		ChecksumPath:           checksumPath,
+		RemoteIndexArchivePath: remoteIndexArchivePath,
+		RemoteSegmentPaths:     remoteSegmentPaths,
 	}, nil
+}
+
+func stageCopiedFile(outDir, pattern, srcPath string, expectedBytes int64, buf []byte) (string, error) {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+
+	tmp, err := os.CreateTemp(outDir, pattern)
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	n, copyErr := io.CopyBuffer(tmp, in, buf)
+	chmodErr := tmp.Chmod(0o644)
+	closeErr := tmp.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmpPath)
+		return "", copyErr
+	}
+	if chmodErr != nil {
+		_ = os.Remove(tmpPath)
+		return "", chmodErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmpPath)
+		return "", closeErr
+	}
+	if expectedBytes >= 0 && n != expectedBytes {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("size changed while copying %q: copied %d, expected %d", srcPath, n, expectedBytes)
+	}
+	return tmpPath, nil
 }
 
 type stagedCommit struct {
