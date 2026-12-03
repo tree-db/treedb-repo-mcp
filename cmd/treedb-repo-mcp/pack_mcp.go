@@ -26,15 +26,16 @@ import (
 )
 
 type packFlags struct {
-	pack            string
-	cacheDir        string
-	apiBase         string
-	maxBytes        int64
-	yes             bool
-	offline         bool
-	remoteRange     bool
-	rangeBlockBytes int64
-	rangeCacheBytes int64
+	pack                string
+	cacheDir            string
+	apiBase             string
+	maxBytes            int64
+	yes                 bool
+	offline             bool
+	remoteRange         bool
+	rangeBlockBytes     int64
+	rangeCacheBytes     int64
+	rangeDiskCacheBytes int64
 }
 
 func bindPackFlags(fs *flag.FlagSet, pf *packFlags) {
@@ -47,6 +48,7 @@ func bindPackFlags(fs *flag.FlagSet, pf *packFlags) {
 	fs.BoolVar(&pf.remoteRange, "remote-range", false, "Download only index.db + metadata locally and read value_vlog/leaf_vlog on demand via HTTP Range requests (auto-enabled for http(s):// --pack URLs)")
 	fs.Int64Var(&pf.rangeBlockBytes, "range-block-bytes", releasepack.DefaultRangeBlockBytes, "Aligned HTTP Range fetch block size in bytes for --remote-range (default: 128 KiB)")
 	fs.Int64Var(&pf.rangeCacheBytes, "range-cache-bytes", releasepack.DefaultRangeCacheBytes, "Total in-memory HTTP Range block cache budget in bytes for --remote-range (default: 64 MiB)")
+	fs.Int64Var(&pf.rangeDiskCacheBytes, "range-disk-cache-bytes", releasepack.DefaultRangeDiskCacheBytes, "Persistent local disk HTTP Range block cache budget in bytes under <genDir>/.range-blocks for --remote-range (default: 256 MiB, 0 disables)")
 }
 
 func collectExplicitFlags(fs *flag.FlagSet) map[string]bool {
@@ -261,8 +263,9 @@ func resolvePackSource(ctx context.Context, pf packFlags, embedCfg config.Embedd
 				APIBaseURL:               strings.TrimSpace(pf.apiBase),
 				PinGeneration:            true,
 			},
-			BlockSize:  pf.rangeBlockBytes,
-			CacheBytes: pf.rangeCacheBytes,
+			BlockSize:      pf.rangeBlockBytes,
+			CacheBytes:     pf.rangeCacheBytes,
+			DiskCacheBytes: pf.rangeDiskCacheBytes,
 		}
 		fRes, err := releasepack.FetchRemoteRange(ctx, rangeOpts)
 		if err != nil {

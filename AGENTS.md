@@ -5,9 +5,10 @@
 - **All persistent search, symbol, call-graph, GitHub, and memory indexes MUST live natively inside TreeDB** (B+Tree roots, `collections`, `text_v2`, `vector`/`column_store`) and rely on TreeDB's own bounded `LeafPageReadCache` and `GroupedFrameCache`.
 - **NEVER** build unbounded full-repo in-memory sidecar indexes (such as duplicate Go-heap inverted indexes or full-repo CSR call graphs) outside TreeDB to work around query latency.
 - If a query path is slow on TreeDB, profile and fix it **natively inside TreeDB** (`snissn/gomap/TreeDB/collections`, `TreeDB/db`, or native TreeDB B+Tree key layouts) so bounded laptop memory and disk compression hold at 100k+ file scale and multi-repo workloads.
-- Only strictly bounded, ephemeral caches that do **not** duplicate database indexes are permitted:
+- Only strictly bounded caches that do **not** duplicate database indexes are permitted:
   - `commitOverlayCache` (`<= 500` changed git files, `<= 32 MiB` aggregate delta, LRU `16` commits) for unindexed `ref=<sha>` git diffs.
   - `syncStateCache` (2 tiny watermark records) and bounded query-embedding LRU.
+  - `DiskRangeBlockCache` (`<genDir>/.range-blocks`, default `<= 256 MiB`, oldest-mtime evicted, configurable via `--range-disk-cache-bytes`, `0` disables): strictly bounded HTTP `Range` transport-layer byte-block cache for immutable remote `io.ReaderAt` value-log/leaf-log segments (analogous to the release-pack download cache; zero query-index duplication — TreeDB remains the sole storage and query engine).
 
 ## JSON Policy (Mandatory)
 

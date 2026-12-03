@@ -29,6 +29,9 @@ type FetchRemoteRangeOptions struct {
 	BlockSize int64
 	// CacheBytes overrides DefaultRangeCacheBytes (64 MiB total across all segments).
 	CacheBytes int64
+	// DiskCacheBytes bounds the persistent local disk block cache under
+	// <genDir>/.range-blocks (<= 0 disables; CLI defaults to DefaultRangeDiskCacheBytes = 256 MiB).
+	DiskCacheBytes int64
 }
 
 // FetchRemoteRangeResult returns a locally cached index-only pack directory
@@ -40,6 +43,7 @@ type FetchRemoteRangeResult struct {
 	RemoteSegments       []treedb.RemoteValueLogSegment
 	RangeReaders         []*HTTPRangeReaderAt
 	SharedBlockCache     *SharedRangeBlockCache
+	DiskBlockCache       *DiskRangeBlockCache
 }
 
 // CloseReaders closes all HTTP Range readers in r.
@@ -70,6 +74,7 @@ func (r *FetchRemoteRangeResult) AggregateRangeStats() HTTPRangeStats {
 		total.Requests += st.Requests
 		total.BytesFetched += st.BytesFetched
 		total.CacheHits += st.CacheHits
+		total.DiskCacheHits += st.DiskCacheHits
 		total.CacheMisses += st.CacheMisses
 		total.RedirectRefreshes += st.RedirectRefreshes
 	}
@@ -309,18 +314,21 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 	}
 
 	sharedCache := NewSharedRangeBlockCache(opts.CacheBytes)
+	diskCache := NewDiskRangeBlockCache(filepath.Join(genDir, rangeDiskBlocksDirName), opts.DiskCacheBytes)
 	remoteSegs := make([]treedb.RemoteValueLogSegment, 0, len(remoteEntries))
 	readers := make([]*HTTPRangeReaderAt, 0, len(remoteEntries))
 	for _, re := range remoteEntries {
 		segURL := baseURL + "/" + strings.TrimLeft(re.Path, "/")
 		rr, err := NewHTTPRangeReaderAt(HTTPRangeReaderOptions{
-			URL:         segURL,
-			Size:        re.Bytes,
-			BlockSize:   opts.BlockSize,
-			SharedCache: sharedCache,
-			Token:       token,
-			APIBaseURL:  origin,
-			HTTPClient:  client,
+			URL:          segURL,
+			Size:         re.Bytes,
+			BlockSize:    opts.BlockSize,
+			SharedCache:  sharedCache,
+			DiskCache:    diskCache,
+			DiskCacheKey: re.Path + "\x00" + strings.ToLower(strings.TrimSpace(re.SHA256)),
+			Token:        token,
+			APIBaseURL:   origin,
+			HTTPClient:   client,
 		})
 		if err != nil {
 			for _, prev := range readers {
@@ -358,6 +366,7 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 		RemoteSegments:       remoteSegs,
 		RangeReaders:         readers,
 		SharedBlockCache:     sharedCache,
+		DiskBlockCache:       diskCache,
 	}
 	return res, nil
 }
@@ -512,6 +521,7 @@ func fetchRemoteRangeFromGitHubRelease(ctx context.Context, spec string, opts Fe
 	}
 
 	sharedCache := NewSharedRangeBlockCache(opts.CacheBytes)
+	diskCache := NewDiskRangeBlockCache(filepath.Join(genDir, rangeDiskBlocksDirName), opts.DiskCacheBytes)
 	remoteSegs := make([]treedb.RemoteValueLogSegment, 0, len(m.RemoteSegments))
 	readers := make([]*HTTPRangeReaderAt, 0, len(m.RemoteSegments))
 	for _, seg := range m.RemoteSegments {
@@ -526,13 +536,15 @@ func fetchRemoteRangeFromGitHubRelease(ctx context.Context, spec string, opts Fe
 			return FetchRemoteRangeResult{}, fmt.Errorf("%w: %s@%s missing remote segment asset %q", ErrPackNotFound, target.Repo, target.Tag, seg.AssetName)
 		}
 		rr, err := NewHTTPRangeReaderAt(HTTPRangeReaderOptions{
-			URL:         segURL,
-			Size:        seg.Bytes,
-			BlockSize:   opts.BlockSize,
-			SharedCache: sharedCache,
-			Token:       token,
-			APIBaseURL:  apiBase,
-			HTTPClient:  client,
+			URL:          segURL,
+			Size:         seg.Bytes,
+			BlockSize:    opts.BlockSize,
+			SharedCache:  sharedCache,
+			DiskCache:    diskCache,
+			DiskCacheKey: seg.Path + "\x00" + strings.ToLower(strings.TrimSpace(seg.SHA256)),
+			Token:        token,
+			APIBaseURL:   apiBase,
+			HTTPClient:   client,
 		})
 		if err != nil {
 			for _, prev := range readers {
@@ -570,6 +582,7 @@ func fetchRemoteRangeFromGitHubRelease(ctx context.Context, spec string, opts Fe
 		RemoteSegments:       remoteSegs,
 		RangeReaders:         readers,
 		SharedBlockCache:     sharedCache,
+		DiskBlockCache:       diskCache,
 	}
 	return res, nil
 }
