@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -507,9 +508,12 @@ func runSuite4(ctx context.Context) suite4Result {
 		mIDs = append(mIDs, []byte(id))
 		mDocs = append(mDocs, raw)
 		if len(mIDs) == 200 {
-			_, _ = st.AgentMemories.InsertBatch(mIDs, mDocs)
+			_, _ = doccodec.InsertBatchJSON(st.AgentMemories, mIDs, mDocs)
 			mIDs, mDocs = mIDs[:0], mDocs[:0]
 		}
+	}
+	if len(mIDs) > 0 {
+		_, _ = doccodec.InsertBatchJSON(st.AgentMemories, mIDs, mDocs)
 	}
 
 	// Batch insert 10,000 graph edges.
@@ -536,9 +540,12 @@ func runSuite4(ctx context.Context) suite4Result {
 		eIDs = append(eIDs, []byte(eid))
 		eDocs = append(eDocs, raw)
 		if len(eIDs) == 500 {
-			_, _ = st.MemoryEdges.InsertBatch(eIDs, eDocs)
+			_, _ = doccodec.InsertBatchJSON(st.MemoryEdges, eIDs, eDocs)
 			eIDs, eDocs = eIDs[:0], eDocs[:0]
 		}
+	}
+	if len(eIDs) > 0 {
+		_, _ = doccodec.InsertBatchJSON(st.MemoryEdges, eIDs, eDocs)
 	}
 	_, _ = st.Maintain(ctx, true, false)
 

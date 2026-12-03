@@ -12,6 +12,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -75,7 +76,7 @@ func insertUbiquitousChunks(t *testing.T, st *store.Store, count int, withVec bo
 		}
 		docs[i] = b
 	}
-	if _, err := st.RepoChunks.InsertBatch(ids, docs); err != nil {
+	if _, err := doccodec.InsertBatchJSON(st.RepoChunks, ids, docs); err != nil {
 		t.Fatalf("InsertBatch(%d): %v", count, err)
 	}
 }

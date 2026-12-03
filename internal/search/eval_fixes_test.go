@@ -17,6 +17,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -105,7 +106,7 @@ func TestDecimalLiteralQueryDoesNotFailCandidateBudget(t *testing.T) {
 	ids = append(ids, []byte(targetID))
 	docs = append(docs, targetRaw)
 
-	if _, err := st.RepoChunks.InsertBatch(ids, docs); err != nil {
+	if _, err := doccodec.InsertBatchJSON(st.RepoChunks, ids, docs); err != nil {
 		t.Fatalf("InsertBatch: %v", err)
 	}
 
@@ -564,7 +565,7 @@ func TestSearchTextBudgetRetryFlow(t *testing.T) {
 			ids = append(ids, []byte(id))
 			docs = append(docs, raw)
 		}
-		if _, err := st.RepoChunks.InsertBatch(ids, docs); err != nil {
+		if _, err := doccodec.InsertBatchJSON(st.RepoChunks, ids, docs); err != nil {
 			t.Fatalf("InsertBatch %d..%d: %v", base, end, err)
 		}
 	}
@@ -579,7 +580,7 @@ func TestSearchTextBudgetRetryFlow(t *testing.T) {
 		"chunk_kind":    "chunk",
 		"meta":          map[string]any{"chunk_count": 1, "top_dir": "docs", "ext": "md", "lang": "markdown"},
 	})
-	if _, err := st.RepoChunks.InsertBatch([][]byte{[]byte(targetID)}, [][]byte{targetRaw}); err != nil {
+	if _, err := doccodec.InsertBatchJSON(st.RepoChunks, [][]byte{[]byte(targetID)}, [][]byte{targetRaw}); err != nil {
 		t.Fatal(err)
 	}
 

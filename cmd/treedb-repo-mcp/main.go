@@ -341,6 +341,7 @@ Commands:
   query    Run a quick CLI search against the indexed TreeDB store
   graph    Traverse the AST call graph (summary, callers, callees, blast_radius, call_path)
   status   Print store and TreeDB text-v2 storage status as JSON (supports --config)
+  db       TreeDB JSONL export/import & in-place format migration: db export-jsonl|import-jsonl|migrate-format
   version  Print server version
 `, mcpserver.ServerVersion)
 }
@@ -386,6 +387,8 @@ func main() {
 		err = runMemoryServe(args)
 	case "agent":
 		err = runAgentCommand(args)
+	case "db":
+		err = runDBCommand(args)
 	case "version", "--version", "-v":
 		fmt.Printf("%s %s\n", mcpserver.ServerName, mcpserver.ServerVersion)
 		return

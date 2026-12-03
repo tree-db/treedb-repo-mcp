@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -264,7 +265,7 @@ func TestLocationsPassagePhraseAndQueryAliases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal gh_comment %s: %v", cdoc.id, err)
 		}
-		if _, err := st.GHComments.Insert([]byte(cdoc.id), raw); err != nil {
+		if _, err := doccodec.InsertJSON(st.GHComments, []byte(cdoc.id), raw); err != nil {
 			t.Fatalf("insert gh_comment %s: %v", cdoc.id, err)
 		}
 	}

@@ -13,10 +13,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
-	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/collections/chunking"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -113,7 +113,7 @@ func applyPreparedGHBatch(ctx context.Context, st *store.Store, prep ghPreparedB
 	// embed_fingerprint markers are never published unless all comments
 	// for those discussions have been indexed successfully.
 	if len(prep.commentParentsToReplace) > 0 {
-		if _, err := st.GHComments.DeleteChunkedDocuments(prep.commentParentsToReplace); err != nil {
+		if _, err := doccodec.DeleteChunkedDocuments(st.GHComments, prep.commentParentsToReplace); err != nil {
 			return 0, 0, fmt.Errorf("delete stale gh_comments chunks: %w", err)
 		}
 	}
@@ -127,7 +127,7 @@ func applyPreparedGHBatch(ctx context.Context, st *store.Store, prep ghPreparedB
 		return 0, commentWritten, err
 	}
 	if len(prep.itemParentsToReplace) > 0 {
-		if _, err := st.GHItems.DeleteChunkedDocuments(prep.itemParentsToReplace); err != nil {
+		if _, err := doccodec.DeleteChunkedDocuments(st.GHItems, prep.itemParentsToReplace); err != nil {
 			return 0, commentWritten, fmt.Errorf("delete stale gh_items chunks: %w", err)
 		}
 	}
@@ -846,10 +846,11 @@ func lookupGHItemSnapshotsBatch(st *store.Store, items []GitHubItem) []ghItemSna
 	for i, it := range items {
 		keys[i] = []byte(fmt.Sprintf("%s:%d#0", it.Kind, it.Number))
 	}
-	resp, err := view.FetchDocumentsByID(keys, collections.DocumentFetchOptions{
-		ExcludePaths: []string{"embedding"},
-	})
+	resp, err := view.FetchDocumentsByID(keys, doccodec.DocumentFetchOptionsExcludingEmbedding(context.Background(), st.GHItems))
 	if err != nil {
+		return out
+	}
+	if err := doccodec.MaterializeFetchResults(st.GHItems, resp.Results); err != nil {
 		return out
 	}
 	for i, r := range resp.Results {

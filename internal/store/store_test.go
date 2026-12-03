@@ -25,6 +25,7 @@ import (
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -134,7 +135,7 @@ func TestStorageSummariesO1Parity(t *testing.T) {
 		}
 		docs[i] = raw
 	}
-	if _, err := st.RepoChunks.InsertBatch(ids, docs); err != nil {
+	if _, err := doccodec.InsertBatchJSON(st.RepoChunks, ids, docs); err != nil {
 		t.Fatalf("InsertBatch: %v", err)
 	}
 
@@ -443,7 +444,7 @@ func TestMaintainPurgesOversizedDocMapBlockTombstones(t *testing.T) {
 		}
 		docs[i] = makeGHItemDoc(i, extra)
 	}
-	if _, err := st.GHItems.InsertBatch(ids, docs); err != nil {
+	if _, err := doccodec.InsertBatchJSON(st.GHItems, ids, docs); err != nil {
 		t.Fatalf("InsertBatch(%d gh_items): %v", totalDocs, err)
 	}
 
@@ -472,9 +473,7 @@ func TestMaintainPurgesOversizedDocMapBlockTombstones(t *testing.T) {
 	}
 	for i := deleteDocs; i < deleteDocs+updateDocs; i++ {
 		updatedDoc := makeGHItemDoc(i, "updatedversiontoken")
-		if _, _, err := st.GHItems.Update(ids[i], func([]byte) ([]byte, bool, error) {
-			return updatedDoc, true, nil
-		}); err != nil {
+		if _, _, err := doccodec.UpdateJSON(st.GHItems, ids[i], updatedDoc); err != nil {
 			t.Fatalf("Update(gh_item %d): %v", i, err)
 		}
 	}
@@ -1361,7 +1360,7 @@ func TestStoreDisablesBackgroundVlogGeneration(t *testing.T) {
 		}
 		docs[i] = raw
 	}
-	if _, err := st.RepoChunks.InsertBatch(ids, docs); err != nil {
+	if _, err := doccodec.InsertBatchJSON(st.RepoChunks, ids, docs); err != nil {
 		_ = st.Close()
 		t.Fatalf("InsertBatch: %v", err)
 	}
@@ -1636,22 +1635,27 @@ func Helper() {}
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := edgesCol.Insert([]byte("pkg/engine.go#0"), legacyEdgeDoc); err != nil {
+	if _, err := doccodec.InsertJSON(edgesCol, []byte("pkg/engine.go#0"), legacyEdgeDoc); err != nil {
 		t.Fatalf("insert legacy v1 edge doc: %v", err)
 	}
 	metaCol, err := mgr.OpenCollection(store.ColRepoFilesMeta)
 	if err != nil {
 		t.Fatalf("open raw repo_files_meta: %v", err)
 	}
-	if _, _, err := metaCol.Update([]byte("pkg/engine.go"), func(cur []byte) ([]byte, bool, error) {
-		var m ingest.RepoFileMeta
-		if err := json.Unmarshal(cur, &m); err != nil {
-			return nil, false, err
-		}
-		m.EdgesVersion = "v1"
-		raw, err := json.Marshal(m)
-		return raw, true, err
-	}); err != nil {
+	curMeta, err := doccodec.GetJSON(metaCol, []byte("pkg/engine.go"))
+	if err != nil {
+		t.Fatalf("get repo_files_meta pkg/engine.go: %v", err)
+	}
+	var m ingest.RepoFileMeta
+	if err := json.Unmarshal(curMeta, &m); err != nil {
+		t.Fatalf("unmarshal repo_files_meta pkg/engine.go: %v", err)
+	}
+	m.EdgesVersion = "v1"
+	rawMeta, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal downgraded repo_files_meta: %v", err)
+	}
+	if _, _, err := doccodec.UpdateJSON(metaCol, []byte("pkg/engine.go"), rawMeta); err != nil {
 		t.Fatalf("downgrade repo_files_meta edges_version to v1: %v", err)
 	}
 	if err := mgr.FlushAll(); err != nil {

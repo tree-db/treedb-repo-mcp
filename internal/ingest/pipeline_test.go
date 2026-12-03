@@ -17,6 +17,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest/symbols"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -737,7 +738,7 @@ func EntryB() {
 	}
 
 	// Verify RepoFileMeta.EdgeCount records true call edge count (4) and EdgesVersion == v2.
-	rawMetaA, err := st.RepoFilesMeta.Get([]byte(store.EncodeParentID("pkg/a.go")))
+	rawMetaA, err := doccodec.GetJSON(st.RepoFilesMeta, []byte(store.EncodeParentID("pkg/a.go")))
 	if err != nil || len(rawMetaA) == 0 {
 		t.Fatalf("get repo_files_meta pkg/a.go: err=%v len=%d", err, len(rawMetaA))
 	}
@@ -784,10 +785,10 @@ func HelperThree() {}
 	// Orphan self-heal: remove pkg/a.go from repo_files_meta, repo_chunks, and repo_symbols,
 	// leaving native edges in place, then re-sync to verify idempotent replacement.
 	parentA := [][]byte{[]byte(store.EncodeParentID("pkg/a.go"))}
-	if _, err := st.RepoChunks.DeleteChunkedDocuments(parentA); err != nil {
+	if _, err := doccodec.DeleteChunkedDocuments(st.RepoChunks, parentA); err != nil {
 		t.Fatalf("delete repo_chunks for orphan self-heal: %v", err)
 	}
-	if _, err := st.RepoSymbols.DeleteChunkedDocuments(parentA); err != nil {
+	if _, err := doccodec.DeleteChunkedDocuments(st.RepoSymbols, parentA); err != nil {
 		t.Fatalf("delete repo_symbols for orphan self-heal: %v", err)
 	}
 	if _, err := st.RepoFilesMeta.DeleteBatch(parentA); err != nil {
@@ -939,7 +940,7 @@ func TestSyncRepoUTF8StreamingLineOffsets(t *testing.T) {
 
 	for ord := 0; ord < stats.ChunksWritten; ord++ {
 		id := fmt.Sprintf("utf8.md#%d", ord)
-		raw, err := st.RepoChunks.Get([]byte(id))
+		raw, err := doccodec.GetJSON(st.RepoChunks, []byte(id))
 		if err != nil || len(raw) == 0 {
 			t.Fatalf("get chunk %s: len=%d err=%v", id, len(raw), err)
 		}

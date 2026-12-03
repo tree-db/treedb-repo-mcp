@@ -17,6 +17,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections/chunking"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -256,7 +257,7 @@ func TestGitHubUsesConfiguredChunkSize(t *testing.T) {
 		t.Fatalf("SyncGitHub fromCacheOnly: %v", err)
 	}
 
-	itemIDs, err := st.GHItems.ChunkChildren([]byte("pr:17"))
+	itemIDs, err := doccodec.ChunkChildren(st.GHItems, []byte("pr:17"))
 	if err != nil {
 		t.Fatalf("ChunkChildren(pr:17): %v", err)
 	}
@@ -264,7 +265,7 @@ func TestGitHubUsesConfiguredChunkSize(t *testing.T) {
 		t.Fatalf("expected >=4 chunks for ~1200-rune PR body with ChunkSizeRunes=300, got %d", len(itemIDs))
 	}
 	for _, id := range itemIDs {
-		raw, err := st.GHItems.Get(id)
+		raw, err := doccodec.GetJSON(st.GHItems, id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -285,7 +286,7 @@ func TestGitHubUsesConfiguredChunkSize(t *testing.T) {
 		}
 	}
 
-	cmIDs, err := st.GHComments.ChunkChildren([]byte("comment:pr:17:RC_17"))
+	cmIDs, err := doccodec.ChunkChildren(st.GHComments, []byte("comment:pr:17:RC_17"))
 	if err != nil {
 		t.Fatalf("ChunkChildren(comment): %v", err)
 	}

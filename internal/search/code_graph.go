@@ -11,6 +11,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -259,14 +260,14 @@ func bareSymbolName(sym string) string {
 	return sym
 }
 
-func forEachEdgeDocWithView(ctx context.Context, view *collections.CollectionReadView, ids [][]byte, fn func(storedEdgeDoc)) error {
+func forEachEdgeDocWithView(ctx context.Context, col *collections.Collection, view *collections.CollectionReadView, ids [][]byte, fn func(storedEdgeDoc)) error {
 	if len(ids) == 0 || view == nil {
 		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	fetchOpts := excludeEmbeddingFetchOpts(ctx)
+	fetchOpts := excludeEmbeddingFetchOpts(ctx, col)
 	for start := 0; start < len(ids); start += edgeFetchBatchSize {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -274,6 +275,9 @@ func forEachEdgeDocWithView(ctx context.Context, view *collections.CollectionRea
 		end := min(start+edgeFetchBatchSize, len(ids))
 		resp, err := view.FetchDocumentsByID(ids[start:end], fetchOpts)
 		if err != nil {
+			return err
+		}
+		if err := doccodec.MaterializeFetchResults(col, resp.Results); err != nil {
 			return err
 		}
 		for _, r := range resp.Results {
@@ -866,7 +870,7 @@ func (e *Engine) fetchPackedCallerDocs(ctx context.Context, eqc *edgeQueryCtx, i
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		fetchOpts := excludeEmbeddingFetchOpts(ctx)
+		fetchOpts := excludeEmbeddingFetchOpts(ctx, e.store.RepoEdges)
 		for start := 0; start < len(missingIDs); start += edgeFetchBatchSize {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -874,6 +878,9 @@ func (e *Engine) fetchPackedCallerDocs(ctx context.Context, eqc *edgeQueryCtx, i
 			end := min(start+edgeFetchBatchSize, len(missingIDs))
 			resp, err := eqc.view.FetchDocumentsByID(missingIDs[start:end], fetchOpts)
 			if err != nil {
+				return nil, err
+			}
+			if err := doccodec.MaterializeFetchResults(e.store.RepoEdges, resp.Results); err != nil {
 				return nil, err
 			}
 			for _, r := range resp.Results {
@@ -1065,7 +1072,7 @@ func (e *Engine) queryEdgesByIndex(ctx context.Context, eqc *edgeQueryCtx, v2Idx
 		return nil, nil
 	}
 	out := make([]storedEdgeDoc, 0, len(ids))
-	err := forEachEdgeDocWithView(ctx, eqc.view, ids, func(doc storedEdgeDoc) {
+	err := forEachEdgeDocWithView(ctx, e.store.RepoEdges, eqc.view, ids, func(doc storedEdgeDoc) {
 		if len(eqc.masked) > 0 {
 			if _, skip := eqc.masked[doc.Path]; skip {
 				return

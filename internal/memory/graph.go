@@ -13,6 +13,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
@@ -310,7 +311,7 @@ func (s *Service) upsertEdgesLocked(edges []EdgeRecord) error {
 		seen[e.ID] = struct{}{}
 		idBytes := []byte(e.ID)
 		// Preserve original CreatedAt on upsert and delete prior version cleanly.
-		if raw, err := s.store.MemoryEdges.Get(idBytes); err == nil && len(raw) > 0 {
+		if raw, err := doccodec.GetJSON(s.store.MemoryEdges, idBytes); err == nil && len(raw) > 0 {
 			var prev EdgeRecord
 			if DecodeEdgeRecord(raw, &prev) == nil && prev.CreatedAt > 0 {
 				e.CreatedAt = prev.CreatedAt
@@ -329,7 +330,7 @@ func (s *Service) upsertEdgesLocked(edges []EdgeRecord) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	if _, err := s.store.MemoryEdges.InsertBatch(ids, docs); err != nil {
+	if _, err := doccodec.InsertBatchJSON(s.store.MemoryEdges, ids, docs); err != nil {
 		return fmt.Errorf("insert memory_edges batch: %w", err)
 	}
 	return nil
@@ -343,10 +344,16 @@ func (s *Service) deactivateEdgesForMemoryLocked(memoryID string, validUntil, no
 	if err != nil || len(edgeIDs) == 0 {
 		return nil
 	}
+	reader, err := doccodec.NewReader(s.store.MemoryEdges)
+	if err != nil {
+		return err
+	}
 	var updated []EdgeRecord
+	var rawBuf []byte
 	for _, eid := range edgeIDs {
-		raw, err := s.store.MemoryEdges.Get(eid)
-		if err != nil || len(raw) == 0 {
+		raw, nextBuf, found, err := reader.GetIntoJSON(eid, rawBuf)
+		rawBuf = nextBuf
+		if err != nil || !found || len(raw) == 0 {
 			continue
 		}
 		var rec EdgeRecord
@@ -364,6 +371,7 @@ func (s *Service) deactivateEdgesForMemoryLocked(memoryID string, validUntil, no
 		rec.UpdatedAt = nowUnix
 		updated = append(updated, rec)
 	}
+	_ = reader.Close()
 	if len(updated) == 0 {
 		return nil
 	}
@@ -624,6 +632,9 @@ func (s *Service) traverseEdges(ctx context.Context, seedEntities []string, opts
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("fetch memory_edges batch: %w", err)
 		}
+		if err := doccodec.MaterializeFetchResults(s.store.MemoryEdges, fetchResp.Results); err != nil {
+			return nil, nil, nil, fmt.Errorf("materialize memory_edges batch: %w", err)
+		}
 		nextFrontier := make([]string, 0, maxFrontierPerHop)
 		for _, docRes := range fetchResp.Results {
 			if !docRes.Found || len(docRes.Document) == 0 {
@@ -747,40 +758,45 @@ func (s *Service) QueryGraph(ctx context.Context, opts GraphQueryOptions) (Graph
 
 	if opts.IncludeMemories && len(memIDs) > 0 && s.store.AgentMemories != nil {
 		nowUnix := time.Now().UTC().Unix()
-		for _, mid := range memIDs {
-			if len(resp.Memories) >= 20 {
-				break
-			}
-			raw, err := s.store.AgentMemories.Get([]byte(mid))
-			if err != nil || len(raw) == 0 {
-				continue
-			}
-			var rec MemoryRecord
-			if DecodeMemoryRecord(raw, &rec) != nil {
-				continue
-			}
-			if asOfUnix > 0 {
-				if rec.ValidFrom > 0 && rec.ValidFrom > asOfUnix {
+		if memReader, rErr := doccodec.NewReader(s.store.AgentMemories); rErr == nil {
+			var rawBuf []byte
+			for _, mid := range memIDs {
+				if len(resp.Memories) >= 20 {
+					break
+				}
+				raw, nextBuf, found, err := memReader.GetIntoJSON([]byte(mid), rawBuf)
+				rawBuf = nextBuf
+				if err != nil || !found || len(raw) == 0 {
 					continue
 				}
-				if rec.ValidUntil > 0 && rec.ValidUntil <= asOfUnix {
+				var rec MemoryRecord
+				if DecodeMemoryRecord(raw, &rec) != nil {
 					continue
 				}
-			} else if !opts.IncludeInactive && !rec.Active {
-				continue
+				if asOfUnix > 0 {
+					if rec.ValidFrom > 0 && rec.ValidFrom > asOfUnix {
+						continue
+					}
+					if rec.ValidUntil > 0 && rec.ValidUntil <= asOfUnix {
+						continue
+					}
+				} else if !opts.IncludeInactive && !rec.Active {
+					continue
+				}
+				v := recordToView(rec, 0)
+				accCnt, accLast := s.getAccess(rec.ID, rec.AccessCount, rec.LastAccessedAt)
+				v.AccessCount = accCnt
+				if accLast > 0 {
+					v.LastAccessedAt = time.Unix(accLast, 0).UTC().Format(time.RFC3339)
+				}
+				if sigs := ScanPromptInjection(rec.Title, rec.Body); len(sigs) > 0 {
+					v.InjectionWarning = true
+					v.InjectionSignals = sigs
+				}
+				_ = nowUnix
+				resp.Memories = append(resp.Memories, v)
 			}
-			v := recordToView(rec, 0)
-			accCnt, accLast := s.getAccess(rec.ID, rec.AccessCount, rec.LastAccessedAt)
-			v.AccessCount = accCnt
-			if accLast > 0 {
-				v.LastAccessedAt = time.Unix(accLast, 0).UTC().Format(time.RFC3339)
-			}
-			if sigs := ScanPromptInjection(rec.Title, rec.Body); len(sigs) > 0 {
-				v.InjectionWarning = true
-				v.InjectionSignals = sigs
-			}
-			_ = nowUnix
-			resp.Memories = append(resp.Memories, v)
+			_ = memReader.Close()
 		}
 		if len(resp.Memories) > 0 {
 			resp.UntrustedDataNotice = untrustedDataNotice

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 )
 
@@ -290,7 +291,7 @@ func seed10kGraphEdges(tb testing.TB) (*memory.Service, func()) {
 		ids = append(ids, []byte(eid))
 		docs = append(docs, raw)
 		if len(ids) == batchSize {
-			if _, err := st.MemoryEdges.InsertBatch(ids, docs); err != nil {
+			if _, err := doccodec.InsertBatchJSON(st.MemoryEdges, ids, docs); err != nil {
 				tb.Fatalf("InsertBatch 10k edges: %v", err)
 			}
 			ids = ids[:0]
@@ -298,7 +299,7 @@ func seed10kGraphEdges(tb testing.TB) (*memory.Service, func()) {
 		}
 	}
 	if len(ids) > 0 {
-		if _, err := st.MemoryEdges.InsertBatch(ids, docs); err != nil {
+		if _, err := doccodec.InsertBatchJSON(st.MemoryEdges, ids, docs); err != nil {
 			tb.Fatalf("InsertBatch tail: %v", err)
 		}
 	}

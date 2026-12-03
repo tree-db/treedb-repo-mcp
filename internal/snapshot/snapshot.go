@@ -22,6 +22,7 @@ import (
 	"github.com/snissn/compress/gzip"
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -267,6 +268,12 @@ func exportCollection(ctx context.Context, col *collections.Collection, name str
 		}
 	}()
 
+	reader, err := doccodec.NewReader(col)
+	if err != nil {
+		return 0, err
+	}
+	defer reader.Close()
+
 	var afterID []byte
 	for {
 		if err := ctx.Err(); err != nil {
@@ -288,6 +295,11 @@ func exportCollection(ctx context.Context, col *collections.Collection, name str
 			if len(raw) == 0 {
 				return true, nil
 			}
+			jsonDoc, mErr := reader.JSON(raw)
+			if mErr != nil {
+				return false, mErr
+			}
+			raw = jsonDoc
 			if jf == nil {
 				var oErr error
 				jf, oErr = os.Create(jsonlPath)
@@ -555,7 +567,7 @@ func importCollection(ctx context.Context, st *store.Store, col *collections.Col
 				err = st.InsertBatchWithVectors(col, ids, docs, nil)
 			}
 		} else {
-			_, err = col.InsertBatch(ids, docs)
+			_, err = doccodec.InsertBatchJSON(col, ids, docs)
 		}
 		ids = ids[:0]
 		docs = docs[:0]

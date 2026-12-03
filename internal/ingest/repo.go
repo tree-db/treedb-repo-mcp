@@ -25,6 +25,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections/chunking"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest/symbols"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -280,12 +281,22 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 	}
 	ignoredSet := gitIgnoredPaths(cfg.RepoDir, normPaths)
 	var missingDirPrefixes []string
+	metaReader, mrErr := doccodec.NewReader(st.RepoFilesMeta)
+	if mrErr == nil {
+		defer metaReader.Close()
+	}
+	var rawBuf []byte
 	for _, norm := range normPaths {
 		parentID := store.EncodeParentID(norm)
-		if raw, err := st.RepoFilesMeta.Get([]byte(parentID)); err == nil && len(raw) > 0 {
-			var m RepoFileMeta
-			if decodeRepoFileMeta(raw, &m) == nil {
-				existing[norm] = m
+		if metaReader != nil {
+			var found bool
+			var raw []byte
+			raw, rawBuf, found, _ = metaReader.GetIntoJSON([]byte(parentID), rawBuf)
+			if found && len(raw) > 0 {
+				var m RepoFileMeta
+				if decodeRepoFileMeta(raw, &m) == nil {
+					existing[norm] = m
+				}
 			}
 		}
 		if _, safeOK := lstatSafeRegularRepoFile(repoRoot, norm); !safeOK {
@@ -739,7 +750,7 @@ func applyPreparedRepoBatch(
 		return err
 	}
 	if len(prep.parentsToReplace) > 0 {
-		if _, err := st.RepoChunks.DeleteChunkedDocuments(prep.parentsToReplace); err != nil {
+		if _, err := doccodec.DeleteChunkedDocuments(st.RepoChunks, prep.parentsToReplace); err != nil {
 			return fmt.Errorf("delete stale repo chunks: %w", err)
 		}
 	}
@@ -750,7 +761,7 @@ func applyPreparedRepoBatch(
 				// before writing repo_files_meta: clear any orphaned chunks for all
 				// parents in this batch and retry the insert once.
 				allParents := uniqueBatchParents(prep.metas)
-				if _, delErr := st.RepoChunks.DeleteChunkedDocuments(allParents); delErr != nil {
+				if _, delErr := doccodec.DeleteChunkedDocuments(st.RepoChunks, allParents); delErr != nil {
 					return fmt.Errorf("delete orphaned repo chunks after exists conflict: %w", delErr)
 				}
 				if retryErr := st.InsertBatchWithVectors(st.RepoChunks, prep.ids, prep.docs, prep.vecs); retryErr != nil {
@@ -763,18 +774,18 @@ func applyPreparedRepoBatch(
 	}
 	if st.RepoSymbols != nil {
 		if len(prep.symbolParentsToReplace) > 0 {
-			if _, err := st.RepoSymbols.DeleteChunkedDocuments(prep.symbolParentsToReplace); err != nil {
+			if _, err := doccodec.DeleteChunkedDocuments(st.RepoSymbols, prep.symbolParentsToReplace); err != nil {
 				return fmt.Errorf("delete stale repo symbols: %w", err)
 			}
 		}
 		if len(prep.symbolIDs) > 0 {
-			if _, err := st.RepoSymbols.InsertBatch(prep.symbolIDs, prep.symbolDocs); err != nil {
+			if _, err := doccodec.InsertBatchJSON(st.RepoSymbols, prep.symbolIDs, prep.symbolDocs); err != nil {
 				if errors.Is(err, collections.ErrDocumentExists) && len(prep.metas) > 0 {
 					allParents := uniqueBatchParents(prep.metas)
-					if _, delErr := st.RepoSymbols.DeleteChunkedDocuments(allParents); delErr != nil {
+					if _, delErr := doccodec.DeleteChunkedDocuments(st.RepoSymbols, allParents); delErr != nil {
 						return fmt.Errorf("delete orphaned repo symbols after exists conflict: %w", delErr)
 					}
-					if _, retryErr := st.RepoSymbols.InsertBatch(prep.symbolIDs, prep.symbolDocs); retryErr != nil {
+					if _, retryErr := doccodec.InsertBatchJSON(st.RepoSymbols, prep.symbolIDs, prep.symbolDocs); retryErr != nil {
 						return fmt.Errorf("insert repo symbols batch (retry after orphan cleanup): %w", retryErr)
 					}
 				} else {
@@ -1405,16 +1416,16 @@ func deleteRepoFiles(st *store.Store, paths []string, existingMeta map[string]Re
 		for _, p := range paths[start:end] {
 			parentIDs = append(parentIDs, []byte(store.EncodeParentID(p)))
 		}
-		if _, err := st.RepoChunks.DeleteChunkedDocuments(parentIDs); err != nil {
+		if _, err := doccodec.DeleteChunkedDocuments(st.RepoChunks, parentIDs); err != nil {
 			return deleted, err
 		}
 		if st.RepoSymbols != nil {
-			if _, err := st.RepoSymbols.DeleteChunkedDocuments(parentIDs); err != nil {
+			if _, err := doccodec.DeleteChunkedDocuments(st.RepoSymbols, parentIDs); err != nil {
 				return deleted, err
 			}
 		}
 		if st.RepoEdges != nil {
-			if _, err := st.RepoEdges.DeleteChunkedDocuments(parentIDs); err != nil {
+			if _, err := doccodec.DeleteChunkedDocuments(st.RepoEdges, parentIDs); err != nil {
 				return deleted, err
 			}
 		}
@@ -1462,7 +1473,7 @@ func upsertRepoFileMetasBatch(st *store.Store, existingMeta map[string]RepoFileM
 		}
 	}
 	if len(newIDs) > 0 {
-		if _, err := st.RepoFilesMeta.InsertBatch(newIDs, newDocs); err != nil {
+		if _, err := doccodec.InsertBatchJSON(st.RepoFilesMeta, newIDs, newDocs); err != nil {
 			if errors.Is(err, collections.ErrDocumentExists) {
 				for i := range newIDs {
 					updates = append(updates, updateEntry{id: newIDs[i], raw: newDocs[i]})
@@ -1473,17 +1484,13 @@ func upsertRepoFileMetasBatch(st *store.Store, existingMeta map[string]RepoFileM
 		}
 	}
 	if len(updates) > 0 {
-		items := make([]collections.UpdateBatchItem, len(updates))
+		updateIDs := make([][]byte, len(updates))
+		updateDocs := make([][]byte, len(updates))
 		for i, u := range updates {
-			rawCopy := u.raw
-			items[i] = collections.UpdateBatchItem{
-				DocumentID: u.id,
-				Update: func([]byte) ([]byte, bool, error) {
-					return rawCopy, true, nil
-				},
-			}
+			updateIDs[i] = u.id
+			updateDocs[i] = u.raw
 		}
-		results, err := st.RepoFilesMeta.UpdateBatch(items)
+		results, err := doccodec.UpdateBatchJSON(st.RepoFilesMeta, updateIDs, updateDocs)
 		if err != nil {
 			return fmt.Errorf("update repo_files_meta batch: %w", err)
 		}
@@ -1495,7 +1502,7 @@ func upsertRepoFileMetasBatch(st *store.Store, existingMeta map[string]RepoFileM
 			}
 		}
 		if len(missingIDs) > 0 {
-			if _, err := st.RepoFilesMeta.InsertBatch(missingIDs, missingDocs); err != nil {
+			if _, err := doccodec.InsertBatchJSON(st.RepoFilesMeta, missingIDs, missingDocs); err != nil {
 				return fmt.Errorf("insert missing repo_files_meta batch: %w", err)
 			}
 		}
@@ -1509,24 +1516,15 @@ func upsertRepoFileMetasBatch(st *store.Store, existingMeta map[string]RepoFileM
 func loadAllRepoFileMeta(st *store.Store) (map[string]RepoFileMeta, error) {
 	out := make(map[string]RepoFileMeta)
 	const pageSize = 65536
-	var afterID []byte
-	for {
-		var lastID []byte
-		more, err := st.RepoFilesMeta.ScanDocumentsAfterFunc(afterID, pageSize, func(rec collections.DocumentRecord) (bool, error) {
-			lastID = append(lastID[:0], rec.ID...)
-			var m RepoFileMeta
-			if err := decodeRepoFileMeta(rec.Document, &m); err == nil && m.Path != "" {
-				out[m.Path] = m
-			}
-			return true, nil
-		})
-		if err != nil {
-			return nil, err
+	err := doccodec.ForEachJSON(st.RepoFilesMeta, pageSize, func(_, doc []byte) error {
+		var m RepoFileMeta
+		if err := decodeRepoFileMeta(doc, &m); err == nil && m.Path != "" {
+			out[m.Path] = m
 		}
-		if !more || len(lastID) == 0 {
-			break
-		}
-		afterID = append(afterID[:0], lastID...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }

@@ -19,6 +19,7 @@ import (
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -281,7 +282,7 @@ func (c *ControlStore) ensureCollections() error {
 		{
 			Name: ColAgentTurns,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -310,7 +311,7 @@ func (c *ControlStore) ensureCollections() error {
 		{
 			Name: ColMCPEvents,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -331,7 +332,7 @@ func (c *ControlStore) ensureCollections() error {
 		{
 			Name: ColRepoUsage,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -511,7 +512,7 @@ func (c *ControlStore) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, 
 		c.mu.Unlock()
 		return TurnRecord{}, errors.New("telemetry: control store closed")
 	}
-	if _, err := c.turnsCol.Insert([]byte(rec.ID), raw); err != nil {
+	if _, err := doccodec.InsertJSON(c.turnsCol, []byte(rec.ID), raw); err != nil {
 		c.mu.Unlock()
 		return TurnRecord{}, fmt.Errorf("telemetry: insert turn: %w", err)
 	}
@@ -608,7 +609,7 @@ func (c *ControlStore) RecordEvent(ev EventInput) error {
 	if c.closed {
 		return nil
 	}
-	if _, err := c.eventsCol.Insert([]byte(rec.ID), raw); err != nil {
+	if _, err := doccodec.InsertJSON(c.eventsCol, []byte(rec.ID), raw); err != nil {
 		return err
 	}
 	c.eventsCount.Add(1)
@@ -650,7 +651,7 @@ func (c *ControlStore) touchRepoLocked(repo, agentID, tool string, now time.Time
 		return nil
 	}
 	var u RepoUsage
-	existing, err := c.usageCol.Get([]byte(key))
+	existing, err := doccodec.GetJSON(c.usageCol, []byte(key))
 	if err == nil && len(existing) > 0 {
 		_ = DecodeRepoUsage(existing, &u)
 	}
@@ -673,38 +674,18 @@ func (c *ControlStore) touchRepoLocked(repo, agentID, tool string, now time.Time
 		return err
 	}
 	if len(existing) == 0 {
-		_, err = c.usageCol.Insert([]byte(key), raw)
+		_, err = doccodec.InsertJSON(c.usageCol, []byte(key), raw)
 		if err == nil {
 			c.usageCount.Add(1)
 		}
 		return err
 	}
-	_, _, err = c.usageCol.Update([]byte(key), func([]byte) ([]byte, bool, error) {
-		return raw, true, nil
-	})
+	_, _, err = doccodec.UpdateJSON(c.usageCol, []byte(key), raw)
 	return err
 }
 
 func forEachDoc(col *collections.Collection, fn func(id, doc []byte) error) error {
-	const pageSize = 4096
-	var afterID []byte
-	for {
-		var lastID []byte
-		more, err := col.ScanDocumentsAfterFunc(afterID, pageSize, func(rec collections.DocumentRecord) (bool, error) {
-			lastID = append(lastID[:0], rec.ID...)
-			if err := fn(rec.ID, rec.Document); err != nil {
-				return false, err
-			}
-			return true, nil
-		})
-		if err != nil {
-			return err
-		}
-		if !more || len(lastID) == 0 {
-			return nil
-		}
-		afterID = append(afterID[:0], lastID...)
-	}
+	return doccodec.ForEachJSON(col, 4096, fn)
 }
 
 // RepoUsageMap returns all persisted repo usage records keyed by lowercase repo name.
@@ -1187,19 +1168,30 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 	// 1. Load turns via created_at range (single-snapshot fast path when repo == "")
 	// or secondary index intersection.
 	if cutWindow > 0 && wantRepoRaw == "" {
-		truncated, err := c.turnsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
-			Lower: collections.IndexRangeBound{Value: cutWindow, Inclusive: true},
-			Upper: collections.IndexRangeBound{Unbounded: true},
-			Limit: maxSingleSnapshotScan,
-		}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
-			var rec TurnRecord
-			if DecodeTurnRecord(doc.Document, &rec) == nil {
-				if rec.CreatedAt >= cutWindow {
-					turns = append(turns, rec)
+		var truncated bool
+		var err error
+		if turnReader, rErr := doccodec.NewReader(c.turnsCol); rErr == nil {
+			truncated, err = c.turnsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
+				Lower: collections.IndexRangeBound{Value: cutWindow, Inclusive: true},
+				Upper: collections.IndexRangeBound{Unbounded: true},
+				Limit: maxSingleSnapshotScan,
+			}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+				jsonDoc, mErr := turnReader.JSON(doc.Document)
+				if mErr != nil {
+					return true, nil
 				}
-			}
-			return true, nil
-		})
+				var rec TurnRecord
+				if DecodeTurnRecord(jsonDoc, &rec) == nil {
+					if rec.CreatedAt >= cutWindow {
+						turns = append(turns, rec)
+					}
+				}
+				return true, nil
+			})
+			_ = turnReader.Close()
+		} else {
+			err = rErr
+		}
 		if err == nil && !truncated {
 			c.idxStats.recordIndexed(ColAgentTurns, "created_at")
 			turnsAscSorted = true
@@ -1270,22 +1262,33 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 	usedRingFull := false
 	if cutWindow > 0 && wantRepoRaw == "" {
 		ringDocs = make([][]byte, eventLimit)
-		truncated, err := c.eventsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
-			Lower: collections.IndexRangeBound{Value: cutWindow, Inclusive: true},
-			Upper: collections.IndexRangeBound{Unbounded: true},
-			Limit: maxSingleSnapshotScan,
-		}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
-			var rec eventOverviewDoc
-			if unmarshalEventOverviewFast(doc.Document, &rec) {
-				if rec.CreatedAt >= cutWindow {
-					overviewEvents = append(overviewEvents, rec)
-					slot := ringTotal % eventLimit
-					ringDocs[slot] = append(ringDocs[slot][:0], doc.Document...)
-					ringTotal++
+		var truncated bool
+		var err error
+		if evtReader, rErr := doccodec.NewReader(c.eventsCol); rErr == nil {
+			truncated, err = c.eventsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
+				Lower: collections.IndexRangeBound{Value: cutWindow, Inclusive: true},
+				Upper: collections.IndexRangeBound{Unbounded: true},
+				Limit: maxSingleSnapshotScan,
+			}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+				jsonDoc, mErr := evtReader.JSON(doc.Document)
+				if mErr != nil {
+					return true, nil
 				}
-			}
-			return true, nil
-		})
+				var rec eventOverviewDoc
+				if unmarshalEventOverviewFast(jsonDoc, &rec) {
+					if rec.CreatedAt >= cutWindow {
+						overviewEvents = append(overviewEvents, rec)
+						slot := ringTotal % eventLimit
+						ringDocs[slot] = append(ringDocs[slot][:0], jsonDoc...)
+						ringTotal++
+					}
+				}
+				return true, nil
+			})
+			_ = evtReader.Close()
+		} else {
+			err = rErr
+		}
 		if err == nil && !truncated {
 			c.idxStats.recordIndexed(ColMCPEvents, "created_at")
 			eventsAscSorted = true
@@ -1316,24 +1319,27 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 		if len(idSets) > 0 {
 			c.idxStats.recordIndexed(ColMCPEvents, usedIdx...)
 			ids := intersectBytes(idSets)
-			var buf []byte
-			for _, id := range ids {
-				raw, found, gErr := c.eventsCol.GetInto(id, buf[:0])
-				if gErr != nil || !found || len(raw) == 0 {
-					continue
+			if evtReader, rErr := doccodec.NewReader(c.eventsCol); rErr == nil {
+				var buf []byte
+				for _, id := range ids {
+					raw, nextBuf, found, gErr := evtReader.GetIntoJSON(id, buf)
+					buf = nextBuf
+					if gErr != nil || !found || len(raw) == 0 {
+						continue
+					}
+					var rec eventOverviewDoc
+					if !unmarshalEventOverviewFast(raw, &rec) {
+						continue
+					}
+					if wantRepo != "" && !overviewDocMatchesRepo(rec, wantRepo) {
+						continue
+					}
+					if cutWindow > 0 && rec.CreatedAt < cutWindow {
+						continue
+					}
+					overviewEvents = append(overviewEvents, rec)
 				}
-				buf = raw
-				var rec eventOverviewDoc
-				if !unmarshalEventOverviewFast(raw, &rec) {
-					continue
-				}
-				if wantRepo != "" && !overviewDocMatchesRepo(rec, wantRepo) {
-					continue
-				}
-				if cutWindow > 0 && rec.CreatedAt < cutWindow {
-					continue
-				}
-				overviewEvents = append(overviewEvents, rec)
+				_ = evtReader.Close()
 			}
 		} else {
 			c.idxStats.recordFullScan()
@@ -1356,17 +1362,20 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 		topN := min(len(overviewEvents), eventLimit)
 		if topN > 0 {
 			recentEvents = make([]EventRecord, 0, topN)
-			var buf []byte
-			for i := 0; i < topN; i++ {
-				raw, found, gErr := c.eventsCol.GetInto([]byte(overviewEvents[i].ID), buf[:0])
-				if gErr != nil || !found || len(raw) == 0 {
-					continue
+			if evtReader, rErr := doccodec.NewReader(c.eventsCol); rErr == nil {
+				var buf []byte
+				for i := 0; i < topN; i++ {
+					raw, nextBuf, found, gErr := evtReader.GetIntoJSON([]byte(overviewEvents[i].ID), buf)
+					buf = nextBuf
+					if gErr != nil || !found || len(raw) == 0 {
+						continue
+					}
+					var full EventRecord
+					if DecodeEventRecord(raw, &full) == nil {
+						recentEvents = append(recentEvents, full)
+					}
 				}
-				buf = raw
-				var full EventRecord
-				if DecodeEventRecord(raw, &full) == nil {
-					recentEvents = append(recentEvents, full)
-				}
+				_ = evtReader.Close()
 			}
 		}
 	}
@@ -1403,17 +1412,20 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 			if topN > 0 {
 				c.mu.RLock()
 				recentEvents = make([]EventRecord, 0, topN)
-				var buf []byte
-				for i := 0; i < topN; i++ {
-					raw, found, gErr := c.eventsCol.GetInto([]byte(overviewEvents[i].ID), buf[:0])
-					if gErr != nil || !found || len(raw) == 0 {
-						continue
+				if evtReader, rErr := doccodec.NewReader(c.eventsCol); rErr == nil {
+					var buf []byte
+					for i := 0; i < topN; i++ {
+						raw, nextBuf, found, gErr := evtReader.GetIntoJSON([]byte(overviewEvents[i].ID), buf)
+						buf = nextBuf
+						if gErr != nil || !found || len(raw) == 0 {
+							continue
+						}
+						var full EventRecord
+						if DecodeEventRecord(raw, &full) == nil {
+							recentEvents = append(recentEvents, full)
+						}
 					}
-					buf = raw
-					var full EventRecord
-					if DecodeEventRecord(raw, &full) == nil {
-						recentEvents = append(recentEvents, full)
-					}
+					_ = evtReader.Close()
 				}
 				c.mu.RUnlock()
 			}
@@ -1555,17 +1567,28 @@ func (c *ControlStore) AgentSessionSummaries(now time.Time, window time.Duration
 
 	// 1. Load turns in window.
 	if cutWindow > 0 && wantRepoRaw == "" {
-		truncated, err := c.turnsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
-			Lower: collections.IndexRangeBound{Value: cutWindow, Inclusive: true},
-			Upper: collections.IndexRangeBound{Unbounded: true},
-			Limit: maxSingleSnapshotScan,
-		}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
-			var rec TurnRecord
-			if DecodeTurnRecord(doc.Document, &rec) == nil && rec.CreatedAt >= cutWindow {
-				turns = append(turns, rec)
-			}
-			return true, nil
-		})
+		var truncated bool
+		var err error
+		if turnReader, rErr := doccodec.NewReader(c.turnsCol); rErr == nil {
+			truncated, err = c.turnsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
+				Lower: collections.IndexRangeBound{Value: cutWindow, Inclusive: true},
+				Upper: collections.IndexRangeBound{Unbounded: true},
+				Limit: maxSingleSnapshotScan,
+			}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+				jsonDoc, mErr := turnReader.JSON(doc.Document)
+				if mErr != nil {
+					return true, nil
+				}
+				var rec TurnRecord
+				if DecodeTurnRecord(jsonDoc, &rec) == nil && rec.CreatedAt >= cutWindow {
+					turns = append(turns, rec)
+				}
+				return true, nil
+			})
+			_ = turnReader.Close()
+		} else {
+			err = rErr
+		}
 		if err == nil && !truncated {
 			c.idxStats.recordIndexed(ColAgentTurns, "created_at")
 			turnsAscSorted = true
@@ -1675,14 +1698,25 @@ func (c *ControlStore) AgentSessionSummaries(now time.Time, window time.Duration
 	var keyBuf []byte
 	scannedEvents := false
 	if cutWindow > 0 && wantRepoRaw == "" {
-		truncated, err := c.eventsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
-			Lower: collections.IndexRangeBound{Value: cutWindow, Inclusive: true},
-			Upper: collections.IndexRangeBound{Unbounded: true},
-			Limit: maxSingleSnapshotScan,
-		}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
-			applyEventTouchZeroAlloc(doc.Document, cutWindow, wantRepo, sessions, &keyBuf)
-			return true, nil
-		})
+		var truncated bool
+		var err error
+		if evtReader, rErr := doccodec.NewReader(c.eventsCol); rErr == nil {
+			truncated, err = c.eventsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
+				Lower: collections.IndexRangeBound{Value: cutWindow, Inclusive: true},
+				Upper: collections.IndexRangeBound{Unbounded: true},
+				Limit: maxSingleSnapshotScan,
+			}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+				jsonDoc, mErr := evtReader.JSON(doc.Document)
+				if mErr != nil {
+					return true, nil
+				}
+				applyEventTouchZeroAlloc(jsonDoc, cutWindow, wantRepo, sessions, &keyBuf)
+				return true, nil
+			})
+			_ = evtReader.Close()
+		} else {
+			err = rErr
+		}
 		if err == nil && !truncated {
 			c.idxStats.recordIndexed(ColMCPEvents, "created_at")
 			scannedEvents = true
@@ -1708,14 +1742,17 @@ func (c *ControlStore) AgentSessionSummaries(now time.Time, window time.Duration
 		}
 		if len(idSets) > 0 {
 			c.idxStats.recordIndexed(ColMCPEvents, usedIdx...)
-			var buf []byte
-			for _, id := range intersectBytes(idSets) {
-				raw, found, gErr := c.eventsCol.GetInto(id, buf[:0])
-				if gErr != nil || !found || len(raw) == 0 {
-					continue
+			if evtReader, rErr := doccodec.NewReader(c.eventsCol); rErr == nil {
+				var buf []byte
+				for _, id := range intersectBytes(idSets) {
+					raw, nextBuf, found, gErr := evtReader.GetIntoJSON(id, buf)
+					buf = nextBuf
+					if gErr != nil || !found || len(raw) == 0 {
+						continue
+					}
+					applyEventTouchZeroAlloc(raw, cutWindow, wantRepo, sessions, &keyBuf)
 				}
-				buf = raw
-				applyEventTouchZeroAlloc(raw, cutWindow, wantRepo, sessions, &keyBuf)
+				_ = evtReader.Close()
 			}
 		} else {
 			c.idxStats.recordFullScan()
@@ -1763,17 +1800,28 @@ func (c *ControlStore) RepoQueries24h(now time.Time) map[string]int {
 	if c.closed || c.eventsCol == nil {
 		return out
 	}
-	truncated, err := c.eventsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
-		Lower: collections.IndexRangeBound{Value: cut24h, Inclusive: true},
-		Upper: collections.IndexRangeBound{Unbounded: true},
-		Limit: maxSingleSnapshotScan,
-	}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
-		var r eventRepoOnlyDoc
-		if unmarshalEventRepoOnlyFast(doc.Document, &r) {
-			tally(r)
-		}
-		return true, nil
-	})
+	var truncated bool
+	var err error
+	if evtReader, rErr := doccodec.NewReader(c.eventsCol); rErr == nil {
+		truncated, err = c.eventsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: cut24h, Inclusive: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
+			Limit: maxSingleSnapshotScan,
+		}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+			jsonDoc, mErr := evtReader.JSON(doc.Document)
+			if mErr != nil {
+				return true, nil
+			}
+			var r eventRepoOnlyDoc
+			if unmarshalEventRepoOnlyFast(jsonDoc, &r) {
+				tally(r)
+			}
+			return true, nil
+		})
+		_ = evtReader.Close()
+	} else {
+		err = rErr
+	}
 	if err == nil && !truncated {
 		c.idxStats.recordIndexed(ColMCPEvents, "created_at")
 		return out
@@ -1784,17 +1832,20 @@ func (c *ControlStore) RepoQueries24h(now time.Time) map[string]int {
 		Upper: collections.IndexRangeBound{Unbounded: true},
 	}); rErr == nil {
 		c.idxStats.recordIndexed(ColMCPEvents, "created_at")
-		var buf []byte
-		for _, id := range ids {
-			raw, found, gErr := c.eventsCol.GetInto(id, buf[:0])
-			if gErr != nil || !found || len(raw) == 0 {
-				continue
+		if evtReader, rErr2 := doccodec.NewReader(c.eventsCol); rErr2 == nil {
+			var buf []byte
+			for _, id := range ids {
+				raw, nextBuf, found, gErr := evtReader.GetIntoJSON(id, buf)
+				buf = nextBuf
+				if gErr != nil || !found || len(raw) == 0 {
+					continue
+				}
+				var r eventRepoOnlyDoc
+				if unmarshalEventRepoOnlyFast(raw, &r) {
+					tally(r)
+				}
 			}
-			buf = raw
-			var r eventRepoOnlyDoc
-			if unmarshalEventRepoOnlyFast(raw, &r) {
-				tally(r)
-			}
+			_ = evtReader.Close()
 		}
 	}
 	return out

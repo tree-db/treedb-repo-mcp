@@ -15,6 +15,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -146,7 +147,7 @@ func TestStoreMaintainBoundedFDsAndFootprint(t *testing.T) {
 					docs[i] = raw
 				}
 				if cycle == 0 {
-					if _, err := st.RepoChunks.InsertBatch(ids, docs); err != nil {
+					if _, err := doccodec.InsertBatchJSON(st.RepoChunks, ids, docs); err != nil {
 						t.Fatalf("cycle %d InsertBatch: %v", cycle, err)
 					}
 					return
@@ -156,14 +157,12 @@ func TestStoreMaintainBoundedFDsAndFootprint(t *testing.T) {
 				if _, err := st.RepoChunks.DeleteBatch(ids[:delCount]); err != nil {
 					t.Fatalf("cycle %d DeleteBatch: %v", cycle, err)
 				}
-				if _, err := st.RepoChunks.InsertBatch(ids[:delCount], docs[:delCount]); err != nil {
+				if _, err := doccodec.InsertBatchJSON(st.RepoChunks, ids[:delCount], docs[:delCount]); err != nil {
 					t.Fatalf("cycle %d re-InsertBatch: %v", cycle, err)
 				}
 				for i := delCount; i < delCount+30; i++ {
 					updated := docs[i]
-					if _, _, err := st.RepoChunks.Update(ids[i], func([]byte) ([]byte, bool, error) {
-						return updated, true, nil
-					}); err != nil {
+					if _, _, err := doccodec.UpdateJSON(st.RepoChunks, ids[i], updated); err != nil {
 						t.Fatalf("cycle %d Update(%d): %v", cycle, i, err)
 					}
 				}

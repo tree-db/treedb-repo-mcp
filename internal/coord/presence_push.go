@@ -12,6 +12,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 )
@@ -642,7 +643,7 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 		rec = cached.rec
 	} else if s.presenceCol != nil {
 		s.mu.RLock()
-		if raw, err := s.presenceCol.Get([]byte(low)); err == nil && len(raw) > 0 {
+		if raw, err := doccodec.GetJSON(s.presenceCol, []byte(low)); err == nil && len(raw) > 0 {
 			_ = DecodeAgentPresenceRecord(raw, &rec)
 		}
 		s.mu.RUnlock()
@@ -1149,7 +1150,7 @@ func (s *Service) MarkDelivered(_ context.Context, agentID string, messageIDs []
 	nowUnix := s.now().Unix()
 	changed := false
 	for _, id := range messageIDs {
-		raw, err := s.msgCol.Get([]byte(id))
+		raw, err := doccodec.GetJSON(s.msgCol, []byte(id))
 		if err != nil || len(raw) == 0 {
 			continue
 		}
@@ -1188,14 +1189,20 @@ func (s *Service) loadPresenceByIDsLocked(ids [][]byte) []AgentPresenceRecord {
 	if len(ids) == 0 || s.presenceCol == nil {
 		return nil
 	}
+	reader, err := doccodec.NewReader(s.presenceCol)
+	if err != nil {
+		return nil
+	}
+	defer reader.Close()
+
 	out := make([]AgentPresenceRecord, 0, len(ids))
 	var buf []byte
 	for _, id := range ids {
-		raw, found, err := s.presenceCol.GetInto(id, buf[:0])
+		raw, nextBuf, found, err := reader.GetIntoJSON(id, buf)
+		buf = nextBuf
 		if err != nil || !found || len(raw) == 0 {
 			continue
 		}
-		buf = raw
 		var rec AgentPresenceRecord
 		if DecodeAgentPresenceRecord(raw, &rec) == nil {
 			out = append(out, rec)

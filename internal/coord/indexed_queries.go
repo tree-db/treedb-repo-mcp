@@ -6,6 +6,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
@@ -389,14 +390,20 @@ func (s *Service) loadMessagesByIDsLocked(ids [][]byte) []MessageRecord {
 	if len(ids) == 0 || s.msgCol == nil {
 		return nil
 	}
+	reader, err := doccodec.NewReader(s.msgCol)
+	if err != nil {
+		return nil
+	}
+	defer reader.Close()
+
 	out := make([]MessageRecord, 0, len(ids))
 	var buf []byte
 	for _, id := range ids {
-		raw, found, err := s.msgCol.GetInto(id, buf[:0])
+		raw, nextBuf, found, err := reader.GetIntoJSON(id, buf)
+		buf = nextBuf
 		if err != nil || !found || len(raw) == 0 {
 			continue
 		}
-		buf = raw
 		var rec MessageRecord
 		if DecodeMessageRecord(raw, &rec) == nil {
 			out = append(out, rec)
@@ -409,14 +416,20 @@ func (s *Service) loadLeasesByIDsLocked(ids [][]byte) []LeaseRecord {
 	if len(ids) == 0 || s.leaseCol == nil {
 		return nil
 	}
+	reader, err := doccodec.NewReader(s.leaseCol)
+	if err != nil {
+		return nil
+	}
+	defer reader.Close()
+
 	out := make([]LeaseRecord, 0, len(ids))
 	var buf []byte
 	for _, id := range ids {
-		raw, found, err := s.leaseCol.GetInto(id, buf[:0])
+		raw, nextBuf, found, err := reader.GetIntoJSON(id, buf)
+		buf = nextBuf
 		if err != nil || !found || len(raw) == 0 {
 			continue
 		}
-		buf = raw
 		var rec LeaseRecord
 		if DecodeLeaseRecord(raw, &rec) == nil {
 			out = append(out, rec)

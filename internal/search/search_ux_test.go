@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
@@ -99,7 +100,7 @@ func openSearchUXFixture(t *testing.T) (*store.Store, *search.Engine, string) {
 	if err != nil {
 		t.Fatalf("marshal comment: %v", err)
 	}
-	if _, err := st.GHComments.Insert([]byte("c-1#0"), commentDoc); err != nil {
+	if _, err := doccodec.InsertJSON(st.GHComments, []byte("c-1#0"), commentDoc); err != nil {
 		t.Fatalf("insert comment: %v", err)
 	}
 

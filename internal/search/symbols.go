@@ -13,6 +13,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -97,7 +98,7 @@ func forEachSymbolDoc(ctx context.Context, col *collections.Collection, ids [][]
 		return err
 	}
 	defer view.Close()
-	fetchOpts := excludeEmbeddingFetchOpts(ctx)
+	fetchOpts := excludeEmbeddingFetchOpts(ctx, col)
 	for start := 0; start < len(ids); start += symbolFetchBatchSize {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -105,6 +106,9 @@ func forEachSymbolDoc(ctx context.Context, col *collections.Collection, ids [][]
 		end := min(start+symbolFetchBatchSize, len(ids))
 		resp, err := view.FetchDocumentsByID(ids[start:end], fetchOpts)
 		if err != nil {
+			return err
+		}
+		if err := doccodec.MaterializeFetchResults(col, resp.Results); err != nil {
 			return err
 		}
 		for _, r := range resp.Results {

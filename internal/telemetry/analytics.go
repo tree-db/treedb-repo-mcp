@@ -7,6 +7,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 )
@@ -987,17 +988,28 @@ func (c *ControlStore) ListToolCallSessions(now time.Time, window time.Duration,
 	// Single-snapshot fast path when only the time window is active (default /api/sessions).
 	fastScanned := false
 	if sinceUnix > 0 && wantRepoRaw == "" && wantClientRaw == "" && wantModelRaw == "" && wantAgent == "" {
-		truncated, err := c.eventsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
-			Lower: collections.IndexRangeBound{Value: sinceUnix, Inclusive: true},
-			Upper: collections.IndexRangeBound{Unbounded: true},
-			Limit: maxEvents + 1,
-		}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
-			var e eventSessionDoc
-			if unmarshalEventSessionFast(doc.Document, &e) && e.CreatedAt >= sinceUnix {
-				docs = append(docs, e)
-			}
-			return true, nil
-		})
+		var truncated bool
+		var err error
+		if evtReader, rErr := doccodec.NewReader(c.eventsCol); rErr == nil {
+			truncated, err = c.eventsCol.ScanBorrowedDocumentsByIndexRange("created_at", collections.IndexRangeOptions{
+				Lower: collections.IndexRangeBound{Value: sinceUnix, Inclusive: true},
+				Upper: collections.IndexRangeBound{Unbounded: true},
+				Limit: maxEvents + 1,
+			}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+				jsonDoc, mErr := evtReader.JSON(doc.Document)
+				if mErr != nil {
+					return true, nil
+				}
+				var e eventSessionDoc
+				if unmarshalEventSessionFast(jsonDoc, &e) && e.CreatedAt >= sinceUnix {
+					docs = append(docs, e)
+				}
+				return true, nil
+			})
+			_ = evtReader.Close()
+		} else {
+			err = rErr
+		}
 		if err == nil && !truncated && len(docs) <= maxEvents {
 			c.idxStats.recordIndexed(ColMCPEvents, "created_at")
 			fastScanned = true
@@ -1050,32 +1062,38 @@ func (c *ControlStore) ListToolCallSessions(now time.Time, window time.Duration,
 		if len(idSets) == 1 && len(usedIdx) == 1 && usedIdx[0] == "created_at" {
 			c.idxStats.recordIndexed(ColMCPEvents, "created_at")
 			ids := idSets[0]
-			var buf []byte
-			for i := len(ids) - 1; i >= 0 && len(docs) < maxEvents; i-- {
-				raw, found, err := c.eventsCol.GetInto(ids[i], buf[:0])
-				if err != nil || !found || len(raw) == 0 {
-					continue
+			if evtReader, rErr := doccodec.NewReader(c.eventsCol); rErr == nil {
+				var buf []byte
+				for i := len(ids) - 1; i >= 0 && len(docs) < maxEvents; i-- {
+					raw, nextBuf, found, err := evtReader.GetIntoJSON(ids[i], buf)
+					buf = nextBuf
+					if err != nil || !found || len(raw) == 0 {
+						continue
+					}
+					var e eventSessionDoc
+					if unmarshalEventSessionFast(raw, &e) && matches(e) {
+						docs = append(docs, e)
+					}
 				}
-				buf = raw
-				var e eventSessionDoc
-				if unmarshalEventSessionFast(raw, &e) && matches(e) {
-					docs = append(docs, e)
-				}
+				_ = evtReader.Close()
 			}
 		} else if len(idSets) > 0 {
 			c.idxStats.recordIndexed(ColMCPEvents, usedIdx...)
 			ids := intersectBytes(idSets)
-			var buf []byte
-			for _, id := range ids {
-				raw, found, err := c.eventsCol.GetInto(id, buf[:0])
-				if err != nil || !found || len(raw) == 0 {
-					continue
+			if evtReader, rErr := doccodec.NewReader(c.eventsCol); rErr == nil {
+				var buf []byte
+				for _, id := range ids {
+					raw, nextBuf, found, err := evtReader.GetIntoJSON(id, buf)
+					buf = nextBuf
+					if err != nil || !found || len(raw) == 0 {
+						continue
+					}
+					var e eventSessionDoc
+					if unmarshalEventSessionFast(raw, &e) && matches(e) {
+						docs = append(docs, e)
+					}
 				}
-				buf = raw
-				var e eventSessionDoc
-				if unmarshalEventSessionFast(raw, &e) && matches(e) {
-					docs = append(docs, e)
-				}
+				_ = evtReader.Close()
 			}
 			if len(docs) > maxEvents {
 				sort.Slice(docs, func(i, j int) bool {

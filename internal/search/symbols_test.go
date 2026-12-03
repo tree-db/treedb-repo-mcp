@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -301,10 +302,10 @@ int compact_zone_v2(int order)
 
 	// 7. Automatic SymbolsVersion backfill without rewriting unchanged repo_chunks.
 	parentID := []byte(store.EncodeParentID("mm/compaction.c"))
-	if _, err := rw.RepoSymbols.DeleteChunkedDocuments([][]byte{parentID}); err != nil {
+	if _, err := doccodec.DeleteChunkedDocuments(rw.RepoSymbols, [][]byte{parentID}); err != nil {
 		t.Fatalf("clear compaction symbols: %v", err)
 	}
-	rawMeta, err := rw.RepoFilesMeta.Get(parentID)
+	rawMeta, err := doccodec.GetJSON(rw.RepoFilesMeta, parentID)
 	if err != nil || len(rawMeta) == 0 {
 		t.Fatalf("get compaction meta: %v", err)
 	}
@@ -315,9 +316,7 @@ int compact_zone_v2(int order)
 	m.SymbolsVersion = ""
 	m.SymbolCount = 0
 	patched, _ := json.Marshal(m)
-	if _, _, err := rw.RepoFilesMeta.Update(parentID, func([]byte) ([]byte, bool, error) {
-		return patched, true, nil
-	}); err != nil {
+	if _, _, err := doccodec.UpdateJSON(rw.RepoFilesMeta, parentID, patched); err != nil {
 		t.Fatalf("patch legacy meta: %v", err)
 	}
 	backfillStats, err := ingest.SyncRepo(ctx, rw, ingest.RepoSyncOptions{})
@@ -414,7 +413,7 @@ func TestSearchSymbols_Over256MatchesRanksDefAbovePrototypes(t *testing.T) {
 	})
 	ids = append(ids, []byte(defID))
 	docs = append(docs, defRaw)
-	if _, err := st.RepoSymbols.InsertBatch(ids, docs); err != nil {
+	if _, err := doccodec.InsertBatchJSON(st.RepoSymbols, ids, docs); err != nil {
 		t.Fatalf("InsertBatch: %v", err)
 	}
 

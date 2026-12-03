@@ -9,6 +9,8 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
+
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 )
 
 func openTestCoord(t *testing.T) (*Service, func()) {
@@ -336,5 +338,33 @@ func TestMixedCaseRepoConflictAndMixedCaseInbox(t *testing.T) {
 	leases := svc.ListLeases(ctx, LeaseFilter{Repo: "snissn/jsonbench", AgentID: "agent-alpha", Status: "active"})
 	if len(leases) != 1 {
 		t.Fatalf("expected ListLeases mixed-case repo+holder hit, got %d", len(leases))
+	}
+}
+
+func TestAcquireLease_FailsClosedOnCorruptLeasePayload(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	resource := "pr:corrupt-payload"
+	key := []byte(normalizeResourceKey(resource))
+	if _, err := doccodec.InsertJSON(svc.leaseCol, key, []byte(`{"resource":"pr:corrupt-payload","fence_token":"not-an-int"}`)); err != nil {
+		t.Fatalf("seed corrupt lease payload: %v", err)
+	}
+
+	res, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource: resource,
+		Repo:     "snissn/treedb-repo-mcp",
+		AgentID:  "agent-x",
+		TTLSec:   120,
+	})
+	if err == nil {
+		t.Fatalf("expected AcquireLease to fail closed on corrupt existing lease, got res=%+v err=nil", res)
+	}
+
+	// Ensure the corrupt record was not silently overwritten as a fresh lease.
+	raw, getErr := doccodec.GetJSON(svc.leaseCol, key)
+	if getErr != nil || !strings.Contains(string(raw), "not-an-int") {
+		t.Fatalf("expected existing lease record to remain untouched, raw=%q err=%v", string(raw), getErr)
 	}
 }

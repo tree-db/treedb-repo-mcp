@@ -18,6 +18,7 @@ import (
 	"github.com/zeebo/xxh3"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -422,10 +423,18 @@ func isColumnGraphRebuildNeededError(err error) bool {
 	if err == nil {
 		return false
 	}
+	msg := err.Error()
+	// gomap#6057 online incremental HNSW overlay serves exact float32 only while
+	// quantized_rerank requires rebuilt quantized graph assets; treat both as a
+	// rebuild-needed window for hybrid lexical fallback.
+	if strings.Contains(msg, "hnsw_search_pack_v1 search supports only exact no-document mode") ||
+		strings.Contains(msg, "online_delta serves exact float32 only") {
+		return true
+	}
 	if !errors.Is(err, collections.ErrHybridSearchIndexUnavailable) && !errors.Is(err, collections.ErrVectorIndexSearchUnavailable) {
 		return false
 	}
-	return strings.Contains(err.Error(), "column_graph_rebuild_needed")
+	return strings.Contains(msg, "column_graph_rebuild_needed")
 }
 
 func filterSingleDigitTokens(query string) (string, bool) {
@@ -461,9 +470,17 @@ func filterSingleDigitTokens(query string) (string, bool) {
 }
 
 func searchTextWithBudgetRetry(col *collections.Collection, opts collections.TextSearchOptions) (collections.TextSearchResponse, []string, error) {
+	finalize := func(r collections.TextSearchResponse, notes []string, err error) (collections.TextSearchResponse, []string, error) {
+		if err == nil && opts.IncludeDocuments {
+			if mErr := doccodec.MaterializeTextResults(col, r.Results); mErr != nil {
+				return r, notes, mErr
+			}
+		}
+		return r, notes, err
+	}
 	resp, err := col.SearchText(opts)
 	if err == nil {
-		return resp, nil, nil
+		return finalize(resp, nil, nil)
 	}
 	if opts.Phrase != nil || opts.QueryMode != collections.TextSearchQueryModeLiteral || !isLexicalBudgetError(err) {
 		return resp, nil, err
@@ -484,11 +501,11 @@ func searchTextWithBudgetRetry(col *collections.Collection, opts collections.Tex
 					filtOpts.Operator = collections.TextSearchOperatorOR
 					if filtResp, filtErr := col.SearchText(filtOpts); filtErr == nil {
 						notes = append(notes, "lexical_or_budget_filtered_single_digit_tokens")
-						return filtResp, notes, nil
+						return finalize(filtResp, notes, nil)
 					}
 				}
 			}
-			return andResp, notes, nil
+			return finalize(andResp, notes, nil)
 		}
 		curResp, curErr = andResp, andErr
 	}
@@ -500,7 +517,7 @@ func searchTextWithBudgetRetry(col *collections.Collection, opts collections.Tex
 			expResp, expErr := col.SearchText(expOpts)
 			if expErr == nil {
 				notes = appendUniqueNotes(notes, "lexical_budget_retried_expanded")
-				return expResp, notes, nil
+				return finalize(expResp, notes, nil)
 			}
 			curResp, curErr = expResp, expErr
 		}
@@ -522,6 +539,11 @@ func searchHybridWithRetry(col *collections.Collection, opts collections.HybridS
 		}
 		resp, err = col.SearchHybrid(opts)
 		if err == nil || !errors.Is(err, collections.ErrHybridSearchStaleIndex) {
+			if err == nil && opts.IncludeDocuments {
+				if mErr := doccodec.MaterializeHybridResults(col, resp.Results); mErr != nil {
+					return resp, mErr
+				}
+			}
 			return resp, err
 		}
 	}
@@ -1166,11 +1188,8 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 	}, notes, nil
 }
 
-func excludeEmbeddingFetchOpts(ctx context.Context) collections.DocumentFetchOptions {
-	return collections.DocumentFetchOptions{
-		Context:      ctx,
-		ExcludePaths: []string{"embedding"},
-	}
+func excludeEmbeddingFetchOpts(ctx context.Context, col *collections.Collection) collections.DocumentFetchOptions {
+	return doccodec.DocumentFetchOptionsExcludingEmbedding(ctx, col)
 }
 
 func fetchProjectedDocs(ctx context.Context, col *collections.Collection, ids [][]byte) ([]collections.DocumentFetchResult, collections.DocumentMaterializationStats, error) {
@@ -1182,15 +1201,18 @@ func fetchProjectedDocs(ctx context.Context, col *collections.Collection, ids []
 		return nil, collections.DocumentMaterializationStats{}, err
 	}
 	defer view.Close()
-	return fetchProjectedDocsFromView(ctx, view, ids)
+	return fetchProjectedDocsFromView(ctx, col, view, ids)
 }
 
-func fetchProjectedDocsFromView(ctx context.Context, view *collections.CollectionReadView, ids [][]byte) ([]collections.DocumentFetchResult, collections.DocumentMaterializationStats, error) {
+func fetchProjectedDocsFromView(ctx context.Context, col *collections.Collection, view *collections.CollectionReadView, ids [][]byte) ([]collections.DocumentFetchResult, collections.DocumentMaterializationStats, error) {
 	if len(ids) == 0 || view == nil {
 		return nil, collections.DocumentMaterializationStats{}, nil
 	}
-	resp, err := view.FetchDocumentsByID(ids, excludeEmbeddingFetchOpts(ctx))
+	resp, err := view.FetchDocumentsByID(ids, excludeEmbeddingFetchOpts(ctx, col))
 	if err != nil {
+		return nil, resp.Stats, err
+	}
+	if err := doccodec.MaterializeFetchResults(col, resp.Results); err != nil {
 		return nil, resp.Stats, err
 	}
 	return resp.Results, resp.Stats, nil
@@ -1453,7 +1475,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			CandidateLimit:       candLimit,
 			MaxPostingsScanned:   maxPostings,
 			IncludeDocuments:     true,
-			DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx),
+			DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx, e.store.RepoChunks),
 			Explain:              true,
 		})
 		if err != nil {
@@ -1561,7 +1583,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			TopK:                 reqTopK,
 			MaxChunksPerParent:   maxPerFile,
 			IncludeDocuments:     true,
-			DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx),
+			DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx, e.store.RepoChunks),
 			Text: &collections.HybridTextQuery{
 				IndexName:          store.TextIndexName,
 				Query:              opts.Query,
@@ -1574,10 +1596,10 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			},
 		}
 		if filter != nil {
-			// Use gomap's O(1) index-state postfilter so broad filters like ext="md"
-			// or top_dir="qm-foundations" (>4096 chunks) succeed with zero primary scans!
+			// Use gomap's O(1) index-state postfilter on JSON collections and
+			// secondary-index prefilter on TemplateV1 collections.
 			hOpts.ScalarFilter = filter
-			hOpts.ScalarFilterStrategy = collections.HybridScalarFilterStrategyIndexStatePostfilter
+			hOpts.ScalarFilterStrategy = doccodec.HybridScalarFilterStrategy(e.store.RepoChunks)
 		}
 		hResp, execNotes, err = searchHybridWithBudgetRetry(e.store.RepoChunks, hOpts)
 	}
@@ -2281,10 +2303,13 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			CandidateLimit:       phraseCandLimit,
 			MaxPostingsScanned:   phraseMaxPostings,
 			IncludeDocuments:     true,
-			DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx),
+			DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx, col),
 			Explain:              true,
 		})
 		if err != nil {
+			return resp, err
+		}
+		if err := doccodec.MaterializeTextResults(col, tResp.Results); err != nil {
 			return resp, err
 		}
 		resp.Explain = tResp.Explain
@@ -2328,7 +2353,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		},
 		MaxChunksPerParent:   maxPerParent,
 		IncludeDocuments:     true,
-		DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx),
+		DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx, col),
 	}
 	if needsPostFilter {
 		// Defer parent collapsing until after body_only / exact_literal / dedupe_content
@@ -2337,7 +2362,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	}
 	if len(leaves) > 0 {
 		hOpts.ScalarFilter = buildScalarFilter(leaves)
-		hOpts.ScalarFilterStrategy = collections.HybridScalarFilterStrategyIndexStatePostfilter
+		hOpts.ScalarFilterStrategy = doccodec.HybridScalarFilterStrategy(col)
 	}
 	hResp, err := searchHybridWithRetry(col, hOpts)
 	if err != nil {
@@ -2812,7 +2837,7 @@ func (e *Engine) GetFilesContextAtRef(ctx context.Context, reqs []FileContextReq
 				if err != nil {
 					return err
 				}
-				fetched, _, err := fetchProjectedDocsFromView(ctx, v, uniqueIDs)
+				fetched, _, err := fetchProjectedDocsFromView(ctx, e.store.RepoChunks, v, uniqueIDs)
 				if err != nil {
 					return err
 				}
@@ -3285,7 +3310,7 @@ func (e *Engine) GetFileContextAtRef(ctx context.Context, path, ref string, ordi
 				return "", nil, false, err
 			}
 			defer view.Close()
-			return readFileContextFromView(ctx, view, lookupPath, trimmed, ordinal, startLine, endLine)
+			return readFileContextFromView(ctx, e.store.RepoChunks, view, lookupPath, trimmed, ordinal, startLine, endLine)
 		}()
 		if err != nil {
 			return FileContextResponse{}, err
@@ -3339,7 +3364,7 @@ func (e *Engine) GetFileContextDetailed(path string, ordinal int, startLine, end
 	if err != nil {
 		return FileContextResponse{}, err
 	}
-	resolvedPath, chunks, found, err := readFileContextFromView(context.Background(), view, lookupPath, trimmed, ordinal, startLine, endLine)
+	resolvedPath, chunks, found, err := readFileContextFromView(context.Background(), e.store.RepoChunks, view, lookupPath, trimmed, ordinal, startLine, endLine)
 	_ = view.Close()
 	if err != nil {
 		return FileContextResponse{}, err
@@ -3357,7 +3382,7 @@ func (e *Engine) GetFileContextDetailed(path string, ordinal int, startLine, end
 	return resp, nil
 }
 
-func readFileContextFromView(ctx context.Context, view *collections.CollectionReadView, lookupPath, trimmed string, ordinal, startLine, endLine int) (string, []FileChunkView, bool, error) {
+func readFileContextFromView(ctx context.Context, col *collections.Collection, view *collections.CollectionReadView, lookupPath, trimmed string, ordinal, startLine, endLine int) (string, []FileChunkView, bool, error) {
 	parentID := store.EncodeParentID(lookupPath)
 	ids, err := chunkChildrenFromReadView(view, parentID)
 	if err != nil {
@@ -3379,7 +3404,7 @@ func readFileContextFromView(ctx context.Context, view *collections.CollectionRe
 		}
 		wantedIDs = append(wantedIDs, id)
 	}
-	fetched, _, err := fetchProjectedDocsFromView(ctx, view, wantedIDs)
+	fetched, _, err := fetchProjectedDocsFromView(ctx, col, view, wantedIDs)
 	if err != nil {
 		return "", nil, false, err
 	}
@@ -3657,7 +3682,7 @@ func (e *Engine) runCollectionHybrid(
 		TopK:                 reqTopK,
 		MaxChunksPerParent:   maxPerParent,
 		IncludeDocuments:     true,
-		DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx),
+		DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx, col),
 		Text: &collections.HybridTextQuery{
 			IndexName:          store.TextIndexName,
 			Query:              query,
@@ -3671,7 +3696,7 @@ func (e *Engine) runCollectionHybrid(
 	}
 	if len(leaves) > 0 {
 		hOpts.ScalarFilter = buildScalarFilter(leaves)
-		hOpts.ScalarFilterStrategy = collections.HybridScalarFilterStrategyIndexStatePostfilter
+		hOpts.ScalarFilterStrategy = doccodec.HybridScalarFilterStrategy(col)
 	}
 	return searchHybridWithBudgetRetry(col, hOpts)
 }

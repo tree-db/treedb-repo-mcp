@@ -1,0 +1,821 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/dashboard"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/memory"
+	"github.com/snissn/treedb-repo-mcp/internal/search"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
+)
+
+func seedMigrationRepoFixture(t *testing.T, withVectors bool) (config.Config, string) {
+	t.Helper()
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "repo-data")
+
+	files := map[string]string{
+		"pkg/engine.go": `package pkg
+
+// WaveguideSolver computes photonic dispersion.
+func WaveguideSolver(x int) int {
+	return HelperScale(x) + 1
+}
+
+func HelperScale(v int) int {
+	return v * 2
+}
+`,
+		"docs/design.md": "# Architecture\n\nTreeDB uses TemplateV1 slotted binary storage for compact collections.\n",
+	}
+	for rel, body := range files {
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = dataDir
+	cfg.GitHubRepo = "acme/migrate-demo"
+	cfg.DisableGitHub = true
+	if withVectors {
+		cfg.Embedding = config.EmbeddingConfig{
+			Provider:   "hashing",
+			Dimensions: 32,
+		}
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		_ = st.Close()
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Seed agent_memories + memory_edges via memory.Service.
+	memSvc := memory.NewService(st)
+	if _, err := memSvc.Retain(ctx, memory.RetainInput{
+		Namespace:     "repo:acme/migrate-demo",
+		Kind:          "decision",
+		Title:         "TemplateV1 migration invariant",
+		Body:          "WaveguideSolver relies on HelperScale for dispersion normalization.",
+		LinkedPaths:   []string{"pkg/engine.go"},
+		LinkedSymbols: []string{"WaveguideSolver"},
+		Entities:      []string{"WaveguideSolver", "HelperScale"},
+		Relations: []memory.RelationInput{
+			{Src: "WaveguideSolver", Relation: "calls", Dst: "HelperScale"},
+		},
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("memory Retain: %v", err)
+	}
+
+	if _, err := st.Maintain(ctx, true, false); err != nil {
+		_ = st.Close()
+		t.Fatalf("Maintain: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	return cfg, cfg.DBDir()
+}
+
+func TestDBMigrateFormat_RepoStoreWithVectorsAndBSON(t *testing.T) {
+	ctx := context.Background()
+	cfg, dbDir := seedMigrationRepoFixture(t, true)
+
+	// Step 1: Convert eligible collections to legacy DocumentFormatJSON so we
+	// test migrating a real legacy JSON + BSON + ColumnStore vector DB.
+	var downOut, downErr bytes.Buffer
+	if err := execDBMigrateFormat([]string{
+		"--db", dbDir,
+		"--target-format", "json",
+		"--preserve-bson=true",
+	}, &downOut, &downErr); err != nil {
+		t.Fatalf("downgrade to legacy json: %v (stderr=%s)", err, downErr.String())
+	}
+
+	// Verify legacy JSON backward compatibility: open, read, search, vector search, write.
+	stLegacy, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open legacy json vector store: %v", err)
+	}
+	if got := stLegacy.RepoSymbols.Meta().Options.DocumentFormat; got != "" && got != collections.DocumentFormatJSON {
+		t.Fatalf("expected legacy repo_symbols=json (or default empty), got %q", got)
+	}
+	if got := stLegacy.CodeGraphAdj.Meta().Options.DocumentFormat; got != collections.DocumentFormatBSON {
+		t.Fatalf("expected code_graph_adj=bson, got %q", got)
+	}
+	engLegacy := search.NewEngine(stLegacy)
+	if res, err := engLegacy.SearchCode(ctx, search.CodeOptions{Query: "WaveguideSolver", Mode: "hybrid", TopK: 5}); err != nil || len(res.Hits) == 0 {
+		t.Fatalf("legacy hybrid SearchCode failed: hits=%d err=%v", len(res.Hits), err)
+	}
+	if res, err := engLegacy.SearchSymbols(ctx, search.SymbolOptions{Name: "WaveguideSolver", DefsOnly: true, TopK: 5}); err != nil || len(res.Hits) == 0 {
+		t.Fatalf("legacy SearchSymbols failed: hits=%d err=%v", len(res.Hits), err)
+	}
+	if res, err := engLegacy.CodeGraph(ctx, search.CodeGraphOptions{Symbol: "HelperScale", Mode: "callers", TopK: 5}); err != nil || len(res.Callers) == 0 {
+		t.Fatalf("legacy CodeGraph failed: callers=%d err=%v", len(res.Callers), err)
+	}
+	if err := stLegacy.Close(); err != nil {
+		t.Fatalf("close legacy store: %v", err)
+	}
+
+	// Step 2: Run `db migrate-format --target-format template-v1` (via parent DataDir resolution too).
+	backupRoot := filepath.Join(t.TempDir(), "backups")
+	// Note: backupRoot may be on same /tmp fs; test default sibling backup path on srcDir's fs.
+	_ = backupRoot
+	var migOut, migErr bytes.Buffer
+	if err := execDBMigrateFormat([]string{
+		"--db", cfg.DataDir,
+		"--target-format", "template-v1",
+		"--compression", "zstd",
+	}, &migOut, &migErr); err != nil {
+		t.Fatalf("migrate-format to template-v1: %v (stderr=%s)", err, migErr.String())
+	}
+
+	var summary dbMigrateSummary
+	if err := json.Unmarshal(migOut.Bytes(), &summary); err != nil {
+		t.Fatalf("parse migrate summary: %v (raw=%s)", err, migOut.String())
+	}
+	if summary.BackupDir == "" {
+		t.Fatalf("expected backup_dir in summary")
+	}
+	if _, err := os.Stat(summary.BackupDir); err != nil {
+		t.Fatalf("expected backup dir %q to exist: %v", summary.BackupDir, err)
+	}
+	if summary.Documents == 0 || summary.SHA256 == "" {
+		t.Fatalf("unexpected empty summary: %+v", summary)
+	}
+
+	// Verify exact 10-collection format policy for vector-enabled repo store.
+	wantFormats := map[string]string{
+		store.ColRepoChunks:    "json", // Hybrid IndexStatePostfilter + ColumnStore float32 vectors
+		store.ColGHItems:       "json",
+		store.ColGHComments:    "json",
+		store.ColAgentMemories: "json",
+		store.ColCodeGraphAdj:  "bson", // BSON preserved!
+		store.ColRepoSymbols:   "template-v1",
+		store.ColRepoEdges:     "template-v1",
+		store.ColRepoFilesMeta: "template-v1",
+		store.ColMemoryEdges:   "template-v1",
+		store.ColSyncState:     "template-v1",
+	}
+	if len(summary.CollectionFormatsAfter) != len(wantFormats) {
+		t.Fatalf("migrated collection count=%d, want %d (all=%+v)", len(summary.CollectionFormatsAfter), len(wantFormats), summary.CollectionFormatsAfter)
+	}
+	for colName, wantFmt := range wantFormats {
+		if got := summary.CollectionFormatsAfter[colName]; got != wantFmt {
+			t.Fatalf("migrated %s format=%q, want %q (all=%+v)", colName, got, wantFmt, summary.CollectionFormatsAfter)
+		}
+	}
+
+	// Step 3: Reopen migrated store and verify search, vectors, symbols, code graph, memory, and new writes!
+	stAfter, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("reopen migrated vector store: %v", err)
+	}
+	defer stAfter.Close()
+
+	engAfter := search.NewEngine(stAfter)
+	if res, err := engAfter.SearchCode(ctx, search.CodeOptions{Query: "WaveguideSolver", Mode: "vector", TopK: 5}); err != nil || len(res.Hits) == 0 {
+		t.Fatalf("post-migration vector SearchCode failed: hits=%d err=%v", len(res.Hits), err)
+	}
+	if res, err := engAfter.SearchCode(ctx, search.CodeOptions{Query: "photonic dispersion", Mode: "hybrid", TopK: 5}); err != nil || len(res.Hits) == 0 {
+		t.Fatalf("post-migration hybrid SearchCode failed: hits=%d err=%v", len(res.Hits), err)
+	}
+	if res, err := engAfter.SearchSymbols(ctx, search.SymbolOptions{Name: "WaveguideSolver", DefsOnly: true, TopK: 5}); err != nil || len(res.Hits) == 0 {
+		t.Fatalf("post-migration SearchSymbols failed: hits=%d err=%v", len(res.Hits), err)
+	}
+	if res, err := engAfter.CodeGraph(ctx, search.CodeGraphOptions{Symbol: "HelperScale", Mode: "callers", TopK: 5}); err != nil || len(res.Callers) == 0 {
+		t.Fatalf("post-migration CodeGraph failed: callers=%d err=%v", len(res.Callers), err)
+	}
+	memAfter := memory.NewService(stAfter)
+	if rec, err := memAfter.Recall(ctx, memory.RecallOptions{Query: "dispersion normalization", TopK: 5, GraphHops: 1}); err != nil || len(rec.Memories) == 0 {
+		t.Fatalf("post-migration memory Recall failed: len=%d err=%v", len(rec.Memories), err)
+	}
+	if gr, err := memAfter.QueryGraph(ctx, memory.GraphQueryOptions{Entity: "WaveguideSolver", Hops: 1, IncludeMemories: true}); err != nil || len(gr.Edges) == 0 {
+		t.Fatalf("post-migration memory QueryGraph failed: edges=%d err=%v", len(gr.Edges), err)
+	}
+}
+
+func TestDBMigrateFormat_LexicalRepoStoreAllEligibleUpgraded(t *testing.T) {
+	ctx := context.Background()
+	cfg, dbDir := seedMigrationRepoFixture(t, false)
+
+	// Downgrade to legacy JSON first, then migrate to TemplateV1.
+	var downOut, downErr bytes.Buffer
+	if err := execDBMigrateFormat([]string{
+		"--db", dbDir,
+		"--target-format", "json",
+	}, &downOut, &downErr); err != nil {
+		t.Fatalf("downgrade lexical store to json: %v (stderr=%s)", err, downErr.String())
+	}
+
+	var migOut, migErr bytes.Buffer
+	if err := execDBMigrateFormat([]string{
+		"--db", dbDir,
+		"--target-format", "template-v1",
+	}, &migOut, &migErr); err != nil {
+		t.Fatalf("migrate lexical store to template-v1: %v (stderr=%s)", err, migErr.String())
+	}
+	var summary dbMigrateSummary
+	if err := json.Unmarshal(migOut.Bytes(), &summary); err != nil {
+		t.Fatalf("parse summary: %v", err)
+	}
+
+	// Verify exact 10-collection format policy for lexical repo store:
+	// 5 eligible collections -> template-v1, 4 hybrid-searchable collections -> json, code_graph_adj -> bson.
+	wantFormats := map[string]string{
+		store.ColRepoChunks:    "json",
+		store.ColGHItems:       "json",
+		store.ColGHComments:    "json",
+		store.ColAgentMemories: "json",
+		store.ColCodeGraphAdj:  "bson",
+		store.ColRepoSymbols:   "template-v1",
+		store.ColRepoEdges:     "template-v1",
+		store.ColRepoFilesMeta: "template-v1",
+		store.ColMemoryEdges:   "template-v1",
+		store.ColSyncState:     "template-v1",
+	}
+	if len(summary.CollectionFormatsAfter) != len(wantFormats) {
+		t.Fatalf("lexical migrated collection count=%d, want %d (all=%+v)", len(summary.CollectionFormatsAfter), len(wantFormats), summary.CollectionFormatsAfter)
+	}
+	for colName, wantFmt := range wantFormats {
+		if gotFmt := summary.CollectionFormatsAfter[colName]; gotFmt != wantFmt {
+			t.Fatalf("lexical migrated %s format=%q, want %q (all=%+v)", colName, gotFmt, wantFmt, summary.CollectionFormatsAfter)
+		}
+	}
+
+	stAfter, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("reopen migrated lexical store: %v", err)
+	}
+	defer stAfter.Close()
+
+	eng := search.NewEngine(stAfter)
+	if res, err := eng.SearchCode(ctx, search.CodeOptions{Query: "WaveguideSolver", Ext: "go", TopK: 5}); err != nil || len(res.Hits) == 0 {
+		t.Fatalf("lexical post-migration filtered SearchCode failed: hits=%d err=%v", len(res.Hits), err)
+	}
+	if res, err := eng.PhraseSearch(ctx, search.PhraseOptions{Phrase: "slotted binary storage", TopK: 5}); err != nil || len(res.Hits) == 0 {
+		t.Fatalf("lexical post-migration PhraseSearch failed: hits=%d err=%v", len(res.Hits), err)
+	}
+	if res, err := eng.SearchSymbols(ctx, search.SymbolOptions{Name: "HelperScale", DefsOnly: true, TopK: 5}); err != nil || len(res.Hits) == 0 {
+		t.Fatalf("lexical post-migration SearchSymbols failed: hits=%d err=%v", len(res.Hits), err)
+	}
+	if res, err := eng.CodeGraph(ctx, search.CodeGraphOptions{Symbol: "HelperScale", Mode: "callers", TopK: 5}); err != nil || len(res.Callers) == 0 {
+		t.Fatalf("lexical post-migration CodeGraph failed: callers=%d err=%v", len(res.Callers), err)
+	}
+	memAfter := memory.NewService(stAfter)
+	if rec, err := memAfter.Recall(ctx, memory.RecallOptions{Query: "WaveguideSolver", TopK: 5, GraphHops: 1}); err != nil || len(rec.Memories) == 0 {
+		t.Fatalf("lexical post-migration memory Recall failed: len=%d err=%v", len(rec.Memories), err)
+	}
+}
+
+func TestDBMigrateFormat_ControlDBWithDottedKeysAndDashboardParity(t *testing.T) {
+	ctx := context.Background()
+	ctrlDir := filepath.Join(t.TempDir(), "control")
+
+	// Seed a rich control.db with all 7 collections, including dotted agent_id keys
+	// in AckBy and DeliveredBy ("codex-5.4", "agent@host.local").
+	cs, err := telemetry.OpenControlStore(ctrlDir)
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		if _, err := cs.RecordTurn(ctx, telemetry.TurnInput{
+			AgentID:   fmt.Sprintf("codex-5.%d", i%2),
+			SessionID: fmt.Sprintf("sess-%d", i%3),
+			Host:      "host.local",
+			Repo:      "snissn/treedb-repo-mcp",
+			TaskRef:   fmt.Sprintf("#15%d", i),
+			Status:    "in_progress",
+			Summary:   fmt.Sprintf("turn summary %d for migration verification", i),
+		}); err != nil {
+			t.Fatalf("RecordTurn %d: %v", i, err)
+		}
+	}
+	for i := 0; i < 15; i++ {
+		if err := cs.RecordEvent(telemetry.EventInput{
+			Tool:          "search_code",
+			Repo:          "snissn/treedb-repo-mcp",
+			AgentID:       "codex-5.4",
+			SessionID:     "sess-0",
+			Host:          "host.local",
+			ClientName:    "codex",
+			Model:         "gpt-5.4",
+			LatencyMs:     int64(4 + i%5),
+			Hits:          3,
+			RequestBytes:  128,
+			ResponseBytes: 2048,
+		}); err != nil {
+			t.Fatalf("RecordEvent %d: %v", i, err)
+		}
+	}
+	msg, err := cs.Coord().SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "coordinator-1.0",
+		ToAgentID:   "*",
+		Subject:     "template-v1 cutover",
+		Body:        "Verify dotted AckBy and DeliveredBy map keys survive JSONL migration.",
+		Repo:        "snissn/treedb-repo-mcp",
+		Priority:    "high",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	// Trigger DeliveredBy + AckBy with dotted agent IDs!
+	cs.Coord().MarkDelivered(ctx, "agent@host.local", []string{msg.ID}, "live_push")
+	if _, err := cs.Coord().AckMessages(ctx, coord.AckInput{AgentID: "codex-5.4", MessageIDs: []string{msg.ID}}); err != nil {
+		t.Fatalf("AckMessages dotted key: %v", err)
+	}
+	if _, err := cs.Coord().AcquireLease(ctx, coord.AcquireLeaseInput{
+		Resource: "repo:snissn/treedb-repo-mcp#156",
+		AgentID:  "codex-5.4",
+		Repo:     "snissn/treedb-repo-mcp",
+		TaskRef:  "#156",
+		TTLSec:   300,
+	}); err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	if _, err := cs.Coord().RecordTurn(ctx, coord.TurnInput{
+		AgentID:   "codex-5.4",
+		SessionID: "sess-0",
+		Repo:      "snissn/treedb-repo-mcp",
+		TaskRef:   "#156",
+		Status:    "in_progress",
+		Summary:   "coord turn verification",
+	}); err != nil {
+		t.Fatalf("Coord RecordTurn: %v", err)
+	}
+	if _, err := cs.Coord().TouchPresence(ctx, coord.TouchPresenceInput{
+		AgentID: "codex-5.4",
+		Host:    "host.local",
+		Repo:    "snissn/treedb-repo-mcp",
+		Status:  "active",
+		Summary: "running migration test",
+	}); err != nil {
+		t.Fatalf("TouchPresence: %v", err)
+	}
+	if err := cs.Close(); err != nil {
+		t.Fatalf("Close control store: %v", err)
+	}
+
+	// Downgrade control.db to legacy DocumentFormatJSON so we test legacy compat + upgrade.
+	var downOut, downErr bytes.Buffer
+	if err := execDBMigrateFormat([]string{
+		"--db", ctrlDir,
+		"--target-format", "json",
+	}, &downOut, &downErr); err != nil {
+		t.Fatalf("downgrade control.db to json: %v (stderr=%s)", err, downErr.String())
+	}
+
+	// Open legacy JSON control.db, verify backward compatibility (write/ack dotted key + /api/schema-health + /api/dashboard).
+	csLegacy, err := telemetry.OpenControlStore(ctrlDir)
+	if err != nil {
+		t.Fatalf("reopen legacy json control.db: %v", err)
+	}
+	if _, err := csLegacy.Coord().AckMessages(ctx, coord.AckInput{AgentID: "agent@host.local", MessageIDs: []string{msg.ID}}); err != nil {
+		t.Fatalf("legacy json AckMessages dotted key: %v", err)
+	}
+	beforeHealth := csLegacy.SchemaHealth()
+	if len(beforeHealth.Collections) != 7 {
+		t.Fatalf("expected 7 control collections, got %d", len(beforeHealth.Collections))
+	}
+	for _, col := range beforeHealth.Collections {
+		if col.DocumentFormat != "json" {
+			t.Fatalf("expected legacy %s format=json, got %q", col.Name, col.DocumentFormat)
+		}
+	}
+	beforeOverview, _, _, _, _ := csLegacy.DashboardSnapshotFiltered(time.Now().UTC(), 24*time.Hour, "", 20, 20)
+	if err := csLegacy.Close(); err != nil {
+		t.Fatalf("close legacy control.db: %v", err)
+	}
+
+	// Migrate control.db -> template-v1!
+	var migOut, migErr bytes.Buffer
+	if err := execDBMigrateFormat([]string{
+		"--db", ctrlDir,
+		"--target-format", "template-v1",
+		"--compression", "zstd",
+	}, &migOut, &migErr); err != nil {
+		t.Fatalf("migrate control.db to template-v1: %v (stderr=%s)", err, migErr.String())
+	}
+
+	// Mount MultiDaemon + dashboard HTTP handler over the migrated ControlStore!
+	repoDir := t.TempDir()
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(t.TempDir(), "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo:  "snissn/treedb-repo-mcp",
+		ControlDBDir: ctrlDir,
+		Defaults:     config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{{
+			Name:    "snissn/treedb-repo-mcp",
+			Path:    repoDir,
+			DataDir: filepath.Join(t.TempDir(), "repo-data"),
+		}},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatalf("ResolveRepoConfigs: %v", err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry over migrated control.db: %v", err)
+	}
+	defer md.Close()
+	csAfter := md.ControlStore()
+	dashHandler := dashboard.New(md)
+
+	reqHealth := httptest.NewRequest(http.MethodGet, "/api/schema-health", nil)
+	recHealth := httptest.NewRecorder()
+	dashHandler.ServeHTTP(recHealth, reqHealth)
+	if recHealth.Code != http.StatusOK {
+		t.Fatalf("/api/schema-health status=%d body=%s", recHealth.Code, recHealth.Body.String())
+	}
+	var afterHealth telemetry.SchemaHealthReport
+	if err := json.Unmarshal(recHealth.Body.Bytes(), &afterHealth); err != nil {
+		t.Fatalf("unmarshal /api/schema-health: %v", err)
+	}
+	if len(afterHealth.Collections) != 7 {
+		t.Fatalf("expected 7 control collections after migration, got %d", len(afterHealth.Collections))
+	}
+	beforeCounts := make(map[string]int, len(beforeHealth.Collections))
+	for _, c := range beforeHealth.Collections {
+		beforeCounts[c.Name] = c.DocumentCount
+	}
+	for _, c := range afterHealth.Collections {
+		if c.DocumentFormat != "template-v1" {
+			t.Fatalf("/api/schema-health %s format=%q, want template-v1", c.Name, c.DocumentFormat)
+		}
+		if c.DocumentCount != beforeCounts[c.Name] {
+			t.Fatalf("/api/schema-health %s count=%d, want %d", c.Name, c.DocumentCount, beforeCounts[c.Name])
+		}
+	}
+
+	reqDash := httptest.NewRequest(http.MethodGet, "/api/dashboard?window=24h", nil)
+	recDash := httptest.NewRecorder()
+	dashHandler.ServeHTTP(recDash, reqDash)
+	if recDash.Code != http.StatusOK {
+		t.Fatalf("/api/dashboard status=%d body=%s", recDash.Code, recDash.Body.String())
+	}
+	var dashBody struct {
+		Overview telemetry.DashboardOverview `json:"overview"`
+	}
+	if err := json.Unmarshal(recDash.Body.Bytes(), &dashBody); err != nil {
+		t.Fatalf("unmarshal /api/dashboard: %v", err)
+	}
+	if dashBody.Overview.Turns24h != beforeOverview.Turns24h || dashBody.Overview.Queries24h != beforeOverview.Queries24h {
+		t.Fatalf("/api/dashboard KPI mismatch: got turns=%d queries=%d, want turns=%d queries=%d",
+			dashBody.Overview.Turns24h, dashBody.Overview.Queries24h, beforeOverview.Turns24h, beforeOverview.Queries24h)
+	}
+
+	// Verify dotted keys in AckBy & DeliveredBy survived migration cleanly AND new dotted acks work.
+	msgs := csAfter.Coord().ListMessages(ctx, coord.MessageListOptions{Limit: 10})
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 message after migration, got %d", len(msgs))
+	}
+	if msgs[0].AckBy["codex-5.4"] == 0 || msgs[0].AckBy["agent@host.local"] == 0 {
+		t.Fatalf("dotted AckBy keys lost across migration: %+v", msgs[0].AckBy)
+	}
+	if msgs[0].DeliveredBy["agent@host.local"] == 0 {
+		t.Fatalf("dotted DeliveredBy key lost across migration: %+v", msgs[0].DeliveredBy)
+	}
+	if _, err := csAfter.Coord().AckMessages(ctx, coord.AckInput{AgentID: "gemini-3.1.pro", MessageIDs: []string{msg.ID}}); err != nil {
+		t.Fatalf("post-migration AckMessages with dotted key failed: %v", err)
+	}
+}
+
+func TestDBExportImportJSONL_RoundTripAndFormatOverride(t *testing.T) {
+	_, dbDir := seedMigrationRepoFixture(t, false)
+	tmpDir := t.TempDir()
+
+	for _, tc := range []struct {
+		name string
+		ext  string
+		comp string
+	}{
+		{name: "zstd", ext: ".jsonl.zst", comp: "zstd"},
+		{name: "gzip", ext: ".jsonl.gz", comp: "gzip"},
+		{name: "none", ext: ".jsonl", comp: "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jsonlFile := filepath.Join(tmpDir, "dump-"+tc.name+tc.ext)
+			var expOut, expErr bytes.Buffer
+			if err := execDBExportJSONL([]string{
+				"--db", dbDir,
+				"--out", jsonlFile,
+				"--compression", tc.comp,
+			}, &expOut, &expErr); err != nil {
+				t.Fatalf("export-jsonl (%s): %v (stderr=%s)", tc.name, err, expErr.String())
+			}
+			var expSum dbExportSummary
+			if err := json.Unmarshal(expOut.Bytes(), &expSum); err != nil {
+				t.Fatalf("parse export summary: %v", err)
+			}
+			fi, err := os.Stat(jsonlFile)
+			if err != nil {
+				t.Fatalf("stat exported file: %v", err)
+			}
+			if perm := fi.Mode().Perm(); perm != 0o600 {
+				t.Fatalf("exported file %s mode=%04o, want 0600", jsonlFile, perm)
+			}
+
+			dstDir := filepath.Join(tmpDir, "imported-"+tc.name)
+			var impOut, impErr bytes.Buffer
+			if err := execDBImportJSONL([]string{
+				"--db", dstDir,
+				"--in", jsonlFile,
+				"--target-format", "template-v1",
+				"--format-override", "sync_state=json",
+			}, strings.NewReader(""), &impOut, &impErr); err != nil {
+				t.Fatalf("import-jsonl (%s): %v (stderr=%s)", tc.name, err, impErr.String())
+			}
+			var impSum dbImportSummary
+			if err := json.Unmarshal(impOut.Bytes(), &impSum); err != nil {
+				t.Fatalf("parse import summary: %v", err)
+			}
+			if impSum.SHA256 != expSum.SHA256 || impSum.Documents != expSum.Documents || impSum.Collections != expSum.Collections {
+				t.Fatalf("round-trip mismatch: exp=%+v imp=%+v", expSum, impSum)
+			}
+			if impSum.CollectionFormats[store.ColSyncState] != "json" {
+				t.Fatalf("expected --format-override sync_state=json, got %q", impSum.CollectionFormats[store.ColSyncState])
+			}
+			if impSum.CollectionFormats[store.ColCodeGraphAdj] != "bson" {
+				t.Fatalf("expected code_graph_adj preserved as bson, got %q", impSum.CollectionFormats[store.ColCodeGraphAdj])
+			}
+		})
+	}
+}
+
+func TestDBMigrateFormat_BackupPreservationAndRollbackSafety(t *testing.T) {
+	cfg, dbDir := seedMigrationRepoFixture(t, false)
+	beforeSize := dirSizeBytes(dbDir)
+
+	// 1. Invalid --target-format must fail cleanly without touching original DB.
+	var out, errBuf bytes.Buffer
+	if err := execDBMigrateFormat([]string{
+		"--db", dbDir,
+		"--target-format", "invalid-format",
+	}, &out, &errBuf); err == nil {
+		t.Fatalf("expected invalid --target-format to fail")
+	}
+	if after := dirSizeBytes(dbDir); after != beforeSize {
+		t.Fatalf("original DB modified on invalid format error: before=%d after=%d", beforeSize, after)
+	}
+
+	// 2. Corrupt JSONL import into a fresh non-existent target must fail cleanly
+	// without creating a partial target directory or leaving stray staging dirs.
+	corruptFile := filepath.Join(t.TempDir(), "corrupt.jsonl")
+	if err := os.WriteFile(corruptFile, []byte("{\"type\":\"header\",\"version\":1}\n{not valid json\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	corruptParent := t.TempDir()
+	corruptTarget := filepath.Join(corruptParent, "corrupt-target")
+	out.Reset()
+	errBuf.Reset()
+	if err := execDBImportJSONL([]string{
+		"--db", corruptTarget,
+		"--in", corruptFile,
+		"--target-format", "template-v1",
+	}, strings.NewReader(""), &out, &errBuf); err == nil {
+		t.Fatalf("expected corrupt JSONL import to fail")
+	}
+	if _, err := os.Stat(corruptTarget); !os.IsNotExist(err) {
+		t.Fatalf("expected failed fresh import not to leave partial target dir %q (stat err=%v)", corruptTarget, err)
+	}
+	if leftovers, err := os.ReadDir(corruptParent); err != nil || len(leftovers) != 0 {
+		t.Fatalf("expected no stray staging dirs in %q, got %v (err=%v)", corruptParent, leftovers, err)
+	}
+
+	// 3. --keep-jsonl inside source DB directory must be rejected.
+	out.Reset()
+	errBuf.Reset()
+	if err := execDBMigrateFormat([]string{
+		"--db", dbDir,
+		"--target-format", "template-v1",
+		"--keep-jsonl", filepath.Join(dbDir, "export.jsonl.zst"),
+	}, &out, &errBuf); err == nil {
+		t.Fatalf("expected --keep-jsonl inside source DB dir to be rejected")
+	}
+
+	// 4. Symlinked --db path must resolve cleanly for migrate-format.
+	symlinkPath := filepath.Join(t.TempDir(), "db-link")
+	if err := os.Symlink(dbDir, symlinkPath); err != nil {
+		t.Fatalf("symlink dbDir: %v", err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := execDBMigrateFormat([]string{
+		"--db", symlinkPath,
+		"--target-format", "template-v1",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("migrate-format via symlink %q failed: %v (stderr=%s)", symlinkPath, err, errBuf.String())
+	}
+	var symSum dbMigrateSummary
+	if err := json.Unmarshal(out.Bytes(), &symSum); err != nil {
+		t.Fatalf("parse symlink migration summary: %v", err)
+	}
+	if symSum.CollectionFormatsAfter[store.ColRepoSymbols] != "template-v1" || symSum.CollectionFormatsAfter[store.ColCodeGraphAdj] != "bson" {
+		t.Fatalf("unexpected formats after symlink migration: %+v", symSum.CollectionFormatsAfter)
+	}
+
+	// 5. No stray .migrating. directories left next to dbDir and original DB still opens cleanly.
+	entries, err := os.ReadDir(filepath.Dir(dbDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".migrating.") {
+			t.Fatalf("stray staging dir left behind: %s", e.Name())
+		}
+	}
+	st, err := store.Open(cfg, true)
+	if err != nil {
+		t.Fatalf("original DB should still open cleanly after failed attempts: %v", err)
+	}
+	_ = st.Close()
+}
+
+func TestDBMigrateFormat_DiskSize(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping disk-size measurement in -short mode")
+	}
+	ctx := context.Background()
+
+	// 1. Realistic control.db (800 MCP events + 120 turns + 60 messages + 40 leases + 30 presence).
+	ctrlDir := filepath.Join(t.TempDir(), "control")
+	cs, err := telemetry.OpenControlStore(ctrlDir)
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	tools := []string{"search_code", "find_symbol", "get_file_context", "memory_pack", "register_turn", "phrase_search"}
+	for i := 0; i < 800; i++ {
+		if err := cs.RecordEvent(telemetry.EventInput{
+			Tool:            tools[i%len(tools)],
+			Repo:            fmt.Sprintf("snissn/repo-%d", i%8),
+			AgentID:         fmt.Sprintf("agy-worker-%02d", i%20),
+			SessionID:       fmt.Sprintf("sess-%02d", i%25),
+			Host:            "host185.local",
+			ClientName:      "antigravity",
+			Harness:         "antigravity",
+			Model:           "gemini-4-neon-medium",
+			Mode:            "hybrid",
+			QueryPreview:    fmt.Sprintf("query sample %d for storage measurement", i),
+			ArgsSanitized:   `{"query":"find_symbol ControlStore DashboardSnapshotFiltered","repo":"snissn/repo-0","top_k":12}`,
+			ResponsePreview: `{"hits":[{"path":"internal/telemetry/control_store.go","score":12.4}]}`,
+			RequestBytes:    256,
+			ResponseBytes:   4096,
+			LatencyMs:       int64(3 + i%12),
+			Hits:            5,
+		}); err != nil {
+			t.Fatalf("RecordEvent %d: %v", i, err)
+		}
+	}
+	for i := 0; i < 120; i++ {
+		if _, err := cs.RecordTurn(ctx, telemetry.TurnInput{
+			AgentID:    fmt.Sprintf("agy-worker-%02d", i%20),
+			SessionID:  fmt.Sprintf("sess-%02d", i%25),
+			Host:       "host185.local",
+			Repo:       fmt.Sprintf("snissn/repo-%d", i%8),
+			Branch:     "main",
+			TaskRef:    fmt.Sprintf("#%d", 100+i),
+			Status:     "in_progress",
+			Summary:    fmt.Sprintf("Completed turn %d verifying TemplateV1 storage layout and query parity", i),
+			NextAction: "Run verification suite",
+		}); err != nil {
+			t.Fatalf("RecordTurn %d: %v", i, err)
+		}
+	}
+	for i := 0; i < 60; i++ {
+		m, err := cs.Coord().SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: fmt.Sprintf("agy-worker-%02d", i%10),
+			ToAgentID:   "*",
+			Subject:     fmt.Sprintf("Coordination update %d", i),
+			Body:        fmt.Sprintf("Status checkpoint %d for snissn/repo-%d migration", i, i%8),
+			Repo:        fmt.Sprintf("snissn/repo-%d", i%8),
+			Priority:    "normal",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage %d: %v", i, err)
+		}
+		_, _ = cs.Coord().AckMessages(ctx, coord.AckInput{AgentID: "codex-5.4", MessageIDs: []string{m.ID}})
+	}
+	for i := 0; i < 40; i++ {
+		_, _ = cs.Coord().AcquireLease(ctx, coord.AcquireLeaseInput{
+			Resource: fmt.Sprintf("repo:snissn/repo-%d/pkg/mod_%d.go", i%8, i),
+			AgentID:  fmt.Sprintf("agy-worker-%02d", i%20),
+			Repo:     fmt.Sprintf("snissn/repo-%d", i%8),
+			TaskRef:  fmt.Sprintf("#%d", 200+i),
+			TTLSec:   300,
+		})
+	}
+	for i := 0; i < 30; i++ {
+		_, _ = cs.Coord().TouchPresence(ctx, coord.TouchPresenceInput{
+			AgentID: fmt.Sprintf("agy-worker-%02d", i),
+			Host:    "host185.local",
+			Repo:    fmt.Sprintf("snissn/repo-%d", i%8),
+			Status:  "active",
+			Summary: "active worker",
+		})
+	}
+	if err := cs.Close(); err != nil {
+		t.Fatalf("close control store: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := execDBMigrateFormat([]string{"--db", ctrlDir, "--target-format", "json"}, &out, &errBuf); err != nil {
+		t.Fatalf("control -> json: %v (%s)", err, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := execDBMigrateFormat([]string{"--db", ctrlDir, "--target-format", "template-v1"}, &out, &errBuf); err != nil {
+		t.Fatalf("control json -> template-v1: %v (%s)", err, errBuf.String())
+	}
+	var ctrlSum dbMigrateSummary
+	if err := json.Unmarshal(out.Bytes(), &ctrlSum); err != nil {
+		t.Fatalf("unmarshal control summary: %v", err)
+	}
+	t.Logf("DISK_CONTROL_DB docs=%d json_bytes=%d (%.3f MiB) template_v1_bytes=%d (%.3f MiB) saved_bytes=%d (%.2f%%)",
+		ctrlSum.Documents, ctrlSum.BeforeBytes, float64(ctrlSum.BeforeBytes)/(1024*1024),
+		ctrlSum.AfterBytes, float64(ctrlSum.AfterBytes)/(1024*1024),
+		ctrlSum.SavedBytes, ctrlSum.SavedPct)
+
+	// 2. Realistic lexical repo store (indexing this repository checkout!).
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("abs repo root: %v", err)
+	}
+	repoCfg, err := config.DefaultConfig(repoRoot)
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	repoCfg.DataDir = filepath.Join(t.TempDir(), "repo-data")
+	repoCfg.GitHubRepo = "snissn/treedb-repo-mcp"
+	repoCfg.DisableGitHub = true
+
+	st, err := store.Open(repoCfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		_ = st.Close()
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	if _, err := st.Maintain(ctx, true, true); err != nil {
+		_ = st.Close()
+		t.Fatalf("Maintain: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close repo store: %v", err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := execDBMigrateFormat([]string{"--db", repoCfg.DataDir, "--target-format", "json"}, &out, &errBuf); err != nil {
+		t.Fatalf("repo -> json: %v (%s)", err, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := execDBMigrateFormat([]string{"--db", repoCfg.DataDir, "--target-format", "template-v1"}, &out, &errBuf); err != nil {
+		t.Fatalf("repo json -> template-v1: %v (%s)", err, errBuf.String())
+	}
+	var repoSum dbMigrateSummary
+	if err := json.Unmarshal(out.Bytes(), &repoSum); err != nil {
+		t.Fatalf("unmarshal repo summary: %v", err)
+	}
+	t.Logf("DISK_REPO_LEXICAL docs=%d json_bytes=%d (%.3f MiB) template_v1_bytes=%d (%.3f MiB) saved_bytes=%d (%.2f%%)",
+		repoSum.Documents, repoSum.BeforeBytes, float64(repoSum.BeforeBytes)/(1024*1024),
+		repoSum.AfterBytes, float64(repoSum.AfterBytes)/(1024*1024),
+		repoSum.SavedBytes, repoSum.SavedPct)
+}

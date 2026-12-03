@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 )
 
 const (
@@ -567,6 +569,12 @@ func (s *Service) Consolidate(ctx context.Context, opts ConsolidateOptions) (Con
 
 	// Collect all active memories (filtered by optional namespace).
 	var active []MemoryRecord
+	memReader, err := doccodec.NewReader(s.store.AgentMemories)
+	if err != nil {
+		return ConsolidateResponse{}, fmt.Errorf("open agent_memories reader: %w", err)
+	}
+	defer memReader.Close()
+
 	var afterID []byte
 	for {
 		if err := ctx.Err(); err != nil {
@@ -575,8 +583,12 @@ func (s *Service) Consolidate(ctx context.Context, opts ConsolidateOptions) (Con
 		var lastID []byte
 		more, err := s.store.AgentMemories.ScanDocumentsAfterFunc(afterID, 256, func(dr collections.DocumentRecord) (bool, error) {
 			lastID = append(lastID[:0], dr.ID...)
+			doc, mErr := memReader.JSON(dr.Document)
+			if mErr != nil {
+				return false, mErr
+			}
 			var rec MemoryRecord
-			if DecodeMemoryRecord(dr.Document, &rec) != nil || !rec.Active {
+			if DecodeMemoryRecord(doc, &rec) != nil || !rec.Active {
 				return true, nil
 			}
 			if rec.ExpiresAt > 0 && rec.ExpiresAt <= nowUnix {
@@ -788,7 +800,7 @@ func (s *Service) UpdateVerification(ctx context.Context, id, status string) (Me
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	raw, err := s.store.AgentMemories.Get([]byte(id))
+	raw, err := doccodec.GetJSON(s.store.AgentMemories, []byte(id))
 	if err != nil {
 		return MemoryView{}, fmt.Errorf("load memory %q: %w", id, err)
 	}

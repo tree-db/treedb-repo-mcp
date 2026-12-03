@@ -12,6 +12,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -70,7 +71,7 @@ func TestAnalyzerCodeStemmingFuzzyAndCompoundIdentifierOperator(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal gh item: %v", err)
 	}
-	if _, err := st.GHItems.InsertBatch([][]byte{[]byte("issue:1#0")}, [][]byte{ghDoc}); err != nil {
+	if _, err := doccodec.InsertBatchJSON(st.GHItems, [][]byte{[]byte("issue:1#0")}, [][]byte{ghDoc}); err != nil {
 		t.Fatalf("insert gh item: %v", err)
 	}
 

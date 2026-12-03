@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -628,7 +629,7 @@ func TestGetFilesContextAtRef_ConcurrentChunkReplacementSnapshotConsistency(t *t
 	parentID := [][]byte{[]byte(store.EncodeParentID("grow.md"))}
 
 	replaceChunks := func(ids, docs [][]byte) error {
-		if _, err := st.RepoChunks.DeleteChunkedDocuments(parentID); err != nil {
+		if _, err := doccodec.DeleteChunkedDocuments(st.RepoChunks, parentID); err != nil {
 			return err
 		}
 		return st.InsertBatchWithVectors(st.RepoChunks, ids, docs, nil)

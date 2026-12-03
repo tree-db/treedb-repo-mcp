@@ -9,6 +9,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -160,7 +161,7 @@ func (c *ControlStore) canonicalRepoLocked(raw string) string {
 		return trimmed
 	}
 	key := strings.ToLower(trimmed)
-	if doc, err := c.usageCol.Get([]byte(key)); err == nil && len(doc) > 0 {
+	if doc, err := doccodec.GetJSON(c.usageCol, []byte(key)); err == nil && len(doc) > 0 {
 		var u RepoUsage
 		if DecodeRepoUsage(doc, &u) == nil && strings.TrimSpace(u.Repo) != "" {
 			return strings.TrimSpace(u.Repo)
@@ -205,14 +206,20 @@ func (c *ControlStore) loadTurnsByIDsLocked(ids [][]byte) []TurnRecord {
 	if len(ids) == 0 || c.turnsCol == nil {
 		return nil
 	}
+	reader, err := doccodec.NewReader(c.turnsCol)
+	if err != nil {
+		return nil
+	}
+	defer reader.Close()
+
 	out := make([]TurnRecord, 0, len(ids))
 	var buf []byte
 	for _, id := range ids {
-		raw, found, err := c.turnsCol.GetInto(id, buf[:0])
+		raw, nextBuf, found, err := reader.GetIntoJSON(id, buf)
+		buf = nextBuf
 		if err != nil || !found || len(raw) == 0 {
 			continue
 		}
-		buf = raw
 		var rec TurnRecord
 		if DecodeTurnRecord(raw, &rec) == nil {
 			out = append(out, rec)
@@ -225,14 +232,20 @@ func (c *ControlStore) loadTurnsReverseLimitLocked(ids [][]byte, limit int, matc
 	if len(ids) == 0 || c.turnsCol == nil || limit <= 0 {
 		return nil
 	}
+	reader, err := doccodec.NewReader(c.turnsCol)
+	if err != nil {
+		return nil
+	}
+	defer reader.Close()
+
 	out := make([]TurnRecord, 0, min(len(ids), limit))
 	var buf []byte
 	for i := len(ids) - 1; i >= 0; i-- {
-		raw, found, err := c.turnsCol.GetInto(ids[i], buf[:0])
+		raw, nextBuf, found, err := reader.GetIntoJSON(ids[i], buf)
+		buf = nextBuf
 		if err != nil || !found || len(raw) == 0 {
 			continue
 		}
-		buf = raw
 		var rec TurnRecord
 		if DecodeTurnRecord(raw, &rec) != nil {
 			continue
@@ -251,14 +264,20 @@ func (c *ControlStore) loadEventsByIDsLocked(ids [][]byte) []EventRecord {
 	if len(ids) == 0 || c.eventsCol == nil {
 		return nil
 	}
+	reader, err := doccodec.NewReader(c.eventsCol)
+	if err != nil {
+		return nil
+	}
+	defer reader.Close()
+
 	out := make([]EventRecord, 0, len(ids))
 	var buf []byte
 	for _, id := range ids {
-		raw, found, err := c.eventsCol.GetInto(id, buf[:0])
+		raw, nextBuf, found, err := reader.GetIntoJSON(id, buf)
+		buf = nextBuf
 		if err != nil || !found || len(raw) == 0 {
 			continue
 		}
-		buf = raw
 		var rec EventRecord
 		if DecodeEventRecord(raw, &rec) == nil {
 			out = append(out, rec)
@@ -271,14 +290,20 @@ func (c *ControlStore) loadEventsReverseLimitLocked(ids [][]byte, limit int, mat
 	if len(ids) == 0 || c.eventsCol == nil || limit <= 0 {
 		return nil
 	}
+	reader, err := doccodec.NewReader(c.eventsCol)
+	if err != nil {
+		return nil
+	}
+	defer reader.Close()
+
 	out := make([]EventRecord, 0, min(len(ids), limit))
 	var buf []byte
 	for i := len(ids) - 1; i >= 0; i-- {
-		raw, found, err := c.eventsCol.GetInto(ids[i], buf[:0])
+		raw, nextBuf, found, err := reader.GetIntoJSON(ids[i], buf)
+		buf = nextBuf
 		if err != nil || !found || len(raw) == 0 {
 			continue
 		}
-		buf = raw
 		var rec EventRecord
 		if DecodeEventRecord(raw, &rec) != nil {
 			continue

@@ -20,6 +20,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -341,14 +342,12 @@ func (s *Service) persistMemoryLocked(ctx context.Context, rec MemoryRecord, isR
 
 	if !s.store.HasMemoryVectors() {
 		if !isReplace {
-			if _, err := s.store.AgentMemories.Insert(id, raw); err != nil {
+			if _, err := doccodec.InsertJSON(s.store.AgentMemories, id, raw); err != nil {
 				return fmt.Errorf("insert memory: %w", err)
 			}
 			return nil
 		}
-		if _, _, err := s.store.AgentMemories.Update(id, func([]byte) ([]byte, bool, error) {
-			return raw, true, nil
-		}); err != nil {
+		if _, _, err := doccodec.UpdateJSON(s.store.AgentMemories, id, raw); err != nil {
 			return fmt.Errorf("update memory %q: %w", rec.ID, err)
 		}
 		return nil
@@ -545,7 +544,7 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 	var prevRec MemoryRecord
 	hasPrev := false
 	if supersedes != "" {
-		rawPrev, err := s.store.AgentMemories.Get([]byte(supersedes))
+		rawPrev, err := doccodec.GetJSON(s.store.AgentMemories, []byte(supersedes))
 		if err != nil {
 			return MemoryView{}, fmt.Errorf("load superseded memory %q: %w", supersedes, err)
 		}
@@ -653,9 +652,16 @@ func (s *Service) findNearDuplicateLocked(ns, title, body string, nowUnix int64)
 	normBody := strings.ToLower(strings.Join(strings.Fields(body), " "))
 	bestID := ""
 	bestSim := 0.0
+	reader, err := doccodec.NewReader(s.store.AgentMemories)
+	if err != nil {
+		return "", 0
+	}
+	defer reader.Close()
+	var rawBuf []byte
 	for _, id := range ids {
-		raw, err := s.store.AgentMemories.Get(id)
-		if err != nil || len(raw) == 0 {
+		raw, nextBuf, found, err := reader.GetIntoJSON(id, rawBuf)
+		rawBuf = nextBuf
+		if err != nil || !found || len(raw) == 0 {
 			continue
 		}
 		var rec MemoryRecord
@@ -745,7 +751,7 @@ func (s *Service) Invalidate(ctx context.Context, in InvalidateInput) (MemoryVie
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	raw, err := s.store.AgentMemories.Get([]byte(id))
+	raw, err := doccodec.GetJSON(s.store.AgentMemories, []byte(id))
 	if err != nil {
 		return MemoryView{}, fmt.Errorf("load memory %q: %w", id, err)
 	}
@@ -1186,12 +1192,10 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		// 2. Lexical leg (lexical or hybrid mode).
 		if useMode == "lexical" || useMode == "hybrid" {
 			hOpts := collections.HybridSearchOptions{
-				Context:          ctx,
-				TopK:             fetchK,
-				IncludeDocuments: true,
-				DocumentFetchOptions: collections.DocumentFetchOptions{
-					ExcludePaths: []string{"embedding"},
-				},
+				Context:              ctx,
+				TopK:                 fetchK,
+				IncludeDocuments:     true,
+				DocumentFetchOptions: doccodec.DocumentFetchOptionsExcludingEmbedding(ctx, s.store.AgentMemories),
 				Text: &collections.HybridTextQuery{
 					IndexName:          store.TextIndexName,
 					Query:              q,
@@ -1204,11 +1208,14 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 			}
 			if filter != nil {
 				hOpts.ScalarFilter = filter
-				hOpts.ScalarFilterStrategy = collections.HybridScalarFilterStrategyIndexStatePostfilter
+				hOpts.ScalarFilterStrategy = doccodec.HybridScalarFilterStrategy(s.store.AgentMemories)
 			}
 			hResp, err := s.store.AgentMemories.SearchHybrid(hOpts)
 			if err != nil {
 				return RecallResponse{}, fmt.Errorf("search agent_memories: %w", err)
+			}
+			if err := doccodec.MaterializeHybridResults(s.store.AgentMemories, hResp.Results); err != nil {
+				return RecallResponse{}, fmt.Errorf("materialize agent_memories: %w", err)
 			}
 			for i, r := range hResp.Results {
 				if !r.DocumentFound || len(r.Document) == 0 {
@@ -1237,10 +1244,21 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		}
 
 		// 3. Materialize any vector-only candidates and apply filters + soft ranking.
+		var memReader *doccodec.Reader
+		var rawBuf []byte
 		for id, ce := range fused {
 			if !ce.has {
-				raw, err := s.store.AgentMemories.Get([]byte(id))
-				if err != nil || len(raw) == 0 {
+				if memReader == nil {
+					var rErr error
+					memReader, rErr = doccodec.NewReader(s.store.AgentMemories)
+					if rErr != nil {
+						continue
+					}
+					defer memReader.Close()
+				}
+				raw, nextBuf, found, err := memReader.GetIntoJSON([]byte(id), rawBuf)
+				rawBuf = nextBuf
+				if err != nil || !found || len(raw) == 0 {
 					continue
 				}
 				if DecodeMemoryRecord(raw, &ce.rec) != nil {
@@ -1271,42 +1289,42 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("active", true)
 		default:
 			const pageSize = 4096
-			var afterID []byte
-			for {
-				var lastID []byte
-				more, scanErr := s.store.AgentMemories.ScanDocumentsAfterFunc(afterID, pageSize, func(doc collections.DocumentRecord) (bool, error) {
-					lastID = append(lastID[:0], doc.ID...)
-					var rec MemoryRecord
-					if DecodeMemoryRecord(doc.Document, &rec) == nil && matchesFilters(rec) {
-						matched = append(matched, scoredRec{rec: rec, score: float64(rec.UpdatedAt)})
-					}
-					return true, nil
-				})
-				if scanErr != nil {
-					return RecallResponse{}, fmt.Errorf("scan agent_memories: %w", scanErr)
+			scanErr := doccodec.ForEachJSON(s.store.AgentMemories, pageSize, func(_, doc []byte) error {
+				var rec MemoryRecord
+				if DecodeMemoryRecord(doc, &rec) == nil && matchesFilters(rec) {
+					matched = append(matched, scoredRec{rec: rec, score: float64(rec.UpdatedAt)})
 				}
-				if !more || len(lastID) == 0 {
-					break
-				}
-				afterID = append(afterID[:0], lastID...)
+				return nil
+			})
+			if scanErr != nil {
+				return RecallResponse{}, fmt.Errorf("scan agent_memories: %w", scanErr)
 			}
 		}
 		if idxErr != nil {
 			return RecallResponse{}, fmt.Errorf("query agent_memories index: %w", idxErr)
 		}
-		for _, id := range candIDs {
-			raw, err := s.store.AgentMemories.Get(id)
-			if err != nil || len(raw) == 0 {
-				continue
+		if len(candIDs) > 0 {
+			candReader, rErr := doccodec.NewReader(s.store.AgentMemories)
+			if rErr != nil {
+				return RecallResponse{}, fmt.Errorf("open agent_memories reader: %w", rErr)
 			}
-			var rec MemoryRecord
-			if DecodeMemoryRecord(raw, &rec) != nil {
-				continue
+			defer candReader.Close()
+			var rawBuf []byte
+			for _, id := range candIDs {
+				raw, nextBuf, found, err := candReader.GetIntoJSON(id, rawBuf)
+				rawBuf = nextBuf
+				if err != nil || !found || len(raw) == 0 {
+					continue
+				}
+				var rec MemoryRecord
+				if DecodeMemoryRecord(raw, &rec) != nil {
+					continue
+				}
+				if !matchesFilters(rec) {
+					continue
+				}
+				matched = append(matched, scoredRec{rec: rec, score: float64(rec.UpdatedAt)})
 			}
-			if !matchesFilters(rec) {
-				continue
-			}
-			matched = append(matched, scoredRec{rec: rec, score: float64(rec.UpdatedAt)})
 		}
 	}
 
@@ -1400,22 +1418,28 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 			seeds = append(seeds, v.Entities...)
 		}
 		// Seed explicit entity edges directly attached to each recalled memory_id too.
-		for _, v := range views {
-			if eids, err := s.store.MemoryEdges.FindByIndexValue("memory_id", v.ID); err == nil {
-				for _, eid := range eids {
-					if raw, gErr := s.store.MemoryEdges.Get(eid); gErr == nil && len(raw) > 0 {
-						var er EdgeRecord
-						if DecodeEdgeRecord(raw, &er) == nil {
-							if !strings.HasPrefix(er.SrcEntity, "memory:") {
-								seeds = append(seeds, er.SrcEntity)
-							}
-							if !strings.HasPrefix(er.DstEntity, "memory:") {
-								seeds = append(seeds, er.DstEntity)
+		if edgeReader, erErr := doccodec.NewReader(s.store.MemoryEdges); erErr == nil {
+			var edgeBuf []byte
+			for _, v := range views {
+				if eids, err := s.store.MemoryEdges.FindByIndexValue("memory_id", v.ID); err == nil {
+					for _, eid := range eids {
+						raw, nextBuf, found, gErr := edgeReader.GetIntoJSON(eid, edgeBuf)
+						edgeBuf = nextBuf
+						if gErr == nil && found && len(raw) > 0 {
+							var er EdgeRecord
+							if DecodeEdgeRecord(raw, &er) == nil {
+								if !strings.HasPrefix(er.SrcEntity, "memory:") {
+									seeds = append(seeds, er.SrcEntity)
+								}
+								if !strings.HasPrefix(er.DstEntity, "memory:") {
+									seeds = append(seeds, er.DstEntity)
+								}
 							}
 						}
 					}
 				}
 			}
+			_ = edgeReader.Close()
 		}
 		edges, _, discoveredMemIDs, gErr := s.traverseEdges(ctx, seeds, graphTraverseOpts{
 			Namespace:       nsFilter,
@@ -1428,35 +1452,40 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		if gErr == nil && len(edges) > 0 {
 			resp.RelatedEdges = edges
 			maxRelated := min(topK, 10)
-			for _, mid := range discoveredMemIDs {
-				if len(resp.RelatedMemories) >= maxRelated {
-					break
+			if relReader, rrErr := doccodec.NewReader(s.store.AgentMemories); rrErr == nil {
+				var relBuf []byte
+				for _, mid := range discoveredMemIDs {
+					if len(resp.RelatedMemories) >= maxRelated {
+						break
+					}
+					if _, already := seenMem[mid]; already {
+						continue
+					}
+					raw, nextBuf, found, gErr := relReader.GetIntoJSON([]byte(mid), relBuf)
+					relBuf = nextBuf
+					if gErr != nil || !found || len(raw) == 0 {
+						continue
+					}
+					var rec MemoryRecord
+					if DecodeMemoryRecord(raw, &rec) != nil {
+						continue
+					}
+					if !matchesFilters(rec) {
+						continue
+					}
+					rv := recordToView(rec, 0)
+					accCnt, accLast := s.getAccess(rec.ID, rec.AccessCount, rec.LastAccessedAt)
+					rv.AccessCount = accCnt
+					if accLast > 0 {
+						rv.LastAccessedAt = time.Unix(accLast, 0).UTC().Format(time.RFC3339)
+					}
+					if sigs := ScanPromptInjection(rec.Title, rec.Body); len(sigs) > 0 {
+						rv.InjectionWarning = true
+						rv.InjectionSignals = sigs
+					}
+					resp.RelatedMemories = append(resp.RelatedMemories, rv)
 				}
-				if _, already := seenMem[mid]; already {
-					continue
-				}
-				raw, gErr := s.store.AgentMemories.Get([]byte(mid))
-				if gErr != nil || len(raw) == 0 {
-					continue
-				}
-				var rec MemoryRecord
-				if DecodeMemoryRecord(raw, &rec) != nil {
-					continue
-				}
-				if !matchesFilters(rec) {
-					continue
-				}
-				rv := recordToView(rec, 0)
-				accCnt, accLast := s.getAccess(rec.ID, rec.AccessCount, rec.LastAccessedAt)
-				rv.AccessCount = accCnt
-				if accLast > 0 {
-					rv.LastAccessedAt = time.Unix(accLast, 0).UTC().Format(time.RFC3339)
-				}
-				if sigs := ScanPromptInjection(rec.Title, rec.Body); len(sigs) > 0 {
-					rv.InjectionWarning = true
-					rv.InjectionSignals = sigs
-				}
-				resp.RelatedMemories = append(resp.RelatedMemories, rv)
+				_ = relReader.Close()
 			}
 		}
 	}

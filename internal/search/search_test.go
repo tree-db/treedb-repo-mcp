@@ -18,6 +18,7 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -2243,7 +2244,7 @@ func TestOversizedTokenIndexesAndPreservesPhraseGap(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.RepoChunks.Insert([]byte("docs/oversized.md#0"), raw); err != nil {
+		if _, err := doccodec.InsertJSON(st.RepoChunks, []byte("docs/oversized.md#0"), raw); err != nil {
 			t.Fatalf("insert oversized token document: %v", err)
 		}
 
@@ -2379,7 +2380,7 @@ func TestHighDFNativePhraseSearchNoFallback(t *testing.T) {
 		if len(ids) == 0 {
 			return
 		}
-		if _, err := st.RepoChunks.InsertBatch(ids, docs); err != nil {
+		if _, err := doccodec.InsertBatchJSON(st.RepoChunks, ids, docs); err != nil {
 			t.Fatalf("InsertBatch: %v", err)
 		}
 		ids = ids[:0]

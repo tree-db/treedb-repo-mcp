@@ -19,6 +19,7 @@ import (
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	_ "github.com/snissn/treedb-repo-mcp/internal/localembed"
 )
@@ -483,7 +484,7 @@ func (s *Store) InsertBatchWithVectors(col *collections.Collection, ids, retaine
 		return fmt.Errorf("store: InsertBatchWithVectors id/doc count mismatch (%d vs %d)", len(ids), len(retainedDocs))
 	}
 	if !s.HasEmbedder() {
-		_, err := col.InsertBatch(ids, retainedDocs)
+		_, err := doccodec.InsertBatchJSON(col, ids, retainedDocs)
 		return err
 	}
 	if len(vecs) == 0 {
@@ -782,6 +783,12 @@ func upgradeRepoEdgesToV2(col *collections.Collection) error {
 }
 
 func (s *Store) ensureCollections() error {
+	// Keep the 4 hybrid-searchable collections (repo_chunks, gh_items, gh_comments,
+	// agent_memories) on DocumentFormatJSON consistently both with and without
+	// embeddings so TreeDB's native HybridScalarFilterStrategyIndexStatePostfilter
+	// (which requires persisted scalar index state) and ColumnStore float32 vector
+	// projection both remain active. All other 5 JSON repo collections use
+	// DocumentFormatTemplateV1; code_graph_adj stays DocumentFormatBSON.
 	metas := []*collections.CollectionMeta{
 		{
 			Name: ColRepoChunks,
@@ -818,7 +825,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColRepoSymbols,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -843,7 +850,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColRepoEdges,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				AllowArrayValuesInIndex: true,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
@@ -853,7 +860,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColRepoFilesMeta,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -964,7 +971,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColMemoryEdges,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -980,7 +987,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColSyncState,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -1358,7 +1365,7 @@ func (s *Store) GetSyncState(key string) (SyncStateRecord, bool, error) {
 	observedGen := s.syncStateGen
 	s.syncStateMu.RUnlock()
 
-	raw, err := s.SyncState.Get([]byte(key))
+	raw, err := doccodec.GetJSON(s.SyncState, []byte(key))
 	if err != nil {
 		return SyncStateRecord{}, false, err
 	}
@@ -1454,17 +1461,7 @@ func (s *Store) PutSyncState(key string, rec SyncStateRecord) error {
 	defer s.syncStateMu.Unlock()
 	s.syncStateGen++
 
-	existing, err := s.SyncState.Get(id)
-	if err != nil {
-		return err
-	}
-	if len(existing) == 0 {
-		_, err = s.SyncState.Insert(id, raw)
-	} else {
-		_, _, err = s.SyncState.Update(id, func([]byte) ([]byte, bool, error) {
-			return raw, true, nil
-		})
-	}
+	_, err = doccodec.UpsertJSON(s.SyncState, id, raw)
 	if err != nil {
 		if s.syncStateLoaded != nil {
 			delete(s.syncStateCache, key)

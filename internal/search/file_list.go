@@ -12,6 +12,7 @@ import (
 	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/collections"
 
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
@@ -280,6 +281,12 @@ func (e *Engine) listCodeFilesWithOverlay(ctx context.Context, opts CodeOptions,
 
 	if e != nil && e.store != nil && e.store.RepoFilesMeta != nil {
 		const pageSize = 4096
+		metaReader, rErr := doccodec.NewReader(e.store.RepoFilesMeta)
+		if rErr != nil {
+			return Response{}, rErr
+		}
+		defer metaReader.Close()
+
 		curAfter := afterID
 		stopEarly := false
 		for !stopEarly {
@@ -303,6 +310,10 @@ func (e *Engine) listCodeFilesWithOverlay(ctx context.Context, opts CodeOptions,
 				if !matchesPathFilters(p) {
 					return true, nil
 				}
+				docBytes, mErr := metaReader.JSON(rec.Document)
+				if mErr != nil {
+					return false, mErr
+				}
 				var meta struct {
 					SkippedReason string
 					Ext           string
@@ -311,7 +322,7 @@ func (e *Engine) listCodeFilesWithOverlay(ctx context.Context, opts CodeOptions,
 					SubDir        string
 				}
 				var scratch []byte
-				if err := jsoncodec.DecodeObject(rec.Document, func(key, val []byte, dt jsonparser.ValueType) error {
+				if err := jsoncodec.DecodeObject(docBytes, func(key, val []byte, dt jsonparser.ValueType) error {
 					var fErr error
 					switch string(key) {
 					case "skipped_reason":
