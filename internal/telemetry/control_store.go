@@ -220,7 +220,11 @@ type ControlStore struct {
 	usageCol  *collections.Collection
 	coord     *coord.Service
 
-	mu          sync.RWMutex
+	mu          sync.RWMutex // RLock for all active operations; Lock ONLY for Close()
+	eventsMu    sync.RWMutex // narrow per-collection lock for mcp_events reads vs mutations
+	turnsMu     sync.RWMutex // narrow per-collection lock for agent_turns reads vs mutations
+	usageMu     sync.RWMutex // narrow per-collection lock for repo_usage reads vs Get+Upsert RMW
+	syncMu      sync.Mutex   // serializes FlushAll + Checkpoint without holding mu.Lock()
 	closed      bool
 	idxStats    telemetryIndexStats
 	turnsCount  atomic.Int64
@@ -382,18 +386,22 @@ func (c *ControlStore) Close() error {
 	if c == nil {
 		return nil
 	}
+	// Close coord before acquiring c.mu.Lock() to preserve strict lock order
+	// (coord -> ControlStore) and prevent AB-BA deadlock when an in-flight
+	// coord flush calls c.SyncDurable().
+	if c.coord != nil {
+		c.coord.Close()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return nil
 	}
 	c.closed = true
-	if c.coord != nil {
-		c.coord.Close()
-	}
 	var errs []error
 	if c.manager != nil {
-		if err := c.manager.FlushAll(); err != nil {
+		c.syncMu.Lock()
+		if err := c.flushAllWithRetry(); err != nil {
 			errs = append(errs, err)
 		}
 		if c.backend != nil {
@@ -401,6 +409,7 @@ func (c *ControlStore) Close() error {
 				errs = append(errs, err)
 			}
 		}
+		c.syncMu.Unlock()
 		if err := c.manager.Close(); err != nil {
 			errs = append(errs, err)
 		}
@@ -413,27 +422,58 @@ func (c *ControlStore) Close() error {
 	return errors.Join(errs...)
 }
 
-// SyncDurable flushes collections and checkpoints TreeDB.
+// SyncDurable flushes collections and checkpoints TreeDB without acquiring
+// c.mu.Lock(), so concurrent dashboard/event readers and writes are never
+// stalled behind disk checkpoints.
 func (c *ControlStore) SyncDurable() error {
 	if c == nil {
 		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.syncDurableLocked()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.syncDurable()
 }
 
-func (c *ControlStore) syncDurableLocked() error {
+// syncDurable serializes FlushAll + Checkpoint under syncMu while callers hold
+// c.mu.RLock(), never blocking concurrent readers or fast collection writes.
+func (c *ControlStore) syncDurable() error {
 	if c.closed {
 		return nil
 	}
-	if err := c.manager.FlushAll(); err != nil {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	if err := c.flushAllWithRetry(); err != nil {
 		return err
 	}
 	if c.backend != nil {
 		return c.backend.Checkpoint()
 	}
 	return nil
+}
+
+func isRetriableRootPublishErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "concurrent modification detected during ordered root publish") ||
+		strings.Contains(msg, "concurrent modification detected during ordered root group publish") ||
+		strings.Contains(msg, "durable-root candidate base changed:")
+}
+
+func (c *ControlStore) flushAllWithRetry() error {
+	if c.manager == nil {
+		return nil
+	}
+	var err error
+	for attempt := 0; attempt < 32; attempt++ {
+		err = c.manager.FlushAll()
+		if err == nil || !isRetriableRootPublishErr(err) {
+			return err
+		}
+		time.Sleep(time.Duration(1<<min(attempt, 6)) * time.Microsecond)
+	}
+	return err
 }
 
 func newTimeSortedID(prefix string, now time.Time) string {
@@ -507,25 +547,28 @@ func (c *ControlStore) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, 
 		return TurnRecord{}, err
 	}
 
-	c.mu.Lock()
+	c.mu.RLock()
 	if c.closed {
-		c.mu.Unlock()
+		c.mu.RUnlock()
 		return TurnRecord{}, errors.New("telemetry: control store closed")
 	}
-	if _, err := doccodec.InsertJSON(c.turnsCol, []byte(rec.ID), raw); err != nil {
-		c.mu.Unlock()
-		return TurnRecord{}, fmt.Errorf("telemetry: insert turn: %w", err)
+	c.turnsMu.Lock()
+	_, insertErr := doccodec.InsertJSON(c.turnsCol, []byte(rec.ID), raw)
+	c.turnsMu.Unlock()
+	if insertErr != nil {
+		c.mu.RUnlock()
+		return TurnRecord{}, fmt.Errorf("telemetry: insert turn: %w", insertErr)
 	}
 	c.turnsCount.Add(1)
 	if rec.Repo != "" {
 		_ = c.touchRepoLocked(rec.Repo, rec.AgentID, "register_turn", now, false)
 	}
-	if err := c.syncDurableLocked(); err != nil {
-		c.mu.Unlock()
+	if err := c.syncDurable(); err != nil {
+		c.mu.RUnlock()
 		return rec, err
 	}
 	coordSvc := c.coord
-	c.mu.Unlock()
+	c.mu.RUnlock()
 
 	if coordSvc != nil {
 		coordSvc.TouchPresencePassive(coord.TouchPresenceInput{
@@ -604,13 +647,16 @@ func (c *ControlStore) RecordEvent(ev EventInput) error {
 		return err
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	if c.closed {
 		return nil
 	}
-	if _, err := doccodec.InsertJSON(c.eventsCol, []byte(rec.ID), raw); err != nil {
-		return err
+	c.eventsMu.Lock()
+	_, insertErr := doccodec.InsertJSON(c.eventsCol, []byte(rec.ID), raw)
+	c.eventsMu.Unlock()
+	if insertErr != nil {
+		return insertErr
 	}
 	c.eventsCount.Add(1)
 	touched := make(map[string]struct{})
@@ -637,8 +683,8 @@ func (c *ControlStore) TouchRepo(repo, agentID, tool string) {
 	if c == nil || strings.TrimSpace(repo) == "" {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	if c.closed {
 		return
 	}
@@ -650,6 +696,8 @@ func (c *ControlStore) touchRepoLocked(repo, agentID, tool string, now time.Time
 	if key == "" {
 		return nil
 	}
+	c.usageMu.Lock()
+	defer c.usageMu.Unlock()
 	var u RepoUsage
 	existing, err := doccodec.GetJSON(c.usageCol, []byte(key))
 	if err == nil && len(existing) > 0 {
@@ -685,7 +733,19 @@ func (c *ControlStore) touchRepoLocked(repo, agentID, tool string, now time.Time
 }
 
 func forEachDoc(col *collections.Collection, fn func(id, doc []byte) error) error {
-	return doccodec.ForEachJSON(col, 4096, fn)
+	var err error
+	for attempt := 0; attempt < 16; attempt++ {
+		emitted := false
+		err = doccodec.ForEachJSON(col, 4096, func(id, doc []byte) error {
+			emitted = true
+			return fn(id, doc)
+		})
+		if err == nil || emitted || !isRetriableRootPublishErr(err) {
+			return err
+		}
+		time.Sleep(time.Duration(1<<min(attempt, 6)) * time.Microsecond)
+	}
+	return err
 }
 
 // RepoUsageMap returns all persisted repo usage records keyed by lowercase repo name.
@@ -699,6 +759,8 @@ func (c *ControlStore) RepoUsageMap() map[string]RepoUsage {
 	if c.closed {
 		return out
 	}
+	c.usageMu.RLock()
+	defer c.usageMu.RUnlock()
 	_ = forEachDoc(c.usageCol, func(id, doc []byte) error {
 		var u RepoUsage
 		if DecodeRepoUsage(doc, &u) == nil {
@@ -755,6 +817,7 @@ func (c *ControlStore) ListTurns(filter TurnFilter) ([]TurnRecord, error) {
 		c.mu.RUnlock()
 		return nil, nil
 	}
+	c.turnsMu.RLock()
 
 	var candidates []TurnRecord
 	var fastOrdered []TurnRecord
@@ -825,10 +888,12 @@ func (c *ControlStore) ListTurns(filter TurnFilter) ([]TurnRecord, error) {
 			return nil
 		})
 		if err != nil {
+			c.turnsMu.RUnlock()
 			c.mu.RUnlock()
 			return nil, err
 		}
 	}
+	c.turnsMu.RUnlock()
 	c.mu.RUnlock()
 
 	if usedFastReverse {
@@ -934,6 +999,7 @@ func (c *ControlStore) ListEvents(filter EventFilter) ([]EventRecord, error) {
 		c.mu.RUnlock()
 		return nil, nil
 	}
+	c.eventsMu.RLock()
 
 	var idSets [][][]byte
 	var usedIdx []string
@@ -1047,11 +1113,13 @@ func (c *ControlStore) ListEvents(filter EventFilter) ([]EventRecord, error) {
 				return nil
 			})
 			if err != nil {
+				c.eventsMu.RUnlock()
 				c.mu.RUnlock()
 				return nil, err
 			}
 		}
 	}
+	c.eventsMu.RUnlock()
 	c.mu.RUnlock()
 
 	if usedFastReverse {
@@ -1167,6 +1235,7 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 
 	// 1. Load turns via created_at range (single-snapshot fast path when repo == "")
 	// or secondary index intersection.
+	c.turnsMu.RLock()
 	if cutWindow > 0 && wantRepoRaw == "" {
 		var truncated bool
 		var err error
@@ -1256,9 +1325,11 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 			})
 		}
 	}
+	c.turnsMu.RUnlock()
 
 	// 2. Load events via created_at single-snapshot range scan (slim projection +
 	// circular tail buffer for full EventRecord decode) or secondary indexes.
+	c.eventsMu.RLock()
 	usedRingFull := false
 	if cutWindow > 0 && wantRepoRaw == "" {
 		ringDocs = make([][]byte, eventLimit)
@@ -1379,6 +1450,7 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 			}
 		}
 	}
+	c.eventsMu.RUnlock()
 	c.mu.RUnlock()
 
 	// Order turns newest-first (O(N) reverse if already ascending from index).
@@ -1412,20 +1484,24 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 			if topN > 0 {
 				c.mu.RLock()
 				recentEvents = make([]EventRecord, 0, topN)
-				if evtReader, rErr := doccodec.NewReader(c.eventsCol); rErr == nil {
-					var buf []byte
-					for i := 0; i < topN; i++ {
-						raw, nextBuf, found, gErr := evtReader.GetIntoJSON([]byte(overviewEvents[i].ID), buf)
-						buf = nextBuf
-						if gErr != nil || !found || len(raw) == 0 {
-							continue
+				if !c.closed {
+					c.eventsMu.RLock()
+					if evtReader, rErr := doccodec.NewReader(c.eventsCol); rErr == nil {
+						var buf []byte
+						for i := 0; i < topN; i++ {
+							raw, nextBuf, found, gErr := evtReader.GetIntoJSON([]byte(overviewEvents[i].ID), buf)
+							buf = nextBuf
+							if gErr != nil || !found || len(raw) == 0 {
+								continue
+							}
+							var full EventRecord
+							if DecodeEventRecord(raw, &full) == nil {
+								recentEvents = append(recentEvents, full)
+							}
 						}
-						var full EventRecord
-						if DecodeEventRecord(raw, &full) == nil {
-							recentEvents = append(recentEvents, full)
-						}
+						_ = evtReader.Close()
 					}
-					_ = evtReader.Close()
+					c.eventsMu.RUnlock()
 				}
 				c.mu.RUnlock()
 			}
@@ -1566,6 +1642,7 @@ func (c *ControlStore) AgentSessionSummaries(now time.Time, window time.Duration
 	}
 
 	// 1. Load turns in window.
+	c.turnsMu.RLock()
 	if cutWindow > 0 && wantRepoRaw == "" {
 		var truncated bool
 		var err error
@@ -1653,6 +1730,7 @@ func (c *ControlStore) AgentSessionSummaries(now time.Time, window time.Duration
 			})
 		}
 	}
+	c.turnsMu.RUnlock()
 
 	if len(turns) == 0 {
 		c.mu.RUnlock()
@@ -1695,6 +1773,7 @@ func (c *ControlStore) AgentSessionSummaries(now time.Time, window time.Duration
 
 	// 2. Count matching MCP events per discovered turn session using zero-alloc
 	// jsonparser field scanning in a single TreeDB snapshot.
+	c.eventsMu.RLock()
 	var keyBuf []byte
 	scannedEvents := false
 	if cutWindow > 0 && wantRepoRaw == "" {
@@ -1762,6 +1841,7 @@ func (c *ControlStore) AgentSessionSummaries(now time.Time, window time.Duration
 			})
 		}
 	}
+	c.eventsMu.RUnlock()
 	c.mu.RUnlock()
 
 	sessionList := make([]AgentSessionSummary, 0, len(sessions))
@@ -1800,6 +1880,8 @@ func (c *ControlStore) RepoQueries24h(now time.Time) map[string]int {
 	if c.closed || c.eventsCol == nil {
 		return out
 	}
+	c.eventsMu.RLock()
+	defer c.eventsMu.RUnlock()
 	var truncated bool
 	var err error
 	if evtReader, rErr := doccodec.NewReader(c.eventsCol); rErr == nil {
@@ -1910,13 +1992,14 @@ func (c *ControlStore) Prune(now time.Time, eventRetention, turnRetention time.D
 	if c == nil {
 		return 0, 0, nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	if c.closed {
 		return 0, 0, nil
 	}
 	if eventRetention > 0 {
 		cut := now.Add(-eventRetention).Unix()
+		c.eventsMu.Lock()
 		var delIDs [][]byte
 		if ids, _, rErr := c.eventsCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
 			Lower: collections.IndexRangeBound{Value: int64(1), Inclusive: true},
@@ -1940,9 +2023,11 @@ func (c *ControlStore) Prune(now time.Time, eventRetention, turnRetention time.D
 				c.eventsCount.Add(-1)
 			}
 		}
+		c.eventsMu.Unlock()
 	}
 	if turnRetention > 0 {
 		cut := now.Add(-turnRetention).Unix()
+		c.turnsMu.Lock()
 		var delIDs [][]byte
 		if ids, _, rErr := c.turnsCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
 			Lower: collections.IndexRangeBound{Value: int64(1), Inclusive: true},
@@ -1966,9 +2051,10 @@ func (c *ControlStore) Prune(now time.Time, eventRetention, turnRetention time.D
 				c.turnsCount.Add(-1)
 			}
 		}
+		c.turnsMu.Unlock()
 	}
 	if deletedEvents > 0 || deletedTurns > 0 {
-		err = c.syncDurableLocked()
+		err = c.syncDurable()
 	}
 	return deletedEvents, deletedTurns, err
 }

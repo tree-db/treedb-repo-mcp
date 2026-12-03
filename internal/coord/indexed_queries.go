@@ -201,6 +201,9 @@ func (s *Service) InspectCollections() []CollectionIndexInfo {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.closed {
+		return nil
+	}
 	snap := s.stats.snapshot()
 	type colEntry struct {
 		col   *collections.Collection
@@ -346,7 +349,7 @@ func (s *Service) backfillNormalizedFieldsLocked() error {
 		}
 	}
 	if changed {
-		return s.flushLocked()
+		return s.flushUnlocked()
 	}
 	return nil
 }

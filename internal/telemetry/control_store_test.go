@@ -2,9 +2,14 @@ package telemetry
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
 )
 
 func TestControlStoreTurnsEventsSecretGateAndPrune(t *testing.T) {
@@ -140,4 +145,224 @@ func TestIndexedQueriesRepoFilteringAndSchemaHealth(t *testing.T) {
 	if len(health.Collections) < 5 {
 		t.Fatalf("expected at least 5 collections in SchemaHealth, got %d", len(health.Collections))
 	}
+}
+
+func TestDashboardReadsDoNotBlockDuringSyncDurableOrRecordEvent(t *testing.T) {
+	dir := t.TempDir()
+	cs, err := OpenControlStore(dir)
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = cs.Close()
+		}
+	}()
+
+	ctx := context.Background()
+
+	// Seed baseline turns and events.
+	for i := 0; i < 5; i++ {
+		if _, err := cs.RecordTurn(ctx, TurnInput{
+			AgentID:   fmt.Sprintf("seed-agent-%d", i),
+			SessionID: fmt.Sprintf("seed-sess-%d", i),
+			Repo:      "snissn/treedb-repo-mcp",
+			Status:    "working",
+			Summary:   fmt.Sprintf("seed turn %d", i),
+		}); err != nil {
+			t.Fatalf("seed RecordTurn %d: %v", i, err)
+		}
+		if err := cs.RecordEvent(EventInput{
+			Tool:      "search_code",
+			Repo:      "snissn/treedb-repo-mcp",
+			AgentID:   fmt.Sprintf("seed-agent-%d", i),
+			SessionID: fmt.Sprintf("seed-sess-%d", i),
+			LatencyMs: 5,
+			Hits:      3,
+		}); err != nil {
+			t.Fatalf("seed RecordEvent %d: %v", i, err)
+		}
+	}
+
+	// Phase 1: Deterministic non-blocking check while syncMu is held (simulating
+	// an in-progress disk FlushAll()+Checkpoint() inside SyncDurable()/RecordTurn()).
+	cs.syncMu.Lock()
+	syncDone := make(chan error, 1)
+	go func() {
+		syncDone <- cs.SyncDurable()
+	}()
+	// Give SyncDurable a moment to acquire c.mu.RLock() and block on c.syncMu.
+	time.Sleep(15 * time.Millisecond)
+
+	readDuringSync := make(chan error, 1)
+	go func() {
+		ov, _, _, turns, evs := cs.DashboardSnapshotFiltered(time.Now().UTC(), 24*time.Hour, "", 20, 20)
+		if ov.Queries24h < 5 || len(turns) < 5 || len(evs) < 5 {
+			readDuringSync <- fmt.Errorf("unexpected snapshot during blocked SyncDurable: queries=%d turns=%d evs=%d", ov.Queries24h, len(turns), len(evs))
+			return
+		}
+		recent, err := cs.RecentEvents(20)
+		if err != nil || len(recent) < 5 {
+			readDuringSync <- fmt.Errorf("RecentEvents during blocked SyncDurable: len=%d err=%v", len(recent), err)
+			return
+		}
+		// RecordEvent must also proceed without stalling behind SyncDurable's syncMu.
+		if err := cs.RecordEvent(EventInput{
+			Tool:      "find_symbol",
+			Repo:      "snissn/treedb-repo-mcp",
+			AgentID:   "writer-during-sync",
+			SessionID: "sess-during-sync",
+			LatencyMs: 4,
+			Hits:      2,
+		}); err != nil {
+			readDuringSync <- fmt.Errorf("RecordEvent during blocked SyncDurable: %w", err)
+			return
+		}
+		readDuringSync <- nil
+	}()
+
+	select {
+	case err := <-readDuringSync:
+		if err != nil {
+			cs.syncMu.Unlock()
+			t.Fatalf("operations blocked or failed during SyncDurable: %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		cs.syncMu.Unlock()
+		t.Fatal("DashboardSnapshotFiltered / RecentEvents / RecordEvent stalled behind SyncDurable")
+	}
+
+	cs.syncMu.Unlock()
+	select {
+	case err := <-syncDone:
+		if err != nil {
+			t.Fatalf("SyncDurable failed after releasing syncMu: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SyncDurable did not finish after releasing syncMu")
+	}
+
+	// Phase 2: Concurrency hammer under -race: concurrent dashboard/event readers
+	// vs continuous RecordEvent, RecordTurn, SyncDurable, and coord writes.
+	stopCh := make(chan struct{})
+	var readOps atomic.Int64
+	var writeOps atomic.Int64
+	var errCount atomic.Int64
+	var errMu sync.Mutex
+	var firstErrs []string
+	recordErr := func(tag string, err error) {
+		errCount.Add(1)
+		errMu.Lock()
+		if len(firstErrs) < 10 {
+			firstErrs = append(firstErrs, fmt.Sprintf("%s: %v", tag, err))
+		}
+		errMu.Unlock()
+	}
+	var wg sync.WaitGroup
+
+	// 3 concurrent dashboard + recent-event readers.
+	for r := 0; r < 3; r++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				now := time.Now().UTC()
+				_, _, _, _, _ = cs.DashboardSnapshotFiltered(now, 24*time.Hour, "", 20, 20)
+				if _, err := cs.RecentEvents(20); err != nil {
+					recordErr("RecentEvents", err)
+				}
+				_ = cs.RepoUsageMap()
+				readOps.Add(1)
+			}
+		}(r)
+	}
+
+	// 2 continuous RecordEvent + TouchRepo writers.
+	for w := 0; w < 2; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				if err := cs.RecordEvent(EventInput{
+					Tool:      "search_code",
+					Repo:      "snissn/treedb-repo-mcp",
+					AgentID:   fmt.Sprintf("ev-writer-%d", id),
+					SessionID: fmt.Sprintf("ev-sess-%d", id),
+					LatencyMs: int64(1 + (i % 10)),
+					Hits:      1,
+				}); err != nil {
+					recordErr("RecordEvent", err)
+				}
+				if i%4 == 0 {
+					cs.TouchRepo("snissn/treedb-repo-mcp", fmt.Sprintf("ev-writer-%d", id), "search_code")
+				}
+				writeOps.Add(1)
+			}
+		}(w)
+	}
+
+	// 1 continuous RecordTurn + SyncDurable + coord writer.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			if _, err := cs.RecordTurn(ctx, TurnInput{
+				AgentID:   "turn-writer",
+				SessionID: "turn-sess",
+				Repo:      "snissn/treedb-repo-mcp",
+				Status:    "working",
+				Summary:   fmt.Sprintf("concurrent turn %d", i),
+			}); err != nil {
+				recordErr("RecordTurn", err)
+			}
+			if err := cs.SyncDurable(); err != nil {
+				recordErr("SyncDurable", err)
+			}
+			if cs.Coord() != nil {
+				if _, err := cs.Coord().SendMessage(ctx, coord.SendMessageInput{
+					FromAgentID: "turn-writer",
+					ToAgentID:   "seed-agent-0",
+					Repo:        "snissn/treedb-repo-mcp",
+					Subject:     "ping",
+					Body:        fmt.Sprintf("msg %d", i),
+				}); err != nil {
+					recordErr("SendMessage", err)
+				}
+			}
+			writeOps.Add(1)
+		}
+	}()
+
+	time.Sleep(350 * time.Millisecond)
+	close(stopCh)
+	wg.Wait()
+
+	if errCount.Load() != 0 {
+		t.Fatalf("unexpected errors during concurrent read/write hammer (%d): %v", errCount.Load(), firstErrs)
+	}
+	if readOps.Load() == 0 || writeOps.Load() == 0 {
+		t.Fatalf("expected non-zero progress: readOps=%d writeOps=%d", readOps.Load(), writeOps.Load())
+	}
+
+	// Verify clean Close() with zero races or deadlocks.
+	if err := cs.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	closed = true
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -366,5 +368,174 @@ func TestAcquireLease_FailsClosedOnCorruptLeasePayload(t *testing.T) {
 	raw, getErr := doccodec.GetJSON(svc.leaseCol, key)
 	if getErr != nil || !strings.Contains(string(raw), "not-an-int") {
 		t.Fatalf("expected existing lease record to remain untouched, raw=%q err=%v", string(raw), getErr)
+	}
+}
+
+func TestListReadsDoNotBlockDuringFlushCheckpoint(t *testing.T) {
+	dbDir := filepath.Join(t.TempDir(), "db")
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open treedb: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+
+	var gateArmed atomic.Bool
+	flushEntered := make(chan struct{}, 4)
+	releaseFlush := make(chan struct{})
+	var releaseOnce sync.Once
+	unlockFlush := func() {
+		releaseOnce.Do(func() { close(releaseFlush) })
+	}
+
+	svc, err := OpenOnManager(mgr, func() error {
+		if gateArmed.Load() {
+			select {
+			case flushEntered <- struct{}{}:
+			default:
+			}
+			<-releaseFlush
+		}
+		if err := mgr.FlushAll(); err != nil {
+			return err
+		}
+		return backend.Checkpoint()
+	}, false)
+	if err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("OpenOnManager: %v", err)
+	}
+	defer func() {
+		unlockFlush()
+		svc.Close()
+		_ = mgr.FlushAll()
+		_ = backend.Checkpoint()
+		_ = mgr.Close()
+		_ = closeFn()
+	}()
+
+	ctx := context.Background()
+
+	// Seed baseline presence, message, and lease so list queries exercise indexes.
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID: "agent-seed",
+		Repo:    "snissn/treedb-repo-mcp",
+		Status:  "working",
+	}); err != nil {
+		t.Fatalf("seed TouchPresence: %v", err)
+	}
+	if _, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "agent-seed",
+		ToAgentID:   "agent-target",
+		Repo:        "snissn/treedb-repo-mcp",
+		Subject:     "seed",
+		Body:        "baseline message",
+	}); err != nil {
+		t.Fatalf("seed SendMessage: %v", err)
+	}
+	if res, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource: "seed:res",
+		Repo:     "snissn/treedb-repo-mcp",
+		AgentID:  "agent-seed",
+		TTLSec:   120,
+	}); err != nil || !res.OK {
+		t.Fatalf("seed AcquireLease: res=%+v err=%v", res, err)
+	}
+
+	// Arm blocking checkpoint gate.
+	gateArmed.Store(true)
+
+	// Start SendMessage and wait until it is blocked inside flushFn().
+	sendDone := make(chan error, 1)
+	go func() {
+		_, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "agent-writer",
+			ToAgentID:   "agent-target",
+			Repo:        "snissn/treedb-repo-mcp",
+			Subject:     "during-flush",
+			Body:        "message written while flush blocks",
+		})
+		sendDone <- err
+	}()
+
+	select {
+	case <-flushEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SendMessage to enter flushFn")
+	}
+
+	// Start a concurrent AcquireLease while SendMessage is still blocked in flushFn.
+	// It must commit its lease under s.mu without blocking readers while waiting on flushMu.
+	leaseDone := make(chan error, 1)
+	go func() {
+		res, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+			Resource: "blocked-flush:res",
+			Repo:     "snissn/treedb-repo-mcp",
+			AgentID:  "agent-lease-writer",
+			TTLSec:   120,
+		})
+		if err == nil && !res.OK {
+			err = context.DeadlineExceeded
+		}
+		leaseDone <- err
+	}()
+
+	// Give AcquireLease a moment to reach flushMu (and verify it does not deadlock readers).
+	time.Sleep(15 * time.Millisecond)
+
+	// Verify ListMessages, ListLeases, and ListActiveAgents all complete promptly (< 200ms)
+	// while both SendMessage and AcquireLease are blocked on the checkpoint gate.
+	readDone := make(chan error, 1)
+	go func() {
+		msgs := svc.ListMessages(ctx, MessageListOptions{Repo: "snissn/treedb-repo-mcp", Limit: 20})
+		if len(msgs) < 2 {
+			readDone <- context.Canceled
+			return
+		}
+		leases := svc.ListLeases(ctx, LeaseFilter{Repo: "snissn/treedb-repo-mcp", Status: "open", Limit: 20})
+		if len(leases) < 2 {
+			readDone <- context.Canceled
+			return
+		}
+		agents, summary := svc.ListActiveAgents(ctx, ActiveAgentsOptions{Repo: "snissn/treedb-repo-mcp", Limit: 50})
+		if len(agents) == 0 || summary.TotalCount == 0 {
+			readDone <- context.Canceled
+			return
+		}
+		readDone <- nil
+	}()
+
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatalf("concurrent list reads returned unexpected result during blocked flush: %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("ListMessages/ListLeases/ListActiveAgents stalled behind blocked flushFn checkpoint")
+	}
+
+	// Unblock flushFn and verify both writers complete cleanly.
+	gateArmed.Store(false)
+	unlockFlush()
+
+	select {
+	case err := <-sendDone:
+		if err != nil {
+			t.Fatalf("SendMessage failed after unblocking flush: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SendMessage did not finish after unblocking flush")
+	}
+	select {
+	case err := <-leaseDone:
+		if err != nil {
+			t.Fatalf("AcquireLease failed after unblocking flush: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("AcquireLease did not finish after unblocking flush")
 	}
 }

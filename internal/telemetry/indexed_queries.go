@@ -161,7 +161,10 @@ func (c *ControlStore) canonicalRepoLocked(raw string) string {
 		return trimmed
 	}
 	key := strings.ToLower(trimmed)
-	if doc, err := doccodec.GetJSON(c.usageCol, []byte(key)); err == nil && len(doc) > 0 {
+	c.usageMu.RLock()
+	doc, err := doccodec.GetJSON(c.usageCol, []byte(key))
+	c.usageMu.RUnlock()
+	if err == nil && len(doc) > 0 {
 		var u RepoUsage
 		if DecodeRepoUsage(doc, &u) == nil && strings.TrimSpace(u.Repo) != "" {
 			return strings.TrimSpace(u.Repo)

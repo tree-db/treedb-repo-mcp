@@ -521,12 +521,22 @@ func populatePresenceLowerFields(rec *AgentPresenceRecord) bool {
 	return changed
 }
 
-// Close closes the in-process push broker so active SSE/long-poll streams
-// terminate cleanly during daemon shutdown.
+// Close marks the service closed, drains in-flight flushes and operations, and
+// closes the in-process push broker so active SSE/long-poll streams terminate
+// cleanly during daemon shutdown.
 func (s *Service) Close() {
 	if s == nil {
 		return
 	}
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	s.mu.Unlock()
 	if s.broker != nil {
 		s.broker.Close()
 	}
@@ -643,8 +653,10 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 		rec = cached.rec
 	} else if s.presenceCol != nil {
 		s.mu.RLock()
-		if raw, err := doccodec.GetJSON(s.presenceCol, []byte(low)); err == nil && len(raw) > 0 {
-			_ = DecodeAgentPresenceRecord(raw, &rec)
+		if !s.closed {
+			if raw, err := doccodec.GetJSON(s.presenceCol, []byte(low)); err == nil && len(raw) > 0 {
+				_ = DecodeAgentPresenceRecord(raw, &rec)
+			}
 		}
 		s.mu.RUnlock()
 	}
@@ -779,15 +791,19 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 			return rec, err
 		}
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return rec, errors.New("coord: service closed")
+		}
 		inserted, pErr := putDocTrack(s.presenceCol, []byte(low), raw)
 		err = pErr
 		if err == nil && inserted {
 			s.presenceCount.Add(1)
 		}
-		if err == nil && flush {
-			err = s.flushLocked()
-		}
 		s.mu.Unlock()
+		if err == nil && flush {
+			err = s.flushUnlocked()
+		}
 		if err != nil {
 			return rec, fmt.Errorf("coord: upsert presence: %w", err)
 		}
@@ -1076,6 +1092,10 @@ func (s *Service) PopPiggybackMessages(ctx context.Context, agentID string, limi
 	// Query all candidate messages for agentID via TreeDB's to_lower + broadcast
 	// secondary indexes, filter undelivered unread BEFORE applying limit.
 	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return nil
+	}
 	nowUnix := s.now().Unix()
 	var candidates []MessageRecord
 	if ids, ok := s.findMessageIDsForAgentLocked(aid); ok {
@@ -1145,43 +1165,48 @@ func (s *Service) MarkDelivered(_ context.Context, agentID string, messageIDs []
 	if low == "" {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	nowUnix := s.now().Unix()
 	changed := false
-	for _, id := range messageIDs {
-		raw, err := doccodec.GetJSON(s.msgCol, []byte(id))
-		if err != nil || len(raw) == 0 {
-			continue
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed {
+			return
 		}
-		var rec MessageRecord
-		if DecodeMessageRecord(raw, &rec) != nil {
-			continue
-		}
-		if rec.DeliveredBy == nil {
-			rec.DeliveredBy = make(map[string]int64, 1)
-		}
-		if _, already := rec.DeliveredBy[low]; !already {
-			rec.DeliveredBy[low] = nowUnix
-			rec.DeliveredCount = len(rec.DeliveredBy)
-			if rec.DeliveryMode == "" || rec.DeliveryMode == "queued" {
-				if mode != "" {
-					rec.DeliveryMode = mode
-				} else {
-					rec.DeliveryMode = "delivered"
+		nowUnix := s.now().Unix()
+		for _, id := range messageIDs {
+			raw, err := doccodec.GetJSON(s.msgCol, []byte(id))
+			if err != nil || len(raw) == 0 {
+				continue
+			}
+			var rec MessageRecord
+			if DecodeMessageRecord(raw, &rec) != nil {
+				continue
+			}
+			if rec.DeliveredBy == nil {
+				rec.DeliveredBy = make(map[string]int64, 1)
+			}
+			if _, already := rec.DeliveredBy[low]; !already {
+				rec.DeliveredBy[low] = nowUnix
+				rec.DeliveredCount = len(rec.DeliveredBy)
+				if rec.DeliveryMode == "" || rec.DeliveryMode == "queued" {
+					if mode != "" {
+						rec.DeliveryMode = mode
+					} else {
+						rec.DeliveryMode = "delivered"
+					}
+				}
+				if updated, err := jsoncodec.Marshal(rec); err == nil {
+					if putDoc(s.msgCol, []byte(id), updated) == nil {
+						changed = true
+					}
 				}
 			}
-			if updated, err := jsoncodec.Marshal(rec); err == nil {
-				if putDoc(s.msgCol, []byte(id), updated) == nil {
-					changed = true
-				}
-			}
 		}
-	}
+	}()
 	if changed {
 		// Flush without forcing a full heavy checkpoint on every passive delivery
-		// unless flushFn is fast; keep TreeDB state consistent.
-		_ = s.manager.FlushAll()
+		// and without holding s.mu so readers are never stalled.
+		_ = s.flushManagerOnlyUnlocked()
 	}
 }
 
@@ -1260,7 +1285,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 	// 1. Load persisted agent_presence via TreeDB secondary/range indexes.
 	var presRecords []AgentPresenceRecord
 	s.mu.RLock()
-	if s.presenceCol != nil {
+	if !s.closed && s.presenceCol != nil {
 		var idSets [][][]byte
 		var usedIdx []string
 		canUseIdx := !s.readOnly || (collectionHasIndex(s.presenceCol, "repo_lower") && collectionHasIndex(s.presenceCol, "last_seen_at"))

@@ -313,7 +313,10 @@ type Service struct {
 	broker   *pushBroker
 	presence *presenceState
 
-	mu            sync.RWMutex
+	closeMu       sync.RWMutex // RLock for flushes; Lock ONLY for Close()
+	flushMu       sync.Mutex   // serializes flushFn() / manager.FlushAll() outside s.mu
+	mu            sync.RWMutex // guards in-memory state & atomic RMW mutations; NEVER held across disk flush
+	closed        bool         // mutated only under closeMu.Lock() + mu.Lock()
 	nowFn         func() time.Time
 	stats         indexStatsTracker
 	msgCount      atomic.Int64
@@ -478,11 +481,67 @@ func countColDocs(col *collections.Collection) int64 {
 	return n
 }
 
-func (s *Service) flushLocked() error {
-	if s.flushFn != nil {
-		return s.flushFn()
+func isRetriableRootPublishErr(err error) bool {
+	if err == nil {
+		return false
 	}
-	return s.manager.FlushAll()
+	msg := err.Error()
+	return strings.Contains(msg, "concurrent modification detected during ordered root publish") ||
+		strings.Contains(msg, "concurrent modification detected during ordered root group publish") ||
+		strings.Contains(msg, "durable-root candidate base changed:")
+}
+
+func (s *Service) flushManagerAllWithRetry() error {
+	if s.manager == nil {
+		return nil
+	}
+	var err error
+	for attempt := 0; attempt < 32; attempt++ {
+		err = s.manager.FlushAll()
+		if err == nil || !isRetriableRootPublishErr(err) {
+			return err
+		}
+		time.Sleep(time.Duration(1<<min(attempt, 6)) * time.Microsecond)
+	}
+	return err
+}
+
+// flushUnlocked persists buffered writes via flushFn (or manager.FlushAll)
+// without holding s.mu so concurrent readers and writers are never stalled
+// behind disk checkpoints.
+func (s *Service) flushUnlocked() error {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed {
+		return nil
+	}
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	if s.flushFn != nil {
+		var err error
+		for attempt := 0; attempt < 32; attempt++ {
+			err = s.flushFn()
+			if err == nil || !isRetriableRootPublishErr(err) {
+				return err
+			}
+			time.Sleep(time.Duration(1<<min(attempt, 6)) * time.Microsecond)
+		}
+		return err
+	}
+	return s.flushManagerAllWithRetry()
+}
+
+// flushManagerOnlyUnlocked flushes TreeDB collections without running a full
+// checkpoint callback and without holding s.mu.
+func (s *Service) flushManagerOnlyUnlocked() error {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.manager == nil {
+		return nil
+	}
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	return s.flushManagerAllWithRetry()
 }
 
 func newID(prefix string, now time.Time) string {
@@ -627,7 +686,19 @@ func pathSlicesOverlap(a, b []string) bool {
 }
 
 func forEachDoc(col *collections.Collection, fn func(id, doc []byte) error) error {
-	return doccodec.ForEachJSON(col, 4096, fn)
+	var err error
+	for attempt := 0; attempt < 16; attempt++ {
+		emitted := false
+		err = doccodec.ForEachJSON(col, 4096, func(id, doc []byte) error {
+			emitted = true
+			return fn(id, doc)
+		})
+		if err == nil || emitted || !isRetriableRootPublishErr(err) {
+			return err
+		}
+		time.Sleep(time.Duration(1<<min(attempt, 6)) * time.Microsecond)
+	}
+	return err
 }
 
 func putDoc(col *collections.Collection, key []byte, raw []byte) error {
@@ -684,22 +755,39 @@ func (s *Service) SendMessage(_ context.Context, in SendMessageInput) (MessageRe
 		return MessageRecord{}, err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.sendMessageLocked(SendMessageInput{
-		FromAgentID: from,
-		ToAgentID:   to,
-		Subject:     subject,
-		Body:        body,
-		Repo:        trimRunes(in.Repo, 160),
-		TaskRef:     trimRunes(in.TaskRef, 160),
-		ThreadID:    trimRunes(in.ThreadID, 120),
-		Priority:    normalizePriority(in.Priority),
-		TTLSec:      clampMessageTTL(in.TTLSec),
-	}, true)
+	var (
+		rec MessageRecord
+		err error
+	)
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed {
+			err = errors.New("coord: service closed")
+			return
+		}
+		rec, err = s.sendMessageLocked(SendMessageInput{
+			FromAgentID: from,
+			ToAgentID:   to,
+			Subject:     subject,
+			Body:        body,
+			Repo:        trimRunes(in.Repo, 160),
+			TaskRef:     trimRunes(in.TaskRef, 160),
+			ThreadID:    trimRunes(in.ThreadID, 120),
+			Priority:    normalizePriority(in.Priority),
+			TTLSec:      clampMessageTTL(in.TTLSec),
+		})
+	}()
+	if err != nil {
+		return rec, err
+	}
+	if err := s.flushUnlocked(); err != nil {
+		return rec, err
+	}
+	return rec, nil
 }
 
-func (s *Service) sendMessageLocked(in SendMessageInput, flush bool) (MessageRecord, error) {
+func (s *Service) sendMessageLocked(in SendMessageInput) (MessageRecord, error) {
 	now := s.now()
 	ttl := clampMessageTTL(in.TTLSec)
 	exp := now.Add(time.Duration(ttl) * time.Second)
@@ -746,11 +834,6 @@ func (s *Service) sendMessageLocked(in SendMessageInput, flush bool) (MessageRec
 			if updated, mErr := jsoncodec.Marshal(rec); mErr == nil {
 				_ = putDoc(s.msgCol, []byte(rec.ID), updated)
 			}
-		}
-	}
-	if flush {
-		if err := s.flushLocked(); err != nil {
-			return rec, err
 		}
 	}
 	// Bump sequence for O(1) piggyback push fast-path.
@@ -809,6 +892,10 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 	prioLower := strings.ToLower(strings.TrimSpace(opts.Priority))
 
 	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return InboxResponse{AgentID: agentID}, nil
+	}
 	nowUnix := s.now().Unix()
 
 	var all []MessageRecord
@@ -923,6 +1010,10 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 	queryLower := strings.ToLower(strings.TrimSpace(opts.Query))
 
 	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return nil
+	}
 	nowUnix := s.now().Unix()
 
 	// Build candidate ID sets using normalized TreeDB secondary indexes (intersection).
@@ -1065,49 +1156,66 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 	}
 
 	agentLower := strings.ToLower(agentID)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	nowUnix := s.now().Unix()
+	var (
+		res     AckResult
+		changed bool
+		err     error
+	)
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed {
+			err = errors.New("coord: service closed")
+			return
+		}
+		nowUnix := s.now().Unix()
 
-	res := AckResult{AgentID: agentID}
-	changed := false
-	for _, id := range ids {
-		raw, err := doccodec.GetJSON(s.msgCol, []byte(id))
-		if err != nil {
-			return AckResult{}, fmt.Errorf("coord: read message %q: %w", id, err)
-		}
-		if len(raw) == 0 {
-			res.Missing = append(res.Missing, id)
-			continue
-		}
-		var rec MessageRecord
-		if err := DecodeMessageRecord(raw, &rec); err != nil {
-			res.Missing = append(res.Missing, id)
-			continue
-		}
-		if rec.AckBy == nil {
-			rec.AckBy = make(map[string]int64, 1)
-		}
-		if _, already := rec.AckBy[agentLower]; !already {
-			rec.AckBy[agentLower] = nowUnix
-			rec.AckCount = len(rec.AckBy)
-			updated, err := jsoncodec.Marshal(rec)
-			if err != nil {
-				return res, err
+		res = AckResult{AgentID: agentID}
+		for _, id := range ids {
+			raw, gErr := doccodec.GetJSON(s.msgCol, []byte(id))
+			if gErr != nil {
+				res = AckResult{}
+				err = fmt.Errorf("coord: read message %q: %w", id, gErr)
+				return
 			}
-			if err := putDoc(s.msgCol, []byte(id), updated); err != nil {
-				return res, err
+			if len(raw) == 0 {
+				res.Missing = append(res.Missing, id)
+				continue
 			}
-			changed = true
+			var rec MessageRecord
+			if dErr := DecodeMessageRecord(raw, &rec); dErr != nil {
+				res.Missing = append(res.Missing, id)
+				continue
+			}
+			if rec.AckBy == nil {
+				rec.AckBy = make(map[string]int64, 1)
+			}
+			if _, already := rec.AckBy[agentLower]; !already {
+				rec.AckBy[agentLower] = nowUnix
+				rec.AckCount = len(rec.AckBy)
+				updated, mErr := jsoncodec.Marshal(rec)
+				if mErr != nil {
+					err = mErr
+					return
+				}
+				if pErr := putDoc(s.msgCol, []byte(id), updated); pErr != nil {
+					err = pErr
+					return
+				}
+				changed = true
+			}
+			res.Acked = append(res.Acked, id)
 		}
-		res.Acked = append(res.Acked, id)
+		if changed && s.presence != nil {
+			s.presence.msgSeq.Add(1)
+		}
+	}()
+	if err != nil {
+		return res, err
 	}
 	if changed {
-		if err := s.flushLocked(); err != nil {
+		if err := s.flushUnlocked(); err != nil {
 			return res, err
-		}
-		if s.presence != nil {
-			s.presence.msgSeq.Add(1)
 		}
 	}
 	return res, nil
@@ -1193,203 +1301,229 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 	key := normalizeResourceKey(resource)
 	ttl := clampLeaseTTL(in.TTLSec)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-	nowUnix := now.Unix()
-
-	var existing LeaseRecord
-	hasExisting := false
-	raw, err := doccodec.GetJSON(s.leaseCol, []byte(key))
-	if err != nil {
-		return LeaseResult{}, fmt.Errorf("coord: read lease %q: %w", resource, err)
-	}
-	if len(raw) > 0 {
-		if err := DecodeLeaseRecord(raw, &existing); err != nil {
-			return LeaseResult{}, fmt.Errorf("coord: decode lease %q: %w", resource, err)
+	var (
+		res       LeaseResult
+		needFlush bool
+		err       error
+	)
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed {
+			err = errors.New("coord: service closed")
+			return
 		}
-		existing = hydrateLease(existing, now)
-		hasExisting = true
-	}
+		now := s.now()
+		nowUnix := now.Unix()
 
-	// 1. Check exact resource collision or idempotent same-holder renewal.
-	if hasExisting && existing.State == "active" {
-		sameAgent := strings.EqualFold(existing.HolderAgentID, agentID)
-		sameSession := in.SessionID == "" || existing.HolderSessionID == "" || strings.EqualFold(existing.HolderSessionID, strings.TrimSpace(in.SessionID))
-		if sameAgent && sameSession {
-			effRepo := existing.Repo
-			if effRepo == "" {
-				effRepo = repo
+		var existing LeaseRecord
+		hasExisting := false
+		raw, gErr := doccodec.GetJSON(s.leaseCol, []byte(key))
+		if gErr != nil {
+			err = fmt.Errorf("coord: read lease %q: %w", resource, gErr)
+			return
+		}
+		if len(raw) > 0 {
+			if dErr := DecodeLeaseRecord(raw, &existing); dErr != nil {
+				err = fmt.Errorf("coord: decode lease %q: %w", resource, dErr)
+				return
 			}
-			nextPaths := existing.OwnedPaths
-			if len(ownedPaths) > 0 {
-				nextPaths = ownedPaths
-			}
-			if conflicts := s.findPathConflictsLocked(key, effRepo, agentID, nextPaths, now); len(conflicts) > 0 {
-				return LeaseResult{
-					OK:                false,
-					Acquired:          false,
-					Conflict:          "OVERLAPPING_PATH_LEASE",
-					ConflictingLeases: conflicts,
-					Guidance: fmt.Sprintf(
-						"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before renewing.",
-						len(conflicts), effRepo,
-					),
+			existing = hydrateLease(existing, now)
+			hasExisting = true
+		}
+
+		// 1. Check exact resource collision or idempotent same-holder renewal.
+		if hasExisting && existing.State == "active" {
+			sameAgent := strings.EqualFold(existing.HolderAgentID, agentID)
+			sameSession := in.SessionID == "" || existing.HolderSessionID == "" || strings.EqualFold(existing.HolderSessionID, strings.TrimSpace(in.SessionID))
+			if sameAgent && sameSession {
+				effRepo := existing.Repo
+				if effRepo == "" {
+					effRepo = repo
+				}
+				nextPaths := existing.OwnedPaths
+				if len(ownedPaths) > 0 {
+					nextPaths = ownedPaths
+				}
+				if conflicts := s.findPathConflictsLocked(key, effRepo, agentID, nextPaths, now); len(conflicts) > 0 {
+					res = LeaseResult{
+						OK:                false,
+						Acquired:          false,
+						Conflict:          "OVERLAPPING_PATH_LEASE",
+						ConflictingLeases: conflicts,
+						Guidance: fmt.Sprintf(
+							"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before renewing.",
+							len(conflicts), effRepo,
+						),
+						UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+					}
+					return
+				}
+				existing.LastHeartbeatAt = nowUnix
+				existing.LastHeartbeatISO = now.Format(time.RFC3339)
+				existing.TTLSec = ttl
+				existing.ExpiresAt = nowUnix + ttl
+				existing.ExpiresAtISO = now.Add(time.Duration(ttl) * time.Second).Format(time.RFC3339)
+				existing.HeartbeatCount++
+				if existing.Repo == "" && repo != "" {
+					existing.Repo = repo
+				}
+				if summary != "" {
+					existing.Summary = summary
+				}
+				if branch != "" {
+					existing.Branch = branch
+				}
+				if taskRef != "" {
+					existing.TaskRef = taskRef
+				}
+				if len(ownedPaths) > 0 {
+					existing.OwnedPaths = ownedPaths
+				}
+				populateLeaseLowerFields(&existing)
+				raw, mErr := jsoncodec.Marshal(existing)
+				if mErr != nil {
+					err = mErr
+					return
+				}
+				if pErr := putDoc(s.leaseCol, []byte(key), raw); pErr != nil {
+					err = pErr
+					return
+				}
+				hydrated := hydrateLease(existing, now)
+				res = LeaseResult{
+					OK:             true,
+					Acquired:       true,
+					Renewed:        true,
+					Lease:          &hydrated,
 					UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
-				}, nil
+				}
+				needFlush = true
+				return
 			}
-			existing.LastHeartbeatAt = nowUnix
-			existing.LastHeartbeatISO = now.Format(time.RFC3339)
-			existing.TTLSec = ttl
-			existing.ExpiresAt = nowUnix + ttl
-			existing.ExpiresAtISO = now.Add(time.Duration(ttl) * time.Second).Format(time.RFC3339)
-			existing.HeartbeatCount++
-			if existing.Repo == "" && repo != "" {
-				existing.Repo = repo
-			}
-			if summary != "" {
-				existing.Summary = summary
-			}
-			if branch != "" {
-				existing.Branch = branch
-			}
-			if taskRef != "" {
-				existing.TaskRef = taskRef
-			}
-			if len(ownedPaths) > 0 {
-				existing.OwnedPaths = ownedPaths
-			}
-			populateLeaseLowerFields(&existing)
-			raw, err := jsoncodec.Marshal(existing)
-			if err != nil {
-				return LeaseResult{}, err
-			}
-			if err := putDoc(s.leaseCol, []byte(key), raw); err != nil {
-				return LeaseResult{}, err
-			}
-			if err := s.flushLocked(); err != nil {
-				return LeaseResult{}, err
-			}
-			hydrated := hydrateLease(existing, now)
-			return LeaseResult{
-				OK:             true,
-				Acquired:       true,
-				Renewed:        true,
-				Lease:          &hydrated,
+			res = LeaseResult{
+				OK:            false,
+				Acquired:      false,
+				Conflict:      "ACTIVE_LEASE_HELD",
+				CurrentHolder: &existing,
+				Guidance: fmt.Sprintf(
+					"Resource %q is actively leased by %s (expires in %ds). Coordinate via agent_message(action=\"send\", to_agent_id=%q), wait for release/expiry, or call agent_lease(action=\"override\", resource=%q, force=true, reason=\"...\") if authorized.",
+					existing.Resource, existing.HolderAgentID, existing.ExpiresInSec, existing.HolderAgentID, existing.Resource,
+				),
 				UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
-			}, nil
+			}
+			return
 		}
-		return LeaseResult{
-			OK:            false,
-			Acquired:      false,
-			Conflict:      "ACTIVE_LEASE_HELD",
-			CurrentHolder: &existing,
-			Guidance: fmt.Sprintf(
-				"Resource %q is actively leased by %s (expires in %ds). Coordinate via agent_message(action=\"send\", to_agent_id=%q), wait for release/expiry, or call agent_lease(action=\"override\", resource=%q, force=true, reason=\"...\") if authorized.",
-				existing.Resource, existing.HolderAgentID, existing.ExpiresInSec, existing.HolderAgentID, existing.Resource,
-			),
-			UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
-		}, nil
-	}
 
-	// 2. Check overlapping active path leases in the same repo.
-	if conflicts := s.findPathConflictsLocked(key, repo, agentID, ownedPaths, now); len(conflicts) > 0 {
-		return LeaseResult{
-			OK:                false,
-			Acquired:          false,
-			Conflict:          "OVERLAPPING_PATH_LEASE",
-			ConflictingLeases: conflicts,
-			Guidance: fmt.Sprintf(
-				"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before writing.",
-				len(conflicts), repo,
-			),
-			UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
-		}, nil
-	}
+		// 2. Check overlapping active path leases in the same repo.
+		if conflicts := s.findPathConflictsLocked(key, repo, agentID, ownedPaths, now); len(conflicts) > 0 {
+			res = LeaseResult{
+				OK:                false,
+				Acquired:          false,
+				Conflict:          "OVERLAPPING_PATH_LEASE",
+				ConflictingLeases: conflicts,
+				Guidance: fmt.Sprintf(
+					"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before writing.",
+					len(conflicts), repo,
+				),
+				UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+			}
+			return
+		}
 
-	// 3. Acquire fresh lease (or take over a stale/expired one).
-	var nextFence int64 = 1
-	var history []LeaseOverrideEvent
-	tookOverStale := false
-	prevHolder := ""
-	if hasExisting {
-		nextFence = existing.FenceToken + 1
-		history = append(history, existing.OverrideHistory...)
-		if existing.State == "stale" && !strings.EqualFold(existing.HolderAgentID, agentID) {
-			tookOverStale = true
-			prevHolder = existing.HolderAgentID
-			history = append(history, LeaseOverrideEvent{
-				Kind:            "stale_takeover",
-				PreviousHolder:  existing.HolderAgentID,
-				PreviousLeaseID: existing.LeaseID,
-				PreviousState:   "stale",
-				OverriddenBy:    agentID,
-				Reason:          fmt.Sprintf("lease expired %ds ago without heartbeat", existing.StaleForSec),
-				At:              nowUnix,
-				AtISO:           now.Format(time.RFC3339),
-			})
-			if len(history) > maxOverrideHistory {
-				history = history[len(history)-maxOverrideHistory:]
+		// 3. Acquire fresh lease (or take over a stale/expired one).
+		var nextFence int64 = 1
+		var history []LeaseOverrideEvent
+		tookOverStale := false
+		prevHolder := ""
+		if hasExisting {
+			nextFence = existing.FenceToken + 1
+			history = append(history, existing.OverrideHistory...)
+			if existing.State == "stale" && !strings.EqualFold(existing.HolderAgentID, agentID) {
+				tookOverStale = true
+				prevHolder = existing.HolderAgentID
+				history = append(history, LeaseOverrideEvent{
+					Kind:            "stale_takeover",
+					PreviousHolder:  existing.HolderAgentID,
+					PreviousLeaseID: existing.LeaseID,
+					PreviousState:   "stale",
+					OverriddenBy:    agentID,
+					Reason:          fmt.Sprintf("lease expired %ds ago without heartbeat", existing.StaleForSec),
+					At:              nowUnix,
+					AtISO:           now.Format(time.RFC3339),
+				})
+				if len(history) > maxOverrideHistory {
+					history = history[len(history)-maxOverrideHistory:]
+				}
 			}
 		}
-	}
 
-	rec := LeaseRecord{
-		Resource:         resource,
-		Repo:             repo,
-		LeaseID:          newID("lease", now),
-		FenceToken:       nextFence,
-		HolderAgentID:    agentID,
-		HolderSessionID:  trimRunes(in.SessionID, 120),
-		HolderHost:       trimRunes(in.Host, 120),
-		Branch:           branch,
-		TaskRef:          taskRef,
-		Summary:          summary,
-		OwnedPaths:       ownedPaths,
-		State:            "active",
-		TTLSec:           ttl,
-		AcquiredAt:       nowUnix,
-		AcquiredAtISO:    now.Format(time.RFC3339),
-		LastHeartbeatAt:  nowUnix,
-		LastHeartbeatISO: now.Format(time.RFC3339),
-		ExpiresAt:        nowUnix + ttl,
-		ExpiresAtISO:     now.Add(time.Duration(ttl) * time.Second).Format(time.RFC3339),
-		HeartbeatCount:   1,
-		OverrideHistory:  history,
-	}
-	populateLeaseLowerFields(&rec)
-	raw, err = jsoncodec.Marshal(rec)
+		rec := LeaseRecord{
+			Resource:         resource,
+			Repo:             repo,
+			LeaseID:          newID("lease", now),
+			FenceToken:       nextFence,
+			HolderAgentID:    agentID,
+			HolderSessionID:  trimRunes(in.SessionID, 120),
+			HolderHost:       trimRunes(in.Host, 120),
+			Branch:           branch,
+			TaskRef:          taskRef,
+			Summary:          summary,
+			OwnedPaths:       ownedPaths,
+			State:            "active",
+			TTLSec:           ttl,
+			AcquiredAt:       nowUnix,
+			AcquiredAtISO:    now.Format(time.RFC3339),
+			LastHeartbeatAt:  nowUnix,
+			LastHeartbeatISO: now.Format(time.RFC3339),
+			ExpiresAt:        nowUnix + ttl,
+			ExpiresAtISO:     now.Add(time.Duration(ttl) * time.Second).Format(time.RFC3339),
+			HeartbeatCount:   1,
+			OverrideHistory:  history,
+		}
+		populateLeaseLowerFields(&rec)
+		raw, mErr := jsoncodec.Marshal(rec)
+		if mErr != nil {
+			err = mErr
+			return
+		}
+		if inserted, pErr := putDocTrack(s.leaseCol, []byte(key), raw); pErr != nil {
+			err = pErr
+			return
+		} else if inserted {
+			s.leaseCount.Add(1)
+		}
+		if tookOverStale && prevHolder != "" {
+			_, _ = s.sendMessageLocked(SendMessageInput{
+				FromAgentID: agentID,
+				ToAgentID:   prevHolder,
+				Subject:     fmt.Sprintf("Stale lease taken over: %s", resource),
+				Body:        fmt.Sprintf("Your lease (%s) on %s expired without heartbeat and was acquired by %s (new fence_token=%d).", existing.LeaseID, resource, agentID, nextFence),
+				Repo:        repo,
+				TaskRef:     taskRef,
+				Priority:    "high",
+			})
+		}
+		hydrated := hydrateLease(rec, now)
+		res = LeaseResult{
+			OK:             true,
+			Acquired:       true,
+			TookOverStale:  tookOverStale,
+			PreviousHolder: prevHolder,
+			Lease:          &hydrated,
+			UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+		}
+		needFlush = true
+	}()
 	if err != nil {
 		return LeaseResult{}, err
 	}
-	if inserted, err := putDocTrack(s.leaseCol, []byte(key), raw); err != nil {
-		return LeaseResult{}, err
-	} else if inserted {
-		s.leaseCount.Add(1)
+	if needFlush {
+		if err := s.flushUnlocked(); err != nil {
+			return LeaseResult{}, err
+		}
 	}
-	if tookOverStale && prevHolder != "" {
-		_, _ = s.sendMessageLocked(SendMessageInput{
-			FromAgentID: agentID,
-			ToAgentID:   prevHolder,
-			Subject:     fmt.Sprintf("Stale lease taken over: %s", resource),
-			Body:        fmt.Sprintf("Your lease (%s) on %s expired without heartbeat and was acquired by %s (new fence_token=%d).", existing.LeaseID, resource, agentID, nextFence),
-			Repo:        repo,
-			TaskRef:     taskRef,
-			Priority:    "high",
-		}, false)
-	}
-	if err := s.flushLocked(); err != nil {
-		return LeaseResult{}, err
-	}
-	hydrated := hydrateLease(rec, now)
-	return LeaseResult{
-		OK:             true,
-		Acquired:       true,
-		TookOverStale:  tookOverStale,
-		PreviousHolder: prevHolder,
-		Lease:          &hydrated,
-		UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
-	}, nil
+	return res, nil
 }
 
 // HeartbeatLease extends an active lease and verifies the caller still owns it.
@@ -1417,108 +1551,134 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 	}
 
 	key := normalizeResourceKey(resource)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-	nowUnix := now.Unix()
+	var (
+		res       LeaseResult
+		needFlush bool
+		err       error
+	)
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed {
+			err = errors.New("coord: service closed")
+			return
+		}
+		now := s.now()
+		nowUnix := now.Unix()
 
-	raw, err := doccodec.GetJSON(s.leaseCol, []byte(key))
+		raw, gErr := doccodec.GetJSON(s.leaseCol, []byte(key))
+		if gErr != nil {
+			err = fmt.Errorf("coord: read lease %q: %w", resource, gErr)
+			return
+		}
+		if len(raw) == 0 {
+			res = LeaseResult{
+				OK:       false,
+				Conflict: "LEASE_NOT_FOUND",
+				Guidance: fmt.Sprintf("No lease exists for %q. Call agent_lease(action=\"acquire\") first.", resource),
+			}
+			return
+		}
+		var rec LeaseRecord
+		if dErr := DecodeLeaseRecord(raw, &rec); dErr != nil {
+			err = dErr
+			return
+		}
+		rec = hydrateLease(rec, now)
+
+		if rec.State == "released" || rec.State == "overridden" {
+			res = LeaseResult{
+				OK:             false,
+				Conflict:       "LEASE_" + strings.ToUpper(rec.State),
+				CurrentHolder:  &rec,
+				Guidance:       fmt.Sprintf("Lease on %q is %s; stop writing or re-acquire before proceeding.", rec.Resource, rec.State),
+				UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+			}
+			return
+		}
+		if !strings.EqualFold(rec.HolderAgentID, agentID) || (strings.TrimSpace(in.LeaseID) != "" && rec.LeaseID != strings.TrimSpace(in.LeaseID)) {
+			res = LeaseResult{
+				OK:             false,
+				Conflict:       "LEASE_SUPERSEDED",
+				CurrentHolder:  &rec,
+				Guidance:       fmt.Sprintf("Your lease on %q was superseded by %s (lease_id=%s, fence_token=%d). Stop writing and check agent_message(action=\"inbox\").", rec.Resource, rec.HolderAgentID, rec.LeaseID, rec.FenceToken),
+				UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+			}
+			return
+		}
+
+		nextPaths := rec.OwnedPaths
+		if len(ownedPaths) > 0 {
+			nextPaths = ownedPaths
+		}
+		if conflicts := s.findPathConflictsLocked(key, rec.Repo, agentID, nextPaths, now); len(conflicts) > 0 {
+			res = LeaseResult{
+				OK:                false,
+				Renewed:           false,
+				Conflict:          "OVERLAPPING_PATH_LEASE",
+				ConflictingLeases: conflicts,
+				Guidance: fmt.Sprintf(
+					"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before renewing.",
+					len(conflicts), rec.Repo,
+				),
+				UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+			}
+			return
+		}
+
+		ttl := rec.TTLSec
+		if in.TTLSec > 0 {
+			ttl = clampLeaseTTL(in.TTLSec)
+		}
+		rec.State = "active"
+		rec.IsStale = false
+		rec.TTLSec = ttl
+		rec.LastHeartbeatAt = nowUnix
+		rec.LastHeartbeatISO = now.Format(time.RFC3339)
+		rec.ExpiresAt = nowUnix + ttl
+		rec.ExpiresAtISO = now.Add(time.Duration(ttl) * time.Second).Format(time.RFC3339)
+		rec.HeartbeatCount++
+		if summary != "" {
+			rec.Summary = summary
+		}
+		if branch != "" {
+			rec.Branch = branch
+		}
+		if taskRef != "" {
+			rec.TaskRef = taskRef
+		}
+		if len(ownedPaths) > 0 {
+			rec.OwnedPaths = ownedPaths
+		}
+		populateLeaseLowerFields(&rec)
+
+		updated, mErr := jsoncodec.Marshal(rec)
+		if mErr != nil {
+			err = mErr
+			return
+		}
+		if pErr := putDoc(s.leaseCol, []byte(key), updated); pErr != nil {
+			err = pErr
+			return
+		}
+		hydrated := hydrateLease(rec, now)
+		res = LeaseResult{
+			OK:             true,
+			Renewed:        true,
+			Lease:          &hydrated,
+			UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+		}
+		needFlush = true
+	}()
 	if err != nil {
-		return LeaseResult{}, fmt.Errorf("coord: read lease %q: %w", resource, err)
-	}
-	if len(raw) == 0 {
-		return LeaseResult{
-			OK:       false,
-			Conflict: "LEASE_NOT_FOUND",
-			Guidance: fmt.Sprintf("No lease exists for %q. Call agent_lease(action=\"acquire\") first.", resource),
-		}, nil
-	}
-	var rec LeaseRecord
-	if err := DecodeLeaseRecord(raw, &rec); err != nil {
 		return LeaseResult{}, err
 	}
-	rec = hydrateLease(rec, now)
-
-	if rec.State == "released" || rec.State == "overridden" {
-		return LeaseResult{
-			OK:             false,
-			Conflict:       "LEASE_" + strings.ToUpper(rec.State),
-			CurrentHolder:  &rec,
-			Guidance:       fmt.Sprintf("Lease on %q is %s; stop writing or re-acquire before proceeding.", rec.Resource, rec.State),
-			UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
-		}, nil
+	if needFlush {
+		if err := s.flushUnlocked(); err != nil {
+			return LeaseResult{}, err
+		}
 	}
-	if !strings.EqualFold(rec.HolderAgentID, agentID) || (strings.TrimSpace(in.LeaseID) != "" && rec.LeaseID != strings.TrimSpace(in.LeaseID)) {
-		return LeaseResult{
-			OK:             false,
-			Conflict:       "LEASE_SUPERSEDED",
-			CurrentHolder:  &rec,
-			Guidance:       fmt.Sprintf("Your lease on %q was superseded by %s (lease_id=%s, fence_token=%d). Stop writing and check agent_message(action=\"inbox\").", rec.Resource, rec.HolderAgentID, rec.LeaseID, rec.FenceToken),
-			UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
-		}, nil
-	}
-
-	nextPaths := rec.OwnedPaths
-	if len(ownedPaths) > 0 {
-		nextPaths = ownedPaths
-	}
-	if conflicts := s.findPathConflictsLocked(key, rec.Repo, agentID, nextPaths, now); len(conflicts) > 0 {
-		return LeaseResult{
-			OK:                false,
-			Renewed:           false,
-			Conflict:          "OVERLAPPING_PATH_LEASE",
-			ConflictingLeases: conflicts,
-			Guidance: fmt.Sprintf(
-				"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before renewing.",
-				len(conflicts), rec.Repo,
-			),
-			UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
-		}, nil
-	}
-
-	ttl := rec.TTLSec
-	if in.TTLSec > 0 {
-		ttl = clampLeaseTTL(in.TTLSec)
-	}
-	rec.State = "active"
-	rec.IsStale = false
-	rec.TTLSec = ttl
-	rec.LastHeartbeatAt = nowUnix
-	rec.LastHeartbeatISO = now.Format(time.RFC3339)
-	rec.ExpiresAt = nowUnix + ttl
-	rec.ExpiresAtISO = now.Add(time.Duration(ttl) * time.Second).Format(time.RFC3339)
-	rec.HeartbeatCount++
-	if summary != "" {
-		rec.Summary = summary
-	}
-	if branch != "" {
-		rec.Branch = branch
-	}
-	if taskRef != "" {
-		rec.TaskRef = taskRef
-	}
-	if len(ownedPaths) > 0 {
-		rec.OwnedPaths = ownedPaths
-	}
-	populateLeaseLowerFields(&rec)
-
-	updated, err := jsoncodec.Marshal(rec)
-	if err != nil {
-		return LeaseResult{}, err
-	}
-	if err := putDoc(s.leaseCol, []byte(key), updated); err != nil {
-		return LeaseResult{}, err
-	}
-	if err := s.flushLocked(); err != nil {
-		return LeaseResult{}, err
-	}
-	hydrated := hydrateLease(rec, now)
-	return LeaseResult{
-		OK:             true,
-		Renewed:        true,
-		Lease:          &hydrated,
-		UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
-	}, nil
+	return res, nil
 }
 
 // ReleaseLease cleanly releases a lease held by in.AgentID.
@@ -1544,62 +1704,87 @@ func (s *Service) ReleaseLease(_ context.Context, in ReleaseLeaseInput) (LeaseRe
 	}
 
 	key := normalizeResourceKey(resource)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-	nowUnix := now.Unix()
+	var (
+		res       LeaseResult
+		needFlush bool
+		err       error
+	)
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed {
+			err = errors.New("coord: service closed")
+			return
+		}
+		now := s.now()
+		nowUnix := now.Unix()
 
-	raw, err := doccodec.GetJSON(s.leaseCol, []byte(key))
+		raw, gErr := doccodec.GetJSON(s.leaseCol, []byte(key))
+		if gErr != nil {
+			err = fmt.Errorf("coord: read lease %q: %w", resource, gErr)
+			return
+		}
+		if len(raw) == 0 {
+			res = LeaseResult{
+				OK:       false,
+				Conflict: "LEASE_NOT_FOUND",
+			}
+			return
+		}
+		var rec LeaseRecord
+		if dErr := DecodeLeaseRecord(raw, &rec); dErr != nil {
+			err = dErr
+			return
+		}
+		rec = hydrateLease(rec, now)
+		if rec.State == "released" {
+			res = LeaseResult{OK: true, Released: true, Lease: &rec}
+			return
+		}
+		if !strings.EqualFold(rec.HolderAgentID, agentID) || (strings.TrimSpace(in.LeaseID) != "" && rec.LeaseID != strings.TrimSpace(in.LeaseID)) {
+			res = LeaseResult{
+				OK:            false,
+				Conflict:      "NOT_LEASE_HOLDER",
+				CurrentHolder: &rec,
+				Guidance:      fmt.Sprintf("Lease on %q is held by %s; use agent_lease(action=\"override\", force=true, reason=\"...\") to revoke another agent's lease.", rec.Resource, rec.HolderAgentID),
+			}
+			return
+		}
+
+		rec.State = "released"
+		rec.IsStale = false
+		rec.ExpiresInSec = 0
+		rec.ReleasedAt = nowUnix
+		rec.ReleasedAtISO = now.Format(time.RFC3339)
+		rec.ReleaseReason = reason
+		rec.ReleaseHeadSHA = headSHA
+
+		updated, mErr := jsoncodec.Marshal(rec)
+		if mErr != nil {
+			err = mErr
+			return
+		}
+		if pErr := putDoc(s.leaseCol, []byte(key), updated); pErr != nil {
+			err = pErr
+			return
+		}
+		res = LeaseResult{
+			OK:             true,
+			Released:       true,
+			Lease:          &rec,
+			UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+		}
+		needFlush = true
+	}()
 	if err != nil {
-		return LeaseResult{}, fmt.Errorf("coord: read lease %q: %w", resource, err)
-	}
-	if len(raw) == 0 {
-		return LeaseResult{
-			OK:       false,
-			Conflict: "LEASE_NOT_FOUND",
-		}, nil
-	}
-	var rec LeaseRecord
-	if err := DecodeLeaseRecord(raw, &rec); err != nil {
 		return LeaseResult{}, err
 	}
-	rec = hydrateLease(rec, now)
-	if rec.State == "released" {
-		return LeaseResult{OK: true, Released: true, Lease: &rec}, nil
+	if needFlush {
+		if err := s.flushUnlocked(); err != nil {
+			return LeaseResult{}, err
+		}
 	}
-	if !strings.EqualFold(rec.HolderAgentID, agentID) || (strings.TrimSpace(in.LeaseID) != "" && rec.LeaseID != strings.TrimSpace(in.LeaseID)) {
-		return LeaseResult{
-			OK:            false,
-			Conflict:      "NOT_LEASE_HOLDER",
-			CurrentHolder: &rec,
-			Guidance:      fmt.Sprintf("Lease on %q is held by %s; use agent_lease(action=\"override\", force=true, reason=\"...\") to revoke another agent's lease.", rec.Resource, rec.HolderAgentID),
-		}, nil
-	}
-
-	rec.State = "released"
-	rec.IsStale = false
-	rec.ExpiresInSec = 0
-	rec.ReleasedAt = nowUnix
-	rec.ReleasedAtISO = now.Format(time.RFC3339)
-	rec.ReleaseReason = reason
-	rec.ReleaseHeadSHA = headSHA
-
-	updated, err := jsoncodec.Marshal(rec)
-	if err != nil {
-		return LeaseResult{}, err
-	}
-	if err := putDoc(s.leaseCol, []byte(key), updated); err != nil {
-		return LeaseResult{}, err
-	}
-	if err := s.flushLocked(); err != nil {
-		return LeaseResult{}, err
-	}
-	return LeaseResult{
-		OK:             true,
-		Released:       true,
-		Lease:          &rec,
-		UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
-	}, nil
+	return res, nil
 }
 
 // OverrideLease explicitly takes over or retires an existing lease with an audited reason
@@ -1635,154 +1820,177 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 	key := normalizeResourceKey(resource)
 	ttl := clampLeaseTTL(in.TTLSec)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-	nowUnix := now.Unix()
-
-	var existing LeaseRecord
-	hasExisting := false
-	raw, err := doccodec.GetJSON(s.leaseCol, []byte(key))
-	if err != nil {
-		return LeaseResult{}, fmt.Errorf("coord: read lease %q: %w", resource, err)
-	}
-	if len(raw) > 0 {
-		if err := DecodeLeaseRecord(raw, &existing); err != nil {
-			return LeaseResult{}, fmt.Errorf("coord: decode lease %q: %w", resource, err)
+	var (
+		res       LeaseResult
+		needFlush bool
+		err       error
+	)
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed {
+			err = errors.New("coord: service closed")
+			return
 		}
-		existing = hydrateLease(existing, now)
-		hasExisting = true
-	}
+		now := s.now()
+		nowUnix := now.Unix()
 
-	if hasExisting && existing.State == "active" && !in.Force {
-		return LeaseResult{
-			OK:            false,
-			Overridden:    false,
-			Conflict:      "OVERRIDE_REQUIRES_FORCE",
-			CurrentHolder: &existing,
-			Guidance: fmt.Sprintf(
-				"Lease on %q is still ACTIVE (held by %s, expires in %ds). Re-call with force=true and an explicit reason to override an actively heartbeating agent.",
-				existing.Resource, existing.HolderAgentID, existing.ExpiresInSec,
-			),
-		}, nil
-	}
-
-	var nextFence int64 = 1
-	var history []LeaseOverrideEvent
-	prevHolder := ""
-	prevLeaseID := ""
-	prevState := "none"
-	if hasExisting {
-		nextFence = existing.FenceToken + 1
-		history = append(history, existing.OverrideHistory...)
-		prevHolder = existing.HolderAgentID
-		prevLeaseID = existing.LeaseID
-		prevState = existing.State
-		if repo == "" {
-			repo = existing.Repo
+		var existing LeaseRecord
+		hasExisting := false
+		raw, gErr := doccodec.GetJSON(s.leaseCol, []byte(key))
+		if gErr != nil {
+			err = fmt.Errorf("coord: read lease %q: %w", resource, gErr)
+			return
 		}
-		if taskRef == "" {
-			taskRef = existing.TaskRef
+		if len(raw) > 0 {
+			if dErr := DecodeLeaseRecord(raw, &existing); dErr != nil {
+				err = fmt.Errorf("coord: decode lease %q: %w", resource, dErr)
+				return
+			}
+			existing = hydrateLease(existing, now)
+			hasExisting = true
 		}
-	}
 
-	kind := "explicit_override"
-	if in.ReleaseOnly {
-		kind = "explicit_retire"
-	}
-	history = append(history, LeaseOverrideEvent{
-		Kind:            kind,
-		PreviousHolder:  prevHolder,
-		PreviousLeaseID: prevLeaseID,
-		PreviousState:   prevState,
-		OverriddenBy:    agentID,
-		Reason:          reason,
-		At:              nowUnix,
-		AtISO:           now.Format(time.RFC3339),
-	})
-	if len(history) > maxOverrideHistory {
-		history = history[len(history)-maxOverrideHistory:]
-	}
-
-	var rec LeaseRecord
-	if in.ReleaseOnly {
-		rec = existing
-		if !hasExisting {
-			rec.Resource = resource
-			rec.Repo = repo
+		if hasExisting && existing.State == "active" && !in.Force {
+			res = LeaseResult{
+				OK:            false,
+				Overridden:    false,
+				Conflict:      "OVERRIDE_REQUIRES_FORCE",
+				CurrentHolder: &existing,
+				Guidance: fmt.Sprintf(
+					"Lease on %q is still ACTIVE (held by %s, expires in %ds). Re-call with force=true and an explicit reason to override an actively heartbeating agent.",
+					existing.Resource, existing.HolderAgentID, existing.ExpiresInSec,
+				),
+			}
+			return
 		}
-		rec.FenceToken = nextFence
-		rec.State = "overridden"
-		rec.IsStale = false
-		rec.ExpiresInSec = 0
-		rec.ReleasedAt = nowUnix
-		rec.ReleasedAtISO = now.Format(time.RFC3339)
-		rec.ReleaseReason = fmt.Sprintf("overridden/retired by %s: %s", agentID, reason)
-		rec.OverrideHistory = history
-	} else {
-		rec = LeaseRecord{
-			Resource:         resource,
-			Repo:             repo,
-			LeaseID:          newID("lease", now),
-			FenceToken:       nextFence,
-			HolderAgentID:    agentID,
-			HolderSessionID:  trimRunes(in.SessionID, 120),
-			HolderHost:       trimRunes(in.Host, 120),
-			Branch:           branch,
-			TaskRef:          taskRef,
-			Summary:          summary,
-			OwnedPaths:       ownedPaths,
-			State:            "active",
-			TTLSec:           ttl,
-			AcquiredAt:       nowUnix,
-			AcquiredAtISO:    now.Format(time.RFC3339),
-			LastHeartbeatAt:  nowUnix,
-			LastHeartbeatISO: now.Format(time.RFC3339),
-			ExpiresAt:        nowUnix + ttl,
-			ExpiresAtISO:     now.Add(time.Duration(ttl) * time.Second).Format(time.RFC3339),
-			HeartbeatCount:   1,
-			OverrideHistory:  history,
-		}
-	}
-	populateLeaseLowerFields(&rec)
 
-	raw, err = jsoncodec.Marshal(rec)
-	if err != nil {
-		return LeaseResult{}, err
-	}
-	if inserted, err := putDocTrack(s.leaseCol, []byte(key), raw); err != nil {
-		return LeaseResult{}, err
-	} else if inserted {
-		s.leaseCount.Add(1)
-	}
-	if prevHolder != "" && !strings.EqualFold(prevHolder, agentID) {
-		actionDesc := "overridden and taken over"
+		var nextFence int64 = 1
+		var history []LeaseOverrideEvent
+		prevHolder := ""
+		prevLeaseID := ""
+		prevState := "none"
+		if hasExisting {
+			nextFence = existing.FenceToken + 1
+			history = append(history, existing.OverrideHistory...)
+			prevHolder = existing.HolderAgentID
+			prevLeaseID = existing.LeaseID
+			prevState = existing.State
+			if repo == "" {
+				repo = existing.Repo
+			}
+			if taskRef == "" {
+				taskRef = existing.TaskRef
+			}
+		}
+
+		kind := "explicit_override"
 		if in.ReleaseOnly {
-			actionDesc = "retired/revoked"
+			kind = "explicit_retire"
 		}
-		_, _ = s.sendMessageLocked(SendMessageInput{
-			FromAgentID: agentID,
-			ToAgentID:   prevHolder,
-			Subject:     fmt.Sprintf("Lease overridden: %s", resource),
-			Body:        fmt.Sprintf("Your lease (%s) on %s was %s by %s (new fence_token=%d). Reason: %s", prevLeaseID, resource, actionDesc, agentID, nextFence, reason),
-			Repo:        repo,
-			TaskRef:     taskRef,
-			Priority:    "urgent",
-		}, false)
-	}
-	if err := s.flushLocked(); err != nil {
+		history = append(history, LeaseOverrideEvent{
+			Kind:            kind,
+			PreviousHolder:  prevHolder,
+			PreviousLeaseID: prevLeaseID,
+			PreviousState:   prevState,
+			OverriddenBy:    agentID,
+			Reason:          reason,
+			At:              nowUnix,
+			AtISO:           now.Format(time.RFC3339),
+		})
+		if len(history) > maxOverrideHistory {
+			history = history[len(history)-maxOverrideHistory:]
+		}
+
+		var rec LeaseRecord
+		if in.ReleaseOnly {
+			rec = existing
+			if !hasExisting {
+				rec.Resource = resource
+				rec.Repo = repo
+			}
+			rec.FenceToken = nextFence
+			rec.State = "overridden"
+			rec.IsStale = false
+			rec.ExpiresInSec = 0
+			rec.ReleasedAt = nowUnix
+			rec.ReleasedAtISO = now.Format(time.RFC3339)
+			rec.ReleaseReason = fmt.Sprintf("overridden/retired by %s: %s", agentID, reason)
+			rec.OverrideHistory = history
+		} else {
+			rec = LeaseRecord{
+				Resource:         resource,
+				Repo:             repo,
+				LeaseID:          newID("lease", now),
+				FenceToken:       nextFence,
+				HolderAgentID:    agentID,
+				HolderSessionID:  trimRunes(in.SessionID, 120),
+				HolderHost:       trimRunes(in.Host, 120),
+				Branch:           branch,
+				TaskRef:          taskRef,
+				Summary:          summary,
+				OwnedPaths:       ownedPaths,
+				State:            "active",
+				TTLSec:           ttl,
+				AcquiredAt:       nowUnix,
+				AcquiredAtISO:    now.Format(time.RFC3339),
+				LastHeartbeatAt:  nowUnix,
+				LastHeartbeatISO: now.Format(time.RFC3339),
+				ExpiresAt:        nowUnix + ttl,
+				ExpiresAtISO:     now.Add(time.Duration(ttl) * time.Second).Format(time.RFC3339),
+				HeartbeatCount:   1,
+				OverrideHistory:  history,
+			}
+		}
+		populateLeaseLowerFields(&rec)
+
+		raw, mErr := jsoncodec.Marshal(rec)
+		if mErr != nil {
+			err = mErr
+			return
+		}
+		if inserted, pErr := putDocTrack(s.leaseCol, []byte(key), raw); pErr != nil {
+			err = pErr
+			return
+		} else if inserted {
+			s.leaseCount.Add(1)
+		}
+		if prevHolder != "" && !strings.EqualFold(prevHolder, agentID) {
+			actionDesc := "overridden and taken over"
+			if in.ReleaseOnly {
+				actionDesc = "retired/revoked"
+			}
+			_, _ = s.sendMessageLocked(SendMessageInput{
+				FromAgentID: agentID,
+				ToAgentID:   prevHolder,
+				Subject:     fmt.Sprintf("Lease overridden: %s", resource),
+				Body:        fmt.Sprintf("Your lease (%s) on %s was %s by %s (new fence_token=%d). Reason: %s", prevLeaseID, resource, actionDesc, agentID, nextFence, reason),
+				Repo:        repo,
+				TaskRef:     taskRef,
+				Priority:    "urgent",
+			})
+		}
+		hydrated := hydrateLease(rec, now)
+		res = LeaseResult{
+			OK:             true,
+			Acquired:       !in.ReleaseOnly,
+			Released:       in.ReleaseOnly,
+			Overridden:     true,
+			PreviousHolder: prevHolder,
+			Lease:          &hydrated,
+			UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+		}
+		needFlush = true
+	}()
+	if err != nil {
 		return LeaseResult{}, err
 	}
-	hydrated := hydrateLease(rec, now)
-	return LeaseResult{
-		OK:             true,
-		Acquired:       !in.ReleaseOnly,
-		Released:       in.ReleaseOnly,
-		Overridden:     true,
-		PreviousHolder: prevHolder,
-		Lease:          &hydrated,
-		UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
-	}, nil
+	if needFlush {
+		if err := s.flushUnlocked(); err != nil {
+			return LeaseResult{}, err
+		}
+	}
+	return res, nil
 }
 
 // InspectLease returns the current hydrated lease record for resource, or nil if none.
@@ -1795,6 +2003,10 @@ func (s *Service) InspectLease(_ context.Context, resource string) (*LeaseRecord
 		return nil, errors.New("resource is required")
 	}
 	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return nil, nil
+	}
 	raw, err := doccodec.GetJSON(s.leaseCol, []byte(key))
 	now := s.now()
 	s.mu.RUnlock()
@@ -1833,6 +2045,10 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 	}
 
 	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return nil
+	}
 	now := s.now()
 
 	var idSets [][][]byte
@@ -1973,40 +2189,52 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 		status = "working"
 	}
 
-	s.mu.Lock()
-	now := s.now()
-	rec := TurnRecord{
-		ID:           newID("turn", now),
-		AgentID:      agentID,
-		SessionID:    sessionID,
-		Host:         trimRunes(in.Host, 120),
-		Repo:         trimRunes(in.Repo, 160),
-		TaskRef:      trimRunes(in.TaskRef, 160),
-		Branch:       trimRunes(in.Branch, 160),
-		HeadSHA:      trimRunes(in.HeadSHA, 64),
-		Status:       status,
-		Summary:      summary,
-		ToolsUsed:    capStringSlice(in.ToolsUsed, 24, 80),
-		FilesTouched: capStringSlice(in.FilesTouched, 40, 240),
-		NextAction:   trimRunes(in.NextAction, 300),
-		CreatedAt:    now.Unix(),
-		CreatedAtISO: now.Format(time.RFC3339),
-	}
-	raw, err := jsoncodec.Marshal(rec)
+	var (
+		rec TurnRecord
+		err error
+	)
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed {
+			err = errors.New("coord: service closed")
+			return
+		}
+		now := s.now()
+		rec = TurnRecord{
+			ID:           newID("turn", now),
+			AgentID:      agentID,
+			SessionID:    sessionID,
+			Host:         trimRunes(in.Host, 120),
+			Repo:         trimRunes(in.Repo, 160),
+			TaskRef:      trimRunes(in.TaskRef, 160),
+			Branch:       trimRunes(in.Branch, 160),
+			HeadSHA:      trimRunes(in.HeadSHA, 64),
+			Status:       status,
+			Summary:      summary,
+			ToolsUsed:    capStringSlice(in.ToolsUsed, 24, 80),
+			FilesTouched: capStringSlice(in.FilesTouched, 40, 240),
+			NextAction:   trimRunes(in.NextAction, 300),
+			CreatedAt:    now.Unix(),
+			CreatedAtISO: now.Format(time.RFC3339),
+		}
+		raw, mErr := jsoncodec.Marshal(rec)
+		if mErr != nil {
+			err = mErr
+			return
+		}
+		if _, iErr := doccodec.InsertJSON(s.turnCol, []byte(rec.ID), raw); iErr != nil {
+			err = fmt.Errorf("coord: insert turn: %w", iErr)
+			return
+		}
+		s.turnCount.Add(1)
+	}()
 	if err != nil {
-		s.mu.Unlock()
 		return TurnRecord{}, err
 	}
-	if _, err := doccodec.InsertJSON(s.turnCol, []byte(rec.ID), raw); err != nil {
-		s.mu.Unlock()
-		return TurnRecord{}, fmt.Errorf("coord: insert turn: %w", err)
-	}
-	s.turnCount.Add(1)
-	if err := s.flushLocked(); err != nil {
-		s.mu.Unlock()
+	if err := s.flushUnlocked(); err != nil {
 		return rec, err
 	}
-	s.mu.Unlock()
 
 	s.TouchPresencePassive(TouchPresenceInput{
 		AgentID:   rec.AgentID,
@@ -2039,6 +2267,10 @@ func (s *Service) ListTurnsAndSessions(repo, agentID, status string, sinceMinute
 	statusLower := strings.ToLower(strings.TrimSpace(status))
 
 	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return nil, nil
+	}
 	var cutoff int64
 	if sinceMinutes > 0 {
 		cutoff = s.now().Add(-time.Duration(sinceMinutes) * time.Minute).Unix()

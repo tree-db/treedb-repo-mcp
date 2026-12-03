@@ -401,6 +401,10 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 	}
 
 	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return 0, nil
+	}
 	var all []AgentPresenceRecord
 	_ = forEachDoc(s.presenceCol, func(_, val []byte) error {
 		var rec AgentPresenceRecord
@@ -481,6 +485,10 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 	}
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return 0, nil
+	}
 	deleted := 0
 	for low := range toDelete {
 		if ok, err := s.presenceCol.DeleteDocument([]byte(low)); err == nil && ok {
@@ -488,10 +496,10 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 			s.presenceCount.Add(-1)
 		}
 	}
-	if deleted > 0 {
-		_ = s.flushLocked()
-	}
 	s.mu.Unlock()
+	if deleted > 0 {
+		_ = s.flushUnlocked()
+	}
 
 	if deleted > 0 {
 		s.presence.cacheMu.Lock()
