@@ -320,7 +320,7 @@ func (s *Service) backfillNormalizedFieldsLocked() error {
 			return nil
 		})
 		for _, u := range updates {
-			if err := putDoc(s.msgCol, u.id, u.raw); err != nil {
+			if err := s.putDoc(s.msgCol, u.id, u.raw); err != nil {
 				return err
 			}
 			changed = true
@@ -342,7 +342,7 @@ func (s *Service) backfillNormalizedFieldsLocked() error {
 			return nil
 		})
 		for _, u := range updates {
-			if err := putDoc(s.leaseCol, u.id, u.raw); err != nil {
+			if err := s.putDoc(s.leaseCol, u.id, u.raw); err != nil {
 				return err
 			}
 			changed = true

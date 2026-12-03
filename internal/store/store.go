@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,7 +80,7 @@ type Store struct {
 
 	backend        *backenddb.DB
 	closeDB        func() error
-	closeMu        sync.Mutex
+	closeMu        sync.RWMutex
 	closed         bool
 	manager        *collections.CollectionManager
 	embedder       embedding.Embedder
@@ -1591,6 +1592,208 @@ func (s *Store) DiskUsageBytes() int64 {
 		return nil
 	})
 	return total
+}
+
+// DBDirStorageUsage captures single-pass on-disk byte counts and column-asset
+// segment file count for one TreeDB storage directory.
+type DBDirStorageUsage struct {
+	TotalBytes              int64
+	IndexDBBytes            int64
+	LeafLogBytes            int64
+	ValueLogBytes           int64
+	ColumnAssetsBytes       int64
+	ColumnAssetSegmentFiles int
+}
+
+// IsLiveNestedMainDBLayout reports whether dbDir uses the legacy nested TreeDB
+// directory layout (maindb/index.db exists while root index.db does not).
+func IsLiveNestedMainDBLayout(dbDir string) bool {
+	cleanDir := filepath.Clean(strings.TrimSpace(dbDir))
+	if cleanDir == "" || cleanDir == "." {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(cleanDir, "index.db")); err == nil {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(cleanDir, "maindb", "index.db"))
+	return err == nil
+}
+
+// ScanDBDirStorageUsage walks dbDir once and aggregates total bytes, index.db,
+// leaf_vlog, value_vlog, column_assets bytes, and column-asset segment file count.
+// It supports both the flat layout (dbDir/{index.db,leaf_vlog,value_vlog}) and
+// the legacy live nested layout (dbDir/maindb/{index.db,leaf_vlog,value_vlog}).
+func ScanDBDirStorageUsage(dbDir string) DBDirStorageUsage {
+	out, _ := ScanDBDirStorageUsageContext(context.Background(), dbDir)
+	return out
+}
+
+// ScanDBDirStorageUsageContext walks dbDir once while honoring ctx cancellation
+// and deadlines, aggregating total bytes, index.db, leaf_vlog, value_vlog,
+// column_assets bytes, and column-asset segment file count.
+func ScanDBDirStorageUsageContext(ctx context.Context, dbDir string) (DBDirStorageUsage, error) {
+	var out DBDirStorageUsage
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	cleanDir := filepath.Clean(strings.TrimSpace(dbDir))
+	if cleanDir == "" || cleanDir == "." {
+		return out, nil
+	}
+	nestedMainDB := IsLiveNestedMainDBLayout(cleanDir)
+	walkErr := filepath.WalkDir(cleanDir, func(path string, d fs.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return nil
+		}
+		sz := info.Size()
+		out.TotalBytes += sz
+
+		rel, relErr := filepath.Rel(cleanDir, path)
+		if relErr != nil || rel == "." {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		if nestedMainDB {
+			if strings.HasPrefix(rel, "maindb/") {
+				rel = strings.TrimPrefix(rel, "maindb/")
+			} else if strings.HasPrefix(rel, "dictdb/") {
+				rel = strings.TrimPrefix(rel, "dictdb/")
+			}
+		}
+		if rel == "index.db" {
+			out.IndexDBBytes += sz
+			return nil
+		}
+		top := rel
+		if idx := strings.IndexByte(rel, '/'); idx >= 0 {
+			top = rel[:idx]
+		}
+		switch top {
+		case "leaf_vlog":
+			out.LeafLogBytes += sz
+		case "value_vlog":
+			out.ValueLogBytes += sz
+		case "column_assets":
+			out.ColumnAssetsBytes += sz
+			nameLow := strings.ToLower(d.Name())
+			if strings.HasSuffix(nameLow, ".tca") || filepath.Base(filepath.Dir(path)) == "segments" {
+				out.ColumnAssetSegmentFiles++
+			}
+		}
+		return nil
+	})
+	if walkErr != nil && ctx.Err() != nil {
+		return out, ctx.Err()
+	}
+	return out, nil
+}
+
+// CompactStorageDebtBytes returns total estimated reclaimable bytes reported in
+// a TreeDB CompactStorageDebt snapshot.
+func CompactStorageDebtBytes(d backenddb.CompactStorageDebt) int64 {
+	total := d.ValueLogRewriteBytes + d.ValueLogGCBytes + d.LeafPackBytes + d.LeafGCBytes
+	if d.IndexVacuumRequired && d.IndexVacuumFreelistReclaimablePages > 0 {
+		total += int64(d.IndexVacuumFreelistReclaimablePages) * 4096
+	}
+	return total
+}
+
+// StorageHygieneSnapshot captures live on-disk size breakdown, column-asset
+// segment health, and TreeDB CompactStoragePlan debt for one Store.
+type StorageHygieneSnapshot struct {
+	DataDir                   string                       `json:"data_dir,omitempty"`
+	DBDir                     string                       `json:"db_dir"`
+	TotalBytes                int64                        `json:"total_bytes"`
+	IndexDBBytes              int64                        `json:"index_db_bytes"`
+	LeafLogBytes              int64                        `json:"leaf_vlog_bytes"`
+	ValueLogBytes             int64                        `json:"value_vlog_bytes"`
+	ColumnAssetsBytes         int64                        `json:"column_assets_bytes"`
+	ColumnAssetSegmentFiles   int                          `json:"column_asset_segment_files"`
+	ReclaimableColumnSegments int                          `json:"reclaimable_column_segments"`
+	ReclaimableColumnBytes    int64                        `json:"reclaimable_column_bytes"`
+	HasCompactPlan            bool                         `json:"has_compact_plan"`
+	CompactDebt               backenddb.CompactStorageDebt `json:"compact_debt"`
+	CompactReclaimableBytes   int64                        `json:"compact_reclaimable_bytes"`
+	CompactPlanError          string                       `json:"compact_plan_error,omitempty"`
+	ColumnAssetGCError        string                       `json:"column_asset_gc_error,omitempty"`
+}
+
+// InspectStorageHygiene inspects on-disk footprint, dry-run ColumnAssetGC
+// reachability, and CompactStoragePlan debt for this Store without mutating storage.
+func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapshot {
+	if s == nil {
+		return StorageHygieneSnapshot{}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dbDir := s.cfg.DBDir()
+	usage, walkErr := ScanDBDirStorageUsageContext(ctx, dbDir)
+	snap := StorageHygieneSnapshot{
+		DataDir:                 s.cfg.DataDir,
+		DBDir:                   dbDir,
+		TotalBytes:              usage.TotalBytes,
+		IndexDBBytes:            usage.IndexDBBytes,
+		LeafLogBytes:            usage.LeafLogBytes,
+		ValueLogBytes:           usage.ValueLogBytes,
+		ColumnAssetsBytes:       usage.ColumnAssetsBytes,
+		ColumnAssetSegmentFiles: usage.ColumnAssetSegmentFiles,
+	}
+	if walkErr != nil {
+		return snap
+	}
+
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.manager == nil || ctx.Err() != nil {
+		return snap
+	}
+
+	for _, col := range []*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments, s.AgentMemories} {
+		if col == nil || ctx.Err() != nil {
+			continue
+		}
+		cs := col.Meta().Options.ColumnStore
+		if cs == nil || !cs.Enabled {
+			continue
+		}
+		dry, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true})
+		if err != nil {
+			if snap.ColumnAssetGCError == "" {
+				snap.ColumnAssetGCError = fmt.Sprintf("%s: %v", col.Meta().Name, err)
+			}
+			continue
+		}
+		snap.ReclaimableColumnSegments += dry.SegmentsEligible
+		snap.ReclaimableColumnBytes += dry.BytesEligible
+	}
+
+	if ctx.Err() == nil {
+		plan, err := s.manager.CompactStoragePlan(ctx, collections.CompactStorageOptions{
+			Mode: backenddb.CompactStorageExhaustive,
+		})
+		if err != nil {
+			snap.CompactPlanError = err.Error()
+		} else {
+			snap.HasCompactPlan = true
+			snap.CompactDebt = plan.Storage.RemainingDebt
+			snap.CompactReclaimableBytes = CompactStorageDebtBytes(plan.Storage.RemainingDebt)
+		}
+	}
+	return snap
 }
 
 // EncodeParentID escapes "#" in repo paths so they satisfy TreeDB chunking.ValidateParentID.

@@ -1,0 +1,639 @@
+package telemetry
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+func syntheticIncompressibleText(seed int, targetLen int) string {
+	var b strings.Builder
+	b.Grow(targetLen + 64)
+	for block := 0; b.Len() < targetLen; block++ {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("churn-%d-%d", seed, block)))
+		b.WriteString(hex.EncodeToString(sum[:]))
+	}
+	s := b.String()
+	if len(s) > targetLen {
+		return s[:targetLen]
+	}
+	return s
+}
+
+func dirTotalBytesForTest(t *testing.T, dir string) int64 {
+	t.Helper()
+	var total int64
+	err := filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if !info.IsDir() {
+			total += info.Size()
+		}
+		return nil
+	})
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("Walk(%s): %v", dir, err)
+	}
+	return total
+}
+
+func TestControlStore_CompactIfNeeded_5000WriteChurn(t *testing.T) {
+	dir := t.TempDir()
+	cs, err := OpenControlStore(dir)
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer func() {
+		if cs != nil {
+			_ = cs.Close()
+		}
+	}()
+
+	ctx := context.Background()
+
+	// Record 4,000 events/turns (80% of 5,000) in periodic durable flushes so
+	// COW leaf_vlog, value_vlog, and index.db pages accumulate realistic churn.
+	const oldEvents = 3980
+	const oldTurns = 20
+	const keepEvents = 980
+	const keepTurns = 20
+
+	for i := 0; i < oldEvents; i++ {
+		argsPad := syntheticIncompressibleText(i, 640)
+		respPad := syntheticIncompressibleText(i+100000, 440)
+		if err := cs.RecordEvent(EventInput{
+			Tool:            "search_code",
+			Repo:            fmt.Sprintf("snissn/repo-%d", i%4),
+			AgentID:         fmt.Sprintf("agent-%02d", i%10),
+			SessionID:       fmt.Sprintf("sess-%02d", i%10),
+			QueryPreview:    fmt.Sprintf("old query %d", i),
+			ArgsSanitized:   fmt.Sprintf(`{"q":"old-%d","p":"%s"}`, i, argsPad),
+			ResponsePreview: fmt.Sprintf(`{"hits":3,"p":"%s"}`, respPad),
+			LatencyMs:       int64(2 + i%20),
+			Hits:            3,
+		}); err != nil {
+			t.Fatalf("RecordEvent old %d: %v", i, err)
+		}
+		if (i+1)%400 == 0 {
+			if err := cs.SyncDurable(); err != nil {
+				t.Fatalf("SyncDurable old batch %d: %v", i, err)
+			}
+		}
+	}
+	for i := 0; i < oldTurns; i++ {
+		if _, err := cs.RecordTurn(ctx, TurnInput{
+			AgentID:   fmt.Sprintf("agent-%02d", i%10),
+			SessionID: fmt.Sprintf("sess-%02d", i%10),
+			Repo:      fmt.Sprintf("snissn/repo-%d", i%4),
+			Status:    "working",
+			Summary:   fmt.Sprintf("old turn %d %s", i, syntheticIncompressibleText(i+200000, 180)),
+		}); err != nil {
+			t.Fatalf("RecordTurn old %d: %v", i, err)
+		}
+	}
+	if err := cs.SyncDurable(); err != nil {
+		t.Fatalf("SyncDurable after old batch: %v", err)
+	}
+
+	// Advance past the Unix second boundary so Prune cleanly separates the old
+	// 80% from the retained 20% using the real created_at secondary index.
+	cutUnix := time.Now().UTC().Unix() + 1
+	for time.Now().UTC().Unix() < cutUnix {
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	keptTurnSummaries := make(map[string]bool, keepTurns)
+	for i := 0; i < keepEvents; i++ {
+		argsPad := syntheticIncompressibleText(i+300000, 640)
+		respPad := syntheticIncompressibleText(i+400000, 440)
+		if err := cs.RecordEvent(EventInput{
+			Tool:            "find_symbol",
+			Repo:            fmt.Sprintf("snissn/repo-%d", i%4),
+			AgentID:         fmt.Sprintf("keep-agent-%02d", i%10),
+			SessionID:       fmt.Sprintf("keep-sess-%02d", i%10),
+			QueryPreview:    fmt.Sprintf("keep query %d", i),
+			ArgsSanitized:   fmt.Sprintf(`{"q":"keep-%d","p":"%s"}`, i, argsPad),
+			ResponsePreview: fmt.Sprintf(`{"hits":1,"p":"%s"}`, respPad),
+			LatencyMs:       5,
+			Hits:            1,
+		}); err != nil {
+			t.Fatalf("RecordEvent keep %d: %v", i, err)
+		}
+		if (i+1)%400 == 0 {
+			if err := cs.SyncDurable(); err != nil {
+				t.Fatalf("SyncDurable keep batch %d: %v", i, err)
+			}
+		}
+	}
+	for i := 0; i < keepTurns; i++ {
+		summary := fmt.Sprintf("keep turn %d retained after compaction", i)
+		rec, err := cs.RecordTurn(ctx, TurnInput{
+			AgentID:   fmt.Sprintf("keep-agent-%02d", i%10),
+			SessionID: fmt.Sprintf("keep-sess-%02d", i%10),
+			Repo:      fmt.Sprintf("snissn/repo-%d", i%4),
+			Status:    "done",
+			Summary:   summary,
+		})
+		if err != nil {
+			t.Fatalf("RecordTurn keep %d: %v", i, err)
+		}
+		keptTurnSummaries[rec.ID] = true
+	}
+	if err := cs.SyncDurable(); err != nil {
+		t.Fatalf("SyncDurable after keep batch: %v", err)
+	}
+
+	// Prune exactly the old 80% (4,000 records).
+	pruneNow := time.Unix(cutUnix, 0).UTC().Add(time.Hour)
+	delEvents, delTurns, err := cs.Prune(pruneNow, time.Hour, time.Hour)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if delEvents != oldEvents || delTurns != oldTurns {
+		t.Fatalf("Prune deleted (%d events, %d turns), want (%d, %d)", delEvents, delTurns, oldEvents, oldTurns)
+	}
+
+	dbDir := filepath.Join(dir, "db")
+	preUsage := store.ScanDBDirStorageUsage(dbDir)
+	preBytes := dirTotalBytesForTest(t, dbDir)
+	if preBytes <= 0 {
+		t.Fatalf("expected non-zero pre-compact disk usage, got %d", preBytes)
+	}
+
+	// CompactIfNeeded must shrink disk >= 40% and clear actionable debt.
+	stats, err := cs.CompactIfNeeded(ctx)
+	if err != nil {
+		t.Fatalf("CompactIfNeeded(1): %v", err)
+	}
+	if !stats.Compacted {
+		t.Fatalf("expected first CompactIfNeeded to compact bloated control-db, got %+v", stats)
+	}
+	postUsage := store.ScanDBDirStorageUsage(dbDir)
+	postBytes := dirTotalBytesForTest(t, dbDir)
+	reductionPct := float64(preBytes-postBytes) * 100.0 / float64(preBytes)
+	t.Logf("control-db 5000-churn compaction: pre=%d B (idx=%d leaf=%d vlog=%d) post=%d B (idx=%d leaf=%d vlog=%d) reduction=%.1f%% leafPackUnsupported=%v beforeDebt=%+v remainingDebt=%+v",
+		preBytes, preUsage.IndexDBBytes, preUsage.LeafLogBytes, preUsage.ValueLogBytes,
+		postBytes, postUsage.IndexDBBytes, postUsage.LeafLogBytes, postUsage.ValueLogBytes,
+		reductionPct, stats.LeafPackUnsupported, stats.BeforeDebt, stats.RemainingDebt)
+	if runtime.GOOS == "linux" && stats.LeafPackUnsupported {
+		t.Fatalf("expected leaf-generation-pack to be supported on Linux, got LeafPackUnsupported=true")
+	}
+	if !stats.LeafPackUnsupported {
+		if !stats.RemainingDebt.Empty() {
+			t.Fatalf("expected RemainingDebt.Empty() after compaction, got %+v", stats.RemainingDebt)
+		}
+		if reductionPct < 40.0 {
+			t.Fatalf("expected >= 40%% disk reduction, got %.1f%% (pre=%d B, post=%d B)", reductionPct, preBytes, postBytes)
+		}
+	} else {
+		// On non-Linux platforms (e.g. darwin), gomap marks cross-parent no-replace
+		// leaf-generation-pack as unsupported; verify zero remaining actionable debt
+		// and >= 40% reduction across the reclaimable non-leaf-pack storage footprint.
+		if hasActionableCompactDebt(stats.RemainingDebt, true) {
+			t.Fatalf("expected zero actionable debt after compaction on platform without leaf-pack, got %+v", stats.RemainingDebt)
+		}
+		preNonLeaf := preBytes - preUsage.LeafLogBytes
+		postNonLeaf := postBytes - postUsage.LeafLogBytes
+		nonLeafReductionPct := float64(preNonLeaf-postNonLeaf) * 100.0 / float64(max(preNonLeaf, 1))
+		idxReductionPct := float64(preUsage.IndexDBBytes-postUsage.IndexDBBytes) * 100.0 / float64(max(preUsage.IndexDBBytes, 1))
+		t.Logf("non-linux compaction verification: index.db reduction=%.1f%% non-leaf reduction=%.1f%%", idxReductionPct, nonLeafReductionPct)
+		if nonLeafReductionPct < 40.0 {
+			t.Fatalf("expected >= 40%% non-leaf disk reduction on platform without leaf-pack, got %.1f%% (pre=%d B, post=%d B)", nonLeafReductionPct, preNonLeaf, postNonLeaf)
+		}
+	}
+
+	// Second call must be a fast idempotent no-op (neither compacted nor deferred).
+	stats2, err := cs.CompactIfNeeded(ctx)
+	if err != nil {
+		t.Fatalf("CompactIfNeeded(2): %v", err)
+	}
+	if stats2.Compacted || stats2.Deferred {
+		t.Fatalf("expected second CompactIfNeeded to be a no-op (Compacted=false, Deferred=false), got %+v", stats2)
+	}
+	if !stats2.LeafPackUnsupported && !stats2.RemainingDebt.Empty() {
+		t.Fatalf("expected RemainingDebt.Empty() on second call, got %+v", stats2.RemainingDebt)
+	}
+
+	// Verify all remaining records are readable.
+	turns, err := cs.ListTurns(TurnFilter{Limit: keepTurns + 50})
+	if err != nil {
+		t.Fatalf("ListTurns after compact: %v", err)
+	}
+	if len(turns) != keepTurns {
+		t.Fatalf("ListTurns len=%d, want %d", len(turns), keepTurns)
+	}
+	for _, tr := range turns {
+		if !keptTurnSummaries[tr.ID] {
+			t.Fatalf("unexpected turn ID after compact: %s", tr.ID)
+		}
+	}
+	events, err := cs.ListEvents(EventFilter{Limit: keepEvents + 50})
+	if err != nil {
+		t.Fatalf("ListEvents after compact: %v", err)
+	}
+	if len(events) != keepEvents {
+		t.Fatalf("ListEvents len=%d, want %d", len(events), keepEvents)
+	}
+
+	// Reopen durability check after compaction.
+	if err := cs.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	cs = nil
+
+	cs2, err := OpenControlStore(dir)
+	if err != nil {
+		t.Fatalf("reopen OpenControlStore: %v", err)
+	}
+	defer cs2.Close()
+
+	reopenedTurns, err := cs2.ListTurns(TurnFilter{Limit: keepTurns + 50})
+	if err != nil || len(reopenedTurns) != keepTurns {
+		t.Fatalf("after reopen ListTurns len=%d err=%v, want %d", len(reopenedTurns), err, keepTurns)
+	}
+	reopenedEvents, err := cs2.ListEvents(EventFilter{Limit: keepEvents + 50})
+	if err != nil || len(reopenedEvents) != keepEvents {
+		t.Fatalf("after reopen ListEvents len=%d err=%v, want %d", len(reopenedEvents), err, keepEvents)
+	}
+}
+
+func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
+	dir := t.TempDir()
+	cs, err := OpenControlStore(dir)
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer cs.Close()
+
+	ctx := context.Background()
+
+	// Seed churn + prune so CompactIfNeeded performs real compaction work while
+	// keeping the retained working set realistic so even under -race instrumentation
+	// DashboardSnapshotFiltered reflects lock-free latency rather than -race scan overhead.
+	for i := 0; i < 1600; i++ {
+		if err := cs.RecordEvent(EventInput{
+			Tool:          "search_code",
+			Repo:          "snissn/treedb-repo-mcp",
+			AgentID:       fmt.Sprintf("seed-%02d", i%8),
+			SessionID:     fmt.Sprintf("sess-%02d", i%8),
+			ArgsSanitized: fmt.Sprintf(`{"i":%d,"pad":"%s"}`, i, syntheticIncompressibleText(i, 480)),
+			LatencyMs:     4,
+			Hits:          2,
+		}); err != nil {
+			t.Fatalf("seed RecordEvent %d: %v", i, err)
+		}
+		if (i+1)%400 == 0 {
+			if err := cs.SyncDurable(); err != nil {
+				t.Fatalf("seed SyncDurable: %v", err)
+			}
+		}
+	}
+	cutUnix := time.Now().UTC().Unix() + 1
+	for time.Now().UTC().Unix() < cutUnix {
+		time.Sleep(25 * time.Millisecond)
+	}
+	for i := 0; i < 20; i++ {
+		if err := cs.RecordEvent(EventInput{
+			Tool:      "find_symbol",
+			Repo:      "snissn/treedb-repo-mcp",
+			AgentID:   "keep-agent",
+			SessionID: "keep-sess",
+			LatencyMs: 3,
+			Hits:      1,
+		}); err != nil {
+			t.Fatalf("seed keep RecordEvent %d: %v", i, err)
+		}
+	}
+	if _, err := cs.RecordTurn(ctx, TurnInput{
+		AgentID:   "keep-agent",
+		SessionID: "keep-sess",
+		Repo:      "snissn/treedb-repo-mcp",
+		Status:    "working",
+		Summary:   "baseline turn for concurrent latency test",
+	}); err != nil {
+		t.Fatalf("seed RecordTurn: %v", err)
+	}
+	if _, _, err := cs.Prune(time.Unix(cutUnix, 0).UTC().Add(time.Hour), time.Hour, 0); err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+
+	stopReaders := make(chan struct{})
+	stopWriter := make(chan struct{})
+	var compactionActive atomic.Bool
+	var latMu sync.Mutex
+	latencies := make([]time.Duration, 0, 512)
+	overlapLatencies := make([]time.Duration, 0, 512)
+	var coordReadOps atomic.Int64
+	var errCount atomic.Int64
+	var errMu sync.Mutex
+	var firstErrs []string
+	recordErr := func(tag string, err error) {
+		errCount.Add(1)
+		errMu.Lock()
+		if len(firstErrs) < 8 {
+			firstErrs = append(firstErrs, fmt.Sprintf("%s: %v", tag, err))
+		}
+		errMu.Unlock()
+	}
+
+	var readerWG sync.WaitGroup
+	// Continuous dashboard readers measuring per-call latency across both
+	// write-contended and settling compaction phases.
+	for r := 0; r < 2; r++ {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+				}
+				wasActive := compactionActive.Load()
+				start := time.Now()
+				_, _, _, _, _ = cs.DashboardSnapshotFiltered(time.Now().UTC(), 24*time.Hour, "", 20, 20)
+				d := time.Since(start)
+				isActive := compactionActive.Load()
+				latMu.Lock()
+				latencies = append(latencies, d)
+				if wasActive || isActive {
+					overlapLatencies = append(overlapLatencies, d)
+				}
+				latMu.Unlock()
+				time.Sleep(200 * time.Microsecond)
+			}
+		}()
+	}
+
+	// Continuous coordination reader verifying ListLeases/ListMessages/InspectCollections
+	// stay unblocked even while coord writers wait on writeFence.
+	if cs.Coord() != nil {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+				}
+				_ = cs.Coord().ListLeases(ctx, coord.LeaseFilter{Limit: 20})
+				_ = cs.Coord().ListMessages(ctx, coord.MessageListOptions{Limit: 20})
+				_ = cs.Coord().InspectCollections()
+				coordReadOps.Add(1)
+				time.Sleep(500 * time.Microsecond)
+			}
+		}()
+	}
+
+	// Continuous passive event + coord writer during overlapping compaction attempts.
+	var writerWG sync.WaitGroup
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stopWriter:
+				return
+			default:
+			}
+			if err := cs.RecordEvent(EventInput{
+				Tool:      "search_code",
+				Repo:      "snissn/treedb-repo-mcp",
+				AgentID:   "concurrent-writer",
+				SessionID: "concurrent-sess",
+				LatencyMs: 2,
+				Hits:      1,
+			}); err != nil {
+				recordErr("RecordEvent", err)
+			}
+			if i%2 == 0 && cs.Coord() != nil {
+				if _, err := cs.Coord().SendMessage(ctx, coord.SendMessageInput{
+					FromAgentID: "concurrent-writer",
+					ToAgentID:   "keep-agent",
+					Repo:        "snissn/treedb-repo-mcp",
+					Subject:     "compact-overlap",
+					Body:        fmt.Sprintf("msg %d", i),
+				}); err != nil {
+					recordErr("Coord.SendMessage", err)
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}()
+
+	// Phase 1: Two overlapping CompactIfNeeded goroutines under continuous
+	// RecordEvent + coord writes must serialize cleanly and either compact or defer
+	// without surfacing transient root-publish errors.
+	var compactWG sync.WaitGroup
+	var compactedAny atomic.Bool
+	var deferredAny atomic.Bool
+	compactionActive.Store(true)
+	for c := 0; c < 2; c++ {
+		compactWG.Add(1)
+		go func() {
+			defer compactWG.Done()
+			st, err := cs.CompactIfNeeded(ctx)
+			if err != nil {
+				recordErr("CompactIfNeeded", err)
+				return
+			}
+			if st.Compacted {
+				compactedAny.Store(true)
+			}
+			if st.Deferred {
+				deferredAny.Store(true)
+			}
+		}()
+	}
+	compactWG.Wait()
+	compactionActive.Store(false)
+
+	// Stop the write burst while keeping dashboard + coord readers active so a
+	// deferred pass completes compaction with concurrent readers still active.
+	close(stopWriter)
+	writerWG.Wait()
+
+	if !compactedAny.Load() {
+		compactionActive.Store(true)
+		st, err := cs.CompactIfNeeded(ctx)
+		compactionActive.Store(false)
+		if err != nil {
+			recordErr("CompactIfNeeded(post-burst)", err)
+		} else if st.Compacted {
+			compactedAny.Store(true)
+		}
+	}
+
+	close(stopReaders)
+	readerWG.Wait()
+
+	if errCount.Load() > 0 {
+		t.Fatalf("unexpected concurrent errors (%d): %v", errCount.Load(), firstErrs)
+	}
+	if !compactedAny.Load() {
+		t.Fatalf("expected CompactIfNeeded to compact control-db (deferredAny=%v)", deferredAny.Load())
+	}
+	if cs.Coord() != nil && coordReadOps.Load() == 0 {
+		t.Fatalf("expected concurrent coord read samples during compaction")
+	}
+	if len(overlapLatencies) < 10 {
+		t.Fatalf("expected >= 10 overlapping dashboard read samples during active compaction, got %d (total=%d)", len(overlapLatencies), len(latencies))
+	}
+	sort.Slice(overlapLatencies, func(i, j int) bool { return overlapLatencies[i] < overlapLatencies[j] })
+	p99Idx := int(float64(len(overlapLatencies)-1) * 0.99)
+	p99 := overlapLatencies[p99Idx]
+	maxP99 := 15 * time.Millisecond
+	if testRaceEnabled {
+		// Go's race detector adds 5-10x instrumentation and GC overhead;
+		// keep a strict non-blocking bound while enforcing < 15ms on non-race builds.
+		maxP99 = 100 * time.Millisecond
+	}
+	t.Logf("concurrent dashboard reads overlapping CompactIfNeeded: overlap_samples=%d total_samples=%d coord_reads=%d p50=%s p99=%s max=%s deferredDuringBurst=%v (race=%v, limit=%s)",
+		len(overlapLatencies), len(latencies), coordReadOps.Load(), overlapLatencies[len(overlapLatencies)/2], p99, overlapLatencies[len(overlapLatencies)-1], deferredAny.Load(), testRaceEnabled, maxP99)
+	if p99 >= maxP99 {
+		t.Fatalf("overlapping dashboard p99 read latency during CompactIfNeeded = %s, want < %s", p99, maxP99)
+	}
+
+	// Deterministic non-blocking verification: hold compactMu + writeMu + syncMu
+	// AND start a blocked coord.SendMessage writer waiting on writeMu.RLock().
+	// Verify BOTH DashboardSnapshotFiltered AND coord readers (ListLeases,
+	// ListMessages, InspectCollections) complete promptly without stalling!
+	cs.compactMu.Lock()
+	cs.writeMu.Lock()
+	cs.syncMu.Lock()
+
+	blockedCoordWriteDone := make(chan error, 1)
+	if cs.Coord() != nil {
+		go func() {
+			_, err := cs.Coord().SendMessage(ctx, coord.SendMessageInput{
+				FromAgentID: "fenced-writer",
+				ToAgentID:   "keep-agent",
+				Repo:        "snissn/treedb-repo-mcp",
+				Subject:     "fence-order-test",
+				Body:        "must wait on writeFence before acquiring coord.mu.Lock()",
+			})
+			blockedCoordWriteDone <- err
+		}()
+		// Give SendMessage time to block on writeMu.RLock() before coord readers run.
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	readDone := make(chan time.Duration, 1)
+	go func() {
+		start := time.Now()
+		_, _, _, _, _ = cs.DashboardSnapshotFiltered(time.Now().UTC(), 24*time.Hour, "", 20, 20)
+		if cs.Coord() != nil {
+			_ = cs.Coord().ListLeases(ctx, coord.LeaseFilter{Limit: 20})
+			_ = cs.Coord().ListMessages(ctx, coord.MessageListOptions{Limit: 20})
+			_ = cs.Coord().InspectCollections()
+		}
+		readDone <- time.Since(start)
+	}()
+	select {
+	case d := <-readDone:
+		cs.syncMu.Unlock()
+		cs.writeMu.Unlock()
+		cs.compactMu.Unlock()
+		if d >= maxP99 {
+			t.Fatalf("dashboard+coord read latency while compactMu+writeMu+syncMu held & coord writer blocked = %s, want < %s", d, maxP99)
+		}
+	case <-time.After(250 * time.Millisecond):
+		cs.syncMu.Unlock()
+		cs.writeMu.Unlock()
+		cs.compactMu.Unlock()
+		t.Fatal("dashboard or coord readers stalled while compactMu+writeMu+syncMu were held and a coord writer was queued")
+	}
+	if cs.Coord() != nil {
+		select {
+		case err := <-blockedCoordWriteDone:
+			if err != nil {
+				t.Fatalf("blocked coord.SendMessage failed after releasing fence: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("blocked coord.SendMessage did not complete after releasing writeMu")
+		}
+	}
+}
+
+func TestControlStore_CompactIfNeeded_ConcurrentCloseSafety(t *testing.T) {
+	for iter := 0; iter < 3; iter++ {
+		dir := t.TempDir()
+		cs, err := OpenControlStore(dir)
+		if err != nil {
+			t.Fatalf("iter %d OpenControlStore: %v", iter, err)
+		}
+		for i := 0; i < 400; i++ {
+			_ = cs.RecordEvent(EventInput{
+				Tool:      "search_code",
+				Repo:      "snissn/treedb-repo-mcp",
+				LatencyMs: 2,
+			})
+			if (i+1)%100 == 0 {
+				_ = cs.SyncDurable()
+			}
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 4; i++ {
+				_, _ = cs.CompactIfNeeded(ctx)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				_, _, _, _, _ = cs.DashboardSnapshotFiltered(time.Now().UTC(), 24*time.Hour, "", 10, 10)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				_ = cs.RecordEvent(EventInput{Tool: "find_symbol", Repo: "snissn/treedb-repo-mcp"})
+			}
+		}()
+
+		time.Sleep(5 * time.Millisecond)
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- cs.Close()
+		}()
+		cancel()
+
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("iter %d Close failed: %v", iter, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("iter %d Close deadlocked during concurrent CompactIfNeeded", iter)
+		}
+		wg.Wait()
+
+		// Post-Close CompactIfNeeded must be a safe no-op.
+		st, err := cs.CompactIfNeeded(context.Background())
+		if err != nil || st.Compacted {
+			t.Fatalf("iter %d post-Close CompactIfNeeded = (%+v, %v), want no-op nil error", iter, st, err)
+		}
+	}
+}

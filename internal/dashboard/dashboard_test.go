@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
@@ -397,4 +398,294 @@ func TestStandaloneDashboardHandler(t *testing.T) {
 		})
 	}()
 	wg.Wait()
+}
+
+func TestStorageHygiene_DashboardAndSchemaHealthEndpoints(t *testing.T) {
+	tmp := t.TempDir()
+	repoA := filepath.Join(tmp, "repoA")
+	if err := os.MkdirAll(repoA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoA, "README.md"), []byte("# Hygiene Demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	noGH := true
+	noWatch := true
+	controlDir := filepath.Join(tmp, "control-db")
+	repoDataDir := filepath.Join(tmp, "data", "alpha-db")
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo:    "org/alpha",
+		ControlDBDir:   controlDir,
+		AllowRepoAdmin: true,
+		RepoIdleTTL:    "14d",
+		Defaults:       config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{{
+			Name:    "org/alpha",
+			Path:    repoA,
+			DataDir: repoDataDir,
+			Pinned:  true,
+		}},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer md.Close()
+
+	// Inject synthetic orphaned legacy/backup dirs and > 64 dummy .tca files
+	// across BOTH control-db and the mounted repo DB.
+	ctrlMainDB := filepath.Join(controlDir, "db", "maindb")
+	if err := os.MkdirAll(ctrlMainDB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctrlMainDB, "stale.db"), make([]byte, 3072), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	repoBakDir := filepath.Join(repoDataDir, "treedb.bak.20261202")
+	if err := os.MkdirAll(repoBakDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoBakDir, "old.vlog"), make([]byte, 6144), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	segDir := filepath.Join(repoDataDir, "treedb", "column_assets", "repo_chunks", "column-assets", "assets", "segments")
+	if err := os.MkdirAll(segDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 68; i++ {
+		name := filepath.Join(segDir, "seg_"+strings.Repeat("0", 3)+string(rune('a'+(i%26)))+string(rune('a'+((i/26)%26)))+".tca")
+		if err := os.WriteFile(name, []byte("tca-segment"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	h := New(md)
+
+	verifyWarnings := func(endpoint string, warnings []telemetry.StorageWarning, hygiene *telemetry.StorageHygieneReport) {
+		t.Helper()
+		if hygiene == nil {
+			t.Fatalf("%s: expected non-nil storage_hygiene", endpoint)
+		}
+		if hygiene.WarningCount != len(warnings) {
+			t.Fatalf("%s: warning_count=%d != len(storage_warnings)=%d", endpoint, hygiene.WarningCount, len(warnings))
+		}
+		var gotCtrlOrphan, gotRepoBak, gotSegBloat bool
+		for _, w := range warnings {
+			switch {
+			case w.Target == "control-db" && w.Kind == "orphaned_dir" && w.Path == ctrlMainDB && w.Bytes == 3072:
+				gotCtrlOrphan = true
+			case w.Target == "org/alpha" && w.Kind == "orphaned_dir" && w.Path == repoBakDir && w.Bytes == 6144:
+				gotRepoBak = true
+			case w.Target == "org/alpha" && w.Kind == "column_asset_segments" && w.Count == 68:
+				gotSegBloat = true
+			}
+		}
+		if !gotCtrlOrphan || !gotRepoBak || !gotSegBloat {
+			t.Fatalf("%s: missing expected warnings (ctrlOrphan=%v repoBak=%v segBloat=%v); got=%+v",
+				endpoint, gotCtrlOrphan, gotRepoBak, gotSegBloat, warnings)
+		}
+	}
+
+	// 1. GET /api/schema-health
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/schema-health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/schema-health code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var sh telemetry.SchemaHealthReport
+	if err := json.Unmarshal(rec.Body.Bytes(), &sh); err != nil {
+		t.Fatalf("decode /api/schema-health: %v", err)
+	}
+	verifyWarnings("/api/schema-health", sh.StorageWarnings, sh.StorageHygiene)
+
+	// 2. GET /api/dashboard
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/dashboard", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/dashboard code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var dash struct {
+		DefaultRepo     string                          `json:"default_repo"`
+		StorageWarnings []telemetry.StorageWarning      `json:"storage_warnings"`
+		StorageHygiene  *telemetry.StorageHygieneReport `json:"storage_hygiene"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &dash); err != nil {
+		t.Fatalf("decode /api/dashboard: %v", err)
+	}
+	if dash.DefaultRepo != "org/alpha" {
+		t.Fatalf("unexpected default_repo: %q", dash.DefaultRepo)
+	}
+	verifyWarnings("/api/dashboard", dash.StorageWarnings, dash.StorageHygiene)
+
+	// 3. TTL cache hit + ?refresh=1 invalidation check: remove ctrlMainDB,
+	// verify cached /api/schema-health still reports it, then ?refresh=1 clears it.
+	if err := os.RemoveAll(ctrlMainDB); err != nil {
+		t.Fatal(err)
+	}
+	recCached := httptest.NewRecorder()
+	h.ServeHTTP(recCached, httptest.NewRequest(http.MethodGet, "/api/schema-health", nil))
+	var shCached telemetry.SchemaHealthReport
+	if err := json.Unmarshal(recCached.Body.Bytes(), &shCached); err != nil {
+		t.Fatalf("decode cached /api/schema-health: %v", err)
+	}
+	if len(shCached.StorageWarnings) != len(sh.StorageWarnings) {
+		t.Fatalf("expected TTL cache hit to retain previous warning count %d, got %d", len(sh.StorageWarnings), len(shCached.StorageWarnings))
+	}
+
+	recFresh := httptest.NewRecorder()
+	h.ServeHTTP(recFresh, httptest.NewRequest(http.MethodGet, "/api/schema-health?refresh=1", nil))
+	var shFresh telemetry.SchemaHealthReport
+	if err := json.Unmarshal(recFresh.Body.Bytes(), &shFresh); err != nil {
+		t.Fatalf("decode refreshed /api/schema-health: %v", err)
+	}
+	if shFresh.StorageHygiene == nil {
+		t.Fatalf("expected non-nil storage_hygiene after ?refresh=1")
+	}
+	var stillHasRepoBak, stillHasSegBloat bool
+	for _, w := range shFresh.StorageWarnings {
+		if w.Target == "control-db" && w.Path == ctrlMainDB {
+			t.Fatalf("expected ?refresh=1 to clear removed orphan dir warning, still got %+v", w)
+		}
+		if w.Target == "org/alpha" && w.Kind == "orphaned_dir" && w.Path == repoBakDir && w.Bytes == 6144 {
+			stillHasRepoBak = true
+		}
+		if w.Target == "org/alpha" && w.Kind == "column_asset_segments" && w.Count == 68 {
+			stillHasSegBloat = true
+		}
+	}
+	if !stillHasRepoBak || !stillHasSegBloat {
+		t.Fatalf("expected repo warnings to remain after removing only control-db orphan (repoBak=%v segBloat=%v), got %+v",
+			stillHasRepoBak, stillHasSegBloat, shFresh.StorageWarnings)
+	}
+}
+
+func TestStorageHygiene_RefreshDeadlineAndRetryBackoff(t *testing.T) {
+	tmp := t.TempDir()
+	repoA := filepath.Join(tmp, "repoA")
+	if err := os.MkdirAll(repoA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoA, "README.md"), []byte("# Backoff Demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	noGH := true
+	noWatch := true
+	controlDir := filepath.Join(tmp, "control-db")
+	repoDataDir := filepath.Join(tmp, "data", "alpha-db")
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo:    "org/alpha",
+		ControlDBDir:   controlDir,
+		AllowRepoAdmin: true,
+		RepoIdleTTL:    "14d",
+		Defaults:       config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{{
+			Name:    "org/alpha",
+			Path:    repoA,
+			DataDir: repoDataDir,
+			Pinned:  true,
+		}},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer md.Close()
+
+	// Create a synthetic orphan dir so the initial good snapshot is distinguishable.
+	bakDir := filepath.Join(repoDataDir, "treedb.bak.stale")
+	if err := os.MkdirAll(bakDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bakDir, "old.bin"), make([]byte, 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	h := New(md)
+	h.hygieneTTL = 20 * time.Millisecond
+	h.hygieneRetryBackoff = 200 * time.Millisecond
+
+	// 1. Seed a good initial cached snapshot.
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/api/schema-health", nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("initial /api/schema-health code=%d", rec1.Code)
+	}
+	if got := h.hygieneRefreshCount.Load(); got != 1 {
+		t.Fatalf("expected 1 refresh after initial call, got %d", got)
+	}
+
+	// 2. Expire TTL and set an immediate scan deadline (1ns) so refresh times out.
+	time.Sleep(30 * time.Millisecond)
+	h.hygieneScanTimeout = time.Nanosecond
+
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/schema-health", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("timed-out refresh /api/schema-health code=%d", rec2.Code)
+	}
+	var sh2 telemetry.SchemaHealthReport
+	if err := json.Unmarshal(rec2.Body.Bytes(), &sh2); err != nil {
+		t.Fatalf("decode sh2: %v", err)
+	}
+	// Must preserve the previous good snapshot rather than returning empty warnings.
+	if len(sh2.StorageWarnings) == 0 {
+		t.Fatalf("expected timed-out refresh to preserve previous cached warnings, got none")
+	}
+	if got := h.hygieneRefreshCount.Load(); got != 2 {
+		t.Fatalf("expected refresh count=2 after timed-out refresh, got %d", got)
+	}
+
+	// 3. Repeat requests within hygieneRetryBackoff MUST NOT re-trigger scans.
+	for i := 0; i < 5; i++ {
+		recBackoff := httptest.NewRecorder()
+		h.ServeHTTP(recBackoff, httptest.NewRequest(http.MethodGet, "/api/schema-health", nil))
+		if recBackoff.Code != http.StatusOK {
+			t.Fatalf("backoff call %d returned %d", i, recBackoff.Code)
+		}
+	}
+	if got := h.hygieneRefreshCount.Load(); got != 2 {
+		t.Fatalf("expected retry backoff to prevent immediate re-scans (want count=2, got %d)", got)
+	}
+
+	// 4. After retry backoff elapses with a healthy timeout, refresh succeeds again.
+	time.Sleep(220 * time.Millisecond)
+	h.hygieneScanTimeout = 15 * time.Second
+	if err := os.RemoveAll(bakDir); err != nil {
+		t.Fatal(err)
+	}
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/schema-health", nil))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("post-backoff /api/schema-health code=%d", rec3.Code)
+	}
+	var sh3 telemetry.SchemaHealthReport
+	if err := json.Unmarshal(rec3.Body.Bytes(), &sh3); err != nil {
+		t.Fatalf("decode sh3: %v", err)
+	}
+	if len(sh3.StorageWarnings) != 0 {
+		t.Fatalf("expected post-backoff refresh to clear removed orphan warning, got %+v", sh3.StorageWarnings)
+	}
+	if got := h.hygieneRefreshCount.Load(); got != 3 {
+		t.Fatalf("expected refresh count=3 after backoff elapsed, got %d", got)
+	}
 }

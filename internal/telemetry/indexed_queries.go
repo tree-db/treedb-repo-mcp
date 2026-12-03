@@ -28,7 +28,7 @@ type ToolMetrics struct {
 }
 
 // SchemaHealthReport exposes live TreeDB collection schemas, indexes, document
-// counts, and secondary-index hit telemetry for /api/schema-health.
+// counts, secondary-index hit telemetry, and storage hygiene for /api/schema-health.
 type SchemaHealthReport struct {
 	GeneratedAt       string                      `json:"generated_at"`
 	IndexedQueries    int64                       `json:"indexed_queries"`
@@ -36,6 +36,8 @@ type SchemaHealthReport struct {
 	IndexHitRatePct   float64                     `json:"index_hit_rate_pct"`
 	BackfilledIndexes []string                    `json:"backfilled_indexes,omitempty"`
 	Collections       []coord.CollectionIndexInfo `json:"collections"`
+	StorageWarnings   []StorageWarning            `json:"storage_warnings"`
+	StorageHygiene    *StorageHygieneReport       `json:"storage_hygiene,omitempty"`
 }
 
 type telemetryIndexStats struct {
@@ -352,7 +354,8 @@ func (c *ControlStore) searchTurnsTextLocked(query string, limit int) ([]TurnRec
 // and returns live index metadata, document counts, and index hit-rate telemetry.
 func (c *ControlStore) SchemaHealth() SchemaHealthReport {
 	rep := SchemaHealthReport{
-		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+		GeneratedAt:     time.Now().UTC().Format(time.RFC3339),
+		StorageWarnings: []StorageWarning{},
 	}
 	if c == nil {
 		return rep

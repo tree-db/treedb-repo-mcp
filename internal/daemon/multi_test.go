@@ -2,16 +2,19 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
 )
 
 func initTestGitRepo(t *testing.T, dir string, files map[string]string) string {
@@ -301,5 +304,95 @@ func TestMultiDaemonRepoAliasesResolutionRegisterAndRemove(t *testing.T) {
 	mr, err = md.GetRepo("snissn/shared-alias")
 	if err != nil || mr.Name != "snissn/other-repo" {
 		t.Fatalf("after removing astra-work, snissn/shared-alias = (%v, %v), want snissn/other-repo", mr, err)
+	}
+}
+
+func TestMultiDaemon_MaintainControlStorePostPruneAndPeriodic(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# Control Maintenance\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo:  "org/demo",
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		Defaults:     config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{{
+			Name:    "org/demo",
+			Path:    repoDir,
+			DataDir: filepath.Join(tmp, "data", "demo-db"),
+			Pinned:  true,
+		}},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var logMu sync.Mutex
+	var logs []string
+	md, err := NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, Options{
+		Logf: func(format string, args ...any) {
+			logMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer md.Close()
+
+	cs := md.ControlStore()
+	pad := strings.Repeat("daemon-churn-", 32)
+	for i := 0; i < 600; i++ {
+		if err := cs.RecordEvent(telemetry.EventInput{
+			Tool:          "search_code",
+			Repo:          "org/demo",
+			ArgsSanitized: fmt.Sprintf(`{"i":%d,"p":"%s"}`, i, pad),
+			LatencyMs:     3,
+		}); err != nil {
+			t.Fatalf("RecordEvent %d: %v", i, err)
+		}
+		if (i+1)%150 == 0 {
+			if err := cs.SyncDurable(); err != nil {
+				t.Fatalf("SyncDurable: %v", err)
+			}
+		}
+	}
+
+	// Post-prune path: future timestamp prunes all 600 events and immediately compacts.
+	md.maintainControlStore(context.Background(), time.Now().UTC().Add(100*24*time.Hour), true)
+
+	logMu.Lock()
+	joined := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if !strings.Contains(joined, "pruned 600 old mcp_events") {
+		t.Fatalf("expected prune log entry, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "post-prune compacted control-db") {
+		t.Fatalf("expected post-prune compaction log entry, got:\n%s", joined)
+	}
+
+	// Periodic pass immediately after must succeed cleanly as a no-op without logging another compact.
+	logMu.Lock()
+	logs = nil
+	logMu.Unlock()
+	md.maintainControlStore(context.Background(), time.Now().UTC().Add(100*24*time.Hour), false)
+	logMu.Lock()
+	periodicLogs := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if strings.Contains(periodicLogs, "compacted control-db") || strings.Contains(periodicLogs, "deferred control-db") || strings.Contains(periodicLogs, "failed") {
+		t.Fatalf("expected idempotent periodic no-op after post-prune compact, got:\n%s", periodicLogs)
 	}
 }

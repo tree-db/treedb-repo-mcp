@@ -1170,9 +1170,10 @@
       <h2>TreeDB Schema &amp; Index Health (<code>control.db</code>)</h2>
       <div class="filters">
         <span class="mono muted" style="font-size:12px" id="schemaHealthSummary">loading…</span>
-        <button class="sm" type="button" onclick="loadSchemaHealth()">Refresh Index Stats</button>
+        <button class="sm" type="button" onclick="loadSchemaHealth(true)">Refresh Index Stats</button>
       </div>
     </div>
+    <div id="storageHygieneBox" style="display:none;margin-bottom:10px"></div>
     <div class="table-wrap">
       <table>
         <thead>
@@ -2516,9 +2517,9 @@ function renderEventsTable(evs) {
 
 // --- TreeDB Schema & Index Health ---
 
-async function loadSchemaHealth() {
+async function loadSchemaHealth(forceRefresh) {
   try {
-    const resp = await fetch('/api/schema-health');
+    const resp = await fetch(forceRefresh ? '/api/schema-health?refresh=1' : '/api/schema-health');
     if (!resp.ok) throw new Error(resp.statusText);
     const d = await resp.json();
     const total = (d.indexed_queries || 0) + (d.full_scan_queries || 0);
@@ -2526,8 +2527,26 @@ async function loadSchemaHealth() {
     const bf = (d.backfilled_indexes && d.backfilled_indexes.length)
       ? ` · auto-backfilled: ${d.backfilled_indexes.join(', ')}`
       : '';
+    const warnings = d.storage_warnings || [];
+    const storageNote = warnings.length
+      ? ` · Storage warnings: ${warnings.length}`
+      : ' · Storage: OK';
     document.getElementById('schemaHealthSummary').textContent =
-      `Indexed queries: ${d.indexed_queries || 0} · Full scans: ${d.full_scan_queries || 0} · Index hit rate: ${rate}${bf}`;
+      `Indexed queries: ${d.indexed_queries || 0} · Full scans: ${d.full_scan_queries || 0} · Index hit rate: ${rate}${bf}${storageNote}`;
+
+    const box = document.getElementById('storageHygieneBox');
+    if (box) {
+      if (warnings.length) {
+        box.style.display = 'block';
+        box.innerHTML = `<div style="padding:8px 10px;border:1px solid var(--amber,#d97706);border-radius:6px;background:rgba(217,119,6,0.08)">` +
+          `<div style="font-size:12px;font-weight:600;margin-bottom:4px">Storage Hygiene Warnings (${warnings.length})</div>` +
+          warnings.map(w => `<div class="mono" style="font-size:11px;margin:2px 0"><span class="badge b-amber">${esc(w.kind || 'warning')}</span> <strong>${esc(w.target || '')}</strong>: ${esc(w.message || '')}</div>`).join('') +
+          `</div>`;
+      } else {
+        box.style.display = 'none';
+        box.innerHTML = '';
+      }
+    }
 
     const cols = d.collections || [];
     document.getElementById('schemaBody').innerHTML = cols.length

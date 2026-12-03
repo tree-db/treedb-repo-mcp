@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/buger/jsonparser"
@@ -26,6 +27,17 @@ import (
 //go:embed dashboard.html
 var dashboardHTML []byte
 
+const (
+	defaultStorageHygieneCacheTTL     = 45 * time.Second
+	defaultStorageHygieneScanTimeout  = 15 * time.Second
+	defaultStorageHygieneRetryBackoff = 15 * time.Second
+)
+
+type storageHygieneCacheEntry struct {
+	report    *telemetry.StorageHygieneReport
+	expiresAt time.Time
+}
+
 // Handler serves the embedded Owner Activity Dashboard (/dashboard) and JSON
 // control/telemetry/coordination APIs (/api/dashboard, /api/turns, /api/events,
 // /api/repos*, /api/memories*, /api/leases*, /api/messages*, /api/activity,
@@ -34,20 +46,137 @@ type Handler struct {
 	md              *daemon.MultiDaemon
 	standaloneMem   *memory.Service
 	standaloneCoord *coord.Service
+
+	hygieneRefreshMu    sync.Mutex
+	hygieneCache        atomic.Pointer[storageHygieneCacheEntry]
+	hygieneGen          atomic.Uint64
+	hygieneTTL          time.Duration
+	hygieneScanTimeout  time.Duration
+	hygieneRetryBackoff time.Duration
+	hygieneRefreshCount atomic.Int64 // observability & unit test counter
 }
 
 // New creates a dashboard HTTP handler backed by a multi-repo daemon.
 func New(md *daemon.MultiDaemon) *Handler {
-	return &Handler{md: md}
+	return &Handler{
+		md:                  md,
+		hygieneTTL:          defaultStorageHygieneCacheTTL,
+		hygieneScanTimeout:  defaultStorageHygieneScanTimeout,
+		hygieneRetryBackoff: defaultStorageHygieneRetryBackoff,
+	}
 }
 
 // NewStandalone creates a dashboard HTTP handler backed by a standalone
 // memory-serve instance (memory + coordination without mounted repos).
 func NewStandalone(memSvc *memory.Service, coordSvc *coord.Service) *Handler {
 	return &Handler{
-		standaloneMem:   memSvc,
-		standaloneCoord: coordSvc,
+		standaloneMem:       memSvc,
+		standaloneCoord:     coordSvc,
+		hygieneTTL:          defaultStorageHygieneCacheTTL,
+		hygieneScanTimeout:  defaultStorageHygieneScanTimeout,
+		hygieneRetryBackoff: defaultStorageHygieneRetryBackoff,
 	}
+}
+
+func (h *Handler) invalidateStorageHygieneCache() {
+	h.hygieneGen.Add(1)
+	h.hygieneCache.Store(nil)
+}
+
+func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *telemetry.StorageHygieneReport {
+	ttl := h.hygieneTTL
+	if ttl <= 0 {
+		ttl = defaultStorageHygieneCacheTTL
+	}
+	scanTimeout := h.hygieneScanTimeout
+	if scanTimeout <= 0 {
+		scanTimeout = defaultStorageHygieneScanTimeout
+	}
+	retryBackoff := h.hygieneRetryBackoff
+	if retryBackoff <= 0 {
+		retryBackoff = defaultStorageHygieneRetryBackoff
+	}
+
+	if !forceRefresh {
+		if entry := h.hygieneCache.Load(); entry != nil && time.Now().Before(entry.expiresAt) {
+			return entry.report
+		}
+	}
+
+	h.hygieneRefreshMu.Lock()
+	defer h.hygieneRefreshMu.Unlock()
+
+	prev := h.hygieneCache.Load()
+	if !forceRefresh && prev != nil && time.Now().Before(prev.expiresAt) {
+		return prev.report
+	}
+
+	if ctx != nil && ctx.Err() != nil {
+		if prev != nil && prev.report != nil {
+			return prev.report
+		}
+		return telemetry.AggregateStorageHygiene()
+	}
+
+	h.hygieneRefreshCount.Add(1)
+	scanGen := h.hygieneGen.Load()
+
+	// Use an independent bounded context for the shared cache refresh so one
+	// canceled HTTP request cannot populate the fleet cache with a partial scan,
+	// while every filesystem walk and repo iteration stops promptly on deadline.
+	scanCtx, cancel := context.WithTimeout(context.Background(), scanTimeout)
+	defer cancel()
+
+	var dbs []telemetry.DBStorageHygiene
+	if h.md != nil {
+		if cs := h.md.ControlStore(); cs != nil && scanCtx.Err() == nil {
+			dbs = append(dbs, cs.InspectStorageHygiene(scanCtx))
+		}
+		if gs := h.md.GlobalStore(); gs != nil && scanCtx.Err() == nil {
+			dbs = append(dbs, telemetry.InspectStoreStorageHygiene(scanCtx, "global-memory", gs))
+		}
+		for _, mr := range h.md.Repos() {
+			if scanCtx.Err() != nil {
+				break
+			}
+			if mr == nil {
+				continue
+			}
+			if st := mr.ActiveStore(); st != nil {
+				dbs = append(dbs, telemetry.InspectStoreStorageHygiene(scanCtx, mr.Name, st))
+			} else {
+				cfg := mr.ActiveConfig()
+				if strings.TrimSpace(cfg.DataDir) != "" {
+					dbs = append(dbs, telemetry.InspectDirStorageHygieneContext(scanCtx, mr.Name, cfg.DataDir, cfg.DBDir()))
+				}
+			}
+		}
+	}
+
+	if scanCtx.Err() != nil {
+		// Back off retries after a timed-out scan and preserve any previous
+		// good snapshot so subsequent HTTP requests do not stampede 15s scans.
+		fallback := telemetry.AggregateStorageHygiene()
+		if prev != nil && prev.report != nil {
+			fallback = prev.report
+		}
+		if h.hygieneGen.Load() == scanGen {
+			h.hygieneCache.Store(&storageHygieneCacheEntry{
+				report:    fallback,
+				expiresAt: time.Now().Add(retryBackoff),
+			})
+		}
+		return fallback
+	}
+
+	rep := telemetry.AggregateStorageHygiene(dbs...)
+	if h.hygieneGen.Load() == scanGen {
+		h.hygieneCache.Store(&storageHygieneCacheEntry{
+			report:    rep,
+			expiresAt: time.Now().Add(ttl),
+		})
+	}
+	return rep
 }
 
 func (h *Handler) coordService() *coord.Service {
@@ -549,6 +678,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		if backfillQueue == nil {
 			backfillQueue = []string{}
 		}
+		hygiene := h.cachedStorageHygiene(r.Context(), false)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"generated_at":      now.Format(time.RFC3339),
 			"mode":              mode,
@@ -575,6 +705,8 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 			"sessions":          sessions,
 			"recent_turns":      recentTurns,
 			"recent_events":     recentEvents,
+			"storage_warnings":  hygiene.Warnings,
+			"storage_hygiene":   hygiene,
 		})
 		return
 	}
@@ -616,6 +748,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		backfillQueue = []string{}
 	}
 
+	hygiene := h.cachedStorageHygiene(r.Context(), false)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"generated_at":      now.Format(time.RFC3339),
 		"mode":              mode,
@@ -642,6 +775,8 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		"sessions":          sessions,
 		"recent_turns":      recentTurns,
 		"recent_events":     recentEvents,
+		"storage_warnings":  hygiene.Warnings,
+		"storage_hygiene":   hygiene,
 	})
 }
 
@@ -873,6 +1008,7 @@ func (h *Handler) handleRegisterRepo(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	h.invalidateStorageHygieneCache()
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -892,6 +1028,7 @@ func (h *Handler) handleRemoveRepo(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	h.invalidateStorageHygieneCache()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": repo})
 }
 
@@ -1763,12 +1900,21 @@ func (h *Handler) handleActivity(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleSchemaHealth(w http.ResponseWriter, r *http.Request) {
+	rawRefresh := strings.TrimSpace(r.URL.Query().Get("refresh"))
+	forceRefresh := strings.EqualFold(rawRefresh, "1") || strings.EqualFold(rawRefresh, "true")
+	hygiene := h.cachedStorageHygiene(r.Context(), forceRefresh)
+
 	if h.md != nil && h.md.ControlStore() != nil {
-		writeJSON(w, http.StatusOK, h.md.ControlStore().SchemaHealth())
+		rep := h.md.ControlStore().SchemaHealth()
+		rep.StorageWarnings = hygiene.Warnings
+		rep.StorageHygiene = hygiene
+		writeJSON(w, http.StatusOK, rep)
 		return
 	}
 	rep := telemetry.SchemaHealthReport{
-		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+		GeneratedAt:     time.Now().UTC().Format(time.RFC3339),
+		StorageWarnings: hygiene.Warnings,
+		StorageHygiene:  hygiene,
 	}
 	if coordSvc := h.coordService(); coordSvc != nil {
 		st := coordSvc.IndexStats()

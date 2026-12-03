@@ -655,6 +655,9 @@ func (m *MultiDaemon) ControlStore() *telemetry.ControlStore { return m.control 
 // GlobalMemory returns the cross-repo global memory service (may be nil when no control_db_dir is configured).
 func (m *MultiDaemon) GlobalMemory() *memory.Service { return m.globalMem }
 
+// GlobalStore returns the backing TreeDB Store for global cross-repo memories (may be nil).
+func (m *MultiDaemon) GlobalStore() *store.Store { return m.globalStore }
+
 // DefaultRepo returns the configured default repository name (empty if unset).
 func (m *MultiDaemon) DefaultRepo() string {
 	m.regMu.Lock()
@@ -937,6 +940,52 @@ func (m *MultiDaemon) runBackfillWorker(ctx context.Context) {
 	}
 }
 
+func (m *MultiDaemon) maintainControlStore(ctx context.Context, now time.Time, doPrune bool) {
+	if m == nil || m.control == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pruned := false
+	if doPrune {
+		de, dt, err := m.control.Prune(now, 30*24*time.Hour, 90*24*time.Hour)
+		if err != nil {
+			m.logf("[telemetry] prune control-db failed: %v", err)
+		} else if de > 0 || dt > 0 {
+			pruned = true
+			m.logf("[telemetry] pruned %d old mcp_events and %d old agent_turns", de, dt)
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	st, err := m.control.CompactIfNeeded(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			m.logf("[telemetry] compact control-db failed: %v", err)
+		}
+		return
+	}
+	if st.Compacted {
+		trigger := "periodic"
+		if pruned {
+			trigger = "post-prune"
+		}
+		if st.Deferred {
+			m.logf("[telemetry] %s compacted control-db: %d -> %d bytes (reclaimed %d bytes, %dms; remaining debt deferred)",
+				trigger, st.BeforeBytes, st.AfterBytes, st.ReclaimedBytes, st.DurationMs)
+		} else {
+			m.logf("[telemetry] %s compacted control-db: %d -> %d bytes (reclaimed %d bytes, %dms)",
+				trigger, st.BeforeBytes, st.AfterBytes, st.ReclaimedBytes, st.DurationMs)
+		}
+		return
+	}
+	if st.Deferred {
+		m.logf("[telemetry] deferred control-db compaction due to concurrent writes (%dms); will retry on next maintenance cycle", st.DurationMs)
+	}
+}
+
 func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 	ticker := time.NewTicker(1 * time.Hour)
 	defer ticker.Stop()
@@ -944,11 +993,13 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 
 	runOnce := func() {
 		now := time.Now().UTC()
-		if m.control != nil && (lastPrune.IsZero() || now.Sub(lastPrune) >= 24*time.Hour) {
-			if de, dt, err := m.control.Prune(now, 30*24*time.Hour, 90*24*time.Hour); err == nil && (de > 0 || dt > 0) {
-				m.logf("[telemetry] pruned %d old mcp_events and %d old agent_turns", de, dt)
-			}
+		doPrune := lastPrune.IsZero() || now.Sub(lastPrune) >= 24*time.Hour
+		m.maintainControlStore(ctx, now, doPrune)
+		if doPrune {
 			lastPrune = now
+		}
+		if ctx.Err() != nil {
+			return
 		}
 		ttl, err := m.RegistryConfigSnapshot().EffectiveRepoIdleTTL()
 		if err != nil || ttl <= 0 {
@@ -959,6 +1010,9 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 			usageMap = m.control.RepoUsageMap()
 		}
 		for _, mr := range m.Repos() {
+			if ctx.Err() != nil {
+				return
+			}
 			if mr.IsPinned() || !mr.AutoManaged {
 				continue
 			}
@@ -970,6 +1024,9 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 				}
 			}
 			if !lastActivity.IsZero() && now.Sub(lastActivity) > ttl {
+				if ctx.Err() != nil {
+					return
+				}
 				m.logf("[reaper] evicting idle auto-managed repo %s (idle %.1fd > ttl %s)", mr.Name, now.Sub(lastActivity).Hours()/24.0, ttl)
 				if err := m.RemoveRepo(ctx, mr.Name, false, true); err != nil {
 					m.logf("[reaper] evict %s failed: %v", mr.Name, err)

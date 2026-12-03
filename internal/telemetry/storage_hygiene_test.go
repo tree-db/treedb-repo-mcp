@@ -1,0 +1,258 @@
+package telemetry
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+func TestStorageHygiene_DetectsOrphanedDirsAndSegmentBloat(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// 1. Open control-db and a mounted repo Store.
+	controlDir := filepath.Join(tmp, "control-db")
+	cs, err := OpenControlStore(controlDir)
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer cs.Close()
+
+	repoDataDir := filepath.Join(tmp, "repo-alpha-data")
+	repoStore, err := store.Open(config.Config{
+		DataDir:       repoDataDir,
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer repoStore.Close()
+
+	// Clean DBs should emit zero storage warnings.
+	cleanCtrl := cs.InspectStorageHygiene(ctx)
+	cleanRepo := InspectStoreStorageHygiene(ctx, "org/alpha", repoStore)
+	cleanAgg := AggregateStorageHygiene(cleanCtrl, cleanRepo)
+	if cleanAgg.WarningCount != 0 || len(cleanAgg.Warnings) != 0 {
+		t.Fatalf("expected 0 warnings on clean DBs, got %+v", cleanAgg.Warnings)
+	}
+
+	// 2. Inject synthetic orphaned legacy/backup dirs and > 64 dummy .tca files.
+	ctrlOrphan := filepath.Join(controlDir, "db", "maindb")
+	if err := os.MkdirAll(ctrlOrphan, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctrlOrphanPayload := make([]byte, 4096)
+	if err := os.WriteFile(filepath.Join(ctrlOrphan, "index.db"), ctrlOrphanPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	repoBackupOrphan := filepath.Join(repoDataDir, "treedb.bak.20261202")
+	if err := os.MkdirAll(repoBackupOrphan, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoBackupPayload := make([]byte, 8192)
+	if err := os.WriteFile(filepath.Join(repoBackupOrphan, "stale.bin"), repoBackupPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	repoDictOrphan := filepath.Join(repoStore.Config().DBDir(), "dictdb")
+	if err := os.MkdirAll(repoDictOrphan, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDictOrphan, "dict.bin"), make([]byte, 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	segDir := filepath.Join(repoStore.Config().DBDir(), "column_assets", "repo_chunks", "column-assets", "assets", "segments")
+	if err := os.MkdirAll(segDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 70; i++ {
+		name := filepath.Join(segDir, fmt.Sprintf("seg_%04d.tca", i))
+		if err := os.WriteFile(name, []byte("dummy-tca-segment"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 3. Re-inspect and assert structured warnings and exact paths/byte sizes.
+	ctrlRep := cs.InspectStorageHygiene(ctx)
+	repoRep := InspectStoreStorageHygiene(ctx, "org/alpha", repoStore)
+	agg := AggregateStorageHygiene(ctrlRep, repoRep)
+
+	if len(ctrlRep.OrphanedDirs) != 1 || ctrlRep.OrphanedDirs[0].Path != ctrlOrphan || ctrlRep.OrphanedDirs[0].SizeBytes != 4096 {
+		t.Fatalf("unexpected control-db orphaned dirs: %+v", ctrlRep.OrphanedDirs)
+	}
+	if repoRep.ColumnAssetSegmentFiles != 70 {
+		t.Fatalf("expected 70 column_assets segment files, got %d", repoRep.ColumnAssetSegmentFiles)
+	}
+	if len(repoRep.OrphanedDirs) != 2 {
+		t.Fatalf("expected 2 orphaned dirs in repo DB (treedb.bak.20261202 + dictdb), got %+v", repoRep.OrphanedDirs)
+	}
+
+	foundCtrlOrphan := false
+	foundRepoBackup := false
+	foundRepoDict := false
+	foundSegWarn := false
+	for _, w := range agg.Warnings {
+		switch {
+		case w.Target == "control-db" && w.Kind == "orphaned_dir" && w.Path == ctrlOrphan && w.Bytes == 4096:
+			foundCtrlOrphan = true
+		case w.Target == "org/alpha" && w.Kind == "orphaned_dir" && w.Path == repoBackupOrphan && w.Bytes == 8192:
+			foundRepoBackup = true
+		case w.Target == "org/alpha" && w.Kind == "orphaned_dir" && w.Path == repoDictOrphan && w.Bytes == 2048:
+			foundRepoDict = true
+		case w.Target == "org/alpha" && w.Kind == "column_asset_segments" && w.Count == 70:
+			foundSegWarn = true
+		}
+	}
+	if !foundCtrlOrphan || !foundRepoBackup || !foundRepoDict || !foundSegWarn {
+		t.Fatalf("missing expected storage warnings (ctrlOrphan=%v repoBackup=%v repoDict=%v segWarn=%v); warnings=%+v",
+			foundCtrlOrphan, foundRepoBackup, foundRepoDict, foundSegWarn, agg.Warnings)
+	}
+	if agg.TotalOrphanedBytes != 4096+8192+2048 {
+		t.Fatalf("TotalOrphanedBytes = %d, want %d", agg.TotalOrphanedBytes, 4096+8192+2048)
+	}
+}
+
+func TestStorageHygiene_ThresholdsForHNSWPinningAndCompactDebt(t *testing.T) {
+	db := DBStorageHygiene{
+		Target:                    "snissn/large-repo",
+		DBDir:                     "/tmp/large-repo/treedb",
+		IndexDBBytes:              10 << 20,
+		LeafLogBytes:              40 << 20,
+		ValueLogBytes:             2 << 20,
+		ColumnAssetsBytes:         200 << 20,
+		ColumnAssetSegmentFiles:   12,
+		ReclaimableColumnSegments: 4,
+		ReclaimableColumnBytes:    80 << 20, // >= 64 MiB -> warn
+		CompactReclaimableBytes:   40 << 20, // >= 32 MiB and ratio 52/12 = 4.33x > 3x -> warn
+	}
+	evaluateDBStorageWarnings(&db)
+
+	var gotColGC, gotCompact bool
+	for _, w := range db.Warnings {
+		if w.Kind == "column_asset_gc_reclaimable" && w.Bytes == 80<<20 && w.Count == 4 {
+			gotColGC = true
+		}
+		if w.Kind == "compact_storage_debt" && w.Bytes == 40<<20 && w.Ratio > 3.0 {
+			gotCompact = true
+		}
+	}
+	if !gotColGC || !gotCompact {
+		t.Fatalf("expected both column_asset_gc_reclaimable and compact_storage_debt warnings, got %+v", db.Warnings)
+	}
+
+	// Test ratio-only trigger (< 32 MiB debt, but > 3x bloat ratio on >= 1 MiB dead).
+	ratioDB := DBStorageHygiene{
+		Target:                  "control-db",
+		DBDir:                   "/tmp/control-db/db",
+		IndexDBBytes:            2 << 20,
+		LeafLogBytes:            18 << 20,
+		ValueLogBytes:           0,
+		CompactReclaimableBytes: 15 << 20, // live=5 MiB, total=20 MiB -> 4.0x > 3x
+	}
+	evaluateDBStorageWarnings(&ratioDB)
+	if len(ratioDB.Warnings) != 1 || ratioDB.Warnings[0].Kind != "compact_storage_debt" || ratioDB.CompactBloatRatio < 3.9 {
+		t.Fatalf("expected compact_storage_debt warning from >3x bloat ratio, got warnings=%+v ratio=%.2f", ratioDB.Warnings, ratioDB.CompactBloatRatio)
+	}
+}
+
+func TestStorageHygiene_LiveNestedMainDBLayout(t *testing.T) {
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "legacy-repo")
+	dbDir := filepath.Join(rootDir, "treedb")
+	mainDB := filepath.Join(dbDir, "maindb")
+	dictDB := filepath.Join(dbDir, "dictdb")
+
+	for _, d := range []string{
+		filepath.Join(mainDB, "leaf_vlog"),
+		filepath.Join(mainDB, "value_vlog"),
+		dictDB,
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(mainDB, "index.db"), make([]byte, 8192), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainDB, "leaf_vlog", "0001.log"), make([]byte, 16384), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainDB, "value_vlog", "0001.log"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dictDB, "index.db"), make([]byte, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Backup dir inside live nested layout must still be detected as orphaned.
+	bakDir := filepath.Join(rootDir, "treedb.bak.1")
+	if err := os.MkdirAll(bakDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bakDir, "old.bin"), make([]byte, 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	nested := InspectDirStorageHygiene("org/legacy", rootDir, dbDir)
+	if nested.IndexDBBytes != 8192+1024 || nested.LeafLogBytes != 16384 || nested.ValueLogBytes != 4096 {
+		t.Fatalf("expected live nested layout byte breakdown (idx=9216 leaf=16384 vlog=4096), got idx=%d leaf=%d vlog=%d",
+			nested.IndexDBBytes, nested.LeafLogBytes, nested.ValueLogBytes)
+	}
+	if len(nested.OrphanedDirs) != 1 || nested.OrphanedDirs[0].Path != bakDir {
+		t.Fatalf("expected only treedb.bak.1 to be orphaned in live nested layout (not live maindb/dictdb), got %+v", nested.OrphanedDirs)
+	}
+
+	// Once a flat root index.db exists, maindb/ and dictdb/ become orphaned legacy dirs.
+	if err := os.WriteFile(filepath.Join(dbDir, "index.db"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	flat := InspectDirStorageHygiene("org/legacy", rootDir, dbDir)
+	if flat.IndexDBBytes != 4096 || flat.LeafLogBytes != 0 || flat.ValueLogBytes != 0 {
+		t.Fatalf("expected flat layout to report only root index.db (4096) and not count orphaned maindb, got idx=%d leaf=%d vlog=%d",
+			flat.IndexDBBytes, flat.LeafLogBytes, flat.ValueLogBytes)
+	}
+	if len(flat.OrphanedDirs) != 3 {
+		t.Fatalf("expected 3 orphaned dirs (treedb.bak.1, maindb, dictdb) once flat index.db exists, got %+v", flat.OrphanedDirs)
+	}
+}
+
+func TestStorageHygiene_ContextCancellationAbortsWalk(t *testing.T) {
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "cancel-repo")
+	dbDir := filepath.Join(rootDir, "treedb")
+	if err := os.MkdirAll(filepath.Join(dbDir, "leaf_vlog"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, "index.db"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bakDir := filepath.Join(rootDir, "treedb.bak.1")
+	if err := os.MkdirAll(bakDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bakDir, "stale.bin"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := store.ScanDBDirStorageUsageContext(canceledCtx, dbDir); err == nil {
+		t.Fatalf("expected ScanDBDirStorageUsageContext to return context error on canceled ctx")
+	}
+	if _, err := scanOrphanedDirsForDB(canceledCtx, rootDir, dbDir); err == nil {
+		t.Fatalf("expected scanOrphanedDirsForDB to return context error on canceled ctx")
+	}
+	rep := InspectDirStorageHygieneContext(canceledCtx, "org/cancel", rootDir, dbDir)
+	if len(rep.Errors) == 0 {
+		t.Fatalf("expected InspectDirStorageHygieneContext to record cancellation error, got %+v", rep)
+	}
+}

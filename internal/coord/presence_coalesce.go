@@ -484,19 +484,19 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 		return 0, nil
 	}
 
-	s.mu.Lock()
+	unlock := s.lockWrite()
 	if s.closed {
-		s.mu.Unlock()
+		unlock()
 		return 0, nil
 	}
 	deleted := 0
 	for low := range toDelete {
-		if ok, err := s.presenceCol.DeleteDocument([]byte(low)); err == nil && ok {
+		if ok, err := s.deleteDoc(s.presenceCol, []byte(low)); err == nil && ok {
 			deleted++
 			s.presenceCount.Add(-1)
 		}
 	}
-	s.mu.Unlock()
+	unlock()
 	if deleted > 0 {
 		_ = s.flushUnlocked()
 	}
