@@ -431,6 +431,7 @@ Commands:
   verify-pack  Verify a physical TreeDB release pack (checksums, manifest parity, safe extract, RO smoke query)
   fetch    Fetch, verify, and cache a physical TreeDB release pack from GitHub Releases (<owner>/<repo>[@<tag>])
   resolve  Resolve pinned lockfile dependencies (Go, npm/pnpm/yarn, Cargo, uv/poetry/pip) to GitHub release packs
+  hub      Validate and build the zero-hosting federated pack catalog: hub validate|build
   cache    Inspect or prune the local physical release-pack cache: cache ls|prune
   version  Print server version
 `, mcpserver.ServerVersion)
@@ -481,6 +482,8 @@ func main() {
 		err = runFetch(args)
 	case "resolve":
 		err = runResolve(args)
+	case "hub":
+		err = runHub(args)
 	case "cache":
 		err = runCache(args)
 	case "memory-serve":

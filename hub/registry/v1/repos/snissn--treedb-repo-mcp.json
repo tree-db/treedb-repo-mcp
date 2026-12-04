@@ -1,0 +1,26 @@
+{
+  "registry_format_version": 1,
+  "repo": "snissn/treedb-repo-mcp",
+  "title": "TreeDB Repo MCP",
+  "description": "TreeDB-backed repository, GitHub, and document search MCP server with zero-clone HTTP Range release packs.",
+  "homepage": "https://github.com/snissn/treedb-repo-mcp",
+  "license_spdx": "Apache-2.0",
+  "topics": [
+    "mcp",
+    "treedb",
+    "code-search",
+    "go"
+  ],
+  "packages": [
+    {
+      "ecosystem": "go",
+      "name": "github.com/snissn/treedb-repo-mcp",
+      "tag_template": "v{version}"
+    }
+  ],
+  "provenance": {
+    "mode": "upstream_release",
+    "source_repo": "snissn/treedb-repo-mcp",
+    "attestation_required": false
+  }
+}

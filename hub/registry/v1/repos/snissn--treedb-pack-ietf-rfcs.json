@@ -1,0 +1,22 @@
+{
+  "registry_format_version": 1,
+  "repo": "snissn/treedb-pack-ietf-rfcs",
+  "title": "IETF RFCs Corpus Pack",
+  "description": "Pre-built zero-server HTTP Range TreeDB corpus pack of core IETF RFC specifications.",
+  "homepage": "https://github.com/snissn/treedb-repo-mcp/releases/tag/treedb-pack-ietf-rfcs",
+  "license_spdx": "LicenseRef-IETF-RFC",
+  "source_kind": "corpus",
+  "pack_tag": "treedb-pack-ietf-rfcs",
+  "topics": [
+    "rfc",
+    "ietf",
+    "standards",
+    "corpus",
+    "networking"
+  ],
+  "provenance": {
+    "mode": "upstream_release",
+    "source_repo": "snissn/treedb-repo-mcp",
+    "attestation_required": false
+  }
+}

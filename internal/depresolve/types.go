@@ -25,9 +25,10 @@ type Dependency struct {
 	RawVersion    string   `json:"raw_version,omitempty"`
 	GitHubRepo    string   `json:"github_repo,omitempty"`
 	CandidateTags []string `json:"candidate_tags,omitempty"`
-	LockfilePath  string   `json:"lockfile_path,omitempty"`
-	Direct        bool     `json:"direct"`
-	ResolvedBy    string   `json:"resolved_by,omitempty"`
+	LockfilePath      string   `json:"lockfile_path,omitempty"`
+	Direct            bool     `json:"direct"`
+	ResolvedBy        string   `json:"resolved_by,omitempty"`
+	HasExplicitSource bool     `json:"-"`
 }
 
 // ResolveOptions configures read-only lockfile discovery and dependency

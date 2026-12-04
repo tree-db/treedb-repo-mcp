@@ -300,9 +300,10 @@ func Resolve(opts ResolveOptions) (ResolveResult, error) {
 			RawVersion:    rawVer,
 			GitHubRepo:    ghRepo,
 			CandidateTags: tags,
-			LockfilePath:  rd.LockfilePath,
-			Direct:        rd.Direct,
-			ResolvedBy:    resolvedBy,
+			LockfilePath:      rd.LockfilePath,
+			Direct:            rd.Direct,
+			ResolvedBy:        resolvedBy,
+			HasExplicitSource: isExplicitDependencySource(rd),
 		})
 	}
 
@@ -1808,4 +1809,27 @@ func parseGitSourceRef(src string) (tag string, ref string) {
 		}
 	}
 	return tag, ref
+}
+
+// isExplicitDependencySource reports whether rd comes from a Git dependency,
+// local filesystem path, Go replace directive, or explicit GitHub repository
+// URL (as opposed to an ordinary npm/Yarn registry tarball download URL).
+func isExplicitDependencySource(rd rawDep) bool {
+	if rd.GitSource {
+		return true
+	}
+	src := strings.TrimSpace(rd.SourceURL)
+	if src == "" {
+		return false
+	}
+	if rd.Ecosystem == EcosystemGo || rd.Ecosystem == EcosystemPyPI {
+		return true
+	}
+	if strings.HasPrefix(src, ".") || strings.HasPrefix(src, "/") || strings.HasPrefix(src, "file:") {
+		return true
+	}
+	if _, _, ok := ExtractGitHubRepoFromURL(src); ok {
+		return true
+	}
+	return false
 }

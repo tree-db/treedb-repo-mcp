@@ -1,0 +1,22 @@
+{
+  "registry_format_version": 1,
+  "repo": "snissn/treedb-pack-arxiv-classics",
+  "title": "arXiv Classics Corpus Pack",
+  "description": "Pre-built zero-server HTTP Range TreeDB corpus pack of foundational arXiv computer science and ML papers.",
+  "homepage": "https://github.com/snissn/treedb-repo-mcp/releases/tag/treedb-pack-arxiv-classics",
+  "license_spdx": "CC-BY-4.0",
+  "source_kind": "corpus",
+  "pack_tag": "treedb-pack-arxiv-classics",
+  "topics": [
+    "arxiv",
+    "papers",
+    "ml",
+    "systems",
+    "corpus"
+  ],
+  "provenance": {
+    "mode": "upstream_release",
+    "source_repo": "snissn/treedb-repo-mcp",
+    "attestation_required": false
+  }
+}
