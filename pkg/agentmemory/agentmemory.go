@@ -73,6 +73,8 @@ type Options struct {
 	Embedding EmbeddingConfig
 	// ReadOnly opens the underlying TreeDB database in read-only mode.
 	ReadOnly bool
+	// Compat selects an optional MCP tool compatibility mode ("", "treedb", or "server-memory").
+	Compat string
 }
 
 // Engine is a self-contained embedded TreeDB Agentic Memory + Coordination instance.
@@ -85,6 +87,10 @@ type Engine struct {
 
 // Open opens or creates an embedded TreeDB Agentic Memory engine at opts.DataDir.
 func Open(opts Options) (*Engine, error) {
+	compat, err := mcpserver.NormalizeMemoryCompat(opts.Compat)
+	if err != nil {
+		return nil, fmt.Errorf("agentmemory: %w", err)
+	}
 	dataDir := strings.TrimSpace(opts.DataDir)
 	if dataDir == "" {
 		return nil, errors.New("agentmemory: DataDir is required")
@@ -112,11 +118,16 @@ func Open(opts Options) (*Engine, error) {
 		_ = st.Close()
 		return nil, fmt.Errorf("agentmemory: open coord: %w", err)
 	}
+	mcpSrv := mcpserver.NewMemoryOnlyWithCoord(st, svc, coordSvc)
+	if err := mcpSrv.SetMemoryCompat(compat); err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("agentmemory: %w", err)
+	}
 	return &Engine{
 		store: st,
 		svc:   svc,
 		coord: coordSvc,
-		mcp:   mcpserver.NewMemoryOnlyWithCoord(st, svc, coordSvc),
+		mcp:   mcpSrv,
 	}, nil
 }
 

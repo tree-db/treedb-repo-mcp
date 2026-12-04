@@ -86,6 +86,8 @@ type Server struct {
 	ctrl              SyncController
 	multiMode         bool
 	memoryOnly        bool
+	memoryCompat      string
+	compatMu          sync.Mutex
 	codeOnly          bool
 	profile           string
 	targets           []RepoTarget
@@ -527,10 +529,14 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 	case "ping":
 		result = map[string]any{}
 	case "tools/list":
-		s.runtimeMu.RLock()
-		hasEmb := s.hasAnyEmbedder()
-		s.runtimeMu.RUnlock()
-		result = map[string]any{"tools": toolDefinitions(hasEmb, s.memoryOnly, s.activeProfile(ctx), s.multiMode)}
+		if s.isServerMemoryCompat() {
+			result = map[string]any{"tools": serverMemoryCompatToolDefinitions()}
+		} else {
+			s.runtimeMu.RLock()
+			hasEmb := s.hasAnyEmbedder()
+			s.runtimeMu.RUnlock()
+			result = map[string]any{"tools": toolDefinitions(hasEmb, s.memoryOnly, s.activeProfile(ctx), s.multiMode)}
+		}
 	case "tools/call":
 		var params toolCallParams
 		if err := decodeToolCallParams(req.Params, &params); err != nil {
@@ -562,6 +568,10 @@ func (s *Server) serverInstructions() string {
 }
 
 func (s *Server) serverInstructionsFor(ctx context.Context) string {
+	if s.isServerMemoryCompat() {
+		return "TreeDB Knowledge Graph MCP server (@modelcontextprotocol/server-memory compatible, backed by persistent TreeDB agent_memories and memory_edges). " +
+			"Use create_entities, create_relations, add_observations, delete_entities, delete_observations, delete_relations, read_graph, search_nodes, and open_nodes to manage persistent entities, observations, and directed relations."
+	}
 	if s.memoryOnly {
 		return "TreeDB standalone Agentic Memory & Coordination server (zero external services). " +
 			"Call memory_pack at the start of a task to load the active branch handoff, top hybrid Knowledge Base memories, and 1-hop graph context inside a strict token budget. " +
@@ -794,6 +804,9 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 }
 
 func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsoncodec.RawMessage) toolCallResult {
+	if s.isServerMemoryCompat() {
+		return s.dispatchServerMemoryCompatTool(ctx, name, args)
+	}
 	if s.memoryOnly {
 		if !isMemoryOnlyTool(name) {
 			return errToolResult(fmt.Sprintf("tool %q is unavailable in memory-serve mode", name))

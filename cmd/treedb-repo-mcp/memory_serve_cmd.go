@@ -26,6 +26,7 @@ func runMemoryServe(args []string) error {
 	repoDir := fs.String("repo", "", "Optional git repository path for automatic code-drift warnings")
 	httpAddr := fs.String("http", envString("TREEDB_MEMORY_HTTP", ""), "Optional Streamable HTTP bind address (e.g. 127.0.0.1:7338); omit for stdio MCP")
 	readOnly := fs.Bool("read-only", false, "Open memory store in read-only mode")
+	compatFlag := fs.String("compat", envString("TREEDB_MEMORY_COMPAT", ""), "MCP tool compatibility mode: \"\" / \"treedb\" (default) or \"server-memory\" (@modelcontextprotocol/server-memory drop-in)")
 	embedPreset := fs.String("embed-preset", os.Getenv("TREEDB_MCP_EMBED_PRESET"), "Optional named embedding preset (e.g. auto, embeddinggemma-2, jina-code-v2, lexical)")
 	embedProvider := fs.String("embed-provider", os.Getenv("TREEDB_MCP_EMBED_PROVIDER"), "Optional embedding provider (openai_compat, managed_llama, or hashing)")
 	embedManaged := fs.Bool("embed-managed", envBool("TREEDB_MCP_EMBED_MANAGED", false), "Auto-provision and manage a local llama-server child process (Metal GPU on Apple Silicon)")
@@ -36,6 +37,11 @@ func runMemoryServe(args []string) error {
 	embedAPIEnv := fs.String("embed-api-key-env", os.Getenv("TREEDB_MCP_EMBED_API_KEY_ENV"), "Env var name holding API key")
 	embedQueryPrefix := fs.String("embed-query-prefix", os.Getenv("TREEDB_MCP_EMBED_QUERY_PREFIX"), "Optional query instruction prefix")
 	_ = fs.Parse(args)
+
+	compatMode, err := mcpserver.NormalizeMemoryCompat(*compatFlag)
+	if err != nil {
+		return err
+	}
 
 	preset := strings.TrimSpace(*embedPreset)
 	if preset == "" && *embedManaged && strings.TrimSpace(*embedProvider) == "" {
@@ -59,6 +65,7 @@ func runMemoryServe(args []string) error {
 		EmbedPreset: preset,
 		Embedding:   emb,
 		ReadOnly:    *readOnly,
+		Compat:      compatMode,
 	})
 	if err != nil {
 		return err
@@ -91,6 +98,7 @@ func runMemoryServe(args []string) error {
 		_ = jsoncodec.NewEncoder(w).Encode(map[string]any{
 			"ok":          true,
 			"mode":        "memory-serve",
+			"compat":      compatMode,
 			"version":     mcpserver.ServerVersion,
 			"has_vectors": eng.HasVectors(),
 		})
@@ -103,7 +111,7 @@ func runMemoryServe(args []string) error {
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		fmt.Fprintf(os.Stderr, "[memory-serve] listening on http://%s/mcp (dashboard: /dashboard, health: /health, vectors=%v)\n", addr, eng.HasVectors())
+		fmt.Fprintf(os.Stderr, "[memory-serve] listening on http://%s/mcp (compat=%s, dashboard: /dashboard, health: /health, vectors=%v)\n", addr, compatMode, eng.HasVectors())
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
