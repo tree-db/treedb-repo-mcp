@@ -153,6 +153,101 @@
   .b-amber { background: var(--amber-bg); color: var(--amber); }
   .b-red { background: var(--red-bg); color: var(--red); }
   .b-gray { background: var(--surface); color: var(--muted); }
+  .critical-alert-banner {
+    border: 2px solid var(--red);
+    background: var(--red-bg);
+    color: var(--red);
+    border-radius: 6px;
+    padding: 11px 14px;
+    margin-bottom: 14px;
+    font-size: 13px;
+  }
+  .critical-alert-banner .alert-title {
+    font-weight: 700;
+    font-size: 13px;
+    margin-bottom: 4px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .critical-alert-banner .alert-list {
+    margin: 4px 0 0 18px;
+    padding: 0;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .trend-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 12px;
+    margin-bottom: 10px;
+  }
+  .trend-card {
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 12px 14px;
+  }
+  .trend-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .trend-title {
+    font-size: 12px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+  .trend-latest {
+    font-family: var(--mono);
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .trend-svg {
+    display: block;
+    width: 100%;
+    height: 76px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+  }
+  .trend-meta {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 6px;
+    font-size: 11px;
+    font-family: var(--mono);
+    color: var(--muted);
+  }
+  .trend-empty {
+    min-height: 76px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 10px 12px;
+    background: var(--bg);
+    border: 1px dashed var(--border);
+    border-radius: 4px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .range-toggle {
+    display: inline-flex;
+    gap: 4px;
+  }
+  .range-toggle button.active {
+    background: var(--blue);
+    border-color: var(--blue);
+    color: #fff;
+  }
   .prog { width: 96px; height: 7px; background: var(--surface); border: 1px solid var(--border); border-radius: 3px; overflow: hidden; margin-top: 3px; }
   .prog-fill { height: 100%; background: var(--blue); }
   .sessions { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 10px; }
@@ -653,11 +748,13 @@
     <a href="#turnsSection">Activity Log</a>
     <a href="#eventsSection" id="navEvents">Tool Calls</a>
     <a href="#memoryPanel">Knowledge Base</a>
+    <a href="#storageHygieneSection">Storage Trends</a>
     <a href="#schemaPanel">TreeDB Indexes</a>
   </nav>
 </div>
 
 <main>
+  <div id="storageCriticalBanner" class="critical-alert-banner hidden" role="alert"></div>
   <div class="kpis" id="kpiStrip"></div>
 
   <section class="panel" id="agentsSection">
@@ -1179,6 +1276,21 @@
         <tbody id="memoriesBody"></tbody>
       </table>
     </div>
+  </section>
+
+  <section class="panel" id="storageHygieneSection">
+    <div class="sec-head">
+      <h2>Storage Hygiene &amp; Fleet Trends</h2>
+      <div class="filters">
+        <span class="mono muted" style="font-size:12px" id="storageTrendSummary">hourly snapshots</span>
+        <div class="range-toggle" role="group" aria-label="Storage trend window">
+          <button class="sm active" type="button" id="storageTrendBtn7d" data-range="7" onclick="setStorageTrendDays(7)">7d</button>
+          <button class="sm" type="button" id="storageTrendBtn30d" data-range="30" onclick="setStorageTrendDays(30)">30d</button>
+        </div>
+      </div>
+    </div>
+    <div id="storageSectionCriticalBanner" class="critical-alert-banner hidden" role="alert"></div>
+    <div class="trend-grid" id="storageTrendGrid"></div>
   </section>
 
   <section class="panel" id="schemaPanel">
@@ -2593,6 +2705,228 @@ function renderEventsTable(evs) {
     : `<tr><td colspan="9" class="muted">No matching MCP tool calls in this scope/window.</td></tr>`;
 }
 
+// --- Fleet Storage Hygiene Critical Alert & 7d/30d SVG Sparklines ---
+
+let storageTrendDays = 7;
+
+function fmtBytes(n) {
+  const val = Number(n || 0);
+  if (!Number.isFinite(val) || val <= 0) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let idx = 0;
+  let scaled = val;
+  while (scaled >= 1024 && idx < units.length - 1) {
+    scaled /= 1024;
+    idx++;
+  }
+  return (idx === 0 ? Math.round(scaled) : scaled.toFixed(scaled >= 100 ? 1 : 2)) + ' ' + units[idx];
+}
+
+function setStorageTrendDays(days) {
+  storageTrendDays = days === 30 ? 30 : 7;
+  const b7 = document.getElementById('storageTrendBtn7d');
+  const b30 = document.getElementById('storageTrendBtn30d');
+  if (b7) b7.classList.toggle('active', storageTrendDays === 7);
+  if (b30) b30.classList.toggle('active', storageTrendDays === 30);
+  renderStorageTrends(state && Array.isArray(state.storage_history) ? state.storage_history : []);
+}
+
+function populateCriticalAlertBanner(el, affected, totalUnknown) {
+  if (!el) return;
+  el.textContent = '';
+  if (!affected.length) {
+    el.classList.add('hidden');
+    return;
+  }
+  el.classList.remove('hidden');
+
+  const title = document.createElement('div');
+  title.className = 'alert-title';
+  const badge = document.createElement('span');
+  badge.className = 'badge b-red';
+  badge.textContent = 'CRITICAL';
+  const titleText = document.createElement('span');
+  titleText.textContent = totalUnknown > 0
+    ? `ColumnAssetGC fail-closed: ${totalUnknown} unknown .tca segment(s) detected across ${affected.length} database(s)`
+    : `ColumnAssetGC fail-closed: incomplete column reachability detected across ${affected.length} database(s)`;
+  title.appendChild(badge);
+  title.appendChild(titleText);
+  el.appendChild(title);
+
+  const list = document.createElement('ul');
+  list.className = 'alert-list';
+  affected.forEach(item => {
+    const li = document.createElement('li');
+    const parts = [];
+    if (item.unknown > 0) parts.push(`${item.unknown} unknown_column_segments`);
+    if (item.incomplete > 0) parts.push(`incomplete_column_reachability=${item.incomplete}`);
+    li.textContent = `${item.target}: ${parts.join(', ')} (ColumnAssetGC fail-closed until evacuated)`;
+    list.appendChild(li);
+  });
+  el.appendChild(list);
+}
+
+function renderStorageCriticalAlert(hygiene) {
+  const dbs = (hygiene && Array.isArray(hygiene.databases)) ? hygiene.databases : [];
+  const affected = [];
+  let totalUnknown = 0;
+  dbs.forEach(db => {
+    const unknown = Number(db.unknown_column_segments || 0);
+    const incomplete = typeof db.incomplete_column_reachability === 'boolean'
+      ? (db.incomplete_column_reachability ? 1 : 0)
+      : Number(db.incomplete_column_reachability || 0);
+    if (unknown > 0 || incomplete > 0) {
+      totalUnknown += unknown;
+      affected.push({
+        target: String(db.target || db.db_dir || 'unknown'),
+        unknown,
+        incomplete,
+      });
+    }
+  });
+  populateCriticalAlertBanner(document.getElementById('storageCriticalBanner'), affected, totalUnknown);
+  populateCriticalAlertBanner(document.getElementById('storageSectionCriticalBanner'), affected, totalUnknown);
+}
+
+function buildSparklineCard(title, samples, valueFn, strokeColor, fillColor, windowDays) {
+  const card = document.createElement('div');
+  card.className = 'trend-card';
+
+  const head = document.createElement('div');
+  head.className = 'trend-head';
+  const titleEl = document.createElement('div');
+  titleEl.className = 'trend-title';
+  titleEl.textContent = `${title} (${windowDays}d)`;
+  const latestEl = document.createElement('div');
+  latestEl.className = 'trend-latest';
+  latestEl.textContent = samples.length > 0 ? fmtBytes(valueFn(samples[samples.length - 1])) : '—';
+  head.appendChild(titleEl);
+  head.appendChild(latestEl);
+  card.appendChild(head);
+
+  if (samples.length < 2) {
+    const empty = document.createElement('div');
+    empty.className = 'trend-empty';
+    empty.textContent = samples.length === 1
+      ? `1 hourly snapshot recorded (${fmtBytes(valueFn(samples[0]))}); sparkline renders once ≥ 2 samples exist.`
+      : `Collecting hourly fleet storage snapshots… sparkline renders once ≥ 2 samples exist in the ${windowDays}d window.`;
+    card.appendChild(empty);
+    return card;
+  }
+
+  const values = samples.map(s => Math.max(0, Number(valueFn(s) || 0)));
+  let minVal = values[0];
+  let maxVal = values[0];
+  for (let i = 1; i < values.length; i++) {
+    if (values[i] < minVal) minVal = values[i];
+    if (values[i] > maxVal) maxVal = values[i];
+  }
+  const latestVal = values[values.length - 1];
+  const W = 320;
+  const H = 76;
+  const padX = 8;
+  const padY = 8;
+  const plotW = W - padX * 2;
+  const plotH = H - padY * 2;
+  const span = maxVal - minVal;
+
+  const pts = values.map((v, idx) => {
+    const x = padX + (values.length === 1 ? plotW / 2 : (idx / (values.length - 1)) * plotW);
+    const norm = span > 0 ? (v - minVal) / span : 0.5;
+    const y = padY + plotH - norm * plotH;
+    return [x, y];
+  });
+  const polyPoints = pts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+  const areaPoints = `${pts[0][0].toFixed(1)},${(H - padY).toFixed(1)} ${polyPoints} ${pts[pts.length - 1][0].toFixed(1)},${(H - padY).toFixed(1)}`;
+  const lastPt = pts[pts.length - 1];
+
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(svgNS, 'svg');
+  svg.setAttribute('class', 'trend-svg');
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.setAttribute('preserveAspectRatio', 'none');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', `${title} ${windowDays}d sparkline`);
+
+  const area = document.createElementNS(svgNS, 'polygon');
+  area.setAttribute('points', areaPoints);
+  area.setAttribute('fill', fillColor);
+  svg.appendChild(area);
+
+  const line = document.createElementNS(svgNS, 'polyline');
+  line.setAttribute('points', polyPoints);
+  line.setAttribute('fill', 'none');
+  line.setAttribute('stroke', strokeColor);
+  line.setAttribute('stroke-width', '2');
+  line.setAttribute('stroke-linejoin', 'round');
+  line.setAttribute('stroke-linecap', 'round');
+  svg.appendChild(line);
+
+  const dot = document.createElementNS(svgNS, 'circle');
+  dot.setAttribute('cx', lastPt[0].toFixed(1));
+  dot.setAttribute('cy', lastPt[1].toFixed(1));
+  dot.setAttribute('r', '3');
+  dot.setAttribute('fill', strokeColor);
+  svg.appendChild(dot);
+
+  card.appendChild(svg);
+
+  const meta = document.createElement('div');
+  meta.className = 'trend-meta';
+  const minSpan = document.createElement('span');
+  minSpan.textContent = `min ${fmtBytes(minVal)}`;
+  const maxSpan = document.createElement('span');
+  maxSpan.textContent = `max ${fmtBytes(maxVal)}`;
+  const latestSpan = document.createElement('span');
+  latestSpan.textContent = `latest ${fmtBytes(latestVal)} · ${samples.length} pts`;
+  meta.appendChild(minSpan);
+  meta.appendChild(maxSpan);
+  meta.appendChild(latestSpan);
+  card.appendChild(meta);
+
+  return card;
+}
+
+function renderStorageTrends(history) {
+  const grid = document.getElementById('storageTrendGrid');
+  const summaryEl = document.getElementById('storageTrendSummary');
+  if (!grid) return;
+
+  const list = Array.isArray(history) ? history.slice() : [];
+  list.sort((a, b) => Number(a.timestamp_unix_ms || 0) - Number(b.timestamp_unix_ms || 0));
+
+  const cutoffMs = Date.now() - storageTrendDays * 24 * 60 * 60 * 1000;
+  const windowed = list.filter(s => Number(s.timestamp_unix_ms || 0) >= cutoffMs);
+
+  if (summaryEl) {
+    if (windowed.length > 0) {
+      const latest = windowed[windowed.length - 1];
+      summaryEl.textContent =
+        `${windowed.length} sample(s) in ${storageTrendDays}d · ${Number(latest.total_tca_count || 0)} .tca files · ${Number(latest.repo_count || 0)} repos`;
+    } else {
+      summaryEl.textContent = `0 samples in ${storageTrendDays}d window`;
+    }
+  }
+
+  grid.textContent = '';
+  grid.appendChild(buildSparklineCard(
+    'Fleet Total Disk Bytes',
+    windowed,
+    s => s.total_disk_bytes,
+    '#3435b4',
+    'rgba(52, 53, 180, 0.12)',
+    storageTrendDays
+  ));
+  grid.appendChild(buildSparklineCard(
+    'Fleet .tca Column Assets Bytes',
+    windowed,
+    s => s.total_tca_bytes,
+    '#35b434',
+    'rgba(53, 180, 52, 0.14)',
+    storageTrendDays
+  ));
+}
+
 // --- TreeDB Schema & Index Health ---
 
 async function loadSchemaHealth(forceRefresh) {
@@ -2801,6 +3135,8 @@ curl -s "${origin}/api/messages/wait?agent_id=my-agent&timeout_sec=25"`;
   renderFailureGroups(ov.failure_groups || []);
   renderClientsAndModels(ov.client_breakdown || [], ov.model_breakdown || []);
   renderOCRRuntimePill(data.ocr_runtime);
+  renderStorageCriticalAlert(data.storage_hygiene);
+  renderStorageTrends(data.storage_history || []);
 
   if (!standalone) {
     const ttlDays = Number(data.repo_idle_days || 14);

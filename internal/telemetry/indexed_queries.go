@@ -470,10 +470,14 @@ func (c *ControlStore) SchemaHealth() SchemaHealthReport {
 			col   *collections.Collection
 			count int
 		}
+		c.trendsMu.RLock()
+		trendsCol := c.trendsCol
+		c.trendsMu.RUnlock()
 		cols := []colCount{
 			{c.turnsCol, int(c.turnsCount.Load())},
 			{c.eventsCol, int(c.eventsCount.Load())},
 			{c.usageCol, int(c.usageCount.Load())},
+			{trendsCol, int(c.trendsCount.Load())},
 		}
 		for _, cc := range cols {
 			if cc.col == nil {

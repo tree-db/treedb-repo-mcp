@@ -218,6 +218,7 @@ type ControlStore struct {
 	turnsCol  *collections.Collection
 	eventsCol *collections.Collection
 	usageCol  *collections.Collection
+	trendsCol *collections.Collection
 	coord     *coord.Service
 
 	mu                  sync.RWMutex // RLock for all active operations; Lock ONLY for Close()
@@ -225,6 +226,7 @@ type ControlStore struct {
 	eventsMu            sync.RWMutex // narrow per-collection lock for mcp_events reads vs mutations
 	turnsMu             sync.RWMutex // narrow per-collection lock for agent_turns reads vs mutations
 	usageMu             sync.RWMutex // narrow per-collection lock for repo_usage reads vs mutations
+	trendsMu            sync.RWMutex // narrow per-collection lock for storage_trends reads vs mutations
 	compactMu           sync.Mutex   // serializes CompactIfNeeded (lock order: compactMu -> mu -> writeMu -> collectionMu -> syncMu)
 	syncMu              sync.Mutex   // serializes FlushAll + Checkpoint without holding mu.Lock()
 	closed              bool
@@ -232,6 +234,7 @@ type ControlStore struct {
 	turnsCount          atomic.Int64
 	eventsCount         atomic.Int64
 	usageCount          atomic.Int64
+	trendsCount         atomic.Int64
 	leafPackUnsupported atomic.Bool
 	repoCanonicalizer   atomic.Pointer[func(string) string]
 	repoAliasesResolver atomic.Pointer[func(string) []string]
@@ -550,6 +553,16 @@ func (c *ControlStore) ensureCollections() error {
 	c.turnsCount.Store(countDocs(c.turnsCol))
 	c.eventsCount.Store(countDocs(c.eventsCol))
 	c.usageCount.Store(countDocs(c.usageCol))
+
+	// Open storage_trends if already present on disk; otherwise defer creation
+	// lazily until the first RecordStorageTrend call so existing control-db
+	// instances without storage_trends open cleanly.
+	if col, err := c.manager.OpenCollection(ColStorageTrends); err == nil {
+		c.trendsCol = col
+		c.trendsCount.Store(countDocs(col))
+	} else if !errors.Is(err, collections.ErrCollectionNotFound) {
+		return fmt.Errorf("telemetry: open collection %q: %w", ColStorageTrends, err)
+	}
 	return nil
 }
 
@@ -2625,8 +2638,9 @@ func (c *ControlStore) Prune(now time.Time, eventRetention, turnRetention time.D
 		}
 		c.turnsMu.Unlock()
 	}
+	deletedTrends := c.pruneStorageTrendsLocked(now, DefaultStorageTrendRetention)
 	c.writeMu.RUnlock()
-	if deletedEvents > 0 || deletedTurns > 0 {
+	if deletedEvents > 0 || deletedTurns > 0 || deletedTrends > 0 {
 		err = c.syncDurable()
 	}
 	return deletedEvents, deletedTurns, err

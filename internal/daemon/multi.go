@@ -454,6 +454,9 @@ type MultiDaemon struct {
 	backfillOrder        []string
 	backfillActive       string
 	backfillRequeueDelay time.Duration
+
+	storageTrendMu   sync.Mutex
+	lastStorageTrend time.Time
 }
 
 // NewMulti opens an isolated RW Store and Daemon for every entry in configs.
@@ -1216,6 +1219,134 @@ func (m *MultiDaemon) maintainGlobalMemory(ctx context.Context) {
 	}
 }
 
+const (
+	storageTrendMinInterval    = time.Hour
+	storageTrendScanTimeout    = 15 * time.Second
+	storageTrendMaxHistoryDays = 30
+	storageTrendMaxSamples     = 720
+)
+
+func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetry.StorageHygieneReport, error) {
+	if m == nil {
+		return telemetry.AggregateStorageHygiene(), nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	scanCtx, cancel := context.WithTimeout(ctx, storageTrendScanTimeout)
+	defer cancel()
+
+	var dbs []telemetry.DBStorageHygiene
+	if m.control != nil {
+		dbs = append(dbs, m.control.InspectStorageHygiene(scanCtx))
+	}
+	if scanCtx.Err() != nil {
+		return nil, scanCtx.Err()
+	}
+	if m.globalStore != nil {
+		dbs = append(dbs, telemetry.InspectStoreStorageHygiene(scanCtx, "global-memory", m.globalStore))
+	}
+	if scanCtx.Err() != nil {
+		return nil, scanCtx.Err()
+	}
+	for _, mr := range m.Repos() {
+		if mr == nil {
+			continue
+		}
+		if scanCtx.Err() != nil {
+			return nil, scanCtx.Err()
+		}
+		if st := mr.ActiveStore(); st != nil {
+			dbs = append(dbs, telemetry.InspectStoreStorageHygiene(scanCtx, mr.Name, st))
+			continue
+		}
+		cfg := mr.ActiveConfig()
+		if strings.TrimSpace(cfg.DataDir) != "" {
+			dbs = append(dbs, telemetry.InspectDirStorageHygieneContext(scanCtx, mr.Name, cfg.DataDir, cfg.DBDir()))
+		}
+	}
+	if scanCtx.Err() != nil {
+		return nil, scanCtx.Err()
+	}
+	return telemetry.AggregateStorageHygiene(dbs...), nil
+}
+
+// sampleStorageTrendIfDue records at most one fleet storage hygiene trend sample
+// per hour into ControlStore, initializing the last-sample timestamp from the
+// latest persisted sample so restarts do not flood control.db.
+func (m *MultiDaemon) sampleStorageTrendIfDue(ctx context.Context, now time.Time) (bool, error) {
+	if m == nil || m.control == nil {
+		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	m.storageTrendMu.Lock()
+	defer m.storageTrendMu.Unlock()
+
+	if m.lastStorageTrend.IsZero() {
+		if latest, err := m.control.ListStorageTrends(time.Time{}, 1); err == nil && len(latest) > 0 && latest[len(latest)-1].TimestampUnixMs > 0 {
+			m.lastStorageTrend = time.UnixMilli(latest[len(latest)-1].TimestampUnixMs).UTC()
+		}
+	}
+	if !m.lastStorageTrend.IsZero() && now.Sub(m.lastStorageTrend) < storageTrendMinInterval {
+		return false, nil
+	}
+
+	rep, err := m.collectFleetStorageHygiene(ctx)
+	if err != nil {
+		return false, err
+	}
+	sample := telemetry.StorageTrendSample{
+		ID:              fmt.Sprintf("trend_%020d", now.UnixMilli()),
+		TimestampUnixMs: now.UnixMilli(),
+		TotalDiskBytes:  rep.TotalBytes,
+		UnlinkedFDs:     telemetry.CountUnlinkedProcFDs(),
+		RepoCount:       len(m.Repos()),
+	}
+	for _, db := range rep.Databases {
+		sample.TotalTCABytes += db.ColumnAssetsBytes
+		sample.TotalTCACount += db.ColumnAssetSegmentFiles
+		sample.UnknownColumnSegments += db.UnknownColumnSegments
+	}
+	if err := m.control.RecordStorageTrend(sample); err != nil {
+		return false, err
+	}
+	m.lastStorageTrend = now
+	return true, nil
+}
+
+// StorageHistory returns hourly fleet storage trend samples over the last days
+// (default 30, capped at 30 days / 720 samples), ordered ascending by timestamp.
+func (m *MultiDaemon) StorageHistory(days int) []telemetry.StorageTrendSample {
+	if m == nil || m.control == nil {
+		return nil
+	}
+	if days <= 0 {
+		days = storageTrendMaxHistoryDays
+	}
+	if days > storageTrendMaxHistoryDays {
+		days = storageTrendMaxHistoryDays
+	}
+	limit := days * 24
+	if limit > storageTrendMaxSamples {
+		limit = storageTrendMaxSamples
+	}
+	since := time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour)
+	samples, err := m.control.ListStorageTrends(since, limit)
+	if err != nil {
+		return nil
+	}
+	return samples
+}
+
 func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 	ticker := time.NewTicker(1 * time.Hour)
 	defer ticker.Stop()
@@ -1228,6 +1359,12 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 		m.maintainGlobalMemory(ctx)
 		if doPrune {
 			lastPrune = now
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if _, err := m.sampleStorageTrendIfDue(ctx, now); err != nil && ctx.Err() == nil {
+			m.logf("[telemetry] record storage trend failed: %v", err)
 		}
 		if ctx.Err() != nil {
 			return

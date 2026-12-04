@@ -923,6 +923,10 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 			backfillQueue = []string{}
 		}
 		hygiene := h.cachedStorageHygieneStaleWhileRevalidate()
+		storageHistory := h.md.StorageHistory(30)
+		if storageHistory == nil {
+			storageHistory = []telemetry.StorageTrendSample{}
+		}
 		ocrRuntime := buildOCRRuntimeStatus(localembed.DefaultManager().Status(), st.Summaries)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"generated_at":      now.Format(time.RFC3339),
@@ -953,6 +957,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 			"recent_events":     recentEvents,
 			"storage_warnings":  hygiene.Warnings,
 			"storage_hygiene":   hygiene,
+			"storage_history":   storageHistory,
 		})
 		return
 	}
@@ -1025,6 +1030,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		"recent_events":     recentEvents,
 		"storage_warnings":  hygiene.Warnings,
 		"storage_hygiene":   hygiene,
+		"storage_history":   []telemetry.StorageTrendSample{},
 	})
 }
 
