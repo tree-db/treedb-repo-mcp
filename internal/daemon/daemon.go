@@ -244,6 +244,7 @@ type Daemon struct {
 	lastGitError       string
 	lastRepoError      string
 	lastGitHubError    string
+	ghRateLogUntil     time.Time
 
 	storageMu          sync.Mutex
 	storageCacheValid  bool
@@ -1310,6 +1311,24 @@ func (d *Daemon) runGitHubPollTick(ctx context.Context) {
 	})
 	d.syncMu.Unlock()
 	if err != nil {
+		if errors.Is(err, ingest.ErrGitHubRateLimitReserve) {
+			var rlErr *ingest.GitHubRateLimitError
+			resetAt := d.now().Add(5 * time.Minute)
+			if errors.As(err, &rlErr) && !rlErr.ResetAt.IsZero() {
+				resetAt = rlErr.ResetAt
+			}
+			d.stateMu.Lock()
+			shouldLog := d.ghRateLogUntil.IsZero() || !d.now().Before(d.ghRateLogUntil)
+			if shouldLog {
+				d.ghRateLogUntil = resetAt
+			}
+			d.stateMu.Unlock()
+			if shouldLog && ctx.Err() == nil {
+				d.logf("[daemon] github poll deferred (rate limit reserve): %v", err)
+			}
+			// Do not flip repo health to error while pausing for shared GraphQL reserve.
+			return
+		}
 		if ctx.Err() == nil {
 			d.logf("[daemon] github poll error: %v", err)
 		}

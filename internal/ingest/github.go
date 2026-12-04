@@ -12,13 +12,66 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
-const defaultGitHubGraphQLEndpoint = "https://api.github.com/graphql"
+const (
+	defaultGitHubGraphQLEndpoint = "https://api.github.com/graphql"
+
+	// Default two-tier GitHub GraphQL rate-limit reserves (out of 5,000/hr):
+	// cold full-repo backfills pause at 1,500 remaining so incremental polls and
+	// interactive agents (gh CLI, watch_ci.py, codex_review_gate.py) never starve;
+	// incremental polls pause at 500 remaining so interactive agents always have
+	// headroom on a shared token.
+	defaultGitHubBackfillRateReserve    = 1500
+	defaultGitHubIncrementalRateReserve = 500
+)
+
+// ErrGitHubRateLimitReserve is returned when GitHubClient pauses GraphQL calls
+// because remaining quota hit the configured reserve floor (or was exhausted).
+var ErrGitHubRateLimitReserve = errors.New("github graphql rate limit reserve reached")
+
+// GitHubRateLimitError describes a rate-limit pause or exhaustion with its reset window.
+type GitHubRateLimitError struct {
+	Remaining int
+	Reserve   int
+	ResetAt   time.Time
+	Backfill  bool
+	Reason    string
+}
+
+func (e *GitHubRateLimitError) Error() string {
+	tier := "incremental"
+	if e.Backfill {
+		tier = "backfill"
+	}
+	if !e.ResetAt.IsZero() {
+		return fmt.Sprintf("%s (%s tier: remaining=%d reserve=%d reset=%s)",
+			ErrGitHubRateLimitReserve, tier, e.Remaining, e.Reserve, e.ResetAt.UTC().Format(time.RFC3339))
+	}
+	if e.Reason != "" {
+		return fmt.Sprintf("%s (%s tier: %s)", ErrGitHubRateLimitReserve, tier, e.Reason)
+	}
+	return fmt.Sprintf("%s (%s tier: remaining=%d reserve=%d)", ErrGitHubRateLimitReserve, tier, e.Remaining, e.Reserve)
+}
+
+func (e *GitHubRateLimitError) Unwrap() error { return ErrGitHubRateLimitReserve }
+
+type githubSyncTierCtxKey struct{}
+
+func withGitHubSyncTier(ctx context.Context, backfill bool) context.Context {
+	return context.WithValue(ctx, githubSyncTierCtxKey{}, backfill)
+}
+
+func isGitHubBackfillCtx(ctx context.Context) bool {
+	v, _ := ctx.Value(githubSyncTierCtxKey{}).(bool)
+	return v
+}
 
 // GitHubItem represents one GitHub Issue or Pull Request together with its
 // comments, reviews, review thread comments, labels, and (for PRs) changed files.
@@ -76,6 +129,148 @@ type GitHubClient struct {
 	Token      string
 	HTTPClient *http.Client
 	Logf       func(format string, args ...any)
+
+	// BackfillRateReserve pauses cold full-history syncs when GraphQL remaining
+	// points drop to or below this floor (0 uses default 1500; <0 disables).
+	BackfillRateReserve int
+	// IncrementalRateReserve pauses incremental polls when GraphQL remaining
+	// points drop to or below this floor (0 uses default 500; <0 disables).
+	IncrementalRateReserve int
+
+	rateMu        sync.Mutex
+	rateObserved  bool
+	rateRemaining int
+	rateResetAt   time.Time
+	nowFn         func() time.Time
+}
+
+func parseEnvRateReserve(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return fallback
+	}
+	return n
+}
+
+func (c *GitHubClient) now() time.Time {
+	if c != nil && c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
+}
+
+func (c *GitHubClient) reserveForTier(backfill bool) int {
+	if backfill {
+		if c.BackfillRateReserve < 0 {
+			return 0
+		}
+		if c.BackfillRateReserve > 0 {
+			return c.BackfillRateReserve
+		}
+		return defaultGitHubBackfillRateReserve
+	}
+	if c.IncrementalRateReserve < 0 {
+		return 0
+	}
+	if c.IncrementalRateReserve > 0 {
+		return c.IncrementalRateReserve
+	}
+	return defaultGitHubIncrementalRateReserve
+}
+
+func (c *GitHubClient) checkRateLimitReserve(backfill bool) error {
+	reserve := c.reserveForTier(backfill)
+	now := c.now()
+	c.rateMu.Lock()
+	defer c.rateMu.Unlock()
+	if !c.rateObserved {
+		return nil
+	}
+	if !c.rateResetAt.IsZero() && !now.Before(c.rateResetAt) {
+		// Reset window elapsed; allow a fresh probe to refresh quota.
+		c.rateObserved = false
+		return nil
+	}
+	if c.rateRemaining <= 0 || (reserve > 0 && c.rateRemaining <= reserve) {
+		return &GitHubRateLimitError{
+			Remaining: c.rateRemaining,
+			Reserve:   reserve,
+			ResetAt:   c.rateResetAt,
+			Backfill:  backfill,
+		}
+	}
+	return nil
+}
+
+func (c *GitHubClient) observeRateHeaders(hdr http.Header) {
+	if hdr == nil {
+		return
+	}
+	var hasRem, hasReset bool
+	var rem int
+	var resetAt time.Time
+	if raw := strings.TrimSpace(hdr.Get("X-RateLimit-Remaining")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			rem = n
+			hasRem = true
+		}
+	}
+	if raw := strings.TrimSpace(hdr.Get("X-RateLimit-Reset")); raw != "" {
+		if sec, err := strconv.ParseInt(raw, 10, 64); err == nil && sec > 0 {
+			resetAt = time.Unix(sec, 0).UTC()
+			hasReset = true
+		}
+	}
+	if !hasRem && !hasReset {
+		return
+	}
+	c.rateMu.Lock()
+	if hasRem {
+		c.rateRemaining = rem
+		c.rateObserved = true
+	}
+	if hasReset {
+		c.rateResetAt = resetAt
+	} else if hasRem && c.rateResetAt.IsZero() {
+		c.rateResetAt = c.now().Add(time.Minute)
+	}
+	c.rateMu.Unlock()
+}
+
+func (c *GitHubClient) observeRateRemaining(remaining int) {
+	if remaining < 0 {
+		return
+	}
+	c.rateMu.Lock()
+	c.rateRemaining = remaining
+	c.rateObserved = true
+	if c.rateResetAt.IsZero() || !c.now().Before(c.rateResetAt) {
+		c.rateResetAt = c.now().Add(5 * time.Minute)
+	}
+	c.rateMu.Unlock()
+}
+
+func (c *GitHubClient) markRateExhausted(hdr http.Header, backfill bool, reason string) error {
+	c.observeRateHeaders(hdr)
+	c.rateMu.Lock()
+	c.rateRemaining = 0
+	c.rateObserved = true
+	if c.rateResetAt.IsZero() || !c.now().Before(c.rateResetAt) {
+		c.rateResetAt = c.now().Add(5 * time.Minute)
+	}
+	resetAt := c.rateResetAt
+	c.rateMu.Unlock()
+	return &GitHubRateLimitError{
+		Remaining: 0,
+		Reserve:   c.reserveForTier(backfill),
+		ResetAt:   resetAt,
+		Backfill:  backfill,
+		Reason:    reason,
+	}
 }
 
 // NewGitHubClient creates a client using GITHUB_TOKEN, GH_TOKEN, or `gh auth token`.
@@ -103,6 +298,8 @@ func NewGitHubClient(endpoint string) (*GitHubClient, error) {
 		HTTPClient: &http.Client{
 			Timeout: 45 * time.Second,
 		},
+		BackfillRateReserve:    parseEnvRateReserve("TREEDB_GITHUB_BACKFILL_RATE_RESERVE", defaultGitHubBackfillRateReserve),
+		IncrementalRateReserve: parseEnvRateReserve("TREEDB_GITHUB_INCREMENTAL_RATE_RESERVE", defaultGitHubIncrementalRateReserve),
 	}, nil
 }
 
@@ -123,6 +320,10 @@ type graphQLError struct {
 }
 
 func (c *GitHubClient) doGraphQL(ctx context.Context, query string, vars map[string]any, decodeData func(data []byte) error, stats *GitHubSyncStats) error {
+	backfill := isGitHubBackfillCtx(ctx)
+	if err := c.checkRateLimitReserve(backfill); err != nil {
+		return err
+	}
 	payload, err := jsoncodec.Marshal(graphQLRequest{Query: query, Variables: vars})
 	if err != nil {
 		return err
@@ -130,6 +331,9 @@ func (c *GitHubClient) doGraphQL(ctx context.Context, query string, vars map[str
 	var lastErr error
 	for attempt := 0; attempt < 5; attempt++ {
 		if attempt > 0 {
+			if err := c.checkRateLimitReserve(backfill); err != nil {
+				return err
+			}
 			backoff := time.Duration(attempt*attempt) * time.Second
 			if backoff > 20*time.Second {
 				backoff = 20 * time.Second
@@ -157,16 +361,20 @@ func (c *GitHubClient) doGraphQL(ctx context.Context, query string, vars map[str
 			lastErr = err
 			continue
 		}
+		c.observeRateHeaders(resp.Header)
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 		_ = resp.Body.Close()
 		if readErr != nil {
 			lastErr = readErr
 			continue
 		}
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden || resp.StatusCode >= 500 {
-			if resp.StatusCode == http.StatusForbidden && !strings.Contains(strings.ToLower(string(body)), "rate limit") {
-				return fmt.Errorf("github graphql HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-			}
+		if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(string(body)), "rate limit")) {
+			return c.markRateExhausted(resp.Header, backfill, strings.TrimSpace(string(body)))
+		}
+		if resp.StatusCode == http.StatusForbidden {
+			return fmt.Errorf("github graphql HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		if resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("github graphql HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 			continue
 		}
@@ -181,7 +389,10 @@ func (c *GitHubClient) doGraphQL(ctx context.Context, query string, vars map[str
 		}
 		if len(env.Errors) > 0 {
 			msg := env.Errors[0].Message
-			if strings.Contains(strings.ToLower(msg), "rate limit") || strings.Contains(strings.ToLower(msg), "timeout") {
+			if strings.Contains(strings.ToLower(msg), "rate limit") {
+				return c.markRateExhausted(resp.Header, backfill, msg)
+			}
+			if strings.Contains(strings.ToLower(msg), "timeout") {
 				lastErr = fmt.Errorf("github graphql error: %s", msg)
 				continue
 			}
@@ -504,10 +715,10 @@ func (c *GitHubClient) FetchUpdatedSince(
 		return stats, fmt.Errorf("invalid github repo %q (want owner/name)", repoSlug)
 	}
 
-	if err := c.fetchIssues(ctx, owner, name, sinceIssue, onBatch, &stats); err != nil {
+	if err := c.fetchIssues(withGitHubSyncTier(ctx, sinceIssue.IsZero()), owner, name, sinceIssue, onBatch, &stats); err != nil {
 		return stats, err
 	}
-	if err := c.fetchPRs(ctx, owner, name, sincePR, onBatch, &stats); err != nil {
+	if err := c.fetchPRs(withGitHubSyncTier(ctx, sincePR.IsZero()), owner, name, sincePR, onBatch, &stats); err != nil {
 		return stats, err
 	}
 	return stats, nil
@@ -528,6 +739,9 @@ func (c *GitHubClient) fetchIssues(ctx context.Context, owner, name string, sinc
 		}
 		stats.GraphQLCostTotal += resp.RateLimit.Cost
 		stats.RateRemaining = resp.RateLimit.Remaining
+		if resp.RateLimit.Cost > 0 || resp.RateLimit.Remaining > 0 {
+			c.observeRateRemaining(resp.RateLimit.Remaining)
+		}
 
 		batch := make([]GitHubItem, 0, len(resp.Nodes))
 		reachedWatermark := false
@@ -617,6 +831,9 @@ func (c *GitHubClient) fetchPRs(ctx context.Context, owner, name string, since t
 		}
 		stats.GraphQLCostTotal += resp.RateLimit.Cost
 		stats.RateRemaining = resp.RateLimit.Remaining
+		if resp.RateLimit.Cost > 0 || resp.RateLimit.Remaining > 0 {
+			c.observeRateRemaining(resp.RateLimit.Remaining)
+		}
 
 		batch := make([]GitHubItem, 0, len(resp.Nodes))
 		reachedWatermark := false
