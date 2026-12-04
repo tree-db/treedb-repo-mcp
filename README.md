@@ -72,6 +72,11 @@ treedb-repo-mcp query --pack snissn/treedb-repo-mcp --target code "PackPhysicalS
 treedb-repo-mcp query --pack snissn/treedb-repo-mcp --target symbol --defs-only "VerifyPack"
 treedb-repo-mcp status --pack snissn/treedb-repo-mcp
 
+# Try pre-built public zero-server HTTP Range document packs (zero clone, zero local .log/.tca segments)
+treedb-repo-mcp query --pack snissn/treedb-repo-mcp@treedb-pack-ietf-rfcs --remote-range "HTTP conditional validator If-Range 206 Partial Content"
+treedb-repo-mcp query --pack snissn/treedb-repo-mcp@treedb-pack-arxiv-classics --remote-range "scaled dot-product attention multi-head transformer"
+treedb-repo-mcp mcp --pack snissn/treedb-repo-mcp@treedb-pack-arxiv-classics --remote-range --profile=docs
+
 # Pre-fetch into the local pack cache or inspect / prune cached generations
 treedb-repo-mcp fetch snissn/treedb-repo-mcp@treedb-index-latest
 treedb-repo-mcp cache ls

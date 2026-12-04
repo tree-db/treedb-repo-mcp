@@ -1,0 +1,75 @@
+name: Publish Public TreeDB Packs
+
+on:
+  workflow_dispatch:
+    inputs:
+      packs:
+        description: "Space-separated packs to build (ietf-rfcs arxiv-classics)"
+        required: false
+        default: "ietf-rfcs arxiv-classics"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install poppler-utils for PDF text extraction
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils
+
+      - name: Build treedb-repo-mcp (CGO_ENABLED=0)
+        run: |
+          CGO_ENABLED=0 GOWORK=off go build -trimpath -o ./treedb-repo-mcp ./cmd/treedb-repo-mcp
+
+      - name: Build and verify public HTTP Range packs
+        env:
+          TREEDB_BIN: ./treedb-repo-mcp
+          OUT_DIR: ./dist/public-packs
+          PACKS: ${{ github.event.inputs.packs || 'ietf-rfcs arxiv-classics' }}
+          ARCHIVE_SUFFIX: r${{ github.run_id }}-${{ github.run_attempt }}
+        run: sh scripts/build_public_packs.sh
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACKS: ${{ github.event.inputs.packs || 'ietf-rfcs arxiv-classics' }}
+        run: |
+          for p in $PACKS; do
+            tag="treedb-pack-${p}"
+            dir="./dist/public-packs/${tag}"
+            if [ ! -d "$dir" ]; then
+              echo "Skipping missing dir $dir"
+              continue
+            fi
+            if ! gh release view "$tag" >/dev/null 2>&1; then
+              gh release create "$tag" \
+                --latest=false \
+                --title "$tag" \
+                --notes "Pre-built zero-server HTTP Range TreeDB pack for $p. Query without cloning via: treedb-repo-mcp query --pack snissn/treedb-repo-mcp@${tag} --remote-range \"<query>\""
+            fi
+            # Upload immutable generation archive & segment assets first so live
+            # readers never see a manifest pointing at not-yet-uploaded files.
+            gen_assets=""
+            for f in "$dir"/*; do
+              base=$(basename "$f")
+              case "$base" in
+                treedb-index-manifest.json|treedb-index.sha256) continue ;;
+              esac
+              gen_assets="$gen_assets $f"
+            done
+            if [ -n "$gen_assets" ]; then
+              # shellcheck disable=SC2086
+              gh release upload "$tag" $gen_assets --clobber
+            fi
+            # Atomically flip the manifest & checksum sidecar last.
+            gh release upload "$tag" "$dir/treedb-index-manifest.json" "$dir/treedb-index.sha256" --clobber
+          done

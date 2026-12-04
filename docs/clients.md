@@ -158,6 +158,11 @@ claude mcp add --transport stdio papers -- \
   treedb-repo-mcp mcp --dir /path/to/pdfs --data-dir /path/to/treedb-papers-data --profile=docs
 
 # Zero-clone portable PDF pack (local unpacked pack dir or published owner/repo)
+# Try pre-built public zero-server HTTP Range packs (no clone, no full download):
+claude mcp add --transport stdio rfcs -- \
+  treedb-repo-mcp mcp --pack snissn/treedb-repo-mcp@treedb-pack-ietf-rfcs --remote-range --profile=docs
+claude mcp add --transport stdio arxiv-classics -- \
+  treedb-repo-mcp mcp --pack snissn/treedb-repo-mcp@treedb-pack-arxiv-classics --remote-range --profile=docs
 claude mcp add --transport stdio papers-pack -- \
   treedb-repo-mcp mcp --pack /path/to/unpacked-pack --profile=docs
 ```

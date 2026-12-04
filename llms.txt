@@ -48,6 +48,13 @@ cd treedb-repo-mcp
 go build -o ~/.local/bin/treedb-repo-mcp ./cmd/treedb-repo-mcp
 ```
 
+# One-shot zero-clone public HTTP Range document packs (no clone, tiny meta download + on-demand Range reads):
+#   treedb-pack-ietf-rfcs      (10 canonical IETF HTTP/QUIC/TLS/WebSocket/X.509 RFCs, ~53 KiB meta archive)
+#   treedb-pack-arxiv-classics (8 classic ML/IR/systems arXiv PDFs, ~25 KiB meta archive)
+treedb-repo-mcp query --pack snissn/treedb-repo-mcp@treedb-pack-ietf-rfcs --remote-range "HTTP conditional validator If-Range 206 Partial Content"
+treedb-repo-mcp query --pack snissn/treedb-repo-mcp@treedb-pack-arxiv-classics --remote-range "scaled dot-product attention multi-head transformer"
+treedb-repo-mcp mcp --pack snissn/treedb-repo-mcp@treedb-pack-arxiv-classics --remote-range --profile=docs
+
 ## Multi-Repo Setup (`repos.toml`)
 
 Default registry path: `~/.config/treedb-mcp/repos.toml`.
