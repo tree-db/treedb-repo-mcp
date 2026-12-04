@@ -747,6 +747,45 @@ func TestStorageHygieneTimeoutReturnsCompletedDBsWithoutBlocking(t *testing.T) {
 	}
 }
 
+func TestDashboardStaleWhileRevalidateDoesNotBlockOnSlowStorageHygieneScan(t *testing.T) {
+	releaseBlocked := make(chan struct{})
+	defer close(releaseBlocked)
+
+	h := New(nil)
+	h.hygieneTTL = 10 * time.Millisecond
+	h.hygieneScanTimeout = 5 * time.Second
+	h.hygieneTasksHook = func(_ []hygieneScanTask) []hygieneScanTask {
+		return []hygieneScanTask{{
+			target: "slow-syncing-repo",
+			run: func(context.Context) telemetry.DBStorageHygiene {
+				<-releaseBlocked
+				return telemetry.DBStorageHygiene{Target: "slow-syncing-repo", TotalBytes: 999}
+			},
+		}}
+	}
+
+	// Seed an expired cache entry so stale-while-revalidate must return it
+	// immediately and refresh asynchronously without blocking the caller.
+	prevReport := telemetry.AggregateStorageHygiene(telemetry.DBStorageHygiene{
+		Target:     "cached-repo",
+		TotalBytes: 4242,
+	})
+	h.hygieneCache.Store(&storageHygieneCacheEntry{
+		report:    prevReport,
+		expiresAt: time.Now().Add(-time.Second),
+	})
+
+	start := time.Now()
+	got := h.cachedStorageHygieneStaleWhileRevalidate()
+	elapsed := time.Since(start)
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("cachedStorageHygieneStaleWhileRevalidate blocked for %v, want < 200ms", elapsed)
+	}
+	if got == nil || got.TotalBytes != 4242 {
+		t.Fatalf("expected stale cached report (TotalBytes=4242), got %+v", got)
+	}
+}
+
 func TestDashboardCorpusStatsOCRRuntimeAndLoopbackMountGuard(t *testing.T) {
 	tmp := t.TempDir()
 	corpusDir := filepath.Join(tmp, "papers")

@@ -1034,6 +1034,11 @@ func (d *Daemon) setGitHubSyncResult(err error, changed bool) {
 	defer d.stateMu.Unlock()
 	d.lastGitHubSync = time.Now().UTC()
 	if err != nil {
+		if errors.Is(err, ingest.ErrGitHubRateLimitReserve) {
+			// Pausing for the shared GraphQL reserve is healthy backpressure,
+			// not a broken repository.
+			return
+		}
 		d.lastGitHubError = err.Error()
 		d.storageGen++
 		return

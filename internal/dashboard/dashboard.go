@@ -58,10 +58,11 @@ type Handler struct {
 	hygieneCache        atomic.Pointer[storageHygieneCacheEntry]
 	hygieneGen          atomic.Uint64
 	hygieneTTL          time.Duration
-	hygieneScanTimeout  time.Duration
-	hygieneRetryBackoff time.Duration
-	hygieneRefreshCount atomic.Int64 // observability & unit test counter
-	hygieneTasksHook    func([]hygieneScanTask) []hygieneScanTask
+	hygieneScanTimeout     time.Duration
+	hygieneRetryBackoff    time.Duration
+	hygieneRefreshCount    atomic.Int64 // observability & unit test counter
+	hygieneAsyncRefreshing atomic.Bool
+	hygieneTasksHook       func([]hygieneScanTask) []hygieneScanTask
 }
 
 // New creates a dashboard HTTP handler backed by a multi-repo daemon.
@@ -89,6 +90,27 @@ func NewStandalone(memSvc *memory.Service, coordSvc *coord.Service) *Handler {
 func (h *Handler) invalidateStorageHygieneCache() {
 	h.hygieneGen.Add(1)
 	h.hygieneCache.Store(nil)
+}
+
+// cachedStorageHygieneStaleWhileRevalidate returns the latest cached storage
+// hygiene report immediately (never blocking /api/dashboard on slow DB scans
+// while repos are actively indexing) and triggers at most one background
+// refresh goroutine whenever the cache is cold or expired.
+func (h *Handler) cachedStorageHygieneStaleWhileRevalidate() *telemetry.StorageHygieneReport {
+	entry := h.hygieneCache.Load()
+	if entry != nil && time.Now().Before(entry.expiresAt) {
+		return entry.report
+	}
+	if h.hygieneAsyncRefreshing.CompareAndSwap(false, true) {
+		go func() {
+			defer h.hygieneAsyncRefreshing.Store(false)
+			_ = h.cachedStorageHygiene(context.Background(), false)
+		}()
+	}
+	if entry != nil && entry.report != nil {
+		return entry.report
+	}
+	return telemetry.AggregateStorageHygiene()
 }
 
 func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *telemetry.StorageHygieneReport {
@@ -900,7 +922,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		if backfillQueue == nil {
 			backfillQueue = []string{}
 		}
-		hygiene := h.cachedStorageHygiene(r.Context(), false)
+		hygiene := h.cachedStorageHygieneStaleWhileRevalidate()
 		ocrRuntime := buildOCRRuntimeStatus(localembed.DefaultManager().Status(), st.Summaries)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"generated_at":      now.Format(time.RFC3339),
@@ -972,7 +994,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		backfillQueue = []string{}
 	}
 
-	hygiene := h.cachedStorageHygiene(r.Context(), false)
+	hygiene := h.cachedStorageHygieneStaleWhileRevalidate()
 	ocrRuntime := buildOCRRuntimeStatus(localembed.DefaultManager().Status(), nil)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"generated_at":      now.Format(time.RFC3339),
