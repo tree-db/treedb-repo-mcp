@@ -206,6 +206,15 @@ type OutlineNode struct {
 	Page  int    `json:"page"`  // 1-based physical page number
 }
 
+// CaptionAnchor represents a deterministic figure or table caption anchor on a
+// 1-based document page for O(1) outline surfacing and contextual embeddings.
+type CaptionAnchor struct {
+	Kind  string `json:"kind"`
+	Label string `json:"label"`
+	Text  string `json:"text"`
+	Page  int    `json:"page"`
+}
+
 // PageComplexity summarizes per-page layout/image complexity heuristics used
 // to trigger selective OCR on complex pages.
 type PageComplexity struct {

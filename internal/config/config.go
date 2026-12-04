@@ -442,7 +442,7 @@ func (c Config) EffectiveIndexRichDocs() bool {
 // document extraction and chunking settings so changing page/byte caps or
 // chunk sizing re-indexes only rich-doc files without touching code files.
 func (c Config) RichDocExtractConfigFingerprint() string {
-	return fmt.Sprintf("richdoc:v1:p%d:b%d:c%d:%d",
+	return fmt.Sprintf("richdoc:v2:p%d:b%d:c%d:%d",
 		c.EffectivePDFMaxPages(),
 		c.EffectivePDFMaxExtractedBytes(),
 		c.EffectivePDFChunkSizeRunes(),
@@ -730,7 +730,7 @@ func (c Config) ChunkConfigFingerprint() string {
 	if !c.EffectiveIndexPDFs() {
 		return base
 	}
-	return fmt.Sprintf("%s|pdf:v2:%d:%d", base, c.EffectivePDFChunkSizeRunes(), c.EffectivePDFChunkOverlapRunes())
+	return fmt.Sprintf("%s|pdf:v3:%d:%d", base, c.EffectivePDFChunkSizeRunes(), c.EffectivePDFChunkOverlapRunes())
 }
 
 func (c Config) IsBotLogin(login string) bool {

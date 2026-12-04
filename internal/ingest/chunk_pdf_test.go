@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/snissn/gomap/TreeDB/collections/chunking"
 
@@ -990,5 +991,208 @@ func TestChunkExtractedPDFPhase35Regressions(t *testing.T) {
 		"[3] J. Aasi et al., Classical Quantum Gravity 32, 074001 (2015).\n"
 	if !looksLikeBibliographyChunk(prlBibChunk) {
 		t.Fatalf("real PRL bibliography chunk must still be classified as bibliography")
+	}
+}
+
+func TestExtractCaptionAnchorsAndOutlineSurfacing(t *testing.T) {
+	longDesc := strings.Repeat("αβγδε ", 50) // 300 runes (> 240 rune cap)
+	pages := []extract.ExtractedPage{
+		{
+			PageNum: 1,
+			Text: strings.Join([]string{
+				"# 1 Introduction",
+				"As shown in Figure 2, we reduce write amplification across leaf pages.",
+				"Please see Table 1 for details on the baseline configuration.",
+				"Figure 2, we also measured tail latency under steady load.",
+				"Table 1 for details on memory usage.",
+				"Figure 2 shows that throughput scales linearly.",
+				"Figure 99",
+				"Figure 2: Attention mechanism architecture across encoder layers",
+				"Fig. 2. Duplicate repeat on the same page should be deduplicated",
+				"Table 1 Benchmark comparison across storage engines",
+				"```go",
+				"Figure 7: Fake caption inside fenced code block",
+				"```",
+			}, "\n"),
+		},
+		{
+			PageNum: 2,
+			Text: strings.Join([]string{
+				"# 2 Design",
+				"Fig. 3a. Throughput scaling across worker pools",
+				"FIG. 4 — Memory layout of leaf pages",
+				"Figure 2: Continued view on page two stays distinct by page",
+			}, "\n"),
+		},
+		{
+			PageNum: 3,
+			Text: strings.Join([]string{
+				"# 3 Appendix",
+				"Figure A.1 - Appendix proof diagram",
+				"TABLE S2: Supplementary ablation results",
+				"**Figure 5:** End-to-end latency histogram",
+				"Figure 6: " + longDesc,
+			}, "\n"),
+		},
+		{
+			PageNum: 4,
+			Text: strings.Join([]string{
+				"# 4 HTML Normalized Captions",
+				"Figure: Copy-on-write page allocation pipeline",
+				"Figure: Copy-on-write page allocation pipeline",
+				"Table: Throughput comparison across storage engines",
+				"Figure: Write-ahead log recovery diagram",
+			}, "\n"),
+		},
+	}
+
+	got := ExtractCaptionAnchors(pages)
+	want := []extract.CaptionAnchor{
+		{Kind: "figure", Label: "Figure 2", Text: "Attention mechanism architecture across encoder layers", Page: 1},
+		{Kind: "table", Label: "Table 1", Text: "Benchmark comparison across storage engines", Page: 1},
+		{Kind: "figure", Label: "Figure 3a", Text: "Throughput scaling across worker pools", Page: 2},
+		{Kind: "figure", Label: "Figure 4", Text: "Memory layout of leaf pages", Page: 2},
+		{Kind: "figure", Label: "Figure 2", Text: "Continued view on page two stays distinct by page", Page: 2},
+		{Kind: "figure", Label: "Figure A.1", Text: "Appendix proof diagram", Page: 3},
+		{Kind: "table", Label: "Table S2", Text: "Supplementary ablation results", Page: 3},
+		{Kind: "figure", Label: "Figure 5", Text: "End-to-end latency histogram", Page: 3},
+		{Kind: "figure", Label: "Figure 6", Text: "", Page: 3}, // checked for rune length <= 240 below
+		{Kind: "figure", Label: "Figure", Text: "Copy-on-write page allocation pipeline", Page: 4},
+		{Kind: "table", Label: "Table", Text: "Throughput comparison across storage engines", Page: 4},
+		{Kind: "figure", Label: "Figure", Text: "Write-ahead log recovery diagram", Page: 4},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ExtractCaptionAnchors returned %d captions, want %d:\n%+v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i].Kind != want[i].Kind || got[i].Label != want[i].Label || got[i].Page != want[i].Page {
+			t.Fatalf("caption[%d] = %+v, want kind=%q label=%q page=%d", i, got[i], want[i].Kind, want[i].Label, want[i].Page)
+		}
+		if want[i].Label == "Figure 6" {
+			rc := utf8.RuneCountInString(got[i].Text)
+			if rc == 0 || rc > 240 || !utf8.ValidString(got[i].Text) {
+				t.Fatalf("Figure 6 text must be valid UTF-8 with 1..240 runes, got %d runes (%q)", rc, got[i].Text)
+			}
+			continue
+		}
+		if got[i].Text != want[i].Text {
+			t.Fatalf("caption[%d].Text = %q, want %q", i, got[i].Text, want[i].Text)
+		}
+	}
+
+	// Cap at 256 captions per document while preserving document order.
+	var manyLines []string
+	for i := 1; i <= 300; i++ {
+		manyLines = append(manyLines, fmt.Sprintf("Figure %d: Synthetic caption number %d", i, i))
+	}
+	capped := ExtractCaptionAnchors([]extract.ExtractedPage{{PageNum: 1, Text: strings.Join(manyLines, "\n")}})
+	if len(capped) != 256 {
+		t.Fatalf("expected 256 caption cap, got %d", len(capped))
+	}
+	if capped[0].Label != "Figure 1" || capped[255].Label != "Figure 256" {
+		t.Fatalf("caption cap broke document order: first=%+v last=%+v", capped[0], capped[255])
+	}
+
+	// ChunkStructuredDocument persists Captions on DocOutlineRecord and appends bounded
+	// page-local Captions header ONLY to EmbedText without mutating raw chunk Body.
+	doc := &extract.ExtractedDoc{
+		Title:            "Caption Anchor Paper",
+		Author:           "Ada Lovelace",
+		PageCount:        len(pages),
+		ExtractorVersion: "mock-v1",
+		Pages:            pages,
+	}
+	cfg := config.Config{
+		PDFChunkSizeRunes:    1500,
+		PDFChunkOverlapRunes: 120,
+	}
+	res, err := ChunkStructuredDocument("papers/captions.pdf", "papers/captions.pdf", doc, cfg)
+	if err != nil {
+		t.Fatalf("ChunkStructuredDocument: %v", err)
+	}
+	if len(res.Outline.Captions) != len(want) {
+		t.Fatalf("DocOutlineRecord.Captions len=%d, want %d", len(res.Outline.Captions), len(want))
+	}
+
+	// Round-trip DocOutlineRecord with Captions via DecodeDocOutlineRecord.
+	encoded, err := jsoncodec.Marshal(res.Outline)
+	if err != nil {
+		t.Fatalf("jsoncodec.Marshal(Outline): %v", err)
+	}
+	var decoded DocOutlineRecord
+	if err := DecodeDocOutlineRecord(encoded, &decoded); err != nil {
+		t.Fatalf("DecodeDocOutlineRecord: %v", err)
+	}
+	if len(decoded.Captions) != len(res.Outline.Captions) {
+		t.Fatalf("decoded Captions len=%d, want %d", len(decoded.Captions), len(res.Outline.Captions))
+	}
+	for i := range res.Outline.Captions {
+		if decoded.Captions[i] != res.Outline.Captions[i] {
+			t.Fatalf("decoded.Captions[%d] = %+v, want %+v", i, decoded.Captions[i], res.Outline.Captions[i])
+		}
+	}
+
+	// Backward compatibility: legacy DocOutlineRecord JSON without "captions" decodes cleanly.
+	legacyJSON := []byte(`{"path":"legacy.pdf","doc_title":"Legacy","page_count":1,"pages":[{"page_num":1,"chunk_ids":["c0"]}]}`)
+	var legacyDecoded DocOutlineRecord
+	if err := DecodeDocOutlineRecord(legacyJSON, &legacyDecoded); err != nil {
+		t.Fatalf("DecodeDocOutlineRecord(legacy): %v", err)
+	}
+	if len(legacyDecoded.Captions) != 0 || legacyDecoded.DocTitle != "Legacy" {
+		t.Fatalf("unexpected legacy decode: %+v", legacyDecoded)
+	}
+
+	// Verify page-local EmbedText caption header (<= 240 runes) and immutable Body.
+	checkedPage1 := false
+	checkedPage3 := false
+	for _, ch := range res.Chunks {
+		if strings.Contains(ch.Chunk.Text, "Captions: ") {
+			t.Fatalf("raw chunk Body must NEVER be mutated with Captions header:\n%s", ch.Chunk.Text)
+		}
+		embedStr := string(ch.EmbedText)
+		var capLine string
+		for _, ln := range strings.Split(embedStr, "\n") {
+			if strings.HasPrefix(ln, "Captions: ") {
+				if capLine != "" {
+					t.Fatalf("expected single Captions line in EmbedText, got multiple:\n%s", embedStr)
+				}
+				capLine = ln
+			}
+		}
+		if capLine != "" && utf8.RuneCountInString(capLine) > 240 {
+			t.Fatalf("Captions header line exceeded 240 runes (%d): %q", utf8.RuneCountInString(capLine), capLine)
+		}
+		if ch.StartPage == 1 && ch.EndPage == 1 {
+			checkedPage1 = true
+			if !strings.Contains(capLine, "Figure 2: Attention mechanism architecture") || !strings.Contains(capLine, "Table 1: Benchmark comparison") {
+				t.Fatalf("page 1 EmbedText missing page-local captions: %q\nfull EmbedText:\n%s", capLine, embedStr)
+			}
+			if strings.Contains(capLine, "Figure A.1") || strings.Contains(capLine, "Table S2") {
+				t.Fatalf("page 1 EmbedText leaked page 3 captions: %q", capLine)
+			}
+		}
+		if ch.StartPage == 3 && ch.EndPage == 3 {
+			checkedPage3 = true
+			if !strings.Contains(capLine, "Figure A.1: Appendix proof diagram") || !strings.Contains(capLine, "Table S2: Supplementary ablation results") {
+				t.Fatalf("page 3 EmbedText missing page-local captions: %q", capLine)
+			}
+			if strings.Contains(capLine, "Benchmark comparison") {
+				t.Fatalf("page 3 EmbedText leaked page 1 captions: %q", capLine)
+			}
+		}
+	}
+	if !checkedPage1 || !checkedPage3 {
+		t.Fatalf("expected chunks covering page 1 (%v) and page 3 (%v)", checkedPage1, checkedPage3)
+	}
+
+	// Verify ChunkConfigFingerprint bumps PDF to |pdf:v3: while leaving code fingerprint unchanged.
+	codeCfg := config.Config{ChunkSizeRunes: 3000, ChunkOverlapRunes: 300}
+	if gotFP := codeCfg.ChunkConfigFingerprint(); gotFP != "v2|start|snap:3000:300" {
+		t.Fatalf("code-only ChunkConfigFingerprint = %q, want v2|start|snap:3000:300", gotFP)
+	}
+	pdfCfg := config.Config{ChunkSizeRunes: 3000, ChunkOverlapRunes: 300}
+	pdfCfg.SetIndexPDFs(true)
+	if gotFP := pdfCfg.ChunkConfigFingerprint(); gotFP != "v2|start|snap:3000:300|pdf:v3:1500:220" {
+		t.Fatalf("PDF-enabled ChunkConfigFingerprint = %q, want v2|start|snap:3000:300|pdf:v3:1500:220", gotFP)
 	}
 }

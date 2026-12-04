@@ -2812,13 +2812,14 @@ type PageChunkSummary struct {
 // DocOutlineView is the O(1) PDF table-of-contents and page-map summary served
 // directly from TreeDB's doc_outlines collection.
 type DocOutlineView struct {
-	DocTitle         string                `json:"doc_title,omitempty"`
-	DocAuthor        string                `json:"doc_author,omitempty"`
-	PageCount        int                   `json:"page_count"`
-	ExtractorVersion string                `json:"extractor_version,omitempty"`
-	ComplexPages     []int                 `json:"complex_pages,omitempty"`
-	Outline          []extract.OutlineNode `json:"outline,omitempty"`
-	Pages            []PageChunkSummary    `json:"pages,omitempty"`
+	DocTitle         string                  `json:"doc_title,omitempty"`
+	DocAuthor        string                  `json:"doc_author,omitempty"`
+	PageCount        int                     `json:"page_count"`
+	ExtractorVersion string                  `json:"extractor_version,omitempty"`
+	ComplexPages     []int                   `json:"complex_pages,omitempty"`
+	Outline          []extract.OutlineNode   `json:"outline,omitempty"`
+	Captions         []extract.CaptionAnchor `json:"captions,omitempty"`
+	Pages            []PageChunkSummary      `json:"pages,omitempty"`
 }
 
 // FileContextOptions configures GetFileContextWithOptions for both code files
@@ -3671,6 +3672,11 @@ func buildDocOutlineView(rec *storedDocOutline) (*DocOutlineView, []int) {
 	sort.Ints(complexPages)
 	outlineNodes := make([]extract.OutlineNode, len(rec.Outline))
 	copy(outlineNodes, rec.Outline)
+	var captions []extract.CaptionAnchor
+	if len(rec.Captions) > 0 {
+		captions = make([]extract.CaptionAnchor, len(rec.Captions))
+		copy(captions, rec.Captions)
+	}
 	return &DocOutlineView{
 		DocTitle:         rec.DocTitle,
 		DocAuthor:        rec.DocAuthor,
@@ -3678,8 +3684,25 @@ func buildDocOutlineView(rec *storedDocOutline) (*DocOutlineView, []int) {
 		ExtractorVersion: rec.ExtractorVersion,
 		ComplexPages:     complexPages,
 		Outline:          outlineNodes,
+		Captions:         captions,
 		Pages:            pages,
 	}, complexPages
+}
+
+// appendPDFCaptionHint appends a concise diagnostic hint suggesting visual page
+// inspection strictly for PDF documents that have extracted caption anchors.
+func appendPDFCaptionHint(resp *FileContextResponse) {
+	if resp == nil || resp.Outline == nil || len(resp.Outline.Captions) == 0 || !isPDFPath(resp.Path) {
+		return
+	}
+	firstPage := resp.Outline.Captions[0].Page
+	if firstPage <= 0 {
+		firstPage = 1
+	}
+	resp.Notes = appendUniqueNotes(resp.Notes, fmt.Sprintf(
+		"found %d figure/table caption anchor(s); inspect rendered visuals via get_file_context(start_page=%d, end_page=%d, include_image=true)",
+		len(resp.Outline.Captions), firstPage, firstPage,
+	))
 }
 
 // selectChunkIDsForPageRange extracts the exact deduplicated chunk IDs covering
@@ -3873,6 +3896,7 @@ func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContext
 			// Pure outline request without page/line/chunk/full args: O(1) read, zero chunk fetches.
 			if opts.Outline && !hasExplicitPage && !hasExplicitLine && !hasExplicitOrdinal && !opts.Full {
 				resp.Outline = outlineView
+				appendPDFCaptionHint(&resp)
 				return finalizeRef(resp)
 			}
 
@@ -3880,6 +3904,7 @@ func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContext
 			smartDefault := !opts.Outline && !hasExplicitPage && !hasExplicitLine && !hasExplicitOrdinal && !opts.Full
 			if opts.Outline || smartDefault {
 				resp.Outline = outlineView
+				appendPDFCaptionHint(&resp)
 			}
 
 			if smartDefault || hasExplicitPage {
@@ -4008,6 +4033,7 @@ func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContext
 		}
 		if savedOutline != nil {
 			resp.Outline = savedOutline
+			appendPDFCaptionHint(&resp)
 		}
 		if savedPageCount > 0 && resp.PageCount == 0 {
 			resp.PageCount = savedPageCount
@@ -4047,6 +4073,7 @@ func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContext
 	resp.Path = resolvedPath
 	resp.Status = "indexed"
 	resp.Chunks = chunks
+	appendPDFCaptionHint(&resp)
 	if len(chunks) == 0 {
 		resp.Detail = "file is indexed but no chunks match the requested ordinal or line range"
 	}

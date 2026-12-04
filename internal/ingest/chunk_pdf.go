@@ -32,14 +32,15 @@ type PageChunkMap struct {
 // DocOutlineRecord is persisted in TreeDB's doc_outlines collection (TemplateV1)
 // keyed by store.EncodeParentID(normPath).
 type DocOutlineRecord struct {
-	Path             string                `json:"path"`
-	DocTitle         string                `json:"doc_title,omitempty"`
-	DocAuthor        string                `json:"doc_author,omitempty"`
-	PageCount        int                   `json:"page_count"`
-	ExtractorVersion string                `json:"extractor_version,omitempty"`
-	ComplexPages     []int                 `json:"complex_pages,omitempty"`
-	Outline          []extract.OutlineNode `json:"outline,omitempty"`
-	Pages            []PageChunkMap        `json:"pages,omitempty"`
+	Path             string                  `json:"path"`
+	DocTitle         string                  `json:"doc_title,omitempty"`
+	DocAuthor        string                  `json:"doc_author,omitempty"`
+	PageCount        int                     `json:"page_count"`
+	ExtractorVersion string                  `json:"extractor_version,omitempty"`
+	ComplexPages     []int                   `json:"complex_pages,omitempty"`
+	Outline          []extract.OutlineNode   `json:"outline,omitempty"`
+	Captions         []extract.CaptionAnchor `json:"captions,omitempty"`
+	Pages            []PageChunkMap          `json:"pages,omitempty"`
 }
 
 // DecodeDocOutlineRecord decodes a persisted DocOutlineRecord JSON document
@@ -102,6 +103,37 @@ func DecodeDocOutlineRecord(data []byte, out *DocOutlineRecord) error {
 					return nErr
 				}
 				out.Outline = append(out.Outline, node)
+				return nil
+			})
+		case "captions":
+			if dt == jsonparser.Null {
+				return nil
+			}
+			if dt != jsonparser.Array {
+				return fmt.Errorf("expected captions array, got %s", dt)
+			}
+			err = jsoncodec.DecodeArray(val, func(elem []byte, elemType jsonparser.ValueType) error {
+				if elemType != jsonparser.Object {
+					return fmt.Errorf("expected caption anchor object, got %s", elemType)
+				}
+				var ca extract.CaptionAnchor
+				if cErr := jsoncodec.DecodeObject(elem, func(k, v []byte, vdt jsonparser.ValueType) error {
+					var fErr error
+					switch string(k) {
+					case "kind":
+						ca.Kind, fErr = jsoncodec.String(v, vdt, &scratch)
+					case "label":
+						ca.Label, fErr = jsoncodec.String(v, vdt, &scratch)
+					case "text":
+						ca.Text, fErr = jsoncodec.String(v, vdt, &scratch)
+					case "page":
+						ca.Page, fErr = jsoncodec.Int(v, vdt)
+					}
+					return fErr
+				}); cErr != nil {
+					return cErr
+				}
+				out.Captions = append(out.Captions, ca)
 				return nil
 			})
 		case "pages":
@@ -330,6 +362,15 @@ func ChunkStructuredDocument(parentID, normPath string, doc *extract.ExtractedDo
 		}
 	}
 
+	captions := ExtractCaptionAnchors(doc.Pages)
+	var captionsByPage map[int][]extract.CaptionAnchor
+	if len(captions) > 0 {
+		captionsByPage = make(map[int][]extract.CaptionAnchor)
+		for _, c := range captions {
+			captionsByPage[c.Page] = append(captionsByPage[c.Page], c)
+		}
+	}
+
 	outChunks := make([]PDFChunk, 0, len(rawChunks))
 	for _, fc := range rawChunks {
 		ch := fc.Chunk
@@ -395,7 +436,15 @@ func ChunkStructuredDocument(parentID, normPath string, doc *extract.ExtractedDo
 
 		bodySanitized := sanitizeUTF8(ch.Text)
 		ch.Text = bodySanitized
-		embedText := formatPDFEmbedTextWithTableContext(title, author, heading, startPage, endPage, bodySanitized, fc.TableHeader, fc.IsHTMLTable)
+		var pageCaptions []extract.CaptionAnchor
+		if len(captionsByPage) > 0 {
+			for p := startPage; p <= endPage; p++ {
+				if pc := captionsByPage[p]; len(pc) > 0 {
+					pageCaptions = append(pageCaptions, pc...)
+				}
+			}
+		}
+		embedText := formatPDFEmbedTextWithTableContext(title, author, heading, startPage, endPage, bodySanitized, fc.TableHeader, fc.IsHTMLTable, pageCaptions)
 
 		outChunks = append(outChunks, PDFChunk{
 			Chunk:        ch,
@@ -431,6 +480,7 @@ func ChunkStructuredDocument(parentID, normPath string, doc *extract.ExtractedDo
 			ExtractorVersion: doc.ExtractorVersion,
 			ComplexPages:     complexPages,
 			Outline:          outlineCopy,
+			Captions:         captions,
 			Pages:            pageMaps,
 		},
 	}, nil
@@ -960,10 +1010,10 @@ func stripHTMLTagsCompact(s string) string {
 // FormatPDFEmbedText builds the contextualized embedding input for a PDF chunk:
 // "Title | Author | Section | Pages pX-pY\n\n<flattened body>".
 func FormatPDFEmbedText(title, author, section string, startPage, endPage int, body string) []byte {
-	return formatPDFEmbedTextWithTableContext(title, author, section, startPage, endPage, body, "", false)
+	return formatPDFEmbedTextWithTableContext(title, author, section, startPage, endPage, body, "", false, nil)
 }
 
-func formatPDFEmbedTextWithTableContext(title, author, section string, startPage, endPage int, body, tableHeader string, isHTMLTable bool) []byte {
+func formatPDFEmbedTextWithTableContext(title, author, section string, startPage, endPage int, body, tableHeader string, isHTMLTable bool, captions []extract.CaptionAnchor) []byte {
 	var headerParts []string
 	if t := strings.TrimSpace(sanitizeUTF8(title)); t != "" {
 		headerParts = append(headerParts, t)
@@ -993,6 +1043,13 @@ func formatPDFEmbedTextWithTableContext(title, author, section string, startPage
 		flatBody = strings.TrimSpace(FlattenHTMLTablesForEmbed(sanitizedBody))
 	}
 	header := strings.Join(headerParts, " | ")
+	if captionLine := formatCaptionsEmbedHeader(captions, startPage, endPage); captionLine != "" {
+		if header != "" {
+			header += "\n" + captionLine
+		} else {
+			header = captionLine
+		}
+	}
 	if header == "" {
 		return []byte(flatBody)
 	}
@@ -1000,6 +1057,465 @@ func formatPDFEmbedTextWithTableContext(title, author, section string, startPage
 		return []byte(header)
 	}
 	return []byte(header + "\n\n" + flatBody)
+}
+
+const (
+	maxCaptionsPerDoc          = 256
+	maxCaptionTextRunes        = 240
+	maxCaptionEmbedHeaderRunes = 240
+)
+
+type captionDedupeKey struct {
+	kind      string
+	label     string
+	page      int
+	extraText string
+}
+
+// ExtractCaptionAnchors performs a single-pass O(N) deterministic scan over
+// extracted document pages to locate line-start figure and table captions
+// (numbered/sub-numbered PDF/academic captions as well as normalized HTML
+// "Figure: ..." / "Table: ..." caption lines). Bare mid-sentence references
+// are strictly rejected. Results preserve document order, deduplicate by
+// (kind, canonical_label, page), and cap at 256 captions per document.
+func ExtractCaptionAnchors(pages []extract.ExtractedPage) []extract.CaptionAnchor {
+	if len(pages) == 0 {
+		return nil
+	}
+	var out []extract.CaptionAnchor
+	seen := make(map[captionDedupeKey]struct{})
+
+	for i, p := range pages {
+		pageNum := p.PageNum
+		if pageNum <= 0 {
+			pageNum = i + 1
+		}
+		text := p.Text
+		if text == "" {
+			continue
+		}
+		inFence := false
+		var fenceChar byte
+		fenceLen := 0
+		for off := 0; off < len(text); {
+			nl := strings.IndexByte(text[off:], '\n')
+			var line string
+			if nl < 0 {
+				line = text[off:]
+				off = len(text)
+			} else {
+				line = text[off : off+nl]
+				off += nl + 1
+			}
+			if inFence {
+				if isFenceCloseLine(line, fenceChar, fenceLen) {
+					inFence = false
+					fenceChar = 0
+					fenceLen = 0
+				}
+				continue
+			}
+			if ch, n, ok := isFenceOpenLine(line); ok {
+				inFence = true
+				fenceChar = ch
+				fenceLen = n
+				continue
+			}
+			kind, label, capText, numbered, ok := parseCaptionAnchorLine(line)
+			if !ok {
+				continue
+			}
+			key := captionDedupeKey{
+				kind:  kind,
+				label: strings.ToLower(label),
+				page:  pageNum,
+			}
+			if !numbered {
+				key.extraText = strings.ToLower(capText)
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, extract.CaptionAnchor{
+				Kind:  kind,
+				Label: label,
+				Text:  capText,
+				Page:  pageNum,
+			})
+			if len(out) >= maxCaptionsPerDoc {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+func formatCaptionsEmbedHeader(captions []extract.CaptionAnchor, startPage, endPage int) string {
+	if len(captions) == 0 {
+		return ""
+	}
+	if startPage > 0 && endPage < startPage {
+		endPage = startPage
+	}
+	const prefix = "Captions: "
+	var b strings.Builder
+	usedRunes := len(prefix)
+	written := 0
+	for _, c := range captions {
+		if startPage > 0 && (c.Page < startPage || c.Page > endPage) {
+			continue
+		}
+		lbl := strings.Join(strings.Fields(sanitizeUTF8(c.Label)), " ")
+		txt := strings.Join(strings.Fields(sanitizeUTF8(c.Text)), " ")
+		var entry string
+		switch {
+		case lbl != "" && txt != "":
+			entry = lbl + ": " + txt
+		case lbl != "":
+			entry = lbl
+		case txt != "":
+			entry = txt
+		default:
+			continue
+		}
+		sepRunes := 0
+		if written > 0 {
+			sepRunes = 3 // " | "
+		}
+		rem := maxCaptionEmbedHeaderRunes - usedRunes - sepRunes
+		if rem <= 0 {
+			break
+		}
+		rc := utf8.RuneCountInString(entry)
+		if rc <= rem {
+			if written == 0 {
+				b.WriteString(prefix)
+			} else {
+				b.WriteString(" | ")
+			}
+			b.WriteString(entry)
+			usedRunes += sepRunes + rc
+			written++
+		} else {
+			frag := truncateCaptionRunes(entry, rem)
+			if frag != "" {
+				if written == 0 {
+					b.WriteString(prefix)
+				} else {
+					b.WriteString(" | ")
+				}
+				b.WriteString(frag)
+				written++
+			}
+			break
+		}
+	}
+	if written == 0 {
+		return ""
+	}
+	return b.String()
+}
+
+func parseCaptionAnchorLine(line string) (kind, label, text string, numbered, ok bool) {
+	trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	if len(trimmed) < 6 {
+		return "", "", "", false, false
+	}
+
+	emph := ""
+	rest := trimmed
+	switch {
+	case strings.HasPrefix(rest, "**"):
+		emph = "**"
+		rest = rest[2:]
+	case strings.HasPrefix(rest, "__"):
+		emph = "__"
+		rest = rest[2:]
+	case strings.HasPrefix(rest, "*"):
+		emph = "*"
+		rest = rest[1:]
+	case strings.HasPrefix(rest, "_"):
+		emph = "_"
+		rest = rest[1:]
+	}
+	rest = strings.TrimLeft(rest, " \t")
+
+	var canonPrefix string
+	var afterKw string
+	var isAbbrevFig bool
+	var allowUnnumbered bool
+
+	switch {
+	case hasASCIIFoldPrefix(rest, "figure"):
+		afterKw = rest[len("figure"):]
+		kind = "figure"
+		canonPrefix = "Figure"
+		allowUnnumbered = true
+	case hasASCIIFoldPrefix(rest, "fig."):
+		afterKw = rest[len("fig."):]
+		kind = "figure"
+		canonPrefix = "Figure"
+		isAbbrevFig = true
+	case hasASCIIFoldPrefix(rest, "fig"):
+		afterKw = rest[len("fig"):]
+		kind = "figure"
+		canonPrefix = "Figure"
+	case hasASCIIFoldPrefix(rest, "table"):
+		afterKw = rest[len("table"):]
+		kind = "table"
+		canonPrefix = "Table"
+		allowUnnumbered = true
+	default:
+		return "", "", "", false, false
+	}
+	if afterKw == "" {
+		return "", "", "", false, false
+	}
+
+	emphClosed := false
+	// Branch A: Normalized HTML caption "Figure: ..." or "Table: ...".
+	if allowUnnumbered {
+		probe := afterKw
+		closedBeforeColon := false
+		if emph != "" && strings.HasPrefix(probe, emph) {
+			probe = probe[len(emph):]
+			closedBeforeColon = true
+		}
+		if strings.HasPrefix(probe, ":") {
+			descRaw := probe[1:]
+			emphClosed = closedBeforeColon
+			if !emphClosed && emph != "" && strings.HasPrefix(descRaw, emph) {
+				descRaw = descRaw[len(emph):]
+				emphClosed = true
+			}
+			desc := normalizeCaptionText(descRaw, emph, emphClosed)
+			if desc == "" {
+				return "", "", "", false, false
+			}
+			return kind, canonPrefix, desc, false, true
+		}
+	}
+
+	// Branch B: Numbered / sub-numbered caption ("Figure 2", "Fig. 3a", "Figure A.1", "Table S2").
+	if !isAbbrevFig && afterKw[0] != ' ' && afterKw[0] != '\t' {
+		return "", "", "", false, false
+	}
+	numStart := strings.TrimLeft(afterKw, " \t")
+	if numStart == "" {
+		return "", "", "", false, false
+	}
+
+	numTok, afterNum, isRoman, numOK := parseCaptionNumberToken(numStart)
+	if !numOK {
+		return "", "", "", false, false
+	}
+
+	if emph != "" && strings.HasPrefix(afterNum, emph) {
+		afterNum = afterNum[len(emph):]
+		emphClosed = true
+	}
+
+	explicitDelim := false
+	descRaw := ""
+	switch {
+	case strings.HasPrefix(afterNum, ":"):
+		explicitDelim = true
+		descRaw = afterNum[1:]
+	case strings.HasPrefix(afterNum, "."):
+		explicitDelim = true
+		descRaw = afterNum[1:]
+	default:
+		trimmedAfter := strings.TrimLeft(afterNum, " \t")
+		switch {
+		case strings.HasPrefix(trimmedAfter, ":"):
+			explicitDelim = true
+			descRaw = trimmedAfter[1:]
+		case strings.HasPrefix(trimmedAfter, "\u2014"): // em dash —
+			explicitDelim = true
+			descRaw = trimmedAfter[len("\u2014"):]
+		case strings.HasPrefix(trimmedAfter, "\u2013"): // en dash –
+			explicitDelim = true
+			descRaw = trimmedAfter[len("\u2013"):]
+		case strings.HasPrefix(trimmedAfter, "---"):
+			explicitDelim = true
+			descRaw = trimmedAfter[3:]
+		case strings.HasPrefix(trimmedAfter, "--"):
+			explicitDelim = true
+			descRaw = trimmedAfter[2:]
+		case strings.HasPrefix(trimmedAfter, "-"):
+			explicitDelim = true
+			descRaw = trimmedAfter[1:]
+		default:
+			if afterNum == "" || (afterNum[0] != ' ' && afterNum[0] != '\t') {
+				return "", "", "", false, false
+			}
+			descRaw = trimmedAfter
+		}
+	}
+
+	if isRoman && !explicitDelim && len(numTok) == 1 {
+		return "", "", "", false, false
+	}
+
+	if !emphClosed && emph != "" && strings.HasPrefix(descRaw, emph) {
+		descRaw = descRaw[len(emph):]
+		emphClosed = true
+	}
+
+	desc := normalizeCaptionText(descRaw, emph, emphClosed)
+	if desc == "" {
+		return "", "", "", false, false
+	}
+	if !explicitDelim && startsWithCaptionProseRefWord(desc) {
+		return "", "", "", false, false
+	}
+	return kind, canonPrefix + " " + numTok, desc, true, true
+}
+
+func hasASCIIFoldPrefix(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// parseCaptionNumberToken parses numbered and sub-numbered caption identifiers
+// such as "2", "3a", "A.1", "A.1b", "S2", "S1.2", "2.1", "2-1", or uppercase
+// Roman numerals ("I".."XX").
+func parseCaptionNumberToken(s string) (tok, rest string, isRoman, ok bool) {
+	n := len(s)
+	if n == 0 {
+		return "", "", false, false
+	}
+	// 1. Optional single uppercase letter prefix (e.g. "A.1", "S2", "E1").
+	i := 0
+	hasPrefixLetter := false
+	if s[0] >= 'A' && s[0] <= 'Z' {
+		if n >= 2 && s[1] >= '0' && s[1] <= '9' {
+			hasPrefixLetter = true
+			i = 1
+		} else if n >= 3 && (s[1] == '.' || s[1] == '-') && s[2] >= '0' && s[2] <= '9' {
+			hasPrefixLetter = true
+			i = 2
+		}
+	}
+
+	if hasPrefixLetter || (s[0] >= '0' && s[0] <= '9') {
+		segStart := i
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		digits := i - segStart
+		if digits == 0 || digits > 3 {
+			return "", "", false, false
+		}
+		// Optional dotted or hyphenated numeric sub-segments (e.g. ".1", ".2", "-1").
+		for sub := 0; sub < 2 && i+1 < n && (s[i] == '.' || s[i] == '-') && s[i+1] >= '0' && s[i+1] <= '9'; sub++ {
+			i++ // consume '.' or '-'
+			dStart := i
+			for i < n && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+			if i-dStart > 3 {
+				return "", "", false, false
+			}
+		}
+		// Optional single trailing sub-panel letter (e.g. "3a", "A.1b").
+		if i < n && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z')) {
+			next := i + 1
+			if next == n || !isASCIIAlphaNum(s[next]) {
+				i++
+			} else {
+				return "", "", false, false
+			}
+		}
+		if i < n && isASCIIAlphaNum(s[i]) {
+			return "", "", false, false
+		}
+		return s[:i], s[i:], false, true
+	}
+
+	// 2. Uppercase Roman numerals ("I".."XX").
+	j := 0
+	for j < n && (s[j] == 'I' || s[j] == 'V' || s[j] == 'X') && j < 5 {
+		j++
+	}
+	if j > 0 && (j == n || !isASCIIAlphaNum(s[j])) {
+		switch s[:j] {
+		case "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X",
+			"XI", "XII", "XIII", "XIV", "XV", "XVI", "XVII", "XVIII", "XIX", "XX":
+			return s[:j], s[j:], true, true
+		}
+	}
+	return "", "", false, false
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func normalizeCaptionText(raw, emph string, emphClosed bool) string {
+	s := strings.TrimSpace(sanitizeUTF8(raw))
+	if !emphClosed && emph != "" && strings.HasSuffix(s, emph) {
+		s = strings.TrimSpace(strings.TrimSuffix(s, emph))
+	}
+	if s == "" {
+		return ""
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	hasContent := false
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			hasContent = true
+			break
+		}
+	}
+	if !hasContent {
+		return ""
+	}
+	return truncateCaptionRunes(s, maxCaptionTextRunes)
+}
+
+func truncateCaptionRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || s == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return strings.TrimSpace(s)
+	}
+	runes := []rune(s)
+	return strings.TrimSpace(string(runes[:maxRunes]))
+}
+
+func startsWithCaptionProseRefWord(desc string) bool {
+	word := desc
+	if idx := strings.IndexAny(word, " \t.,;:!?()"); idx >= 0 {
+		word = word[:idx]
+	}
+	switch strings.ToLower(word) {
+	case "and", "or", "for", "in", "on", "of", "to", "with", "from", "by", "at", "as",
+		"is", "are", "was", "were", "has", "have", "had", "can", "could", "will", "would",
+		"may", "might", "should", "that", "which", "where", "when", "we", "it", "but",
+		"also", "then", "than", "so", "if", "not", "see", "above", "below", "here",
+		"shows", "show", "illustrates", "illustrate", "presents", "present",
+		"compares", "compare", "summarizes", "summarize", "depicts", "depict",
+		"demonstrates", "demonstrate", "displays", "display", "lists", "list",
+		"reports", "report", "gives", "give", "plots", "plot", "contains", "contain",
+		"provides", "provide":
+		return true
+	default:
+		return false
+	}
 }
 
 func flattenHTMLTableFragmentWithContext(body, tableHeader string) string {

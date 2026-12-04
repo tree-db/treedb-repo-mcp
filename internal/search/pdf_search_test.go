@@ -1322,6 +1322,213 @@ func TestPDFOverlayMaskedPathsOverfetchAccountsForExpandedCap(t *testing.T) {
 	}
 }
 
+func TestExtractCaptionAnchorsAndOutlineSurfacing(t *testing.T) {
+	ctx := context.Background()
+	corpusDir := t.TempDir()
+
+	for _, name := range []string{"captions.pdf", "plain.pdf"} {
+		if err := os.WriteFile(filepath.Join(corpusDir, name), []byte("%PDF-1.7\n%"+name+"\n%%EOF\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	htmlBody := `<!doctype html>
+<html>
+<head><title>Storage Engine HTML Guide</title><meta name="author" content="Grace Hopper"></head>
+<body>
+<h1>Overview</h1>
+<p>As shown in Figure 1, copy-on-write avoids in-place mutation.</p>
+<figure><img src="cow.png"><figcaption>Copy-on-write page allocation pipeline</figcaption></figure>
+<table><caption>Throughput comparison across engines</caption>
+<tr><th>Engine</th><th>Ops/sec</th></tr>
+<tr><td>TreeDB</td><td>240000</td></tr>
+</table>
+</body>
+</html>`
+	if err := os.WriteFile(filepath.Join(corpusDir, "guide.html"), []byte(htmlBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "captions-db")
+	cfg.DisableGitHub = true
+	cfg.SetIndexPDFs(true)
+	cfg.SetIndexRichDocs(true)
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ext := multiPDFMockExtractor{
+		docs: map[string]*extract.ExtractedDoc{
+			"captions.pdf": {
+				Title:            "Distributed Storage Diagrams",
+				Author:           "Barbara Liskov",
+				PageCount:        3,
+				ExtractorVersion: "mock-liteparse-v1",
+				Outline: []extract.OutlineNode{
+					{Title: "Introduction", Level: 1, Page: 1},
+					{Title: "Experiments", Level: 1, Page: 2},
+				},
+				Pages: []extract.ExtractedPage{
+					{
+						PageNum: 1,
+						Text: "# Introduction\n" +
+							"As shown in Figure 2, we evaluate multi-threaded ingestion.\n" +
+							"See Table 1 for details on hardware.\n" +
+							"Figure 1: System architecture of the TreeDB storage engine\n",
+					},
+					{
+						PageNum: 2,
+						Text: "# Experiments\n" +
+							"Fig. 2a. Tail latency comparison across write workloads\n" +
+							"Table S2: Supplementary ablation metrics\n",
+					},
+					{
+						PageNum: 3,
+						Text:    "Figure A.1 — Appendix proof tree for crash recovery\n",
+					},
+				},
+			},
+			"plain.pdf": {
+				Title:            "Plain Text Memo",
+				Author:           "Alan Turing",
+				PageCount:        1,
+				ExtractorVersion: "mock-liteparse-v1",
+				Pages: []extract.ExtractedPage{
+					{
+						PageNum: 1,
+						Text:    "# Summary\nAs shown in Figure 2, no actual captions exist on this page.",
+					},
+				},
+			},
+		},
+	}
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{PDFExtractor: ext}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+
+	// 1. PDF with captions: O(1) outline surfaces Captions and emits PDF-only include_image hint.
+	pdfOut, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:    "captions.pdf",
+		Outline: true,
+	})
+	if err != nil {
+		t.Fatalf("GetFileContextWithOptions captions.pdf outline: %v", err)
+	}
+	if pdfOut.Status != "indexed" || len(pdfOut.Chunks) != 0 || pdfOut.Outline == nil {
+		t.Fatalf("expected O(1) outline-only response for captions.pdf, got %+v", pdfOut)
+	}
+	if len(pdfOut.Outline.Captions) != 4 {
+		t.Fatalf("captions.pdf outline Captions len=%d, want 4: %+v", len(pdfOut.Outline.Captions), pdfOut.Outline.Captions)
+	}
+	if pdfOut.Outline.Captions[0].Kind != "figure" || pdfOut.Outline.Captions[0].Label != "Figure 1" || pdfOut.Outline.Captions[0].Page != 1 {
+		t.Fatalf("unexpected caption[0]: %+v", pdfOut.Outline.Captions[0])
+	}
+	if pdfOut.Outline.Captions[1].Label != "Figure 2a" || pdfOut.Outline.Captions[1].Page != 2 {
+		t.Fatalf("unexpected caption[1]: %+v", pdfOut.Outline.Captions[1])
+	}
+	if pdfOut.Outline.Captions[2].Kind != "table" || pdfOut.Outline.Captions[2].Label != "Table S2" || pdfOut.Outline.Captions[2].Page != 2 {
+		t.Fatalf("unexpected caption[2]: %+v", pdfOut.Outline.Captions[2])
+	}
+	if pdfOut.Outline.Captions[3].Label != "Figure A.1" || pdfOut.Outline.Captions[3].Page != 3 {
+		t.Fatalf("unexpected caption[3]: %+v", pdfOut.Outline.Captions[3])
+	}
+	pdfNotes := strings.Join(pdfOut.Notes, "\n")
+	if !strings.Contains(pdfNotes, "include_image=true") || !strings.Contains(pdfNotes, "start_page=") || !strings.Contains(pdfNotes, "end_page=") {
+		t.Fatalf("expected PDF outline response with captions to emit include_image hint in Notes, got %v", pdfOut.Notes)
+	}
+
+	// 2. PDF without captions: Captions empty and NO include_image hint emitted.
+	plainOut, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:    "plain.pdf",
+		Outline: true,
+	})
+	if err != nil {
+		t.Fatalf("GetFileContextWithOptions plain.pdf outline: %v", err)
+	}
+	if plainOut.Outline == nil || len(plainOut.Outline.Captions) != 0 {
+		t.Fatalf("expected 0 captions for plain.pdf, got %+v", plainOut.Outline)
+	}
+	if strings.Contains(strings.Join(plainOut.Notes, "\n"), "include_image") {
+		t.Fatalf("plain.pdf without captions must NOT emit include_image hint, got %v", plainOut.Notes)
+	}
+
+	// 3. Non-PDF rich doc (guide.html): Captions surfaced in O(1) outline, NEVER emits include_image hint!
+	htmlOut, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:    "guide.html",
+		Outline: true,
+	})
+	if err != nil {
+		t.Fatalf("GetFileContextWithOptions guide.html outline: %v", err)
+	}
+	if htmlOut.Status != "indexed" || len(htmlOut.Chunks) != 0 || htmlOut.Outline == nil {
+		t.Fatalf("expected O(1) outline-only response for guide.html, got %+v", htmlOut)
+	}
+	if len(htmlOut.Outline.Captions) != 2 {
+		t.Fatalf("guide.html outline Captions len=%d, want 2: %+v", len(htmlOut.Outline.Captions), htmlOut.Outline.Captions)
+	}
+	if htmlOut.Outline.Captions[0].Kind != "figure" || !strings.Contains(htmlOut.Outline.Captions[0].Text, "Copy-on-write page allocation pipeline") {
+		t.Fatalf("unexpected guide.html caption[0]: %+v", htmlOut.Outline.Captions[0])
+	}
+	if htmlOut.Outline.Captions[1].Kind != "table" || !strings.Contains(htmlOut.Outline.Captions[1].Text, "Throughput comparison across engines") {
+		t.Fatalf("unexpected guide.html caption[1]: %+v", htmlOut.Outline.Captions[1])
+	}
+	if strings.Contains(strings.Join(htmlOut.Notes, "\n"), "include_image") {
+		t.Fatalf("non-PDF rich doc guide.html must NEVER emit include_image hint, got %v", htmlOut.Notes)
+	}
+
+	// 4. Raw chunk Body fetched via page slice never contains injected Captions: header.
+	sliceResp, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:      "captions.pdf",
+		StartPage: 1,
+		EndPage:   2,
+	})
+	if err != nil || len(sliceResp.Chunks) == 0 {
+		t.Fatalf("GetFileContextWithOptions captions.pdf pages 1..2: err=%v chunks=%d", err, len(sliceResp.Chunks))
+	}
+	for _, ch := range sliceResp.Chunks {
+		if strings.Contains(ch.Body, "Captions: ") {
+			t.Fatalf("stored chunk Body must never contain injected Captions header:\n%s", ch.Body)
+		}
+	}
+
+	// 5. Verify synced fingerprint uses |pdf:v3: and preserves |pdf: for hasIndexedPDFs().
+	syncRec, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok {
+		t.Fatalf("GetSyncState(repo): ok=%v err=%v", ok, err)
+	}
+	if !strings.Contains(syncRec.ChunkConfigFingerprint, "|pdf:v3:") {
+		t.Fatalf("expected ChunkConfigFingerprint to contain |pdf:v3:, got %q", syncRec.ChunkConfigFingerprint)
+	}
+
+	// 6. Legacy doc_outlines JSON without "captions" decodes cleanly with zero hints.
+	legacyRaw := []byte(`{"path":"legacy.pdf","doc_title":"Legacy Paper","page_count":1,"pages":[{"page_num":1,"chunk_ids":["c0"]}]}`)
+	if _, err := doccodec.UpsertJSON(st.DocOutlines, []byte(store.EncodeParentID("legacy.pdf")), legacyRaw); err != nil {
+		t.Fatalf("UpsertJSON legacy doc_outline: %v", err)
+	}
+	legacyOut, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:    "legacy.pdf",
+		Outline: true,
+	})
+	if err != nil {
+		t.Fatalf("GetFileContextWithOptions legacy.pdf outline: %v", err)
+	}
+	if legacyOut.Outline == nil || legacyOut.Outline.DocTitle != "Legacy Paper" || len(legacyOut.Outline.Captions) != 0 {
+		t.Fatalf("unexpected legacy outline response: %+v", legacyOut)
+	}
+	if strings.Contains(strings.Join(legacyOut.Notes, "\n"), "include_image") {
+		t.Fatalf("legacy.pdf without captions must NOT emit include_image hint, got %v", legacyOut.Notes)
+	}
+}
+
 func BenchmarkPDFGetFileContextPageSliceVsFull(b *testing.B) {
 	ctx := context.Background()
 	corpusDir := b.TempDir()

@@ -704,6 +704,7 @@ type storedDocOutline struct {
 	ExtractorVersion string
 	ComplexPages     []int
 	Outline          []extract.OutlineNode
+	Captions         []extract.CaptionAnchor
 	Pages            []storedPageChunkMap
 }
 
@@ -756,6 +757,33 @@ func decodeStoredDocOutline(data []byte, out *storedDocOutline) error {
 						return nErr
 					}
 					out.Outline = append(out.Outline, node)
+					return nil
+				})
+			}
+		case "captions":
+			if dt == jsonparser.Array {
+				err = jsoncodec.DecodeArray(val, func(elem []byte, edt jsonparser.ValueType) error {
+					if edt != jsonparser.Object {
+						return nil
+					}
+					var ca extract.CaptionAnchor
+					if cErr := jsoncodec.DecodeObject(elem, func(k, v []byte, vdt jsonparser.ValueType) error {
+						var fErr error
+						switch string(k) {
+						case "kind":
+							ca.Kind, fErr = jsoncodec.String(v, vdt, &scratch)
+						case "label":
+							ca.Label, fErr = jsoncodec.String(v, vdt, &scratch)
+						case "text":
+							ca.Text, fErr = jsoncodec.String(v, vdt, &scratch)
+						case "page":
+							ca.Page, fErr = jsoncodec.Int(v, vdt)
+						}
+						return fErr
+					}); cErr != nil {
+						return cErr
+					}
+					out.Captions = append(out.Captions, ca)
 					return nil
 				})
 			}
