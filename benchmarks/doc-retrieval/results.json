@@ -1,0 +1,695 @@
+{
+  "benchmark": "mixed-format-doc-retrieval",
+  "version": "1.0",
+  "environment": {
+    "git_sha": "d26ba9dfca916648599a5f19af64fdb4a8ac6f21",
+    "go_version": "go version go1.26.3 darwin/arm64",
+    "python_version": "3.15.2",
+    "os": "Darwin-25.2.0-arm64",
+    "cpu": "Apple M3",
+    "ram_gib": 16.0,
+    "pdf_extractor": "pdftotext"
+  },
+  "corpus": {
+    "total_files": 22,
+    "total_units": 102,
+    "raw_bytes": 95821,
+    "counts_by_ext": {
+      ".docx": 3,
+      ".epub": 2,
+      ".html": 3,
+      ".md": 2,
+      ".pdf": 4,
+      ".pptx": 3,
+      ".tex": 2,
+      ".xlsx": 3
+    },
+    "units_by_ext": {
+      ".docx": 18,
+      ".epub": 10,
+      ".html": 12,
+      ".md": 2,
+      ".pdf": 28,
+      ".pptx": 18,
+      ".tex": 2,
+      ".xlsx": 12
+    }
+  },
+  "treedb": {
+    "cold_sync": {
+      "wall_s": 1.1648,
+      "wall_ms": 1164.8,
+      "peak_rss_bytes": 65798144,
+      "peak_rss_mib": 62.75,
+      "disk_wal_excluded_bytes": 4487917,
+      "disk_total_bytes": 4487917,
+      "disk_to_raw_ratio": 46.84
+    },
+    "unchanged_resync": {
+      "wall_s": 0.2522,
+      "wall_ms": 252.2,
+      "peak_rss_bytes": 63848448,
+      "peak_rss_mib": 60.89
+    },
+    "portable_pack": {
+      "wall_s": 0.2707,
+      "wall_ms": 270.66,
+      "archive_name": "treedb-index-snapshot.tar.zst",
+      "full_archive_bytes": 247522,
+      "unpacked_bytes": 867828,
+      "remote_meta_archive_name": "treedb-index-meta-snapshot.tar.zst",
+      "remote_meta_archive_bytes": 6123,
+      "remote_segment_count": 12,
+      "remote_segment_total_bytes": 331951,
+      "files_indexed": 22,
+      "chunks_indexed": 124,
+      "verify_ok": true,
+      "remote_layout_verified": true
+    },
+    "mcp_docs_profile": {
+      "tool_count": 6,
+      "tools": [
+        "list_repos",
+        "search",
+        "phrase_search",
+        "doc_graph",
+        "get_file_context",
+        "status"
+      ],
+      "tools_list_bytes": 4420,
+      "initialize_ms": 42.95,
+      "tools_list_ms": 0.24
+    },
+    "retrieval": {
+      "ranked_summary": {
+        "count": 20,
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "p50_ms": 1.06,
+        "p95_ms": 3.04
+      },
+      "by_category": {
+        "caption": {
+          "count": 3,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "p50_ms": 1.05,
+          "p95_ms": 1.25
+        },
+        "docx": {
+          "count": 3,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "p50_ms": 1.3,
+          "p95_ms": 1.45
+        },
+        "epub": {
+          "count": 2,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "p50_ms": 0.69,
+          "p95_ms": 1.02
+        },
+        "html": {
+          "count": 2,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "p50_ms": 0.6,
+          "p95_ms": 0.65
+        },
+        "pdf": {
+          "count": 4,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "p50_ms": 1.88,
+          "p95_ms": 8.77
+        },
+        "phrase": {
+          "count": 2,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "p50_ms": 1.28,
+          "p95_ms": 1.34
+        },
+        "pptx": {
+          "count": 2,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "p50_ms": 0.92,
+          "p95_ms": 0.96
+        },
+        "xlsx": {
+          "count": 2,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "p50_ms": 0.9,
+          "p95_ms": 0.96
+        }
+      },
+      "page_ground_truth": {
+        "count": 4,
+        "hit_at_1": 4,
+        "hit_at_5": 4
+      },
+      "caption_ground_truth": {
+        "count": 3,
+        "hit_at_1": 3,
+        "hit_at_5": 3
+      },
+      "outline": {
+        "count": 2,
+        "passed": 2,
+        "p50_ms": 0.8,
+        "queries": [
+          {
+            "id": "q21_outline_pdf_captions",
+            "path": "papers/arxiv_2401_10412_storage_engine.pdf",
+            "latency_ms": 1.56,
+            "page_count": 8,
+            "captions_found": [
+              "Figure 1",
+              "Table 1"
+            ],
+            "doc_ids": [
+              "arxiv:2401.10412"
+            ],
+            "passed": true
+          },
+          {
+            "id": "q22_outline_html_captions",
+            "path": "web/deployment_runbook.html",
+            "latency_ms": 0.03,
+            "page_count": 1,
+            "captions_found": [
+              "Figure 6",
+              "Table 7"
+            ],
+            "doc_ids": [],
+            "passed": true
+          }
+        ]
+      },
+      "doc_graph": {
+        "count": 4,
+        "passed": 4,
+        "p50_ms": 0.26,
+        "queries": [
+          {
+            "id": "q23_graph_summary",
+            "mode": "summary",
+            "latency_ms": 1.8,
+            "passed": true,
+            "total_edges": 47,
+            "top_cited_count": 20
+          },
+          {
+            "id": "q24_graph_citations",
+            "mode": "citations",
+            "latency_ms": 0.44,
+            "passed": true,
+            "targets": [
+              "arxiv:2401.10412",
+              "doi:10.1145/3589201.3589214"
+            ]
+          },
+          {
+            "id": "q25_graph_cited_by",
+            "mode": "cited_by",
+            "latency_ms": 0.07,
+            "passed": true,
+            "sources": [
+              "books/distributed_storage_handbook.epub",
+              "decks/storage_roadmap_h2.pptx",
+              "notes/architecture_overview.md",
+              "papers/arxiv_2405_08821_hybrid_retrieval.pdf",
+              "reports/q3_storage_audit.docx",
+              "spreadsheets/cluster_capacity_2026.xlsx",
+              "tex/appendix_proofs.tex"
+            ]
+          },
+          {
+            "id": "q26_graph_path_multihop",
+            "mode": "path",
+            "latency_ms": 0.08,
+            "passed": true,
+            "hops": 2
+          }
+        ]
+      },
+      "cli_cold_search_p50_ms": 34.85,
+      "ranked_queries": [
+        {
+          "id": "q01_pdf_write_amp",
+          "category": "pdf",
+          "tool": "search",
+          "latency_ms": 9.85,
+          "top_paths": [
+            "papers/arxiv_2401_10412_storage_engine.pdf",
+            "tex/appendix_proofs.tex",
+            "decks/storage_roadmap_h2.pptx"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "page_hit_at_1": true,
+          "page_hit_at_5": true
+        },
+        {
+          "id": "q02_pdf_rrf_chunking",
+          "category": "pdf",
+          "tool": "search",
+          "latency_ms": 2.68,
+          "top_paths": [
+            "papers/arxiv_2405_08821_hybrid_retrieval.pdf",
+            "books/information_retrieval_primer.epub",
+            "decks/retrieval_architecture_review.pptx"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "page_hit_at_1": true,
+          "page_hit_at_5": true
+        },
+        {
+          "id": "q03_pdf_ring_buffer",
+          "category": "pdf",
+          "tool": "search",
+          "latency_ms": 1.07,
+          "top_paths": [
+            "papers/doi_telemetry_protocol.pdf",
+            "reports/incident_postmortem_407.docx",
+            "tex/survey_synthesis.tex"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "page_hit_at_1": true,
+          "page_hit_at_5": true
+        },
+        {
+          "id": "q04_pdf_http_range",
+          "category": "pdf",
+          "tool": "search",
+          "latency_ms": 0.93,
+          "top_paths": [
+            "docs/rfc9110_http_caching.pdf",
+            "web/api_gateway_reference.html",
+            "decks/edge_cache_rollout.pptx"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "page_hit_at_1": true,
+          "page_hit_at_5": true
+        },
+        {
+          "id": "q05_docx_nvme_audit",
+          "category": "docx",
+          "tool": "search",
+          "latency_ms": 1.3,
+          "top_paths": [
+            "reports/q3_storage_audit.docx",
+            "books/distributed_storage_handbook.epub",
+            "papers/arxiv_2401_10412_storage_engine.pdf",
+            "decks/storage_roadmap_h2.pptx"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0
+        },
+        {
+          "id": "q06_docx_postmortem",
+          "category": "docx",
+          "tool": "search",
+          "latency_ms": 1.47,
+          "top_paths": [
+            "reports/incident_postmortem_407.docx",
+            "papers/doi_telemetry_protocol.pdf",
+            "spreadsheets/sla_error_budgets.xlsx"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0
+        },
+        {
+          "id": "q07_docx_mtls_policy",
+          "category": "docx",
+          "tool": "search",
+          "latency_ms": 1.12,
+          "top_paths": [
+            "reports/security_hardening_policy.docx",
+            "notes/release_checklist.md",
+            "web/deployment_runbook.html",
+            "docs/rfc9110_http_caching.pdf"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0
+        },
+        {
+          "id": "q08_xlsx_capacity",
+          "category": "xlsx",
+          "tool": "search",
+          "latency_ms": 0.97,
+          "top_paths": [
+            "spreadsheets/cluster_capacity_2026.xlsx",
+            "spreadsheets/benchmark_matrix.xlsx",
+            "reports/q3_storage_audit.docx",
+            "decks/edge_cache_rollout.pptx"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0
+        },
+        {
+          "id": "q09_xlsx_sla_budget",
+          "category": "xlsx",
+          "tool": "search",
+          "latency_ms": 0.83,
+          "top_paths": [
+            "spreadsheets/sla_error_budgets.xlsx",
+            "web/observability_playbook.html",
+            "decks/edge_cache_rollout.pptx",
+            "papers/doi_telemetry_protocol.pdf"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0
+        },
+        {
+          "id": "q10_pptx_edge_cache",
+          "category": "pptx",
+          "tool": "search",
+          "latency_ms": 0.86,
+          "top_paths": [
+            "decks/edge_cache_rollout.pptx",
+            "docs/rfc9110_http_caching.pdf",
+            "notes/release_checklist.md",
+            "spreadsheets/benchmark_matrix.xlsx"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0
+        },
+        {
+          "id": "q11_pptx_storage_roadmap",
+          "category": "pptx",
+          "tool": "search",
+          "latency_ms": 0.97,
+          "top_paths": [
+            "decks/storage_roadmap_h2.pptx",
+            "papers/arxiv_2401_10412_storage_engine.pdf",
+            "books/distributed_storage_handbook.epub"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0
+        },
+        {
+          "id": "q12_html_blue_green",
+          "category": "html",
+          "tool": "search",
+          "latency_ms": 0.55,
+          "top_paths": [
+            "web/deployment_runbook.html",
+            "notes/release_checklist.md",
+            "papers/doi_telemetry_protocol.pdf"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0
+        },
+        {
+          "id": "q13_html_idempotency",
+          "category": "html",
+          "tool": "search",
+          "latency_ms": 0.66,
+          "top_paths": [
+            "web/api_gateway_reference.html",
+            "spreadsheets/sla_error_budgets.xlsx",
+            "web/observability_playbook.html",
+            "decks/retrieval_architecture_review.pptx"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0
+        },
+        {
+          "id": "q14_epub_shadow_paging",
+          "category": "epub",
+          "tool": "search",
+          "latency_ms": 1.06,
+          "top_paths": [
+            "books/distributed_storage_handbook.epub",
+            "papers/arxiv_2401_10412_storage_engine.pdf",
+            "notes/architecture_overview.md"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0
+        },
+        {
+          "id": "q15_epub_bm25_tuning",
+          "category": "epub",
+          "tool": "search",
+          "latency_ms": 0.32,
+          "top_paths": [
+            "books/information_retrieval_primer.epub",
+            "decks/retrieval_architecture_review.pptx",
+            "papers/arxiv_2405_08821_hybrid_retrieval.pdf"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0
+        },
+        {
+          "id": "q16_caption_pdf_table1",
+          "category": "caption",
+          "tool": "search",
+          "latency_ms": 1.27,
+          "top_paths": [
+            "papers/arxiv_2401_10412_storage_engine.pdf",
+            "reports/q3_storage_audit.docx",
+            "books/information_retrieval_primer.epub",
+            "decks/retrieval_architecture_review.pptx"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "caption_hit_at_1": true,
+          "caption_hit_at_5": true
+        },
+        {
+          "id": "q17_caption_html_fig6",
+          "category": "caption",
+          "tool": "search",
+          "latency_ms": 0.7,
+          "top_paths": [
+            "web/deployment_runbook.html",
+            "notes/release_checklist.md",
+            "papers/doi_telemetry_protocol.pdf",
+            "decks/retrieval_architecture_review.pptx"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "caption_hit_at_1": true,
+          "caption_hit_at_5": true
+        },
+        {
+          "id": "q18_caption_epub_fig7",
+          "category": "caption",
+          "tool": "search",
+          "latency_ms": 1.05,
+          "top_paths": [
+            "books/distributed_storage_handbook.epub",
+            "papers/arxiv_2401_10412_storage_engine.pdf",
+            "reports/incident_postmortem_407.docx",
+            "papers/arxiv_2405_08821_hybrid_retrieval.pdf"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "caption_hit_at_1": true,
+          "caption_hit_at_5": true
+        },
+        {
+          "id": "q19_phrase_pdf_exact",
+          "category": "phrase",
+          "tool": "phrase_search",
+          "latency_ms": 1.35,
+          "top_paths": [
+            "papers/arxiv_2401_10412_storage_engine.pdf"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0
+        },
+        {
+          "id": "q20_phrase_docx_exact",
+          "category": "phrase",
+          "tool": "phrase_search",
+          "latency_ms": 1.21,
+          "top_paths": [
+            "reports/security_hardening_policy.docx"
+          ],
+          "rank": 1,
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0
+        }
+      ]
+    },
+    "remote_range": {
+      "probe_query_count": 5,
+      "cold": {
+        "total_wall_ms": 59.63,
+        "query_p50_ms": 1.44,
+        "query_latencies_ms": [
+          13.04,
+          3.36,
+          0.97,
+          1.44,
+          0.94
+        ],
+        "range_requests": 13,
+        "range_bytes": 331951,
+        "meta_requests": 2,
+        "meta_bytes": 14808,
+        "full_archive_requests": 0
+      },
+      "warm": {
+        "total_wall_ms": 34.69,
+        "query_p50_ms": 1.54,
+        "query_latencies_ms": [
+          9.68,
+          2.29,
+          1.13,
+          1.54,
+          1.03
+        ],
+        "range_requests": 0,
+        "range_bytes": 0,
+        "meta_requests": 1,
+        "meta_bytes": 8685,
+        "full_archive_requests": 0
+      },
+      "local_log_or_tca_files": 0
+    }
+  },
+  "sqlite_fts5_baseline": {
+    "ingest_wall_s": 0.1847,
+    "ingest_wall_ms": 184.75,
+    "ingest_peak_rss_bytes": 37732352,
+    "ingest_peak_rss_mib": 35.98,
+    "db_bytes": 151552,
+    "ranked_summary": {
+      "count": 20,
+      "recall_at_1": 1.0,
+      "recall_at_5": 1.0,
+      "mrr": 1.0,
+      "p50_ms": 0.05,
+      "p95_ms": 0.11
+    },
+    "by_category": {
+      "caption": {
+        "count": 3,
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "p50_ms": 0.09,
+        "p95_ms": 0.1
+      },
+      "docx": {
+        "count": 3,
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "p50_ms": 0.08,
+        "p95_ms": 0.08
+      },
+      "epub": {
+        "count": 2,
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "p50_ms": 0.06,
+        "p95_ms": 0.09
+      },
+      "html": {
+        "count": 2,
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "p50_ms": 0.04,
+        "p95_ms": 0.04
+      },
+      "pdf": {
+        "count": 4,
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "p50_ms": 0.06,
+        "p95_ms": 0.28
+      },
+      "phrase": {
+        "count": 2,
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "p50_ms": 0.02,
+        "p95_ms": 0.02
+      },
+      "pptx": {
+        "count": 2,
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "p50_ms": 0.07,
+        "p95_ms": 0.08
+      },
+      "xlsx": {
+        "count": 2,
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "p50_ms": 0.03,
+        "p95_ms": 0.04
+      }
+    },
+    "unsupported_features": [
+      "O(1) doc_outlines & Figure/Table caption anchors",
+      "doc_graph citation extraction & bounded BFS traversal (summary/citations/cited_by/path)",
+      "Zero-server HTTP Range remote packs (--emit-remote-layout + --remote-range)",
+      "Native MCP stdio/HTTP server with --profile=docs token budget"
+    ]
+  }
+}

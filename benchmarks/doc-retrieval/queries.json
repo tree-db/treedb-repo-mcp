@@ -1,0 +1,209 @@
+{
+  "version": "1.0",
+  "description": "Labeled mixed-format document retrieval, caption anchor, O(1) outline, and citation graph benchmark suite.",
+  "queries": [
+    {
+      "id": "q01_pdf_write_amp",
+      "category": "pdf",
+      "tool": "search",
+      "query": "copy-on-write compaction depth write amplification leaf pages",
+      "expected_paths": ["papers/arxiv_2401_10412_storage_engine.pdf"],
+      "expected_pages": [2, 3, 4]
+    },
+    {
+      "id": "q02_pdf_rrf_chunking",
+      "category": "pdf",
+      "tool": "search",
+      "query": "reciprocal rank fusion small-to-big chunking technical corpora",
+      "expected_paths": ["papers/arxiv_2405_08821_hybrid_retrieval.pdf"],
+      "expected_pages": [3, 4, 5]
+    },
+    {
+      "id": "q03_pdf_ring_buffer",
+      "category": "pdf",
+      "tool": "search",
+      "query": "adaptive telemetry backpressure ring-buffer watermark packet loss",
+      "expected_paths": ["papers/doi_telemetry_protocol.pdf"],
+      "expected_pages": [2, 3, 4]
+    },
+    {
+      "id": "q04_pdf_http_range",
+      "category": "pdf",
+      "tool": "search",
+      "query": "partial content 206 byte range conditional validator if-range",
+      "expected_paths": ["docs/rfc9110_http_caching.pdf"],
+      "expected_pages": [2, 3, 4]
+    },
+    {
+      "id": "q05_docx_nvme_audit",
+      "category": "docx",
+      "tool": "search",
+      "query": "regional NVMe IOPS tail latency audit storage queue depth",
+      "expected_paths": ["reports/q3_storage_audit.docx"]
+    },
+    {
+      "id": "q06_docx_postmortem",
+      "category": "docx",
+      "tool": "search",
+      "query": "failover ring-buffer saturation incident 407 mitigation timeline",
+      "expected_paths": ["reports/incident_postmortem_407.docx"]
+    },
+    {
+      "id": "q07_docx_mtls_policy",
+      "category": "docx",
+      "tool": "search",
+      "query": "zero-trust mTLS certificate rotation intervals hardware security module",
+      "expected_paths": ["reports/security_hardening_policy.docx"]
+    },
+    {
+      "id": "q08_xlsx_capacity",
+      "category": "xlsx",
+      "tool": "search",
+      "query": "quorum_headroom_tb nvme_endurance_dwpd cold_tier_zstd_ratio",
+      "expected_paths": ["spreadsheets/cluster_capacity_2026.xlsx"]
+    },
+    {
+      "id": "q09_xlsx_sla_budget",
+      "category": "xlsx",
+      "tool": "search",
+      "query": "error_budget_minutes burn_rate_threshold escalation_tier_p1",
+      "expected_paths": ["spreadsheets/sla_error_budgets.xlsx"]
+    },
+    {
+      "id": "q10_pptx_edge_cache",
+      "category": "pptx",
+      "tool": "search",
+      "query": "origin shield hit ratio range coalescing canary rollout phases",
+      "expected_paths": ["decks/edge_cache_rollout.pptx"]
+    },
+    {
+      "id": "q11_pptx_storage_roadmap",
+      "category": "pptx",
+      "tool": "search",
+      "query": "leaf-page prefix compression zero-copy mmap snapshots H2 roadmap",
+      "expected_paths": ["decks/storage_roadmap_h2.pptx"]
+    },
+    {
+      "id": "q12_html_blue_green",
+      "category": "html",
+      "tool": "search",
+      "query": "rolling blue-green deployment availability zones circuit-breaker trip thresholds",
+      "expected_paths": ["web/deployment_runbook.html"]
+    },
+    {
+      "id": "q13_html_idempotency",
+      "category": "html",
+      "tool": "search",
+      "query": "idempotency key ledger token-bucket rate limiter burst allowance",
+      "expected_paths": ["web/api_gateway_reference.html"]
+    },
+    {
+      "id": "q14_epub_shadow_paging",
+      "category": "epub",
+      "tool": "search",
+      "query": "merkle anti-entropy repair raft pre-vote copy-on-write shadow paging",
+      "expected_paths": ["books/distributed_storage_handbook.epub"]
+    },
+    {
+      "id": "q15_epub_bm25_tuning",
+      "category": "epub",
+      "tool": "search",
+      "query": "BM25 length normalization hyperparameter sensitivity phrase proximity scoring",
+      "expected_paths": ["books/information_retrieval_primer.epub"]
+    },
+    {
+      "id": "q16_caption_pdf_table1",
+      "category": "caption",
+      "tool": "search",
+      "query": "Table 1 Compaction latency percentiles across B-tree and LSM layouts",
+      "expected_paths": ["papers/arxiv_2401_10412_storage_engine.pdf"],
+      "expected_caption_label": "Table 1"
+    },
+    {
+      "id": "q17_caption_html_fig6",
+      "category": "caption",
+      "tool": "search",
+      "query": "Figure 6 Rolling blue-green deployment state transitions",
+      "expected_paths": ["web/deployment_runbook.html"],
+      "expected_caption_label": "Figure 6"
+    },
+    {
+      "id": "q18_caption_epub_fig7",
+      "category": "caption",
+      "tool": "search",
+      "query": "Figure 7 Copy-on-write shadow paging root pointer swap",
+      "expected_paths": ["books/distributed_storage_handbook.epub"],
+      "expected_caption_label": "Figure 7"
+    },
+    {
+      "id": "q19_phrase_pdf_exact",
+      "category": "phrase",
+      "tool": "phrase_search",
+      "query": "deterministic shadow-page checkpoint commits",
+      "expected_paths": ["papers/arxiv_2401_10412_storage_engine.pdf"]
+    },
+    {
+      "id": "q20_phrase_docx_exact",
+      "category": "phrase",
+      "tool": "phrase_search",
+      "query": "hardware-attested ephemeral workload certificates",
+      "expected_paths": ["reports/security_hardening_policy.docx"]
+    },
+    {
+      "id": "q21_outline_pdf_captions",
+      "category": "outline",
+      "tool": "get_file_context",
+      "path": "papers/arxiv_2401_10412_storage_engine.pdf",
+      "expected_min_pages": 8,
+      "expected_caption_labels": ["Figure 1", "Table 1"],
+      "expected_doc_ids": ["arxiv:2401.10412"]
+    },
+    {
+      "id": "q22_outline_html_captions",
+      "category": "outline",
+      "tool": "get_file_context",
+      "path": "web/deployment_runbook.html",
+      "expected_min_pages": 1,
+      "expected_caption_labels": ["Figure 6", "Table 7"]
+    },
+    {
+      "id": "q23_graph_summary",
+      "category": "doc_graph",
+      "tool": "doc_graph",
+      "mode": "summary",
+      "expected_min_edges": 15
+    },
+    {
+      "id": "q24_graph_citations",
+      "category": "doc_graph",
+      "tool": "doc_graph",
+      "mode": "citations",
+      "path": "papers/arxiv_2405_08821_hybrid_retrieval.pdf",
+      "expected_targets": ["arxiv:2401.10412", "doi:10.1145/3589201.3589214"]
+    },
+    {
+      "id": "q25_graph_cited_by",
+      "category": "doc_graph",
+      "tool": "doc_graph",
+      "mode": "cited_by",
+      "target": "arXiv:2401.10412",
+      "top_k": 20,
+      "expected_sources": [
+        "papers/arxiv_2405_08821_hybrid_retrieval.pdf",
+        "reports/q3_storage_audit.docx",
+        "decks/storage_roadmap_h2.pptx",
+        "books/distributed_storage_handbook.epub"
+      ]
+    },
+    {
+      "id": "q26_graph_path_multihop",
+      "category": "doc_graph",
+      "tool": "doc_graph",
+      "mode": "path",
+      "path": "tex/appendix_proofs.tex",
+      "target_path": "docs/rfc9110_http_caching.pdf",
+      "depth": 4,
+      "expected_min_hops": 2
+    }
+  ]
+}
