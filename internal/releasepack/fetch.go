@@ -144,7 +144,11 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 	if err != nil {
 		return FetchResult{}, err
 	}
-	defer unlock()
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 
 	finish := func(genDir string, cacheHit bool, m Manifest) (FetchResult, error) {
 		res := buildFetchResult(target, genDir, cacheHit, m)
@@ -205,9 +209,47 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 		return FetchResult{}, err
 	}
 
-	rel, err := fetchGitHubRelease(ctx, client, apiBase, target, token)
+	rel, resolvedTarget, fellBack, err := fetchGitHubReleaseWithVPrefixFallback(ctx, client, apiBase, target, token)
 	if err != nil {
 		return FetchResult{}, err
+	}
+	if fellBack {
+		target = resolvedTarget
+		newTargetDir, dirErr := TargetCacheDir(cacheRoot, target)
+		if dirErr != nil {
+			return FetchResult{}, dirErr
+		}
+		unlock()
+		unlock = nil
+		newUnlock, lockErr := acquireTargetLock(ctx, targetLockPath(cacheRoot, target))
+		if lockErr != nil {
+			return FetchResult{}, lockErr
+		}
+		unlock = newUnlock
+		targetDir = newTargetDir
+
+		cachedOK = false
+		cachedPtr = CurrentPointer{}
+		cachedManifest = Manifest{}
+		cachedGenDir = ""
+		if ptr, ptrErr := ReadCurrentPointer(targetDir); ptrErr == nil {
+			if genDir, joinErr := safeJoinUnder(targetDir, ptr.GenerationDir); joinErr == nil {
+				if m, valErr := ValidateGenerationDir(genDir, ptr.ArchiveSHA256); valErr == nil && manifestMatchesTarget(m, target) {
+					cachedOK = true
+					cachedPtr = ptr
+					cachedManifest = m
+					cachedGenDir = genDir
+				}
+			}
+		}
+		if target.Tag != DefaultReleaseTag && !opts.Refresh && cachedOK {
+			if err := checkEmbedFingerprint(cachedManifest, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
+				return FetchResult{}, err
+			}
+			cachedPtr.LastAccessedAt = nowStr
+			_ = WriteCurrentPointer(targetDir, cachedPtr)
+			return finish(cachedGenDir, true, cachedManifest)
+		}
 	}
 
 	manifestURL := rel.assetURL(ManifestFileName, token)
@@ -409,9 +451,19 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 	if err != nil {
 		return FetchResult{}, err
 	}
-	rel, err := fetchGitHubRelease(ctx, client, apiBase, target, token)
+	rel, resolvedTarget, fellBack, err := fetchGitHubReleaseWithVPrefixFallback(ctx, client, apiBase, target, token)
 	if err != nil {
 		return FetchResult{}, err
+	}
+	if fellBack {
+		target = resolvedTarget
+		existingMatchesTarget = hasExisting && manifestMatchesTarget(existingM, target)
+		if target.Tag != DefaultReleaseTag && !opts.Refresh && existingMatchesTarget {
+			if err := checkEmbedFingerprint(existingM, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
+				return FetchResult{}, err
+			}
+			return buildFetchResult(target, destClean, true, existingM), nil
+		}
 	}
 
 	manifestURL := rel.assetURL(ManifestFileName, token)
@@ -690,6 +742,61 @@ func shouldAttachBearerToken(rawURL, apiBase string) (bool, error) {
 func destInstallLockPath(absDest string) string {
 	sum := sha256.Sum256([]byte(absDest))
 	return filepath.Join(filepath.Dir(absDest), ".treedb-pack-into-"+hex.EncodeToString(sum[:8])+".lock")
+}
+
+// toggleVPrefixTag toggles a leading "v" on an explicit version tag (or on the
+// final segment of a submodule version tag such as "sub/1.2.3" <-> "sub/v1.2.3").
+// Non-version tags and DefaultReleaseTag return ("", false).
+func toggleVPrefixTag(tag string) (string, bool) {
+	t := strings.TrimSpace(tag)
+	if t == "" || t == DefaultReleaseTag {
+		return "", false
+	}
+	prefix := ""
+	seg := t
+	if idx := strings.LastIndexByte(t, '/'); idx >= 0 {
+		prefix = t[:idx+1]
+		seg = t[idx+1:]
+	}
+	if len(seg) >= 2 && seg[0] == 'v' && seg[1] >= '0' && seg[1] <= '9' {
+		return prefix + seg[1:], true
+	}
+	if len(seg) >= 1 && seg[0] >= '0' && seg[0] <= '9' {
+		return prefix + "v" + seg, true
+	}
+	return "", false
+}
+
+// fetchGitHubReleaseWithVPrefixFallback fetches the GitHub Release for target.
+// If an explicit version tag (not DefaultReleaseTag) returns HTTP 404
+// (ErrPackNotFound), it retries ONCE with the toggled v-prefix tag
+// (e.g. "1.2.3" <-> "v1.2.3") and returns the updated PackTarget so manifest
+// validation and cache receipts stay consistent. Non-404 errors (403, 500,
+// transport errors, checksum/verification failures) never trigger fallback.
+func fetchGitHubReleaseWithVPrefixFallback(ctx context.Context, client *http.Client, apiBase string, target PackTarget, token string) (ghReleasePayload, PackTarget, bool, error) {
+	rel, err := fetchGitHubRelease(ctx, client, apiBase, target, token)
+	if err == nil {
+		return rel, target, false, nil
+	}
+	if !errors.Is(err, ErrPackNotFound) {
+		return ghReleasePayload{}, target, false, err
+	}
+	altTag, ok := toggleVPrefixTag(target.Tag)
+	if !ok {
+		return ghReleasePayload{}, target, false, err
+	}
+	altTarget, parseErr := ParsePackTarget(target.Repo, altTag)
+	if parseErr != nil {
+		return ghReleasePayload{}, target, false, err
+	}
+	altRel, altErr := fetchGitHubRelease(ctx, client, apiBase, altTarget, token)
+	if altErr != nil {
+		if errors.Is(altErr, ErrPackNotFound) {
+			return ghReleasePayload{}, target, false, err
+		}
+		return ghReleasePayload{}, target, false, altErr
+	}
+	return altRel, altTarget, true, nil
 }
 
 func fetchGitHubRelease(ctx context.Context, client *http.Client, apiBase string, target PackTarget, token string) (ghReleasePayload, error) {

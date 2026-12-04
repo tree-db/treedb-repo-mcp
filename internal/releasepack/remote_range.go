@@ -562,9 +562,12 @@ func fetchRemoteRangeFromGitHubRelease(ctx context.Context, spec string, opts Fe
 		return FetchRemoteRangeResult{}, err
 	}
 
-	rel, err := fetchGitHubRelease(ctx, client, apiBase, target, token)
+	rel, resolvedTarget, fellBack, err := fetchGitHubReleaseWithVPrefixFallback(ctx, client, apiBase, target, token)
 	if err != nil {
 		return FetchRemoteRangeResult{}, err
+	}
+	if fellBack {
+		target = resolvedTarget
 	}
 	manifestURL := rel.assetURL(ManifestFileName, token)
 	if manifestURL == "" {
