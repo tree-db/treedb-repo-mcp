@@ -41,7 +41,7 @@ func runSetup(args []string) error {
 	httpURL := fs.String("url", "", "Optional Streamable HTTP MCP URL (e.g. http://192.168.0.185:7337/mcp); omit for local stdio auto-start")
 	cfgPath := fs.String("config", "~/.config/treedb-mcp/repos.toml", "Multi-repo registry path passed to stdio `treedb-repo-mcp mcp --config`")
 	noDirective := fs.Bool("no-directive", false, "Skip adding the TreeDB MCP directive to GEMINI.md / AGENTS.md / CLAUDE.md / Cursor rules")
-	noSkills := fs.Bool("no-skills", false, "Skip installing bundled treedb-repo-mcp-search & treedb-agent-memory skills")
+	noSkills := fs.Bool("no-skills", false, "Skip installing bundled treedb-repo-mcp-search, treedb-agent-memory & treedb-doc-corpus skills")
 	forceSkills := fs.Bool("force-skills", false, "Overwrite existing user-customized SKILL.md files with bundled TreeDB skills")
 	dryRun := fs.Bool("dry-run", false, "Print planned configuration changes without writing files")
 	if err := fs.Parse(args); err != nil {

@@ -61,6 +61,13 @@ type RepoSummary struct {
 	EmbeddingChunksDone  int      `json:"embedding_chunks_done,omitempty"`
 	EmbeddingChunksTotal int      `json:"embedding_chunks_total,omitempty"`
 	EmbeddingError       string   `json:"embedding_error,omitempty"`
+	SourceKind           string   `json:"source_kind,omitempty"`
+	IndexPDFs            bool     `json:"index_pdfs,omitempty"`
+	IndexRichDocs        bool     `json:"index_rich_docs,omitempty"`
+	DocOutlinesCount     int      `json:"doc_outlines_count,omitempty"`
+	CaptionAnchorsCount  int      `json:"caption_anchors_count,omitempty"`
+	DocEdgesCount        int      `json:"doc_edges_count,omitempty"`
+	PDFOCRMode           string   `json:"pdf_ocr_mode,omitempty"`
 }
 
 // MultiStatusReport aggregates health, freshness, and full StatusReport snapshots
@@ -176,13 +183,20 @@ func ComputeRepoSummary(name string, rep StatusReport) RepoSummary {
 		}
 	}
 	s := RepoSummary{
-		Name:         name,
-		RepoDir:      rep.RepoDir,
-		GitHubRepo:   rep.GitHubRepo,
-		HeadSHA:      rep.CurrentHeadSHA,
-		DiskMiB:      math.Round((float64(rep.DiskUsageBytes)/(1024*1024))*100) / 100,
-		WatcherState: "stopped",
-		Health:       "green",
+		Name:                name,
+		RepoDir:             rep.RepoDir,
+		GitHubRepo:          rep.GitHubRepo,
+		SourceKind:          rep.SourceKind,
+		IndexPDFs:           rep.IndexPDFs,
+		IndexRichDocs:       rep.IndexRichDocs,
+		DocOutlinesCount:    rep.DocOutlinesCount,
+		CaptionAnchorsCount: rep.CaptionAnchorsCount,
+		DocEdgesCount:       rep.DocEdgesCount,
+		PDFOCRMode:          rep.PDFOCRMode,
+		HeadSHA:             rep.CurrentHeadSHA,
+		DiskMiB:             math.Round((float64(rep.DiskUsageBytes)/(1024*1024))*100) / 100,
+		WatcherState:        "stopped",
+		Health:              "green",
 	}
 	if rep.RepoSyncState != nil {
 		s.IndexedSHA = rep.RepoSyncState.HeadSHA

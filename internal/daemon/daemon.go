@@ -30,22 +30,56 @@ import (
 
 // StatusReport summarizes the live state of a repository store and optional daemon.
 type StatusReport struct {
-	RepoDir          string                      `json:"repo_dir"`
-	GitHubRepo       string                      `json:"github_repo,omitempty"`
-	DataDir          string                      `json:"data_dir"`
-	SocketPath       string                      `json:"socket_path,omitempty"`
-	HTTPAddr         string                      `json:"http_addr,omitempty"`
-	ReadOnly         bool                        `json:"read_only"`
-	PackTag          string                      `json:"pack_tag,omitempty"`
-	PackSource       string                      `json:"pack_source,omitempty"`
-	CurrentHeadSHA   string                      `json:"current_head_sha,omitempty"`
-	RepoSyncState    *store.SyncStateRecord      `json:"repo_sync_state,omitempty"`
-	GitHubSyncState  *store.SyncStateRecord      `json:"github_sync_state,omitempty"`
-	Embedding        EmbeddingStatus             `json:"embedding"`
-	ManagedEmbedders []localembed.InstanceStatus `json:"managed_embedders,omitempty"`
-	DiskUsageBytes   int64                       `json:"disk_usage_bytes"`
-	Collections      []store.IndexStorageSummary `json:"collections"`
-	Daemon           *DaemonRuntimeStatus        `json:"daemon,omitempty"`
+	RepoDir             string                      `json:"repo_dir"`
+	GitHubRepo          string                      `json:"github_repo,omitempty"`
+	DataDir             string                      `json:"data_dir"`
+	SocketPath          string                      `json:"socket_path,omitempty"`
+	HTTPAddr            string                      `json:"http_addr,omitempty"`
+	ReadOnly            bool                        `json:"read_only"`
+	PackTag             string                      `json:"pack_tag,omitempty"`
+	PackSource          string                      `json:"pack_source,omitempty"`
+	SourceKind          string                      `json:"source_kind,omitempty"`
+	IndexPDFs           bool                        `json:"index_pdfs,omitempty"`
+	IndexRichDocs       bool                        `json:"index_rich_docs,omitempty"`
+	DocOutlinesCount    int                         `json:"doc_outlines_count,omitempty"`
+	CaptionAnchorsCount int                         `json:"caption_anchors_count,omitempty"`
+	DocEdgesCount       int                         `json:"doc_edges_count,omitempty"`
+	PDFOCRMode          string                      `json:"pdf_ocr_mode,omitempty"`
+	CurrentHeadSHA      string                      `json:"current_head_sha,omitempty"`
+	RepoSyncState       *store.SyncStateRecord      `json:"repo_sync_state,omitempty"`
+	GitHubSyncState     *store.SyncStateRecord      `json:"github_sync_state,omitempty"`
+	Embedding           EmbeddingStatus             `json:"embedding"`
+	ManagedEmbedders    []localembed.InstanceStatus `json:"managed_embedders,omitempty"`
+	DiskUsageBytes      int64                       `json:"disk_usage_bytes"`
+	Collections         []store.IndexStorageSummary `json:"collections"`
+	Daemon              *DaemonRuntimeStatus        `json:"daemon,omitempty"`
+}
+
+type corpusCounts struct {
+	docOutlines    int
+	captionAnchors int
+	docEdges       int
+}
+
+func computeCorpusCounts(st *store.Store) corpusCounts {
+	var out corpusCounts
+	if st == nil {
+		return out
+	}
+	if st.DocOutlines != nil {
+		if n, err := st.DocOutlines.EstimatedDocumentCount(); err == nil && n > 0 {
+			out.docOutlines = int(n)
+		}
+	}
+	if st.DocEdges != nil {
+		if n, err := st.DocEdges.EstimatedDocumentCount(); err == nil && n > 0 {
+			out.docEdges = int(n)
+		}
+	}
+	if rec, ok, err := st.GetSyncState("repo"); err == nil && ok && rec.CaptionAnchorsCount > 0 {
+		out.captionAnchors = rec.CaptionAnchorsCount
+	}
+	return out
 }
 
 // EmbeddingStatus reports the active embedding configuration.
@@ -92,10 +126,10 @@ func BuildStatusReport(st *store.Store, rt *DaemonRuntimeStatus) StatusReport {
 		return StatusReport{Daemon: rt}
 	}
 	cols, _ := st.StorageSummaries()
-	return buildStatusReportWithStorage(st, rt, cols, st.DiskUsageBytes())
+	return buildStatusReportWithStorage(st, rt, cols, st.DiskUsageBytes(), computeCorpusCounts(st))
 }
 
-func buildStatusReportWithStorage(st *store.Store, rt *DaemonRuntimeStatus, cols []store.IndexStorageSummary, diskBytes int64) StatusReport {
+func buildStatusReportWithStorage(st *store.Store, rt *DaemonRuntimeStatus, cols []store.IndexStorageSummary, diskBytes int64, corpus corpusCounts) StatusReport {
 	if st == nil {
 		return StatusReport{
 			DiskUsageBytes: diskBytes,
@@ -109,15 +143,22 @@ func buildStatusReportWithStorage(st *store.Store, rt *DaemonRuntimeStatus, cols
 		headSHA = ingest.GitHeadSHA(cfg.RepoDir)
 	}
 	rep := StatusReport{
-		RepoDir:        cfg.RepoDir,
-		GitHubRepo:     cfg.GitHubRepo,
-		DataDir:        cfg.DataDir,
-		SocketPath:     cfg.SocketPath,
-		HTTPAddr:       cfg.HTTPAddr,
-		ReadOnly:       st.ReadOnly(),
-		PackTag:        strings.TrimSpace(cfg.PackTag),
-		PackSource:     strings.TrimSpace(cfg.PackSource),
-		CurrentHeadSHA: headSHA,
+		RepoDir:             cfg.RepoDir,
+		GitHubRepo:          cfg.GitHubRepo,
+		DataDir:             cfg.DataDir,
+		SocketPath:          cfg.SocketPath,
+		HTTPAddr:            cfg.HTTPAddr,
+		ReadOnly:            st.ReadOnly(),
+		PackTag:             strings.TrimSpace(cfg.PackTag),
+		PackSource:          strings.TrimSpace(cfg.PackSource),
+		SourceKind:          cfg.ResolvedSourceKind(),
+		IndexPDFs:           cfg.EffectiveIndexPDFs(),
+		IndexRichDocs:       cfg.EffectiveIndexRichDocs(),
+		DocOutlinesCount:    corpus.docOutlines,
+		CaptionAnchorsCount: corpus.captionAnchors,
+		DocEdgesCount:       corpus.docEdges,
+		PDFOCRMode:          cfg.EffectivePDFOCR(),
+		CurrentHeadSHA:      headSHA,
 		Embedding: EmbeddingStatus{
 			Enabled:    st.HasEmbedder(),
 			Provider:   cfg.Embedding.Provider,
@@ -204,10 +245,11 @@ type Daemon struct {
 	lastRepoError      string
 	lastGitHubError    string
 
-	storageMu         sync.Mutex
-	storageCacheValid bool
-	storageCacheGen   uint64
-	storageCacheDisk  int64
+	storageMu          sync.Mutex
+	storageCacheValid  bool
+	storageCacheGen    uint64
+	storageCacheDisk   int64
+	storageCacheCorpus corpusCounts
 }
 
 // Options configures a Daemon instance.
@@ -628,13 +670,21 @@ func (d *Daemon) Status() StatusReport {
 	d.stateMu.Unlock()
 	st := d.Store()
 	if st == nil {
+		headSHA := ""
+		if !d.cfg.IsCorpus() && strings.TrimSpace(d.cfg.RepoDir) != "" {
+			headSHA = ingest.GitHeadSHA(d.cfg.RepoDir)
+		}
 		return StatusReport{
 			RepoDir:        d.cfg.RepoDir,
 			GitHubRepo:     d.cfg.GitHubRepo,
 			DataDir:        d.cfg.DataDir,
 			SocketPath:     d.cfg.SocketPath,
 			HTTPAddr:       d.cfg.HTTPAddr,
-			CurrentHeadSHA: ingest.GitHeadSHA(d.cfg.RepoDir),
+			SourceKind:     d.cfg.ResolvedSourceKind(),
+			IndexPDFs:      d.cfg.EffectiveIndexPDFs(),
+			IndexRichDocs:  d.cfg.EffectiveIndexRichDocs(),
+			PDFOCRMode:     d.cfg.EffectivePDFOCR(),
+			CurrentHeadSHA: headSHA,
 			Embedding: EmbeddingStatus{
 				Enabled:    d.cfg.Embedding.Enabled(),
 				Provider:   d.cfg.Embedding.Provider,
@@ -645,8 +695,8 @@ func (d *Daemon) Status() StatusReport {
 			Daemon:           rt,
 		}
 	}
-	cols, diskBytes := d.cachedStorageSnapshot()
-	return buildStatusReportWithStorage(st, rt, cols, diskBytes)
+	cols, diskBytes, corpus := d.cachedStorageSnapshot()
+	return buildStatusReportWithStorage(st, rt, cols, diskBytes, corpus)
 }
 
 func (d *Daemon) currentStorageGen() uint64 {
@@ -656,39 +706,41 @@ func (d *Daemon) currentStorageGen() uint64 {
 	return gen
 }
 
-func (d *Daemon) cachedDiskUsageBytes() int64 {
+func (d *Daemon) cachedStorageMetrics() (int64, corpusCounts) {
 	st := d.Store()
 	if st == nil {
-		return 0
+		return 0, corpusCounts{}
 	}
 	d.storageMu.Lock()
 	defer d.storageMu.Unlock()
 
 	genBefore := d.currentStorageGen()
 	if d.storageCacheValid && d.storageCacheGen == genBefore {
-		return d.storageCacheDisk
+		return d.storageCacheDisk, d.storageCacheCorpus
 	}
 	diskBytes := st.DiskUsageBytes()
+	corpus := computeCorpusCounts(st)
 	genAfter := d.currentStorageGen()
 	if genAfter == genBefore {
 		d.storageCacheValid = true
 		d.storageCacheGen = genAfter
 		d.storageCacheDisk = diskBytes
+		d.storageCacheCorpus = corpus
 	}
-	return diskBytes
+	return diskBytes, corpus
 }
 
-func (d *Daemon) cachedStorageSnapshot() ([]store.IndexStorageSummary, int64) {
+func (d *Daemon) cachedStorageSnapshot() ([]store.IndexStorageSummary, int64, corpusCounts) {
 	st := d.Store()
 	if st == nil {
-		return nil, 0
+		return nil, 0, corpusCounts{}
 	}
-	diskBytes := d.cachedDiskUsageBytes()
+	diskBytes, corpus := d.cachedStorageMetrics()
 	cols, err := st.StorageSummaries()
 	if err != nil {
 		d.logf("[daemon] storage summaries error: %v", err)
 	}
-	return cols, diskBytes
+	return cols, diskBytes, corpus
 }
 
 // TriggerSync runs on-demand repo sync, GitHub sync, and/or TreeDB maintenance.

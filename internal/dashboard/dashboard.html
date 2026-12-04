@@ -726,16 +726,32 @@
 
   <section id="reposSection">
     <div class="sec-head">
-      <h2>Mounted Repositories</h2>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <h2>Mounted Repositories</h2>
+        <span id="ocrRuntimePill" class="badge b-gray" title="Managed local vision OCR runtime (auto-sleeps to 0 MB VRAM when idle)">LightOnOCR-3: sleeping</span>
+      </div>
       <form class="form-inline" id="addRepoForm" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" onsubmit="return handleAddRepo(event)">
         <input id="newRepoSlug" type="text" placeholder="owner/repo (e.g. snissn/gomap)" style="width:230px" required />
         <label style="font-size:12px;display:flex;align-items:center;gap:4px">
           <input id="newRepoPin" type="checkbox" /> Pin
         </label>
         <button type="submit" class="secondary" id="addRepoBtn">+ Add GitHub Repo</button>
+        <button type="button" class="sm" id="toggleMountLocalBtn" onclick="toggleBox('mountLocalBox')">+ Mount Local Folder (--dir)</button>
         <span id="repoActionMsg" class="msg"></span>
       </form>
     </div>
+    <form class="compose-box hidden" id="mountLocalBox" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" onsubmit="return handleMountLocalDir(event)">
+      <div class="compose-row">
+        <span class="badge b-amber">Local Corpus (--dir)</span>
+        <input id="mountLocalPath" type="text" placeholder="/abs/path/to/documents (loopback only)" style="flex:1;min-width:240px" required />
+        <input id="mountLocalName" type="text" placeholder="Corpus name (optional)" style="width:180px" />
+        <button type="submit" class="primary" id="mountLocalBtn">Mount Local Folder</button>
+        <button type="button" class="sm" onclick="toggleBox('mountLocalBox')">Close</button>
+      </div>
+      <div class="muted" style="font-size:11px;margin-top:4px">
+        Mounts a local folder as <code>source_kind="corpus"</code> with PDF &amp; rich-document extraction (<code>index_pdfs=true</code>, <code>index_rich_docs=true</code>, <code>pdf_ocr="auto"</code>). Loopback clients only.
+      </div>
+    </form>
     <div class="table-wrap">
       <table>
         <thead>
@@ -1384,6 +1400,68 @@ async function handleAddRepo(ev) {
     btn.disabled = false;
   }
   return false;
+}
+
+async function handleMountLocalDir(ev) {
+  ev.preventDefault();
+  const path = document.getElementById('mountLocalPath').value.trim();
+  const name = document.getElementById('mountLocalName').value.trim();
+  if (!path) return false;
+  const btn = document.getElementById('mountLocalBtn');
+  btn.disabled = true;
+  showRepoMsg('Mounting local corpus folder…', true);
+  try {
+    const payload = {
+      path,
+      source_kind: 'corpus',
+      index_pdfs: true,
+      index_rich_docs: true,
+      pdf_ocr: 'auto',
+      wait_lexical_sec: 15
+    };
+    if (name) payload.name = name;
+    const resp = await fetch('/api/repos', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || resp.statusText);
+    document.getElementById('mountLocalPath').value = '';
+    document.getElementById('mountLocalName').value = '';
+    document.getElementById('mountLocalBox').classList.add('hidden');
+    showRepoMsg(data.message || ('Mounted ' + (data.name || path)), true);
+    await refreshAll();
+  } catch (e) {
+    showRepoMsg('Error: ' + e.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+  return false;
+}
+
+function renderOCRRuntimePill(ocr) {
+  const pill = document.getElementById('ocrRuntimePill');
+  if (!pill) return;
+  const st = (ocr && ocr.state) ? String(ocr.state).toLowerCase() : 'sleeping';
+  const backend = (ocr && ocr.backend) ? String(ocr.backend) : '';
+  const wakeCount = (ocr && ocr.wake_count) ? Number(ocr.wake_count) : 0;
+  const ocrRepos = (ocr && ocr.ocr_enabled_repos) ? Number(ocr.ocr_enabled_repos) : 0;
+  if (st === 'running') {
+    pill.className = 'badge b-green';
+    pill.textContent = `LightOnOCR-3: running${backend ? ' (' + backend + ')' : ''}`;
+  } else {
+    pill.className = 'badge b-gray';
+    pill.textContent = 'LightOnOCR-3: sleeping';
+  }
+  const details = [
+    `model: ${(ocr && ocr.model) || 'LightOnOCR-3-0.8B'}`,
+    `state: ${st}`,
+    backend ? `backend: ${backend}` : '0 MB VRAM while sleeping',
+    `wakes: ${wakeCount}`,
+    `ocr-enabled corpora: ${ocrRepos}`
+  ];
+  pill.title = details.join(' · ');
 }
 
 async function pinRepo(name, pinned) {
@@ -2722,6 +2800,7 @@ curl -s "${origin}/api/messages/wait?agent_id=my-agent&timeout_sec=25"`;
   renderToolBreakdown(ov.tool_breakdown || []);
   renderFailureGroups(ov.failure_groups || []);
   renderClientsAndModels(ov.client_breakdown || [], ov.model_breakdown || []);
+  renderOCRRuntimePill(data.ocr_runtime);
 
   if (!standalone) {
     const ttlDays = Number(data.repo_idle_days || 14);
@@ -2729,6 +2808,21 @@ curl -s "${origin}/api/messages/wait?agent_id=my-agent&timeout_sec=25"`;
       const sha = (r.indexed_sha || r.head_sha || '—').slice(0, 10);
       const lag = r.lag_unknown ? '?' : (r.lag_commits || 0);
       const isFocused = globalRepo && globalRepo.toLowerCase() === r.name.toLowerCase();
+      const isCorpus = r.source_kind === 'corpus';
+      let badges = '';
+      if (isCorpus) badges += '<span class="badge b-amber" style="margin-left:4px">corpus</span>';
+      if (r.index_pdfs) badges += '<span class="badge b-blue" style="margin-left:4px">PDFs</span>';
+      if (r.index_rich_docs) badges += '<span class="badge b-blue" style="margin-left:4px">Rich Docs</span>';
+      const outlinesCnt = Number(r.doc_outlines_count || 0);
+      const captionsCnt = Number(r.caption_anchors_count || 0);
+      const edgesCnt = Number(r.doc_edges_count || 0);
+      const hasDocStats = isCorpus || outlinesCnt > 0 || captionsCnt > 0 || edgesCnt > 0;
+      const docStatsHtml = hasDocStats
+        ? `<div class="muted" style="font-size:11px">${outlinesCnt.toLocaleString()} outlines · ${captionsCnt.toLocaleString()} captions · ${edgesCnt.toLocaleString()} edges</div>`
+        : '';
+      const commitCell = isCorpus
+        ? `corpus<div class="muted" style="font-size:11px">ocr: ${esc(r.pdf_ocr_mode || 'auto')}</div>`
+        : `${esc(sha)}<div class="muted" style="font-size:11px">lag: ${lag}</div>`;
       let ret = r.pinned
         ? `<span class="badge b-green">pinned</span>`
         : `<span class="badge b-gray">evicts in ${Math.max(0, ttlDays - Number(r.idle_days || 0)).toFixed(1)}d</span>`;
@@ -2738,12 +2832,13 @@ curl -s "${origin}/api/messages/wait?agent_id=my-agent&timeout_sec=25"`;
           <td>
             <a href="#" data-repo="${esc(r.name)}" onclick="focusRepo(this.dataset.repo);return false;" style="color:inherit;text-decoration:none"><strong>${esc(r.name)}</strong></a>
             ${isFocused ? '<span class="badge b-green" style="margin-left:4px">focused</span>' : ''}
+            ${badges}
             <div class="mono muted" style="font-size:11px">${esc(r.repo_dir)}</div>
           </td>
           <td>${healthBadge(r.health)}${r.health_reason ? `<div class="muted" style="font-size:11px;max-width:220px">${esc(r.health_reason)}</div>` : ''}</td>
           <td>${embedCell(r)}</td>
-          <td class="mono">${esc(sha)}<div class="muted" style="font-size:11px">lag: ${lag}</div></td>
-          <td class="mono">${(r.files_indexed || 0).toLocaleString()}<div class="muted" style="font-size:11px">${(r.symbol_count || 0).toLocaleString()} syms</div></td>
+          <td class="mono">${commitCell}</td>
+          <td class="mono">${(r.files_indexed || 0).toLocaleString()}<div class="muted" style="font-size:11px">${(r.symbol_count || 0).toLocaleString()} syms</div>${docStatsHtml}</td>
           <td class="mono">${Number(r.disk_mib || 0).toFixed(1)} MiB</td>
           <td class="mono">${r.queries_24h || 0} / ${r.total_queries || 0}<div class="muted" style="font-size:11px">${relTime(r.last_used_at)}</div></td>
           <td>${ret}</td>

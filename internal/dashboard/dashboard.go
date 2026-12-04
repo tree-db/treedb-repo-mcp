@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/csv"
 	"io"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/snissn/treedb-repo-mcp/internal/localembed"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
@@ -559,6 +561,74 @@ type messageSummary struct {
 	UnackedCount   int `json:"unacked_count"`
 }
 
+type ocrRuntimeStatus struct {
+	State           string                      `json:"state"` // "running" or "sleeping"
+	Model           string                      `json:"model,omitempty"`
+	Preset          string                      `json:"preset,omitempty"`
+	Backend         string                      `json:"backend,omitempty"`
+	ServerMode      string                      `json:"server_mode,omitempty"`
+	PID             int                         `json:"pid,omitempty"`
+	WakeCount       int                         `json:"wake_count,omitempty"`
+	IdleTTL         string                      `json:"idle_ttl,omitempty"`
+	OCREnabledRepos int                         `json:"ocr_enabled_repos"`
+	Instances       []localembed.InstanceStatus `json:"instances"`
+}
+
+func buildOCRRuntimeStatus(instances []localembed.InstanceStatus, repos []daemon.RepoSummary) ocrRuntimeStatus {
+	out := ocrRuntimeStatus{
+		State:      "sleeping",
+		Preset:     localembed.LightOnOCR3Preset,
+		Model:      "LightOnOCR-3-0.8B",
+		ServerMode: localembed.ServerModeChat,
+		Instances:  []localembed.InstanceStatus{},
+	}
+	for _, r := range repos {
+		mode := strings.ToLower(strings.TrimSpace(r.PDFOCRMode))
+		if r.IndexPDFs && mode != "" && mode != "off" {
+			out.OCREnabledRepos++
+		}
+	}
+	for _, inst := range instances {
+		isOCR := strings.EqualFold(inst.ServerMode, localembed.ServerModeChat) ||
+			strings.Contains(strings.ToLower(inst.Preset), "ocr") ||
+			strings.Contains(strings.ToLower(inst.Model), "ocr")
+		if !isOCR {
+			continue
+		}
+		out.Instances = append(out.Instances, inst)
+		// Prefer a running OCR instance as the headline state; otherwise populate from the first OCR instance.
+		if len(out.Instances) == 1 || strings.EqualFold(inst.State, "running") {
+			out.State = inst.State
+			if out.State == "" {
+				out.State = "sleeping"
+			}
+			if inst.Model != "" {
+				out.Model = inst.Model
+			}
+			if inst.Preset != "" {
+				out.Preset = inst.Preset
+			}
+			out.Backend = inst.Backend
+			if inst.ServerMode != "" {
+				out.ServerMode = inst.ServerMode
+			}
+			out.PID = inst.PID
+			out.WakeCount = inst.WakeCount
+			out.IdleTTL = inst.IdleTTL
+		}
+	}
+	return out
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func summarizeLeases(all []coord.LeaseRecord) leaseSummary {
 	var s leaseSummary
 	s.TotalCount = len(all)
@@ -743,6 +813,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 			backfillQueue = []string{}
 		}
 		hygiene := h.cachedStorageHygiene(r.Context(), false)
+		ocrRuntime := buildOCRRuntimeStatus(localembed.DefaultManager().Status(), st.Summaries)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"generated_at":      now.Format(time.RFC3339),
 			"mode":              mode,
@@ -756,6 +827,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 			"repo_count":        repoCount,
 			"total_disk_mib":    totalDiskMiB,
 			"backfill_queue":    backfillQueue,
+			"ocr_runtime":       ocrRuntime,
 			"overview":          overview,
 			"tool_descriptions": mcpserver.ToolDescriptions(),
 			"agent_summary":     agentSummary,
@@ -813,6 +885,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hygiene := h.cachedStorageHygiene(r.Context(), false)
+	ocrRuntime := buildOCRRuntimeStatus(localembed.DefaultManager().Status(), nil)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"generated_at":      now.Format(time.RFC3339),
 		"mode":              mode,
@@ -826,6 +899,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		"repo_count":        repoCount,
 		"total_disk_mib":    totalDiskMiB,
 		"backfill_queue":    backfillQueue,
+		"ocr_runtime":       ocrRuntime,
 		"overview":          overview,
 		"tool_descriptions": mcpserver.ToolDescriptions(),
 		"agent_summary":     agentSummary,
@@ -1062,6 +1136,18 @@ func (h *Handler) handleRegisterRepo(w http.ResponseWriter, r *http.Request) {
 	var req daemon.RegisterRepoRequest
 	if err := daemon.DecodeRegisterRepoRequest(body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Path) != "" && !isLoopbackRemoteAddr(r.RemoteAddr) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "mounting local folder paths via HTTP is restricted to loopback clients (127.0.0.1 / ::1)",
+		})
+		return
+	}
+	if strings.TrimSpace(req.PDFOCRCmd) != "" || strings.EqualFold(strings.TrimSpace(req.PDFOCR), "cmd") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "custom pdf_ocr_cmd is not permitted via HTTP registration",
+		})
 		return
 	}
 	if req.AddedBy == "" {

@@ -121,13 +121,14 @@ func (s Spec) instanceKey() string {
 
 // InstanceStatus reports the live runtime state of a managed llama-server child.
 type InstanceStatus struct {
-	Preset    string `json:"preset,omitempty"`
-	Model     string `json:"model"`
-	Backend   string `json:"backend"` // "metal" or "cpu"
-	State     string `json:"state"`   // "running" or "sleeping"
-	PID       int    `json:"pid,omitempty"`
-	WakeCount int    `json:"wake_count"`
-	IdleTTL   string `json:"idle_ttl,omitempty"`
+	Preset     string `json:"preset,omitempty"`
+	Model      string `json:"model"`
+	ServerMode string `json:"server_mode,omitempty"` // "embedding" or "chat"
+	Backend    string `json:"backend"`               // "metal", "vulkan", or "cpu"
+	State      string `json:"state"`                 // "running" or "sleeping"
+	PID        int    `json:"pid,omitempty"`
+	WakeCount  int    `json:"wake_count"`
+	IdleTTL    string `json:"idle_ttl,omitempty"`
 }
 
 type managedInstance struct {
@@ -307,7 +308,14 @@ func (m *Manager) Shutdown() {
 func (inst *managedInstance) statusLocked() InstanceStatus {
 	backend := "cpu"
 	if inst.spec.effectiveUseGPU() {
-		backend = "metal"
+		switch runtime.GOOS {
+		case "darwin":
+			backend = "metal"
+		case "linux":
+			backend = "vulkan"
+		default:
+			backend = "gpu"
+		}
 	}
 	state := "sleeping"
 	if inst.cmd != nil && inst.baseURL != "" {
@@ -318,13 +326,14 @@ func (inst *managedInstance) statusLocked() InstanceStatus {
 		ttlStr = inst.spec.IdleTTL.String()
 	}
 	return InstanceStatus{
-		Preset:    inst.spec.Preset,
-		Model:     inst.spec.Model,
-		Backend:   backend,
-		State:     state,
-		PID:       inst.pid,
-		WakeCount: inst.wakeCount,
-		IdleTTL:   ttlStr,
+		Preset:     inst.spec.Preset,
+		Model:      inst.spec.Model,
+		ServerMode: inst.spec.effectiveServerMode(),
+		Backend:    backend,
+		State:      state,
+		PID:        inst.pid,
+		WakeCount:  inst.wakeCount,
+		IdleTTL:    ttlStr,
 	}
 }
 

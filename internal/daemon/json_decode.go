@@ -193,6 +193,20 @@ func decodeRepoSummary(data []byte, s *RepoSummary, scratch *[]byte) error {
 			s.EmbeddingChunksTotal, err = jsoncodec.Int(val, dt)
 		case "embedding_error":
 			s.EmbeddingError, err = jsoncodec.String(val, dt, scratch)
+		case "source_kind":
+			s.SourceKind, err = jsoncodec.String(val, dt, scratch)
+		case "index_pdfs":
+			s.IndexPDFs, err = jsoncodec.Bool(val, dt)
+		case "index_rich_docs":
+			s.IndexRichDocs, err = jsoncodec.Bool(val, dt)
+		case "doc_outlines_count":
+			s.DocOutlinesCount, err = jsoncodec.Int(val, dt)
+		case "caption_anchors_count":
+			s.CaptionAnchorsCount, err = jsoncodec.Int(val, dt)
+		case "doc_edges_count":
+			s.DocEdgesCount, err = jsoncodec.Int(val, dt)
+		case "pdf_ocr_mode":
+			s.PDFOCRMode, err = jsoncodec.String(val, dt, scratch)
 		}
 		return err
 	})
@@ -215,6 +229,24 @@ func decodeStatusReport(data []byte, rep *StatusReport, scratch *[]byte) error {
 			rep.HTTPAddr, err = jsoncodec.String(val, dt, scratch)
 		case "read_only":
 			rep.ReadOnly, err = jsoncodec.Bool(val, dt)
+		case "pack_tag":
+			rep.PackTag, err = jsoncodec.String(val, dt, scratch)
+		case "pack_source":
+			rep.PackSource, err = jsoncodec.String(val, dt, scratch)
+		case "source_kind":
+			rep.SourceKind, err = jsoncodec.String(val, dt, scratch)
+		case "index_pdfs":
+			rep.IndexPDFs, err = jsoncodec.Bool(val, dt)
+		case "index_rich_docs":
+			rep.IndexRichDocs, err = jsoncodec.Bool(val, dt)
+		case "doc_outlines_count":
+			rep.DocOutlinesCount, err = jsoncodec.Int(val, dt)
+		case "caption_anchors_count":
+			rep.CaptionAnchorsCount, err = jsoncodec.Int(val, dt)
+		case "doc_edges_count":
+			rep.DocEdgesCount, err = jsoncodec.Int(val, dt)
+		case "pdf_ocr_mode":
+			rep.PDFOCRMode, err = jsoncodec.String(val, dt, scratch)
 		case "current_head_sha":
 			rep.CurrentHeadSHA, err = jsoncodec.String(val, dt, scratch)
 		case "repo_sync_state":
@@ -262,6 +294,8 @@ func decodeStatusReport(data []byte, rep *StatusReport, scratch *[]byte) error {
 							inst.Preset, fErr = jsoncodec.String(v, vdt, scratch)
 						case "model":
 							inst.Model, fErr = jsoncodec.String(v, vdt, scratch)
+						case "server_mode":
+							inst.ServerMode, fErr = jsoncodec.String(v, vdt, scratch)
 						case "backend":
 							inst.Backend, fErr = jsoncodec.String(v, vdt, scratch)
 						case "state":

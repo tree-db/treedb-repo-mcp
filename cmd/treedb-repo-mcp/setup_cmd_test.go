@@ -96,13 +96,16 @@ func TestRunSetupAllClientsIdempotentAndPreservesExisting(t *testing.T) {
 		filepath.Join(home, ".codex", "skills"),
 		filepath.Join(home, ".claude", "skills"),
 	} {
-		for _, sname := range []string{"treedb-repo-mcp-search", "treedb-agent-memory"} {
+		for _, sname := range []string{"treedb-repo-mcp-search", "treedb-agent-memory", "treedb-doc-corpus"} {
 			raw, err := os.ReadFile(filepath.Join(skillDir, sname, "SKILL.md"))
 			if err != nil {
 				t.Fatalf("expected bundled skill %s in %s: %v", sname, skillDir, err)
 			}
 			if !strings.Contains(string(raw), "treedb-managed-skill:") {
 				t.Fatalf("expected managed marker in %s/%s", skillDir, sname)
+			}
+			if sname == "treedb-doc-corpus" && !strings.Contains(string(raw), "<!-- treedb-managed-skill: treedb-doc-corpus v1 -->") {
+				t.Fatalf("expected treedb-doc-corpus v1 managed marker in %s/%s", skillDir, sname)
 			}
 		}
 	}
@@ -149,5 +152,36 @@ func TestRunSetupPreservesCustomSkillAndUpgradesLegacyDirective(t *testing.T) {
 	gotSkill2, _ := os.ReadFile(customSkillPath)
 	if !strings.Contains(string(gotSkill2), "treedb-managed-skill:") {
 		t.Fatalf("expected --force-skills to overwrite custom skill")
+	}
+
+	// Verify treedb-doc-corpus managed skill upgrades in place without clobbering custom files.
+	docSkillPath := filepath.Join(home, ".codex", "skills", "treedb-doc-corpus", "SKILL.md")
+	if err := os.WriteFile(docSkillPath, []byte("<!-- treedb-managed-skill: treedb-doc-corpus v0 -->\nold managed body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSetup([]string{"--client", "codex"}); err != nil {
+		t.Fatalf("runSetup upgrade managed doc-corpus skill: %v", err)
+	}
+	upgradedDocSkill, err := os.ReadFile(docSkillPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(upgradedDocSkill), "<!-- treedb-managed-skill: treedb-doc-corpus v1 -->") || !strings.Contains(string(upgradedDocSkill), "doc_graph") {
+		t.Fatalf("expected managed treedb-doc-corpus skill to upgrade cleanly, got: %s", string(upgradedDocSkill))
+	}
+
+	// Custom treedb-doc-corpus without ManagedSkillMarker must be preserved unless --force-skills.
+	if err := os.WriteFile(docSkillPath, []byte("# Custom Doc Corpus Skill\nkeep user customization\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSetup([]string{"--client", "codex"}); err != nil {
+		t.Fatalf("runSetup preserve custom doc-corpus skill: %v", err)
+	}
+	preservedDocSkill, err := os.ReadFile(docSkillPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(preservedDocSkill), "keep user customization") {
+		t.Fatalf("expected custom treedb-doc-corpus skill preserved, got: %s", string(preservedDocSkill))
 	}
 }

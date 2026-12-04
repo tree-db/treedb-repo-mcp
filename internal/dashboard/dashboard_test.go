@@ -17,6 +17,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
@@ -687,5 +688,205 @@ func TestStorageHygiene_RefreshDeadlineAndRetryBackoff(t *testing.T) {
 	}
 	if got := h.hygieneRefreshCount.Load(); got != 3 {
 		t.Fatalf("expected refresh count=3 after backoff elapsed, got %d", got)
+	}
+}
+
+func TestDashboardCorpusStatsOCRRuntimeAndLoopbackMountGuard(t *testing.T) {
+	tmp := t.TempDir()
+	corpusDir := filepath.Join(tmp, "papers")
+	if err := os.MkdirAll(corpusDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corpusDir, "note.md"), []byte("# Paper Notes\nSee RFC 9110 and arXiv:1706.03762.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	localDir1 := filepath.Join(tmp, "local-docs-v4")
+	if err := os.MkdirAll(localDir1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir1, "guide.md"), []byte("# Guide\nHello.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	localDir2 := filepath.Join(tmp, "local-docs-v6")
+	if err := os.MkdirAll(localDir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir2, "spec.md"), []byte("# Spec\nWorld.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	noGH := true
+	noWatch := true
+	yes := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo:    "local/papers",
+		ControlDBDir:   filepath.Join(tmp, "control-db"),
+		AllowRepoAdmin: true,
+		RepoIdleTTL:    "14d",
+		Defaults:       config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{{
+			Name:    "local/papers",
+			Path:    corpusDir,
+			DataDir: filepath.Join(tmp, "data", "papers-db"),
+			Pinned:  true,
+			RepoSettings: config.RepoSettings{
+				SourceKind:    config.SourceKindCorpus,
+				IndexPDFs:     &yes,
+				IndexRichDocs: &yes,
+				PDFOCR:        "auto",
+			},
+		}},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer md.Close()
+
+	// Seed a doc_outline with 2 captions and 2 doc_edges into the corpus store,
+	// then sync so the daemon storage generation updates cleanly.
+	mr, err := md.GetRepo("local/papers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := mr.Daemon.Store()
+	if st.DocOutlines == nil || st.DocEdges == nil {
+		t.Fatalf("expected DocOutlines and DocEdges collections initialized")
+	}
+	outlineDoc := []byte(`{"path":"paper.pdf","title":"Demo Paper","captions":[{"kind":"figure","label":"Figure 1","page":1,"text":"Figure 1: Arch"},{"kind":"table","label":"Table 1","page":2,"text":"Table 1: Perf"}]}`)
+	if _, err := doccodec.UpsertJSON(st.DocOutlines, []byte(store.EncodeParentID("paper.pdf")), outlineDoc); err != nil {
+		t.Fatalf("seed DocOutlines: %v", err)
+	}
+	edge1 := []byte(`{"chunk_parent":"paper.pdf","source_path":"paper.pdf","target_key":"rfc:9110","kind":"cites_rfc"}`)
+	edge2 := []byte(`{"chunk_parent":"paper.pdf","source_path":"paper.pdf","target_key":"arxiv:1706.03762","kind":"cites_arxiv"}`)
+	if _, err := doccodec.InsertBatchJSON(st.DocEdges, [][]byte{[]byte("e1"), []byte("e2")}, [][]byte{edge1, edge2}); err != nil {
+		t.Fatalf("seed DocEdges: %v", err)
+	}
+	if _, err := mr.Daemon.TriggerSync(context.Background(), true, false, false); err != nil {
+		t.Fatalf("TriggerSync: %v", err)
+	}
+
+	h := New(md)
+
+	// 1. GET /dashboard HTML includes Mount Local Folder form & OCR runtime pill.
+	recHTML := httptest.NewRecorder()
+	h.ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	if recHTML.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard code=%d", recHTML.Code)
+	}
+	htmlBody := recHTML.Body.String()
+	for _, needle := range []string{"Mount Local Folder", "ocrRuntimePill", "doc_outlines_count", "caption_anchors_count", "doc_edges_count"} {
+		if !strings.Contains(htmlBody, needle) {
+			t.Fatalf("GET /dashboard HTML missing %q", needle)
+		}
+	}
+
+	// 2. GET /api/dashboard exposes ocr_runtime and corpus telemetry fields.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/dashboard", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/dashboard code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		OCRRuntime struct {
+			State           string `json:"state"`
+			ServerMode      string `json:"server_mode"`
+			OCREnabledRepos int    `json:"ocr_enabled_repos"`
+		} `json:"ocr_runtime"`
+		Repos []daemon.RepoSummary `json:"repos"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /api/dashboard: %v", err)
+	}
+	if payload.OCRRuntime.State != "sleeping" || payload.OCRRuntime.ServerMode != "chat" || payload.OCRRuntime.OCREnabledRepos != 1 {
+		t.Fatalf("unexpected ocr_runtime: %+v", payload.OCRRuntime)
+	}
+	if len(payload.Repos) != 1 {
+		t.Fatalf("expected 1 repo, got %d", len(payload.Repos))
+	}
+	gotRepo := payload.Repos[0]
+	if gotRepo.SourceKind != config.SourceKindCorpus || !gotRepo.IndexPDFs || !gotRepo.IndexRichDocs || gotRepo.PDFOCRMode != "auto" {
+		t.Fatalf("unexpected corpus flags in RepoSummary: %+v", gotRepo)
+	}
+	if gotRepo.DocOutlinesCount < 1 || gotRepo.CaptionAnchorsCount != 2 || gotRepo.DocEdgesCount < 2 {
+		t.Fatalf("unexpected corpus counts in RepoSummary: outlines=%d captions=%d edges=%d",
+			gotRepo.DocOutlinesCount, gotRepo.CaptionAnchorsCount, gotRepo.DocEdgesCount)
+	}
+
+	// 3. POST /api/repos with path from non-loopback RemoteAddr MUST return 403 even with spoofed headers.
+	bodyBytes, _ := json.Marshal(map[string]any{
+		"path":            localDir1,
+		"name":            "local/v4",
+		"source_kind":     "corpus",
+		"index_pdfs":      true,
+		"index_rich_docs": true,
+		"pdf_ocr":         "auto",
+	})
+	reqRemote := httptest.NewRequest(http.MethodPost, "/api/repos", strings.NewReader(string(bodyBytes)))
+	reqRemote.RemoteAddr = "192.168.1.50:54321"
+	reqRemote.Host = "127.0.0.1:7337"
+	reqRemote.Header.Set("X-Forwarded-For", "127.0.0.1")
+	recRemote := httptest.NewRecorder()
+	h.ServeHTTP(recRemote, reqRemote)
+	if recRemote.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-loopback path mount, got %d body=%s", recRemote.Code, recRemote.Body.String())
+	}
+
+	// 4. POST /api/repos with path from loopback IPv4 (127.0.0.1) succeeds.
+	reqLoopV4 := httptest.NewRequest(http.MethodPost, "/api/repos", strings.NewReader(string(bodyBytes)))
+	reqLoopV4.RemoteAddr = "127.0.0.1:54321"
+	recLoopV4 := httptest.NewRecorder()
+	h.ServeHTTP(recLoopV4, reqLoopV4)
+	if recLoopV4.Code != http.StatusOK {
+		t.Fatalf("expected 200 for loopback IPv4 path mount, got %d body=%s", recLoopV4.Code, recLoopV4.Body.String())
+	}
+
+	// 5. POST /api/repos with path from loopback IPv6 ([::1]) succeeds.
+	bodyBytesV6, _ := json.Marshal(map[string]any{
+		"path":            localDir2,
+		"name":            "local/v6",
+		"source_kind":     "corpus",
+		"index_pdfs":      true,
+		"index_rich_docs": true,
+		"pdf_ocr":         "auto",
+	})
+	reqLoopV6 := httptest.NewRequest(http.MethodPost, "/api/repos", strings.NewReader(string(bodyBytesV6)))
+	reqLoopV6.RemoteAddr = "[::1]:54321"
+	recLoopV6 := httptest.NewRecorder()
+	h.ServeHTTP(recLoopV6, reqLoopV6)
+	if recLoopV6.Code != http.StatusOK {
+		t.Fatalf("expected 200 for loopback IPv6 path mount, got %d body=%s", recLoopV6.Code, recLoopV6.Body.String())
+	}
+
+	// 6. POST /api/repos with pdf_ocr_cmd is blocked even from loopback.
+	cmdBody, _ := json.Marshal(map[string]any{
+		"path":        localDir1,
+		"name":        "local/bad-ocr",
+		"pdf_ocr":     "cmd",
+		"pdf_ocr_cmd": "/bin/echo pwn",
+	})
+	reqOCRCmd := httptest.NewRequest(http.MethodPost, "/api/repos", strings.NewReader(string(cmdBody)))
+	reqOCRCmd.RemoteAddr = "127.0.0.1:54321"
+	recOCRCmd := httptest.NewRecorder()
+	h.ServeHTTP(recOCRCmd, reqOCRCmd)
+	if recOCRCmd.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for pdf_ocr_cmd over HTTP, got %d body=%s", recOCRCmd.Code, recOCRCmd.Body.String())
+	}
+
+	// 7. Non-loopback GitHub repo mount (no path) is NOT blocked by the 403 loopback guard.
+	ghReq := httptest.NewRequest(http.MethodPost, "/api/repos", strings.NewReader(`{"github_repo":"invalid-slug-no-slash"}`))
+	ghReq.RemoteAddr = "192.168.1.50:54321"
+	ghRec := httptest.NewRecorder()
+	h.ServeHTTP(ghRec, ghReq)
+	if ghRec.Code == http.StatusForbidden {
+		t.Fatalf("expected GitHub repo registration not to hit 403 loopback guard, got 403 body=%s", ghRec.Body.String())
 	}
 }

@@ -151,6 +151,8 @@ type SyncStateRecord struct {
 	ChunksIndexed          int       `json:"chunks_indexed,omitempty"`
 	SymbolsIndexed         int       `json:"symbols_indexed,omitempty"`
 	EdgesIndexed           int       `json:"edges_indexed,omitempty"`
+	CaptionAnchorsCount    int       `json:"caption_anchors_count,omitempty"`
+	CaptionAnchorsCountSet bool      `json:"caption_anchors_count_set,omitempty"`
 	EdgesBackfillPending   bool      `json:"edges_backfill_pending,omitempty"`
 	FilesSkipped           int       `json:"files_skipped,omitempty"`
 	IssuesCount            int       `json:"issues_count,omitempty"`
@@ -2043,6 +2045,10 @@ func DecodeSyncStateRecord(raw []byte, rec *SyncStateRecord) error {
 			rec.SymbolsIndexed, err = jsoncodec.Int(val, dt)
 		case "edges_indexed":
 			rec.EdgesIndexed, err = jsoncodec.Int(val, dt)
+		case "caption_anchors_count":
+			rec.CaptionAnchorsCount, err = jsoncodec.Int(val, dt)
+		case "caption_anchors_count_set":
+			rec.CaptionAnchorsCountSet, err = jsoncodec.Bool(val, dt)
 		case "edges_backfill_pending":
 			rec.EdgesBackfillPending, err = jsoncodec.Bool(val, dt)
 		case "files_skipped":
@@ -2156,6 +2162,8 @@ func SyncStateEqualExceptSyncedAt(a, b SyncStateRecord) bool {
 		a.ChunksIndexed == b.ChunksIndexed &&
 		a.SymbolsIndexed == b.SymbolsIndexed &&
 		a.EdgesIndexed == b.EdgesIndexed &&
+		a.CaptionAnchorsCount == b.CaptionAnchorsCount &&
+		a.CaptionAnchorsCountSet == b.CaptionAnchorsCountSet &&
 		a.EdgesBackfillPending == b.EdgesBackfillPending &&
 		a.FilesSkipped == b.FilesSkipped &&
 		a.IssuesCount == b.IssuesCount &&

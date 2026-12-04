@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/collections/chunking"
 
@@ -209,12 +210,30 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		cleanAfter := cleanBefore && gitHeadSHA(cfg.RepoDir) == stats.HeadSHA && gitWorkingTreeClean(cfg.RepoDir)
 		workingTreeClean = &cleanAfter
 	}
+	prevCaptionCount := 0
+	prevCaptionSet := false
+	if prevState, ok, pErr := st.GetSyncState("repo"); pErr == nil && ok {
+		prevCaptionCount = prevState.CaptionAnchorsCount
+		prevCaptionSet = prevState.CaptionAnchorsCountSet || prevState.CaptionAnchorsCount > 0
+	}
+	captionAnchorsCount := prevCaptionCount
+	if st.DocOutlines != nil {
+		if n, nErr := st.DocOutlines.EstimatedDocumentCount(); nErr == nil && n > 0 {
+			if stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || !prevCaptionSet {
+				captionAnchorsCount = countDocOutlineCaptions(st)
+			}
+		} else {
+			captionAnchorsCount = 0
+		}
+	}
 	rec := store.SyncStateRecord{
 		GitHubRepo:             cfg.GitHubRepo,
 		RepoDir:                cfg.RepoDir,
 		SourceKind:             cfg.ResolvedSourceKind(),
 		HeadSHA:                stats.HeadSHA,
 		WorkingTreeClean:       workingTreeClean,
+		CaptionAnchorsCount:    captionAnchorsCount,
+		CaptionAnchorsCountSet: true,
 		FilesIndexed:           totalIndexed,
 		ChunksIndexed:          totalChunks,
 		SymbolsIndexed:         totalSymbols,
@@ -440,12 +459,30 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 			prev.ChunksIndexed = totalChunks
 			prev.SymbolsIndexed = totalSymbols
 			prev.EdgesIndexed = totalEdges
+			if st.DocOutlines != nil && (stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || !prev.CaptionAnchorsCountSet) {
+				prev.CaptionAnchorsCount = countDocOutlineCaptions(st)
+				prev.CaptionAnchorsCountSet = true
+			}
 		}
 		if err := st.PutSyncState("repo", prev); err != nil {
 			return stats, fmt.Errorf("save repo sync state: %w", err)
 		}
 	}
 	return stats, nil
+}
+
+func countDocOutlineCaptions(st *store.Store) int {
+	if st == nil || st.DocOutlines == nil {
+		return 0
+	}
+	count := 0
+	_ = doccodec.ForEachJSON(st.DocOutlines, 256, func(_, raw []byte) error {
+		_, _ = jsonparser.ArrayEach(raw, func(_ []byte, _ jsonparser.ValueType, _ int, _ error) {
+			count++
+		}, "captions")
+		return nil
+	})
+	return count
 }
 
 type pendingChunk struct {

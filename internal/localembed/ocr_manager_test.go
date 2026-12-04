@@ -255,3 +255,44 @@ func TestPinnedLinuxVulkanLlamaAssets(t *testing.T) {
 		t.Fatalf("expected TREEDB_LLAMA_CPU_ONLY=1 to disable hasLinuxVulkanGPU")
 	}
 }
+
+func TestManagerStatusReportsServerModeAndBackendWithoutWaking(t *testing.T) {
+	mgr := NewManager()
+	defer mgr.Shutdown()
+
+	useCPU := false
+	ocrSpec := DefaultLightOnOCRSpec(t.TempDir())
+	ocrSpec.UseGPU = &useCPU
+	embedSpec := Spec{
+		Preset:     "qwen3-0.6b",
+		Model:      "Qwen3-Embedding-0.6B-Q8_0.gguf",
+		ServerMode: ServerModeEmbedding,
+		UseGPU:     &useCPU,
+		IdleTTL:    DefaultIdleTTL,
+	}
+
+	// Register instances without starting them (sleeping state).
+	_ = mgr.getOrCreate(ocrSpec)
+	_ = mgr.getOrCreate(embedSpec)
+
+	statuses := mgr.Status()
+	if len(statuses) != 2 {
+		t.Fatalf("expected 2 statuses, got %+v", statuses)
+	}
+	byMode := map[string]InstanceStatus{}
+	for _, st := range statuses {
+		byMode[st.ServerMode] = st
+		if st.State != "sleeping" || st.WakeCount != 0 || st.PID != 0 {
+			t.Fatalf("Status() must be strictly read-only and never wake sleeping server: %+v", st)
+		}
+		if st.Backend != "cpu" {
+			t.Fatalf("expected cpu backend when UseGPU=false, got %+v", st)
+		}
+	}
+	if byMode[ServerModeChat].Preset != LightOnOCR3Preset {
+		t.Fatalf("expected chat server_mode for LightOnOCR-3, got %+v", byMode)
+	}
+	if byMode[ServerModeEmbedding].Preset != "qwen3-0.6b" {
+		t.Fatalf("expected embedding server_mode for qwen3-0.6b, got %+v", byMode)
+	}
+}
