@@ -21,6 +21,7 @@ import (
 	"github.com/snissn/compress/zstd"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 
+	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -50,8 +51,10 @@ type PackOptions struct {
 	EmbedPreset          string
 	EmbedProvider        string
 	EmbedModel           string
-	EmbedDims            int
-	EmbedFingerprint     string
+	EmbedDims               int
+	EmbedFingerprint        string
+	TextAnalyzer            string
+	TextAnalyzerFingerprint string
 	// EmitRemoteLayout, when true, additionally emits a tiny index-only archive
 	// (treedb-index-meta-*.tar.zst, excluding leaf_vlog/*.log and value_vlog/*.log)
 	// plus flat per-segment .log assets so clients can open the pack over HTTP
@@ -266,32 +269,53 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 		builtAt = builtAt.UTC()
 	}
 
+	textAnalyzer := strings.TrimSpace(opts.TextAnalyzer)
+	textAnalyzerFingerprint := strings.TrimSpace(opts.TextAnalyzerFingerprint)
+	if textAnalyzer == "" && strings.TrimSpace(opts.DataDir) != "" {
+		if st, err := store.Open(config.Config{
+			DataDir:       strings.TrimSpace(opts.DataDir),
+			DisableGitHub: true,
+			DisableWatch:  true,
+		}, true); err == nil {
+			spec := st.TextAnalyzerFor(st.RepoChunks)
+			_ = st.Close()
+			textAnalyzer = string(spec.Analyzer)
+			if textAnalyzerFingerprint == "" {
+				textAnalyzerFingerprint = store.TextAnalyzerFingerprintFor(spec.Analyzer, spec.Options)
+			}
+		}
+	} else if textAnalyzerFingerprint == "" && textAnalyzer == string(store.TextAnalyzer) {
+		textAnalyzerFingerprint = store.TextAnalyzerFingerprint()
+	}
+
 	manifest := Manifest{
-		FormatVersion:          FormatVersion,
-		PackKind:               PackKindPhysical,
-		SchemaVersion:          schemaVer,
-		TreeDBRepoMCPVersion:   strings.TrimSpace(opts.TreeDBRepoMCPVersion),
-		GoMapModuleVersion:     gomapVer,
-		Repo:                   strings.TrimSpace(opts.Repo),
-		SourceKind:             strings.TrimSpace(opts.SourceKind),
-		GitRef:                 strings.TrimSpace(opts.GitRef),
-		Tag:                    strings.TrimSpace(opts.Tag),
-		IndexedSHA:             strings.TrimSpace(opts.IndexedSHA),
-		BuiltAt:                builtAt.Format(time.RFC3339),
-		DurabilityProfile:      durabilityProfile,
-		WALExcluded:            true,
-		IndexOuterLeavesInVLog: indexOuterLeavesInVLog,
-		FilesIndexed:           opts.FilesIndexed,
-		ChunksIndexed:          opts.ChunksIndexed,
-		SymbolsIndexed:         opts.SymbolsIndexed,
-		EmbedPreset:            strings.TrimSpace(opts.EmbedPreset),
-		EmbedProvider:          strings.TrimSpace(opts.EmbedProvider),
-		EmbedModel:             strings.TrimSpace(opts.EmbedModel),
-		EmbedDims:              opts.EmbedDims,
-		EmbedFingerprint:       strings.TrimSpace(opts.EmbedFingerprint),
-		ArchiveName:            archiveName,
-		UnpackedBytes:          unpackedBytes,
-		Files:                  files,
+		FormatVersion:           FormatVersion,
+		PackKind:                PackKindPhysical,
+		SchemaVersion:           schemaVer,
+		TreeDBRepoMCPVersion:    strings.TrimSpace(opts.TreeDBRepoMCPVersion),
+		GoMapModuleVersion:      gomapVer,
+		Repo:                    strings.TrimSpace(opts.Repo),
+		SourceKind:              strings.TrimSpace(opts.SourceKind),
+		GitRef:                  strings.TrimSpace(opts.GitRef),
+		Tag:                     strings.TrimSpace(opts.Tag),
+		IndexedSHA:              strings.TrimSpace(opts.IndexedSHA),
+		BuiltAt:                 builtAt.Format(time.RFC3339),
+		DurabilityProfile:       durabilityProfile,
+		WALExcluded:             true,
+		IndexOuterLeavesInVLog:  indexOuterLeavesInVLog,
+		FilesIndexed:            opts.FilesIndexed,
+		ChunksIndexed:           opts.ChunksIndexed,
+		SymbolsIndexed:          opts.SymbolsIndexed,
+		EmbedPreset:             strings.TrimSpace(opts.EmbedPreset),
+		EmbedProvider:           strings.TrimSpace(opts.EmbedProvider),
+		EmbedModel:              strings.TrimSpace(opts.EmbedModel),
+		EmbedDims:               opts.EmbedDims,
+		EmbedFingerprint:        strings.TrimSpace(opts.EmbedFingerprint),
+		TextAnalyzer:            textAnalyzer,
+		TextAnalyzerFingerprint: textAnalyzerFingerprint,
+		ArchiveName:             archiveName,
+		UnpackedBytes:           unpackedBytes,
+		Files:                   files,
 	}
 
 	// Embedded manifest omits archive_sha256 and archive_bytes to avoid self-hashing.

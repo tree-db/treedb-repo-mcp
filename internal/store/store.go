@@ -2,11 +2,14 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -986,6 +989,48 @@ func TextAnalyzerOptions() *collections.TextAnalyzerOptions {
 		Stemmer:   collections.TextStemmerEnglish,
 		StopWords: ConservativeStopWords,
 	}
+}
+
+// TextAnalyzerFingerprintFor returns a deterministic fingerprint encoding the
+// lexical analyzer, stemmer, and normalized stopword list.
+func TextAnalyzerFingerprintFor(analyzer collections.TextAnalyzer, opts *collections.TextAnalyzerOptions) string {
+	a := strings.TrimSpace(string(analyzer))
+	if a == "" {
+		a = string(collections.TextAnalyzerSimple)
+	}
+	stemmer := ""
+	var stops []string
+	if opts != nil {
+		stemmer = strings.TrimSpace(string(opts.Stemmer))
+		if len(opts.StopWords) > 0 {
+			stops = make([]string, 0, len(opts.StopWords))
+			for _, w := range opts.StopWords {
+				if tw := strings.ToLower(strings.TrimSpace(w)); tw != "" {
+					stops = append(stops, tw)
+				}
+			}
+			sort.Strings(stops)
+			dedup := stops[:0]
+			for _, w := range stops {
+				if len(dedup) == 0 || dedup[len(dedup)-1] != w {
+					dedup = append(dedup, w)
+				}
+			}
+			stops = dedup
+		}
+	}
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "analyzer=%s\nstemmer=%s\nstopwords_count=%d\n", a, stemmer, len(stops))
+	for _, w := range stops {
+		_, _ = fmt.Fprintf(h, "sw=%s\n", w)
+	}
+	return fmt.Sprintf("%s:stem=%s:sw=%d:%s", a, stemmer, len(stops), hex.EncodeToString(h.Sum(nil))[:16])
+}
+
+// TextAnalyzerFingerprint returns the deterministic fingerprint for the
+// default store TextAnalyzer and TextAnalyzerOptions().
+func TextAnalyzerFingerprint() string {
+	return TextAnalyzerFingerprintFor(TextAnalyzer, TextAnalyzerOptions())
 }
 
 // TextAnalyzerFor returns the immutable persisted text-v2 analyzer and options

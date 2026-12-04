@@ -147,3 +147,14 @@ Run `treedb-repo-mcp embed-presets` to inspect all built-in presets, or see [`be
 | `qwen3-embedding-0.6b` | Qwen3-Embedding-0.6B Q8_0 | `llama.cpp` | 1024 | 610 MB | 39.0 s | 89 ms | 0.730 | 32K long-context retrieval |
 | `bge-m3` | BAAI/bge-m3 | `openai_compat` | 1024 | 2.3 GB | 1.5 s (GPU) | - | 0.743 | Dedicated GPU servers |
 | `lexical` | None (BM25F + AST symbols) | none | 0 | 0 MB | <0.1 s | <1 ms | 0.720 | Zero-dependency instant CI |
+
+## CI-Friendly Retrieval Quality (#41)
+
+- **Zero-GPU code-aware lexical default (`TextAnalyzerCode`):** All TreeDB text-v2 indexes default to `collections.TextAnalyzerCode` with English stemming and `store.ConservativeStopWords`. Compound identifiers — camelCase (`useEffectEvent` → `"effect event"`), snake_case (`open_backend_cached` → `"backend cached"`), acronyms (`HTTPServerConfig` → `"http server"`), and package/path segments (`github.com/snissn/gomap/TreeDB` → `"treedb"` / `"tree db"`) — achieve **100% Recall@1 / 1.00 MRR** in `TestCodeAnalyzerRetrievalEval` (vs. 40% Recall@1 / 0.40 MRR on legacy `TextAnalyzerSimple`, which misses camelCase/acronym splits).
+- **Measured analyzer cost (`BenchmarkCodeAnalyzer`, Apple M3, `go test -bench=BenchmarkCodeAnalyzer -benchmem ./internal/search/...`):**
+  - Go chunk: ~118 µs/op (`3.70 MB/s`, `6,544 B/op`, `88 allocs/op`)
+  - TypeScript chunk: ~95 µs/op (`4.93 MB/s`, `6,512 B/op`, `86 allocs/op`)
+  - Python chunk: ~134 µs/op (`3.34 MB/s`, `6,512 B/op`, `86 allocs/op`)
+  - Combined Go+TS+Python: ~281 µs/op (`4.82 MB/s`, `26,240 B/op`, `240 allocs/op`)
+- **Optional lightweight CI embedding presets:** Choose `embed-preset: lexical` for zero-dependency sub-second CI packs, `embed-preset: embeddinggemma-2-256` (256-dim Matryoshka via `scripts/ci_embed_llama.sh`, 3× smaller vectors, 0.780 hybrid MRR@10), or `embed-preset: jina-code-v2-onnx` (INT8 ONNX Runtime via `scripts/ci_embed_onnx.py`, 7 ms query p50, zero PyTorch).
+- **Manifest provenance (`text_analyzer` & `text_analyzer_fingerprint`):** `treedb-index-manifest.json` records `text_analyzer` (default `"code"`) and a deterministic `text_analyzer_fingerprint` encoding the analyzer, stemmer, and normalized stopword set (e.g. `code:stem=english:sw=28:<sha256-prefix>`). Both fields are `omitempty` so legacy packs without them remain backward-compatible, while `verify-pack` enforces strict outer-vs-embedded parity when present.

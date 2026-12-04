@@ -116,6 +116,7 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 
 		rec, _, _ := st.GetSyncState("repo")
 		ghRec, _, _ := st.GetSyncState("github")
+		analyzerSpec := st.TextAnalyzerFor(st.RepoChunks)
 		if err := st.Close(); err != nil {
 			return fmt.Errorf("close store: %w", err)
 		}
@@ -144,6 +145,8 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 		packOpts.EmbedModel = firstNonEmpty(cfg.Embedding.Model, rec.EmbedModel)
 		packOpts.EmbedDims = firstPositive(cfg.Embedding.Dimensions, rec.EmbedDims)
 		packOpts.EmbedFingerprint = firstNonEmpty(cfg.Embedding.Fingerprint(), rec.EmbedFingerprint)
+		packOpts.TextAnalyzer = string(analyzerSpec.Analyzer)
+		packOpts.TextAnalyzerFingerprint = store.TextAnalyzerFingerprintFor(analyzerSpec.Analyzer, analyzerSpec.Options)
 	} else {
 		// --sync=false: never invoke DefaultConfig(".") / DetectGitHubRepo(".")
 		// and never initialize an empty database.
@@ -198,6 +201,7 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 			return fmt.Errorf("read sync_state repo: %w", err)
 		}
 		ghRec, _, _ := st.GetSyncState("github")
+		analyzerSpec := st.TextAnalyzerFor(st.RepoChunks)
 		if err := st.Close(); err != nil {
 			return fmt.Errorf("close store: %w", err)
 		}
@@ -233,6 +237,8 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 		packOpts.EmbedModel = firstNonEmpty(cfg.Embedding.Model, rec.EmbedModel)
 		packOpts.EmbedDims = firstPositive(cfg.Embedding.Dimensions, rec.EmbedDims)
 		packOpts.EmbedFingerprint = firstNonEmpty(cfg.Embedding.Fingerprint(), rec.EmbedFingerprint)
+		packOpts.TextAnalyzer = string(analyzerSpec.Analyzer)
+		packOpts.TextAnalyzerFingerprint = store.TextAnalyzerFingerprintFor(analyzerSpec.Analyzer, analyzerSpec.Options)
 	}
 
 	res, err := releasepack.PackPhysicalStore(ctx, packOpts)

@@ -998,6 +998,11 @@ func verifyManifestParity(outer, embedded Manifest) error {
 		outer.EmbedFingerprint != embedded.EmbedFingerprint {
 		return errors.New("releasepack: manifest embedding metadata mismatch between outer and embedded")
 	}
+	if outer.TextAnalyzer != embedded.TextAnalyzer ||
+		outer.TextAnalyzerFingerprint != embedded.TextAnalyzerFingerprint {
+		return fmt.Errorf("releasepack: manifest text_analyzer metadata mismatch: outer=(%q, %q) embedded=(%q, %q)",
+			outer.TextAnalyzer, outer.TextAnalyzerFingerprint, embedded.TextAnalyzer, embedded.TextAnalyzerFingerprint)
+	}
 	if outer.ArchiveName != embedded.ArchiveName {
 		return fmt.Errorf("releasepack: manifest archive_name mismatch: outer=%q embedded=%q", outer.ArchiveName, embedded.ArchiveName)
 	}

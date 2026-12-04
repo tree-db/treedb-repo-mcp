@@ -100,6 +100,8 @@ type Manifest struct {
 	EmbedModel               string               `json:"embed_model,omitempty"`
 	EmbedDims                int                  `json:"embed_dims,omitempty"`
 	EmbedFingerprint         string               `json:"embed_fingerprint,omitempty"`
+	TextAnalyzer             string               `json:"text_analyzer,omitempty"`
+	TextAnalyzerFingerprint  string               `json:"text_analyzer_fingerprint,omitempty"`
 	ArchiveName              string               `json:"archive_name"`
 	ArchiveSHA256            string               `json:"archive_sha256,omitempty"`
 	ArchiveBytes             int64                `json:"archive_bytes,omitempty"`
@@ -260,6 +262,10 @@ func ParseManifestJSON(raw []byte) (Manifest, error) {
 			m.EmbedDims, fErr = jsoncodec.Int(val, dt)
 		case "embed_fingerprint":
 			m.EmbedFingerprint, fErr = jsoncodec.String(val, dt, &scratch)
+		case "text_analyzer":
+			m.TextAnalyzer, fErr = jsoncodec.String(val, dt, &scratch)
+		case "text_analyzer_fingerprint":
+			m.TextAnalyzerFingerprint, fErr = jsoncodec.String(val, dt, &scratch)
 		case "archive_name":
 			m.ArchiveName, fErr = jsoncodec.String(val, dt, &scratch)
 		case "archive_sha256":
