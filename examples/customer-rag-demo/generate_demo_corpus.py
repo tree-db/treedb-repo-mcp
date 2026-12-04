@@ -42,7 +42,8 @@ INSERT INTO public.accounts (account_id, company_name, segment, stage, arr_usd, 
     ('acct-hooli', 'Hooli Cloud Platforms', 'Enterprise', 'Negotiation', 540000, 420, 'US-West', 'david.cho', '2026-Q4', 'RivalDB Cloud'),
     ('acct-stark', 'Stark Aerospace Telemetry', 'Enterprise', 'Technical-Eval', 390000, 280, 'US-East', 'samir.patel', '2027-Q1', 'LegacySearch ES'),
     ('acct-wayne', 'Wayne Capital Partners', 'Mid-Market', 'Closed-Won', 180000, 140, 'US-East', 'elena.rossi', '2027-Q1', 'PineVector'),
-    ('acct-cyberdyne', 'Cyberdyne Robotics GmbH', 'Enterprise', 'Security-Review', 475000, 360, 'EU-Central', 'samir.patel', '2026-Q4', 'RivalDB Cloud');
+    ('acct-cyberdyne', 'Cyberdyne Robotics GmbH', 'Enterprise', 'Security-Review', 475000, 360, 'EU-Central', 'samir.patel', '2026-Q4', 'RivalDB Cloud'),
+    ('acct-acme', 'Acme Industries LLC', 'Enterprise', 'Renewal-Review', 520000, 380, 'US-East', 'maya.lin', '2026-Q4', 'RivalDB Cloud');
 
 COPY public.accounts (account_id, company_name, segment, stage, arr_usd, seat_count, region, owner, renewal_quarter, primary_competitor) FROM stdin;
 acct-massive\tMassive Dynamic Media\tMid-Market\tDiscovery\t95000\t75\tUS-West\tdavid.cho\t2027-Q2\tPineVector
@@ -335,6 +336,24 @@ CALL_TRANSCRIPT_MD = """\
 
 - Deliver signed TreeDB tenant pack (`--emit-remote-layout=true`) to Globex InfoSec by Friday.
 - Confirm VP Sales + CRO sign-off on `DISC-RIVAL-BUYOUT` (22% cap) for 350 seats (`TIER-3`).
+- Track active order form `CNT-GLOBEX-2026`, renewal milestone `REN-GLOBEX-2026Q4`, tier `Ent+`, executive sponsor Marcus Vance, and security ticket `TKT-4502` (CMK envelope audit).
+"""
+
+ACME_RENEWAL_BRIEF_MD = """\
+# Renewal & Executive Account Brief: Acme Corp (`acct-acme`)
+
+- **Legal Entity:** Acme Industries LLC (commonly referred to as Acme Corp or ACME)
+- **Contract ID:** `CNT-ACME-2026`
+- **Renewal Window:** `REN-ACME-2026Q4` ($520,000 ARR, 380 seats)
+- **Subscribed Tier:** Enterprise Plus (billing shorthand: `Ent+`, mapped to `TIER-3`)
+- **Executive Sponsor:** Priya Nair (VP Engineering)
+
+## Active Escalations & Commercial Context
+
+1. **Support Escalation (`TKT-4419` / `Ticket #4419`):** ACME opened `TKT-4419` regarding automated KMS key rotation verification on offline HTTP Range packs. Engineering confirmed fix parity with [rfp_security_compliance.pdf](./rfp_security_compliance.pdf) (`SEC-CMK-409`).
+2. **Tier Alignment (`Enterprise Plus` / `Ent+`):** Acme Corp is renewing under `CNT-ACME-2026` on the `Ent+` (`Enterprise Plus`) packaging tier with 380 seats and multi-region VPC deployment. See [q4_enterprise_pricing.xlsx](./q4_enterprise_pricing.xlsx).
+3. **Executive Alignment:** Priya Nair sponsored the Q4 renewal (`REN-ACME-2026Q4`) for Acme Industries LLC after reviewing [battlecard_vs_rivaldb.docx](./battlecard_vs_rivaldb.docx).
+4. **Portfolio Note (Cross-Account Benchmark):** Unlike Globex (which is still in initial procurement), ACME already passed SOC 2 legal sign-off and only requires closing `TKT-4419` before countersigning `REN-ACME-2026Q4`.
 """
 
 
@@ -352,6 +371,7 @@ def main() -> None:
     write_xlsx(docs_dir / "q4_enterprise_pricing.xlsx")
     write_pdf(docs_dir / "rfp_security_compliance.pdf")
     (docs_dir / "call_transcript_globex.md").write_text(CALL_TRANSCRIPT_MD, encoding="utf-8")
+    (docs_dir / "acme_renewal_brief.md").write_text(ACME_RENEWAL_BRIEF_MD, encoding="utf-8")
 
     print(f"Generated sales tenant corpus in {out_dir}:")
     for p in sorted(out_dir.rglob("*")):

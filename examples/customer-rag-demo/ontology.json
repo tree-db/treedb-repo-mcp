@@ -1,0 +1,230 @@
+{
+  "version": "1.0",
+  "namespace": "sales_ontology",
+  "description": "Closed B2B Sales & Customer RAG ontology for deterministic Tier-1 grounding and optional Tier-2 constrained-JSON-schema LLM extraction.",
+  "entity_types": {
+    "Customer": {
+      "id_prefix": "cust:",
+      "description": "A B2B customer account or prospect organization."
+    },
+    "Contract": {
+      "id_prefix": "contract:",
+      "description": "A commercial order form or master subscription contract."
+    },
+    "Renewal": {
+      "id_prefix": "renewal:",
+      "description": "A scheduled subscription renewal event or renewal window."
+    },
+    "ProductTier": {
+      "id_prefix": "tier:",
+      "description": "A commercial packaging or deployment tier."
+    },
+    "SupportTicket": {
+      "id_prefix": "ticket:",
+      "description": "An escalated technical support or security engineering ticket."
+    },
+    "ExecSponsor": {
+      "id_prefix": "sponsor:",
+      "description": "An executive buyer, CISO, or VP sponsor at a customer account."
+    }
+  },
+  "relation_types": {
+    "HAS_CONTRACT": {
+      "domain": "Customer",
+      "range": "Contract",
+      "description": "Links a Customer to an active or pending commercial Contract."
+    },
+    "HAS_RENEWAL": {
+      "domain": "Customer",
+      "range": "Renewal",
+      "description": "Links a Customer to a scheduled Renewal milestone."
+    },
+    "SUBSCRIBES_TO": {
+      "domain": "Customer",
+      "range": "ProductTier",
+      "description": "Links a Customer to their target or subscribed ProductTier."
+    },
+    "OPENED_TICKET": {
+      "domain": "Customer",
+      "range": "SupportTicket",
+      "description": "Links a Customer to an active or historical SupportTicket."
+    },
+    "SPONSORED_BY": {
+      "domain": "Customer",
+      "range": "ExecSponsor",
+      "description": "Links a Customer to their named ExecSponsor."
+    }
+  },
+  "aliases": {
+    "Acme Corp": {
+      "canonical_id": "cust:acme",
+      "type": "Customer",
+      "canonical_name": "Acme Industries LLC"
+    },
+    "ACME": {
+      "canonical_id": "cust:acme",
+      "type": "Customer",
+      "canonical_name": "Acme Industries LLC"
+    },
+    "Acme Industries LLC": {
+      "canonical_id": "cust:acme",
+      "type": "Customer",
+      "canonical_name": "Acme Industries LLC"
+    },
+    "acct-acme": {
+      "canonical_id": "cust:acme",
+      "type": "Customer",
+      "canonical_name": "Acme Industries LLC"
+    },
+    "Globex Financial Systems": {
+      "canonical_id": "cust:globex",
+      "type": "Customer",
+      "canonical_name": "Globex Financial Systems"
+    },
+    "Globex Financial": {
+      "canonical_id": "cust:globex",
+      "type": "Customer",
+      "canonical_name": "Globex Financial Systems"
+    },
+    "Globex": {
+      "canonical_id": "cust:globex",
+      "type": "Customer",
+      "canonical_name": "Globex Financial Systems"
+    },
+    "acct-globex": {
+      "canonical_id": "cust:globex",
+      "type": "Customer",
+      "canonical_name": "Globex Financial Systems"
+    },
+    "Aperture Semiconductor": {
+      "canonical_id": "cust:aperture",
+      "type": "Customer",
+      "canonical_name": "Aperture Semiconductor"
+    },
+    "Aperture": {
+      "canonical_id": "cust:aperture",
+      "type": "Customer",
+      "canonical_name": "Aperture Semiconductor"
+    },
+    "acct-aperture": {
+      "canonical_id": "cust:aperture",
+      "type": "Customer",
+      "canonical_name": "Aperture Semiconductor"
+    },
+    "Umbrella Health Systems": {
+      "canonical_id": "cust:umbrella",
+      "type": "Customer",
+      "canonical_name": "Umbrella Health Systems"
+    },
+    "Umbrella Health": {
+      "canonical_id": "cust:umbrella",
+      "type": "Customer",
+      "canonical_name": "Umbrella Health Systems"
+    },
+    "acct-umbrella": {
+      "canonical_id": "cust:umbrella",
+      "type": "Customer",
+      "canonical_name": "Umbrella Health Systems"
+    },
+    "Enterprise Plus": {
+      "canonical_id": "tier:enterprise_plus",
+      "type": "ProductTier",
+      "canonical_name": "Enterprise Plus"
+    },
+    "Ent+": {
+      "canonical_id": "tier:enterprise_plus",
+      "type": "ProductTier",
+      "canonical_name": "Enterprise Plus"
+    },
+    "TIER-3": {
+      "canonical_id": "tier:enterprise_plus",
+      "type": "ProductTier",
+      "canonical_name": "Enterprise Plus"
+    },
+    "Enterprise Global": {
+      "canonical_id": "tier:enterprise_plus",
+      "type": "ProductTier",
+      "canonical_name": "Enterprise Plus"
+    },
+    "Sovereign Air-Gap": {
+      "canonical_id": "tier:sovereign_air_gap",
+      "type": "ProductTier",
+      "canonical_name": "Sovereign Air-Gap"
+    },
+    "TIER-4": {
+      "canonical_id": "tier:sovereign_air_gap",
+      "type": "ProductTier",
+      "canonical_name": "Sovereign Air-Gap"
+    },
+    "Enterprise Core": {
+      "canonical_id": "tier:enterprise_core",
+      "type": "ProductTier",
+      "canonical_name": "Enterprise Core"
+    },
+    "TIER-2": {
+      "canonical_id": "tier:enterprise_core",
+      "type": "ProductTier",
+      "canonical_name": "Enterprise Core"
+    },
+    "CNT-ACME-2026": {
+      "canonical_id": "contract:cnt-acme-2026",
+      "type": "Contract",
+      "canonical_name": "CNT-ACME-2026"
+    },
+    "CNT-GLOBEX-2026": {
+      "canonical_id": "contract:cnt-globex-2026",
+      "type": "Contract",
+      "canonical_name": "CNT-GLOBEX-2026"
+    },
+    "CNT-APERTURE-2026": {
+      "canonical_id": "contract:cnt-aperture-2026",
+      "type": "Contract",
+      "canonical_name": "CNT-APERTURE-2026"
+    },
+    "REN-ACME-2026Q4": {
+      "canonical_id": "renewal:ren-acme-2026q4",
+      "type": "Renewal",
+      "canonical_name": "REN-ACME-2026Q4"
+    },
+    "REN-GLOBEX-2026Q4": {
+      "canonical_id": "renewal:ren-globex-2026q4",
+      "type": "Renewal",
+      "canonical_name": "REN-GLOBEX-2026Q4"
+    },
+    "REN-APERTURE-2026Q4": {
+      "canonical_id": "renewal:ren-aperture-2026q4",
+      "type": "Renewal",
+      "canonical_name": "REN-APERTURE-2026Q4"
+    },
+    "TKT-4419": {
+      "canonical_id": "ticket:tkt-4419",
+      "type": "SupportTicket",
+      "canonical_name": "TKT-4419"
+    },
+    "Ticket #4419": {
+      "canonical_id": "ticket:tkt-4419",
+      "type": "SupportTicket",
+      "canonical_name": "TKT-4419"
+    },
+    "TKT-4502": {
+      "canonical_id": "ticket:tkt-4502",
+      "type": "SupportTicket",
+      "canonical_name": "TKT-4502"
+    },
+    "Ticket #4502": {
+      "canonical_id": "ticket:tkt-4502",
+      "type": "SupportTicket",
+      "canonical_name": "TKT-4502"
+    },
+    "Priya Nair": {
+      "canonical_id": "sponsor:priya-nair",
+      "type": "ExecSponsor",
+      "canonical_name": "Priya Nair"
+    },
+    "Marcus Vance": {
+      "canonical_id": "sponsor:marcus-vance",
+      "type": "ExecSponsor",
+      "canonical_name": "Marcus Vance"
+    }
+  }
+}

@@ -1,0 +1,154 @@
+# Drop-in GitHub Actions workflow for any PR review bot or CI review step
+# using treedb-repo-mcp over Streamable HTTP (POST /mcp).
+#
+# Copy to .github/workflows/pr-review-bot.yml in your repository.
+name: PR Review Context & Drift Check (treedb-repo-mcp)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  pr-review-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (full history for commit-exact ref=<pr_sha>)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run PR Review Bot against treedb-repo-mcp Streamable HTTP endpoint
+        env:
+          # Point at a shared fleet treedb-repo-mcp Streamable HTTP server, or start
+          # a local ephemeral daemon inside the job (`treedb-repo-mcp daemon --http ...`).
+          TREEDB_MCP_URL: ${{ vars.TREEDB_MCP_URL }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          REPO_NAME: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import urllib.request
+
+          mcp_url = os.environ["TREEDB_MCP_URL"]
+          pr_sha = os.environ["PR_SHA"]
+          base_sha = os.environ["BASE_SHA"]
+          repo_name = os.environ["REPO_NAME"]
+
+          changed_files = subprocess.check_output(
+              ["git", "diff", "--name-only", f"{base_sha}...{pr_sha}"],
+              text=True,
+          ).splitlines()
+
+          req_id = 0
+          def call_tool(name, arguments):
+              global req_id
+              req_id += 1
+              body = json.dumps({
+                  "jsonrpc": "2.0",
+                  "id": req_id,
+                  "method": "tools/call",
+                  "params": {"name": name, "arguments": arguments},
+              }).encode("utf-8")
+              req = urllib.request.Request(
+                  mcp_url,
+                  data=body,
+                  headers={"Content-Type": "application/json", "Accept": "application/json"},
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  payload = json.loads(resp.read().decode("utf-8"))
+              text = "\n".join(
+                  c.get("text", "")
+                  for c in payload.get("result", {}).get("content", [])
+                  if c.get("type") == "text"
+              )
+              return json.loads(text)
+
+          # 1. Inspect changed files' AST symbol outlines on the exact PR head commit.
+          outlines = call_tool("find_symbol", {
+              "repo": repo_name,
+              "paths": changed_files[:8],
+              "ref": pr_sha,
+          })
+
+          # 2. Check code-linked architectural invariants and [STALE CODE] drift warnings.
+          pack = call_tool("memory_pack", {
+              "repo": repo_name,
+              "query": " ".join(changed_files[:6]),
+              "ref": pr_sha,
+              "max_tokens": 1500,
+          })
+
+          # 3. Compute 2-hop AST blast radius for the first modified callable symbol.
+          import re as _re
+          diff_out = subprocess.check_output(
+              ["git", "diff", "-U0", f"{base_sha}...{pr_sha}"],
+              text=True,
+          )
+          changed_lines_by_file = {}
+          cur_file = None
+          for dline in diff_out.splitlines():
+              if dline.startswith("+++ b/"):
+                  cur_file = dline[6:]
+              elif cur_file and dline.startswith("@@ "):
+                  m = _re.search(r"\+(\d+)(?:,(\d+))?", dline)
+                  if m:
+                      start = int(m.group(1))
+                      count = int(m.group(2)) if m.group(2) is not None else 1
+                      changed_lines_by_file.setdefault(cur_file, []).append(
+                          (start, start + max(count, 1) - 1)
+                      )
+
+          callable_kinds = {"function", "method", "func"}
+          first_sym = None
+          for hit in (outlines.get("hits") or outlines.get("symbols") or []):
+              kind = str(hit.get("kind") or "").lower()
+              name = hit.get("name")
+              path = hit.get("path") or ""
+              sline = int(hit.get("start_line") or hit.get("line") or 0)
+              eline = int(hit.get("end_line") or sline)
+              if not name or (kind and kind not in callable_kinds):
+                  continue
+              ranges = changed_lines_by_file.get(path) or []
+              if ranges and sline > 0 and any(not (eline < rs or sline > re_) for rs, re_ in ranges):
+                  first_sym = name
+                  break
+          if not first_sym:
+              for hit in (outlines.get("hits") or outlines.get("symbols") or []):
+                  kind = str(hit.get("kind") or "").lower()
+                  if hit.get("name") and (not kind or kind in callable_kinds):
+                      first_sym = hit["name"]
+                      break
+
+          blast = {}
+          if first_sym:
+              blast = call_tool("code_graph", {
+                  "repo": repo_name,
+                  "symbol": first_sym,
+                  "mode": "blast_radius",
+                  "depth": 2,
+                  "include_tests": False,
+                  "ref": pr_sha,
+              })
+
+          lines = [
+              "## Automated PR Review Context (`treedb-repo-mcp`)",
+              f"- **PR Head:** `{pr_sha[:12]}` (`{len(changed_files)}` changed files)",
+          ]
+          impact = blast.get("impact") or {}
+          if first_sym and impact.get("impacted_files"):
+              files_md = ", ".join(f"`{f}`" for f in impact["impacted_files"])
+              lines.append(f"- **Blast Radius (`{first_sym}`, depth=2):** {files_md}")
+          for w in pack.get("drift_warnings") or []:
+              lines.append(f"- **[STALE CODE] Drift Alert:** `{w}`")
+
+          comment_body = "\n".join(lines)
+          print(comment_body)
+          PY
