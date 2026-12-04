@@ -331,6 +331,22 @@ treedb-repo-mcp db import-jsonl --db /tmp/control-migrated.db --in /tmp/control.
 
 `db migrate-format` automatically preserves `bson` collections (`--preserve-bson=true`), preserves the 4 hybrid-searchable collections (`repo_chunks`, `gh_items`, `gh_comments`, `agent_memories`) and typed-storage/`ColumnStore` vector collections (`--preserve-typed-storage=true`) on `json` (rebuilding vector indexes without re-embedding), verifies exact per-collection document counts and formats on a fresh reopen before swapping, and keeps a timestamped `.bak.<timestamp>` backup of the original database.
 
+## Opt-In Elasticsearch-Compatible HTTP Subset (`/_search` & `/_bulk`)
+
+Single-repo daemons can opt into a zero-dependency Elasticsearch-compatible HTTP subset on both Unix socket and `--http` TCP listeners (never shadowing `/mcp`, `/health`, `/status`, `/cli/*`, or `/dashboard`):
+
+```bash
+# Read-only ES-compatible /_search (GET / stub + POST /_search + POST /{index}/_search)
+treedb-repo-mcp daemon --repo /path/to/repo --http 127.0.0.1:7337 --enable-es-compat
+
+# Opt-in /_bulk writes restricted strictly to user-managed es_* indices (16 MiB NDJSON cap)
+treedb-repo-mcp daemon --repo /path/to/repo --http 127.0.0.1:7337 --enable-es-compat --enable-es-write
+```
+
+- **Supported indices:** `repo` / `repo_chunks`, `gh_items`, `gh_comments`, `repo_symbols`, `facts`, user-managed `es_*` collections, and `_all` (absent optional indices return ES-shaped HTTP `404 index_not_found_exception`).
+- **Supported Query DSL:** `match_all`, `match`, `multi_match`, `simple_query_string` (`+`, `|`, `-`, `"phrase"`, `"phrase"~N`, `(...)`, `default_operator`, `fields`), `match_phrase` (with `slop`), single-level `bool` (`must`/`should`/`filter`/`must_not` with `term`, `terms`, `range`, `prefix`), `knn` (when embeddings are enabled), `hybrid` (`fusion: "rrf"`) / `rank.rrf`, `from`/`size` (`from + size <= 1000`), `_source`, `fields: ["_passage"]`, and `highlight`.
+- **Fail-closed safety:** `--enable-es-write` fails closed if `--enable-es-compat` is false; `/_bulk` returns HTTP `403` when writes are disabled or when targeting managed collections (`repo_chunks`, `gh_*`, `repo_symbols`, `facts`, `agent_memories`, `doc_*`); unsupported features (`aggs`, `script`, `nested`, `has_child`/`has_parent`, `scroll`, `pit`, `percolate`, nested `bool`, and cluster/mapping admin APIs) return ES-shaped HTTP `400 parsing_exception`.
+
 ## Bundled Agent Skills (Installed Automatically by `treedb-repo-mcp setup`)
 
 Portable agent skills embedded in the binary and stored under `skills/` (compatible with Antigravity, Codex, Claude Code, Cursor, and Pi):

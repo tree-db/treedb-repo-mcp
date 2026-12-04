@@ -20,6 +20,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/escompat"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/localembed"
@@ -219,32 +220,32 @@ type Daemon struct {
 	gitPollMu sync.Mutex
 	syncMu    sync.Mutex
 
-	stateMu            sync.Mutex
-	startedAt          time.Time
-	watching           bool
-	watchDegraded      bool
-	watchedDirs        int
-	gitPolling         bool
-	gitPullsApplied    int64
-	gitSyncPending     bool
-	githubPolling      bool
-	repoChangesApplied int64
-	dirtyWrites        bool
-	writeGen           uint64
-	storageGen         uint64
-	initialSyncing     bool
-	lastGitPoll        time.Time
-	lastRepoSync       time.Time
+	stateMu               sync.Mutex
+	startedAt             time.Time
+	watching              bool
+	watchDegraded         bool
+	watchedDirs           int
+	gitPolling            bool
+	gitPullsApplied       int64
+	gitSyncPending        bool
+	githubPolling         bool
+	repoChangesApplied    int64
+	dirtyWrites           bool
+	writeGen              uint64
+	storageGen            uint64
+	initialSyncing        bool
+	lastGitPoll           time.Time
+	lastRepoSync          time.Time
 	lastGitHubSync        time.Time
 	lastMaintain          time.Time
 	lastIdleDebtCheck     time.Time
 	idleDebtCheckInterval time.Duration
 	idleDebtMinBytes      int64
-	lastGitSkip        string
-	lastGitError       string
-	lastRepoError      string
-	lastGitHubError    string
-	ghRateLogUntil     time.Time
+	lastGitSkip           string
+	lastGitError          string
+	lastRepoError         string
+	lastGitHubError       string
+	ghRateLogUntil        time.Time
 
 	storageMu          sync.Mutex
 	storageCacheValid  bool
@@ -286,6 +287,9 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 		logf = log.Printf
 	}
 	cfg := st.Config()
+	if err := cfg.ValidateESCompat(); err != nil {
+		return nil, err
+	}
 	ghClient := opts.GitHubClient
 	if ghClient == nil && githubSyncAllowedForConfig(cfg) {
 		c, err := ingest.NewGitHubClient("")
@@ -636,6 +640,31 @@ func (d *Daemon) maintainLocked(ctx context.Context, force, compact bool) (colle
 		return mErr
 	})
 	return stats, err
+}
+
+// RunESBulkWrite executes fn while holding d.syncMu and preserving TreeDB
+// command-WAL reopen recovery, then marks dirtyWrites and invalidates cached
+// storage telemetry.
+func (d *Daemon) RunESBulkWrite(ctx context.Context, fn func(st *store.Store) error) error {
+	if d == nil {
+		return errors.New("daemon is nil")
+	}
+	d.syncMu.Lock()
+	defer d.syncMu.Unlock()
+
+	err := d.runStoreWriteLocked(ctx, fn)
+	if err == nil {
+		d.storageMu.Lock()
+		d.storageCacheValid = false
+		d.storageMu.Unlock()
+
+		d.stateMu.Lock()
+		d.dirtyWrites = true
+		d.writeGen++
+		d.storageGen++
+		d.stateMu.Unlock()
+	}
+	return err
 }
 
 // Status returns a snapshot of the daemon and underlying TreeDB store status.
@@ -1816,6 +1845,16 @@ func (d *Daemon) ServeWithReady(ctx context.Context, mcpHandler http.Handler, on
 	})
 	mux.HandleFunc("/cli/query", d.handleCLIQuery)
 	mux.HandleFunc("/cli/graph", d.handleCLIGraph)
+	if d.cfg.EnableESCompat {
+		esHandler := escompat.NewHandler(escompat.Options{
+			Config:        d.cfg,
+			StoreFn:       d.Store,
+			EngineFn:      d.Engine,
+			WriteFn:       d.RunESBulkWrite,
+			ServeRootStub: true,
+		})
+		mux.Handle("/", esHandler)
+	}
 
 	var servers []*http.Server
 	var listeners []net.Listener

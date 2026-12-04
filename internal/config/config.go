@@ -260,6 +260,8 @@ type Config struct {
 	PDFMaxExtractedBytes  int64           `json:"pdf_max_extracted_bytes,omitempty"`
 	PDFChunkSizeRunes     int             `json:"pdf_chunk_size_runes,omitempty"`
 	PDFChunkOverlapRunes  int             `json:"pdf_chunk_overlap_runes,omitempty"`
+	EnableESCompat        bool            `json:"enable_es_compat,omitempty"`
+	EnableESWrite         bool            `json:"enable_es_write,omitempty"`
 	Embedding             EmbeddingConfig `json:"embedding,omitempty"`
 }
 
@@ -636,6 +638,14 @@ func (c Config) ValidateDurabilityProfile() error {
 	default:
 		return fmt.Errorf("unsupported durability_profile %q (want %q, %q, or %q)", c.DurabilityProfile, DurabilityProfileAuto, DurabilityProfileCommandWALDurable, DurabilityProfileNoWALFast)
 	}
+}
+
+// ValidateESCompat fails closed when EnableESWrite is enabled without EnableESCompat.
+func (c Config) ValidateESCompat() error {
+	if c.EnableESWrite && !c.EnableESCompat {
+		return fmt.Errorf("enable_es_write requires enable_es_compat to be true")
+	}
+	return nil
 }
 
 func validateGitRefArg(field, value string) error {

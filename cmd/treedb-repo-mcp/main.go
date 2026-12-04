@@ -80,6 +80,8 @@ type commonFlags struct {
 	embedVectorMode     string
 	embedMaxTokens      int
 	embedQueryPrefix    string
+	enableESCompat      bool
+	enableESWrite       bool
 }
 
 func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
@@ -133,6 +135,8 @@ func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.embedVectorMode, "embed-vector-mode", envString("TREEDB_MCP_EMBED_VECTOR_MODE", config.VectorModeQuantizedRerank), "Default vector query mode (quantized_rerank or exact)")
 	fs.IntVar(&f.embedMaxTokens, "embed-max-tokens", envInt("TREEDB_MCP_EMBED_MAX_TOKENS", 0), "Maximum context window tokens for the embedding model (0 disables chunk-size validation)")
 	fs.StringVar(&f.embedQueryPrefix, "embed-query-prefix", os.Getenv("TREEDB_MCP_EMBED_QUERY_PREFIX"), "Optional asymmetric instruction prefix prepended only to search queries before embedding")
+	fs.BoolVar(&f.enableESCompat, "enable-es-compat", false, "Enable opt-in Elasticsearch-compatible /_search and /_bulk HTTP subset")
+	fs.BoolVar(&f.enableESWrite, "enable-es-write", false, "Allow opt-in ES-compatible /_bulk writes to user-managed es_* indices (requires --enable-es-compat)")
 }
 
 func envString(key, def string) string {
@@ -282,6 +286,11 @@ func (f commonFlags) toConfig() (config.Config, error) {
 	} else {
 		cfg.Embedding = embCfg
 	}
+	cfg.EnableESCompat = f.enableESCompat
+	cfg.EnableESWrite = f.enableESWrite
+	if err := cfg.ValidateESCompat(); err != nil {
+		return config.Config{}, err
+	}
 	if err := cfg.ValidateDurabilityProfile(); err != nil {
 		return config.Config{}, err
 	}
@@ -348,6 +357,12 @@ func (f commonFlags) daemonAutoStartArgs(cfg config.Config) []string {
 	}
 	if cfg.HTTPAddr != "" {
 		args = append(args, "--http", cfg.HTTPAddr)
+	}
+	if cfg.EnableESCompat {
+		args = append(args, "--enable-es-compat")
+	}
+	if cfg.EnableESWrite {
+		args = append(args, "--enable-es-write")
 	}
 	if cfg.GitPollInterval > 0 {
 		if cfg.GitRemote != "" {
@@ -688,6 +703,9 @@ func runSync(args []string) error {
 		}()
 	}
 
+	if cf.enableESWrite && !cf.enableESCompat {
+		return fmt.Errorf("--enable-es-write requires --enable-es-compat")
+	}
 	if strings.TrimSpace(cf.configPath) != "" {
 		defer applyAutoMemoryLimit(true)()
 		ctx, cancel := signalContext()
@@ -836,6 +854,9 @@ func runDaemon(args []string) error {
 
 	defer applyAutoMemoryLimit(false)()
 
+	if cf.enableESWrite && !cf.enableESCompat {
+		return fmt.Errorf("--enable-es-write requires --enable-es-compat")
+	}
 	if strings.TrimSpace(cf.configPath) != "" {
 		ctx, cancel := signalContext()
 		defer cancel()
@@ -912,6 +933,9 @@ func runMCPWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, s
 		return runPackMCPWithIO(ctx, pf, cf, explicit, *refreshInterval, profile, stdin, stdout, stderr, onListen)
 	}
 
+	if cf.enableESWrite && !cf.enableESCompat {
+		return fmt.Errorf("--enable-es-write requires --enable-es-compat")
+	}
 	if strings.TrimSpace(cf.configPath) != "" {
 		return runMultiMCP(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *readOnly, *noAutoStart, profile)
 	}
@@ -1030,6 +1054,9 @@ func runQueryWithWriters(ctx context.Context, args []string, stdout, stderr io.W
 		releasePackPin = resolved.ReleasePin
 		cfg = buildReadOnlyPackConfigFromResolved(resolved, embedCfg)
 	} else {
+		if cf.enableESWrite && !cf.enableESCompat {
+			return fmt.Errorf("--enable-es-write requires --enable-es-compat")
+		}
 		if strings.TrimSpace(cf.configPath) != "" {
 			return errors.New("query does not accept --config; use `treedb-repo-mcp mcp --config ...` or pass `--repo <path>`")
 		}
@@ -1209,6 +1236,9 @@ func runGraph(args []string) error {
 	if sym == "" {
 		return errors.New("symbol is required (pass --symbol <name> or positional arg)")
 	}
+	if cf.enableESWrite && !cf.enableESCompat {
+		return fmt.Errorf("--enable-es-write requires --enable-es-compat")
+	}
 	if strings.TrimSpace(cf.configPath) != "" {
 		return errors.New("graph does not accept --config; pass --repo <path>")
 	}
@@ -1297,6 +1327,9 @@ func runStatusWithWriters(ctx context.Context, args []string, stdout, stderr io.
 		return nil
 	}
 
+	if cf.enableESWrite && !cf.enableESCompat {
+		return fmt.Errorf("--enable-es-write requires --enable-es-compat")
+	}
 	if strings.TrimSpace(cf.configPath) != "" {
 		reg, err := config.LoadRegistry(cf.configPath)
 		if err != nil {

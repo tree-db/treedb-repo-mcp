@@ -241,7 +241,40 @@ pdf_ocr = "auto" # auto | all | off | cmd
 
 ---
 
-## 8. Registry Metadata & Agent Setup Manifest
+## 8. Opt-In Elasticsearch-Compatible `/_search` & `/_bulk` Subset
+
+Enable the opt-in ES-compatible HTTP endpoints on a single-repo daemon without shadowing `/mcp`, `/health`, `/status`, `/cli/*`, or `/dashboard`:
+
+```sh
+treedb-repo-mcp daemon --repo /path/to/repo --http 127.0.0.1:7337 --enable-es-compat
+```
+
+Example queries:
+
+```sh
+# Minimal cluster/version stub
+curl -s http://127.0.0.1:7337/ | jq .
+
+# simple_query_string + _source filter + _passage field
+curl -s -X POST http://127.0.0.1:7337/repo/_search \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "query": {"simple_query_string": {"query": "(alpha | beta) + consensus -legacy"}},
+    "_source": ["path", "lang"],
+    "fields": ["_passage"],
+    "size": 5
+  }' | jq .
+```
+
+To allow NDJSON `/_bulk` and `/{index}/_bulk` writes (strictly limited to user-managed `es_*` collections with a `16 MiB` request body cap; managed collections such as `repo_chunks`, `gh_*`, `repo_symbols`, `facts`, `agent_memories`, and `doc_*` are rejected with HTTP `403`), pass both flags:
+
+```sh
+treedb-repo-mcp daemon --repo /path/to/repo --http 127.0.0.1:7337 --enable-es-compat --enable-es-write
+```
+
+---
+
+## 9. Registry Metadata & Agent Setup Manifest
 
 - Official MCP Registry metadata: [`server.json`](../server.json) (`io.github.snissn/treedb-repo-mcp`)
 - One-prompt agent setup manifest: [`llms.txt`](../llms.txt)
