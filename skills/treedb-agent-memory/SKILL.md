@@ -2,7 +2,7 @@
 name: treedb-agent-memory
 description: "Use TreeDB (treedb-repo-mcp) as your persistent agent memory, knowledge graph, scoped handoff brain, and multi-agent coordination bus. Activate at task start to recall verified repo invariants via memory_pack and check peer activity via agent_activity, whenever discovering timeless architecture facts/gotchas to retain them with linked_paths and [STALE CODE] drift checks, when compacting context or handing off via memory_handoff -> memory_pack, and when coordinating across parallel agents with agent_message and optional heartbeat agent_lease."
 ---
-<!-- treedb-managed-skill: v1 -->
+<!-- treedb-managed-skill: v2 -->
 
 # TreeDB Scoped & Drift-Checked Agent Memory + Multi-Agent Coordination
 
@@ -64,15 +64,39 @@ Before compacting context, ending a session, or handing off an active investigat
 
 The fresh-context continuation then calls `memory_pack` with the same `namespace`/`branch` (`max_tokens: 600–1200`) to resume immediately without re-reading raw logs or grep dumps.
 
-### 4. Multi-Agent Coordination: Activity, Messaging & Optional Heartbeat Leases
+### 4. Peer Overlap Handshake Protocol (Mandatory at Task Start)
 
-When multiple agents may work on the same repository, PR, or incident in parallel, use TreeDB's built-in coordination tools (backed by the same TreeDB store — works in both full `treedb-repo-mcp` and standalone `memory-serve`, and visible live in `/dashboard`). Registered `repo` aliases and unambiguous short names automatically normalize to canonical `owner/repo` across all coordination and telemetry tools:
+Whenever multiple agents may be active in the same repository or workspace, execute this lightweight handshake **before editing any files**:
+
+1. **Use a distinct, descriptive `agent_id`:**
+   - Choose an `agent_id` that identifies your client and focus (e.g., `agy-wave5-coordinator`, `codex-es-compat`, `claude-dashboard-ui`, `cursor-vlog-gc`).
+   - **NEVER** use generic IDs like `agent`, `claude`, `codex`, or `assistant` — generic names collide in `/dashboard` and peer inboxes.
+2. **Scan active peers first (`agent_activity`):**
+   - Call `agent_activity(limit=20)` (optionally filtered with `repo="<owner/repo>"`, `include_subagent_children="active_only"`).
+   - Inspect every active peer's `agent_id`, `repo`, `branch`, `task_ref`, `leased_resources`, and structured `summary` (`Goal`, `Repos`, `Owned Paths`, `Non-Overlap`).
+3. **Send a direct overlap handshake (`agent_message`) if any peer might overlap:**
+   - If an active peer might touch the same repository, files/packages, or roadmap slice, send a direct `agent_message(action="send", from_agent_id="<you>", to_agent_id="<peer>", repo="<owner/repo>", task_ref="<issue-or-pr>", priority="high", subject="Overlap check & plan sync", body="...")` **before making edits** asking for:
+     - **(a) Non-overlap confirmation** on your proposed `Owned Paths`, branch, and issue scope, and
+     - **(b) Quick feedback on your tentative plan** (invariants, API contracts, or in-flight refactors to avoid colliding with).
+4. **Publish a structured `register_turn` summary:**
+   - Call `register_turn(status="working", ...)` once at task start using the pipe-delimited structured summary format so peers and `/dashboard` agent cards render every field cleanly without truncation:
+     ```text
+     Goal: <concise objective> | Repos: <owner/repo,...> | Owned Paths: <dir/file globs> | Non-Overlap: <untouched areas or confirmed peer boundaries>
+     ```
+   - Example:
+     ```text
+     Goal: Add IDE rule templates & structured dashboard cards (#259) | Repos: snissn/treedb-repo-mcp | Owned Paths: skills/treedb-agent-memory/, cmd/treedb-repo-mcp/setup_cmd*, internal/dashboard/ | Non-Overlap: Avoids internal/escompat/ and internal/memory/
+     ```
+
+### 5. Multi-Agent Coordination: Activity, Messaging & Optional Heartbeat Leases
+
+When multiple agents work on the same repository, PR, or incident in parallel, use TreeDB's built-in coordination tools (backed by the same TreeDB store — works in both full `treedb-repo-mcp` and standalone `memory-serve`, and visible live in `/dashboard`). Registered `repo` aliases and unambiguous short names automatically normalize to canonical `owner/repo` across all coordination and telemetry tools:
 
 1. **Discover peer activity compactly (`agent_activity`):**
-   - Call `agent_activity(repo="<owner/repo>", include_subagent_children="active_only"|"none"|"all")` (`"active_only"` default keeps payloads compact while reporting `active_subagent_count` / `historical_subagent_count`).
+   - Call `agent_activity(limit=20, repo="<owner/repo>", include_subagent_children="active_only"|"none"|"all")` (`"active_only"` default keeps payloads compact while reporting `active_subagent_count` / `historical_subagent_count`).
 2. **Track autonomous task/run lifecycle — NOT every micro-step (`register_turn` / harness hooks):**
    - **Zero-token harness hooks (preferred when configured):** Antigravity (`~/.gemini/config/hooks.json`) and Codex (`~/.codex/hooks.json`) can run `treedb-agent-hook.sh` on `PreInvocation`/`UserPromptSubmit`, throttled `PostToolUse`, and `Stop` (`fullyIdle`-aware!) to keep **Active Now / Inactive** status and `last_tool` accurate with **0 LLM tokens** (staying `working` while waiting on CI/timers).
-   - **Task/Run Start (Active) + Semantic Overlap Guard:** Call `register_turn(agent_id="<you>", session_id="<session>", repo="<owner/repo>", task_ref="PR#123", status="working", summary="...")` **once** when starting an autonomous task/run (and optionally at major milestones). On vector-enabled repos, `register_turn(status="working")` automatically checks semantic similarity against active peer leases, active/online peer sessions, and open GitHub issues/PRs in the same repo and surfaces high-similarity matches (`semantic_overlaps` + `[TREEDB SEMANTIC OVERLAP: ...]`).
+   - **Task/Run Start (Active) + Semantic Overlap Guard:** Call `register_turn(agent_id="<distinct-descriptive-id>", session_id="<session>", repo="<owner/repo>", task_ref="PR#123", status="working", summary="Goal: ... | Repos: ... | Owned Paths: ... | Non-Overlap: ...")` **once** when starting an autonomous task/run (and optionally at major milestones). On vector-enabled repos, `register_turn(status="working")` automatically checks semantic similarity against active peer leases, active/online peer sessions, and open GitHub issues/PRs in the same repo and surfaces high-similarity matches (`semantic_overlaps` + `[TREEDB SEMANTIC OVERLAP: ...]`).
    - **Do NOT call `register_turn` on every model wakeup, tool step, or CI/timer poll:** While waiting on CI, builds, tests, subagents, or scheduled timers toward your goal, you are still inside the same active task/run — stay `working` without spending extra tokens or flipping `working → idle → working`.
    - **Task/Run End (Inactive):** Call `register_turn(agent_id="<you>", session_id="<session>", repo="<owner/repo>", status="done"|"idle"|"blocked"|"failed", summary="...")` **once** when the autonomous task finishes, blocks on user input, or stops so `/dashboard` immediately transitions you to **Inactive / Recent**.
 3. **Direct, broadcast & session-bound push messaging (`agent_message`):**

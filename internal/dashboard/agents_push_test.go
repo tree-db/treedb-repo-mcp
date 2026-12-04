@@ -213,3 +213,94 @@ func TestDashboardActiveAgentsAndSSEPush(t *testing.T) {
 		t.Fatalf("timed out waiting for long-poll push")
 	}
 }
+
+func TestDashboardStructuredAgentCardsAndPeerSyncBadges(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "mem-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	h := NewStandalone(memory.NewService(st), coordSvc)
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	// 1. Verify /dashboard HTML/JS includes structured summary parser, non-truncating CSS,
+	// and Peer Sync / Handshake UI badges without introducing CSS motion.
+	resp, err := http.Get(ts.URL + "/dashboard")
+	if err != nil {
+		t.Fatalf("GET /dashboard: %v", err)
+	}
+	var htmlBuf bytes.Buffer
+	_, _ = htmlBuf.ReadFrom(resp.Body)
+	resp.Body.Close()
+	html := htmlBuf.String()
+
+	for _, marker := range []string{
+		"function parseStructuredAgentSummary(raw)",
+		"function renderAgentSummaryHTML(a, parsed)",
+		".ac-structured",
+		".ac-field-row",
+		".ac-field-label",
+		"Owned Paths",
+		"Non-Overlap",
+		"peer sync: scoped",
+		"structured plan",
+		"handshake active",
+		"handshake pending",
+		`data-badge="peer-sync"`,
+		`data-badge="handshake-active"`,
+	} {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("expected %q in /dashboard HTML", marker)
+		}
+	}
+	if strings.Contains(html, "-webkit-line-clamp") {
+		t.Fatalf("expected agent summary cards not to truncate via -webkit-line-clamp")
+	}
+	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") {
+		t.Fatalf("expected zero CSS motion in /dashboard HTML")
+	}
+
+	// 2. Verify full structured summary survives /api/agents/heartbeat -> /api/agents intact.
+	structuredSummary := "Goal: Add IDE rule templates & structured dashboard cards (#259) | Repos: snissn/treedb-repo-mcp | Owned Paths: skills/treedb-agent-memory/, cmd/treedb-repo-mcp/setup_cmd*, internal/dashboard/ | Non-Overlap: Avoids internal/escompat/ and internal/memory/"
+	hbBody, _ := json.Marshal(map[string]any{
+		"agent_id": "agy-wave5-peer-handshake",
+		"repo":     "snissn/treedb-repo-mcp",
+		"branch":   "work/w5-peer-handshake-dashboard",
+		"task_ref": "#259",
+		"status":   "working",
+		"summary":  structuredSummary,
+	})
+	hbResp, err := http.Post(ts.URL+"/api/agents/heartbeat", "application/json", bytes.NewReader(hbBody))
+	if err != nil || hbResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/agents/heartbeat err=%v status=%v", err, hbResp)
+	}
+	hbResp.Body.Close()
+
+	agResp, err := http.Get(ts.URL + "/api/agents?repo=snissn/treedb-repo-mcp")
+	if err != nil {
+		t.Fatalf("GET /api/agents: %v", err)
+	}
+	var agPayload struct {
+		Agents []coord.AgentSummary `json:"agents"`
+	}
+	if err := json.NewDecoder(agResp.Body).Decode(&agPayload); err != nil {
+		t.Fatalf("decode /api/agents: %v", err)
+	}
+	agResp.Body.Close()
+	if len(agPayload.Agents) != 1 || agPayload.Agents[0].Summary != structuredSummary {
+		t.Fatalf("expected intact structured summary in /api/agents, got %+v", agPayload.Agents)
+	}
+}

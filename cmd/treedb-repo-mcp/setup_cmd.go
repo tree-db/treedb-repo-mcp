@@ -20,9 +20,22 @@ const (
 )
 
 func buildSetupDirective(httpURL string) string {
+	return buildIDEDirective("", httpURL)
+}
+
+func buildIDEDirective(client, httpURL string) string {
 	endpointNote := "the local `treedb` MCP server"
 	if strings.TrimSpace(httpURL) != "" {
 		endpointNote = fmt.Sprintf("the `treedb` MCP server (`%s`)", strings.TrimSpace(httpURL))
+	}
+	agentIDExamples := "`agy-wave5-coordinator`, `codex-es-compat`, `claude-dashboard-ui`, `cursor-vlog-gc`"
+	switch strings.ToLower(strings.TrimSpace(client)) {
+	case "cursor":
+		agentIDExamples = "`cursor-<repo-or-feature>` (e.g. `cursor-vlog-gc`)"
+	case "claude":
+		agentIDExamples = "`claude-<repo-or-feature>` (e.g. `claude-dashboard-ui`)"
+	case "codex":
+		agentIDExamples = "`codex-<repo-or-feature>` (e.g. `codex-es-compat`)"
 	}
 	return setupDirectiveStart + "\n" +
 		setupDirectiveHeader + "\n\n" +
@@ -31,8 +44,34 @@ func buildSetupDirective(httpURL string) string {
 		"- Follow the 3-Step workflow: (1 — Discover & Graph) `find_symbol(defs_only=true, include_body=true)`, `code_graph(symbols=[...], mode=\"call_tree\", path_prefix=...)` for 2-hop upstream callers + downstream callees with resolved `Receiver.Method` targets, and `phrase_search(response_mode=\"locations\", top_k=20)` / `search_code(response_mode=\"locations\", top_k=12)` for unique-file discovery; (2 — Batch Outlines & Reads) `find_symbol(paths=[...])` for complete AST file outlines without reading whole files, then one batched `get_file_context(paths=[{\"path\":...,\"start_line\":...,\"end_line\":...}])` call; (3 — GitHub & Commit Verification) `search_github(exclude_bots=true)` + `get_github_thread` and `ref=\"HEAD\"` for commit-exact verification.\n" +
 		"- **When NOT to use remote MCP:** Do not rely on a remote/shared MCP server for uncommitted local working-tree edits, untracked files, or unpushed commits (remote mirrors only index pushed git commits) or for reading exact lines of a single local file you already have open for editing — use local file reads directly (or run a local stdio daemon with `fsnotify` for live dirty-tree indexing).\n" +
 		"- Use embedded Agentic Memory the right way: call `memory_pack` at task start, `memory_retain` (with `linked_paths`/`linked_symbols`) for timeless repo invariants/decisions (verify `[STALE CODE]` warnings against `HEAD`), and scope active bug/incident handoffs (`memory_handoff` → `memory_pack`) to the current branch or `namespace=\"incident:<id>\"` when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents).\n" +
-		"- Coordinate across parallel agents & live presence: call `register_turn(status=\"working\", ...)` (or `agent_activity(heartbeat=true, status=\"working\")`) when starting a turn to show as **Active**, and `register_turn(status=\"done\"|\"idle\"|\"failed\", ...)` when ending a turn to transition cleanly to **Inactive**. Use `agent_activity` to inspect active peers/leases/inbox, `agent_message` (`send`/`inbox`/`ack`/`wait` direct or `*` broadcasts with automatic piggyback push), and optional cooperative heartbeat leases via `agent_lease` (`acquire`/`heartbeat`/`release`/`override` with monotonic `fence_token` and audited overrides).\n" +
+		"- **Peer Overlap Handshake & Live Presence (mandatory at task start):** Always use a distinct, descriptive `agent_id` (" + agentIDExamples + " — never generic `agent`, `claude`, or `codex`). Call `agent_activity(limit=20)` first and inspect active peers' descriptions and owned paths; if any peer might overlap on repo, files, or roadmap, send a direct `agent_message` asking for (a) non-overlap confirmation and (b) quick feedback on your tentative plan before editing. Call `register_turn(status=\"working\", summary=\"Goal: ... | Repos: ... | Owned Paths: ... | Non-Overlap: ...\")` once at task start (and `status=\"done\"|\"idle\"|\"blocked\"|\"failed\"` at task end) so `/dashboard` renders your structured plan cleanly; use optional `agent_lease` (`acquire`/`heartbeat`/`release`/`override`) for shared-file claims.\n" +
 		setupDirectiveEnd + "\n"
+}
+
+func buildCursorRuleTemplate(httpURL string) string {
+	return "---\ndescription: TreeDB MCP commit-exact code search, AST call graph, scoped agent memory, and peer overlap handshake\nalwaysApply: true\n---\n\n" + buildIDEDirective("cursor", httpURL)
+}
+
+func emitIDETemplates(dir, httpURL string, dryRun bool) error {
+	cursorPath := filepath.Join(dir, ".cursor", "rules", "treedb.mdc")
+	if _, err := os.Stat(cursorPath); os.IsNotExist(err) {
+		if err := ensureCursorRuleContent(cursorPath, buildCursorRuleTemplate(httpURL), dryRun); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	} else {
+		if err := ensureDirectiveFile(cursorPath, buildIDEDirective("cursor", httpURL), dryRun); err != nil {
+			return err
+		}
+	}
+	if err := ensureDirectiveFile(filepath.Join(dir, "CLAUDE.md"), buildIDEDirective("claude", httpURL), dryRun); err != nil {
+		return err
+	}
+	if err := ensureDirectiveFile(filepath.Join(dir, "AGENTS.md"), buildIDEDirective("codex", httpURL), dryRun); err != nil {
+		return err
+	}
+	return nil
 }
 
 func runSetup(args []string) error {
@@ -43,9 +82,33 @@ func runSetup(args []string) error {
 	noDirective := fs.Bool("no-directive", false, "Skip adding the TreeDB MCP directive to GEMINI.md / AGENTS.md / CLAUDE.md / Cursor rules")
 	noSkills := fs.Bool("no-skills", false, "Skip installing bundled treedb-repo-mcp-search, treedb-agent-memory & treedb-doc-corpus skills")
 	forceSkills := fs.Bool("force-skills", false, "Overwrite existing user-customized SKILL.md files with bundled TreeDB skills")
+	emitTemplatesDir := fs.String("emit-templates", "", "Emit drop-in IDE rule templates (.cursor/rules/treedb.mdc, CLAUDE.md, AGENTS.md) into <dir>")
 	dryRun := fs.Bool("dry-run", false, "Print planned configuration changes without writing files")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	clientExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "client" {
+			clientExplicit = true
+		}
+	})
+
+	url := strings.TrimSpace(*httpURL)
+	if emitDir := strings.TrimSpace(*emitTemplatesDir); emitDir != "" {
+		resolvedEmitDir := config.ExpandHomePath(emitDir)
+		if err := emitIDETemplates(resolvedEmitDir, url, *dryRun); err != nil {
+			return err
+		}
+		if !clientExplicit {
+			if *dryRun {
+				fmt.Printf("Dry run complete: would emit TreeDB IDE rule templates into %s (no files modified)\n", resolvedEmitDir)
+			} else {
+				fmt.Printf("Emitted TreeDB IDE rule templates into %s (.cursor/rules/treedb.mdc, CLAUDE.md, AGENTS.md)\n", resolvedEmitDir)
+			}
+			return nil
+		}
 	}
 
 	home, err := os.UserHomeDir()
@@ -58,7 +121,6 @@ func runSetup(args []string) error {
 		return err
 	}
 
-	url := strings.TrimSpace(*httpURL)
 	regArg := strings.TrimSpace(*cfgPath)
 	if regArg == "" {
 		regArg = "~/.config/treedb-mcp/repos.toml"
@@ -343,7 +405,11 @@ func installBundledSkills(skillsDir string, force, dryRun bool) error {
 }
 
 func ensureCursorRuleFile(path, directive string, dryRun bool) error {
-	content := "---\ndescription: TreeDB MCP commit-exact code search, AST call graph, and scoped agent memory\nalwaysApply: true\n---\n\n" + directive
+	content := "---\ndescription: TreeDB MCP commit-exact code search, AST call graph, scoped agent memory, and peer overlap handshake\nalwaysApply: true\n---\n\n" + directive
+	return ensureCursorRuleContent(path, content, dryRun)
+}
+
+func ensureCursorRuleContent(path, content string, dryRun bool) error {
 	if existing, err := os.ReadFile(path); err == nil && string(existing) == content {
 		return nil
 	}

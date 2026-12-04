@@ -185,3 +185,113 @@ func TestRunSetupPreservesCustomSkillAndUpgradesLegacyDirective(t *testing.T) {
 		t.Fatalf("expected custom treedb-doc-corpus skill preserved, got: %s", string(preservedDocSkill))
 	}
 }
+
+func TestRunSetupEmitTemplatesIdempotentAndDryRun(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	outDir := filepath.Join(t.TempDir(), "project-templates")
+
+	// 1. Dry-run writes nothing to outDir or HOME.
+	if err := runSetup([]string{"--emit-templates", outDir, "--dry-run"}); err != nil {
+		t.Fatalf("runSetup --emit-templates --dry-run: %v", err)
+	}
+	for _, p := range []string{
+		filepath.Join(outDir, ".cursor", "rules", "treedb.mdc"),
+		filepath.Join(outDir, "CLAUDE.md"),
+		filepath.Join(outDir, "AGENTS.md"),
+		filepath.Join(home, ".gemini", "config", "mcp_config.json"),
+	} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected --dry-run not to create %s", p)
+		}
+	}
+
+	// Pre-populate CLAUDE.md and AGENTS.md with existing project notes to verify preservation.
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "CLAUDE.md"), []byte("# Project Claude Notes\nkeep claude project rule\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "AGENTS.md"), []byte("# Project Agents Notes\nkeep codex project rule\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Emit templates twice to verify idempotency and that HOME is untouched without --client.
+	for pass := 0; pass < 2; pass++ {
+		if err := runSetup([]string{"--emit-templates", outDir}); err != nil {
+			t.Fatalf("runSetup --emit-templates (pass %d): %v", pass, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, ".gemini", "config", "mcp_config.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected --emit-templates alone not to modify HOME client configs")
+	}
+
+	requiredSnippets := []string{
+		setupDirectiveStart,
+		setupDirectiveEnd,
+		"memory_pack",
+		"agent_activity(limit=20)",
+		"agent_message",
+		"search_code",
+		"find_symbol",
+		"register_turn",
+		"memory_handoff",
+		"Goal: ... | Repos: ... | Owned Paths: ... | Non-Overlap: ...",
+	}
+
+	cursorRaw, err := os.ReadFile(filepath.Join(outDir, ".cursor", "rules", "treedb.mdc"))
+	if err != nil {
+		t.Fatalf("read emitted Cursor rule: %v", err)
+	}
+	cursorStr := string(cursorRaw)
+	if !strings.Contains(cursorStr, "alwaysApply: true") || !strings.Contains(cursorStr, "cursor-vlog-gc") {
+		t.Fatalf("unexpected Cursor template: %s", cursorStr)
+	}
+	for _, want := range requiredSnippets {
+		if !strings.Contains(cursorStr, want) {
+			t.Fatalf("Cursor template missing %q", want)
+		}
+	}
+
+	claudeRaw, err := os.ReadFile(filepath.Join(outDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatalf("read emitted CLAUDE.md: %v", err)
+	}
+	claudeStr := string(claudeRaw)
+	if !strings.Contains(claudeStr, "keep claude project rule") || strings.Count(claudeStr, setupDirectiveHeader) != 1 || !strings.Contains(claudeStr, "claude-dashboard-ui") {
+		t.Fatalf("unexpected CLAUDE.md template: %s", claudeStr)
+	}
+	for _, want := range requiredSnippets {
+		if !strings.Contains(claudeStr, want) {
+			t.Fatalf("CLAUDE.md template missing %q", want)
+		}
+	}
+
+	agentsRaw, err := os.ReadFile(filepath.Join(outDir, "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("read emitted AGENTS.md: %v", err)
+	}
+	agentsStr := string(agentsRaw)
+	if !strings.Contains(agentsStr, "keep codex project rule") || strings.Count(agentsStr, setupDirectiveHeader) != 1 || !strings.Contains(agentsStr, "codex-es-compat") {
+		t.Fatalf("unexpected AGENTS.md template: %s", agentsStr)
+	}
+	for _, want := range requiredSnippets {
+		if !strings.Contains(agentsStr, want) {
+			t.Fatalf("AGENTS.md template missing %q", want)
+		}
+	}
+
+	// 3. Re-run with --url and explicit --client codex: updates template URL in place AND configures Codex in HOME.
+	if err := runSetup([]string{"--emit-templates", outDir, "--url", "http://127.0.0.1:7337/mcp", "--client", "codex"}); err != nil {
+		t.Fatalf("runSetup --emit-templates with --url and --client: %v", err)
+	}
+	claudeUpdated, _ := os.ReadFile(filepath.Join(outDir, "CLAUDE.md"))
+	if !strings.Contains(string(claudeUpdated), "http://127.0.0.1:7337/mcp") || strings.Count(string(claudeUpdated), setupDirectiveHeader) != 1 {
+		t.Fatalf("expected CLAUDE.md updated cleanly with URL, got: %s", string(claudeUpdated))
+	}
+	codexCfg, err := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
+	if err != nil || !strings.Contains(string(codexCfg), "http://127.0.0.1:7337/mcp") {
+		t.Fatalf("expected explicit --client codex to also configure HOME codex config: err=%v content=%s", err, string(codexCfg))
+	}
+}

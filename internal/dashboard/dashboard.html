@@ -498,14 +498,69 @@
     color: var(--ink);
     line-height: 1.42;
     margin-bottom: 8px;
-    display: -webkit-box;
-    -webkit-line-clamp: 3;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
   .ac-summary.is-empty {
     color: var(--muted);
     font-style: italic;
+  }
+  .ac-structured {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-bottom: 8px;
+  }
+  .ac-field-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    font-size: 12px;
+    line-height: 1.4;
+    background: #fbfaf4;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 4px 6px;
+  }
+  .ac-field-label {
+    flex-shrink: 0;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+    padding: 1px 5px;
+    border-radius: 3px;
+    background: #ece9dc;
+    color: #3a3934;
+  }
+  .ac-field-label.f-goal {
+    background: #e6effc;
+    color: #1d4e89;
+  }
+  .ac-field-label.f-repos {
+    background: #ece9dc;
+    color: #3a3934;
+  }
+  .ac-field-label.f-paths {
+    background: #e8f3f1;
+    color: #155e57;
+  }
+  .ac-field-label.f-nonoverlap {
+    background: #e6f5ea;
+    color: #166630;
+  }
+  .ac-field-val {
+    color: var(--ink);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    min-width: 0;
+    flex: 1;
+  }
+  .ac-field-val.is-mono {
+    font-family: var(--mono);
+    font-size: 11px;
   }
   .ac-foot {
     display: flex;
@@ -1691,12 +1746,74 @@ function shortModel(m) {
     .replace(/^claude-/, '');
 }
 
+function parseStructuredAgentSummary(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  const segments = text.split(/\s*\|\s*/).map(s => s.trim()).filter(Boolean);
+  const fields = [];
+  let recognized = 0;
+  let hasGoal = false;
+  let hasRepos = false;
+  let hasOwnedPaths = false;
+  let hasNonOverlap = false;
+  for (const seg of segments) {
+    const m = seg.match(/^([A-Za-z][A-Za-z0-9 _-]{1,24})\s*:\s*(.+)$/);
+    if (!m) {
+      if (fields.length > 0) {
+        fields[fields.length - 1].value += ' | ' + seg;
+      } else {
+        fields.push({ key: 'note', label: 'Note', value: seg, mono: false, cls: '' });
+      }
+      continue;
+    }
+    const rawKey = m[1].trim().toLowerCase().replace(/[\s_]+/g, '-');
+    const val = m[2].trim();
+    if (rawKey === 'goal' || rawKey === 'objective' || rawKey === 'task') {
+      recognized++;
+      hasGoal = true;
+      fields.push({ key: 'goal', label: 'Goal', value: val, mono: false, cls: 'f-goal' });
+    } else if (rawKey === 'repos' || rawKey === 'repo') {
+      recognized++;
+      hasRepos = true;
+      fields.push({ key: 'repos', label: 'Repos', value: val, mono: true, cls: 'f-repos' });
+    } else if (rawKey === 'owned-paths' || rawKey === 'owned' || rawKey === 'paths') {
+      recognized++;
+      hasOwnedPaths = true;
+      fields.push({ key: 'owned_paths', label: 'Owned Paths', value: val, mono: true, cls: 'f-paths' });
+    } else if (rawKey === 'non-overlap' || rawKey === 'nonoverlap' || rawKey === 'handshake' || rawKey === 'peer-sync') {
+      recognized++;
+      hasNonOverlap = true;
+      fields.push({ key: 'non_overlap', label: 'Non-Overlap', value: val, mono: false, cls: 'f-nonoverlap' });
+    } else {
+      fields.push({ key: rawKey, label: m[1].trim(), value: val, mono: false, cls: '' });
+    }
+  }
+  if (recognized === 0) {
+    return { structured: false, text, fields: [], hasGoal: false, hasRepos: false, hasOwnedPaths: false, hasNonOverlap: false };
+  }
+  return { structured: true, text, fields, hasGoal, hasRepos, hasOwnedPaths, hasNonOverlap };
+}
+
+function renderAgentSummaryHTML(a, parsed) {
+  if (!parsed) {
+    return `<div class="ac-summary is-empty">${a.is_active ? 'Active session (no checkpoint summary yet)' : 'Completed / idle session'}</div>`;
+  }
+  if (parsed.structured) {
+    const rows = parsed.fields.map(f =>
+      `<div class="ac-field-row" data-field="${esc(f.key)}"><span class="ac-field-label ${esc(f.cls)}">${esc(f.label)}</span><span class="ac-field-val${f.mono ? ' is-mono' : ''}">${esc(f.value)}</span></div>`
+    ).join('');
+    return `<div class="ac-structured">${rows}</div>`;
+  }
+  return `<div class="ac-summary">${esc(parsed.text)}</div>`;
+}
+
 function renderAgentCard(a, kids, showRepoLabel) {
   const pushHint = a.push_connected
     ? `Instant live push (${(a.push_transports || ['sse']).join('+')})`
     : (a.delivery_channel === 'piggyback' ? 'Piggyback push on next MCP call' : 'Queued in inbox');
   const needsAttn = a.status === 'blocked' || a.status === 'failed' || a.urgent_unread_count > 0 || a.stale_lease_count > 0;
   const cardCls = ['agent-card', !a.is_active ? 'is-inactive-card' : (needsAttn ? 'needs-attention' : '')].filter(Boolean).join(' ');
+  const parsedSummary = parseStructuredAgentSummary(a.summary);
 
   const tags = [];
   if (showRepoLabel && a.repo) tags.push(`<span class="badge b-gray">${esc(a.repo)}</span>`);
@@ -1704,11 +1821,22 @@ function renderAgentCard(a, kids, showRepoLabel) {
   if (a.task_ref) tags.push(`<span class="badge b-blue">${esc(a.task_ref)}</span>`);
   if (a.branch) tags.push(`<span class="ac-branch" title="${esc(a.branch)}">${esc(a.branch)}</span>`);
   if (a.push_connected) tags.push(`<span class="badge b-green">live push</span>`);
+  if (parsedSummary && parsedSummary.hasNonOverlap) {
+    tags.push(`<span class="badge b-green" data-badge="peer-sync" title="Structured plan with explicit Non-Overlap boundary">peer sync: scoped</span>`);
+  } else if (parsedSummary && parsedSummary.structured) {
+    tags.push(`<span class="badge b-blue" data-badge="structured-plan" title="Structured Goal / Owned Paths plan reported">structured plan</span>`);
+  }
+  if (a.last_tool === 'agent_message' || a.last_tool === 'agent_activity') {
+    tags.push(`<span class="badge b-green" data-badge="handshake-active" title="Recent peer coordination via ${esc(a.last_tool)}">handshake active</span>`);
+  }
   if (a.active_lease_count > 0) tags.push(`<span class="badge b-green">${a.active_lease_count} lease</span>`);
   if (a.stale_lease_count > 0) tags.push(`<span class="badge b-amber">${a.stale_lease_count} stale</span>`);
+  if (a.urgent_unread_count > 0) {
+    tags.push(`<span class="badge b-red" data-badge="handshake-pending" title="Urgent peer message awaiting response">handshake pending</span>`);
+  }
   if (a.unread_count > 0) {
     const cls = a.urgent_unread_count > 0 ? 'b-red' : 'b-blue';
-    tags.push(`<span class="badge ${cls}">${a.unread_count} unread</span>`);
+    tags.push(`<span class="badge ${cls}" data-badge="peer-unread">${a.unread_count} unread</span>`);
   }
 
   const hasTok = Number(a.token_total || 0) > 0 || Number(a.token_input_total || 0) > 0;
@@ -1753,9 +1881,7 @@ function renderAgentCard(a, kids, showRepoLabel) {
   }
 
   const metaTitle = [a.host, a.client, a.model, (a.alias_ids && a.alias_ids.length) ? 'aka ' + a.alias_ids.join(', ') : '', a.session_id].filter(Boolean).join(' · ');
-  const summaryHTML = a.summary
-    ? `<div class="ac-summary" title="${esc(a.summary)}">${esc(a.summary)}</div>`
-    : `<div class="ac-summary is-empty">${a.is_active ? 'Active session (no checkpoint summary yet)' : 'Completed / idle session'}</div>`;
+  const summaryHTML = renderAgentSummaryHTML(a, parsedSummary);
 
   return `
     <article class="${cardCls}">
