@@ -97,7 +97,10 @@ func (s Spec) effectiveUseGPU() bool {
 	if s.UseGPU != nil {
 		return *s.UseGPU
 	}
-	return runtime.GOOS == "darwin" && runtime.GOARCH == "arm64"
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		return true
+	}
+	return runtime.GOOS == "linux" && hasLinuxVulkanGPU()
 }
 
 func (s Spec) instanceKey() string {

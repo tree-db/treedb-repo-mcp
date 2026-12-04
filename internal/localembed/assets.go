@@ -44,6 +44,55 @@ var pinnedLlamaAssets = map[string]llamaAssetSpec{
 		Filename: "llama-" + DefaultLlamaCppTag + "-bin-ubuntu-x64.tar.gz",
 		SHA256:   "11602d2702fae8b6ecb337f8b0e395079c4bb17f1b847bca65fc06706d9d8b71",
 	},
+	"linux/amd64-vulkan": {
+		Filename: "llama-" + DefaultLlamaCppTag + "-bin-ubuntu-vulkan-x64.tar.gz",
+		SHA256:   "0a074d1045ac336eb53abf3c7c984347bcd5fee96f897ab1033009360cbc0c50",
+	},
+	"linux/arm64-vulkan": {
+		Filename: "llama-" + DefaultLlamaCppTag + "-bin-ubuntu-vulkan-arm64.tar.gz",
+		SHA256:   "cf5f3dde6aaa90a821bcdefc0a8954253b27d688bad06943e589e55be405f6be",
+	},
+}
+
+// hasLinuxVulkanGPU reports whether the current Linux host exposes a GPU
+// device and Vulkan runtime so managed llama-server can use the lightweight
+// prebuilt Vulkan GPU binary instead of falling back to CPU-only inference.
+var hasLinuxVulkanGPUFunc = detectLinuxVulkanGPU
+
+func hasLinuxVulkanGPU() bool {
+	if strings.TrimSpace(os.Getenv("TREEDB_LLAMA_CPU_ONLY")) == "1" {
+		return false
+	}
+	return hasLinuxVulkanGPUFunc()
+}
+
+func detectLinuxVulkanGPU() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	hasDevice := false
+	if _, err := os.Stat("/dev/nvidia0"); err == nil {
+		hasDevice = true
+	} else if matches, _ := filepath.Glob("/dev/dri/renderD*"); len(matches) > 0 {
+		hasDevice = true
+	}
+	if !hasDevice {
+		return false
+	}
+	if _, err := exec.LookPath("vulkaninfo"); err == nil {
+		return true
+	}
+	for _, lib := range []string{
+		"/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+		"/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+		"/usr/lib64/libvulkan.so.1",
+		"/usr/lib/libvulkan.so.1",
+	} {
+		if _, err := os.Stat(lib); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // DefaultCacheDir returns the persistent cache directory for auto-provisioned
@@ -78,31 +127,44 @@ func EnsureLlamaServer(ctx context.Context, cacheDir string) (string, error) {
 	if tag == "" {
 		tag = DefaultLlamaCppTag
 	}
-	destDir := filepath.Join(cacheDir, "llama-"+tag)
+	plat := runtime.GOOS + "/" + runtime.GOARCH
+	useVulkan := runtime.GOOS == "linux" && hasLinuxVulkanGPU()
+	assetKey := plat
+	dirSuffix := ""
+	if useVulkan {
+		if _, ok := pinnedLlamaAssets[plat+"-vulkan"]; ok || tag != DefaultLlamaCppTag {
+			assetKey = plat + "-vulkan"
+			dirSuffix = "-vulkan"
+		}
+	}
+	destDir := filepath.Join(cacheDir, "llama-"+tag+dirSuffix)
 	binPath := filepath.Join(destDir, "llama-server")
 	if info, err := os.Stat(binPath); err == nil && !info.IsDir() {
 		return binPath, nil
 	}
 
-	plat := runtime.GOOS + "/" + runtime.GOARCH
 	var assetName, wantSHA string
 	if tag == DefaultLlamaCppTag {
-		spec, ok := pinnedLlamaAssets[plat]
+		spec, ok := pinnedLlamaAssets[assetKey]
 		if !ok {
-			return "", fmt.Errorf("no prebuilt llama.cpp binary for %s (install llama-server on PATH or set TREEDB_LLAMA_SERVER_BIN)", plat)
+			return "", fmt.Errorf("no prebuilt llama.cpp binary for %s (install llama-server on PATH or set TREEDB_LLAMA_SERVER_BIN)", assetKey)
 		}
 		assetName = spec.Filename
 		wantSHA = spec.SHA256
 	} else {
-		switch plat {
+		switch assetKey {
 		case "darwin/arm64":
 			assetName = "llama-" + tag + "-bin-macos-arm64.tar.gz"
 		case "darwin/amd64":
 			assetName = "llama-" + tag + "-bin-macos-x64.tar.gz"
 		case "linux/amd64":
 			assetName = "llama-" + tag + "-bin-ubuntu-x64.tar.gz"
+		case "linux/amd64-vulkan":
+			assetName = "llama-" + tag + "-bin-ubuntu-vulkan-x64.tar.gz"
+		case "linux/arm64-vulkan":
+			assetName = "llama-" + tag + "-bin-ubuntu-vulkan-arm64.tar.gz"
 		default:
-			return "", fmt.Errorf("no prebuilt llama.cpp binary for %s", plat)
+			return "", fmt.Errorf("no prebuilt llama.cpp binary for %s", assetKey)
 		}
 	}
 

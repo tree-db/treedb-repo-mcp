@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/buger/jsonparser"
 
@@ -211,7 +212,7 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 		if strings.EqualFold(strings.TrimSpace(finishReason), "length") {
 			return fmt.Errorf("%w: page %d: truncated OCR completion (finish_reason=length)", ErrOCRTransient, pageNum)
 		}
-		decoded = strings.TrimSpace(decoded)
+		decoded = strings.TrimSpace(stripEmptyThinkWrapper(decoded))
 		if decoded == "" {
 			return fmt.Errorf("%w: page %d: empty transcription from /v1/chat/completions", ErrOCRTransient, pageNum)
 		}
@@ -242,6 +243,22 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 		return "", fmt.Errorf("%w: page %d: %v", ErrOCRTransient, pageNum, err)
 	}
 	return text, nil
+}
+
+// stripEmptyThinkWrapper removes a leading empty <think>...</think> block that
+// llama-server chat templates can emit even when --reasoning-budget 0 is set.
+func stripEmptyThinkWrapper(s string) string {
+	trimmed := strings.TrimSpace(s)
+	const openTag = "<think>"
+	const closeTag = "</think>"
+	if len(trimmed) < len(openTag) || !strings.EqualFold(trimmed[:len(openTag)], openTag) {
+		return s
+	}
+	rest := strings.TrimLeftFunc(trimmed[len(openTag):], unicode.IsSpace)
+	if len(rest) < len(closeTag) || !strings.EqualFold(rest[:len(closeTag)], closeTag) {
+		return s
+	}
+	return strings.TrimSpace(rest[len(closeTag):])
 }
 
 // decodeChatCompletionContent extracts choices[0].message.content and

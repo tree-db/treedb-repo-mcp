@@ -29,7 +29,7 @@ func DefaultLightOnOCRSpec(cacheDir string) Spec {
 		MMProjURL:       LightOnOCR3MMProjURL,
 		MMProjSHA256:    LightOnOCR3MMProjSHA256,
 		ServerMode:      ServerModeChat,
-		ContextTokens:   4096,
+		ContextTokens:   8192,
 		IdleTTL:         DefaultIdleTTL,
 		CacheDir:        strings.TrimSpace(cacheDir),
 		ExtraServerArgs: []string{"--reasoning-format", "none", "--reasoning-budget", "0"},

@@ -453,8 +453,8 @@ func TestSelectiveOCROrchestrationModesConcurrencyAndCaps(t *testing.T) {
 		t.Fatalf("expected OCR version in ExtractorVersion, got %q", docAuto.ExtractorVersion)
 	}
 	shotRaw, err := os.ReadFile(shotLogAuto)
-	if err != nil || !strings.Contains(string(shotRaw), "--target-pages 3,8 --dpi 200") {
-		t.Fatalf("expected screenshot for pages 3,8 at 200 DPI, got err=%v log=%q", err, string(shotRaw))
+	if err != nil || !strings.Contains(string(shotRaw), "--target-pages 3,8 --dpi 150") {
+		t.Fatalf("expected screenshot for pages 3,8 at 150 DPI, got err=%v log=%q", err, string(shotRaw))
 	}
 
 	// (c) "all" mode OCRs all pages up to OCRMaxPages with bounded concurrency <= 2.
@@ -541,5 +541,45 @@ func TestSelectiveOCROrchestrationModesConcurrencyAndCaps(t *testing.T) {
 	}
 	if !docEmptyHarness.Pages[2].OCRUsed || !strings.Contains(docEmptyHarness.Pages[2].Text, "Digital text for page 3") {
 		t.Fatalf("expected page 3 digital text preserved when harness outputs empty text, got %+v", docEmptyHarness.Pages[2])
+	}
+}
+
+func TestLlamaPageOCRStripsEmptyThinkWrapper(t *testing.T) {
+	tmp := t.TempDir()
+	imgPath := filepath.Join(tmp, "page_1.png")
+	if err := os.WriteFile(imgPath, []byte("fake-png"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"<think>\n</think>\n\n# Attention Is All You Need\n\nBody text."}}]}`))
+	}))
+	defer srv.Close()
+
+	ocr := &extract.LlamaPageOCR{EndpointURL: srv.URL}
+	got, err := ocr.OCRPage(context.Background(), imgPath, 1)
+	if err != nil {
+		t.Fatalf("OCRPage: %v", err)
+	}
+	want := "# Attention Is All You Need\n\nBody text."
+	if got != want {
+		t.Fatalf("OCRPage = %q, want %q", got, want)
+	}
+
+	// Non-empty <think> containing characters whose UTF-8 lowercase expands (Ⱥ -> ⱥ)
+	// must be preserved verbatim without any slice-bounds panic.
+	nonEmpty := "<think>" + strings.Repeat("Ⱥ", 20) + "</think>\nBody"
+	srvUnicode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"` + strings.ReplaceAll(nonEmpty, "\n", `\n`) + `"}}]}`))
+	}))
+	defer srvUnicode.Close()
+	ocr2 := &extract.LlamaPageOCR{EndpointURL: srvUnicode.URL}
+	got2, err := ocr2.OCRPage(context.Background(), imgPath, 1)
+	if err != nil {
+		t.Fatalf("OCRPage unicode non-empty think: %v", err)
+	}
+	if got2 != nonEmpty {
+		t.Fatalf("OCRPage unicode non-empty think = %q, want %q", got2, nonEmpty)
 	}
 }

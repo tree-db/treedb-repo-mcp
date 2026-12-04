@@ -14,7 +14,7 @@ const (
 	DefaultOCRConcurrency    = 2
 	DefaultOCRMaxPages       = 200
 	DefaultOCRTimeout        = 60 * time.Second
-	DefaultOCRDPI            = 200
+	DefaultOCRDPI            = 150
 )
 
 var (

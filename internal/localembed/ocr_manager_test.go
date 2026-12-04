@@ -56,7 +56,7 @@ func TestDefaultLightOnOCRSpecPinsAndCLIArgs(t *testing.T) {
 	assertHasPair("--mmproj", "/models/LightOnOCR-3-0.8B.mmproj-bf16.gguf")
 	assertHasPair("--reasoning-format", "none")
 	assertHasPair("--reasoning-budget", "0")
-	assertHasPair("-c", "4096")
+	assertHasPair("-c", "8192")
 	assertHasPair("--host", "127.0.0.1")
 	assertHasPair("--port", "18080")
 
@@ -234,5 +234,24 @@ func TestEnsureArtifactExplicitURLAndSHA256Pin(t *testing.T) {
 	got, err := os.ReadFile(dst)
 	if err != nil || string(got) != string(payload) {
 		t.Fatalf("cached artifact mismatch: err=%v got=%q", err, string(got))
+	}
+}
+
+func TestPinnedLinuxVulkanLlamaAssets(t *testing.T) {
+	for _, key := range []string{"linux/amd64-vulkan", "linux/arm64-vulkan"} {
+		spec, ok := pinnedLlamaAssets[key]
+		if !ok {
+			t.Fatalf("missing pinnedLlamaAssets[%q]", key)
+		}
+		if !strings.Contains(spec.Filename, "vulkan") {
+			t.Fatalf("pinnedLlamaAssets[%q].Filename = %q, want vulkan", key, spec.Filename)
+		}
+		if len(spec.SHA256) != 64 {
+			t.Fatalf("pinnedLlamaAssets[%q].SHA256 len = %d, want 64", key, len(spec.SHA256))
+		}
+	}
+	t.Setenv("TREEDB_LLAMA_CPU_ONLY", "1")
+	if hasLinuxVulkanGPU() {
+		t.Fatalf("expected TREEDB_LLAMA_CPU_ONLY=1 to disable hasLinuxVulkanGPU")
 	}
 }
