@@ -932,3 +932,113 @@ func TestSelectiveFilterExpandsCandidatesBeyondInitialFetchK(t *testing.T) {
 		t.Fatalf("expected [signal_rare] with must_not filter, got %v", idsMN)
 	}
 }
+
+func TestRangeExactBigIntAndMultivaluedArrays(t *testing.T) {
+	st, eng, cfg := setupTestRepoStore(t, false)
+	h := escompat.NewHandler(escompat.Options{Config: cfg, Store: st, Engine: eng})
+
+	// 2^53 = 9007199254740992. float64 cannot distinguish 9007199254740992 vs 9007199254740993.
+	bulk := strings.Join([]string{
+		`{"index":{"_index":"es_range_ext","_id":"big_0"}}`,
+		`{"snowflake_id":9007199254740992,"scores":[5,95],"dates":["2025-01-10","2025-12-20"]}`,
+		`{"index":{"_index":"es_range_ext","_id":"big_1"}}`,
+		`{"snowflake_id":9007199254740993,"scores":[10,50,90],"dates":["2025-06-15"]}`,
+		`{"index":{"_index":"es_range_ext","_id":"big_2"}}`,
+		`{"snowflake_id":9007199254740994,"scores":[40,60],"dates":["2025-03-01","2025-09-01"]}`,
+		`{"index":{"_index":"es_range_ext","_id":"big_3"}}`,
+		`{"snowflake_id":9007199254740995,"scores":[100,200],"dates":["2026-01-01"]}`,
+	}, "\n") + "\n"
+
+	recBulk, bulkResp := doJSONReq(t, h, http.MethodPost, "/_bulk", bulk)
+	if recBulk.Code != http.StatusOK || bulkResp["errors"] != false {
+		t.Fatalf("bulk failed: status=%d body=%s", recBulk.Code, recBulk.Body.String())
+	}
+
+	// Exact >2^53 range: gt 9007199254740992 and lt 9007199254740995 -> big_1, big_2 only.
+	rec1, resp1 := doJSONReq(t, h, http.MethodPost, "/es_range_ext/_search", `{
+		"query": {
+			"range": {
+				"snowflake_id": {
+					"gt": 9007199254740992,
+					"lt": 9007199254740995
+				}
+			}
+		}
+	}`)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("big int range search failed: status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	ids1 := extractHitIDs(resp1)
+	if len(ids1) != 2 || !containsString(ids1, "big_1") || !containsString(ids1, "big_2") {
+		t.Fatalf("expected [big_1, big_2] for exact >2^53 range, got %v", ids1)
+	}
+
+	// Exact >2^53 single-value inclusive range using string bounds: gte/lte 9007199254740993 -> big_1 only.
+	rec2, resp2 := doJSONReq(t, h, http.MethodPost, "/es_range_ext/_search", `{
+		"query": {
+			"range": {
+				"snowflake_id": {
+					"gte": "9007199254740993",
+					"lte": "9007199254740993"
+				}
+			}
+		}
+	}`)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("big int string bound range failed: status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	ids2 := extractHitIDs(resp2)
+	if len(ids2) != 1 || ids2[0] != "big_1" {
+		t.Fatalf("expected [big_1] for exact >2^53 string bound, got %v", ids2)
+	}
+
+	// Multivalued numeric array range: scores in [45, 55].
+	// big_0 has [5, 95] (no single element in [45,55] -> must NOT match).
+	// big_1 has [10, 50, 90] (50 matches).
+	// big_2 has [40, 60] (neither in [45,55] -> must NOT match).
+	rec3, resp3 := doJSONReq(t, h, http.MethodPost, "/es_range_ext/_search", `{
+		"query": {
+			"range": {
+				"scores": {
+					"gte": 45,
+					"lte": 55
+				}
+			}
+		}
+	}`)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("multivalued numeric range failed: status=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+	ids3 := extractHitIDs(resp3)
+	if len(ids3) != 1 || ids3[0] != "big_1" {
+		t.Fatalf("expected [big_1] for multivalued numeric range [45,55], got %v", ids3)
+	}
+
+	// Multivalued date string array range: dates in [2025-05-01, 2025-08-01] -> big_1 only.
+	rec4, resp4 := doJSONReq(t, h, http.MethodPost, "/es_range_ext/_search", `{
+		"query": {
+			"range": {
+				"dates": {
+					"gte": "2025-05-01",
+					"lte": "2025-08-01"
+				}
+			}
+		}
+	}`)
+	if rec4.Code != http.StatusOK {
+		t.Fatalf("multivalued date range failed: status=%d body=%s", rec4.Code, rec4.Body.String())
+	}
+	ids4 := extractHitIDs(resp4)
+	if len(ids4) != 1 || ids4[0] != "big_1" {
+		t.Fatalf("expected [big_1] for multivalued date range, got %v", ids4)
+	}
+}
+
+func containsString(ss []string, want string) bool {
+	for _, s := range ss {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}

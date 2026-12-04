@@ -998,7 +998,7 @@ func parseRangeClause(val []byte, dt jsonparser.ValueType) (*QueryClause, error)
 			return fmt.Errorf("range bounds for field %q must be an object", rb.Field)
 		}
 		return jsoncodec.DecodeObject(fv, func(bk, bv []byte, bdt jsonparser.ValueType) error {
-			v, err := jsoncodec.DecodeAnyValue(bv, bdt)
+			v, err := decodeLosslessValue(bv, bdt)
 			if err != nil {
 				return err
 			}
@@ -1474,11 +1474,17 @@ func toBigRat(v any) (*big.Rat, bool) {
 		if math.IsNaN(x) || math.IsInf(x, 0) {
 			return nil, false
 		}
+		if r, ok := new(big.Rat).SetString(strconv.FormatFloat(x, 'g', -1, 64)); ok {
+			return r, true
+		}
 		return new(big.Rat).SetFloat64(x), true
 	case float32:
 		f := float64(x)
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return nil, false
+		}
+		if r, ok := new(big.Rat).SetString(strconv.FormatFloat(f, 'g', -1, 32)); ok {
+			return r, true
 		}
 		return new(big.Rat).SetFloat64(f), true
 	}
@@ -1512,6 +1518,22 @@ func matchesRange(actual any, rb *RangeBound) bool {
 	if rb == nil {
 		return true
 	}
+	if slice, ok := actual.([]any); ok {
+		for _, elem := range slice {
+			if matchesRange(elem, rb) {
+				return true
+			}
+		}
+		return false
+	}
+	if strSlice, ok := actual.([]string); ok {
+		for _, elem := range strSlice {
+			if matchesRange(elem, rb) {
+				return true
+			}
+		}
+		return false
+	}
 	if rb.HasGT {
 		cmp, ok := compareScalars(actual, rb.GT)
 		if !ok || cmp <= 0 {
@@ -1540,16 +1562,9 @@ func matchesRange(actual any, rb *RangeBound) bool {
 }
 
 func compareScalars(a, b any) (int, bool) {
-	if af, aok := toFloat64(a); aok {
-		if bf, bok := toFloat64(b); bok {
-			switch {
-			case af < bf:
-				return -1, true
-			case af > bf:
-				return 1, true
-			default:
-				return 0, true
-			}
+	if ar, aok := toBigRatForRange(a); aok {
+		if br, bok := toBigRatForRange(b); bok {
+			return ar.Cmp(br), true
 		}
 	}
 	if at, aok := toTime(a); aok {
@@ -1572,30 +1587,20 @@ func compareScalars(a, b any) (int, bool) {
 	return 0, false
 }
 
-func toFloat64(v any) (float64, bool) {
-	switch x := v.(type) {
-	case float64:
-		return x, true
-	case float32:
-		return float64(x), true
-	case int:
-		return float64(x), true
-	case int64:
-		return float64(x), true
-	case int32:
-		return float64(x), true
-	case uint64:
-		return float64(x), true
-	case jsoncodec.RawMessage:
-		if f, err := strconv.ParseFloat(strings.TrimSpace(string(x)), 64); err == nil {
-			return f, true
+func toBigRatForRange(v any) (*big.Rat, bool) {
+	if r, ok := toBigRat(v); ok {
+		return r, true
+	}
+	if s, ok := v.(string); ok {
+		s = strings.TrimSpace(s)
+		if s == "" || strings.ContainsRune(s, '/') {
+			return nil, false
 		}
-	case string:
-		if f, err := strconv.ParseFloat(strings.TrimSpace(x), 64); err == nil {
-			return f, true
+		if r, ok := new(big.Rat).SetString(s); ok {
+			return r, true
 		}
 	}
-	return 0, false
+	return nil, false
 }
 
 func toTime(v any) (time.Time, bool) {
