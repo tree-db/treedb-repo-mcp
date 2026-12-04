@@ -817,6 +817,10 @@ func decodeRepoFileMeta(data []byte, m *RepoFileMeta) error {
 			m.ComplexPageCount, err = jsoncodec.Int(val, dt)
 		case "outline_count":
 			m.OutlineCount, err = jsoncodec.Int(val, dt)
+		case "doc_citations_version":
+			m.DocCitationsVersion, err = jsoncodec.String(val, dt, &scratch)
+		case "doc_edge_count":
+			m.DocEdgeCount, err = jsoncodec.Int(val, dt)
 		}
 		return err
 	})

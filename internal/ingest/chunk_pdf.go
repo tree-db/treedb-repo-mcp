@@ -37,6 +37,7 @@ type DocOutlineRecord struct {
 	DocAuthor        string                  `json:"doc_author,omitempty"`
 	PageCount        int                     `json:"page_count"`
 	ExtractorVersion string                  `json:"extractor_version,omitempty"`
+	DocIDs           []string                `json:"doc_ids,omitempty"`
 	ComplexPages     []int                   `json:"complex_pages,omitempty"`
 	Outline          []extract.OutlineNode   `json:"outline,omitempty"`
 	Captions         []extract.CaptionAnchor `json:"captions,omitempty"`
@@ -61,6 +62,8 @@ func DecodeDocOutlineRecord(data []byte, out *DocOutlineRecord) error {
 			out.PageCount, err = jsoncodec.Int(val, dt)
 		case "extractor_version":
 			out.ExtractorVersion, err = jsoncodec.String(val, dt, &scratch)
+		case "doc_ids":
+			out.DocIDs, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "complex_pages":
 			if dt == jsonparser.Null {
 				return nil

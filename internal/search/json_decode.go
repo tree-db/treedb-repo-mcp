@@ -702,6 +702,7 @@ type storedDocOutline struct {
 	DocAuthor        string
 	PageCount        int
 	ExtractorVersion string
+	DocIDs           []string
 	ComplexPages     []int
 	Outline          []extract.OutlineNode
 	Captions         []extract.CaptionAnchor
@@ -724,6 +725,8 @@ func decodeStoredDocOutline(data []byte, out *storedDocOutline) error {
 			out.PageCount, err = jsoncodec.Int(val, dt)
 		case "extractor_version":
 			out.ExtractorVersion, err = jsoncodec.String(val, dt, &scratch)
+		case "doc_ids":
+			out.DocIDs, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "complex_pages":
 			if dt == jsonparser.Array {
 				err = jsoncodec.DecodeArray(val, func(elem []byte, edt jsonparser.ValueType) error {
@@ -824,6 +827,68 @@ func decodeStoredDocOutline(data []byte, out *storedDocOutline) error {
 					return nil
 				})
 			}
+		}
+		return err
+	})
+}
+
+// DecodeDocGraphOptions decodes DocGraphOptions JSON payload strictly using buger/jsonparser.
+func DecodeDocGraphOptions(data []byte, out *DocGraphOptions) error {
+	*out = DocGraphOptions{}
+	var scratch []byte
+	return jsoncodec.DecodeObjectStrict(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "mode":
+			out.Mode, err = jsoncodec.String(val, dt, &scratch)
+		case "path":
+			out.Path, err = jsoncodec.String(val, dt, &scratch)
+		case "target":
+			out.Target, err = jsoncodec.String(val, dt, &scratch)
+		case "target_path":
+			out.TargetPath, err = jsoncodec.String(val, dt, &scratch)
+		case "depth":
+			out.Depth, err = jsoncodec.Int(val, dt)
+		case "top_k":
+			out.TopK, err = jsoncodec.Int(val, dt)
+		case "ref":
+			var refVal string
+			refVal, err = jsoncodec.String(val, dt, &scratch)
+			if err == nil && refVal != "" {
+				return fmt.Errorf("doc_graph does not accept ref parameter (operates on indexed documents)")
+			}
+		}
+		return err
+	})
+}
+
+type storedDocEdge struct {
+	ChunkParent string
+	SourcePath  string
+	TargetKey   string
+	Kind        string
+	Page        int
+	Excerpt     string
+}
+
+func decodeStoredDocEdge(data []byte, out *storedDocEdge) error {
+	*out = storedDocEdge{}
+	var scratch []byte
+	return jsoncodec.DecodeObject(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "chunk_parent":
+			out.ChunkParent, err = jsoncodec.String(val, dt, &scratch)
+		case "source_path":
+			out.SourcePath, err = jsoncodec.String(val, dt, &scratch)
+		case "target_key":
+			out.TargetKey, err = jsoncodec.String(val, dt, &scratch)
+		case "kind":
+			out.Kind, err = jsoncodec.String(val, dt, &scratch)
+		case "page":
+			out.Page, err = jsoncodec.Int(val, dt)
+		case "excerpt":
+			out.Excerpt, err = jsoncodec.String(val, dt, &scratch)
 		}
 		return err
 	})

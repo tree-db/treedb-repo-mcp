@@ -2816,6 +2816,7 @@ type DocOutlineView struct {
 	DocAuthor        string                  `json:"doc_author,omitempty"`
 	PageCount        int                     `json:"page_count"`
 	ExtractorVersion string                  `json:"extractor_version,omitempty"`
+	DocIDs           []string                `json:"doc_ids,omitempty"`
 	ComplexPages     []int                   `json:"complex_pages,omitempty"`
 	Outline          []extract.OutlineNode   `json:"outline,omitempty"`
 	Captions         []extract.CaptionAnchor `json:"captions,omitempty"`
@@ -3600,7 +3601,7 @@ func (e *Engine) HasDocOutline(path string) bool {
 		lookupPath = norm
 	}
 	_, rec, ok, err := e.lookupDocOutline(lookupPath, trimmed)
-	return err == nil && ok && rec != nil
+	return err == nil && ok && rec != nil && (len(rec.Pages) > 0 || rec.PageCount > 0)
 }
 
 func (e *Engine) lookupDocOutline(lookupPath, trimmed string) (string, *storedDocOutline, bool, error) {
@@ -3677,11 +3678,17 @@ func buildDocOutlineView(rec *storedDocOutline) (*DocOutlineView, []int) {
 		captions = make([]extract.CaptionAnchor, len(rec.Captions))
 		copy(captions, rec.Captions)
 	}
+	var docIDs []string
+	if len(rec.DocIDs) > 0 {
+		docIDs = make([]string, len(rec.DocIDs))
+		copy(docIDs, rec.DocIDs)
+	}
 	return &DocOutlineView{
 		DocTitle:         rec.DocTitle,
 		DocAuthor:        rec.DocAuthor,
 		PageCount:        rec.PageCount,
 		ExtractorVersion: rec.ExtractorVersion,
+		DocIDs:           docIDs,
 		ComplexPages:     complexPages,
 		Outline:          outlineNodes,
 		Captions:         captions,
@@ -3876,7 +3883,7 @@ func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContext
 		if err != nil {
 			return FileContextResponse{}, err
 		}
-		if hasOutline && rec != nil {
+		if hasOutline && rec != nil && (len(rec.Pages) > 0 || rec.PageCount > 0) {
 			usedPersistedOutline = true
 			outlineView, complexPages := buildDocOutlineView(rec)
 			if opts.Outline {

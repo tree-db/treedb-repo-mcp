@@ -139,7 +139,7 @@ func isCodeOnlyTool(name string, multiMode bool) bool {
 
 func isDocsProfileTool(name string, multiMode bool) bool {
 	switch name {
-	case "search", "phrase_search", "get_file_context", "list_repos", "status":
+	case "search", "phrase_search", "get_file_context", "doc_graph", "list_repos", "status":
 		return true
 	case "register_repo":
 		return multiMode
@@ -579,7 +579,7 @@ func (s *Server) serverInstructionsFor(ctx context.Context) string {
 	if s.activeProfile(ctx) == ProfileDocs {
 		return "TreeDB docs MCP. Start with list_repos (or register_repo(path=..., source_kind=\"corpus\", index_pdfs=true) to mount a local PDF folder). " +
 			"Use search(query=..., author=..., page_min=..., page_max=..., response_mode=\"passage\") or phrase_search for exact quotes. " +
-			"Inspect PDFs via get_file_context(path=..., outline=true) for O(1) TOC + page map, then get_file_context(path=..., start_page=..., end_page=..., include_image=true) (<=3 pages for rendered PNG inspection)."
+			"Inspect PDFs via get_file_context(path=..., outline=true) for O(1) TOC + page map, then get_file_context(path=..., start_page=..., end_page=..., include_image=true) (<=3 pages for rendered PNG inspection), and trace citations via doc_graph(mode=\"summary\"|\"citations\"|\"cited_by\"|\"path\")."
 	}
 	return "Use treedb-repo-mcp FIRST before local recursive grep/rg scans or GitHub API pagination whenever researching or navigating any registered or GitHub repository. " +
 		"Start by calling list_repos; if a needed repository is not mounted, call register_repo(github_repo=\"owner/repo\", pinned=false, wait_lexical_sec=15) so lexical and AST symbol search are ready in seconds. " +
@@ -1570,6 +1570,31 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		}
 		res.Repo = target.Name
 		compactCodeGraphForMCP(&res, strings.TrimSpace(opts.Ref) != "", s.multiMode)
+		return jsonToolResult(res)
+
+	case "doc_graph":
+		var sel repoSelector
+		if err := decodeRepoSelector(args, &sel); err != nil {
+			return errToolResult("invalid arguments for doc_graph: " + err.Error())
+		}
+		var opts search.DocGraphOptions
+		if err := search.DecodeDocGraphOptions(args, &opts); err != nil {
+			return errToolResult("invalid arguments for doc_graph: " + err.Error())
+		}
+		target, err := s.resolveOneTarget(sel.Repo)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		if target.Engine == nil {
+			return errToolResult("repository search engine is temporarily unavailable (reopen pending)")
+		}
+		res, err := target.Engine.DocGraph(ctx, opts)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		if s.multiMode {
+			res.Repo = target.Name
+		}
 		return jsonToolResult(res)
 
 	case "get_file_context":
@@ -2935,6 +2960,23 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"include_body":  map[string]any{"type": "boolean"},
 					"include_tests": map[string]any{"type": "boolean"},
 					"top_k":         map[string]any{"type": "integer"},
+				},
+			},
+		},
+		{
+			Name:        "doc_graph",
+			Description: "Document citation graph: summary, citations, cited_by, path.",
+			Annotations: readOnlyAnn,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":        map[string]any{"type": "string"},
+					"mode":        map[string]any{"type": "string", "enum": []string{"summary", "citations", "cited_by", "path"}},
+					"path":        map[string]any{"type": "string"},
+					"target":      map[string]any{"type": "string", "description": "arXiv/DOI/RFC ID or path."},
+					"target_path": map[string]any{"type": "string", "description": "path mode destination."},
+					"depth":       map[string]any{"type": "integer"},
+					"top_k":       map[string]any{"type": "integer"},
 				},
 			},
 		},

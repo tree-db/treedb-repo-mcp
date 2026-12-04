@@ -183,6 +183,28 @@ exit 2
 		t.Fatalf("expected smart PDF default outline + pp.1-2, got %+v", defResp)
 	}
 
+	// 2b. doc_graph tool works in docs profile and rejects ref parameter.
+	dgEnv := callMCPToolFull(t, srv, "doc_graph", map[string]any{
+		"mode": "summary",
+	})
+	if dgEnv.Result.IsError || len(dgEnv.Result.Content) == 0 {
+		t.Fatalf("doc_graph summary failed: %+v", dgEnv)
+	}
+	var dgResp search.DocGraphResponse
+	if err := json.Unmarshal([]byte(dgEnv.Result.Content[0].Text), &dgResp); err != nil {
+		t.Fatalf("unmarshal doc_graph summary: %v", err)
+	}
+	if dgResp.Mode != "summary" || dgResp.Summary == nil {
+		t.Fatalf("unexpected doc_graph summary response: %+v", dgResp)
+	}
+	dgRefErr := callMCPToolFull(t, srv, "doc_graph", map[string]any{
+		"mode": "summary",
+		"ref":  "HEAD",
+	})
+	if !dgRefErr.Result.IsError || !strings.Contains(dgRefErr.Result.Content[0].Text, "ref") {
+		t.Fatalf("expected doc_graph ref rejection error, got %+v", dgRefErr)
+	}
+
 	// 3. get_file_context(include_image=true, start_page=3, end_page=4) returns text + 2 MCP image/png base64 blocks!
 	imgEnv := callMCPToolFull(t, srv, "get_file_context", map[string]any{
 		"path":          pdfRel,
@@ -377,11 +399,12 @@ func TestMCPDocsProfileMultiRepoAndDynamicRegisterCorpus(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify multi-repo docs profile exposes exact 6 tools (< 6,000 B).
+	// Verify multi-repo docs profile exposes exact 7 tools (< 6,000 B).
 	listRaw, err := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Logf("wire tools/list docs multi-repo (7 tools): %d B", len(listRaw))
 	if len(listRaw) >= 6000 {
 		t.Fatalf("multi-repo docs tools/list = %d B, want < 6000 B", len(listRaw))
 	}
@@ -395,8 +418,8 @@ func TestMCPDocsProfileMultiRepoAndDynamicRegisterCorpus(t *testing.T) {
 	if err := json.Unmarshal(listRaw, &listOut); err != nil {
 		t.Fatal(err)
 	}
-	if len(listOut.Result.Tools) != 6 {
-		t.Fatalf("expected 6 docs tools in multi-repo mode, got %d: %+v", len(listOut.Result.Tools), listOut.Result.Tools)
+	if len(listOut.Result.Tools) != 7 {
+		t.Fatalf("expected 7 docs tools in multi-repo mode, got %d: %+v", len(listOut.Result.Tools), listOut.Result.Tools)
 	}
 
 	// Dynamically register local PDF corpus folder via MCP register_repo with PDF fields!

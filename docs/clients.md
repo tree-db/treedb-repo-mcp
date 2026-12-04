@@ -127,14 +127,14 @@ Any Streamable HTTP client connects to:
 
 Streamable HTTP transport details:
 - **Session-bound `GET /mcp` SSE push:** Clients may open `GET /mcp` with `Mcp-Session-Id` (or `X-Session-Id` / `agent_id`) to receive zero-polling JSON-RPC `notifications/message` pushes; once any `POST /mcp` tool call identifies the session's `agent_id`, the open SSE stream automatically rebinds and replays unread messages.
-- **Official MCP tool annotations:** All 26 exposed tools declare standard MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so clients can auto-approve read-only search/listing tools (`search`, `search_code`, `search_github`, `list_github_open`, `find_symbol`, `code_graph`, `get_file_context`, `get_github_thread`, `memory_recall`, `memory_pack`, etc.).
+- **Official MCP tool annotations:** All 27 exposed tools declare standard MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so clients can auto-approve read-only search/listing tools (`search`, `search_code`, `search_github`, `list_github_open`, `find_symbol`, `code_graph`, `doc_graph`, `get_file_context`, `get_github_thread`, `memory_recall`, `memory_pack`, etc.).
 - **TreeDB-indexed GitHub listing:** Use `list_github_open` (with optional `max_age_sec` single-flight refresh) or empty-query filtered `search_github` to inspect open issues/PRs without shelling out to `gh`.
 
 ---
 
 ## 7. Local PDF & Document Corpora (`--profile=docs` & `--pack`)
 
-Use `--profile=docs` to expose a lean document-focused MCP tool surface (`< 4 KB` single-repo / `< 6 KB` multi-repo `tools/list`: `search`, `phrase_search`, `get_file_context`, `list_repos`, `status`, plus `register_repo` in multi-repo mode) with O(1) outline & page/sheet/slide reads across PDFs and pure-Go rich documents (`.docx`, `.xlsx`, `.pptx`, `.html`/`.htm`, `.epub`), PDF-only `include_image=true` rendering, and `author` / `page_min` / `page_max` filters.
+Use `--profile=docs` to expose a lean document-focused MCP tool surface (`< 6 KB` `tools/list`: `search`, `phrase_search`, `get_file_context`, `doc_graph`, `list_repos`, `status`, plus `register_repo` in multi-repo mode) with O(1) outline & page/sheet/slide reads across PDFs and pure-Go rich documents (`.docx`, `.xlsx`, `.pptx`, `.html`/`.htm`, `.epub`), TreeDB-native document citation graph queries (`doc_graph` `summary`/`citations`/`cited_by`/`path`), PDF-only `include_image=true` rendering, and `author` / `page_min` / `page_max` filters.
 
 ### Index or Pack a Local Document Directory
 

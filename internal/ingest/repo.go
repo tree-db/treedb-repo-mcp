@@ -59,6 +59,8 @@ type RepoFileMeta struct {
 	ExtractionQuality        string    `json:"extraction_quality,omitempty"`
 	ComplexPageCount         int       `json:"complex_page_count,omitempty"`
 	OutlineCount             int       `json:"outline_count,omitempty"`
+	DocCitationsVersion      string    `json:"doc_citations_version,omitempty"`
+	DocEdgeCount             int       `json:"doc_edge_count,omitempty"`
 }
 
 // RepoSyncStats reports the delta applied by one SyncRepo or SyncRepoPaths call.
@@ -684,43 +686,49 @@ func isASCII(s string) bool {
 }
 
 type repoRawBatch struct {
-	parentsToReplace       [][]byte
-	symbolParentsToReplace [][]byte
-	edgeParentsToReplace   [][]byte
-	outlineParentsToDelete [][]byte
-	chunks                 []pendingChunk
-	symbols                []pendingSymbol
-	edges                  []pendingEdge
-	outlines               []pendingOutline
-	metas                  []RepoFileMeta
+	parentsToReplace        [][]byte
+	symbolParentsToReplace  [][]byte
+	edgeParentsToReplace    [][]byte
+	docEdgeParentsToReplace [][]byte
+	outlineParentsToDelete  [][]byte
+	chunks                  []pendingChunk
+	symbols                 []pendingSymbol
+	edges                   []pendingEdge
+	docEdges                []pendingDocEdge
+	outlines                []pendingOutline
+	metas                   []RepoFileMeta
 }
 
 type repoPreparedBatch struct {
-	parentsToReplace       [][]byte
-	symbolParentsToReplace [][]byte
-	edgeParentsToReplace   [][]byte
-	outlineParentsToDelete [][]byte
-	ids                    [][]byte
-	docs                   [][]byte
-	vecs                   [][]float32
-	symbolIDs              [][]byte
-	symbolDocs             [][]byte
-	nativeEdgeUpdates      map[string][]store.NativeCodeGraphEdge
-	edgesWritten           int
-	outlines               []pendingOutline
-	metas                  []RepoFileMeta
-	oversizedEmbedTexts    int
-	err                    error
+	parentsToReplace        [][]byte
+	symbolParentsToReplace  [][]byte
+	edgeParentsToReplace    [][]byte
+	docEdgeParentsToReplace [][]byte
+	outlineParentsToDelete  [][]byte
+	ids                     [][]byte
+	docs                    [][]byte
+	vecs                    [][]float32
+	symbolIDs               [][]byte
+	symbolDocs              [][]byte
+	nativeEdgeUpdates       map[string][]store.NativeCodeGraphEdge
+	edgesWritten            int
+	docEdgeIDs              [][]byte
+	docEdgeDocs             [][]byte
+	outlines                []pendingOutline
+	metas                   []RepoFileMeta
+	oversizedEmbedTexts     int
+	err                     error
 }
 
 func prepareRepoBatch(ctx context.Context, st *store.Store, raw repoRawBatch, useEmbeddings bool) repoPreparedBatch {
 	prep := repoPreparedBatch{
-		parentsToReplace:       raw.parentsToReplace,
-		symbolParentsToReplace: raw.symbolParentsToReplace,
-		edgeParentsToReplace:   raw.edgeParentsToReplace,
-		outlineParentsToDelete: raw.outlineParentsToDelete,
-		outlines:               raw.outlines,
-		metas:                  raw.metas,
+		parentsToReplace:        raw.parentsToReplace,
+		symbolParentsToReplace:  raw.symbolParentsToReplace,
+		edgeParentsToReplace:    raw.edgeParentsToReplace,
+		docEdgeParentsToReplace: raw.docEdgeParentsToReplace,
+		outlineParentsToDelete:  raw.outlineParentsToDelete,
+		outlines:                raw.outlines,
+		metas:                   raw.metas,
 	}
 	if len(raw.symbols) > 0 {
 		prep.symbolIDs = make([][]byte, len(raw.symbols))
@@ -728,6 +736,14 @@ func prepareRepoBatch(ctx context.Context, st *store.Store, raw repoRawBatch, us
 		for i := range raw.symbols {
 			prep.symbolIDs[i] = raw.symbols[i].id
 			prep.symbolDocs[i] = raw.symbols[i].docRaw
+		}
+	}
+	if len(raw.docEdges) > 0 {
+		prep.docEdgeIDs = make([][]byte, len(raw.docEdges))
+		prep.docEdgeDocs = make([][]byte, len(raw.docEdges))
+		for i := range raw.docEdges {
+			prep.docEdgeIDs[i] = raw.docEdges[i].id
+			prep.docEdgeDocs[i] = raw.docEdges[i].docRaw
 		}
 	}
 	if len(raw.edges) > 0 {
@@ -880,6 +896,28 @@ func applyPreparedRepoBatch(
 			return fmt.Errorf("write native code graph edges batch: %w", err)
 		}
 	}
+	if st.DocEdges != nil {
+		if len(prep.docEdgeParentsToReplace) > 0 {
+			if _, err := doccodec.DeleteChunkedDocuments(st.DocEdges, prep.docEdgeParentsToReplace); err != nil {
+				return fmt.Errorf("delete stale doc edges: %w", err)
+			}
+		}
+		if len(prep.docEdgeIDs) > 0 {
+			if _, err := doccodec.InsertBatchJSON(st.DocEdges, prep.docEdgeIDs, prep.docEdgeDocs); err != nil {
+				docEdgeParents := uniqueChildParents(prep.docEdgeIDs)
+				if isInsertDuplicateOrphanError(err) && len(docEdgeParents) > 0 {
+					if _, delErr := doccodec.DeleteChunkedDocuments(st.DocEdges, docEdgeParents); delErr != nil {
+						return fmt.Errorf("delete orphaned doc edges after exists conflict: %w", delErr)
+					}
+					if _, retryErr := doccodec.InsertBatchJSON(st.DocEdges, prep.docEdgeIDs, prep.docEdgeDocs); retryErr != nil {
+						return fmt.Errorf("insert doc edges batch (retry after orphan cleanup): %w", retryErr)
+					}
+				} else {
+					return fmt.Errorf("insert doc edges batch: %w", err)
+				}
+			}
+		}
+	}
 	if st.DocOutlines != nil {
 		if len(prep.outlineParentsToDelete) > 0 {
 			if _, err := st.DocOutlines.DeleteBatch(prep.outlineParentsToDelete); err != nil {
@@ -986,10 +1024,12 @@ func syncFileList(
 	var batchParentsToReplace [][]byte
 	var batchSymbolParentsToReplace [][]byte
 	var batchEdgeParentsToReplace [][]byte
+	var batchDocEdgeParentsToReplace [][]byte
 	var batchOutlineParentsToDelete [][]byte
 	var batchChunks []pendingChunk
 	var batchSymbols []pendingSymbol
 	var batchEdges []pendingEdge
+	var batchDocEdges []pendingDocEdge
 	var batchOutlines []pendingOutline
 	batchNativeEdgeCount := 0
 	batchRawBytes := 0
@@ -1018,6 +1058,7 @@ func syncFileList(
 		if len(batchChunks) == 0 && len(batchParentsToReplace) == 0 &&
 			len(batchSymbols) == 0 && len(batchSymbolParentsToReplace) == 0 &&
 			len(batchEdges) == 0 && len(batchEdgeParentsToReplace) == 0 &&
+			len(batchDocEdges) == 0 && len(batchDocEdgeParentsToReplace) == 0 &&
 			len(batchOutlines) == 0 && len(batchOutlineParentsToDelete) == 0 && len(batchMetas) == 0 {
 			return nil
 		}
@@ -1029,23 +1070,27 @@ func syncFileList(
 		}
 		// Transfer ownership of freshly allocated slices to the worker.
 		raw := repoRawBatch{
-			parentsToReplace:       batchParentsToReplace,
-			symbolParentsToReplace: batchSymbolParentsToReplace,
-			edgeParentsToReplace:   batchEdgeParentsToReplace,
-			outlineParentsToDelete: batchOutlineParentsToDelete,
-			chunks:                 batchChunks,
-			symbols:                batchSymbols,
-			edges:                  batchEdges,
-			outlines:               batchOutlines,
-			metas:                  batchMetas,
+			parentsToReplace:        batchParentsToReplace,
+			symbolParentsToReplace:  batchSymbolParentsToReplace,
+			edgeParentsToReplace:    batchEdgeParentsToReplace,
+			docEdgeParentsToReplace: batchDocEdgeParentsToReplace,
+			outlineParentsToDelete:  batchOutlineParentsToDelete,
+			chunks:                  batchChunks,
+			symbols:                 batchSymbols,
+			edges:                   batchEdges,
+			docEdges:                batchDocEdges,
+			outlines:                batchOutlines,
+			metas:                   batchMetas,
 		}
 		batchParentsToReplace = nil
 		batchSymbolParentsToReplace = nil
 		batchEdgeParentsToReplace = nil
+		batchDocEdgeParentsToReplace = nil
 		batchOutlineParentsToDelete = nil
 		batchChunks = nil
 		batchSymbols = nil
 		batchEdges = nil
+		batchDocEdges = nil
 		batchOutlines = nil
 		batchNativeEdgeCount = 0
 		batchRawBytes = 0
@@ -1100,6 +1145,7 @@ func syncFileList(
 
 	hasSymbols := st.RepoSymbols != nil
 	hasEdges := st.RepoEdges != nil
+	hasDocEdges := st.DocEdges != nil
 	var prevMetaSnap map[string]RepoFileMeta
 	if len(existingMeta) > 0 {
 		prevMetaSnap = maps.Clone(existingMeta)
@@ -1131,22 +1177,24 @@ func syncFileList(
 	pdfSem := make(chan struct{}, min(2, max(1, numWorkers)))
 
 	type processedRepoFile struct {
-		norm                  string
-		skipped               bool
-		unchanged             bool
-		symbolsOnly           bool
-		metaOnly              bool
-		markStale             bool
-		parentToReplace       []byte
-		symbolParentToReplace []byte
-		edgeParentToReplace   []byte
-		deleteOutline         []byte
-		chunks                []pendingChunk
-		symbols               []pendingSymbol
-		edges                 []pendingEdge
-		outline               *pendingOutline
-		meta                  RepoFileMeta
-		err                   error
+		norm                   string
+		skipped                bool
+		unchanged              bool
+		symbolsOnly            bool
+		metaOnly               bool
+		markStale              bool
+		parentToReplace        []byte
+		symbolParentToReplace  []byte
+		edgeParentToReplace    []byte
+		docEdgeParentToReplace []byte
+		deleteOutline          []byte
+		chunks                 []pendingChunk
+		symbols                []pendingSymbol
+		edges                  []pendingEdge
+		docEdges               []pendingDocEdge
+		outline                *pendingOutline
+		meta                   RepoFileMeta
+		err                    error
 	}
 
 	processOnePDF := func(norm, ext, lang string) processedRepoFile {
@@ -1180,9 +1228,14 @@ func syncFileList(
 		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
 		extractorMatches := prev.ExtractorVersion != "" && prev.ExtractorVersion == wantExtractorVersion
 		extractCfgMatches := prev.ExtractConfigFingerprint == wantExtractCfg
+		docCitationsMatch := !hasDocEdges || isSkippedQuality || prev.DocCitationsVersion == DocCitationsVersion
+		citationsBackfillOnly := false
 		if hadPrev && prev.SHA256 == shaHex && extractorMatches && extractCfgMatches && embedMatches && chunkMatches &&
 			(prev.ChunkCount > 0 || isSkippedQuality) {
-			return processedRepoFile{norm: norm, unchanged: true}
+			if docCitationsMatch {
+				return processedRepoFile{norm: norm, unchanged: true}
+			}
+			citationsBackfillOnly = true
 		}
 
 		select {
@@ -1216,10 +1269,13 @@ func syncFileList(
 		parentID := store.EncodeParentID(norm)
 		topDir, subDir := splitDirHierarchy(norm)
 		updatedAt := info.ModTime().UTC().Unix()
-		var replaceParent, deleteOutline []byte
+		var replaceParent, deleteOutline, docEdgeReplace []byte
 		if hadPrev && prev.ChunkCount > 0 {
 			replaceParent = []byte(parentID)
 			deleteOutline = []byte(parentID)
+		}
+		if hasDocEdges && hadPrev && (prev.DocEdgeCount > 0 || prev.DocCitationsVersion != "") {
+			docEdgeReplace = []byte(parentID)
 		}
 
 		buildSkippedPDFMeta := func(quality string, pageCount int) processedRepoFile {
@@ -1247,25 +1303,36 @@ func syncFileList(
 			if hasEdges {
 				meta.EdgesVersion = symbols.EdgesVersion
 			}
+			if hasDocEdges {
+				meta.DocCitationsVersion = DocCitationsVersion
+			}
 			skipReplaceParent := replaceParent
 			skipDeleteOutline := deleteOutline
+			skipDocEdgeReplace := docEdgeReplace
 			if quality == "scanned_no_text" || quality == "corrupt_pdf" || quality == "truncated_no_text" {
-				// Always purge any orphaned chunks/outlines on terminal skip outcomes,
+				// Always purge any orphaned chunks/outlines/doc_edges on terminal skip outcomes,
 				// even if previous RepoFilesMeta was missing after an earlier partial failure.
 				skipReplaceParent = []byte(parentID)
 				skipDeleteOutline = []byte(parentID)
+				if hasDocEdges {
+					skipDocEdgeReplace = []byte(parentID)
+				}
 			}
 			return processedRepoFile{
-				norm:            norm,
-				skipped:         true,
-				metaOnly:        true,
-				parentToReplace: skipReplaceParent,
-				deleteOutline:   skipDeleteOutline,
-				meta:            meta,
+				norm:                   norm,
+				skipped:                true,
+				metaOnly:               true,
+				parentToReplace:        skipReplaceParent,
+				docEdgeParentToReplace: skipDocEdgeReplace,
+				deleteOutline:          skipDeleteOutline,
+				meta:                   meta,
 			}
 		}
 
 		if extErr != nil {
+			if citationsBackfillOnly && errors.Is(extErr, extract.ErrExtractorUnavailable) {
+				return processedRepoFile{norm: norm, skipped: true}
+			}
 			pageCount := 0
 			if doc != nil {
 				pageCount = doc.PageCount
@@ -1295,6 +1362,33 @@ func syncFileList(
 		}
 		if doc == nil {
 			return buildSkippedPDFMeta("scanned_no_text", 0)
+		}
+		if citationsBackfillOnly {
+			// Backfill doc_edges + doc_outlines.doc_ids without re-chunking or re-embedding!
+			docTitle := doc.Title
+			if docTitle == "" {
+				docTitle = prev.DocTitle
+			}
+			selfIDs, docEdges := ExtractDocCitations(norm, docTitle, DocCitationPagesFromExtracted(doc))
+			fileDocEdges, deErr := buildPendingDocEdgeDocs(parentID, docEdges)
+			if deErr != nil {
+				return processedRepoFile{norm: norm, err: deErr}
+			}
+			updatedOutline, uoErr := updateExistingOutlineDocIDs(st, parentID, norm, docTitle, selfIDs)
+			if uoErr != nil {
+				return processedRepoFile{norm: norm, err: uoErr}
+			}
+			updatedMeta := prev
+			updatedMeta.DocCitationsVersion = DocCitationsVersion
+			updatedMeta.DocEdgeCount = len(docEdges)
+			return processedRepoFile{
+				norm:                   norm,
+				metaOnly:               true,
+				docEdgeParentToReplace: docEdgeReplace,
+				docEdges:               fileDocEdges,
+				outline:                updatedOutline,
+				meta:                   updatedMeta,
+			}
 		}
 		if doc.ExtractorVersion == "" {
 			doc.ExtractorVersion = wantExtractorVersion
@@ -1356,6 +1450,17 @@ func syncFileList(
 			})
 		}
 
+		var fileDocEdges []pendingDocEdge
+		if hasDocEdges {
+			selfIDs, docEdges := ExtractDocCitations(norm, pdfRes.Title, DocCitationPagesFromExtracted(doc))
+			pdfRes.Outline.DocIDs = selfIDs
+			var deErr error
+			fileDocEdges, deErr = buildPendingDocEdgeDocs(parentID, docEdges)
+			if deErr != nil {
+				return processedRepoFile{norm: norm, err: deErr}
+			}
+		}
+
 		outlineRaw, oErr := jsoncodec.Marshal(pdfRes.Outline)
 		if oErr != nil {
 			return processedRepoFile{norm: norm, err: oErr}
@@ -1400,10 +1505,16 @@ func syncFileList(
 		if hasEdges {
 			meta.EdgesVersion = symbols.EdgesVersion
 		}
+		if hasDocEdges {
+			meta.DocCitationsVersion = DocCitationsVersion
+			meta.DocEdgeCount = len(fileDocEdges)
+		}
 		return processedRepoFile{
-			norm:            norm,
-			parentToReplace: replaceParent,
-			chunks:          fileChunks,
+			norm:                   norm,
+			parentToReplace:        replaceParent,
+			docEdgeParentToReplace: docEdgeReplace,
+			chunks:                 fileChunks,
+			docEdges:               fileDocEdges,
 			outline: &pendingOutline{
 				id:     []byte(parentID),
 				docRaw: outlineRaw,
@@ -1438,15 +1549,20 @@ func syncFileList(
 		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
 		extractorMatches := prev.ExtractorVersion != "" && prev.ExtractorVersion == wantExtractorVersion
 		extractCfgMatches := prev.ExtractConfigFingerprint == wantExtractCfg
+		docCitationsMatch := !hasDocEdges || isSkippedQuality || prev.DocCitationsVersion == DocCitationsVersion
+		citationsBackfillOnly := false
 		if hadPrev && prev.SHA256 == shaHex && extractorMatches && extractCfgMatches && embedMatches && chunkMatches &&
 			(prev.ChunkCount > 0 || isSkippedQuality) {
-			return processedRepoFile{norm: norm, unchanged: true}
+			if docCitationsMatch {
+				return processedRepoFile{norm: norm, unchanged: true}
+			}
+			citationsBackfillOnly = true
 		}
 
 		parentID := store.EncodeParentID(norm)
 		topDir, subDir := splitDirHierarchy(norm)
 		updatedAt := info.ModTime().UTC().Unix()
-		var replaceParent, symReplace, edgeReplace, deleteOutline []byte
+		var replaceParent, symReplace, edgeReplace, docEdgeReplace, deleteOutline []byte
 		if hadPrev && prev.ChunkCount > 0 {
 			replaceParent = []byte(parentID)
 			deleteOutline = []byte(parentID)
@@ -1456,6 +1572,9 @@ func syncFileList(
 		}
 		if hasEdges && hadPrev && (prev.EdgeCount > 0 || prev.EdgesVersion != "") {
 			edgeReplace = []byte(parentID)
+		}
+		if hasDocEdges && hadPrev && (prev.DocEdgeCount > 0 || prev.DocCitationsVersion != "") {
+			docEdgeReplace = []byte(parentID)
 		}
 
 		buildSkippedRichDocMeta := func(quality string, pageCount int) processedRepoFile {
@@ -1483,15 +1602,23 @@ func syncFileList(
 			if hasEdges {
 				meta.EdgesVersion = symbols.EdgesVersion
 			}
+			if hasDocEdges {
+				meta.DocCitationsVersion = DocCitationsVersion
+			}
+			var skipDocEdgeReplace []byte
+			if hasDocEdges {
+				skipDocEdgeReplace = []byte(parentID)
+			}
 			return processedRepoFile{
-				norm:                  norm,
-				skipped:               true,
-				metaOnly:              true,
-				parentToReplace:       []byte(parentID),
-				symbolParentToReplace: symReplace,
-				edgeParentToReplace:   edgeReplace,
-				deleteOutline:         []byte(parentID),
-				meta:                  meta,
+				norm:                   norm,
+				skipped:                true,
+				metaOnly:               true,
+				parentToReplace:        []byte(parentID),
+				symbolParentToReplace:  symReplace,
+				edgeParentToReplace:    edgeReplace,
+				docEdgeParentToReplace: skipDocEdgeReplace,
+				deleteOutline:          []byte(parentID),
+				meta:                   meta,
 			}
 		}
 
@@ -1537,6 +1664,32 @@ func syncFileList(
 		}
 		if doc == nil {
 			return buildSkippedRichDocMeta("richdoc_empty", 0)
+		}
+		if citationsBackfillOnly {
+			docTitle := doc.Title
+			if docTitle == "" {
+				docTitle = prev.DocTitle
+			}
+			selfIDs, docEdges := ExtractDocCitations(norm, docTitle, DocCitationPagesFromExtracted(doc))
+			fileDocEdges, deErr := buildPendingDocEdgeDocs(parentID, docEdges)
+			if deErr != nil {
+				return processedRepoFile{norm: norm, err: deErr}
+			}
+			updatedOutline, uoErr := updateExistingOutlineDocIDs(st, parentID, norm, docTitle, selfIDs)
+			if uoErr != nil {
+				return processedRepoFile{norm: norm, err: uoErr}
+			}
+			updatedMeta := prev
+			updatedMeta.DocCitationsVersion = DocCitationsVersion
+			updatedMeta.DocEdgeCount = len(docEdges)
+			return processedRepoFile{
+				norm:                   norm,
+				metaOnly:               true,
+				docEdgeParentToReplace: docEdgeReplace,
+				docEdges:               fileDocEdges,
+				outline:                updatedOutline,
+				meta:                   updatedMeta,
+			}
 		}
 		if doc.ExtractorVersion == "" {
 			doc.ExtractorVersion = wantExtractorVersion
@@ -1599,6 +1752,17 @@ func syncFileList(
 			})
 		}
 
+		var fileDocEdges []pendingDocEdge
+		if hasDocEdges {
+			selfIDs, docEdges := ExtractDocCitations(norm, docRes.Title, DocCitationPagesFromExtracted(doc))
+			docRes.Outline.DocIDs = selfIDs
+			var deErr error
+			fileDocEdges, deErr = buildPendingDocEdgeDocs(parentID, docEdges)
+			if deErr != nil {
+				return processedRepoFile{norm: norm, err: deErr}
+			}
+		}
+
 		outlineRaw, oErr := jsoncodec.Marshal(docRes.Outline)
 		if oErr != nil {
 			return processedRepoFile{norm: norm, err: oErr}
@@ -1634,13 +1798,19 @@ func syncFileList(
 		if hasEdges {
 			meta.EdgesVersion = symbols.EdgesVersion
 		}
+		if hasDocEdges {
+			meta.DocCitationsVersion = DocCitationsVersion
+			meta.DocEdgeCount = len(fileDocEdges)
+		}
 		_ = deleteOutline
 		return processedRepoFile{
-			norm:                  norm,
-			parentToReplace:       replaceParent,
-			symbolParentToReplace: symReplace,
-			edgeParentToReplace:   edgeReplace,
-			chunks:                fileChunks,
+			norm:                   norm,
+			parentToReplace:        replaceParent,
+			symbolParentToReplace:  symReplace,
+			edgeParentToReplace:    edgeReplace,
+			docEdgeParentToReplace: docEdgeReplace,
+			chunks:                 fileChunks,
+			docEdges:               fileDocEdges,
 			outline: &pendingOutline{
 				id:     []byte(parentID),
 				docRaw: outlineRaw,
@@ -1681,11 +1851,13 @@ func syncFileList(
 		richDocCleared := prev.ExtractorVersion == "" && prev.ExtractConfigFingerprint == ""
 		symbolsMatch := !hasSymbols || prev.SymbolsVersion == symbols.SymbolsVersion
 		edgesMatch := !hasEdges || prev.EdgesVersion == symbols.EdgesVersion
+		wantDocCitations := hasDocEdges && shouldExtractDocCitationsForTextFile(cfg, ext, lang)
+		docCitationsMatch := !wantDocCitations || prev.DocCitationsVersion == DocCitationsVersion
 		if hadPrev && prev.SHA256 == shaHex && prev.ChunkCount > 0 && embedMatches && chunkMatches && richDocCleared {
-			if symbolsMatch && edgesMatch {
+			if symbolsMatch && edgesMatch && docCitationsMatch {
 				return processedRepoFile{norm: norm, unchanged: true}
 			}
-			// Automatic one-time symbol/edge backfill for outdated stores:
+			// Automatic one-time symbol/edge/doc-citation backfill for outdated stores:
 			// preserve existing repo_chunks and embeddings without re-embedding.
 			parentID := store.EncodeParentID(norm)
 			topDir, _ := splitDirHierarchy(norm)
@@ -1695,13 +1867,15 @@ func syncFileList(
 			if symErr != nil {
 				return processedRepoFile{norm: norm, err: symErr}
 			}
-			var symReplace, edgeReplace []byte
+			var symReplace, edgeReplace, docEdgeReplace, deleteOutline []byte
 			if wantSym && (prev.SymbolCount > 0 || prev.SymbolsVersion != "") {
 				symReplace = []byte(parentID)
 			}
 			if wantEdg && (prev.EdgeCount > 0 || prev.EdgesVersion != "") {
 				edgeReplace = []byte(parentID)
 			}
+			var fileDocEdges []pendingDocEdge
+			var textOutline *pendingOutline
 			updatedMeta := prev
 			if wantSym {
 				updatedMeta.SymbolsVersion = symbols.SymbolsVersion
@@ -1715,14 +1889,52 @@ func syncFileList(
 				updatedMeta.EdgesVersion = symbols.EdgesVersion
 				updatedMeta.EdgeCount = edgeCount
 			}
+			if wantDocCitations && !docCitationsMatch {
+				text := string(raw)
+				if !utf8.ValidString(text) {
+					text = strings.ToValidUTF8(text, " ")
+				}
+				title := sanitizeUTF8(extractDocumentTitle(norm, lang, text))
+				selfIDs, docEdges := ExtractDocCitations(norm, title, []DocCitationPage{{PageNum: 1, Text: text}})
+				var deErr error
+				fileDocEdges, deErr = buildPendingDocEdgeDocs(parentID, docEdges)
+				if deErr != nil {
+					return processedRepoFile{norm: norm, err: deErr}
+				}
+				if prev.DocEdgeCount > 0 || prev.DocCitationsVersion != "" {
+					docEdgeReplace = []byte(parentID)
+				}
+				if st.DocOutlines != nil {
+					if len(selfIDs) > 0 {
+						rec := DocOutlineRecord{
+							Path:     norm,
+							DocTitle: title,
+							DocIDs:   selfIDs,
+						}
+						rawOutline, oErr := jsoncodec.Marshal(rec)
+						if oErr != nil {
+							return processedRepoFile{norm: norm, err: oErr}
+						}
+						textOutline = &pendingOutline{id: []byte(parentID), docRaw: rawOutline}
+					} else if prev.DocCitationsVersion != "" {
+						deleteOutline = []byte(parentID)
+					}
+				}
+				updatedMeta.DocCitationsVersion = DocCitationsVersion
+				updatedMeta.DocEdgeCount = len(docEdges)
+			}
 			return processedRepoFile{
-				norm:                  norm,
-				symbolsOnly:           true,
-				symbolParentToReplace: symReplace,
-				edgeParentToReplace:   edgeReplace,
-				symbols:               fileSymbols,
-				edges:                 fileEdges,
-				meta:                  updatedMeta,
+				norm:                   norm,
+				symbolsOnly:            true,
+				symbolParentToReplace:  symReplace,
+				edgeParentToReplace:    edgeReplace,
+				docEdgeParentToReplace: docEdgeReplace,
+				deleteOutline:          deleteOutline,
+				symbols:                fileSymbols,
+				edges:                  fileEdges,
+				docEdges:               fileDocEdges,
+				outline:                textOutline,
+				meta:                   updatedMeta,
 			}
 		}
 
@@ -1749,8 +1961,12 @@ func syncFileList(
 		if hasEdges && hadPrev && (prev.EdgeCount > 0 || prev.EdgesVersion != "") {
 			edgeReplace = []byte(parentID)
 		}
+		var docEdgeReplace []byte
+		if hasDocEdges && hadPrev && (prev.DocEdgeCount > 0 || prev.DocCitationsVersion != "") {
+			docEdgeReplace = []byte(parentID)
+		}
 		var deleteOutline []byte
-		if hadPrev && (prev.ExtractorVersion != "" || prev.ExtractConfigFingerprint != "" || prev.OutlineCount > 0) {
+		if hadPrev && (prev.ExtractorVersion != "" || prev.ExtractConfigFingerprint != "" || prev.OutlineCount > 0 || prev.DocCitationsVersion != "") {
 			deleteOutline = []byte(parentID)
 		}
 
@@ -1859,17 +2075,45 @@ func syncFileList(
 			meta.EdgesVersion = symbols.EdgesVersion
 			meta.EdgeCount = edgeCount
 		}
+		var fileDocEdges []pendingDocEdge
+		var textOutline *pendingOutline
+		if wantDocCitations {
+			selfIDs, docEdges := ExtractDocCitations(norm, title, []DocCitationPage{{PageNum: 1, Text: text}})
+			var deErr error
+			fileDocEdges, deErr = buildPendingDocEdgeDocs(parentID, docEdges)
+			if deErr != nil {
+				return processedRepoFile{norm: norm, err: deErr}
+			}
+			if len(selfIDs) > 0 && st.DocOutlines != nil {
+				rec := DocOutlineRecord{
+					Path:     norm,
+					DocTitle: title,
+					DocIDs:   selfIDs,
+				}
+				rawOutline, oErr := jsoncodec.Marshal(rec)
+				if oErr != nil {
+					return processedRepoFile{norm: norm, err: oErr}
+				}
+				textOutline = &pendingOutline{id: []byte(parentID), docRaw: rawOutline}
+				deleteOutline = nil
+			}
+			meta.DocCitationsVersion = DocCitationsVersion
+			meta.DocEdgeCount = len(docEdges)
+		}
 
 		return processedRepoFile{
-			norm:                  norm,
-			parentToReplace:       replaceParent,
-			symbolParentToReplace: symReplace,
-			edgeParentToReplace:   edgeReplace,
-			deleteOutline:         deleteOutline,
-			chunks:                fileChunks,
-			symbols:               fileSymbols,
-			edges:                 fileEdges,
-			meta:                  meta,
+			norm:                   norm,
+			parentToReplace:        replaceParent,
+			symbolParentToReplace:  symReplace,
+			edgeParentToReplace:    edgeReplace,
+			docEdgeParentToReplace: docEdgeReplace,
+			deleteOutline:          deleteOutline,
+			chunks:                 fileChunks,
+			symbols:                fileSymbols,
+			edges:                  fileEdges,
+			docEdges:               fileDocEdges,
+			outline:                textOutline,
+			meta:                   meta,
 		}
 	}
 
@@ -1905,6 +2149,9 @@ func syncFileList(
 		if len(res.edgeParentToReplace) > 0 {
 			batchEdgeParentsToReplace = append(batchEdgeParentsToReplace, res.edgeParentToReplace)
 		}
+		if len(res.docEdgeParentToReplace) > 0 {
+			batchDocEdgeParentsToReplace = append(batchDocEdgeParentsToReplace, res.docEdgeParentToReplace)
+		}
 		if len(res.deleteOutline) > 0 {
 			batchOutlineParentsToDelete = append(batchOutlineParentsToDelete, res.deleteOutline)
 		}
@@ -1924,8 +2171,12 @@ func syncFileList(
 		for _, pe := range res.edges {
 			batchNativeEdgeCount += len(pe.edges)
 		}
+		batchDocEdges = append(batchDocEdges, res.docEdges...)
+		for i := range res.docEdges {
+			batchRawBytes += len(res.docEdges[i].docRaw)
+		}
 		batchMetas = append(batchMetas, res.meta)
-		if len(batchChunks) >= opts.BatchChunks || len(batchSymbols) >= opts.BatchChunks*8 || batchNativeEdgeCount >= 65536 || batchRawBytes >= 20<<20 || len(batchMetas) >= opts.BatchChunks {
+		if len(batchChunks) >= opts.BatchChunks || len(batchSymbols) >= opts.BatchChunks*8 || len(batchDocEdges) >= opts.BatchChunks*8 || batchNativeEdgeCount >= 65536 || batchRawBytes >= 20<<20 || len(batchMetas) >= opts.BatchChunks {
 			return submitBatch()
 		}
 		return nil
@@ -2086,6 +2337,11 @@ func deleteRepoFiles(st *store.Store, paths []string, existingMeta map[string]Re
 				return deleted, err
 			}
 		}
+		if st.DocEdges != nil {
+			if _, err := doccodec.DeleteChunkedDocuments(st.DocEdges, parentIDs); err != nil {
+				return deleted, err
+			}
+		}
 		if _, err := st.RepoFilesMeta.DeleteBatch(parentIDs); err != nil {
 			return deleted, err
 		}
@@ -2190,6 +2446,39 @@ func upsertDocOutlinesBatch(st *store.Store, outlines []pendingOutline) error {
 		}
 	}
 	return nil
+}
+
+func updateExistingOutlineDocIDs(st *store.Store, parentID, norm, fallbackTitle string, docIDs []string) (*pendingOutline, error) {
+	if st == nil || st.DocOutlines == nil {
+		return nil, nil
+	}
+	raw, err := doccodec.GetJSON(st.DocOutlines, []byte(parentID))
+	if err != nil {
+		return nil, err
+	}
+	var rec DocOutlineRecord
+	if len(raw) > 0 {
+		if err := DecodeDocOutlineRecord(raw, &rec); err != nil {
+			return nil, err
+		}
+	} else {
+		if len(docIDs) == 0 {
+			return nil, nil
+		}
+		rec = DocOutlineRecord{
+			Path:     norm,
+			DocTitle: fallbackTitle,
+		}
+	}
+	rec.DocIDs = docIDs
+	updatedRaw, err := jsoncodec.Marshal(rec)
+	if err != nil {
+		return nil, err
+	}
+	return &pendingOutline{
+		id:     []byte(parentID),
+		docRaw: updatedRaw,
+	}, nil
 }
 
 func loadAllRepoFileMeta(st *store.Store) (map[string]RepoFileMeta, error) {

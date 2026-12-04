@@ -206,7 +206,7 @@ exit 2
 		t.Fatalf("expected 7 JSON-RPC stdio responses, got %d:\n%s", len(lines), mcpOut.String())
 	}
 
-	// Verify 7a: tools/list is lean docs surface (< 6,000 B, exact 5 tools).
+	// Verify 7a: tools/list is lean docs surface (< 6,000 B, exact 6 tools).
 	toolsListLine := lines[1]
 	if len(toolsListLine) >= 6000 {
 		t.Fatalf("docs profile tools/list = %d B, want < 6000 B", len(toolsListLine))
@@ -221,14 +221,14 @@ exit 2
 	if err := json.Unmarshal([]byte(toolsListLine), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v\nraw=%s", err, toolsListLine)
 	}
-	if len(listResp.Result.Tools) != 5 {
-		t.Fatalf("expected 5 docs-profile tools in single-pack mode, got %d: %+v", len(listResp.Result.Tools), listResp.Result.Tools)
+	if len(listResp.Result.Tools) != 6 {
+		t.Fatalf("expected 6 docs-profile tools in single-pack mode, got %d: %+v", len(listResp.Result.Tools), listResp.Result.Tools)
 	}
 	gotTools := make(map[string]bool, len(listResp.Result.Tools))
 	for _, td := range listResp.Result.Tools {
 		gotTools[td.Name] = true
 	}
-	for _, want := range []string{"search", "phrase_search", "get_file_context", "list_repos", "status"} {
+	for _, want := range []string{"search", "phrase_search", "get_file_context", "doc_graph", "list_repos", "status"} {
 		if !gotTools[want] {
 			t.Fatalf("docs profile missing expected tool %q (got %+v)", want, gotTools)
 		}
