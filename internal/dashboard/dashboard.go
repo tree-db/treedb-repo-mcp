@@ -35,6 +35,11 @@ const (
 	defaultStorageHygieneRetryBackoff = 15 * time.Second
 )
 
+type hygieneScanTask struct {
+	target string
+	run    func(context.Context) telemetry.DBStorageHygiene
+}
+
 type storageHygieneCacheEntry struct {
 	report    *telemetry.StorageHygieneReport
 	expiresAt time.Time
@@ -56,6 +61,7 @@ type Handler struct {
 	hygieneScanTimeout  time.Duration
 	hygieneRetryBackoff time.Duration
 	hygieneRefreshCount atomic.Int64 // observability & unit test counter
+	hygieneTasksHook    func([]hygieneScanTask) []hygieneScanTask
 }
 
 // New creates a dashboard HTTP handler backed by a multi-repo daemon.
@@ -129,18 +135,24 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 	scanCtx, cancel := context.WithTimeout(context.Background(), scanTimeout)
 	defer cancel()
 
-	var tasks []func(context.Context) telemetry.DBStorageHygiene
+	var tasks []hygieneScanTask
 	if h.md != nil {
 		if cs := h.md.ControlStore(); cs != nil {
 			c := cs
-			tasks = append(tasks, func(tctx context.Context) telemetry.DBStorageHygiene {
-				return c.InspectStorageHygiene(tctx)
+			tasks = append(tasks, hygieneScanTask{
+				target: "control-db",
+				run: func(tctx context.Context) telemetry.DBStorageHygiene {
+					return c.InspectStorageHygiene(tctx)
+				},
 			})
 		}
 		if gs := h.md.GlobalStore(); gs != nil {
 			g := gs
-			tasks = append(tasks, func(tctx context.Context) telemetry.DBStorageHygiene {
-				return telemetry.InspectStoreStorageHygiene(tctx, "global-memory", g)
+			tasks = append(tasks, hygieneScanTask{
+				target: "global-memory",
+				run: func(tctx context.Context) telemetry.DBStorageHygiene {
+					return telemetry.InspectStoreStorageHygiene(tctx, "global-memory", g)
+				},
 			})
 		}
 		for _, mr := range h.md.Repos() {
@@ -150,23 +162,34 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 			repoName := mr.Name
 			if st := mr.ActiveStore(); st != nil {
 				s := st
-				tasks = append(tasks, func(tctx context.Context) telemetry.DBStorageHygiene {
-					return telemetry.InspectStoreStorageHygiene(tctx, repoName, s)
+				tasks = append(tasks, hygieneScanTask{
+					target: repoName,
+					run: func(tctx context.Context) telemetry.DBStorageHygiene {
+						return telemetry.InspectStoreStorageHygiene(tctx, repoName, s)
+					},
 				})
 			} else {
 				cfg := mr.ActiveConfig()
 				if strings.TrimSpace(cfg.DataDir) != "" {
 					dataDir := cfg.DataDir
 					dbDir := cfg.DBDir()
-					tasks = append(tasks, func(tctx context.Context) telemetry.DBStorageHygiene {
-						return telemetry.InspectDirStorageHygieneContext(tctx, repoName, dataDir, dbDir)
+					tasks = append(tasks, hygieneScanTask{
+						target: repoName,
+						run: func(tctx context.Context) telemetry.DBStorageHygiene {
+							return telemetry.InspectDirStorageHygieneContext(tctx, repoName, dataDir, dbDir)
+						},
 					})
 				}
 			}
 		}
 	}
+	if h.hygieneTasksHook != nil {
+		tasks = h.hygieneTasksHook(tasks)
+	}
 
+	var resultsMu sync.Mutex
 	dbs := make([]telemetry.DBStorageHygiene, len(tasks))
+	completed := make([]bool, len(tasks))
 	if len(tasks) > 0 {
 		// Isolate per-DB scan deadlines when the fleet budget is >= 2s so one
 		// slow/syncing repository cannot starve the rest of the fleet into an
@@ -197,15 +220,80 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 						return
 					}
 					dbCtx, dbCancel := context.WithTimeout(scanCtx, perDBTimeout)
-					dbs[idx] = tasks[idx](dbCtx)
+					res := tasks[idx].run(dbCtx)
 					dbCancel()
+					resultsMu.Lock()
+					dbs[idx] = res
+					completed[idx] = true
+					resultsMu.Unlock()
 				}
 			}()
 		}
-		wg.Wait()
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-scanCtx.Done():
+		}
 	}
 
+	resultsMu.Lock()
+	completedCount := 0
+	for _, ok := range completed {
+		if ok {
+			completedCount++
+		}
+	}
+	snapshotDBs := append([]telemetry.DBStorageHygiene(nil), dbs...)
+	snapshotCompleted := append([]bool(nil), completed...)
+	resultsMu.Unlock()
+
 	if scanCtx.Err() != nil {
+		// If at least one DB finished before scanTimeout, preserve those live
+		// results and fill any timed-out DB from the previous snapshot (or a
+		// timed-out placeholder) so one blocked/syncing repo never blanks the
+		// entire fleet report to 0 MB.
+		if completedCount > 0 {
+			prevByTarget := make(map[string]telemetry.DBStorageHygiene)
+			if prev != nil && prev.report != nil {
+				for _, db := range prev.report.Databases {
+					if db.Target != "" {
+						prevByTarget[db.Target] = db
+					}
+				}
+			}
+			merged := make([]telemetry.DBStorageHygiene, 0, len(tasks))
+			for i, task := range tasks {
+				if snapshotCompleted[i] && len(snapshotDBs[i].Errors) == 0 && snapshotDBs[i].Target != "" {
+					merged = append(merged, snapshotDBs[i])
+					continue
+				}
+				if old, ok := prevByTarget[task.target]; ok {
+					merged = append(merged, old)
+					continue
+				}
+				if snapshotCompleted[i] && snapshotDBs[i].Target != "" {
+					merged = append(merged, snapshotDBs[i])
+					continue
+				}
+				merged = append(merged, telemetry.DBStorageHygiene{
+					Target: task.target,
+					Errors: []string{scanCtx.Err().Error()},
+				})
+			}
+			partial := telemetry.AggregateStorageHygiene(merged...)
+			if h.hygieneGen.Load() == scanGen {
+				h.hygieneCache.Store(&storageHygieneCacheEntry{
+					report:    partial,
+					expiresAt: time.Now().Add(retryBackoff),
+				})
+			}
+			return partial
+		}
+
 		// Back off retries after a timed-out scan and preserve any previous
 		// good snapshot so subsequent HTTP requests do not stampede 15s scans.
 		fallback := telemetry.AggregateStorageHygiene()
@@ -221,7 +309,7 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 		return fallback
 	}
 
-	rep := telemetry.AggregateStorageHygiene(dbs...)
+	rep := telemetry.AggregateStorageHygiene(snapshotDBs...)
 	if h.hygieneGen.Load() == scanGen {
 		h.hygieneCache.Store(&storageHygieneCacheEntry{
 			report:    rep,

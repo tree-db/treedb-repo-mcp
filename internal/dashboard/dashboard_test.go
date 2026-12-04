@@ -691,6 +691,62 @@ func TestStorageHygiene_RefreshDeadlineAndRetryBackoff(t *testing.T) {
 	}
 }
 
+func TestStorageHygieneTimeoutReturnsCompletedDBsWithoutBlocking(t *testing.T) {
+	releaseBlocked := make(chan struct{})
+	defer close(releaseBlocked)
+
+	h := New(nil)
+	h.hygieneScanTimeout = 100 * time.Millisecond
+	h.hygieneRetryBackoff = 100 * time.Millisecond
+	h.hygieneTasksHook = func(_ []hygieneScanTask) []hygieneScanTask {
+		return []hygieneScanTask{
+			{
+				target: "fast-repo",
+				run: func(context.Context) telemetry.DBStorageHygiene {
+					return telemetry.DBStorageHygiene{
+						Target:     "fast-repo",
+						TotalBytes: 123456,
+					}
+				},
+			},
+			{
+				target: "blocked-syncing-repo",
+				run: func(context.Context) telemetry.DBStorageHygiene {
+					// Simulate an internal lock that ignores ctx cancellation.
+					<-releaseBlocked
+					return telemetry.DBStorageHygiene{Target: "blocked-syncing-repo"}
+				},
+			},
+		}
+	}
+
+	start := time.Now()
+	rep := h.cachedStorageHygiene(context.Background(), true)
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("cachedStorageHygiene blocked for %v on non-cancelable DB, want <= 1s", elapsed)
+	}
+	if rep == nil || len(rep.Databases) != 2 {
+		t.Fatalf("expected 2 DB entries in partial timeout report, got %+v", rep)
+	}
+	var sawFast, sawBlockedErr bool
+	for _, db := range rep.Databases {
+		switch db.Target {
+		case "fast-repo":
+			if db.TotalBytes == 123456 && len(db.Errors) == 0 {
+				sawFast = true
+			}
+		case "blocked-syncing-repo":
+			if len(db.Errors) > 0 {
+				sawBlockedErr = true
+			}
+		}
+	}
+	if !sawFast || !sawBlockedErr {
+		t.Fatalf("expected fast-repo preserved and blocked-syncing-repo marked errored, got %+v", rep.Databases)
+	}
+}
+
 func TestDashboardCorpusStatsOCRRuntimeAndLoopbackMountGuard(t *testing.T) {
 	tmp := t.TempDir()
 	corpusDir := filepath.Join(tmp, "papers")
