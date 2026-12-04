@@ -132,7 +132,91 @@ Streamable HTTP transport details:
 
 ---
 
-## 7. Registry Metadata & Agent Setup Manifest
+## 7. Local PDF & Document Corpora (`--profile=docs` & `--pack`)
+
+Use `--profile=docs` to expose a lean document-focused MCP tool surface (`< 4 KB` single-repo / `< 6 KB` multi-repo `tools/list`: `search`, `phrase_search`, `get_file_context`, `list_repos`, `status`, plus `register_repo` in multi-repo mode) with PDF page/outline/image reads and `author` / `page_min` / `page_max` filters.
+
+### Index or Pack a Local PDF Directory
+
+```sh
+# Index a non-git PDF directory (auto-detects source_kind=corpus, index_pdfs=true)
+treedb-repo-mcp sync --dir /path/to/pdfs --data-dir /path/to/treedb-papers-data
+
+# Or build and verify a zero-clone portable PDF pack (serve without raw PDFs)
+treedb-repo-mcp pack --dir /path/to/pdfs --sync --out /tmp/papers-pack
+treedb-repo-mcp verify-pack --dir /tmp/papers-pack --smoke-query "scaled dot-product"
+```
+
+### Claude Code (Local PDF Corpus & Zero-Clone Pack)
+
+```sh
+# Local PDF corpus (stdio, lean docs profile; use an absolute --data-dir path)
+claude mcp add --transport stdio papers -- \
+  treedb-repo-mcp mcp --dir /path/to/pdfs --data-dir /path/to/treedb-papers-data --profile=docs
+
+# Zero-clone portable PDF pack (local unpacked pack dir or published owner/repo)
+claude mcp add --transport stdio papers-pack -- \
+  treedb-repo-mcp mcp --pack /path/to/unpacked-pack --profile=docs
+```
+
+Or in `.mcp.json` (also works in Cursor `.cursor/mcp.json`; use absolute paths because JSON/TOML MCP launchers do not shell-expand `~`):
+
+```json
+{
+  "mcpServers": {
+    "papers": {
+      "command": "treedb-repo-mcp",
+      "args": [
+        "mcp",
+        "--dir", "/path/to/pdfs",
+        "--data-dir", "/path/to/treedb-papers-data",
+        "--profile=docs"
+      ]
+    },
+    "papers-pack": {
+      "command": "treedb-repo-mcp",
+      "args": [
+        "mcp",
+        "--pack", "/path/to/unpacked-pack",
+        "--profile=docs"
+      ]
+    }
+  }
+}
+```
+
+### OpenAI Codex CLI (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.papers]
+command = "treedb-repo-mcp"
+args = ["mcp", "--dir", "/path/to/pdfs", "--data-dir", "/path/to/treedb-papers-data", "--profile=docs"]
+
+[mcp_servers.papers_pack]
+command = "treedb-repo-mcp"
+args = ["mcp", "--pack", "/path/to/unpacked-pack", "--profile=docs"]
+```
+
+### Multi-Source `repos.toml` (`[[sources]]` Alias)
+
+Combine local PDF corpora and git repositories in one config served with `treedb-repo-mcp mcp --config ~/.config/treedb-mcp/repos.toml --profile=docs`:
+
+```toml
+[[sources]]
+name = "research-papers"
+path = "/path/to/pdfs"
+source_kind = "corpus"
+pdf_ocr = "auto" # auto | all | off | cmd
+# Optional zero-VRAM external OCR CLI (local repos.toml or CLI --pdf-ocr-cmd only;
+# blocked on remote MCP / Dashboard register_repo for security; runs in an isolated
+# temp dir with TREEDB_PDF_OCR_CHILD=1 recursion guard and {{image}}/{{page}} args):
+# pdf_ocr = "cmd"
+# pdf_ocr_cmd = "my-ocr-cli {{image}} --page {{page}}"
+```
+
+---
+
+## 8. Registry Metadata & Agent Setup Manifest
 
 - Official MCP Registry metadata: [`server.json`](../server.json) (`io.github.snissn/treedb-repo-mcp`)
 - One-prompt agent setup manifest: [`llms.txt`](../llms.txt)

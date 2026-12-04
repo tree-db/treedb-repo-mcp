@@ -17,6 +17,7 @@ Commit-exact local code search, pure-Go AST symbols & call-graph/blast-radius (`
 - **Code-linked agent memory & multi-agent coordination (`agent_memories`, `agent_leases`, `agent_messages`):** Persist namespace-scoped decisions, handoffs, and entity graphs (`memory_pack`, `memory_retain`, `memory_recall`, `memory_handoff`, `memory_graph`, `memory_invalidate`) with a fail-closed secret-scanning gate and automatic `stale_code_warning` flags when linked files change — plus canonical repo-alias normalization, compact peer discovery (`agent_activity`), session-bound unified inbox & `GET /mcp` Streamable HTTP SSE push (`agent_message`), optional cooperative heartbeat leases with `lease_id`-only ops, path-overlap checks, audited overrides, and automatic semantic overlap warnings on vector-enabled repos (`agent_lease`, `register_turn`), and an embedded web `/dashboard` UI (in both multi-repo `daemon --http` and standalone `memory-serve --http`).
 - **Multi-repo control plane (`repos.toml`):** Watch and query multiple repositories under one multiplexed daemon (`repo add`, `repos status`, cross-repo fan-out, safe `--git-poll` fast-forwards, incremental GitHub GraphQL sync with bot filtering, and automatic physical release-pack hydration on `register_repo`).
 - **Zero-clone physical release packs (CI publish → instant MCP):** Publish verified, SHA-versioned physical TreeDB packs (`.tar.zst` + manifest + `.sha256`) from GitHub Actions via [`action.yml`](action.yml) and query any repo with zero `git clone` (`treedb-repo-mcp mcp --pack owner/repo --refresh-interval 60s`, `query --pack`, `fetch`, `cache`). See [`docs/ci-indexing.md`](docs/ci-indexing.md).
+- **Local PDF & document corpora (`--dir`, `--profile=docs`):** Index non-git PDF folders (or opt into PDFs inside git repos via `--index-pdfs`) with auto-provisioned LiteParse (`lit` `crates-v2.21.5`) + selective local `LightOnOCR-3-0.8B` OCR, page/outline/image MCP reads, SHA-256 `[STALE_DOC_DRIFT]` page anchors (`paper.pdf#p4`), and zero-clone portable PDF packs.
 - **Optional semantic vector & hybrid RRF search:** Plug in any OpenAI-compatible `/v1/embeddings` endpoint (Ollama, vLLM, TEI, llama.cpp, OpenAI) for quantized `scalar_u8` + FP32 rerank hybrid retrieval.
 
 ## Install
@@ -112,6 +113,42 @@ treedb-repo-mcp daemon \
 ```
 
 By default the daemon polls the checked-out branch's upstream remote every `60s` (`--git-poll 1m`), safely fast-forwarding clean checkouts (`git merge --ff-only`) while skipping dirty, detached, unpushed-branch, or diverged checkouts without modifying local work (`--git-poll 0` disables remote git polling).
+
+### Local PDF & Document Corpora
+
+Index any local folder of PDFs (research papers, RFCs, manuals) without a `.git` repository — passing `--dir /path/to/pdfs` automatically detects `source_kind=corpus`, enables PDF indexing (`1500/220` Small-to-Big page-aware chunks + `is_references` down-weighting; see [`benchmarks/pdf-retrieval/RESULTS.md`](benchmarks/pdf-retrieval/RESULTS.md)), and skips GitHub polling. On git repositories, pass `--index-pdfs` to opt in, or declare corpora in `repos.toml` using the `[[sources]]` alias:
+
+- **Minimal 2-piece extraction stack:** Auto-provisions pinned LiteParse (`lit` `crates-v2.21.5`, SHA-256 verified, windowed 32-page `--no-ocr` extraction + `is-complex` triage) and routes only flagged complex/scanned pages to selective local GPU OCR (**`LightOnOCR-3-0.8B`** via managed `llama-server`, auto-sleeping to `0 MB` after `5m` idle). Control OCR with `--pdf-ocr=auto|all|off|cmd` or plug in a zero-VRAM external CLI via `--pdf-ocr-cmd` (local CLI flags or local `repos.toml` only — blocked on remote MCP / Dashboard `register_repo` for security; supports `{{image}}`/`{image}` and `{{page}}`/`{page}` placeholders inside an isolated temp dir with `TREEDB_PDF_OCR_CHILD=1` recursion guard).
+- **Lean MCP doc surface (`--profile=docs`):** Exposes a compact `tools/list` (`< 4 KB` single-repo / `< 6 KB` multi-repo: `search`, `phrase_search`, `get_file_context`, `list_repos`, `status`, plus `register_repo` in multi-repo mode) with `author` / `page_min` / `page_max` filters, O(1) outline & page-range reads (`get_file_context` `outline=true`, `start_page`, `end_page`), on-demand page PNG rendering (`include_image=true`, failing closed to text + diagnostic note when raw PDFs are absent), and non-git SHA-256 `[STALE_DOC_DRIFT]` memory anchors (`paper.pdf#p4` / `paper.pdf#page=12`).
+- **Zero-clone portable PDF packs:** Pack a PDF corpus into a single verified `.tar.zst` physical TreeDB snapshot and serve it anywhere without the raw PDFs:
+
+```bash
+# 1. Index a local PDF directory (auto-detects source_kind=corpus, index_pdfs=true)
+treedb-repo-mcp sync --dir /path/to/pdfs --data-dir /path/to/treedb-papers-data
+
+# 2. Serve with the lean docs MCP profile (stdio, or `daemon --dir ... --http 127.0.0.1:7337 --profile=docs`)
+treedb-repo-mcp mcp --dir /path/to/pdfs --data-dir /path/to/treedb-papers-data --profile=docs
+
+# 3. Optional: override OCR mode (auto | all | off | cmd) or opt into PDFs on a git repo
+treedb-repo-mcp sync --dir /path/to/pdfs --pdf-ocr off
+treedb-repo-mcp sync --dir /path/to/pdfs --pdf-ocr cmd --pdf-ocr-cmd "my-ocr-cli {{image}} --page {{page}}"
+treedb-repo-mcp sync --repo /path/to/git-repo --index-pdfs
+
+# 4. Build, verify, and serve a zero-clone portable PDF pack (works after raw PDFs are removed)
+treedb-repo-mcp pack --dir /path/to/pdfs --sync --out /tmp/papers-pack
+treedb-repo-mcp verify-pack --dir /tmp/papers-pack --smoke-query "scaled dot-product"
+treedb-repo-mcp mcp --pack /path/to/unpacked-pack --profile=docs
+```
+
+Multi-source `repos.toml` (`[[sources]]` alias alongside `[[repos]]`):
+
+```toml
+[[sources]]
+name = "research-papers"
+path = "/path/to/pdfs"
+source_kind = "corpus"
+pdf_ocr = "auto"
+```
 
 ### Optional: Enable Semantic Vector + Hybrid RRF Search
 
@@ -230,14 +267,14 @@ All 26 tools declare official MCP `annotations` (`readOnlyHint`, `destructiveHin
 | `agent_activity` | Discover live peer activity: active sessions, recent turns, active/stale leases, and unread inbox | `repo`, `agent_id`, `session_id`, `state`, `status`, `since_minutes`, `include_stale`, `include_subagent_children` (`active_only`/`all`/`none`), `heartbeat`, `limit` |
 | `agent_message` | Send, read, wait, or acknowledge direct or broadcast (`*`) inter-agent messages with session-bound unified inbox, self-broadcast suppression, and `GET /mcp` SSE push (secret-scanned) | `action` (`send`/`inbox`/`ack`/`wait`), `from_agent_id`, `to_agent_id`, `session_id`, `subject`, `body`, `repo`, `task_ref`, `thread_id`, `priority`, `ttl_sec`, `unread_only`, `timeout_sec`, `message_id`/`message_ids` |
 | `agent_lease` | Optional cooperative heartbeat lease service with path-overlap checks, `lease_id`-only `heartbeat`/`release`/`inspect`, monotonic `fence_token`, audited overrides, and semantic overlap warnings on `acquire` | `action` (`acquire`/`heartbeat`/`release`/`override`/`inspect`/`list`), `resource`, `lease_id`, `repo`, `agent_id`, `session_id`, `branch`, `task_ref`, `owned_paths`, `summary`, `ttl_sec`, `reason`, `force`, `release_only` |
-| `search` | Unified search across repo code/docs, issues, PRs, and comments (supports commit-pinned `ref` overlay) | `repo`/`repos`, `ref`, `sources`, `mode` (`lexical`/`hybrid`/`vector`), `vector_mode` (`quantized_rerank`/`exact`), `operator`, `query_mode`, `fuzzy` (`auto`/`off`/`variants`), `response_mode` (`locations`/`compact`/`passage`/`chunk`), `max_passage_runes`, `exclude_bots`, `top_k`, `max_per_parent`, `explain` |
+| `search` | Unified search across repo code/docs, PDF corpora, issues, PRs, and comments (supports commit-pinned `ref` overlay) | `repo`/`repos`, `ref`, `sources`, `mode` (`lexical`/`hybrid`/`vector`), `vector_mode` (`quantized_rerank`/`exact`), `operator`, `query_mode`, `fuzzy` (`auto`/`off`/`variants`), `response_mode` (`locations`/`compact`/`passage`/`chunk`), `max_passage_runes`, `author`, `page_min`, `page_max`, `exclude_bots`, `top_k`, `max_per_parent`, `explain` |
 | `search_code` | Search chunked repository files with per-file collapse and optional commit-pinned `ref` overlay (omit `query` to list matching files) | `repo`/`repos`, `ref`, `top_dir`, `sub_dir`, `ext`, `lang`, `path`, `path_prefix`, `path_glob`, `exclude_tests`, `mode`, `vector_mode`, `operator`, `query_mode`, `fuzzy` (`auto`/`off`/`variants`), `response_mode` (`locations`/`compact`/`passage`/`chunk`), `max_passage_runes`, `max_chunks_per_file`, `explain` |
 | `search_github` | Search GitHub issues, PRs, reviews, and comments (omit `query` with metadata filters to list issues/PRs) | `repo`/`repos`, `scope`, `mode`, `vector_mode`, `operator`, `query_mode`, `fuzzy` (`auto`/`off`/`variants`), `response_mode` (`compact`/`passage`/`chunk`), `max_passage_runes`, `state`, `author`, `exclude_bots`, `label`, `comment_kind`, `number_min`, `number_max`, `updated_after`, `updated_before`, `max_per_thread` |
 | `list_github_open` | List GitHub issues and/or PRs directly from TreeDB secondary indexes with optional single-flight read-through refresh | `repo`/`repos`, `scope` (`all`/`issues`/`prs`), `state` (`open`/`closed`/`merged`/`all`), `label`, `author`, `exclude_bots`, `number_min`, `number_max`, `updated_after`, `updated_before`, `limit`, `include_body_preview`, `max_age_sec` |
 | `phrase_search` | Native streaming Block-Max WAND exact phrase and proximity (`slop`) search via TreeDB text-v2 positions | `repo`/`repos`, `ref`, `phrase`, `slop`, `collection` (`repo`/`gh_items`/`gh_comments`), `top_dir`, `ext`, `exclude_bots`, `state` |
 | `find_symbol` | Pure-Go AST symbol-definition lookup (`go/parser` + MIT `gotreesitter` grammars for C, C++, Rust, Python, TypeScript, JavaScript, Java) | `repo`/`repos`, `ref`, `name`, `kind`, `lang`, `top_dir`, `defs_only`, `include_body`, `top_k` |
 | `code_graph` | AST call-graph traversal: callers, callees, multi-hop blast-radius/impact, shortest call path (`A -> B`), and one-shot summary with commit-pinned `ref` overlay | `repo`, `ref`, `symbol`, `target`, `path`, `mode`, `depth`, `include_body`, `include_tests`, `top_k` |
-| `get_file_context` | Fetch indexed chunks or exact commit-pinned `ref` lines for a path by `chunk_ordinal` (±1 neighbor) or `[start_line, end_line]` | `repo`, `ref`, `path`, `paths`, `chunk_ordinal`, `start_line`, `end_line` |
+| `get_file_context` | Fetch indexed chunks, exact commit-pinned `ref` lines (`[start_line, end_line]`), or PDF outlines/page slices/PNG renders | `repo`, `ref`, `path`, `paths`, `chunk_ordinal`, `start_line`, `end_line`, `outline`, `start_page`, `end_page`, `include_image` |
 | `get_github_thread` | Reconstruct an issue/PR body + chronological comments/reviews | `repo`, `number`, `exclude_bots`, `offset`, `limit` |
 | `memory_retain` / `memory_recall` / `memory_pack` | Persist, recall, or token-budgeted assemble code-linked bi-temporal memories with automatic git `diff-tree` staleness warnings (`stale_code_warning`) | `repo`/`repos`, `ref`, `query`, `namespace`, `kind`, `tier`, `linked_paths`, `linked_symbols`, `max_tokens`, `graph_hops`, `supersedes_id` |
 | `memory_handoff` / `memory_link` / `memory_graph` / `memory_consolidate` / `memory_invalidate` | Scoped compaction handoffs, entity-relation knowledge graph traversal, deduplication/consolidation, and audited soft-invalidation | `repo`, `namespace`, `branch`, `summary`, `completed`, `next_steps`, `src`/`relation`/`dst`, `entity`, `hops`, `dry_run`, `id`, `reason` |
