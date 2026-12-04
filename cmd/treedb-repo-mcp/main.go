@@ -21,6 +21,7 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/facts"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/localembed"
@@ -642,6 +643,10 @@ func runSync(args []string) error {
 	bindCommonFlags(fs, &cf)
 	fromCacheOnly := fs.Bool("gh-from-cache", false, "Index GitHub items from local JSONL cache without calling GitHub API")
 	skipRepo := fs.Bool("no-repo", false, "Skip local repository file indexing")
+	factsPath := fs.String("facts", "", "Path to structured facts file (.csv, .tsv, .jsonl, .ndjson, .xlsx, .sql) to ingest into TreeDB")
+	factsNamespace := fs.String("facts-namespace", facts.DefaultNamespace, "Namespace for --facts ingestion")
+	factsKey := fs.String("facts-key", "", "Column/field name to use as subject_id for --facts ingestion (default: row_1, row_2, ...)")
+	factsTable := fs.String("facts-table", "", "Worksheet name (.xlsx) or table name (.sql) for --facts ingestion")
 	noMaintain := fs.Bool("no-maintain", false, "Skip TreeDB text-v2 posting-block sealing and storage compaction")
 	asJSON := fs.Bool("json", false, "Print full multi-repo status JSON instead of a compact summary")
 	cpuProfile := fs.String("cpuprofile", envString("TREEDB_MCP_CPUPROFILE", ""), "Write CPU pprof profile of sync to file")
@@ -736,6 +741,24 @@ func runSync(args []string) error {
 			cfg.GitHubRepo, time.Since(start).Round(time.Millisecond),
 			gStats.IssuesFetched, gStats.PRsFetched, gStats.CommentsFetched,
 			gStats.GraphQLRequests, gStats.GraphQLCostTotal, gStats.RateRemaining)
+	}
+
+	if strings.TrimSpace(*factsPath) != "" {
+		start := time.Now()
+		fStats, err := facts.SyncFacts(ctx, st, facts.SyncOptions{
+			Path:      *factsPath,
+			Namespace: *factsNamespace,
+			KeyColumn: *factsKey,
+			Table:     *factsTable,
+			Logf:      logf,
+		})
+		if err != nil {
+			return fmt.Errorf("sync facts: %w", err)
+		}
+		logf("[sync] facts complete in %s: source=%s namespace=%s skipped=%v rows=%d changed=%d unchanged=%d deleted=%d facts_written=%d facts_deleted=%d",
+			time.Since(start).Round(time.Millisecond), fStats.Source, fStats.Namespace, fStats.Skipped,
+			fStats.RowsRead, fStats.RowsChanged, fStats.RowsUnchanged, fStats.RowsDeleted,
+			fStats.FactsWritten, fStats.FactsDeleted)
 	}
 
 	if !*noMaintain {

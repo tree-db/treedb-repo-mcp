@@ -1135,3 +1135,61 @@ func BenchmarkExtractRichDocs(b *testing.B) {
 		})
 	}
 }
+
+func TestExtractXLSXSheets_ColumnAlignmentAndBounds(t *testing.T) {
+	raw := buildTestZip(t, map[string]string{
+		"xl/workbook.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Metrics" sheetId="1" r:id="rId1"/>
+  </sheets>
+</workbook>`,
+		"xl/_rels/workbook.xml.rels": `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>`,
+		"xl/sharedStrings.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="4" uniqueCount="4">
+  <si><t>id</t></si>
+  <si><t>note</t></si>
+  <si><t>score</t></si>
+  <si><t>svc-a</t></si>
+</sst>`,
+		"xl/worksheets/sheet1.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="s"><v>0</v></c>
+      <c r="B1" t="s"><v>1</v></c>
+      <c r="C1" t="s"><v>2</v></c>
+      <c r="XFD1"><v>ignored_extreme_col</v></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="s"><v>3</v></c>
+      <c r="C2"><v>98.5</v></c>
+    </row>
+  </sheetData>
+</worksheet>`,
+	})
+	p := filepath.Join(t.TempDir(), "aligned.xlsx")
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sheets, err := ExtractXLSXSheets(context.Background(), p, 0)
+	if err != nil {
+		t.Fatalf("ExtractXLSXSheets: %v", err)
+	}
+	if len(sheets) != 1 || sheets[0].Name != "Metrics" {
+		t.Fatalf("unexpected sheets: %+v", sheets)
+	}
+	rows := sheets[0].Rows
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 rows, got %d: %+v", len(rows), rows)
+	}
+	if len(rows[0]) != 3 || rows[0][0] != "id" || rows[0][1] != "note" || rows[0][2] != "score" {
+		t.Fatalf("unexpected header row: %+v", rows[0])
+	}
+	if len(rows[1]) != 3 || rows[1][0] != "svc-a" || rows[1][1] != "" || rows[1][2] != "98.5" {
+		t.Fatalf("expected middle blank cell preserved for alignment, got %+v", rows[1])
+	}
+}

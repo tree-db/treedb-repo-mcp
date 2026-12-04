@@ -40,6 +40,8 @@ const (
 	ColGHComments    = "gh_comments"
 	ColAgentMemories = "agent_memories"
 	ColMemoryEdges   = "memory_edges"
+	ColFacts         = "facts"
+	ColFactsMeta     = "facts_meta"
 	ColSyncState     = "sync_state"
 
 	TextIndexName            = "lexical"
@@ -125,6 +127,8 @@ type Store struct {
 	GHComments    *collections.Collection
 	AgentMemories *collections.Collection
 	MemoryEdges   *collections.Collection
+	Facts         *collections.Collection
+	FactsMeta     *collections.Collection
 	SyncState     *collections.Collection
 
 	// Immutable snapshots populated once during Open/ensureCollections so
@@ -1376,6 +1380,44 @@ func (s *Store) ensureCollections() error {
 			},
 		},
 		{
+			Name: ColFacts,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "row_key", Field: "row_key", ValueType: collections.IndexValueString},
+				{Name: "namespace", Field: "namespace", ValueType: collections.IndexValueString},
+				{Name: "source", Field: "source", ValueType: collections.IndexValueString},
+				{Name: "subject_id", Field: "subject_id", ValueType: collections.IndexValueString},
+				{Name: "attr", Field: "attr", ValueType: collections.IndexValueString},
+				{Name: "value", Field: "value", ValueType: collections.IndexValueString},
+				{Name: "value_num", Field: "value_num", ValueType: collections.IndexValueDouble},
+			},
+			TextIndexes: []collections.TextIndexDefinition{{
+				Name:            TextIndexName,
+				Version:         collections.TextIndexVersionV2,
+				Analyzer:        TextAnalyzer,
+				AnalyzerOptions: TextAnalyzerOptions(),
+				StorePositions:  false,
+				Fields: []collections.TextIndexField{
+					{Field: "subject_id", Weight: 3.0},
+					{Field: "attr", Weight: 2.0},
+					{Field: "value", Weight: 1.0},
+					{Field: "namespace", Weight: 1.5},
+				},
+			}},
+		},
+		{
+			Name: ColFactsMeta,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
+			},
+		},
+		{
 			Name: ColSyncState,
 			Options: collections.CollectionOptions{
 				DocumentFormat:          collections.DocumentFormatTemplateV1,
@@ -1398,7 +1440,7 @@ func (s *Store) ensureCollections() error {
 		col, err := s.manager.OpenCollection(meta.Name)
 		if errors.Is(err, collections.ErrCollectionNotFound) {
 			if s.readOnly {
-				if meta.Name == ColRepoSymbols || meta.Name == ColRepoEdges || meta.Name == ColCodeGraphAdj || meta.Name == ColDocOutlines || meta.Name == ColDocEdges || meta.Name == ColAgentMemories || meta.Name == ColMemoryEdges {
+				if meta.Name == ColRepoSymbols || meta.Name == ColRepoEdges || meta.Name == ColCodeGraphAdj || meta.Name == ColDocOutlines || meta.Name == ColDocEdges || meta.Name == ColAgentMemories || meta.Name == ColMemoryEdges || meta.Name == ColFacts || meta.Name == ColFactsMeta {
 					continue
 				}
 				return fmt.Errorf("collection %q not found in read-only db %q", meta.Name, s.cfg.DBDir())
@@ -1425,6 +1467,8 @@ func (s *Store) ensureCollections() error {
 	s.GHComments = opened[ColGHComments]
 	s.AgentMemories = opened[ColAgentMemories]
 	s.MemoryEdges = opened[ColMemoryEdges]
+	s.Facts = opened[ColFacts]
+	s.FactsMeta = opened[ColFactsMeta]
 	s.SyncState = opened[ColSyncState]
 	s.colNames = map[*collections.Collection]string{
 		s.RepoChunks:    ColRepoChunks,
@@ -1457,6 +1501,13 @@ func (s *Store) ensureCollections() error {
 	}
 	if s.DocEdges != nil {
 		s.colNames[s.DocEdges] = ColDocEdges
+	}
+	if s.Facts != nil {
+		s.colNames[s.Facts] = ColFacts
+		s.textAnalyzers[s.Facts] = snapshotCollectionTextAnalyzer(s.Facts)
+	}
+	if s.FactsMeta != nil {
+		s.colNames[s.FactsMeta] = ColFactsMeta
 	}
 
 	if s.HasEmbedder() {
@@ -2194,7 +2245,7 @@ type IndexStorageSummary struct {
 
 // StorageSummaries inspects O(1) TreeDB text-v2 index status counters across all indexed collections.
 func (s *Store) StorageSummaries() ([]IndexStorageSummary, error) {
-	cols := []*collections.Collection{s.RepoChunks, s.RepoSymbols, s.GHItems, s.GHComments, s.AgentMemories}
+	cols := []*collections.Collection{s.RepoChunks, s.RepoSymbols, s.GHItems, s.GHComments, s.AgentMemories, s.Facts}
 	out := make([]IndexStorageSummary, 0, len(cols))
 	for _, col := range cols {
 		if col == nil {

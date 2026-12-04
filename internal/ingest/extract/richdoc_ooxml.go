@@ -13,7 +13,294 @@ import (
 	"strings"
 )
 
-const maxXLSXRowCols = 256
+const (
+	maxXLSXRowCols   = 256
+	maxXLSXSheetRows = 100000
+)
+
+// XLSXSheet holds one worksheet's name and column-aligned row matrix extracted
+// from an .xlsx workbook. Empty middle cells are preserved as "" so every row
+// stays aligned with header columns.
+type XLSXSheet struct {
+	Name string
+	Rows [][]string
+}
+
+// ExtractXLSXSheets parses an .xlsx workbook using the hardened bounded-ZIP
+// reader and returns each worksheet's column-aligned rows. maxBytes caps total
+// extracted cell bytes across all sheets (defaults to DefaultRichDocMaxZipTotalBytes
+// when <= 0).
+func ExtractXLSXSheets(ctx context.Context, path string, maxBytes int64) ([]XLSXSheet, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultRichDocMaxZipTotalBytes
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: path is not a regular file", ErrCorruptRichDoc)
+	}
+	if info.Size() == 0 {
+		return nil, ErrEmptyRichDoc
+	}
+	if info.Size() > DefaultRichDocMaxInputBytes {
+		return nil, fmt.Errorf("%w: input size %d exceeds cap %d", ErrRichDocLimitExceeded, info.Size(), DefaultRichDocMaxInputBytes)
+	}
+
+	zr, err := openBoundedZip(f, info.Size(), DefaultRichDocMaxZipEntries, DefaultRichDocMaxZipEntryBytes, DefaultRichDocMaxZipTotalBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = zr.Close() }()
+
+	wbXML, ok, err := zr.readEntry(ctx, "xl/workbook.xml")
+	if err != nil {
+		return nil, err
+	}
+	if !ok || len(wbXML) == 0 {
+		return nil, fmt.Errorf("%w: xlsx missing xl/workbook.xml", ErrCorruptRichDoc)
+	}
+
+	relsXML, _, err := zr.readEntry(ctx, "xl/_rels/workbook.xml.rels")
+	if err != nil {
+		return nil, err
+	}
+	rels := parseOOXMLRels(relsXML)
+
+	sheetRefs, err := parseXLSXWorkbookSheets(wbXML, rels)
+	if err != nil {
+		return nil, err
+	}
+	if len(sheetRefs) == 0 {
+		return nil, ErrEmptyRichDoc
+	}
+
+	var sharedStrings []string
+	ssXML, hasSS, err := zr.readEntry(ctx, "xl/sharedStrings.xml")
+	if err != nil {
+		return nil, err
+	}
+	if hasSS && len(ssXML) > 0 {
+		sharedStrings, err = parseXLSXSharedStrings(ssXML)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	out := make([]XLSXSheet, 0, len(sheetRefs))
+	var totalBytes int64
+	for idx, sh := range sheetRefs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if totalBytes >= maxBytes {
+			return nil, fmt.Errorf("%w: xlsx workbook exceeded %d byte extraction limit", ErrRichDocLimitExceeded, maxBytes)
+		}
+		sheetXML, found, rErr := zr.readEntry(ctx, sh.target)
+		if rErr != nil {
+			return nil, rErr
+		}
+		if !found {
+			continue
+		}
+		sheetName := strings.TrimSpace(sh.name)
+		if sheetName == "" {
+			sheetName = fmt.Sprintf("Sheet %d", idx+1)
+		}
+		rows, usedBytes, pErr := parseXLSXWorksheetAlignedRows(ctx, sheetXML, sharedStrings, maxBytes-totalBytes)
+		if pErr != nil {
+			return nil, pErr
+		}
+		totalBytes += usedBytes
+		out = append(out, XLSXSheet{
+			Name: sheetName,
+			Rows: rows,
+		})
+	}
+	return out, nil
+}
+
+func parseXLSXWorksheetAlignedRows(ctx context.Context, sheetXML []byte, sharedStrings []string, maxBytes int64) ([][]string, int64, error) {
+	type sparseCell struct {
+		col int
+		val string
+	}
+	dec := newSafeXMLDecoder(sheetXML)
+	var sparseRows [][]sparseCell
+	maxCol := -1
+	inRow := false
+	inCell := false
+	inVal := false
+	inInlineStr := false
+	inInlineT := false
+	var curRow []sparseCell
+	var curRowMaxCol int
+	var curRowBytes int64
+	var usedBytes int64
+	cellType := ""
+	cellCol := -1
+	nextImplicitCol := 0
+	var valBuf strings.Builder
+	truncated := false
+
+	for !truncated {
+		if len(sparseRows)&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, usedBytes, err
+			}
+		}
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, usedBytes, fmt.Errorf("%w: parse xlsx worksheet: %v", ErrCorruptRichDoc, err)
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "row":
+				inRow = true
+				curRow = nil
+				curRowMaxCol = -1
+				curRowBytes = 0
+				nextImplicitCol = 0
+			case "c":
+				if !inRow {
+					continue
+				}
+				inCell = true
+				cellType = ""
+				cellCol = nextImplicitCol
+				valBuf.Reset()
+				for _, a := range t.Attr {
+					switch a.Name.Local {
+					case "t":
+						cellType = a.Value
+					case "r":
+						if col, ok := parseXLSXColIndex(a.Value); ok {
+							cellCol = col
+						}
+					}
+				}
+				nextImplicitCol = cellCol + 1
+			case "v":
+				if inCell {
+					inVal = true
+				}
+			case "is":
+				if inCell {
+					inInlineStr = true
+				}
+			case "t":
+				if inCell && inInlineStr {
+					inInlineT = true
+				}
+			}
+		case xml.CharData:
+			if inVal || inInlineT {
+				if maxBytes > 0 && int64(valBuf.Len()) <= maxBytes {
+					rem := int(maxBytes) + 1 - valBuf.Len()
+					if rem > 0 {
+						if len(t) > rem {
+							valBuf.Write(t[:rem])
+						} else {
+							valBuf.Write(t)
+						}
+					}
+				} else if maxBytes <= 0 {
+					valBuf.Write(t)
+				}
+			}
+		case xml.EndElement:
+			switch t.Name.Local {
+			case "v":
+				inVal = false
+			case "t":
+				inInlineT = false
+			case "is":
+				inInlineStr = false
+			case "c":
+				if inCell {
+					rawVal := valBuf.String()
+					val := resolveXLSXCellValue(cellType, rawVal, sharedStrings)
+					inCell = false
+					valBuf.Reset()
+					// Preserve exact 0-based column index up to maxXLSXRowCols so
+					// empty middle cells stay aligned with headers while sparse
+					// extreme columns (e.g. XFD) cannot OOM.
+					if val != "" && cellCol >= 0 && cellCol < maxXLSXRowCols {
+						cellCost := int64(len(val)) + 1
+						if maxBytes > 0 && usedBytes+curRowBytes+cellCost > maxBytes {
+							truncated = true
+							break
+						}
+						curRow = append(curRow, sparseCell{col: cellCol, val: val})
+						curRowBytes += cellCost
+						if cellCol > curRowMaxCol {
+							curRowMaxCol = cellCol
+						}
+					}
+				}
+			case "row":
+				if inRow {
+					if len(curRow) > 0 {
+						if len(sparseRows) >= maxXLSXSheetRows {
+							truncated = true
+							inRow = false
+							curRow = nil
+							break
+						}
+						sparseRows = append(sparseRows, curRow)
+						usedBytes += curRowBytes
+						if curRowMaxCol > maxCol {
+							maxCol = curRowMaxCol
+						}
+						if maxBytes > 0 && usedBytes >= maxBytes {
+							truncated = true
+						}
+					}
+					curRow = nil
+					curRowBytes = 0
+					inRow = false
+				}
+			}
+		}
+	}
+
+	if truncated {
+		return nil, usedBytes, fmt.Errorf("%w: xlsx worksheet exceeded extraction row/byte limit", ErrRichDocLimitExceeded)
+	}
+	if len(sparseRows) == 0 || maxCol < 0 {
+		return nil, usedBytes, nil
+	}
+	width := maxCol + 1
+	rows := make([][]string, len(sparseRows))
+	for i, sr := range sparseRows {
+		dense := make([]string, width)
+		for _, cell := range sr {
+			if cell.col >= 0 && cell.col < width {
+				dense[cell.col] = cell.val
+			}
+		}
+		rows[i] = dense
+	}
+	return rows, usedBytes, nil
+}
 
 func extractOOXMLCoreMeta(ctx context.Context, zr *boundedZipReader) (title, author string, err error) {
 	raw, ok, err := zr.readEntry(ctx, "docProps/core.xml")

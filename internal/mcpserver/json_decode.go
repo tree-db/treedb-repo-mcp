@@ -678,3 +678,50 @@ func decodeRPCIDPeek(data []byte) (jsoncodec.RawMessage, error) {
 	})
 	return id, err
 }
+
+type queryFactsParams struct {
+	Repo      string
+	Repos     []string
+	Query     string
+	Namespace string
+	Source    string
+	SubjectID string
+	Attr      string
+	Value     string
+	MinNum    *float64
+	MaxNum    *float64
+	TopK      int
+}
+
+func decodeQueryFactsParams(data []byte, out *queryFactsParams) error {
+	*out = queryFactsParams{}
+	var scratch []byte
+	return jsoncodec.DecodeObjectStrict(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "repo":
+			out.Repo, err = jsoncodec.String(val, dt, &scratch)
+		case "repos":
+			out.Repos, err = jsoncodec.StringSlice(val, dt, &scratch)
+		case "query":
+			out.Query, err = jsoncodec.String(val, dt, &scratch)
+		case "namespace":
+			out.Namespace, err = jsoncodec.String(val, dt, &scratch)
+		case "source":
+			out.Source, err = jsoncodec.String(val, dt, &scratch)
+		case "subject_id":
+			out.SubjectID, err = jsoncodec.String(val, dt, &scratch)
+		case "attr":
+			out.Attr, err = jsoncodec.String(val, dt, &scratch)
+		case "value":
+			out.Value, err = jsoncodec.String(val, dt, &scratch)
+		case "min_num":
+			out.MinNum, err = jsoncodec.Float64Ptr(val, dt)
+		case "max_num":
+			out.MaxNum, err = jsoncodec.Float64Ptr(val, dt)
+		case "top_k":
+			out.TopK, err = jsoncodec.Int(val, dt)
+		}
+		return err
+	})
+}

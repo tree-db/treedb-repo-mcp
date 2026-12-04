@@ -756,7 +756,7 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 
 	isSearchTool := false
 	switch name {
-	case "search", "search_code", "search_github", "list_github_open", "phrase_search", "find_symbol", "memory_recall":
+	case "search", "search_code", "search_github", "list_github_open", "phrase_search", "find_symbol", "memory_recall", "query_facts":
 		isSearchTool = true
 	}
 
@@ -1596,6 +1596,79 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			res.Repo = target.Name
 		}
 		return jsonToolResult(res)
+
+	case "query_facts":
+		var params queryFactsParams
+		if len(bytes.TrimSpace(args)) > 0 {
+			if err := decodeQueryFactsParams(args, &params); err != nil {
+				return errToolResult("invalid arguments for query_facts: " + err.Error())
+			}
+		}
+		targets, err := s.resolveSearchTargets(repoSelector{Repo: params.Repo, Repos: params.Repos})
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		fOpts := search.FactQueryOptions{
+			Query:     params.Query,
+			Namespace: params.Namespace,
+			Source:    params.Source,
+			SubjectID: params.SubjectID,
+			Attr:      params.Attr,
+			Value:     params.Value,
+			MinNum:    params.MinNum,
+			MaxNum:    params.MaxNum,
+			TopK:      params.TopK,
+		}
+		if len(targets) == 1 {
+			t := targets[0]
+			if t.Engine == nil {
+				return errToolResult("repository search engine is temporarily unavailable (reopen pending)")
+			}
+			res, qErr := t.Engine.QueryFacts(ctx, fOpts)
+			if qErr != nil {
+				return errToolResult(qErr.Error())
+			}
+			if s.multiMode {
+				res.Repo = t.Name
+			}
+			return jsonToolResult(res)
+		}
+		topK := fOpts.TopK
+		if topK <= 0 {
+			topK = 20
+		} else if topK > 100 {
+			topK = 100
+		}
+		merged := search.FactQueryResponse{
+			Hits: []search.FactHit{},
+		}
+		start := time.Now()
+		for _, t := range targets {
+			if t.Engine == nil {
+				continue
+			}
+			res, qErr := t.Engine.QueryFacts(ctx, fOpts)
+			if qErr != nil {
+				return errToolResult(qErr.Error())
+			}
+			if merged.Mode == "" {
+				merged.Mode = res.Mode
+			}
+			if res.Truncated {
+				merged.Truncated = true
+			}
+			for _, h := range res.Hits {
+				h.Repo = t.Name
+				merged.Hits = append(merged.Hits, h)
+			}
+		}
+		if len(merged.Hits) > topK {
+			merged.Hits = merged.Hits[:topK]
+			merged.Truncated = true
+		}
+		merged.Total = len(merged.Hits)
+		merged.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+		return jsonToolResult(merged)
 
 	case "get_file_context":
 		var params getFileContextParams
@@ -2977,6 +3050,27 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"target_path": map[string]any{"type": "string", "description": "path mode destination."},
 					"depth":       map[string]any{"type": "integer"},
 					"top_k":       map[string]any{"type": "integer"},
+				},
+			},
+		},
+		{
+			Name:        "query_facts",
+			Description: "Query structured facts (CSV/TSV/JSONL/XLSX/SQL) by scalar filters, numeric range, or text.",
+			Annotations: readOnlyAnn,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":       map[string]any{"type": "string"},
+					"repos":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"query":      map[string]any{"type": "string"},
+					"namespace":  map[string]any{"type": "string"},
+					"source":     map[string]any{"type": "string"},
+					"subject_id": map[string]any{"type": "string"},
+					"attr":       map[string]any{"type": "string"},
+					"value":      map[string]any{"type": "string"},
+					"min_num":    map[string]any{"type": "number"},
+					"max_num":    map[string]any{"type": "number"},
+					"top_k":      map[string]any{"type": "integer"},
 				},
 			},
 		},

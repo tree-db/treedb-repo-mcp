@@ -188,13 +188,13 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 		t.Fatalf("expected sample.go and caller.go in batch phrase_search, got: %s", txt)
 	}
 
-	// 9. Compact full 27-tool schema (<25000 B) and SetCodeOnly(true) (6 tools, <6000 B).
+	// 9. Compact full 28-tool schema (<25000 B) and SetCodeOnly(true) (6 tools, <6000 B).
 	listReq := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
 	fullResp, err := srv.HandleMessage(ctx, []byte(listReq))
 	if err != nil {
 		t.Fatalf("tools/list full: %v", err)
 	}
-	t.Logf("wire tools/list full (27 tools): %d B", len(fullResp))
+	t.Logf("wire tools/list full (28 tools): %d B", len(fullResp))
 	if len(fullResp) >= 25000 {
 		t.Fatalf("expected compact full tools/list <25000 B, got %d B", len(fullResp))
 	}
@@ -333,8 +333,8 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 	if got, wire := doList("X-TreeDB-Profile", "docs"); got != 6 || wire >= 6000 {
 		t.Fatalf("expected 6 tools (<6000 B) with X-TreeDB-Profile: docs, got count=%d wire=%d B", got, wire)
 	}
-	if got, wire := doList("", ""); got != 27 || wire >= 25000 {
-		t.Fatalf("expected full server to remain at 27 tools (<25000 B) for normal clients, got count=%d wire=%d B", got, wire)
+	if got, wire := doList("", ""); got != 28 || wire >= 25000 {
+		t.Fatalf("expected full server to remain at 28 tools (<25000 B) for normal clients, got count=%d wire=%d B", got, wire)
 	}
 }
 

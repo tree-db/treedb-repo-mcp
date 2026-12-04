@@ -188,6 +188,8 @@ func TestDBMigrateFormat_RepoStoreWithVectorsAndBSON(t *testing.T) {
 		store.ColDocOutlines:   "template-v1",
 		store.ColDocEdges:      "template-v1",
 		store.ColMemoryEdges:   "template-v1",
+		store.ColFacts:         "template-v1",
+		store.ColFactsMeta:     "template-v1",
 		store.ColSyncState:     "template-v1",
 	}
 	if len(summary.CollectionFormatsAfter) != len(wantFormats) {
@@ -280,6 +282,8 @@ func TestDBMigrateFormat_LexicalRepoStoreAllEligibleUpgraded(t *testing.T) {
 		store.ColDocOutlines:   "template-v1",
 		store.ColDocEdges:      "template-v1",
 		store.ColMemoryEdges:   "template-v1",
+		store.ColFacts:         "template-v1",
+		store.ColFactsMeta:     "template-v1",
 		store.ColSyncState:     "template-v1",
 	}
 	if len(summary.CollectionFormatsAfter) != len(wantFormats) {

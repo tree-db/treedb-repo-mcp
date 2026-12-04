@@ -87,7 +87,7 @@ func TestStorageSummariesO1Parity(t *testing.T) {
 		}
 	}()
 
-	cols := []*collections.Collection{st.RepoChunks, st.RepoSymbols, st.GHItems, st.GHComments, st.AgentMemories}
+	cols := []*collections.Collection{st.RepoChunks, st.RepoSymbols, st.GHItems, st.GHComments, st.AgentMemories, st.Facts}
 	checkAll := func(label string) []store.IndexStorageSummary {
 		t.Helper()
 		summaries, err := st.StorageSummaries()
