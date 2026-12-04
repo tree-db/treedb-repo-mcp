@@ -1034,6 +1034,158 @@ func TestRangeExactBigIntAndMultivaluedArrays(t *testing.T) {
 	}
 }
 
+func TestBulkBatchedMixedIndexCreateConflictsAndDuplicates(t *testing.T) {
+	st, eng, cfg := setupTestRepoStore(t, false)
+	h := escompat.NewHandler(escompat.Options{Config: cfg, Store: st, Engine: eng})
+
+	// 1. Mixed index + create with in-batch duplicate IDs and 409 conflicts alongside valid creates.
+	bulk1 := strings.Join([]string{
+		`{"index":{"_index":"es_batch_mix","_id":"doc_a"}}`,
+		`{"ver":1,"body":"alpha initial"}`,
+		`{"create":{"_index":"es_batch_mix","_id":"doc_b"}}`,
+		`{"ver":1,"body":"beta initial"}`,
+		`{"index":{"_index":"es_batch_mix","_id":"doc_a"}}`,
+		`{"ver":2,"body":"alpha updated"}`,
+		`{"create":{"_index":"es_batch_mix","_id":"doc_b"}}`,
+		`{"ver":2,"body":"beta conflict"}`,
+		`{"index":{"_index":"es_batch_mix","_id":"doc_c"}}`,
+		`{"ver":1,"body":"gamma initial"}`,
+		`{"create":{"_index":"es_batch_mix","_id":"doc_c"}}`,
+		`{"ver":2,"body":"gamma conflict"}`,
+		`{"create":{"_index":"es_batch_mix","_id":"doc_d"}}`,
+		`{"ver":1,"body":"delta valid"}`,
+		"",
+	}, "\n")
+
+	rec1, resp1 := doJSONReq(t, h, http.MethodPost, "/_bulk", bulk1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("bulk1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	if resp1["errors"] != true {
+		t.Fatalf("bulk1 expected errors=true, got %+v", resp1)
+	}
+	items1, ok := resp1["items"].([]any)
+	if !ok || len(items1) != 7 {
+		t.Fatalf("bulk1 expected 7 items, got %+v", resp1["items"])
+	}
+
+	assertBulkItem := func(idx int, op, id, wantResult string, wantStatus int, wantErrType string) {
+		t.Helper()
+		entry, _ := items1[idx].(map[string]any)
+		item, _ := entry[op].(map[string]any)
+		if item == nil {
+			t.Fatalf("item[%d]: missing op %q in %+v", idx, op, entry)
+		}
+		if item["_id"] != id {
+			t.Fatalf("item[%d]: got _id=%v want %q", idx, item["_id"], id)
+		}
+		if int(item["status"].(float64)) != wantStatus {
+			t.Fatalf("item[%d] (%s %s): got status=%v want %d (item=%+v)", idx, op, id, item["status"], wantStatus, item)
+		}
+		if wantResult != "" && item["result"] != wantResult {
+			t.Fatalf("item[%d] (%s %s): got result=%v want %q", idx, op, id, item["result"], wantResult)
+		}
+		if wantErrType != "" {
+			errObj, _ := item["error"].(map[string]any)
+			if errObj == nil || errObj["type"] != wantErrType {
+				t.Fatalf("item[%d] (%s %s): got error=%+v want type %q", idx, op, id, errObj, wantErrType)
+			}
+		} else if item["error"] != nil {
+			t.Fatalf("item[%d] (%s %s): unexpected error %+v", idx, op, id, item["error"])
+		}
+	}
+
+	assertBulkItem(0, "index", "doc_a", "created", http.StatusCreated, "")
+	assertBulkItem(1, "create", "doc_b", "created", http.StatusCreated, "")
+	assertBulkItem(2, "index", "doc_a", "updated", http.StatusOK, "")
+	assertBulkItem(3, "create", "doc_b", "", http.StatusConflict, "version_conflict_engine_exception")
+	assertBulkItem(4, "index", "doc_c", "created", http.StatusCreated, "")
+	assertBulkItem(5, "create", "doc_c", "", http.StatusConflict, "version_conflict_engine_exception")
+	assertBulkItem(6, "create", "doc_d", "created", http.StatusCreated, "")
+
+	// 2. Second bulk request: batch update existing docs alongside pre-existing create conflict and new creates/indexes.
+	bulk2 := strings.Join([]string{
+		`{"index":{"_index":"es_batch_mix","_id":"doc_a"}}`,
+		`{"ver":3,"body":"alpha v3"}`,
+		`{"create":{"_index":"es_batch_mix","_id":"doc_d"}}`,
+		`{"ver":2,"body":"delta conflict"}`,
+		`{"index":{"_index":"es_batch_mix","_id":"doc_e"}}`,
+		`{"ver":1,"body":"epsilon new"}`,
+		`{"create":{"_index":"es_batch_mix","_id":"doc_f"}}`,
+		`{"ver":1,"body":"zeta new"}`,
+		`{"update":{"_index":"es_batch_mix","_id":"doc_e"}}`,
+		`{"not_doc":{"ver":99}}`,
+		`{"index":{"_index":"es_batch_mix","_id":"doc_g"}}`,
+		`{"ver":1,"body":"eta valid after error"}`,
+		"",
+	}, "\n")
+
+	rec2, resp2 := doJSONReq(t, h, http.MethodPost, "/_bulk", bulk2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("bulk2 status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if resp2["errors"] != true {
+		t.Fatalf("bulk2 expected errors=true, got %+v", resp2)
+	}
+	items1 = resp2["items"].([]any)
+	if len(items1) != 6 {
+		t.Fatalf("bulk2 expected 6 items, got %d", len(items1))
+	}
+	assertBulkItem(0, "index", "doc_a", "updated", http.StatusOK, "")
+	assertBulkItem(1, "create", "doc_d", "", http.StatusConflict, "version_conflict_engine_exception")
+	assertBulkItem(2, "index", "doc_e", "created", http.StatusCreated, "")
+	assertBulkItem(3, "create", "doc_f", "created", http.StatusCreated, "")
+	assertBulkItem(4, "update", "doc_e", "", http.StatusBadRequest, "parsing_exception")
+	assertBulkItem(5, "index", "doc_g", "created", http.StatusCreated, "")
+
+	// Verify final stored document versions.
+	recSearch, respSearch := doJSONReq(t, h, http.MethodPost, "/es_batch_mix/_search", `{"size":20,"query":{"match_all":{}}}`)
+	if recSearch.Code != http.StatusOK {
+		t.Fatalf("search status=%d body=%s", recSearch.Code, recSearch.Body.String())
+	}
+	gotVer := make(map[string]int)
+	for _, hit := range extractHits(respSearch) {
+		id := hit["_id"].(string)
+		src := hit["_source"].(map[string]any)
+		gotVer[id] = int(src["ver"].(float64))
+	}
+	wantVer := map[string]int{
+		"doc_a": 3,
+		"doc_b": 1,
+		"doc_c": 1,
+		"doc_d": 1,
+		"doc_e": 1,
+		"doc_f": 1,
+		"doc_g": 1,
+	}
+	for id, want := range wantVer {
+		if gotVer[id] != want {
+			t.Fatalf("doc %s: got ver=%d want %d (all=%+v)", id, gotVer[id], want, gotVer)
+		}
+	}
+
+	// 3. Batched deletes including missing ID and duplicate ID in the same bulk request.
+	bulkDel := strings.Join([]string{
+		`{"delete":{"_index":"es_batch_mix","_id":"doc_a"}}`,
+		`{"delete":{"_index":"es_batch_mix","_id":"doc_missing"}}`,
+		`{"delete":{"_index":"es_batch_mix","_id":"doc_b"}}`,
+		`{"delete":{"_index":"es_batch_mix","_id":"doc_a"}}`,
+		"",
+	}, "\n")
+	recDel, respDel := doJSONReq(t, h, http.MethodPost, "/_bulk", bulkDel)
+	if recDel.Code != http.StatusOK || respDel["errors"] != false {
+		t.Fatalf("bulkDel failed: status=%d body=%s", recDel.Code, recDel.Body.String())
+	}
+	items1 = respDel["items"].([]any)
+	if len(items1) != 4 {
+		t.Fatalf("bulkDel expected 4 items, got %d", len(items1))
+	}
+	assertBulkItem(0, "delete", "doc_a", "deleted", http.StatusOK, "")
+	assertBulkItem(1, "delete", "doc_missing", "not_found", http.StatusNotFound, "")
+	assertBulkItem(2, "delete", "doc_b", "deleted", http.StatusOK, "")
+	assertBulkItem(3, "delete", "doc_a", "not_found", http.StatusNotFound, "")
+}
+
 func containsString(ss []string, want string) bool {
 	for _, s := range ss {
 		if s == want {

@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/buger/jsonparser"
+	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
 const (
@@ -36,17 +38,34 @@ const (
 	QueryHybrid            QueryKind = "hybrid"
 )
 
+// parsedRangeScalar holds pre-parsed numeric/time/string representations of a
+// RangeBound endpoint so range post-filtering avoids repeated allocations.
+type parsedRangeScalar struct {
+	parsed  bool
+	hasInt  bool
+	i64     int64
+	rat     *big.Rat
+	hasTime bool
+	tm      time.Time
+	str     string
+	isStr   bool
+}
+
 // RangeBound holds optional numeric/string range bounds for a range filter.
 type RangeBound struct {
-	Field  string
-	GT     any
-	GTE    any
-	LT     any
-	LTE    any
-	HasGT  bool
-	HasGTE bool
-	HasLT  bool
-	HasLTE bool
+	Field     string
+	GT        any
+	GTE       any
+	LT        any
+	LTE       any
+	HasGT     bool
+	HasGTE    bool
+	HasLT     bool
+	HasLTE    bool
+	parsedGT  parsedRangeScalar
+	parsedGTE parsedRangeScalar
+	parsedLT  parsedRangeScalar
+	parsedLTE parsedRangeScalar
 }
 
 // KNNClause holds a parsed knn query (either explicit query_vector or text query).
@@ -82,13 +101,14 @@ type QueryClause struct {
 	Kind QueryKind
 
 	// Text / match / phrase / prefix / term fields
-	Field    string
-	Fields   []string
-	Query    string
-	Operator string // "or" or "and"
-	Slop     int
-	Value    any
-	Values   []any
+	Field       string
+	Fields      []string
+	Query       string
+	queryTokens []string
+	Operator    string // "or" or "and"
+	Slop        int
+	Value       any
+	Values      []any
 
 	// Structured clauses
 	SQS    *SQSQuery
@@ -732,6 +752,7 @@ func parseMatchClause(val []byte, dt jsonparser.ValueType) (*QueryClause, error)
 	if count == 0 {
 		return nil, fmt.Errorf("empty match query")
 	}
+	c.queryTokens = tokenizeForMatch(c.Query)
 	return c, nil
 }
 
@@ -1028,6 +1049,18 @@ func parseRangeClause(val []byte, dt jsonparser.ValueType) (*QueryClause, error)
 	if count == 0 {
 		return nil, fmt.Errorf("empty range query")
 	}
+	if rb.HasGT {
+		rb.parsedGT = parseRangeScalar(rb.GT)
+	}
+	if rb.HasGTE {
+		rb.parsedGTE = parseRangeScalar(rb.GTE)
+	}
+	if rb.HasLT {
+		rb.parsedLT = parseRangeScalar(rb.LT)
+	}
+	if rb.HasLTE {
+		rb.parsedLTE = parseRangeScalar(rb.LTE)
+	}
 	return &QueryClause{Kind: QueryRange, Field: rb.Field, Range: rb}, nil
 }
 
@@ -1284,16 +1317,16 @@ func matchesFilterClause(src map[string]any, c *QueryClause) bool {
 			fields = c.Fields
 		}
 		text := extractTextForFields(src, fields)
-		return matchesTerms(text, c.Query, c.Operator)
+		qToks := c.queryTokens
+		if len(qToks) == 0 && c.Query != "" {
+			qToks = tokenizeForMatch(c.Query)
+		}
+		return matchesPreTokenizedTerms(text, qToks, c.Operator)
 	case QueryBool:
 		if c.Bool == nil {
 			return true
 		}
-		for _, m := range c.Bool.Must {
-			if !matchesFilterClause(src, m) {
-				return false
-			}
-		}
+		// Evaluate cheap metadata filters and exclusions before full-text Must clauses.
 		for _, f := range c.Bool.Filter {
 			if !matchesFilterClause(src, f) {
 				return false
@@ -1301,6 +1334,11 @@ func matchesFilterClause(src map[string]any, c *QueryClause) bool {
 		}
 		for _, mn := range c.Bool.MustNot {
 			if matchesFilterClause(src, mn) {
+				return false
+			}
+		}
+		for _, m := range c.Bool.Must {
+			if !matchesFilterClause(src, m) {
 				return false
 			}
 		}
@@ -1331,10 +1369,61 @@ func matchesFilterClause(src map[string]any, c *QueryClause) bool {
 }
 
 func matchesTerms(text, query, operator string) bool {
-	qToks := tokenizeForMatch(query)
+	return matchesPreTokenizedTerms(text, tokenizeForMatch(query), operator)
+}
+
+func matchesPreTokenizedTerms(text string, qToks []string, operator string) bool {
 	if len(qToks) == 0 {
 		return true
 	}
+	if toks, err := collections.AnalyzeTextWithOptions(store.TextAnalyzer, store.TextAnalyzerOptions(), text); err == nil {
+		if operator == "and" {
+			if len(qToks) <= 64 {
+				var mask uint64
+				wantMask := (uint64(1) << uint(len(qToks))) - 1
+				for _, tok := range toks {
+					term := tok.Term
+					if term == "" {
+						continue
+					}
+					for i, qt := range qToks {
+						if term == qt {
+							mask |= uint64(1) << uint(i)
+						}
+					}
+					if mask == wantMask {
+						return true
+					}
+				}
+				return mask == wantMask
+			}
+			tokSet := make(map[string]struct{}, len(toks))
+			for _, tok := range toks {
+				if tok.Term != "" {
+					tokSet[tok.Term] = struct{}{}
+				}
+			}
+			for _, qt := range qToks {
+				if _, ok := tokSet[qt]; !ok {
+					return false
+				}
+			}
+			return true
+		}
+		for _, tok := range toks {
+			term := tok.Term
+			if term == "" {
+				continue
+			}
+			for _, qt := range qToks {
+				if term == qt {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
 	docToks := tokenizeForMatch(text)
 	tokSet := make(map[string]struct{}, len(docToks))
 	for _, t := range docToks {
@@ -1358,6 +1447,17 @@ func matchesTerms(text, query, operator string) bool {
 
 func extractTextForFields(src map[string]any, fields []string) string {
 	if src == nil {
+		return ""
+	}
+	if len(fields) == 1 && fields[0] != "*" {
+		if v, ok := lookupFieldValue(src, fields[0]); ok {
+			if s, isStr := v.(string); isStr {
+				return s
+			}
+			var b strings.Builder
+			appendAnyText(&b, v)
+			return b.String()
+		}
 		return ""
 	}
 	var b strings.Builder
@@ -1514,6 +1614,142 @@ func valueHasPrefix(actual any, prefix string) bool {
 	return strings.HasPrefix(stringifyValue(actual), prefix)
 }
 
+func parseRangeScalar(v any) parsedRangeScalar {
+	ps := parsedRangeScalar{parsed: true}
+	if i64, ok := parseInt64Scalar(v); ok {
+		ps.hasInt = true
+		ps.i64 = i64
+	}
+	if r, ok := toBigRatForRange(v); ok {
+		ps.rat = r
+	}
+	if t, ok := toTime(v); ok {
+		ps.hasTime = true
+		ps.tm = t
+	}
+	if s, ok := v.(string); ok {
+		ps.str = s
+		ps.isStr = true
+	}
+	return ps
+}
+
+// parseInt64Bytes parses a base-10 signed 64-bit integer from raw JSON number
+// bytes without heap allocations. Returns false for floats, exponents, or values
+// outside int64 range.
+func parseInt64Bytes(b []byte) (int64, bool) {
+	// Trim ASCII whitespace
+	start := 0
+	for start < len(b) && (b[start] == ' ' || b[start] == '\t' || b[start] == '\r' || b[start] == '\n') {
+		start++
+	}
+	end := len(b)
+	for end > start && (b[end-1] == ' ' || b[end-1] == '\t' || b[end-1] == '\r' || b[end-1] == '\n') {
+		end--
+	}
+	if start >= end {
+		return 0, false
+	}
+	neg := false
+	i := start
+	if b[i] == '-' {
+		neg = true
+		i++
+	} else if b[i] == '+' {
+		i++
+	}
+	if i >= end {
+		return 0, false
+	}
+	var u uint64
+	const maxPos = uint64(math.MaxInt64)
+	const maxNeg = uint64(1) << 63
+	limit := maxPos
+	if neg {
+		limit = maxNeg
+	}
+	for ; i < end; i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := uint64(c - '0')
+		if u > (limit-d)/10 {
+			return 0, false
+		}
+		u = u*10 + d
+	}
+	if neg {
+		if u == maxNeg {
+			return math.MinInt64, true
+		}
+		return -int64(u), true
+	}
+	return int64(u), true
+}
+
+func parseInt64Scalar(v any) (int64, bool) {
+	switch x := v.(type) {
+	case jsoncodec.RawMessage:
+		return parseInt64Bytes(x)
+	case int:
+		return int64(x), true
+	case int64:
+		return x, true
+	case int32:
+		return int64(x), true
+	case uint64:
+		if x <= math.MaxInt64 {
+			return int64(x), true
+		}
+		return 0, false
+	case string:
+		return parseInt64Bytes([]byte(x))
+	}
+	return 0, false
+}
+
+func compareScalarToBound(a any, rawBound any, b parsedRangeScalar) (int, bool) {
+	if !b.parsed {
+		return compareScalars(a, rawBound)
+	}
+	if b.hasInt {
+		if ai, ok := parseInt64Scalar(a); ok {
+			switch {
+			case ai < b.i64:
+				return -1, true
+			case ai > b.i64:
+				return 1, true
+			default:
+				return 0, true
+			}
+		}
+	}
+	if b.rat != nil {
+		if ar, ok := toBigRatForRange(a); ok {
+			return ar.Cmp(b.rat), true
+		}
+	}
+	if b.hasTime {
+		if at, ok := toTime(a); ok {
+			switch {
+			case at.Before(b.tm):
+				return -1, true
+			case at.After(b.tm):
+				return 1, true
+			default:
+				return 0, true
+			}
+		}
+	}
+	if b.isStr {
+		if as, ok := a.(string); ok {
+			return strings.Compare(as, b.str), true
+		}
+	}
+	return 0, false
+}
+
 func matchesRange(actual any, rb *RangeBound) bool {
 	if rb == nil {
 		return true
@@ -1535,30 +1771,300 @@ func matchesRange(actual any, rb *RangeBound) bool {
 		return false
 	}
 	if rb.HasGT {
-		cmp, ok := compareScalars(actual, rb.GT)
+		cmp, ok := compareScalarToBound(actual, rb.GT, rb.parsedGT)
 		if !ok || cmp <= 0 {
 			return false
 		}
 	}
 	if rb.HasGTE {
-		cmp, ok := compareScalars(actual, rb.GTE)
+		cmp, ok := compareScalarToBound(actual, rb.GTE, rb.parsedGTE)
 		if !ok || cmp < 0 {
 			return false
 		}
 	}
 	if rb.HasLT {
-		cmp, ok := compareScalars(actual, rb.LT)
+		cmp, ok := compareScalarToBound(actual, rb.LT, rb.parsedLT)
 		if !ok || cmp >= 0 {
 			return false
 		}
 	}
 	if rb.HasLTE {
-		cmp, ok := compareScalars(actual, rb.LTE)
+		cmp, ok := compareScalarToBound(actual, rb.LTE, rb.parsedLTE)
 		if !ok || cmp > 0 {
 			return false
 		}
 	}
 	return true
+}
+
+// rawJSONMatchesBoolPreFilters evaluates fast raw-JSON filter predicates before
+// full map decoding. It returns false only when it can definitively prove the
+// document cannot match c; otherwise it returns true so the caller proceeds to
+// full decoding and matchesFilterClause.
+func rawJSONMatchesBoolPreFilters(raw []byte, c *QueryClause) bool {
+	if c == nil || len(raw) == 0 {
+		return true
+	}
+	switch c.Kind {
+	case QueryTerm, QueryTerms, QueryRange, QueryPrefix:
+		matched, handled := rawJSONMatchesFilterClause(raw, c)
+		return !handled || matched
+	case QueryBool:
+		if c.Bool == nil {
+			return true
+		}
+		for _, f := range c.Bool.Filter {
+			matched, handled := rawJSONMatchesFilterClause(raw, f)
+			if handled && !matched {
+				return false
+			}
+		}
+		for _, mn := range c.Bool.MustNot {
+			matched, handled := rawJSONMatchesFilterClause(raw, mn)
+			if handled && matched {
+				return false
+			}
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+func lookupRawJSONField(raw []byte, field string) ([]byte, jsonparser.ValueType, bool) {
+	if len(raw) == 0 || field == "" {
+		return nil, jsonparser.NotExist, false
+	}
+	val, dt, _, err := jsonparser.Get(raw, field)
+	if err == nil && dt != jsonparser.NotExist {
+		return val, dt, true
+	}
+	if strings.Contains(field, ".") {
+		parts := strings.Split(field, ".")
+		val, dt, _, err = jsonparser.Get(raw, parts...)
+		if err == nil && dt != jsonparser.NotExist {
+			return val, dt, true
+		}
+		return nil, jsonparser.NotExist, false
+	}
+	if err == jsonparser.KeyPathNotFoundError {
+		val, dt, _, err = jsonparser.Get(raw, "meta", field)
+		if err == nil && dt != jsonparser.NotExist {
+			return val, dt, true
+		}
+	}
+	return nil, jsonparser.NotExist, false
+}
+
+// rawJSONMatchesFilterClause evaluates simple scalar filter clauses directly on
+// raw JSON bytes without allocating a full map[string]any.
+func rawJSONMatchesFilterClause(raw []byte, c *QueryClause) (matched bool, handled bool) {
+	if c == nil {
+		return true, true
+	}
+	switch c.Kind {
+	case QueryRange:
+		if c.Range == nil {
+			return true, true
+		}
+		val, dt, ok := lookupRawJSONField(raw, c.Range.Field)
+		if !ok {
+			return false, true
+		}
+		return rawMatchesRange(val, dt, c.Range), true
+
+	case QueryTerm:
+		val, dt, ok := lookupRawJSONField(raw, c.Field)
+		if !ok {
+			return false, true
+		}
+		return rawValueEquals(val, dt, c.Value), true
+
+	case QueryTerms:
+		val, dt, ok := lookupRawJSONField(raw, c.Field)
+		if !ok {
+			return false, true
+		}
+		for _, want := range c.Values {
+			if rawValueEquals(val, dt, want) {
+				return true, true
+			}
+		}
+		return false, true
+
+	case QueryPrefix:
+		val, dt, ok := lookupRawJSONField(raw, c.Field)
+		if !ok {
+			return false, true
+		}
+		return rawValueHasPrefix(val, dt, c.Query), true
+
+	default:
+		return false, false
+	}
+}
+
+func rawMatchesRange(val []byte, dt jsonparser.ValueType, rb *RangeBound) bool {
+	if dt == jsonparser.Array {
+		found := false
+		_, _ = jsonparser.ArrayEach(val, func(elem []byte, edt jsonparser.ValueType, _ int, err error) {
+			if found || err != nil {
+				return
+			}
+			if rawMatchesRange(elem, edt, rb) {
+				found = true
+			}
+		})
+		return found
+	}
+	if dt == jsonparser.Number {
+		if i64, ok := parseInt64Bytes(val); ok {
+			return matchesRangeInt64(i64, rb)
+		}
+		return matchesRange(jsoncodec.RawMessage(val), rb)
+	}
+	if dt == jsonparser.String {
+		s, err := jsoncodec.String(val, dt, nil)
+		if err != nil {
+			return false
+		}
+		return matchesRange(s, rb)
+	}
+	return false
+}
+
+func matchesRangeInt64(v int64, rb *RangeBound) bool {
+	if rb.HasGT {
+		if rb.parsedGT.hasInt {
+			if v <= rb.parsedGT.i64 {
+				return false
+			}
+		} else {
+			cmp, ok := compareScalarToBound(v, rb.GT, rb.parsedGT)
+			if !ok || cmp <= 0 {
+				return false
+			}
+		}
+	}
+	if rb.HasGTE {
+		if rb.parsedGTE.hasInt {
+			if v < rb.parsedGTE.i64 {
+				return false
+			}
+		} else {
+			cmp, ok := compareScalarToBound(v, rb.GTE, rb.parsedGTE)
+			if !ok || cmp < 0 {
+				return false
+			}
+		}
+	}
+	if rb.HasLT {
+		if rb.parsedLT.hasInt {
+			if v >= rb.parsedLT.i64 {
+				return false
+			}
+		} else {
+			cmp, ok := compareScalarToBound(v, rb.LT, rb.parsedLT)
+			if !ok || cmp >= 0 {
+				return false
+			}
+		}
+	}
+	if rb.HasLTE {
+		if rb.parsedLTE.hasInt {
+			if v > rb.parsedLTE.i64 {
+				return false
+			}
+		} else {
+			cmp, ok := compareScalarToBound(v, rb.LTE, rb.parsedLTE)
+			if !ok || cmp > 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func rawValueEquals(val []byte, dt jsonparser.ValueType, want any) bool {
+	if dt == jsonparser.Array {
+		found := false
+		_, _ = jsonparser.ArrayEach(val, func(elem []byte, edt jsonparser.ValueType, _ int, err error) {
+			if found || err != nil {
+				return
+			}
+			if rawScalarEquals(elem, edt, want) {
+				found = true
+			}
+		})
+		return found
+	}
+	return rawScalarEquals(val, dt, want)
+}
+
+func rawScalarEquals(val []byte, dt jsonparser.ValueType, want any) bool {
+	switch dt {
+	case jsonparser.String:
+		ws, ok := want.(string)
+		if !ok {
+			return false
+		}
+		// Fast path: unescaped ASCII string matches raw bytes directly with zero allocs.
+		if !strings.ContainsRune(string(val), '\\') {
+			return string(val) == ws
+		}
+		s, err := jsoncodec.String(val, dt, nil)
+		return err == nil && s == ws
+	case jsonparser.Boolean:
+		wb, ok := want.(bool)
+		if !ok {
+			return false
+		}
+		b, err := jsoncodec.Bool(val, dt)
+		return err == nil && b == wb
+	case jsonparser.Number:
+		if _, isStr := want.(string); !isStr {
+			if wi, wok := parseInt64Scalar(want); wok {
+				if ai, aok := parseInt64Bytes(val); aok {
+					return ai == wi
+				}
+			}
+		}
+		return scalarEquals(jsoncodec.RawMessage(val), want)
+	case jsonparser.Null:
+		return want == nil
+	default:
+		return false
+	}
+}
+
+func rawValueHasPrefix(val []byte, dt jsonparser.ValueType, prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	if dt == jsonparser.Array {
+		found := false
+		_, _ = jsonparser.ArrayEach(val, func(elem []byte, edt jsonparser.ValueType, _ int, err error) {
+			if found || err != nil {
+				return
+			}
+			if rawValueHasPrefix(elem, edt, prefix) {
+				found = true
+			}
+		})
+		return found
+	}
+	switch dt {
+	case jsonparser.String:
+		if !strings.ContainsRune(string(val), '\\') {
+			return len(val) >= len(prefix) && string(val[:len(prefix)]) == prefix
+		}
+		s, err := jsoncodec.String(val, dt, nil)
+		return err == nil && strings.HasPrefix(s, prefix)
+	case jsonparser.Number, jsonparser.Boolean:
+		return len(val) >= len(prefix) && string(val[:len(prefix)]) == prefix
+	default:
+		return false
+	}
 }
 
 func compareScalars(a, b any) (int, bool) {

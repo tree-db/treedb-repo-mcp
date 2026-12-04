@@ -22,6 +22,10 @@ import (
 // MaxBulkBodyBytes caps NDJSON /_bulk request bodies at 16 MiB.
 const MaxBulkBodyBytes int64 = 16 << 20
 
+// maxBulkWriteBatch bounds the number of contiguous same-index actions flushed
+// in a single TreeDB collection batch commit.
+const maxBulkWriteBatch = 2048
+
 var bulkAutoIDSeq atomic.Uint64
 
 type bulkAction struct {
@@ -153,6 +157,8 @@ func (h *Handler) handleBulk(w http.ResponseWriter, r *http.Request, defaultInde
 	}
 
 	nextActionIdx := 0
+	actionDone := make([]bool, len(actions))
+	actionResults := make([]bulkItemResult, len(actions))
 	execErr := writeFn(r.Context(), func(st *store.Store) error {
 		if st == nil || st.ReadOnly() {
 			return errors.New("store is read-only or unavailable")
@@ -171,22 +177,90 @@ func (h *Handler) handleBulk(w http.ResponseWriter, r *http.Request, defaultInde
 		}
 
 		for nextActionIdx < len(actions) {
-			act := actions[nextActionIdx]
-			col, cErr := getCol(act.Index)
+			first := actions[nextActionIdx]
+			col, cErr := getCol(first.Index)
 			if cErr != nil {
 				return cErr
 			}
-			item, fatalErr := executeBulkAction(col, act)
-			if fatalErr != nil {
-				return fatalErr
+
+			switch first.Op {
+			case "index", "create":
+				batchEnd := nextActionIdx + 1
+				seenIDs := make(map[string]struct{}, 16)
+				seenIDs[first.ID] = struct{}{}
+				for batchEnd < len(actions) && (batchEnd-nextActionIdx) < maxBulkWriteBatch {
+					cand := actions[batchEnd]
+					if cand.Index != first.Index || (cand.Op != "index" && cand.Op != "create") {
+						break
+					}
+					if _, dup := seenIDs[cand.ID]; dup {
+						// Flush the pending batch before processing a duplicate _id
+						// so last-write-wins ordering, 201 vs 200 results, and 409
+						// create conflicts remain 100% exact.
+						break
+					}
+					seenIDs[cand.ID] = struct{}{}
+					batchEnd++
+				}
+				batch := actions[nextActionIdx:batchEnd]
+				batchDone := actionDone[nextActionIdx:batchEnd]
+				batchResults := actionResults[nextActionIdx:batchEnd]
+				if fatalErr := executeBulkWriteBatch(r.Context(), col, batch, batchDone, batchResults); fatalErr != nil {
+					return fatalErr
+				}
+				for i, item := range batchResults {
+					if item.Error != nil {
+						resp.Errors = true
+					}
+					resp.Items = append(resp.Items, map[string]bulkItemResult{
+						batch[i].Op: item,
+					})
+				}
+				nextActionIdx = batchEnd
+
+			case "delete":
+				batchEnd := nextActionIdx + 1
+				seenIDs := make(map[string]struct{}, 16)
+				seenIDs[first.ID] = struct{}{}
+				for batchEnd < len(actions) && (batchEnd-nextActionIdx) < maxBulkWriteBatch {
+					cand := actions[batchEnd]
+					if cand.Index != first.Index || cand.Op != "delete" {
+						break
+					}
+					if _, dup := seenIDs[cand.ID]; dup {
+						break
+					}
+					seenIDs[cand.ID] = struct{}{}
+					batchEnd++
+				}
+				batch := actions[nextActionIdx:batchEnd]
+				items, fatalErr := executeBulkDeleteBatch(r.Context(), col, batch)
+				if fatalErr != nil {
+					return fatalErr
+				}
+				for i, item := range items {
+					if item.Error != nil {
+						resp.Errors = true
+					}
+					resp.Items = append(resp.Items, map[string]bulkItemResult{
+						batch[i].Op: item,
+					})
+				}
+				nextActionIdx = batchEnd
+
+			default:
+				item, fatalErr := executeBulkAction(col, first)
+				if fatalErr != nil {
+					return fatalErr
+				}
+				if item.Error != nil {
+					resp.Errors = true
+				}
+				resp.Items = append(resp.Items, map[string]bulkItemResult{
+					first.Op: item,
+				})
+				nextActionIdx++
 			}
-			if item.Error != nil {
-				resp.Errors = true
-			}
-			resp.Items = append(resp.Items, map[string]bulkItemResult{
-				act.Op: item,
-			})
-			nextActionIdx++
 		}
 		return nil
 	})
@@ -342,6 +416,232 @@ func ensureESCollection(st *store.Store, name string) (*collections.Collection, 
 		return nil, fmt.Errorf("open es collection %q: %w", name, err)
 	}
 	return col, nil
+}
+
+func lookupExistingIDs(col *collections.Collection, ids [][]byte) ([]bool, error) {
+	exists := make([]bool, len(ids))
+	if len(ids) == 0 {
+		return exists, nil
+	}
+	var scratch []byte
+	for i, id := range ids {
+		raw, found, err := col.GetInto(id, scratch[:0])
+		if err != nil {
+			return nil, err
+		}
+		if found && len(raw) > 0 {
+			exists[i] = true
+			scratch = raw
+		}
+	}
+	return exists, nil
+}
+
+func executeBulkWriteBatch(ctx context.Context, col *collections.Collection, batch []bulkAction, done []bool, results []bulkItemResult) error {
+	pendingIdx := make([]int, 0, len(batch))
+	pendingIDs := make([][]byte, 0, len(batch))
+	for i, act := range batch {
+		if done[i] {
+			continue
+		}
+		pendingIdx = append(pendingIdx, i)
+		pendingIDs = append(pendingIDs, []byte(act.ID))
+	}
+	if len(pendingIdx) == 0 {
+		return nil
+	}
+
+	exists, err := lookupExistingIDs(col, pendingIDs)
+	if err != nil {
+		if store.IsReopenRequiredError(err) {
+			return err
+		}
+		for _, idx := range pendingIdx {
+			act := batch[idx]
+			results[idx] = bulkItemResult{
+				Index:  act.Index,
+				ID:     act.ID,
+				Status: http.StatusInternalServerError,
+				Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
+			}
+			done[idx] = true
+		}
+		return nil
+	}
+
+	var (
+		insertIdx  []int
+		insertIDs  [][]byte
+		insertDocs [][]byte
+		updateIdx  []int
+		updateIDs  [][]byte
+		updateDocs [][]byte
+	)
+
+	for pos, idx := range pendingIdx {
+		act := batch[idx]
+		if act.Op == "create" && exists[pos] {
+			results[idx] = bulkItemResult{
+				Index:  act.Index,
+				ID:     act.ID,
+				Status: http.StatusConflict,
+				Error:  &esErrorCause{Type: "version_conflict_engine_exception", Reason: fmt.Sprintf("[%s]: document already exists", act.ID)},
+			}
+			done[idx] = true
+			continue
+		}
+		prepared, pErr := prepareESStoredDoc(act.SourceJSON)
+		if pErr != nil {
+			results[idx] = bulkItemResult{
+				Index:  act.Index,
+				ID:     act.ID,
+				Status: http.StatusBadRequest,
+				Error:  &esErrorCause{Type: "mapper_parsing_exception", Reason: pErr.Error()},
+			}
+			done[idx] = true
+			continue
+		}
+		if exists[pos] {
+			updateIdx = append(updateIdx, idx)
+			updateIDs = append(updateIDs, pendingIDs[pos])
+			updateDocs = append(updateDocs, prepared)
+		} else {
+			insertIdx = append(insertIdx, idx)
+			insertIDs = append(insertIDs, pendingIDs[pos])
+			insertDocs = append(insertDocs, prepared)
+		}
+	}
+
+	if len(insertIDs) > 0 {
+		if _, err := doccodec.InsertBatchJSON(col, insertIDs, insertDocs); err != nil {
+			if store.IsReopenRequiredError(err) {
+				return err
+			}
+			for _, idx := range insertIdx {
+				act := batch[idx]
+				results[idx] = bulkItemResult{
+					Index:  act.Index,
+					ID:     act.ID,
+					Status: http.StatusInternalServerError,
+					Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
+				}
+				done[idx] = true
+			}
+		} else {
+			for _, idx := range insertIdx {
+				act := batch[idx]
+				results[idx] = bulkItemResult{
+					Index:  act.Index,
+					ID:     act.ID,
+					Result: "created",
+					Status: http.StatusCreated,
+				}
+				done[idx] = true
+			}
+		}
+	}
+
+	if len(updateIDs) > 0 {
+		if _, err := doccodec.UpdateBatchJSON(col, updateIDs, updateDocs); err != nil {
+			if store.IsReopenRequiredError(err) {
+				return err
+			}
+			for _, idx := range updateIdx {
+				act := batch[idx]
+				results[idx] = bulkItemResult{
+					Index:  act.Index,
+					ID:     act.ID,
+					Status: http.StatusInternalServerError,
+					Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
+				}
+				done[idx] = true
+			}
+		} else {
+			for _, idx := range updateIdx {
+				act := batch[idx]
+				results[idx] = bulkItemResult{
+					Index:  act.Index,
+					ID:     act.ID,
+					Result: "updated",
+					Status: http.StatusOK,
+				}
+				done[idx] = true
+			}
+		}
+	}
+
+	return nil
+}
+
+func executeBulkDeleteBatch(ctx context.Context, col *collections.Collection, batch []bulkAction) ([]bulkItemResult, error) {
+	results := make([]bulkItemResult, len(batch))
+	ids := make([][]byte, len(batch))
+	for i, act := range batch {
+		ids[i] = []byte(act.ID)
+	}
+
+	exists, err := lookupExistingIDs(col, ids)
+	if err != nil {
+		if store.IsReopenRequiredError(err) {
+			return nil, err
+		}
+		for i, act := range batch {
+			results[i] = bulkItemResult{
+				Index:  act.Index,
+				ID:     act.ID,
+				Status: http.StatusInternalServerError,
+				Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
+			}
+		}
+		return results, nil
+	}
+
+	var (
+		deleteIdx []int
+		deleteIDs [][]byte
+	)
+	for i, act := range batch {
+		if !exists[i] {
+			results[i] = bulkItemResult{
+				Index:  act.Index,
+				ID:     act.ID,
+				Result: "not_found",
+				Status: http.StatusNotFound,
+			}
+			continue
+		}
+		deleteIdx = append(deleteIdx, i)
+		deleteIDs = append(deleteIDs, ids[i])
+	}
+
+	if len(deleteIDs) > 0 {
+		if _, err := col.DeleteBatch(deleteIDs); err != nil {
+			if store.IsReopenRequiredError(err) {
+				return nil, err
+			}
+			for _, idx := range deleteIdx {
+				act := batch[idx]
+				results[idx] = bulkItemResult{
+					Index:  act.Index,
+					ID:     act.ID,
+					Status: http.StatusInternalServerError,
+					Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
+				}
+			}
+		} else {
+			for _, idx := range deleteIdx {
+				act := batch[idx]
+				results[idx] = bulkItemResult{
+					Index:  act.Index,
+					ID:     act.ID,
+					Result: "deleted",
+					Status: http.StatusOK,
+				}
+			}
+		}
+	}
+
+	return results, nil
 }
 
 func executeBulkAction(col *collections.Collection, act bulkAction) (bulkItemResult, error) {
@@ -603,6 +903,28 @@ func parseBulkUpdateBody(raw []byte) (map[string]any, bool, error) {
 func decodeLosslessMap(raw []byte) (map[string]any, error) {
 	out := make(map[string]any)
 	err := jsoncodec.DecodeObject(raw, func(k, v []byte, dt jsonparser.ValueType) error {
+		val, err := decodeLosslessValue(v, dt)
+		if err != nil {
+			return err
+		}
+		out[string(k)] = val
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// decodeLosslessSourceMap decodes a stored document JSON object for /_search
+// responses while skipping internal synthetic fields ("_all_text", "embedding")
+// before allocating or unescaping their values.
+func decodeLosslessSourceMap(raw []byte) (map[string]any, error) {
+	out := make(map[string]any, 8)
+	err := jsoncodec.DecodeObject(raw, func(k, v []byte, dt jsonparser.ValueType) error {
+		if bytes.Equal(k, []byte("_all_text")) || bytes.Equal(k, []byte("embedding")) {
+			return nil
+		}
 		val, err := decodeLosslessValue(v, dt)
 		if err != nil {
 			return err

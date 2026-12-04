@@ -156,11 +156,7 @@ func applySourceFilter(src map[string]any, sf SourceFilter) map[string]any {
 		return nil
 	}
 	if len(sf.Includes) == 0 && len(sf.Excludes) == 0 {
-		out := make(map[string]any, len(src))
-		for k, v := range src {
-			out[k] = v
-		}
-		return out
+		return src
 	}
 	out := make(map[string]any)
 	for k, v := range src {
