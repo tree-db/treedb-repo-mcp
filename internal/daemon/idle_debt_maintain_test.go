@@ -26,8 +26,11 @@ func TestDaemon_RunMaintenance_CompactsIdleRepoOnStorageDebt(t *testing.T) {
 	defer st.Close()
 
 	// Generate > 1 MiB reclaimable churn in sync_state without setting dirtyWrites.
+	// Checkpoint counts needed to exceed idleDebtBloatMinBytes vary slightly by
+	// page/compression layout, so loop up to a bounded cap until the threshold is crossed.
 	baseTime := time.Date(2026, 12, 3, 18, 0, 0, 0, time.UTC)
-	for i := 0; i < 400; i++ {
+	var before store.StorageHygieneSnapshot
+	for i := 0; i < 2000; i++ {
 		if err := st.PutSyncState("github", store.SyncStateRecord{
 			GitHubRepo:             "snissn/idle-repo",
 			IssuesCount:            i,
@@ -37,17 +40,22 @@ func TestDaemon_RunMaintenance_CompactsIdleRepoOnStorageDebt(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("PutSyncState(%d): %v", i, err)
 		}
-		if i%20 == 0 {
+		if (i+1)%20 == 0 {
 			if err := st.Checkpoint(); err != nil {
 				t.Fatalf("Checkpoint(%d): %v", i, err)
 			}
+			before = st.InspectStorageHygiene(ctx)
+			if before.CompactReclaimableBytes >= idleDebtBloatMinBytes {
+				break
+			}
 		}
 	}
-	if err := st.Checkpoint(); err != nil {
-		t.Fatalf("final Checkpoint: %v", err)
+	if before.CompactReclaimableBytes < idleDebtBloatMinBytes {
+		if err := st.Checkpoint(); err != nil {
+			t.Fatalf("final Checkpoint: %v", err)
+		}
+		before = st.InspectStorageHygiene(ctx)
 	}
-
-	before := st.InspectStorageHygiene(ctx)
 	if before.CompactReclaimableBytes < idleDebtBloatMinBytes {
 		t.Fatalf("expected >= %d bytes reclaimable debt before idle maintenance, got %d", idleDebtBloatMinBytes, before.CompactReclaimableBytes)
 	}
