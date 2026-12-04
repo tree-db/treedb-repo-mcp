@@ -161,6 +161,37 @@ func TestStorageHygiene_ThresholdsForHNSWPinningAndCompactDebt(t *testing.T) {
 	if len(ratioDB.Warnings) != 1 || ratioDB.Warnings[0].Kind != "compact_storage_debt" || ratioDB.CompactBloatRatio < 3.9 {
 		t.Fatalf("expected compact_storage_debt warning from >3x bloat ratio, got warnings=%+v ratio=%.2f", ratioDB.Warnings, ratioDB.CompactBloatRatio)
 	}
+	if ratioDB.Warnings[0].ObservedAt == "" {
+		t.Fatalf("expected ObservedAt timestamp to be populated on storage warning")
+	}
+
+	// Healthy multi-GB DB with low proportional bloat (1.18x) and < 512 MiB debt
+	// should NOT emit a chatty compact_storage_debt warning.
+	healthyLargeDB := DBStorageHygiene{
+		Target:                  "snissn/physics",
+		DBDir:                   "/tmp/physics/treedb",
+		IndexDBBytes:            100 << 20,
+		LeafLogBytes:            900 << 20,
+		ValueLogBytes:           50 << 20,
+		CompactReclaimableBytes: 158 << 20, // 1050/(1050-158) = 1.18x < 1.35x and < 512 MiB
+	}
+	evaluateDBStorageWarnings(&healthyLargeDB)
+	if len(healthyLargeDB.Warnings) != 0 {
+		t.Fatalf("expected 0 warnings for healthy 1.18x multi-GB DB, got %+v", healthyLargeDB.Warnings)
+	}
+
+	// Absolute >= 512 MiB debt still warns even if proportional bloat is low.
+	absDebtDB := DBStorageHygiene{
+		Target:                  "snissn/huge",
+		DBDir:                   "/tmp/huge/treedb",
+		IndexDBBytes:            400 << 20,
+		LeafLogBytes:            4000 << 20,
+		CompactReclaimableBytes: 600 << 20, // >= 512 MiB
+	}
+	evaluateDBStorageWarnings(&absDebtDB)
+	if len(absDebtDB.Warnings) != 1 || absDebtDB.Warnings[0].Kind != "compact_storage_debt" {
+		t.Fatalf("expected compact_storage_debt warning for >=512 MiB debt, got %+v", absDebtDB.Warnings)
+	}
 }
 
 func TestStorageHygiene_LiveNestedMainDBLayout(t *testing.T) {

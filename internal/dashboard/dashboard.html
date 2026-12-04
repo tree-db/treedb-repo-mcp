@@ -1416,6 +1416,12 @@ function relTime(iso) {
   if (sec < 86400) return Math.floor(sec / 3600) + 'h ago';
   return Math.floor(sec / 86400) + 'd ago';
 }
+function fmtLocalTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
 
 function fmtDur(sec) {
   const n = Math.max(0, Math.floor(Number(sec || 0)));
@@ -3100,19 +3106,29 @@ async function loadSchemaHealth(forceRefresh) {
       ? ` · auto-backfilled: ${d.backfilled_indexes.join(', ')}`
       : '';
     const warnings = d.storage_warnings || [];
+    const scanTs = (d.storage_hygiene && d.storage_hygiene.generated_at) || '';
+    const scanNote = scanTs ? ` · Scanned: ${fmtLocalTime(scanTs)} (${relTime(scanTs)})` : '';
     const storageNote = warnings.length
       ? ` · Storage warnings: ${warnings.length}`
       : ' · Storage: OK';
     document.getElementById('schemaHealthSummary').textContent =
-      `Indexed queries: ${d.indexed_queries || 0} · Full scans: ${d.full_scan_queries || 0} · Index hit rate: ${rate}${bf}${storageNote}`;
+      `Indexed queries: ${d.indexed_queries || 0} · Full scans: ${d.full_scan_queries || 0} · Index hit rate: ${rate}${bf}${storageNote}${scanNote}`;
 
     const box = document.getElementById('storageHygieneBox');
     if (box) {
       if (warnings.length) {
         box.style.display = 'block';
+        const headerTs = scanTs ? ` <span class="muted" style="font-weight:400">· scanned ${esc(fmtLocalTime(scanTs))} (${esc(relTime(scanTs))})</span>` : '';
         box.innerHTML = `<div style="padding:8px 10px;border:1px solid var(--amber,#d97706);border-radius:6px;background:rgba(217,119,6,0.08)">` +
-          `<div style="font-size:12px;font-weight:600;margin-bottom:4px">Storage Hygiene Warnings (${warnings.length})</div>` +
-          warnings.map(w => `<div class="mono" style="font-size:11px;margin:2px 0"><span class="badge b-amber">${esc(w.kind || 'warning')}</span> <strong>${esc(w.target || '')}</strong>: ${esc(w.message || '')}</div>`).join('') +
+          `<div style="font-size:12px;font-weight:600;margin-bottom:4px">Storage Hygiene Warnings (${warnings.length})${headerTs}</div>` +
+          warnings.map(w => {
+            const tgt = w.target || '';
+            let msg = w.message || '';
+            if (tgt && msg.startsWith(tgt + ': ')) msg = msg.slice(tgt.length + 2);
+            const wTs = w.observed_at || scanTs;
+            const tsSpan = wTs ? `<span class="muted" title="${esc(wTs)}">${esc(fmtLocalTime(wTs))}</span> ` : '';
+            return `<div class="mono" style="font-size:11px;margin:2px 0">${tsSpan}<span class="badge b-amber">${esc(w.kind || 'warning')}</span> <strong>${esc(tgt)}</strong>: ${esc(msg)}</div>`;
+          }).join('') +
           `</div>`;
       } else {
         box.style.display = 'none';
@@ -3424,7 +3440,9 @@ async function loadMemories() {
               ${(m.linked_paths && m.linked_paths.length) ? `<div style="margin-top:4px">${m.linked_paths.map(p => `<span class="path-chip">${esc(p)}</span>`).join('')}</div>` : ''}
               ${(m.linked_symbols && m.linked_symbols.length) ? `<div class="mono muted" style="font-size:11px;margin-top:3px">symbols: ${esc(m.linked_symbols.join(', '))}</div>` : ''}
               ${m.linked_commit_sha ? `<div class="mono muted" style="font-size:11px;margin-top:2px">commit: ${esc(m.linked_commit_sha.slice(0, 12))}</div>` : ''}
+              <div class="mono muted" style="font-size:11px;margin-top:3px">created: ${esc(fmtLocalTime(m.created_at))} · updated: ${esc(fmtLocalTime(m.updated_at))}${m.last_accessed_at ? ` · last read: ${esc(fmtLocalTime(m.last_accessed_at))}` : ''}</div>
             </details>` : '';
+          const tsTitle = `Updated: ${m.updated_at || '—'}\nCreated: ${m.created_at || '—'}${m.last_accessed_at ? '\nLast read: ' + m.last_accessed_at : ''}`;
           return `
             <tr>
               <td class="mono"><strong>${esc(m.repo || 'global')}</strong><div class="muted" style="font-size:11px">${esc(m.namespace || '')}</div></td>
@@ -3436,7 +3454,10 @@ async function loadMemories() {
                 ${badges.length ? `<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">${badges.join('')}</div>` : ''}
                 ${detailsHtml}
               </td>
-              <td class="mono muted" style="white-space:nowrap">${relTime(m.updated_at)}</td>
+              <td class="mono muted" style="white-space:nowrap" title="${esc(tsTitle)}">
+                <div>${relTime(m.updated_at)}</div>
+                <div style="font-size:11px">${esc(fmtLocalTime(m.updated_at))}</div>
+              </td>
               <td>
                 <div class="actions">
                   ${m.verification_status !== 'owner_confirmed' ? `<button class="sm" data-repo="${esc(m.repo || 'global')}" data-id="${esc(m.id)}" onclick="verifyMemory(this.dataset.repo, this.dataset.id)">Verify</button>` : ''}

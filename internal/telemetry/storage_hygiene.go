@@ -25,14 +25,26 @@ const (
 	// byte floor (>= 64 MiB) that warns about multi-generation HNSW pinning.
 	StorageWarnColumnAssetReclaimBytes int64 = 64 << 20
 	// StorageWarnCompactDebtBytes is the CompactStoragePlan reclaimable debt
-	// threshold (>= 32 MiB) that emits a compaction warning.
+	// threshold (>= 32 MiB) that emits a compaction warning when paired with
+	// meaningful bloat (>= StorageWarnCompactDebtMinBloatRatio).
 	StorageWarnCompactDebtBytes int64 = 32 << 20
+	// StorageWarnCompactDebtMinBloatRatio prevents chatty compact_storage_debt
+	// warnings on multi-GB databases that have low proportional bloat (e.g. 1.15x).
+	StorageWarnCompactDebtMinBloatRatio = 1.35
+	// StorageWarnCompactDebtAbsBytes emits a compaction warning unconditionally
+	// when reclaimable debt reaches >= 512 MiB regardless of DB size.
+	StorageWarnCompactDebtAbsBytes int64 = 512 << 20
 	// StorageWarnCompactBloatRatio is the total/live storage bloat multiplier
 	// (> 3x) that emits a compaction warning.
 	StorageWarnCompactBloatRatio = 3.0
 	// StorageWarnCompactBloatMinDeadBytes avoids noisy ratio warnings on tiny,
 	// freshly created databases (< 1 MiB reclaimable).
 	StorageWarnCompactBloatMinDeadBytes int64 = 1 << 20
+	// StorageWarnTypedStorageLiveParts and StorageWarnTypedStorageMutationParts
+	// avoid noisy part-fragmentation warnings from normal 2-4 part churn between
+	// 5-minute maintenance ticks while still alerting when compaction stalls.
+	StorageWarnTypedStorageLiveParts     = 6
+	StorageWarnTypedStorageMutationParts = 4
 )
 
 // OrphanedDirInfo describes an orphaned legacy or backup directory found under
@@ -52,9 +64,10 @@ type StorageWarning struct {
 	Severity string  `json:"severity"`
 	Path     string  `json:"path,omitempty"`
 	Bytes    int64   `json:"bytes,omitempty"`
-	Count    int     `json:"count,omitempty"`
-	Ratio    float64 `json:"ratio,omitempty"`
-	Message  string  `json:"message"`
+	Count      int     `json:"count,omitempty"`
+	Ratio      float64 `json:"ratio,omitempty"`
+	ObservedAt string  `json:"observed_at,omitempty"`
+	Message    string  `json:"message"`
 }
 
 // DBStorageHygiene summarizes on-disk storage breakdown, orphaned directories,
@@ -310,7 +323,8 @@ func evaluateDBStorageWarnings(db *DBStorageHygiene) {
 			if !ts.Enabled {
 				continue
 			}
-			if ts.RemainingPartCompactionDebt {
+			if ts.RemainingPartCompactionDebt &&
+				(ts.LivePartsBefore >= StorageWarnTypedStorageLiveParts || ts.MutationPartsBefore >= StorageWarnTypedStorageMutationParts) {
 				db.Warnings = append(db.Warnings, StorageWarning{
 					Target:   db.Target,
 					Kind:     "typed_storage_part_fragmentation",
@@ -352,7 +366,8 @@ func evaluateDBStorageWarnings(db *DBStorageHygiene) {
 	}
 	db.CompactBloatRatio = bloatRatio
 
-	if db.CompactReclaimableBytes >= StorageWarnCompactDebtBytes ||
+	if (db.CompactReclaimableBytes >= StorageWarnCompactDebtBytes && bloatRatio >= StorageWarnCompactDebtMinBloatRatio) ||
+		db.CompactReclaimableBytes >= StorageWarnCompactDebtAbsBytes ||
 		(db.CompactReclaimableBytes >= StorageWarnCompactBloatMinDeadBytes && bloatRatio > StorageWarnCompactBloatRatio) {
 		db.Warnings = append(db.Warnings, StorageWarning{
 			Target:   db.Target,
@@ -363,6 +378,14 @@ func evaluateDBStorageWarnings(db *DBStorageHygiene) {
 			Ratio:    bloatRatio,
 			Message:  fmt.Sprintf("%s: CompactStoragePlan reports %s reclaimable debt (%.2fx bloat ratio)", db.Target, formatBytesMiB(db.CompactReclaimableBytes), bloatRatio),
 		})
+	}
+	if len(db.Warnings) > 0 {
+		obs := time.Now().UTC().Format(time.RFC3339)
+		for i := range db.Warnings {
+			if db.Warnings[i].ObservedAt == "" {
+				db.Warnings[i].ObservedAt = obs
+			}
+		}
 	}
 }
 
