@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.snissn/treedb-repo-mcp",
   "title": "TreeDB Repo MCP",
-  "description": "Commit-pinned code search, AST call-graph & blast radius, GitHub history, and drift-checked memory.",
-  "version": "0.9.0",
+  "description": "Commit-pinned code & PDF/rich-doc search, AST call & citation graphs, GitHub history, agent memory.",
+  "version": "0.10.0",
   "websiteUrl": "https://treedb.dev/agents",
   "repository": {
     "url": "https://github.com/snissn/treedb-repo-mcp",
@@ -12,7 +12,7 @@
   },
   "_meta": {
     "io.modelcontextprotocol.registry/publisher-provided": {
-      "releaseTag": "v0.9.0",
+      "releaseTag": "v0.10.0",
       "installScript": "https://treedb.dev/install.sh",
       "llmsTxt": "https://treedb.dev/llms.txt",
       "stdioCommand": [

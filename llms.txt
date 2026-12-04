@@ -1,6 +1,6 @@
 # TreeDB & TreeDB for Agents (treedb.dev)
 
-> Compressed copy-on-write B+Tree engine (Memtable + Command WAL + Dictionary-ZSTD outer leaves + compressed secondary, lexical text, and HNSW vector indexes + multi-node Raft + Mongo gateway) and commit-exact Model Context Protocol (MCP) server for multi-repository code search, AST symbols, AST call graphs, GitHub history, and scoped code-linked agent memory.
+> Compressed copy-on-write B+Tree engine (Memtable + Command WAL + Dictionary-ZSTD outer leaves + compressed secondary, lexical text, and HNSW vector indexes + multi-node Raft + Mongo gateway) and commit-exact Model Context Protocol (MCP) server (`v0.10.0`) for multi-repository code search, local PDF & rich-document corpora, AST call & citation graphs, GitHub history, and scoped code-linked agent memory.
 
 ## Agent Self-Install Playbook (Run All 4 Steps — Do Not Skip Skills/Directive)
 
@@ -149,6 +149,27 @@ treedb-repo-mcp memory-serve --data-dir ~/.local/share/treedb-memory
 treedb-repo-mcp memory-serve --data-dir ~/.local/share/treedb-memory --http 127.0.0.1:7338
 ```
 
+### Local PDF & Rich Document Corpora (`--dir`, `--profile=docs`, Zero-Clone & HTTP `Range` Packs)
+
+Index any local folder of PDFs and rich documents (`.docx`, `.xlsx`, `.pptx`, `.html`/`.htm`, `.epub`, plus Markdown/LaTeX/code) without a `.git` repository. Passing `--dir` automatically enables `source_kind=corpus`, PDF extraction (pinned LiteParse `lit` + selective local GPU `LightOnOCR-3-0.8B` via managed `llama-server`, auto-sleeping to `0 MB` after `5m` idle; override via `--pdf-ocr=auto|all|off|cmd`), pure-Go rich-document extraction (zero external deps), figure/table caption anchor indexing in `doc_outlines`, and the TreeDB-native document citation graph (`doc_graph`):
+
+```sh
+# 1. Index a local document corpus
+treedb-repo-mcp sync --dir /path/to/docs --data-dir ~/.local/share/treedb-docs
+
+# 2. Serve with the lean --profile=docs MCP surface (< 6 KB tools/list)
+treedb-repo-mcp mcp --dir /path/to/docs --data-dir ~/.local/share/treedb-docs --profile=docs
+
+# 3. Export a portable physical pack + zero-server HTTP Range layout (meta archive + flat segments)
+treedb-repo-mcp pack --dir /path/to/docs --data-dir ~/.local/share/treedb-docs \
+  --out ./docs-pack --emit-remote-layout=true
+
+# 4. Publish ./docs-pack/ to any HTTP Range-capable static host (S3, R2, or GitHub Releases),
+#    e.g.: aws s3 sync ./docs-pack/ s3://my-bucket/docs-pack/
+#    Then query directly with zero clone & zero full segment download:
+treedb-repo-mcp mcp --pack https://my-bucket.s3.amazonaws.com/docs-pack/ --remote-range --profile=docs
+```
+
 ## Recommended Agent Directive (`AGENTS.md` / `CLAUDE.md` / `GEMINI.md`)
 
 `treedb-repo-mcp` automatically sends MCP protocol `instructions` during `initialize`. To make sure agents proactively choose TreeDB over slow recursive `grep`/`rg` scans or GitHub API pagination from turn 1, add this short block to your global or repo `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md`:
@@ -179,30 +200,35 @@ Persistent, namespace-scoped memory stored in TreeDB with automatic git drift de
 - `memory_recall`: Search active memories via BM25F (`query`), `namespace`, `kind`, `tag`, `linked_path`, `include_inactive`, `include_expired`, and optional `ref` (defaults to `HEAD`, failing closed if invalid). Automatically checks git drift against `ref` and flags `stale_code_warning: true` with `changed_paths` when linked files changed since `linked_commit_sha`.
 - `memory_invalidate`: Soft-delete a memory with an optional `reason` and `superseded_by` ID.
 
-## MCP Tools (22 Total)
+## MCP Tools (27 Total; Lean `--profile=code` & `--profile=docs` `< 6 KB`)
 
 | Tool | Purpose | Key Arguments |
 | --- | --- | --- |
-| `list_repos` | List registered repositories and live freshness/lag status | *(none)* |
+| `list_repos` | List registered repositories/corpora and live freshness/lag status | *(none)* |
 | `register_repo` | Dynamically mount any accessible GitHub repo (14d idle auto-evict) | `github_repo`, `pinned`, `added_by`, `wait_lexical_sec` |
 | `remove_repo` | Unmount an unpinned repository and optionally delete its local index | `repo`, `delete_data` |
 | `register_turn` | Report agent turn progress and files touched to `/dashboard` | `agent_id`, `session_id`, `repo`, `task_ref`, `status`, `summary`, `files_touched`, `next_action` |
-| `search` | Unified search across repo code/docs, issues, PRs, and comments | `query`, `repo`/`repos`, `ref`, `sources`, `mode`, `operator`, `fuzzy`, `response_mode`, `max_passage_runes`, `exclude_bots`, `top_k`, `explain` |
+| `search` | Unified search across repo code/docs, PDFs/rich docs, issues, PRs, and comments | `query`, `repo`/`repos`, `ref`, `sources`, `mode`, `operator`, `fuzzy`, `response_mode`, `max_passage_runes`, `author`, `page_min`/`max`, `exclude_bots`, `top_k`, `explain` |
 | `search_code` | Search chunked repository files with per-file collapse | `query`, `repo`/`repos`, `ref`, `top_dir`, `sub_dir`, `ext`, `lang`, `path`, `path_prefix`, `mode`, `response_mode`, `max_chunks_per_file`, `top_k` |
 | `search_github` | Search GitHub issues, PRs, reviews, and comments | `query`, `repo`/`repos`, `scope`, `state`, `author`, `exclude_bots`, `label`, `comment_kind`, `number_min`/`max`, `updated_after`/`before`, `top_k` |
-| `phrase_search` | Native Block-Max WAND exact phrase and proximity (`slop`) search | `phrase`, `repo`/`repos`, `ref`, `slop`, `collection`, `top_dir`, `ext`, `exclude_bots`, `state`, `top_k` |
+| `list_github_open` | List GitHub issues/PRs directly from TreeDB secondary indexes | `repo`/`repos`, `scope`, `state`, `label`, `author`, `exclude_bots`, `limit`, `max_age_sec` |
+| `phrase_search` | Native Block-Max WAND exact phrase and proximity (`slop`) search | `phrase`, `repo`/`repos`, `ref`, `slop`, `collection`, `top_dir`, `ext`, `author`, `page_min`/`max`, `exclude_bots`, `state`, `top_k` |
 | `find_symbol` | Pure-Go AST symbol-definition lookup (`go/parser` + `gotreesitter`) | `name`, `repo`/`repos`, `ref`, `kind`, `lang`, `top_dir`, `defs_only`, `include_body`, `top_k` |
 | `code_graph` | AST call-graph traversal: callers, callees, blast-radius/impact, call paths, one-shot summary | `symbol`, `target`, `repo`, `ref`, `path`, `mode`, `depth`, `include_body`, `include_tests`, `top_k` |
-| `get_file_context` | Fetch indexed chunks or exact `ref` lines for a file path | `path`, `repo`, `ref`, `chunk_ordinal`, `start_line`, `end_line` |
+| `doc_graph` | TreeDB-native document citation & cross-doc graph (arXiv/DOI/RFC/relative paths) | `mode` (`summary`/`citations`/`cited_by`/`path`), `path`, `target`, `target_path`, `depth`, `top_k`, `repo` |
+| `get_file_context` | Fetch indexed chunks, exact `ref` lines, O(1) doc outline/captions, page slices, or page PNG | `path`, `repo`, `ref`, `chunk_ordinal`, `start_line`, `end_line`, `outline`, `start_page`, `end_page`, `include_image` |
 | `get_github_thread` | Reconstruct an issue/PR body and chronological comments/reviews | `number`, `repo`, `exclude_bots`, `offset`, `limit` |
 | `memory_pack` | Cold-start token-budgeted active handoff + hybrid memories + 1-hop graph | `query`, `repo`, `branch`, `max_tokens`, `ref` |
 | `memory_handoff` | Save/update canonical active per-branch session handoff | `repo`, `branch`, `summary`, `completed`, `next_steps`, `linked_paths` |
-| `memory_retain` | Persist a bi-temporal code-linked agent memory with secret-scanning gate | `body`, `repo`, `namespace`, `kind`, `title`, `tags`, `linked_paths`, `linked_symbols`, `entities`, `relations`, `linked_commit_sha`, `ttl_seconds`, `supersedes_id` |
-| `memory_recall` | Hybrid BM25F+vector + 1-2 hop graph memory recall with git drift check | `query`, `repo`/`repos`, `ref`, `as_of`, `graph_hops`, `namespace`, `kind`, `tag`, `linked_path`, `top_k`, `include_inactive`, `include_expired` |
+| `memory_retain` | Persist a bi-temporal code/doc-linked agent memory with secret-scanning gate | `body`, `repo`, `namespace`, `kind`, `title`, `tags`, `linked_paths`, `linked_symbols`, `entities`, `relations`, `linked_commit_sha`, `ttl_seconds`, `supersedes_id` |
+| `memory_recall` | Hybrid BM25F+vector + 1-2 hop graph memory recall with git/doc SHA-256 drift check | `query`, `repo`/`repos`, `ref`, `as_of`, `graph_hops`, `namespace`, `kind`, `tag`, `linked_path`, `top_k`, `include_inactive`, `include_expired` |
 | `memory_link` | Create typed edges between memories, entities, paths, or symbols | `repo`, `src`, `relation`, `dst`, `memory_id` |
 | `memory_graph` | Traverse 1-2 hop embedded `memory_edges` graph (<1ms) | `repo`, `seed`, `hops`, `relation`, `direction`, `limit` |
 | `memory_consolidate` | Deterministic duplicate cleanup, stale decay, and turn promotion preview | `repo`, `dry_run`, `promote_turns` |
 | `memory_invalidate` | Soft-invalidate an outdated or superseded agent memory | `id`, `repo`, `reason`, `superseded_by` |
+| `agent_activity` | Publish heartbeat or inspect active multi-agent claims and recent turns | `agent_id`, `session_id`, `repo`, `branch`, `task_ref`, `status`, `since_minutes`, `heartbeat` |
+| `agent_message` | Send/poll scoped peer-agent coordination messages | `action`, `from_agent_id`, `to_agent_id`, `subject`, `body`, `repo`, `task_ref`, `thread_id`, `ttl_sec` |
+| `agent_lease` | Acquire/renew/release advisory path or task heartbeat leases | `action`, `resource`, `repo`, `agent_id`, `session_id`, `lease_id`, `owned_paths`, `ttl_sec` |
 | `sync_now` | Trigger immediate incremental repo sync, GitHub sync, or maintenance | `target_repo`, `repo`, `github`, `maintain` |
 | `status` | Report HEAD vs indexed HEAD, lag, watcher telemetry, and TreeDB stats | `repo` |
 
