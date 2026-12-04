@@ -34,6 +34,7 @@ type commonFlags struct {
 	repoDir             string
 	sourceKind          string
 	indexPDFs           optionalBoolFlag
+	indexRichDocs       optionalBoolFlag
 	maxDocBytes         int64
 	pdfExtractor        string
 	pdfOCR              string
@@ -86,6 +87,7 @@ func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.repoDir, "dir", ".", "Alias for --repo (local git repository or document corpus directory)")
 	fs.StringVar(&f.sourceKind, "source-kind", "", "Source kind (auto, git_repo, or corpus)")
 	fs.Var(&f.indexPDFs, "index-pdfs", "Enable or disable PDF indexing (default: false for git_repo, true for corpus)")
+	fs.Var(&f.indexRichDocs, "index-rich-docs", "Enable or disable pure-Go rich document indexing (.docx, .xlsx, .pptx, .html/.htm, .epub; default: false for git_repo, true for corpus)")
 	fs.Int64Var(&f.maxDocBytes, "max-doc-bytes", config.DefaultMaxDocBytes, "Maximum single PDF/document file size in bytes")
 	fs.StringVar(&f.pdfExtractor, "pdf-extractor", "", "PDF extractor backend (auto, liteparse, pdftotext, or off)")
 	fs.StringVar(&f.pdfOCR, "pdf-ocr", "", "PDF OCR mode (auto, all, off, or cmd)")
@@ -224,6 +226,10 @@ func (f commonFlags) toConfig() (config.Config, error) {
 		cfg.SetIndexPDFs(f.indexPDFs.val)
 	}
 	cfg.IndexPDFs = cfg.EffectiveIndexPDFs()
+	if f.indexRichDocs.set {
+		cfg.SetIndexRichDocs(f.indexRichDocs.val)
+	}
+	cfg.IndexRichDocs = cfg.EffectiveIndexRichDocs()
 	if f.maxDocBytes > 0 {
 		cfg.MaxDocBytes = f.maxDocBytes
 	}
@@ -307,7 +313,11 @@ func (f commonFlags) daemonAutoStartArgs(cfg config.Config) []string {
 	if cfg.IndexPDFsOverride != nil {
 		args = append(args, "--index-pdfs="+strconv.FormatBool(*cfg.IndexPDFsOverride))
 	}
+	if cfg.IndexRichDocsOverride != nil {
+		args = append(args, "--index-rich-docs="+strconv.FormatBool(*cfg.IndexRichDocsOverride))
+	}
 	if cfg.EffectiveIndexPDFs() ||
+		cfg.EffectiveIndexRichDocs() ||
 		cfg.EffectiveMaxDocBytes() != config.DefaultMaxDocBytes ||
 		cfg.EffectivePDFMaxPages() != config.DefaultPDFMaxPages ||
 		cfg.EffectivePDFChunkSizeRunes() != config.DefaultPDFChunkSizeRunes ||

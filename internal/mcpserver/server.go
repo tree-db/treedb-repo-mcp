@@ -1644,7 +1644,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if params.StartPage > 0 && params.EndPage > 0 && params.EndPage < params.StartPage {
 			return errToolResult(fmt.Sprintf("end_page (%d) must be >= start_page (%d)", params.EndPage, params.StartPage))
 		}
-		isPDFReq := isPDFPath(params.Path) || params.Outline || params.StartPage > 0 || params.EndPage > 0 || params.IncludeImage
+		isDocReq := isPDFPath(params.Path) || params.Outline || params.StartPage > 0 || params.EndPage > 0 || params.IncludeImage || target.Engine.HasDocOutline(params.Path)
 		if params.IncludeImage && (params.StartPage > 0 || params.EndPage > 0) {
 			imgStart := params.StartPage
 			if imgStart == 0 {
@@ -1663,7 +1663,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			ordinal = *params.ChunkOrdinal
 		}
 		sl, el := params.StartLine, params.EndLine
-		if !isPDFReq && ordinal < 0 && !params.Full {
+		if !isDocReq && ordinal < 0 && !params.Full {
 			if sl == 0 && el == 0 {
 				sl, el = 1, 120
 			} else if sl > 0 && (el == 0 || el-sl > 120) {
@@ -1699,7 +1699,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		var imgBlocks []toolContent
 		if ctxResp.Status == "indexed" {
 			if !isPDFPath(ctxResp.Path) {
-				ctxResp.Notes = append(ctxResp.Notes, "include_image skipped: path is not a PDF")
+				ctxResp.Notes = append(ctxResp.Notes, "include_image is only supported for PDF documents (path is not a PDF)")
 			} else {
 				renderPages := resolveIncludeImagePages(params.StartPage, params.EndPage, ctxResp.StartPage, ctxResp.EndPage, ctxResp.PageCount)
 				if len(renderPages) > maxIncludeImagePages {
@@ -2688,6 +2688,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"include_extensions": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"source_kind":        map[string]any{"type": "string", "enum": []string{"git_repo", "corpus"}},
 					"index_pdfs":         map[string]any{"type": "boolean"},
+					"index_rich_docs":    map[string]any{"type": "boolean"},
 					"max_doc_bytes":      map[string]any{"type": "integer"},
 					"pdf_ocr":            map[string]any{"type": "string", "enum": []string{"auto", "all", "off"}},
 					"pinned":             map[string]any{"type": "boolean"},

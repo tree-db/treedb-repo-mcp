@@ -138,10 +138,11 @@ func (e *Engine) listCodeFiles(ctx context.Context, opts CodeOptions, start time
 				return Response{}, ovErr
 			}
 			if hasPDFMetaFilter && !ov.isFastPath() {
-				if pdfPath, hasChangedPDF := ov.firstChangedPDF(); hasChangedPDF {
+				includeHTML := e.store != nil && e.store.Config().EffectiveIndexRichDocs()
+				if docPath, hasChangedDoc := ov.firstChangedStructuredDoc(includeHTML); hasChangedDoc {
 					return Response{}, fmt.Errorf(
-						"commit-pinned ref failed closed: pdf page/author filters cannot be served for ref %q because PDF %q changed relative to indexed commit %s",
-						strings.TrimSpace(opts.Ref), pdfPath, ov.BaseSHA,
+						"commit-pinned ref failed closed: page/author filters cannot be served for ref %q because document %q changed relative to indexed commit %s",
+						strings.TrimSpace(opts.Ref), docPath, ov.BaseSHA,
 					)
 				}
 			}

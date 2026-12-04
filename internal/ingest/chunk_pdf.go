@@ -187,18 +187,24 @@ type pdfPageSpan struct {
 	firstBBox *extract.BBox
 }
 
-// ChunkExtractedPDF builds Small-to-Big page- and outline-aware chunks for an
-// extracted PDF document:
+// ChunkExtractedPDF is a thin compatibility wrapper over ChunkStructuredDocument
+// for extracted PDF documents.
+func ChunkExtractedPDF(parentID, normPath string, doc *extract.ExtractedDoc, cfg config.Config) (*PDFChunkResult, error) {
+	return ChunkStructuredDocument(parentID, normPath, doc, cfg)
+}
+
+// ChunkStructuredDocument builds Small-to-Big page- and outline-aware chunks for
+// any extracted structured document (PDF, DOCX, XLSX, PPTX, HTML, EPUB):
 //   - concatenates normalized pages while tracking exact byte/line spans
 //   - hard-breaks on # / ## / ### Markdown headings so sections stay focused
 //   - uses PDFChunkSizeRunes (default 1500) / PDFChunkOverlapRunes (default 220)
 //   - protects display math ($$...$$, \[...\]), fenced code, HTML tables, and pipe tables
 //   - repeats table headers when splitting oversized tables
 //   - maps each chunk to exact [StartPage, EndPage] via binary search over page byte offsets
-//   - merges PDF TOC bookmarks + in-page headings into unified breadcrumbs
+//   - merges document outline nodes + in-page headings into unified breadcrumbs
 //   - tags References / Bibliography chunks with IsReferences=true
 //   - builds contextual EmbedText with flattened HTML tables while preserving clean body
-func ChunkExtractedPDF(parentID, normPath string, doc *extract.ExtractedDoc, cfg config.Config) (*PDFChunkResult, error) {
+func ChunkStructuredDocument(parentID, normPath string, doc *extract.ExtractedDoc, cfg config.Config) (*PDFChunkResult, error) {
 	if err := chunking.ValidateParentID(parentID); err != nil {
 		return nil, err
 	}

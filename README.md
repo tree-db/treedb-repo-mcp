@@ -17,7 +17,7 @@ Commit-exact local code search, pure-Go AST symbols & call-graph/blast-radius (`
 - **Code-linked agent memory & multi-agent coordination (`agent_memories`, `agent_leases`, `agent_messages`):** Persist namespace-scoped decisions, handoffs, and entity graphs (`memory_pack`, `memory_retain`, `memory_recall`, `memory_handoff`, `memory_graph`, `memory_invalidate`) with a fail-closed secret-scanning gate and automatic `stale_code_warning` flags when linked files change — plus canonical repo-alias normalization, compact peer discovery (`agent_activity`), session-bound unified inbox & `GET /mcp` Streamable HTTP SSE push (`agent_message`), optional cooperative heartbeat leases with `lease_id`-only ops, path-overlap checks, audited overrides, and automatic semantic overlap warnings on vector-enabled repos (`agent_lease`, `register_turn`), and an embedded web `/dashboard` UI (in both multi-repo `daemon --http` and standalone `memory-serve --http`).
 - **Multi-repo control plane (`repos.toml`):** Watch and query multiple repositories under one multiplexed daemon (`repo add`, `repos status`, cross-repo fan-out, safe `--git-poll` fast-forwards, incremental GitHub GraphQL sync with bot filtering, and automatic physical release-pack hydration on `register_repo`).
 - **Zero-clone physical release packs (CI publish → instant MCP):** Publish verified, SHA-versioned physical TreeDB packs (`.tar.zst` + manifest + `.sha256`) from GitHub Actions via [`action.yml`](action.yml) and query any repo with zero `git clone` (`treedb-repo-mcp mcp --pack owner/repo --refresh-interval 60s`, `query --pack`, `fetch`, `cache`). See [`docs/ci-indexing.md`](docs/ci-indexing.md).
-- **Local PDF & document corpora (`--dir`, `--profile=docs`):** Index non-git PDF folders (or opt into PDFs inside git repos via `--index-pdfs`) with auto-provisioned LiteParse (`lit` `crates-v2.21.5`) + selective local `LightOnOCR-3-0.8B` OCR, page/outline/image MCP reads, SHA-256 `[STALE_DOC_DRIFT]` page anchors (`paper.pdf#p4`), and zero-clone portable PDF packs.
+- **Local PDF & rich document corpora (`--dir`, `--profile=docs`):** Index non-git folders of PDFs and rich office/web/ebook formats (`.docx`, `.xlsx`, `.pptx`, `.html`/`.htm`, `.epub` via pure-Go zero-dependency extractors; opt in on git repos via `--index-pdfs` / `--index-rich-docs`), with auto-provisioned LiteParse (`lit` `crates-v2.21.5`) + selective local `LightOnOCR-3-0.8B` OCR for PDFs, O(1) outline & page/sheet/slide MCP reads, SHA-256 `[STALE_DOC_DRIFT]` page anchors (`paper.pdf#p4`), and zero-clone portable packs.
 - **Optional semantic vector & hybrid RRF search:** Plug in any OpenAI-compatible `/v1/embeddings` endpoint (Ollama, vLLM, TEI, llama.cpp, OpenAI) for quantized `scalar_u8` + FP32 rerank hybrid retrieval.
 
 ## Install
@@ -116,23 +116,23 @@ By default the daemon polls the checked-out branch's upstream remote every `60s`
 
 ### Local PDF & Document Corpora
 
-Index any local folder of PDFs (research papers, RFCs, manuals) without a `.git` repository — passing `--dir /path/to/pdfs` automatically detects `source_kind=corpus`, enables PDF indexing (`1500/220` Small-to-Big page-aware chunks + `is_references` down-weighting; see [`benchmarks/pdf-retrieval/RESULTS.md`](benchmarks/pdf-retrieval/RESULTS.md)), and skips GitHub polling. On git repositories, pass `--index-pdfs` to opt in, or declare corpora in `repos.toml` using the `[[sources]]` alias:
+Index any local folder of PDFs and rich documents (`.docx`, `.xlsx`, `.pptx`, `.html`/`.htm`, `.epub`, plus Markdown/code) without a `.git` repository — passing `--dir /path/to/docs` automatically detects `source_kind=corpus`, enables PDF indexing and pure-Go rich-document extraction (`1500/220` Small-to-Big page/sheet/slide-aware chunks + `doc_outlines` + `is_references` down-weighting; see [`benchmarks/pdf-retrieval/RESULTS.md`](benchmarks/pdf-retrieval/RESULTS.md)), and skips GitHub polling. On git repositories, pass `--index-pdfs` and/or `--index-rich-docs` to opt in without re-indexing code files, or declare corpora in `repos.toml` using the `[[sources]]` alias:
 
 - **Minimal 2-piece extraction stack:** Auto-provisions pinned LiteParse (`lit` `crates-v2.21.5`, SHA-256 verified, windowed 32-page `--no-ocr` extraction + `is-complex` triage) and routes only flagged complex/scanned pages to selective local GPU OCR (**`LightOnOCR-3-0.8B`** via managed `llama-server`, auto-sleeping to `0 MB` after `5m` idle). Control OCR with `--pdf-ocr=auto|all|off|cmd` or plug in a zero-VRAM external CLI via `--pdf-ocr-cmd` (local CLI flags or local `repos.toml` only — blocked on remote MCP / Dashboard `register_repo` for security; supports `{{image}}`/`{image}` and `{{page}}`/`{page}` placeholders inside an isolated temp dir with `TREEDB_PDF_OCR_CHILD=1` recursion guard).
 - **Lean MCP doc surface (`--profile=docs`):** Exposes a compact `tools/list` (`< 4 KB` single-repo / `< 6 KB` multi-repo: `search`, `phrase_search`, `get_file_context`, `list_repos`, `status`, plus `register_repo` in multi-repo mode) with `author` / `page_min` / `page_max` filters, O(1) outline & page-range reads (`get_file_context` `outline=true`, `start_page`, `end_page`), on-demand page PNG rendering (`include_image=true`, failing closed to text + diagnostic note when raw PDFs are absent), and non-git SHA-256 `[STALE_DOC_DRIFT]` memory anchors (`paper.pdf#p4` / `paper.pdf#page=12`).
 - **Zero-clone portable & zero-server HTTP Range PDF packs:** Pack a PDF corpus into a single verified `.tar.zst` physical TreeDB snapshot—or emit a static HTTP/S3/R2 remote-range layout (`--emit-remote-layout=true`) so clients download only the tiny `treedb-index-meta-*.tar.zst` metadata archive and fetch `.log`/`.tca` blocks on demand via HTTP `Range` requests (with `0` local segment files and `0` HTTP Range requests on warm cached repeats):
 
 ```bash
-# 1. Index a local PDF directory (auto-detects source_kind=corpus, index_pdfs=true)
-treedb-repo-mcp sync --dir /path/to/pdfs --data-dir /path/to/treedb-papers-data
+# 1. Index a local document directory (auto-detects source_kind=corpus, index_pdfs=true, index_rich_docs=true)
+treedb-repo-mcp sync --dir /path/to/docs --data-dir /path/to/treedb-docs-data
 
 # 2. Serve with the lean docs MCP profile (stdio, or `daemon --dir ... --http 127.0.0.1:7337 --profile=docs`)
-treedb-repo-mcp mcp --dir /path/to/pdfs --data-dir /path/to/treedb-papers-data --profile=docs
+treedb-repo-mcp mcp --dir /path/to/docs --data-dir /path/to/treedb-docs-data --profile=docs
 
-# 3. Optional: override OCR mode (auto | all | off | cmd) or opt into PDFs on a git repo
-treedb-repo-mcp sync --dir /path/to/pdfs --pdf-ocr off
-treedb-repo-mcp sync --dir /path/to/pdfs --pdf-ocr cmd --pdf-ocr-cmd "my-ocr-cli {{image}} --page {{page}}"
-treedb-repo-mcp sync --repo /path/to/git-repo --index-pdfs
+# 3. Optional: override OCR mode (auto | all | off | cmd) or opt into PDFs/rich docs on a git repo
+treedb-repo-mcp sync --dir /path/to/docs --pdf-ocr off
+treedb-repo-mcp sync --dir /path/to/docs --pdf-ocr cmd --pdf-ocr-cmd "my-ocr-cli {{image}} --page {{page}}"
+treedb-repo-mcp sync --repo /path/to/git-repo --index-pdfs --index-rich-docs
 
 # 4. Build, verify, and serve a zero-clone portable PDF pack (works after raw PDFs are removed)
 treedb-repo-mcp pack --dir /path/to/pdfs --sync --out /tmp/papers-pack

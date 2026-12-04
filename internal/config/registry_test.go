@@ -686,3 +686,84 @@ pdf_ocr_cmd = "custom-ocr {{image}} {{page}}"
 		t.Fatalf("expected inferred pdf_ocr=cmd, got %+v", resInfer[0].Config)
 	}
 }
+
+func TestRichDocRegistryTOMLAndJSONRoundTrip(t *testing.T) {
+	tmp := t.TempDir()
+	gitDir := filepath.Join(tmp, "gitrepo")
+	docsDir := filepath.Join(tmp, "corpus")
+	if err := os.MkdirAll(filepath.Join(gitDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(docsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tomlSrc := `
+[defaults]
+index_rich_docs = true
+
+[[repos]]
+name = "code-with-rich"
+path = "` + gitDir + `"
+data_dir = "` + filepath.Join(tmp, "d1") + `"
+
+[[sources]]
+name = "corpus-no-rich"
+path = "` + docsDir + `"
+data_dir = "` + filepath.Join(tmp, "d2") + `"
+source_kind = "corpus"
+index_rich_docs = false
+`
+	tomlPath := filepath.Join(tmp, "repos.toml")
+	if err := os.WriteFile(tomlPath, []byte(tomlSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := LoadRegistry(tomlPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry TOML: %v", err)
+	}
+	resolved, _, _, err := ResolveRepoConfigs(reg, tomlPath)
+	if err != nil || len(resolved) != 2 {
+		t.Fatalf("ResolveRepoConfigs: err=%v len=%d", err, len(resolved))
+	}
+	if !resolved[0].Config.EffectiveIndexRichDocs() {
+		t.Fatalf("expected code-with-rich to inherit index_rich_docs=true from [defaults]")
+	}
+	if resolved[1].Config.EffectiveIndexRichDocs() {
+		t.Fatalf("expected corpus-no-rich to override index_rich_docs=false")
+	}
+
+	// FormatRegistryTOML + SaveRegistry round-trip preserves index_rich_docs.
+	formatted := FormatRegistryTOML(reg)
+	if !strings.Contains(formatted, "index_rich_docs = true") || !strings.Contains(formatted, "index_rich_docs = false") {
+		t.Fatalf("FormatRegistryTOML missing index_rich_docs:\n%s", formatted)
+	}
+	resaved := filepath.Join(tmp, "resaved.toml")
+	if err := SaveRegistry(resaved, reg); err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+	reg2, err := LoadRegistry(resaved)
+	if err != nil {
+		t.Fatalf("LoadRegistry resaved: %v", err)
+	}
+	if reg2.Defaults.IndexRichDocs == nil || !*reg2.Defaults.IndexRichDocs {
+		t.Fatalf("resaved defaults lost index_rich_docs=true: %+v", reg2.Defaults)
+	}
+	if reg2.Repos[1].IndexRichDocs == nil || *reg2.Repos[1].IndexRichDocs {
+		t.Fatalf("resaved repo[1] lost index_rich_docs=false: %+v", reg2.Repos[1])
+	}
+
+	// JSON registry round-trip preserves index_rich_docs.
+	jsonPath := filepath.Join(tmp, "repos.json")
+	if err := SaveRegistry(jsonPath, reg); err != nil {
+		t.Fatalf("SaveRegistry JSON: %v", err)
+	}
+	regJSON, err := LoadRegistry(jsonPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry JSON: %v", err)
+	}
+	if regJSON.Defaults.IndexRichDocs == nil || !*regJSON.Defaults.IndexRichDocs ||
+		regJSON.Repos[1].IndexRichDocs == nil || *regJSON.Repos[1].IndexRichDocs {
+		t.Fatalf("JSON round-trip lost index_rich_docs: %+v", regJSON)
+	}
+}

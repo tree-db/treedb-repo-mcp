@@ -139,6 +139,7 @@ type RepoSettings struct {
 	DurabilityProfile    string           `json:"durability_profile,omitempty"`
 	SourceKind           string           `json:"source_kind,omitempty"`
 	IndexPDFs            *bool            `json:"index_pdfs,omitempty"`
+	IndexRichDocs        *bool            `json:"index_rich_docs,omitempty"`
 	MaxDocBytes          int64            `json:"max_doc_bytes,omitempty"`
 	PDFExtractor         string           `json:"pdf_extractor,omitempty"`
 	PDFOCR               string           `json:"pdf_ocr,omitempty"`
@@ -353,6 +354,8 @@ func decodeRepoSettingsField(s *RepoSettings, key, val []byte, dt jsonparser.Val
 		s.SourceKind, err = jsoncodec.String(val, dt, scratch)
 	case "index_pdfs":
 		s.IndexPDFs, err = jsoncodec.BoolPtr(val, dt)
+	case "index_rich_docs":
+		s.IndexRichDocs, err = jsoncodec.BoolPtr(val, dt)
 	case "max_doc_bytes":
 		s.MaxDocBytes, err = jsoncodec.Int64(val, dt)
 	case "pdf_extractor":
@@ -554,6 +557,7 @@ func ResolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry) (NamedRepoConfi
 		return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
 	}
 	cfg.IndexPDFs = cfg.EffectiveIndexPDFs()
+	cfg.IndexRichDocs = cfg.EffectiveIndexRichDocs()
 	if err := cfg.ValidateGitPoll(); err != nil {
 		return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
 	}
@@ -773,6 +777,9 @@ func applyRepoSettings(cfg *Config, s RepoSettings) error {
 	}
 	if s.IndexPDFs != nil {
 		cfg.SetIndexPDFs(*s.IndexPDFs)
+	}
+	if s.IndexRichDocs != nil {
+		cfg.SetIndexRichDocs(*s.IndexRichDocs)
 	}
 	if s.MaxDocBytes < 0 {
 		return fmt.Errorf("max_doc_bytes must be >= 0, got %d", s.MaxDocBytes)
@@ -1304,6 +1311,12 @@ func setSettingsTOMLKey(s *RepoSettings, key, valRaw string) error {
 			return fmt.Errorf("%s: %w", key, err)
 		}
 		s.IndexPDFs = &v
+	case "index_rich_docs":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.IndexRichDocs = &v
 	case "max_doc_bytes":
 		v, err := parseTOMLInt64(valRaw)
 		if err != nil {
@@ -1720,6 +1733,7 @@ func hasAnySettings(s RepoSettings) bool {
 		strings.TrimSpace(s.DurabilityProfile) != "" ||
 		strings.TrimSpace(s.SourceKind) != "" ||
 		s.IndexPDFs != nil ||
+		s.IndexRichDocs != nil ||
 		s.MaxDocBytes > 0 ||
 		strings.TrimSpace(s.PDFExtractor) != "" ||
 		strings.TrimSpace(s.PDFOCR) != "" ||
@@ -1785,6 +1799,9 @@ func writeSettingsTOML(b *strings.Builder, s RepoSettings) {
 	}
 	if s.IndexPDFs != nil {
 		fmt.Fprintf(b, "index_pdfs = %t\n", *s.IndexPDFs)
+	}
+	if s.IndexRichDocs != nil {
+		fmt.Fprintf(b, "index_rich_docs = %t\n", *s.IndexRichDocs)
 	}
 	if s.MaxDocBytes > 0 {
 		fmt.Fprintf(b, "max_doc_bytes = %d\n", s.MaxDocBytes)

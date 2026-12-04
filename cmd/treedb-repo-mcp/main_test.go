@@ -698,3 +698,62 @@ func TestPDFOCRCLIFlagsAndDaemonAutoStartArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestRichDocCLIFlagsAndAutoStartPropagation(t *testing.T) {
+	corpusDir := t.TempDir()
+	gitDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(gitDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Non-git corpus auto-enables EffectiveIndexRichDocs()=true.
+	fs1 := flag.NewFlagSet("sync", flag.ContinueOnError)
+	var cf1 commonFlags
+	bindCommonFlags(fs1, &cf1)
+	if err := fs1.Parse([]string{"--dir", corpusDir}); err != nil {
+		t.Fatalf("parse corpus: %v", err)
+	}
+	cfg1, err := cf1.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig corpus: %v", err)
+	}
+	if !cfg1.EffectiveIndexRichDocs() {
+		t.Fatalf("expected corpus EffectiveIndexRichDocs=true")
+	}
+
+	// 2. Explicit --index-rich-docs=false on corpus overrides and propagates.
+	fs2 := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	var cf2 commonFlags
+	bindCommonFlags(fs2, &cf2)
+	if err := fs2.Parse([]string{"--dir", corpusDir, "--index-rich-docs=false"}); err != nil {
+		t.Fatalf("parse index-rich-docs=false: %v", err)
+	}
+	cfg2, err := cf2.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig index-rich-docs=false: %v", err)
+	}
+	if cfg2.EffectiveIndexRichDocs() {
+		t.Fatalf("expected EffectiveIndexRichDocs=false")
+	}
+	if !slices.Contains(cf2.daemonAutoStartArgs(cfg2), "--index-rich-docs=false") {
+		t.Fatalf("expected --index-rich-docs=false in daemonAutoStartArgs: %v", cf2.daemonAutoStartArgs(cfg2))
+	}
+
+	// 3. Explicit --index-rich-docs on git repo enables and propagates.
+	fs3 := flag.NewFlagSet("pack", flag.ContinueOnError)
+	var cf3 commonFlags
+	bindCommonFlags(fs3, &cf3)
+	if err := fs3.Parse([]string{"--repo", gitDir, "--index-rich-docs"}); err != nil {
+		t.Fatalf("parse git + index-rich-docs: %v", err)
+	}
+	cfg3, err := cf3.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig git + index-rich-docs: %v", err)
+	}
+	if !cfg3.EffectiveIndexRichDocs() {
+		t.Fatalf("expected git_repo EffectiveIndexRichDocs=true with --index-rich-docs")
+	}
+	if !slices.Contains(cf3.daemonAutoStartArgs(cfg3), "--index-rich-docs=true") {
+		t.Fatalf("expected --index-rich-docs=true in daemonAutoStartArgs: %v", cf3.daemonAutoStartArgs(cfg3))
+	}
+}

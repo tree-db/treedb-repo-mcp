@@ -134,13 +134,16 @@ Streamable HTTP transport details:
 
 ## 7. Local PDF & Document Corpora (`--profile=docs` & `--pack`)
 
-Use `--profile=docs` to expose a lean document-focused MCP tool surface (`< 4 KB` single-repo / `< 6 KB` multi-repo `tools/list`: `search`, `phrase_search`, `get_file_context`, `list_repos`, `status`, plus `register_repo` in multi-repo mode) with PDF page/outline/image reads and `author` / `page_min` / `page_max` filters.
+Use `--profile=docs` to expose a lean document-focused MCP tool surface (`< 4 KB` single-repo / `< 6 KB` multi-repo `tools/list`: `search`, `phrase_search`, `get_file_context`, `list_repos`, `status`, plus `register_repo` in multi-repo mode) with O(1) outline & page/sheet/slide reads across PDFs and pure-Go rich documents (`.docx`, `.xlsx`, `.pptx`, `.html`/`.htm`, `.epub`), PDF-only `include_image=true` rendering, and `author` / `page_min` / `page_max` filters.
 
-### Index or Pack a Local PDF Directory
+### Index or Pack a Local Document Directory
 
 ```sh
-# Index a non-git PDF directory (auto-detects source_kind=corpus, index_pdfs=true)
-treedb-repo-mcp sync --dir /path/to/pdfs --data-dir /path/to/treedb-papers-data
+# Index a non-git document directory (auto-detects source_kind=corpus, index_pdfs=true, index_rich_docs=true)
+treedb-repo-mcp sync --dir /path/to/docs --data-dir /path/to/treedb-papers-data
+
+# Opt into rich docs (.docx, .xlsx, .pptx, .html/.htm, .epub) on a git repository
+treedb-repo-mcp sync --repo /path/to/git-repo --index-rich-docs
 
 # Or build and verify a zero-clone portable PDF pack (serve without raw PDFs)
 treedb-repo-mcp pack --dir /path/to/pdfs --sync --out /tmp/papers-pack

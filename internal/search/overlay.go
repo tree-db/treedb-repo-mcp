@@ -89,16 +89,18 @@ func (o *commitOverlay) isFastPath() bool {
 	return o == nil || len(o.MaskedPaths) == 0
 }
 
-// firstChangedPDF returns the first lexicographically sorted `.pdf` path that
-// was added, modified, or renamed-in relative to the indexed base commit.
-// Pure deletions are excluded because base-result masking already removes them.
-func (o *commitOverlay) firstChangedPDF() (string, bool) {
+// firstChangedStructuredDoc returns the first lexicographically sorted PDF or
+// rich-document path (.pdf, .docx, .xlsx, .pptx, .epub, plus .html/.htm when
+// includeHTML is true) that was added, modified, or renamed-in relative to the
+// indexed base commit. Pure deletions are excluded because base-result masking
+// already removes them.
+func (o *commitOverlay) firstChangedStructuredDoc(includeHTML bool) (string, bool) {
 	if o == nil || len(o.MaskedPaths) == 0 {
 		return "", false
 	}
 	var changed string
 	for p := range o.MaskedPaths {
-		if !isPDFPath(p) {
+		if !isPDFPath(p) && !isRichDocBinaryPath(p) && !(includeHTML && isHTMLDocPath(p)) {
 			continue
 		}
 		if f, ok := o.Files[p]; ok && f != nil && f.Status == "deleted" {

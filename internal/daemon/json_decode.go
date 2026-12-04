@@ -99,6 +99,8 @@ func DecodeRegisterRepoRequest(data []byte, req *RegisterRepoRequest) error {
 			req.SourceKind, err = jsoncodec.String(val, dt, &scratch)
 		case "index_pdfs":
 			req.IndexPDFs, err = jsoncodec.BoolPtr(val, dt)
+		case "index_rich_docs":
+			req.IndexRichDocs, err = jsoncodec.BoolPtr(val, dt)
 		case "max_doc_bytes":
 			req.MaxDocBytes, err = jsoncodec.Int64(val, dt)
 		case "pdf_ocr":

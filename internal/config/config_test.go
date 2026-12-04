@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -385,5 +386,101 @@ func TestPDFOCRConfigAndRegistrySettings(t *testing.T) {
 		if err := okCfg.ValidatePDFOCR(); err != nil {
 			t.Fatalf("ValidatePDFOCR(%+v) unexpected error: %v", okCfg, err)
 		}
+	}
+}
+
+func TestRichDocConfigDefaultsOverridesAndClassification(t *testing.T) {
+	gitDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(gitDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	corpusDir := t.TempDir()
+
+	gitCfg, err := DefaultConfig(gitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gitCfg.EffectiveIndexRichDocs() {
+		t.Fatalf("expected git_repo EffectiveIndexRichDocs=false by default")
+	}
+	baseFP := gitCfg.ChunkConfigFingerprint()
+	baseRichFP := gitCfg.RichDocExtractConfigFingerprint()
+	if !strings.HasPrefix(baseRichFP, "richdoc:v1:") {
+		t.Fatalf("RichDocExtractConfigFingerprint = %q, want richdoc:v1:* prefix", baseRichFP)
+	}
+	// Changing page/byte/chunk settings updates RichDocExtractConfigFingerprint without touching ChunkConfigFingerprint.
+	cfgPages := gitCfg
+	cfgPages.PDFMaxPages = 100
+	if cfgPages.RichDocExtractConfigFingerprint() == baseRichFP || cfgPages.ChunkConfigFingerprint() != baseFP {
+		t.Fatalf("PDFMaxPages should change RichDocExtractConfigFingerprint only")
+	}
+	cfgBytes := gitCfg
+	cfgBytes.PDFMaxExtractedBytes = 1 << 20
+	if cfgBytes.RichDocExtractConfigFingerprint() == baseRichFP || cfgBytes.ChunkConfigFingerprint() != baseFP {
+		t.Fatalf("PDFMaxExtractedBytes should change RichDocExtractConfigFingerprint only")
+	}
+	cfgChunk := gitCfg
+	cfgChunk.PDFChunkSizeRunes = 900
+	if cfgChunk.RichDocExtractConfigFingerprint() == baseRichFP || cfgChunk.ChunkConfigFingerprint() != baseFP {
+		t.Fatalf("PDFChunkSizeRunes should change RichDocExtractConfigFingerprint only")
+	}
+	cfgOverlap := gitCfg
+	cfgOverlap.PDFChunkOverlapRunes = 100
+	if cfgOverlap.RichDocExtractConfigFingerprint() == baseRichFP || cfgOverlap.ChunkConfigFingerprint() != baseFP {
+		t.Fatalf("PDFChunkOverlapRunes should change RichDocExtractConfigFingerprint only")
+	}
+	for _, p := range []string{"a.docx", "b.xlsx", "c.pptx", "d.epub"} {
+		if _, _, ok, _ := gitCfg.ClassifyRepoFile(p); ok {
+			t.Fatalf("expected %s excluded when EffectiveIndexRichDocs=false", p)
+		}
+	}
+	if ext, lang, ok, _ := gitCfg.ClassifyRepoFile("index.html"); !ok || ext != "html" || lang != "html" {
+		t.Fatalf("expected index.html always included as html, got ext=%q lang=%q ok=%v", ext, lang, ok)
+	}
+
+	// Enabling IndexRichDocs on git_repo enables rich doc extensions WITHOUT changing ChunkConfigFingerprint!
+	gitCfg.SetIndexRichDocs(true)
+	if !gitCfg.EffectiveIndexRichDocs() {
+		t.Fatalf("expected EffectiveIndexRichDocs=true after SetIndexRichDocs(true)")
+	}
+	if got := gitCfg.ChunkConfigFingerprint(); got != baseFP {
+		t.Fatalf("ChunkConfigFingerprint MUST NOT change when toggling IndexRichDocs: base=%q got=%q", baseFP, got)
+	}
+	for rel, wantLang := range map[string]string{
+		"docs/spec.docx":  "docx",
+		"data/sheet.xlsx": "xlsx",
+		"deck/talk.pptx":  "pptx",
+		"books/book.epub": "epub",
+		"web/page.htm":    "html",
+	} {
+		_, lang, ok, reason := gitCfg.ClassifyRepoFile(rel)
+		if !ok || lang != wantLang {
+			t.Fatalf("ClassifyRepoFile(%q) = lang=%q ok=%v reason=%q, want lang=%q ok=true", rel, lang, ok, reason, wantLang)
+		}
+	}
+
+	// ExcludeExtensions MUST take precedence over IndexRichDocs=true.
+	gitCfg.ExcludeExtensions = []string{".docx", "pptx"}
+	if _, _, ok, reason := gitCfg.ClassifyRepoFile("docs/spec.docx"); ok || reason != "excluded_ext" {
+		t.Fatalf("expected .docx excluded by ExcludeExtensions, got ok=%v reason=%q", ok, reason)
+	}
+	if _, _, ok, reason := gitCfg.ClassifyRepoFile("deck/talk.pptx"); ok || reason != "excluded_ext" {
+		t.Fatalf("expected .pptx excluded by ExcludeExtensions, got ok=%v reason=%q", ok, reason)
+	}
+
+	// Corpus defaults EffectiveIndexRichDocs=true and allows explicit override to false.
+	corpusCfg, err := DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !corpusCfg.EffectiveIndexRichDocs() {
+		t.Fatalf("expected corpus EffectiveIndexRichDocs=true by default")
+	}
+	corpusCfg.SetIndexRichDocs(false)
+	if corpusCfg.EffectiveIndexRichDocs() {
+		t.Fatalf("expected corpus EffectiveIndexRichDocs=false after SetIndexRichDocs(false)")
+	}
+	if _, _, ok, _ := corpusCfg.ClassifyRepoFile("spec.docx"); ok {
+		t.Fatalf("expected spec.docx excluded after SetIndexRichDocs(false)")
 	}
 }

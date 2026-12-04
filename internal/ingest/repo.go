@@ -75,14 +75,15 @@ type RepoSyncStats struct {
 	OversizedEmbedTexts int    `json:"oversized_embed_texts,omitempty"`
 }
 
-// RepoSyncOptions configures repo ingestion logging, PDF extraction, and batching.
+// RepoSyncOptions configures repo ingestion logging, document extraction, and batching.
 type RepoSyncOptions struct {
-	BatchChunks    int
-	SkipEmbeddings bool
-	PDFExtractor   extract.PDFExtractor
-	PageOCR        extract.PageOCR
-	ProgressFn     func(done, total int)
-	Logf           func(format string, args ...any)
+	BatchChunks      int
+	SkipEmbeddings   bool
+	PDFExtractor     extract.PDFExtractor
+	RichDocExtractor extract.PDFExtractor
+	PageOCR          extract.PageOCR
+	ProgressFn       func(done, total int)
+	Logf             func(format string, args ...any)
 }
 
 // SyncRepo performs an incremental sync of all tracked + non-ignored files in
@@ -1121,6 +1122,12 @@ func syncFileList(
 			pageOCR = buildDefaultPageOCR(cfg)
 		}
 	}
+	richDocExtractor := opts.RichDocExtractor
+	if richDocExtractor == nil {
+		richDocExtractor = &extract.RichDocExtractor{
+			MaxInputBytes: cfg.EffectiveMaxDocBytes(),
+		}
+	}
 	pdfSem := make(chan struct{}, min(2, max(1, numWorkers)))
 
 	type processedRepoFile struct {
@@ -1185,7 +1192,7 @@ func syncFileList(
 			return processedRepoFile{norm: norm, err: pipeCtx.Err()}
 		}
 
-		snapPath, snapErr := writePDFSnapshotTemp(raw)
+		snapPath, snapErr := writeDocSnapshotTemp(raw, ".pdf")
 		if snapErr != nil {
 			return processedRepoFile{norm: norm, err: fmt.Errorf("create pdf snapshot %s: %w", norm, snapErr)}
 		}
@@ -1405,6 +1412,243 @@ func syncFileList(
 		}
 	}
 
+	processOneRichDoc := func(norm, ext, lang string) processedRepoFile {
+		info, raw, safeOK, tooLarge, err := readSafeRepoFileWithDirCache(repoRoot, norm, cfg.EffectiveMaxDocBytes(), dirCache)
+		if !safeOK {
+			return processedRepoFile{norm: norm, markStale: true}
+		}
+		if tooLarge {
+			return processedRepoFile{norm: norm, skipped: true, markStale: true}
+		}
+		if err != nil {
+			return processedRepoFile{norm: norm, markStale: os.IsNotExist(err)}
+		}
+
+		sum := sha256.Sum256(raw)
+		shaHex := hex.EncodeToString(sum[:])
+		wantExtractorVersion := richDocExtractor.Version()
+		wantExtractCfg := cfg.RichDocExtractConfigFingerprint()
+		prev, hadPrev := prevMetaSnap[norm]
+		isSkippedQuality := prev.ChunkCount == 0 &&
+			(prev.ExtractionQuality == "richdoc_corrupt" ||
+				prev.ExtractionQuality == "richdoc_encrypted" ||
+				prev.ExtractionQuality == "richdoc_empty" ||
+				prev.ExtractionQuality == "richdoc_limit_exceeded")
+		embedMatches := isSkippedQuality || !hasEmbedder || (prev.EmbedFingerprint != "" && prev.EmbedFingerprint == wantEmbedFP)
+		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
+		extractorMatches := prev.ExtractorVersion != "" && prev.ExtractorVersion == wantExtractorVersion
+		extractCfgMatches := prev.ExtractConfigFingerprint == wantExtractCfg
+		if hadPrev && prev.SHA256 == shaHex && extractorMatches && extractCfgMatches && embedMatches && chunkMatches &&
+			(prev.ChunkCount > 0 || isSkippedQuality) {
+			return processedRepoFile{norm: norm, unchanged: true}
+		}
+
+		parentID := store.EncodeParentID(norm)
+		topDir, subDir := splitDirHierarchy(norm)
+		updatedAt := info.ModTime().UTC().Unix()
+		var replaceParent, symReplace, edgeReplace, deleteOutline []byte
+		if hadPrev && prev.ChunkCount > 0 {
+			replaceParent = []byte(parentID)
+			deleteOutline = []byte(parentID)
+		}
+		if hasSymbols && hadPrev && (prev.SymbolCount > 0 || prev.SymbolsVersion != "") {
+			symReplace = []byte(parentID)
+		}
+		if hasEdges && hadPrev && (prev.EdgeCount > 0 || prev.EdgesVersion != "") {
+			edgeReplace = []byte(parentID)
+		}
+
+		buildSkippedRichDocMeta := func(quality string, pageCount int) processedRepoFile {
+			meta := RepoFileMeta{
+				Path:                     norm,
+				SHA256:                   shaHex,
+				SizeBytes:                info.Size(),
+				ChunkCount:               0,
+				Ext:                      ext,
+				Lang:                     lang,
+				TopDir:                   topDir,
+				SubDir:                   subDir,
+				UpdatedAt:                updatedAt,
+				IndexedAt:                time.Now().UTC(),
+				SkippedReason:            quality,
+				ChunkConfig:              wantChunkCfg,
+				PageCount:                pageCount,
+				ExtractorVersion:         wantExtractorVersion,
+				ExtractConfigFingerprint: wantExtractCfg,
+				ExtractionQuality:        quality,
+			}
+			if hasSymbols {
+				meta.SymbolsVersion = symbols.SymbolsVersion
+			}
+			if hasEdges {
+				meta.EdgesVersion = symbols.EdgesVersion
+			}
+			return processedRepoFile{
+				norm:                  norm,
+				skipped:               true,
+				metaOnly:              true,
+				parentToReplace:       []byte(parentID),
+				symbolParentToReplace: symReplace,
+				edgeParentToReplace:   edgeReplace,
+				deleteOutline:         []byte(parentID),
+				meta:                  meta,
+			}
+		}
+
+		if len(raw) == 0 {
+			return buildSkippedRichDocMeta("richdoc_empty", 0)
+		}
+
+		snapExt := "." + strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ext)), ".")
+		if snapExt == "." {
+			snapExt = "." + strings.ToLower(strings.TrimSpace(lang))
+		}
+		snapPath, snapErr := writeDocSnapshotTemp(raw, snapExt)
+		if snapErr != nil {
+			return processedRepoFile{norm: norm, err: fmt.Errorf("create richdoc snapshot %s: %w", norm, snapErr)}
+		}
+		defer func() { _ = os.Remove(snapPath) }()
+
+		extOpts := extract.ExtractOptions{
+			MaxPages:          cfg.EffectivePDFMaxPages(),
+			MaxExtractedBytes: cfg.EffectivePDFMaxExtractedBytes(),
+		}
+		doc, extErr := extract.SafeExtract(pipeCtx, richDocExtractor, snapPath, extOpts)
+		if pipeCtx.Err() != nil {
+			return processedRepoFile{norm: norm, err: pipeCtx.Err()}
+		}
+		if extErr != nil {
+			pageCount := 0
+			if doc != nil {
+				pageCount = doc.PageCount
+			}
+			switch {
+			case errors.Is(extErr, extract.ErrEncryptedRichDoc):
+				return buildSkippedRichDocMeta("richdoc_encrypted", pageCount)
+			case errors.Is(extErr, extract.ErrRichDocLimitExceeded):
+				return buildSkippedRichDocMeta("richdoc_limit_exceeded", pageCount)
+			case errors.Is(extErr, extract.ErrEmptyRichDoc), errors.Is(extErr, extract.ErrScannedNoText), errors.Is(extErr, extract.ErrTruncatedNoText):
+				return buildSkippedRichDocMeta("richdoc_empty", pageCount)
+			case errors.Is(extErr, extract.ErrCorruptRichDoc), errors.Is(extErr, extract.ErrCorruptPDF):
+				return buildSkippedRichDocMeta("richdoc_corrupt", pageCount)
+			default:
+				return processedRepoFile{norm: norm, err: fmt.Errorf("extract richdoc %s: %w", norm, extErr)}
+			}
+		}
+		if doc == nil {
+			return buildSkippedRichDocMeta("richdoc_empty", 0)
+		}
+		if doc.ExtractorVersion == "" {
+			doc.ExtractorVersion = wantExtractorVersion
+		}
+		docRes, chunkErr := ChunkStructuredDocument(parentID, norm, doc, cfg)
+		if chunkErr != nil {
+			return processedRepoFile{norm: norm, err: chunkErr}
+		}
+		if docRes == nil || len(docRes.Chunks) == 0 {
+			return buildSkippedRichDocMeta("richdoc_empty", doc.PageCount)
+		}
+
+		mediaKind := strings.ToLower(strings.TrimSpace(lang))
+		if mediaKind == "" {
+			mediaKind = strings.ToLower(strings.TrimSpace(ext))
+		}
+		fileChunks := make([]pendingChunk, 0, len(docRes.Chunks))
+		for _, ch := range docRes.Chunks {
+			cdoc := repoChunkDoc{
+				ID:           ch.Chunk.ID,
+				Path:         norm,
+				Title:        docRes.Title,
+				Heading:      ch.Heading,
+				Body:         ch.Chunk.Text,
+				ChunkParent:  ch.Chunk.ParentID,
+				ChunkOrdinal: ch.Chunk.Ordinal,
+				ChunkKind:    chunking.KindChunk,
+				Meta: repoChunkMeta{
+					TopDir:       topDir,
+					SubDir:       subDir,
+					Ext:          ext,
+					Lang:         lang,
+					StartLine:    ch.StartLine,
+					EndLine:      ch.EndLine,
+					SHA256:       shaHex,
+					SizeBytes:    info.Size(),
+					ChunkCount:   len(docRes.Chunks),
+					UpdatedAt:    updatedAt,
+					MediaKind:    mediaKind,
+					StartPage:    ch.StartPage,
+					EndPage:      ch.EndPage,
+					PageLabel:    ch.PageLabel,
+					BBox:         ch.BBox,
+					Author:       docRes.Author,
+					IsReferences: ch.IsReferences,
+				},
+			}
+			docRaw, mErr := jsoncodec.Marshal(&cdoc)
+			if mErr != nil {
+				return processedRepoFile{norm: norm, err: mErr}
+			}
+			var embedText []byte
+			if hasEmbedder {
+				embedText = ch.EmbedText
+			}
+			fileChunks = append(fileChunks, pendingChunk{
+				id:       []byte(ch.Chunk.ID),
+				docRaw:   docRaw,
+				bodyText: embedText,
+			})
+		}
+
+		outlineRaw, oErr := jsoncodec.Marshal(docRes.Outline)
+		if oErr != nil {
+			return processedRepoFile{norm: norm, err: oErr}
+		}
+		quality := doc.ExtractionQuality
+		if quality == "" {
+			quality = "richdoc_ok"
+		}
+		meta := RepoFileMeta{
+			Path:                     norm,
+			SHA256:                   shaHex,
+			SizeBytes:                info.Size(),
+			ChunkCount:               len(fileChunks),
+			Ext:                      ext,
+			Lang:                     lang,
+			TopDir:                   topDir,
+			SubDir:                   subDir,
+			UpdatedAt:                updatedAt,
+			IndexedAt:                time.Now().UTC(),
+			EmbedFingerprint:         wantEmbedFP,
+			ChunkConfig:              wantChunkCfg,
+			DocTitle:                 docRes.Title,
+			DocAuthor:                docRes.Author,
+			PageCount:                docRes.Outline.PageCount,
+			ExtractorVersion:         doc.ExtractorVersion,
+			ExtractConfigFingerprint: wantExtractCfg,
+			ExtractionQuality:        quality,
+			OutlineCount:             len(docRes.Outline.Outline),
+		}
+		if hasSymbols {
+			meta.SymbolsVersion = symbols.SymbolsVersion
+		}
+		if hasEdges {
+			meta.EdgesVersion = symbols.EdgesVersion
+		}
+		_ = deleteOutline
+		return processedRepoFile{
+			norm:                  norm,
+			parentToReplace:       replaceParent,
+			symbolParentToReplace: symReplace,
+			edgeParentToReplace:   edgeReplace,
+			chunks:                fileChunks,
+			outline: &pendingOutline{
+				id:     []byte(parentID),
+				docRaw: outlineRaw,
+			},
+			meta: meta,
+		}
+	}
+
 	processOneFile := func(norm string) processedRepoFile {
 		ext, lang, include, _ := cfg.ClassifyRepoFile(norm)
 		if !include {
@@ -1412,6 +1656,9 @@ func syncFileList(
 		}
 		if lang == "pdf" {
 			return processOnePDF(norm, ext, lang)
+		}
+		if isRichDocDispatch(lang, cfg) {
+			return processOneRichDoc(norm, ext, lang)
 		}
 		info, raw, safeOK, tooLarge, err := readSafeRepoFileWithDirCache(repoRoot, norm, cfg.MaxFileBytes, dirCache)
 		if !safeOK {
@@ -1431,9 +1678,10 @@ func syncFileList(
 		prev, hadPrev := prevMetaSnap[norm]
 		embedMatches := !hasEmbedder || (prev.EmbedFingerprint != "" && prev.EmbedFingerprint == wantEmbedFP)
 		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
+		richDocCleared := prev.ExtractorVersion == "" && prev.ExtractConfigFingerprint == ""
 		symbolsMatch := !hasSymbols || prev.SymbolsVersion == symbols.SymbolsVersion
 		edgesMatch := !hasEdges || prev.EdgesVersion == symbols.EdgesVersion
-		if hadPrev && prev.SHA256 == shaHex && prev.ChunkCount > 0 && embedMatches && chunkMatches {
+		if hadPrev && prev.SHA256 == shaHex && prev.ChunkCount > 0 && embedMatches && chunkMatches && richDocCleared {
 			if symbolsMatch && edgesMatch {
 				return processedRepoFile{norm: norm, unchanged: true}
 			}
@@ -1500,6 +1748,10 @@ func syncFileList(
 		var edgeReplace []byte
 		if hasEdges && hadPrev && (prev.EdgeCount > 0 || prev.EdgesVersion != "") {
 			edgeReplace = []byte(parentID)
+		}
+		var deleteOutline []byte
+		if hadPrev && (prev.ExtractorVersion != "" || prev.ExtractConfigFingerprint != "" || prev.OutlineCount > 0) {
+			deleteOutline = []byte(parentID)
 		}
 
 		topDir, subDir := splitDirHierarchy(norm)
@@ -1613,6 +1865,7 @@ func syncFileList(
 			parentToReplace:       replaceParent,
 			symbolParentToReplace: symReplace,
 			edgeParentToReplace:   edgeReplace,
+			deleteOutline:         deleteOutline,
 			chunks:                fileChunks,
 			symbols:               fileSymbols,
 			edges:                 fileEdges,
@@ -2344,11 +2597,25 @@ func readSafeRepoFileWithDirCache(repoRoot *os.Root, norm string, maxBytes int64
 	return finfo, raw, true, false, nil
 }
 
-// writePDFSnapshotTemp writes validated PDF bytes into a private 0600 temp file
-// so PDFExtractor.Extract always reads the exact SHA-256-verified snapshot
-// without a TOCTOU window against the live workspace path.
-func writePDFSnapshotTemp(raw []byte) (string, error) {
-	f, err := os.CreateTemp("", "treedb-pdf-snap-*.pdf")
+// isRichDocDispatch reports whether a classified file should be routed through
+// the pure-Go rich document extractor rather than raw code chunking.
+func isRichDocDispatch(lang string, cfg config.Config) bool {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "docx", "xlsx", "pptx", "epub":
+		return true
+	case "html":
+		return cfg.EffectiveIndexRichDocs()
+	default:
+		return false
+	}
+}
+
+// writeDocSnapshotTemp writes validated document bytes into a private 0600 temp
+// file preserving the file's real extension so path-based extractors dispatch
+// cleanly without a TOCTOU window against the live workspace path.
+func writeDocSnapshotTemp(raw []byte, ext string) (string, error) {
+	safeExt := sanitizeTempDocExt(ext)
+	f, err := os.CreateTemp("", "treedb-doc-snap-*"+safeExt)
 	if err != nil {
 		return "", err
 	}
@@ -2368,6 +2635,25 @@ func writePDFSnapshotTemp(raw []byte) (string, error) {
 		return "", err
 	}
 	return snapPath, nil
+}
+
+func sanitizeTempDocExt(ext string) string {
+	s := strings.ToLower(strings.TrimSpace(ext))
+	s = strings.TrimPrefix(s, ".")
+	if s == "" || len(s) > 16 {
+		return ".bin"
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return ".bin"
+		}
+	}
+	return "." + s
+}
+
+func writePDFSnapshotTemp(raw []byte) (string, error) {
+	return writeDocSnapshotTemp(raw, ".pdf")
 }
 
 func buildDefaultPageOCR(cfg config.Config) extract.PageOCR {

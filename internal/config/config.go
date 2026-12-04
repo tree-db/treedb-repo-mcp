@@ -222,43 +222,45 @@ func (e EmbeddingConfig) OptionsMap() map[string]string {
 
 // Config configures indexing, realtime sync, and MCP serving for one repository.
 type Config struct {
-	RepoDir              string          `json:"repo_dir"`
-	GitHubRepo           string          `json:"github_repo"` // owner/name; auto-detected from origin if empty
-	DataDir              string          `json:"data_dir"`    // persistent TreeDB + gh-cache dir
-	SocketPath           string          `json:"socket_path"` // per-repo daemon Unix socket
-	HTTPAddr             string          `json:"http_addr"`   // optional Streamable HTTP bind addr
-	MaxFileBytes         int64           `json:"max_file_bytes"`
-	ChunkSizeRunes       int             `json:"chunk_size_runes"`
-	ChunkOverlapRunes    int             `json:"chunk_overlap_runes"`
-	WatchDebounce        time.Duration   `json:"watch_debounce"`
-	GitPollInterval      time.Duration   `json:"git_poll_interval,omitempty"`
-	GitRemote            string          `json:"git_remote,omitempty"`
-	GitBranch            string          `json:"git_branch,omitempty"`
-	GitHubPollInterval   time.Duration   `json:"github_poll_interval"`
-	MaintainInterval     time.Duration   `json:"maintain_interval"`
-	DisableGitHub        bool            `json:"disable_github"`
-	DisableWatch         bool            `json:"disable_watch"`
-	IncludeExtensions    []string        `json:"include_extensions,omitempty"`
-	ExcludeExtensions    []string        `json:"exclude_extensions,omitempty"`
-	BotLogins            []string        `json:"bot_logins,omitempty"`
-	DurabilityProfile    string          `json:"durability_profile,omitempty"`
-	PackTag              string          `json:"pack_tag,omitempty"`
-	PackSource           string          `json:"pack_source,omitempty"`
-	SourceKind           string          `json:"source_kind,omitempty"`
-	IndexPDFs            bool            `json:"index_pdfs,omitempty"`
-	IndexPDFsOverride    *bool           `json:"index_pdfs_override,omitempty"`
-	MaxDocBytes          int64           `json:"max_doc_bytes,omitempty"`
-	PDFExtractor         string          `json:"pdf_extractor,omitempty"`
-	PDFOCR               string          `json:"pdf_ocr,omitempty"`
-	PDFOCRCmd            string          `json:"pdf_ocr_cmd,omitempty"`
-	PDFOCRConcurrency    int             `json:"pdf_ocr_concurrency,omitempty"`
-	PDFOCRMaxPages       int             `json:"pdf_ocr_max_pages,omitempty"`
-	PDFOCRTimeout        time.Duration   `json:"pdf_ocr_timeout,omitempty"`
-	PDFMaxPages          int             `json:"pdf_max_pages,omitempty"`
-	PDFMaxExtractedBytes int64           `json:"pdf_max_extracted_bytes,omitempty"`
-	PDFChunkSizeRunes    int             `json:"pdf_chunk_size_runes,omitempty"`
-	PDFChunkOverlapRunes int             `json:"pdf_chunk_overlap_runes,omitempty"`
-	Embedding            EmbeddingConfig `json:"embedding,omitempty"`
+	RepoDir               string          `json:"repo_dir"`
+	GitHubRepo            string          `json:"github_repo"` // owner/name; auto-detected from origin if empty
+	DataDir               string          `json:"data_dir"`    // persistent TreeDB + gh-cache dir
+	SocketPath            string          `json:"socket_path"` // per-repo daemon Unix socket
+	HTTPAddr              string          `json:"http_addr"`   // optional Streamable HTTP bind addr
+	MaxFileBytes          int64           `json:"max_file_bytes"`
+	ChunkSizeRunes        int             `json:"chunk_size_runes"`
+	ChunkOverlapRunes     int             `json:"chunk_overlap_runes"`
+	WatchDebounce         time.Duration   `json:"watch_debounce"`
+	GitPollInterval       time.Duration   `json:"git_poll_interval,omitempty"`
+	GitRemote             string          `json:"git_remote,omitempty"`
+	GitBranch             string          `json:"git_branch,omitempty"`
+	GitHubPollInterval    time.Duration   `json:"github_poll_interval"`
+	MaintainInterval      time.Duration   `json:"maintain_interval"`
+	DisableGitHub         bool            `json:"disable_github"`
+	DisableWatch          bool            `json:"disable_watch"`
+	IncludeExtensions     []string        `json:"include_extensions,omitempty"`
+	ExcludeExtensions     []string        `json:"exclude_extensions,omitempty"`
+	BotLogins             []string        `json:"bot_logins,omitempty"`
+	DurabilityProfile     string          `json:"durability_profile,omitempty"`
+	PackTag               string          `json:"pack_tag,omitempty"`
+	PackSource            string          `json:"pack_source,omitempty"`
+	SourceKind            string          `json:"source_kind,omitempty"`
+	IndexPDFs             bool            `json:"index_pdfs,omitempty"`
+	IndexPDFsOverride     *bool           `json:"index_pdfs_override,omitempty"`
+	IndexRichDocs         bool            `json:"index_rich_docs,omitempty"`
+	IndexRichDocsOverride *bool           `json:"index_rich_docs_override,omitempty"`
+	MaxDocBytes           int64           `json:"max_doc_bytes,omitempty"`
+	PDFExtractor          string          `json:"pdf_extractor,omitempty"`
+	PDFOCR                string          `json:"pdf_ocr,omitempty"`
+	PDFOCRCmd             string          `json:"pdf_ocr_cmd,omitempty"`
+	PDFOCRConcurrency     int             `json:"pdf_ocr_concurrency,omitempty"`
+	PDFOCRMaxPages        int             `json:"pdf_ocr_max_pages,omitempty"`
+	PDFOCRTimeout         time.Duration   `json:"pdf_ocr_timeout,omitempty"`
+	PDFMaxPages           int             `json:"pdf_max_pages,omitempty"`
+	PDFMaxExtractedBytes  int64           `json:"pdf_max_extracted_bytes,omitempty"`
+	PDFChunkSizeRunes     int             `json:"pdf_chunk_size_runes,omitempty"`
+	PDFChunkOverlapRunes  int             `json:"pdf_chunk_overlap_runes,omitempty"`
+	Embedding             EmbeddingConfig `json:"embedding,omitempty"`
 }
 
 // DefaultPackCacheDir returns the default local cache directory for fetched
@@ -410,6 +412,42 @@ func (c Config) EffectiveIndexPDFs() bool {
 		return true
 	}
 	return c.ResolvedSourceKind() == SourceKindCorpus
+}
+
+// SetIndexRichDocs explicitly forces non-PDF rich document (.docx, .xlsx, .pptx,
+// .html/.htm, .epub) extraction on or off, overriding auto-resolution.
+func (c *Config) SetIndexRichDocs(v bool) {
+	if c == nil {
+		return
+	}
+	c.IndexRichDocs = v
+	b := v
+	c.IndexRichDocsOverride = &b
+}
+
+// EffectiveIndexRichDocs reports whether non-PDF rich documents should be routed
+// through the structured rich-document extractor. Explicit overrides take
+// precedence; otherwise rich docs default to false for git_repo and true for corpus.
+func (c Config) EffectiveIndexRichDocs() bool {
+	if c.IndexRichDocsOverride != nil {
+		return *c.IndexRichDocsOverride
+	}
+	if c.IndexRichDocs {
+		return true
+	}
+	return c.ResolvedSourceKind() == SourceKindCorpus
+}
+
+// RichDocExtractConfigFingerprint returns a deterministic identifier of rich
+// document extraction and chunking settings so changing page/byte caps or
+// chunk sizing re-indexes only rich-doc files without touching code files.
+func (c Config) RichDocExtractConfigFingerprint() string {
+	return fmt.Sprintf("richdoc:v1:p%d:b%d:c%d:%d",
+		c.EffectivePDFMaxPages(),
+		c.EffectivePDFMaxExtractedBytes(),
+		c.EffectivePDFChunkSizeRunes(),
+		c.EffectivePDFChunkOverlapRunes(),
+	)
 }
 
 // EffectiveMaxDocBytes returns the max file size in bytes allowed for PDF/document files.
@@ -856,6 +894,18 @@ func (c Config) ClassifyRepoFile(relPath string) (string, string, bool, string) 
 	}
 	if ext == ".pdf" && c.EffectiveIndexPDFs() {
 		return "pdf", "pdf", true, ""
+	}
+	if c.EffectiveIndexRichDocs() {
+		switch ext {
+		case ".docx":
+			return "docx", "docx", true, ""
+		case ".xlsx":
+			return "xlsx", "xlsx", true, ""
+		case ".pptx":
+			return "pptx", "pptx", true, ""
+		case ".epub":
+			return "epub", "epub", true, ""
+		}
 	}
 	if _, excluded := defaultExcludedExts[ext]; excluded {
 		return strings.TrimPrefix(ext, "."), "", false, "excluded_default"

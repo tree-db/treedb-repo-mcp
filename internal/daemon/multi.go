@@ -92,6 +92,7 @@ type RegisterRepoRequest struct {
 	IncludeExtensions []string `json:"include_extensions,omitempty"`
 	SourceKind        string   `json:"source_kind,omitempty"`
 	IndexPDFs         *bool    `json:"index_pdfs,omitempty"`
+	IndexRichDocs     *bool    `json:"index_rich_docs,omitempty"`
 	MaxDocBytes       int64    `json:"max_doc_bytes,omitempty"`
 	PDFOCR            string   `json:"pdf_ocr,omitempty"`
 	PDFOCRCmd         string   `json:"pdf_ocr_cmd,omitempty"`
@@ -113,6 +114,7 @@ type RegisterRepoResult struct {
 	IncludeExtensions    []string `json:"include_extensions,omitempty"`
 	SourceKind           string   `json:"source_kind,omitempty"`
 	IndexPDFs            bool     `json:"index_pdfs,omitempty"`
+	IndexRichDocs        bool     `json:"index_rich_docs,omitempty"`
 	RepoDir              string   `json:"repo_dir"`
 	DataDir              string   `json:"data_dir"`
 	Pinned               bool     `json:"pinned"`
@@ -1505,6 +1507,12 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 				existing.Name, existingCfg.EffectiveIndexPDFs(), *req.IndexPDFs,
 			)
 		}
+		if req.IndexRichDocs != nil && *req.IndexRichDocs != existingCfg.EffectiveIndexRichDocs() {
+			return RegisterRepoResult{}, fmt.Errorf(
+				"repository %q is already mounted with index_rich_docs=%t, which conflicts with requested %t; remove_repo first to change index_rich_docs",
+				existing.Name, existingCfg.EffectiveIndexRichDocs(), *req.IndexRichDocs,
+			)
+		}
 		if req.MaxDocBytes > 0 && req.MaxDocBytes != existingCfg.EffectiveMaxDocBytes() {
 			return RegisterRepoResult{}, fmt.Errorf(
 				"repository %q is already mounted with max_doc_bytes=%d, which conflicts with requested %d; remove_repo first to change max_doc_bytes",
@@ -1571,6 +1579,7 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 			IncludeExtensions: existingExts,
 			SourceKind:        existingCfg.ResolvedSourceKind(),
 			IndexPDFs:         existingCfg.EffectiveIndexPDFs(),
+			IndexRichDocs:     existingCfg.EffectiveIndexRichDocs(),
 			RepoDir:           existingCfg.RepoDir,
 			DataDir:           existingCfg.DataDir,
 			Pinned:            existing.IsPinned() || req.Pinned,
@@ -1653,6 +1662,7 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 			IncludeExtensions: reqExts,
 			SourceKind:        normSourceKind,
 			IndexPDFs:         req.IndexPDFs,
+			IndexRichDocs:     req.IndexRichDocs,
 			MaxDocBytes:       req.MaxDocBytes,
 			PDFOCR:            normPDFOCR,
 			PDFOCRCmd:         strings.TrimSpace(req.PDFOCRCmd),
@@ -1817,6 +1827,7 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		IncludeExtensions:    normalizeIncludeExtensions(mrCfg.IncludeExtensions),
 		SourceKind:           mrCfg.ResolvedSourceKind(),
 		IndexPDFs:            mrCfg.EffectiveIndexPDFs(),
+		IndexRichDocs:        mrCfg.EffectiveIndexRichDocs(),
 		RepoDir:              mrCfg.RepoDir,
 		DataDir:              mrCfg.DataDir,
 		Pinned:               mr.IsPinned(),

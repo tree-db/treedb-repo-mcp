@@ -43,6 +43,22 @@ var (
 	// ErrOCRRecursionGuard indicates the CLI OCR harness refused execution
 	// because TREEDB_PDF_OCR_CHILD=1 is already set in the environment.
 	ErrOCRRecursionGuard = errors.New("pdf ocr harness recursion guard: TREEDB_PDF_OCR_CHILD=1 is already set")
+
+	// ErrCorruptRichDoc indicates a non-PDF rich document (.docx, .xlsx, .pptx,
+	// .html/.htm, .epub) failed parsing due to invalid archive/XML/markup data.
+	ErrCorruptRichDoc = errors.New("corrupt or invalid rich document")
+
+	// ErrEncryptedRichDoc indicates a password-protected or DRM-encrypted rich
+	// document that cannot be extracted without decryption keys.
+	ErrEncryptedRichDoc = errors.New("encrypted or password-protected rich document")
+
+	// ErrEmptyRichDoc indicates a rich document parsed cleanly but yielded zero
+	// extractable text.
+	ErrEmptyRichDoc = errors.New("rich document contains no extractable text")
+
+	// ErrRichDocLimitExceeded indicates a rich document exceeded configured
+	// input size, ZIP entry count, or decompressed byte safety limits.
+	ErrRichDocLimitExceeded = errors.New("rich document resource limit exceeded")
 )
 
 // PDFExtractor is the backend-agnostic extraction seam implemented by built-in
