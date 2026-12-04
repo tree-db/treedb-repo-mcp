@@ -494,7 +494,7 @@ func NewMultiWithRegistry(registryPath string, reg config.RegistryConfig, config
 		if reg.Defaults.Embedding != nil {
 			globalCfg.Embedding = *reg.Defaults.Embedding
 		}
-		gs, err := store.Open(globalCfg, false)
+		gs, err := store.OpenForDaemon(globalCfg)
 		if err != nil {
 			_ = md.Close()
 			return nil, fmt.Errorf("multi-daemon: open global memory store: %w", err)
@@ -614,7 +614,7 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 	if name == "" {
 		return nil, errors.New("multi-daemon: empty repository name")
 	}
-	st, err := store.Open(item.Config, false)
+	st, err := store.OpenForDaemon(item.Config)
 	if err != nil {
 		return nil, fmt.Errorf("open store for %q: %w", name, err)
 	}

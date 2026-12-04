@@ -267,7 +267,7 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 		syncRepoFn:     ingest.SyncRepo,
 		reopenCooldown: defaultReopenCooldown,
 		nowFn:          time.Now,
-		openStoreFn:    store.Open,
+		openStoreFn:    openDaemonStore,
 		startedAt:      time.Now().UTC(),
 	}, nil
 }
@@ -349,11 +349,18 @@ func (d *Daemon) now() time.Time {
 	return time.Now().UTC()
 }
 
+func openDaemonStore(cfg config.Config, readOnly bool) (*store.Store, error) {
+	if readOnly {
+		return store.Open(cfg, true)
+	}
+	return store.OpenForDaemon(cfg)
+}
+
 func (d *Daemon) openStore(cfg config.Config, readOnly bool) (*store.Store, error) {
 	if d != nil && d.openStoreFn != nil {
 		return d.openStoreFn(cfg, readOnly)
 	}
-	return store.Open(cfg, readOnly)
+	return openDaemonStore(cfg, readOnly)
 }
 
 func (d *Daemon) invalidateStorageCache() {

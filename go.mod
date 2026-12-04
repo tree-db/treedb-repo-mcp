@@ -7,8 +7,8 @@ require (
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/goccy/go-json v0.12.0
 	github.com/odvcencio/gotreesitter v0.58.0
-	github.com/snissn/compress v1.18.2-snissn.0.0.20261027080633-b3eec0dfcc70
-	github.com/snissn/gomap v0.6.2-0.20261203202022-d375682ad206
+	github.com/snissn/compress v1.18.2-snissn.0.0.20261203233001-1af3eefefaf5
+	github.com/snissn/gomap v0.6.2-0.20261204053322-cd580cf95be0
 	github.com/zeebo/xxh3 v1.1.0
 	golang.org/x/sys v0.41.0
 )

@@ -820,7 +820,7 @@ func runDaemon(args []string) error {
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	st, err := store.Open(cfg, false)
+	st, err := store.OpenForDaemon(cfg)
 	if err != nil {
 		return err
 	}

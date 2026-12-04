@@ -1,0 +1,131 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"testing"
+	"time"
+
+	treedb "github.com/snissn/gomap/TreeDB"
+	"github.com/snissn/gomap/TreeDB/collections"
+)
+
+func TestBuildRWTreeDBOptionsBackgroundIndexVacuumInterval(t *testing.T) {
+	daemonOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, true)
+	if daemonOpts.BackgroundIndexVacuumInterval != 5*time.Minute {
+		t.Fatalf("daemon BackgroundIndexVacuumInterval = %v, want %v", daemonOpts.BackgroundIndexVacuumInterval, 5*time.Minute)
+	}
+
+	oneShotOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, false)
+	if oneShotOpts.BackgroundIndexVacuumInterval != -1 {
+		t.Fatalf("one-shot RW BackgroundIndexVacuumInterval = %v, want -1", oneShotOpts.BackgroundIndexVacuumInterval)
+	}
+
+	bulkOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), true, true)
+	if bulkOpts.BackgroundIndexVacuumInterval != -1 {
+		t.Fatalf("bulkSync BackgroundIndexVacuumInterval = %v, want -1", bulkOpts.BackgroundIndexVacuumInterval)
+	}
+}
+
+func TestCommandWALMaintainTextIndexesWithActiveBackgroundIndexVacuum(t *testing.T) {
+	dir := t.TempDir()
+	opts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, dir, false, true)
+	// Use an aggressive interval so BackgroundIndexVacuum actively ticks and
+	// overlaps with text_v2 rewrites and compaction under -race.
+	opts.BackgroundIndexVacuumInterval = 25 * time.Millisecond
+
+	backend, closeDB, statsSnap, err := treedb.OpenBackendWithCachedLeafLogStats(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLogStats: %v", err)
+	}
+	defer func() {
+		if err := closeDB(); err != nil {
+			t.Errorf("closeDB: %v", err)
+		}
+	}()
+
+	if got := statsSnap()["treedb.bg_vacuum.enabled"]; got != "true" {
+		t.Fatalf("treedb.bg_vacuum.enabled = %q, want %q", got, "true")
+	}
+
+	mgr := collections.NewCollectionManager(backend)
+	defer func() {
+		if err := mgr.Close(); err != nil {
+			t.Errorf("mgr.Close: %v", err)
+		}
+	}()
+
+	meta := &collections.CollectionMeta{
+		Name: "docs",
+		TextIndexes: []collections.TextIndexDefinition{{
+			Name:    "lexical",
+			Version: collections.TextIndexVersionV2,
+			Fields:  []collections.TextIndexField{{Field: "body"}},
+		}},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const docsN = 64
+	ids := make([][]byte, docsN)
+	docs := make([][]byte, docsN)
+	for i := range ids {
+		ids[i] = []byte(fmt.Sprintf("doc-%04d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"body":"alpha beta vacuum token%d"}`, i%8))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	for round := 0; round < 3; round++ {
+		for i := 0; i < 8; i++ {
+			if _, _, err := col.Update(ids[i], func([]byte) ([]byte, bool, error) {
+				return []byte(fmt.Sprintf(`{"body":"updated round %d vacuum safety"}`, round)), true, nil
+			}); err != nil {
+				t.Fatalf("round %d Update(%d): %v", round, i, err)
+			}
+		}
+		stats, err := col.MaintainTextIndexes(context.Background(), collections.TextIndexMaintenanceOptions{
+			Force:                true,
+			RunStorageCompaction: true,
+		})
+		if err != nil {
+			t.Fatalf("round %d MaintainTextIndexes failed under active BackgroundIndexVacuum: %v (CheckCommandWALPublishReady=%v)",
+				round, err, backend.CheckCommandWALPublishReady())
+		}
+		if stats.IndexesRewritten != 1 {
+			t.Fatalf("round %d IndexesRewritten=%d, want 1", round, stats.IndexesRewritten)
+		}
+		if err := backend.CheckCommandWALPublishReady(); err != nil {
+			t.Fatalf("round %d CheckCommandWALPublishReady poisoned: %v", round, err)
+		}
+	}
+
+	// Prove the background index vacuum worker actually ticked and executed
+	// trigger probes (fails if the worker is disabled or never started).
+	deadline := time.Now().Add(2 * time.Second)
+	var bgRuns, bgProbes int64
+	for time.Now().Before(deadline) {
+		st := statsSnap()
+		bgRuns, _ = strconv.ParseInt(st["treedb.bg_vacuum.runs"], 10, 64)
+		bgProbes, _ = strconv.ParseInt(st["treedb.bg_vacuum.trigger_probes"], 10, 64)
+		if bgRuns > 0 && bgProbes > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if bgRuns == 0 || bgProbes == 0 {
+		t.Fatalf("expected active background index vacuum worker activity, got runs=%d trigger_probes=%d", bgRuns, bgProbes)
+	}
+
+	// Verify subsequent writes succeed on the same live handle.
+	if _, err := col.InsertBatch([][]byte{[]byte("doc-after")}, [][]byte{[]byte(`{"body":"post vacuum write ok"}`)}); err != nil {
+		t.Fatalf("InsertBatch after maintenance: %v", err)
+	}
+}
