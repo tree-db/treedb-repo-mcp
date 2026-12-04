@@ -737,6 +737,21 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 		rec.PRsCount = len(seenPRs)
 		rec.CommentsCount = totalFetchedComments
 	}
+	const idleSyncStatePersistInterval = time.Hour
+	lastPersisted := st.LastPersistedSyncStateAt("github")
+	if lastPersisted.IsZero() && hasPrev {
+		lastPersisted = prev.SyncedAt
+	}
+	if hasPrev &&
+		appliedIssues == 0 && appliedPRs == 0 && appliedComments == 0 &&
+		(!sinceIssue.IsZero() || !sincePR.IsZero()) &&
+		prev.SchemaVersion == store.SchemaVersion &&
+		store.SyncStateEqualExceptSyncedAt(prev, rec) &&
+		!lastPersisted.IsZero() &&
+		rec.SyncedAt.Sub(lastPersisted) < idleSyncStatePersistInterval {
+		st.TouchSyncState("github", rec)
+		return stats, nil
+	}
 	if err := st.PutSyncState("github", rec); err != nil {
 		return stats, fmt.Errorf("save github sync state: %w", err)
 	}

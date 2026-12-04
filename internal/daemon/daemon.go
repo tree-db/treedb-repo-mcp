@@ -194,8 +194,11 @@ type Daemon struct {
 	initialSyncing     bool
 	lastGitPoll        time.Time
 	lastRepoSync       time.Time
-	lastGitHubSync     time.Time
-	lastMaintain       time.Time
+	lastGitHubSync        time.Time
+	lastMaintain          time.Time
+	lastIdleDebtCheck     time.Time
+	idleDebtCheckInterval time.Duration
+	idleDebtMinBytes      int64
 	lastGitSkip        string
 	lastGitError       string
 	lastRepoError      string
@@ -1288,7 +1291,9 @@ func (d *Daemon) runMaintenance(ctx context.Context) {
 				d.logf("[daemon] maintain store reopen error: %v", err)
 			}
 		}
-		return
+		if !d.shouldRunIdleDebtMaintenance(ctx) {
+			return
+		}
 	}
 	d.syncMu.Lock()
 	mStats, err := d.maintainLocked(ctx, false, true)
@@ -1312,6 +1317,65 @@ func (d *Daemon) runMaintenance(ctx context.Context) {
 	if mStats.IndexesRewritten > 0 || mStats.StorageCompacted {
 		d.logf("[daemon] maintenance completed: collections=%d rewritten=%d compacted=%v", mStats.CollectionsScanned, mStats.IndexesRewritten, mStats.StorageCompacted)
 	}
+}
+
+const (
+	defaultIdleDebtCheckInterval       = time.Hour
+	idleDebtCompactMinBytes      int64 = 16 << 20
+	idleDebtBloatMinBytes        int64 = 1 << 20
+	idleDebtBloatRatio                 = 2.0
+)
+
+func (d *Daemon) shouldRunIdleDebtMaintenance(ctx context.Context) bool {
+	if d == nil || ctx.Err() != nil {
+		return false
+	}
+	now := time.Now().UTC()
+	d.stateMu.Lock()
+	interval := d.idleDebtCheckInterval
+	if interval <= 0 {
+		interval = defaultIdleDebtCheckInterval
+	}
+	minBytes := d.idleDebtMinBytes
+	if minBytes <= 0 {
+		minBytes = idleDebtCompactMinBytes
+	}
+	if !d.lastIdleDebtCheck.IsZero() && now.Sub(d.lastIdleDebtCheck) < interval {
+		d.stateMu.Unlock()
+		return false
+	}
+	d.lastIdleDebtCheck = now
+	d.stateMu.Unlock()
+
+	st := d.Store()
+	if st == nil || st.ReadOnly() {
+		return false
+	}
+	snap := st.InspectStorageHygiene(ctx)
+	if ctx.Err() != nil {
+		return false
+	}
+	if snap.ReclaimableColumnSegments > 0 || snap.CompactReclaimableBytes >= minBytes {
+		return true
+	}
+	for _, ts := range snap.TypedStorageDebt {
+		if ts.Enabled && (ts.RemainingPartCompactionDebt || ts.RemainingRewriteSegments > 0 || ts.RemainingGCSegments > 0) {
+			return true
+		}
+	}
+	if snap.CompactReclaimableBytes >= idleDebtBloatMinBytes {
+		coreBytes := snap.IndexDBBytes + snap.LeafLogBytes + snap.ValueLogBytes
+		if coreBytes <= 0 {
+			coreBytes = snap.TotalBytes - snap.ColumnAssetsBytes
+		}
+		if coreBytes > 0 {
+			liveBytes := coreBytes - snap.CompactReclaimableBytes
+			if liveBytes <= 0 || float64(coreBytes)/float64(liveBytes) >= idleDebtBloatRatio {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (d *Daemon) runRepoWatcher(ctx context.Context) {

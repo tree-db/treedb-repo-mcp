@@ -104,10 +104,11 @@ type Store struct {
 	queryEmbSem    chan struct{}
 	placeholderVec []float32
 
-	syncStateMu         sync.RWMutex
-	syncStateGen        uint64
-	syncStateCache      map[string]SyncStateRecord
-	syncStateLoaded     map[string]bool
+	syncStateMu          sync.RWMutex
+	syncStateGen         uint64
+	syncStateCache       map[string]SyncStateRecord
+	syncStateLoaded      map[string]bool
+	syncStatePersistedAt map[string]time.Time
 	codeGraphMu         sync.RWMutex
 	maintainMu          sync.Mutex
 	leafPackUnsupported atomic.Bool
@@ -331,8 +332,9 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 		backend:         backend,
 		closeDB:         closeFn,
 		manager:         mgr,
-		syncStateCache:  make(map[string]SyncStateRecord, 2),
-		syncStateLoaded: make(map[string]bool, 2),
+		syncStateCache:       make(map[string]SyncStateRecord, 2),
+		syncStateLoaded:      make(map[string]bool, 2),
+		syncStatePersistedAt: make(map[string]time.Time, 2),
 	}
 
 	if cfg.Embedding.Enabled() {
@@ -1970,6 +1972,9 @@ func (s *Store) GetSyncState(key string) (SyncStateRecord, bool, error) {
 	if s.syncStateLoaded != nil && s.syncStateGen == observedGen {
 		s.syncStateCache[key] = rec
 		s.syncStateLoaded[key] = true
+		if s.syncStatePersistedAt != nil && !rec.SyncedAt.IsZero() {
+			s.syncStatePersistedAt[key] = rec.SyncedAt
+		}
 	}
 	s.syncStateMu.Unlock()
 	return rec, true, nil
@@ -2058,8 +2063,75 @@ func (s *Store) PutSyncState(key string, rec SyncStateRecord) error {
 	if s.syncStateLoaded != nil {
 		s.syncStateCache[key] = rec
 		s.syncStateLoaded[key] = true
+		if s.syncStatePersistedAt != nil {
+			persistedAt := rec.SyncedAt
+			if persistedAt.IsZero() {
+				persistedAt = time.Now().UTC()
+			}
+			s.syncStatePersistedAt[key] = persistedAt
+		}
 	}
 	return nil
+}
+
+// TouchSyncState updates the in-memory sync_state cache without writing to
+// TreeDB, avoiding idle COW index.db write amplification when a poll observes
+// zero changes. LastPersistedSyncStateAt continues to track the last disk write.
+func (s *Store) TouchSyncState(key string, rec SyncStateRecord) {
+	if s == nil {
+		return
+	}
+	rec.SchemaVersion = SchemaVersion
+	s.syncStateMu.Lock()
+	defer s.syncStateMu.Unlock()
+	s.syncStateGen++
+	if s.syncStateLoaded != nil {
+		s.syncStateCache[key] = rec
+		s.syncStateLoaded[key] = true
+	}
+}
+
+// LastPersistedSyncStateAt returns the last SyncedAt timestamp persisted to
+// disk for key via PutSyncState (or loaded from disk via GetSyncState).
+func (s *Store) LastPersistedSyncStateAt(key string) time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	s.syncStateMu.RLock()
+	defer s.syncStateMu.RUnlock()
+	if s.syncStatePersistedAt == nil {
+		return time.Time{}
+	}
+	return s.syncStatePersistedAt[key]
+}
+
+// SyncStateEqualExceptSyncedAt reports whether two SyncStateRecords are
+// identical in all durable metadata fields other than SyncedAt and SchemaVersion.
+func SyncStateEqualExceptSyncedAt(a, b SyncStateRecord) bool {
+	wtEq := (a.WorkingTreeClean == nil && b.WorkingTreeClean == nil) ||
+		(a.WorkingTreeClean != nil && b.WorkingTreeClean != nil && *a.WorkingTreeClean == *b.WorkingTreeClean)
+	return a.GitHubRepo == b.GitHubRepo &&
+		a.RepoDir == b.RepoDir &&
+		a.SourceKind == b.SourceKind &&
+		a.HeadSHA == b.HeadSHA &&
+		wtEq &&
+		a.FilesIndexed == b.FilesIndexed &&
+		a.ChunksIndexed == b.ChunksIndexed &&
+		a.SymbolsIndexed == b.SymbolsIndexed &&
+		a.EdgesIndexed == b.EdgesIndexed &&
+		a.EdgesBackfillPending == b.EdgesBackfillPending &&
+		a.FilesSkipped == b.FilesSkipped &&
+		a.IssuesCount == b.IssuesCount &&
+		a.PRsCount == b.PRsCount &&
+		a.CommentsCount == b.CommentsCount &&
+		a.LastIssueAt.Equal(b.LastIssueAt) &&
+		a.LastPRAt.Equal(b.LastPRAt) &&
+		a.EmbedProvider == b.EmbedProvider &&
+		a.EmbedModel == b.EmbedModel &&
+		a.EmbedDims == b.EmbedDims &&
+		a.EmbedFingerprint == b.EmbedFingerprint &&
+		a.BotConfigFingerprint == b.BotConfigFingerprint &&
+		a.ChunkConfigFingerprint == b.ChunkConfigFingerprint
 }
 
 // IndexStorageSummary captures O(1) TreeDB text-v2 index status counters for status reporting.
