@@ -79,9 +79,9 @@ runs:
       uses: actions/cache@v4
       with:
         path: ${{ runner.temp }}/treedb-ci-data
-        key: treedb-index-${{ inputs.embed-preset }}-${{ inputs.embed-dims }}-${{ github.sha }}
+        key: treedb-index-v2-${{ inputs.embed-preset }}-${{ inputs.embed-dims }}-${{ github.sha }}
         restore-keys: |
-          treedb-index-${{ inputs.embed-preset }}-${{ inputs.embed-dims }}-
+          treedb-index-v2-${{ inputs.embed-preset }}-${{ inputs.embed-dims }}-
 
     - name: Cache CPU embedding model weights
       if: inputs.embed-preset != 'lexical' && inputs.embed-url == ''
@@ -133,6 +133,41 @@ runs:
           done
         else
           bash "${ACTION_PATH}/scripts/ci_embed_llama.sh" "$PRESET"
+        fi
+
+    - name: Validate cached TreeDB index state
+      shell: bash
+      env:
+        TREEDB_BIN: ${{ steps.resolve-bin.outputs.bin }}
+        EMBED_PRESET: ${{ inputs.embed-preset }}
+        EMBED_DIMS: ${{ inputs.embed-dims }}
+        EMBED_URL: ${{ inputs.embed-url }}
+        EMBED_API_KEY_ENV: ${{ inputs.embed-api-key-env }}
+      run: |
+        set -euo pipefail
+        DATA_DIR="${RUNNER_TEMP}/treedb-ci-data"
+        if [ ! -f "$DATA_DIR/treedb/index.db" ]; then
+          exit 0
+        fi
+        STATUS_ARGS=(
+          status
+          --repo "${GITHUB_WORKSPACE}"
+          --data-dir "$DATA_DIR"
+        )
+        if [ "${EMBED_PRESET:-}" != "lexical" ] && [ -n "${EMBED_PRESET:-}" ]; then
+          STATUS_ARGS+=(--embed-preset "$EMBED_PRESET")
+          if [ -n "${EMBED_DIMS:-}" ]; then
+            STATUS_ARGS+=(--embed-dims "$EMBED_DIMS")
+          fi
+          STATUS_ARGS+=(--embed-url "${EMBED_URL:-http://127.0.0.1:8089/v1}")
+        fi
+        if [ -n "${EMBED_API_KEY_ENV:-}" ]; then
+          STATUS_ARGS+=(--embed-api-key-env "$EMBED_API_KEY_ENV")
+        fi
+        if ! "$TREEDB_BIN" "${STATUS_ARGS[@]}" >/dev/null 2>&1; then
+          echo "[treedb-action] cached TreeDB index at $DATA_DIR failed validation; wiping stale cache dir for clean bootstrap/cold sync"
+          rm -rf "$DATA_DIR"
+          mkdir -p "$DATA_DIR"
         fi
 
     - name: Bootstrap TreeDB index from release (cache miss)

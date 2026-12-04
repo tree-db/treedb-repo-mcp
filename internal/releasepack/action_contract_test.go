@@ -735,6 +735,352 @@ func extractActionStepRunScript(t *testing.T, actionYML, stepName string) string
 	return strings.Join(body, "\n") + "\n"
 }
 
+func extractActionStepBlock(t *testing.T, actionYML, stepName string) string {
+	t.Helper()
+	lines := strings.Split(actionYML, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "- name: "+stepName {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatalf("could not find step %q in action.yml", stepName)
+	}
+	out := []string{lines[start]}
+	for i := start + 1; i < len(lines); i++ {
+		if strings.HasPrefix(strings.TrimSpace(lines[i]), "- name: ") {
+			break
+		}
+		out = append(out, lines[i])
+	}
+	return strings.Join(out, "\n")
+}
+
+func TestActionYMLCacheVersioningAndValidateStepContract(t *testing.T) {
+	repoRoot := findRepoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(repoRoot, "action.yml"))
+	if err != nil {
+		t.Fatalf("read action.yml: %v", err)
+	}
+	content := string(raw)
+
+	cacheStep := extractActionStepBlock(t, content, "Cache TreeDB index state (incremental diff)")
+	const (
+		wantCacheKey     = `key: treedb-index-v2-${{ inputs.embed-preset }}-${{ inputs.embed-dims }}-${{ github.sha }}`
+		wantRestoreKey   = `treedb-index-v2-${{ inputs.embed-preset }}-${{ inputs.embed-dims }}-`
+		legacyCacheKeyRe = `treedb-index-\$\{\{`
+	)
+	if !strings.Contains(cacheStep, wantCacheKey) {
+		t.Errorf("cache step missing versioned key %q:\n%s", wantCacheKey, cacheStep)
+	}
+	wantRestoreRe := regexp.MustCompile(`(?m)^\s+restore-keys:\s*\|\s*\n\s+` + regexp.QuoteMeta(wantRestoreKey) + `\s*$`)
+	if !wantRestoreRe.MatchString(cacheStep) {
+		t.Errorf("cache step missing standalone versioned restore-key %q:\n%s", wantRestoreKey, cacheStep)
+	}
+	if regexp.MustCompile(legacyCacheKeyRe).MatchString(cacheStep) {
+		t.Errorf("cache step still references unversioned treedb-index- key:\n%s", cacheStep)
+	}
+
+	validateStep := extractActionStepBlock(t, content, "Validate cached TreeDB index state")
+	if regexp.MustCompile(`(?m)^\s+if:`).MatchString(validateStep) {
+		t.Errorf("Validate cached TreeDB index state must run unconditionally for both physical/legacy pack-format and any bootstrap-from-release setting, found if: guard:\n%s", validateStep)
+	}
+	for _, wantEnv := range []string{
+		`TREEDB_BIN: ${{ steps.resolve-bin.outputs.bin }}`,
+		`EMBED_PRESET: ${{ inputs.embed-preset }}`,
+		`EMBED_DIMS: ${{ inputs.embed-dims }}`,
+		`EMBED_URL: ${{ inputs.embed-url }}`,
+		`EMBED_API_KEY_ENV: ${{ inputs.embed-api-key-env }}`,
+	} {
+		if !strings.Contains(validateStep, wantEnv) {
+			t.Errorf("Validate cached TreeDB index state step missing env binding %q:\n%s", wantEnv, validateStep)
+		}
+	}
+
+	startEmbedIdx := strings.Index(content, "- name: Start CPU embedding server (when needed)")
+	validateIdx := strings.Index(content, "- name: Validate cached TreeDB index state")
+	bootstrapIdx := strings.Index(content, "- name: Bootstrap TreeDB index from release (cache miss)")
+	if startEmbedIdx < 0 || validateIdx < 0 || bootstrapIdx < 0 {
+		t.Fatalf("missing expected step markers: startEmbed=%d validate=%d bootstrap=%d", startEmbedIdx, validateIdx, bootstrapIdx)
+	}
+	if !(startEmbedIdx < validateIdx && validateIdx < bootstrapIdx) {
+		t.Errorf("Validate cached TreeDB index state (%d) must run AFTER Start CPU embedding server (%d) and BEFORE Bootstrap TreeDB index from release (%d)", validateIdx, startEmbedIdx, bootstrapIdx)
+	}
+}
+
+func TestActionYMLValidateCachedIndexScriptExecution(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed")
+	}
+	repoRoot := findRepoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(repoRoot, "action.yml"))
+	if err != nil {
+		t.Fatalf("read action.yml: %v", err)
+	}
+	script := extractActionStepRunScript(t, string(raw), "Validate cached TreeDB index state")
+
+	writeStubBin := func(t *testing.T, dir string, exitCode int) (string, string) {
+		t.Helper()
+		binPath := filepath.Join(dir, "treedb-repo-mcp-stub")
+		argsLog := filepath.Join(dir, "args.log")
+		stub := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+printf '%%s\n' "$@" > "$STUB_ARGS_LOG"
+exit %d
+`, exitCode)
+		if err := os.WriteFile(binPath, []byte(stub), 0o755); err != nil {
+			t.Fatalf("write stub bin: %v", err)
+		}
+		return binPath, argsLog
+	}
+
+	readArgs := func(t *testing.T, path string) []string {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read args log %s: %v", path, err)
+		}
+		trimmed := strings.TrimRight(string(b), "\n")
+		if trimmed == "" {
+			return nil
+		}
+		return strings.Split(trimmed, "\n")
+	}
+
+	assertSliceEqual := func(t *testing.T, got, want []string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("stub args mismatch:\n got: %q\nwant: %q", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("stub arg[%d] = %q, want %q\nfull got:  %q\nfull want: %q", i, got[i], want[i], got, want)
+			}
+		}
+	}
+
+	t.Run("failing_status_wipes_stale_cache_dir", func(t *testing.T) {
+		tmp := t.TempDir()
+		runnerTemp := filepath.Join(tmp, "runner-temp")
+		workspace := filepath.Join(tmp, "workspace")
+		dataDir := filepath.Join(runnerTemp, "treedb-ci-data")
+		indexPath := filepath.Join(dataDir, "treedb", "index.db")
+		staleFile := filepath.Join(dataDir, "treedb", "stale.log")
+		if err := os.MkdirAll(filepath.Dir(indexPath), 0o755); err != nil {
+			t.Fatalf("mkdir index dir: %v", err)
+		}
+		if err := os.MkdirAll(workspace, 0o755); err != nil {
+			t.Fatalf("mkdir workspace: %v", err)
+		}
+		if err := os.WriteFile(indexPath, []byte("corrupt-db"), 0o644); err != nil {
+			t.Fatalf("write index.db: %v", err)
+		}
+		if err := os.WriteFile(staleFile, []byte("stale"), 0o644); err != nil {
+			t.Fatalf("write stale file: %v", err)
+		}
+
+		stubBin, argsLog := writeStubBin(t, tmp, 1)
+		cmd := exec.Command("bash", "-c", script)
+		cmd.Env = append(os.Environ(),
+			"RUNNER_TEMP="+runnerTemp,
+			"GITHUB_WORKSPACE="+workspace,
+			"TREEDB_BIN="+stubBin,
+			"STUB_ARGS_LOG="+argsLog,
+			"EMBED_PRESET=lexical",
+			"EMBED_DIMS=",
+			"EMBED_URL=",
+			"EMBED_API_KEY_ENV=",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("validate script should exit 0 after wiping stale cache, got %v\noutput:\n%s", err, string(out))
+		}
+		if !strings.Contains(string(out), "failed validation; wiping stale cache dir") {
+			t.Errorf("expected wipe warning in output, got:\n%s", string(out))
+		}
+		if _, err := os.Stat(indexPath); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed after validation failure, stat err=%v", indexPath, err)
+		}
+		entries, err := os.ReadDir(dataDir)
+		if err != nil {
+			t.Fatalf("expected empty %s to exist after wipe: %v", dataDir, err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected %s to be empty after wipe, found %d entries", dataDir, len(entries))
+		}
+		assertSliceEqual(t, readArgs(t, argsLog), []string{
+			"status",
+			"--repo", workspace,
+			"--data-dir", dataDir,
+		})
+	})
+
+	t.Run("passing_status_preserves_cached_index", func(t *testing.T) {
+		tmp := t.TempDir()
+		runnerTemp := filepath.Join(tmp, "runner-temp")
+		workspace := filepath.Join(tmp, "workspace")
+		dataDir := filepath.Join(runnerTemp, "treedb-ci-data")
+		indexPath := filepath.Join(dataDir, "treedb", "index.db")
+		if err := os.MkdirAll(filepath.Dir(indexPath), 0o755); err != nil {
+			t.Fatalf("mkdir index dir: %v", err)
+		}
+		if err := os.MkdirAll(workspace, 0o755); err != nil {
+			t.Fatalf("mkdir workspace: %v", err)
+		}
+		const sentinel = "valid-treedb-index"
+		if err := os.WriteFile(indexPath, []byte(sentinel), 0o644); err != nil {
+			t.Fatalf("write index.db: %v", err)
+		}
+
+		stubBin, argsLog := writeStubBin(t, tmp, 0)
+		cmd := exec.Command("bash", "-c", script)
+		cmd.Env = append(os.Environ(),
+			"RUNNER_TEMP="+runnerTemp,
+			"GITHUB_WORKSPACE="+workspace,
+			"TREEDB_BIN="+stubBin,
+			"STUB_ARGS_LOG="+argsLog,
+			"EMBED_PRESET=lexical",
+			"EMBED_DIMS=",
+			"EMBED_URL=",
+			"EMBED_API_KEY_ENV=",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("validate script failed on healthy cache: %v\noutput:\n%s", err, string(out))
+		}
+		gotBytes, err := os.ReadFile(indexPath)
+		if err != nil {
+			t.Fatalf("expected %s to be preserved: %v", indexPath, err)
+		}
+		if string(gotBytes) != sentinel {
+			t.Fatalf("index.db contents = %q, want %q", string(gotBytes), sentinel)
+		}
+		assertSliceEqual(t, readArgs(t, argsLog), []string{
+			"status",
+			"--repo", workspace,
+			"--data-dir", dataDir,
+		})
+	})
+
+	t.Run("missing_index_skips_validation", func(t *testing.T) {
+		tmp := t.TempDir()
+		runnerTemp := filepath.Join(tmp, "runner-temp")
+		workspace := filepath.Join(tmp, "workspace")
+		if err := os.MkdirAll(runnerTemp, 0o755); err != nil {
+			t.Fatalf("mkdir runnerTemp: %v", err)
+		}
+		if err := os.MkdirAll(workspace, 0o755); err != nil {
+			t.Fatalf("mkdir workspace: %v", err)
+		}
+
+		stubBin, argsLog := writeStubBin(t, tmp, 1)
+		cmd := exec.Command("bash", "-c", script)
+		cmd.Env = append(os.Environ(),
+			"RUNNER_TEMP="+runnerTemp,
+			"GITHUB_WORKSPACE="+workspace,
+			"TREEDB_BIN="+stubBin,
+			"STUB_ARGS_LOG="+argsLog,
+			"EMBED_PRESET=lexical",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("validate script failed when index.db absent: %v\noutput:\n%s", err, string(out))
+		}
+		if _, err := os.Stat(argsLog); !os.IsNotExist(err) {
+			t.Fatalf("expected stub not to be invoked when index.db is absent, stat err=%v", err)
+		}
+	})
+
+	t.Run("non_lexical_preset_default_url_dims_and_api_key_env", func(t *testing.T) {
+		tmp := t.TempDir()
+		runnerTemp := filepath.Join(tmp, "runner-temp")
+		workspace := filepath.Join(tmp, "workspace")
+		dataDir := filepath.Join(runnerTemp, "treedb-ci-data")
+		indexPath := filepath.Join(dataDir, "treedb", "index.db")
+		if err := os.MkdirAll(filepath.Dir(indexPath), 0o755); err != nil {
+			t.Fatalf("mkdir index dir: %v", err)
+		}
+		if err := os.MkdirAll(workspace, 0o755); err != nil {
+			t.Fatalf("mkdir workspace: %v", err)
+		}
+		if err := os.WriteFile(indexPath, []byte("ok"), 0o644); err != nil {
+			t.Fatalf("write index.db: %v", err)
+		}
+
+		stubBin, argsLog := writeStubBin(t, tmp, 0)
+		cmd := exec.Command("bash", "-c", script)
+		cmd.Env = append(os.Environ(),
+			"RUNNER_TEMP="+runnerTemp,
+			"GITHUB_WORKSPACE="+workspace,
+			"TREEDB_BIN="+stubBin,
+			"STUB_ARGS_LOG="+argsLog,
+			"EMBED_PRESET=embeddinggemma-2",
+			"EMBED_DIMS=256",
+			"EMBED_URL=",
+			"EMBED_API_KEY_ENV=CUSTOM_EMBED_API_KEY",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("validate script failed for non-lexical preset: %v\noutput:\n%s", err, string(out))
+		}
+		assertSliceEqual(t, readArgs(t, argsLog), []string{
+			"status",
+			"--repo", workspace,
+			"--data-dir", dataDir,
+			"--embed-preset", "embeddinggemma-2",
+			"--embed-dims", "256",
+			"--embed-url", "http://127.0.0.1:8089/v1",
+			"--embed-api-key-env", "CUSTOM_EMBED_API_KEY",
+		})
+	})
+
+	t.Run("non_lexical_preset_custom_url_and_wipe_on_failure", func(t *testing.T) {
+		tmp := t.TempDir()
+		runnerTemp := filepath.Join(tmp, "runner-temp")
+		workspace := filepath.Join(tmp, "workspace")
+		dataDir := filepath.Join(runnerTemp, "treedb-ci-data")
+		indexPath := filepath.Join(dataDir, "treedb", "index.db")
+		if err := os.MkdirAll(filepath.Dir(indexPath), 0o755); err != nil {
+			t.Fatalf("mkdir index dir: %v", err)
+		}
+		if err := os.MkdirAll(workspace, 0o755); err != nil {
+			t.Fatalf("mkdir workspace: %v", err)
+		}
+		if err := os.WriteFile(indexPath, []byte("mismatch"), 0o644); err != nil {
+			t.Fatalf("write index.db: %v", err)
+		}
+
+		stubBin, argsLog := writeStubBin(t, tmp, 1)
+		cmd := exec.Command("bash", "-c", script)
+		cmd.Env = append(os.Environ(),
+			"RUNNER_TEMP="+runnerTemp,
+			"GITHUB_WORKSPACE="+workspace,
+			"TREEDB_BIN="+stubBin,
+			"STUB_ARGS_LOG="+argsLog,
+			"EMBED_PRESET=jina-code-v2",
+			"EMBED_DIMS=",
+			"EMBED_URL=https://embed.example.com/v1",
+			"EMBED_API_KEY_ENV=",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("validate script should exit 0 after wiping stale non-lexical cache: %v\noutput:\n%s", err, string(out))
+		}
+		assertSliceEqual(t, readArgs(t, argsLog), []string{
+			"status",
+			"--repo", workspace,
+			"--data-dir", dataDir,
+			"--embed-preset", "jina-code-v2",
+			"--embed-url", "https://embed.example.com/v1",
+		})
+		if _, err := os.Stat(indexPath); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed on non-lexical failure, stat err=%v", indexPath, err)
+		}
+		entries, err := os.ReadDir(dataDir)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("expected empty %s after wipe, entries=%d err=%v", dataDir, len(entries), err)
+		}
+	})
+}
+
 func TestActionYMLPublishScriptExecutionWithMockGH(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not installed")
