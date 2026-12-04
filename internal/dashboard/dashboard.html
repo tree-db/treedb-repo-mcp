@@ -192,6 +192,7 @@
     border-color: var(--ink);
     background: var(--card);
     color: var(--ink);
+    white-space: nowrap;
   }
   button:hover:not(:disabled) { background: var(--bg-secondary); }
   button.primary {
@@ -265,14 +266,14 @@
     line-height: 1.4;
   }
 
-  /* Calm Section Hierarchy */
-  section {
+  /* Calm Section Hierarchy (scoped to top-level main sections, never nested repo panels) */
+  main > section {
     margin-bottom: 34px;
     padding-top: 18px;
     border-top: 1px solid var(--border);
     scroll-margin-top: 108px;
   }
-  section:first-of-type {
+  main > section:first-of-type {
     border-top: none;
     padding-top: 0;
   }
@@ -311,7 +312,6 @@
     padding: 10px 13px;
     border-bottom: 1px solid var(--border);
     vertical-align: top;
-    overflow-wrap: anywhere;
   }
   th {
     background: var(--bg-secondary);
@@ -534,19 +534,22 @@
   .dot.active { background: var(--blue); }
   .dot.stale { background: var(--amber); }
 
-  /* Active Agents Partition & Repo Swimlanes */
+  /* Active Agents Partition & Full-Width Per-Repo Panels */
   .agent-partition {
-    border: 1.5px solid var(--ink);
-    border-radius: 8px;
-    background: var(--card);
-    overflow: hidden;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    overflow: visible;
   }
   .agent-partition.is-active {
-    box-shadow: 3px 3px 0 var(--ink);
+    box-shadow: none;
   }
   .agent-partition.is-inactive {
     margin-top: 14px;
-    border-color: var(--border-strong);
+    border: 1.5px solid var(--border-strong);
+    border-radius: 8px;
+    background: var(--card);
+    overflow: hidden;
   }
   .partition-bar {
     display: flex;
@@ -555,7 +558,8 @@
     justify-content: space-between;
     gap: 8px;
     padding: 10px 14px;
-    border-bottom: 1.5px solid var(--ink);
+    border: 1.5px solid var(--ink);
+    border-radius: 8px;
     font-size: 12.5px;
     font-weight: 700;
     letter-spacing: 0.04em;
@@ -568,6 +572,9 @@
   .agent-partition.is-inactive .partition-bar {
     background: var(--surface);
     color: var(--muted);
+    border: none;
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
   }
   .partition-bar .partition-hint {
     font-size: 12px;
@@ -585,53 +592,57 @@
   .subagent-branch { color: var(--muted); font-family: var(--mono); margin-right: 4px; }
 
   .swimlanes {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
-    gap: 14px;
-    align-items: start;
-    padding: 14px;
-    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    padding: 14px 0 0;
+    background: transparent;
   }
-  .repo-lane {
+  section.panel.repo-lane {
+    width: 100%;
+    margin: 0;
+    padding: 0;
     background: var(--card);
-    border: 1.5px solid var(--border-strong);
+    border: 1.5px solid var(--ink);
+    box-shadow: 3px 3px 0 var(--ink);
     border-radius: 8px;
     overflow: hidden;
   }
   .repo-lane-head {
-    padding: 10px 13px;
+    padding: 11px 16px;
     background: var(--bg-secondary);
-    border-bottom: 1.5px solid var(--border-strong);
+    border-bottom: 1.5px solid var(--ink);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 10px;
   }
   .repo-lane-title {
     font-family: var(--mono);
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 700;
     color: var(--ink);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .repo-lane-meta { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-  .repo-lane-body { padding: 11px; display: flex; flex-direction: column; gap: 10px; }
+  .repo-lane-meta { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .repo-lane-body { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
 
   .agent-card {
+    width: 100%;
     background: var(--card);
     border: 1px solid var(--border-strong);
     border-left: 4px solid var(--accent);
     border-radius: 6px;
-    padding: 11px 13px;
+    padding: 13px 16px;
   }
   .agent-card.needs-attention { border-left-color: var(--amber); background: #fffdf5; }
   .agent-card.is-inactive-card { border-left-color: #9e9b8b; background: #fcfcf6; }
-  .ac-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
+  .ac-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
   .ac-name {
     font-family: var(--mono);
-    font-size: 13.5px;
+    font-size: 14px;
     font-weight: 700;
     color: var(--ink);
     white-space: nowrap;
@@ -639,46 +650,47 @@
     text-overflow: ellipsis;
   }
   .ac-age { font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
-  .ac-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 7px; }
+  .ac-tags { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-bottom: 8px; }
   .ac-branch {
     font-family: var(--mono);
-    font-size: 12px;
+    font-size: 12.5px;
     color: var(--muted);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    max-width: 240px;
+    max-width: 520px;
   }
   .ac-summary {
-    font-size: 13.5px;
+    font-size: 14px;
     color: var(--text-body);
-    line-height: 1.5;
-    margin-bottom: 9px;
+    line-height: 1.52;
+    margin-bottom: 10px;
     white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    word-break: break-word;
+    overflow-wrap: break-word;
   }
   .ac-summary.is-empty { color: var(--muted); font-style: italic; }
-  .ac-structured { display: flex; flex-direction: column; gap: 5px; margin-bottom: 9px; }
+  .ac-structured { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
   .ac-field-row {
     display: flex;
     align-items: flex-start;
-    gap: 7px;
-    font-size: 12.5px;
-    line-height: 1.45;
+    gap: 10px;
+    font-size: 13px;
+    line-height: 1.48;
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 5px;
-    padding: 5px 8px;
+    padding: 6px 10px;
   }
   .ac-field-label {
     flex-shrink: 0;
+    min-width: 98px;
+    text-align: center;
     font-family: var(--mono);
     font-size: 11px;
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.03em;
-    padding: 1px 6px;
+    padding: 2px 7px;
     border-radius: 3px;
     background: var(--bg-secondary);
     color: var(--ink);
@@ -687,8 +699,8 @@
   .ac-field-label.f-repos { background: var(--bg-secondary); color: var(--ink); }
   .ac-field-label.f-paths { background: #e4f2f0; color: #12544e; }
   .ac-field-label.f-nonoverlap { background: var(--green-bg); color: #145c14; }
-  .ac-field-val { color: var(--text-body); overflow-wrap: anywhere; word-break: break-word; min-width: 0; flex: 1; }
-  .ac-field-val.is-mono { font-family: var(--mono); font-size: 12px; }
+  .ac-field-val { color: var(--text-body); overflow-wrap: break-word; min-width: 0; flex: 1; }
+  .ac-field-val.is-mono { font-family: var(--mono); font-size: 12.5px; }
   .ac-foot {
     display: flex;
     align-items: center;
@@ -2124,12 +2136,12 @@ function renderAgentsTable(agents) {
       const visible = items.slice(0, LANE_VISIBLE_CAP);
       const overflow = items.slice(LANE_VISIBLE_CAP);
       const laneTok = items.reduce((s, it) => s + Number(it.agent.token_total || 0), 0);
-      const tokPill = laneTok > 0 ? `<span class="mono muted" style="font-size:11px">${fmtTokens(laneTok)}</span>` : '';
+      const tokPill = laneTok > 0 ? `<span class="mono muted" style="font-size:12.5px;font-weight:600">${fmtTokens(laneTok)}</span>` : '';
       const overflowHTML = overflow.length
         ? `<details class="lane-more"><summary>+ ${overflow.length} more worker${overflow.length === 1 ? '' : 's'} in ${esc(repoName)} ▸</summary><div class="lane-more-list">${overflow.map(it => renderAgentCard(it.agent, it.children, false)).join('')}</div></details>`
         : '';
       return `
-        <section class="repo-lane">
+        <section class="panel repo-lane">
           <div class="repo-lane-head">
             <span class="repo-lane-title" title="${esc(repoName)}">${esc(repoName)}</span>
             <span class="repo-lane-meta">${tokPill}<span class="badge b-green">${items.length} active</span></span>
