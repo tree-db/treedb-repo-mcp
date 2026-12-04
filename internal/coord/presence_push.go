@@ -868,6 +868,19 @@ func (b *pushBroker) Publish(rec MessageRecord) []string {
 	return accepted
 }
 
+// transportSuppressesPiggyback reports whether live push delivery over
+// transport should stamp DeliveredBy / DeliveredBySession and suppress
+// subsequent MCP tool-response piggyback delivery.
+//
+// Passive "mcp-sse" (GET /mcp JSON-RPC notifications/message) streams are
+// logging notifications that MCP clients (AGY, Codex, Claude Code, Cursor) do
+// not inject into model context or wake idle turns on; marking them delivered
+// silently drops messages before the agent's next tool call. Active consumers
+// ("sse", "watch", "longpoll") still mark delivered normally.
+func transportSuppressesPiggyback(transport string) bool {
+	return !strings.EqualFold(strings.TrimSpace(transport), "mcp-sse")
+}
+
 // PublishWithIdentity fans out rec to all matching live push subscribers across
 // canonical session aliases while suppressing self-broadcasts to the sender's
 // own aliases/session. Returns deduplicated accepted agent IDs (for live-push
@@ -961,10 +974,12 @@ func (b *pushBroker) PublishWithIdentity(
 			if _, exists := acceptedAgents[low]; !exists {
 				acceptedAgents[low] = sub.AgentID
 			}
-			if isCanonicalSessionID(sub.SessionID) {
-				acceptedSessions[strings.ToLower(strings.TrimSpace(sub.SessionID))] = struct{}{}
-			} else if _, exists := acceptedSessionless[low]; !exists {
-				acceptedSessionless[low] = sub.AgentID
+			if transportSuppressesPiggyback(sub.Transport) {
+				if isCanonicalSessionID(sub.SessionID) {
+					acceptedSessions[strings.ToLower(strings.TrimSpace(sub.SessionID))] = struct{}{}
+				} else if _, exists := acceptedSessionless[low]; !exists {
+					acceptedSessionless[low] = sub.AgentID
+				}
 			}
 		default:
 			// Subscriber buffer full; do not mark delivered so piggyback/catch-up recovers it.
@@ -1590,7 +1605,7 @@ func (s *Service) RebindSessionPushVersioned(ctx context.Context, mcpSessionID, 
 			}
 		}
 	}
-	if len(deliveredIDs) > 0 && !s.readOnly {
+	if len(deliveredIDs) > 0 && !s.readOnly && transportSuppressesPiggyback(effTransport) {
 		s.MarkDeliveredForSession(ctx, aid, effSess, deliveredIDs, effTransport)
 	}
 }

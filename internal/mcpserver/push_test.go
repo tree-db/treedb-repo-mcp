@@ -756,8 +756,11 @@ func TestMCPStreamableHTTPDeferredBindPreservesReplayControls(t *testing.T) {
 			if gotM1 == nil || gotM1.DeliveredCount != 0 {
 				t.Fatalf("expected skipped M1 DeliveredCount=0, got %+v", gotM1)
 			}
-			if gotM2 == nil || gotM2.DeliveredCount != 1 {
-				t.Fatalf("expected replayed M2 DeliveredCount=1, got %+v", gotM2)
+			// Passive mcp-sse notifications/message replay must NOT stamp
+			// DeliveredCount so the unread message still piggybacks onto the
+			// agent's next MCP tool call.
+			if gotM2 == nil || gotM2.DeliveredCount != 0 {
+				t.Fatalf("expected mcp-sse replayed M2 DeliveredCount=0 (preserves piggyback), got %+v", gotM2)
 			}
 		})
 	}

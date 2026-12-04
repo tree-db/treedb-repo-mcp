@@ -619,8 +619,10 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 				UnreadOnly: &unreadOnly,
 				Limit:      50,
 			}); iErr == nil && len(inbox.Messages) > 0 {
-				// Deliver oldest-first on catch-up replay.
-				var deliveredIDs []string
+				// Deliver oldest-first on catch-up replay. Do NOT stamp
+				// DeliveredBySession for passive mcp-sse notifications/message
+				// frames so unread mail still piggybacks on the agent's next
+				// MCP tool call.
 				for i := len(inbox.Messages) - 1; i >= 0; i-- {
 					m := inbox.Messages[i]
 					if lastEventID != "" && m.ID <= lastEventID {
@@ -632,10 +634,6 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 					if !writeNotif(m) {
 						return
 					}
-					deliveredIDs = append(deliveredIDs, m.ID)
-				}
-				if len(deliveredIDs) > 0 {
-					coordSvc.MarkDeliveredForSession(r.Context(), agentID, sessionID, deliveredIDs, "mcp-sse")
 				}
 			}
 		}
