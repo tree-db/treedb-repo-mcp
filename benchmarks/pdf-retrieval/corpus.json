@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "description": "5 open-access arXiv scientific PDFs spanning ML/NLP prose & dense tables, 2-column physics (LIGO), LaTeX theoretical physics (Maldacena AdS/CFT & Itzykson-Zuber Kontsevich integrals), and long-form RL/math benchmarks (DeepSeekMath).",
+  "documents": [
+    {
+      "filename": "attention.pdf",
+      "url": "https://arxiv.org/pdf/1706.03762.pdf",
+      "arxiv_id": "1706.03762v7",
+      "title": "Attention Is All You Need",
+      "authors": "Ashish Vaswani et al.",
+      "pages": 15,
+      "sha256": "bdfaa68d8984f0dc02beaca527b76f207d99b666d31d1da728ee0728182df697",
+      "characteristics": "Single-column ML paper with prose, Tables 1-4 numerical benchmarks, scaled dot-product & multi-head attention equations, attention visualizations, and references (p.10-12)."
+    },
+    {
+      "filename": "ligo_gw150914.pdf",
+      "url": "https://arxiv.org/pdf/1602.03837.pdf",
+      "arxiv_id": "1602.03837",
+      "title": "Observation of Gravitational Waves from a Binary Black Hole Merger",
+      "authors": "B. P. Abbott et al. (LIGO Scientific Collaboration and Virgo Collaboration)",
+      "pages": 16,
+      "sha256": "e5e864c23d015b69be17e5b5d51b5b462d2829353a867513414b6728f54589c4",
+      "characteristics": "Two-column PRL physics paper with chirp mass equation, Table I inferred parameters, Figures 1-4 captions, unlabeled PRL references (p.8-10), and collaboration author list (p.11-16)."
+    },
+    {
+      "filename": "maldacena_adscft.pdf",
+      "url": "https://arxiv.org/pdf/hep-th/9711200.pdf",
+      "arxiv_id": "hep-th/9711200v3",
+      "title": "The Large N Limit of Superconformal Field Theories and Supergravity",
+      "authors": "Juan Maldacena",
+      "pages": 22,
+      "sha256": "b711c300aac9a8c93d84451675554da8829d4b7d3c1ae23cdd16e94523975f06",
+      "characteristics": "Theoretical physics paper with heavy LaTeX equations (AdS5 x S5, D3/M5/M2/D1+D5 near-horizon metrics, eqs 2.1-2.3), appendix, and references (p.19-22)."
+    },
+    {
+      "filename": "deepseekmath.pdf",
+      "url": "https://arxiv.org/pdf/2402.03300.pdf",
+      "arxiv_id": "2402.03300v3",
+      "title": "DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models",
+      "authors": "Zhihong Shao et al.",
+      "pages": 30,
+      "sha256": "6cc20b3c5b8d25b8b53868fc4ec1792c144f07d67bdf7395138efd4422197e7b",
+      "characteristics": "Long-form ML paper with dense GSM8K/MATH tables (Tables 1-9), GRPO objective & KL estimator equations, Figures 1-7, references (p.22-27), and post-references Appendix A (p.28-30)."
+    },
+    {
+      "filename": "witten_chern_simons.pdf",
+      "url": "https://arxiv.org/pdf/hep-th/9201001.pdf",
+      "arxiv_id": "hep-th/9201001v1",
+      "title": "Combinatorics of the Modular Group II: The Kontsevich Integrals",
+      "authors": "C. Itzykson and J.-B. Zuber",
+      "pages": 47,
+      "sha256": "9e291bdcdfd91ce632554dfe52ca1e86c4d4b2804e73c7d4a1f7e021cc91ba6e",
+      "characteristics": "Mathematical physics paper with dense equations (Kontsevich integrals, Schur functions, Grassmannians/KdV, matrix Airy, Virasoro, Painleve), Tables I-II, and references (p.45-47)."
+    }
+  ]
+}

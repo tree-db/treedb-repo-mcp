@@ -882,6 +882,446 @@ func TestSearchUnifiedPageFilterExcludesGitHubEvenWithExplicitSources(t *testing
 	}
 }
 
+func TestPDFSearchIsReferencesDownWeightingAndExplicitBypass(t *testing.T) {
+	ctx := context.Background()
+	corpusDir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(corpusDir, "paper.pdf"), []byte("%PDF-1.7\n%paper.pdf\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corpusDir, "solver.go"), []byte("package solver\n\nfunc SolveCodeOnlyToken() string { return \"code_only_regression_guard\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Construct a realistic bibliography-collision PDF:
+	// - Page 2 (main body) discusses "kontsevich genus expansion" once with surrounding prose.
+	// - Pages 8 & 9 (# References) repeat "kontsevich genus expansion" heavily across two distinct chunks,
+	//   so raw BM25F scores BOTH bibliography chunks higher than the main-body chunk.
+	doc := &extract.ExtractedDoc{
+		Title:            "Matrix Models and Genus Expansion",
+		Author:           "C. Itzykson and J.-B. Zuber",
+		PageCount:        9,
+		ExtractorVersion: "liteparse-mock-v1",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text:    "Abstract\n\nWe study algebraic aspects of matrix integrals and moduli space curves.",
+			},
+			{
+				PageNum: 2,
+				Text:    "1. Genus Expansion\n\nIn this section we derive the kontsevich genus expansion and preference schedule for intersection numbers over moduli space.",
+			},
+			{
+				PageNum: 8,
+				Text:    "References\n\n[1] Kontsevich genus expansion: kontsevich genus expansion in 2D gravity, preference notes, 1991.\n[2] Kazakov, kontsevich genus expansion and kontsevich genus expansion matrix models, 1990.\n[3] Witten, kontsevich genus expansion over moduli space, 1991.",
+			},
+			{
+				PageNum: 9,
+				Text:    "[4] Brezin, kontsevich genus expansion and kontsevich genus expansion scaling, preference review, 1990.\n[5] Gross and Migdal, kontsevich genus expansion in non-perturbative gravity, 1990.\n[6] Douglas and Shenker, kontsevich genus expansion strings, 1990.",
+			},
+		},
+	}
+
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "pdf-refs-db")
+	cfg.DisableGitHub = true
+	cfg.SetIndexPDFs(true)
+	cfg.PDFChunkSizeRunes = 320
+	cfg.PDFChunkOverlapRunes = 0
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+
+	ext := multiPDFMockExtractor{
+		docs: map[string]*extract.ExtractedDoc{"paper.pdf": doc},
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{PDFExtractor: ext}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	if err := st.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+
+	// 1. Default query without "references": main-body prose (page 2, IsReferences=false)
+	// must rank #1 above BOTH higher-TF bibliography chunks under MaxChunksPerFile=2.
+	for _, explain := range []bool{false, true} {
+		resp, err := eng.SearchCode(ctx, search.CodeOptions{
+			Query:            "kontsevich genus expansion",
+			TopK:             5,
+			MaxChunksPerFile: 2,
+			Explain:          explain,
+		})
+		if err != nil {
+			t.Fatalf("SearchCode(explain=%v): %v", explain, err)
+		}
+		if len(resp.Hits) == 0 {
+			t.Fatalf("SearchCode(explain=%v): expected hits", explain)
+		}
+		if resp.Hits[0].StartPage != 2 || resp.Hits[0].IsReferences {
+			t.Fatalf("SearchCode(explain=%v): expected main-body page 2 at rank 1, got page=%d is_refs=%v score=%f hits=%+v",
+				explain, resp.Hits[0].StartPage, resp.Hits[0].IsReferences, resp.Hits[0].Score, resp.Hits)
+		}
+	}
+
+	// 2. SearchUnified delegates to SearchCode and must also rank main-body page 2 at rank 1.
+	uniResp, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+		Query: "kontsevich genus expansion",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchUnified: %v", err)
+	}
+	if len(uniResp.Hits) == 0 || uniResp.Hits[0].StartPage != 2 || uniResp.Hits[0].IsReferences {
+		t.Fatalf("SearchUnified: expected main-body page 2 at rank 1, got %+v", uniResp.Hits)
+	}
+
+	// 3. Whole-word boundary check: "preference" contains substring "reference" but MUST NOT bypass penalty!
+	prefResp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:            "preference kontsevich genus expansion",
+		TopK:             5,
+		MaxChunksPerFile: 2,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode(preference): %v", err)
+	}
+	if len(prefResp.Hits) == 0 || prefResp.Hits[0].StartPage != 2 || prefResp.Hits[0].IsReferences {
+		t.Fatalf("SearchCode(preference): substring 'reference' in 'preference' must not bypass penalty, got %+v", prefResp.Hits)
+	}
+
+	// 4. Explicit bibliography/references/citation queries MUST bypass the penalty.
+	for _, q := range []string{
+		"references kontsevich genus expansion",
+		"bibliography kontsevich genus expansion",
+		"citation kontsevich genus expansion",
+	} {
+		refResp, err := eng.SearchCode(ctx, search.CodeOptions{
+			Query:            q,
+			TopK:             5,
+			MaxChunksPerFile: 2,
+		})
+		if err != nil {
+			t.Fatalf("SearchCode(%q): %v", q, err)
+		}
+		if len(refResp.Hits) == 0 || !refResp.Hits[0].IsReferences {
+			t.Fatalf("SearchCode(%q): explicit reference query should NOT penalize bibliography hits, got top=%+v", q, refResp.Hits)
+		}
+	}
+
+	// 5. Code search parity check: solver.go still ranks #1 cleanly with zero PDF fields.
+	codeResp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "code_only_regression_guard",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode(code parity): %v", err)
+	}
+	if len(codeResp.Hits) != 1 || codeResp.Hits[0].Path != "solver.go" || codeResp.Hits[0].IsReferences {
+		t.Fatalf("unexpected code parity hit: %+v", codeResp.Hits)
+	}
+
+	// 6. Zero-clone --pack (ReadOnlyPackConfig) preserves is_references down-weighting via persisted sync state.
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	packCfg := config.ReadOnlyPackConfig(cfg.DataDir, "demo/refs-corpus", "pack-v1")
+	packStore, err := store.Open(packCfg, true)
+	if err != nil {
+		t.Fatalf("store.Open ReadOnlyPackConfig: %v", err)
+	}
+	defer packStore.Close()
+	packEng := search.NewEngine(packStore)
+	packResp, err := packEng.SearchCode(ctx, search.CodeOptions{
+		Query:            "kontsevich genus expansion",
+		TopK:             5,
+		MaxChunksPerFile: 2,
+	})
+	if err != nil {
+		t.Fatalf("pack SearchCode: %v", err)
+	}
+	if len(packResp.Hits) == 0 || packResp.Hits[0].StartPage != 2 || packResp.Hits[0].IsReferences {
+		t.Fatalf("pack SearchCode: expected main-body page 2 at rank 1, got %+v", packResp.Hits)
+	}
+}
+
+func TestPDFSearchDeferredRefCollapseNoStarvationAndOverlayParity(t *testing.T) {
+	ctx := context.Background()
+	corpusDir := t.TempDir()
+
+	// Create 8 PDFs: 3 PDFs each have 6 high-TF bibliography chunks + 1 main-body chunk,
+	// and 5 PDFs each have 1 main-body chunk. With TopK=6, MaxChunksPerFile=1, DedupeContent=false,
+	// proportional overfetch must prevent the 3x6=18 bibliography hits from starving surviving files.
+	docs := make(map[string]*extract.ExtractedDoc, 8)
+	for i := 1; i <= 8; i++ {
+		name := fmt.Sprintf("doc%d.pdf", i)
+		if err := os.WriteFile(filepath.Join(corpusDir, name), []byte("%PDF-1.7\n%"+name+"\n%%EOF\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pages := []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text:    fmt.Sprintf("1. Main Result\n\nDocument %d establishes starvation_guard_token for distributed consensus.", i),
+			},
+		}
+		if i <= 3 {
+			// 5 distinct bibliography chunks per PDF (each <= PDFChunkSizeRunes) that all score
+			// higher raw BM25F than page 1, leaving room in expanded hybridMaxPerParent=6 for page 1.
+			for r := 1; r <= 5; r++ {
+				hdr := ""
+				if r == 1 {
+					hdr = "References\n\n"
+				}
+				pages = append(pages, extract.ExtractedPage{
+					PageNum: r + 1,
+					Text: fmt.Sprintf("%s[%d] A. Author et al., starvation_guard_token starvation_guard_token, Proc. %d.\n[%d] B. Author et al., starvation_guard_token starvation_guard_token, 202%d.\n[%d] C. Author et al., starvation_guard_token, 202%d.",
+						hdr, r*3-2, 2010+r, r*3-1, r%5, r*3, r%5),
+				})
+			}
+		}
+		docs[name] = &extract.ExtractedDoc{
+			Title:            fmt.Sprintf("Consensus Paper %d", i),
+			PageCount:        len(pages),
+			ExtractorVersion: "liteparse-mock-v1",
+			Pages:            pages,
+		}
+	}
+
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "pdf-starvation-db")
+	cfg.DisableGitHub = true
+	cfg.SetIndexPDFs(true)
+	cfg.PDFChunkSizeRunes = 300
+	cfg.PDFChunkOverlapRunes = 1
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{PDFExtractor: multiPDFMockExtractor{docs: docs}}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	eng := search.NewEngine(st)
+	noDedupe := false
+
+	// 1. TopK=6, MaxChunksPerFile=1, DedupeContent=false must return 6 distinct non-reference PDFs.
+	resp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:            "starvation_guard_token",
+		TopK:             6,
+		MaxChunksPerFile: 1,
+		DedupeContent:    &noDedupe,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode(TopK=6, MaxChunksPerFile=1): %v", err)
+	}
+	if len(resp.Hits) != 6 {
+		t.Fatalf("expected 6 distinct PDFs without starvation, got %d: %+v", len(resp.Hits), resp.Hits)
+	}
+	seenPaths := make(map[string]bool, 6)
+	for _, h := range resp.Hits {
+		if h.IsReferences {
+			t.Fatalf("expected non-reference main-body hit, got bibliography hit: %+v", h)
+		}
+		if seenPaths[h.Path] {
+			t.Fatalf("duplicate path %q under MaxChunksPerFile=1: %+v", h.Path, resp.Hits)
+		}
+		seenPaths[h.Path] = true
+	}
+
+	// 2. Tiny TopK=1, MaxChunksPerFile=1, DedupeContent=false must still rank main-body prose #1.
+	resp1, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:            "starvation_guard_token",
+		TopK:             1,
+		MaxChunksPerFile: 1,
+		DedupeContent:    &noDedupe,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode(TopK=1, MaxChunksPerFile=1): %v", err)
+	}
+	if len(resp1.Hits) != 1 || resp1.Hits[0].IsReferences || resp1.Hits[0].StartPage != 1 {
+		t.Fatalf("expected non-reference page 1 at rank 1 for TopK=1, got %+v", resp1.Hits)
+	}
+
+	// 3. Non-fast-path commit-overlay search (dirty non-PDF file on HEAD) preserves
+	// is_references down-weighting & deferred parent collapse for indexed PDFs.
+	gitDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", gitDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester", "GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=Tester", "GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(gitDir, "doc1.pdf"), []byte("%PDF-1.7\n%doc1.pdf\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "notes.txt"), []byte("baseline note\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+
+	gitCfg, err := config.DefaultConfig(gitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitCfg.DataDir = filepath.Join(t.TempDir(), "pdf-overlay-refs-db")
+	gitCfg.DisableGitHub = true
+	gitCfg.SetIndexPDFs(true)
+	gitCfg.PDFChunkSizeRunes = 300
+	gitCfg.PDFChunkOverlapRunes = 1
+	gitSt, err := store.Open(gitCfg, false)
+	if err != nil {
+		t.Fatalf("store.Open git: %v", err)
+	}
+	defer gitSt.Close()
+	if _, err := ingest.SyncRepo(ctx, gitSt, ingest.RepoSyncOptions{PDFExtractor: multiPDFMockExtractor{docs: map[string]*extract.ExtractedDoc{"doc1.pdf": docs["doc1.pdf"]}}}); err != nil {
+		t.Fatalf("SyncRepo git: %v", err)
+	}
+	// Make a second commit modifying only notes.txt so Ref="HEAD" triggers non-fast-path overlay search.
+	if err := os.WriteFile(filepath.Join(gitDir, "notes.txt"), []byte("updated unrelated note\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "notes.txt")
+	runGit("commit", "-m", "update notes")
+
+	gitEng := search.NewEngine(gitSt)
+	for _, explain := range []bool{false, true} {
+		ovResp, err := gitEng.SearchCode(ctx, search.CodeOptions{
+			Query:            "starvation_guard_token",
+			Ref:              "HEAD",
+			TopK:             3,
+			MaxChunksPerFile: 1,
+			DedupeContent:    &noDedupe,
+			Explain:          explain,
+		})
+		if err != nil {
+			t.Fatalf("overlay SearchCode(Ref=HEAD, explain=%v): %v", explain, err)
+		}
+		if len(ovResp.Hits) == 0 || ovResp.Hits[0].IsReferences || ovResp.Hits[0].StartPage != 1 {
+			t.Fatalf("overlay SearchCode(Ref=HEAD, explain=%v): expected main-body page 1 at rank 1, got %+v", explain, ovResp.Hits)
+		}
+	}
+}
+
+func TestPDFOverlayMaskedPathsOverfetchAccountsForExpandedCap(t *testing.T) {
+	ctx := context.Background()
+	gitDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", gitDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+
+	// Create 10 markdown files each producing 6 high-TF chunks matching our query token,
+	// plus 1 unchanged PDF with a single lower-TF match.
+	var maskedFiles []string
+	for i := 1; i <= 10; i++ {
+		name := fmt.Sprintf("masked_%02d.md", i)
+		maskedFiles = append(maskedFiles, name)
+		var b strings.Builder
+		for c := 1; c <= 6; c++ {
+			fmt.Fprintf(&b, "# Section %d.%d\n\n", i, c)
+			b.WriteString(strings.Repeat("overlay_mask_budget_token ", 25))
+			b.WriteString("\n\n")
+		}
+		if err := os.WriteFile(filepath.Join(gitDir, name), []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "survivor.pdf"), []byte("%PDF-1.7\n%survivor.pdf\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "initial with 10 masked files and 1 survivor pdf")
+
+	cfg, err := config.DefaultConfig(gitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "pdf-overlay-mask-budget-db")
+	cfg.DisableGitHub = true
+	cfg.SetIndexPDFs(true)
+	cfg.ChunkSizeRunes = 400
+	cfg.ChunkOverlapRunes = 1
+	cfg.PDFChunkSizeRunes = 400
+	cfg.PDFChunkOverlapRunes = 1
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	ext := multiPDFMockExtractor{
+		docs: map[string]*extract.ExtractedDoc{
+			"survivor.pdf": {
+				Title:            "Survivor Paper",
+				PageCount:        1,
+				ExtractorVersion: "liteparse-v2.21.5",
+				Pages: []extract.ExtractedPage{
+					{
+						PageNum: 1,
+						Text:    "1 Introduction\n\nThis unchanged PDF mentions overlay_mask_budget_token once in main prose.",
+					},
+				},
+			},
+		},
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{PDFExtractor: ext}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Delete all 10 markdown files in commit 2 so they become ov.MaskedPaths at Ref="HEAD".
+	for _, name := range maskedFiles {
+		if err := os.Remove(filepath.Join(gitDir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit("add", "-A")
+	runGit("commit", "-m", "delete 10 masked files")
+
+	eng := search.NewEngine(st)
+	noDedupe := false
+	resp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:            "overlay_mask_budget_token",
+		Ref:              "HEAD",
+		TopK:             1,
+		MaxChunksPerFile: 1,
+		DedupeContent:    &noDedupe,
+	})
+	if err != nil {
+		t.Fatalf("overlay SearchCode: %v", err)
+	}
+	if len(resp.Hits) != 1 || resp.Hits[0].Path != "survivor.pdf" {
+		t.Fatalf("expected unchanged survivor.pdf at rank 1 without starvation by 10x6 masked chunks, got %+v", resp.Hits)
+	}
+}
+
 func BenchmarkPDFGetFileContextPageSliceVsFull(b *testing.B) {
 	ctx := context.Background()
 	corpusDir := b.TempDir()

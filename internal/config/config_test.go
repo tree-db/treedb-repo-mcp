@@ -219,6 +219,12 @@ func TestSourceKindAutoDetectAndPDFClassification(t *testing.T) {
 	if gitCfg.EffectivePDFChunkSizeRunes() != DefaultPDFChunkSizeRunes || gitCfg.EffectivePDFChunkOverlapRunes() != DefaultPDFChunkOverlapRunes {
 		t.Fatalf("unexpected default PDF chunk sizing: %d/%d", gitCfg.EffectivePDFChunkSizeRunes(), gitCfg.EffectivePDFChunkOverlapRunes())
 	}
+	if DefaultPDFChunkSizeRunes != 1500 || DefaultPDFChunkOverlapRunes != 220 {
+		t.Fatalf("locked PDF chunk defaults drifted: got %d/%d, want 1500/220", DefaultPDFChunkSizeRunes, DefaultPDFChunkOverlapRunes)
+	}
+	if gitCfg.ChunkSizeRunes != 3000 || gitCfg.ChunkOverlapRunes != 300 {
+		t.Fatalf("git repo code chunk defaults must remain 3000/300, got %d/%d", gitCfg.ChunkSizeRunes, gitCfg.ChunkOverlapRunes)
+	}
 
 	// Forcing IndexPDFs=true on a git repo enables .pdf and appends PDF chunk sizing to fingerprint.
 	gitCfg.SetIndexPDFs(true)
@@ -228,8 +234,8 @@ func TestSourceKindAutoDetectAndPDFClassification(t *testing.T) {
 	if ext, lang, ok, reason := gitCfg.ClassifyRepoFile("papers/test.pdf"); !ok || ext != "pdf" || lang != "pdf" || reason != "" {
 		t.Fatalf("expected .pdf included when IndexPDFs=true, got ext=%q lang=%q ok=%v reason=%q", ext, lang, ok, reason)
 	}
-	if got := gitCfg.ChunkConfigFingerprint(); got != "v2|start|snap:3000:300|pdf:1500:220" {
-		t.Fatalf("PDF-enabled ChunkConfigFingerprint = %q, want v2|start|snap:3000:300|pdf:1500:220", got)
+	if got := gitCfg.ChunkConfigFingerprint(); got != "v2|start|snap:3000:300|pdf:v2:1500:220" {
+		t.Fatalf("PDF-enabled ChunkConfigFingerprint = %q, want v2|start|snap:3000:300|pdf:v2:1500:220", got)
 	}
 
 	// Non-git corpus dir auto-detects "corpus" and enables PDFs by default.

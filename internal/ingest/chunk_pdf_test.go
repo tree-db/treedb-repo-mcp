@@ -570,3 +570,425 @@ func TestChunkExtractedPDFCodeRabbitRegressions(t *testing.T) {
 		})
 	}
 }
+
+func TestChunkExtractedPDFPlainTextAcademicHeadingsTitleAndReferences(t *testing.T) {
+	doc := &extract.ExtractedDoc{
+		PageCount:        5,
+		ExtractorVersion: "liteparse-v2.21.5",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text: "arXiv:2402.03300v3 [cs.CL] 27 Apr 2024\n\n" +
+					"DeepSeekMath: Pushing the Limits of Mathematical\n" +
+					"Reasoning in Open Language Models\n\n" +
+					"Zhihong Shao1, Peiyi Wang1, Qihao Zhu1\n" +
+					"1DeepSeek-AI\n" +
+					"Abstract\n\n" +
+					"Mathematical reasoning poses a challenge for language models.\n\n" +
+					"1. Introduction                                                     1\n" +
+					"2. Methods                                                          2\n",
+			},
+			{
+				PageNum: 2,
+				Text: "1. Introduction\n\n" +
+					"We introduce GRPO for reinforcement learning [1, 2, 3].\n\n" +
+					"1.1. Scaled Dot-Product Attention\n\n" +
+					"Attention computes softmax over scaled dot products.\n",
+			},
+			{
+				PageNum: 3,
+				Text: "References\n\n" +
+					"[1] Jimmy Lei Ba and Geoffrey E Hinton. Layer normalization. arXiv:1607.06450, 2016.\n" +
+					"[2] Nitish Srivastava et al. Dropout: a simple way to prevent overfitting. JMLR, 2014.\n",
+			},
+			{
+				PageNum: 4,
+				Text: "A. Appendix\n\n" +
+					"A.1. Analysis of Reinforcement Learning\n\n" +
+					"Detailed gradient derivations for policy optimization.\n",
+			},
+		},
+	}
+
+	cfg := config.Config{
+		PDFChunkSizeRunes:    1500,
+		PDFChunkOverlapRunes: 220,
+	}
+	res, err := ChunkExtractedPDF("paper.pdf", "paper.pdf", doc, cfg)
+	if err != nil {
+		t.Fatalf("ChunkExtractedPDF plain-text: %v", err)
+	}
+	wantTitle := "DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models"
+	if res.Title != wantTitle {
+		t.Fatalf("Title = %q, want %q", res.Title, wantTitle)
+	}
+
+	var introCh, subCh, refCh, appCh *PDFChunk
+	for i := range res.Chunks {
+		ch := &res.Chunks[i]
+		switch {
+		case strings.Contains(ch.Chunk.Text, "We introduce GRPO"):
+			introCh = ch
+		case strings.Contains(ch.Chunk.Text, "Attention computes softmax"):
+			subCh = ch
+		case strings.Contains(ch.Chunk.Text, "Jimmy Lei Ba"):
+			refCh = ch
+		case strings.Contains(ch.Chunk.Text, "Detailed gradient derivations"):
+			appCh = ch
+		}
+	}
+	if introCh == nil || subCh == nil || refCh == nil || appCh == nil {
+		t.Fatalf("missing expected plain-text PDF chunks (got %d total)", len(res.Chunks))
+	}
+	if introCh.Heading != "1. Introduction" || introCh.IsReferences {
+		t.Fatalf("intro chunk: heading=%q isRefs=%v", introCh.Heading, introCh.IsReferences)
+	}
+	if subCh.Heading != "1. Introduction > 1.1. Scaled Dot-Product Attention" || subCh.IsReferences {
+		t.Fatalf("sub chunk: heading=%q isRefs=%v", subCh.Heading, subCh.IsReferences)
+	}
+	if !strings.Contains(string(subCh.EmbedText), wantTitle+" | 1. Introduction > 1.1. Scaled Dot-Product Attention | Pages p2") {
+		t.Fatalf("sub chunk EmbedText missing inferred title + section header:\n%s", string(subCh.EmbedText))
+	}
+	if !refCh.IsReferences || refCh.Heading != "References" {
+		t.Fatalf("references chunk: heading=%q isRefs=%v, want References + true", refCh.Heading, refCh.IsReferences)
+	}
+	if appCh.IsReferences || !strings.Contains(appCh.Heading, "A. Appendix") {
+		t.Fatalf("post-references appendix must clear IsReferences: heading=%q isRefs=%v", appCh.Heading, appCh.IsReferences)
+	}
+
+	// Verify unlabeled PRL-style bibliography detection without a "References" heading.
+	prlDoc := &extract.ExtractedDoc{
+		PageCount:        2,
+		ExtractorVersion: "liteparse-v2.21.5",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text: "PRL 116, 061102 (2016) PHYSICAL REVIEW LETTERS\n" +
+					"Observation of Gravitational Waves from a Binary Black Hole Merger\n" +
+					"B. P. Abbott et al.\n\n" +
+					strings.Repeat("The binary black hole inspiral signal was observed by LIGO [1, 2]. ", 28),
+			},
+			{
+				PageNum: 2,
+				Text: "[10] R. W. P. Drever, K. S. Thorne, and R. Weiss, LIGO Report, 1989.\n" +
+					"[11] J. Hough et al., Interferometric gravitational wave detector, 1989.\n" +
+					"[12] B. P. Abbott et al., Observation of Gravitational Waves, PRL 116, 2016.\n",
+			},
+		},
+	}
+	prlRes, err := ChunkExtractedPDF("ligo.pdf", "ligo.pdf", prlDoc, cfg)
+	if err != nil {
+		t.Fatalf("ChunkExtractedPDF PRL: %v", err)
+	}
+	if prlRes.Title != "Observation of Gravitational Waves from a Binary Black Hole Merger" {
+		t.Fatalf("PRL Title = %q", prlRes.Title)
+	}
+	foundBody, foundPRLRef := false, false
+	for _, ch := range prlRes.Chunks {
+		if strings.Contains(ch.Chunk.Text, "inspiral signal") && !strings.Contains(ch.Chunk.Text, "[10]") {
+			foundBody = true
+			if ch.IsReferences {
+				t.Fatalf("PRL main-body chunk falsely tagged IsReferences=true")
+			}
+		}
+		if strings.Contains(ch.Chunk.Text, "R. W. P. Drever") {
+			foundPRLRef = true
+			if !ch.IsReferences {
+				t.Fatalf("unlabeled PRL-style bibliography chunk must be tagged IsReferences=true")
+			}
+		}
+	}
+	if !foundBody || !foundPRLRef {
+		t.Fatalf("PRL chunks missing: foundBody=%v foundPRLRef=%v", foundBody, foundPRLRef)
+	}
+}
+
+func TestPDFPlainTextHeadingAndBibliographyGuards(t *testing.T) {
+	// 1. Plain-text heading parser rejects numbered sentences, decimal metrics,
+	// prose "Appendix ..." sentences, and dot-leader TOC entries, while keeping real headings.
+	rejectLines := []string{
+		"1. First we normalize the activations.",
+		"1.5 Million parameters.",
+		"1.5 Million parameters",
+		"0.12 Average latency",
+		"0.95 Precision",
+		"1.05 Average score",
+		"Appendix A proves the convergence bound.",
+		"Appendix A proves the convergence bound",
+		"1. Introduction ........ 4",
+		"2.3 Methods . . . . 12",
+		"3.1 Results...15",
+	}
+	for _, line := range rejectLines {
+		if lvl, title, ok := parsePDFHeadingLine(line); ok {
+			t.Fatalf("parsePDFHeadingLine(%q) = (%d, %q, true), want false", line, lvl, title)
+		}
+	}
+
+	acceptLines := []struct {
+		line string
+		lvl  int
+	}{
+		{"1 Introduction", 1},
+		{"1. Introduction", 1},
+		{"3.2.1 Scaled Dot-Product Attention", 3},
+		{"Appendix A", 1},
+		{"Appendix A: Convergence Proofs", 1},
+		{"Appendix: Additional Results", 1},
+		{"A. Appendix", 1},
+		{"A.1. Analysis of Reinforcement Learning", 2},
+	}
+	for _, tc := range acceptLines {
+		if lvl, _, ok := parsePDFHeadingLine(tc.line); !ok || lvl != tc.lvl {
+			t.Fatalf("parsePDFHeadingLine(%q) = (%d, _, %v), want lvl=%d ok=true", tc.line, lvl, ok, tc.lvl)
+		}
+	}
+
+	// 2. Normal [1]/[2]/[3] numbered lists under an explicit non-reference heading (and standalone)
+	// MUST NOT be tagged IsReferences=true, while real PRL-style references MUST be tagged IsReferences=true.
+	guaranteesDoc := &extract.ExtractedDoc{
+		PageCount:        2,
+		ExtractorVersion: "liteparse-v2.21.5",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text: "Scaling Laws for GPT4\n" +
+					"Łukasz Kowalski1\n\n" +
+					"## 2. Protocol Guarantees\n\n" +
+					"[1] Linearizability of single-key reads and writes across replicas.\n" +
+					"[2] Crash durability with atomic WAL segment recovery.\n" +
+					"[3] Bounded memory usage under concurrent compaction.\n\n" +
+					"$$\n1 Introduction\n$$\n\n" +
+					"<table><tr><td>2 Methods</td></tr></table>\n",
+			},
+			{
+				PageNum: 2,
+				Text: "Notes on AdS5\n\n" +
+					"[1] Checksum verification on every page load.\n" +
+					"[2] Snapshot isolation for long-running scans.\n" +
+					"[3] Deterministic key ordering across epochs.\n",
+			},
+		},
+	}
+	res, err := ChunkExtractedPDF("guarantees.pdf", "guarantees.pdf", guaranteesDoc, config.Config{
+		PDFChunkSizeRunes:    1500,
+		PDFChunkOverlapRunes: 0,
+	})
+	if err != nil {
+		t.Fatalf("ChunkExtractedPDF guarantees: %v", err)
+	}
+	if res.Title != "Scaling Laws for GPT4" {
+		t.Fatalf("Title = %q, want %q (uppercase+digit must not be skipped as author)", res.Title, "Scaling Laws for GPT4")
+	}
+	for _, ch := range res.Chunks {
+		if ch.IsReferences {
+			t.Fatalf("normal numbered list chunk falsely tagged IsReferences=true: heading=%q text=%q", ch.Heading, ch.Chunk.Text)
+		}
+		if strings.Contains(ch.Heading, "1 Introduction") || strings.Contains(ch.Heading, "2 Methods") {
+			t.Fatalf("heading leaked from inside math/HTML table block: %q", ch.Heading)
+		}
+	}
+	if !isLikelyPDFAuthorLine("Łukasz Kowalski1") {
+		t.Fatalf("expected non-ASCII author line 'Łukasz Kowalski1' to be detected as author")
+	}
+	if isLikelyPDFAuthorLine("Notes on AdS5") {
+		t.Fatalf("expected 'Notes on AdS5' NOT to be misclassified as author line")
+	}
+
+	// 3. Subheadings nested under # References (e.g. ## Primary Sources -> "References > Primary Sources")
+	// must stay tagged IsReferences=true, while a sibling # Appendix A exits references cleanly.
+	nestedRefDoc := &extract.ExtractedDoc{
+		Title:            "Nested Bibliography Paper",
+		PageCount:        3,
+		ExtractorVersion: "liteparse-v2.21.5",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text:    "# Introduction\n\nMain body prose before references.",
+			},
+			{
+				PageNum: 2,
+				Text: "# References\n\n" +
+					"General reference preamble.\n\n" +
+					"## Primary Sources\n\n" +
+					"Archival primary source citation entry A (1985).\n\n" +
+					"## Secondary Literature\n\n" +
+					"Secondary literature monograph entry B (2019).\n",
+			},
+			{
+				PageNum: 3,
+				Text:    "# Appendix A\n\nProof details after bibliography.",
+			},
+		},
+	}
+	nestedRes, err := ChunkExtractedPDF("nested_refs.pdf", "nested_refs.pdf", nestedRefDoc, config.Config{
+		PDFChunkSizeRunes:    1500,
+		PDFChunkOverlapRunes: 220,
+	})
+	if err != nil {
+		t.Fatalf("ChunkExtractedPDF nested_refs: %v", err)
+	}
+	var primaryCh, secondaryCh, appendixCh *PDFChunk
+	for i := range nestedRes.Chunks {
+		ch := &nestedRes.Chunks[i]
+		switch {
+		case strings.Contains(ch.Chunk.Text, "Archival primary source"):
+			primaryCh = ch
+		case strings.Contains(ch.Chunk.Text, "Secondary literature monograph"):
+			secondaryCh = ch
+		case strings.Contains(ch.Chunk.Text, "Proof details after bibliography"):
+			appendixCh = ch
+		}
+	}
+	if primaryCh == nil || secondaryCh == nil || appendixCh == nil {
+		t.Fatalf("missing expected nested reference chunks (got %d)", len(nestedRes.Chunks))
+	}
+	if !primaryCh.IsReferences || primaryCh.Heading != "References > Primary Sources" {
+		t.Fatalf("primary sources chunk: heading=%q isRefs=%v, want References > Primary Sources + true", primaryCh.Heading, primaryCh.IsReferences)
+	}
+	if !secondaryCh.IsReferences || secondaryCh.Heading != "References > Secondary Literature" {
+		t.Fatalf("secondary literature chunk: heading=%q isRefs=%v, want References > Secondary Literature + true", secondaryCh.Heading, secondaryCh.IsReferences)
+	}
+	if appendixCh.IsReferences || appendixCh.Heading != "Appendix A" {
+		t.Fatalf("sibling # Appendix A must exit references: heading=%q isRefs=%v", appendixCh.Heading, appendixCh.IsReferences)
+	}
+}
+
+func TestChunkExtractedPDFPhase35Regressions(t *testing.T) {
+	// 1. Numbered bibliography entries under References (including without trailing
+	// period like "2. Jones, B. Second study (2020)") must NOT split into non-ref
+	// sections, while a following "Appendix A" must exit references cleanly.
+	numBibDoc := &extract.ExtractedDoc{
+		Title:            "Numbered Bib Paper",
+		PageCount:        3,
+		ExtractorVersion: "liteparse-v2.21.5",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text:    "1 Introduction\n\nMain body prose before numbered bibliography.",
+			},
+			{
+				PageNum: 2,
+				Text: "References\n" +
+					"1. Smith, A. First study (2019).\n" +
+					"2. Jones, B. Second study (2020)\n" +
+					"3. Plain Numbered Reference Entry\n",
+			},
+			{
+				PageNum: 3,
+				Text:    "Appendix A\nProof details after numbered bibliography.",
+			},
+		},
+	}
+	numBibRes, err := ChunkExtractedPDF("numbered_bib.pdf", "numbered_bib.pdf", numBibDoc, config.Config{
+		PDFChunkSizeRunes:    1500,
+		PDFChunkOverlapRunes: 220,
+	})
+	if err != nil {
+		t.Fatalf("ChunkExtractedPDF numbered_bib: %v", err)
+	}
+	var jonesCh, plainEntryCh, appCh *PDFChunk
+	for i := range numBibRes.Chunks {
+		ch := &numBibRes.Chunks[i]
+		if strings.Contains(ch.Chunk.Text, "Jones, B. Second study (2020)") {
+			jonesCh = ch
+		}
+		if strings.Contains(ch.Chunk.Text, "Plain Numbered Reference Entry") {
+			plainEntryCh = ch
+		}
+		if strings.Contains(ch.Chunk.Text, "Proof details after numbered bibliography") {
+			appCh = ch
+		}
+	}
+	if jonesCh == nil || plainEntryCh == nil || appCh == nil {
+		t.Fatalf("missing expected chunks in numbered_bib (got %d)", len(numBibRes.Chunks))
+	}
+	if jonesCh != plainEntryCh {
+		t.Fatalf("expected numbered bibliography entries to stay in the same References section without splitting")
+	}
+	if !jonesCh.IsReferences || jonesCh.Heading != "References" {
+		t.Fatalf("numbered bibliography chunk: heading=%q isRefs=%v, want References + true", jonesCh.Heading, jonesCh.IsReferences)
+	}
+	if appCh.IsReferences || appCh.Heading != "Appendix A" {
+		t.Fatalf("Appendix A must exit numbered references: heading=%q isRefs=%v", appCh.Heading, appCh.IsReferences)
+	}
+	if _, _, ok := parsePDFHeadingLine("2. Jones, B. Second study (2020)"); ok {
+		t.Fatalf("parsePDFHeadingLine must reject numbered citation line with author initial/year")
+	}
+
+	// 2. Explicit Markdown ATX H1 within the 40-line fullText scan window (e.g.
+	// on page 2 after a cover/preamble page 1) must win over inferPlainTextPDFTitle.
+	coverH1Doc := &extract.ExtractedDoc{
+		PageCount:        2,
+		ExtractorVersion: "lightonocr-v1",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text:    "Technical Memorandum Series\nCover Sheet Preamble",
+			},
+			{
+				PageNum: 2,
+				Text:    "# True Markdown Document Title\n\nBody text starts on page 2.",
+			},
+		},
+	}
+	coverH1Res, err := ChunkExtractedPDF("cover_h1.pdf", "cover_h1.pdf", coverH1Doc, config.Config{
+		PDFChunkSizeRunes:    1500,
+		PDFChunkOverlapRunes: 220,
+	})
+	if err != nil {
+		t.Fatalf("ChunkExtractedPDF cover_h1: %v", err)
+	}
+	if coverH1Res.Title != "True Markdown Document Title" {
+		t.Fatalf("Title = %q, want %q", coverH1Res.Title, "True Markdown Document Title")
+	}
+
+	// 3. An unclosed <table> must NOT suppress subsequent headings in buildPDFHeadingIndex / headingAtPDF.
+	unclosedTableDoc := &extract.ExtractedDoc{
+		Title:            "Unclosed Table Paper",
+		PageCount:        2,
+		ExtractorVersion: "lightonocr-v1",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text:    "# Overview\n\n<table><tr><td>Cell A</td></tr>\nSome unclosed table text.",
+			},
+			{
+				PageNum: 2,
+				Text:    "# Results\n\nExperimental results after unclosed table.",
+			},
+		},
+	}
+	unclosedRes, err := ChunkExtractedPDF("unclosed_table.pdf", "unclosed_table.pdf", unclosedTableDoc, config.Config{
+		PDFChunkSizeRunes:    1500,
+		PDFChunkOverlapRunes: 220,
+	})
+	if err != nil {
+		t.Fatalf("ChunkExtractedPDF unclosed_table: %v", err)
+	}
+	foundResults := false
+	for _, ch := range unclosedRes.Chunks {
+		if strings.Contains(ch.Chunk.Text, "Experimental results after unclosed table") {
+			foundResults = true
+			if ch.Heading != "Results" {
+				t.Fatalf("heading after unclosed <table> = %q, want %q", ch.Heading, "Results")
+			}
+		}
+	}
+	if !foundResults {
+		t.Fatalf("missing Results chunk in unclosed_table test")
+	}
+
+	// 4. Bare-year timeline lists must NOT be misclassified as bibliography chunks,
+	// while real headingless PRL bibliography chunks remain detected.
+	timelineChunk := "[1] Opened the first site in 2019\n[2] Added a second site in 2020\n[3] Closed the pilot in 2021\n"
+	if looksLikeBibliographyChunk(timelineChunk) {
+		t.Fatalf("timeline list with bare years must not be classified as bibliography")
+	}
+	prlBibChunk := "[1] A. Einstein, Sitzungsber. K. Preuss. Akad. Wiss. 1, 688 (1916).\n" +
+		"[2] B. P. Abbott et al. (LIGO Scientific Collaboration), Phys. Rev. Lett. 116, 061102 (2016).\n" +
+		"[3] J. Aasi et al., Classical Quantum Gravity 32, 074001 (2015).\n"
+	if !looksLikeBibliographyChunk(prlBibChunk) {
+		t.Fatalf("real PRL bibliography chunk must still be classified as bibliography")
+	}
+}

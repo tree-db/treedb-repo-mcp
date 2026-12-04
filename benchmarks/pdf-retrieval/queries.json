@@ -1,0 +1,251 @@
+{
+  "version": 1,
+  "description": "35-query natural-language PDF retrieval benchmark across 5 real arXiv papers with exact physical page gold labels spanning factual prose, dense numerical tables, equations/math, 2-column figures/cross-paper disambiguation, and bibliography-collision queries.",
+  "queries": [
+    {
+      "id": "q01",
+      "category": "factual_prose",
+      "query": "What hardware GPUs, batching setup, and training duration were used to train the Transformer on WMT 2014?",
+      "pdf": "attention.pdf",
+      "pages": [7]
+    },
+    {
+      "id": "q02",
+      "category": "factual_prose",
+      "query": "What Adam optimizer beta values, learning rate warmup schedule, and label smoothing epsilon did the Transformer use?",
+      "pdf": "attention.pdf",
+      "pages": [7, 8]
+    },
+    {
+      "id": "q03",
+      "category": "factual_prose",
+      "query": "What was the measured arrival time delay of GW150914 between the LIGO Livingston and Hanford observatories?",
+      "pdf": "ligo_gw150914.pdf",
+      "pages": [1, 2]
+    },
+    {
+      "id": "q04",
+      "category": "factual_prose",
+      "query": "What false alarm rate and sigma significance were reported for GW150914 in the binary coalescence search?",
+      "pdf": "ligo_gw150914.pdf",
+      "pages": [6, 7]
+    },
+    {
+      "id": "q05",
+      "category": "factual_prose",
+      "query": "How does the low-energy decoupling limit connect conformal field theories on branes to supergravity on Anti-de Sitter spaces?",
+      "pdf": "maldacena_adscft.pdf",
+      "pages": [1, 2]
+    },
+    {
+      "id": "q06",
+      "category": "factual_prose",
+      "query": "How does the iterative Common Crawl data collection pipeline use a FastText classifier to curate the mathematical pretraining corpus?",
+      "pdf": "deepseekmath.pdf",
+      "pages": [4, 5]
+    },
+    {
+      "id": "q07",
+      "category": "factual_prose",
+      "query": "Why does code training benefit mathematical reasoning whereas training on arXiv papers appears ineffective?",
+      "pdf": "deepseekmath.pdf",
+      "pages": [15, 16, 17]
+    },
+    {
+      "id": "q08",
+      "category": "factual_prose",
+      "query": "How do Kontsevich integrals act as generating functions for intersection theory over the moduli space of curves?",
+      "pdf": "witten_chern_simons.pdf",
+      "pages": [1, 2]
+    },
+    {
+      "id": "q09",
+      "category": "dense_table",
+      "query": "Compare per-layer complexity, sequential operations, and maximum path length between Self-Attention, Recurrent, and Convolutional layers",
+      "pdf": "attention.pdf",
+      "pages": [6]
+    },
+    {
+      "id": "q10",
+      "category": "dense_table",
+      "query": "What WMT 2014 English-to-German and English-to-French BLEU scores and training FLOPs did the big Transformer achieve versus ConvS2S?",
+      "pdf": "attention.pdf",
+      "pages": [8]
+    },
+    {
+      "id": "q11",
+      "category": "dense_table",
+      "query": "How do variations in the number of attention heads, key dimension, model size, and dropout affect development perplexity and BLEU?",
+      "pdf": "attention.pdf",
+      "pages": [9]
+    },
+    {
+      "id": "q12",
+      "category": "dense_table",
+      "query": "What English constituency parsing F1 scores on the WSJ dataset did the 4-layer Transformer achieve compared to BerkeleyParser?",
+      "pdf": "attention.pdf",
+      "pages": [10]
+    },
+    {
+      "id": "q13",
+      "category": "dense_table",
+      "query": "How does DeepSeekMath-Base 7B compare against Minerva and Llemma 34B across English and Chinese math benchmarks?",
+      "pdf": "deepseekmath.pdf",
+      "pages": [8]
+    },
+    {
+      "id": "q14",
+      "category": "dense_table",
+      "query": "What GSM8K and MATH benchmark accuracies did DeepSeekMath-RL 7B achieve under Chain-of-Thought and Tool-Integrated Reasoning?",
+      "pdf": "deepseekmath.pdf",
+      "pages": [12]
+    },
+    {
+      "id": "q15",
+      "category": "dense_table",
+      "query": "Compare two-stage versus one-stage code and math mixed training results for DeepSeek-LLM 1.3B with and without tool use",
+      "pdf": "deepseekmath.pdf",
+      "pages": [16, 17]
+    },
+    {
+      "id": "q16",
+      "category": "math_equation",
+      "query": "Write the Scaled Dot-Product Attention softmax equation and explain why dot products are divided by the square root of d_k",
+      "pdf": "attention.pdf",
+      "pages": [4]
+    },
+    {
+      "id": "q17",
+      "category": "math_equation",
+      "query": "What sinusoidal sine and cosine frequency formula defines positional encodings in the Transformer?",
+      "pdf": "attention.pdf",
+      "pages": [5, 6]
+    },
+    {
+      "id": "q18",
+      "category": "math_equation",
+      "query": "How is the gravitational-wave chirp mass defined in terms of component masses m1 m2 and frequency evolution?",
+      "pdf": "ligo_gw150914.pdf",
+      "pages": [3]
+    },
+    {
+      "id": "q19",
+      "category": "math_equation",
+      "query": "Give the near-horizon D3 brane metric yielding AdS5 times S5 and the relation for the sphere radius in alpha prime units",
+      "pdf": "maldacena_adscft.pdf",
+      "pages": [3, 4]
+    },
+    {
+      "id": "q20",
+      "category": "math_equation",
+      "query": "How does Group Relative Policy Optimization define its policy objective and unbiased Schulman KL divergence penalty without a critic?",
+      "pdf": "deepseekmath.pdf",
+      "pages": [13, 14]
+    },
+    {
+      "id": "q21",
+      "category": "math_equation",
+      "query": "Derive the matrix Airy integral equation and the Virasoro Witt algebra commutation relations for operators L_m",
+      "pdf": "witten_chern_simons.pdf",
+      "pages": [30, 31, 32]
+    },
+    {
+      "id": "q22",
+      "category": "math_equation",
+      "query": "How do Grassmannians and Plucker relations show that the second derivative of ln Z satisfies the KdV hierarchy?",
+      "pdf": "witten_chern_simons.pdf",
+      "pages": [20, 25, 26, 27]
+    },
+    {
+      "id": "q23",
+      "category": "figure_disambiguation",
+      "query": "What bandpass and band-reject filtering was applied to the Hanford H1 and Livingston L1 strain waveforms in Figure 1?",
+      "pdf": "ligo_gw150914.pdf",
+      "pages": [2]
+    },
+    {
+      "id": "q24",
+      "category": "figure_disambiguation",
+      "query": "What do the numerical relativity black hole horizon inset images and Keplerian separation curve show in Figure 2?",
+      "pdf": "ligo_gw150914.pdf",
+      "pages": [3]
+    },
+    {
+      "id": "q25",
+      "category": "figure_disambiguation",
+      "query": "What primary mass, secondary mass, final black hole mass, and final spin were inferred for the GW150914 merger?",
+      "pdf": "ligo_gw150914.pdf",
+      "pages": [7]
+    },
+    {
+      "id": "q26",
+      "category": "figure_disambiguation",
+      "query": "What long-distance dependency and anaphora resolution behaviors are illustrated in the layer 5 encoder self-attention visualizations?",
+      "pdf": "attention.pdf",
+      "pages": [13, 14]
+    },
+    {
+      "id": "q27",
+      "category": "figure_disambiguation",
+      "query": "What near-horizon geometries and radii arise for M5 branes and M2 branes with 16 to 32 supersymmetries?",
+      "pdf": "maldacena_adscft.pdf",
+      "pages": [9, 10, 11]
+    },
+    {
+      "id": "q28",
+      "category": "figure_disambiguation",
+      "query": "How does the D1+D5 brane system with 8 to 16 supersymmetries lead to a (4,4) superconformal field theory?",
+      "pdf": "maldacena_adscft.pdf",
+      "pages": [11, 12, 13]
+    },
+    {
+      "id": "q29",
+      "category": "figure_disambiguation",
+      "query": "How does Figure 4 illustrate the architectural difference between PPO using a value model and GRPO group baseline computation?",
+      "pdf": "deepseekmath.pdf",
+      "pages": [13]
+    },
+    {
+      "id": "q30",
+      "category": "figure_disambiguation",
+      "query": "Where are the genus expansion intersection number tables and the singular Painleve equation analysis presented?",
+      "pdf": "witten_chern_simons.pdf",
+      "pages": [38, 41, 42]
+    },
+    {
+      "id": "q31",
+      "category": "bibliography_collision",
+      "query": "layer normalization and deep residual connections around each encoder and decoder sub-layer",
+      "pdf": "attention.pdf",
+      "pages": [2, 3]
+    },
+    {
+      "id": "q32",
+      "category": "bibliography_collision",
+      "query": "neural machine translation with byte-pair encoding subword units and dropout regularization to prevent overfitting",
+      "pdf": "attention.pdf",
+      "pages": [7, 8]
+    },
+    {
+      "id": "q33",
+      "category": "bibliography_collision",
+      "query": "verify step by step mathematical reasoning with outcome supervision and process supervision reward models",
+      "pdf": "deepseekmath.pdf",
+      "pages": [13, 14]
+    },
+    {
+      "id": "q34",
+      "category": "bibliography_collision",
+      "query": "supergravity in diverse dimensions, super-singletons, and matrix theory relation to Anti-de Sitter dynamics",
+      "pdf": "maldacena_adscft.pdf",
+      "pages": [16, 17, 18]
+    },
+    {
+      "id": "q35",
+      "category": "bibliography_collision",
+      "query": "Harish-Chandra Itzykson-Zuber formula and Kazakov Kostov genus expansion in 2D quantum gravity matrix models",
+      "pdf": "witten_chern_simons.pdf",
+      "pages": [8, 32]
+    }
+  ]
+}
