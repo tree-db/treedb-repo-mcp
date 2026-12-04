@@ -197,6 +197,23 @@ command = "treedb-repo-mcp"
 args = ["mcp", "--pack", "/path/to/unpacked-pack", "--profile=docs"]
 ```
 
+### Zero-Server HTTP / S3 / R2 Document Packs (`--emit-remote-layout` + `--remote-range`)
+
+Publish a static PDF/document corpus pack to any HTTP/S3/R2 bucket—no search server required. Passing an `https://` URL to `--pack` automatically enables `--remote-range`, downloads only the tiny `treedb-index-meta-*.tar.zst` index archive, keeps `0` local `.log`/`.tca` segment files on disk, and caches fetched blocks under `<cache-dir>/.../.range-blocks` (`--range-disk-cache-bytes`, default `256 MiB`) for `0` HTTP Range requests on warm repeats:
+
+```sh
+# 1. Build and verify the remote-layout pack (meta archive + flat segment assets + manifest)
+treedb-repo-mcp pack --dir /path/to/pdfs --sync --emit-remote-layout=true --out /tmp/papers-remote-pack
+treedb-repo-mcp verify-pack --dir /tmp/papers-remote-pack
+
+# 2. Upload treedb-index-manifest.json, treedb-index-meta-*.tar.zst, and treedb-seg-* to S3 / R2 / static HTTP
+aws s3 sync /tmp/papers-remote-pack s3://my-bucket/packs/papers/ --exclude "treedb-index-snapshot.tar.zst"
+
+# 3. Connect any MCP client directly to the static HTTPS prefix (auto-enables --remote-range)
+claude mcp add --transport stdio papers-remote -- \
+  treedb-repo-mcp mcp --pack https://cdn.example.com/packs/papers --profile=docs
+```
+
 ### Multi-Source `repos.toml` (`[[sources]]` Alias)
 
 Combine local PDF corpora and git repositories in one config served with `treedb-repo-mcp mcp --config ~/.config/treedb-mcp/repos.toml --profile=docs`:

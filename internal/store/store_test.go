@@ -2057,3 +2057,49 @@ func TestStoreWarmupVectorIndex(t *testing.T) {
 		})
 	}
 }
+
+func TestSyncStateRecordSourceKindPersistence(t *testing.T) {
+	ctx := context.Background()
+	corpusDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(corpusDir, "guide.md"), []byte("# Guide\n\nCorpus persistence test.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		RepoDir:       corpusDir,
+		DataDir:       filepath.Join(t.TempDir(), "data"),
+		DisableGitHub: true,
+	}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		_ = st.Close()
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	rec, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok {
+		_ = st.Close()
+		t.Fatalf("GetSyncState(RW): ok=%v err=%v", ok, err)
+	}
+	if rec.SourceKind != config.SourceKindCorpus {
+		_ = st.Close()
+		t.Fatalf("RW SourceKind = %q, want %q", rec.SourceKind, config.SourceKindCorpus)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close RW: %v", err)
+	}
+
+	ro, err := store.Open(cfg, true)
+	if err != nil {
+		t.Fatalf("store.Open RO: %v", err)
+	}
+	defer ro.Close()
+	roRec, ok, err := ro.GetSyncState("repo")
+	if err != nil || !ok {
+		t.Fatalf("GetSyncState(RO): ok=%v err=%v", ok, err)
+	}
+	if roRec.SourceKind != config.SourceKindCorpus {
+		t.Fatalf("RO SourceKind = %q, want %q", roRec.SourceKind, config.SourceKindCorpus)
+	}
+}

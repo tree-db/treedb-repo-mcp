@@ -161,6 +161,7 @@ func buildExplicitPackEmbeddingConfig(cf commonFlags, explicit map[string]bool) 
 type resolvedPackSource struct {
 	DataDir            string
 	Repo               string
+	SourceKind         string
 	Tag                string
 	ArchiveSHA256      string
 	IndexedSHA         string
@@ -242,6 +243,7 @@ func resolvePackSource(ctx context.Context, pf packFlags, embedCfg config.Embedd
 		}
 		if m, mErr := releasepack.ReadManifestFile(filepath.Join(absDir, releasepack.ManifestFileName)); mErr == nil {
 			res.Repo = strings.TrimSpace(m.Repo)
+			res.SourceKind = strings.TrimSpace(m.SourceKind)
 			res.Tag = strings.TrimSpace(m.Tag)
 			res.ArchiveSHA256 = strings.TrimSpace(m.ArchiveSHA256)
 			res.IndexedSHA = strings.TrimSpace(m.IndexedSHA)
@@ -283,6 +285,7 @@ func resolvePackSource(ctx context.Context, pf packFlags, embedCfg config.Embedd
 		return resolvedPackSource{
 			DataDir:            fRes.PackDir,
 			Repo:               fRes.Repo,
+			SourceKind:         strings.TrimSpace(fRes.Manifest.SourceKind),
 			Tag:                fRes.Tag,
 			ArchiveSHA256:      fRes.ArchiveSHA256,
 			IndexedSHA:         fRes.IndexedSHA,
@@ -319,6 +322,7 @@ func resolvePackSource(ctx context.Context, pf packFlags, embedCfg config.Embedd
 	return resolvedPackSource{
 		DataDir:       fRes.PackDir,
 		Repo:          fRes.Repo,
+		SourceKind:    strings.TrimSpace(fRes.Manifest.SourceKind),
 		Tag:           fRes.Tag,
 		ArchiveSHA256: fRes.ArchiveSHA256,
 		IndexedSHA:    fRes.IndexedSHA,
@@ -331,6 +335,7 @@ func resolvePackSource(ctx context.Context, pf packFlags, embedCfg config.Embedd
 
 func buildReadOnlyPackConfigFromResolved(r resolvedPackSource, embedCfg config.EmbeddingConfig) config.Config {
 	cfg := config.ReadOnlyPackConfig(r.DataDir, r.Repo, r.Tag)
+	cfg.SourceKind = strings.TrimSpace(r.SourceKind)
 	cfg.PackSource = r.PackSource
 	cfg.Embedding = embedCfg
 	return cfg
@@ -474,6 +479,7 @@ func (c *packSyncController) RefreshNow(ctx context.Context) (bool, releasepack.
 	}
 
 	newCfg := config.ReadOnlyPackConfig(res.PackDir, res.Repo, res.Tag)
+	newCfg.SourceKind = strings.TrimSpace(res.Manifest.SourceKind)
 	newCfg.PackSource = c.packSource
 	newCfg.Embedding = c.embedCfg
 	var newStore *store.Store

@@ -141,6 +141,7 @@ type SyncStateRecord struct {
 	SchemaVersion          int       `json:"schema_version,omitempty"`
 	GitHubRepo             string    `json:"github_repo,omitempty"`
 	RepoDir                string    `json:"repo_dir,omitempty"`
+	SourceKind             string    `json:"source_kind,omitempty"`
 	HeadSHA                string    `json:"head_sha,omitempty"`
 	WorkingTreeClean       *bool     `json:"working_tree_clean,omitempty"`
 	FilesIndexed           int       `json:"files_indexed,omitempty"`
@@ -1986,6 +1987,8 @@ func DecodeSyncStateRecord(raw []byte, rec *SyncStateRecord) error {
 			rec.GitHubRepo, err = jsoncodec.String(val, dt, &scratch)
 		case "repo_dir":
 			rec.RepoDir, err = jsoncodec.String(val, dt, &scratch)
+		case "source_kind":
+			rec.SourceKind, err = jsoncodec.String(val, dt, &scratch)
 		case "head_sha":
 			rec.HeadSHA, err = jsoncodec.String(val, dt, &scratch)
 		case "working_tree_clean":

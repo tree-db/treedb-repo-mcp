@@ -120,7 +120,7 @@ Index any local folder of PDFs (research papers, RFCs, manuals) without a `.git`
 
 - **Minimal 2-piece extraction stack:** Auto-provisions pinned LiteParse (`lit` `crates-v2.21.5`, SHA-256 verified, windowed 32-page `--no-ocr` extraction + `is-complex` triage) and routes only flagged complex/scanned pages to selective local GPU OCR (**`LightOnOCR-3-0.8B`** via managed `llama-server`, auto-sleeping to `0 MB` after `5m` idle). Control OCR with `--pdf-ocr=auto|all|off|cmd` or plug in a zero-VRAM external CLI via `--pdf-ocr-cmd` (local CLI flags or local `repos.toml` only — blocked on remote MCP / Dashboard `register_repo` for security; supports `{{image}}`/`{image}` and `{{page}}`/`{page}` placeholders inside an isolated temp dir with `TREEDB_PDF_OCR_CHILD=1` recursion guard).
 - **Lean MCP doc surface (`--profile=docs`):** Exposes a compact `tools/list` (`< 4 KB` single-repo / `< 6 KB` multi-repo: `search`, `phrase_search`, `get_file_context`, `list_repos`, `status`, plus `register_repo` in multi-repo mode) with `author` / `page_min` / `page_max` filters, O(1) outline & page-range reads (`get_file_context` `outline=true`, `start_page`, `end_page`), on-demand page PNG rendering (`include_image=true`, failing closed to text + diagnostic note when raw PDFs are absent), and non-git SHA-256 `[STALE_DOC_DRIFT]` memory anchors (`paper.pdf#p4` / `paper.pdf#page=12`).
-- **Zero-clone portable PDF packs:** Pack a PDF corpus into a single verified `.tar.zst` physical TreeDB snapshot and serve it anywhere without the raw PDFs:
+- **Zero-clone portable & zero-server HTTP Range PDF packs:** Pack a PDF corpus into a single verified `.tar.zst` physical TreeDB snapshot—or emit a static HTTP/S3/R2 remote-range layout (`--emit-remote-layout=true`) so clients download only the tiny `treedb-index-meta-*.tar.zst` metadata archive and fetch `.log`/`.tca` blocks on demand via HTTP `Range` requests (with `0` local segment files and `0` HTTP Range requests on warm cached repeats):
 
 ```bash
 # 1. Index a local PDF directory (auto-detects source_kind=corpus, index_pdfs=true)
@@ -138,6 +138,12 @@ treedb-repo-mcp sync --repo /path/to/git-repo --index-pdfs
 treedb-repo-mcp pack --dir /path/to/pdfs --sync --out /tmp/papers-pack
 treedb-repo-mcp verify-pack --dir /tmp/papers-pack --smoke-query "scaled dot-product"
 treedb-repo-mcp mcp --pack /path/to/unpacked-pack --profile=docs
+
+# 5. Zero-server HTTP/S3/R2 remote-range document pack (publish static files, query over HTTP Range)
+treedb-repo-mcp pack --dir /path/to/pdfs --sync --emit-remote-layout=true --out /tmp/papers-remote-pack
+treedb-repo-mcp verify-pack --dir /tmp/papers-remote-pack
+# Upload /tmp/papers-remote-pack/{treedb-index-manifest.json,treedb-index-meta-*.tar.zst,treedb-seg-*} to S3/R2/HTTP, then query directly:
+treedb-repo-mcp mcp --pack https://cdn.example.com/packs/papers --profile=docs
 ```
 
 Multi-source `repos.toml` (`[[sources]]` alias alongside `[[repos]]`):

@@ -1239,3 +1239,225 @@ func TestPackNoWALFastStoreRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected verify result: %+v", vres)
 	}
 }
+
+func TestVerifyPackRemoteLayoutAndTampering(t *testing.T) {
+	ctx := context.Background()
+	const headSHA = "ccddeeff00112233445566778899aabbccddeeff"
+	_, dataDir := seedCommandWALDurableStore(t, headSHA)
+	baseOut := filepath.Join(t.TempDir(), "remote-out")
+
+	packRes, err := releasepack.PackPhysicalStore(ctx, releasepack.PackOptions{
+		DataDir:          dataDir,
+		OutDir:           baseOut,
+		Repo:             "snissn/releasepack-fixture",
+		SourceKind:       config.SourceKindGitRepo,
+		IndexedSHA:       headSHA,
+		FilesIndexed:     2,
+		ChunksIndexed:    2,
+		SymbolsIndexed:   1,
+		EmitRemoteLayout: true,
+	})
+	if err != nil {
+		t.Fatalf("PackPhysicalStore(EmitRemoteLayout): %v", err)
+	}
+	if packRes.Manifest.SourceKind != config.SourceKindGitRepo {
+		t.Fatalf("SourceKind = %q, want %q", packRes.Manifest.SourceKind, config.SourceKindGitRepo)
+	}
+	if packRes.Manifest.RemoteIndexArchiveName == "" || len(packRes.Manifest.RemoteSegments) == 0 {
+		t.Fatalf("expected remote layout artifacts, got meta=%q segs=%d",
+			packRes.Manifest.RemoteIndexArchiveName, len(packRes.Manifest.RemoteSegments))
+	}
+
+	// Valid remote layout passes VerifyPack with RemoteLayoutVerified=true.
+	vres, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{
+		Dir:        baseOut,
+		SmokeQuery: "QuantumPhotonicSolver",
+	})
+	if err != nil {
+		t.Fatalf("VerifyPack valid remote layout: %v", err)
+	}
+	if !vres.OK || !vres.RemoteLayoutVerified {
+		t.Fatalf("expected OK=true RemoteLayoutVerified=true, got %+v", vres)
+	}
+
+	copyDir := func(t *testing.T) string {
+		t.Helper()
+		dst := t.TempDir()
+		entries, err := os.ReadDir(baseOut)
+		if err != nil {
+			t.Fatalf("readdir: %v", err)
+		}
+		for _, e := range entries {
+			raw, err := os.ReadFile(filepath.Join(baseOut, e.Name()))
+			if err != nil {
+				t.Fatalf("read %s: %v", e.Name(), err)
+			}
+			if err := os.WriteFile(filepath.Join(dst, e.Name()), raw, 0o644); err != nil {
+				t.Fatalf("write %s: %v", e.Name(), err)
+			}
+		}
+		return dst
+	}
+
+	t.Run("tampered_meta_archive", func(t *testing.T) {
+		dir := copyDir(t)
+		metaPath := filepath.Join(dir, packRes.Manifest.RemoteIndexArchiveName)
+		b, err := os.ReadFile(metaPath)
+		if err != nil {
+			t.Fatalf("read meta: %v", err)
+		}
+		b[len(b)/2] ^= 0xff
+		if err := os.WriteFile(metaPath, b, 0o644); err != nil {
+			t.Fatalf("write tampered meta: %v", err)
+		}
+		_, err = releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir})
+		if err == nil {
+			t.Fatal("VerifyPack accepted tampered remote index archive")
+		}
+	})
+
+	t.Run("missing_remote_segment_asset", func(t *testing.T) {
+		dir := copyDir(t)
+		if err := os.Remove(filepath.Join(dir, packRes.Manifest.RemoteSegments[0].AssetName)); err != nil {
+			t.Fatalf("remove segment: %v", err)
+		}
+		_, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir})
+		if err == nil || !strings.Contains(err.Error(), "missing remote segment asset") {
+			t.Fatalf("VerifyPack err = %v, want missing remote segment asset", err)
+		}
+	})
+
+	t.Run("tampered_remote_segment_byte", func(t *testing.T) {
+		dir := copyDir(t)
+		segPath := filepath.Join(dir, packRes.Manifest.RemoteSegments[0].AssetName)
+		b, err := os.ReadFile(segPath)
+		if err != nil {
+			t.Fatalf("read segment: %v", err)
+		}
+		b[0] ^= 0xff
+		if err := os.WriteFile(segPath, b, 0o644); err != nil {
+			t.Fatalf("write tampered segment: %v", err)
+		}
+		_, err = releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir})
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "sha256") {
+			t.Fatalf("VerifyPack err = %v, want sha256 mismatch on remote segment", err)
+		}
+	})
+
+	t.Run("incomplete_remote_segments_union_coverage", func(t *testing.T) {
+		dir := copyDir(t)
+		m := packRes.Manifest
+		m.RemoteSegments = m.RemoteSegments[1:]
+		raw, err := releasepack.EncodeManifestJSON(m)
+		if err != nil {
+			t.Fatalf("EncodeManifestJSON: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, releasepack.ManifestFileName), raw, 0o644); err != nil {
+			t.Fatalf("write manifest: %v", err)
+		}
+		_, err = releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir})
+		if err == nil || !strings.Contains(err.Error(), "coverage mismatch") {
+			t.Fatalf("VerifyPack err = %v, want remote layout file coverage mismatch", err)
+		}
+	})
+
+	t.Run("source_kind_parity_mismatch", func(t *testing.T) {
+		dir := copyDir(t)
+		m := packRes.Manifest
+		m.SourceKind = config.SourceKindCorpus
+		raw, err := releasepack.EncodeManifestJSON(m)
+		if err != nil {
+			t.Fatalf("EncodeManifestJSON: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, releasepack.ManifestFileName), raw, 0o644); err != nil {
+			t.Fatalf("write manifest: %v", err)
+		}
+		_, err = releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir})
+		if err == nil || !strings.Contains(err.Error(), "source_kind mismatch") {
+			t.Fatalf("VerifyPack err = %v, want source_kind mismatch", err)
+		}
+	})
+}
+
+func TestVerifyPackCorpusSmokeProbeAndFilesIndexedCheck(t *testing.T) {
+	ctx := context.Background()
+	dataDir := filepath.Join(t.TempDir(), "corpus-data")
+	cfg := config.Config{
+		DataDir:       dataDir,
+		SourceKind:    config.SourceKindCorpus,
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	// Domain-specific corpus text intentionally containing neither "func" nor standalone "a".
+	doc := `{"path":"specs/rfc9999.pdf","title":"rfc9999.pdf","heading":"Protocol","body":"QUIC transport multiplexing frames control flow congestion window.","chunk_parent":"specs/rfc9999.pdf","meta":{"top_dir":"specs","sub_dir":"specs","ext":".pdf","lang":"pdf","updated_at":1700000000}}`
+	if _, err := doccodec.InsertBatchJSON(st.RepoChunks, [][]byte{[]byte("specs/rfc9999.pdf#0")}, [][]byte{[]byte(doc)}); err != nil {
+		_ = st.Close()
+		t.Fatalf("InsertBatchJSON: %v", err)
+	}
+	if err := st.PutSyncState("repo", store.SyncStateRecord{
+		SchemaVersion: store.SchemaVersion,
+		SourceKind:    config.SourceKindCorpus,
+		FilesIndexed:  1,
+		ChunksIndexed: 1,
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("PutSyncState: %v", err)
+	}
+	if err := st.PreparePortableSnapshot(ctx); err != nil {
+		_ = st.Close()
+		t.Fatalf("PreparePortableSnapshot: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	outDir := filepath.Join(t.TempDir(), "out")
+	_, err = releasepack.PackPhysicalStore(ctx, releasepack.PackOptions{
+		DataDir:          dataDir,
+		OutDir:           outDir,
+		SourceKind:       config.SourceKindCorpus,
+		FilesIndexed:     1,
+		ChunksIndexed:    1,
+		EmitRemoteLayout: true,
+	})
+	if err != nil {
+		t.Fatalf("PackPhysicalStore: %v", err)
+	}
+
+	// Default corpus smoke check accepts 0 hits when store opens cleanly and FilesIndexed matches.
+	vres, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: outDir})
+	if err != nil {
+		t.Fatalf("VerifyPack(corpus default smoke): %v", err)
+	}
+	if !vres.OK || !vres.RemoteLayoutVerified || vres.SmokeHits != 0 || vres.SmokeQuery != "a" {
+		t.Fatalf("unexpected corpus verify result: %+v", vres)
+	}
+
+	// Explicit --smoke-query still fails closed if 0 hits.
+	if _, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{
+		Dir:        outDir,
+		SmokeQuery: "nonexistenttermxyz",
+	}); err == nil || !strings.Contains(err.Error(), "returned 0 hits") {
+		t.Fatalf("expected explicit smoke query 0-hit failure, got: %v", err)
+	}
+
+	// Mismatched FilesIndexed between manifest and sync_state fails closed for corpus packs.
+	badOutDir := filepath.Join(t.TempDir(), "bad-files-indexed")
+	_, err = releasepack.PackPhysicalStore(ctx, releasepack.PackOptions{
+		DataDir:       dataDir,
+		OutDir:        badOutDir,
+		SourceKind:    config.SourceKindCorpus,
+		FilesIndexed:  99,
+		ChunksIndexed: 1,
+	})
+	if err != nil {
+		t.Fatalf("PackPhysicalStore(bad count): %v", err)
+	}
+	if _, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: badOutDir}); err == nil || !strings.Contains(err.Error(), "files_indexed mismatch") {
+		t.Fatalf("expected corpus files_indexed mismatch error, got: %v", err)
+	}
+}

@@ -72,16 +72,17 @@ type VerifyOptions struct {
 
 // VerifyResult reports the verified pack metadata and read-only store smoke-check results.
 type VerifyResult struct {
-	OK               bool     `json:"ok"`
-	Manifest         Manifest `json:"manifest"`
-	ArchivePath      string   `json:"archive_path"`
-	ChecksumVerified bool     `json:"checksum_verified"`
-	FilesVerified    int      `json:"files_verified"`
-	UnpackedBytes    int64    `json:"unpacked_bytes"`
-	SyncStateFound   bool     `json:"sync_state_found"`
-	SyncStateHeadSHA string   `json:"sync_state_head_sha,omitempty"`
-	SmokeQuery       string   `json:"smoke_query"`
-	SmokeHits        int      `json:"smoke_hits"`
+	OK                   bool     `json:"ok"`
+	Manifest             Manifest `json:"manifest"`
+	ArchivePath          string   `json:"archive_path"`
+	ChecksumVerified     bool     `json:"checksum_verified"`
+	RemoteLayoutVerified bool     `json:"remote_layout_verified,omitempty"`
+	FilesVerified        int      `json:"files_verified"`
+	UnpackedBytes        int64    `json:"unpacked_bytes"`
+	SyncStateFound       bool     `json:"sync_state_found"`
+	SyncStateHeadSHA     string   `json:"sync_state_head_sha,omitempty"`
+	SmokeQuery           string   `json:"smoke_query"`
+	SmokeHits            int      `json:"smoke_hits"`
 }
 
 // ExtractVerified streams and verifies a physical TreeDB release-pack archive
@@ -478,8 +479,17 @@ func VerifyPack(ctx context.Context, opts VerifyOptions) (VerifyResult, error) {
 		return VerifyResult{}, err
 	}
 
+	remoteLayoutVerified := false
+	if strings.TrimSpace(outer.RemoteIndexArchiveName) != "" || len(outer.RemoteSegments) > 0 {
+		if err := verifyRemoteLayoutArtifacts(ctx, packDir, outer, opts.MaxUnpackedBytes); err != nil {
+			return VerifyResult{}, err
+		}
+		remoteLayoutVerified = true
+	}
+
 	cfg := config.Config{
 		DataDir:       extractDest,
+		SourceKind:    strings.TrimSpace(outer.SourceKind),
 		DisableGitHub: true,
 		DisableWatch:  true,
 	}
@@ -494,10 +504,30 @@ func VerifyPack(ctx context.Context, opts VerifyOptions) (VerifyResult, error) {
 		return VerifyResult{}, fmt.Errorf("releasepack: read sync_state: %w", err)
 	}
 
+	isCorpus := strings.EqualFold(strings.TrimSpace(outer.SourceKind), config.SourceKindCorpus)
+	if isCorpus {
+		if _, err := st.StorageSummaries(); err != nil {
+			_ = st.Close()
+			return VerifyResult{}, fmt.Errorf("releasepack: corpus storage status check failed: %w", err)
+		}
+		if outer.FilesIndexed > 0 && !syncFound {
+			_ = st.Close()
+			return VerifyResult{}, fmt.Errorf("releasepack: corpus sync_state missing (manifest files_indexed=%d)", outer.FilesIndexed)
+		}
+		if syncFound && rec.FilesIndexed != outer.FilesIndexed {
+			_ = st.Close()
+			return VerifyResult{}, fmt.Errorf("releasepack: corpus sync_state files_indexed mismatch: store=%d manifest=%d", rec.FilesIndexed, outer.FilesIndexed)
+		}
+	}
+
 	explicitSmokeQuery := strings.TrimSpace(opts.SmokeQuery) != ""
 	smokeQuery := strings.TrimSpace(opts.SmokeQuery)
 	if smokeQuery == "" {
-		smokeQuery = "func"
+		if isCorpus {
+			smokeQuery = "a"
+		} else {
+			smokeQuery = "func"
+		}
 	}
 	eng := search.NewEngine(st)
 	resp, err := eng.SearchCode(ctx, search.CodeOptions{
@@ -519,17 +549,224 @@ func VerifyPack(ctx context.Context, opts VerifyOptions) (VerifyResult, error) {
 	}
 
 	return VerifyResult{
-		OK:               true,
-		Manifest:         outer,
-		ArchivePath:      archivePath,
-		ChecksumVerified: checksumVerified,
-		FilesVerified:    extractRes.ExtractedFiles,
-		UnpackedBytes:    extractRes.ExtractedBytes,
-		SyncStateFound:   syncFound,
-		SyncStateHeadSHA: strings.TrimSpace(rec.HeadSHA),
-		SmokeQuery:       smokeQuery,
-		SmokeHits:        len(resp.Hits),
+		OK:                   true,
+		Manifest:             outer,
+		ArchivePath:          archivePath,
+		ChecksumVerified:     checksumVerified,
+		RemoteLayoutVerified: remoteLayoutVerified,
+		FilesVerified:        extractRes.ExtractedFiles,
+		UnpackedBytes:        extractRes.ExtractedBytes,
+		SyncStateFound:       syncFound,
+		SyncStateHeadSHA:     strings.TrimSpace(rec.HeadSHA),
+		SmokeQuery:           smokeQuery,
+		SmokeHits:            len(resp.Hits),
 	}, nil
+}
+
+func verifyRemoteLayoutArtifacts(ctx context.Context, packDir string, outer Manifest, maxUnpackedBytes int64) error {
+	metaName := strings.TrimSpace(outer.RemoteIndexArchiveName)
+	if metaName == "" {
+		return errors.New("releasepack: manifest lists remote_segments without remote_index_archive_name")
+	}
+	if err := ValidateArchiveBaseName(metaName); err != nil {
+		return fmt.Errorf("releasepack: invalid remote_index_archive_name: %w", err)
+	}
+	if !isSHA256Hex(outer.RemoteIndexArchiveSHA256) {
+		return fmt.Errorf("releasepack: invalid remote_index_archive_sha256 %q", outer.RemoteIndexArchiveSHA256)
+	}
+	if outer.RemoteIndexArchiveBytes <= 0 {
+		return fmt.Errorf("releasepack: non-positive remote_index_archive_bytes %d", outer.RemoteIndexArchiveBytes)
+	}
+
+	maxBytes := maxUnpackedBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxUnpackedBytes
+	}
+
+	metaArchivePath := filepath.Join(packDir, metaName)
+	metaInfo, err := os.Lstat(metaArchivePath)
+	if err != nil {
+		return fmt.Errorf("releasepack: missing remote index archive %q: %w", metaName, err)
+	}
+	if metaInfo.Mode()&os.ModeSymlink != 0 || !metaInfo.Mode().IsRegular() {
+		return fmt.Errorf("releasepack: remote index archive %q must be a regular file", metaName)
+	}
+	if metaInfo.Size() != outer.RemoteIndexArchiveBytes {
+		return fmt.Errorf("releasepack: remote index archive %q size mismatch: got %d want %d", metaName, metaInfo.Size(), outer.RemoteIndexArchiveBytes)
+	}
+
+	f, err := os.Open(metaArchivePath)
+	if err != nil {
+		return fmt.Errorf("releasepack: open remote index archive %q: %w", metaName, err)
+	}
+	defer f.Close()
+
+	archiveHasher := sha256.New()
+	archiveCounter := &countingReader{r: io.TeeReader(f, archiveHasher)}
+	br := bufio.NewReaderSize(archiveCounter, 256<<10)
+	zr, err := zstd.NewReader(br, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return fmt.Errorf("releasepack: open remote index zstd decoder: %w", err)
+	}
+	defer zr.Close()
+
+	zstdBounded := &boundedReader{r: zr, limit: maxDecodedStreamLimit(maxBytes)}
+	tr := tar.NewReader(zstdBounded)
+	copyBuf := make([]byte, 64<<10)
+	fileHasher := sha256.New()
+
+	var totalExtracted int64
+	metaFiles := make(map[string]FileEntry)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			if zstdBounded.exceeded {
+				return fmt.Errorf("releasepack: remote index archive decompressed stream exceeds max limit (%d bytes)", maxBytes)
+			}
+			return fmt.Errorf("releasepack: read remote index tar entry: %w", err)
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if _, err := validateTarEntryPath(hdr.Name, true); err != nil {
+				return err
+			}
+		case tar.TypeReg, tar.TypeRegA:
+			cleanSlash, err := validateTarEntryPath(hdr.Name, false)
+			if err != nil {
+				return err
+			}
+			if hdr.Size < 0 {
+				return fmt.Errorf("releasepack: negative file size for %q in remote index archive", hdr.Name)
+			}
+			if _, dup := metaFiles[cleanSlash]; dup {
+				return fmt.Errorf("releasepack: duplicate entry %q in remote index archive", cleanSlash)
+			}
+			remaining := maxBytes - totalExtracted
+			if hdr.Size > remaining {
+				return fmt.Errorf("releasepack: remote index archive unpacked size exceeds max limit (%d bytes) at %q", maxBytes, cleanSlash)
+			}
+			fileHasher.Reset()
+			n, copyErr := io.CopyBuffer(fileHasher, tr, copyBuf)
+			if copyErr != nil {
+				if zstdBounded.exceeded {
+					return fmt.Errorf("releasepack: remote index archive decompressed stream exceeds max limit (%d bytes)", maxBytes)
+				}
+				return fmt.Errorf("releasepack: hash remote index entry %q: %w", cleanSlash, copyErr)
+			}
+			if n != hdr.Size {
+				return fmt.Errorf("releasepack: remote index entry %q size mismatch: got %d want %d", cleanSlash, n, hdr.Size)
+			}
+			totalExtracted += n
+			metaFiles[cleanSlash] = FileEntry{
+				Path:   cleanSlash,
+				Bytes:  n,
+				SHA256: hex.EncodeToString(fileHasher.Sum(nil)),
+			}
+		case tar.TypeSymlink, tar.TypeLink:
+			return fmt.Errorf("releasepack: remote index archive contains forbidden link entry %q", hdr.Name)
+		default:
+			return fmt.Errorf("releasepack: remote index archive contains unsupported entry type %q for %q", string(hdr.Typeflag), hdr.Name)
+		}
+	}
+
+	if _, err := io.CopyBuffer(io.Discard, zstdBounded, copyBuf); err != nil {
+		if zstdBounded.exceeded {
+			return fmt.Errorf("releasepack: remote index archive decompressed stream exceeds max limit (%d bytes)", maxBytes)
+		}
+		return fmt.Errorf("releasepack: drain remote index compressed stream: %w", err)
+	}
+	if zstdBounded.exceeded {
+		return fmt.Errorf("releasepack: remote index archive decompressed stream exceeds max limit (%d bytes)", maxBytes)
+	}
+	if _, err := io.CopyBuffer(io.Discard, br, copyBuf); err != nil {
+		return fmt.Errorf("releasepack: drain remote index archive stream: %w", err)
+	}
+
+	if archiveCounter.n != outer.RemoteIndexArchiveBytes {
+		return fmt.Errorf("releasepack: remote index archive byte count mismatch: got %d want %d", archiveCounter.n, outer.RemoteIndexArchiveBytes)
+	}
+	gotMetaSHA := hex.EncodeToString(archiveHasher.Sum(nil))
+	if !strings.EqualFold(gotMetaSHA, strings.TrimSpace(outer.RemoteIndexArchiveSHA256)) {
+		return fmt.Errorf("releasepack: remote index archive sha256 mismatch: got %s want %s", gotMetaSHA, outer.RemoteIndexArchiveSHA256)
+	}
+
+	remoteByPath := make(map[string]RemoteSegmentEntry, len(outer.RemoteSegments))
+	seenAsset := make(map[string]struct{}, len(outer.RemoteSegments))
+	for _, seg := range outer.RemoteSegments {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := ValidateArchiveBaseName(seg.AssetName); err != nil {
+			return fmt.Errorf("releasepack: invalid remote segment asset_name %q: %w", seg.AssetName, err)
+		}
+		if _, err := validateTarEntryPath(seg.Path, false); err != nil {
+			return fmt.Errorf("releasepack: invalid remote segment path %q: %w", seg.Path, err)
+		}
+		if !IsRemoteRangePath(seg.Path) {
+			return fmt.Errorf("releasepack: non-remote path %q listed in remote_segments", seg.Path)
+		}
+		if seg.Bytes < 0 {
+			return fmt.Errorf("releasepack: negative size %d for remote segment %q", seg.Bytes, seg.AssetName)
+		}
+		if !isSHA256Hex(seg.SHA256) {
+			return fmt.Errorf("releasepack: invalid sha256 for remote segment %q", seg.AssetName)
+		}
+		if _, dup := remoteByPath[seg.Path]; dup {
+			return fmt.Errorf("releasepack: duplicate remote_segments path %q", seg.Path)
+		}
+		if _, dup := seenAsset[seg.AssetName]; dup {
+			return fmt.Errorf("releasepack: duplicate remote_segments asset_name %q", seg.AssetName)
+		}
+		if _, overlap := metaFiles[seg.Path]; overlap {
+			return fmt.Errorf("releasepack: remote segment %q overlaps with remote index archive", seg.Path)
+		}
+		segPath := filepath.Join(packDir, seg.AssetName)
+		segInfo, err := os.Lstat(segPath)
+		if err != nil {
+			return fmt.Errorf("releasepack: missing remote segment asset %q: %w", seg.AssetName, err)
+		}
+		if segInfo.Mode()&os.ModeSymlink != 0 || !segInfo.Mode().IsRegular() {
+			return fmt.Errorf("releasepack: remote segment asset %q must be a regular file", seg.AssetName)
+		}
+		if err := verifyFileSizeAndSHA256(segPath, seg.Bytes, seg.SHA256); err != nil {
+			return fmt.Errorf("releasepack: verify remote segment %q: %w", seg.AssetName, err)
+		}
+		remoteByPath[seg.Path] = seg
+		seenAsset[seg.AssetName] = struct{}{}
+	}
+
+	if len(metaFiles)+len(remoteByPath) != len(outer.Files) {
+		return fmt.Errorf("releasepack: remote layout file coverage mismatch: meta=%d remote_segments=%d manifest_files=%d",
+			len(metaFiles), len(remoteByPath), len(outer.Files))
+	}
+	for _, want := range outer.Files {
+		if got, ok := metaFiles[want.Path]; ok {
+			if got.Bytes != want.Bytes {
+				return fmt.Errorf("releasepack: remote index archive size mismatch for %q: got %d want %d", want.Path, got.Bytes, want.Bytes)
+			}
+			if !strings.EqualFold(got.SHA256, want.SHA256) {
+				return fmt.Errorf("releasepack: remote index archive sha256 mismatch for %q: got %s want %s", want.Path, got.SHA256, want.SHA256)
+			}
+			continue
+		}
+		if seg, ok := remoteByPath[want.Path]; ok {
+			if seg.Bytes != want.Bytes {
+				return fmt.Errorf("releasepack: remote segment size mismatch for %q: got %d want %d", want.Path, seg.Bytes, want.Bytes)
+			}
+			if !strings.EqualFold(seg.SHA256, want.SHA256) {
+				return fmt.Errorf("releasepack: remote segment sha256 mismatch for %q: got %s want %s", want.Path, seg.SHA256, want.SHA256)
+			}
+			continue
+		}
+		return fmt.Errorf("releasepack: manifest file %q missing from both remote index archive and remote_segments", want.Path)
+	}
+	return nil
 }
 
 func checkDestDirVacant(absDest string) (bool, error) {
@@ -726,6 +963,9 @@ func verifyManifestParity(outer, embedded Manifest) error {
 	}
 	if outer.Repo != embedded.Repo {
 		return fmt.Errorf("releasepack: manifest repo mismatch: outer=%q embedded=%q", outer.Repo, embedded.Repo)
+	}
+	if outer.SourceKind != embedded.SourceKind {
+		return fmt.Errorf("releasepack: manifest source_kind mismatch: outer=%q embedded=%q", outer.SourceKind, embedded.SourceKind)
 	}
 	if outer.GitRef != embedded.GitRef {
 		return fmt.Errorf("releasepack: manifest git_ref mismatch: outer=%q embedded=%q", outer.GitRef, embedded.GitRef)

@@ -209,6 +209,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	rec := store.SyncStateRecord{
 		GitHubRepo:             cfg.GitHubRepo,
 		RepoDir:                cfg.RepoDir,
+		SourceKind:             cfg.ResolvedSourceKind(),
 		HeadSHA:                stats.HeadSHA,
 		WorkingTreeClean:       workingTreeClean,
 		FilesIndexed:           totalIndexed,
@@ -393,6 +394,7 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		prevHead := prev.HeadSHA
 		prev.GitHubRepo = cfg.GitHubRepo
 		prev.RepoDir = cfg.RepoDir
+		prev.SourceKind = cfg.ResolvedSourceKind()
 		prev.HeadSHA = stats.HeadSHA
 		if stats.HeadSHA != "" {
 			// Incremental path-only sync preserves clean status only if the prior

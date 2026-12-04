@@ -134,6 +134,7 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 
 		packOpts.DataDir = cfg.DataDir
 		packOpts.Repo = repoSlug
+		packOpts.SourceKind = firstNonEmpty(rec.SourceKind, cfg.ResolvedSourceKind())
 		packOpts.IndexedSHA = indexedSHA
 		packOpts.FilesIndexed = rec.FilesIndexed
 		packOpts.ChunksIndexed = rec.ChunksIndexed
@@ -209,8 +210,20 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 			repoSlug = strings.TrimSpace(cf.githubRepo)
 		}
 
+		sourceKind := strings.TrimSpace(rec.SourceKind)
+		if explicit["source-kind"] && strings.TrimSpace(cf.sourceKind) != "" {
+			normKind, err := config.NormalizeSourceKind(cf.sourceKind)
+			if err != nil {
+				return err
+			}
+			if normKind != "" {
+				sourceKind = normKind
+			}
+		}
+
 		packOpts.DataDir = absDataDir
 		packOpts.Repo = repoSlug
+		packOpts.SourceKind = sourceKind
 		packOpts.IndexedSHA = strings.TrimSpace(rec.HeadSHA)
 		packOpts.FilesIndexed = rec.FilesIndexed
 		packOpts.ChunksIndexed = rec.ChunksIndexed
@@ -244,7 +257,7 @@ func runVerifyPackWithWriters(ctx context.Context, args []string, stdout, stderr
 	dir := fs.String("dir", "", "Directory containing treedb-index-manifest.json and archive")
 	manifestPath := fs.String("manifest", "", "Explicit path to treedb-index-manifest.json")
 	maxUnpacked := fs.Int64("max-unpacked-bytes", releasepack.DefaultMaxUnpackedBytes, "Maximum unpacked bytes allowed during verification")
-	smokeQuery := fs.String("smoke-query", "", "Optional smoke lexical search query (default: func)")
+	smokeQuery := fs.String("smoke-query", "", "Optional smoke lexical search query (default: func for git_repo, a for corpus)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

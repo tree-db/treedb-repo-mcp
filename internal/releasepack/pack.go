@@ -38,6 +38,7 @@ type PackOptions struct {
 	TreeDBRepoMCPVersion string
 	GoMapModuleVersion   string // auto-detected from runtime/debug.ReadBuildInfo when empty
 	Repo                 string
+	SourceKind           string
 	GitRef               string
 	Tag                  string
 	IndexedSHA           string
@@ -272,6 +273,7 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 		TreeDBRepoMCPVersion:   strings.TrimSpace(opts.TreeDBRepoMCPVersion),
 		GoMapModuleVersion:     gomapVer,
 		Repo:                   strings.TrimSpace(opts.Repo),
+		SourceKind:             strings.TrimSpace(opts.SourceKind),
 		GitRef:                 strings.TrimSpace(opts.GitRef),
 		Tag:                    strings.TrimSpace(opts.Tag),
 		IndexedSHA:             strings.TrimSpace(opts.IndexedSHA),

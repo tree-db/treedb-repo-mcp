@@ -852,6 +852,15 @@ func downloadAssetBytes(ctx context.Context, client *http.Client, apiBase, asset
 	return raw, nil
 }
 
+type httpStatusError struct {
+	StatusCode int
+	URL        string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("HTTP %d from %s", e.StatusCode, e.URL)
+}
+
 func downloadAssetToFile(ctx context.Context, client *http.Client, apiBase, assetURL, token, dstPath string, expectedMaxBytes int64) error {
 	attachAuth, err := shouldAttachBearerToken(assetURL, apiBase)
 	if err != nil {
@@ -872,7 +881,7 @@ func downloadAssetToFile(ctx context.Context, client *http.Client, apiBase, asse
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d from %s", resp.StatusCode, assetURL)
+		return &httpStatusError{StatusCode: resp.StatusCode, URL: assetURL}
 	}
 
 	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)

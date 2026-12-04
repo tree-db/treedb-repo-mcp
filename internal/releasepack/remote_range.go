@@ -175,6 +175,76 @@ func newDirectHTTPClient(baseClient *http.Client, trustedOrigin *url.URL) *http.
 	}
 }
 
+const (
+	remoteLayoutModeFileName = ".remote-layout-mode"
+	remoteLayoutModePack     = "pack"
+	remoteLayoutModeUnpacked = "unpacked"
+)
+
+func readRemoteLayoutMode(genDir string) string {
+	raw, err := os.ReadFile(filepath.Join(genDir, remoteLayoutModeFileName))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func partitionPackRemoteLayoutManifest(m Manifest) (localEntries, remoteEntries []FileEntry, remotePaths map[string]struct{}, localBytes, remoteBytes int64, err error) {
+	if err := ValidateArchiveBaseName(m.RemoteIndexArchiveName); err != nil {
+		return nil, nil, nil, 0, 0, err
+	}
+	if m.RemoteIndexArchiveBytes <= 0 {
+		return nil, nil, nil, 0, 0, fmt.Errorf("releasepack: manifest has non-positive remote_index_archive_bytes %d", m.RemoteIndexArchiveBytes)
+	}
+	if !isSHA256Hex(m.RemoteIndexArchiveSHA256) {
+		return nil, nil, nil, 0, 0, fmt.Errorf("releasepack: manifest has invalid remote_index_archive_sha256 %q", m.RemoteIndexArchiveSHA256)
+	}
+	fileByPath := make(map[string]FileEntry, len(m.Files))
+	for _, fe := range m.Files {
+		fileByPath[fe.Path] = fe
+	}
+	remoteSet := make(map[string]struct{}, len(m.RemoteSegments))
+	assetSet := make(map[string]struct{}, len(m.RemoteSegments))
+	remotePaths = make(map[string]struct{}, len(m.RemoteSegments))
+	remoteEntries = make([]FileEntry, 0, len(m.RemoteSegments))
+	for _, seg := range m.RemoteSegments {
+		if err := ValidateArchiveBaseName(seg.AssetName); err != nil {
+			return nil, nil, nil, 0, 0, fmt.Errorf("releasepack: invalid remote segment asset_name %q: %w", seg.AssetName, err)
+		}
+		if !IsRemoteRangePath(seg.Path) {
+			return nil, nil, nil, 0, 0, fmt.Errorf("releasepack: invalid remote segment path %q", seg.Path)
+		}
+		if _, dup := remoteSet[seg.Path]; dup {
+			return nil, nil, nil, 0, 0, fmt.Errorf("releasepack: duplicate remote segment path %q", seg.Path)
+		}
+		if _, dup := assetSet[seg.AssetName]; dup {
+			return nil, nil, nil, 0, 0, fmt.Errorf("releasepack: duplicate remote segment asset_name %q", seg.AssetName)
+		}
+		fe, ok := fileByPath[seg.Path]
+		if !ok {
+			return nil, nil, nil, 0, 0, fmt.Errorf("releasepack: remote segment %q not listed in manifest files", seg.Path)
+		}
+		if fe.Bytes != seg.Bytes {
+			return nil, nil, nil, 0, 0, fmt.Errorf("releasepack: remote segment %q size mismatch: seg=%d file=%d", seg.Path, seg.Bytes, fe.Bytes)
+		}
+		if !strings.EqualFold(strings.TrimSpace(fe.SHA256), strings.TrimSpace(seg.SHA256)) {
+			return nil, nil, nil, 0, 0, fmt.Errorf("releasepack: remote segment %q sha256 mismatch with manifest files", seg.Path)
+		}
+		remoteSet[seg.Path] = struct{}{}
+		assetSet[seg.AssetName] = struct{}{}
+		remotePaths[strings.TrimPrefix(seg.Path, "treedb/")] = struct{}{}
+		remoteEntries = append(remoteEntries, fe)
+		remoteBytes += seg.Bytes
+	}
+	for _, fe := range m.Files {
+		if _, ok := remoteSet[fe.Path]; !ok {
+			localEntries = append(localEntries, fe)
+			localBytes += fe.Bytes
+		}
+	}
+	return localEntries, remoteEntries, remotePaths, localBytes, remoteBytes, nil
+}
+
 func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts FetchRemoteRangeOptions) (FetchRemoteRangeResult, error) {
 	parsed, err := url.Parse(strings.TrimSpace(rawBase))
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
@@ -204,28 +274,48 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 		return FetchRemoteRangeResult{}, err
 	}
 
-	var localEntries []FileEntry
-	var remoteEntries []FileEntry
-	var localBytes, remoteBytes int64
-	for _, fe := range m.Files {
-		if IsRemoteRangePath(fe.Path) {
-			remoteEntries = append(remoteEntries, fe)
-			remoteBytes += fe.Bytes
-		} else {
-			localEntries = append(localEntries, fe)
-			localBytes += fe.Bytes
-		}
-	}
-	if len(remoteEntries) == 0 {
-		return FetchRemoteRangeResult{}, errors.New("releasepack: manifest has no remote value_vlog/leaf_vlog/column_assets entries")
-	}
-
 	limit := opts.MaxBytes
 	if limit <= 0 {
 		limit = DefaultMaxFetchBytes
 	}
-	if !opts.Yes && localBytes > limit {
-		return FetchRemoteRangeResult{}, fmt.Errorf("%w: local index/metadata bytes %d exceeds max_bytes %d", ErrSizeLimitExceeded, localBytes, limit)
+
+	hasPackLayout := strings.TrimSpace(m.RemoteIndexArchiveName) != "" && len(m.RemoteSegments) > 0
+	var localEntries []FileEntry
+	var remoteEntries []FileEntry
+	var remotePaths map[string]struct{}
+	var localBytes, remoteBytes int64
+
+	if hasPackLayout {
+		localEntries, remoteEntries, remotePaths, localBytes, remoteBytes, err = partitionPackRemoteLayoutManifest(m)
+		if err != nil {
+			return FetchRemoteRangeResult{}, err
+		}
+		if !opts.Yes && m.RemoteIndexArchiveBytes > limit {
+			return FetchRemoteRangeResult{}, fmt.Errorf("%w: remote_index_archive_bytes %d exceeds max_bytes %d", ErrSizeLimitExceeded, m.RemoteIndexArchiveBytes, limit)
+		}
+		if !opts.Yes && localBytes > limit {
+			return FetchRemoteRangeResult{}, fmt.Errorf("%w: unpacked local metadata bytes %d exceeds max_bytes %d", ErrSizeLimitExceeded, localBytes, limit)
+		}
+	} else {
+		for _, fe := range m.Files {
+			if IsRemoteRangePath(fe.Path) {
+				remoteEntries = append(remoteEntries, fe)
+				remoteBytes += fe.Bytes
+			} else {
+				localEntries = append(localEntries, fe)
+				localBytes += fe.Bytes
+			}
+		}
+		if len(remoteEntries) == 0 {
+			return FetchRemoteRangeResult{}, errors.New("releasepack: manifest has no remote value_vlog/leaf_vlog/column_assets entries")
+		}
+		if !opts.Yes && localBytes > limit {
+			return FetchRemoteRangeResult{}, fmt.Errorf("%w: local index/metadata bytes %d exceeds max_bytes %d", ErrSizeLimitExceeded, localBytes, limit)
+		}
+		remotePaths = make(map[string]struct{}, len(remoteEntries))
+		for _, re := range remoteEntries {
+			remotePaths[strings.TrimPrefix(re.Path, "treedb/")] = struct{}{}
+		}
 	}
 
 	target := directHTTPPackTarget(parsed)
@@ -242,14 +332,37 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 
 	genKey := remoteRangeCacheKey(baseURL, m)
 	genDir := filepath.Join(targetDir, "gen-remote-"+genKey)
-	remotePaths := make(map[string]struct{}, len(remoteEntries))
-	for _, re := range remoteEntries {
-		remotePaths[strings.TrimPrefix(re.Path, "treedb/")] = struct{}{}
+
+	downloadUnpackedLocalEntries := func(stageDir string) error {
+		for _, le := range localEntries {
+			dstPath, err := safeJoinUnder(stageDir, le.Path)
+			if err != nil {
+				return err
+			}
+			if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+				return err
+			}
+			fileURL := baseURL + "/" + strings.TrimLeft(le.Path, "/")
+			if err := downloadAssetToFile(ctx, client, origin, fileURL, token, dstPath, le.Bytes); err != nil {
+				return fmt.Errorf("releasepack: download %s: %w", le.Path, err)
+			}
+			if err := verifyFileSizeAndSHA256(dstPath, le.Bytes, le.SHA256); err != nil {
+				return fmt.Errorf("releasepack: verify %s: %w", le.Path, err)
+			}
+		}
+		return nil
 	}
 
+	usePackLayout := hasPackLayout
 	cacheHit := false
 	if isRemoteRangeCacheIntact(genDir, m, localEntries) {
 		cacheHit = true
+		if hasPackLayout {
+			// Caches created before .remote-layout-mode existed always used the
+			// unpacked baseURL/treedb/... layout; only treat a cache hit as
+			// pack-output layout when explicitly marked remoteLayoutModePack.
+			usePackLayout = readRemoteLayoutMode(genDir) == remoteLayoutModePack
+		}
 	} else {
 		if err := os.MkdirAll(targetDir, 0o755); err != nil {
 			return FetchRemoteRangeResult{}, fmt.Errorf("releasepack: create remote cache root: %w", err)
@@ -265,22 +378,39 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 			}
 		}()
 
-		for _, le := range localEntries {
-			dstPath, err := safeJoinUnder(tmpDir, le.Path)
-			if err != nil {
+		if hasPackLayout {
+			metaURL := baseURL + "/" + m.RemoteIndexArchiveName
+			tmpMetaArchive := filepath.Join(tmpDir, ".meta.tar.zst")
+			dlErr := downloadAssetToFile(ctx, client, origin, metaURL, token, tmpMetaArchive, m.RemoteIndexArchiveBytes)
+			if dlErr == nil {
+				if err := verifyFileSizeAndSHA256(tmpMetaArchive, m.RemoteIndexArchiveBytes, m.RemoteIndexArchiveSHA256); err != nil {
+					return FetchRemoteRangeResult{}, fmt.Errorf("releasepack: verify %s: %w", m.RemoteIndexArchiveName, err)
+				}
+				if err := extractTarZstFiles(ctx, tmpMetaArchive, tmpDir, localEntries); err != nil {
+					return FetchRemoteRangeResult{}, err
+				}
+				_ = os.Remove(tmpMetaArchive)
+				usePackLayout = true
+			} else {
+				var statusErr *httpStatusError
+				if errors.As(dlErr, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
+					// Graceful fallback for unpacked object-store prefixes serving
+					// baseURL/treedb/... alongside a remote-layout manifest.
+					if err := downloadUnpackedLocalEntries(tmpDir); err != nil {
+						return FetchRemoteRangeResult{}, err
+					}
+					usePackLayout = false
+				} else {
+					return FetchRemoteRangeResult{}, fmt.Errorf("releasepack: download %s: %w", m.RemoteIndexArchiveName, dlErr)
+				}
+			}
+		} else {
+			if err := downloadUnpackedLocalEntries(tmpDir); err != nil {
 				return FetchRemoteRangeResult{}, err
 			}
-			if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
-				return FetchRemoteRangeResult{}, err
-			}
-			fileURL := baseURL + "/" + strings.TrimLeft(le.Path, "/")
-			if err := downloadAssetToFile(ctx, client, origin, fileURL, token, dstPath, le.Bytes); err != nil {
-				return FetchRemoteRangeResult{}, fmt.Errorf("releasepack: download %s: %w", le.Path, err)
-			}
-			if err := verifyFileSizeAndSHA256(dstPath, le.Bytes, le.SHA256); err != nil {
-				return FetchRemoteRangeResult{}, fmt.Errorf("releasepack: verify %s: %w", le.Path, err)
-			}
+			usePackLayout = false
 		}
+
 		_ = os.MkdirAll(filepath.Join(tmpDir, "treedb", "leaf_vlog"), 0o755)
 		_ = os.MkdirAll(filepath.Join(tmpDir, "treedb", "value_vlog"), 0o755)
 
@@ -290,9 +420,19 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 		if err := os.WriteFile(filepath.Join(tmpDir, ManifestFileName), manifestRaw, 0o644); err != nil {
 			return FetchRemoteRangeResult{}, fmt.Errorf("releasepack: write cached manifest: %w", err)
 		}
+		layoutMode := remoteLayoutModeUnpacked
+		if usePackLayout {
+			layoutMode = remoteLayoutModePack
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, remoteLayoutModeFileName), []byte(layoutMode+"\n"), 0o644); err != nil {
+			return FetchRemoteRangeResult{}, fmt.Errorf("releasepack: write remote layout mode: %w", err)
+		}
 		if err := os.Rename(tmpDir, genDir); err != nil {
 			if isRemoteRangeCacheIntact(genDir, m, localEntries) {
 				cacheHit = true
+				if hasPackLayout {
+					usePackLayout = readRemoteLayoutMode(genDir) == remoteLayoutModePack
+				}
 			} else {
 				// Under target lock: replace a corrupted/partial non-intact generation dir.
 				_ = os.RemoveAll(genDir)
@@ -317,18 +457,17 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 
 	sharedCache := NewSharedRangeBlockCache(opts.CacheBytes)
 	diskCache := NewDiskRangeBlockCache(filepath.Join(genDir, rangeDiskBlocksDirName), opts.DiskCacheBytes)
-	remoteSegs := make([]treedb.RemoteValueLogSegment, 0, len(remoteEntries))
+	var remoteSegs []treedb.RemoteValueLogSegment
 	var remoteColAssets []treedb.RemoteColumnAsset
-	readers := make([]*HTTPRangeReaderAt, 0, len(remoteEntries))
-	for _, re := range remoteEntries {
-		segURL := baseURL + "/" + strings.TrimLeft(re.Path, "/")
+	var readers []*HTTPRangeReaderAt
+	wireRemoteReader := func(segPath, segURL, segSHA string, segBytes int64) error {
 		rr, err := NewHTTPRangeReaderAt(HTTPRangeReaderOptions{
 			URL:          segURL,
-			Size:         re.Bytes,
+			Size:         segBytes,
 			BlockSize:    opts.BlockSize,
 			SharedCache:  sharedCache,
 			DiskCache:    diskCache,
-			DiskCacheKey: re.Path + "\x00" + strings.ToLower(strings.TrimSpace(re.SHA256)),
+			DiskCacheKey: segPath + "\x00" + strings.ToLower(strings.TrimSpace(segSHA)),
 			Token:        token,
 			APIBaseURL:   origin,
 			HTTPClient:   client,
@@ -340,25 +479,53 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 			if relPin != nil {
 				relPin()
 			}
-			return FetchRemoteRangeResult{}, err
+			return err
 		}
 		readers = append(readers, rr)
-		relPath := strings.TrimPrefix(re.Path, "treedb/")
-		if IsRemoteColumnAssetPath(re.Path) {
+		relPath := strings.TrimPrefix(segPath, "treedb/")
+		if IsRemoteColumnAssetPath(segPath) {
 			remoteColAssets = append(remoteColAssets, treedb.RemoteColumnAsset{
 				Path:   relPath,
-				Size:   re.Bytes,
+				Size:   segBytes,
 				Reader: rr,
 				Closer: rr,
 			})
 		} else {
 			remoteSegs = append(remoteSegs, treedb.RemoteValueLogSegment{
 				Path:   relPath,
-				Size:   re.Bytes,
+				Size:   segBytes,
 				Reader: rr,
 				Closer: rr,
 			})
 		}
+		return nil
+	}
+
+	if usePackLayout {
+		remoteSegs = make([]treedb.RemoteValueLogSegment, 0, len(m.RemoteSegments))
+		readers = make([]*HTTPRangeReaderAt, 0, len(m.RemoteSegments))
+		for _, seg := range m.RemoteSegments {
+			segURL := baseURL + "/" + seg.AssetName
+			if err := wireRemoteReader(seg.Path, segURL, seg.SHA256, seg.Bytes); err != nil {
+				return FetchRemoteRangeResult{}, err
+			}
+		}
+	} else {
+		remoteSegs = make([]treedb.RemoteValueLogSegment, 0, len(remoteEntries))
+		readers = make([]*HTTPRangeReaderAt, 0, len(remoteEntries))
+		for _, re := range remoteEntries {
+			segURL := baseURL + "/" + strings.TrimLeft(re.Path, "/")
+			if err := wireRemoteReader(re.Path, segURL, re.SHA256, re.Bytes); err != nil {
+				return FetchRemoteRangeResult{}, err
+			}
+		}
+	}
+
+	localDownloaded := localBytes
+	archiveSHA := strings.ToLower(strings.TrimSpace(m.ArchiveSHA256))
+	if usePackLayout {
+		localDownloaded = m.RemoteIndexArchiveBytes
+		archiveSHA = strings.ToLower(strings.TrimSpace(m.RemoteIndexArchiveSHA256))
 	}
 
 	res := FetchRemoteRangeResult{
@@ -366,15 +533,15 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 			Repo:          strings.TrimSpace(m.Repo),
 			Tag:           strings.TrimSpace(m.Tag),
 			IndexedSHA:    strings.TrimSpace(m.IndexedSHA),
-			ArchiveSHA256: strings.ToLower(strings.TrimSpace(m.ArchiveSHA256)),
+			ArchiveSHA256: archiveSHA,
 			PackDir:       genDir,
 			CacheHit:      cacheHit,
-			ArchiveBytes:  localBytes,
+			ArchiveBytes:  localDownloaded,
 			UnpackedBytes: m.UnpackedBytes,
 			Manifest:      m,
 			ReleasePin:    relPin,
 		},
-		LocalBytesDownloaded: localBytes,
+		LocalBytesDownloaded: localDownloaded,
 		RemoteSegmentBytes:   remoteBytes,
 		RemoteSegments:       remoteSegs,
 		RemoteColumnAssets:   remoteColAssets,

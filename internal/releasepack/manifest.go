@@ -84,6 +84,7 @@ type Manifest struct {
 	TreeDBRepoMCPVersion     string               `json:"treedb_repo_mcp_version,omitempty"`
 	GoMapModuleVersion       string               `json:"gomap_module_version,omitempty"`
 	Repo                     string               `json:"repo,omitempty"`
+	SourceKind               string               `json:"source_kind,omitempty"`
 	GitRef                   string               `json:"git_ref,omitempty"`
 	Tag                      string               `json:"tag,omitempty"`
 	IndexedSHA               string               `json:"indexed_sha,omitempty"`
@@ -227,6 +228,8 @@ func ParseManifestJSON(raw []byte) (Manifest, error) {
 			m.GoMapModuleVersion, fErr = jsoncodec.String(val, dt, &scratch)
 		case "repo":
 			m.Repo, fErr = jsoncodec.String(val, dt, &scratch)
+		case "source_kind":
+			m.SourceKind, fErr = jsoncodec.String(val, dt, &scratch)
 		case "git_ref":
 			m.GitRef, fErr = jsoncodec.String(val, dt, &scratch)
 		case "tag":
