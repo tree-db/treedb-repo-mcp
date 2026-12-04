@@ -1406,6 +1406,10 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 	// One delayed pass 5 minutes after boot so stale repos from before restart are cleaned up.
 	bootTimer := time.NewTimer(5 * time.Minute)
 	defer bootTimer.Stop()
+	// Check expiring/expired leases every 60s and send a single wake-up ping
+	// via treedb-lease-monitor so silent agents renew or release cleanly.
+	leaseTicker := time.NewTicker(60 * time.Second)
+	defer leaseTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -1414,6 +1418,10 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 			runOnce()
 		case <-ticker.C:
 			runOnce()
+		case <-leaseTicker.C:
+			if m.control != nil && m.control.Coord() != nil {
+				m.control.Coord().NotifyExpiringLeases(ctx, 5*time.Minute)
+			}
 		}
 	}
 }

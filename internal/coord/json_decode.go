@@ -162,6 +162,8 @@ func DecodeLeaseRecord(data []byte, rec *LeaseRecord) error {
 			rec.StaleForSec, err = jsoncodec.Int64(val, dt)
 		case "heartbeat_count":
 			rec.HeartbeatCount, err = jsoncodec.Int64(val, dt)
+		case "expiry_notified_at":
+			rec.ExpiryNotifiedAt, err = jsoncodec.Int64(val, dt)
 		case "released_at":
 			rec.ReleasedAt, err = jsoncodec.Int64(val, dt)
 		case "released_at_iso":

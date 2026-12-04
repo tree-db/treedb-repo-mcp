@@ -669,6 +669,8 @@ type messageSummary struct {
 	BroadcastCount int `json:"broadcast_count"`
 	UrgentCount    int `json:"urgent_count"`
 	UnackedCount   int `json:"unacked_count"`
+	DeliveredTotal int `json:"delivered_total"`
+	AckedTotal     int `json:"acked_total"`
 }
 
 type ocrRuntimeStatus struct {
@@ -768,6 +770,8 @@ func summarizeMessages(msgs []coord.MessageRecord) messageSummary {
 		if m.AckCount == 0 {
 			s.UnackedCount++
 		}
+		s.DeliveredTotal += m.DeliveredCount
+		s.AckedTotal += m.AckCount
 	}
 	return s
 }

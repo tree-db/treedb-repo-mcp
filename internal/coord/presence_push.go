@@ -1635,7 +1635,14 @@ func (s *Service) TouchPresence(_ context.Context, in TouchPresenceInput) (Agent
 	if err := memory.ScanSecrets(in.Summary, in.TaskRef, in.Branch); err != nil {
 		return AgentPresenceRecord{}, err
 	}
-	return s.upsertPresence(in, true, true)
+	rec, err := s.upsertPresence(in, true, true)
+	if err == nil {
+		st := strings.ToLower(strings.TrimSpace(in.Status))
+		if st != "offline" && st != "done" && st != "idle" {
+			s.ExtendAgentLeasesPassive(in.AgentID, in.SessionID)
+		}
+	}
+	return rec, err
 }
 
 // TouchPresencePassive cheaply records passive agent presence (from MCP tool

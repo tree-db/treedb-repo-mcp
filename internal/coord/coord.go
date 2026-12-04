@@ -24,12 +24,16 @@ const (
 	ColAgentLeases   = "agent_leases"
 	ColCoordTurns    = "coord_turns"
 
-	DefaultLeaseTTLSec   = 300        // 5 minutes
+	DefaultLeaseTTLSec   = 1800       // 30 minutes
 	MinLeaseTTLSec       = 15         // 15 seconds
 	MaxLeaseTTLSec       = 24 * 3600  // 24 hours
 	DefaultMessageTTLSec = 7 * 86400  // 7 days
 	MaxMessageTTLSec     = 30 * 86400 // 30 days
 	maxOverrideHistory   = 20
+
+	leaseAutoRenewThrottleSec = 60  // at most 1 passive renewal write per 60s per agent
+	leaseMinAutoLifecycleTTL  = 120 // skip passive auto-renew & expiry pings for tiny test leases
+	leaseMonitorAgentID       = "treedb-lease-monitor"
 )
 
 // SendMessageInput is the request payload for agent_message(action="send").
@@ -167,6 +171,7 @@ type LeaseRecord struct {
 	ExpiresInSec     int64                `json:"expires_in_sec"`
 	StaleForSec      int64                `json:"stale_for_sec,omitempty"`
 	HeartbeatCount   int64                `json:"heartbeat_count"`
+	ExpiryNotifiedAt int64                `json:"expiry_notified_at,omitempty"`
 	ReleasedAt       int64                `json:"released_at,omitempty"`
 	ReleasedAtISO    string               `json:"released_at_iso,omitempty"`
 	ReleaseReason    string               `json:"release_reason,omitempty"`
@@ -335,6 +340,9 @@ type Service struct {
 	presenceCount       atomic.Int64
 	repoCanonicalizer   atomic.Pointer[func(string) string]
 	repoAliasesResolver atomic.Pointer[func(string) []string]
+
+	leaseRenewMu       sync.Mutex
+	lastLeaseAutoRenew map[string]int64
 }
 
 // OpenOnManager attaches the coordination collections to an existing TreeDB CollectionManager.
@@ -1714,6 +1722,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 				existing.ExpiresAt = nowUnix + ttl
 				existing.ExpiresAtISO = now.Add(time.Duration(ttl) * time.Second).Format(time.RFC3339)
 				existing.HeartbeatCount++
+				existing.ExpiryNotifiedAt = 0
 				if effRepo != "" {
 					existing.Repo = effRepo
 				}
@@ -2038,6 +2047,7 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 		rec.ExpiresAt = nowUnix + ttl
 		rec.ExpiresAtISO = now.Add(time.Duration(ttl) * time.Second).Format(time.RFC3339)
 		rec.HeartbeatCount++
+		rec.ExpiryNotifiedAt = 0
 		if summary != "" {
 			rec.Summary = summary
 		}

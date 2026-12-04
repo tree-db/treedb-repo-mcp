@@ -418,6 +418,9 @@ func (s *Server) attachPiggybackMessages(ctx context.Context, toolName string, a
 		Capabilities: []string{"piggyback", "mcp"},
 		IncCalls:     true,
 	})
+	if toolName != "agent_lease" && toolName != "agent_activity" {
+		coordSvc.ExtendAgentLeasesPassive(agentID, sessionID)
+	}
 	// Skip piggyback on inbox/wait/ack reads (caller is already inspecting mail).
 	if toolName == "agent_message" && (action == "inbox" || action == "wait" || action == "ack" || action == "") {
 		return
