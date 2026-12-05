@@ -68,7 +68,7 @@ func NormalizeProfile(raw string) (string, error) {
 // ServerVersion is overridden at release build time via:
 //
 //	-ldflags "-X github.com/snissn/treedb-repo-mcp/internal/mcpserver.ServerVersion=<tag>"
-var ServerVersion = "0.14.0"
+var ServerVersion = "0.15.0"
 
 // SyncController is implemented by *daemon.Daemon to expose live sync and status to MCP.
 type SyncController interface {

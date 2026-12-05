@@ -315,13 +315,18 @@ treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target git
 treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target phrase "elastic electron"
 ```
 
-## Storage Format & JSONL Migration CLI
+## Storage Format, Compaction & JSONL Migration CLI
 
 Newly created stores use TreeDB's slotted binary `template-v1` document format (`DocumentFormatTemplateV1`) for all 12 eligible collections (`repo_symbols`, `repo_edges`, `repo_files_meta`, `sync_state`, `memory_edges`, `agent_turns`, `mcp_events`, `repo_usage`, `agent_messages`, `agent_leases`, `coord_turns`, `agent_presence`)—eliminating repeated JSON field keys on disk while preserving `bson` for `code_graph_adj` and `json` for the 4 hybrid-searchable / vector-capable collections (`repo_chunks`, `gh_items`, `gh_comments`, `agent_memories`, which rely on `IndexStatePostfilter` and optional `ColumnStore` float32 vector projection). Existing legacy `json` databases remain fully backward-compatible on open, read, write, and search.
 
-Stop the daemon before running offline JSONL exports or in-place format migrations (built on TreeDB's first-class JSONL migration API; see [`snissn/gomap/TreeDB/docs/guides/jsonl-migration.md`](https://github.com/snissn/gomap/blob/main/TreeDB/docs/guides/jsonl-migration.md)):
+Stop the daemon before running offline storage compaction, JSONL exports, or in-place format migrations (built on TreeDB's first-class compaction and JSONL migration APIs; see [`snissn/gomap/TreeDB/docs/guides/jsonl-migration.md`](https://github.com/snissn/gomap/blob/main/TreeDB/docs/guides/jsonl-migration.md)):
 
 ```bash
+# Offline storage compaction (reclaim dead vlog/leaf-vlog space and report before/after disk breakdown)
+treedb-repo-mcp db compact --db ~/.local/share/treedb-repo-mcp/myrepo --json
+# Full text-index maintenance + storage compaction
+treedb-repo-mcp db compact --db ~/.local/share/treedb-repo-mcp/myrepo --maintain --json
+
 # Safe in-place migration (export -> stage import -> reopen count/format verification -> atomic swap + timestamped .bak)
 treedb-repo-mcp db migrate-format --db ~/.local/share/treedb-repo-mcp/control.db --target-format template-v1
 treedb-repo-mcp db migrate-format --db ~/.local/share/treedb-repo-mcp/myrepo --target-format template-v1
