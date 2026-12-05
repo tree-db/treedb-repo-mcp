@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -855,6 +856,25 @@ func asciiContainsFold(haystack, lowerNeedle []byte) bool {
 	return false
 }
 
+const smTrigramCandidateLimit = 10000
+
+// canUseSMTrigramQuery reports whether query can be safely accelerated with the
+// native TreeDB TextAnalyzerTrigram index (sm_trigrams) without false negatives.
+// Queries shorter than 3 runes have no trigrams; queries containing characters
+// that JSON escapes inside the serialized body payload fall back to streaming
+// scan so exact substring matching is always preserved.
+func canUseSMTrigramQuery(q string) bool {
+	if utf8.RuneCountInString(q) < 3 {
+		return false
+	}
+	for _, r := range q {
+		if r < 0x20 || r == '"' || r == '\\' || r == '<' || r == '>' || r == '&' || r == '\u2028' || r == '\u2029' {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) handleSMSearchNodes(args jsoncodec.RawMessage) toolCallResult {
 	query, err := decodeSMStringArg(args, "query")
 	if err != nil {
@@ -865,11 +885,6 @@ func (s *Server) handleSMSearchNodes(args jsoncodec.RawMessage) toolCallResult {
 	defer s.compatMu.Unlock()
 
 	q := strings.ToLower(query)
-	useRawPreFilter := isSafeASCIIFoldQuery(q)
-	var qLowerBytes []byte
-	if useRawPreFilter {
-		qLowerBytes = []byte(q)
-	}
 
 	reader, err := doccodec.NewReader(s.store.AgentMemories)
 	if err != nil {
@@ -879,31 +894,86 @@ func (s *Server) handleSMSearchNodes(args jsoncodec.RawMessage) toolCallResult {
 
 	matchedEntities := make([]serverMemoryEntity, 0)
 	matchedNames := make(map[string]struct{})
-	_, err = s.store.AgentMemories.ScanDocumentsFunc(math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
-		if !bytes.HasPrefix(rec.ID, serverMemoryEntityIDPrefix) {
-			return true, nil
+	usedTrigramFastPath := false
+
+	if s.store.HasSMTrigramIndex() && canUseSMTrigramQuery(query) {
+		res, sErr := s.store.AgentMemories.SearchText(collections.TextSearchOptions{
+			IndexName:      store.SMTrigramTextIndexName,
+			Query:          query,
+			QueryMode:      collections.TextSearchQueryModeLiteral,
+			Operator:       collections.TextSearchOperatorAND,
+			TopK:           smTrigramCandidateLimit,
+			CandidateLimit: smTrigramCandidateLimit,
+			ResultMode:     collections.TextSearchResultModeScoreOnly,
+		})
+		if sErr == nil &&
+			!res.Stats.Truncated &&
+			!res.Stats.Unavailable &&
+			res.Stats.FailClosed == 0 &&
+			len(res.Results) < smTrigramCandidateLimit {
+			var rawBuf []byte
+			for _, hit := range res.Results {
+				if !bytes.HasPrefix(hit.DocumentID, serverMemoryEntityIDPrefix) {
+					continue
+				}
+				raw, nextBuf, found, gErr := reader.GetIntoJSON(hit.DocumentID, rawBuf)
+				rawBuf = nextBuf
+				if gErr != nil {
+					return errToolResult("search nodes: " + gErr.Error())
+				}
+				if !found || len(raw) == 0 {
+					continue
+				}
+				var memRec memory.MemoryRecord
+				if memory.DecodeMemoryRecord(raw, &memRec) != nil || !memRec.Active || memRec.Namespace != serverMemoryNamespace {
+					continue
+				}
+				ent, ok := decodeSMEntityPayload(memRec)
+				if !ok || !smEntityMatchesQuery(ent, q) {
+					continue
+				}
+				if _, dup := matchedNames[ent.Name]; dup {
+					continue
+				}
+				matchedEntities = append(matchedEntities, ent)
+				matchedNames[ent.Name] = struct{}{}
+			}
+			usedTrigramFastPath = true
 		}
-		raw, mErr := reader.JSON(rec.Document)
-		if mErr != nil || len(raw) == 0 {
-			return true, nil
+	}
+
+	if !usedTrigramFastPath {
+		useRawPreFilter := isSafeASCIIFoldQuery(q)
+		var qLowerBytes []byte
+		if useRawPreFilter {
+			qLowerBytes = []byte(q)
 		}
-		if useRawPreFilter && isAllASCIIBytes(raw) && !bytes.Contains(raw, jsonUnicodeEscape) && !asciiContainsFold(raw, qLowerBytes) {
+		_, err = s.store.AgentMemories.ScanDocumentsFunc(math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
+			if !bytes.HasPrefix(rec.ID, serverMemoryEntityIDPrefix) {
+				return true, nil
+			}
+			raw, mErr := reader.JSON(rec.Document)
+			if mErr != nil || len(raw) == 0 {
+				return true, nil
+			}
+			if useRawPreFilter && isAllASCIIBytes(raw) && !bytes.Contains(raw, jsonUnicodeEscape) && !asciiContainsFold(raw, qLowerBytes) {
+				return true, nil
+			}
+			var memRec memory.MemoryRecord
+			if memory.DecodeMemoryRecord(raw, &memRec) != nil || !memRec.Active || memRec.Namespace != serverMemoryNamespace {
+				return true, nil
+			}
+			ent, ok := decodeSMEntityPayload(memRec)
+			if !ok || !smEntityMatchesQuery(ent, q) {
+				return true, nil
+			}
+			matchedEntities = append(matchedEntities, ent)
+			matchedNames[ent.Name] = struct{}{}
 			return true, nil
+		})
+		if err != nil {
+			return errToolResult("search nodes: " + err.Error())
 		}
-		var memRec memory.MemoryRecord
-		if memory.DecodeMemoryRecord(raw, &memRec) != nil || !memRec.Active || memRec.Namespace != serverMemoryNamespace {
-			return true, nil
-		}
-		ent, ok := decodeSMEntityPayload(memRec)
-		if !ok || !smEntityMatchesQuery(ent, q) {
-			return true, nil
-		}
-		matchedEntities = append(matchedEntities, ent)
-		matchedNames[ent.Name] = struct{}{}
-		return true, nil
-	})
-	if err != nil {
-		return errToolResult("search nodes: " + err.Error())
 	}
 	sort.Slice(matchedEntities, func(i, j int) bool {
 		return matchedEntities[i].Name < matchedEntities[j].Name

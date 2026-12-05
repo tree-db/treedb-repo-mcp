@@ -48,6 +48,7 @@ const (
 	ColSyncState     = "sync_state"
 
 	TextIndexName            = "lexical"
+	SMTrigramTextIndexName   = "sm_trigrams"
 	TextAnalyzer             = collections.TextAnalyzerCode
 	VectorIndexName          = "embedding_graph"
 	VectorQuantizedIndexName = "embedding_scalar_u8"
@@ -95,8 +96,9 @@ var ConservativeStopWords = []string{
 // Store owns the TreeDB database handle, collection handles, and optional
 // embedder for one repository.
 type Store struct {
-	cfg      config.Config
-	readOnly bool
+	cfg               config.Config
+	readOnly          bool
+	durabilityProfile treedb.Profile
 
 	backend        *backenddb.DB
 	closeDB        func() error
@@ -136,8 +138,9 @@ type Store struct {
 
 	// Immutable snapshots populated once during Open/ensureCollections so
 	// concurrent searches never race with collection metadata updates during writes.
-	textAnalyzers map[*collections.Collection]TextAnalyzerSpec
-	colNames      map[*collections.Collection]string
+	textAnalyzers     map[*collections.Collection]TextAnalyzerSpec
+	colNames          map[*collections.Collection]string
+	hasSMTrigramIndex bool
 }
 
 // TextAnalyzerSpec holds a collection's immutable lexical analyzer configuration.
@@ -288,6 +291,7 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 
 	var backend *backenddb.DB
 	var closeFn func() error
+	var durabilityProfile treedb.Profile
 	var err error
 	if readOnly {
 		opts := treedb.Options{
@@ -342,6 +346,7 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 				profile = treedb.ProfileCommandWALDurable
 			}
 		}
+		durabilityProfile = profile
 		opts := buildRWTreeDBOptions(profile, dbDir, openOpts.BulkSync, openOpts.BackgroundIndexVacuum)
 		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
@@ -351,9 +356,10 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 
 	mgr := collections.NewCollectionManager(backend)
 	s := &Store{
-		cfg:             cfg,
-		readOnly:        readOnly,
-		backend:         backend,
+		cfg:                  cfg,
+		readOnly:             readOnly,
+		durabilityProfile:    durabilityProfile,
+		backend:              backend,
 		closeDB:         closeFn,
 		manager:         mgr,
 		syncStateCache:       make(map[string]SyncStateRecord, 2),
@@ -416,6 +422,8 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 
 func (s *Store) Config() config.Config                   { return s.cfg }
 func (s *Store) ReadOnly() bool                          { return s.readOnly }
+func (s *Store) DurabilityProfile() treedb.Profile       { return s.durabilityProfile }
+func (s *Store) HasSMTrigramIndex() bool                 { return s != nil && s.hasSMTrigramIndex }
 func (s *Store) HasEmbedder() bool                       { return s.embedder != nil && s.queryEmbedder != nil }
 func (s *Store) QueryPrefix() string                     { return s.cfg.Embedding.QueryPrefix }
 func (s *Store) Manager() *collections.CollectionManager { return s.manager }
@@ -762,14 +770,19 @@ func (s *Store) Close() error {
 	return errors.Join(errs...)
 }
 
-// SyncDurable flushes all pending collection writes and checkpoints the TreeDB
-// backend so authoritative state (such as agent_memories) is crash-durable even
-// under ProfileNoWALFast.
+// SyncDurable flushes all pending collection writes and ensures crash
+// durability: under ProfileCommandWALDurable it commits a fast WAL sync
+// barrier (SyncForStandaloneWriteConcern) without a full checkpoint, while
+// under ProfileNoWALFast it runs a TreeDB backend Checkpoint.
 func (s *Store) SyncDurable() error {
 	if s.readOnly {
 		return nil
 	}
 	if err := s.manager.FlushAll(); err != nil {
+		return err
+	}
+	if s.durabilityProfile == treedb.ProfileCommandWALDurable {
+		_, err := s.manager.SyncForStandaloneWriteConcern()
 		return err
 	}
 	if s.backend != nil {
@@ -988,6 +1001,20 @@ func TextAnalyzerOptions() *collections.TextAnalyzerOptions {
 	return &collections.TextAnalyzerOptions{
 		Stemmer:   collections.TextStemmerEnglish,
 		StopWords: ConservativeStopWords,
+	}
+}
+
+func smTrigramTextIndexDef() collections.TextIndexDefinition {
+	return collections.TextIndexDefinition{
+		Name:           SMTrigramTextIndexName,
+		Version:        collections.TextIndexVersionV2,
+		Analyzer:       collections.TextAnalyzerTrigram,
+		StorePositions: false,
+		Fields: []collections.TextIndexField{
+			{Field: "title", Weight: 1.0},
+			{Field: "tags_text", Weight: 1.0},
+			{Field: "body", Weight: 1.0},
+		},
 	}
 }
 
@@ -1393,19 +1420,22 @@ func (s *Store) ensureCollections() error {
 				{Name: "valid_until", Field: "valid_until", ValueType: collections.IndexValueInt64},
 				{Name: "updated_at", Field: "updated_at", ValueType: collections.IndexValueInt64},
 			},
-			TextIndexes: []collections.TextIndexDefinition{{
-				Name:            TextIndexName,
-				Version:         collections.TextIndexVersionV2,
-				Analyzer:        TextAnalyzer,
-				AnalyzerOptions: TextAnalyzerOptions(),
-				StorePositions:  true,
-				Fields: []collections.TextIndexField{
-					{Field: "title", Weight: 3.0},
-					{Field: "tags_text", Weight: 2.0},
-					{Field: "linked_text", Weight: 1.5},
-					{Field: "body", Weight: 1.0},
+			TextIndexes: []collections.TextIndexDefinition{
+				{
+					Name:            TextIndexName,
+					Version:         collections.TextIndexVersionV2,
+					Analyzer:        TextAnalyzer,
+					AnalyzerOptions: TextAnalyzerOptions(),
+					StorePositions:  true,
+					Fields: []collections.TextIndexField{
+						{Field: "title", Weight: 3.0},
+						{Field: "tags_text", Weight: 2.0},
+						{Field: "linked_text", Weight: 1.5},
+						{Field: "body", Weight: 1.0},
+					},
 				},
-			}},
+				smTrigramTextIndexDef(),
+			},
 			VectorIndexes: s.optionalVectorIndexes(),
 		},
 		{
@@ -1537,6 +1567,20 @@ func (s *Store) ensureCollections() error {
 	if s.AgentMemories != nil {
 		s.colNames[s.AgentMemories] = ColAgentMemories
 		s.textAnalyzers[s.AgentMemories] = snapshotCollectionTextAnalyzer(s.AgentMemories)
+		hasTrigram := false
+		for _, ti := range s.AgentMemories.Meta().TextIndexes {
+			if ti.Name == SMTrigramTextIndexName {
+				hasTrigram = true
+				break
+			}
+		}
+		if !hasTrigram && !s.readOnly && s.durabilityProfile != treedb.ProfileCommandWALDurable {
+			if _, _, err := s.AgentMemories.CreateTextIndex(smTrigramTextIndexDef()); err != nil {
+				return fmt.Errorf("create %q text index %q: %w", ColAgentMemories, SMTrigramTextIndexName, err)
+			}
+			hasTrigram = true
+		}
+		s.hasSMTrigramIndex = hasTrigram
 	}
 	if s.MemoryEdges != nil {
 		s.colNames[s.MemoryEdges] = ColMemoryEdges

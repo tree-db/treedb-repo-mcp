@@ -9,6 +9,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	treedb "github.com/snissn/gomap/TreeDB"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
 	"github.com/snissn/treedb-repo-mcp/pkg/agentmemory"
 )
 
@@ -133,5 +138,89 @@ func TestEmbeddedAgentMemoryEngineAndMCPHandler(t *testing.T) {
 	}
 	if _, err := eng2.AckMessages(ctx, agentmemory.AckInput{AgentID: "agent-beta", MessageID: msg.ID}); err != nil {
 		t.Fatalf("AckMessages: %v", err)
+	}
+}
+
+func TestAgentMemoryDefaultCommandWALDurableAndLegacyNoWALReopen(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Fresh DB defaults to ProfileCommandWALDurable and persists across reopen.
+	freshDir := filepath.Join(t.TempDir(), "fresh-wal")
+	eng, err := agentmemory.Open(agentmemory.Options{
+		DataDir: freshDir,
+		Compat:  "server-memory",
+	})
+	if err != nil {
+		t.Fatalf("Open fresh: %v", err)
+	}
+	mv, err := eng.Retain(ctx, agentmemory.RetainInput{
+		Namespace: "global",
+		Kind:      "fact",
+		Title:     "WAL default",
+		Body:      "Fresh agentmemory DBs use command_wal_durable by default.",
+	})
+	if err != nil {
+		_ = eng.Close()
+		t.Fatalf("Retain: %v", err)
+	}
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close fresh: %v", err)
+	}
+
+	persisted, hasPersisted, err := backenddb.LoadPersistedDurabilityProfile((config.Config{DataDir: freshDir}).DBDir())
+	if err != nil || !hasPersisted {
+		t.Fatalf("LoadPersistedDurabilityProfile: persisted=%q has=%v err=%v", persisted, hasPersisted, err)
+	}
+	if string(persisted) != string(treedb.ProfileCommandWALDurable) {
+		t.Fatalf("fresh DB persisted profile = %q, want %q", persisted, treedb.ProfileCommandWALDurable)
+	}
+
+	engReopen, err := agentmemory.Open(agentmemory.Options{DataDir: freshDir})
+	if err != nil {
+		t.Fatalf("Reopen fresh: %v", err)
+	}
+	recall, err := engReopen.Recall(ctx, agentmemory.RecallOptions{Query: "command_wal_durable"})
+	if err != nil || len(recall.Memories) == 0 || recall.Memories[0].ID != mv.ID {
+		_ = engReopen.Close()
+		t.Fatalf("Recall after reopen: %+v err=%v", recall, err)
+	}
+	if err := engReopen.Close(); err != nil {
+		t.Fatalf("Close reopen: %v", err)
+	}
+
+	// 2. Pre-existing no_wal_fast DB reopens cleanly via agentmemory.Open without failing closed.
+	legacyDir := filepath.Join(t.TempDir(), "legacy-nowal")
+	legacyStore, err := store.Open(config.Config{
+		DataDir:           legacyDir,
+		DisableGitHub:     true,
+		DisableWatch:      true,
+		DurabilityProfile: config.DurabilityProfileNoWALFast,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open legacy no_wal_fast: %v", err)
+	}
+	if err := legacyStore.SyncDurable(); err != nil {
+		_ = legacyStore.Close()
+		t.Fatalf("legacy SyncDurable: %v", err)
+	}
+	if err := legacyStore.Close(); err != nil {
+		t.Fatalf("legacy Close: %v", err)
+	}
+
+	legacyEng, err := agentmemory.Open(agentmemory.Options{DataDir: legacyDir})
+	if err != nil {
+		t.Fatalf("agentmemory.Open legacy no_wal_fast failed: %v", err)
+	}
+	if _, err := legacyEng.Retain(ctx, agentmemory.RetainInput{
+		Namespace: "global",
+		Kind:      "fact",
+		Title:     "Legacy DB still writable",
+		Body:      "Reopened no_wal_fast store remains writable.",
+	}); err != nil {
+		_ = legacyEng.Close()
+		t.Fatalf("Retain on legacy no_wal_fast: %v", err)
+	}
+	if err := legacyEng.Close(); err != nil {
+		t.Fatalf("Close legacyEng: %v", err)
 	}
 }

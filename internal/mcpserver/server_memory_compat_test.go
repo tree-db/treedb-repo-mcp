@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
@@ -503,4 +504,119 @@ func TestServerMemoryCompat_SubstringParity(t *testing.T) {
 	assertSearchNames("café", []string{"Café"})
 	assertSearchNames(`"espresso"`, []string{"Café"})
 	assertSearchNames("kelvin", []string{"\u212aelvin"})
+}
+
+func TestServerMemoryCompat_TrigramFastPathAndFallback(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "sm-trigram")
+	st := openCompatTestStore(t, dataDir, false, false)
+	defer st.Close()
+
+	if !st.HasSMTrigramIndex() {
+		t.Fatalf("expected AgentMemories to have native sm_trigrams index")
+	}
+
+	srv := mcpserver.NewServerMemoryCompat(st, memory.NewService(st))
+	if txt, isErr := callMCPTool(t, srv, "create_entities", map[string]any{
+		"entities": []map[string]any{
+			{"name": "cat", "entityType": "Animal", "observations": []string{"feline"}},
+			{"name": "concatenate", "entityType": "Op", "observations": []string{"join strings"}},
+			{"name": "CAFÉ", "entityType": "Place", "observations": []string{"serves foo-bar latte"}},
+			{"name": "kelvin", "entityType": "Unit", "observations": []string{"SI temperature"}},
+			{"name": "ai-core", "entityType": "System", "observations": []string{"x marks the spot"}},
+		},
+	}); isErr {
+		t.Fatalf("create_entities: %s", txt)
+	}
+
+	assertSearch := func(query string, want []string) {
+		t.Helper()
+		txt, isErr := callMCPTool(t, srv, "search_nodes", map[string]any{"query": query})
+		if isErr {
+			t.Fatalf("search_nodes(%q): %s", query, txt)
+		}
+		var g testSMGraph
+		if err := json.Unmarshal([]byte(txt), &g); err != nil {
+			t.Fatalf("decode search_nodes(%q): %v", query, err)
+		}
+		got := make([]string, 0, len(g.Entities))
+		for _, e := range g.Entities {
+			got = append(got, e.Name)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("search_nodes(%q) = %v, want %v", query, got, want)
+		}
+	}
+
+	// Trigram fast path (>= 3 runes):
+	assertSearch("cat", []string{"cat", "concatenate"})
+	assertSearch("café", []string{"CAFÉ"})
+	assertSearch("\u212aelvin", []string{"kelvin"})
+	assertSearch("foo-bar", []string{"CAFÉ"})
+	// 1-2 rune fallback:
+	assertSearch("ai", []string{"ai-core"})
+	assertSearch("x", []string{"ai-core"})
+}
+
+func TestServerMemoryCompat_CommandWALDurableReopen(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "sm-wal-durable")
+	cfg := config.Config{
+		DataDir:           dataDir,
+		DisableGitHub:     true,
+		DisableWatch:      true,
+		DurabilityProfile: config.DurabilityProfileCommandWALDurable,
+	}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if st.DurabilityProfile() != treedb.ProfileCommandWALDurable {
+		_ = st.Close()
+		t.Fatalf("DurabilityProfile = %q, want %q", st.DurabilityProfile(), treedb.ProfileCommandWALDurable)
+	}
+	srv := mcpserver.NewServerMemoryCompat(st, memory.NewService(st))
+	if txt, isErr := callMCPTool(t, srv, "create_entities", map[string]any{
+		"entities": []map[string]any{
+			{"name": "Alpha", "entityType": "Service", "observations": []string{"initial observation"}},
+		},
+	}); isErr {
+		_ = st.Close()
+		t.Fatalf("create_entities: %s", txt)
+	}
+	if txt, isErr := callMCPTool(t, srv, "add_observations", map[string]any{
+		"observations": []map[string]any{
+			{"entityName": "Alpha", "contents": []string{"wal-synced observation"}},
+		},
+	}); isErr {
+		_ = st.Close()
+		t.Fatalf("add_observations: %s", txt)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close: %v", err)
+	}
+
+	// Reopen and verify WAL-synced writes persisted without explicit Checkpoint().
+	st2, err := store.Open(config.Config{
+		DataDir:       dataDir,
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("reopen store.Open: %v", err)
+	}
+	defer st2.Close()
+	if st2.DurabilityProfile() != treedb.ProfileCommandWALDurable {
+		t.Fatalf("reopened DurabilityProfile = %q, want %q", st2.DurabilityProfile(), treedb.ProfileCommandWALDurable)
+	}
+	srv2 := mcpserver.NewServerMemoryCompat(st2, memory.NewService(st2))
+	txt, isErr := callMCPTool(t, srv2, "search_nodes", map[string]any{"query": "wal-synced"})
+	if isErr {
+		t.Fatalf("search_nodes after reopen: %s", txt)
+	}
+	var g testSMGraph
+	if err := json.Unmarshal([]byte(txt), &g); err != nil {
+		t.Fatalf("decode search_nodes: %v", err)
+	}
+	if len(g.Entities) != 1 || g.Entities[0].Name != "Alpha" || !slices.Contains(g.Entities[0].Observations, "wal-synced observation") {
+		t.Fatalf("unexpected reopened entity: %+v", g.Entities)
+	}
 }

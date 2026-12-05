@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"strings"
 
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
@@ -107,6 +109,17 @@ func Open(opts Options) (*Engine, error) {
 		DisableGitHub: true,
 		DisableWatch:  true,
 		Embedding:     emb,
+	}
+	if !opts.ReadOnly {
+		_, hasPersisted, err := backenddb.LoadPersistedDurabilityProfile(cfg.DBDir())
+		if err != nil {
+			return nil, fmt.Errorf("agentmemory: load persisted durability profile: %w", err)
+		}
+		if !hasPersisted {
+			cfg.DurabilityProfile = config.DurabilityProfileCommandWALDurable
+		} else {
+			cfg.DurabilityProfile = config.DurabilityProfileAuto
+		}
 	}
 	st, err := store.Open(cfg, opts.ReadOnly)
 	if err != nil {
