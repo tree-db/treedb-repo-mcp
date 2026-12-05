@@ -1180,101 +1180,25 @@ func (m *MultiDaemon) runBackfillWorker(ctx context.Context) {
 }
 
 func (m *MultiDaemon) maintainControlStore(ctx context.Context, now time.Time, doPrune bool) {
-	if m == nil || m.control == nil {
+	if m == nil || m.control == nil || !doPrune {
 		return
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	pruned := false
-	if doPrune {
-		de, dt, err := m.control.Prune(now, 30*24*time.Hour, 90*24*time.Hour)
-		if err != nil {
-			m.logf("[telemetry] prune control-db failed: %v", err)
-		} else if de > 0 || dt > 0 {
-			pruned = true
-			m.logf("[telemetry] pruned %d old mcp_events and %d old agent_turns", de, dt)
-		}
-	}
 	if ctx.Err() != nil {
 		return
 	}
-	st, err := m.control.CompactIfNeeded(ctx)
+	de, dt, err := m.control.Prune(now, 30*24*time.Hour, 90*24*time.Hour)
 	if err != nil {
-		if ctx.Err() == nil {
-			m.logf("[telemetry] compact control-db failed: %v", err)
-		}
-		return
-	}
-	if st.Compacted {
-		trigger := "periodic"
-		if pruned {
-			trigger = "post-prune"
-		}
-		if st.Deferred {
-			m.logf("[telemetry] %s compacted control-db: %d -> %d bytes (reclaimed %d bytes, %dms; remaining debt deferred)",
-				trigger, st.BeforeBytes, st.AfterBytes, st.ReclaimedBytes, st.DurationMs)
-		} else {
-			m.logf("[telemetry] %s compacted control-db: %d -> %d bytes (reclaimed %d bytes, %dms)",
-				trigger, st.BeforeBytes, st.AfterBytes, st.ReclaimedBytes, st.DurationMs)
-		}
-		return
-	}
-	if st.Deferred {
-		m.logf("[telemetry] deferred control-db compaction due to concurrent writes (%dms); will retry on next maintenance cycle", st.DurationMs)
+		m.logf("[telemetry] prune control-db failed: %v", err)
+	} else if de > 0 || dt > 0 {
+		m.logf("[telemetry] pruned %d old mcp_events and %d old agent_turns", de, dt)
 	}
 }
 
 func (m *MultiDaemon) maintainTraceStore(ctx context.Context, now time.Time, doPrune bool) {
-	if m == nil || m.traces == nil {
-		return
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	pruned := false
-	if doPrune {
-		pr, err := m.traces.Prune(ctx, now)
-		if err != nil {
-			if ctx.Err() == nil {
-				m.logf("[traces] prune traces-db failed: %v", err)
-			}
-		} else if pr.StrippedPayloads > 0 || pr.DeletedSpans > 0 {
-			pruned = true
-			m.logf("[traces] pruned traces-db: stripped=%d payloads, deleted=%d expired spans", pr.StrippedPayloads, pr.DeletedSpans)
-		}
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	st, err := m.traces.CompactIfNeeded(ctx)
-	if err != nil {
-		if ctx.Err() == nil {
-			m.logf("[traces] compact traces-db failed: %v", err)
-		}
-		return
-	}
-	if st.Compacted {
-		trigger := "periodic"
-		if pruned {
-			trigger = "post-prune"
-		}
-		if st.Deferred {
-			m.logf("[traces] %s compacted traces-db: %d -> %d bytes (reclaimed %d bytes, %dms; remaining debt deferred)",
-				trigger, st.BeforeBytes, st.AfterBytes, st.ReclaimedBytes, st.DurationMs)
-		} else {
-			m.logf("[traces] %s compacted traces-db: %d -> %d bytes (reclaimed %d bytes, %dms)",
-				trigger, st.BeforeBytes, st.AfterBytes, st.ReclaimedBytes, st.DurationMs)
-		}
-		return
-	}
-	if st.Deferred {
-		m.logf("[traces] deferred traces-db compaction due to concurrent writes (%dms); will retry on next maintenance cycle", st.DurationMs)
-	}
-}
-
-func (m *MultiDaemon) maintainGlobalMemory(ctx context.Context) {
-	if m == nil || m.globalMem == nil {
+	if m == nil || m.traces == nil || !doPrune {
 		return
 	}
 	if ctx == nil {
@@ -1283,16 +1207,13 @@ func (m *MultiDaemon) maintainGlobalMemory(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	st, err := m.globalMem.MaintainIfNeeded(ctx)
+	pr, err := m.traces.Prune(ctx, now)
 	if err != nil {
 		if ctx.Err() == nil {
-			m.logf("[memory] maintain global-memory failed: %v", err)
+			m.logf("[traces] prune traces-db failed: %v", err)
 		}
-		return
-	}
-	if st.Compacted {
-		m.logf("[memory] compacted global-memory: %d -> %d bytes (reclaimed %d bytes, %dms)",
-			st.BeforeBytes, st.AfterBytes, st.ReclaimedBytes, st.DurationMs)
+	} else if pr.StrippedPayloads > 0 || pr.DeletedSpans > 0 {
+		m.logf("[traces] pruned traces-db: stripped=%d payloads, deleted=%d expired spans", pr.StrippedPayloads, pr.DeletedSpans)
 	}
 }
 
@@ -1440,7 +1361,6 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 		doPrune := lastPrune.IsZero() || now.Sub(lastPrune) >= 24*time.Hour
 		m.maintainControlStore(ctx, now, doPrune)
 		m.maintainTraceStore(ctx, now, doPrune)
-		m.maintainGlobalMemory(ctx)
 		if doPrune {
 			lastPrune = now
 		}

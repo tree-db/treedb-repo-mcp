@@ -384,7 +384,8 @@ func TestMultiDaemon_MaintainControlStorePostPruneAndPeriodic(t *testing.T) {
 		}
 	}
 
-	// Post-prune path: future timestamp prunes all 600 events and immediately compacts.
+	// Prune path: future timestamp prunes all 600 expired events; storage compaction
+	// is handled automatically by TreeDB's default-on engine auto-maintainer.
 	md.maintainControlStore(context.Background(), time.Now().UTC().Add(100*24*time.Hour), true)
 
 	logMu.Lock()
@@ -393,11 +394,8 @@ func TestMultiDaemon_MaintainControlStorePostPruneAndPeriodic(t *testing.T) {
 	if !strings.Contains(joined, "pruned 600 old mcp_events") {
 		t.Fatalf("expected prune log entry, got:\n%s", joined)
 	}
-	if !strings.Contains(joined, "post-prune compacted control-db") {
-		t.Fatalf("expected post-prune compaction log entry, got:\n%s", joined)
-	}
 
-	// Periodic pass immediately after must succeed cleanly as a no-op without logging another compact.
+	// Non-prune pass must be a clean no-op without bespoke daemon compaction logs.
 	logMu.Lock()
 	logs = nil
 	logMu.Unlock()
@@ -406,6 +404,14 @@ func TestMultiDaemon_MaintainControlStorePostPruneAndPeriodic(t *testing.T) {
 	periodicLogs := strings.Join(logs, "\n")
 	logMu.Unlock()
 	if strings.Contains(periodicLogs, "compacted control-db") || strings.Contains(periodicLogs, "deferred control-db") || strings.Contains(periodicLogs, "failed") {
-		t.Fatalf("expected idempotent periodic no-op after post-prune compact, got:\n%s", periodicLogs)
+		t.Fatalf("expected clean no-op when doPrune=false, got:\n%s", periodicLogs)
+	}
+
+	// Verify TreeDB's engine-level storage maintenance hook is auto-registered on control-db
+	// and can compact the post-prune debt directly without daemon boilerplate.
+	if st, err := cs.CompactIfNeeded(context.Background()); err != nil {
+		t.Fatalf("explicit CompactIfNeeded after prune: %v", err)
+	} else if !st.Compacted {
+		t.Fatalf("expected control-db compaction after pruning 600 events, got %+v", st)
 	}
 }
