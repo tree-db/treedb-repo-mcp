@@ -165,8 +165,9 @@ func TestRollups_ColumnarParityWithRowScan(t *testing.T) {
 		{
 			name: "narrow_6h_window",
 			q: RollupQuery{
-				SinceNs: base.Add(-6 * time.Hour).UnixNano(),
-				UntilNs: base.Add(time.Minute).UnixNano(),
+				SinceNs:       base.Add(-6 * time.Hour).UnixNano(),
+				UntilNs:       base.Add(time.Minute).UnixNano(),
+				ForceColumnar: true,
 			},
 			wantColumnar: true,
 		},
@@ -382,11 +383,12 @@ func TestTraceStore_ColumnarAndBM25Reopen(t *testing.T) {
 	}
 
 	checkQueries := func(store *TraceStore, phase string) {
-		// 1. Columnar rollups work and report ColumnarAggUsed=true.
+		// 1. Columnar rollups work and report ColumnarAggUsed=true (ForceColumnar on short 2h window).
 		roll, err := store.ComputeRollups(ctx, RollupQuery{
-			SinceNs: base.Add(-1 * time.Hour).UnixNano(),
-			UntilNs: base.Add(time.Hour).UnixNano(),
-			Scope:   &SecurityContext{TenantID: "tenant-a"},
+			SinceNs:       base.Add(-1 * time.Hour).UnixNano(),
+			UntilNs:       base.Add(time.Hour).UnixNano(),
+			Scope:         &SecurityContext{TenantID: "tenant-a"},
+			ForceColumnar: true,
 		})
 		if err != nil {
 			t.Fatalf("%s ComputeRollups: %v", phase, err)
@@ -734,8 +736,9 @@ func TestRollups_DefaultMaxScanSpansHonoredInColumnar(t *testing.T) {
 	// Default MaxScanSpans=0 must honor defaultMaxScanSpans identically across
 	// row-scan and columnar stores (capped at 20 with Truncated=true).
 	defaultQ := RollupQuery{
-		SinceNs: base.Add(-2 * time.Hour).UnixNano(),
-		UntilNs: base.Add(time.Hour).UnixNano(),
+		SinceNs:       base.Add(-2 * time.Hour).UnixNano(),
+		UntilNs:       base.Add(time.Hour).UnixNano(),
+		ForceColumnar: true,
 	}
 	wantTrunc, err := rowStore.ComputeRollups(ctx, defaultQ)
 	if err != nil {
@@ -755,9 +758,10 @@ func TestRollups_DefaultMaxScanSpansHonoredInColumnar(t *testing.T) {
 
 	// Explicit MaxScanSpans above the window count must stay on the columnar path.
 	fullQ := RollupQuery{
-		SinceNs:      base.Add(-2 * time.Hour).UnixNano(),
-		UntilNs:      base.Add(time.Hour).UnixNano(),
-		MaxScanSpans: 50,
+		SinceNs:       base.Add(-2 * time.Hour).UnixNano(),
+		UntilNs:       base.Add(time.Hour).UnixNano(),
+		MaxScanSpans:  50,
+		ForceColumnar: true,
 	}
 	wantFull, err := rowStore.ComputeRollups(ctx, fullQ)
 	if err != nil {
@@ -774,4 +778,158 @@ func TestRollups_DefaultMaxScanSpansHonoredInColumnar(t *testing.T) {
 		t.Fatalf("expected Truncated=false TotalSpans=35, got truncated=%v total=%d", gotFull.Truncated, gotFull.TotalSpans)
 	}
 	assertRollupParity(t, "explicit_max_scan_full", gotFull, wantFull)
+}
+
+func TestRollups_AdaptiveWindowRouting(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "adaptive-routing-db"), TraceStoreOptions{
+		DisableColumnar: false,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+	if !ts.ColumnarEnabled() {
+		t.Fatalf("expected ColumnarEnabled() == true")
+	}
+
+	spans := []SpanRecord{
+		{
+			TraceID:     "tr-1h",
+			SpanID:      "sp-1h",
+			Repo:        "snissn/gomap",
+			Status:      "ok",
+			StartNs:     now.Add(-30 * time.Minute).UnixNano(),
+			DurationMs:  100,
+			InputTokens: 200,
+			CostUSD:     0.01,
+		},
+		{
+			TraceID:     "tr-12h",
+			SpanID:      "sp-12h",
+			Repo:        "snissn/gomap",
+			Status:      "ok",
+			StartNs:     now.Add(-12 * time.Hour).UnixNano(),
+			DurationMs:  200,
+			InputTokens: 300,
+			CostUSD:     0.02,
+		},
+		{
+			TraceID:     "tr-5d",
+			SpanID:      "sp-5d",
+			Repo:        "snissn/gomap",
+			Status:      "ok",
+			StartNs:     now.Add(-5 * 24 * time.Hour).UnixNano(),
+			DurationMs:  300,
+			InputTokens: 400,
+			CostUSD:     0.03,
+		},
+		{
+			TraceID:     "tr-20d",
+			SpanID:      "sp-20d",
+			Repo:        "snissn/gomap",
+			Status:      "ok",
+			StartNs:     now.Add(-20 * 24 * time.Hour).UnixNano(),
+			DurationMs:  400,
+			InputTokens: 500,
+			CostUSD:     0.04,
+		},
+	}
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	cases := []struct {
+		name         string
+		q            RollupQuery
+		wantColumnar bool
+		wantPath     string
+		wantSpans    int
+	}{
+		{
+			name:         "window_1h_routes_to_row_scan",
+			q:            RollupQuery{Window: time.Hour},
+			wantColumnar: false,
+			wantPath:     ExecutionPathRowScan,
+			wantSpans:    1,
+		},
+		{
+			name:         "window_24h_routes_to_row_scan",
+			q:            RollupQuery{Window: 24 * time.Hour},
+			wantColumnar: false,
+			wantPath:     ExecutionPathRowScan,
+			wantSpans:    2,
+		},
+		{
+			name:         "default_window_routes_to_row_scan",
+			q:            RollupQuery{},
+			wantColumnar: false,
+			wantPath:     ExecutionPathRowScan,
+			wantSpans:    2,
+		},
+		{
+			name: "explicit_24h_span_routes_to_row_scan",
+			q: RollupQuery{
+				SinceNs: now.Add(-24 * time.Hour).UnixNano(),
+				UntilNs: now.UnixNano(),
+			},
+			wantColumnar: false,
+			wantPath:     ExecutionPathRowScan,
+			wantSpans:    2,
+		},
+		{
+			name:         "window_7d_routes_to_columnar",
+			q:            RollupQuery{Window: 7 * 24 * time.Hour},
+			wantColumnar: true,
+			wantPath:     ExecutionPathTypedColumnPart,
+			wantSpans:    3,
+		},
+		{
+			name:         "window_30d_routes_to_columnar",
+			q:            RollupQuery{Window: 30 * 24 * time.Hour},
+			wantColumnar: true,
+			wantPath:     ExecutionPathTypedColumnPart,
+			wantSpans:    4,
+		},
+		{
+			name: "explicit_7d_span_routes_to_columnar",
+			q: RollupQuery{
+				SinceNs: now.Add(-7 * 24 * time.Hour).UnixNano(),
+				UntilNs: now.UnixNano(),
+			},
+			wantColumnar: true,
+			wantPath:     ExecutionPathTypedColumnPart,
+			wantSpans:    3,
+		},
+		{
+			name: "force_columnar_overrides_1h_window",
+			q: RollupQuery{
+				Window:        time.Hour,
+				ForceColumnar: true,
+			},
+			wantColumnar: true,
+			wantPath:     ExecutionPathTypedColumnPart,
+			wantSpans:    1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ts.ComputeRollups(ctx, tc.q)
+			if err != nil {
+				t.Fatalf("ComputeRollups: %v", err)
+			}
+			if got.ColumnarAggUsed != tc.wantColumnar {
+				t.Fatalf("ColumnarAggUsed=%v, want %v (path=%q)", got.ColumnarAggUsed, tc.wantColumnar, got.ExecutionPath)
+			}
+			if got.ExecutionPath != tc.wantPath {
+				t.Fatalf("ExecutionPath=%q, want %q", got.ExecutionPath, tc.wantPath)
+			}
+			if got.TotalSpans != tc.wantSpans {
+				t.Fatalf("TotalSpans=%d, want %d", got.TotalSpans, tc.wantSpans)
+			}
+		})
+	}
 }

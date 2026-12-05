@@ -347,6 +347,10 @@ func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpO
 		httpAddr = strings.TrimSpace(httpOverride)
 	}
 
+	if !otlpCfg.Explicit && reg.OTLPHTTP {
+		otlpCfg.Enabled = true
+	}
+
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 

@@ -472,6 +472,7 @@ func NewMulti(configs []config.NamedRepoConfig, socketPath, httpAddr string, opt
 // on MultiDaemon.
 type OTLPConfig struct {
 	Enabled       bool
+	Explicit      bool // when true, Enabled takes precedence over RegistryConfig.OTLPHTTP even if false
 	QueueSize     int
 	TracesRawTTL  time.Duration
 	TracesMetaTTL time.Duration
@@ -480,7 +481,7 @@ type OTLPConfig struct {
 // NewMultiWithRegistry creates a MultiDaemon wired to a registry file and optional
 // TreeDB telemetry ControlStore for dynamic repo lifecycle and dashboard reporting.
 func NewMultiWithRegistry(registryPath string, reg config.RegistryConfig, configs []config.NamedRepoConfig, socketPath, httpAddr string, opts Options) (*MultiDaemon, error) {
-	return NewMultiWithRegistryOTLP(registryPath, reg, configs, socketPath, httpAddr, opts, OTLPConfig{})
+	return NewMultiWithRegistryOTLP(registryPath, reg, configs, socketPath, httpAddr, opts, OTLPConfig{Enabled: reg.OTLPHTTP})
 }
 
 // NewMultiWithRegistryOTLP creates a MultiDaemon with explicit OTLP/HTTP receiver
@@ -559,7 +560,11 @@ func NewMultiWithRegistryOTLP(registryPath string, reg config.RegistryConfig, co
 			md.traces = ts
 		}
 	}
-	if otlpCfg.Enabled {
+	otlpEnabled := otlpCfg.Enabled
+	if !otlpCfg.Explicit && reg.OTLPHTTP {
+		otlpEnabled = true
+	}
+	if otlpEnabled {
 		md.otlpHandler = traces.NewOTLPHandler(md.traces, traces.OTLPOptions{
 			QueueSize: otlpCfg.QueueSize,
 			Logf:      md.logf,

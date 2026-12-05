@@ -84,6 +84,7 @@ func runSetup(args []string) error {
 	forceSkills := fs.Bool("force-skills", false, "Overwrite existing user-customized SKILL.md files with bundled TreeDB skills")
 	emitTemplatesDir := fs.String("emit-templates", "", "Emit drop-in IDE rule templates (.cursor/rules/treedb.mdc, CLAUDE.md, AGENTS.md) into <dir>")
 	emitOTLP := fs.Bool("emit-otlp", false, "Non-destructively configure OTLP trace/log export for Claude Code (~/.claude/settings.json) and Codex CLI (~/.codex/config.toml)")
+	otlpLogPrompts := fs.Bool("otlp-log-prompts", false, "When used with --emit-otlp, also enable prompt capture (OTEL_LOG_USER_PROMPTS=1 for Claude Code, log_user_prompt = true for Codex CLI)")
 	dryRun := fs.Bool("dry-run", false, "Print planned configuration changes without writing files")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -161,7 +162,7 @@ func runSetup(args []string) error {
 				return err
 			}
 			if *emitOTLP {
-				if err := upsertCodexTOMLOTLP(p, resolveOTLPBaseURL(url), *dryRun); err != nil {
+				if err := upsertCodexTOMLOTLP(p, resolveOTLPBaseURL(url), *otlpLogPrompts, *dryRun); err != nil {
 					return err
 				}
 			}
@@ -180,7 +181,7 @@ func runSetup(args []string) error {
 			entry := jsonMCPEntry(url, regArg, true)
 			if *emitOTLP {
 				settingsPath := filepath.Join(home, ".claude", "settings.json")
-				if err := upsertClaudeOTLPSettings(settingsPath, resolveOTLPBaseURL(url), *dryRun); err != nil {
+				if err := upsertClaudeOTLPSettings(settingsPath, resolveOTLPBaseURL(url), *otlpLogPrompts, *dryRun); err != nil {
 					return err
 				}
 			}
@@ -570,7 +571,7 @@ func writeFileAtomic(path string, data []byte, defaultPerm os.FileMode) error {
 	return nil
 }
 
-func upsertClaudeOTLPSettings(path, otlpBase string, dryRun bool) error {
+func upsertClaudeOTLPSettings(path, otlpBase string, logPrompts, dryRun bool) error {
 	root := map[string]any{}
 	if raw, err := os.ReadFile(path); err == nil {
 		if strings.TrimSpace(string(raw)) != "" {
@@ -601,7 +602,8 @@ func upsertClaudeOTLPSettings(path, otlpBase string, dryRun bool) error {
 	if envMap["OTEL_EXPORTER_OTLP_ENDPOINT"] == otlpBase &&
 		envMap["OTEL_EXPORTER_OTLP_PROTOCOL"] == "http/protobuf" &&
 		envMap["OTEL_LOGS_EXPORTER"] == "otlp" &&
-		envMap["CLAUDE_CODE_ENABLE_TELEMETRY"] == "1" {
+		envMap["CLAUDE_CODE_ENABLE_TELEMETRY"] == "1" &&
+		(!logPrompts || envMap["OTEL_LOG_USER_PROMPTS"] == "1") {
 		if dryRun {
 			fmt.Printf("[dry-run] Claude OTLP env already up to date in %s\n", path)
 		}
@@ -616,6 +618,9 @@ func upsertClaudeOTLPSettings(path, otlpBase string, dryRun bool) error {
 	envMap["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf"
 	envMap["OTEL_LOGS_EXPORTER"] = "otlp"
 	envMap["CLAUDE_CODE_ENABLE_TELEMETRY"] = "1"
+	if logPrompts {
+		envMap["OTEL_LOG_USER_PROMPTS"] = "1"
+	}
 
 	out, err := jsoncodec.MarshalIndent(root, "", "  ")
 	if err != nil {
@@ -1044,7 +1049,7 @@ func validateCodexTOML(raw string) error {
 	return nil
 }
 
-func upsertCodexTOMLOTLP(path, otlpBase string, dryRun bool) error {
+func upsertCodexTOMLOTLP(path, otlpBase string, logPrompts, dryRun bool) error {
 	existing := ""
 	if raw, err := os.ReadFile(path); err == nil {
 		existing = string(raw)
@@ -1060,7 +1065,7 @@ func upsertCodexTOMLOTLP(path, otlpBase string, dryRun bool) error {
 	exporterLine := fmt.Sprintf("exporter = { otlp-http = { endpoint = %q, protocol = \"json\" } }", otlpBase+"/v1/logs")
 	traceExporterLine := fmt.Sprintf("trace_exporter = { otlp-http = { endpoint = %q, protocol = \"json\" } }", otlpBase+"/v1/traces")
 
-	updated, err := mergeCodexTOMLOTLP(existing, exporterLine, traceExporterLine)
+	updated, err := mergeCodexTOMLOTLP(existing, exporterLine, traceExporterLine, logPrompts)
 	if err != nil {
 		return fmt.Errorf("failed to merge [otel] into Codex config %s: %w", path, err)
 	}
@@ -1083,9 +1088,14 @@ func upsertCodexTOMLOTLP(path, otlpBase string, dryRun bool) error {
 	return nil
 }
 
-func mergeCodexTOMLOTLP(existing, exporterLine, traceExporterLine string) (string, error) {
+func mergeCodexTOMLOTLP(existing, exporterLine, traceExporterLine string, logPrompts bool) (string, error) {
+	otelKeys := []string{exporterLine, traceExporterLine}
+	if logPrompts {
+		otelKeys = append(otelKeys, "log_user_prompt = true")
+	}
+	otelBlock := "[otel]\n" + strings.Join(otelKeys, "\n") + "\n"
 	if strings.TrimSpace(existing) == "" {
-		return "[otel]\n" + exporterLine + "\n" + traceExporterLine + "\n", nil
+		return otelBlock, nil
 	}
 
 	lines := strings.Split(existing, "\n")
@@ -1107,7 +1117,7 @@ func mergeCodexTOMLOTLP(existing, exporterLine, traceExporterLine string) (strin
 			out = out[:len(out)-1]
 			trailingBlanks++
 		}
-		out = append(out, exporterLine, traceExporterLine)
+		out = append(out, otelKeys...)
 		for i := 0; i < trailingBlanks; i++ {
 			out = append(out, "")
 		}
@@ -1156,7 +1166,7 @@ func mergeCodexTOMLOTLP(existing, exporterLine, traceExporterLine string) (strin
 			if inOtel && trimmed != "" {
 				if eq := findTopLevelTOMLEquals(trimmed); eq > 0 {
 					keySegs, kErr := splitTOMLKeyPath(trimmed[:eq])
-					if kErr == nil && len(keySegs) > 0 && (keySegs[0] == "exporter" || keySegs[0] == "trace_exporter") {
+					if kErr == nil && len(keySegs) > 0 && (keySegs[0] == "exporter" || keySegs[0] == "trace_exporter" || (logPrompts && keySegs[0] == "log_user_prompt")) {
 						if scanner.inMultilineDouble || scanner.inMultilineSingle || scanner.bracketDepth > 0 || scanner.braceDepth > 0 {
 							skipAssignment = true
 						}
@@ -1181,9 +1191,8 @@ func mergeCodexTOMLOTLP(existing, exporterLine, traceExporterLine string) (strin
 	if sawOtelSection {
 		return joined + "\n", nil
 	}
-	block := "[otel]\n" + exporterLine + "\n" + traceExporterLine + "\n"
 	if strings.TrimSpace(joined) == "" {
-		return block, nil
+		return otelBlock, nil
 	}
-	return joined + "\n\n" + block, nil
+	return joined + "\n\n" + otelBlock, nil
 }

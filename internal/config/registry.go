@@ -27,6 +27,7 @@ type RegistryConfig struct {
 	ControlDBDir         string       `json:"control_db_dir,omitempty"`
 	TracesDBDir          string       `json:"traces_db_dir,omitempty"`
 	DisableTracesDB      bool         `json:"disable_traces_db,omitempty"`
+	OTLPHTTP             bool         `json:"otlp_http,omitempty"`
 	AllowRepoAdmin       bool         `json:"allow_repo_admin,omitempty"`
 	RepoIdleTTL          string       `json:"repo_idle_ttl,omitempty"`
 	MaxManagedRepos      int          `json:"max_managed_repos,omitempty"`
@@ -453,6 +454,8 @@ func decodeRegistryConfigJSON(raw []byte, reg *RegistryConfig) error {
 			reg.TracesDBDir, err = jsoncodec.String(val, dt, &scratch)
 		case "disable_traces_db":
 			reg.DisableTracesDB, err = jsoncodec.Bool(val, dt)
+		case "otlp_http":
+			reg.OTLPHTTP, err = jsoncodec.Bool(val, dt)
 		case "allow_repo_admin":
 			reg.AllowRepoAdmin, err = jsoncodec.Bool(val, dt)
 		case "repo_idle_ttl":
@@ -1133,6 +1136,12 @@ func setRootTOMLKey(reg *RegistryConfig, key, valRaw string) error {
 			return fmt.Errorf("disable_traces_db: %w", err)
 		}
 		reg.DisableTracesDB = v
+	case "otlp_http":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("otlp_http: %w", err)
+		}
+		reg.OTLPHTTP = v
 	case "allow_repo_admin":
 		v, err := parseTOMLBool(valRaw)
 		if err != nil {
@@ -1676,6 +1685,9 @@ func FormatRegistryTOML(reg RegistryConfig) string {
 	}
 	if reg.DisableTracesDB {
 		fmt.Fprintf(&b, "disable_traces_db = true\n")
+	}
+	if reg.OTLPHTTP {
+		fmt.Fprintf(&b, "otlp_http = true\n")
 	}
 	if reg.AllowRepoAdmin {
 		fmt.Fprintf(&b, "allow_repo_admin = true\n")

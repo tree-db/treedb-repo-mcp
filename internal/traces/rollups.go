@@ -33,11 +33,14 @@ var defaultMaxScanSpans = DefaultMaxScanSpans
 // ComputeRollups aggregates token, cache-hit, cost, latency percentile, and top
 // error group KPIs over a time window while enforcing Stage 0 RLS Scope.
 //
-// When the spans collection has active typed_column_part columnar sidecars and
-// the query/Scope predicates are covered by columnar columns (i.e. no ACLGroups
-// array filter), ComputeRollups executes through gomap's native
-// ScanProjectedColumnsParallel path and reports exact per-metric execution path
-// counters on TraceRollups.
+// Adaptive execution routing:
+//   - Windows with effective span <= DefaultAdaptiveColumnarMinWindow (24h)
+//     route to the start_ns_desc B+Tree row scan unless q.ForceColumnar is true,
+//     avoiding fixed uncompacted columnar part-header overhead on short windows.
+//   - Longer windows (> 24h, e.g. 7d/30d, or unbounded lower bounds) and queries
+//     with q.ForceColumnar=true execute through gomap's native
+//     ScanProjectedColumnsParallel path when typed_column_part sidecars are
+//     active and Scope does not require array-valued ACLGroups matching.
 func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRollups, error) {
 	res := TraceRollups{TopErrors: []ErrorGroup{}}
 	if s == nil {
@@ -50,13 +53,15 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 		return res, err
 	}
 
+	now := time.Now().UTC()
+	nowNs := now.UnixNano()
 	sinceNs := q.SinceNs
 	if sinceNs == 0 {
 		win := q.Window
 		if win <= 0 {
 			win = DefaultRollupWindow
 		}
-		sinceNs = time.Now().UTC().Add(-win).UnixNano()
+		sinceNs = now.Add(-win).UnixNano()
 	}
 	maxScan := q.MaxScanSpans
 	if maxScan <= 0 {
@@ -81,8 +86,9 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 	// and Stage 0 RLS Scope does not require array-valued ACLGroups matching.
 	// Never uses unsafe unfiltered metadata-direct shortcuts when Scope != nil:
 	// every row is checked against Scope predicates on projected columns.
-	canColumnar := s.columnarEnabled && (cs == nil || len(cs.aclGroups) == 0)
-	if canColumnar {
+	columnarEligible := s.columnarEnabled && (cs == nil || len(cs.aclGroups) == 0)
+	useColumnarFirst := shouldUseColumnarRollups(q, sinceNs, nowNs)
+	if columnarEligible && useColumnarFirst {
 		colRes, fallback, err := s.computeRollupsColumnar(ctx, f)
 		if err != nil {
 			return res, err
@@ -92,7 +98,43 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 		}
 	}
 
-	return s.computeRollupsRowScan(ctx, f)
+	rowRes, err := s.computeRollupsRowScan(ctx, f)
+	if err != nil {
+		return rowRes, err
+	}
+	// If the short-window row_scan shortcut exhausted its 5*maxScanSpans
+	// timestamp inspection budget before reaching maxScanSpans matching spans,
+	// fall back to columnar dictionary scanning to preserve exact filtered completeness.
+	if columnarEligible && !useColumnarFirst && rowRes.Truncated && rowRes.TotalSpans < maxScan {
+		colRes, fallback, colErr := s.computeRollupsColumnar(ctx, f)
+		if colErr != nil {
+			return res, colErr
+		}
+		if !fallback {
+			return colRes, nil
+		}
+	}
+	return rowRes, nil
+}
+
+func shouldUseColumnarRollups(q RollupQuery, sinceNs, nowNs int64) bool {
+	if q.ForceColumnar {
+		return true
+	}
+	// Client and Scope.AllowedRepos have no B+Tree equality index, so row_scan's
+	// 5*maxScanSpans timestamp inspection budget could miss selective matches in
+	// busy short windows; retain columnar dictionary scanning for those filters.
+	if strings.TrimSpace(q.Client) != "" || (q.Scope != nil && len(q.Scope.AllowedRepos) > 0) {
+		return true
+	}
+	if sinceNs <= 0 {
+		return true
+	}
+	effectiveUntilNs := q.UntilNs
+	if effectiveUntilNs <= 0 {
+		effectiveUntilNs = nowNs
+	}
+	return time.Duration(effectiveUntilNs-sinceNs) > DefaultAdaptiveColumnarMinWindow
 }
 
 type columnarErrGroupAcc struct {

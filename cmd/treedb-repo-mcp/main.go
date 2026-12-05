@@ -894,8 +894,11 @@ func runDaemon(args []string) error {
 		if err != nil {
 			return fmt.Errorf("invalid --traces-meta-ttl: %w", err)
 		}
+		explicit := collectExplicitFlags(fs)
+		otlpExplicit := explicit["otlp-http"] || strings.TrimSpace(os.Getenv("TREEDB_OTLP_HTTP")) != ""
 		otlpCfg := daemon.OTLPConfig{
 			Enabled:       cf.otlpHTTP,
+			Explicit:      otlpExplicit,
 			QueueSize:     cf.otlpQueueSize,
 			TracesRawTTL:  rawTTL,
 			TracesMetaTTL: metaTTL,

@@ -24,6 +24,10 @@ const (
 	DefaultMaxScanSpans = 20000
 	// DefaultRollupWindow is the default lookback window for ComputeRollups when SinceNs is 0.
 	DefaultRollupWindow = 24 * time.Hour
+	// DefaultAdaptiveColumnarMinWindow is the minimum effective rollup time span
+	// above which ComputeRollups routes to the typed_column_part columnar fast path.
+	// Windows <= 24h route to the start_ns_desc B+Tree row scan unless ForceColumnar is set.
+	DefaultAdaptiveColumnarMinWindow = 24 * time.Hour
 	// maxTopErrorGroups caps the number of error groups returned by ComputeRollups.
 	maxTopErrorGroups = 10
 )
@@ -198,16 +202,17 @@ type TraceTree struct {
 
 // RollupQuery configures trace/span KPI aggregations.
 type RollupQuery struct {
-	Window       time.Duration // default 24h when SinceNs == 0
-	SinceNs      int64         // optional explicit inclusive lower bound
-	UntilNs      int64         // optional explicit inclusive upper bound
-	Repo         string
-	Client       string
-	Model        string
-	AgentID      string
-	SessionID    string
-	MaxScanSpans int // default 20,000
-	Scope        *SecurityContext
+	Window        time.Duration // default 24h when SinceNs == 0
+	SinceNs       int64         // optional explicit inclusive lower bound
+	UntilNs       int64         // optional explicit inclusive upper bound
+	Repo          string
+	Client        string
+	Model         string
+	AgentID       string
+	SessionID     string
+	MaxScanSpans  int // default 20,000
+	Scope         *SecurityContext
+	ForceColumnar bool // force typed_column_part columnar scan even for windows <= DefaultAdaptiveColumnarMinWindow
 }
 
 // ErrorGroup summarizes recurring span errors in a rollup window.

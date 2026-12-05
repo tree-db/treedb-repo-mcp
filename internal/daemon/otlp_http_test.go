@@ -145,3 +145,61 @@ func TestMultiDaemon_OTLPNoShadowDashboard(t *testing.T) {
 		t.Fatalf("span client = %q, want claude-code", sp.Client)
 	}
 }
+
+func TestMultiDaemon_RegistryOTLPHTTPAndExplicitOverride(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo-a")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo: "org/a",
+		OTLPHTTP:    true,
+		Defaults:    config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{{
+			Name:    "org/a",
+			Path:    repoDir,
+			DataDir: filepath.Join(tmp, "data", "a"),
+			Pinned:  true,
+		}},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, _, _, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. reg.OTLPHTTP=true enables OTLP handler when OTLPConfig is non-explicit.
+	mdEnabled, err := NewMultiWithRegistryOTLP(regPath, reg, resolved, "", "", Options{
+		Logf: func(string, ...any) {},
+	}, OTLPConfig{})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistryOTLP (from reg.OTLPHTTP): %v", err)
+	}
+	if mdEnabled.otlpHandler == nil {
+		_ = mdEnabled.Close()
+		t.Fatalf("expected otlpHandler to be enabled when reg.OTLPHTTP=true")
+	}
+	_ = mdEnabled.Close()
+
+	// 2. Explicit CLI override (Enabled=false, Explicit=true) overrides reg.OTLPHTTP=true.
+	mdDisabled, err := NewMultiWithRegistryOTLP(regPath, reg, resolved, "", "", Options{
+		Logf: func(string, ...any) {},
+	}, OTLPConfig{
+		Enabled:  false,
+		Explicit: true,
+	})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistryOTLP (explicit false): %v", err)
+	}
+	if mdDisabled.otlpHandler != nil {
+		_ = mdDisabled.Close()
+		t.Fatalf("expected otlpHandler to be nil when Explicit=true and Enabled=false")
+	}
+	_ = mdDisabled.Close()
+}

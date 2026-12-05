@@ -767,3 +767,77 @@ index_rich_docs = false
 		t.Fatalf("JSON round-trip lost index_rich_docs: %+v", regJSON)
 	}
 }
+
+func TestRegistryOTLPHTTPRoundTripTOMLAndJSON(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo-a")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tomlSrc := `
+http_addr = "127.0.0.1:7337"
+otlp_http = true
+
+[[repos]]
+name = "org/a"
+path = "` + repoDir + `"
+`
+	tomlPath := filepath.Join(tmp, "repos.toml")
+	if err := os.WriteFile(tomlPath, []byte(tomlSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := LoadRegistry(tomlPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry TOML: %v", err)
+	}
+	if !reg.OTLPHTTP {
+		t.Fatalf("expected OTLPHTTP=true from repos.toml")
+	}
+
+	// Format + SaveRegistry TOML round-trip preserves otlp_http = true.
+	formatted := FormatRegistryTOML(reg)
+	if !strings.Contains(formatted, "otlp_http = true") {
+		t.Fatalf("FormatRegistryTOML missing otlp_http = true:\n%s", formatted)
+	}
+	resaved := filepath.Join(tmp, "resaved.toml")
+	if err := SaveRegistry(resaved, reg); err != nil {
+		t.Fatalf("SaveRegistry TOML: %v", err)
+	}
+	reg2, err := LoadRegistry(resaved)
+	if err != nil {
+		t.Fatalf("LoadRegistry resaved TOML: %v", err)
+	}
+	if !reg2.OTLPHTTP {
+		t.Fatalf("resaved TOML lost OTLPHTTP=true")
+	}
+
+	// JSON round-trip preserves otlp_http = true.
+	jsonPath := filepath.Join(tmp, "repos.json")
+	if err := SaveRegistry(jsonPath, reg); err != nil {
+		t.Fatalf("SaveRegistry JSON: %v", err)
+	}
+	regJSON, err := LoadRegistry(jsonPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry JSON: %v", err)
+	}
+	if !regJSON.OTLPHTTP {
+		t.Fatalf("JSON round-trip lost OTLPHTTP=true")
+	}
+
+	// Explicit otlp_http = false parses cleanly and omits otlp_http when formatted.
+	falsePath := filepath.Join(tmp, "repos-false.toml")
+	if err := os.WriteFile(falsePath, []byte("otlp_http = false\n\n[[repos]]\nname = \"org/a\"\npath = \""+repoDir+"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	regFalse, err := LoadRegistry(falsePath)
+	if err != nil {
+		t.Fatalf("LoadRegistry false TOML: %v", err)
+	}
+	if regFalse.OTLPHTTP {
+		t.Fatalf("expected OTLPHTTP=false")
+	}
+	if strings.Contains(FormatRegistryTOML(regFalse), "otlp_http") {
+		t.Fatalf("expected FormatRegistryTOML to omit otlp_http when false")
+	}
+}

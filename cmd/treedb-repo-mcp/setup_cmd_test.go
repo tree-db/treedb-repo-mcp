@@ -800,3 +800,126 @@ func TestSetupCmd_OTLPPreservesRestrictivePermissions(t *testing.T) {
 		}
 	})
 }
+
+func TestSetupCmd_OTLPLogPromptsOptInAndIdempotent(t *testing.T) {
+	const otlpURL = "http://192.168.0.185:7337/mcp"
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	claudePath := filepath.Join(home, ".claude", "settings.json")
+	codexPath := filepath.Join(home, ".codex", "config.toml")
+
+	// 1. Default --emit-otlp (without --otlp-log-prompts) omits prompt capture keys.
+	if err := runSetup([]string{
+		"--client", "claude,codex",
+		"--url", otlpURL,
+		"--emit-otlp",
+		"--no-directive",
+		"--no-skills",
+	}); err != nil {
+		t.Fatalf("default --emit-otlp failed: %v", err)
+	}
+
+	rawClaude, err := os.ReadFile(claudePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claudeObj map[string]any
+	if err := json.Unmarshal(rawClaude, &claudeObj); err != nil {
+		t.Fatal(err)
+	}
+	envMap, _ := claudeObj["env"].(map[string]any)
+	if _, exists := envMap["OTEL_LOG_USER_PROMPTS"]; exists {
+		t.Fatalf("default --emit-otlp should omit OTEL_LOG_USER_PROMPTS, got %v", envMap["OTEL_LOG_USER_PROMPTS"])
+	}
+
+	rawCodex, err := os.ReadFile(codexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawCodex), "log_user_prompt") {
+		t.Fatalf("default --emit-otlp should omit log_user_prompt, got:\n%s", string(rawCodex))
+	}
+
+	// 2. --emit-otlp --otlp-log-prompts (run twice for idempotency) emits prompt capture keys
+	//    while preserving 0600 permissions and valid TOML/JSON structure.
+	for pass := 1; pass <= 2; pass++ {
+		if err := runSetup([]string{
+			"--client", "claude,codex",
+			"--url", otlpURL,
+			"--emit-otlp",
+			"--otlp-log-prompts",
+			"--no-directive",
+			"--no-skills",
+		}); err != nil {
+			t.Fatalf("--emit-otlp --otlp-log-prompts pass %d failed: %v", pass, err)
+		}
+	}
+
+	claudeFI, err := os.Stat(claudePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := claudeFI.Mode().Perm(); got != 0o600 {
+		t.Fatalf("Claude settings.json perm = %04o, want 0600", got)
+	}
+	rawClaude2, err := os.ReadFile(claudePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claudeObj2 map[string]any
+	if err := json.Unmarshal(rawClaude2, &claudeObj2); err != nil {
+		t.Fatal(err)
+	}
+	envMap2, _ := claudeObj2["env"].(map[string]any)
+	if envMap2["OTEL_LOG_USER_PROMPTS"] != "1" {
+		t.Fatalf("OTEL_LOG_USER_PROMPTS = %v, want \"1\"", envMap2["OTEL_LOG_USER_PROMPTS"])
+	}
+
+	codexFI, err := os.Stat(codexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := codexFI.Mode().Perm(); got != 0o600 {
+		t.Fatalf("Codex config.toml perm = %04o, want 0600", got)
+	}
+	rawCodex2, err := os.ReadFile(codexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codexStr2 := string(rawCodex2)
+	if err := validateCodexTOML(codexStr2); err != nil {
+		t.Fatalf("merged Codex config.toml invalid: %v\n%s", err, codexStr2)
+	}
+	if strings.Count(codexStr2, "log_user_prompt = true") != 1 {
+		t.Fatalf("expected exactly one log_user_prompt = true under [otel], got:\n%s", codexStr2)
+	}
+
+	// 3. Updating an existing log_user_prompt = false under [otel] replaces it cleanly.
+	withFalse := strings.Replace(codexStr2, "log_user_prompt = true", "log_user_prompt = false", 1)
+	if err := os.WriteFile(codexPath, []byte(withFalse), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSetup([]string{
+		"--client", "codex",
+		"--url", otlpURL,
+		"--emit-otlp",
+		"--otlp-log-prompts",
+		"--no-directive",
+		"--no-skills",
+	}); err != nil {
+		t.Fatalf("upgrade log_user_prompt=false failed: %v", err)
+	}
+	rawCodex3, err := os.ReadFile(codexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codexStr3 := string(rawCodex3)
+	if err := validateCodexTOML(codexStr3); err != nil {
+		t.Fatalf("upgraded Codex config.toml invalid: %v\n%s", err, codexStr3)
+	}
+	if strings.Contains(codexStr3, "log_user_prompt = false") || strings.Count(codexStr3, "log_user_prompt = true") != 1 {
+		t.Fatalf("expected log_user_prompt upgraded to true cleanly, got:\n%s", codexStr3)
+	}
+}
