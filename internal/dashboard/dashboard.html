@@ -4,43 +4,46 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>TreeDB Multi-Repo MCP — Owner Dashboard</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='13' y='21' width='6' height='9' fill='%2318181b'/%3E%3Cellipse cx='16' cy='21' rx='8' ry='2.5' fill='%231f6f43'/%3E%3Cellipse cx='16' cy='14' rx='11' ry='3' fill='%231f6f43'/%3E%3Cellipse cx='16' cy='7' rx='7' ry='2.3' fill='%232e8b57'/%3E%3C/svg%3E" />
 <style>
-  /* TreeDB Brand & Tactile Workbench System (aligned with snissn/treedb-site BRAND_GUIDE.md; zero CSS motion) */
+  /* TreeDB Calm Operational Workbench (Warm Stone + Forest Green; zero CSS motion) */
   :root {
-    --bg: #f7f7ea;
-    --bg-secondary: #e8e8c2;
-    --surface: #f2f1e1;
+    --bg: #f8f7f4;
+    --bg-secondary: #f2f1ec;
+    --surface: #f2f1ec;
     --card: #ffffff;
-    --border: rgba(11, 11, 11, 0.16);
-    --border-strong: rgba(11, 11, 11, 0.30);
-    --ink: #0b0b0b;
-    --text: #0b0b0b;
-    --text-body: #171718;
-    --muted: rgba(23, 23, 24, 0.72);
-    --dim: rgba(23, 23, 24, 0.56);
-    --accent: #2d9e2c;
-    --accent-hover: #35b434;
-    --accent-secondary: #3435b4;
-    --green: #2d9e2c;
-    --green-bg: #e4f5e4;
-    --blue: #3435b4;
-    --blue-bg: #e8e9fa;
-    --amber: #9a5b00;
-    --amber-bg: #fef2cc;
-    --red: #b42318;
-    --red-bg: #fde8e8;
-    --max-w: 1340px;
-    --gutter: clamp(16px, 2.5vw, 32px);
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: "Source Sans Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --border: #e5e4de;
+    --border-strong: #d4d2c8;
+    --shadow-card: 0 1px 2px rgba(24, 24, 27, 0.04);
+    --ink: #18181b;
+    --text: #18181b;
+    --text-body: #27272a;
+    --muted: #52525b;
+    --dim: #64646d;
+    --accent: #1f6f43;
+    --accent-hover: #185835;
+    --accent-tint: #ecfdf3;
+    --accent-secondary: #1f6f43;
+    --green: #16a34a;
+    --green-bg: #ecfdf3;
+    --blue: #1d4ed8;
+    --blue-bg: #eff6ff;
+    --amber: #b45309;
+    --amber-bg: #fffbeb;
+    --red: #dc2626;
+    --red-bg: #fef2f2;
+    --max-w: 1360px;
+    --gutter: clamp(14px, 2vw, 24px);
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   }
   *, *::before, *::after { box-sizing: border-box; }
   html {
     background: var(--bg);
     color: var(--text-body);
     font-family: var(--sans);
-    font-size: 15px;
-    line-height: 1.55;
+    font-size: 14px;
+    line-height: 1.48;
     -webkit-font-smoothing: antialiased;
   }
   body {
@@ -52,23 +55,23 @@
   }
   h1, h2, h3, h4, strong { color: var(--ink); }
   :focus-visible {
-    outline: 2px solid var(--accent-secondary);
+    outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
   code {
     font-family: var(--mono);
     font-size: 0.88em;
-    background: rgba(232, 232, 194, 0.6);
+    background: var(--surface);
     color: var(--ink);
     padding: 1px 5px;
     border-radius: 4px;
   }
 
-  /* Flush-aligned Header (treedb-site visual rhythm) */
+  /* Compact 2-Bar Chrome (Header <= 52px + Tabs/Scope <= 44px = <= 96px total) */
   header {
-    background: var(--bg-secondary);
-    border-bottom: 1.5px solid var(--ink);
-    padding: 14px var(--gutter);
+    background: var(--card);
+    border-bottom: 1px solid var(--border);
+    padding: 10px var(--gutter);
   }
   .header-inner {
     max-width: var(--max-w);
@@ -77,313 +80,359 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px 18px;
+    gap: 8px 16px;
   }
-  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
   .brand h1 {
     margin: 0;
-    font-size: 19px;
-    font-weight: 700;
+    font-size: 15.5px;
+    font-weight: 600;
     letter-spacing: -0.015em;
     line-height: 1.2;
     color: var(--ink);
+    white-space: nowrap;
   }
   .brand .sub {
     color: var(--muted);
-    font-size: 12.5px;
+    font-size: 11.5px;
     font-family: var(--mono);
-    margin-top: 2px;
+    margin-top: 1px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
-  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
-  /* Sticky Scope & Workspace View Bar */
+  /* Sticky Unified Tab & Global Scope Bar */
   .scope-bar {
     position: sticky;
     top: 0;
     z-index: 30;
     background: var(--card);
-    border-bottom: 1.5px solid var(--ink);
-    padding: 10px var(--gutter);
+    border-bottom: 1px solid var(--border);
+    padding: 0 var(--gutter);
   }
   .scope-inner {
     max-width: var(--max-w);
     margin: 0 auto;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
   }
   .scope-row {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px 16px;
+    gap: 8px 12px;
+    min-height: 42px;
   }
-  .scope-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .scope-controls { display: flex; flex-wrap: nowrap; align-items: center; gap: 5px; padding: 5px 0; min-width: 0; }
   .scope-label {
-    font-size: 11.5px;
+    font-size: 10.5px;
     text-transform: uppercase;
-    letter-spacing: 0.07em;
-    color: var(--accent-secondary);
-    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    font-weight: 600;
+    white-space: nowrap;
   }
   .view-tabs {
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    gap: 0;
+    flex-shrink: 0;
   }
   .view-tab {
-    background: var(--bg);
-    color: var(--ink);
-    border: 1.5px solid var(--ink);
-    border-radius: 6px;
-    padding: 4px 11px;
-    font-size: 12.5px;
-    font-weight: 700;
-    cursor: pointer;
-    line-height: 1.3;
-  }
-  .view-tab:hover { background: var(--bg-secondary); }
-  .view-tab[aria-selected="true"] {
-    background: #1f7a1f;
-    border-color: var(--ink);
-    color: #fff;
-  }
-  .nav-links {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px 14px;
-    font-size: 12.5px;
-    font-weight: 600;
-    padding-top: 6px;
-    border-top: 1px solid var(--border);
-  }
-  .nav-links a {
+    background: transparent;
     color: var(--muted);
-    text-decoration: none;
-    padding: 1px 0;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    padding: 10px 10px 8px;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    line-height: 1.25;
   }
-  .nav-links a:hover {
-    color: var(--accent-secondary);
-    text-decoration: underline;
-    text-underline-offset: 3px;
+  .view-tab:hover { background: var(--bg); color: var(--ink); }
+  .view-tab[aria-selected="true"] {
+    background: transparent;
+    border-bottom-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
   }
+  .nav-links { display: none; }
 
-  /* Tactile Controls (treedb-site button & input kit) */
+  /* Calm Restraint Controls */
   button, input, select, textarea {
     font-family: inherit;
-    font-size: 13.5px;
-    border: 1.5px solid var(--border-strong);
+    font-size: 12.5px;
+    border: 1px solid var(--border-strong);
     background: var(--card);
     color: var(--ink);
-    padding: 6px 10px;
+    padding: 5px 9px;
     border-radius: 6px;
-    line-height: 1.35;
+    line-height: 1.3;
   }
   input::placeholder, textarea::placeholder { color: var(--dim); }
   input:focus, select:focus, textarea:focus {
-    border-color: var(--accent-secondary);
+    border-color: var(--accent);
     outline: none;
   }
   button {
     cursor: pointer;
-    font-weight: 700;
-    border-color: var(--ink);
+    font-weight: 500;
+    border-color: var(--border-strong);
     background: var(--card);
     color: var(--ink);
     white-space: nowrap;
   }
-  button:hover:not(:disabled) { background: var(--bg-secondary); }
+  button:hover:not(:disabled) { background: var(--bg-secondary); border-color: #bfbdb2; }
   button.primary {
     background: var(--accent);
-    border-color: var(--ink);
+    border-color: var(--accent);
     color: #fff;
+    font-weight: 600;
   }
-  button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
   button.secondary {
-    background: var(--accent-secondary);
-    border-color: var(--ink);
-    color: #fff;
+    background: var(--card);
+    border-color: var(--border-strong);
+    color: var(--ink);
   }
-  button.secondary:hover:not(:disabled) { background: #262796; }
+  button.secondary:hover:not(:disabled) { background: var(--bg-secondary); }
   button.danger {
     background: var(--card);
     color: var(--red);
-    border-color: var(--red);
+    border-color: #f3c4c4;
   }
-  button.danger:hover:not(:disabled) { background: var(--red-bg); }
+  button.danger:hover:not(:disabled) { background: var(--red-bg); border-color: var(--red); }
   button.warn {
     background: var(--amber-bg);
     color: var(--amber);
-    border-color: var(--amber);
+    border-color: #f2d59b;
   }
-  button.sm { padding: 4px 9px; font-size: 12.5px; }
-  button:disabled { opacity: 0.48; cursor: not-allowed; }
+  button.sm { padding: 3px 8px; font-size: 12px; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
 
   /* Main Workspace Rail */
   main {
     max-width: var(--max-w);
     margin: 0 auto;
-    padding: 22px var(--gutter) 64px;
+    padding: 14px var(--gutter) 48px;
   }
 
-  /* Tactile KPI Stat Tray (inspired by treedb-site .stat-tray) */
+  /* Triage Alert Strip (shown only when anomalies exist) */
+  .triage-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 14px;
+    background: var(--amber-bg);
+    border: 1px solid #f2d59b;
+    border-radius: 8px;
+    padding: 8px 12px;
+    margin-bottom: 12px;
+    font-size: 12.5px;
+    color: var(--amber);
+  }
+  .triage-banner.hidden { display: none; }
+  .triage-items { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+  .triage-item { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; }
+
+  /* Single-Row Compact KPI Ribbon (zero 6+2 orphan wrap, <= 82px height) */
   .kpis {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
-    gap: 12px;
-    margin-bottom: 28px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    background: var(--card);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-card);
+    border-radius: 8px;
+    overflow: hidden;
+    margin-bottom: 16px;
+  }
+  @media (min-width: 1180px) {
+    .kpis { grid-template-columns: repeat(8, minmax(0, 1fr)); }
   }
   .kpi {
     background: var(--card);
-    border: 1.5px solid var(--ink);
-    box-shadow: 3px 3px 0 var(--ink);
-    border-radius: 8px;
-    padding: 13px 15px;
+    border: none;
+    border-right: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
+    box-shadow: none;
+    padding: 9px 11px;
+    min-width: 0;
+  }
+  .kpi:last-child { border-right: none; }
+  @media (min-width: 1180px) {
+    .kpi { border-bottom: none; }
   }
   .kpi .label {
-    font-size: 11.5px;
+    font-size: 10.5px;
     text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--accent-secondary);
-    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .kpi .val {
-    font-size: 25px;
-    font-weight: 700;
+    font-size: 20px;
+    font-weight: 600;
     font-family: var(--mono);
     color: var(--ink);
-    margin-top: 4px;
+    margin-top: 2px;
     line-height: 1.15;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
   .kpi .hint {
-    font-size: 12px;
+    font-size: 11px;
     color: var(--muted);
-    margin-top: 5px;
-    font-family: var(--mono);
-    line-height: 1.4;
+    margin-top: 3px;
+    line-height: 1.3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
-  /* Calm Section Hierarchy (scoped to top-level main sections, never nested repo panels) */
+  /* Calm Section Hierarchy */
   main > section {
-    margin-bottom: 34px;
-    padding-top: 18px;
-    border-top: 1px solid var(--border);
-    scroll-margin-top: 108px;
-  }
-  main > section:first-of-type {
-    border-top: none;
+    margin-bottom: 22px;
     padding-top: 0;
+    border-top: none;
+    scroll-margin-top: 96px;
   }
   .sec-head, .panel-head {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px 14px;
-    margin-bottom: 12px;
+    gap: 8px 12px;
+    margin-bottom: 8px;
   }
   .sec-head h2, .panel-head h2 {
     margin: 0;
-    font-size: 18px;
-    font-weight: 700;
-    letter-spacing: -0.015em;
+    font-size: 14.5px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
     color: var(--ink);
   }
-  .filters { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+  .filters { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 
-  /* Tactile Data Tables (aligned with treedb-site .tactile-table) */
+  /* Calm Fixed-Layout Data Tables (zero horizontal overflow) */
   .table-wrap {
     overflow-x: auto;
-    border: 1.5px solid var(--ink);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-card);
     border-radius: 8px;
     background: var(--card);
   }
   table {
     width: 100%;
+    table-layout: fixed;
     border-collapse: collapse;
-    font-size: 13.5px;
-    line-height: 1.48;
+    font-size: 13px;
+    line-height: 1.42;
   }
   th, td {
     text-align: left;
-    padding: 10px 13px;
+    padding: 8px 10px;
     border-bottom: 1px solid var(--border);
     vertical-align: top;
+    overflow-wrap: break-word;
   }
   th {
     background: var(--bg-secondary);
-    font-size: 11.5px;
+    font-size: 11px;
     text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--ink);
-    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    font-weight: 600;
     white-space: nowrap;
-    border-bottom: 1.5px solid var(--ink);
+    border-bottom: 1px solid var(--border-strong);
   }
-  tbody tr:nth-child(even) td { background: #fafaf3; }
-  tbody tr:hover td { background: #f2f2e2; }
+  tbody tr:nth-child(even) td { background: #fbfaf7; }
+  tbody tr:hover td { background: #f3f2ec; }
   tr:last-child td { border-bottom: none; }
   tr.focused-row td { background: var(--green-bg); }
   .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
   .muted { color: var(--muted); }
-
-  /* Crisp Semantic Badges */
-  .badge {
-    display: inline-block;
-    padding: 2px 8px;
-    border-radius: 4px;
-    font-size: 11.5px;
-    font-weight: 700;
-    font-family: var(--mono);
-    white-space: nowrap;
-    border: 1px solid transparent;
+  .num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .trunc { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sdot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; vertical-align: middle; background: var(--dim); }
+  .sdot.ok { background: var(--green); }
+  .sdot.warn { background: var(--amber); }
+  .sdot.err { background: var(--red); }
+  .sdot.info { background: var(--blue); }
+  .show-more-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 12px;
+    background: var(--bg-secondary);
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
   }
-  .b-green { background: var(--green-bg); color: #145c14; border-color: rgba(45, 158, 44, 0.35); }
-  .b-blue { background: var(--blue-bg); color: var(--blue); border-color: rgba(52, 53, 180, 0.3); }
-  .b-amber { background: var(--amber-bg); color: var(--amber); border-color: rgba(154, 91, 0, 0.35); }
-  .b-red { background: var(--red-bg); color: var(--red); border-color: rgba(180, 35, 24, 0.35); }
+
+  /* Restraint Badges & Pills (reserved for non-nominal / actionable states) */
+  .badge, .pill {
+    display: inline-block;
+    padding: 1px 7px;
+    border-radius: 9999px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+  }
+  .b-green, .pill.ok { background: var(--green-bg); color: #166534; border-color: #bbf7d0; }
+  .b-blue, .pill.info { background: var(--blue-bg); color: var(--blue); border-color: #bfdbfe; }
+  .b-amber, .pill.warn { background: var(--amber-bg); color: var(--amber); border-color: #fde68a; }
+  .b-red, .pill.err { background: var(--red-bg); color: var(--red); border-color: #fecaca; }
   .b-gray { background: var(--surface); color: var(--muted); border-color: var(--border); }
 
   .critical-alert-banner {
-    border: 2px solid var(--red);
-    box-shadow: 3px 3px 0 var(--red);
+    border: 1px solid #fecaca;
+    border-left: 3px solid var(--red);
     background: var(--red-bg);
     color: var(--red);
     border-radius: 8px;
-    padding: 13px 16px;
-    margin-bottom: 18px;
-    font-size: 13.5px;
+    padding: 10px 14px;
+    margin-bottom: 12px;
+    font-size: 13px;
   }
   .critical-alert-banner .alert-title {
-    font-weight: 700;
-    font-size: 14px;
-    margin-bottom: 5px;
+    font-weight: 600;
+    font-size: 13.5px;
+    margin-bottom: 4px;
     display: flex;
     align-items: center;
     gap: 8px;
   }
   .critical-alert-banner .alert-list {
-    margin: 5px 0 0 18px;
+    margin: 4px 0 0 18px;
     padding: 0;
     font-family: var(--mono);
-    font-size: 12.5px;
+    font-size: 12px;
   }
 
   /* Storage Trends */
   .trend-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
-    gap: 14px;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 12px;
     margin-bottom: 12px;
   }
   .trend-card {
     background: var(--card);
-    border: 1.5px solid var(--ink);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-card);
     border-radius: 8px;
-    padding: 14px 16px;
+    padding: 12px 14px;
   }
   .trend-head {
     display: flex;
@@ -393,24 +442,24 @@
     margin-bottom: 8px;
   }
   .trend-title {
-    font-size: 12px;
-    font-weight: 700;
+    font-size: 11.5px;
+    font-weight: 600;
     text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--accent-secondary);
+    letter-spacing: 0.04em;
+    color: var(--muted);
   }
   .trend-latest {
     font-family: var(--mono);
-    font-size: 17px;
-    font-weight: 700;
+    font-size: 16px;
+    font-weight: 600;
     color: var(--ink);
   }
   .trend-svg {
     display: block;
     width: 100%;
-    height: 80px;
+    height: 76px;
     background: var(--bg);
-    border: 1px solid var(--border-strong);
+    border: 1px solid var(--border);
     border-radius: 6px;
   }
   .trend-meta {
@@ -418,135 +467,132 @@
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 8px;
-    margin-top: 8px;
-    font-size: 12px;
+    margin-top: 6px;
+    font-size: 11.5px;
     font-family: var(--mono);
     color: var(--muted);
   }
   .trend-empty {
-    min-height: 80px;
+    min-height: 76px;
     display: flex;
     align-items: center;
     justify-content: center;
     text-align: center;
-    padding: 12px 14px;
+    padding: 10px 12px;
     background: var(--bg);
     border: 1px dashed var(--border-strong);
     border-radius: 6px;
-    font-size: 13px;
+    font-size: 12.5px;
     color: var(--muted);
   }
-  .range-toggle { display: inline-flex; gap: 5px; }
+  .range-toggle { display: inline-flex; gap: 4px; }
   .range-toggle button.active {
-    background: var(--accent-secondary);
-    border-color: var(--ink);
+    background: var(--accent);
+    border-color: var(--accent);
     color: #fff;
   }
 
-  .prog { width: 104px; height: 8px; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 4px; overflow: hidden; margin-top: 4px; }
+  .prog { width: 96px; height: 6px; background: var(--surface); border: 1px solid var(--border); border-radius: 4px; overflow: hidden; margin-top: 4px; }
   .prog-fill { height: 100%; background: var(--accent); }
 
-  /* Session Cards */
-  .sessions { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 12px; }
+  /* Uniform Session Cards */
+  .sessions { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
   .session-card {
     background: var(--card);
-    border: 1.5px solid var(--border-strong);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-card);
     border-radius: 8px;
-    padding: 12px 14px;
-  }
-  .session-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
-  .session-summary { font-size: 13.5px; line-height: 1.48; margin: 5px 0; color: var(--text-body); }
-  .session-meta { font-size: 12px; color: var(--muted); font-family: var(--mono); }
-
-  /* Recessed Compose & Action Forms */
-  .form-inline { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
-  .compose-box {
-    background: var(--bg-secondary);
-    border: 1.5px solid var(--ink);
-    border-radius: 8px;
-    padding: 12px 14px;
-    margin-bottom: 12px;
+    padding: 11px 13px;
     display: flex;
     flex-direction: column;
-    gap: 9px;
+    justify-content: space-between;
   }
-  .compose-row { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
-  .msg { font-size: 12.5px; font-family: var(--mono); padding: 5px 9px; border-radius: 5px; }
-  .msg:empty { display: none; }
-  .msg-ok { background: var(--green-bg); color: #145c14; border: 1px solid rgba(45, 158, 44, 0.35); }
-  .msg-err { background: var(--red-bg); color: var(--red); border: 1px solid rgba(180, 35, 24, 0.35); }
-  .actions { display: flex; gap: 5px; flex-wrap: nowrap; }
+  .session-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+  .session-summary { font-size: 12.5px; line-height: 1.45; margin: 5px 0 8px; color: var(--text-body); }
+  .session-meta { font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
 
-  /* Chips & Pills */
-  .chip-strip { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 12px; }
+  /* Recessed Compose & Action Forms */
+  .form-inline { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .compose-box {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .compose-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .msg { font-size: 12px; font-family: var(--mono); padding: 4px 8px; border-radius: 5px; }
+  .msg:empty { display: none; }
+  .msg-ok { background: var(--green-bg); color: #166534; border: 1px solid #bbf7d0; }
+  .msg-err { background: var(--red-bg); color: var(--red); border: 1px solid #fecaca; }
+  .actions, .actions-cell { display: flex; gap: 4px; flex-wrap: nowrap; align-items: center; }
+
+  /* Chips */
+  .chip-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
   .tool-chip {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     font-family: var(--mono);
-    font-size: 12px;
-    padding: 5px 9px;
+    font-size: 11.5px;
+    padding: 3px 8px;
     border-radius: 6px;
-    border: 1px solid var(--border-strong);
+    border: 1px solid var(--border);
     background: var(--card);
     color: var(--ink);
     cursor: pointer;
   }
-  .tool-chip.active { background: var(--blue-bg); border-color: var(--blue); color: var(--blue); font-weight: 700; }
+  .tool-chip.active { background: var(--accent-tint); border-color: var(--accent); color: var(--accent); font-weight: 600; }
   .path-chip {
     display: inline-block;
     font-family: var(--mono);
-    font-size: 11.5px;
+    font-size: 11px;
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 4px;
-    padding: 2px 6px;
+    padding: 1px 5px;
     margin: 2px 4px 0 0;
   }
   .idx-chip {
     display: inline-block;
     font-family: var(--mono);
-    font-size: 11.5px;
+    font-size: 11px;
     background: var(--card);
-    border: 1px solid var(--border-strong);
+    border: 1px solid var(--border);
     border-radius: 4px;
-    padding: 2px 7px;
+    padding: 1px 6px;
     margin: 2px 4px 2px 0;
   }
-  .idx-chip.hot { background: var(--green-bg); border-color: var(--green); color: #145c14; font-weight: 700; }
+  .idx-chip.hot { background: var(--green-bg); border-color: #bbf7d0; color: #166534; font-weight: 600; }
   .agent-pill {
     display: inline-flex;
     align-items: center;
     gap: 5px;
     font-family: var(--mono);
-    font-size: 12px;
-    padding: 4px 9px;
+    font-size: 11.5px;
+    padding: 3px 8px;
     border-radius: 5px;
-    border: 1px solid var(--border-strong);
+    border: 1px solid var(--border);
     background: var(--card);
     color: var(--ink);
     cursor: pointer;
   }
-  .agent-pill.live { border-color: var(--green); background: var(--green-bg); color: #145c14; }
-  .agent-pill.selected { border-color: var(--blue); background: var(--blue-bg); color: var(--blue); }
-  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+  .agent-pill.live { border-color: #bbf7d0; background: var(--green-bg); color: #166534; }
+  .agent-pill.selected { border-color: var(--accent); background: var(--accent-tint); color: var(--accent); }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }
   .dot.live { background: var(--green); }
   .dot.active { background: var(--blue); }
   .dot.stale { background: var(--amber); }
 
-  /* Active Agents Partition & Full-Width Per-Repo Panels */
-  .agent-partition {
-    border: none;
-    border-radius: 0;
-    background: transparent;
-    overflow: visible;
-  }
-  .agent-partition.is-active {
-    box-shadow: none;
-  }
+  /* Active Agents Partition & Calm Full-Width Repo Panels */
+  .agent-partition { border: none; border-radius: 0; background: transparent; overflow: visible; }
+  .agent-partition.is-active { box-shadow: none; }
   .agent-partition.is-inactive {
-    margin-top: 14px;
-    border: 1.5px solid var(--border-strong);
+    margin-top: 12px;
+    border: 1px solid var(--border);
     border-radius: 8px;
     background: var(--card);
     overflow: hidden;
@@ -557,12 +603,12 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 10px 14px;
-    border: 1.5px solid var(--ink);
+    padding: 7px 12px;
+    border: 1px solid var(--border);
     border-radius: 8px;
-    font-size: 12.5px;
-    font-weight: 700;
-    letter-spacing: 0.04em;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
     text-transform: uppercase;
   }
   .agent-partition.is-active .partition-bar {
@@ -577,25 +623,25 @@
     border-radius: 0;
   }
   .partition-bar .partition-hint {
-    font-size: 12px;
-    font-weight: 500;
+    font-size: 11.5px;
+    font-weight: 400;
     text-transform: none;
     letter-spacing: 0;
     font-family: var(--mono);
     color: var(--muted);
   }
   .agent-partition .table-wrap { border: none; border-radius: 0; }
-  tr.inactive-row td { background: #fbfbf4; color: #3a3a34; }
-  tr.subagent-row td { background: #f8f8ef; }
-  tr.subagent-row td:first-child { border-left: 3px solid var(--border-strong); }
-  tr.subagent-row td:nth-child(2) { padding-left: 22px; }
+  tr.inactive-row td { background: #fbfaf7; color: var(--muted); }
+  tr.subagent-row td { background: #f8f7f3; }
+  tr.subagent-row td:first-child { border-left: 2px solid var(--border-strong); }
+  tr.subagent-row td:nth-child(2) { padding-left: 20px; }
   .subagent-branch { color: var(--muted); font-family: var(--mono); margin-right: 4px; }
 
   .swimlanes {
     display: flex;
     flex-direction: column;
-    gap: 16px;
-    padding: 14px 0 0;
+    gap: 10px;
+    padding: 10px 0 0;
     background: transparent;
   }
   section.panel.repo-lane {
@@ -603,15 +649,15 @@
     margin: 0;
     padding: 0;
     background: var(--card);
-    border: 1.5px solid var(--ink);
-    box-shadow: 3px 3px 0 var(--ink);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-card);
     border-radius: 8px;
     overflow: hidden;
   }
   .repo-lane-head {
-    padding: 11px 16px;
+    padding: 8px 12px;
     background: var(--bg-secondary);
-    border-bottom: 1.5px solid var(--ink);
+    border-bottom: 1px solid var(--border);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -619,52 +665,52 @@
   }
   .repo-lane-title {
     font-family: var(--mono);
-    font-size: 14px;
-    font-weight: 700;
+    font-size: 13px;
+    font-weight: 600;
     color: var(--ink);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .repo-lane-meta { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-  .repo-lane-body { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+  .repo-lane-body { padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
 
   .agent-card {
     width: 100%;
     background: var(--card);
-    border: 1px solid var(--border-strong);
-    border-left: 4px solid var(--accent);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
     border-radius: 6px;
-    padding: 13px 16px;
+    padding: 8px 12px;
   }
-  .agent-card.needs-attention { border-left-color: var(--amber); background: #fffdf5; }
-  .agent-card.is-inactive-card { border-left-color: #9e9b8b; background: #fcfcf6; }
-  .ac-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+  .agent-card.needs-attention { border-left-color: var(--amber); background: #fffdf7; }
+  .agent-card.is-inactive-card { border-left-color: #a1a1aa; background: #fafaf8; }
+  .ac-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 3px; }
   .ac-name {
     font-family: var(--mono);
-    font-size: 14px;
-    font-weight: 700;
+    font-size: 13px;
+    font-weight: 600;
     color: var(--ink);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .ac-age { font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
-  .ac-tags { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-bottom: 8px; }
+  .ac-age { font-family: var(--mono); font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+  .ac-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; font-size: 12px; color: var(--muted); }
   .ac-branch {
     font-family: var(--mono);
-    font-size: 12.5px;
+    font-size: 11.5px;
     color: var(--muted);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    max-width: 520px;
+    max-width: 460px;
   }
   .ac-summary {
-    font-size: 14px;
+    font-size: 12.5px;
     color: var(--text-body);
-    line-height: 1.52;
-    margin-bottom: 10px;
+    line-height: 1.42;
+    margin-bottom: 6px;
     white-space: pre-wrap;
     overflow-wrap: break-word;
   }
@@ -821,14 +867,14 @@
   }
   .tab-btn {
     font-size: 12.5px;
-    padding: 5px 11px;
-    background: var(--bg);
-    border: 1.5px solid var(--ink);
+    padding: 5px 10px;
+    background: var(--card);
+    border: 1px solid var(--border-strong);
     color: var(--ink);
   }
   .tab-btn.active {
-    background: #1f7a1f;
-    border-color: var(--ink);
+    background: var(--accent);
+    border-color: var(--accent);
     color: #fff;
   }
   .ac-display-name {
@@ -1080,31 +1126,20 @@
         <span id="scopeMsg" class="msg"></span>
       </div>
       <div class="view-tabs" role="tablist" aria-label="Dashboard workspace views" id="workspaceViewTabs">
-        <button type="button" class="view-tab" role="tab" data-view="all" aria-selected="true" onclick="setDashboardView('all')">All</button>
-        <button type="button" class="view-tab" role="tab" data-view="fleet" aria-selected="false" onclick="setDashboardView('fleet')">Fleet</button>
+        <button type="button" class="view-tab" role="tab" data-view="fleet" aria-selected="true" onclick="setDashboardView('fleet')">Fleet</button>
+        <button type="button" class="view-tab" role="tab" data-view="repos" aria-selected="false" onclick="setDashboardView('repos')">Repos &amp; Storage</button>
+        <button type="button" class="view-tab" role="tab" data-view="messages" aria-selected="false" onclick="setDashboardView('messages')">Messages</button>
         <button type="button" class="view-tab" role="tab" data-view="activity" aria-selected="false" onclick="setDashboardView('activity')">Activity &amp; KB</button>
-        <button type="button" class="view-tab" role="tab" data-view="repos" aria-selected="false" onclick="setDashboardView('repos')">Repos &amp; Health</button>
         <button type="button" class="view-tab" role="tab" data-view="tools" aria-selected="false" onclick="setDashboardView('tools')">Tool Calls</button>
+        <button type="button" class="view-tab" role="tab" data-view="all" aria-selected="false" onclick="setDashboardView('all')">All</button>
       </div>
     </div>
-    <nav class="nav-links" aria-label="Dashboard sections">
-      <a href="#agentsSection" onclick="ensureSectionVisible('agentsSection')">Agents</a>
-      <a href="#reposSection" id="navRepos" onclick="ensureSectionVisible('reposSection')">Repos</a>
-      <a href="#leasesPanel" onclick="ensureSectionVisible('leasesPanel')">Leases</a>
-      <a href="#computePanel" onclick="ensureSectionVisible('computePanel')">Compute</a>
-      <a href="#messagesPanel" onclick="ensureSectionVisible('messagesPanel')">Messages</a>
-      <a href="#sessionsSection" onclick="ensureSectionVisible('sessionsSection')">Sessions</a>
-      <a href="#turnsSection" onclick="ensureSectionVisible('turnsSection')">Activity Log</a>
-      <a href="#eventsSection" id="navEvents" onclick="ensureSectionVisible('eventsSection')">Tool Calls</a>
-      <a href="#memoryPanel" onclick="ensureSectionVisible('memoryPanel')">Knowledge Base</a>
-      <a href="#storageHygieneSection" onclick="ensureSectionVisible('storageHygieneSection')">Storage Trends</a>
-      <a href="#schemaPanel" onclick="ensureSectionVisible('schemaPanel')">TreeDB Indexes</a>
-    </nav>
   </div>
 </div>
 
 <main>
   <div id="storageCriticalBanner" class="critical-alert-banner hidden" role="alert"></div>
+  <div id="triageBanner" class="triage-banner hidden" role="status"></div>
   <div class="kpis" id="kpiStrip"></div>
 
   <section class="panel" id="agentsSection">
@@ -1201,15 +1236,20 @@
     </form>
     <div class="table-wrap">
       <table>
+        <colgroup>
+          <col style="width:27%" />
+          <col style="width:19%" />
+          <col style="width:14%" />
+          <col style="width:11%" />
+          <col style="width:10%" />
+          <col style="width:19%" />
+        </colgroup>
         <thead>
           <tr>
             <th>Repository</th>
-            <th>Health</th>
-            <th>Vector Embeddings</th>
-            <th>Commit / Lag</th>
-            <th>Files / Symbols</th>
-            <th>Disk</th>
-            <th>Queries (24h / Total)</th>
+            <th>Index / Sync</th>
+            <th class="num">Size / Symbols</th>
+            <th class="num">Queries</th>
             <th>Retention</th>
             <th>Actions</th>
           </tr>
@@ -1246,12 +1286,20 @@
     <div id="computeActionMsg" class="msg" style="margin-bottom:8px"></div>
     <div class="table-wrap">
       <table>
+        <colgroup>
+          <col style="width:24%" />
+          <col style="width:10%" />
+          <col style="width:14%" />
+          <col style="width:16%" />
+          <col style="width:24%" />
+          <col style="width:12%" />
+        </colgroup>
         <thead>
           <tr>
             <th>Host / Target</th>
             <th>State</th>
             <th>Slots / Policy</th>
-            <th>Pressure Hint (Optional)</th>
+            <th>Pressure Hint</th>
             <th>Active Compute Leases</th>
             <th>Actions</th>
           </tr>
@@ -1296,6 +1344,14 @@
     <div id="leaseActionMsg" class="msg" style="margin-bottom:8px"></div>
     <div class="table-wrap">
       <table>
+        <colgroup>
+          <col style="width:18%" />
+          <col style="width:10%" />
+          <col style="width:16%" />
+          <col style="width:14%" />
+          <col style="width:30%" />
+          <col style="width:12%" />
+        </colgroup>
         <thead>
           <tr>
             <th>Resource / Repo</th>
@@ -1354,18 +1410,27 @@
     <div id="msgActionMsg" class="msg" style="margin-bottom:8px"></div>
     <div class="table-wrap">
       <table>
+        <colgroup>
+          <col style="width:7%" />
+          <col style="width:19%" />
+          <col style="width:11%" />
+          <col style="width:39%" />
+          <col style="width:13%" />
+          <col style="width:11%" />
+        </colgroup>
         <thead>
           <tr>
             <th>Time</th>
             <th>From &rarr; To</th>
-            <th>Priority / Scope</th>
-            <th>Subject &amp; Message</th>
-            <th>Delivery &amp; Acks</th>
+            <th>Scope</th>
+            <th>Subject &amp; Preview</th>
+            <th>Delivery</th>
             <th>Actions</th>
           </tr>
         </thead>
         <tbody id="messagesBody"></tbody>
       </table>
+      <div id="messagesShowMore"></div>
     </div>
   </section>
 
@@ -1406,6 +1471,14 @@
     </div>
     <div class="table-wrap">
       <table>
+        <colgroup>
+          <col style="width:8%" />
+          <col style="width:10%" />
+          <col style="width:15%" />
+          <col style="width:18%" />
+          <col style="width:9%" />
+          <col style="width:40%" />
+        </colgroup>
         <thead>
           <tr>
             <th>Time</th>
@@ -1418,6 +1491,7 @@
         </thead>
         <tbody id="turnsBody"></tbody>
       </table>
+      <div id="turnsShowMore"></div>
     </div>
   </section>
 
@@ -1462,21 +1536,33 @@
     <div id="analyticsTabCalls">
       <div class="table-wrap">
         <table>
+          <colgroup>
+            <col style="width:7%" />
+            <col style="width:14%" />
+            <col style="width:13%" />
+            <col style="width:27%" />
+            <col style="width:14%" />
+            <col style="width:5%" />
+            <col style="width:8%" />
+            <col style="width:6%" />
+            <col style="width:6%" />
+          </colgroup>
           <thead>
             <tr>
               <th>Time</th>
               <th>Tool</th>
               <th>Repo</th>
               <th>Query / Call Inspector</th>
-              <th>Client / Model / Agent</th>
-              <th>Hits</th>
-              <th>Est. Tokens</th>
-              <th>Latency</th>
-              <th>Result</th>
+              <th>Client / Agent</th>
+              <th class="num">Hits</th>
+              <th class="num">Tokens</th>
+              <th class="num">Lat</th>
+              <th>Status</th>
             </tr>
           </thead>
           <tbody id="eventsBody"></tbody>
         </table>
+        <div id="eventsShowMore"></div>
       </div>
     </div>
 
@@ -1714,13 +1800,21 @@
     <div id="memActionMsg" class="msg" style="margin-bottom:8px"></div>
     <div class="table-wrap">
       <table>
+        <colgroup>
+          <col style="width:14%" />
+          <col style="width:10%" />
+          <col style="width:11%" />
+          <col style="width:45%" />
+          <col style="width:9%" />
+          <col style="width:11%" />
+        </colgroup>
         <thead>
           <tr>
             <th>Scope</th>
             <th>Kind / Tier</th>
             <th>Verification</th>
             <th>Memory &amp; Drift Status</th>
-            <th>Updated</th>
+            <th class="num">Updated</th>
             <th>Actions</th>
           </tr>
         </thead>
@@ -1744,10 +1838,18 @@
     <div class="trend-grid" id="storageTrendGrid"></div>
     <div class="table-wrap" style="margin-top:12px">
       <table id="storageHygieneTable">
+        <colgroup>
+          <col style="width:22%" />
+          <col style="width:10%" />
+          <col style="width:24%" />
+          <col style="width:14%" />
+          <col style="width:14%" />
+          <col style="width:16%" />
+        </colgroup>
         <thead>
           <tr>
             <th>Database</th>
-            <th>Total</th>
+            <th class="num">Total</th>
             <th>Index / Leaf / Value / Assets</th>
             <th>Reclaimable Debt</th>
             <th>Auto-Compact</th>
@@ -1772,12 +1874,19 @@
     <div id="storageHygieneBox" style="display:none;margin-bottom:10px"></div>
     <div class="table-wrap">
       <table>
+        <colgroup>
+          <col style="width:16%" />
+          <col style="width:13%" />
+          <col style="width:10%" />
+          <col style="width:43%" />
+          <col style="width:18%" />
+        </colgroup>
         <thead>
           <tr>
             <th>Collection</th>
             <th>Format</th>
-            <th>Documents</th>
-            <th>Secondary &amp; Multi-Key Indexes (Live Hits)</th>
+            <th class="num">Docs</th>
+            <th>Secondary &amp; Multi-Key Indexes</th>
             <th>Text Indexes</th>
           </tr>
         </thead>
@@ -2235,28 +2344,31 @@ function renderAgentCard(a, kids, showRepoLabel) {
   const parsedSummary = parseStructuredAgentSummary(a.summary);
 
   const tags = [];
-  if (showRepoLabel && a.repo) tags.push(`<span class="badge b-gray">${esc(a.repo)}</span>`);
-  if (a.active_repo && a.active_repo !== a.repo) tags.push(`<span class="badge b-blue" data-badge="active-repo" title="Active repo (distinct from workspace CWD)">active: ${esc(a.active_repo)}</span>`);
+  if (showRepoLabel && a.repo) tags.push(`<span class="mono muted">${esc(a.repo)}</span>`);
+  if (a.active_repo && a.active_repo !== a.repo) tags.push(`<span class="mono" data-badge="active-repo" title="Active repo (distinct from workspace CWD)">active: ${esc(a.active_repo)}</span>`);
   if (a.status === 'blocked' || a.status === 'failed') tags.push(`<span class="badge b-amber">${esc(a.status.toUpperCase())}</span>`);
-  if (a.task_ref) tags.push(`<span class="badge b-blue">${esc(a.task_ref)}</span>`);
+  if (a.task_ref) tags.push(`<span class="mono" style="color:var(--accent);font-weight:600">${esc(a.task_ref)}</span>`);
   if (a.branch) tags.push(`<span class="ac-branch" title="${esc(a.branch)}">${esc(a.branch)}</span>`);
-  if (a.push_connected) tags.push(`<span class="badge b-green">live push</span>`);
+  if (a.push_connected) tags.push(`<span><span class="sdot ok"></span>live</span>`);
   if (parsedSummary && parsedSummary.hasNonOverlap) {
-    tags.push(`<span class="badge b-green" data-badge="peer-sync" title="Structured plan with explicit Non-Overlap boundary">peer sync: scoped</span>`);
+    tags.push(`<span data-badge="peer-sync" title="Structured plan with explicit Non-Overlap boundary"><span class="sdot ok"></span>peer sync: scoped</span>`);
   } else if (parsedSummary && parsedSummary.structured) {
-    tags.push(`<span class="badge b-blue" data-badge="structured-plan" title="Structured Goal / Owned Paths plan reported">structured plan</span>`);
+    tags.push(`<span data-badge="structured-plan" title="Structured Goal / Owned Paths plan reported">structured plan</span>`);
   }
   if (a.last_tool === 'agent_message' || a.last_tool === 'agent_activity') {
-    tags.push(`<span class="badge b-green" data-badge="handshake-active" title="Recent peer coordination via ${esc(a.last_tool)}">handshake active</span>`);
+    tags.push(`<span data-badge="handshake-active" title="Recent peer coordination via ${esc(a.last_tool)}"><span class="sdot ok"></span>handshake active</span>`);
   }
-  if (a.active_lease_count > 0) tags.push(`<span class="badge b-green">${a.active_lease_count} lease</span>`);
+  if (a.active_lease_count > 0) tags.push(`<span class="mono">${a.active_lease_count} lease${a.active_lease_count === 1 ? '' : 's'}</span>`);
   if (a.stale_lease_count > 0) tags.push(`<span class="badge b-amber">${a.stale_lease_count} stale</span>`);
   if (a.urgent_unread_count > 0) {
-    tags.push(`<span class="badge b-red" data-badge="handshake-pending" title="Urgent peer message awaiting response">handshake pending</span>`);
+    tags.push(`<span class="muted" data-badge="handshake-pending" title="Urgent peer message awaiting response">· handshake pending</span>`);
   }
   if (a.unread_count > 0) {
-    const cls = a.urgent_unread_count > 0 ? 'b-red' : 'b-blue';
-    tags.push(`<span class="badge ${cls}" data-badge="peer-unread">${a.unread_count} unread</span>`);
+    if (a.urgent_unread_count > 0) {
+      tags.push(`<span class="badge b-red" data-badge="peer-unread">${a.unread_count} unread</span>`);
+    } else {
+      tags.push(`<span class="mono muted" data-badge="peer-unread">${a.unread_count} unread</span>`);
+    }
   }
 
   const hasTok = Number(a.token_total || 0) > 0 || Number(a.token_input_total || 0) > 0;
@@ -2278,10 +2390,21 @@ function renderAgentCard(a, kids, showRepoLabel) {
 
   const liveKids = (kids || []).filter(k => !!k.is_active);
   const doneKids = (kids || []).filter(k => !k.is_active);
-  const liveKidsHTML = liveKids.map(k => {
-    const kTok = Number(k.token_total || 0) > 0 ? ' · ' + fmtTokens(k.token_total) : '';
-    return `<div class="ac-sub-live">↳ active: <strong>${esc(k.subagent_role || k.agent_id)}</strong> · ${relTime(k.last_seen_iso)}${kTok}</div>`;
-  }).join('');
+  let liveKidsHTML = '';
+  if (liveKids.length > 0) {
+    const liveLabel = liveKids.length === 1
+      ? `1 active subagent: ${liveKids[0].subagent_role || liveKids[0].agent_id}`
+      : `${liveKids.length} active subagents`;
+    liveKidsHTML = `
+      <details class="ac-sub-done">
+        <summary>↳ <span class="sdot ok"></span><strong>${esc(liveLabel)}</strong> ▸</summary>
+        ${liveKids.map(k => {
+          const kTok = Number(k.token_total || 0) > 0 ? ' · ' + fmtTokens(k.token_total) : '';
+          return `<div class="ac-sub-live">↳ active: <strong>${esc(k.subagent_role || k.agent_id)}</strong> · ${relTime(k.last_seen_iso)}${kTok}</div>`;
+        }).join('')}
+      </details>
+    `;
+  }
   let doneKidsHTML = '';
   if (doneKids.length > 0) {
     const firstLabel = doneKids.length === 1
@@ -2300,13 +2423,16 @@ function renderAgentCard(a, kids, showRepoLabel) {
     `;
   }
 
+  const cleanTagText = s => String(s || '').replace(/<\/?USER_REQUEST>/gi, '').replace(/\s+/g, ' ').trim();
   const metaTitle = [a.host, a.client, a.model, (a.alias_ids && a.alias_ids.length) ? 'aka ' + a.alias_ids.join(', ') : '', a.session_id].filter(Boolean).join(' · ');
   const summaryHTML = renderAgentSummaryHTML(a, parsedSummary);
-  const titleHTML = a.display_name
-    ? `<span class="ac-display-name" title="${esc(metaTitle)}">${esc(a.display_name)}</span><span class="ac-agent-sub">${esc(a.agent_id)}</span>`
+  const cleanDisp = cleanTagText(a.display_name);
+  const titleHTML = cleanDisp
+    ? `<span class="ac-display-name" title="${esc(metaTitle)}">${esc(cleanDisp)}</span><span class="ac-agent-sub">${esc(a.agent_id)}</span>`
     : `<span class="ac-name" title="${esc(metaTitle)}">${esc(a.agent_id)}</span>`;
-  const promptPreviewHTML = a.latest_prompt_preview
-    ? `<div class="ac-prompt-preview" data-field="latest_prompt_preview" title="Latest prompt preview (redacted)">${esc(a.latest_prompt_preview)}</div>`
+  const cleanPreview = cleanTagText(a.latest_prompt_preview);
+  const promptPreviewHTML = cleanPreview
+    ? `<div class="ac-prompt-preview" data-field="latest_prompt_preview" title="Latest prompt preview (redacted)">${esc(cleanPreview)}</div>`
     : '';
   const resumeCmd = a.resume_command || (a.session_id ? `agy --resume ${a.session_id}` : '');
   const resumeBtnHTML = resumeCmd
@@ -2388,6 +2514,8 @@ function renderAgentsTable(agents) {
   });
 
   document.getElementById('activeAgentsCountBadge').textContent = String(activeGroups.length);
+  const kpiActEl = document.getElementById('kpiActiveAgentsVal');
+  if (kpiActEl) kpiActEl.textContent = String(activeGroups.length);
   document.getElementById('activeAgentsHint').textContent = lanes.length
     ? `${lanes.length} repo lane${lanes.length === 1 ? '' : 's'}${liveCount ? ' · ' + liveCount + ' live SSE push' : ''}`
     : 'Grouped by repo · active runs, live subagents, leases, and push streams';
@@ -2745,41 +2873,51 @@ async function loadMessages() {
   }
 }
 
+let msgShowAll = false;
+let lastMessagesData = [];
 function renderMessagesTable(msgs) {
+  lastMessagesData = msgs || [];
   const tbody = document.getElementById('messagesBody');
-  if (!msgs.length) {
+  const moreEl = document.getElementById('messagesShowMore');
+  if (!lastMessagesData.length) {
     tbody.innerHTML = `<tr><td colspan="6" class="muted">No matching messages. Send one above or use <code>agent_message(action="send")</code>.</td></tr>`;
+    if (moreEl) moreEl.innerHTML = '';
     return;
   }
-  tbody.innerHTML = msgs.map(m => {
+  const visible = msgShowAll ? lastMessagesData : lastMessagesData.slice(0, 15);
+  tbody.innerHTML = visible.map(m => {
     const ackAgents = m.ack_by ? Object.keys(m.ack_by) : [];
-    const targetBadge = m.broadcast
-      ? `<span class="badge b-blue">BROADCAST (*)</span>`
-      : `<span class="mono"><strong>${esc(m.to_agent_id)}</strong></span>`;
+    const targetHtml = m.broadcast
+      ? `<span class="badge b-blue">ALL (*)</span>`
+      : `<span class="mono">${esc(m.to_agent_id)}</span>`;
+    const priHtml = (m.priority === 'urgent' || m.priority === 'high')
+      ? priorityBadge(m.priority)
+      : `<span class="muted" style="font-size:11.5px">normal</span>`;
+    const bodyFull = String(m.body || '');
+    const bodyShort = bodyFull.length > 150 ? bodyFull.slice(0, 150) + '…' : bodyFull;
+    const deliveryHtml = m.delivery_mode === 'live_push'
+      ? `<span class="sdot ok"></span><span>live${m.pushed_live_count ? ' (' + m.pushed_live_count + ')' : ''}</span>`
+      : m.delivery_mode === 'piggyback'
+        ? `<span class="sdot info"></span><span>piggyback</span>`
+        : (m.delivered_count > 0 ? `<span class="sdot info"></span><span>sent (${m.delivered_count})</span>` : `<span class="badge b-amber">queued</span>`);
     return `
       <tr>
         <td class="mono muted" style="white-space:nowrap" title="${esc(m.created_at_iso)}">${relTime(m.created_at_iso)}</td>
-        <td style="white-space:nowrap">
-          <span class="mono"><strong>${esc(m.from_agent_id)}</strong></span> &rarr; ${targetBadge}
+        <td>
+          <div class="mono trunc" title="${esc(m.from_agent_id)} -> ${esc(m.to_agent_id)}"><strong>${esc(m.from_agent_id)}</strong> &rarr; ${targetHtml}</div>
         </td>
         <td>
-          ${priorityBadge(m.priority)}
-          ${(m.repo || m.task_ref) ? `<div class="mono muted" style="font-size:11px;margin-top:2px">${esc(m.repo || '')}${m.task_ref ? ' · ' + esc(m.task_ref) : ''}</div>` : ''}
+          <div>${priHtml}</div>
+          ${(m.repo || m.task_ref) ? `<div class="mono muted trunc" style="font-size:11px;margin-top:2px" title="${esc([m.repo, m.task_ref].filter(Boolean).join(' · '))}">${esc(m.repo || m.task_ref)}</div>` : ''}
         </td>
         <td>
-          ${m.subject ? `<div><strong>${esc(m.subject)}</strong></div>` : ''}
-          <div style="font-size:13px;margin-top:2px;white-space:pre-wrap">${esc(m.body)}</div>
-          ${m.thread_id ? `<div class="mono muted" style="font-size:11px;margin-top:2px">thread: <a href="#messagesPanel" data-thread="${esc(m.thread_id)}" onclick="filterThread(this);return false;">${esc(m.thread_id)}</a></div>` : ''}
+          ${m.subject ? `<div class="trunc" title="${esc(m.subject)}"><strong>${esc(m.subject)}</strong></div>` : ''}
+          <div class="muted" style="font-size:12px;margin-top:2px">${esc(bodyShort)}</div>
+          ${bodyFull.length > 150 ? `<details><summary style="font-size:11px;cursor:pointer;color:var(--accent)">Full message</summary><div style="font-size:12px;margin-top:4px;white-space:pre-wrap">${esc(bodyFull)}</div></details>` : ''}
         </td>
-        <td class="mono muted" style="font-size:11px">
-          <div>
-            ${m.delivery_mode === 'live_push'
-              ? `<span class="badge b-green">pushed live${m.pushed_live_count ? ' (' + m.pushed_live_count + ')' : ''}</span>`
-              : m.delivery_mode === 'piggyback'
-                ? `<span class="badge b-blue">piggyback</span>`
-                : (m.delivered_count > 0 ? `<span class="badge b-blue">delivered (${m.delivered_count})</span>` : `<span class="badge b-gray">queued</span>`)}
-          </div>
-          <div style="margin-top:3px">${m.ack_count || 0} ack(s)${ackAgents.length ? ': ' + esc(ackAgents.slice(0, 4).join(', ')) : ''}</div>
+        <td class="mono muted" style="font-size:11.5px">
+          <div>${deliveryHtml}</div>
+          <div style="margin-top:2px">${m.ack_count || 0} ack${(m.ack_count || 0) === 1 ? '' : 's'}</div>
         </td>
         <td>
           <div class="actions">
@@ -2790,6 +2928,11 @@ function renderMessagesTable(msgs) {
       </tr>
     `;
   }).join('');
+  if (moreEl) {
+    moreEl.innerHTML = lastMessagesData.length > 15
+      ? `<div class="show-more-bar"><span>Showing ${visible.length} of ${lastMessagesData.length} messages</span><button type="button" class="sm" onclick="msgShowAll=!msgShowAll;renderMessagesTable(lastMessagesData)">${msgShowAll ? 'Show fewer (15)' : 'Show all ' + lastMessagesData.length}</button></div>`
+      : '';
+  }
 }
 
 function filterThread(el) {
@@ -2903,27 +3046,44 @@ function activityTypeBadge(t) {
   return '<span class="badge b-green">checkpoint</span>';
 }
 
+let turnsShowAll = false;
+let lastTurnsData = [];
 function renderTurnsTable(entries) {
+  lastTurnsData = entries || [];
   const tbody = document.getElementById('turnsBody');
-  if (!entries.length) {
+  const moreEl = document.getElementById('turnsShowMore');
+  if (!lastTurnsData.length) {
     tbody.innerHTML = `<tr><td colspan="6" class="muted">No matching activity in this repo/window. Agents log checkpoints via <code>register_turn</code>, session handoffs via <code>memory_handoff</code>, and leases via <code>agent_lease</code>.</td></tr>`;
+    if (moreEl) moreEl.innerHTML = '';
     return;
   }
-  tbody.innerHTML = entries.map(e => `
+  const visible = turnsShowAll ? lastTurnsData : lastTurnsData.slice(0, 20);
+  tbody.innerHTML = visible.map(e => {
+    const st = String(e.status || 'done').toLowerCase();
+    const stHtml = (st === 'blocked' || st === 'failed' || st === 'stale')
+      ? statusBadge(st)
+      : `<span class="sdot ${st === 'working' || st === 'active' ? 'ok' : ''}"></span><span class="mono" style="font-size:12px">${esc(st)}</span>`;
+    const typeHtml = `<span class="mono muted" style="font-size:12px">${esc(e.type || 'checkpoint')}</span>`;
+    const sum = String(e.summary || '');
+    return `
     <tr>
       <td class="mono muted" style="white-space:nowrap" title="${esc(e.created_at_iso || '')}">${relTime(e.created_at_iso)}</td>
-      <td>${activityTypeBadge(e.type)}</td>
-      <td><strong>${esc(e.agent_id || '—')}</strong>${e.session_id ? `<div class="mono muted" style="font-size:11px">${esc(e.session_id.slice(0, 12))}</div>` : ''}</td>
-      <td class="mono"><strong>${esc(e.repo || '—')}</strong>${(e.branch || e.task_ref) ? `<div class="muted" style="font-size:11px">${esc([e.branch, e.task_ref].filter(Boolean).join(' · '))}</div>` : ''}</td>
-      <td>${statusBadge(e.status || 'done')}</td>
+      <td>${typeHtml}</td>
+      <td><div class="trunc" title="${esc(e.agent_id || '')}"><strong>${esc(e.agent_id || '—')}</strong></div>${e.session_id ? `<div class="mono muted trunc" style="font-size:11px">${esc(e.session_id.slice(0, 12))}</div>` : ''}</td>
+      <td class="mono"><div class="trunc" title="${esc(e.repo || '')}"><strong>${esc(e.repo || '—')}</strong></div>${(e.branch || e.task_ref) ? `<div class="muted trunc" style="font-size:11px">${esc([e.branch, e.task_ref].filter(Boolean).join(' · '))}</div>` : ''}</td>
+      <td>${stHtml}</td>
       <td>
         ${e.title ? `<div style="font-weight:600;margin-bottom:2px">${esc(e.title)}</div>` : ''}
-        <div>${esc((e.summary || '').slice(0, 420))}${(e.summary || '').length > 420 ? '…' : ''}</div>
-        ${e.next_action ? `<div class="muted" style="font-size:12px;margin-top:2px"><strong>Next:</strong> ${esc(e.next_action)}</div>` : ''}
-        ${(e.files_touched && e.files_touched.length) ? `<div class="mono muted" style="font-size:11px;margin-top:2px">${esc(e.files_touched.slice(0,5).join(', '))}</div>` : ''}
+        <div style="font-size:12.5px">${esc(sum.slice(0, 200))}${sum.length > 200 ? '…' : ''}</div>
+        ${e.next_action ? `<div class="muted" style="font-size:11.5px;margin-top:2px"><strong>Next:</strong> ${esc(e.next_action)}</div>` : ''}
       </td>
-    </tr>
-  `).join('');
+    </tr>`;
+  }).join('');
+  if (moreEl) {
+    moreEl.innerHTML = lastTurnsData.length > 20
+      ? `<div class="show-more-bar"><span>Showing ${visible.length} of ${lastTurnsData.length} activity rows</span><button type="button" class="sm" onclick="turnsShowAll=!turnsShowAll;renderTurnsTable(lastTurnsData)">${turnsShowAll ? 'Show fewer (20)' : 'Show all ' + lastTurnsData.length}</button></div>`
+      : '';
+  }
 }
 
 // --- Server-Side Indexed MCP Tool Calls ---
@@ -3501,40 +3661,53 @@ function renderCallInspector(e) {
   `;
 }
 
+let eventsShowAll = false;
+let lastEventsData = [];
 function renderEventsTable(evs) {
+  lastEventsData = evs || [];
   const tbody = document.getElementById('eventsBody');
-  tbody.innerHTML = evs.length
-    ? evs.map(e => {
-        let sig = e.query_preview ? `<span class="mono">${esc(e.query_preview)}</span>` : '<span class="muted">—</span>';
+  const moreEl = document.getElementById('eventsShowMore');
+  const visible = eventsShowAll ? lastEventsData : lastEventsData.slice(0, 20);
+  tbody.innerHTML = visible.length
+    ? visible.map(e => {
+        let sig = e.query_preview ? `<span class="mono trunc" title="${esc(e.query_preview)}">${esc(e.query_preview)}</span>` : '<span class="muted">—</span>';
         const tags = [];
         if (e.zero_hits) tags.push('<span class="badge b-amber">zero-hit</span>');
-        if (e.truncated) tags.push('<span class="badge b-gray">truncated</span>');
         if (e.fallback_note) tags.push(`<span class="badge b-blue" title="${esc(e.fallback_note)}">fallback</span>`);
         if (tags.length) sig += `<div style="margin-top:2px;display:flex;gap:4px">${tags.join('')}</div>`;
         sig += renderCallInspector(e);
         const who = [
           e.client_name ? (e.client_name + (e.harness && e.harness !== e.client_name ? ' (' + e.harness + ')' : '')) : (e.harness || ''),
-          e.model || '',
           e.agent_id || '',
         ].filter(Boolean);
         const tokStr = (e.est_req_tokens || e.est_resp_tokens)
-          ? `~${fmtTokens(e.est_req_tokens || 0)} / ${fmtTokens(e.est_resp_tokens || 0)}`
+          ? `${fmtTokens(e.est_req_tokens || 0)}/${fmtTokens(e.est_resp_tokens || 0)}`
           : '—';
+        const lat = e.latency_ms || 0;
+        const latHtml = lat >= 1000 ? `<span class="badge b-amber">${lat}ms</span>` : `${lat}ms`;
+        const statusHtml = e.is_error
+          ? `<span class="badge b-red" title="${esc(e.error_msg)}">${esc(e.error_type || 'err')}</span>`
+          : `<span class="sdot ok"></span><span class="mono muted" style="font-size:11.5px">ok</span>`;
         return `
         <tr>
           <td class="mono muted" style="white-space:nowrap" title="${esc(e.created_at_iso)}">${relTime(e.created_at_iso)}</td>
-          <td class="mono"><strong>${esc(e.tool)}</strong>${e.mode ? `<div class="muted" style="font-size:11px">${esc(e.mode)}</div>` : ''}</td>
-          <td class="mono">${esc(e.repo || (e.repos && e.repos.join(', ')) || 'all')}</td>
+          <td class="mono"><div class="trunc" title="${esc(e.tool)}"><strong>${esc(e.tool)}</strong></div>${e.mode ? `<div class="muted" style="font-size:11px">${esc(e.mode)}</div>` : ''}</td>
+          <td class="mono"><div class="trunc" title="${esc(e.repo || (e.repos && e.repos.join(', ')) || 'all')}">${esc(e.repo || (e.repos && e.repos.join(', ')) || 'all')}</div></td>
           <td>${sig}</td>
-          <td class="mono muted" style="font-size:11px">${who.length ? esc(who.join(' · ')) : '—'}</td>
-          <td class="mono">${e.hits || 0}</td>
-          <td class="mono muted" style="white-space:nowrap">${tokStr}</td>
-          <td class="mono">${e.latency_ms || 0}ms</td>
-          <td>${e.is_error ? `<span class="badge b-red" title="${esc(e.error_msg)}">${esc(e.error_type || 'error')}</span>` : `<span class="badge b-green">ok</span>`}</td>
+          <td class="mono muted" style="font-size:11px"><div class="trunc" title="${esc(who.join(' · '))}">${who.length ? esc(who.join(' · ')) : '—'}</div></td>
+          <td class="num">${e.hits || 0}</td>
+          <td class="num muted">${tokStr}</td>
+          <td class="num">${latHtml}</td>
+          <td>${statusHtml}</td>
         </tr>
       `;
       }).join('')
     : `<tr><td colspan="9" class="muted">No matching MCP tool calls in this scope/window.</td></tr>`;
+  if (moreEl) {
+    moreEl.innerHTML = lastEventsData.length > 20
+      ? `<div class="show-more-bar"><span>Showing ${visible.length} of ${lastEventsData.length} tool calls</span><button type="button" class="sm" onclick="eventsShowAll=!eventsShowAll;renderEventsTable(lastEventsData)">${eventsShowAll ? 'Show fewer (20)' : 'Show all ' + lastEventsData.length}</button></div>`
+      : '';
+  }
 }
 
 // --- Fleet Storage Hygiene Critical Alert & 7d/30d SVG Sparklines ---
@@ -3948,8 +4121,10 @@ function render(data) {
 
   document.getElementById('reposSection').classList.toggle('hidden', standalone);
   document.getElementById('eventsSection').classList.toggle('hidden', standalone);
-  document.getElementById('navRepos').classList.toggle('hidden', standalone);
-  document.getElementById('navEvents').classList.toggle('hidden', standalone);
+  const navReposEl = document.getElementById('navRepos');
+  if (navReposEl) navReposEl.classList.toggle('hidden', standalone);
+  const navEventsEl = document.getElementById('navEvents');
+  if (navEventsEl) navEventsEl.classList.toggle('hidden', standalone);
 
   const scopeTag = globalRepo ? ` · scope: ${globalRepo}` : '';
   if (standalone) {
@@ -3971,38 +4146,34 @@ function render(data) {
   const mgs = data.messages_summary || {};
   const diskGiB = (Number(data.total_disk_mib || 0) / 1024).toFixed(2);
   const winLabel = globalWindow === 'all' ? 'All' : globalWindow;
-  const activeCount = Number(as.active_total_count || 0);
+  const activeCount = Number(as.active_count != null ? as.active_count : (as.active_total_count || 0));
   const inactiveCount = Number(as.inactive_count || 0);
 
-  const promptCalls = Number(as.llm_calls || 0);
-  const promptHits = Number(as.llm_cache_hits || 0);
-  const promptHitLine = promptCalls > 0
-    ? `<br>${promptHits.toLocaleString()} / ${promptCalls.toLocaleString()} prompts cached (${Number(as.llm_cache_hit_pct || 0).toFixed(1)}%)`
-    : '';
   const staleLeases = Number(ls.stale_count || 0);
-  const leaseCardStyle = staleLeases > 0 ? ' style="border-color:var(--red,#dc2626)"' : '';
+  const leaseCardStyle = staleLeases > 0 ? ' style="box-shadow:inset 0 -2px 0 var(--red)"' : '';
   const leaseStaleHint = staleLeases > 0
-    ? `<span style="color:var(--red,#dc2626);font-weight:600">⚠ ${staleLeases} stale</span> · <a href="#" onclick="releaseAllStaleLeases();return false;" style="color:var(--red,#dc2626);text-decoration:underline">release stale</a> · ${ls.total_count || 0} total`
+    ? `<span style="color:var(--red);font-weight:600">${staleLeases} stale</span> · <a href="#" onclick="releaseAllStaleLeases();return false;" style="color:var(--red);text-decoration:underline">release</a>`
     : `0 stale · ${ls.total_count || 0} total`;
-  const msgDelivered = Number(mgs.delivered_total || 0);
-  const msgAcked = Number(mgs.acked_total || 0);
-  const msgHint = msgDelivered > 0
-    ? `${msgDelivered} deliveries · ${msgAcked} acks · ${mgs.unacked_count || 0} unacked msg${(mgs.urgent_count || 0) ? ' · ' + mgs.urgent_count + ' urgent' : ''}`
-    : `${mgs.unacked_count || 0} unacked msg · ${mgs.urgent_count || 0} urgent`;
+  const msgUrgent = Number(mgs.urgent_count || 0);
+  const msgUnacked = Number(mgs.unacked_count || 0);
+  const msgHint = msgUrgent > 0
+    ? `<span style="color:var(--amber);font-weight:600">${msgUrgent} urgent</span> · ${msgUnacked} unacked`
+    : `${msgUnacked} unacked · ${mgs.acked_total || 0} ack`;
   const memFresh = Math.max(0, Number(ms.total || 0) - Number(ms.stale_count || 0));
+  const p95Ms = Number(ov.p95_latency_ms_24h || 0);
+  const p95Str = p95Ms >= 1000 ? (p95Ms / 1000).toFixed(1) + 's' : p95Ms + 'ms';
   let kpis = `
-    <div class="kpi"><div class="label">Active Agents</div><div class="val">${activeCount}</div><div class="hint">${as.push_connected_count || 0} live push · ${inactiveCount} inactive (${winLabel})</div></div>
-    <div class="kpi"><div class="label">Prompt Cache</div><div class="val">${Number(as.token_input_total || 0) > 0 ? Number(as.token_cache_hit_pct || 0).toFixed(1) + '%' : '—'}</div><div class="hint">${Number(as.token_total || 0) > 0 ? fmtTokens(as.token_cache_read || 0) + ' cached / ' + fmtTokens(as.token_total || 0) + ' total tok' + promptHitLine : 'populated by harness hooks'}</div></div>
+    <div class="kpi"><div class="label">Active Agents</div><div class="val" id="kpiActiveAgentsVal">${activeCount}</div><div class="hint">${as.push_connected_count || 0} live · ${inactiveCount} idle</div></div>
+    <div class="kpi"><div class="label">Prompt Cache</div><div class="val">${Number(as.token_input_total || 0) > 0 ? Number(as.token_cache_hit_pct || 0).toFixed(1) + '%' : '—'}</div><div class="hint">${Number(as.token_total || 0) > 0 ? fmtTokens(as.token_cache_read || 0) + ' cached' : 'via hooks'}</div></div>
     <div class="kpi"${leaseCardStyle}><div class="label">Active Leases</div><div class="val">${ls.active_count || 0}</div><div class="hint">${leaseStaleHint}</div></div>
     <div class="kpi"><div class="label">Agent Messages</div><div class="val">${mgs.total_count || 0}</div><div class="hint">${msgHint}</div></div>
-    <div class="kpi"><div class="label">Activity Log (${winLabel})</div><div class="val">${ov.turns_24h || 0}</div><div class="hint">${(data.sessions || []).length} active session(s)</div></div>
-    <div class="kpi"><div class="label">Knowledge Base</div><div class="val">${ms.total || 0}</div><div class="hint">${memFresh} fresh · ${ms.stale_count || 0} drifted (${ms.verified_count || 0} verified)</div></div>
+    <div class="kpi"><div class="label">Activity (${winLabel})</div><div class="val">${ov.turns_24h || 0}</div><div class="hint">${(data.sessions || []).length} sessions</div></div>
+    <div class="kpi"><div class="label">Knowledge Base</div><div class="val">${ms.total || 0}</div><div class="hint">${memFresh} fresh · ${ms.stale_count || 0} drift</div></div>
   `;
   if (!standalone) {
-    const totalTok = Number(ov.total_req_tokens_24h || 0) + Number(ov.total_resp_tokens_24h || 0);
     kpis += `
-      <div class="kpi"><div class="label">MCP Queries (${winLabel})</div><div class="val">${ov.queries_24h || 0}</div><div class="hint">err ${(ov.error_rate_pct_24h || 0).toFixed(1)}% · p50 ${ov.p50_latency_ms_24h || 0}ms / p95 ${ov.p95_latency_ms_24h || 0}ms${totalTok ? ' · ~' + fmtTokens(totalTok) + ' tok' : ''}</div></div>
-      <div class="kpi"><div class="label">Mounted Repos</div><div class="val">${data.repo_count || 0}</div><div class="hint">${diskGiB} GiB · ${qLen ? qLen + ' embedding backfill queued' : 'embeddings up to date'}</div></div>
+      <div class="kpi"><div class="label">MCP Queries</div><div class="val">${ov.queries_24h || 0}</div><div class="hint">${(ov.error_rate_pct_24h || 0).toFixed(1)}% err · p95 ${p95Str}</div></div>
+      <div class="kpi"><div class="label">Mounted Repos</div><div class="val">${data.repo_count || 0}</div><div class="hint">${diskGiB} GiB · ${qLen ? qLen + ' queued' : 'synced'}</div></div>
     `;
   }
   document.getElementById('kpiStrip').innerHTML = kpis;
@@ -4067,51 +4238,97 @@ curl -s "${origin}/api/messages/wait?agent_id=my-agent&timeout_sec=25"`;
   renderStorageTrends(data.storage_history || []);
 
   if (!standalone) {
+    // Populate Triage Alert Strip (stale/syncing repos, stale leases, urgent messages)
+    const triageEl = document.getElementById('triageBanner');
+    if (triageEl) {
+      const alerts = [];
+      const unhealthyRepos = repos.filter(r => r.health && r.health !== 'green');
+      for (const r of unhealthyRepos.slice(0, 3)) {
+        const lagStr = r.lag_commits ? ` (lag ${r.lag_commits})` : '';
+        alerts.push(`<span class="triage-item"><span class="badge b-amber">${esc(r.health)}</span> <strong>${esc(r.name)}</strong>${esc(lagStr)} <button type="button" class="sm" data-repo="${esc(r.name)}" onclick="syncRepo(this.dataset.repo)">Sync</button></span>`);
+      }
+      const ls = data.lease_summary || {};
+      if ((ls.stale_count || 0) > 0) {
+        alerts.push(`<span class="triage-item"><span class="badge b-red">${ls.stale_count} stale lease(s)</span> <button type="button" class="sm" onclick="setDashboardView('fleet');document.getElementById('leasesPanel').scrollIntoView()">Inspect</button></span>`);
+      }
+      const ms = data.message_summary || {};
+      if ((ms.urgent_count || 0) > 0) {
+        alerts.push(`<span class="triage-item"><span class="badge b-amber">${ms.urgent_count} urgent msg</span> <button type="button" class="sm" onclick="setDashboardView('messages')">Open Messages</button></span>`);
+      }
+      if (alerts.length) {
+        triageEl.innerHTML = `<div class="triage-items">${alerts.join('')}</div>`;
+        triageEl.classList.remove('hidden');
+      } else {
+        triageEl.innerHTML = '';
+        triageEl.classList.add('hidden');
+      }
+    }
+
     const ttlDays = Number(data.repo_idle_days || 14);
-    document.getElementById('reposBody').innerHTML = repos.map(r => {
-      const sha = (r.indexed_sha || r.head_sha || '—').slice(0, 10);
+    // Sort unhealthy/syncing repos to the top so operators spot anomalies first
+    const sortedRepos = [...repos].sort((a, b) => {
+      const aBad = (a.health && a.health !== 'green') ? 0 : 1;
+      const bBad = (b.health && b.health !== 'green') ? 0 : 1;
+      return aBad - bBad;
+    });
+    document.getElementById('reposBody').innerHTML = sortedRepos.map(r => {
+      const sha = (r.indexed_sha || r.head_sha || '—').slice(0, 8);
       const lag = r.lag_unknown ? '?' : (r.lag_commits || 0);
       const isFocused = globalRepo && globalRepo.toLowerCase() === r.name.toLowerCase();
       const isCorpus = r.source_kind === 'corpus';
-      let badges = '';
-      if (isCorpus) badges += '<span class="badge b-amber" style="margin-left:4px">corpus</span>';
-      if (r.index_pdfs) badges += '<span class="badge b-blue" style="margin-left:4px">PDFs</span>';
-      if (r.index_rich_docs) badges += '<span class="badge b-blue" style="margin-left:4px">Rich Docs</span>';
+      const dotCls = r.health === 'green' ? 'ok' : (r.health === 'syncing' ? 'info' : 'warn');
+      const healthInline = r.health === 'green'
+        ? `<span class="sdot ok" title="healthy"></span>`
+        : `<span class="badge ${r.health === 'syncing' ? 'b-blue' : 'b-amber'}" style="margin-left:4px">${esc(r.health)}</span>`;
+      const embState = String(r.embedding_state || 'ready').toLowerCase();
+      const embText = embState === 'ready' ? 'hybrid' : embState;
+      const embHtml = embState === 'ready'
+        ? `<span class="muted">${esc(embText)}</span>`
+        : `<span class="badge b-amber">${esc(embText)}</span>`;
+      const sizeBytes = Number(r.disk_mib || 0) * 1024 * 1024;
+      const sizeStr = sizeBytes >= 1024 * 1024 * 1024
+        ? (Number(r.disk_mib || 0) / 1024).toFixed(2) + ' GiB'
+        : Number(r.disk_mib || 0).toFixed(1) + ' MiB';
+      const filesK = (r.files_indexed || 0) >= 1000 ? ((r.files_indexed || 0) / 1000).toFixed(1) + 'k' : String(r.files_indexed || 0);
+      const symsK = (r.symbol_count || 0) >= 1000 ? ((r.symbol_count || 0) / 1000).toFixed(1) + 'k' : String(r.symbol_count || 0);
       const outlinesCnt = Number(r.doc_outlines_count || 0);
       const captionsCnt = Number(r.caption_anchors_count || 0);
       const edgesCnt = Number(r.doc_edges_count || 0);
-      const hasDocStats = isCorpus || outlinesCnt > 0 || captionsCnt > 0 || edgesCnt > 0;
-      const docStatsHtml = hasDocStats
-        ? `<div class="muted" style="font-size:11px">${outlinesCnt.toLocaleString()} outlines · ${captionsCnt.toLocaleString()} captions · ${edgesCnt.toLocaleString()} edges</div>`
+      const docStatsHtml = (isCorpus || outlinesCnt > 0 || captionsCnt > 0 || edgesCnt > 0)
+        ? `<div class="muted" style="font-size:10.5px">${outlinesCnt}o · ${captionsCnt}c · ${edgesCnt}e</div>`
         : '';
-      const commitCell = isCorpus
-        ? `corpus<div class="muted" style="font-size:11px">ocr: ${esc(r.pdf_ocr_mode || 'auto')}</div>`
-        : `${esc(sha)}<div class="muted" style="font-size:11px">lag: ${lag}</div>`;
-      let ret = r.pinned
-        ? `<span class="badge b-green">pinned</span>`
-        : `<span class="badge b-gray">evicts in ${Math.max(0, ttlDays - Number(r.idle_days || 0)).toFixed(1)}d</span>`;
-      if (r.added_by) ret += `<div class="mono muted" style="font-size:11px">by ${esc(r.added_by)}</div>`;
+      const daysLeft = Math.max(0, ttlDays - Number(r.idle_days || 0));
+      const retHtml = r.pinned
+        ? `<span class="sdot ok"></span><span class="mono" style="font-size:12px">pinned</span>`
+        : (daysLeft < 2 ? `<span class="badge b-amber">${daysLeft.toFixed(1)}d</span>` : `<span class="mono muted" style="font-size:12px">${daysLeft.toFixed(1)}d</span>`);
       return `
         <tr class="${isFocused ? 'focused-row' : ''}">
           <td>
-            <a href="#" data-repo="${esc(r.name)}" onclick="focusRepo(this.dataset.repo);return false;" style="color:inherit;text-decoration:none"><strong>${esc(r.name)}</strong></a>
-            ${isFocused ? '<span class="badge b-green" style="margin-left:4px">focused</span>' : ''}
-            ${badges}
-            <div class="mono muted" style="font-size:11px">${esc(r.repo_dir)}</div>
+            <div class="trunc" title="${esc(r.name)}">${r.health === 'green' ? healthInline : ''}<a href="#" data-repo="${esc(r.name)}" onclick="focusRepo(this.dataset.repo);return false;" style="color:inherit;text-decoration:none"><strong>${esc(r.name)}</strong></a>${r.health !== 'green' ? healthInline : ''}${isFocused ? ' <span class="badge b-green">focused</span>' : ''}</div>
+            <div class="mono muted trunc" style="font-size:11px" title="${esc(r.repo_dir || '')}">${esc(r.repo_dir || '')}</div>
           </td>
-          <td>${healthBadge(r.health)}${r.health_reason ? `<div class="muted" style="font-size:11px;max-width:220px">${esc(r.health_reason)}</div>` : ''}</td>
-          <td>${embedCell(r)}</td>
-          <td class="mono">${commitCell}</td>
-          <td class="mono">${(r.files_indexed || 0).toLocaleString()}<div class="muted" style="font-size:11px">${(r.symbol_count || 0).toLocaleString()} syms</div>${docStatsHtml}</td>
-          <td class="mono">${Number(r.disk_mib || 0).toFixed(1)} MiB</td>
-          <td class="mono">${r.queries_24h || 0} / ${r.total_queries || 0}<div class="muted" style="font-size:11px">${relTime(r.last_used_at)}</div></td>
-          <td>${ret}</td>
+          <td class="mono" style="font-size:12px">
+            <div class="trunc">${isCorpus ? 'corpus' : esc(sha)} · ${embHtml}</div>
+            <div class="muted" style="font-size:11px">${isCorpus ? 'ocr: ' + esc(r.pdf_ocr_mode || 'auto') : 'lag ' + lag}${r.health_reason && r.health !== 'green' ? ' · ' + esc(r.health_reason.slice(0, 48)) : ''}</div>
+          </td>
+          <td class="num">
+            <div>${sizeStr}</div>
+            <div class="muted" style="font-size:11px">${filesK}f · ${symsK}s</div>${docStatsHtml}
+          </td>
+          <td class="num">
+            <div>${r.queries_24h || 0}/${r.total_queries || 0}</div>
+            <div class="muted" style="font-size:11px">${relTime(r.last_used_at)}</div>
+          </td>
+          <td>
+            <div>${retHtml}</div>
+            ${r.added_by ? `<div class="mono muted trunc" style="font-size:11px">${esc(r.added_by)}</div>` : ''}
+          </td>
           <td>
             <div class="actions">
               <button class="sm ${isFocused ? 'primary' : ''}" data-repo="${esc(r.name)}" onclick="focusRepo(this.dataset.repo)">${isFocused ? 'Unfocus' : 'Filter'}</button>
               <button class="sm" data-repo="${esc(r.name)}" onclick="syncRepo(this.dataset.repo)">Sync</button>
               <button class="sm" data-repo="${esc(r.name)}" data-pinned="${!r.pinned}" onclick="pinRepo(this.dataset.repo, this.dataset.pinned === 'true')">${r.pinned ? 'Unpin' : 'Pin'}</button>
-              ${data.allow_repo_admin ? `<button class="sm danger" data-repo="${esc(r.name)}" data-pinned="${!!r.pinned}" onclick="removeRepo(this.dataset.repo, this.dataset.pinned === 'true')">Remove</button>` : ''}
+              ${data.allow_repo_admin ? `<button class="sm danger" title="Remove repo" data-repo="${esc(r.name)}" data-pinned="${!!r.pinned}" onclick="removeRepo(this.dataset.repo, this.dataset.pinned === 'true')">✕</button>` : ''}
             </div>
           </td>
         </tr>
@@ -4125,20 +4342,30 @@ curl -s "${origin}/api/messages/wait?agent_id=my-agent&timeout_sec=25"`;
 
   const sessions = data.sessions || [];
   document.getElementById('sessionsGrid').innerHTML = sessions.length
-    ? sessions.map(s => `
+    ? sessions.slice(0, 24).map(s => {
+        const metaParts = [s.repo, s.task_ref, s.host].filter(v => v && v !== '—');
+        const fullSum = String(s.summary || '');
+        const shortSum = fullSum.length > 160 ? fullSum.slice(0, 160) + '…' : fullSum;
+        const st = String(s.status || 'done').toLowerCase();
+        const stHtml = (st === 'working' || st === 'blocked' || st === 'failed')
+          ? statusBadge(st)
+          : `<span class="sdot"></span><span class="mono muted" style="font-size:11.5px">${esc(st)}</span>`;
+        return `
         <div class="session-card">
-          <div class="session-top">
-            <strong>${esc(s.agent_id)}</strong>
-            <div style="display:flex;gap:4px;align-items:center">
-              ${statusBadge(s.status)}
-              <button class="sm" data-agent="${esc(s.agent_id)}" data-repo="${esc(s.repo || '')}" data-task="${esc(s.task_ref || '')}" data-hint="Session agent" onclick="openQuickPushBtn(this);document.getElementById('agentsSection').scrollIntoView();">Push</button>
+          <div>
+            <div class="session-top">
+              <strong class="trunc" title="${esc(s.agent_id)}">${esc(s.agent_id)}</strong>
+              <div style="display:flex;gap:5px;align-items:center;flex-shrink:0">
+                ${stHtml}
+                <button class="sm" data-agent="${esc(s.agent_id)}" data-repo="${esc(s.repo || '')}" data-task="${esc(s.task_ref || '')}" data-hint="Session agent" onclick="openQuickPushBtn(this);setDashboardView('fleet');document.getElementById('agentsSection').scrollIntoView();">Push</button>
+              </div>
             </div>
+            ${metaParts.length ? `<div class="session-meta trunc">${esc(metaParts.join(' · '))}</div>` : ''}
+            <div class="session-summary">${esc(shortSum)}${fullSum.length > 160 ? ` <details style="display:inline"><summary style="cursor:pointer;color:var(--accent);font-size:11.5px">more</summary><div style="margin-top:4px;white-space:pre-wrap">${esc(fullSum)}</div></details>` : ''}</div>
           </div>
-          <div class="session-meta">${esc(s.repo || '—')}${s.task_ref ? ' · ' + esc(s.task_ref) : ''} · ${esc(s.host || '—')}</div>
-          <div class="session-summary">${esc(s.summary || '')}</div>
           <div class="session-meta">${s.turn_count || 0} turns · ${s.mcp_call_count || 0} calls · ${relTime(s.last_seen_iso)}</div>
-        </div>
-      `).join('')
+        </div>`;
+      }).join('')
     : `<div class="muted">No active agent sessions in this scope/window.</div>`;
 }
 
@@ -4166,43 +4393,46 @@ async function loadMemories() {
     if (!resp.ok) throw new Error(resp.statusText);
     const data = await resp.json();
     const mems = data.memories || [];
-    document.getElementById('memoriesBody').innerHTML = mems.length
-      ? mems.map(m => {
+    const memVis = mems.slice(0, 15);
+    document.getElementById('memoriesBody').innerHTML = memVis.length
+      ? memVis.map(m => {
           const badges = [];
-          if (m.stale_code_warning) badges.push(`<span class="badge b-amber" title="${esc(m.stale_code_reason || '')}">stale drift${(m.changed_paths && m.changed_paths.length) ? ': ' + esc(m.changed_paths.slice(0,2).join(', ')) : ''}</span>`);
-          if (m.injection_warning) badges.push(`<span class="badge b-red">injection signal</span>`);
+          if (m.stale_code_warning) badges.push(`<span class="badge b-amber" style="max-width:100%;overflow:hidden;text-overflow:ellipsis" title="${esc(m.stale_code_reason || '')}">drifted${(m.changed_paths && m.changed_paths.length) ? ' (' + m.changed_paths.length + ' files)' : ''}</span>`);
+          if (m.injection_warning) badges.push(`<span class="badge b-red">injection</span>`);
           const fullBody = m.body || '';
-          const snippet = fullBody.length > 180 ? fullBody.slice(0, 180) + '…' : fullBody;
-          const hasDetails = fullBody.length > 180 || (m.linked_paths && m.linked_paths.length) || (m.linked_symbols && m.linked_symbols.length);
+          const snippet = fullBody.length > 150 ? fullBody.slice(0, 150) + '…' : fullBody;
+          const refCount = (m.linked_paths ? m.linked_paths.length : 0) + (m.linked_symbols ? m.linked_symbols.length : 0);
+          const hasDetails = fullBody.length > 150 || refCount > 0;
           const detailsHtml = hasDetails ? `
             <details>
-              <summary>Inspect full memory &amp; anchors</summary>
+              <summary style="font-size:11.5px;cursor:pointer;color:var(--accent)">Inspect${refCount ? ` (+${refCount} refs)` : ''}</summary>
               <div style="white-space:pre-wrap;margin-top:4px;font-size:12px">${esc(fullBody)}</div>
               ${(m.linked_paths && m.linked_paths.length) ? `<div style="margin-top:4px">${m.linked_paths.map(p => `<span class="path-chip">${esc(p)}</span>`).join('')}</div>` : ''}
               ${(m.linked_symbols && m.linked_symbols.length) ? `<div class="mono muted" style="font-size:11px;margin-top:3px">symbols: ${esc(m.linked_symbols.join(', '))}</div>` : ''}
               ${m.linked_commit_sha ? `<div class="mono muted" style="font-size:11px;margin-top:2px">commit: ${esc(m.linked_commit_sha.slice(0, 12))}</div>` : ''}
-              <div class="mono muted" style="font-size:11px;margin-top:3px">created: ${esc(fmtLocalTime(m.created_at))} · updated: ${esc(fmtLocalTime(m.updated_at))}${m.last_accessed_at ? ` · last read: ${esc(fmtLocalTime(m.last_accessed_at))}` : ''}</div>
             </details>` : '';
-          const tsTitle = `Updated: ${m.updated_at || '—'}\nCreated: ${m.created_at || '—'}${m.last_accessed_at ? '\nLast read: ' + m.last_accessed_at : ''}`;
+          const tsTitle = `Updated: ${m.updated_at || '—'}\nCreated: ${m.created_at || '—'}`;
+          const verHtml = m.verification_status === 'owner_confirmed'
+            ? `<span class="sdot ok"></span><span class="mono" style="font-size:11.5px">verified</span>`
+            : `<span class="mono muted" style="font-size:11.5px">${esc(m.verification_status || 'unverified')}</span>`;
           return `
             <tr>
-              <td class="mono"><strong>${esc(m.repo || 'global')}</strong><div class="muted" style="font-size:11px">${esc(m.namespace || '')}</div></td>
-              <td class="mono">${esc(m.kind)}<div class="muted" style="font-size:11px">${esc(m.tier || 'semantic')}</div></td>
-              <td>${verBadge(m.verification_status)}<div class="mono muted" style="font-size:11px">conf ${(Number(m.confidence || 0)).toFixed(2)}</div></td>
+              <td class="mono"><div class="trunc" title="${esc(m.repo || 'global')}"><strong>${esc(m.repo || 'global')}</strong></div><div class="muted trunc" style="font-size:11px">${esc(m.namespace || '')}</div></td>
+              <td class="mono" style="font-size:12px">${esc(m.kind)}<div class="muted" style="font-size:11px">${esc(m.tier || 'semantic')}</div></td>
+              <td>${verHtml}<div class="mono muted" style="font-size:11px">conf ${(Number(m.confidence || 0)).toFixed(2)}</div></td>
               <td>
-                <div><strong>${esc(m.title || m.id)}</strong></div>
+                <div class="trunc" title="${esc(m.title || m.id)}"><strong>${esc(m.title || m.id)}</strong></div>
                 <div class="muted" style="font-size:12px;margin-top:2px">${esc(snippet)}</div>
-                ${badges.length ? `<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">${badges.join('')}</div>` : ''}
+                ${badges.length ? `<div style="margin-top:3px;display:flex;gap:4px;flex-wrap:wrap">${badges.join('')}</div>` : ''}
                 ${detailsHtml}
               </td>
-              <td class="mono muted" style="white-space:nowrap" title="${esc(tsTitle)}">
+              <td class="num muted" title="${esc(tsTitle)}">
                 <div>${relTime(m.updated_at)}</div>
-                <div style="font-size:11px">${esc(fmtLocalTime(m.updated_at))}</div>
               </td>
               <td>
                 <div class="actions">
                   ${m.verification_status !== 'owner_confirmed' ? `<button class="sm" data-repo="${esc(m.repo || 'global')}" data-id="${esc(m.id)}" onclick="verifyMemory(this.dataset.repo, this.dataset.id)">Verify</button>` : ''}
-                  <button class="sm danger" data-repo="${esc(m.repo || 'global')}" data-id="${esc(m.id)}" onclick="invalidateMemory(this.dataset.repo, this.dataset.id)">Invalidate</button>
+                  <button class="sm danger" title="Invalidate" data-repo="${esc(m.repo || 'global')}" data-id="${esc(m.id)}" onclick="invalidateMemory(this.dataset.repo, this.dataset.id)">✕</button>
                 </div>
               </td>
             </tr>
@@ -4307,47 +4537,56 @@ async function loadDashboard() {
   }
 }
 
+async function fetchJSON(url, opts) {
+  const resp = await fetch(url, opts);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.error || resp.statusText || ('HTTP ' + resp.status));
+  return data;
+}
+
 async function loadComputePool() {
   try {
     const data = await fetchJSON('/api/compute');
     const hosts = Array.isArray(data.hosts) ? data.hosts : [];
     const hintEl = document.getElementById('computeSummaryHint');
     if (hintEl) {
-      hintEl.textContent = `${hosts.length} host(s) · ${data.used_slots || 0}/${data.total_slots || 0} slots · ${data.active_leases || 0} active lease(s)`;
+      hintEl.textContent = `${hosts.length} host(s) · ${data.used_slots || 0}/${data.total_slots || 0} slots · ${data.active_leases || 0} active`;
     }
     const tbody = document.getElementById('computeBody');
     if (!tbody) return;
     if (!hosts.length) {
-      tbody.innerHTML = '<tr><td colspan="6" class="muted">No compute hosts registered yet. Use + Register Host or compute_host(action="register").</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="6" class="muted">0 compute hosts registered — click + Register Host or call <code>compute_host(action="register")</code>.</td></tr>';
       return;
     }
     tbody.innerHTML = hosts.map(item => {
       const h = item.host || {};
       const st = item.effective_state || 'ready';
-      const pillCls = st === 'ready' ? 'ok' : (st === 'busy' ? 'warn' : (st === 'bench_lock' ? 'info' : 'err'));
-      const kindBadge = h.kind === 'cloud'
-        ? `<span class="pill info">${esc(h.provider || 'cloud')}${h.instance_type ? ' · ' + esc(h.instance_type) : ''}</span>`
-        : `<span class="pill">${esc(h.kind || 'lan')}</span>`;
-      const tags = (h.tags || []).map(t => `<span class="pill">${esc(t)}</span>`).join(' ');
+      const stateHtml = st === 'ready'
+        ? `<span class="sdot ok"></span><span class="mono" style="font-size:12px">ready</span>`
+        : `<span class="pill ${st === 'busy' ? 'warn' : (st === 'bench_lock' ? 'info' : 'err')}">${esc(st)}</span>`;
+      const kindMeta = h.kind === 'cloud'
+        ? `${esc(h.provider || 'cloud')}${h.instance_type ? ' · ' + esc(h.instance_type) : ''}`
+        : esc(h.kind || 'lan');
+      const tagsTxt = (h.tags || []).join(', ');
       const p = item.pressure;
       const pressureHtml = p
-        ? `<div style="font-size:12px">swap: <strong>${esc(p.swap_pressure || 'normal')}</strong>${item.effective_mem_avail_gb != null ? ` · avail ${item.effective_mem_avail_gb}GB` : ''}${p.load1 ? ` · load ${p.load1.toFixed(1)}` : ''}</div><div class="muted" style="font-size:11px">by ${esc(p.reported_by || 'agent')} · ${esc(fmtLocalTime(p.observed_at_iso))}</div>`
-        : '<span class="muted" style="font-size:12px">lease-only (no hint)</span>';
+        ? `<div style="font-size:12px">swap: <strong>${esc(p.swap_pressure || 'normal')}</strong>${item.effective_mem_avail_gb != null ? ` · ${item.effective_mem_avail_gb}GB avail` : ''}${p.load1 ? ` · load ${p.load1.toFixed(1)}` : ''}</div><div class="muted" style="font-size:11px">by ${esc(p.reported_by || 'agent')} · ${relTime(p.observed_at_iso)}</div>`
+        : '<span class="muted" style="font-size:12px">lease-only</span>';
       const active = item.active_leases || [];
       const stale = item.stale_leases || [];
       const leasesHtml = [...active, ...stale].map(l => {
         const isStale = l.state === 'stale';
-        return `<div style="margin-bottom:4px;font-size:12px"><span class="pill ${isStale ? 'err' : (l.exclusive ? 'info' : 'ok')}">${esc(l.workload || 'job')}${l.exclusive ? ' [EXCL]' : ` (${l.slots}s)`}</span> <strong>${esc(l.holder_agent_id)}</strong>${l.task_ref ? ` · ${esc(l.task_ref)}` : ''} <button type="button" class="sm ${isStale ? 'danger' : 'secondary'}" onclick="releaseComputeLease('${esc(l.lease_id)}')">${isStale ? 'Release Stale' : 'Release'}</button></div>`;
+        return `<div style="margin-bottom:3px;font-size:12px"><span class="pill ${isStale ? 'err' : (l.exclusive ? 'info' : 'ok')}">${esc(l.workload || 'job')}${l.exclusive ? ' [EXCL]' : ` (${l.slots}s)`}</span> <strong>${esc(l.holder_agent_id)}</strong> <button type="button" class="sm ${isStale ? 'danger' : 'secondary'}" onclick="releaseComputeLease('${esc(l.lease_id)}')">${isStale ? 'Release Stale' : 'Release'}</button></div>`;
       }).join('') || '<span class="muted" style="font-size:12px">idle</span>';
       const toggleStatus = h.status === 'draining' ? 'active' : 'draining';
       const toggleLabel = h.status === 'draining' ? 'Resume' : 'Drain';
       return `<tr>
-        <td><div><strong>${esc(h.host_id)}</strong> ${kindBadge}</div><div class="muted mono" style="font-size:11px">${esc(h.ssh_target || '')} ${tags}</div></td>
-        <td><span class="pill ${pillCls}">${esc(st.toUpperCase())}</span></td>
-        <td style="font-size:12px"><strong>${item.used_slots || 0}/${h.max_slots || 0}</strong> slots${h.exclusive_only ? ' · excl-only' : ''}<div class="muted" style="font-size:11px">${h.cores ? h.cores + 'c' : ''}${h.mem_total_gb ? ' · ' + h.mem_total_gb + 'GB' : ''}${h.interactive_bias ? ' · bias +' + h.interactive_bias : ''}</div></td>
+        <td><div class="trunc"><strong>${esc(h.host_id)}</strong> <span class="muted" style="font-size:11.5px">${kindMeta}</span></div><div class="muted mono trunc" style="font-size:11px" title="${esc(h.ssh_target || '')} ${esc(tagsTxt)}">${esc(h.ssh_target || '')}${tagsTxt ? ' · ' + esc(tagsTxt) : ''}</div></td>
+        <td>${stateHtml}</td>
+        <td style="font-size:12px"><strong class="mono">${item.used_slots || 0}/${h.max_slots || 0}</strong> slots<div class="muted mono" style="font-size:11px">${h.cores ? h.cores + 'c' : ''}${h.mem_total_gb ? ' · ' + h.mem_total_gb + 'GB' : ''}${h.interactive_bias ? ' · +' + h.interactive_bias : ''}</div></td>
         <td>${pressureHtml}</td>
         <td>${leasesHtml}</td>
-        <td><div class="actions-cell"><button type="button" class="sm secondary" onclick="setComputeHostStatus('${esc(h.host_id)}','${toggleStatus}')">${toggleLabel}</button><button type="button" class="sm danger" onclick="removeComputeHost('${esc(h.host_id)}')">Remove</button></div></td>
+        <td><div class="actions-cell"><button type="button" class="sm secondary" onclick="setComputeHostStatus('${esc(h.host_id)}','${toggleStatus}')">${toggleLabel}</button><button type="button" class="sm danger" title="Remove host" onclick="removeComputeHost('${esc(h.host_id)}')">✕</button></div></td>
       </tr>`;
     }).join('');
   } catch (e) {
@@ -4411,16 +4650,17 @@ document.addEventListener('keydown', ev => {
 });
 
 const DASHBOARD_VIEW_GROUPS = {
-  all: ['agentsSection', 'reposSection', 'computePanel', 'leasesPanel', 'messagesPanel', 'sessionsSection', 'turnsSection', 'eventsSection', 'memoryPanel', 'storageHygieneSection', 'schemaPanel'],
-  fleet: ['agentsSection', 'computePanel', 'leasesPanel', 'messagesPanel'],
-  activity: ['sessionsSection', 'turnsSection', 'memoryPanel'],
+  all: ['agentsSection', 'computePanel', 'leasesPanel', 'reposSection', 'messagesPanel', 'sessionsSection', 'turnsSection', 'eventsSection', 'memoryPanel', 'storageHygieneSection', 'schemaPanel'],
+  fleet: ['agentsSection', 'computePanel', 'leasesPanel'],
   repos: ['reposSection', 'storageHygieneSection', 'schemaPanel'],
+  messages: ['messagesPanel'],
+  activity: ['sessionsSection', 'turnsSection', 'memoryPanel'],
   tools: ['eventsSection']
 };
-let activeDashboardView = 'all';
+let activeDashboardView = 'fleet';
 
 function setDashboardView(view, persist = true) {
-  if (!DASHBOARD_VIEW_GROUPS[view]) view = 'all';
+  if (!DASHBOARD_VIEW_GROUPS[view]) view = 'fleet';
   activeDashboardView = view;
   const visible = new Set(DASHBOARD_VIEW_GROUPS[view]);
   for (const id of DASHBOARD_VIEW_GROUPS.all) {
@@ -4443,12 +4683,14 @@ function ensureSectionVisible(sectionId) {
   }
 }
 
+let initialView = 'fleet';
 try {
   const savedView = localStorage.getItem('treedb_dash_view');
   if (savedView && DASHBOARD_VIEW_GROUPS[savedView]) {
-    setDashboardView(savedView, false);
+    initialView = savedView;
   }
 } catch (_) {}
+setDashboardView(initialView, false);
 if (window.location.hash && window.location.hash.length > 1) {
   ensureSectionVisible(window.location.hash.slice(1));
 }
