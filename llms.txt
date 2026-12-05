@@ -207,7 +207,7 @@ Persistent, namespace-scoped memory stored in TreeDB with automatic git drift de
 - `memory_recall`: Search active memories via BM25F (`query`), `namespace`, `kind`, `tag`, `linked_path`, `include_inactive`, `include_expired`, and optional `ref` (defaults to `HEAD`, failing closed if invalid). Automatically checks git drift against `ref` and flags `stale_code_warning: true` with `changed_paths` when linked files changed since `linked_commit_sha`.
 - `memory_invalidate`: Soft-delete a memory with an optional `reason` and `superseded_by` ID.
 
-## MCP Tools (27 Total; Lean `--profile=code` & `--profile=docs` `< 6 KB`)
+## MCP Tools (29 Total; Lean `--profile=code` & `--profile=docs` `< 6 KB`)
 
 | Tool | Purpose | Key Arguments |
 | --- | --- | --- |
@@ -237,8 +237,23 @@ Persistent, namespace-scoped memory stored in TreeDB with automatic git drift de
 | `agent_activity` | Publish heartbeat or inspect active multi-agent claims and recent turns | `agent_id`, `session_id`, `repo`, `branch`, `task_ref`, `status`, `since_minutes`, `heartbeat` |
 | `agent_message` | Send/poll scoped peer-agent coordination messages | `action`, `from_agent_id`, `to_agent_id`, `subject`, `body`, `repo`, `task_ref`, `thread_id`, `ttl_sec` |
 | `agent_lease` | Acquire/renew/release advisory path or task heartbeat leases | `action`, `resource`, `repo`, `agent_id`, `session_id`, `lease_id`, `owned_paths`, `ttl_sec` |
+| `search_traces` | Search recent LLM/agent traces from `traces-db` (compact summaries, no raw payloads; opt-in `text_v2` BM25) | `agent_id`, `session_id`, `repo`, `client`, `model`, `tool_name`, `status`, `q`, `since`, `limit` |
+| `get_trace` | Fetch cycle-safe nested span tree for a `trace_id` (`include_payloads=false` default) | `trace_id`, `include_payloads`, `max_payload_runes` |
 | `sync_now` | Trigger immediate incremental repo sync, GitHub sync, or maintenance | `target_repo`, `repo`, `github`, `maintain` |
 | `status` | Report HEAD vs indexed HEAD, lag, watcher telemetry, and TreeDB stats | `repo` |
+
+## LLM Traces & Agent Observability (`traces-db`, OTLP/HTTP, Columnar Rollups, BM25)
+
+Enable the opt-in OTLP/HTTP receiver (`POST /v1/traces`, `POST /v1/logs`, `POST /v1/metrics`) on `daemon --http` with `--otlp-http` (or `TREEDB_OTLP_HTTP=1`):
+
+```sh
+treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml --http 127.0.0.1:7337 --otlp-http
+treedb-repo-mcp setup --client claude,codex --url http://127.0.0.1:7337/mcp --emit-otlp
+treedb-repo-mcp trace-tail --brain-dir ~/.gemini/antigravity-cli/brain --endpoint http://127.0.0.1:7337
+```
+
+- Backed by dedicated `traces-db` (`spans` collection: `template-v1` + 18 `typed_column_part` columnar rollup columns + opt-in `text_v2` BM25 search + Stage 0 RLS `Scope` & two-tier TTL pruning).
+- Verified 50k-span Apple M3 benchmark (`BenchmarkTracesWedge`, `-count=3`): `14.5×` faster 30d columnar rollups (`346.3 ms → 23.81 ms`, `4` vs `50,000` doc fetches), `867×–1,013×` faster BM25 prompt/error search (`510.7–572.8 ms → 0.565–0.589 ms`), `19.12 MiB` WAL-excluded disk (`401.1 B/span`). See `docs/traces-storage.md`.
 
 ## Links
 

@@ -607,7 +607,7 @@ func TestTraceQuery_BackfillsLegacyMissingStartNsDesc(t *testing.T) {
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "legacy-traces-db")
 
-	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{DisableColumnar: true})
 	if err != nil {
 		t.Fatalf("OpenTraceStore initial: %v", err)
 	}

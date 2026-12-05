@@ -34,7 +34,9 @@ type TraceStore struct {
 	closeDB func() error
 	manager *collections.CollectionManager
 
-	spansCol *collections.Collection
+	spansCol        *collections.Collection
+	columnarEnabled bool
+	bm25Enabled     bool
 
 	mu        sync.RWMutex // RLock for active operations; Lock ONLY for Close()
 	writeMu   sync.RWMutex // RLock for span mutations; Lock for CompactStorage
@@ -64,7 +66,18 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 		return nil, fmt.Errorf("traces: create dir: %w", err)
 	}
 
-	tdbOpts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
+	persisted, hasPersisted, err := backenddb.LoadPersistedDurabilityProfile(dbDir)
+	if err != nil {
+		return nil, fmt.Errorf("traces: load durability profile %q: %w", dbDir, err)
+	}
+	profile := treedb.ProfileCommandWALDurable
+	if opts.DisableColumnar && (!hasPersisted || string(persisted) != string(treedb.ProfileCommandWALDurable)) {
+		profile = treedb.ProfileNoWALFast
+	} else if hasPersisted && string(persisted) == string(treedb.ProfileNoWALFast) {
+		profile = treedb.ProfileNoWALFast
+	}
+
+	tdbOpts := treedb.OptionsForSemantic(profile, dbDir)
 	tdbOpts.IndexOuterLeavesInValueLog = true
 	tdbOpts.ValueLog.PointerThreshold = 512
 	tdbOpts.BackgroundCheckpointInterval = -1
@@ -107,6 +120,73 @@ func (s *TraceStore) Options() TraceStoreOptions {
 	return s.opts
 }
 
+// ColumnarEnabled reports whether the spans collection has active
+// typed_column_part columnar sidecars for analytical rollups.
+func (s *TraceStore) ColumnarEnabled() bool {
+	if s == nil {
+		return false
+	}
+	return s.columnarEnabled
+}
+
+// BM25Enabled reports whether the spans collection has an active native TreeDB
+// text_v2 BM25 index on input_text, output_text, and error_message.
+func (s *TraceStore) BM25Enabled() bool {
+	if s == nil {
+		return false
+	}
+	return s.bm25Enabled
+}
+
+func spanColumnarColumns() []collections.ColumnStoreColumn {
+	return []collections.ColumnStoreColumn{
+		{Name: "trace_id", Path: "trace_id", ValueType: collections.ColumnStoreValueString, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "span_id", Path: "span_id", ValueType: collections.ColumnStoreValueString, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "session_id", Path: "session_id", ValueType: collections.ColumnStoreValueString, Nullable: false, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "agent_id", Path: "agent_id", ValueType: collections.ColumnStoreValueString, Nullable: false, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "client", Path: "client", ValueType: collections.ColumnStoreValueString, Nullable: false, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "repo", Path: "repo", ValueType: collections.ColumnStoreValueString, Nullable: false, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "model", Path: "model", ValueType: collections.ColumnStoreValueString, Nullable: false, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "status", Path: "status", ValueType: collections.ColumnStoreValueString, Nullable: false, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "error_type", Path: "error_type", ValueType: collections.ColumnStoreValueString, Nullable: false, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "tenant_id", Path: "tenant_id", ValueType: collections.ColumnStoreValueString, Nullable: false, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "start_ns", Path: "start_ns", ValueType: collections.ColumnStoreValueInt64, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "duration_ms", Path: "duration_ms", ValueType: collections.ColumnStoreValueInt64, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "input_tokens", Path: "input_tokens", ValueType: collections.ColumnStoreValueInt64, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "output_tokens", Path: "output_tokens", ValueType: collections.ColumnStoreValueInt64, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "reasoning_tokens", Path: "reasoning_tokens", ValueType: collections.ColumnStoreValueInt64, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "cache_read_tokens", Path: "cache_read_tokens", ValueType: collections.ColumnStoreValueInt64, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "cache_create_tokens", Path: "cache_create_tokens", ValueType: collections.ColumnStoreValueInt64, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "cost_usd", Path: "cost_usd", ValueType: collections.ColumnStoreValueDouble, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+	}
+}
+
+func spanBM25TextIndexDef() collections.TextIndexDefinition {
+	return collections.TextIndexDefinition{
+		Name:           SpanTextIndexName,
+		Version:        collections.TextIndexVersionV2,
+		Analyzer:       store.TextAnalyzer,
+		StorePositions: false,
+		Fields: []collections.TextIndexField{
+			{Field: "error_message", Weight: 3.0},
+			{Field: "input_text", Weight: 1.5},
+			{Field: "output_text", Weight: 1.0},
+		},
+	}
+}
+
+func hasSpanTextIndex(col *collections.Collection, name string) bool {
+	if col == nil || name == "" {
+		return false
+	}
+	for _, ti := range col.MetaView().TextIndexes {
+		if ti.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *TraceStore) ensureCollections() error {
 	indexes := []collections.IndexDefinition{
 		{Name: "trace_id", Field: "trace_id", ValueType: collections.IndexValueString},
@@ -120,6 +200,7 @@ func (s *TraceStore) ensureCollections() error {
 		{Name: "start_ns_desc", Field: "start_ns_desc", ValueType: collections.IndexValueInt64},
 		{Name: "tenant_id", Field: "tenant_id", ValueType: collections.IndexValueString},
 	}
+	wantBM25 := s.opts.EnableBM25 && s.opts.PayloadCipher == nil
 	meta := &collections.CollectionMeta{
 		Name: ColSpans,
 		Options: collections.CollectionOptions{
@@ -128,6 +209,15 @@ func (s *TraceStore) ensureCollections() error {
 			IndexStateStoragePolicy: collections.RootStorageDefault,
 		},
 		Indexes: indexes,
+	}
+	if !s.opts.DisableColumnar {
+		meta.Options.PrimaryLayout = collections.PrimaryLayoutRow
+		meta.Options.ColumnSidecars = &collections.ProjectedColumnSidecarsConfig{
+			Columns: spanColumnarColumns(),
+		}
+	}
+	if wantBM25 {
+		meta.TextIndexes = []collections.TextIndexDefinition{spanBM25TextIndexDef()}
 	}
 
 	col, err := s.manager.OpenCollection(ColSpans)
@@ -144,7 +234,14 @@ func (s *TraceStore) ensureCollections() error {
 	if err != nil {
 		return fmt.Errorf("traces: reconcile indexes: %w", err)
 	}
+	if wantBM25 && !hasSpanTextIndex(col, SpanTextIndexName) {
+		if _, _, err := col.CreateTextIndex(spanBM25TextIndexDef()); err != nil {
+			return fmt.Errorf("traces: create text index %q: %w", SpanTextIndexName, err)
+		}
+	}
 	s.spansCol = col
+	s.columnarEnabled = !s.opts.DisableColumnar && col.StorageLayoutSummary().HasColumnSidecars
+	s.bm25Enabled = wantBM25 && hasSpanTextIndex(col, SpanTextIndexName)
 	if err := s.backfillStartNsDesc(createdStartNsDesc); err != nil {
 		return fmt.Errorf("traces: backfill start_ns_desc: %w", err)
 	}
@@ -224,7 +321,7 @@ func (s *TraceStore) backfillStartNsDesc(force bool) error {
 				return false, err
 			}
 			spanRec.StartNsDesc = startNsDesc(spanRec.StartNs)
-			raw, err := jsoncodec.Marshal(&spanRec)
+			raw, err := marshalSpanForStorage(&spanRec)
 			if err != nil {
 				return false, err
 			}
@@ -348,7 +445,7 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 			sp.PayloadKeyID = ""
 		}
 
-		raw, err := jsoncodec.Marshal(&sp)
+		raw, err := marshalSpanForStorage(&sp)
 		if err != nil {
 			return res, fmt.Errorf("traces: marshal span %s/%s: %w", tid, sid, err)
 		}

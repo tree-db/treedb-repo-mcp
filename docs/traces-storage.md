@@ -1,8 +1,10 @@
-# LLM Traces Storage (`traces-db`)
+# LLM Traces & Agent Observability (`traces-db`)
 
-`treedb-repo-mcp` persists LLM and agent observability spans in a dedicated TreeDB database (`traces-db`) isolated from `control-db` and mounted repository databases.
+`treedb-repo-mcp` persists LLM and agent observability spans in a dedicated TreeDB database (`traces-db`) isolated from `control-db` and mounted repository databases — delivering OTLP/HTTP ingestion, columnar analytical rollups, opt-in `text_v2` BM25 prompt/error search, a Trace Explorer waterfall UI, and self-diagnosis MCP tools in **one static Go binary** (zero ClickHouse/Postgres/Redis cluster required).
 
-## Configuration
+## Configuration & Endpoints
+
+### Daemon OTLP/HTTP Receiver
 
 In multi-repo daemon mode (`repos.toml` / `repos.json`):
 
@@ -14,19 +16,77 @@ traces_db_dir = "/path/to/traces-db"
 disable_traces_db = false
 ```
 
-## Schema, Redaction & Encryption Seam
+Enable the opt-in OTLP/HTTP receiver on `--http` via `--otlp-http` (or `TREEDB_OTLP_HTTP=1`):
 
-- **Collection:** `spans` (`DocumentFormatTemplateV1`) with native TreeDB secondary indexes on `trace_id`, `session_id`, `agent_id`, `repo`, `model`, `tool_name`, `status`, `start_ns`, and `tenant_id`.
-- **Stage 0 RLS fields:** optional `omitempty` fields `tenant_id`, `project_id`, `owner_id`, `acl_groups`, and `sensitivity` carry zero overhead when unset.
-- **Encryption seam:** optional `TraceStoreOptions.PayloadCipher` encrypts heavy payload fields (`input_text`, `output_text`, `tool_args_json`, `tool_result_text`, `error_message`, `attributes_json`) with span-bound AAD on write and decrypts on read, recording `payload_enc_alg` and `payload_key_id`. When `nil`, `TraceStore` uses the zero-overhead plaintext fast path.
-- **Pre-write secret redaction & truncation:** `memory.RedactSecrets` replaces credentials, tokens, private key blocks, and high-entropy secret assignments in-place with `[REDACTED]` without truncating surrounding prompt text. Payload fields exceeding `MaxPayloadBytes` (default `256 KiB`) are truncated on valid UTF-8 boundaries with `...[truncated]` and `payload_truncated: true`.
+```bash
+treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml --http 127.0.0.1:7337 \
+  --otlp-http \
+  --otlp-queue-size 4096 \
+  --traces-raw-ttl 14d \
+  --traces-meta-ttl 90d
+```
+
+- **Ingest endpoints:** `POST /v1/traces` and `POST /v1/logs` (`application/json` and `application/x-protobuf`, optional `Content-Encoding: gzip`, 16 MiB decompressed cap); `POST /v1/metrics` returns deterministic `200 OK` `{}`.
+- **Query & Dashboard APIs:** `GET /api/traces`, `GET /api/traces/{trace_id}`, `GET /api/traces/rollups?window=1h|24h|7d|30d` (plus `/dashboard` Trace Explorer waterfall and Active Agents UX).
+- **Fleet capture:**
+  - **AGY tailer:** `treedb-repo-mcp trace-tail --brain-dir ~/.gemini/antigravity-cli/brain --endpoint http://127.0.0.1:7337` (incremental byte-offset + inode/mtime cursor, client-side secret redaction, presence heartbeats).
+  - **Claude Code & Codex CLI:** `treedb-repo-mcp setup --client claude,codex --url http://127.0.0.1:7337/mcp --emit-otlp` (supports `--dry-run`, atomic fail-closed config merges).
+- **MCP self-diagnosis tools:** `search_traces` (compact summaries, no raw payloads) and `get_trace` (cycle-safe nested span tree, `include_payloads=false` by default).
+
+## Storage Architecture: `template-v1` + `typed_column_part` + Opt-In `text_v2` BM25
+
+- **Primary collection (`spans`):** Row-primary `DocumentFormatTemplateV1` with native TreeDB secondary indexes on `trace_id`, `session_id`, `agent_id`, `repo`, `model`, `tool_name`, `status`, `start_ns`, `start_ns_desc`, and `tenant_id`.
+- **Native columnar rollups (`typed_column_part`):** Enabled by default (`TraceStoreOptions.DisableColumnar: false`, backed by `ProfileCommandWALDurable`) across 18 non-nullable rollup columns (`trace_id`, `span_id`, `session_id`, `agent_id`, `client`, `repo`, `model`, `status`, `error_type`, `tenant_id`, `start_ns`, `duration_ms`, `input_tokens`, `output_tokens`, `reasoning_tokens`, `cache_read_tokens`, `cache_create_tokens`, `cost_usd`). `ComputeRollups` executes via `gomap`'s native `ScanProjectedColumnsParallel` with zone-map predicates and exposes honest per-metric execution path stats (`columnar_agg_used`, `doc_fetches`, `execution_path`, `metric_paths`):
+  - `totals_and_tokens`, `cost_usd`: `typed_column_part` (`0` primary doc fetches)
+  - `latency_quantiles` (`p50`/`p95`): `typed_column_part_scan` (projected `duration_ms` column scan + exact percentile)
+  - `top_errors`: `typed_column_part` (when 0 errors or `Scope.RedactPayloads=true`) or `typed_column_part+sample_doc_fetch` (fetching at most `<= 10` sample spans for `sample_message`)
+- **Opt-in `text_v2` BM25 full-text search (`TraceStoreOptions.EnableBM25: true`):** Creates a native TreeDB `text_v2` inverted index (`spans_text`) on `error_message` (weight `3.0`), `input_text` (`1.5`), and `output_text` (`1.0`) when `PayloadCipher == nil` (never indexes ciphertext). Routes `ListTraces(Query: "...")` through `SearchText` when enabled and `!Scope.RedactPayloads`, falling back cleanly when disabled or when `Scope.RedactPayloads == true` so redacted payloads cannot be probed via BM25.
+- **Stage 0 RLS `Scope` & encryption seam:** Optional `omitempty` fields `tenant_id`, `project_id`, `owner_id`, `acl_groups`, and `sensitivity` are enforced at the query boundary on both columnar and row-scan paths (`Scope.ACLGroups` falls back to row-scan; no unfiltered metadata-direct shortcuts are ever used when `Scope != nil`). Optional `PayloadCipher` encrypts heavy payload fields with span-bound AAD on write and decrypts on read.
+- **Pre-write secret redaction & truncation:** `memory.RedactSecrets` replaces credentials, tokens, PEM private keys, and high-entropy secrets in-place with `[REDACTED]`. Payload fields exceeding `MaxPayloadBytes` (default `256 KiB`) are truncated on UTF-8 boundaries with `payload_truncated: true`.
 
 ## Two-Tier TTL Pruning & Storage Hygiene
 
 The multi-repo daemon maintenance loop runs `TraceStore.Prune` (daily) and `TraceStore.CompactIfNeeded` (hourly):
 
 - **Tier 1 (`RawPayloadTTL`, default `14d`):** strips heavy payload fields (`input_text`, `output_text`, `tool_args_json`, `tool_result_text`, `error_message`, `attributes_json`) while preserving typed metadata, `error_type`, token counts, latency, and `cost_usd` for long-term rollups.
-- **Tier 2 (`MetadataTTL`, default `90d`):** deletes expired `SpanRecord` documents and reclaims dead value-log and leaf-log space via `CompactIfNeeded`.
+- **Tier 2 (`MetadataTTL`, default `90d`):** deletes expired `SpanRecord` documents and reclaims dead value-log, leaf-log, and typed-storage space via `CompactIfNeeded`.
 - **Dashboard storage hygiene:** `traces-db` is registered in `/api/dashboard` (`storage_hygiene.databases`) alongside `control-db`, `global-memory`, and mounted repository databases.
 
-*(OTLP/HTTP ingestion `--otlp-http` and the Trace Explorer query API/UI are added in follow-up issues #277 and #278.)*
+## Verified 4-Axis Benchmark (`BenchmarkTracesWedge`)
+
+Same-hardware before/after comparison on **Apple M3 (`darwin/arm64`)**, **50,000 synthetic LLM/agent spans** (~2.5 KiB prompt/response/tool payloads each, ~125 MiB raw JSON spread uniformly over 30 days, 5% error rate, 25 planted prompt/error needles), **3 runs (`-count=3`)**, median values reported.
+
+Reproduction command (uses `b.TempDir()` with automatic cleanup; override corpus via `TREEDB_TRACES_BENCH_SPANS=100000`):
+
+```sh
+GOWORK=off go test -v -run=^$ -bench=BenchmarkTracesWedge -benchmem -count=3 -timeout=20m -trimpath ./internal/traces/...
+```
+
+### 1. Rollup Latency, Doc Fetches & Allocations (`ComputeRollups`, 50,000 spans)
+
+| Window | Spans | `row_scan` (Baseline) | `typed_column_part` (After) | Speedup | Doc Fetches (`row` → `col`) | `allocs/op` (`row` → `col`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **30d** | 50,000 | `346.3 ms` | **`23.81 ms`** | **`14.5×`** | `50,000` → **`4`** | `785,787` → **`74,472`** (`10.6×` fewer) |
+| **7d** | 11,667 | `93.26 ms` | **`21.52 ms`** | **`4.33×`** | `11,667` → **`4`** | `183,476` → **`70,415`** (`2.6×` fewer) |
+| **24h** | 1,667 | `12.10 ms` | `19.32 ms` | `0.63×` *(note 1)* | `1,667` → **`4`** | `26,348` → `69,364` |
+| **1h** | 70 | `0.47 ms` | `20.01 ms` | `0.02×` *(note 1)* | `70` → **`3`** | `1,243` → `69,190` |
+
+### 2. Full-Text Prompt & Error Search (`ListTraces(Query: "...")`, 50,000 spans, 25 matches)
+
+| Query | `linear_scan` (Baseline) | `bm25_text_v2` (After) | Speedup | `B/op` (`linear` → `bm25`) | `allocs/op` (`linear` → `bm25`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Prompt needle** (`quasar_compaction_stall_42`) | `510.7 ms` | **`0.589 ms`** | **`867×`** | `276.3 MB` → **`7.87 MB`** (`35.1×` less) | `1,085,682` → **`954`** (`1,138×` fewer) |
+| **Error needle** (`deadline_exceeded_shard_99`) | `572.8 ms` | **`0.565 ms`** | **`1,013×`** | `276.3 MB` → **`7.87 MB`** (`35.1×` less) | `1,085,582` → **`903`** (`1,202×` fewer) |
+
+### 3. Ingest Throughput, WAL-Excluded Disk & Memory (50,000 spans, ~125 MiB raw JSON)
+
+| Mode | Ingest (Median) | WAL-Excluded Disk | Bytes/Span | Post-Prune Reclaim | `HeapInuse` / Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `row_only` (`NoWALFast`, baseline) | `43,751 spans/s` | **`11.85 MiB`** | `248.5 B/span` | `0.34 MiB` | `452.6 MiB` / `730.8 MiB` |
+| `columnar_only` (`CommandWALDurable` + 18 cols) | `20,215 spans/s` | `51.42 MiB` (`col=4.06 MiB`) | `1,078.4 B/span` | **`18.43 MiB`** (`32.99 MiB` after) | `1,133 MiB` / `1,208 MiB` |
+| `columnar_bm25` (`CommandWALDurable` + 18 cols + `text_v2`) | `7,309 spans/s` | **`19.12 MiB`** (`col=2.30 MiB`) | `401.1 B/span` | `0.00 MiB` *(note 2)* | `1,128 MiB` / `2,259 MiB` |
+
+*Honest caveats:*
+1. **Narrow windows (`1h`/`24h`):** On 100 uncompacted 500-row parts, `ScanProjectedColumnsParallel` pays `~19 ms` / `61.8 MB/op` fixed part-header parsing overhead before zone-map pruning, so `start_ns_desc` B+Tree range scan is faster for tiny windows while `typed_column_part` delivers `4.33×–14.5×` speedups on `7d`/`30d` rollups.
+2. **BM25 ingest tradeoff:** Opt-in `EnableBM25` trades ingest throughput (`20,215 → 7,309 spans/s`) for `867×–1,013×` faster sub-millisecond full-text prompt/error search at only `401.1 B/span` WAL-excluded disk.
+3. **Reference architectural note (not a live head-to-head run):** Traditional multi-service LLM observability stacks (e.g., Langfuse + ClickHouse + Postgres + Redis + MinIO) run 4–5 separate server processes/containers; `treedb-repo-mcp` runs code search, agent memory, and OTLP trace observability inside a single static binary.

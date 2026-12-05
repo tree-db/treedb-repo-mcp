@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"strings"
 	"time"
@@ -170,6 +169,7 @@ type ListTracesResult struct {
 	TotalTraces  int            `json:"total_traces"`
 	ScannedSpans int            `json:"scanned_spans"`
 	Truncated    bool           `json:"truncated"`
+	BM25Used     bool           `json:"bm25_used,omitempty"`
 }
 
 // SpanNode represents one span and its ordered children in a reconstructed trace tree.
@@ -220,21 +220,25 @@ type ErrorGroup struct {
 
 // TraceRollups holds aggregated KPI metrics over a time window.
 type TraceRollups struct {
-	Window            string       `json:"window,omitempty"`
-	TotalSpans        int          `json:"total_spans"`
-	TotalTraces       int          `json:"total_traces"`
-	ErrorSpans        int          `json:"error_spans"`
-	InputTokens       int64        `json:"input_tokens"`
-	OutputTokens      int64        `json:"output_tokens"`
-	ReasoningTokens   int64        `json:"reasoning_tokens"`
-	CacheReadTokens   int64        `json:"cache_read_tokens"`
-	CacheCreateTokens int64        `json:"cache_create_tokens"`
-	CacheHitPct       float64      `json:"cache_hit_pct"`
-	CostUSD           float64      `json:"cost_usd"`
-	P50LatencyMs      float64      `json:"p50_latency_ms"`
-	P95LatencyMs      float64      `json:"p95_latency_ms"`
-	TopErrors         []ErrorGroup `json:"top_errors"`
-	Truncated         bool         `json:"truncated"`
+	Window            string            `json:"window,omitempty"`
+	TotalSpans        int               `json:"total_spans"`
+	TotalTraces       int               `json:"total_traces"`
+	ErrorSpans        int               `json:"error_spans"`
+	InputTokens       int64             `json:"input_tokens"`
+	OutputTokens      int64             `json:"output_tokens"`
+	ReasoningTokens   int64             `json:"reasoning_tokens"`
+	CacheReadTokens   int64             `json:"cache_read_tokens"`
+	CacheCreateTokens int64             `json:"cache_create_tokens"`
+	CacheHitPct       float64           `json:"cache_hit_pct"`
+	CostUSD           float64           `json:"cost_usd"`
+	P50LatencyMs      float64           `json:"p50_latency_ms"`
+	P95LatencyMs      float64           `json:"p95_latency_ms"`
+	TopErrors         []ErrorGroup      `json:"top_errors"`
+	Truncated         bool              `json:"truncated"`
+	ColumnarAggUsed   bool              `json:"columnar_agg_used,omitempty"`
+	DocFetches        int               `json:"doc_fetches,omitempty"`
+	ExecutionPath     string            `json:"execution_path,omitempty"`
+	MetricPaths       map[string]string `json:"metric_paths,omitempty"`
 }
 
 type spanScanFilter struct {
@@ -253,7 +257,7 @@ type spanScanFilter struct {
 	scope        *compiledScope
 }
 
-func (f *spanScanFilter) matches(rec *SpanRecord) bool {
+func (f *spanScanFilter) matchesStructured(rec *SpanRecord) bool {
 	if !f.scope.allows(rec) {
 		return false
 	}
@@ -282,6 +286,28 @@ func (f *spanScanFilter) matches(rec *SpanRecord) bool {
 		return false
 	}
 	if f.status != "" && !strings.EqualFold(rec.Status, f.status) {
+		return false
+	}
+	return true
+}
+
+func (f *spanScanFilter) hasStructuredFilters() bool {
+	if f.scope != nil && (f.scope.tenantID != "" || len(f.scope.allowedRepos) > 0 || len(f.scope.aclGroups) > 0) {
+		return true
+	}
+	return f.sinceNs > 0 ||
+		f.untilNs > 0 ||
+		f.agentID != "" ||
+		f.sessionID != "" ||
+		f.repo != "" ||
+		f.client != "" ||
+		f.model != "" ||
+		f.toolName != "" ||
+		f.status != ""
+}
+
+func (f *spanScanFilter) matches(rec *SpanRecord) bool {
+	if !f.matchesStructured(rec) {
 		return false
 	}
 	if f.queryLower != "" {
@@ -381,7 +407,7 @@ func (s *TraceStore) ListTraces(ctx context.Context, q ListTracesQuery) (ListTra
 	}
 	byTrace := make(map[string]*traceAcc)
 
-	scanned, truncated, err := s.scanFilteredSpans(ctx, f, func(rec *SpanRecord) {
+	visitSpan := func(rec *SpanRecord) {
 		acc, ok := byTrace[rec.TraceID]
 		if !ok {
 			acc = &traceAcc{
@@ -456,10 +482,25 @@ func (s *TraceStore) ListTraces(ctx context.Context, q ListTracesQuery) (ListTra
 				acc.sum.Tools = append(acc.sum.Tools, rec.ToolName)
 			}
 		}
-	})
-	if err != nil {
-		return res, err
 	}
+
+	var scanned int
+	var truncated bool
+	var bm25Used bool
+	var err error
+	if f.queryLower != "" && s.bm25Enabled && f.needPayloads {
+		scanned, truncated, bm25Used, err = s.scanBM25Spans(ctx, strings.TrimSpace(q.Query), f, visitSpan)
+		if err != nil {
+			return res, err
+		}
+	}
+	if !bm25Used {
+		scanned, truncated, err = s.scanFilteredSpans(ctx, f, visitSpan)
+		if err != nil {
+			return res, err
+		}
+	}
+	res.BM25Used = bm25Used
 
 	all := make([]TraceSummary, 0, len(byTrace))
 	for _, acc := range byTrace {
@@ -616,162 +657,153 @@ func sortSpanNodes(nodes []*SpanNode) {
 	})
 }
 
-// ComputeRollups aggregates token, cache-hit, cost, latency percentile, and top
-// error group KPIs over a bounded window while enforcing Stage 0 RLS Scope.
-func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRollups, error) {
-	res := TraceRollups{TopErrors: []ErrorGroup{}}
-	if s == nil {
-		return res, errors.New("traces: nil TraceStore")
+// scanBM25Spans executes full-text prompt/output/error search via TreeDB's
+// native text_v2 BM25 index (`spans_text`), enforcing all structured filters
+// and Stage 0 RLS Scope predicates on fetched candidates. It returns
+// bm25Used=false if the query cannot be answered via BM25 so callers can fall
+// back cleanly to scanFilteredSpans.
+func (s *TraceStore) scanBM25Spans(ctx context.Context, rawQuery string, f spanScanFilter, visit func(*SpanRecord)) (int, bool, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.spansCol == nil {
+		return 0, false, false, errors.New("traces: store is closed")
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	if !s.bm25Enabled || !f.needPayloads {
+		return 0, false, false, nil
 	}
-	if err := ctx.Err(); err != nil {
-		return res, err
-	}
-
-	sinceNs := q.SinceNs
-	if sinceNs == 0 {
-		win := q.Window
-		if win <= 0 {
-			win = DefaultRollupWindow
-		}
-		sinceNs = time.Now().UTC().Add(-win).UnixNano()
-	}
-	maxScan := q.MaxScanSpans
-	if maxScan <= 0 {
-		maxScan = DefaultMaxScanSpans
+	if f.sinceNs > 0 && f.untilNs > 0 && f.sinceNs > f.untilNs {
+		return 0, false, true, nil
 	}
 
-	f := spanScanFilter{
-		agentID:      strings.TrimSpace(q.AgentID),
-		sessionID:    strings.TrimSpace(q.SessionID),
-		repo:         strings.TrimSpace(q.Repo),
-		client:       strings.TrimSpace(q.Client),
-		model:        strings.TrimSpace(q.Model),
-		sinceNs:      sinceNs,
-		untilNs:      q.UntilNs,
-		maxScanSpans: maxScan,
-		needPayloads: false, // metadata-only scan: never allocate heavy payload strings
-		scope:        compileScope(q.Scope),
+	topK := f.maxScanSpans
+	if topK <= 0 {
+		topK = DefaultMaxScanSpans
 	}
-
-	traceIDs := make(map[string]struct{})
-	durations := make([]int64, 0, 256)
-	errGroups := make(map[string]*ErrorGroup)
-	var sampleDecErr error
-
-	_, truncated, err := s.scanFilteredSpans(ctx, f, func(rec *SpanRecord) {
-		res.TotalSpans++
-		traceIDs[rec.TraceID] = struct{}{}
-		res.InputTokens += rec.InputTokens
-		res.OutputTokens += rec.OutputTokens
-		res.ReasoningTokens += rec.ReasoningTokens
-		res.CacheReadTokens += rec.CacheReadTokens
-		res.CacheCreateTokens += rec.CacheCreateTokens
-		res.CostUSD += rec.CostUSD
-		if rec.DurationMs >= 0 {
-			durations = append(durations, rec.DurationMs)
-		}
-		if strings.EqualFold(rec.Status, "error") || rec.ErrorType != "" {
-			res.ErrorSpans++
-			et := strings.TrimSpace(rec.ErrorType)
-			if et == "" {
-				et = "error"
-			}
-			g, ok := errGroups[et]
-			if !ok {
-				sampleMsg := rec.ErrorMessage
-				if f.scope != nil && f.scope.redactPayloads {
-					sampleMsg = ""
-				} else if sampleMsg != "" && rec.PayloadEncAlg != "" {
-					if s.opts.PayloadCipher == nil {
-						sampleMsg = ""
-					} else if sampleDecErr == nil {
-						dec, decErr := decryptSpanField(ctx, s.opts.PayloadCipher, rec.TraceID, rec.SpanID, "error_message", sampleMsg)
-						if decErr != nil {
-							sampleDecErr = decErr
-						} else {
-							sampleMsg = dec
-						}
-					}
-				}
-				g = &ErrorGroup{
-					ErrorType:     et,
-					SampleTraceID: rec.TraceID,
-					SampleMessage: sampleMsg,
-				}
-				errGroups[et] = g
-			}
-			g.Count++
-		}
+	candidateLimit := topK * 4
+	if candidateLimit < 2048 {
+		candidateLimit = 2048
+	}
+	resp, err := s.spansCol.SearchText(collections.TextSearchOptions{
+		IndexName:        SpanTextIndexName,
+		Query:            rawQuery,
+		Operator:         collections.TextSearchOperatorAND,
+		TopK:             topK,
+		CandidateLimit:   candidateLimit,
+		ResultMode:       collections.TextSearchResultModeScoreOnly,
+		IncludeDocuments: false,
 	})
 	if err != nil {
-		return res, err
+		// Fall back cleanly on non-fatal text query errors (e.g. punctuation-only
+		// query with zero analyzed tokens or fail-closed candidate limit).
+		return 0, false, false, nil
 	}
-	if sampleDecErr != nil {
-		return res, sampleDecErr
-	}
-
-	res.TotalTraces = len(traceIDs)
-	res.Truncated = truncated
-
-	if denom := res.InputTokens + res.CacheReadTokens + res.CacheCreateTokens; denom > 0 {
-		pct := float64(res.CacheReadTokens) * 100.0 / float64(denom)
-		res.CacheHitPct = math.Round(pct*10) / 10
+	if len(resp.Results) == 0 {
+		// Fall back to scanFilteredSpans so metadata-only queries (trace_id,
+		// tool_name, model, etc.) and non-indexed payload fields still match.
+		return 0, false, false, nil
 	}
 
-	if len(durations) > 0 {
-		sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
-		res.P50LatencyMs = float64(percentileInt64(durations, 0.50))
-		res.P95LatencyMs = float64(percentileInt64(durations, 0.95))
+	reader, err := doccodec.NewReader(s.spansCol)
+	if err != nil {
+		return 0, false, false, err
 	}
+	defer reader.Close()
 
-	if len(errGroups) > 0 {
-		groups := make([]ErrorGroup, 0, len(errGroups))
-		for _, g := range errGroups {
-			groups = append(groups, *g)
-		}
-		sort.Slice(groups, func(i, j int) bool {
-			if groups[i].Count != groups[j].Count {
-				return groups[i].Count > groups[j].Count
+	var rawBuf, scratch []byte
+	var rec SpanRecord
+	topKSaturated := len(resp.Results) >= topK
+	hasFilters := f.hasStructuredFilters()
+
+	// collections.TextSearchOptions does not support pre-filter predicates. When
+	// structured filters are active and SearchText saturated its TopK cap, higher-
+	// scoring out-of-scope spans may have displaced in-scope matches. Buffer
+	// matches and fall back cleanly to scanFilteredSpans if we cannot satisfy
+	// f.maxScanSpans in-scope matches without invoking visit prematurely.
+	if topKSaturated && hasFilters {
+		buffered := make([]SpanRecord, 0, min(len(resp.Results), f.maxScanSpans))
+		for _, hit := range resp.Results {
+			if err := ctx.Err(); err != nil {
+				return 0, false, false, err
 			}
-			return groups[i].ErrorType < groups[j].ErrorType
-		})
-		if len(groups) > maxTopErrorGroups {
-			groups = groups[:maxTopErrorGroups]
+			doc, buf, found, err := reader.GetIntoJSON(hit.DocumentID, rawBuf)
+			rawBuf = buf
+			if err != nil {
+				return 0, false, false, err
+			}
+			if !found || len(doc) == 0 {
+				continue
+			}
+			if err := decodeSpanMetadataWithScratch(doc, &rec, &scratch); err != nil {
+				return 0, false, false, err
+			}
+			if !f.matchesStructured(&rec) {
+				continue
+			}
+			if len(buffered) >= f.maxScanSpans {
+				break
+			}
+			buffered = append(buffered, rec)
 		}
-		res.TopErrors = groups
+		if len(buffered) < f.maxScanSpans {
+			return 0, false, false, nil
+		}
+		for i := range buffered {
+			visit(&buffered[i])
+		}
+		return len(buffered), true, true, nil
 	}
-	return res, nil
-}
 
-func percentileInt64(sorted []int64, p float64) int64 {
-	n := len(sorted)
-	if n == 0 {
-		return 0
+	matched := 0
+	truncated := topKSaturated
+	for _, hit := range resp.Results {
+		if err := ctx.Err(); err != nil {
+			return matched, truncated, true, err
+		}
+		doc, buf, found, err := reader.GetIntoJSON(hit.DocumentID, rawBuf)
+		rawBuf = buf
+		if err != nil {
+			return matched, truncated, true, err
+		}
+		if !found || len(doc) == 0 {
+			continue
+		}
+		if err := decodeSpanMetadataWithScratch(doc, &rec, &scratch); err != nil {
+			return matched, truncated, true, err
+		}
+		if !f.matchesStructured(&rec) {
+			continue
+		}
+		if matched >= f.maxScanSpans {
+			truncated = true
+			break
+		}
+		matched++
+		visit(&rec)
 	}
-	idx := int(math.Ceil(p*float64(n))) - 1
-	if idx < 0 {
-		idx = 0
+	if matched == 0 {
+		// No in-scope BM25 hits: fall back to scanFilteredSpans so metadata-only
+		// and non-indexed payload queries still return exact matches.
+		return 0, false, false, nil
 	}
-	if idx >= n {
-		idx = n - 1
-	}
-	return sorted[idx]
+	return matched, truncated, true, nil
 }
 
 // scanFilteredSpans executes an index-assisted bounded scan of spans in newest-first
 // order, calling visit for each matching SpanRecord up to f.maxScanSpans without
 // materializing unbounded index posting lists or full time-range slices.
 func (s *TraceStore) scanFilteredSpans(ctx context.Context, f spanScanFilter, visit func(*SpanRecord)) (int, bool, error) {
+	matched, _, truncated, err := s.scanFilteredSpansWithStats(ctx, f, visit)
+	return matched, truncated, err
+}
+
+func (s *TraceStore) scanFilteredSpansWithStats(ctx context.Context, f spanScanFilter, visit func(*SpanRecord)) (int, int, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed || s.spansCol == nil {
-		return 0, false, errors.New("traces: store is closed")
+		return 0, 0, false, errors.New("traces: store is closed")
 	}
 	if f.sinceNs > 0 && f.untilNs > 0 && f.sinceNs > f.untilNs {
-		return 0, false, nil
+		return 0, 0, false, nil
 	}
 
 	// 1. Probe selective equality secondary indexes with a strict upper bound
@@ -800,60 +832,62 @@ func (s *TraceStore) scanFilteredSpans(ctx context.Context, f spanScanFilter, vi
 	}
 	// Probe most selective indexes first.
 	if err := addEqIdx("session_id", f.sessionID); err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	if err := addEqIdx("agent_id", f.agentID); err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	if err := addEqIdx("tool_name", f.toolName); err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	if err := addEqIdx("repo", f.repo); err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	if err := addEqIdx("model", f.model); err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	if f.scope != nil && f.scope.tenantID != "" {
 		if err := addEqIdx("tenant_id", f.scope.tenantID); err != nil {
-			return 0, false, err
+			return 0, 0, false, err
 		}
 	}
 	// Note: status matching is case-insensitive (strings.EqualFold in matches()),
 	// so skip exact-value index probing on "status" to preserve mixed-case queries
 	// (e.g. Status: "ERROR" matching stored "error").
 	if emptyResult {
-		return 0, false, nil
+		return 0, 0, false, nil
 	}
 
 	if len(completeSets) > 0 {
 		candidateIDs := intersectSpanIDs(completeSets)
 		if len(candidateIDs) == 0 {
-			return 0, false, nil
+			return 0, 0, false, nil
 		}
 		reader, err := doccodec.NewReader(s.spansCol)
 		if err != nil {
-			return 0, false, err
+			return 0, 0, false, err
 		}
 		defer reader.Close()
 
 		var rawBuf, scratch []byte
 		var rec SpanRecord
 		matched := 0
+		docFetches := 0
 		for _, id := range candidateIDs {
 			if err := ctx.Err(); err != nil {
-				return matched, false, err
+				return matched, docFetches, false, err
 			}
 			doc, buf, found, err := reader.GetIntoJSON(id, rawBuf)
 			rawBuf = buf
+			docFetches++
 			if err != nil {
-				return matched, false, err
+				return matched, docFetches, false, err
 			}
 			if !found || len(doc) == 0 {
 				continue
 			}
 			if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
-				return matched, false, err
+				return matched, docFetches, false, err
 			}
 			if !f.matches(&rec) {
 				continue
@@ -861,7 +895,7 @@ func (s *TraceStore) scanFilteredSpans(ctx context.Context, f spanScanFilter, vi
 			matched++
 			visit(&rec)
 		}
-		return matched, false, nil
+		return matched, docFetches, false, nil
 	}
 
 	// 2. Stream candidate IDs in newest-first order via the descending timestamp
@@ -885,13 +919,14 @@ func (s *TraceStore) scanFilteredSpans(ctx context.Context, f spanScanFilter, vi
 
 	reader, err := doccodec.NewReader(s.spansCol)
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	defer reader.Close()
 
 	var rawBuf, scratch []byte
 	var rec SpanRecord
 	matched := 0
+	docFetches := 0
 	truncated := false
 
 	rangeTruncated, scanErr := s.spansCol.ScanIndexRange("start_ns_desc", opts, func(id []byte) (bool, error) {
@@ -900,6 +935,7 @@ func (s *TraceStore) scanFilteredSpans(ctx context.Context, f spanScanFilter, vi
 		}
 		doc, buf, found, err := reader.GetIntoJSON(id, rawBuf)
 		rawBuf = buf
+		docFetches++
 		if err != nil {
 			return false, err
 		}
@@ -921,12 +957,12 @@ func (s *TraceStore) scanFilteredSpans(ctx context.Context, f spanScanFilter, vi
 		return true, nil
 	})
 	if scanErr != nil {
-		return matched, truncated, fmt.Errorf("traces: scan start_ns_desc: %w", scanErr)
+		return matched, docFetches, truncated, fmt.Errorf("traces: scan start_ns_desc: %w", scanErr)
 	}
 	if rangeTruncated {
 		truncated = true
 	}
-	return matched, truncated, nil
+	return matched, docFetches, truncated, nil
 }
 
 func (s *TraceStore) decodeSpanForScan(ctx context.Context, doc []byte, rec *SpanRecord, scratch *[]byte, needPayloads bool) error {

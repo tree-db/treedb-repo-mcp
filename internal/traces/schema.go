@@ -17,6 +17,10 @@ const (
 	// ColSpans is the TreeDB collection name for denormalized LLM/agent spans.
 	ColSpans = "spans"
 
+	// SpanTextIndexName is the native TreeDB text_v2 BM25 index name for opt-in
+	// full-text search across input_text, output_text, and error_message.
+	SpanTextIndexName = "spans_text"
+
 	// DefaultMaxPayloadBytes is the default per-field payload cap (256 KiB).
 	DefaultMaxPayloadBytes = 256 << 10
 
@@ -39,7 +43,7 @@ type PayloadCipher interface {
 }
 
 // TraceStoreOptions configures TraceStore payload limits, TTL retention tiers,
-// and optional payload encryption.
+// optional payload encryption, columnar sidecars, and opt-in BM25 text indexing.
 type TraceStoreOptions struct {
 	MaxPayloadBytes int           // default 256 KiB
 	RawPayloadTTL   time.Duration // default 14d
@@ -47,6 +51,8 @@ type TraceStoreOptions struct {
 	PayloadCipher   PayloadCipher // default nil (plaintext fast path)
 	PayloadEncAlg   string        // algorithm label recorded when PayloadCipher != nil (default "aead")
 	PayloadKeyID    string        // key identifier recorded when PayloadCipher != nil
+	DisableColumnar bool          // opt-out of typed_column_part columnar sidecars (default false = enabled)
+	EnableBM25      bool          // opt-in TreeDB text_v2 BM25 index on input_text, output_text, error_message (ignored when PayloadCipher != nil)
 }
 
 func (o TraceStoreOptions) withDefaults() TraceStoreOptions {
@@ -163,6 +169,58 @@ func appendSpanKey(dst []byte, traceID, spanID string) []byte {
 	dst = append(dst, ':')
 	dst = append(dst, spanID...)
 	return dst
+}
+
+// storedSpanRecord is the internal persistence projection of SpanRecord used by
+// WriteSpans/Prune/backfill. It always emits the 18 typed_column_part rollup
+// fields (without omitempty) so every persisted template-v1 document shares a
+// uniform template and all 18 typed_column_part columns use gomap's zero-copy
+// non-nullable fast path with full dictionary/int64 zone-map pruning, while
+// public SpanRecord retains omitempty tags for compact HTTP/MCP responses.
+type storedSpanRecord struct {
+	TraceID           string   `json:"trace_id"`
+	SpanID            string   `json:"span_id"`
+	ParentSpanID      string   `json:"parent_span_id,omitempty"`
+	SessionID         string   `json:"session_id"`
+	AgentID           string   `json:"agent_id"`
+	Client            string   `json:"client"`
+	Host              string   `json:"host,omitempty"`
+	Repo              string   `json:"repo"`
+	OpName            string   `json:"op_name,omitempty"`
+	Provider          string   `json:"provider,omitempty"`
+	Model             string   `json:"model"`
+	ToolName          string   `json:"tool_name,omitempty"`
+	Status            string   `json:"status"`
+	ErrorType         string   `json:"error_type"`
+	StartNs           int64    `json:"start_ns"`
+	StartNsDesc       int64    `json:"start_ns_desc,omitempty"`
+	DurationMs        int64    `json:"duration_ms"`
+	InputTokens       int64    `json:"input_tokens"`
+	OutputTokens      int64    `json:"output_tokens"`
+	ReasoningTokens   int64    `json:"reasoning_tokens"`
+	CacheReadTokens   int64    `json:"cache_read_tokens"`
+	CacheCreateTokens int64    `json:"cache_create_tokens"`
+	CostUSD           float64  `json:"cost_usd"`
+	PayloadTruncated  bool     `json:"payload_truncated,omitempty"`
+	PayloadStripped   bool     `json:"payload_stripped,omitempty"`
+	TenantID          string   `json:"tenant_id"`
+	ProjectID         string   `json:"project_id,omitempty"`
+	OwnerID           string   `json:"owner_id,omitempty"`
+	ACLGroups         []string `json:"acl_groups,omitempty"`
+	Sensitivity       string   `json:"sensitivity,omitempty"`
+	PayloadEncAlg     string   `json:"payload_enc_alg,omitempty"`
+	PayloadKeyID      string   `json:"payload_key_id,omitempty"`
+	InputText         string   `json:"input_text,omitempty"`
+	OutputText        string   `json:"output_text,omitempty"`
+	ToolArgsJSON      string   `json:"tool_args_json,omitempty"`
+	ToolResultText    string   `json:"tool_result_text,omitempty"`
+	ErrorMessage      string   `json:"error_message,omitempty"`
+	AttributesJSON    string   `json:"attributes_json,omitempty"`
+}
+
+func marshalSpanForStorage(sp *SpanRecord) ([]byte, error) {
+	stored := storedSpanRecord(*sp)
+	return jsoncodec.Marshal(&stored)
 }
 
 // DecodeSpanRecord decodes a JSON-encoded SpanRecord using buger/jsonparser.

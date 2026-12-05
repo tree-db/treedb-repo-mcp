@@ -11,7 +11,6 @@ import (
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 
 	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
 func TestTraceStore_PruneStripsEvenWhenPreExistingRecordMarkedStripped(t *testing.T) {
@@ -34,7 +33,7 @@ func TestTraceStore_PruneStripsEvenWhenPreExistingRecordMarkedStripped(t *testin
 		InputText:       "must be stripped despite flag",
 		ErrorMessage:    "verbose error",
 	}
-	raw, err := jsoncodec.Marshal(&rec)
+	raw, err := marshalSpanForStorage(&rec)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}

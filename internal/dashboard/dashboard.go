@@ -2564,5 +2564,9 @@ func (h *Handler) handleTraceRollups(w http.ResponseWriter, r *http.Request) {
 		"p95_latency_ms":      roll.P95LatencyMs,
 		"top_errors":          roll.TopErrors,
 		"truncated":           roll.Truncated,
+		"columnar_agg_used":   roll.ColumnarAggUsed,
+		"doc_fetches":         roll.DocFetches,
+		"execution_path":      roll.ExecutionPath,
+		"metric_paths":        roll.MetricPaths,
 	})
 }

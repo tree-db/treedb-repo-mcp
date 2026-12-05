@@ -12,7 +12,6 @@ import (
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 
 	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -146,7 +145,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					rec.PayloadStripped = true
 					rec.StartNsDesc = startNsDesc(rec.StartNs)
 
-					raw, err := jsoncodec.Marshal(&rec)
+					raw, err := marshalSpanForStorage(&rec)
 					if err != nil {
 						_ = reader.Close()
 						return res, err
@@ -185,6 +184,15 @@ func hasStrippablePayload(rec *SpanRecord) bool {
 		rec.ToolResultText != "" ||
 		rec.ErrorMessage != "" ||
 		rec.AttributesJSON != ""
+}
+
+func hasTypedStorageCompactDebt(typed map[string]collections.TypedStorageCompactionStats) bool {
+	for _, ts := range typed {
+		if ts.RemainingPartCompactionDebt {
+			return true
+		}
+	}
+	return false
 }
 
 func hasActionableCompactDebt(d backenddb.CompactStorageDebt, ignoreLeafPack bool) bool {
@@ -320,7 +328,7 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 		stats.RemainingDebt = plan.Storage.RemainingDebt
 		ignoreLeafPack := s.leafPackUnsupported.Load()
 		stats.LeafPackUnsupported = ignoreLeafPack
-		if !hasActionableCompactDebt(plan.Storage.RemainingDebt, ignoreLeafPack) {
+		if !hasActionableCompactDebt(plan.Storage.RemainingDebt, ignoreLeafPack) && !hasTypedStorageCompactDebt(plan.TypedStorage) {
 			s.writeMu.Unlock()
 			stats.DurationMs = time.Since(start).Milliseconds()
 			return stats, nil
