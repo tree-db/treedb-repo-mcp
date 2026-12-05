@@ -422,6 +422,12 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request, rawIndex 
 	if fetchK < 50 {
 		fetchK = 50
 	}
+	if clauseNeedsPostFilter(req.Query) {
+		fetchK = window * 10
+		if fetchK < 100 {
+			fetchK = 100
+		}
+	}
 	if fetchK > maxResultWindow {
 		fetchK = maxResultWindow
 	}
@@ -1352,6 +1358,7 @@ func searchESCustomCollection(
 	opts := collections.TextSearchOptions{
 		IndexName:        store.TextIndexName,
 		TopK:             probeK,
+		ResultMode:       collections.TextSearchResultModeScoreOnly,
 		IncludeDocuments: true,
 		DocumentFetchOptions: collections.DocumentFetchOptions{
 			Context: ctx,

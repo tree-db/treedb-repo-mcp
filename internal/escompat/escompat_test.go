@@ -830,7 +830,7 @@ func TestSearchTotalRelationGTEWhenTruncated(t *testing.T) {
 	h := escompat.NewHandler(escompat.Options{Config: cfg, Store: st, Engine: eng})
 
 	var b strings.Builder
-	const totalDocs = 65
+	const totalDocs = 120
 	for i := 0; i < totalDocs; i++ {
 		fmt.Fprintf(&b, "{\"index\":{\"_index\":\"es_trunc\",\"_id\":\"doc_%03d\"}}\n", i)
 		fmt.Fprintf(&b, "{\"title\":\"Item %d\",\"body\":\"quantum entanglement benchmark payload %d\"}\n", i, i)
@@ -840,7 +840,7 @@ func TestSearchTotalRelationGTEWhenTruncated(t *testing.T) {
 		t.Fatalf("bulk index failed: status=%d body=%s", recBulk.Code, recBulk.Body.String())
 	}
 
-	// size=10 -> initial fetchK=50 < 65 -> truncated, so relation must be "gte".
+	// size=10 with field-scoped match (post-filter) -> initial fetchK=100 < 120 -> truncated, so relation must be "gte".
 	recTrunc, respTrunc := doJSONReq(t, h, http.MethodPost, "/es_trunc/_search", `{
 		"size": 10,
 		"query": {"match": {"body": "quantum"}}
@@ -852,11 +852,11 @@ func TestSearchTotalRelationGTEWhenTruncated(t *testing.T) {
 	if totalObj["relation"] != "gte" {
 		t.Fatalf("expected hits.total.relation=\"gte\" when truncated, got %+v", totalObj)
 	}
-	if int(totalObj["value"].(float64)) != 50 {
-		t.Fatalf("expected hits.total.value=50 (fetchK cap), got %+v", totalObj)
+	if int(totalObj["value"].(float64)) != 100 {
+		t.Fatalf("expected hits.total.value=100 (fetchK cap), got %+v", totalObj)
 	}
 
-	// size=100 -> fetchK=400 > 65 -> not truncated, so relation must be "eq" and value=65.
+	// size=100 -> fetchK=1000 > 120 -> not truncated, so relation must be "eq" and value=120.
 	recExact, respExact := doJSONReq(t, h, http.MethodPost, "/es_trunc/_search", `{
 		"size": 100,
 		"query": {"match": {"body": "quantum"}}
@@ -1546,6 +1546,151 @@ func TestHugeBigRatRangeFallback(t *testing.T) {
 	}
 	if hitsGT := extractHits(respGT); len(hitsGT) != 1 || hitsGT[0]["_id"] != "above" {
 		t.Fatalf("expected [above] for val > 1, got %+v", hitsGT)
+	}
+	recTerm, respTerm := doJSONReq(t, h, http.MethodPost, "/es_double_round/_search", `{"size":10,"query":{"term":{"val":1}}}`)
+	if recTerm.Code != http.StatusOK {
+		t.Fatalf("double term search failed: status=%d body=%s", recTerm.Code, recTerm.Body.String())
+	}
+	if hitsTerm := extractHits(respTerm); len(hitsTerm) != 1 || hitsTerm[0]["_id"] != "exact" {
+		t.Fatalf("expected [exact] for term val=1, got %+v", hitsTerm)
+	}
+	recGTE, respGTE := doJSONReq(t, h, http.MethodPost, "/es_double_round/_search", `{"size":10,"query":{"range":{"val":{"gte":1}}}}`)
+	if recGTE.Code != http.StatusOK {
+		t.Fatalf("double gte search failed: status=%d body=%s", recGTE.Code, recGTE.Body.String())
+	}
+	if hitsGTE := extractHits(respGTE); len(hitsGTE) != 2 || hitsGTE[0]["_id"] != "above" || hitsGTE[1]["_id"] != "exact" {
+		t.Fatalf("expected [above, exact] for val >= 1, got %+v", hitsGTE)
+	}
+}
+
+func TestExactCoveredArrayRange10kParityAndPagination(t *testing.T) {
+	st, eng, cfg := setupTestRepoStore(t, false)
+	h := escompat.NewHandler(escompat.Options{Config: cfg, Store: st, Engine: eng})
+
+	const totalDocs = 10000
+	const mappedIndex = "es_arr_10k_mapped"
+	const unmappedIndex = "es_arr_10k_unmapped"
+
+	recCreate, respCreate := doJSONReq(t, h, http.MethodPut, "/"+mappedIndex, `{
+		"mappings": {
+			"properties": {
+				"latency_ms": {"type": "integer"},
+				"category": {"type": "keyword"},
+				"title": {"type": "text"}
+			}
+		}
+	}`)
+	if recCreate.Code != http.StatusOK || respCreate["acknowledged"] != true {
+		t.Fatalf("PUT /%s failed: status=%d body=%s", mappedIndex, recCreate.Code, recCreate.Body.String())
+	}
+
+	categories := []string{"payments", "storage", "auth", "search", "telemetry"}
+	ingestIndex := func(idxName string) {
+		t.Helper()
+		for start := 0; start < totalDocs; start += 2000 {
+			var b strings.Builder
+			for i := start; i < start+2000; i++ {
+				cat := categories[i%len(categories)]
+				fmt.Fprintf(&b, "{\"index\":{\"_index\":%q,\"_id\":\"doc_%06d\"}}\n", idxName, i)
+				fmt.Fprintf(&b, "{\"category\":%q,\"latency_ms\":[%d,%d],\"title\":\"Incident %d in %s\"}\n",
+					cat, 12+(i%40), 50+(i%100), i, cat)
+			}
+			rec, resp := doJSONReq(t, h, http.MethodPost, "/_bulk", b.String())
+			if rec.Code != http.StatusOK || resp["errors"] != false {
+				t.Fatalf("bulk chunk %d on %s failed: status=%d body=%s", start, idxName, rec.Code, rec.Body.String())
+			}
+		}
+	}
+	ingestIndex(mappedIndex)
+	ingestIndex(unmappedIndex)
+
+	assertParity := func(name, queryBody string) {
+		t.Helper()
+		recM, respM := doJSONReq(t, h, http.MethodPost, "/"+mappedIndex+"/_search", queryBody)
+		if recM.Code != http.StatusOK {
+			t.Fatalf("%s mapped search failed: status=%d body=%s", name, recM.Code, recM.Body.String())
+		}
+		recU, respU := doJSONReq(t, h, http.MethodPost, "/"+unmappedIndex+"/_search", queryBody)
+		if recU.Code != http.StatusOK {
+			t.Fatalf("%s unmapped search failed: status=%d body=%s", name, recU.Code, recU.Body.String())
+		}
+		totM := respM["hits"].(map[string]any)["total"].(map[string]any)
+		totU := respU["hits"].(map[string]any)["total"].(map[string]any)
+		if int(totM["value"].(float64)) != int(totU["value"].(float64)) || totM["relation"] != totU["relation"] {
+			t.Fatalf("%s total mismatch: mapped=%+v unmapped=%+v", name, totM, totU)
+		}
+		if int(totM["value"].(float64)) == 0 {
+			t.Fatalf("%s expected non-zero total hits", name)
+		}
+		hitsM := extractHits(respM)
+		hitsU := extractHits(respU)
+		if len(hitsM) != len(hitsU) || len(hitsM) != 10 {
+			t.Fatalf("%s hit count mismatch: mapped=%d unmapped=%d", name, len(hitsM), len(hitsU))
+		}
+		for i := range hitsM {
+			if hitsM[i]["_id"] != hitsU[i]["_id"] {
+				t.Fatalf("%s hit[%d] ID mismatch: mapped=%v unmapped=%v", name, i, hitsM[i]["_id"], hitsU[i]["_id"])
+			}
+			srcM, _ := json.Marshal(hitsM[i]["_source"])
+			srcU, _ := json.Marshal(hitsU[i]["_source"])
+			if !bytes.Equal(srcM, srcU) {
+				t.Fatalf("%s hit[%d] _source mismatch:\nmapped:   %s\nunmapped: %s", name, i, srcM, srcU)
+			}
+		}
+	}
+
+	assertParity("top10_range", `{"size":10,"query":{"range":{"latency_ms":{"gte":40,"lte":60}}}}`)
+	assertParity("page2_from10_size10", `{"from":10,"size":10,"query":{"range":{"latency_ms":{"gte":40,"lte":60}}}}`)
+	assertParity("single_bool_filter", `{"from":10,"size":10,"query":{"bool":{"filter":[{"range":{"latency_ms":{"gte":40,"lte":60}}}]}}}`)
+	assertParity("multi_clause_bool", `{"size":10,"query":{"bool":{"filter":[{"term":{"category":"storage"}},{"range":{"latency_ms":{"gte":40,"lte":60}}}]}}}`)
+}
+
+func TestMatchFilterSinglePassScoreOnly(t *testing.T) {
+	st, eng, cfg := setupTestRepoStore(t, false)
+	h := escompat.NewHandler(escompat.Options{Config: cfg, Store: st, Engine: eng})
+
+	categories := []string{"payments", "storage", "auth", "search", "telemetry"}
+	var b strings.Builder
+	for i := 0; i < 200; i++ {
+		cat := categories[i%len(categories)]
+		fmt.Fprintf(&b, "{\"index\":{\"_index\":\"es_match_filter\",\"_id\":\"doc_%04d\"}}\n", i)
+		fmt.Fprintf(&b, "{\"category\":%q,\"body\":\"Service %s recorded durable checkpoint verification batch %d with snapshot isolation\"}\n", cat, cat, i)
+	}
+	recB, respB := doJSONReq(t, h, http.MethodPost, "/_bulk", b.String())
+	if recB.Code != http.StatusOK || respB["errors"] != false {
+		t.Fatalf("bulk failed: status=%d body=%s", recB.Code, recB.Body.String())
+	}
+
+	rec, resp := doJSONReq(t, h, http.MethodPost, "/es_match_filter/_search", `{
+		"size": 10,
+		"query": {
+			"bool": {
+				"must": [{"match": {"body": "checkpoint snapshot"}}],
+				"filter": [{"term": {"category": "storage"}}]
+			}
+		}
+	}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("match_filter search failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	hits := extractHits(resp)
+	if len(hits) != 10 {
+		t.Fatalf("expected 10 hits, got %d", len(hits))
+	}
+	prevScore := hits[0]["_score"].(float64)
+	if prevScore <= 0 {
+		t.Fatalf("expected positive BM25 score, got %v", prevScore)
+	}
+	for i, hit := range hits {
+		src := hit["_source"].(map[string]any)
+		if src["category"] != "storage" {
+			t.Fatalf("hit[%d] category=%v want storage", i, src["category"])
+		}
+		sc := hit["_score"].(float64)
+		if sc <= 0 || sc > prevScore {
+			t.Fatalf("hit[%d] score=%v out of non-increasing positive order (prev=%v)", i, sc, prevScore)
+		}
+		prevScore = sc
 	}
 }
 

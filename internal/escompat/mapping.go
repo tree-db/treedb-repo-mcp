@@ -439,11 +439,14 @@ func createESCollectionWithIndexes(st *store.Store, name string, indexes []colle
 }
 
 type indexScanPlan struct {
-	indexName string
-	opts      collections.IndexRangeOptions
-	empty     bool
-	priority  int // higher is preferred: 3 = exact term, 2 = bounded range, 1 = half-bounded range
+	indexName    string
+	opts         collections.IndexRangeOptions
+	empty        bool
+	exactCovered bool
+	priority     int // higher is preferred: 3 = exact term, 2 = bounded range, 1 = half-bounded range
 }
+
+const indexedFetchChunkSize = 256
 
 var (
 	minInt64Rat = new(big.Rat).SetInt64(math.MinInt64)
@@ -477,16 +480,16 @@ func tryIndexedESCustomQuery(
 	truncated := false
 
 	_, err := col.ScanIndexRange(plan.indexName, plan.opts, func(id []byte) (bool, error) {
-		key := string(id)
-		if _, dup := seen[key]; dup {
+		if _, dup := seen[string(id)]; dup {
 			return true, nil
 		}
 		if len(candidateIDs) >= maxScanDocsCap {
 			truncated = true
 			return false, nil
 		}
-		seen[key] = struct{}{}
-		candidateIDs = append(candidateIDs, bytes.Clone(id))
+		cloned := bytes.Clone(id)
+		seen[string(cloned)] = struct{}{}
+		candidateIDs = append(candidateIDs, cloned)
 		return true, nil
 	})
 	if err != nil {
@@ -504,65 +507,114 @@ func tryIndexedESCustomQuery(
 		return bytes.Compare(candidateIDs[i], candidateIDs[j]) < 0
 	})
 
-	reader, err := doccodec.NewReader(col)
+	view, err := col.OpenCollectionReadView()
 	if err != nil {
 		return nil, false, false, err
 	}
-	defer reader.Close()
+	defer view.Close()
 
-	out := make([]internalHit, 0, min(len(candidateIDs), 64))
-	var rawBuf []byte
-	for _, id := range candidateIDs {
-		var (
-			raw   []byte
-			found bool
-		)
-		raw, rawBuf, found, err = reader.GetIntoJSON(id, rawBuf)
-		if err != nil {
-			return nil, false, false, err
+	if plan.exactCovered {
+		decodeCount := len(candidateIDs)
+		if maxDecodeHits > 0 && decodeCount > maxDecodeHits {
+			decodeCount = maxDecodeHits
 		}
-		if !found || len(raw) == 0 {
-			continue
-		}
-		if matched, handled := rawJSONMatchesFilterClause(raw, clause); handled {
-			if !matched {
-				continue
+		out := make([]internalHit, 0, len(candidateIDs))
+		for start := 0; start < decodeCount; start += indexedFetchChunkSize {
+			end := start + indexedFetchChunkSize
+			if end > decodeCount {
+				end = decodeCount
 			}
-			var m map[string]any
-			if maxDecodeHits <= 0 || len(out) < maxDecodeHits {
-				decoded, dErr := decodeLosslessSourceMap(raw)
+			fetched, fErr := view.FetchDocumentsByID(candidateIDs[start:end], collections.DocumentFetchOptions{})
+			if fErr != nil {
+				return nil, false, false, fErr
+			}
+			if mErr := doccodec.MaterializeFetchResults(col, fetched.Results); mErr != nil {
+				return nil, false, false, mErr
+			}
+			for _, fr := range fetched.Results {
+				if !fr.Found || len(fr.Document) == 0 {
+					continue
+				}
+				decoded, dErr := decodeLosslessSourceMap(fr.Document)
 				if dErr != nil {
 					continue
 				}
-				m = decoded
+				out = append(out, internalHit{
+					Index:  indexName,
+					ID:     string(fr.ID),
+					Score:  1.0,
+					Source: decoded,
+				})
+			}
+		}
+		for _, id := range candidateIDs[decodeCount:] {
+			out = append(out, internalHit{
+				Index: indexName,
+				ID:    string(id),
+				Score: 1.0,
+			})
+		}
+		return out, truncated, true, nil
+	}
+
+	out := make([]internalHit, 0, min(len(candidateIDs), 64))
+	for start := 0; start < len(candidateIDs); start += indexedFetchChunkSize {
+		end := start + indexedFetchChunkSize
+		if end > len(candidateIDs) {
+			end = len(candidateIDs)
+		}
+		fetched, fErr := view.FetchDocumentsByID(candidateIDs[start:end], collections.DocumentFetchOptions{})
+		if fErr != nil {
+			return nil, false, false, fErr
+		}
+		if mErr := doccodec.MaterializeFetchResults(col, fetched.Results); mErr != nil {
+			return nil, false, false, mErr
+		}
+		for _, fr := range fetched.Results {
+			if !fr.Found || len(fr.Document) == 0 {
+				continue
+			}
+			raw := fr.Document
+			if matched, handled := rawJSONMatchesFilterClause(raw, clause); handled {
+				if !matched {
+					continue
+				}
+				var m map[string]any
+				if maxDecodeHits <= 0 || len(out) < maxDecodeHits {
+					decoded, dErr := decodeLosslessSourceMap(raw)
+					if dErr != nil {
+						continue
+					}
+					m = decoded
+				}
+				out = append(out, internalHit{
+					Index:  indexName,
+					ID:     string(fr.ID),
+					Score:  1.0,
+					Source: m,
+				})
+				continue
+			}
+			if !rawJSONMatchesBoolPreFilters(raw, clause) {
+				continue
+			}
+			m, dErr := decodeLosslessSourceMap(raw)
+			if dErr != nil {
+				continue
+			}
+			if !matchesFilterClause(m, clause) {
+				continue
+			}
+			if maxDecodeHits > 0 && len(out) >= maxDecodeHits {
+				m = nil
 			}
 			out = append(out, internalHit{
 				Index:  indexName,
-				ID:     string(id),
+				ID:     string(fr.ID),
 				Score:  1.0,
 				Source: m,
 			})
-			continue
 		}
-		if !rawJSONMatchesBoolPreFilters(raw, clause) {
-			continue
-		}
-		m, dErr := decodeLosslessSourceMap(raw)
-		if dErr != nil {
-			continue
-		}
-		if !matchesFilterClause(m, clause) {
-			continue
-		}
-		if maxDecodeHits > 0 && len(out) >= maxDecodeHits {
-			m = nil
-		}
-		out = append(out, internalHit{
-			Index:  indexName,
-			ID:     string(id),
-			Score:  1.0,
-			Source: m,
-		})
 	}
 	return out, truncated, true, nil
 }
@@ -597,9 +649,10 @@ func buildIndexScanPlan(col *collections.Collection, clause *QueryClause) (index
 				continue
 			}
 			cand := indexScanPlan{
-				indexName: idx.Name,
-				opts:      opts,
-				priority:  3,
+				indexName:    idx.Name,
+				opts:         opts,
+				exactCovered: idx.ValueType != collections.IndexValueDouble && isSingleDrivingClause(clause, drv),
+				priority:     3,
 			}
 			if !found || cand.priority > best.priority {
 				best = cand
@@ -617,14 +670,21 @@ func buildIndexScanPlan(col *collections.Collection, clause *QueryClause) (index
 			var (
 				opts  collections.IndexRangeOptions
 				empty bool
+				exact bool
 			)
 			switch idx.ValueType {
 			case collections.IndexValueInt64:
 				opts, empty, ok = int64RangeOptions(drv.Range)
+				exact = ok
 			case collections.IndexValueDouble:
 				opts, empty, ok = doubleRangeOptions(drv.Range)
+				// Stored JSON decimals round to float64 in double indexes (e.g.
+				// 0.99999999999999999 rounds to 1.0), so double ranges must stay
+				// on the verified path for exact big.Rat comparison.
+				exact = false
 			case collections.IndexValueString:
 				opts, empty, ok = stringRangeOptions(drv.Range)
+				exact = ok
 			default:
 				ok = false
 			}
@@ -639,9 +699,10 @@ func buildIndexScanPlan(col *collections.Collection, clause *QueryClause) (index
 				return indexScanPlan{indexName: idx.Name, empty: true, priority: 4}, true
 			}
 			cand := indexScanPlan{
-				indexName: idx.Name,
-				opts:      opts,
-				priority:  prio,
+				indexName:    idx.Name,
+				opts:         opts,
+				exactCovered: exact && isSingleDrivingClause(clause, drv),
+				priority:     prio,
 			}
 			if !found || cand.priority > best.priority {
 				best = cand
@@ -650,6 +711,31 @@ func buildIndexScanPlan(col *collections.Collection, clause *QueryClause) (index
 		}
 	}
 	return best, found
+}
+
+func isSingleDrivingClause(root, drv *QueryClause) bool {
+	if root == nil || drv == nil {
+		return false
+	}
+	switch root.Kind {
+	case QueryRange, QueryTerm:
+		return root == drv
+	case QueryBool:
+		if root.Bool == nil {
+			return false
+		}
+		if len(root.Bool.Must)+len(root.Bool.Filter) != 1 ||
+			len(root.Bool.MustNot) != 0 ||
+			len(root.Bool.Should) != 0 {
+			return false
+		}
+		if len(root.Bool.Must) == 1 {
+			return root.Bool.Must[0] == drv
+		}
+		return root.Bool.Filter[0] == drv
+	default:
+		return false
+	}
 }
 
 func collectIndexableDriverClauses(c *QueryClause) []*QueryClause {
