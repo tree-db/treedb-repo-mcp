@@ -17,6 +17,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
+	"github.com/snissn/treedb-repo-mcp/internal/traces"
 )
 
 // MultiSyncController is implemented by *daemon.MultiDaemon to expose unified
@@ -39,6 +40,7 @@ type DynamicMultiController interface {
 	RemoveRepo(ctx context.Context, name string, force, deleteData bool) error
 	ControlStore() *telemetry.ControlStore
 	GlobalMemory() *memory.Service
+	TraceStore() *traces.TraceStore
 }
 
 // RepoTarget binds a named repository's Store, Search Engine, Memory Service, and optional SyncController.

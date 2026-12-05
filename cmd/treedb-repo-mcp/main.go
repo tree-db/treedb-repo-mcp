@@ -458,6 +458,7 @@ Commands:
   mcp      Run stdio MCP server (proxies to daemon by default, or use --readonly for direct RO mode; supports --config)
   memory-serve  Run standalone zero-repo Agentic Memory MCP server (stdio or --http)
   agent    Active agent fleet & low-resource push CLI: agent watch|list|send|heartbeat
+  trace-tail  Incrementally tail AGY transcript.jsonl files into OTLP /v1/traces and agent presence heartbeats
   embed-warmup  Pre-download and verify managed local llama-server (Metal GPU on Apple Silicon)
   embed-presets List built-in embedding model presets
   repo     Manage multi-repo registry: repo add <path>, repo remove <name>, repo list
@@ -529,6 +530,8 @@ func main() {
 		err = runMemoryServe(args)
 	case "agent":
 		err = runAgentCommand(args)
+	case "trace-tail":
+		err = runTraceTail(args)
 	case "db":
 		err = runDBCommand(args)
 	case "version", "--version", "-v":

@@ -741,3 +741,70 @@ func decodeQueryFactsParams(data []byte, out *queryFactsParams) error {
 		return err
 	})
 }
+
+type searchTracesParams struct {
+	AgentID   string
+	SessionID string
+	Repo      string
+	Client    string
+	Model     string
+	ToolName  string
+	Status    string
+	Q         string
+	Since     string
+	Limit     int
+}
+
+func decodeSearchTracesParams(data []byte, out *searchTracesParams) error {
+	*out = searchTracesParams{}
+	var scratch []byte
+	return jsoncodec.DecodeObjectStrict(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "agent_id":
+			out.AgentID, err = jsoncodec.String(val, dt, &scratch)
+		case "session_id":
+			out.SessionID, err = jsoncodec.String(val, dt, &scratch)
+		case "repo":
+			out.Repo, err = jsoncodec.String(val, dt, &scratch)
+		case "client":
+			out.Client, err = jsoncodec.String(val, dt, &scratch)
+		case "model":
+			out.Model, err = jsoncodec.String(val, dt, &scratch)
+		case "tool_name":
+			out.ToolName, err = jsoncodec.String(val, dt, &scratch)
+		case "status":
+			out.Status, err = jsoncodec.String(val, dt, &scratch)
+		case "q":
+			out.Q, err = jsoncodec.String(val, dt, &scratch)
+		case "since":
+			out.Since, err = jsoncodec.String(val, dt, &scratch)
+		case "limit":
+			out.Limit, err = jsoncodec.Int(val, dt)
+		}
+		return err
+	})
+}
+
+type getTraceParams struct {
+	TraceID         string
+	IncludePayloads bool
+	MaxPayloadRunes int
+}
+
+func decodeGetTraceParams(data []byte, out *getTraceParams) error {
+	*out = getTraceParams{}
+	var scratch []byte
+	return jsoncodec.DecodeObjectStrict(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "trace_id":
+			out.TraceID, err = jsoncodec.String(val, dt, &scratch)
+		case "include_payloads":
+			out.IncludePayloads, err = jsoncodec.Bool(val, dt)
+		case "max_payload_runes":
+			out.MaxPayloadRunes, err = jsoncodec.Int(val, dt)
+		}
+		return err
+	})
+}

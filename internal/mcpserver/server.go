@@ -17,11 +17,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
 
@@ -34,6 +36,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
+	"github.com/snissn/treedb-repo-mcp/internal/traces"
 )
 
 const (
@@ -83,6 +86,7 @@ type Server struct {
 	coordMu           sync.Mutex
 	coord             *coord.Service
 	coordStore        *store.Store
+	traceStore        *traces.TraceStore
 	ctrl              SyncController
 	multiMode         bool
 	memoryOnly        bool
@@ -2181,6 +2185,90 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		}
 		return jsonToolResult(res)
 
+	case "search_traces":
+		var params searchTracesParams
+		if err := decodeSearchTracesParams(args, &params); err != nil {
+			return errToolResult("invalid arguments for search_traces: " + err.Error())
+		}
+		ts := s.activeTraceStore()
+		if ts == nil {
+			return jsonToolResult(map[string]any{
+				"enabled": false,
+				"message": "trace store is disabled or unavailable",
+				"traces":  []traces.TraceSummary{},
+			})
+		}
+		limit := params.Limit
+		if limit <= 0 {
+			limit = 20
+		}
+		if limit > 100 {
+			limit = 100
+		}
+		sinceNs, err := parseTraceSinceNs(params.Since)
+		if err != nil {
+			return errToolResult("invalid since for search_traces: " + err.Error())
+		}
+		res, err := ts.ListTraces(ctx, traces.ListTracesQuery{
+			AgentID:   params.AgentID,
+			SessionID: params.SessionID,
+			Repo:      params.Repo,
+			Client:    params.Client,
+			Model:     params.Model,
+			ToolName:  params.ToolName,
+			Status:    params.Status,
+			Query:     params.Q,
+			SinceNs:   sinceNs,
+			Limit:     limit,
+		})
+		if err != nil {
+			return errToolResult("search_traces failed: " + err.Error())
+		}
+		return jsonToolResult(res)
+
+	case "get_trace":
+		var params getTraceParams
+		if err := decodeGetTraceParams(args, &params); err != nil {
+			return errToolResult("invalid arguments for get_trace: " + err.Error())
+		}
+		traceID := strings.TrimSpace(params.TraceID)
+		if traceID == "" {
+			return errToolResult("trace_id is required for get_trace")
+		}
+		ts := s.activeTraceStore()
+		if ts == nil {
+			return jsonToolResult(map[string]any{
+				"enabled":  false,
+				"trace_id": traceID,
+				"message":  "trace store is disabled or unavailable",
+			})
+		}
+		var scope *traces.SecurityContext
+		if !params.IncludePayloads {
+			scope = &traces.SecurityContext{RedactPayloads: true}
+		}
+		tree, found, err := ts.GetTraceTree(ctx, traceID, scope)
+		if err != nil {
+			return errToolResult("get_trace failed: " + err.Error())
+		}
+		if !found || tree == nil {
+			return jsonToolResult(map[string]any{
+				"found":    false,
+				"trace_id": traceID,
+			})
+		}
+		if params.IncludePayloads {
+			maxRunes := params.MaxPayloadRunes
+			if maxRunes <= 0 {
+				maxRunes = 2000
+			}
+			if maxRunes > 32000 {
+				maxRunes = 32000
+			}
+			capTraceTreePayloads(tree, maxRunes)
+		}
+		return jsonToolResult(tree)
+
 	case "status":
 		repoName, err := decodeRepoOnly(args)
 		if err != nil {
@@ -3514,6 +3602,40 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 			},
 		},
 		{
+			Name:        "search_traces",
+			Description: "Search recent LLM/agent traces by agent, session, repo, client, model, tool, status, query, or since; returns compact summaries.",
+			Annotations: readOnlyAnn,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"agent_id":   map[string]any{"type": "string"},
+					"session_id": map[string]any{"type": "string"},
+					"repo":       map[string]any{"type": "string"},
+					"client":     map[string]any{"type": "string"},
+					"model":      map[string]any{"type": "string"},
+					"tool_name":  map[string]any{"type": "string"},
+					"status":     map[string]any{"type": "string", "enum": []string{"ok", "error"}},
+					"q":          map[string]any{"type": "string"},
+					"since":      map[string]any{"type": "string", "description": "RFC3339 or relative duration (e.g. 1h, 24h, 7d)."},
+					"limit":      map[string]any{"type": "integer", "description": "Default 20, max 100."},
+				},
+			},
+		},
+		{
+			Name:        "get_trace",
+			Description: "Fetch nested span tree for a trace_id; payloads omitted by default to protect context budget.",
+			Annotations: readOnlyAnn,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"trace_id":          map[string]any{"type": "string"},
+					"include_payloads":  map[string]any{"type": "boolean"},
+					"max_payload_runes": map[string]any{"type": "integer"},
+				},
+				"required": []string{"trace_id"},
+			},
+		},
+		{
 			Name:        "status",
 			Description: "Report HEAD/indexed SHA, sync health, disk, and index counts.",
 			Annotations: readOnlyAnn,
@@ -3553,4 +3675,110 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		return out
 	}
 	return all
+}
+
+// SetTraceStore attaches an explicit TraceStore to the MCP server (used in tests
+// or standalone servers without a DynamicMultiController).
+func (s *Server) SetTraceStore(ts *traces.TraceStore) {
+	if s == nil {
+		return
+	}
+	s.runtimeMu.Lock()
+	s.traceStore = ts
+	s.runtimeMu.Unlock()
+}
+
+func (s *Server) activeTraceStore() *traces.TraceStore {
+	if s == nil {
+		return nil
+	}
+	s.runtimeMu.RLock()
+	ts := s.traceStore
+	s.runtimeMu.RUnlock()
+	if ts != nil {
+		return ts
+	}
+	if s.dynCtrl != nil {
+		return s.dynCtrl.TraceStore()
+	}
+	return nil
+}
+
+func parseTraceSinceNs(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return ts.UnixNano(), nil
+	}
+	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+		return ts.UnixNano(), nil
+	}
+	if strings.HasSuffix(s, "d") || strings.HasSuffix(s, "D") {
+		numStr := strings.TrimSpace(s[:len(s)-1])
+		days, err := strconv.ParseFloat(numStr, 64)
+		if err != nil || days < 0 {
+			return 0, fmt.Errorf("invalid duration %q", raw)
+		}
+		return time.Now().UTC().Add(-time.Duration(days * float64(24*time.Hour))).UnixNano(), nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("want RFC3339 or positive duration like 1h/24h/7d, got %q", raw)
+	}
+	return time.Now().UTC().Add(-d).UnixNano(), nil
+}
+
+func capTraceTreePayloads(tree *traces.TraceTree, maxRunes int) {
+	if tree == nil || maxRunes <= 0 {
+		return
+	}
+	var walk func(nodes []*traces.SpanNode)
+	walk = func(nodes []*traces.SpanNode) {
+		for _, n := range nodes {
+			if n == nil {
+				continue
+			}
+			n.Span.InputText = clipRunes(n.Span.InputText, maxRunes)
+			n.Span.OutputText = clipRunes(n.Span.OutputText, maxRunes)
+			n.Span.ToolArgsJSON = clipRunes(n.Span.ToolArgsJSON, maxRunes)
+			n.Span.ToolResultText = clipRunes(n.Span.ToolResultText, maxRunes)
+			n.Span.ErrorMessage = clipRunes(n.Span.ErrorMessage, maxRunes)
+			n.Span.AttributesJSON = clipRunes(n.Span.AttributesJSON, maxRunes)
+			if len(n.Children) > 0 {
+				walk(n.Children)
+			}
+		}
+	}
+	walk(tree.Roots)
+}
+
+func clipRunes(s string, maxRunes int) string {
+	if s == "" || maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		var b strings.Builder
+		n := 0
+		for _, r := range s {
+			if n >= maxRunes {
+				break
+			}
+			b.WriteRune(r)
+			n++
+		}
+		return b.String()
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if n >= maxRunes-3 {
+			b.WriteString("...")
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
 }
