@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
@@ -459,6 +460,7 @@ type MultiDaemon struct {
 	backfillOrder        []string
 	backfillActive       string
 	backfillRequeueDelay time.Duration
+	embedTelemetry       atomic.Pointer[embedTelemetryTracker]
 
 	storageTrendMu   sync.Mutex
 	lastStorageTrend time.Time
@@ -784,19 +786,44 @@ func (m *MultiDaemon) Close() error {
 	m.aliasToRepos = make(map[string][]*MountedRepo)
 	m.mu.Unlock()
 
-	var errs []error
+	// Phase 1: signal every mounted repo to cancel simultaneously so sync,
+	// backfill, and watch workers begin draining in parallel.
 	for _, r := range repos {
+		if r != nil && r.cancel != nil {
+			r.cancel()
+		}
+	}
+
+	// Phase 2: wait for worker drain and close runtimes concurrently across all
+	// repos while preserving deterministic registry-order error reporting.
+	repoErrs := make([]error, len(repos))
+	var (
+		wg     sync.WaitGroup
+		errsMu sync.Mutex
+	)
+	for i, r := range repos {
 		if r == nil {
 			continue
 		}
-		if r.cancel != nil {
-			r.cancel()
-		}
-		if r.wait != nil {
-			r.wait()
-		}
-		if err := r.closeRuntime(); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", r.Name, err))
+		wg.Add(1)
+		go func(idx int, mr *MountedRepo) {
+			defer wg.Done()
+			if mr.wait != nil {
+				mr.wait()
+			}
+			if err := mr.closeRuntime(); err != nil {
+				errsMu.Lock()
+				repoErrs[idx] = fmt.Errorf("%s: %w", mr.Name, err)
+				errsMu.Unlock()
+			}
+		}(i, r)
+	}
+	wg.Wait()
+
+	var errs []error
+	for _, err := range repoErrs {
+		if err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if m.globalStore != nil {
@@ -1193,17 +1220,23 @@ func (m *MultiDaemon) runBackfillWorker(ctx context.Context) {
 				} else if st.HasEmbedder() && mr.Daemon != nil {
 					m.logf("[%s] starting background GPU embedding backfill", mr.Name)
 					mr.EmbedStatus.SetState("backfilling", "")
+					m.RecordEmbedBackfillStart(mr.Name, "code")
+					var lastDone int
 					err := mr.Daemon.RunEmbeddingBackfill(ctx, func(done, total int) {
+						lastDone = done
 						mr.EmbedStatus.SetProgress(done, total)
+						m.RecordEmbedBackfillProgress(mr.Name, "code", done, total)
 					})
 					if err != nil {
 						if ctx.Err() == nil {
 							m.logf("[%s] background GPU embedding backfill error: %v", mr.Name, err)
 							mr.EmbedStatus.SetState("error", err.Error())
 						}
+						m.RecordEmbedBackfillComplete(mr.Name, "code", lastDone, err)
 					} else {
 						m.logf("[%s] background GPU embedding backfill complete; hybrid/vector search active", mr.Name)
 						mr.EmbedStatus.SetState("ready", "")
+						m.RecordEmbedBackfillComplete(mr.Name, "code", lastDone, nil)
 					}
 				}
 			}

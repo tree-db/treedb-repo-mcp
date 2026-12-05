@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -705,5 +706,68 @@ func TestMultiDaemonRegisterLocalPDFCorpusAndValidation(t *testing.T) {
 		if _, err := md.RegisterRepo(ctx, badReq); err == nil {
 			t.Fatalf("expected RegisterRepo validation error for %s, got nil", name)
 		}
+	}
+}
+
+func TestMultiDaemonCloseParallel(t *testing.T) {
+	const (
+		repoCount = 4
+		sleepDur  = 120 * time.Millisecond
+		maxTotal  = 350 * time.Millisecond
+	)
+
+	var (
+		cancelledCount atomic.Int32
+		waitCount      atomic.Int32
+		sawAllCanceled atomic.Int32
+	)
+
+	repos := make([]*MountedRepo, 0, repoCount)
+	byLower := make(map[string]*MountedRepo, repoCount)
+	for i := 0; i < repoCount; i++ {
+		name := "org/slow-" + string(rune('a'+i))
+		mr := &MountedRepo{
+			Name: name,
+			cancel: func() {
+				cancelledCount.Add(1)
+			},
+			wait: func() {
+				if cancelledCount.Load() == repoCount {
+					sawAllCanceled.Add(1)
+				}
+				time.Sleep(sleepDur)
+				waitCount.Add(1)
+			},
+		}
+		repos = append(repos, mr)
+		byLower[strings.ToLower(name)] = mr
+	}
+
+	md := &MultiDaemon{
+		repos:        repos,
+		byLower:      byLower,
+		aliasToRepos: make(map[string][]*MountedRepo),
+	}
+
+	start := time.Now()
+	if err := md.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	elapsed := time.Since(start)
+
+	if got := cancelledCount.Load(); got != repoCount {
+		t.Fatalf("expected %d cancel calls, got %d", repoCount, got)
+	}
+	if got := waitCount.Load(); got != repoCount {
+		t.Fatalf("expected %d wait calls, got %d", repoCount, got)
+	}
+	if got := sawAllCanceled.Load(); got != repoCount {
+		t.Fatalf("expected all %d repos to be cancelled before any wait started, got %d", repoCount, got)
+	}
+	if elapsed >= maxTotal {
+		t.Fatalf("expected parallel Close() of %d repos (%v each) to finish in <%v, took %v", repoCount, sleepDur, maxTotal, elapsed)
+	}
+	if remaining := md.Repos(); len(remaining) != 0 {
+		t.Fatalf("expected 0 remaining repos after Close, got %d", len(remaining))
 	}
 }

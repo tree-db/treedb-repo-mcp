@@ -1670,6 +1670,16 @@
       max-width: 160px;
     }
   }
+.embed-idle { font-size: 12px; color: var(--muted); }
+.embed-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-top: 8px; }
+.embed-card { border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; background: var(--surface, #fff); }
+.embed-card-title { font-size: 12px; font-weight: 600; margin-bottom: 6px; display: flex; justify-content: space-between; gap: 8px; }
+.embed-progress-row { margin-bottom: 8px; }
+.embed-progress-row:last-child { margin-bottom: 0; }
+.embed-progress-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12px; margin-bottom: 3px; }
+.embed-bar-track { height: 7px; border-radius: 4px; background: rgba(128, 128, 128, 0.18); overflow: hidden; }
+.embed-bar-fill { height: 100%; background: #3435b4; }
+.embed-spark-meta { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 4px; }
 </style>
 </head>
 <body>
@@ -1856,6 +1866,46 @@
         <tbody id="reposBody"></tbody>
       </table>
     </div>
+  </section>
+
+  <section id="embedTelemetrySection">
+    <div class="sec-head">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <h2>GPU Embedding Telemetry</h2>
+        <span id="embedTelemetrySummary" class="embed-idle">Idle · no active GPU embedding backfill</span>
+      </div>
+    </div>
+    <details id="embedTelemetryDetails" class="hidden">
+      <summary class="muted" id="embedTelemetryToggle" style="font-size:12px;cursor:pointer">Show recent GPU embedding runs &amp; throughput</summary>
+      <div id="embedTelemetryBody">
+        <div class="embed-grid">
+          <div class="embed-card" id="embedActiveCard">
+            <div class="embed-card-title"><span>Active Backfills</span><span id="embedActiveCount" class="muted">0 active</span></div>
+            <div id="embedActiveList"></div>
+          </div>
+          <div class="embed-card" id="embedSparkCard">
+            <div class="embed-card-title"><span>Throughput (chunks/sec)</span><span id="embedSparkLatest" class="mono muted">—</span></div>
+            <div id="embedSparkWrap"></div>
+            <div class="embed-spark-meta" id="embedSparkMeta"></div>
+          </div>
+        </div>
+        <div class="table-wrap" id="embedRecentWrap" style="margin-top:10px">
+          <table>
+            <thead>
+              <tr>
+                <th>Repository</th>
+                <th>Stage</th>
+                <th class="num">Chunks</th>
+                <th class="num">Duration</th>
+                <th class="num">Avg chunks/sec</th>
+                <th>Completed</th>
+              </tr>
+            </thead>
+            <tbody id="embedRecentBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </details>
   </section>
 
   <section class="panel" id="computePanel">
@@ -2050,6 +2100,7 @@
           <option value="checkpoint">Checkpoints / Milestones</option>
           <option value="handoff">Session Handoffs</option>
           <option value="lease">Lease Events</option>
+          <option value="embed">GPU Embedding Backfill</option>
         </select>
         <select id="turnFilterStatus" onchange="loadTurns()">
           <option value="">All Statuses</option>
@@ -3647,6 +3698,7 @@ function exportTurnsCSV() {
 function activityTypeBadge(t) {
   if (t === 'handoff') return '<span class="badge b-amber">handoff</span>';
   if (t === 'lease') return '<span class="badge b-blue">lease</span>';
+  if (t === 'embed') return '<span class="badge b-blue">embed</span>';
   return '<span class="badge b-green">checkpoint</span>';
 }
 
@@ -4606,6 +4658,225 @@ function renderStorageTrends(history) {
   ));
 }
 
+function fmtEmbedDuration(ms) {
+  const n = Number(ms || 0);
+  if (n < 1000) return `${Math.max(0, Math.round(n))}ms`;
+  const sec = n / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const totalSec = Math.round(sec);
+  const mins = Math.floor(totalSec / 60);
+  const rem = totalSec % 60;
+  return `${mins}m ${rem}s`;
+}
+
+function buildEmbedThroughputSVG(samples) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const w = 320;
+  const h = 64;
+  const padX = 4;
+  const padY = 6;
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+  svg.setAttribute('width', '100%');
+  svg.setAttribute('height', String(h));
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', 'GPU embedding throughput sparkline');
+
+  const vals = samples.map(s => Math.max(0, Number(s.chunks_per_sec || 0)));
+  const maxVal = Math.max(1, ...vals);
+  const minVal = Math.min(...vals);
+  const span = Math.max(1e-6, maxVal - minVal);
+  const innerW = w - padX * 2;
+  const innerH = h - padY * 2;
+
+  const pts = vals.map((v, i) => {
+    const x = vals.length === 1 ? padX + innerW / 2 : padX + (i / (vals.length - 1)) * innerW;
+    const norm = maxVal === minVal ? 0.5 : (v - minVal) / span;
+    const y = padY + innerH - norm * innerH;
+    return [x.toFixed(1), y.toFixed(1)];
+  });
+
+  if (pts.length >= 2) {
+    const area = document.createElementNS(ns, 'polygon');
+    const areaPts = [[padX, h - padY], ...pts, [padX + innerW, h - padY]].map(p => p.join(',')).join(' ');
+    area.setAttribute('points', areaPts);
+    area.setAttribute('fill', 'rgba(52, 53, 180, 0.12)');
+    svg.appendChild(area);
+
+    const line = document.createElementNS(ns, 'polyline');
+    line.setAttribute('points', pts.map(p => p.join(',')).join(' '));
+    line.setAttribute('fill', 'none');
+    line.setAttribute('stroke', '#3435b4');
+    line.setAttribute('stroke-width', '2');
+    line.setAttribute('stroke-linejoin', 'round');
+    line.setAttribute('stroke-linecap', 'round');
+    svg.appendChild(line);
+  } else if (pts.length === 1) {
+    const dot = document.createElementNS(ns, 'circle');
+    dot.setAttribute('cx', pts[0][0]);
+    dot.setAttribute('cy', pts[0][1]);
+    dot.setAttribute('r', '3');
+    dot.setAttribute('fill', '#3435b4');
+    svg.appendChild(dot);
+  }
+
+  return svg;
+}
+
+function renderEmbeddingTelemetry(telem) {
+  const summaryEl = document.getElementById('embedTelemetrySummary');
+  const detailsEl = document.getElementById('embedTelemetryDetails');
+  const bodyEl = document.getElementById('embedTelemetryBody');
+  const activeCard = document.getElementById('embedActiveCard');
+  const activeCountEl = document.getElementById('embedActiveCount');
+  const activeListEl = document.getElementById('embedActiveList');
+  const sparkCard = document.getElementById('embedSparkCard');
+  const sparkLatestEl = document.getElementById('embedSparkLatest');
+  const sparkWrapEl = document.getElementById('embedSparkWrap');
+  const sparkMetaEl = document.getElementById('embedSparkMeta');
+  const recentWrap = document.getElementById('embedRecentWrap');
+  const recentBody = document.getElementById('embedRecentBody');
+  if (!summaryEl || !bodyEl || !detailsEl) return;
+
+  const active = (telem && Array.isArray(telem.active)) ? telem.active : [];
+  const samples = (telem && Array.isArray(telem.samples)) ? telem.samples : [];
+  const recent = (telem && Array.isArray(telem.recent)) ? telem.recent : [];
+
+  if (active.length === 0 && samples.length === 0 && recent.length === 0) {
+    summaryEl.textContent = 'Idle · no active GPU embedding backfill';
+    detailsEl.classList.add('hidden');
+    detailsEl.open = false;
+    return;
+  }
+
+  detailsEl.classList.remove('hidden');
+  if (active.length > 0) {
+    const totalRate = active.reduce((acc, a) => acc + Number(a.chunks_per_sec || 0), 0);
+    summaryEl.textContent = `${active.length} active backfill(s) · ${totalRate.toFixed(1)} chunks/sec · ${recent.length} recent run(s)`;
+    detailsEl.open = true;
+  } else {
+    summaryEl.textContent = `Idle · ${recent.length} recent completed run(s)`;
+  }
+
+  if (activeCard && activeListEl && activeCountEl) {
+    activeCountEl.textContent = `${active.length} active`;
+    activeListEl.textContent = '';
+    if (active.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'muted';
+      empty.style.fontSize = '12px';
+      empty.textContent = 'No backfill currently running.';
+      activeListEl.appendChild(empty);
+    } else {
+      for (const item of active) {
+        const done = Number(item.chunks_done || 0);
+        const total = Number(item.chunks_total || 0);
+        const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+        const rate = Number(item.chunks_per_sec || 0);
+
+        const row = document.createElement('div');
+        row.className = 'embed-progress-row';
+
+        const head = document.createElement('div');
+        head.className = 'embed-progress-head';
+        const left = document.createElement('span');
+        left.className = 'mono';
+        left.textContent = `${item.repo || '—'} (${item.stage || 'code'})`;
+        const right = document.createElement('span');
+        right.className = 'mono muted';
+        right.textContent = total > 0
+          ? `${done}/${total} (${pct}%) · ${rate.toFixed(1)} c/s · ${fmtEmbedDuration(item.elapsed_ms)}`
+          : `${done} chunks · ${rate.toFixed(1)} c/s · ${fmtEmbedDuration(item.elapsed_ms)}`;
+        head.appendChild(left);
+        head.appendChild(right);
+
+        const track = document.createElement('div');
+        track.className = 'embed-bar-track';
+        const fill = document.createElement('div');
+        fill.className = 'embed-bar-fill';
+        fill.style.width = `${pct}%`;
+        track.appendChild(fill);
+
+        row.appendChild(head);
+        row.appendChild(track);
+        activeListEl.appendChild(row);
+      }
+    }
+  }
+
+  if (sparkCard && sparkWrapEl && sparkMetaEl && sparkLatestEl) {
+    sparkWrapEl.textContent = '';
+    sparkMetaEl.textContent = '';
+    if (samples.length === 0) {
+      sparkLatestEl.textContent = '—';
+      const empty = document.createElement('div');
+      empty.className = 'muted';
+      empty.style.fontSize = '12px';
+      empty.textContent = 'No throughput samples recorded yet.';
+      sparkWrapEl.appendChild(empty);
+    } else {
+      const vals = samples.map(s => Math.max(0, Number(s.chunks_per_sec || 0)));
+      const latest = vals[vals.length - 1];
+      const maxVal = Math.max(...vals);
+      const minVal = Math.min(...vals);
+      sparkLatestEl.textContent = `${latest.toFixed(1)} c/s`;
+      sparkWrapEl.appendChild(buildEmbedThroughputSVG(samples));
+
+      const sMin = document.createElement('span');
+      sMin.textContent = `min ${minVal.toFixed(1)} c/s`;
+      const sMax = document.createElement('span');
+      sMax.textContent = `max ${maxVal.toFixed(1)} c/s`;
+      const sPts = document.createElement('span');
+      sPts.textContent = `${samples.length} pts`;
+      sparkMetaEl.appendChild(sMin);
+      sparkMetaEl.appendChild(sMax);
+      sparkMetaEl.appendChild(sPts);
+    }
+  }
+
+  if (recentWrap && recentBody) {
+    recentWrap.classList.toggle('hidden', recent.length === 0);
+    recentBody.textContent = '';
+    for (const r of recent.slice(0, 10)) {
+      const tr = document.createElement('tr');
+      const tdRepo = document.createElement('td');
+      tdRepo.className = 'mono';
+      tdRepo.textContent = r.repo || '—';
+      const tdStage = document.createElement('td');
+      tdStage.className = 'mono muted';
+      tdStage.textContent = r.stage || 'code';
+      const tdChunks = document.createElement('td');
+      tdChunks.className = 'num mono';
+      tdChunks.textContent = String(Number(r.chunks || 0));
+      const tdDur = document.createElement('td');
+      tdDur.className = 'num mono';
+      tdDur.textContent = fmtEmbedDuration(r.duration_ms);
+      const tdAvg = document.createElement('td');
+      tdAvg.className = 'num mono';
+      tdAvg.textContent = Number(r.avg_chunks_per_sec || 0).toFixed(1);
+      const tdDone = document.createElement('td');
+      tdDone.className = 'mono muted';
+      if (r.error) {
+        const badge = document.createElement('span');
+        badge.className = 'badge b-red';
+        badge.textContent = 'error';
+        badge.title = String(r.error);
+        tdDone.appendChild(badge);
+      } else {
+        tdDone.textContent = relTime(r.completed_at_iso);
+        tdDone.title = r.completed_at_iso || '';
+      }
+      tr.appendChild(tdRepo);
+      tr.appendChild(tdStage);
+      tr.appendChild(tdChunks);
+      tr.appendChild(tdDur);
+      tr.appendChild(tdAvg);
+      tr.appendChild(tdDone);
+      recentBody.appendChild(tr);
+    }
+  }
+}
+
 // --- TreeDB Schema & Index Health ---
 
 async function loadSchemaHealth(forceRefresh) {
@@ -4724,6 +4995,8 @@ function render(data) {
   const qLen = (data.backfill_queue || []).length;
 
   document.getElementById('reposSection').classList.toggle('hidden', standalone);
+  const embedSec = document.getElementById('embedTelemetrySection');
+  if (embedSec) embedSec.classList.toggle('hidden', standalone);
   document.getElementById('eventsSection').classList.toggle('hidden', standalone);
   const navReposEl = document.getElementById('navRepos');
   if (navReposEl) navReposEl.classList.toggle('hidden', standalone);
@@ -4841,6 +5114,7 @@ curl -s "${origin}/api/messages/wait?agent_id=my-agent&timeout_sec=25"`;
   renderStorageCriticalAlert(data.storage_hygiene);
   renderStorageHygieneTable(data.storage_hygiene);
   renderStorageTrends(data.storage_history || []);
+  renderEmbeddingTelemetry(data.embedding_telemetry);
 
   if (!standalone) {
     // Populate Triage Alert Strip (stale/syncing repos, stale leases, urgent messages)
@@ -5255,9 +5529,9 @@ document.addEventListener('keydown', ev => {
 });
 
 const DASHBOARD_VIEW_GROUPS = {
-  all: ['agentsSection', 'computePanel', 'leasesPanel', 'reposSection', 'messagesPanel', 'sessionsSection', 'turnsSection', 'eventsSection', 'memoryPanel', 'storageHygieneSection', 'schemaPanel'],
+  all: ['agentsSection', 'computePanel', 'leasesPanel', 'reposSection', 'embedTelemetrySection', 'messagesPanel', 'sessionsSection', 'turnsSection', 'eventsSection', 'memoryPanel', 'storageHygieneSection', 'schemaPanel'],
   fleet: ['agentsSection', 'computePanel', 'leasesPanel'],
-  repos: ['reposSection', 'storageHygieneSection', 'schemaPanel'],
+  repos: ['reposSection', 'embedTelemetrySection', 'storageHygieneSection', 'schemaPanel'],
   messages: ['messagesPanel'],
   activity: ['sessionsSection', 'turnsSection', 'memoryPanel'],
   tools: ['eventsSection']

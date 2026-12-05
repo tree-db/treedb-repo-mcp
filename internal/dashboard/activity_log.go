@@ -67,6 +67,7 @@ func (h *Handler) handleActivityLog(w http.ResponseWriter, r *http.Request) {
 		checkpointEntries []ActivityLogEntry
 		handoffEntries    []ActivityLogEntry
 		leaseEntries      []ActivityLogEntry
+		embedEntries      []ActivityLogEntry
 	)
 
 	// 1. Task/run checkpoints (agent_turns via TreeDB secondary/range indexes).
@@ -246,16 +247,89 @@ func (h *Handler) handleActivityLog(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 4. GPU embedding backfill lifecycle milestones (start / complete / error).
+	if wantType("embed") && h.md != nil && h.md.ControlStore() != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cs := h.md.ControlStore()
+			qLow := strings.ToLower(textFilter)
+			agentLow := strings.ToLower(agentFilter)
+			toolNames := []string{"embed_backfill_start", "embed_backfill_complete"}
+			switch statusFilter {
+			case "working":
+				toolNames = []string{"embed_backfill_start"}
+			case "done", "failed":
+				toolNames = []string{"embed_backfill_complete"}
+			}
+			eventLimit := limit
+			if statusFilter == "done" && eventLimit < 500 {
+				eventLimit = 500
+			}
+			for _, toolName := range toolNames {
+				evs, err := cs.ListEvents(telemetry.EventFilter{
+					Tool:       toolName,
+					Repo:       repoFilter,
+					AgentID:    agentFilter,
+					Query:      textFilter,
+					ErrorsOnly: statusFilter == "failed",
+					SinceUnix:  sinceUnix,
+					Limit:      eventLimit,
+				})
+				if err != nil {
+					continue
+				}
+				for _, ev := range evs {
+					if agentLow != "" && !strings.Contains(strings.ToLower(ev.AgentID), agentLow) {
+						continue
+					}
+					st := "done"
+					if ev.Tool == "embed_backfill_start" {
+						st = "working"
+					} else if ev.IsError {
+						st = "failed"
+					}
+					if statusFilter != "" && statusFilter != st {
+						continue
+					}
+					summary := ev.QueryPreview
+					if summary == "" {
+						summary = ev.Tool
+					}
+					if qLow != "" {
+						hay := strings.ToLower(ev.Tool + " " + ev.Repo + " " + ev.AgentID + " " + ev.Mode + " " + summary + " " + ev.ErrorMsg)
+						if !strings.Contains(hay, qLow) {
+							continue
+						}
+					}
+					embedEntries = append(embedEntries, ActivityLogEntry{
+						ID:           ev.ID,
+						Type:         "embed",
+						Repo:         ev.Repo,
+						AgentID:      ev.AgentID,
+						Status:       st,
+						Title:        ev.Tool,
+						Summary:      summary,
+						CreatedAt:    ev.CreatedAt,
+						CreatedAtISO: ev.CreatedAtISO,
+					})
+				}
+			}
+		}()
+	}
+
 	wg.Wait()
 	counts := map[string]int{
 		"checkpoint": len(checkpointEntries),
 		"handoff":    len(handoffEntries),
 		"lease":      len(leaseEntries),
+		"embed":      len(embedEntries),
 	}
-	entries := make([]ActivityLogEntry, 0, len(checkpointEntries)+len(handoffEntries)+len(leaseEntries))
+	entries := make([]ActivityLogEntry, 0, len(checkpointEntries)+len(handoffEntries)+len(leaseEntries)+len(embedEntries))
 	entries = append(entries, checkpointEntries...)
 	entries = append(entries, handoffEntries...)
 	entries = append(entries, leaseEntries...)
+	entries = append(entries, embedEntries...)
 
 	sort.SliceStable(entries, func(i, j int) bool {
 		if entries[i].CreatedAt != entries[j].CreatedAt {
