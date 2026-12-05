@@ -500,6 +500,7 @@ func tryIndexedESCustomQuery(
 	col *collections.Collection,
 	indexName string,
 	maxDecodeHits int,
+	exactCountCap int,
 	clause *QueryClause,
 ) ([]internalHit, int, bool, bool, error) {
 	if col == nil || clause == nil || clause.Kind == QueryMatchAll {
@@ -514,31 +515,51 @@ func tryIndexedESCustomQuery(
 	}
 
 	if plan.exactCovered && maxDecodeHits > 0 {
+		countCap := exactCountCap
+		if countCap <= 0 || countCap > maxExactCoveredIndexCountCap {
+			countCap = maxExactCoveredIndexCountCap
+		}
+		if countCap < maxDecodeHits {
+			countCap = maxDecodeHits
+		}
+		// When track_total_hits is false or bounded by an integer cap, preserve
+		// deterministic secondary-index scan order so early termination never
+		// duplicates or omits hits across from/size pages when index order
+		// differs from primary-key ID order.
+		preserveScanOrder := countCap < maxExactCoveredIndexCountCap
+
 		// ScanIndexRange already deduplicates document IDs for multi-key /
-		// AllowArrayValuesInIndex collections. Maintain a fixed-K max-heap of
-		// the lexicographically smallest IDs so topHeap[0] is the largest ID in
+		// AllowArrayValuesInIndex collections. When scanning exhaustively
+		// (preserveScanOrder == false), maintain a fixed-K max-heap of the
+		// lexicographically smallest IDs so topHeap[0] is the largest ID in
 		// the current top-K window; all larger IDs only increment totalCount
 		// with zero allocations.
-		topHeap := make([][]byte, 0, min(maxDecodeHits, 64))
+		selectedIDs := make([][]byte, 0, min(maxDecodeHits, 64))
 		totalCount := 0
 		truncated := false
 
 		scanOpts := plan.opts
 		scanOpts.BorrowIDs = true
 		_, err := col.ScanIndexRange(plan.indexName, scanOpts, func(id []byte) (bool, error) {
-			if totalCount >= maxExactCoveredIndexCountCap {
+			if totalCount >= countCap {
 				truncated = true
 				return false, nil
 			}
 			totalCount++
-			if len(topHeap) < maxDecodeHits {
-				topHeap = append(topHeap, bytes.Clone(id))
-				siftUpMaxBytesHeap(topHeap, len(topHeap)-1)
+			if preserveScanOrder {
+				if len(selectedIDs) < maxDecodeHits {
+					selectedIDs = append(selectedIDs, bytes.Clone(id))
+				}
 				return true, nil
 			}
-			if bytes.Compare(id, topHeap[0]) < 0 {
-				topHeap[0] = append(topHeap[0][:0], id...)
-				siftDownMaxBytesHeap(topHeap, 0)
+			if len(selectedIDs) < maxDecodeHits {
+				selectedIDs = append(selectedIDs, bytes.Clone(id))
+				siftUpMaxBytesHeap(selectedIDs, len(selectedIDs)-1)
+				return true, nil
+			}
+			if bytes.Compare(id, selectedIDs[0]) < 0 {
+				selectedIDs[0] = append(selectedIDs[0][:0], id...)
+				siftDownMaxBytesHeap(selectedIDs, 0)
 			}
 			return true, nil
 		})
@@ -549,9 +570,11 @@ func tryIndexedESCustomQuery(
 			return nil, 0, truncated, true, nil
 		}
 
-		sort.Slice(topHeap, func(i, j int) bool {
-			return bytes.Compare(topHeap[i], topHeap[j]) < 0
-		})
+		if !preserveScanOrder {
+			sort.Slice(selectedIDs, func(i, j int) bool {
+				return bytes.Compare(selectedIDs[i], selectedIDs[j]) < 0
+			})
+		}
 
 		view, err := col.OpenCollectionReadView()
 		if err != nil {
@@ -559,13 +582,13 @@ func tryIndexedESCustomQuery(
 		}
 		defer view.Close()
 
-		out := make([]internalHit, 0, len(topHeap))
-		for start := 0; start < len(topHeap); start += indexedFetchChunkSize {
+		out := make([]internalHit, 0, len(selectedIDs))
+		for start := 0; start < len(selectedIDs); start += indexedFetchChunkSize {
 			end := start + indexedFetchChunkSize
-			if end > len(topHeap) {
-				end = len(topHeap)
+			if end > len(selectedIDs) {
+				end = len(selectedIDs)
 			}
-			fetched, fErr := view.FetchDocumentsByID(topHeap[start:end], collections.DocumentFetchOptions{})
+			fetched, fErr := view.FetchDocumentsByID(selectedIDs[start:end], collections.DocumentFetchOptions{})
 			if fErr != nil {
 				return nil, 0, false, false, fErr
 			}
@@ -580,11 +603,16 @@ func tryIndexedESCustomQuery(
 				if dErr != nil {
 					continue
 				}
+				scanOrd := 0
+				if preserveScanOrder {
+					scanOrd = len(out) + 1
+				}
 				out = append(out, internalHit{
-					Index:  indexName,
-					ID:     string(fr.ID),
-					Score:  1.0,
-					Source: decoded,
+					Index:     indexName,
+					ID:        string(fr.ID),
+					Score:     1.0,
+					ScanOrder: scanOrd,
+					Source:    decoded,
 				})
 			}
 		}

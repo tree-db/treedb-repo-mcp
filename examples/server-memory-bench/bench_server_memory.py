@@ -251,6 +251,55 @@ def dir_size_mib(path: str) -> float:
     return total / (1024.0 * 1024.0)
 
 
+def wal_excl_size_mib(path: str) -> float:
+    """Return recursive on-disk size in MiB excluding wal/ dirs and commitlog files."""
+    if not os.path.exists(path):
+        return 0.0
+    if os.path.isfile(path):
+        return os.path.getsize(path) / (1024.0 * 1024.0)
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        rel = os.path.relpath(root, path)
+        dir_parts = [] if rel == "." else rel.replace("\\", "/").split("/")
+        if any(part.lower() == "wal" for part in dir_parts):
+            continue
+        for fname in files:
+            low = fname.lower()
+            if "commitlog" in low or low.startswith("commit-"):
+                continue
+            fpath = os.path.join(root, fname)
+            try:
+                total += os.path.getsize(fpath)
+            except OSError:
+                pass
+    return total / (1024.0 * 1024.0)
+
+
+def resolve_compact_mode(flag_val: str, scale: int) -> str:
+    if flag_val == "auto":
+        return "maintain" if scale <= 250_000 else "storage"
+    return flag_val
+
+
+def run_treedb_compact(
+    treedb_bin: str,
+    storage_path: str,
+    compact_mode: str,
+    timeout_sec: float,
+) -> dict[str, Any]:
+    cmd = [treedb_bin, "db", "compact", "--db", storage_path, "--json"]
+    if compact_mode == "maintain":
+        cmd.append("--maintain")
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=max(300.0, timeout_sec * 2.0),
+        check=True,
+    )
+    return json.loads(proc.stdout)
+
+
 def percentile(samples: list[float], pct: float) -> float:
     if not samples:
         return 0.0
@@ -400,6 +449,7 @@ def run_single_server(
 
         rss_mib = process_tree_rss_mib(client.proc.pid)
         disk_mib = dir_size_mib(storage_path)
+        disk_wal_excl_mib = wal_excl_size_mib(storage_path)
 
         correctness_ok = (search_hits == len(indices)) and (open_hits == len(indices))
         return {
@@ -415,6 +465,9 @@ def run_single_server(
             "open_p95_ms": round(percentile(open_ms, 95), 3),
             "rss_mib": round(rss_mib, 2),
             "disk_mib": round(disk_mib, 2),
+            "disk_wal_excl_mib": round(disk_wal_excl_mib, 2),
+            "disk_compacted_mib": None,
+            "compact_sec": None,
             "search_hits": f"{search_hits}/{len(indices)}",
             "open_hits": f"{open_hits}/{len(indices)}",
             "correctness_ok": correctness_ok,
@@ -440,12 +493,15 @@ def format_markdown_table(results: list[dict[str, Any]]) -> str:
         "search_nodes p50 / p95",
         "open_nodes p50 / p95",
         "RSS (MiB)",
-        "Disk (MiB)",
+        "Disk (Uncompacted)",
+        "Disk (WAL-Excl)",
+        "Disk (Compacted)",
+        "Compact Time",
         "Correctness",
     ]
     lines = [
         "| " + " | ".join(headers) + " |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|---|",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for r in results:
         scale_str = f"{r['scale']:,}"
@@ -453,7 +509,7 @@ def format_markdown_table(results: list[dict[str, Any]]) -> str:
         if r["status"] != "ok":
             status_cell = f"TIMEOUT (>{int(r.get('timeout_sec', 0))}s)" if r["status"] == "timeout" else f"ERROR ({r.get('error', 'failed')})"
             lines.append(
-                f"| {scale_str} | {srv} | {status_cell} | — | — | — | — | — | — |"
+                f"| {scale_str} | {srv} | {status_cell} | — | — | — | — | — | — | — | — | — |"
             )
             continue
         bulk_s = f"{r['bulk_sec']:.2f} s"
@@ -461,10 +517,15 @@ def format_markdown_table(results: list[dict[str, Any]]) -> str:
         search_s = f"{r['search_p50_ms']:.2f} / {r['search_p95_ms']:.2f} ms"
         open_s = f"{r['open_p50_ms']:.2f} / {r['open_p95_ms']:.2f} ms"
         rss_s = f"{r['rss_mib']:.1f}"
-        disk_s = f"{r['disk_mib']:.2f}"
+        disk_s = f"{r['disk_mib']:.2f} MiB"
+        wal_excl_s = f"{r.get('disk_wal_excl_mib', r['disk_mib']):.2f} MiB"
+        comp_mib = r.get("disk_compacted_mib")
+        comp_s = f"{comp_mib:.2f} MiB" if comp_mib is not None else "—"
+        comp_sec = r.get("compact_sec")
+        comp_time_s = f"{comp_sec:.2f} s" if comp_sec is not None else "—"
         corr_s = f"PASS ({r['search_hits']}, {r['open_hits']})" if r["correctness_ok"] else f"FAIL ({r['search_hits']}, {r['open_hits']})"
         lines.append(
-            f"| {scale_str} | {srv} | {bulk_s} | {add_s} | {search_s} | {open_s} | {rss_s} | {disk_s} | {corr_s} |"
+            f"| {scale_str} | {srv} | {bulk_s} | {add_s} | {search_s} | {open_s} | {rss_s} | {disk_s} | {wal_excl_s} | {comp_s} | {comp_time_s} | {corr_s} |"
         )
     return "\n".join(lines)
 
@@ -478,6 +539,12 @@ def main() -> int:
     parser.add_argument("--ops", type=int, default=50, help="Number of ops for add_observations/search_nodes/open_nodes")
     parser.add_argument("--scale-timeout", type=float, default=90.0, help="Per-server per-scale timeout in seconds")
     parser.add_argument("--skip-official", action="store_true", help="Skip @modelcontextprotocol/server-memory")
+    parser.add_argument(
+        "--compact-mode",
+        choices=("auto", "maintain", "storage", "off"),
+        default="auto",
+        help="TreeDB post-close compaction mode: auto (maintain <=250k, storage >250k), maintain, storage, or off",
+    )
     parser.add_argument("--json-out", default="", help="Optional path to write raw JSON results")
     args = parser.parse_args()
 
@@ -522,12 +589,27 @@ def main() -> int:
         )
         results.append(tdb_res)
         if tdb_res["status"] == "ok":
+            compact_mode = resolve_compact_mode(args.compact_mode, scale)
+            if compact_mode != "off":
+                try:
+                    c_data = run_treedb_compact(args.treedb_bin, tdb_dir, compact_mode, args.scale_timeout)
+                    after = c_data.get("after", {})
+                    tdb_res["disk_compacted_mib"] = round(after.get("total_bytes", 0) / (1024.0 * 1024.0), 2)
+                    tdb_res["disk_compacted_wal_excl_mib"] = round(after.get("wal_excluded_bytes", 0) / (1024.0 * 1024.0), 2)
+                    tdb_res["compact_sec"] = round(c_data.get("elapsed_ms", 0.0) / 1000.0, 3)
+                    tdb_res["compact_mode"] = c_data.get("mode", compact_mode)
+                except Exception as exc:
+                    print(f"     [warn] db compact ({compact_mode}) failed: {exc}", file=sys.stderr, flush=True)
+            comp_str = ""
+            if tdb_res.get("disk_compacted_mib") is not None:
+                comp_str = f"  compacted={tdb_res['disk_compacted_mib']:.2f}MiB ({tdb_res['compact_sec']:.2f}s)"
             print(
                 f"     bulk={tdb_res['bulk_sec']:.2f}s  "
                 f"add_obs={tdb_res['add_obs_p50_ms']:.2f}/{tdb_res['add_obs_p95_ms']:.2f}ms  "
                 f"search={tdb_res['search_p50_ms']:.2f}/{tdb_res['search_p95_ms']:.2f}ms  "
                 f"open={tdb_res['open_p50_ms']:.2f}/{tdb_res['open_p95_ms']:.2f}ms  "
                 f"rss={tdb_res['rss_mib']:.1f}MiB  disk={tdb_res['disk_mib']:.2f}MiB  "
+                f"wal_excl={tdb_res['disk_wal_excl_mib']:.2f}MiB{comp_str}  "
                 f"ok={tdb_res['correctness_ok']}",
                 flush=True,
             )

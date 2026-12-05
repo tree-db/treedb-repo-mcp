@@ -841,3 +841,134 @@ func TestDBMigrateFormat_DiskSize(t *testing.T) {
 		repoSum.AfterBytes, float64(repoSum.AfterBytes)/(1024*1024),
 		repoSum.SavedBytes, repoSum.SavedPct)
 }
+
+func TestMeasureDBDiskBreakdown(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]int{
+		"maindb/index.db":                  1000,
+		"maindb/leaf_vlog/value-0001.log":  2000,
+		"maindb/value_vlog/value-0001.log": 3000,
+		"maindb/wal/commit-0001.log":       400,
+		"maindb/commitlog-0002.log":        100,
+		"column_assets/col/seg-0001.bin":   500,
+		"durability_profile.json":          50,
+	}
+	for rel, sz := range files {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, bytes.Repeat([]byte("a"), sz), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	got := measureDBDiskBreakdown(root)
+	if got.IndexDBBytes != 1000 {
+		t.Fatalf("IndexDBBytes=%d want 1000", got.IndexDBBytes)
+	}
+	if got.LeafVlogBytes != 2000 {
+		t.Fatalf("LeafVlogBytes=%d want 2000", got.LeafVlogBytes)
+	}
+	if got.ValueVlogBytes != 3000 {
+		t.Fatalf("ValueVlogBytes=%d want 3000", got.ValueVlogBytes)
+	}
+	if got.WALBytes != 500 {
+		t.Fatalf("WALBytes=%d want 500", got.WALBytes)
+	}
+	if got.ColumnAssetsBytes != 500 {
+		t.Fatalf("ColumnAssetsBytes=%d want 500", got.ColumnAssetsBytes)
+	}
+	if got.OtherBytes != 50 {
+		t.Fatalf("OtherBytes=%d want 50", got.OtherBytes)
+	}
+	if got.TotalBytes != 7050 {
+		t.Fatalf("TotalBytes=%d want 7050", got.TotalBytes)
+	}
+	if got.WALExcludedBytes != 6550 {
+		t.Fatalf("WALExcludedBytes=%d want 6550", got.WALExcludedBytes)
+	}
+}
+
+func TestDBCompact_JSONHumanAndMaintain(t *testing.T) {
+	ctx := context.Background()
+	cfg, dbDir := seedMigrationRepoFixture(t, false)
+
+	// 1. JSON mode via parent DataDir resolution.
+	var jsonOut, jsonErr bytes.Buffer
+	if err := execDBCompact([]string{"--db", cfg.DataDir, "--json"}, &jsonOut, &jsonErr); err != nil {
+		t.Fatalf("db compact --json: %v (stderr=%s)", err, jsonErr.String())
+	}
+	var sum dbCompactSummary
+	if err := json.Unmarshal(jsonOut.Bytes(), &sum); err != nil {
+		t.Fatalf("unmarshal db compact json: %v (raw=%s)", err, jsonOut.String())
+	}
+	if sum.Mode != "compact-storage" {
+		t.Fatalf("mode=%q want compact-storage", sum.Mode)
+	}
+	if sum.Before.TotalBytes <= 0 || sum.After.TotalBytes <= 0 {
+		t.Fatalf("expected positive before/after bytes: %+v", sum)
+	}
+	if actualAfter := dirSizeBytes(dbDir); sum.After.TotalBytes != actualAfter {
+		t.Fatalf("after.total_bytes=%d want actual disk bytes %d", sum.After.TotalBytes, actualAfter)
+	}
+	if sum.After.WALExcludedBytes != sum.After.TotalBytes-sum.After.WALBytes {
+		t.Fatalf("wal_excluded_bytes mismatch: %+v", sum.After)
+	}
+	bucketSum := sum.After.IndexDBBytes + sum.After.LeafVlogBytes + sum.After.ValueVlogBytes +
+		sum.After.WALBytes + sum.After.ColumnAssetsBytes + sum.After.OtherBytes
+	if bucketSum != sum.After.TotalBytes {
+		t.Fatalf("bucket sum=%d != total_bytes=%d (%+v)", bucketSum, sum.After.TotalBytes, sum.After)
+	}
+	if sum.SavedBytes != sum.Before.TotalBytes-sum.After.TotalBytes {
+		t.Fatalf("saved_bytes=%d want %d", sum.SavedBytes, sum.Before.TotalBytes-sum.After.TotalBytes)
+	}
+	if sum.ElapsedMs < 0 {
+		t.Fatalf("elapsed_ms=%v want >= 0", sum.ElapsedMs)
+	}
+
+	// 2. Human-readable mode via direct dbDir.
+	var humanOut, humanErr bytes.Buffer
+	if err := execDBCompact([]string{"--db", dbDir}, &humanOut, &humanErr); err != nil {
+		t.Fatalf("db compact human: %v (stderr=%s)", err, humanErr.String())
+	}
+	humanText := humanOut.String()
+	for _, want := range []string{"TreeDB Compact (compact-storage):", "Total", "WAL-Excluded", "index.db", "leaf_vlog", "value_vlog"} {
+		if !strings.Contains(humanText, want) {
+			t.Fatalf("human output missing %q:\n%s", want, humanText)
+		}
+	}
+
+	// 3. --maintain mode with --json.
+	var maintOut, maintErr bytes.Buffer
+	if err := execDBCompact([]string{"--db", dbDir, "--maintain", "--json"}, &maintOut, &maintErr); err != nil {
+		t.Fatalf("db compact --maintain --json: %v (stderr=%s)", err, maintErr.String())
+	}
+	var maintSum dbCompactSummary
+	if err := json.Unmarshal(maintOut.Bytes(), &maintSum); err != nil {
+		t.Fatalf("unmarshal maintain json: %v (raw=%s)", err, maintOut.String())
+	}
+	if maintSum.Mode != "maintain" {
+		t.Fatalf("mode=%q want maintain", maintSum.Mode)
+	}
+	if actualAfter := dirSizeBytes(dbDir); maintSum.After.TotalBytes != actualAfter {
+		t.Fatalf("maintain after.total_bytes=%d want %d", maintSum.After.TotalBytes, actualAfter)
+	}
+
+	// 4. Verify DB still opens cleanly and returns search hits after compaction.
+	stAfter, err := store.Open(cfg, true)
+	if err != nil {
+		t.Fatalf("reopen after db compact: %v", err)
+	}
+	defer stAfter.Close()
+	eng := search.NewEngine(stAfter)
+	if res, err := eng.SearchCode(ctx, search.CodeOptions{Query: "WaveguideSolver", TopK: 5}); err != nil || len(res.Hits) == 0 {
+		t.Fatalf("post-compact SearchCode failed: hits=%d err=%v", len(res.Hits), err)
+	}
+
+	// 5. Reject empty / non-TreeDB directory.
+	var badOut, badErr bytes.Buffer
+	if err := execDBCompact([]string{"--db", t.TempDir()}, &badOut, &badErr); err == nil {
+		t.Fatalf("expected non-TreeDB dir to fail")
+	}
+}

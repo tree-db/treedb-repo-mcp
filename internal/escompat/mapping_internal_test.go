@@ -220,7 +220,7 @@ func TestTryIndexedESCustomQueryExactCoveredFixedKHeap(t *testing.T) {
 		t.Fatalf("parseSearchRequest: %v", err)
 	}
 
-	hits, totalOverride, truncated, handled, err := tryIndexedESCustomQuery(col, "es_heap_test", 10, req.Query)
+	hits, totalOverride, truncated, handled, err := tryIndexedESCustomQuery(col, "es_heap_test", 10, maxExactCoveredIndexCountCap, req.Query)
 	if err != nil {
 		t.Fatalf("tryIndexedESCustomQuery: %v", err)
 	}

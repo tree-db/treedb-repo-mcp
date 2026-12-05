@@ -136,8 +136,9 @@ if [[ "${WITH_OPENSEARCH}" == "1" ]]; then
   fi
 fi
 
+RESULTS_JSON="${WORK_DIR}/bench_results.json"
 echo "[3/4] Running PUT /<index> mappings, /_bulk ingest (${DOCS} docs), and /_search latency (${QUERIES} queries x 3 patterns)..."
-python3 - "${TREEDB_URL}" "${ES_URL}" "${DOCS}" "${QUERIES}" "${SERVER_PID}" "${DATA_DIR}" "${OS_CONTAINER}" <<'PY'
+python3 - "${TREEDB_URL}" "${ES_URL}" "${DOCS}" "${QUERIES}" "${SERVER_PID}" "${DATA_DIR}" "${OS_CONTAINER}" "${RESULTS_JSON}" <<'PY'
 import json
 import os
 import statistics
@@ -146,7 +147,7 @@ import sys
 import time
 import urllib.request
 
-treedb_url, es_url, docs_n, queries_n, pid_str, data_dir, os_container = (
+treedb_url, es_url, docs_n, queries_n, pid_str, data_dir, os_container, results_json_path = (
     sys.argv[1],
     sys.argv[2],
     int(sys.argv[3]),
@@ -154,6 +155,7 @@ treedb_url, es_url, docs_n, queries_n, pid_str, data_dir, os_container = (
     sys.argv[5],
     sys.argv[6],
     sys.argv[7],
+    sys.argv[8],
 )
 
 CATEGORIES = ["payments", "storage", "auth", "search", "telemetry"]
@@ -234,6 +236,22 @@ def dir_mib(path: str) -> float:
                 total += os.path.getsize(p)
     return total / (1024.0 * 1024.0)
 
+def wal_excl_mib(path: str) -> float:
+    total = 0
+    for root, _, files in os.walk(path):
+        rel = os.path.relpath(root, path)
+        dir_parts = [] if rel == "." else rel.replace("\\", "/").split("/")
+        if any(part.lower() == "wal" for part in dir_parts):
+            continue
+        for f in files:
+            low = f.lower()
+            if "commitlog" in low or low.startswith("commit-"):
+                continue
+            p = os.path.join(root, f)
+            if os.path.isfile(p):
+                total += os.path.getsize(p)
+    return total / (1024.0 * 1024.0)
+
 def bench_target(label: str, base_url: str, pid: int | None, storage_dir: str | None, container: str = ""):
     index_name = f"es_bench_incidents_{int(time.time())}_{os.getpid()}"
     mapping_bytes = json.dumps(INDEX_MAPPING).encode("utf-8")
@@ -256,6 +274,7 @@ def bench_target(label: str, base_url: str, pid: int | None, storage_dir: str | 
     try:
         # Refresh if external ES/OpenSearch
         disk_mib_val = dir_mib(storage_dir) if storage_dir else None
+        wal_excl_mib_val = wal_excl_mib(storage_dir) if storage_dir else None
         if pid is None:
             try:
                 urllib.request.urlopen(
@@ -269,6 +288,7 @@ def bench_target(label: str, base_url: str, pid: int | None, storage_dir: str | 
                 sz = stats.get("indices", {}).get(index_name, {}).get("total", {}).get("store", {}).get("size_in_bytes")
                 if isinstance(sz, (int, float)):
                     disk_mib_val = sz / (1024.0 * 1024.0)
+                    wal_excl_mib_val = disk_mib_val
             except Exception:
                 pass
 
@@ -336,6 +356,7 @@ def bench_target(label: str, base_url: str, pid: int | None, storage_dir: str | 
             "ingest_sec": ingest_sec,
             "rss_mib": rss_val,
             "disk_mib": disk_mib_val,
+            "disk_wal_excl_mib": wal_excl_mib_val,
             "latencies": latencies,
             "hits": hits_seen,
             "totals": totals_seen,
@@ -355,15 +376,50 @@ if es_url:
     os_label = "OpenSearch 2.19.0 (Docker)" if os_container else "External ES/OpenSearch"
     results.append(bench_target(os_label, es_url.rstrip("/"), None, None, os_container))
 
+with open(results_json_path, "w", encoding="utf-8") as fh:
+    json.dump({"docs": docs_n, "results": results}, fh)
+PY
+
+if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then
+  kill -TERM "${SERVER_PID}" 2>/dev/null || true
+  wait "${SERVER_PID}" 2>/dev/null || true
+  SERVER_PID=""
+fi
+
+COMPACT_JSON="${WORK_DIR}/compact.json"
+"${BIN}" db compact --db "${DATA_DIR}" --json > "${COMPACT_JSON}"
+
+python3 - "${RESULTS_JSON}" "${COMPACT_JSON}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    compact = json.load(fh)
+
+docs_n = data["docs"]
+results = data["results"]
+
+if results:
+    after = compact.get("after", {})
+    results[0]["disk_compacted_mib"] = after.get("total_bytes", 0) / (1024.0 * 1024.0)
+    results[0]["disk_compacted_wal_excl_mib"] = after.get("wal_excluded_bytes", 0) / (1024.0 * 1024.0)
+    results[0]["compact_sec"] = compact.get("elapsed_ms", 0.0) / 1000.0
+
 print("\n[4/4] Benchmark Summary")
 print("=" * 86)
 for res in results:
     print(f"Target: {res['label']}")
-    print(f"  Bulk Ingest : {docs_n} docs in {res['ingest_sec']:.3f}s ({res['ingest_docs_per_sec']:,.0f} docs/s)")
-    if res["rss_mib"] is not None:
-        print(f"  Process RSS : {res['rss_mib']:.1f} MiB")
-    if res["disk_mib"] is not None:
-        print(f"  On-Disk Dir : {res['disk_mib']:.2f} MiB")
+    print(f"  Bulk Ingest        : {docs_n} docs in {res['ingest_sec']:.3f}s ({res['ingest_docs_per_sec']:,.0f} docs/s)")
+    if res.get("rss_mib") is not None:
+        print(f"  Process RSS        : {res['rss_mib']:.1f} MiB")
+    if res.get("disk_mib") is not None:
+        print(f"  Disk (Uncompacted) : {res['disk_mib']:.2f} MiB")
+    if res.get("disk_wal_excl_mib") is not None:
+        print(f"  Disk (WAL-Excl)    : {res['disk_wal_excl_mib']:.2f} MiB")
+    if res.get("disk_compacted_mib") is not None:
+        print(f"  Disk (Compacted)   : {res['disk_compacted_mib']:.2f} MiB (compact time: {res['compact_sec']:.2f}s)")
     for name, (p50, p95) in res["latencies"].items():
         print(f"  /_search [{name:12s}]: p50={p50:6.2f} ms | p95={p95:6.2f} ms | hits={res['hits'][name]} (total={res['totals'][name]})")
     print("-" * 86)

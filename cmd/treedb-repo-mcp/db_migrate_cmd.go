@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -434,14 +435,37 @@ type dbMigrateSummary struct {
 	CollectionFormatsAfter  map[string]string `json:"collection_formats_after,omitempty"`
 }
 
+type dbDiskBreakdown struct {
+	TotalBytes        int64 `json:"total_bytes"`
+	WALExcludedBytes  int64 `json:"wal_excluded_bytes"`
+	IndexDBBytes      int64 `json:"index_db_bytes"`
+	LeafVlogBytes     int64 `json:"leaf_vlog_bytes"`
+	ValueVlogBytes    int64 `json:"value_vlog_bytes"`
+	WALBytes          int64 `json:"wal_bytes"`
+	ColumnAssetsBytes int64 `json:"column_assets_bytes"`
+	OtherBytes        int64 `json:"other_bytes"`
+}
+
+type dbCompactSummary struct {
+	DBDir      string          `json:"db_dir"`
+	Mode       string          `json:"mode"`
+	Before     dbDiskBreakdown `json:"before"`
+	After      dbDiskBreakdown `json:"after"`
+	SavedBytes int64           `json:"saved_bytes"`
+	SavedPct   float64         `json:"saved_pct"`
+	ElapsedMs  float64         `json:"elapsed_ms"`
+}
+
 func runDBCommand(args []string) error {
 	if len(args) == 0 {
 		dbUsage(os.Stderr)
-		return errors.New("db subcommand required (export-jsonl, import-jsonl, migrate-format)")
+		return errors.New("db subcommand required (compact, export-jsonl, import-jsonl, migrate-format)")
 	}
 	sub := args[0]
 	subArgs := args[1:]
 	switch sub {
+	case "compact":
+		return execDBCompact(subArgs, os.Stdout, os.Stderr)
 	case "export-jsonl":
 		return execDBExportJSONL(subArgs, os.Stdout, os.Stderr)
 	case "import-jsonl":
@@ -453,7 +477,7 @@ func runDBCommand(args []string) error {
 		return nil
 	default:
 		dbUsage(os.Stderr)
-		return fmt.Errorf("unknown db subcommand %q (want export-jsonl, import-jsonl, or migrate-format)", sub)
+		return fmt.Errorf("unknown db subcommand %q (want compact, export-jsonl, import-jsonl, or migrate-format)", sub)
 	}
 }
 
@@ -462,11 +486,14 @@ func dbUsage(w io.Writer) {
   treedb-repo-mcp db <subcommand> [flags]
 
 Subcommands:
+  compact         Compact TreeDB storage (or full text+storage maintain) and report disk breakdown
   export-jsonl    Export TreeDB collections to a checksummed JSONL stream (.zst/.gz/.jsonl)
   import-jsonl    Import a JSONL stream into a TreeDB database (optionally converting document format)
   migrate-format  Safely export, stage-import, verify, and atomically swap a TreeDB database in place
 
 Examples:
+  treedb-repo-mcp db compact --db /path/to/data-dir --json
+  treedb-repo-mcp db compact --db /path/to/data-dir --maintain
   treedb-repo-mcp db export-jsonl --db /path/to/control.db --out /tmp/control.jsonl.zst --compression zstd
   treedb-repo-mcp db import-jsonl --db /path/to/new.db --in /tmp/control.jsonl.zst --target-format template-v1
   treedb-repo-mcp db migrate-format --db /path/to/control.db --target-format template-v1
@@ -1433,4 +1460,209 @@ func dirSizeBytes(dir string) int64 {
 		return nil
 	})
 	return total
+}
+
+func hasDirSegment(parts []string, want string) bool {
+	for _, p := range parts {
+		if strings.EqualFold(p, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func measureDBDiskBreakdown(dir string) dbDiskBreakdown {
+	var b dbDiskBreakdown
+	_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info == nil || info.IsDir() {
+			return nil
+		}
+		sz := info.Size()
+		b.TotalBytes += sz
+		rel, rErr := filepath.Rel(dir, path)
+		if rErr != nil {
+			b.OtherBytes += sz
+			return nil
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		dirParts := parts[:len(parts)-1]
+		base := info.Name()
+		lowBase := strings.ToLower(base)
+
+		switch {
+		case hasDirSegment(dirParts, "wal") || strings.Contains(lowBase, "commitlog") || strings.HasPrefix(lowBase, "commit-"):
+			b.WALBytes += sz
+		case hasDirSegment(dirParts, "leaf_vlog"):
+			b.LeafVlogBytes += sz
+		case hasDirSegment(dirParts, "value_vlog"):
+			b.ValueVlogBytes += sz
+		case hasDirSegment(dirParts, "column_assets"):
+			b.ColumnAssetsBytes += sz
+		case lowBase == "index.db":
+			b.IndexDBBytes += sz
+		default:
+			b.OtherBytes += sz
+		}
+		return nil
+	})
+	b.WALExcludedBytes = b.TotalBytes - b.WALBytes
+	return b
+}
+
+func formatMiB(n int64) string {
+	return fmt.Sprintf("%.2f MiB", float64(n)/(1024.0*1024.0))
+}
+
+func settleDBCompactLeafGenerations(ctx context.Context, backend *backenddb.DB, storage *backenddb.CompactStorageStats) error {
+	if backend == nil || storage == nil {
+		return nil
+	}
+	if storage.RemainingDebt.LeafGCGenerations == 0 &&
+		storage.RemainingDebt.LeafGCBytes == 0 &&
+		storage.LeafGenerationGC.GenerationsRetiring == 0 {
+		return nil
+	}
+	if _, err := backend.LeafGenerationGC(ctx, backenddb.LeafGenerationGCOptions{
+		ConvergeFallback:           true,
+		DetachSealedCurrentWriters: true,
+	}); err != nil {
+		return fmt.Errorf("settle retiring leaf generations: %w", err)
+	}
+	return nil
+}
+
+func execDBCompact(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("db compact", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	dbPath := fs.String("db", "", "TreeDB directory (or parent store/control dir containing treedb/ or db/)")
+	maintain := fs.Bool("maintain", false, "Run full text-index maintenance + storage compaction instead of storage-only compaction")
+	asJSON := fs.Bool("json", false, "Emit machine-readable JSON summary")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	srcDir, err := resolveTreeDBDir(*dbPath, true)
+	if err != nil {
+		return err
+	}
+	if !looksLikeTreeDBDir(srcDir) {
+		return fmt.Errorf("directory %q does not look like a TreeDB database", srcDir)
+	}
+
+	before := measureDBDiskBreakdown(srcDir)
+	mode := "compact-storage"
+	if *maintain {
+		mode = "maintain"
+	}
+
+	start := time.Now()
+	if err := func() error {
+		ctx := context.Background()
+		profile := detectPersistedProfile(srcDir)
+		backend, cleanup, openErr := openTreeDBRW(srcDir, profile)
+		if openErr != nil {
+			return fmt.Errorf("open db %q: %w", srcDir, openErr)
+		}
+		mgr := collections.NewCollectionManager(backend)
+
+		compactOpts := collections.CompactStorageOptions{
+			Mode:                               backenddb.CompactStorageFull,
+			LeafPackForce:                      false,
+			LeafPackMinExpectedReclaimBytes:    64 << 10,
+			LeafPackMinExpectedReclaimRatioPPM: 250_000,
+		}
+
+		var opErr error
+		if *maintain {
+			if flushErr := mgr.FlushAll(); flushErr != nil {
+				opErr = flushErr
+			} else {
+				mStats, mErr := mgr.MaintainTextIndexes(ctx, collections.TextIndexMaintenanceOptions{
+					Force:                             true,
+					RunStorageCompaction:              true,
+					RunStorageCompactionOnStorageDebt: true,
+					StorageCompactionOptions:          compactOpts,
+				})
+				if mErr != nil {
+					opErr = mErr
+				} else if mStats.StorageCompacted && mStats.StorageCompaction != nil {
+					opErr = settleDBCompactLeafGenerations(ctx, backend, &mStats.StorageCompaction.Storage)
+				} else {
+					res, cErr := mgr.CompactStorage(ctx, compactOpts)
+					if cErr != nil {
+						opErr = cErr
+					} else {
+						opErr = settleDBCompactLeafGenerations(ctx, backend, &res.Storage)
+					}
+				}
+			}
+		} else {
+			if flushErr := mgr.FlushAll(); flushErr != nil {
+				opErr = flushErr
+			} else {
+				res, cErr := mgr.CompactStorage(ctx, compactOpts)
+				if cErr != nil {
+					opErr = cErr
+				} else {
+					opErr = settleDBCompactLeafGenerations(ctx, backend, &res.Storage)
+				}
+			}
+		}
+
+		closeErr := errors.Join(mgr.Close(), cleanup())
+		if opErr != nil {
+			return opErr
+		}
+		return closeErr
+	}(); err != nil {
+		return err
+	}
+	elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+
+	after := measureDBDiskBreakdown(srcDir)
+	savedBytes := before.TotalBytes - after.TotalBytes
+	var savedPct float64
+	if before.TotalBytes > 0 {
+		savedPct = float64(savedBytes) * 100.0 / float64(before.TotalBytes)
+	}
+
+	summary := dbCompactSummary{
+		DBDir:      srcDir,
+		Mode:       mode,
+		Before:     before,
+		After:      after,
+		SavedBytes: savedBytes,
+		SavedPct:   savedPct,
+		ElapsedMs:  elapsedMs,
+	}
+
+	if *asJSON {
+		b, err := jsoncodec.MarshalIndent(summary, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(stdout, string(b))
+		return err
+	}
+
+	fmt.Fprintf(stdout, "TreeDB Compact (%s): %s\n", summary.Mode, summary.DBDir)
+	fmt.Fprintf(stdout, "  Elapsed      : %.1f ms\n", summary.ElapsedMs)
+	fmt.Fprintf(stdout, "  Total        : %s -> %s (saved %s, %.1f%%)\n",
+		formatMiB(summary.Before.TotalBytes), formatMiB(summary.After.TotalBytes), formatMiB(summary.SavedBytes), summary.SavedPct)
+	fmt.Fprintf(stdout, "  WAL-Excluded : %s -> %s\n",
+		formatMiB(summary.Before.WALExcludedBytes), formatMiB(summary.After.WALExcludedBytes))
+	fmt.Fprintf(stdout, "  index.db     : %s -> %s\n",
+		formatMiB(summary.Before.IndexDBBytes), formatMiB(summary.After.IndexDBBytes))
+	fmt.Fprintf(stdout, "  leaf_vlog    : %s -> %s\n",
+		formatMiB(summary.Before.LeafVlogBytes), formatMiB(summary.After.LeafVlogBytes))
+	fmt.Fprintf(stdout, "  value_vlog   : %s -> %s\n",
+		formatMiB(summary.Before.ValueVlogBytes), formatMiB(summary.After.ValueVlogBytes))
+	fmt.Fprintf(stdout, "  wal          : %s -> %s\n",
+		formatMiB(summary.Before.WALBytes), formatMiB(summary.After.WALBytes))
+	fmt.Fprintf(stdout, "  column_assets: %s -> %s\n",
+		formatMiB(summary.Before.ColumnAssetsBytes), formatMiB(summary.After.ColumnAssetsBytes))
+	fmt.Fprintf(stdout, "  other        : %s -> %s\n",
+		formatMiB(summary.Before.OtherBytes), formatMiB(summary.After.OtherBytes))
+	return nil
 }

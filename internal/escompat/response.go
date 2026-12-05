@@ -126,12 +126,13 @@ type esHit struct {
 // internalHit is an intermediate search hit before _source / fields / highlight
 // projection and from/size pagination.
 type internalHit struct {
-	Index   string
-	ID      string
-	Score   float64
-	Source  map[string]any
-	Passage string
-	Snippet string
+	Index     string
+	ID        string
+	Score     float64
+	ScanOrder int
+	Source    map[string]any
+	Passage   string
+	Snippet   string
 }
 
 // SourceFilter controls _source filtering in ES search responses.

@@ -450,6 +450,9 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request, rawIndex 
 		if allHits[i].Index != allHits[j].Index {
 			return allHits[i].Index < allHits[j].Index
 		}
+		if allHits[i].ScanOrder > 0 && allHits[j].ScanOrder > 0 && allHits[i].ScanOrder != allHits[j].ScanOrder {
+			return allHits[i].ScanOrder < allHits[j].ScanOrder
+		}
 		return allHits[i].ID < allHits[j].ID
 	})
 
@@ -561,9 +564,11 @@ func executeSearchAcrossTargets(
 	minNeeded int,
 	respMode string,
 ) ([]internalHit, int, bool, error) {
+	exactCountCap := req.effectiveExactCountCap(minNeeded)
+
 	// Case 1: top-level rank.rrf with both query and knn -> execute both and RRF fuse.
 	if req.RankRRF && req.Query != nil && req.KNN != nil {
-		lexHits, _, lexTrunc, err := executeClauseAcrossTargets(ctx, st, eng, targets, req.Query, "lexical", fetchK, minNeeded, respMode, true)
+		lexHits, _, lexTrunc, err := executeClauseAcrossTargets(ctx, st, eng, targets, req.Query, "lexical", fetchK, minNeeded, exactCountCap, respMode, true)
 		if err != nil {
 			return nil, 0, false, err
 		}
@@ -606,7 +611,7 @@ func executeSearchAcrossTargets(
 				if st.HasEmbedder() && len(hc.Queries) == 1 {
 					subMode = "hybrid"
 				}
-				lh, _, lt, err := executeClauseAcrossTargets(ctx, st, eng, targets, sub, subMode, fetchK, minNeeded, respMode, true)
+				lh, _, lt, err := executeClauseAcrossTargets(ctx, st, eng, targets, sub, subMode, fetchK, minNeeded, exactCountCap, respMode, true)
 				if err != nil {
 					return nil, 0, false, err
 				}
@@ -624,10 +629,10 @@ func executeSearchAcrossTargets(
 				hits, trunc, err := executeKNNAcrossTargets(ctx, st, eng, targets, hc.Queries[0].KNN, fetchK, minNeeded, respMode)
 				return hits, 0, trunc, err
 			}
-			return executeClauseAcrossTargets(ctx, st, eng, targets, hc.Queries[0], mode, fetchK, minNeeded, respMode, false)
+			return executeClauseAcrossTargets(ctx, st, eng, targets, hc.Queries[0], mode, fetchK, minNeeded, exactCountCap, respMode, false)
 		}
 		synthetic := &QueryClause{Kind: QueryMatch, Query: hc.Query, Operator: "or"}
-		return executeClauseAcrossTargets(ctx, st, eng, targets, synthetic, mode, fetchK, minNeeded, respMode, false)
+		return executeClauseAcrossTargets(ctx, st, eng, targets, synthetic, mode, fetchK, minNeeded, exactCountCap, respMode, false)
 	}
 
 	// Case 4: top-level rank.rrf with query only -> Mode: "hybrid" when embedder enabled.
@@ -642,7 +647,7 @@ func executeSearchAcrossTargets(
 		return hits, 0, trunc, err
 	}
 
-	return executeClauseAcrossTargets(ctx, st, eng, targets, req.Query, mode, fetchK, minNeeded, respMode, false)
+	return executeClauseAcrossTargets(ctx, st, eng, targets, req.Query, mode, fetchK, minNeeded, exactCountCap, respMode, false)
 }
 
 func fuseRRF(lists [][]internalHit, k int) []internalHit {
@@ -897,6 +902,7 @@ func executeClauseAcrossTargets(
 	mode string,
 	fetchK int,
 	minNeeded int,
+	exactCountCap int,
 	respMode string,
 	retainAllSources bool,
 ) ([]internalHit, int, bool, error) {
@@ -905,7 +911,7 @@ func executeClauseAcrossTargets(
 	totalOverride := 0
 	retain := retainAllSources || len(targets) > 1
 	for _, t := range targets {
-		hits, targetTotal, trunc, err := executeClauseOnTarget(ctx, st, eng, t, clause, mode, fetchK, minNeeded, respMode, retain)
+		hits, targetTotal, trunc, err := executeClauseOnTarget(ctx, st, eng, t, clause, mode, fetchK, minNeeded, exactCountCap, respMode, retain)
 		if err != nil {
 			return nil, 0, false, err
 		}
@@ -1094,6 +1100,7 @@ func executeClauseOnTarget(
 	mode string,
 	fetchK int,
 	minNeeded int,
+	exactCountCap int,
 	respMode string,
 	retainAllSources bool,
 ) ([]internalHit, int, bool, error) {
@@ -1104,7 +1111,7 @@ func executeClauseOnTarget(
 			maxDecode = 0
 		}
 		if t.Kind == "es_custom" && t.Col != nil && clause != nil && clause.Kind != QueryMatchAll {
-			if hits, totalOverride, trunc, handled, err := tryIndexedESCustomQuery(t.Col, t.Name, maxDecode, clause); err != nil {
+			if hits, totalOverride, trunc, handled, err := tryIndexedESCustomQuery(t.Col, t.Name, maxDecode, exactCountCap, clause); err != nil {
 				return nil, 0, false, err
 			} else if handled {
 				return hits, totalOverride, trunc, nil

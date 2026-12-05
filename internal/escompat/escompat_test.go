@@ -1724,6 +1724,166 @@ func TestMatchFilterSinglePassScoreOnly(t *testing.T) {
 	}
 }
 
+func TestTrackTotalHitsExactCoveredRange(t *testing.T) {
+	st, eng, cfg := setupTestRepoStore(t, false)
+	h := escompat.NewHandler(escompat.Options{Config: cfg, Store: st, Engine: eng})
+
+	const idxName = "es_track_total_hits"
+	recCreate, respCreate := doJSONReq(t, h, http.MethodPut, "/"+idxName, `{
+		"mappings": {
+			"properties": {
+				"val": {"type": "integer"}
+			}
+		}
+	}`)
+	if recCreate.Code != http.StatusOK || respCreate["acknowledged"] != true {
+		t.Fatalf("PUT /%s failed: status=%d body=%s", idxName, recCreate.Code, recCreate.Body.String())
+	}
+
+	var b strings.Builder
+	for i := 0; i < 200; i++ {
+		fmt.Fprintf(&b, "{\"index\":{\"_index\":%q,\"_id\":\"doc_%04d\"}}\n", idxName, i)
+		fmt.Fprintf(&b, "{\"val\":%d}\n", 50)
+	}
+	recB, respB := doJSONReq(t, h, http.MethodPost, "/_bulk", b.String())
+	if recB.Code != http.StatusOK || respB["errors"] != false {
+		t.Fatalf("bulk failed: status=%d body=%s", recB.Code, recB.Body.String())
+	}
+
+	cases := []struct {
+		name         string
+		body         string
+		wantTotal    int
+		wantRelation string
+		wantHits     int
+	}{
+		{
+			name:         "omitted_default_exact",
+			body:         `{"size":10,"query":{"range":{"val":{"gte":40,"lte":60}}}}`,
+			wantTotal:    200,
+			wantRelation: "eq",
+			wantHits:     10,
+		},
+		{
+			name:         "true_exact",
+			body:         `{"size":10,"track_total_hits":true,"query":{"range":{"val":{"gte":40,"lte":60}}}}`,
+			wantTotal:    200,
+			wantRelation: "eq",
+			wantHits:     10,
+		},
+		{
+			name:         "false_early_stop",
+			body:         `{"size":10,"track_total_hits":false,"query":{"range":{"val":{"gte":40,"lte":60}}}}`,
+			wantTotal:    10,
+			wantRelation: "gte",
+			wantHits:     10,
+		},
+		{
+			name:         "int_cap_25",
+			body:         `{"size":10,"track_total_hits":25,"query":{"range":{"val":{"gte":40,"lte":60}}}}`,
+			wantTotal:    25,
+			wantRelation: "gte",
+			wantHits:     10,
+		},
+		{
+			name:         "int_cap_below_size",
+			body:         `{"size":10,"track_total_hits":5,"query":{"range":{"val":{"gte":40,"lte":60}}}}`,
+			wantTotal:    10,
+			wantRelation: "gte",
+			wantHits:     10,
+		},
+		{
+			name:         "int_cap_above_total",
+			body:         `{"size":10,"track_total_hits":500,"query":{"range":{"val":{"gte":40,"lte":60}}}}`,
+			wantTotal:    200,
+			wantRelation: "eq",
+			wantHits:     10,
+		},
+		{
+			name:         "false_with_pagination",
+			body:         `{"from":5,"size":10,"track_total_hits":false,"query":{"range":{"val":{"gte":40,"lte":60}}}}`,
+			wantTotal:    15,
+			wantRelation: "gte",
+			wantHits:     10,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, resp := doJSONReq(t, h, http.MethodPost, "/"+idxName+"/_search", tc.body)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("search failed: status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			tot := resp["hits"].(map[string]any)["total"].(map[string]any)
+			gotTotal := int(tot["value"].(float64))
+			gotRel := tot["relation"].(string)
+			gotHits := len(extractHits(resp))
+			if gotTotal != tc.wantTotal || gotRel != tc.wantRelation || gotHits != tc.wantHits {
+				t.Fatalf("got total=%d (%s) hits=%d, want total=%d (%s) hits=%d",
+					gotTotal, gotRel, gotHits, tc.wantTotal, tc.wantRelation, tc.wantHits)
+			}
+		})
+	}
+
+	// Invalid track_total_hits values must return HTTP 400.
+	for _, badBody := range []string{
+		`{"size":10,"track_total_hits":-1,"query":{"match_all":{}}}`,
+		`{"size":10,"track_total_hits":"yes","query":{"match_all":{}}}`,
+	} {
+		rec, _ := doJSONReq(t, h, http.MethodPost, "/"+idxName+"/_search", badBody)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected HTTP 400 for %s, got %d (%s)", badBody, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Regression: pagination with track_total_hits:false must preserve
+	// deterministic index scan order when field values are not ordered like
+	// document IDs (no duplicate or omitted hits across pages).
+	const pageIdx = "es_track_total_hits_page_order"
+	recPC, respPC := doJSONReq(t, h, http.MethodPut, "/"+pageIdx, `{
+		"mappings": {"properties": {"val": {"type": "integer"}}}
+	}`)
+	if recPC.Code != http.StatusOK || respPC["acknowledged"] != true {
+		t.Fatalf("PUT /%s failed: status=%d body=%s", pageIdx, recPC.Code, recPC.Body.String())
+	}
+	pageBulk := strings.Join([]string{
+		`{"index":{"_index":"` + pageIdx + `","_id":"a"}}`,
+		`{"val":100}`,
+		`{"index":{"_index":"` + pageIdx + `","_id":"b"}}`,
+		`{"val":1}`,
+		`{"index":{"_index":"` + pageIdx + `","_id":"c"}}`,
+		`{"val":50}`,
+		"",
+	}, "\n")
+	recPB, respPB := doJSONReq(t, h, http.MethodPost, "/_bulk", pageBulk)
+	if recPB.Code != http.StatusOK || respPB["errors"] != false {
+		t.Fatalf("bulk failed: status=%d body=%s", recPB.Code, recPB.Body.String())
+	}
+	wantPages := []struct {
+		from     int
+		wantID   string
+		wantTot  int
+		wantRel  string
+	}{
+		{from: 0, wantID: "b", wantTot: 1, wantRel: "gte"},
+		{from: 1, wantID: "c", wantTot: 2, wantRel: "gte"},
+		{from: 2, wantID: "a", wantTot: 3, wantRel: "eq"},
+	}
+	for _, wp := range wantPages {
+		body := fmt.Sprintf(`{"from":%d,"size":1,"track_total_hits":false,"query":{"range":{"val":{"gte":1,"lte":100}}}}`, wp.from)
+		recP, respP := doJSONReq(t, h, http.MethodPost, "/"+pageIdx+"/_search", body)
+		if recP.Code != http.StatusOK {
+			t.Fatalf("page from=%d failed: status=%d body=%s", wp.from, recP.Code, recP.Body.String())
+		}
+		hitsP := extractHits(respP)
+		totP := respP["hits"].(map[string]any)["total"].(map[string]any)
+		if len(hitsP) != 1 || hitsP[0]["_id"] != wp.wantID || int(totP["value"].(float64)) != wp.wantTot || totP["relation"] != wp.wantRel {
+			t.Fatalf("page from=%d got hits=%+v total=%+v, want id=%q total=%d (%s)",
+				wp.from, hitsP, totP, wp.wantID, wp.wantTot, wp.wantRel)
+		}
+	}
+}
+
 func containsString(ss []string, want string) bool {
 	for _, s := range ss {
 		if s == want {

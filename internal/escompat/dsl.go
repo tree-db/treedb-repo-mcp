@@ -120,17 +120,41 @@ type QueryClause struct {
 
 // SearchRequest represents a parsed and validated ES /_search request.
 type SearchRequest struct {
-	Query     *QueryClause
-	KNN       *KNNClause
-	RankRRF   bool
-	RRFK      int
-	From      int
-	Size      int
-	SizeSet   bool
-	Source    SourceFilter
-	Fields    []string
-	Highlight HighlightConfig
-	Explain   bool
+	Query               *QueryClause
+	KNN                 *KNNClause
+	RankRRF             bool
+	RRFK                int
+	From                int
+	Size                int
+	SizeSet             bool
+	TrackTotalHitsSet   bool
+	TrackTotalHitsExact bool
+	TrackTotalHitsCap   int
+	Source              SourceFilter
+	Fields              []string
+	Highlight           HighlightConfig
+	Explain             bool
+}
+
+// effectiveExactCountCap returns the maximum number of matching documents to
+// count on exact-covered index scans. Omitted or true preserves the full
+// maxExactCoveredIndexCountCap (5M); false caps at maxDecodeHits (from+size);
+// a positive integer N caps at max(N, maxDecodeHits).
+func (r *SearchRequest) effectiveExactCountCap(maxDecodeHits int) int {
+	if r == nil || !r.TrackTotalHitsSet || r.TrackTotalHitsExact {
+		return maxExactCoveredIndexCountCap
+	}
+	capVal := r.TrackTotalHitsCap
+	if maxDecodeHits > capVal {
+		capVal = maxDecodeHits
+	}
+	if capVal < 1 {
+		capVal = 1
+	}
+	if capVal > maxExactCoveredIndexCountCap {
+		capVal = maxExactCoveredIndexCountCap
+	}
+	return capVal
 }
 
 // parseSearchRequest decodes and validates an ES /_search JSON body using
@@ -239,7 +263,30 @@ func parseSearchRequest(body []byte) (*SearchRequest, error) {
 				return fmt.Errorf("invalid explain: %w", err)
 			}
 			req.Explain = b
-		case "track_total_hits", "timeout":
+		case "track_total_hits":
+			switch dt {
+			case jsonparser.Null:
+				// Treat null as omitted.
+			case jsonparser.Boolean:
+				b, err := jsoncodec.Bool(val, dt)
+				if err != nil {
+					return fmt.Errorf("invalid track_total_hits: %w", err)
+				}
+				req.TrackTotalHitsSet = true
+				req.TrackTotalHitsExact = b
+				req.TrackTotalHitsCap = 0
+			case jsonparser.Number:
+				n, err := jsoncodec.Int(val, dt)
+				if err != nil || n < 0 {
+					return fmt.Errorf("invalid track_total_hits: must be boolean or non-negative integer")
+				}
+				req.TrackTotalHitsSet = true
+				req.TrackTotalHitsExact = false
+				req.TrackTotalHitsCap = n
+			default:
+				return fmt.Errorf("invalid track_total_hits: expected boolean or non-negative integer")
+			}
+		case "timeout":
 			// Accepted harmlessly.
 			_ = scratch
 		default:
