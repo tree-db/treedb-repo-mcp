@@ -49,13 +49,15 @@
     font-feature-settings: "kern" 1;
     font-kerning: normal;
     -webkit-font-smoothing: antialiased;
+    overflow-x: clip;
   }
   body {
     margin: 0;
     padding: 0;
     background: var(--bg);
     color: var(--text-body);
-    overflow-x: hidden;
+    overflow-x: clip;
+    max-width: 100%;
   }
   h1, h2, h3, h4, strong { color: var(--ink); }
   :focus-visible {
@@ -735,6 +737,7 @@
   .agent-card.is-inactive-card { border-left-color: #71717a; background: rgba(247, 247, 234, 0.6); }
   .ac-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 3px; }
   .ac-name {
+    display: block;
     font-family: var(--mono);
     font-size: 13px;
     font-weight: 700;
@@ -760,7 +763,7 @@
     line-height: 1.44;
     margin-bottom: 6px;
     white-space: pre-wrap;
-    overflow-wrap: break-word;
+    overflow-wrap: anywhere;
   }
   .ac-summary.is-empty { color: var(--muted); font-style: italic; }
   .ac-structured { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
@@ -810,7 +813,7 @@
   .ac-cache { color: var(--green); font-weight: 700; }
   .ac-cache.mid { color: var(--blue); }
   .ac-cache.low { color: var(--amber); }
-  .ac-actions { display: inline-flex; gap: 5px; flex-shrink: 0; flex-wrap: wrap; }
+  .ac-actions { display: inline-flex; gap: 5px; flex-shrink: 1; flex-wrap: wrap; max-width: 100%; }
   .ac-actions button { padding: 3px 8px; font-size: 12px; }
   .ac-sub-live {
     margin: 6px 0 7px;
@@ -951,7 +954,7 @@
     font-size: 11.5px;
     color: var(--text-body);
     white-space: pre-wrap;
-    word-break: break-word;
+    overflow-wrap: anywhere;
   }
   .trace-filters {
     display: flex;
@@ -1135,6 +1138,28 @@
   }
   .hidden { display: none !important; }
   .view-hidden { display: none !important; }
+  .tab-short, .btn-short, .title-short { display: none; }
+
+  /* Universal flex/grid shrink safety so long tokens never blow out narrow viewports */
+  main, main > section, .panel, .repo-lane, .agent-card, .session-card,
+  .session-card > div, .trend-card, .compose-box, .kpis, .kpi,
+  .triage-banner, .critical-alert-banner, .inactive-drawer, .partition-bar,
+  .ac-top, .ac-top > span, .ac-foot, .ac-foot > span, .sec-head, .panel-head,
+  .filters, .trace-waterfall, .trace-split {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .agent-card { overflow-x: clip; overflow-wrap: anywhere; }
+  .agent-card > * { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  .ac-top > span:first-child { min-width: 0; overflow: hidden; }
+  .ac-tags > * { max-width: 100%; overflow-wrap: anywhere; }
+  .ac-sub-done > summary { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .is-inactive-card .ac-name, .is-inactive-card .ac-branch { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .is-inactive-card .ac-foot { overflow: hidden; }
+  .session-summary, .session-meta, .ac-display-name, .ac-name, .ac-agent-sub,
+  .ac-summary, .ac-field-val, .critical-alert-banner, .triage-banner {
+    overflow-wrap: anywhere;
+  }
 
   @media (max-width: 960px) {
     .scope-row {
@@ -1157,14 +1182,493 @@
       font-size: 12.5px;
     }
   }
-  @media (max-width: 820px) {
-    .brand h1 { white-space: normal; font-size: 15px; }
-    .swimlanes { padding: 10px 0 0; }
-    .analytics-grid, .trend-grid, .sessions, .inactive-grid { grid-template-columns: 1fr; }
-    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .nav-links { gap: 4px 10px; }
-    .scope-controls select, .filters select, .filters input { max-width: 100%; }
-    .ac-branch { max-width: 100%; }
+
+  /* Deep Mobile Layout & Card-Table Transformation (<= 768px) */
+  @media (max-width: 768px) {
+    :root {
+      --gutter: 12px;
+      --shadow-card: 2px 2px 0 0 #0b0b0b;
+      --shadow-sm: 1.5px 1.5px 0 0 #0b0b0b;
+    }
+
+    /* Compact 2-Row Mobile Header (target <= 76px) */
+    header {
+      padding: 7px var(--gutter);
+    }
+    .header-inner {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 4px 8px;
+    }
+    .brand {
+      gap: 8px;
+      min-width: 0;
+    }
+    .brand svg {
+      width: 24px;
+      height: 24px;
+    }
+    .brand h1 {
+      font-size: 14.5px;
+      line-height: 1.2;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .brand .sub {
+      font-size: 11px;
+      margin-top: 1px;
+    }
+    .controls {
+      gap: 5px;
+      flex-wrap: nowrap;
+      justify-content: flex-end;
+    }
+    .controls #lastUpdated {
+      display: none;
+    }
+    .controls button {
+      padding: 7px 10px;
+      font-size: 12px;
+      min-height: 34px;
+    }
+    .btn-full, .title-full { display: none; }
+    .btn-short, .title-short { display: inline; }
+
+    /* Compact Scope Strip (scrolls away) + Sticky-Only 44px Tab Bar */
+    .scope-bar, .scope-inner, .scope-row {
+      display: contents;
+    }
+    .scope-controls {
+      display: flex;
+      flex-wrap: nowrap;
+      align-items: center;
+      gap: 6px;
+      padding: 4px var(--gutter);
+      width: 100%;
+      background: var(--bg-secondary);
+      border-bottom: 1px solid var(--border);
+    }
+    .scope-label {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+    #globalRepo {
+      flex: 1 1 0;
+      min-width: 0;
+      min-height: 32px;
+      font-size: 12.5px;
+      padding: 3px 6px;
+    }
+    #globalWindow {
+      flex: 0 0 auto;
+      width: auto;
+      min-height: 32px;
+      font-size: 12.5px;
+      padding: 3px 6px;
+    }
+    .scope-controls button.sm {
+      flex: 0 0 auto;
+      min-height: 32px;
+      padding: 3px 8px;
+      font-size: 12px;
+    }
+    #scopeMsg {
+      display: none;
+    }
+    .view-tabs {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      display: flex;
+      flex-wrap: nowrap;
+      width: 100%;
+      padding: 0 var(--gutter);
+      background: var(--bg-secondary);
+      border-bottom: 1.5px solid var(--border-ink);
+      overflow-x: visible;
+      gap: 0;
+    }
+    .tab-full { display: none; }
+    .tab-short { display: inline; }
+    .view-tab {
+      flex: 1 1 auto;
+      min-width: 0;
+      min-height: 44px;
+      padding: 10px 4px 9px;
+      font-size: 12.5px;
+      text-align: center;
+      white-space: nowrap;
+    }
+
+    /* Main Workspace & Alerts */
+    main {
+      padding: 12px var(--gutter) 36px;
+    }
+    main > section {
+      margin-bottom: 18px;
+      scroll-margin-top: 108px;
+    }
+    .critical-alert-banner {
+      padding: 8px 10px;
+      margin-bottom: 10px;
+      font-size: 12px;
+    }
+    .critical-alert-banner .alert-title {
+      font-size: 12.5px;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .critical-alert-banner .alert-list {
+      font-size: 11px;
+      margin-left: 14px;
+    }
+    .triage-banner {
+      padding: 8px 10px;
+      margin-bottom: 10px;
+      font-size: 12px;
+      gap: 6px;
+    }
+    .triage-items {
+      gap: 6px 10px;
+    }
+
+    /* 2-Column Mobile KPI Ribbon (shown on Fleet & All; hidden on focused secondary tabs to eliminate scroll bloat) */
+    .kpis {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      margin-bottom: 14px;
+    }
+    body[data-active-view="repos"] .kpis,
+    body[data-active-view="messages"] .kpis,
+    body[data-active-view="activity"] .kpis,
+    body[data-active-view="tools"] .kpis {
+      display: none;
+    }
+    .kpi {
+      padding: 8px 10px;
+    }
+    .kpi:nth-child(2n) {
+      border-right: none;
+    }
+    .kpi:nth-last-child(-n+2) {
+      border-bottom: none;
+    }
+    .kpi .val {
+      font-size: 18px;
+    }
+
+    /* Single-Column Grids with minmax(0, 1fr) Containment */
+    .analytics-grid, .trend-grid, .sessions, .inactive-grid {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 10px;
+    }
+    .swimlanes {
+      padding: 10px 0 0;
+      gap: 10px;
+    }
+    .repo-lane-head {
+      padding: 8px 10px;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .repo-lane-body {
+      padding: 8px;
+    }
+    .agent-card {
+      padding: 9px 10px;
+    }
+    .ac-top {
+      flex-wrap: wrap;
+      gap: 4px 8px;
+    }
+    .ac-branch {
+      max-width: 100%;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .ac-field-row {
+      flex-direction: column;
+      gap: 4px;
+      padding: 6px 8px;
+    }
+    .ac-field-label {
+      min-width: 0;
+    }
+    .ac-foot {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 8px;
+    }
+    .ac-actions {
+      width: 100%;
+      gap: 6px;
+    }
+    .ac-actions button {
+      min-height: 34px;
+      padding: 4px 9px;
+      font-size: 12px;
+    }
+    .session-card {
+      padding: 10px 12px;
+    }
+    .session-top {
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .session-meta.trunc {
+      white-space: normal;
+      overflow: visible;
+      text-overflow: clip;
+    }
+
+    /* Structured Mobile Filter & Compose Grids */
+    .sec-head, .panel-head {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+    }
+    .sec-head h2, .panel-head h2 {
+      font-size: 15px;
+      line-height: 1.3;
+    }
+    .filters, .form-inline, .trace-filters {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 7px;
+      width: 100%;
+    }
+    .filters > input[type="text"],
+    .form-inline > input[type="text"],
+    .filters > .muted,
+    .filters > .mono {
+      grid-column: 1 / -1;
+    }
+    .filters select, .filters input, .filters button,
+    .form-inline select, .form-inline input, .form-inline button,
+    .trace-filters select, .trace-filters input, .trace-filters button,
+    .compose-row select, .compose-row input, .compose-row button {
+      width: 100% !important;
+      min-width: 0 !important;
+      max-width: 100%;
+      min-height: 38px;
+      font-size: 13px;
+    }
+    .filters label, .form-inline label {
+      min-height: 38px;
+      padding: 0 4px;
+    }
+    .filters input[type="checkbox"], .form-inline input[type="checkbox"] {
+      width: 16px !important;
+      min-height: 16px;
+      height: 16px;
+      flex-shrink: 0;
+    }
+    .compose-box {
+      padding: 10px;
+      gap: 7px;
+    }
+    .compose-row {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 7px;
+      width: 100%;
+    }
+    .compose-row > .badge,
+    .compose-row > input[id$="Body"],
+    .compose-row > input[id$="Subject"],
+    .compose-row > input[id$="Paths"],
+    .compose-row > input[id$="Path"],
+    .compose-row > input[id$="Summary"],
+    .compose-row > button[type="submit"] {
+      grid-column: 1 / -1;
+    }
+
+    /* Messages Quick Targets: compact single-row horizontal scroll instead of 250px vertical pill wall */
+    #msgQuickTargets {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      gap: 6px;
+      padding-bottom: 4px;
+      margin-bottom: 2px;
+      max-width: 100%;
+    }
+    #msgQuickTargets .agent-pill {
+      flex-shrink: 0;
+      min-height: 34px;
+    }
+
+    /* Tool Calls Sub-Tabs: clean 2-column grid */
+    .tab-bar {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .tab-btn {
+      width: 100%;
+      min-height: 38px;
+      padding: 6px 8px;
+      font-size: 12px;
+      text-align: center;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #toolBreakdownStrip {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      gap: 6px;
+      padding-bottom: 4px;
+    }
+    #toolBreakdownStrip .tool-chip {
+      flex-shrink: 0;
+      white-space: nowrap;
+      min-height: 32px;
+      font-size: 11px;
+      padding: 4px 8px;
+    }
+
+    /* Trace Waterfall: single-column stacked rows on mobile */
+    .wf-row {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 4px;
+      padding: 6px;
+    }
+    .wf-meta {
+      text-align: left;
+    }
+
+    /* Responsive Stacked Card-Tables: Clean Vertical Field Stack (Zero Column Collisions & Zero Sideways Scroll) */
+    .table-wrap {
+      overflow-x: visible;
+      border: none;
+      box-shadow: none;
+      background: transparent;
+      border-radius: 0;
+    }
+    .table-wrap table,
+    .table-wrap tbody {
+      display: block;
+      width: 100%;
+      min-width: 0;
+    }
+    .table-wrap thead,
+    .table-wrap colgroup {
+      display: none;
+    }
+    .table-wrap tbody tr {
+      display: block;
+      width: 100%;
+      background: var(--card);
+      border: 1.5px solid var(--border-ink);
+      border-radius: 9px;
+      box-shadow: var(--shadow-card);
+      padding: 8px 11px;
+      margin-bottom: 8px;
+    }
+    .table-wrap tbody tr:last-child {
+      margin-bottom: 0;
+    }
+    .table-wrap tbody tr:nth-child(even) td,
+    .table-wrap tbody tr:hover td {
+      background: transparent;
+    }
+    .table-wrap tbody td {
+      display: block;
+      width: 100%;
+      min-width: 0;
+      padding: 4px 0;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      white-space: normal !important;
+      overflow-wrap: anywhere;
+      font-size: 13px;
+      line-height: 1.38;
+    }
+    .table-wrap tbody td:first-child {
+      padding-top: 0;
+    }
+    .table-wrap tbody td:last-child {
+      border-bottom: none;
+      padding-bottom: 0;
+    }
+    .table-wrap tbody td::before {
+      content: attr(data-label);
+      display: block;
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--accent-secondary);
+      line-height: 1.25;
+      margin-bottom: 2px;
+    }
+    .table-wrap tbody td > * {
+      min-width: 0;
+      max-width: 100%;
+    }
+    .table-wrap tbody td.num {
+      text-align: left;
+      white-space: normal;
+    }
+    .table-wrap tbody td .trunc {
+      white-space: normal;
+      overflow: visible;
+      text-overflow: clip;
+      overflow-wrap: anywhere;
+    }
+    .table-wrap tbody td[data-mobile-role="actions"] {
+      display: block;
+      padding: 8px 0 0 0;
+      border-bottom: none;
+    }
+    .table-wrap tbody td[data-mobile-role="actions"]::before {
+      display: none;
+    }
+    .table-wrap tbody td[data-mobile-role="actions"] .actions,
+    .table-wrap tbody td[data-mobile-role="actions"] .actions-cell {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .table-wrap tbody td[data-mobile-role="actions"] button {
+      min-height: 36px;
+      padding: 7px 11px;
+      font-size: 12.5px;
+    }
+    .table-wrap tbody td[colspan] {
+      display: block;
+      padding: 6px 0;
+      border-bottom: none;
+    }
+    .table-wrap tbody td[colspan]::before {
+      display: none;
+    }
+    .show-more-bar {
+      margin-top: 8px;
+      border: 1.5px solid var(--border-ink);
+      border-radius: 9px;
+      box-shadow: var(--shadow-sm);
+      background: var(--card);
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .show-more-bar button {
+      min-height: 36px;
+    }
+    .prog {
+      width: 100%;
+      max-width: 160px;
+    }
   }
 </style>
 </head>
@@ -1189,14 +1693,14 @@
         <path d="M38.6 29.7V32.9A10.4 2.5 0 0 0 59.4 32.9V29.7A10.4 2.5 0 0 1 38.6 29.7Z" fill="#35b434"/>
       </svg>
       <div>
-        <h1 id="pageTitle">TreeDB Multi-Repo MCP — Owner Dashboard</h1>
+        <h1 id="pageTitle"><span class="title-full">TreeDB Multi-Repo MCP — Owner Dashboard</span><span class="title-short">TreeDB MCP</span></h1>
         <div class="sub" id="serverMeta">loading…</div>
       </div>
     </div>
     <div class="controls">
       <span class="sub mono muted" id="lastUpdated"></span>
-      <button id="pauseBtn" onclick="togglePause()">Pause Auto-Refresh</button>
-      <button class="primary" onclick="refreshAll()">Refresh Now</button>
+      <button id="pauseBtn" onclick="togglePause()"><span class="btn-full">Pause Auto-Refresh</span><span class="btn-short">Pause</span></button>
+      <button class="primary" onclick="refreshAll()"><span class="btn-full">Refresh Now</span><span class="btn-short">Refresh</span></button>
     </div>
   </div>
 </header>
@@ -1222,10 +1726,10 @@
       </div>
       <div class="view-tabs" role="tablist" aria-label="Dashboard workspace views" id="workspaceViewTabs">
         <button type="button" class="view-tab" role="tab" data-view="fleet" aria-selected="true" onclick="setDashboardView('fleet')">Fleet</button>
-        <button type="button" class="view-tab" role="tab" data-view="repos" aria-selected="false" onclick="setDashboardView('repos')">Repos &amp; Storage</button>
+        <button type="button" class="view-tab" role="tab" data-view="repos" aria-selected="false" onclick="setDashboardView('repos')"><span class="tab-full">Repos &amp; Storage</span><span class="tab-short">Repos</span></button>
         <button type="button" class="view-tab" role="tab" data-view="messages" aria-selected="false" onclick="setDashboardView('messages')">Messages</button>
-        <button type="button" class="view-tab" role="tab" data-view="activity" aria-selected="false" onclick="setDashboardView('activity')">Activity &amp; KB</button>
-        <button type="button" class="view-tab" role="tab" data-view="tools" aria-selected="false" onclick="setDashboardView('tools')">Tool Calls</button>
+        <button type="button" class="view-tab" role="tab" data-view="activity" aria-selected="false" onclick="setDashboardView('activity')"><span class="tab-full">Activity &amp; KB</span><span class="tab-short">Activity</span></button>
+        <button type="button" class="view-tab" role="tab" data-view="tools" aria-selected="false" onclick="setDashboardView('tools')"><span class="tab-full">Tool Calls</span><span class="tab-short">Tools</span></button>
         <button type="button" class="view-tab" role="tab" data-view="all" aria-selected="false" onclick="setDashboardView('all')">All</button>
       </div>
     </div>
@@ -2082,7 +2586,12 @@ function embedCell(r) {
 
 function togglePause() {
   paused = !paused;
-  document.getElementById('pauseBtn').textContent = paused ? 'Resume Auto-Refresh' : 'Pause Auto-Refresh';
+  const btn = document.getElementById('pauseBtn');
+  if (btn) {
+    btn.innerHTML = paused
+      ? '<span class="btn-full">Resume Auto-Refresh</span><span class="btn-short">Resume</span>'
+      : '<span class="btn-full">Pause Auto-Refresh</span><span class="btn-short">Pause</span>';
+  }
   updateLastUpdatedLabel();
 }
 
@@ -4222,11 +4731,12 @@ function render(data) {
   if (navEventsEl) navEventsEl.classList.toggle('hidden', standalone);
 
   const scopeTag = globalRepo ? ` · scope: ${globalRepo}` : '';
+  const ptFull = document.querySelector('#pageTitle .title-full');
   if (standalone) {
-    document.getElementById('pageTitle').textContent = 'TreeDB Memory & Coordination — Owner Dashboard';
+    if (ptFull) ptFull.textContent = 'TreeDB Memory & Coordination — Owner Dashboard';
     document.getElementById('serverMeta').textContent = `mode: memory-serve · window: ${globalWindow}${scopeTag} · health: ${data.overall_health}`;
   } else {
-    document.getElementById('pageTitle').textContent = 'TreeDB Multi-Repo MCP — Owner Dashboard';
+    if (ptFull) ptFull.textContent = 'TreeDB Multi-Repo MCP — Owner Dashboard';
     document.getElementById('serverMeta').textContent =
       `default: ${data.default_repo || 'none'} · window: ${globalWindow}${scopeTag} · embedding backfill queue: ${qLen} · health: ${data.overall_health}`;
   }
@@ -4757,6 +5267,7 @@ let activeDashboardView = 'fleet';
 function setDashboardView(view, persist = true) {
   if (!DASHBOARD_VIEW_GROUPS[view]) view = 'fleet';
   activeDashboardView = view;
+  document.body.setAttribute('data-active-view', view);
   const visible = new Set(DASHBOARD_VIEW_GROUPS[view]);
   for (const id of DASHBOARD_VIEW_GROUPS.all) {
     const el = document.getElementById(id);
@@ -4770,6 +5281,49 @@ function setDashboardView(view, persist = true) {
     try { localStorage.setItem('treedb_dash_view', view); } catch (_) {}
   }
 }
+
+// Automatically stamp data-label and mobile roles on every table cell from its thead headers
+// so all 13+ dashboard tables render as clean stacked mobile cards on <= 768px viewports.
+function syncMobileTableLabels(root) {
+  const scope = root || document;
+  const tables = scope.tagName === 'TABLE' ? [scope] : scope.querySelectorAll('table');
+  for (const tbl of tables) {
+    const headers = Array.from(tbl.querySelectorAll('thead th')).map(th => (th.textContent || '').trim());
+    if (!headers.length) continue;
+    for (const tbody of tbl.tBodies) {
+      for (const tr of tbody.rows) {
+        const cells = tr.cells;
+        for (let i = 0; i < cells.length; i++) {
+          const td = cells[i];
+          if (td.hasAttribute('colspan')) continue;
+          const label = headers[i] || '';
+          if (label && td.getAttribute('data-label') !== label) {
+            td.setAttribute('data-label', label);
+          }
+          if (/^actions?$/i.test(label) && td.getAttribute('data-mobile-role') !== 'actions') {
+            td.setAttribute('data-mobile-role', 'actions');
+          }
+        }
+      }
+    }
+  }
+}
+
+(function observeMobileTableLabels() {
+  const mainEl = document.querySelector('main');
+  if (!mainEl || typeof MutationObserver === 'undefined') return;
+  let scheduled = false;
+  const obs = new MutationObserver(() => {
+    if (scheduled) return;
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      syncMobileTableLabels(mainEl);
+    });
+  });
+  obs.observe(mainEl, { childList: true, subtree: true });
+  syncMobileTableLabels(mainEl);
+})();
 
 function ensureSectionVisible(sectionId) {
   const el = document.getElementById(sectionId);
