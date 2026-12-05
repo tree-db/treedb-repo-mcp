@@ -21,7 +21,7 @@ import (
 
 const (
 	maxSearchBodyBytes int64 = 4 << 20 // 4 MiB cap on /_search JSON body
-	maxScanDocsCap           = 5000    // bounded scan cap for match_all / filter-only queries
+	maxScanDocsCap           = 50000   // bounded scan cap for match_all / filter-only queries
 )
 
 // Options configures an ES-compatible HTTP handler.
@@ -130,6 +130,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleBulk(w, r, idx)
 		return
+	}
+
+	if r.Method == http.MethodPut && strings.HasSuffix(path, "/_mapping") {
+		idx := strings.Trim(strings.TrimSuffix(path, "/_mapping"), "/")
+		if idx != "" && !strings.Contains(idx, "/") && !strings.HasPrefix(idx, "_") {
+			h.handlePutMapping(w, r, idx)
+			return
+		}
+	}
+	if r.Method == http.MethodPut && strings.Count(strings.Trim(path, "/"), "/") == 0 {
+		idx := strings.Trim(path, "/")
+		if idx != "" && !strings.HasPrefix(idx, "_") {
+			h.handleCreateIndex(w, r, idx)
+			return
+		}
 	}
 
 	if isUnsupportedESAdminPath(path, r.Method) {
@@ -1071,6 +1086,13 @@ func executeClauseOnTarget(
 		maxDecode := minNeeded
 		if retainAllSources {
 			maxDecode = 0
+		}
+		if t.Kind == "es_custom" && t.Col != nil && clause != nil && clause.Kind != QueryMatchAll {
+			if hits, trunc, handled, err := tryIndexedESCustomQuery(t.Col, t.Name, maxDecode, clause); err != nil {
+				return nil, false, err
+			} else if handled {
+				return hits, trunc, nil
+			}
 		}
 		return scanCollectionHitsFiltered(t.Col, t.Name, maxScanDocsCap, maxDecode, clause)
 	}

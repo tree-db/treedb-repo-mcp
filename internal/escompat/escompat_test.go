@@ -474,7 +474,7 @@ func TestUnsupportedFeaturesReturn400(t *testing.T) {
 		{"cluster_admin", http.MethodGet, "/_cluster/health", ``},
 		{"mapping_admin", http.MethodGet, "/repo/_mapping", ``},
 		{"cat_admin", http.MethodGet, "/_cat/indices", ``},
-		{"put_index_admin", http.MethodPut, "/es_new_index", `{}`},
+		{"delete_index_admin", http.MethodDelete, "/es_new_index", ``},
 	}
 
 	for _, tc := range cases {
@@ -1184,6 +1184,369 @@ func TestBulkBatchedMixedIndexCreateConflictsAndDuplicates(t *testing.T) {
 	assertBulkItem(1, "delete", "doc_missing", "not_found", http.StatusNotFound, "")
 	assertBulkItem(2, "delete", "doc_b", "deleted", http.StatusOK, "")
 	assertBulkItem(3, "delete", "doc_a", "not_found", http.StatusNotFound, "")
+}
+
+func TestBigIntRange10kDocsMappedAndUnmapped(t *testing.T) {
+	st, eng, cfg := setupTestRepoStore(t, false)
+	h := escompat.NewHandler(escompat.Options{Config: cfg, Store: st, Engine: eng})
+
+	const totalDocs = 10000
+	const baseID int64 = 9007199254740992 // 2^53
+
+	runCase := func(t *testing.T, indexName string, createMapping bool) {
+		t.Helper()
+		if createMapping {
+			rec, resp := doJSONReq(t, h, http.MethodPut, "/"+indexName, `{
+				"mappings": {
+					"properties": {
+						"snowflake_id": {"type": "long"},
+						"category": {"type": "keyword"},
+						"title": {"type": "text"}
+					}
+				}
+			}`)
+			if rec.Code != http.StatusOK || resp["acknowledged"] != true {
+				t.Fatalf("PUT /%s failed: status=%d body=%s", indexName, rec.Code, rec.Body.String())
+			}
+			// Verify native TreeDB secondary index was created.
+			col, err := st.Manager().OpenCollection(indexName)
+			if err != nil {
+				t.Fatalf("OpenCollection(%s): %v", indexName, err)
+			}
+			meta := col.Meta()
+			if !meta.Options.AllowArrayValuesInIndex {
+				t.Fatalf("expected AllowArrayValuesInIndex=true on %s", indexName)
+			}
+			foundSnowflake := false
+			for _, idx := range meta.Indexes {
+				if idx.Field == "snowflake_id" {
+					foundSnowflake = true
+				}
+			}
+			if !foundSnowflake {
+				t.Fatalf("expected secondary index on snowflake_id, got %+v", meta.Indexes)
+			}
+		}
+
+		// Bulk ingest 10,000 docs in chunks of 2,000.
+		for start := 0; start < totalDocs; start += 2000 {
+			var b strings.Builder
+			for i := start; i < start+2000; i++ {
+				fmt.Fprintf(&b, "{\"index\":{\"_index\":%q,\"_id\":\"doc_%05d\"}}\n", indexName, i)
+				fmt.Fprintf(&b, "{\"snowflake_id\":%d,\"category\":\"cat_%d\",\"title\":\"incident %d\"}\n", baseID+int64(i), i%5, i)
+			}
+			rec, resp := doJSONReq(t, h, http.MethodPost, "/_bulk", b.String())
+			if rec.Code != http.StatusOK || resp["errors"] != false {
+				t.Fatalf("bulk chunk %d failed: status=%d body=%s", start, rec.Code, rec.Body.String())
+			}
+		}
+
+		// Query docs 5000..5009 (snowflake_id 9007199254745992..9007199254746001) => exact 10 hits.
+		q := fmt.Sprintf(`{"size":20,"query":{"range":{"snowflake_id":{"gte":%d,"lte":%d}}}}`, baseID+5000, baseID+5009)
+		rec, resp := doJSONReq(t, h, http.MethodPost, "/"+indexName+"/_search", q)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("search failed: status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		hits := extractHits(resp)
+		if len(hits) != 10 {
+			t.Fatalf("mapped=%v: expected 10 hits, got %d (resp=%+v)", createMapping, len(hits), resp)
+		}
+		totalObj := resp["hits"].(map[string]any)["total"].(map[string]any)
+		if int(totalObj["value"].(float64)) != 10 || totalObj["relation"] != "eq" {
+			t.Fatalf("mapped=%v: expected total={value:10,relation:eq}, got %+v", createMapping, totalObj)
+		}
+		if hits[0]["_id"] != "doc_05000" || hits[9]["_id"] != "doc_05009" {
+			t.Fatalf("mapped=%v: unexpected boundary IDs: first=%v last=%v", createMapping, hits[0]["_id"], hits[9]["_id"])
+		}
+
+		// Strict gt/lt bounds: gt 9007199254745992, lt 9007199254746001 => docs 5001..5008 => 8 hits.
+		qStrict := fmt.Sprintf(`{"size":20,"query":{"range":{"snowflake_id":{"gt":%d,"lt":%d}}}}`, baseID+5000, baseID+5009)
+		recS, respS := doJSONReq(t, h, http.MethodPost, "/"+indexName+"/_search", qStrict)
+		if recS.Code != http.StatusOK {
+			t.Fatalf("strict search failed: status=%d body=%s", recS.Code, recS.Body.String())
+		}
+		if got := len(extractHits(respS)); got != 8 {
+			t.Fatalf("mapped=%v: strict gt/lt expected 8 hits, got %d", createMapping, got)
+		}
+	}
+
+	t.Run("mapped_long_index", func(t *testing.T) {
+		runCase(t, "es_bigint_10k_mapped", true)
+	})
+	t.Run("unmapped_scan_cap_50k", func(t *testing.T) {
+		runCase(t, "es_bigint_10k_unmapped", false)
+	})
+}
+
+func TestMappedArrayFieldRangeDedup(t *testing.T) {
+	st, eng, cfg := setupTestRepoStore(t, false)
+	h := escompat.NewHandler(escompat.Options{Config: cfg, Store: st, Engine: eng})
+
+	rec, resp := doJSONReq(t, h, http.MethodPut, "/es_arr_idx", `{
+		"mappings": {
+			"properties": {
+				"latency_ms": {"type": "integer"},
+				"title": {"type": "text"}
+			}
+		}
+	}`)
+	if rec.Code != http.StatusOK || resp["acknowledged"] != true {
+		t.Fatalf("PUT /es_arr_idx failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	bulk := strings.Join([]string{
+		`{"index":{"_index":"es_arr_idx","_id":"d1"}}`,
+		`{"latency_ms":[10,50,200],"title":"multi match"}`,
+		`{"index":{"_index":"es_arr_idx","_id":"d2"}}`,
+		`{"latency_ms":[40,45,55,60],"title":"all four elements in range"}`,
+		`{"index":{"_index":"es_arr_idx","_id":"d3"}}`,
+		`{"latency_ms":[5,12,250],"title":"outside range"}`,
+		`{"index":{"_index":"es_arr_idx","_id":"d4"}}`,
+		`{"latency_ms":[50],"title":"single in range"}`,
+		"",
+	}, "\n")
+	recB, respB := doJSONReq(t, h, http.MethodPost, "/_bulk", bulk)
+	if recB.Code != http.StatusOK || respB["errors"] != false {
+		t.Fatalf("bulk failed: status=%d body=%s", recB.Code, recB.Body.String())
+	}
+
+	recS, respS := doJSONReq(t, h, http.MethodPost, "/es_arr_idx/_search", `{
+		"size": 10,
+		"query": {
+			"range": {
+				"latency_ms": {"gte": 40, "lte": 60}
+			}
+		}
+	}`)
+	if recS.Code != http.StatusOK {
+		t.Fatalf("search failed: status=%d body=%s", recS.Code, recS.Body.String())
+	}
+	hits := extractHits(respS)
+	if len(hits) != 3 {
+		t.Fatalf("expected 3 deduplicated hits (d1, d2, d4), got %d: %+v", len(hits), hits)
+	}
+	totalObj := respS["hits"].(map[string]any)["total"].(map[string]any)
+	if int(totalObj["value"].(float64)) != 3 {
+		t.Fatalf("expected total.value=3, got %+v", totalObj)
+	}
+	gotIDs := []string{hits[0]["_id"].(string), hits[1]["_id"].(string), hits[2]["_id"].(string)}
+	if gotIDs[0] != "d1" || gotIDs[1] != "d2" || gotIDs[2] != "d4" {
+		t.Fatalf("unexpected hit IDs: %v", gotIDs)
+	}
+}
+
+func TestMappedKeywordTermAndNumericRangeBoolFilter(t *testing.T) {
+	st, eng, cfg := setupTestRepoStore(t, false)
+	h := escompat.NewHandler(escompat.Options{Config: cfg, Store: st, Engine: eng})
+
+	// Create index with keyword + nested dotted properties mapping.
+	rec, resp := doJSONReq(t, h, http.MethodPut, "/es_bool_idx", `{
+		"mappings": {
+			"properties": {
+				"category": {"type": "keyword"},
+				"active": {"type": "boolean"},
+				"metrics": {
+					"properties": {
+						"score": {"type": "double"}
+					}
+				}
+			}
+		}
+	}`)
+	if rec.Code != http.StatusOK || resp["acknowledged"] != true {
+		t.Fatalf("PUT /es_bool_idx failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Duplicate PUT /es_bool_idx should return 400 resource_already_exists_exception.
+	recDup, respDup := doJSONReq(t, h, http.MethodPut, "/es_bool_idx", `{}`)
+	if recDup.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for duplicate create index, got %d: %s", recDup.Code, recDup.Body.String())
+	}
+	if respDup["error"].(map[string]any)["type"] != "resource_already_exists_exception" {
+		t.Fatalf("expected resource_already_exists_exception, got %+v", respDup)
+	}
+
+	bulk := strings.Join([]string{
+		`{"index":{"_index":"es_bool_idx","_id":"a"}}`,
+		`{"category":"storage","active":true,"latency_ms":45,"metrics":{"score":9.5}}`,
+		`{"index":{"_index":"es_bool_idx","_id":"b"}}`,
+		`{"category":"storage","active":false,"latency_ms":120,"metrics":{"score":4.2}}`,
+		`{"index":{"_index":"es_bool_idx","_id":"c"}}`,
+		`{"category":"payments","active":true,"latency_ms":50,"metrics":{"score":8.8}}`,
+		`{"index":{"_index":"es_bool_idx","_id":"d"}}`,
+		`{"category":"storage","active":true,"latency_ms":55,"metrics":{"score":7.1}}`,
+		"",
+	}, "\n")
+	recB, respB := doJSONReq(t, h, http.MethodPost, "/_bulk", bulk)
+	if recB.Code != http.StatusOK || respB["errors"] != false {
+		t.Fatalf("bulk failed: status=%d body=%s", recB.Code, recB.Body.String())
+	}
+
+	// Dynamically add latency_ms integer index via PUT /<index>/_mapping.
+	recM, respM := doJSONReq(t, h, http.MethodPut, "/es_bool_idx/_mapping", `{
+		"properties": {
+			"latency_ms": {"type": "integer"},
+			"category": {"type": "keyword"}
+		}
+	}`)
+	if recM.Code != http.StatusOK || respM["acknowledged"] != true {
+		t.Fatalf("PUT /es_bool_idx/_mapping failed: status=%d body=%s", recM.Code, recM.Body.String())
+	}
+
+	// Combined bool.filter: keyword term + integer range + boolean term.
+	recS, respS := doJSONReq(t, h, http.MethodPost, "/es_bool_idx/_search", `{
+		"size": 10,
+		"query": {
+			"bool": {
+				"filter": [
+					{"term": {"category": "storage"}},
+					{"range": {"latency_ms": {"gte": 40, "lte": 60}}},
+					{"term": {"active": true}}
+				]
+			}
+		}
+	}`)
+	if recS.Code != http.StatusOK {
+		t.Fatalf("search failed: status=%d body=%s", recS.Code, recS.Body.String())
+	}
+	hits := extractHits(respS)
+	if len(hits) != 2 || hits[0]["_id"] != "a" || hits[1]["_id"] != "d" {
+		t.Fatalf("expected hits [a, d], got %+v", hits)
+	}
+
+	// Query nested dotted double index metrics.score.
+	recN, respN := doJSONReq(t, h, http.MethodPost, "/es_bool_idx/_search", `{
+		"size": 10,
+		"query": {
+			"range": {
+				"metrics.score": {"gt": 8.0, "lte": 9.5}
+			}
+		}
+	}`)
+	if recN.Code != http.StatusOK {
+		t.Fatalf("nested double range search failed: status=%d body=%s", recN.Code, recN.Body.String())
+	}
+	nHits := extractHits(respN)
+	if len(nHits) != 2 || nHits[0]["_id"] != "a" || nHits[1]["_id"] != "c" {
+		t.Fatalf("expected nested double range hits [a, c], got %+v", nHits)
+	}
+}
+
+func TestHugeBigRatRangeFallback(t *testing.T) {
+	st, eng, cfg := setupTestRepoStore(t, false)
+	h := escompat.NewHandler(escompat.Options{Config: cfg, Store: st, Engine: eng})
+
+	rec, resp := doJSONReq(t, h, http.MethodPut, "/es_bigrat_fb", `{
+		"mappings": {
+			"properties": {
+				"snowflake_id": {"type": "long"}
+			}
+		}
+	}`)
+	if rec.Code != http.StatusOK || resp["acknowledged"] != true {
+		t.Fatalf("PUT /es_bigrat_fb failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	bulk := strings.Join([]string{
+		`{"index":{"_index":"es_bigrat_fb","_id":"small"}}`,
+		`{"snowflake_id":100}`,
+		`{"index":{"_index":"es_bigrat_fb","_id":"big"}}`,
+		`{"snowflake_id":9223372036854775807}`,
+		`{"index":{"_index":"es_bigrat_fb","_id":"neg"}}`,
+		`{"snowflake_id":-9223372036854775808}`,
+		"",
+	}, "\n")
+	recB, respB := doJSONReq(t, h, http.MethodPost, "/_bulk", bulk)
+	if recB.Code != http.StatusOK || respB["errors"] != false {
+		t.Fatalf("bulk failed: status=%d body=%s", recB.Code, recB.Body.String())
+	}
+
+	// Upper bound > MaxInt64: must safely fall back to exact big.Rat scan and return [small, big].
+	rec1, resp1 := doJSONReq(t, h, http.MethodPost, "/es_bigrat_fb/_search", `{
+		"size": 10,
+		"query": {
+			"range": {
+				"snowflake_id": {"gte": 100, "lte": 99999999999999999999999}
+			}
+		}
+	}`)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("huge upper bound search failed: status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	hits1 := extractHits(resp1)
+	if len(hits1) != 2 || hits1[0]["_id"] != "big" || hits1[1]["_id"] != "small" {
+		t.Fatalf("expected hits [big, small], got %+v", hits1)
+	}
+
+	// Lower bound > MaxInt64: must safely fall back and return 0 hits.
+	rec2, resp2 := doJSONReq(t, h, http.MethodPost, "/es_bigrat_fb/_search", `{
+		"size": 10,
+		"query": {
+			"range": {
+				"snowflake_id": {"gt": 9223372036854775807}
+			}
+		}
+	}`)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("gt MaxInt64 search failed: status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if got := len(extractHits(resp2)); got != 0 {
+		t.Fatalf("expected 0 hits for gt MaxInt64, got %d", got)
+	}
+
+	// Lower bound < MinInt64: must safely fall back and return [neg, small].
+	rec3, resp3 := doJSONReq(t, h, http.MethodPost, "/es_bigrat_fb/_search", `{
+		"size": 10,
+		"query": {
+			"range": {
+				"snowflake_id": {"gte": -99999999999999999999999, "lte": 100}
+			}
+		}
+	}`)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("huge lower bound search failed: status=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+	hits3 := extractHits(resp3)
+	if len(hits3) != 2 || hits3[0]["_id"] != "neg" || hits3[1]["_id"] != "small" {
+		t.Fatalf("expected hits [neg, small], got %+v", hits3)
+	}
+
+	// Mapped double strict boundary rounding: 0.99999999999999999 rounds to 1.0
+	// in float64, so lt: 1 must still include it via inclusive index scan +
+	// exact big.Rat post-filter, while excluding 1.0 itself.
+	recD, respD := doJSONReq(t, h, http.MethodPut, "/es_double_round", `{
+		"mappings": {"properties": {"val": {"type": "double"}}}
+	}`)
+	if recD.Code != http.StatusOK || respD["acknowledged"] != true {
+		t.Fatalf("PUT /es_double_round failed: status=%d body=%s", recD.Code, recD.Body.String())
+	}
+	bulkD := strings.Join([]string{
+		`{"index":{"_index":"es_double_round","_id":"below"}}`,
+		`{"val":0.99999999999999999}`,
+		`{"index":{"_index":"es_double_round","_id":"exact"}}`,
+		`{"val":1}`,
+		`{"index":{"_index":"es_double_round","_id":"above"}}`,
+		`{"val":1.00000000000000001}`,
+		"",
+	}, "\n")
+	recDB, respDB := doJSONReq(t, h, http.MethodPost, "/_bulk", bulkD)
+	if recDB.Code != http.StatusOK || respDB["errors"] != false {
+		t.Fatalf("double bulk failed: status=%d body=%s", recDB.Code, recDB.Body.String())
+	}
+	recLT, respLT := doJSONReq(t, h, http.MethodPost, "/es_double_round/_search", `{"size":10,"query":{"range":{"val":{"lt":1}}}}`)
+	if recLT.Code != http.StatusOK {
+		t.Fatalf("double lt search failed: status=%d body=%s", recLT.Code, recLT.Body.String())
+	}
+	if hitsLT := extractHits(respLT); len(hitsLT) != 1 || hitsLT[0]["_id"] != "below" {
+		t.Fatalf("expected [below] for val < 1, got %+v", hitsLT)
+	}
+	recGT, respGT := doJSONReq(t, h, http.MethodPost, "/es_double_round/_search", `{"size":10,"query":{"range":{"val":{"gt":1}}}}`)
+	if recGT.Code != http.StatusOK {
+		t.Fatalf("double gt search failed: status=%d body=%s", recGT.Code, recGT.Body.String())
+	}
+	if hitsGT := extractHits(respGT); len(hitsGT) != 1 || hitsGT[0]["_id"] != "above" {
+		t.Fatalf("expected [above] for val > 1, got %+v", hitsGT)
+	}
 }
 
 func containsString(ss []string, want string) bool {

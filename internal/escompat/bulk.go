@@ -389,6 +389,7 @@ func ensureESCollection(st *store.Store, name string) (*collections.Collection, 
 	meta := &collections.CollectionMeta{
 		Name: name,
 		Options: collections.CollectionOptions{
+			AllowArrayValuesInIndex: true,
 			DocumentFormat:          collections.DocumentFormatTemplateV1,
 			DataRootStoragePolicy:   collections.RootStorageDefault,
 			IndexStateStoragePolicy: collections.RootStorageDefault,
