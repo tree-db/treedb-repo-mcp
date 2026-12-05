@@ -2,6 +2,7 @@ package traces
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"math"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/snissn/treedb-repo-mcp/internal/crypto"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -388,6 +390,153 @@ func BenchmarkTracesWedge(b *testing.B) {
 			}
 			b.ReportMetric(float64(last.TotalTraces), "matches")
 			b.ReportMetric(1, "bm25_used")
+			reportMemMetrics(b)
+		})
+	}
+}
+
+// BenchmarkTracesEncryptionOverhead compares plaintext vs. Tier-2 EnvelopeCipher
+// (ZSTD compress-then-encrypt + AES-256-GCM) across all 4 performance axes
+// (speed, allocations, memory, WAL-excluded disk bytes/span) on 10,000 synthetic
+// LLM/agent spans (~2.5 KiB payloads each).
+//
+// Run:
+//
+//	GOWORK=off go test -bench=BenchmarkTracesEncryptionOverhead -benchmem -count=3 -timeout=15m ./internal/traces/...
+func BenchmarkTracesEncryptionOverhead(b *testing.B) {
+	ctx := context.Background()
+	const totalSpans = 10000
+	base := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+
+	newBenchCipher := func(tb testing.TB, dir string) *crypto.EnvelopeCipher {
+		tb.Helper()
+		kek := make([]byte, crypto.KeySize)
+		if _, err := rand.Read(kek); err != nil {
+			tb.Fatalf("rand.Read: %v", err)
+		}
+		prov, err := crypto.NewStaticKeyProvider(map[string][]byte{"kek-bench": kek})
+		if err != nil {
+			tb.Fatalf("NewStaticKeyProvider: %v", err)
+		}
+		ks, err := crypto.OpenKeyStore(filepath.Join(dir, "keystore.json"), prov, "kek-bench")
+		if err != nil {
+			tb.Fatalf("OpenKeyStore: %v", err)
+		}
+		c, err := crypto.NewEnvelopeCipher(ks, crypto.EnvelopeCipherOptions{})
+		if err != nil {
+			tb.Fatalf("NewEnvelopeCipher: %v", err)
+		}
+		return c
+	}
+
+	// 1. Ingest throughput + WAL-excluded durable disk bytes/span + heap/allocs.
+	for _, encrypted := range []bool{false, true} {
+		modeName := "plaintext"
+		if encrypted {
+			modeName = "envelope_zstd_aes256gcm"
+		}
+		b.Run("Ingest/"+modeName, func(b *testing.B) {
+			b.ReportAllocs()
+			var lastSpansPerSec float64
+			var lastWalExclPerSpan float64
+			var lastWalExclMiB float64
+			var lastUsage store.DBDirStorageUsage
+
+			for i := 0; i < b.N; i++ {
+				iterDir := filepath.Join(b.TempDir(), fmt.Sprintf("enc-ingest-%s-%d", modeName, i))
+				opts := TraceStoreOptions{DisableColumnar: false, EnableBM25: false}
+				if encrypted {
+					opts.PayloadCipher = newBenchCipher(b, iterDir)
+				}
+				b.StartTimer()
+				ts, dur := populateWedgeStore(b, filepath.Join(iterDir, "traces-db"), opts, totalSpans, base)
+				b.StopTimer()
+
+				lastSpansPerSec = float64(totalSpans) / dur.Seconds()
+				walExcl, usage := walExcludedDurableBytes(ctx, ts)
+				lastUsage = usage
+				lastWalExclPerSpan = float64(walExcl) / float64(totalSpans)
+				lastWalExclMiB = float64(walExcl) / (1024 * 1024)
+				_ = ts.Close()
+			}
+
+			b.ReportMetric(lastSpansPerSec, "spans/sec")
+			b.ReportMetric(lastWalExclPerSpan, "wal_excl_B/span")
+			b.ReportMetric(lastWalExclMiB, "wal_excl_MiB")
+			reportMemMetrics(b)
+			b.Logf("mode=%s spans=%d spans/s=%.0f wal_excl=%.2fMiB (%.1fB/span: idx=%.2fMiB leaf=%.2fMiB vlog=%.2fMiB col=%.2fMiB)",
+				modeName, totalSpans, lastSpansPerSec, lastWalExclMiB, lastWalExclPerSpan,
+				float64(lastUsage.IndexDBBytes)/(1024*1024),
+				float64(lastUsage.LeafLogBytes)/(1024*1024),
+				float64(lastUsage.ValueLogBytes)/(1024*1024),
+				float64(lastUsage.ColumnAssetsBytes)/(1024*1024))
+		})
+	}
+
+	// Build shared compacted stores once for GetTraceTree & ComputeRollups.
+	plainDir := filepath.Join(b.TempDir(), "shared-plain")
+	plainStore, _ := populateWedgeStore(b, filepath.Join(plainDir, "traces-db"), TraceStoreOptions{DisableColumnar: false}, totalSpans, base)
+	defer plainStore.Close()
+	_, _ = plainStore.CompactIfNeeded(ctx)
+
+	encDir := filepath.Join(b.TempDir(), "shared-enc")
+	encCipher := newBenchCipher(b, encDir)
+	encStore, _ := populateWedgeStore(b, filepath.Join(encDir, "traces-db"), TraceStoreOptions{DisableColumnar: false, PayloadCipher: encCipher}, totalSpans, base)
+	defer encStore.Close()
+	_, _ = encStore.CompactIfNeeded(ctx)
+
+	targetTraceID := fmt.Sprintf("tr-%07d", (totalSpans/2)/3)
+	since30d := base.Add(-30 * 24 * time.Hour).UnixNano()
+	until30d := base.Add(time.Minute).UnixNano()
+
+	stores := []struct {
+		name string
+		ts   *TraceStore
+	}{
+		{name: "plaintext", ts: plainStore},
+		{name: "envelope_zstd_aes256gcm", ts: encStore},
+	}
+
+	// 2. GetTraceTree (full payload decrypt on read).
+	for _, st := range stores {
+		b.Run("GetTraceTree/"+st.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				tree, found, err := st.ts.GetTraceTree(ctx, targetTraceID, nil)
+				if err != nil || !found || tree.SpanCount == 0 {
+					b.Fatalf("GetTraceTree(%s): found=%v err=%v", st.name, found, err)
+				}
+			}
+			b.StopTimer()
+			reportMemMetrics(b)
+		})
+	}
+
+	// 3. ComputeRollups (30d columnar OLAP rollup with RedactPayloads=true -> 0 Decrypt calls).
+	for _, st := range stores {
+		b.Run("ComputeRollups_30d/"+st.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			var last TraceRollups
+			for i := 0; i < b.N; i++ {
+				var err error
+				last, err = st.ts.ComputeRollups(ctx, RollupQuery{
+					SinceNs:       since30d,
+					UntilNs:       until30d,
+					MaxScanSpans:  totalSpans + 100,
+					ForceColumnar: true,
+					Scope:         &SecurityContext{RedactPayloads: true},
+				})
+				if err != nil {
+					b.Fatalf("ComputeRollups(%s): %v", st.name, err)
+				}
+			}
+			b.StopTimer()
+			if last.TotalSpans != totalSpans {
+				b.Fatalf("ComputeRollups(%s) spans=%d want=%d", st.name, last.TotalSpans, totalSpans)
+			}
+			b.ReportMetric(float64(last.DocFetches), "doc_fetches")
 			reportMemMetrics(b)
 		})
 	}

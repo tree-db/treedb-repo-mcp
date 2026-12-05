@@ -635,7 +635,7 @@ func (s *TraceStore) computeRollupsColumnar(ctx context.Context, f spanScanFilte
 					return res, false, gErr
 				}
 				if found && len(doc) > 0 {
-					sampleMsg, encAlg, dErr := extractErrorMessageAndEncAlg(doc, &scratch)
+					sampleMsg, encAlg, tenantID, dErr := extractErrorMessageEncAlgAndTenant(doc, &scratch)
 					if dErr != nil {
 						return res, false, dErr
 					}
@@ -643,7 +643,7 @@ func (s *TraceStore) computeRollupsColumnar(ctx context.Context, f spanScanFilte
 						if s.opts.PayloadCipher == nil {
 							sampleMsg = ""
 						} else {
-							dec, decErr := decryptSpanField(ctx, s.opts.PayloadCipher, item.acc.bestTraceID, item.acc.bestSpanID, "error_message", sampleMsg)
+							dec, decErr := decryptSpanField(ctx, s.opts.PayloadCipher, tenantID, item.acc.bestTraceID, item.acc.bestSpanID, "error_message", sampleMsg)
 							if decErr != nil {
 								return res, false, decErr
 							}
@@ -744,7 +744,7 @@ func (s *TraceStore) computeRollupsRowScan(ctx context.Context, f spanScanFilter
 					if s.opts.PayloadCipher == nil {
 						sampleMsg = ""
 					} else if sampleDecErr == nil {
-						dec, decErr := decryptSpanField(ctx, s.opts.PayloadCipher, rec.TraceID, rec.SpanID, "error_message", sampleMsg)
+						dec, decErr := decryptSpanField(ctx, s.opts.PayloadCipher, rec.TenantID, rec.TraceID, rec.SpanID, "error_message", sampleMsg)
 						if decErr != nil {
 							sampleDecErr = decErr
 						} else {
@@ -801,8 +801,8 @@ func (s *TraceStore) computeRollupsRowScan(ctx context.Context, f spanScanFilter
 	return res, nil
 }
 
-func extractErrorMessageAndEncAlg(raw []byte, scratch *[]byte) (string, string, error) {
-	var msg, alg string
+func extractErrorMessageEncAlgAndTenant(raw []byte, scratch *[]byte) (string, string, string, error) {
+	var msg, alg, tenantID string
 	err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
 		var err error
 		switch string(key) {
@@ -810,10 +810,12 @@ func extractErrorMessageAndEncAlg(raw []byte, scratch *[]byte) (string, string, 
 			msg, err = jsoncodec.String(val, dt, scratch)
 		case "payload_enc_alg":
 			alg, err = jsoncodec.String(val, dt, scratch)
+		case "tenant_id":
+			tenantID, err = jsoncodec.String(val, dt, scratch)
 		}
 		return err
 	})
-	return msg, alg, err
+	return msg, alg, tenantID, err
 }
 
 func projectedInt64At(col *collections.ProjectedColumnSlice, row int) int64 {

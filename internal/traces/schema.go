@@ -66,7 +66,11 @@ func (o TraceStoreOptions) withDefaults() TraceStoreOptions {
 		o.MetadataTTL = DefaultMetadataTTL
 	}
 	if o.PayloadCipher != nil && o.PayloadEncAlg == "" {
-		o.PayloadEncAlg = "aead"
+		if meta, ok := o.PayloadCipher.(envelopeCipherMetadata); ok && meta.Algorithm() != "" {
+			o.PayloadEncAlg = meta.Algorithm()
+		} else {
+			o.PayloadEncAlg = "aead"
+		}
 	}
 	return o
 }
