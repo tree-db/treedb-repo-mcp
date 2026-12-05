@@ -19,12 +19,12 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
-// MaxBulkBodyBytes caps NDJSON /_bulk request bodies at 16 MiB.
-const MaxBulkBodyBytes int64 = 16 << 20
+// MaxBulkBodyBytes caps NDJSON /_bulk request bodies at 32 MiB.
+const MaxBulkBodyBytes int64 = 32 << 20
 
 // maxBulkWriteBatch bounds the number of contiguous same-index actions flushed
 // in a single TreeDB collection batch commit.
-const maxBulkWriteBatch = 2048
+const maxBulkWriteBatch = 16384
 
 var bulkAutoIDSeq atomic.Uint64
 

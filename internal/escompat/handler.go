@@ -432,7 +432,7 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request, rawIndex 
 		fetchK = maxResultWindow
 	}
 
-	allHits, truncated, err := executeSearchAcrossTargets(r.Context(), st, eng, targets, req, fetchK, window, respMode)
+	allHits, totalOverride, truncated, err := executeSearchAcrossTargets(r.Context(), st, eng, targets, req, fetchK, window, respMode)
 	if err != nil {
 		var badReq *badRequestError
 		if errors.As(err, &badReq) {
@@ -454,17 +454,20 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request, rawIndex 
 	})
 
 	total := len(allHits)
+	if totalOverride > total {
+		total = totalOverride
+	}
 	var maxScore *float64
-	if total > 0 {
+	if len(allHits) > 0 {
 		s := allHits[0].Score
 		maxScore = &s
 	}
 
 	var page []internalHit
-	if req.From < total && req.Size > 0 {
+	if req.From < len(allHits) && req.Size > 0 {
 		end := req.From + req.Size
-		if end > total {
-			end = total
+		if end > len(allHits) {
+			end = len(allHits)
 		}
 		page = allHits[req.From:end]
 	}
@@ -557,26 +560,27 @@ func executeSearchAcrossTargets(
 	fetchK int,
 	minNeeded int,
 	respMode string,
-) ([]internalHit, bool, error) {
+) ([]internalHit, int, bool, error) {
 	// Case 1: top-level rank.rrf with both query and knn -> execute both and RRF fuse.
 	if req.RankRRF && req.Query != nil && req.KNN != nil {
-		lexHits, lexTrunc, err := executeClauseAcrossTargets(ctx, st, eng, targets, req.Query, "lexical", fetchK, minNeeded, respMode, true)
+		lexHits, _, lexTrunc, err := executeClauseAcrossTargets(ctx, st, eng, targets, req.Query, "lexical", fetchK, minNeeded, respMode, true)
 		if err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 		vecHits, vecTrunc, err := executeKNNAcrossTargets(ctx, st, eng, targets, req.KNN, fetchK, minNeeded, respMode)
 		if err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
-		return fuseRRF([][]internalHit{lexHits, vecHits}, req.RRFK), lexTrunc || vecTrunc, nil
+		return fuseRRF([][]internalHit{lexHits, vecHits}, req.RRFK), 0, lexTrunc || vecTrunc, nil
 	}
 
 	// Case 2: top-level knn without query (or with match_all).
 	if req.KNN != nil && (req.Query == nil || req.Query.Kind == QueryMatchAll) {
-		return executeKNNAcrossTargets(ctx, st, eng, targets, req.KNN, fetchK, minNeeded, respMode)
+		hits, trunc, err := executeKNNAcrossTargets(ctx, st, eng, targets, req.KNN, fetchK, minNeeded, respMode)
+		return hits, 0, trunc, err
 	}
 	if req.KNN != nil {
-		return nil, false, &badRequestError{
+		return nil, 0, false, &badRequestError{
 			errType: "parsing_exception",
 			msg:     "combining non-match_all query and top-level knn requires rank.rrf",
 		}
@@ -592,7 +596,7 @@ func executeSearchAcrossTargets(
 				if sub.Kind == QueryKNN && sub.KNN != nil {
 					vh, vt, err := executeKNNAcrossTargets(ctx, st, eng, targets, sub.KNN, fetchK, minNeeded, respMode)
 					if err != nil {
-						return nil, false, err
+						return nil, 0, false, err
 					}
 					anyTrunc = anyTrunc || vt
 					lists = append(lists, vh)
@@ -602,14 +606,14 @@ func executeSearchAcrossTargets(
 				if st.HasEmbedder() && len(hc.Queries) == 1 {
 					subMode = "hybrid"
 				}
-				lh, lt, err := executeClauseAcrossTargets(ctx, st, eng, targets, sub, subMode, fetchK, minNeeded, respMode, true)
+				lh, _, lt, err := executeClauseAcrossTargets(ctx, st, eng, targets, sub, subMode, fetchK, minNeeded, respMode, true)
 				if err != nil {
-					return nil, false, err
+					return nil, 0, false, err
 				}
 				anyTrunc = anyTrunc || lt
 				lists = append(lists, lh)
 			}
-			return fuseRRF(lists, hc.RRFK), anyTrunc, nil
+			return fuseRRF(lists, hc.RRFK), 0, anyTrunc, nil
 		}
 		mode := "lexical"
 		if st.HasEmbedder() {
@@ -617,7 +621,8 @@ func executeSearchAcrossTargets(
 		}
 		if len(hc.Queries) == 1 {
 			if hc.Queries[0].Kind == QueryKNN && hc.Queries[0].KNN != nil {
-				return executeKNNAcrossTargets(ctx, st, eng, targets, hc.Queries[0].KNN, fetchK, minNeeded, respMode)
+				hits, trunc, err := executeKNNAcrossTargets(ctx, st, eng, targets, hc.Queries[0].KNN, fetchK, minNeeded, respMode)
+				return hits, 0, trunc, err
 			}
 			return executeClauseAcrossTargets(ctx, st, eng, targets, hc.Queries[0], mode, fetchK, minNeeded, respMode, false)
 		}
@@ -633,7 +638,8 @@ func executeSearchAcrossTargets(
 
 	// Case 5: query is a single knn clause.
 	if req.Query != nil && req.Query.Kind == QueryKNN && req.Query.KNN != nil {
-		return executeKNNAcrossTargets(ctx, st, eng, targets, req.Query.KNN, fetchK, minNeeded, respMode)
+		hits, trunc, err := executeKNNAcrossTargets(ctx, st, eng, targets, req.Query.KNN, fetchK, minNeeded, respMode)
+		return hits, 0, trunc, err
 	}
 
 	return executeClauseAcrossTargets(ctx, st, eng, targets, req.Query, mode, fetchK, minNeeded, respMode, false)
@@ -893,21 +899,25 @@ func executeClauseAcrossTargets(
 	minNeeded int,
 	respMode string,
 	retainAllSources bool,
-) ([]internalHit, bool, error) {
+) ([]internalHit, int, bool, error) {
 	var all []internalHit
 	anyTruncated := false
+	totalOverride := 0
 	retain := retainAllSources || len(targets) > 1
 	for _, t := range targets {
-		hits, trunc, err := executeClauseOnTarget(ctx, st, eng, t, clause, mode, fetchK, minNeeded, respMode, retain)
+		hits, targetTotal, trunc, err := executeClauseOnTarget(ctx, st, eng, t, clause, mode, fetchK, minNeeded, respMode, retain)
 		if err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 		if trunc {
 			anyTruncated = true
 		}
+		if !retain && len(targets) == 1 && targetTotal > 0 {
+			totalOverride = targetTotal
+		}
 		all = append(all, hits...)
 	}
-	return all, anyTruncated, nil
+	return all, totalOverride, anyTruncated, nil
 }
 
 type queryPlan struct {
@@ -1086,7 +1096,7 @@ func executeClauseOnTarget(
 	minNeeded int,
 	respMode string,
 	retainAllSources bool,
-) ([]internalHit, bool, error) {
+) ([]internalHit, int, bool, error) {
 	plan := buildQueryPlan(clause)
 	if plan.isMatchAll {
 		maxDecode := minNeeded
@@ -1094,13 +1104,14 @@ func executeClauseOnTarget(
 			maxDecode = 0
 		}
 		if t.Kind == "es_custom" && t.Col != nil && clause != nil && clause.Kind != QueryMatchAll {
-			if hits, trunc, handled, err := tryIndexedESCustomQuery(t.Col, t.Name, maxDecode, clause); err != nil {
-				return nil, false, err
+			if hits, totalOverride, trunc, handled, err := tryIndexedESCustomQuery(t.Col, t.Name, maxDecode, clause); err != nil {
+				return nil, 0, false, err
 			} else if handled {
-				return hits, trunc, nil
+				return hits, totalOverride, trunc, nil
 			}
 		}
-		return scanCollectionHitsFiltered(t.Col, t.Name, maxScanDocsCap, maxDecode, clause)
+		hits, trunc, err := scanCollectionHitsFiltered(t.Col, t.Name, maxScanDocsCap, maxDecode, clause)
+		return hits, 0, trunc, err
 	}
 
 	needsPostFilter := clauseNeedsPostFilter(clause)
@@ -1125,7 +1136,7 @@ func executeClauseOnTarget(
 	for {
 		candidates, rawCount, rawTruncated, err := fetchClauseCandidatesOnTarget(ctx, eng, t, plan, mode, curFetchK, respMode, preFilterClause)
 		if err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 		var filtered []internalHit
 		skipLexicalRecheck := mode == "hybrid" && isPureHybridTextClause(clause)
@@ -1144,13 +1155,13 @@ func executeClauseOnTarget(
 			}
 		}
 		if !rawTruncated || !needsPostFilter {
-			return filtered, rawTruncated, nil
+			return filtered, 0, rawTruncated, nil
 		}
 		if len(filtered) >= targetNeeded || curFetchK >= maxScanDocsCap {
-			return filtered, true, nil
+			return filtered, 0, true, nil
 		}
 		if prevRawCount >= 0 && rawCount <= prevRawCount {
-			return filtered, true, nil
+			return filtered, 0, true, nil
 		}
 		prevRawCount = rawCount
 		nextFetchK := curFetchK * 4

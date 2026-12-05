@@ -446,90 +446,129 @@ type indexScanPlan struct {
 	priority     int // higher is preferred: 3 = exact term, 2 = bounded range, 1 = half-bounded range
 }
 
-const indexedFetchChunkSize = 256
+const (
+	indexedFetchChunkSize        = 256
+	maxExactCoveredIndexCountCap = 5_000_000
+)
 
 var (
 	minInt64Rat = new(big.Rat).SetInt64(math.MinInt64)
 	maxInt64Rat = new(big.Rat).SetInt64(math.MaxInt64)
 )
 
+func siftUpMaxBytesHeap(h [][]byte, i int) {
+	for i > 0 {
+		parent := (i - 1) / 2
+		if bytes.Compare(h[i], h[parent]) <= 0 {
+			break
+		}
+		h[i], h[parent] = h[parent], h[i]
+		i = parent
+	}
+}
+
+func siftDownMaxBytesHeap(h [][]byte, i int) {
+	n := len(h)
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		largest := left
+		if right := left + 1; right < n && bytes.Compare(h[right], h[left]) > 0 {
+			largest = right
+		}
+		if bytes.Compare(h[i], h[largest]) >= 0 {
+			break
+		}
+		h[i], h[largest] = h[largest], h[i]
+		i = largest
+	}
+}
+
 // tryIndexedESCustomQuery executes filter-only queries on custom ES collections
 // using native TreeDB collection secondary indexes whenever a required clause
 // matches an indexed field. Returns handled=false when no compatible index plan
 // exists (e.g., unmapped field or >int64 big.Rat bound), so the caller falls
 // back cleanly to the exact full scan path.
+//
+// When plan.exactCovered && maxDecodeHits > 0, it maintains only a fixed-size
+// max-heap of the lexicographically smallest maxDecodeHits document IDs so
+// large range/term scans avoid allocating or sorting all matching hits, and
+// returns totalOverride > 0 with the exact matched count.
 func tryIndexedESCustomQuery(
 	col *collections.Collection,
 	indexName string,
 	maxDecodeHits int,
 	clause *QueryClause,
-) ([]internalHit, bool, bool, error) {
+) ([]internalHit, int, bool, bool, error) {
 	if col == nil || clause == nil || clause.Kind == QueryMatchAll {
-		return nil, false, false, nil
+		return nil, 0, false, false, nil
 	}
 	plan, ok := buildIndexScanPlan(col, clause)
 	if !ok {
-		return nil, false, false, nil
+		return nil, 0, false, false, nil
 	}
 	if plan.empty {
-		return nil, false, true, nil
+		return nil, 0, false, true, nil
 	}
 
-	seen := make(map[string]struct{}, 64)
-	candidateIDs := make([][]byte, 0, 64)
-	truncated := false
+	if plan.exactCovered && maxDecodeHits > 0 {
+		// ScanIndexRange already deduplicates document IDs for multi-key /
+		// AllowArrayValuesInIndex collections. Maintain a fixed-K max-heap of
+		// the lexicographically smallest IDs so topHeap[0] is the largest ID in
+		// the current top-K window; all larger IDs only increment totalCount
+		// with zero allocations.
+		topHeap := make([][]byte, 0, min(maxDecodeHits, 64))
+		totalCount := 0
+		truncated := false
 
-	_, err := col.ScanIndexRange(plan.indexName, plan.opts, func(id []byte) (bool, error) {
-		if _, dup := seen[string(id)]; dup {
-			return true, nil
-		}
-		if len(candidateIDs) >= maxScanDocsCap {
-			truncated = true
-			return false, nil
-		}
-		cloned := bytes.Clone(id)
-		seen[string(cloned)] = struct{}{}
-		candidateIDs = append(candidateIDs, cloned)
-		return true, nil
-	})
-	if err != nil {
-		return nil, false, false, err
-	}
-	if len(candidateIDs) == 0 {
-		return nil, truncated, true, nil
-	}
-
-	// Sort candidate IDs in ascending primary-key order so the first
-	// maxDecodeHits matching documents match handleSearch's deterministic tie
-	// breaking (Score desc, Index asc, ID asc) and we only decode Sources for
-	// hits that can appear on the requested page.
-	sort.Slice(candidateIDs, func(i, j int) bool {
-		return bytes.Compare(candidateIDs[i], candidateIDs[j]) < 0
-	})
-
-	view, err := col.OpenCollectionReadView()
-	if err != nil {
-		return nil, false, false, err
-	}
-	defer view.Close()
-
-	if plan.exactCovered {
-		decodeCount := len(candidateIDs)
-		if maxDecodeHits > 0 && decodeCount > maxDecodeHits {
-			decodeCount = maxDecodeHits
-		}
-		out := make([]internalHit, 0, len(candidateIDs))
-		for start := 0; start < decodeCount; start += indexedFetchChunkSize {
-			end := start + indexedFetchChunkSize
-			if end > decodeCount {
-				end = decodeCount
+		_, err := col.ScanIndexRange(plan.indexName, plan.opts, func(id []byte) (bool, error) {
+			if totalCount >= maxExactCoveredIndexCountCap {
+				truncated = true
+				return false, nil
 			}
-			fetched, fErr := view.FetchDocumentsByID(candidateIDs[start:end], collections.DocumentFetchOptions{})
+			totalCount++
+			if len(topHeap) < maxDecodeHits {
+				topHeap = append(topHeap, bytes.Clone(id))
+				siftUpMaxBytesHeap(topHeap, len(topHeap)-1)
+				return true, nil
+			}
+			if bytes.Compare(id, topHeap[0]) < 0 {
+				topHeap[0] = append(topHeap[0][:0], id...)
+				siftDownMaxBytesHeap(topHeap, 0)
+			}
+			return true, nil
+		})
+		if err != nil {
+			return nil, 0, false, false, err
+		}
+		if totalCount == 0 {
+			return nil, 0, truncated, true, nil
+		}
+
+		sort.Slice(topHeap, func(i, j int) bool {
+			return bytes.Compare(topHeap[i], topHeap[j]) < 0
+		})
+
+		view, err := col.OpenCollectionReadView()
+		if err != nil {
+			return nil, 0, false, false, err
+		}
+		defer view.Close()
+
+		out := make([]internalHit, 0, len(topHeap))
+		for start := 0; start < len(topHeap); start += indexedFetchChunkSize {
+			end := start + indexedFetchChunkSize
+			if end > len(topHeap) {
+				end = len(topHeap)
+			}
+			fetched, fErr := view.FetchDocumentsByID(topHeap[start:end], collections.DocumentFetchOptions{})
 			if fErr != nil {
-				return nil, false, false, fErr
+				return nil, 0, false, false, fErr
 			}
 			if mErr := doccodec.MaterializeFetchResults(col, fetched.Results); mErr != nil {
-				return nil, false, false, mErr
+				return nil, 0, false, false, mErr
 			}
 			for _, fr := range fetched.Results {
 				if !fr.Found || len(fr.Document) == 0 {
@@ -547,14 +586,72 @@ func tryIndexedESCustomQuery(
 				})
 			}
 		}
-		for _, id := range candidateIDs[decodeCount:] {
-			out = append(out, internalHit{
-				Index: indexName,
-				ID:    string(id),
-				Score: 1.0,
-			})
+		return out, totalCount, truncated, true, nil
+	}
+
+	candidateIDs := make([][]byte, 0, 64)
+	truncated := false
+
+	_, err := col.ScanIndexRange(plan.indexName, plan.opts, func(id []byte) (bool, error) {
+		if len(candidateIDs) >= maxScanDocsCap {
+			truncated = true
+			return false, nil
 		}
-		return out, truncated, true, nil
+		candidateIDs = append(candidateIDs, bytes.Clone(id))
+		return true, nil
+	})
+	if err != nil {
+		return nil, 0, false, false, err
+	}
+	if len(candidateIDs) == 0 {
+		return nil, 0, truncated, true, nil
+	}
+
+	// Sort candidate IDs in ascending primary-key order so the first
+	// maxDecodeHits matching documents match handleSearch's deterministic tie
+	// breaking (Score desc, Index asc, ID asc) and we only decode Sources for
+	// hits that can appear on the requested page.
+	sort.Slice(candidateIDs, func(i, j int) bool {
+		return bytes.Compare(candidateIDs[i], candidateIDs[j]) < 0
+	})
+
+	view, err := col.OpenCollectionReadView()
+	if err != nil {
+		return nil, 0, false, false, err
+	}
+	defer view.Close()
+
+	if plan.exactCovered {
+		out := make([]internalHit, 0, len(candidateIDs))
+		for start := 0; start < len(candidateIDs); start += indexedFetchChunkSize {
+			end := start + indexedFetchChunkSize
+			if end > len(candidateIDs) {
+				end = len(candidateIDs)
+			}
+			fetched, fErr := view.FetchDocumentsByID(candidateIDs[start:end], collections.DocumentFetchOptions{})
+			if fErr != nil {
+				return nil, 0, false, false, fErr
+			}
+			if mErr := doccodec.MaterializeFetchResults(col, fetched.Results); mErr != nil {
+				return nil, 0, false, false, mErr
+			}
+			for _, fr := range fetched.Results {
+				if !fr.Found || len(fr.Document) == 0 {
+					continue
+				}
+				decoded, dErr := decodeLosslessSourceMap(fr.Document)
+				if dErr != nil {
+					continue
+				}
+				out = append(out, internalHit{
+					Index:  indexName,
+					ID:     string(fr.ID),
+					Score:  1.0,
+					Source: decoded,
+				})
+			}
+		}
+		return out, 0, truncated, true, nil
 	}
 
 	out := make([]internalHit, 0, min(len(candidateIDs), 64))
@@ -565,10 +662,10 @@ func tryIndexedESCustomQuery(
 		}
 		fetched, fErr := view.FetchDocumentsByID(candidateIDs[start:end], collections.DocumentFetchOptions{})
 		if fErr != nil {
-			return nil, false, false, fErr
+			return nil, 0, false, false, fErr
 		}
 		if mErr := doccodec.MaterializeFetchResults(col, fetched.Results); mErr != nil {
-			return nil, false, false, mErr
+			return nil, 0, false, false, mErr
 		}
 		for _, fr := range fetched.Results {
 			if !fr.Found || len(fr.Document) == 0 {
@@ -616,7 +713,7 @@ func tryIndexedESCustomQuery(
 			})
 		}
 	}
-	return out, truncated, true, nil
+	return out, 0, truncated, true, nil
 }
 
 func buildIndexScanPlan(col *collections.Collection, clause *QueryClause) (indexScanPlan, bool) {

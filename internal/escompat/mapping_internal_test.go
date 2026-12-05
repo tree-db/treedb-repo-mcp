@@ -1,11 +1,13 @@
 package escompat
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -155,5 +157,91 @@ func TestBuildIndexScanPlanExactCovered(t *testing.T) {
 				t.Fatalf("buildIndexScanPlan exactCovered=%v want %v (plan=%+v)", plan.exactCovered, tc.wantExactCovered, plan)
 			}
 		})
+	}
+}
+
+func TestTryIndexedESCustomQueryExactCoveredFixedKHeap(t *testing.T) {
+	root := t.TempDir()
+	repoDir := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(root, "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+	cfg.EnableESCompat = true
+	cfg.EnableESWrite = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	defs, err := parseCreateIndexMappings([]byte(`{
+		"mappings": {
+			"properties": {
+				"latency_ms": {"type": "integer"}
+			}
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("parseCreateIndexMappings: %v", err)
+	}
+	col, _, err := createESCollectionWithIndexes(st, "es_heap_test", defs)
+	if err != nil {
+		t.Fatalf("createESCollectionWithIndexes: %v", err)
+	}
+
+	const totalDocs = 1000
+	ids := make([][]byte, totalDocs)
+	docs := make([][]byte, totalDocs)
+	var expectedIDs []string
+	for i := 0; i < totalDocs; i++ {
+		id := fmt.Sprintf("doc_%06d", i)
+		v1 := 12 + (i % 40)
+		v2 := 50 + (i % 100)
+		ids[i] = []byte(id)
+		docs[i] = []byte(fmt.Sprintf(`{"latency_ms":[%d,%d]}`, v1, v2))
+		if (v1 >= 40 && v1 <= 60) || (v2 >= 40 && v2 <= 60) {
+			expectedIDs = append(expectedIDs, id)
+		}
+	}
+	if _, err := doccodec.InsertBatchJSON(col, ids, docs); err != nil {
+		t.Fatalf("InsertBatchJSON: %v", err)
+	}
+
+	req, err := parseSearchRequest([]byte(`{"size":10,"query":{"range":{"latency_ms":{"gte":40,"lte":60}}}}`))
+	if err != nil {
+		t.Fatalf("parseSearchRequest: %v", err)
+	}
+
+	hits, totalOverride, truncated, handled, err := tryIndexedESCustomQuery(col, "es_heap_test", 10, req.Query)
+	if err != nil {
+		t.Fatalf("tryIndexedESCustomQuery: %v", err)
+	}
+	if !handled {
+		t.Fatalf("expected handled=true")
+	}
+	if truncated {
+		t.Fatalf("expected truncated=false")
+	}
+	if totalOverride != len(expectedIDs) {
+		t.Fatalf("totalOverride=%d want %d", totalOverride, len(expectedIDs))
+	}
+	if len(hits) != 10 {
+		t.Fatalf("len(hits)=%d want 10 (fixed-K heap must not materialize all %d hits)", len(hits), len(expectedIDs))
+	}
+	for i := 0; i < 10; i++ {
+		if hits[i].ID != expectedIDs[i] {
+			t.Fatalf("hits[%d].ID=%q want %q", i, hits[i].ID, expectedIDs[i])
+		}
+		if hits[i].Source == nil {
+			t.Fatalf("hits[%d].Source is nil", i)
+		}
 	}
 }

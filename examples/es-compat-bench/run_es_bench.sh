@@ -12,6 +12,7 @@ QUERIES="${QUERIES:-50}"
 PORT="${PORT:-19200}"
 OPENSEARCH_PORT="${OPENSEARCH_PORT:-19201}"
 OPENSEARCH_IMAGE="${OPENSEARCH_IMAGE:-opensearchproject/opensearch:2.19.0}"
+ES_HEAP="${ES_HEAP:-2g}"
 ES_URL="${ES_URL:-}"
 WITH_OPENSEARCH="${WITH_OPENSEARCH:-0}"
 BIN="${BIN:-}"
@@ -23,6 +24,7 @@ while [[ $# -gt 0 ]]; do
     --queries|--iters) QUERIES="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --opensearch-port) OPENSEARCH_PORT="$2"; shift 2 ;;
+    --es-heap) ES_HEAP="$2"; shift 2 ;;
     --es-url) ES_URL="$2"; shift 2 ;;
     --with-opensearch) WITH_OPENSEARCH=1; shift ;;
     --bin) BIN="$2"; shift 2 ;;
@@ -37,6 +39,7 @@ Usage: run_es_bench.sh [options]
   --es-url URL        Optional Elasticsearch/OpenSearch URL for side-by-side comparison
   --with-opensearch   Launch an ephemeral OpenSearch 2.19.0 Docker container for comparison
   --opensearch-port P Local port for ephemeral OpenSearch container (default: 19201)
+  --es-heap SIZE      JVM heap size for ephemeral OpenSearch container (default: 2g)
   --bin PATH          Path to prebuilt treedb-repo-mcp binary (builds from source if omitted)
   --keep-dir          Preserve temporary benchmark directory on exit
 EOF
@@ -69,7 +72,7 @@ cleanup() {
     echo "Preserved benchmark workspace: ${WORK_DIR}"
   fi
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 if [[ -z "${BIN}" ]]; then
   BIN="${WORK_DIR}/treedb-repo-mcp"
@@ -115,7 +118,7 @@ if [[ "${WITH_OPENSEARCH}" == "1" ]]; then
     -p "127.0.0.1:${OPENSEARCH_PORT}:9200" \
     -e "discovery.type=single-node" \
     -e "DISABLE_SECURITY_PLUGIN=true" \
-    -e "OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m" \
+    -e "OPENSEARCH_JAVA_OPTS=-Xms${ES_HEAP} -Xmx${ES_HEAP}" \
     "${OPENSEARCH_IMAGE}" >/dev/null
   ES_URL="http://127.0.0.1:${OPENSEARCH_PORT}"
   OS_READY=0
@@ -169,10 +172,10 @@ INDEX_MAPPING = {
     }
 }
 
-def make_bulk_payload(index_name: str, count: int) -> bytes:
+def make_bulk_payload(index_name: str, start: int, count: int, id_width: int = 6) -> bytes:
     lines = []
     base_id = 9007199254740992  # 2^53 boundary
-    for i in range(count):
+    for i in range(start, start + count):
         cat = CATEGORIES[i % len(CATEGORIES)]
         reg = REGIONS[i % len(REGIONS)]
         doc = {
@@ -186,7 +189,7 @@ def make_bulk_payload(index_name: str, count: int) -> bytes:
                 f"batch {i} with snapshot isolation and range scan telemetry."
             ),
         }
-        lines.append(json.dumps({"index": {"_index": index_name, "_id": f"doc_{i:06d}"}}))
+        lines.append(json.dumps({"index": {"_index": index_name, "_id": f"doc_{i:0{id_width}d}"}}))
         lines.append(json.dumps(doc))
     return ("\n".join(lines) + "\n").encode("utf-8")
 
@@ -238,12 +241,17 @@ def bench_target(label: str, base_url: str, pid: int | None, storage_dir: str | 
     if not create_resp.get("acknowledged", False):
         raise RuntimeError(f"{label} PUT /{index_name} failed: {create_resp}")
 
-    payload = make_bulk_payload(index_name, docs_n)
-    t0 = time.perf_counter()
-    bulk_resp = request_json(f"{base_url}/_bulk", payload, "application/x-ndjson", method="POST")
-    ingest_sec = time.perf_counter() - t0
-    if bulk_resp.get("errors"):
-        raise RuntimeError(f"{label} bulk errors: {bulk_resp}")
+    bulk_chunk_size = 10000
+    id_width = max(6, len(str(max(docs_n - 1, 0))))
+    ingest_sec = 0.0
+    for chunk_start in range(0, docs_n, bulk_chunk_size):
+        chunk_count = min(bulk_chunk_size, docs_n - chunk_start)
+        payload = make_bulk_payload(index_name, chunk_start, chunk_count, id_width)
+        t0 = time.perf_counter()
+        bulk_resp = request_json(f"{base_url}/_bulk", payload, "application/x-ndjson", method="POST")
+        ingest_sec += time.perf_counter() - t0
+        if bulk_resp.get("errors"):
+            raise RuntimeError(f"{label} bulk errors (offset={chunk_start}): {bulk_resp}")
 
     try:
         # Refresh if external ES/OpenSearch

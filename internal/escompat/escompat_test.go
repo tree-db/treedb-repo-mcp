@@ -1585,26 +1585,29 @@ func TestExactCoveredArrayRange10kParityAndPagination(t *testing.T) {
 	}
 
 	categories := []string{"payments", "storage", "auth", "search", "telemetry"}
-	ingestIndex := func(idxName string) {
+	ingestIndexSingleBulk := func(idxName string) {
 		t.Helper()
-		for start := 0; start < totalDocs; start += 2000 {
-			var b strings.Builder
-			for i := start; i < start+2000; i++ {
-				cat := categories[i%len(categories)]
-				fmt.Fprintf(&b, "{\"index\":{\"_index\":%q,\"_id\":\"doc_%06d\"}}\n", idxName, i)
-				fmt.Fprintf(&b, "{\"category\":%q,\"latency_ms\":[%d,%d],\"title\":\"Incident %d in %s\"}\n",
-					cat, 12+(i%40), 50+(i%100), i, cat)
-			}
-			rec, resp := doJSONReq(t, h, http.MethodPost, "/_bulk", b.String())
-			if rec.Code != http.StatusOK || resp["errors"] != false {
-				t.Fatalf("bulk chunk %d on %s failed: status=%d body=%s", start, idxName, rec.Code, rec.Body.String())
-			}
+		var b strings.Builder
+		b.Grow(totalDocs * 160)
+		for i := 0; i < totalDocs; i++ {
+			cat := categories[i%len(categories)]
+			fmt.Fprintf(&b, "{\"index\":{\"_index\":%q,\"_id\":\"doc_%06d\"}}\n", idxName, i)
+			fmt.Fprintf(&b, "{\"category\":%q,\"latency_ms\":[%d,%d],\"title\":\"Incident %d in %s\"}\n",
+				cat, 12+(i%40), 50+(i%100), i, cat)
+		}
+		rec, resp := doJSONReq(t, h, http.MethodPost, "/_bulk", b.String())
+		if rec.Code != http.StatusOK || resp["errors"] != false {
+			t.Fatalf("single 10k bulk on %s failed: status=%d body=%s", idxName, rec.Code, rec.Body.String())
+		}
+		items, _ := resp["items"].([]any)
+		if len(items) != totalDocs {
+			t.Fatalf("single 10k bulk on %s returned %d items, want %d", idxName, len(items), totalDocs)
 		}
 	}
-	ingestIndex(mappedIndex)
-	ingestIndex(unmappedIndex)
+	ingestIndexSingleBulk(mappedIndex)
+	ingestIndexSingleBulk(unmappedIndex)
 
-	assertParity := func(name, queryBody string) {
+	assertParity := func(name, queryBody string, wantTotal int, wantPageLen int) {
 		t.Helper()
 		recM, respM := doJSONReq(t, h, http.MethodPost, "/"+mappedIndex+"/_search", queryBody)
 		if recM.Code != http.StatusOK {
@@ -1619,13 +1622,16 @@ func TestExactCoveredArrayRange10kParityAndPagination(t *testing.T) {
 		if int(totM["value"].(float64)) != int(totU["value"].(float64)) || totM["relation"] != totU["relation"] {
 			t.Fatalf("%s total mismatch: mapped=%+v unmapped=%+v", name, totM, totU)
 		}
+		if wantTotal > 0 && int(totM["value"].(float64)) != wantTotal {
+			t.Fatalf("%s total=%d want %d", name, int(totM["value"].(float64)), wantTotal)
+		}
 		if int(totM["value"].(float64)) == 0 {
 			t.Fatalf("%s expected non-zero total hits", name)
 		}
 		hitsM := extractHits(respM)
 		hitsU := extractHits(respU)
-		if len(hitsM) != len(hitsU) || len(hitsM) != 10 {
-			t.Fatalf("%s hit count mismatch: mapped=%d unmapped=%d", name, len(hitsM), len(hitsU))
+		if len(hitsM) != len(hitsU) || len(hitsM) != wantPageLen {
+			t.Fatalf("%s hit count mismatch: mapped=%d unmapped=%d want=%d", name, len(hitsM), len(hitsU), wantPageLen)
 		}
 		for i := range hitsM {
 			if hitsM[i]["_id"] != hitsU[i]["_id"] {
@@ -1639,10 +1645,34 @@ func TestExactCoveredArrayRange10kParityAndPagination(t *testing.T) {
 		}
 	}
 
-	assertParity("top10_range", `{"size":10,"query":{"range":{"latency_ms":{"gte":40,"lte":60}}}}`)
-	assertParity("page2_from10_size10", `{"from":10,"size":10,"query":{"range":{"latency_ms":{"gte":40,"lte":60}}}}`)
-	assertParity("single_bool_filter", `{"from":10,"size":10,"query":{"bool":{"filter":[{"range":{"latency_ms":{"gte":40,"lte":60}}}]}}}`)
-	assertParity("multi_clause_bool", `{"size":10,"query":{"bool":{"filter":[{"term":{"category":"storage"}},{"range":{"latency_ms":{"gte":40,"lte":60}}}]}}}`)
+	assertParity("top10_range", `{"size":10,"query":{"range":{"latency_ms":{"gte":40,"lte":60}}}}`, 3950, 10)
+	assertParity("page2_from10_size10", `{"from":10,"size":10,"query":{"range":{"latency_ms":{"gte":40,"lte":60}}}}`, 3950, 10)
+	assertParity("size0_count_only", `{"size":0,"query":{"range":{"latency_ms":{"gte":40,"lte":60}}}}`, 3950, 0)
+	assertParity("single_bool_filter", `{"from":10,"size":10,"query":{"bool":{"filter":[{"range":{"latency_ms":{"gte":40,"lte":60}}}]}}}`, 3950, 10)
+	assertParity("multi_clause_bool", `{"size":10,"query":{"bool":{"filter":[{"term":{"category":"storage"}},{"range":{"latency_ms":{"gte":40,"lte":60}}}]}}}`, 0, 10)
+
+	// Multi-index search must keep exact total and deterministic tie-breaking
+	// across both mapped and unmapped indices.
+	recMulti, respMulti := doJSONReq(t, h, http.MethodPost, "/"+mappedIndex+","+unmappedIndex+"/_search", `{"size":10,"query":{"range":{"latency_ms":{"gte":40,"lte":60}}}}`)
+	if recMulti.Code != http.StatusOK {
+		t.Fatalf("multi-index search failed: status=%d body=%s", recMulti.Code, recMulti.Body.String())
+	}
+	totMulti := respMulti["hits"].(map[string]any)["total"].(map[string]any)
+	if int(totMulti["value"].(float64)) != 7900 || totMulti["relation"] != "eq" {
+		t.Fatalf("multi-index total=%+v want value=7900 relation=eq", totMulti)
+	}
+	multiHits := extractHits(respMulti)
+	if len(multiHits) != 10 {
+		t.Fatalf("multi-index hit count=%d want 10", len(multiHits))
+	}
+	for i, hit := range multiHits {
+		if hit["_index"] != mappedIndex {
+			t.Fatalf("multi-index hit[%d] _index=%v want %s (lexicographically first index)", i, hit["_index"], mappedIndex)
+		}
+		if hit["_source"] == nil {
+			t.Fatalf("multi-index hit[%d] missing _source", i)
+		}
+	}
 }
 
 func TestMatchFilterSinglePassScoreOnly(t *testing.T) {
