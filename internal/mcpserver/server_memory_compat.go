@@ -369,6 +369,12 @@ func (s *Server) handleSMCreateEntities(ctx context.Context, args jsoncodec.RawM
 	if hasVectors {
 		embedTexts = make([][]byte, 0, len(entities))
 	}
+	type entityCandidate struct {
+		ent serverMemoryEntity
+		id  string
+	}
+	candidates := make([]entityCandidate, 0, len(entities))
+	candidateIDs := make([][]byte, 0, len(entities))
 	seen := make(map[string]struct{}, len(entities))
 
 	for _, ent := range entities {
@@ -379,13 +385,45 @@ func (s *Server) handleSMCreateEntities(ctx context.Context, args jsoncodec.RawM
 			continue
 		}
 		seen[ent.Name] = struct{}{}
-
 		id := serverMemoryEntityID(ent.Name)
-		if existing, found, err := s.loadSMEntityByIDLocked(id); err != nil {
+		candidates = append(candidates, entityCandidate{ent: ent, id: id})
+		candidateIDs = append(candidateIDs, []byte(id))
+	}
+
+	var fetched []collections.DocumentFetchResult
+	if len(candidateIDs) > 0 {
+		view, err := s.store.AgentMemories.OpenCollectionReadView()
+		if err != nil {
 			return errToolResult("read entity: " + err.Error())
-		} else if found && existing.Name == ent.Name {
-			// Match @modelcontextprotocol/server-memory: ignore existing entity names.
-			continue
+		}
+		resp, err := view.FetchDocumentsByID(candidateIDs, collections.DocumentFetchOptions{})
+		closeErr := view.Close()
+		if err != nil {
+			return errToolResult("read entity: " + err.Error())
+		}
+		if closeErr != nil {
+			return errToolResult("read entity: " + closeErr.Error())
+		}
+		fetched = resp.Results
+		if err := doccodec.MaterializeFetchResults(s.store.AgentMemories, fetched); err != nil {
+			return errToolResult("read entity: " + err.Error())
+		}
+	}
+
+	for i, cand := range candidates {
+		ent := cand.ent
+		id := cand.id
+		if i < len(fetched) && fetched[i].Found && len(fetched[i].Document) > 0 {
+			var rec memory.MemoryRecord
+			if err := memory.DecodeMemoryRecord(fetched[i].Document, &rec); err != nil {
+				return errToolResult("read entity: " + err.Error())
+			}
+			if rec.Active && rec.Namespace == serverMemoryNamespace {
+				if existing, ok := decodeSMEntityPayload(rec); ok && existing.Name == ent.Name {
+					// Match @modelcontextprotocol/server-memory: ignore existing entity names.
+					continue
+				}
+			}
 		}
 
 		ent.Observations = dedupeStringsPreserveOrder(ent.Observations)
@@ -442,6 +480,12 @@ func (s *Server) handleSMCreateRelations(_ context.Context, args jsoncodec.RawMe
 	created := make([]serverMemoryRelation, 0, len(relations))
 	ids := make([][]byte, 0, len(relations))
 	docs := make([][]byte, 0, len(relations))
+	type relationCandidate struct {
+		rel serverMemoryRelation
+		id  string
+	}
+	candidates := make([]relationCandidate, 0, len(relations))
+	candidateIDs := make([][]byte, 0, len(relations))
 	seen := make(map[string]struct{}, len(relations))
 
 	for _, rel := range relations {
@@ -456,10 +500,36 @@ func (s *Server) handleSMCreateRelations(_ context.Context, args jsoncodec.RawMe
 			continue
 		}
 		seen[id] = struct{}{}
+		candidates = append(candidates, relationCandidate{rel: rel, id: id})
+		candidateIDs = append(candidateIDs, []byte(id))
+	}
 
-		if raw, err := doccodec.GetJSON(s.store.MemoryEdges, []byte(id)); err == nil && len(raw) > 0 {
+	var fetched []collections.DocumentFetchResult
+	if len(candidateIDs) > 0 {
+		view, err := s.store.MemoryEdges.OpenCollectionReadView()
+		if err != nil {
+			return errToolResult("read relations: " + err.Error())
+		}
+		resp, err := view.FetchDocumentsByID(candidateIDs, collections.DocumentFetchOptions{})
+		closeErr := view.Close()
+		if err != nil {
+			return errToolResult("read relations: " + err.Error())
+		}
+		if closeErr != nil {
+			return errToolResult("read relations: " + closeErr.Error())
+		}
+		fetched = resp.Results
+		if err := doccodec.MaterializeFetchResults(s.store.MemoryEdges, fetched); err != nil {
+			return errToolResult("read relations: " + err.Error())
+		}
+	}
+
+	for i, cand := range candidates {
+		rel := cand.rel
+		id := cand.id
+		if i < len(fetched) && fetched[i].Found && len(fetched[i].Document) > 0 {
 			var prev memory.EdgeRecord
-			if memory.DecodeEdgeRecord(raw, &prev) == nil && prev.Active {
+			if memory.DecodeEdgeRecord(fetched[i].Document, &prev) == nil && prev.Active {
 				// Duplicate relation: ignore.
 				continue
 			}

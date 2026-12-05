@@ -96,9 +96,11 @@ var ConservativeStopWords = []string{
 // Store owns the TreeDB database handle, collection handles, and optional
 // embedder for one repository.
 type Store struct {
-	cfg               config.Config
-	readOnly          bool
-	durabilityProfile treedb.Profile
+	cfg                config.Config
+	readOnly           bool
+	memoryOnly         bool
+	serverMemoryCompat bool
+	durabilityProfile  treedb.Profile
 
 	backend        *backenddb.DB
 	closeDB        func() error
@@ -197,11 +199,14 @@ type openOptions struct {
 	ReadOnly              bool
 	BulkSync              bool
 	BackgroundIndexVacuum bool
+	MemoryOnly            bool
+	LowMemoryCache        bool
+	ServerMemoryCompat    bool
 	RemoteSegments        []treedb.RemoteValueLogSegment
 	RemoteColumnAssets    []treedb.RemoteColumnAsset
 }
 
-func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync, backgroundIndexVacuum bool) treedb.Options {
+func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync, backgroundIndexVacuum, lowMemoryCache bool) treedb.Options {
 	opts := treedb.OptionsForSemantic(profile, dbDir)
 	opts.IndexOuterLeavesInValueLog = true
 	opts.ValueLog.PointerThreshold = 512
@@ -220,6 +225,13 @@ func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync, backgr
 		// TreeDB's default FlushThreshold (which would amplify COW leaf rewrites).
 		opts.LeafPageReadCacheEntries = 8192
 		opts.ValueLog.GroupedFrameCacheEntries = 512
+		opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
+	} else if lowMemoryCache {
+		// Standalone agentmemory / server-memory compat processes serve focused
+		// memory graphs rather than multi-GB code indexes, so right-size native
+		// TreeDB leaf/frame caches (~16 MiB each instead of ~152 MiB + 64 MiB).
+		opts.LeafPageReadCacheEntries = 4096
+		opts.ValueLog.GroupedFrameCacheEntries = 1024
 		opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
 	} else {
 		if backgroundIndexVacuum {
@@ -241,6 +253,19 @@ func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync, backgr
 // Open opens (or initializes) the TreeDB store for cfg.
 func Open(cfg config.Config, readOnly bool) (*Store, error) {
 	return openWithOptions(cfg, openOptions{ReadOnly: readOnly})
+}
+
+// OpenForMemory opens (or initializes) a lean memory-only TreeDB store with
+// right-sized caches and only the agent_memories and memory_edges collections.
+// When serverMemoryCompat is true, fresh agent_memories collections use the
+// lean server-memory compat index schema (namespace + sm_trigrams).
+func OpenForMemory(cfg config.Config, readOnly bool, serverMemoryCompat bool) (*Store, error) {
+	return openWithOptions(cfg, openOptions{
+		ReadOnly:           readOnly,
+		MemoryOnly:         true,
+		LowMemoryCache:     true,
+		ServerMemoryCompat: serverMemoryCompat,
+	})
 }
 
 // OpenForDaemon opens (or initializes) the TreeDB store in long-lived daemon
@@ -302,6 +327,11 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 		}
 		opts.ValueLog.GroupedFrameCacheEntries = 8192
 		opts.ValueLog.GroupedFrameCacheMaxBytes = 128 << 20
+		if openOpts.LowMemoryCache {
+			opts.LeafPageReadCacheEntries = 4096
+			opts.ValueLog.GroupedFrameCacheEntries = 1024
+			opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
+		}
 		if len(openOpts.RemoteSegments) > 0 {
 			opts.ValueLog.RemoteSegments = append([]treedb.RemoteValueLogSegment(nil), openOpts.RemoteSegments...)
 		}
@@ -347,7 +377,7 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 			}
 		}
 		durabilityProfile = profile
-		opts := buildRWTreeDBOptions(profile, dbDir, openOpts.BulkSync, openOpts.BackgroundIndexVacuum)
+		opts := buildRWTreeDBOptions(profile, dbDir, openOpts.BulkSync, openOpts.BackgroundIndexVacuum, openOpts.LowMemoryCache)
 		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			return nil, fmt.Errorf("open treedb %q: %w", dbDir, err)
@@ -358,10 +388,12 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 	s := &Store{
 		cfg:                  cfg,
 		readOnly:             readOnly,
+		memoryOnly:           openOpts.MemoryOnly,
+		serverMemoryCompat:   openOpts.ServerMemoryCompat,
 		durabilityProfile:    durabilityProfile,
 		backend:              backend,
-		closeDB:         closeFn,
-		manager:         mgr,
+		closeDB:              closeFn,
+		manager:              mgr,
 		syncStateCache:       make(map[string]SyncStateRecord, 2),
 		syncStateLoaded:      make(map[string]bool, 2),
 		syncStatePersistedAt: make(map[string]time.Time, 2),
@@ -770,19 +802,20 @@ func (s *Store) Close() error {
 	return errors.Join(errs...)
 }
 
-// SyncDurable flushes all pending collection writes and ensures crash
-// durability: under ProfileCommandWALDurable it commits a fast WAL sync
-// barrier (SyncForStandaloneWriteConcern) without a full checkpoint, while
-// under ProfileNoWALFast it runs a TreeDB backend Checkpoint.
+// SyncDurable ensures crash durability for pending collection writes:
+// under ProfileCommandWALDurable it commits a fast WAL sync barrier via
+// SyncForStandaloneWriteConcern (which syncs the native command WAL directly
+// without forcing a full FlushAll + checkpoint), while under ProfileNoWALFast
+// it flushes all collections and runs a TreeDB backend Checkpoint.
 func (s *Store) SyncDurable() error {
 	if s.readOnly {
 		return nil
 	}
-	if err := s.manager.FlushAll(); err != nil {
-		return err
-	}
 	if s.durabilityProfile == treedb.ProfileCommandWALDurable {
 		_, err := s.manager.SyncForStandaloneWriteConcern()
+		return err
+	}
+	if err := s.manager.FlushAll(); err != nil {
 		return err
 	}
 	if s.backend != nil {
@@ -1018,6 +1051,37 @@ func smTrigramTextIndexDef() collections.TextIndexDefinition {
 	}
 }
 
+func agentMemoriesFullIndexes() []collections.IndexDefinition {
+	return []collections.IndexDefinition{
+		{Name: "namespace", Field: "namespace", ValueType: collections.IndexValueString},
+		{Name: "kind", Field: "kind", ValueType: collections.IndexValueString},
+		{Name: "tier", Field: "tier", ValueType: collections.IndexValueString},
+		{Name: "verification_status", Field: "verification_status", ValueType: collections.IndexValueString},
+		{Name: "tags", Field: "tags", ValueType: collections.IndexValueString},
+		{Name: "linked_paths", Field: "linked_paths", ValueType: collections.IndexValueString},
+		{Name: "active", Field: "active", ValueType: collections.IndexValueBool},
+		{Name: "valid_from", Field: "valid_from", ValueType: collections.IndexValueInt64},
+		{Name: "valid_until", Field: "valid_until", ValueType: collections.IndexValueInt64},
+		{Name: "updated_at", Field: "updated_at", ValueType: collections.IndexValueInt64},
+	}
+}
+
+func agentMemoriesLexicalTextIndexDef() collections.TextIndexDefinition {
+	return collections.TextIndexDefinition{
+		Name:            TextIndexName,
+		Version:         collections.TextIndexVersionV2,
+		Analyzer:        TextAnalyzer,
+		AnalyzerOptions: TextAnalyzerOptions(),
+		StorePositions:  true,
+		Fields: []collections.TextIndexField{
+			{Field: "title", Weight: 3.0},
+			{Field: "tags_text", Weight: 2.0},
+			{Field: "linked_text", Weight: 1.5},
+			{Field: "body", Weight: 1.0},
+		},
+	}
+}
+
 // TextAnalyzerFingerprintFor returns a deterministic fingerprint encoding the
 // lexical analyzer, stemmer, and normalized stopword list.
 func TextAnalyzerFingerprintFor(analyzer collections.TextAnalyzer, opts *collections.TextAnalyzerOptions) string {
@@ -1230,198 +1294,75 @@ func (s *Store) ensureCollections() error {
 	// ColumnRetainedPayloadEncodingTemplateV1 on the 4 vector-enabled
 	// ColumnStore collections; only code_graph_adj stays DocumentFormatBSON.
 	// Reopening pre-existing DocumentFormatJSON stores remains supported.
-	metas := []*collections.CollectionMeta{
-		{
-			Name: ColRepoChunks,
-			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatTemplateV1,
-				DataRootStoragePolicy:   collections.RootStorageDefault,
-				IndexStateStoragePolicy: collections.RootStorageDefault,
-				ColumnStore:             s.optionalColumnStore(),
-			},
-			Indexes: []collections.IndexDefinition{
-				{Name: "top_dir", Field: "meta.top_dir", ValueType: collections.IndexValueString},
-				{Name: "sub_dir", Field: "meta.sub_dir", ValueType: collections.IndexValueString},
-				{Name: "ext", Field: "meta.ext", ValueType: collections.IndexValueString},
-				{Name: "lang", Field: "meta.lang", ValueType: collections.IndexValueString},
-				{Name: "path", Field: "path", ValueType: collections.IndexValueString},
-				{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
-				{Name: "updated_at", Field: "meta.updated_at", ValueType: collections.IndexValueInt64},
-			},
-			TextIndexes: []collections.TextIndexDefinition{{
-				Name:            TextIndexName,
-				Version:         collections.TextIndexVersionV2,
-				Analyzer:        TextAnalyzer,
-				AnalyzerOptions: TextAnalyzerOptions(),
-				StorePositions:  true,
-				Fields: []collections.TextIndexField{
-					{Field: "title", Weight: 3.0},
-					{Field: "heading", Weight: 2.5},
-					{Field: "path", Weight: 2.0},
-					{Field: "body", Weight: 1.0},
+	agentMemoriesIndexes := agentMemoriesFullIndexes()
+	agentMemoriesTextIndexes := []collections.TextIndexDefinition{
+		agentMemoriesLexicalTextIndexDef(),
+		smTrigramTextIndexDef(),
+	}
+	if s.serverMemoryCompat {
+		agentMemoriesIndexes = []collections.IndexDefinition{
+			{Name: "namespace", Field: "namespace", ValueType: collections.IndexValueString},
+		}
+		agentMemoriesTextIndexes = []collections.TextIndexDefinition{
+			smTrigramTextIndexDef(),
+		}
+	}
+	agentMemoriesMeta := &collections.CollectionMeta{
+		Name: ColAgentMemories,
+		Options: collections.CollectionOptions{
+			DocumentFormat:          collections.DocumentFormatTemplateV1,
+			AllowArrayValuesInIndex: true,
+			DataRootStoragePolicy:   collections.RootStorageDefault,
+			IndexStateStoragePolicy: collections.RootStorageDefault,
+			ColumnStore:             s.optionalColumnStore(),
+		},
+		Indexes:       agentMemoriesIndexes,
+		TextIndexes:   agentMemoriesTextIndexes,
+		VectorIndexes: s.optionalVectorIndexes(),
+	}
+	memoryEdgesMeta := &collections.CollectionMeta{
+		Name: ColMemoryEdges,
+		Options: collections.CollectionOptions{
+			DocumentFormat:          collections.DocumentFormatTemplateV1,
+			DataRootStoragePolicy:   collections.RootStorageDefault,
+			IndexStateStoragePolicy: collections.RootStorageDefault,
+		},
+		Indexes: []collections.IndexDefinition{
+			{Name: "src_entity", Field: "src_entity", ValueType: collections.IndexValueString},
+			{Name: "dst_entity", Field: "dst_entity", ValueType: collections.IndexValueString},
+			{Name: "relation", Field: "relation", ValueType: collections.IndexValueString},
+			{Name: "memory_id", Field: "memory_id", ValueType: collections.IndexValueString},
+			{Name: "namespace", Field: "namespace", ValueType: collections.IndexValueString},
+			{Name: "active", Field: "active", ValueType: collections.IndexValueBool},
+		},
+	}
+
+	var metas []*collections.CollectionMeta
+	if s.memoryOnly {
+		metas = []*collections.CollectionMeta{
+			agentMemoriesMeta,
+			memoryEdgesMeta,
+		}
+	} else {
+		metas = []*collections.CollectionMeta{
+			{
+				Name: ColRepoChunks,
+				Options: collections.CollectionOptions{
+					DocumentFormat:          collections.DocumentFormatTemplateV1,
+					DataRootStoragePolicy:   collections.RootStorageDefault,
+					IndexStateStoragePolicy: collections.RootStorageDefault,
+					ColumnStore:             s.optionalColumnStore(),
 				},
-			}},
-			VectorIndexes: s.optionalVectorIndexes(),
-		},
-		{
-			Name: ColRepoSymbols,
-			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatTemplateV1,
-				DataRootStoragePolicy:   collections.RootStorageDefault,
-				IndexStateStoragePolicy: collections.RootStorageDefault,
-			},
-			Indexes: []collections.IndexDefinition{
-				{Name: "name", Field: "name", ValueType: collections.IndexValueString},
-				{Name: "name_lower", Field: "name_lower", ValueType: collections.IndexValueString},
-				{Name: "qualified_name", Field: "scoped_name", ValueType: collections.IndexValueString},
-				{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
-			},
-			TextIndexes: []collections.TextIndexDefinition{{
-				Name:            TextIndexName,
-				Version:         collections.TextIndexVersionV2,
-				Analyzer:        TextAnalyzer,
-				AnalyzerOptions: TextAnalyzerOptions(),
-				StorePositions:  false,
-				Fields: []collections.TextIndexField{
-					{Field: "name", Weight: 6.0},
-					{Field: "scoped_name", Weight: 4.0},
+				Indexes: []collections.IndexDefinition{
+					{Name: "top_dir", Field: "meta.top_dir", ValueType: collections.IndexValueString},
+					{Name: "sub_dir", Field: "meta.sub_dir", ValueType: collections.IndexValueString},
+					{Name: "ext", Field: "meta.ext", ValueType: collections.IndexValueString},
+					{Name: "lang", Field: "meta.lang", ValueType: collections.IndexValueString},
+					{Name: "path", Field: "path", ValueType: collections.IndexValueString},
+					{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
+					{Name: "updated_at", Field: "meta.updated_at", ValueType: collections.IndexValueInt64},
 				},
-			}},
-		},
-		{
-			Name: ColRepoEdges,
-			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatTemplateV1,
-				AllowArrayValuesInIndex: true,
-				DataRootStoragePolicy:   collections.RootStorageDefault,
-				IndexStateStoragePolicy: collections.RootStorageDefault,
-			},
-			Indexes: repoEdgesV2Indexes(),
-		},
-		{
-			Name: ColRepoFilesMeta,
-			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatTemplateV1,
-				DataRootStoragePolicy:   collections.RootStorageDefault,
-				IndexStateStoragePolicy: collections.RootStorageDefault,
-			},
-		},
-		{
-			Name: ColDocOutlines,
-			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatTemplateV1,
-				AllowArrayValuesInIndex: true,
-				DataRootStoragePolicy:   collections.RootStorageDefault,
-				IndexStateStoragePolicy: collections.RootStorageDefault,
-			},
-			Indexes: []collections.IndexDefinition{
-				{Name: "doc_ids", Field: "doc_ids", ValueType: collections.IndexValueString},
-			},
-		},
-		{
-			Name: ColDocEdges,
-			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatTemplateV1,
-				DataRootStoragePolicy:   collections.RootStorageDefault,
-				IndexStateStoragePolicy: collections.RootStorageDefault,
-			},
-			Indexes: []collections.IndexDefinition{
-				{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
-				{Name: "source_path", Field: "source_path", ValueType: collections.IndexValueString},
-				{Name: "target_key", Field: "target_key", ValueType: collections.IndexValueString},
-				{Name: "kind", Field: "kind", ValueType: collections.IndexValueString},
-			},
-		},
-		{
-			Name: ColGHItems,
-			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatTemplateV1,
-				AllowArrayValuesInIndex: true,
-				DataRootStoragePolicy:   collections.RootStorageDefault,
-				IndexStateStoragePolicy: collections.RootStorageDefault,
-				ColumnStore:             s.optionalColumnStore(),
-			},
-			Indexes: []collections.IndexDefinition{
-				{Name: "kind", Field: "meta.kind", ValueType: collections.IndexValueString},
-				{Name: "number", Field: "meta.number", ValueType: collections.IndexValueInt64},
-				{Name: "state", Field: "meta.state", ValueType: collections.IndexValueString},
-				{Name: "author", Field: "meta.author", ValueType: collections.IndexValueString},
-				{Name: "is_bot", Field: "meta.is_bot", ValueType: collections.IndexValueBool},
-				{Name: "labels", Field: "meta.labels", ValueType: collections.IndexValueString},
-				{Name: "created_at", Field: "meta.created_at", ValueType: collections.IndexValueInt64},
-				{Name: "updated_at", Field: "meta.updated_at", ValueType: collections.IndexValueInt64},
-				{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
-			},
-			TextIndexes: []collections.TextIndexDefinition{{
-				Name:            TextIndexName,
-				Version:         collections.TextIndexVersionV2,
-				Analyzer:        TextAnalyzer,
-				AnalyzerOptions: TextAnalyzerOptions(),
-				StorePositions:  true,
-				Fields: []collections.TextIndexField{
-					{Field: "title", Weight: 3.5},
-					{Field: "labels_text", Weight: 2.0},
-					{Field: "files_changed", Weight: 1.5},
-					{Field: "body", Weight: 1.0},
-				},
-			}},
-			VectorIndexes: s.optionalVectorIndexes(),
-		},
-		{
-			Name: ColGHComments,
-			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatTemplateV1,
-				DataRootStoragePolicy:   collections.RootStorageDefault,
-				IndexStateStoragePolicy: collections.RootStorageDefault,
-				ColumnStore:             s.optionalColumnStore(),
-			},
-			Indexes: []collections.IndexDefinition{
-				{Name: "parent_kind", Field: "meta.parent_kind", ValueType: collections.IndexValueString},
-				{Name: "parent_number", Field: "meta.parent_number", ValueType: collections.IndexValueInt64},
-				{Name: "comment_kind", Field: "meta.comment_kind", ValueType: collections.IndexValueString},
-				{Name: "author", Field: "meta.author", ValueType: collections.IndexValueString},
-				{Name: "is_bot", Field: "meta.is_bot", ValueType: collections.IndexValueBool},
-				{Name: "created_at", Field: "meta.created_at", ValueType: collections.IndexValueInt64},
-				{Name: "updated_at", Field: "meta.updated_at", ValueType: collections.IndexValueInt64},
-				{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
-			},
-			TextIndexes: []collections.TextIndexDefinition{{
-				Name:            TextIndexName,
-				Version:         collections.TextIndexVersionV2,
-				Analyzer:        TextAnalyzer,
-				AnalyzerOptions: TextAnalyzerOptions(),
-				StorePositions:  true,
-				Fields: []collections.TextIndexField{
-					{Field: "parent_title", Weight: 1.5},
-					{Field: "review_path", Weight: 1.5},
-					{Field: "body", Weight: 1.0},
-				},
-			}},
-			VectorIndexes: s.optionalVectorIndexes(),
-		},
-		{
-			Name: ColAgentMemories,
-			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatTemplateV1,
-				AllowArrayValuesInIndex: true,
-				DataRootStoragePolicy:   collections.RootStorageDefault,
-				IndexStateStoragePolicy: collections.RootStorageDefault,
-				ColumnStore:             s.optionalColumnStore(),
-			},
-			Indexes: []collections.IndexDefinition{
-				{Name: "namespace", Field: "namespace", ValueType: collections.IndexValueString},
-				{Name: "kind", Field: "kind", ValueType: collections.IndexValueString},
-				{Name: "tier", Field: "tier", ValueType: collections.IndexValueString},
-				{Name: "verification_status", Field: "verification_status", ValueType: collections.IndexValueString},
-				{Name: "tags", Field: "tags", ValueType: collections.IndexValueString},
-				{Name: "linked_paths", Field: "linked_paths", ValueType: collections.IndexValueString},
-				{Name: "active", Field: "active", ValueType: collections.IndexValueBool},
-				{Name: "valid_from", Field: "valid_from", ValueType: collections.IndexValueInt64},
-				{Name: "valid_until", Field: "valid_until", ValueType: collections.IndexValueInt64},
-				{Name: "updated_at", Field: "updated_at", ValueType: collections.IndexValueInt64},
-			},
-			TextIndexes: []collections.TextIndexDefinition{
-				{
+				TextIndexes: []collections.TextIndexDefinition{{
 					Name:            TextIndexName,
 					Version:         collections.TextIndexVersionV2,
 					Analyzer:        TextAnalyzer,
@@ -1429,85 +1370,206 @@ func (s *Store) ensureCollections() error {
 					StorePositions:  true,
 					Fields: []collections.TextIndexField{
 						{Field: "title", Weight: 3.0},
-						{Field: "tags_text", Weight: 2.0},
-						{Field: "linked_text", Weight: 1.5},
+						{Field: "heading", Weight: 2.5},
+						{Field: "path", Weight: 2.0},
 						{Field: "body", Weight: 1.0},
 					},
+				}},
+				VectorIndexes: s.optionalVectorIndexes(),
+			},
+			{
+				Name: ColRepoSymbols,
+				Options: collections.CollectionOptions{
+					DocumentFormat:          collections.DocumentFormatTemplateV1,
+					DataRootStoragePolicy:   collections.RootStorageDefault,
+					IndexStateStoragePolicy: collections.RootStorageDefault,
 				},
-				smTrigramTextIndexDef(),
-			},
-			VectorIndexes: s.optionalVectorIndexes(),
-		},
-		{
-			Name: ColMemoryEdges,
-			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatTemplateV1,
-				DataRootStoragePolicy:   collections.RootStorageDefault,
-				IndexStateStoragePolicy: collections.RootStorageDefault,
-			},
-			Indexes: []collections.IndexDefinition{
-				{Name: "src_entity", Field: "src_entity", ValueType: collections.IndexValueString},
-				{Name: "dst_entity", Field: "dst_entity", ValueType: collections.IndexValueString},
-				{Name: "relation", Field: "relation", ValueType: collections.IndexValueString},
-				{Name: "memory_id", Field: "memory_id", ValueType: collections.IndexValueString},
-				{Name: "namespace", Field: "namespace", ValueType: collections.IndexValueString},
-				{Name: "active", Field: "active", ValueType: collections.IndexValueBool},
-			},
-		},
-		{
-			Name: ColFacts,
-			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatTemplateV1,
-				DataRootStoragePolicy:   collections.RootStorageDefault,
-				IndexStateStoragePolicy: collections.RootStorageDefault,
-			},
-			Indexes: []collections.IndexDefinition{
-				{Name: "row_key", Field: "row_key", ValueType: collections.IndexValueString},
-				{Name: "namespace", Field: "namespace", ValueType: collections.IndexValueString},
-				{Name: "source", Field: "source", ValueType: collections.IndexValueString},
-				{Name: "subject_id", Field: "subject_id", ValueType: collections.IndexValueString},
-				{Name: "attr", Field: "attr", ValueType: collections.IndexValueString},
-				{Name: "value", Field: "value", ValueType: collections.IndexValueString},
-				{Name: "value_num", Field: "value_num", ValueType: collections.IndexValueDouble},
-			},
-			TextIndexes: []collections.TextIndexDefinition{{
-				Name:            TextIndexName,
-				Version:         collections.TextIndexVersionV2,
-				Analyzer:        TextAnalyzer,
-				AnalyzerOptions: TextAnalyzerOptions(),
-				StorePositions:  false,
-				Fields: []collections.TextIndexField{
-					{Field: "subject_id", Weight: 3.0},
-					{Field: "attr", Weight: 2.0},
-					{Field: "value", Weight: 1.0},
-					{Field: "namespace", Weight: 1.5},
+				Indexes: []collections.IndexDefinition{
+					{Name: "name", Field: "name", ValueType: collections.IndexValueString},
+					{Name: "name_lower", Field: "name_lower", ValueType: collections.IndexValueString},
+					{Name: "qualified_name", Field: "scoped_name", ValueType: collections.IndexValueString},
+					{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
 				},
-			}},
-		},
-		{
-			Name: ColFactsMeta,
-			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatTemplateV1,
-				DataRootStoragePolicy:   collections.RootStorageDefault,
-				IndexStateStoragePolicy: collections.RootStorageDefault,
+				TextIndexes: []collections.TextIndexDefinition{{
+					Name:            TextIndexName,
+					Version:         collections.TextIndexVersionV2,
+					Analyzer:        TextAnalyzer,
+					AnalyzerOptions: TextAnalyzerOptions(),
+					StorePositions:  false,
+					Fields: []collections.TextIndexField{
+						{Field: "name", Weight: 6.0},
+						{Field: "scoped_name", Weight: 4.0},
+					},
+				}},
 			},
-		},
-		{
-			Name: ColSyncState,
-			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatTemplateV1,
-				DataRootStoragePolicy:   collections.RootStorageDefault,
-				IndexStateStoragePolicy: collections.RootStorageDefault,
+			{
+				Name: ColRepoEdges,
+				Options: collections.CollectionOptions{
+					DocumentFormat:          collections.DocumentFormatTemplateV1,
+					AllowArrayValuesInIndex: true,
+					DataRootStoragePolicy:   collections.RootStorageDefault,
+					IndexStateStoragePolicy: collections.RootStorageDefault,
+				},
+				Indexes: repoEdgesV2Indexes(),
 			},
-		},
-		{
-			Name: ColCodeGraphAdj,
-			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatBSON,
-				DataRootStoragePolicy:   collections.RootStorageDefault,
-				IndexStateStoragePolicy: collections.RootStorageDefault,
+			{
+				Name: ColRepoFilesMeta,
+				Options: collections.CollectionOptions{
+					DocumentFormat:          collections.DocumentFormatTemplateV1,
+					DataRootStoragePolicy:   collections.RootStorageDefault,
+					IndexStateStoragePolicy: collections.RootStorageDefault,
+				},
 			},
-		},
+			{
+				Name: ColDocOutlines,
+				Options: collections.CollectionOptions{
+					DocumentFormat:          collections.DocumentFormatTemplateV1,
+					AllowArrayValuesInIndex: true,
+					DataRootStoragePolicy:   collections.RootStorageDefault,
+					IndexStateStoragePolicy: collections.RootStorageDefault,
+				},
+				Indexes: []collections.IndexDefinition{
+					{Name: "doc_ids", Field: "doc_ids", ValueType: collections.IndexValueString},
+				},
+			},
+			{
+				Name: ColDocEdges,
+				Options: collections.CollectionOptions{
+					DocumentFormat:          collections.DocumentFormatTemplateV1,
+					DataRootStoragePolicy:   collections.RootStorageDefault,
+					IndexStateStoragePolicy: collections.RootStorageDefault,
+				},
+				Indexes: []collections.IndexDefinition{
+					{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
+					{Name: "source_path", Field: "source_path", ValueType: collections.IndexValueString},
+					{Name: "target_key", Field: "target_key", ValueType: collections.IndexValueString},
+					{Name: "kind", Field: "kind", ValueType: collections.IndexValueString},
+				},
+			},
+			{
+				Name: ColGHItems,
+				Options: collections.CollectionOptions{
+					DocumentFormat:          collections.DocumentFormatTemplateV1,
+					AllowArrayValuesInIndex: true,
+					DataRootStoragePolicy:   collections.RootStorageDefault,
+					IndexStateStoragePolicy: collections.RootStorageDefault,
+					ColumnStore:             s.optionalColumnStore(),
+				},
+				Indexes: []collections.IndexDefinition{
+					{Name: "kind", Field: "meta.kind", ValueType: collections.IndexValueString},
+					{Name: "number", Field: "meta.number", ValueType: collections.IndexValueInt64},
+					{Name: "state", Field: "meta.state", ValueType: collections.IndexValueString},
+					{Name: "author", Field: "meta.author", ValueType: collections.IndexValueString},
+					{Name: "is_bot", Field: "meta.is_bot", ValueType: collections.IndexValueBool},
+					{Name: "labels", Field: "meta.labels", ValueType: collections.IndexValueString},
+					{Name: "created_at", Field: "meta.created_at", ValueType: collections.IndexValueInt64},
+					{Name: "updated_at", Field: "meta.updated_at", ValueType: collections.IndexValueInt64},
+					{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
+				},
+				TextIndexes: []collections.TextIndexDefinition{{
+					Name:            TextIndexName,
+					Version:         collections.TextIndexVersionV2,
+					Analyzer:        TextAnalyzer,
+					AnalyzerOptions: TextAnalyzerOptions(),
+					StorePositions:  true,
+					Fields: []collections.TextIndexField{
+						{Field: "title", Weight: 3.5},
+						{Field: "labels_text", Weight: 2.0},
+						{Field: "files_changed", Weight: 1.5},
+						{Field: "body", Weight: 1.0},
+					},
+				}},
+				VectorIndexes: s.optionalVectorIndexes(),
+			},
+			{
+				Name: ColGHComments,
+				Options: collections.CollectionOptions{
+					DocumentFormat:          collections.DocumentFormatTemplateV1,
+					DataRootStoragePolicy:   collections.RootStorageDefault,
+					IndexStateStoragePolicy: collections.RootStorageDefault,
+					ColumnStore:             s.optionalColumnStore(),
+				},
+				Indexes: []collections.IndexDefinition{
+					{Name: "parent_kind", Field: "meta.parent_kind", ValueType: collections.IndexValueString},
+					{Name: "parent_number", Field: "meta.parent_number", ValueType: collections.IndexValueInt64},
+					{Name: "comment_kind", Field: "meta.comment_kind", ValueType: collections.IndexValueString},
+					{Name: "author", Field: "meta.author", ValueType: collections.IndexValueString},
+					{Name: "is_bot", Field: "meta.is_bot", ValueType: collections.IndexValueBool},
+					{Name: "created_at", Field: "meta.created_at", ValueType: collections.IndexValueInt64},
+					{Name: "updated_at", Field: "meta.updated_at", ValueType: collections.IndexValueInt64},
+					{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
+				},
+				TextIndexes: []collections.TextIndexDefinition{{
+					Name:            TextIndexName,
+					Version:         collections.TextIndexVersionV2,
+					Analyzer:        TextAnalyzer,
+					AnalyzerOptions: TextAnalyzerOptions(),
+					StorePositions:  true,
+					Fields: []collections.TextIndexField{
+						{Field: "parent_title", Weight: 1.5},
+						{Field: "review_path", Weight: 1.5},
+						{Field: "body", Weight: 1.0},
+					},
+				}},
+				VectorIndexes: s.optionalVectorIndexes(),
+			},
+			agentMemoriesMeta,
+			memoryEdgesMeta,
+			{
+				Name: ColFacts,
+				Options: collections.CollectionOptions{
+					DocumentFormat:          collections.DocumentFormatTemplateV1,
+					DataRootStoragePolicy:   collections.RootStorageDefault,
+					IndexStateStoragePolicy: collections.RootStorageDefault,
+				},
+				Indexes: []collections.IndexDefinition{
+					{Name: "row_key", Field: "row_key", ValueType: collections.IndexValueString},
+					{Name: "namespace", Field: "namespace", ValueType: collections.IndexValueString},
+					{Name: "source", Field: "source", ValueType: collections.IndexValueString},
+					{Name: "subject_id", Field: "subject_id", ValueType: collections.IndexValueString},
+					{Name: "attr", Field: "attr", ValueType: collections.IndexValueString},
+					{Name: "value", Field: "value", ValueType: collections.IndexValueString},
+					{Name: "value_num", Field: "value_num", ValueType: collections.IndexValueDouble},
+				},
+				TextIndexes: []collections.TextIndexDefinition{{
+					Name:            TextIndexName,
+					Version:         collections.TextIndexVersionV2,
+					Analyzer:        TextAnalyzer,
+					AnalyzerOptions: TextAnalyzerOptions(),
+					StorePositions:  false,
+					Fields: []collections.TextIndexField{
+						{Field: "subject_id", Weight: 3.0},
+						{Field: "attr", Weight: 2.0},
+						{Field: "value", Weight: 1.0},
+						{Field: "namespace", Weight: 1.5},
+					},
+				}},
+			},
+			{
+				Name: ColFactsMeta,
+				Options: collections.CollectionOptions{
+					DocumentFormat:          collections.DocumentFormatTemplateV1,
+					DataRootStoragePolicy:   collections.RootStorageDefault,
+					IndexStateStoragePolicy: collections.RootStorageDefault,
+				},
+			},
+			{
+				Name: ColSyncState,
+				Options: collections.CollectionOptions{
+					DocumentFormat:          collections.DocumentFormatTemplateV1,
+					DataRootStoragePolicy:   collections.RootStorageDefault,
+					IndexStateStoragePolicy: collections.RootStorageDefault,
+				},
+			},
+			{
+				Name: ColCodeGraphAdj,
+				Options: collections.CollectionOptions{
+					DocumentFormat:          collections.DocumentFormatBSON,
+					DataRootStoragePolicy:   collections.RootStorageDefault,
+					IndexStateStoragePolicy: collections.RootStorageDefault,
+				},
+			},
+		}
 	}
 
 	opened := make(map[string]*collections.Collection, len(metas))
@@ -1545,17 +1607,25 @@ func (s *Store) ensureCollections() error {
 	s.Facts = opened[ColFacts]
 	s.FactsMeta = opened[ColFactsMeta]
 	s.SyncState = opened[ColSyncState]
-	s.colNames = map[*collections.Collection]string{
-		s.RepoChunks:    ColRepoChunks,
-		s.RepoFilesMeta: ColRepoFilesMeta,
-		s.GHItems:       ColGHItems,
-		s.GHComments:    ColGHComments,
-		s.SyncState:     ColSyncState,
+	s.colNames = make(map[*collections.Collection]string, len(opened))
+	s.textAnalyzers = make(map[*collections.Collection]TextAnalyzerSpec, 6)
+	if s.RepoChunks != nil {
+		s.colNames[s.RepoChunks] = ColRepoChunks
+		s.textAnalyzers[s.RepoChunks] = snapshotCollectionTextAnalyzer(s.RepoChunks)
 	}
-	s.textAnalyzers = map[*collections.Collection]TextAnalyzerSpec{
-		s.RepoChunks: snapshotCollectionTextAnalyzer(s.RepoChunks),
-		s.GHItems:    snapshotCollectionTextAnalyzer(s.GHItems),
-		s.GHComments: snapshotCollectionTextAnalyzer(s.GHComments),
+	if s.RepoFilesMeta != nil {
+		s.colNames[s.RepoFilesMeta] = ColRepoFilesMeta
+	}
+	if s.GHItems != nil {
+		s.colNames[s.GHItems] = ColGHItems
+		s.textAnalyzers[s.GHItems] = snapshotCollectionTextAnalyzer(s.GHItems)
+	}
+	if s.GHComments != nil {
+		s.colNames[s.GHComments] = ColGHComments
+		s.textAnalyzers[s.GHComments] = snapshotCollectionTextAnalyzer(s.GHComments)
+	}
+	if s.SyncState != nil {
+		s.colNames[s.SyncState] = ColSyncState
 	}
 	if s.RepoSymbols != nil {
 		s.colNames[s.RepoSymbols] = ColRepoSymbols
@@ -1566,20 +1636,49 @@ func (s *Store) ensureCollections() error {
 	}
 	if s.AgentMemories != nil {
 		s.colNames[s.AgentMemories] = ColAgentMemories
-		s.textAnalyzers[s.AgentMemories] = snapshotCollectionTextAnalyzer(s.AgentMemories)
+		meta := s.AgentMemories.Meta()
 		hasTrigram := false
-		for _, ti := range s.AgentMemories.Meta().TextIndexes {
-			if ti.Name == SMTrigramTextIndexName {
+		hasLexical := false
+		for _, ti := range meta.TextIndexes {
+			switch ti.Name {
+			case SMTrigramTextIndexName:
 				hasTrigram = true
-				break
+			case TextIndexName:
+				hasLexical = true
 			}
 		}
-		if !hasTrigram && !s.readOnly && s.durabilityProfile != treedb.ProfileCommandWALDurable {
-			if _, _, err := s.AgentMemories.CreateTextIndex(smTrigramTextIndexDef()); err != nil {
-				return fmt.Errorf("create %q text index %q: %w", ColAgentMemories, SMTrigramTextIndexName, err)
+		if !s.readOnly && s.durabilityProfile != treedb.ProfileCommandWALDurable {
+			if !hasTrigram {
+				if _, _, err := s.AgentMemories.CreateTextIndex(smTrigramTextIndexDef()); err != nil && !errors.Is(err, backenddb.ErrCommandWALRejected) {
+					return fmt.Errorf("create %q text index %q: %w", ColAgentMemories, SMTrigramTextIndexName, err)
+				} else if err == nil {
+					hasTrigram = true
+				}
 			}
-			hasTrigram = true
+			if !s.serverMemoryCompat {
+				existingIdx := make(map[string]struct{}, len(meta.Indexes))
+				for _, idx := range meta.Indexes {
+					existingIdx[idx.Name] = struct{}{}
+				}
+				for _, idx := range agentMemoriesFullIndexes() {
+					if _, ok := existingIdx[idx.Name]; ok {
+						continue
+					}
+					if _, err := s.AgentMemories.CreateIndex(idx); err != nil {
+						if errors.Is(err, backenddb.ErrCommandWALRejected) {
+							break
+						}
+						return fmt.Errorf("create %q index %q: %w", ColAgentMemories, idx.Name, err)
+					}
+				}
+				if !hasLexical {
+					if _, _, err := s.AgentMemories.CreateTextIndex(agentMemoriesLexicalTextIndexDef()); err != nil && !errors.Is(err, backenddb.ErrCommandWALRejected) {
+						return fmt.Errorf("create %q text index %q: %w", ColAgentMemories, TextIndexName, err)
+					}
+				}
+			}
 		}
+		s.textAnalyzers[s.AgentMemories] = snapshotCollectionTextAnalyzer(s.AgentMemories)
 		s.hasSMTrigramIndex = hasTrigram
 	}
 	if s.MemoryEdges != nil {
@@ -1601,6 +1700,9 @@ func (s *Store) ensureCollections() error {
 
 	if s.HasEmbedder() {
 		for _, col := range []*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments} {
+			if col == nil {
+				continue
+			}
 			cs := col.Meta().Options.ColumnStore
 			if cs == nil || !cs.Enabled ||
 				cs.RetainedPayload != collections.ColumnRetainedPayloadNonColumn ||

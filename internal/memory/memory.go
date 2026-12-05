@@ -1014,6 +1014,62 @@ func rankingMultiplier(rec MemoryRecord, accessCount int64, nowUnix int64) float
 // Recall retrieves relevant memories by hybrid BM25F+vector search (when HasMemoryVectors),
 // lexical BM25F search, or filtered metadata lookup, applying bi-temporal validity (`as_of`),
 // soft verification+recency ranking, prompt-injection warnings, and git code-drift checks.
+func hasCollectionIndex(col *collections.Collection, name string) bool {
+	if col == nil || name == "" {
+		return false
+	}
+	for _, idx := range col.MetaView().Indexes {
+		if idx.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCollectionTextIndex(col *collections.Collection, name string) bool {
+	if col == nil || name == "" {
+		return false
+	}
+	for _, ti := range col.MetaView().TextIndexes {
+		if ti.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func scoreMemoryLexicalFallback(rec MemoryRecord, qLower string, qTokens map[string]struct{}) float64 {
+	if qLower == "" {
+		return 0
+	}
+	var score float64
+	if strings.Contains(strings.ToLower(rec.Title), qLower) {
+		score += 3.0
+	}
+	if strings.Contains(strings.ToLower(rec.TagsText), qLower) {
+		score += 2.0
+	}
+	if strings.Contains(strings.ToLower(rec.LinkedText), qLower) {
+		score += 1.5
+	}
+	if strings.Contains(strings.ToLower(rec.Body), qLower) {
+		score += 1.0
+	}
+	if len(qTokens) > 0 {
+		docTokens := tokenSet(rec.Title + " " + rec.TagsText + " " + rec.LinkedText + " " + rec.Body)
+		hits := 0
+		for tok := range qTokens {
+			if _, ok := docTokens[tok]; ok {
+				hits++
+			}
+		}
+		if hits > 0 {
+			score += float64(hits) / float64(len(qTokens))
+		}
+	}
+	return score
+}
+
 func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallResponse, error) {
 	start := time.Now()
 	if ctx == nil {
@@ -1207,19 +1263,19 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		resp.Mode = useMode
 
 		var leaves []collections.HybridScalarFilter
-		if !opts.IncludeInactive && !hasAsOf {
+		if !opts.IncludeInactive && !hasAsOf && hasCollectionIndex(s.store.AgentMemories, "active") {
 			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "active", Value: true})
 		}
-		if nsFilter != "" {
+		if nsFilter != "" && hasCollectionIndex(s.store.AgentMemories, "namespace") {
 			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "namespace", Value: nsFilter})
 		}
-		if kindFilter != "" {
+		if kindFilter != "" && hasCollectionIndex(s.store.AgentMemories, "kind") {
 			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "kind", Value: kindFilter})
 		}
-		if tagFilter != "" {
+		if tagFilter != "" && hasCollectionIndex(s.store.AgentMemories, "tags") {
 			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "tags", Value: tagFilter})
 		}
-		if linkedPathFilter != "" {
+		if linkedPathFilter != "" && hasCollectionIndex(s.store.AgentMemories, "linked_paths") {
 			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "linked_paths", Value: linkedPathFilter})
 		}
 		var filter *collections.HybridScalarFilter
@@ -1298,54 +1354,109 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 
 		// 2. Lexical leg (lexical or hybrid mode).
 		if useMode == "lexical" || useMode == "hybrid" {
-			hOpts := collections.HybridSearchOptions{
-				Context:              ctx,
-				TopK:                 fetchK,
-				IncludeDocuments:     true,
-				DocumentFetchOptions: doccodec.DocumentFetchOptionsExcludingEmbedding(ctx, s.store.AgentMemories),
-				Text: &collections.HybridTextQuery{
-					IndexName:          store.TextIndexName,
-					Query:              q,
-					QueryMode:          collections.TextSearchQueryModeLiteral,
-					Operator:           collections.TextSearchOperatorOR,
-					Fuzzy:              collections.TextSearchFuzzyAuto,
-					CandidateLimit:     4096,
-					MaxPostingsScanned: 262144,
-				},
-			}
-			if filter != nil {
-				hOpts.ScalarFilter = filter
-				hOpts.ScalarFilterStrategy = doccodec.HybridScalarFilterStrategy(s.store.AgentMemories)
-			}
-			hResp, err := s.store.AgentMemories.SearchHybrid(hOpts)
-			if err != nil {
-				return RecallResponse{}, fmt.Errorf("search agent_memories: %w", err)
-			}
-			if err := doccodec.MaterializeHybridResults(s.store.AgentMemories, hResp.Results); err != nil {
-				return RecallResponse{}, fmt.Errorf("materialize agent_memories: %w", err)
-			}
-			for i, r := range hResp.Results {
-				if !r.DocumentFound || len(r.Document) == 0 {
-					continue
+			if hasCollectionTextIndex(s.store.AgentMemories, store.TextIndexName) {
+				hOpts := collections.HybridSearchOptions{
+					Context:              ctx,
+					TopK:                 fetchK,
+					IncludeDocuments:     true,
+					DocumentFetchOptions: doccodec.DocumentFetchOptionsExcludingEmbedding(ctx, s.store.AgentMemories),
+					Text: &collections.HybridTextQuery{
+						IndexName:          store.TextIndexName,
+						Query:              q,
+						QueryMode:          collections.TextSearchQueryModeLiteral,
+						Operator:           collections.TextSearchOperatorOR,
+						Fuzzy:              collections.TextSearchFuzzyAuto,
+						CandidateLimit:     4096,
+						MaxPostingsScanned: 262144,
+					},
 				}
-				var rec MemoryRecord
-				if DecodeMemoryRecord(r.Document, &rec) != nil {
-					continue
+				if filter != nil {
+					hOpts.ScalarFilter = filter
+					hOpts.ScalarFilterStrategy = doccodec.HybridScalarFilterStrategy(s.store.AgentMemories)
 				}
-				id := rec.ID
-				if id == "" {
-					id = string(r.ID)
+				hResp, err := s.store.AgentMemories.SearchHybrid(hOpts)
+				if err != nil {
+					return RecallResponse{}, fmt.Errorf("search agent_memories: %w", err)
 				}
-				sc := r.FusedScore
-				if useMode == "hybrid" {
-					sc = memTextWeight / (memRRFK + float64(i+1))
+				if err := doccodec.MaterializeHybridResults(s.store.AgentMemories, hResp.Results); err != nil {
+					return RecallResponse{}, fmt.Errorf("materialize agent_memories: %w", err)
 				}
-				if ce, ok := fused[id]; ok {
-					ce.rec = rec
-					ce.has = true
-					ce.score += sc
-				} else {
-					fused[id] = &candEntry{rec: rec, has: true, score: sc}
+				for i, r := range hResp.Results {
+					if !r.DocumentFound || len(r.Document) == 0 {
+						continue
+					}
+					var rec MemoryRecord
+					if DecodeMemoryRecord(r.Document, &rec) != nil {
+						continue
+					}
+					id := rec.ID
+					if id == "" {
+						id = string(r.ID)
+					}
+					sc := r.FusedScore
+					if useMode == "hybrid" {
+						sc = memTextWeight / (memRRFK + float64(i+1))
+					}
+					if ce, ok := fused[id]; ok {
+						ce.rec = rec
+						ce.has = true
+						ce.score += sc
+					} else {
+						fused[id] = &candEntry{rec: rec, has: true, score: sc}
+					}
+				}
+			} else {
+				// Fallback when reopening a lean server-memory compat store in full
+				// agentmemory mode under command_wal_durable (where lexical text index
+				// creation is not supported retroactively).
+				qLower := strings.ToLower(q)
+				qTokens := tokenSet(q)
+				type fallbackHit struct {
+					id    string
+					rec   MemoryRecord
+					score float64
+				}
+				var hits []fallbackHit
+				scanErr := doccodec.ForEachJSON(s.store.AgentMemories, 4096, func(docID, doc []byte) error {
+					var rec MemoryRecord
+					if DecodeMemoryRecord(doc, &rec) != nil || !matchesFilters(rec) {
+						return nil
+					}
+					sc := scoreMemoryLexicalFallback(rec, qLower, qTokens)
+					if sc <= 0 {
+						return nil
+					}
+					id := rec.ID
+					if id == "" {
+						id = string(docID)
+					}
+					hits = append(hits, fallbackHit{id: id, rec: rec, score: sc})
+					return nil
+				})
+				if scanErr != nil {
+					return RecallResponse{}, fmt.Errorf("scan agent_memories lexical fallback: %w", scanErr)
+				}
+				sort.SliceStable(hits, func(i, j int) bool {
+					if hits[i].score != hits[j].score {
+						return hits[i].score > hits[j].score
+					}
+					return hits[i].id < hits[j].id
+				})
+				if len(hits) > fetchK {
+					hits = hits[:fetchK]
+				}
+				for i, h := range hits {
+					sc := h.score
+					if useMode == "hybrid" {
+						sc = memTextWeight / (memRRFK + float64(i+1))
+					}
+					if ce, ok := fused[h.id]; ok {
+						ce.rec = h.rec
+						ce.has = true
+						ce.score += sc
+					} else {
+						fused[h.id] = &candEntry{rec: h.rec, has: true, score: sc}
+					}
 				}
 			}
 		}
@@ -1384,15 +1495,15 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		var candIDs [][]byte
 		var idxErr error
 		switch {
-		case linkedPathFilter != "":
+		case linkedPathFilter != "" && hasCollectionIndex(s.store.AgentMemories, "linked_paths"):
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("linked_paths", linkedPathFilter)
-		case tagFilter != "":
+		case tagFilter != "" && hasCollectionIndex(s.store.AgentMemories, "tags"):
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("tags", tagFilter)
-		case nsFilter != "":
+		case nsFilter != "" && hasCollectionIndex(s.store.AgentMemories, "namespace"):
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("namespace", nsFilter)
-		case kindFilter != "":
+		case kindFilter != "" && hasCollectionIndex(s.store.AgentMemories, "kind"):
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("kind", kindFilter)
-		case !opts.IncludeInactive && !hasAsOf:
+		case !opts.IncludeInactive && !hasAsOf && hasCollectionIndex(s.store.AgentMemories, "active"):
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("active", true)
 		default:
 			const pageSize = 4096

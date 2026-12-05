@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -618,5 +621,222 @@ func TestServerMemoryCompat_CommandWALDurableReopen(t *testing.T) {
 	}
 	if len(g.Entities) != 1 || g.Entities[0].Name != "Alpha" || !slices.Contains(g.Entities[0].Observations, "wal-synced observation") {
 		t.Fatalf("unexpected reopened entity: %+v", g.Entities)
+	}
+}
+
+func copyDirSkipLock(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		if d.Name() == "LOCK" {
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.Create(target)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			_ = out.Close()
+			return err
+		}
+		return out.Close()
+	})
+	if err != nil {
+		t.Fatalf("copyDirSkipLock(%q -> %q): %v", src, dst, err)
+	}
+}
+
+func TestServerMemoryCompat_LeanSchemaCrashDurabilityAndFullModeInterop(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "sm-lean-wal")
+	cfg := config.Config{
+		DataDir:           dataDir,
+		DisableGitHub:     true,
+		DisableWatch:      true,
+		DurabilityProfile: config.DurabilityProfileCommandWALDurable,
+	}
+	st, err := store.OpenForMemory(cfg, false, true)
+	if err != nil {
+		t.Fatalf("OpenForMemory(compat=true): %v", err)
+	}
+	if st.RepoChunks != nil || st.GHItems != nil || st.AgentMemories == nil || st.MemoryEdges == nil {
+		_ = st.Close()
+		t.Fatalf("expected only memory collections to be opened in OpenForMemory")
+	}
+
+	// Verify only agent_memories and memory_edges were created.
+	cols, err := st.Manager().ListCollections()
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("ListCollections: %v", err)
+	}
+	colNames := make([]string, 0, len(cols))
+	for _, c := range cols {
+		colNames = append(colNames, c.Name)
+	}
+	slices.Sort(colNames)
+	if !slices.Equal(colNames, []string{store.ColAgentMemories, store.ColMemoryEdges}) {
+		_ = st.Close()
+		t.Fatalf("collections = %v, want [%s %s]", colNames, store.ColAgentMemories, store.ColMemoryEdges)
+	}
+
+	// Verify lean agent_memories schema: only namespace index + sm_trigrams text index.
+	meta := st.AgentMemories.Meta()
+	if len(meta.Indexes) != 1 || meta.Indexes[0].Name != "namespace" {
+		_ = st.Close()
+		t.Fatalf("lean agent_memories indexes = %+v, want only [namespace]", meta.Indexes)
+	}
+	if len(meta.TextIndexes) != 1 || meta.TextIndexes[0].Name != store.SMTrigramTextIndexName {
+		_ = st.Close()
+		t.Fatalf("lean agent_memories text indexes = %+v, want only [%s]", meta.TextIndexes, store.SMTrigramTextIndexName)
+	}
+
+	srv := mcpserver.NewServerMemoryCompat(st, memory.NewService(st))
+	if txt, isErr := callMCPTool(t, srv, "create_entities", map[string]any{
+		"entities": []map[string]any{
+			{"name": "Alpha", "entityType": "Service", "observations": []string{"initial observation"}},
+			{"name": "Beta", "entityType": "Service", "observations": []string{"secondary service"}},
+		},
+	}); isErr {
+		_ = st.Close()
+		t.Fatalf("create_entities: %s", txt)
+	}
+	if txt, isErr := callMCPTool(t, srv, "create_relations", map[string]any{
+		"relations": []map[string]any{
+			{"from": "Alpha", "to": "Beta", "relationType": "calls"},
+		},
+	}); isErr {
+		_ = st.Close()
+		t.Fatalf("create_relations: %s", txt)
+	}
+	if txt, isErr := callMCPTool(t, srv, "add_observations", map[string]any{
+		"observations": []map[string]any{
+			{"entityName": "Alpha", "contents": []string{"crash-durable-token-99"}},
+		},
+	}); isErr {
+		_ = st.Close()
+		t.Fatalf("add_observations: %s", txt)
+	}
+
+	// Verify immediate read-after-write visibility before Close/FlushAll.
+	if txt, isErr := callMCPTool(t, srv, "open_nodes", map[string]any{"names": []string{"Alpha"}}); isErr {
+		_ = st.Close()
+		t.Fatalf("open_nodes: %s", txt)
+	} else {
+		var g testSMGraph
+		if err := json.Unmarshal([]byte(txt), &g); err != nil {
+			_ = st.Close()
+			t.Fatalf("decode open_nodes: %v", err)
+		}
+		if len(g.Entities) != 1 || !slices.Contains(g.Entities[0].Observations, "crash-durable-token-99") {
+			_ = st.Close()
+			t.Fatalf("immediate read-after-write missing observation: %+v", g.Entities)
+		}
+	}
+
+	// Simulate crash BEFORE Close()/FlushAll(): snapshot DB dir on disk right after SyncDurable().
+	crashDir := filepath.Join(t.TempDir(), "sm-crash-copy")
+	copyDirSkipLock(t, dataDir, crashDir)
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close: %v", err)
+	}
+
+	// Reopen crash snapshot and verify WAL-synced observation survived without FlushAll/Checkpoint.
+	stCrash, err := store.OpenForMemory(config.Config{
+		DataDir:       crashDir,
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false, true)
+	if err != nil {
+		t.Fatalf("OpenForMemory(crash snapshot): %v", err)
+	}
+	srvCrash := mcpserver.NewServerMemoryCompat(stCrash, memory.NewService(stCrash))
+	txtCrash, isErr := callMCPTool(t, srvCrash, "search_nodes", map[string]any{"query": "crash-durable-token-99"})
+	if isErr {
+		_ = stCrash.Close()
+		t.Fatalf("search_nodes on crash snapshot: %s", txtCrash)
+	}
+	var gCrash testSMGraph
+	if err := json.Unmarshal([]byte(txtCrash), &gCrash); err != nil {
+		_ = stCrash.Close()
+		t.Fatalf("decode crash search_nodes: %v", err)
+	}
+	if len(gCrash.Entities) != 1 || gCrash.Entities[0].Name != "Alpha" || !slices.Contains(gCrash.Entities[0].Observations, "crash-durable-token-99") {
+		_ = stCrash.Close()
+		t.Fatalf("crash snapshot missing WAL-synced observation: %+v", gCrash.Entities)
+	}
+	if err := stCrash.Close(); err != nil {
+		t.Fatalf("stCrash.Close: %v", err)
+	}
+
+	// Reopen original lean compat DB in full agentmemory mode and verify Recall works seamlessly.
+	stFull, err := store.OpenForMemory(config.Config{
+		DataDir:       dataDir,
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false, false)
+	if err != nil {
+		t.Fatalf("OpenForMemory(full mode reopen): %v", err)
+	}
+	defer stFull.Close()
+	memSvc := memory.NewService(stFull)
+	recall, err := memSvc.Recall(context.Background(), memory.RecallOptions{
+		Query: "crash-durable-token-99",
+	})
+	if err != nil || len(recall.Memories) == 0 {
+		t.Fatalf("full-mode Recall on lean compat DB failed: resp=%+v err=%v", recall, err)
+	}
+
+	// Also verify no_wal_fast lean compat DB auto-backfills full indexes + lexical on full-mode reopen.
+	noWALDir := filepath.Join(t.TempDir(), "sm-lean-nowal")
+	stNoWAL, err := store.OpenForMemory(config.Config{
+		DataDir:           noWALDir,
+		DisableGitHub:     true,
+		DisableWatch:      true,
+		DurabilityProfile: config.DurabilityProfileNoWALFast,
+	}, false, true)
+	if err != nil {
+		t.Fatalf("OpenForMemory(no_wal_fast compat): %v", err)
+	}
+	if err := stNoWAL.Close(); err != nil {
+		t.Fatalf("stNoWAL.Close: %v", err)
+	}
+	stNoWALFull, err := store.OpenForMemory(config.Config{
+		DataDir:           noWALDir,
+		DisableGitHub:     true,
+		DisableWatch:      true,
+		DurabilityProfile: config.DurabilityProfileNoWALFast,
+	}, false, false)
+	if err != nil {
+		t.Fatalf("OpenForMemory(no_wal_fast full reopen): %v", err)
+	}
+	defer stNoWALFull.Close()
+	fullMeta := stNoWALFull.AgentMemories.Meta()
+	if len(fullMeta.Indexes) < 10 {
+		t.Fatalf("expected full secondary indexes backfilled on no_wal_fast reopen, got %d", len(fullMeta.Indexes))
+	}
+	hasLex := false
+	for _, ti := range fullMeta.TextIndexes {
+		if ti.Name == store.TextIndexName {
+			hasLex = true
+		}
+	}
+	if !hasLex {
+		t.Fatalf("expected %q text index backfilled on no_wal_fast reopen, got %+v", store.TextIndexName, fullMeta.TextIndexes)
 	}
 }

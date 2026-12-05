@@ -35,20 +35,20 @@ For each scale `N` (`1,000`, `10,000`, `25,000` entities and `N` relations), bot
 
 ## Measured Results
 
-Captured on Apple Silicon (`darwin/arm64`), Go `1.26.3` (`CGO_ENABLED=0`), Node `v25.2.1`, `@modelcontextprotocol/server-memory` `v2.2.2` with `--scales 1000,10000,25000 --batch-size 250 --ops 50 --scale-timeout 90`:
+Captured on Linux (`linux/amd64`, AMD Ryzen 7 9700X 8-Core / 16 threads, kernel `7.0.0-31-generic`), Go `1.26.3` (`CGO_ENABLED=0`), Node `v22.22.1`, Python `3.14.4`, `@modelcontextprotocol/server-memory` with `--scales 1000,10000,25000 --batch-size 250 --ops 50 --scale-timeout 90`:
 
 | Scale (Entities / Rels) | Server | Bulk Populate | add_observations p50 / p95 | search_nodes p50 / p95 | open_nodes p50 / p95 | RSS (MiB) | Disk (MiB) | Correctness |
 |---:|---|---:|---:|---:|---:|---:|---:|---|
-| 1,000 | TreeDB (`--compat=server-memory`) | 0.30 s | 7.83 / 21.85 ms | 0.56 / 0.99 ms | 0.14 / 0.16 ms | 223.5 | 43.14 | PASS (50/50, 50/50) |
-| 1,000 | `@modelcontextprotocol/server-memory` | 0.24 s | 3.17 / 4.59 ms | 1.88 / 2.04 ms | 1.75 / 1.83 ms | 270.3 | 0.30 | FAIL (0/50, 0/50) |
-| 10,000 | TreeDB (`--compat=server-memory`) | 3.56 s | 6.93 / 15.47 ms | 2.48 / 3.42 ms | 0.15 / 0.18 ms | 438.0 | 154.61 | PASS (50/50, 50/50) |
-| 10,000 | `@modelcontextprotocol/server-memory` | 4.16 s | 25.34 / 28.00 ms | 17.21 / 31.91 ms | 15.23 / 15.71 ms | 507.4 | 3.03 | FAIL (0/50, 0/50) |
-| 25,000 | TreeDB (`--compat=server-memory`) | 9.63 s | 7.73 / 23.43 ms | 5.52 / 7.24 ms | 0.15 / 0.16 ms | 514.2 | 457.64 | PASS (50/50, 50/50) |
-| 25,000 | `@modelcontextprotocol/server-memory` | 18.28 s | 58.84 / 65.08 ms | 42.32 / 45.22 ms | 38.92 / 40.97 ms | 838.4 | 7.58 | FAIL (0/50, 0/50) |
+| 1,000 | TreeDB (`--compat=server-memory`) | 0.18 s | 3.22 / 7.43 ms | 0.28 / 0.81 ms | 0.08 / 0.09 ms | 167.1 | 35.53 | PASS (50/50, 50/50) |
+| 1,000 | `@modelcontextprotocol/server-memory` | 0.16 s | 2.76 / 3.58 ms | 1.78 / 2.25 ms | 1.68 / 1.78 ms | 264.2 | 0.30 | FAIL (0/50, 0/50) |
+| 10,000 | TreeDB (`--compat=server-memory`) | 1.58 s | 3.71 / 10.35 ms | 0.61 / 1.21 ms | 0.09 / 0.10 ms | 204.2 | 108.79 | PASS (50/50, 50/50) |
+| 10,000 | `@modelcontextprotocol/server-memory` | 2.65 s | 25.84 / 28.03 ms | 17.85 / 27.16 ms | 16.66 / 26.11 ms | 302.9 | 3.03 | FAIL (0/50, 0/50) |
+| 25,000 | TreeDB (`--compat=server-memory`) | 4.64 s | 5.09 / 14.26 ms | 1.26 / 2.02 ms | 0.09 / 0.09 ms | 283.7 | 285.45 | PASS (50/50, 50/50) |
+| 25,000 | `@modelcontextprotocol/server-memory` | 13.31 s | 69.90 / 95.72 ms | 45.06 / 47.70 ms | 42.64 / 44.29 ms | 321.9 | 7.58 | FAIL (0/50, 0/50) |
 
 ### Key Takeaways
 
-- **100% TreeDB-native (zero Go-heap sidecar indexes):** All entity, edge, and search operations run directly against TreeDB's bounded caches with crash-durable `ProfileCommandWALDurable` (`SyncForStandaloneWriteConcern`) writes and native TreeDB `TextAnalyzerTrigram` (`sm_trigrams`) candidate pruning + exact case-insensitive substring verification (with automatic `ScanDocumentsFunc` fallback for `< 3`-rune or JSON-escaped queries).
-- **10,000 entities / relations**: TreeDB is faster on bulk populate (`3.56 s` vs `4.16 s`), **3.66x faster** on incremental `add_observations` p50 (`6.93 ms` vs `25.34 ms`), **6.94x faster** on exact substring `search_nodes` p50 (`2.48 ms` vs `17.21 ms`), and **101x faster** on `open_nodes` p50 (`0.15 ms` vs `15.23 ms`), with lower RSS (`438.0` vs `507.4 MiB`) and 100% result accuracy.
-- **25,000 entities / relations**: TreeDB is **1.90x faster** on bulk ingest (`9.63 s` vs `18.28 s`), **7.61x faster** on crash-durable `add_observations` p50 (`7.73 ms` vs `58.84 ms`), **7.67x faster** on `search_nodes` p50 (`5.52 ms` vs `42.32 ms`), and **259x faster** on `open_nodes` p50 (`0.15 ms` vs `38.92 ms`), using **1.63x less RSS** (`514.2` vs `838.4 MiB`) with 100% result accuracy.
-- **Storage tradeoff**: TreeDB maintains persistent B-tree indexes, secondary edge indexes (`src_entity`), lexical BM25 + native trigram inverted indexes, and Command WAL segments on disk, trading larger initial disk allocation for crash durability and indexed point/substring lookups as graph size grows.
+- **100% TreeDB-native (zero Go-heap sidecar indexes):** All entity, edge, and search operations run directly against TreeDB's right-sized bounded caches (`LeafPageReadCacheEntries=4096`, `GroupedFrameCacheMaxBytes=16 MiB`) with crash-durable `ProfileCommandWALDurable` (`SyncForStandaloneWriteConcern`) writes, lean `--compat=server-memory` schema (`agent_memories` + `memory_edges` only, `namespace` + `sm_trigrams`), batched existence checks, and native TreeDB `TextAnalyzerTrigram` (`sm_trigrams`) `text_v2` posting-block pruning + exact case-insensitive substring verification (with automatic `ScanDocumentsFunc` fallback for `< 3`-rune or JSON-escaped queries).
+- **10,000 entities / relations**: TreeDB is **1.68x faster** on bulk populate (`1.58 s` vs `2.65 s`), **6.96x faster** on incremental `add_observations` p50 (`3.71 ms` vs `25.84 ms`), **29.3x faster** on exact substring `search_nodes` p50 (`0.61 ms` vs `17.85 ms`), and **185x faster** on `open_nodes` p50 (`0.09 ms` vs `16.66 ms`), using **1.48x less RSS** (`204.2` vs `302.9 MiB`) with 100% result accuracy.
+- **25,000 entities / relations**: TreeDB is **2.87x faster** on bulk ingest (`4.64 s` vs `13.31 s`), **13.7x faster** on crash-durable `add_observations` p50 (`5.09 ms` vs `69.90 ms`), **35.8x faster** on `search_nodes` p50 (`1.26 ms` vs `45.06 ms`), and **474x faster** on `open_nodes` p50 (`0.09 ms` vs `42.64 ms`), using **less RSS** (`283.7` vs `321.9 MiB`) with 100% result accuracy.
+- **Storage tradeoff**: TreeDB maintains persistent B-tree indexes, secondary edge indexes (`src_entity`), native trigram inverted indexes (`sm_trigrams`), and Command WAL segments on disk, trading larger initial disk allocation for crash durability and indexed point/substring lookups as graph size grows.

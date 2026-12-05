@@ -121,7 +121,7 @@ func Open(opts Options) (*Engine, error) {
 			cfg.DurabilityProfile = config.DurabilityProfileAuto
 		}
 	}
-	st, err := store.Open(cfg, opts.ReadOnly)
+	st, err := store.OpenForMemory(cfg, opts.ReadOnly, compat == mcpserver.MemoryCompatServerMemory)
 	if err != nil {
 		return nil, fmt.Errorf("agentmemory: open store: %w", err)
 	}

@@ -12,25 +12,36 @@ import (
 )
 
 func TestBuildRWTreeDBOptionsBackgroundIndexVacuumInterval(t *testing.T) {
-	daemonOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, true)
+	daemonOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, true, false)
 	if daemonOpts.BackgroundIndexVacuumInterval != 5*time.Minute {
 		t.Fatalf("daemon BackgroundIndexVacuumInterval = %v, want %v", daemonOpts.BackgroundIndexVacuumInterval, 5*time.Minute)
 	}
 
-	oneShotOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, false)
+	oneShotOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, false, false)
 	if oneShotOpts.BackgroundIndexVacuumInterval != -1 {
 		t.Fatalf("one-shot RW BackgroundIndexVacuumInterval = %v, want -1", oneShotOpts.BackgroundIndexVacuumInterval)
 	}
 
-	bulkOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), true, true)
+	bulkOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), true, true, false)
 	if bulkOpts.BackgroundIndexVacuumInterval != -1 {
 		t.Fatalf("bulkSync BackgroundIndexVacuumInterval = %v, want -1", bulkOpts.BackgroundIndexVacuumInterval)
+	}
+
+	lowMemOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, false, true)
+	if lowMemOpts.LeafPageReadCacheEntries != 4096 ||
+		lowMemOpts.ValueLog.GroupedFrameCacheEntries != 1024 ||
+		lowMemOpts.ValueLog.GroupedFrameCacheMaxBytes != 16<<20 {
+		t.Fatalf("lowMemoryCache options = (leaf=%d, frameEntries=%d, frameMaxBytes=%d), want (4096, 1024, %d)",
+			lowMemOpts.LeafPageReadCacheEntries,
+			lowMemOpts.ValueLog.GroupedFrameCacheEntries,
+			lowMemOpts.ValueLog.GroupedFrameCacheMaxBytes,
+			16<<20)
 	}
 }
 
 func TestCommandWALMaintainTextIndexesWithActiveBackgroundIndexVacuum(t *testing.T) {
 	dir := t.TempDir()
-	opts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, dir, false, true)
+	opts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, dir, false, true, false)
 	// Use an aggressive interval so BackgroundIndexVacuum actively ticks and
 	// overlaps with text_v2 rewrites and compaction under -race.
 	opts.BackgroundIndexVacuumInterval = 25 * time.Millisecond
