@@ -24,6 +24,8 @@ const (
 	ColAgentMessages = "agent_messages"
 	ColAgentLeases   = "agent_leases"
 	ColCoordTurns    = "coord_turns"
+	ColComputeHosts  = "compute_hosts"
+	ColComputeLeases = "compute_leases"
 
 	DefaultLeaseTTLSec   = 1800       // 30 minutes
 	MinLeaseTTLSec       = 15         // 15 seconds
@@ -324,10 +326,15 @@ type Service struct {
 	flushFn  func() error
 	readOnly bool
 
-	msgCol      *collections.Collection
-	leaseCol    *collections.Collection
-	turnCol     *collections.Collection
-	presenceCol *collections.Collection
+	msgCol          *collections.Collection
+	leaseCol        *collections.Collection
+	turnCol         *collections.Collection
+	presenceCol     *collections.Collection
+	computeHostCol  *collections.Collection
+	computeLeaseCol *collections.Collection
+
+	computePressure map[string]ComputePressureSnapshot
+	computeShadows  map[string][]computeShadowEntry
 
 	broker   *pushBroker
 	presence *presenceState
@@ -601,6 +608,32 @@ func (s *Service) ensureCollections() error {
 				{Name: "last_seen_at", Field: "last_seen_at", ValueType: collections.IndexValueInt64},
 			},
 		},
+		{
+			Name: ColComputeHosts,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "kind", Field: "kind", ValueType: collections.IndexValueString},
+				{Name: "status", Field: "status", ValueType: collections.IndexValueString},
+			},
+		},
+		{
+			Name: ColComputeLeases,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "host_id", Field: "host_id", ValueType: collections.IndexValueString},
+				{Name: "holder_lower", Field: "holder_lower", ValueType: collections.IndexValueString},
+				{Name: "state", Field: "state", ValueType: collections.IndexValueString},
+				{Name: "expires_at", Field: "expires_at", ValueType: collections.IndexValueInt64},
+			},
+		},
 	}
 
 	opened := make(map[string]*collections.Collection, len(metas))
@@ -627,6 +660,14 @@ func (s *Service) ensureCollections() error {
 	s.leaseCol = opened[ColAgentLeases]
 	s.turnCol = opened[ColCoordTurns]
 	s.presenceCol = opened[ColAgentPresence]
+	s.computeHostCol = opened[ColComputeHosts]
+	s.computeLeaseCol = opened[ColComputeLeases]
+	if s.computePressure == nil {
+		s.computePressure = make(map[string]ComputePressureSnapshot)
+	}
+	if s.computeShadows == nil {
+		s.computeShadows = make(map[string][]computeShadowEntry)
+	}
 	if !s.readOnly {
 		if err := s.backfillNormalizedFieldsLocked(); err != nil {
 			return fmt.Errorf("coord: backfill normalized index fields: %w", err)

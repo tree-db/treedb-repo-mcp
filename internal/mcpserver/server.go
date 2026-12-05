@@ -1422,8 +1422,14 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 				"count":     len(conflicts),
 			})
 		default:
-			return errToolResult(fmt.Sprintf("unknown agent_lease action %q (want acquire, heartbeat, release, override, inspect, or list)", params.Action))
+			return errToolResult(fmt.Sprintf("unknown agent_lease action %q (want acquire, heartbeat, renew, release, override, inspect, check_paths, or list)", params.Action))
 		}
+
+	case "compute_host":
+		return s.handleComputeHostTool(ctx, args)
+
+	case "compute_lease":
+		return s.handleComputeLeaseTool(ctx, args)
 
 	case "search":
 		var sel repoSelector
@@ -3421,6 +3427,74 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"release_only": map[string]any{"type": "boolean"},
 					"status":       map[string]any{"type": "string", "enum": []string{"open", "active", "stale", "released", "overridden", "all"}},
 					"limit":        map[string]any{"type": "integer"},
+				},
+				"required": []string{"action"},
+			},
+		},
+		{
+			Name:        "compute_host",
+			Description: "Manage TreeDB compute hosts (local, LAN, ephemeral cloud/EC2) and optional agent-pushed pressure hints.",
+			Annotations: localWriteAnn,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":           map[string]any{"type": "string", "enum": []string{"list", "register", "update", "drain", "undrain", "offline", "remove", "report_pressure"}},
+					"host_id":          map[string]any{"type": "string"},
+					"kind":             map[string]any{"type": "string", "enum": []string{"local", "lan", "cloud"}},
+					"os":               map[string]any{"type": "string"},
+					"arch":             map[string]any{"type": "string"},
+					"ssh_target":       map[string]any{"type": "string"},
+					"tags":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"provider":         map[string]any{"type": "string"},
+					"instance_type":    map[string]any{"type": "string"},
+					"instance_id":      map[string]any{"type": "string"},
+					"region":           map[string]any{"type": "string"},
+					"hourly_cost_usd":  map[string]any{"type": "number"},
+					"ephemeral":        map[string]any{"type": "boolean"},
+					"ttl_sec":          map[string]any{"type": "integer"},
+					"cores":            map[string]any{"type": "integer"},
+					"mem_total_gb":     map[string]any{"type": "number"},
+					"max_slots":        map[string]any{"type": "integer"},
+					"mem_reserve_gb":   map[string]any{"type": "number"},
+					"interactive_bias": map[string]any{"type": "number"},
+					"allow_exclusive":  map[string]any{"type": "boolean"},
+					"exclusive_only":   map[string]any{"type": "boolean"},
+					"status":           map[string]any{"type": "string", "enum": []string{"active", "draining", "offline"}},
+					"notes":            map[string]any{"type": "string"},
+					"mem_avail_gb":     map[string]any{"type": "number"},
+					"swap_pressure":    map[string]any{"type": "string", "enum": []string{"normal", "warn", "critical"}},
+					"load1":            map[string]any{"type": "number"},
+				},
+				"required": []string{"action"},
+			},
+		},
+		{
+			Name:        "compute_lease",
+			Description: "Capacity-aware compute slot and exclusive benchmark leasing (auto_pick, workload profiles, optional host_pressure).",
+			Annotations: localWriteAnn,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":        map[string]any{"type": "string", "enum": []string{"list", "recommend", "acquire", "heartbeat", "renew", "release", "override"}},
+					"lease_id":      map[string]any{"type": "string"},
+					"host_id":       map[string]any{"type": "string"},
+					"auto_pick":     map[string]any{"type": "boolean"},
+					"agent_id":      map[string]any{"type": "string"},
+					"session_id":    map[string]any{"type": "string"},
+					"repo":          map[string]any{"type": "string"},
+					"task_ref":      map[string]any{"type": "string"},
+					"workload":      map[string]any{"type": "string"},
+					"slots":         map[string]any{"type": "integer"},
+					"exclusive":     map[string]any{"type": "boolean"},
+					"est_mem_gb":    map[string]any{"type": "number"},
+					"allow_cloud":   map[string]any{"type": "boolean"},
+					"prefer_tags":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"require_tags":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"force":         map[string]any{"type": "boolean"},
+					"ttl_sec":       map[string]any{"type": "integer"},
+					"reason":        map[string]any{"type": "string"},
+					"status":        map[string]any{"type": "string", "enum": []string{"open", "active", "stale", "released", "all"}},
+					"host_pressure": map[string]any{"type": "object"},
 				},
 				"required": []string{"action"},
 			},

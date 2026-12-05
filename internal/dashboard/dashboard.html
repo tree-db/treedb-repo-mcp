@@ -1091,6 +1091,7 @@
       <a href="#agentsSection" onclick="ensureSectionVisible('agentsSection')">Agents</a>
       <a href="#reposSection" id="navRepos" onclick="ensureSectionVisible('reposSection')">Repos</a>
       <a href="#leasesPanel" onclick="ensureSectionVisible('leasesPanel')">Leases</a>
+      <a href="#computePanel" onclick="ensureSectionVisible('computePanel')">Compute</a>
       <a href="#messagesPanel" onclick="ensureSectionVisible('messagesPanel')">Messages</a>
       <a href="#sessionsSection" onclick="ensureSectionVisible('sessionsSection')">Sessions</a>
       <a href="#turnsSection" onclick="ensureSectionVisible('turnsSection')">Activity Log</a>
@@ -1214,6 +1215,48 @@
           </tr>
         </thead>
         <tbody id="reposBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel" id="computePanel">
+    <div class="sec-head">
+      <h2>Compute Pool (LAN, Laptop &amp; Cloud)</h2>
+      <div class="filters">
+        <span id="computeSummaryHint" class="muted" style="font-size:12px"></span>
+        <button class="sm secondary" type="button" onclick="toggleBox('registerHostBox')">+ Register Host</button>
+      </div>
+    </div>
+    <form class="compose-box hidden" id="registerHostBox" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" onsubmit="return handleRegisterComputeHost(event)">
+      <div class="compose-row">
+        <input id="chHostID" type="text" placeholder="host_id (e.g. host185, ec2-bench-1)" style="width:200px" required />
+        <select id="chKind" style="width:110px">
+          <option value="lan">lan</option>
+          <option value="local">local</option>
+          <option value="cloud">cloud</option>
+        </select>
+        <input id="chSSH" type="text" placeholder="ssh_target (local or user@ip)" style="width:200px" />
+        <input id="chCores" type="number" placeholder="cores" min="1" style="width:80px" />
+        <input id="chMemGB" type="number" placeholder="RAM GB" min="1" style="width:85px" />
+        <input id="chMaxSlots" type="number" placeholder="max_slots" min="1" value="4" style="width:90px" />
+        <input id="chTags" type="text" placeholder="tags (linux,bench,ec2)" style="flex:1;min-width:160px" />
+        <button type="submit" class="primary">Save Host</button>
+      </div>
+    </form>
+    <div id="computeActionMsg" class="msg" style="margin-bottom:8px"></div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Host / Target</th>
+            <th>State</th>
+            <th>Slots / Policy</th>
+            <th>Pressure Hint (Optional)</th>
+            <th>Active Compute Leases</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="computeBody"></tbody>
       </table>
     </div>
   </section>
@@ -4172,10 +4215,95 @@ async function loadDashboard() {
   }
 }
 
+async function loadComputePool() {
+  try {
+    const data = await fetchJSON('/api/compute');
+    const hosts = Array.isArray(data.hosts) ? data.hosts : [];
+    const hintEl = document.getElementById('computeSummaryHint');
+    if (hintEl) {
+      hintEl.textContent = `${hosts.length} host(s) · ${data.used_slots || 0}/${data.total_slots || 0} slots · ${data.active_leases || 0} active lease(s)`;
+    }
+    const tbody = document.getElementById('computeBody');
+    if (!tbody) return;
+    if (!hosts.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="muted">No compute hosts registered yet. Use + Register Host or compute_host(action="register").</td></tr>';
+      return;
+    }
+    tbody.innerHTML = hosts.map(item => {
+      const h = item.host || {};
+      const st = item.effective_state || 'ready';
+      const pillCls = st === 'ready' ? 'ok' : (st === 'busy' ? 'warn' : (st === 'bench_lock' ? 'info' : 'err'));
+      const kindBadge = h.kind === 'cloud'
+        ? `<span class="pill info">${esc(h.provider || 'cloud')}${h.instance_type ? ' · ' + esc(h.instance_type) : ''}</span>`
+        : `<span class="pill">${esc(h.kind || 'lan')}</span>`;
+      const tags = (h.tags || []).map(t => `<span class="pill">${esc(t)}</span>`).join(' ');
+      const p = item.pressure;
+      const pressureHtml = p
+        ? `<div style="font-size:12px">swap: <strong>${esc(p.swap_pressure || 'normal')}</strong>${item.effective_mem_avail_gb != null ? ` · avail ${item.effective_mem_avail_gb}GB` : ''}${p.load1 ? ` · load ${p.load1.toFixed(1)}` : ''}</div><div class="muted" style="font-size:11px">by ${esc(p.reported_by || 'agent')} · ${esc(fmtLocalTime(p.observed_at_iso))}</div>`
+        : '<span class="muted" style="font-size:12px">lease-only (no hint)</span>';
+      const active = item.active_leases || [];
+      const stale = item.stale_leases || [];
+      const leasesHtml = [...active, ...stale].map(l => {
+        const isStale = l.state === 'stale';
+        return `<div style="margin-bottom:4px;font-size:12px"><span class="pill ${isStale ? 'err' : (l.exclusive ? 'info' : 'ok')}">${esc(l.workload || 'job')}${l.exclusive ? ' [EXCL]' : ` (${l.slots}s)`}</span> <strong>${esc(l.holder_agent_id)}</strong>${l.task_ref ? ` · ${esc(l.task_ref)}` : ''} <button type="button" class="sm ${isStale ? 'danger' : 'secondary'}" onclick="releaseComputeLease('${esc(l.lease_id)}')">${isStale ? 'Release Stale' : 'Release'}</button></div>`;
+      }).join('') || '<span class="muted" style="font-size:12px">idle</span>';
+      const toggleStatus = h.status === 'draining' ? 'active' : 'draining';
+      const toggleLabel = h.status === 'draining' ? 'Resume' : 'Drain';
+      return `<tr>
+        <td><div><strong>${esc(h.host_id)}</strong> ${kindBadge}</div><div class="muted mono" style="font-size:11px">${esc(h.ssh_target || '')} ${tags}</div></td>
+        <td><span class="pill ${pillCls}">${esc(st.toUpperCase())}</span></td>
+        <td style="font-size:12px"><strong>${item.used_slots || 0}/${h.max_slots || 0}</strong> slots${h.exclusive_only ? ' · excl-only' : ''}<div class="muted" style="font-size:11px">${h.cores ? h.cores + 'c' : ''}${h.mem_total_gb ? ' · ' + h.mem_total_gb + 'GB' : ''}${h.interactive_bias ? ' · bias +' + h.interactive_bias : ''}</div></td>
+        <td>${pressureHtml}</td>
+        <td>${leasesHtml}</td>
+        <td><div class="actions-cell"><button type="button" class="sm secondary" onclick="setComputeHostStatus('${esc(h.host_id)}','${toggleStatus}')">${toggleLabel}</button><button type="button" class="sm danger" onclick="removeComputeHost('${esc(h.host_id)}')">Remove</button></div></td>
+      </tr>`;
+    }).join('');
+  } catch (e) {
+    console.warn('loadComputePool failed', e);
+  }
+}
+
+async function handleRegisterComputeHost(ev) {
+  ev.preventDefault();
+  const payload = {
+    host_id: document.getElementById('chHostID').value.trim(),
+    kind: document.getElementById('chKind').value,
+    ssh_target: document.getElementById('chSSH').value.trim(),
+    cores: parseInt(document.getElementById('chCores').value || '0', 10) || 0,
+    mem_total_gb: parseFloat(document.getElementById('chMemGB').value || '0') || 0,
+    max_slots: parseInt(document.getElementById('chMaxSlots').value || '0', 10) || 0,
+    tags: (document.getElementById('chTags').value || '').split(',').map(s => s.trim()).filter(Boolean),
+  };
+  try {
+    await fetchJSON('/api/compute/hosts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    document.getElementById('registerHostBox').classList.add('hidden');
+    await loadComputePool();
+  } catch (e) {
+    document.getElementById('computeActionMsg').textContent = 'Error: ' + e.message;
+  }
+  return false;
+}
+
+async function setComputeHostStatus(hostId, status) {
+  await fetchJSON('/api/compute/hosts/status', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ host_id: hostId, status }) });
+  await loadComputePool();
+}
+
+async function removeComputeHost(hostId) {
+  if (!confirm(`Remove compute host ${hostId}?`)) return;
+  await fetchJSON('/api/compute/hosts/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ host_id: hostId }) });
+  await loadComputePool();
+}
+
+async function releaseComputeLease(leaseId) {
+  await fetchJSON('/api/compute/leases/release', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lease_id: leaseId, force: true }) });
+  await loadComputePool();
+}
+
 async function refreshAll() {
   syncURL();
   await loadDashboard();
-  await Promise.all([loadAgents(), loadLeases(), loadMessages(), loadTurns(), loadEvents(), loadToolSessions(), loadMemories(), loadSchemaHealth()]);
+  await Promise.all([loadAgents(), loadComputePool(), loadLeases(), loadMessages(), loadTurns(), loadEvents(), loadToolSessions(), loadMemories(), loadSchemaHealth()]);
 }
 
 document.addEventListener('keydown', ev => {
@@ -4191,8 +4319,8 @@ document.addEventListener('keydown', ev => {
 });
 
 const DASHBOARD_VIEW_GROUPS = {
-  all: ['agentsSection', 'reposSection', 'leasesPanel', 'messagesPanel', 'sessionsSection', 'turnsSection', 'eventsSection', 'memoryPanel', 'storageHygieneSection', 'schemaPanel'],
-  fleet: ['agentsSection', 'leasesPanel', 'messagesPanel'],
+  all: ['agentsSection', 'reposSection', 'computePanel', 'leasesPanel', 'messagesPanel', 'sessionsSection', 'turnsSection', 'eventsSection', 'memoryPanel', 'storageHygieneSection', 'schemaPanel'],
+  fleet: ['agentsSection', 'computePanel', 'leasesPanel', 'messagesPanel'],
   activity: ['sessionsSection', 'turnsSection', 'memoryPanel'],
   repos: ['reposSection', 'storageHygieneSection', 'schemaPanel'],
   tools: ['eventsSection']

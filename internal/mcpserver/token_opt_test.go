@@ -194,9 +194,9 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list full: %v", err)
 	}
-	t.Logf("wire tools/list full (28 tools): %d B", len(fullResp))
-	if len(fullResp) >= 25000 {
-		t.Fatalf("expected compact full tools/list <25000 B, got %d B", len(fullResp))
+	t.Logf("wire tools/list full (30 tools): %d B", len(fullResp))
+	if len(fullResp) >= 27000 {
+		t.Fatalf("expected compact full tools/list <27000 B, got %d B", len(fullResp))
 	}
 
 	srv.SetCodeOnly(true)
@@ -333,8 +333,8 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 	if got, wire := doList("X-TreeDB-Profile", "docs"); got != 6 || wire >= 6000 {
 		t.Fatalf("expected 6 tools (<6000 B) with X-TreeDB-Profile: docs, got count=%d wire=%d B", got, wire)
 	}
-	if got, wire := doList("", ""); got != 28 || wire >= 25000 {
-		t.Fatalf("expected full server to remain at 28 tools (<25000 B) for normal clients, got count=%d wire=%d B", got, wire)
+	if got, wire := doList("", ""); got != 30 || wire >= 27000 {
+		t.Fatalf("expected full server to remain at 30 tools (<27000 B) for normal clients, got count=%d wire=%d B", got, wire)
 	}
 }
 

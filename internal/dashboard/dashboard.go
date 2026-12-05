@@ -606,6 +606,48 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleReleaseLease(w, r)
 
+	case "/api/compute":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleGetCompute(w, r)
+
+	case "/api/compute/hosts":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleRegisterComputeHost(w, r)
+
+	case "/api/compute/hosts/status":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleSetComputeHostStatus(w, r)
+
+	case "/api/compute/hosts/remove":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleRemoveComputeHost(w, r)
+
+	case "/api/compute/pressure":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleReportComputePressure(w, r)
+
+	case "/api/compute/leases/release":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleReleaseComputeLease(w, r)
+
 	case "/api/messages":
 		switch r.Method {
 		case http.MethodGet:

@@ -1,0 +1,1407 @@
+package coord
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+)
+
+const (
+	DefaultComputeLeaseTTLSec    = 900  // 15 minutes
+	DefaultComputePressureTTLSec = 120  // 2 minutes (in-memory only)
+	MaxComputePressureTTLSec     = 600  // 10 minutes
+	computeShadowDecaySec        = 20.0 // anti-thundering-herd shadow decay
+	defaultCloudBias             = 0.35 // prefer free LAN/local unless cloud requested
+)
+
+// ComputeHostRecord is a durable compute host entry stored in TreeDB (compute_hosts).
+type ComputeHostRecord struct {
+	HostID          string   `json:"host_id"`
+	OS              string   `json:"os,omitempty"`
+	Arch            string   `json:"arch,omitempty"`
+	SSHTarget       string   `json:"ssh_target,omitempty"` // "local" or e.g. "mikers@192.168.0.185"
+	Kind            string   `json:"kind"`                 // local | lan | cloud
+	Tags            []string `json:"tags,omitempty"`
+	Provider        string   `json:"provider,omitempty"`      // e.g. "aws"
+	InstanceType    string   `json:"instance_type,omitempty"` // e.g. "c7i.4xlarge"
+	InstanceID      string   `json:"instance_id,omitempty"`   // e.g. "i-0123456789abcdef0"
+	Region          string   `json:"region,omitempty"`
+	HourlyCostUSD   float64  `json:"hourly_cost_usd,omitempty"`
+	Ephemeral       bool     `json:"ephemeral,omitempty"`
+	TTLSec          int64    `json:"ttl_sec,omitempty"`
+	ExpiresAt       int64    `json:"expires_at,omitempty"`
+	ExpiresAtISO    string   `json:"expires_at_iso,omitempty"`
+	Cores           int      `json:"cores,omitempty"`
+	MemTotalGB      float64  `json:"mem_total_gb,omitempty"`
+	MaxSlots        int      `json:"max_slots"`
+	MemReserveGB    float64  `json:"mem_reserve_gb,omitempty"`
+	InteractiveBias float64  `json:"interactive_bias,omitempty"`
+	AllowExclusive  bool     `json:"allow_exclusive"`
+	ExclusiveOnly   bool     `json:"exclusive_only,omitempty"`
+	Status          string   `json:"status"` // active | draining | offline
+	Notes           string   `json:"notes,omitempty"`
+	CreatedAt       int64    `json:"created_at"`
+	UpdatedAt       int64    `json:"updated_at"`
+	UpdatedAtISO    string   `json:"updated_at_iso"`
+}
+
+// RegisterComputeHostInput upserts a compute host in TreeDB.
+type RegisterComputeHostInput struct {
+	HostID          string   `json:"host_id"`
+	OS              string   `json:"os,omitempty"`
+	Arch            string   `json:"arch,omitempty"`
+	SSHTarget       string   `json:"ssh_target,omitempty"`
+	Kind            string   `json:"kind,omitempty"` // local | lan | cloud
+	Tags            []string `json:"tags,omitempty"`
+	Provider        string   `json:"provider,omitempty"`
+	InstanceType    string   `json:"instance_type,omitempty"`
+	InstanceID      string   `json:"instance_id,omitempty"`
+	Region          string   `json:"region,omitempty"`
+	HourlyCostUSD   float64  `json:"hourly_cost_usd,omitempty"`
+	Ephemeral       *bool    `json:"ephemeral,omitempty"`
+	TTLSec          int64    `json:"ttl_sec,omitempty"`
+	Cores           int      `json:"cores,omitempty"`
+	MemTotalGB      float64  `json:"mem_total_gb,omitempty"`
+	MaxSlots        int      `json:"max_slots,omitempty"`
+	MemReserveGB    *float64 `json:"mem_reserve_gb,omitempty"`
+	InteractiveBias *float64 `json:"interactive_bias,omitempty"`
+	AllowExclusive  *bool    `json:"allow_exclusive,omitempty"`
+	ExclusiveOnly   *bool    `json:"exclusive_only,omitempty"`
+	Status          string   `json:"status,omitempty"`
+	Notes           string   `json:"notes,omitempty"`
+}
+
+// ComputePressureSnapshot is a single optional agent-pushed pressure hint
+// held strictly in memory (never written to TreeDB, auto-expires after TTL).
+type ComputePressureSnapshot struct {
+	HostID        string  `json:"host_id"`
+	MemAvailGB    float64 `json:"mem_avail_gb,omitempty"`
+	HasMemAvail   bool    `json:"-"`
+	SwapPressure  string  `json:"swap_pressure,omitempty"` // normal | warn | critical
+	Load1         float64 `json:"load1,omitempty"`
+	ReportedBy    string  `json:"reported_by,omitempty"`
+	ObservedAt    int64   `json:"observed_at"`
+	ObservedAtISO string  `json:"observed_at_iso"`
+	TTLSec        int64   `json:"ttl_sec"`
+	ExpiresAt     int64   `json:"expires_at"`
+}
+
+// ComputePressureInput is an optional pressure report pushed by an agent.
+type ComputePressureInput struct {
+	HostID       string   `json:"host_id"`
+	MemAvailGB   *float64 `json:"mem_avail_gb,omitempty"`
+	SwapPressure string   `json:"swap_pressure,omitempty"` // normal | warn | critical
+	Load1        float64  `json:"load1,omitempty"`
+	ReportedBy   string   `json:"reported_by,omitempty"`
+	TTLSec       int64    `json:"ttl_sec,omitempty"`
+}
+
+type computeShadowEntry struct {
+	EstMemGB  float64
+	GrantedAt int64
+}
+
+// ComputeLeaseRecord is a durable capacity or exclusive compute lease in TreeDB.
+type ComputeLeaseRecord struct {
+	LeaseID         string          `json:"lease_id"`
+	HostID          string          `json:"host_id"`
+	HolderAgentID   string          `json:"holder_agent_id"`
+	HolderLower     string          `json:"holder_lower,omitempty"`
+	HolderSessionID string          `json:"holder_session_id,omitempty"`
+	Repo            string          `json:"repo,omitempty"`
+	TaskRef         string          `json:"task_ref,omitempty"`
+	Workload        string          `json:"workload"`
+	Slots           int             `json:"slots"`
+	Exclusive       bool            `json:"exclusive,omitempty"`
+	EstMemGB        float64         `json:"est_mem_gb,omitempty"`
+	State           string          `json:"state"` // active | stale | released | expired
+	IsStale         bool            `json:"is_stale,omitempty"`
+	ExpiresInSec    int64           `json:"expires_in_sec,omitempty"`
+	StaleForSec     int64           `json:"stale_for_sec,omitempty"`
+	CreatedAt       int64           `json:"created_at"`
+	CreatedAtISO    string          `json:"created_at_iso"`
+	UpdatedAt       int64           `json:"updated_at"`
+	UpdatedAtISO    string          `json:"updated_at_iso"`
+	ExpiresAt       int64           `json:"expires_at"`
+	ExpiresAtISO    string          `json:"expires_at_iso"`
+	TTLSec          int64           `json:"ttl_sec"`
+	Overrides       []LeaseOverrideEvent `json:"overrides,omitempty"`
+}
+
+// ComputeAcquireInput requests a compute lease or recommendation.
+type ComputeAcquireInput struct {
+	HostID       string                `json:"host_id,omitempty"`
+	AutoPick     bool                  `json:"auto_pick,omitempty"`
+	AgentID      string                `json:"agent_id"`
+	SessionID    string                `json:"session_id,omitempty"`
+	Repo         string                `json:"repo,omitempty"`
+	TaskRef      string                `json:"task_ref,omitempty"`
+	Workload     string                `json:"workload,omitempty"` // go-test-light | go-build | go-test-race | bench | custom
+	Slots        int                   `json:"slots,omitempty"`
+	Exclusive    *bool                 `json:"exclusive,omitempty"`
+	EstMemGB     float64               `json:"est_mem_gb,omitempty"`
+	AllowCloud   bool                  `json:"allow_cloud,omitempty"`
+	PreferTags   []string              `json:"prefer_tags,omitempty"`
+	RequireTags  []string              `json:"require_tags,omitempty"`
+	Force        bool                  `json:"force,omitempty"`
+	TTLSec       int64                 `json:"ttl_sec,omitempty"`
+	HostPressure *ComputePressureInput `json:"host_pressure,omitempty"`
+}
+
+// ComputeHeartbeatInput renews a held compute lease.
+type ComputeHeartbeatInput struct {
+	LeaseID      string                `json:"lease_id"`
+	AgentID      string                `json:"agent_id,omitempty"`
+	SessionID    string                `json:"session_id,omitempty"`
+	TTLSec       int64                 `json:"ttl_sec,omitempty"`
+	TaskRef      string                `json:"task_ref,omitempty"`
+	HostPressure *ComputePressureInput `json:"host_pressure,omitempty"`
+}
+
+// ComputeReleaseInput releases a held compute lease.
+type ComputeReleaseInput struct {
+	LeaseID   string `json:"lease_id"`
+	AgentID   string `json:"agent_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	Force     bool   `json:"force,omitempty"`
+}
+
+// ComputeOverrideInput forcefully releases or takes over a compute lease with an audit trail.
+type ComputeOverrideInput struct {
+	LeaseID   string `json:"lease_id"`
+	AgentID   string `json:"agent_id"`
+	SessionID string `json:"session_id,omitempty"`
+	Reason    string `json:"reason"`
+}
+
+// ComputeHostStatus combines durable host info, active leases, and optional fresh pressure.
+type ComputeHostStatus struct {
+	Host                ComputeHostRecord        `json:"host"`
+	EffectiveState      string                   `json:"effective_state"` // ready | busy | bench_lock | overloaded | draining | offline | expired
+	UsedSlots           int                      `json:"used_slots"`
+	AvailableSlots      int                      `json:"available_slots"`
+	ExclusiveHeld       bool                     `json:"exclusive_held,omitempty"`
+	ActiveLeases        []ComputeLeaseRecord     `json:"active_leases,omitempty"`
+	StaleLeases         []ComputeLeaseRecord     `json:"stale_leases,omitempty"`
+	Pressure            *ComputePressureSnapshot `json:"pressure,omitempty"`
+	ShadowMemGB         float64                  `json:"shadow_mem_gb,omitempty"`
+	EffectiveMemAvailGB *float64                 `json:"effective_mem_avail_gb,omitempty"`
+	Score               float64                  `json:"score"`
+	RecommendedGoP      int                      `json:"recommended_go_p"`
+	Eligible            bool                     `json:"eligible"`
+	SkipReason          string                   `json:"skip_reason,omitempty"`
+}
+
+// ComputeRecommendation is returned by RecommendComputeHost.
+type ComputeRecommendation struct {
+	Recommended    *ComputeHostStatus  `json:"recommended,omitempty"`
+	RecommendedGoP int                 `json:"recommended_go_p,omitempty"`
+	Reason         string              `json:"reason"`
+	Candidates     []ComputeHostStatus `json:"candidates"`
+}
+
+// ComputeLeaseResult is returned by compute lease mutations.
+type ComputeLeaseResult struct {
+	Acquired       bool                    `json:"acquired,omitempty"`
+	Renewed        bool                    `json:"renewed,omitempty"`
+	Released       bool                    `json:"released,omitempty"`
+	Overridden     bool                    `json:"overridden,omitempty"`
+	Lease          *ComputeLeaseRecord     `json:"lease,omitempty"`
+	Host           *ComputeHostRecord      `json:"host,omitempty"`
+	RecommendedGoP int                     `json:"recommended_go_p,omitempty"`
+	Reason         string                  `json:"reason,omitempty"`
+	Candidates     []ComputeHostStatus     `json:"candidates,omitempty"`
+}
+
+// ComputePoolSnapshot is the complete pool view for /api/compute and /dashboard.
+type ComputePoolSnapshot struct {
+	GeneratedAtISO string              `json:"generated_at_iso"`
+	Hosts          []ComputeHostStatus `json:"hosts"`
+	ActiveLeases   int                 `json:"active_leases"`
+	StaleLeases    int                 `json:"stale_leases"`
+	TotalSlots     int                 `json:"total_slots"`
+	UsedSlots      int                 `json:"used_slots"`
+}
+
+type workloadDefaults struct {
+	Name       string
+	Slots      int
+	Exclusive  bool
+	EstMemGB   float64
+	PreferTags []string
+}
+
+func resolveWorkloadDefaults(workload string) workloadDefaults {
+	switch strings.ToLower(strings.TrimSpace(workload)) {
+	case "go-test-light":
+		return workloadDefaults{Name: "go-test-light", Slots: 1, EstMemGB: 1.5}
+	case "go-build":
+		return workloadDefaults{Name: "go-build", Slots: 1, EstMemGB: 2.5}
+	case "go-test-race":
+		return workloadDefaults{Name: "go-test-race", Slots: 2, EstMemGB: 6.0, PreferTags: []string{"linux"}}
+	case "bench", "benchmark":
+		return workloadDefaults{Name: "bench", Slots: 1, Exclusive: true, EstMemGB: 8.0, PreferTags: []string{"bench", "linux"}}
+	case "":
+		return workloadDefaults{Name: "general", Slots: 1, EstMemGB: 2.0}
+	default:
+		return workloadDefaults{Name: strings.TrimSpace(workload), Slots: 1, EstMemGB: 2.0}
+	}
+}
+
+func normalizeHostID(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+func normalizeHostKind(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "local":
+		return "local"
+	case "cloud", "ec2", "aws", "gcp":
+		return "cloud"
+	default:
+		return "lan"
+	}
+}
+
+func normalizeHostStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "draining", "drain":
+		return "draining"
+	case "offline", "disabled":
+		return "offline"
+	default:
+		return "active"
+	}
+}
+
+func normalizeSwapPressure(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "critical", "crit", "high":
+		return "critical"
+	case "warn", "warning", "medium":
+		return "warn"
+	case "normal", "ok", "low":
+		return "normal"
+	default:
+		return ""
+	}
+}
+
+func normalizeTags(tags []string) []string {
+	if len(tags) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(tags))
+	out := make([]string, 0, len(tags))
+	for _, t := range tags {
+		t = strings.ToLower(strings.TrimSpace(t))
+		if t == "" {
+			continue
+		}
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func hasAllTags(hostTags, required []string) bool {
+	if len(required) == 0 {
+		return true
+	}
+	set := make(map[string]struct{}, len(hostTags))
+	for _, t := range hostTags {
+		set[strings.ToLower(t)] = struct{}{}
+	}
+	for _, req := range required {
+		req = strings.ToLower(strings.TrimSpace(req))
+		if req == "" {
+			continue
+		}
+		if _, ok := set[req]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func countMatchingTags(hostTags, prefer []string) int {
+	if len(prefer) == 0 {
+		return 0
+	}
+	set := make(map[string]struct{}, len(hostTags))
+	for _, t := range hostTags {
+		set[strings.ToLower(t)] = struct{}{}
+	}
+	n := 0
+	for _, p := range prefer {
+		if _, ok := set[strings.ToLower(strings.TrimSpace(p))]; ok {
+			n++
+		}
+	}
+	return n
+}
+
+func newComputeLeaseID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "clease_" + hex.EncodeToString(b[:])
+}
+
+func hydrateComputeLease(rec ComputeLeaseRecord, now time.Time) ComputeLeaseRecord {
+	nowUnix := now.Unix()
+	if rec.State == "active" {
+		if nowUnix > rec.ExpiresAt {
+			rec.State = "stale"
+			rec.IsStale = true
+			rec.ExpiresInSec = 0
+			rec.StaleForSec = nowUnix - rec.ExpiresAt
+		} else {
+			rec.IsStale = false
+			rec.ExpiresInSec = rec.ExpiresAt - nowUnix
+			rec.StaleForSec = 0
+		}
+	} else {
+		rec.IsStale = rec.State == "stale"
+		rec.ExpiresInSec = 0
+	}
+	return rec
+}
+
+func (s *Service) isHostExpired(h ComputeHostRecord, nowUnix int64) bool {
+	return h.Ephemeral && h.ExpiresAt > 0 && nowUnix > h.ExpiresAt
+}
+
+// RegisterComputeHost creates or updates a compute host in TreeDB (compute_hosts).
+func (s *Service) RegisterComputeHost(_ context.Context, in RegisterComputeHostInput) (ComputeHostRecord, error) {
+	if s == nil || s.computeHostCol == nil {
+		return ComputeHostRecord{}, errors.New("coord: compute host collection not initialized")
+	}
+	if s.readOnly {
+		return ComputeHostRecord{}, errors.New("coord: store is read-only")
+	}
+	hostID := normalizeHostID(in.HostID)
+	if hostID == "" {
+		return ComputeHostRecord{}, errors.New("host_id is required")
+	}
+
+	now := s.nowFn()
+	nowUnix := now.Unix()
+	nowISO := now.Format(time.RFC3339)
+
+	s.mu.Lock()
+	var rec ComputeHostRecord
+	existed := false
+	if raw, err := doccodec.GetJSON(s.computeHostCol, []byte(hostID)); err == nil && len(raw) > 0 {
+		if DecodeComputeHostRecord(raw, &rec) == nil {
+			existed = true
+		}
+	}
+	if !existed {
+		rec = ComputeHostRecord{
+			HostID:         hostID,
+			Kind:           normalizeHostKind(in.Kind),
+			AllowExclusive: true,
+			Status:         "active",
+			CreatedAt:      nowUnix,
+		}
+		if rec.Kind == "cloud" {
+			rec.Ephemeral = true
+			rec.ExclusiveOnly = true
+		}
+	}
+
+	if strings.TrimSpace(in.Kind) != "" {
+		rec.Kind = normalizeHostKind(in.Kind)
+	}
+	if strings.TrimSpace(in.OS) != "" {
+		rec.OS = strings.ToLower(strings.TrimSpace(in.OS))
+	}
+	if strings.TrimSpace(in.Arch) != "" {
+		rec.Arch = strings.ToLower(strings.TrimSpace(in.Arch))
+	}
+	if strings.TrimSpace(in.SSHTarget) != "" {
+		rec.SSHTarget = strings.TrimSpace(in.SSHTarget)
+	}
+	if len(in.Tags) > 0 {
+		rec.Tags = normalizeTags(in.Tags)
+	}
+	if strings.TrimSpace(in.Provider) != "" {
+		rec.Provider = strings.ToLower(strings.TrimSpace(in.Provider))
+	}
+	if strings.TrimSpace(in.InstanceType) != "" {
+		rec.InstanceType = strings.TrimSpace(in.InstanceType)
+	}
+	if strings.TrimSpace(in.InstanceID) != "" {
+		rec.InstanceID = strings.TrimSpace(in.InstanceID)
+	}
+	if strings.TrimSpace(in.Region) != "" {
+		rec.Region = strings.TrimSpace(in.Region)
+	}
+	if in.HourlyCostUSD > 0 {
+		rec.HourlyCostUSD = in.HourlyCostUSD
+	}
+	if in.Ephemeral != nil {
+		rec.Ephemeral = *in.Ephemeral
+	}
+	if in.TTLSec > 0 {
+		rec.TTLSec = in.TTLSec
+		rec.ExpiresAt = nowUnix + in.TTLSec
+		rec.ExpiresAtISO = time.Unix(rec.ExpiresAt, 0).UTC().Format(time.RFC3339)
+	} else if rec.Ephemeral && rec.ExpiresAt == 0 {
+		rec.TTLSec = 4 * 3600
+		rec.ExpiresAt = nowUnix + rec.TTLSec
+		rec.ExpiresAtISO = time.Unix(rec.ExpiresAt, 0).UTC().Format(time.RFC3339)
+	}
+	if in.Cores > 0 {
+		rec.Cores = in.Cores
+	}
+	if in.MemTotalGB > 0 {
+		rec.MemTotalGB = in.MemTotalGB
+	}
+	if in.MaxSlots > 0 {
+		rec.MaxSlots = in.MaxSlots
+	} else if rec.MaxSlots <= 0 {
+		if rec.Kind == "local" {
+			rec.MaxSlots = 2
+		} else if rec.Cores >= 16 {
+			rec.MaxSlots = 6
+		} else if rec.Cores >= 8 {
+			rec.MaxSlots = 4
+		} else {
+			rec.MaxSlots = 2
+		}
+	}
+	if in.MemReserveGB != nil {
+		rec.MemReserveGB = math.Max(0, *in.MemReserveGB)
+	} else if !existed && rec.Kind == "local" {
+		rec.MemReserveGB = 8.0
+	}
+	if in.InteractiveBias != nil {
+		rec.InteractiveBias = *in.InteractiveBias
+	} else if !existed && rec.Kind == "local" {
+		rec.InteractiveBias = 0.25
+	}
+	if in.AllowExclusive != nil {
+		rec.AllowExclusive = *in.AllowExclusive
+	}
+	if in.ExclusiveOnly != nil {
+		rec.ExclusiveOnly = *in.ExclusiveOnly
+	}
+	if strings.TrimSpace(in.Status) != "" {
+		rec.Status = normalizeHostStatus(in.Status)
+	}
+	if strings.TrimSpace(in.Notes) != "" {
+		rec.Notes = strings.TrimSpace(in.Notes)
+	}
+	rec.UpdatedAt = nowUnix
+	rec.UpdatedAtISO = nowISO
+
+	raw, err := jsoncodec.Marshal(rec)
+	if err != nil {
+		s.mu.Unlock()
+		return ComputeHostRecord{}, err
+	}
+	if err := s.putDoc(s.computeHostCol, []byte(hostID), raw); err != nil {
+		s.mu.Unlock()
+		return ComputeHostRecord{}, err
+	}
+	s.mu.Unlock()
+	_ = s.flushUnlocked()
+	return rec, nil
+}
+
+// SetComputeHostStatus transitions a host between active, draining, and offline.
+func (s *Service) SetComputeHostStatus(_ context.Context, hostID, status string) (ComputeHostRecord, error) {
+	if s == nil || s.computeHostCol == nil {
+		return ComputeHostRecord{}, errors.New("coord: compute host collection not initialized")
+	}
+	if s.readOnly {
+		return ComputeHostRecord{}, errors.New("coord: store is read-only")
+	}
+	hid := normalizeHostID(hostID)
+	if hid == "" {
+		return ComputeHostRecord{}, errors.New("host_id is required")
+	}
+	normStatus := normalizeHostStatus(status)
+	now := s.nowFn()
+
+	s.mu.Lock()
+	raw, err := doccodec.GetJSON(s.computeHostCol, []byte(hid))
+	if err != nil || len(raw) == 0 {
+		s.mu.Unlock()
+		return ComputeHostRecord{}, fmt.Errorf("compute host %q not found", hid)
+	}
+	var rec ComputeHostRecord
+	if err := DecodeComputeHostRecord(raw, &rec); err != nil {
+		s.mu.Unlock()
+		return ComputeHostRecord{}, err
+	}
+	rec.Status = normStatus
+	rec.UpdatedAt = now.Unix()
+	rec.UpdatedAtISO = now.Format(time.RFC3339)
+	updated, err := jsoncodec.Marshal(rec)
+	if err != nil {
+		s.mu.Unlock()
+		return ComputeHostRecord{}, err
+	}
+	if err := s.putDoc(s.computeHostCol, []byte(hid), updated); err != nil {
+		s.mu.Unlock()
+		return ComputeHostRecord{}, err
+	}
+	s.mu.Unlock()
+	_ = s.flushUnlocked()
+	return rec, nil
+}
+
+// RemoveComputeHost removes a compute host from TreeDB and clears its in-memory pressure hint.
+func (s *Service) RemoveComputeHost(_ context.Context, hostID string) error {
+	if s == nil || s.computeHostCol == nil {
+		return errors.New("coord: compute host collection not initialized")
+	}
+	if s.readOnly {
+		return errors.New("coord: store is read-only")
+	}
+	hid := normalizeHostID(hostID)
+	if hid == "" {
+		return errors.New("host_id is required")
+	}
+	s.mu.Lock()
+	deleted, err := s.deleteDoc(s.computeHostCol, []byte(hid))
+	delete(s.computePressure, hid)
+	delete(s.computeShadows, hid)
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if !deleted {
+		return fmt.Errorf("compute host %q not found", hid)
+	}
+	_ = s.flushUnlocked()
+	return nil
+}
+
+// ReportComputePressure stores a single latest optional pressure hint in memory (zero disk writes).
+func (s *Service) ReportComputePressure(_ context.Context, in ComputePressureInput) (ComputePressureSnapshot, error) {
+	if s == nil {
+		return ComputePressureSnapshot{}, errors.New("coord: service not initialized")
+	}
+	hid := normalizeHostID(in.HostID)
+	if hid == "" {
+		return ComputePressureSnapshot{}, errors.New("host_id is required")
+	}
+	now := s.nowFn()
+	nowUnix := now.Unix()
+	ttl := in.TTLSec
+	if ttl <= 0 {
+		ttl = DefaultComputePressureTTLSec
+	}
+	if ttl > MaxComputePressureTTLSec {
+		ttl = MaxComputePressureTTLSec
+	}
+	snap := ComputePressureSnapshot{
+		HostID:        hid,
+		SwapPressure:  normalizeSwapPressure(in.SwapPressure),
+		Load1:         math.Max(0, in.Load1),
+		ReportedBy:    strings.TrimSpace(in.ReportedBy),
+		ObservedAt:    nowUnix,
+		ObservedAtISO: now.Format(time.RFC3339),
+		TTLSec:        ttl,
+		ExpiresAt:     nowUnix + ttl,
+	}
+	if in.MemAvailGB != nil {
+		snap.MemAvailGB = math.Max(0, *in.MemAvailGB)
+		snap.HasMemAvail = true
+	}
+
+	s.mu.Lock()
+	if s.computePressure == nil {
+		s.computePressure = make(map[string]ComputePressureSnapshot)
+	}
+	s.computePressure[hid] = snap
+	s.mu.Unlock()
+	return snap, nil
+}
+
+func (s *Service) recordPressureLocked(in *ComputePressureInput, fallbackHostID, agentID string, now time.Time) {
+	if in == nil {
+		return
+	}
+	hid := normalizeHostID(in.HostID)
+	if hid == "" {
+		hid = normalizeHostID(fallbackHostID)
+	}
+	if hid == "" {
+		return
+	}
+	ttl := in.TTLSec
+	if ttl <= 0 {
+		ttl = DefaultComputePressureTTLSec
+	}
+	if ttl > MaxComputePressureTTLSec {
+		ttl = MaxComputePressureTTLSec
+	}
+	repBy := strings.TrimSpace(in.ReportedBy)
+	if repBy == "" {
+		repBy = strings.TrimSpace(agentID)
+	}
+	snap := ComputePressureSnapshot{
+		HostID:        hid,
+		SwapPressure:  normalizeSwapPressure(in.SwapPressure),
+		Load1:         math.Max(0, in.Load1),
+		ReportedBy:    repBy,
+		ObservedAt:    now.Unix(),
+		ObservedAtISO: now.Format(time.RFC3339),
+		TTLSec:        ttl,
+		ExpiresAt:     now.Unix() + ttl,
+	}
+	if in.MemAvailGB != nil {
+		snap.MemAvailGB = math.Max(0, *in.MemAvailGB)
+		snap.HasMemAvail = true
+	}
+	if s.computePressure == nil {
+		s.computePressure = make(map[string]ComputePressureSnapshot)
+	}
+	s.computePressure[hid] = snap
+}
+
+func (s *Service) shadowMemGBLocked(hostID string, nowUnix int64) float64 {
+	entries := s.computeShadows[hostID]
+	if len(entries) == 0 {
+		return 0
+	}
+	kept := entries[:0]
+	var total float64
+	for _, e := range entries {
+		age := float64(nowUnix - e.GrantedAt)
+		if age < 0 {
+			age = 0
+		}
+		if age >= computeShadowDecaySec {
+			continue
+		}
+		weight := 1.0 - (age / computeShadowDecaySec)
+		total += e.EstMemGB * weight
+		kept = append(kept, e)
+	}
+	if len(kept) == 0 {
+		delete(s.computeShadows, hostID)
+	} else {
+		s.computeShadows[hostID] = kept
+	}
+	return math.Round(total*100) / 100
+}
+
+func (s *Service) loadComputeHostsLocked() []ComputeHostRecord {
+	if s.computeHostCol == nil {
+		return nil
+	}
+	var hosts []ComputeHostRecord
+	_ = forEachDoc(s.computeHostCol, func(_, doc []byte) error {
+		var h ComputeHostRecord
+		if DecodeComputeHostRecord(doc, &h) == nil && h.HostID != "" {
+			hosts = append(hosts, h)
+		}
+		return nil
+	})
+	sort.Slice(hosts, func(i, j int) bool {
+		if hosts[i].Kind != hosts[j].Kind {
+			return kindOrder(hosts[i].Kind) < kindOrder(hosts[j].Kind)
+		}
+		return hosts[i].HostID < hosts[j].HostID
+	})
+	return hosts
+}
+
+func kindOrder(kind string) int {
+	switch kind {
+	case "lan":
+		return 0
+	case "local":
+		return 1
+	case "cloud":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func (s *Service) loadComputeLeasesLocked(now time.Time) []ComputeLeaseRecord {
+	if s.computeLeaseCol == nil {
+		return nil
+	}
+	var leases []ComputeLeaseRecord
+	_ = forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
+		var l ComputeLeaseRecord
+		if DecodeComputeLeaseRecord(doc, &l) == nil && l.LeaseID != "" {
+			leases = append(leases, hydrateComputeLease(l, now))
+		}
+		return nil
+	})
+	sort.Slice(leases, func(i, j int) bool {
+		return leases[i].CreatedAt > leases[j].CreatedAt
+	})
+	return leases
+}
+
+func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []ComputeHostStatus {
+	nowUnix := now.Unix()
+	hosts := s.loadComputeHostsLocked()
+	leases := s.loadComputeLeasesLocked(now)
+
+	wd := resolveWorkloadDefaults(req.Workload)
+	reqSlots := req.Slots
+	if reqSlots <= 0 {
+		reqSlots = wd.Slots
+	}
+	reqExclusive := wd.Exclusive
+	if req.Exclusive != nil {
+		reqExclusive = *req.Exclusive
+	}
+	reqEstMem := req.EstMemGB
+	if reqEstMem <= 0 {
+		reqEstMem = wd.EstMemGB
+	}
+	preferTags := req.PreferTags
+	if len(preferTags) == 0 {
+		preferTags = wd.PreferTags
+	}
+
+	activeByHost := make(map[string][]ComputeLeaseRecord)
+	staleByHost := make(map[string][]ComputeLeaseRecord)
+	for _, l := range leases {
+		switch l.State {
+		case "active":
+			activeByHost[l.HostID] = append(activeByHost[l.HostID], l)
+		case "stale":
+			staleByHost[l.HostID] = append(staleByHost[l.HostID], l)
+		}
+	}
+
+	out := make([]ComputeHostStatus, 0, len(hosts))
+	for _, h := range hosts {
+		st := ComputeHostStatus{
+			Host:         h,
+			ActiveLeases: activeByHost[h.HostID],
+			StaleLeases:  staleByHost[h.HostID],
+		}
+		for _, l := range st.ActiveLeases {
+			if l.Exclusive {
+				st.ExclusiveHeld = true
+				st.UsedSlots = h.MaxSlots
+			} else {
+				st.UsedSlots += max(1, l.Slots)
+			}
+		}
+		if st.UsedSlots > h.MaxSlots {
+			st.UsedSlots = h.MaxSlots
+		}
+		st.AvailableSlots = max(0, h.MaxSlots-st.UsedSlots)
+
+		// Fresh optional in-memory pressure snapshot.
+		var freshPressure *ComputePressureSnapshot
+		if p, ok := s.computePressure[h.HostID]; ok && nowUnix <= p.ExpiresAt {
+			cp := p
+			freshPressure = &cp
+			st.Pressure = freshPressure
+		}
+		shadow := s.shadowMemGBLocked(h.HostID, nowUnix)
+		st.ShadowMemGB = shadow
+		if freshPressure != nil && freshPressure.HasMemAvail {
+			eff := math.Max(0, freshPressure.MemAvailGB-shadow)
+			eff = math.Round(eff*100) / 100
+			st.EffectiveMemAvailGB = &eff
+		}
+
+		// Determine effective state and eligibility.
+		expired := s.isHostExpired(h, nowUnix)
+		overloaded := false
+		overloadReason := ""
+		if freshPressure != nil {
+			if freshPressure.SwapPressure == "critical" {
+				overloaded = true
+				overloadReason = "swap_pressure=critical"
+			} else if st.EffectiveMemAvailGB != nil && *st.EffectiveMemAvailGB < h.MemReserveGB+reqEstMem {
+				overloaded = true
+				overloadReason = fmt.Sprintf("mem_avail=%.1fGB < reserve+need=%.1fGB", *st.EffectiveMemAvailGB, h.MemReserveGB+reqEstMem)
+			}
+		}
+
+		switch {
+		case expired:
+			st.EffectiveState = "expired"
+		case h.Status == "offline":
+			st.EffectiveState = "offline"
+		case h.Status == "draining":
+			st.EffectiveState = "draining"
+		case st.ExclusiveHeld:
+			st.EffectiveState = "bench_lock"
+		case overloaded:
+			st.EffectiveState = "overloaded"
+		case st.UsedSlots > 0:
+			st.EffectiveState = "busy"
+		default:
+			st.EffectiveState = "ready"
+		}
+
+		// Check eligibility for this request.
+		st.Eligible = true
+		switch {
+		case expired:
+			st.Eligible = false
+			st.SkipReason = "ephemeral host expired"
+		case h.Status != "active":
+			st.Eligible = false
+			st.SkipReason = "host status=" + h.Status
+		case h.Kind == "cloud" && !req.AllowCloud && len(req.RequireTags) == 0 && req.HostID == "":
+			st.Eligible = false
+			st.SkipReason = "cloud host requires allow_cloud=true or require_tags"
+		case !hasAllTags(h.Tags, req.RequireTags):
+			st.Eligible = false
+			st.SkipReason = "missing required tags"
+		case st.ExclusiveHeld && !req.Force:
+			st.Eligible = false
+			st.SkipReason = "exclusive lease held"
+		case reqExclusive && !h.AllowExclusive:
+			st.Eligible = false
+			st.SkipReason = "host disallows exclusive leases"
+		case reqExclusive && st.UsedSlots > 0 && !req.Force:
+			st.Eligible = false
+			st.SkipReason = fmt.Sprintf("exclusive requested but %d slot(s) busy", st.UsedSlots)
+		case h.ExclusiveOnly && !reqExclusive && !req.Force:
+			st.Eligible = false
+			st.SkipReason = "host is exclusive_only (e.g. isolated benchmark box)"
+		case !reqExclusive && st.UsedSlots+reqSlots > h.MaxSlots && !req.Force:
+			st.Eligible = false
+			st.SkipReason = fmt.Sprintf("insufficient slots (%d/%d used, need %d)", st.UsedSlots, h.MaxSlots, reqSlots)
+		case overloaded && !req.Force:
+			st.Eligible = false
+			st.SkipReason = "overloaded (" + overloadReason + ")"
+		}
+
+		// Compute score (lower is better).
+		postSlots := float64(st.UsedSlots+reqSlots) / float64(max(1, h.MaxSlots))
+		if reqExclusive {
+			postSlots = float64(st.UsedSlots) / float64(max(1, h.MaxSlots))
+		}
+		var loadRatio, swapPenalty float64
+		if freshPressure != nil {
+			if h.Cores > 0 && freshPressure.Load1 > 0 {
+				loadRatio = math.Min(1.5, freshPressure.Load1/float64(h.Cores))
+			}
+			switch freshPressure.SwapPressure {
+			case "warn":
+				swapPenalty = 0.65
+			case "critical":
+				swapPenalty = 1.5
+			}
+		}
+		baseScore := math.Max(postSlots, math.Max(loadRatio, swapPenalty))
+		cloudBias := 0.0
+		if h.Kind == "cloud" {
+			cloudBias = defaultCloudBias
+		}
+		tagBonus := float64(countMatchingTags(h.Tags, preferTags)) * 0.08
+		st.Score = math.Round((baseScore+h.InteractiveBias+cloudBias-tagBonus)*1000) / 1000
+
+		// Recommended go test -p parallelism scaled by cores and pressure.
+		st.RecommendedGoP = computeRecommendedGoP(h, st.UsedSlots+reqSlots, freshPressure)
+
+		out = append(out, st)
+	}
+	return out
+}
+
+func computeRecommendedGoP(h ComputeHostRecord, postUsedSlots int, p *ComputePressureSnapshot) int {
+	base := 2
+	if h.Cores >= 16 {
+		base = 4
+	} else if h.Cores >= 8 {
+		base = 3
+	} else if h.Cores > 0 && h.Cores <= 4 {
+		base = 1
+	}
+	if h.Kind == "local" && base > 2 {
+		base = 2
+	}
+	if h.MaxSlots > 0 && postUsedSlots >= h.MaxSlots {
+		base = max(1, base/2)
+	}
+	if p != nil {
+		if p.SwapPressure == "warn" || p.SwapPressure == "critical" {
+			return 1
+		}
+		if h.Cores > 0 && p.Load1/float64(h.Cores) >= 0.75 {
+			base = max(1, base/2)
+		}
+	}
+	return max(1, base)
+}
+
+// ListComputeHosts returns all registered hosts with their live lease and pressure status.
+func (s *Service) ListComputeHosts(_ context.Context) ([]ComputeHostStatus, error) {
+	if s == nil {
+		return nil, errors.New("coord: service not initialized")
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.evaluateHostsLocked(ComputeAcquireInput{AllowCloud: true}, s.nowFn()), nil
+}
+
+// ComputePoolSnapshot returns the full compute pool summary for /api/compute and /dashboard.
+func (s *Service) ComputePoolSnapshot(_ context.Context) (ComputePoolSnapshot, error) {
+	if s == nil {
+		return ComputePoolSnapshot{}, errors.New("coord: service not initialized")
+	}
+	now := s.nowFn()
+	s.mu.RLock()
+	hosts := s.evaluateHostsLocked(ComputeAcquireInput{AllowCloud: true}, now)
+	s.mu.RUnlock()
+
+	snap := ComputePoolSnapshot{
+		GeneratedAtISO: now.Format(time.RFC3339),
+		Hosts:          hosts,
+	}
+	for _, h := range hosts {
+		if h.EffectiveState != "expired" && h.EffectiveState != "offline" {
+			snap.TotalSlots += h.Host.MaxSlots
+			snap.UsedSlots += h.UsedSlots
+		}
+		snap.ActiveLeases += len(h.ActiveLeases)
+		snap.StaleLeases += len(h.StaleLeases)
+	}
+	return snap, nil
+}
+
+// RecommendComputeHost ranks hosts for a workload without acquiring a lease.
+func (s *Service) RecommendComputeHost(_ context.Context, in ComputeAcquireInput) (ComputeRecommendation, error) {
+	if s == nil {
+		return ComputeRecommendation{}, errors.New("coord: service not initialized")
+	}
+	now := s.nowFn()
+	s.mu.Lock()
+	if in.HostPressure != nil {
+		s.recordPressureLocked(in.HostPressure, in.HostID, in.AgentID, now)
+	}
+	candidates := s.evaluateHostsLocked(in, now)
+	s.mu.Unlock()
+
+	best := pickBestCandidate(candidates, normalizeHostID(in.HostID))
+	rec := ComputeRecommendation{Candidates: candidates}
+	if best == nil {
+		rec.Reason = "no eligible compute hosts available"
+		return rec, nil
+	}
+	cp := *best
+	rec.Recommended = &cp
+	rec.RecommendedGoP = cp.RecommendedGoP
+	rec.Reason = formatSelectionReason(cp, candidates)
+	return rec, nil
+}
+
+func pickBestCandidate(candidates []ComputeHostStatus, explicitHostID string) *ComputeHostStatus {
+	var best *ComputeHostStatus
+	for i := range candidates {
+		c := &candidates[i]
+		if explicitHostID != "" && c.Host.HostID != explicitHostID {
+			continue
+		}
+		if !c.Eligible {
+			continue
+		}
+		if best == nil || c.Score < best.Score || (c.Score == best.Score && c.Host.HostID < best.Host.HostID) {
+			best = c
+		}
+	}
+	return best
+}
+
+func formatSelectionReason(chosen ComputeHostStatus, all []ComputeHostStatus) string {
+	parts := []string{
+		fmt.Sprintf("%s selected (score=%.2f, slots=%d/%d, go_p=%d)",
+			chosen.Host.HostID, chosen.Score, chosen.UsedSlots, chosen.Host.MaxSlots, chosen.RecommendedGoP),
+	}
+	if chosen.EffectiveMemAvailGB != nil {
+		parts = append(parts, fmt.Sprintf("mem_avail=%.1fGB", *chosen.EffectiveMemAvailGB))
+	}
+	var skipped []string
+	for _, c := range all {
+		if c.Host.HostID == chosen.Host.HostID || c.Eligible || c.SkipReason == "" {
+			continue
+		}
+		skipped = append(skipped, fmt.Sprintf("%s skipped (%s)", c.Host.HostID, c.SkipReason))
+	}
+	if len(skipped) > 0 {
+		parts = append(parts, strings.Join(skipped, "; "))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// AcquireComputeLease atomically selects (when auto_pick=true) and acquires a compute lease.
+func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput) (ComputeLeaseResult, error) {
+	if s == nil || s.computeLeaseCol == nil || s.computeHostCol == nil {
+		return ComputeLeaseResult{}, errors.New("coord: compute collections not initialized")
+	}
+	if s.readOnly {
+		return ComputeLeaseResult{}, errors.New("coord: store is read-only")
+	}
+	agentID := strings.TrimSpace(in.AgentID)
+	if agentID == "" {
+		return ComputeLeaseResult{}, errors.New("agent_id is required")
+	}
+	explicitHost := normalizeHostID(in.HostID)
+	if !in.AutoPick && explicitHost == "" {
+		return ComputeLeaseResult{}, errors.New("host_id or auto_pick=true is required")
+	}
+
+	wd := resolveWorkloadDefaults(in.Workload)
+	reqSlots := in.Slots
+	if reqSlots <= 0 {
+		reqSlots = wd.Slots
+	}
+	reqExclusive := wd.Exclusive
+	if in.Exclusive != nil {
+		reqExclusive = *in.Exclusive
+	}
+	reqEstMem := in.EstMemGB
+	if reqEstMem <= 0 {
+		reqEstMem = wd.EstMemGB
+	}
+	ttl := in.TTLSec
+	if ttl <= 0 {
+		ttl = DefaultComputeLeaseTTLSec
+	}
+	if ttl < MinLeaseTTLSec {
+		ttl = MinLeaseTTLSec
+	}
+	if ttl > MaxLeaseTTLSec {
+		ttl = MaxLeaseTTLSec
+	}
+
+	now := s.nowFn()
+	nowUnix := now.Unix()
+	nowISO := now.Format(time.RFC3339)
+
+	s.mu.Lock()
+	if in.HostPressure != nil {
+		s.recordPressureLocked(in.HostPressure, explicitHost, agentID, now)
+	}
+	candidates := s.evaluateHostsLocked(in, now)
+	chosen := pickBestCandidate(candidates, explicitHost)
+	if chosen == nil {
+		s.mu.Unlock()
+		reason := "no eligible compute hosts available"
+		if explicitHost != "" {
+			for _, c := range candidates {
+				if c.Host.HostID == explicitHost && c.SkipReason != "" {
+					reason = fmt.Sprintf("host %q unavailable: %s", explicitHost, c.SkipReason)
+					break
+				}
+			}
+		}
+		return ComputeLeaseResult{
+			Acquired:   false,
+			Reason:     reason,
+			Candidates: candidates,
+		}, nil
+	}
+
+	expUnix := nowUnix + ttl
+	rec := ComputeLeaseRecord{
+		LeaseID:         newComputeLeaseID(),
+		HostID:          chosen.Host.HostID,
+		HolderAgentID:   agentID,
+		HolderLower:     strings.ToLower(agentID),
+		HolderSessionID: strings.TrimSpace(in.SessionID),
+		Repo:            strings.TrimSpace(in.Repo),
+		TaskRef:         strings.TrimSpace(in.TaskRef),
+		Workload:        wd.Name,
+		Slots:           reqSlots,
+		Exclusive:       reqExclusive,
+		EstMemGB:        reqEstMem,
+		State:           "active",
+		ExpiresInSec:    ttl,
+		CreatedAt:       nowUnix,
+		CreatedAtISO:    nowISO,
+		UpdatedAt:       nowUnix,
+		UpdatedAtISO:    nowISO,
+		ExpiresAt:       expUnix,
+		ExpiresAtISO:    time.Unix(expUnix, 0).UTC().Format(time.RFC3339),
+		TTLSec:          ttl,
+	}
+	raw, err := jsoncodec.Marshal(rec)
+	if err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	if err := s.putDoc(s.computeLeaseCol, []byte(rec.LeaseID), raw); err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	// Record 20s pending-reservation shadow in memory to prevent thundering herds.
+	if s.computeShadows == nil {
+		s.computeShadows = make(map[string][]computeShadowEntry)
+	}
+	s.computeShadows[chosen.Host.HostID] = append(s.computeShadows[chosen.Host.HostID], computeShadowEntry{
+		EstMemGB:  reqEstMem,
+		GrantedAt: nowUnix,
+	})
+	hostCopy := chosen.Host
+	reason := formatSelectionReason(*chosen, candidates)
+	recGoP := chosen.RecommendedGoP
+	s.mu.Unlock()
+
+	_ = s.flushUnlocked()
+	return ComputeLeaseResult{
+		Acquired:       true,
+		Lease:          &rec,
+		Host:           &hostCopy,
+		RecommendedGoP: recGoP,
+		Reason:         reason,
+	}, nil
+}
+
+// HeartbeatComputeLease extends an active compute lease.
+func (s *Service) HeartbeatComputeLease(_ context.Context, in ComputeHeartbeatInput) (ComputeLeaseResult, error) {
+	if s == nil || s.computeLeaseCol == nil {
+		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
+	}
+	if s.readOnly {
+		return ComputeLeaseResult{}, errors.New("coord: store is read-only")
+	}
+	lid := strings.TrimSpace(in.LeaseID)
+	if lid == "" {
+		return ComputeLeaseResult{}, errors.New("lease_id is required")
+	}
+	now := s.nowFn()
+	nowUnix := now.Unix()
+
+	s.mu.Lock()
+	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
+	if err != nil || len(raw) == 0 {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
+	}
+	var rec ComputeLeaseRecord
+	if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	if in.HostPressure != nil {
+		s.recordPressureLocked(in.HostPressure, rec.HostID, firstNonEmpty(in.AgentID, rec.HolderAgentID), now)
+	}
+	if rec.State == "released" || rec.State == "expired" {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q is already %s", lid, rec.State)
+	}
+	aid := strings.TrimSpace(in.AgentID)
+	if aid != "" && !strings.EqualFold(aid, rec.HolderAgentID) {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("NOT_LEASE_HOLDER: compute lease %q is held by %q, not %q", lid, rec.HolderAgentID, aid)
+	}
+	ttl := in.TTLSec
+	if ttl <= 0 {
+		ttl = rec.TTLSec
+	}
+	if ttl <= 0 {
+		ttl = DefaultComputeLeaseTTLSec
+	}
+	if ttl < MinLeaseTTLSec {
+		ttl = MinLeaseTTLSec
+	}
+	if ttl > MaxLeaseTTLSec {
+		ttl = MaxLeaseTTLSec
+	}
+	rec.State = "active"
+	rec.TTLSec = ttl
+	rec.UpdatedAt = nowUnix
+	rec.UpdatedAtISO = now.Format(time.RFC3339)
+	rec.ExpiresAt = nowUnix + ttl
+	rec.ExpiresAtISO = time.Unix(rec.ExpiresAt, 0).UTC().Format(time.RFC3339)
+	if strings.TrimSpace(in.TaskRef) != "" {
+		rec.TaskRef = strings.TrimSpace(in.TaskRef)
+	}
+	updated, err := jsoncodec.Marshal(rec)
+	if err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	if err := s.putDoc(s.computeLeaseCol, []byte(lid), updated); err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	s.mu.Unlock()
+	_ = s.flushUnlocked()
+	rec = hydrateComputeLease(rec, now)
+	return ComputeLeaseResult{Renewed: true, Lease: &rec}, nil
+}
+
+// ReleaseComputeLease releases a compute lease.
+func (s *Service) ReleaseComputeLease(_ context.Context, in ComputeReleaseInput) (ComputeLeaseResult, error) {
+	if s == nil || s.computeLeaseCol == nil {
+		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
+	}
+	if s.readOnly {
+		return ComputeLeaseResult{}, errors.New("coord: store is read-only")
+	}
+	lid := strings.TrimSpace(in.LeaseID)
+	if lid == "" {
+		return ComputeLeaseResult{}, errors.New("lease_id is required")
+	}
+	now := s.nowFn()
+
+	s.mu.Lock()
+	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
+	if err != nil || len(raw) == 0 {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
+	}
+	var rec ComputeLeaseRecord
+	if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	rec = hydrateComputeLease(rec, now)
+	aid := strings.TrimSpace(in.AgentID)
+	if !in.Force && rec.State == "active" && aid != "" && !strings.EqualFold(aid, rec.HolderAgentID) {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("NOT_LEASE_HOLDER: compute lease %q is held by %q, not %q", lid, rec.HolderAgentID, aid)
+	}
+	rec.State = "released"
+	rec.UpdatedAt = now.Unix()
+	rec.UpdatedAtISO = now.Format(time.RFC3339)
+	updated, err := jsoncodec.Marshal(rec)
+	if err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	if err := s.putDoc(s.computeLeaseCol, []byte(lid), updated); err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	s.mu.Unlock()
+	_ = s.flushUnlocked()
+	rec = hydrateComputeLease(rec, now)
+	return ComputeLeaseResult{Released: true, Lease: &rec}, nil
+}
+
+// OverrideComputeLease forcefully releases a compute lease with an audited override reason.
+func (s *Service) OverrideComputeLease(_ context.Context, in ComputeOverrideInput) (ComputeLeaseResult, error) {
+	if s == nil || s.computeLeaseCol == nil {
+		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
+	}
+	if s.readOnly {
+		return ComputeLeaseResult{}, errors.New("coord: store is read-only")
+	}
+	lid := strings.TrimSpace(in.LeaseID)
+	if lid == "" {
+		return ComputeLeaseResult{}, errors.New("lease_id is required")
+	}
+	if strings.TrimSpace(in.Reason) == "" {
+		return ComputeLeaseResult{}, errors.New("reason is required for override")
+	}
+	now := s.nowFn()
+	nowUnix := now.Unix()
+	nowISO := now.Format(time.RFC3339)
+
+	s.mu.Lock()
+	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
+	if err != nil || len(raw) == 0 {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
+	}
+	var rec ComputeLeaseRecord
+	if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	rec = hydrateComputeLease(rec, now)
+	rec.Overrides = append(rec.Overrides, LeaseOverrideEvent{
+		Kind:            "explicit_override",
+		PreviousHolder:  rec.HolderAgentID,
+		PreviousLeaseID: rec.LeaseID,
+		PreviousState:   rec.State,
+		OverriddenBy:    strings.TrimSpace(in.AgentID),
+		Reason:          strings.TrimSpace(in.Reason),
+		At:              nowUnix,
+		AtISO:           nowISO,
+	})
+	if len(rec.Overrides) > maxOverrideHistory {
+		rec.Overrides = rec.Overrides[len(rec.Overrides)-maxOverrideHistory:]
+	}
+	rec.State = "released"
+	rec.UpdatedAt = nowUnix
+	rec.UpdatedAtISO = nowISO
+	updated, err := jsoncodec.Marshal(rec)
+	if err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	if err := s.putDoc(s.computeLeaseCol, []byte(lid), updated); err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	s.mu.Unlock()
+	_ = s.flushUnlocked()
+	rec = hydrateComputeLease(rec, now)
+	return ComputeLeaseResult{Overridden: true, Lease: &rec}, nil
+}
+
+// ListComputeLeases returns compute leases filtered by host, agent, and state.
+func (s *Service) ListComputeLeases(_ context.Context, hostID, agentID, status string) ([]ComputeLeaseRecord, error) {
+	if s == nil {
+		return nil, errors.New("coord: service not initialized")
+	}
+	hid := normalizeHostID(hostID)
+	aid := strings.ToLower(strings.TrimSpace(agentID))
+	st := strings.ToLower(strings.TrimSpace(status))
+	if st == "" {
+		st = "open"
+	}
+
+	s.mu.RLock()
+	all := s.loadComputeLeasesLocked(s.nowFn())
+	s.mu.RUnlock()
+
+	var out []ComputeLeaseRecord
+	for _, l := range all {
+		if hid != "" && l.HostID != hid {
+			continue
+		}
+		if aid != "" && strings.ToLower(l.HolderAgentID) != aid {
+			continue
+		}
+		switch st {
+		case "all":
+		case "open":
+			if l.State != "active" && l.State != "stale" {
+				continue
+			}
+		default:
+			if l.State != st {
+				continue
+			}
+		}
+		out = append(out, l)
+	}
+	return out, nil
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return strings.TrimSpace(a)
+	}
+	return strings.TrimSpace(b)
+}

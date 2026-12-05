@@ -138,8 +138,8 @@ func TestDaemonRealtimeWatchAndMCPTransports(t *testing.T) {
 		"method":  "tools/list",
 	})
 	tools := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 28 {
-		t.Fatalf("expected 28 MCP tools, got %d", len(tools))
+	if len(tools) != 30 {
+		t.Fatalf("expected 30 MCP tools, got %d", len(tools))
 	}
 	foundCodeGraph := false
 	for _, rawTool := range tools {
@@ -1214,8 +1214,8 @@ func TestMCPToolAnnotationsAll27Tools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list: %v", err)
 	}
-	if len(rawList) >= 25000 {
-		t.Fatalf("expected full 28-tool tools/list < 25000 B, got %d B", len(rawList))
+	if len(rawList) >= 27000 {
+		t.Fatalf("expected full 30-tool tools/list < 27000 B, got %d B", len(rawList))
 	}
 
 	type ann struct {
@@ -1235,8 +1235,8 @@ func TestMCPToolAnnotationsAll27Tools(t *testing.T) {
 	if err := json.Unmarshal(rawList, &parsed); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(parsed.Result.Tools) != 28 {
-		t.Fatalf("expected 28 tools, got %d", len(parsed.Result.Tools))
+	if len(parsed.Result.Tools) != 30 {
+		t.Fatalf("expected 30 tools, got %d", len(parsed.Result.Tools))
 	}
 
 	readOnlyTools := map[string]bool{
@@ -1261,6 +1261,8 @@ func TestMCPToolAnnotationsAll27Tools(t *testing.T) {
 		"register_turn":      true,
 		"agent_message":      true,
 		"agent_lease":        true,
+		"compute_host":       true,
+		"compute_lease":      true,
 		"memory_retain":      true,
 		"memory_link":        true,
 		"memory_handoff":     true,
