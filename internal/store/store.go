@@ -2532,6 +2532,7 @@ type StorageHygieneSnapshot struct {
 	CompactReclaimableBytes      int64                                              `json:"compact_reclaimable_bytes"`
 	CompactPlanError             string                                             `json:"compact_plan_error,omitempty"`
 	ColumnAssetGCError           string                                             `json:"column_asset_gc_error,omitempty"`
+	ScanError                    string                                             `json:"scan_error,omitempty"`
 }
 
 // InspectStorageHygiene inspects on-disk footprint, dry-run ColumnAssetGC
@@ -2556,6 +2557,7 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 		ColumnAssetSegmentFiles: usage.ColumnAssetSegmentFiles,
 	}
 	if walkErr != nil {
+		snap.ScanError = walkErr.Error()
 		return snap
 	}
 

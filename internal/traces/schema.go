@@ -1,0 +1,249 @@
+package traces
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"time"
+
+	"github.com/buger/jsonparser"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+)
+
+const (
+	// ColSpans is the TreeDB collection name for denormalized LLM/agent spans.
+	ColSpans = "spans"
+
+	// DefaultMaxPayloadBytes is the default per-field payload cap (256 KiB).
+	DefaultMaxPayloadBytes = 256 << 10
+
+	// DefaultRawPayloadTTL is the default Tier-1 retention for heavy payload fields (14 days).
+	DefaultRawPayloadTTL = 14 * 24 * time.Hour
+
+	// DefaultMetadataTTL is the default Tier-2 retention for span metadata records (90 days).
+	DefaultMetadataTTL = 90 * 24 * time.Hour
+)
+
+// ErrInvalidSpan is returned when a span fails validation (e.g., missing trace_id or span_id).
+var ErrInvalidSpan = errors.New("traces: invalid span")
+
+// PayloadCipher optionally encrypts heavy payload fields before persistence and
+// decrypts them on read. When nil on TraceStoreOptions, TraceStore uses the
+// zero-overhead plaintext fast path.
+type PayloadCipher interface {
+	Encrypt(ctx context.Context, aad, plaintext []byte) ([]byte, error)
+	Decrypt(ctx context.Context, aad, ciphertext []byte) ([]byte, error)
+}
+
+// TraceStoreOptions configures TraceStore payload limits, TTL retention tiers,
+// and optional payload encryption.
+type TraceStoreOptions struct {
+	MaxPayloadBytes int           // default 256 KiB
+	RawPayloadTTL   time.Duration // default 14d
+	MetadataTTL     time.Duration // default 90d
+	PayloadCipher   PayloadCipher // default nil (plaintext fast path)
+	PayloadEncAlg   string        // algorithm label recorded when PayloadCipher != nil (default "aead")
+	PayloadKeyID    string        // key identifier recorded when PayloadCipher != nil
+}
+
+func (o TraceStoreOptions) withDefaults() TraceStoreOptions {
+	if o.MaxPayloadBytes <= 0 {
+		o.MaxPayloadBytes = DefaultMaxPayloadBytes
+	}
+	if o.RawPayloadTTL <= 0 {
+		o.RawPayloadTTL = DefaultRawPayloadTTL
+	}
+	if o.MetadataTTL <= 0 {
+		o.MetadataTTL = DefaultMetadataTTL
+	}
+	if o.PayloadCipher != nil && o.PayloadEncAlg == "" {
+		o.PayloadEncAlg = "aead"
+	}
+	return o
+}
+
+// SpanRecord is the denormalized LLM/agent observability span stored in the
+// dedicated traces-db `spans` collection.
+type SpanRecord struct {
+	// Indexed scalar/metadata fields
+	TraceID           string  `json:"trace_id"`
+	SpanID            string  `json:"span_id"`
+	ParentSpanID      string  `json:"parent_span_id,omitempty"`
+	SessionID         string  `json:"session_id,omitempty"`
+	AgentID           string  `json:"agent_id,omitempty"`
+	Client            string  `json:"client,omitempty"`
+	Host              string  `json:"host,omitempty"`
+	Repo              string  `json:"repo,omitempty"`
+	OpName            string  `json:"op_name,omitempty"`
+	Provider          string  `json:"provider,omitempty"`
+	Model             string  `json:"model,omitempty"`
+	ToolName          string  `json:"tool_name,omitempty"`
+	Status            string  `json:"status,omitempty"`
+	ErrorType         string  `json:"error_type,omitempty"`
+	StartNs           int64   `json:"start_ns"`
+	DurationMs        int64   `json:"duration_ms,omitempty"`
+	InputTokens       int64   `json:"input_tokens,omitempty"`
+	OutputTokens      int64   `json:"output_tokens,omitempty"`
+	ReasoningTokens   int64   `json:"reasoning_tokens,omitempty"`
+	CacheReadTokens   int64   `json:"cache_read_tokens,omitempty"`
+	CacheCreateTokens int64   `json:"cache_create_tokens,omitempty"`
+	CostUSD           float64 `json:"cost_usd,omitempty"`
+	PayloadTruncated  bool    `json:"payload_truncated,omitempty"`
+	PayloadStripped   bool    `json:"payload_stripped,omitempty"`
+
+	// Stage 0 RLS-ready metadata fields (optional, omitempty, zero overhead when empty)
+	TenantID    string   `json:"tenant_id,omitempty"`
+	ProjectID   string   `json:"project_id,omitempty"`
+	OwnerID     string   `json:"owner_id,omitempty"`
+	ACLGroups   []string `json:"acl_groups,omitempty"`
+	Sensitivity string   `json:"sensitivity,omitempty"`
+
+	// Forward-compatible encryption seam metadata (optional, omitempty)
+	PayloadEncAlg string `json:"payload_enc_alg,omitempty"`
+	PayloadKeyID  string `json:"payload_key_id,omitempty"`
+
+	// Value-log-backed heavy payload fields
+	InputText      string `json:"input_text,omitempty"`
+	OutputText     string `json:"output_text,omitempty"`
+	ToolArgsJSON   string `json:"tool_args_json,omitempty"`
+	ToolResultText string `json:"tool_result_text,omitempty"`
+	ErrorMessage   string `json:"error_message,omitempty"`
+	AttributesJSON string `json:"attributes_json,omitempty"`
+}
+
+// WriteResult summarizes a TraceStore.WriteSpans batch execution.
+type WriteResult struct {
+	Accepted int
+	Rejected int
+	Redacted int
+	FirstErr error
+}
+
+// PruneResult summarizes a TraceStore.Prune two-tier TTL maintenance pass.
+type PruneResult struct {
+	StrippedPayloads int
+	DeletedSpans     int
+	ReclaimedBytes   int64
+}
+
+// CompactStats summarizes a TraceStore.CompactIfNeeded execution.
+type CompactStats struct {
+	Compacted           bool                         `json:"compacted"`
+	Deferred            bool                         `json:"deferred,omitempty"`
+	LeafPackUnsupported bool                         `json:"leaf_pack_unsupported,omitempty"`
+	BeforeBytes         int64                        `json:"before_bytes"`
+	AfterBytes          int64                        `json:"after_bytes"`
+	ReclaimedBytes      int64                        `json:"reclaimed_bytes"`
+	BeforeDebt          backenddb.CompactStorageDebt `json:"before_debt"`
+	RemainingDebt       backenddb.CompactStorageDebt `json:"remaining_debt"`
+	DurationMs          int64                        `json:"duration_ms"`
+}
+
+// SpanKey builds the unambiguous length-prefixed primary key for a span in the
+// `spans` collection (`<len(traceID)>:<traceID>:<spanID>`).
+func SpanKey(traceID, spanID string) []byte {
+	return appendSpanKey(make([]byte, 0, len(traceID)+len(spanID)+12), traceID, spanID)
+}
+
+func appendSpanKey(dst []byte, traceID, spanID string) []byte {
+	dst = strconv.AppendInt(dst, int64(len(traceID)), 10)
+	dst = append(dst, ':')
+	dst = append(dst, traceID...)
+	dst = append(dst, ':')
+	dst = append(dst, spanID...)
+	return dst
+}
+
+// DecodeSpanRecord decodes a JSON-encoded SpanRecord using buger/jsonparser.
+func DecodeSpanRecord(raw []byte) (SpanRecord, error) {
+	var rec SpanRecord
+	var scratch []byte
+	err := decodeSpanRecordWithScratch(raw, &rec, &scratch)
+	return rec, err
+}
+
+func decodeSpanRecordWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) error {
+	*rec = SpanRecord{}
+	return jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "trace_id":
+			rec.TraceID, err = jsoncodec.String(val, dt, scratch)
+		case "span_id":
+			rec.SpanID, err = jsoncodec.String(val, dt, scratch)
+		case "parent_span_id":
+			rec.ParentSpanID, err = jsoncodec.String(val, dt, scratch)
+		case "session_id":
+			rec.SessionID, err = jsoncodec.String(val, dt, scratch)
+		case "agent_id":
+			rec.AgentID, err = jsoncodec.String(val, dt, scratch)
+		case "client":
+			rec.Client, err = jsoncodec.String(val, dt, scratch)
+		case "host":
+			rec.Host, err = jsoncodec.String(val, dt, scratch)
+		case "repo":
+			rec.Repo, err = jsoncodec.String(val, dt, scratch)
+		case "op_name":
+			rec.OpName, err = jsoncodec.String(val, dt, scratch)
+		case "provider":
+			rec.Provider, err = jsoncodec.String(val, dt, scratch)
+		case "model":
+			rec.Model, err = jsoncodec.String(val, dt, scratch)
+		case "tool_name":
+			rec.ToolName, err = jsoncodec.String(val, dt, scratch)
+		case "status":
+			rec.Status, err = jsoncodec.String(val, dt, scratch)
+		case "error_type":
+			rec.ErrorType, err = jsoncodec.String(val, dt, scratch)
+		case "start_ns":
+			rec.StartNs, err = jsoncodec.Int64(val, dt)
+		case "duration_ms":
+			rec.DurationMs, err = jsoncodec.Int64(val, dt)
+		case "input_tokens":
+			rec.InputTokens, err = jsoncodec.Int64(val, dt)
+		case "output_tokens":
+			rec.OutputTokens, err = jsoncodec.Int64(val, dt)
+		case "reasoning_tokens":
+			rec.ReasoningTokens, err = jsoncodec.Int64(val, dt)
+		case "cache_read_tokens":
+			rec.CacheReadTokens, err = jsoncodec.Int64(val, dt)
+		case "cache_create_tokens":
+			rec.CacheCreateTokens, err = jsoncodec.Int64(val, dt)
+		case "cost_usd":
+			rec.CostUSD, err = jsoncodec.Float64(val, dt)
+		case "payload_truncated":
+			rec.PayloadTruncated, err = jsoncodec.Bool(val, dt)
+		case "payload_stripped":
+			rec.PayloadStripped, err = jsoncodec.Bool(val, dt)
+		case "tenant_id":
+			rec.TenantID, err = jsoncodec.String(val, dt, scratch)
+		case "project_id":
+			rec.ProjectID, err = jsoncodec.String(val, dt, scratch)
+		case "owner_id":
+			rec.OwnerID, err = jsoncodec.String(val, dt, scratch)
+		case "acl_groups":
+			rec.ACLGroups, err = jsoncodec.StringSlice(val, dt, scratch)
+		case "sensitivity":
+			rec.Sensitivity, err = jsoncodec.String(val, dt, scratch)
+		case "payload_enc_alg":
+			rec.PayloadEncAlg, err = jsoncodec.String(val, dt, scratch)
+		case "payload_key_id":
+			rec.PayloadKeyID, err = jsoncodec.String(val, dt, scratch)
+		case "input_text":
+			rec.InputText, err = jsoncodec.String(val, dt, scratch)
+		case "output_text":
+			rec.OutputText, err = jsoncodec.String(val, dt, scratch)
+		case "tool_args_json":
+			rec.ToolArgsJSON, err = jsoncodec.String(val, dt, scratch)
+		case "tool_result_text":
+			rec.ToolResultText, err = jsoncodec.String(val, dt, scratch)
+		case "error_message":
+			rec.ErrorMessage, err = jsoncodec.String(val, dt, scratch)
+		case "attributes_json":
+			rec.AttributesJSON, err = jsoncodec.String(val, dt, scratch)
+		}
+		return err
+	})
+}

@@ -20,6 +20,8 @@ default_repo = "snissn/physics"
 managed_mirrors_dir = "` + filepath.Join(tmp, "mirrors") + `"
 managed_data_dir = "` + filepath.Join(tmp, "data") + `"
 control_db_dir = "` + filepath.Join(tmp, "control-db") + `"
+traces_db_dir = "` + filepath.Join(tmp, "traces-db") + `"
+disable_traces_db = true
 allow_repo_admin = true
 repo_idle_ttl = "14d"
 max_managed_repos = 24
@@ -55,6 +57,21 @@ added_by = "owner"
 	}
 	if reloaded.DefaultRepo != reg.DefaultRepo || reloaded.RepoIdleTTL != "14d" || !reloaded.AllowRepoAdmin || len(reloaded.Repos) != 1 || !reloaded.Repos[0].Pinned || reloaded.Repos[0].AddedBy != "owner" {
 		t.Fatalf("round-trip mismatch: %+v", reloaded)
+	}
+	if reloaded.TracesDBDir != filepath.Join(tmp, "traces-db") || !reloaded.DisableTracesDB {
+		t.Fatalf("traces_db_dir / disable_traces_db TOML round-trip mismatch: %+v", reloaded)
+	}
+
+	jsonPath := filepath.Join(tmp, "repos.json")
+	if err := SaveRegistry(jsonPath, reg); err != nil {
+		t.Fatalf("SaveRegistry(json): %v", err)
+	}
+	reloadedJSON, err := LoadRegistry(jsonPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry(json): %v", err)
+	}
+	if reloadedJSON.TracesDBDir != filepath.Join(tmp, "traces-db") || !reloadedJSON.DisableTracesDB {
+		t.Fatalf("traces_db_dir / disable_traces_db JSON round-trip mismatch: %+v", reloadedJSON)
 	}
 
 	// Extended duration tests

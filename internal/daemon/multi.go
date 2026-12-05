@@ -27,6 +27,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/snapshot"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
+	"github.com/snissn/treedb-repo-mcp/internal/traces"
 )
 
 // RepoSummary is a concise freshness and health snapshot for one mounted repository.
@@ -440,6 +441,7 @@ type MultiDaemon struct {
 	regConfig    config.RegistryConfig
 
 	control          *telemetry.ControlStore
+	traces           *traces.TraceStore
 	globalStore      *store.Store
 	globalMem        *memory.Service
 	dashboardHandler http.Handler
@@ -518,6 +520,25 @@ func NewMultiWithRegistry(registryPath string, reg config.RegistryConfig, config
 		}
 		md.globalStore = gs
 		md.globalMem = memory.NewService(gs)
+	}
+
+	if !opts.DisableTracesDB && !reg.DisableTracesDB {
+		tracesDir := strings.TrimSpace(config.ExpandHomePath(reg.TracesDBDir))
+		if tracesDir == "" {
+			if controlDir != "" {
+				tracesDir = filepath.Join(filepath.Dir(controlDir), "traces-db")
+			} else if md.registryPath != "" {
+				tracesDir = filepath.Join(filepath.Dir(config.ExpandHomePath(md.registryPath)), "traces-db")
+			}
+		}
+		if tracesDir != "" {
+			ts, err := traces.OpenTraceStore(tracesDir, traces.TraceStoreOptions{})
+			if err != nil {
+				_ = md.Close()
+				return nil, fmt.Errorf("multi-daemon: open traces store: %w", err)
+			}
+			md.traces = ts
+		}
 	}
 
 	for _, item := range configs {
@@ -684,6 +705,9 @@ func (m *MultiDaemon) SetHTTPBestEffort(v bool) {
 // ControlStore returns the TreeDB telemetry store (may be nil in standalone tests).
 func (m *MultiDaemon) ControlStore() *telemetry.ControlStore { return m.control }
 
+// TraceStore returns the dedicated traces-db TraceStore (may be nil when disabled).
+func (m *MultiDaemon) TraceStore() *traces.TraceStore { return m.traces }
+
 // GlobalMemory returns the cross-repo global memory service (may be nil when no control_db_dir is configured).
 func (m *MultiDaemon) GlobalMemory() *memory.Service { return m.globalMem }
 
@@ -743,6 +767,11 @@ func (m *MultiDaemon) Close() error {
 	if m.control != nil {
 		if err := m.control.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("control-db: %w", err))
+		}
+	}
+	if m.traces != nil {
+		if err := m.traces.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("traces-db: %w", err))
 		}
 	}
 	return errors.Join(errs...)
@@ -1196,6 +1225,54 @@ func (m *MultiDaemon) maintainControlStore(ctx context.Context, now time.Time, d
 	}
 }
 
+func (m *MultiDaemon) maintainTraceStore(ctx context.Context, now time.Time, doPrune bool) {
+	if m == nil || m.traces == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pruned := false
+	if doPrune {
+		pr, err := m.traces.Prune(ctx, now)
+		if err != nil {
+			if ctx.Err() == nil {
+				m.logf("[traces] prune traces-db failed: %v", err)
+			}
+		} else if pr.StrippedPayloads > 0 || pr.DeletedSpans > 0 {
+			pruned = true
+			m.logf("[traces] pruned traces-db: stripped=%d payloads, deleted=%d expired spans", pr.StrippedPayloads, pr.DeletedSpans)
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	st, err := m.traces.CompactIfNeeded(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			m.logf("[traces] compact traces-db failed: %v", err)
+		}
+		return
+	}
+	if st.Compacted {
+		trigger := "periodic"
+		if pruned {
+			trigger = "post-prune"
+		}
+		if st.Deferred {
+			m.logf("[traces] %s compacted traces-db: %d -> %d bytes (reclaimed %d bytes, %dms; remaining debt deferred)",
+				trigger, st.BeforeBytes, st.AfterBytes, st.ReclaimedBytes, st.DurationMs)
+		} else {
+			m.logf("[traces] %s compacted traces-db: %d -> %d bytes (reclaimed %d bytes, %dms)",
+				trigger, st.BeforeBytes, st.AfterBytes, st.ReclaimedBytes, st.DurationMs)
+		}
+		return
+	}
+	if st.Deferred {
+		m.logf("[traces] deferred traces-db compaction due to concurrent writes (%dms); will retry on next maintenance cycle", st.DurationMs)
+	}
+}
+
 func (m *MultiDaemon) maintainGlobalMemory(ctx context.Context) {
 	if m == nil || m.globalMem == nil {
 		return
@@ -1239,6 +1316,12 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 	var dbs []telemetry.DBStorageHygiene
 	if m.control != nil {
 		dbs = append(dbs, m.control.InspectStorageHygiene(scanCtx))
+	}
+	if scanCtx.Err() != nil {
+		return nil, scanCtx.Err()
+	}
+	if m.traces != nil {
+		dbs = append(dbs, telemetry.InspectStorageHygieneSnapshot(scanCtx, "traces-db", m.traces.InspectStorageHygiene(scanCtx)))
 	}
 	if scanCtx.Err() != nil {
 		return nil, scanCtx.Err()
@@ -1356,6 +1439,7 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 		now := time.Now().UTC()
 		doPrune := lastPrune.IsZero() || now.Sub(lastPrune) >= 24*time.Hour
 		m.maintainControlStore(ctx, now, doPrune)
+		m.maintainTraceStore(ctx, now, doPrune)
 		m.maintainGlobalMemory(ctx)
 		if doPrune {
 			lastPrune = now

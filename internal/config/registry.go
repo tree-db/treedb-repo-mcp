@@ -25,6 +25,8 @@ type RegistryConfig struct {
 	ManagedMirrorsDir    string       `json:"managed_mirrors_dir,omitempty"`
 	ManagedDataDir       string       `json:"managed_data_dir,omitempty"`
 	ControlDBDir         string       `json:"control_db_dir,omitempty"`
+	TracesDBDir          string       `json:"traces_db_dir,omitempty"`
+	DisableTracesDB      bool         `json:"disable_traces_db,omitempty"`
 	AllowRepoAdmin       bool         `json:"allow_repo_admin,omitempty"`
 	RepoIdleTTL          string       `json:"repo_idle_ttl,omitempty"`
 	MaxManagedRepos      int          `json:"max_managed_repos,omitempty"`
@@ -447,6 +449,10 @@ func decodeRegistryConfigJSON(raw []byte, reg *RegistryConfig) error {
 			reg.ManagedDataDir, err = jsoncodec.String(val, dt, &scratch)
 		case "control_db_dir":
 			reg.ControlDBDir, err = jsoncodec.String(val, dt, &scratch)
+		case "traces_db_dir":
+			reg.TracesDBDir, err = jsoncodec.String(val, dt, &scratch)
+		case "disable_traces_db":
+			reg.DisableTracesDB, err = jsoncodec.Bool(val, dt)
 		case "allow_repo_admin":
 			reg.AllowRepoAdmin, err = jsoncodec.Bool(val, dt)
 		case "repo_idle_ttl":
@@ -1115,6 +1121,18 @@ func setRootTOMLKey(reg *RegistryConfig, key, valRaw string) error {
 			return fmt.Errorf("control_db_dir: %w", err)
 		}
 		reg.ControlDBDir = v
+	case "traces_db_dir":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("traces_db_dir: %w", err)
+		}
+		reg.TracesDBDir = v
+	case "disable_traces_db":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("disable_traces_db: %w", err)
+		}
+		reg.DisableTracesDB = v
 	case "allow_repo_admin":
 		v, err := parseTOMLBool(valRaw)
 		if err != nil {
@@ -1652,6 +1670,12 @@ func FormatRegistryTOML(reg RegistryConfig) string {
 	}
 	if strings.TrimSpace(reg.ControlDBDir) != "" {
 		fmt.Fprintf(&b, "control_db_dir = %s\n", strconv.Quote(reg.ControlDBDir))
+	}
+	if strings.TrimSpace(reg.TracesDBDir) != "" {
+		fmt.Fprintf(&b, "traces_db_dir = %s\n", strconv.Quote(reg.TracesDBDir))
+	}
+	if reg.DisableTracesDB {
+		fmt.Fprintf(&b, "disable_traces_db = true\n")
 	}
 	if reg.AllowRepoAdmin {
 		fmt.Fprintf(&b, "allow_repo_admin = true\n")

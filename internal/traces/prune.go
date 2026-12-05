@@ -1,0 +1,415 @@
+package traces
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+// Prune runs two-tier sliding-window TTL maintenance on traces-db:
+//   - Tier 1 (RawPayloadTTL, default 14d): strips heavy payload fields
+//     (input_text, output_text, tool_args_json, tool_result_text, error_message,
+//     attributes_json) on spans older than RawPayloadTTL while preserving typed
+//     metadata/error_type/token/cost fields for long-term rollups.
+//   - Tier 2 (MetadataTTL, default 90d): deletes expired SpanRecord documents
+//     older than MetadataTTL.
+func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, error) {
+	var res PruneResult
+	if s == nil {
+		return res, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.spansCol == nil {
+		return res, nil
+	}
+
+	s.writeMu.RLock()
+	defer s.writeMu.RUnlock()
+
+	metaCutoff := int64(0)
+	if s.opts.MetadataTTL > 0 {
+		metaCutoff = now.Add(-s.opts.MetadataTTL).UnixNano()
+		expiredIDs, _, err := s.spansCol.FindByIndexRange("start_ns", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Unbounded: true},
+			Upper: collections.IndexRangeBound{Value: metaCutoff, Inclusive: false},
+		})
+		if err != nil {
+			return res, fmt.Errorf("traces: prune tier-2 scan: %w", err)
+		}
+		const delChunk = 512
+		for off := 0; off < len(expiredIDs); off += delChunk {
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
+			end := min(off+delChunk, len(expiredIDs))
+			n, err := s.spansCol.DeleteBatch(expiredIDs[off:end])
+			if err != nil {
+				return res, fmt.Errorf("traces: prune tier-2 delete: %w", err)
+			}
+			if n > 0 {
+				s.pruneMutationGen.Add(1)
+			}
+			res.DeletedSpans += n
+		}
+	}
+
+	if s.opts.RawPayloadTTL > 0 {
+		payloadCutoff := now.Add(-s.opts.RawPayloadTTL).UnixNano()
+		if s.opts.MetadataTTL <= 0 || payloadCutoff > metaCutoff {
+			lower := collections.IndexRangeBound{Unbounded: true}
+			if s.opts.MetadataTTL > 0 {
+				lower = collections.IndexRangeBound{Value: metaCutoff, Inclusive: true}
+			}
+			candidateIDs, _, err := s.spansCol.FindByIndexRange("start_ns", collections.IndexRangeOptions{
+				Lower: lower,
+				Upper: collections.IndexRangeBound{Value: payloadCutoff, Inclusive: false},
+			})
+			if err != nil {
+				return res, fmt.Errorf("traces: prune tier-1 scan: %w", err)
+			}
+			if len(candidateIDs) > 0 {
+				reader, err := doccodec.NewReader(s.spansCol)
+				if err != nil {
+					return res, err
+				}
+				const updChunk = 256
+				updIDs := make([][]byte, 0, updChunk)
+				updDocs := make([][]byte, 0, updChunk)
+				var rawBuf, scratch []byte
+
+				flushUpdates := func() error {
+					if len(updIDs) == 0 {
+						return nil
+					}
+					if _, err := doccodec.UpdateBatchJSON(s.spansCol, updIDs, updDocs); err != nil {
+						return fmt.Errorf("traces: prune tier-1 update: %w", err)
+					}
+					s.pruneMutationGen.Add(1)
+					res.StrippedPayloads += len(updIDs)
+					updIDs = updIDs[:0]
+					updDocs = updDocs[:0]
+					return nil
+				}
+
+				for _, id := range candidateIDs {
+					if err := ctx.Err(); err != nil {
+						_ = reader.Close()
+						return res, err
+					}
+					var doc []byte
+					var found bool
+					doc, rawBuf, found, err = reader.GetIntoJSON(id, rawBuf)
+					if err != nil {
+						_ = reader.Close()
+						return res, err
+					}
+					if !found || len(doc) == 0 {
+						continue
+					}
+					var rec SpanRecord
+					if err := decodeSpanRecordWithScratch(doc, &rec, &scratch); err != nil {
+						_ = reader.Close()
+						return res, err
+					}
+					if !hasStrippablePayload(&rec) {
+						continue
+					}
+					rec.InputText = ""
+					rec.OutputText = ""
+					rec.ToolArgsJSON = ""
+					rec.ToolResultText = ""
+					rec.ErrorMessage = ""
+					rec.AttributesJSON = ""
+					rec.PayloadEncAlg = ""
+					rec.PayloadKeyID = ""
+					rec.PayloadStripped = true
+
+					raw, err := jsoncodec.Marshal(&rec)
+					if err != nil {
+						_ = reader.Close()
+						return res, err
+					}
+					idCopy := make([]byte, len(id))
+					copy(idCopy, id)
+					updIDs = append(updIDs, idCopy)
+					updDocs = append(updDocs, raw)
+					if len(updIDs) >= updChunk {
+						if err := flushUpdates(); err != nil {
+							_ = reader.Close()
+							return res, err
+						}
+					}
+				}
+				_ = reader.Close()
+				if err := flushUpdates(); err != nil {
+					return res, err
+				}
+			}
+		}
+	}
+
+	if res.StrippedPayloads > 0 || res.DeletedSpans > 0 || s.pruneMutationGen.Load() > s.pruneSyncedGen.Load() {
+		if err := s.syncDurable(); err != nil {
+			return res, fmt.Errorf("traces: prune sync: %w", err)
+		}
+	}
+	return res, nil
+}
+
+func hasStrippablePayload(rec *SpanRecord) bool {
+	return rec.InputText != "" ||
+		rec.OutputText != "" ||
+		rec.ToolArgsJSON != "" ||
+		rec.ToolResultText != "" ||
+		rec.ErrorMessage != "" ||
+		rec.AttributesJSON != ""
+}
+
+func hasActionableCompactDebt(d backenddb.CompactStorageDebt, ignoreLeafPack bool) bool {
+	if d.ValueLogRewriteSegments > 0 || d.ValueLogRewriteBytes > 0 ||
+		d.ValueLogGCSegments > 0 || d.ValueLogGCBytes > 0 ||
+		d.LeafGCGenerations > 0 || d.LeafGCBytes > 0 ||
+		d.ZeroByteValueLogFiles > 0 || d.IndexVacuumRequired {
+		return true
+	}
+	if !ignoreLeafPack && (d.LeafPackGenerations > 0 || d.LeafPackBytes > 0) {
+		return true
+	}
+	return false
+}
+
+func compactStorageHasUnsupportedLeafPack(phases []backenddb.CompactStoragePhaseStats) bool {
+	for _, p := range phases {
+		if strings.Contains(p.Name, "leaf-generation-pack") &&
+			p.Status == backenddb.CompactStoragePhaseStatusUnsupported {
+			return true
+		}
+	}
+	return false
+}
+
+func compactStorageHasDeferredPhase(phases []backenddb.CompactStoragePhaseStats) bool {
+	for _, p := range phases {
+		if p.Status == backenddb.CompactStoragePhaseStatusDeferred {
+			return true
+		}
+	}
+	return false
+}
+
+func isTransientCompactConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isRetriableRootPublishErr(err) ||
+		errors.Is(err, collections.ErrConcurrentMutation) ||
+		errors.Is(err, backenddb.ErrCompactStorageAuditStale) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "buffered root base mismatch") ||
+		strings.Contains(msg, "concurrent mutation")
+}
+
+// CompactIfNeeded inspects traces-db compaction debt and runs full TreeDB
+// storage compaction (including ValueLogGC / ValueLogRewrite / IndexVacuum /
+// LeafGenerationGC) when policy debt is non-empty.
+func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) {
+	var stats CompactStats
+	if s == nil {
+		return stats, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+	start := time.Now()
+
+	s.compactMu.Lock()
+	defer s.compactMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.manager == nil || s.backend == nil {
+		return stats, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+
+	dbDir := filepath.Join(s.dir, "db")
+	beforeUsage, walkErr := store.ScanDBDirStorageUsageContext(ctx, dbDir)
+	if walkErr != nil {
+		return stats, walkErr
+	}
+	stats.BeforeBytes = beforeUsage.TotalBytes
+	stats.AfterBytes = stats.BeforeBytes
+
+	opts := collections.CompactStorageOptions{
+		Mode:                                backenddb.CompactStorageFull,
+		LeafPackForce:                       false,
+		LeafPackMinExpectedReclaimBytes:     256 << 10,
+		LeafPackMinExpectedReclaimRatioPPM:  250_000,
+		ValueLogRewriteMinSegmentStaleRatio: 0.15,
+		ValueLogRewriteMinSegmentStaleBytes: 1,
+	}
+
+	const maxAttempts = 8
+	var leafGCErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+
+		s.writeMu.Lock()
+		syncErr := s.syncDurable()
+		var plan collections.CompactStorageStats
+		var planErr error
+		if syncErr == nil {
+			plan, planErr = s.manager.CompactStoragePlan(ctx, opts)
+		} else {
+			planErr = syncErr
+		}
+		if planErr != nil {
+			s.writeMu.Unlock()
+			if !isTransientCompactConflict(planErr) {
+				return stats, fmt.Errorf("traces: compact storage plan: %w", planErr)
+			}
+			if attempt+1 == maxAttempts {
+				stats.Deferred = true
+				stats.DurationMs = time.Since(start).Milliseconds()
+				return stats, nil
+			}
+			backoff := time.Duration(1<<min(attempt, 4)) * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return stats, ctx.Err()
+			case <-time.After(backoff):
+			}
+			continue
+		}
+
+		stats.BeforeDebt = plan.Storage.RemainingDebt
+		stats.RemainingDebt = plan.Storage.RemainingDebt
+		ignoreLeafPack := s.leafPackUnsupported.Load()
+		stats.LeafPackUnsupported = ignoreLeafPack
+		if !hasActionableCompactDebt(plan.Storage.RemainingDebt, ignoreLeafPack) {
+			s.writeMu.Unlock()
+			stats.DurationMs = time.Since(start).Milliseconds()
+			return stats, nil
+		}
+		if err := ctx.Err(); err != nil {
+			s.writeMu.Unlock()
+			return stats, err
+		}
+
+		s.syncMu.Lock()
+		compactRes, compactErr := s.manager.CompactStorage(ctx, opts)
+		recheckPlan := false
+		leafGCErr = nil
+		if compactErr == nil && ctx.Err() == nil {
+			recheckPlan, leafGCErr = s.settleRetiringLeafGenerationsLocked(ctx, &compactRes.Storage)
+		}
+		s.syncMu.Unlock()
+		if recheckPlan && ctx.Err() == nil {
+			if postPlan, postErr := s.manager.CompactStoragePlan(ctx, opts); postErr == nil {
+				compactRes.Storage.RemainingDebt = postPlan.Storage.RemainingDebt
+			}
+		}
+		s.writeMu.Unlock()
+
+		if compactErr != nil {
+			if !isTransientCompactConflict(compactErr) {
+				return stats, fmt.Errorf("traces: compact storage: %w", compactErr)
+			}
+			if attempt+1 == maxAttempts {
+				stats.Deferred = true
+				if afterUsage, uErr := store.ScanDBDirStorageUsageContext(ctx, dbDir); uErr == nil {
+					stats.AfterBytes = afterUsage.TotalBytes
+				}
+				if stats.BeforeBytes > stats.AfterBytes {
+					stats.ReclaimedBytes = stats.BeforeBytes - stats.AfterBytes
+				}
+				stats.DurationMs = time.Since(start).Milliseconds()
+				return stats, nil
+			}
+			backoff := time.Duration(1<<min(attempt, 4)) * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return stats, ctx.Err()
+			case <-time.After(backoff):
+			}
+			continue
+		}
+
+		if compactStorageHasUnsupportedLeafPack(compactRes.Storage.Phases) {
+			s.leafPackUnsupported.Store(true)
+			stats.LeafPackUnsupported = true
+		}
+		stats.Compacted = true
+		stats.RemainingDebt = compactRes.Storage.RemainingDebt
+		if compactStorageHasDeferredPhase(compactRes.Storage.Phases) &&
+			hasActionableCompactDebt(compactRes.Storage.RemainingDebt, stats.LeafPackUnsupported) {
+			stats.Deferred = true
+		}
+		break
+	}
+
+	if afterUsage, uErr := store.ScanDBDirStorageUsageContext(ctx, dbDir); uErr == nil {
+		stats.AfterBytes = afterUsage.TotalBytes
+	}
+	if stats.BeforeBytes > stats.AfterBytes {
+		stats.ReclaimedBytes = stats.BeforeBytes - stats.AfterBytes
+	}
+	stats.DurationMs = time.Since(start).Milliseconds()
+	return stats, leafGCErr
+}
+
+func (s *TraceStore) settleRetiringLeafGenerationsLocked(ctx context.Context, storage *backenddb.CompactStorageStats) (bool, error) {
+	if s == nil || s.backend == nil || storage == nil {
+		return false, nil
+	}
+	if storage.RemainingDebt.LeafGCGenerations == 0 &&
+		storage.RemainingDebt.LeafGCBytes == 0 &&
+		storage.LeafGenerationGC.GenerationsRetiring == 0 {
+		return false, nil
+	}
+	gcStats, err := s.backend.LeafGenerationGC(ctx, backenddb.LeafGenerationGCOptions{
+		ConvergeFallback:           true,
+		DetachSealedCurrentWriters: true,
+	})
+	if err != nil {
+		return false, fmt.Errorf("traces: leaf generation gc: %w", err)
+	}
+	storage.LeafGenerationGC.GenerationsRetiring = gcStats.GenerationsRetiring
+	storage.LeafGenerationGC.GenerationsDeleted += gcStats.GenerationsDeleted
+	storage.LeafGenerationGC.FilesDeleted += gcStats.FilesDeleted
+	storage.LeafGenerationGC.BytesDeleted += gcStats.BytesDeleted
+	return true, nil
+}

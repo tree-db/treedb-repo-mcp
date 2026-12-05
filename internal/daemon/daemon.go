@@ -256,8 +256,9 @@ type Daemon struct {
 
 // Options configures a Daemon instance.
 type Options struct {
-	GitHubClient *ingest.GitHubClient
-	Logf         func(format string, args ...any)
+	GitHubClient    *ingest.GitHubClient
+	Logf            func(format string, args ...any)
+	DisableTracesDB bool
 }
 
 func githubSyncAllowedForConfig(cfg config.Config) bool {

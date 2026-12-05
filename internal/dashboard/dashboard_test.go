@@ -528,6 +528,16 @@ func TestStorageHygiene_DashboardAndSchemaHealthEndpoints(t *testing.T) {
 		t.Fatalf("unexpected default_repo: %q", dash.DefaultRepo)
 	}
 	verifyWarnings("/api/dashboard", dash.StorageWarnings, dash.StorageHygiene)
+	var sawTracesDB bool
+	for _, db := range dash.StorageHygiene.Databases {
+		if db.Target == "traces-db" && db.DBDir != "" {
+			sawTracesDB = true
+			break
+		}
+	}
+	if !sawTracesDB {
+		t.Fatalf("/api/dashboard storage_hygiene missing traces-db target: %+v", dash.StorageHygiene.Databases)
+	}
 
 	// 3. TTL cache hit + ?refresh=1 invalidation check: remove ctrlMainDB,
 	// verify cached /api/schema-health still reports it, then ?refresh=1 clears it.

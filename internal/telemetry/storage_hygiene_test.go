@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
@@ -335,5 +336,31 @@ func TestEvaluateDBStorageWarnings_CriticalOnIncompleteColumnReachability(t *tes
 	}
 	if !found {
 		t.Fatalf("expected column_reachability_incomplete warning, got %+v", db.Warnings)
+	}
+}
+
+func TestInspectStorageHygieneSnapshot_PreservesScanErrorAndPartialSizes(t *testing.T) {
+	tmp := t.TempDir()
+	snap := store.StorageHygieneSnapshot{
+		DataDir:       tmp,
+		DBDir:         filepath.Join(tmp, "db"),
+		TotalBytes:    12345,
+		IndexDBBytes:  4096,
+		ValueLogBytes: 8249,
+		ScanError:     "permission denied reading subdir",
+	}
+	rep := InspectStorageHygieneSnapshot(context.Background(), "traces-db", snap)
+	if rep.TotalBytes != 12345 || rep.IndexDBBytes != 4096 || rep.ValueLogBytes != 8249 {
+		t.Fatalf("partial sizes not preserved: %+v", rep)
+	}
+	found := false
+	for _, e := range rep.Errors {
+		if strings.Contains(e, "dir_scan:") && strings.Contains(e, "permission denied reading subdir") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected ScanError propagated into DBStorageHygiene.Errors, got %+v", rep.Errors)
 	}
 }

@@ -57,6 +57,163 @@ func TestSecretScanningGate(t *testing.T) {
 	}
 }
 
+func TestRedactSecrets_PreservesPromptText(t *testing.T) {
+	longPrefix := strings.Repeat("Analyze the B+Tree page split invariants in TreeDB. ", 12) // > 600 runes
+	longSuffix := strings.Repeat("Summarize compaction debt and value-log reachability. ", 12)
+
+	cases := []struct {
+		name       string
+		input      string
+		wantSecret string
+		wantChange bool
+	}{
+		{
+			name:       "github_token_in_long_prompt",
+			input:      longPrefix + "token=ghp_1234567890abcdef1234567890abcdef1234 " + longSuffix,
+			wantSecret: "ghp_1234567890abcdef1234567890abcdef1234",
+			wantChange: true,
+		},
+		{
+			name:       "openai_key_in_json_args",
+			input:      `{"prompt": "` + longPrefix + `", "key": "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789", "tail": "` + longSuffix + `"}`,
+			wantSecret: "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+			wantChange: true,
+		},
+		{
+			name:       "pem_private_key_block",
+			input:      longPrefix + "\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890SECRETBODY\n-----END RSA PRIVATE KEY-----\n" + longSuffix,
+			wantSecret: "MIIEpAIBAAKCAQEA1234567890SECRETBODY",
+			wantChange: true,
+		},
+		{
+			name:       "generic_high_entropy_password",
+			input:      longPrefix + `password = "Xy7!kL9mQp2vRz8W" ` + longSuffix,
+			wantSecret: "Xy7!kL9mQp2vRz8W",
+			wantChange: true,
+		},
+		{
+			name:       "placeholder_preserved_unchanged",
+			input:      longPrefix + `api_key = "YOUR_API_KEY_EXAMPLE" ` + longSuffix,
+			wantSecret: "",
+			wantChange: false,
+		},
+		{
+			name:       "benign_long_prompt_unchanged",
+			input:      longPrefix + longSuffix,
+			wantSecret: "",
+			wantChange: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, changed := memory.RedactSecrets(tc.input)
+			if changed != tc.wantChange {
+				t.Fatalf("changed = %v, want %v (got=%q)", changed, tc.wantChange, got)
+			}
+			if !strings.Contains(got, longPrefix) {
+				t.Fatalf("long prefix was truncated or altered")
+			}
+			if !strings.Contains(got, longSuffix) {
+				t.Fatalf("long suffix was truncated or altered")
+			}
+			if tc.wantChange {
+				if !strings.Contains(got, "[REDACTED]") {
+					t.Fatalf("expected [REDACTED] marker in output")
+				}
+				if tc.wantSecret != "" && strings.Contains(got, tc.wantSecret) {
+					t.Fatalf("raw secret %q leaked into redacted output", tc.wantSecret)
+				}
+				if err := memory.ScanSecrets(got); err != nil {
+					t.Fatalf("redacted output still triggered ScanSecrets: %v", err)
+				}
+			} else if got != tc.input {
+				t.Fatalf("expected unchanged text when changed=false")
+			}
+		})
+	}
+}
+
+func TestRedactSecrets_UnicodeIncompletePEMAndQuotedPassphrases(t *testing.T) {
+	// 1. Unicode case-folding keywords (U+212A Kelvin sign 'K', U+017F long s 'ſ')
+	// must not bypass mayContainGenericSecretKeyword prefilter.
+	unicodeCases := []struct {
+		name   string
+		input  string
+		secret string
+	}{
+		{
+			name:   "kelvin_sign_api_key",
+			input:  "api_\u212aey = \"Xy7!kL9mQp2vRz8W\"",
+			secret: "Xy7!kL9mQp2vRz8W",
+		},
+		{
+			name:   "long_s_password",
+			input:  "pa\u017f\u017fword = \"Xy7!kL9mQp2vRz8W\"",
+			secret: "Xy7!kL9mQp2vRz8W",
+		},
+	}
+	for _, tc := range unicodeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := memory.ScanSecrets(tc.input); err == nil {
+				t.Fatalf("ScanSecrets bypassed on Unicode case-fold input %q", tc.input)
+			}
+			got, changed := memory.RedactSecrets(tc.input)
+			if !changed || strings.Contains(got, tc.secret) || !strings.Contains(got, "[REDACTED]") {
+				t.Fatalf("RedactSecrets(%q) = (%q, %v), expected secret redacted", tc.input, got, changed)
+			}
+		})
+	}
+
+	// 2. Incomplete PEM private-key block without END footer must redact header
+	// AND key body bytes completely.
+	t.Run("incomplete_pem_private_key_block", func(t *testing.T) {
+		body := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC99887766"
+		input := "prefix context\n-----BEGIN RSA PRIVATE KEY-----\n" + body + "\nmoreKeyBytes123456"
+		got, changed := memory.RedactSecrets(input)
+		if !changed {
+			t.Fatalf("expected incomplete PEM block to be redacted")
+		}
+		if !strings.HasPrefix(got, "prefix context\n") {
+			t.Fatalf("expected prefix preserved, got %q", got)
+		}
+		if strings.Contains(got, body) || strings.Contains(got, "moreKeyBytes123456") || strings.Contains(got, "BEGIN RSA PRIVATE KEY") {
+			t.Fatalf("incomplete PEM key body leaked into output: %q", got)
+		}
+		if !strings.Contains(got, "[REDACTED]") {
+			t.Fatalf("expected [REDACTED] marker in output: %q", got)
+		}
+		if err := memory.ScanSecrets(got); err != nil {
+			t.Fatalf("redacted incomplete PEM still triggered ScanSecrets: %v", err)
+		}
+	})
+
+	// 3. Complete quoted credential values with spaces (including first word < 16 chars)
+	// must be completely redacted while preserving surrounding JSON and placeholders.
+	t.Run("quoted_passphrase_with_spaces", func(t *testing.T) {
+		input := `{"user": "alice", "password": "my secret pass phrase", "note": "keep this"}`
+		got, changed := memory.RedactSecrets(input)
+		want := `{"user": "alice", "password": "[REDACTED]", "note": "keep this"}`
+		if !changed || got != want {
+			t.Fatalf("RedactSecrets = (%q, %v), want (%q, true)", got, changed, want)
+		}
+	})
+
+	t.Run("quoted_placeholders_preserved", func(t *testing.T) {
+		placeholders := []string{
+			`{"password": "<redacted>", "user": "alice"}`,
+			`{"api_key": "your-api-key", "env": "dev"}`,
+			`api_key = "YOUR_API_KEY_EXAMPLE"`,
+		}
+		for _, in := range placeholders {
+			got, changed := memory.RedactSecrets(in)
+			if changed || got != in {
+				t.Fatalf("placeholder %q was unexpectedly modified: (%q, %v)", in, got, changed)
+			}
+		}
+	})
+}
+
 func TestAgentMemoryRetainRecallDriftVersioningAndReopen(t *testing.T) {
 	tmp := t.TempDir()
 	repoDir := filepath.Join(tmp, "repo")

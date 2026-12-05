@@ -843,6 +843,7 @@ func runDaemon(args []string) error {
 	bindCommonFlags(fs, &cf)
 	skipInitialSync := fs.Bool("skip-initial-sync", false, "Do not run initial incremental sync before opening MCP listeners")
 	httpBestEffort := fs.Bool("http-best-effort", false, "Keep running on Unix socket if --http bind fails (used by stdio auto-start)")
+	disableTracesDB := fs.Bool("disable-traces-db", false, "Disable the dedicated traces-db TraceStore in multi-repo daemon mode")
 	codeOnly := fs.Bool("code-only", false, "Alias for --profile=code (expose only core code navigation MCP tools)")
 	profileFlag := fs.String("profile", "", "MCP tool profile: full (default), code, or docs")
 	_ = fs.Parse(args)
@@ -860,7 +861,7 @@ func runDaemon(args []string) error {
 	if strings.TrimSpace(cf.configPath) != "" {
 		ctx, cancel := signalContext()
 		defer cancel()
-		return runMultiDaemon(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *skipInitialSync, *httpBestEffort, profile)
+		return runMultiDaemon(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *skipInitialSync, *httpBestEffort, *disableTracesDB, profile)
 	}
 
 	cfg, err := cf.toConfig()

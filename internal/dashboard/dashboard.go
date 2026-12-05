@@ -168,6 +168,15 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 				},
 			})
 		}
+		if ts := h.md.TraceStore(); ts != nil {
+			t := ts
+			tasks = append(tasks, hygieneScanTask{
+				target: "traces-db",
+				run: func(tctx context.Context) telemetry.DBStorageHygiene {
+					return telemetry.InspectStorageHygieneSnapshot(tctx, "traces-db", t.InspectStorageHygiene(tctx))
+				},
+			})
+		}
 		if gs := h.md.GlobalStore(); gs != nil {
 			g := gs
 			tasks = append(tasks, hygieneScanTask{

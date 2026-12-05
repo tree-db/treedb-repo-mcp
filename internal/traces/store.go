@@ -1,0 +1,542 @@
+package traces
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	treedb "github.com/snissn/gomap/TreeDB"
+	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+// TraceStore persists denormalized LLM/agent observability spans in a dedicated
+// TreeDB database (traces-db) isolated from control-db and repo stores.
+type TraceStore struct {
+	dir     string
+	opts    TraceStoreOptions
+	backend *backenddb.DB
+	closeDB func() error
+	manager *collections.CollectionManager
+
+	spansCol *collections.Collection
+
+	mu        sync.RWMutex // RLock for active operations; Lock ONLY for Close()
+	writeMu   sync.RWMutex // RLock for span mutations; Lock for CompactStorage
+	encMu     sync.Mutex   // serializes reusable TemplateV1Encoder + batch insert
+	compactMu sync.Mutex   // serializes CompactIfNeeded
+	syncMu    sync.Mutex   // serializes FlushAll + Checkpoint
+	closed    bool
+
+	tmplEnc             collections.TemplateV1Encoder
+	leafPackUnsupported atomic.Bool
+	pruneMutationGen    atomic.Uint64
+	pruneSyncedGen      atomic.Uint64
+	syncDurableHook     func() error // optional test hook for syncDurable failure injection
+}
+
+// OpenTraceStore opens or creates a dedicated TreeDB trace store at dir.
+func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, errors.New("traces: traces_db_dir is required")
+	}
+	opts = opts.withDefaults()
+	if opts.RawPayloadTTL >= opts.MetadataTTL {
+		return nil, fmt.Errorf("traces: invalid retention tiers: RawPayloadTTL (%s) must be less than MetadataTTL (%s)", opts.RawPayloadTTL, opts.MetadataTTL)
+	}
+	dbDir := filepath.Join(dir, "db")
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		return nil, fmt.Errorf("traces: create dir: %w", err)
+	}
+
+	tdbOpts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
+	tdbOpts.IndexOuterLeavesInValueLog = true
+	tdbOpts.ValueLog.PointerThreshold = 512
+	tdbOpts.BackgroundCheckpointInterval = -1
+	tdbOpts.BackgroundCheckpointIdleDuration = -1
+	tdbOpts.BackgroundIndexVacuumInterval = -1
+	tdbOpts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(tdbOpts)
+	if err != nil {
+		return nil, fmt.Errorf("traces: open treedb %q: %w", dbDir, err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	ts := &TraceStore{
+		dir:     dir,
+		opts:    opts,
+		backend: backend,
+		closeDB: closeFn,
+		manager: mgr,
+	}
+	if err := ts.ensureCollections(); err != nil {
+		_ = ts.Close()
+		return nil, err
+	}
+	return ts, nil
+}
+
+// Dir returns the root directory of the TraceStore.
+func (s *TraceStore) Dir() string {
+	if s == nil {
+		return ""
+	}
+	return s.dir
+}
+
+// Options returns the resolved TraceStoreOptions.
+func (s *TraceStore) Options() TraceStoreOptions {
+	if s == nil {
+		return TraceStoreOptions{}.withDefaults()
+	}
+	return s.opts
+}
+
+func (s *TraceStore) ensureCollections() error {
+	indexes := []collections.IndexDefinition{
+		{Name: "trace_id", Field: "trace_id", ValueType: collections.IndexValueString},
+		{Name: "session_id", Field: "session_id", ValueType: collections.IndexValueString},
+		{Name: "agent_id", Field: "agent_id", ValueType: collections.IndexValueString},
+		{Name: "repo", Field: "repo", ValueType: collections.IndexValueString},
+		{Name: "model", Field: "model", ValueType: collections.IndexValueString},
+		{Name: "tool_name", Field: "tool_name", ValueType: collections.IndexValueString},
+		{Name: "status", Field: "status", ValueType: collections.IndexValueString},
+		{Name: "start_ns", Field: "start_ns", ValueType: collections.IndexValueInt64},
+		{Name: "tenant_id", Field: "tenant_id", ValueType: collections.IndexValueString},
+	}
+	meta := &collections.CollectionMeta{
+		Name: ColSpans,
+		Options: collections.CollectionOptions{
+			DocumentFormat:          collections.DocumentFormatTemplateV1,
+			DataRootStoragePolicy:   collections.RootStorageDefault,
+			IndexStateStoragePolicy: collections.RootStorageDefault,
+		},
+		Indexes: indexes,
+	}
+
+	col, err := s.manager.OpenCollection(ColSpans)
+	if errors.Is(err, collections.ErrCollectionNotFound) {
+		if _, err := s.manager.CreateCollection(meta); err != nil {
+			return fmt.Errorf("traces: create collection %q: %w", ColSpans, err)
+		}
+		col, err = s.manager.OpenCollection(ColSpans)
+	}
+	if err != nil {
+		return fmt.Errorf("traces: open collection %q: %w", ColSpans, err)
+	}
+	if err := ensureTraceIndexes(col, indexes); err != nil {
+		return fmt.Errorf("traces: reconcile indexes: %w", err)
+	}
+	s.spansCol = col
+	return nil
+}
+
+func ensureTraceIndexes(col *collections.Collection, desired []collections.IndexDefinition) error {
+	if col == nil || len(desired) == 0 {
+		return nil
+	}
+	existing := make(map[string]struct{}, len(col.MetaView().Indexes))
+	for _, idx := range col.MetaView().Indexes {
+		existing[idx.Name] = struct{}{}
+	}
+	for _, idx := range desired {
+		if _, ok := existing[idx.Name]; ok {
+			continue
+		}
+		if _, err := col.CreateIndex(idx); err != nil {
+			return fmt.Errorf("create index %q: %w", idx.Name, err)
+		}
+	}
+	return nil
+}
+
+// WriteSpans validates, redacts, optionally encrypts, and persists a batch of
+// SpanRecords. Spans missing non-empty trace_id or span_id are skipped
+// (incrementing WriteResult.Rejected and recording WriteResult.FirstErr).
+// When at least one span is accepted (Accepted > 0), err is nil even if some
+// spans in a mixed batch were rejected. When Accepted == 0 && Rejected > 0,
+// WriteSpans returns an error wrapping ErrInvalidSpan.
+func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteResult, error) {
+	var res WriteResult
+	if s == nil {
+		return res, errors.New("traces: nil TraceStore")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	if len(spans) == 0 {
+		return res, nil
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.spansCol == nil {
+		return res, errors.New("traces: store is closed")
+	}
+
+	ids := make([][]byte, 0, len(spans))
+	rawJSONDocs := make([][]byte, 0, len(spans))
+	var keyArena []byte
+	for i := range spans {
+		sp := spans[i]
+		tid := strings.TrimSpace(sp.TraceID)
+		sid := strings.TrimSpace(sp.SpanID)
+		if tid == "" || sid == "" {
+			res.Rejected++
+			if res.FirstErr == nil {
+				res.FirstErr = fmt.Errorf("%w: span[%d] missing required trace_id or span_id", ErrInvalidSpan, i)
+			}
+			continue
+		}
+		sp.TraceID = tid
+		sp.SpanID = sid
+
+		if sanitizeSpanPayloads(&sp, s.opts.MaxPayloadBytes) {
+			res.Redacted++
+		}
+		if hasStrippablePayload(&sp) {
+			sp.PayloadStripped = false
+		}
+		if s.opts.PayloadCipher != nil {
+			if err := encryptSpanPayloads(ctx, s.opts.PayloadCipher, s.opts.PayloadEncAlg, s.opts.PayloadKeyID, &sp); err != nil {
+				return res, err
+			}
+		} else {
+			sp.PayloadEncAlg = ""
+			sp.PayloadKeyID = ""
+		}
+
+		raw, err := jsoncodec.Marshal(&sp)
+		if err != nil {
+			return res, fmt.Errorf("traces: marshal span %s/%s: %w", tid, sid, err)
+		}
+		start := len(keyArena)
+		keyArena = appendSpanKey(keyArena, tid, sid)
+		ids = append(ids, keyArena[start:len(keyArena):len(keyArena)])
+		rawJSONDocs = append(rawJSONDocs, raw)
+	}
+
+	if len(ids) == 0 {
+		if res.Rejected > 0 {
+			return res, res.FirstErr
+		}
+		return res, nil
+	}
+
+	s.writeMu.RLock()
+	defer s.writeMu.RUnlock()
+	if err := s.insertBatchEncoded(ids, rawJSONDocs); err != nil {
+		return res, err
+	}
+	res.Accepted = len(ids)
+	return res, nil
+}
+
+func (s *TraceStore) insertBatchEncoded(ids, rawJSONDocs [][]byte) error {
+	templateV1 := doccodec.IsTemplateV1(s.spansCol)
+	if !templateV1 {
+		_, err := s.spansCol.InsertBatch(ids, rawJSONDocs)
+		return err
+	}
+
+	s.encMu.Lock()
+	defer s.encMu.Unlock()
+
+	encoded := make([][]byte, len(rawJSONDocs))
+	for i, raw := range rawJSONDocs {
+		doc, err := s.tmplEnc.EncodeDocumentJSON(raw)
+		if err != nil {
+			return fmt.Errorf("traces: encode template-v1 doc %d: %w", i, err)
+		}
+		encoded[i] = doc
+	}
+
+	var err error
+	for attempt := 0; attempt < 16; attempt++ {
+		_, err = s.spansCol.InsertBatchWithTemplateV1Encoder(ids, encoded, &s.tmplEnc)
+		if err == nil || !isRetriableRootPublishErr(err) {
+			return err
+		}
+		time.Sleep(time.Duration(1<<min(attempt, 5)) * time.Microsecond)
+	}
+	return err
+}
+
+// GetSpan fetches a single span by (traceID, spanID).
+func (s *TraceStore) GetSpan(ctx context.Context, traceID, spanID string) (SpanRecord, bool, error) {
+	if s == nil {
+		return SpanRecord{}, false, errors.New("traces: nil TraceStore")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return SpanRecord{}, false, err
+	}
+	traceID = strings.TrimSpace(traceID)
+	spanID = strings.TrimSpace(spanID)
+	if traceID == "" || spanID == "" {
+		return SpanRecord{}, false, nil
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.spansCol == nil {
+		return SpanRecord{}, false, errors.New("traces: store is closed")
+	}
+
+	raw, err := doccodec.GetJSON(s.spansCol, SpanKey(traceID, spanID))
+	if err != nil {
+		return SpanRecord{}, false, err
+	}
+	if len(raw) == 0 {
+		return SpanRecord{}, false, nil
+	}
+	rec, err := DecodeSpanRecord(raw)
+	if err != nil {
+		return SpanRecord{}, false, err
+	}
+	if err := decryptSpanPayloads(ctx, s.opts.PayloadCipher, &rec); err != nil {
+		return SpanRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+// ListByTraceID returns all spans belonging to traceID using the native TreeDB
+// `trace_id` secondary index, ordered by (StartNs, SpanID) ascending.
+func (s *TraceStore) ListByTraceID(ctx context.Context, traceID string) ([]SpanRecord, error) {
+	if s == nil {
+		return nil, errors.New("traces: nil TraceStore")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	traceID = strings.TrimSpace(traceID)
+	if traceID == "" {
+		return nil, nil
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.spansCol == nil {
+		return nil, errors.New("traces: store is closed")
+	}
+
+	ids, err := s.spansCol.FindByIndexValue("trace_id", traceID)
+	if err != nil {
+		return nil, fmt.Errorf("traces: find by trace_id: %w", err)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	reader, err := doccodec.NewReader(s.spansCol)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+
+	out := make([]SpanRecord, 0, len(ids))
+	var rawBuf, scratch []byte
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var doc []byte
+		var found bool
+		doc, rawBuf, found, err = reader.GetIntoJSON(id, rawBuf)
+		if err != nil {
+			return nil, err
+		}
+		if !found || len(doc) == 0 {
+			continue
+		}
+		var rec SpanRecord
+		if err := decodeSpanRecordWithScratch(doc, &rec, &scratch); err != nil {
+			return nil, err
+		}
+		if err := decryptSpanPayloads(ctx, s.opts.PayloadCipher, &rec); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].StartNs != out[j].StartNs {
+			return out[i].StartNs < out[j].StartNs
+		}
+		return out[i].SpanID < out[j].SpanID
+	})
+	return out, nil
+}
+
+// SyncDurable flushes all collections and checkpoints TreeDB to disk.
+func (s *TraceStore) SyncDurable() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.syncDurable()
+}
+
+func (s *TraceStore) syncDurable() error {
+	if s.closed {
+		return nil
+	}
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	mutGen := s.pruneMutationGen.Load()
+	if s.syncDurableHook != nil {
+		if err := s.syncDurableHook(); err != nil {
+			return err
+		}
+	}
+	if err := s.flushAllWithRetry(); err != nil {
+		return err
+	}
+	if s.backend != nil {
+		if err := s.backend.Checkpoint(); err != nil {
+			return err
+		}
+	}
+	for {
+		cur := s.pruneSyncedGen.Load()
+		if cur >= mutGen || s.pruneSyncedGen.CompareAndSwap(cur, mutGen) {
+			break
+		}
+	}
+	return nil
+}
+
+func (s *TraceStore) flushAllWithRetry() error {
+	if s.manager == nil {
+		return nil
+	}
+	var err error
+	for attempt := 0; attempt < 32; attempt++ {
+		err = s.manager.FlushAll()
+		if err == nil || !isRetriableRootPublishErr(err) {
+			return err
+		}
+		time.Sleep(time.Duration(1<<min(attempt, 6)) * time.Microsecond)
+	}
+	return err
+}
+
+func isRetriableRootPublishErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "concurrent modification detected during ordered root publish") ||
+		strings.Contains(msg, "concurrent modification detected during ordered root group publish") ||
+		strings.Contains(msg, "durable-root candidate base changed:")
+}
+
+// Close flushes, checkpoints, and closes the dedicated traces-db store.
+func (s *TraceStore) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	var errs []error
+	if s.manager != nil {
+		s.syncMu.Lock()
+		if err := s.flushAllWithRetry(); err != nil {
+			errs = append(errs, err)
+		}
+		if s.backend != nil {
+			if err := s.backend.Checkpoint(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		s.syncMu.Unlock()
+		if err := s.manager.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.closeDB != nil {
+		if err := s.closeDB(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// InspectStorageHygiene inspects traces-db's on-disk footprint and
+// CompactStoragePlan debt without mutating storage or acquiring s.mu.Lock().
+func (s *TraceStore) InspectStorageHygiene(ctx context.Context) store.StorageHygieneSnapshot {
+	if s == nil {
+		return store.StorageHygieneSnapshot{}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rootDir := filepath.Clean(s.dir)
+	dbDir := filepath.Join(rootDir, "db")
+	usage, walkErr := store.ScanDBDirStorageUsageContext(ctx, dbDir)
+	snap := store.StorageHygieneSnapshot{
+		DataDir:                 rootDir,
+		DBDir:                   dbDir,
+		TotalBytes:              usage.TotalBytes,
+		IndexDBBytes:            usage.IndexDBBytes,
+		LeafLogBytes:            usage.LeafLogBytes,
+		ValueLogBytes:           usage.ValueLogBytes,
+		ColumnAssetsBytes:       usage.ColumnAssetsBytes,
+		ColumnAssetSegmentFiles: usage.ColumnAssetSegmentFiles,
+	}
+	if walkErr != nil {
+		snap.ScanError = walkErr.Error()
+		return snap
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.manager == nil || ctx.Err() != nil {
+		return snap
+	}
+
+	plan, err := s.manager.CompactStoragePlan(ctx, collections.CompactStorageOptions{
+		Mode: backenddb.CompactStorageExhaustive,
+	})
+	if err != nil {
+		snap.CompactPlanError = err.Error()
+	} else {
+		snap.HasCompactPlan = true
+		snap.HasCompactDebt = plan.HasDebt()
+		snap.LeafPackUnsupported = s.leafPackUnsupported.Load()
+		snap.CompactDebt = plan.Storage.RemainingDebt
+		snap.TypedStorageDebt = plan.TypedStorage
+		reclaimable := store.CompactStorageDebtBytes(plan.Storage.RemainingDebt)
+		if snap.LeafPackUnsupported && plan.Storage.RemainingDebt.LeafPackBytes > 0 {
+			reclaimable -= plan.Storage.RemainingDebt.LeafPackBytes
+			if reclaimable < 0 {
+				reclaimable = 0
+			}
+		}
+		snap.CompactReclaimableBytes = reclaimable
+	}
+	return snap
+}
