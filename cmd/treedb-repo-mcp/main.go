@@ -82,6 +82,10 @@ type commonFlags struct {
 	embedQueryPrefix    string
 	enableESCompat      bool
 	enableESWrite       bool
+	otlpHTTP            bool
+	otlpQueueSize       int
+	tracesRawTTL        string
+	tracesMetaTTL       string
 }
 
 func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
@@ -137,6 +141,26 @@ func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.embedQueryPrefix, "embed-query-prefix", os.Getenv("TREEDB_MCP_EMBED_QUERY_PREFIX"), "Optional asymmetric instruction prefix prepended only to search queries before embedding")
 	fs.BoolVar(&f.enableESCompat, "enable-es-compat", false, "Enable opt-in Elasticsearch-compatible /_search and /_bulk HTTP subset")
 	fs.BoolVar(&f.enableESWrite, "enable-es-write", false, "Allow opt-in ES-compatible /_bulk writes to user-managed es_* indices (requires --enable-es-compat)")
+	fs.BoolVar(&f.otlpHTTP, "otlp-http", envBool("TREEDB_OTLP_HTTP", false), "Enable opt-in OTLP/HTTP receiver (/v1/traces, /v1/logs, /v1/metrics) in multi-repo daemon mode (env: TREEDB_OTLP_HTTP=1)")
+	fs.IntVar(&f.otlpQueueSize, "otlp-queue-size", 4096, "Bounded OTLP/HTTP async ingest queue capacity in spans")
+	fs.StringVar(&f.tracesRawTTL, "traces-raw-ttl", "14d", "Tier-1 retention TTL for heavy trace payload fields (e.g. 14d, 336h)")
+	fs.StringVar(&f.tracesMetaTTL, "traces-meta-ttl", "90d", "Tier-2 retention TTL for trace span metadata records (e.g. 90d, 2160h)")
+}
+
+func parseDurationWithDays(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+	if strings.HasSuffix(s, "d") || strings.HasSuffix(s, "D") {
+		numStr := strings.TrimSpace(s[:len(s)-1])
+		days, err := strconv.ParseFloat(numStr, 64)
+		if err != nil || days < 0 {
+			return 0, fmt.Errorf("invalid day duration %q", raw)
+		}
+		return time.Duration(days * float64(24*time.Hour)), nil
+	}
+	return time.ParseDuration(s)
 }
 
 func envString(key, def string) string {
@@ -859,9 +883,23 @@ func runDaemon(args []string) error {
 		return fmt.Errorf("--enable-es-write requires --enable-es-compat")
 	}
 	if strings.TrimSpace(cf.configPath) != "" {
+		rawTTL, err := parseDurationWithDays(cf.tracesRawTTL)
+		if err != nil {
+			return fmt.Errorf("invalid --traces-raw-ttl: %w", err)
+		}
+		metaTTL, err := parseDurationWithDays(cf.tracesMetaTTL)
+		if err != nil {
+			return fmt.Errorf("invalid --traces-meta-ttl: %w", err)
+		}
+		otlpCfg := daemon.OTLPConfig{
+			Enabled:       cf.otlpHTTP,
+			QueueSize:     cf.otlpQueueSize,
+			TracesRawTTL:  rawTTL,
+			TracesMetaTTL: metaTTL,
+		}
 		ctx, cancel := signalContext()
 		defer cancel()
-		return runMultiDaemon(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *skipInitialSync, *httpBestEffort, *disableTracesDB, profile)
+		return runMultiDaemon(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *skipInitialSync, *httpBestEffort, *disableTracesDB, profile, otlpCfg)
 	}
 
 	cfg, err := cf.toConfig()

@@ -442,6 +442,7 @@ type MultiDaemon struct {
 
 	control          *telemetry.ControlStore
 	traces           *traces.TraceStore
+	otlpHandler      *traces.OTLPHandler
 	globalStore      *store.Store
 	globalMem        *memory.Service
 	dashboardHandler http.Handler
@@ -467,9 +468,24 @@ func NewMulti(configs []config.NamedRepoConfig, socketPath, httpAddr string, opt
 	return NewMultiWithRegistry("", config.RegistryConfig{}, configs, socketPath, httpAddr, opts)
 }
 
+// OTLPConfig configures the opt-in OTLP/HTTP ingest receiver and traces-db TTLs
+// on MultiDaemon.
+type OTLPConfig struct {
+	Enabled       bool
+	QueueSize     int
+	TracesRawTTL  time.Duration
+	TracesMetaTTL time.Duration
+}
+
 // NewMultiWithRegistry creates a MultiDaemon wired to a registry file and optional
 // TreeDB telemetry ControlStore for dynamic repo lifecycle and dashboard reporting.
 func NewMultiWithRegistry(registryPath string, reg config.RegistryConfig, configs []config.NamedRepoConfig, socketPath, httpAddr string, opts Options) (*MultiDaemon, error) {
+	return NewMultiWithRegistryOTLP(registryPath, reg, configs, socketPath, httpAddr, opts, OTLPConfig{})
+}
+
+// NewMultiWithRegistryOTLP creates a MultiDaemon with explicit OTLP/HTTP receiver
+// and traces-db retention configuration.
+func NewMultiWithRegistryOTLP(registryPath string, reg config.RegistryConfig, configs []config.NamedRepoConfig, socketPath, httpAddr string, opts Options, otlpCfg OTLPConfig) (*MultiDaemon, error) {
 	if len(configs) == 0 {
 		return nil, errors.New("multi-daemon: at least one repository is required")
 	}
@@ -532,13 +548,22 @@ func NewMultiWithRegistry(registryPath string, reg config.RegistryConfig, config
 			}
 		}
 		if tracesDir != "" {
-			ts, err := traces.OpenTraceStore(tracesDir, traces.TraceStoreOptions{})
+			ts, err := traces.OpenTraceStore(tracesDir, traces.TraceStoreOptions{
+				RawPayloadTTL: otlpCfg.TracesRawTTL,
+				MetadataTTL:   otlpCfg.TracesMetaTTL,
+			})
 			if err != nil {
 				_ = md.Close()
 				return nil, fmt.Errorf("multi-daemon: open traces store: %w", err)
 			}
 			md.traces = ts
 		}
+	}
+	if otlpCfg.Enabled {
+		md.otlpHandler = traces.NewOTLPHandler(md.traces, traces.OTLPOptions{
+			QueueSize: otlpCfg.QueueSize,
+			Logf:      md.logf,
+		})
 	}
 
 	for _, item := range configs {
@@ -708,6 +733,14 @@ func (m *MultiDaemon) ControlStore() *telemetry.ControlStore { return m.control 
 // TraceStore returns the dedicated traces-db TraceStore (may be nil when disabled).
 func (m *MultiDaemon) TraceStore() *traces.TraceStore { return m.traces }
 
+// SetOTLPHandler attaches an opt-in OTLP/HTTP ingest handler to MultiDaemon.
+func (m *MultiDaemon) SetOTLPHandler(h *traces.OTLPHandler) {
+	m.otlpHandler = h
+}
+
+// OTLPHandler returns the configured OTLP/HTTP handler (nil when disabled).
+func (m *MultiDaemon) OTLPHandler() *traces.OTLPHandler { return m.otlpHandler }
+
 // GlobalMemory returns the cross-repo global memory service (may be nil when no control_db_dir is configured).
 func (m *MultiDaemon) GlobalMemory() *memory.Service { return m.globalMem }
 
@@ -768,6 +801,13 @@ func (m *MultiDaemon) Close() error {
 		if err := m.control.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("control-db: %w", err))
 		}
+	}
+	if m.otlpHandler != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := m.otlpHandler.Shutdown(shutCtx); err != nil {
+			errs = append(errs, fmt.Errorf("otlp-queue: %w", err))
+		}
+		cancel()
 	}
 	if m.traces != nil {
 		if err := m.traces.Close(); err != nil {
@@ -2352,6 +2392,11 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 		}
 		_ = jsoncodec.NewEncoder(w).Encode(m.MultiStatus())
 	})
+	if m.otlpHandler != nil {
+		mux.Handle("/v1/traces", m.otlpHandler)
+		mux.Handle("/v1/logs", m.otlpHandler)
+		mux.Handle("/v1/metrics", m.otlpHandler)
+	}
 	if m.dashboardHandler != nil {
 		mux.Handle("/dashboard", m.dashboardHandler)
 		mux.Handle("/api/", m.dashboardHandler)
@@ -2433,6 +2478,9 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 	defer cancel()
 	for _, srv := range servers {
 		_ = srv.Shutdown(shutCtx)
+	}
+	if m.otlpHandler != nil {
+		_ = m.otlpHandler.Shutdown(shutCtx)
 	}
 	if m.socketPath != "" {
 		_ = os.Remove(m.socketPath)

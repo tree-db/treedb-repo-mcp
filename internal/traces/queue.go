@@ -1,0 +1,297 @@
+package traces
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// DefaultIngestQueueCapacity is the default bounded span queue capacity.
+	DefaultIngestQueueCapacity = 4096
+	// DefaultIngestBatchSize is the default max spans flushed per TraceStore.WriteSpans call.
+	DefaultIngestBatchSize = 256
+	// DefaultIngestFlushInterval is the default max time buffered spans wait before flushing.
+	DefaultIngestFlushInterval = 250 * time.Millisecond
+)
+
+var (
+	// ErrQueueFull is returned by IngestQueue.Enqueue when the bounded queue is
+	// saturated and DropOnFull is false.
+	ErrQueueFull = errors.New("traces: ingest queue full")
+	// ErrQueueClosed is returned by IngestQueue.Enqueue after Shutdown has started.
+	ErrQueueClosed = errors.New("traces: ingest queue closed")
+)
+
+// IngestQueueOptions configures the bounded async TraceStore write queue.
+type IngestQueueOptions struct {
+	Capacity      int
+	BatchSize     int
+	FlushInterval time.Duration
+	DropOnFull    bool
+	Logf          func(format string, args ...any)
+}
+
+func (o IngestQueueOptions) withDefaults() IngestQueueOptions {
+	if o.Capacity <= 0 {
+		o.Capacity = DefaultIngestQueueCapacity
+	}
+	if o.BatchSize <= 0 {
+		o.BatchSize = DefaultIngestBatchSize
+	}
+	if o.BatchSize > o.Capacity {
+		o.BatchSize = o.Capacity
+	}
+	if o.FlushInterval <= 0 {
+		o.FlushInterval = DefaultIngestFlushInterval
+	}
+	return o
+}
+
+// IngestQueueStats is a point-in-time snapshot of IngestQueue counters.
+type IngestQueueStats struct {
+	EnqueuedSpans int64 `json:"enqueued_spans"`
+	FlushedSpans  int64 `json:"flushed_spans"`
+	DroppedSpans  int64 `json:"dropped_spans"`
+	FailedSpans   int64 `json:"failed_spans"`
+	QueueDepth    int64 `json:"queue_depth"`
+	Capacity      int   `json:"capacity"`
+}
+
+// IngestQueue buffers incoming SpanRecords in a strictly bounded channel and
+// flushes them to TraceStore in batches (by size or timer).
+type IngestQueue struct {
+	store *TraceStore
+	opts  IngestQueueOptions
+
+	mu     sync.RWMutex
+	closed bool
+	ch     chan SpanRecord
+	done   chan struct{}
+
+	enqueued atomic.Int64
+	flushed  atomic.Int64
+	dropped  atomic.Int64
+	failed   atomic.Int64
+	depth    atomic.Int64
+}
+
+// NewIngestQueue starts a bounded async batching writer goroutine for store.
+func NewIngestQueue(store *TraceStore, opts IngestQueueOptions) *IngestQueue {
+	opts = opts.withDefaults()
+	q := &IngestQueue{
+		store: store,
+		opts:  opts,
+		ch:    make(chan SpanRecord, opts.Capacity),
+		done:  make(chan struct{}),
+	}
+	go q.run()
+	return q
+}
+
+// IsClosed reports whether Shutdown has been initiated.
+func (q *IngestQueue) IsClosed() bool {
+	if q == nil {
+		return true
+	}
+	q.mu.RLock()
+	c := q.closed
+	q.mu.RUnlock()
+	return c
+}
+
+// Stats returns a snapshot of atomic queue counters.
+func (q *IngestQueue) Stats() IngestQueueStats {
+	if q == nil {
+		return IngestQueueStats{}
+	}
+	return IngestQueueStats{
+		EnqueuedSpans: q.enqueued.Load(),
+		FlushedSpans:  q.flushed.Load(),
+		DroppedSpans:  q.dropped.Load(),
+		FailedSpans:   q.failed.Load(),
+		QueueDepth:    q.depth.Load(),
+		Capacity:      q.opts.Capacity,
+	}
+}
+
+// Enqueue attempts to buffer spans into the bounded queue without blocking.
+// In default mode (DropOnFull=false), if the queue lacks capacity for the batch,
+// it increments dropped_spans and returns ErrQueueFull so callers can respond
+// with HTTP 429 Too Many Requests. In DropOnFull=true mode, it enqueues what
+// fits, counts dropped spans, and returns nil.
+func (q *IngestQueue) Enqueue(spans []SpanRecord) (enqueued int, dropped int, err error) {
+	if q == nil {
+		return 0, len(spans), ErrQueueClosed
+	}
+	if len(spans) == 0 {
+		return 0, 0, nil
+	}
+
+	// Serialize producers across the capacity check and non-blocking send loop
+	// so default-mode (DropOnFull=false) batch acceptance is strictly all-or-nothing.
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return 0, len(spans), ErrQueueClosed
+	}
+
+	if !q.opts.DropOnFull {
+		if cap(q.ch)-len(q.ch) < len(spans) {
+			q.dropped.Add(int64(len(spans)))
+			return 0, len(spans), ErrQueueFull
+		}
+	}
+
+	for i := range spans {
+		select {
+		case q.ch <- spans[i]:
+			q.enqueued.Add(1)
+			q.depth.Add(1)
+			enqueued++
+		default:
+			if !q.opts.DropOnFull {
+				rem := len(spans) - i
+				q.dropped.Add(int64(rem))
+				return enqueued, rem, ErrQueueFull
+			}
+			q.dropped.Add(1)
+			dropped++
+		}
+	}
+	return enqueued, dropped, nil
+}
+
+// Shutdown stops accepting new writes, flushes all buffered spans to TraceStore,
+// and waits for the background worker goroutine to exit (or ctx cancellation).
+// Shutdown is safe to call multiple times.
+func (q *IngestQueue) Shutdown(ctx context.Context) error {
+	if q == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		close(q.ch)
+	}
+	q.mu.Unlock()
+
+	select {
+	case <-q.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+type spanBatchKey struct {
+	traceID string
+	spanID  string
+}
+
+func dedupeBatchInPlace(batch []SpanRecord, seen map[spanBatchKey]int) []SpanRecord {
+	if len(batch) <= 1 {
+		return batch
+	}
+	clear(seen)
+	out := batch[:0]
+	for i := range batch {
+		k := spanBatchKey{traceID: batch[i].TraceID, spanID: batch[i].SpanID}
+		if idx, dup := seen[k]; dup {
+			out[idx] = batch[i]
+			continue
+		}
+		seen[k] = len(out)
+		out = append(out, batch[i])
+	}
+	return out
+}
+
+func (q *IngestQueue) run() {
+	defer close(q.done)
+
+	batch := make([]SpanRecord, 0, q.opts.BatchSize)
+	seen := make(map[spanBatchKey]int, q.opts.BatchSize)
+	timer := time.NewTimer(q.opts.FlushInterval)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timerRunning := false
+
+	stopTimer := func() {
+		if timerRunning {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timerRunning = false
+		}
+	}
+
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		rawLen := len(batch)
+		deduped := dedupeBatchInPlace(batch, seen)
+		if q.store != nil {
+			res, err := q.store.WriteSpans(context.Background(), deduped)
+			if err != nil {
+				q.failed.Add(int64(len(deduped) - res.Accepted))
+				if q.opts.Logf != nil {
+					q.opts.Logf("[traces/queue] WriteSpans batch (%d) error: %v", len(deduped), err)
+				}
+			}
+			if res.Accepted > 0 {
+				q.flushed.Add(int64(res.Accepted))
+			}
+		}
+		q.depth.Add(-int64(rawLen))
+		// Clear references to help GC reclaim string payloads
+		clear(batch[:rawLen])
+		batch = batch[:0]
+		stopTimer()
+	}
+
+	for {
+		if len(batch) == 0 {
+			sp, ok := <-q.ch
+			if !ok {
+				return
+			}
+			batch = append(batch, sp)
+			if len(batch) >= q.opts.BatchSize {
+				flush()
+				continue
+			}
+			timer.Reset(q.opts.FlushInterval)
+			timerRunning = true
+			continue
+		}
+
+		select {
+		case sp, ok := <-q.ch:
+			if !ok {
+				flush()
+				return
+			}
+			batch = append(batch, sp)
+			if len(batch) >= q.opts.BatchSize {
+				flush()
+			}
+		case <-timer.C:
+			timerRunning = false
+			flush()
+		}
+	}
+}

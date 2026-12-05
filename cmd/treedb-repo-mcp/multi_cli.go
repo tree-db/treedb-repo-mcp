@@ -331,7 +331,7 @@ func shortCommit(sha string) string {
 	return sha
 }
 
-func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpOverride string, skipInitialSync, httpBestEffort, disableTracesDB bool, profile string) error {
+func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpOverride string, skipInitialSync, httpBestEffort, disableTracesDB bool, profile string, otlpCfg daemon.OTLPConfig) error {
 	reg, err := config.LoadRegistry(registryPath)
 	if err != nil {
 		return err
@@ -350,10 +350,10 @@ func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpO
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
-	md, err := daemon.NewMultiWithRegistry(registryPath, reg, resolved, sockPath, httpAddr, daemon.Options{
+	md, err := daemon.NewMultiWithRegistryOTLP(registryPath, reg, resolved, sockPath, httpAddr, daemon.Options{
 		Logf:            log.Printf,
 		DisableTracesDB: disableTracesDB,
-	})
+	}, otlpCfg)
 	if err != nil {
 		return err
 	}

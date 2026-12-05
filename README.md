@@ -347,6 +347,22 @@ treedb-repo-mcp daemon --repo /path/to/repo --http 127.0.0.1:7337 --enable-es-co
 - **Supported Query DSL:** `match_all`, `match`, `multi_match`, `simple_query_string` (`+`, `|`, `-`, `"phrase"`, `"phrase"~N`, `(...)`, `default_operator`, `fields`), `match_phrase` (with `slop`), single-level `bool` (`must`/`should`/`filter`/`must_not` with `term`, `terms`, `range`, `prefix`), `knn` (when embeddings are enabled), `hybrid` (`fusion: "rrf"`) / `rank.rrf`, `from`/`size` (`from + size <= 1000`), `_source`, `fields: ["_passage"]`, and `highlight`.
 - **Fail-closed safety:** `--enable-es-write` fails closed if `--enable-es-compat` is false; `/_bulk` returns HTTP `403` when writes are disabled or when targeting managed collections (`repo_chunks`, `gh_*`, `repo_symbols`, `facts`, `agent_memories`, `doc_*`); unsupported features (`aggs`, `script`, `nested`, `has_child`/`has_parent`, `scroll`, `pit`, `percolate`, nested `bool`, and cluster/mapping admin APIs) return ES-shaped HTTP `400 parsing_exception`.
 
+## Opt-In OTLP/HTTP Observability Receiver (`/v1/traces`, `/v1/logs`, `/v1/metrics`)
+
+Multi-repo daemons can opt into a zero-dependency OTLP/HTTP receiver mounted on `--http` (never shadowing `/mcp`, `/dashboard`, `/api/`, or `/` → `/dashboard`), normalizing OpenTelemetry GenAI (`gen_ai.*`), OpenInference (`llm.*`/`tool.*`/`retriever.*`), and Codex CLI (`codex.*`) spans/logs into the dedicated `traces-db` store:
+
+```bash
+# Enable via CLI flag (or env TREEDB_OTLP_HTTP=1; CLI flag takes precedence)
+treedb-repo-mcp daemon --config ~/.config/treedb-repo-mcp/repos.toml --http 127.0.0.1:7337 \
+  --otlp-http \
+  --otlp-queue-size 4096 \
+  --traces-raw-ttl 14d \
+  --traces-meta-ttl 90d
+```
+
+- **Endpoints:** `POST /v1/traces` and `POST /v1/logs` accept `application/json` and `application/x-protobuf` with optional `Content-Encoding: gzip` (16 MiB decompressed body cap). `POST /v1/metrics` is a deterministic Phase-1 no-op returning `200 OK` `{}` so OTel SDKs sharing one base URL do not fail with `404`.
+- **Backpressure & Retention:** Spans are buffered in a strictly bounded async queue (`--otlp-queue-size`, default `4096`, batched at `256` spans / `250ms`) returning `429 Too Many Requests` when saturated and draining cleanly on daemon shutdown. Two-tier retention strips heavy payloads after `--traces-raw-ttl` (default `14d`) and deletes expired span metadata after `--traces-meta-ttl` (default `90d`).
+
 ## Bundled Agent Skills (Installed Automatically by `treedb-repo-mcp setup`)
 
 Portable agent skills embedded in the binary and stored under `skills/` (compatible with Antigravity, Codex, Claude Code, Cursor, and Pi):
