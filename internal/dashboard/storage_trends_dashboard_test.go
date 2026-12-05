@@ -125,10 +125,40 @@ func TestDashboardStorageHistoryAPIAndHTMLMarkup(t *testing.T) {
 		`total_disk_bytes`,
 		`total_tca_bytes`,
 		`http://www.w3.org/2000/svg`,
+		`id="storageHygieneTable"`,
+		`id="storageHygieneBody"`,
+		`<th>Auto-Compact</th>`,
+		`renderStorageHygieneTable`,
+		`renderAutoCompactBadge`,
+		`background_compaction`,
+		`last_err`,
 	}
 	for _, tok := range requiredTokens {
 		if !strings.Contains(html, tok) {
 			t.Errorf("expected dashboard.html to contain %q", tok)
 		}
+	}
+
+	// 3. Verify /api/schema-health serializes background_compaction for live DBs.
+	shRec := httptest.NewRecorder()
+	h.ServeHTTP(shRec, httptest.NewRequest(http.MethodGet, "/api/schema-health?refresh=1", nil))
+	if shRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/schema-health code=%d body=%s", shRec.Code, shRec.Body.String())
+	}
+	var sh telemetry.SchemaHealthReport
+	if err := json.Unmarshal(shRec.Body.Bytes(), &sh); err != nil {
+		t.Fatalf("unmarshal /api/schema-health: %v", err)
+	}
+	if sh.StorageHygiene == nil || len(sh.StorageHygiene.Databases) == 0 {
+		t.Fatalf("expected non-empty storage_hygiene.databases in /api/schema-health")
+	}
+	foundEnabled := 0
+	for _, db := range sh.StorageHygiene.Databases {
+		if db.BackgroundCompaction != nil && db.BackgroundCompaction.Enabled {
+			foundEnabled++
+		}
+	}
+	if foundEnabled == 0 {
+		t.Fatalf("expected at least one DB with background_compaction.enabled=true in /api/schema-health, got %+v", sh.StorageHygiene.Databases)
 	}
 }

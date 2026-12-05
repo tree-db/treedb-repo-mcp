@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,30 +71,73 @@ type StorageWarning struct {
 	Message    string  `json:"message"`
 }
 
+// BackgroundCompactionStats captures TreeDB background storage compaction
+// worker telemetry exported via backenddb.DB.Stats().
+type BackgroundCompactionStats struct {
+	Enabled         bool   `json:"enabled"`
+	IntervalMS      int64  `json:"interval_ms"`
+	Runs            int64  `json:"runs"`
+	Compactions     int64  `json:"compactions"`
+	LastRunUnix     int64  `json:"last_run_unix,omitempty"`
+	LastCompactUnix int64  `json:"last_compact_unix,omitempty"`
+	LastErr         string `json:"last_err,omitempty"`
+}
+
+// ParseBackgroundCompactionStats parses treedb.bg_storage_compact.* metrics
+// from a TreeDB stats map. It returns nil when treedb.bg_storage_compact.enabled
+// is not present.
+func ParseBackgroundCompactionStats(stats map[string]string) *BackgroundCompactionStats {
+	rawEnabled, ok := stats["treedb.bg_storage_compact.enabled"]
+	if !ok {
+		return nil
+	}
+	out := &BackgroundCompactionStats{
+		Enabled: strings.EqualFold(strings.TrimSpace(rawEnabled), "true"),
+		LastErr: strings.TrimSpace(stats["treedb.bg_storage_compact.last_err"]),
+	}
+	if v, err := strconv.ParseInt(strings.TrimSpace(stats["treedb.bg_storage_compact.interval_ms"]), 10, 64); err == nil {
+		out.IntervalMS = v
+	}
+	if v, err := strconv.ParseInt(strings.TrimSpace(stats["treedb.bg_storage_compact.runs"]), 10, 64); err == nil {
+		out.Runs = v
+	}
+	if v, err := strconv.ParseInt(strings.TrimSpace(stats["treedb.bg_storage_compact.compactions"]), 10, 64); err == nil {
+		out.Compactions = v
+	}
+	if v, err := strconv.ParseInt(strings.TrimSpace(stats["treedb.bg_storage_compact.last_run_unix"]), 10, 64); err == nil {
+		out.LastRunUnix = v
+	}
+	if v, err := strconv.ParseInt(strings.TrimSpace(stats["treedb.bg_storage_compact.last_compact_unix"]), 10, 64); err == nil {
+		out.LastCompactUnix = v
+	}
+	return out
+}
+
 // DBStorageHygiene summarizes on-disk storage breakdown, orphaned directories,
 // column-asset segment health, CompactStoragePlan debt, and warnings for one DB.
 type DBStorageHygiene struct {
-	Target                    string                                             `json:"target"`
-	RootDir                   string                                             `json:"root_dir,omitempty"`
-	DBDir                     string                                             `json:"db_dir"`
-	TotalBytes                int64                                              `json:"total_bytes"`
-	IndexDBBytes              int64                                              `json:"index_db_bytes"`
-	LeafLogBytes              int64                                              `json:"leaf_vlog_bytes"`
-	ValueLogBytes             int64                                              `json:"value_vlog_bytes"`
-	ColumnAssetsBytes         int64                                              `json:"column_assets_bytes"`
-	ColumnAssetSegmentFiles   int                                                `json:"column_asset_segment_files"`
+	Target                       string                                             `json:"target"`
+	RootDir                      string                                             `json:"root_dir,omitempty"`
+	DBDir                        string                                             `json:"db_dir"`
+	TotalBytes                   int64                                              `json:"total_bytes"`
+	IndexDBBytes                 int64                                              `json:"index_db_bytes"`
+	LeafLogBytes                 int64                                              `json:"leaf_vlog_bytes"`
+	ValueLogBytes                int64                                              `json:"value_vlog_bytes"`
+	ColumnAssetsBytes            int64                                              `json:"column_assets_bytes"`
+	ColumnAssetSegmentFiles      int                                                `json:"column_asset_segment_files"`
 	ReclaimableColumnSegments    int                                                `json:"reclaimable_column_segments"`
 	ReclaimableColumnBytes       int64                                              `json:"reclaimable_column_bytes"`
 	UnknownColumnSegments        int                                                `json:"unknown_column_segments,omitempty"`
 	IncompleteColumnReachability int                                                `json:"incomplete_column_reachability,omitempty"`
 	CompactReclaimableBytes      int64                                              `json:"compact_reclaimable_bytes"`
-	CompactBloatRatio         float64                                            `json:"compact_bloat_ratio,omitempty"`
-	LeafPackUnsupported       bool                                               `json:"leaf_pack_unsupported,omitempty"`
-	CompactDebt               backenddb.CompactStorageDebt                       `json:"compact_debt"`
-	TypedStorageDebt          map[string]collections.TypedStorageCompactionStats `json:"typed_storage_debt,omitempty"`
-	OrphanedDirs              []OrphanedDirInfo                                  `json:"orphaned_dirs,omitempty"`
-	Warnings                  []StorageWarning                                   `json:"warnings,omitempty"`
-	Errors                    []string                                           `json:"errors,omitempty"`
+	CompactBloatRatio            float64                                            `json:"compact_bloat_ratio,omitempty"`
+	LeafPackUnsupported          bool                                               `json:"leaf_pack_unsupported,omitempty"`
+	CompactDebt                  backenddb.CompactStorageDebt                       `json:"compact_debt"`
+	TypedStorageDebt             map[string]collections.TypedStorageCompactionStats `json:"typed_storage_debt,omitempty"`
+	BackgroundCompaction         *BackgroundCompactionStats                         `json:"background_compaction,omitempty"`
+	OrphanedDirs                 []OrphanedDirInfo                                  `json:"orphaned_dirs,omitempty"`
+	Warnings                     []StorageWarning                                   `json:"warnings,omitempty"`
+	Errors                       []string                                           `json:"errors,omitempty"`
 }
 
 // StorageHygieneReport aggregates storage hygiene across control-db and all
@@ -431,6 +475,9 @@ func (c *ControlStore) InspectStorageHygiene(ctx context.Context) DBStorageHygie
 	}
 
 	c.mu.RLock()
+	if !c.closed && c.backend != nil && ctx.Err() == nil {
+		out.BackgroundCompaction = ParseBackgroundCompactionStats(c.backend.Stats())
+	}
 	if !c.closed && c.manager != nil && ctx.Err() == nil {
 		plan, err := c.manager.CompactStoragePlan(ctx, collections.CompactStorageOptions{
 			Mode: backenddb.CompactStorageExhaustive,
@@ -519,6 +566,7 @@ func InspectStorageHygieneSnapshot(ctx context.Context, target string, snap stor
 		LeafPackUnsupported:       snap.LeafPackUnsupported,
 		CompactDebt:               snap.CompactDebt,
 		TypedStorageDebt:          snap.TypedStorageDebt,
+		BackgroundCompaction:      ParseBackgroundCompactionStats(snap.BGCompactStats),
 		OrphanedDirs:              orphans,
 	}
 	if snap.ScanError != "" {

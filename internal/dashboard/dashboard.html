@@ -1742,6 +1742,23 @@
     </div>
     <div id="storageSectionCriticalBanner" class="critical-alert-banner hidden" role="alert"></div>
     <div class="trend-grid" id="storageTrendGrid"></div>
+    <div class="table-wrap" style="margin-top:12px">
+      <table id="storageHygieneTable">
+        <thead>
+          <tr>
+            <th>Database</th>
+            <th>Total</th>
+            <th>Index / Leaf / Value / Assets</th>
+            <th>Reclaimable Debt</th>
+            <th>Auto-Compact</th>
+            <th>Warnings</th>
+          </tr>
+        </thead>
+        <tbody id="storageHygieneBody">
+          <tr><td colspan="6" class="muted">Loading storage hygiene…</td></tr>
+        </tbody>
+      </table>
+    </div>
   </section>
 
   <section class="panel" id="schemaPanel">
@@ -3603,6 +3620,76 @@ function renderStorageCriticalAlert(hygiene) {
   populateCriticalAlertBanner(document.getElementById('storageSectionCriticalBanner'), affected, totalUnknown);
 }
 
+function fmtCompactInterval(ms) {
+  const n = Number(ms || 0);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n >= 60000 && n % 60000 === 0) return `${n / 60000}m`;
+  if (n >= 1000 && n % 1000 === 0) return `${n / 1000}s`;
+  return `${n}ms`;
+}
+
+function renderAutoCompactBadge(bg) {
+  if (!bg || typeof bg !== 'object') {
+    return '<span class="muted">—</span>';
+  }
+  const enabled = Boolean(bg.enabled);
+  const runs = Number(bg.runs || 0);
+  const compactions = Number(bg.compactions || 0);
+  const lastErr = String(bg.last_err || '').trim();
+  const intervalLabel = fmtCompactInterval(bg.interval_ms);
+  const lastRunUnix = Number(bg.last_run_unix || 0);
+  const lastCompactUnix = Number(bg.last_compact_unix || 0);
+
+  const tipParts = [];
+  if (intervalLabel) tipParts.push(`interval ${intervalLabel}`);
+  tipParts.push(`${runs} runs / ${compactions} compactions`);
+  if (lastRunUnix > 0) tipParts.push(`last run ${new Date(lastRunUnix * 1000).toLocaleTimeString()}`);
+  if (lastCompactUnix > 0) tipParts.push(`last compact ${new Date(lastCompactUnix * 1000).toLocaleTimeString()}`);
+
+  if (lastErr) {
+    const errTip = `${lastErr}${tipParts.length ? ' (' + tipParts.join(' · ') + ')' : ''}`;
+    return `<span class="badge b-red" title="${esc(errTip)}">err</span>`;
+  }
+  if (enabled) {
+    return `<span class="badge b-green" title="${esc(tipParts.join(' · '))}">on · ${runs}r/${compactions}c</span>`;
+  }
+  return `<span class="badge b-gray" title="${esc(tipParts.join(' · ') || 'background storage compaction disabled')}">off</span>`;
+}
+
+function renderStorageHygieneTable(hygiene) {
+  const tbody = document.getElementById('storageHygieneBody');
+  if (!tbody) return;
+  const dbs = (hygiene && Array.isArray(hygiene.databases)) ? hygiene.databases : [];
+  if (!dbs.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="muted">No databases inspected yet.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = dbs.map(db => {
+    const target = String(db.target || db.db_dir || 'unknown');
+    const breakdown = `${fmtBytes(db.index_db_bytes)} / ${fmtBytes(db.leaf_vlog_bytes)} / ${fmtBytes(db.value_vlog_bytes)} / ${fmtBytes(db.column_assets_bytes)}`;
+    const debtBytes = Number(db.compact_reclaimable_bytes || 0);
+    const bloatRatio = Number(db.compact_bloat_ratio || 0);
+    const debtCell = debtBytes > 0
+      ? `${fmtBytes(debtBytes)}${bloatRatio > 1 ? ` <span class="muted">(${bloatRatio.toFixed(2)}x)</span>` : ''}`
+      : '<span class="muted">0 B</span>';
+    const warnList = Array.isArray(db.warnings) ? db.warnings : [];
+    const hasCrit = warnList.some(w => w && w.severity === 'critical');
+    const warnCell = warnList.length
+      ? `<span class="badge ${hasCrit ? 'b-red' : 'b-amber'}" title="${esc(warnList.map(w => w.message || w.kind).join('\n'))}">${warnList.length} ${hasCrit ? 'critical' : 'warn'}</span>`
+      : '<span class="badge b-green">ok</span>';
+    return `
+      <tr>
+        <td class="mono"><strong>${esc(target)}</strong></td>
+        <td class="mono">${fmtBytes(db.total_bytes)}</td>
+        <td class="mono" style="font-size:11px">${breakdown}</td>
+        <td class="mono">${debtCell}</td>
+        <td class="mono">${renderAutoCompactBadge(db.background_compaction)}</td>
+        <td>${warnCell}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
 function buildSparklineCard(title, samples, valueFn, strokeColor, fillColor, windowDays) {
   const card = document.createElement('div');
   card.className = 'trend-card';
@@ -3755,6 +3842,10 @@ async function loadSchemaHealth(forceRefresh) {
       ? ` · auto-backfilled: ${d.backfilled_indexes.join(', ')}`
       : '';
     const warnings = d.storage_warnings || [];
+    if (d.storage_hygiene) {
+      renderStorageCriticalAlert(d.storage_hygiene);
+      renderStorageHygieneTable(d.storage_hygiene);
+    }
     const scanTs = (d.storage_hygiene && d.storage_hygiene.generated_at) || '';
     const scanNote = scanTs ? ` · Scanned: ${fmtLocalTime(scanTs)} (${relTime(scanTs)})` : '';
     const storageNote = warnings.length
@@ -3972,6 +4063,7 @@ curl -s "${origin}/api/messages/wait?agent_id=my-agent&timeout_sec=25"`;
   renderClientsAndModels(ov.client_breakdown || [], ov.model_breakdown || []);
   renderOCRRuntimePill(data.ocr_runtime);
   renderStorageCriticalAlert(data.storage_hygiene);
+  renderStorageHygieneTable(data.storage_hygiene);
   renderStorageTrends(data.storage_history || []);
 
   if (!standalone) {

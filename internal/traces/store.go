@@ -742,6 +742,7 @@ func (s *TraceStore) InspectStorageHygiene(ctx context.Context) store.StorageHyg
 	if s.closed || s.manager == nil || ctx.Err() != nil {
 		return snap
 	}
+	snap.BGCompactStats = store.ExtractBGCompactStats(s.backend)
 
 	plan, err := s.manager.CompactStoragePlan(ctx, collections.CompactStorageOptions{
 		Mode: backenddb.CompactStorageExhaustive,

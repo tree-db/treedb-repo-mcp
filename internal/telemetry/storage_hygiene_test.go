@@ -364,3 +364,96 @@ func TestInspectStorageHygieneSnapshot_PreservesScanErrorAndPartialSizes(t *test
 		t.Fatalf("expected ScanError propagated into DBStorageHygiene.Errors, got %+v", rep.Errors)
 	}
 }
+
+func TestParseBackgroundCompactionStats(t *testing.T) {
+	// 1. Absent / nil stats map -> nil
+	if got := ParseBackgroundCompactionStats(nil); got != nil {
+		t.Fatalf("expected nil for nil stats map, got %+v", got)
+	}
+	if got := ParseBackgroundCompactionStats(map[string]string{"unrelated.key": "1"}); got != nil {
+		t.Fatalf("expected nil when enabled key is absent, got %+v", got)
+	}
+
+	// 2. Enabled with runs, compactions, and timestamps
+	enabled := ParseBackgroundCompactionStats(map[string]string{
+		"treedb.bg_storage_compact.enabled":           "true",
+		"treedb.bg_storage_compact.interval_ms":       "900000",
+		"treedb.bg_storage_compact.runs":              "12",
+		"treedb.bg_storage_compact.compactions":       "3",
+		"treedb.bg_storage_compact.last_run_unix":     "1765000000",
+		"treedb.bg_storage_compact.last_compact_unix": "1764999100",
+	})
+	if enabled == nil {
+		t.Fatalf("expected non-nil BackgroundCompactionStats")
+	}
+	if !enabled.Enabled || enabled.IntervalMS != 900000 || enabled.Runs != 12 || enabled.Compactions != 3 ||
+		enabled.LastRunUnix != 1765000000 || enabled.LastCompactUnix != 1764999100 || enabled.LastErr != "" {
+		t.Fatalf("unexpected enabled stats: %+v", enabled)
+	}
+
+	// 3. Disabled (e.g. read-only / opt-out)
+	disabled := ParseBackgroundCompactionStats(map[string]string{
+		"treedb.bg_storage_compact.enabled":     "false",
+		"treedb.bg_storage_compact.interval_ms": "0",
+		"treedb.bg_storage_compact.runs":        "0",
+		"treedb.bg_storage_compact.compactions": "0",
+	})
+	if disabled == nil || disabled.Enabled || disabled.IntervalMS != 0 || disabled.LastErr != "" {
+		t.Fatalf("unexpected disabled stats: %+v", disabled)
+	}
+
+	// 4. With last_err
+	withErr := ParseBackgroundCompactionStats(map[string]string{
+		"treedb.bg_storage_compact.enabled":     "true",
+		"treedb.bg_storage_compact.interval_ms": "60000",
+		"treedb.bg_storage_compact.runs":        "4",
+		"treedb.bg_storage_compact.compactions": "1",
+		"treedb.bg_storage_compact.last_err":    "disk full during compact",
+	})
+	if withErr == nil || !withErr.Enabled || withErr.LastErr != "disk full during compact" {
+		t.Fatalf("unexpected error stats: %+v", withErr)
+	}
+}
+
+func TestStorageHygiene_LiveBackgroundCompactionStats(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	cs, err := OpenControlStore(filepath.Join(tmp, "control-db"))
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer cs.Close()
+
+	ctrlRep := cs.InspectStorageHygiene(ctx)
+	if ctrlRep.BackgroundCompaction == nil {
+		t.Fatalf("expected ControlStore.InspectStorageHygiene to populate BackgroundCompaction")
+	}
+	if !ctrlRep.BackgroundCompaction.Enabled {
+		t.Fatalf("expected ControlStore BackgroundCompaction.Enabled=true, got %+v", ctrlRep.BackgroundCompaction)
+	}
+	if ctrlRep.BackgroundCompaction.IntervalMS <= 0 {
+		t.Fatalf("expected ControlStore BackgroundCompaction.IntervalMS > 0, got %+v", ctrlRep.BackgroundCompaction)
+	}
+
+	repoStore, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "repo-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer repoStore.Close()
+
+	repoRep := InspectStoreStorageHygiene(ctx, "org/live", repoStore)
+	if repoRep.BackgroundCompaction == nil {
+		t.Fatalf("expected InspectStoreStorageHygiene to populate BackgroundCompaction")
+	}
+	if !repoRep.BackgroundCompaction.Enabled {
+		t.Fatalf("expected repoStore BackgroundCompaction.Enabled=true, got %+v", repoRep.BackgroundCompaction)
+	}
+	if repoRep.BackgroundCompaction.IntervalMS <= 0 {
+		t.Fatalf("expected repoStore BackgroundCompaction.IntervalMS > 0, got %+v", repoRep.BackgroundCompaction)
+	}
+}

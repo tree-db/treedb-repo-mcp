@@ -2577,6 +2577,27 @@ type StorageHygieneSnapshot struct {
 	CompactPlanError             string                                             `json:"compact_plan_error,omitempty"`
 	ColumnAssetGCError           string                                             `json:"column_asset_gc_error,omitempty"`
 	ScanError                    string                                             `json:"scan_error,omitempty"`
+	BGCompactStats               map[string]string                                  `json:"-"`
+}
+
+// ExtractBGCompactStats extracts treedb.bg_storage_compact.* metrics from a
+// backend TreeDB handle. It returns nil if backend is nil or the keys are absent.
+func ExtractBGCompactStats(backend *backenddb.DB) map[string]string {
+	if backend == nil {
+		return nil
+	}
+	stats := backend.Stats()
+	if _, ok := stats["treedb.bg_storage_compact.enabled"]; !ok {
+		return nil
+	}
+	const prefix = "treedb.bg_storage_compact."
+	out := make(map[string]string, 7)
+	for k, v := range stats {
+		if strings.HasPrefix(k, prefix) {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // InspectStorageHygiene inspects on-disk footprint, dry-run ColumnAssetGC
@@ -2610,6 +2631,7 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 	if s.closed || s.manager == nil || ctx.Err() != nil {
 		return snap
 	}
+	snap.BGCompactStats = ExtractBGCompactStats(s.backend)
 
 	for _, col := range []*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments, s.AgentMemories} {
 		if col == nil || ctx.Err() != nil {
