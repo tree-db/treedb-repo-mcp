@@ -2,6 +2,7 @@ package memory
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/buger/jsonparser"
 
@@ -147,7 +148,8 @@ func decodeRelationInput(data []byte, out *RelationInput, scratch *[]byte) error
 func DecodeRetainInput(data []byte, out *RetainInput) error {
 	*out = RetainInput{}
 	var scratch []byte
-	return jsoncodec.DecodeObjectStrict(data, func(key, val []byte, dt jsonparser.ValueType) error {
+	var contentAlias string
+	if err := jsoncodec.DecodeObjectStrict(data, func(key, val []byte, dt jsonparser.ValueType) error {
 		var err error
 		switch string(key) {
 		case "namespace":
@@ -164,6 +166,8 @@ func DecodeRetainInput(data []byte, out *RetainInput) error {
 			out.Title, err = jsoncodec.String(val, dt, &scratch)
 		case "body":
 			out.Body, err = jsoncodec.String(val, dt, &scratch)
+		case "content":
+			contentAlias, err = jsoncodec.String(val, dt, &scratch)
 		case "tags":
 			out.Tags, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "linked_paths":
@@ -210,7 +214,13 @@ func DecodeRetainInput(data []byte, out *RetainInput) error {
 			out.DedupeMode, err = jsoncodec.String(val, dt, &scratch)
 		}
 		return err
-	})
+	}); err != nil {
+		return err
+	}
+	if strings.TrimSpace(out.Body) == "" && strings.TrimSpace(contentAlias) != "" {
+		out.Body = contentAlias
+	}
+	return nil
 }
 
 // DecodeRecallOptions decodes RecallOptions JSON payload strictly.

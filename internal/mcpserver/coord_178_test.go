@@ -744,3 +744,134 @@ func TestResolveOrBindSessionAgentPreservesExplicitSessionUnderConcurrency(t *te
 		t.Fatalf("expected agy-race bound to %s after concurrent implicit calls, got %+v", canonSess2, actResp.ActiveAgents)
 	}
 }
+
+func TestAgentLeaseRenewAndMemoryRetainContentAliases(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		SocketPath:   filepath.Join(tmp, "multi.sock"),
+		DefaultRepo:  "snissn/demo",
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		Defaults: config.RepoSettings{
+			DisableGitHub: &noGH,
+			DisableWatch:  &noWatch,
+		},
+		Repos: []config.RepoEntry{
+			{
+				Name:    "snissn/demo",
+				Path:    repoDir,
+				DataDir: filepath.Join(tmp, "data", "demo"),
+				Pinned:  true,
+			},
+		},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer md.Close()
+
+	srv, err := mcpserver.NewMultiFromDaemon(md)
+	if err != nil {
+		t.Fatalf("NewMultiFromDaemon: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	call := func(name string, args map[string]any) (string, bool) {
+		t.Helper()
+		b, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": name, "arguments": args},
+		})
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("call %s: %v", name, err)
+		}
+		defer resp.Body.Close()
+		var env struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+			t.Fatalf("decode %s: %v", name, err)
+		}
+		if len(env.Result.Content) == 0 {
+			return "", env.Result.IsError
+		}
+		return env.Result.Content[0].Text, env.Result.IsError
+	}
+
+	// 1. Acquire lease, then renew using action="renew" (alias for "heartbeat") with omitted agent_id.
+	acqText, isErr := call("agent_lease", map[string]any{
+		"action":   "acquire",
+		"repo":     "snissn/demo",
+		"resource": "branch:feat/alias-test",
+		"agent_id": "agy-alias",
+		"ttl_sec":  300,
+	})
+	if isErr {
+		t.Fatalf("acquire failed: %s", acqText)
+	}
+	var acqRes coord.LeaseResult
+	if err := json.Unmarshal([]byte(acqText), &acqRes); err != nil {
+		t.Fatalf("decode acquire: %v", err)
+	}
+	if acqRes.Lease == nil || acqRes.Lease.LeaseID == "" {
+		t.Fatalf("expected lease id, got %+v", acqRes)
+	}
+
+	renewText, isErr := call("agent_lease", map[string]any{
+		"action":   "renew",
+		"lease_id": acqRes.Lease.LeaseID,
+		"ttl_sec":  600,
+	})
+	if isErr {
+		t.Fatalf("action=renew failed: %s", renewText)
+	}
+	var renewRes coord.LeaseResult
+	if err := json.Unmarshal([]byte(renewText), &renewRes); err != nil {
+		t.Fatalf("decode renew: %v", err)
+	}
+	if renewRes.Lease == nil || renewRes.Lease.TTLSec != 600 {
+		t.Fatalf("expected renewed TTLSec=600, got %+v", renewRes.Lease)
+	}
+
+	// 2. memory_retain using content= alias for body=.
+	memText, isErr := call("memory_retain", map[string]any{
+		"repo":    "snissn/demo",
+		"kind":    "fact",
+		"title":   "Alias test",
+		"content": "Retained via content alias",
+	})
+	if isErr {
+		t.Fatalf("memory_retain with content alias failed: %s", memText)
+	}
+	if !strings.Contains(memText, "Retained via content alias") {
+		t.Fatalf("expected body to be populated from content alias, got: %s", memText)
+	}
+}

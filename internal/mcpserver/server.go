@@ -1324,7 +1324,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 				}
 			}
 			return jsonToolResult(res)
-		case "heartbeat":
+		case "heartbeat", "renew":
 			if aid == "" && strings.TrimSpace(params.LeaseID) != "" {
 				if rec, iErr := coordSvc.InspectLeaseByID(ctx, params.LeaseID); iErr == nil && rec != nil {
 					aid = rec.HolderAgentID
