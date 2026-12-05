@@ -68,6 +68,7 @@ type MemoryRecord struct {
 	Confidence         float64           `json:"confidence,omitempty"`
 	Title              string            `json:"title,omitempty"`
 	Body               string            `json:"body"`
+	Observations       []string          `json:"observations,omitempty"`
 	Tags               []string          `json:"tags,omitempty"`
 	TagsText           string            `json:"tags_text,omitempty"`
 	LinkedPaths        []string          `json:"linked_paths,omitempty"`

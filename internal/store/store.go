@@ -1046,6 +1046,20 @@ func smTrigramTextIndexDef() collections.TextIndexDefinition {
 		Fields: []collections.TextIndexField{
 			{Field: "title", Weight: 1.0},
 			{Field: "tags_text", Weight: 1.0},
+			{Field: "observations", Weight: 1.0},
+		},
+	}
+}
+
+func smTrigramLegacyBackfillTextIndexDef() collections.TextIndexDefinition {
+	return collections.TextIndexDefinition{
+		Name:           SMTrigramTextIndexName,
+		Version:        collections.TextIndexVersionV2,
+		Analyzer:       collections.TextAnalyzerTrigram,
+		StorePositions: false,
+		Fields: []collections.TextIndexField{
+			{Field: "title", Weight: 1.0},
+			{Field: "tags_text", Weight: 1.0},
 			{Field: "body", Weight: 1.0},
 		},
 	}
@@ -1649,7 +1663,19 @@ func (s *Store) ensureCollections() error {
 		}
 		if !s.readOnly && s.durabilityProfile != treedb.ProfileCommandWALDurable {
 			if !hasTrigram {
-				if _, _, err := s.AgentMemories.CreateTextIndex(smTrigramTextIndexDef()); err != nil && !errors.Is(err, backenddb.ErrCommandWALRejected) {
+				trigramDef := smTrigramTextIndexDef()
+				hasExistingDocs := false
+				if _, scanErr := s.AgentMemories.ScanDocumentsFunc(1, func(collections.DocumentRecord) (bool, error) {
+					hasExistingDocs = true
+					return false, nil
+				}); scanErr == nil && hasExistingDocs {
+					// Pre-trigram stores may hold legacy server-memory records
+					// whose observations live only in JSON Body. Indexing body
+					// covers both legacy records and new Wave-9 records (which
+					// populate Body with newline-joined observations).
+					trigramDef = smTrigramLegacyBackfillTextIndexDef()
+				}
+				if _, _, err := s.AgentMemories.CreateTextIndex(trigramDef); err != nil && !errors.Is(err, backenddb.ErrCommandWALRejected) {
 					return fmt.Errorf("create %q text index %q: %w", ColAgentMemories, SMTrigramTextIndexName, err)
 				} else if err == nil {
 					hasTrigram = true

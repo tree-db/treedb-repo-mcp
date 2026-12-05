@@ -1,6 +1,39 @@
 package memory
 
-import "testing"
+import (
+	"slices"
+	"testing"
+
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+)
+
+func TestDecodeMemoryRecordObservationsRoundTrip(t *testing.T) {
+	wantObs := []string{"first observation", "with \"quotes\" and\nnewline", "café"}
+	in := MemoryRecord{
+		ID:           "sm_ent_test",
+		Namespace:    "server_memory",
+		Kind:         "fact",
+		Title:        "Alpha",
+		Body:         "first observation\nwith \"quotes\" and\nnewline\ncafé",
+		Observations: wantObs,
+		TagsText:     "Service",
+		Active:       true,
+	}
+	raw, err := jsoncodec.Marshal(&in)
+	if err != nil {
+		t.Fatalf("jsoncodec.Marshal: %v", err)
+	}
+	var got MemoryRecord
+	if err := DecodeMemoryRecord(raw, &got); err != nil {
+		t.Fatalf("DecodeMemoryRecord: %v", err)
+	}
+	if !slices.Equal(got.Observations, wantObs) {
+		t.Fatalf("Observations = %#v, want %#v", got.Observations, wantObs)
+	}
+	if got.Title != in.Title || got.TagsText != in.TagsText || got.Body != in.Body || !got.Active {
+		t.Fatalf("unexpected decoded record: %+v", got)
+	}
+}
 
 func TestDecodeRetainInputContentAlias(t *testing.T) {
 	var in RetainInput

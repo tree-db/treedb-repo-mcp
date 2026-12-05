@@ -1312,10 +1312,6 @@ func encodeSMEntityRecord(id string, ent serverMemoryEntity, version int, create
 	if err := memory.ScanSecrets(scanFields...); err != nil {
 		return nil, err
 	}
-	bodyBytes, err := jsoncodec.Marshal(ent)
-	if err != nil {
-		return nil, fmt.Errorf("encode entity payload: %w", err)
-	}
 	tags := []string{}
 	if ent.EntityType != "" {
 		tags = []string{ent.EntityType}
@@ -1328,7 +1324,8 @@ func encodeSMEntityRecord(id string, ent serverMemoryEntity, version int, create
 		VerificationStatus: "unverified",
 		Confidence:         1.0,
 		Title:              ent.Name,
-		Body:               string(bodyBytes),
+		Body:               strings.Join(ent.Observations, "\n"),
+		Observations:       ent.Observations,
 		Tags:               tags,
 		TagsText:           ent.EntityType,
 		Entities:           []string{ent.Name},
@@ -1381,6 +1378,20 @@ func (s *Server) persistSMEntityLocked(ctx context.Context, id string, ent serve
 }
 
 func decodeSMEntityPayload(rec memory.MemoryRecord) (serverMemoryEntity, bool) {
+	if len(rec.Observations) > 0 || (rec.Title != "" && !strings.HasPrefix(strings.TrimSpace(rec.Body), "{")) {
+		if rec.Title == "" {
+			return serverMemoryEntity{}, false
+		}
+		obs := rec.Observations
+		if obs == nil {
+			obs = []string{}
+		}
+		return serverMemoryEntity{
+			Name:         rec.Title,
+			EntityType:   rec.TagsText,
+			Observations: obs,
+		}, true
+	}
 	var ent serverMemoryEntity
 	var scratch []byte
 	err := jsoncodec.DecodeObject([]byte(rec.Body), func(key, val []byte, dt jsonparser.ValueType) error {

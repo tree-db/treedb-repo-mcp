@@ -32,6 +32,8 @@ func DecodeMemoryRecord(data []byte, rec *MemoryRecord) error {
 			rec.Title, err = jsoncodec.String(val, dt, &scratch)
 		case "body":
 			rec.Body, err = jsoncodec.String(val, dt, &scratch)
+		case "observations":
+			rec.Observations, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "tags":
 			rec.Tags, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "tags_text":

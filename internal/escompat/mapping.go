@@ -523,7 +523,9 @@ func tryIndexedESCustomQuery(
 		totalCount := 0
 		truncated := false
 
-		_, err := col.ScanIndexRange(plan.indexName, plan.opts, func(id []byte) (bool, error) {
+		scanOpts := plan.opts
+		scanOpts.BorrowIDs = true
+		_, err := col.ScanIndexRange(plan.indexName, scanOpts, func(id []byte) (bool, error) {
 			if totalCount >= maxExactCoveredIndexCountCap {
 				truncated = true
 				return false, nil
