@@ -21,6 +21,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
+	"github.com/snissn/treedb-repo-mcp/internal/traces"
 )
 
 func TestDashboardHTMLAndAPIs(t *testing.T) {
@@ -993,5 +994,297 @@ func TestDashboardCorpusStatsOCRRuntimeAndLoopbackMountGuard(t *testing.T) {
 	h.ServeHTTP(ghRec, ghReq)
 	if ghRec.Code == http.StatusForbidden {
 		t.Fatalf("expected GitHub repo registration not to hit 403 loopback guard, got 403 body=%s", ghRec.Body.String())
+	}
+}
+
+func TestDashboard_TraceAPIsAndDisabledFallback(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "mem-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	h := NewStandalone(memory.NewService(st), coordSvc)
+
+	// 1. Disabled-store graceful fallback: 200 OK with enabled=false (never 500).
+	for _, path := range []string{"/api/traces", "/api/traces/rollups", "/api/traces/nonexistent"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("disabled %s: expected 200, got %d body=%s", path, rec.Code, rec.Body.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("disabled %s: invalid JSON: %v", path, err)
+		}
+		if enabled, ok := payload["enabled"].(bool); !ok || enabled {
+			t.Fatalf("disabled %s: expected enabled=false, got %+v", path, payload)
+		}
+	}
+
+	// 2. Method not allowed (405) on non-GET.
+	for _, path := range []string{"/api/traces", "/api/traces/rollups", "/api/traces/tr-1"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, nil))
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("POST %s: expected 405, got %d", path, rec.Code)
+		}
+	}
+
+	// 3. Attach live TraceStore and seed spans.
+	ts, err := traces.OpenTraceStore(filepath.Join(tmp, "traces-db"), traces.TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+	h.SetTraceStore(ts)
+
+	now := time.Now().UTC()
+	if _, err := ts.WriteSpans(context.Background(), []traces.SpanRecord{
+		{
+			TraceID:         "tr-dash-1",
+			SpanID:          "sp-root",
+			SessionID:       "sess-dash-1",
+			AgentID:         "agy-dash",
+			Client:          "agy",
+			Repo:            "snissn/treedb-repo-mcp",
+			OpName:          "agent.turn",
+			Model:           "claude-sonnet-4-6",
+			Status:          "ok",
+			StartNs:         now.Add(-2 * time.Minute).UnixNano(),
+			DurationMs:      150,
+			InputTokens:     800,
+			OutputTokens:    200,
+			CacheReadTokens: 400,
+			CostUSD:         0.012,
+			InputText:       "hello prompt",
+			OutputText:      "hello response",
+		},
+		{
+			TraceID:      "tr-dash-1",
+			SpanID:       "sp-child",
+			ParentSpanID: "sp-root",
+			SessionID:    "sess-dash-1",
+			AgentID:      "agy-dash",
+			Client:       "agy",
+			Repo:         "snissn/treedb-repo-mcp",
+			OpName:       "tool.call",
+			ToolName:     "search_code",
+			Status:       "error",
+			ErrorType:    "timeout",
+			ErrorMessage: "timed out",
+			StartNs:      now.Add(-90 * time.Second).UnixNano(),
+			DurationMs:   300,
+		},
+	}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	// 4. Malformed query params return 400 Bad Request.
+	for _, bad := range []string{
+		"/api/traces?since=not-a-time",
+		"/api/traces?until=bad",
+		"/api/traces?limit=abc",
+		"/api/traces?limit=0",
+		"/api/traces?offset=-1",
+		"/api/traces/rollups?window=999y",
+		"/api/traces/rollups?since=bad",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, bad, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s: expected 400, got %d body=%s", bad, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 5. Exact route precedence: /api/traces/rollups returns rollups (not trace_id="rollups" 404).
+	rollRec := httptest.NewRecorder()
+	h.ServeHTTP(rollRec, httptest.NewRequest(http.MethodGet, "/api/traces/rollups?window=24h", nil))
+	if rollRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/traces/rollups: expected 200, got %d body=%s", rollRec.Code, rollRec.Body.String())
+	}
+	var rollResp struct {
+		Enabled     bool                `json:"enabled"`
+		TotalSpans  int                 `json:"total_spans"`
+		TotalTraces int                 `json:"total_traces"`
+		TopErrors   []traces.ErrorGroup `json:"top_errors"`
+	}
+	if err := json.Unmarshal(rollRec.Body.Bytes(), &rollResp); err != nil {
+		t.Fatalf("decode rollups: %v", err)
+	}
+	if !rollResp.Enabled || rollResp.TotalSpans != 2 || rollResp.TotalTraces != 1 || len(rollResp.TopErrors) != 1 {
+		t.Fatalf("unexpected rollups response: %+v", rollResp)
+	}
+
+	// 6. GET /api/traces returns the seeded trace.
+	listRec := httptest.NewRecorder()
+	h.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/api/traces?agent_id=agy-dash&limit=10", nil))
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/traces: expected 200, got %d body=%s", listRec.Code, listRec.Body.String())
+	}
+	var listResp struct {
+		Enabled bool                  `json:"enabled"`
+		Traces  []traces.TraceSummary `json:"traces"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if !listResp.Enabled || len(listResp.Traces) != 1 || listResp.Traces[0].TraceID != "tr-dash-1" {
+		t.Fatalf("unexpected list response: %+v", listResp)
+	}
+
+	// 7. GET /api/traces/{trace_id} returns nested tree; unknown ID returns 404.
+	treeRec := httptest.NewRecorder()
+	h.ServeHTTP(treeRec, httptest.NewRequest(http.MethodGet, "/api/traces/tr-dash-1", nil))
+	if treeRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/traces/tr-dash-1: expected 200, got %d body=%s", treeRec.Code, treeRec.Body.String())
+	}
+	var treeResp struct {
+		Enabled bool               `json:"enabled"`
+		TraceID string             `json:"trace_id"`
+		Roots   []*traces.SpanNode `json:"roots"`
+	}
+	if err := json.Unmarshal(treeRec.Body.Bytes(), &treeResp); err != nil {
+		t.Fatalf("decode tree: %v", err)
+	}
+	if !treeResp.Enabled || treeResp.TraceID != "tr-dash-1" || len(treeResp.Roots) != 1 || len(treeResp.Roots[0].Children) != 1 {
+		t.Fatalf("unexpected tree response: %+v", treeResp)
+	}
+
+	nfRec := httptest.NewRecorder()
+	h.ServeHTTP(nfRec, httptest.NewRequest(http.MethodGet, "/api/traces/does-not-exist", nil))
+	if nfRec.Code != http.StatusNotFound {
+		t.Fatalf("GET /api/traces/does-not-exist: expected 404, got %d", nfRec.Code)
+	}
+
+	// 8. POST /api/agents/heartbeat with identity fields -> GET /api/agents.
+	hbPayload, _ := json.Marshal(map[string]any{
+		"agent_id":              "agy-identity-test",
+		"session_id":            "sess-ident-99",
+		"repo":                  "snissn/gomap",
+		"active_repo":           "snissn/treedb-repo-mcp",
+		"display_name":          "Stage 0 Trace Explorer",
+		"latest_prompt_preview": "Check API token sk-abcdef1234567890abcdef1234567890",
+		"resume_command":        "agy --resume sess-ident-99",
+		"status":                "working",
+	})
+	hbRec := httptest.NewRecorder()
+	h.ServeHTTP(hbRec, httptest.NewRequest(http.MethodPost, "/api/agents/heartbeat", strings.NewReader(string(hbPayload))))
+	if hbRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/agents/heartbeat: expected 200, got %d body=%s", hbRec.Code, hbRec.Body.String())
+	}
+	agRec := httptest.NewRecorder()
+	h.ServeHTTP(agRec, httptest.NewRequest(http.MethodGet, "/api/agents", nil))
+	if agRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/agents: expected 200, got %d", agRec.Code)
+	}
+	var agPayload struct {
+		Agents []coord.AgentSummary `json:"agents"`
+	}
+	if err := json.Unmarshal(agRec.Body.Bytes(), &agPayload); err != nil {
+		t.Fatalf("decode /api/agents: %v", err)
+	}
+	if len(agPayload.Agents) != 1 {
+		t.Fatalf("expected 1 agent, got %+v", agPayload.Agents)
+	}
+	gotAg := agPayload.Agents[0]
+	if gotAg.DisplayName != "Stage 0 Trace Explorer" ||
+		gotAg.ActiveRepo != "snissn/treedb-repo-mcp" ||
+		gotAg.ResumeCommand != "agy --resume sess-ident-99" ||
+		strings.Contains(gotAg.LatestPromptPreview, "sk-abcdef1234567890abcdef1234567890") {
+		t.Fatalf("unexpected identity fields in /api/agents: %+v", gotAg)
+	}
+
+	// 9. /dashboard HTML contains Trace Explorer & Active Agents identity markers.
+	htmlRec := httptest.NewRecorder()
+	h.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	html := htmlRec.Body.String()
+	for _, marker := range []string{
+		"Trace Explorer",
+		"analyticsTabTraces",
+		"traceWaterfall",
+		"openTracesForAgent",
+		"copyResumeCommand",
+		"display_name",
+		"latest_prompt_preview",
+		"active_repo",
+		"resume_command",
+	} {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("expected %q in /dashboard HTML", marker)
+		}
+	}
+}
+
+func TestDashboardTraceExplorerAndAgentsNoInlineOnclickXSS(t *testing.T) {
+	h := NewStandalone(nil, nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard: expected 200, got %d", rec.Code)
+	}
+	html := rec.Body.String()
+
+	// Ensure Trace Explorer and Active Agents never interpolate untrusted IDs
+	// or commands into inline onclick="..." JS strings.
+	forbidden := []string{
+		`onclick="loadTraceTree(`,
+		`onclick="selectTraceSpan(`,
+		`onclick="openTracesForAgent(`,
+		`onclick="copyResumeCommand(`,
+	}
+	for _, bad := range forbidden {
+		if strings.Contains(html, bad) {
+			t.Fatalf("XSS regression: found inline handler %q in dashboard HTML", bad)
+		}
+	}
+
+	// Verify each dynamic renderer function block has zero inline onclick= attributes.
+	renderers := []struct {
+		start string
+		end   string
+	}{
+		{"function renderAgentCard(", "function groupAgentsWithSubagents("},
+		{"function renderTraceRollups(", "function renderTraceList("},
+		{"function renderTraceList(", "async function loadTraceTree("},
+		{"function renderTraceWaterfall(", "function selectTraceSpan("},
+	}
+	for _, r := range renderers {
+		sIdx := strings.Index(html, r.start)
+		if sIdx < 0 {
+			t.Fatalf("missing renderer %q in dashboard HTML", r.start)
+		}
+		eIdx := strings.Index(html[sIdx:], r.end)
+		if eIdx < 0 {
+			t.Fatalf("missing end marker %q after %q", r.end, r.start)
+		}
+		body := html[sIdx : sIdx+eIdx]
+		if strings.Contains(body, "onclick=") {
+			t.Fatalf("XSS regression: inline onclick= found inside %s", r.start)
+		}
+	}
+
+	// Verify delegated click listener and data-* attributes are wired.
+	for _, required := range []string{
+		`addEventListener('click'`,
+		`data-trace-id="${esc(`,
+		`data-span-id="${esc(`,
+		`data-session-id="${esc(`,
+		`data-resume-cmd="${esc(`,
+	} {
+		if !strings.Contains(html, required) {
+			t.Fatalf("expected delegated data-* wiring %q in dashboard HTML", required)
+		}
 	}
 }

@@ -347,6 +347,14 @@ func DecodeAgentPresenceRecord(data []byte, rec *AgentPresenceRecord) error {
 			rec.SubagentRole, err = jsoncodec.String(val, dt, &scratch)
 		case "subagent_children":
 			rec.SubagentChildren, err = decodeSubagentLinks(val, dt, &scratch)
+		case "display_name":
+			rec.DisplayName, err = jsoncodec.String(val, dt, &scratch)
+		case "latest_prompt_preview":
+			rec.LatestPromptPreview, err = jsoncodec.String(val, dt, &scratch)
+		case "active_repo":
+			rec.ActiveRepo, err = jsoncodec.String(val, dt, &scratch)
+		case "resume_command":
+			rec.ResumeCommand, err = jsoncodec.String(val, dt, &scratch)
 		}
 		return err
 	})
@@ -405,6 +413,14 @@ func DecodeTouchPresenceInput(data []byte, out *TouchPresenceInput) error {
 			out.SubagentRole, err = jsoncodec.String(val, dt, &scratch)
 		case "subagent_children":
 			out.SubagentChildren, err = decodeSubagentLinks(val, dt, &scratch)
+		case "display_name":
+			out.DisplayName, err = jsoncodec.String(val, dt, &scratch)
+		case "latest_prompt_preview":
+			out.LatestPromptPreview, err = jsoncodec.String(val, dt, &scratch)
+		case "active_repo":
+			out.ActiveRepo, err = jsoncodec.String(val, dt, &scratch)
+		case "resume_command":
+			out.ResumeCommand, err = jsoncodec.String(val, dt, &scratch)
 		}
 		return err
 	})

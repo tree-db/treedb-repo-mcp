@@ -831,6 +831,146 @@
     border-color: var(--ink);
     color: #fff;
   }
+  .ac-display-name {
+    font-weight: 700;
+    font-size: 13px;
+    color: var(--ink);
+  }
+  .ac-agent-sub {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    margin-left: 5px;
+  }
+  .ac-prompt-preview {
+    margin: 5px 0 6px;
+    padding: 5px 8px;
+    background: #f8f7f2;
+    border-left: 2px solid var(--blue);
+    border-radius: 3px;
+    font-size: 11.5px;
+    color: #2f2e2a;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .trace-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+    align-items: center;
+  }
+  .trace-filters input, .trace-filters select {
+    font-size: 12px;
+    padding: 4px 7px;
+  }
+  .trace-kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .trace-kpi {
+    background: #fbfaf4;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 7px 9px;
+  }
+  .trace-kpi-label {
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .trace-kpi-val {
+    font-family: var(--mono);
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink);
+    margin-top: 2px;
+  }
+  .trace-split {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  .trace-waterfall {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: #fff;
+    padding: 10px;
+  }
+  .wf-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+  }
+  .wf-row {
+    display: grid;
+    grid-template-columns: minmax(220px, 34%) 1fr 140px;
+    gap: 8px;
+    align-items: center;
+    padding: 4px 6px;
+    border-bottom: 1px solid #f0eee6;
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .wf-row:hover { background: #f8f7f2; }
+  .wf-row.selected { background: #eef3ff; }
+  .wf-label {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .wf-track {
+    position: relative;
+    height: 16px;
+    background: #f4f2ea;
+    border-radius: 3px;
+    overflow: hidden;
+  }
+  .wf-bar {
+    position: absolute;
+    top: 2px;
+    height: 12px;
+    min-width: 3px;
+    border-radius: 2px;
+    background: var(--blue);
+  }
+  .wf-bar.is-error { background: var(--red); }
+  .wf-bar.is-tool { background: var(--green); }
+  .wf-meta {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    text-align: right;
+    white-space: nowrap;
+  }
+  .wf-payload {
+    margin-top: 10px;
+    padding: 8px 10px;
+    background: #fbfaf4;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+  }
+  .wf-payload pre {
+    margin: 4px 0 8px;
+    padding: 6px 8px;
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    font-family: var(--mono);
+    font-size: 11px;
+    max-height: 240px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
   .analytics-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
@@ -1271,6 +1411,7 @@
       <button type="button" class="tab-btn" id="tabBtnFailures" onclick="switchAnalyticsTab('failures')">Failure Groups <span class="badge b-red" id="failureGroupsBadge" style="margin-left:4px;display:none">0</span></button>
       <button type="button" class="tab-btn" id="tabBtnClients" onclick="switchAnalyticsTab('clients')">Clients &amp; Models</button>
       <button type="button" class="tab-btn" id="tabBtnSessions" onclick="switchAnalyticsTab('sessions')">Call-by-Call Sessions</button>
+      <button type="button" class="tab-btn" id="tabBtnTraces" onclick="switchAnalyticsTab('traces')">Trace Explorer</button>
     </div>
 
     <div class="chip-strip" id="toolBreakdownStrip"></div>
@@ -1409,6 +1550,64 @@
         </div>
       </div>
     </div>
+
+    <div id="analyticsTabTraces" class="hidden">
+      <div id="traceDisabledBanner" class="muted hidden" style="padding:10px;background:#fbfaf4;border:1px solid var(--border);border-radius:5px;margin-bottom:10px">
+        Trace Explorer is currently disabled (no <code>traces-db</code> attached on this server).
+      </div>
+      <div class="trace-filters">
+        <input id="trFilterAgent" type="text" placeholder="agent_id" style="width:130px" onkeydown="if(event.key==='Enter')loadTraces()" />
+        <input id="trFilterSession" type="text" placeholder="session_id" style="width:140px" onkeydown="if(event.key==='Enter')loadTraces()" />
+        <input id="trFilterRepo" type="text" placeholder="repo" style="width:140px" onkeydown="if(event.key==='Enter')loadTraces()" />
+        <input id="trFilterClient" type="text" placeholder="client" style="width:95px" onkeydown="if(event.key==='Enter')loadTraces()" />
+        <input id="trFilterModel" type="text" placeholder="model" style="width:130px" onkeydown="if(event.key==='Enter')loadTraces()" />
+        <input id="trFilterTool" type="text" placeholder="tool_name" style="width:110px" onkeydown="if(event.key==='Enter')loadTraces()" />
+        <select id="trFilterStatus" onchange="loadTraces()">
+          <option value="">All Status</option>
+          <option value="ok">ok</option>
+          <option value="error">error</option>
+        </select>
+        <select id="trFilterWindow" onchange="loadTraces()">
+          <option value="1h">1h</option>
+          <option value="24h" selected>24h</option>
+          <option value="7d">7d</option>
+          <option value="30d">30d</option>
+        </select>
+        <input id="trFilterQ" type="text" placeholder="search spans / errors" style="width:160px" onkeydown="if(event.key==='Enter')loadTraces()" />
+        <button type="button" class="sm" onclick="loadTraces()">Search</button>
+        <button type="button" class="sm" onclick="clearTraceFilters()">Clear</button>
+      </div>
+      <div class="trace-kpi-strip" id="traceKpiStrip"></div>
+      <div class="chip-strip" id="traceErrorGroupsStrip"></div>
+      <div class="trace-split">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Trace ID</th>
+                <th>Root Op / Model</th>
+                <th>Agent / Repo</th>
+                <th>Spans</th>
+                <th>Tokens (Cache)</th>
+                <th>Cost</th>
+                <th>Duration</th>
+                <th>Status</th>
+                <th>Start</th>
+              </tr>
+            </thead>
+            <tbody id="tracesBody"></tbody>
+          </table>
+        </div>
+        <div id="traceWaterfall" class="trace-waterfall hidden">
+          <div class="wf-head">
+            <span id="traceWaterfallTitle" class="mono">Trace Waterfall</span>
+            <button type="button" class="sm" onclick="closeTraceWaterfall()">Close</button>
+          </div>
+          <div id="traceWaterfallRows"></div>
+          <div id="traceSpanPayload" class="wf-payload hidden"></div>
+        </div>
+      </div>
+    </div>
   </section>
 
   <section class="panel" id="memoryPanel">
@@ -1544,7 +1743,7 @@ let globalWindow = '24h';
 
 function esc(s) {
   return String(s == null ? '' : s)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function debounce(fn, ms) {
@@ -1977,6 +2176,7 @@ function renderAgentCard(a, kids, showRepoLabel) {
 
   const tags = [];
   if (showRepoLabel && a.repo) tags.push(`<span class="badge b-gray">${esc(a.repo)}</span>`);
+  if (a.active_repo && a.active_repo !== a.repo) tags.push(`<span class="badge b-blue" data-badge="active-repo" title="Active repo (distinct from workspace CWD)">active: ${esc(a.active_repo)}</span>`);
   if (a.status === 'blocked' || a.status === 'failed') tags.push(`<span class="badge b-amber">${esc(a.status.toUpperCase())}</span>`);
   if (a.task_ref) tags.push(`<span class="badge b-blue">${esc(a.task_ref)}</span>`);
   if (a.branch) tags.push(`<span class="ac-branch" title="${esc(a.branch)}">${esc(a.branch)}</span>`);
@@ -2042,21 +2242,34 @@ function renderAgentCard(a, kids, showRepoLabel) {
 
   const metaTitle = [a.host, a.client, a.model, (a.alias_ids && a.alias_ids.length) ? 'aka ' + a.alias_ids.join(', ') : '', a.session_id].filter(Boolean).join(' · ');
   const summaryHTML = renderAgentSummaryHTML(a, parsedSummary);
+  const titleHTML = a.display_name
+    ? `<span class="ac-display-name" title="${esc(metaTitle)}">${esc(a.display_name)}</span><span class="ac-agent-sub">${esc(a.agent_id)}</span>`
+    : `<span class="ac-name" title="${esc(metaTitle)}">${esc(a.agent_id)}</span>`;
+  const promptPreviewHTML = a.latest_prompt_preview
+    ? `<div class="ac-prompt-preview" data-field="latest_prompt_preview" title="Latest prompt preview (redacted)">${esc(a.latest_prompt_preview)}</div>`
+    : '';
+  const resumeCmd = a.resume_command || (a.session_id ? `agy --resume ${a.session_id}` : '');
+  const resumeBtnHTML = resumeCmd
+    ? `<button type="button" class="sm" data-action="copy-resume" data-resume-cmd="${esc(resumeCmd)}" title="${esc(resumeCmd)}">Copy agy --resume</button>`
+    : '';
 
   return `
     <article class="${cardCls}">
       <div class="ac-top">
-        <span class="ac-name" title="${esc(metaTitle)}">${esc(a.agent_id)}</span>
+        <span>${titleHTML}</span>
         <span class="ac-age" title="${esc(a.last_seen_iso || '')}">${relTime(a.last_seen_iso)}</span>
       </div>
       ${tags.length ? `<div class="ac-tags">${tags.join('')}</div>` : ''}
+      ${promptPreviewHTML}
       ${summaryHTML}
       ${liveKidsHTML}
       <div class="ac-foot">
         <span>${footParts.join(' · ') || esc(a.status || '—')}</span>
         <span class="ac-actions">
-          <button class="sm" data-agent="${esc(a.agent_id)}" data-repo="${esc(a.repo || '')}" data-task="${esc(a.task_ref || '')}" data-hint="${esc(pushHint)}" onclick="openQuickPushBtn(this)">Msg</button>
-          <button class="sm" data-agent="${esc(a.agent_id)}" onclick="filterByAgent(this.dataset.agent)">Filter</button>
+          ${resumeBtnHTML}
+          <button type="button" class="sm" data-action="view-traces" data-agent-id="${esc(a.agent_id)}" data-session-id="${esc(a.session_id || '')}">View Traces</button>
+          <button type="button" class="sm" data-action="quick-push" data-agent="${esc(a.agent_id)}" data-repo="${esc(a.repo || '')}" data-task="${esc(a.task_ref || '')}" data-hint="${esc(pushHint)}">Msg</button>
+          <button type="button" class="sm" data-action="filter-agent" data-agent-id="${esc(a.agent_id)}">Filter</button>
         </span>
       </div>
       ${doneKidsHTML}
@@ -2666,6 +2879,7 @@ function switchAnalyticsTab(tab) {
     failures: ['analyticsTabFailures', 'tabBtnFailures'],
     clients: ['analyticsTabClients', 'tabBtnClients'],
     sessions: ['analyticsTabSessions', 'tabBtnSessions'],
+    traces: ['analyticsTabTraces', 'tabBtnTraces'],
   };
   Object.keys(map).forEach(k => {
     const [panelId, btnId] = map[k];
@@ -2673,7 +2887,244 @@ function switchAnalyticsTab(tab) {
     document.getElementById(btnId).classList.toggle('active', k === tab);
   });
   if (tab === 'sessions') loadToolSessions();
+  if (tab === 'traces') loadTraces();
 }
+
+function copyResumeCommand(btn) {
+  const cmd = btn && btn.dataset ? (btn.dataset.resumeCmd || btn.dataset.resume || '') : '';
+  if (!cmd) return;
+  const done = () => {
+    const prev = btn.textContent;
+    btn.textContent = 'Copied!';
+    setTimeout(() => { btn.textContent = prev; }, 1200);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(cmd).then(done).catch(() => {});
+  } else {
+    const ta = document.createElement('textarea');
+    ta.value = cmd;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); done(); } catch (_) {}
+    document.body.removeChild(ta);
+  }
+}
+
+function openTracesForAgent(agentId, sessionId) {
+  const agEl = document.getElementById('trFilterAgent');
+  const sessEl = document.getElementById('trFilterSession');
+  if (sessEl) sessEl.value = sessionId || '';
+  if (agEl) agEl.value = sessionId ? '' : (agentId || '');
+  switchAnalyticsTab('traces');
+  const panel = document.getElementById('analyticsTabTraces');
+  if (panel && panel.scrollIntoView) panel.scrollIntoView({ behavior: 'auto', block: 'start' });
+}
+
+function clearTraceFilters() {
+  ['trFilterAgent', 'trFilterSession', 'trFilterRepo', 'trFilterClient', 'trFilterModel', 'trFilterTool', 'trFilterQ'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+  const st = document.getElementById('trFilterStatus');
+  if (st) st.value = '';
+  const win = document.getElementById('trFilterWindow');
+  if (win) win.value = '24h';
+  loadTraces();
+}
+
+let currentTraceSpanIndex = new Map();
+
+async function loadTraces() {
+  const params = new URLSearchParams();
+  const rParams = new URLSearchParams();
+  const agent = (document.getElementById('trFilterAgent')?.value || '').trim();
+  const session = (document.getElementById('trFilterSession')?.value || '').trim();
+  const repo = (document.getElementById('trFilterRepo')?.value || '').trim();
+  const client = (document.getElementById('trFilterClient')?.value || '').trim();
+  const model = (document.getElementById('trFilterModel')?.value || '').trim();
+  const tool = (document.getElementById('trFilterTool')?.value || '').trim();
+  const status = (document.getElementById('trFilterStatus')?.value || '').trim();
+  const win = (document.getElementById('trFilterWindow')?.value || '24h').trim();
+  const q = (document.getElementById('trFilterQ')?.value || '').trim();
+
+  if (agent) { params.set('agent_id', agent); rParams.set('agent_id', agent); }
+  if (session) { params.set('session_id', session); rParams.set('session_id', session); }
+  if (repo) { params.set('repo', repo); rParams.set('repo', repo); }
+  if (client) { params.set('client', client); rParams.set('client', client); }
+  if (model) { params.set('model', model); rParams.set('model', model); }
+  if (tool) params.set('tool_name', tool);
+  if (status) params.set('status', status);
+  if (win) { params.set('window', win); rParams.set('window', win); }
+  if (q) params.set('q', q);
+
+  try {
+    const [listRes, rollRes] = await Promise.all([
+      fetch('/api/traces?' + params.toString()),
+      fetch('/api/traces/rollups?' + rParams.toString()),
+    ]);
+    const listData = await listRes.json();
+    const rollData = await rollRes.json();
+    const disabled = !listData.enabled;
+    const banner = document.getElementById('traceDisabledBanner');
+    if (banner) banner.classList.toggle('hidden', !disabled);
+    renderTraceRollups(rollData);
+    renderTraceList(listData.traces || [], listData.truncated);
+  } catch (err) {
+    const tbody = document.getElementById('tracesBody');
+    if (tbody) tbody.innerHTML = `<tr><td colspan="9" class="muted">Failed to load traces: ${esc(String(err))}</td></tr>`;
+  }
+}
+
+function renderTraceRollups(r) {
+  const strip = document.getElementById('traceKpiStrip');
+  if (strip) {
+    const totalTok = Number(r.input_tokens || 0) + Number(r.output_tokens || 0) + Number(r.reasoning_tokens || 0);
+    strip.innerHTML = [
+      ['Traces', Number(r.total_traces || 0).toLocaleString()],
+      ['Spans', Number(r.total_spans || 0).toLocaleString() + (r.truncated ? '+' : '')],
+      ['Tokens', fmtTokens(totalTok)],
+      ['Cache Hit %', Number(r.cache_hit_pct || 0).toFixed(1) + '%'],
+      ['Est. Cost', '$' + Number(r.cost_usd || 0).toFixed(4)],
+      ['p50 / p95', `${Math.round(Number(r.p50_latency_ms || 0))} / ${Math.round(Number(r.p95_latency_ms || 0))} ms`],
+      ['Errors', Number(r.error_spans || 0).toLocaleString()],
+    ].map(([k, v]) => `<div class="trace-kpi"><div class="trace-kpi-label">${esc(k)}</div><div class="trace-kpi-val">${esc(v)}</div></div>`).join('');
+  }
+  const errStrip = document.getElementById('traceErrorGroupsStrip');
+  if (errStrip) {
+    const errs = r.top_errors || [];
+    errStrip.innerHTML = errs.map(e =>
+      `<button type="button" class="sm" data-action="open-trace" data-trace-id="${esc(e.sample_trace_id)}" title="${esc(e.sample_message || e.error_type)}"><span class="badge b-red">${esc(e.error_type)}</span> &times;${Number(e.count || 0)}</button>`
+    ).join(' ');
+  }
+}
+
+function renderTraceList(traces, truncated) {
+  const tbody = document.getElementById('tracesBody');
+  if (!tbody) return;
+  if (!traces.length) {
+    tbody.innerHTML = `<tr><td colspan="9" class="muted">No matching traces in this window.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = traces.map(t => {
+    const totTok = Number(t.input_tokens || 0) + Number(t.output_tokens || 0);
+    const cacheStr = Number(t.cache_read_tokens || 0) > 0 ? ` (${fmtTokens(t.cache_read_tokens)} cached)` : '';
+    const stBadge = t.status === 'error' ? `<span class="badge b-red">${esc(t.error_type || 'error')}</span>` : `<span class="badge b-green">ok</span>`;
+    const startISO = t.start_ns ? new Date(Number(t.start_ns) / 1e6).toISOString() : '';
+    return `
+      <tr data-action="open-trace" data-trace-id="${esc(t.trace_id)}" style="cursor:pointer">
+        <td class="mono">${esc(t.trace_id.slice(0, 16))}</td>
+        <td><strong>${esc(t.root_op_name || 'trace')}</strong>${t.model ? `<div class="muted mono" style="font-size:11px">${esc(shortModel(t.model))}</div>` : ''}</td>
+        <td>${esc(t.agent_id || '—')}${t.repo ? `<div class="muted mono" style="font-size:11px">${esc(t.repo)}</div>` : ''}</td>
+        <td class="mono">${Number(t.span_count || 0)}</td>
+        <td class="mono">${fmtTokens(totTok)}${esc(cacheStr)}</td>
+        <td class="mono">$${Number(t.cost_usd || 0).toFixed(4)}</td>
+        <td class="mono">${Number(t.duration_ms || 0)} ms</td>
+        <td>${stBadge}</td>
+        <td class="mono" title="${esc(startISO)}">${startISO ? relTime(startISO) : '—'}</td>
+      </tr>
+    `;
+  }).join('') + (truncated ? `<tr><td colspan="9" class="muted">Scan cap reached (20,000 spans); narrow filters or window for full coverage.</td></tr>` : '');
+}
+
+async function loadTraceTree(traceId) {
+  if (!traceId) return;
+  const box = document.getElementById('traceWaterfall');
+  if (!box) return;
+  box.classList.remove('hidden');
+  document.getElementById('traceWaterfallTitle').textContent = `Loading trace ${traceId}...`;
+  document.getElementById('traceSpanPayload').classList.add('hidden');
+  try {
+    const res = await fetch('/api/traces/' + encodeURIComponent(traceId));
+    if (!res.ok) {
+      document.getElementById('traceWaterfallRows').innerHTML = `<div class="muted">Trace not found (${res.status}).</div>`;
+      return;
+    }
+    const tree = await res.json();
+    renderTraceWaterfall(tree);
+  } catch (err) {
+    document.getElementById('traceWaterfallRows').innerHTML = `<div class="muted">Error loading trace: ${esc(String(err))}</div>`;
+  }
+}
+
+function closeTraceWaterfall() {
+  const box = document.getElementById('traceWaterfall');
+  if (box) box.classList.add('hidden');
+}
+
+function renderTraceWaterfall(tree) {
+  document.getElementById('traceWaterfallTitle').textContent =
+    `Trace ${tree.trace_id} · ${tree.span_count || 0} spans · ${tree.duration_ms || 0} ms · $${Number(tree.cost_usd || 0).toFixed(4)}`;
+  const rows = [];
+  currentTraceSpanIndex = new Map();
+  const baseStart = Number(tree.start_ns || 0);
+  const totalNs = Math.max(Number(tree.end_ns || 0) - baseStart, 1000000);
+
+  function walk(nodes, depth) {
+    (nodes || []).forEach(n => {
+      const sp = n.span || {};
+      currentTraceSpanIndex.set(sp.span_id, sp);
+      const relLeft = Math.max(0, Math.min(100, ((Number(sp.start_ns || baseStart) - baseStart) / totalNs) * 100));
+      const durNs = Math.max(Number(sp.duration_ms || 0) * 1e6, 100000);
+      const widthPct = Math.max(1.5, Math.min(100 - relLeft, (durNs / totalNs) * 100));
+      const barCls = sp.status === 'error' || sp.error_type ? 'wf-bar is-error' : (sp.tool_name ? 'wf-bar is-tool' : 'wf-bar');
+      const label = sp.tool_name ? `${sp.op_name || 'tool'}:${sp.tool_name}` : (sp.op_name || sp.model || sp.span_id);
+      const tok = Number(sp.input_tokens || 0) + Number(sp.output_tokens || 0);
+      const meta = `${Number(sp.duration_ms || 0)}ms${tok > 0 ? ' · ' + fmtTokens(tok) : ''}${Number(sp.cost_usd || 0) > 0 ? ' · $' + Number(sp.cost_usd).toFixed(4) : ''}`;
+      rows.push(`
+        <div class="wf-row" data-action="select-span" data-span-id="${esc(sp.span_id)}">
+          <div class="wf-label" style="padding-left:${depth * 14}px" title="${esc(label)}">${depth > 0 ? '↳ ' : ''}${esc(label)}</div>
+          <div class="wf-track"><div class="${barCls}" style="left:${relLeft.toFixed(2)}%;width:${widthPct.toFixed(2)}%"></div></div>
+          <div class="wf-meta">${esc(meta)}</div>
+        </div>
+      `);
+      walk(n.children, depth + 1);
+    });
+  }
+  walk(tree.roots, 0);
+  document.getElementById('traceWaterfallRows').innerHTML = rows.join('') || '<div class="muted">No spans in trace.</div>';
+}
+
+function selectTraceSpan(spanId) {
+  const sp = currentTraceSpanIndex.get(spanId);
+  const drawer = document.getElementById('traceSpanPayload');
+  if (!sp || !drawer) return;
+  document.querySelectorAll('#traceWaterfallRows .wf-row').forEach(el => {
+    el.classList.toggle('selected', el.dataset.spanId === spanId);
+  });
+  const sections = [];
+  if (sp.error_message) sections.push(`<div><strong>Error (${esc(sp.error_type || 'error')}):</strong><pre>${esc(sp.error_message)}</pre></div>`);
+  if (sp.input_text) sections.push(`<div><strong>Prompt / Input (redacted):</strong><pre>${esc(sp.input_text)}</pre></div>`);
+  if (sp.output_text) sections.push(`<div><strong>Completion / Output (redacted):</strong><pre>${esc(sp.output_text)}</pre></div>`);
+  if (sp.tool_args_json) sections.push(`<div><strong>Tool Args:</strong><pre>${esc(sp.tool_args_json)}</pre></div>`);
+  if (sp.tool_result_text) sections.push(`<div><strong>Tool Result:</strong><pre>${esc(sp.tool_result_text)}</pre></div>`);
+  if (sp.attributes_json) sections.push(`<div><strong>Attributes:</strong><pre>${esc(sp.attributes_json)}</pre></div>`);
+  if (!sections.length) {
+    sections.push(`<div class="muted">${sp.payload_stripped ? 'Payloads stripped (TTL or Scope redaction).' : 'No payload captured on this span.'}</div>`);
+  }
+  drawer.innerHTML = `<div class="mono" style="font-size:11.5px;margin-bottom:6px"><strong>${esc(sp.span_id)}</strong> · ${esc(sp.model || sp.tool_name || sp.op_name || '')} · ${Number(sp.duration_ms || 0)} ms</div>${sections.join('')}`;
+  drawer.classList.remove('hidden');
+}
+
+// Delegated click handler for Active Agents and Trace Explorer dynamic rows/buttons.
+// Keeps untrusted trace/span/session/agent identifiers out of inline JS onclick handlers.
+document.addEventListener('click', (ev) => {
+  const el = ev.target && ev.target.closest ? ev.target.closest('[data-action]') : null;
+  if (!el) return;
+  const action = el.dataset.action;
+  if (action === 'open-trace') {
+    loadTraceTree(el.dataset.traceId || '');
+  } else if (action === 'select-span') {
+    selectTraceSpan(el.dataset.spanId || '');
+  } else if (action === 'view-traces') {
+    openTracesForAgent(el.dataset.agentId || '', el.dataset.sessionId || '');
+  } else if (action === 'copy-resume') {
+    copyResumeCommand(el);
+  } else if (action === 'quick-push') {
+    openQuickPushBtn(el);
+  } else if (action === 'filter-agent') {
+    filterByAgent(el.dataset.agentId || '');
+  }
+});
 
 function fmtTokens(n) {
   const v = Number(n || 0);

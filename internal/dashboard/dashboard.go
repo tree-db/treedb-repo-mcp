@@ -24,6 +24,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
+	"github.com/snissn/treedb-repo-mcp/internal/traces"
 )
 
 //go:embed dashboard.html
@@ -53,11 +54,13 @@ type Handler struct {
 	md              *daemon.MultiDaemon
 	standaloneMem   *memory.Service
 	standaloneCoord *coord.Service
+	traceStore      *traces.TraceStore
+	traceScopeFn    func(*http.Request) *traces.SecurityContext
 
-	hygieneRefreshMu    sync.Mutex
-	hygieneCache        atomic.Pointer[storageHygieneCacheEntry]
-	hygieneGen          atomic.Uint64
-	hygieneTTL          time.Duration
+	hygieneRefreshMu       sync.Mutex
+	hygieneCache           atomic.Pointer[storageHygieneCacheEntry]
+	hygieneGen             atomic.Uint64
+	hygieneTTL             time.Duration
 	hygieneScanTimeout     time.Duration
 	hygieneRetryBackoff    time.Duration
 	hygieneRefreshCount    atomic.Int64 // observability & unit test counter
@@ -85,6 +88,45 @@ func NewStandalone(memSvc *memory.Service, coordSvc *coord.Service) *Handler {
 		hygieneScanTimeout:  defaultStorageHygieneScanTimeout,
 		hygieneRetryBackoff: defaultStorageHygieneRetryBackoff,
 	}
+}
+
+// SetTraceStore attaches an explicit TraceStore to the dashboard handler.
+func (h *Handler) SetTraceStore(ts *traces.TraceStore) {
+	if h == nil {
+		return
+	}
+	h.traceStore = ts
+}
+
+// SetTraceScopeResolver configures an optional Stage 0 RLS SecurityContext
+// resolver for /api/traces* HTTP requests. When nil, queries run unscoped.
+func (h *Handler) SetTraceScopeResolver(fn func(*http.Request) *traces.SecurityContext) {
+	if h == nil {
+		return
+	}
+	h.traceScopeFn = fn
+}
+
+func (h *Handler) traceStoreRef() *traces.TraceStore {
+	if h == nil {
+		return nil
+	}
+	if h.traceStore != nil {
+		return h.traceStore
+	}
+	if h.md != nil {
+		if provider, ok := any(h.md).(interface{ TraceStore() *traces.TraceStore }); ok {
+			return provider.TraceStore()
+		}
+	}
+	return nil
+}
+
+func (h *Handler) traceScopeForRequest(r *http.Request) *traces.SecurityContext {
+	if h == nil || h.traceScopeFn == nil {
+		return nil
+	}
+	return h.traceScopeFn(r)
 }
 
 func (h *Handler) invalidateStorageHygieneCache() {
@@ -630,7 +672,34 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleSchemaHealth(w, r)
 
+	case "/api/traces":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleListTraces(w, r)
+
+	case "/api/traces/rollups":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleTraceRollups(w, r)
+
 	default:
+		if strings.HasPrefix(r.URL.Path, "/api/traces/") {
+			if r.Method != http.MethodGet {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			traceID := strings.TrimPrefix(r.URL.Path, "/api/traces/")
+			if traceID == "" || strings.Contains(traceID, "/") {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid trace_id"})
+				return
+			}
+			h.handleGetTraceTree(w, r, traceID)
+			return
+		}
 		http.NotFound(w, r)
 	}
 }
@@ -2207,4 +2276,251 @@ func (h *Handler) handleSchemaHealth(w http.ResponseWriter, r *http.Request) {
 		rep.Collections = coordSvc.InspectCollections()
 	}
 	writeJSON(w, http.StatusOK, rep)
+}
+
+func parseTraceTimestampParam(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+	if sec, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if sec < 0 {
+			return 0, strconv.ErrRange
+		}
+		return time.Unix(sec, 0).UTC().UnixNano(), nil
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return ts.UTC().UnixNano(), nil
+	}
+	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+		return ts.UTC().UnixNano(), nil
+	}
+	return 0, strconv.ErrSyntax
+}
+
+func parseTraceWindowParam(raw string) (string, time.Duration, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return "24h", 24 * time.Hour, true
+	}
+	switch s {
+	case "1h":
+		return "1h", time.Hour, true
+	case "24h":
+		return "24h", 24 * time.Hour, true
+	case "7d":
+		return "7d", 7 * 24 * time.Hour, true
+	case "30d":
+		return "30d", 30 * 24 * time.Hour, true
+	default:
+		return "", 0, false
+	}
+}
+
+func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	sinceNs, err := parseTraceTimestampParam(q.Get("since"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid since parameter (expected unix seconds or RFC3339)"})
+		return
+	}
+	untilNs, err := parseTraceTimestampParam(q.Get("until"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid until parameter (expected unix seconds or RFC3339)"})
+		return
+	}
+	if winRaw := strings.TrimSpace(q.Get("window")); winRaw != "" {
+		_, winDur, ok := parseTraceWindowParam(winRaw)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid window parameter (expected 1h|24h|7d|30d)"})
+			return
+		}
+		if sinceNs == 0 {
+			sinceNs = time.Now().UTC().Add(-winDur).UnixNano()
+		}
+	}
+	if sinceNs > 0 && untilNs > 0 && sinceNs > untilNs {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "since must be <= until"})
+		return
+	}
+
+	limit := traces.DefaultTraceLimit
+	if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
+		n, err := strconv.Atoi(rawLim)
+		if err != nil || n <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid limit parameter"})
+			return
+		}
+		if n > traces.MaxTraceLimit {
+			n = traces.MaxTraceLimit
+		}
+		limit = n
+	}
+
+	offset := 0
+	if rawOff := strings.TrimSpace(q.Get("offset")); rawOff != "" {
+		n, err := strconv.Atoi(rawOff)
+		if err != nil || n < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid offset parameter"})
+			return
+		}
+		offset = n
+	}
+
+	ts := h.traceStoreRef()
+	if ts == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"enabled":       false,
+			"traces":        []traces.TraceSummary{},
+			"total_traces":  0,
+			"scanned_spans": 0,
+			"truncated":     false,
+		})
+		return
+	}
+
+	res, err := ts.ListTraces(r.Context(), traces.ListTracesQuery{
+		AgentID:   strings.TrimSpace(q.Get("agent_id")),
+		SessionID: strings.TrimSpace(q.Get("session_id")),
+		Repo:      h.canonicalRepoFilter(q.Get("repo")),
+		Client:    strings.TrimSpace(q.Get("client")),
+		Model:     strings.TrimSpace(q.Get("model")),
+		ToolName:  strings.TrimSpace(q.Get("tool_name")),
+		Status:    strings.TrimSpace(q.Get("status")),
+		SinceNs:   sinceNs,
+		UntilNs:   untilNs,
+		Query:     strings.TrimSpace(q.Get("q")),
+		Limit:     limit,
+		Offset:    offset,
+		Scope:     h.traceScopeForRequest(r),
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled":       true,
+		"traces":        res.Traces,
+		"total_traces":  res.TotalTraces,
+		"scanned_spans": res.ScannedSpans,
+		"truncated":     res.Truncated,
+	})
+}
+
+func (h *Handler) handleGetTraceTree(w http.ResponseWriter, r *http.Request, traceID string) {
+	ts := h.traceStoreRef()
+	if ts == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"enabled":  false,
+			"trace_id": traceID,
+			"roots":    []*traces.SpanNode{},
+		})
+		return
+	}
+	tree, found, err := ts.GetTraceTree(r.Context(), traceID, h.traceScopeForRequest(r))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if !found || tree == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "trace not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled":             true,
+		"trace_id":            tree.TraceID,
+		"roots":               tree.Roots,
+		"span_count":          tree.SpanCount,
+		"start_ns":            tree.StartNs,
+		"end_ns":              tree.EndNs,
+		"duration_ms":         tree.DurationMs,
+		"input_tokens":        tree.InputTokens,
+		"output_tokens":       tree.OutputTokens,
+		"reasoning_tokens":    tree.ReasoningTokens,
+		"cache_read_tokens":   tree.CacheReadTokens,
+		"cache_create_tokens": tree.CacheCreateTokens,
+		"cost_usd":            tree.CostUSD,
+		"error_count":         tree.ErrorCount,
+		"has_cycles":          tree.HasCycles,
+	})
+}
+
+func (h *Handler) handleTraceRollups(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	winLabel, winDur, ok := parseTraceWindowParam(q.Get("window"))
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid window parameter (expected 1h|24h|7d|30d)"})
+		return
+	}
+	sinceNs, err := parseTraceTimestampParam(q.Get("since"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid since parameter (expected unix seconds or RFC3339)"})
+		return
+	}
+	untilNs, err := parseTraceTimestampParam(q.Get("until"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid until parameter (expected unix seconds or RFC3339)"})
+		return
+	}
+	if sinceNs > 0 && untilNs > 0 && sinceNs > untilNs {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "since must be <= until"})
+		return
+	}
+
+	ts := h.traceStoreRef()
+	if ts == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"enabled":             false,
+			"window":              winLabel,
+			"total_spans":         0,
+			"total_traces":        0,
+			"error_spans":         0,
+			"input_tokens":        0,
+			"output_tokens":       0,
+			"reasoning_tokens":    0,
+			"cache_read_tokens":   0,
+			"cache_create_tokens": 0,
+			"cache_hit_pct":       0,
+			"cost_usd":            0,
+			"p50_latency_ms":      0,
+			"p95_latency_ms":      0,
+			"top_errors":          []traces.ErrorGroup{},
+			"truncated":           false,
+		})
+		return
+	}
+
+	roll, err := ts.ComputeRollups(r.Context(), traces.RollupQuery{
+		Window:    winDur,
+		SinceNs:   sinceNs,
+		UntilNs:   untilNs,
+		Repo:      h.canonicalRepoFilter(q.Get("repo")),
+		Client:    strings.TrimSpace(q.Get("client")),
+		Model:     strings.TrimSpace(q.Get("model")),
+		AgentID:   strings.TrimSpace(q.Get("agent_id")),
+		SessionID: strings.TrimSpace(q.Get("session_id")),
+		Scope:     h.traceScopeForRequest(r),
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled":             true,
+		"window":              winLabel,
+		"total_spans":         roll.TotalSpans,
+		"total_traces":        roll.TotalTraces,
+		"error_spans":         roll.ErrorSpans,
+		"input_tokens":        roll.InputTokens,
+		"output_tokens":       roll.OutputTokens,
+		"reasoning_tokens":    roll.ReasoningTokens,
+		"cache_read_tokens":   roll.CacheReadTokens,
+		"cache_create_tokens": roll.CacheCreateTokens,
+		"cache_hit_pct":       roll.CacheHitPct,
+		"cost_usd":            roll.CostUSD,
+		"p50_latency_ms":      roll.P50LatencyMs,
+		"p95_latency_ms":      roll.P95LatencyMs,
+		"top_errors":          roll.TopErrors,
+		"truncated":           roll.Truncated,
+	})
 }

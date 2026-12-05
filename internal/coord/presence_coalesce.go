@@ -243,6 +243,18 @@ func coalesceAgentsBySession(byAgent map[string]*AgentSummary) []*AgentSummary {
 			if merged.SubagentRole == "" && m.SubagentRole != "" {
 				merged.SubagentRole = m.SubagentRole
 			}
+			if merged.DisplayName == "" && m.DisplayName != "" {
+				merged.DisplayName = m.DisplayName
+			}
+			if merged.LatestPromptPreview == "" && m.LatestPromptPreview != "" {
+				merged.LatestPromptPreview = m.LatestPromptPreview
+			}
+			if merged.ActiveRepo == "" && m.ActiveRepo != "" {
+				merged.ActiveRepo = m.ActiveRepo
+			}
+			if merged.ResumeCommand == "" && m.ResumeCommand != "" {
+				merged.ResumeCommand = m.ResumeCommand
+			}
 			merged.SubagentChildren = mergeSubagentLinks(merged.SubagentChildren, m.SubagentChildren)
 
 			if m.PushConnected {

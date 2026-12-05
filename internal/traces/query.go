@@ -1,0 +1,1063 @@
+package traces
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/buger/jsonparser"
+	"github.com/snissn/gomap/TreeDB/collections"
+
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+)
+
+const (
+	// DefaultTraceLimit is the default number of traces returned by ListTraces.
+	DefaultTraceLimit = 50
+	// MaxTraceLimit is the hard upper bound on ListTraces.Limit.
+	MaxTraceLimit = 500
+	// DefaultMaxScanSpans is the default deterministic scan cap for ListTraces and ComputeRollups.
+	DefaultMaxScanSpans = 20000
+	// DefaultRollupWindow is the default lookback window for ComputeRollups when SinceNs is 0.
+	DefaultRollupWindow = 24 * time.Hour
+	// maxTopErrorGroups caps the number of error groups returned by ComputeRollups.
+	maxTopErrorGroups = 10
+)
+
+// SecurityContext defines optional Stage 0 row-level security (RLS) filtering
+// and payload redaction rules enforced at the TraceStore query boundary.
+// When nil (default local/single-user mode), queries run with zero filtering overhead.
+type SecurityContext struct {
+	TenantID       string   `json:"tenant_id,omitempty"`
+	AllowedRepos   []string `json:"allowed_repos,omitempty"`
+	ACLGroups      []string `json:"acl_groups,omitempty"`
+	RedactPayloads bool     `json:"redact_payloads,omitempty"`
+}
+
+// Scope is an ergonomic alias for SecurityContext.
+type Scope = SecurityContext
+
+type compiledScope struct {
+	raw            *SecurityContext
+	tenantID       string
+	allowedRepos   map[string]struct{}
+	aclGroups      map[string]struct{}
+	redactPayloads bool
+}
+
+func compileScope(sc *SecurityContext) *compiledScope {
+	if sc == nil {
+		return nil
+	}
+	cs := &compiledScope{
+		raw:            sc,
+		tenantID:       strings.TrimSpace(sc.TenantID),
+		redactPayloads: sc.RedactPayloads,
+	}
+	if len(sc.AllowedRepos) > 0 {
+		cs.allowedRepos = make(map[string]struct{}, len(sc.AllowedRepos))
+		for _, r := range sc.AllowedRepos {
+			if low := strings.ToLower(strings.TrimSpace(r)); low != "" {
+				cs.allowedRepos[low] = struct{}{}
+			}
+		}
+	}
+	if len(sc.ACLGroups) > 0 {
+		cs.aclGroups = make(map[string]struct{}, len(sc.ACLGroups))
+		for _, g := range sc.ACLGroups {
+			if low := strings.ToLower(strings.TrimSpace(g)); low != "" {
+				cs.aclGroups[low] = struct{}{}
+			}
+		}
+	}
+	return cs
+}
+
+func (cs *compiledScope) allows(rec *SpanRecord) bool {
+	if cs == nil {
+		return true
+	}
+	if cs.tenantID != "" && rec.TenantID != cs.tenantID {
+		return false
+	}
+	if len(cs.allowedRepos) > 0 {
+		if _, ok := cs.allowedRepos[strings.ToLower(strings.TrimSpace(rec.Repo))]; !ok {
+			return false
+		}
+	}
+	if len(cs.aclGroups) > 0 {
+		matched := false
+		for _, g := range rec.ACLGroups {
+			if _, ok := cs.aclGroups[strings.ToLower(strings.TrimSpace(g))]; ok {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func stripSpanPayloads(rec *SpanRecord) {
+	if rec == nil {
+		return
+	}
+	rec.InputText = ""
+	rec.OutputText = ""
+	rec.ToolArgsJSON = ""
+	rec.ToolResultText = ""
+	rec.ErrorMessage = ""
+	rec.AttributesJSON = ""
+	rec.PayloadStripped = true
+}
+
+// ListTracesQuery configures filtered, bounded trace listing.
+type ListTracesQuery struct {
+	AgentID      string
+	SessionID    string
+	Repo         string
+	Client       string
+	Model        string
+	ToolName     string
+	Status       string
+	SinceNs      int64 // inclusive lower bound on start_ns (0 = unbounded)
+	UntilNs      int64 // inclusive upper bound on start_ns (0 = unbounded)
+	Query        string
+	Limit        int // default 50, hard cap 500
+	Offset       int // default 0
+	MaxScanSpans int // default 20,000
+	Scope        *SecurityContext
+}
+
+// TraceSummary aggregates one trace from matched spans for list views.
+type TraceSummary struct {
+	TraceID           string   `json:"trace_id"`
+	RootSpanID        string   `json:"root_span_id,omitempty"`
+	RootOpName        string   `json:"root_op_name,omitempty"`
+	SessionID         string   `json:"session_id,omitempty"`
+	AgentID           string   `json:"agent_id,omitempty"`
+	Client            string   `json:"client,omitempty"`
+	Host              string   `json:"host,omitempty"`
+	Repo              string   `json:"repo,omitempty"`
+	Provider          string   `json:"provider,omitempty"`
+	Model             string   `json:"model,omitempty"`
+	Status            string   `json:"status"`
+	ErrorType         string   `json:"error_type,omitempty"`
+	ErrorCount        int      `json:"error_count,omitempty"`
+	SpanCount         int      `json:"span_count"`
+	StartNs           int64    `json:"start_ns"`
+	LatestStartNs     int64    `json:"latest_start_ns"`
+	DurationMs        int64    `json:"duration_ms"`
+	InputTokens       int64    `json:"input_tokens,omitempty"`
+	OutputTokens      int64    `json:"output_tokens,omitempty"`
+	ReasoningTokens   int64    `json:"reasoning_tokens,omitempty"`
+	CacheReadTokens   int64    `json:"cache_read_tokens,omitempty"`
+	CacheCreateTokens int64    `json:"cache_create_tokens,omitempty"`
+	CostUSD           float64  `json:"cost_usd,omitempty"`
+	Tools             []string `json:"tools,omitempty"`
+}
+
+// ListTracesResult holds paginated trace summaries and scan bounds telemetry.
+type ListTracesResult struct {
+	Traces       []TraceSummary `json:"traces"`
+	TotalTraces  int            `json:"total_traces"`
+	ScannedSpans int            `json:"scanned_spans"`
+	Truncated    bool           `json:"truncated"`
+}
+
+// SpanNode represents one span and its ordered children in a reconstructed trace tree.
+type SpanNode struct {
+	Span     SpanRecord  `json:"span"`
+	Children []*SpanNode `json:"children,omitempty"`
+}
+
+// TraceTree is the full cycle-safe nested span tree for one trace_id.
+type TraceTree struct {
+	TraceID           string      `json:"trace_id"`
+	Roots             []*SpanNode `json:"roots"`
+	SpanCount         int         `json:"span_count"`
+	StartNs           int64       `json:"start_ns"`
+	EndNs             int64       `json:"end_ns"`
+	DurationMs        int64       `json:"duration_ms"`
+	InputTokens       int64       `json:"input_tokens,omitempty"`
+	OutputTokens      int64       `json:"output_tokens,omitempty"`
+	ReasoningTokens   int64       `json:"reasoning_tokens,omitempty"`
+	CacheReadTokens   int64       `json:"cache_read_tokens,omitempty"`
+	CacheCreateTokens int64       `json:"cache_create_tokens,omitempty"`
+	CostUSD           float64     `json:"cost_usd,omitempty"`
+	ErrorCount        int         `json:"error_count,omitempty"`
+	HasCycles         bool        `json:"has_cycles,omitempty"`
+}
+
+// RollupQuery configures trace/span KPI aggregations.
+type RollupQuery struct {
+	Window       time.Duration // default 24h when SinceNs == 0
+	SinceNs      int64         // optional explicit inclusive lower bound
+	UntilNs      int64         // optional explicit inclusive upper bound
+	Repo         string
+	Client       string
+	Model        string
+	AgentID      string
+	SessionID    string
+	MaxScanSpans int // default 20,000
+	Scope        *SecurityContext
+}
+
+// ErrorGroup summarizes recurring span errors in a rollup window.
+type ErrorGroup struct {
+	ErrorType     string `json:"error_type"`
+	Count         int    `json:"count"`
+	SampleTraceID string `json:"sample_trace_id"`
+	SampleMessage string `json:"sample_message,omitempty"`
+}
+
+// TraceRollups holds aggregated KPI metrics over a time window.
+type TraceRollups struct {
+	Window            string       `json:"window,omitempty"`
+	TotalSpans        int          `json:"total_spans"`
+	TotalTraces       int          `json:"total_traces"`
+	ErrorSpans        int          `json:"error_spans"`
+	InputTokens       int64        `json:"input_tokens"`
+	OutputTokens      int64        `json:"output_tokens"`
+	ReasoningTokens   int64        `json:"reasoning_tokens"`
+	CacheReadTokens   int64        `json:"cache_read_tokens"`
+	CacheCreateTokens int64        `json:"cache_create_tokens"`
+	CacheHitPct       float64      `json:"cache_hit_pct"`
+	CostUSD           float64      `json:"cost_usd"`
+	P50LatencyMs      float64      `json:"p50_latency_ms"`
+	P95LatencyMs      float64      `json:"p95_latency_ms"`
+	TopErrors         []ErrorGroup `json:"top_errors"`
+	Truncated         bool         `json:"truncated"`
+}
+
+type spanScanFilter struct {
+	agentID      string
+	sessionID    string
+	repo         string
+	client       string
+	model        string
+	toolName     string
+	status       string
+	sinceNs      int64
+	untilNs      int64
+	queryLower   string
+	maxScanSpans int
+	needPayloads bool
+	scope        *compiledScope
+}
+
+func (f *spanScanFilter) matches(rec *SpanRecord) bool {
+	if !f.scope.allows(rec) {
+		return false
+	}
+	if f.sinceNs > 0 && rec.StartNs < f.sinceNs {
+		return false
+	}
+	if f.untilNs > 0 && rec.StartNs > f.untilNs {
+		return false
+	}
+	if f.agentID != "" && rec.AgentID != f.agentID {
+		return false
+	}
+	if f.sessionID != "" && rec.SessionID != f.sessionID {
+		return false
+	}
+	if f.repo != "" && rec.Repo != f.repo {
+		return false
+	}
+	if f.client != "" && !strings.EqualFold(rec.Client, f.client) {
+		return false
+	}
+	if f.model != "" && rec.Model != f.model {
+		return false
+	}
+	if f.toolName != "" && rec.ToolName != f.toolName {
+		return false
+	}
+	if f.status != "" && !strings.EqualFold(rec.Status, f.status) {
+		return false
+	}
+	if f.queryLower != "" {
+		if !spanMatchesQuery(rec, f.queryLower, f.needPayloads) {
+			return false
+		}
+	}
+	return true
+}
+
+func spanMatchesQuery(rec *SpanRecord, qLow string, includePayloads bool) bool {
+	if containsFold(rec.TraceID, qLow) ||
+		containsFold(rec.SpanID, qLow) ||
+		containsFold(rec.SessionID, qLow) ||
+		containsFold(rec.AgentID, qLow) ||
+		containsFold(rec.Repo, qLow) ||
+		containsFold(rec.OpName, qLow) ||
+		containsFold(rec.Model, qLow) ||
+		containsFold(rec.ToolName, qLow) ||
+		containsFold(rec.ErrorType, qLow) {
+		return true
+	}
+	if !includePayloads {
+		return false
+	}
+	return containsFold(rec.ErrorMessage, qLow) ||
+		containsFold(rec.InputText, qLow) ||
+		containsFold(rec.OutputText, qLow) ||
+		containsFold(rec.ToolArgsJSON, qLow) ||
+		containsFold(rec.ToolResultText, qLow) ||
+		containsFold(rec.AttributesJSON, qLow)
+}
+
+func containsFold(s, needleLower string) bool {
+	if s == "" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(s), needleLower)
+}
+
+// ListTraces queries traces using TreeDB secondary indexes with deterministic
+// bounded span scanning (maxScanSpans), grouping matched spans by trace_id
+// ordered by latest start_ns descending.
+func (s *TraceStore) ListTraces(ctx context.Context, q ListTracesQuery) (ListTracesResult, error) {
+	res := ListTracesResult{Traces: []TraceSummary{}}
+	if s == nil {
+		return res, errors.New("traces: nil TraceStore")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+
+	limit := q.Limit
+	if limit <= 0 {
+		limit = DefaultTraceLimit
+	}
+	if limit > MaxTraceLimit {
+		limit = MaxTraceLimit
+	}
+	offset := q.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	maxScan := q.MaxScanSpans
+	if maxScan <= 0 {
+		maxScan = DefaultMaxScanSpans
+	}
+
+	cs := compileScope(q.Scope)
+	qLow := strings.ToLower(strings.TrimSpace(q.Query))
+	needPayloads := qLow != "" && (cs == nil || !cs.redactPayloads)
+
+	f := spanScanFilter{
+		agentID:      strings.TrimSpace(q.AgentID),
+		sessionID:    strings.TrimSpace(q.SessionID),
+		repo:         strings.TrimSpace(q.Repo),
+		client:       strings.TrimSpace(q.Client),
+		model:        strings.TrimSpace(q.Model),
+		toolName:     strings.TrimSpace(q.ToolName),
+		status:       strings.TrimSpace(q.Status),
+		sinceNs:      q.SinceNs,
+		untilNs:      q.UntilNs,
+		queryLower:   qLow,
+		maxScanSpans: maxScan,
+		needPayloads: needPayloads,
+		scope:        cs,
+	}
+
+	type traceAcc struct {
+		sum      TraceSummary
+		endNs    int64
+		hasRoot  bool
+		toolSeen map[string]struct{}
+	}
+	byTrace := make(map[string]*traceAcc)
+
+	scanned, truncated, err := s.scanFilteredSpans(ctx, f, func(rec *SpanRecord) {
+		acc, ok := byTrace[rec.TraceID]
+		if !ok {
+			acc = &traceAcc{
+				sum: TraceSummary{
+					TraceID:       rec.TraceID,
+					StartNs:       rec.StartNs,
+					LatestStartNs: rec.StartNs,
+					Status:        "ok",
+				},
+				endNs: rec.StartNs + rec.DurationMs*int64(time.Millisecond),
+			}
+			byTrace[rec.TraceID] = acc
+		}
+		acc.sum.SpanCount++
+		if rec.StartNs < acc.sum.StartNs {
+			acc.sum.StartNs = rec.StartNs
+		}
+		if rec.StartNs > acc.sum.LatestStartNs {
+			acc.sum.LatestStartNs = rec.StartNs
+		}
+		spanEnd := rec.StartNs + rec.DurationMs*int64(time.Millisecond)
+		if spanEnd > acc.endNs {
+			acc.endNs = spanEnd
+		}
+		if rec.ParentSpanID == "" && (!acc.hasRoot || rec.StartNs <= acc.sum.StartNs) {
+			acc.hasRoot = true
+			acc.sum.RootSpanID = rec.SpanID
+			acc.sum.RootOpName = rec.OpName
+		} else if acc.sum.RootOpName == "" && rec.OpName != "" {
+			acc.sum.RootOpName = rec.OpName
+		}
+		if acc.sum.SessionID == "" && rec.SessionID != "" {
+			acc.sum.SessionID = rec.SessionID
+		}
+		if acc.sum.AgentID == "" && rec.AgentID != "" {
+			acc.sum.AgentID = rec.AgentID
+		}
+		if acc.sum.Client == "" && rec.Client != "" {
+			acc.sum.Client = rec.Client
+		}
+		if acc.sum.Host == "" && rec.Host != "" {
+			acc.sum.Host = rec.Host
+		}
+		if acc.sum.Repo == "" && rec.Repo != "" {
+			acc.sum.Repo = rec.Repo
+		}
+		if acc.sum.Provider == "" && rec.Provider != "" {
+			acc.sum.Provider = rec.Provider
+		}
+		if acc.sum.Model == "" && rec.Model != "" {
+			acc.sum.Model = rec.Model
+		}
+		if strings.EqualFold(rec.Status, "error") || rec.ErrorType != "" {
+			acc.sum.Status = "error"
+			acc.sum.ErrorCount++
+			if acc.sum.ErrorType == "" && rec.ErrorType != "" {
+				acc.sum.ErrorType = rec.ErrorType
+			}
+		}
+		acc.sum.InputTokens += rec.InputTokens
+		acc.sum.OutputTokens += rec.OutputTokens
+		acc.sum.ReasoningTokens += rec.ReasoningTokens
+		acc.sum.CacheReadTokens += rec.CacheReadTokens
+		acc.sum.CacheCreateTokens += rec.CacheCreateTokens
+		acc.sum.CostUSD += rec.CostUSD
+		if rec.ToolName != "" {
+			if acc.toolSeen == nil {
+				acc.toolSeen = make(map[string]struct{}, 4)
+			}
+			if _, seen := acc.toolSeen[rec.ToolName]; !seen {
+				acc.toolSeen[rec.ToolName] = struct{}{}
+				acc.sum.Tools = append(acc.sum.Tools, rec.ToolName)
+			}
+		}
+	})
+	if err != nil {
+		return res, err
+	}
+
+	all := make([]TraceSummary, 0, len(byTrace))
+	for _, acc := range byTrace {
+		durMs := (acc.endNs - acc.sum.StartNs) / int64(time.Millisecond)
+		if durMs < 0 {
+			durMs = 0
+		}
+		acc.sum.DurationMs = durMs
+		if len(acc.sum.Tools) > 1 {
+			sort.Strings(acc.sum.Tools)
+		}
+		all = append(all, acc.sum)
+	}
+
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].LatestStartNs != all[j].LatestStartNs {
+			return all[i].LatestStartNs > all[j].LatestStartNs
+		}
+		return all[i].TraceID < all[j].TraceID
+	})
+
+	res.TotalTraces = len(all)
+	res.ScannedSpans = scanned
+	res.Truncated = truncated
+	if offset < len(all) {
+		end := min(offset+limit, len(all))
+		res.Traces = all[offset:end]
+	}
+	return res, nil
+}
+
+// GetTraceTree returns the cycle-safe nested span tree for traceID, applying
+// optional Stage 0 RLS Scope filtering and payload redaction.
+func (s *TraceStore) GetTraceTree(ctx context.Context, traceID string, scope *SecurityContext) (*TraceTree, bool, error) {
+	if s == nil {
+		return nil, false, errors.New("traces: nil TraceStore")
+	}
+	spans, err := s.ListByTraceID(ctx, traceID)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(spans) == 0 {
+		return nil, false, nil
+	}
+
+	cs := compileScope(scope)
+	visible := make([]SpanRecord, 0, len(spans))
+	for i := range spans {
+		sp := spans[i]
+		if !cs.allows(&sp) {
+			continue
+		}
+		if cs != nil && cs.redactPayloads {
+			stripSpanPayloads(&sp)
+		}
+		visible = append(visible, sp)
+	}
+	if len(visible) == 0 {
+		return nil, false, nil
+	}
+
+	tree := &TraceTree{
+		TraceID:   visible[0].TraceID,
+		Roots:     make([]*SpanNode, 0, 2),
+		SpanCount: len(visible),
+		StartNs:   visible[0].StartNs,
+		EndNs:     visible[0].StartNs + visible[0].DurationMs*int64(time.Millisecond),
+	}
+
+	nodes := make([]*SpanNode, len(visible))
+	byID := make(map[string]*SpanNode, len(visible))
+	for i := range visible {
+		sp := visible[i]
+		n := &SpanNode{Span: sp}
+		nodes[i] = n
+		if _, dup := byID[sp.SpanID]; !dup {
+			byID[sp.SpanID] = n
+		}
+		if sp.StartNs < tree.StartNs {
+			tree.StartNs = sp.StartNs
+		}
+		if end := sp.StartNs + sp.DurationMs*int64(time.Millisecond); end > tree.EndNs {
+			tree.EndNs = end
+		}
+		tree.InputTokens += sp.InputTokens
+		tree.OutputTokens += sp.OutputTokens
+		tree.ReasoningTokens += sp.ReasoningTokens
+		tree.CacheReadTokens += sp.CacheReadTokens
+		tree.CacheCreateTokens += sp.CacheCreateTokens
+		tree.CostUSD += sp.CostUSD
+		if strings.EqualFold(sp.Status, "error") || sp.ErrorType != "" {
+			tree.ErrorCount++
+		}
+	}
+
+	// Cycle-safe parent/child attachment: track attachedParent pointers so any
+	// edge that would close a cycle is broken by promoting the node to a root.
+	attachedParent := make(map[*SpanNode]*SpanNode, len(nodes))
+	for _, n := range nodes {
+		pid := strings.TrimSpace(n.Span.ParentSpanID)
+		if pid == "" {
+			tree.Roots = append(tree.Roots, n)
+			continue
+		}
+		if pid == n.Span.SpanID {
+			tree.HasCycles = true
+			tree.Roots = append(tree.Roots, n)
+			continue
+		}
+		parent := byID[pid]
+		if parent == nil || parent == n {
+			// Orphan parent (missing or filtered by Scope): promote cleanly to root.
+			tree.Roots = append(tree.Roots, n)
+			continue
+		}
+		// Walk attached ancestors of parent to ensure n is not already an ancestor.
+		createsCycle := false
+		for cur := parent; cur != nil; cur = attachedParent[cur] {
+			if cur == n {
+				createsCycle = true
+				break
+			}
+		}
+		if createsCycle {
+			tree.HasCycles = true
+			tree.Roots = append(tree.Roots, n)
+			continue
+		}
+		attachedParent[n] = parent
+		parent.Children = append(parent.Children, n)
+	}
+
+	sortSpanNodes(tree.Roots)
+	for _, n := range nodes {
+		if len(n.Children) > 1 {
+			sortSpanNodes(n.Children)
+		}
+	}
+
+	durMs := (tree.EndNs - tree.StartNs) / int64(time.Millisecond)
+	if durMs < 0 {
+		durMs = 0
+	}
+	tree.DurationMs = durMs
+	return tree, true, nil
+}
+
+func sortSpanNodes(nodes []*SpanNode) {
+	sort.Slice(nodes, func(i, j int) bool {
+		if nodes[i].Span.StartNs != nodes[j].Span.StartNs {
+			return nodes[i].Span.StartNs < nodes[j].Span.StartNs
+		}
+		return nodes[i].Span.SpanID < nodes[j].Span.SpanID
+	})
+}
+
+// ComputeRollups aggregates token, cache-hit, cost, latency percentile, and top
+// error group KPIs over a bounded window while enforcing Stage 0 RLS Scope.
+func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRollups, error) {
+	res := TraceRollups{TopErrors: []ErrorGroup{}}
+	if s == nil {
+		return res, errors.New("traces: nil TraceStore")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+
+	sinceNs := q.SinceNs
+	if sinceNs == 0 {
+		win := q.Window
+		if win <= 0 {
+			win = DefaultRollupWindow
+		}
+		sinceNs = time.Now().UTC().Add(-win).UnixNano()
+	}
+	maxScan := q.MaxScanSpans
+	if maxScan <= 0 {
+		maxScan = DefaultMaxScanSpans
+	}
+
+	f := spanScanFilter{
+		agentID:      strings.TrimSpace(q.AgentID),
+		sessionID:    strings.TrimSpace(q.SessionID),
+		repo:         strings.TrimSpace(q.Repo),
+		client:       strings.TrimSpace(q.Client),
+		model:        strings.TrimSpace(q.Model),
+		sinceNs:      sinceNs,
+		untilNs:      q.UntilNs,
+		maxScanSpans: maxScan,
+		needPayloads: false, // metadata-only scan: never allocate heavy payload strings
+		scope:        compileScope(q.Scope),
+	}
+
+	traceIDs := make(map[string]struct{})
+	durations := make([]int64, 0, 256)
+	errGroups := make(map[string]*ErrorGroup)
+	var sampleDecErr error
+
+	_, truncated, err := s.scanFilteredSpans(ctx, f, func(rec *SpanRecord) {
+		res.TotalSpans++
+		traceIDs[rec.TraceID] = struct{}{}
+		res.InputTokens += rec.InputTokens
+		res.OutputTokens += rec.OutputTokens
+		res.ReasoningTokens += rec.ReasoningTokens
+		res.CacheReadTokens += rec.CacheReadTokens
+		res.CacheCreateTokens += rec.CacheCreateTokens
+		res.CostUSD += rec.CostUSD
+		if rec.DurationMs >= 0 {
+			durations = append(durations, rec.DurationMs)
+		}
+		if strings.EqualFold(rec.Status, "error") || rec.ErrorType != "" {
+			res.ErrorSpans++
+			et := strings.TrimSpace(rec.ErrorType)
+			if et == "" {
+				et = "error"
+			}
+			g, ok := errGroups[et]
+			if !ok {
+				sampleMsg := rec.ErrorMessage
+				if f.scope != nil && f.scope.redactPayloads {
+					sampleMsg = ""
+				} else if sampleMsg != "" && rec.PayloadEncAlg != "" {
+					if s.opts.PayloadCipher == nil {
+						sampleMsg = ""
+					} else if sampleDecErr == nil {
+						dec, decErr := decryptSpanField(ctx, s.opts.PayloadCipher, rec.TraceID, rec.SpanID, "error_message", sampleMsg)
+						if decErr != nil {
+							sampleDecErr = decErr
+						} else {
+							sampleMsg = dec
+						}
+					}
+				}
+				g = &ErrorGroup{
+					ErrorType:     et,
+					SampleTraceID: rec.TraceID,
+					SampleMessage: sampleMsg,
+				}
+				errGroups[et] = g
+			}
+			g.Count++
+		}
+	})
+	if err != nil {
+		return res, err
+	}
+	if sampleDecErr != nil {
+		return res, sampleDecErr
+	}
+
+	res.TotalTraces = len(traceIDs)
+	res.Truncated = truncated
+
+	if denom := res.InputTokens + res.CacheReadTokens + res.CacheCreateTokens; denom > 0 {
+		pct := float64(res.CacheReadTokens) * 100.0 / float64(denom)
+		res.CacheHitPct = math.Round(pct*10) / 10
+	}
+
+	if len(durations) > 0 {
+		sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
+		res.P50LatencyMs = float64(percentileInt64(durations, 0.50))
+		res.P95LatencyMs = float64(percentileInt64(durations, 0.95))
+	}
+
+	if len(errGroups) > 0 {
+		groups := make([]ErrorGroup, 0, len(errGroups))
+		for _, g := range errGroups {
+			groups = append(groups, *g)
+		}
+		sort.Slice(groups, func(i, j int) bool {
+			if groups[i].Count != groups[j].Count {
+				return groups[i].Count > groups[j].Count
+			}
+			return groups[i].ErrorType < groups[j].ErrorType
+		})
+		if len(groups) > maxTopErrorGroups {
+			groups = groups[:maxTopErrorGroups]
+		}
+		res.TopErrors = groups
+	}
+	return res, nil
+}
+
+func percentileInt64(sorted []int64, p float64) int64 {
+	n := len(sorted)
+	if n == 0 {
+		return 0
+	}
+	idx := int(math.Ceil(p*float64(n))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= n {
+		idx = n - 1
+	}
+	return sorted[idx]
+}
+
+// scanFilteredSpans executes an index-assisted bounded scan of spans in newest-first
+// order, calling visit for each matching SpanRecord up to f.maxScanSpans without
+// materializing unbounded index posting lists or full time-range slices.
+func (s *TraceStore) scanFilteredSpans(ctx context.Context, f spanScanFilter, visit func(*SpanRecord)) (int, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.spansCol == nil {
+		return 0, false, errors.New("traces: store is closed")
+	}
+	if f.sinceNs > 0 && f.untilNs > 0 && f.sinceNs > f.untilNs {
+		return 0, false, nil
+	}
+
+	// 1. Probe selective equality secondary indexes with a strict upper bound
+	// (FindByIndexValueLimit) so large posting lists are never materialized.
+	// Any equality index whose complete posting list fits within maxScanSpans
+	// can drive a direct bounded lookup without scanning start_ns_desc.
+	eqLimit := f.maxScanSpans
+	var completeSets [][][]byte
+	emptyResult := false
+	addEqIdx := func(indexName, val string) error {
+		if val == "" || emptyResult {
+			return nil
+		}
+		ids, more, err := s.spansCol.FindByIndexValueLimit(indexName, val, eqLimit)
+		if err != nil {
+			return fmt.Errorf("traces: index %s: %w", indexName, err)
+		}
+		if len(ids) == 0 {
+			emptyResult = true
+			return nil
+		}
+		if !more {
+			completeSets = append(completeSets, ids)
+		}
+		return nil
+	}
+	// Probe most selective indexes first.
+	if err := addEqIdx("session_id", f.sessionID); err != nil {
+		return 0, false, err
+	}
+	if err := addEqIdx("agent_id", f.agentID); err != nil {
+		return 0, false, err
+	}
+	if err := addEqIdx("tool_name", f.toolName); err != nil {
+		return 0, false, err
+	}
+	if err := addEqIdx("repo", f.repo); err != nil {
+		return 0, false, err
+	}
+	if err := addEqIdx("model", f.model); err != nil {
+		return 0, false, err
+	}
+	if f.scope != nil && f.scope.tenantID != "" {
+		if err := addEqIdx("tenant_id", f.scope.tenantID); err != nil {
+			return 0, false, err
+		}
+	}
+	// Note: status matching is case-insensitive (strings.EqualFold in matches()),
+	// so skip exact-value index probing on "status" to preserve mixed-case queries
+	// (e.g. Status: "ERROR" matching stored "error").
+	if emptyResult {
+		return 0, false, nil
+	}
+
+	if len(completeSets) > 0 {
+		candidateIDs := intersectSpanIDs(completeSets)
+		if len(candidateIDs) == 0 {
+			return 0, false, nil
+		}
+		reader, err := doccodec.NewReader(s.spansCol)
+		if err != nil {
+			return 0, false, err
+		}
+		defer reader.Close()
+
+		var rawBuf, scratch []byte
+		var rec SpanRecord
+		matched := 0
+		for _, id := range candidateIDs {
+			if err := ctx.Err(); err != nil {
+				return matched, false, err
+			}
+			doc, buf, found, err := reader.GetIntoJSON(id, rawBuf)
+			rawBuf = buf
+			if err != nil {
+				return matched, false, err
+			}
+			if !found || len(doc) == 0 {
+				continue
+			}
+			if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
+				return matched, false, err
+			}
+			if !f.matches(&rec) {
+				continue
+			}
+			matched++
+			visit(&rec)
+		}
+		return matched, false, nil
+	}
+
+	// 2. Stream candidate IDs in newest-first order via the descending timestamp
+	// index (`start_ns_desc = math.MaxInt64 - start_ns`) using bounded
+	// ScanIndexRange so we never materialize the full index into a Go slice.
+	maxInspect := f.maxScanSpans * 5
+	if maxInspect < 50 {
+		maxInspect = 50
+	}
+	opts := collections.IndexRangeOptions{
+		Lower: collections.IndexRangeBound{Unbounded: true},
+		Upper: collections.IndexRangeBound{Unbounded: true},
+		Limit: maxInspect,
+	}
+	if f.untilNs > 0 {
+		opts.Lower = collections.IndexRangeBound{Value: startNsDesc(f.untilNs), Inclusive: true}
+	}
+	if f.sinceNs > 0 {
+		opts.Upper = collections.IndexRangeBound{Value: startNsDesc(f.sinceNs), Inclusive: true}
+	}
+
+	reader, err := doccodec.NewReader(s.spansCol)
+	if err != nil {
+		return 0, false, err
+	}
+	defer reader.Close()
+
+	var rawBuf, scratch []byte
+	var rec SpanRecord
+	matched := 0
+	truncated := false
+
+	rangeTruncated, scanErr := s.spansCol.ScanIndexRange("start_ns_desc", opts, func(id []byte) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		doc, buf, found, err := reader.GetIntoJSON(id, rawBuf)
+		rawBuf = buf
+		if err != nil {
+			return false, err
+		}
+		if !found || len(doc) == 0 {
+			return true, nil
+		}
+		if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
+			return false, err
+		}
+		if !f.matches(&rec) {
+			return true, nil
+		}
+		if matched >= f.maxScanSpans {
+			truncated = true
+			return false, nil
+		}
+		matched++
+		visit(&rec)
+		return true, nil
+	})
+	if scanErr != nil {
+		return matched, truncated, fmt.Errorf("traces: scan start_ns_desc: %w", scanErr)
+	}
+	if rangeTruncated {
+		truncated = true
+	}
+	return matched, truncated, nil
+}
+
+func (s *TraceStore) decodeSpanForScan(ctx context.Context, doc []byte, rec *SpanRecord, scratch *[]byte, needPayloads bool) error {
+	if needPayloads {
+		if err := decodeSpanRecordWithScratch(doc, rec, scratch); err != nil {
+			return err
+		}
+		if s.opts.PayloadCipher != nil && rec.PayloadEncAlg != "" {
+			return decryptSpanPayloads(ctx, s.opts.PayloadCipher, rec)
+		}
+		return nil
+	}
+	return decodeSpanMetadataWithScratch(doc, rec, scratch)
+}
+
+// decodeSpanMetadataWithScratch decodes only scalar/metadata fields of a SpanRecord,
+// skipping heavy payload fields (input_text, output_text, tool_args_json,
+// tool_result_text, attributes_json) to avoid allocating payload strings during
+// ListTraces and ComputeRollups scans.
+func decodeSpanMetadataWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) error {
+	*rec = SpanRecord{}
+	return jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "trace_id":
+			rec.TraceID, err = jsoncodec.String(val, dt, scratch)
+		case "span_id":
+			rec.SpanID, err = jsoncodec.String(val, dt, scratch)
+		case "parent_span_id":
+			rec.ParentSpanID, err = jsoncodec.String(val, dt, scratch)
+		case "session_id":
+			rec.SessionID, err = jsoncodec.String(val, dt, scratch)
+		case "agent_id":
+			rec.AgentID, err = jsoncodec.String(val, dt, scratch)
+		case "client":
+			rec.Client, err = jsoncodec.String(val, dt, scratch)
+		case "host":
+			rec.Host, err = jsoncodec.String(val, dt, scratch)
+		case "repo":
+			rec.Repo, err = jsoncodec.String(val, dt, scratch)
+		case "op_name":
+			rec.OpName, err = jsoncodec.String(val, dt, scratch)
+		case "provider":
+			rec.Provider, err = jsoncodec.String(val, dt, scratch)
+		case "model":
+			rec.Model, err = jsoncodec.String(val, dt, scratch)
+		case "tool_name":
+			rec.ToolName, err = jsoncodec.String(val, dt, scratch)
+		case "status":
+			rec.Status, err = jsoncodec.String(val, dt, scratch)
+		case "error_type":
+			rec.ErrorType, err = jsoncodec.String(val, dt, scratch)
+		case "error_message":
+			rec.ErrorMessage, err = jsoncodec.String(val, dt, scratch)
+		case "start_ns":
+			rec.StartNs, err = jsoncodec.Int64(val, dt)
+		case "duration_ms":
+			rec.DurationMs, err = jsoncodec.Int64(val, dt)
+		case "input_tokens":
+			rec.InputTokens, err = jsoncodec.Int64(val, dt)
+		case "output_tokens":
+			rec.OutputTokens, err = jsoncodec.Int64(val, dt)
+		case "reasoning_tokens":
+			rec.ReasoningTokens, err = jsoncodec.Int64(val, dt)
+		case "cache_read_tokens":
+			rec.CacheReadTokens, err = jsoncodec.Int64(val, dt)
+		case "cache_create_tokens":
+			rec.CacheCreateTokens, err = jsoncodec.Int64(val, dt)
+		case "cost_usd":
+			rec.CostUSD, err = jsoncodec.Float64(val, dt)
+		case "payload_truncated":
+			rec.PayloadTruncated, err = jsoncodec.Bool(val, dt)
+		case "payload_stripped":
+			rec.PayloadStripped, err = jsoncodec.Bool(val, dt)
+		case "tenant_id":
+			rec.TenantID, err = jsoncodec.String(val, dt, scratch)
+		case "project_id":
+			rec.ProjectID, err = jsoncodec.String(val, dt, scratch)
+		case "owner_id":
+			rec.OwnerID, err = jsoncodec.String(val, dt, scratch)
+		case "acl_groups":
+			rec.ACLGroups, err = jsoncodec.StringSlice(val, dt, scratch)
+		case "sensitivity":
+			rec.Sensitivity, err = jsoncodec.String(val, dt, scratch)
+		case "payload_enc_alg":
+			rec.PayloadEncAlg, err = jsoncodec.String(val, dt, scratch)
+		case "payload_key_id":
+			rec.PayloadKeyID, err = jsoncodec.String(val, dt, scratch)
+		}
+		return err
+	})
+}
+
+func intersectSpanIDs(sets [][][]byte) [][]byte {
+	if len(sets) == 0 {
+		return nil
+	}
+	if len(sets) == 1 {
+		return sets[0]
+	}
+	smallest := 0
+	for i := 1; i < len(sets); i++ {
+		if len(sets[i]) < len(sets[smallest]) {
+			smallest = i
+		}
+	}
+	if len(sets[smallest]) == 0 {
+		return nil
+	}
+	cur := make(map[string][]byte, len(sets[smallest]))
+	for _, id := range sets[smallest] {
+		cur[string(id)] = id
+	}
+	for i, set := range sets {
+		if i == smallest {
+			continue
+		}
+		next := make(map[string][]byte, min(len(cur), len(set)))
+		for _, id := range set {
+			if prev, ok := cur[string(id)]; ok {
+				next[string(id)] = prev
+			}
+		}
+		cur = next
+		if len(cur) == 0 {
+			return nil
+		}
+	}
+	out := make([][]byte, 0, len(cur))
+	for _, id := range cur {
+		out = append(out, id)
+	}
+	return out
+}

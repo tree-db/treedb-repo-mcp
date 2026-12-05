@@ -144,6 +144,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					rec.PayloadEncAlg = ""
 					rec.PayloadKeyID = ""
 					rec.PayloadStripped = true
+					rec.StartNsDesc = startNsDesc(rec.StartNs)
 
 					raw, err := jsoncodec.Marshal(&rec)
 					if err != nil {

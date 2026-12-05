@@ -39,69 +39,77 @@ const (
 // AgentPresenceRecord is a durable presence record stored in TreeDB's
 // agent_presence collection (keyed by agent_lower).
 type AgentPresenceRecord struct {
-	AgentID          string         `json:"agent_id"`
-	AgentLower       string         `json:"agent_lower"`
-	SessionID        string         `json:"session_id,omitempty"`
-	SessionLower     string         `json:"session_lower,omitempty"`
-	Host             string         `json:"host,omitempty"`
-	Client           string         `json:"client,omitempty"`
-	Model            string         `json:"model,omitempty"`
-	Repo             string         `json:"repo,omitempty"`
-	RepoLower        string         `json:"repo_lower,omitempty"`
-	Branch           string         `json:"branch,omitempty"`
-	TaskRef          string         `json:"task_ref,omitempty"`
-	Status           string         `json:"status"` // online | working | idle | blocked | done | offline
-	Summary          string         `json:"summary,omitempty"`
-	LastTool         string         `json:"last_tool,omitempty"`
-	Capabilities     []string       `json:"capabilities,omitempty"`
-	FirstSeenAt      int64          `json:"first_seen_at"`
-	FirstSeenISO     string         `json:"first_seen_iso"`
-	LastSeenAt       int64          `json:"last_seen_at"`
-	LastSeenISO      string         `json:"last_seen_iso"`
-	CallCount        int64          `json:"call_count"`
-	TurnCount        int64          `json:"turn_count"`
-	TokenInputTotal  int64          `json:"token_input_total,omitempty"`
-	TokenCacheRead   int64          `json:"token_cache_read,omitempty"`
-	TokenCacheWrite  int64          `json:"token_cache_write,omitempty"`
-	TokenOutputTotal int64          `json:"token_output_total,omitempty"`
-	TokenTotal       int64          `json:"token_total,omitempty"`
-	TokenCacheHitPct float64        `json:"token_cache_hit_pct,omitempty"`
-	LLMCalls         int64          `json:"llm_calls,omitempty"`
-	LLMCacheHits     int64          `json:"llm_cache_hits,omitempty"`
-	LLMCacheHitPct   float64        `json:"llm_cache_hit_pct,omitempty"`
-	ParentSessionID  string         `json:"parent_session_id,omitempty"`
-	ParentAgentID    string         `json:"parent_agent_id,omitempty"`
-	SubagentRole     string         `json:"subagent_role,omitempty"`
-	SubagentChildren []SubagentLink `json:"subagent_children,omitempty"`
+	AgentID             string         `json:"agent_id"`
+	AgentLower          string         `json:"agent_lower"`
+	SessionID           string         `json:"session_id,omitempty"`
+	SessionLower        string         `json:"session_lower,omitempty"`
+	Host                string         `json:"host,omitempty"`
+	Client              string         `json:"client,omitempty"`
+	Model               string         `json:"model,omitempty"`
+	Repo                string         `json:"repo,omitempty"`
+	RepoLower           string         `json:"repo_lower,omitempty"`
+	Branch              string         `json:"branch,omitempty"`
+	TaskRef             string         `json:"task_ref,omitempty"`
+	Status              string         `json:"status"` // online | working | idle | blocked | done | offline
+	Summary             string         `json:"summary,omitempty"`
+	LastTool            string         `json:"last_tool,omitempty"`
+	Capabilities        []string       `json:"capabilities,omitempty"`
+	FirstSeenAt         int64          `json:"first_seen_at"`
+	FirstSeenISO        string         `json:"first_seen_iso"`
+	LastSeenAt          int64          `json:"last_seen_at"`
+	LastSeenISO         string         `json:"last_seen_iso"`
+	CallCount           int64          `json:"call_count"`
+	TurnCount           int64          `json:"turn_count"`
+	TokenInputTotal     int64          `json:"token_input_total,omitempty"`
+	TokenCacheRead      int64          `json:"token_cache_read,omitempty"`
+	TokenCacheWrite     int64          `json:"token_cache_write,omitempty"`
+	TokenOutputTotal    int64          `json:"token_output_total,omitempty"`
+	TokenTotal          int64          `json:"token_total,omitempty"`
+	TokenCacheHitPct    float64        `json:"token_cache_hit_pct,omitempty"`
+	LLMCalls            int64          `json:"llm_calls,omitempty"`
+	LLMCacheHits        int64          `json:"llm_cache_hits,omitempty"`
+	LLMCacheHitPct      float64        `json:"llm_cache_hit_pct,omitempty"`
+	ParentSessionID     string         `json:"parent_session_id,omitempty"`
+	ParentAgentID       string         `json:"parent_agent_id,omitempty"`
+	SubagentRole        string         `json:"subagent_role,omitempty"`
+	SubagentChildren    []SubagentLink `json:"subagent_children,omitempty"`
+	DisplayName         string         `json:"display_name,omitempty"`
+	LatestPromptPreview string         `json:"latest_prompt_preview,omitempty"`
+	ActiveRepo          string         `json:"active_repo,omitempty"`
+	ResumeCommand       string         `json:"resume_command,omitempty"`
 }
 
 // TouchPresenceInput updates an agent's presence record (explicit heartbeat or passive tool touch).
 type TouchPresenceInput struct {
-	AgentID          string         `json:"agent_id"`
-	SessionID        string         `json:"session_id,omitempty"`
-	Host             string         `json:"host,omitempty"`
-	Client           string         `json:"client,omitempty"`
-	Model            string         `json:"model,omitempty"`
-	Repo             string         `json:"repo,omitempty"`
-	Branch           string         `json:"branch,omitempty"`
-	TaskRef          string         `json:"task_ref,omitempty"`
-	Status           string         `json:"status,omitempty"`
-	Summary          string         `json:"summary,omitempty"`
-	LastTool         string         `json:"last_tool,omitempty"`
-	Capabilities     []string       `json:"capabilities,omitempty"`
-	TokenInputTotal  int64          `json:"token_input_total,omitempty"`
-	TokenCacheRead   int64          `json:"token_cache_read,omitempty"`
-	TokenCacheWrite  int64          `json:"token_cache_write,omitempty"`
-	TokenOutputTotal int64          `json:"token_output_total,omitempty"`
-	TokenTotal       int64          `json:"token_total,omitempty"`
-	LLMCalls         int64          `json:"llm_calls,omitempty"`
-	LLMCacheHits     int64          `json:"llm_cache_hits,omitempty"`
-	ParentSessionID  string         `json:"parent_session_id,omitempty"`
-	ParentAgentID    string         `json:"parent_agent_id,omitempty"`
-	SubagentRole     string         `json:"subagent_role,omitempty"`
-	SubagentChildren []SubagentLink `json:"subagent_children,omitempty"`
-	IncCalls         bool           `json:"-"`
-	IncTurns         bool           `json:"-"`
+	AgentID             string         `json:"agent_id"`
+	SessionID           string         `json:"session_id,omitempty"`
+	Host                string         `json:"host,omitempty"`
+	Client              string         `json:"client,omitempty"`
+	Model               string         `json:"model,omitempty"`
+	Repo                string         `json:"repo,omitempty"`
+	Branch              string         `json:"branch,omitempty"`
+	TaskRef             string         `json:"task_ref,omitempty"`
+	Status              string         `json:"status,omitempty"`
+	Summary             string         `json:"summary,omitempty"`
+	LastTool            string         `json:"last_tool,omitempty"`
+	Capabilities        []string       `json:"capabilities,omitempty"`
+	TokenInputTotal     int64          `json:"token_input_total,omitempty"`
+	TokenCacheRead      int64          `json:"token_cache_read,omitempty"`
+	TokenCacheWrite     int64          `json:"token_cache_write,omitempty"`
+	TokenOutputTotal    int64          `json:"token_output_total,omitempty"`
+	TokenTotal          int64          `json:"token_total,omitempty"`
+	LLMCalls            int64          `json:"llm_calls,omitempty"`
+	LLMCacheHits        int64          `json:"llm_cache_hits,omitempty"`
+	ParentSessionID     string         `json:"parent_session_id,omitempty"`
+	ParentAgentID       string         `json:"parent_agent_id,omitempty"`
+	SubagentRole        string         `json:"subagent_role,omitempty"`
+	SubagentChildren    []SubagentLink `json:"subagent_children,omitempty"`
+	DisplayName         string         `json:"display_name,omitempty"`
+	LatestPromptPreview string         `json:"latest_prompt_preview,omitempty"`
+	ActiveRepo          string         `json:"active_repo,omitempty"`
+	ResumeCommand       string         `json:"resume_command,omitempty"`
+	IncCalls            bool           `json:"-"`
+	IncTurns            bool           `json:"-"`
 }
 
 // ExternalSessionHint allows callers (such as ControlStore) to merge turn/MCP
@@ -176,6 +184,10 @@ type AgentSummary struct {
 	SubagentCount           int            `json:"subagent_count,omitempty"`
 	ActiveSubagentCount     int            `json:"active_subagent_count,omitempty"`
 	HistoricalSubagentCount int            `json:"historical_subagent_count,omitempty"`
+	DisplayName             string         `json:"display_name,omitempty"`
+	LatestPromptPreview     string         `json:"latest_prompt_preview,omitempty"`
+	ActiveRepo              string         `json:"active_repo,omitempty"`
+	ResumeCommand           string         `json:"resume_command,omitempty"`
 	LastSeenAt              int64          `json:"last_seen_at"`
 	LastSeenISO             string         `json:"last_seen_iso"`
 }
@@ -1692,6 +1704,10 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	prevSession := rec.SessionID
 	prevTask := rec.TaskRef
 	prevSummary := rec.Summary
+	prevDisplayName := rec.DisplayName
+	prevPromptPreview := rec.LatestPromptPreview
+	prevActiveRepo := rec.ActiveRepo
+	prevResumeCommand := rec.ResumeCommand
 
 	if rec.AgentID == "" {
 		rec.AgentID = aid
@@ -1803,6 +1819,27 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	if len(in.SubagentChildren) > 0 {
 		rec.SubagentChildren = mergeSubagentLinks(rec.SubagentChildren, in.SubagentChildren)
 	}
+	if strings.TrimSpace(in.DisplayName) != "" {
+		cleaned, _ := memory.RedactSecrets(in.DisplayName)
+		if v := trimRunes(cleaned, 160); v != "" {
+			rec.DisplayName = v
+		}
+	}
+	if strings.TrimSpace(in.LatestPromptPreview) != "" {
+		cleaned, _ := memory.RedactSecrets(in.LatestPromptPreview)
+		if v := trimRunes(cleaned, 240); v != "" {
+			rec.LatestPromptPreview = v
+		}
+	}
+	if v := trimRunes(s.canonicalizeRepo(in.ActiveRepo), 160); v != "" {
+		rec.ActiveRepo = v
+	}
+	if strings.TrimSpace(in.ResumeCommand) != "" {
+		cleaned, _ := memory.RedactSecrets(in.ResumeCommand)
+		if v := trimRunes(cleaned, 240); v != "" {
+			rec.ResumeCommand = v
+		}
+	}
 	rec.LastSeenAt = nowUnix
 	rec.LastSeenISO = nowISO
 	populatePresenceLowerFields(&rec)
@@ -1812,7 +1849,11 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 		rec.Status != prevStatus ||
 		rec.SessionID != prevSession ||
 		rec.TaskRef != prevTask ||
-		rec.Summary != prevSummary
+		rec.Summary != prevSummary ||
+		rec.DisplayName != prevDisplayName ||
+		rec.LatestPromptPreview != prevPromptPreview ||
+		rec.ActiveRepo != prevActiveRepo ||
+		rec.ResumeCommand != prevResumeCommand
 	dueForPersist := forcePersist || metaChanged || (nowUnix-cached.lastPersisted) >= int64(passivePersistInterval.Seconds())
 
 	persistedAt := cached.lastPersisted
@@ -2536,6 +2577,10 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		a.ParentAgentID = rec.ParentAgentID
 		a.SubagentRole = rec.SubagentRole
 		a.SubagentChildren = mergeSubagentLinks(a.SubagentChildren, rec.SubagentChildren)
+		a.DisplayName = rec.DisplayName
+		a.LatestPromptPreview = rec.LatestPromptPreview
+		a.ActiveRepo = s.canonicalizeRepo(rec.ActiveRepo)
+		a.ResumeCommand = rec.ResumeCommand
 		a.LastSeenAt = rec.LastSeenAt
 		a.LastSeenISO = rec.LastSeenISO
 	}
@@ -2612,6 +2657,18 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			}
 			if len(rec.SubagentChildren) > 0 {
 				a.SubagentChildren = mergeSubagentLinks(a.SubagentChildren, rec.SubagentChildren)
+			}
+			if rec.DisplayName != "" {
+				a.DisplayName = rec.DisplayName
+			}
+			if rec.LatestPromptPreview != "" {
+				a.LatestPromptPreview = rec.LatestPromptPreview
+			}
+			if ar := s.canonicalizeRepo(rec.ActiveRepo); ar != "" {
+				a.ActiveRepo = ar
+			}
+			if rec.ResumeCommand != "" {
+				a.ResumeCommand = rec.ResumeCommand
 			}
 		}
 		if rec.CallCount > a.CallCount {

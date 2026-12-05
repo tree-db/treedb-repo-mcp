@@ -1,6 +1,7 @@
 package traces
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/buger/jsonparser"
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -20,6 +22,8 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
+
+const startNsDescBackfillMarker = ".start_ns_desc_backfilled_v1"
 
 // TraceStore persists denormalized LLM/agent observability spans in a dedicated
 // TreeDB database (traces-db) isolated from control-db and repo stores.
@@ -113,6 +117,7 @@ func (s *TraceStore) ensureCollections() error {
 		{Name: "tool_name", Field: "tool_name", ValueType: collections.IndexValueString},
 		{Name: "status", Field: "status", ValueType: collections.IndexValueString},
 		{Name: "start_ns", Field: "start_ns", ValueType: collections.IndexValueInt64},
+		{Name: "start_ns_desc", Field: "start_ns_desc", ValueType: collections.IndexValueInt64},
 		{Name: "tenant_id", Field: "tenant_id", ValueType: collections.IndexValueString},
 	}
 	meta := &collections.CollectionMeta{
@@ -135,30 +140,152 @@ func (s *TraceStore) ensureCollections() error {
 	if err != nil {
 		return fmt.Errorf("traces: open collection %q: %w", ColSpans, err)
 	}
-	if err := ensureTraceIndexes(col, indexes); err != nil {
+	createdStartNsDesc, err := ensureTraceIndexes(col, indexes)
+	if err != nil {
 		return fmt.Errorf("traces: reconcile indexes: %w", err)
 	}
 	s.spansCol = col
+	if err := s.backfillStartNsDesc(createdStartNsDesc); err != nil {
+		return fmt.Errorf("traces: backfill start_ns_desc: %w", err)
+	}
 	return nil
 }
 
-func ensureTraceIndexes(col *collections.Collection, desired []collections.IndexDefinition) error {
+func ensureTraceIndexes(col *collections.Collection, desired []collections.IndexDefinition) (bool, error) {
 	if col == nil || len(desired) == 0 {
-		return nil
+		return false, nil
 	}
 	existing := make(map[string]struct{}, len(col.MetaView().Indexes))
 	for _, idx := range col.MetaView().Indexes {
 		existing[idx.Name] = struct{}{}
 	}
+	createdStartNsDesc := false
 	for _, idx := range desired {
 		if _, ok := existing[idx.Name]; ok {
 			continue
 		}
 		if _, err := col.CreateIndex(idx); err != nil {
-			return fmt.Errorf("create index %q: %w", idx.Name, err)
+			return createdStartNsDesc, fmt.Errorf("create index %q: %w", idx.Name, err)
+		}
+		if idx.Name == "start_ns_desc" {
+			createdStartNsDesc = true
 		}
 	}
+	return createdStartNsDesc, nil
+}
+
+// backfillStartNsDesc idempotently populates start_ns_desc on legacy span
+// documents created before the descending timestamp index existed. Once a
+// non-empty store is verified/backfilled, a lightweight marker file makes
+// subsequent opens O(1).
+func (s *TraceStore) backfillStartNsDesc(force bool) error {
+	if s == nil || s.spansCol == nil {
+		return nil
+	}
+	markerPath := filepath.Join(s.dir, startNsDescBackfillMarker)
+	if !force {
+		if _, err := os.Stat(markerPath); err == nil {
+			return nil
+		}
+	}
+
+	reader, err := doccodec.NewReader(s.spansCol)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+
+	const pageSize = 256
+	var afterID []byte
+	var scratch []byte
+	var spanRec SpanRecord
+	updIDs := make([][]byte, 0, pageSize)
+	updDocs := make([][]byte, 0, pageSize)
+	scanned := 0
+	updated := 0
+
+	for {
+		var lastID []byte
+		more, err := s.spansCol.ScanDocumentsAfterFunc(afterID, pageSize, func(rec collections.DocumentRecord) (bool, error) {
+			lastID = append(lastID[:0], rec.ID...)
+			scanned++
+			doc, mErr := reader.JSON(rec.Document)
+			if mErr != nil {
+				return false, mErr
+			}
+			needs, nErr := needsStartNsDescBackfill(doc)
+			if nErr != nil {
+				return false, nErr
+			}
+			if !needs {
+				return true, nil
+			}
+			if err := decodeSpanRecordWithScratch(doc, &spanRec, &scratch); err != nil {
+				return false, err
+			}
+			spanRec.StartNsDesc = startNsDesc(spanRec.StartNs)
+			raw, err := jsoncodec.Marshal(&spanRec)
+			if err != nil {
+				return false, err
+			}
+			updIDs = append(updIDs, bytes.Clone(rec.ID))
+			updDocs = append(updDocs, raw)
+			return true, nil
+		})
+		if err != nil {
+			return err
+		}
+		if len(updIDs) > 0 {
+			if _, err := doccodec.UpdateBatchJSON(s.spansCol, updIDs, updDocs); err != nil {
+				return err
+			}
+			updated += len(updIDs)
+			updIDs = updIDs[:0]
+			updDocs = updDocs[:0]
+		}
+		if !more || len(lastID) == 0 {
+			break
+		}
+		afterID = append(afterID[:0], lastID...)
+	}
+
+	if updated > 0 {
+		if err := s.syncDurable(); err != nil {
+			return err
+		}
+	}
+	if scanned > 0 {
+		_ = os.WriteFile(markerPath, []byte("v1\n"), 0o644)
+	}
 	return nil
+}
+
+func needsStartNsDescBackfill(raw []byte) (bool, error) {
+	var startNs, curDesc int64
+	var hasDesc bool
+	err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		switch string(key) {
+		case "start_ns":
+			v, err := jsoncodec.Int64(val, dt)
+			if err != nil {
+				return err
+			}
+			startNs = v
+		case "start_ns_desc":
+			v, err := jsoncodec.Int64(val, dt)
+			if err != nil {
+				return err
+			}
+			curDesc = v
+			hasDesc = true
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	expected := startNsDesc(startNs)
+	return !hasDesc || curDesc != expected, nil
 }
 
 // WriteSpans validates, redacts, optionally encrypts, and persists a batch of
@@ -204,6 +331,7 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 		}
 		sp.TraceID = tid
 		sp.SpanID = sid
+		sp.StartNsDesc = startNsDesc(sp.StartNs)
 
 		if sanitizeSpanPayloads(&sp, s.opts.MaxPayloadBytes) {
 			res.Redacted++

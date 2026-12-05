@@ -173,3 +173,23 @@ func decryptSpanPayloads(ctx context.Context, cipher PayloadCipher, rec *SpanRec
 	}
 	return nil
 }
+
+func decryptSpanField(ctx context.Context, cipher PayloadCipher, traceID, spanID, fieldName, encoded string) (string, error) {
+	if encoded == "" {
+		return "", nil
+	}
+	if cipher == nil {
+		return "", fmt.Errorf("traces: span %s/%s has encrypted %s but no PayloadCipher configured", traceID, spanID, fieldName)
+	}
+	ct, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", fmt.Errorf("traces: decode ciphertext %s: %w", fieldName, err)
+	}
+	var aadBuf [128]byte
+	aad := payloadAAD(aadBuf[:0], traceID, spanID, fieldName)
+	pt, err := cipher.Decrypt(ctx, aad, ct)
+	if err != nil {
+		return "", fmt.Errorf("traces: decrypt %s: %w", fieldName, err)
+	}
+	return string(pt), nil
+}

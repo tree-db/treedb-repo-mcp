@@ -3,6 +3,7 @@ package traces
 import (
 	"context"
 	"errors"
+	"math"
 	"strconv"
 	"time"
 
@@ -83,6 +84,7 @@ type SpanRecord struct {
 	Status            string  `json:"status,omitempty"`
 	ErrorType         string  `json:"error_type,omitempty"`
 	StartNs           int64   `json:"start_ns"`
+	StartNsDesc       int64   `json:"start_ns_desc,omitempty"`
 	DurationMs        int64   `json:"duration_ms,omitempty"`
 	InputTokens       int64   `json:"input_tokens,omitempty"`
 	OutputTokens      int64   `json:"output_tokens,omitempty"`
@@ -139,6 +141,13 @@ type CompactStats struct {
 	BeforeDebt          backenddb.CompactStorageDebt `json:"before_debt"`
 	RemainingDebt       backenddb.CompactStorageDebt `json:"remaining_debt"`
 	DurationMs          int64                        `json:"duration_ms"`
+}
+
+func startNsDesc(startNs int64) int64 {
+	if startNs <= 0 {
+		return math.MaxInt64
+	}
+	return math.MaxInt64 - startNs
 }
 
 // SpanKey builds the unambiguous length-prefixed primary key for a span in the
@@ -199,6 +208,8 @@ func decodeSpanRecordWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) e
 			rec.ErrorType, err = jsoncodec.String(val, dt, scratch)
 		case "start_ns":
 			rec.StartNs, err = jsoncodec.Int64(val, dt)
+		case "start_ns_desc":
+			rec.StartNsDesc, err = jsoncodec.Int64(val, dt)
 		case "duration_ms":
 			rec.DurationMs, err = jsoncodec.Int64(val, dt)
 		case "input_tokens":
