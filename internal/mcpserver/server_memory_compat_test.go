@@ -433,3 +433,74 @@ func TestServerMemoryCompat_ConcurrentRace(t *testing.T) {
 		t.Fatalf("expected 6 entities after concurrent writes, got %d", len(g.Entities))
 	}
 }
+
+func TestServerMemoryCompat_SubstringParity(t *testing.T) {
+	st := openCompatTestStore(t, filepath.Join(t.TempDir(), "sub-db"), false, false)
+	defer st.Close()
+	srv := mcpserver.NewServerMemoryCompat(st, memory.NewService(st))
+	if txt, isErr := callMCPTool(t, srv, "create_entities", map[string]any{
+		"entities": []map[string]any{
+			{"name": "cat", "entityType": "Animal", "observations": []string{"feline"}},
+			{"name": "concatenate", "entityType": "Operation", "observations": []string{"joins strings"}},
+			{"name": "dog", "entityType": "Animal", "observations": []string{"canine"}},
+		},
+	}); isErr {
+		t.Fatalf("create_entities: %s", txt)
+	}
+
+	assertSearchNames := func(query string, want []string) {
+		t.Helper()
+		txt, isErr := callMCPTool(t, srv, "search_nodes", map[string]any{"query": query})
+		if isErr {
+			t.Fatalf("search_nodes(%q): %s", query, txt)
+		}
+		var g testSMGraph
+		if err := json.Unmarshal([]byte(txt), &g); err != nil {
+			t.Fatalf("decode search_nodes(%q): %v", query, err)
+		}
+		if len(g.Entities) != len(want) {
+			t.Fatalf("search_nodes(%q): got %d entities (%+v), want %v", query, len(g.Entities), g.Entities, want)
+		}
+		for i, w := range want {
+			if g.Entities[i].Name != w {
+				t.Fatalf("search_nodes(%q)[%d]: got %q, want %q", query, i, g.Entities[i].Name, w)
+			}
+		}
+	}
+
+	// Exact token + substring match must return BOTH "cat" and "concatenate".
+	assertSearchNames("cat", []string{"cat", "concatenate"})
+	// Short (<3 byte) substring query must also return both.
+	assertSearchNames("ca", []string{"cat", "concatenate", "dog"}) // "canine" contains "ca"
+	// Incremental update via add_observations must be reflected immediately.
+	if txt, isErr := callMCPTool(t, srv, "add_observations", map[string]any{
+		"observations": []map[string]any{
+			{"entityName": "dog", "contents": []string{"chases caterpillar"}},
+		},
+	}); isErr {
+		t.Fatalf("add_observations: %s", txt)
+	}
+	assertSearchNames("cat", []string{"cat", "concatenate", "dog"})
+	// delete_observations removes the match from the index.
+	if txt, isErr := callMCPTool(t, srv, "delete_observations", map[string]any{
+		"deletions": []map[string]any{
+			{"entityName": "dog", "observations": []string{"chases caterpillar"}},
+		},
+	}); isErr {
+		t.Fatalf("delete_observations: %s", txt)
+	}
+	assertSearchNames("cat", []string{"cat", "concatenate"})
+
+	// Unicode, Kelvin-sign ASCII case-folding, & escaped quote queries must match accurately.
+	if txt, isErr := callMCPTool(t, srv, "create_entities", map[string]any{
+		"entities": []map[string]any{
+			{"name": "Café", "entityType": "Place", "observations": []string{`serves "espresso"`}},
+			{"name": "\u212aelvin", "entityType": "Unit", "observations": []string{"temperature"}},
+		},
+	}); isErr {
+		t.Fatalf("create_entities(unicode): %s", txt)
+	}
+	assertSearchNames("café", []string{"Café"})
+	assertSearchNames(`"espresso"`, []string{"Café"})
+	assertSearchNames("kelvin", []string{"\u212aelvin"})
+}
