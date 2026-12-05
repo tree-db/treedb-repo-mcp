@@ -114,14 +114,68 @@ type serverMemoryObservationDeletion struct {
 	Observations []string `json:"observations"`
 }
 
-func serverMemoryEntityID(name string) string {
+func legacyServerMemoryEntityID(name string) string {
 	sum := sha256.Sum256([]byte("ent\x00" + name))
 	return "sm_ent_" + hex.EncodeToString(sum[:12])
 }
 
-func serverMemoryRelationID(from, relType, to string) string {
+func isLowerHex24(s string) bool {
+	if len(s) != 24 {
+		return false
+	}
+	for i := 0; i < 24; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func serverMemoryEntityID(name string) string {
+	if len(name) > 0 && len(name) <= 180 &&
+		strings.IndexByte(name, 0) < 0 &&
+		!strings.HasPrefix(name, "h_") &&
+		!isLowerHex24(name) &&
+		strings.TrimSpace(name) == name {
+		return "sm_ent_" + name
+	}
+	sum := sha256.Sum256([]byte("ent\x00" + name))
+	return "sm_ent_h_" + hex.EncodeToString(sum[:12])
+}
+
+func legacyServerMemoryRelationID(from, relType, to string) string {
 	sum := sha256.Sum256([]byte("rel\x00" + from + "\x00" + relType + "\x00" + to))
 	return "sm_rel_" + hex.EncodeToString(sum[:12])
+}
+
+func serverMemoryRelationID(from, relType, to string) string {
+	if len(from)+len(relType)+len(to) <= 220 &&
+		!strings.ContainsAny(from, "\x00\x1f") &&
+		!strings.ContainsAny(relType, "\x00\x1f") &&
+		!strings.ContainsAny(to, "\x00\x1f") &&
+		!strings.HasPrefix(from, "h_") &&
+		strings.TrimSpace(to) == to {
+		return "sm_rel_" + from + "\x1f" + relType + "\x1f" + to
+	}
+	sum := sha256.Sum256([]byte("rel\x00" + from + "\x00" + relType + "\x00" + to))
+	return "sm_rel_h_" + hex.EncodeToString(sum[:12])
+}
+
+type sortedSMBatch struct {
+	ids        [][]byte
+	docs       [][]byte
+	embedTexts [][]byte
+}
+
+func (b sortedSMBatch) Len() int           { return len(b.ids) }
+func (b sortedSMBatch) Less(i, j int) bool { return bytes.Compare(b.ids[i], b.ids[j]) < 0 }
+func (b sortedSMBatch) Swap(i, j int) {
+	b.ids[i], b.ids[j] = b.ids[j], b.ids[i]
+	b.docs[i], b.docs[j] = b.docs[j], b.docs[i]
+	if len(b.embedTexts) > 0 {
+		b.embedTexts[i], b.embedTexts[j] = b.embedTexts[j], b.embedTexts[i]
+	}
 }
 
 func dedupeStringsPreserveOrder(in []string) []string {
@@ -370,11 +424,13 @@ func (s *Server) handleSMCreateEntities(ctx context.Context, args jsoncodec.RawM
 		embedTexts = make([][]byte, 0, len(entities))
 	}
 	type entityCandidate struct {
-		ent serverMemoryEntity
-		id  string
+		ent        serverMemoryEntity
+		id         string
+		naturalIdx int
+		legacyIdx  int
 	}
 	candidates := make([]entityCandidate, 0, len(entities))
-	candidateIDs := make([][]byte, 0, len(entities))
+	candidateIDs := make([][]byte, 0, len(entities)*2)
 	seen := make(map[string]struct{}, len(entities))
 
 	for _, ent := range entities {
@@ -386,8 +442,19 @@ func (s *Server) handleSMCreateEntities(ctx context.Context, args jsoncodec.RawM
 		}
 		seen[ent.Name] = struct{}{}
 		id := serverMemoryEntityID(ent.Name)
-		candidates = append(candidates, entityCandidate{ent: ent, id: id})
+		naturalIdx := len(candidateIDs)
 		candidateIDs = append(candidateIDs, []byte(id))
+		legacyIdx := -1
+		if legacyID := legacyServerMemoryEntityID(ent.Name); legacyID != id {
+			legacyIdx = len(candidateIDs)
+			candidateIDs = append(candidateIDs, []byte(legacyID))
+		}
+		candidates = append(candidates, entityCandidate{
+			ent:        ent,
+			id:         id,
+			naturalIdx: naturalIdx,
+			legacyIdx:  legacyIdx,
+		})
 	}
 
 	var fetched []collections.DocumentFetchResult
@@ -410,20 +477,38 @@ func (s *Server) handleSMCreateEntities(ctx context.Context, args jsoncodec.RawM
 		}
 	}
 
-	for i, cand := range candidates {
+	existsInFetch := func(idx int, name string) (bool, error) {
+		if idx < 0 || idx >= len(fetched) || !fetched[idx].Found || len(fetched[idx].Document) == 0 {
+			return false, nil
+		}
+		var rec memory.MemoryRecord
+		if err := memory.DecodeMemoryRecord(fetched[idx].Document, &rec); err != nil {
+			return false, err
+		}
+		if rec.Active && rec.Namespace == serverMemoryNamespace {
+			if existing, ok := decodeSMEntityPayload(rec); ok && existing.Name == name {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+
+	for _, cand := range candidates {
 		ent := cand.ent
 		id := cand.id
-		if i < len(fetched) && fetched[i].Found && len(fetched[i].Document) > 0 {
-			var rec memory.MemoryRecord
-			if err := memory.DecodeMemoryRecord(fetched[i].Document, &rec); err != nil {
+		exists, err := existsInFetch(cand.naturalIdx, ent.Name)
+		if err != nil {
+			return errToolResult("read entity: " + err.Error())
+		}
+		if !exists && cand.legacyIdx >= 0 {
+			exists, err = existsInFetch(cand.legacyIdx, ent.Name)
+			if err != nil {
 				return errToolResult("read entity: " + err.Error())
 			}
-			if rec.Active && rec.Namespace == serverMemoryNamespace {
-				if existing, ok := decodeSMEntityPayload(rec); ok && existing.Name == ent.Name {
-					// Match @modelcontextprotocol/server-memory: ignore existing entity names.
-					continue
-				}
-			}
+		}
+		if exists {
+			// Match @modelcontextprotocol/server-memory: ignore existing entity names.
+			continue
 		}
 
 		ent.Observations = dedupeStringsPreserveOrder(ent.Observations)
@@ -441,6 +526,9 @@ func (s *Server) handleSMCreateEntities(ctx context.Context, args jsoncodec.RawM
 	}
 
 	if len(created) > 0 {
+		if len(ids) > 1 {
+			sort.Sort(sortedSMBatch{ids: ids, docs: docs, embedTexts: embedTexts})
+		}
 		if !hasVectors {
 			if _, err := doccodec.InsertBatchJSON(s.store.AgentMemories, ids, docs); err != nil {
 				return errToolResult("insert entities: " + err.Error())
@@ -481,11 +569,14 @@ func (s *Server) handleSMCreateRelations(_ context.Context, args jsoncodec.RawMe
 	ids := make([][]byte, 0, len(relations))
 	docs := make([][]byte, 0, len(relations))
 	type relationCandidate struct {
-		rel serverMemoryRelation
-		id  string
+		rel        serverMemoryRelation
+		id         string
+		legacyID   string
+		naturalIdx int
+		legacyIdx  int
 	}
 	candidates := make([]relationCandidate, 0, len(relations))
-	candidateIDs := make([][]byte, 0, len(relations))
+	candidateIDs := make([][]byte, 0, len(relations)*2)
 	seen := make(map[string]struct{}, len(relations))
 
 	for _, rel := range relations {
@@ -500,8 +591,21 @@ func (s *Server) handleSMCreateRelations(_ context.Context, args jsoncodec.RawMe
 			continue
 		}
 		seen[id] = struct{}{}
-		candidates = append(candidates, relationCandidate{rel: rel, id: id})
+		naturalIdx := len(candidateIDs)
 		candidateIDs = append(candidateIDs, []byte(id))
+		legacyID := legacyServerMemoryRelationID(rel.From, rel.RelationType, rel.To)
+		legacyIdx := -1
+		if legacyID != id {
+			legacyIdx = len(candidateIDs)
+			candidateIDs = append(candidateIDs, []byte(legacyID))
+		}
+		candidates = append(candidates, relationCandidate{
+			rel:        rel,
+			id:         id,
+			legacyID:   legacyID,
+			naturalIdx: naturalIdx,
+			legacyIdx:  legacyIdx,
+		})
 	}
 
 	var fetched []collections.DocumentFetchResult
@@ -524,16 +628,24 @@ func (s *Server) handleSMCreateRelations(_ context.Context, args jsoncodec.RawMe
 		}
 	}
 
-	for i, cand := range candidates {
+	checkExistingRel := func(idx int, existingID string) bool {
+		if idx < 0 || idx >= len(fetched) || !fetched[idx].Found || len(fetched[idx].Document) == 0 {
+			return false
+		}
+		var prev memory.EdgeRecord
+		if memory.DecodeEdgeRecord(fetched[idx].Document, &prev) == nil && prev.Active {
+			// Duplicate relation: ignore.
+			return true
+		}
+		_ = s.store.MemoryEdges.Delete([]byte(existingID))
+		return false
+	}
+
+	for _, cand := range candidates {
 		rel := cand.rel
 		id := cand.id
-		if i < len(fetched) && fetched[i].Found && len(fetched[i].Document) > 0 {
-			var prev memory.EdgeRecord
-			if memory.DecodeEdgeRecord(fetched[i].Document, &prev) == nil && prev.Active {
-				// Duplicate relation: ignore.
-				continue
-			}
-			_ = s.store.MemoryEdges.Delete([]byte(id))
+		if checkExistingRel(cand.naturalIdx, id) || checkExistingRel(cand.legacyIdx, cand.legacyID) {
+			continue
 		}
 
 		rec := memory.EdgeRecord{
@@ -559,6 +671,9 @@ func (s *Server) handleSMCreateRelations(_ context.Context, args jsoncodec.RawMe
 	}
 
 	if len(ids) > 0 {
+		if len(ids) > 1 {
+			sort.Sort(sortedSMBatch{ids: ids, docs: docs})
+		}
 		if _, err := doccodec.InsertBatchJSON(s.store.MemoryEdges, ids, docs); err != nil {
 			return errToolResult("insert relations: " + err.Error())
 		}
@@ -597,12 +712,11 @@ func (s *Server) handleSMAddObservations(ctx context.Context, args jsoncodec.Raw
 		if _, ok := loaded[add.EntityName]; ok {
 			continue
 		}
-		id := serverMemoryEntityID(add.EntityName)
-		rec, ent, found, err := s.loadSMEntityRecordByIDLocked(id)
+		id, rec, ent, found, err := s.resolveSMEntityByNameLocked(add.EntityName)
 		if err != nil {
 			return errToolResult("read entity: " + err.Error())
 		}
-		if !found || ent.Name != add.EntityName {
+		if !found {
 			return errToolResult(fmt.Sprintf("Entity with name %s not found", add.EntityName))
 		}
 		loaded[add.EntityName] = &loadedEntity{id: id, rec: rec, ent: ent}
@@ -687,8 +801,8 @@ func (s *Server) handleSMDeleteEntities(ctx context.Context, args jsoncodec.RawM
 			continue
 		}
 		nameSet[n] = struct{}{}
-		id := serverMemoryEntityID(n)
-		if _, found, err := s.loadSMEntityByIDLocked(id); err == nil && found {
+		id, _, _, found, err := s.resolveSMEntityByNameLocked(n)
+		if err == nil && found {
 			if err := s.store.AgentMemories.Delete([]byte(id)); err != nil {
 				return errToolResult("delete entity: " + err.Error())
 			}
@@ -760,12 +874,11 @@ func (s *Server) handleSMDeleteObservations(ctx context.Context, args jsoncodec.
 		if del.EntityName == "" || len(del.Observations) == 0 {
 			continue
 		}
-		id := serverMemoryEntityID(del.EntityName)
-		rec, ent, found, err := s.loadSMEntityRecordByIDLocked(id)
+		id, rec, ent, found, err := s.resolveSMEntityByNameLocked(del.EntityName)
 		if err != nil {
 			return errToolResult("read entity: " + err.Error())
 		}
-		if !found || ent.Name != del.EntityName {
+		if !found {
 			continue
 		}
 		removeSet := make(map[string]struct{}, len(del.Observations))
@@ -833,11 +946,24 @@ func (s *Server) handleSMDeleteRelations(_ context.Context, args jsoncodec.RawMe
 			continue
 		}
 		id := serverMemoryRelationID(rel.From, rel.RelationType, rel.To)
+		deletedOne := false
 		if raw, err := doccodec.GetJSON(s.store.MemoryEdges, []byte(id)); err == nil && len(raw) > 0 {
 			if err := s.store.MemoryEdges.Delete([]byte(id)); err != nil {
 				return errToolResult("delete relation: " + err.Error())
 			}
 			deleted = true
+			deletedOne = true
+		}
+		if !deletedOne {
+			legacyID := legacyServerMemoryRelationID(rel.From, rel.RelationType, rel.To)
+			if legacyID != id {
+				if raw, err := doccodec.GetJSON(s.store.MemoryEdges, []byte(legacyID)); err == nil && len(raw) > 0 {
+					if err := s.store.MemoryEdges.Delete([]byte(legacyID)); err != nil {
+						return errToolResult("delete relation: " + err.Error())
+					}
+					deleted = true
+				}
+			}
 		}
 	}
 	if deleted {
@@ -1075,11 +1201,11 @@ func (s *Server) handleSMOpenNodes(args jsoncodec.RawMessage) toolCallResult {
 	matchedEntities := make([]serverMemoryEntity, 0, len(want))
 	matchedNames := make(map[string]struct{}, len(want))
 	for n := range want {
-		ent, found, err := s.loadSMEntityByIDLocked(serverMemoryEntityID(n))
+		_, _, ent, found, err := s.resolveSMEntityByNameLocked(n)
 		if err != nil {
 			return errToolResult("open node: " + err.Error())
 		}
-		if found && ent.Name == n {
+		if found {
 			matchedEntities = append(matchedEntities, ent)
 			matchedNames[ent.Name] = struct{}{}
 		}
@@ -1275,9 +1401,26 @@ func (s *Server) loadAllSMRelationsLocked() ([]serverMemoryRelation, error) {
 	return relations, nil
 }
 
-func (s *Server) loadSMEntityByIDLocked(id string) (serverMemoryEntity, bool, error) {
-	_, ent, found, err := s.loadSMEntityRecordByIDLocked(id)
-	return ent, found, err
+func (s *Server) resolveSMEntityByNameLocked(name string) (string, memory.MemoryRecord, serverMemoryEntity, bool, error) {
+	naturalID := serverMemoryEntityID(name)
+	rec, ent, found, err := s.loadSMEntityRecordByIDLocked(naturalID)
+	if err != nil {
+		return "", memory.MemoryRecord{}, serverMemoryEntity{}, false, err
+	}
+	if found && ent.Name == name {
+		return naturalID, rec, ent, true, nil
+	}
+	legacyID := legacyServerMemoryEntityID(name)
+	if legacyID != naturalID {
+		rec, ent, found, err = s.loadSMEntityRecordByIDLocked(legacyID)
+		if err != nil {
+			return "", memory.MemoryRecord{}, serverMemoryEntity{}, false, err
+		}
+		if found && ent.Name == name {
+			return legacyID, rec, ent, true, nil
+		}
+	}
+	return naturalID, memory.MemoryRecord{}, serverMemoryEntity{}, false, nil
 }
 
 func (s *Server) loadSMEntityRecordByIDLocked(id string) (memory.MemoryRecord, serverMemoryEntity, bool, error) {

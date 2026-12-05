@@ -1034,3 +1034,300 @@ func TestServerMemoryCompat_TrigramSchemaNoBoilerplateAndLegacyCompat(t *testing
 		}
 	}
 }
+
+func TestServerMemoryCompatNaturalKeysAndLegacyFallback(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sm-natural-keys")
+	cfg := config.Config{
+		DataDir:           dir,
+		DisableGitHub:     true,
+		DisableWatch:      true,
+		DurabilityProfile: config.DurabilityProfileNoWALFast,
+	}
+	st, err := store.OpenForMemory(cfg, false, true)
+	if err != nil {
+		t.Fatalf("OpenForMemory: %v", err)
+	}
+	defer st.Close()
+	srv := mcpserver.NewServerMemoryCompat(st, memory.NewService(st))
+
+	longName := strings.Repeat("a", 181)
+	hPrefixedName := "h_prefixed_entity"
+
+	// 1. Create normal (unsorted), >180-byte, and h_-prefixed entities.
+	txt, isErr := callMCPTool(t, srv, "create_entities", map[string]any{
+		"entities": []map[string]any{
+			{"name": "service-000002", "entityType": "Service", "observations": []string{"obs-2"}},
+			{"name": "service-000001", "entityType": "Service", "observations": []string{"obs-1"}},
+			{"name": longName, "entityType": "LongType", "observations": []string{"obs-long"}},
+			{"name": hPrefixedName, "entityType": "PrefixedType", "observations": []string{"obs-h"}},
+		},
+	})
+	if isErr {
+		t.Fatalf("create_entities: %s", txt)
+	}
+	var createdEnts []testSMEntity
+	if err := json.Unmarshal([]byte(txt), &createdEnts); err != nil {
+		t.Fatalf("decode create_entities: %v", err)
+	}
+	if len(createdEnts) != 4 || createdEnts[0].Name != "service-000002" || createdEnts[1].Name != "service-000001" {
+		t.Fatalf("unexpected create_entities response order: %+v", createdEnts)
+	}
+
+	// Verify exact stored document IDs: natural for normal names, hashed for >180B and h_-prefixed.
+	for _, wantID := range []string{"sm_ent_service-000001", "sm_ent_service-000002"} {
+		if raw, err := doccodec.GetJSON(st.AgentMemories, []byte(wantID)); err != nil || len(raw) == 0 {
+			t.Fatalf("expected natural entity doc %q to exist (err=%v len=%d)", wantID, err, len(raw))
+		}
+	}
+	longSum := sha256.Sum256([]byte("ent\x00" + longName))
+	longID := "sm_ent_h_" + hex.EncodeToString(longSum[:12])
+	if raw, err := doccodec.GetJSON(st.AgentMemories, []byte(longID)); err != nil || len(raw) == 0 {
+		t.Fatalf("expected hashed entity doc %q for >180-byte name (err=%v len=%d)", longID, err, len(raw))
+	}
+	hSum := sha256.Sum256([]byte("ent\x00" + hPrefixedName))
+	hID := "sm_ent_h_" + hex.EncodeToString(hSum[:12])
+	if raw, err := doccodec.GetJSON(st.AgentMemories, []byte(hID)); err != nil || len(raw) == 0 {
+		t.Fatalf("expected hashed entity doc %q for h_-prefixed name (err=%v len=%d)", hID, err, len(raw))
+	}
+
+	// Names with trailing/leading whitespace route to the hashed branch so ID
+	// consumers that trim whitespace cannot confuse "Alpha" and "Alpha ".
+	wsName := "service-000001 "
+	if txt, isErr := callMCPTool(t, srv, "create_entities", map[string]any{
+		"entities": []map[string]any{
+			{"name": wsName, "entityType": "Service", "observations": []string{"obs-ws"}},
+		},
+	}); isErr {
+		t.Fatalf("create_entities(wsName): %s", txt)
+	}
+	wsSum := sha256.Sum256([]byte("ent\x00" + wsName))
+	wsID := "sm_ent_h_" + hex.EncodeToString(wsSum[:12])
+	if raw, err := doccodec.GetJSON(st.AgentMemories, []byte(wsID)); err != nil || len(raw) == 0 {
+		t.Fatalf("expected hashed entity doc %q for trailing-whitespace name (err=%v len=%d)", wsID, err, len(raw))
+	}
+
+	// 2. Create normal and hashed relations.
+	txt, isErr = callMCPTool(t, srv, "create_relations", map[string]any{
+		"relations": []map[string]any{
+			{"from": "service-000001", "relationType": "calls", "to": "service-000002"},
+			{"from": hPrefixedName, "relationType": "owns", "to": "service-000001"},
+		},
+	})
+	if isErr {
+		t.Fatalf("create_relations: %s", txt)
+	}
+	wantNaturalRelID := "sm_rel_service-000001\x1fcalls\x1fservice-000002"
+	if raw, err := doccodec.GetJSON(st.MemoryEdges, []byte(wantNaturalRelID)); err != nil || len(raw) == 0 {
+		t.Fatalf("expected natural relation doc %q to exist (err=%v len=%d)", wantNaturalRelID, err, len(raw))
+	}
+	hRelSum := sha256.Sum256([]byte("rel\x00" + hPrefixedName + "\x00owns\x00service-000001"))
+	wantHashedRelID := "sm_rel_h_" + hex.EncodeToString(hRelSum[:12])
+	if raw, err := doccodec.GetJSON(st.MemoryEdges, []byte(wantHashedRelID)); err != nil || len(raw) == 0 {
+		t.Fatalf("expected hashed relation doc %q to exist (err=%v len=%d)", wantHashedRelID, err, len(raw))
+	}
+
+	// 3. Insert legacy pre-Wave-9.2 SHA-256 entity & relation records directly.
+	legAName := "LegacyAlpha"
+	legBName := "LegacyBeta"
+	legASum := sha256.Sum256([]byte("ent\x00" + legAName))
+	legAID := "sm_ent_" + hex.EncodeToString(legASum[:12])
+	legBSum := sha256.Sum256([]byte("ent\x00" + legBName))
+	legBID := "sm_ent_" + hex.EncodeToString(legBSum[:12])
+
+	for _, item := range []struct {
+		id   string
+		name string
+		obs  []string
+	}{
+		{legAID, legAName, []string{"alpha-init"}},
+		{legBID, legBName, []string{"beta-init"}},
+	} {
+		rec := memory.MemoryRecord{
+			ID:           item.id,
+			Namespace:    "server_memory",
+			Kind:         "fact",
+			Tier:         "semantic",
+			Title:        item.name,
+			Body:         strings.Join(item.obs, "\n"),
+			Observations: item.obs,
+			Tags:         []string{"LegacySvc"},
+			TagsText:     "LegacySvc",
+			Entities:     []string{item.name},
+			LinkedText:   item.name + " LegacySvc",
+			Version:      1,
+			Active:       true,
+		}
+		raw, err := json.Marshal(&rec)
+		if err != nil {
+			t.Fatalf("marshal legacy entity %s: %v", item.name, err)
+		}
+		if _, err := doccodec.InsertJSON(st.AgentMemories, []byte(item.id), raw); err != nil {
+			t.Fatalf("InsertJSON legacy entity %s: %v", item.name, err)
+		}
+	}
+
+	legRelSum := sha256.Sum256([]byte("rel\x00" + legAName + "\x00depends_on\x00" + legBName))
+	legRelID := "sm_rel_" + hex.EncodeToString(legRelSum[:12])
+	legEdge := memory.EdgeRecord{
+		ID:         legRelID,
+		SrcEntity:  strings.ToLower(legAName),
+		SrcLabel:   legAName,
+		Relation:   "depends_on",
+		DstEntity:  strings.ToLower(legBName),
+		DstLabel:   legBName,
+		Namespace:  "server_memory",
+		Confidence: 1.0,
+		Active:     true,
+	}
+	legEdgeRaw, err := json.Marshal(&legEdge)
+	if err != nil {
+		t.Fatalf("marshal legacy edge: %v", err)
+	}
+	if _, err := doccodec.InsertJSON(st.MemoryEdges, []byte(legRelID), legEdgeRaw); err != nil {
+		t.Fatalf("InsertJSON legacy edge: %v", err)
+	}
+
+	// open_nodes finds legacy entities and their legacy relation.
+	txt, isErr = callMCPTool(t, srv, "open_nodes", map[string]any{"names": []string{legAName, legBName}})
+	if isErr {
+		t.Fatalf("open_nodes(legacy): %s", txt)
+	}
+	var legGraph testSMGraph
+	if err := json.Unmarshal([]byte(txt), &legGraph); err != nil {
+		t.Fatalf("decode open_nodes(legacy): %v", err)
+	}
+	if len(legGraph.Entities) != 2 || len(legGraph.Relations) != 1 ||
+		legGraph.Relations[0].From != legAName || legGraph.Relations[0].To != legBName || legGraph.Relations[0].RelationType != "depends_on" {
+		t.Fatalf("unexpected open_nodes(legacy) graph: %+v", legGraph)
+	}
+
+	// An entity whose literal name matches a legacy 24-hex hash suffix must use the
+	// hashed sm_ent_h_ namespace so it coexists cleanly with the legacy record.
+	collidingHexName := hex.EncodeToString(legASum[:12])
+	txt, isErr = callMCPTool(t, srv, "create_entities", map[string]any{
+		"entities": []map[string]any{
+			{"name": collidingHexName, "entityType": "HexName", "observations": []string{"hex-obs"}},
+		},
+	})
+	if isErr {
+		t.Fatalf("create_entities(collidingHexName): %s", txt)
+	}
+	hexNameSum := sha256.Sum256([]byte("ent\x00" + collidingHexName))
+	hexNameID := "sm_ent_h_" + hex.EncodeToString(hexNameSum[:12])
+	if raw, err := doccodec.GetJSON(st.AgentMemories, []byte(hexNameID)); err != nil || len(raw) == 0 {
+		t.Fatalf("expected hashed entity doc %q for 24-hex name (err=%v len=%d)", hexNameID, err, len(raw))
+	}
+	txt, isErr = callMCPTool(t, srv, "open_nodes", map[string]any{"names": []string{legAName, collidingHexName}})
+	if isErr {
+		t.Fatalf("open_nodes(legacy + collidingHexName): %s", txt)
+	}
+	var coexistGraph testSMGraph
+	if err := json.Unmarshal([]byte(txt), &coexistGraph); err != nil {
+		t.Fatalf("decode open_nodes(coexist): %v", err)
+	}
+	if len(coexistGraph.Entities) != 2 {
+		t.Fatalf("expected both LegacyAlpha and %s to coexist, got %+v", collidingHexName, coexistGraph.Entities)
+	}
+
+	// Duplicate create_entities ignores legacy entity without creating a natural-key duplicate.
+	txt, isErr = callMCPTool(t, srv, "create_entities", map[string]any{
+		"entities": []map[string]any{
+			{"name": legAName, "entityType": "LegacySvc", "observations": []string{"dup-ignored"}},
+		},
+	})
+	if isErr {
+		t.Fatalf("create_entities(legacy dup): %s", txt)
+	}
+	var dupEnts []testSMEntity
+	if err := json.Unmarshal([]byte(txt), &dupEnts); err != nil {
+		t.Fatalf("decode create_entities(legacy dup): %v", err)
+	}
+	if len(dupEnts) != 0 {
+		t.Fatalf("expected 0 created entities for legacy duplicate, got %+v", dupEnts)
+	}
+	if raw, err := doccodec.GetJSON(st.AgentMemories, []byte("sm_ent_"+legAName)); err == nil && len(raw) > 0 {
+		t.Fatalf("unexpected natural-key duplicate created for legacy entity %s", legAName)
+	}
+
+	// Duplicate create_relations ignores legacy relation without creating a natural-key duplicate.
+	txt, isErr = callMCPTool(t, srv, "create_relations", map[string]any{
+		"relations": []map[string]any{
+			{"from": legAName, "relationType": "depends_on", "to": legBName},
+		},
+	})
+	if isErr {
+		t.Fatalf("create_relations(legacy dup): %s", txt)
+	}
+	var dupRels []testSMRelation
+	if err := json.Unmarshal([]byte(txt), &dupRels); err != nil {
+		t.Fatalf("decode create_relations(legacy dup): %v", err)
+	}
+	if len(dupRels) != 0 {
+		t.Fatalf("expected 0 created relations for legacy duplicate, got %+v", dupRels)
+	}
+
+	// add_observations updates the legacy entity in-place.
+	txt, isErr = callMCPTool(t, srv, "add_observations", map[string]any{
+		"observations": []map[string]any{
+			{"entityName": legAName, "contents": []string{"alpha-added"}},
+		},
+	})
+	if isErr {
+		t.Fatalf("add_observations(legacy): %s", txt)
+	}
+	txt, isErr = callMCPTool(t, srv, "open_nodes", map[string]any{"names": []string{legAName}})
+	if isErr {
+		t.Fatalf("open_nodes(legacy after add): %s", txt)
+	}
+	legGraph = testSMGraph{}
+	if err := json.Unmarshal([]byte(txt), &legGraph); err != nil {
+		t.Fatalf("decode open_nodes(legacy after add): %v", err)
+	}
+	if len(legGraph.Entities) != 1 || !slices.Equal(legGraph.Entities[0].Observations, []string{"alpha-init", "alpha-added"}) {
+		t.Fatalf("unexpected legacy observations after add: %+v", legGraph.Entities)
+	}
+
+	// delete_observations updates the legacy entity in-place.
+	if txt, isErr := callMCPTool(t, srv, "delete_observations", map[string]any{
+		"deletions": []map[string]any{
+			{"entityName": legAName, "observations": []string{"alpha-init"}},
+		},
+	}); isErr {
+		t.Fatalf("delete_observations(legacy): %s", txt)
+	}
+	txt, isErr = callMCPTool(t, srv, "open_nodes", map[string]any{"names": []string{legAName}})
+	if isErr {
+		t.Fatalf("open_nodes(legacy after delete_observations): %s", txt)
+	}
+	legGraph = testSMGraph{}
+	if err := json.Unmarshal([]byte(txt), &legGraph); err != nil {
+		t.Fatalf("decode open_nodes(legacy after delete_observations): %v", err)
+	}
+	if len(legGraph.Entities) != 1 || !slices.Equal(legGraph.Entities[0].Observations, []string{"alpha-added"}) {
+		t.Fatalf("unexpected legacy observations after delete: %+v", legGraph.Entities)
+	}
+
+	// delete_relations removes the legacy relation.
+	if txt, isErr := callMCPTool(t, srv, "delete_relations", map[string]any{
+		"relations": []map[string]any{
+			{"from": legAName, "relationType": "depends_on", "to": legBName},
+		},
+	}); isErr {
+		t.Fatalf("delete_relations(legacy): %s", txt)
+	}
+	if raw, err := doccodec.GetJSON(st.MemoryEdges, []byte(legRelID)); err == nil && len(raw) > 0 {
+		t.Fatalf("expected legacy relation %q to be deleted", legRelID)
+	}
+
+	// delete_entities removes both legacy entities.
+	if txt, isErr := callMCPTool(t, srv, "delete_entities", map[string]any{
+		"entityNames": []string{legAName, legBName},
+	}); isErr {
+		t.Fatalf("delete_entities(legacy): %s", txt)
+	}
+	for _, id := range []string{legAID, legBID} {
+		if raw, err := doccodec.GetJSON(st.AgentMemories, []byte(id)); err == nil && len(raw) > 0 {
+			t.Fatalf("expected legacy entity %q to be deleted", id)
+		}
+	}
+}

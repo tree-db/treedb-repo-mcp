@@ -229,8 +229,8 @@ func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync, backgr
 	} else if lowMemoryCache {
 		// Standalone agentmemory / server-memory compat processes serve focused
 		// memory graphs rather than multi-GB code indexes, so right-size native
-		// TreeDB leaf/frame caches (~16 MiB each instead of ~152 MiB + 64 MiB).
-		opts.LeafPageReadCacheEntries = 4096
+		// TreeDB leaf/frame caches (~32 MiB leaf + ~16 MiB frame instead of ~152 MiB + 64 MiB).
+		opts.LeafPageReadCacheEntries = 8192
 		opts.ValueLog.GroupedFrameCacheEntries = 1024
 		opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
 	} else {
@@ -328,7 +328,7 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 		opts.ValueLog.GroupedFrameCacheEntries = 8192
 		opts.ValueLog.GroupedFrameCacheMaxBytes = 128 << 20
 		if openOpts.LowMemoryCache {
-			opts.LeafPageReadCacheEntries = 4096
+			opts.LeafPageReadCacheEntries = 8192
 			opts.ValueLog.GroupedFrameCacheEntries = 1024
 			opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
 		}

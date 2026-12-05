@@ -28,10 +28,10 @@ func TestBuildRWTreeDBOptionsBackgroundIndexVacuumInterval(t *testing.T) {
 	}
 
 	lowMemOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, false, true)
-	if lowMemOpts.LeafPageReadCacheEntries != 4096 ||
+	if lowMemOpts.LeafPageReadCacheEntries != 8192 ||
 		lowMemOpts.ValueLog.GroupedFrameCacheEntries != 1024 ||
 		lowMemOpts.ValueLog.GroupedFrameCacheMaxBytes != 16<<20 {
-		t.Fatalf("lowMemoryCache options = (leaf=%d, frameEntries=%d, frameMaxBytes=%d), want (4096, 1024, %d)",
+		t.Fatalf("lowMemoryCache options = (leaf=%d, frameEntries=%d, frameMaxBytes=%d), want (8192, 1024, %d)",
 			lowMemOpts.LeafPageReadCacheEntries,
 			lowMemOpts.ValueLog.GroupedFrameCacheEntries,
 			lowMemOpts.ValueLog.GroupedFrameCacheMaxBytes,
