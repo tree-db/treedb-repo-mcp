@@ -1424,6 +1424,12 @@ func parseSyncNowParams(args jsoncodec.RawMessage) (targetRepo string, doRepo, d
 				return "", false, false, false, fmt.Errorf("repo must be boolean or repository name string")
 			}
 			doRepo = b
+			// When the caller explicitly requests repo=true without specifying
+			// github, default github=false so repo-only syncs never fail on
+			// GitHub GraphQL rate-limit reserves.
+			if ghPtr == nil && doRepo {
+				doGitHub = false
+			}
 		case jsonparser.String:
 			str, sErr := jsoncodec.String(repoVal, repoType, &scratch)
 			if sErr != nil {

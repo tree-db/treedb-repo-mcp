@@ -437,8 +437,16 @@ func decodeAgentMessageParams(data []byte, out *agentMessageParams) error {
 			out.Action, err = jsoncodec.String(val, dt, &scratch)
 		case "from_agent_id":
 			out.FromAgentID, err = jsoncodec.String(val, dt, &scratch)
+		case "from":
+			if out.FromAgentID == "" {
+				out.FromAgentID, err = jsoncodec.String(val, dt, &scratch)
+			}
 		case "to_agent_id":
 			out.ToAgentID, err = jsoncodec.String(val, dt, &scratch)
+		case "to":
+			if out.ToAgentID == "" {
+				out.ToAgentID, err = jsoncodec.String(val, dt, &scratch)
+			}
 		case "agent_id":
 			out.AgentID, err = jsoncodec.String(val, dt, &scratch)
 		case "session_id":
@@ -507,6 +515,10 @@ func decodeAgentLeaseParams(data []byte, out *agentLeaseParams) error {
 			out.Action, err = jsoncodec.String(val, dt, &scratch)
 		case "resource":
 			out.Resource, err = jsoncodec.String(val, dt, &scratch)
+		case "scope":
+			if out.Resource == "" {
+				out.Resource, err = jsoncodec.String(val, dt, &scratch)
+			}
 		case "repo":
 			out.Repo, err = jsoncodec.String(val, dt, &scratch)
 		case "agent_id":
@@ -525,6 +537,10 @@ func decodeAgentLeaseParams(data []byte, out *agentLeaseParams) error {
 			out.Summary, err = jsoncodec.String(val, dt, &scratch)
 		case "owned_paths":
 			out.OwnedPaths, err = jsoncodec.StringSlice(val, dt, &scratch)
+		case "paths":
+			if len(out.OwnedPaths) == 0 {
+				out.OwnedPaths, err = jsoncodec.StringSlice(val, dt, &scratch)
+			}
 		case "ttl_sec":
 			out.TTLSec, err = jsoncodec.Int64(val, dt)
 		case "reason":

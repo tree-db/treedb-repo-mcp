@@ -427,6 +427,10 @@ func DecodeSendMessageInput(data []byte, out *SendMessageInput) error {
 			out.Subject, err = jsoncodec.String(val, dt, &scratch)
 		case "body":
 			out.Body, err = jsoncodec.String(val, dt, &scratch)
+		case "truncated":
+			out.Truncated, err = jsoncodec.Bool(val, dt)
+		case "original_runes":
+			out.OriginalRunes, err = jsoncodec.Int(val, dt)
 		case "repo":
 			out.Repo, err = jsoncodec.String(val, dt, &scratch)
 		case "task_ref":

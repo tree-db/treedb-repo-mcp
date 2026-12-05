@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
@@ -43,6 +44,8 @@ type SendMessageInput struct {
 	ToAgentID     string `json:"to_agent_id"` // target agent ID, "*" or "all" for broadcast, or topic
 	Subject       string `json:"subject,omitempty"`
 	Body          string `json:"body"`
+	Truncated     bool   `json:"-"`
+	OriginalRunes int    `json:"-"`
 	Repo          string `json:"repo,omitempty"`
 	TaskRef       string `json:"task_ref,omitempty"`
 	ThreadID      string `json:"thread_id,omitempty"`
@@ -62,6 +65,8 @@ type MessageRecord struct {
 	Broadcast          bool             `json:"broadcast,omitempty"`
 	Subject            string           `json:"subject,omitempty"`
 	Body               string           `json:"body"`
+	Truncated          bool             `json:"truncated,omitempty"`
+	OriginalRunes      int              `json:"original_runes,omitempty"`
 	Repo               string           `json:"repo,omitempty"`
 	RepoLower          string           `json:"repo_lower,omitempty"`
 	TaskRef            string           `json:"task_ref,omitempty"`
@@ -921,7 +926,10 @@ func (s *Service) SendMessage(_ context.Context, in SendMessageInput) (MessageRe
 	from := trimRunes(in.FromAgentID, 120)
 	to := trimRunes(in.ToAgentID, 120)
 	subject := trimRunes(in.Subject, 200)
-	body := trimRunes(in.Body, 4000)
+	const maxMessageBodyRunes = 16000
+	origBodyRunes := utf8.RuneCountInString(strings.TrimSpace(in.Body))
+	body := trimRunes(in.Body, maxMessageBodyRunes)
+	bodyTruncated := origBodyRunes > maxMessageBodyRunes
 	if from == "" {
 		return MessageRecord{}, errors.New("from_agent_id is required")
 	}
@@ -952,6 +960,8 @@ func (s *Service) SendMessage(_ context.Context, in SendMessageInput) (MessageRe
 			ToAgentID:     to,
 			Subject:       subject,
 			Body:          body,
+			Truncated:     bodyTruncated,
+			OriginalRunes: origBodyRunes,
 			Repo:          trimRunes(s.canonicalizeRepo(in.Repo), 160),
 			TaskRef:       trimRunes(in.TaskRef, 160),
 			ThreadID:      trimRunes(in.ThreadID, 120),
@@ -987,6 +997,8 @@ func (s *Service) sendMessageLocked(in SendMessageInput) (MessageRecord, error) 
 		Broadcast:     isBroadcastTarget(in.ToAgentID),
 		Subject:       in.Subject,
 		Body:          in.Body,
+		Truncated:     in.Truncated,
+		OriginalRunes: func() int { if in.Truncated { return in.OriginalRunes }; return 0 }(),
 		Repo:          canonRepo,
 		TaskRef:       in.TaskRef,
 		ThreadID:      in.ThreadID,
@@ -1552,10 +1564,12 @@ func leaseOwnedByIdentity(rec LeaseRecord, agentID, rawSessionID, callerSess str
 	}
 	if strings.EqualFold(rec.HolderAgentID, agentID) {
 		// Exact holder agent matches unless the caller explicitly presented a
-		// different session than the lease's recorded canonical HolderSessionID.
+		// different canonical session than the lease's recorded canonical
+		// HolderSessionID. Auto-generated non-canonical transport IDs (e.g.
+		// "mcp_*") when session_id is omitted must not lock out the holder.
 		if holderCanon != "" {
 			rawTrim := strings.TrimSpace(rawSessionID)
-			if rawTrim != "" && !strings.EqualFold(rawTrim, holderCanon) {
+			if rawTrim != "" && !strings.HasPrefix(strings.ToLower(rawTrim), "mcp_") && !strings.EqualFold(rawTrim, holderCanon) {
 				return false
 			}
 		}

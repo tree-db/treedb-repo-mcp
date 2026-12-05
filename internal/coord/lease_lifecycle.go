@@ -148,6 +148,7 @@ func (s *Service) NotifyExpiringLeases(ctx context.Context, warnWindow time.Dura
 		remainingS int64
 	}
 	var toNotify []pendingPing
+	needAutoRenewFlush := false
 
 	func() {
 		unlock := s.lockWrite()
@@ -155,7 +156,31 @@ func (s *Service) NotifyExpiringLeases(ctx context.Context, warnWindow time.Dura
 		if s.closed || s.leaseCol == nil {
 			return
 		}
-		nowUnix := s.now().Unix()
+		now := s.now()
+		nowUnix := now.Unix()
+		activeHolders := make(map[string]int64)
+		activeSessions := make(map[string]int64)
+		if s.presenceCol != nil {
+			_ = doccodec.ForEachJSON(s.presenceCol, 0, func(_, raw []byte) error {
+				var p AgentPresenceRecord
+				if err := DecodeAgentPresenceRecord(raw, &p); err != nil {
+					return nil
+				}
+				st := strings.ToLower(strings.TrimSpace(p.Status))
+				if st == "offline" || st == "done" || st == "idle" {
+					return nil
+				}
+				if p.LastSeenAt > 0 && nowUnix-p.LastSeenAt <= 300 {
+					if a := strings.ToLower(strings.TrimSpace(p.AgentID)); a != "" && p.LastSeenAt > activeHolders[a] {
+						activeHolders[a] = p.LastSeenAt
+					}
+					if sid := strings.ToLower(strings.TrimSpace(p.SessionID)); isCanonicalSessionID(sid) && p.LastSeenAt > activeSessions[sid] {
+						activeSessions[sid] = p.LastSeenAt
+					}
+				}
+				return nil
+			})
+		}
 		_ = doccodec.ForEachJSON(s.leaseCol, 0, func(id, raw []byte) error {
 			var rec LeaseRecord
 			if err := DecodeLeaseRecord(raw, &rec); err != nil {
@@ -171,6 +196,38 @@ func (s *Service) NotifyExpiringLeases(ctx context.Context, warnWindow time.Dura
 			if rem > warnSec {
 				return nil
 			}
+			// Suppress expiry pings and renew in place if the holder's session
+			// was actively seen within min(5m, TTL/2) (prevents wakeup churn
+			// during active sprints without masking short-TTL test expirations).
+			activeWindow := rec.TTLSec / 2
+			if activeWindow > 300 {
+				activeWindow = 300
+			}
+			holderLow := strings.ToLower(strings.TrimSpace(rec.HolderAgentID))
+			holderSess := strings.ToLower(strings.TrimSpace(rec.HolderSessionID))
+			recentlyActive := false
+			if isCanonicalSessionID(holderSess) {
+				if ts := activeSessions[holderSess]; ts > 0 && nowUnix-ts <= activeWindow {
+					recentlyActive = true
+				}
+			} else if ts := activeHolders[holderLow]; ts > 0 && nowUnix-ts <= activeWindow {
+				recentlyActive = true
+			}
+			if rem > 0 && recentlyActive {
+				rec.LastHeartbeatAt = nowUnix
+				rec.LastHeartbeatISO = now.Format(time.RFC3339)
+				rec.ExpiresAt = nowUnix + rec.TTLSec
+				rec.ExpiresAtISO = now.Add(time.Duration(rec.TTLSec) * time.Second).Format(time.RFC3339)
+				rec.HeartbeatCount++
+				rec.ExpiryNotifiedAt = 0
+				populateLeaseLowerFields(&rec)
+				if encoded, err := jsoncodec.Marshal(rec); err == nil {
+					if err := s.putDoc(s.leaseCol, id, encoded); err == nil {
+						needAutoRenewFlush = true
+					}
+				}
+				return nil
+			}
 			idCopy := append([]byte(nil), id...)
 			toNotify = append(toNotify, pendingPing{
 				id:         idCopy,
@@ -181,6 +238,9 @@ func (s *Service) NotifyExpiringLeases(ctx context.Context, warnWindow time.Dura
 			return nil
 		})
 	}()
+	if needAutoRenewFlush {
+		_ = s.flushUnlocked()
+	}
 
 	type sentPing struct {
 		id        []byte
@@ -254,4 +314,62 @@ func (s *Service) NotifyExpiringLeases(ctx context.Context, warnWindow time.Dura
 		}
 	}
 	return len(sentItems)
+}
+
+// CheckLeasePaths returns all active leases in repo (or across all repos when
+// repo is empty) whose owned_paths overlap with paths, excluding leases held by
+// excludeAgentID. Scans all leases in leaseCol directly so >500 leases never
+// miss a conflict.
+func (s *Service) CheckLeasePaths(_ context.Context, repo string, paths []string, excludeAgentID string) []LeaseRecord {
+	if s == nil || s.leaseCol == nil || len(paths) == 0 {
+		return nil
+	}
+	normPaths := normalizeOwnedPaths(paths)
+	if len(normPaths) == 0 {
+		return nil
+	}
+	repoKeys := s.repoMatchKeys(repo)
+	exclLow := strings.ToLower(strings.TrimSpace(excludeAgentID))
+	now := s.now()
+	var conflicts []LeaseRecord
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.leaseCol == nil {
+		return nil
+	}
+	_ = doccodec.ForEachJSON(s.leaseCol, 0, func(_, raw []byte) error {
+		var rec LeaseRecord
+		if err := DecodeLeaseRecord(raw, &rec); err != nil {
+			return nil
+		}
+		rec = hydrateLease(rec, now)
+		if rec.State != "active" || rec.IsStale {
+			return nil
+		}
+		if len(repoKeys) > 0 {
+			rLow := strings.ToLower(strings.TrimSpace(rec.Repo))
+			matched := false
+			for _, rk := range repoKeys {
+				if rLow == rk {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return nil
+			}
+		}
+		if exclLow != "" && strings.EqualFold(rec.HolderAgentID, exclLow) {
+			return nil
+		}
+		if len(rec.OwnedPaths) == 0 {
+			return nil
+		}
+		if pathSlicesOverlap(normPaths, rec.OwnedPaths) {
+			conflicts = append(conflicts, rec)
+		}
+		return nil
+	})
+	return conflicts
 }

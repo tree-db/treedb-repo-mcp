@@ -198,3 +198,86 @@ func TestPassiveRenewThrottleBoundedAndSessionlessIsolated(t *testing.T) {
 		t.Fatalf("expected 1 ping on subsequent live ctx after cancelled sweep, got %d", n)
 	}
 }
+
+func TestRetroSprintErgonomics(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 4, 20, 0, 0, 0, time.UTC)
+	svc.SetNowFunc(func() time.Time { return now })
+
+	// 1. Canonical UUID acquire -> non-canonical transport mcp_* release succeeds;
+	//    different canonical UUID release still fails with NOT_LEASE_HOLDER.
+	const canonA = "932d3060-13d7-4736-a7e5-0425fb81ac08"
+	const canonB = "11111111-2222-4333-8444-555555555555"
+	acq, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "pr:6264",
+		Repo:       "snissn/gomap",
+		AgentID:    "agy-laptop",
+		SessionID:  canonA,
+		OwnedPaths: []string{"TreeDB/collections/column_query.go"},
+		TTLSec:     600,
+	})
+	if err != nil || !acq.OK {
+		t.Fatalf("AcquireLease: err=%v res=%+v", err, acq)
+	}
+	// CheckLeasePaths detects overlap for peer agent, ignores self.
+	if conflicts := svc.CheckLeasePaths(ctx, "snissn/gomap", []string{"TreeDB/collections/column_query.go"}, "agy-other"); len(conflicts) != 1 {
+		t.Fatalf("expected 1 path conflict for peer, got %d", len(conflicts))
+	}
+	if conflicts := svc.CheckLeasePaths(ctx, "snissn/gomap", []string{"TreeDB/collections/column_query.go"}, "agy-laptop"); len(conflicts) != 0 {
+		t.Fatalf("expected 0 path conflicts for self, got %d", len(conflicts))
+	}
+	// Different canonical session must still be rejected.
+	if relBad, err := svc.ReleaseLease(ctx, ReleaseLeaseInput{
+		Resource:  "pr:6264",
+		AgentID:   "agy-laptop",
+		SessionID: canonB,
+	}); err != nil || relBad.OK {
+		t.Fatalf("expected different canonical session to be rejected, err=%v res=%+v", err, relBad)
+	}
+	// Non-canonical transport fallback (mcp_*) with matching agent_id must succeed.
+	if relOK, err := svc.ReleaseLease(ctx, ReleaseLeaseInput{
+		Resource:  "pr:6264",
+		AgentID:   "agy-laptop",
+		SessionID: "mcp_ccd8c58c3b48ea62",
+	}); err != nil || !relOK.OK {
+		t.Fatalf("expected mcp_* transport fallback release to succeed, err=%v res=%+v", err, relOK)
+	}
+
+	// 2. NotifyExpiringLeases suppresses ping & renews in place when holder was active <5m ago.
+	acq2, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:  "pr:6265",
+		Repo:      "snissn/gomap",
+		AgentID:   "agy-active-peer",
+		SessionID: canonA,
+		TTLSec:    600,
+	})
+	if err != nil || !acq2.OK {
+		t.Fatalf("AcquireLease(2): err=%v res=%+v", err, acq2)
+	}
+	now = now.Add(7 * time.Minute) // 3m remaining (< 5m warnWindow)
+	_, _ = svc.TouchPresence(ctx, TouchPresenceInput{AgentID: "agy-active-peer", SessionID: canonA, Status: "working"})
+	if n := svc.NotifyExpiringLeases(ctx, 5*time.Minute); n != 0 {
+		t.Fatalf("expected 0 expiry pings for recently active holder, got %d", n)
+	}
+
+	// 3. SendMessage supports up to 16000 runes without truncation and sets Truncated=true above 16000.
+	msg8k, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "agy-a",
+		ToAgentID:   "agy-b",
+		Body:        strings.Repeat("x", 8000),
+	})
+	if err != nil || msg8k.Truncated || len(msg8k.Body) != 8000 {
+		t.Fatalf("expected 8000-rune message untruncated, err=%v trunc=%v len=%d", err, msg8k.Truncated, len(msg8k.Body))
+	}
+	msg20k, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "agy-a",
+		ToAgentID:   "agy-b",
+		Body:        strings.Repeat("y", 20000),
+	})
+	if err != nil || !msg20k.Truncated || msg20k.OriginalRunes != 20000 || len(msg20k.Body) != 16000 {
+		t.Fatalf("expected 20000-rune message truncated with warning, err=%v trunc=%v orig=%d len=%d", err, msg20k.Truncated, msg20k.OriginalRunes, len(msg20k.Body))
+	}
+}
