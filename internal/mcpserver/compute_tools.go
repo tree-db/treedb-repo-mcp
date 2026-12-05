@@ -199,7 +199,7 @@ func decodeComputeLeaseParams(data []byte, out *computeLeaseParams) error {
 			out.Force, err = jsoncodec.Bool(val, dt)
 		case "ttl_sec":
 			out.TTLSec, err = jsoncodec.Int64(val, dt)
-		case "reason":
+		case "reason", "summary":
 			out.Reason, err = jsoncodec.String(val, dt, &scratch)
 		case "status":
 			out.Status, err = jsoncodec.String(val, dt, &scratch)
@@ -367,13 +367,17 @@ func (s *Server) handleComputeLeaseTool(ctx context.Context, args []byte) toolCa
 		}
 		return jsonToolResult(rec)
 	case "acquire":
+		taskRef := strings.TrimSpace(params.TaskRef)
+		if taskRef == "" {
+			taskRef = strings.TrimSpace(params.Reason)
+		}
 		res, err := coordSvc.AcquireComputeLease(ctx, coord.ComputeAcquireInput{
 			HostID:       params.HostID,
 			AutoPick:     params.AutoPick || strings.TrimSpace(params.HostID) == "",
 			AgentID:      aid,
 			SessionID:    sid,
 			Repo:         params.Repo,
-			TaskRef:      params.TaskRef,
+			TaskRef:      taskRef,
 			Workload:     params.Workload,
 			Slots:        params.Slots,
 			Exclusive:    params.Exclusive,
@@ -390,12 +394,16 @@ func (s *Server) handleComputeLeaseTool(ctx context.Context, args []byte) toolCa
 		}
 		return jsonToolResult(res)
 	case "heartbeat", "renew":
+		taskRef := strings.TrimSpace(params.TaskRef)
+		if taskRef == "" {
+			taskRef = strings.TrimSpace(params.Reason)
+		}
 		res, err := coordSvc.HeartbeatComputeLease(ctx, coord.ComputeHeartbeatInput{
 			LeaseID:      params.LeaseID,
 			AgentID:      aid,
 			SessionID:    sid,
 			TTLSec:       params.TTLSec,
-			TaskRef:      params.TaskRef,
+			TaskRef:      taskRef,
 			HostPressure: params.HostPressure,
 		})
 		if err != nil {
