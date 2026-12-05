@@ -467,6 +467,7 @@ Commands:
   graph    Traverse the AST call graph (summary, callers, callees, blast_radius, call_path)
   status   Print store and TreeDB text-v2 storage status as JSON (supports --config)
   db       TreeDB JSONL export/import & in-place format migration: db export-jsonl|import-jsonl|migrate-format
+  key      Envelope encryption keystore lifecycle: key status|rotate-kek|shred-tenant
   pack     Build a portable, zstd-compressed physical TreeDB release pack (treedb-index-<shortsha>.tar.zst)
   verify-pack  Verify a physical TreeDB release pack (checksums, manifest parity, safe extract, RO smoke query)
   fetch    Fetch, verify, and cache a physical TreeDB release pack from GitHub Releases (<owner>/<repo>[@<tag>])
@@ -534,6 +535,8 @@ func main() {
 		err = runTraceTail(args)
 	case "db":
 		err = runDBCommand(args)
+	case "key":
+		err = runKeyCommand(args)
 	case "version", "--version", "-v":
 		fmt.Printf("%s %s\n", mcpserver.ServerName, mcpserver.ServerVersion)
 		return

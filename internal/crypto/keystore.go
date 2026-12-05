@@ -911,3 +911,141 @@ func decodeDEKRecord(raw []byte, scratch *[]byte) (DEKRecord, error) {
 	})
 	return rec, err
 }
+
+// DEKStatus exposes non-secret metadata for a single DEK entry in a keystore.
+type DEKStatus struct {
+	KeyID     string `json:"key_id"`
+	TenantID  string `json:"tenant_id"`
+	KEKID     string `json:"kek_id"`
+	Alg       string `json:"alg"`
+	CreatedAt int64  `json:"created_at"`
+	RevokedAt int64  `json:"revoked_at,omitempty"`
+	Revoked   bool   `json:"revoked"`
+	Active    bool   `json:"active"`
+}
+
+// KeyStoreStatus summarizes a keystore file without requiring KEK credentials.
+type KeyStoreStatus struct {
+	Path         string      `json:"path"`
+	DefaultKEKID string      `json:"default_kek_id"`
+	TotalDEKs    int         `json:"total_deks"`
+	ActiveDEKs   int         `json:"active_deks"`
+	RevokedDEKs  int         `json:"revoked_deks"`
+	Tenants      int         `json:"tenants"`
+	DEKs         []DEKStatus `json:"deks"`
+}
+
+type noOpDeniedProvider struct{}
+
+func (noOpDeniedProvider) WrapDEK(context.Context, string, []byte) ([]byte, error) {
+	return nil, errors.New("crypto: KEK wrap unavailable in offline keystore operation")
+}
+
+func (noOpDeniedProvider) UnwrapDEK(context.Context, string, []byte) ([]byte, error) {
+	return nil, errors.New("crypto: KEK unwrap unavailable in offline keystore operation")
+}
+
+// InspectKeyStore loads non-secret metadata from an existing keystore file
+// without requiring KEK credentials.
+func InspectKeyStore(path string) (KeyStoreStatus, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return KeyStoreStatus{}, errors.New("crypto: keystore path is required")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return KeyStoreStatus{}, fmt.Errorf("crypto: read keystore %q: %w", path, err)
+	}
+	ks := &KeyStore{
+		path:           path,
+		byID:           make(map[string]*DEKRecord),
+		activeByTenant: make(map[string]string),
+	}
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		if err := ks.loadJSON(raw); err != nil {
+			return KeyStoreStatus{}, fmt.Errorf("crypto: decode keystore %q: %w", path, err)
+		}
+	}
+	st := KeyStoreStatus{
+		Path:         path,
+		DefaultKEKID: ks.defaultKEKID,
+		TotalDEKs:    len(ks.byID),
+		Tenants:      len(ks.activeByTenant),
+		DEKs:         make([]DEKStatus, 0, len(ks.byID)),
+	}
+	for _, rec := range ks.byID {
+		revoked := rec.IsRevoked()
+		active := !revoked && ks.activeByTenant[rec.TenantID] == rec.KeyID
+		if revoked {
+			st.RevokedDEKs++
+		} else {
+			st.ActiveDEKs++
+		}
+		st.DEKs = append(st.DEKs, DEKStatus{
+			KeyID:     rec.KeyID,
+			TenantID:  rec.TenantID,
+			KEKID:     rec.KEKID,
+			Alg:       rec.Alg,
+			CreatedAt: rec.CreatedAt,
+			RevokedAt: rec.RevokedAt,
+			Revoked:   revoked,
+			Active:    active,
+		})
+	}
+	sort.Slice(st.DEKs, func(i, j int) bool {
+		if st.DEKs[i].TenantID != st.DEKs[j].TenantID {
+			return st.DEKs[i].TenantID < st.DEKs[j].TenantID
+		}
+		if st.DEKs[i].CreatedAt != st.DEKs[j].CreatedAt {
+			return st.DEKs[i].CreatedAt < st.DEKs[j].CreatedAt
+		}
+		return st.DEKs[i].KeyID < st.DEKs[j].KeyID
+	})
+	return st, nil
+}
+
+// ShredTenantInKeyStore revokes and zeroes all DEKs belonging to tenantID in an
+// existing keystore file without requiring KEK credentials.
+func ShredTenantInKeyStore(ctx context.Context, path, tenantID string) (int, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return 0, errors.New("crypto: keystore path is required")
+	}
+	if strings.TrimSpace(tenantID) == "" {
+		return 0, errors.New("crypto: tenant_id is required")
+	}
+	coord := getKeyStorePathCoord(path)
+	coord.mu.Lock()
+	unlockFile, lockErr := lockKeyStoreFile(path + ".lock")
+	if lockErr != nil {
+		coord.mu.Unlock()
+		return 0, lockErr
+	}
+	raw, statInfo, err := readFileWithStat(path)
+	curGen := coord.gen.Load()
+	unlockFile()
+	coord.mu.Unlock()
+	if err != nil {
+		return 0, fmt.Errorf("crypto: read keystore %q: %w", path, err)
+	}
+	ks := &KeyStore{
+		path:           path,
+		provider:       noOpDeniedProvider{},
+		coord:          coord,
+		byID:           make(map[string]*DEKRecord),
+		activeByTenant: make(map[string]string),
+	}
+	ks.seenGen.Store(curGen)
+	if statInfo != nil && statInfo.Size() > 0 {
+		ks.lastFileSize.Store(statInfo.Size())
+		ks.lastModUnixNano.Store(statInfo.ModTime().UnixNano())
+		ks.hasSnapshot.Store(true)
+	}
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		if err := ks.loadJSON(raw); err != nil {
+			return 0, fmt.Errorf("crypto: decode keystore %q: %w", path, err)
+		}
+		ks.lastDiskDefaultKEK = ks.defaultKEKID
+	}
+	return ks.RevokeTenantDEK(ctx, tenantID)
+}

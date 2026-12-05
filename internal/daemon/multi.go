@@ -3,6 +3,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log"
@@ -426,10 +427,11 @@ func (mr *MountedRepo) closeRuntime() error {
 // Unix socket and optional Streamable HTTP endpoint, with optional dynamic repo
 // registration, serialized GPU embedding backfill, idle eviction, and TreeDB telemetry.
 type MultiDaemon struct {
-	socketPath string
-	httpAddr   string
-	opts       Options
-	logf       func(format string, args ...any)
+	socketPath    string
+	httpAddr      string
+	boundHTTPAddr string
+	opts          Options
+	logf          func(format string, args ...any)
 
 	mu           sync.RWMutex
 	repos        []*MountedRepo
@@ -2363,6 +2365,14 @@ func (m *MultiDaemon) TriggerSyncAll(ctx context.Context, doRepo, doGitHub, doMa
 	return out, nil
 }
 
+// BoundHTTPAddr returns the actual TCP address bound by the HTTP/HTTPS listener
+// once ServeWithReady has started (useful when http_addr uses port 0).
+func (m *MultiDaemon) BoundHTTPAddr() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.boundHTTPAddr
+}
+
 // Serve binds the shared Unix socket and optional HTTP listener and blocks until ctx is canceled.
 func (m *MultiDaemon) Serve(ctx context.Context, mcpHandler http.Handler) error {
 	return m.ServeWithReady(ctx, mcpHandler, nil)
@@ -2443,6 +2453,17 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 	}
 
 	if m.httpAddr != "" {
+		var tlsCfg *tls.Config
+		if m.regConfig.TLS != nil && m.regConfig.TLS.Configured() {
+			var tlsErr error
+			tlsCfg, tlsErr = m.regConfig.TLS.BuildTLSConfig()
+			if tlsErr != nil {
+				for _, l := range listeners {
+					_ = l.Close()
+				}
+				return fmt.Errorf("multi-daemon: configure tls: %w", tlsErr)
+			}
+		}
 		ln, err := net.Listen("tcp", m.httpAddr)
 		if err != nil {
 			if m.httpBestEffort && len(listeners) > 0 {
@@ -2454,13 +2475,23 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 				return fmt.Errorf("listen tcp %q: %w", m.httpAddr, err)
 			}
 		} else {
-			listeners = append(listeners, ln)
+			m.mu.Lock()
+			m.boundHTTPAddr = ln.Addr().String()
+			m.mu.Unlock()
+			scheme := "http"
+			serveLn := ln
 			srv := &http.Server{Handler: mux, ReadHeaderTimeout: 30 * time.Second}
+			if tlsCfg != nil {
+				scheme = "https"
+				srv.TLSConfig = tlsCfg
+				serveLn = tls.NewListener(ln, tlsCfg)
+			}
+			listeners = append(listeners, serveLn)
 			servers = append(servers, srv)
-			m.logf("[multi-daemon] listening on http://%s/mcp (%d repos; dashboard: /dashboard, health: /health, status: /status)", ln.Addr().String(), len(m.Repos()))
+			m.logf("[multi-daemon] listening on %s://%s/mcp (%d repos; dashboard: /dashboard, health: /health, status: /status)", scheme, ln.Addr().String(), len(m.Repos()))
 			go func() {
-				if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-					errCh <- fmt.Errorf("http serve: %w", err)
+				if err := srv.Serve(serveLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					errCh <- fmt.Errorf("%s serve: %w", scheme, err)
 				}
 			}()
 		}

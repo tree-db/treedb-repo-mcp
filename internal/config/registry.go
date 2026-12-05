@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"os"
@@ -15,6 +17,92 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
+
+// TLSConfig configures optional Tier-1 transport security (TLS 1.3 / mTLS)
+// for MultiDaemon's HTTP/MCP/OTLP listener.
+type TLSConfig struct {
+	CertFile          string `json:"cert_file,omitempty"`
+	KeyFile           string `json:"key_file,omitempty"`
+	ClientCAFile      string `json:"client_ca_file,omitempty"`
+	RequireClientCert bool   `json:"require_client_cert,omitempty"`
+	MinVersion        string `json:"min_version,omitempty"` // default "1.3"
+}
+
+// Configured reports whether any TLS setting is populated. When true, the
+// listener MUST either initialize TLS cleanly or fail closed (never silently
+// downgrade to plaintext HTTP).
+func (t *TLSConfig) Configured() bool {
+	if t == nil {
+		return false
+	}
+	return strings.TrimSpace(t.CertFile) != "" ||
+		strings.TrimSpace(t.KeyFile) != "" ||
+		strings.TrimSpace(t.ClientCAFile) != "" ||
+		t.RequireClientCert ||
+		strings.TrimSpace(t.MinVersion) != ""
+}
+
+// EffectiveMinVersion parses MinVersion and defaults to TLS 1.3.
+func (t *TLSConfig) EffectiveMinVersion() (uint16, error) {
+	if t == nil {
+		return tls.VersionTLS13, nil
+	}
+	switch strings.TrimSpace(t.MinVersion) {
+	case "", "1.3":
+		return tls.VersionTLS13, nil
+	case "1.2":
+		return tls.VersionTLS12, nil
+	default:
+		return 0, fmt.Errorf("tls: unsupported min_version %q (supported: \"1.3\", \"1.2\")", t.MinVersion)
+	}
+}
+
+// BuildTLSConfig validates the TLSConfig and constructs a hardened *tls.Config.
+// Fails closed on missing cert/key, invalid min_version, or missing client_ca_file
+// when require_client_cert is true.
+func (t *TLSConfig) BuildTLSConfig() (*tls.Config, error) {
+	if t == nil || !t.Configured() {
+		return nil, nil
+	}
+	minVer, err := t.EffectiveMinVersion()
+	if err != nil {
+		return nil, err
+	}
+	certPath := ExpandHomePath(t.CertFile)
+	keyPath := ExpandHomePath(t.KeyFile)
+	if certPath == "" || keyPath == "" {
+		return nil, errors.New("tls: both cert_file and key_file are required when [tls] is configured")
+	}
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("tls: load server cert/key: %w", err)
+	}
+	cfg := &tls.Config{
+		MinVersion:   minVer,
+		Certificates: []tls.Certificate{cert},
+	}
+	caPath := ExpandHomePath(t.ClientCAFile)
+	if t.RequireClientCert && caPath == "" {
+		return nil, errors.New("tls: client_ca_file is required when require_client_cert is true")
+	}
+	if caPath != "" {
+		caPEM, err := os.ReadFile(caPath)
+		if err != nil {
+			return nil, fmt.Errorf("tls: read client_ca_file %q: %w", caPath, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("tls: client_ca_file %q contains no valid PEM certificates", caPath)
+		}
+		cfg.ClientCAs = pool
+		if t.RequireClientCert {
+			cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		} else {
+			cfg.ClientAuth = tls.VerifyClientCertIfGiven
+		}
+	}
+	return cfg, nil
+}
 
 // RegistryConfig defines a multi-repository treedb-repo-mcp daemon configuration
 // loaded from repos.toml (or repos.json).
@@ -32,6 +120,7 @@ type RegistryConfig struct {
 	RepoIdleTTL          string       `json:"repo_idle_ttl,omitempty"`
 	MaxManagedRepos      int          `json:"max_managed_repos,omitempty"`
 	LexicalFirstBackfill *bool        `json:"lexical_first_backfill,omitempty"`
+	TLS                  *TLSConfig   `json:"tls,omitempty"`
 	Defaults             RepoSettings `json:"defaults,omitempty"`
 	Repos                []RepoEntry  `json:"repos"`
 }
@@ -464,6 +553,14 @@ func decodeRegistryConfigJSON(raw []byte, reg *RegistryConfig) error {
 			reg.MaxManagedRepos, err = jsoncodec.Int(val, dt)
 		case "lexical_first_backfill":
 			reg.LexicalFirstBackfill, err = jsoncodec.BoolPtr(val, dt)
+		case "tls":
+			if dt == jsonparser.Null {
+				reg.TLS = nil
+			} else if dt == jsonparser.Object {
+				reg.TLS, err = decodeTLSConfigJSON(val)
+			} else {
+				err = fmt.Errorf("expected tls object, got %s", dt)
+			}
 		case "defaults":
 			if dt == jsonparser.Object {
 				err = decodeRepoSettingsJSON(val, &reg.Defaults)
@@ -1004,6 +1101,11 @@ func ParseRegistryTOML(src string) (RegistryConfig, error) {
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			hdr := strings.TrimSpace(line[1 : len(line)-1])
 			switch hdr {
+			case "tls":
+				section = "tls"
+				if reg.TLS == nil {
+					reg.TLS = &TLSConfig{}
+				}
 			case "defaults":
 				section = "defaults"
 			case "defaults.embedding":
@@ -1057,6 +1159,10 @@ func ParseRegistryTOML(src string) (RegistryConfig, error) {
 		switch section {
 		case "root":
 			if err := setRootTOMLKey(&reg, key, valRaw); err != nil {
+				return RegistryConfig{}, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+		case "tls":
+			if err := setTLSTOMLKey(reg.TLS, key, valRaw); err != nil {
 				return RegistryConfig{}, fmt.Errorf("line %d: %w", lineNo, err)
 			}
 		case "defaults":
@@ -1701,6 +1807,13 @@ func FormatRegistryTOML(reg RegistryConfig) string {
 	if reg.LexicalFirstBackfill != nil {
 		fmt.Fprintf(&b, "lexical_first_backfill = %t\n", *reg.LexicalFirstBackfill)
 	}
+	if reg.TLS != nil && reg.TLS.Configured() {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString("[tls]\n")
+		writeTLSTOML(&b, *reg.TLS)
+	}
 	if hasAnySettings(reg.Defaults) {
 		if b.Len() > 0 {
 			b.WriteByte('\n')
@@ -1928,4 +2041,91 @@ func formatTOMLStringArray(items []string) string {
 		quoted[i] = strconv.Quote(s)
 	}
 	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
+func decodeTLSConfigJSON(data []byte) (*TLSConfig, error) {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var t TLSConfig
+	var scratch []byte
+	err := jsoncodec.DecodeObjectStrict(trimmed, func(key, val []byte, dt jsonparser.ValueType) error {
+		var fErr error
+		switch string(key) {
+		case "cert_file":
+			t.CertFile, fErr = jsoncodec.String(val, dt, &scratch)
+		case "key_file":
+			t.KeyFile, fErr = jsoncodec.String(val, dt, &scratch)
+		case "client_ca_file":
+			t.ClientCAFile, fErr = jsoncodec.String(val, dt, &scratch)
+		case "require_client_cert":
+			t.RequireClientCert, fErr = jsoncodec.Bool(val, dt)
+		case "min_version":
+			t.MinVersion, fErr = jsoncodec.String(val, dt, &scratch)
+		default:
+			fErr = fmt.Errorf("unknown tls key %q", string(key))
+		}
+		return fErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func setTLSTOMLKey(t *TLSConfig, key, valRaw string) error {
+	switch key {
+	case "cert_file":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("tls.cert_file: %w", err)
+		}
+		t.CertFile = v
+	case "key_file":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("tls.key_file: %w", err)
+		}
+		t.KeyFile = v
+	case "client_ca_file":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("tls.client_ca_file: %w", err)
+		}
+		t.ClientCAFile = v
+	case "require_client_cert":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("tls.require_client_cert: %w", err)
+		}
+		t.RequireClientCert = v
+	case "min_version":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("tls.min_version: %w", err)
+		}
+		t.MinVersion = v
+	default:
+		return fmt.Errorf("unknown tls key %q", key)
+	}
+	return nil
+}
+
+func writeTLSTOML(b *strings.Builder, t TLSConfig) {
+	if strings.TrimSpace(t.CertFile) != "" {
+		fmt.Fprintf(b, "cert_file = %s\n", strconv.Quote(t.CertFile))
+	}
+	if strings.TrimSpace(t.KeyFile) != "" {
+		fmt.Fprintf(b, "key_file = %s\n", strconv.Quote(t.KeyFile))
+	}
+	if strings.TrimSpace(t.ClientCAFile) != "" {
+		fmt.Fprintf(b, "client_ca_file = %s\n", strconv.Quote(t.ClientCAFile))
+	}
+	if t.RequireClientCert {
+		fmt.Fprintf(b, "require_client_cert = true\n")
+	}
+	if strings.TrimSpace(t.MinVersion) != "" {
+		fmt.Fprintf(b, "min_version = %s\n", strconv.Quote(t.MinVersion))
+	}
 }

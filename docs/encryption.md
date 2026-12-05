@@ -115,3 +115,125 @@ GOWORK=off go test -bench=BenchmarkTracesEncryptionOverhead -benchmem -count=3 -
 | **`ComputeRollups` (30d)** | Plaintext | `3.927 ms/op` (`0` doc fetches) | `13.12 MB`, `15,356` | `218.8 MiB` | — |
 | **`ComputeRollups` (30d)** | `EnvelopeCipher` (ZSTD+GCM) | `3.926 ms/op` (`0` doc fetches, **0% overhead**) | `13.12 MB`, `15,356` | `192.9 MiB` | — |
 
+---
+
+## Tier-1 Transport Security (TLS 1.3 & Optional mTLS)
+
+`MultiDaemon` (`repos.toml` / `repos.json`) supports an optional `[tls]` section for the Streamable HTTP MCP / OTLP / Dashboard listener. When `[tls]` is omitted, the daemon preserves its localhost plaintext HTTP default. When `[tls]` is present, the listener **fails closed** on missing certs/keys, unsupported `min_version`, or `require_client_cert = true` without `client_ca_file`.
+
+```toml
+http_addr = "0.0.0.0:7337"
+
+[tls]
+cert_file = "/etc/treedb/server.crt"
+key_file = "/etc/treedb/server.key"
+client_ca_file = "/etc/treedb/clients-ca.crt"
+require_client_cert = true
+min_version = "1.3" # default "1.3" (rejects TLS 1.2 and below)
+```
+
+---
+
+## External KMS `KeyProvider` Adapters & Minimum IAM Policies
+
+In addition to local `EnvKeyProvider` and `FileKeyProvider`, `internal/crypto` provides lightweight, zero-SDK HTTP/REST `KeyProvider` adapters (all bounded to a `10s` default timeout and fail-closed on missing credentials, 4xx/5xx responses, or timeouts):
+
+- **`VaultTransitKeyProvider`**: `POST /v1/<mount>/encrypt/<kek_id>` and `/decrypt/<kek_id>` with `X-Vault-Token` (and optional `X-Vault-Namespace`).
+- **`GCPKMSKeyProvider`**: `POST /v1/<keyName>:encrypt` and `:decrypt` with `Authorization: Bearer` (static token or dynamic `TokenSource`).
+- **`AWSKMSKeyProvider`**: AWS KMS JSON-RPC 1.1 (`TrentService.Encrypt` and `TrentService.Decrypt`) with built-in AWS SigV4 signing (`AWS4-HMAC-SHA256`).
+
+### Separation of Duties (Minimum Runtime IAM Policies)
+
+The `treedb-repo-mcp` runtime role MUST only be granted encrypt/decrypt permissions on the specific KEK — **never** key deletion or policy administration permissions:
+
+- **AWS KMS (IAM Policy):**
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": [
+          "kms:Encrypt",
+          "kms:Decrypt",
+          "kms:GenerateDataKey"
+        ],
+        "Resource": "arn:aws:kms:us-east-1:123456789012:key/<kek-uuid>"
+      }
+    ]
+  }
+  ```
+  *(Never grant `kms:ScheduleKeyDeletion`, `kms:DisableKey`, or `kms:PutKeyPolicy` to the DB runtime role.)*
+
+- **GCP Cloud KMS:** Grant `roles/cloudkms.cryptoKeyEncrypterDecrypter` scoped to the single `CryptoKey` resource (`projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>`). Never grant `roles/cloudkms.admin`.
+
+- **HashiCorp Vault Transit Policy:**
+  ```hcl
+  path "transit/encrypt/treedb-kek-*" {
+    capabilities = ["update"]
+  }
+  path "transit/decrypt/treedb-kek-*" {
+    capabilities = ["update"]
+  }
+  ```
+
+---
+
+## Operator Key-Lifecycle CLI & GDPR Crypto-Shredding Runbook
+
+The `treedb-repo-mcp key` subcommand manages `keystore.json` safely with separation of duties (`status` and `shred-tenant` do not require KEK credentials):
+
+### 1. Inspect Keystore Status (No KEK Required)
+
+```bash
+treedb-repo-mcp key status --keystore /var/lib/treedb/keystore.json [--json]
+```
+
+### 2. Zero-Downtime KEK Rotation
+
+Re-wraps all active DEKs from `--old-kek-id` to `--new-kek-id` atomically with zero rewrite of `traces-db`:
+
+```bash
+# Using 0600 local keyfiles (or --old-kek-env / --new-kek-env):
+treedb-repo-mcp key rotate-kek \
+  --keystore /var/lib/treedb/keystore.json \
+  --old-kek-id kek-2026-v1 \
+  --new-kek-id kek-2026-v2 \
+  --old-kek-file /etc/treedb/kek-v1.key \
+  --new-kek-file /etc/treedb/kek-v2.key
+```
+
+### 3. GDPR / Tenant Offboarding Crypto-Shredding
+
+Permanently zeroes and destroys all wrapped DEKs for `<tenant_id>` in `keystore.json`. Fails closed unless `--confirm` is explicitly passed:
+
+```bash
+treedb-repo-mcp key shred-tenant \
+  --keystore /var/lib/treedb/keystore.json \
+  --tenant tenant-alpha \
+  --confirm
+```
+
+After shredding:
+- Direct decryption of `tenant-alpha` payloads fails immediately with `crypto.ErrKeyRevoked`.
+- `TraceStore` read paths (`GetSpan`, `GetTraceTree`, `ComputeRollups`) degrade `tenant-alpha` payload fields to `"[crypto-shredded]"` without crashing or affecting other tenants.
+- All other tenants remain 100% readable.
+
+---
+
+## RLS Adversarial & Selectivity Validation (`internal/traces/rls_adversarial_test.go`)
+
+- **`TestRLSAdversarial_ZeroCrossTenantLeaks`**: Property-based multi-tenant test suite over both `plaintext_bm25_columnar` (`EnableBM25: true`, `typed_column_part`) and `encrypted_envelope_columnar` (`EnvelopeCipher`, `typed_column_part`, verifying `BM25Enabled() == false`). Proves **0 cross-tenant leaks** across `ListTraces`, `GetTraceTree`, `ComputeRollups` (`1h`/`24h` adaptive `row_scan` and `7d`/`30d` `typed_column_part`), BM25 `q=` canary probes, `RedactPayloads: true` (0 payload leaks & unprobable via `q=`), and `RevokeTenantDEK` crypto-shredding.
+- **`BenchmarkTracesRLSSelectivitySweep`** (20,000 spans, 30d window, Apple M3, `-count=3` medians):
+
+| Tenant Share (Spans) | Mode | Latency (ms/op) | `B/op` | `allocs/op` | `DocFetches` |
+|---|---|---:|---:|---:|---:|
+| **0.1%** (20) | `columnar` | `4.448 ms/op` | `22.92 MB` | `57,274` | `2` |
+| **0.1%** (20) | `row_scan` | `0.2316 ms/op` | `40.57 KB` | `404` | `20` |
+| **1%** (200) | `columnar` | `8.604 ms/op` | `32.60 MB` | `57,786` | `0` |
+| **1%** (200) | `row_scan` | `1.582 ms/op` | `108.3 KB` | `2,889` | `200` |
+| **10%** (2,000) | `columnar` | `5.312 ms/op` | `32.74 MB` | `57,813` | `0` |
+| **10%** (2,000) | `row_scan` | `15.44 ms/op` | `950.8 KB` | `30,136` | `2,000` |
+| **50%** (10,000) | `columnar` | `4.746 ms/op` | `33.39 MB` | `60,009` | `4` |
+| **50%** (10,000) | `row_scan` | `71.64 ms/op` | `4.27 MB` | `148,281` | `10,000` |
+
