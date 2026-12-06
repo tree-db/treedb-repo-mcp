@@ -12,6 +12,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
 	"github.com/snissn/treedb-repo-mcp/internal/dashboard"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
@@ -373,6 +374,12 @@ func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpO
 		return err
 	}
 	waitBG := md.StartBackgroundSync(ctx)
+	var waitProber func()
+	if cs := md.ControlStore(); cs != nil && cs.Coord() != nil {
+		waitProber = coord.StartComputePressureProber(ctx, cs.Coord(), coord.ComputeProberConfig{
+			Logf: log.Printf,
+		})
+	}
 	var waitInit func()
 	serveErr := md.ServeWithReady(ctx, srv, func() {
 		if !skipInitialSync {
@@ -382,6 +389,9 @@ func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpO
 	cancel()
 	if waitInit != nil {
 		waitInit()
+	}
+	if waitProber != nil {
+		waitProber()
 	}
 	waitBG()
 	return serveErr

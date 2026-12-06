@@ -2,6 +2,7 @@ package coord
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -190,5 +191,146 @@ func TestComputeAgentPushedPressureAndShadowCircuitBreaker(t *testing.T) {
 	}
 	if rec.Recommended != nil {
 		t.Fatalf("expected draining laptop to be ineligible")
+	}
+}
+
+func TestComputeCPUOverloadGateUncappedRatioAndUnleasedWarnings(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time { return now }
+
+	_, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host185", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.185",
+		Cores: 16, MemTotalGB: 128, MaxSlots: 6, Tags: []string{"linux"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host111", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.111",
+		Cores: 16, MemTotalGB: 64, MaxSlots: 4, Tags: []string{"linux"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Load1/Cores >= 1.25 (20/16 = 1.25x) marks host185 overloaded, ineligible, and skipped by auto_pick.
+	memOK := 80.0
+	if _, err := svc.ReportComputePressure(ctx, ComputePressureInput{
+		HostID: "host185", MemAvailGB: &memOK, SwapPressure: "normal", Load1: 20.0, ReportedBy: "daemon-prober", TTLSec: 60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ReportComputePressure(ctx, ComputePressureInput{
+		HostID: "host111", MemAvailGB: &memOK, SwapPressure: "normal", Load1: 4.0, ReportedBy: "daemon-prober", TTLSec: 60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, err := svc.RecommendComputeHost(ctx, ComputeAcquireInput{AutoPick: true, Workload: "go-test-race"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Recommended == nil || rec.Recommended.Host.HostID != "host111" {
+		t.Fatalf("expected host111 to be recommended when host185 is CPU overloaded, got %+v", rec)
+	}
+	var st185 *ComputeHostStatus
+	for i := range rec.Candidates {
+		if rec.Candidates[i].Host.HostID == "host185" {
+			st185 = &rec.Candidates[i]
+		}
+	}
+	if st185 == nil {
+		t.Fatal("host185 missing from candidates")
+	}
+	if st185.EffectiveState != "overloaded" {
+		t.Fatalf("expected host185 effective_state=overloaded, got %q", st185.EffectiveState)
+	}
+	if st185.Eligible {
+		t.Fatalf("expected host185 eligible=false when loadRatio>=1.25")
+	}
+	if !strings.Contains(st185.SkipReason, "cpu_load=20.00/16 (1.25x)") {
+		t.Fatalf("unexpected skip_reason: %q", st185.SkipReason)
+	}
+	// 0 active leases with high CPU load triggers UnleasedLoadWarning.
+	if !strings.Contains(st185.UnleasedLoadWarning, "high CPU load (20.00/16 = 1.25x) with 0 active leases (0 stale)") {
+		t.Fatalf("unexpected unleased_load_warning: %q", st185.UnleasedLoadWarning)
+	}
+
+	// Force: true still allows acquiring on CPU-overloaded host.
+	forced, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host185", AgentID: "agy-force", Workload: "go-build", Force: true,
+	})
+	if err != nil || !forced.Acquired || forced.Host.HostID != "host185" {
+		t.Fatalf("expected Force:true acquire on overloaded host185 to succeed, got err=%v res=%+v", err, forced)
+	}
+
+	// 2. Uncapped loadRatio ordering: 56/16 = 3.5x must score higher (worse) than 32/16 = 2.0x.
+	if _, err := svc.ReportComputePressure(ctx, ComputePressureInput{
+		HostID: "host185", MemAvailGB: &memOK, SwapPressure: "normal", Load1: 56.0, ReportedBy: "daemon-prober", TTLSec: 60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ReportComputePressure(ctx, ComputePressureInput{
+		HostID: "host111", MemAvailGB: &memOK, SwapPressure: "normal", Load1: 32.0, ReportedBy: "daemon-prober", TTLSec: 60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	forcedRec, err := svc.RecommendComputeHost(ctx, ComputeAcquireInput{
+		AutoPick: true, Workload: "go-build", Force: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if forcedRec.Recommended == nil || forcedRec.Recommended.Host.HostID != "host111" {
+		t.Fatalf("expected host111 (2.0x) to beat host185 (3.5x) with uncapped loadRatio, got %+v", forcedRec)
+	}
+	var score185, score111 float64
+	for _, c := range forcedRec.Candidates {
+		if c.Host.HostID == "host185" {
+			score185 = c.Score
+		}
+		if c.Host.HostID == "host111" {
+			score111 = c.Score
+		}
+	}
+	if score185 <= score111 || score185 < 3.0 {
+		t.Fatalf("expected uncapped loadRatio score185 (%.3f) > score111 (%.3f) and >= 3.0", score185, score111)
+	}
+
+	// 3. Stale lease + active lease + CPU overload (>= 1.25x) triggers stale-lease orphaned-process warning.
+	// Let forced lease on host185 become stale, then acquire a fresh active lease on host185 with Force:true.
+	now = now.Add(DefaultComputeLeaseTTLSec*time.Second + 10*time.Second)
+	if _, err := svc.ReportComputePressure(ctx, ComputePressureInput{
+		HostID: "host185", MemAvailGB: &memOK, SwapPressure: "normal", Load1: 24.0, ReportedBy: "daemon-prober", TTLSec: 60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host185", AgentID: "agy-active", Workload: "go-build", Force: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := svc.ComputePoolSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap185 *ComputeHostStatus
+	for i := range snap.Hosts {
+		if snap.Hosts[i].Host.HostID == "host185" {
+			snap185 = &snap.Hosts[i]
+		}
+	}
+	if snap185 == nil {
+		t.Fatal("host185 missing from pool snapshot")
+	}
+	if snap185.UsedSlots == 0 || len(snap185.StaleLeases) != 1 {
+		t.Fatalf("expected used_slots>0 and 1 stale lease, got used=%d stale=%d", snap185.UsedSlots, len(snap185.StaleLeases))
+	}
+	if !strings.Contains(snap185.UnleasedLoadWarning, "CPU overloaded (24.00/16 = 1.50x) with 1 stale lease(s) — possible orphaned process") {
+		t.Fatalf("expected stale-lease overload warning, got %q", snap185.UnleasedLoadWarning)
 	}
 }

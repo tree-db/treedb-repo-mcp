@@ -21,6 +21,8 @@ const (
 	MaxComputePressureTTLSec     = 600  // 10 minutes
 	computeShadowDecaySec        = 20.0 // anti-thundering-herd shadow decay
 	defaultCloudBias             = 0.35 // prefer free LAN/local unless cloud requested
+	defaultCPUOverloadRatio      = 1.25 // load1/cores threshold marking host overloaded
+	defaultUnleasedLoadWarnRatio = 0.75 // load1/cores threshold warning on 0-lease CPU load
 )
 
 // ComputeHostRecord is a durable compute host entry stored in TreeDB (compute_hosts).
@@ -199,6 +201,7 @@ type ComputeHostStatus struct {
 	RecommendedGoP      int                      `json:"recommended_go_p"`
 	Eligible            bool                     `json:"eligible"`
 	SkipReason          string                   `json:"skip_reason,omitempty"`
+	UnleasedLoadWarning string                   `json:"unleased_load_warning,omitempty"`
 }
 
 // ComputeRecommendation is returned by RecommendComputeHost.
@@ -289,7 +292,7 @@ func normalizeSwapPressure(raw string) string {
 		return "critical"
 	case "warn", "warning", "medium":
 		return "warn"
-	case "normal", "ok", "low":
+	case "normal", "ok", "low", "none":
 		return "normal"
 	default:
 		return ""
@@ -841,13 +844,28 @@ func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []
 		expired := s.isHostExpired(h, nowUnix)
 		overloaded := false
 		overloadReason := ""
+		var loadRatio float64
 		if freshPressure != nil {
+			if h.Cores > 0 && freshPressure.Load1 > 0 {
+				loadRatio = freshPressure.Load1 / float64(h.Cores)
+			}
 			if freshPressure.SwapPressure == "critical" {
 				overloaded = true
 				overloadReason = "swap_pressure=critical"
 			} else if st.EffectiveMemAvailGB != nil && *st.EffectiveMemAvailGB < h.MemReserveGB+reqEstMem {
 				overloaded = true
 				overloadReason = fmt.Sprintf("mem_avail=%.1fGB < reserve+need=%.1fGB", *st.EffectiveMemAvailGB, h.MemReserveGB+reqEstMem)
+			}
+			if !overloaded && loadRatio >= defaultCPUOverloadRatio {
+				overloaded = true
+				overloadReason = fmt.Sprintf("cpu_load=%.2f/%d (%.2fx)", freshPressure.Load1, h.Cores, loadRatio)
+			}
+			if h.Cores > 0 {
+				if loadRatio >= defaultUnleasedLoadWarnRatio && st.UsedSlots == 0 {
+					st.UnleasedLoadWarning = fmt.Sprintf("high CPU load (%.2f/%d = %.2fx) with 0 active leases (%d stale)", freshPressure.Load1, h.Cores, loadRatio, len(st.StaleLeases))
+				} else if loadRatio >= defaultCPUOverloadRatio && len(st.StaleLeases) > 0 {
+					st.UnleasedLoadWarning = fmt.Sprintf("CPU overloaded (%.2f/%d = %.2fx) with %d stale lease(s) — possible orphaned process", freshPressure.Load1, h.Cores, loadRatio, len(st.StaleLeases))
+				}
 			}
 		}
 
@@ -908,11 +926,8 @@ func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []
 		if reqExclusive {
 			postSlots = float64(st.UsedSlots) / float64(max(1, h.MaxSlots))
 		}
-		var loadRatio, swapPenalty float64
+		var swapPenalty float64
 		if freshPressure != nil {
-			if h.Cores > 0 && freshPressure.Load1 > 0 {
-				loadRatio = math.Min(1.5, freshPressure.Load1/float64(h.Cores))
-			}
 			switch freshPressure.SwapPressure {
 			case "warn":
 				swapPenalty = 0.65
@@ -1047,6 +1062,9 @@ func formatSelectionReason(chosen ComputeHostStatus, all []ComputeHostStatus) st
 	}
 	if chosen.EffectiveMemAvailGB != nil {
 		parts = append(parts, fmt.Sprintf("mem_avail=%.1fGB", *chosen.EffectiveMemAvailGB))
+	}
+	if chosen.UnleasedLoadWarning != "" {
+		parts = append(parts, "warning: "+chosen.UnleasedLoadWarning)
 	}
 	var skipped []string
 	for _, c := range all {
