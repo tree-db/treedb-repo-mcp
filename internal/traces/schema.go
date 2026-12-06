@@ -30,6 +30,15 @@ const (
 
 	// DefaultMetadataTTL is the default Tier-2 retention for span metadata records (90 days).
 	DefaultMetadataTTL = 90 * 24 * time.Hour
+
+	// DefaultBM25AutoFlushBytes is the default unflushed span-JSON byte threshold
+	// at which TraceStore flushes & checkpoints when EnableBM25 is active, keeping
+	// peak RSS bounded during large bulk ingests.
+	DefaultBM25AutoFlushBytes = 8 << 20
+
+	// DefaultAutoFlushBytes is the default unflushed span-JSON byte threshold
+	// when EnableBM25 is disabled.
+	DefaultAutoFlushBytes = 32 << 20
 )
 
 // ErrInvalidSpan is returned when a span fails validation (e.g., missing trace_id or span_id).
@@ -56,6 +65,7 @@ type TraceStoreOptions struct {
 	EnableEngineRLS   bool                     // enable native TreeDB engine-level Row-Level Security on spans (tenant_id)
 	DisableColumnar   bool                     // opt-out of typed_column_part columnar sidecars (default false = enabled)
 	EnableBM25        bool                     // opt-in TreeDB text_v2 BM25 index on input_text, output_text, error_message (ignored when PayloadCipher != nil)
+	AutoFlushBytes    int64                    // unflushed span JSON bytes before auto-flush+checkpoint (0 = default 8 MiB w/ BM25 or 32 MiB; < 0 disables)
 }
 
 func (o TraceStoreOptions) withDefaults() TraceStoreOptions {
@@ -67,6 +77,13 @@ func (o TraceStoreOptions) withDefaults() TraceStoreOptions {
 	}
 	if o.MetadataTTL <= 0 {
 		o.MetadataTTL = DefaultMetadataTTL
+	}
+	if o.AutoFlushBytes == 0 {
+		if o.EnableBM25 && o.PayloadCipher == nil {
+			o.AutoFlushBytes = DefaultBM25AutoFlushBytes
+		} else {
+			o.AutoFlushBytes = DefaultAutoFlushBytes
+		}
 	}
 	if o.PayloadCipher != nil && o.PayloadEncAlg == "" {
 		if meta, ok := o.PayloadCipher.(envelopeCipherMetadata); ok && meta.Algorithm() != "" {

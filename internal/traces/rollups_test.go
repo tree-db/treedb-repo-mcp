@@ -262,7 +262,13 @@ func TestRollups_ColumnarParityWithRowScan(t *testing.T) {
 				t.Fatalf("expected rowStore ColumnarAggUsed=false")
 			}
 
-			got, err := colStore.ComputeRollups(ctx, tc.q)
+			colQ := tc.q
+			if tc.wantColumnar {
+				// Parity suite uses a small fixture; force columnar explicitly so
+				// adaptive selectivity routing does not short-circuit tiny fixtures to row_scan.
+				colQ.ForceColumnar = true
+			}
+			got, err := colStore.ComputeRollups(ctx, colQ)
 			if err != nil {
 				t.Fatalf("colStore.ComputeRollups: %v", err)
 			}
@@ -301,7 +307,9 @@ func TestRollups_ColumnarParityWithRowScan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rowStore.ComputeRollups post-prune: %v", err)
 	}
-	gotPost, err := colStore.ComputeRollups(ctx, postPruneQ)
+	postPruneColQ := postPruneQ
+	postPruneColQ.ForceColumnar = true
+	gotPost, err := colStore.ComputeRollups(ctx, postPruneColQ)
 	if err != nil {
 		t.Fatalf("colStore.ComputeRollups post-prune: %v", err)
 	}
@@ -309,6 +317,97 @@ func TestRollups_ColumnarParityWithRowScan(t *testing.T) {
 		t.Fatalf("expected ColumnarAggUsed=true after Prune mutations, got path=%q", gotPost.ExecutionPath)
 	}
 	assertRollupParity(t, "post_prune_tenant_a", gotPost, wantPost)
+}
+
+func TestRollups_AdaptiveSelectivityRouterAndColumnPartCompaction(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{EnableBM25: false})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	base := time.Now().UTC()
+	// Insert 10 spans for selective tenant-small (<= 512) and 600 spans for broad tenant-large (> 512)
+	// across multiple batches so multiple insert-only columnar parts are created.
+	for b := 0; b < 6; b++ {
+		batch := make([]SpanRecord, 0, 102)
+		if b == 0 {
+			for i := 0; i < 10; i++ {
+				batch = append(batch, SpanRecord{
+					TraceID:     fmt.Sprintf("tr-small-%d", i),
+					SpanID:      fmt.Sprintf("sp-small-%d", i),
+					TenantID:    "tenant-small",
+					AgentID:     "agent-small",
+					StartNs:     base.Add(-time.Duration(i+1) * 24 * time.Hour).UnixNano(),
+					DurationMs:  20,
+					InputTokens: 100,
+				})
+			}
+		}
+		for i := 0; i < 100; i++ {
+			idx := b*100 + i
+			batch = append(batch, SpanRecord{
+				TraceID:     fmt.Sprintf("tr-large-%d", idx),
+				SpanID:      fmt.Sprintf("sp-large-%d", idx),
+				TenantID:    "tenant-large",
+				AgentID:     "agent-large",
+				StartNs:     base.Add(-time.Duration(idx%25+1) * 24 * time.Hour).UnixNano(),
+				DurationMs:  35,
+				InputTokens: 200,
+			})
+		}
+		if _, err := ts.WriteSpans(ctx, batch); err != nil {
+			t.Fatalf("WriteSpans batch %d: %v", b, err)
+		}
+	}
+	if err := ts.SyncDurable(); err != nil {
+		t.Fatalf("SyncDurable: %v", err)
+	}
+
+	// Selective tenant (10 spans <= 512) on a 30d window must route to row_scan automatically.
+	smallRes, err := ts.ComputeRollups(ctx, RollupQuery{
+		Window: 30 * 24 * time.Hour,
+		Scope:  &SecurityContext{TenantID: "tenant-small"},
+	})
+	if err != nil {
+		t.Fatalf("ComputeRollups(tenant-small): %v", err)
+	}
+	if smallRes.TotalSpans != 10 {
+		t.Fatalf("tenant-small TotalSpans=%d, want 10", smallRes.TotalSpans)
+	}
+	if smallRes.ColumnarAggUsed || smallRes.ExecutionPath != ExecutionPathRowScan {
+		t.Fatalf("tenant-small expected adaptive row_scan, got columnar=%v path=%q", smallRes.ColumnarAggUsed, smallRes.ExecutionPath)
+	}
+
+	// Broad tenant (600 spans > 512) on a 30d window must route to typed_column_part automatically.
+	largeRes, err := ts.ComputeRollups(ctx, RollupQuery{
+		Window: 30 * 24 * time.Hour,
+		Scope:  &SecurityContext{TenantID: "tenant-large"},
+	})
+	if err != nil {
+		t.Fatalf("ComputeRollups(tenant-large): %v", err)
+	}
+	if largeRes.TotalSpans != 600 {
+		t.Fatalf("tenant-large TotalSpans=%d, want 600", largeRes.TotalSpans)
+	}
+	if !largeRes.ColumnarAggUsed {
+		t.Fatalf("tenant-large expected adaptive typed_column_part, got path=%q", largeRes.ExecutionPath)
+	}
+
+	// CompactColumnParts must merge insert-only parts cleanly and preserve exact rollup parity.
+	if _, err := ts.CompactColumnParts(ctx); err != nil {
+		t.Fatalf("CompactColumnParts: %v", err)
+	}
+	largePost, err := ts.ComputeRollups(ctx, RollupQuery{
+		Window: 30 * 24 * time.Hour,
+		Scope:  &SecurityContext{TenantID: "tenant-large"},
+	})
+	if err != nil {
+		t.Fatalf("ComputeRollups(tenant-large post-compact): %v", err)
+	}
+	assertRollupParity(t, "tenant_large_post_compact", largePost, largeRes)
 }
 
 func TestTraceStore_ColumnarAndBM25Reopen(t *testing.T) {

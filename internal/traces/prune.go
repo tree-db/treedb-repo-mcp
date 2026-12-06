@@ -273,6 +273,45 @@ func isTransientCompactConflict(err error) bool {
 		strings.Contains(msg, "concurrent mutation")
 }
 
+// CompactColumnParts merges small insert-only typed_column_part generations
+// into bounded-memory merged parts to minimize part-header overhead during
+// columnar rollups. It is a no-op when columnar sidecars are disabled.
+func (s *TraceStore) CompactColumnParts(ctx context.Context) (collections.ColumnStoreCompactStats, error) {
+	var stats collections.ColumnStoreCompactStats
+	if s == nil {
+		return stats, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+	s.compactMu.Lock()
+	defer s.compactMu.Unlock()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || !s.columnarEnabled || s.spansCol == nil {
+		return stats, nil
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if err := s.syncDurable(); err != nil {
+		return stats, err
+	}
+	var err error
+	stats, err = s.spansCol.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{
+		MergeInsertOnlyParts: true,
+		TargetMergedPartRows: 16384,
+	})
+	if err != nil {
+		return stats, fmt.Errorf("traces: compact column parts: %w", err)
+	}
+	return stats, nil
+}
+
 // CompactIfNeeded inspects traces-db compaction debt and runs full TreeDB
 // storage compaction (including ValueLogGC / ValueLogRewrite / IndexVacuum /
 // LeafGenerationGC) when policy debt is non-empty.

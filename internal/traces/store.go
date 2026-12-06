@@ -46,6 +46,7 @@ type TraceStore struct {
 	closed    bool
 
 	tmplEnc             collections.TemplateV1Encoder
+	unflushedBytes      int64
 	leafPackUnsupported atomic.Bool
 	pruneMutationGen    atomic.Uint64
 	pruneSyncedGen      atomic.Uint64
@@ -84,6 +85,9 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 	tdbOpts.BackgroundCheckpointIdleDuration = -1
 	tdbOpts.BackgroundIndexVacuumInterval = -1
 	tdbOpts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+	if opts.EnableBM25 && opts.PayloadCipher == nil {
+		tdbOpts.FlushThreshold = 8 << 20
+	}
 	if opts.EncryptionKeyRing != nil {
 		tdbOpts.EncryptionKeyRing = opts.EncryptionKeyRing
 	}
@@ -591,6 +595,17 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 	}
 	if err != nil {
 		return res, err
+	}
+	var batchBytes int64
+	for _, raw := range rawJSONDocs {
+		batchBytes += int64(len(raw))
+	}
+	s.unflushedBytes += batchBytes
+	if s.opts.AutoFlushBytes > 0 && s.unflushedBytes >= s.opts.AutoFlushBytes {
+		if flushErr := s.syncDurable(); flushErr != nil {
+			return res, flushErr
+		}
+		s.unflushedBytes = 0
 	}
 	res.Accepted = len(ids)
 	return res, nil
