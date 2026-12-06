@@ -986,11 +986,16 @@ func (c *ControlStore) ListToolCallSessions(now time.Time, window time.Duration,
 
 	var docs []eventSessionDoc
 	c.mu.RLock()
-	if c.closed || c.eventsCol == nil {
+	if c.closed {
 		c.mu.RUnlock()
 		return []ToolCallSessionSummary{}
 	}
 	c.eventsMu.RLock()
+	if c.eventsCol == nil {
+		c.eventsMu.RUnlock()
+		c.mu.RUnlock()
+		return []ToolCallSessionSummary{}
+	}
 
 	// Single-snapshot fast path when only the time window is active (default /api/sessions).
 	fastScanned := false
@@ -1174,11 +1179,16 @@ func (c *ControlStore) ListSessionCalls(sessionID string, limit int) ([]EventRec
 	}
 
 	c.mu.RLock()
-	if c.closed || c.eventsCol == nil {
+	if c.closed {
 		c.mu.RUnlock()
 		return []EventRecord{}, nil
 	}
 	c.eventsMu.RLock()
+	if c.eventsCol == nil {
+		c.eventsMu.RUnlock()
+		c.mu.RUnlock()
+		return []EventRecord{}, nil
+	}
 
 	var candidates []EventRecord
 	isImplicit := strings.HasPrefix(sid, "agent:") || strings.HasPrefix(sid, "client:") || strings.HasPrefix(sid, "stateless:")

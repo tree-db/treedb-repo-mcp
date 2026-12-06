@@ -1689,9 +1689,9 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	var rec AgentPresenceRecord
 	if hasCached {
 		rec = cached.rec
-	} else if s.presenceCol != nil {
+	} else {
 		s.mu.RLock()
-		if !s.closed {
+		if !s.closed && s.presenceCol != nil {
 			if raw, err := doccodec.GetJSON(s.presenceCol, []byte(low)); err == nil && len(raw) > 0 {
 				_ = DecodeAgentPresenceRecord(raw, &rec)
 			}
@@ -1857,28 +1857,53 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	dueForPersist := forcePersist || metaChanged || (nowUnix-cached.lastPersisted) >= int64(passivePersistInterval.Seconds())
 
 	persistedAt := cached.lastPersisted
-	if dueForPersist && s.presenceCol != nil && !s.readOnly {
+	if dueForPersist && !s.readOnly {
 		raw, err := jsoncodec.Marshal(rec)
 		if err != nil {
 			return rec, err
 		}
-		unlock := s.lockWrite()
-		if s.closed {
+		var (
+			inserted bool
+			pErr     error
+		)
+		s.presenceWriteMu.Lock()
+		const maxPresenceWriteAttempts = 16
+		for attempt := 0; attempt < maxPresenceWriteAttempts; attempt++ {
+			var unlock func()
+			if attempt >= 2 {
+				unlock = s.lockWriteExclusive()
+			} else {
+				unlock = s.lockWrite()
+			}
+			if s.closed {
+				unlock()
+				s.presenceWriteMu.Unlock()
+				return rec, errors.New("coord: service closed")
+			}
+			if s.presenceCol == nil {
+				unlock()
+				pErr = nil
+				break
+			}
+			if attempt > 0 && s.manager != nil {
+				if reopened, rErr := s.manager.OpenCollection(ColAgentPresence); rErr == nil && reopened != nil {
+					s.presenceCol = reopened
+				}
+			}
+			inserted, pErr = doccodec.UpsertJSON(s.presenceCol, []byte(low), raw)
+			if pErr == nil && inserted {
+				s.presenceCount.Add(1)
+			}
 			unlock()
-			return rec, errors.New("coord: service closed")
-		}
-		inserted, pErr := s.putDocTrack(s.presenceCol, []byte(low), raw)
-		if pErr != nil && strings.Contains(pErr.Error(), "buffered root base mismatch") && s.manager != nil {
-			if reopened, rErr := s.manager.OpenCollection(ColAgentPresence); rErr == nil && reopened != nil {
-				s.presenceCol = reopened
-				inserted, pErr = s.putDocTrack(s.presenceCol, []byte(low), raw)
+			if pErr == nil || !isRetriableRootPublishErr(pErr) {
+				break
+			}
+			if attempt+1 < maxPresenceWriteAttempts {
+				time.Sleep(retryBackoff(attempt))
 			}
 		}
+		s.presenceWriteMu.Unlock()
 		err = pErr
-		if err == nil && inserted {
-			s.presenceCount.Add(1)
-		}
-		unlock()
 		if err == nil && flush {
 			err = s.flushUnlocked()
 		}
@@ -2206,7 +2231,7 @@ func (s *Service) PopPiggybackMessages(ctx context.Context, agentID string, limi
 // "session:"+canonSessionLower when canonical so switching aliases mid-session
 // neither re-scans nor drops messages.
 func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, sessionID string, limit int) []MessageRecord {
-	if s == nil || s.msgCol == nil {
+	if s == nil {
 		return nil
 	}
 	aid := trimRunes(agentID, 120)
@@ -2337,7 +2362,7 @@ func (s *Service) MarkDeliveredForSession(_ context.Context, agentID, sessionID 
 }
 
 func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, bool) {
-	if s == nil || s.readOnly || s.msgCol == nil || len(messageIDs) == 0 {
+	if s == nil || s.readOnly || len(messageIDs) == 0 {
 		return nil, true
 	}
 	low := strings.ToLower(strings.TrimSpace(agentID))
@@ -2353,7 +2378,7 @@ func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, mes
 	func() {
 		unlock := s.lockWrite()
 		defer unlock()
-		if s.closed {
+		if s.closed || s.msgCol == nil {
 			complete = false
 			return
 		}
@@ -2496,7 +2521,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 	}
 
 	// Lazy automatic expiry + duplicate cleanup for dead presence rows (at most once every 10 minutes).
-	if !s.readOnly && s.presenceCol != nil {
+	if !s.readOnly {
 		lastPrune := s.presence.lastAutoPrune.Load()
 		if nowUnix-lastPrune >= autoPruneIntervalSec && s.presence.lastAutoPrune.CompareAndSwap(lastPrune, nowUnix) {
 			_, _ = s.PruneStalePresence(ctx, presenceExpirySec, true)

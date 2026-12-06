@@ -366,3 +366,179 @@ func TestDashboardReadsDoNotBlockDuringSyncDurableOrRecordEvent(t *testing.T) {
 	}
 	closed = true
 }
+
+func TestControlStore_ConcurrentPresenceAndTurns_ZeroRootBaseMismatch(t *testing.T) {
+	dir := t.TempDir()
+	cs, err := OpenControlStore(dir)
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer func() {
+		_ = cs.Close()
+	}()
+
+	ctx := context.Background()
+	const (
+		turnWorkers     = 4
+		presenceWorkers = 4
+		eventWorkers    = 2
+		syncWorkers     = 2
+		itersPerWorker  = 30
+	)
+
+	var (
+		wg             sync.WaitGroup
+		errCount       atomic.Int64
+		rootMismatchCt atomic.Int64
+		turnOps        atomic.Int64
+		presenceOps    atomic.Int64
+		eventOps       atomic.Int64
+		syncOps        atomic.Int64
+		errMu          sync.Mutex
+		firstErrs      []string
+	)
+	recordErr := func(tag string, err error) {
+		if err == nil {
+			return
+		}
+		errCount.Add(1)
+		if strings.Contains(err.Error(), "buffered root base mismatch") {
+			rootMismatchCt.Add(1)
+		}
+		errMu.Lock()
+		if len(firstErrs) < 12 {
+			firstErrs = append(firstErrs, fmt.Sprintf("%s: %v", tag, err))
+		}
+		errMu.Unlock()
+	}
+
+	// 4 concurrent RecordTurn writers (each triggers turnsCol insert + SyncDurable + TouchPresencePassive).
+	for w := 0; w < turnWorkers; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			agentID := fmt.Sprintf("turn-agent-%d", w)
+			sessID := fmt.Sprintf("turn-sess-%d", w)
+			for i := 0; i < itersPerWorker; i++ {
+				if _, err := cs.RecordTurn(ctx, TurnInput{
+					AgentID:   agentID,
+					SessionID: sessID,
+					Host:      "host185",
+					Repo:      "snissn/treedb-repo-mcp",
+					Branch:    "w12/fix-agent-presence-race",
+					TaskRef:   fmt.Sprintf("snissn/treedb-repo-mcp#346-%d-%d", w, i),
+					Status:    "working",
+					Summary:   fmt.Sprintf("Concurrent turn %d from worker %d", i, w),
+				}); err != nil {
+					recordErr(fmt.Sprintf("RecordTurn[w=%d,i=%d]", w, i), err)
+					return
+				}
+				turnOps.Add(1)
+			}
+		}()
+	}
+
+	// 4 concurrent TouchPresence writers hammering agent_presence + flushUnlocked.
+	for w := 0; w < presenceWorkers; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			agentID := fmt.Sprintf("presence-agent-%d", w)
+			sessID := fmt.Sprintf("presence-sess-%d", w)
+			for i := 0; i < itersPerWorker; i++ {
+				if _, err := cs.Coord().TouchPresence(ctx, coord.TouchPresenceInput{
+					AgentID:   agentID,
+					SessionID: sessID,
+					Host:      "host185",
+					Repo:      "snissn/treedb-repo-mcp",
+					Branch:    "w12/fix-agent-presence-race",
+					TaskRef:   fmt.Sprintf("presence-%d-%d", w, i),
+					Status:    "working",
+					Summary:   fmt.Sprintf("Presence heartbeat %d from worker %d", i, w),
+					LastTool:  "agent_activity",
+					IncCalls:  true,
+				}); err != nil {
+					recordErr(fmt.Sprintf("TouchPresence[w=%d,i=%d]", w, i), err)
+					return
+				}
+				presenceOps.Add(1)
+			}
+		}()
+	}
+
+	// 2 concurrent RecordEvent writers hammering mcp_events + repo_usage.
+	for w := 0; w < eventWorkers; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < itersPerWorker; i++ {
+				if err := cs.RecordEvent(EventInput{
+					Tool:      "search_code",
+					Repo:      "snissn/treedb-repo-mcp",
+					AgentID:   fmt.Sprintf("event-agent-%d", w),
+					SessionID: fmt.Sprintf("event-sess-%d", w),
+					LatencyMs: int64(5 + (i % 20)),
+					Hits:      3,
+				}); err != nil {
+					recordErr(fmt.Sprintf("RecordEvent[w=%d,i=%d]", w, i), err)
+					return
+				}
+				eventOps.Add(1)
+			}
+		}()
+	}
+
+	// 2 concurrent SyncDurable + ListActiveAgents workers forcing interleaved FlushAll/Checkpoint + reads.
+	for w := 0; w < syncWorkers; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < itersPerWorker; i++ {
+				if err := cs.SyncDurable(); err != nil {
+					recordErr(fmt.Sprintf("SyncDurable[w=%d,i=%d]", w, i), err)
+					return
+				}
+				_, _ = cs.Coord().ListActiveAgents(ctx, coord.ActiveAgentsOptions{
+					Repo:  "snissn/treedb-repo-mcp",
+					Limit: 50,
+				})
+				syncOps.Add(1)
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	if rootMismatchCt.Load() != 0 {
+		t.Fatalf("expected ZERO buffered root base mismatch errors, got %d (total errs=%d): %v",
+			rootMismatchCt.Load(), errCount.Load(), firstErrs)
+	}
+	if errCount.Load() != 0 {
+		t.Fatalf("expected ZERO errors under concurrent presence+turns+events+sync stress, got %d: %v",
+			errCount.Load(), firstErrs)
+	}
+	if want := int64(turnWorkers * itersPerWorker); turnOps.Load() != want {
+		t.Fatalf("turnOps=%d want %d", turnOps.Load(), want)
+	}
+	if want := int64(presenceWorkers * itersPerWorker); presenceOps.Load() != want {
+		t.Fatalf("presenceOps=%d want %d", presenceOps.Load(), want)
+	}
+	if want := int64(eventWorkers * itersPerWorker); eventOps.Load() != want {
+		t.Fatalf("eventOps=%d want %d", eventOps.Load(), want)
+	}
+	if want := int64(syncWorkers * itersPerWorker); syncOps.Load() != want {
+		t.Fatalf("syncOps=%d want %d", syncOps.Load(), want)
+	}
+
+	turns, err := cs.ListTurns(TurnFilter{Repo: "snissn/treedb-repo-mcp", Limit: 500})
+	if err != nil {
+		t.Fatalf("ListTurns: %v", err)
+	}
+	if len(turns) != turnWorkers*itersPerWorker {
+		t.Fatalf("persisted turns=%d want %d", len(turns), turnWorkers*itersPerWorker)
+	}
+}

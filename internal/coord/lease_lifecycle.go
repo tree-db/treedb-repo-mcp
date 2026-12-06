@@ -18,7 +18,7 @@ const maxLeaseAutoRenewThrottleEntries = 256
 // (with a strictly bounded cache) to avoid COW write amplification, and skips
 // short-lived test leases (<120s).
 func (s *Service) ExtendAgentLeasesPassive(agentID, sessionID string) int {
-	if s == nil || s.readOnly || s.leaseCol == nil {
+	if s == nil || s.readOnly {
 		return 0
 	}
 	if s.leaseCount.Load() == 0 {
@@ -74,7 +74,7 @@ func (s *Service) ExtendAgentLeasesPassive(agentID, sessionID string) int {
 	func() {
 		unlock := s.lockWrite()
 		defer unlock()
-		if s.closed || s.leaseCol == nil {
+		if s.closed || s.leaseCol == nil || s.msgCol == nil {
 			return
 		}
 		now := s.now()
@@ -127,7 +127,7 @@ func (s *Service) ExtendAgentLeasesPassive(agentID, sessionID string) int {
 // message from "treedb-lease-monitor" per TTL cycle so silent agents can either
 // heartbeat (if still working) or release (if done).
 func (s *Service) NotifyExpiringLeases(ctx context.Context, warnWindow time.Duration) int {
-	if s == nil || s.readOnly || s.leaseCol == nil || s.msgCol == nil {
+	if s == nil || s.readOnly {
 		return 0
 	}
 	if s.leaseCount.Load() == 0 {
@@ -153,7 +153,7 @@ func (s *Service) NotifyExpiringLeases(ctx context.Context, warnWindow time.Dura
 	func() {
 		unlock := s.lockWrite()
 		defer unlock()
-		if s.closed || s.leaseCol == nil {
+		if s.closed || s.leaseCol == nil || s.msgCol == nil {
 			return
 		}
 		now := s.now()
@@ -321,7 +321,7 @@ func (s *Service) NotifyExpiringLeases(ctx context.Context, warnWindow time.Dura
 // excludeAgentID. Scans all leases in leaseCol directly so >500 leases never
 // miss a conflict.
 func (s *Service) CheckLeasePaths(_ context.Context, repo string, paths []string, excludeAgentID string) []LeaseRecord {
-	if s == nil || s.leaseCol == nil || len(paths) == 0 {
+	if s == nil || len(paths) == 0 {
 		return nil
 	}
 	normPaths := normalizeOwnedPaths(paths)

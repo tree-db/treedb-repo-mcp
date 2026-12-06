@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"time"
 )
 
 const (
@@ -485,7 +486,7 @@ func resolveSubagentLinks(agents []*AgentSummary, includeChildren string) {
 // duplicate records sharing the same canonical session_id. Records with active
 // leases or live push streams are never pruned.
 func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeDuplicates bool) (int, error) {
-	if s == nil || s.readOnly || s.presenceCol == nil {
+	if s == nil || s.readOnly {
 		return 0, nil
 	}
 	if maxAgeSec <= 0 {
@@ -501,14 +502,12 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 			protected[strings.ToLower(strings.TrimSpace(snap.AgentID))] = true
 		}
 	}
-	if s.leaseCol != nil {
-		for _, l := range s.ListLeases(context.Background(), LeaseFilter{Status: "active", Limit: 500}) {
-			protected[strings.ToLower(strings.TrimSpace(l.HolderAgentID))] = true
-		}
+	for _, l := range s.ListLeases(context.Background(), LeaseFilter{Status: "active", Limit: 500}) {
+		protected[strings.ToLower(strings.TrimSpace(l.HolderAgentID))] = true
 	}
 
 	s.mu.RLock()
-	if s.closed {
+	if s.closed || s.presenceCol == nil {
 		s.mu.RUnlock()
 		return 0, nil
 	}
@@ -593,19 +592,42 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 		return 0, nil
 	}
 
-	unlock := s.lockWrite()
-	if s.closed {
-		unlock()
-		return 0, nil
-	}
+	s.presenceWriteMu.Lock()
 	deleted := 0
 	for low := range toDelete {
-		if ok, err := s.deleteDoc(s.presenceCol, []byte(low)); err == nil && ok {
-			deleted++
-			s.presenceCount.Add(-1)
+		const maxPruneDeleteAttempts = 16
+		for attempt := 0; attempt < maxPruneDeleteAttempts; attempt++ {
+			var unlock func()
+			if attempt >= 2 {
+				unlock = s.lockWriteExclusive()
+			} else {
+				unlock = s.lockWrite()
+			}
+			if s.closed || s.presenceCol == nil {
+				unlock()
+				s.presenceWriteMu.Unlock()
+				return deleted, nil
+			}
+			if attempt > 0 && s.manager != nil {
+				if reopened, rErr := s.manager.OpenCollection(ColAgentPresence); rErr == nil && reopened != nil {
+					s.presenceCol = reopened
+				}
+			}
+			ok, dErr := s.presenceCol.DeleteDocument([]byte(low))
+			if dErr == nil && ok {
+				deleted++
+				s.presenceCount.Add(-1)
+			}
+			unlock()
+			if dErr == nil || !isRetriableRootPublishErr(dErr) {
+				break
+			}
+			if attempt+1 < maxPruneDeleteAttempts {
+				time.Sleep(retryBackoff(attempt))
+			}
 		}
 	}
-	unlock()
+	s.presenceWriteMu.Unlock()
 	if deleted > 0 {
 		_ = s.flushUnlocked()
 	}

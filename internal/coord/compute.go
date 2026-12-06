@@ -386,7 +386,7 @@ func (s *Service) isHostExpired(h ComputeHostRecord, nowUnix int64) bool {
 
 // RegisterComputeHost creates or updates a compute host in TreeDB (compute_hosts).
 func (s *Service) RegisterComputeHost(_ context.Context, in RegisterComputeHostInput) (ComputeHostRecord, error) {
-	if s == nil || s.computeHostCol == nil {
+	if s == nil {
 		return ComputeHostRecord{}, errors.New("coord: compute host collection not initialized")
 	}
 	if s.readOnly {
@@ -402,6 +402,10 @@ func (s *Service) RegisterComputeHost(_ context.Context, in RegisterComputeHostI
 	nowISO := now.Format(time.RFC3339)
 
 	s.mu.Lock()
+	if s.computeHostCol == nil {
+		s.mu.Unlock()
+		return ComputeHostRecord{}, errors.New("coord: compute host collection not initialized")
+	}
 	var rec ComputeHostRecord
 	existed := false
 	if raw, err := doccodec.GetJSON(s.computeHostCol, []byte(hostID)); err == nil && len(raw) > 0 {
@@ -525,7 +529,7 @@ func (s *Service) RegisterComputeHost(_ context.Context, in RegisterComputeHostI
 
 // SetComputeHostStatus transitions a host between active, draining, and offline.
 func (s *Service) SetComputeHostStatus(_ context.Context, hostID, status string) (ComputeHostRecord, error) {
-	if s == nil || s.computeHostCol == nil {
+	if s == nil {
 		return ComputeHostRecord{}, errors.New("coord: compute host collection not initialized")
 	}
 	if s.readOnly {
@@ -539,6 +543,10 @@ func (s *Service) SetComputeHostStatus(_ context.Context, hostID, status string)
 	now := s.nowFn()
 
 	s.mu.Lock()
+	if s.computeHostCol == nil {
+		s.mu.Unlock()
+		return ComputeHostRecord{}, errors.New("coord: compute host collection not initialized")
+	}
 	raw, err := doccodec.GetJSON(s.computeHostCol, []byte(hid))
 	if err != nil || len(raw) == 0 {
 		s.mu.Unlock()
@@ -568,7 +576,7 @@ func (s *Service) SetComputeHostStatus(_ context.Context, hostID, status string)
 
 // RemoveComputeHost removes a compute host from TreeDB and clears its in-memory pressure hint.
 func (s *Service) RemoveComputeHost(_ context.Context, hostID string) error {
-	if s == nil || s.computeHostCol == nil {
+	if s == nil {
 		return errors.New("coord: compute host collection not initialized")
 	}
 	if s.readOnly {
@@ -579,6 +587,10 @@ func (s *Service) RemoveComputeHost(_ context.Context, hostID string) error {
 		return errors.New("host_id is required")
 	}
 	s.mu.Lock()
+	if s.computeHostCol == nil {
+		s.mu.Unlock()
+		return errors.New("coord: compute host collection not initialized")
+	}
 	deleted, err := s.deleteDoc(s.computeHostCol, []byte(hid))
 	delete(s.computePressure, hid)
 	delete(s.computeShadows, hid)
@@ -1051,7 +1063,7 @@ func formatSelectionReason(chosen ComputeHostStatus, all []ComputeHostStatus) st
 
 // AcquireComputeLease atomically selects (when auto_pick=true) and acquires a compute lease.
 func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput) (ComputeLeaseResult, error) {
-	if s == nil || s.computeLeaseCol == nil || s.computeHostCol == nil {
+	if s == nil {
 		return ComputeLeaseResult{}, errors.New("coord: compute collections not initialized")
 	}
 	if s.readOnly {
@@ -1095,6 +1107,10 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 	nowISO := now.Format(time.RFC3339)
 
 	s.mu.Lock()
+	if s.computeLeaseCol == nil || s.computeHostCol == nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, errors.New("coord: compute collections not initialized")
+	}
 	if in.HostPressure != nil {
 		s.recordPressureLocked(in.HostPressure, explicitHost, agentID, now)
 	}
@@ -1175,7 +1191,7 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 
 // HeartbeatComputeLease extends an active compute lease.
 func (s *Service) HeartbeatComputeLease(_ context.Context, in ComputeHeartbeatInput) (ComputeLeaseResult, error) {
-	if s == nil || s.computeLeaseCol == nil {
+	if s == nil {
 		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
 	}
 	if s.readOnly {
@@ -1189,6 +1205,10 @@ func (s *Service) HeartbeatComputeLease(_ context.Context, in ComputeHeartbeatIn
 	nowUnix := now.Unix()
 
 	s.mu.Lock()
+	if s.computeLeaseCol == nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
+	}
 	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
 	if err != nil || len(raw) == 0 {
 		s.mu.Unlock()
@@ -1250,7 +1270,7 @@ func (s *Service) HeartbeatComputeLease(_ context.Context, in ComputeHeartbeatIn
 
 // ReleaseComputeLease releases a compute lease.
 func (s *Service) ReleaseComputeLease(_ context.Context, in ComputeReleaseInput) (ComputeLeaseResult, error) {
-	if s == nil || s.computeLeaseCol == nil {
+	if s == nil {
 		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
 	}
 	if s.readOnly {
@@ -1263,6 +1283,10 @@ func (s *Service) ReleaseComputeLease(_ context.Context, in ComputeReleaseInput)
 	now := s.nowFn()
 
 	s.mu.Lock()
+	if s.computeLeaseCol == nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
+	}
 	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
 	if err != nil || len(raw) == 0 {
 		s.mu.Unlock()
@@ -1299,7 +1323,7 @@ func (s *Service) ReleaseComputeLease(_ context.Context, in ComputeReleaseInput)
 
 // OverrideComputeLease forcefully releases a compute lease with an audited override reason.
 func (s *Service) OverrideComputeLease(_ context.Context, in ComputeOverrideInput) (ComputeLeaseResult, error) {
-	if s == nil || s.computeLeaseCol == nil {
+	if s == nil {
 		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
 	}
 	if s.readOnly {
@@ -1317,6 +1341,10 @@ func (s *Service) OverrideComputeLease(_ context.Context, in ComputeOverrideInpu
 	nowISO := now.Format(time.RFC3339)
 
 	s.mu.Lock()
+	if s.computeLeaseCol == nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
+	}
 	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
 	if err != nil || len(raw) == 0 {
 		s.mu.Unlock()

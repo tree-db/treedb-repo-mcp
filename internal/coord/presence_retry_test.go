@@ -64,3 +64,49 @@ func TestTouchPresenceConcurrentFlushNoTransientFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestTouchPresenceWithExclusiveWriteLockerNoTransientFailure(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+
+	var fence sync.RWMutex
+	svc.SetWriteFence(&fence)
+	svc.SetExclusiveWriteLocker(func() func() {
+		fence.Lock()
+		return fence.Unlock
+	})
+
+	ctx := context.Background()
+	const workers = 8
+	const iters = 30
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*iters)
+
+	for w := 0; w < workers; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			agentID := fmt.Sprintf("agent-excl-%d", w)
+			for i := 0; i < iters; i++ {
+				if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+					AgentID:   agentID,
+					SessionID: fmt.Sprintf("sess-excl-%d", w),
+					Repo:      "snissn/treedb-repo-mcp",
+					TaskRef:   fmt.Sprintf("task-excl-%d-%d", w, i),
+					Summary:   fmt.Sprintf("presence update %d", i),
+				}); err != nil {
+					errCh <- fmt.Errorf("worker %d iter %d TouchPresence: %w", w, i, err)
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}

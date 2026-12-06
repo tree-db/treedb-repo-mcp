@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	randv2 "math/rand/v2"
 	"os"
 	"path/filepath"
 	"sort"
@@ -278,6 +279,10 @@ func OpenControlStore(dir string) (*ControlStore, error) {
 		return nil, err
 	}
 	coordSvc.SetWriteFence(&cs.writeMu)
+	coordSvc.SetExclusiveWriteLocker(func() func() {
+		cs.writeMu.Lock()
+		return cs.writeMu.Unlock
+	})
 	cs.coord = coordSvc
 	return cs, nil
 }
@@ -633,7 +638,27 @@ func (c *ControlStore) SyncDurable() error {
 
 // syncDurable serializes FlushAll + Checkpoint under syncMu while callers hold
 // c.mu.RLock(), never blocking concurrent readers or fast collection writes.
+// If optimistic FlushAll/Checkpoint still hits a retriable root-publish conflict
+// under heavy concurrent multi-collection writes, it escalates once under the
+// writer-only writeMu fence (strict lock order: mu -> writeMu -> syncMu;
+// dashboard readers remain unblocked).
 func (c *ControlStore) syncDurable() error {
+	if c.closed {
+		return nil
+	}
+	err := c.syncDurableOnce()
+	if err != nil && isRetriableRootPublishErr(err) {
+		c.writeMu.Lock()
+		err = c.syncDurableOnce()
+		c.writeMu.Unlock()
+	}
+	return err
+}
+
+// syncDurableOnce runs FlushAll + Checkpoint under syncMu. Callers that already
+// hold c.writeMu.Lock() (such as CompactIfNeeded) must call syncDurableOnce
+// directly instead of syncDurable to avoid re-acquiring writeMu.
+func (c *ControlStore) syncDurableOnce() error {
 	if c.closed {
 		return nil
 	}
@@ -643,7 +668,15 @@ func (c *ControlStore) syncDurable() error {
 		return err
 	}
 	if c.backend != nil {
-		return c.backend.Checkpoint()
+		var err error
+		for attempt := 0; attempt < 16; attempt++ {
+			err = c.backend.Checkpoint()
+			if err == nil || !isRetriableRootPublishErr(err) {
+				return err
+			}
+			time.Sleep(retryWriteBackoff(attempt))
+		}
+		return err
 	}
 	return nil
 }
@@ -652,10 +685,20 @@ func isRetriableRootPublishErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, collections.ErrConcurrentMutation) {
+		return true
+	}
 	msg := err.Error()
 	return strings.Contains(msg, "concurrent modification detected during ordered root publish") ||
 		strings.Contains(msg, "concurrent modification detected during ordered root group publish") ||
-		strings.Contains(msg, "durable-root candidate base changed:")
+		strings.Contains(msg, "durable-root candidate base changed:") ||
+		strings.Contains(msg, "buffered root base mismatch")
+}
+
+func retryWriteBackoff(attempt int) time.Duration {
+	base := time.Duration(1<<min(attempt, 6)) * 100 * time.Microsecond
+	jitter := time.Duration(randv2.Int64N(int64(base/2) + int64(50*time.Microsecond)))
+	return base + jitter
 }
 
 func (c *ControlStore) flushAllWithRetry() error {
@@ -668,7 +711,7 @@ func (c *ControlStore) flushAllWithRetry() error {
 		if err == nil || !isRetriableRootPublishErr(err) {
 			return err
 		}
-		time.Sleep(time.Duration(1<<min(attempt, 6)) * time.Microsecond)
+		time.Sleep(time.Duration(1<<min(attempt, 6)) * 50 * time.Microsecond)
 	}
 	return err
 }
@@ -800,7 +843,7 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 		// Acquire the writer-only fence before preflight flush and retain it
 		// through planning and compaction; always release before any retry sleep.
 		c.writeMu.Lock()
-		syncErr := c.syncDurable()
+		syncErr := c.syncDurableOnce()
 		var plan collections.CompactStorageStats
 		var planErr error
 		if syncErr == nil {
@@ -1011,41 +1054,50 @@ func (c *ControlStore) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, 
 		c.mu.RUnlock()
 		return TurnRecord{}, errors.New("telemetry: control store closed")
 	}
-	c.writeMu.RLock()
-	c.turnsMu.Lock()
-	_, insertErr := doccodec.InsertJSON(c.turnsCol, []byte(rec.ID), raw)
-	c.turnsMu.Unlock()
-	if insertErr != nil && (isRetriableRootPublishErr(insertErr) || errors.Is(insertErr, collections.ErrConcurrentMutation)) {
-		// Under heavy concurrent multi-collection writes (e.g., tight-loop
-		// RecordEvent traffic), an indexed + text-v2 turn insert can starve on
-		// optimistic ordered-root CAS retries. Retry once under the writer-only
-		// writeMu fence (dashboard readers remain unblocked).
-		c.writeMu.RUnlock()
-		c.writeMu.Lock()
+	var insertErr error
+	const maxWriteAttempts = 16
+	for attempt := 0; attempt < maxWriteAttempts; attempt++ {
+		exclusive := attempt >= 1
+		if exclusive {
+			c.writeMu.Lock()
+		} else {
+			c.writeMu.RLock()
+		}
 		c.turnsMu.Lock()
+		if attempt > 0 && c.manager != nil {
+			if reopened, rErr := c.manager.OpenCollection(ColAgentTurns); rErr == nil && reopened != nil {
+				c.turnsCol = reopened
+			}
+		}
 		_, insertErr = doccodec.InsertJSON(c.turnsCol, []byte(rec.ID), raw)
 		c.turnsMu.Unlock()
-		if insertErr != nil {
+		if insertErr == nil {
+			c.turnsCount.Add(1)
+			if rec.Repo != "" {
+				_ = c.touchRepoLocked(rec.Repo, rec.AgentID, "register_turn", now, false)
+			}
+			if exclusive {
+				c.writeMu.Unlock()
+			} else {
+				c.writeMu.RUnlock()
+			}
+			break
+		}
+		if exclusive {
 			c.writeMu.Unlock()
-			c.mu.RUnlock()
-			return TurnRecord{}, fmt.Errorf("telemetry: insert turn: %w", insertErr)
-		}
-		c.turnsCount.Add(1)
-		if rec.Repo != "" {
-			_ = c.touchRepoLocked(rec.Repo, rec.AgentID, "register_turn", now, false)
-		}
-		c.writeMu.Unlock()
-	} else {
-		if insertErr != nil {
+		} else {
 			c.writeMu.RUnlock()
-			c.mu.RUnlock()
-			return TurnRecord{}, fmt.Errorf("telemetry: insert turn: %w", insertErr)
 		}
-		c.turnsCount.Add(1)
-		if rec.Repo != "" {
-			_ = c.touchRepoLocked(rec.Repo, rec.AgentID, "register_turn", now, false)
+		if !isRetriableRootPublishErr(insertErr) {
+			break
 		}
-		c.writeMu.RUnlock()
+		if attempt+1 < maxWriteAttempts {
+			time.Sleep(retryWriteBackoff(attempt))
+		}
+	}
+	if insertErr != nil {
+		c.mu.RUnlock()
+		return TurnRecord{}, fmt.Errorf("telemetry: insert turn: %w", insertErr)
 	}
 	if err := c.syncDurable(); err != nil {
 		c.mu.RUnlock()
@@ -1136,62 +1188,61 @@ func (c *ControlStore) RecordEvent(ev EventInput) error {
 	if c.closed {
 		return nil
 	}
-	c.writeMu.RLock()
-	c.eventsMu.Lock()
-	_, insertErr := doccodec.InsertJSON(c.eventsCol, []byte(rec.ID), raw)
-	c.eventsMu.Unlock()
-	if insertErr != nil && (isRetriableRootPublishErr(insertErr) || errors.Is(insertErr, collections.ErrConcurrentMutation)) {
-		c.writeMu.RUnlock()
-		c.writeMu.Lock()
+	var insertErr error
+	const maxEventWriteAttempts = 16
+	for attempt := 0; attempt < maxEventWriteAttempts; attempt++ {
+		exclusive := attempt >= 1
+		if exclusive {
+			c.writeMu.Lock()
+		} else {
+			c.writeMu.RLock()
+		}
 		c.eventsMu.Lock()
+		if attempt > 0 && c.manager != nil {
+			if reopened, rErr := c.manager.OpenCollection(ColMCPEvents); rErr == nil && reopened != nil {
+				c.eventsCol = reopened
+			}
+		}
 		_, insertErr = doccodec.InsertJSON(c.eventsCol, []byte(rec.ID), raw)
 		c.eventsMu.Unlock()
-		if insertErr != nil {
+		if insertErr == nil {
+			c.eventsCount.Add(1)
+			touched := make(map[string]struct{})
+			if rec.Repo != "" {
+				touched[strings.ToLower(rec.Repo)] = struct{}{}
+				_ = c.touchRepoLocked(rec.Repo, rec.AgentID, rec.Tool, now, true)
+			}
+			for _, r := range rec.Repos {
+				key := strings.ToLower(strings.TrimSpace(r))
+				if key == "" {
+					continue
+				}
+				if _, dup := touched[key]; dup {
+					continue
+				}
+				touched[key] = struct{}{}
+				_ = c.touchRepoLocked(r, rec.AgentID, rec.Tool, now, true)
+			}
+			if exclusive {
+				c.writeMu.Unlock()
+			} else {
+				c.writeMu.RUnlock()
+			}
+			return nil
+		}
+		if exclusive {
 			c.writeMu.Unlock()
+		} else {
+			c.writeMu.RUnlock()
+		}
+		if !isRetriableRootPublishErr(insertErr) {
 			return insertErr
 		}
-		c.eventsCount.Add(1)
-		touched := make(map[string]struct{})
-		if rec.Repo != "" {
-			touched[strings.ToLower(rec.Repo)] = struct{}{}
-			_ = c.touchRepoLocked(rec.Repo, rec.AgentID, rec.Tool, now, true)
+		if attempt+1 < maxEventWriteAttempts {
+			time.Sleep(retryWriteBackoff(attempt))
 		}
-		for _, r := range rec.Repos {
-			key := strings.ToLower(strings.TrimSpace(r))
-			if key == "" {
-				continue
-			}
-			if _, dup := touched[key]; dup {
-				continue
-			}
-			touched[key] = struct{}{}
-			_ = c.touchRepoLocked(r, rec.AgentID, rec.Tool, now, true)
-		}
-		c.writeMu.Unlock()
-		return nil
 	}
-	defer c.writeMu.RUnlock()
-	if insertErr != nil {
-		return insertErr
-	}
-	c.eventsCount.Add(1)
-	touched := make(map[string]struct{})
-	if rec.Repo != "" {
-		touched[strings.ToLower(rec.Repo)] = struct{}{}
-		_ = c.touchRepoLocked(rec.Repo, rec.AgentID, rec.Tool, now, true)
-	}
-	for _, r := range rec.Repos {
-		key := strings.ToLower(strings.TrimSpace(r))
-		if key == "" {
-			continue
-		}
-		if _, dup := touched[key]; dup {
-			continue
-		}
-		touched[key] = struct{}{}
-		_ = c.touchRepoLocked(r, rec.AgentID, rec.Tool, now, true)
-	}
-	return nil
+	return insertErr
 }
 
 // TouchRepo records activity for repo without incrementing query counts.
@@ -2461,11 +2512,14 @@ func (c *ControlStore) RepoQueries24h(now time.Time) map[string]int {
 
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.closed || c.eventsCol == nil {
+	if c.closed {
 		return out
 	}
 	c.eventsMu.RLock()
 	defer c.eventsMu.RUnlock()
+	if c.eventsCol == nil {
+		return out
+	}
 	var truncated bool
 	var err error
 	if evtReader, rErr := doccodec.NewReader(c.eventsCol); rErr == nil {
