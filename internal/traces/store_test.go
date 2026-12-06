@@ -1020,3 +1020,59 @@ func TestTraceStore_InspectStorageHygienePreservesScanError(t *testing.T) {
 		t.Fatalf("expected ScanError to be populated on canceled directory scan, got %+v", snap)
 	}
 }
+
+func TestTraceStore_ConcurrentWriteSpans(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := traces.OpenTraceStore(dir, traces.TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	const (
+		workers       = 8
+		batchesPerWkr = 12
+		spansPerBatch = 4
+	)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*batchesPerWkr)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for b := 0; b < batchesPerWkr; b++ {
+				batch := make([]traces.SpanRecord, 0, spansPerBatch)
+				for s := 0; s < spansPerBatch; s++ {
+					batch = append(batch, traces.SpanRecord{
+						TraceID:    fmt.Sprintf("trace-w%d-b%d", worker, b),
+						SpanID:     fmt.Sprintf("span-%d", s),
+						SessionID:  fmt.Sprintf("sess-%d", worker),
+						AgentID:    fmt.Sprintf("agent-%d", worker),
+						Client:     "agy",
+						OpName:     "execute_tool",
+						ToolName:   "search_code",
+						Status:     "ok",
+						StartNs:    now.Add(time.Duration(worker*1000+b*10+s) * time.Microsecond).UnixNano(),
+						DurationMs: 5,
+					})
+				}
+				res, err := ts.WriteSpans(context.Background(), batch)
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d batch %d: %w", worker, b, err)
+					return
+				}
+				if res.Accepted != spansPerBatch {
+					errCh <- fmt.Errorf("worker %d batch %d: accepted=%d want=%d", worker, b, res.Accepted, spansPerBatch)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}

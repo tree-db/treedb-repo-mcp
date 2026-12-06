@@ -39,7 +39,7 @@ type TraceStore struct {
 	bm25Enabled     bool
 
 	mu        sync.RWMutex // RLock for active operations; Lock ONLY for Close()
-	writeMu   sync.RWMutex // RLock for span mutations; Lock for CompactStorage
+	writeMu   sync.Mutex   // serializes span mutations and CompactIfNeeded
 	encMu     sync.Mutex   // serializes reusable TemplateV1Encoder + batch insert
 	compactMu sync.Mutex   // serializes CompactIfNeeded
 	syncMu    sync.Mutex   // serializes FlushAll + Checkpoint
@@ -462,19 +462,29 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 		return res, nil
 	}
 
-	s.writeMu.RLock()
-	err := s.insertBatchEncoded(ids, rawJSONDocs)
-	s.writeMu.RUnlock()
-	if err != nil && isBufferedRootBaseMismatchErr(err) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	var err error
+	for attempt := 0; attempt < 4; attempt++ {
+		err = s.insertBatchEncoded(ids, rawJSONDocs)
+		if err == nil {
+			break
+		}
+		if !isBufferedRootBaseMismatchErr(err) {
+			break
+		}
 		// Self-heal a poisoned buffered write domain (e.g. after compaction or
 		// external root advance) by reopening the collection handle on current
-		// catalog roots under exclusive writeMu and retrying once.
-		s.writeMu.Lock()
-		if reopened, rErr := s.manager.OpenCollection(ColSpans); rErr == nil && reopened != nil {
-			s.spansCol = reopened
-			err = s.insertBatchEncoded(ids, rawJSONDocs)
+		// catalog roots under exclusive writeMu and retrying.
+		reopened, rErr := s.manager.OpenCollection(ColSpans)
+		if rErr != nil || reopened == nil {
+			break
 		}
-		s.writeMu.Unlock()
+		s.spansCol = reopened
+		if attempt > 0 {
+			time.Sleep(time.Duration(1<<min(attempt, 4)) * time.Millisecond)
+		}
 	}
 	if err != nil {
 		return res, err
@@ -486,7 +496,14 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 func (s *TraceStore) insertBatchEncoded(ids, rawJSONDocs [][]byte) error {
 	templateV1 := doccodec.IsTemplateV1(s.spansCol)
 	if !templateV1 {
-		_, err := s.spansCol.InsertBatch(ids, rawJSONDocs)
+		var err error
+		for attempt := 0; attempt < 16; attempt++ {
+			_, err = s.spansCol.InsertBatch(ids, rawJSONDocs)
+			if err == nil || !isRetriableRootPublishErr(err) {
+				return err
+			}
+			time.Sleep(time.Duration(1<<min(attempt, 5)) * time.Microsecond)
+		}
 		return err
 	}
 
@@ -681,10 +698,14 @@ func isRetriableRootPublishErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, collections.ErrConcurrentMutation) {
+		return true
+	}
 	msg := err.Error()
 	return strings.Contains(msg, "concurrent modification detected during ordered root publish") ||
 		strings.Contains(msg, "concurrent modification detected during ordered root group publish") ||
-		strings.Contains(msg, "durable-root candidate base changed:")
+		strings.Contains(msg, "durable-root candidate base changed:") ||
+		strings.Contains(msg, "concurrent mutation")
 }
 
 func isBufferedRootBaseMismatchErr(err error) bool {
