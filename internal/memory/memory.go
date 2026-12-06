@@ -242,6 +242,14 @@ func NewService(st *store.Store) *Service {
 	}
 }
 
+// Store returns the underlying TreeDB store backing this memory service.
+func (s *Service) Store() *store.Store {
+	if s == nil {
+		return nil
+	}
+	return s.store
+}
+
 // MaintainStats summarizes one debt-gated global-memory maintenance pass.
 type MaintainStats struct {
 	Compacted      bool  `json:"compacted"`

@@ -15,6 +15,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/dashboard"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
+	"github.com/snissn/treedb-repo-mcp/internal/mem0api"
 	"github.com/snissn/treedb-repo-mcp/pkg/agentmemory"
 )
 
@@ -36,6 +37,7 @@ func runMemoryServe(args []string) error {
 	embedModel := fs.String("embed-model", os.Getenv("TREEDB_MCP_EMBED_MODEL"), "Embedding model name")
 	embedAPIEnv := fs.String("embed-api-key-env", os.Getenv("TREEDB_MCP_EMBED_API_KEY_ENV"), "Env var name holding API key")
 	embedQueryPrefix := fs.String("embed-query-prefix", os.Getenv("TREEDB_MCP_EMBED_QUERY_PREFIX"), "Optional query instruction prefix")
+	enableMem0API := fs.Bool("enable-mem0-api", envBool("TREEDB_MEMORY_ENABLE_MEM0_API", false), "Enable opt-in mem0 unified vector + graph HTTP gateway under /api/v1/mem0/")
 	_ = fs.Parse(args)
 
 	compatMode, err := mcpserver.NormalizeMemoryCompat(*compatFlag)
@@ -86,6 +88,13 @@ func runMemoryServe(args []string) error {
 	mux.Handle("/dashboard", dash)
 	mux.Handle("/dashboard/", dash)
 	mux.Handle("/api/", dash)
+	if *enableMem0API {
+		mem0Handler, err := mem0api.NewHandler(eng.MemoryService().Store())
+		if err != nil {
+			return fmt.Errorf("init mem0 api: %w", err)
+		}
+		mux.Handle("/api/v1/mem0/", mem0Handler)
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			http.Redirect(w, r, "/dashboard", http.StatusTemporaryRedirect)
@@ -101,6 +110,7 @@ func runMemoryServe(args []string) error {
 			"compat":      compatMode,
 			"version":     mcpserver.ServerVersion,
 			"has_vectors": eng.HasVectors(),
+			"mem0_api":    *enableMem0API,
 		})
 	})
 
@@ -111,7 +121,7 @@ func runMemoryServe(args []string) error {
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		fmt.Fprintf(os.Stderr, "[memory-serve] listening on http://%s/mcp (compat=%s, dashboard: /dashboard, health: /health, vectors=%v)\n", addr, compatMode, eng.HasVectors())
+		fmt.Fprintf(os.Stderr, "[memory-serve] listening on http://%s/mcp (compat=%s, dashboard: /dashboard, health: /health, vectors=%v, mem0_api=%v)\n", addr, compatMode, eng.HasVectors(), *enableMem0API)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
