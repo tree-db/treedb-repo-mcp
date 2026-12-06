@@ -244,6 +244,64 @@ func TestMCPServer_SearchTracesAndGetTrace(t *testing.T) {
 		t.Fatalf("expected found:false for missing trace, got %s", missTxt)
 	}
 
+	// 7b. search_traces accepts `query` as an alias for `q`.
+	qAliasTxt, qAliasErr := callMCPToolJSON(t, srv, "search_traces", map[string]any{
+		"query": "PromptData",
+	})
+	if qAliasErr {
+		t.Fatalf("search_traces(query=...) failed: %s", qAliasTxt)
+	}
+	var qAliasRes traces.ListTracesResult
+	if err := json.Unmarshal([]byte(qAliasTxt), &qAliasRes); err != nil {
+		t.Fatalf("unmarshal search_traces(query=...): %v (%s)", err, qAliasTxt)
+	}
+	if len(qAliasRes.Traces) != 1 || qAliasRes.Traces[0].TraceID != "trace-alpha-001" {
+		t.Fatalf("expected trace-alpha-001 via query alias, got %+v", qAliasRes.Traces)
+	}
+
+	// 7c. get_trace with op_name + tail returns compact hoisted-header spans with preview.
+	compactTxt, compactErr := callMCPToolJSON(t, srv, "get_trace", map[string]any{
+		"trace_id": "trace-alpha-001",
+		"op_name":  "execute_tool",
+		"tail":     1,
+	})
+	if compactErr {
+		t.Fatalf("get_trace(op_name,tail) failed: %s", compactTxt)
+	}
+	var compactResp struct {
+		TraceID       string `json:"trace_id"`
+		TotalSpans    int    `json:"total_spans"`
+		MatchedSpans  int    `json:"matched_spans"`
+		ReturnedSpans int    `json:"returned_spans"`
+		Spans         []struct {
+			SpanID   string `json:"span_id"`
+			OpName   string `json:"op_name"`
+			ToolName string `json:"tool_name"`
+			Preview  string `json:"preview"`
+		} `json:"spans"`
+	}
+	if err := json.Unmarshal([]byte(compactTxt), &compactResp); err != nil {
+		t.Fatalf("unmarshal compact get_trace: %v (%s)", err, compactTxt)
+	}
+	if compactResp.TotalSpans != 2 || compactResp.MatchedSpans != 1 || compactResp.ReturnedSpans != 1 || len(compactResp.Spans) != 1 {
+		t.Fatalf("unexpected compact get_trace counts: %+v", compactResp)
+	}
+	if compactResp.Spans[0].ToolName != "search_code" || compactResp.Spans[0].Preview == "" {
+		t.Fatalf("expected tool_name=search_code with non-empty preview, got %+v", compactResp.Spans[0])
+	}
+
+	// 7d. get_trace with q/query filters within the trace and includes matched payload.
+	withinTxt, withinErr := callMCPToolJSON(t, srv, "get_trace", map[string]any{
+		"trace_id": "trace-alpha-001",
+		"query":    "ToolResult",
+	})
+	if withinErr {
+		t.Fatalf("get_trace(query=...) failed: %s", withinTxt)
+	}
+	if !strings.Contains(withinTxt, "ToolResult") || !strings.Contains(withinTxt, `"matched_spans":1`) {
+		t.Fatalf("expected 1 matched span containing ToolResult, got %s", withinTxt)
+	}
+
 	// 8. Measure exact tools/list wire size and delta for search_traces + get_trace.
 	rawList, err := srv.HandleMessage(context.Background(), []byte(`{"jsonrpc":"2.0","id":9,"method":"tools/list"}`))
 	if err != nil {

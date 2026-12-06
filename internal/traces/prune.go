@@ -43,8 +43,8 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 		return res, nil
 	}
 
-	s.writeMu.RLock()
-	defer s.writeMu.RUnlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 
 	metaCutoff := int64(0)
 	if s.opts.MetadataTTL > 0 {
@@ -344,6 +344,9 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 		leafGCErr = nil
 		if compactErr == nil && ctx.Err() == nil {
 			recheckPlan, leafGCErr = s.settleRetiringLeafGenerationsLocked(ctx, &compactRes.Storage)
+			if reopened, rErr := s.manager.OpenCollection(ColSpans); rErr == nil && reopened != nil {
+				s.spansCol = reopened
+			}
 		}
 		s.syncMu.Unlock()
 		if recheckPlan && ctx.Err() == nil {

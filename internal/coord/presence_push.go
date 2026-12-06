@@ -1868,6 +1868,12 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 			return rec, errors.New("coord: service closed")
 		}
 		inserted, pErr := s.putDocTrack(s.presenceCol, []byte(low), raw)
+		if pErr != nil && strings.Contains(pErr.Error(), "buffered root base mismatch") && s.manager != nil {
+			if reopened, rErr := s.manager.OpenCollection(ColAgentPresence); rErr == nil && reopened != nil {
+				s.presenceCol = reopened
+				inserted, pErr = s.putDocTrack(s.presenceCol, []byte(low), raw)
+			}
+		}
 		err = pErr
 		if err == nil && inserted {
 			s.presenceCount.Add(1)

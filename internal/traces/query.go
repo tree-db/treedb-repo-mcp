@@ -380,12 +380,17 @@ func (s *TraceStore) ListTraces(ctx context.Context, q ListTracesQuery) (ListTra
 		offset = 0
 	}
 	maxScan := q.MaxScanSpans
+	qLow := strings.ToLower(strings.TrimSpace(q.Query))
 	if maxScan <= 0 {
-		maxScan = DefaultMaxScanSpans
+		if qLow != "" {
+			// Cap default text-query scan to keep unscoped search_traces responsive.
+			maxScan = 2000
+		} else {
+			maxScan = DefaultMaxScanSpans
+		}
 	}
 
 	cs := compileScope(q.Scope)
-	qLow := strings.ToLower(strings.TrimSpace(q.Query))
 	needPayloads := qLow != "" && (cs == nil || !cs.redactPayloads)
 
 	f := spanScanFilter{
@@ -907,6 +912,11 @@ func (s *TraceStore) scanFilteredSpansWithStats(ctx context.Context, f spanScanF
 	// index (`start_ns_desc = math.MaxInt64 - start_ns`) using bounded
 	// ScanIndexRange so we never materialize the full index into a Go slice.
 	maxInspect := f.maxScanSpans * 5
+	if f.needPayloads && f.queryLower != "" && maxInspect > f.maxScanSpans {
+		// Full-payload substring fallback is expensive per span; keep it bounded
+		// to f.maxScanSpans so unscoped text misses return promptly instead of timing out.
+		maxInspect = f.maxScanSpans
+	}
 	if maxInspect < 50 {
 		maxInspect = 50
 	}

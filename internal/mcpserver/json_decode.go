@@ -777,6 +777,12 @@ func decodeSearchTracesParams(data []byte, out *searchTracesParams) error {
 			out.Status, err = jsoncodec.String(val, dt, &scratch)
 		case "q":
 			out.Q, err = jsoncodec.String(val, dt, &scratch)
+		case "query":
+			qVal, qErr := jsoncodec.String(val, dt, &scratch)
+			err = qErr
+			if err == nil && out.Q == "" {
+				out.Q = qVal
+			}
 		case "since":
 			out.Since, err = jsoncodec.String(val, dt, &scratch)
 		case "limit":
@@ -790,6 +796,9 @@ type getTraceParams struct {
 	TraceID         string
 	IncludePayloads bool
 	MaxPayloadRunes int
+	OpName          string
+	Q               string
+	Tail            int
 }
 
 func decodeGetTraceParams(data []byte, out *getTraceParams) error {
@@ -804,6 +813,18 @@ func decodeGetTraceParams(data []byte, out *getTraceParams) error {
 			out.IncludePayloads, err = jsoncodec.Bool(val, dt)
 		case "max_payload_runes":
 			out.MaxPayloadRunes, err = jsoncodec.Int(val, dt)
+		case "op_name":
+			out.OpName, err = jsoncodec.String(val, dt, &scratch)
+		case "q":
+			out.Q, err = jsoncodec.String(val, dt, &scratch)
+		case "query":
+			qVal, qErr := jsoncodec.String(val, dt, &scratch)
+			err = qErr
+			if err == nil && out.Q == "" {
+				out.Q = qVal
+			}
+		case "tail":
+			out.Tail, err = jsoncodec.Int(val, dt)
 		}
 		return err
 	})

@@ -2310,6 +2310,29 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 				"message":  "trace store is disabled or unavailable",
 			})
 		}
+		opFilter := strings.TrimSpace(params.OpName)
+		qFilter := strings.TrimSpace(params.Q)
+		if opFilter != "" || qFilter != "" || params.Tail > 0 {
+			spans, err := ts.ListByTraceID(ctx, traceID)
+			if err != nil {
+				return errToolResult("get_trace failed: " + err.Error())
+			}
+			if len(spans) == 0 {
+				return jsonToolResult(map[string]any{
+					"found":    false,
+					"trace_id": traceID,
+				})
+			}
+			maxRunes := params.MaxPayloadRunes
+			if maxRunes <= 0 {
+				maxRunes = 2000
+			}
+			if maxRunes > 32000 {
+				maxRunes = 32000
+			}
+			includePayloads := params.IncludePayloads || qFilter != ""
+			return jsonToolResult(buildCompactFilteredTraceResponse(traceID, spans, opFilter, qFilter, params.Tail, includePayloads, maxRunes))
+		}
 		var scope *traces.SecurityContext
 		if !params.IncludePayloads {
 			scope = &traces.SecurityContext{RedactPayloads: true}
@@ -3690,7 +3713,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "get_trace",
-			Description: "Fetch nested span tree for a trace_id; payloads omitted by default to protect context budget.",
+			Description: "Fetch span tree (or compact filtered spans via op_name/q/tail) for trace_id; payloads omitted by default.",
 			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
@@ -3698,6 +3721,9 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"trace_id":          map[string]any{"type": "string"},
 					"include_payloads":  map[string]any{"type": "boolean"},
 					"max_payload_runes": map[string]any{"type": "integer"},
+					"op_name":           map[string]any{"type": "string"},
+					"q":                 map[string]any{"type": "string"},
+					"tail":              map[string]any{"type": "integer"},
 				},
 				"required": []string{"trace_id"},
 			},
@@ -3819,6 +3845,136 @@ func capTraceTreePayloads(tree *traces.TraceTree, maxRunes int) {
 		}
 	}
 	walk(tree.Roots)
+}
+
+type compactTraceSpan struct {
+	SpanID         string `json:"span_id"`
+	ParentSpanID   string `json:"parent_span_id,omitempty"`
+	OpName         string `json:"op_name,omitempty"`
+	Model          string `json:"model,omitempty"`
+	ToolName       string `json:"tool_name,omitempty"`
+	Status         string `json:"status,omitempty"`
+	ErrorType      string `json:"error_type,omitempty"`
+	StartNs        int64  `json:"start_ns"`
+	DurationMs     int64  `json:"duration_ms,omitempty"`
+	InputTokens    int64  `json:"input_tokens,omitempty"`
+	OutputTokens   int64  `json:"output_tokens,omitempty"`
+	Preview        string `json:"preview,omitempty"`
+	InputText      string `json:"input_text,omitempty"`
+	OutputText     string `json:"output_text,omitempty"`
+	ToolArgsJSON   string `json:"tool_args_json,omitempty"`
+	ToolResultText string `json:"tool_result_text,omitempty"`
+	ErrorMessage   string `json:"error_message,omitempty"`
+}
+
+func compactSpanPreview(sp traces.SpanRecord) string {
+	for _, candidate := range []string{sp.OutputText, sp.ErrorMessage, sp.InputText, sp.ToolResultText, sp.ToolArgsJSON} {
+		s := strings.Join(strings.Fields(strings.TrimSpace(candidate)), " ")
+		if s != "" {
+			return clipRunes(s, 180)
+		}
+	}
+	return ""
+}
+
+func spanMatchesCompactFilter(sp traces.SpanRecord, qLow string) bool {
+	if qLow == "" {
+		return true
+	}
+	for _, field := range []string{
+		sp.SpanID, sp.OpName, sp.Model, sp.ToolName, sp.ErrorType, sp.ErrorMessage,
+		sp.InputText, sp.OutputText, sp.ToolArgsJSON, sp.ToolResultText, sp.AttributesJSON,
+	} {
+		if field != "" && strings.Contains(strings.ToLower(field), qLow) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildCompactFilteredTraceResponse(traceID string, spans []traces.SpanRecord, opFilter, qFilter string, tail int, includePayloads bool, maxRunes int) map[string]any {
+	qLow := strings.ToLower(qFilter)
+	var sessionID, agentID, client, host, repo string
+	for _, sp := range spans {
+		if sessionID == "" {
+			sessionID = sp.SessionID
+		}
+		if agentID == "" {
+			agentID = sp.AgentID
+		}
+		if client == "" {
+			client = sp.Client
+		}
+		if host == "" {
+			host = sp.Host
+		}
+		if repo == "" {
+			repo = sp.Repo
+		}
+	}
+	matched := make([]traces.SpanRecord, 0, len(spans))
+	for _, sp := range spans {
+		if opFilter != "" && !strings.EqualFold(sp.OpName, opFilter) {
+			continue
+		}
+		if !spanMatchesCompactFilter(sp, qLow) {
+			continue
+		}
+		matched = append(matched, sp)
+	}
+	selected := matched
+	if tail > 0 && len(selected) > tail {
+		selected = selected[len(selected)-tail:]
+	}
+	outSpans := make([]compactTraceSpan, 0, len(selected))
+	for _, sp := range selected {
+		cs := compactTraceSpan{
+			SpanID:       sp.SpanID,
+			ParentSpanID: sp.ParentSpanID,
+			OpName:       sp.OpName,
+			Model:        sp.Model,
+			ToolName:     sp.ToolName,
+			Status:       sp.Status,
+			ErrorType:    sp.ErrorType,
+			StartNs:      sp.StartNs,
+			DurationMs:   sp.DurationMs,
+			InputTokens:  sp.InputTokens,
+			OutputTokens: sp.OutputTokens,
+		}
+		if includePayloads {
+			cs.InputText = clipRunes(sp.InputText, maxRunes)
+			cs.OutputText = clipRunes(sp.OutputText, maxRunes)
+			cs.ToolArgsJSON = clipRunes(sp.ToolArgsJSON, maxRunes)
+			cs.ToolResultText = clipRunes(sp.ToolResultText, maxRunes)
+			cs.ErrorMessage = clipRunes(sp.ErrorMessage, maxRunes)
+		} else {
+			cs.Preview = compactSpanPreview(sp)
+		}
+		outSpans = append(outSpans, cs)
+	}
+	resp := map[string]any{
+		"trace_id":       traceID,
+		"total_spans":    len(spans),
+		"matched_spans":  len(matched),
+		"returned_spans": len(outSpans),
+		"spans":          outSpans,
+	}
+	if sessionID != "" {
+		resp["session_id"] = sessionID
+	}
+	if agentID != "" {
+		resp["agent_id"] = agentID
+	}
+	if client != "" {
+		resp["client"] = client
+	}
+	if host != "" {
+		resp["host"] = host
+	}
+	if repo != "" {
+		resp["repo"] = repo
+	}
+	return resp
 }
 
 func clipRunes(s string, maxRunes int) string {

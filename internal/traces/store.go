@@ -463,8 +463,20 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 	}
 
 	s.writeMu.RLock()
-	defer s.writeMu.RUnlock()
-	if err := s.insertBatchEncoded(ids, rawJSONDocs); err != nil {
+	err := s.insertBatchEncoded(ids, rawJSONDocs)
+	s.writeMu.RUnlock()
+	if err != nil && isBufferedRootBaseMismatchErr(err) {
+		// Self-heal a poisoned buffered write domain (e.g. after compaction or
+		// external root advance) by reopening the collection handle on current
+		// catalog roots under exclusive writeMu and retrying once.
+		s.writeMu.Lock()
+		if reopened, rErr := s.manager.OpenCollection(ColSpans); rErr == nil && reopened != nil {
+			s.spansCol = reopened
+			err = s.insertBatchEncoded(ids, rawJSONDocs)
+		}
+		s.writeMu.Unlock()
+	}
+	if err != nil {
 		return res, err
 	}
 	res.Accepted = len(ids)
@@ -673,6 +685,13 @@ func isRetriableRootPublishErr(err error) bool {
 	return strings.Contains(msg, "concurrent modification detected during ordered root publish") ||
 		strings.Contains(msg, "concurrent modification detected during ordered root group publish") ||
 		strings.Contains(msg, "durable-root candidate base changed:")
+}
+
+func isBufferedRootBaseMismatchErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "buffered root base mismatch")
 }
 
 // Close flushes, checkpoints, and closes the dedicated traces-db store.
