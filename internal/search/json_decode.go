@@ -655,6 +655,8 @@ func DecodeCodeGraphOptions(data []byte, out *CodeGraphOptions) error {
 			out.IncludeBody, err = jsoncodec.Bool(val, dt)
 		case "include_tests":
 			out.IncludeTests, err = jsoncodec.BoolPtr(val, dt)
+		case "summary_only":
+			out.SummaryOnly, err = jsoncodec.Bool(val, dt)
 		case "top_k":
 			out.TopK, err = jsoncodec.Int(val, dt)
 		}

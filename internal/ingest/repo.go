@@ -394,6 +394,11 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 			return stats, err
 		}
 	}
+	if st.HasNativeCodeGraph() && !st.HasCodeGraphReachIndex() {
+		if _, err := st.RebuildCodeGraphReachIndex(); err != nil {
+			return stats, fmt.Errorf("rebuild native code graph reach index: %w", err)
+		}
+	}
 	if useEmbeddings {
 		needsVectorRebuild := stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || stats.ChunksWritten > 0
 		if !needsVectorRebuild && st.RepoChunks != nil {
@@ -2309,6 +2314,10 @@ func syncFileList(
 	if hasEdges && !incompleteNativeBackfill && !st.HasNativeCodeGraph() {
 		if err := st.MarkNativeCodeGraphReady(); err != nil {
 			return fmt.Errorf("mark native code graph ready: %w", err)
+		}
+	} else if hasEdges && st.HasNativeCodeGraph() && !st.HasCodeGraphReachIndex() {
+		if _, err := st.RebuildCodeGraphReachIndex(); err != nil {
+			return fmt.Errorf("rebuild native code graph reach index: %w", err)
 		}
 	}
 	if stats.OversizedEmbedTexts > 0 && opts.Logf != nil {

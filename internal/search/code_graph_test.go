@@ -2,6 +2,7 @@ package search_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1321,4 +1322,628 @@ func helperB() {}
 	if !sawA || !sawB {
 		t.Fatalf("expected call_tree to expand both pkga/service.go->helperA and pkgb/service.go->helperB, got %+v", res.CallTree)
 	}
+}
+
+func TestCodeGraph_ReachIndexParityWithBFS(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Multi-hop graph with diamond, cross-tier edge, cycle back to seed, and test callers at d1 & d2.
+	write("pkg/graph.go", `package pkg
+
+func Target() {
+	D1Alpha() // cycle back to d1
+}
+
+func D1Alpha() {
+	Target()
+	D1Beta()
+}
+
+func D1Beta() {
+	Target()
+}
+
+func D2Diamond() {
+	D1Alpha()
+	D1Beta()
+}
+
+func D2Solo() {
+	D1Beta()
+}
+
+func D3Entry() {
+	D2Diamond()
+}
+
+func D3Second() {
+	D2Solo()
+}
+`)
+	write("pkg/graph_test.go", `package pkg
+
+import "testing"
+
+func TestTargetDirect(t *testing.T) {
+	Target()
+}
+
+func TestD1Alpha(t *testing.T) {
+	D1Alpha()
+}
+`)
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected precomputed reach index after SyncRepo")
+	}
+
+	eng := search.NewEngine(st)
+	incTrue := true
+	incFalse := false
+	cases := []struct {
+		name string
+		opts search.CodeGraphOptions
+	}{
+		{name: "d1_full_tests", opts: search.CodeGraphOptions{Symbol: "Target", Mode: "blast_radius", Depth: 1, IncludeTests: &incTrue, TopK: 50}},
+		{name: "d2_full_tests", opts: search.CodeGraphOptions{Symbol: "Target", Mode: "blast_radius", Depth: 2, IncludeTests: &incTrue, TopK: 50}},
+		{name: "d3_full_tests", opts: search.CodeGraphOptions{Symbol: "Target", Mode: "blast_radius", Depth: 3, IncludeTests: &incTrue, TopK: 50}},
+		{name: "d3_full_notests", opts: search.CodeGraphOptions{Symbol: "Target", Mode: "blast_radius", Depth: 3, IncludeTests: &incFalse, TopK: 50}},
+		{name: "d3_summary_tests", opts: search.CodeGraphOptions{Symbol: "Target", Mode: "blast_radius", Depth: 3, IncludeTests: &incTrue, SummaryOnly: true}},
+		{name: "d3_summary_notests", opts: search.CodeGraphOptions{Symbol: "Target", Mode: "impact", Depth: 3, IncludeTests: &incFalse, SummaryOnly: true}},
+		{name: "d3_topk_trunc", opts: search.CodeGraphOptions{Symbol: "Target", Mode: "blast_radius", Depth: 3, IncludeTests: &incTrue, TopK: 2}},
+	}
+
+	precomputed := make(map[string]search.CodeGraphResponse, len(cases))
+	for _, tc := range cases {
+		res, err := eng.CodeGraph(ctx, tc.opts)
+		if err != nil {
+			t.Fatalf("precomputed %s: %v", tc.name, err)
+		}
+		res.ElapsedMs = 0
+		precomputed[tc.name] = res
+	}
+
+	// Verify expected disjoint counts on d3_summary_tests:
+	// D1: D1Alpha, D1Beta, TestTargetDirect (3)
+	// D2: D2Diamond, D2Solo, TestD1Alpha (3)
+	// D3: D3Entry, D3Second (2)
+	d3 := precomputed["d3_summary_tests"]
+	if d3.Impact == nil || d3.Impact.Total != 8 ||
+		d3.Impact.ByDepthCounts["1"] != 3 ||
+		d3.Impact.ByDepthCounts["2"] != 3 ||
+		d3.Impact.ByDepthCounts["3"] != 2 {
+		t.Fatalf("unexpected d3_summary_tests impact: %+v", d3.Impact)
+	}
+
+	// Clear reach index so Engine falls back to live BFS, and assert exact parity.
+	if err := st.ClearCodeGraphReachIndex(); err != nil {
+		t.Fatalf("ClearCodeGraphReachIndex: %v", err)
+	}
+	if st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected HasCodeGraphReachIndex=false after ClearCodeGraphReachIndex")
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bfsRes, err := eng.CodeGraph(ctx, tc.opts)
+			if err != nil {
+				t.Fatalf("bfs %s: %v", tc.name, err)
+			}
+			bfsRes.ElapsedMs = 0
+			want := precomputed[tc.name]
+			if !reflect.DeepEqual(want, bfsRes) {
+				t.Fatalf("precomputed reach mismatch vs live BFS:\nprecomputed: %+v\nbfs:         %+v", want, bfsRes)
+			}
+		})
+	}
+}
+
+func TestCodeGraph_ReachIndexHubTruncation(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	var sb strings.Builder
+	sb.WriteString("package pkg\n\nfunc HubTarget() {}\n")
+	for i := 0; i < 12; i++ {
+		fmt.Fprintf(&sb, "func CallerD1_%02d() { HubTarget() }\n", i)
+		fmt.Fprintf(&sb, "func CallerD2_%02d() { CallerD1_%02d() }\n", i, i)
+	}
+	full := filepath.Join(repoDir, "pkg/hub.go")
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	stats, err := st.RebuildCodeGraphReachIndexWithCap(5)
+	if err != nil {
+		t.Fatalf("RebuildCodeGraphReachIndexWithCap(5): %v", err)
+	}
+	if stats.TruncatedSymbols == 0 {
+		t.Fatalf("expected truncated hub symbol, got %+v", stats)
+	}
+
+	eng := search.NewEngine(st)
+	res, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol:      "HubTarget",
+		Mode:        "blast_radius",
+		Depth:       3,
+		SummaryOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("CodeGraph hub summary_only: %v", err)
+	}
+	if res.Impact == nil || !res.Impact.Truncated || res.Impact.Total != 5 {
+		t.Fatalf("expected truncated=true and total=5 under cap=5, got %+v", res.Impact)
+	}
+	sum := res.Impact.ByDepthCounts["1"] + res.Impact.ByDepthCounts["2"] + res.Impact.ByDepthCounts["3"]
+	if sum != 5 {
+		t.Fatalf("expected by_depth_counts sum == 5, got %+v", res.Impact.ByDepthCounts)
+	}
+}
+
+func TestCodeGraph_BlastRadiusSummaryOnly(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	var sb strings.Builder
+	sb.WriteString("package pkg\n\nfunc CoreOp() {}\n")
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&sb, "func Layer1_%02d() { CoreOp() }\n", i)
+		fmt.Fprintf(&sb, "func Layer2_%02d() { Layer1_%02d() }\n", i, i)
+		fmt.Fprintf(&sb, "func Layer3_%02d() { Layer2_%02d() }\n", i, i)
+	}
+	full := filepath.Join(repoDir, "pkg/layers.go")
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	fullRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "CoreOp",
+		Mode:   "blast_radius",
+		Depth:  3,
+		TopK:   50,
+	})
+	if err != nil {
+		t.Fatalf("full blast_radius: %v", err)
+	}
+	sumRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol:      "CoreOp",
+		Mode:        "impact",
+		Depth:       3,
+		SummaryOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("summary_only impact: %v", err)
+	}
+
+	if len(sumRes.BlastRadius) != 0 || len(sumRes.Definitions) != 0 {
+		t.Fatalf("expected blast_radius and definitions omitted in summary_only mode, got nodes=%d defs=%d", len(sumRes.BlastRadius), len(sumRes.Definitions))
+	}
+	if sumRes.Impact == nil || len(sumRes.Impact.ImpactedFiles) != 0 || len(sumRes.Impact.ExportedEntrypoints) != 0 {
+		t.Fatalf("expected compact ImpactSummary without file/entrypoint lists, got %+v", sumRes.Impact)
+	}
+	if sumRes.Impact.Total != 30 ||
+		sumRes.Impact.ByDepthCounts["1"] != 10 ||
+		sumRes.Impact.ByDepthCounts["2"] != 10 ||
+		sumRes.Impact.ByDepthCounts["3"] != 10 {
+		t.Fatalf("unexpected by_depth_counts/total: %+v", sumRes.Impact)
+	}
+
+	fullJSON, err := json.Marshal(fullRes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sumJSON, err := json.Marshal(sumRes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("blast_radius JSON payload: full=%d B, summary_only=%d B (%.1f%% reduction)",
+		len(fullJSON), len(sumJSON), 100.0*(1.0-float64(len(sumJSON))/float64(len(fullJSON))))
+	if len(sumJSON)*5 >= len(fullJSON) {
+		t.Fatalf("expected >80%% payload reduction in summary_only mode: full=%d B summary=%d B", len(fullJSON), len(sumJSON))
+	}
+}
+
+func TestCodeGraph_ReachIndexRefOverlayFallback(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("pkg/base.go", `package pkg
+
+func LeafOp() {}
+func BaseCallerA() { LeafOp() }
+func BaseCallerB() { LeafOp() }
+`)
+	runGit(t, repoDir, "init", "-b", "main")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "base")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected precomputed reach index after SyncRepo")
+	}
+
+	// Mutate repo in a new commit WITHOUT re-syncing: remove BaseCallerB's call and add NewHop1 <- NewHop2.
+	write("pkg/base.go", `package pkg
+
+func LeafOp() {}
+func BaseCallerA() { LeafOp() }
+func BaseCallerB() {}
+`)
+	write("pkg/new_callers.go", `package pkg
+
+func NewHop1() { LeafOp() }
+func NewHop2() { NewHop1() }
+`)
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "update callers without resync")
+
+	eng := search.NewEngine(st)
+	// Base (no ref) still uses precomputed reach index (BaseCallerA, BaseCallerB).
+	baseRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol:      "LeafOp",
+		Mode:        "blast_radius",
+		Depth:       2,
+		SummaryOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("base blast_radius: %v", err)
+	}
+	if baseRes.Impact == nil || baseRes.Impact.ByDepthCounts["1"] != 2 || baseRes.Impact.ByDepthCounts["2"] != 0 {
+		t.Fatalf("expected base precomputed counts d1=2 d2=0, got %+v", baseRes.Impact)
+	}
+
+	// Commit-pinned ref=HEAD must fail-closed to live overlay BFS: d1={BaseCallerA, NewHop1} (2), d2={NewHop2} (1).
+	refSumRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol:      "LeafOp",
+		Mode:        "blast_radius",
+		Depth:       2,
+		Ref:         "HEAD",
+		SummaryOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("ref=HEAD summary_only: %v", err)
+	}
+	if refSumRes.Impact == nil || refSumRes.Impact.Total != 3 ||
+		refSumRes.Impact.ByDepthCounts["1"] != 2 ||
+		refSumRes.Impact.ByDepthCounts["2"] != 1 {
+		t.Fatalf("expected ref=HEAD overlay counts d1=2 d2=1 total=3, got %+v", refSumRes.Impact)
+	}
+
+	refFullRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "LeafOp",
+		Mode:   "blast_radius",
+		Depth:  2,
+		Ref:    "HEAD",
+		TopK:   25,
+	})
+	if err != nil {
+		t.Fatalf("ref=HEAD full: %v", err)
+	}
+	foundNewHop2 := false
+	for _, n := range refFullRes.BlastRadius {
+		if n.CallerName == "BaseCallerB" {
+			t.Fatalf("stale BaseCallerB leaked into ref=HEAD blast_radius: %+v", refFullRes.BlastRadius)
+		}
+		if n.CallerName == "NewHop2" && n.Hop == 2 {
+			foundNewHop2 = true
+		}
+	}
+	if !foundNewHop2 {
+		t.Fatalf("expected NewHop2 at hop=2 in ref=HEAD blast_radius, got %+v", refFullRes.BlastRadius)
+	}
+}
+
+func TestCodeGraph_ReachIndexRebuildsAfterIncrementalSyncAndExistingStore(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("pkg/core.go", `package pkg
+
+func TargetFn() {}
+func CallerA() { TargetFn() }
+`)
+	write("pkg/extra.go", `package pkg
+
+func CallerB() { TargetFn() }
+`)
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	if !st.HasNativeCodeGraph() || !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected native graph and reach index after initial SyncRepo")
+	}
+
+	// 1. Existing native store without reach index (e.g., upgraded store):
+	// clearing reach leaves HasNativeCodeGraph=true and HasCodeGraphReachIndex=false.
+	// A subsequent no-op SyncRepo must rebuild the reach index automatically.
+	if err := st.ClearCodeGraphReachIndex(); err != nil {
+		t.Fatalf("ClearCodeGraphReachIndex: %v", err)
+	}
+	if !st.HasNativeCodeGraph() || st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected HasNativeCodeGraph=true and HasCodeGraphReachIndex=false after ClearCodeGraphReachIndex")
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("upgrade SyncRepo: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected SyncRepo to rebuild reach index for existing native store")
+	}
+
+	// 2. Incremental file edit invalidates m\x1freach during edge mutation,
+	// and SyncRepo must rebuild it so the O(1) reach fast path reflects the new graph.
+	write("pkg/core.go", `package pkg
+
+func TargetFn() {}
+func CallerA() { TargetFn() }
+func CallerC() { CallerA() }
+`)
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("incremental SyncRepo: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected HasCodeGraphReachIndex=true after incremental SyncRepo")
+	}
+	view, err := st.AcquireNativeGraphSnapshot()
+	if err != nil {
+		t.Fatalf("AcquireNativeGraphSnapshot: %v", err)
+	}
+	rec, found, err := view.GetCodeGraphReach("targetfn")
+	_ = view.Close()
+	if err != nil || !found {
+		t.Fatalf("GetCodeGraphReach(targetfn) after incremental edit: found=%v err=%v", found, err)
+	}
+	if len(rec.D1) != 2 || len(rec.D2) != 1 || rec.D2[0].CallerName != "CallerC" {
+		t.Fatalf("unexpected precomputed reach record after incremental edit: %+v", rec)
+	}
+
+	// 3. Delete-only SyncRepoPaths must also rebuild the reach index.
+	if err := os.Remove(filepath.Join(repoDir, "pkg/extra.go")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepoPaths(ctx, st, []string{"pkg/extra.go"}, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("delete-only SyncRepoPaths: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected HasCodeGraphReachIndex=true after delete-only SyncRepoPaths")
+	}
+	eng := search.NewEngine(st)
+	res, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol:      "TargetFn",
+		Mode:        "blast_radius",
+		Depth:       3,
+		SummaryOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("CodeGraph summary_only after delete: %v", err)
+	}
+	if res.Impact == nil || res.Impact.Total != 2 || res.Impact.ByDepthCounts["1"] != 1 || res.Impact.ByDepthCounts["2"] != 1 {
+		t.Fatalf("expected updated reach counts d1=1 d2=1 total=2 after delete, got %+v", res.Impact)
+	}
+}
+
+func BenchmarkCodeGraphBlastRadius_PrecomputedVsBFS(b *testing.B) {
+	repoDir := b.TempDir()
+	dataDir := b.TempDir()
+
+	// Build a 3-hop call graph: 1 target <- 8 d1 <- 24 d2 <- 48 d3 (80 impacted symbols across 4 files).
+	for f := 0; f < 4; f++ {
+		var sb strings.Builder
+		sb.WriteString("package pkg\n\n")
+		if f == 0 {
+			sb.WriteString("func BenchTarget() {}\n")
+		}
+		for i := f * 2; i < (f+1)*2; i++ {
+			fmt.Fprintf(&sb, "func D1_%02d() { BenchTarget() }\n", i)
+			for j := 0; j < 3; j++ {
+				d2 := i*3 + j
+				fmt.Fprintf(&sb, "func D2_%02d() { D1_%02d() }\n", d2, i)
+				for k := 0; k < 2; k++ {
+					d3 := d2*2 + k
+					fmt.Fprintf(&sb, "func D3_%02d() { D2_%02d() }\n", d3, d2)
+				}
+			}
+		}
+		full := filepath.Join(repoDir, fmt.Sprintf("pkg/part_%d.go", f))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(sb.String()), 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		b.Fatalf("SyncRepo: %v", err)
+	}
+	eng := search.NewEngine(st)
+
+	b.Run("Precomputed_SummaryOnly", func(b *testing.B) {
+		opts := search.CodeGraphOptions{Symbol: "BenchTarget", Mode: "blast_radius", Depth: 3, SummaryOnly: true}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := eng.CodeGraph(ctx, opts)
+			if err != nil || res.Impact == nil || res.Impact.Total != 80 {
+				b.Fatalf("unexpected precomputed summary_only result: err=%v impact=%+v", err, res.Impact)
+			}
+		}
+	})
+
+	b.Run("Precomputed_Full", func(b *testing.B) {
+		opts := search.CodeGraphOptions{Symbol: "BenchTarget", Mode: "blast_radius", Depth: 3, TopK: 100}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := eng.CodeGraph(ctx, opts)
+			if err != nil || res.Impact == nil || res.Impact.Total != 80 {
+				b.Fatalf("unexpected precomputed full result: err=%v impact=%+v", err, res.Impact)
+			}
+		}
+	})
+
+	if err := st.ClearCodeGraphReachIndex(); err != nil {
+		b.Fatalf("ClearCodeGraphReachIndex: %v", err)
+	}
+
+	b.Run("BFS_SummaryOnly", func(b *testing.B) {
+		opts := search.CodeGraphOptions{Symbol: "BenchTarget", Mode: "blast_radius", Depth: 3, SummaryOnly: true}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := eng.CodeGraph(ctx, opts)
+			if err != nil || res.Impact == nil || res.Impact.Total != 80 {
+				b.Fatalf("unexpected bfs summary_only result: err=%v impact=%+v", err, res.Impact)
+			}
+		}
+	})
+
+	b.Run("BFS_Full", func(b *testing.B) {
+		opts := search.CodeGraphOptions{Symbol: "BenchTarget", Mode: "blast_radius", Depth: 3, TopK: 100}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := eng.CodeGraph(ctx, opts)
+			if err != nil || res.Impact == nil || res.Impact.Total != 80 {
+				b.Fatalf("unexpected bfs full result: err=%v impact=%+v", err, res.Impact)
+			}
+		}
+	})
 }

@@ -110,6 +110,23 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 		t.Fatalf("expected CallerFn in code_graph output, got: %s", txt)
 	}
 
+	// 3b. code_graph blast_radius with summary_only=true returns compact by_depth_counts and omits node lists.
+	txt, isErr = callMCPToolRaw(t, srv, "code_graph", map[string]any{
+		"symbol":       "TargetFn",
+		"mode":         "blast_radius",
+		"depth":        2,
+		"summary_only": true,
+	})
+	if isErr {
+		t.Fatalf("code_graph summary_only error: %s", txt)
+	}
+	if !strings.Contains(txt, `"by_depth_counts"`) || !strings.Contains(txt, `"total":2`) {
+		t.Fatalf("expected by_depth_counts and total:2 in summary_only output, got: %s", txt)
+	}
+	if strings.Contains(txt, `"blast_radius":`) || strings.Contains(txt, `"impacted_files":`) {
+		t.Fatalf("expected blast_radius and impacted_files omitted in summary_only output, got: %s", txt)
+	}
+
 	// 4. Single-path get_file_context defaults to lines 1..120 unless full=true.
 	txt, isErr = callMCPToolRaw(t, srv, "get_file_context", map[string]any{
 		"path": "sample.go",

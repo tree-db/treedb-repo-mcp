@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +31,7 @@ type CodeGraphOptions struct {
 	Depth        int      `json:"depth,omitempty"`         // blast_radius/call_tree: 1..3 (default 2); call_path: 1..6 (default 5)
 	IncludeBody  bool     `json:"include_body,omitempty"`  // attach target symbol source body
 	IncludeTests *bool    `json:"include_tests,omitempty"` // default true; set false to hide test-file callers
+	SummaryOnly  bool     `json:"summary_only,omitempty"`  // blast_radius/impact: return compact by_depth_counts/total/truncated without node lists
 	TopK         int      `json:"top_k,omitempty"`         // max callers/callees/impact nodes (default 25, max 100)
 }
 
@@ -56,13 +58,15 @@ type CodeGraphEdgeHit struct {
 
 // ImpactSummary summarizes the blast radius of changing a symbol.
 type ImpactSummary struct {
-	Depth                  int      `json:"depth"`
-	TotalImpactedSymbols   int      `json:"total_impacted_symbols"`
-	TotalImpactedCallSites int      `json:"total_impacted_call_sites"`
-	ImpactedFiles          []string `json:"impacted_files"`
-	ImpactedTestFiles      []string `json:"impacted_test_files,omitempty"`
-	ExportedEntrypoints    []string `json:"exported_entrypoints,omitempty"`
-	Truncated              bool     `json:"truncated,omitempty"`
+	Depth                  int            `json:"depth"`
+	TotalImpactedSymbols   int            `json:"total_impacted_symbols"`
+	TotalImpactedCallSites int            `json:"total_impacted_call_sites,omitempty"`
+	Total                  int            `json:"total,omitempty"`
+	ByDepthCounts          map[string]int `json:"by_depth_counts,omitempty"`
+	ImpactedFiles          []string       `json:"impacted_files,omitempty"`
+	ImpactedTestFiles      []string       `json:"impacted_test_files,omitempty"`
+	ExportedEntrypoints    []string       `json:"exported_entrypoints,omitempty"`
+	Truncated              bool           `json:"truncated,omitempty"`
 }
 
 // CallPathStep is one directed hop along a call path or call tree.
@@ -453,7 +457,7 @@ func (e *Engine) codeGraphWithOverlay(
 	}
 
 	// Fetch target symbol definitions for summary / blast_radius / callees disambiguation.
-	if mode == "summary" || mode == "blast_radius" || opts.IncludeBody {
+	if mode == "summary" || (mode == "blast_radius" && !opts.SummaryOnly) || opts.IncludeBody {
 		defTopK := 5
 		if pathFilter != "" {
 			defTopK = 50
@@ -512,11 +516,13 @@ func (e *Engine) codeGraphWithOverlay(
 		if depth > maxBlastRadiusDepth {
 			depth = maxBlastRadiusDepth
 		}
-		nodes, summary, err := e.computeBlastRadius(ctx, sym, depth, topK, includeTests, eqc)
+		nodes, summary, err := e.computeBlastRadius(ctx, sym, depth, topK, includeTests, opts.SummaryOnly, eqc)
 		if err != nil {
 			return resp, err
 		}
-		resp.BlastRadius = nodes
+		if !opts.SummaryOnly {
+			resp.BlastRadius = nodes
+		}
 		resp.Impact = summary
 
 	case "call_path":
@@ -561,7 +567,7 @@ func (e *Engine) codeGraphWithOverlay(
 		if depth > maxBlastRadiusDepth {
 			depth = maxBlastRadiusDepth
 		}
-		_, impact, err := e.computeBlastRadius(ctx, sym, depth, topK, includeTests, eqc)
+		_, impact, err := e.computeBlastRadius(ctx, sym, depth, topK, includeTests, false, eqc)
 		if err == nil {
 			resp.Impact = impact
 		}
@@ -683,7 +689,7 @@ func (e *Engine) codeGraphWithOverlay(
 					continue
 				}
 				seenUpstreamSym[er.sym] = struct{}{}
-				if upNodes, _, err := e.computeBlastRadius(ctx, er.sym, 2, min(topK, 12), includeTests, eqc); err == nil {
+				if upNodes, _, err := e.computeBlastRadius(ctx, er.sym, 2, min(topK, 12), includeTests, false, eqc); err == nil {
 					for _, u := range upNodes {
 						if pathPrefix != "" && !strings.HasPrefix(u.Path, pathPrefix) {
 							continue
@@ -1571,16 +1577,158 @@ func (e *Engine) attachCalleeDefs(ctx context.Context, callees []CodeGraphEdgeHi
 	}
 }
 
+// Attribution: Precomputed depth-1/2/3 incoming reach lookup with fail-closed
+// fallback to live BFS on overlay diffs is inspired by zzet/gortex/internal/reach
+// (Apache-2.0).
 func (e *Engine) computeBlastRadius(
 	ctx context.Context,
 	sym string,
 	maxDepth, topK int,
 	includeTests bool,
+	summaryOnly bool,
 	eqc *edgeQueryCtx,
 ) ([]CodeGraphEdgeHit, *ImpactSummary, error) {
+	isQualified := strings.ContainsAny(sym, ".:")
+	canUsePrecomputed := !isQualified &&
+		eqc != nil &&
+		eqc.nativeView != nil &&
+		eqc.callerPathPrefix == "" &&
+		(eqc.ov == nil || eqc.ov.isFastPath()) &&
+		len(eqc.masked) == 0 &&
+		len(eqc.maskedIDs) == 0 &&
+		eqc.nativeView.HasReachIndex()
+	if canUsePrecomputed {
+		if hits, summary, ok, err := computeBlastRadiusFromReach(sym, maxDepth, topK, includeTests, summaryOnly, eqc.nativeView); err != nil {
+			return nil, nil, err
+		} else if ok {
+			return hits, summary, nil
+		}
+	}
+	return e.computeBlastRadiusBFS(ctx, sym, maxDepth, topK, includeTests, summaryOnly, eqc)
+}
+
+func computeBlastRadiusFromReach(
+	sym string,
+	maxDepth, topK int,
+	includeTests bool,
+	summaryOnly bool,
+	nv *store.NativeGraphView,
+) ([]CodeGraphEdgeHit, *ImpactSummary, bool, error) {
+	rec, _, err := nv.GetCodeGraphReach(strings.ToLower(strings.TrimSpace(sym)))
+	if err != nil {
+		return nil, nil, false, err
+	}
+
+	byDepthCounts := make(map[string]int, maxDepth)
+	for h := 1; h <= maxDepth; h++ {
+		byDepthCounts[strconv.Itoa(h)] = 0
+	}
+	tiers := [3][]store.NativeReachEntry{rec.D1, rec.D2, rec.D3}
+	total := 0
+	truncated := rec.Truncated && (rec.TruncatedDepth == 0 || maxDepth >= int(rec.TruncatedDepth))
+
+	if summaryOnly {
+		for hop := 1; hop <= maxDepth && hop <= 3; hop++ {
+			count := 0
+			if includeTests {
+				count = len(tiers[hop-1])
+			} else {
+				for _, entry := range tiers[hop-1] {
+					if !entry.IsTest {
+						count++
+					}
+				}
+			}
+			byDepthCounts[strconv.Itoa(hop)] = count
+			total += count
+		}
+		return nil, &ImpactSummary{
+			Depth:                maxDepth,
+			TotalImpactedSymbols: total,
+			Total:                total,
+			ByDepthCounts:        byDepthCounts,
+			Truncated:            truncated,
+		}, true, nil
+	}
+
+	allHits := make([]CodeGraphEdgeHit, 0, min(topK, len(rec.D1)+len(rec.D2)+len(rec.D3)))
+	impactedFiles := make(map[string]struct{})
+	impactedTests := make(map[string]struct{})
+	exportedEntry := make(map[string]struct{})
+
+	for hop := 1; hop <= maxDepth && hop <= 3; hop++ {
+		hopCount := 0
+		for _, entry := range tiers[hop-1] {
+			if !includeTests && entry.IsTest {
+				continue
+			}
+			hopCount++
+			total++
+			if len(allHits) < topK {
+				allHits = append(allHits, CodeGraphEdgeHit{
+					CallerName:          entry.CallerName,
+					CallerQualifiedName: entry.CallerQualifiedName,
+					CallerKind:          entry.CallerKind,
+					CallerStartLine:     entry.CallerStartLine,
+					CallerEndLine:       entry.CallerEndLine,
+					CalleeName:          entry.CalleeName,
+					CalleeQualifiedName: entry.CalleeQualifiedName,
+					Kind:                "calls",
+					Lang:                entry.Lang,
+					Path:                entry.Path,
+					Line:                entry.Line,
+					Snippet:             entry.Snippet,
+					IsTest:              entry.IsTest,
+					Hop:                 hop,
+				})
+			} else {
+				truncated = true
+			}
+			if entry.IsTest {
+				impactedTests[entry.Path] = struct{}{}
+			} else {
+				impactedFiles[entry.Path] = struct{}{}
+				if len(entry.CallerName) > 0 && entry.CallerName[0] >= 'A' && entry.CallerName[0] <= 'Z' {
+					exportedEntry[entry.CallerQualifiedName] = struct{}{}
+				}
+			}
+		}
+		byDepthCounts[strconv.Itoa(hop)] = hopCount
+	}
+
+	files := sortedKeys(impactedFiles)
+	tests := sortedKeys(impactedTests)
+	entry := sortedKeys(exportedEntry)
+	if len(entry) > 25 {
+		entry = entry[:25]
+	}
+	return allHits, &ImpactSummary{
+		Depth:                  maxDepth,
+		TotalImpactedSymbols:   total,
+		TotalImpactedCallSites: len(allHits),
+		Total:                  total,
+		ByDepthCounts:          byDepthCounts,
+		ImpactedFiles:          files,
+		ImpactedTestFiles:      tests,
+		ExportedEntrypoints:    entry,
+		Truncated:              truncated,
+	}, true, nil
+}
+
+func (e *Engine) computeBlastRadiusBFS(
+	ctx context.Context,
+	sym string,
+	maxDepth, topK int,
+	includeTests bool,
+	summaryOnly bool,
+	eqc *edgeQueryCtx,
+) ([]CodeGraphEdgeHit, *ImpactSummary, error) {
+	seedLower := strings.ToLower(sym)
+	seedBareLower := strings.ToLower(bareSymbolName(sym))
+	isQualified := strings.ContainsAny(sym, ".:")
 	visitedSym := map[string]struct{}{
-		strings.ToLower(sym):                 {},
-		strings.ToLower(bareSymbolName(sym)): {},
+		seedLower:     {},
+		seedBareLower: {},
 	}
 	frontier := []string{sym}
 	var allHits []CodeGraphEdgeHit
@@ -1588,6 +1736,10 @@ func (e *Engine) computeBlastRadius(
 	impactedTests := make(map[string]struct{})
 	exportedEntry := make(map[string]struct{})
 	impactedSyms := make(map[string]struct{})
+	byDepthCounts := make(map[string]int, maxDepth)
+	for h := 1; h <= maxDepth; h++ {
+		byDepthCounts[strconv.Itoa(h)] = 0
+	}
 	truncated := false
 
 	for hop := 1; hop <= maxDepth && len(frontier) > 0; hop++ {
@@ -1595,6 +1747,7 @@ func (e *Engine) computeBlastRadius(
 			return nil, nil, err
 		}
 		var nextFrontier []string
+		hopKey := strconv.Itoa(hop)
 		for _, cur := range frontier {
 			callers, err := e.lookupCallers(ctx, cur, includeTests, 0, eqc)
 			if err != nil {
@@ -1604,33 +1757,60 @@ func (e *Engine) computeBlastRadius(
 				if eqc != nil && eqc.callerPathPrefix != "" && !strings.HasPrefix(c.Path, eqc.callerPathPrefix) {
 					continue
 				}
+				callerQual := c.CallerQualifiedName
+				if callerQual == "" {
+					callerQual = c.CallerName
+				}
+				if strings.EqualFold(callerQual, seedLower) || (!isQualified && strings.EqualFold(c.CallerName, seedBareLower)) {
+					continue
+				}
+				symKey := callerQual + "@" + c.Path
+				if _, seen := impactedSyms[symKey]; seen {
+					continue
+				}
+				impactedSyms[symKey] = struct{}{}
+				byDepthCounts[hopKey]++
 				c.Hop = hop
-				if len(allHits) < topK {
-					allHits = append(allHits, c)
-				} else {
-					truncated = true
-				}
-				impactedSyms[c.CallerQualifiedName+"@"+c.Path] = struct{}{}
-				if c.IsTest {
-					impactedTests[c.Path] = struct{}{}
-				} else {
-					impactedFiles[c.Path] = struct{}{}
-					if len(c.CallerName) > 0 && c.CallerName[0] >= 'A' && c.CallerName[0] <= 'Z' {
-						exportedEntry[c.CallerQualifiedName] = struct{}{}
-					}
-				}
-				nextKey := strings.ToLower(c.CallerQualifiedName)
-				if _, seen := visitedSym[nextKey]; !seen && c.CallerKind != "file" && !c.IsTest {
-					visitedSym[nextKey] = struct{}{}
-					if len(nextFrontier) < maxBlastRadiusFrontier {
-						nextFrontier = append(nextFrontier, c.CallerQualifiedName)
+				if !summaryOnly {
+					if len(allHits) < topK {
+						allHits = append(allHits, c)
 					} else {
 						truncated = true
+					}
+					if c.IsTest {
+						impactedTests[c.Path] = struct{}{}
+					} else {
+						impactedFiles[c.Path] = struct{}{}
+						if len(c.CallerName) > 0 && c.CallerName[0] >= 'A' && c.CallerName[0] <= 'Z' {
+							exportedEntry[callerQual] = struct{}{}
+						}
+					}
+				}
+				if hop < maxDepth {
+					nextKey := strings.ToLower(callerQual)
+					if _, seen := visitedSym[nextKey]; !seen && c.CallerKind != "file" && !c.IsTest {
+						visitedSym[nextKey] = struct{}{}
+						if len(nextFrontier) < maxBlastRadiusFrontier {
+							nextFrontier = append(nextFrontier, callerQual)
+						} else {
+							truncated = true
+						}
 					}
 				}
 			}
 		}
 		frontier = nextFrontier
+	}
+
+	total := len(impactedSyms)
+	if summaryOnly {
+		return nil, &ImpactSummary{
+			Depth:                maxDepth,
+			TotalImpactedSymbols: total,
+			Total:                total,
+			ByDepthCounts:        byDepthCounts,
+			Truncated:            truncated,
+		}, nil
 	}
 
 	files := sortedKeys(impactedFiles)
@@ -1642,8 +1822,10 @@ func (e *Engine) computeBlastRadius(
 
 	return allHits, &ImpactSummary{
 		Depth:                  maxDepth,
-		TotalImpactedSymbols:   len(impactedSyms),
+		TotalImpactedSymbols:   total,
 		TotalImpactedCallSites: len(allHits),
+		Total:                  total,
+		ByDepthCounts:          byDepthCounts,
 		ImpactedFiles:          files,
 		ImpactedTestFiles:      tests,
 		ExportedEntrypoints:    entry,

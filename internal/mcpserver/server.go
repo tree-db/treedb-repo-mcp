@@ -3249,6 +3249,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"depth":         map[string]any{"type": "integer"},
 					"include_body":  map[string]any{"type": "boolean"},
 					"include_tests": map[string]any{"type": "boolean"},
+					"summary_only":  map[string]any{"type": "boolean"},
 					"top_k":         map[string]any{"type": "integer"},
 				},
 			},

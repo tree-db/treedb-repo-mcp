@@ -119,9 +119,11 @@ type Store struct {
 	syncStateCache       map[string]SyncStateRecord
 	syncStateLoaded      map[string]bool
 	syncStatePersistedAt map[string]time.Time
-	codeGraphMu         sync.RWMutex
-	maintainMu          sync.Mutex
-	leafPackUnsupported atomic.Bool
+	codeGraphMu          sync.RWMutex
+	reachBuildMu         sync.Mutex
+	nativeReachGen       atomic.Uint64
+	maintainMu           sync.Mutex
+	leafPackUnsupported  atomic.Bool
 
 	RepoChunks    *collections.Collection
 	RepoSymbols   *collections.Collection
