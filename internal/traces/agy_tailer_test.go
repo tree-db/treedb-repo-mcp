@@ -202,8 +202,8 @@ func TestAGYTailer_IncrementalSeekPartialLineRotationAndPresence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListByTraceID: %v", err)
 	}
-	if len(spans) < 4 {
-		t.Fatalf("expected >= 4 persisted spans in TraceStore, got %d", len(spans))
+	if len(spans) != 5 {
+		t.Fatalf("expected all five distinct spans (including both step-zero records), got %d: %+v", len(spans), otlpHandler.QueueStats())
 	}
 	foundError := false
 	foundTool := false
@@ -224,6 +224,112 @@ func TestAGYTailer_IncrementalSeekPartialLineRotationAndPresence(t *testing.T) {
 	}
 	if !foundTool {
 		t.Fatalf("expected tool span for search_code")
+	}
+}
+
+// The old producer keyed a span by (conversation, step, offset, tool index).
+// A replacement transcript can start at exactly the same step and offset.
+func TestAGYTailer_RotationGenerationSurvivesRetryAndRestart(t *testing.T) {
+	brain := t.TempDir()
+	cursorPath := filepath.Join(t.TempDir(), "cursors.json")
+	const conv = "same-session"
+	dir := filepath.Join(brain, conv, ".system_generated", "logs")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "transcript.jsonl")
+	line := `{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","content":"same","tool_calls":[{"name":"read"}]}` + "\n"
+	write := func(path, s string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(s), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(path, line)
+
+	type ids struct{ parent, child, link string }
+	posts := make(chan ids, 6)
+	var posted, rejectAt atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/traces" {
+			var req otlpJSONExportRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				http.Error(w, "bad packet", 400)
+				return
+			}
+			if len(req.ResourceSpans) != 1 || len(req.ResourceSpans[0].ScopeSpans) != 1 {
+				t.Error("expected one resource and scope")
+				http.Error(w, "bad resources", 400)
+				return
+			}
+			sp := req.ResourceSpans[0].ScopeSpans[0].Spans
+			if len(sp) != 2 {
+				t.Errorf("expected parent and tool, got %d", len(sp))
+				http.Error(w, "bad spans", 400)
+				return
+			}
+			posts <- ids{sp[0].SpanID, sp[1].SpanID, sp[1].ParentSpanID}
+			if posted.Add(1) == rejectAt.Load() {
+				http.Error(w, "retry", 429)
+				return
+			}
+		}
+		_, _ = io.WriteString(w, "{}")
+	}))
+	defer srv.Close()
+	scan := func(wantErr bool, wantPosts int) []ids {
+		t.Helper()
+		tailer, err := NewAGYTailer(AGYTailerOptions{BrainDir: brain, Endpoint: srv.URL, CursorFile: cursorPath, BatchSize: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stats, err := tailer.ScanOnce(context.Background())
+		if (err != nil) != wantErr {
+			t.Fatalf("scan: stats=%+v err=%v wantErr=%v", stats, err, wantErr)
+		}
+		if len(posts) != wantPosts {
+			t.Fatalf("got %d trace posts, want %d", len(posts), wantPosts)
+		}
+		got := make([]ids, wantPosts)
+		for i := range got {
+			got[i] = <-posts
+			v := got[i]
+			if v.parent == "" || v.child == "" || v.parent == v.child || v.link != v.parent {
+				t.Fatalf("bad span links: %+v", v)
+			}
+		}
+		return got
+	}
+	first := scan(false, 1)[0]
+	// Keep the old inode alive and rename an identical replacement over it.
+	// No timestamp, contents, step, or offset can distinguish these generations.
+	write(path+".new", line)
+	if err := os.Rename(path+".new", path); err != nil {
+		t.Fatal(err)
+	}
+	rejectAt.Store(posted.Load() + 1)
+	failed := scan(true, 1)[0]
+	retried := scan(false, 1)[0]
+	if failed != retried || first.parent == retried.parent || first.child == retried.child {
+		t.Fatalf("old=%+v refused=%+v retried=%+v", first, failed, retried)
+	}
+	// A second replacement and a new tailer must load the persisted generation.
+	write(path+".next", line+line)
+	if err := os.Rename(path+".next", path); err != nil {
+		t.Fatal(err)
+	}
+	// On this rotation, the receiver accepts the first complete line but
+	// refuses the second. The restart must send only the refused line again.
+	rejectAt.Store(posted.Load() + 2)
+	partial := scan(true, 2)
+	next := partial[0]
+	suffix := scan(false, 1)[0]
+	if partial[0] == partial[1] || suffix != partial[1] {
+		t.Fatalf("acknowledged=%+v refused=%+v retried=%+v", partial[0], partial[1], suffix)
+	}
+	if next.parent == retried.parent || next.parent == first.parent || next.child == retried.child || next.child == first.child {
+		t.Fatalf("span IDs reused: first=%+v second=%+v third=%+v", first, retried, next)
 	}
 }
 

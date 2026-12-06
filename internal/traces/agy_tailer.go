@@ -45,6 +45,8 @@ const (
 // FileCursor tracks incremental streaming progress for a single append-only log file.
 // It is kept modular and self-contained for reuse by future session-ingest tailers (#83).
 type FileCursor struct {
+	// Generation distinguishes reused byte offsets after an observed rotation.
+	Generation          uint64 `json:"generation,omitempty"`
 	Offset              int64  `json:"offset"`
 	Inode               uint64 `json:"inode,omitempty"`
 	ModTimeNs           int64  `json:"mod_time_ns,omitempty"`
@@ -99,6 +101,8 @@ func (cs *CursorStore) Load() error {
 		if err := jsoncodec.DecodeObject(val, func(fk, fv []byte, fdt jsonparser.ValueType) error {
 			var fErr error
 			switch string(fk) {
+			case "generation":
+				fc.Generation, fErr = jsoncodec.Uint64(fv, fdt)
 			case "offset":
 				fc.Offset, fErr = jsoncodec.Int64(fv, fdt)
 			case "inode":
@@ -221,6 +225,10 @@ type ScanCompleteLinesResult struct {
 //   - Resets offset to 0 if the file inode changed or size shrank (truncation/rotation).
 //   - Never loads the whole file into memory.
 func ScanCompleteLines(path string, cur FileCursor, maxLineBytes int, fn func(lineOffset int64, line []byte) error) (ScanCompleteLinesResult, error) {
+	return scanCompleteLines(path, cur, maxLineBytes, nil, fn)
+}
+
+func scanCompleteLines(path string, cur FileCursor, maxLineBytes int, onRotation func(uint64), fn func(lineOffset int64, line []byte) error) (ScanCompleteLinesResult, error) {
 	if maxLineBytes <= 0 {
 		maxLineBytes = DefaultTailerMaxLineBytes
 	}
@@ -249,6 +257,10 @@ func ScanCompleteLines(path string, cur FileCursor, maxLineBytes int, fn func(li
 		res.Cursor.TokenOutputTotal = 0
 		res.Cursor.TokenCacheRead = 0
 		res.Rotated = true
+		res.Cursor.Generation++
+		if onRotation != nil {
+			onRotation(res.Cursor.Generation)
+		}
 	}
 	res.Cursor.Inode = inode
 	res.Cursor.ModTimeNs = modNs
@@ -660,18 +672,17 @@ func (t *AGYTailer) tailOneFile(ctx context.Context, convID, transcriptPath stri
 		return nil
 	}
 
-	scanRes, err := ScanCompleteLines(transcriptPath, cur, t.maxLineBytes, func(lineOffset int64, line []byte) error {
+	generation := cur.Generation
+	scanRes, err := scanCompleteLines(transcriptPath, cur, t.maxLineBytes, func(nextGeneration uint64) {
+		generation = nextGeneration
+		resetForRotation = true
+		prevStepNs = 0
+		pres.DisplayName, pres.LatestPromptPreview, pres.ActiveRepo = "", "", ""
+	}, func(lineOffset int64, line []byte) error {
 		if pendingAckOffset {
 			ackedCur = commitAckedMeta(ackedCur, lineOffset)
 			ackedChanged = true
 			pendingAckOffset = false
-		}
-		if !resetForRotation && lineOffset == 0 && cur.Offset > 0 {
-			resetForRotation = true
-			prevStepNs = 0
-			pres.DisplayName = ""
-			pres.LatestPromptPreview = ""
-			pres.ActiveRepo = ""
 		}
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) == 0 {
@@ -730,7 +741,7 @@ func (t *AGYTailer) tailOneFile(ctx context.Context, convID, transcriptPath stri
 			}
 		}
 
-		spans := t.buildSpansFromLine(convID, traceID, lineOffset, startNs, durMs, parsed)
+		spans := t.buildSpansFromLine(convID, traceID, generation, lineOffset, startNs, durMs, parsed)
 		for _, tc := range parsed.ToolCalls {
 			if tc.Name != "" {
 				pres.LastTool = tc.Name
@@ -744,6 +755,7 @@ func (t *AGYTailer) tailOneFile(ctx context.Context, convID, transcriptPath stri
 	})
 	if err != nil {
 		if ackedChanged {
+			ackedCur.Generation = scanRes.Cursor.Generation
 			ackedCur.Inode = scanRes.Cursor.Inode
 			ackedCur.ModTimeNs = scanRes.Cursor.ModTimeNs
 			ackedCur.Size = scanRes.Cursor.Size
@@ -757,6 +769,7 @@ func (t *AGYTailer) tailOneFile(ctx context.Context, convID, transcriptPath stri
 			ackedChanged = true
 		}
 		if ackedChanged {
+			ackedCur.Generation = scanRes.Cursor.Generation
 			ackedCur.Inode = scanRes.Cursor.Inode
 			ackedCur.ModTimeNs = scanRes.Cursor.ModTimeNs
 			ackedCur.Size = scanRes.Cursor.Size
@@ -809,13 +822,13 @@ func (t *AGYTailer) tailOneFile(ctx context.Context, convID, transcriptPath stri
 	return stats, newCur, changed, nil
 }
 
-func (t *AGYTailer) buildSpansFromLine(convID, traceID string, lineOffset, startNs, durMs int64, line agyTranscriptLine) []otlpJSONSpan {
+func (t *AGYTailer) buildSpansFromLine(convID, traceID string, generation uint64, lineOffset, startNs, durMs int64, line agyTranscriptLine) []otlpJSONSpan {
 	endNs := startNs + durMs*int64(time.Millisecond)
 	if endNs < startNs {
 		endNs = startNs
 	}
 
-	parentSpanID := deriveSpanID(convID, line.StepIndex, lineOffset, -1)
+	parentSpanID := deriveSpanID(convID, generation, line.StepIndex, lineOffset, -1)
 	opName := "chat"
 	switch {
 	case strings.EqualFold(line.Source, "USER") || strings.EqualFold(line.Type, "USER_INPUT"):
@@ -901,7 +914,7 @@ func (t *AGYTailer) buildSpansFromLine(convID, traceID string, lineOffset, start
 		if toolName == "" {
 			continue
 		}
-		toolSpanID := deriveSpanID(convID, line.StepIndex, lineOffset, idx)
+		toolSpanID := deriveSpanID(convID, generation, line.StepIndex, lineOffset, idx)
 		toolEndNs := startNs + tc.DurationMs*int64(time.Millisecond)
 		if toolEndNs < startNs {
 			toolEndNs = startNs
@@ -1259,7 +1272,7 @@ func deriveTraceID(convID string) string {
 	return hex.EncodeToString(buf[:])
 }
 
-func deriveSpanID(convID string, stepIndex int, lineOffset int64, toolIdx int) string {
+func deriveSpanID(convID string, generation uint64, stepIndex int, lineOffset int64, toolIdx int) string {
 	h := xxh3.New()
 	_, _ = h.WriteString(convID)
 	_, _ = h.WriteString("|")
@@ -1268,6 +1281,12 @@ func deriveSpanID(convID string, stepIndex int, lineOffset int64, toolIdx int) s
 	binary.LittleEndian.PutUint64(nums[8:16], uint64(lineOffset))
 	binary.LittleEndian.PutUint64(nums[16:24], uint64(toolIdx+1))
 	_, _ = h.Write(nums[:])
+	// Keep the original IDs for existing cursors and unrotated transcripts.
+	if generation != 0 {
+		var g [8]byte
+		binary.LittleEndian.PutUint64(g[:], generation)
+		_, _ = h.Write(g[:])
+	}
 	var sum [8]byte
 	binary.BigEndian.PutUint64(sum[:], h.Sum64())
 	return hex.EncodeToString(sum[:])
