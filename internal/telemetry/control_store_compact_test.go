@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
@@ -640,7 +641,7 @@ func TestControlStore_CompactIfNeeded_ConcurrentCloseSafety(t *testing.T) {
 	}
 }
 
-func TestControlStore_CompactIfNeeded_SettlesRetiringFallbackLeafGeneration(t *testing.T) {
+func TestControlStore_CompactIfNeeded_IdempotentAfterPruningAllEvents(t *testing.T) {
 	dir := t.TempDir()
 	cs, err := OpenControlStore(dir)
 	if err != nil {
@@ -675,10 +676,8 @@ func TestControlStore_CompactIfNeeded_SettlesRetiringFallbackLeafGeneration(t *t
 		}
 	}
 
-	// Prune all 600 events and publish a single checkpoint so the current root
-	// drops the sealed event generations while the alternate durable fallback
-	// root slot still references them (mirroring the state left by
-	// CompactStorage's post-vacuum settle-leaf-generation-pack).
+	// Exercise application-level pruning and compaction without assuming which
+	// of TreeDB's two durable root slots the buffered deletes leave populated.
 	delEvents, _, err := cs.Prune(time.Now().UTC().Add(100*24*time.Hour), 30*24*time.Hour, 90*24*time.Hour)
 	if err != nil {
 		t.Fatalf("Prune: %v", err)
@@ -690,6 +689,72 @@ func TestControlStore_CompactIfNeeded_SettlesRetiringFallbackLeafGeneration(t *t
 		t.Fatalf("SyncDurable after prune: %v", err)
 	}
 
+	// Full CompactIfNeeded followed immediately by a second CompactIfNeeded must
+	// compact once and then be a strict idempotent no-op.
+	st1, err := cs.CompactIfNeeded(ctx)
+	if err != nil {
+		t.Fatalf("CompactIfNeeded(1): %v", err)
+	}
+	if !st1.Compacted {
+		t.Fatalf("expected first CompactIfNeeded to compact remaining index debt, got %+v", st1)
+	}
+	st2, err := cs.CompactIfNeeded(ctx)
+	if err != nil {
+		t.Fatalf("CompactIfNeeded(2): %v", err)
+	}
+	if st2.Compacted || st2.Deferred {
+		t.Fatalf("expected second CompactIfNeeded to be an idempotent no-op, got %+v", st2)
+	}
+}
+
+func TestControlStore_CompactIfNeeded_SettlesRetiringFallbackLeafGeneration(t *testing.T) {
+	// Create two known durable roots on the same TreeDB backend used by the
+	// ControlStore. Each all-key rewrite is one synchronous root publication.
+	// Short leaf-log segments ensure whole segments belong to the old root.
+	// A collection-level Prune instead makes many publications; it need not
+	// leave any sealed generation reachable only from the alternate slot.
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	opts.IndexOuterLeavesInValueLog = true
+	opts.ValueLog.PointerThreshold = 512
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	opts.DisableBackgroundPrune = true
+	opts.ValueLog.Generational.LeafSegmentTargetBytes = 8 << 10
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1") // the test advances maintenance explicitly
+	backend, closeDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := closeDB(); err != nil {
+			t.Errorf("close backend: %v", err)
+		}
+	})
+	cs := &ControlStore{backend: backend}
+	const n = 512
+	write := func(v byte) {
+		t.Helper()
+		b := backend.NewBatch()
+		defer b.Close()
+		for i := 0; i < n; i++ {
+			key := []byte(fmt.Sprintf("key-%04d", i))
+			val := []byte(syntheticIncompressibleText(i+int(v)*n, 192))
+			if err := b.Set(key, val); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := b.WriteSync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(0)
+	if err := backend.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	write(1)
 	// Ordinary LeafGenerationGC (ConvergeFallback: false) leaves those dead
 	// sealed generations in state="retiring" behind the fallback slot.
 	ordinaryGC, err := cs.backend.LeafGenerationGC(ctx, backenddb.LeafGenerationGCOptions{
@@ -730,20 +795,11 @@ func TestControlStore_CompactIfNeeded_SettlesRetiringFallbackLeafGeneration(t *t
 		t.Fatalf("expected fallback-converging settle to reclaim retiring generations, ordinary=%+v settled=%+v", ordinaryGC, storageStats.LeafGenerationGC)
 	}
 
-	// Full CompactIfNeeded followed immediately by a second CompactIfNeeded must
-	// compact once and then be a strict idempotent no-op.
-	st1, err := cs.CompactIfNeeded(ctx)
-	if err != nil {
-		t.Fatalf("CompactIfNeeded(1): %v", err)
-	}
-	if !st1.Compacted {
-		t.Fatalf("expected first CompactIfNeeded to compact remaining index debt, got %+v", st1)
-	}
-	st2, err := cs.CompactIfNeeded(ctx)
-	if err != nil {
-		t.Fatalf("CompactIfNeeded(2): %v", err)
-	}
-	if st2.Compacted || st2.Deferred {
-		t.Fatalf("expected second CompactIfNeeded to be an idempotent no-op, got %+v", st2)
+	// Reclamation must not delete any leaf in the current generation.
+	for i := 0; i < n; i++ {
+		got, err := backend.Get([]byte(fmt.Sprintf("key-%04d", i)))
+		if err != nil || string(got) != syntheticIncompressibleText(i+n, 192) {
+			t.Fatalf("bad current value %d: %q, %v", i, got, err)
+		}
 	}
 }
