@@ -1,6 +1,6 @@
 # TreeDB & TreeDB for Agents (treedb.dev)
 
-> Compressed copy-on-write B+Tree engine (Memtable + Command WAL + Dictionary-ZSTD outer leaves + compressed secondary, lexical text, and HNSW vector indexes + multi-node Raft + Mongo gateway) and commit-exact Model Context Protocol (MCP) server (`v0.15.0`) for multi-repository code search, local PDF & rich-document corpora, AST call & citation graphs, GitHub history, and scoped code-linked agent memory.
+> Compressed copy-on-write B+Tree engine (Memtable + Command WAL + Dictionary-ZSTD outer leaves + compressed secondary, lexical text, and HNSW vector indexes + multi-node Raft + Mongo gateway) and commit-exact Model Context Protocol (MCP) server (`v0.16.0`) for multi-repository code search, local PDF & rich-document corpora, AST call & citation graphs, GitHub history, and scoped code-linked agent memory.
 
 ## Agent Self-Install Playbook (Run All 4 Steps — Do Not Skip Skills/Directive)
 

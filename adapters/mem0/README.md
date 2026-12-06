@@ -58,7 +58,7 @@ TREEDB_MCP_BIN=./bin/treedb-repo-mcp \
   python3 -m unittest discover -s adapters/mem0/tests -v
 ```
 
-## 4. Run 1-Command Benchmark (TreeDB Unified vs. 2-Store SQLite+JSON)
+## 4. Run 1-Command Benchmark (TreeDB Unified vs. 2-Store SQLite+JSON & Optional Qdrant)
 
 ```bash
 python3 adapters/mem0/bench_mem0.py \
@@ -67,11 +67,35 @@ python3 adapters/mem0/bench_mem0.py \
   --ops 50
 ```
 
-Supports `--scales 1000,10000,50000`, `--dims 128`, `--top-k 5`, and `--json-out results.json`.
+Supports `--scales 1000,10000,50000`, `--dims 128`, `--top-k 5`, `--json-out results.json`, and an optional ephemeral Qdrant Docker comparison via `--with-qdrant` (configurable with `--qdrant-image`, default `qdrant/qdrant:latest`, and `--qdrant-port`, default `16333`):
 
-## 5. Measured Results (`1k / 10k / 50k`)
+```bash
+python3 adapters/mem0/bench_mem0.py \
+  --binary ./bin/treedb-repo-mcp \
+  --scales 1000 \
+  --ops 30 \
+  --with-qdrant \
+  --qdrant-image qdrant/qdrant:latest \
+  --qdrant-port 16333
+```
 
-Captured on idle `host111` (Linux `linux/amd64`, AMD Ryzen 7 9700X) at `snissn/treedb-repo-mcp@6a62d934` (`snissn/gomap@caefd342`) using `bench_mem0.py --scales 1000,10000,50000 --ops 50`.
+## 5. Measured Results (`1k / 10k` Wave 12 & `50k` Wave 11 Baseline)
+
+### Wave 12 (`1k / 10k` — post-`W12-2`)
+
+Captured on `host111` (Linux `linux/amd64`, AMD Ryzen 7 9700X) at `snissn/treedb-repo-mcp@52431f57` (`W12-2`) using `bench_mem0.py --scales 1000,10000 --ops 30` (with `--with-qdrant` smoke at 1k):
+
+| Scale | Engine | Ingest Wall | Vec Search p50 / p95 (Self-Hit)¹ | Graph Search p50 / p95 (Expected-Hit)¹ | RSS (MiB) | Disk Uncompacted (MiB)² | Disk WAL-Excl (MiB)² | Disk Compacted (MiB)³ |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1,000 | TreeDB Unified (1 binary) | 0.453 s | **0.26 / 0.71 ms** (100%) | **0.13 / 0.16 ms** (100%) | 140.1 | 15.41 | 11.40 | 2.61 |
+| 10,000 | TreeDB Unified (1 binary) | **2.086 s** | **1.37 / 2.10 ms** (100%) | **0.56 / 0.83 ms** (100%) | 296.3 | 74.40 | 70.40 | 21.21 |
+
+- **vs. Wave 11 (`6a62d934`, pre-`W12-2`):** At `10k`, TreeDB Unified ingest dropped **`3.0×`** (`2.086 s` vs `6.267 s`), vector search p50 dropped **`3.0×`** (`1.37 ms` vs `4.08 ms`, `100%` hit), and graph search p50 (`0.56 / 0.83 ms`, `100%` hit) runs **`5.6×` faster** than the SQLite+JSON baseline (`3.14 / 4.04 ms`).
+- **vs. Qdrant Docker (`--with-qdrant` 1k smoke):** TreeDB's unified `--data-dir` (storing both vectors and graph edges, apparent size) occupies `15.41 / 11.40 / 2.61 MiB` (uncompacted / WAL-excl / compacted) vs **`648.63 MiB`** combined apparent size for the Qdrant Docker storage directory plus `graph.json` in the `--with-qdrant` smoke.
+
+### Wave 11 Baseline (`1k / 10k / 50k` — `6a62d934`, pre-`W12-2`)
+
+Captured on idle `host111` (Linux `linux/amd64`, AMD Ryzen 7 9700X) at `snissn/treedb-repo-mcp@6a62d934` (`snissn/gomap@caefd342`) using `bench_mem0.py --scales 1000,10000,50000 --ops 50` (retained for `50k` scale context prior to `W12-2` optimizations):
 
 | Scale | Engine | Ingest Wall | Vec Search p50 / p95 (Self-Hit)¹ | Graph Search p50 / p95 (Expected-Hit)¹ | RSS (MiB) | Disk Uncompacted (MiB)² | Disk WAL-Excl (MiB)² | Disk Compacted (MiB)³ | Compact Time |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -88,6 +112,8 @@ Captured on idle `host111` (Linux `linux/amd64`, AMD Ryzen 7 9700X) at `snissn/t
 
 ### Key Takeaways & Honest Tradeoffs
 
-- **Scoped graph traversal (`3.5×–7.3×` faster):** TreeDB's composite secondary indexes (`scope_source`, `scope_destination`) outperform the 2-store baseline at every scale with `100%` expected-hit checks: **3.5× faster** p50 at 1k (`0.10` vs `0.35 ms`), **7.3× faster** p50 at 10k (`0.42` vs `3.05 ms`), and **6.0× faster** p50 at 50k (`3.12` vs `18.82 ms`).
-- **Compaction reclaims `4.6×–11.7×` disk:** Immediately after bulk ingest, TreeDB's uncompacted `--data-dir` is larger than the SQLite+JSON baseline (`14.88 MiB` at 1k, `101.66 MiB` at 10k, `1,290.93 MiB` at 50k), and offline `db compact` shrinks it to `2.07 MiB` (`7.2×` smaller in `474.1 ms`), `22.20 MiB` (`4.6×` smaller in `1,846.7 ms`), and `110.45 MiB` (**11.7× smaller** in `8,835.8 ms`).
-- **Honest baseline caveat (in-process brute-force vs. persistent HTTP server):** The 2-store Python baseline runs in-process brute-force without HTTP/JSON transport or persistent HNSW/WAL indexing, so it leads on raw ingest (`0.015–0.346 s` vs `0.527–127.545 s`) and small-scale vector scan latency/RAM (`0.10–2.17 ms` p50 and `33.9–418.3 MiB` RSS vs TreeDB's `1.27–20.61 ms` p50 and `139.3–2,179.3 MiB` RSS). TreeDB trades that overhead to collapse vector + graph storage into a single persistent HTTP binary while leading `3.5×–7.3×` on scoped graph traversal.
+- **Scoped graph traversal (`5.6×–6.0×` faster):** TreeDB's composite secondary indexes (`scope_source`, `scope_destination`) outperform the 2-store baseline at every scale with `100%` expected-hit checks: **5.6× faster** p50 at 10k in Wave 12 (`0.56 / 0.83 ms` vs SQLite+JSON `3.14 / 4.04 ms`), and **6.0× faster** p50 at 50k in the Wave 11 baseline (`3.12` vs `18.82 ms`).
+- **Compaction reclaims `3.5×–11.7×` disk:** Immediately after bulk ingest, TreeDB's uncompacted `--data-dir` shrinks substantially after offline `db compact` — in Wave 12, `15.41 MiB → 2.61 MiB` (`5.9×` smaller) at 1k and `74.40 MiB → 21.21 MiB` (`3.5×` smaller) at 10k; in the Wave 11 50k baseline, `1,290.93 MiB → 110.45 MiB` (**11.7× smaller** in `8,835.8 ms`).
+- **Honest baseline caveats:**
+  - The 2-store Python baseline runs in-process brute-force without HTTP/JSON transport or persistent HNSW/WAL indexing, so it leads on raw ingest and small-scale vector scan latency/RAM while TreeDB collapses vector + graph storage into a single persistent HTTP binary and leads `5.6×–6.0×` on scoped graph traversal.
+  - The `50k` row above is from the Wave 11 (`6a62d934`, pre-`W12-2`) capture with `--ops 50` rather than a post-`W12-2` rerun; Wave 12 `1k / 10k` numbers used `--ops 30` on `52431f57`.
