@@ -138,14 +138,25 @@ func (q *IngestQueue) Enqueue(spans []SpanRecord) (enqueued int, dropped int, er
 		return 0, len(spans), ErrQueueClosed
 	}
 
+	// Enforce Capacity against total pending depth (channel buffer + spans
+	// already drained into the worker's uncommitted batch) so QueueDepth and
+	// resident memory never exceed Capacity even when BatchSize == Capacity.
+	avail := int(int64(q.opts.Capacity) - q.depth.Load())
+	if avail < 0 {
+		avail = 0
+	}
 	if !q.opts.DropOnFull {
-		if cap(q.ch)-len(q.ch) < len(spans) {
+		if avail < len(spans) {
 			q.dropped.Add(int64(len(spans)))
 			return 0, len(spans), ErrQueueFull
 		}
 	}
 
-	for i := range spans {
+	limit := len(spans)
+	if limit > avail {
+		limit = avail
+	}
+	for i := 0; i < limit; i++ {
 		select {
 		case q.ch <- spans[i]:
 			q.enqueued.Add(1)
@@ -157,9 +168,16 @@ func (q *IngestQueue) Enqueue(spans []SpanRecord) (enqueued int, dropped int, er
 				q.dropped.Add(int64(rem))
 				return enqueued, rem, ErrQueueFull
 			}
-			q.dropped.Add(1)
-			dropped++
+			rem := len(spans) - i
+			q.dropped.Add(int64(rem))
+			dropped += rem
+			return enqueued, dropped, nil
 		}
+	}
+	if limit < len(spans) {
+		rem := len(spans) - limit
+		q.dropped.Add(int64(rem))
+		dropped += rem
 	}
 	return enqueued, dropped, nil
 }

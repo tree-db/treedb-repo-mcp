@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -935,6 +937,68 @@ func TestOTLPHTTP_BoundedHeapUnderSaturation(t *testing.T) {
 	}
 	if st.QueueDepth > 4096 {
 		t.Fatalf("queue depth exceeded cap 4096: %d", st.QueueDepth)
+	}
+}
+
+func TestIngestQueue_DepthStrictlyBoundedWhileWorkerHoldsBatch(t *testing.T) {
+	// Regression test: when BatchSize == Capacity and FlushInterval is long,
+	// the worker goroutine drains spans out of q.ch into its local batch slice
+	// without flushing yet. Enqueue must still enforce Capacity against total
+	// pending depth (channel + worker batch), not just cap(q.ch)-len(q.ch).
+	const capSpans = 16
+	makeSpans := func(n int) []SpanRecord {
+		out := make([]SpanRecord, n)
+		for i := range out {
+			out[i] = SpanRecord{TraceID: "t1", SpanID: fmt.Sprintf("s-%d", i)}
+		}
+		return out
+	}
+
+	// 1. Default mode (DropOnFull=false): all-or-nothing rejection once pending depth hits Capacity.
+	q := NewIngestQueue(nil, IngestQueueOptions{
+		Capacity:      capSpans,
+		BatchSize:     capSpans,
+		FlushInterval: 10 * time.Second,
+		DropOnFull:    false,
+	})
+	defer q.Shutdown(context.Background())
+
+	if enq, drop, err := q.Enqueue(makeSpans(capSpans - 2)); err != nil || enq != capSpans-2 || drop != 0 {
+		t.Fatalf("initial Enqueue = (%d, %d, %v), want (%d, 0, nil)", enq, drop, err, capSpans-2)
+	}
+	// Let the worker goroutine drain q.ch into its local batch.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(q.ch) > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if enq, drop, err := q.Enqueue(makeSpans(4)); !errors.Is(err, ErrQueueFull) || enq != 0 || drop != 4 {
+		t.Fatalf("overflow Enqueue while worker holds batch = (%d, %d, %v), want (0, 4, ErrQueueFull)", enq, drop, err)
+	}
+	if st := q.Stats(); st.QueueDepth > capSpans {
+		t.Fatalf("QueueDepth=%d exceeded Capacity=%d (stats=%+v)", st.QueueDepth, capSpans, st)
+	}
+
+	// 2. DropOnFull=true: only accepts up to remaining Capacity (2), dropping the rest.
+	qDrop := NewIngestQueue(nil, IngestQueueOptions{
+		Capacity:      capSpans,
+		BatchSize:     capSpans,
+		FlushInterval: 10 * time.Second,
+		DropOnFull:    true,
+	})
+	defer qDrop.Shutdown(context.Background())
+
+	if enq, drop, err := qDrop.Enqueue(makeSpans(capSpans - 2)); err != nil || enq != capSpans-2 || drop != 0 {
+		t.Fatalf("initial DropOnFull Enqueue = (%d, %d, %v), want (%d, 0, nil)", enq, drop, err, capSpans-2)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for len(qDrop.ch) > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if enq, drop, err := qDrop.Enqueue(makeSpans(5)); err != nil || enq != 2 || drop != 3 {
+		t.Fatalf("partial DropOnFull Enqueue while worker holds batch = (%d, %d, %v), want (2, 3, nil)", enq, drop, err)
+	}
+	if st := qDrop.Stats(); st.QueueDepth > capSpans {
+		t.Fatalf("DropOnFull QueueDepth=%d exceeded Capacity=%d (stats=%+v)", st.QueueDepth, capSpans, st)
 	}
 }
 
