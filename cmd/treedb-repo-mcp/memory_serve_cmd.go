@@ -93,6 +93,7 @@ func runMemoryServe(args []string) error {
 	dash := dashboard.NewStandalone(eng.MemoryService(), eng.CoordService())
 	mux.Handle("/dashboard", dash)
 	mux.Handle("/dashboard/", dash)
+	mux.Handle("/favicon.svg", dash)
 	mux.Handle("/api/", dash)
 	if *enableMem0API {
 		mem0Handler, err := mem0api.NewHandler(eng.MemoryService().Store())

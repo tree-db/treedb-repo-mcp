@@ -2448,6 +2448,8 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 	}
 	if m.dashboardHandler != nil {
 		mux.Handle("/dashboard", m.dashboardHandler)
+		mux.Handle("/dashboard/", m.dashboardHandler)
+		mux.Handle("/favicon.svg", m.dashboardHandler)
 		mux.Handle("/api/", m.dashboardHandler)
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/" {

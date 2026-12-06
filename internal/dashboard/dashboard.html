@@ -4,10 +4,63 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>TreeDB Multi-Repo MCP — Owner Dashboard</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Crect width='64' height='64' rx='12' fill='%23f7f7ea'/%3E%3Cpath d='M15 52.5C19.5 55.4 25.2 56.5 32 56.5C38.8 56.5 44.5 55.4 49 52.5' stroke='%230b0b0b' stroke-width='4.4' stroke-linecap='round'/%3E%3Cpath d='M20 58.2C23.5 59.8 27.5 60.5 32 60.5C36.5 60.5 40.5 59.8 44 58.2' stroke='%233435b4' stroke-width='3.2' stroke-linecap='round'/%3E%3Cpath d='M32 52V22' stroke='%230b0b0b' stroke-width='4.4' stroke-linecap='round'/%3E%3Cpath d='M32 43.5C32 37.5 16 39 15 34' stroke='%233435b4' stroke-width='3.8' stroke-linecap='round'/%3E%3Cpath d='M32 43.5C32 37.5 48 39 49 34' stroke='%233435b4' stroke-width='3.8' stroke-linecap='round'/%3E%3Cellipse cx='32' cy='8.5' rx='12.5' ry='2.9' fill='%2335b434'/%3E%3Cpath d='M19.5 10.7V14.3A12.5 2.9 0 0 0 44.5 14.3V10.7A12.5 2.9 0 0 1 19.5 10.7Z' fill='%2335b434'/%3E%3Cpath d='M19.5 16.5V20.1A12.5 2.9 0 0 0 44.5 20.1V16.5A12.5 2.9 0 0 1 19.5 16.5Z' fill='%2335b434'/%3E%3Cellipse cx='15' cy='22.5' rx='10.4' ry='2.5' fill='%2335b434'/%3E%3Cpath d='M4.6 24.5V27.7A10.4 2.5 0 0 0 25.4 27.7V24.5A10.4 2.5 0 0 1 4.6 24.5Z' fill='%2335b434'/%3E%3Cpath d='M4.6 29.7V32.9A10.4 2.5 0 0 0 25.4 32.9V29.7A10.4 2.5 0 0 1 4.6 29.7Z' fill='%2335b434'/%3E%3Cellipse cx='49' cy='22.5' rx='10.4' ry='2.5' fill='%2335b434'/%3E%3Cpath d='M38.6 24.5V27.7A10.4 2.5 0 0 0 59.4 27.7V24.5A10.4 2.5 0 0 1 38.6 24.5Z' fill='%2335b434'/%3E%3Cpath d='M38.6 29.7V32.9A10.4 2.5 0 0 0 59.4 32.9V29.7A10.4 2.5 0 0 1 38.6 29.7Z' fill='%2335b434'/%3E%3C/svg%3E" />
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<script>
+(function(){
+  var KEY = 'treedb-theme';
+  var mql = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
+  function getStored() {
+    try {
+      var v = localStorage.getItem(KEY);
+      if (v === 'light' || v === 'dark') return v;
+    } catch (_) {}
+    return null;
+  }
+  function osTheme() {
+    return (mql && mql.matches) ? 'dark' : 'light';
+  }
+  function applyTheme(stored) {
+    var eff = stored || osTheme();
+    document.documentElement.dataset.themePref = stored || 'system';
+    document.documentElement.dataset.theme = eff;
+    return eff;
+  }
+  applyTheme(getStored());
+  if (mql && mql.addEventListener) {
+    mql.addEventListener('change', function() {
+      if (!getStored()) {
+        applyTheme(null);
+        if (typeof window.__syncThemeControls === 'function') window.__syncThemeControls();
+      }
+    });
+  }
+})();
+</script>
 <style>
+  @font-face {
+    font-family: "Source Sans Pro";
+    src: url("/dashboard/fonts/SourceSansPro-Regular.otf") format("opentype");
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "Source Sans Pro";
+    src: url("/dashboard/fonts/SourceSansPro-Semibold.otf") format("opentype");
+    font-weight: 600;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "Source Sans Pro";
+    src: url("/dashboard/fonts/SourceSansPro-Bold.otf") format("opentype");
+    font-weight: 700;
+    font-style: normal;
+    font-display: swap;
+  }
   /* TreeDB Design System (treedb.dev Warm Ivory + Parchment + Tactile Ink; zero CSS motion) */
   :root {
+    color-scheme: light;
     --bg: #f7f7ea;
     --bg-secondary: #e8e8c2;
     --surface: #e8e8c2;
@@ -15,6 +68,7 @@
     --border: rgba(11, 11, 11, 0.16);
     --border-strong: rgba(11, 11, 11, 0.30);
     --border-ink: #0b0b0b;
+    --shadow-color: #0b0b0b;
     --shadow-card: 3px 3px 0 0 #0b0b0b;
     --shadow-sm: 2px 2px 0 0 #0b0b0b;
     --ink: #0b0b0b;
@@ -26,18 +80,78 @@
     --accent-hover: #35b434;
     --accent-tint: #ebf8eb;
     --accent-secondary: #3435b4;
+    --on-accent: #ffffff;
     --green: #2d9e2c;
     --green-bg: #ebf8eb;
+    --green-text: #166534;
+    --green-border: #2d9e2c;
     --blue: #3435b4;
     --blue-bg: #eef0ff;
+    --blue-border: #9da0ec;
     --amber: #9a5400;
     --amber-bg: #fff8dc;
+    --amber-border: #d97706;
     --red: #c81e1e;
     --red-bg: #fef2f2;
+    --red-border: #ef4444;
+    --code-bg: rgba(232, 232, 194, 0.65);
+    --tab-hover-bg: rgba(247, 247, 234, 0.55);
+    --row-alt-bg: rgba(247, 247, 234, 0.52);
+    --row-hover-bg: rgba(232, 232, 194, 0.42);
+    --row-inactive-bg: rgba(247, 247, 234, 0.72);
+    --card-warn-bg: #fffdf5;
+    --card-inactive-bg: rgba(247, 247, 234, 0.6);
+    --paths-bg: #e4f2f0;
+    --paths-text: #12544e;
     --max-w: 1360px;
     --gutter: clamp(14px, 2vw, 24px);
     --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
-    --sans: "Source Sans 3", "Source Sans Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --sans: "Source Sans Pro", "Source Sans 3", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #111310;
+    --bg-secondary: #1b1e19;
+    --surface: #1b1e19;
+    --card: #171a15;
+    --border: rgba(243, 243, 230, 0.16);
+    --border-strong: rgba(243, 243, 230, 0.30);
+    --border-ink: #3a3f36;
+    --shadow-color: #000000;
+    --shadow-card: 3px 3px 0 0 #000000;
+    --shadow-sm: 2px 2px 0 0 #000000;
+    --ink: #f3f3e6;
+    --text: #f3f3e6;
+    --text-body: #e2e2d4;
+    --muted: rgba(226, 226, 212, 0.74);
+    --dim: rgba(226, 226, 212, 0.56);
+    --accent: #35b434;
+    --accent-hover: #43c942;
+    --accent-tint: rgba(53, 180, 52, 0.16);
+    --accent-secondary: #7b7df2;
+    --on-accent: #091209;
+    --green: #35b434;
+    --green-bg: rgba(53, 180, 52, 0.16);
+    --green-text: #7ee07d;
+    --green-border: rgba(53, 180, 52, 0.55);
+    --blue: #7b7df2;
+    --blue-bg: rgba(123, 125, 242, 0.18);
+    --blue-border: rgba(123, 125, 242, 0.50);
+    --amber: #f0b44c;
+    --amber-bg: rgba(240, 180, 76, 0.16);
+    --amber-border: rgba(240, 180, 76, 0.55);
+    --red: #f87171;
+    --red-bg: rgba(248, 113, 113, 0.16);
+    --red-border: rgba(248, 113, 113, 0.55);
+    --code-bg: rgba(243, 243, 230, 0.10);
+    --tab-hover-bg: rgba(243, 243, 230, 0.08);
+    --row-alt-bg: rgba(255, 255, 255, 0.025);
+    --row-hover-bg: rgba(255, 255, 255, 0.06);
+    --row-inactive-bg: rgba(255, 255, 255, 0.03);
+    --card-warn-bg: rgba(240, 180, 76, 0.08);
+    --card-inactive-bg: rgba(255, 255, 255, 0.03);
+    --paths-bg: rgba(45, 212, 191, 0.14);
+    --paths-text: #5eead4;
   }
   *, *::before, *::after { box-sizing: border-box; }
   html {
@@ -68,7 +182,7 @@
     font-family: var(--mono);
     font-size: 0.88em;
     font-weight: 600;
-    background: rgba(232, 232, 194, 0.65);
+    background: var(--code-bg);
     color: var(--ink);
     padding: 1px 5px;
     border-radius: 4px;
@@ -91,8 +205,13 @@
   }
   .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
   .brand > div { min-width: 0; }
+  .brand-logo { display: block; width: 32px; height: 32px; flex-shrink: 0; }
+  .brand-logo--dark { display: none; }
+  :root[data-theme="dark"] .brand-logo--light { display: none; }
+  :root[data-theme="dark"] .brand-logo--dark { display: block; }
   .brand h1 {
     margin: 0;
+    font-family: "Source Sans Pro", var(--sans);
     font-size: 16.5px;
     font-weight: 700;
     letter-spacing: -0.015em;
@@ -100,6 +219,7 @@
     color: var(--ink);
     white-space: nowrap;
   }
+  .brand .brand-db { color: var(--accent); }
   .brand .sub {
     color: var(--muted);
     font-size: 11.5px;
@@ -110,6 +230,28 @@
     text-overflow: ellipsis;
   }
   .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  button.theme-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 1.5px solid var(--border-strong);
+    border-radius: 7px;
+    background: var(--card);
+    color: var(--ink);
+    box-shadow: none;
+    flex-shrink: 0;
+  }
+  button.theme-toggle:hover:not(:disabled) {
+    background: var(--bg-secondary);
+    border-color: var(--border-ink);
+  }
+  .theme-toggle .icon-sun { display: none; }
+  .theme-toggle .icon-moon { display: block; }
+  :root[data-theme="dark"] .theme-toggle .icon-sun { display: block; }
+  :root[data-theme="dark"] .theme-toggle .icon-moon { display: none; }
 
   /* Sticky Unified Tab & Global Scope Bar */
   .scope-bar {
@@ -161,7 +303,7 @@
     cursor: pointer;
     line-height: 1.25;
   }
-  .view-tab:hover { background: rgba(247, 247, 234, 0.55); color: var(--accent-secondary); border-bottom-color: var(--accent-secondary); }
+  .view-tab:hover { background: var(--tab-hover-bg); color: var(--accent-secondary); border-bottom-color: var(--accent-secondary); }
   .view-tab[aria-selected="true"] {
     background: transparent;
     border-bottom-color: var(--accent);
@@ -202,7 +344,7 @@
   button.primary {
     background: var(--accent);
     border-color: var(--border-ink);
-    color: #ffffff;
+    color: var(--on-accent);
     font-weight: 700;
   }
   button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--border-ink); }
@@ -397,8 +539,8 @@
     white-space: nowrap;
     border-bottom: 1.5px solid var(--border-ink);
   }
-  tbody tr:nth-child(even) td { background: rgba(247, 247, 234, 0.52); }
-  tbody tr:hover td { background: rgba(232, 232, 194, 0.42); }
+  tbody tr:nth-child(even) td { background: var(--row-alt-bg); }
+  tbody tr:hover td { background: var(--row-hover-bg); }
   tr:last-child td { border-bottom: none; }
   tr.focused-row td { background: var(--green-bg); }
   .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
@@ -434,10 +576,10 @@
     color: var(--ink);
   }
   td .badge, td .pill { max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
-  .b-green, .pill.ok { background: var(--green-bg); color: #166534; border-color: #2d9e2c; }
-  .b-blue, .pill.info { background: var(--blue-bg); color: var(--blue); border-color: #9da0ec; }
-  .b-amber, .pill.warn { background: var(--amber-bg); color: var(--amber); border-color: #d97706; }
-  .b-red, .pill.err { background: var(--red-bg); color: var(--red); border-color: #ef4444; }
+  .b-green, .pill.ok { background: var(--green-bg); color: var(--green-text); border-color: var(--green-border); }
+  .b-blue, .pill.info { background: var(--blue-bg); color: var(--blue); border-color: var(--blue-border); }
+  .b-amber, .pill.warn { background: var(--amber-bg); color: var(--amber); border-color: var(--amber-border); }
+  .b-red, .pill.err { background: var(--red-bg); color: var(--red); border-color: var(--red-border); }
   .b-gray { background: var(--bg); color: var(--muted); border-color: var(--border-strong); }
 
   .critical-alert-banner {
@@ -535,7 +677,7 @@
   .range-toggle button.active {
     background: var(--accent);
     border-color: var(--border-ink);
-    color: #ffffff;
+    color: var(--on-accent);
   }
 
   .prog { width: 96px; height: 7px; background: var(--bg); border: 1px solid var(--border-ink); border-radius: 4px; overflow: hidden; margin-top: 4px; }
@@ -573,7 +715,7 @@
   .compose-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
   .msg { font-size: 12px; font-family: var(--mono); padding: 4px 8px; border-radius: 5px; }
   .msg:empty { display: none; }
-  .msg-ok { background: var(--green-bg); color: #166534; border: 1px solid #2d9e2c; }
+  .msg-ok { background: var(--green-bg); color: var(--green-text); border: 1px solid var(--green-border); }
   .msg-err { background: var(--red-bg); color: var(--red); border: 1px solid var(--red); }
   .actions, .actions-cell { display: flex; gap: 5px; flex-wrap: nowrap; align-items: center; }
 
@@ -593,7 +735,7 @@
     color: var(--ink);
     cursor: pointer;
   }
-  .tool-chip.active { background: var(--accent); border-color: var(--border-ink); color: #ffffff; font-weight: 700; }
+  .tool-chip.active { background: var(--accent); border-color: var(--border-ink); color: var(--on-accent); font-weight: 700; }
   .path-chip {
     display: inline-block;
     font-family: var(--mono);
@@ -614,7 +756,7 @@
     padding: 1px 6px;
     margin: 2px 4px 2px 0;
   }
-  .idx-chip.hot { background: var(--green-bg); border-color: #2d9e2c; color: #166534; font-weight: 700; }
+  .idx-chip.hot { background: var(--green-bg); border-color: var(--green-border); color: var(--green-text); font-weight: 700; }
   .agent-pill {
     display: inline-flex;
     align-items: center;
@@ -629,8 +771,8 @@
     color: var(--ink);
     cursor: pointer;
   }
-  .agent-pill.live { border-color: #2d9e2c; background: var(--green-bg); color: #166534; }
-  .agent-pill.selected { border-color: var(--border-ink); background: var(--accent); color: #ffffff; }
+  .agent-pill.live { border-color: var(--green-border); background: var(--green-bg); color: var(--green-text); }
+  .agent-pill.selected { border-color: var(--border-ink); background: var(--accent); color: var(--on-accent); }
   .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }
   .dot.live { background: var(--green); }
   .dot.active { background: var(--blue); }
@@ -681,8 +823,8 @@
     color: var(--muted);
   }
   .agent-partition .table-wrap { border: none; border-radius: 0; box-shadow: none; }
-  tr.inactive-row td { background: rgba(247, 247, 234, 0.72); color: var(--muted); }
-  tr.subagent-row td { background: rgba(247, 247, 234, 0.52); }
+  tr.inactive-row td { background: var(--row-inactive-bg); color: var(--muted); }
+  tr.subagent-row td { background: var(--row-alt-bg); }
   tr.subagent-row td:first-child { border-left: 2px solid var(--border-strong); }
   tr.subagent-row td:nth-child(2) { padding-left: 20px; }
   .subagent-branch { color: var(--muted); font-family: var(--mono); margin-right: 4px; }
@@ -733,8 +875,8 @@
     border-radius: 7px;
     padding: 9px 12px;
   }
-  .agent-card.needs-attention { border-left-color: var(--amber); background: #fffdf5; }
-  .agent-card.is-inactive-card { border-left-color: #71717a; background: rgba(247, 247, 234, 0.6); }
+  .agent-card.needs-attention { border-left-color: var(--amber); background: var(--card-warn-bg); }
+  .agent-card.is-inactive-card { border-left-color: var(--dim); background: var(--card-inactive-bg); }
   .ac-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 3px; }
   .ac-name {
     display: block;
@@ -794,8 +936,8 @@
   }
   .ac-field-label.f-goal { background: var(--blue-bg); color: var(--blue); }
   .ac-field-label.f-repos { background: var(--bg-secondary); color: var(--ink); }
-  .ac-field-label.f-paths { background: #e4f2f0; color: #12544e; }
-  .ac-field-label.f-nonoverlap { background: var(--green-bg); color: #166534; }
+  .ac-field-label.f-paths { background: var(--paths-bg); color: var(--paths-text); }
+  .ac-field-label.f-nonoverlap { background: var(--green-bg); color: var(--green-text); }
   .ac-field-val { color: var(--text-body); overflow-wrap: break-word; min-width: 0; flex: 1; }
   .ac-field-val.is-mono { font-family: var(--mono); font-size: 12.5px; }
   .ac-foot {
@@ -823,7 +965,7 @@
     border-radius: 4px;
     font-family: var(--mono);
     font-size: 12px;
-    color: #166534;
+    color: var(--green-text);
   }
   details.ac-sub-done { margin-top: 7px; }
   details.ac-sub-done > summary {
@@ -932,7 +1074,7 @@
   .tab-btn.active {
     background: var(--accent);
     border-color: var(--border-ink);
-    color: #ffffff;
+    color: var(--on-accent);
   }
   .ac-display-name {
     font-weight: 700;
@@ -1187,25 +1329,27 @@
   @media (max-width: 768px) {
     :root {
       --gutter: 12px;
-      --shadow-card: 2px 2px 0 0 #0b0b0b;
-      --shadow-sm: 1.5px 1.5px 0 0 #0b0b0b;
+      --shadow-card: 2px 2px 0 0 var(--shadow-color);
+      --shadow-sm: 1.5px 1.5px 0 0 var(--shadow-color);
     }
 
-    /* Compact 2-Row Mobile Header (target <= 76px) */
+    /* Compact 2-Row Mobile Header (target <= 88px, zero horizontal overflow at 390px) */
     header {
       padding: 7px var(--gutter);
     }
     .header-inner {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
+      display: flex;
+      flex-wrap: wrap;
       align-items: center;
-      gap: 4px 8px;
+      justify-content: space-between;
+      gap: 6px 8px;
     }
     .brand {
       gap: 8px;
       min-width: 0;
+      flex: 1 1 auto;
     }
-    .brand svg {
+    .brand-logo {
       width: 24px;
       height: 24px;
     }
@@ -1224,14 +1368,19 @@
       gap: 5px;
       flex-wrap: nowrap;
       justify-content: flex-end;
+      flex-shrink: 0;
     }
     .controls #lastUpdated {
       display: none;
     }
-    .controls button {
-      padding: 7px 10px;
+    .controls > button:not(.theme-toggle) {
+      padding: 6px 9px;
       font-size: 12px;
-      min-height: 34px;
+      min-height: 32px;
+    }
+    button.theme-toggle {
+      width: 32px;
+      height: 32px;
     }
     .btn-full, .title-full { display: none; }
     .btn-short, .title-short { display: inline; }
@@ -1678,7 +1827,7 @@
 .embed-progress-row:last-child { margin-bottom: 0; }
 .embed-progress-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12px; margin-bottom: 3px; }
 .embed-bar-track { height: 7px; border-radius: 4px; background: rgba(128, 128, 128, 0.18); overflow: hidden; }
-.embed-bar-fill { height: 100%; background: #3435b4; }
+.embed-bar-fill { height: 100%; background: var(--accent-secondary); }
 .embed-spark-meta { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 4px; }
 </style>
 </head>
@@ -1686,29 +1835,18 @@
 <header>
   <div class="header-inner">
     <div class="brand">
-      <svg width="32" height="32" viewBox="0 0 64 64" fill="none" aria-hidden="true" style="flex-shrink:0">
-        <path d="M15 52.5C19.5 55.4 25.2 56.5 32 56.5C38.8 56.5 44.5 55.4 49 52.5" stroke="#0b0b0b" stroke-width="4.4" stroke-linecap="round"/>
-        <path d="M20 58.2C23.5 59.8 27.5 60.5 32 60.5C36.5 60.5 40.5 59.8 44 58.2" stroke="#3435b4" stroke-width="3.2" stroke-linecap="round"/>
-        <path d="M32 52V22" stroke="#0b0b0b" stroke-width="4.4" stroke-linecap="round"/>
-        <path d="M32 43.5C32 37.5 16 39 15 34" stroke="#3435b4" stroke-width="3.8" stroke-linecap="round"/>
-        <path d="M32 43.5C32 37.5 48 39 49 34" stroke="#3435b4" stroke-width="3.8" stroke-linecap="round"/>
-        <ellipse cx="32" cy="8.5" rx="12.5" ry="2.9" fill="#35b434"/>
-        <path d="M19.5 10.7V14.3A12.5 2.9 0 0 0 44.5 14.3V10.7A12.5 2.9 0 0 1 19.5 10.7Z" fill="#35b434"/>
-        <path d="M19.5 16.5V20.1A12.5 2.9 0 0 0 44.5 20.1V16.5A12.5 2.9 0 0 1 19.5 16.5Z" fill="#35b434"/>
-        <ellipse cx="15" cy="22.5" rx="10.4" ry="2.5" fill="#35b434"/>
-        <path d="M4.6 24.5V27.7A10.4 2.5 0 0 0 25.4 27.7V24.5A10.4 2.5 0 0 1 4.6 24.5Z" fill="#35b434"/>
-        <path d="M4.6 29.7V32.9A10.4 2.5 0 0 0 25.4 32.9V29.7A10.4 2.5 0 0 1 4.6 29.7Z" fill="#35b434"/>
-        <ellipse cx="49" cy="22.5" rx="10.4" ry="2.5" fill="#35b434"/>
-        <path d="M38.6 24.5V27.7A10.4 2.5 0 0 0 59.4 27.7V24.5A10.4 2.5 0 0 1 38.6 24.5Z" fill="#35b434"/>
-        <path d="M38.6 29.7V32.9A10.4 2.5 0 0 0 59.4 32.9V29.7A10.4 2.5 0 0 1 38.6 29.7Z" fill="#35b434"/>
-      </svg>
+      <img class="brand-logo brand-logo--light" src="/dashboard/logo-light.svg" width="32" height="32" alt="" aria-hidden="true" /><img class="brand-logo brand-logo--dark" src="/dashboard/logo-dark.svg" width="32" height="32" alt="" aria-hidden="true" />
       <div>
-        <h1 id="pageTitle"><span class="title-full">TreeDB Multi-Repo MCP — Owner Dashboard</span><span class="title-short">TreeDB MCP</span></h1>
+        <h1 id="pageTitle"><span class="title-full">Tree<span class="brand-db">DB</span> Multi-Repo MCP — Owner Dashboard</span><span class="title-short">Tree<span class="brand-db">DB</span> MCP</span></h1>
         <div class="sub" id="serverMeta">loading…</div>
       </div>
     </div>
     <div class="controls">
       <span class="sub mono muted" id="lastUpdated"></span>
+      <button type="button" class="theme-toggle" id="themeToggle" onclick="toggleTheme()" aria-label="Switch to dark mode" title="Switch to dark mode">
+        <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+      </button>
       <button id="pauseBtn" onclick="togglePause()"><span class="btn-full">Pause Auto-Refresh</span><span class="btn-short">Pause</span></button>
       <button class="primary" onclick="refreshAll()"><span class="btn-full">Refresh Now</span><span class="btn-short">Refresh</span></button>
     </div>
@@ -2331,7 +2469,7 @@
     </div>
 
     <div id="analyticsTabTraces" class="hidden">
-      <div id="traceDisabledBanner" class="muted hidden" style="padding:10px;background:#fbfaf4;border:1px solid var(--border);border-radius:5px;margin-bottom:10px">
+      <div id="traceDisabledBanner" class="muted hidden" style="padding:10px;background:var(--bg);border:1px solid var(--border);border-radius:5px;margin-bottom:10px">
         Trace Explorer is currently disabled (no <code>traces-db</code> attached on this server).
       </div>
       <div class="trace-filters">
@@ -4644,16 +4782,16 @@ function renderStorageTrends(history) {
     'Fleet Total Disk Bytes',
     windowed,
     s => s.total_disk_bytes,
-    '#3435b4',
-    'rgba(52, 53, 180, 0.12)',
+    'var(--accent-secondary)',
+    'var(--blue-bg)',
     storageTrendDays
   ));
   grid.appendChild(buildSparklineCard(
     'Fleet .tca Column Assets Bytes',
     windowed,
     s => s.total_tca_bytes,
-    '#35b434',
-    'rgba(53, 180, 52, 0.14)',
+    'var(--accent)',
+    'var(--green-bg)',
     storageTrendDays
   ));
 }
@@ -4700,13 +4838,13 @@ function buildEmbedThroughputSVG(samples) {
     const area = document.createElementNS(ns, 'polygon');
     const areaPts = [[padX, h - padY], ...pts, [padX + innerW, h - padY]].map(p => p.join(',')).join(' ');
     area.setAttribute('points', areaPts);
-    area.setAttribute('fill', 'rgba(52, 53, 180, 0.12)');
+    area.setAttribute('fill', 'var(--blue-bg)');
     svg.appendChild(area);
 
     const line = document.createElementNS(ns, 'polyline');
     line.setAttribute('points', pts.map(p => p.join(',')).join(' '));
     line.setAttribute('fill', 'none');
-    line.setAttribute('stroke', '#3435b4');
+    line.setAttribute('stroke', 'var(--accent-secondary)');
     line.setAttribute('stroke-width', '2');
     line.setAttribute('stroke-linejoin', 'round');
     line.setAttribute('stroke-linecap', 'round');
@@ -4716,7 +4854,7 @@ function buildEmbedThroughputSVG(samples) {
     dot.setAttribute('cx', pts[0][0]);
     dot.setAttribute('cy', pts[0][1]);
     dot.setAttribute('r', '3');
-    dot.setAttribute('fill', '#3435b4');
+    dot.setAttribute('fill', 'var(--accent-secondary)');
     svg.appendChild(dot);
   }
 
@@ -5622,6 +5760,37 @@ window.addEventListener('hashchange', () => {
     ensureSectionVisible(window.location.hash.slice(1));
   }
 });
+
+function syncThemeControls() {
+  const eff = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+  const btn = document.getElementById('themeToggle');
+  if (!btn) return;
+  const label = eff === 'dark' ? 'Switch to light mode' : 'Switch to dark mode';
+  btn.setAttribute('aria-label', label);
+  btn.setAttribute('title', label);
+}
+window.__syncThemeControls = syncThemeControls;
+
+function toggleTheme() {
+  const current = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+  const next = current === 'dark' ? 'light' : 'dark';
+  const mql = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
+  const os = (mql && mql.matches) ? 'dark' : 'light';
+  try {
+    if (next === os) {
+      localStorage.removeItem('treedb-theme');
+      document.documentElement.dataset.themePref = 'system';
+    } else {
+      localStorage.setItem('treedb-theme', next);
+      document.documentElement.dataset.themePref = next;
+    }
+  } catch (_) {
+    document.documentElement.dataset.themePref = next;
+  }
+  document.documentElement.dataset.theme = next;
+  syncThemeControls();
+}
+syncThemeControls();
 
 refreshAll();
 setInterval(updateLastUpdatedLabel, 1000);

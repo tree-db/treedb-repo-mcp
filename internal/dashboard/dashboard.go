@@ -30,6 +30,24 @@ import (
 //go:embed dashboard.html
 var dashboardHTML []byte
 
+//go:embed assets/favicon.svg
+var dashboardFaviconSVG []byte
+
+//go:embed assets/treedb-logo-light.svg
+var dashboardLogoLightSVG []byte
+
+//go:embed assets/treedb-logo-dark.svg
+var dashboardLogoDarkSVG []byte
+
+//go:embed fonts/SourceSansPro-Regular.otf
+var fontSourceSansProRegular []byte
+
+//go:embed fonts/SourceSansPro-Semibold.otf
+var fontSourceSansProSemibold []byte
+
+//go:embed fonts/SourceSansPro-Bold.otf
+var fontSourceSansProBold []byte
+
 const (
 	defaultStorageHygieneCacheTTL     = 45 * time.Second
 	defaultStorageHygieneScanTimeout  = 15 * time.Second
@@ -443,7 +461,24 @@ func shouldGzipRequest(r *http.Request) bool {
 	case "/api/messages/stream", "/api/messages/wait":
 		return false
 	}
+	if strings.HasSuffix(r.URL.Path, ".otf") {
+		return false
+	}
 	return strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
+}
+
+func serveStaticAsset(w http.ResponseWriter, r *http.Request, contentType, cacheControl string, body []byte) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", cacheControl)
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_, _ = w.Write(body)
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -469,6 +504,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(dashboardHTML)
+
+	case "/favicon.svg":
+		serveStaticAsset(w, r, "image/svg+xml", "public, max-age=3600", dashboardFaviconSVG)
+
+	case "/dashboard/logo-light.svg":
+		serveStaticAsset(w, r, "image/svg+xml", "public, max-age=3600", dashboardLogoLightSVG)
+
+	case "/dashboard/logo-dark.svg":
+		serveStaticAsset(w, r, "image/svg+xml", "public, max-age=3600", dashboardLogoDarkSVG)
+
+	case "/dashboard/fonts/SourceSansPro-Regular.otf":
+		serveStaticAsset(w, r, "font/otf", "public, max-age=86400", fontSourceSansProRegular)
+
+	case "/dashboard/fonts/SourceSansPro-Semibold.otf":
+		serveStaticAsset(w, r, "font/otf", "public, max-age=86400", fontSourceSansProSemibold)
+
+	case "/dashboard/fonts/SourceSansPro-Bold.otf":
+		serveStaticAsset(w, r, "font/otf", "public, max-age=86400", fontSourceSansProBold)
 
 	case "/api/dashboard":
 		if r.Method != http.MethodGet {

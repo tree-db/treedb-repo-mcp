@@ -1404,3 +1404,78 @@ func TestDashboardEmbeddingTelemetryAndActivityLog(t *testing.T) {
 		t.Fatalf("expected zero CSS motion in /dashboard HTML")
 	}
 }
+
+func TestDashboardBrandAssetsAndThemeSwitcher(t *testing.T) {
+	h := NewStandalone(nil, nil)
+
+	svgRoutes := []string{
+		"/favicon.svg",
+		"/dashboard/logo-light.svg",
+		"/dashboard/logo-dark.svg",
+	}
+	for _, route := range svgRoutes {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status=%d, want 200", route, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "image/svg+xml") {
+			t.Fatalf("GET %s: Content-Type=%q, want image/svg+xml", route, ct)
+		}
+		if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "max-age=3600") {
+			t.Fatalf("GET %s: Cache-Control=%q, want public, max-age=3600", route, cc)
+		}
+		if !strings.Contains(rec.Body.String(), "<svg") {
+			t.Fatalf("GET %s: expected SVG body", route)
+		}
+	}
+
+	fontRoutes := []string{
+		"/dashboard/fonts/SourceSansPro-Regular.otf",
+		"/dashboard/fonts/SourceSansPro-Semibold.otf",
+		"/dashboard/fonts/SourceSansPro-Bold.otf",
+	}
+	for _, route := range fontRoutes {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status=%d, want 200", route, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "font/otf") {
+			t.Fatalf("GET %s: Content-Type=%q, want font/otf", route, ct)
+		}
+		if rec.Body.Len() < 1024 {
+			t.Fatalf("GET %s: unexpectedly small font payload (%d bytes)", route, rec.Body.Len())
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard: status=%d, want 200", rec.Code)
+	}
+	html := rec.Body.String()
+	for _, marker := range []string{
+		`<link rel="icon" type="image/svg+xml" href="/favicon.svg" />`,
+		`/dashboard/logo-light.svg`,
+		`/dashboard/logo-dark.svg`,
+		`/dashboard/fonts/SourceSansPro-Regular.otf`,
+		`/dashboard/fonts/SourceSansPro-Semibold.otf`,
+		`/dashboard/fonts/SourceSansPro-Bold.otf`,
+		`--sans: "Source Sans Pro"`,
+		`:root[data-theme="dark"]`,
+		`treedb-theme`,
+		`id="themeToggle"`,
+		`onclick="toggleTheme()"`,
+		`Switch to dark mode`,
+		`Switch to light mode`,
+		`Tree<span class="brand-db">DB</span>`,
+	} {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("expected %q in /dashboard HTML", marker)
+		}
+	}
+	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") || strings.Contains(html, "-webkit-line-clamp") {
+		t.Fatalf("expected zero CSS motion and no -webkit-line-clamp in /dashboard HTML")
+	}
+}
