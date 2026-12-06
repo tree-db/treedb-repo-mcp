@@ -8,7 +8,7 @@ require (
 	github.com/goccy/go-json v0.12.0
 	github.com/odvcencio/gotreesitter v0.58.0
 	github.com/snissn/compress v1.20.5-snissn.0
-	github.com/snissn/gomap v0.6.2-0.20261205232920-caefd342f032
+	github.com/snissn/gomap v0.6.2-0.20261206012600-949cb53644da
 	github.com/zeebo/xxh3 v1.1.0
 	golang.org/x/sys v0.41.0
 )
