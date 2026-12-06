@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
+	"github.com/snissn/treedb-repo-mcp/internal/traces"
 )
 
 func initTestGitRepo(t *testing.T, dir string, files map[string]string) string {
@@ -413,5 +415,127 @@ func TestMultiDaemon_MaintainControlStorePostPruneAndPeriodic(t *testing.T) {
 		t.Fatalf("explicit CompactIfNeeded after prune: %v", err)
 	} else if !st.Compacted {
 		t.Fatalf("expected control-db compaction after pruning 600 events, got %+v", st)
+	}
+}
+
+func TestMultiDaemon_MaintainTraceStoreAndGlobalMemory(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# Trace & Global Memory Maintenance\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo:  "org/demo",
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		Defaults:     config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{{
+			Name:    "org/demo",
+			Path:    repoDir,
+			DataDir: filepath.Join(tmp, "data", "demo-db"),
+			Pinned:  true,
+		}},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var logMu sync.Mutex
+	var logs []string
+	md, err := NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, Options{
+		Logf: func(format string, args ...any) {
+			logMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer md.Close()
+
+	ts := md.TraceStore()
+	if ts == nil {
+		t.Fatal("expected Traces store to be initialized")
+	}
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for b := 0; b < 5; b++ {
+		batch := make([]traces.SpanRecord, 0, 6)
+		for i := 0; i < 6; i++ {
+			idx := b*6 + i
+			start := now.Add(-time.Duration(idx) * time.Second).UnixNano()
+			batch = append(batch, traces.SpanRecord{
+				TraceID:    fmt.Sprintf("tr-%02d", b),
+				SpanID:     fmt.Sprintf("sp-%03d", idx),
+				TenantID:   "default",
+				SessionID:  "sess-1",
+				AgentID:    "agent-1",
+				Client:     "codex",
+				Repo:       "org/demo",
+				Model:      "gpt-5",
+				Status:     "ok",
+				StartNs:    start,
+				DurationMs: 10,
+				InputText:  fmt.Sprintf("input %d", idx),
+				OutputText: fmt.Sprintf("output %d", idx),
+			})
+		}
+		if _, err := ts.WriteSpans(ctx, batch); err != nil {
+			t.Fatalf("WriteSpans batch %d: %v", b, err)
+		}
+	}
+
+	// Periodic (doPrune=false) pass must automatically compact traces-db column parts.
+	md.maintainTraceStore(ctx, now, false)
+	logMu.Lock()
+	firstLogs := strings.Join(logs, "\n")
+	logs = nil
+	logMu.Unlock()
+	if !strings.Contains(firstLogs, "compacted traces-db column parts: rows=30") {
+		t.Fatalf("expected automatic column-part compaction log, got:\n%s", firstLogs)
+	}
+	if strings.Contains(firstLogs, "failed") {
+		t.Fatalf("unexpected error in maintainTraceStore logs:\n%s", firstLogs)
+	}
+
+	// Second periodic pass must be an idempotent no-op with zero compaction logs.
+	md.maintainTraceStore(ctx, now, false)
+	logMu.Lock()
+	secondLogs := strings.Join(logs, "\n")
+	logs = nil
+	logMu.Unlock()
+	if strings.Contains(secondLogs, "compacted traces-db column parts") || strings.Contains(secondLogs, "failed") {
+		t.Fatalf("expected idempotent no-op on second maintainTraceStore pass, got:\n%s", secondLogs)
+	}
+
+	// Global memory periodic maintenance must execute cleanly without errors.
+	if md.GlobalMemory() == nil {
+		t.Fatal("expected GlobalMemory to be initialized")
+	}
+	if _, err := md.GlobalMemory().Retain(ctx, memory.RetainInput{
+		Namespace: "global",
+		Kind:      "fact",
+		Title:     "Periodic maintenance test",
+		Body:      "Verify MultiDaemon.maintainGlobalMemory runs text_v2 maintenance cleanly.",
+	}); err != nil {
+		t.Fatalf("GlobalMemory.Retain: %v", err)
+	}
+	md.maintainGlobalMemory(ctx)
+	logMu.Lock()
+	globalLogs := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if strings.Contains(globalLogs, "failed") {
+		t.Fatalf("unexpected error in maintainGlobalMemory logs:\n%s", globalLogs)
 	}
 }

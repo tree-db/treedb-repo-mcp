@@ -294,6 +294,9 @@ func (s *TraceStore) CompactColumnParts(ctx context.Context) (collections.Column
 	}
 	s.compactMu.Lock()
 	defer s.compactMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -301,22 +304,98 @@ func (s *TraceStore) CompactColumnParts(ctx context.Context) (collections.Column
 		return stats, nil
 	}
 
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	col := s.spansCollection()
-	if col == nil {
+	rlsCtx := s.rlsBypassContext(ctx)
+	const maxAttempts = 4
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		s.writeMu.Lock()
+		col := s.spansCollection()
+		if col == nil {
+			s.writeMu.Unlock()
+			return stats, nil
+		}
+		err := s.syncDurable()
+		if err == nil {
+			stats, err = col.ColumnStoreCompact(rlsCtx, collections.ColumnStoreCompactOptions{
+				MergeInsertOnlyParts: true,
+				TargetMergedPartRows: 16384,
+			})
+		}
+		s.writeMu.Unlock()
+		if err == nil {
+			return stats, nil
+		}
+		if !isTransientCompactConflict(err) || attempt+1 == maxAttempts {
+			return stats, fmt.Errorf("traces: compact column parts: %w", err)
+		}
+		backoff := time.Duration(1<<min(attempt, 3)) * time.Millisecond
+		select {
+		case <-ctx.Done():
+			return stats, ctx.Err()
+		case <-time.After(backoff):
+		}
+	}
+	return stats, nil
+}
+
+// MaintainTextIndexes runs debt-gated TreeDB text_v2 logical maintenance on
+// traces-db (sealing posting blocks for Block-Max WAND pruning and purging
+// tombstones after payload stripping or span pruning) without duplicating
+// engine-managed storage compaction. It is a no-op when BM25 is disabled.
+func (s *TraceStore) MaintainTextIndexes(ctx context.Context) (collections.TextIndexMaintenanceManagerStats, error) {
+	var stats collections.TextIndexMaintenanceManagerStats
+	if s == nil {
 		return stats, nil
 	}
-	if err := s.syncDurable(); err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return stats, err
 	}
-	var err error
-	stats, err = col.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{
-		MergeInsertOnlyParts: true,
-		TargetMergedPartRows: 16384,
-	})
-	if err != nil {
-		return stats, fmt.Errorf("traces: compact column parts: %w", err)
+	s.compactMu.Lock()
+	defer s.compactMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || !s.bm25Enabled || s.manager == nil {
+		return stats, nil
+	}
+
+	rlsCtx := s.rlsBypassContext(ctx)
+	opts := collections.TextIndexMaintenanceOptions{
+		Force:                             false,
+		RunStorageCompaction:              false,
+		RunStorageCompactionOnStorageDebt: false,
+	}
+	const maxAttempts = 4
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		s.writeMu.Lock()
+		err := s.syncDurable()
+		if err == nil {
+			stats, err = s.manager.MaintainTextIndexes(rlsCtx, opts)
+		}
+		s.writeMu.Unlock()
+		if err == nil {
+			return stats, nil
+		}
+		if !isTransientCompactConflict(err) || attempt+1 == maxAttempts {
+			return stats, fmt.Errorf("traces: maintain text indexes: %w", err)
+		}
+		backoff := time.Duration(1<<min(attempt, 3)) * time.Millisecond
+		select {
+		case <-ctx.Done():
+			return stats, ctx.Err()
+		case <-time.After(backoff):
+		}
 	}
 	return stats, nil
 }

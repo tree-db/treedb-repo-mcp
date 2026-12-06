@@ -775,6 +775,66 @@ func isTransientCompactConflict(err error) bool {
 		strings.Contains(msg, "concurrent mutation")
 }
 
+// MaintainTextIndexes runs debt-gated TreeDB text_v2 logical maintenance on
+// control-db (sealing agent_turns posting blocks and purging tombstones after
+// retention pruning) without duplicating engine-managed storage compaction.
+func (c *ControlStore) MaintainTextIndexes(ctx context.Context) (collections.TextIndexMaintenanceManagerStats, error) {
+	var stats collections.TextIndexMaintenanceManagerStats
+	if c == nil {
+		return stats, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+
+	// Follow the same strict lock order as CompactIfNeeded: compactMu -> mu.RLock -> writeMu.
+	c.compactMu.Lock()
+	defer c.compactMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.manager == nil {
+		return stats, nil
+	}
+
+	opts := collections.TextIndexMaintenanceOptions{
+		Force:                             false,
+		RunStorageCompaction:              false,
+		RunStorageCompactionOnStorageDebt: false,
+	}
+	const maxAttempts = 4
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		c.writeMu.Lock()
+		err := c.syncDurableOnce()
+		if err == nil {
+			stats, err = c.manager.MaintainTextIndexes(ctx, opts)
+		}
+		c.writeMu.Unlock()
+		if err == nil {
+			return stats, nil
+		}
+		if !isTransientCompactConflict(err) || attempt+1 == maxAttempts {
+			return stats, fmt.Errorf("telemetry: maintain text indexes: %w", err)
+		}
+		backoff := time.Duration(1<<min(attempt, 3)) * time.Millisecond
+		select {
+		case <-ctx.Done():
+			return stats, ctx.Err()
+		case <-time.After(backoff):
+		}
+	}
+	return stats, nil
+}
+
 // CompactIfNeeded inspects control-db compaction debt and runs full TreeDB
 // storage compaction when policy debt is non-empty, reclaiming dead leaf_vlog,
 // value_vlog, and index.db slack. It never holds c.mu.Lock() or per-collection
