@@ -697,10 +697,14 @@ func isRetriableRootPublishErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, collections.ErrConcurrentMutation) {
+		return true
+	}
 	msg := err.Error()
 	return strings.Contains(msg, "concurrent modification detected during ordered root publish") ||
 		strings.Contains(msg, "concurrent modification detected during ordered root group publish") ||
-		strings.Contains(msg, "durable-root candidate base changed:")
+		strings.Contains(msg, "durable-root candidate base changed:") ||
+		strings.Contains(msg, "buffered root base mismatch")
 }
 
 func (s *Service) flushManagerAllWithRetry() error {
@@ -926,15 +930,40 @@ func (s *Service) putDoc(col *collections.Collection, key []byte, raw []byte) er
 }
 
 func (s *Service) putDocTrack(col *collections.Collection, key []byte, raw []byte) (inserted bool, err error) {
-	return doccodec.UpsertJSON(col, key, raw)
+	for attempt := 0; attempt < 32; attempt++ {
+		inserted, err = doccodec.UpsertJSON(col, key, raw)
+		if err == nil || !isRetriableRootPublishErr(err) {
+			return inserted, err
+		}
+		time.Sleep(time.Duration(1<<min(attempt, 6)) * 100 * time.Microsecond)
+	}
+	return inserted, err
 }
 
 func (s *Service) insertDoc(col *collections.Collection, key []byte, raw []byte) ([]byte, error) {
-	return doccodec.InsertJSON(col, key, raw)
+	var id []byte
+	var err error
+	for attempt := 0; attempt < 32; attempt++ {
+		id, err = doccodec.InsertJSON(col, key, raw)
+		if err == nil || !isRetriableRootPublishErr(err) {
+			return id, err
+		}
+		time.Sleep(time.Duration(1<<min(attempt, 6)) * 100 * time.Microsecond)
+	}
+	return id, err
 }
 
 func (s *Service) deleteDoc(col *collections.Collection, key []byte) (bool, error) {
-	return col.DeleteDocument(key)
+	var deleted bool
+	var err error
+	for attempt := 0; attempt < 32; attempt++ {
+		deleted, err = col.DeleteDocument(key)
+		if err == nil || !isRetriableRootPublishErr(err) {
+			return deleted, err
+		}
+		time.Sleep(time.Duration(1<<min(attempt, 6)) * 100 * time.Microsecond)
+	}
+	return deleted, err
 }
 
 func hydrateLease(rec LeaseRecord, now time.Time) LeaseRecord {
