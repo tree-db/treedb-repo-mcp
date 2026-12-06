@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 )
 
 // Attribution: The precomputed depth-1/2/3 incoming reachability tier design
@@ -929,7 +930,33 @@ func (v *NativeGraphView) ScanTestCallers(
 }
 
 func isTransientNativeScanErr(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "concurrent modification")
+	// A read may flush buffered writes before opening its snapshot. A newer
+	// root can win that publication. Retry only this pre-publication conflict;
+	// never turn an ambiguous/accepted flush into a successful read.
+	if backenddb.CommitPublicationAccepted(err) || errors.Is(err, collections.ErrCommitAmbiguous) ||
+		errors.Is(err, collections.ErrRecoveryRequired) || errors.Is(err, backenddb.ErrRecoveryRequired) {
+		return false
+	}
+	for err != nil {
+		if _, joined := err.(interface{ Unwrap() []error }); joined {
+			return false // do not discard a second failure
+		}
+		if cause := errors.Unwrap(err); cause != nil {
+			err = cause
+			continue
+		}
+		if errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, collections.ErrConcurrentMutation) {
+			return true
+		}
+		// These three leaf errors are private in the pinned TreeDB API.
+		switch err.Error() {
+		case "durable-root candidate base changed", "concurrent modification detected during ordered root publish",
+			"concurrent modification detected during ordered root group publish":
+			return true
+		}
+		break
+	}
+	return false
 }
 
 func (v *NativeGraphView) scanCallerPartition(
