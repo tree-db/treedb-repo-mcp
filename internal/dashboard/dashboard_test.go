@@ -1470,10 +1470,15 @@ func TestDashboardBrandAssetsAndThemeSwitcher(t *testing.T) {
 		`Switch to dark mode`,
 		`Switch to light mode`,
 		`Tree<span class="brand-db">DB</span>`,
+		`ptFull.innerHTML = 'Tree<span class="brand-db">DB</span> Multi-Repo MCP — Owner Dashboard'`,
+		`ptFull.innerHTML = 'Tree<span class="brand-db">DB</span> Memory &amp; Coordination — Owner Dashboard'`,
 	} {
 		if !strings.Contains(html, marker) {
 			t.Fatalf("expected %q in /dashboard HTML", marker)
 		}
+	}
+	if strings.Contains(html, "ptFull.textContent") {
+		t.Fatalf("expected render() to preserve <span class=\"brand-db\">DB</span> instead of overwriting ptFull.textContent")
 	}
 	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") || strings.Contains(html, "-webkit-line-clamp") {
 		t.Fatalf("expected zero CSS motion and no -webkit-line-clamp in /dashboard HTML")

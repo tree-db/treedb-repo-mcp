@@ -5144,10 +5144,10 @@ function render(data) {
   const scopeTag = globalRepo ? ` · scope: ${globalRepo}` : '';
   const ptFull = document.querySelector('#pageTitle .title-full');
   if (standalone) {
-    if (ptFull) ptFull.textContent = 'TreeDB Memory & Coordination — Owner Dashboard';
+    if (ptFull) ptFull.innerHTML = 'Tree<span class="brand-db">DB</span> Memory &amp; Coordination — Owner Dashboard';
     document.getElementById('serverMeta').textContent = `mode: memory-serve · window: ${globalWindow}${scopeTag} · health: ${data.overall_health}`;
   } else {
-    if (ptFull) ptFull.textContent = 'TreeDB Multi-Repo MCP — Owner Dashboard';
+    if (ptFull) ptFull.innerHTML = 'Tree<span class="brand-db">DB</span> Multi-Repo MCP — Owner Dashboard';
     document.getElementById('serverMeta').textContent =
       `default: ${data.default_repo || 'none'} · window: ${globalWindow}${scopeTag} · embedding backfill queue: ${qLen} · health: ${data.overall_health}`;
   }
