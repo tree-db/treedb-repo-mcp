@@ -556,6 +556,7 @@ func NewMultiWithRegistryOTLP(registryPath string, reg config.RegistryConfig, co
 			ts, err := traces.OpenTraceStore(tracesDir, traces.TraceStoreOptions{
 				RawPayloadTTL: otlpCfg.TracesRawTTL,
 				MetadataTTL:   otlpCfg.TracesMetaTTL,
+				EnableBM25:    true,
 			})
 			if err != nil {
 				_ = md.Close()
