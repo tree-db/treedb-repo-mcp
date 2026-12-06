@@ -1887,7 +1887,7 @@ func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force boo
 					return fmt.Errorf("close vector prepared search cache on %s: %w", col.Meta().Name, err)
 				}
 				if cs := col.Meta().Options.ColumnStore; gcAll && cs != nil && cs.Enabled && cs.ActiveManifest != nil {
-					if dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true}); dryErr != nil || dry.SegmentsEligible > 0 {
+					if dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true}); dryErr != nil || dry.SegmentsEligible > 0 || !dry.Plan.Complete {
 						gcCols = append(gcCols, col)
 					}
 				}
@@ -1903,8 +1903,9 @@ func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force boo
 				gcCols = append(gcCols, col)
 			} else if gcAll {
 				// Avoid evicting warm mmap search caches on idle Maintain calls unless
-				// there are actually unreferenced column/vector asset segments to reclaim.
-				if dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true}); dryErr != nil || dry.SegmentsEligible > 0 {
+				// there are actually unreferenced column/vector asset segments to reclaim
+				// or an incomplete reachability plan requiring tail-truncation/evacuation.
+				if dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true}); dryErr != nil || dry.SegmentsEligible > 0 || !dry.Plan.Complete {
 					gcCols = append(gcCols, col)
 				}
 			}
@@ -2128,40 +2129,130 @@ func shouldRetryColumnAssetGC(stats collections.ColumnAssetGCStats, err error) b
 	return isRetryableColumnAssetGCError(err)
 }
 
-// gcColumnAssets runs ColumnAssetGC with bounded retries on transient
-// recoverable-root or plan-identity churn, checkpointing before each retry and
-// returning any persistent, sync/I/O, ambiguous, or non-transient error without
-// swallowing it.
-func (s *Store) gcColumnAssets(ctx context.Context, col *collections.Collection) error {
+// canEvacuateUnknownColumnSegments reports whether an incomplete column-asset
+// reachability plan can be safely self-healed by forcing a column-store
+// compaction to evacuate live refs out of canonical unknown segments (such as a
+// shared segment-000001.tca with untracked interior/prefix bytes). Any
+// non-canonical file, unreferenced unknown file, missing segment, uncertain
+// ref, out-of-bounds ref, quarantine mismatch, or unconvertible pin stays
+// strictly fail-closed.
+func canEvacuateUnknownColumnSegments(plan collections.ColumnAssetReachabilityPlan) bool {
+	if plan.Complete ||
+		plan.Segments.Unknown <= 0 ||
+		plan.Refs.Uncertain != 0 ||
+		plan.Segments.Missing != 0 ||
+		plan.Segments.OutOfBoundsRefs != 0 ||
+		plan.Segments.QuarantineSegmentMismatches != 0 ||
+		plan.MappedResources.UnconvertiblePins != 0 ||
+		len(plan.SegmentEntries) == 0 {
+		return false
+	}
+	unknownCount := 0
+	for _, entry := range plan.SegmentEntries {
+		if entry.Status != collections.ColumnAssetReachabilitySegmentUnknown {
+			continue
+		}
+		unknownCount++
+		if entry.FileID == 0 || entry.ProtectedBytes <= 0 {
+			return false
+		}
+	}
+	return unknownCount == plan.Segments.Unknown
+}
+
+// gcColumnAssetsWithRetry runs ColumnAssetGC (with safe opt-in unpublished tail
+// truncation) with bounded retries on transient recoverable-root or
+// plan-identity churn, checkpointing before each retry and returning any
+// persistent, sync/I/O, ambiguous, or non-transient error without swallowing it.
+func (s *Store) gcColumnAssetsWithRetry(ctx context.Context, col *collections.Collection) (collections.ColumnAssetGCStats, error) {
 	const maxAttempts = 8
-	var lastErr error
+	var (
+		lastStats collections.ColumnAssetGCStats
+		lastErr   error
+	)
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return err
+			return lastStats, err
 		}
-		stats, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
+		stats, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{
+			TruncateUnpublishedTails: true,
+		})
 		if err == nil {
-			return nil
+			return stats, nil
 		}
-		if !shouldRetryColumnAssetGC(stats, err) {
-			return err
-		}
+		lastStats = stats
 		lastErr = err
+		if !shouldRetryColumnAssetGC(stats, err) {
+			return stats, err
+		}
 		if attempt+1 < maxAttempts {
 			if s.backend != nil {
 				if err := ctx.Err(); err != nil {
-					return err
+					return lastStats, err
 				}
 				if cpErr := s.backend.Checkpoint(); cpErr != nil {
-					return cpErr
+					return lastStats, cpErr
 				}
 			}
 			if waitErr := waitRetryBackoff(ctx, attempt); waitErr != nil {
-				return waitErr
+				return lastStats, waitErr
 			}
 		}
 	}
-	return lastErr
+	return lastStats, lastErr
+}
+
+// gcColumnAssets runs ColumnAssetGC with safe unpublished-tail truncation and,
+// if reachability still fails closed solely because live refs reside in
+// canonical unknown segments (for example, shared segment-000001.tca with a
+// dead prefix/gap), executes a single bounded evacuation pass via
+// ColumnStoreCompact(Force: true) before retrying GC once. Caller must hold
+// s.maintainMu.
+func (s *Store) gcColumnAssets(ctx context.Context, col *collections.Collection) error {
+	_, err := s.gcColumnAssetsWithRetry(ctx, col)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, collections.ErrColumnAssetReachabilityIncomplete) {
+		return err
+	}
+	cs := col.Meta().Options.ColumnStore
+	if cs == nil || !cs.Enabled {
+		return err
+	}
+	dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{
+		DryRun:         true,
+		SegmentDetails: true,
+	})
+	if dryErr != nil || !canEvacuateUnknownColumnSegments(dry.Plan) {
+		return err
+	}
+	if _, compactErr := col.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{
+		Force: true,
+	}); compactErr != nil {
+		return fmt.Errorf("evacuate unknown column segment: %w", compactErr)
+	}
+	if len(col.Meta().VectorIndexes) > 0 {
+		var liveDocs uint64
+		skipRebuild := false
+		if ts, tsErr := col.TextIndexStatus(TextIndexName); tsErr == nil && ts.Ready && !ts.FailClosed {
+			liveDocs = ts.LiveDocuments
+			skipRebuild = ts.LiveDocuments == 0
+		}
+		if !skipRebuild {
+			if _, rebuildErr := s.rebuildCollectionVectorIndexLocked(ctx, col, liveDocs, true); rebuildErr != nil {
+				return fmt.Errorf("rebuild vector index after unknown segment evacuation: %w", rebuildErr)
+			}
+		}
+	}
+	if fbErr := col.AdvanceColumnAssetDurableFallback(ctx); fbErr != nil {
+		return fmt.Errorf("advance column asset durable fallback after evacuation: %w", fbErr)
+	}
+	if cacheErr := col.CloseVectorIndexPreparedSearchCache(); cacheErr != nil {
+		return fmt.Errorf("close vector prepared search cache after evacuation: %w", cacheErr)
+	}
+	_, retryErr := s.gcColumnAssetsWithRetry(ctx, col)
+	return retryErr
 }
 
 // EmbeddingPending reports whether scope ("repo" or "github") has been indexed
