@@ -413,6 +413,7 @@ func (s *Server) handleSMCreateEntities(ctx context.Context, args jsoncodec.RawM
 
 	s.compatMu.Lock()
 	defer s.compatMu.Unlock()
+	defer s.beginMutation()()
 
 	nowUnix := time.Now().UTC().Unix()
 	created := make([]serverMemoryEntity, 0, len(entities))
@@ -563,6 +564,7 @@ func (s *Server) handleSMCreateRelations(_ context.Context, args jsoncodec.RawMe
 
 	s.compatMu.Lock()
 	defer s.compatMu.Unlock()
+	defer s.beginMutation()()
 
 	nowUnix := time.Now().UTC().Unix()
 	created := make([]serverMemoryRelation, 0, len(relations))
@@ -695,6 +697,7 @@ func (s *Server) handleSMAddObservations(ctx context.Context, args jsoncodec.Raw
 
 	s.compatMu.Lock()
 	defer s.compatMu.Unlock()
+	defer s.beginMutation()()
 
 	nowUnix := time.Now().UTC().Unix()
 	results := make([]serverMemoryObservationAddedResult, 0, len(additions))
@@ -790,6 +793,7 @@ func (s *Server) handleSMDeleteEntities(ctx context.Context, args jsoncodec.RawM
 
 	s.compatMu.Lock()
 	defer s.compatMu.Unlock()
+	defer s.beginMutation()()
 
 	if len(names) == 0 {
 		return textToolResult("Entities deleted successfully")
@@ -865,6 +869,7 @@ func (s *Server) handleSMDeleteObservations(ctx context.Context, args jsoncodec.
 
 	s.compatMu.Lock()
 	defer s.compatMu.Unlock()
+	defer s.beginMutation()()
 
 	nowUnix := time.Now().UTC().Unix()
 	modified := false
@@ -939,6 +944,7 @@ func (s *Server) handleSMDeleteRelations(_ context.Context, args jsoncodec.RawMe
 
 	s.compatMu.Lock()
 	defer s.compatMu.Unlock()
+	defer s.beginMutation()()
 
 	deleted := false
 	for _, rel := range relations {

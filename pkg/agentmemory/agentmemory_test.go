@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -223,4 +226,332 @@ func TestAgentMemoryDefaultCommandWALDurableAndLegacyNoWALReopen(t *testing.T) {
 	if err := legacyEng.Close(); err != nil {
 		t.Fatalf("Close legacyEng: %v", err)
 	}
+}
+
+func generateMemoryDebt(t *testing.T, ctx context.Context, eng *agentmemory.Engine) string {
+	t.Helper()
+	var keepID string
+	for i := 0; i < 6; i++ {
+		rec, err := eng.Retain(ctx, agentmemory.RetainInput{
+			Namespace: "repo:snissn/gomap",
+			Title:     fmt.Sprintf("Auto-compact invariant %d", i),
+			Body:      fmt.Sprintf("Durable compaction and column-asset reachability invariant number %d", i),
+			Kind:      "invariant",
+		})
+		if err != nil {
+			t.Fatalf("Retain(%d): %v", i, err)
+		}
+		if i < 4 {
+			if _, err := eng.Invalidate(ctx, agentmemory.InvalidateInput{
+				ID:     rec.ID,
+				Reason: "superseded in auto-compact test",
+			}); err != nil {
+				t.Fatalf("Invalidate(%d): %v", i, err)
+			}
+		} else if keepID == "" {
+			keepID = rec.ID
+		}
+	}
+	return keepID
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %s waiting for %s", timeout, desc)
+}
+
+func TestAgentMemoryAutoCompact_DebtGatedTriggersWhenIdle(t *testing.T) {
+	ctx := context.Background()
+	dataDir := filepath.Join(t.TempDir(), "auto-compact-trigger")
+
+	eng, err := agentmemory.Open(agentmemory.Options{
+		DataDir: dataDir,
+		Embedding: agentmemory.EmbeddingConfig{
+			Provider:   "hashing",
+			Model:      "hashing-test",
+			Dimensions: 16,
+		},
+		AutoCompactInterval: 20 * time.Millisecond,
+		AutoCompactIdleMin:  -1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer eng.Close()
+
+	keepID := generateMemoryDebt(t, ctx, eng)
+
+	waitForCondition(t, 10*time.Second, func() bool {
+		return eng.AutoCompactRuns() >= 1
+	}, "background debt-gated auto-compaction to complete")
+
+	// Live memories remain recallable after compaction.
+	res, err := eng.Recall(ctx, agentmemory.RecallOptions{
+		Namespace: "repo:snissn/gomap",
+		Query:     "Durable compaction reachability invariant",
+	})
+	if err != nil {
+		t.Fatalf("Recall after auto-compact: %v", err)
+	}
+	found := false
+	for _, m := range res.Memories {
+		if m.ID == keepID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected live memory %q after auto-compact, got %+v", keepID, res.Memories)
+	}
+
+	// Debt should now be clean so an explicit MaintainIfNeeded is a no-op.
+	stats, err := eng.MemoryService().MaintainIfNeeded(ctx)
+	if err != nil {
+		t.Fatalf("MaintainIfNeeded after auto-compact: %v", err)
+	}
+	if stats.Compacted {
+		t.Fatalf("expected clean store after auto-compact, got %+v", stats)
+	}
+}
+
+func TestAgentMemoryAutoCompact_DefersDuringIdleWindowAndMCPMutations(t *testing.T) {
+	ctx := context.Background()
+	dataDir := filepath.Join(t.TempDir(), "auto-compact-idle")
+
+	// Seed debt with auto-compaction disabled so seeding under -race cannot
+	// trigger background compaction before we measure the idle gate.
+	seedEng, err := agentmemory.Open(agentmemory.Options{
+		DataDir: dataDir,
+		Embedding: agentmemory.EmbeddingConfig{
+			Provider:   "hashing",
+			Model:      "hashing-test",
+			Dimensions: 16,
+		},
+		AutoCompactInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("Open seed: %v", err)
+	}
+	generateMemoryDebt(t, ctx, seedEng)
+	if err := seedEng.Close(); err != nil {
+		t.Fatalf("Close seed: %v", err)
+	}
+
+	// Reopen with a 600ms idle gate and 25ms check interval.
+	eng, err := agentmemory.Open(agentmemory.Options{
+		DataDir: dataDir,
+		Compat:  "server-memory",
+		Embedding: agentmemory.EmbeddingConfig{
+			Provider:   "hashing",
+			Model:      "hashing-test",
+			Dimensions: 16,
+		},
+		AutoCompactInterval: 25 * time.Millisecond,
+		AutoCompactIdleMin:  600 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer eng.Close()
+
+	// Wait partway through the 600ms quiet window, then issue a server-memory
+	// compat MCP mutation; SetOnMutation must reset the quiet window so
+	// compaction stays deferred past 600ms from Open.
+	time.Sleep(350 * time.Millisecond)
+	if runs := eng.AutoCompactRuns(); runs != 0 {
+		t.Fatalf("expected auto-compact deferred before MCP mutation, got runs=%d", runs)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_entities","arguments":{"entities":[{"name":"IdleGateEntity","entityType":"test","observations":["keeps idle timer fresh"]}]}}}`))
+	req.Header.Set("Content-Type", "application/json")
+	eng.MCPHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create_entities status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Sleep another 300ms (>600ms since Open, <600ms since create_entities).
+	time.Sleep(300 * time.Millisecond)
+	if runs := eng.AutoCompactRuns(); runs != 0 {
+		t.Fatalf("expected auto-compact deferred during idle window after MCP mutation, got runs=%d", runs)
+	}
+
+	// Direct MemoryService() mutation (mirroring standalone dashboard writes)
+	// must also reset the quiet window via the shared service boundary.
+	if _, err := eng.MemoryService().Retain(ctx, agentmemory.RetainInput{
+		Namespace: "global",
+		Kind:      "fact",
+		Title:     "Dashboard direct service write",
+		Body:      "Direct MemoryService write resets idle compaction window.",
+	}); err != nil {
+		t.Fatalf("MemoryService().Retain: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if runs := eng.AutoCompactRuns(); runs != 0 {
+		t.Fatalf("expected auto-compact deferred during idle window after direct MemoryService write, got runs=%d", runs)
+	}
+
+	// Once idle longer than AutoCompactIdleMin, auto-compaction triggers.
+	waitForCondition(t, 10*time.Second, func() bool {
+		return eng.AutoCompactRuns() >= 1
+	}, "auto-compaction after idle window elapsed")
+}
+
+func TestAgentMemoryAutoCompact_ReadOnlyCoordPollingDoesNotDefer(t *testing.T) {
+	ctx := context.Background()
+	dataDir := filepath.Join(t.TempDir(), "auto-compact-ro-poll")
+
+	seedEng, err := agentmemory.Open(agentmemory.Options{
+		DataDir: dataDir,
+		Embedding: agentmemory.EmbeddingConfig{
+			Provider:   "hashing",
+			Model:      "hashing-test",
+			Dimensions: 16,
+		},
+		AutoCompactInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("Open seed: %v", err)
+	}
+	generateMemoryDebt(t, ctx, seedEng)
+	if err := seedEng.Close(); err != nil {
+		t.Fatalf("Close seed: %v", err)
+	}
+
+	eng, err := agentmemory.Open(agentmemory.Options{
+		DataDir: dataDir,
+		Embedding: agentmemory.EmbeddingConfig{
+			Provider:   "hashing",
+			Model:      "hashing-test",
+			Dimensions: 16,
+		},
+		AutoCompactInterval: 25 * time.Millisecond,
+		AutoCompactIdleMin:  250 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer eng.Close()
+
+	// Continuously poll read-only coordination tools faster than AutoCompactIdleMin;
+	// background auto-compaction must still trigger once the initial quiet window elapses.
+	stopPoll := make(chan struct{})
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		ticker := time.NewTicker(40 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPoll:
+				return
+			case <-ticker.C:
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agent_message","arguments":{"action":"inbox","agent_id":"poller"}}}`))
+				req.Header.Set("Content-Type", "application/json")
+				eng.MCPHandler().ServeHTTP(rec, req)
+
+				rec2 := httptest.NewRecorder()
+				req2 := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent_lease","arguments":{"action":"list"}}}`))
+				req2.Header.Set("Content-Type", "application/json")
+				eng.MCPHandler().ServeHTTP(rec2, req2)
+			}
+		}
+	}()
+
+	waitForCondition(t, 10*time.Second, func() bool {
+		return eng.AutoCompactRuns() >= 1
+	}, "auto-compaction while read-only coord tools are polled")
+
+	close(stopPoll)
+	<-pollDone
+}
+
+func TestAgentMemoryAutoCompact_DisabledWhenNegative(t *testing.T) {
+	ctx := context.Background()
+	dataDir := filepath.Join(t.TempDir(), "auto-compact-disabled")
+
+	eng, err := agentmemory.Open(agentmemory.Options{
+		DataDir: dataDir,
+		Embedding: agentmemory.EmbeddingConfig{
+			Provider:   "hashing",
+			Model:      "hashing-test",
+			Dimensions: 16,
+		},
+		AutoCompactInterval: -1,
+		AutoCompactIdleMin:  -1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer eng.Close()
+
+	generateMemoryDebt(t, ctx, eng)
+
+	time.Sleep(120 * time.Millisecond)
+	if runs := eng.AutoCompactRuns(); runs != 0 {
+		t.Fatalf("expected zero auto-compact runs when disabled, got %d", runs)
+	}
+
+	// Debt should still be present until explicitly compacted.
+	stats, err := eng.MemoryService().MaintainIfNeeded(ctx)
+	if err != nil {
+		t.Fatalf("MaintainIfNeeded: %v", err)
+	}
+	if !stats.Compacted {
+		t.Fatalf("expected explicit MaintainIfNeeded to find debt when auto-compact is disabled, got %+v", stats)
+	}
+}
+
+func TestAgentMemoryAutoCompact_CleanShutdownNoGoroutineLeak(t *testing.T) {
+	ctx := context.Background()
+	runtime.GC()
+	time.Sleep(20 * time.Millisecond)
+	baseGoroutines := runtime.NumGoroutine()
+
+	for i := 0; i < 3; i++ {
+		dataDir := filepath.Join(t.TempDir(), fmt.Sprintf("shutdown-%d", i))
+		eng, err := agentmemory.Open(agentmemory.Options{
+			DataDir: dataDir,
+			Embedding: agentmemory.EmbeddingConfig{
+				Provider:   "hashing",
+				Model:      "hashing-test",
+				Dimensions: 16,
+			},
+			AutoCompactInterval: 10 * time.Millisecond,
+			AutoCompactIdleMin:  -1,
+		})
+		if err != nil {
+			t.Fatalf("Open(%d): %v", i, err)
+		}
+		if _, err := eng.Retain(ctx, agentmemory.RetainInput{
+			Namespace: "global",
+			Kind:      "fact",
+			Title:     fmt.Sprintf("Shutdown fact %d", i),
+			Body:      "Verify clean cancellation and wait on Close under -race.",
+		}); err != nil {
+			_ = eng.Close()
+			t.Fatalf("Retain(%d): %v", i, err)
+		}
+		time.Sleep(25 * time.Millisecond)
+		if err := eng.Close(); err != nil {
+			t.Fatalf("Close(%d): %v", i, err)
+		}
+		// Second Close must be a safe no-op.
+		if err := eng.Close(); err != nil {
+			t.Fatalf("second Close(%d): %v", i, err)
+		}
+	}
+
+	waitForCondition(t, 5*time.Second, func() bool {
+		runtime.GC()
+		return runtime.NumGoroutine() <= baseGoroutines+2
+	}, fmt.Sprintf("goroutines to return near baseline (%d, current=%d)", baseGoroutines, runtime.NumGoroutine()))
 }

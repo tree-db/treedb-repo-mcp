@@ -285,6 +285,7 @@ func (s *Service) Link(ctx context.Context, in LinkInput) (EdgeView, error) {
 		UpdatedAt:  nowUnix,
 	}
 
+	defer s.beginMutation()()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 

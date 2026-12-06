@@ -347,6 +347,7 @@ type Service struct {
 	nowFn               func() time.Time
 	stats               indexStatsTracker
 	msgCount            atomic.Int64
+	mutationTracker     atomic.Pointer[func() func()]
 	leaseCount          atomic.Int64
 	turnCount           atomic.Int64
 	presenceCount       atomic.Int64
@@ -957,7 +958,34 @@ func hydrateLease(rec LeaseRecord, now time.Time) LeaseRecord {
 }
 
 // SendMessage persists a secret-scanned agent-to-agent message.
+// SetMutationTracker registers an optional begin/end tracker invoked around
+// mutating coordination operations so background maintenance can observe
+// in-flight writes and post-write quiet windows from any caller.
+func (s *Service) SetMutationTracker(begin func() func()) {
+	if s == nil {
+		return
+	}
+	if begin == nil {
+		s.mutationTracker.Store(nil)
+		return
+	}
+	s.mutationTracker.Store(&begin)
+}
+
+func (s *Service) beginMutation() func() {
+	if s == nil {
+		return func() {}
+	}
+	if tracker := s.mutationTracker.Load(); tracker != nil && *tracker != nil {
+		if done := (*tracker)(); done != nil {
+			return done
+		}
+	}
+	return func() {}
+}
+
 func (s *Service) SendMessage(_ context.Context, in SendMessageInput) (MessageRecord, error) {
+	defer s.beginMutation()()
 	if s == nil {
 		return MessageRecord{}, errors.New("coord: service not initialized")
 	}
@@ -1493,6 +1521,7 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 
 // AckMessages marks messages as acknowledged/read by in.AgentID (and its canonical session if bound).
 func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error) {
+	defer s.beginMutation()()
 	if s == nil {
 		return AckResult{}, errors.New("coord: service not initialized")
 	}
@@ -1682,6 +1711,7 @@ func (s *Service) findPathConflictsLocked(excludeKey, repo, agentID, sessionID s
 
 // AcquireLease atomically acquires (or renews for the same holder, or takes over a stale) lease.
 func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseResult, error) {
+	defer s.beginMutation()()
 	if s == nil {
 		return LeaseResult{}, errors.New("coord: service not initialized")
 	}
@@ -1943,6 +1973,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 // HeartbeatLease extends an active lease and verifies the caller still owns it.
 // Accepts resource or lease_id (or both).
 func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (LeaseResult, error) {
+	defer s.beginMutation()()
 	if s == nil {
 		return LeaseResult{}, errors.New("coord: service not initialized")
 	}
@@ -2149,6 +2180,7 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 // ReleaseLease cleanly releases a lease held by in.AgentID (or its canonical session).
 // Accepts resource or lease_id (or both).
 func (s *Service) ReleaseLease(_ context.Context, in ReleaseLeaseInput) (LeaseResult, error) {
+	defer s.beginMutation()()
 	if s == nil {
 		return LeaseResult{}, errors.New("coord: service not initialized")
 	}
@@ -2277,6 +2309,7 @@ func (s *Service) ReleaseLease(_ context.Context, in ReleaseLeaseInput) (LeaseRe
 // OverrideLease explicitly takes over or retires an existing lease with an audited reason
 // and automatically notifies the displaced holder via agent_messages.
 func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (LeaseResult, error) {
+	defer s.beginMutation()()
 	if s == nil {
 		return LeaseResult{}, errors.New("coord: service not initialized")
 	}
@@ -2678,6 +2711,7 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 
 // RecordTurn persists a standalone activity turn (used when ControlStore is not present).
 func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error) {
+	defer s.beginMutation()()
 	if s == nil {
 		return TurnRecord{}, errors.New("coord: service not initialized")
 	}

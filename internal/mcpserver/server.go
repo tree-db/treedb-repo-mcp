@@ -105,6 +105,59 @@ type Server struct {
 	ghRefreshMu       sync.Mutex
 	ghRefreshInflight map[string]*ghRefreshCall
 	ghRefreshLastOK   map[string]time.Time
+	onMutation        atomic.Pointer[func()]
+	mutationTracker   atomic.Pointer[func() func()]
+}
+
+// SetOnMutation registers an optional callback invoked when a mutating MCP
+// tool modifies the underlying store (e.g. memory_retain, memory_link,
+// memory_invalidate, memory_consolidate, or server-memory compat writes).
+func (s *Server) SetOnMutation(fn func()) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.onMutation.Store(nil)
+		return
+	}
+	s.onMutation.Store(&fn)
+}
+
+// SetMutationTracker registers an optional begin/end tracker invoked around
+// mutating MCP tool operations so background maintenance can observe both
+// in-flight writes and post-write quiet windows.
+func (s *Server) SetMutationTracker(begin func() func()) {
+	if s == nil {
+		return
+	}
+	if begin == nil {
+		s.mutationTracker.Store(nil)
+		return
+	}
+	s.mutationTracker.Store(&begin)
+}
+
+func (s *Server) notifyMutation() {
+	if s == nil {
+		return
+	}
+	if fn := s.onMutation.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
+}
+
+func (s *Server) beginMutation() func() {
+	if s == nil {
+		return func() {}
+	}
+	if tracker := s.mutationTracker.Load(); tracker != nil && *tracker != nil {
+		if done := (*tracker)(); done != nil {
+			return done
+		}
+		return func() {}
+	}
+	s.notifyMutation()
+	return s.notifyMutation
 }
 
 // SetCodeOnly toggles compact code-only tool exposure (6 core code tools in single-repo mode).
@@ -884,6 +937,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if err := telemetry.DecodeTurnInput(args, &input); err != nil {
 			return errToolResult("invalid arguments for register_turn: " + err.Error())
 		}
+		defer s.beginMutation()()
 		meta := agentMetaFromContext(ctx)
 		if input.AgentID == "" {
 			input.AgentID = meta.AgentID
@@ -1160,6 +1214,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		}
 		switch action {
 		case "send":
+			defer s.beginMutation()()
 			from := strings.TrimSpace(params.FromAgentID)
 			if from == "" {
 				from = strings.TrimSpace(params.AgentID)
@@ -1207,6 +1262,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 			return jsonToolResult(res)
 		case "ack":
+			defer s.beginMutation()()
 			aid := strings.TrimSpace(params.AgentID)
 			if aid == "" {
 				aid = meta.AgentID
@@ -1283,6 +1339,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		}
 		switch action {
 		case "acquire":
+			defer s.beginMutation()()
 			res, err := coordSvc.AcquireLease(ctx, coord.AcquireLeaseInput{
 				Resource:   params.Resource,
 				Repo:       params.Repo,
@@ -1329,6 +1386,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 			return jsonToolResult(res)
 		case "heartbeat", "renew":
+			defer s.beginMutation()()
 			if aid == "" && strings.TrimSpace(params.LeaseID) != "" {
 				if rec, iErr := coordSvc.InspectLeaseByID(ctx, params.LeaseID); iErr == nil && rec != nil {
 					aid = rec.HolderAgentID
@@ -1350,6 +1408,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 			return jsonToolResult(res)
 		case "release":
+			defer s.beginMutation()()
 			if aid == "" && strings.TrimSpace(params.LeaseID) != "" {
 				if rec, iErr := coordSvc.InspectLeaseByID(ctx, params.LeaseID); iErr == nil && rec != nil {
 					aid = rec.HolderAgentID
@@ -1368,6 +1427,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 			return jsonToolResult(res)
 		case "override":
+			defer s.beginMutation()()
 			res, err := coordSvc.OverrideLease(ctx, coord.OverrideLeaseInput{
 				Resource:    params.Resource,
 				Repo:        params.Repo,
@@ -1950,6 +2010,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if target.Name == "global" && strings.TrimSpace(input.Namespace) == "" {
 			input.Namespace = "global"
 		}
+		defer s.beginMutation()()
 		mv, err := target.Memory.Retain(ctx, input)
 		if err != nil {
 			return errToolResult(err.Error())
@@ -1994,6 +2055,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if target.Memory == nil {
 			return errToolResult("repository memory service is temporarily unavailable (reopen pending)")
 		}
+		defer s.beginMutation()()
 		mv, err := target.Memory.Invalidate(ctx, input)
 		if err != nil {
 			return errToolResult(err.Error())
@@ -2022,6 +2084,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if target.Name == "global" && strings.TrimSpace(input.Namespace) == "" {
 			input.Namespace = "global"
 		}
+		defer s.beginMutation()()
 		ev, err := target.Memory.Link(ctx, input)
 		if err != nil {
 			return errToolResult(err.Error())
@@ -2069,6 +2132,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if target.Name == "global" && strings.TrimSpace(input.Namespace) == "" {
 			input.Namespace = "global"
 		}
+		defer s.beginMutation()()
 		mv, err := target.Memory.Handoff(ctx, input)
 		if err != nil {
 			return errToolResult(err.Error())
@@ -2140,6 +2204,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 					})
 				}
 			}
+		}
+		if !opts.DryRun {
+			defer s.beginMutation()()
 		}
 		res, err := target.Memory.Consolidate(ctx, opts)
 		if err != nil {

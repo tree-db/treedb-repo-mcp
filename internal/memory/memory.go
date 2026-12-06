@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -231,6 +232,35 @@ type Service struct {
 
 	driftMu    sync.RWMutex
 	driftCache map[driftCacheKey]commitDriftCheck
+
+	mutationTracker atomic.Pointer[func() func()]
+}
+
+// SetMutationTracker registers an optional begin/end tracker invoked around
+// mutating memory service operations so background maintenance can observe
+// in-flight writes and post-write quiet windows from any caller (Engine, MCP,
+// or standalone dashboard).
+func (s *Service) SetMutationTracker(begin func() func()) {
+	if s == nil {
+		return
+	}
+	if begin == nil {
+		s.mutationTracker.Store(nil)
+		return
+	}
+	s.mutationTracker.Store(&begin)
+}
+
+func (s *Service) beginMutation() func() {
+	if s == nil {
+		return func() {}
+	}
+	if tracker := s.mutationTracker.Load(); tracker != nil && *tracker != nil {
+		if done := (*tracker)(); done != nil {
+			return done
+		}
+	}
+	return func() {}
 }
 
 // NewService creates a memory Service bound to st.
@@ -615,6 +645,7 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 
 	newID := generateMemoryID(now)
 
+	defer s.beginMutation()()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -855,6 +886,7 @@ func (s *Service) Invalidate(ctx context.Context, in InvalidateInput) (MemoryVie
 		return MemoryView{}, err
 	}
 
+	defer s.beginMutation()()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -946,6 +978,7 @@ func (s *Service) PurgeAll(_ context.Context) (int, error) {
 	if s.store.ReadOnly() {
 		return 0, errors.New("memory store is read-only")
 	}
+	defer s.beginMutation()()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	var keys [][]byte

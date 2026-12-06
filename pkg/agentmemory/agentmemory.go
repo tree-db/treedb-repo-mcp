@@ -12,6 +12,9 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 
@@ -63,6 +66,15 @@ type (
 	SessionSummary      = coord.SessionSummary
 )
 
+const (
+	// DefaultAutoCompactInterval is the default background check interval for
+	// idle debt-gated storage compaction when an Engine is opened writable.
+	DefaultAutoCompactInterval = 5 * time.Minute
+	// DefaultAutoCompactIdleMin is the default quiet window since the last
+	// mutation before background auto-compaction runs.
+	DefaultAutoCompactIdleMin = 30 * time.Second
+)
+
 // Options configures an embedded TreeDB Agentic Memory Engine.
 type Options struct {
 	// DataDir is the persistent directory holding the TreeDB database (required).
@@ -77,6 +89,14 @@ type Options struct {
 	ReadOnly bool
 	// Compat selects an optional MCP tool compatibility mode ("", "treedb", or "server-memory").
 	Compat string
+	// AutoCompactInterval configures the background check interval for idle
+	// debt-gated storage compaction when writable. 0 uses DefaultAutoCompactInterval
+	// (5m); a negative value disables background auto-compaction.
+	AutoCompactInterval time.Duration
+	// AutoCompactIdleMin configures the quiet window since the last mutation
+	// before auto-compaction runs. 0 uses DefaultAutoCompactIdleMin (30s);
+	// a negative value disables the idle wait (useful for deterministic tests).
+	AutoCompactIdleMin time.Duration
 }
 
 // Engine is a self-contained embedded TreeDB Agentic Memory + Coordination instance.
@@ -85,6 +105,14 @@ type Engine struct {
 	svc   *memory.Service
 	coord *coord.Service
 	mcp   *mcpserver.Server
+
+	lastWriteUnixNano atomic.Int64
+	activeWrites      atomic.Int64
+	autoCompactRuns   atomic.Int64
+
+	closeOnce         sync.Once
+	autoCompactCancel context.CancelFunc
+	autoCompactWG     sync.WaitGroup
 }
 
 // Open opens or creates an embedded TreeDB Agentic Memory engine at opts.DataDir.
@@ -136,20 +164,111 @@ func Open(opts Options) (*Engine, error) {
 		_ = st.Close()
 		return nil, fmt.Errorf("agentmemory: %w", err)
 	}
-	return &Engine{
+	eng := &Engine{
 		store: st,
 		svc:   svc,
 		coord: coordSvc,
 		mcp:   mcpSrv,
-	}, nil
+	}
+	svc.SetMutationTracker(eng.beginWrite)
+	coordSvc.SetMutationTracker(eng.beginWrite)
+	mcpSrv.SetOnMutation(eng.touchWrite)
+	mcpSrv.SetMutationTracker(eng.beginWrite)
+
+	effectiveInterval := opts.AutoCompactInterval
+	if effectiveInterval == 0 {
+		effectiveInterval = DefaultAutoCompactInterval
+	}
+	effectiveIdleMin := opts.AutoCompactIdleMin
+	if effectiveIdleMin == 0 {
+		effectiveIdleMin = DefaultAutoCompactIdleMin
+	} else if effectiveIdleMin < 0 {
+		effectiveIdleMin = 0
+	}
+	if !opts.ReadOnly && effectiveInterval > 0 {
+		if effectiveIdleMin > 0 {
+			eng.touchWrite()
+		}
+		bgCtx, bgCancel := context.WithCancel(context.Background())
+		eng.autoCompactCancel = bgCancel
+		eng.autoCompactWG.Add(1)
+		go eng.runAutoCompactLoop(bgCtx, effectiveInterval, effectiveIdleMin)
+	}
+	return eng, nil
 }
 
-// Close flushes and closes the underlying TreeDB store.
+func (e *Engine) touchWrite() {
+	if e == nil {
+		return
+	}
+	e.lastWriteUnixNano.Store(time.Now().UnixNano())
+}
+
+func (e *Engine) beginWrite() func() {
+	if e == nil {
+		return func() {}
+	}
+	e.activeWrites.Add(1)
+	e.touchWrite()
+	return func() {
+		e.touchWrite()
+		e.activeWrites.Add(-1)
+	}
+}
+
+func (e *Engine) runAutoCompactLoop(ctx context.Context, interval, idleMin time.Duration) {
+	defer e.autoCompactWG.Done()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
+			if idleMin > 0 {
+				if e.activeWrites.Load() > 0 {
+					continue
+				}
+				if last := e.lastWriteUnixNano.Load(); last > 0 && time.Since(time.Unix(0, last)) < idleMin {
+					continue
+				}
+			}
+			stats, err := e.svc.MaintainIfNeeded(ctx)
+			if err == nil && stats.Compacted {
+				e.autoCompactRuns.Add(1)
+			}
+		}
+	}
+}
+
+// AutoCompactRuns returns the number of background debt-gated storage
+// compactions completed by this Engine instance.
+func (e *Engine) AutoCompactRuns() int64 {
+	if e == nil {
+		return 0
+	}
+	return e.autoCompactRuns.Load()
+}
+
+// Close stops background auto-compaction, flushes, and closes the underlying TreeDB store.
 func (e *Engine) Close() error {
-	if e == nil || e.store == nil {
+	if e == nil {
 		return nil
 	}
-	return e.store.Close()
+	var closeErr error
+	e.closeOnce.Do(func() {
+		if e.autoCompactCancel != nil {
+			e.autoCompactCancel()
+			e.autoCompactWG.Wait()
+		}
+		if e.store != nil {
+			closeErr = e.store.Close()
+		}
+	})
+	return closeErr
 }
 
 // HasVectors reports whether hybrid/vector memory search is active on this engine.
@@ -168,6 +287,7 @@ func (e *Engine) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 }
 
 func (e *Engine) Retain(ctx context.Context, in RetainInput) (MemoryView, error) {
+	defer e.beginWrite()()
 	return e.svc.Retain(ctx, in)
 }
 
@@ -176,14 +296,17 @@ func (e *Engine) Recall(ctx context.Context, opts RecallOptions) (RecallResponse
 }
 
 func (e *Engine) Invalidate(ctx context.Context, in InvalidateInput) (MemoryView, error) {
+	defer e.beginWrite()()
 	return e.svc.Invalidate(ctx, in)
 }
 
 func (e *Engine) UpdateVerification(ctx context.Context, id, status string) (MemoryView, error) {
+	defer e.beginWrite()()
 	return e.svc.UpdateVerification(ctx, id, status)
 }
 
 func (e *Engine) Link(ctx context.Context, in LinkInput) (EdgeView, error) {
+	defer e.beginWrite()()
 	return e.svc.Link(ctx, in)
 }
 
@@ -192,6 +315,7 @@ func (e *Engine) QueryGraph(ctx context.Context, opts GraphQueryOptions) (GraphR
 }
 
 func (e *Engine) Handoff(ctx context.Context, in HandoffInput) (MemoryView, error) {
+	defer e.beginWrite()()
 	return e.svc.Handoff(ctx, in)
 }
 
@@ -200,6 +324,9 @@ func (e *Engine) Pack(ctx context.Context, opts PackOptions) (PackResponse, erro
 }
 
 func (e *Engine) Consolidate(ctx context.Context, opts ConsolidateOptions) (ConsolidateResponse, error) {
+	if !opts.DryRun {
+		defer e.beginWrite()()
+	}
 	return e.svc.Consolidate(ctx, opts)
 }
 
@@ -210,6 +337,7 @@ func (e *Engine) MemoryService() *memory.Service { return e.svc }
 func (e *Engine) CoordService() *coord.Service { return e.coord }
 
 func (e *Engine) SendMessage(ctx context.Context, in SendMessageInput) (MessageRecord, error) {
+	defer e.beginWrite()()
 	return e.coord.SendMessage(ctx, in)
 }
 
@@ -218,22 +346,27 @@ func (e *Engine) Inbox(ctx context.Context, opts InboxOptions) (InboxResponse, e
 }
 
 func (e *Engine) AckMessages(ctx context.Context, in AckInput) (AckResult, error) {
+	defer e.beginWrite()()
 	return e.coord.AckMessages(ctx, in)
 }
 
 func (e *Engine) AcquireLease(ctx context.Context, in AcquireLeaseInput) (LeaseResult, error) {
+	defer e.beginWrite()()
 	return e.coord.AcquireLease(ctx, in)
 }
 
 func (e *Engine) HeartbeatLease(ctx context.Context, in HeartbeatLeaseInput) (LeaseResult, error) {
+	defer e.beginWrite()()
 	return e.coord.HeartbeatLease(ctx, in)
 }
 
 func (e *Engine) ReleaseLease(ctx context.Context, in ReleaseLeaseInput) (LeaseResult, error) {
+	defer e.beginWrite()()
 	return e.coord.ReleaseLease(ctx, in)
 }
 
 func (e *Engine) OverrideLease(ctx context.Context, in OverrideLeaseInput) (LeaseResult, error) {
+	defer e.beginWrite()()
 	return e.coord.OverrideLease(ctx, in)
 }
 
@@ -246,5 +379,6 @@ func (e *Engine) ListLeases(ctx context.Context, filter LeaseFilter) []LeaseReco
 }
 
 func (e *Engine) RecordTurn(ctx context.Context, in CoordTurnInput) (CoordTurnRecord, error) {
+	defer e.beginWrite()()
 	return e.coord.RecordTurn(ctx, in)
 }

@@ -803,6 +803,7 @@ func (s *Service) UpdateVerification(ctx context.Context, id, status string) (Me
 		return MemoryView{}, fmt.Errorf("unsupported verification_status %q (want unverified, test_verified, pr_merged, or owner_confirmed)", status)
 	}
 
+	defer s.beginMutation()()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
