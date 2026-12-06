@@ -632,13 +632,18 @@ func copyDirSkipLock(t *testing.T, src, dst string) {
 	t.Helper()
 	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if os.IsNotExist(err) {
+				// Transient temp/compaction files can vanish during a live DB snapshot.
+				return nil
+			}
 			return err
 		}
 		rel, err := filepath.Rel(src, path)
 		if err != nil {
 			return err
 		}
-		if d.Name() == "LOCK" {
+		name := d.Name()
+		if name == "LOCK" || strings.HasSuffix(name, ".tmp") || strings.Contains(name, ".tmp.") || strings.HasPrefix(name, ".tmp") {
 			return nil
 		}
 		target := filepath.Join(dst, rel)
@@ -647,6 +652,9 @@ func copyDirSkipLock(t *testing.T, src, dst string) {
 		}
 		in, err := os.Open(path)
 		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
 			return err
 		}
 		defer in.Close()
@@ -656,6 +664,10 @@ func copyDirSkipLock(t *testing.T, src, dst string) {
 		}
 		if _, err := io.Copy(out, in); err != nil {
 			_ = out.Close()
+			_ = os.Remove(target)
+			if os.IsNotExist(err) {
+				return nil
+			}
 			return err
 		}
 		return out.Close()

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sort"
@@ -34,7 +35,7 @@ type TraceStore struct {
 	closeDB func() error
 	manager *collections.CollectionManager
 
-	spansCol        *collections.Collection
+	spansColPtr     atomic.Pointer[collections.Collection]
 	columnarEnabled bool
 	bm25Enabled     bool
 
@@ -127,6 +128,20 @@ func (s *TraceStore) Options() TraceStoreOptions {
 	return s.opts
 }
 
+func (s *TraceStore) spansCollection() *collections.Collection {
+	if s == nil {
+		return nil
+	}
+	return s.spansColPtr.Load()
+}
+
+func (s *TraceStore) setSpansCollection(col *collections.Collection) {
+	if s == nil {
+		return
+	}
+	s.spansColPtr.Store(col)
+}
+
 // EngineRLSEnabled reports whether native TreeDB engine-level Row-Level
 // Security is enabled on the spans collection.
 func (s *TraceStore) EngineRLSEnabled() bool {
@@ -135,7 +150,8 @@ func (s *TraceStore) EngineRLSEnabled() bool {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.opts.EnableEngineRLS && s.spansCol != nil && s.spansCol.RLSEnabled()
+	col := s.spansCollection()
+	return s.opts.EnableEngineRLS && col != nil && col.RLSEnabled()
 }
 
 func (s *TraceStore) applyEngineRLSPolicy(col *collections.Collection) {
@@ -328,7 +344,7 @@ func (s *TraceStore) ensureCollections() error {
 		}
 	}
 	s.applyEngineRLSPolicy(col)
-	s.spansCol = col
+	s.setSpansCollection(col)
 	s.columnarEnabled = !s.opts.DisableColumnar && col.StorageLayoutSummary().HasColumnSidecars
 	s.bm25Enabled = wantBM25 && hasSpanTextIndex(col, SpanTextIndexName)
 	if err := s.backfillStartNsDesc(createdStartNsDesc); err != nil {
@@ -365,7 +381,8 @@ func ensureTraceIndexes(col *collections.Collection, desired []collections.Index
 // non-empty store is verified/backfilled, a lightweight marker file makes
 // subsequent opens O(1).
 func (s *TraceStore) backfillStartNsDesc(force bool) error {
-	if s == nil || s.spansCol == nil {
+	col := s.spansCollection()
+	if s == nil || col == nil {
 		return nil
 	}
 	markerPath := filepath.Join(s.dir, startNsDescBackfillMarker)
@@ -375,7 +392,7 @@ func (s *TraceStore) backfillStartNsDesc(force bool) error {
 		}
 	}
 
-	reader, err := doccodec.NewReader(s.spansCol)
+	reader, err := doccodec.NewReader(col)
 	if err != nil {
 		return err
 	}
@@ -427,11 +444,11 @@ func (s *TraceStore) backfillStartNsDesc(force bool) error {
 				opts.HasStart = true
 				opts.StartInclusive = false
 			}
-			more, err = s.spansCol.ScanBorrowedDocumentsRangeFuncContext(bypassCtx, opts, pageSize, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+			more, err = col.ScanBorrowedDocumentsRangeFuncContext(bypassCtx, opts, pageSize, func(rec collections.BorrowedDocumentRecord) (bool, error) {
 				return handleRec(rec.ID, rec.Document)
 			})
 		} else {
-			more, err = s.spansCol.ScanDocumentsAfterFunc(afterID, pageSize, func(rec collections.DocumentRecord) (bool, error) {
+			more, err = col.ScanDocumentsAfterFunc(afterID, pageSize, func(rec collections.DocumentRecord) (bool, error) {
 				return handleRec(rec.ID, rec.Document)
 			})
 		}
@@ -439,7 +456,7 @@ func (s *TraceStore) backfillStartNsDesc(force bool) error {
 			return err
 		}
 		if len(updIDs) > 0 {
-			if err := doccodec.UpdateBatchJSONContext(bypassCtx, s.spansCol, updIDs, updDocs); err != nil {
+			if err := doccodec.UpdateBatchJSONContext(bypassCtx, col, updIDs, updDocs); err != nil {
 				return err
 			}
 			updated += len(updIDs)
@@ -514,7 +531,7 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed || s.spansCol == nil {
+	if s.closed || s.spansCollection() == nil {
 		return res, errors.New("traces: store is closed")
 	}
 
@@ -571,26 +588,35 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
+	const maxWriteAttempts = 16
+	writeCtx := s.rlsWriteContext(ctx, spans)
 	var err error
-	for attempt := 0; attempt < 4; attempt++ {
-		err = s.insertBatchEncoded(s.rlsWriteContext(ctx, spans), ids, rawJSONDocs)
+	for attempt := 0; attempt < maxWriteAttempts; attempt++ {
+		if cErr := ctx.Err(); cErr != nil {
+			return res, cErr
+		}
+		err = s.insertBatchEncoded(writeCtx, ids, rawJSONDocs)
 		if err == nil {
 			break
 		}
-		if !isBufferedRootBaseMismatchErr(err) {
+		if !isRetriableWriteSpanErr(err) || attempt+1 == maxWriteAttempts {
 			break
 		}
-		// Self-heal a poisoned buffered write domain (e.g. after compaction or
-		// external root advance) by reopening the collection handle on current
-		// catalog roots under exclusive writeMu and retrying.
-		reopened, rErr := s.manager.OpenCollection(ColSpans)
-		if rErr != nil || reopened == nil {
-			break
+		// Self-heal a poisoned buffered write domain or transient root-publish
+		// conflict (e.g. after compaction or concurrent root advance) by
+		// reopening the collection handle on current catalog roots under
+		// exclusive writeMu and retrying with bounded jittered backoff.
+		if s.manager != nil {
+			if reopened, rErr := s.manager.OpenCollection(ColSpans); rErr == nil && reopened != nil {
+				s.applyEngineRLSPolicy(reopened)
+				s.setSpansCollection(reopened)
+			}
 		}
-		s.applyEngineRLSPolicy(reopened)
-		s.spansCol = reopened
-		if attempt > 0 {
-			time.Sleep(time.Duration(1<<min(attempt, 4)) * time.Millisecond)
+		backoff := writeSpanRetryBackoff(attempt)
+		select {
+		case <-ctx.Done():
+			return res, ctx.Err()
+		case <-time.After(backoff):
 		}
 	}
 	if err != nil {
@@ -612,7 +638,11 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 }
 
 func (s *TraceStore) insertBatchEncoded(writeCtx context.Context, ids, rawJSONDocs [][]byte) error {
-	templateV1 := doccodec.IsTemplateV1(s.spansCol)
+	col := s.spansCollection()
+	if col == nil {
+		return errors.New("traces: store is closed")
+	}
+	templateV1 := doccodec.IsTemplateV1(col)
 	if s.opts.EnableEngineRLS {
 		docs := rawJSONDocs
 		if templateV1 {
@@ -627,7 +657,7 @@ func (s *TraceStore) insertBatchEncoded(writeCtx context.Context, ids, rawJSONDo
 		}
 		var err error
 		for attempt := 0; attempt < 16; attempt++ {
-			_, err = s.spansCol.InsertBatchContext(writeCtx, ids, docs)
+			_, err = col.InsertBatchContext(writeCtx, ids, docs)
 			if err == nil || !isRetriableRootPublishErr(err) {
 				return err
 			}
@@ -638,7 +668,7 @@ func (s *TraceStore) insertBatchEncoded(writeCtx context.Context, ids, rawJSONDo
 	if !templateV1 {
 		var err error
 		for attempt := 0; attempt < 16; attempt++ {
-			_, err = s.spansCol.InsertBatch(ids, rawJSONDocs)
+			_, err = col.InsertBatch(ids, rawJSONDocs)
 			if err == nil || !isRetriableRootPublishErr(err) {
 				return err
 			}
@@ -661,7 +691,7 @@ func (s *TraceStore) insertBatchEncoded(writeCtx context.Context, ids, rawJSONDo
 
 	var err error
 	for attempt := 0; attempt < 16; attempt++ {
-		_, err = s.spansCol.InsertBatchWithTemplateV1Encoder(ids, encoded, &s.tmplEnc)
+		_, err = col.InsertBatchWithTemplateV1Encoder(ids, encoded, &s.tmplEnc)
 		if err == nil || !isRetriableRootPublishErr(err) {
 			return err
 		}
@@ -689,12 +719,29 @@ func (s *TraceStore) GetSpan(ctx context.Context, traceID, spanID string) (SpanR
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed || s.spansCol == nil {
+	if s.closed || s.spansCollection() == nil {
 		return SpanRecord{}, false, errors.New("traces: store is closed")
 	}
 
 	rlsCtx := s.rlsBypassContext(ctx)
-	raw, err := doccodec.GetJSONContext(rlsCtx, s.spansCol, SpanKey(traceID, spanID))
+	key := SpanKey(traceID, spanID)
+	var raw []byte
+	var err error
+	for attempt := 0; attempt < 6; attempt++ {
+		col := s.spansCollection()
+		if col == nil {
+			return SpanRecord{}, false, errors.New("traces: store is closed")
+		}
+		raw, err = doccodec.GetJSONContext(rlsCtx, col, key)
+		if err == nil || !isRetriableReadSpanErr(err) || attempt == 5 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return SpanRecord{}, false, ctx.Err()
+		case <-time.After(writeSpanRetryBackoff(attempt)):
+		}
+	}
 	if err != nil {
 		return SpanRecord{}, false, err
 	}
@@ -730,23 +777,38 @@ func (s *TraceStore) ListByTraceID(ctx context.Context, traceID string) ([]SpanR
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed || s.spansCol == nil {
+	if s.closed || s.spansCollection() == nil {
 		return nil, errors.New("traces: store is closed")
 	}
 
 	rlsCtx := s.rlsBypassContext(ctx)
 	var ids [][]byte
 	var err error
-	if s.opts.EnableEngineRLS {
-		idSet, evalErr := s.spansCol.EvaluateIndexPredicate(rlsCtx, collections.IndexedScalarPredicate{
-			IndexName: "trace_id",
-			Op:        collections.IndexedPredicateEq,
-			Value:     traceID,
-		})
-		ids = idSet.IDs
-		err = evalErr
-	} else {
-		ids, err = s.spansCol.FindByIndexValue("trace_id", traceID)
+	var col *collections.Collection
+	for attempt := 0; attempt < 6; attempt++ {
+		col = s.spansCollection()
+		if col == nil {
+			return nil, errors.New("traces: store is closed")
+		}
+		if s.opts.EnableEngineRLS {
+			idSet, evalErr := col.EvaluateIndexPredicate(rlsCtx, collections.IndexedScalarPredicate{
+				IndexName: "trace_id",
+				Op:        collections.IndexedPredicateEq,
+				Value:     traceID,
+			})
+			ids = idSet.IDs
+			err = evalErr
+		} else {
+			ids, err = col.FindByIndexValue("trace_id", traceID)
+		}
+		if err == nil || !isRetriableReadSpanErr(err) || attempt == 5 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(writeSpanRetryBackoff(attempt)):
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("traces: find by trace_id: %w", err)
@@ -755,7 +817,7 @@ func (s *TraceStore) ListByTraceID(ctx context.Context, traceID string) ([]SpanR
 		return nil, nil
 	}
 
-	reader, err := doccodec.NewReader(s.spansCol)
+	reader, err := doccodec.NewReader(col)
 	if err != nil {
 		return nil, err
 	}
@@ -867,6 +929,41 @@ func isBufferedRootBaseMismatchErr(err error) bool {
 		return false
 	}
 	return strings.Contains(err.Error(), "buffered root base mismatch")
+}
+
+func isRetriableWriteSpanErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if backenddb.CommitPublicationAccepted(err) ||
+		errors.Is(err, collections.ErrCommitAmbiguous) ||
+		errors.Is(err, collections.ErrRecoveryRequired) ||
+		errors.Is(err, backenddb.ErrRecoveryRequired) {
+		return false
+	}
+	return isBufferedRootBaseMismatchErr(err) ||
+		isRetriableRootPublishErr(err) ||
+		isTransientCompactConflict(err)
+}
+
+func isRetriableReadSpanErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if backenddb.CommitPublicationAccepted(err) ||
+		errors.Is(err, collections.ErrCommitAmbiguous) ||
+		errors.Is(err, collections.ErrRecoveryRequired) ||
+		errors.Is(err, backenddb.ErrRecoveryRequired) {
+		return false
+	}
+	return isBufferedRootBaseMismatchErr(err) || isRetriableRootPublishErr(err)
+}
+
+func writeSpanRetryBackoff(attempt int) time.Duration {
+	baseMs := 1 << min(attempt, 5) // 1ms..32ms
+	base := time.Duration(baseMs) * time.Millisecond
+	jitter := time.Duration(rand.Int64N(int64(base/2 + time.Microsecond)))
+	return base + jitter
 }
 
 // Close flushes, checkpoints, and closes the dedicated traces-db store.

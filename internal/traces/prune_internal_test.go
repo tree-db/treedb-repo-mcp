@@ -37,7 +37,7 @@ func TestTraceStore_PruneStripsEvenWhenPreExistingRecordMarkedStripped(t *testin
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if _, err := doccodec.InsertBatchJSON(ts.spansCol, [][]byte{SpanKey(rec.TraceID, rec.SpanID)}, [][]byte{raw}); err != nil {
+	if _, err := doccodec.InsertBatchJSON(ts.spansCollection(), [][]byte{SpanKey(rec.TraceID, rec.SpanID)}, [][]byte{raw}); err != nil {
 		t.Fatalf("InsertBatchJSON: %v", err)
 	}
 

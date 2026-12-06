@@ -674,7 +674,8 @@ func sortSpanNodes(nodes []*SpanNode) {
 func (s *TraceStore) scanBM25Spans(ctx context.Context, rawQuery string, f spanScanFilter, visit func(*SpanRecord)) (int, bool, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed || s.spansCol == nil {
+	col := s.spansCollection()
+	if s.closed || col == nil {
 		return 0, false, false, errors.New("traces: store is closed")
 	}
 	if !s.bm25Enabled || !f.needPayloads {
@@ -705,9 +706,9 @@ func (s *TraceStore) scanBM25Spans(ctx context.Context, rawQuery string, f spanS
 	var resp collections.TextSearchResponse
 	var err error
 	if s.opts.EnableEngineRLS {
-		resp, err = s.spansCol.SearchTextContext(rlsCtx, textOpts)
+		resp, err = col.SearchTextContext(rlsCtx, textOpts)
 	} else {
-		resp, err = s.spansCol.SearchText(textOpts)
+		resp, err = col.SearchText(textOpts)
 	}
 	if err != nil {
 		// Fall back cleanly on non-fatal text query errors (e.g. punctuation-only
@@ -720,7 +721,7 @@ func (s *TraceStore) scanBM25Spans(ctx context.Context, rawQuery string, f spanS
 		return 0, false, false, nil
 	}
 
-	reader, err := doccodec.NewReader(s.spansCol)
+	reader, err := doccodec.NewReader(col)
 	if err != nil {
 		return 0, false, false, err
 	}
@@ -814,9 +815,30 @@ func (s *TraceStore) scanFilteredSpans(ctx context.Context, f spanScanFilter, vi
 }
 
 func (s *TraceStore) scanFilteredSpansWithStats(ctx context.Context, f spanScanFilter, visit func(*SpanRecord)) (int, int, bool, error) {
+	for attempt := 0; attempt < 6; attempt++ {
+		yielded := false
+		matched, docFetches, truncated, err := s.scanFilteredSpansWithStatsOnce(ctx, f, func(rec *SpanRecord) {
+			yielded = true
+			visit(rec)
+		})
+		if err != nil && !yielded && isRetriableReadSpanErr(err) && attempt < 5 {
+			select {
+			case <-ctx.Done():
+				return 0, 0, false, ctx.Err()
+			case <-time.After(writeSpanRetryBackoff(attempt)):
+			}
+			continue
+		}
+		return matched, docFetches, truncated, err
+	}
+	return 0, 0, false, nil
+}
+
+func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanScanFilter, visit func(*SpanRecord)) (int, int, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed || s.spansCol == nil {
+	col := s.spansCollection()
+	if s.closed || col == nil {
 		return 0, 0, false, errors.New("traces: store is closed")
 	}
 	if f.sinceNs > 0 && f.untilNs > 0 && f.sinceNs > f.untilNs {
@@ -839,7 +861,7 @@ func (s *TraceStore) scanFilteredSpansWithStats(ctx context.Context, f spanScanF
 		var more bool
 		var err error
 		if s.opts.EnableEngineRLS {
-			qRes, qErr := s.spansCol.QueryRowsWithIndexes(rlsCtx, collections.IndexedRowQueryRequest{
+			qRes, qErr := col.QueryRowsWithIndexes(rlsCtx, collections.IndexedRowQueryRequest{
 				Predicates: []collections.IndexedScalarPredicate{{
 					IndexName: indexName,
 					Op:        collections.IndexedPredicateEq,
@@ -858,7 +880,7 @@ func (s *TraceStore) scanFilteredSpansWithStats(ctx context.Context, f spanScanF
 				}
 			}
 		} else {
-			ids, more, err = s.spansCol.FindByIndexValueLimit(indexName, val, eqLimit)
+			ids, more, err = col.FindByIndexValueLimit(indexName, val, eqLimit)
 		}
 		if err != nil {
 			return fmt.Errorf("traces: index %s: %w", indexName, err)
@@ -905,7 +927,7 @@ func (s *TraceStore) scanFilteredSpansWithStats(ctx context.Context, f spanScanF
 		if len(candidateIDs) == 0 {
 			return 0, 0, false, nil
 		}
-		reader, err := doccodec.NewReader(s.spansCol)
+		reader, err := doccodec.NewReader(col)
 		if err != nil {
 			return 0, 0, false, err
 		}
@@ -964,7 +986,7 @@ func (s *TraceStore) scanFilteredSpansWithStats(ctx context.Context, f spanScanF
 		opts.Upper = collections.IndexRangeBound{Value: startNsDesc(f.sinceNs), Inclusive: true}
 	}
 
-	reader, err := doccodec.NewReader(s.spansCol)
+	reader, err := doccodec.NewReader(col)
 	if err != nil {
 		return 0, 0, false, err
 	}
@@ -989,7 +1011,7 @@ func (s *TraceStore) scanFilteredSpansWithStats(ctx context.Context, f spanScanF
 			OrderBy: []collections.SortSpec{{Field: "start_ns_desc", Desc: false}},
 			Limit:   maxInspect + 1,
 		}
-		qRes, qErr := s.spansCol.QueryRowsWithIndexes(rlsCtx, req)
+		qRes, qErr := col.QueryRowsWithIndexes(rlsCtx, req)
 		if qErr != nil {
 			scanErr = qErr
 		} else {
@@ -1029,7 +1051,7 @@ func (s *TraceStore) scanFilteredSpansWithStats(ctx context.Context, f spanScanF
 			}
 		}
 	} else {
-		rangeTruncated, scanErr = s.spansCol.ScanIndexRange("start_ns_desc", opts, func(id []byte) (bool, error) {
+		rangeTruncated, scanErr = col.ScanIndexRange("start_ns_desc", opts, func(id []byte) (bool, error) {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}

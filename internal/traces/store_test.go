@@ -1076,3 +1076,197 @@ func TestTraceStore_ConcurrentWriteSpans(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestTraceStore_ConcurrentWriteSpansCompactAndQueries_ZeroErrors(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := traces.OpenTraceStore(dir, traces.TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	base := time.Now().UTC().Truncate(time.Millisecond)
+
+	// Seed an initial batch so queries and rollups always see data immediately.
+	seed := make([]traces.SpanRecord, 0, 32)
+	for i := 0; i < 32; i++ {
+		seed = append(seed, traces.SpanRecord{
+			TraceID:      fmt.Sprintf("trace-seed-%02d", i%8),
+			SpanID:       fmt.Sprintf("span-seed-%02d", i),
+			SessionID:    "sess-seed",
+			AgentID:      "agent-seed",
+			Client:       "agy",
+			Repo:         "snissn/treedb-repo-mcp",
+			OpName:       "execute_tool",
+			ToolName:     "search_code",
+			Status:       "ok",
+			StartNs:      base.Add(time.Duration(i) * time.Millisecond).UnixNano(),
+			DurationMs:   12,
+			InputTokens:  100,
+			OutputTokens: 50,
+		})
+	}
+	if _, err := ts.WriteSpans(ctx, seed); err != nil {
+		t.Fatalf("seed WriteSpans: %v", err)
+	}
+	if err := ts.SyncDurable(); err != nil {
+		t.Fatalf("seed SyncDurable: %v", err)
+	}
+
+	queue := traces.NewIngestQueue(ts, traces.IngestQueueOptions{
+		Capacity:      2048,
+		BatchSize:     16,
+		FlushInterval: 5 * time.Millisecond,
+	})
+
+	const (
+		directWriters = 4
+		queueWriters  = 2
+		queryWorkers  = 2
+		batchesPerWkr = 16
+		spansPerBatch = 4
+	)
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	reportErr := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+	}
+
+	stopCompactor := make(chan struct{})
+	var compactorWG sync.WaitGroup
+	compactorWG.Add(1)
+	go func() {
+		defer compactorWG.Done()
+		for {
+			select {
+			case <-stopCompactor:
+				return
+			default:
+				if _, err := ts.CompactIfNeeded(ctx); err != nil {
+					reportErr(fmt.Errorf("CompactIfNeeded: %w", err))
+					return
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+	}()
+
+	// Direct WriteSpans goroutines.
+	for w := 0; w < directWriters; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for b := 0; b < batchesPerWkr; b++ {
+				batch := make([]traces.SpanRecord, 0, spansPerBatch)
+				for s := 0; s < spansPerBatch; s++ {
+					batch = append(batch, traces.SpanRecord{
+						TraceID:      fmt.Sprintf("trace-dw%d-b%d", worker, b),
+						SpanID:       fmt.Sprintf("span-%d", s),
+						SessionID:    fmt.Sprintf("sess-dw-%d", worker),
+						AgentID:      fmt.Sprintf("agent-dw-%d", worker),
+						Client:       "agy",
+						Repo:         "snissn/treedb-repo-mcp",
+						OpName:       "execute_tool",
+						ToolName:     "search_code",
+						Status:       "ok",
+						StartNs:      base.Add(time.Duration(1000+worker*1000+b*10+s) * time.Microsecond).UnixNano(),
+						DurationMs:   7,
+						InputTokens:  10,
+						OutputTokens: 5,
+					})
+				}
+				res, err := ts.WriteSpans(ctx, batch)
+				if err != nil {
+					reportErr(fmt.Errorf("direct writer %d batch %d: %w", worker, b, err))
+					return
+				}
+				if res.Accepted != spansPerBatch {
+					reportErr(fmt.Errorf("direct writer %d batch %d: accepted=%d want=%d", worker, b, res.Accepted, spansPerBatch))
+					return
+				}
+			}
+		}(w)
+	}
+
+	// Async IngestQueue producer goroutines.
+	for w := 0; w < queueWriters; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for b := 0; b < batchesPerWkr; b++ {
+				batch := make([]traces.SpanRecord, 0, spansPerBatch)
+				for s := 0; s < spansPerBatch; s++ {
+					batch = append(batch, traces.SpanRecord{
+						TraceID:      fmt.Sprintf("trace-qw%d-b%d", worker, b),
+						SpanID:       fmt.Sprintf("span-%d", s),
+						SessionID:    fmt.Sprintf("sess-qw-%d", worker),
+						AgentID:      fmt.Sprintf("agent-qw-%d", worker),
+						Client:       "agy",
+						Repo:         "snissn/treedb-repo-mcp",
+						OpName:       "execute_tool",
+						ToolName:     "find_symbol",
+						Status:       "ok",
+						StartNs:      base.Add(time.Duration(50000+worker*1000+b*10+s) * time.Microsecond).UnixNano(),
+						DurationMs:   9,
+						InputTokens:  20,
+						OutputTokens: 8,
+					})
+				}
+				if _, _, err := queue.Enqueue(batch); err != nil {
+					reportErr(fmt.Errorf("queue writer %d batch %d: %w", worker, b, err))
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}(w)
+	}
+
+	// Concurrent query & rollup reader goroutines.
+	for r := 0; r < queryWorkers; r++ {
+		wg.Add(1)
+		go func(reader int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				if _, err := ts.ListTraces(ctx, traces.ListTracesQuery{Limit: 10}); err != nil {
+					reportErr(fmt.Errorf("reader %d ListTraces iter %d: %w", reader, i, err))
+					return
+				}
+				if _, err := ts.ComputeRollups(ctx, traces.RollupQuery{
+					SinceNs: base.Add(-time.Hour).UnixNano(),
+					UntilNs: base.Add(time.Hour).UnixNano(),
+				}); err != nil {
+					reportErr(fmt.Errorf("reader %d ComputeRollups iter %d: %w", reader, i, err))
+					return
+				}
+				if _, _, err := ts.GetSpan(ctx, "trace-seed-00", "span-seed-00"); err != nil {
+					reportErr(fmt.Errorf("reader %d GetSpan iter %d: %w", reader, i, err))
+					return
+				}
+			}
+		}(r)
+	}
+
+	wg.Wait()
+	if err := queue.Shutdown(ctx); err != nil {
+		reportErr(fmt.Errorf("queue Shutdown: %w", err))
+	}
+	close(stopCompactor)
+	compactorWG.Wait()
+
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	qStats := queue.Stats()
+	if qStats.FailedSpans != 0 || qStats.DroppedSpans != 0 {
+		t.Fatalf("unexpected ingest queue failures/drops: %+v", qStats)
+	}
+	wantQueueFlushed := int64(queueWriters * batchesPerWkr * spansPerBatch)
+	if qStats.FlushedSpans != wantQueueFlushed {
+		t.Fatalf("queue FlushedSpans=%d, want %d (stats=%+v)", qStats.FlushedSpans, wantQueueFlushed, qStats)
+	}
+}

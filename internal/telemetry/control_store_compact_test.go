@@ -722,6 +722,7 @@ func TestControlStore_CompactIfNeeded_SettlesRetiringFallbackLeafGeneration(t *t
 	opts.BackgroundCheckpointIdleDuration = -1
 	opts.BackgroundIndexVacuumInterval = -1
 	opts.DisableBackgroundPrune = true
+	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 	opts.ValueLog.Generational.LeafSegmentTargetBytes = 8 << 10
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1") // the test advances maintenance explicitly
 	backend, closeDB, err := treedb.OpenBackendWithCachedLeafLog(opts)

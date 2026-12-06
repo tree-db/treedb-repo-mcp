@@ -625,10 +625,10 @@ func TestTraceQuery_BackfillsLegacyMissingStartNsDesc(t *testing.T) {
 		`{"trace_id":"tr-legacy-2","span_id":"sp-legacy-2","agent_id":"agent-legacy","repo":"snissn/repo-b","op_name":"tool.call","status":"error","error_type":"timeout","error_message":"legacy timeout","start_ns":%d,"duration_ms":250,"input_tokens":300,"output_tokens":75}`,
 		t2,
 	)
-	if _, err := doccodec.InsertJSON(ts.spansCol, SpanKey("tr-legacy-1", "sp-legacy-1"), []byte(legacyDoc1)); err != nil {
+	if _, err := doccodec.InsertJSON(ts.spansCollection(), SpanKey("tr-legacy-1", "sp-legacy-1"), []byte(legacyDoc1)); err != nil {
 		t.Fatalf("InsertJSON legacy 1: %v", err)
 	}
-	if _, err := doccodec.InsertJSON(ts.spansCol, SpanKey("tr-legacy-2", "sp-legacy-2"), []byte(legacyDoc2)); err != nil {
+	if _, err := doccodec.InsertJSON(ts.spansCollection(), SpanKey("tr-legacy-2", "sp-legacy-2"), []byte(legacyDoc2)); err != nil {
 		t.Fatalf("InsertJSON legacy 2: %v", err)
 	}
 	if err := ts.Close(); err != nil {

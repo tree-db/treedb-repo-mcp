@@ -39,12 +39,17 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed || s.spansCol == nil {
+	col := s.spansCollection()
+	if s.closed || col == nil {
 		return res, nil
 	}
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	col = s.spansCollection()
+	if col == nil {
+		return res, nil
+	}
 
 	bypassCtx := s.rlsBypassContext(ctx)
 	metaCutoff := int64(0)
@@ -53,7 +58,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 		var expiredIDs [][]byte
 		var err error
 		if s.opts.EnableEngineRLS {
-			idSet, evalErr := s.spansCol.EvaluateIndexPredicate(bypassCtx, collections.IndexedScalarPredicate{
+			idSet, evalErr := col.EvaluateIndexPredicate(bypassCtx, collections.IndexedScalarPredicate{
 				IndexName: "start_ns",
 				Op:        collections.IndexedPredicateRange,
 				Lower:     collections.IndexRangeBound{Unbounded: true},
@@ -62,7 +67,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 			expiredIDs = idSet.IDs
 			err = evalErr
 		} else {
-			expiredIDs, _, err = s.spansCol.FindByIndexRange("start_ns", collections.IndexRangeOptions{
+			expiredIDs, _, err = col.FindByIndexRange("start_ns", collections.IndexRangeOptions{
 				Lower: collections.IndexRangeBound{Unbounded: true},
 				Upper: collections.IndexRangeBound{Value: metaCutoff, Inclusive: false},
 			})
@@ -78,9 +83,9 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 			end := min(off+delChunk, len(expiredIDs))
 			var n int
 			if s.opts.EnableEngineRLS {
-				n, err = s.spansCol.DeleteBatchContext(bypassCtx, expiredIDs[off:end])
+				n, err = col.DeleteBatchContext(bypassCtx, expiredIDs[off:end])
 			} else {
-				n, err = s.spansCol.DeleteBatch(expiredIDs[off:end])
+				n, err = col.DeleteBatch(expiredIDs[off:end])
 			}
 			if err != nil {
 				return res, fmt.Errorf("traces: prune tier-2 delete: %w", err)
@@ -102,7 +107,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 			var candidateIDs [][]byte
 			var err error
 			if s.opts.EnableEngineRLS {
-				idSet, evalErr := s.spansCol.EvaluateIndexPredicate(bypassCtx, collections.IndexedScalarPredicate{
+				idSet, evalErr := col.EvaluateIndexPredicate(bypassCtx, collections.IndexedScalarPredicate{
 					IndexName: "start_ns",
 					Op:        collections.IndexedPredicateRange,
 					Lower:     lower,
@@ -111,7 +116,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 				candidateIDs = idSet.IDs
 				err = evalErr
 			} else {
-				candidateIDs, _, err = s.spansCol.FindByIndexRange("start_ns", collections.IndexRangeOptions{
+				candidateIDs, _, err = col.FindByIndexRange("start_ns", collections.IndexRangeOptions{
 					Lower: lower,
 					Upper: collections.IndexRangeBound{Value: payloadCutoff, Inclusive: false},
 				})
@@ -120,7 +125,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 				return res, fmt.Errorf("traces: prune tier-1 scan: %w", err)
 			}
 			if len(candidateIDs) > 0 {
-				reader, err := doccodec.NewReader(s.spansCol)
+				reader, err := doccodec.NewReader(col)
 				if err != nil {
 					return res, err
 				}
@@ -133,7 +138,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					if len(updIDs) == 0 {
 						return nil
 					}
-					if err := doccodec.UpdateBatchJSONContext(bypassCtx, s.spansCol, updIDs, updDocs); err != nil {
+					if err := doccodec.UpdateBatchJSONContext(bypassCtx, col, updIDs, updDocs); err != nil {
 						return fmt.Errorf("traces: prune tier-1 update: %w", err)
 					}
 					s.pruneMutationGen.Add(1)
@@ -292,17 +297,21 @@ func (s *TraceStore) CompactColumnParts(ctx context.Context) (collections.Column
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed || !s.columnarEnabled || s.spansCol == nil {
+	if s.closed || !s.columnarEnabled || s.spansCollection() == nil {
 		return stats, nil
 	}
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	col := s.spansCollection()
+	if col == nil {
+		return stats, nil
+	}
 	if err := s.syncDurable(); err != nil {
 		return stats, err
 	}
 	var err error
-	stats, err = s.spansCol.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{
+	stats, err = col.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{
 		MergeInsertOnlyParts: true,
 		TargetMergedPartRows: 16384,
 	})
@@ -417,7 +426,7 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 			recheckPlan, leafGCErr = s.settleRetiringLeafGenerationsLocked(ctx, &compactRes.Storage)
 			if reopened, rErr := s.manager.OpenCollection(ColSpans); rErr == nil && reopened != nil {
 				s.applyEngineRLSPolicy(reopened)
-				s.spansCol = reopened
+				s.setSpansCollection(reopened)
 			}
 		}
 		s.syncMu.Unlock()

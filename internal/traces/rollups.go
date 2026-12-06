@@ -188,7 +188,8 @@ func (s *TraceStore) isSelectiveEqualityFilter(ctx context.Context, f spanScanFi
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed || s.spansCol == nil {
+	col := s.spansCollection()
+	if s.closed || col == nil {
 		return false
 	}
 	rlsCtx := s.rlsScopeContext(ctx, f.scope)
@@ -197,7 +198,7 @@ func (s *TraceStore) isSelectiveEqualityFilter(ctx context.Context, f spanScanFi
 			return false
 		}
 		if s.opts.EnableEngineRLS {
-			qRes, err := s.spansCol.QueryRowsWithIndexes(rlsCtx, collections.IndexedRowQueryRequest{
+			qRes, err := col.QueryRowsWithIndexes(rlsCtx, collections.IndexedRowQueryRequest{
 				Predicates: []collections.IndexedScalarPredicate{{
 					IndexName: probes[i].index,
 					Op:        collections.IndexedPredicateEq,
@@ -210,7 +211,7 @@ func (s *TraceStore) isSelectiveEqualityFilter(ctx context.Context, f spanScanFi
 			}
 			continue
 		}
-		_, more, err := s.spansCol.FindByIndexValueLimit(probes[i].index, probes[i].val, threshold)
+		_, more, err := col.FindByIndexValueLimit(probes[i].index, probes[i].val, threshold)
 		if err == nil && !more {
 			return true
 		}
@@ -263,11 +264,28 @@ type columnarRollupWorkerAcc struct {
 }
 
 func (s *TraceStore) computeRollupsColumnar(ctx context.Context, f spanScanFilter) (TraceRollups, bool, error) {
+	for attempt := 0; attempt < 6; attempt++ {
+		res, fallback, err := s.computeRollupsColumnarOnce(ctx, f)
+		if err != nil && isRetriableReadSpanErr(err) && attempt < 5 {
+			select {
+			case <-ctx.Done():
+				return res, false, ctx.Err()
+			case <-time.After(writeSpanRetryBackoff(attempt)):
+			}
+			continue
+		}
+		return res, fallback, err
+	}
+	return TraceRollups{TopErrors: []ErrorGroup{}}, false, nil
+}
+
+func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanFilter) (TraceRollups, bool, error) {
 	res := TraceRollups{TopErrors: []ErrorGroup{}}
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed || s.spansCol == nil {
+	col := s.spansCollection()
+	if s.closed || col == nil {
 		return res, false, errors.New("traces: store is closed")
 	}
 	if f.sinceNs > 0 && f.untilNs > 0 && f.sinceNs > f.untilNs {
@@ -434,7 +452,7 @@ func (s *TraceStore) computeRollupsColumnar(ctx context.Context, f spanScanFilte
 	}
 
 	rlsCtx := s.rlsScopeContext(ctx, f.scope)
-	_, err := s.spansCol.ScanProjectedColumnsParallel(rlsCtx, colNames, collections.ColumnarBatchScanOptions{
+	_, err := col.ScanProjectedColumnsParallel(rlsCtx, colNames, collections.ColumnarBatchScanOptions{
 		Workers:        workers,
 		ZonePredicates: zonePreds,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -696,7 +714,7 @@ func (s *TraceStore) computeRollupsColumnar(ctx context.Context, f spanScanFilte
 		var rawBuf, scratch []byte
 		if needSampleMsg {
 			var rErr error
-			reader, rErr = doccodec.NewReader(s.spansCol)
+			reader, rErr = doccodec.NewReader(col)
 			if rErr != nil {
 				return res, false, rErr
 			}

@@ -37,6 +37,7 @@ const (
 var (
 	registerSemOverlapProvidersOnce sync.Once
 	semOverlapDetCalls              atomic.Int64
+	semOverlapRunSeq                atomic.Int64
 
 	contendedMu      sync.Mutex
 	contendedEntered chan struct{}
@@ -360,7 +361,7 @@ func TestSemanticOverlapAgentLeaseAndRegisterTurnStandalone(t *testing.T) {
 		"repo":       "snissn/demo",
 		"agent_id":   "agent-gamma",
 		"session_id": "session-gamma",
-		"summary":    "Debugging TreeDB WAL compaction recovery bug",
+		"summary":    fmt.Sprintf("Debugging TreeDB WAL compaction recovery bug #%d", semOverlapRunSeq.Add(1)),
 		"ttl_sec":    600,
 	})
 	if isErr {
@@ -1039,7 +1040,7 @@ func TestSemanticOverlapFailsOpenWhileEmbedQuerySlotContended(t *testing.T) {
 	defer slowCancel()
 	slowDone := make(chan error, 1)
 	go func() {
-		_, err := st.EmbedQuery(slowCtx, "hold-query-slot-concurrent-search")
+		_, err := st.EmbedQuery(slowCtx, fmt.Sprintf("hold-query-slot-concurrent-search-%d", semOverlapRunSeq.Add(1)))
 		slowDone <- err
 	}()
 	select {

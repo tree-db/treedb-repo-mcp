@@ -167,7 +167,7 @@ func TestTraceStore_EngineRLS_EndToEndDefenseInDepth(t *testing.T) {
 			}
 
 			// Direct unauthenticated collection access must fail closed at the TreeDB engine boundary.
-			if _, err := ts.spansCol.Get(SpanKey("tr-a", "sp-a1")); !errors.Is(err, collections.ErrRLSMissingPrincipal) {
+			if _, err := ts.spansCollection().Get(SpanKey("tr-a", "sp-a1")); !errors.Is(err, collections.ErrRLSMissingPrincipal) {
 				t.Fatalf("direct unauthenticated spansCol.Get err=%v, want ErrRLSMissingPrincipal", err)
 			}
 

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -184,10 +185,17 @@ func unescapeKeyToken(s string) string {
 	return string(out)
 }
 
+const maxNativeReadRetryAttempts = 8
+
+func nativeReadRetryBackoff(attempt int) time.Duration {
+	return time.Duration(1<<min(attempt, 4)) * time.Millisecond
+}
+
 func getIntoWithRetry(col *collections.Collection, id []byte) ([]byte, bool, error) {
-	for attempt := 0; attempt < 4; attempt++ {
+	for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
 		doc, found, err := col.GetInto(id, nil)
-		if err != nil && isTransientNativeScanErr(err) && attempt < 3 {
+		if err != nil && isTransientNativeScanErr(err) && attempt+1 < maxNativeReadRetryAttempts {
+			time.Sleep(nativeReadRetryBackoff(attempt))
 			continue
 		}
 		return doc, found, err
@@ -975,7 +983,7 @@ func (v *NativeGraphView) scanCallerPartition(
 	copy(afterID, prefix)
 	afterID[len(afterID)-1] = nativeCGSepPrev
 
-	for attempt := 0; attempt < 4; attempt++ {
+	for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
 		cont := true
 		yielded := false
 		_, err := v.col.ScanDocumentsAfterFunc(afterID, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
@@ -1002,7 +1010,8 @@ func (v *NativeGraphView) scanCallerPartition(
 			}
 			return true, nil
 		})
-		if err != nil && !yielded && isTransientNativeScanErr(err) && attempt < 3 {
+		if err != nil && !yielded && isTransientNativeScanErr(err) && attempt+1 < maxNativeReadRetryAttempts {
+			time.Sleep(nativeReadRetryBackoff(attempt))
 			continue
 		}
 		return cont, err
@@ -1030,7 +1039,7 @@ func (v *NativeGraphView) ScanCallees(
 	copy(afterID, prefix)
 	afterID[len(afterID)-1] = nativeCGSepPrev
 
-	for attempt := 0; attempt < 4; attempt++ {
+	for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
 		yielded := false
 		_, err := v.col.ScanDocumentsAfterFunc(afterID, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
 			if !bytes.HasPrefix(rec.ID, prefix) {
@@ -1055,7 +1064,8 @@ func (v *NativeGraphView) ScanCallees(
 			}
 			return true, nil
 		})
-		if err != nil && !yielded && isTransientNativeScanErr(err) && attempt < 3 {
+		if err != nil && !yielded && isTransientNativeScanErr(err) && attempt+1 < maxNativeReadRetryAttempts {
+			time.Sleep(nativeReadRetryBackoff(attempt))
 			continue
 		}
 		return err
