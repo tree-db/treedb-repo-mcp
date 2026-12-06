@@ -56,8 +56,8 @@ github.com/snissn/compress v1.20.5-snissn.0 h1:SyadTyaSrv1teaPPXV5RTfLhWAOgNOBBJ
 github.com/snissn/compress v1.20.5-snissn.0/go.mod h1:qbcu2XBEGHihRAbYobiyRNy6dtTrvoyrMWfhLl3l4Kk=
 github.com/snissn/go-crc32-asm v0.0.0-20261024205709-cf438531a0f2 h1:jIsbmddbkhwZ1X8RTKLzquYLrwZ7bWLJWzwv9nTl8kk=
 github.com/snissn/go-crc32-asm v0.0.0-20261024205709-cf438531a0f2/go.mod h1:PDwKLbWpRDAN2IPbK9PxIgSx0YdwQaSOLWObRawQJ58=
-github.com/snissn/gomap v0.6.2-0.20261206012600-949cb53644da h1:HAcAwSJErZdxULpJ3ZNzwrwScMLkNugJeAow0M6FTgI=
-github.com/snissn/gomap v0.6.2-0.20261206012600-949cb53644da/go.mod h1:G4zEo6utQFSh6ZoQtAYw8V7Vu1yDDZmo629+2miH+Qo=
+github.com/snissn/gomap v0.6.2-0.20261206041310-4baa97d44a18 h1:l3rN4yTj19Sl4zGkriVKOv0OPrgk+E5cJ6+q4uV2zhM=
+github.com/snissn/gomap v0.6.2-0.20261206041310-4baa97d44a18/go.mod h1:G4zEo6utQFSh6ZoQtAYw8V7Vu1yDDZmo629+2miH+Qo=
 github.com/snissn/lz4/v4 v4.1.36-snissn.0 h1:3dfUAGALcxOfkuNViMQ+cvKLD6y/ZziUfrb0RFKt4hg=
 github.com/snissn/lz4/v4 v4.1.36-snissn.0/go.mod h1:YyJdzeAlL7XPekgz1gIyBZeMTkA/ummbaOG7zB+FFg0=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
