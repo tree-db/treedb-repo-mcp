@@ -217,8 +217,9 @@ type Daemon struct {
 	warmupWG     sync.WaitGroup
 	warmupFn     func(context.Context, *store.Store) error
 
-	gitPollMu sync.Mutex
-	syncMu    sync.Mutex
+	gitPollMu   sync.Mutex
+	syncMu      sync.Mutex
+	maintainSem chan struct{}
 
 	stateMu               sync.Mutex
 	startedAt             time.Time
@@ -232,6 +233,7 @@ type Daemon struct {
 	repoChangesApplied    int64
 	dirtyWrites           bool
 	writeGen              uint64
+	maintainedWriteGen    uint64
 	storageGen            uint64
 	initialSyncing        bool
 	lastGitPoll           time.Time
@@ -259,6 +261,10 @@ type Options struct {
 	GitHubClient    *ingest.GitHubClient
 	Logf            func(format string, args ...any)
 	DisableTracesDB bool
+	// MaintainSem optionally limits concurrent maintenance/compaction across
+	// multiple Daemon instances in a MultiDaemon process. Lock order is always
+	// maintainSem -> syncMu -> stateMu.
+	MaintainSem chan struct{}
 }
 
 func githubSyncAllowedForConfig(cfg config.Config) bool {
@@ -313,11 +319,43 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 		ghClient:       ghClient,
 		logf:           logf,
 		syncRepoFn:     ingest.SyncRepo,
+		maintainSem:    opts.MaintainSem,
 		reopenCooldown: defaultReopenCooldown,
 		nowFn:          time.Now,
 		openStoreFn:    openDaemonStore,
 		startedAt:      time.Now().UTC(),
 	}, nil
+}
+
+// MarkDirtyWrites records that the repo store received a write and needs
+// background maintenance on the next maintenance tick.
+func (d *Daemon) MarkDirtyWrites() {
+	if d == nil {
+		return
+	}
+	d.stateMu.Lock()
+	d.dirtyWrites = true
+	d.writeGen++
+	d.storageGen++
+	d.stateMu.Unlock()
+}
+
+// acquireMaintainSlot acquires a token from d.maintainSem (if configured).
+// Callers MUST NOT hold d.syncMu when calling acquireMaintainSlot to preserve
+// the global lock order maintainSem -> syncMu -> stateMu.
+func (d *Daemon) acquireMaintainSlot(ctx context.Context) (func(), bool) {
+	if d == nil || d.maintainSem == nil {
+		return func() {}, true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case d.maintainSem <- struct{}{}:
+		return func() { <-d.maintainSem }, true
+	case <-ctx.Done():
+		return nil, false
+	}
 }
 
 func (d *Daemon) runtimeSnapshot() *daemonRuntime {
@@ -804,59 +842,76 @@ func (d *Daemon) triggerSync(ctx context.Context, doRepo, doGitHub, doMaintain, 
 		return res, nil
 	}
 
-	d.syncMu.Lock()
-	defer d.syncMu.Unlock()
-
-	if doRepo {
-		stats, err := d.syncRepoLocked(ctx)
-		if err != nil {
-			res.Errors = append(res.Errors, fmt.Sprintf("repo sync: %v", err))
-		} else {
-			res.Repo = &stats
-		}
-	}
-	if doGitHub && d.githubSyncAllowed() {
-		if d.ghClient == nil {
-			c, err := ingest.NewGitHubClient("")
+	if doRepo || doGitHub {
+		d.syncMu.Lock()
+		if doRepo {
+			stats, err := d.syncRepoLocked(ctx)
 			if err != nil {
-				d.setGitHubSyncResult(err, false)
-				res.Errors = append(res.Errors, fmt.Sprintf("github client: %v", err))
+				res.Errors = append(res.Errors, fmt.Sprintf("repo sync: %v", err))
 			} else {
-				c.Logf = d.logf
-				d.ghClient = c
+				res.Repo = &stats
 			}
 		}
-		if d.ghClient != nil {
-			var stats ingest.GitHubSyncStats
-			err := d.runStoreWriteLocked(ctx, func(st *store.Store) error {
-				var sErr error
-				stats, sErr = d.syncGitHub(ctx, st, d.ghClient, false, ingest.GitHubSyncOptions{})
-				return sErr
-			})
-			if err != nil {
-				d.setGitHubSyncResult(err, false)
-				res.Errors = append(res.Errors, fmt.Sprintf("github sync: %v", err))
-			} else {
-				changed := stats.IssuesFetched > 0 || stats.PRsFetched > 0 || stats.CommentsFetched > 0
-				d.setGitHubSyncResult(nil, changed)
-				res.GitHub = &stats
+		if doGitHub && d.githubSyncAllowed() {
+			if d.ghClient == nil {
+				c, err := ingest.NewGitHubClient("")
+				if err != nil {
+					d.setGitHubSyncResult(err, false)
+					res.Errors = append(res.Errors, fmt.Sprintf("github client: %v", err))
+				} else {
+					c.Logf = d.logf
+					d.ghClient = c
+				}
+			}
+			if d.ghClient != nil {
+				var stats ingest.GitHubSyncStats
+				err := d.runStoreWriteLocked(ctx, func(st *store.Store) error {
+					var sErr error
+					stats, sErr = d.syncGitHub(ctx, st, d.ghClient, false, ingest.GitHubSyncOptions{})
+					return sErr
+				})
+				if err != nil {
+					d.setGitHubSyncResult(err, false)
+					res.Errors = append(res.Errors, fmt.Sprintf("github sync: %v", err))
+				} else {
+					changed := stats.IssuesFetched > 0 || stats.PRsFetched > 0 || stats.CommentsFetched > 0
+					d.setGitHubSyncResult(nil, changed)
+					res.GitHub = &stats
+				}
 			}
 		}
+		d.syncMu.Unlock()
 	}
 	if doMaintain {
-		mStats, err := d.maintainLocked(ctx, true, true)
-		if err != nil {
-			d.stateMu.Lock()
-			d.storageGen++
-			d.stateMu.Unlock()
-			res.Errors = append(res.Errors, fmt.Sprintf("maintain: %v", err))
+		release, ok := d.acquireMaintainSlot(ctx)
+		if !ok {
+			res.Errors = append(res.Errors, fmt.Sprintf("maintain: %v", ctx.Err()))
 		} else {
+			d.syncMu.Lock()
 			d.stateMu.Lock()
-			d.lastMaintain = time.Now().UTC()
-			d.dirtyWrites = false
-			d.storageGen++
+			gen := d.writeGen
 			d.stateMu.Unlock()
-			res.Maintain = &mStats
+			mStats, err := d.maintainLocked(ctx, true, true)
+			d.syncMu.Unlock()
+			release()
+			if err != nil {
+				d.stateMu.Lock()
+				d.storageGen++
+				d.stateMu.Unlock()
+				res.Errors = append(res.Errors, fmt.Sprintf("maintain: %v", err))
+			} else {
+				now := d.now()
+				d.stateMu.Lock()
+				d.lastMaintain = now
+				d.lastIdleDebtCheck = now
+				d.maintainedWriteGen = gen
+				if d.writeGen == gen {
+					d.dirtyWrites = false
+				}
+				d.storageGen++
+				d.stateMu.Unlock()
+				res.Maintain = &mStats
+			}
 		}
 	}
 	if len(res.Errors) > 0 {
@@ -870,7 +925,6 @@ func (d *Daemon) triggerSync(ctx context.Context, doRepo, doGitHub, doMaintain, 
 // searchable in seconds before background GPU embedding backfill runs.
 func (d *Daemon) RunLexicalFirstSync(ctx context.Context) error {
 	d.syncMu.Lock()
-	defer d.syncMu.Unlock()
 
 	d.stateMu.Lock()
 	d.initialSyncing = true
@@ -895,7 +949,7 @@ func (d *Daemon) RunLexicalFirstSync(ctx context.Context) error {
 		d.setRepoSyncResult(err, false)
 		firstErr = fmt.Errorf("lexical repo sync: %w", err)
 	} else {
-		d.setRepoSyncResult(nil, stats.FilesIndexed > 0 || stats.FilesDeleted > 0)
+		d.setRepoSyncResult(nil, stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || stats.ChunksWritten > 0)
 	}
 
 	if d.githubSyncAllowed() {
@@ -927,12 +981,19 @@ func (d *Daemon) RunLexicalFirstSync(ctx context.Context) error {
 			}
 		}
 	}
+	d.syncMu.Unlock()
 
 	// Seal newly written text-v2 micro_posting_blocks immediately so Block-Max WAND
 	// lexical queries never hit bounded-candidate limits while waiting for GPU backfill.
 	// Store.Maintain skips vector rebuilds while EmbeddingPending(scope) is true.
-	if _, mErr := d.maintainLocked(ctx, true, false); mErr != nil && ctx.Err() == nil {
-		d.logf("[daemon] post-lexical-first maintain warning: %v", mErr)
+	if release, ok := d.acquireMaintainSlot(ctx); ok {
+		d.syncMu.Lock()
+		_, mErr := d.maintainLocked(ctx, true, false)
+		d.syncMu.Unlock()
+		release()
+		if mErr != nil && ctx.Err() == nil {
+			d.logf("[daemon] post-lexical-first maintain warning: %v", mErr)
+		}
 	}
 	return firstErr
 }
@@ -942,7 +1003,6 @@ func (d *Daemon) RunLexicalFirstSync(ctx context.Context) error {
 // indexes and run ColumnAssetGC to reclaim Stage 1 placeholders.
 func (d *Daemon) RunEmbeddingBackfill(ctx context.Context, progressFn func(done, total int)) error {
 	d.syncMu.Lock()
-	defer d.syncMu.Unlock()
 
 	var stats ingest.RepoSyncStats
 	err := d.runStoreWriteLocked(ctx, func(st *store.Store) error {
@@ -955,15 +1015,17 @@ func (d *Daemon) RunEmbeddingBackfill(ctx context.Context, progressFn func(done,
 		return sErr
 	})
 	if err != nil {
+		d.syncMu.Unlock()
 		d.setRepoSyncResult(err, false)
 		return fmt.Errorf("repo embedding backfill: %w", err)
 	}
-	d.setRepoSyncResult(nil, stats.FilesIndexed > 0 || stats.FilesDeleted > 0)
+	d.setRepoSyncResult(nil, stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || stats.ChunksWritten > 0)
 
 	if d.githubSyncAllowed() {
 		if d.ghClient == nil {
 			c, cErr := ingest.NewGitHubClient("")
 			if cErr != nil {
+				d.syncMu.Unlock()
 				d.setGitHubSyncResult(cErr, false)
 				return fmt.Errorf("github client for backfill: %w", cErr)
 			}
@@ -979,18 +1041,36 @@ func (d *Daemon) RunEmbeddingBackfill(ctx context.Context, progressFn func(done,
 			return sErr
 		})
 		if gErr != nil {
+			d.syncMu.Unlock()
 			d.setGitHubSyncResult(gErr, false)
 			return fmt.Errorf("github embedding backfill: %w", gErr)
 		}
 		d.setGitHubSyncResult(nil, gStats.IssuesFetched > 0 || gStats.PRsFetched > 0 || gStats.CommentsFetched > 0)
 	}
+	d.syncMu.Unlock()
 
-	if _, err := d.maintainLocked(ctx, true, true); err != nil {
-		return fmt.Errorf("post-backfill maintain: %w", err)
+	release, ok := d.acquireMaintainSlot(ctx)
+	if !ok {
+		return fmt.Errorf("post-backfill maintain: %w", ctx.Err())
 	}
+	d.syncMu.Lock()
 	d.stateMu.Lock()
-	d.lastMaintain = time.Now().UTC()
-	d.dirtyWrites = false
+	gen := d.writeGen
+	d.stateMu.Unlock()
+	_, mErr := d.maintainLocked(ctx, true, true)
+	d.syncMu.Unlock()
+	release()
+	if mErr != nil {
+		return fmt.Errorf("post-backfill maintain: %w", mErr)
+	}
+	now := d.now()
+	d.stateMu.Lock()
+	d.lastMaintain = now
+	d.lastIdleDebtCheck = now
+	d.maintainedWriteGen = gen
+	if d.writeGen == gen {
+		d.dirtyWrites = false
+	}
 	d.storageGen++
 	d.stateMu.Unlock()
 	d.startVectorWarmup(ctx)
@@ -1392,8 +1472,9 @@ func (d *Daemon) runMaintainLoop(ctx context.Context) {
 
 func (d *Daemon) runMaintenance(ctx context.Context) {
 	d.stateMu.Lock()
-	dirty := d.dirtyWrites
+	dirty := d.dirtyWrites || d.writeGen != d.maintainedWriteGen
 	gen := d.writeGen
+	hasMaintained := !d.lastMaintain.IsZero()
 	d.stateMu.Unlock()
 	if !dirty {
 		if d.storeNeedsReopen.Load() {
@@ -1404,10 +1485,19 @@ func (d *Daemon) runMaintenance(ctx context.Context) {
 				d.logf("[daemon] maintain store reopen error: %v", err)
 			}
 		}
-		if !d.shouldRunIdleDebtMaintenance(ctx) {
+		// Skip maintenance completely when 0 writes have occurred since the last
+		// successful maintenance. On a freshly started daemon (hasMaintained==false),
+		// allow a one-time idle storage debt check for pre-existing debt on disk.
+		if hasMaintained || !d.shouldRunIdleDebtMaintenance(ctx) {
 			return
 		}
 	}
+	release, ok := d.acquireMaintainSlot(ctx)
+	if !ok {
+		return
+	}
+	defer release()
+
 	d.syncMu.Lock()
 	mStats, err := d.maintainLocked(ctx, false, true)
 	d.syncMu.Unlock()
@@ -1420,8 +1510,11 @@ func (d *Daemon) runMaintenance(ctx context.Context) {
 		}
 		return
 	}
+	now := d.now()
 	d.stateMu.Lock()
-	d.lastMaintain = time.Now().UTC()
+	d.lastMaintain = now
+	d.lastIdleDebtCheck = now
+	d.maintainedWriteGen = gen
 	d.storageGen++
 	if d.writeGen == gen {
 		d.dirtyWrites = false

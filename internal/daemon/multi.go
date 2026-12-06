@@ -110,6 +110,7 @@ type RegisterRepoRequest struct {
 	PDFOCRMaxPages    int      `json:"pdf_ocr_max_pages,omitempty"`
 	PDFOCRTimeout     string   `json:"pdf_ocr_timeout,omitempty"`
 	Pinned            bool     `json:"pinned,omitempty"`
+	SyncGitHub        *bool    `json:"sync_github,omitempty"`
 	DisableGitHub     *bool    `json:"disable_github,omitempty"`
 	AddedBy           string   `json:"added_by,omitempty"`
 	WaitLexicalSec    int      `json:"wait_lexical_sec,omitempty"`
@@ -128,6 +129,7 @@ type RegisterRepoResult struct {
 	RepoDir              string   `json:"repo_dir"`
 	DataDir              string   `json:"data_dir"`
 	Pinned               bool     `json:"pinned"`
+	SyncGitHub           bool     `json:"sync_github"`
 	AutoManaged          bool     `json:"auto_managed"`
 	AlreadyMounted       bool     `json:"already_mounted,omitempty"`
 	HydratedFromSnapshot bool     `json:"hydrated_from_snapshot,omitempty"`
@@ -323,9 +325,61 @@ type MountedRepo struct {
 	AddedBy     string
 	EmbedStatus BackfillStatus
 
-	mu     *sync.RWMutex
-	cancel context.CancelFunc
-	wait   func()
+	mu         *sync.RWMutex
+	lifeMu     sync.Mutex
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
+	cancel     context.CancelFunc
+	wait       func()
+}
+
+func (mr *MountedRepo) repoContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	childCtx, cancel := context.WithCancel(parent)
+	if mr == nil {
+		return childCtx, cancel
+	}
+	mr.lifeMu.Lock()
+	lifeCtx := mr.lifeCtx
+	mr.lifeMu.Unlock()
+	if lifeCtx == nil {
+		return childCtx, cancel
+	}
+	stop := context.AfterFunc(lifeCtx, cancel)
+	return childCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (mr *MountedRepo) cancelLifecycle() {
+	if mr == nil {
+		return
+	}
+	mr.lifeMu.Lock()
+	lifeCancel := mr.lifeCancel
+	bgCancel := mr.cancel
+	mr.lifeMu.Unlock()
+	if lifeCancel != nil {
+		lifeCancel()
+	}
+	if bgCancel != nil {
+		bgCancel()
+	}
+}
+
+func (mr *MountedRepo) waitBackground() {
+	if mr == nil {
+		return
+	}
+	mr.lifeMu.Lock()
+	wait := mr.wait
+	mr.lifeMu.Unlock()
+	if wait != nil {
+		wait()
+	}
 }
 
 // ActiveStore returns the live *store.Store for mr, delegating through
@@ -451,8 +505,9 @@ type MultiDaemon struct {
 	dashboardHandler http.Handler
 	httpBestEffort   bool
 
-	bgMu  sync.Mutex
-	bgCtx context.Context
+	bgMu        sync.Mutex
+	bgCtx       context.Context
+	maintainSem chan struct{}
 
 	backfillMu           sync.Mutex
 	backfillCh           chan string
@@ -508,6 +563,7 @@ func NewMultiWithRegistryOTLP(registryPath string, reg config.RegistryConfig, co
 		aliasToRepos:   make(map[string][]*MountedRepo),
 		registryPath:   strings.TrimSpace(registryPath),
 		regConfig:      reg,
+		maintainSem:    make(chan struct{}, reg.EffectiveMaxConcurrentMaintenance()),
 		backfillCh:     make(chan string, 128),
 		backfillQueued: make(map[string]bool),
 	}
@@ -694,7 +750,7 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 	repoLogf := func(format string, args ...any) {
 		m.logf("[%s] "+format, append([]any{name}, args...)...)
 	}
-	d, err := New(st, Options{GitHubClient: m.opts.GitHubClient, Logf: repoLogf})
+	d, err := New(st, Options{GitHubClient: m.opts.GitHubClient, Logf: repoLogf, MaintainSem: m.maintainSem})
 	if err != nil {
 		_ = st.Close()
 		return nil, fmt.Errorf("init daemon for %q: %w", name, err)
@@ -703,6 +759,7 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 	if addedAt.IsZero() {
 		addedAt = time.Now().UTC()
 	}
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	mr := &MountedRepo{
 		Name:        name,
 		Aliases:     normalizeMountedAliases(item.Aliases, name),
@@ -715,6 +772,8 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 		AddedAt:     addedAt,
 		AddedBy:     item.AddedBy,
 		mu:          &m.mu,
+		lifeCtx:     lifeCtx,
+		lifeCancel:  lifeCancel,
 	}
 	if !st.HasEmbedder() {
 		mr.EmbedStatus.SetState("disabled", "")
@@ -1053,9 +1112,11 @@ func (m *MultiDaemon) StartBackgroundSync(ctx context.Context) func() {
 
 	repos := m.Repos()
 	for _, r := range repos {
-		repoCtx, cancel := context.WithCancel(ctx)
+		repoCtx, cancel := r.repoContext(ctx)
+		r.lifeMu.Lock()
 		r.cancel = cancel
 		r.wait = r.Daemon.StartBackgroundSync(repoCtx)
+		r.lifeMu.Unlock()
 	}
 
 	var wg sync.WaitGroup
@@ -1071,12 +1132,8 @@ func (m *MultiDaemon) StartBackgroundSync(ctx context.Context) func() {
 
 	return func() {
 		for _, r := range m.Repos() {
-			if r.cancel != nil {
-				r.cancel()
-			}
-			if r.wait != nil {
-				r.wait()
-			}
+			r.cancelLifecycle()
+			r.waitBackground()
 		}
 		wg.Wait()
 	}
@@ -1096,18 +1153,24 @@ func (m *MultiDaemon) StartInitialSync(ctx context.Context) func() {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				repoCtx, cancel := mr.repoContext(ctx)
+				defer cancel()
 				mr.EmbedStatus.SetState("pending", "")
-				if err := mr.Daemon.RunLexicalFirstSync(ctx); err != nil && ctx.Err() == nil {
+				if err := mr.Daemon.RunLexicalFirstSync(repoCtx); err != nil && repoCtx.Err() == nil {
 					m.logf("[%s] startup lexical-first sync warning: %v", mr.Name, err)
 				}
-				m.enqueueBackfill(mr.Name)
+				if repoCtx.Err() == nil {
+					m.enqueueBackfill(mr.Name)
+				}
 			}()
 			continue
 		}
-		waitFn := mr.Daemon.StartInitialSync(ctx)
+		repoCtx, cancel := mr.repoContext(ctx)
+		waitFn := mr.Daemon.StartInitialSync(repoCtx)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer cancel()
 			if waitFn != nil {
 				waitFn()
 			}
@@ -1222,14 +1285,17 @@ func (m *MultiDaemon) runBackfillWorker(ctx context.Context) {
 					m.logf("[%s] starting background GPU embedding backfill", mr.Name)
 					mr.EmbedStatus.SetState("backfilling", "")
 					m.RecordEmbedBackfillStart(mr.Name, "code")
+					bfCtx, bfCancel := mr.repoContext(ctx)
 					var lastDone int
-					err := mr.Daemon.RunEmbeddingBackfill(ctx, func(done, total int) {
+					err := mr.Daemon.RunEmbeddingBackfill(bfCtx, func(done, total int) {
 						lastDone = done
 						mr.EmbedStatus.SetProgress(done, total)
 						m.RecordEmbedBackfillProgress(mr.Name, "code", done, total)
 					})
+					bfCanceled := bfCtx.Err() != nil
+					bfCancel()
 					if err != nil {
-						if ctx.Err() == nil {
+						if !bfCanceled {
 							m.logf("[%s] background GPU embedding backfill error: %v", mr.Name, err)
 							mr.EmbedStatus.SetState("error", err.Error())
 						}
@@ -1670,6 +1736,9 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	if err != nil {
 		return RegisterRepoResult{}, err
 	}
+	if req.SyncGitHub != nil && req.DisableGitHub != nil && *req.SyncGitHub == *req.DisableGitHub {
+		return RegisterRepoResult{}, errors.New("conflicting sync_github and disable_github values")
+	}
 	if req.MaxDocBytes < 0 {
 		return RegisterRepoResult{}, fmt.Errorf("max_doc_bytes must be >= 0, got %d", req.MaxDocBytes)
 	}
@@ -1827,6 +1896,7 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 			RepoDir:           existingCfg.RepoDir,
 			DataDir:           existingCfg.DataDir,
 			Pinned:            existing.IsPinned() || req.Pinned,
+			SyncGitHub:        githubSyncAllowedForConfig(existingCfg),
 			AutoManaged:       existing.AutoManaged,
 			AlreadyMounted:    true,
 			LexicalReady:      true,
@@ -1890,6 +1960,22 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	}
 	dataDir := filepath.Join(dataBase, safeSlug+"-db")
 
+	// Default unpinned dynamic repos to code-only (sync_github=false) unless
+	// the caller explicitly opts in via sync_github=true or disable_github=false.
+	// Pinned repos keep sync_github=true by default (inheriting repos.toml defaults).
+	var entryDisableGitHub *bool
+	switch {
+	case req.SyncGitHub != nil:
+		v := !*req.SyncGitHub
+		entryDisableGitHub = &v
+	case req.DisableGitHub != nil:
+		v := *req.DisableGitHub
+		entryDisableGitHub = &v
+	case !req.Pinned:
+		v := true
+		entryDisableGitHub = &v
+	}
+
 	now := time.Now().UTC()
 	entry := config.RepoEntry{
 		Name:        name,
@@ -1902,7 +1988,7 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		AddedAt:     now.Format(time.RFC3339),
 		AddedBy:     strings.TrimSpace(req.AddedBy),
 		RepoSettings: config.RepoSettings{
-			DisableGitHub:     req.DisableGitHub,
+			DisableGitHub:     entryDisableGitHub,
 			IncludeExtensions: reqExts,
 			SourceKind:        normSourceKind,
 			IndexPDFs:         req.IndexPDFs,
@@ -2002,9 +2088,11 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	repoCtx, cancel := context.WithCancel(parentCtx)
+	repoCtx, cancel := mr.repoContext(parentCtx)
+	mr.lifeMu.Lock()
 	mr.cancel = cancel
 	mr.wait = mr.Daemon.StartBackgroundSync(repoCtx)
+	mr.lifeMu.Unlock()
 
 	// Stage 1: fast lexical-first sync, waiting up to wait_lexical_sec (default 15s, max 60s).
 	waitSec := req.WaitLexicalSec
@@ -2075,6 +2163,7 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		RepoDir:              mrCfg.RepoDir,
 		DataDir:              mrCfg.DataDir,
 		Pinned:               mr.IsPinned(),
+		SyncGitHub:           githubSyncAllowedForConfig(mrCfg),
 		AutoManaged:          mr.AutoManaged,
 		HydratedFromSnapshot: hydratedFromSnapshot,
 		LexicalReady:         lexicalReady,
@@ -2136,12 +2225,18 @@ func (m *MultiDaemon) RemoveRepo(_ context.Context, name string, force, deleteDa
 	m.repos = kept
 	m.mu.Unlock()
 
-	if mr.cancel != nil {
-		mr.cancel()
-	}
-	if mr.wait != nil {
-		mr.wait()
-	}
+	// Cancel the repo's lifecycle context immediately BEFORE waiting for
+	// in-flight sync/backfill/maintenance goroutines to exit so removing a
+	// runaway repo aborts network/sync work promptly.
+	mr.cancelLifecycle()
+
+	lower := strings.ToLower(strings.TrimSpace(mr.Name))
+	m.backfillMu.Lock()
+	delete(m.backfillQueued, lower)
+	m.removeBackfillOrderLocked(mr.Name)
+	m.backfillMu.Unlock()
+
+	mr.waitBackground()
 	cfg := mr.ActiveConfig()
 	_ = mr.closeRuntime()
 

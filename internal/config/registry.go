@@ -117,9 +117,10 @@ type RegistryConfig struct {
 	DisableTracesDB      bool         `json:"disable_traces_db,omitempty"`
 	OTLPHTTP             bool         `json:"otlp_http,omitempty"`
 	AllowRepoAdmin       bool         `json:"allow_repo_admin,omitempty"`
-	RepoIdleTTL          string       `json:"repo_idle_ttl,omitempty"`
-	MaxManagedRepos      int          `json:"max_managed_repos,omitempty"`
-	LexicalFirstBackfill *bool        `json:"lexical_first_backfill,omitempty"`
+	RepoIdleTTL              string       `json:"repo_idle_ttl,omitempty"`
+	MaxManagedRepos          int          `json:"max_managed_repos,omitempty"`
+	MaxConcurrentMaintenance int          `json:"max_concurrent_maintenance,omitempty"`
+	LexicalFirstBackfill     *bool        `json:"lexical_first_backfill,omitempty"`
 	TLS                  *TLSConfig   `json:"tls,omitempty"`
 	Defaults             RepoSettings `json:"defaults,omitempty"`
 	Repos                []RepoEntry  `json:"repos"`
@@ -140,6 +141,15 @@ func (r RegistryConfig) EffectiveMaxManagedRepos() int {
 		return 24
 	}
 	return r.MaxManagedRepos
+}
+
+// EffectiveMaxConcurrentMaintenance returns the daemon-wide cap on concurrent
+// per-repo maintenance/compaction runs (default: 1).
+func (r RegistryConfig) EffectiveMaxConcurrentMaintenance() int {
+	if r.MaxConcurrentMaintenance <= 0 {
+		return 1
+	}
+	return r.MaxConcurrentMaintenance
 }
 
 // EffectiveRepoIdleTTL returns the parsed idle eviction TTL for unpinned auto-managed repos.
@@ -551,6 +561,8 @@ func decodeRegistryConfigJSON(raw []byte, reg *RegistryConfig) error {
 			reg.RepoIdleTTL, err = jsoncodec.String(val, dt, &scratch)
 		case "max_managed_repos":
 			reg.MaxManagedRepos, err = jsoncodec.Int(val, dt)
+		case "max_concurrent_maintenance":
+			reg.MaxConcurrentMaintenance, err = jsoncodec.Int(val, dt)
 		case "lexical_first_backfill":
 			reg.LexicalFirstBackfill, err = jsoncodec.BoolPtr(val, dt)
 		case "tls":
@@ -1266,6 +1278,12 @@ func setRootTOMLKey(reg *RegistryConfig, key, valRaw string) error {
 			return fmt.Errorf("max_managed_repos: %w", err)
 		}
 		reg.MaxManagedRepos = int(v)
+	case "max_concurrent_maintenance":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("max_concurrent_maintenance: %w", err)
+		}
+		reg.MaxConcurrentMaintenance = int(v)
 	case "lexical_first_backfill":
 		v, err := parseTOMLBool(valRaw)
 		if err != nil {
@@ -1803,6 +1821,9 @@ func FormatRegistryTOML(reg RegistryConfig) string {
 	}
 	if reg.MaxManagedRepos > 0 {
 		fmt.Fprintf(&b, "max_managed_repos = %d\n", reg.MaxManagedRepos)
+	}
+	if reg.MaxConcurrentMaintenance > 0 {
+		fmt.Fprintf(&b, "max_concurrent_maintenance = %d\n", reg.MaxConcurrentMaintenance)
 	}
 	if reg.LexicalFirstBackfill != nil {
 		fmt.Fprintf(&b, "lexical_first_backfill = %t\n", *reg.LexicalFirstBackfill)

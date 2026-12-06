@@ -115,6 +115,8 @@ func DecodeRegisterRepoRequest(data []byte, req *RegisterRepoRequest) error {
 			req.PDFOCRTimeout, err = jsoncodec.String(val, dt, &scratch)
 		case "pinned":
 			req.Pinned, err = jsoncodec.Bool(val, dt)
+		case "sync_github":
+			req.SyncGitHub, err = jsoncodec.BoolPtr(val, dt)
 		case "disable_github":
 			req.DisableGitHub, err = jsoncodec.BoolPtr(val, dt)
 		case "added_by":

@@ -25,6 +25,7 @@ disable_traces_db = true
 allow_repo_admin = true
 repo_idle_ttl = "14d"
 max_managed_repos = 24
+max_concurrent_maintenance = 2
 lexical_first_backfill = true
 
 [[repos]]
@@ -39,8 +40,11 @@ added_by = "owner"
 	if err != nil {
 		t.Fatalf("ParseRegistryTOML: %v", err)
 	}
-	if reg.DefaultRepo != "snissn/physics" || !reg.AllowRepoAdmin || reg.RepoIdleTTL != "14d" || reg.MaxManagedRepos != 24 || !reg.EffectiveLexicalFirstBackfill() {
+	if reg.DefaultRepo != "snissn/physics" || !reg.AllowRepoAdmin || reg.RepoIdleTTL != "14d" || reg.MaxManagedRepos != 24 || reg.MaxConcurrentMaintenance != 2 || reg.EffectiveMaxConcurrentMaintenance() != 2 || !reg.EffectiveLexicalFirstBackfill() {
 		t.Fatalf("unexpected parsed registry: %+v", reg)
+	}
+	if (RegistryConfig{}).EffectiveMaxConcurrentMaintenance() != 1 {
+		t.Fatalf("default EffectiveMaxConcurrentMaintenance = %d, want 1", (RegistryConfig{}).EffectiveMaxConcurrentMaintenance())
 	}
 	ttl, err := reg.EffectiveRepoIdleTTL()
 	if err != nil || ttl != 14*24*time.Hour {
@@ -58,8 +62,8 @@ added_by = "owner"
 	if reloaded.DefaultRepo != reg.DefaultRepo || reloaded.RepoIdleTTL != "14d" || !reloaded.AllowRepoAdmin || len(reloaded.Repos) != 1 || !reloaded.Repos[0].Pinned || reloaded.Repos[0].AddedBy != "owner" {
 		t.Fatalf("round-trip mismatch: %+v", reloaded)
 	}
-	if reloaded.TracesDBDir != filepath.Join(tmp, "traces-db") || !reloaded.DisableTracesDB {
-		t.Fatalf("traces_db_dir / disable_traces_db TOML round-trip mismatch: %+v", reloaded)
+	if reloaded.TracesDBDir != filepath.Join(tmp, "traces-db") || !reloaded.DisableTracesDB || reloaded.MaxConcurrentMaintenance != 2 {
+		t.Fatalf("traces_db_dir / disable_traces_db / max_concurrent_maintenance TOML round-trip mismatch: %+v", reloaded)
 	}
 
 	jsonPath := filepath.Join(tmp, "repos.json")
@@ -70,8 +74,8 @@ added_by = "owner"
 	if err != nil {
 		t.Fatalf("LoadRegistry(json): %v", err)
 	}
-	if reloadedJSON.TracesDBDir != filepath.Join(tmp, "traces-db") || !reloadedJSON.DisableTracesDB {
-		t.Fatalf("traces_db_dir / disable_traces_db JSON round-trip mismatch: %+v", reloadedJSON)
+	if reloadedJSON.TracesDBDir != filepath.Join(tmp, "traces-db") || !reloadedJSON.DisableTracesDB || reloadedJSON.MaxConcurrentMaintenance != 2 {
+		t.Fatalf("traces_db_dir / disable_traces_db / max_concurrent_maintenance JSON round-trip mismatch: %+v", reloadedJSON)
 	}
 
 	// Extended duration tests
