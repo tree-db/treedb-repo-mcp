@@ -633,3 +633,241 @@ func TestReviewRegressions(t *testing.T) {
 		t.Fatalf("mismatched metric create status=%d, want 409", code)
 	}
 }
+
+func TestLazyBuildBatchedUpsertAndQuantizedFilteredParity(t *testing.T) {
+	dataDir := t.TempDir()
+	st := openTestStore(t, dataDir, false)
+	defer st.Close()
+
+	h, err := mem0api.NewHandler(st)
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	const dims = 16
+	code, _ := doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections", map[string]any{
+		"name":        "lazy_quant_col",
+		"vector_size": dims,
+		"metric":      "cosine",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("create col status=%d", code)
+	}
+
+	makeVec := func(seed int) []float32 {
+		v := make([]float32, dims)
+		v[seed%dims] = 1.0
+		v[(seed*3+1)%dims] += 0.35
+		v[(seed*7+2)%dims] += 0.15
+		return v
+	}
+
+	// Upsert 2 batches of 40 points without searching yet.
+	for batch := 0; batch < 2; batch++ {
+		pts := make([]map[string]any, 0, 40)
+		for i := 0; i < 40; i++ {
+			idx := batch*40 + i
+			pts = append(pts, map[string]any{
+				"id":     fmt.Sprintf("pt_%03d", idx),
+				"vector": makeVec(idx),
+				"payload": map[string]any{
+					"user_id":  fmt.Sprintf("user_%d", idx%4),
+					"agent_id": fmt.Sprintf("agent_%d", idx%2),
+					"run_id":   fmt.Sprintf("run_%d", idx%3),
+					"rank":     idx,
+					"tag":      fmt.Sprintf("tag_%d", idx%5),
+				},
+			})
+		}
+		code, resp := doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections/lazy_quant_col/upsert", map[string]any{
+			"points": pts,
+		})
+		if code != http.StatusOK || int(resp["upserted"].(float64)) != 40 {
+			t.Fatalf("upsert batch %d status=%d body=%v", batch, code, resp)
+		}
+	}
+
+	// Verify lazy build: vector index base graph must NOT have been built during upserts.
+	col, err := st.Manager().OpenCollection("mem0_vec_lazy_quant_col")
+	if err != nil {
+		t.Fatalf("open underlying collection: %v", err)
+	}
+	statusBefore, err := col.VectorIndexStatus(store.VectorIndexName)
+	if err != nil {
+		t.Fatalf("VectorIndexStatus before search: %v", err)
+	}
+	if statusBefore.BaseGraphGeneration != 0 {
+		t.Fatalf("expected lazy vector build (BaseGraphGeneration=0 before search), got %d", statusBefore.BaseGraphGeneration)
+	}
+	meta := col.MetaView()
+	if len(meta.VectorIndexes) != 1 || meta.VectorIndexes[0].M != 16 || meta.VectorIndexes[0].EfConstruction != 64 {
+		t.Fatalf("unexpected vector index params: %+v", meta.VectorIndexes)
+	}
+	if len(meta.VectorIndexes[0].QuantizedIndexes) != 1 || meta.VectorIndexes[0].QuantizedIndexes[0].Name != store.VectorQuantizedIndexName {
+		t.Fatalf("expected scalar_u8 quantized index %q, got %+v", store.VectorQuantizedIndexName, meta.VectorIndexes[0].QuantizedIndexes)
+	}
+
+	// Mixed batched upsert: update pt_000 + insert pt_080 in one batch.
+	code, resp := doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections/lazy_quant_col/upsert", map[string]any{
+		"points": []map[string]any{
+			{
+				"id":     "pt_000",
+				"vector": makeVec(0),
+				"payload": map[string]any{
+					"user_id":  "user_0",
+					"agent_id": "agent_0",
+					"run_id":   "run_0",
+					"rank":     999,
+					"tag":      "updated",
+				},
+			},
+			{
+				"id":     "pt_080",
+				"vector": makeVec(80),
+				"payload": map[string]any{
+					"user_id":  "user_0",
+					"agent_id": "agent_0",
+					"run_id":   "run_0",
+					"rank":     80,
+					"tag":      "new_point",
+				},
+			},
+		},
+	})
+	if code != http.StatusOK || int(resp["upserted"].(float64)) != 2 {
+		t.Fatalf("mixed upsert status=%d body=%v", code, resp)
+	}
+
+	// Verify total points_count == 81 (80 original + 1 new, 1 updated in place).
+	code, info := doJSON(t, srv, http.MethodGet, "/api/v1/mem0/collections/lazy_quant_col", nil)
+	if code != http.StatusOK || int(info["points_count"].(float64)) != 81 {
+		t.Fatalf("points_count status=%d body=%v, want 81", code, info)
+	}
+
+	// First search triggers lazy single-flight HNSW + scalar_u8 build.
+	code, sResp := doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections/lazy_quant_col/search", map[string]any{
+		"vector":  makeVec(0),
+		"limit":   5,
+		"filters": map[string]any{"user_id": "user_0"},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("filtered search status=%d body=%v", code, sResp)
+	}
+	hits := sResp["results"].([]any)
+	if len(hits) != 5 {
+		t.Fatalf("expected 5 hits, got %d: %v", len(hits), hits)
+	}
+	foundUpdated := false
+	for _, rawHit := range hits {
+		m := rawHit.(map[string]any)
+		pl := m["payload"].(map[string]any)
+		if pl["user_id"] != "user_0" {
+			t.Fatalf("filter leak: got user_id=%v", pl["user_id"])
+		}
+		if m["id"] == "pt_000" && pl["tag"] == "updated" && int(pl["rank"].(float64)) == 999 {
+			foundUpdated = true
+		}
+	}
+	if !foundUpdated {
+		t.Fatalf("expected updated pt_000 in top-5 hits, got %v", hits)
+	}
+
+	statusAfter, err := col.VectorIndexStatus(store.VectorIndexName)
+	if err != nil {
+		t.Fatalf("VectorIndexStatus after search: %v", err)
+	}
+	if statusAfter.BaseGraphGeneration == 0 {
+		t.Fatalf("expected BaseGraphGeneration > 0 after lazy build on search")
+	}
+
+	// Scope-key filter (user_id + agent_id + run_id) pushdown.
+	code, sResp = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections/lazy_quant_col/search", map[string]any{
+		"vector": makeVec(80),
+		"limit":  3,
+		"filters": map[string]any{
+			"user_id":  "user_0",
+			"agent_id": "agent_0",
+			"run_id":   "run_0",
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("scope_key filtered search status=%d body=%v", code, sResp)
+	}
+	hits = sResp["results"].([]any)
+	if len(hits) == 0 {
+		t.Fatalf("expected scope_key hits, got 0")
+	}
+	for _, rawHit := range hits {
+		pl := rawHit.(map[string]any)["payload"].(map[string]any)
+		if pl["user_id"] != "user_0" || pl["agent_id"] != "agent_0" || pl["run_id"] != "run_0" {
+			t.Fatalf("scope_key filter leak: %v", pl)
+		}
+	}
+
+	// Combined indexed + non-indexed operator filter.
+	code, sResp = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections/lazy_quant_col/search", map[string]any{
+		"vector": makeVec(0),
+		"limit":  5,
+		"filters": map[string]any{
+			"user_id": "user_0",
+			"rank":    map[string]any{"gte": 50},
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("combined filter search status=%d body=%v", code, sResp)
+	}
+	hits = sResp["results"].([]any)
+	if len(hits) == 0 {
+		t.Fatalf("expected combined filter hits, got 0")
+	}
+	for _, rawHit := range hits {
+		pl := rawHit.(map[string]any)["payload"].(map[string]any)
+		if pl["user_id"] != "user_0" || int(pl["rank"].(float64)) < 50 {
+			t.Fatalf("combined filter leak: %v", pl)
+		}
+	}
+
+	// Non-existent user_id short-circuits cleanly to empty slice.
+	code, sResp = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections/lazy_quant_col/search", map[string]any{
+		"vector":  makeVec(0),
+		"limit":   5,
+		"filters": map[string]any{"user_id": "user_does_not_exist"},
+	})
+	if code != http.StatusOK || len(sResp["results"].([]any)) != 0 {
+		t.Fatalf("empty-filter search status=%d body=%v", code, sResp)
+	}
+
+	// Whitespace-padded scope ID regression: nearer " alice " point must not
+	// suppress exact "alice" point when searching with limit=1.
+	code, _ = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections", map[string]any{
+		"name":        "ws_filter_col",
+		"vector_size": 4,
+		"metric":      "cosine",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("create ws_filter_col status=%d", code)
+	}
+	code, _ = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections/ws_filter_col/upsert", map[string]any{
+		"points": []map[string]any{
+			{"id": "ws_near", "vector": []float32{1, 0, 0, 0}, "payload": map[string]any{"user_id": " alice "}},
+			{"id": "exact_match", "vector": []float32{0.8, 0.6, 0, 0}, "payload": map[string]any{"user_id": "alice"}},
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("upsert ws_filter_col status=%d", code)
+	}
+	code, sResp = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections/ws_filter_col/search", map[string]any{
+		"vector":  []float32{1, 0, 0, 0},
+		"limit":   1,
+		"filters": map[string]any{"user_id": "alice"},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("ws_filter_col search status=%d body=%v", code, sResp)
+	}
+	hits = sResp["results"].([]any)
+	if len(hits) != 1 || hits[0].(map[string]any)["id"] != "exact_match" {
+		t.Fatalf("ws_filter_col search got %v, want exact_match", hits)
+	}
+}

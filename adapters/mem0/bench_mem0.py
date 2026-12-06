@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import argparse
 import heapq
+import http.client
 import json
 import math
 import os
 import random
+import re
 import resource
 import shutil
 import socket
@@ -27,7 +29,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 ADAPTER_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = ADAPTER_ROOT.parents[1]
@@ -98,6 +100,39 @@ def _self_peak_rss_mib() -> float:
     if sys.platform == "darwin":
         return ru / (1024.0 * 1024.0)
     return ru / 1024.0
+
+
+def _parse_docker_mem_mib(raw: str) -> float:
+    """Parse the usage side of `docker stats --format '{{.MemUsage}}'` (e.g. '142.3MiB / 31.2GiB')."""
+    head = raw.strip().split("/")[0].strip()
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)$", head)
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit in ("b", "bytes"):
+        return val / (1024.0 * 1024.0)
+    if unit in ("kib", "kb", "k"):
+        return val / 1024.0
+    if unit in ("mib", "mb", "m"):
+        return val
+    if unit in ("gib", "gb", "g"):
+        return val * 1024.0
+    if unit in ("tib", "tb", "t"):
+        return val * 1024.0 * 1024.0
+    return val
+
+
+def _docker_container_mem_mib(container_name: str) -> float:
+    try:
+        out = subprocess.check_output(
+            ["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", container_name],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        return _parse_docker_mem_mib(out)
+    except Exception:
+        return 0.0
 
 
 def _percentile_ms(samples: Sequence[float], pct: float) -> float:
@@ -409,6 +444,221 @@ def _run_sqlite_json_baseline(
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def _qdrant_request(
+    conn: http.client.HTTPConnection,
+    method: str,
+    path: str,
+    body: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    headers = {"Accept": "application/json"}
+    raw_body: Optional[bytes] = None
+    if body is not None:
+        raw_body = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    conn.request(method, path, body=raw_body, headers=headers)
+    resp = conn.getresponse()
+    data = resp.read()
+    if resp.status < 200 or resp.status >= 300:
+        raise RuntimeError(
+            f"Qdrant {method} {path} failed ({resp.status}): {data.decode('utf-8', errors='replace')}"
+        )
+    if not data:
+        return {}
+    return json.loads(data.decode("utf-8"))
+
+
+def _run_qdrant_json_benchmark(
+    qdrant_image: str,
+    qdrant_port: int,
+    scale: int,
+    dims: int,
+    ops: int,
+    top_k: int,
+    ids: List[str],
+    vectors: List[List[float]],
+    payloads: List[Dict[str, Any]],
+    edges: List[Tuple[str, Dict[str, Any]]],
+    num_users: int,
+) -> Dict[str, Any]:
+    """2-Store comparison: ephemeral Qdrant Docker container + local JSON adjacency graph."""
+    if not shutil.which("docker"):
+        raise RuntimeError("--with-qdrant requires `docker` in PATH")
+    tmpdir = tempfile.mkdtemp(prefix=f"bench_mem0_qdrant_{scale}_")
+    qdrant_storage = os.path.join(tmpdir, "qdrant_storage")
+    os.makedirs(qdrant_storage, exist_ok=True)
+    graph_path = os.path.join(tmpdir, "graph.json")
+    container_name = f"bench_mem0_qdrant_{scale}_{os.getpid()}_{qdrant_port}"
+    conn: Optional[http.client.HTTPConnection] = None
+
+    try:
+        subprocess.run(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                container_name,
+                "-p",
+                f"127.0.0.1:{qdrant_port}:6333",
+                "-v",
+                f"{qdrant_storage}:/qdrant/storage",
+                qdrant_image,
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        # Wait for Qdrant REST API readiness
+        deadline = time.monotonic() + 30.0
+        ready = False
+        while time.monotonic() < deadline:
+            try:
+                probe = http.client.HTTPConnection("127.0.0.1", qdrant_port, timeout=2.0)
+                probe.request("GET", "/readyz")
+                r = probe.getresponse()
+                r.read()
+                probe.close()
+                if r.status == 200:
+                    ready = True
+                    break
+            except Exception:
+                time.sleep(0.1)
+        if not ready:
+            raise RuntimeError(f"Qdrant container {container_name} did not become ready on port {qdrant_port}")
+
+        conn = http.client.HTTPConnection("127.0.0.1", qdrant_port, timeout=60.0)
+        col_name = "bench_mem0"
+        _qdrant_request(
+            conn,
+            "PUT",
+            f"/collections/{col_name}",
+            {"vectors": {"size": dims, "distance": "Cosine"}},
+        )
+        _qdrant_request(
+            conn,
+            "PUT",
+            f"/collections/{col_name}/index?wait=true",
+            {"field_name": "user_id", "field_schema": "keyword"},
+        )
+
+        t0 = time.perf_counter()
+        batch_size = 500
+        for start in range(0, scale, batch_size):
+            end = min(start + batch_size, scale)
+            pts = []
+            for i in range(start, end):
+                pl = dict(payloads[i])
+                pl["orig_id"] = ids[i]
+                pts.append({"id": i, "vector": vectors[i], "payload": pl})
+            _qdrant_request(
+                conn,
+                "PUT",
+                f"/collections/{col_name}/points?wait=true",
+                {"points": pts},
+            )
+
+        # Store 2: local JSON adjacency graph persisted to disk
+        adj: Dict[str, List[Dict[str, Any]]] = {}
+        for uid, rel in edges:
+            adj.setdefault(uid, []).append(rel)
+        with open(graph_path, "w", encoding="utf-8") as fh:
+            json.dump(adj, fh, separators=(",", ":"))
+        ingest_s = time.perf_counter() - t0
+
+        rng = random.Random(100 + scale)
+        query_indices = [rng.randrange(scale) for _ in range(ops)]
+
+        # Filtered top-k vector search against Qdrant REST API
+        vec_latencies: List[float] = []
+        vec_hits_ok = 0
+        for qi in query_indices:
+            uid = payloads[qi]["user_id"]
+            ts = time.perf_counter()
+            resp = _qdrant_request(
+                conn,
+                "POST",
+                f"/collections/{col_name}/points/search",
+                {
+                    "vector": vectors[qi],
+                    "limit": top_k,
+                    "with_payload": True,
+                    "filter": {"must": [{"key": "user_id", "match": {"value": uid}}]},
+                },
+            )
+            vec_latencies.append(time.perf_counter() - ts)
+            hits = resp.get("result", [])
+            if any(
+                h.get("id") == qi or h.get("payload", {}).get("orig_id") == ids[qi]
+                for h in hits
+            ) and all(h.get("payload", {}).get("user_id") == uid for h in hits):
+                vec_hits_ok += 1
+
+        # Scoped graph 1-hop traversal against local JSON graph store
+        graph_limit = max(100, (scale // max(1, num_users)) + 16)
+        graph_latencies: List[float] = []
+        graph_hits_ok = 0
+        for qi in query_indices:
+            uid = payloads[qi]["user_id"]
+            ent = f"entity_{qi % max(5, num_users)}"
+            ts = time.perf_counter()
+            with open(graph_path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            rels = [
+                r
+                for r in loaded.get(uid, [])
+                if r["source"] == ent or r["destination"] == ent
+            ][:graph_limit]
+            graph_latencies.append(time.perf_counter() - ts)
+            if any(r["destination"] == f"target_{qi}" for r in rels):
+                graph_hits_ok += 1
+
+        qdrant_mem_mib = _docker_container_mem_mib(container_name)
+        graph_rss_mib = _self_peak_rss_mib()
+        conn.close()
+        conn = None
+
+        subprocess.run(
+            ["docker", "stop", "-t", "10", container_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        disk_bytes = _dir_size_bytes(tmpdir)
+
+        return {
+            "engine": "Qdrant (Docker) + JSON Graph",
+            "scale": scale,
+            "ingest_s": round(ingest_s, 3),
+            "vec_p50_ms": round(_percentile_ms(vec_latencies, 50), 3),
+            "vec_p95_ms": round(_percentile_ms(vec_latencies, 95), 3),
+            "vec_recall_pct": round(100.0 * vec_hits_ok / max(1, ops), 1),
+            "graph_p50_ms": round(_percentile_ms(graph_latencies, 50), 3),
+            "graph_p95_ms": round(_percentile_ms(graph_latencies, 95), 3),
+            "graph_hit_pct": round(100.0 * graph_hits_ok / max(1, ops), 1),
+            "peak_rss_mib": round(qdrant_mem_mib + graph_rss_mib, 2),
+            "qdrant_container_mem_mib": round(qdrant_mem_mib, 2),
+            "disk_uncompacted_mib": round(disk_bytes / (1024 * 1024), 2),
+            "disk_wal_excl_mib": round(disk_bytes / (1024 * 1024), 2),
+            "disk_compacted_mib": round(disk_bytes / (1024 * 1024), 2),
+            "compact_ms": 0.0,
+        }
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        subprocess.run(
+            ["docker", "rm", "-f", container_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def _print_table(results: List[Dict[str, Any]]) -> None:
     headers = [
         "Engine",
@@ -448,6 +698,22 @@ def main() -> int:
     parser.add_argument("--top-k", type=int, default=5, help="Top-k vector search limit (default: 5)")
     parser.add_argument("--binary", default="", help="Path to treedb-repo-mcp binary")
     parser.add_argument("--json-out", default="", help="Optional path to write JSON benchmark results")
+    parser.add_argument(
+        "--with-qdrant",
+        action="store_true",
+        help="Also run ephemeral Qdrant Docker container + local JSON graph comparison",
+    )
+    parser.add_argument(
+        "--qdrant-image",
+        default="qdrant/qdrant:latest",
+        help="Docker image for --with-qdrant (default: qdrant/qdrant:latest)",
+    )
+    parser.add_argument(
+        "--qdrant-port",
+        type=int,
+        default=16333,
+        help="Host port for --with-qdrant REST API (default: 16333)",
+    )
     args = parser.parse_args()
 
     binary = _resolve_binary(args.binary)
@@ -466,6 +732,22 @@ def main() -> int:
                 scale, args.dims, args.ops, args.top_k, ids, vectors, payloads, edges, num_users
             )
         )
+        if args.with_qdrant:
+            results.append(
+                _run_qdrant_json_benchmark(
+                    args.qdrant_image,
+                    args.qdrant_port,
+                    scale,
+                    args.dims,
+                    args.ops,
+                    args.top_k,
+                    ids,
+                    vectors,
+                    payloads,
+                    edges,
+                    num_users,
+                )
+            )
 
     _print_table(results)
     if args.json_out:

@@ -32,6 +32,8 @@ const (
 	maxListLimit       = 10000
 	defaultGraphLimit  = 100
 	maxGraphLimit      = 10000
+
+	maxCachedVectorSearchers = 16
 )
 
 var (
@@ -41,6 +43,14 @@ var (
 	ErrReadOnly     = errors.New("mem0api: store is read-only")
 )
 
+type cachedVectorSearcher struct {
+	mu       sync.Mutex
+	searcher *collections.VectorIndexSearcher
+	token    collections.CollectionStateToken
+	lastUsed uint64
+	evicted  bool
+}
+
 // Service implements the mem0 unified vector + graph gateway backed 100% by
 // native TreeDB collections (zero Go-heap sidecar indexes).
 type Service struct {
@@ -48,8 +58,19 @@ type Service struct {
 	mgr     *collections.CollectionManager
 	writeMu sync.Mutex
 
+	vecStateMu     sync.Mutex
+	vecDirty       map[string]bool
+	vecSearchers   map[string]*cachedVectorSearcher
+	vecSearcherSeq uint64
+
 	regCol   *collections.Collection
 	graphCol *collections.Collection
+}
+
+var vectorSearchBufPool = sync.Pool{
+	New: func() any {
+		return new(collections.VectorIndexSearchBuffer)
+	},
 }
 
 // NewService creates a mem0 Service backed by st's native TreeDB CollectionManager.
@@ -58,13 +79,152 @@ func NewService(st *store.Store) (*Service, error) {
 		return nil, errors.New("mem0api: store and CollectionManager are required")
 	}
 	s := &Service{
-		store: st,
-		mgr:   st.Manager(),
+		store:        st,
+		mgr:          st.Manager(),
+		vecDirty:     make(map[string]bool),
+		vecSearchers: make(map[string]*cachedVectorSearcher),
 	}
 	if err := s.ensureSystemCollections(); err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+// Close releases any cached vector index searchers held by Service.
+func (s *Service) Close() error {
+	s.vecStateMu.Lock()
+	entries := make([]*cachedVectorSearcher, 0, len(s.vecSearchers))
+	for k, e := range s.vecSearchers {
+		entries = append(entries, e)
+		delete(s.vecSearchers, k)
+	}
+	s.vecStateMu.Unlock()
+	var firstErr error
+	for _, e := range entries {
+		e.mu.Lock()
+		e.evicted = true
+		if e.searcher != nil {
+			if err := e.searcher.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			e.searcher = nil
+			e.token = collections.CollectionStateToken{}
+		}
+		e.mu.Unlock()
+	}
+	return firstErr
+}
+
+func (s *Service) getVectorSearcherEntry(storageName string) *cachedVectorSearcher {
+	var evicted []*cachedVectorSearcher
+	s.vecStateMu.Lock()
+	s.vecSearcherSeq++
+	seq := s.vecSearcherSeq
+	e, ok := s.vecSearchers[storageName]
+	if ok {
+		e.lastUsed = seq
+		s.vecStateMu.Unlock()
+		return e
+	}
+	for len(s.vecSearchers) >= maxCachedVectorSearchers {
+		var victimKey string
+		var victim *cachedVectorSearcher
+		for k, cand := range s.vecSearchers {
+			if victim == nil || cand.lastUsed < victim.lastUsed {
+				victimKey = k
+				victim = cand
+			}
+		}
+		if victim == nil {
+			break
+		}
+		delete(s.vecSearchers, victimKey)
+		evicted = append(evicted, victim)
+	}
+	e = &cachedVectorSearcher{lastUsed: seq}
+	s.vecSearchers[storageName] = e
+	s.vecStateMu.Unlock()
+
+	for _, victim := range evicted {
+		victim.mu.Lock()
+		victim.evicted = true
+		if victim.searcher != nil {
+			_ = victim.searcher.Close()
+			victim.searcher = nil
+			victim.token = collections.CollectionStateToken{}
+		}
+		victim.mu.Unlock()
+	}
+	return e
+}
+
+func (s *Service) removeVectorSearcher(storageName string) {
+	if storageName == "" {
+		return
+	}
+	s.vecStateMu.Lock()
+	e := s.vecSearchers[storageName]
+	delete(s.vecSearchers, storageName)
+	s.vecStateMu.Unlock()
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.evicted = true
+	if e.searcher != nil {
+		_ = e.searcher.Close()
+		e.searcher = nil
+		e.token = collections.CollectionStateToken{}
+	}
+	e.mu.Unlock()
+}
+
+func (s *Service) invalidateVectorSearcher(storageName string) {
+	if storageName == "" {
+		return
+	}
+	s.vecStateMu.Lock()
+	e := s.vecSearchers[storageName]
+	s.vecStateMu.Unlock()
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	if e.searcher != nil {
+		_ = e.searcher.Close()
+		e.searcher = nil
+		e.token = collections.CollectionStateToken{}
+	}
+	e.mu.Unlock()
+}
+
+func (s *Service) markVectorDirty(storageName string) {
+	if storageName == "" {
+		return
+	}
+	s.invalidateVectorSearcher(storageName)
+	s.vecStateMu.Lock()
+	s.vecDirty[storageName] = true
+	s.vecStateMu.Unlock()
+}
+
+func (s *Service) clearVectorDirty(storageName string) {
+	if storageName == "" {
+		return
+	}
+	s.vecStateMu.Lock()
+	delete(s.vecDirty, storageName)
+	s.vecStateMu.Unlock()
+}
+
+func (s *Service) isVectorDirty(storageName string) bool {
+	if storageName == "" {
+		return false
+	}
+	s.vecStateMu.Lock()
+	dirty := s.vecDirty[storageName]
+	s.vecStateMu.Unlock()
+	return dirty
 }
 
 func (s *Service) ensureSystemCollections() error {
@@ -219,8 +379,8 @@ func buildVectorCollectionMeta(storageName string, vectorSize int) *collections.
 			Dimensions:            vectorSize,
 			Metric:                collections.VectorMetricCosine,
 			Strategy:              collections.VectorIndexStrategyColumnGraph,
-			M:                     24,
-			EfConstruction:        200,
+			M:                     16,
+			EfConstruction:        64,
 			OnlineDeltaMaxVectors: store.DefaultOnlineDeltaMaxVectors,
 			QuantizedIndexes: []collections.QuantizedVectorIndexDefinition{{
 				Name:    store.VectorQuantizedIndexName,
@@ -279,6 +439,18 @@ func countCollectionDocs(col *collections.Collection) (int, error) {
 		return true, nil
 	})
 	return count, err
+}
+
+func collectionHasAnyDoc(col *collections.Collection) (bool, error) {
+	if col == nil {
+		return false, nil
+	}
+	found := false
+	_, err := col.ScanDocumentIDsFunc(1, func(_ []byte) (bool, error) {
+		found = true
+		return false, nil
+	})
+	return found, err
 }
 
 func clearCollectionDocs(col *collections.Collection) (int, error) {
@@ -478,14 +650,18 @@ func (s *Service) DeleteCollection(ctx context.Context, name string) error {
 		return err
 	}
 	if col, openErr := s.mgr.OpenCollection(rec.StorageName); openErr == nil {
+		s.removeVectorSearcher(rec.StorageName)
 		if _, err := clearCollectionDocs(col); err != nil {
 			return err
 		}
 		_ = col.CloseVectorIndexPreparedSearchCache()
+	} else {
+		s.removeVectorSearcher(rec.StorageName)
 	}
 	if _, err := s.regCol.DeleteDocument([]byte(name)); err != nil {
 		return err
 	}
+	s.clearVectorDirty(rec.StorageName)
 	return s.store.SyncDurable()
 }
 
@@ -505,10 +681,12 @@ func (s *Service) ResetCollection(ctx context.Context, name string) (CollectionI
 	if err != nil {
 		return CollectionInfo{}, err
 	}
+	s.invalidateVectorSearcher(rec.StorageName)
 	if _, err := clearCollectionDocs(col); err != nil {
 		return CollectionInfo{}, err
 	}
 	_ = col.CloseVectorIndexPreparedSearchCache()
+	s.markVectorDirty(rec.StorageName)
 	if err := s.store.SyncDurable(); err != nil {
 		return CollectionInfo{}, err
 	}
@@ -553,30 +731,56 @@ func randomHexID() string {
 	return hex.EncodeToString(buf[:])
 }
 
-func (s *Service) ensureVectorIndexReadyLocked(ctx context.Context, col *collections.Collection) error {
+func isRetryablePreparedVectorErr(err error, st collections.VectorIndexSearchStats) bool {
+	return errors.Is(err, collections.ErrVectorIndexSearchUnavailable) &&
+		(st.QuantizedAssetClosed > 0 || st.HNSWSearchPackClosed > 0 ||
+			st.QuantizedAssetStale > 0 || st.HNSWSearchPackStale > 0)
+}
+
+func (s *Service) ensureVectorIndexReady(ctx context.Context, storageName string, col *collections.Collection, forceCheck bool) (bool, error) {
 	if col == nil || s.store.ReadOnly() {
-		return nil
+		return false, nil
+	}
+	if !forceCheck && !s.isVectorDirty(storageName) {
+		return false, nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if !forceCheck && !s.isVectorDirty(storageName) {
+		return false, nil
 	}
 	if err := s.mgr.FlushAll(); err != nil {
-		return err
-	}
-	liveDocs, err := countCollectionDocs(col)
-	if err != nil {
-		return err
-	}
-	if liveDocs == 0 {
-		_ = col.CloseVectorIndexPreparedSearchCache()
-		return nil
+		return false, err
 	}
 	status, statusErr := col.VectorIndexStatus(store.VectorIndexName)
-	if statusErr == nil && !store.ShouldRebuildVectorIndex(status, uint64(liveDocs), false) {
-		return nil
+	if statusErr == nil && status.BaseGraphGeneration > 0 {
+		liveDocs := uint64(status.Stats.Nodes)
+		if status.OnlineDeltaTombstones > 0 && liveDocs == 0 {
+			if cnt, cErr := countCollectionDocs(col); cErr == nil {
+				liveDocs = uint64(cnt)
+			}
+		}
+		if !store.ShouldRebuildVectorIndex(status, liveDocs, false) {
+			s.clearVectorDirty(storageName)
+			return false, nil
+		}
 	}
+	hasDoc, hasErr := collectionHasAnyDoc(col)
+	if hasErr != nil {
+		return false, hasErr
+	}
+	if !hasDoc {
+		_ = col.CloseVectorIndexPreparedSearchCache()
+		s.clearVectorDirty(storageName)
+		return true, nil
+	}
+	s.invalidateVectorSearcher(storageName)
 	_ = col.CloseVectorIndexPreparedSearchCache()
 	if _, err := col.RebuildVectorIndex(store.VectorIndexName); err != nil {
-		return fmt.Errorf("rebuild vector index: %w", err)
+		return false, fmt.Errorf("rebuild vector index: %w", err)
 	}
-	return nil
+	s.clearVectorDirty(storageName)
+	return false, nil
 }
 
 // UpsertPoints inserts or updates a batch of vector points in a collection.
@@ -616,16 +820,25 @@ func (s *Service) UpsertPoints(ctx context.Context, colName string, points []Poi
 		}
 	}
 
-	reader, err := doccodec.NewReader(col)
+	allIDs := make([][]byte, len(ordered))
+	for i, pt := range ordered {
+		allIDs[i] = []byte(pt.ID)
+	}
+	view, err := col.OpenCollectionReadView()
 	if err != nil {
 		return nil, err
 	}
-	var rawBuf []byte
+	fetchResp, fetchErr := view.FetchDocumentsByID(allIDs, doccodec.DocumentFetchOptionsExcludingEmbedding(ctx, col))
+	_ = view.Close()
+	if fetchErr != nil {
+		return nil, fetchErr
+	}
+
 	var insertIDs, insertDocs [][]byte
 	var updateIDs, updateDocs [][]byte
 	idsOut := make([]string, 0, len(ordered))
 
-	for _, pt := range ordered {
+	for i, pt := range ordered {
 		payload := pt.Payload
 		if payload == nil {
 			payload = map[string]any{}
@@ -644,16 +857,10 @@ func (s *Service) UpsertPoints(ctx context.Context, colName string, points []Poi
 		}
 		encoded, err := jsoncodec.Marshal(doc)
 		if err != nil {
-			_ = reader.Close()
 			return nil, err
 		}
-		idBytes := []byte(pt.ID)
-		_, nextBuf, found, getErr := reader.GetIntoJSON(idBytes, rawBuf)
-		rawBuf = nextBuf
-		if getErr != nil {
-			_ = reader.Close()
-			return nil, getErr
-		}
+		idBytes := allIDs[i]
+		found := i < len(fetchResp.Results) && fetchResp.Results[i].Found
 		if found {
 			updateIDs = append(updateIDs, idBytes)
 			updateDocs = append(updateDocs, encoded)
@@ -663,7 +870,6 @@ func (s *Service) UpsertPoints(ctx context.Context, colName string, points []Poi
 		}
 		idsOut = append(idsOut, pt.ID)
 	}
-	_ = reader.Close()
 
 	if len(insertIDs) > 0 {
 		if _, err := doccodec.InsertBatchJSON(col, insertIDs, insertDocs); err != nil {
@@ -675,9 +881,7 @@ func (s *Service) UpsertPoints(ctx context.Context, colName string, points []Poi
 			return nil, fmt.Errorf("update points: %w", err)
 		}
 	}
-	if err := s.ensureVectorIndexReadyLocked(ctx, col); err != nil {
-		return nil, err
-	}
+	s.markVectorDirty(rec.StorageName)
 	if err := s.store.SyncDurable(); err != nil {
 		return nil, err
 	}
@@ -778,9 +982,7 @@ func (s *Service) UpdatePoint(ctx context.Context, colName, id string, req Updat
 	if _, _, err := doccodec.UpdateJSON(col, []byte(id), encoded); err != nil {
 		return PointResult{}, err
 	}
-	if err := s.ensureVectorIndexReadyLocked(ctx, col); err != nil {
-		return PointResult{}, err
-	}
+	s.markVectorDirty(rec.StorageName)
 	if err := s.store.SyncDurable(); err != nil {
 		return PointResult{}, err
 	}
@@ -802,7 +1004,7 @@ func (s *Service) DeletePoint(ctx context.Context, colName, id string) (bool, er
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	_, col, err := s.resolveVectorCollection(colName)
+	rec, col, err := s.resolveVectorCollection(colName)
 	if err != nil {
 		return false, err
 	}
@@ -811,9 +1013,7 @@ func (s *Service) DeletePoint(ctx context.Context, colName, id string) (bool, er
 		return false, err
 	}
 	if deleted {
-		if err := s.ensureVectorIndexReadyLocked(ctx, col); err != nil {
-			return true, err
-		}
+		s.markVectorDirty(rec.StorageName)
 		if err := s.store.SyncDurable(); err != nil {
 			return true, err
 		}
@@ -985,17 +1185,163 @@ func selectPointSecondaryIndex(filters map[string]any) (string, string, bool) {
 	return "", "", false
 }
 
-func (s *Service) runVectorSearch(ctx context.Context, col *collections.Collection, query []float32, topK, efSearch int) (collections.VectorIndexSearchResponse, error) {
-	vOpts := collections.VectorIndexSearchOptions{
-		Context:   ctx,
-		IndexName: store.VectorIndexName,
+func isSingleExactIndexedFilter(filters map[string]any, idxName string) bool {
+	if idxName == "scope_key" {
+		return len(filters) == 3
+	}
+	return len(filters) == 1
+}
+
+type ownedVectorHit struct {
+	id    []byte
+	score float64
+}
+
+func (s *Service) runFilteredSearcher(
+	ctx context.Context,
+	storageName string,
+	col *collections.Collection,
+	query []float32,
+	topK, efSearch, rerankCands int,
+	allowSet collections.SortedDocIDSet,
+	quantized bool,
+) ([]ownedVectorHit, error) {
+	entry := s.getVectorSearcherEntry(storageName)
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.evicted {
+		return nil, collections.ErrVectorIndexSearchUnavailable
+	}
+
+	curTok, tokErr := col.CaptureStateToken()
+	if entry.searcher != nil && (tokErr != nil || !curTok.Available() || !entry.token.Available() || entry.token != curTok) {
+		_ = entry.searcher.Close()
+		entry.searcher = nil
+		entry.token = collections.CollectionStateToken{}
+	}
+	if entry.searcher == nil {
+		searcher, err := col.OpenVectorIndexSearcher(collections.VectorIndexSearcherOptions{
+			IndexName: store.VectorIndexName,
+		})
+		if err != nil {
+			return nil, err
+		}
+		entry.searcher = searcher
+		if tokErr == nil && curTok.Available() {
+			entry.token = curTok
+		}
+	}
+	ordFilter, err := entry.searcher.CompileOrdinalFilter(allowSet)
+	if err != nil {
+		_ = entry.searcher.Close()
+		entry.searcher = nil
+		entry.token = collections.CollectionStateToken{}
+		return nil, err
+	}
+	opts := collections.VectorIndexSearcherSearchOptions{
 		Query:     query,
 		TopK:      topK,
 		EfSearch:  efSearch,
 		StatsMode: collections.VectorIndexSearchStatsModeProduction,
-		QueryMode: collections.VectorIndexQueryModeExact,
 	}
-	return col.SearchVectorIndex(vOpts)
+	if quantized {
+		if rerankCands < topK {
+			rerankCands = topK
+		}
+		opts.QueryMode = collections.VectorIndexQueryModeQuantizedRerank
+		opts.QuantizedIndexName = store.VectorQuantizedIndexName
+		opts.QuantizedRerankCandidates = rerankCands
+	} else {
+		opts.QueryMode = collections.VectorIndexQueryModeExact
+	}
+	vResp, err := entry.searcher.SearchFiltered(ctx, opts, ordFilter)
+	if err != nil {
+		if errors.Is(err, collections.ErrVectorIndexSnapshotMismatch) || errors.Is(err, collections.ErrVectorIndexSearchUnavailable) {
+			_ = entry.searcher.Close()
+			entry.searcher = nil
+			entry.token = collections.CollectionStateToken{}
+		}
+		return nil, err
+	}
+	hits := make([]ownedVectorHit, len(vResp.Results))
+	for i, r := range vResp.Results {
+		hits[i] = ownedVectorHit{
+			id:    append([]byte(nil), r.ID...),
+			score: r.Score,
+		}
+	}
+	return hits, nil
+}
+
+func (s *Service) runVectorSearch(
+	ctx context.Context,
+	storageName string,
+	col *collections.Collection,
+	query []float32,
+	topK, efSearch, rerankCands int,
+	allowSet *collections.SortedDocIDSet,
+	quantized bool,
+) ([]ownedVectorHit, error) {
+	if allowSet != nil && storageName != "" {
+		hits, err := s.runFilteredSearcher(ctx, storageName, col, query, topK, efSearch, rerankCands, *allowSet, quantized)
+		if err == nil {
+			return hits, nil
+		}
+		// Fall through to SearchVectorIndexWithBuffer when online_delta is active
+		// or searcher cannot compile ordinal filter.
+	}
+	vOpts := collections.VectorIndexSearchOptions{
+		Context:       ctx,
+		IndexName:     store.VectorIndexName,
+		Query:         query,
+		TopK:          topK,
+		EfSearch:      efSearch,
+		AllowedDocIDs: allowSet,
+		StatsMode:     collections.VectorIndexSearchStatsModeProduction,
+	}
+	if quantized {
+		if rerankCands < topK {
+			rerankCands = topK
+		}
+		vOpts.QueryMode = collections.VectorIndexQueryModeQuantizedRerank
+		vOpts.QuantizedIndexName = store.VectorQuantizedIndexName
+		vOpts.QuantizedRerankCandidates = rerankCands
+	} else {
+		vOpts.QueryMode = collections.VectorIndexQueryModeExact
+	}
+
+	const maxAttempts = 2
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+		}
+		buf := vectorSearchBufPool.Get().(*collections.VectorIndexSearchBuffer)
+		buf.Reset()
+		vResp, err := col.SearchVectorIndexWithBuffer(vOpts, buf)
+		if err == nil {
+			hits := make([]ownedVectorHit, len(vResp.Results))
+			for i, r := range vResp.Results {
+				hits[i] = ownedVectorHit{
+					id:    append([]byte(nil), r.ID...),
+					score: r.Score,
+				}
+			}
+			buf.Reset()
+			vectorSearchBufPool.Put(buf)
+			return hits, nil
+		}
+		st := vResp.Stats
+		buf.Reset()
+		vectorSearchBufPool.Put(buf)
+		lastErr = err
+		if !isRetryablePreparedVectorErr(err, st) {
+			return nil, err
+		}
+	}
+	return nil, lastErr
 }
 
 // SearchPoints runs native TreeDB HNSW/SQ8 vector search with optional metadata filters.
@@ -1022,60 +1368,110 @@ func (s *Service) SearchPoints(ctx context.Context, colName string, req SearchPo
 		return s.exactFilteredVectorSearch(ctx, col, rec.Metric, req.Vector, req.Filters, limit)
 	}
 
-	hasFilters := len(req.Filters) > 0
-	topK := limit
-	if hasFilters {
-		topK = max(limit*8, 64)
+	// Lazily build/refresh the HNSW + scalar_u8 quantized index once on first search
+	// after mutations (single-flight under writeMu).
+	if s.isVectorDirty(rec.StorageName) && !s.store.ReadOnly() {
+		isEmpty, ensureErr := s.ensureVectorIndexReady(ctx, rec.StorageName, col, false)
+		if ensureErr != nil {
+			return nil, ensureErr
+		}
+		if isEmpty {
+			return []PointResult{}, nil
+		}
 	}
-	efSearch := max(topK*2, 64)
 
-	vResp, vErr := s.runVectorSearch(ctx, col, req.Vector, topK, efSearch)
+	hasFilters := len(req.Filters) > 0
+	var allowSet *collections.SortedDocIDSet
+	exactIndexedOnly := false
+	if hasFilters {
+		if idxName, idxVal, ok := selectPointSecondaryIndex(req.Filters); ok {
+			if idxIDs, idxErr := col.FindByIndexValue(idxName, idxVal); idxErr == nil {
+				if len(idxIDs) == 0 {
+					return []PointResult{}, nil
+				}
+				sorted := collections.NewSortedDocIDSet(idxIDs)
+				allowSet = &sorted
+				exactIndexedOnly = isSingleExactIndexedFilter(req.Filters, idxName)
+			}
+		}
+	}
+
+	topK := limit
+	if hasFilters && !exactIndexedOnly {
+		topK = max(limit*8, 64)
+		if allowSet != nil && topK > len(allowSet.IDs) {
+			topK = len(allowSet.IDs)
+		}
+	}
+	rerankCands := max(topK*4, 32)
+	efSearch := max(rerankCands, 64)
+
+	hits, vErr := s.runVectorSearch(ctx, rec.StorageName, col, req.Vector, topK, efSearch, rerankCands, allowSet, true)
 	if vErr != nil {
 		if errors.Is(vErr, collections.ErrVectorIndexSearchUnavailable) {
-			// Collection may be empty or freshly reopened before base graph build.
-			cnt, cntErr := countCollectionDocs(col)
-			if cntErr == nil && cnt == 0 {
+			if !s.store.ReadOnly() {
+				isEmpty, ensureErr := s.ensureVectorIndexReady(ctx, rec.StorageName, col, true)
+				if ensureErr == nil {
+					if isEmpty {
+						return []PointResult{}, nil
+					}
+					hits, vErr = s.runVectorSearch(ctx, rec.StorageName, col, req.Vector, topK, efSearch, rerankCands, allowSet, true)
+				}
+			} else if hasDoc, hErr := collectionHasAnyDoc(col); hErr == nil && !hasDoc {
 				return []PointResult{}, nil
 			}
-			if !s.store.ReadOnly() {
-				s.writeMu.Lock()
-				_ = s.ensureVectorIndexReadyLocked(ctx, col)
-				s.writeMu.Unlock()
-				vResp, vErr = s.runVectorSearch(ctx, col, req.Vector, topK, efSearch)
+			// Fallback to exact FP32 buffered HNSW if scalar_u8 quantized index is unavailable
+			// (e.g. legacy collection opened from disk without quantized index).
+			if errors.Is(vErr, collections.ErrVectorIndexSearchUnavailable) {
+				hits, vErr = s.runVectorSearch(ctx, rec.StorageName, col, req.Vector, topK, efSearch, 0, allowSet, false)
 			}
 		}
 		if vErr != nil {
+			if allowSet != nil {
+				return s.exactScoreIDs(ctx, col, rec.Metric, req.Vector, allowSet.IDs, req.Filters, limit)
+			}
 			// Exact fallback via secondary index or scan if read-only and base graph unavailable.
 			return s.exactFilteredVectorSearch(ctx, col, rec.Metric, req.Vector, req.Filters, limit)
 		}
 	}
 
-	if len(vResp.Results) == 0 {
+	if len(hits) == 0 {
 		return []PointResult{}, nil
 	}
 
-	results, err := s.materializeVectorHits(ctx, col, rec.Metric, req.Vector, vResp.Results, req.Filters, limit)
+	results, err := s.materializeVectorHits(ctx, col, rec.Metric, req.Vector, hits, req.Filters, limit)
 	if err != nil {
 		return nil, err
 	}
 
-	// If filtered HNSW candidates yielded fewer than limit hits, use native secondary index
-	// or a wider HNSW pass so selective filters always achieve high recall.
-	if hasFilters && len(results) < limit {
-		if idxName, idxVal, ok := selectPointSecondaryIndex(req.Filters); ok {
-			if idxIDs, idxErr := col.FindByIndexValue(idxName, idxVal); idxErr == nil && len(idxIDs) > 0 && len(idxIDs) <= 4096 {
-				return s.exactScoreIDs(ctx, col, rec.Metric, req.Vector, idxIDs, req.Filters, limit)
-			}
+	// If post-filtered HNSW candidates yielded fewer than limit hits (including when
+	// materialization discarded an indexed candidate due to whitespace mismatch),
+	// fall back to wider HNSW or exact scoring over the narrowed allow-set so
+	// selective filters always achieve high recall.
+	if hasFilters && len(results) < limit && (!exactIndexedOnly || len(results) < len(hits)) {
+		if allowSet != nil && len(allowSet.IDs) <= 4096 {
+			return s.exactScoreIDs(ctx, col, rec.Metric, req.Vector, allowSet.IDs, req.Filters, limit)
 		}
 		widerK := max(limit*32, 512)
+		if allowSet != nil && widerK > len(allowSet.IDs) {
+			widerK = len(allowSet.IDs)
+		}
 		if widerK > topK {
-			if vResp2, vErr2 := s.runVectorSearch(ctx, col, req.Vector, widerK, max(widerK*2, 256)); vErr2 == nil && len(vResp2.Results) > 0 {
-				if widerRes, wErr := s.materializeVectorHits(ctx, col, rec.Metric, req.Vector, vResp2.Results, req.Filters, limit); wErr == nil {
+			widerRerank := max(widerK*2, 256)
+			widerHits, vErr2 := s.runVectorSearch(ctx, rec.StorageName, col, req.Vector, widerK, max(widerRerank, 256), widerRerank, allowSet, true)
+			if errors.Is(vErr2, collections.ErrVectorIndexSearchUnavailable) {
+				widerHits, vErr2 = s.runVectorSearch(ctx, rec.StorageName, col, req.Vector, widerK, max(widerK*2, 256), 0, allowSet, false)
+			}
+			if vErr2 == nil && len(widerHits) > 0 {
+				if widerRes, wErr := s.materializeVectorHits(ctx, col, rec.Metric, req.Vector, widerHits, req.Filters, limit); wErr == nil {
 					results = widerRes
 				}
 			}
 		}
 		if len(results) < limit {
+			if allowSet != nil {
+				return s.exactScoreIDs(ctx, col, rec.Metric, req.Vector, allowSet.IDs, req.Filters, limit)
+			}
 			return s.exactFilteredVectorSearch(ctx, col, rec.Metric, req.Vector, req.Filters, limit)
 		}
 	}
@@ -1083,12 +1479,12 @@ func (s *Service) SearchPoints(ctx context.Context, colName string, req SearchPo
 	return results, nil
 }
 
-func (s *Service) materializeVectorHits(ctx context.Context, col *collections.Collection, metric string, query []float32, hits []collections.VectorIndexSearchResult, filters map[string]any, limit int) ([]PointResult, error) {
+func (s *Service) materializeVectorHits(ctx context.Context, col *collections.Collection, metric string, query []float32, hits []ownedVectorHit, filters map[string]any, limit int) ([]PointResult, error) {
 	ids := make([][]byte, len(hits))
 	scores := make([]float64, len(hits))
 	for i, h := range hits {
-		ids[i] = h.ID
-		scores[i] = h.Score
+		ids[i] = h.id
+		scores[i] = h.score
 	}
 	view, err := col.OpenCollectionReadView()
 	if err != nil {
@@ -1582,14 +1978,9 @@ func (s *Service) GraphAdd(ctx context.Context, req GraphAddRequest) ([]GraphRel
 	}
 	now := time.Now().Unix()
 
-	reader, err := doccodec.NewReader(s.graphCol)
-	if err != nil {
-		return nil, err
-	}
-	var rawBuf []byte
-	var insertIDs, insertDocs [][]byte
-	var updateIDs, updateDocs [][]byte
 	seen := make(map[string]struct{}, len(req.Relations))
+	docs := make([]GraphEdgeDocument, 0, len(req.Relations))
+	allIDs := make([][]byte, 0, len(req.Relations))
 	added := make([]GraphRelation, 0, len(req.Relations))
 
 	for _, rel := range req.Relations {
@@ -1627,25 +2018,8 @@ func (s *Service) GraphAdd(ctx context.Context, req GraphAddRequest) ([]GraphRel
 			CreatedAt:        now,
 			UpdatedAt:        now,
 		}
-		encoded, err := jsoncodec.Marshal(doc)
-		if err != nil {
-			_ = reader.Close()
-			return nil, err
-		}
-		idBytes := []byte(id)
-		_, nextBuf, found, getErr := reader.GetIntoJSON(idBytes, rawBuf)
-		rawBuf = nextBuf
-		if getErr != nil {
-			_ = reader.Close()
-			return nil, getErr
-		}
-		if found {
-			updateIDs = append(updateIDs, idBytes)
-			updateDocs = append(updateDocs, encoded)
-		} else {
-			insertIDs = append(insertIDs, idBytes)
-			insertDocs = append(insertDocs, encoded)
-		}
+		docs = append(docs, doc)
+		allIDs = append(allIDs, []byte(id))
 		added = append(added, GraphRelation{
 			Source:          doc.Source,
 			Relationship:    doc.Relationship,
@@ -1654,7 +2028,37 @@ func (s *Service) GraphAdd(ctx context.Context, req GraphAddRequest) ([]GraphRel
 			DestinationType: doc.DestinationType,
 		})
 	}
-	_ = reader.Close()
+	if len(docs) == 0 {
+		return added, nil
+	}
+
+	view, err := s.graphCol.OpenCollectionReadView()
+	if err != nil {
+		return nil, err
+	}
+	fetchResp, fetchErr := view.FetchDocumentsByID(allIDs, collections.DocumentFetchOptions{Context: ctx})
+	_ = view.Close()
+	if fetchErr != nil {
+		return nil, fetchErr
+	}
+
+	var insertIDs, insertDocs [][]byte
+	var updateIDs, updateDocs [][]byte
+	for i, doc := range docs {
+		encoded, err := jsoncodec.Marshal(doc)
+		if err != nil {
+			return nil, err
+		}
+		idBytes := allIDs[i]
+		found := i < len(fetchResp.Results) && fetchResp.Results[i].Found
+		if found {
+			updateIDs = append(updateIDs, idBytes)
+			updateDocs = append(updateDocs, encoded)
+		} else {
+			insertIDs = append(insertIDs, idBytes)
+			insertDocs = append(insertDocs, encoded)
+		}
+	}
 
 	if len(insertIDs) > 0 {
 		if _, err := doccodec.InsertBatchJSON(s.graphCol, insertIDs, insertDocs); err != nil {
