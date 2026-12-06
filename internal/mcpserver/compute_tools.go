@@ -4,12 +4,48 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/buger/jsonparser"
 
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
+
+// StartComputeWaitlistSweeper runs a periodic background sweeper (default 5s)
+// against the server's active coord.Service so both single-repo and multi-repo
+// daemons expire stale waiters and advance pending_ack offers.
+func (s *Server) StartComputeWaitlistSweeper(ctx context.Context, cfg coord.ComputeWaitlistSweeperConfig) func() {
+	if s == nil {
+		return func() {}
+	}
+	if cfg.Interval <= 0 {
+		cfg.Interval = coord.DefaultComputeWaitlistSweepInterval
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(cfg.Interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				c, err := s.activeCoord()
+				if err != nil || c == nil {
+					continue
+				}
+				if err := c.AdvanceComputeWaitlist(ctx); err != nil && cfg.Logf != nil && ctx.Err() == nil {
+					cfg.Logf("compute waitlist sweep error: %v", err)
+				}
+			}
+		}
+	}()
+	return wg.Wait
+}
 
 type computeHostParams struct {
 	Action          string   `json:"action"`
@@ -60,6 +96,9 @@ type computeLeaseParams struct {
 	RequireTags  []string                    `json:"require_tags"`
 	Force        bool                        `json:"force"`
 	TTLSec       int64                       `json:"ttl_sec"`
+	WaitIfBusy   bool                        `json:"wait_if_busy"`
+	WaitTTLSec   int64                       `json:"wait_ttl_sec"`
+	WaiterID     string                      `json:"waiter_id"`
 	Reason       string                      `json:"reason"`
 	Status       string                      `json:"status"`
 	HostPressure *coord.ComputePressureInput `json:"host_pressure"`
@@ -199,6 +238,12 @@ func decodeComputeLeaseParams(data []byte, out *computeLeaseParams) error {
 			out.Force, err = jsoncodec.Bool(val, dt)
 		case "ttl_sec":
 			out.TTLSec, err = jsoncodec.Int64(val, dt)
+		case "wait_if_busy":
+			out.WaitIfBusy, err = jsoncodec.Bool(val, dt)
+		case "wait_ttl_sec":
+			out.WaitTTLSec, err = jsoncodec.Int64(val, dt)
+		case "waiter_id":
+			out.WaiterID, err = jsoncodec.String(val, dt, &scratch)
 		case "reason", "summary":
 			out.Reason, err = jsoncodec.String(val, dt, &scratch)
 		case "status":
@@ -344,6 +389,12 @@ func (s *Server) handleComputeLeaseTool(ctx context.Context, args []byte) toolCa
 			return errToolResult(err.Error())
 		}
 		return jsonToolResult(map[string]any{"leases": leases, "count": len(leases)})
+	case "status":
+		snap, err := coordSvc.ComputePoolSnapshot(ctx)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(snap)
 	case "recommend":
 		rec, err := coordSvc.RecommendComputeHost(ctx, coord.ComputeAcquireInput{
 			HostID:       params.HostID,
@@ -387,7 +438,38 @@ func (s *Server) handleComputeLeaseTool(ctx context.Context, args []byte) toolCa
 			RequireTags:  params.RequireTags,
 			Force:        params.Force,
 			TTLSec:       params.TTLSec,
+			WaitIfBusy:   params.WaitIfBusy,
+			WaitTTLSec:   params.WaitTTLSec,
 			HostPressure: params.HostPressure,
+		})
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+	case "accept":
+		res, err := coordSvc.AcceptComputeLease(ctx, coord.ComputeAcceptInput{
+			LeaseID:   params.LeaseID,
+			AgentID:   aid,
+			SessionID: sid,
+		})
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+	case "decline":
+		res, err := coordSvc.DeclineComputeLease(ctx, coord.ComputeDeclineInput{
+			LeaseID:   params.LeaseID,
+			AgentID:   aid,
+			SessionID: sid,
+		})
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+	case "cancel_wait":
+		res, err := coordSvc.CancelComputeWait(ctx, coord.ComputeCancelWaitInput{
+			WaiterID: params.WaiterID,
+			AgentID:  aid,
 		})
 		if err != nil {
 			return errToolResult(err.Error())
@@ -433,6 +515,6 @@ func (s *Server) handleComputeLeaseTool(ctx context.Context, args []byte) toolCa
 		}
 		return jsonToolResult(res)
 	default:
-		return errToolResult(fmt.Sprintf("unknown compute_lease action %q (want list, recommend, acquire, heartbeat, renew, release, or override)", params.Action))
+		return errToolResult(fmt.Sprintf("unknown compute_lease action %q (want list, status, recommend, acquire, accept, decline, cancel_wait, heartbeat, renew, release, or override)", params.Action))
 	}
 }

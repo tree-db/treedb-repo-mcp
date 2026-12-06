@@ -375,8 +375,12 @@ func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpO
 	}
 	waitBG := md.StartBackgroundSync(ctx)
 	var waitProber func()
+	var waitSweeper func()
 	if cs := md.ControlStore(); cs != nil && cs.Coord() != nil {
 		waitProber = coord.StartComputePressureProber(ctx, cs.Coord(), coord.ComputeProberConfig{
+			Logf: log.Printf,
+		})
+		waitSweeper = coord.StartComputeWaitlistSweeper(ctx, cs.Coord(), coord.ComputeWaitlistSweeperConfig{
 			Logf: log.Printf,
 		})
 	}
@@ -389,6 +393,9 @@ func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpO
 	cancel()
 	if waitInit != nil {
 		waitInit()
+	}
+	if waitSweeper != nil {
+		waitSweeper()
 	}
 	if waitProber != nil {
 		waitProber()

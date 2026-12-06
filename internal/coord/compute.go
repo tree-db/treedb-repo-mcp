@@ -125,9 +125,14 @@ type ComputeLeaseRecord struct {
 	Slots           int             `json:"slots"`
 	Exclusive       bool            `json:"exclusive,omitempty"`
 	EstMemGB        float64         `json:"est_mem_gb,omitempty"`
-	State           string          `json:"state"` // active | stale | released | expired
-	IsStale         bool            `json:"is_stale,omitempty"`
-	ExpiresInSec    int64           `json:"expires_in_sec,omitempty"`
+	State           string               `json:"state"` // active | pending_ack | stale | released | expired
+	IsStale         bool                 `json:"is_stale,omitempty"`
+	AckDeadline     int64                `json:"ack_deadline,omitempty"`
+	AckDeadlineISO  string               `json:"ack_deadline_iso,omitempty"`
+	AckInSec        int64                `json:"ack_in_sec,omitempty"`
+	PendingWaiterID string               `json:"pending_waiter_id,omitempty"`
+	WaiterMeta      *ComputeWaiterRecord `json:"waiter_meta,omitempty"`
+	ExpiresInSec    int64                `json:"expires_in_sec,omitempty"`
 	StaleForSec     int64           `json:"stale_for_sec,omitempty"`
 	CreatedAt       int64           `json:"created_at"`
 	CreatedAtISO    string          `json:"created_at_iso"`
@@ -156,6 +161,8 @@ type ComputeAcquireInput struct {
 	RequireTags  []string              `json:"require_tags,omitempty"`
 	Force        bool                  `json:"force,omitempty"`
 	TTLSec       int64                 `json:"ttl_sec,omitempty"`
+	WaitIfBusy   bool                  `json:"wait_if_busy,omitempty"`
+	WaitTTLSec   int64                 `json:"wait_ttl_sec,omitempty"`
 	HostPressure *ComputePressureInput `json:"host_pressure,omitempty"`
 }
 
@@ -214,25 +221,34 @@ type ComputeRecommendation struct {
 
 // ComputeLeaseResult is returned by compute lease mutations.
 type ComputeLeaseResult struct {
-	Acquired       bool                    `json:"acquired,omitempty"`
-	Renewed        bool                    `json:"renewed,omitempty"`
-	Released       bool                    `json:"released,omitempty"`
-	Overridden     bool                    `json:"overridden,omitempty"`
-	Lease          *ComputeLeaseRecord     `json:"lease,omitempty"`
-	Host           *ComputeHostRecord      `json:"host,omitempty"`
-	RecommendedGoP int                     `json:"recommended_go_p,omitempty"`
-	Reason         string                  `json:"reason,omitempty"`
-	Candidates     []ComputeHostStatus     `json:"candidates,omitempty"`
+	Acquired       bool                 `json:"acquired,omitempty"`
+	Queued         bool                 `json:"queued,omitempty"`
+	Accepted       bool                 `json:"accepted,omitempty"`
+	Declined       bool                 `json:"declined,omitempty"`
+	Cancelled      bool                 `json:"cancelled,omitempty"`
+	CancelledIDs   []string             `json:"cancelled_ids,omitempty"`
+	Renewed        bool                 `json:"renewed,omitempty"`
+	Released       bool                 `json:"released,omitempty"`
+	Overridden     bool                 `json:"overridden,omitempty"`
+	Lease          *ComputeLeaseRecord  `json:"lease,omitempty"`
+	Waiter         *ComputeWaiterRecord `json:"waiter,omitempty"`
+	QueuePosition  int                  `json:"queue_position,omitempty"`
+	Host           *ComputeHostRecord   `json:"host,omitempty"`
+	RecommendedGoP int                  `json:"recommended_go_p,omitempty"`
+	Reason         string               `json:"reason,omitempty"`
+	Candidates     []ComputeHostStatus  `json:"candidates,omitempty"`
 }
 
 // ComputePoolSnapshot is the complete pool view for /api/compute and /dashboard.
 type ComputePoolSnapshot struct {
-	GeneratedAtISO string              `json:"generated_at_iso"`
-	Hosts          []ComputeHostStatus `json:"hosts"`
-	ActiveLeases   int                 `json:"active_leases"`
-	StaleLeases    int                 `json:"stale_leases"`
-	TotalSlots     int                 `json:"total_slots"`
-	UsedSlots      int                 `json:"used_slots"`
+	GeneratedAtISO string                `json:"generated_at_iso"`
+	Hosts          []ComputeHostStatus   `json:"hosts"`
+	ActiveLeases   int                   `json:"active_leases"`
+	StaleLeases    int                   `json:"stale_leases"`
+	TotalSlots     int                   `json:"total_slots"`
+	UsedSlots      int                   `json:"used_slots"`
+	Waitlist       []ComputeWaiterRecord `json:"waitlist,omitempty"`
+	WaitlistCount  int                   `json:"waitlist_count,omitempty"`
 }
 
 type workloadDefaults struct {
@@ -365,7 +381,8 @@ func newComputeLeaseID() string {
 
 func hydrateComputeLease(rec ComputeLeaseRecord, now time.Time) ComputeLeaseRecord {
 	nowUnix := now.Unix()
-	if rec.State == "active" {
+	switch rec.State {
+	case "active":
 		if nowUnix > rec.ExpiresAt {
 			rec.State = "stale"
 			rec.IsStale = true
@@ -376,7 +393,17 @@ func hydrateComputeLease(rec ComputeLeaseRecord, now time.Time) ComputeLeaseReco
 			rec.ExpiresInSec = rec.ExpiresAt - nowUnix
 			rec.StaleForSec = 0
 		}
-	} else {
+	case "pending_ack":
+		rec.IsStale = false
+		rec.StaleForSec = 0
+		if rec.AckDeadline > nowUnix {
+			rec.AckInSec = rec.AckDeadline - nowUnix
+			rec.ExpiresInSec = rec.AckInSec
+		} else {
+			rec.AckInSec = 0
+			rec.ExpiresInSec = 0
+		}
+	default:
 		rec.IsStale = rec.State == "stale"
 		rec.ExpiresInSec = 0
 	}
@@ -525,8 +552,13 @@ func (s *Service) RegisterComputeHost(_ context.Context, in RegisterComputeHostI
 		s.mu.Unlock()
 		return ComputeHostRecord{}, err
 	}
+	var msgs []SendMessageInput
+	if rec.Status == "active" && s.hasWaitersOrPendingAcksLocked() {
+		msgs, _ = s.advanceWaitlistLocked(now)
+	}
 	s.mu.Unlock()
 	_ = s.flushUnlocked()
+	s.sendWaitlistMessages(context.Background(), msgs)
 	return rec, nil
 }
 
@@ -572,8 +604,13 @@ func (s *Service) SetComputeHostStatus(_ context.Context, hostID, status string)
 		s.mu.Unlock()
 		return ComputeHostRecord{}, err
 	}
+	var msgs []SendMessageInput
+	if normStatus == "active" && s.hasWaitersOrPendingAcksLocked() {
+		msgs, _ = s.advanceWaitlistLocked(now)
+	}
 	s.mu.Unlock()
 	_ = s.flushUnlocked()
+	s.sendWaitlistMessages(context.Background(), msgs)
 	return rec, nil
 }
 
@@ -646,7 +683,16 @@ func (s *Service) ReportComputePressure(_ context.Context, in ComputePressureInp
 		s.computePressure = make(map[string]ComputePressureSnapshot)
 	}
 	s.computePressure[hid] = snap
+	var msgs []SendMessageInput
+	mutated := false
+	if !s.readOnly && s.hasWaitersOrPendingAcksLocked() {
+		msgs, mutated = s.advanceWaitlistLocked(now)
+	}
 	s.mu.Unlock()
+	if mutated {
+		_ = s.flushUnlocked()
+	}
+	s.sendWaitlistMessages(context.Background(), msgs)
 	return snap, nil
 }
 
@@ -800,6 +846,10 @@ func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []
 		switch l.State {
 		case "active":
 			activeByHost[l.HostID] = append(activeByHost[l.HostID], l)
+		case "pending_ack":
+			if l.AckDeadline == 0 || nowUnix <= l.AckDeadline {
+				activeByHost[l.HostID] = append(activeByHost[l.HostID], l)
+			}
 		case "stale":
 			staleByHost[l.HostID] = append(staleByHost[l.HostID], l)
 		}
@@ -812,12 +862,16 @@ func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []
 			ActiveLeases: activeByHost[h.HostID],
 			StaleLeases:  staleByHost[h.HostID],
 		}
+		var pendingAckMemGB float64
 		for _, l := range st.ActiveLeases {
 			if l.Exclusive {
 				st.ExclusiveHeld = true
 				st.UsedSlots = h.MaxSlots
 			} else {
 				st.UsedSlots += max(1, l.Slots)
+			}
+			if l.State == "pending_ack" && l.EstMemGB > 0 {
+				pendingAckMemGB += l.EstMemGB
 			}
 		}
 		if st.UsedSlots > h.MaxSlots {
@@ -832,7 +886,7 @@ func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []
 			freshPressure = &cp
 			st.Pressure = freshPressure
 		}
-		shadow := s.shadowMemGBLocked(h.HostID, nowUnix)
+		shadow := math.Round((s.shadowMemGBLocked(h.HostID, nowUnix)+pendingAckMemGB)*100) / 100
 		st.ShadowMemGB = shadow
 		if freshPressure != nil && freshPressure.HasMemAvail {
 			eff := math.Max(0, freshPressure.MemAvailGB-shadow)
@@ -995,11 +1049,14 @@ func (s *Service) ComputePoolSnapshot(_ context.Context) (ComputePoolSnapshot, e
 	now := s.nowFn()
 	s.mu.RLock()
 	hosts := s.evaluateHostsLocked(ComputeAcquireInput{AllowCloud: true}, now)
+	waitlist := s.loadComputeWaitersLocked(now)
 	s.mu.RUnlock()
 
 	snap := ComputePoolSnapshot{
 		GeneratedAtISO: now.Format(time.RFC3339),
 		Hosts:          hosts,
+		Waitlist:       waitlist,
+		WaitlistCount:  len(waitlist),
 	}
 	for _, h := range hosts {
 		if h.EffectiveState != "expired" && h.EffectiveState != "offline" {
@@ -1132,10 +1189,20 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 	if in.HostPressure != nil {
 		s.recordPressureLocked(in.HostPressure, explicitHost, agentID, now)
 	}
+	if in.WaitIfBusy {
+		if existingOffer := s.findMatchingPendingOfferLocked(agentID, wd.Name, explicitHost, now); existingOffer != nil {
+			s.mu.Unlock()
+			return ComputeLeaseResult{
+				Acquired: false,
+				Lease:    existingOffer,
+				Reason: fmt.Sprintf("pending_ack compute lease offer %s on %s is already awaiting your accept (deadline %s); call compute_lease(action=\"accept\", lease_id=%q, agent_id=%q)",
+					existingOffer.LeaseID, existingOffer.HostID, existingOffer.AckDeadlineISO, existingOffer.LeaseID, agentID),
+			}, nil
+		}
+	}
 	candidates := s.evaluateHostsLocked(in, now)
 	chosen := pickBestCandidate(candidates, explicitHost)
 	if chosen == nil {
-		s.mu.Unlock()
 		reason := "no eligible compute hosts available"
 		if explicitHost != "" {
 			for _, c := range candidates {
@@ -1145,6 +1212,24 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 				}
 			}
 		}
+		if in.WaitIfBusy {
+			waiter, pos, wErr := s.enqueueComputeWaiterLocked(in, wd, reqSlots, reqExclusive, reqEstMem, ttl, now)
+			s.mu.Unlock()
+			if wErr != nil {
+				return ComputeLeaseResult{}, wErr
+			}
+			_ = s.flushUnlocked()
+			return ComputeLeaseResult{
+				Acquired:      false,
+				Queued:        true,
+				Waiter:        &waiter,
+				QueuePosition: pos,
+				Reason: fmt.Sprintf("%s; queued in FIFO waitlist at position %d (waiter_id=%s). Arm `watch_messages.py --agent-id %s --once --no-replay` and call `compute_lease(action=\"accept\", lease_id=...)` within %ds when offered.",
+					reason, pos, waiter.WaiterID, agentID, DefaultComputeAckTimeoutSec),
+				Candidates: candidates,
+			}, nil
+		}
+		s.mu.Unlock()
 		return ComputeLeaseResult{
 			Acquired:   false,
 			Reason:     reason,
@@ -1184,6 +1269,9 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
 	}
+	// Atomically remove any matching queued waiter or expired pending_ack offer
+	// now fulfilled by this direct grant.
+	s.removeMatchingWaitersLocked(agentID, wd.Name, explicitHost, chosen.Host.HostID, now)
 	// Record 20s pending-reservation shadow in memory to prevent thundering herds.
 	if s.computeShadows == nil {
 		s.computeShadows = make(map[string][]computeShadowEntry)
@@ -1243,6 +1331,10 @@ func (s *Service) HeartbeatComputeLease(_ context.Context, in ComputeHeartbeatIn
 	if rec.State == "released" || rec.State == "expired" {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q is already %s", lid, rec.State)
+	}
+	if rec.State == "pending_ack" {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q is pending_ack; call action=accept within ack_deadline", lid)
 	}
 	aid := strings.TrimSpace(in.AgentID)
 	if aid != "" && !strings.EqualFold(aid, rec.HolderAgentID) {
@@ -1317,11 +1409,15 @@ func (s *Service) ReleaseComputeLease(_ context.Context, in ComputeReleaseInput)
 	}
 	rec = hydrateComputeLease(rec, now)
 	aid := strings.TrimSpace(in.AgentID)
-	if !in.Force && rec.State == "active" && aid != "" && !strings.EqualFold(aid, rec.HolderAgentID) {
+	if !in.Force && (rec.State == "active" || rec.State == "pending_ack") && aid != "" && !strings.EqualFold(aid, rec.HolderAgentID) {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, fmt.Errorf("NOT_LEASE_HOLDER: compute lease %q is held by %q, not %q", lid, rec.HolderAgentID, aid)
 	}
 	rec.State = "released"
+	rec.AckDeadline = 0
+	rec.AckDeadlineISO = ""
+	rec.AckInSec = 0
+	rec.WaiterMeta = nil
 	rec.UpdatedAt = now.Unix()
 	rec.UpdatedAtISO = now.Format(time.RFC3339)
 	updated, err := jsoncodec.Marshal(rec)
@@ -1333,8 +1429,10 @@ func (s *Service) ReleaseComputeLease(_ context.Context, in ComputeReleaseInput)
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
 	}
+	msgs, _ := s.advanceWaitlistLocked(now)
 	s.mu.Unlock()
 	_ = s.flushUnlocked()
+	s.sendWaitlistMessages(context.Background(), msgs)
 	rec = hydrateComputeLease(rec, now)
 	return ComputeLeaseResult{Released: true, Lease: &rec}, nil
 }
@@ -1388,6 +1486,10 @@ func (s *Service) OverrideComputeLease(_ context.Context, in ComputeOverrideInpu
 		rec.Overrides = rec.Overrides[len(rec.Overrides)-maxOverrideHistory:]
 	}
 	rec.State = "released"
+	rec.AckDeadline = 0
+	rec.AckDeadlineISO = ""
+	rec.AckInSec = 0
+	rec.WaiterMeta = nil
 	rec.UpdatedAt = nowUnix
 	rec.UpdatedAtISO = nowISO
 	updated, err := jsoncodec.Marshal(rec)
@@ -1399,8 +1501,10 @@ func (s *Service) OverrideComputeLease(_ context.Context, in ComputeOverrideInpu
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
 	}
+	msgs, _ := s.advanceWaitlistLocked(now)
 	s.mu.Unlock()
 	_ = s.flushUnlocked()
+	s.sendWaitlistMessages(context.Background(), msgs)
 	rec = hydrateComputeLease(rec, now)
 	return ComputeLeaseResult{Overridden: true, Lease: &rec}, nil
 }
@@ -1432,7 +1536,7 @@ func (s *Service) ListComputeLeases(_ context.Context, hostID, agentID, status s
 		switch st {
 		case "all":
 		case "open":
-			if l.State != "active" && l.State != "stale" {
+			if l.State != "active" && l.State != "pending_ack" && l.State != "stale" {
 				continue
 			}
 		default:

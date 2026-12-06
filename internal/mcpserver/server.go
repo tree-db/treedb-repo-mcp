@@ -635,7 +635,7 @@ func (s *Server) serverInstructionsFor(ctx context.Context) string {
 			"Call memory_retain (with linked_paths, linked_symbols, entities, and relations) ONLY for evergreen Knowledge Base entries (architecture, invariants, design decisions, gotchas, runbooks, preferences) — NEVER store chronological sprint/PR completion reports or Handoff notes via memory_retain (use register_turn for Activity Log milestones and memory_handoff for transient branch state). " +
 			"Scope active bug/incident working handoffs (memory_handoff -> memory_pack) to the current branch or namespace=\"incident:<id>\" when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents). " +
 			"Use memory_link and memory_graph for entity relationships, memory_consolidate for duplicate cleanup, and memory_invalidate to retire outdated facts. " +
-			"Coordinate across parallel agents with agent_activity, register_turn (call ONCE at task/run start with status=\"working\", optionally at major milestones, and ONCE when the autonomous run finishes or hands back to the user with status=\"done\"|\"idle\"|\"blocked\"|\"failed\" — do NOT call on every micro-step or CI/timer poll; stay working while waiting on CI/builds/subagents), agent_message (send/inbox/ack/wait direct or broadcast '*'), optional cooperative heartbeat leases via agent_lease (acquire/heartbeat/release/override with monotonic fence_token and audited overrides), and compute_lease(action=\"acquire\", auto_pick=true, workload=\"go-test-race\"|\"go-build\"|\"bench\") before heavy builds, -race tests, or benchmarks so load spreads across host185/host111/host171/laptop."
+			"Coordinate across parallel agents with agent_activity, register_turn (call ONCE at task/run start with status=\"working\", optionally at major milestones, and ONCE when the autonomous run finishes or hands back to the user with status=\"done\"|\"idle\"|\"blocked\"|\"failed\" — do NOT call on every micro-step or CI/timer poll; stay working while waiting on CI/builds/subagents), agent_message (send/inbox/ack/wait direct or broadcast '*'), optional cooperative heartbeat leases via agent_lease (acquire/heartbeat/release/override with monotonic fence_token and audited overrides), and compute_lease(action=\"acquire\", auto_pick=true, workload=\"go-test-race\"|\"go-build\"|\"bench\", wait_if_busy=true) before heavy builds, -race tests, or benchmarks so load spreads across host185/host111/host171/laptop (if queued, arm watch_messages.py --once --no-replay and call compute_lease(action=\"accept\", lease_id=...) within 60s of the offer message; otherwise active agents move to the back of the queue and inactive agents lose their spot)."
 	}
 	if s.activeProfile(ctx) == ProfileCode {
 		return "TreeDB code-only MCP. Execute in <=3 parallel MCP waves (issue multiple batched MCP calls per turn; avoid shell grep/find/cat): " +
@@ -656,7 +656,7 @@ func (s *Server) serverInstructionsFor(ctx context.Context) string {
 		"(3 — Verify & Stop) conclude as soon as target files/symbols/chains are verified. Use search_github(exclude_bots=true) + get_github_thread for issues/PRs. Pass ref=\"HEAD\" (or a commit SHA) for commit-exact verification. " +
 		"When NOT to use a remote MCP server: for uncommitted local working-tree edits, untracked files, or exact lines of a single local file you already have open for editing, read the local file directly (remote mirrors only index pushed git commits; a local stdio daemon with fsnotify tracks live dirty-tree edits). " +
 		"For Agentic Knowledge Base vs. Activity Log: call memory_pack at task start, use memory_retain ONLY for evergreen Knowledge Base facts (architecture, invariants, decisions, gotchas, runbooks, preferences with linked_paths/linked_symbols — NEVER chronological PR/sprint completion logs or Handoff notes), use memory_handoff for transient branch/incident continuation state, and use register_turn for Activity Log task checkpoints and milestones. " +
-		"For Multi-Agent Coordination & Presence: call register_turn(status=\"working\", ...) ONCE when starting an autonomous task/run (and optionally at major milestones) so /dashboard shows you as Active Now, and call register_turn(status=\"done\"|\"idle\"|\"blocked\"|\"failed\", ...) ONCE when the autonomous run finishes or hands control back to the user. Do NOT call register_turn on every model wakeup, micro-step, or CI/timer poll (stay working while waiting on CI/builds/tests/subagents; harness hooks and normal MCP tool calls keep presence warm at zero extra tokens). Use agent_activity to inspect active/inactive peers, leases, and inbox, agent_message (send/inbox/ack/wait) for direct or '*' broadcast push messages, optional agent_lease (acquire/heartbeat/release/override) to claim PRs/issues/paths with TTL heartbeats, path-overlap checks, monotonic fence_token, and audited overrides, and compute_lease(action=\"acquire\", auto_pick=true, workload=\"go-test-race\"|\"go-build\"|\"bench\") before heavy Go builds, -race tests, or benchmarks (releasing on completion) so work balances across host185/host111/host171/laptop without swapping."
+		"For Multi-Agent Coordination & Presence: call register_turn(status=\"working\", ...) ONCE when starting an autonomous task/run (and optionally at major milestones) so /dashboard shows you as Active Now, and call register_turn(status=\"done\"|\"idle\"|\"blocked\"|\"failed\", ...) ONCE when the autonomous run finishes or hands control back to the user. Do NOT call register_turn on every model wakeup, micro-step, or CI/timer poll (stay working while waiting on CI/builds/tests/subagents; harness hooks and normal MCP tool calls keep presence warm at zero extra tokens). Use agent_activity to inspect active/inactive peers, leases, and inbox, agent_message (send/inbox/ack/wait) for direct or '*' broadcast push messages, optional agent_lease (acquire/heartbeat/release/override) to claim PRs/issues/paths with TTL heartbeats, path-overlap checks, monotonic fence_token, and audited overrides, and compute_lease(action=\"acquire\", auto_pick=true, workload=\"go-test-race\"|\"go-build\"|\"bench\", wait_if_busy=true) before heavy Go builds, -race tests, or benchmarks (releasing on completion) so work balances across host185/host111/host171/laptop without swapping; if busy, pass wait_if_busy=true, arm watch_messages.py --once --no-replay, and call compute_lease(action=\"accept\", lease_id=...) within 60s of receiving the offer message (otherwise active agents move to the back of the queue and inactive agents lose their spot)."
 }
 
 func (s *Server) dispatchTool(ctx context.Context, name string, args jsoncodec.RawMessage) toolCallResult {
@@ -3649,12 +3649,12 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "compute_lease",
-			Description: "Capacity-aware compute slot and exclusive benchmark leasing (auto_pick, workload profiles, optional host_pressure).",
+			Description: "Capacity-aware compute slot and exclusive benchmark leasing with FIFO waitlist and 60s ack-to-accept offers. If busy, pass wait_if_busy=true, arm watch_messages.py --once --no-replay, and call action=\"accept\" with lease_id within 60s of the offer message (unacked offers move active agents to the back of the queue and drop inactive agents).",
 			Annotations: localWriteAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":        map[string]any{"type": "string", "enum": []string{"list", "recommend", "acquire", "heartbeat", "renew", "release", "override"}},
+					"action":        map[string]any{"type": "string", "enum": []string{"list", "status", "recommend", "acquire", "accept", "decline", "cancel_wait", "heartbeat", "renew", "release", "override"}},
 					"lease_id":      map[string]any{"type": "string"},
 					"host_id":       map[string]any{"type": "string"},
 					"auto_pick":     map[string]any{"type": "boolean"},
@@ -3671,8 +3671,11 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"require_tags":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"force":         map[string]any{"type": "boolean"},
 					"ttl_sec":       map[string]any{"type": "integer"},
+					"wait_if_busy":  map[string]any{"type": "boolean"},
+					"wait_ttl_sec":  map[string]any{"type": "integer"},
+					"waiter_id":     map[string]any{"type": "string"},
 					"reason":        map[string]any{"type": "string"},
-					"status":        map[string]any{"type": "string", "enum": []string{"open", "active", "stale", "released", "all"}},
+					"status":        map[string]any{"type": "string", "enum": []string{"open", "active", "pending_ack", "stale", "released", "all"}},
 					"host_pressure": map[string]any{"type": "object"},
 				},
 				"required": []string{"action"},

@@ -25,8 +25,9 @@ const (
 	ColAgentMessages = "agent_messages"
 	ColAgentLeases   = "agent_leases"
 	ColCoordTurns    = "coord_turns"
-	ColComputeHosts  = "compute_hosts"
-	ColComputeLeases = "compute_leases"
+	ColComputeHosts   = "compute_hosts"
+	ColComputeLeases  = "compute_leases"
+	ColComputeWaiters = "compute_waiters"
 
 	DefaultLeaseTTLSec   = 1800       // 30 minutes
 	MinLeaseTTLSec       = 15         // 15 seconds
@@ -331,11 +332,13 @@ type Service struct {
 	leaseCol        *collections.Collection
 	turnCol         *collections.Collection
 	presenceCol     *collections.Collection
-	computeHostCol  *collections.Collection
-	computeLeaseCol *collections.Collection
+	computeHostCol   *collections.Collection
+	computeLeaseCol  *collections.Collection
+	computeWaiterCol *collections.Collection
 
 	computePressure map[string]ComputePressureSnapshot
 	computeShadows  map[string][]computeShadowEntry
+	waiterSeq       int64
 
 	broker   *pushBroker
 	presence *presenceState
@@ -674,6 +677,19 @@ func (s *Service) ensureCollections() error {
 				{Name: "expires_at", Field: "expires_at", ValueType: collections.IndexValueInt64},
 			},
 		},
+		{
+			Name: ColComputeWaiters,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "agent_lower", Field: "agent_lower", ValueType: collections.IndexValueString},
+				{Name: "created_at", Field: "created_at", ValueType: collections.IndexValueInt64},
+				{Name: "expires_at", Field: "expires_at", ValueType: collections.IndexValueInt64},
+			},
+		},
 	}
 
 	opened := make(map[string]*collections.Collection, len(metas))
@@ -702,6 +718,7 @@ func (s *Service) ensureCollections() error {
 	s.presenceCol = opened[ColAgentPresence]
 	s.computeHostCol = opened[ColComputeHosts]
 	s.computeLeaseCol = opened[ColComputeLeases]
+	s.computeWaiterCol = opened[ColComputeWaiters]
 	if s.computePressure == nil {
 		s.computePressure = make(map[string]ComputePressureSnapshot)
 	}
@@ -987,6 +1004,8 @@ func (s *Service) reopenCollectionLocked(col *collections.Collection) *collectio
 		name = ColComputeHosts
 	case s.computeLeaseCol:
 		name = ColComputeLeases
+	case s.computeWaiterCol:
+		name = ColComputeWaiters
 	default:
 		return col
 	}
@@ -1007,6 +1026,8 @@ func (s *Service) reopenCollectionLocked(col *collections.Collection) *collectio
 		s.computeHostCol = reopened
 	case ColComputeLeases:
 		s.computeLeaseCol = reopened
+	case ColComputeWaiters:
+		s.computeWaiterCol = reopened
 	}
 	return reopened
 }

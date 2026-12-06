@@ -1,0 +1,923 @@
+package coord
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+)
+
+const (
+	DefaultComputeWaitTTLSec            = 4 * 3600 // 14400s (4h)
+	MinComputeWaitTTLSec                = 60       // 1 minute
+	MaxComputeWaitTTLSec                = 24 * 3600
+	DefaultComputeAckTimeoutSec         = 60 // 60s ack-to-accept offer window
+	DefaultComputeMaxMissedAcks         = 2
+	DefaultComputeWaitlistSweepInterval = 5 * time.Second
+	computeSchedulerAgentID             = "treedb-compute-scheduler"
+	waiterActivePresenceWindowSec       = 15 * 60 // 15m presence recency for active/online requeue
+)
+
+// ComputeWaiterRecord is a durable FIFO waitlist entry stored in TreeDB (compute_waiters).
+type ComputeWaiterRecord struct {
+	WaiterID      string   `json:"waiter_id"`
+	AgentID       string   `json:"agent_id"`
+	AgentLower    string   `json:"agent_lower,omitempty"`
+	SessionID     string   `json:"session_id,omitempty"`
+	HostID        string   `json:"host_id,omitempty"`
+	Workload      string   `json:"workload"`
+	Repo          string   `json:"repo,omitempty"`
+	TaskRef       string   `json:"task_ref,omitempty"`
+	Slots         int      `json:"slots"`
+	Exclusive     bool     `json:"exclusive,omitempty"`
+	EstMemGB      float64  `json:"est_mem_gb,omitempty"`
+	RequireTags   []string `json:"require_tags,omitempty"`
+	PreferTags    []string `json:"prefer_tags,omitempty"`
+	AllowCloud    bool     `json:"allow_cloud,omitempty"`
+	TTLSec        int64    `json:"ttl_sec,omitempty"`
+	WaitTTLSec    int64    `json:"wait_ttl_sec,omitempty"`
+	CreatedAt     int64    `json:"created_at"`
+	CreatedAtISO  string   `json:"created_at_iso,omitempty"`
+	CreatedSeq    int64    `json:"created_seq,omitempty"`
+	UpdatedAt     int64    `json:"updated_at"`
+	UpdatedAtISO  string   `json:"updated_at_iso,omitempty"`
+	ExpiresAt     int64    `json:"expires_at"`
+	ExpiresAtISO  string   `json:"expires_at_iso,omitempty"`
+	MissedAcks    int      `json:"missed_acks,omitempty"`
+	MaxMissedAcks int      `json:"max_missed_acks,omitempty"`
+	QueuePosition int      `json:"queue_position,omitempty"`
+}
+
+// ComputeAcceptInput accepts a pending_ack compute lease offer.
+type ComputeAcceptInput struct {
+	LeaseID   string `json:"lease_id"`
+	AgentID   string `json:"agent_id"`
+	SessionID string `json:"session_id,omitempty"`
+}
+
+// ComputeDeclineInput declines a pending_ack compute lease offer.
+type ComputeDeclineInput struct {
+	LeaseID   string `json:"lease_id"`
+	AgentID   string `json:"agent_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+}
+
+// ComputeCancelWaitInput removes one or all waitlist entries for an agent.
+type ComputeCancelWaitInput struct {
+	WaiterID string `json:"waiter_id,omitempty"`
+	AgentID  string `json:"agent_id,omitempty"`
+}
+
+// ComputeWaitlistSweeperConfig configures the background compute waitlist sweeper.
+type ComputeWaitlistSweeperConfig struct {
+	Interval time.Duration
+	Logf     func(format string, args ...any)
+}
+
+func newComputeWaiterID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "cwait_" + hex.EncodeToString(b[:])
+}
+
+func clampComputeWaitTTL(sec int64) int64 {
+	if sec <= 0 {
+		return DefaultComputeWaitTTLSec
+	}
+	if sec < MinComputeWaitTTLSec {
+		return MinComputeWaitTTLSec
+	}
+	if sec > MaxComputeWaitTTLSec {
+		return MaxComputeWaitTTLSec
+	}
+	return sec
+}
+
+func (s *Service) nextWaiterSeqLocked() int64 {
+	s.waiterSeq++
+	return s.waiterSeq
+}
+
+func sortWaitersFIFO(waiters []ComputeWaiterRecord) {
+	sort.Slice(waiters, func(i, j int) bool {
+		if waiters[i].CreatedAt != waiters[j].CreatedAt {
+			return waiters[i].CreatedAt < waiters[j].CreatedAt
+		}
+		if waiters[i].CreatedSeq != waiters[j].CreatedSeq {
+			return waiters[i].CreatedSeq < waiters[j].CreatedSeq
+		}
+		return waiters[i].WaiterID < waiters[j].WaiterID
+	})
+}
+
+func (s *Service) loadComputeWaitersLocked(now time.Time) []ComputeWaiterRecord {
+	if s.computeWaiterCol == nil {
+		return nil
+	}
+	nowUnix := now.Unix()
+	var out []ComputeWaiterRecord
+	_ = forEachDoc(s.computeWaiterCol, func(_, doc []byte) error {
+		var w ComputeWaiterRecord
+		if DecodeComputeWaiterRecord(doc, &w) == nil && w.WaiterID != "" {
+			if w.ExpiresAt > 0 && nowUnix > w.ExpiresAt {
+				return nil
+			}
+			out = append(out, w)
+		}
+		return nil
+	})
+	sortWaitersFIFO(out)
+	for i := range out {
+		out[i].QueuePosition = i + 1
+	}
+	return out
+}
+
+func (s *Service) loadAllComputeWaitersRawLocked() []ComputeWaiterRecord {
+	if s.computeWaiterCol == nil {
+		return nil
+	}
+	var out []ComputeWaiterRecord
+	_ = forEachDoc(s.computeWaiterCol, func(_, doc []byte) error {
+		var w ComputeWaiterRecord
+		if DecodeComputeWaiterRecord(doc, &w) == nil && w.WaiterID != "" {
+			out = append(out, w)
+		}
+		return nil
+	})
+	sortWaitersFIFO(out)
+	return out
+}
+
+func (s *Service) hasWaitersOrPendingAcksLocked() bool {
+	if s.computeWaiterCol != nil {
+		found := false
+		_ = forEachDoc(s.computeWaiterCol, func(_, _ []byte) error {
+			found = true
+			return errStopScan
+		})
+		if found {
+			return true
+		}
+	}
+	if s.computeLeaseCol != nil {
+		found := false
+		_ = forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
+			var l ComputeLeaseRecord
+			if DecodeComputeLeaseRecord(doc, &l) == nil && l.State == "pending_ack" {
+				found = true
+				return errStopScan
+			}
+			return nil
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+var errStopScan = errors.New("stop scan")
+
+// isAgentActiveOnlineLocked checks agent_presence to see whether agentID is
+// currently working/online/active within waiterActivePresenceWindowSec (15m).
+func (s *Service) isAgentActiveOnlineLocked(agentID string, nowUnix int64) bool {
+	aidLow := strings.ToLower(strings.TrimSpace(agentID))
+	if aidLow == "" {
+		return false
+	}
+	if s.presenceCol != nil {
+		active := false
+		_ = forEachDoc(s.presenceCol, func(_, raw []byte) error {
+			var p AgentPresenceRecord
+			if DecodeAgentPresenceRecord(raw, &p) != nil {
+				return nil
+			}
+			if !strings.EqualFold(strings.TrimSpace(p.AgentID), aidLow) && !strings.EqualFold(strings.TrimSpace(p.AgentLower), aidLow) {
+				return nil
+			}
+			st := strings.ToLower(strings.TrimSpace(p.Status))
+			if st != "working" && st != "online" && st != "active" {
+				return nil
+			}
+			if p.LastSeenAt > 0 && nowUnix-p.LastSeenAt <= waiterActivePresenceWindowSec {
+				active = true
+				return errStopScan
+			}
+			return nil
+		})
+		if active {
+			return true
+		}
+	}
+	return false
+}
+
+// findMatchingPendingOfferLocked returns an existing live pending_ack offer
+// matching (agent_id, workload, host_id) so wait_if_busy retries do not create
+// duplicate waitlist entries after an offer has already been issued.
+// Caller must hold s.mu.Lock() or s.mu.RLock().
+func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost string, now time.Time) *ComputeLeaseRecord {
+	nowUnix := now.Unix()
+	leases := s.loadComputeLeasesLocked(now)
+	for i := range leases {
+		l := leases[i]
+		if l.State != "pending_ack" {
+			continue
+		}
+		if l.AckDeadline > 0 && nowUnix > l.AckDeadline {
+			continue
+		}
+		if !strings.EqualFold(l.HolderAgentID, agentID) || !strings.EqualFold(l.Workload, workload) {
+			continue
+		}
+		if explicitHost != "" {
+			waiterHost := ""
+			if l.WaiterMeta != nil {
+				waiterHost = normalizeHostID(l.WaiterMeta.HostID)
+			}
+			if l.HostID != explicitHost && waiterHost != explicitHost {
+				continue
+			}
+		}
+		cp := l
+		return &cp
+	}
+	return nil
+}
+
+// removeExpiredMatchingOffersLocked deletes any expired pending_ack offers for
+// (agentID, workload) whose host constraint matches explicitHost or chosenHostID,
+// so the sweeper cannot later requeue a request that was already retried/fulfilled.
+// Caller must hold s.mu.Lock().
+func (s *Service) removeExpiredMatchingOffersLocked(agentID, workload, explicitHost, chosenHostID string, now time.Time) {
+	if s.computeLeaseCol == nil {
+		return
+	}
+	nowUnix := now.Unix()
+	leases := s.loadComputeLeasesLocked(now)
+	for _, l := range leases {
+		if l.State != "pending_ack" || l.AckDeadline <= 0 || nowUnix <= l.AckDeadline {
+			continue
+		}
+		if !strings.EqualFold(l.HolderAgentID, agentID) || !strings.EqualFold(l.Workload, workload) {
+			continue
+		}
+		wh := ""
+		if l.WaiterMeta != nil {
+			wh = normalizeHostID(l.WaiterMeta.HostID)
+		}
+		if wh != "" && wh != explicitHost && (chosenHostID == "" || (wh != chosenHostID && l.HostID != chosenHostID)) {
+			continue
+		}
+		_, _ = s.deleteDoc(s.computeLeaseCol, []byte(l.LeaseID))
+	}
+}
+
+// removeMatchingWaitersLocked deletes any queued waiters AND any matching expired
+// pending_ack offers for (agentID, workload) whose host constraint is satisfied by
+// a direct acquisition on chosenHostID, so the sweeper cannot later requeue a
+// fulfilled request. Caller must hold s.mu.Lock().
+func (s *Service) removeMatchingWaitersLocked(agentID, workload, explicitHost, chosenHostID string, now time.Time) {
+	if s.computeWaiterCol != nil {
+		all := s.loadAllComputeWaitersRawLocked()
+		for _, w := range all {
+			if !strings.EqualFold(w.AgentID, agentID) || !strings.EqualFold(w.Workload, workload) {
+				continue
+			}
+			wh := normalizeHostID(w.HostID)
+			if wh != "" && wh != explicitHost && wh != chosenHostID {
+				continue
+			}
+			_, _ = s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID))
+		}
+	}
+	s.removeExpiredMatchingOffersLocked(agentID, workload, explicitHost, chosenHostID, now)
+}
+
+// enqueueComputeWaiterLocked deduplicates or inserts a FIFO waiter record.
+// Caller must hold s.mu.Lock().
+func (s *Service) enqueueComputeWaiterLocked(in ComputeAcquireInput, wd workloadDefaults, reqSlots int, reqExclusive bool, reqEstMem float64, leaseTTL int64, now time.Time) (ComputeWaiterRecord, int, error) {
+	if s.computeWaiterCol == nil {
+		return ComputeWaiterRecord{}, 0, errors.New("coord: compute waiter collection not initialized")
+	}
+	agentID := strings.TrimSpace(in.AgentID)
+	agentLow := strings.ToLower(agentID)
+	explicitHost := normalizeHostID(in.HostID)
+	waitTTL := clampComputeWaitTTL(in.WaitTTLSec)
+	nowUnix := now.Unix()
+	nowISO := now.Format(time.RFC3339)
+	expUnix := nowUnix + waitTTL
+	expISO := time.Unix(expUnix, 0).UTC().Format(time.RFC3339)
+
+	// Reconcile any matching expired pending_ack offers so a subsequent sweep
+	// cannot requeue the old WaiterMeta alongside this newly queued waiter.
+	s.removeExpiredMatchingOffersLocked(agentID, wd.Name, explicitHost, "", now)
+
+	existing := s.loadComputeWaitersLocked(now)
+	var rec ComputeWaiterRecord
+	found := false
+	for _, w := range existing {
+		if strings.EqualFold(w.AgentID, agentID) &&
+			strings.EqualFold(w.Workload, wd.Name) &&
+			normalizeHostID(w.HostID) == explicitHost {
+			rec = w
+			found = true
+			break
+		}
+	}
+	if !found {
+		rec = ComputeWaiterRecord{
+			WaiterID:      newComputeWaiterID(),
+			AgentID:       agentID,
+			AgentLower:    agentLow,
+			CreatedAt:     nowUnix,
+			CreatedAtISO:  nowISO,
+			CreatedSeq:    s.nextWaiterSeqLocked(),
+			MissedAcks:    0,
+			MaxMissedAcks: DefaultComputeMaxMissedAcks,
+		}
+	}
+	rec.AgentID = agentID
+	rec.AgentLower = agentLow
+	rec.SessionID = strings.TrimSpace(in.SessionID)
+	rec.HostID = explicitHost
+	rec.Workload = wd.Name
+	rec.Repo = strings.TrimSpace(in.Repo)
+	rec.TaskRef = strings.TrimSpace(in.TaskRef)
+	rec.Slots = reqSlots
+	rec.Exclusive = reqExclusive
+	rec.EstMemGB = reqEstMem
+	rec.RequireTags = normalizeTags(in.RequireTags)
+	rec.PreferTags = normalizeTags(in.PreferTags)
+	rec.AllowCloud = in.AllowCloud
+	rec.TTLSec = leaseTTL
+	rec.WaitTTLSec = waitTTL
+	rec.UpdatedAt = nowUnix
+	rec.UpdatedAtISO = nowISO
+	rec.ExpiresAt = expUnix
+	rec.ExpiresAtISO = expISO
+	if rec.MaxMissedAcks <= 0 {
+		rec.MaxMissedAcks = DefaultComputeMaxMissedAcks
+	}
+	rec.QueuePosition = 0
+
+	raw, err := jsoncodec.Marshal(rec)
+	if err != nil {
+		return ComputeWaiterRecord{}, 0, err
+	}
+	if err := s.putDoc(s.computeWaiterCol, []byte(rec.WaiterID), raw); err != nil {
+		return ComputeWaiterRecord{}, 0, err
+	}
+
+	// Recompute FIFO position.
+	all := s.loadComputeWaitersLocked(now)
+	pos := len(all)
+	for _, w := range all {
+		if w.WaiterID == rec.WaiterID {
+			pos = w.QueuePosition
+			break
+		}
+	}
+	rec.QueuePosition = pos
+	return rec, pos, nil
+}
+
+// advanceWaitlistLocked expires old waiters, revokes/requeues timed-out pending_ack
+// offers, and offers available hosts to FIFO waiters in order.
+// Caller must hold s.mu.Lock(). Outgoing messages MUST be sent after releasing s.mu.
+func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool) {
+	if s.readOnly || s.computeLeaseCol == nil || s.computeHostCol == nil || s.computeWaiterCol == nil {
+		return nil, false
+	}
+	nowUnix := now.Unix()
+	nowISO := now.Format(time.RFC3339)
+	mutated := false
+	var msgs []SendMessageInput
+
+	// 1. Expire any waiter with now > waiter.ExpiresAt.
+	rawWaiters := s.loadAllComputeWaitersRawLocked()
+	for _, w := range rawWaiters {
+		if w.ExpiresAt > 0 && nowUnix > w.ExpiresAt {
+			if deleted, err := s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID)); err == nil && deleted {
+				mutated = true
+			}
+		}
+	}
+
+	// 2. Check every pending_ack lease with now > AckDeadline.
+	justRequeued := make(map[string]struct{})
+	leases := s.loadComputeLeasesLocked(now)
+	for _, l := range leases {
+		if l.State != "pending_ack" || l.AckDeadline <= 0 || nowUnix <= l.AckDeadline {
+			continue
+		}
+		if deleted, err := s.deleteDoc(s.computeLeaseCol, []byte(l.LeaseID)); err == nil && deleted {
+			mutated = true
+		}
+
+		maxMissed := DefaultComputeMaxMissedAcks
+		prevMissed := 0
+		if l.WaiterMeta != nil {
+			prevMissed = l.WaiterMeta.MissedAcks
+			if l.WaiterMeta.MaxMissedAcks > 0 {
+				maxMissed = l.WaiterMeta.MaxMissedAcks
+			}
+		}
+		newMissed := prevMissed + 1
+		active := s.isAgentActiveOnlineLocked(l.HolderAgentID, nowUnix)
+
+		if active && newMissed < maxMissed {
+			var reqW ComputeWaiterRecord
+			if l.WaiterMeta != nil {
+				reqW = *l.WaiterMeta
+			} else {
+				reqW = ComputeWaiterRecord{
+					WaiterID:   firstNonEmpty(l.PendingWaiterID, newComputeWaiterID()),
+					AgentID:    l.HolderAgentID,
+					AgentLower: strings.ToLower(strings.TrimSpace(l.HolderAgentID)),
+					SessionID:  l.HolderSessionID,
+					Workload:   l.Workload,
+					Repo:       l.Repo,
+					TaskRef:    l.TaskRef,
+					Slots:      l.Slots,
+					Exclusive:  l.Exclusive,
+					EstMemGB:   l.EstMemGB,
+					TTLSec:     l.TTLSec,
+					WaitTTLSec: DefaultComputeWaitTTLSec,
+				}
+			}
+			if reqW.WaiterID == "" {
+				reqW.WaiterID = newComputeWaiterID()
+			}
+			if reqW.WaitTTLSec <= 0 {
+				reqW.WaitTTLSec = DefaultComputeWaitTTLSec
+			}
+			if reqW.ExpiresAt == 0 {
+				reqW.ExpiresAt = nowUnix + reqW.WaitTTLSec
+				reqW.ExpiresAtISO = time.Unix(reqW.ExpiresAt, 0).UTC().Format(time.RFC3339)
+			}
+			if reqW.ExpiresAt > nowUnix {
+				reqW.CreatedAt = nowUnix
+				reqW.CreatedAtISO = nowISO
+				reqW.CreatedSeq = s.nextWaiterSeqLocked()
+				reqW.UpdatedAt = nowUnix
+				reqW.UpdatedAtISO = nowISO
+				reqW.MissedAcks = newMissed
+				reqW.MaxMissedAcks = maxMissed
+				reqW.QueuePosition = 0
+				if raw, err := jsoncodec.Marshal(reqW); err == nil {
+					if err := s.putDoc(s.computeWaiterCol, []byte(reqW.WaiterID), raw); err == nil {
+						mutated = true
+						justRequeued[reqW.WaiterID] = struct{}{}
+					}
+				}
+				msgs = append(msgs, SendMessageInput{
+					FromAgentID: computeSchedulerAgentID,
+					ToAgentID:   l.HolderAgentID,
+					Priority:    "normal",
+					Repo:        l.Repo,
+					TaskRef:     l.TaskRef,
+					Subject:     fmt.Sprintf("Compute offer timed out — moved to back of queue (%s)", l.HostID),
+					Body: fmt.Sprintf("Your %ds compute lease offer %s on %s timed out without accept (%d/%d missed acks). Because you are still active/online, you were moved to the back of the FIFO waitlist (waiter_id=%s).",
+						DefaultComputeAckTimeoutSec, l.LeaseID, l.HostID, newMissed, maxMissed, reqW.WaiterID),
+				})
+				continue
+			}
+		}
+
+		// Drop from waitlist completely.
+		dropReason := "inactivity/offline"
+		if active && newMissed >= maxMissed {
+			dropReason = fmt.Sprintf("missed %d/%d offer acks", newMissed, maxMissed)
+		}
+		msgs = append(msgs, SendMessageInput{
+			FromAgentID: computeSchedulerAgentID,
+			ToAgentID:   l.HolderAgentID,
+			Priority:    "normal",
+			Repo:        l.Repo,
+			TaskRef:     l.TaskRef,
+			Subject:     fmt.Sprintf("Compute offer expired — removed from waitlist (%s)", l.HostID),
+			Body: fmt.Sprintf("Your %ds compute lease offer %s on %s expired without accept and you were removed from the compute waitlist (%s). Call compute_lease(action=\"acquire\", wait_if_busy=true, ...) to re-enter the queue when ready.",
+				DefaultComputeAckTimeoutSec, l.LeaseID, l.HostID, dropReason),
+		})
+	}
+
+	// 3. Scan active FIFO waitlist and offer eligible hosts.
+	waiters := s.loadComputeWaitersLocked(now)
+	for _, w := range waiters {
+		if _, skip := justRequeued[w.WaiterID]; skip {
+			continue
+		}
+		excl := w.Exclusive
+		req := ComputeAcquireInput{
+			HostID:      w.HostID,
+			AutoPick:    w.HostID == "",
+			AgentID:     w.AgentID,
+			SessionID:   w.SessionID,
+			Repo:        w.Repo,
+			TaskRef:     w.TaskRef,
+			Workload:    w.Workload,
+			Slots:       w.Slots,
+			Exclusive:   &excl,
+			EstMemGB:    w.EstMemGB,
+			AllowCloud:  w.AllowCloud,
+			PreferTags:  w.PreferTags,
+			RequireTags: w.RequireTags,
+			TTLSec:      w.TTLSec,
+		}
+		candidates := s.evaluateHostsLocked(req, now)
+		chosen := pickBestCandidate(candidates, normalizeHostID(w.HostID))
+		if chosen == nil {
+			continue
+		}
+
+		ackDeadline := nowUnix + DefaultComputeAckTimeoutSec
+		ackDeadlineISO := time.Unix(ackDeadline, 0).UTC().Format(time.RFC3339)
+		leaseTTL := w.TTLSec
+		if leaseTTL <= 0 {
+			leaseTTL = DefaultComputeLeaseTTLSec
+		}
+		wCopy := w
+		wCopy.QueuePosition = 0
+		rec := ComputeLeaseRecord{
+			LeaseID:         newComputeLeaseID(),
+			HostID:          chosen.Host.HostID,
+			HolderAgentID:   w.AgentID,
+			HolderLower:     strings.ToLower(w.AgentID),
+			HolderSessionID: w.SessionID,
+			Repo:            w.Repo,
+			TaskRef:         w.TaskRef,
+			Workload:        w.Workload,
+			Slots:           w.Slots,
+			Exclusive:       w.Exclusive,
+			EstMemGB:        w.EstMemGB,
+			State:           "pending_ack",
+			AckDeadline:     ackDeadline,
+			AckDeadlineISO:  ackDeadlineISO,
+			AckInSec:        DefaultComputeAckTimeoutSec,
+			PendingWaiterID: w.WaiterID,
+			WaiterMeta:      &wCopy,
+			ExpiresInSec:    DefaultComputeAckTimeoutSec,
+			CreatedAt:       nowUnix,
+			CreatedAtISO:    nowISO,
+			UpdatedAt:       nowUnix,
+			UpdatedAtISO:    nowISO,
+			ExpiresAt:       ackDeadline,
+			ExpiresAtISO:    ackDeadlineISO,
+			TTLSec:          leaseTTL,
+		}
+		raw, err := jsoncodec.Marshal(rec)
+		if err != nil {
+			continue
+		}
+		if err := s.putDoc(s.computeLeaseCol, []byte(rec.LeaseID), raw); err != nil {
+			continue
+		}
+		_, _ = s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID))
+		mutated = true
+
+		msgs = append(msgs, SendMessageInput{
+			FromAgentID: computeSchedulerAgentID,
+			ToAgentID:   w.AgentID,
+			Priority:    "high",
+			Repo:        w.Repo,
+			TaskRef:     w.TaskRef,
+			Subject:     fmt.Sprintf("Compute lease offer ready on %s (accept within %ds)", chosen.Host.HostID, DefaultComputeAckTimeoutSec),
+			Body: fmt.Sprintf("A compute slot is reserved for you until %s.\n"+
+				"lease_id=%s host_id=%s ssh_target=%s recommended_go_p=%d workload=%s slots=%d ack_deadline_iso=%s\n"+
+				"Accept within %ds: compute_lease(action=\"accept\", lease_id=%q, agent_id=%q)\n"+
+				"Or decline immediately: compute_lease(action=\"decline\", lease_id=%q, agent_id=%q)",
+				ackDeadlineISO,
+				rec.LeaseID, chosen.Host.HostID, chosen.Host.SSHTarget, chosen.RecommendedGoP, w.Workload, w.Slots, ackDeadlineISO,
+				DefaultComputeAckTimeoutSec, rec.LeaseID, w.AgentID,
+				rec.LeaseID, w.AgentID),
+		})
+	}
+
+	return msgs, mutated
+}
+
+func (s *Service) sendWaitlistMessages(ctx context.Context, msgs []SendMessageInput) {
+	if len(msgs) == 0 || s == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, m := range msgs {
+		_, _ = s.SendMessage(ctx, m)
+	}
+}
+
+// AdvanceComputeWaitlist runs one waitlist expiration + offer sweep.
+func (s *Service) AdvanceComputeWaitlist(ctx context.Context) error {
+	if s == nil || s.readOnly {
+		return nil
+	}
+	now := s.nowFn()
+	s.mu.Lock()
+	msgs, mutated := s.advanceWaitlistLocked(now)
+	s.mu.Unlock()
+	if mutated {
+		_ = s.flushUnlocked()
+	}
+	s.sendWaitlistMessages(ctx, msgs)
+	return nil
+}
+
+// AcceptComputeLease activates a pending_ack compute lease offer before AckDeadline.
+func (s *Service) AcceptComputeLease(_ context.Context, in ComputeAcceptInput) (ComputeLeaseResult, error) {
+	if s == nil {
+		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
+	}
+	if s.readOnly {
+		return ComputeLeaseResult{}, errors.New("coord: store is read-only")
+	}
+	lid := strings.TrimSpace(in.LeaseID)
+	if lid == "" {
+		return ComputeLeaseResult{}, errors.New("lease_id is required")
+	}
+	aid := strings.TrimSpace(in.AgentID)
+	if aid == "" {
+		return ComputeLeaseResult{}, errors.New("agent_id is required")
+	}
+	now := s.nowFn()
+	nowUnix := now.Unix()
+	nowISO := now.Format(time.RFC3339)
+
+	s.mu.Lock()
+	if s.computeLeaseCol == nil || s.computeHostCol == nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, errors.New("coord: compute collections not initialized")
+	}
+	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
+	if err != nil || len(raw) == 0 {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
+	}
+	var rec ComputeLeaseRecord
+	if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	if rec.State != "pending_ack" {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q is in state %q, expected pending_ack", lid, rec.State)
+	}
+	if !strings.EqualFold(aid, rec.HolderAgentID) {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("NOT_LEASE_HOLDER: compute lease offer %q belongs to %q, not %q", lid, rec.HolderAgentID, aid)
+	}
+	if rec.AckDeadline > 0 && nowUnix > rec.AckDeadline {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease offer %q expired at %s", lid, rec.AckDeadlineISO)
+	}
+
+	ttl := rec.TTLSec
+	if ttl <= 0 {
+		ttl = DefaultComputeLeaseTTLSec
+	}
+	if ttl < MinLeaseTTLSec {
+		ttl = MinLeaseTTLSec
+	}
+	if ttl > MaxLeaseTTLSec {
+		ttl = MaxLeaseTTLSec
+	}
+	expUnix := nowUnix + ttl
+
+	rec.State = "active"
+	rec.AckDeadline = 0
+	rec.AckDeadlineISO = ""
+	rec.AckInSec = 0
+	rec.WaiterMeta = nil
+	rec.TTLSec = ttl
+	rec.UpdatedAt = nowUnix
+	rec.UpdatedAtISO = nowISO
+	rec.ExpiresAt = expUnix
+	rec.ExpiresAtISO = time.Unix(expUnix, 0).UTC().Format(time.RFC3339)
+	if strings.TrimSpace(in.SessionID) != "" {
+		rec.HolderSessionID = strings.TrimSpace(in.SessionID)
+	}
+
+	updated, err := jsoncodec.Marshal(rec)
+	if err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	if err := s.putDoc(s.computeLeaseCol, []byte(lid), updated); err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	// Record 20s pending-reservation shadow in memory to prevent thundering herds.
+	if s.computeShadows == nil {
+		s.computeShadows = make(map[string][]computeShadowEntry)
+	}
+	s.computeShadows[rec.HostID] = append(s.computeShadows[rec.HostID], computeShadowEntry{
+		EstMemGB:  rec.EstMemGB,
+		GrantedAt: nowUnix,
+	})
+
+	var hostPtr *ComputeHostRecord
+	recGoP := 2
+	if hRaw, err := doccodec.GetJSON(s.computeHostCol, []byte(rec.HostID)); err == nil && len(hRaw) > 0 {
+		var h ComputeHostRecord
+		if DecodeComputeHostRecord(hRaw, &h) == nil {
+			hostPtr = &h
+			var freshP *ComputePressureSnapshot
+			if p, ok := s.computePressure[h.HostID]; ok && nowUnix <= p.ExpiresAt {
+				cp := p
+				freshP = &cp
+			}
+			// Compute used slots on this host to scale RecommendedGoP accurately.
+			usedSlots := 0
+			for _, l := range s.loadComputeLeasesLocked(now) {
+				if l.HostID != h.HostID {
+					continue
+				}
+				if l.State == "active" || (l.State == "pending_ack" && (l.AckDeadline == 0 || nowUnix <= l.AckDeadline)) {
+					if l.Exclusive {
+						usedSlots = h.MaxSlots
+					} else {
+						usedSlots += max(1, l.Slots)
+					}
+				}
+			}
+			recGoP = computeRecommendedGoP(h, usedSlots, freshP)
+		}
+	}
+	s.mu.Unlock()
+
+	_ = s.flushUnlocked()
+	rec = hydrateComputeLease(rec, now)
+	return ComputeLeaseResult{
+		Acquired:       true,
+		Accepted:       true,
+		Lease:          &rec,
+		Host:           hostPtr,
+		RecommendedGoP: recGoP,
+		Reason:         fmt.Sprintf("accepted compute lease offer %s on %s (go_p=%d)", rec.LeaseID, rec.HostID, recGoP),
+	}, nil
+}
+
+// DeclineComputeLease declines a pending_ack offer (does not requeue) and immediately
+// advances the FIFO waitlist so the next waiter gets offered right away.
+func (s *Service) DeclineComputeLease(ctx context.Context, in ComputeDeclineInput) (ComputeLeaseResult, error) {
+	if s == nil {
+		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
+	}
+	if s.readOnly {
+		return ComputeLeaseResult{}, errors.New("coord: store is read-only")
+	}
+	lid := strings.TrimSpace(in.LeaseID)
+	if lid == "" {
+		return ComputeLeaseResult{}, errors.New("lease_id is required")
+	}
+	now := s.nowFn()
+
+	s.mu.Lock()
+	if s.computeLeaseCol == nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
+	}
+	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
+	if err != nil || len(raw) == 0 {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
+	}
+	var rec ComputeLeaseRecord
+	if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	if rec.State != "pending_ack" {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q is in state %q, expected pending_ack", lid, rec.State)
+	}
+	aid := strings.TrimSpace(in.AgentID)
+	if aid != "" && !strings.EqualFold(aid, rec.HolderAgentID) {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("NOT_LEASE_HOLDER: compute lease offer %q belongs to %q, not %q", lid, rec.HolderAgentID, aid)
+	}
+	if _, err := s.deleteDoc(s.computeLeaseCol, []byte(lid)); err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	msgs, _ := s.advanceWaitlistLocked(now)
+	s.mu.Unlock()
+
+	_ = s.flushUnlocked()
+	s.sendWaitlistMessages(ctx, msgs)
+	rec.State = "released"
+	return ComputeLeaseResult{
+		Declined: true,
+		Released: true,
+		Lease:    &rec,
+		Reason:   fmt.Sprintf("declined compute lease offer %s on %s", rec.LeaseID, rec.HostID),
+	}, nil
+}
+
+// CancelComputeWait removes a specific waiter_id (or all waiters for agent_id if waiter_id is empty).
+func (s *Service) CancelComputeWait(_ context.Context, in ComputeCancelWaitInput) (ComputeLeaseResult, error) {
+	if s == nil {
+		return ComputeLeaseResult{}, errors.New("coord: compute waiter collection not initialized")
+	}
+	if s.readOnly {
+		return ComputeLeaseResult{}, errors.New("coord: store is read-only")
+	}
+	wid := strings.TrimSpace(in.WaiterID)
+	aid := strings.TrimSpace(in.AgentID)
+	if wid == "" && aid == "" {
+		return ComputeLeaseResult{}, errors.New("waiter_id or agent_id is required")
+	}
+
+	s.mu.Lock()
+	if s.computeWaiterCol == nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, errors.New("coord: compute waiter collection not initialized")
+	}
+	var cancelled []string
+	if wid != "" {
+		raw, err := doccodec.GetJSON(s.computeWaiterCol, []byte(wid))
+		if err != nil || len(raw) == 0 {
+			s.mu.Unlock()
+			return ComputeLeaseResult{}, fmt.Errorf("compute waiter %q not found", wid)
+		}
+		var w ComputeWaiterRecord
+		if err := DecodeComputeWaiterRecord(raw, &w); err != nil {
+			s.mu.Unlock()
+			return ComputeLeaseResult{}, err
+		}
+		if aid != "" && !strings.EqualFold(aid, w.AgentID) {
+			s.mu.Unlock()
+			return ComputeLeaseResult{}, fmt.Errorf("NOT_WAITER_OWNER: compute waiter %q belongs to %q, not %q", wid, w.AgentID, aid)
+		}
+		if deleted, err := s.deleteDoc(s.computeWaiterCol, []byte(wid)); err != nil {
+			s.mu.Unlock()
+			return ComputeLeaseResult{}, err
+		} else if deleted {
+			cancelled = append(cancelled, wid)
+		}
+	} else {
+		all := s.loadAllComputeWaitersRawLocked()
+		for _, w := range all {
+			if strings.EqualFold(w.AgentID, aid) {
+				if deleted, err := s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID)); err == nil && deleted {
+					cancelled = append(cancelled, w.WaiterID)
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	if len(cancelled) > 0 {
+		_ = s.flushUnlocked()
+	}
+	reason := fmt.Sprintf("cancelled %d compute waitlist entry(s)", len(cancelled))
+	if len(cancelled) == 0 {
+		reason = "no matching compute waitlist entries found"
+	}
+	return ComputeLeaseResult{
+		Cancelled:    len(cancelled) > 0,
+		CancelledIDs: cancelled,
+		Reason:       reason,
+	}, nil
+}
+
+// StartComputeWaitlistSweeper runs a lightweight background loop (default 5s) that
+// expires stale waiters, revokes/requeues unacked pending_ack offers, and offers
+// available compute slots to FIFO waiters.
+func StartComputeWaitlistSweeper(ctx context.Context, svc *Service, cfg ComputeWaitlistSweeperConfig) func() {
+	if svc == nil {
+		return func() {}
+	}
+	if cfg.Interval <= 0 {
+		cfg.Interval = DefaultComputeWaitlistSweepInterval
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(cfg.Interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := svc.AdvanceComputeWaitlist(ctx); err != nil && cfg.Logf != nil && ctx.Err() == nil {
+					cfg.Logf("compute waitlist sweep error: %v", err)
+				}
+			}
+		}
+	}()
+	return wg.Wait
+}

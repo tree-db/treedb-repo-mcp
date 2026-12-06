@@ -26,8 +26,8 @@ SwapFree:        8000000 kB
 		if got.MemAvailGB == nil || *got.MemAvailGB != 48.0 {
 			t.Fatalf("mem_avail_gb: got %v want 48.0", got.MemAvailGB)
 		}
-		if got.SwapPressure != "none" {
-			t.Fatalf("swap_pressure: got %q want none", got.SwapPressure)
+		if got.SwapPressure != "normal" {
+			t.Fatalf("swap_pressure: got %q want normal", got.SwapPressure)
 		}
 	})
 
@@ -43,7 +43,7 @@ SwapFree:              0 kB
 		if err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
-		if got.Load1 != 0.25 || got.MemAvailGB == nil || *got.MemAvailGB != 32.0 || got.SwapPressure != "none" {
+		if got.Load1 != 0.25 || got.MemAvailGB == nil || *got.MemAvailGB != 32.0 || got.SwapPressure != "normal" {
 			t.Fatalf("unexpected parsed result: %+v", got)
 		}
 	})
@@ -64,10 +64,10 @@ SwapFree:        2936012 kB
 		}
 	})
 
-	t.Run("warn_swap_by_gb", func(t *testing.T) {
-		// 2.5GB of 32GB swap used (~7.8% < 25%), still warn because >= 2GB.
+	t.Run("warn_swap_by_gb_with_low_mem", func(t *testing.T) {
+		// 2.5GB of 32GB swap used (~7.8% < 25%) + MemAvailable=6GB (< 10GB) -> warn.
 		raw := `2.10 1.90 1.50 2/200 99
-MemAvailable:   16777216 kB
+MemAvailable:    6291456 kB
 SwapTotal:      33554432 kB
 SwapFree:       30932992 kB
 `
@@ -96,10 +96,10 @@ SwapFree:        1258291 kB
 		}
 	})
 
-	t.Run("critical_swap_by_gb", func(t *testing.T) {
-		// 7GB of 32GB swap used (~21.9%) -> critical because >= 6GB.
+	t.Run("critical_swap_by_gb_with_low_mem", func(t *testing.T) {
+		// 7GB of 32GB swap used (~21.9%) + MemAvailable=5GB (< 8GB) -> critical.
 		raw := `6.00 5.00 4.00 4/300 99
-MemAvailable:    8388608 kB
+MemAvailable:    5242880 kB
 SwapTotal:      33554432 kB
 SwapFree:       26214400 kB
 `
@@ -109,6 +109,25 @@ SwapFree:       26214400 kB
 		}
 		if got.SwapPressure != "critical" {
 			t.Fatalf("swap_pressure: got %q want critical", got.SwapPressure)
+		}
+	})
+
+	t.Run("normal_host185_large_swap_plenty_mem_avail", func(t *testing.T) {
+		// Regression test for host185: 14 GiB / 161 GiB swap (~8.7%) with 20.9 GiB MemAvailable -> normal.
+		raw := `1.85 1.50 1.20 2/512 4242
+MemAvailable:   21915238 kB
+SwapTotal:     168820736 kB
+SwapFree:      154140672 kB
+`
+		got, err := parseLinuxProcPressure(raw)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if got.SwapPressure != "normal" {
+			t.Fatalf("swap_pressure: got %q want normal (host185 large swap with 20.9GB MemAvailable)", got.SwapPressure)
+		}
+		if got.MemAvailGB == nil || *got.MemAvailGB < 20.0 || *got.MemAvailGB > 21.5 {
+			t.Fatalf("mem_avail_gb: got %v want ~20.9", got.MemAvailGB)
 		}
 	})
 

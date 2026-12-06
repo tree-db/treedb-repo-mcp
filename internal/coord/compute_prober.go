@@ -196,15 +196,20 @@ func parseLinuxProcPressure(raw string) (ComputePressureInput, error) {
 		return ComputePressureInput{}, errors.New("coord: failed to parse linux /proc pressure output")
 	}
 
-	swapPressure := "none"
+	var memAvailGB float64
+	if hasMemAvail {
+		memAvailGB = math.Round((memAvailKB/(1024.0*1024.0))*100) / 100
+	}
+
+	swapPressure := "normal"
 	if hasSwapTotal && swapTotalKB > 0 && hasSwapFree {
 		swapUsedKB := math.Max(0, swapTotalKB-swapFreeKB)
 		swapUsedPct := (swapUsedKB / swapTotalKB) * 100.0
 		swapUsedGB := swapUsedKB / (1024.0 * 1024.0)
 		switch {
-		case swapUsedPct >= 60.0 || swapUsedGB >= 6.0:
+		case swapUsedPct >= 60.0 || (swapUsedGB >= 6.0 && (!hasMemAvail || memAvailGB < 8.0)):
 			swapPressure = "critical"
-		case swapUsedPct >= 25.0 || swapUsedGB >= 2.0:
+		case swapUsedPct >= 25.0 || (swapUsedGB >= 2.0 && (!hasMemAvail || memAvailGB < 10.0)):
 			swapPressure = "warn"
 		}
 	}
@@ -214,7 +219,6 @@ func parseLinuxProcPressure(raw string) (ComputePressureInput, error) {
 		Load1:        load1,
 	}
 	if hasMemAvail {
-		memAvailGB := math.Round((memAvailKB/(1024.0*1024.0))*100) / 100
 		out.MemAvailGB = &memAvailGB
 	}
 	return out, nil

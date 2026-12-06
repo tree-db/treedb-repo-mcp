@@ -166,4 +166,85 @@ func TestComputeHostAndLeaseMCPTools(t *testing.T) {
 	if isErr || !strings.Contains(relTxt, `"released":true`) {
 		t.Fatalf("release failed: isErr=%v body=%s", isErr, relTxt)
 	}
+
+	// Test FIFO waitlist + 60s ack-to-accept offer flow via MCP tool.
+	// Clear host185 critical pressure so host185 is eligible, then occupy it exclusively.
+	_, isErr = call("compute_host", map[string]any{
+		"action":        "report_pressure",
+		"host_id":       "host185",
+		"swap_pressure": "normal",
+		"mem_avail_gb":  64.0,
+		"load1":         1.0,
+	})
+	if isErr {
+		t.Fatalf("reset host185 pressure failed")
+	}
+	exclTxt, isErr := call("compute_lease", map[string]any{
+		"action":    "acquire",
+		"host_id":   "host185",
+		"agent_id":  "agy-bench",
+		"workload":  "bench",
+		"exclusive": true,
+	})
+	if isErr || !strings.Contains(exclTxt, `"acquired":true`) {
+		t.Fatalf("exclusive acquire failed: isErr=%v body=%s", isErr, exclTxt)
+	}
+	var exclRes coord.ComputeLeaseResult
+	if err := json.Unmarshal([]byte(exclTxt), &exclRes); err != nil {
+		t.Fatalf("decode exclusive acquire: %v", err)
+	}
+
+	// Second agent queues for host185 with wait_if_busy=true.
+	qTxt, isErr := call("compute_lease", map[string]any{
+		"action":       "acquire",
+		"host_id":      "host185",
+		"agent_id":     "agy-waiter",
+		"workload":     "go-test-race",
+		"wait_if_busy": true,
+		"wait_ttl_sec": 300,
+	})
+	if isErr || !strings.Contains(qTxt, `"queued":true`) {
+		t.Fatalf("wait_if_busy acquire failed: isErr=%v body=%s", isErr, qTxt)
+	}
+
+	// status action exposes waitlist_count=1.
+	stTxt, isErr := call("compute_lease", map[string]any{"action": "status"})
+	if isErr || !strings.Contains(stTxt, `"waitlist_count":1`) {
+		t.Fatalf("status expected waitlist_count=1, got isErr=%v body=%s", isErr, stTxt)
+	}
+
+	// Release exclusive lease -> auto-offers pending_ack to agy-waiter.
+	_, isErr = call("compute_lease", map[string]any{
+		"action":   "release",
+		"lease_id": exclRes.Lease.LeaseID,
+		"agent_id": "agy-bench",
+	})
+	if isErr {
+		t.Fatalf("release exclusive lease failed")
+	}
+	listTxt, isErr := call("compute_lease", map[string]any{
+		"action":   "list",
+		"host_id":  "host185",
+		"agent_id": "agy-waiter",
+		"status":   "pending_ack",
+	})
+	if isErr {
+		t.Fatalf("list pending_ack failed: %s", listTxt)
+	}
+	var listEnv struct {
+		Leases []coord.ComputeLeaseRecord `json:"leases"`
+	}
+	if err := json.Unmarshal([]byte(listTxt), &listEnv); err != nil || len(listEnv.Leases) != 1 {
+		t.Fatalf("expected 1 pending_ack lease, got err=%v body=%s", err, listTxt)
+	}
+
+	// Accept offer via MCP tool.
+	accTxt, isErr := call("compute_lease", map[string]any{
+		"action":   "accept",
+		"lease_id": listEnv.Leases[0].LeaseID,
+		"agent_id": "agy-waiter",
+	})
+	if isErr || !strings.Contains(accTxt, `"accepted":true`) || !strings.Contains(accTxt, `"acquired":true`) {
+		t.Fatalf("accept failed: isErr=%v body=%s", isErr, accTxt)
+	}
 }

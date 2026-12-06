@@ -111,6 +111,27 @@ func DecodeComputeLeaseRecord(data []byte, rec *ComputeLeaseRecord) error {
 			rec.EstMemGB, err = jsoncodec.Float64(val, dt)
 		case "state":
 			rec.State, err = jsoncodec.String(val, dt, &scratch)
+		case "ack_deadline":
+			rec.AckDeadline, err = jsoncodec.Int64(val, dt)
+		case "ack_deadline_iso":
+			rec.AckDeadlineISO, err = jsoncodec.String(val, dt, &scratch)
+		case "ack_in_sec":
+			rec.AckInSec, err = jsoncodec.Int64(val, dt)
+		case "pending_waiter_id":
+			rec.PendingWaiterID, err = jsoncodec.String(val, dt, &scratch)
+		case "waiter_meta":
+			if dt == jsonparser.Null {
+				rec.WaiterMeta = nil
+			} else if dt != jsonparser.Object {
+				err = fmt.Errorf("expected waiter_meta object, got %s", dt)
+			} else {
+				var wm ComputeWaiterRecord
+				if wErr := DecodeComputeWaiterRecord(val, &wm); wErr != nil {
+					err = wErr
+				} else {
+					rec.WaiterMeta = &wm
+				}
+			}
 		case "created_at":
 			rec.CreatedAt, err = jsoncodec.Int64(val, dt)
 		case "created_at_iso":
@@ -143,6 +164,78 @@ func DecodeComputeLeaseRecord(data []byte, rec *ComputeLeaseRecord) error {
 					return nil
 				})
 			}
+		}
+		return err
+	})
+}
+
+// DecodeComputeWaiterRecord decodes a ComputeWaiterRecord JSON document using buger/jsonparser.
+func DecodeComputeWaiterRecord(data []byte, rec *ComputeWaiterRecord) error {
+	*rec = ComputeWaiterRecord{}
+	var scratch []byte
+	return jsoncodec.DecodeObject(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "waiter_id":
+			rec.WaiterID, err = jsoncodec.String(val, dt, &scratch)
+		case "agent_id":
+			rec.AgentID, err = jsoncodec.String(val, dt, &scratch)
+		case "agent_lower":
+			rec.AgentLower, err = jsoncodec.String(val, dt, &scratch)
+		case "session_id":
+			rec.SessionID, err = jsoncodec.String(val, dt, &scratch)
+		case "host_id":
+			rec.HostID, err = jsoncodec.String(val, dt, &scratch)
+		case "workload":
+			rec.Workload, err = jsoncodec.String(val, dt, &scratch)
+		case "repo":
+			rec.Repo, err = jsoncodec.String(val, dt, &scratch)
+		case "task_ref":
+			rec.TaskRef, err = jsoncodec.String(val, dt, &scratch)
+		case "slots":
+			var v int64
+			v, err = jsoncodec.Int64(val, dt)
+			rec.Slots = int(v)
+		case "exclusive":
+			rec.Exclusive, err = jsoncodec.Bool(val, dt)
+		case "est_mem_gb":
+			rec.EstMemGB, err = jsoncodec.Float64(val, dt)
+		case "require_tags":
+			rec.RequireTags, err = jsoncodec.StringSlice(val, dt, &scratch)
+		case "prefer_tags":
+			rec.PreferTags, err = jsoncodec.StringSlice(val, dt, &scratch)
+		case "allow_cloud":
+			rec.AllowCloud, err = jsoncodec.Bool(val, dt)
+		case "ttl_sec":
+			rec.TTLSec, err = jsoncodec.Int64(val, dt)
+		case "wait_ttl_sec":
+			rec.WaitTTLSec, err = jsoncodec.Int64(val, dt)
+		case "created_at":
+			rec.CreatedAt, err = jsoncodec.Int64(val, dt)
+		case "created_at_iso":
+			rec.CreatedAtISO, err = jsoncodec.String(val, dt, &scratch)
+		case "created_seq":
+			rec.CreatedSeq, err = jsoncodec.Int64(val, dt)
+		case "updated_at":
+			rec.UpdatedAt, err = jsoncodec.Int64(val, dt)
+		case "updated_at_iso":
+			rec.UpdatedAtISO, err = jsoncodec.String(val, dt, &scratch)
+		case "expires_at":
+			rec.ExpiresAt, err = jsoncodec.Int64(val, dt)
+		case "expires_at_iso":
+			rec.ExpiresAtISO, err = jsoncodec.String(val, dt, &scratch)
+		case "missed_acks":
+			var v int64
+			v, err = jsoncodec.Int64(val, dt)
+			rec.MissedAcks = int(v)
+		case "max_missed_acks":
+			var v int64
+			v, err = jsoncodec.Int64(val, dt)
+			rec.MaxMissedAcks = int(v)
+		case "queue_position":
+			var v int64
+			v, err = jsoncodec.Int64(val, dt)
+			rec.QueuePosition = int(v)
 		}
 		return err
 	})
