@@ -7,8 +7,8 @@ require (
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/goccy/go-json v0.12.0
 	github.com/odvcencio/gotreesitter v0.58.0
-	github.com/snissn/compress v1.18.2-snissn.0.0.20261203233001-1af3eefefaf5
-	github.com/snissn/gomap v0.6.2-0.20261205163416-9ed97158eb72
+	github.com/snissn/compress v1.20.5-snissn.0
+	github.com/snissn/gomap v0.6.2-0.20261205232920-caefd342f032
 	github.com/zeebo/xxh3 v1.1.0
 	golang.org/x/sys v0.41.0
 )
@@ -16,10 +16,9 @@ require (
 require (
 	github.com/axiomhq/simd-go v0.0.0-20260109224133-a87ae27ede09 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
-	github.com/golang/snappy v0.0.4 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.10 // indirect
-	github.com/pierrec/lz4/v4 v4.1.22 // indirect
 	github.com/snissn/go-crc32-asm v0.0.0-20261024205709-cf438531a0f2 // indirect
+	github.com/snissn/lz4/v4 v4.1.36-snissn.0 // indirect
 	github.com/tidwall/btree v1.8.1 // indirect
 	github.com/tidwall/gjson v1.14.3 // indirect
 	github.com/tidwall/match v1.1.1 // indirect
