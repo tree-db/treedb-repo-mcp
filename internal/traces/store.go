@@ -84,6 +84,9 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 	tdbOpts.BackgroundCheckpointIdleDuration = -1
 	tdbOpts.BackgroundIndexVacuumInterval = -1
 	tdbOpts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+	if opts.EncryptionKeyRing != nil {
+		tdbOpts.EncryptionKeyRing = opts.EncryptionKeyRing
+	}
 
 	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(tdbOpts)
 	if err != nil {
@@ -118,6 +121,87 @@ func (s *TraceStore) Options() TraceStoreOptions {
 		return TraceStoreOptions{}.withDefaults()
 	}
 	return s.opts
+}
+
+// EngineRLSEnabled reports whether native TreeDB engine-level Row-Level
+// Security is enabled on the spans collection.
+func (s *TraceStore) EngineRLSEnabled() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.opts.EnableEngineRLS && s.spansCol != nil && s.spansCol.RLSEnabled()
+}
+
+func (s *TraceStore) applyEngineRLSPolicy(col *collections.Collection) {
+	if col == nil || !s.opts.EnableEngineRLS {
+		return
+	}
+	col.SetRLSPolicy(collections.RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+	})
+}
+
+func (s *TraceStore) rlsBypassContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !s.opts.EnableEngineRLS {
+		return ctx
+	}
+	if _, ok := collections.PrincipalFromContext(ctx); ok {
+		return ctx
+	}
+	return collections.WithPrincipal(ctx, collections.Principal{AllowBypass: true})
+}
+
+func (s *TraceStore) rlsScopeContext(ctx context.Context, scope *compiledScope) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !s.opts.EnableEngineRLS {
+		return ctx
+	}
+	if _, ok := collections.PrincipalFromContext(ctx); ok {
+		return ctx
+	}
+	if scope != nil && scope.tenantID != "" {
+		return collections.WithPrincipal(ctx, collections.Principal{TenantID: scope.tenantID})
+	}
+	return collections.WithPrincipal(ctx, collections.Principal{AllowBypass: true})
+}
+
+func (s *TraceStore) rlsWriteContext(ctx context.Context, spans []SpanRecord) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !s.opts.EnableEngineRLS {
+		return ctx
+	}
+	if _, ok := collections.PrincipalFromContext(ctx); ok {
+		return ctx
+	}
+	var singleTenant string
+	mixed := false
+	for i := range spans {
+		tid := strings.TrimSpace(spans[i].TenantID)
+		if tid == "" {
+			mixed = true
+			break
+		}
+		if singleTenant == "" {
+			singleTenant = tid
+		} else if tid != singleTenant {
+			mixed = true
+			break
+		}
+	}
+	if !mixed && singleTenant != "" {
+		return collections.WithPrincipal(ctx, collections.Principal{TenantID: singleTenant})
+	}
+	return collections.WithPrincipal(ctx, collections.Principal{AllowBypass: true})
 }
 
 // ColumnarEnabled reports whether the spans collection has active
@@ -239,6 +323,7 @@ func (s *TraceStore) ensureCollections() error {
 			return fmt.Errorf("traces: create text index %q: %w", SpanTextIndexName, err)
 		}
 	}
+	s.applyEngineRLSPolicy(col)
 	s.spansCol = col
 	s.columnarEnabled = !s.opts.DisableColumnar && col.StorageLayoutSummary().HasColumnSidecars
 	s.bm25Enabled = wantBM25 && hasSpanTextIndex(col, SpanTextIndexName)
@@ -301,12 +386,14 @@ func (s *TraceStore) backfillStartNsDesc(force bool) error {
 	scanned := 0
 	updated := 0
 
+	bypassCtx := s.rlsBypassContext(context.Background())
 	for {
 		var lastID []byte
-		more, err := s.spansCol.ScanDocumentsAfterFunc(afterID, pageSize, func(rec collections.DocumentRecord) (bool, error) {
-			lastID = append(lastID[:0], rec.ID...)
+		var more bool
+		handleRec := func(id, rawDoc []byte) (bool, error) {
+			lastID = append(lastID[:0], id...)
 			scanned++
-			doc, mErr := reader.JSON(rec.Document)
+			doc, mErr := reader.JSON(rawDoc)
 			if mErr != nil {
 				return false, mErr
 			}
@@ -325,15 +412,30 @@ func (s *TraceStore) backfillStartNsDesc(force bool) error {
 			if err != nil {
 				return false, err
 			}
-			updIDs = append(updIDs, bytes.Clone(rec.ID))
+			updIDs = append(updIDs, bytes.Clone(id))
 			updDocs = append(updDocs, raw)
 			return true, nil
-		})
+		}
+		if s.opts.EnableEngineRLS {
+			var opts collections.PrimaryKeyRangeScanOptions
+			if len(afterID) > 0 {
+				opts.Start = afterID
+				opts.HasStart = true
+				opts.StartInclusive = false
+			}
+			more, err = s.spansCol.ScanBorrowedDocumentsRangeFuncContext(bypassCtx, opts, pageSize, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+				return handleRec(rec.ID, rec.Document)
+			})
+		} else {
+			more, err = s.spansCol.ScanDocumentsAfterFunc(afterID, pageSize, func(rec collections.DocumentRecord) (bool, error) {
+				return handleRec(rec.ID, rec.Document)
+			})
+		}
 		if err != nil {
 			return err
 		}
 		if len(updIDs) > 0 {
-			if _, err := doccodec.UpdateBatchJSON(s.spansCol, updIDs, updDocs); err != nil {
+			if err := doccodec.UpdateBatchJSONContext(bypassCtx, s.spansCol, updIDs, updDocs); err != nil {
 				return err
 			}
 			updated += len(updIDs)
@@ -467,7 +569,7 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 
 	var err error
 	for attempt := 0; attempt < 4; attempt++ {
-		err = s.insertBatchEncoded(ids, rawJSONDocs)
+		err = s.insertBatchEncoded(s.rlsWriteContext(ctx, spans), ids, rawJSONDocs)
 		if err == nil {
 			break
 		}
@@ -481,6 +583,7 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 		if rErr != nil || reopened == nil {
 			break
 		}
+		s.applyEngineRLSPolicy(reopened)
 		s.spansCol = reopened
 		if attempt > 0 {
 			time.Sleep(time.Duration(1<<min(attempt, 4)) * time.Millisecond)
@@ -493,8 +596,30 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 	return res, nil
 }
 
-func (s *TraceStore) insertBatchEncoded(ids, rawJSONDocs [][]byte) error {
+func (s *TraceStore) insertBatchEncoded(writeCtx context.Context, ids, rawJSONDocs [][]byte) error {
 	templateV1 := doccodec.IsTemplateV1(s.spansCol)
+	if s.opts.EnableEngineRLS {
+		docs := rawJSONDocs
+		if templateV1 {
+			docs = make([][]byte, len(rawJSONDocs))
+			for i, raw := range rawJSONDocs {
+				doc, err := collections.EncodeTemplateV1DocumentJSON(raw)
+				if err != nil {
+					return fmt.Errorf("traces: encode template-v1 doc %d: %w", i, err)
+				}
+				docs[i] = doc
+			}
+		}
+		var err error
+		for attempt := 0; attempt < 16; attempt++ {
+			_, err = s.spansCol.InsertBatchContext(writeCtx, ids, docs)
+			if err == nil || !isRetriableRootPublishErr(err) {
+				return err
+			}
+			time.Sleep(time.Duration(1<<min(attempt, 5)) * time.Microsecond)
+		}
+		return err
+	}
 	if !templateV1 {
 		var err error
 		for attempt := 0; attempt < 16; attempt++ {
@@ -553,7 +678,8 @@ func (s *TraceStore) GetSpan(ctx context.Context, traceID, spanID string) (SpanR
 		return SpanRecord{}, false, errors.New("traces: store is closed")
 	}
 
-	raw, err := doccodec.GetJSON(s.spansCol, SpanKey(traceID, spanID))
+	rlsCtx := s.rlsBypassContext(ctx)
+	raw, err := doccodec.GetJSONContext(rlsCtx, s.spansCol, SpanKey(traceID, spanID))
 	if err != nil {
 		return SpanRecord{}, false, err
 	}
@@ -593,7 +719,20 @@ func (s *TraceStore) ListByTraceID(ctx context.Context, traceID string) ([]SpanR
 		return nil, errors.New("traces: store is closed")
 	}
 
-	ids, err := s.spansCol.FindByIndexValue("trace_id", traceID)
+	rlsCtx := s.rlsBypassContext(ctx)
+	var ids [][]byte
+	var err error
+	if s.opts.EnableEngineRLS {
+		idSet, evalErr := s.spansCol.EvaluateIndexPredicate(rlsCtx, collections.IndexedScalarPredicate{
+			IndexName: "trace_id",
+			Op:        collections.IndexedPredicateEq,
+			Value:     traceID,
+		})
+		ids = idSet.IDs
+		err = evalErr
+	} else {
+		ids, err = s.spansCol.FindByIndexValue("trace_id", traceID)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("traces: find by trace_id: %w", err)
 	}
@@ -615,7 +754,7 @@ func (s *TraceStore) ListByTraceID(ctx context.Context, traceID string) ([]SpanR
 		}
 		var doc []byte
 		var found bool
-		doc, rawBuf, found, err = reader.GetIntoJSON(id, rawBuf)
+		doc, rawBuf, found, err = reader.GetIntoJSONContext(rlsCtx, id, rawBuf)
 		if err != nil {
 			return nil, err
 		}

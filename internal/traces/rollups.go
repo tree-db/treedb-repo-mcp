@@ -352,7 +352,8 @@ func (s *TraceStore) computeRollupsColumnar(ctx context.Context, f spanScanFilte
 		return acc
 	}
 
-	_, err := s.spansCol.ScanProjectedColumnsParallel(ctx, colNames, collections.ColumnarBatchScanOptions{
+	rlsCtx := s.rlsScopeContext(ctx, f.scope)
+	_, err := s.spansCol.ScanProjectedColumnsParallel(rlsCtx, colNames, collections.ColumnarBatchScanOptions{
 		Workers:        workers,
 		ZonePredicates: zonePreds,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -628,7 +629,7 @@ func (s *TraceStore) computeRollupsColumnar(ctx context.Context, f spanScanFilte
 				SampleTraceID: item.acc.bestTraceID,
 			}
 			if needSampleMsg && item.acc.hasBestSample {
-				doc, buf, found, gErr := reader.GetIntoJSON(SpanKey(item.acc.bestTraceID, item.acc.bestSpanID), rawBuf)
+				doc, buf, found, gErr := reader.GetIntoJSONContext(rlsCtx, SpanKey(item.acc.bestTraceID, item.acc.bestSpanID), rawBuf)
 				rawBuf = buf
 				docFetches++
 				if gErr != nil {

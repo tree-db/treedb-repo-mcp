@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/buger/jsonparser"
+	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
@@ -45,14 +46,16 @@ type PayloadCipher interface {
 // TraceStoreOptions configures TraceStore payload limits, TTL retention tiers,
 // optional payload encryption, columnar sidecars, and opt-in BM25 text indexing.
 type TraceStoreOptions struct {
-	MaxPayloadBytes int           // default 256 KiB
-	RawPayloadTTL   time.Duration // default 14d
-	MetadataTTL     time.Duration // default 90d
-	PayloadCipher   PayloadCipher // default nil (plaintext fast path)
-	PayloadEncAlg   string        // algorithm label recorded when PayloadCipher != nil (default "aead")
-	PayloadKeyID    string        // key identifier recorded when PayloadCipher != nil
-	DisableColumnar bool          // opt-out of typed_column_part columnar sidecars (default false = enabled)
-	EnableBM25      bool          // opt-in TreeDB text_v2 BM25 index on input_text, output_text, error_message (ignored when PayloadCipher != nil)
+	MaxPayloadBytes   int                      // default 256 KiB
+	RawPayloadTTL     time.Duration            // default 14d
+	MetadataTTL       time.Duration            // default 90d
+	PayloadCipher     PayloadCipher            // default nil (plaintext fast path)
+	PayloadEncAlg     string                   // algorithm label recorded when PayloadCipher != nil (default "aead")
+	PayloadKeyID      string                   // key identifier recorded when PayloadCipher != nil
+	EncryptionKeyRing treedb.EncryptionKeyRing // optional Tier-3 compress-then-encrypt AEAD frame cipher keyring
+	EnableEngineRLS   bool                     // enable native TreeDB engine-level Row-Level Security on spans (tenant_id)
+	DisableColumnar   bool                     // opt-out of typed_column_part columnar sidecars (default false = enabled)
+	EnableBM25        bool                     // opt-in TreeDB text_v2 BM25 index on input_text, output_text, error_message (ignored when PayloadCipher != nil)
 }
 
 func (o TraceStoreOptions) withDefaults() TraceStoreOptions {

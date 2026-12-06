@@ -206,9 +206,10 @@ func NewFileKeyProvider(path string) (*FileKeyProvider, error) {
 	return NewFileKeyProviderWithKEKID(path, "")
 }
 
-// NewFileKeyProviderWithKEKID loads a 32-byte KEK from path and optionally
-// restricts operations to expectedKEKID when non-empty.
-func NewFileKeyProviderWithKEKID(path, expectedKEKID string) (*FileKeyProvider, error) {
+// LoadRawKeyFromFile reads and parses a 32-byte symmetric key from a regular
+// file with strict 0600 permissions (no group/world access). The caller should
+// zero the returned slice after constructing its cipher/keyring.
+func LoadRawKeyFromFile(path string) ([]byte, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, fmt.Errorf("%w: empty keyfile path", ErrInvalidKey)
@@ -236,6 +237,35 @@ func NewFileKeyProviderWithKEKID(path, expectedKEKID string) (*FileKeyProvider, 
 	key, err := parseKeyMaterial(raw, true)
 	if err != nil {
 		return nil, fmt.Errorf("crypto: keyfile %q: %w", path, err)
+	}
+	return key, nil
+}
+
+// LoadRawKeyFromEnv reads and parses a 32-byte symmetric key (64-char hex or
+// base64) from the named environment variable. The caller should zero the
+// returned slice after constructing its cipher/keyring.
+func LoadRawKeyFromEnv(envVar string) ([]byte, error) {
+	envVar = strings.TrimSpace(envVar)
+	if envVar == "" {
+		return nil, fmt.Errorf("%w: empty environment variable name", ErrInvalidKey)
+	}
+	val := os.Getenv(envVar)
+	if strings.TrimSpace(val) == "" {
+		return nil, fmt.Errorf("%w: environment variable %q is unset or empty", ErrInvalidKey, envVar)
+	}
+	key, err := parseKeyMaterial([]byte(val), false)
+	if err != nil {
+		return nil, fmt.Errorf("crypto: env %q: %w", envVar, err)
+	}
+	return key, nil
+}
+
+// NewFileKeyProviderWithKEKID loads a 32-byte KEK from path and optionally
+// restricts operations to expectedKEKID when non-empty.
+func NewFileKeyProviderWithKEKID(path, expectedKEKID string) (*FileKeyProvider, error) {
+	key, err := LoadRawKeyFromFile(path)
+	if err != nil {
+		return nil, err
 	}
 	defer zeroBytes(key)
 	aead, err := newGCMFromKey(key)

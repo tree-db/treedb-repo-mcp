@@ -19,8 +19,10 @@ import (
 	"syscall"
 	"time"
 
+	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/snissn/treedb-repo-mcp/internal/crypto"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
 	"github.com/snissn/treedb-repo-mcp/internal/facts"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
@@ -89,6 +91,20 @@ type commonFlags struct {
 	tracesMetaTTL       string
 }
 
+type tracesSecurityFlags struct {
+	encryptAtRest   bool
+	encryptKeyFile  string
+	encryptKeyEnv   string
+	tracesEngineRLS bool
+}
+
+func bindTracesSecurityFlags(fs *flag.FlagSet, f *tracesSecurityFlags) {
+	fs.BoolVar(&f.encryptAtRest, "encrypt-at-rest", envBool("TREEDB_ENCRYPT_AT_REST", false), "Enable Tier-3 TreeDB compress-then-encrypt AEAD frame cipher on traces-db (requires --encrypt-key-file or --encrypt-key-env; env: TREEDB_ENCRYPT_AT_REST=1)")
+	fs.StringVar(&f.encryptKeyFile, "encrypt-key-file", envString("TREEDB_ENCRYPT_KEY_FILE", ""), "Path to 0600 file containing 32-byte AES-256 key (raw, hex, or base64) for --encrypt-at-rest (env: TREEDB_ENCRYPT_KEY_FILE)")
+	fs.StringVar(&f.encryptKeyEnv, "encrypt-key-env", envString("TREEDB_ENCRYPT_KEY_ENV", ""), "Environment variable name containing 32-byte AES-256 key (hex or base64) for --encrypt-at-rest (env: TREEDB_ENCRYPT_KEY_ENV)")
+	fs.BoolVar(&f.tracesEngineRLS, "traces-engine-rls", envBool("TREEDB_TRACES_ENGINE_RLS", false), "Enable native TreeDB engine-level Row-Level Security (tenant_id) on traces-db (env: TREEDB_TRACES_ENGINE_RLS=1)")
+}
+
 func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.configPath, "config", "", "Path to multi-repo registry config (repos.toml or repos.json)")
 	fs.StringVar(&f.repoDir, "repo", ".", "Path to local git repository checkout or document corpus directory")
@@ -146,6 +162,45 @@ func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.IntVar(&f.otlpQueueSize, "otlp-queue-size", 4096, "Bounded OTLP/HTTP async ingest queue capacity in spans")
 	fs.StringVar(&f.tracesRawTTL, "traces-raw-ttl", "14d", "Tier-1 retention TTL for heavy trace payload fields (e.g. 14d, 336h)")
 	fs.StringVar(&f.tracesMetaTTL, "traces-meta-ttl", "90d", "Tier-2 retention TTL for trace span metadata records (e.g. 90d, 2160h)")
+}
+
+func resolveEncryptionKeyRing(enabled bool, keyFile, keyEnv string) (treedb.EncryptionKeyRing, error) {
+	keyFile = strings.TrimSpace(keyFile)
+	keyEnv = strings.TrimSpace(keyEnv)
+	if !enabled {
+		if keyFile != "" || keyEnv != "" {
+			return nil, errors.New("--encrypt-key-file / --encrypt-key-env require --encrypt-at-rest")
+		}
+		return nil, nil
+	}
+	if keyFile == "" && keyEnv == "" {
+		return nil, errors.New("--encrypt-at-rest requires --encrypt-key-file or --encrypt-key-env")
+	}
+	if keyFile != "" && keyEnv != "" {
+		return nil, errors.New("specify only one of --encrypt-key-file or --encrypt-key-env")
+	}
+	var (
+		key []byte
+		err error
+	)
+	if keyFile != "" {
+		key, err = crypto.LoadRawKeyFromFile(keyFile)
+	} else {
+		key, err = crypto.LoadRawKeyFromEnv(keyEnv)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load Tier-3 encryption key: %w", err)
+	}
+	defer func() {
+		for i := range key {
+			key[i] = 0
+		}
+	}()
+	ring, err := treedb.NewSingleKeyRing(1, key)
+	if err != nil {
+		return nil, fmt.Errorf("initialize Tier-3 encryption keyring: %w", err)
+	}
+	return ring, nil
 }
 
 func parseDurationWithDays(raw string) (time.Duration, error) {
@@ -872,6 +927,8 @@ func runDaemon(args []string) error {
 	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
+	var secFlags tracesSecurityFlags
+	bindTracesSecurityFlags(fs, &secFlags)
 	skipInitialSync := fs.Bool("skip-initial-sync", false, "Do not run initial incremental sync before opening MCP listeners")
 	httpBestEffort := fs.Bool("http-best-effort", false, "Keep running on Unix socket if --http bind fails (used by stdio auto-start)")
 	disableTracesDB := fs.Bool("disable-traces-db", false, "Disable the dedicated traces-db TraceStore in multi-repo daemon mode")
@@ -898,18 +955,27 @@ func runDaemon(args []string) error {
 		if err != nil {
 			return fmt.Errorf("invalid --traces-meta-ttl: %w", err)
 		}
+		encKeyRing, err := resolveEncryptionKeyRing(secFlags.encryptAtRest, secFlags.encryptKeyFile, secFlags.encryptKeyEnv)
+		if err != nil {
+			return err
+		}
 		explicit := collectExplicitFlags(fs)
 		otlpExplicit := explicit["otlp-http"] || strings.TrimSpace(os.Getenv("TREEDB_OTLP_HTTP")) != ""
 		otlpCfg := daemon.OTLPConfig{
-			Enabled:       cf.otlpHTTP,
-			Explicit:      otlpExplicit,
-			QueueSize:     cf.otlpQueueSize,
-			TracesRawTTL:  rawTTL,
-			TracesMetaTTL: metaTTL,
+			Enabled:                 cf.otlpHTTP,
+			Explicit:                otlpExplicit,
+			QueueSize:               cf.otlpQueueSize,
+			TracesRawTTL:            rawTTL,
+			TracesMetaTTL:           metaTTL,
+			TracesEncryptionKeyRing: encKeyRing,
+			TracesEngineRLS:         secFlags.tracesEngineRLS,
 		}
 		ctx, cancel := signalContext()
 		defer cancel()
 		return runMultiDaemon(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *skipInitialSync, *httpBestEffort, *disableTracesDB, profile, otlpCfg)
+	}
+	if secFlags.encryptAtRest || strings.TrimSpace(secFlags.encryptKeyFile) != "" || strings.TrimSpace(secFlags.encryptKeyEnv) != "" || secFlags.tracesEngineRLS {
+		return errors.New("--encrypt-at-rest and --traces-engine-rls require multi-repo daemon mode (--config)")
 	}
 
 	cfg, err := cf.toConfig()

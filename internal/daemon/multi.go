@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
@@ -530,11 +531,13 @@ func NewMulti(configs []config.NamedRepoConfig, socketPath, httpAddr string, opt
 // OTLPConfig configures the opt-in OTLP/HTTP ingest receiver and traces-db TTLs
 // on MultiDaemon.
 type OTLPConfig struct {
-	Enabled       bool
-	Explicit      bool // when true, Enabled takes precedence over RegistryConfig.OTLPHTTP even if false
-	QueueSize     int
-	TracesRawTTL  time.Duration
-	TracesMetaTTL time.Duration
+	Enabled                 bool
+	Explicit                bool // when true, Enabled takes precedence over RegistryConfig.OTLPHTTP even if false
+	QueueSize               int
+	TracesRawTTL            time.Duration
+	TracesMetaTTL           time.Duration
+	TracesEncryptionKeyRing treedb.EncryptionKeyRing // optional Tier-3 compress-then-encrypt frame cipher keyring
+	TracesEngineRLS         bool                     // enable native TreeDB engine-level Row-Level Security on traces-db
 }
 
 // NewMultiWithRegistry creates a MultiDaemon wired to a registry file and optional
@@ -610,9 +613,11 @@ func NewMultiWithRegistryOTLP(registryPath string, reg config.RegistryConfig, co
 		}
 		if tracesDir != "" {
 			ts, err := traces.OpenTraceStore(tracesDir, traces.TraceStoreOptions{
-				RawPayloadTTL: otlpCfg.TracesRawTTL,
-				MetadataTTL:   otlpCfg.TracesMetaTTL,
-				EnableBM25:    true,
+				RawPayloadTTL:     otlpCfg.TracesRawTTL,
+				MetadataTTL:       otlpCfg.TracesMetaTTL,
+				EncryptionKeyRing: otlpCfg.TracesEncryptionKeyRing,
+				EnableEngineRLS:   otlpCfg.TracesEngineRLS,
+				EnableBM25:        true,
 			})
 			if err != nil {
 				_ = md.Close()

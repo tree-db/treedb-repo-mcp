@@ -3,6 +3,7 @@ package doccodec
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -315,6 +316,42 @@ func UpdateBatchJSON(col *collections.Collection, ids, rawJSONDocs [][]byte) ([]
 	return col.UpdateBatch(items)
 }
 
+// UpdateBatchJSONContext replaces a batch of documents in col with rawJSONDocs
+// using ctx for engine-level RLS authorization when RLS is enabled on col.
+func UpdateBatchJSONContext(ctx context.Context, col *collections.Collection, ids, rawJSONDocs [][]byte) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if !col.RLSEnabled() {
+		_, err := UpdateBatchJSON(col, ids, rawJSONDocs)
+		return err
+	}
+	if len(ids) != len(rawJSONDocs) {
+		return fmt.Errorf("doccodec: UpdateBatchJSONContext id/doc count mismatch (%d vs %d)", len(ids), len(rawJSONDocs))
+	}
+	templateV1 := IsTemplateV1(col)
+	for i := range ids {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		doc := rawJSONDocs[i]
+		if templateV1 {
+			var err error
+			doc, err = collections.EncodeTemplateV1DocumentJSON(doc)
+			if err != nil {
+				return fmt.Errorf("doccodec: encode template-v1 update %d: %w", i, err)
+			}
+		}
+		replacement := doc
+		if _, _, err := col.UpdateContext(ctx, ids[i], func([]byte) ([]byte, bool, error) {
+			return replacement, true, nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // GetJSON reads a single document from col and materializes it to JSON when
 // col uses DocumentFormatTemplateV1 and returns stored TD1D bytes.
 func GetJSON(col *collections.Collection, id []byte) ([]byte, error) {
@@ -322,6 +359,29 @@ func GetJSON(col *collections.Collection, id []byte) ([]byte, error) {
 		return nil, nil
 	}
 	raw, err := col.Get(id)
+	if err != nil || len(raw) == 0 {
+		return raw, err
+	}
+	if !IsTemplateV1(col) || !isTemplateV1StoredBytes(raw) {
+		return raw, nil
+	}
+	return col.StoredDocumentJSON(raw)
+}
+
+// GetJSONContext reads a single document from col with ctx (enforcing engine
+// RLS when enabled) and materializes it to JSON when col uses TemplateV1.
+// Missing or RLS-denied documents return (nil, nil), matching GetJSON.
+func GetJSONContext(ctx context.Context, col *collections.Collection, id []byte) ([]byte, error) {
+	if col == nil {
+		return nil, nil
+	}
+	if !col.RLSEnabled() {
+		return GetJSON(col, id)
+	}
+	raw, err := col.GetContext(ctx, id)
+	if errors.Is(err, collections.ErrNotFound) {
+		return nil, nil
+	}
 	if err != nil || len(raw) == 0 {
 		return raw, err
 	}
@@ -401,6 +461,31 @@ func (r *Reader) GetIntoJSON(id, rawBuf []byte) (jsonDoc []byte, nextRawBuf []by
 		return nil, rawBuf, false, nil
 	}
 	raw, ok, err := r.col.GetInto(id, rawBuf[:0])
+	if err != nil || !ok || len(raw) == 0 {
+		return nil, rawBuf, false, err
+	}
+	nextRawBuf = raw
+	if !r.templateV1 {
+		return raw, nextRawBuf, true, nil
+	}
+	jsonDoc, err = r.JSON(raw)
+	if err != nil {
+		return nil, nextRawBuf, false, err
+	}
+	return jsonDoc, nextRawBuf, true, nil
+}
+
+// GetIntoJSONContext loads id via GetIntoWithFormatContext using ctx (enforcing
+// engine RLS when enabled) and returns materialized JSON bytes along with the
+// updated rawBuf for reuse.
+func (r *Reader) GetIntoJSONContext(ctx context.Context, id, rawBuf []byte) (jsonDoc []byte, nextRawBuf []byte, found bool, err error) {
+	if r == nil || r.col == nil {
+		return nil, rawBuf, false, nil
+	}
+	if !r.col.RLSEnabled() {
+		return r.GetIntoJSON(id, rawBuf)
+	}
+	raw, _, ok, err := r.col.GetIntoWithFormatContext(ctx, id, rawBuf[:0])
 	if err != nil || !ok || len(raw) == 0 {
 		return nil, rawBuf, false, err
 	}

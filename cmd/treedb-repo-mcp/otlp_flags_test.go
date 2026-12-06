@@ -1,7 +1,11 @@
 package main
 
 import (
+	"encoding/hex"
 	"flag"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -59,5 +63,65 @@ func TestOTLPFlagsAndEnvPrecedence(t *testing.T) {
 	}
 	if d, err := parseDurationWithDays(cf3.tracesMetaTTL); err != nil || d != 30*24*time.Hour {
 		t.Fatalf("tracesMetaTTL = (%v, %v), want 30d", d, err)
+	}
+}
+
+func TestEncryptAtRestAndEngineRLSFlags(t *testing.T) {
+	t.Setenv("TREEDB_ENCRYPT_AT_REST", "")
+	t.Setenv("TREEDB_ENCRYPT_KEY_FILE", "")
+	t.Setenv("TREEDB_ENCRYPT_KEY_ENV", "")
+	t.Setenv("TREEDB_TRACES_ENGINE_RLS", "")
+
+	// Default disabled returns nil keyring cleanly.
+	ring, err := resolveEncryptionKeyRing(false, "", "")
+	if err != nil || ring != nil {
+		t.Fatalf("resolveEncryptionKeyRing(disabled) = (%v, %v), want (nil, nil)", ring, err)
+	}
+
+	// Fail closed when --encrypt-at-rest is enabled without key source.
+	if _, err := resolveEncryptionKeyRing(true, "", ""); err == nil || !strings.Contains(err.Error(), "requires") {
+		t.Fatalf("expected missing key source error, got %v", err)
+	}
+
+	// Fail closed when key source is set without --encrypt-at-rest.
+	if _, err := resolveEncryptionKeyRing(false, "/tmp/k", ""); err == nil {
+		t.Fatalf("expected error for keyfile without --encrypt-at-rest")
+	}
+
+	// Fail closed when both key sources are set.
+	if _, err := resolveEncryptionKeyRing(true, "/tmp/k", "MY_KEY"); err == nil {
+		t.Fatalf("expected error when both keyfile and keyenv are set")
+	}
+
+	// Valid 0600 keyfile loads cleanly.
+	keyHex := hex.EncodeToString(make([]byte, 32))
+	keyPath := filepath.Join(t.TempDir(), "tier3.key")
+	if err := os.WriteFile(keyPath, []byte(keyHex+"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	ring, err = resolveEncryptionKeyRing(true, keyPath, "")
+	if err != nil || ring == nil {
+		t.Fatalf("resolveEncryptionKeyRing(keyfile) = (%v, %v), want non-nil ring", ring, err)
+	}
+
+	// Valid env var loads cleanly.
+	t.Setenv("TEST_TIER3_KEY", keyHex)
+	ring, err = resolveEncryptionKeyRing(true, "", "TEST_TIER3_KEY")
+	if err != nil || ring == nil {
+		t.Fatalf("resolveEncryptionKeyRing(keyenv) = (%v, %v), want non-nil ring", ring, err)
+	}
+
+	// Flag & env binding for --traces-engine-rls and --encrypt-at-rest (daemon-only flags).
+	t.Setenv("TREEDB_TRACES_ENGINE_RLS", "1")
+	t.Setenv("TREEDB_ENCRYPT_AT_REST", "1")
+	t.Setenv("TREEDB_ENCRYPT_KEY_FILE", keyPath)
+	fs := flag.NewFlagSet("sec", flag.ContinueOnError)
+	var sf tracesSecurityFlags
+	bindTracesSecurityFlags(fs, &sf)
+	if err := fs.Parse(nil); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if !sf.tracesEngineRLS || !sf.encryptAtRest || sf.encryptKeyFile != keyPath {
+		t.Fatalf("unexpected bound flags: rls=%v enc=%v file=%q", sf.tracesEngineRLS, sf.encryptAtRest, sf.encryptKeyFile)
 	}
 }

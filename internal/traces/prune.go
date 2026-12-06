@@ -46,13 +46,27 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
+	bypassCtx := s.rlsBypassContext(ctx)
 	metaCutoff := int64(0)
 	if s.opts.MetadataTTL > 0 {
 		metaCutoff = now.Add(-s.opts.MetadataTTL).UnixNano()
-		expiredIDs, _, err := s.spansCol.FindByIndexRange("start_ns", collections.IndexRangeOptions{
-			Lower: collections.IndexRangeBound{Unbounded: true},
-			Upper: collections.IndexRangeBound{Value: metaCutoff, Inclusive: false},
-		})
+		var expiredIDs [][]byte
+		var err error
+		if s.opts.EnableEngineRLS {
+			idSet, evalErr := s.spansCol.EvaluateIndexPredicate(bypassCtx, collections.IndexedScalarPredicate{
+				IndexName: "start_ns",
+				Op:        collections.IndexedPredicateRange,
+				Lower:     collections.IndexRangeBound{Unbounded: true},
+				Upper:     collections.IndexRangeBound{Value: metaCutoff, Inclusive: false},
+			})
+			expiredIDs = idSet.IDs
+			err = evalErr
+		} else {
+			expiredIDs, _, err = s.spansCol.FindByIndexRange("start_ns", collections.IndexRangeOptions{
+				Lower: collections.IndexRangeBound{Unbounded: true},
+				Upper: collections.IndexRangeBound{Value: metaCutoff, Inclusive: false},
+			})
+		}
 		if err != nil {
 			return res, fmt.Errorf("traces: prune tier-2 scan: %w", err)
 		}
@@ -62,7 +76,12 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 				return res, err
 			}
 			end := min(off+delChunk, len(expiredIDs))
-			n, err := s.spansCol.DeleteBatch(expiredIDs[off:end])
+			var n int
+			if s.opts.EnableEngineRLS {
+				n, err = s.spansCol.DeleteBatchContext(bypassCtx, expiredIDs[off:end])
+			} else {
+				n, err = s.spansCol.DeleteBatch(expiredIDs[off:end])
+			}
 			if err != nil {
 				return res, fmt.Errorf("traces: prune tier-2 delete: %w", err)
 			}
@@ -80,10 +99,23 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 			if s.opts.MetadataTTL > 0 {
 				lower = collections.IndexRangeBound{Value: metaCutoff, Inclusive: true}
 			}
-			candidateIDs, _, err := s.spansCol.FindByIndexRange("start_ns", collections.IndexRangeOptions{
-				Lower: lower,
-				Upper: collections.IndexRangeBound{Value: payloadCutoff, Inclusive: false},
-			})
+			var candidateIDs [][]byte
+			var err error
+			if s.opts.EnableEngineRLS {
+				idSet, evalErr := s.spansCol.EvaluateIndexPredicate(bypassCtx, collections.IndexedScalarPredicate{
+					IndexName: "start_ns",
+					Op:        collections.IndexedPredicateRange,
+					Lower:     lower,
+					Upper:     collections.IndexRangeBound{Value: payloadCutoff, Inclusive: false},
+				})
+				candidateIDs = idSet.IDs
+				err = evalErr
+			} else {
+				candidateIDs, _, err = s.spansCol.FindByIndexRange("start_ns", collections.IndexRangeOptions{
+					Lower: lower,
+					Upper: collections.IndexRangeBound{Value: payloadCutoff, Inclusive: false},
+				})
+			}
 			if err != nil {
 				return res, fmt.Errorf("traces: prune tier-1 scan: %w", err)
 			}
@@ -101,7 +133,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					if len(updIDs) == 0 {
 						return nil
 					}
-					if _, err := doccodec.UpdateBatchJSON(s.spansCol, updIDs, updDocs); err != nil {
+					if err := doccodec.UpdateBatchJSONContext(bypassCtx, s.spansCol, updIDs, updDocs); err != nil {
 						return fmt.Errorf("traces: prune tier-1 update: %w", err)
 					}
 					s.pruneMutationGen.Add(1)
@@ -118,7 +150,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					}
 					var doc []byte
 					var found bool
-					doc, rawBuf, found, err = reader.GetIntoJSON(id, rawBuf)
+					doc, rawBuf, found, err = reader.GetIntoJSONContext(bypassCtx, id, rawBuf)
 					if err != nil {
 						_ = reader.Close()
 						return res, err
@@ -345,6 +377,7 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 		if compactErr == nil && ctx.Err() == nil {
 			recheckPlan, leafGCErr = s.settleRetiringLeafGenerationsLocked(ctx, &compactRes.Storage)
 			if reopened, rErr := s.manager.OpenCollection(ColSpans); rErr == nil && reopened != nil {
+				s.applyEngineRLSPolicy(reopened)
 				s.spansCol = reopened
 			}
 		}

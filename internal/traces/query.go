@@ -548,15 +548,14 @@ func (s *TraceStore) GetTraceTree(ctx context.Context, traceID string, scope *Se
 	if s == nil {
 		return nil, false, errors.New("traces: nil TraceStore")
 	}
-	spans, err := s.ListByTraceID(ctx, traceID)
+	cs := compileScope(scope)
+	spans, err := s.ListByTraceID(s.rlsScopeContext(ctx, cs), traceID)
 	if err != nil {
 		return nil, false, err
 	}
 	if len(spans) == 0 {
 		return nil, false, nil
 	}
-
-	cs := compileScope(scope)
 	visible := make([]SpanRecord, 0, len(spans))
 	for i := range spans {
 		sp := spans[i]
@@ -693,7 +692,8 @@ func (s *TraceStore) scanBM25Spans(ctx context.Context, rawQuery string, f spanS
 	if candidateLimit < 2048 {
 		candidateLimit = 2048
 	}
-	resp, err := s.spansCol.SearchText(collections.TextSearchOptions{
+	rlsCtx := s.rlsScopeContext(ctx, f.scope)
+	textOpts := collections.TextSearchOptions{
 		IndexName:        SpanTextIndexName,
 		Query:            rawQuery,
 		Operator:         collections.TextSearchOperatorAND,
@@ -701,7 +701,14 @@ func (s *TraceStore) scanBM25Spans(ctx context.Context, rawQuery string, f spanS
 		CandidateLimit:   candidateLimit,
 		ResultMode:       collections.TextSearchResultModeScoreOnly,
 		IncludeDocuments: false,
-	})
+	}
+	var resp collections.TextSearchResponse
+	var err error
+	if s.opts.EnableEngineRLS {
+		resp, err = s.spansCol.SearchTextContext(rlsCtx, textOpts)
+	} else {
+		resp, err = s.spansCol.SearchText(textOpts)
+	}
 	if err != nil {
 		// Fall back cleanly on non-fatal text query errors (e.g. punctuation-only
 		// query with zero analyzed tokens or fail-closed candidate limit).
@@ -735,7 +742,7 @@ func (s *TraceStore) scanBM25Spans(ctx context.Context, rawQuery string, f spanS
 			if err := ctx.Err(); err != nil {
 				return 0, false, false, err
 			}
-			doc, buf, found, err := reader.GetIntoJSON(hit.DocumentID, rawBuf)
+			doc, buf, found, err := reader.GetIntoJSONContext(rlsCtx, hit.DocumentID, rawBuf)
 			rawBuf = buf
 			if err != nil {
 				return 0, false, false, err
@@ -769,7 +776,7 @@ func (s *TraceStore) scanBM25Spans(ctx context.Context, rawQuery string, f spanS
 		if err := ctx.Err(); err != nil {
 			return matched, truncated, true, err
 		}
-		doc, buf, found, err := reader.GetIntoJSON(hit.DocumentID, rawBuf)
+		doc, buf, found, err := reader.GetIntoJSONContext(rlsCtx, hit.DocumentID, rawBuf)
 		rawBuf = buf
 		if err != nil {
 			return matched, truncated, true, err
@@ -820,6 +827,7 @@ func (s *TraceStore) scanFilteredSpansWithStats(ctx context.Context, f spanScanF
 	// (FindByIndexValueLimit) so large posting lists are never materialized.
 	// Any equality index whose complete posting list fits within maxScanSpans
 	// can drive a direct bounded lookup without scanning start_ns_desc.
+	rlsCtx := s.rlsScopeContext(ctx, f.scope)
 	eqLimit := f.maxScanSpans
 	var completeSets [][][]byte
 	emptyResult := false
@@ -827,7 +835,31 @@ func (s *TraceStore) scanFilteredSpansWithStats(ctx context.Context, f spanScanF
 		if val == "" || emptyResult {
 			return nil
 		}
-		ids, more, err := s.spansCol.FindByIndexValueLimit(indexName, val, eqLimit)
+		var ids [][]byte
+		var more bool
+		var err error
+		if s.opts.EnableEngineRLS {
+			qRes, qErr := s.spansCol.QueryRowsWithIndexes(rlsCtx, collections.IndexedRowQueryRequest{
+				Predicates: []collections.IndexedScalarPredicate{{
+					IndexName: indexName,
+					Op:        collections.IndexedPredicateEq,
+					Value:     val,
+				}},
+				Limit: eqLimit + 1,
+			})
+			err = qErr
+			if err == nil {
+				if len(qRes.Rows) > eqLimit {
+					more = true
+				}
+				ids = make([][]byte, 0, min(len(qRes.Rows), eqLimit))
+				for i := 0; i < len(qRes.Rows) && i < eqLimit; i++ {
+					ids = append(ids, qRes.Rows[i].ID)
+				}
+			}
+		} else {
+			ids, more, err = s.spansCol.FindByIndexValueLimit(indexName, val, eqLimit)
+		}
 		if err != nil {
 			return fmt.Errorf("traces: index %s: %w", indexName, err)
 		}
@@ -887,7 +919,7 @@ func (s *TraceStore) scanFilteredSpansWithStats(ctx context.Context, f spanScanF
 			if err := ctx.Err(); err != nil {
 				return matched, docFetches, false, err
 			}
-			doc, buf, found, err := reader.GetIntoJSON(id, rawBuf)
+			doc, buf, found, err := reader.GetIntoJSONContext(rlsCtx, id, rawBuf)
 			rawBuf = buf
 			docFetches++
 			if err != nil {
@@ -944,33 +976,87 @@ func (s *TraceStore) scanFilteredSpansWithStats(ctx context.Context, f spanScanF
 	docFetches := 0
 	truncated := false
 
-	rangeTruncated, scanErr := s.spansCol.ScanIndexRange("start_ns_desc", opts, func(id []byte) (bool, error) {
-		if err := ctx.Err(); err != nil {
-			return false, err
+	var rangeTruncated bool
+	var scanErr error
+	if s.opts.EnableEngineRLS {
+		req := collections.IndexedRowQueryRequest{
+			Predicates: []collections.IndexedScalarPredicate{{
+				IndexName: "start_ns_desc",
+				Op:        collections.IndexedPredicateRange,
+				Lower:     opts.Lower,
+				Upper:     opts.Upper,
+			}},
+			OrderBy: []collections.SortSpec{{Field: "start_ns_desc", Desc: false}},
+			Limit:   maxInspect + 1,
 		}
-		doc, buf, found, err := reader.GetIntoJSON(id, rawBuf)
-		rawBuf = buf
-		docFetches++
-		if err != nil {
-			return false, err
+		qRes, qErr := s.spansCol.QueryRowsWithIndexes(rlsCtx, req)
+		if qErr != nil {
+			scanErr = qErr
+		} else {
+			rows := qRes.Rows
+			if len(rows) > maxInspect {
+				rangeTruncated = true
+				rows = rows[:maxInspect]
+			}
+			for _, row := range rows {
+				if err := ctx.Err(); err != nil {
+					scanErr = err
+					break
+				}
+				doc, buf, found, err := reader.GetIntoJSONContext(rlsCtx, row.ID, rawBuf)
+				rawBuf = buf
+				docFetches++
+				if err != nil {
+					scanErr = err
+					break
+				}
+				if !found || len(doc) == 0 {
+					continue
+				}
+				if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
+					scanErr = err
+					break
+				}
+				if !f.matches(&rec) {
+					continue
+				}
+				if matched >= f.maxScanSpans {
+					truncated = true
+					break
+				}
+				matched++
+				visit(&rec)
+			}
 		}
-		if !found || len(doc) == 0 {
+	} else {
+		rangeTruncated, scanErr = s.spansCol.ScanIndexRange("start_ns_desc", opts, func(id []byte) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			doc, buf, found, err := reader.GetIntoJSON(id, rawBuf)
+			rawBuf = buf
+			docFetches++
+			if err != nil {
+				return false, err
+			}
+			if !found || len(doc) == 0 {
+				return true, nil
+			}
+			if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
+				return false, err
+			}
+			if !f.matches(&rec) {
+				return true, nil
+			}
+			if matched >= f.maxScanSpans {
+				truncated = true
+				return false, nil
+			}
+			matched++
+			visit(&rec)
 			return true, nil
-		}
-		if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
-			return false, err
-		}
-		if !f.matches(&rec) {
-			return true, nil
-		}
-		if matched >= f.maxScanSpans {
-			truncated = true
-			return false, nil
-		}
-		matched++
-		visit(&rec)
-		return true, nil
-	})
+		})
+	}
 	if scanErr != nil {
 		return matched, docFetches, truncated, fmt.Errorf("traces: scan start_ns_desc: %w", scanErr)
 	}
