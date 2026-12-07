@@ -635,7 +635,7 @@ func (s *Server) serverInstructionsFor(ctx context.Context) string {
 			"Call memory_retain (with linked_paths, linked_symbols, entities, and relations) ONLY for evergreen Knowledge Base entries (architecture, invariants, design decisions, gotchas, runbooks, preferences) — NEVER store chronological sprint/PR completion reports or Handoff notes via memory_retain (use register_turn for Activity Log milestones and memory_handoff for transient branch state). " +
 			"Scope active bug/incident working handoffs (memory_handoff -> memory_pack) to the current branch or namespace=\"incident:<id>\" when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents). " +
 			"Use memory_link and memory_graph for entity relationships, memory_consolidate for duplicate cleanup, and memory_invalidate to retire outdated facts. " +
-			"Coordinate across parallel agents with agent_activity, register_turn (call ONCE at task/run start with status=\"working\", optionally at major milestones, and ONCE when the autonomous run finishes or hands back to the user with status=\"done\"|\"idle\"|\"blocked\"|\"failed\" — do NOT call on every micro-step or CI/timer poll; stay working while waiting on CI/builds/subagents), agent_message (send/inbox/ack/wait direct or broadcast '*'), optional cooperative heartbeat leases via agent_lease (acquire/heartbeat/release/override with monotonic fence_token and audited overrides), and compute_lease(action=\"acquire\", auto_pick=true, workload=\"go-test-race\"|\"go-build\"|\"bench\", wait_if_busy=true) before heavy builds, -race tests, or benchmarks so load spreads across host185/host111/host171/laptop (if queued, arm watch_messages.py --once --no-replay and call compute_lease(action=\"accept\", lease_id=...) within 60s of the offer message; otherwise active agents move to the back of the queue and inactive agents lose their spot)."
+			"Coordinate across parallel agents with agent_activity, register_turn (call ONCE at task/run start with status=\"working\", lane=\"<concise ownership lane>\", and current_work=\"<concise 1-line status>\", optionally at major milestones, and ONCE when the autonomous run finishes or hands back to the user with status=\"done\"|\"idle\"|\"blocked\"|\"failed\", work_summary=\"<completed outcome>\", and next_steps=[\"<recommended follow-up>\", ...] — do NOT call on every micro-step or CI/timer poll; stay working while waiting on CI/builds/subagents), agent_message (send/inbox/ack/wait direct or broadcast '*'), optional cooperative heartbeat leases via agent_lease (acquire/heartbeat/release/override with monotonic fence_token and audited overrides), and compute_lease(action=\"acquire\", auto_pick=true, workload=\"go-test-race\"|\"go-build\"|\"bench\", wait_if_busy=true) before heavy builds, -race tests, or benchmarks so load spreads across host185/host111/host171/laptop (if queued, arm watch_messages.py --once --no-replay and call compute_lease(action=\"accept\", lease_id=...) within 60s of the offer message; otherwise active agents move to the back of the queue and inactive agents lose their spot)."
 	}
 	if s.activeProfile(ctx) == ProfileCode {
 		return "TreeDB code-only MCP. Execute in <=3 parallel MCP waves (issue multiple batched MCP calls per turn; avoid shell grep/find/cat): " +
@@ -656,7 +656,7 @@ func (s *Server) serverInstructionsFor(ctx context.Context) string {
 		"(3 — Verify & Stop) conclude as soon as target files/symbols/chains are verified. Use search_github(exclude_bots=true) + get_github_thread for issues/PRs. Pass ref=\"HEAD\" (or a commit SHA) for commit-exact verification. " +
 		"When NOT to use a remote MCP server: for uncommitted local working-tree edits, untracked files, or exact lines of a single local file you already have open for editing, read the local file directly (remote mirrors only index pushed git commits; a local stdio daemon with fsnotify tracks live dirty-tree edits). " +
 		"For Agentic Knowledge Base vs. Activity Log: call memory_pack at task start, use memory_retain ONLY for evergreen Knowledge Base facts (architecture, invariants, decisions, gotchas, runbooks, preferences with linked_paths/linked_symbols — NEVER chronological PR/sprint completion logs or Handoff notes), use memory_handoff for transient branch/incident continuation state, and use register_turn for Activity Log task checkpoints and milestones. " +
-		"For Multi-Agent Coordination & Presence: call register_turn(status=\"working\", ...) ONCE when starting an autonomous task/run (and optionally at major milestones) so /dashboard shows you as Active Now, and call register_turn(status=\"done\"|\"idle\"|\"blocked\"|\"failed\", ...) ONCE when the autonomous run finishes or hands control back to the user. Do NOT call register_turn on every model wakeup, micro-step, or CI/timer poll (stay working while waiting on CI/builds/tests/subagents; harness hooks and normal MCP tool calls keep presence warm at zero extra tokens). Use agent_activity to inspect active/inactive peers, leases, and inbox, agent_message (send/inbox/ack/wait) for direct or '*' broadcast push messages, optional agent_lease (acquire/heartbeat/release/override) to claim PRs/issues/paths with TTL heartbeats, path-overlap checks, monotonic fence_token, and audited overrides, and compute_lease(action=\"acquire\", auto_pick=true, workload=\"go-test-race\"|\"go-build\"|\"bench\", wait_if_busy=true) before heavy Go builds, -race tests, or benchmarks (releasing on completion) so work balances across host185/host111/host171/laptop without swapping; if busy, pass wait_if_busy=true, arm watch_messages.py --once --no-replay, and call compute_lease(action=\"accept\", lease_id=...) within 60s of receiving the offer message (otherwise active agents move to the back of the queue and inactive agents lose their spot)."
+		"For Multi-Agent Coordination & Presence: call register_turn(status=\"working\", lane=\"<concise ownership lane>\", current_work=\"<concise 1-line status>\", ...) ONCE when starting an autonomous task/run (and optionally at major milestones) so /dashboard shows you as Active Now with your ownership lane, and call register_turn(status=\"done\"|\"idle\"|\"blocked\"|\"failed\", work_summary=\"<concise completed outcomes>\", next_steps=[\"<recommended follow-up>\", ...], ...) ONCE when the autonomous run finishes or hands control back to the user. Do NOT call register_turn on every model wakeup, micro-step, or CI/timer poll (stay working while waiting on CI/builds/tests/subagents; harness hooks and normal MCP tool calls keep presence warm at zero extra tokens). Use agent_activity to inspect active/inactive peers, leases, and inbox, agent_message (send/inbox/ack/wait) for direct or '*' broadcast push messages, optional agent_lease (acquire/heartbeat/release/override) to claim PRs/issues/paths with TTL heartbeats, path-overlap checks, monotonic fence_token, and audited overrides, and compute_lease(action=\"acquire\", auto_pick=true, workload=\"go-test-race\"|\"go-build\"|\"bench\", wait_if_busy=true) before heavy Go builds, -race tests, or benchmarks (releasing on completion) so work balances across host185/host111/host171/laptop without swapping; if busy, pass wait_if_busy=true, arm watch_messages.py --once --no-replay, and call compute_lease(action=\"accept\", lease_id=...) within 60s of receiving the offer message (otherwise active agents move to the back of the queue and inactive agents lose their spot)."
 }
 
 func (s *Server) dispatchTool(ctx context.Context, name string, args jsoncodec.RawMessage) toolCallResult {
@@ -982,6 +982,11 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			HeadSHA:      input.HeadSHA,
 			Status:       input.Status,
 			Summary:      input.Summary,
+			Lane:         input.Lane,
+			CurrentWork:  input.CurrentWork,
+			WorkSummary:  input.WorkSummary,
+			NextSteps:    input.NextSteps,
+			NextStepsSet: input.NextStepsSet,
 			ToolsUsed:    input.ToolsUsed,
 			FilesTouched: input.FilesTouched,
 			NextAction:   input.NextAction,
@@ -3059,7 +3064,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "register_turn",
-			Description: "Record an agent turn to the telemetry store for /dashboard.",
+			Description: "Record turn & presence for /dashboard. Pass lane+current_work when working; work_summary+next_steps when done/idle/blocked.",
 			Annotations: localWriteAnn,
 			InputSchema: map[string]any{
 				"type": "object",
@@ -3071,13 +3076,17 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"task_ref":      map[string]any{"type": "string", "description": "Issue/PR/task ref."},
 					"branch":        map[string]any{"type": "string", "description": "Git branch."},
 					"head_sha":      map[string]any{"type": "string", "description": "Git HEAD SHA."},
-					"status":        map[string]any{"type": "string", "enum": []string{"working", "blocked", "done", "failed", "idle"}, "description": "Turn status (default: working)."},
-					"summary":       map[string]any{"type": "string", "description": "1-2 sentence turn summary."},
+					"status":        map[string]any{"type": "string", "enum": []string{"working", "blocked", "done", "failed", "idle"}, "description": "Status (default: working)."},
+					"lane":          map[string]any{"type": "string", "description": "Direct ownership lane (sticky across turns)."},
+					"current_work":  map[string]any{"type": "string", "description": "1-line active work (cleared on done/idle)."},
+					"work_summary":  map[string]any{"type": "string", "description": "Completed work/outcomes summary."},
+					"next_steps":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Recommended follow-up next steps."},
+					"summary":       map[string]any{"type": "string", "description": "Turn summary (optional if structured fields set)."},
 					"tools_used":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Key tools used."},
-					"files_touched": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Repo-relative files touched."},
-					"next_action":   map[string]any{"type": "string", "description": "Concise next step."},
+					"files_touched": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Files touched."},
+					"next_action":   map[string]any{"type": "string", "description": "Next step."},
 				},
-				"required": []string{"agent_id", "session_id", "summary"},
+				"required": []string{"agent_id", "session_id"},
 			},
 		},
 		{

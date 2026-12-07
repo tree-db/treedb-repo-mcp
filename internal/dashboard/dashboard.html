@@ -103,6 +103,11 @@
     --card-inactive-bg: rgba(247, 247, 234, 0.6);
     --paths-bg: #e4f2f0;
     --paths-text: #12544e;
+    --agent-card-bg: #f1f8ef;
+    --agent-card-blocked-bg: #fef4f4;
+    --agent-card-done-bg: #f7f7ea;
+    --agent-chip-bg: #e8e8c2;
+    --agent-cw-color: #1d6b1c;
     --max-w: 1360px;
     --gutter: clamp(14px, 2vw, 24px);
     --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
@@ -152,6 +157,11 @@
     --card-inactive-bg: rgba(255, 255, 255, 0.03);
     --paths-bg: rgba(45, 212, 191, 0.14);
     --paths-text: #5eead4;
+    --agent-card-bg: #171f17;
+    --agent-card-blocked-bg: #261717;
+    --agent-card-done-bg: #1a1d18;
+    --agent-chip-bg: #272b22;
+    --agent-cw-color: #4ade80;
   }
   *, *::before, *::after { box-sizing: border-box; }
   html {
@@ -867,17 +877,214 @@
   .repo-lane-meta { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
   .repo-lane-body { padding: 10px; display: flex; flex-direction: column; gap: 8px; }
 
+  #agentsSection {
+    border: 2px solid var(--border-ink);
+    border-radius: 12px;
+    box-shadow: 3px 3px 0 0 var(--shadow-color);
+    background: var(--card);
+    padding: 18px 22px;
+  }
+  .agents-fp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding-bottom: 12px;
+    margin-bottom: 14px;
+    border-bottom: 2px solid var(--border-ink);
+  }
+  .agents-fp-summary {
+    font-size: 14.5px;
+    color: var(--ink);
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .agents-fp-summary strong { font-size: 16px; font-weight: 700; }
+  .agents-fp-summary .muted { font-size: 13.5px; }
+  #activeAgentsPartition.agent-partition {
+    border: none;
+    background: transparent;
+    padding: 0;
+    margin: 0;
+    box-shadow: none;
+  }
+  #activeAgentsPartition .partition-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    background: transparent;
+    border: none;
+    padding: 0 2px 8px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  #activeAgentsBody.swimlanes {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  #inactiveAgentsBody.inactive-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding-top: 10px;
+  }
   .agent-card {
     width: 100%;
-    background: var(--card);
-    border: 1px solid var(--border-strong);
-    border-left: 3.5px solid var(--accent);
-    border-radius: 7px;
-    padding: 9px 12px;
+    background: var(--agent-card-bg);
+    border: 2px solid var(--border-ink);
+    border-radius: 12px;
+    box-shadow: 3px 3px 0 0 var(--shadow-color);
+    padding: 16px 18px;
   }
-  .agent-card.needs-attention { border-left-color: var(--amber); background: var(--card-warn-bg); }
-  .agent-card.is-inactive-card { border-left-color: var(--dim); background: var(--card-inactive-bg); }
-  .ac-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 3px; }
+  .agent-card.needs-attention { background: var(--agent-card-blocked-bg); }
+  .agent-card.is-blocked-card { background: var(--agent-card-blocked-bg); }
+  .agent-card.is-inactive-card { background: var(--agent-card-done-bg); }
+  .agent-card.is-done-card { background: var(--agent-card-done-bg); }
+  .agent-quick-filters {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .aqf-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: 4px;
+    border: 1.5px solid var(--border-ink);
+    background: var(--agent-chip-bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    line-height: 1.25;
+  }
+  .aqf-pill:hover { filter: brightness(0.96); }
+  .aqf-pill.is-active {
+    background: var(--ink);
+    color: var(--card);
+    border-color: var(--ink);
+  }
+  .aqf-pill .aqf-cnt {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    opacity: 0.85;
+  }
+  .ac-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .ac-top-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; flex: 1; }
+  .ac-top-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .ac-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    border: 1.5px solid var(--border-ink);
+    font-family: var(--sans);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    line-height: 1.3;
+    white-space: nowrap;
+  }
+  .ac-pill.st-working { background: var(--card); color: var(--green-text); }
+  .ac-pill.st-blocked { background: var(--red-bg); color: var(--red); }
+  .ac-pill.st-done { background: var(--blue-bg); color: var(--blue); }
+  .ac-pill.st-idle { background: var(--amber-bg); color: var(--amber); }
+  .ac-pill.st-inactive { background: var(--card); color: var(--muted); }
+  .ac-pill.is-parchment { background: var(--agent-chip-bg); color: var(--ink); }
+  .ac-pill.is-followup { background: var(--blue-bg); color: var(--blue); }
+  .ac-lane {
+    font-family: var(--sans);
+    font-size: 16.5px;
+    font-weight: 700;
+    color: var(--ink);
+    line-height: 1.32;
+    margin: 0 0 4px;
+    overflow-wrap: anywhere;
+  }
+  .ac-lane.is-empty {
+    font-family: var(--mono);
+    font-size: 15.5px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .ac-meta-line {
+    font-size: 13px;
+    color: var(--muted);
+    line-height: 1.4;
+    margin-bottom: 6px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    overflow-wrap: anywhere;
+  }
+  .ac-current-work {
+    font-size: 13.5px;
+    font-weight: 600;
+    line-height: 1.42;
+    color: var(--agent-cw-color);
+    margin: 0 0 10px;
+    overflow-wrap: anywhere;
+  }
+  .ac-current-work.is-blocked { color: var(--red); }
+  .ac-outcome-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 14px;
+    margin-bottom: 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    font-size: 13.5px;
+    line-height: 1.48;
+    overflow-wrap: anywhere;
+  }
+  .ac-work-summary { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .ac-out-label {
+    flex-shrink: 0;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid var(--border-strong);
+    background: var(--agent-chip-bg);
+    color: var(--ink);
+  }
+  .ac-out-text { color: var(--text-body); min-width: 0; flex: 1; }
+  .ac-next-steps { display: flex; flex-direction: column; gap: 5px; }
+  .ac-next-list {
+    margin: 0;
+    padding-left: 18px;
+    color: var(--text-body);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .ac-next-list li { margin: 2px 0; overflow-wrap: anywhere; }
+  .ac-inline-chip {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 0 5px;
+    border-radius: 3px;
+    background: var(--agent-chip-bg);
+    border: 1px solid var(--border-strong);
+    color: var(--ink);
+  }
   .ac-name {
     display: block;
     font-family: var(--mono);
@@ -1927,6 +2134,17 @@
       </div>
     </form>
     <div id="agentActionMsg" class="msg" style="margin-bottom:8px"></div>
+
+    <div class="agents-fp-head">
+      <div class="agents-fp-summary" id="agentsFpSummary"><strong>0 agents</strong><span class="muted">· 0 active · 0 follow-ups</span></div>
+      <div class="agent-quick-filters" id="agentQuickFilters" role="tablist" aria-label="Filter agents by activity state">
+        <button type="button" class="aqf-pill is-active" data-qf="all" onclick="setAgentQuickFilter('all')">All <span class="aqf-cnt" id="qfCountAll">(0)</span></button>
+        <button type="button" class="aqf-pill" data-qf="working" onclick="setAgentQuickFilter('working')">Working <span class="aqf-cnt" id="qfCountWorking">(0)</span></button>
+        <button type="button" class="aqf-pill" data-qf="follow_ups" onclick="setAgentQuickFilter('follow_ups')">Has Follow-ups <span class="aqf-cnt" id="qfCountFollowups">(0)</span></button>
+        <button type="button" class="aqf-pill" data-qf="blocked" onclick="setAgentQuickFilter('blocked')">Blocked <span class="aqf-cnt" id="qfCountBlocked">(0)</span></button>
+        <button type="button" class="aqf-pill" data-qf="done_inactive" onclick="setAgentQuickFilter('done_inactive')">Done / Inactive <span class="aqf-cnt" id="qfCountDone">(0)</span></button>
+      </div>
+    </div>
 
     <div class="agent-partition is-active" id="activeAgentsPartition">
       <div class="partition-bar">
@@ -3128,41 +3346,64 @@ function renderAgentSummaryHTML(a, parsed) {
   return `<div class="ac-summary">${esc(parsed.text)}</div>`;
 }
 
+function agentActivityState(a) {
+  if (!a) return 'inactive';
+  if (a.activity_state) return String(a.activity_state).toLowerCase();
+  const st = String(a.status || '').toLowerCase();
+  if (st === 'blocked' || st === 'failed') return 'blocked';
+  if (st === 'done') return 'done';
+  if (st === 'idle') return 'idle';
+  return a.is_active ? 'working' : 'inactive';
+}
+
+function agentStatusBadgeHTML(actState) {
+  switch (actState) {
+    case 'working':
+      return `<span class="ac-pill st-working" data-badge="activity-state"><span class="sdot ok"></span>WORKING</span>`;
+    case 'blocked':
+      return `<span class="ac-pill st-blocked" data-badge="activity-state">BLOCKED</span>`;
+    case 'done':
+      return `<span class="ac-pill st-done" data-badge="activity-state">DONE</span>`;
+    case 'idle':
+      return `<span class="ac-pill st-idle" data-badge="activity-state">IDLE</span>`;
+    default:
+      return `<span class="ac-pill st-inactive" data-badge="activity-state">INACTIVE</span>`;
+  }
+}
+
+function formatOutcomeChips(rawText) {
+  const escaped = esc(rawText || '');
+  return escaped.replace(/(^|[^&\w])(PR\s*#\d+|#\d{2,6}|snissn\/[A-Za-z0-9_.-]+)/g, '$1<span class="ac-inline-chip">$2</span>');
+}
+
+function agentExecutiveRank(a) {
+  const act = agentActivityState(a);
+  const hasFU = !!(a && (a.has_follow_ups || (Array.isArray(a.next_steps) && a.next_steps.length > 0)));
+  if (act === 'blocked') return 0;
+  if (act === 'working') return 1;
+  if (act === 'done' && hasFU) return 2;
+  if (act === 'done') return 3;
+  if (act === 'idle' && hasFU) return 4;
+  if (act === 'idle') return 5;
+  if (hasFU) return 6;
+  return 7;
+}
+
 function renderAgentCard(a, kids, showRepoLabel) {
   const pushHint = a.push_connected
     ? `Instant live push (${(a.push_transports || ['sse']).join('+')})`
     : (a.delivery_channel === 'piggyback' ? 'Piggyback push on next MCP call' : 'Queued in inbox');
-  const needsAttn = a.status === 'blocked' || a.status === 'failed' || a.urgent_unread_count > 0 || a.stale_lease_count > 0;
-  const cardCls = ['agent-card', !a.is_active ? 'is-inactive-card' : (needsAttn ? 'needs-attention' : '')].filter(Boolean).join(' ');
+  const actState = agentActivityState(a);
+  const nextSteps = Array.isArray(a.next_steps) ? a.next_steps.filter(Boolean) : [];
+  const hasFollowUps = !!(a.has_follow_ups || nextSteps.length > 0);
+  const needsAttn = actState === 'blocked' || a.urgent_unread_count > 0 || a.stale_lease_count > 0;
+  const cardCls = [
+    'agent-card',
+    actState === 'blocked' ? 'is-blocked-card' : '',
+    actState === 'done' ? 'is-done-card' : '',
+    !a.is_active ? 'is-inactive-card' : (needsAttn ? 'needs-attention' : ''),
+  ].filter(Boolean).join(' ');
   const parsedSummary = parseStructuredAgentSummary(a.summary);
-
-  const tags = [];
-  if (showRepoLabel && a.repo) tags.push(`<span class="mono muted">${esc(a.repo)}</span>`);
-  if (a.active_repo && a.active_repo !== a.repo) tags.push(`<span class="mono" data-badge="active-repo" title="Active repo (distinct from workspace CWD)">active: ${esc(a.active_repo)}</span>`);
-  if (a.status === 'blocked' || a.status === 'failed') tags.push(`<span class="badge b-amber">${esc(a.status.toUpperCase())}</span>`);
-  if (a.task_ref) tags.push(`<span class="mono" style="color:var(--accent);font-weight:600">${esc(a.task_ref)}</span>`);
-  if (a.branch) tags.push(`<span class="ac-branch" title="${esc(a.branch)}">${esc(a.branch)}</span>`);
-  if (a.push_connected) tags.push(`<span><span class="sdot ok"></span>live</span>`);
-  if (parsedSummary && parsedSummary.hasNonOverlap) {
-    tags.push(`<span data-badge="peer-sync" title="Structured plan with explicit Non-Overlap boundary"><span class="sdot ok"></span>peer sync: scoped</span>`);
-  } else if (parsedSummary && parsedSummary.structured) {
-    tags.push(`<span data-badge="structured-plan" title="Structured Goal / Owned Paths plan reported">structured plan</span>`);
-  }
-  if (a.last_tool === 'agent_message' || a.last_tool === 'agent_activity') {
-    tags.push(`<span data-badge="handshake-active" title="Recent peer coordination via ${esc(a.last_tool)}"><span class="sdot ok"></span>handshake active</span>`);
-  }
-  if (a.active_lease_count > 0) tags.push(`<span class="mono">${a.active_lease_count} lease${a.active_lease_count === 1 ? '' : 's'}</span>`);
-  if (a.stale_lease_count > 0) tags.push(`<span class="badge b-amber">${a.stale_lease_count} stale</span>`);
-  if (a.urgent_unread_count > 0) {
-    tags.push(`<span class="muted" data-badge="handshake-pending" title="Urgent peer message awaiting response">· handshake pending</span>`);
-  }
-  if (a.unread_count > 0) {
-    if (a.urgent_unread_count > 0) {
-      tags.push(`<span class="badge b-red" data-badge="peer-unread">${a.unread_count} unread</span>`);
-    } else {
-      tags.push(`<span class="mono muted" data-badge="peer-unread">${a.unread_count} unread</span>`);
-    }
-  }
 
   const hasTok = Number(a.token_total || 0) > 0 || Number(a.token_input_total || 0) > 0;
   const tokTotal = a.token_total || (Number(a.token_input_total || 0) + Number(a.token_output_total || 0));
@@ -3170,6 +3411,15 @@ function renderAgentCard(a, kids, showRepoLabel) {
   const pctCls = pct >= 60 ? '' : (pct >= 25 ? ' mid' : ' low');
 
   const footParts = [];
+  if (Array.isArray(a.leased_resources) && a.leased_resources.length > 0) {
+    footParts.push(`<span title="Active leases">${esc(a.leased_resources.slice(0, 2).join(', '))}${a.leased_resources.length > 2 ? ' +' + (a.leased_resources.length - 2) : ''}</span>`);
+  }
+  if (Number(a.turn_count || 0) > 0) {
+    footParts.push(`<span>${a.turn_count} turn${a.turn_count === 1 ? '' : 's'}</span>`);
+  }
+  if (a.session_id) {
+    footParts.push(`<span title="Session ${esc(a.session_id)}">sid:${esc(String(a.session_id).slice(0, 8))}</span>`);
+  }
   if (hasTok) {
     const pHits = Number(a.llm_cache_hits || 0);
     const pCalls = Number(a.llm_calls || 0);
@@ -3217,36 +3467,95 @@ function renderAgentCard(a, kids, showRepoLabel) {
   }
 
   const cleanTagText = s => String(s || '').replace(/<\/?USER_REQUEST>/gi, '').replace(/\s+/g, ' ').trim();
-  const metaTitle = [a.host, a.client, a.model, (a.alias_ids && a.alias_ids.length) ? 'aka ' + a.alias_ids.join(', ') : '', a.session_id].filter(Boolean).join(' · ');
-  const summaryHTML = renderAgentSummaryHTML(a, parsedSummary);
-  const cleanDisp = cleanTagText(a.display_name);
-  const titleHTML = cleanDisp
-    ? `<span class="ac-display-name" title="${esc(metaTitle)}">${esc(cleanDisp)}</span><span class="ac-agent-sub">${esc(a.agent_id)}</span>`
-    : `<span class="ac-name" title="${esc(metaTitle)}">${esc(a.agent_id)}</span>`;
-  const cleanPreview = cleanTagText(a.latest_prompt_preview);
-  const promptPreviewHTML = cleanPreview
-    ? `<div class="ac-prompt-preview" data-field="latest_prompt_preview" title="Latest prompt preview (redacted)">${esc(cleanPreview)}</div>`
+  const metaTitle = [a.host, a.client, a.model, cleanTagText(a.display_name), cleanTagText(a.latest_prompt_preview), (a.alias_ids && a.alias_ids.length) ? 'aka ' + a.alias_ids.join(', ') : '', a.session_id].filter(Boolean).join(' · ');
+  const laneText = cleanTagText(a.lane);
+  const repoShort = (a.repo || '').trim().replace(/^snissn\//i, '');
+  const repoPillHTML = repoShort
+    ? `<span class="ac-pill is-parchment" title="${esc(a.repo)}">${esc(repoShort)}</span>`
     : '';
+  const followUpBadgeHTML = hasFollowUps
+    ? `<span class="ac-pill is-followup" data-badge="follow-ups">${nextSteps.length} FOLLOW-UP${nextSteps.length === 1 ? '' : 'S'}</span>`
+    : '';
+  const headlineHTML = laneText
+    ? `<div class="ac-lane" data-field="lane" title="${esc(metaTitle)}">${esc(laneText)}</div>`
+    : `<div class="ac-lane is-empty" data-field="lane" title="${esc(metaTitle)}">${esc(a.agent_id)} <span class="muted" style="font-size:12px;font-weight:500;font-family:var(--sans)">(No lane declared)</span></div>`;
+
+  // Row 3: Clean 1-line metadata subtitle (includes task_ref, active_repo, leases, unread, peer sync)
+  const metaBits = [esc(a.agent_id)];
+  if (a.repo) metaBits.push(esc(a.repo));
+  if (a.active_repo && a.active_repo !== a.repo) metaBits.push(`<span class="mono" data-badge="active-repo" title="Active repo (distinct from workspace CWD)">active: ${esc(a.active_repo)}</span>`);
+  if (a.task_ref) metaBits.push(`<span class="mono" style="color:var(--accent);font-weight:600">${esc(a.task_ref)}</span>`);
+  if (a.branch) metaBits.push(`<span class="mono">${esc(a.branch)}</span>`);
+  if (a.model) metaBits.push(esc(shortModel(a.model)));
+  if (hasTok) metaBits.push(`${fmtTokens(tokTotal)} tokens`);
+  if (a.active_lease_count > 0) metaBits.push(`<span class="mono">${a.active_lease_count} lease${a.active_lease_count === 1 ? '' : 's'}</span>`);
+  if (a.stale_lease_count > 0) metaBits.push(`<span class="badge b-amber">${a.stale_lease_count} stale</span>`);
+  if (a.unread_count > 0) {
+    if (a.urgent_unread_count > 0) {
+      metaBits.push(`<span class="badge b-red" data-badge="peer-unread">${a.unread_count} unread</span>`);
+    } else {
+      metaBits.push(`<span data-badge="peer-unread">${a.unread_count} unread</span>`);
+    }
+  }
+  if (a.push_connected) metaBits.push(`<span><span class="sdot ok"></span>live</span>`);
+  if (parsedSummary && parsedSummary.hasNonOverlap) {
+    metaBits.push(`<span data-badge="peer-sync"><span class="sdot ok"></span>peer sync: scoped</span>`);
+  } else if (parsedSummary && parsedSummary.structured) {
+    metaBits.push(`<span data-badge="structured-plan">structured plan</span>`);
+  }
+  if (a.last_tool === 'agent_message' || a.last_tool === 'agent_activity') {
+    metaBits.push(`<span data-badge="handshake-active"><span class="sdot ok"></span>handshake active</span>`);
+  }
+  if (a.urgent_unread_count > 0) {
+    metaBits.push(`<span data-badge="handshake-pending">handshake pending</span>`);
+  }
+  const metaLineHTML = `<div class="ac-meta-line">${metaBits.join(' <span aria-hidden="true">·</span> ')}</div>`;
+
+  // Row 4: Green highlight line for active current_work (or red when blocked)
+  const currentWorkText = cleanTagText(a.current_work);
+  const workingNowHTML = (actState === 'working' || actState === 'blocked') && currentWorkText
+    ? `<div class="ac-current-work${actState === 'blocked' ? ' is-blocked' : ''}" data-field="current_work">${esc(currentWorkText)}</div>`
+    : '';
+
+  // Row 5: Soft warm-ivory inset box for completed summary + recommended follow-up next steps (or legacy summary fallback)
+  const workSummaryText = cleanTagText(a.work_summary);
+  let outcomeHTML = '';
+  if (workSummaryText || nextSteps.length > 0) {
+    const doneRow = workSummaryText
+      ? `<div class="ac-work-summary" data-field="work_summary"><span class="ac-out-label">Done</span><span class="ac-out-text">${formatOutcomeChips(workSummaryText)}</span></div>`
+      : '';
+    const nextRow = nextSteps.length > 0
+      ? `<div class="ac-next-steps" data-field="next_steps"><span class="ac-out-label" style="align-self:flex-start">Next Steps</span><ul class="ac-next-list">${nextSteps.map(s => `<li>${formatOutcomeChips(s)}</li>`).join('')}</ul></div>`
+      : '';
+    outcomeHTML = `<div class="ac-outcome-box">${doneRow}${nextRow}</div>`;
+  }
+  const hasStructuredFields = !!(currentWorkText || workSummaryText || nextSteps.length > 0);
+  const summaryHTML = (!hasStructuredFields || (parsedSummary && parsedSummary.structured))
+    ? `<div class="ac-outcome-box">${renderAgentSummaryHTML(a, parsedSummary)}</div>`
+    : '';
+
   const resumeCmd = a.resume_command || (a.session_id ? `agy --resume ${a.session_id}` : '');
   const resumeBtnHTML = resumeCmd
     ? `<button type="button" class="sm" data-action="copy-resume" data-resume-cmd="${esc(resumeCmd)}" title="${esc(resumeCmd)}">Copy agy --resume</button>`
     : '';
 
   return `
-    <article class="${cardCls}">
+    <article class="${cardCls}" data-activity-state="${esc(actState)}" data-has-followups="${hasFollowUps ? '1' : '0'}">
       <div class="ac-top">
-        <span>${titleHTML}</span>
-        <span class="ac-age" title="${esc(a.last_seen_iso || '')}">${relTime(a.last_seen_iso)}</span>
+        <span class="ac-top-left">${agentStatusBadgeHTML(actState)}${repoPillHTML}${followUpBadgeHTML}</span>
+        <span class="ac-top-right"><span class="ac-age" title="${esc(a.last_seen_iso || '')}">${relTime(a.last_seen_iso)}</span></span>
       </div>
-      ${tags.length ? `<div class="ac-tags">${tags.join('')}</div>` : ''}
-      ${promptPreviewHTML}
+      ${headlineHTML}
+      ${metaLineHTML}
+      ${workingNowHTML}
+      ${outcomeHTML}
       ${summaryHTML}
       ${liveKidsHTML}
       <div class="ac-foot">
         <span>${footParts.join(' · ') || esc(a.status || '—')}</span>
         <span class="ac-actions">
           ${resumeBtnHTML}
-          <button type="button" class="sm" data-action="view-traces" data-agent-id="${esc(a.agent_id)}" data-session-id="${esc(a.session_id || '')}">View Traces</button>
+          <button type="button" class="sm" data-action="view-traces" data-agent-id="${esc(a.agent_id)}" data-session-id="${esc(a.session_id || '')}">Traces</button>
           <button type="button" class="sm" data-action="quick-push" data-agent="${esc(a.agent_id)}" data-repo="${esc(a.repo || '')}" data-task="${esc(a.task_ref || '')}" data-hint="${esc(pushHint)}">Msg</button>
           <button type="button" class="sm" data-action="filter-agent" data-agent-id="${esc(a.agent_id)}">Filter</button>
         </span>
@@ -3254,6 +3563,17 @@ function renderAgentCard(a, kids, showRepoLabel) {
       ${doneKidsHTML}
     </article>
   `;
+}
+
+let agentQuickFilter = 'all';
+let lastRenderedAgents = [];
+
+function setAgentQuickFilter(qf) {
+  agentQuickFilter = qf || 'all';
+  document.querySelectorAll('#agentQuickFilters .aqf-pill').forEach(btn => {
+    btn.classList.toggle('is-active', btn.dataset.qf === agentQuickFilter);
+  });
+  renderAgentsTable(lastRenderedAgents);
 }
 
 function groupAgentsWithSubagents(allAgents, wantActive) {
@@ -3281,77 +3601,112 @@ function groupAgentsWithSubagents(allAgents, wantActive) {
 
 function renderAgentsTable(agents) {
   const all = agents || [];
-  const activeGroups = groupAgentsWithSubagents(all, true);
-  const inactiveGroups = groupAgentsWithSubagents(all, false);
+  lastRenderedAgents = all;
+  const activeGroupsAll = groupAgentsWithSubagents(all, true);
+  const inactiveGroupsAll = groupAgentsWithSubagents(all, false);
+  const allTopGroups = activeGroupsAll.concat(inactiveGroupsAll);
   const liveCount = all.filter(a => !!a.is_active && !!a.push_connected).length;
   const stFilter = (document.getElementById('agentFilterState').value || '').trim();
 
+  // Helper: check whether a top-level group (agent or any of its children) matches a predicate.
+  const groupMatches = (it, pred) => pred(it.agent) || (it.children || []).some(pred);
+  const isWorking = a => agentActivityState(a) === 'working';
+  const isBlocked = a => agentActivityState(a) === 'blocked';
+  const isHasFU = a => !!(a && (a.has_follow_ups || (Array.isArray(a.next_steps) && a.next_steps.length > 0)));
+  const isDoneOrInactive = a => {
+    const act = agentActivityState(a);
+    return act === 'done' || act === 'idle' || act === 'inactive';
+  };
+
+  // Compute quick-filter pill counts across top-level groups (including matching subagent children).
+  let cWorking = 0, cFollowups = 0, cBlocked = 0, cDoneInactive = 0;
+  allTopGroups.forEach(it => {
+    if (groupMatches(it, isWorking)) cWorking++;
+    if (groupMatches(it, isBlocked)) cBlocked++;
+    if (isDoneOrInactive(it.agent)) cDoneInactive++;
+    if (groupMatches(it, isHasFU)) cFollowups++;
+  });
+  const setCnt = (id, n) => { const el = document.getElementById(id); if (el) el.textContent = `(${n})`; };
+  setCnt('qfCountAll', allTopGroups.length);
+  setCnt('qfCountWorking', cWorking);
+  setCnt('qfCountFollowups', cFollowups);
+  setCnt('qfCountBlocked', cBlocked);
+  setCnt('qfCountDone', cDoneInactive);
+
+  let activeGroups = activeGroupsAll;
+  let inactiveGroups = inactiveGroupsAll;
+  let forceOpenInactive = false;
+  let hideActive = (stFilter === 'inactive' || stFilter === 'stale');
+  let hideInactive = (stFilter === 'active_only' || stFilter === 'push_ready');
+
+  if (agentQuickFilter === 'working') {
+    activeGroups = allTopGroups.filter(it => groupMatches(it, isWorking));
+    inactiveGroups = [];
+    hideActive = false;
+    hideInactive = true;
+  } else if (agentQuickFilter === 'blocked') {
+    activeGroups = allTopGroups.filter(it => groupMatches(it, isBlocked));
+    inactiveGroups = [];
+    hideActive = false;
+    hideInactive = true;
+  } else if (agentQuickFilter === 'follow_ups') {
+    activeGroups = allTopGroups.filter(it => groupMatches(it, isHasFU));
+    inactiveGroups = [];
+    hideActive = false;
+    hideInactive = true;
+  } else if (agentQuickFilter === 'done_inactive') {
+    activeGroups = [];
+    inactiveGroups = allTopGroups.filter(it => isDoneOrInactive(it.agent));
+    hideActive = true;
+    hideInactive = false;
+    forceOpenInactive = true;
+  }
+
+  const fpSumEl = document.getElementById('agentsFpSummary');
+  if (fpSumEl) {
+    fpSumEl.innerHTML = `<strong>${allTopGroups.length} agent${allTopGroups.length === 1 ? '' : 's'}</strong><span class="muted">· ${activeGroupsAll.length} active · ${cFollowups} follow-up${cFollowups === 1 ? '' : 's'}</span>`;
+  }
+
   const activePart = document.getElementById('activeAgentsPartition');
   const inactivePart = document.getElementById('inactiveAgentsPartition');
-  activePart.classList.toggle('hidden', stFilter === 'inactive' || stFilter === 'stale');
-  inactivePart.classList.toggle('hidden', stFilter === 'active_only' || stFilter === 'push_ready');
-  if (stFilter === 'inactive' || stFilter === 'stale') inactivePart.open = true;
-
-  // Group active top-level agents into Repo Swimlanes (sorted busiest-first, then alphabetical).
-  const lanesMap = new Map();
-  activeGroups.forEach(item => {
-    const repoKey = (item.agent.repo || '').trim() || 'Other / Unscoped';
-    if (!lanesMap.has(repoKey)) lanesMap.set(repoKey, []);
-    lanesMap.get(repoKey).push(item);
-  });
-  const lanes = Array.from(lanesMap.entries()).sort((a, b) => {
-    if (a[0] === 'Other / Unscoped') return 1;
-    if (b[0] === 'Other / Unscoped') return -1;
-    if (b[1].length !== a[1].length) return b[1].length - a[1].length;
-    return a[0].localeCompare(b[0]);
-  });
+  activePart.classList.toggle('hidden', hideActive);
+  inactivePart.classList.toggle('hidden', hideInactive);
+  if (stFilter === 'inactive' || stFilter === 'stale' || forceOpenInactive) inactivePart.open = true;
 
   document.getElementById('activeAgentsCountBadge').textContent = String(activeGroups.length);
   const kpiActEl = document.getElementById('kpiActiveAgentsVal');
-  if (kpiActEl) kpiActEl.textContent = String(activeGroups.length);
-  document.getElementById('activeAgentsHint').textContent = lanes.length
-    ? `${lanes.length} repo lane${lanes.length === 1 ? '' : 's'}${liveCount ? ' · ' + liveCount + ' live SSE push' : ''}`
-    : 'Grouped by repo · active runs, live subagents, leases, and push streams';
+  if (kpiActEl) kpiActEl.textContent = String(activeGroupsAll.length);
+  document.getElementById('activeAgentsHint').textContent = activeGroups.length
+    ? `${activeGroups.length} ${agentQuickFilter === 'follow_ups' ? 'with follow-ups' : 'active'}${liveCount ? ' · ' + liveCount + ' live SSE push' : ''}`
+    : 'Active runs, live subagents, leases, and push streams';
   document.getElementById('inactiveAgentsCountBadge').textContent = String(inactiveGroups.length);
 
-  const LANE_VISIBLE_CAP = 4;
-  if (!lanes.length) {
+  const sortExecutive = (x, y) => {
+    const rx = agentExecutiveRank(x.agent);
+    const ry = agentExecutiveRank(y.agent);
+    if (rx !== ry) return rx - ry;
+    return (y.agent.last_seen_at || 0) - (x.agent.last_seen_at || 0);
+  };
+
+  activeGroups.sort(sortExecutive);
+  if (!activeGroups.length) {
+    const emptyMsg = agentQuickFilter === 'follow_ups'
+      ? 'No agents currently have recommended follow-up next steps.'
+      : (agentQuickFilter === 'blocked'
+        ? 'No blocked agents right now.'
+        : 'No agents currently active in this scope. Agents appear automatically via zero-token harness hooks, task-start checkpoints (<code>register_turn status="working"</code>), active leases, or <code>treedb-repo-mcp agent watch</code>.');
     document.getElementById('activeAgentsBody').innerHTML =
-      `<div class="muted" style="grid-column:1/-1;padding:8px 2px">No agents currently active in this scope. Agents appear automatically via zero-token harness hooks, task-start checkpoints (<code>register_turn status="working"</code>), active leases, or <code>treedb-repo-mcp agent watch</code>.</div>`;
+      `<div class="muted" style="padding:8px 2px">${emptyMsg}</div>`;
   } else {
-    document.getElementById('activeAgentsBody').innerHTML = lanes.map(([repoName, items]) => {
-      // Sort blocked/attention workers to the top of each lane, then freshest first.
-      items.sort((x, y) => {
-        const ax = (x.agent.status === 'blocked' || x.agent.status === 'failed' || x.agent.urgent_unread_count > 0) ? 0 : 1;
-        const ay = (y.agent.status === 'blocked' || y.agent.status === 'failed' || y.agent.urgent_unread_count > 0) ? 0 : 1;
-        if (ax !== ay) return ax - ay;
-        return (y.agent.last_seen_at || 0) - (x.agent.last_seen_at || 0);
-      });
-      const visible = items.slice(0, LANE_VISIBLE_CAP);
-      const overflow = items.slice(LANE_VISIBLE_CAP);
-      const laneTok = items.reduce((s, it) => s + Number(it.agent.token_total || 0), 0);
-      const tokPill = laneTok > 0 ? `<span class="mono muted" style="font-size:12.5px;font-weight:600">${fmtTokens(laneTok)}</span>` : '';
-      const overflowHTML = overflow.length
-        ? `<details class="lane-more"><summary>+ ${overflow.length} more worker${overflow.length === 1 ? '' : 's'} in ${esc(repoName)} ▸</summary><div class="lane-more-list">${overflow.map(it => renderAgentCard(it.agent, it.children, false)).join('')}</div></details>`
-        : '';
-      return `
-        <section class="panel repo-lane">
-          <div class="repo-lane-head">
-            <span class="repo-lane-title" title="${esc(repoName)}">${esc(repoName)}</span>
-            <span class="repo-lane-meta">${tokPill}<span class="badge b-green">${items.length} active</span></span>
-          </div>
-          <div class="repo-lane-body">
-            ${visible.map(it => renderAgentCard(it.agent, it.children, false)).join('')}
-            ${overflowHTML}
-          </div>
-        </section>
-      `;
-    }).join('');
+    document.getElementById('activeAgentsBody').innerHTML = activeGroups
+      .map(it => renderAgentCard(it.agent, it.children, true))
+      .join('');
   }
 
+  inactiveGroups.sort(sortExecutive);
   document.getElementById('inactiveAgentsBody').innerHTML = inactiveGroups.length
     ? inactiveGroups.map(it => renderAgentCard(it.agent, it.children, true)).join('')
-    : `<div class="muted" style="grid-column:1/-1;padding:4px 2px">No inactive or recently completed agents in this scope/window.</div>`;
+    : `<div class="muted" style="padding:4px 2px">No inactive or recently completed agents in this scope/window.</div>`;
 }
 
 function updateActiveAgentPickers(agents) {

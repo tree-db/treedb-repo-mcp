@@ -278,7 +278,12 @@ type TurnInput struct {
 	Branch       string   `json:"branch,omitempty"`
 	HeadSHA      string   `json:"head_sha,omitempty"`
 	Status       string   `json:"status,omitempty"`
-	Summary      string   `json:"summary"`
+	Summary      string   `json:"summary,omitempty"`
+	Lane         string   `json:"lane,omitempty"`
+	CurrentWork  string   `json:"current_work,omitempty"`
+	WorkSummary  string   `json:"work_summary,omitempty"`
+	NextSteps    []string `json:"next_steps,omitempty"`
+	NextStepsSet bool     `json:"-"`
 	ToolsUsed    []string `json:"tools_used,omitempty"`
 	FilesTouched []string `json:"files_touched,omitempty"`
 	NextAction   string   `json:"next_action,omitempty"`
@@ -297,6 +302,10 @@ type TurnRecord struct {
 	HeadSHA      string   `json:"head_sha,omitempty"`
 	Status       string   `json:"status"`
 	Summary      string   `json:"summary"`
+	Lane         string   `json:"lane,omitempty"`
+	CurrentWork  string   `json:"current_work,omitempty"`
+	WorkSummary  string   `json:"work_summary,omitempty"`
+	NextSteps    []string `json:"next_steps,omitempty"`
 	ToolsUsed    []string `json:"tools_used,omitempty"`
 	FilesTouched []string `json:"files_touched,omitempty"`
 	NextAction   string   `json:"next_action,omitempty"`
@@ -2870,7 +2879,14 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 	}
 	agentID := trimRunes(in.AgentID, 120)
 	sessionID := trimRunes(in.SessionID, 120)
+	lane := trimRunes(in.Lane, 180)
+	currentWork := trimRunes(in.CurrentWork, 300)
+	workSummary := trimRunes(in.WorkSummary, 600)
+	nextSteps := capStringSlice(in.NextSteps, 12, 240)
 	summary := trimRunes(in.Summary, 600)
+	if summary == "" {
+		summary = synthesizeCoordTurnSummary(lane, currentWork, workSummary, nextSteps)
+	}
 	if agentID == "" {
 		return TurnRecord{}, errors.New("agent_id is required")
 	}
@@ -2878,9 +2894,9 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 		return TurnRecord{}, errors.New("session_id is required")
 	}
 	if summary == "" {
-		return TurnRecord{}, errors.New("summary is required")
+		return TurnRecord{}, errors.New("summary (or lane/current_work/work_summary) is required")
 	}
-	if err := memory.ScanSecrets(summary, in.TaskRef, in.NextAction, in.Branch, strings.Join(in.FilesTouched, " ")); err != nil {
+	if err := memory.ScanSecrets(summary, lane, currentWork, workSummary, strings.Join(nextSteps, " "), in.TaskRef, in.NextAction, in.Branch, strings.Join(in.FilesTouched, " ")); err != nil {
 		return TurnRecord{}, err
 	}
 
@@ -2914,6 +2930,10 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 			HeadSHA:      trimRunes(in.HeadSHA, 64),
 			Status:       status,
 			Summary:      summary,
+			Lane:         lane,
+			CurrentWork:  currentWork,
+			WorkSummary:  workSummary,
+			NextSteps:    nextSteps,
 			ToolsUsed:    capStringSlice(in.ToolsUsed, 24, 80),
 			FilesTouched: capStringSlice(in.FilesTouched, 40, 240),
 			NextAction:   trimRunes(in.NextAction, 300),
@@ -2940,18 +2960,42 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 	}
 
 	s.TouchPresencePassive(TouchPresenceInput{
-		AgentID:   rec.AgentID,
-		SessionID: rec.SessionID,
-		Host:      rec.Host,
-		Repo:      rec.Repo,
-		Branch:    rec.Branch,
-		TaskRef:   rec.TaskRef,
-		Status:    rec.Status,
-		Summary:   rec.Summary,
-		LastTool:  "register_turn",
-		IncTurns:  true,
+		AgentID:     rec.AgentID,
+		SessionID:   rec.SessionID,
+		Host:        rec.Host,
+		Repo:        rec.Repo,
+		Branch:      rec.Branch,
+		TaskRef:     rec.TaskRef,
+		Status:      rec.Status,
+		Summary:     rec.Summary,
+		Lane:        rec.Lane,
+		CurrentWork: rec.CurrentWork,
+		WorkSummary:  rec.WorkSummary,
+		NextSteps:    rec.NextSteps,
+		NextStepsSet: in.NextStepsSet || (in.NextSteps != nil),
+		LastTool:     "register_turn",
+		IncTurns:    true,
 	})
 	return rec, nil
+}
+
+func synthesizeCoordTurnSummary(lane, currentWork, workSummary string, nextSteps []string) string {
+	switch {
+	case lane != "" && workSummary != "":
+		return trimRunes(lane+": "+workSummary, 600)
+	case lane != "" && currentWork != "":
+		return trimRunes(lane+": "+currentWork, 600)
+	case workSummary != "":
+		return trimRunes(workSummary, 600)
+	case currentWork != "":
+		return trimRunes(currentWork, 600)
+	case lane != "":
+		return trimRunes(lane, 600)
+	case len(nextSteps) > 0:
+		return trimRunes("Next: "+strings.Join(nextSteps, "; "), 600)
+	default:
+		return ""
+	}
 }
 
 // ListTurnsAndSessions returns recent turns and per-session summaries from coord_turns.

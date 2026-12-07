@@ -52,6 +52,11 @@ type AgentPresenceRecord struct {
 	TaskRef             string         `json:"task_ref,omitempty"`
 	Status              string         `json:"status"` // online | working | idle | blocked | done | offline
 	Summary             string         `json:"summary,omitempty"`
+	Lane                string         `json:"lane,omitempty"`
+	CurrentWork         string         `json:"current_work,omitempty"`
+	WorkSummary         string         `json:"work_summary,omitempty"`
+	NextSteps           []string       `json:"next_steps,omitempty"`
+	NextStepsSet        bool           `json:"-"`
 	LastTool            string         `json:"last_tool,omitempty"`
 	Capabilities        []string       `json:"capabilities,omitempty"`
 	FirstSeenAt         int64          `json:"first_seen_at"`
@@ -91,6 +96,11 @@ type TouchPresenceInput struct {
 	TaskRef             string         `json:"task_ref,omitempty"`
 	Status              string         `json:"status,omitempty"`
 	Summary             string         `json:"summary,omitempty"`
+	Lane                string         `json:"lane,omitempty"`
+	CurrentWork         string         `json:"current_work,omitempty"`
+	WorkSummary         string         `json:"work_summary,omitempty"`
+	NextSteps           []string       `json:"next_steps,omitempty"`
+	NextStepsSet        bool           `json:"-"`
 	LastTool            string         `json:"last_tool,omitempty"`
 	Capabilities        []string       `json:"capabilities,omitempty"`
 	TokenInputTotal     int64          `json:"token_input_total,omitempty"`
@@ -152,9 +162,15 @@ type AgentSummary struct {
 	Branch                  string         `json:"branch,omitempty"`
 	TaskRef                 string         `json:"task_ref,omitempty"`
 	Status                  string         `json:"status"`
-	State                   string         `json:"state"`     // online | active | inactive | stale | offline
-	IsActive                bool           `json:"is_active"` // true when live-push connected, holding an active lease, or inside an active run
+	State                   string         `json:"state"`                    // online | active | inactive | stale | offline
+	ActivityState           string         `json:"activity_state,omitempty"` // working | blocked | done | idle | inactive
+	IsActive                bool           `json:"is_active"`                // true when live-push connected, holding an active lease, or inside an active run
 	Summary                 string         `json:"summary,omitempty"`
+	Lane                    string         `json:"lane,omitempty"`
+	CurrentWork             string         `json:"current_work,omitempty"`
+	WorkSummary             string         `json:"work_summary,omitempty"`
+	NextSteps               []string       `json:"next_steps,omitempty"`
+	HasFollowUps            bool           `json:"has_follow_ups"`
 	LastTool                string         `json:"last_tool,omitempty"`
 	PushConnected           bool           `json:"push_connected"`
 	PushStreams             int            `json:"push_streams"`
@@ -202,6 +218,10 @@ type AgentListSummary struct {
 	IdleCount          int     `json:"idle_count"`
 	StaleCount         int     `json:"stale_count"`
 	TotalCount         int     `json:"total_count"`
+	WorkingCount       int     `json:"working_count,omitempty"`
+	BlockedCount       int     `json:"blocked_count,omitempty"`
+	DoneCount          int     `json:"done_count,omitempty"`
+	FollowUpsCount     int     `json:"follow_ups_count,omitempty"`
 	TokenInputTotal    int64   `json:"token_input_total,omitempty"`
 	TokenCacheRead     int64   `json:"token_cache_read,omitempty"`
 	TokenCacheWrite    int64   `json:"token_cache_write,omitempty"`
@@ -1644,7 +1664,7 @@ func (s *Service) TouchPresence(_ context.Context, in TouchPresenceInput) (Agent
 	if aid == "" {
 		return AgentPresenceRecord{}, errors.New("agent_id is required")
 	}
-	if err := memory.ScanSecrets(in.Summary, in.TaskRef, in.Branch); err != nil {
+	if err := memory.ScanSecrets(in.Summary, in.Lane, in.CurrentWork, in.WorkSummary, strings.Join(in.NextSteps, " "), in.TaskRef, in.Branch); err != nil {
 		return AgentPresenceRecord{}, err
 	}
 	rec, err := s.upsertPresence(in, true, true)
@@ -1704,6 +1724,10 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	prevSession := rec.SessionID
 	prevTask := rec.TaskRef
 	prevSummary := rec.Summary
+	prevLane := rec.Lane
+	prevCurrentWork := rec.CurrentWork
+	prevWorkSummary := rec.WorkSummary
+	prevNextSteps := append([]string(nil), rec.NextSteps...)
 	prevDisplayName := rec.DisplayName
 	prevPromptPreview := rec.LatestPromptPreview
 	prevActiveRepo := rec.ActiveRepo
@@ -1752,6 +1776,41 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	}
 	if v := trimRunes(in.Summary, 400); v != "" {
 		rec.Summary = v
+	}
+	if strings.TrimSpace(in.Lane) != "" {
+		cleaned, _ := memory.RedactSecrets(in.Lane)
+		if v := trimRunes(cleaned, 180); v != "" {
+			rec.Lane = v
+		}
+	}
+	if strings.TrimSpace(in.CurrentWork) != "" {
+		cleaned, _ := memory.RedactSecrets(in.CurrentWork)
+		if v := trimRunes(cleaned, 300); v != "" {
+			rec.CurrentWork = v
+		}
+	} else if strings.TrimSpace(in.Status) != "" && (rec.Status == "done" || rec.Status == "idle" || rec.Status == "offline") {
+		rec.CurrentWork = ""
+	}
+	if strings.TrimSpace(in.WorkSummary) != "" {
+		cleaned, _ := memory.RedactSecrets(in.WorkSummary)
+		if v := trimRunes(cleaned, 600); v != "" {
+			rec.WorkSummary = v
+		}
+	}
+	if len(in.NextSteps) > 0 {
+		redacted := make([]string, 0, len(in.NextSteps))
+		for _, step := range in.NextSteps {
+			if strings.TrimSpace(step) == "" {
+				continue
+			}
+			cleaned, _ := memory.RedactSecrets(step)
+			if v := strings.TrimSpace(cleaned); v != "" {
+				redacted = append(redacted, v)
+			}
+		}
+		rec.NextSteps = capStringSlice(redacted, 12, 240)
+	} else if in.NextStepsSet {
+		rec.NextSteps = nil
 	}
 	if v := trimRunes(in.LastTool, 80); v != "" {
 		rec.LastTool = v
@@ -1850,6 +1909,10 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 		rec.SessionID != prevSession ||
 		rec.TaskRef != prevTask ||
 		rec.Summary != prevSummary ||
+		rec.Lane != prevLane ||
+		rec.CurrentWork != prevCurrentWork ||
+		rec.WorkSummary != prevWorkSummary ||
+		!stringSlicesEqual(rec.NextSteps, prevNextSteps) ||
 		rec.DisplayName != prevDisplayName ||
 		rec.LatestPromptPreview != prevPromptPreview ||
 		rec.ActiveRepo != prevActiveRepo ||
@@ -2592,6 +2655,12 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		a.TaskRef = rec.TaskRef
 		a.Status = rec.Status
 		a.Summary = rec.Summary
+		a.Lane = rec.Lane
+		a.CurrentWork = rec.CurrentWork
+		a.WorkSummary = rec.WorkSummary
+		if len(rec.NextSteps) > 0 {
+			a.NextSteps = append([]string(nil), rec.NextSteps...)
+		}
 		a.LastTool = rec.LastTool
 		a.CallCount = rec.CallCount
 		a.TurnCount = int(rec.TurnCount)
@@ -2660,6 +2729,22 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			}
 			if rec.Summary != "" {
 				a.Summary = rec.Summary
+			}
+			if rec.Lane != "" {
+				a.Lane = rec.Lane
+			}
+			if rec.CurrentWork != "" {
+				a.CurrentWork = rec.CurrentWork
+			} else if rec.Status == "done" || rec.Status == "idle" || rec.Status == "offline" {
+				a.CurrentWork = ""
+			}
+			if rec.WorkSummary != "" {
+				a.WorkSummary = rec.WorkSummary
+			}
+			if len(rec.NextSteps) > 0 {
+				a.NextSteps = append([]string(nil), rec.NextSteps...)
+			} else {
+				a.NextSteps = nil
 			}
 			if rec.LastTool != "" {
 				a.LastTool = rec.LastTool
@@ -2997,6 +3082,11 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 	// Resolve parent <-> child subagent links (and keep parents with active children active).
 	resolveSubagentLinks(coalesced, opts.IncludeSubagentChildren)
 
+	for _, a := range coalesced {
+		a.HasFollowUps = len(a.NextSteps) > 0
+		a.ActivityState = computeActivityState(a)
+	}
+
 	var summary AgentListSummary
 	var out []AgentSummary
 	for _, a := range coalesced {
@@ -3022,6 +3112,17 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			summary.ActiveTotalCount++
 		} else {
 			summary.InactiveCount++
+		}
+		if a.HasFollowUps {
+			summary.FollowUpsCount++
+		}
+		switch a.ActivityState {
+		case "working":
+			summary.WorkingCount++
+		case "blocked":
+			summary.BlockedCount++
+		case "done":
+			summary.DoneCount++
 		}
 		switch a.State {
 		case "online":
@@ -3055,7 +3156,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			}
 		}
 		if qLow != "" {
-			hay := strings.ToLower(a.AgentID + " " + strings.Join(a.AliasIDs, " ") + " " + a.Host + " " + a.Repo + " " + a.TaskRef + " " + a.Branch + " " + a.Summary + " " + a.Client + " " + a.Model + " " + a.LastTool + " " + a.SubagentRole + " " + a.ParentAgentID)
+			hay := strings.ToLower(a.AgentID + " " + strings.Join(a.AliasIDs, " ") + " " + a.Host + " " + a.Repo + " " + a.TaskRef + " " + a.Branch + " " + a.Summary + " " + a.Lane + " " + a.CurrentWork + " " + a.WorkSummary + " " + strings.Join(a.NextSteps, " ") + " " + a.Client + " " + a.Model + " " + a.LastTool + " " + a.SubagentRole + " " + a.ParentAgentID)
 			if !strings.Contains(hay, qLow) {
 				continue
 			}
@@ -3112,4 +3213,36 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		out = []AgentSummary{}
 	}
 	return out, summary
+}
+
+func computeActivityState(a *AgentSummary) string {
+	if a == nil {
+		return "inactive"
+	}
+	st := strings.ToLower(strings.TrimSpace(a.Status))
+	if st == "blocked" || st == "failed" {
+		return "blocked"
+	}
+	if st == "done" {
+		return "done"
+	}
+	if st == "idle" {
+		return "idle"
+	}
+	if a.IsActive {
+		return "working"
+	}
+	return "inactive"
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }

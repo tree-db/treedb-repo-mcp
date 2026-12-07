@@ -304,3 +304,115 @@ func TestDashboardStructuredAgentCardsAndPeerSyncBadges(t *testing.T) {
 		t.Fatalf("expected intact structured summary in /api/agents, got %+v", agPayload.Agents)
 	}
 }
+
+func TestDashboardAgentLanesAndFollowUps(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "mem-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	h := NewStandalone(memory.NewService(st), coordSvc)
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	// 1. Verify /dashboard HTML includes quick filter pills, lane/current_work/work_summary/next_steps rendering, and zero motion.
+	resp, err := http.Get(ts.URL + "/dashboard")
+	if err != nil {
+		t.Fatalf("GET /dashboard: %v", err)
+	}
+	var htmlBuf bytes.Buffer
+	_, _ = htmlBuf.ReadFrom(resp.Body)
+	resp.Body.Close()
+	html := htmlBuf.String()
+	for _, marker := range []string{
+		`id="agentQuickFilters"`,
+		`data-qf="all"`,
+		`data-qf="working"`,
+		`data-qf="follow_ups"`,
+		`data-qf="blocked"`,
+		`data-qf="done_inactive"`,
+		"Has Follow-ups",
+		"Done / Inactive",
+		`data-field="lane"`,
+		`data-field="current_work"`,
+		`data-field="work_summary"`,
+		`data-field="next_steps"`,
+		"No lane declared",
+	} {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("expected %q in /dashboard HTML", marker)
+		}
+	}
+	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") || strings.Contains(html, "-webkit-line-clamp") {
+		t.Fatalf("expected zero CSS motion and zero -webkit-line-clamp in /dashboard HTML")
+	}
+
+	// 2. Record working + done turns and verify /api/dashboard exposes lane, current_work, work_summary, next_steps, has_follow_ups, activity_state.
+	ctx := context.Background()
+	if _, err := coordSvc.RecordTurn(ctx, coord.TurnInput{
+		AgentID:     "agy-working-1",
+		SessionID:   "sess-working-0001",
+		Repo:        "snissn/gomap",
+		Status:      "working",
+		Lane:        "gomap: adaptive bg compaction",
+		CurrentWork: "Running race tests on host111",
+	}); err != nil {
+		t.Fatalf("RecordTurn(working): %v", err)
+	}
+	if _, err := coordSvc.RecordTurn(ctx, coord.TurnInput{
+		AgentID:     "agy-done-1",
+		SessionID:   "sess-done-0001",
+		Repo:        "snissn/treedb-repo-mcp",
+		Status:      "working",
+		Lane:        "treedb-repo-mcp: dashboard lanes",
+		CurrentWork: "Editing dashboard.html",
+	}); err != nil {
+		t.Fatalf("RecordTurn(done-start): %v", err)
+	}
+	if _, err := coordSvc.RecordTurn(ctx, coord.TurnInput{
+		AgentID:     "agy-done-1",
+		SessionID:   "sess-done-0001",
+		Repo:        "snissn/treedb-repo-mcp",
+		Status:      "done",
+		WorkSummary: "Shipped lane cards and quick filters",
+		NextSteps:   []string{"Deploy to host185", "Ping active agents"},
+	}); err != nil {
+		t.Fatalf("RecordTurn(done-end): %v", err)
+	}
+
+	dashResp, err := http.Get(ts.URL + "/api/dashboard")
+	if err != nil {
+		t.Fatalf("GET /api/dashboard: %v", err)
+	}
+	defer dashResp.Body.Close()
+	var payload struct {
+		ActiveAgents []coord.AgentSummary `json:"active_agents"`
+	}
+	if err := json.NewDecoder(dashResp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode /api/dashboard: %v", err)
+	}
+	byID := map[string]coord.AgentSummary{}
+	for _, a := range payload.ActiveAgents {
+		byID[a.AgentID] = a
+	}
+	w, ok := byID["agy-working-1"]
+	if !ok || w.Lane != "gomap: adaptive bg compaction" || w.CurrentWork != "Running race tests on host111" || w.ActivityState != "working" || w.HasFollowUps {
+		t.Fatalf("unexpected working agent in /api/dashboard: %+v", w)
+	}
+	d, ok := byID["agy-done-1"]
+	if !ok || d.Lane != "treedb-repo-mcp: dashboard lanes" || d.CurrentWork != "" || d.WorkSummary != "Shipped lane cards and quick filters" || !d.HasFollowUps || len(d.NextSteps) != 2 || d.ActivityState != "done" {
+		t.Fatalf("unexpected done agent in /api/dashboard: %+v", d)
+	}
+}

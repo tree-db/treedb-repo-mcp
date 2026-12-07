@@ -1,10 +1,49 @@
 package telemetry
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/buger/jsonparser"
 
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
+
+func decodeNextSteps(val []byte, dt jsonparser.ValueType, scratch *[]byte) ([]string, error) {
+	switch dt {
+	case jsonparser.Null:
+		return nil, nil
+	case jsonparser.Array:
+		raw, err := jsoncodec.StringSlice(val, dt, scratch)
+		if err != nil {
+			return nil, err
+		}
+		var out []string
+		for _, item := range raw {
+			if s := strings.TrimSpace(item); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out, nil
+	case jsonparser.String:
+		s, err := jsoncodec.String(val, dt, scratch)
+		if err != nil {
+			return nil, err
+		}
+		var out []string
+		for _, line := range strings.Split(s, "\n") {
+			line = strings.TrimSpace(line)
+			line = strings.TrimLeft(line, "-*• \t")
+			line = strings.TrimSpace(line)
+			if line != "" {
+				out = append(out, line)
+			}
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("expected next_steps string or array, got %s", dt)
+	}
+}
 
 // DecodeTurnInput decodes a TurnInput JSON payload strictly using buger/jsonparser.
 func DecodeTurnInput(data []byte, out *TurnInput) error {
@@ -31,6 +70,15 @@ func DecodeTurnInput(data []byte, out *TurnInput) error {
 			out.Status, err = jsoncodec.String(val, dt, &scratch)
 		case "summary":
 			out.Summary, err = jsoncodec.String(val, dt, &scratch)
+		case "lane":
+			out.Lane, err = jsoncodec.String(val, dt, &scratch)
+		case "current_work":
+			out.CurrentWork, err = jsoncodec.String(val, dt, &scratch)
+		case "work_summary":
+			out.WorkSummary, err = jsoncodec.String(val, dt, &scratch)
+		case "next_steps":
+			out.NextStepsSet = true
+			out.NextSteps, err = decodeNextSteps(val, dt, &scratch)
 		case "tools_used":
 			out.ToolsUsed, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "files_touched":
@@ -69,6 +117,14 @@ func DecodeTurnRecord(data []byte, rec *TurnRecord) error {
 			rec.Status, err = jsoncodec.String(val, dt, &scratch)
 		case "summary":
 			rec.Summary, err = jsoncodec.String(val, dt, &scratch)
+		case "lane":
+			rec.Lane, err = jsoncodec.String(val, dt, &scratch)
+		case "current_work":
+			rec.CurrentWork, err = jsoncodec.String(val, dt, &scratch)
+		case "work_summary":
+			rec.WorkSummary, err = jsoncodec.String(val, dt, &scratch)
+		case "next_steps":
+			rec.NextSteps, err = decodeNextSteps(val, dt, &scratch)
 		case "tools_used":
 			rec.ToolsUsed, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "files_touched":

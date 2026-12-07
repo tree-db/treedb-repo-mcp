@@ -232,6 +232,18 @@ func coalesceAgentsBySession(byAgent map[string]*AgentSummary) []*AgentSummary {
 			if merged.Summary == "" && m.Summary != "" {
 				merged.Summary = m.Summary
 			}
+			if merged.Lane == "" && m.Lane != "" {
+				merged.Lane = m.Lane
+			}
+			if merged.CurrentWork == "" && m.CurrentWork != "" && authStatus != "done" && authStatus != "idle" && authStatus != "offline" {
+				merged.CurrentWork = m.CurrentWork
+			}
+			if merged.WorkSummary == "" && m.WorkSummary != "" {
+				merged.WorkSummary = m.WorkSummary
+			}
+			if len(merged.NextSteps) == 0 && len(m.NextSteps) > 0 {
+				merged.NextSteps = append([]string(nil), m.NextSteps...)
+			}
 			if merged.LastTool == "" && m.LastTool != "" {
 				merged.LastTool = m.LastTool
 			}
