@@ -74,8 +74,8 @@ echo "Starting llama-server (${PRESET}, pooling=${POOLING}, threads=${THREADS}, 
   --pooling "$POOLING" \
   -t "$THREADS" \
   -c "$CTX" \
-  -ub 2048 \
-  -b 2048 \
+  -ub "$CTX" \
+  -b "$CTX" \
   --host 127.0.0.1 \
   --port "$PORT" \
   >"$LOG_FILE" 2>&1 &

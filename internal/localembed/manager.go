@@ -28,6 +28,15 @@ import (
 const (
 	DefaultIdleTTL = 5 * time.Minute
 
+	// DefaultMaxEmbeddingContextTokens caps managed llama-server embedding
+	// context and physical batch size (-c/-ub/-b) so bidirectional encoders
+	// don't blow up laptop RAM with O(ub^2) attention scratch while still
+	// providing >1,000 tokens of headroom above default 3000-rune chunks.
+	DefaultMaxEmbeddingContextTokens = 4096
+
+	// DefaultMaxChatContextTokens caps managed llama-server chat/vision context.
+	DefaultMaxChatContextTokens = 8192
+
 	// ServerModeEmbedding runs llama-server in embedding mode (--embedding --pooling).
 	ServerModeEmbedding = "embedding"
 	// ServerModeChat runs llama-server in chat/vision completions mode (no --embedding/--pooling).
@@ -80,10 +89,18 @@ func (s Spec) effectivePooling() string {
 }
 
 func (s Spec) effectiveContextTokens() int {
-	if s.ContextTokens > 0 {
-		return s.ContextTokens
+	ctxTokens := s.ContextTokens
+	if ctxTokens <= 0 {
+		ctxTokens = DefaultMaxEmbeddingContextTokens
 	}
-	return 4096
+	maxCtx := DefaultMaxEmbeddingContextTokens
+	if s.isChatMode() {
+		maxCtx = DefaultMaxChatContextTokens
+	}
+	if ctxTokens > maxCtx {
+		ctxTokens = maxCtx
+	}
+	return ctxTokens
 }
 
 func (s Spec) effectiveBatchSize() int {
@@ -454,10 +471,6 @@ func (m *Manager) ensureAwake(ctx context.Context, inst *managedInstance) (strin
 
 func buildLlamaServerArgs(modelPath, mmprojPath string, port int, spec Spec) []string {
 	ctxTokens := spec.effectiveContextTokens()
-	if ctxTokens > 8192 {
-		// Keep default local KV/embedding workspace bounded on laptops.
-		ctxTokens = 8192
-	}
 	if spec.isChatMode() {
 		args := []string{"-m", modelPath}
 		if strings.TrimSpace(mmprojPath) != "" {
@@ -483,12 +496,13 @@ func buildLlamaServerArgs(modelPath, mmprojPath string, port int, spec Spec) []s
 		return args
 	}
 
+	ctxStr := strconv.Itoa(ctxTokens)
 	args := []string{
 		"-m", modelPath,
 		"--embedding",
 		"--pooling", spec.effectivePooling(),
-		"-c", strconv.Itoa(ctxTokens),
-		"-ub", "2048",
+		"-c", ctxStr,
+		"-ub", ctxStr,
 		"--host", "127.0.0.1",
 		"--port", strconv.Itoa(port),
 	}
@@ -496,13 +510,13 @@ func buildLlamaServerArgs(modelPath, mmprojPath string, port int, spec Spec) []s
 		args = append(args, "--mmproj", mmprojPath)
 	}
 	if spec.effectiveUseGPU() {
-		args = append(args, "-ngl", "99", "-fa", "on", "-b", "4096")
+		args = append(args, "-ngl", "99", "-fa", "on", "-b", ctxStr)
 	} else {
 		threads := runtime.NumCPU()
 		if threads < 1 {
 			threads = 4
 		}
-		args = append(args, "-t", strconv.Itoa(threads), "-b", "2048")
+		args = append(args, "-t", strconv.Itoa(threads), "-b", ctxStr)
 	}
 	if len(spec.ExtraServerArgs) > 0 {
 		args = append(args, spec.ExtraServerArgs...)

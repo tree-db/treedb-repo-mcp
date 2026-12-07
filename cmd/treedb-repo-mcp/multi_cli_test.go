@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
@@ -138,5 +139,76 @@ func TestRepoAdd_OptInDashboardHTTP(t *testing.T) {
 	}
 	if regCleared.HTTPAddr != "" {
 		t.Fatalf("expected cleared http_addr with --no-http, got %q", regCleared.HTTPAddr)
+	}
+}
+
+func TestMultiSyncContinuesAfterRepoError(t *testing.T) {
+	t.Setenv("TREEDB_MCP_DISABLE_AUTO_EMBED", "1")
+	tmp := t.TempDir()
+	repoA := filepath.Join(tmp, "repo-a")
+	repoB := filepath.Join(tmp, "repo-b")
+	repoC := filepath.Join(tmp, "repo-c")
+	for _, dir := range []string{repoA, repoB, repoC} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoA, "a.go"), []byte("package a\nfunc Alpha() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoB, "b.go"), []byte("package b\nfunc Beta() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoC, "c.go"), []byte("package c\nfunc Gamma() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(tmp, "repos.toml")
+	for _, tc := range []struct {
+		name string
+		dir  string
+		data string
+	}{
+		{"org/repo-a", repoA, filepath.Join(tmp, "d-a")},
+		{"org/repo-b", repoB, filepath.Join(tmp, "d-b")},
+		{"org/repo-c", repoC, filepath.Join(tmp, "d-c")},
+	} {
+		if err := runRepoAdd([]string{tc.dir, "--config", cfgPath, "--name", tc.name, "--no-github", "--no-watch", "--data-dir", tc.data}); err != nil {
+			t.Fatalf("repo add %s: %v", tc.name, err)
+		}
+	}
+
+	// Remove repo-b's directory so syncing repo-b fails, while repo-a and repo-c are valid.
+	if err := os.RemoveAll(repoB); err != nil {
+		t.Fatal(err)
+	}
+
+	err := runMultiSync(context.Background(), cfgPath, false, false, true)
+	if err == nil {
+		t.Fatalf("expected runMultiSync to report error for missing repo-b")
+	}
+	if !strings.Contains(err.Error(), "org/repo-b") {
+		t.Fatalf("expected error to mention org/repo-b, got: %v", err)
+	}
+
+	// Verify repo-a AND repo-c were both synced despite repo-b failing in the middle.
+	reg, loadErr := config.LoadRegistry(cfgPath)
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	resolved, sockPath, httpAddr, resErr := config.ResolveRepoConfigs(reg, cfgPath)
+	if resErr != nil {
+		t.Fatal(resErr)
+	}
+	rep := buildOfflineMultiStatus(resolved, sockPath, httpAddr)
+	indexedByName := make(map[string]int, len(rep.Summaries))
+	for _, s := range rep.Summaries {
+		indexedByName[s.Name] = s.FilesIndexed
+	}
+	if indexedByName["org/repo-a"] != 1 {
+		t.Fatalf("expected org/repo-a FilesIndexed=1, got %d", indexedByName["org/repo-a"])
+	}
+	if indexedByName["org/repo-c"] != 1 {
+		t.Fatalf("expected org/repo-c FilesIndexed=1 (sync must continue past repo-b error), got %d", indexedByName["org/repo-c"])
 	}
 }

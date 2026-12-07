@@ -408,6 +408,51 @@ func runMultiSync(ctx context.Context, registryPath string, fromCacheOnly, skipR
 	return runMultiSyncWithFormat(ctx, registryPath, fromCacheOnly, skipRepo, noMaintain, false)
 }
 
+func syncOneMultiRepo(ctx context.Context, item config.NamedRepoConfig, fromCacheOnly, skipRepo, noMaintain bool, logf func(string, ...any)) error {
+	st, err := store.Open(item.Config, false)
+	if err != nil {
+		return fmt.Errorf("%s: open store: %w", item.Name, err)
+	}
+	if !skipRepo {
+		rStats, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{Logf: logf})
+		if err != nil {
+			_ = st.Close()
+			return fmt.Errorf("%s: sync repo: %w", item.Name, err)
+		}
+		logf("[sync:%s] repo: seen=%d indexed=%d unchanged=%d deleted=%d chunks=%d head=%s",
+			item.Name, rStats.TotalSeen, rStats.FilesIndexed, rStats.FilesUnchanged,
+			rStats.FilesDeleted, rStats.ChunksWritten, rStats.HeadSHA)
+	}
+	if !item.Config.IsCorpus() && !item.Config.DisableGitHub && item.Config.GitHubRepo != "" {
+		var client *ingest.GitHubClient
+		if !fromCacheOnly {
+			client, err = ingest.NewGitHubClient("")
+			if err != nil {
+				_ = st.Close()
+				return fmt.Errorf("%s: github client: %w", item.Name, err)
+			}
+			client.Logf = logf
+		}
+		gStats, err := ingest.SyncGitHub(ctx, st, client, fromCacheOnly)
+		if err != nil {
+			_ = st.Close()
+			return fmt.Errorf("%s: sync github: %w", item.Name, err)
+		}
+		logf("[sync:%s] github (%s): issues=%d prs=%d comments=%d",
+			item.Name, item.Config.GitHubRepo, gStats.IssuesFetched, gStats.PRsFetched, gStats.CommentsFetched)
+	}
+	if !noMaintain {
+		if _, err := st.Maintain(ctx, true, true); err != nil {
+			_ = st.Close()
+			return fmt.Errorf("%s: maintain: %w", item.Name, err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		return fmt.Errorf("%s: close store: %w", item.Name, err)
+	}
+	return nil
+}
+
 func runMultiSyncWithFormat(ctx context.Context, registryPath string, fromCacheOnly, skipRepo, noMaintain, asJSON bool) error {
 	reg, err := config.LoadRegistry(registryPath)
 	if err != nil {
@@ -420,57 +465,45 @@ func runMultiSyncWithFormat(ctx context.Context, registryPath string, fromCacheO
 	logf := func(format string, a ...any) {
 		log.Printf(format, a...)
 	}
+	var repoErrs []error
+	failedByName := make(map[string]error)
 	for _, item := range resolved {
-		st, err := store.Open(item.Config, false)
-		if err != nil {
-			return fmt.Errorf("%s: open store: %w", item.Name, err)
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if !skipRepo {
-			rStats, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{Logf: logf})
-			if err != nil {
-				_ = st.Close()
-				return fmt.Errorf("%s: sync repo: %w", item.Name, err)
+		if err := syncOneMultiRepo(ctx, item, fromCacheOnly, skipRepo, noMaintain, logf); err != nil {
+			if ctx.Err() != nil {
+				return err
 			}
-			logf("[sync:%s] repo: seen=%d indexed=%d unchanged=%d deleted=%d chunks=%d head=%s",
-				item.Name, rStats.TotalSeen, rStats.FilesIndexed, rStats.FilesUnchanged,
-				rStats.FilesDeleted, rStats.ChunksWritten, rStats.HeadSHA)
-		}
-		if !item.Config.IsCorpus() && !item.Config.DisableGitHub && item.Config.GitHubRepo != "" {
-			var client *ingest.GitHubClient
-			if !fromCacheOnly {
-				client, err = ingest.NewGitHubClient("")
-				if err != nil {
-					_ = st.Close()
-					return fmt.Errorf("%s: github client: %w", item.Name, err)
-				}
-				client.Logf = logf
-			}
-			gStats, err := ingest.SyncGitHub(ctx, st, client, fromCacheOnly)
-			if err != nil {
-				_ = st.Close()
-				return fmt.Errorf("%s: sync github: %w", item.Name, err)
-			}
-			logf("[sync:%s] github (%s): issues=%d prs=%d comments=%d",
-				item.Name, item.Config.GitHubRepo, gStats.IssuesFetched, gStats.PRsFetched, gStats.CommentsFetched)
-		}
-		if !noMaintain {
-			if _, err := st.Maintain(ctx, true, true); err != nil {
-				_ = st.Close()
-				return fmt.Errorf("%s: maintain: %w", item.Name, err)
-			}
-		}
-		if err := st.Close(); err != nil {
-			return fmt.Errorf("%s: close store: %w", item.Name, err)
+			logf("[sync:%s] ERROR: %v", item.Name, err)
+			failedByName[item.Name] = err
+			repoErrs = append(repoErrs, err)
 		}
 	}
 	rep := buildOfflineMultiStatus(resolved, sockPath, httpAddr)
+	if len(failedByName) > 0 {
+		rep.OverallHealth = "error"
+		for i := range rep.Summaries {
+			if syncErr, failed := failedByName[rep.Summaries[i].Name]; failed {
+				rep.Summaries[i].Health = "error"
+				rep.Summaries[i].HealthReason = syncErr.Error()
+			}
+		}
+	}
 	if asJSON {
 		b, _ := jsoncodec.MarshalIndent(rep, "", "  ")
 		fmt.Println(string(b))
-		return nil
+	} else {
+		for _, s := range rep.Summaries {
+			verb := "Synced"
+			if failedByName[s.Name] != nil {
+				verb = "Failed"
+			}
+			fmt.Printf("%s %-24s health=%-6s files=%d syms=%d disk=%.1fMiB\n", verb, s.Name, s.Health, s.FilesIndexed, s.SymbolCount, s.DiskMiB)
+		}
 	}
-	for _, s := range rep.Summaries {
-		fmt.Printf("Synced %-24s health=%-6s files=%d syms=%d disk=%.1fMiB\n", s.Name, s.Health, s.FilesIndexed, s.SymbolCount, s.DiskMiB)
+	if len(repoErrs) > 0 {
+		return errors.Join(repoErrs...)
 	}
 	return nil
 }

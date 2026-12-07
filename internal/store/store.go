@@ -424,12 +424,7 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 		s.placeholderVec = ph
 
 		if !readOnly {
-			effectiveMaxTokens := cfg.Embedding.MaxContextTokens
-			if effectiveMaxTokens <= 0 {
-				if rep, ok := s.embedder.(embedding.ContextWindowReporter); ok {
-					effectiveMaxTokens = rep.MaxContextTokens()
-				}
-			}
+			effectiveMaxTokens := effectiveEmbedderMaxTokens(cfg.Embedding.MaxContextTokens, s.embedder)
 			if effectiveMaxTokens > 0 {
 				chunkSize := cfg.ChunkSizeRunes
 				if chunkSize <= 0 {
@@ -487,12 +482,7 @@ func (s *Store) CountOversizedEmbedTexts(texts [][]byte) int {
 	if s == nil || !s.HasEmbedder() || len(texts) == 0 {
 		return 0
 	}
-	maxTokens := s.cfg.Embedding.MaxContextTokens
-	if maxTokens <= 0 {
-		if rep, ok := s.embedder.(embedding.ContextWindowReporter); ok {
-			maxTokens = rep.MaxContextTokens()
-		}
-	}
+	maxTokens := effectiveEmbedderMaxTokens(s.cfg.Embedding.MaxContextTokens, s.embedder)
 	if maxTokens <= 0 {
 		return 0
 	}
@@ -511,13 +501,18 @@ func (s *Store) CountOversizedEmbedTexts(texts [][]byte) int {
 }
 
 // EmbedTexts embeds a batch of texts using the bulk-ingest TreeDB embedder.
+// If the embedder rejects a batch due to an oversized input (e.g. llama-server
+// physical batch size or context-window limit), EmbedTexts isolates the
+// offending item(s) via bisection, progressively truncates on UTF-8 rune
+// boundaries, and falls back to a placeholder vector with a warning rather than
+// aborting the entire sync.
 func (s *Store) EmbedTexts(ctx context.Context, texts [][]byte) ([][]float32, error) {
 	if s.embedder == nil {
 		return nil, errors.New("store: embeddings are not configured")
 	}
 	s.embMu.Lock()
 	defer s.embMu.Unlock()
-	return s.embedder.EmbedBatch(ctx, texts)
+	return s.embedTextsLocked(ctx, texts)
 }
 
 func (s *Store) acquireQueryEmbedSlot(ctx context.Context) (func(), error) {

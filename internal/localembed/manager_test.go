@@ -207,3 +207,107 @@ func TestExtractTarGzRejectsPathTraversal(t *testing.T) {
 		t.Fatalf("expected path traversal error from extractTarGzStripTop")
 	}
 }
+
+func TestBuildLlamaServerArgs_EmbeddingUBatchMatchesEffectiveContext(t *testing.T) {
+	assertPair := func(t *testing.T, args []string, flag, want string) {
+		t.Helper()
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == flag {
+				if args[i+1] != want {
+					t.Fatalf("flag %s = %q, want %q (args=%v)", flag, args[i+1], want, args)
+				}
+				return
+			}
+		}
+		t.Fatalf("missing flag %s in args=%v", flag, args)
+	}
+
+	boolPtr := func(v bool) *bool { return &v }
+
+	cases := []struct {
+		name      string
+		spec      Spec
+		wantCtx   int
+		wantStr   string
+		checkUB   bool
+	}{
+		{
+			name: "embeddinggemma-2_8k_gpu_clamped_to_4096",
+			spec: Spec{
+				Model:         "embeddinggemma-2-UD-Q4_K_XL.gguf",
+				Pooling:       "mean",
+				ContextTokens: 8192,
+				UseGPU:        boolPtr(true),
+			},
+			wantCtx: 4096,
+			wantStr: "4096",
+			checkUB: true,
+		},
+		{
+			name: "embeddinggemma-2_8k_cpu_clamped_to_4096",
+			spec: Spec{
+				Model:         "embeddinggemma-2-UD-Q4_K_XL.gguf",
+				Pooling:       "mean",
+				ContextTokens: 8192,
+				UseGPU:        boolPtr(false),
+			},
+			wantCtx: 4096,
+			wantStr: "4096",
+			checkUB: true,
+		},
+		{
+			name: "qwen3_32k_clamped_to_4096",
+			spec: Spec{
+				Model:         "Qwen3-Embedding-0.6B-Q8_0.gguf",
+				Pooling:       "last",
+				ContextTokens: 32768,
+				UseGPU:        boolPtr(true),
+			},
+			wantCtx: 4096,
+			wantStr: "4096",
+			checkUB: true,
+		},
+		{
+			name: "explicit_smaller_2048_preserved",
+			spec: Spec{
+				Model:         "small.gguf",
+				Pooling:       "mean",
+				ContextTokens: 2048,
+				UseGPU:        boolPtr(false),
+			},
+			wantCtx: 2048,
+			wantStr: "2048",
+			checkUB: true,
+		},
+		{
+			name: "chat_mode_keeps_8192",
+			spec: Spec{
+				Model:         "vision.gguf",
+				ServerMode:    ServerModeChat,
+				ContextTokens: 8192,
+				UseGPU:        boolPtr(true),
+			},
+			wantCtx: 8192,
+			wantStr: "8192",
+			checkUB: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.spec.effectiveContextTokens(); got != tc.wantCtx {
+				t.Fatalf("effectiveContextTokens() = %d, want %d", got, tc.wantCtx)
+			}
+			args := buildLlamaServerArgs("/models/m.gguf", "", 18080, tc.spec)
+			assertPair(t, args, "-c", tc.wantStr)
+			if tc.checkUB {
+				assertPair(t, args, "-ub", tc.wantStr)
+				assertPair(t, args, "-b", tc.wantStr)
+				emb := &managedEmbedder{spec: tc.spec}
+				if got := emb.MaxContextTokens(); got != tc.wantCtx {
+					t.Fatalf("MaxContextTokens() = %d, want %d", got, tc.wantCtx)
+				}
+			}
+		})
+	}
+}
