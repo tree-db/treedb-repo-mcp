@@ -27,11 +27,12 @@ type ComputeHostProbeFunc func(ctx context.Context, host ComputeHostRecord) (Com
 
 // ComputeProberConfig configures the background compute pressure prober.
 type ComputeProberConfig struct {
-	Interval       time.Duration
-	PressureTTL    time.Duration
-	SSHTimeout     time.Duration
-	MaxConcurrency int
-	Logf           func(format string, args ...any)
+	Interval             time.Duration
+	PressureTTL          time.Duration
+	SSHTimeout           time.Duration
+	MaxConcurrency       int
+	UnreachableThreshold int
+	Logf                 func(format string, args ...any)
 	// ProbeFn optionally overrides the default Linux local/SSH probe (primarily for tests).
 	ProbeFn ComputeHostProbeFunc
 }
@@ -248,6 +249,12 @@ func probeRemoteLinuxSSH(ctx context.Context, sshTarget string) (ComputePressure
 	)
 	out, err := cmd.Output()
 	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			if stderr := strings.TrimSpace(string(exitErr.Stderr)); stderr != "" {
+				return ComputePressureInput{}, errors.New(stderr)
+			}
+		}
 		return ComputePressureInput{}, err
 	}
 	return parseLinuxProcPressure(string(out))
@@ -272,6 +279,9 @@ func StartComputePressureProber(ctx context.Context, svc *Service, cfg ComputePr
 	}
 	if cfg.MaxConcurrency <= 0 {
 		cfg.MaxConcurrency = DefaultComputeProberConcurrency
+	}
+	if cfg.UnreachableThreshold <= 0 {
+		cfg.UnreachableThreshold = defaultComputeProbeUnreachableThreshold
 	}
 	ttlSec := int64(cfg.PressureTTL.Seconds())
 	if ttlSec <= 0 {
@@ -343,13 +353,16 @@ func StartComputePressureProber(ctx context.Context, svc *Service, cfg ComputePr
 					reading, pErr = probeRemoteLinuxSSH(probeCtx, t.rec.SSHTarget)
 				}
 				if pErr != nil {
-					if ctx.Err() == nil && cfg.Logf != nil {
-						failMu.Lock()
-						wasFailed := failedHosts[t.rec.HostID]
-						failedHosts[t.rec.HostID] = true
-						failMu.Unlock()
-						if !wasFailed {
-							cfg.Logf("compute pressure probe failed for %s (%s): %v", t.rec.HostID, t.rec.SSHTarget, pErr)
+					if ctx.Err() == nil {
+						svc.recordComputeProbeFailure(t.rec.HostID, pErr.Error(), cfg.UnreachableThreshold)
+						if cfg.Logf != nil {
+							failMu.Lock()
+							wasFailed := failedHosts[t.rec.HostID]
+							failedHosts[t.rec.HostID] = true
+							failMu.Unlock()
+							if !wasFailed {
+								cfg.Logf("compute pressure probe failed for %s (%s): %v", t.rec.HostID, t.rec.SSHTarget, pErr)
+							}
 						}
 					}
 					return

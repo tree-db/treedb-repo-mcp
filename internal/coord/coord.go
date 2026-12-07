@@ -336,9 +336,10 @@ type Service struct {
 	computeLeaseCol  *collections.Collection
 	computeWaiterCol *collections.Collection
 
-	computePressure map[string]ComputePressureSnapshot
-	computeShadows  map[string][]computeShadowEntry
-	waiterSeq       int64
+	computePressure    map[string]ComputePressureSnapshot
+	computeShadows     map[string][]computeShadowEntry
+	computeProbeHealth map[string]computeProbeHealthState
+	waiterSeq          int64
 
 	broker   *pushBroker
 	presence *presenceState
@@ -724,6 +725,9 @@ func (s *Service) ensureCollections() error {
 	}
 	if s.computeShadows == nil {
 		s.computeShadows = make(map[string][]computeShadowEntry)
+	}
+	if s.computeProbeHealth == nil {
+		s.computeProbeHealth = make(map[string]computeProbeHealthState)
 	}
 	if !s.readOnly {
 		if err := s.backfillNormalizedFieldsLocked(); err != nil {

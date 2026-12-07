@@ -3,6 +3,7 @@ package coord
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -184,6 +185,11 @@ func TestShouldProbeComputeHostAndLocalMatch(t *testing.T) {
 			wantProbe: false, wantLocal: false,
 		},
 		{
+			name:      "unreachable_active_still_probed",
+			st:        ComputeHostStatus{Host: ComputeHostRecord{HostID: "host171", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.171", Status: "active"}, EffectiveState: "unreachable"},
+			wantProbe: true, wantLocal: false,
+		},
+		{
 			name:      "empty_ssh_target_skipped",
 			st:        ComputeHostStatus{Host: ComputeHostRecord{HostID: "host999", Kind: "lan", OS: "linux", SSHTarget: "", Status: "active"}},
 			wantProbe: false, wantLocal: false,
@@ -312,3 +318,201 @@ func TestStartComputePressureProberPeriodicUpdates(t *testing.T) {
 		t.Fatalf("expected exactly 1 state-transition error log for host171, got %d", gotLogs)
 	}
 }
+
+func TestComputeProbeUnreachableThresholdAndAutoPick(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	_, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host171", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.171",
+		Cores: 16, MemTotalGB: 64, MaxSlots: 4, Tags: []string{"linux"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host111", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.111",
+		Cores: 16, MemTotalGB: 64, MaxSlots: 4, Tags: []string{"linux"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	findHost := func(hostID string) ComputeHostStatus {
+		t.Helper()
+		hosts, err := svc.ListComputeHosts(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, h := range hosts {
+			if h.Host.HostID == hostID {
+				return h
+			}
+		}
+		t.Fatalf("host %s not found", hostID)
+		return ComputeHostStatus{}
+	}
+
+	// 1st and 2nd transient failures do NOT mark the host unreachable.
+	for i := 1; i <= 2; i++ {
+		svc.RecordComputeProbeFailure("host171", "ssh: connect to host 192.168.0.171 port 22: No route to host")
+		st := findHost("host171")
+		if st.EffectiveState == "unreachable" {
+			t.Fatalf("failure %d should not mark host171 unreachable, got %+v", i, st)
+		}
+		if !st.Eligible {
+			t.Fatalf("failure %d should keep host171 eligible, got skip=%q", i, st.SkipReason)
+		}
+		if st.ProbeFailures != i {
+			t.Fatalf("failure %d: expected probe_failures=%d, got %d", i, i, st.ProbeFailures)
+		}
+	}
+
+	// 3rd consecutive failure marks host171 unreachable and ineligible.
+	svc.RecordComputeProbeFailure("host171", "ssh: connect to host 192.168.0.171 port 22: No route to host")
+	st := findHost("host171")
+	if st.EffectiveState != "unreachable" {
+		t.Fatalf("expected effective_state=unreachable after 3 failures, got %q", st.EffectiveState)
+	}
+	if st.Eligible {
+		t.Fatalf("expected host171 ineligible when unreachable")
+	}
+	if st.ProbeFailures != 3 {
+		t.Fatalf("expected probe_failures=3, got %d", st.ProbeFailures)
+	}
+	if !strings.Contains(st.SkipReason, "unreachable (3 consecutive probe failures:") {
+		t.Fatalf("unexpected skip_reason: %q", st.SkipReason)
+	}
+
+	// auto_pick skips unreachable host171 and selects healthy host111.
+	acq, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true,
+		AgentID:  "agy-autopick",
+		Workload: "go-test-race",
+	})
+	if err != nil || !acq.Acquired || acq.Lease == nil {
+		t.Fatalf("expected auto_pick acquire to succeed on host111, got err=%v res=%+v", err, acq)
+	}
+	if acq.Lease.HostID != "host111" {
+		t.Fatalf("expected auto_pick to select host111, got %q", acq.Lease.HostID)
+	}
+
+	// Force: true still allows explicit acquire on unreachable host.
+	forced, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID:   "host171",
+		AgentID:  "agy-force",
+		Workload: "go-build",
+		Force:    true,
+	})
+	if err != nil || !forced.Acquired || forced.Lease == nil || forced.Lease.HostID != "host171" {
+		t.Fatalf("expected Force:true acquire on unreachable host171 to succeed, got err=%v res=%+v", err, forced)
+	}
+
+	// RecordComputeProbeSuccess immediately clears unreachable state.
+	svc.RecordComputeProbeSuccess(ctx, "host171")
+	stAfter := findHost("host171")
+	if stAfter.EffectiveState == "unreachable" || stAfter.ProbeFailures != 0 || stAfter.ProbeError != "" {
+		t.Fatalf("expected host171 probe health cleared after RecordComputeProbeSuccess, got %+v", stAfter)
+	}
+}
+
+func TestComputeProberAutoUnreachableAndRecoveryWakesWaitlist(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	_, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host171", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.171",
+		Cores: 10, MemTotalGB: 23, MaxSlots: 3, MemReserveGB: ptrFloat64(5), Tags: []string{"linux"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hostUp atomic.Bool
+	var probeCalls atomic.Int32
+
+	probeCtx, cancel := context.WithCancel(ctx)
+	wait := StartComputePressureProber(probeCtx, svc, ComputeProberConfig{
+		Interval:             20 * time.Millisecond,
+		PressureTTL:          60 * time.Second,
+		SSHTimeout:           time.Second,
+		UnreachableThreshold: 3,
+		ProbeFn: func(_ context.Context, host ComputeHostRecord) (ComputePressureInput, error) {
+			probeCalls.Add(1)
+			if !hostUp.Load() {
+				return ComputePressureInput{}, errors.New("ssh: connect to host 192.168.0.171 port 22: Connection timed out")
+			}
+			mem := 18.5
+			return ComputePressureInput{
+				MemAvailGB:   &mem,
+				SwapPressure: "normal",
+				Load1:        0.4,
+			}, nil
+		},
+	})
+	defer func() {
+		cancel()
+		wait()
+	}()
+
+	// Wait until 3 consecutive failures mark host171 unreachable.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		snap, err := svc.ComputePoolSnapshot(ctx)
+		if err == nil && len(snap.Hosts) == 1 && snap.Hosts[0].EffectiveState == "unreachable" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	snap, err := svc.ComputePoolSnapshot(ctx)
+	if err != nil || len(snap.Hosts) != 1 {
+		t.Fatalf("unexpected pool snapshot: err=%v snap=%+v", err, snap)
+	}
+	if snap.Hosts[0].EffectiveState != "unreachable" || snap.Hosts[0].Eligible || snap.Hosts[0].ProbeFailures < 3 {
+		t.Fatalf("expected host171 unreachable after prober failures, got %+v", snap.Hosts[0])
+	}
+
+	// Queue a waiter while host171 is unreachable.
+	queued, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick:   true,
+		AgentID:    "agy-waiter",
+		Workload:   "go-test-race",
+		WaitIfBusy: true,
+	})
+	if err != nil || queued.Acquired || !queued.Queued || queued.Waiter == nil {
+		t.Fatalf("expected waiter to queue while host171 is unreachable, got err=%v res=%+v", err, queued)
+	}
+
+	// Bring host171 back online; the prober must keep probing unreachable active hosts
+	// and immediately recover host171 + offer a pending_ack lease to the waiter.
+	hostUp.Store(true)
+
+	var offered *ComputeLeaseRecord
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		leases, err := svc.ListComputeLeases(ctx, "host171", "agy-waiter", "pending_ack")
+		if err == nil && len(leases) > 0 {
+			cp := leases[0]
+			offered = &cp
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if offered == nil {
+		snapNow, _ := svc.ComputePoolSnapshot(ctx)
+		t.Fatalf("expected queued waiter to receive pending_ack offer on host171 recovery (probes=%d, host=%+v)", probeCalls.Load(), snapNow.Hosts)
+	}
+
+	snapAfter, err := svc.ComputePoolSnapshot(ctx)
+	if err != nil || len(snapAfter.Hosts) != 1 {
+		t.Fatalf("unexpected pool snapshot after recovery: err=%v", err)
+	}
+	if snapAfter.Hosts[0].EffectiveState == "unreachable" || snapAfter.Hosts[0].ProbeFailures != 0 || snapAfter.Hosts[0].ProbeError != "" {
+		t.Fatalf("expected host171 probe health cleared after recovery, got %+v", snapAfter.Hosts[0])
+	}
+}
+
+func ptrFloat64(v float64) *float64 { return &v }

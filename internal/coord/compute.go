@@ -21,8 +21,9 @@ const (
 	MaxComputePressureTTLSec     = 600  // 10 minutes
 	computeShadowDecaySec        = 20.0 // anti-thundering-herd shadow decay
 	defaultCloudBias             = 0.35 // prefer free LAN/local unless cloud requested
-	defaultCPUOverloadRatio      = 1.25 // load1/cores threshold marking host overloaded
-	defaultUnleasedLoadWarnRatio = 0.75 // load1/cores threshold warning on 0-lease CPU load
+	defaultCPUOverloadRatio                 = 1.25 // load1/cores threshold marking host overloaded
+	defaultUnleasedLoadWarnRatio            = 0.75 // load1/cores threshold warning on 0-lease CPU load
+	defaultComputeProbeUnreachableThreshold = 3    // consecutive probe failures before marking host unreachable
 )
 
 // ComputeHostRecord is a durable compute host entry stored in TreeDB (compute_hosts).
@@ -112,6 +113,13 @@ type computeShadowEntry struct {
 	GrantedAt int64
 }
 
+type computeProbeHealthState struct {
+	ConsecutiveFailures int
+	Unreachable         bool
+	UnreachableSince    int64
+	LastError           string
+}
+
 // ComputeLeaseRecord is a durable capacity or exclusive compute lease in TreeDB.
 type ComputeLeaseRecord struct {
 	LeaseID         string          `json:"lease_id"`
@@ -195,7 +203,7 @@ type ComputeOverrideInput struct {
 // ComputeHostStatus combines durable host info, active leases, and optional fresh pressure.
 type ComputeHostStatus struct {
 	Host                ComputeHostRecord        `json:"host"`
-	EffectiveState      string                   `json:"effective_state"` // ready | busy | bench_lock | overloaded | draining | offline | expired
+	EffectiveState      string                   `json:"effective_state"` // ready | busy | bench_lock | overloaded | unreachable | draining | offline | expired
 	UsedSlots           int                      `json:"used_slots"`
 	AvailableSlots      int                      `json:"available_slots"`
 	ExclusiveHeld       bool                     `json:"exclusive_held,omitempty"`
@@ -209,6 +217,8 @@ type ComputeHostStatus struct {
 	Eligible            bool                     `json:"eligible"`
 	SkipReason          string                   `json:"skip_reason,omitempty"`
 	UnleasedLoadWarning string                   `json:"unleased_load_warning,omitempty"`
+	ProbeFailures       int                      `json:"probe_failures,omitempty"`
+	ProbeError          string                   `json:"probe_error,omitempty"`
 }
 
 // ComputeRecommendation is returned by RecommendComputeHost.
@@ -604,6 +614,9 @@ func (s *Service) SetComputeHostStatus(_ context.Context, hostID, status string)
 		s.mu.Unlock()
 		return ComputeHostRecord{}, err
 	}
+	if normStatus == "offline" {
+		delete(s.computeProbeHealth, hid)
+	}
 	var msgs []SendMessageInput
 	if normStatus == "active" && s.hasWaitersOrPendingAcksLocked() {
 		msgs, _ = s.advanceWaitlistLocked(now)
@@ -634,6 +647,7 @@ func (s *Service) RemoveComputeHost(_ context.Context, hostID string) error {
 	deleted, err := s.deleteDoc(s.computeHostCol, []byte(hid))
 	delete(s.computePressure, hid)
 	delete(s.computeShadows, hid)
+	delete(s.computeProbeHealth, hid)
 	s.mu.Unlock()
 	if err != nil {
 		return err
@@ -683,6 +697,7 @@ func (s *Service) ReportComputePressure(_ context.Context, in ComputePressureInp
 		s.computePressure = make(map[string]ComputePressureSnapshot)
 	}
 	s.computePressure[hid] = snap
+	delete(s.computeProbeHealth, hid)
 	var msgs []SendMessageInput
 	mutated := false
 	if !s.readOnly && s.hasWaitersOrPendingAcksLocked() {
@@ -694,6 +709,88 @@ func (s *Service) ReportComputePressure(_ context.Context, in ComputePressureInp
 	}
 	s.sendWaitlistMessages(context.Background(), msgs)
 	return snap, nil
+}
+
+// RecordComputeProbeFailure records a failed health/pressure probe for a compute host.
+// Once consecutive failures reach the default threshold (3), the host is marked
+// unreachable in memory until a subsequent probe or pressure report succeeds.
+func (s *Service) RecordComputeProbeFailure(hostID string, errMsg string) {
+	s.recordComputeProbeFailure(hostID, errMsg, defaultComputeProbeUnreachableThreshold)
+}
+
+func (s *Service) recordComputeProbeFailure(hostID string, errMsg string, threshold int) (becameUnreachable bool, consecutiveFailures int) {
+	if s == nil {
+		return false, 0
+	}
+	hid := normalizeHostID(hostID)
+	if hid == "" {
+		return false, 0
+	}
+	if threshold <= 0 {
+		threshold = defaultComputeProbeUnreachableThreshold
+	}
+	cleanErr := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(errMsg, "\r", " "), "\n", " "))
+	nowUnix := s.nowFn().Unix()
+
+	s.mu.Lock()
+	if s.computeProbeHealth == nil {
+		s.computeProbeHealth = make(map[string]computeProbeHealthState)
+	}
+	st := s.computeProbeHealth[hid]
+	wasUnreachable := st.Unreachable
+	st.ConsecutiveFailures++
+	st.LastError = cleanErr
+	if st.ConsecutiveFailures >= threshold {
+		st.Unreachable = true
+		if st.UnreachableSince == 0 {
+			st.UnreachableSince = nowUnix
+		}
+	}
+	s.computeProbeHealth[hid] = st
+	s.mu.Unlock()
+	return !wasUnreachable && st.Unreachable, st.ConsecutiveFailures
+}
+
+// RecordComputeProbeSuccess clears any tracked probe failure/unreachable state
+// for hostID and advances the compute waitlist if the host just recovered.
+func (s *Service) RecordComputeProbeSuccess(_ context.Context, hostID string) {
+	if s == nil {
+		return
+	}
+	hid := normalizeHostID(hostID)
+	if hid == "" {
+		return
+	}
+	now := s.nowFn()
+
+	s.mu.Lock()
+	prev, existed := s.computeProbeHealth[hid]
+	delete(s.computeProbeHealth, hid)
+	var msgs []SendMessageInput
+	mutated := false
+	if existed && prev.Unreachable && !s.readOnly && s.hasWaitersOrPendingAcksLocked() {
+		msgs, mutated = s.advanceWaitlistLocked(now)
+	}
+	s.mu.Unlock()
+	if mutated {
+		_ = s.flushUnlocked()
+	}
+	s.sendWaitlistMessages(context.Background(), msgs)
+}
+
+func truncateProbeError(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if maxLen <= 0 || len(s) <= maxLen {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	if maxLen <= 3 {
+		return string(runes[:maxLen])
+	}
+	return string(runes[:maxLen-3]) + "..."
 }
 
 func (s *Service) recordPressureLocked(in *ComputePressureInput, fallbackHostID, agentID string, now time.Time) {
@@ -736,6 +833,7 @@ func (s *Service) recordPressureLocked(in *ComputePressureInput, fallbackHostID,
 		s.computePressure = make(map[string]ComputePressureSnapshot)
 	}
 	s.computePressure[hid] = snap
+	delete(s.computeProbeHealth, hid)
 }
 
 func (s *Service) shadowMemGBLocked(hostID string, nowUnix int64) float64 {
@@ -896,6 +994,12 @@ func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []
 
 		// Determine effective state and eligibility.
 		expired := s.isHostExpired(h, nowUnix)
+		health := s.computeProbeHealth[h.HostID]
+		if !expired && h.Status == "active" && health.ConsecutiveFailures > 0 {
+			st.ProbeFailures = health.ConsecutiveFailures
+			st.ProbeError = health.LastError
+		}
+		unreachable := !expired && h.Status == "active" && health.Unreachable
 		overloaded := false
 		overloadReason := ""
 		var loadRatio float64
@@ -930,6 +1034,8 @@ func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []
 			st.EffectiveState = "offline"
 		case h.Status == "draining":
 			st.EffectiveState = "draining"
+		case unreachable:
+			st.EffectiveState = "unreachable"
 		case st.ExclusiveHeld:
 			st.EffectiveState = "bench_lock"
 		case overloaded:
@@ -949,6 +1055,13 @@ func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []
 		case h.Status != "active":
 			st.Eligible = false
 			st.SkipReason = "host status=" + h.Status
+		case unreachable && !req.Force:
+			st.Eligible = false
+			if msg := truncateProbeError(health.LastError, 80); msg != "" {
+				st.SkipReason = fmt.Sprintf("unreachable (%d consecutive probe failures: %s)", health.ConsecutiveFailures, msg)
+			} else {
+				st.SkipReason = fmt.Sprintf("unreachable (%d consecutive probe failures)", health.ConsecutiveFailures)
+			}
 		case h.Kind == "cloud" && !req.AllowCloud && len(req.RequireTags) == 0 && req.HostID == "":
 			st.Eligible = false
 			st.SkipReason = "cloud host requires allow_cloud=true or require_tags"
@@ -1059,7 +1172,7 @@ func (s *Service) ComputePoolSnapshot(_ context.Context) (ComputePoolSnapshot, e
 		WaitlistCount:  len(waitlist),
 	}
 	for _, h := range hosts {
-		if h.EffectiveState != "expired" && h.EffectiveState != "offline" {
+		if h.EffectiveState != "expired" && h.EffectiveState != "offline" && h.EffectiveState != "unreachable" {
 			snap.TotalSlots += h.Host.MaxSlots
 			snap.UsedSlots += h.UsedSlots
 		}
