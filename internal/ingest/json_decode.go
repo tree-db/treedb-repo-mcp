@@ -801,6 +801,10 @@ func decodeRepoFileMeta(data []byte, m *RepoFileMeta) error {
 			m.EdgesVersion, err = jsoncodec.String(val, dt, &scratch)
 		case "edge_count":
 			m.EdgeCount, err = jsoncodec.Int(val, dt)
+		case "contracts_version":
+			m.ContractsVersion, err = jsoncodec.String(val, dt, &scratch)
+		case "contract_count":
+			m.ContractCount, err = jsoncodec.Int(val, dt)
 		case "doc_title":
 			m.DocTitle, err = jsoncodec.String(val, dt, &scratch)
 		case "doc_author":

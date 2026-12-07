@@ -27,6 +27,7 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest/contracts"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest/symbols"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
@@ -52,6 +53,8 @@ type RepoFileMeta struct {
 	SymbolCount              int       `json:"symbol_count,omitempty"`
 	EdgesVersion             string    `json:"edges_version,omitempty"`
 	EdgeCount                int       `json:"edge_count,omitempty"`
+	ContractsVersion         string    `json:"contracts_version,omitempty"`
+	ContractCount            int       `json:"contract_count,omitempty"`
 	DocTitle                 string    `json:"doc_title,omitempty"`
 	DocAuthor                string    `json:"doc_author,omitempty"`
 	PageCount                int       `json:"page_count,omitempty"`
@@ -512,11 +515,18 @@ type pendingOutline struct {
 	docRaw []byte
 }
 
-func buildPendingSymbolAndEdgeDocs(parentID, normPath, topDir, lang string, raw []byte, wantSymbols, wantEdges bool) ([]pendingSymbol, []pendingEdge, error) {
-	if !wantSymbols && !wantEdges {
-		return nil, nil, nil
+func buildPendingSymbolAndEdgeDocs(parentID, normPath, topDir, lang string, raw []byte, wantSymbols, wantEdges, wantContracts bool) ([]pendingSymbol, []pendingEdge, []store.HTTPContract, error) {
+	if !wantSymbols && !wantEdges && !wantContracts {
+		return nil, nil, nil, nil
+	}
+	if !wantSymbols && !wantEdges && !contracts.SupportedLang(lang, normPath) {
+		return nil, nil, nil, nil
 	}
 	extractedSyms, extractedEdges, _ := symbols.ExtractWithEdges(lang, normPath, raw)
+	var extractedContracts []store.HTTPContract
+	if wantContracts {
+		extractedContracts = contracts.ExtractHTTP(lang, normPath, raw, extractedSyms)
+	}
 	var symOut []pendingSymbol
 	if wantSymbols && len(extractedSyms) > 0 {
 		symOut = make([]pendingSymbol, 0, len(extractedSyms))
@@ -553,7 +563,7 @@ func buildPendingSymbolAndEdgeDocs(parentID, normPath, topDir, lang string, raw 
 			}
 			docRaw, err := jsoncodec.Marshal(&doc)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			symOut = append(symOut, pendingSymbol{
 				id:     []byte(docID),
@@ -611,7 +621,7 @@ func buildPendingSymbolAndEdgeDocs(parentID, normPath, topDir, lang string, raw 
 			edgeOut = []pendingEdge{{parentID: parentID, edges: nativeEdges}}
 		}
 	}
-	return symOut, edgeOut, nil
+	return symOut, edgeOut, extractedContracts, nil
 }
 
 type repoSymbolDoc struct {
@@ -736,6 +746,7 @@ type repoRawBatch struct {
 	chunks                  []pendingChunk
 	symbols                 []pendingSymbol
 	edges                   []pendingEdge
+	contractUpdates         map[string][]store.HTTPContract
 	docEdges                []pendingDocEdge
 	outlines                []pendingOutline
 	metas                   []RepoFileMeta
@@ -754,6 +765,7 @@ type repoPreparedBatch struct {
 	symbolDocs              [][]byte
 	nativeEdgeUpdates       map[string][]store.NativeCodeGraphEdge
 	edgesWritten            int
+	contractUpdates         map[string][]store.HTTPContract
 	docEdgeIDs              [][]byte
 	docEdgeDocs             [][]byte
 	outlines                []pendingOutline
@@ -769,6 +781,7 @@ func prepareRepoBatch(ctx context.Context, st *store.Store, raw repoRawBatch, us
 		edgeParentsToReplace:    raw.edgeParentsToReplace,
 		docEdgeParentsToReplace: raw.docEdgeParentsToReplace,
 		outlineParentsToDelete:  raw.outlineParentsToDelete,
+		contractUpdates:         raw.contractUpdates,
 		outlines:                raw.outlines,
 		metas:                   raw.metas,
 	}
@@ -938,6 +951,11 @@ func applyPreparedRepoBatch(
 			return fmt.Errorf("write native code graph edges batch: %w", err)
 		}
 	}
+	if len(prep.contractUpdates) > 0 {
+		if err := st.ReplaceFileContractsBatch(prep.contractUpdates); err != nil {
+			return fmt.Errorf("write http contracts batch: %w", err)
+		}
+	}
 	if st.DocEdges != nil {
 		if len(prep.docEdgeParentsToReplace) > 0 {
 			if _, err := doccodec.DeleteChunkedDocuments(st.DocEdges, prep.docEdgeParentsToReplace); err != nil {
@@ -1071,6 +1089,7 @@ func syncFileList(
 	var batchChunks []pendingChunk
 	var batchSymbols []pendingSymbol
 	var batchEdges []pendingEdge
+	var batchContractUpdates map[string][]store.HTTPContract
 	var batchDocEdges []pendingDocEdge
 	var batchOutlines []pendingOutline
 	batchNativeEdgeCount := 0
@@ -1100,6 +1119,7 @@ func syncFileList(
 		if len(batchChunks) == 0 && len(batchParentsToReplace) == 0 &&
 			len(batchSymbols) == 0 && len(batchSymbolParentsToReplace) == 0 &&
 			len(batchEdges) == 0 && len(batchEdgeParentsToReplace) == 0 &&
+			len(batchContractUpdates) == 0 &&
 			len(batchDocEdges) == 0 && len(batchDocEdgeParentsToReplace) == 0 &&
 			len(batchOutlines) == 0 && len(batchOutlineParentsToDelete) == 0 && len(batchMetas) == 0 {
 			return nil
@@ -1120,6 +1140,7 @@ func syncFileList(
 			chunks:                  batchChunks,
 			symbols:                 batchSymbols,
 			edges:                   batchEdges,
+			contractUpdates:         batchContractUpdates,
 			docEdges:                batchDocEdges,
 			outlines:                batchOutlines,
 			metas:                   batchMetas,
@@ -1132,6 +1153,7 @@ func syncFileList(
 		batchChunks = nil
 		batchSymbols = nil
 		batchEdges = nil
+		batchContractUpdates = nil
 		batchDocEdges = nil
 		batchOutlines = nil
 		batchNativeEdgeCount = 0
@@ -1233,6 +1255,8 @@ func syncFileList(
 		chunks                 []pendingChunk
 		symbols                []pendingSymbol
 		edges                  []pendingEdge
+		contracts              []store.HTTPContract
+		replaceContracts       bool
 		docEdges               []pendingDocEdge
 		outline                *pendingOutline
 		meta                   RepoFileMeta
@@ -1893,19 +1917,21 @@ func syncFileList(
 		richDocCleared := prev.ExtractorVersion == "" && prev.ExtractConfigFingerprint == ""
 		symbolsMatch := !hasSymbols || prev.SymbolsVersion == symbols.SymbolsVersion
 		edgesMatch := !hasEdges || prev.EdgesVersion == symbols.EdgesVersion
+		contractsMatch := prev.ContractsVersion == contracts.ContractsVersion
 		wantDocCitations := hasDocEdges && shouldExtractDocCitationsForTextFile(cfg, ext, lang)
 		docCitationsMatch := !wantDocCitations || prev.DocCitationsVersion == DocCitationsVersion
 		if hadPrev && prev.SHA256 == shaHex && prev.ChunkCount > 0 && embedMatches && chunkMatches && richDocCleared {
-			if symbolsMatch && edgesMatch && docCitationsMatch {
+			if symbolsMatch && edgesMatch && contractsMatch && docCitationsMatch {
 				return processedRepoFile{norm: norm, unchanged: true}
 			}
-			// Automatic one-time symbol/edge/doc-citation backfill for outdated stores:
+			// Automatic one-time symbol/edge/contract/doc-citation backfill for outdated stores:
 			// preserve existing repo_chunks and embeddings without re-embedding.
 			parentID := store.EncodeParentID(norm)
 			topDir, _ := splitDirHierarchy(norm)
 			wantSym := hasSymbols && !symbolsMatch
 			wantEdg := hasEdges && !edgesMatch
-			fileSymbols, fileEdges, symErr := buildPendingSymbolAndEdgeDocs(parentID, norm, topDir, lang, raw, wantSym, wantEdg)
+			wantCtr := !contractsMatch
+			fileSymbols, fileEdges, fileContracts, symErr := buildPendingSymbolAndEdgeDocs(parentID, norm, topDir, lang, raw, wantSym, wantEdg, wantCtr)
 			if symErr != nil {
 				return processedRepoFile{norm: norm, err: symErr}
 			}
@@ -1916,6 +1942,7 @@ func syncFileList(
 			if wantEdg && (prev.EdgeCount > 0 || prev.EdgesVersion != "") {
 				edgeReplace = []byte(parentID)
 			}
+			replaceContracts := wantCtr
 			var fileDocEdges []pendingDocEdge
 			var textOutline *pendingOutline
 			updatedMeta := prev
@@ -1930,6 +1957,10 @@ func syncFileList(
 				}
 				updatedMeta.EdgesVersion = symbols.EdgesVersion
 				updatedMeta.EdgeCount = edgeCount
+			}
+			if wantCtr {
+				updatedMeta.ContractsVersion = contracts.ContractsVersion
+				updatedMeta.ContractCount = len(fileContracts)
 			}
 			if wantDocCitations && !docCitationsMatch {
 				text := string(raw)
@@ -1974,6 +2005,8 @@ func syncFileList(
 				deleteOutline:          deleteOutline,
 				symbols:                fileSymbols,
 				edges:                  fileEdges,
+				contracts:              fileContracts,
+				replaceContracts:       replaceContracts,
 				docEdges:               fileDocEdges,
 				outline:                textOutline,
 				meta:                   updatedMeta,
@@ -2013,15 +2046,11 @@ func syncFileList(
 		}
 
 		topDir, subDir := splitDirHierarchy(norm)
-		var fileSymbols []pendingSymbol
-		var fileEdges []pendingEdge
-		if hasSymbols || hasEdges {
-			var symErr error
-			fileSymbols, fileEdges, symErr = buildPendingSymbolAndEdgeDocs(parentID, norm, topDir, lang, raw, hasSymbols, hasEdges)
-			if symErr != nil {
-				return processedRepoFile{norm: norm, err: symErr}
-			}
+		fileSymbols, fileEdges, fileContracts, symErr := buildPendingSymbolAndEdgeDocs(parentID, norm, topDir, lang, raw, hasSymbols, hasEdges, true)
+		if symErr != nil {
+			return processedRepoFile{norm: norm, err: symErr}
 		}
+		replaceContracts := true
 		title := sanitizeUTF8(extractDocumentTitle(norm, lang, text))
 		lineStarts := buildLineByteOffsets(text)
 		ascii := isASCII(text)
@@ -2117,6 +2146,8 @@ func syncFileList(
 			meta.EdgesVersion = symbols.EdgesVersion
 			meta.EdgeCount = edgeCount
 		}
+		meta.ContractsVersion = contracts.ContractsVersion
+		meta.ContractCount = len(fileContracts)
 		var fileDocEdges []pendingDocEdge
 		var textOutline *pendingOutline
 		if wantDocCitations {
@@ -2153,6 +2184,8 @@ func syncFileList(
 			chunks:                 fileChunks,
 			symbols:                fileSymbols,
 			edges:                  fileEdges,
+			contracts:              fileContracts,
+			replaceContracts:       replaceContracts,
 			docEdges:               fileDocEdges,
 			outline:                textOutline,
 			meta:                   meta,
@@ -2212,6 +2245,12 @@ func syncFileList(
 		batchEdges = append(batchEdges, res.edges...)
 		for _, pe := range res.edges {
 			batchNativeEdgeCount += len(pe.edges)
+		}
+		if res.replaceContracts {
+			if batchContractUpdates == nil {
+				batchContractUpdates = make(map[string][]store.HTTPContract)
+			}
+			batchContractUpdates[res.norm] = res.contracts
 		}
 		batchDocEdges = append(batchDocEdges, res.docEdges...)
 		for i := range res.docEdges {
@@ -2377,6 +2416,15 @@ func deleteRepoFiles(st *store.Store, paths []string, existingMeta map[string]Re
 		}
 		if err := st.ReplaceFileCodeGraphEdgesBatch(nil, nil, parentStrs); err != nil {
 			return deleted, err
+		}
+		contractDeletes := make(map[string][]store.HTTPContract, end-start)
+		for _, p := range paths[start:end] {
+			contractDeletes[p] = nil
+		}
+		if len(contractDeletes) > 0 {
+			if err := st.ReplaceFileContractsBatch(contractDeletes); err != nil {
+				return deleted, err
+			}
 		}
 		if st.DocOutlines != nil {
 			if _, err := st.DocOutlines.DeleteBatch(parentIDs); err != nil {

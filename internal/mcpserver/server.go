@@ -1659,6 +1659,36 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if opts.TopK == 0 {
 			opts.TopK = 15
 		}
+		if strings.EqualFold(strings.TrimSpace(opts.Mode), "contracts") && (len(sel.Repos) > 0 || (s.multiMode && strings.TrimSpace(sel.Repo) == "")) {
+			targets, err := s.resolveSearchTargets(sel)
+			if err != nil {
+				return errToolResult(err.Error())
+			}
+			stores := make([]search.RepoContractStore, 0, len(targets))
+			var unavailable []string
+			for _, t := range targets {
+				if t.Engine != nil && t.Engine.Store() != nil {
+					stores = append(stores, search.RepoContractStore{Repo: t.Name, Store: t.Engine.Store()})
+				} else {
+					unavailable = append(unavailable, t.Name)
+				}
+			}
+			if len(unavailable) > 0 {
+				return errToolResult(fmt.Sprintf("repository search engine is temporarily unavailable (reopen pending) for: %s", strings.Join(unavailable, ", ")))
+			}
+			if len(stores) == 0 {
+				return errToolResult("repository search engine is temporarily unavailable (reopen pending)")
+			}
+			res, err := search.CodeGraphContracts(ctx, stores, opts)
+			if err != nil {
+				return errToolResult(err.Error())
+			}
+			if len(stores) == 1 {
+				res.Repo = stores[0].Repo
+			}
+			compactCodeGraphForMCP(&res, strings.TrimSpace(opts.Ref) != "", s.multiMode)
+			return jsonToolResult(res)
+		}
 		target, err := s.resolveOneTarget(sel.Repo)
 		if err != nil {
 			return errToolResult(err.Error())
@@ -3231,12 +3261,13 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "code_graph",
-			Description: "AST call graph: summary, call_tree, callers, callees, blast_radius, call_path.",
+			Description: "AST call graph & HTTP contracts: summary, call_tree, callers, callees, blast_radius, call_path, contracts.",
 			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"repo":          map[string]any{"type": "string"},
+					"repos":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"ref":           map[string]any{"type": "string", "description": "Git ref/SHA."},
 					"symbol":        map[string]any{"type": "string"},
 					"symbols":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch call_tree roots (<=8)."},
@@ -3245,7 +3276,8 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"target":        map[string]any{"type": "string", "description": "call_path target."},
 					"path":          map[string]any{"type": "string"},
 					"path_prefix":   map[string]any{"type": "string"},
-					"mode":          map[string]any{"type": "string", "enum": []string{"summary", "call_tree", "callers", "callees", "blast_radius", "impact", "call_path"}},
+					"method":        map[string]any{"type": "string"},
+					"mode":          map[string]any{"type": "string", "enum": []string{"summary", "call_tree", "callers", "callees", "blast_radius", "impact", "call_path", "contracts"}},
 					"depth":         map[string]any{"type": "integer"},
 					"include_body":  map[string]any{"type": "boolean"},
 					"include_tests": map[string]any{"type": "boolean"},

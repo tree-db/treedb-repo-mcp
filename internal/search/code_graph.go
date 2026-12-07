@@ -24,10 +24,11 @@ type CodeGraphOptions struct {
 	Name         string   `json:"name,omitempty"`          // alias for symbol
 	Query        string   `json:"query,omitempty"`         // alias for symbol
 	Target       string   `json:"target,omitempty"`        // destination symbol for mode="call_path"
-	Path         string   `json:"path,omitempty"`          // optional file path filter/disambiguator
-	PathPrefix   string   `json:"path_prefix,omitempty"`   // optional directory/path prefix filter
+	Path         string   `json:"path,omitempty"`          // optional file path filter/disambiguator (or HTTP route path for mode="contracts")
+	PathPrefix   string   `json:"path_prefix,omitempty"`   // optional directory/path prefix filter (or HTTP route prefix for mode="contracts")
+	Method       string   `json:"method,omitempty"`        // optional HTTP method filter for mode="contracts" (GET, POST, ...)
 	Ref          string   `json:"ref,omitempty"`           // optional git commit SHA/ref for commit-exact fail-closed traversal
-	Mode         string   `json:"mode,omitempty"`          // summary (default) | call_tree | callers | callees | blast_radius | impact | call_path
+	Mode         string   `json:"mode,omitempty"`          // summary (default) | call_tree | callers | callees | blast_radius | impact | call_path | contracts
 	Depth        int      `json:"depth,omitempty"`         // blast_radius/call_tree: 1..3 (default 2); call_path: 1..6 (default 5)
 	IncludeBody  bool     `json:"include_body,omitempty"`  // attach target symbol source body
 	IncludeTests *bool    `json:"include_tests,omitempty"` // default true; set false to hide test-file callers
@@ -83,21 +84,23 @@ type CallPathStep struct {
 
 // CodeGraphResponse is returned by Engine.CodeGraph.
 type CodeGraphResponse struct {
-	Repo        string             `json:"repo,omitempty"`
-	Symbol      string             `json:"symbol"`
-	Target      string             `json:"target,omitempty"`
-	Mode        string             `json:"mode"`
-	ElapsedMs   float64            `json:"elapsed_ms"`
-	Snapshot    *SnapshotInfo      `json:"snapshot,omitempty"`
-	Definitions []SymbolHit        `json:"definitions,omitempty"`
-	Callers     []CodeGraphEdgeHit `json:"callers,omitempty"`
-	Callees     []CodeGraphEdgeHit `json:"callees,omitempty"`
-	CallTree    []CallPathStep     `json:"call_tree,omitempty"`
-	BlastRadius []CodeGraphEdgeHit `json:"blast_radius,omitempty"`
-	Impact      *ImpactSummary     `json:"impact,omitempty"`
-	CallPath    []CallPathStep     `json:"call_path,omitempty"`
-	PathFound   *bool              `json:"path_found,omitempty"`
-	Notes       []string           `json:"notes,omitempty"`
+	Repo           string                `json:"repo,omitempty"`
+	Symbol         string                `json:"symbol,omitempty"`
+	Target         string                `json:"target,omitempty"`
+	Mode           string                `json:"mode"`
+	ElapsedMs      float64               `json:"elapsed_ms"`
+	Snapshot       *SnapshotInfo         `json:"snapshot,omitempty"`
+	Definitions    []SymbolHit           `json:"definitions,omitempty"`
+	Callers        []CodeGraphEdgeHit    `json:"callers,omitempty"`
+	Callees        []CodeGraphEdgeHit    `json:"callees,omitempty"`
+	CallTree       []CallPathStep        `json:"call_tree,omitempty"`
+	BlastRadius    []CodeGraphEdgeHit    `json:"blast_radius,omitempty"`
+	Impact         *ImpactSummary        `json:"impact,omitempty"`
+	CallPath       []CallPathStep        `json:"call_path,omitempty"`
+	PathFound      *bool                 `json:"path_found,omitempty"`
+	Contracts      *ContractMatchReport  `json:"contracts,omitempty"`
+	ContractLookup *ContractLookupResult `json:"contract_lookup,omitempty"`
+	Notes          []string              `json:"notes,omitempty"`
 }
 
 type storedEdgeDoc struct {
@@ -301,11 +304,134 @@ func forEachEdgeDocWithView(ctx context.Context, col *collections.Collection, vi
 	return nil
 }
 
+// Store returns the underlying TreeDB store for cross-repo operations.
+func (e *Engine) Store() *store.Store {
+	if e == nil {
+		return nil
+	}
+	return e.store
+}
+
+// CodeGraphContracts runs mode="contracts" across one or more repository stores,
+// returning either a specific endpoint lookup (when path or an HTTP path/ID query
+// is provided) or a matched provider <-> consumer bridge report (optionally
+// filtered by method and path_prefix).
+func CodeGraphContracts(ctx context.Context, stores []RepoContractStore, opts CodeGraphOptions) (CodeGraphResponse, error) {
+	start := time.Now()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return CodeGraphResponse{}, err
+	}
+	if ref := strings.TrimSpace(opts.Ref); ref != "" {
+		return CodeGraphResponse{}, fmt.Errorf("code_graph mode=contracts does not support ref %q yet; omit ref to query indexed contracts", ref)
+	}
+	normalizeContractInput := func(s string) string {
+		if strings.HasPrefix(s, "http::") {
+			return s
+		}
+		return strings.TrimSpace(s)
+	}
+	sym := normalizeContractInput(opts.Symbol)
+	if sym == "" {
+		sym = normalizeContractInput(opts.Name)
+	}
+	if sym == "" {
+		sym = normalizeContractInput(opts.Query)
+	}
+	method := strings.TrimSpace(opts.Method)
+	rawPath := normalizeContractInput(opts.Path)
+	pathPrefix := strings.TrimSpace(opts.PathPrefix)
+	if rawPath == "" && sym != "" {
+		if strings.HasPrefix(sym, "http::") || strings.HasPrefix(sym, "/") {
+			rawPath = sym
+		} else if parts := strings.Fields(sym); len(parts) == 2 && strings.HasPrefix(parts[1], "/") {
+			if method == "" {
+				method = parts[0]
+			}
+			rawPath = parts[1]
+		}
+	}
+
+	topK := opts.TopK
+	if topK > 100 {
+		topK = 100
+	}
+
+	resp := CodeGraphResponse{
+		Symbol: sym,
+		Mode:   "contracts",
+	}
+
+	if rawPath != "" {
+		lookup, err := LookupContract(stores, method, rawPath)
+		if err != nil {
+			return CodeGraphResponse{}, err
+		}
+		if topK > 0 {
+			if len(lookup.Providers) > topK {
+				lookup.Providers = lookup.Providers[:topK]
+			}
+			if len(lookup.Consumers) > topK {
+				lookup.Consumers = lookup.Consumers[:topK]
+			}
+			if len(lookup.Bridges) > topK {
+				lookup.Bridges = lookup.Bridges[:topK]
+			}
+		}
+		resp.ContractLookup = &lookup
+		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+		return resp, nil
+	}
+
+	report, err := CrossRepoContractBridges(stores, CrossRepoMatchOptions{
+		PathPrefix: pathPrefix,
+		Method:     method,
+	})
+	if err != nil {
+		return CodeGraphResponse{}, err
+	}
+	if topK > 0 {
+		if len(report.Bridges) > topK {
+			report.Bridges = report.Bridges[:topK]
+		}
+		if len(report.UnmatchedProviders) > topK {
+			report.UnmatchedProviders = report.UnmatchedProviders[:topK]
+		}
+		if len(report.UnmatchedConsumers) > topK {
+			report.UnmatchedConsumers = report.UnmatchedConsumers[:topK]
+		}
+	}
+	resp.Contracts = &report
+	resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+	return resp, nil
+}
+
 // CodeGraph traverses the AST call graph for a symbol, supporting callers,
-// callees, multi-hop blast_radius/impact, shortest call_path, and one-shot
-// summary modes with optional commit-pinned fail-closed ref overlays.
+// callees, multi-hop blast_radius/impact, shortest call_path, contracts, and
+// one-shot summary modes with optional commit-pinned fail-closed ref overlays.
 func (e *Engine) CodeGraph(ctx context.Context, opts CodeGraphOptions) (CodeGraphResponse, error) {
 	start := time.Now()
+	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
+	if mode == "contracts" {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if err := ctx.Err(); err != nil {
+			return CodeGraphResponse{}, err
+		}
+		if e == nil || e.store == nil {
+			return CodeGraphResponse{Mode: "contracts"}, errors.New("store is unavailable")
+		}
+		resp, err := CodeGraphContracts(ctx, []RepoContractStore{{Store: e.store}}, opts)
+		if err != nil {
+			return CodeGraphResponse{}, err
+		}
+		resp.Snapshot = e.currentSnapshot()
+		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+		return resp, nil
+	}
 	sym := strings.TrimSpace(opts.Symbol)
 	if sym == "" {
 		sym = strings.TrimSpace(opts.Name)
@@ -326,7 +452,6 @@ func (e *Engine) CodeGraph(ctx context.Context, opts CodeGraphOptions) (CodeGrap
 		return CodeGraphResponse{}, errors.New("symbol is required")
 	}
 	opts.Symbol = sym
-	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
 	if mode == "" {
 		if nonEmptySymbols > 1 {
 			mode = "call_tree"
@@ -339,7 +464,7 @@ func (e *Engine) CodeGraph(ctx context.Context, opts CodeGraphOptions) (CodeGrap
 	switch mode {
 	case "summary", "call_tree", "callers", "callees", "blast_radius", "impact", "call_path":
 	default:
-		return CodeGraphResponse{}, fmt.Errorf("unsupported mode %q (want summary, call_tree, callers, callees, blast_radius, impact, or call_path)", opts.Mode)
+		return CodeGraphResponse{}, fmt.Errorf("unsupported mode %q (want summary, call_tree, callers, callees, blast_radius, impact, call_path, or contracts)", opts.Mode)
 	}
 	if mode == "impact" {
 		mode = "blast_radius"

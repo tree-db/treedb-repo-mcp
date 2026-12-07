@@ -645,6 +645,8 @@ func DecodeCodeGraphOptions(data []byte, out *CodeGraphOptions) error {
 			out.Path, err = jsoncodec.String(val, dt, &scratch)
 		case "path_prefix":
 			out.PathPrefix, err = jsoncodec.String(val, dt, &scratch)
+		case "method":
+			out.Method, err = jsoncodec.String(val, dt, &scratch)
 		case "ref":
 			out.Ref, err = jsoncodec.String(val, dt, &scratch)
 		case "mode":
