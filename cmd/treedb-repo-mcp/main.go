@@ -557,6 +557,8 @@ func main() {
 		err = runRepoCommand(args)
 	case "repos":
 		err = runReposCommand(args)
+	case "dashboard":
+		err = runDashboardCommand(args)
 	case "query":
 		err = runQuery(args)
 	case "graph":

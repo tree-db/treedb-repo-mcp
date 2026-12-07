@@ -6,8 +6,10 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -100,9 +102,21 @@ func runRepoAdd(args []string) error {
 	if len(pos) != 1 {
 		return errors.New("usage: treedb-repo-mcp repo add <path> [--name owner/repo] [--config path]")
 	}
+	if !*noHTTP {
+		if addr := strings.TrimSpace(*httpBind); addr != "" {
+			if err := validateDashboardBindAddr(addr); err != nil {
+				return err
+			}
+		}
+	}
 	resolvedCfgPath := config.ExpandHomePath(*cfgPath)
 	_, statErr := os.Stat(resolvedCfgPath)
 	isNewRegistry := os.IsNotExist(statErr)
+
+	explicitFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
 
 	entry := config.RepoEntry{
 		Name:       strings.TrimSpace(*name),
@@ -110,12 +124,12 @@ func runRepoAdd(args []string) error {
 		GitHubRepo: strings.TrimSpace(*ghRepo),
 		DataDir:    strings.TrimSpace(*dataDir),
 	}
-	if *noGitHub {
-		v := true
+	if explicitFlags["no-github"] {
+		v := *noGitHub
 		entry.DisableGitHub = &v
 	}
-	if *noWatch {
-		v := true
+	if explicitFlags["no-watch"] {
+		v := *noWatch
 		entry.DisableWatch = &v
 	}
 	if strings.TrimSpace(*gitPoll) != "" {
@@ -202,6 +216,108 @@ func runRepoRemove(args []string) error {
 	}
 	fmt.Printf("Removed %q from %s (%d repo(s) remaining)\n", removed, *cfgPath, len(reg.Repos))
 	return nil
+}
+
+const defaultDashboardHTTPAddr = "127.0.0.1:7337"
+
+func validateDashboardBindAddr(addr string) error {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return fmt.Errorf("invalid dashboard bind address %q (expected host:port, e.g. %s): %w", addr, defaultDashboardHTTPAddr, err)
+	}
+	if strings.TrimSpace(portStr) == "" {
+		return fmt.Errorf("invalid dashboard bind address %q: port is required", addr)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid dashboard bind address %q: port must be 1..65535", addr)
+	}
+	_ = host
+	return nil
+}
+
+func runDashboardCommand(args []string) error {
+	sub := "status"
+	subArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = strings.ToLower(strings.TrimSpace(args[0]))
+		subArgs = args[1:]
+	}
+
+	fs := flag.NewFlagSet("dashboard "+sub, flag.ContinueOnError)
+	cfgPath := fs.String("config", config.DefaultRegistryPath(), "Path to multi-repo registry file (repos.toml or repos.json)")
+	addrFlag := fs.String("addr", "", "HTTP/dashboard bind address (default 127.0.0.1:7337)")
+	httpFlag := fs.String("http", "", "Alias for --addr")
+	pos, err := parseFlagsInterspersed(fs, subArgs)
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "on", "enable":
+		addr := strings.TrimSpace(*addrFlag)
+		if addr == "" {
+			addr = strings.TrimSpace(*httpFlag)
+		}
+		if addr == "" && len(pos) > 0 {
+			addr = strings.TrimSpace(pos[0])
+			pos = pos[1:]
+		}
+		if len(pos) > 0 {
+			return errors.New("usage: treedb-repo-mcp dashboard on [--addr 127.0.0.1:7337] [--config path]")
+		}
+		if addr == "" {
+			addr = defaultDashboardHTTPAddr
+		}
+		if err := validateDashboardBindAddr(addr); err != nil {
+			return err
+		}
+		reg, err := config.LoadRegistry(*cfgPath)
+		if err != nil {
+			return err
+		}
+		reg.HTTPAddr = addr
+		if err := config.SaveRegistry(*cfgPath, reg); err != nil {
+			return err
+		}
+		fmt.Printf("Enabled web dashboard & Memory Explorer at http://%s/dashboard in %s (restart daemon if running)\n", addr, *cfgPath)
+		return nil
+
+	case "off", "disable":
+		if len(pos) > 0 {
+			return errors.New("usage: treedb-repo-mcp dashboard off [--config path]")
+		}
+		reg, err := config.LoadRegistry(*cfgPath)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(reg.HTTPAddr) != "" {
+			reg.HTTPAddr = ""
+			if err := config.SaveRegistry(*cfgPath, reg); err != nil {
+				return err
+			}
+		}
+		fmt.Printf("Disabled web dashboard (cleared http_addr) in %s (restart daemon if running)\n", *cfgPath)
+		return nil
+
+	case "status":
+		if len(pos) > 0 {
+			return errors.New("usage: treedb-repo-mcp dashboard [status|on|off] [--addr host:port] [--config path]")
+		}
+		reg, err := config.LoadRegistry(*cfgPath)
+		if err != nil {
+			return err
+		}
+		if addr := strings.TrimSpace(reg.HTTPAddr); addr != "" {
+			fmt.Printf("Dashboard: enabled (http://%s/dashboard) in %s\n", addr, *cfgPath)
+		} else {
+			fmt.Printf("Dashboard: disabled (Unix socket only) in %s\n", *cfgPath)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unknown dashboard subcommand %q (want on, off, status)", sub)
+	}
 }
 
 func runReposStatus(args []string) error {

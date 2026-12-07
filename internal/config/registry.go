@@ -982,8 +982,144 @@ func applyRepoSettings(cfg *Config, s RepoSettings) error {
 	return nil
 }
 
+func mergeRepoSettings(existing, incoming RepoSettings) RepoSettings {
+	merged := existing
+	if incoming.DisableGitHub != nil {
+		v := *incoming.DisableGitHub
+		merged.DisableGitHub = &v
+	}
+	if incoming.DisableWatch != nil {
+		v := *incoming.DisableWatch
+		merged.DisableWatch = &v
+	}
+	if s := strings.TrimSpace(incoming.GitPollInterval); s != "" {
+		merged.GitPollInterval = s
+	}
+	if s := strings.TrimSpace(incoming.GitRemote); s != "" {
+		merged.GitRemote = s
+	}
+	if s := strings.TrimSpace(incoming.GitBranch); s != "" {
+		merged.GitBranch = s
+	}
+	if s := strings.TrimSpace(incoming.GitHubPollInterval); s != "" {
+		merged.GitHubPollInterval = s
+	}
+	if s := strings.TrimSpace(incoming.WatchDebounce); s != "" {
+		merged.WatchDebounce = s
+	}
+	if s := strings.TrimSpace(incoming.MaintainInterval); s != "" {
+		merged.MaintainInterval = s
+	}
+	if incoming.MaxFileBytes > 0 {
+		merged.MaxFileBytes = incoming.MaxFileBytes
+	}
+	if incoming.ChunkSizeRunes > 0 {
+		merged.ChunkSizeRunes = incoming.ChunkSizeRunes
+	}
+	if incoming.ChunkOverlapRunes > 0 {
+		merged.ChunkOverlapRunes = incoming.ChunkOverlapRunes
+	}
+	if len(incoming.IncludeExtensions) > 0 {
+		merged.IncludeExtensions = append([]string(nil), incoming.IncludeExtensions...)
+	}
+	if len(incoming.ExcludeExtensions) > 0 {
+		merged.ExcludeExtensions = append([]string(nil), incoming.ExcludeExtensions...)
+	}
+	if len(incoming.BotLogins) > 0 {
+		merged.BotLogins = append([]string(nil), incoming.BotLogins...)
+	}
+	if s := strings.TrimSpace(incoming.DurabilityProfile); s != "" {
+		merged.DurabilityProfile = s
+	}
+	if s := strings.TrimSpace(incoming.SourceKind); s != "" {
+		merged.SourceKind = s
+	}
+	if incoming.IndexPDFs != nil {
+		v := *incoming.IndexPDFs
+		merged.IndexPDFs = &v
+	}
+	if incoming.IndexRichDocs != nil {
+		v := *incoming.IndexRichDocs
+		merged.IndexRichDocs = &v
+	}
+	if incoming.MaxDocBytes > 0 {
+		merged.MaxDocBytes = incoming.MaxDocBytes
+	}
+	if s := strings.TrimSpace(incoming.PDFExtractor); s != "" {
+		merged.PDFExtractor = s
+	}
+	if s := strings.TrimSpace(incoming.PDFOCR); s != "" {
+		merged.PDFOCR = s
+	}
+	if s := strings.TrimSpace(incoming.PDFOCRCmd); s != "" {
+		merged.PDFOCRCmd = s
+	}
+	if incoming.PDFOCRConcurrency > 0 {
+		merged.PDFOCRConcurrency = incoming.PDFOCRConcurrency
+	}
+	if incoming.PDFOCRMaxPages > 0 {
+		merged.PDFOCRMaxPages = incoming.PDFOCRMaxPages
+	}
+	if s := strings.TrimSpace(incoming.PDFOCRTimeout); s != "" {
+		merged.PDFOCRTimeout = s
+	}
+	if incoming.PDFMaxPages > 0 {
+		merged.PDFMaxPages = incoming.PDFMaxPages
+	}
+	if incoming.PDFMaxExtractedBytes > 0 {
+		merged.PDFMaxExtractedBytes = incoming.PDFMaxExtractedBytes
+	}
+	if incoming.PDFChunkSizeRunes > 0 {
+		merged.PDFChunkSizeRunes = incoming.PDFChunkSizeRunes
+	}
+	if incoming.PDFChunkOverlapRunes > 0 {
+		merged.PDFChunkOverlapRunes = incoming.PDFChunkOverlapRunes
+	}
+	if incoming.Embedding != nil {
+		embCopy := *incoming.Embedding
+		merged.Embedding = &embCopy
+	}
+	return merged
+}
+
+func mergeRepoEntry(existing, incoming RepoEntry, explicitName, explicitGH bool) RepoEntry {
+	merged := existing
+	merged.Path = incoming.Path
+	if explicitName && strings.TrimSpace(incoming.Name) != "" {
+		merged.Name = strings.TrimSpace(incoming.Name)
+	} else if strings.TrimSpace(merged.Name) == "" {
+		merged.Name = incoming.Name
+	}
+	if explicitGH && strings.TrimSpace(incoming.GitHubRepo) != "" {
+		merged.GitHubRepo = strings.TrimSpace(incoming.GitHubRepo)
+	} else if strings.TrimSpace(merged.GitHubRepo) == "" {
+		merged.GitHubRepo = incoming.GitHubRepo
+	}
+	if len(incoming.Aliases) > 0 {
+		merged.Aliases = append([]string(nil), incoming.Aliases...)
+	}
+	if s := strings.TrimSpace(incoming.DataDir); s != "" {
+		merged.DataDir = s
+	}
+	if incoming.Pinned {
+		merged.Pinned = true
+	}
+	if incoming.AutoManaged {
+		merged.AutoManaged = true
+	}
+	if s := strings.TrimSpace(incoming.AddedAt); s != "" {
+		merged.AddedAt = s
+	}
+	if s := strings.TrimSpace(incoming.AddedBy); s != "" {
+		merged.AddedBy = s
+	}
+	merged.RepoSettings = mergeRepoSettings(existing.RepoSettings, incoming.RepoSettings)
+	return merged
+}
+
 // AddRepoToRegistry loads (or creates) the registry file at registryPath,
-// inserts or updates entry, and atomically saves it.
+// inserts or updates entry, and atomically saves it. When updating an existing
+// entry, omitted/zero fields preserve their existing values.
 func AddRepoToRegistry(registryPath string, entry RepoEntry) (RegistryConfig, RepoEntry, error) {
 	absPath, err := filepath.Abs(expandHomePath(entry.Path))
 	if err != nil {
@@ -997,12 +1133,14 @@ func AddRepoToRegistry(registryPath string, entry RepoEntry) (RegistryConfig, Re
 		return RegistryConfig{}, RepoEntry{}, fmt.Errorf("repo path %q is not a directory", absPath)
 	}
 	entry.Path = absPath
-	if strings.TrimSpace(entry.GitHubRepo) == "" {
+	explicitGH := strings.TrimSpace(entry.GitHubRepo) != ""
+	explicitName := strings.TrimSpace(entry.Name) != ""
+	if !explicitGH {
 		if gh, _ := DetectGitHubRepo(absPath); gh != "" {
 			entry.GitHubRepo = gh
 		}
 	}
-	if strings.TrimSpace(entry.Name) == "" {
+	if !explicitName {
 		if entry.GitHubRepo != "" {
 			entry.Name = entry.GitHubRepo
 		} else {
@@ -1027,16 +1165,18 @@ func AddRepoToRegistry(registryPath string, entry RepoEntry) (RegistryConfig, Re
 		return RegistryConfig{}, RepoEntry{}, statErr
 	}
 
+	savedEntry := entry
 	replaced := false
 	for i := range reg.Repos {
 		if strings.EqualFold(reg.Repos[i].Name, entry.Name) || filepath.Clean(expandHomePath(reg.Repos[i].Path)) == filepath.Clean(entry.Path) {
-			reg.Repos[i] = entry
+			savedEntry = mergeRepoEntry(reg.Repos[i], entry, explicitName, explicitGH)
+			reg.Repos[i] = savedEntry
 			replaced = true
 			break
 		}
 	}
 	if !replaced {
-		reg.Repos = append(reg.Repos, entry)
+		reg.Repos = append(reg.Repos, savedEntry)
 	}
 
 	// Validate the resulting registry before persisting.
@@ -1046,7 +1186,7 @@ func AddRepoToRegistry(registryPath string, entry RepoEntry) (RegistryConfig, Re
 	if err := SaveRegistry(registryPath, reg); err != nil {
 		return RegistryConfig{}, RepoEntry{}, err
 	}
-	return reg, entry, nil
+	return reg, savedEntry, nil
 }
 
 // RemoveRepoFromRegistry removes a repo entry matching name (case-insensitive)

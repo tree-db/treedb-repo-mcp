@@ -841,3 +841,98 @@ path = "` + repoDir + `"
 		t.Fatalf("expected FormatRegistryTOML to omit otlp_http when false")
 	}
 }
+
+func TestAddRepoToRegistryPreservesExistingSettings(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "myrepo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(tmp, "custom-data")
+	cfgPath := filepath.Join(tmp, "repos.toml")
+
+	disableWatch := true
+	initial := RepoEntry{
+		Name:    "org/custom-name",
+		Path:    repoDir,
+		DataDir: dataDir,
+		Aliases: []string{"myrepo-alias"},
+		Pinned:  true,
+		RepoSettings: RepoSettings{
+			DisableWatch:      &disableWatch,
+			ChunkSizeRunes:    2000,
+			ChunkOverlapRunes: 200,
+			IncludeExtensions: []string{".go", ".md"},
+			PDFOCR:            "off",
+			Embedding: &EmbeddingConfig{
+				Provider:   "hashing",
+				Dimensions: 32,
+			},
+		},
+	}
+	if _, _, err := AddRepoToRegistry(cfgPath, initial); err != nil {
+		t.Fatalf("initial AddRepoToRegistry: %v", err)
+	}
+
+	// Re-add with only Path and GitPollInterval="0s"; all other settings must survive.
+	reg, saved, err := AddRepoToRegistry(cfgPath, RepoEntry{
+		Path: repoDir,
+		RepoSettings: RepoSettings{
+			GitPollInterval: "0s",
+		},
+	})
+	if err != nil {
+		t.Fatalf("second AddRepoToRegistry: %v", err)
+	}
+	if len(reg.Repos) != 1 {
+		t.Fatalf("len(reg.Repos) = %d, want 1", len(reg.Repos))
+	}
+	if saved.Name != "org/custom-name" {
+		t.Fatalf("Name = %q, want org/custom-name", saved.Name)
+	}
+	if saved.DataDir != dataDir {
+		t.Fatalf("DataDir = %q, want %q", saved.DataDir, dataDir)
+	}
+	if len(saved.Aliases) != 1 || saved.Aliases[0] != "myrepo-alias" {
+		t.Fatalf("Aliases = %v, want [myrepo-alias]", saved.Aliases)
+	}
+	if !saved.Pinned {
+		t.Fatalf("Pinned = false, want true")
+	}
+	if saved.ChunkSizeRunes != 2000 || saved.ChunkOverlapRunes != 200 {
+		t.Fatalf("chunk settings lost: %d / %d", saved.ChunkSizeRunes, saved.ChunkOverlapRunes)
+	}
+	if saved.DisableWatch == nil || !*saved.DisableWatch {
+		t.Fatalf("DisableWatch lost: %v", saved.DisableWatch)
+	}
+	if saved.GitPollInterval != "0s" {
+		t.Fatalf("GitPollInterval = %q, want 0s", saved.GitPollInterval)
+	}
+	if len(saved.IncludeExtensions) != 2 || saved.IncludeExtensions[0] != ".go" {
+		t.Fatalf("IncludeExtensions lost: %v", saved.IncludeExtensions)
+	}
+	if saved.PDFOCR != "off" {
+		t.Fatalf("PDFOCR = %q, want off", saved.PDFOCR)
+	}
+	if saved.Embedding == nil || saved.Embedding.Provider != "hashing" || saved.Embedding.Dimensions != 32 {
+		t.Fatalf("Embedding lost: %+v", saved.Embedding)
+	}
+
+	// Explicit false overrides existing true without dropping other fields.
+	reEnableWatch := false
+	_, saved2, err := AddRepoToRegistry(cfgPath, RepoEntry{
+		Path: repoDir,
+		RepoSettings: RepoSettings{
+			DisableWatch: &reEnableWatch,
+		},
+	})
+	if err != nil {
+		t.Fatalf("third AddRepoToRegistry: %v", err)
+	}
+	if saved2.DisableWatch == nil || *saved2.DisableWatch {
+		t.Fatalf("expected DisableWatch=false, got %v", saved2.DisableWatch)
+	}
+	if saved2.ChunkSizeRunes != 2000 || saved2.GitPollInterval != "0s" {
+		t.Fatalf("existing settings lost on toggle: %+v", saved2)
+	}
+}

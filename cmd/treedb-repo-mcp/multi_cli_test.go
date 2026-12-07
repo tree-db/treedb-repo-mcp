@@ -212,3 +212,162 @@ func TestMultiSyncContinuesAfterRepoError(t *testing.T) {
 		t.Fatalf("expected org/repo-c FilesIndexed=1 (sync must continue past repo-b error), got %d", indexedByName["org/repo-c"])
 	}
 }
+
+func TestRepoAdd_PreservesChunkSizeRunesWhenEnablingHTTP(t *testing.T) {
+	t.Setenv("TREEDB_MCP_DISABLE_AUTO_EMBED", "1")
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "demo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(tmp, "repos.toml")
+
+	// 1. Register repo and persist custom chunk_size_runes = 2000.
+	if err := runRepoAdd([]string{repoDir, "--config", cfgPath, "--name", "org/demo", "--no-watch"}); err != nil {
+		t.Fatalf("initial runRepoAdd: %v", err)
+	}
+	reg, err := config.LoadRegistry(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.Repos[0].ChunkSizeRunes = 2000
+	reg.Repos[0].ChunkOverlapRunes = 200
+	if err := config.SaveRegistry(cfgPath, reg); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Re-run repo add to enable --http and set --no-github + --git-poll 0s (issue #378 repro).
+	if err := runRepoAdd([]string{repoDir, "--config", cfgPath, "--no-github", "--git-poll", "0s", "--http", "127.0.0.1:7337"}); err != nil {
+		t.Fatalf("second runRepoAdd: %v", err)
+	}
+	reg2, err := config.LoadRegistry(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reg2.HTTPAddr != "127.0.0.1:7337" {
+		t.Fatalf("HTTPAddr = %q, want 127.0.0.1:7337", reg2.HTTPAddr)
+	}
+	if len(reg2.Repos) != 1 {
+		t.Fatalf("len(Repos) = %d, want 1", len(reg2.Repos))
+	}
+	got := reg2.Repos[0]
+	if got.Name != "org/demo" {
+		t.Fatalf("Name = %q, want org/demo (existing custom name must be preserved)", got.Name)
+	}
+	if got.ChunkSizeRunes != 2000 || got.ChunkOverlapRunes != 200 {
+		t.Fatalf("chunk settings lost: chunk_size_runes=%d chunk_overlap_runes=%d", got.ChunkSizeRunes, got.ChunkOverlapRunes)
+	}
+	if got.GitPollInterval != "0s" {
+		t.Fatalf("GitPollInterval = %q, want 0s", got.GitPollInterval)
+	}
+	if got.DisableGitHub == nil || !*got.DisableGitHub {
+		t.Fatalf("DisableGitHub = %v, want true", got.DisableGitHub)
+	}
+	if got.DisableWatch == nil || !*got.DisableWatch {
+		t.Fatalf("DisableWatch = %v, want true (preserved from initial add)", got.DisableWatch)
+	}
+
+	// 3. Explicitly passing --no-github=false toggles DisableGitHub without losing chunk_size_runes.
+	if err := runRepoAdd([]string{repoDir, "--config", cfgPath, "--no-github=false"}); err != nil {
+		t.Fatalf("toggle --no-github=false: %v", err)
+	}
+	reg3, err := config.LoadRegistry(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reg3.Repos[0].DisableGitHub == nil || *reg3.Repos[0].DisableGitHub {
+		t.Fatalf("expected DisableGitHub=false after explicit --no-github=false, got %v", reg3.Repos[0].DisableGitHub)
+	}
+	if reg3.Repos[0].ChunkSizeRunes != 2000 || reg3.Repos[0].GitPollInterval != "0s" {
+		t.Fatalf("existing settings lost on --no-github=false: %+v", reg3.Repos[0])
+	}
+
+	// 4. Invalid --http fails before creating or modifying the registry.
+	freshCfg := filepath.Join(tmp, "fresh-invalid-http.toml")
+	if err := runRepoAdd([]string{repoDir, "--config", freshCfg, "--no-github", "--http", "localhost"}); err == nil {
+		t.Fatalf("expected invalid --http to fail")
+	}
+	if _, statErr := os.Stat(freshCfg); !os.IsNotExist(statErr) {
+		t.Fatalf("expected invalid --http not to create registry %s, statErr=%v", freshCfg, statErr)
+	}
+}
+
+func TestDashboardCommandOnOffStatus(t *testing.T) {
+	t.Setenv("TREEDB_MCP_DISABLE_AUTO_EMBED", "1")
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "demo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(tmp, "repos.toml")
+	if err := runRepoAdd([]string{repoDir, "--config", cfgPath, "--no-github"}); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := config.LoadRegistry(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.Repos[0].ChunkSizeRunes = 2000
+	if err := config.SaveRegistry(cfgPath, reg); err != nil {
+		t.Fatal(err)
+	}
+
+	// dashboard on (default addr)
+	if err := runDashboardCommand([]string{"on", "--config", cfgPath}); err != nil {
+		t.Fatalf("dashboard on: %v", err)
+	}
+	reg, err = config.LoadRegistry(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reg.HTTPAddr != "127.0.0.1:7337" {
+		t.Fatalf("HTTPAddr = %q, want 127.0.0.1:7337", reg.HTTPAddr)
+	}
+	if reg.Repos[0].ChunkSizeRunes != 2000 {
+		t.Fatalf("dashboard on modified repo chunk_size_runes: %d", reg.Repos[0].ChunkSizeRunes)
+	}
+
+	// dashboard on with --http alias
+	if err := runDashboardCommand([]string{"on", "--http", "127.0.0.1:8444", "--config", cfgPath}); err != nil {
+		t.Fatalf("dashboard on --http: %v", err)
+	}
+	reg, err = config.LoadRegistry(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reg.HTTPAddr != "127.0.0.1:8444" {
+		t.Fatalf("HTTPAddr = %q, want 127.0.0.1:8444", reg.HTTPAddr)
+	}
+
+	// dashboard status
+	if err := runDashboardCommand([]string{"status", "--config", cfgPath}); err != nil {
+		t.Fatalf("dashboard status: %v", err)
+	}
+
+	// invalid bind address rejected without modifying repos.toml
+	if err := runDashboardCommand([]string{"on", "--addr", "not-a-host-port", "--config", cfgPath}); err == nil {
+		t.Fatalf("expected invalid bind address to fail")
+	}
+	reg, err = config.LoadRegistry(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reg.HTTPAddr != "127.0.0.1:8444" {
+		t.Fatalf("HTTPAddr changed on invalid addr: %q", reg.HTTPAddr)
+	}
+
+	// dashboard off
+	if err := runDashboardCommand([]string{"off", "--config", cfgPath}); err != nil {
+		t.Fatalf("dashboard off: %v", err)
+	}
+	reg, err = config.LoadRegistry(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reg.HTTPAddr != "" {
+		t.Fatalf("HTTPAddr = %q, want empty after dashboard off", reg.HTTPAddr)
+	}
+	if reg.Repos[0].ChunkSizeRunes != 2000 {
+		t.Fatalf("dashboard off modified repo chunk_size_runes: %d", reg.Repos[0].ChunkSizeRunes)
+	}
+}
