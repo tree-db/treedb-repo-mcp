@@ -17,6 +17,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
@@ -767,6 +768,21 @@ func TestServerMemoryCompat_LeanSchemaCrashDurabilityAndFullModeInterop(t *testi
 	// Simulate crash BEFORE Close()/FlushAll(): snapshot DB dir on disk right after SyncDurable().
 	crashDir := filepath.Join(t.TempDir(), "sm-crash-copy")
 	copyDirSkipLock(t, dataDir, crashDir)
+	// Rebind durable-root physical identities for the copied snapshot directory so
+	// reopening a file-copied DB does not fail with a stable resource conflict on
+	// leaf_vlog/value_vlog segments that already have a durable manifest entry.
+	crashTreeDBDir := filepath.Join(crashDir, "treedb")
+	if _, statErr := os.Stat(filepath.Join(crashTreeDBDir, "index.db")); statErr == nil {
+		if err := backenddb.RebindDurableRootSnapshotV1(crashTreeDBDir); err != nil {
+			_ = st.Close()
+			t.Fatalf("RebindDurableRootSnapshotV1(crash snapshot): %v", err)
+		}
+	} else if _, statErr := os.Stat(filepath.Join(crashTreeDBDir, "primary.db")); statErr == nil {
+		if err := backenddb.RebindDurableRootSnapshotV1(crashTreeDBDir); err != nil {
+			_ = st.Close()
+			t.Fatalf("RebindDurableRootSnapshotV1(crash snapshot): %v", err)
+		}
+	}
 
 	if err := st.Close(); err != nil {
 		t.Fatalf("st.Close: %v", err)
