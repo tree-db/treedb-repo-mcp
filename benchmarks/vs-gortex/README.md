@@ -10,28 +10,29 @@ Head-to-head indexing, incremental refresh, and storage benchmark comparing **`t
 
 ## Verified `host185` Baseline Summary
 
-| Metric | `gin-gonic/gin` (`124` files, Go) | `nestjs/nest` (`2,803` files, TypeScript) | Advantage (`treedb-repo-mcp` vs `gortex`) |
+| Metric | `gin-gonic/gin` (`130` files, Go) | `nestjs/nest` (`2,828` files, TypeScript) | Advantage (`treedb-repo-mcp` vs `gortex`) |
 | --- | ---: | ---: | --- |
-| **Cold Index Wall Time** | **10.3×–16× faster** | **10.3×–16× faster** | Pure-Go parallel ingest + batched TreeDB B+Tree writes |
-| **Incremental 1-File Re-Index** | **17×–32× faster** | **17×–32× faster** | SHA-256 delta sync + O(K) per-file manifest replacement |
-| **On-Disk Index Footprint** | **19.8×–44× smaller** | **19.8×–44× smaller** | Compact TreeDB B+Tree + zstd/prefix compression |
+| **Cold Index Wall Time** | **`578 ms`** (`14.8×` faster vs `8.56 s`) | **`4.83 s`** (`11.1×` faster vs `53.74 s`) | Pure-Go parallel ingest + batched TreeDB B+Tree writes |
+| **Incremental 1-File Re-Index** | **`1.25 s`** (`11.9×` faster vs `14.86 s`) | **`6.50 s`** (`9.7×` faster vs `63.33 s`) | SHA-256 delta sync + O(K) per-file manifest replacement (now includes HTTP contracts + depth-3 reachability) |
+| **On-Disk Index Footprint** | **`4.03 MiB`** (`67×` smaller vs `269.6 MB`) | **`33.08 MiB`** (`13.8×` smaller vs `455.1 MB`) | Compact TreeDB B+Tree + zstd/prefix compression (including HTTP contracts + depth-3 reachability) |
 | **Binary Portability** | `CGO_ENABLED=0` static binary | `CGO_ENABLED=0` static binary | Zero C toolchain / `libstdc++` / `glibc` coupling |
 | **Commit-Pinned Queries** | Fail-closed `ref` overlays | Fail-closed `ref` overlays | Query any historical git commit SHA without checkout |
 
+_Standalone `treedb-repo-mcp` arm refreshed on `treedb-repo-mcp@492a2ba` (`gomap@2ac34f512`, `host185` bare-metal NVMe)._
+
 ## TreeDB Inside Gortex: Pre- vs Post-Compacted Storage (`store_treedb` vs `store_sqlite`)
 
-Separately from standalone `treedb-repo-mcp`, embedding TreeDB directly behind Gortex's `store.Store` interface (`store_treedb` vs. `modernc.org/sqlite` in `snissn/gortex@4246d34b8`, Phase 2B pushdowns `5059b5ca6`, `host185` exclusive bare-metal lease, `bench/perf`) compares **pre-compacted** vs. **post-compacted** DB size (`SQLite VACUUM + WAL truncate` vs. `TreeDB CompactStorage`):
+Separately from standalone `treedb-repo-mcp`, embedding TreeDB directly behind Gortex's `store.Store` interface (`store_treedb` v2 key-elided edge codec + pointer-only `prefEdgeKind`/`prefEdgeUnres` + `OptionsForEmbedded` + `ValueLogBlockZSTD` + `LeafPackForce` in `snissn/gortex@203233beb`, `gomap@2ac34f512`, `host185` exclusive bare-metal lease, `bench/perf`) compares **pre-compacted** vs. **post-compacted** DB size (`SQLite VACUUM + WAL truncate` vs. `TreeDB CompactStorage`):
 
-| Corpus (Files · Nodes / Edges) | `store_sqlite` Pre → Post (`VACUUM` + WAL truncate) | `store_treedb` Pre → Post (`CompactStorage`) | Post-Compacted Storage Delta | End-to-End `bench/perf` Notes |
+| Corpus (Files · Nodes / Edges) | `store_sqlite` Pre → Post (`VACUUM` + WAL truncate) | `store_treedb` v2 Pre → Post (`CompactStorage`) | Post-Compacted Storage Delta | End-to-End `bench/perf` Notes |
 | --- | ---: | ---: | :---: | --- |
-| **`di/nestjs`** (`32f`, `251n / 587e`) | `3.12 MB → 1.70 MB` (`83 ms`) | `8.99 MB → 4.66 MB` (`608 ms`) | `4.00 MB` initial `index.db` chunk floor (`gomap#6368`; `< 0.7 MB` live data) | **TreeDB sweeps every latency metric:** `335 ms` vs `472 ms` cold-index, `3.8 ms` vs `7.6 ms` search p95, `0.53 ms` vs `5.6 ms` impact p95, `235 ms` vs `348 ms` incremental |
-| **`gin`** (`124f`, `9,313n / 55,840e`) | `237.79 MB → 51.57 MB` (`0.88 s`) | `126.35 MB → 23.61 MB` (`13.71 s`) | **2.18× smaller (`-54.2%`)** | Phase 2B cold-index **`8.49 s`** vs `7.86 s` SQLite (`3.05×` faster than Phase 2A) |
-| **`nestjs`** (`2,803f`, `44,147n / 211,494e`) | `468.15 MB → 311.41 MB` (`4.34 s`) | `547.35 MB → 124.28 MB` (`55.65 s`) | **2.51× smaller (`-60.1%`)** | Compacted TreeDB saves **`187.13 MB`** over post-`VACUUM` SQLite |
+| **`di/nestjs`** (`32f`, `251n / 587e`) | `3.0 MB → 1.6 MB` (`41.8 ms`) | `5.1 MB → 4.4 MB` (`462.8 ms`) | `index.db` floor cut `4.00 → 1.00 MB` (`gomap#6416`); `~3.4 MB` is 1 CommandWAL segment | **TreeDB sweeps latency:** `2.0 ms` vs `2.6 ms` search p95, **`0.19 ms` vs `0.90 ms` impact p95 (`4.7×` faster)**, `106.7 ms` vs `123.2 ms` incremental |
+| **`gin`** (`124f`, `9,313n / 55,840e`) | `269.8 MB → 47.8 MB` (`394.8 ms`) | `163.0 MB → 13.8 MB` (`1.65 s`) | **3.46× smaller (`-71.1%`)** | Cold-index **`3.49 s`** vs `3.73 s` SQLite (`2.43×` faster than prior `8.49 s`); compact **`8.31×` faster** than prior `13.71 s`; impact p95 **`5.9 ms` vs `7.0 ms`** |
+| **`nestjs`** (`2,803f`, `44,147n / 211,499e`) | `449.3 MB → 297.0 MB` (`1.86 s`) | **`62.8 MB → 56.0 MB`** (`3.55 s`) | **5.30× smaller (`-81.1%`)** | Pre-compacted TreeDB is **`7.15×` smaller** than SQLite (`62.8` vs `449.3 MB`); post-compacted saves **`241 MB`**; compact **`15.68×` faster** than prior `55.65 s` |
 
 > **Honest Caveats:**
-> - `CompactStorage` currently takes `13.71 s` (`gin`) / `55.65 s` (`nestjs`) versus SQLite `VACUUM` (`0.88 s` / `4.34 s`), tracked as a `snissn/gomap` compaction-speed optimization issue.
-> - `store_treedb` still stores JSON payloads with duplicated secondary index values, leaving further room to shrink both uncompacted and compacted footprints.
-> - On tiny repos (`di/nestjs`), TreeDB's `4.00 MB` initial `index.db` chunk floor (`snissn/gomap#6368`) dominates total file size despite `< 0.7 MB` of live data.
+> - On tiny repos (`di/nestjs`, `< 0.7 MB` live data), `index.db` is now `1.00 MB` (`gomap#6416`), with the remaining `~3.4 MB` coming from a single preallocated CommandWAL segment (shrinking `embeddedWALSegmentTargetBytes` from `4 MiB → 1 MiB` is tracked in `snissn/gomap`).
+> - On macOS (`darwin`), `leaf-generation-pack` currently skips packing (`snissn/gomap#6749`) because macOS lacks Linux's exact-FD `linkat(..., AT_EMPTY_PATH)` cross-parent primitive; Linux bare-metal hosts achieve the full `3.46×–5.30×` compacted footprint wins above.
 
 ## Architecture & Feature Comparison (Honest Trade-Offs)
 
