@@ -8,7 +8,7 @@ require (
 	github.com/goccy/go-json v0.12.0
 	github.com/odvcencio/gotreesitter v0.58.0
 	github.com/snissn/compress v1.20.5-snissn.1
-	github.com/snissn/gomap v0.6.2-0.20261206211214-8926faf7b4c5
+	github.com/snissn/gomap v0.6.2-0.20261207011659-e8e38cd9b2cb
 	github.com/zeebo/xxh3 v1.1.0
 	golang.org/x/sys v0.41.0
 )
@@ -16,6 +16,7 @@ require (
 require (
 	github.com/axiomhq/simd-go v0.0.0-20260109224133-a87ae27ede09 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/klauspost/compress v1.18.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.10 // indirect
 	github.com/snissn/go-crc32-asm v0.0.0-20261024205709-cf438531a0f2 // indirect
 	github.com/snissn/lz4/v4 v4.1.36-snissn.1 // indirect

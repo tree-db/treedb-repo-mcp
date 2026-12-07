@@ -472,7 +472,7 @@ func TestHTTPRangeReaderAt_DiskCachePersistence(t *testing.T) {
 	if rangeReqs.Load() == 0 {
 		t.Fatal("expected HTTP Range requests from cold reader 1")
 	}
-	wantDiskBytes := int64(len(payload) + 4*diskBlockTrailerBytes)
+	wantDiskBytes := int64(len(payload) + 4*diskBlockHeaderBytes)
 	if dc1.Bytes() != wantDiskBytes {
 		t.Fatalf("expected disk cache bytes %d, got %d", wantDiskBytes, dc1.Bytes())
 	}
@@ -530,7 +530,7 @@ func TestDiskRangeBlockCache_EvictionAndDisable(t *testing.T) {
 	}
 
 	const blockSize = 8 << 10
-	const entrySize = blockSize + diskBlockTrailerBytes
+	const entrySize = blockSize + diskBlockHeaderBytes
 	const capBytes = 3 * entrySize
 	dc := NewDiskRangeBlockCache(dir, capBytes)
 	segHash := diskCacheSegHash("seg-evict", 8*blockSize, blockSize)
@@ -571,7 +571,7 @@ func TestDiskRangeBlockCache_EvictionAndDisable(t *testing.T) {
 func TestDiskRangeBlockCache_SharedDirMultiHandleAccounting(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), rangeDiskBlocksDirName)
 	const blkSize = 8
-	const entrySize = blkSize + diskBlockTrailerBytes
+	const entrySize = blkSize + diskBlockHeaderBytes
 	const budget = 3 * entrySize
 	dc1 := NewDiskRangeBlockCache(dir, budget)
 	dc2 := NewDiskRangeBlockCache(dir, budget)
@@ -627,7 +627,7 @@ func TestDiskRangeBlockCache_SharedDirMultiHandleAccounting(t *testing.T) {
 func TestDiskRangeBlockCache_ReopenWithSmallerBudgetEnforcesCap(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), rangeDiskBlocksDirName)
 	const blkSize = 8
-	const entrySize = blkSize + diskBlockTrailerBytes
+	const entrySize = blkSize + diskBlockHeaderBytes
 	dc1 := NewDiskRangeBlockCache(dir, 8*entrySize)
 	segHash := diskCacheSegHash("seg-shrink", 64, blkSize)
 
@@ -662,6 +662,70 @@ func TestDiskRangeBlockCache_ReopenWithSmallerBudgetEnforcesCap(t *testing.T) {
 	}
 	if gotBytes := dc2.Bytes(); gotBytes != entrySize {
 		t.Fatalf("expected exact %d bytes on disk after read, got %d", entrySize, gotBytes)
+	}
+}
+
+func TestDiskRangeBlockCache_UpgradeReclaimsLegacyBlkFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), rangeDiskBlocksDirName)
+	legacySegDir := filepath.Join(dir, "0123456789abcdef01234567")
+	if err := os.MkdirAll(legacySegDir, 0o755); err != nil {
+		t.Fatalf("mkdir legacy seg dir: %v", err)
+	}
+	const blockSize = 4 << 10
+	legacyPayload := bytes.Repeat([]byte("L"), blockSize+4)
+	legacy0 := filepath.Join(legacySegDir, "0.blk")
+	legacy1 := filepath.Join(legacySegDir, "1.blk")
+	if err := os.WriteFile(legacy0, legacyPayload, 0o644); err != nil {
+		t.Fatalf("write legacy 0.blk: %v", err)
+	}
+	if err := os.WriteFile(legacy1, legacyPayload, 0o644); err != nil {
+		t.Fatalf("write legacy 1.blk: %v", err)
+	}
+
+	// Reopening an existing cache directory with a smaller budget must immediately
+	// reclaim legacy .blk files and prune the empty legacy subdirectory.
+	const capBytes = blockSize + diskBlockHeaderBytes
+	dc := NewDiskRangeBlockCache(dir, capBytes)
+	if dc == nil {
+		t.Fatal("expected non-nil DiskRangeBlockCache")
+	}
+	if got := dc.Bytes(); got != 0 {
+		t.Fatalf("expected legacy .blk files to be reclaimed on open, got %d bytes", got)
+	}
+	if _, err := os.Stat(legacy0); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy 0.blk to be removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(legacySegDir); !os.IsNotExist(err) {
+		t.Fatalf("expected empty legacy seg dir to be pruned, stat err=%v", err)
+	}
+
+	// If a legacy .blk file appears later, Bytes() accounts for it and Put() reclaims it
+	// so total on-disk bytes strictly stay within capBytes.
+	if err := os.MkdirAll(legacySegDir, 0o755); err != nil {
+		t.Fatalf("re-mkdir legacy seg dir: %v", err)
+	}
+	if err := os.WriteFile(legacy0, legacyPayload, 0o644); err != nil {
+		t.Fatalf("re-write legacy 0.blk: %v", err)
+	}
+	if got := dc.Bytes(); got != int64(len(legacyPayload)) {
+		t.Fatalf("expected Bytes() to account for legacy .blk (%d), got %d", len(legacyPayload), got)
+	}
+	segHash := diskCacheSegHash("seg-upgrade", 2*blockSize, blockSize)
+	if err := dc.Put(segHash, 0, bytes.Repeat([]byte("N"), blockSize)); err != nil {
+		t.Fatalf("Put after legacy .blk: %v", err)
+	}
+	if got := dc.Bytes(); got != capBytes {
+		t.Fatalf("expected disk bytes == %d after Put reclaimed legacy .blk, got %d", capBytes, got)
+	}
+	if _, err := os.Stat(legacy0); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy 0.blk to be removed during Put eviction, stat err=%v", err)
+	}
+	if _, err := os.Stat(legacySegDir); !os.IsNotExist(err) {
+		t.Fatalf("expected empty legacy seg dir to be pruned during Put eviction, stat err=%v", err)
+	}
+	got, ok := dc.Get(segHash, 0, blockSize)
+	if !ok || len(got) != blockSize || got[0] != 'N' {
+		t.Fatalf("expected newly cached .bin block to remain readable, ok=%v len=%d", ok, len(got))
 	}
 }
 
@@ -800,7 +864,154 @@ func TestHTTPRangeReaderAt_DiskCacheCorruptedBlockSelfHeals(t *testing.T) {
 	}
 	st4 := rr4.Stats()
 	if st4.DiskCacheHits != 0 || st4.Requests != 1 || rangeReqs.Load() != 1 {
-		t.Fatalf("expected 0 disk hits and 1 HTTP refetch on bit-flipped block, got stats=%+v server=%d", st4, rangeReqs.Load())
+		t.Fatalf("expected 0 disk hits and 1 HTTP refetch on bit-flipped header, got stats=%+v server=%d", st4, rangeReqs.Load())
+	}
+	_ = rr4.Close()
+
+	// Payload bit-flip (valid TDB1 magic, invalid CRC32C) must also be detected, removed, and self-healed.
+	rawBlk, err = os.ReadFile(blkPath)
+	if err != nil {
+		t.Fatalf("ReadFile(.bin): %v", err)
+	}
+	if len(rawBlk) != blockSize+diskBlockHeaderBytes || string(rawBlk[:4]) != "TDB1" {
+		t.Fatalf("unexpected objstore disk block format: len=%d magic=%q", len(rawBlk), string(rawBlk[:4]))
+	}
+	rawBlk[len(rawBlk)-1] ^= 0xFF
+	if err := os.WriteFile(blkPath, rawBlk, 0o644); err != nil {
+		t.Fatalf("write payload-corrupted .bin: %v", err)
+	}
+	rangeReqs.Store(0)
+	rr5, err := NewHTTPRangeReaderAt(HTTPRangeReaderOptions{
+		URL:        segURL,
+		Size:       int64(len(payload)),
+		BlockSize:  blockSize,
+		DiskCache:  dc,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPRangeReaderAt(5): %v", err)
+	}
+	defer rr5.Close()
+	got5 := make([]byte, blockSize)
+	if n, err := rr5.ReadAt(got5, 0); err != nil || n != blockSize || !bytes.Equal(got5, payload[:blockSize]) {
+		t.Fatalf("rr5.ReadAt after payload bit-flip failed: n=%d err=%v", n, err)
+	}
+	st5 := rr5.Stats()
+	if st5.DiskCacheHits != 0 || st5.Requests != 1 || rangeReqs.Load() != 1 {
+		t.Fatalf("expected 0 disk hits and 1 HTTP refetch on CRC32C payload mismatch, got stats=%+v server=%d", st5, rangeReqs.Load())
+	}
+}
+
+func TestObjstoreDelegation_SharedCacheAndAggregateRangeStats(t *testing.T) {
+	const blockSize = 8 << 10
+	segA := bytes.Repeat([]byte("A"), 2*blockSize)
+	segB := bytes.Repeat([]byte("B"), 2*blockSize)
+
+	var reqsA, reqsB atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/a.log":
+			reqsA.Add(1)
+			serveRangeBytes(w, r, segA)
+		case "/b.log":
+			reqsB.Add(1)
+			serveRangeBytes(w, r, segB)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	shared := NewSharedRangeBlockCache(4 * blockSize)
+	diskDir := filepath.Join(t.TempDir(), rangeDiskBlocksDirName)
+	dc := NewDiskRangeBlockCache(diskDir, 1<<20)
+
+	rrA1, err := NewHTTPRangeReaderAt(HTTPRangeReaderOptions{
+		URL:          srv.URL + "/a.log",
+		Size:         int64(len(segA)),
+		BlockSize:    blockSize,
+		SharedCache:  shared,
+		DiskCache:    dc,
+		DiskCacheKey: "treedb/value_vlog/value-000001.log\x00" + strings.Repeat("a", 64),
+		HTTPClient:   srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPRangeReaderAt(A1): %v", err)
+	}
+	defer rrA1.Close()
+
+	rrA2, err := NewHTTPRangeReaderAt(HTTPRangeReaderOptions{
+		URL:          srv.URL + "/a.log",
+		Size:         int64(len(segA)),
+		BlockSize:    blockSize,
+		SharedCache:  shared,
+		DiskCache:    dc,
+		DiskCacheKey: "treedb/value_vlog/value-000001.log\x00" + strings.Repeat("a", 64),
+		HTTPClient:   srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPRangeReaderAt(A2): %v", err)
+	}
+	defer rrA2.Close()
+
+	rrB, err := NewHTTPRangeReaderAt(HTTPRangeReaderOptions{
+		URL:          srv.URL + "/b.log",
+		Size:         int64(len(segB)),
+		BlockSize:    blockSize,
+		SharedCache:  shared,
+		DiskCache:    dc,
+		DiskCacheKey: "treedb/value_vlog/value-000002.log\x00" + strings.Repeat("b", 64),
+		HTTPClient:   srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPRangeReaderAt(B): %v", err)
+	}
+	defer rrB.Close()
+
+	buf := make([]byte, blockSize)
+	if _, err := rrA1.ReadAt(buf, 0); err != nil || !bytes.Equal(buf, segA[:blockSize]) {
+		t.Fatalf("rrA1.ReadAt: %v", err)
+	}
+	// rrA2 shares the same content-addressed objstore.SharedRangeBlockCache key -> RAM hit, 0 HTTP requests!
+	if _, err := rrA2.ReadAt(buf, 0); err != nil || !bytes.Equal(buf, segA[:blockSize]) {
+		t.Fatalf("rrA2.ReadAt: %v", err)
+	}
+	if reqsA.Load() != 1 {
+		t.Fatalf("expected 1 HTTP request for shared segment A, got %d", reqsA.Load())
+	}
+	if _, err := rrB.ReadAt(buf, 0); err != nil || !bytes.Equal(buf, segB[:blockSize]) {
+		t.Fatalf("rrB.ReadAt: %v", err)
+	}
+	if reqsB.Load() != 1 {
+		t.Fatalf("expected 1 HTTP request for segment B, got %d", reqsB.Load())
+	}
+
+	// Fresh reader with empty RAM cache against segment B should hit DiskRangeBlockCache.
+	rrBDisk, err := NewHTTPRangeReaderAt(HTTPRangeReaderOptions{
+		URL:          srv.URL + "/b.log",
+		Size:         int64(len(segB)),
+		BlockSize:    blockSize,
+		DiskCache:    dc,
+		DiskCacheKey: "treedb/value_vlog/value-000002.log\x00" + strings.Repeat("b", 64),
+		HTTPClient:   srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPRangeReaderAt(BDisk): %v", err)
+	}
+	defer rrBDisk.Close()
+	if _, err := rrBDisk.ReadAt(buf, 0); err != nil || !bytes.Equal(buf, segB[:blockSize]) {
+		t.Fatalf("rrBDisk.ReadAt: %v", err)
+	}
+
+	res := FetchRemoteRangeResult{
+		RangeReaders:     []*HTTPRangeReaderAt{rrA1, rrA2, rrB, rrBDisk},
+		SharedBlockCache: shared,
+		DiskBlockCache:   dc,
+	}
+	agg := res.AggregateRangeStats()
+	if agg.Requests != 2 || agg.BytesFetched != 2*blockSize || agg.CacheHits != 1 || agg.DiskCacheHits != 1 || agg.CacheMisses != 2 {
+		t.Fatalf("AggregateRangeStats mismatch: got %+v, want Requests=2 BytesFetched=%d CacheHits=1 DiskCacheHits=1 CacheMisses=2",
+			agg, 2*blockSize)
 	}
 }
 
