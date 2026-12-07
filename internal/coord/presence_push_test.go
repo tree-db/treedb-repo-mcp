@@ -6,6 +6,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
 func TestPushBrokerLiveDeliveryAndWait(t *testing.T) {
@@ -846,5 +849,238 @@ func TestRebindDrainsBufferedMessagesAndFiltersPoppedStaleMail(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for agent-b live message")
+	}
+}
+
+func TestNormalizePresenceTokens(t *testing.T) {
+	tests := []struct {
+		name         string
+		inInput      int64
+		inCacheRead  int64
+		inOutput     int64
+		inTotal      int64
+		wantInput    int64
+		wantUncached int64
+		wantTotal    int64
+		wantPct      float64
+	}{
+		{
+			name:         "disjoint AGY agy-09647585 shape",
+			inInput:      23_400_000,
+			inCacheRead:  871_400_000,
+			inOutput:     2_300_000,
+			inTotal:      25_700_000,
+			wantInput:    894_800_000,
+			wantUncached: 23_400_000,
+			wantTotal:    897_100_000,
+			wantPct:      97.4,
+		},
+		{
+			name:         "inclusive Codex/Claude hook shape",
+			inInput:      50_000,
+			inCacheRead:  37_000,
+			inOutput:     600,
+			inTotal:      0,
+			wantInput:    50_000,
+			wantUncached: 13_000,
+			wantTotal:    50_600,
+			wantPct:      74.0,
+		},
+		{
+			name:         "zero uncached (100% cache hit)",
+			inInput:      50_000,
+			inCacheRead:  50_000,
+			inOutput:     200,
+			inTotal:      0,
+			wantInput:    50_000,
+			wantUncached: 0,
+			wantTotal:    50_200,
+			wantPct:      100.0,
+		},
+		{
+			name:         "zero input tokens",
+			inInput:      0,
+			inCacheRead:  0,
+			inOutput:     150,
+			inTotal:      0,
+			wantInput:    0,
+			wantUncached: 0,
+			wantTotal:    150,
+			wantPct:      0,
+		},
+		{
+			name:         "negative inputs clamped to zero",
+			inInput:      -100,
+			inCacheRead:  -50,
+			inOutput:     -20,
+			inTotal:      -10,
+			wantInput:    0,
+			wantUncached: 0,
+			wantTotal:    0,
+			wantPct:      0,
+		},
+		{
+			name:         "preserves explicit higher inTotal",
+			inInput:      10_000,
+			inCacheRead:  7_500,
+			inOutput:     500,
+			inTotal:      12_000,
+			wantInput:    10_000,
+			wantUncached: 2_500,
+			wantTotal:    12_000,
+			wantPct:      75.0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotInput, gotUncached, gotTotal, gotPct := normalizePresenceTokens(tc.inInput, tc.inCacheRead, tc.inOutput, tc.inTotal)
+			if gotInput != tc.wantInput || gotUncached != tc.wantUncached || gotTotal != tc.wantTotal || gotPct != tc.wantPct {
+				t.Fatalf("normalizePresenceTokens(%d, %d, %d, %d) = (%d, %d, %d, %.1f), want (%d, %d, %d, %.1f)",
+					tc.inInput, tc.inCacheRead, tc.inOutput, tc.inTotal,
+					gotInput, gotUncached, gotTotal, gotPct,
+					tc.wantInput, tc.wantUncached, tc.wantTotal, tc.wantPct)
+			}
+		})
+	}
+}
+
+func TestPresenceTokenNormalization_LiveAndLegacyPersisted(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+
+	ctx := context.Background()
+
+	// 1. Live heartbeat with disjoint AGY token counts (cache_read > input_total).
+	rec, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:          "agy-live-disjoint",
+		SessionID:        "sess-live-disjoint",
+		Client:           "agy",
+		Status:           "working",
+		TokenInputTotal:  23_400_000,
+		TokenCacheRead:   871_400_000,
+		TokenOutputTotal: 2_300_000,
+	})
+	if err != nil {
+		t.Fatalf("TouchPresence(live): %v", err)
+	}
+	if rec.TokenInputTotal != 894_800_000 || rec.TokenTotal != 897_100_000 || rec.TokenCacheHitPct != 97.4 {
+		t.Fatalf("unexpected normalized live record: input=%d total=%d pct=%.1f", rec.TokenInputTotal, rec.TokenTotal, rec.TokenCacheHitPct)
+	}
+
+	// 2. Legacy persisted TreeDB row with disjoint counts and false 100.0% cache hit rate.
+	now := time.Now().UTC()
+	legacy := AgentPresenceRecord{
+		AgentID:          "agy-legacy-persisted",
+		AgentLower:       "agy-legacy-persisted",
+		SessionID:        "sess-legacy-persisted",
+		SessionLower:     "sess-legacy-persisted",
+		Client:           "agy",
+		Status:           "working",
+		FirstSeenAt:      now.Unix(),
+		FirstSeenISO:     now.Format(time.RFC3339),
+		LastSeenAt:       now.Unix(),
+		LastSeenISO:      now.Format(time.RFC3339),
+		TokenInputTotal:  23_400_000,
+		TokenCacheRead:   871_400_000,
+		TokenOutputTotal: 2_300_000,
+		TokenTotal:       25_700_000,
+		TokenCacheHitPct: 100.0,
+	}
+	raw, err := jsoncodec.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("marshal legacy record: %v", err)
+	}
+	svc.mu.Lock()
+	_, err = doccodec.UpsertJSON(svc.presenceCol, []byte(legacy.AgentLower), raw)
+	svc.mu.Unlock()
+	if err != nil {
+		t.Fatalf("UpsertJSON(legacy): %v", err)
+	}
+
+	// 3. Normal inclusive Codex/Claude heartbeat remains unchanged.
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:          "codex-inclusive",
+		SessionID:        "sess-codex-inclusive",
+		Client:           "codex",
+		Status:           "working",
+		TokenInputTotal:  50_000,
+		TokenCacheRead:   37_000,
+		TokenOutputTotal: 600,
+	}); err != nil {
+		t.Fatalf("TouchPresence(codex): %v", err)
+	}
+
+	agents, summary := svc.ListActiveAgents(ctx, ActiveAgentsOptions{})
+	byID := make(map[string]AgentSummary, len(agents))
+	for _, a := range agents {
+		byID[a.AgentID] = a
+	}
+
+	for _, id := range []string{"agy-live-disjoint", "agy-legacy-persisted"} {
+		a, ok := byID[id]
+		if !ok {
+			t.Fatalf("missing agent %s in ListActiveAgents", id)
+		}
+		if a.TokenInputTotal != 894_800_000 || a.TokenUncachedInput != 23_400_000 || a.TokenCacheRead != 871_400_000 || a.TokenTotal != 897_100_000 || a.TokenCacheHitPct != 97.4 {
+			t.Fatalf("agent %s unexpected tokens: input=%d uncached=%d cache_read=%d total=%d pct=%.1f",
+				id, a.TokenInputTotal, a.TokenUncachedInput, a.TokenCacheRead, a.TokenTotal, a.TokenCacheHitPct)
+		}
+	}
+
+	codex, ok := byID["codex-inclusive"]
+	if !ok {
+		t.Fatalf("missing codex-inclusive in ListActiveAgents")
+	}
+	if codex.TokenInputTotal != 50_000 || codex.TokenUncachedInput != 13_000 || codex.TokenCacheRead != 37_000 || codex.TokenTotal != 50_600 || codex.TokenCacheHitPct != 74.0 {
+		t.Fatalf("codex-inclusive unexpected tokens: input=%d uncached=%d cache_read=%d total=%d pct=%.1f",
+			codex.TokenInputTotal, codex.TokenUncachedInput, codex.TokenCacheRead, codex.TokenTotal, codex.TokenCacheHitPct)
+	}
+
+	wantSumUncached := int64(23_400_000 + 23_400_000 + 13_000)
+	if summary.TokenUncachedInput != wantSumUncached {
+		t.Fatalf("summary.TokenUncachedInput = %d, want %d", summary.TokenUncachedInput, wantSumUncached)
+	}
+}
+
+func TestCoalesceAgentsBySession_PreservesTokenUncachedInput(t *testing.T) {
+	sessID := "11111111-2222-3333-4444-555555555555"
+	now := time.Now().UTC().Unix()
+	agents := map[string]*AgentSummary{
+		"agy-11111111": {
+			AgentID:            "agy-11111111",
+			SessionID:          sessID,
+			Status:             "working",
+			LastSeenAt:         now - 5,
+			TokenInputTotal:    894_800_000,
+			TokenUncachedInput: 23_400_000,
+			TokenCacheRead:     871_400_000,
+			TokenOutputTotal:   2_300_000,
+			TokenTotal:         897_100_000,
+			TokenCacheHitPct:   97.4,
+		},
+		"coord-worker": {
+			AgentID:            "coord-worker",
+			SessionID:          sessID,
+			Status:             "working",
+			LastSeenAt:         now,
+			TokenInputTotal:    100_000,
+			TokenUncachedInput: 10_000,
+			TokenCacheRead:     90_000,
+			TokenOutputTotal:   500,
+			TokenTotal:         100_500,
+			TokenCacheHitPct:   90.0,
+		},
+	}
+
+	coalesced := coalesceAgentsBySession(agents)
+	if len(coalesced) != 1 {
+		t.Fatalf("expected 1 coalesced agent, got %d", len(coalesced))
+	}
+	got := coalesced[0]
+	if got.TokenInputTotal != 894_800_000 || got.TokenUncachedInput != 23_400_000 || got.TokenCacheRead != 871_400_000 || got.TokenTotal != 897_100_000 || got.TokenCacheHitPct != 97.4 {
+		t.Fatalf("coalesced agent lost token fields: input=%d uncached=%d cache_read=%d total=%d pct=%.1f",
+			got.TokenInputTotal, got.TokenUncachedInput, got.TokenCacheRead, got.TokenTotal, got.TokenCacheHitPct)
 	}
 }

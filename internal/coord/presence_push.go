@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -184,6 +185,7 @@ type AgentSummary struct {
 	TurnCount               int            `json:"turn_count"`
 	CallCount               int64          `json:"call_count"`
 	TokenInputTotal         int64          `json:"token_input_total,omitempty"`
+	TokenUncachedInput      int64          `json:"token_uncached_input,omitempty"`
 	TokenCacheRead          int64          `json:"token_cache_read,omitempty"`
 	TokenCacheWrite         int64          `json:"token_cache_write,omitempty"`
 	TokenOutputTotal        int64          `json:"token_output_total,omitempty"`
@@ -223,6 +225,7 @@ type AgentListSummary struct {
 	DoneCount          int     `json:"done_count,omitempty"`
 	FollowUpsCount     int     `json:"follow_ups_count,omitempty"`
 	TokenInputTotal    int64   `json:"token_input_total,omitempty"`
+	TokenUncachedInput int64   `json:"token_uncached_input,omitempty"`
 	TokenCacheRead     int64   `json:"token_cache_read,omitempty"`
 	TokenCacheWrite    int64   `json:"token_cache_write,omitempty"`
 	TokenOutputTotal   int64   `json:"token_output_total,omitempty"`
@@ -1839,20 +1842,14 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 		if in.TokenOutputTotal >= 0 {
 			rec.TokenOutputTotal = in.TokenOutputTotal
 		}
-		if in.TokenTotal > 0 {
-			rec.TokenTotal = in.TokenTotal
-		} else {
-			rec.TokenTotal = rec.TokenInputTotal + rec.TokenOutputTotal
+		inTotal := in.TokenTotal
+		if inTotal < 0 {
+			inTotal = 0
 		}
-		if rec.TokenInputTotal > 0 {
-			pct := float64(rec.TokenCacheRead) * 100.0 / float64(rec.TokenInputTotal)
-			if pct > 100.0 {
-				pct = 100.0
-			}
-			rec.TokenCacheHitPct = float64(int(pct*10+0.5)) / 10.0
-		} else {
-			rec.TokenCacheHitPct = 0
-		}
+		normInput, _, normTotal, normPct := normalizePresenceTokens(rec.TokenInputTotal, rec.TokenCacheRead, rec.TokenOutputTotal, inTotal)
+		rec.TokenInputTotal = normInput
+		rec.TokenTotal = normTotal
+		rec.TokenCacheHitPct = normPct
 	}
 	if in.LLMCalls > 0 {
 		rec.LLMCalls = in.LLMCalls
@@ -2664,12 +2661,14 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		a.LastTool = rec.LastTool
 		a.CallCount = rec.CallCount
 		a.TurnCount = int(rec.TurnCount)
-		a.TokenInputTotal = rec.TokenInputTotal
-		a.TokenCacheRead = rec.TokenCacheRead
-		a.TokenCacheWrite = rec.TokenCacheWrite
-		a.TokenOutputTotal = rec.TokenOutputTotal
-		a.TokenTotal = rec.TokenTotal
-		a.TokenCacheHitPct = rec.TokenCacheHitPct
+		normInput, normUncached, normTotal, normPct := normalizePresenceTokens(rec.TokenInputTotal, rec.TokenCacheRead, rec.TokenOutputTotal, rec.TokenTotal)
+		a.TokenInputTotal = normInput
+		a.TokenUncachedInput = normUncached
+		a.TokenCacheRead = max(int64(0), rec.TokenCacheRead)
+		a.TokenCacheWrite = max(int64(0), rec.TokenCacheWrite)
+		a.TokenOutputTotal = max(int64(0), rec.TokenOutputTotal)
+		a.TokenTotal = normTotal
+		a.TokenCacheHitPct = normPct
 		a.LLMCalls = rec.LLMCalls
 		a.LLMCacheHits = rec.LLMCacheHits
 		a.LLMCacheHitPct = rec.LLMCacheHitPct
@@ -2749,13 +2748,15 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			if rec.LastTool != "" {
 				a.LastTool = rec.LastTool
 			}
-			if rec.TokenTotal > 0 || rec.TokenInputTotal > 0 {
-				a.TokenInputTotal = rec.TokenInputTotal
-				a.TokenCacheRead = rec.TokenCacheRead
-				a.TokenCacheWrite = rec.TokenCacheWrite
-				a.TokenOutputTotal = rec.TokenOutputTotal
-				a.TokenTotal = rec.TokenTotal
-				a.TokenCacheHitPct = rec.TokenCacheHitPct
+			if rec.TokenTotal > 0 || rec.TokenInputTotal > 0 || rec.TokenCacheRead > 0 || rec.TokenCacheWrite > 0 || rec.TokenOutputTotal > 0 {
+				normInput, normUncached, normTotal, normPct := normalizePresenceTokens(rec.TokenInputTotal, rec.TokenCacheRead, rec.TokenOutputTotal, rec.TokenTotal)
+				a.TokenInputTotal = normInput
+				a.TokenUncachedInput = normUncached
+				a.TokenCacheRead = max(int64(0), rec.TokenCacheRead)
+				a.TokenCacheWrite = max(int64(0), rec.TokenCacheWrite)
+				a.TokenOutputTotal = max(int64(0), rec.TokenOutputTotal)
+				a.TokenTotal = normTotal
+				a.TokenCacheHitPct = normPct
 			}
 			if rec.LLMCalls > 0 {
 				a.LLMCalls = rec.LLMCalls
@@ -3099,6 +3100,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 
 		summary.TotalCount++
 		summary.TokenInputTotal += a.TokenInputTotal
+		summary.TokenUncachedInput += a.TokenUncachedInput
 		summary.TokenCacheRead += a.TokenCacheRead
 		summary.TokenCacheWrite += a.TokenCacheWrite
 		summary.TokenOutputTotal += a.TokenOutputTotal
@@ -3164,11 +3166,11 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		out = append(out, *a)
 	}
 	if summary.TokenInputTotal > 0 {
-		pct := float64(summary.TokenCacheRead) * 100.0 / float64(summary.TokenInputTotal)
+		pct := math.Round(float64(summary.TokenCacheRead)*1000.0/float64(summary.TokenInputTotal)) / 10.0
 		if pct > 100.0 {
 			pct = 100.0
 		}
-		summary.TokenCacheHitPct = float64(int(pct*10+0.5)) / 10.0
+		summary.TokenCacheHitPct = pct
 	}
 	if summary.LLMCalls > 0 {
 		hits := summary.LLMCacheHits
@@ -3213,6 +3215,49 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		out = []AgentSummary{}
 	}
 	return out, summary
+}
+
+// normalizePresenceTokens normalizes agent presence token counters and derives
+// uncached input, total tokens, and prompt cache hit percentage.
+//
+// Some tailers (and legacy persisted records) report disjoint uncached input
+// tokens in inInput while reporting cached input tokens in inCacheRead
+// (causing inCacheRead > inInput). When inCacheRead > inInput, inInput is
+// treated as uncached input and combined with inCacheRead so total input is
+// inInput + inCacheRead instead of falsely clamping cache hit rate to 100.0%.
+func normalizePresenceTokens(inInput, inCacheRead, inOutput, inTotal int64) (inputTotal, uncachedInput, total int64, cacheHitPct float64) {
+	if inInput < 0 {
+		inInput = 0
+	}
+	if inCacheRead < 0 {
+		inCacheRead = 0
+	}
+	if inOutput < 0 {
+		inOutput = 0
+	}
+	if inTotal < 0 {
+		inTotal = 0
+	}
+	if inCacheRead > inInput {
+		inputTotal = inInput + inCacheRead
+	} else {
+		inputTotal = inInput
+	}
+	if inputTotal > inCacheRead {
+		uncachedInput = inputTotal - inCacheRead
+	}
+	total = inputTotal + inOutput
+	if inTotal > total {
+		total = inTotal
+	}
+	if inputTotal > 0 {
+		pct := math.Round(float64(inCacheRead)*1000.0/float64(inputTotal)) / 10.0
+		if pct > 100.0 {
+			pct = 100.0
+		}
+		cacheHitPct = pct
+	}
+	return inputTotal, uncachedInput, total, cacheHitPct
 }
 
 func computeActivityState(a *AgentSummary) string {

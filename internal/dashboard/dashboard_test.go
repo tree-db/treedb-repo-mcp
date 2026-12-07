@@ -1472,6 +1472,9 @@ func TestDashboardBrandAssetsAndThemeSwitcher(t *testing.T) {
 		`Tree<span class="brand-db">DB</span>`,
 		`ptFull.innerHTML = 'Tree<span class="brand-db">DB</span> Multi-Repo MCP — Owner Dashboard'`,
 		`ptFull.innerHTML = 'Tree<span class="brand-db">DB</span> Memory &amp; Coordination — Owner Dashboard'`,
+		`data-field="cache-hit-pct"`,
+		`data-field="token-breakdown"`,
+		`cached / ${fmtTokens(uncachedTok)} uncached`,
 	} {
 		if !strings.Contains(html, marker) {
 			t.Fatalf("expected %q in /dashboard HTML", marker)

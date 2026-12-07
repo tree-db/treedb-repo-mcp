@@ -292,6 +292,7 @@ func coalesceAgentsBySession(byAgent map[string]*AgentSummary) []*AgentSummary {
 			// so summing would double-count!).
 			if m.TokenTotal > merged.TokenTotal || (m.TokenTotal == merged.TokenTotal && m.TokenInputTotal > merged.TokenInputTotal) {
 				merged.TokenInputTotal = m.TokenInputTotal
+				merged.TokenUncachedInput = m.TokenUncachedInput
 				merged.TokenCacheRead = m.TokenCacheRead
 				merged.TokenCacheWrite = m.TokenCacheWrite
 				merged.TokenOutputTotal = m.TokenOutputTotal

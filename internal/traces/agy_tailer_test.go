@@ -498,8 +498,8 @@ func TestAGYTailer_CumulativePresenceTokensAcrossScansAndRestart(t *testing.T) {
 	}
 	hb1 := heartbeats[0]
 	mu.Unlock()
-	if got := hb1["token_input_total"]; got != float64(1000) {
-		t.Fatalf("hb1 token_input_total = %v, want 1000", got)
+	if got := hb1["token_input_total"]; got != float64(1400) {
+		t.Fatalf("hb1 token_input_total = %v, want 1400 (1000 uncached + 400 cache_read)", got)
 	}
 	if got := hb1["token_output_total"]; got != float64(200) {
 		t.Fatalf("hb1 token_output_total = %v, want 200", got)
@@ -539,8 +539,8 @@ func TestAGYTailer_CumulativePresenceTokensAcrossScansAndRestart(t *testing.T) {
 	}
 	hb2 := heartbeats[1]
 	mu.Unlock()
-	if got := hb2["token_input_total"]; got != float64(1100) {
-		t.Fatalf("hb2 token_input_total = %v, want cumulative 1100", got)
+	if got := hb2["token_input_total"]; got != float64(1525) {
+		t.Fatalf("hb2 token_input_total = %v, want cumulative 1525 (1100 uncached + 425 cache_read)", got)
 	}
 	if got := hb2["token_output_total"]; got != float64(250) {
 		t.Fatalf("hb2 token_output_total = %v, want cumulative 250", got)
@@ -571,14 +571,99 @@ func TestAGYTailer_CumulativePresenceTokensAcrossScansAndRestart(t *testing.T) {
 	}
 	hb3 := heartbeats[2]
 	mu.Unlock()
-	if got := hb3["token_input_total"]; got != float64(40) {
-		t.Fatalf("hb3 token_input_total after rotation = %v, want reset 40", got)
+	if got := hb3["token_input_total"]; got != float64(45) {
+		t.Fatalf("hb3 token_input_total after rotation = %v, want reset 45 (40 uncached + 5 cache_read)", got)
 	}
 	if got := hb3["token_output_total"]; got != float64(10) {
 		t.Fatalf("hb3 token_output_total after rotation = %v, want reset 10", got)
 	}
 	if got := hb3["token_cache_read"]; got != float64(5) {
 		t.Fatalf("hb3 token_cache_read after rotation = %v, want reset 5", got)
+	}
+}
+
+func TestAGYTailer_PresenceHeartbeatDisjointInputLessThanCacheRead(t *testing.T) {
+	t.Parallel()
+
+	brainDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "cursors.json")
+	convID := "33333333-4444-5555-6666-777777777777"
+	logDir := filepath.Join(brainDir, convID, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	transcriptPath := filepath.Join(logDir, "transcript.jsonl")
+
+	var (
+		mu         sync.Mutex
+		heartbeats []map[string]any
+		traceReqs  [][]byte
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch r.URL.Path {
+		case "/api/agents/heartbeat":
+			var m map[string]any
+			if err := json.Unmarshal(body, &m); err == nil {
+				mu.Lock()
+				heartbeats = append(heartbeats, m)
+				mu.Unlock()
+			}
+		case "/v1/traces":
+			mu.Lock()
+			traceReqs = append(traceReqs, append([]byte(nil), body...))
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	// Typical AGY turn where uncached input_tokens (2294) << cache_read_tokens (499093).
+	line := `{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-07T10:00:00Z","model":"gemini-4-neon-high","input_tokens":2294,"output_tokens":687,"cache_read_tokens":499093,"content":"Cached reply"}` + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tailer, err := NewAGYTailer(AGYTailerOptions{
+		BrainDir:   brainDir,
+		Endpoint:   srv.URL,
+		CursorFile: cursorFile,
+	})
+	if err != nil {
+		t.Fatalf("NewAGYTailer: %v", err)
+	}
+	if _, err := tailer.ScanOnce(context.Background()); err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(heartbeats) != 1 {
+		t.Fatalf("expected 1 heartbeat, got %d", len(heartbeats))
+	}
+	hb := heartbeats[0]
+	if got := hb["token_input_total"]; got != float64(501387) {
+		t.Fatalf("token_input_total = %v, want 501387 (2294 + 499093)", got)
+	}
+	if got := hb["token_cache_read"]; got != float64(499093) {
+		t.Fatalf("token_cache_read = %v, want 499093", got)
+	}
+	if got := hb["token_output_total"]; got != float64(687) {
+		t.Fatalf("token_output_total = %v, want 687", got)
+	}
+
+	// Verify OTLP span attributes remain disjoint (uncached input_tokens=2294)
+	// so internal/traces/rollups.go does not double-count cache_read_tokens.
+	if len(traceReqs) != 1 {
+		t.Fatalf("expected 1 OTLP trace batch, got %d", len(traceReqs))
+	}
+	traceJSON := string(traceReqs[0])
+	if !strings.Contains(traceJSON, `"gen_ai.usage.input_tokens"`) || !strings.Contains(traceJSON, `"2294"`) {
+		t.Fatalf("expected OTLP span to keep uncached gen_ai.usage.input_tokens=2294, got: %s", traceJSON)
+	}
+	if !strings.Contains(traceJSON, `"gen_ai.usage.cache_read.input_tokens"`) || !strings.Contains(traceJSON, `"499093"`) {
+		t.Fatalf("expected OTLP span to keep gen_ai.usage.cache_read.input_tokens=499093, got: %s", traceJSON)
 	}
 }
 

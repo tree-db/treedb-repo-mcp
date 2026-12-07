@@ -1105,7 +1105,7 @@ func (t *AGYTailer) postPresenceHeartbeat(ctx context.Context, convID, agentID s
 		Repo:                pres.ActiveRepo,
 		Status:              pres.Status,
 		LastTool:            pres.LastTool,
-		TokenInputTotal:     pres.InputTokens,
+		TokenInputTotal:     pres.InputTokens + pres.CacheReadTokens,
 		TokenCacheRead:      pres.CacheReadTokens,
 		TokenOutputTotal:    pres.OutputTokens,
 		DisplayName:         pres.DisplayName,

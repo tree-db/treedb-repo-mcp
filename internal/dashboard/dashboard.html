@@ -3474,7 +3474,7 @@ function renderAgentCard(a, kids, showRepoLabel) {
   ].filter(Boolean).join(' ');
   const parsedSummary = parseStructuredAgentSummary(a.summary);
 
-  const hasTok = Number(a.token_total || 0) > 0 || Number(a.token_input_total || 0) > 0;
+  const hasTok = Number(a.token_total || 0) > 0 || Number(a.token_input_total || 0) > 0 || Number(a.token_cache_read || 0) > 0;
   const tokTotal = a.token_total || (Number(a.token_input_total || 0) + Number(a.token_output_total || 0));
   const pct = Number(a.token_cache_hit_pct || 0);
   const pctCls = pct >= 60 ? '' : (pct >= 25 ? ' mid' : ' low');
@@ -3490,11 +3490,14 @@ function renderAgentCard(a, kids, showRepoLabel) {
     footParts.push(`<span title="Session ${esc(a.session_id)}">sid:${esc(String(a.session_id).slice(0, 8))}</span>`);
   }
   if (hasTok) {
+    const cachedTok = Number(a.token_cache_read || 0);
+    const uncachedTok = a.token_uncached_input != null ? Number(a.token_uncached_input) : Math.max(0, Number(a.token_input_total || 0) - cachedTok);
+    const outTok = Number(a.token_output_total || 0);
     const pHits = Number(a.llm_cache_hits || 0);
     const pCalls = Number(a.llm_calls || 0);
     const pHint = pCalls > 0 ? ` · ${pHits.toLocaleString()}/${pCalls.toLocaleString()} prompts cached (${Number(a.llm_cache_hit_pct || 0).toFixed(1)}%)` : '';
-    footParts.push(`<span class="ac-cache${pctCls}" title="${fmtTokens(a.token_cache_read || 0)} cached / ${fmtTokens(a.token_output_total || 0)} out${pHint}">${pct.toFixed(1)}%</span>`);
-    footParts.push(`<span>${fmtTokens(tokTotal)}</span>`);
+    footParts.push(`<span class="ac-cache${pctCls}" data-field="cache-hit-pct" title="Prompt cache hit rate (${fmtTokens(cachedTok)} cached / ${fmtTokens(uncachedTok)} uncached / ${fmtTokens(outTok)} output${pHint})">${pct.toFixed(1)}% cache</span>`);
+    footParts.push(`<span class="mono" data-field="token-breakdown" title="Cached vs uncached input tokens (${fmtTokens(outTok)} output, ${fmtTokens(tokTotal)} total)">${fmtTokens(cachedTok)} cached / ${fmtTokens(uncachedTok)} uncached</span>`);
   }
   if (a.model) footParts.push(`<span title="${esc(a.model)}">${esc(shortModel(a.model))}</span>`);
   if (a.last_tool) footParts.push(`<span>${esc(a.last_tool)}</span>`);
