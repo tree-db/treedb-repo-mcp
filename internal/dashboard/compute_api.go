@@ -252,3 +252,46 @@ func (h *Handler) handleReleaseComputeLease(w http.ResponseWriter, r *http.Reque
 	}
 	writeJSON(w, http.StatusOK, res)
 }
+
+func (h *Handler) handleCancelComputeWaiter(w http.ResponseWriter, r *http.Request) {
+	coordSvc := h.coordService()
+	if coordSvc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "coordination service unavailable"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	body, err := jsoncodec.ReadAllAndTrim(r.Body, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
+	var req coord.ComputeCancelWaitInput
+	var scratch []byte
+	if err := jsoncodec.DecodeObjectStrict(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		var dErr error
+		switch string(key) {
+		case "waiter_id":
+			req.WaiterID, dErr = jsoncodec.String(val, dt, &scratch)
+		case "agent_id":
+			req.AgentID, dErr = jsoncodec.String(val, dt, &scratch)
+		}
+		return dErr
+	}); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.WaiterID) == "" && strings.TrimSpace(req.AgentID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "waiter_id or agent_id is required"})
+		return
+	}
+	res, err := coordSvc.CancelComputeWait(r.Context(), req)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "not found") {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}

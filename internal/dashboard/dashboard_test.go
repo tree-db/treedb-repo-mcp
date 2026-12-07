@@ -1484,3 +1484,153 @@ func TestDashboardBrandAssetsAndThemeSwitcher(t *testing.T) {
 		t.Fatalf("expected zero CSS motion and no -webkit-line-clamp in /dashboard HTML")
 	}
 }
+
+func TestComputeWaitlistDashboardCancelAndMarkup(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{DataDir: filepath.Join(tmp, "mem")}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+
+	ctx := context.Background()
+	allowExcl := true
+	if _, err := coordSvc.RegisterComputeHost(ctx, coord.RegisterComputeHostInput{
+		HostID:         "host-test",
+		Kind:           "lan",
+		SSHTarget:      "user@host-test",
+		Cores:          8,
+		MemTotalGB:     32,
+		MaxSlots:       1,
+		AllowExclusive: &allowExcl,
+		Status:         "active",
+	}); err != nil {
+		t.Fatalf("RegisterComputeHost: %v", err)
+	}
+
+	// Consume the single slot so the next waiter gets queued.
+	acq1, err := coordSvc.AcquireComputeLease(ctx, coord.ComputeAcquireInput{
+		HostID:   "host-test",
+		AgentID:  "agy-holder",
+		Workload: "go-test-race",
+		Slots:    1,
+		TTLSec:   300,
+	})
+	if err != nil || !acq1.Acquired {
+		t.Fatalf("AcquireComputeLease holder: acquired=%v err=%v", acq1.Acquired, err)
+	}
+
+	acq2, err := coordSvc.AcquireComputeLease(ctx, coord.ComputeAcquireInput{
+		HostID:     "host-test",
+		AgentID:    "agy-waiter",
+		Workload:   "go-test-race",
+		Repo:       "snissn/treedb-repo-mcp",
+		TaskRef:    "#382",
+		Slots:      1,
+		WaitIfBusy: true,
+		TTLSec:     300,
+	})
+	if err != nil || !acq2.Queued || acq2.Waiter == nil || acq2.Waiter.WaiterID == "" {
+		t.Fatalf("AcquireComputeLease waiter: queued=%v waiter=%+v err=%v", acq2.Queued, acq2.Waiter, err)
+	}
+	waiterID := acq2.Waiter.WaiterID
+
+	h := NewStandalone(nil, coordSvc)
+
+	// Confirm GET /api/compute exposes the queued waiter.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/compute", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/compute: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var snap coord.ComputePoolSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode /api/compute: %v", err)
+	}
+	if snap.WaitlistCount != 1 || len(snap.Waitlist) != 1 || snap.Waitlist[0].WaiterID != waiterID {
+		t.Fatalf("expected 1 queued waiter %q, got count=%d list=%+v", waiterID, snap.WaitlistCount, snap.Waitlist)
+	}
+
+	// GET on cancel endpoint -> 405 Method Not Allowed.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/compute/waitlist/cancel", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /api/compute/waitlist/cancel: status=%d, want 405", rec.Code)
+	}
+
+	// POST with empty object -> 400 Bad Request.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/compute/waitlist/cancel", strings.NewReader(`{}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST {} /api/compute/waitlist/cancel: status=%d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// POST with invalid JSON -> 400 Bad Request.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/compute/waitlist/cancel", strings.NewReader(`{invalid`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST invalid JSON /api/compute/waitlist/cancel: status=%d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// POST with unknown waiter_id -> 404 Not Found.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/compute/waitlist/cancel", strings.NewReader(`{"waiter_id":"cwait_does_not_exist"}`)))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST unknown waiter_id /api/compute/waitlist/cancel: status=%d, want 404 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// POST with valid waiter_id -> 200 OK and removes from GET /api/compute.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/compute/waitlist/cancel", strings.NewReader(`{"waiter_id":"`+waiterID+`"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST valid waiter_id /api/compute/waitlist/cancel: status=%d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var cancelRes coord.ComputeLeaseResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &cancelRes); err != nil {
+		t.Fatalf("decode cancel response: %v", err)
+	}
+	if !cancelRes.Cancelled || len(cancelRes.CancelledIDs) != 1 || cancelRes.CancelledIDs[0] != waiterID {
+		t.Fatalf("unexpected cancel response: %+v", cancelRes)
+	}
+
+	// GET /api/compute should now show 0 waiters.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/compute", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/compute after cancel: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	snap = coord.ComputePoolSnapshot{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode /api/compute after cancel: %v", err)
+	}
+	if snap.WaitlistCount != 0 || len(snap.Waitlist) != 0 {
+		t.Fatalf("expected 0 waiters after cancel, got count=%d list=%+v", snap.WaitlistCount, snap.Waitlist)
+	}
+
+	// Verify dashboard HTML includes waitlist UI + pending_ack markers and zero motion.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard: status=%d, want 200", rec.Code)
+	}
+	html := rec.Body.String()
+	for _, marker := range []string{
+		`id="computeWaitlistSection"`,
+		`id="computeWaitlistBody"`,
+		`cancelComputeWaiter`,
+		`/api/compute/waitlist/cancel`,
+		`pending_ack`,
+	} {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("expected %q in /dashboard HTML", marker)
+		}
+	}
+	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") || strings.Contains(html, "-webkit-line-clamp") {
+		t.Fatalf("expected zero CSS motion and no -webkit-line-clamp in /dashboard HTML")
+	}
+}

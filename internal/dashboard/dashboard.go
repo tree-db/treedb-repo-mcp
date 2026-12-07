@@ -701,6 +701,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleReleaseComputeLease(w, r)
 
+	case "/api/compute/waitlist/cancel":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleCancelComputeWaiter(w, r)
+
 	case "/api/messages":
 		switch r.Method {
 		case http.MethodGet:
