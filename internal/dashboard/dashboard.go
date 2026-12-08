@@ -454,7 +454,7 @@ func (g *gzipResponseWriter) Write(p []byte) (int, error) {
 }
 
 func shouldGzipRequest(r *http.Request) bool {
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && !(r.Method == http.MethodPost && r.URL.Path == "/api/batch") {
 		return false
 	}
 	switch r.URL.Path {
@@ -522,6 +522,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case "/dashboard/fonts/SourceSansPro-Bold.otf":
 		serveStaticAsset(w, r, "font/otf", "public, max-age=86400", fontSourceSansProBold)
+
+	case "/api/batch":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleBatch(w, r)
 
 	case "/api/dashboard":
 		if r.Method != http.MethodGet {
@@ -1128,22 +1135,22 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 			"backfill_queue":      backfillQueue,
 			"embedding_telemetry": embedTelemetry,
 			"ocr_runtime":         ocrRuntime,
-			"overview":          overview,
-			"tool_descriptions": mcpserver.ToolDescriptions(),
-			"agent_summary":     agentSummary,
-			"active_agents":     activeAgents,
-			"memory_summary":    memSummary,
-			"lease_summary":     lSum,
-			"leases":            leases,
-			"messages_summary":  mSum,
-			"recent_messages":   recentMessages,
-			"repos":             repoSummaries,
-			"sessions":          sessions,
-			"recent_turns":      recentTurns,
-			"recent_events":     recentEvents,
-			"storage_warnings":  hygiene.Warnings,
-			"storage_hygiene":   hygiene,
-			"storage_history":   storageHistory,
+			"overview":            overview,
+			"tool_descriptions":   mcpserver.ToolDescriptions(),
+			"agent_summary":       agentSummary,
+			"active_agents":       activeAgents,
+			"memory_summary":      memSummary,
+			"lease_summary":       lSum,
+			"leases":              leases,
+			"messages_summary":    mSum,
+			"recent_messages":     recentMessages,
+			"repos":               repoSummaries,
+			"sessions":            sessions,
+			"recent_turns":        recentTurns,
+			"recent_events":       recentEvents,
+			"storage_warnings":    hygiene.Warnings,
+			"storage_hygiene":     hygiene,
+			"storage_history":     storageHistory,
 		})
 		return
 	}
@@ -1188,36 +1195,36 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 	hygiene := h.cachedStorageHygieneStaleWhileRevalidate()
 	ocrRuntime := buildOCRRuntimeStatus(localembed.DefaultManager().Status(), nil)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"generated_at":      now.Format(time.RFC3339),
-		"mode":              mode,
-		"active_repo":       repoFilter,
-		"active_window":     windowLabel,
-		"default_repo":      defaultRepo,
-		"allow_repo_admin":  allowRepoAdmin,
-		"repo_idle_ttl":     repoIdleTTL,
-		"repo_idle_days":    repoIdleDays,
-		"overall_health":    overallHealth,
-		"repo_count":        repoCount,
-		"total_disk_mib":    totalDiskMiB,
+		"generated_at":        now.Format(time.RFC3339),
+		"mode":                mode,
+		"active_repo":         repoFilter,
+		"active_window":       windowLabel,
+		"default_repo":        defaultRepo,
+		"allow_repo_admin":    allowRepoAdmin,
+		"repo_idle_ttl":       repoIdleTTL,
+		"repo_idle_days":      repoIdleDays,
+		"overall_health":      overallHealth,
+		"repo_count":          repoCount,
+		"total_disk_mib":      totalDiskMiB,
 		"backfill_queue":      backfillQueue,
 		"embedding_telemetry": daemon.EmptyEmbedTelemetrySnapshot(),
 		"ocr_runtime":         ocrRuntime,
-		"overview":          overview,
-		"tool_descriptions": mcpserver.ToolDescriptions(),
-		"agent_summary":     agentSummary,
-		"active_agents":     activeAgents,
-		"memory_summary":    memSummary,
-		"lease_summary":     lSum,
-		"leases":            leases,
-		"messages_summary":  mSum,
-		"recent_messages":   recentMessages,
-		"repos":             repoSummaries,
-		"sessions":          sessions,
-		"recent_turns":      recentTurns,
-		"recent_events":     recentEvents,
-		"storage_warnings":  hygiene.Warnings,
-		"storage_hygiene":   hygiene,
-		"storage_history":   []telemetry.StorageTrendSample{},
+		"overview":            overview,
+		"tool_descriptions":   mcpserver.ToolDescriptions(),
+		"agent_summary":       agentSummary,
+		"active_agents":       activeAgents,
+		"memory_summary":      memSummary,
+		"lease_summary":       lSum,
+		"leases":              leases,
+		"messages_summary":    mSum,
+		"recent_messages":     recentMessages,
+		"repos":               repoSummaries,
+		"sessions":            sessions,
+		"recent_turns":        recentTurns,
+		"recent_events":       recentEvents,
+		"storage_warnings":    hygiene.Warnings,
+		"storage_hygiene":     hygiene,
+		"storage_history":     []telemetry.StorageTrendSample{},
 	})
 }
 

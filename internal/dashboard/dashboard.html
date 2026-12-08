@@ -3323,7 +3323,7 @@ function formatDeliveryReceipt(d) {
   return `Queued for ${target} (will piggyback-push on next MCP call or SSE connect) · ${d.id}`;
 }
 
-async function loadAgents() {
+function buildAgentsPath() {
   const params = new URLSearchParams();
   const st = document.getElementById('agentFilterState').value;
   const repo = document.getElementById('agentFilterRepo').value || globalRepo;
@@ -3332,12 +3332,22 @@ async function loadAgents() {
   if (repo) params.set('repo', repo);
   if (q) params.set('q', q);
   if (globalWindow) params.set('window', globalWindow);
+  return '/api/agents?' + params.toString();
+}
+
+function applyAgentsData(data) {
+  const st = document.getElementById('agentFilterState').value;
+  const q = document.getElementById('agentFilterQ').value.trim();
+  const agents = (data && data.agents) || [];
+  renderAgentsTable(agents);
+  if (!st && !q) updateActiveAgentPickers(agents);
+}
+
+async function loadAgents() {
   try {
-    const resp = await fetch('/api/agents?' + params.toString());
+    const resp = await fetch(buildAgentsPath());
     if (!resp.ok) throw new Error(resp.statusText);
-    const data = await resp.json();
-    renderAgentsTable(data.agents || []);
-    if (!st && !q) updateActiveAgentPickers(data.agents || []);
+    applyAgentsData(await resp.json());
   } catch (e) {
     showAgentMsg('Failed to load active agents: ' + e.message, false);
   }
@@ -3884,7 +3894,7 @@ function filterByAgent(agentId) {
 
 // --- Cooperative Leases & Heartbeats ---
 
-async function loadLeases() {
+function buildLeasesPath() {
   const params = new URLSearchParams();
   const st = document.getElementById('leaseFilterStatus').value;
   const repo = document.getElementById('leaseFilterRepo').value || globalRepo;
@@ -3894,11 +3904,18 @@ async function loadLeases() {
   if (repo) params.set('repo', repo);
   if (agent) params.set('agent_id', agent);
   if (q) params.set('q', q);
+  return '/api/leases?' + params.toString();
+}
+
+function applyLeasesData(data) {
+  renderLeasesTable((data && data.leases) || []);
+}
+
+async function loadLeases() {
   try {
-    const resp = await fetch('/api/leases?' + params.toString());
+    const resp = await fetch(buildLeasesPath());
     if (!resp.ok) throw new Error(resp.statusText);
-    const data = await resp.json();
-    renderLeasesTable(data.leases || []);
+    applyLeasesData(await resp.json());
   } catch (e) {
     showLeaseMsg('Failed to load leases: ' + e.message, false);
   }
@@ -4068,7 +4085,7 @@ async function releaseAllStaleLeases() {
 
 // --- Agent Messages & Broadcasts ---
 
-async function loadMessages() {
+function buildMessagesPath() {
   const params = new URLSearchParams();
   const repo = document.getElementById('msgFilterRepo').value || globalRepo;
   const priority = document.getElementById('msgFilterPriority').value;
@@ -4083,11 +4100,18 @@ async function loadMessages() {
   if (q) params.set('q', q);
   if (globalWindow && globalWindow !== 'all') params.set('window', globalWindow);
   if (incExp) params.set('include_expired', 'true');
+  return '/api/messages?' + params.toString();
+}
+
+function applyMessagesData(data) {
+  renderMessagesTable((data && data.messages) || []);
+}
+
+async function loadMessages() {
   try {
-    const resp = await fetch('/api/messages?' + params.toString());
+    const resp = await fetch(buildMessagesPath());
     if (!resp.ok) throw new Error(resp.statusText);
-    const data = await resp.json();
-    renderMessagesTable(data.messages || []);
+    applyMessagesData(await resp.json());
   } catch (e) {
     showMessageMsg('Failed to load messages: ' + e.message, false);
   }
@@ -4243,12 +4267,19 @@ function buildTurnsQueryParams() {
   return params;
 }
 
+function buildTurnsPath() {
+  return '/api/activity-log?' + buildTurnsQueryParams().toString();
+}
+
+function applyTurnsData(data) {
+  renderTurnsTable((data && data.entries) || []);
+}
+
 async function loadTurns() {
   try {
-    const resp = await fetch('/api/activity-log?' + buildTurnsQueryParams().toString());
+    const resp = await fetch(buildTurnsPath());
     if (!resp.ok) throw new Error(resp.statusText);
-    const data = await resp.json();
-    renderTurnsTable(data.entries || []);
+    applyTurnsData(await resp.json());
   } catch (e) {
     document.getElementById('turnsBody').innerHTML = `<tr><td colspan="6" class="muted">Failed to load activity log: ${esc(e.message)}</td></tr>`;
   }
@@ -4602,13 +4633,20 @@ function buildEventsQueryParams() {
   return params;
 }
 
+function buildEventsPath() {
+  return '/api/events?' + buildEventsQueryParams().toString();
+}
+
+function applyEventsData(data) {
+  renderEventsTable((data && data.events) || []);
+}
+
 async function loadEvents() {
   if (state && state.mode === 'memory-serve') return;
   try {
-    const resp = await fetch('/api/events?' + buildEventsQueryParams().toString());
+    const resp = await fetch(buildEventsPath());
     if (!resp.ok) throw new Error(resp.statusText);
-    const data = await resp.json();
-    renderEventsTable(data.events || []);
+    applyEventsData(await resp.json());
   } catch (e) {
     document.getElementById('eventsBody').innerHTML = `<tr><td colspan="9" class="muted">Failed to load events: ${esc(e.message)}</td></tr>`;
   }
@@ -4757,8 +4795,7 @@ function renderClientsAndModels(clients, models) {
     : `<tr><td colspan="5" class="muted">No model metadata reported yet (clients report via <code>X-Model</code> header or MCP <code>initialize</code> metadata).</td></tr>`;
 }
 
-async function loadToolSessions() {
-  if (state && state.mode === 'memory-serve') return;
+function buildToolSessionsPath() {
   const params = new URLSearchParams();
   const repo = document.getElementById('evFilterRepo').value || globalRepo;
   const client = document.getElementById('evFilterClient').value;
@@ -4771,11 +4808,19 @@ async function loadToolSessions() {
   if (agent) params.set('agent_id', agent);
   if (q) params.set('q', q);
   if (globalWindow && globalWindow !== 'all') params.set('window', globalWindow);
+  return '/api/sessions?' + params.toString();
+}
+
+function applyToolSessionsData(data) {
+  renderToolSessionsTable((data && data.sessions) || []);
+}
+
+async function loadToolSessions() {
+  if (state && state.mode === 'memory-serve') return;
   try {
-    const resp = await fetch('/api/sessions?' + params.toString());
+    const resp = await fetch(buildToolSessionsPath());
     if (!resp.ok) throw new Error(resp.statusText);
-    const data = await resp.json();
-    renderToolSessionsTable(data.sessions || []);
+    applyToolSessionsData(await resp.json());
   } catch (e) {
     document.getElementById('toolSessionsBody').innerHTML = `<tr><td colspan="7" class="muted">Failed to load sessions: ${esc(e.message)}</td></tr>`;
   }
@@ -5444,71 +5489,79 @@ function renderEmbeddingTelemetry(telem) {
 
 // --- TreeDB Schema & Index Health ---
 
+function buildSchemaHealthPath(forceRefresh) {
+  return forceRefresh ? '/api/schema-health?refresh=1' : '/api/schema-health';
+}
+
+function applySchemaHealthData(d) {
+  d = d || {};
+  const total = (d.indexed_queries || 0) + (d.full_scan_queries || 0);
+  const rate = total > 0 ? Number(d.index_hit_rate_pct || 0).toFixed(1) + '%' : '—';
+  const bf = (d.backfilled_indexes && d.backfilled_indexes.length)
+    ? ` · auto-backfilled: ${d.backfilled_indexes.join(', ')}`
+    : '';
+  const warnings = d.storage_warnings || [];
+  if (d.storage_hygiene) {
+    renderStorageCriticalAlert(d.storage_hygiene);
+    renderStorageHygieneTable(d.storage_hygiene);
+  }
+  const scanTs = (d.storage_hygiene && d.storage_hygiene.generated_at) || '';
+  const scanNote = scanTs ? ` · Scanned: ${fmtLocalTime(scanTs)} (${relTime(scanTs)})` : '';
+  const storageNote = warnings.length
+    ? ` · Storage warnings: ${warnings.length}`
+    : ' · Storage: OK';
+  document.getElementById('schemaHealthSummary').textContent =
+    `Indexed queries: ${d.indexed_queries || 0} · Full scans: ${d.full_scan_queries || 0} · Index hit rate: ${rate}${bf}${storageNote}${scanNote}`;
+
+  const box = document.getElementById('storageHygieneBox');
+  if (box) {
+    if (warnings.length) {
+      box.style.display = 'block';
+      const headerTs = scanTs ? ` <span class="muted" style="font-weight:400">· scanned ${esc(fmtLocalTime(scanTs))} (${esc(relTime(scanTs))})</span>` : '';
+      box.innerHTML = `<div style="padding:8px 10px;border:1px solid var(--amber,#d97706);border-radius:6px;background:rgba(217,119,6,0.08)">` +
+        `<div style="font-size:12px;font-weight:600;margin-bottom:4px">Storage Hygiene Warnings (${warnings.length})${headerTs}</div>` +
+        warnings.map(w => {
+          const tgt = w.target || '';
+          let msg = w.message || '';
+          if (tgt && msg.startsWith(tgt + ': ')) msg = msg.slice(tgt.length + 2);
+          const wTs = w.observed_at || scanTs;
+          const tsSpan = wTs ? `<span class="muted" title="${esc(wTs)}">${esc(fmtLocalTime(wTs))}</span> ` : '';
+          return `<div class="mono" style="font-size:11px;margin:2px 0">${tsSpan}<span class="badge b-amber">${esc(w.kind || 'warning')}</span> <strong>${esc(tgt)}</strong>: ${esc(msg)}</div>`;
+        }).join('') +
+        `</div>`;
+    } else {
+      box.style.display = 'none';
+      box.innerHTML = '';
+    }
+  }
+
+  const cols = d.collections || [];
+  document.getElementById('schemaBody').innerHTML = cols.length
+    ? cols.map(c => {
+        const idxs = (c.indexes || []).map(idx => {
+          const mk = idx.multi_key ? ' [mk]' : '';
+          const hot = (idx.hits || 0) > 0 ? ' hot' : '';
+          return `<span class="idx-chip${hot}" title="field=${esc(idx.field)} type=${esc(idx.value_type)}">${esc(idx.name)}${mk} (${idx.hits || 0})</span>`;
+        }).join('');
+        const texts = (c.text_indexes || []).map(t => `<span class="badge b-blue">${esc(t)}</span>`).join(' ');
+        return `
+          <tr>
+            <td class="mono"><strong>${esc(c.name)}</strong></td>
+            <td class="mono">${esc(c.document_format || 'json')}</td>
+            <td class="mono">${(c.document_count || 0).toLocaleString()}</td>
+            <td>${idxs || '<span class="muted">primary key only</span>'}</td>
+            <td>${texts || '<span class="muted">—</span>'}</td>
+          </tr>
+        `;
+      }).join('')
+    : `<tr><td colspan="5" class="muted">No TreeDB collections inspected.</td></tr>`;
+}
+
 async function loadSchemaHealth(forceRefresh) {
   try {
-    const resp = await fetch(forceRefresh ? '/api/schema-health?refresh=1' : '/api/schema-health');
+    const resp = await fetch(buildSchemaHealthPath(forceRefresh));
     if (!resp.ok) throw new Error(resp.statusText);
-    const d = await resp.json();
-    const total = (d.indexed_queries || 0) + (d.full_scan_queries || 0);
-    const rate = total > 0 ? Number(d.index_hit_rate_pct || 0).toFixed(1) + '%' : '—';
-    const bf = (d.backfilled_indexes && d.backfilled_indexes.length)
-      ? ` · auto-backfilled: ${d.backfilled_indexes.join(', ')}`
-      : '';
-    const warnings = d.storage_warnings || [];
-    if (d.storage_hygiene) {
-      renderStorageCriticalAlert(d.storage_hygiene);
-      renderStorageHygieneTable(d.storage_hygiene);
-    }
-    const scanTs = (d.storage_hygiene && d.storage_hygiene.generated_at) || '';
-    const scanNote = scanTs ? ` · Scanned: ${fmtLocalTime(scanTs)} (${relTime(scanTs)})` : '';
-    const storageNote = warnings.length
-      ? ` · Storage warnings: ${warnings.length}`
-      : ' · Storage: OK';
-    document.getElementById('schemaHealthSummary').textContent =
-      `Indexed queries: ${d.indexed_queries || 0} · Full scans: ${d.full_scan_queries || 0} · Index hit rate: ${rate}${bf}${storageNote}${scanNote}`;
-
-    const box = document.getElementById('storageHygieneBox');
-    if (box) {
-      if (warnings.length) {
-        box.style.display = 'block';
-        const headerTs = scanTs ? ` <span class="muted" style="font-weight:400">· scanned ${esc(fmtLocalTime(scanTs))} (${esc(relTime(scanTs))})</span>` : '';
-        box.innerHTML = `<div style="padding:8px 10px;border:1px solid var(--amber,#d97706);border-radius:6px;background:rgba(217,119,6,0.08)">` +
-          `<div style="font-size:12px;font-weight:600;margin-bottom:4px">Storage Hygiene Warnings (${warnings.length})${headerTs}</div>` +
-          warnings.map(w => {
-            const tgt = w.target || '';
-            let msg = w.message || '';
-            if (tgt && msg.startsWith(tgt + ': ')) msg = msg.slice(tgt.length + 2);
-            const wTs = w.observed_at || scanTs;
-            const tsSpan = wTs ? `<span class="muted" title="${esc(wTs)}">${esc(fmtLocalTime(wTs))}</span> ` : '';
-            return `<div class="mono" style="font-size:11px;margin:2px 0">${tsSpan}<span class="badge b-amber">${esc(w.kind || 'warning')}</span> <strong>${esc(tgt)}</strong>: ${esc(msg)}</div>`;
-          }).join('') +
-          `</div>`;
-      } else {
-        box.style.display = 'none';
-        box.innerHTML = '';
-      }
-    }
-
-    const cols = d.collections || [];
-    document.getElementById('schemaBody').innerHTML = cols.length
-      ? cols.map(c => {
-          const idxs = (c.indexes || []).map(idx => {
-            const mk = idx.multi_key ? ' [mk]' : '';
-            const hot = (idx.hits || 0) > 0 ? ' hot' : '';
-            return `<span class="idx-chip${hot}" title="field=${esc(idx.field)} type=${esc(idx.value_type)}">${esc(idx.name)}${mk} (${idx.hits || 0})</span>`;
-          }).join('');
-          const texts = (c.text_indexes || []).map(t => `<span class="badge b-blue">${esc(t)}</span>`).join(' ');
-          return `
-            <tr>
-              <td class="mono"><strong>${esc(c.name)}</strong></td>
-              <td class="mono">${esc(c.document_format || 'json')}</td>
-              <td class="mono">${(c.document_count || 0).toLocaleString()}</td>
-              <td>${idxs || '<span class="muted">primary key only</span>'}</td>
-              <td>${texts || '<span class="muted">—</span>'}</td>
-            </tr>
-          `;
-        }).join('')
-      : `<tr><td colspan="5" class="muted">No TreeDB collections inspected.</td></tr>`;
+    applySchemaHealthData(await resp.json());
   } catch (e) {
     document.getElementById('schemaHealthSummary').textContent = 'Schema health unavailable: ' + e.message;
   }
@@ -5538,6 +5591,28 @@ function syncRepoSelect(id, repos, mode) {
 }
 
 let lastRefreshMs = 0;
+let lastBatchMeta = null;
+
+function formatBatchTimingSuffix(meta) {
+  if (!meta || typeof meta.elapsed_ms !== 'number') return '';
+  const ms = Math.round(meta.elapsed_ms);
+  const cnt = meta.count || Object.keys(meta.results || {}).length;
+  return ` · ${ms}ms · ${cnt} queries`;
+}
+
+function formatBatchTimingTooltip(meta) {
+  if (!meta || !meta.results) return '';
+  const entries = Object.entries(meta.results)
+    .map(([id, r]) => ({
+      id,
+      ms: (r && typeof r.elapsed_ms === 'number') ? r.elapsed_ms : 0,
+      status: (r && r.status) || 0
+    }))
+    .sort((a, b) => b.ms - a.ms);
+  if (!entries.length) return '';
+  const lines = entries.map(e => `${e.id}: ${e.ms.toFixed(1)}ms${e.status && e.status !== 200 ? ' (HTTP ' + e.status + ')' : ''}`);
+  return `\nBatch (${Number(meta.elapsed_ms || 0).toFixed(1)}ms total):\n` + lines.join('\n');
+}
 
 function updateLastUpdatedLabel() {
   const el = document.getElementById('lastUpdated');
@@ -5548,8 +5623,8 @@ function updateLastUpdatedLabel() {
   else if (sec < 3600) age = Math.floor(sec / 60) + 'm ago';
   else if (sec < 86400) age = Math.floor(sec / 3600) + 'h ago';
   else age = Math.floor(sec / 86400) + 'd ago';
-  el.textContent = 'Updated ' + age + (paused ? ' (paused)' : '');
-  el.title = 'Last refreshed at ' + new Date(lastRefreshMs).toLocaleTimeString();
+  el.textContent = 'Updated ' + age + formatBatchTimingSuffix(lastBatchMeta) + (paused ? ' (paused)' : '');
+  el.title = 'Last refreshed at ' + new Date(lastRefreshMs).toLocaleTimeString() + formatBatchTimingTooltip(lastBatchMeta);
 }
 
 function render(data) {
@@ -5818,7 +5893,7 @@ function verBadge(v) {
   return `<span class="badge ${cls}">${esc(v || 'unverified')}</span>`;
 }
 
-async function loadMemories() {
+function buildMemoriesPath() {
   const params = new URLSearchParams();
   const repo = document.getElementById('memFilterRepo').value || globalRepo;
   const kind = document.getElementById('memFilterKind').value;
@@ -5832,57 +5907,64 @@ async function loadMemories() {
   if (ver) params.set('verification', ver);
   if (stale) params.set('stale_only', 'true');
   if (q) params.set('q', q);
+  return '/api/memories?' + params.toString();
+}
+
+function applyMemoriesData(data) {
+  const mems = (data && data.memories) || [];
+  const memVis = mems.slice(0, 15);
+  document.getElementById('memoriesBody').innerHTML = memVis.length
+    ? memVis.map(m => {
+        const badges = [];
+        if (m.stale_code_warning) badges.push(`<span class="badge b-amber" style="max-width:100%;overflow:hidden;text-overflow:ellipsis" title="${esc(m.stale_code_reason || '')}">drifted${(m.changed_paths && m.changed_paths.length) ? ' (' + m.changed_paths.length + ' files)' : ''}</span>`);
+        if (m.injection_warning) badges.push(`<span class="badge b-red">injection</span>`);
+        const fullBody = m.body || '';
+        const snippet = fullBody.length > 150 ? fullBody.slice(0, 150) + '…' : fullBody;
+        const refCount = (m.linked_paths ? m.linked_paths.length : 0) + (m.linked_symbols ? m.linked_symbols.length : 0);
+        const hasDetails = fullBody.length > 150 || refCount > 0;
+        const detailsHtml = hasDetails ? `
+          <details>
+            <summary style="font-size:11.5px;cursor:pointer;color:var(--accent)">Inspect${refCount ? ` (+${refCount} refs)` : ''}</summary>
+            <div style="white-space:pre-wrap;margin-top:4px;font-size:12px">${esc(fullBody)}</div>
+            ${(m.linked_paths && m.linked_paths.length) ? `<div style="margin-top:4px">${m.linked_paths.map(p => `<span class="path-chip">${esc(p)}</span>`).join('')}</div>` : ''}
+            ${(m.linked_symbols && m.linked_symbols.length) ? `<div class="mono muted" style="font-size:11px;margin-top:3px">symbols: ${esc(m.linked_symbols.join(', '))}</div>` : ''}
+            ${m.linked_commit_sha ? `<div class="mono muted" style="font-size:11px;margin-top:2px">commit: ${esc(m.linked_commit_sha.slice(0, 12))}</div>` : ''}
+          </details>` : '';
+        const tsTitle = `Updated: ${m.updated_at || '—'}\nCreated: ${m.created_at || '—'}`;
+        const verHtml = m.verification_status === 'owner_confirmed'
+          ? `<span class="sdot ok"></span><span class="mono" style="font-size:11.5px">verified</span>`
+          : `<span class="mono muted" style="font-size:11.5px">${esc(m.verification_status || 'unverified')}</span>`;
+        return `
+          <tr>
+            <td class="mono"><div class="trunc" title="${esc(m.repo || 'global')}"><strong>${esc(m.repo || 'global')}</strong></div><div class="muted trunc" style="font-size:11px">${esc(m.namespace || '')}</div></td>
+            <td class="mono" style="font-size:12px">${esc(m.kind)}<div class="muted" style="font-size:11px">${esc(m.tier || 'semantic')}</div></td>
+            <td>${verHtml}<div class="mono muted" style="font-size:11px">conf ${(Number(m.confidence || 0)).toFixed(2)}</div></td>
+            <td>
+              <div class="trunc" title="${esc(m.title || m.id)}"><strong>${esc(m.title || m.id)}</strong></div>
+              <div class="muted" style="font-size:12px;margin-top:2px">${esc(snippet)}</div>
+              ${badges.length ? `<div style="margin-top:3px;display:flex;gap:4px;flex-wrap:wrap">${badges.join('')}</div>` : ''}
+              ${detailsHtml}
+            </td>
+            <td class="num muted" title="${esc(tsTitle)}">
+              <div>${relTime(m.updated_at)}</div>
+            </td>
+            <td>
+              <div class="actions">
+                ${m.verification_status !== 'owner_confirmed' ? `<button class="sm" data-repo="${esc(m.repo || 'global')}" data-id="${esc(m.id)}" onclick="verifyMemory(this.dataset.repo, this.dataset.id)">Verify</button>` : ''}
+                <button class="sm danger" title="Invalidate" data-repo="${esc(m.repo || 'global')}" data-id="${esc(m.id)}" onclick="invalidateMemory(this.dataset.repo, this.dataset.id)">✕</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('')
+    : `<tr><td colspan="6" class="muted">No matching active memories.</td></tr>`;
+}
+
+async function loadMemories() {
   try {
-    const resp = await fetch('/api/memories?' + params.toString());
+    const resp = await fetch(buildMemoriesPath());
     if (!resp.ok) throw new Error(resp.statusText);
-    const data = await resp.json();
-    const mems = data.memories || [];
-    const memVis = mems.slice(0, 15);
-    document.getElementById('memoriesBody').innerHTML = memVis.length
-      ? memVis.map(m => {
-          const badges = [];
-          if (m.stale_code_warning) badges.push(`<span class="badge b-amber" style="max-width:100%;overflow:hidden;text-overflow:ellipsis" title="${esc(m.stale_code_reason || '')}">drifted${(m.changed_paths && m.changed_paths.length) ? ' (' + m.changed_paths.length + ' files)' : ''}</span>`);
-          if (m.injection_warning) badges.push(`<span class="badge b-red">injection</span>`);
-          const fullBody = m.body || '';
-          const snippet = fullBody.length > 150 ? fullBody.slice(0, 150) + '…' : fullBody;
-          const refCount = (m.linked_paths ? m.linked_paths.length : 0) + (m.linked_symbols ? m.linked_symbols.length : 0);
-          const hasDetails = fullBody.length > 150 || refCount > 0;
-          const detailsHtml = hasDetails ? `
-            <details>
-              <summary style="font-size:11.5px;cursor:pointer;color:var(--accent)">Inspect${refCount ? ` (+${refCount} refs)` : ''}</summary>
-              <div style="white-space:pre-wrap;margin-top:4px;font-size:12px">${esc(fullBody)}</div>
-              ${(m.linked_paths && m.linked_paths.length) ? `<div style="margin-top:4px">${m.linked_paths.map(p => `<span class="path-chip">${esc(p)}</span>`).join('')}</div>` : ''}
-              ${(m.linked_symbols && m.linked_symbols.length) ? `<div class="mono muted" style="font-size:11px;margin-top:3px">symbols: ${esc(m.linked_symbols.join(', '))}</div>` : ''}
-              ${m.linked_commit_sha ? `<div class="mono muted" style="font-size:11px;margin-top:2px">commit: ${esc(m.linked_commit_sha.slice(0, 12))}</div>` : ''}
-            </details>` : '';
-          const tsTitle = `Updated: ${m.updated_at || '—'}\nCreated: ${m.created_at || '—'}`;
-          const verHtml = m.verification_status === 'owner_confirmed'
-            ? `<span class="sdot ok"></span><span class="mono" style="font-size:11.5px">verified</span>`
-            : `<span class="mono muted" style="font-size:11.5px">${esc(m.verification_status || 'unverified')}</span>`;
-          return `
-            <tr>
-              <td class="mono"><div class="trunc" title="${esc(m.repo || 'global')}"><strong>${esc(m.repo || 'global')}</strong></div><div class="muted trunc" style="font-size:11px">${esc(m.namespace || '')}</div></td>
-              <td class="mono" style="font-size:12px">${esc(m.kind)}<div class="muted" style="font-size:11px">${esc(m.tier || 'semantic')}</div></td>
-              <td>${verHtml}<div class="mono muted" style="font-size:11px">conf ${(Number(m.confidence || 0)).toFixed(2)}</div></td>
-              <td>
-                <div class="trunc" title="${esc(m.title || m.id)}"><strong>${esc(m.title || m.id)}</strong></div>
-                <div class="muted" style="font-size:12px;margin-top:2px">${esc(snippet)}</div>
-                ${badges.length ? `<div style="margin-top:3px;display:flex;gap:4px;flex-wrap:wrap">${badges.join('')}</div>` : ''}
-                ${detailsHtml}
-              </td>
-              <td class="num muted" title="${esc(tsTitle)}">
-                <div>${relTime(m.updated_at)}</div>
-              </td>
-              <td>
-                <div class="actions">
-                  ${m.verification_status !== 'owner_confirmed' ? `<button class="sm" data-repo="${esc(m.repo || 'global')}" data-id="${esc(m.id)}" onclick="verifyMemory(this.dataset.repo, this.dataset.id)">Verify</button>` : ''}
-                  <button class="sm danger" title="Invalidate" data-repo="${esc(m.repo || 'global')}" data-id="${esc(m.id)}" onclick="invalidateMemory(this.dataset.repo, this.dataset.id)">✕</button>
-                </div>
-              </td>
-            </tr>
-          `;
-        }).join('')
-      : `<tr><td colspan="6" class="muted">No matching active memories.</td></tr>`;
+    applyMemoriesData(await resp.json());
   } catch (e) {
     showMemMsg('Failed to load memories: ' + e.message, false);
   }
@@ -5968,12 +6050,16 @@ async function consolidateMemories(dryRun) {
   }
 }
 
-async function loadDashboard() {
+function buildDashboardPath() {
   const params = new URLSearchParams();
   if (globalRepo) params.set('repo', globalRepo);
   if (globalWindow) params.set('window', globalWindow);
+  return '/api/dashboard?' + params.toString();
+}
+
+async function loadDashboard() {
   try {
-    const resp = await fetch('/api/dashboard?' + params.toString());
+    const resp = await fetch(buildDashboardPath());
     if (!resp.ok) throw new Error(resp.statusText);
     render(await resp.json());
   } catch (e) {
@@ -5988,59 +6074,67 @@ async function fetchJSON(url, opts) {
   return data;
 }
 
+function buildComputePath() {
+  return '/api/compute';
+}
+
+function applyComputePoolData(data) {
+  data = data || {};
+  const hosts = Array.isArray(data.hosts) ? data.hosts : [];
+  const waitlist = Array.isArray(data.waitlist) ? data.waitlist : [];
+  const hintEl = document.getElementById('computeSummaryHint');
+  if (hintEl) {
+    hintEl.textContent = `${hosts.length} host(s) · ${data.used_slots || 0}/${data.total_slots || 0} slots · ${data.active_leases || 0} active · ${waitlist.length} queued`;
+  }
+  const tbody = document.getElementById('computeBody');
+  if (tbody) {
+    if (!hosts.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="muted">0 compute hosts registered — click + Register Host or call <code>compute_host(action="register")</code>.</td></tr>';
+    } else {
+      tbody.innerHTML = hosts.map(item => {
+        const h = item.host || {};
+        const st = item.effective_state || 'ready';
+        const stateHtml = st === 'ready'
+          ? `<span class="sdot ok"></span><span class="mono" style="font-size:12px">ready</span>`
+          : `<span class="pill ${st === 'busy' ? 'warn' : (st === 'bench_lock' ? 'info' : 'err')}">${esc(st)}</span>`;
+        const kindMeta = h.kind === 'cloud'
+          ? `${esc(h.provider || 'cloud')}${h.instance_type ? ' · ' + esc(h.instance_type) : ''}`
+          : esc(h.kind || 'lan');
+        const tagsTxt = (h.tags || []).join(', ');
+        const p = item.pressure;
+        const pressureHtml = p
+          ? `<div style="font-size:12px">swap: <strong>${esc(p.swap_pressure || 'normal')}</strong>${item.effective_mem_avail_gb != null ? ` · ${item.effective_mem_avail_gb}GB avail` : ''}${p.load1 ? ` · load ${p.load1.toFixed(1)}` : ''}</div><div class="muted" style="font-size:11px">by ${esc(p.reported_by || 'agent')} · ${relTime(p.observed_at_iso)}</div>`
+          : '<span class="muted" style="font-size:12px">lease-only</span>';
+        const active = item.active_leases || [];
+        const stale = item.stale_leases || [];
+        const leasesHtml = [...active, ...stale].map(l => {
+          const isStale = l.state === 'stale';
+          const isPendingAck = l.state === 'pending_ack';
+          const pillClass = isStale ? 'err' : (isPendingAck ? 'warn' : (l.exclusive ? 'info' : 'ok'));
+          const ackBadge = isPendingAck
+            ? `<span class="pill warn mono" title="Awaiting agent accept">PENDING ACK${l.ack_in_sec != null && l.ack_in_sec >= 0 ? ` (${l.ack_in_sec}s)` : ''}</span>`
+            : '';
+          return `<div class="compute-lease-chip"><span class="pill ${pillClass}">${esc(l.workload || 'job')}${l.exclusive ? ' [EXCL]' : ` (${l.slots}s)`}</span>${ackBadge}<strong>${esc(l.holder_agent_id)}</strong><button type="button" class="sm ${isStale ? 'danger' : 'secondary'}" onclick="releaseComputeLease('${esc(l.lease_id)}')">${isStale ? 'Release Stale' : 'Release'}</button></div>`;
+        }).join('') || '<span class="muted" style="font-size:12px">idle</span>';
+        const toggleStatus = h.status === 'draining' ? 'active' : 'draining';
+        const toggleLabel = h.status === 'draining' ? 'Resume' : 'Drain';
+        return `<tr>
+          <td><div class="trunc"><strong>${esc(h.host_id)}</strong> <span class="muted" style="font-size:11.5px">${kindMeta}</span></div><div class="muted mono trunc" style="font-size:11px" title="${esc(h.ssh_target || '')} ${esc(tagsTxt)}">${esc(h.ssh_target || '')}${tagsTxt ? ' · ' + esc(tagsTxt) : ''}</div></td>
+          <td>${stateHtml}</td>
+          <td style="font-size:12px"><strong class="mono">${item.used_slots || 0}/${h.max_slots || 0}</strong> slots<div class="muted mono" style="font-size:11px">${h.cores ? h.cores + 'c' : ''}${h.mem_total_gb ? ' · ' + h.mem_total_gb + 'GB' : ''}${h.interactive_bias ? ' · +' + h.interactive_bias : ''}</div></td>
+          <td>${pressureHtml}</td>
+          <td>${leasesHtml}</td>
+          <td><div class="actions-cell"><button type="button" class="sm secondary" onclick="setComputeHostStatus('${esc(h.host_id)}','${toggleStatus}')">${toggleLabel}</button><button type="button" class="sm danger" title="Remove host" onclick="removeComputeHost('${esc(h.host_id)}')">✕</button></div></td>
+        </tr>`;
+      }).join('');
+    }
+  }
+  renderComputeWaitlist(waitlist);
+}
+
 async function loadComputePool() {
   try {
-    const data = await fetchJSON('/api/compute');
-    const hosts = Array.isArray(data.hosts) ? data.hosts : [];
-    const waitlist = Array.isArray(data.waitlist) ? data.waitlist : [];
-    const hintEl = document.getElementById('computeSummaryHint');
-    if (hintEl) {
-      hintEl.textContent = `${hosts.length} host(s) · ${data.used_slots || 0}/${data.total_slots || 0} slots · ${data.active_leases || 0} active · ${waitlist.length} queued`;
-    }
-    const tbody = document.getElementById('computeBody');
-    if (tbody) {
-      if (!hosts.length) {
-        tbody.innerHTML = '<tr><td colspan="6" class="muted">0 compute hosts registered — click + Register Host or call <code>compute_host(action="register")</code>.</td></tr>';
-      } else {
-        tbody.innerHTML = hosts.map(item => {
-          const h = item.host || {};
-          const st = item.effective_state || 'ready';
-          const stateHtml = st === 'ready'
-            ? `<span class="sdot ok"></span><span class="mono" style="font-size:12px">ready</span>`
-            : `<span class="pill ${st === 'busy' ? 'warn' : (st === 'bench_lock' ? 'info' : 'err')}">${esc(st)}</span>`;
-          const kindMeta = h.kind === 'cloud'
-            ? `${esc(h.provider || 'cloud')}${h.instance_type ? ' · ' + esc(h.instance_type) : ''}`
-            : esc(h.kind || 'lan');
-          const tagsTxt = (h.tags || []).join(', ');
-          const p = item.pressure;
-          const pressureHtml = p
-            ? `<div style="font-size:12px">swap: <strong>${esc(p.swap_pressure || 'normal')}</strong>${item.effective_mem_avail_gb != null ? ` · ${item.effective_mem_avail_gb}GB avail` : ''}${p.load1 ? ` · load ${p.load1.toFixed(1)}` : ''}</div><div class="muted" style="font-size:11px">by ${esc(p.reported_by || 'agent')} · ${relTime(p.observed_at_iso)}</div>`
-            : '<span class="muted" style="font-size:12px">lease-only</span>';
-          const active = item.active_leases || [];
-          const stale = item.stale_leases || [];
-          const leasesHtml = [...active, ...stale].map(l => {
-            const isStale = l.state === 'stale';
-            const isPendingAck = l.state === 'pending_ack';
-            const pillClass = isStale ? 'err' : (isPendingAck ? 'warn' : (l.exclusive ? 'info' : 'ok'));
-            const ackBadge = isPendingAck
-              ? `<span class="pill warn mono" title="Awaiting agent accept">PENDING ACK${l.ack_in_sec != null && l.ack_in_sec >= 0 ? ` (${l.ack_in_sec}s)` : ''}</span>`
-              : '';
-            return `<div class="compute-lease-chip"><span class="pill ${pillClass}">${esc(l.workload || 'job')}${l.exclusive ? ' [EXCL]' : ` (${l.slots}s)`}</span>${ackBadge}<strong>${esc(l.holder_agent_id)}</strong><button type="button" class="sm ${isStale ? 'danger' : 'secondary'}" onclick="releaseComputeLease('${esc(l.lease_id)}')">${isStale ? 'Release Stale' : 'Release'}</button></div>`;
-          }).join('') || '<span class="muted" style="font-size:12px">idle</span>';
-          const toggleStatus = h.status === 'draining' ? 'active' : 'draining';
-          const toggleLabel = h.status === 'draining' ? 'Resume' : 'Drain';
-          return `<tr>
-            <td><div class="trunc"><strong>${esc(h.host_id)}</strong> <span class="muted" style="font-size:11.5px">${kindMeta}</span></div><div class="muted mono trunc" style="font-size:11px" title="${esc(h.ssh_target || '')} ${esc(tagsTxt)}">${esc(h.ssh_target || '')}${tagsTxt ? ' · ' + esc(tagsTxt) : ''}</div></td>
-            <td>${stateHtml}</td>
-            <td style="font-size:12px"><strong class="mono">${item.used_slots || 0}/${h.max_slots || 0}</strong> slots<div class="muted mono" style="font-size:11px">${h.cores ? h.cores + 'c' : ''}${h.mem_total_gb ? ' · ' + h.mem_total_gb + 'GB' : ''}${h.interactive_bias ? ' · +' + h.interactive_bias : ''}</div></td>
-            <td>${pressureHtml}</td>
-            <td>${leasesHtml}</td>
-            <td><div class="actions-cell"><button type="button" class="sm secondary" onclick="setComputeHostStatus('${esc(h.host_id)}','${toggleStatus}')">${toggleLabel}</button><button type="button" class="sm danger" title="Remove host" onclick="removeComputeHost('${esc(h.host_id)}')">✕</button></div></td>
-          </tr>`;
-        }).join('');
-      }
-    }
-    renderComputeWaitlist(waitlist);
+    applyComputePoolData(await fetchJSON(buildComputePath()));
   } catch (e) {
     console.warn('loadComputePool failed', e);
   }
@@ -6137,10 +6231,123 @@ async function releaseComputeLease(leaseId) {
   await loadComputePool();
 }
 
-async function refreshAll() {
-  syncURL();
+function batchSubErrorMessage(sub) {
+  if (!sub) return 'missing batch result';
+  if (sub.body && typeof sub.body === 'object' && sub.body.error) return String(sub.body.error);
+  if (typeof sub.body === 'string' && sub.body.trim()) return sub.body.trim();
+  return 'HTTP ' + (sub.status || 0);
+}
+
+async function refreshAllFallback() {
+  lastBatchMeta = null;
   await loadDashboard();
   await Promise.all([loadAgents(), loadComputePool(), loadLeases(), loadMessages(), loadTurns(), loadEvents(), loadToolSessions(), loadMemories(), loadSchemaHealth()]);
+}
+
+async function refreshAll() {
+  syncURL();
+  const requests = [
+    { id: 'dashboard', path: buildDashboardPath() },
+    { id: 'agents', path: buildAgentsPath() },
+    { id: 'compute', path: buildComputePath() },
+    { id: 'leases', path: buildLeasesPath() },
+    { id: 'messages', path: buildMessagesPath() },
+    { id: 'turns', path: buildTurnsPath() },
+    { id: 'events', path: buildEventsPath() },
+    { id: 'sessions', path: buildToolSessionsPath() },
+    { id: 'memories', path: buildMemoriesPath() },
+    { id: 'schema_health', path: buildSchemaHealthPath(false) },
+  ];
+  try {
+    const resp = await fetch('/api/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requests }),
+    });
+    if (!resp.ok) {
+      await refreshAllFallback();
+      return;
+    }
+    const batch = await resp.json();
+    if (!batch || !batch.results || typeof batch.results !== 'object') {
+      await refreshAllFallback();
+      return;
+    }
+    lastBatchMeta = {
+      elapsed_ms: batch.elapsed_ms,
+      count: batch.count || requests.length,
+      results: batch.results,
+    };
+
+    const res = batch.results;
+    const isOK = (sub) => sub && sub.status >= 200 && sub.status < 300 && sub.body && typeof sub.body === 'object';
+
+    if (isOK(res.dashboard)) {
+      render(res.dashboard.body);
+    } else {
+      document.getElementById('serverMeta').textContent = 'Dashboard load error: ' + batchSubErrorMessage(res.dashboard);
+    }
+
+    if (isOK(res.agents)) {
+      applyAgentsData(res.agents.body);
+    } else if (res.agents) {
+      showAgentMsg('Failed to load active agents: ' + batchSubErrorMessage(res.agents), false);
+    }
+
+    if (isOK(res.compute)) {
+      applyComputePoolData(res.compute.body);
+    } else if (res.compute) {
+      console.warn('loadComputePool failed', batchSubErrorMessage(res.compute));
+    }
+
+    if (isOK(res.leases)) {
+      applyLeasesData(res.leases.body);
+    } else if (res.leases) {
+      showLeaseMsg('Failed to load leases: ' + batchSubErrorMessage(res.leases), false);
+    }
+
+    if (isOK(res.messages)) {
+      applyMessagesData(res.messages.body);
+    } else if (res.messages) {
+      showMessageMsg('Failed to load messages: ' + batchSubErrorMessage(res.messages), false);
+    }
+
+    if (isOK(res.turns)) {
+      applyTurnsData(res.turns.body);
+    } else if (res.turns) {
+      document.getElementById('turnsBody').innerHTML = `<tr><td colspan="6" class="muted">Failed to load activity log: ${esc(batchSubErrorMessage(res.turns))}</td></tr>`;
+    }
+
+    if (!(state && state.mode === 'memory-serve')) {
+      if (isOK(res.events)) {
+        applyEventsData(res.events.body);
+      } else if (res.events) {
+        document.getElementById('eventsBody').innerHTML = `<tr><td colspan="9" class="muted">Failed to load events: ${esc(batchSubErrorMessage(res.events))}</td></tr>`;
+      }
+
+      if (isOK(res.sessions)) {
+        applyToolSessionsData(res.sessions.body);
+      } else if (res.sessions) {
+        document.getElementById('toolSessionsBody').innerHTML = `<tr><td colspan="7" class="muted">Failed to load sessions: ${esc(batchSubErrorMessage(res.sessions))}</td></tr>`;
+      }
+    }
+
+    if (isOK(res.memories)) {
+      applyMemoriesData(res.memories.body);
+    } else if (res.memories) {
+      showMemMsg('Failed to load memories: ' + batchSubErrorMessage(res.memories), false);
+    }
+
+    if (isOK(res.schema_health)) {
+      applySchemaHealthData(res.schema_health.body);
+    } else if (res.schema_health) {
+      document.getElementById('schemaHealthSummary').textContent = 'Schema health unavailable: ' + batchSubErrorMessage(res.schema_health);
+    }
+
+    updateLastUpdatedLabel();
+  } catch (_) {
+    await refreshAllFallback();
+  }
 }
 
 document.addEventListener('keydown', ev => {
