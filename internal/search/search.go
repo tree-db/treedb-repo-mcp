@@ -117,30 +117,31 @@ type Response struct {
 
 // CodeOptions filters repo_chunks search.
 type CodeOptions struct {
-	Query                      string `json:"query"`
-	Ref                        string `json:"ref,omitempty"`         // optional git commit SHA/ref for commit-exact fail-closed search
-	Mode                       string `json:"mode,omitempty"`        // "lexical" (default), "hybrid", "vector"
-	VectorMode                 string `json:"vector_mode,omitempty"` // "quantized_rerank" (default), "exact"
-	Operator                   string `json:"operator,omitempty"`    // "or" (default), "and"
-	QueryMode                  string `json:"query_mode,omitempty"`  // "literal" (default), "boolean"
-	Fuzzy                      string `json:"fuzzy,omitempty"`       // "auto" (default), "off", "variants"
-	TopDir                     string `json:"top_dir,omitempty"`
-	SubDir                     string `json:"sub_dir,omitempty"`
-	Ext                        string `json:"ext,omitempty"`
-	Lang                       string `json:"lang,omitempty"`
-	Path                       string `json:"path,omitempty"`
-	PathPrefix                 string `json:"path_prefix,omitempty"`
-	PathGlob                   string `json:"path_glob,omitempty"`
-	ExcludeTests               bool   `json:"exclude_tests,omitempty"`
-	Author                     string `json:"author,omitempty"`
-	PageMin                    int    `json:"page_min,omitempty"`
-	PageMax                    int    `json:"page_max,omitempty"`
-	TopK                       int    `json:"top_k,omitempty"`
-	MaxChunksPerFile           int    `json:"max_chunks_per_file,omitempty"`
-	ResponseMode               string `json:"response_mode,omitempty"`     // "compact" (default), "passage", "chunk"
-	MaxPassageRunes            int    `json:"max_passage_runes,omitempty"` // default 900 (clamped 120..4000)
-	DedupeContent              *bool  `json:"dedupe_content,omitempty"`    // default true: collapse verbatim duplicate/mirror hits
-	Explain                    bool   `json:"explain,omitempty"`
+	Query                      string   `json:"query"`
+	Queries                    []string `json:"queries,omitempty"`     // batch queries (up to 6) searched in parallel in one call
+	Ref                        string   `json:"ref,omitempty"`         // optional git commit SHA/ref for commit-exact fail-closed search
+	Mode                       string   `json:"mode,omitempty"`        // "lexical" (default), "hybrid", "vector"
+	VectorMode                 string   `json:"vector_mode,omitempty"` // "quantized_rerank" (default), "exact"
+	Operator                   string   `json:"operator,omitempty"`    // "or" (default), "and"
+	QueryMode                  string   `json:"query_mode,omitempty"`  // "literal" (default), "boolean"
+	Fuzzy                      string   `json:"fuzzy,omitempty"`       // "auto" (default), "off", "variants"
+	TopDir                     string   `json:"top_dir,omitempty"`
+	SubDir                     string   `json:"sub_dir,omitempty"`
+	Ext                        string   `json:"ext,omitempty"`
+	Lang                       string   `json:"lang,omitempty"`
+	Path                       string   `json:"path,omitempty"`
+	PathPrefix                 string   `json:"path_prefix,omitempty"`
+	PathGlob                   string   `json:"path_glob,omitempty"`
+	ExcludeTests               bool     `json:"exclude_tests,omitempty"`
+	Author                     string   `json:"author,omitempty"`
+	PageMin                    int      `json:"page_min,omitempty"`
+	PageMax                    int      `json:"page_max,omitempty"`
+	TopK                       int      `json:"top_k,omitempty"`
+	MaxChunksPerFile           int      `json:"max_chunks_per_file,omitempty"`
+	ResponseMode               string   `json:"response_mode,omitempty"`     // "compact" (default), "passage", "chunk"
+	MaxPassageRunes            int      `json:"max_passage_runes,omitempty"` // default 900 (clamped 120..4000)
+	DedupeContent              *bool    `json:"dedupe_content,omitempty"`    // default true: collapse verbatim duplicate/mirror hits
+	Explain                    bool     `json:"explain,omitempty"`
 	internalFetchTopK          int
 	internalSkipArchivePenalty bool
 	internalDeferRefCollapse   bool
@@ -198,6 +199,7 @@ type PhraseOptions struct {
 // UnifiedOptions searches across repo files, GitHub issues, PRs, and comments concurrently.
 type UnifiedOptions struct {
 	Query           string   `json:"query"`
+	Queries         []string `json:"queries,omitempty"`     // batch queries (up to 6) searched in parallel in one call
 	Ref             string   `json:"ref,omitempty"`         // optional git commit SHA/ref for commit-exact fail-closed repo search
 	Sources         []string `json:"sources,omitempty"`     // default ["repo","issues","prs","comments"]
 	Mode            string   `json:"mode,omitempty"`        // "lexical" (default), "hybrid", "vector"
@@ -1280,6 +1282,172 @@ func (e *Engine) embedQuery(ctx context.Context, query string) ([]float32, error
 	return e.store.EmbedQuery(ctx, query)
 }
 
+func (e *Engine) embedQueryBatch(ctx context.Context, queries []string) ([][]float32, error) {
+	if len(queries) == 0 {
+		return nil, nil
+	}
+	prefix := e.store.QueryPrefix()
+	if prefix == "" {
+		return e.store.EmbedQueryBatch(ctx, queries)
+	}
+	prefixed := make([]string, len(queries))
+	for i, q := range queries {
+		prefixed[i] = prefix + q
+	}
+	return e.store.EmbedQueryBatch(ctx, prefixed)
+}
+
+func dedupeBatchQueries(primary string, queries []string, maxCount int) []string {
+	seen := make(map[string]struct{}, len(queries)+1)
+	out := make([]string, 0, len(queries)+1)
+	add := func(raw string) {
+		q := strings.TrimSpace(raw)
+		if q == "" {
+			return
+		}
+		key := strings.ToLower(q)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, q)
+	}
+	if primary != "" {
+		add(primary)
+	}
+	for _, q := range queries {
+		add(q)
+		if len(out) >= maxCount {
+			break
+		}
+	}
+	return out
+}
+
+func mergeBatchResponses(start time.Time, uniqueQueries []string, mode string, topK int, maxPerParent int, dedupeContent bool, responseMode string, subResults []Response, baseNotes []string) Response {
+	if maxPerParent <= 0 {
+		maxPerParent = 2
+	}
+	locUniqueFile := strings.EqualFold(strings.TrimSpace(responseMode), ResponseModeLocations) && maxPerParent == 1
+	type mergedHit struct {
+		hit     Hit
+		matches int
+	}
+	byKey := make(map[string]int, topK)
+	entries := make([]mergedHit, 0, topK)
+	var snap *SnapshotInfo
+	notes := appendUniqueNotes(nil, baseNotes...)
+	sumCands, sumOmitCap, sumOmitPost := 0, 0, 0
+	anySubTrunc, anyBudgetHit := false, false
+	for _, subRes := range subResults {
+		if snap == nil {
+			snap = subRes.Snapshot
+		}
+		notes = appendUniqueNotes(notes, subRes.Notes...)
+		if subRes.Stats != nil {
+			sumCands += subRes.Stats.CandidatesEvaluated
+			sumOmitCap += subRes.Stats.OmittedByParentCap
+			sumOmitPost += subRes.Stats.OmittedByPostFilter
+			if subRes.Stats.Truncated {
+				anySubTrunc = true
+			}
+			if subRes.Stats.CandidateBudgetExhausted {
+				anyBudgetHit = true
+			}
+		}
+		for _, h := range subRes.Hits {
+			var key string
+			if h.Path != "" {
+				key = h.Path
+				if !locUniqueFile {
+					if h.MatchLine > 0 {
+						key = fmt.Sprintf("%s#%d", h.Path, h.MatchLine)
+					} else {
+						key = fmt.Sprintf("%s#%d#%d", h.Path, h.StartLine, h.EndLine)
+					}
+				}
+			} else if locUniqueFile && h.Number > 0 {
+				key = fmt.Sprintf("gh:%d", h.Number)
+			} else {
+				key = fmt.Sprintf("%s:%d:%s:%s", h.Source, h.Number, h.ID, h.URL)
+			}
+			if idx, exists := byKey[key]; exists {
+				entries[idx].matches++
+				if h.Score > entries[idx].hit.Score {
+					entries[idx].hit.Score = h.Score
+				}
+				for _, dp := range h.DuplicatePaths {
+					if dp != "" && dp != entries[idx].hit.Path {
+						entries[idx].hit.DuplicatePaths = appendUniqueString(entries[idx].hit.DuplicatePaths, dp)
+					}
+				}
+			} else {
+				byKey[key] = len(entries)
+				entries = append(entries, mergedHit{hit: h, matches: 1})
+			}
+		}
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].matches != entries[j].matches {
+			return entries[i].matches > entries[j].matches
+		}
+		iTest := isTestSourcePath(entries[i].hit.Path)
+		jTest := isTestSourcePath(entries[j].hit.Path)
+		if iTest != jTest {
+			return !iTest
+		}
+		return entries[i].hit.Score > entries[j].hit.Score
+	})
+	merged := make([]Hit, len(entries))
+	for i, ent := range entries {
+		merged[i] = ent.hit
+	}
+	if dedupeContent && len(merged) > 1 {
+		usePassageHash := strings.EqualFold(strings.TrimSpace(responseMode), ResponseModePassage)
+		var omittedDedup int
+		merged, omittedDedup = dedupeCodeHits(merged, usePassageHash)
+		sumOmitPost += omittedDedup
+	}
+	if maxPerParent > 0 && len(merged) > 0 {
+		parentCounts := make(map[string]int, len(merged))
+		capped := make([]Hit, 0, len(merged))
+		for _, h := range merged {
+			var parentKey string
+			if h.Path != "" {
+				parentKey = "repo:" + h.Path
+			} else if h.Number > 0 {
+				parentKey = fmt.Sprintf("gh:%d", h.Number)
+			}
+			if parentKey != "" {
+				if parentCounts[parentKey] >= maxPerParent {
+					sumOmitCap++
+					continue
+				}
+				parentCounts[parentKey]++
+			}
+			capped = append(capped, h)
+		}
+		merged = capped
+	}
+	totalEntries := len(merged)
+	more := totalEntries > topK
+	if more {
+		merged = merged[:topK]
+	}
+	for i := range merged {
+		merged[i].Rank = i + 1
+	}
+	return Response{
+		Query:     strings.Join(uniqueQueries, " | "),
+		Mode:      mode,
+		ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
+		Snapshot:  snap,
+		Notes:     notes,
+		Stats:     buildResultStats(merged, max(sumCands, totalEntries), sumOmitCap, sumOmitPost, more || anySubTrunc, anyBudgetHit),
+		Hits:      merged,
+	}
+}
+
 func buildScalarFilter(leaves []collections.HybridScalarFilter) *collections.HybridScalarFilter {
 	if len(leaves) == 0 {
 		return nil
@@ -1318,10 +1486,107 @@ func extractSnippet(body, query string, analyzer collections.TextAnalyzer, analy
 // SearchCode searches repo_chunks using TreeDB Text-v2, IndexStatePostfilter,
 // MaxChunksPerParent, and optional vector RRF.
 func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, error) {
-	if strings.TrimSpace(opts.Query) == "" && hasFileListFilter(opts) {
+	if len(opts.Queries) > 0 {
+		uniqueQ := dedupeBatchQueries(opts.Query, opts.Queries, 6)
+		if len(uniqueQ) == 1 {
+			opts.Query = uniqueQ[0]
+			opts.Queries = nil
+		} else if len(uniqueQ) > 1 {
+			return e.searchCodeBatch(ctx, opts, uniqueQ)
+		}
+	}
+	if strings.TrimSpace(opts.Query) == "" && len(opts.Queries) == 0 && hasFileListFilter(opts) {
 		return e.listCodeFiles(ctx, opts, time.Now())
 	}
 	return e.searchCodeWithVec(ctx, opts, nil, false, nil)
+}
+
+func (e *Engine) searchCodeBatch(ctx context.Context, opts CodeOptions, uniqueQ []string) (Response, error) {
+	start := time.Now()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	topK := normalizeTopK(opts.TopK)
+	perQTopK := min(max(topK, 10), 25)
+	mode, err := e.resolveSearchMode(opts.Mode)
+	if err != nil {
+		return Response{}, err
+	}
+	pinnedRef := opts.Ref
+	if strings.TrimSpace(opts.Ref) != "" {
+		ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
+		if ovErr != nil {
+			return Response{}, ovErr
+		}
+		if ov != nil && ov.TargetSHA != "" {
+			pinnedRef = ov.TargetSHA
+		}
+	}
+	var preVecs [][]float32
+	var baseNotes []string
+	scopeVerified := false
+	if (mode == "hybrid" || mode == "vector") && e.store != nil && e.store.HasEmbedder() {
+		if err := e.store.VerifyEmbeddingForScope("repo"); err != nil {
+			if errors.Is(err, store.ErrEmbeddingBackfillPending) {
+				if mode == "vector" {
+					return Response{}, errVectorBackfillPending
+				}
+				mode = "lexical"
+				baseNotes = appendUniqueNotes(baseNotes, embeddingBackfillNote)
+			} else {
+				return Response{}, err
+			}
+		} else {
+			scopeVerified = true
+			preVecs, err = e.embedQueryBatch(ctx, uniqueQ)
+			if err != nil {
+				return Response{}, err
+			}
+		}
+	}
+
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	subResponses := make([]Response, len(uniqueQ))
+	subErrs := make([]error, len(uniqueQ))
+	var wg sync.WaitGroup
+	for i, q := range uniqueQ {
+		wg.Add(1)
+		go func(idx int, query string) {
+			defer wg.Done()
+			sub := opts
+			sub.Ref = pinnedRef
+			sub.Query = query
+			sub.Queries = nil
+			sub.Mode = mode
+			sub.TopK = perQTopK
+			var vec []float32
+			if idx < len(preVecs) {
+				vec = preVecs[idx]
+			}
+			res, subErr := e.searchCodeWithVec(subCtx, sub, vec, scopeVerified, nil)
+			subResponses[idx] = res
+			subErrs[idx] = subErr
+			if subErr != nil {
+				cancel()
+			}
+		}(i, q)
+	}
+	wg.Wait()
+
+	var firstErr error
+	for _, subErr := range subErrs {
+		if subErr == nil {
+			continue
+		}
+		if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(subErr, context.Canceled)) {
+			firstErr = subErr
+		}
+	}
+	if firstErr != nil {
+		return Response{}, firstErr
+	}
+	return mergeBatchResponses(start, uniqueQ, mode, topK, opts.MaxChunksPerFile, effectiveDedupeContent(opts.DedupeContent), opts.ResponseMode, subResponses, baseNotes), nil
 }
 
 func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precomputedVec []float32, scopeVerified bool, preResolvedOv *commitOverlay) (Response, error) {
@@ -2146,18 +2411,11 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			}
 		}
 		if len(uniqueP) > 0 {
+			if ctx == nil {
+				ctx = context.Background()
+			}
 			topK := normalizeTopK(opts.TopK)
 			perPTopK := min(max(topK, 10), 25)
-			type mergedHit struct {
-				hit     Hit
-				matches int
-			}
-			byKey := make(map[string]int, topK)
-			entries := make([]mergedHit, 0, topK)
-			var snap *SnapshotInfo
-			var notes []string
-			sumCands, sumOmitCap, sumOmitPost := 0, 0, 0
-			anySubTrunc, anyBudgetHit := false, false
 			pinnedRef := opts.Ref
 			if strings.TrimSpace(opts.Ref) != "" {
 				ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
@@ -2168,85 +2426,51 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 					pinnedRef = ov.TargetSHA
 				}
 			}
-			locUniqueFile := strings.EqualFold(strings.TrimSpace(opts.ResponseMode), ResponseModeLocations) && opts.MaxPerParent == 1
-			for _, p := range uniqueP {
+			subResponses := make([]Response, len(uniqueP))
+			subErrs := make([]error, len(uniqueP))
+			if len(uniqueP) == 1 {
 				sub := opts
 				sub.Ref = pinnedRef
-				sub.Phrase = p
+				sub.Phrase = uniqueP[0]
 				sub.Phrases = nil
 				sub.TopK = perPTopK
-				subRes, err := e.PhraseSearch(ctx, sub)
-				if err != nil {
-					return Response{}, err
-				}
-				if snap == nil {
-					snap = subRes.Snapshot
-				}
-				notes = appendUniqueNotes(notes, subRes.Notes...)
-				if subRes.Stats != nil {
-					sumCands += subRes.Stats.CandidatesEvaluated
-					sumOmitCap += subRes.Stats.OmittedByParentCap
-					sumOmitPost += subRes.Stats.OmittedByPostFilter
-					if subRes.Stats.Truncated {
-						anySubTrunc = true
-					}
-					if subRes.Stats.CandidateBudgetExhausted {
-						anyBudgetHit = true
-					}
-				}
-				for _, h := range subRes.Hits {
-					var key string
-					if h.Path != "" {
-						key = h.Path
-						if !locUniqueFile {
-							key = fmt.Sprintf("%s#%d", h.Path, h.MatchLine)
+				subResponses[0], subErrs[0] = e.PhraseSearch(ctx, sub)
+			} else {
+				subCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				var wg sync.WaitGroup
+				for i, p := range uniqueP {
+					wg.Add(1)
+					go func(idx int, phrase string) {
+						defer wg.Done()
+						sub := opts
+						sub.Ref = pinnedRef
+						sub.Phrase = phrase
+						sub.Phrases = nil
+						sub.TopK = perPTopK
+						res, err := e.PhraseSearch(subCtx, sub)
+						subResponses[idx] = res
+						subErrs[idx] = err
+						if err != nil {
+							cancel()
 						}
-					} else if locUniqueFile && h.Number > 0 {
-						key = fmt.Sprintf("gh:%d", h.Number)
-					} else {
-						key = fmt.Sprintf("%s:%d:%s:%s", h.Source, h.Number, h.ID, h.URL)
-					}
-					if idx, exists := byKey[key]; exists {
-						entries[idx].matches++
-						if h.Score > entries[idx].hit.Score {
-							entries[idx].hit.Score = h.Score
-						}
-					} else {
-						byKey[key] = len(entries)
-						entries = append(entries, mergedHit{hit: h, matches: 1})
-					}
+					}(i, p)
+				}
+				wg.Wait()
+			}
+			var firstErr error
+			for _, subErr := range subErrs {
+				if subErr == nil {
+					continue
+				}
+				if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(subErr, context.Canceled)) {
+					firstErr = subErr
 				}
 			}
-			sort.SliceStable(entries, func(i, j int) bool {
-				if entries[i].matches != entries[j].matches {
-					return entries[i].matches > entries[j].matches
-				}
-				iTest := isTestSourcePath(entries[i].hit.Path)
-				jTest := isTestSourcePath(entries[j].hit.Path)
-				if iTest != jTest {
-					return !iTest
-				}
-				return entries[i].hit.Score > entries[j].hit.Score
-			})
-			totalEntries := len(entries)
-			more := totalEntries > topK
-			if more {
-				entries = entries[:topK]
+			if firstErr != nil {
+				return Response{}, firstErr
 			}
-			hits := make([]Hit, len(entries))
-			for i, ent := range entries {
-				ent.hit.Rank = i + 1
-				hits[i] = ent.hit
-			}
-			return Response{
-				Query:     strings.Join(uniqueP, " | "),
-				Mode:      "phrase",
-				ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
-				Snapshot:  snap,
-				Notes:     notes,
-				Stats:     buildResultStats(hits, max(sumCands, totalEntries), sumOmitCap, sumOmitPost, more || anySubTrunc, anyBudgetHit),
-				Hits:      hits,
-			}, nil
+			return mergeBatchResponses(start, uniqueP, "phrase", topK, opts.MaxPerParent, opts.DedupeContent, opts.ResponseMode, subResponses, nil), nil
 		}
 	}
 	topK := normalizeTopK(opts.TopK)
@@ -2535,9 +2759,135 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	return resp, nil
 }
 
+func (e *Engine) searchUnifiedBatch(ctx context.Context, opts UnifiedOptions, uniqueQ []string, start time.Time) (Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	topK := normalizeTopK(opts.TopK)
+	perQTopK := min(max(topK, 10), 25)
+	mode, err := e.resolveSearchMode(opts.Mode)
+	if err != nil {
+		return Response{}, err
+	}
+	wantRepo, wantGH := false, false
+	if len(opts.Sources) == 0 {
+		wantRepo, wantGH = true, true
+	} else {
+		for _, src := range opts.Sources {
+			switch strings.ToLower(strings.TrimSpace(src)) {
+			case "repo", "code":
+				wantRepo = true
+			case "issue", "issues", "pr", "prs", "comment", "comments":
+				wantGH = true
+			default:
+				return Response{}, fmt.Errorf("unsupported source %q (want repo, issues, prs, or comments)", src)
+			}
+		}
+	}
+	if opts.PageMin > 0 || opts.PageMax > 0 {
+		wantGH = false
+	}
+	pinnedRef := opts.Ref
+	if strings.TrimSpace(opts.Ref) != "" {
+		if !wantRepo {
+			return Response{}, errors.New("commit-pinned ref is only supported when repo source is included")
+		}
+		ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
+		if ovErr != nil {
+			return Response{}, ovErr
+		}
+		if ov != nil && ov.TargetSHA != "" {
+			pinnedRef = ov.TargetSHA
+		}
+	}
+	var baseNotes []string
+	if (mode == "hybrid" || mode == "vector") && e.store != nil && e.store.HasEmbedder() {
+		backfillPending := false
+		if wantRepo {
+			if err := e.store.VerifyEmbeddingForScope("repo"); err != nil {
+				if errors.Is(err, store.ErrEmbeddingBackfillPending) {
+					backfillPending = true
+				} else {
+					return Response{}, err
+				}
+			}
+		}
+		if wantGH {
+			if err := e.store.VerifyEmbeddingForScope("github"); err != nil {
+				if errors.Is(err, store.ErrEmbeddingBackfillPending) {
+					backfillPending = true
+				} else {
+					return Response{}, err
+				}
+			}
+		}
+		if backfillPending {
+			if mode == "vector" {
+				return Response{}, errVectorBackfillPending
+			}
+			mode = "lexical"
+			baseNotes = appendUniqueNotes(baseNotes, embeddingBackfillNote)
+		} else {
+			// Pre-warm query embedding cache in a single batch RPC so concurrent
+			// SearchUnified sub-queries hit the cache in O(1).
+			if _, err := e.embedQueryBatch(ctx, uniqueQ); err != nil {
+				return Response{}, err
+			}
+		}
+	}
+
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	subResponses := make([]Response, len(uniqueQ))
+	subErrs := make([]error, len(uniqueQ))
+	var wg sync.WaitGroup
+	for i, q := range uniqueQ {
+		wg.Add(1)
+		go func(idx int, query string) {
+			defer wg.Done()
+			sub := opts
+			sub.Ref = pinnedRef
+			sub.Query = query
+			sub.Queries = nil
+			sub.Mode = mode
+			sub.TopK = perQTopK
+			res, subErr := e.SearchUnified(subCtx, sub)
+			subResponses[idx] = res
+			subErrs[idx] = subErr
+			if subErr != nil {
+				cancel()
+			}
+		}(i, q)
+	}
+	wg.Wait()
+
+	var firstErr error
+	for _, subErr := range subErrs {
+		if subErr == nil {
+			continue
+		}
+		if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(subErr, context.Canceled)) {
+			firstErr = subErr
+		}
+	}
+	if firstErr != nil {
+		return Response{}, firstErr
+	}
+	return mergeBatchResponses(start, uniqueQ, mode, topK, opts.MaxPerParent, effectiveDedupeContent(opts.DedupeContent), opts.ResponseMode, subResponses, baseNotes), nil
+}
+
 // SearchUnified fans out across repo code/docs, GitHub issues, PRs, and comments concurrently.
 func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Response, error) {
 	start := time.Now()
+	if len(opts.Queries) > 0 {
+		uniqueQ := dedupeBatchQueries(opts.Query, opts.Queries, 6)
+		if len(uniqueQ) == 1 {
+			opts.Query = uniqueQ[0]
+			opts.Queries = nil
+		} else if len(uniqueQ) > 1 {
+			return e.searchUnifiedBatch(ctx, opts, uniqueQ, start)
+		}
+	}
 	if strings.TrimSpace(opts.Query) == "" {
 		return Response{}, errors.New("query is required")
 	}

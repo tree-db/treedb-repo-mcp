@@ -351,6 +351,8 @@ func DecodeCodeOptions(data []byte, out *CodeOptions) error {
 		switch string(key) {
 		case "query":
 			out.Query, err = jsoncodec.String(val, dt, &scratch)
+		case "queries":
+			out.Queries, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "ref":
 			out.Ref, err = jsoncodec.String(val, dt, &scratch)
 		case "mode":
@@ -547,6 +549,8 @@ func DecodeUnifiedOptions(data []byte, out *UnifiedOptions) error {
 		switch string(key) {
 		case "query":
 			out.Query, err = jsoncodec.String(val, dt, &scratch)
+		case "queries":
+			out.Queries, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "ref":
 			out.Ref, err = jsoncodec.String(val, dt, &scratch)
 		case "sources":

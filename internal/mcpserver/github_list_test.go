@@ -746,8 +746,8 @@ func TestMCPListGitHubOpenTelemetryAndSchema(t *testing.T) {
 	if err := json.Unmarshal(rawList, &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 32 {
-		t.Fatalf("expected 32 tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 33 {
+		t.Fatalf("expected 33 tools, got %d", len(listResp.Result.Tools))
 	}
 	foundListTool, foundSearchGH := false, false
 	for _, td := range listResp.Result.Tools {

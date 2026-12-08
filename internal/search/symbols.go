@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -412,10 +413,9 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 			if maxTotal > 100 {
 				maxTotal = 100
 			}
-			merged := make([]SymbolHit, 0, maxTotal)
-			seenHit := make(map[string]struct{}, maxTotal)
-			var snap *SnapshotInfo
-			var notes []string
+			if ctx == nil {
+				ctx = context.Background()
+			}
 			pinnedRef := opts.Ref
 			if strings.TrimSpace(opts.Ref) != "" {
 				ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
@@ -426,17 +426,65 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 					pinnedRef = ov.TargetSHA
 				}
 			}
-			for _, n := range uniqueNames {
+			subResponses := make([]SymbolResponse, len(uniqueNames))
+			subErrs := make([]error, len(uniqueNames))
+			if len(uniqueNames) == 1 {
 				sub := opts
 				sub.Ref = pinnedRef
-				sub.Name = n
+				sub.Name = uniqueNames[0]
 				sub.Names = nil
 				sub.Query = ""
 				sub.TopK = perNameTopK
-				subRes, err := e.searchSymbolsWithMask(ctx, sub, excludePaths)
-				if err != nil {
-					return SymbolResponse{}, err
+				subResponses[0], subErrs[0] = e.searchSymbolsWithMask(ctx, sub, excludePaths)
+			} else {
+				subCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				sem := make(chan struct{}, min(len(uniqueNames), 6))
+				var wg sync.WaitGroup
+				for i, n := range uniqueNames {
+					wg.Add(1)
+					go func(idx int, name string) {
+						defer wg.Done()
+						select {
+						case sem <- struct{}{}:
+							defer func() { <-sem }()
+						case <-subCtx.Done():
+							subErrs[idx] = subCtx.Err()
+							return
+						}
+						sub := opts
+						sub.Ref = pinnedRef
+						sub.Name = name
+						sub.Names = nil
+						sub.Query = ""
+						sub.TopK = perNameTopK
+						res, err := e.searchSymbolsWithMask(subCtx, sub, excludePaths)
+						subResponses[idx] = res
+						subErrs[idx] = err
+						if err != nil {
+							cancel()
+						}
+					}(i, n)
 				}
+				wg.Wait()
+			}
+			var firstErr error
+			for _, subErr := range subErrs {
+				if subErr == nil {
+					continue
+				}
+				if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(subErr, context.Canceled)) {
+					firstErr = subErr
+				}
+			}
+			if firstErr != nil {
+				return SymbolResponse{}, firstErr
+			}
+			merged := make([]SymbolHit, 0, maxTotal)
+			seenHit := make(map[string]struct{}, maxTotal)
+			var snap *SnapshotInfo
+			var notes []string
+			for _, subRes := range subResponses {
 				if snap == nil {
 					snap = subRes.Snapshot
 				}

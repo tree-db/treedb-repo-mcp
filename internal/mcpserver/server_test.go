@@ -138,8 +138,8 @@ func TestDaemonRealtimeWatchAndMCPTransports(t *testing.T) {
 		"method":  "tools/list",
 	})
 	tools := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 32 {
-		t.Fatalf("expected 32 MCP tools, got %d", len(tools))
+	if len(tools) != 33 {
+		t.Fatalf("expected 33 MCP tools, got %d", len(tools))
 	}
 	foundCodeGraph := false
 	for _, rawTool := range tools {
@@ -1214,8 +1214,8 @@ func TestMCPToolAnnotationsAll27Tools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list: %v", err)
 	}
-	if len(rawList) >= 29000 {
-		t.Fatalf("expected full 32-tool tools/list < 29000 B, got %d B", len(rawList))
+	if len(rawList) >= 30000 {
+		t.Fatalf("expected full 33-tool tools/list < 30000 B, got %d B", len(rawList))
 	}
 
 	type ann struct {
@@ -1235,12 +1235,13 @@ func TestMCPToolAnnotationsAll27Tools(t *testing.T) {
 	if err := json.Unmarshal(rawList, &parsed); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(parsed.Result.Tools) != 32 {
-		t.Fatalf("expected 32 tools, got %d", len(parsed.Result.Tools))
+	if len(parsed.Result.Tools) != 33 {
+		t.Fatalf("expected 33 tools, got %d", len(parsed.Result.Tools))
 	}
 
 	readOnlyTools := map[string]bool{
 		"list_repos":        true,
+		"batch_query":       true,
 		"search":            true,
 		"search_code":       true,
 		"search_github":     true,
@@ -1322,8 +1323,8 @@ func TestMCPToolAnnotationsAll27Tools(t *testing.T) {
 			t.Fatalf("unexpected/unclassified tool %q in tools/list", tool.Name)
 		}
 	}
-	if readOnlyCount != 18 {
-		t.Fatalf("expected 18 pure read-only tools, got %d", readOnlyCount)
+	if readOnlyCount != 19 {
+		t.Fatalf("expected 19 pure read-only tools, got %d", readOnlyCount)
 	}
 
 	// Verify code-only mode (6 tools) stays < 6000 B and all 6 tools carry readOnly annotations.

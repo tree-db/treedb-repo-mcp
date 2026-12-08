@@ -86,7 +86,7 @@ type Server struct {
 	coordMu           sync.Mutex
 	coord             *coord.Service
 	coordStore        *store.Store
-	traceStore        *traces.TraceStore
+	traceStore        atomic.Pointer[traces.TraceStore]
 	ctrl              SyncController
 	multiMode         bool
 	memoryOnly        bool
@@ -650,8 +650,8 @@ func (s *Server) serverInstructionsFor(ctx context.Context) string {
 	}
 	return "Use treedb-repo-mcp FIRST before local recursive grep/rg scans or GitHub API pagination whenever researching or navigating any registered or GitHub repository. " +
 		"Start by calling list_repos; if a needed repository is not mounted, call register_repo(github_repo=\"owner/repo\", pinned=false, wait_lexical_sec=15) so lexical and AST symbol search are ready in seconds. " +
-		"Follow the 3-Step token-efficient workflow: " +
-		"(1 — Discover & Graph) call find_symbol(name=...|names=[...], defs_only=true, include_body=true), phrase_search(phrase=...|phrases=[...], response_mode=\"locations\", top_k=20) / search_code(query=..., response_mode=\"locations\", top_k=12) for unique-file ranked discovery (or omit query with path_prefix/path_glob to list files), and code_graph(symbols=[...], mode=\"call_tree\", path_prefix=...) to trace both upstream callers and downstream 2-hop callees with resolved Receiver.Method targets in one call. " +
+		"Follow the 3-Step token-efficient workflow (prefer batch_query to run heterogeneous read-only queries in parallel in one round-trip, or homogeneous batch fields phrases=[...], names=[...], queries=[...]): " +
+		"(1 — Discover & Graph) call batch_query(repo=..., queries=[...]) or parallel find_symbol(name=...|names=[...], defs_only=true, include_body=true), phrase_search(phrase=...|phrases=[...], response_mode=\"locations\", top_k=20) / search_code(query=...|queries=[...], response_mode=\"locations\", top_k=12) for unique-file ranked discovery (or omit query with path_prefix/path_glob to list files), and code_graph(symbols=[...], mode=\"call_tree\", path_prefix=...) to trace both upstream callers and downstream 2-hop callees with resolved Receiver.Method targets in one call. " +
 		"(2 — Batch File Outlines & Targeted Reads) call find_symbol(paths=[...]) to get complete AST symbol outlines across candidate files without reading whole files, then batch only key line spans into ONE get_file_context(paths=[{\"path\":...,\"start_line\":...,\"end_line\":...}, ...]) call. " +
 		"(3 — Verify & Stop) conclude as soon as target files/symbols/chains are verified. Use search_github(exclude_bots=true) + get_github_thread for issues/PRs. Pass ref=\"HEAD\" (or a commit SHA) for commit-exact verification. " +
 		"When NOT to use a remote MCP server: for uncommitted local working-tree edits, untracked files, or exact lines of a single local file you already have open for editing, read the local file directly (remote mirrors only index pushed git commits; a local stdio daemon with fsnotify tracks live dirty-tree edits). " +
@@ -671,10 +671,10 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args jsoncodec.R
 		_, _, _, _, _ = s.resolveCallerAgent(ctx, args)
 	}
 	var res toolCallResult
-	if name == "sync_now" || name == "list_github_open" {
+	if name == "sync_now" || name == "list_github_open" || name == "batch_query" {
 		// sync_now and list_github_open (with max_age_sec refresh) may call
 		// TriggerSync -> Server.SwapStore (which acquires runtimeMu.Lock),
-		// so dispatch without holding runtimeMu.RLock across TriggerSync.
+		// and batch_query manages runtimeMu.RLock per sub-query.
 		res = s.dispatchToolInner(ctx, name, args)
 	} else {
 		s.runtimeMu.RLock()
@@ -1500,6 +1500,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 	case "compute_lease":
 		return s.handleComputeLeaseTool(ctx, args)
 
+	case "batch_query":
+		return s.handleBatchQuery(ctx, args)
+
 	case "search":
 		var sel repoSelector
 		if err := decodeRepoSelector(args, &sel); err != nil {
@@ -1540,7 +1543,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 				opts.MaxChunksPerFile = 1
 			}
 			if opts.TopK == 0 {
-				if strings.TrimSpace(opts.Query) == "" {
+				if strings.TrimSpace(opts.Query) == "" && len(opts.Queries) == 0 {
 					opts.TopK = 50
 				} else {
 					opts.TopK = 12
@@ -3090,6 +3093,34 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 			},
 		},
 		{
+			Name:        "batch_query",
+			Description: "Run 1..16 heterogeneous read-only queries in parallel with shared repo/repos/ref defaults and per-subquery timings.",
+			Annotations: readOnlyAnn,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":  map[string]any{"type": "string"},
+					"repos": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"ref":   map[string]any{"type": "string"},
+					"queries": map[string]any{
+						"type":     "array",
+						"minItems": 1,
+						"maxItems": maxBatchQueries,
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"id":        map[string]any{"type": "string"},
+								"tool":      map[string]any{"type": "string"},
+								"arguments": map[string]any{"type": "object"},
+							},
+							"required": []string{"tool"},
+						},
+					},
+				},
+				"required": []string{"queries"},
+			},
+		},
+		{
 			Name:        "search",
 			Description: searchDesc,
 			Annotations: readOnlyAnn,
@@ -3100,6 +3131,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"repos":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"ref":               map[string]any{"type": "string"},
 					"query":             map[string]any{"type": "string"},
+					"queries":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch queries (<=6)."},
 					"sources":           map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"repo", "issues", "prs", "comments"}}},
 					"mode":              map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
 					"vector_mode":       map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}},
@@ -3117,7 +3149,6 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"dedupe_content":    map[string]any{"type": "boolean"},
 					"explain":           map[string]any{"type": "boolean"},
 				},
-				"required": []string{"query"},
 			},
 		},
 		{
@@ -3131,6 +3162,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"repos":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"ref":                 map[string]any{"type": "string"},
 					"query":               map[string]any{"type": "string"},
+					"queries":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch queries (<=6)."},
 					"mode":                map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
 					"vector_mode":         map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}},
 					"operator":            map[string]any{"type": "string", "enum": []string{"or", "and"}},
@@ -3822,19 +3854,14 @@ func (s *Server) SetTraceStore(ts *traces.TraceStore) {
 	if s == nil {
 		return
 	}
-	s.runtimeMu.Lock()
-	s.traceStore = ts
-	s.runtimeMu.Unlock()
+	s.traceStore.Store(ts)
 }
 
 func (s *Server) activeTraceStore() *traces.TraceStore {
 	if s == nil {
 		return nil
 	}
-	s.runtimeMu.RLock()
-	ts := s.traceStore
-	s.runtimeMu.RUnlock()
-	if ts != nil {
+	if ts := s.traceStore.Load(); ts != nil {
 		return ts
 	}
 	if s.dynCtrl != nil {
