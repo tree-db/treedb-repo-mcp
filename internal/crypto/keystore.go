@@ -637,20 +637,27 @@ func (ks *KeyStore) refreshIfStale() error {
 	if ks == nil || ks.coord == nil {
 		return nil
 	}
-	sameGen := ks.coord.gen.Load() == ks.seenGen.Load()
-	if sameGen {
+	if ks.coord.gen.Load() == ks.seenGen.Load() {
 		info, statErr := os.Stat(ks.path)
-		if statErr != nil {
-			if os.IsNotExist(statErr) && !ks.hasSnapshot.Load() && ks.coord.gen.Load() == 0 {
+		if statErr == nil {
+			if ks.hasSnapshot.Load() &&
+				info.Size() == ks.lastFileSize.Load() &&
+				info.ModTime().UnixNano() == ks.lastModUnixNano.Load() {
 				return nil
 			}
-			// Snapshot disappeared or became unreadable: fail closed.
+		} else if os.IsNotExist(statErr) {
+			// Fast path: before the first snapshot is ever committed, a missing
+			// file is expected. If a concurrent writer committed the first
+			// snapshot between os.Stat and this check (hasSnapshot/coord.gen
+			// advanced), fall through to the locked slow path below; if the
+			// file was genuinely deleted after a committed update, the locked
+			// slow path still fails closed.
+			if !ks.hasSnapshot.Load() && ks.coord.gen.Load() == 0 {
+				return nil
+			}
+		} else {
+			// Non-ENOENT stat error (e.g., EACCES/EIO): fail closed.
 			return fmt.Errorf("crypto: stat keystore %q: %w", ks.path, statErr)
-		}
-		if ks.hasSnapshot.Load() &&
-			info.Size() == ks.lastFileSize.Load() &&
-			info.ModTime().UnixNano() == ks.lastModUnixNano.Load() {
-			return nil
 		}
 	}
 	ks.mu.Lock()

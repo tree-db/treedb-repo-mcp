@@ -786,6 +786,103 @@ func TestEnvelopeCipher_ConcurrentRace(t *testing.T) {
 	wg.Wait()
 }
 
+func TestKeyStore_RefreshIfStale_ConcurrentFirstPersistAndPostCommitDelete(t *testing.T) {
+	ctx := context.Background()
+	prov, err := NewStaticKeyProvider(map[string][]byte{"kek-1": mustRandomKey(t)})
+	if err != nil {
+		t.Fatalf("NewStaticKeyProvider: %v", err)
+	}
+
+	// Part 1: Hammer the 0->1 first-persist TOCTOU window across 50 fresh empty
+	// keystores with 16 goroutines released simultaneously via a barrier.
+	for iter := 0; iter < 50; iter++ {
+		ksPath := filepath.Join(t.TempDir(), fmt.Sprintf("keystore-first-persist-%d.json", iter))
+		ks, err := OpenKeyStore(ksPath, prov, "kek-1")
+		if err != nil {
+			t.Fatalf("iter %d OpenKeyStore: %v", iter, err)
+		}
+		cipher, err := NewEnvelopeCipher(ks, EnvelopeCipherOptions{MaxCachedDEKs: 8})
+		if err != nil {
+			t.Fatalf("iter %d NewEnvelopeCipher: %v", iter, err)
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		for g := 0; g < 16; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-startCh
+				tid := fmt.Sprintf("tenant-%d", id%4)
+				tCtx := WithTenantID(ctx, tid)
+				aad := []byte(fmt.Sprintf("%s|iter-%d|g-%d", tid, iter, id))
+				pt := []byte(fmt.Sprintf("payload-%d-%d", iter, id))
+				ct, err := cipher.Encrypt(tCtx, aad, pt)
+				if err != nil {
+					t.Errorf("iter %d g=%d Encrypt: %v", iter, id, err)
+					return
+				}
+				got, err := cipher.Decrypt(ctx, aad, ct)
+				if err != nil {
+					t.Errorf("iter %d g=%d Decrypt: %v", iter, id, err)
+					return
+				}
+				if !bytes.Equal(got, pt) {
+					t.Errorf("iter %d g=%d round-trip mismatch", iter, id)
+					return
+				}
+				rec, err := ks.GetOrCreateActiveDEK(ctx, tid)
+				if err != nil {
+					t.Errorf("iter %d g=%d GetOrCreateActiveDEK: %v", iter, id, err)
+					return
+				}
+				if ks.IsKeyRevoked(rec.KeyID) {
+					t.Errorf("iter %d g=%d active key %q unexpectedly reported revoked", iter, id, rec.KeyID)
+				}
+			}(g)
+		}
+		close(startCh)
+		wg.Wait()
+		if t.Failed() {
+			return
+		}
+	}
+
+	// Part 2: Fail-closed negative control — deleting a committed keystore on disk
+	// MUST still fail closed on Encrypt, Decrypt, and IsKeyRevoked.
+	ksPath := filepath.Join(t.TempDir(), "keystore-deleted-after-commit.json")
+	ks, err := OpenKeyStore(ksPath, prov, "kek-1")
+	if err != nil {
+		t.Fatalf("OpenKeyStore(delete test): %v", err)
+	}
+	cipher, err := NewEnvelopeCipher(ks, EnvelopeCipherOptions{MaxCachedDEKs: 8})
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher(delete test): %v", err)
+	}
+	tCtx := WithTenantID(ctx, "tenant-a")
+	aad := []byte("tenant-a|tr-1|sp-1")
+	ct, err := cipher.Encrypt(tCtx, aad, []byte("secret"))
+	if err != nil {
+		t.Fatalf("initial Encrypt: %v", err)
+	}
+	rec, err := ks.GetActiveDEK(ctx, "tenant-a")
+	if err != nil {
+		t.Fatalf("GetActiveDEK: %v", err)
+	}
+	if err := os.Remove(ksPath); err != nil {
+		t.Fatalf("os.Remove(%s): %v", ksPath, err)
+	}
+	if _, err := cipher.Encrypt(tCtx, aad, []byte("after-delete")); err == nil {
+		t.Fatalf("expected Encrypt to fail closed after keystore deletion, got nil")
+	}
+	if _, err := cipher.Decrypt(ctx, aad, ct); err == nil {
+		t.Fatalf("expected Decrypt to fail closed after keystore deletion, got nil")
+	}
+	if !ks.IsKeyRevoked(rec.KeyID) {
+		t.Fatalf("expected IsKeyRevoked(%q) to fail closed (true) after keystore deletion", rec.KeyID)
+	}
+}
+
 func BenchmarkEnvelopeCipherEncryptDecrypt(b *testing.B) {
 	ctx := context.Background()
 	prov, err := NewStaticKeyProvider(map[string][]byte{"kek-1": mustRandomKey(b)})
