@@ -936,3 +936,120 @@ func TestAddRepoToRegistryPreservesExistingSettings(t *testing.T) {
 		t.Fatalf("existing settings lost on toggle: %+v", saved2)
 	}
 }
+
+func TestRegistryEmbeddingFailoverTOMLAndJSONRoundTrip(t *testing.T) {
+	tmp := t.TempDir()
+	repoA := filepath.Join(tmp, "repo-a")
+	repoB := filepath.Join(tmp, "repo-b")
+	if err := os.MkdirAll(repoA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Priority order is intentionally non-alphabetical (zeta before alpha) to prove
+	// TOML save/reload does NOT sort base_urls.
+	tomlSrc := `
+[defaults.embedding]
+provider = "openai_compat"
+dimensions = 768
+model = "nomic-embed"
+base_urls = ["http://zeta.local:8089/v1", "http://alpha.local:8089/v1"]
+failover_cooldown = "45s"
+normalize = true
+
+[[repos]]
+name = "org/a"
+path = "` + repoA + `"
+
+[[repos]]
+name = "org/b"
+path = "` + repoB + `"
+[repos.embedding]
+provider = "openai_compat"
+dimensions = 768
+model = "nomic-embed"
+base_url = "http://zeta.local:8089/v1"
+normalize = true
+`
+	tomlPath := filepath.Join(tmp, "repos.toml")
+	if err := os.WriteFile(tomlPath, []byte(tomlSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := LoadRegistry(tomlPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry TOML: %v", err)
+	}
+	wantURLs := []string{"http://zeta.local:8089/v1", "http://alpha.local:8089/v1"}
+	if reg.Defaults.Embedding == nil || !reflect.DeepEqual(reg.Defaults.Embedding.BaseURLs, wantURLs) {
+		t.Fatalf("Defaults.Embedding.BaseURLs = %v, want %v", reg.Defaults.Embedding, wantURLs)
+	}
+	if reg.Defaults.Embedding.FailoverCooldown != "45s" {
+		t.Fatalf("Defaults.Embedding.FailoverCooldown = %q, want 45s", reg.Defaults.Embedding.FailoverCooldown)
+	}
+
+	// Save and reload TOML: priority order and cooldown must survive intact.
+	savedPath := filepath.Join(tmp, "saved.toml")
+	if err := SaveRegistry(savedPath, reg); err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+	reg2, err := LoadRegistry(savedPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry saved: %v", err)
+	}
+	if reg2.Defaults.Embedding == nil || !reflect.DeepEqual(reg2.Defaults.Embedding.BaseURLs, wantURLs) {
+		t.Fatalf("round-trip BaseURLs = %v, want %v (must preserve priority order)", reg2.Defaults.Embedding, wantURLs)
+	}
+	if reg2.Defaults.Embedding.FailoverCooldown != "45s" {
+		t.Fatalf("round-trip FailoverCooldown = %q, want 45s", reg2.Defaults.Embedding.FailoverCooldown)
+	}
+
+	resolved, _, _, err := ResolveRepoConfigs(reg2, savedPath)
+	if err != nil {
+		t.Fatalf("ResolveRepoConfigs: %v", err)
+	}
+	if len(resolved) != 2 {
+		t.Fatalf("resolved len = %d, want 2", len(resolved))
+	}
+	if !reflect.DeepEqual(resolved[0].Config.Embedding.EffectiveBaseURLs(), wantURLs) {
+		t.Fatalf("repo[0] inherited EffectiveBaseURLs = %v, want %v", resolved[0].Config.Embedding.EffectiveBaseURLs(), wantURLs)
+	}
+	if resolved[0].Config.Embedding.EffectiveFailoverCooldown() != 45*time.Second {
+		t.Fatalf("repo[0] inherited cooldown = %v, want 45s", resolved[0].Config.Embedding.EffectiveFailoverCooldown())
+	}
+	// Fingerprint of multi-URL repo[0] must equal single-URL repo[1] sharing primary URL.
+	if resolved[0].Config.Embedding.Fingerprint() != resolved[1].Config.Embedding.Fingerprint() {
+		t.Fatalf("fingerprint mismatch between base_urls and base_url: %q vs %q",
+			resolved[0].Config.Embedding.Fingerprint(), resolved[1].Config.Embedding.Fingerprint())
+	}
+
+	// JSON decoding round-trip.
+	jsonSrc := `{
+		"defaults": {
+			"embedding": {
+				"provider": "openai_compat",
+				"dimensions": 768,
+				"model": "nomic-embed",
+				"base_urls": ["http://zeta.local:8089/v1", "http://alpha.local:8089/v1"],
+				"failover_cooldown": "20s",
+				"normalize": true
+			}
+		},
+		"repos": [{"name": "org/a", "path": "` + filepath.ToSlash(repoA) + `"}]
+	}`
+	jsonPath := filepath.Join(tmp, "repos.json")
+	if err := os.WriteFile(jsonPath, []byte(jsonSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	regJSON, err := LoadRegistry(jsonPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry JSON: %v", err)
+	}
+	if regJSON.Defaults.Embedding == nil || !reflect.DeepEqual(regJSON.Defaults.Embedding.BaseURLs, wantURLs) {
+		t.Fatalf("JSON Defaults.Embedding.BaseURLs = %+v, want %v", regJSON.Defaults.Embedding, wantURLs)
+	}
+	if regJSON.Defaults.Embedding.FailoverCooldown != "20s" {
+		t.Fatalf("JSON Defaults.Embedding.FailoverCooldown = %q, want 20s", regJSON.Defaults.Embedding.FailoverCooldown)
+	}
+}

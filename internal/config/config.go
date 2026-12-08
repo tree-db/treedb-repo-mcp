@@ -31,6 +31,7 @@ const (
 	SourceKindCorpus  = "corpus"
 
 	DefaultOpenAICompatBatchSize               = 128
+	DefaultEmbedFailoverCooldown time.Duration = 30 * time.Second
 	DefaultMaxDocBytes           int64         = 128 << 20 // 128 MiB max per binary document (e.g. PDF)
 	DefaultPDFMaxPages           int           = 2500
 	DefaultPDFMaxExtractedBytes  int64         = 16 << 20 // 16 MiB cap on extracted text per PDF
@@ -52,6 +53,8 @@ type EmbeddingConfig struct {
 	IdleTTL          string            `json:"idle_ttl,omitempty"`
 	Dimensions       int               `json:"dimensions,omitempty"`
 	BaseURL          string            `json:"base_url,omitempty"`
+	BaseURLs         []string          `json:"base_urls,omitempty"`
+	FailoverCooldown string            `json:"failover_cooldown,omitempty"`
 	Model            string            `json:"model,omitempty"`
 	APIKeyEnv        string            `json:"api_key_env,omitempty"`
 	BatchSize        int               `json:"batch_size,omitempty"`
@@ -67,6 +70,47 @@ type EmbeddingConfig struct {
 // Enabled reports whether semantic vector indexing and hybrid RRF search are configured.
 func (e EmbeddingConfig) Enabled() bool {
 	return strings.TrimSpace(e.Provider) != "" && e.Dimensions > 0
+}
+
+// EffectiveBaseURLs returns the deduplicated, trimmed, priority-ordered list of
+// embedding endpoint base URLs (BaseURL first if non-empty, followed by unique
+// non-empty entries from BaseURLs).
+func (e EmbeddingConfig) EffectiveBaseURLs() []string {
+	out := make([]string, 0, 1+len(e.BaseURLs))
+	seen := make(map[string]struct{}, 1+len(e.BaseURLs))
+	add := func(raw string) {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			return
+		}
+		if _, dup := seen[u]; dup {
+			return
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+	add(e.BaseURL)
+	for _, u := range e.BaseURLs {
+		add(u)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// EffectiveFailoverCooldown returns the configured failover cooldown duration,
+// defaulting to DefaultEmbedFailoverCooldown when unset, invalid, or negative.
+func (e EmbeddingConfig) EffectiveFailoverCooldown() time.Duration {
+	raw := strings.TrimSpace(e.FailoverCooldown)
+	if raw == "" {
+		return DefaultEmbedFailoverCooldown
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return DefaultEmbedFailoverCooldown
+	}
+	return d
 }
 
 // EffectiveEncodingFormat returns the normalized HTTP wire encoding format ("float" or "base64").
@@ -102,6 +146,15 @@ func (e EmbeddingConfig) Validate() error {
 			return fmt.Errorf("embedding idle_ttl must be >= 0, got %q", e.IdleTTL)
 		}
 	}
+	if strings.TrimSpace(e.FailoverCooldown) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(e.FailoverCooldown))
+		if err != nil {
+			return fmt.Errorf("invalid embedding failover_cooldown %q: %w", e.FailoverCooldown, err)
+		}
+		if d < 0 {
+			return fmt.Errorf("embedding failover_cooldown must be >= 0, got %q", e.FailoverCooldown)
+		}
+	}
 	switch strings.ToLower(strings.TrimSpace(e.EncodingFormat)) {
 	case "", EncodingFormatFloat, EncodingFormatBase64:
 	default:
@@ -130,7 +183,10 @@ func (e EmbeddingConfig) Fingerprint() string {
 		return fmt.Sprintf("v1|hashing|%d", e.Dimensions)
 	}
 	var b strings.Builder
-	baseURLForHash := strings.TrimSpace(e.BaseURL)
+	baseURLForHash := ""
+	if urls := e.EffectiveBaseURLs(); len(urls) > 0 {
+		baseURLForHash = urls[0]
+	}
 	if provider == "managed_llama" {
 		// Managed local llama-server binds an ephemeral loopback port per wake;
 		// keep Fingerprint stable across daemon restarts and idle auto-sleep.
@@ -168,6 +224,8 @@ func (e EmbeddingConfig) OptionsMap() map[string]string {
 	}
 	if e.BaseURL != "" {
 		opts["base_url"] = e.BaseURL
+	} else if urls := e.EffectiveBaseURLs(); len(urls) > 0 {
+		opts["base_url"] = urls[0]
 	}
 	if e.Model != "" {
 		opts["model"] = e.Model
@@ -218,6 +276,24 @@ func (e EmbeddingConfig) OptionsMap() map[string]string {
 		opts["max_context_tokens"] = fmt.Sprintf("%d", e.MaxContextTokens)
 	}
 	return opts
+}
+
+// OptionsMapForBaseURL returns a cloned OptionsMap with base_url overridden to baseURL.
+func (e EmbeddingConfig) OptionsMapForBaseURL(baseURL string) map[string]string {
+	opts := e.OptionsMap()
+	if opts == nil {
+		return nil
+	}
+	cloned := make(map[string]string, len(opts)+1)
+	for k, v := range opts {
+		cloned[k] = v
+	}
+	if u := strings.TrimSpace(baseURL); u != "" {
+		cloned["base_url"] = u
+	} else {
+		delete(cloned, "base_url")
+	}
+	return cloned
 }
 
 // Config configures indexing, realtime sync, and MCP serving for one repository.

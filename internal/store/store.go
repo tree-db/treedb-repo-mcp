@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -402,20 +403,10 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 	}
 
 	if cfg.Embedding.Enabled() {
-		embCfg := embedding.Config{
-			Provider:   cfg.Embedding.Provider,
-			Dimensions: cfg.Embedding.Dimensions,
-			Options:    cfg.Embedding.OptionsMap(),
-		}
-		emb, err := embedding.DefaultRegistry().Create(embCfg)
+		emb, qEmb, err := buildStoreEmbedders(cfg.Embedding)
 		if err != nil {
 			_ = s.Close()
-			return nil, fmt.Errorf("create embedder %q: %w", cfg.Embedding.Provider, err)
-		}
-		qEmb, err := embedding.DefaultRegistry().Create(embCfg)
-		if err != nil {
-			_ = s.Close()
-			return nil, fmt.Errorf("create query embedder %q: %w", cfg.Embedding.Provider, err)
+			return nil, err
 		}
 		s.embedder = emb
 		s.queryEmbedder = qEmb
@@ -794,6 +785,18 @@ func (s *Store) Close() error {
 	if s.closeDB != nil {
 		if err := s.closeDB(); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	if c, ok := s.embedder.(io.Closer); ok {
+		if err := c.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.queryEmbedder != nil && s.queryEmbedder != s.embedder {
+		if c, ok := s.queryEmbedder.(io.Closer); ok {
+			if err := c.Close(); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return errors.Join(errs...)

@@ -293,6 +293,7 @@ func ApplyEmbedPresetForSourceKind(cfg *EmbeddingConfig, presetName, sourceKind 
 		cfg.Dimensions = 0
 		cfg.Model = ""
 		cfg.BaseURL = ""
+		cfg.BaseURLs = nil
 		cfg.QueryPrefix = ""
 		return nil
 	}
@@ -301,6 +302,7 @@ func ApplyEmbedPresetForSourceKind(cfg *EmbeddingConfig, presetName, sourceKind 
 			cfg.Provider = "managed_llama"
 		}
 		cfg.BaseURL = ""
+		cfg.BaseURLs = nil
 		if strings.TrimSpace(cfg.IdleTTL) == "" {
 			cfg.IdleTTL = "5m"
 		}
@@ -310,7 +312,7 @@ func ApplyEmbedPresetForSourceKind(cfg *EmbeddingConfig, presetName, sourceKind 
 	if strings.TrimSpace(cfg.Model) == "" {
 		cfg.Model = p.Model
 	}
-	if !cfg.Managed && strings.TrimSpace(cfg.BaseURL) == "" && p.DefaultBaseURL != "" {
+	if !cfg.Managed && len(cfg.EffectiveBaseURLs()) == 0 && p.DefaultBaseURL != "" {
 		cfg.BaseURL = p.DefaultBaseURL
 	}
 	if cfg.Dimensions <= 0 {

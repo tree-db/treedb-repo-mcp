@@ -107,23 +107,23 @@ func (t *TLSConfig) BuildTLSConfig() (*tls.Config, error) {
 // RegistryConfig defines a multi-repository treedb-repo-mcp daemon configuration
 // loaded from repos.toml (or repos.json).
 type RegistryConfig struct {
-	SocketPath           string       `json:"socket_path,omitempty"`
-	HTTPAddr             string       `json:"http_addr,omitempty"`
-	DefaultRepo          string       `json:"default_repo,omitempty"`
-	ManagedMirrorsDir    string       `json:"managed_mirrors_dir,omitempty"`
-	ManagedDataDir       string       `json:"managed_data_dir,omitempty"`
-	ControlDBDir         string       `json:"control_db_dir,omitempty"`
-	TracesDBDir          string       `json:"traces_db_dir,omitempty"`
-	DisableTracesDB      bool         `json:"disable_traces_db,omitempty"`
-	OTLPHTTP             bool         `json:"otlp_http,omitempty"`
-	AllowRepoAdmin       bool         `json:"allow_repo_admin,omitempty"`
+	SocketPath               string       `json:"socket_path,omitempty"`
+	HTTPAddr                 string       `json:"http_addr,omitempty"`
+	DefaultRepo              string       `json:"default_repo,omitempty"`
+	ManagedMirrorsDir        string       `json:"managed_mirrors_dir,omitempty"`
+	ManagedDataDir           string       `json:"managed_data_dir,omitempty"`
+	ControlDBDir             string       `json:"control_db_dir,omitempty"`
+	TracesDBDir              string       `json:"traces_db_dir,omitempty"`
+	DisableTracesDB          bool         `json:"disable_traces_db,omitempty"`
+	OTLPHTTP                 bool         `json:"otlp_http,omitempty"`
+	AllowRepoAdmin           bool         `json:"allow_repo_admin,omitempty"`
 	RepoIdleTTL              string       `json:"repo_idle_ttl,omitempty"`
 	MaxManagedRepos          int          `json:"max_managed_repos,omitempty"`
 	MaxConcurrentMaintenance int          `json:"max_concurrent_maintenance,omitempty"`
 	LexicalFirstBackfill     *bool        `json:"lexical_first_backfill,omitempty"`
-	TLS                  *TLSConfig   `json:"tls,omitempty"`
-	Defaults             RepoSettings `json:"defaults,omitempty"`
-	Repos                []RepoEntry  `json:"repos"`
+	TLS                      *TLSConfig   `json:"tls,omitempty"`
+	Defaults                 RepoSettings `json:"defaults,omitempty"`
+	Repos                    []RepoEntry  `json:"repos"`
 }
 
 // EffectiveLexicalFirstBackfill returns whether new embedding-enabled repos
@@ -390,6 +390,10 @@ func decodeEmbeddingConfigJSON(data []byte) (*EmbeddingConfig, error) {
 			e.Dimensions, fErr = jsoncodec.Int(val, dt)
 		case "base_url":
 			e.BaseURL, fErr = jsoncodec.String(val, dt, &scratch)
+		case "base_urls":
+			e.BaseURLs, fErr = jsoncodec.StringSlice(val, dt, &scratch)
+		case "failover_cooldown":
+			e.FailoverCooldown, fErr = jsoncodec.String(val, dt, &scratch)
 		case "model":
 			e.Model, fErr = jsoncodec.String(val, dt, &scratch)
 		case "api_key_env":
@@ -977,9 +981,23 @@ func applyRepoSettings(cfg *Config, s RepoSettings) error {
 		cfg.PDFChunkOverlapRunes = s.PDFChunkOverlapRunes
 	}
 	if s.Embedding != nil {
-		cfg.Embedding = *s.Embedding
+		cfg.Embedding = cloneEmbeddingConfig(*s.Embedding)
 	}
 	return nil
+}
+
+func cloneEmbeddingConfig(e EmbeddingConfig) EmbeddingConfig {
+	cp := e
+	if len(e.BaseURLs) > 0 {
+		cp.BaseURLs = append([]string(nil), e.BaseURLs...)
+	}
+	if len(e.ExtraOptions) > 0 {
+		cp.ExtraOptions = make(map[string]string, len(e.ExtraOptions))
+		for k, v := range e.ExtraOptions {
+			cp.ExtraOptions[k] = v
+		}
+	}
+	return cp
 }
 
 func mergeRepoSettings(existing, incoming RepoSettings) RepoSettings {
@@ -1076,7 +1094,7 @@ func mergeRepoSettings(existing, incoming RepoSettings) RepoSettings {
 		merged.PDFChunkOverlapRunes = incoming.PDFChunkOverlapRunes
 	}
 	if incoming.Embedding != nil {
-		embCopy := *incoming.Embedding
+		embCopy := cloneEmbeddingConfig(*incoming.Embedding)
 		merged.Embedding = &embCopy
 	}
 	return merged
@@ -1718,6 +1736,18 @@ func setEmbeddingTOMLKey(e *EmbeddingConfig, key, valRaw string) error {
 			return fmt.Errorf("base_url: %w", err)
 		}
 		e.BaseURL = v
+	case "base_urls":
+		v, err := parseTOMLStringArray(valRaw)
+		if err != nil {
+			return fmt.Errorf("base_urls: %w", err)
+		}
+		e.BaseURLs = v
+	case "failover_cooldown":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("failover_cooldown: %w", err)
+		}
+		e.FailoverCooldown = v
 	case "model":
 		v, err := parseTOMLString(valRaw)
 		if err != nil {
@@ -2167,6 +2197,12 @@ func writeEmbeddingTOML(b *strings.Builder, e EmbeddingConfig) {
 	if strings.TrimSpace(e.BaseURL) != "" {
 		fmt.Fprintf(b, "base_url = %s\n", strconv.Quote(e.BaseURL))
 	}
+	if len(e.BaseURLs) > 0 {
+		fmt.Fprintf(b, "base_urls = %s\n", formatTOMLOrderedStringArray(e.BaseURLs))
+	}
+	if strings.TrimSpace(e.FailoverCooldown) != "" {
+		fmt.Fprintf(b, "failover_cooldown = %s\n", strconv.Quote(strings.TrimSpace(e.FailoverCooldown)))
+	}
 	if strings.TrimSpace(e.Model) != "" {
 		fmt.Fprintf(b, "model = %s\n", strconv.Quote(e.Model))
 	}
@@ -2197,8 +2233,12 @@ func writeEmbeddingTOML(b *strings.Builder, e EmbeddingConfig) {
 func formatTOMLStringArray(items []string) string {
 	sorted := append([]string(nil), items...)
 	sort.Strings(sorted)
-	quoted := make([]string, len(sorted))
-	for i, s := range sorted {
+	return formatTOMLOrderedStringArray(sorted)
+}
+
+func formatTOMLOrderedStringArray(items []string) string {
+	quoted := make([]string, len(items))
+	for i, s := range items {
 		quoted[i] = strconv.Quote(s)
 	}
 	return "[" + strings.Join(quoted, ", ") + "]"

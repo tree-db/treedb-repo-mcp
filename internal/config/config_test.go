@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -482,5 +483,119 @@ func TestRichDocConfigDefaultsOverridesAndClassification(t *testing.T) {
 	}
 	if _, _, ok, _ := corpusCfg.ClassifyRepoFile("spec.docx"); ok {
 		t.Fatalf("expected spec.docx excluded after SetIndexRichDocs(false)")
+	}
+}
+
+func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testing.T) {
+	single := EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 768,
+		BaseURL:    "http://192.168.0.171:8089/v1",
+		Model:      "nomic-embed",
+		Normalize:  true,
+	}
+	multiOnly := EmbeddingConfig{
+		Provider:         "openai_compat",
+		Dimensions:       768,
+		BaseURLs:         []string{" http://192.168.0.171:8089/v1 ", "http://192.168.0.185:8089/v1", "http://192.168.0.171:8089/v1", "  "},
+		FailoverCooldown: "45s",
+		Model:            "nomic-embed",
+		Normalize:        true,
+	}
+	mixed := EmbeddingConfig{
+		Provider:         "openai_compat",
+		Dimensions:       768,
+		BaseURL:          "http://192.168.0.171:8089/v1",
+		BaseURLs:         []string{"http://192.168.0.185:8089/v1", "http://192.168.0.111:8089/v1"},
+		FailoverCooldown: "15s",
+		Model:            "nomic-embed",
+		Normalize:        true,
+	}
+
+	if err := multiOnly.Validate(); err != nil {
+		t.Fatalf("multiOnly.Validate(): %v", err)
+	}
+	if err := mixed.Validate(); err != nil {
+		t.Fatalf("mixed.Validate(): %v", err)
+	}
+
+	wantMulti := []string{"http://192.168.0.171:8089/v1", "http://192.168.0.185:8089/v1"}
+	if got := multiOnly.EffectiveBaseURLs(); !reflect.DeepEqual(got, wantMulti) {
+		t.Fatalf("multiOnly.EffectiveBaseURLs() = %v, want %v", got, wantMulti)
+	}
+	wantMixed := []string{"http://192.168.0.171:8089/v1", "http://192.168.0.185:8089/v1", "http://192.168.0.111:8089/v1"}
+	if got := mixed.EffectiveBaseURLs(); !reflect.DeepEqual(got, wantMixed) {
+		t.Fatalf("mixed.EffectiveBaseURLs() = %v, want %v", got, wantMixed)
+	}
+	if got := (EmbeddingConfig{}).EffectiveBaseURLs(); got != nil {
+		t.Fatalf("empty EffectiveBaseURLs() = %v, want nil", got)
+	}
+
+	// Fingerprint MUST be identical between single base_url and multi base_urls sharing the same primary.
+	if single.Fingerprint() != multiOnly.Fingerprint() {
+		t.Fatalf("Fingerprint drifted between base_url and base_urls: %q vs %q", single.Fingerprint(), multiOnly.Fingerprint())
+	}
+	if single.Fingerprint() != mixed.Fingerprint() {
+		t.Fatalf("Fingerprint drifted between base_url and base_url+base_urls: %q vs %q", single.Fingerprint(), mixed.Fingerprint())
+	}
+
+	// OptionsMap falls back to EffectiveBaseURLs()[0] when BaseURL is empty.
+	opts := multiOnly.OptionsMap()
+	if opts["base_url"] != "http://192.168.0.171:8089/v1" {
+		t.Fatalf("multiOnly.OptionsMap()[base_url] = %q, want primary URL", opts["base_url"])
+	}
+	opts2 := multiOnly.OptionsMapForBaseURL("http://192.168.0.185:8089/v1")
+	if opts2["base_url"] != "http://192.168.0.185:8089/v1" {
+		t.Fatalf("OptionsMapForBaseURL() = %q, want fallback URL", opts2["base_url"])
+	}
+	if opts["base_url"] != "http://192.168.0.171:8089/v1" {
+		t.Fatalf("OptionsMapForBaseURL mutated base OptionsMap")
+	}
+
+	// FailoverCooldown parsing & validation.
+	if got := single.EffectiveFailoverCooldown(); got != DefaultEmbedFailoverCooldown {
+		t.Fatalf("default EffectiveFailoverCooldown = %v, want %v", got, DefaultEmbedFailoverCooldown)
+	}
+	if got := multiOnly.EffectiveFailoverCooldown(); got != 45*time.Second {
+		t.Fatalf("explicit EffectiveFailoverCooldown = %v, want 45s", got)
+	}
+	zeroCD := single
+	zeroCD.FailoverCooldown = "0s"
+	if err := zeroCD.Validate(); err != nil {
+		t.Fatalf("zero failover_cooldown should be valid: %v", err)
+	}
+	if got := zeroCD.EffectiveFailoverCooldown(); got != 0 {
+		t.Fatalf("zero EffectiveFailoverCooldown = %v, want 0", got)
+	}
+	badCD := single
+	badCD.FailoverCooldown = "not-a-duration"
+	if err := badCD.Validate(); err == nil {
+		t.Fatalf("expected Validate error for invalid failover_cooldown")
+	}
+	if got := badCD.EffectiveFailoverCooldown(); got != DefaultEmbedFailoverCooldown {
+		t.Fatalf("invalid EffectiveFailoverCooldown = %v, want default %v", got, DefaultEmbedFailoverCooldown)
+	}
+	negCD := single
+	negCD.FailoverCooldown = "-5s"
+	if err := negCD.Validate(); err == nil {
+		t.Fatalf("expected Validate error for negative failover_cooldown")
+	}
+	if got := negCD.EffectiveFailoverCooldown(); got != DefaultEmbedFailoverCooldown {
+		t.Fatalf("negative EffectiveFailoverCooldown = %v, want default %v", got, DefaultEmbedFailoverCooldown)
+	}
+
+	// Preset resolution must NOT inject DefaultBaseURL ahead of explicit BaseURLs.
+	presetCfg := EmbeddingConfig{
+		Preset:   DefaultEmbedPreset,
+		BaseURLs: []string{"http://primary.local:8089/v1", "http://fallback.local:8089/v1"},
+	}
+	if err := ApplyEmbedPreset(&presetCfg, presetCfg.Preset); err != nil {
+		t.Fatalf("ApplyEmbedPreset: %v", err)
+	}
+	if presetCfg.BaseURL != "" {
+		t.Fatalf("ApplyEmbedPreset overwrote empty BaseURL with %q when BaseURLs was set", presetCfg.BaseURL)
+	}
+	if got := presetCfg.EffectiveBaseURLs(); !reflect.DeepEqual(got, []string{"http://primary.local:8089/v1", "http://fallback.local:8089/v1"}) {
+		t.Fatalf("preset EffectiveBaseURLs = %v", got)
 	}
 }
