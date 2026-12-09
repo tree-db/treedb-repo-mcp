@@ -13,8 +13,13 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/snissn/treedb-repo-mcp/internal/okf"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
+
+func isLocalPathEdgeKind(kind string) bool {
+	return kind == "cites_path" || okf.IsOKFEdgeKind(kind)
+}
 
 const (
 	defaultDocGraphTopK  = 20
@@ -255,13 +260,13 @@ func (e *Engine) docGraphSummary(ctx context.Context, topK int, resolver *docTar
 	truncated := distinctTargets > topK
 	externalKeys := make([]string, 0, len(ranked))
 	for i := range ranked {
-		if ranked[i].Kind != "cites_path" && ranked[i].TargetKey != "" {
+		if !isLocalPathEdgeKind(ranked[i].Kind) && ranked[i].TargetKey != "" {
 			externalKeys = append(externalKeys, ranked[i].TargetKey)
 		}
 	}
 	resolvedExternal := resolver.resolveExternalIDs(ctx, externalKeys)
 	for i := range ranked {
-		if ranked[i].Kind == "cites_path" {
+		if isLocalPathEdgeKind(ranked[i].Kind) {
 			if resolver.pathExists(ranked[i].TargetKey) {
 				ranked[i].ResolvedPath = ranked[i].TargetKey
 			}
@@ -361,13 +366,13 @@ func (e *Engine) docGraphCitations(ctx context.Context, normPath string, topK in
 
 	externalKeys := make([]string, 0, len(edges))
 	for i := range edges {
-		if edges[i].Kind != "cites_path" && edges[i].TargetKey != "" {
+		if !isLocalPathEdgeKind(edges[i].Kind) && edges[i].TargetKey != "" {
 			externalKeys = append(externalKeys, edges[i].TargetKey)
 		}
 	}
 	resolvedExternal := resolver.resolveExternalIDs(ctx, externalKeys)
 	for i := range edges {
-		if edges[i].Kind == "cites_path" {
+		if isLocalPathEdgeKind(edges[i].Kind) {
 			edges[i].ResolvedPath = resolver.resolveTarget(ctx, edges[i].Kind, edges[i].TargetKey)
 		} else {
 			edges[i].ResolvedPath = resolvedExternal[edges[i].TargetKey]
@@ -480,7 +485,7 @@ func (e *Engine) docGraphCitedBy(ctx context.Context, normPath, canonTarget stri
 		if _, matchesPath := selfKeySet[edges[i].TargetKey]; matchesPath && normPath != "" {
 			continue
 		}
-		if edges[i].Kind != "cites_path" && edges[i].TargetKey != "" {
+		if !isLocalPathEdgeKind(edges[i].Kind) && edges[i].TargetKey != "" {
 			externalKeys = append(externalKeys, edges[i].TargetKey)
 		}
 	}
@@ -488,7 +493,7 @@ func (e *Engine) docGraphCitedBy(ctx context.Context, normPath, canonTarget stri
 	for i := range edges {
 		if _, matchesPath := selfKeySet[edges[i].TargetKey]; matchesPath && normPath != "" {
 			edges[i].ResolvedPath = normPath
-		} else if edges[i].Kind == "cites_path" {
+		} else if isLocalPathEdgeKind(edges[i].Kind) {
 			edges[i].ResolvedPath = resolver.resolveTarget(ctx, edges[i].Kind, edges[i].TargetKey)
 		} else {
 			edges[i].ResolvedPath = resolvedExternal[edges[i].TargetKey]
@@ -756,7 +761,7 @@ func (r *docTargetResolver) resolveTarget(ctx context.Context, kind, targetKey s
 	if r == nil || targetKey == "" {
 		return ""
 	}
-	if kind == "cites_path" {
+	if isLocalPathEdgeKind(kind) {
 		if r.pathExists(targetKey) {
 			return targetKey
 		}

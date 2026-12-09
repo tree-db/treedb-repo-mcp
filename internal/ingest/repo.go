@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest/symbols"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/snissn/treedb-repo-mcp/internal/okf"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -65,6 +67,8 @@ type RepoFileMeta struct {
 	OutlineCount             int       `json:"outline_count,omitempty"`
 	DocCitationsVersion      string    `json:"doc_citations_version,omitempty"`
 	DocEdgeCount             int       `json:"doc_edge_count,omitempty"`
+	OKFVersion               string    `json:"okf_version,omitempty"`
+	OKFBundleContext         string    `json:"okf_bundle_context,omitempty"`
 }
 
 // RepoSyncStats reports the delta applied by one SyncRepo or SyncRepoPaths call.
@@ -138,6 +142,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 
 	present := make(map[string]struct{}, len(files))
 	seenPaths := make(map[string]struct{}, len(files))
+	allRepoFiles := make([]string, 0, len(files))
 	changedPaths := make([]string, 0, len(files))
 	for _, rel := range files {
 		if err := ctx.Err(); err != nil {
@@ -148,6 +153,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 			continue
 		}
 		seenPaths[norm] = struct{}{}
+		allRepoFiles = append(allRepoFiles, norm)
 		_, _, include, _ := cfg.ClassifyRepoFile(norm)
 		if !include {
 			stats.FilesSkipped++
@@ -173,7 +179,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		stats.FilesDeleted = deleted
 	}
 
-	if err := syncFileList(ctx, st, repoRoot, changedPaths, existingMeta, &stats, opts); err != nil {
+	if err := syncFileList(ctx, st, repoRoot, changedPaths, allRepoFiles, existingMeta, &stats, opts); err != nil {
 		return stats, err
 	}
 
@@ -393,7 +399,7 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		stats.FilesDeleted = del
 	}
 	if len(toIndex) > 0 {
-		if err := syncFileList(ctx, st, repoRoot, toIndex, existing, &stats, opts); err != nil {
+		if err := syncFileList(ctx, st, repoRoot, toIndex, nil, existing, &stats, opts); err != nil {
 			return stats, err
 		}
 	}
@@ -709,23 +715,32 @@ type repoChunkDoc struct {
 }
 
 type repoChunkMeta struct {
-	TopDir       string        `json:"top_dir"`
-	SubDir       string        `json:"sub_dir"`
-	Ext          string        `json:"ext"`
-	Lang         string        `json:"lang"`
-	StartLine    int           `json:"start_line"`
-	EndLine      int           `json:"end_line"`
-	SHA256       string        `json:"sha256"`
-	SizeBytes    int64         `json:"size_bytes"`
-	ChunkCount   int           `json:"chunk_count"`
-	UpdatedAt    int64         `json:"updated_at"`
-	MediaKind    string        `json:"media_kind,omitempty"`
-	StartPage    int           `json:"start_page,omitempty"`
-	EndPage      int           `json:"end_page,omitempty"`
-	PageLabel    string        `json:"page_label,omitempty"`
-	BBox         *extract.BBox `json:"bbox,omitempty"`
-	Author       string        `json:"author,omitempty"`
-	IsReferences bool          `json:"is_references,omitempty"`
+	TopDir            string        `json:"top_dir"`
+	SubDir            string        `json:"sub_dir"`
+	Ext               string        `json:"ext"`
+	Lang              string        `json:"lang"`
+	StartLine         int           `json:"start_line"`
+	EndLine           int           `json:"end_line"`
+	SHA256            string        `json:"sha256"`
+	SizeBytes         int64         `json:"size_bytes"`
+	ChunkCount        int           `json:"chunk_count"`
+	UpdatedAt         int64         `json:"updated_at"`
+	MediaKind         string        `json:"media_kind,omitempty"`
+	StartPage         int           `json:"start_page,omitempty"`
+	EndPage           int           `json:"end_page,omitempty"`
+	PageLabel         string        `json:"page_label,omitempty"`
+	BBox              *extract.BBox `json:"bbox,omitempty"`
+	Author            string        `json:"author,omitempty"`
+	IsReferences      bool          `json:"is_references,omitempty"`
+	OKFBundle         string        `json:"okf_bundle,omitempty"`
+	OKFType           string        `json:"okf_type,omitempty"`
+	OKFTags           []string      `json:"okf_tags,omitempty"`
+	OKFStatus         string        `json:"okf_status,omitempty"`
+	OKFTrust          string        `json:"okf_trust,omitempty"`
+	OKFStaleAfter     int64         `json:"okf_stale_after,omitempty"`
+	OKFStaleMalformed bool          `json:"okf_stale_malformed,omitempty"`
+	OKFSupersededBy   string        `json:"okf_superseded_by,omitempty"`
+	OKFAttested       bool          `json:"okf_attested,omitempty"`
 }
 
 func isASCII(s string) bool {
@@ -1019,6 +1034,7 @@ func syncFileList(
 	st *store.Store,
 	repoRoot *os.Root,
 	paths []string,
+	allRepoFiles []string,
 	existingMeta map[string]RepoFileMeta,
 	stats *RepoSyncStats,
 	opts RepoSyncOptions,
@@ -1072,6 +1088,11 @@ func syncFileList(
 	}()
 
 	dirCache := newRepoDirRootCache()
+	bundleReg := okf.DiscoverBundleRoots(paths, cfg.IsCorpus(), func(relIndexPath string) ([]byte, bool) {
+		return readSafeRepoFileHeaderWithDirCache(repoRoot, relIndexPath, okf.MaxFrontmatterBytes+64, dirCache)
+	})
+	bundleFPs := buildOKFBundleFileFingerprints(paths, allRepoFiles, bundleReg)
+	hasFullRepoFiles := len(allRepoFiles) > 0
 	var readWG sync.WaitGroup
 	defer func() {
 		pipeCancel()
@@ -1920,7 +1941,24 @@ func syncFileList(
 		contractsMatch := prev.ContractsVersion == contracts.ContractsVersion
 		wantDocCitations := hasDocEdges && shouldExtractDocCitationsForTextFile(cfg, ext, lang)
 		docCitationsMatch := !wantDocCitations || prev.DocCitationsVersion == DocCitationsVersion
-		if hadPrev && prev.SHA256 == shaHex && prev.ChunkCount > 0 && embedMatches && chunkMatches && richDocCleared {
+		inBundle := false
+		var bundleInfo okf.BundleInfo
+		if lang == "markdown" {
+			inBundle, bundleInfo = bundleReg.BundleForPath(norm)
+		}
+		isOKFManaged := lang == "markdown" && (inBundle || okf.HasLeadingFrontmatterDelimiter(raw))
+		wantOKFVer := ""
+		wantOKFBundleCtx := ""
+		if isOKFManaged {
+			wantOKFVer = okf.ExtractVersion
+			fpRoot := ""
+			if inBundle {
+				fpRoot = bundleInfo.Root
+			}
+			wantOKFBundleCtx = okfBundleContextKey(inBundle, bundleInfo, bundleFPs[fpRoot])
+		}
+		okfMatches := prev.OKFVersion == wantOKFVer && okfBundleContextMatches(prev.OKFBundleContext, wantOKFBundleCtx, hasFullRepoFiles)
+		if hadPrev && prev.SHA256 == shaHex && prev.ChunkCount > 0 && embedMatches && chunkMatches && richDocCleared && okfMatches {
 			if symbolsMatch && edgesMatch && contractsMatch && docCitationsMatch {
 				return processedRepoFile{norm: norm, unchanged: true}
 			}
@@ -2014,14 +2052,43 @@ func syncFileList(
 		}
 
 		text := string(raw)
+		okfRaw := raw
 		if !utf8.ValidString(text) {
 			text = strings.ToValidUTF8(text, " ")
+			okfRaw = []byte(text)
+		}
+		var parsedOKF *okf.ParsedDocument
+		if isOKFManaged {
+			parsedOKF = okf.ParseDocument(norm, bundleInfo.Root, okfRaw)
+		}
+		chunkText := text
+		bodyByteOffset := 0
+		if parsedOKF != nil && parsedOKF.HasFrontmatter && parsedOKF.FrontmatterErr == nil {
+			bodyByteOffset = parsedOKF.BodyByteOffset
+			if bodyByteOffset > len(text) {
+				bodyByteOffset = len(text)
+			}
+			chunkText = text[bodyByteOffset:]
 		}
 		parentID := store.EncodeParentID(norm)
 		chunkCfg := chunkConfigForLang(cfg, lang)
-		chunks, err := splitFormattedChunks(parentID, text, lang, chunkCfg)
-		if err != nil || len(chunks) == 0 {
-			return processedRepoFile{norm: norm, skipped: true, markStale: true}
+		var chunks []chunking.Chunk
+		emptyOKFDoc := false
+		if parsedOKF != nil && parsedOKF.HasFrontmatter && parsedOKF.FrontmatterErr == nil &&
+			(parsedOKF.Role == okf.RoleConcept || parsedOKF.Role == okf.RoleBundleIndex) &&
+			strings.TrimSpace(chunkText) == "" {
+			emptyOKFDoc = true
+			chunks = []chunking.Chunk{{
+				ID:       chunking.ChildDocumentID(parentID, 0),
+				ParentID: parentID,
+				Ordinal:  0,
+				Text:     "",
+			}}
+		} else {
+			chunks, err = splitFormattedChunks(parentID, chunkText, lang, chunkCfg)
+			if err != nil || len(chunks) == 0 {
+				return processedRepoFile{norm: norm, skipped: true, markStale: true}
+			}
 		}
 
 		var replaceParent []byte
@@ -2037,11 +2104,11 @@ func syncFileList(
 			edgeReplace = []byte(parentID)
 		}
 		var docEdgeReplace []byte
-		if hasDocEdges && hadPrev && (prev.DocEdgeCount > 0 || prev.DocCitationsVersion != "") {
+		if hasDocEdges && hadPrev && (prev.DocEdgeCount > 0 || prev.DocCitationsVersion != "" || prev.OKFVersion != "") {
 			docEdgeReplace = []byte(parentID)
 		}
 		var deleteOutline []byte
-		if hadPrev && (prev.ExtractorVersion != "" || prev.ExtractConfigFingerprint != "" || prev.OutlineCount > 0 || prev.DocCitationsVersion != "") {
+		if hadPrev && (prev.ExtractorVersion != "" || prev.ExtractConfigFingerprint != "" || prev.OutlineCount > 0 || prev.DocCitationsVersion != "" || prev.OKFVersion != "") {
 			deleteOutline = []byte(parentID)
 		}
 
@@ -2051,35 +2118,87 @@ func syncFileList(
 			return processedRepoFile{norm: norm, err: symErr}
 		}
 		replaceContracts := true
-		title := sanitizeUTF8(extractDocumentTitle(norm, lang, text))
+		existsInRepo := func(repoRelPath string) bool {
+			_, ok := lstatSafeRegularRepoFileWithDirCache(repoRoot, repoRelPath, dirCache)
+			return ok
+		}
+		resolvedSupersededBy := ""
+		if parsedOKF != nil && parsedOKF.SupersededBy != "" {
+			resolvedSupersededBy = parsedOKF.SupersededBy
+			res := okf.ResolveInBundleTarget(bundleInfo.Root, norm, resolvedSupersededBy, bundleInfo.AllowV02RootFallback(), existsInRepo)
+			if res.Kind == okf.TargetInBundle && res.RepoRelPath != "" {
+				resolvedSupersededBy = res.RepoRelPath
+			}
+		}
+		title := sanitizeUTF8(extractDocumentTitle(norm, lang, chunkText))
+		outlineTitle := title
+		if parsedOKF != nil {
+			switch parsedOKF.Role {
+			case okf.RoleConcept:
+				outlineTitle = sanitizeUTF8(parsedOKF.EffectiveTitle)
+				title = formatOKFIndexTitle(parsedOKF.EffectiveTitle, parsedOKF.Type, parsedOKF.Description, parsedOKF.Tags)
+			case okf.RoleBundleIndex:
+				if parsedOKF.EffectiveTitle != "" {
+					outlineTitle = sanitizeUTF8(parsedOKF.EffectiveTitle)
+					title = outlineTitle
+				}
+			}
+		}
 		lineStarts := buildLineByteOffsets(text)
-		ascii := isASCII(text)
+		ascii := isASCII(chunkText)
 		var runeCursor runeByteCursor
 		if !ascii {
-			runeCursor = runeByteCursor{text: text}
+			runeCursor = runeByteCursor{text: chunkText}
 		}
 		updatedAt := info.ModTime().UTC().Unix()
 		var mdHeadings *markdownHeadingIndex
-		if lang == "markdown" {
-			mdHeadings = buildMarkdownHeadingIndex(text)
+		if lang == "markdown" && !emptyOKFDoc {
+			mdHeadings = buildMarkdownHeadingIndex(chunkText)
+		}
+
+		var chunkOKFBundle, chunkOKFType, chunkOKFStatus, chunkOKFTrust, chunkOKFSupersededBy string
+		var chunkOKFTags []string
+		var chunkOKFStaleAfter int64
+		var chunkOKFStaleMalformed, chunkOKFAttested bool
+		if parsedOKF != nil {
+			if inBundle || parsedOKF.Role == okf.RoleConcept {
+				chunkOKFBundle = bundleInfo.CanonicalBundleKey()
+			}
+			if parsedOKF.Role == okf.RoleConcept {
+				chunkOKFType = parsedOKF.Type
+				chunkOKFTags = parsedOKF.Tags
+				chunkOKFStatus = parsedOKF.Status
+				chunkOKFTrust = string(parsedOKF.TrustTier)
+				chunkOKFStaleAfter = parsedOKF.StaleAfterUnix
+				chunkOKFStaleMalformed = parsedOKF.MalformedStaleAfter
+				chunkOKFSupersededBy = resolvedSupersededBy
+				chunkOKFAttested = parsedOKF.AttestedDefined
+			}
 		}
 
 		fileChunks := make([]pendingChunk, 0, len(chunks))
 		for _, ch := range chunks {
-			var startByte, endByte int
-			if ascii {
-				startByte = ch.StartOffset
-				endByte = ch.EndOffset
-			} else {
-				startByte = runeCursor.byteOffset(ch.StartOffset)
-				runeCursor.setMark(ch.StartOffset, startByte)
-				endByte = runeCursor.byteOffset(ch.EndOffset)
-			}
-			startLine := byteOffsetToLine(lineStarts, startByte)
-			endLine := byteOffsetToLine(lineStarts, max(startByte, endByte-1))
+			var startLine, endLine int
 			heading := ""
-			if mdHeadings != nil {
-				heading = sanitizeUTF8(mdHeadings.headingAt(startByte, ch.Text))
+			if emptyOKFDoc {
+				line := byteOffsetToLine(lineStarts, max(0, bodyByteOffset-1))
+				startLine = line
+				endLine = line
+			} else {
+				var startByte, endByte int
+				if ascii {
+					startByte = ch.StartOffset
+					endByte = ch.EndOffset
+				} else {
+					startByte = runeCursor.byteOffset(ch.StartOffset)
+					runeCursor.setMark(ch.StartOffset, startByte)
+					endByte = runeCursor.byteOffset(ch.EndOffset)
+				}
+				startLine = byteOffsetToLine(lineStarts, bodyByteOffset+startByte)
+				endLine = byteOffsetToLine(lineStarts, bodyByteOffset+max(startByte, endByte-1))
+				if mdHeadings != nil {
+					heading = sanitizeUTF8(mdHeadings.headingAt(startByte, ch.Text))
+				}
 			}
 			bodySanitized := sanitizeUTF8(ch.Text)
 
@@ -2093,16 +2212,25 @@ func syncFileList(
 				ChunkOrdinal: ch.Ordinal,
 				ChunkKind:    chunking.KindChunk,
 				Meta: repoChunkMeta{
-					TopDir:     topDir,
-					SubDir:     subDir,
-					Ext:        ext,
-					Lang:       lang,
-					StartLine:  startLine,
-					EndLine:    endLine,
-					SHA256:     shaHex,
-					SizeBytes:  info.Size(),
-					ChunkCount: len(chunks),
-					UpdatedAt:  updatedAt,
+					TopDir:            topDir,
+					SubDir:            subDir,
+					Ext:               ext,
+					Lang:              lang,
+					StartLine:         startLine,
+					EndLine:           endLine,
+					SHA256:            shaHex,
+					SizeBytes:         info.Size(),
+					ChunkCount:        len(chunks),
+					UpdatedAt:         updatedAt,
+					OKFBundle:         chunkOKFBundle,
+					OKFType:           chunkOKFType,
+					OKFTags:           chunkOKFTags,
+					OKFStatus:         chunkOKFStatus,
+					OKFTrust:          chunkOKFTrust,
+					OKFStaleAfter:     chunkOKFStaleAfter,
+					OKFStaleMalformed: chunkOKFStaleMalformed,
+					OKFSupersededBy:   chunkOKFSupersededBy,
+					OKFAttested:       chunkOKFAttested,
 				},
 			}
 			docRaw, err := jsoncodec.Marshal(&doc)
@@ -2133,6 +2261,8 @@ func syncFileList(
 			IndexedAt:        time.Now().UTC(),
 			EmbedFingerprint: wantEmbedFP,
 			ChunkConfig:      wantChunkCfg,
+			OKFVersion:       wantOKFVer,
+			OKFBundleContext: wantOKFBundleCtx,
 		}
 		if hasSymbols {
 			meta.SymbolsVersion = symbols.SymbolsVersion
@@ -2150,17 +2280,103 @@ func syncFileList(
 		meta.ContractCount = len(fileContracts)
 		var fileDocEdges []pendingDocEdge
 		var textOutline *pendingOutline
-		if wantDocCitations {
-			selfIDs, docEdges := ExtractDocCitations(norm, title, []DocCitationPage{{PageNum: 1, Text: text}})
-			var deErr error
-			fileDocEdges, deErr = buildPendingDocEdgeDocs(parentID, docEdges)
-			if deErr != nil {
-				return processedRepoFile{norm: norm, err: deErr}
+		var okfFindings []okf.Finding
+		if parsedOKF != nil && len(parsedOKF.Findings) > 0 {
+			okfFindings = append(okfFindings, parsedOKF.Findings...)
+		}
+		emitOKFEdges := parsedOKF != nil &&
+			(parsedOKF.Role == okf.RoleConcept ||
+				(inBundle && (parsedOKF.Role == okf.RoleBundleIndex || parsedOKF.Role == okf.RoleSubIndex)))
+		var selfIDs []string
+		if wantDocCitations || (hasDocEdges && emitOKFEdges) {
+			var docEdges []DocEdgeRecord
+			if emitOKFEdges {
+				bodyLineOffset := 0
+				if bodyByteOffset > 0 {
+					bodyLineOffset = byteOffsetToLine(lineStarts, bodyByteOffset) - 1
+				}
+				bundleEdges, edgeFindings := okf.BuildBundleEdges(parsedOKF, chunkText, bodyLineOffset, bundleInfo, existsInRepo)
+				if len(edgeFindings) > 0 {
+					okfFindings = append(okfFindings, edgeFindings...)
+				}
+				if hasDocEdges {
+					for _, be := range bundleEdges {
+						docEdges = append(docEdges, DocEdgeRecord{
+							SourcePath:    norm,
+							TargetKey:     be.TargetPath,
+							Kind:          be.Kind,
+							Page:          be.Line,
+							Excerpt:       be.Excerpt,
+							TargetMissing: !existsInRepo(be.TargetPath),
+						})
+					}
+				}
+				var citeEdges []DocEdgeRecord
+				selfIDs, citeEdges = ExtractDocCitations(norm, outlineTitle, []DocCitationPage{{PageNum: 1, Text: chunkText}})
+				if bodyByteOffset > 0 {
+					fmExternal := ExtractExternalDocCitations(norm, text[:bodyByteOffset], selfIDs)
+					docEdges = appendUniqueExternalDocEdges(docEdges, fmExternal)
+				}
+				docEdges = appendUniqueExternalDocEdges(docEdges, citeEdges)
+			} else {
+				selfIDs, docEdges = ExtractDocCitations(norm, outlineTitle, []DocCitationPage{{PageNum: 1, Text: chunkText}})
+				if bodyByteOffset > 0 {
+					fmExternal := ExtractExternalDocCitations(norm, text[:bodyByteOffset], selfIDs)
+					docEdges = appendUniqueExternalDocEdges(docEdges, fmExternal)
+				}
 			}
-			if len(selfIDs) > 0 && st.DocOutlines != nil {
+			if len(docEdges) > MaxDocEdgesPerDocument {
+				docEdges = docEdges[:MaxDocEdgesPerDocument]
+			}
+			if hasDocEdges {
+				var deErr error
+				fileDocEdges, deErr = buildPendingDocEdgeDocs(parentID, docEdges)
+				if deErr != nil {
+					return processedRepoFile{norm: norm, err: deErr}
+				}
+				meta.DocCitationsVersion = DocCitationsVersion
+				meta.DocEdgeCount = len(docEdges)
+			}
+		}
+		shouldPersistOKFOutline := parsedOKF != nil && (parsedOKF.Role == okf.RoleConcept ||
+			(inBundle && (parsedOKF.Role == okf.RoleBundleIndex ||
+				parsedOKF.Role == okf.RoleSubIndex ||
+				parsedOKF.Role == okf.RoleNonConceptMarkdown ||
+				parsedOKF.Role == okf.RoleMalformedFM ||
+				(parsedOKF.Role == okf.RoleLog && len(okfFindings) > 0))))
+		if st.DocOutlines != nil {
+			if shouldPersistOKFOutline {
+				rec := DocOutlineRecord{
+					Path:              norm,
+					DocTitle:          outlineTitle,
+					DocIDs:            selfIDs,
+					OKFRole:           string(parsedOKF.Role),
+					OKFBundle:         bundleInfo.CanonicalBundleKey(),
+					OKFSpecVersion:    parsedOKF.OKFSpecVersion,
+					OKFType:           parsedOKF.Type,
+					OKFDescription:    parsedOKF.Description,
+					OKFLicense:        parsedOKF.License,
+					OKFTags:           parsedOKF.Tags,
+					OKFStatus:         parsedOKF.Status,
+					OKFStaleAfter:     parsedOKF.StaleAfterUnix,
+					OKFStaleMalformed: parsedOKF.MalformedStaleAfter,
+					OKFSupersededBy:   resolvedSupersededBy,
+					OKFAttested:       parsedOKF.AttestedDefined,
+					OKFFindings:       okfFindings,
+				}
+				if parsedOKF.Role == okf.RoleConcept {
+					rec.OKFTrust = string(parsedOKF.TrustTier)
+				}
+				rawOutline, oErr := jsoncodec.Marshal(rec)
+				if oErr != nil {
+					return processedRepoFile{norm: norm, err: oErr}
+				}
+				textOutline = &pendingOutline{id: []byte(parentID), docRaw: rawOutline}
+				deleteOutline = nil
+			} else if len(selfIDs) > 0 {
 				rec := DocOutlineRecord{
 					Path:     norm,
-					DocTitle: title,
+					DocTitle: outlineTitle,
 					DocIDs:   selfIDs,
 				}
 				rawOutline, oErr := jsoncodec.Marshal(rec)
@@ -2170,8 +2386,6 @@ func syncFileList(
 				textOutline = &pendingOutline{id: []byte(parentID), docRaw: rawOutline}
 				deleteOutline = nil
 			}
-			meta.DocCitationsVersion = DocCitationsVersion
-			meta.DocEdgeCount = len(docEdges)
 		}
 
 		return processedRepoFile{
@@ -2664,6 +2878,122 @@ func extractDocumentTitle(normPath, lang, text string) string {
 	return filepath.Base(normPath)
 }
 
+func buildOKFBundleFileFingerprints(paths, allRepoFiles []string, bundleReg *okf.BundleRegistry) map[string]string {
+	if len(allRepoFiles) == 0 {
+		return nil
+	}
+	rootsNeeded := make(map[string]struct{})
+	for _, p := range paths {
+		if !strings.HasSuffix(strings.ToLower(p), ".md") {
+			continue
+		}
+		inBundle, info := bundleReg.BundleForPath(p)
+		if inBundle {
+			rootsNeeded[info.Root] = struct{}{}
+		} else {
+			rootsNeeded[""] = struct{}{}
+		}
+	}
+	if len(rootsNeeded) == 0 {
+		return nil
+	}
+	sorted := make([]string, len(allRepoFiles))
+	copy(sorted, allRepoFiles)
+	slices.Sort(sorted)
+
+	out := make(map[string]string, len(rootsNeeded))
+	for root := range rootsNeeded {
+		h := sha256.New()
+		prefix := ""
+		if root != "" {
+			prefix = root + "/"
+		}
+		for _, f := range sorted {
+			if prefix == "" || strings.HasPrefix(f, prefix) {
+				_, _ = h.Write([]byte(f))
+				_, _ = h.Write([]byte{0})
+			}
+		}
+		sum := h.Sum(nil)
+		out[root] = hex.EncodeToString(sum[:8])
+	}
+	return out
+}
+
+func okfBundleContextKey(inBundle bool, info okf.BundleInfo, bundleFP string) string {
+	base := "standalone"
+	if inBundle {
+		base = "bundle:" + info.CanonicalBundleKey() + "|" + strings.TrimSpace(info.OKFVersion)
+	}
+	if bundleFP != "" {
+		return base + "|" + bundleFP
+	}
+	return base
+}
+
+func okfBundleContextMatches(prevCtx, wantCtx string, hasFullRepoFiles bool) bool {
+	if prevCtx == wantCtx {
+		return true
+	}
+	if !hasFullRepoFiles && wantCtx != "" && strings.HasPrefix(prevCtx, wantCtx+"|") {
+		return true
+	}
+	return false
+}
+
+func appendUniqueExternalDocEdges(dst, extra []DocEdgeRecord) []DocEdgeRecord {
+	if len(extra) == 0 {
+		return dst
+	}
+	seen := make(map[string]struct{}, len(dst))
+	for _, e := range dst {
+		seen[e.Kind+"\x00"+e.TargetKey] = struct{}{}
+	}
+	for _, e := range extra {
+		if e.Kind == DocEdgeKindPath {
+			continue
+		}
+		k := e.Kind + "\x00" + e.TargetKey
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		dst = append(dst, e)
+	}
+	return dst
+}
+
+func formatOKFIndexTitle(title, typ, description string, tags []string) string {
+	var parts []string
+	if t := strings.TrimSpace(title); t != "" {
+		parts = append(parts, t)
+	}
+	if tp := strings.TrimSpace(typ); tp != "" {
+		parts = append(parts, "["+tp+"]")
+	}
+	if d := strings.TrimSpace(description); d != "" {
+		parts = append(parts, d)
+	}
+	if len(tags) > 0 {
+		cleanTags := make([]string, 0, len(tags))
+		for _, tg := range tags {
+			if s := strings.TrimSpace(tg); s != "" {
+				cleanTags = append(cleanTags, s)
+			}
+		}
+		if len(cleanTags) > 0 {
+			parts = append(parts, "tags: "+strings.Join(cleanTags, ", "))
+		}
+	}
+	out := collapseWhitespace(sanitizeUTF8(strings.Join(parts, " | ")))
+	const maxRunes = 512
+	if utf8.RuneCountInString(out) > maxRunes {
+		runes := []rune(out)
+		out = strings.TrimSpace(string(runes[:maxRunes]))
+	}
+	return out
+}
+
 func buildLineByteOffsets(s string) []int {
 	offs := []int{0}
 	for i := 0; i < len(s); i++ {
@@ -2926,6 +3256,42 @@ func lstatSafeRegularRepoFileWithDirCache(repoRoot *os.Root, norm string, dirCac
 		return nil, false
 	}
 	return info, true
+}
+
+func readSafeRepoFileHeaderWithDirCache(repoRoot *os.Root, norm string, maxBytes int64, dirCache *repoDirRootCache) ([]byte, bool) {
+	dirParts, dirKey, base, ok := splitCleanRepoRelPath(norm)
+	if !ok {
+		return nil, false
+	}
+	dirRoot, ownedDir, ok := resolveSafeRepoDir(repoRoot, dirParts, dirKey, dirCache)
+	if !ok {
+		return nil, false
+	}
+	if ownedDir {
+		defer dirRoot.Close()
+	}
+	linfo, err := dirRoot.Lstat(base)
+	if err != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return nil, false
+	}
+	f, err := dirRoot.Open(base)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil || !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		return nil, false
+	}
+	var r io.Reader = f
+	if maxBytes > 0 {
+		r = io.LimitReader(f, maxBytes)
+	}
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
 }
 
 func readSafeRepoFile(repoRoot *os.Root, norm string, maxBytes int64) (os.FileInfo, []byte, bool, bool, error) {

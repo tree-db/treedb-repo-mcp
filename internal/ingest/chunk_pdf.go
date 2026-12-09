@@ -13,6 +13,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/snissn/treedb-repo-mcp/internal/okf"
 )
 
 // PageChunkMap maps one 1-based PDF page to its indexed chunk IDs and
@@ -32,16 +33,30 @@ type PageChunkMap struct {
 // DocOutlineRecord is persisted in TreeDB's doc_outlines collection (TemplateV1)
 // keyed by store.EncodeParentID(normPath).
 type DocOutlineRecord struct {
-	Path             string                  `json:"path"`
-	DocTitle         string                  `json:"doc_title,omitempty"`
-	DocAuthor        string                  `json:"doc_author,omitempty"`
-	PageCount        int                     `json:"page_count"`
-	ExtractorVersion string                  `json:"extractor_version,omitempty"`
-	DocIDs           []string                `json:"doc_ids,omitempty"`
-	ComplexPages     []int                   `json:"complex_pages,omitempty"`
-	Outline          []extract.OutlineNode   `json:"outline,omitempty"`
-	Captions         []extract.CaptionAnchor `json:"captions,omitempty"`
-	Pages            []PageChunkMap          `json:"pages,omitempty"`
+	Path              string                  `json:"path"`
+	DocTitle          string                  `json:"doc_title,omitempty"`
+	DocAuthor         string                  `json:"doc_author,omitempty"`
+	PageCount         int                     `json:"page_count"`
+	ExtractorVersion  string                  `json:"extractor_version,omitempty"`
+	DocIDs            []string                `json:"doc_ids,omitempty"`
+	ComplexPages      []int                   `json:"complex_pages,omitempty"`
+	Outline           []extract.OutlineNode   `json:"outline,omitempty"`
+	Captions          []extract.CaptionAnchor `json:"captions,omitempty"`
+	Pages             []PageChunkMap          `json:"pages,omitempty"`
+	OKFRole           string                  `json:"okf_role,omitempty"`
+	OKFBundle         string                  `json:"okf_bundle,omitempty"`
+	OKFSpecVersion    string                  `json:"okf_spec_version,omitempty"`
+	OKFType           string                  `json:"okf_type,omitempty"`
+	OKFDescription    string                  `json:"okf_description,omitempty"`
+	OKFLicense        string                  `json:"okf_license,omitempty"`
+	OKFTags           []string                `json:"okf_tags,omitempty"`
+	OKFStatus         string                  `json:"okf_status,omitempty"`
+	OKFTrust          string                  `json:"okf_trust,omitempty"`
+	OKFStaleAfter     int64                   `json:"okf_stale_after,omitempty"`
+	OKFStaleMalformed bool                    `json:"okf_stale_malformed,omitempty"`
+	OKFSupersededBy   string                  `json:"okf_superseded_by,omitempty"`
+	OKFAttested       bool                    `json:"okf_attested,omitempty"`
+	OKFFindings       []okf.Finding           `json:"okf_findings,omitempty"`
 }
 
 // DecodeDocOutlineRecord decodes a persisted DocOutlineRecord JSON document
@@ -178,6 +193,65 @@ func DecodeDocOutlineRecord(data []byte, out *DocOutlineRecord) error {
 					return pErr
 				}
 				out.Pages = append(out.Pages, pm)
+				return nil
+			})
+		case "okf_role":
+			out.OKFRole, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_bundle":
+			out.OKFBundle, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_spec_version":
+			out.OKFSpecVersion, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_type":
+			out.OKFType, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_description":
+			out.OKFDescription, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_license":
+			out.OKFLicense, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_tags":
+			out.OKFTags, err = jsoncodec.StringSlice(val, dt, &scratch)
+		case "okf_status":
+			out.OKFStatus, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_trust":
+			out.OKFTrust, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_stale_after":
+			out.OKFStaleAfter, err = jsoncodec.Int64(val, dt)
+		case "okf_stale_malformed":
+			out.OKFStaleMalformed, err = jsoncodec.Bool(val, dt)
+		case "okf_superseded_by":
+			out.OKFSupersededBy, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_attested":
+			out.OKFAttested, err = jsoncodec.Bool(val, dt)
+		case "okf_findings":
+			if dt == jsonparser.Null {
+				return nil
+			}
+			if dt != jsonparser.Array {
+				return fmt.Errorf("expected okf_findings array, got %s", dt)
+			}
+			err = jsoncodec.DecodeArray(val, func(elem []byte, elemType jsonparser.ValueType) error {
+				if elemType != jsonparser.Object {
+					return fmt.Errorf("expected okf_findings object, got %s", elemType)
+				}
+				var f okf.Finding
+				if fErr := jsoncodec.DecodeObject(elem, func(k, v []byte, vdt jsonparser.ValueType) error {
+					var fieldErr error
+					switch string(k) {
+					case "path":
+						f.Path, fieldErr = jsoncodec.String(v, vdt, &scratch)
+					case "line":
+						f.Line, fieldErr = jsoncodec.Int(v, vdt)
+					case "level":
+						f.Level, fieldErr = jsoncodec.String(v, vdt, &scratch)
+					case "code":
+						f.Code, fieldErr = jsoncodec.String(v, vdt, &scratch)
+					case "message":
+						f.Message, fieldErr = jsoncodec.String(v, vdt, &scratch)
+					}
+					return fieldErr
+				}); fErr != nil {
+					return fErr
+				}
+				out.OKFFindings = append(out.OKFFindings, f)
 				return nil
 			})
 		}

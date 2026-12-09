@@ -453,3 +453,96 @@ func BenchmarkDocGraphCitedBy(b *testing.B) {
 		}
 	}
 }
+
+func TestDocGraphResolvesOKFPathEdges(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile("bundle/index.md", "---\nokf_version: \"0.3\"\ntitle: OKF Demo\n---\n# OKF Demo\nStart at [KPI](metrics/kpi.md).\n")
+	writeFile("bundle/metrics/kpi.md", "---\ntype: Metric\ntitle: KPI\nsources:\n  - resource: /tables/orders.md\n---\n# KPI\nDerived from [Orders](/tables/orders.md).\n")
+	writeFile("bundle/tables/orders.md", "---\ntype: Table\ntitle: Orders\n---\n# Orders\nBase table.\n")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "okf-doc-graph-db")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	eng := search.NewEngine(st)
+
+	// 1. summary mode must resolve OKF local-path targets to ResolvedPath.
+	sumResp, err := eng.DocGraph(ctx, search.DocGraphOptions{Mode: "summary", TopK: 10})
+	if err != nil {
+		t.Fatalf("DocGraph(summary): %v", err)
+	}
+	foundResolvedOrders := false
+	for _, tc := range sumResp.Summary.TopCited {
+		if tc.TargetKey == "bundle/tables/orders.md" && tc.ResolvedPath == "bundle/tables/orders.md" {
+			foundResolvedOrders = true
+		}
+	}
+	if !foundResolvedOrders {
+		t.Fatalf("expected summary top_cited to resolve bundle/tables/orders.md, got %+v", sumResp.Summary.TopCited)
+	}
+
+	// 2. citations mode must set ResolvedPath on okf_link / okf_source edges.
+	citResp, err := eng.DocGraph(ctx, search.DocGraphOptions{
+		Mode: "citations",
+		Path: "bundle/metrics/kpi.md",
+	})
+	if err != nil {
+		t.Fatalf("DocGraph(citations): %v", err)
+	}
+	resolvedOKFLink := false
+	for _, e := range citResp.Edges {
+		if e.Kind == "okf_link" && e.TargetKey == "bundle/tables/orders.md" && e.ResolvedPath == "bundle/tables/orders.md" {
+			resolvedOKFLink = true
+		}
+	}
+	if !resolvedOKFLink {
+		t.Fatalf("expected okf_link resolved_path=bundle/tables/orders.md, got %+v", citResp.Edges)
+	}
+
+	// 3. path BFS must traverse 2 hops: bundle/index.md -(okf_index_link)-> bundle/metrics/kpi.md -(okf_link/okf_source)-> bundle/tables/orders.md.
+	pathResp, err := eng.DocGraph(ctx, search.DocGraphOptions{
+		Mode:       "path",
+		Path:       "bundle/index.md",
+		TargetPath: "bundle/tables/orders.md",
+		Depth:      3,
+	})
+	if err != nil {
+		t.Fatalf("DocGraph(path): %v", err)
+	}
+	if !pathResp.Found || len(pathResp.PathHops) != 2 {
+		t.Fatalf("expected 2-hop OKF path, got found=%v hops=%+v", pathResp.Found, pathResp.PathHops)
+	}
+	if pathResp.PathHops[0].SourcePath != "bundle/index.md" || pathResp.PathHops[0].ResolvedPath != "bundle/metrics/kpi.md" {
+		t.Fatalf("unexpected hop 0: %+v", pathResp.PathHops[0])
+	}
+	if pathResp.PathHops[1].SourcePath != "bundle/metrics/kpi.md" || pathResp.PathHops[1].ResolvedPath != "bundle/tables/orders.md" {
+		t.Fatalf("unexpected hop 1: %+v", pathResp.PathHops[1])
+	}
+}

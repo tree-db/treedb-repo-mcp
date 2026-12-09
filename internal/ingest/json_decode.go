@@ -825,6 +825,10 @@ func decodeRepoFileMeta(data []byte, m *RepoFileMeta) error {
 			m.DocCitationsVersion, err = jsoncodec.String(val, dt, &scratch)
 		case "doc_edge_count":
 			m.DocEdgeCount, err = jsoncodec.Int(val, dt)
+		case "okf_version":
+			m.OKFVersion, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_bundle_context":
+			m.OKFBundleContext, err = jsoncodec.String(val, dt, &scratch)
 		}
 		return err
 	})
