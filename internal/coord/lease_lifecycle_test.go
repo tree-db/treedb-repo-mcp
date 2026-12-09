@@ -281,3 +281,157 @@ func TestRetroSprintErgonomics(t *testing.T) {
 		t.Fatalf("expected 20000-rune message truncated with warning, err=%v trunc=%v orig=%d len=%d", err, msg20k.Truncated, msg20k.OriginalRunes, len(msg20k.Body))
 	}
 }
+
+func TestPruneStaleLeasesRetentionWindow(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	svc.SetNowFunc(func() time.Time { return now })
+
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID:   "host185",
+		Kind:     "lan",
+		Cores:    16,
+		MaxSlots: 6,
+	}); err != nil {
+		t.Fatalf("RegisterComputeHost: %v", err)
+	}
+
+	// Acquire old-stale agent & compute leases at t=0 (TTL 60s -> expires at t=1m).
+	oldAgent, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource: "issue:old-stale",
+		Repo:     "snissn/treedb-repo-mcp",
+		AgentID:  "agy-old",
+		TTLSec:   60,
+	})
+	if err != nil || !oldAgent.OK {
+		t.Fatalf("AcquireLease(old): err=%v res=%+v", err, oldAgent)
+	}
+	oldComp, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID:   "host185",
+		AgentID:  "agy-old",
+		Workload: "go-build",
+		TTLSec:   60,
+	})
+	if err != nil || !oldComp.Acquired {
+		t.Fatalf("AcquireComputeLease(old): err=%v res=%+v", err, oldComp)
+	}
+
+	// Advance 23h -> acquire recent-stale leases (TTL 60s -> expires at t=23h1m).
+	now = now.Add(23 * time.Hour)
+	recentAgent, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource: "issue:recent-stale",
+		Repo:     "snissn/treedb-repo-mcp",
+		AgentID:  "agy-recent",
+		TTLSec:   60,
+	})
+	if err != nil || !recentAgent.OK {
+		t.Fatalf("AcquireLease(recent): err=%v res=%+v", err, recentAgent)
+	}
+	recentComp, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID:   "host185",
+		AgentID:  "agy-recent",
+		Workload: "go-build",
+		TTLSec:   60,
+	})
+	if err != nil || !recentComp.Acquired {
+		t.Fatalf("AcquireComputeLease(recent): err=%v res=%+v", err, recentComp)
+	}
+
+	// Advance 2h (t=25h):
+	// - old leases have been stale for 24h59m (>= 24h default retention -> pruned)
+	// - recent leases have been stale for 1h59m (< 24h -> preserved)
+	now = now.Add(2 * time.Hour)
+	activeAgent, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource: "issue:still-active",
+		Repo:     "snissn/treedb-repo-mcp",
+		AgentID:  "agy-active",
+		TTLSec:   1800,
+	})
+	if err != nil || !activeAgent.OK {
+		t.Fatalf("AcquireLease(active): err=%v res=%+v", err, activeAgent)
+	}
+	activeComp, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID:   "host185",
+		AgentID:  "agy-active",
+		Workload: "go-build",
+		TTLSec:   1800,
+	})
+	if err != nil || !activeComp.Acquired {
+		t.Fatalf("AcquireComputeLease(active): err=%v res=%+v", err, activeComp)
+	}
+
+	res, err := svc.PruneStaleLeases(ctx, 0)
+	if err != nil {
+		t.Fatalf("PruneStaleLeases: %v", err)
+	}
+	if res.AgentLeasesPruned != 1 || res.ComputeLeasesPruned != 1 {
+		t.Fatalf("expected 1 agent + 1 compute lease pruned, got %+v", res)
+	}
+
+	// Old stale leases are gone; recent stale + active leases remain.
+	if rec, err := svc.InspectLease(ctx, "issue:old-stale"); err != nil || rec != nil {
+		t.Fatalf("expected old-stale agent lease pruned, got rec=%+v err=%v", rec, err)
+	}
+	if rec, err := svc.InspectLease(ctx, "issue:recent-stale"); err != nil || rec == nil || rec.State != "stale" {
+		t.Fatalf("expected recent-stale agent lease preserved, got rec=%+v err=%v", rec, err)
+	}
+	if rec, err := svc.InspectLease(ctx, "issue:still-active"); err != nil || rec == nil || rec.State != "active" {
+		t.Fatalf("expected still-active agent lease preserved, got rec=%+v err=%v", rec, err)
+	}
+
+	compLeases, err := svc.ListComputeLeases(ctx, "host185", "", "all")
+	if err != nil {
+		t.Fatalf("ListComputeLeases: %v", err)
+	}
+	if len(compLeases) != 2 {
+		t.Fatalf("expected 2 remaining compute leases (recent-stale + active), got %d: %+v", len(compLeases), compLeases)
+	}
+	seen := make(map[string]string, len(compLeases))
+	for _, l := range compLeases {
+		seen[l.LeaseID] = l.State
+	}
+	if _, ok := seen[oldComp.Lease.LeaseID]; ok {
+		t.Fatalf("expected old stale compute lease %s to be pruned", oldComp.Lease.LeaseID)
+	}
+	if seen[recentComp.Lease.LeaseID] != "stale" || seen[activeComp.Lease.LeaseID] != "active" {
+		t.Fatalf("unexpected remaining compute lease states: %+v", seen)
+	}
+
+	// Second call with nothing past retention must be a no-op.
+	res2, err := svc.PruneStaleLeases(ctx, 0)
+	if err != nil {
+		t.Fatalf("PruneStaleLeases(2): %v", err)
+	}
+	if res2.AgentLeasesPruned != 0 || res2.ComputeLeasesPruned != 0 {
+		t.Fatalf("expected 0 pruned on second pass, got %+v", res2)
+	}
+
+	// Pruned tombstone must be excluded from ListLeases(status="all").
+	allAgentLeases := svc.ListLeases(ctx, LeaseFilter{Repo: "snissn/treedb-repo-mcp", Status: "all", Limit: 20})
+	for _, l := range allAgentLeases {
+		if l.Resource == "issue:old-stale" {
+			t.Fatalf("expected pruned tombstone to be excluded from ListLeases(all), got %+v", l)
+		}
+	}
+
+	// Reacquiring the pruned resource must strictly increment fence_token (> previous).
+	prevFence := oldAgent.Lease.FenceToken
+	reacq, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource: "issue:old-stale",
+		Repo:     "snissn/treedb-repo-mcp",
+		AgentID:  "agy-reacquire",
+		TTLSec:   600,
+	})
+	if err != nil || !reacq.OK || reacq.Lease == nil {
+		t.Fatalf("AcquireLease(reacquire pruned): err=%v res=%+v", err, reacq)
+	}
+	if reacq.Lease.FenceToken <= prevFence {
+		t.Fatalf("expected fence_token > %d after pruning and reacquiring, got %d", prevFence, reacq.Lease.FenceToken)
+	}
+	if reacq.TookOverStale {
+		t.Fatalf("expected TookOverStale=false when reacquiring an already-pruned resource")
+	}
+}

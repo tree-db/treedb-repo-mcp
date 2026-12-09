@@ -499,10 +499,11 @@ type agentLeaseParams struct {
 	TTLSec      int64
 	Reason      string
 	HeadSHA     string
-	Force       bool
-	ReleaseOnly bool
-	Status      string
-	Limit       int
+	Force        bool
+	ReleaseOnly  bool
+	IncludeStale bool
+	Status       string
+	Limit        int
 }
 
 func decodeAgentLeaseParams(data []byte, out *agentLeaseParams) error {
@@ -551,6 +552,8 @@ func decodeAgentLeaseParams(data []byte, out *agentLeaseParams) error {
 			out.Force, err = jsoncodec.Bool(val, dt)
 		case "release_only":
 			out.ReleaseOnly, err = jsoncodec.Bool(val, dt)
+		case "include_stale":
+			out.IncludeStale, err = jsoncodec.Bool(val, dt)
 		case "status":
 			out.Status, err = jsoncodec.String(val, dt, &scratch)
 		case "limit":

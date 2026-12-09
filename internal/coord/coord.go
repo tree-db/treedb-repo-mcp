@@ -244,11 +244,12 @@ type OverrideLeaseInput struct {
 
 // LeaseFilter filters ListLeases queries.
 type LeaseFilter struct {
-	Repo    string `json:"repo,omitempty"`
-	AgentID string `json:"agent_id,omitempty"`
-	Status  string `json:"status,omitempty"` // active | stale | open (active+stale) | released | overridden | all
-	Query   string `json:"query,omitempty"`
-	Limit   int    `json:"limit,omitempty"`
+	Repo         string `json:"repo,omitempty"`
+	AgentID      string `json:"agent_id,omitempty"`
+	Status       string `json:"status,omitempty"` // active | stale | open (active+stale) | released | overridden | all
+	Query        string `json:"query,omitempty"`
+	Limit        int    `json:"limit,omitempty"`
+	ExcludeStale bool   `json:"exclude_stale,omitempty"` // omit stale rows from open results while still counting them in ListLeasesWithStaleCount
 }
 
 // LeaseResult is returned by AcquireLease, HeartbeatLease, ReleaseLease, and OverrideLease.
@@ -2703,6 +2704,9 @@ func (s *Service) InspectLease(_ context.Context, resource string) (*LeaseRecord
 		return nil, err
 	}
 	hydrated := hydrateLease(rec, now)
+	if hydrated.State == "pruned" {
+		return nil, nil
+	}
 	return &hydrated, nil
 }
 
@@ -2731,13 +2735,24 @@ func (s *Service) InspectLeaseByID(_ context.Context, leaseID string) (*LeaseRec
 		return nil, nil
 	}
 	hydrated := hydrateLease(rec, now)
+	if hydrated.State == "pruned" {
+		return nil, nil
+	}
 	return &hydrated, nil
 }
 
 // ListLeases returns leases matching f, with live active/stale state hydrated against now.
-func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
+func (s *Service) ListLeases(ctx context.Context, f LeaseFilter) []LeaseRecord {
+	leases, _ := s.ListLeasesWithStaleCount(ctx, f)
+	return leases
+}
+
+// ListLeasesWithStaleCount returns leases matching f along with the total count
+// of matching stale leases computed BEFORE f.ExcludeStale filtering and BEFORE
+// f.Limit truncation.
+func (s *Service) ListLeasesWithStaleCount(_ context.Context, f LeaseFilter) ([]LeaseRecord, int) {
 	if s == nil {
-		return nil
+		return nil, 0
 	}
 	limit := f.Limit
 	if limit <= 0 {
@@ -2757,7 +2772,7 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 	s.mu.RLock()
 	if s.closed || s.leaseCol == nil {
 		s.mu.RUnlock()
-		return nil
+		return nil, 0
 	}
 	now := s.now()
 
@@ -2812,8 +2827,12 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 	s.mu.RUnlock()
 
 	var out []LeaseRecord
+	staleCount := 0
 	for _, rec := range candidates {
 		rec = hydrateLease(rec, now)
+		if rec.State == "pruned" && statusLower != "pruned" {
+			continue
+		}
 		if len(repoKeys) > 0 && !s.repoMatchesKeys(rec.Repo, repoKeys) {
 			continue
 		}
@@ -2834,6 +2853,12 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 		if queryLower != "" {
 			hay := strings.ToLower(rec.Resource + " " + rec.Repo + " " + rec.HolderAgentID + " " + rec.Branch + " " + rec.TaskRef + " " + rec.Summary + " " + strings.Join(rec.OwnedPaths, " "))
 			if !strings.Contains(hay, queryLower) {
+				continue
+			}
+		}
+		if rec.State == "stale" {
+			staleCount++
+			if f.ExcludeStale && statusLower == "open" {
 				continue
 			}
 		}
@@ -2865,7 +2890,7 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 	if len(out) > limit {
 		out = out[:limit]
 	}
-	return out
+	return out, staleCount
 }
 
 // RecordTurn persists a standalone activity turn (used when ControlStore is not present).

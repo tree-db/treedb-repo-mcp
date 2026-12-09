@@ -10,7 +10,193 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
-const maxLeaseAutoRenewThrottleEntries = 256
+const (
+	maxLeaseAutoRenewThrottleEntries = 256
+	// DefaultStaleLeaseRetention is the default age after expiry before
+	// unreferenced stale agent and compute leases are automatically reaped
+	// during maintenance.
+	DefaultStaleLeaseRetention = 24 * time.Hour
+)
+
+// PruneStaleLeasesResult summarizes expired stale lease rows deleted by PruneStaleLeases.
+type PruneStaleLeasesResult struct {
+	AgentLeasesPruned   int `json:"agent_leases_pruned"`
+	ComputeLeasesPruned int `json:"compute_leases_pruned"`
+}
+
+func leaseStaleAgeSec(expiresAt, fallbackAt, nowUnix int64) int64 {
+	ref := expiresAt
+	if ref <= 0 {
+		ref = fallbackAt
+	}
+	if ref <= 0 || nowUnix <= ref {
+		return 0
+	}
+	return nowUnix - ref
+}
+
+// PruneStaleLeases deletes expired stale agent leases and expired stale compute
+// leases that have been stale for at least retention (default 24h when <= 0).
+// Active, pending_ack, and recently-stale leases within retention are preserved
+// for explicit override/inspect and /dashboard visibility.
+func (s *Service) PruneStaleLeases(_ context.Context, retention time.Duration) (PruneStaleLeasesResult, error) {
+	var res PruneStaleLeasesResult
+	if s == nil || s.readOnly {
+		return res, nil
+	}
+	if retention <= 0 {
+		retention = DefaultStaleLeaseRetention
+	}
+	retentionSec := int64(retention.Seconds())
+	if retentionSec < 1 {
+		retentionSec = 1
+	}
+
+	// Fast read-only scan under RLock so idle maintenance ticks with nothing to
+	// prune never acquire the write lock or trigger disk flushes.
+	var staleAgentIDs [][]byte
+	var staleComputeIDs [][]byte
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return res, nil
+	}
+	now := s.now()
+	nowUnix := now.Unix()
+	if s.leaseCol != nil && s.leaseCount.Load() > 0 {
+		_ = doccodec.ForEachJSON(s.leaseCol, 0, func(id, raw []byte) error {
+			var rec LeaseRecord
+			if err := DecodeLeaseRecord(raw, &rec); err != nil {
+				return nil
+			}
+			rec = hydrateLease(rec, now)
+			if rec.State != "stale" {
+				return nil
+			}
+			fallback := rec.LastHeartbeatAt
+			if rec.AcquiredAt > fallback {
+				fallback = rec.AcquiredAt
+			}
+			if leaseStaleAgeSec(rec.ExpiresAt, fallback, nowUnix) >= retentionSec {
+				staleAgentIDs = append(staleAgentIDs, append([]byte(nil), id...))
+			}
+			return nil
+		})
+	}
+	if s.computeLeaseCol != nil {
+		_ = doccodec.ForEachJSON(s.computeLeaseCol, 0, func(id, raw []byte) error {
+			var rec ComputeLeaseRecord
+			if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+				return nil
+			}
+			rec = hydrateComputeLease(rec, now)
+			if rec.State != "stale" {
+				return nil
+			}
+			fallback := rec.UpdatedAt
+			if rec.CreatedAt > fallback {
+				fallback = rec.CreatedAt
+			}
+			if leaseStaleAgeSec(rec.ExpiresAt, fallback, nowUnix) >= retentionSec {
+				staleComputeIDs = append(staleComputeIDs, append([]byte(nil), id...))
+			}
+			return nil
+		})
+	}
+	s.mu.RUnlock()
+
+	if len(staleAgentIDs) == 0 && len(staleComputeIDs) == 0 {
+		return res, nil
+	}
+
+	needFlush := false
+	func() {
+		unlock := s.lockWrite()
+		defer unlock()
+		if s.closed {
+			return
+		}
+		now := s.now()
+		nowUnix := now.Unix()
+		if s.leaseCol != nil {
+			for _, id := range staleAgentIDs {
+				raw, err := doccodec.GetJSON(s.leaseCol, id)
+				if err != nil || len(raw) == 0 {
+					continue
+				}
+				var rec LeaseRecord
+				if err := DecodeLeaseRecord(raw, &rec); err != nil {
+					continue
+				}
+				rec = hydrateLease(rec, now)
+				if rec.State != "stale" {
+					continue
+				}
+				fallback := rec.LastHeartbeatAt
+				if rec.AcquiredAt > fallback {
+					fallback = rec.AcquiredAt
+				}
+				if leaseStaleAgeSec(rec.ExpiresAt, fallback, nowUnix) < retentionSec {
+					continue
+				}
+				// Preserve a minimal fencing tombstone so reacquiring or
+				// overriding the same resource keeps fence_token strictly
+				// monotonic while hiding the pruned row from ListLeases /
+				// InspectLease / CheckLeasePaths.
+				tombstone := LeaseRecord{
+					Resource:      rec.Resource,
+					Repo:          rec.Repo,
+					FenceToken:    rec.FenceToken,
+					State:         "pruned",
+					ReleasedAt:    nowUnix,
+					ReleasedAtISO: now.Format(time.RFC3339),
+					ReleaseReason: "auto-pruned expired stale lease",
+				}
+				populateLeaseLowerFields(&tombstone)
+				if encoded, mErr := jsoncodec.Marshal(tombstone); mErr == nil {
+					if pErr := s.putDoc(s.leaseCol, id, encoded); pErr == nil {
+						res.AgentLeasesPruned++
+						needFlush = true
+					}
+				}
+			}
+		}
+		if s.computeLeaseCol != nil {
+			for _, id := range staleComputeIDs {
+				raw, err := doccodec.GetJSON(s.computeLeaseCol, id)
+				if err != nil || len(raw) == 0 {
+					continue
+				}
+				var rec ComputeLeaseRecord
+				if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+					continue
+				}
+				rec = hydrateComputeLease(rec, now)
+				if rec.State != "stale" {
+					continue
+				}
+				fallback := rec.UpdatedAt
+				if rec.CreatedAt > fallback {
+					fallback = rec.CreatedAt
+				}
+				if leaseStaleAgeSec(rec.ExpiresAt, fallback, nowUnix) < retentionSec {
+					continue
+				}
+				if deleted, err := s.deleteDoc(s.computeLeaseCol, id); err == nil && deleted {
+					res.ComputeLeasesPruned++
+					needFlush = true
+				}
+			}
+		}
+	}()
+
+	if needFlush {
+		if err := s.flushUnlocked(); err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
 
 // ExtendAgentLeasesPassive cheaply renews active leases held by agentID (or its
 // canonical session) when the agent demonstrates active work (MCP tool calls or

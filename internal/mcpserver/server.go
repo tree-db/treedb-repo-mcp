@@ -1559,13 +1559,23 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 			return jsonToolResult(map[string]any{"resource": params.Resource, "lease": rec})
 		case "list":
-			items := coordSvc.ListLeases(ctx, coord.LeaseFilter{
-				Repo:    params.Repo,
-				AgentID: strings.TrimSpace(params.AgentID),
-				Status:  params.Status,
-				Limit:   params.Limit,
+			statusLower := strings.ToLower(strings.TrimSpace(params.Status))
+			hideStale := (statusLower == "" || statusLower == "open") && !params.IncludeStale
+			items, staleCount := coordSvc.ListLeasesWithStaleCount(ctx, coord.LeaseFilter{
+				Repo:         params.Repo,
+				AgentID:      strings.TrimSpace(params.AgentID),
+				Status:       params.Status,
+				Limit:        params.Limit,
+				ExcludeStale: hideStale,
 			})
-			return jsonToolResult(map[string]any{"leases": items, "count": len(items)})
+			if items == nil {
+				items = []coord.LeaseRecord{}
+			}
+			return jsonToolResult(map[string]any{
+				"leases":      items,
+				"count":       len(items),
+				"stale_count": staleCount,
+			})
 		case "check_paths":
 			conflicts := coordSvc.CheckLeasePaths(ctx, params.Repo, params.OwnedPaths, aid)
 			return jsonToolResult(map[string]any{
@@ -3761,10 +3771,11 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"ttl_sec":      map[string]any{"type": "integer"},
 					"reason":       map[string]any{"type": "string"},
 					"head_sha":     map[string]any{"type": "string"},
-					"force":        map[string]any{"type": "boolean"},
-					"release_only": map[string]any{"type": "boolean"},
-					"status":       map[string]any{"type": "string", "enum": []string{"open", "active", "stale", "released", "overridden", "all"}},
-					"limit":        map[string]any{"type": "integer"},
+					"force":         map[string]any{"type": "boolean"},
+					"release_only":  map[string]any{"type": "boolean"},
+					"include_stale": map[string]any{"type": "boolean", "description": "Include expired stale leases in action=list results (default false; stale_count is always returned)."},
+					"status":        map[string]any{"type": "string", "enum": []string{"open", "active", "stale", "released", "overridden", "all"}},
+					"limit":         map[string]any{"type": "integer"},
 				},
 				"required": []string{"action"},
 			},
@@ -3834,6 +3845,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"wait_ttl_sec":  map[string]any{"type": "integer"},
 					"waiter_id":     map[string]any{"type": "string"},
 					"reason":        map[string]any{"type": "string"},
+					"include_stale": map[string]any{"type": "boolean", "description": "Include expired stale compute leases in action=list results (default false; stale_count is always returned)."},
 					"status":        map[string]any{"type": "string", "enum": []string{"open", "active", "pending_ack", "stale", "released", "all"}},
 					"host_pressure": map[string]any{"type": "object"},
 				},

@@ -1697,6 +1697,7 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 		case <-leaseTicker.C:
 			if m.control != nil && m.control.Coord() != nil {
 				m.control.Coord().NotifyExpiringLeases(ctx, 5*time.Minute)
+				_, _ = m.control.Coord().PruneStaleLeases(ctx, 0)
 			}
 		}
 	}

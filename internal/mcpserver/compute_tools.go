@@ -100,6 +100,7 @@ type computeLeaseParams struct {
 	WaitTTLSec   int64                       `json:"wait_ttl_sec"`
 	WaiterID     string                      `json:"waiter_id"`
 	Reason       string                      `json:"reason"`
+	IncludeStale bool                        `json:"include_stale"`
 	Status       string                      `json:"status"`
 	HostPressure *coord.ComputePressureInput `json:"host_pressure"`
 }
@@ -246,6 +247,8 @@ func decodeComputeLeaseParams(data []byte, out *computeLeaseParams) error {
 			out.WaiterID, err = jsoncodec.String(val, dt, &scratch)
 		case "reason", "summary":
 			out.Reason, err = jsoncodec.String(val, dt, &scratch)
+		case "include_stale":
+			out.IncludeStale, err = jsoncodec.Bool(val, dt)
 		case "status":
 			out.Status, err = jsoncodec.String(val, dt, &scratch)
 		case "host_pressure":
@@ -388,7 +391,24 @@ func (s *Server) handleComputeLeaseTool(ctx context.Context, args []byte) toolCa
 		if err != nil {
 			return errToolResult(err.Error())
 		}
-		return jsonToolResult(map[string]any{"leases": leases, "count": len(leases)})
+		statusLower := strings.ToLower(strings.TrimSpace(params.Status))
+		hideStale := (statusLower == "" || statusLower == "open") && !params.IncludeStale
+		staleCount := 0
+		filtered := make([]coord.ComputeLeaseRecord, 0, len(leases))
+		for _, l := range leases {
+			if l.State == "stale" {
+				staleCount++
+				if hideStale {
+					continue
+				}
+			}
+			filtered = append(filtered, l)
+		}
+		return jsonToolResult(map[string]any{
+			"leases":      filtered,
+			"count":       len(filtered),
+			"stale_count": staleCount,
+		})
 	case "status":
 		snap, err := coordSvc.ComputePoolSnapshot(ctx)
 		if err != nil {
