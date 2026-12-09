@@ -53,6 +53,7 @@ type DocOutlineRecord struct {
 	OKFStatus         string                  `json:"okf_status,omitempty"`
 	OKFTrust          string                  `json:"okf_trust,omitempty"`
 	OKFStaleAfter     int64                   `json:"okf_stale_after,omitempty"`
+	OKFHasStaleAfter  bool                    `json:"okf_has_stale_after,omitempty"`
 	OKFStaleMalformed bool                    `json:"okf_stale_malformed,omitempty"`
 	OKFSupersededBy   string                  `json:"okf_superseded_by,omitempty"`
 	OKFAttested       bool                    `json:"okf_attested,omitempty"`
@@ -215,6 +216,8 @@ func DecodeDocOutlineRecord(data []byte, out *DocOutlineRecord) error {
 			out.OKFTrust, err = jsoncodec.String(val, dt, &scratch)
 		case "okf_stale_after":
 			out.OKFStaleAfter, err = jsoncodec.Int64(val, dt)
+		case "okf_has_stale_after":
+			out.OKFHasStaleAfter, err = jsoncodec.Bool(val, dt)
 		case "okf_stale_malformed":
 			out.OKFStaleMalformed, err = jsoncodec.Bool(val, dt)
 		case "okf_superseded_by":

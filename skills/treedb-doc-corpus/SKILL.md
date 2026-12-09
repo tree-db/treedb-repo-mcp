@@ -25,11 +25,13 @@ Use `treedb` MCP tools **first** whenever researching, auditing, or synthesizing
      - `phrase_search(repo="<corpus>", phrase="...", ext="pdf", response_mode="locations"|"passage", top_k=20)`
    - Start with `response_mode="locations"` when surveying many papers, then switch to `"passage"` or bounded page reads for finalists.
 4. **Step 3 — Cross-Document Citation Graph (`doc_graph`):**
-   - Trace citations across papers, RFCs, DOIs, arXiv IDs, and internal document links in `<1 ms` using TreeDB's `doc_edges` index:
+   - Trace citations across papers, RFCs, DOIs, arXiv IDs, OKF v0.3 bundle links, and internal document links in `<1 ms` using TreeDB's `doc_edges` index:
      - `doc_graph(repo="<corpus>", mode="summary")` — corpus-wide citation summary & top cited targets.
+     - `doc_graph(repo="<corpus>", mode="okf")` — zero-FS OKF v0.3 bundle conformance, trust/status counts, broken links, orphans, and superseded redirects.
      - `doc_graph(repo="<corpus>", mode="citations", path="papers/example.pdf")` — outgoing references from a document.
      - `doc_graph(repo="<corpus>", mode="cited_by", target="arxiv:1706.03762")` (or `path="papers/base.pdf"`) — documents citing a target.
-     - `doc_graph(repo="<corpus>", mode="path", path="papers/a.pdf", target_path="papers/b.pdf")` — shortest citation chain between two documents.
+     - `doc_graph(repo="<corpus>", mode="path", path="papers/a.pdf", target_path="papers/b.pdf")` — shortest citation/OKF lineage chain between two documents.
+   - For OKF v0.3 bundles (auto-detected on sync), filter `search` / `search_code` inline with collision-free qualifiers: `okf:type="Attested Computation"`, `okf:tag=<tag>`, `okf:trust=human|machine|unverified`, `okf:status=stable|draft|deprecated|any`, `okf:fresh`, and `okf:bundle=<prefix>` (deprecated concepts are automatically down-ranked `0.55x` unless `okf:status=deprecated|any` is requested).
 5. **Step 4 — Bounded Page-Window Reads (`get_file_context(start_page, end_page)`):**
    - Fetch only the exact page range identified by `outline=true`, `search`, or `doc_graph`:
      ```json

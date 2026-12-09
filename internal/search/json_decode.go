@@ -7,6 +7,7 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/snissn/treedb-repo-mcp/internal/okf"
 )
 
 func decodeStoredPackedCalls(raw []byte, out *[]storedPackedCall) error {
@@ -174,6 +175,26 @@ func decodeRepoChunkDoc(data []byte, doc *repoChunkDoc) error {
 								doc.Meta.BBox = &bb
 							}
 						}
+					case "okf_bundle":
+						doc.Meta.OKFBundle, mErr = jsoncodec.String(mv, mdt, &scratch)
+					case "okf_type":
+						doc.Meta.OKFType, mErr = jsoncodec.String(mv, mdt, &scratch)
+					case "okf_tags":
+						doc.Meta.OKFTags, mErr = jsoncodec.StringSlice(mv, mdt, &scratch)
+					case "okf_status":
+						doc.Meta.OKFStatus, mErr = jsoncodec.String(mv, mdt, &scratch)
+					case "okf_trust":
+						doc.Meta.OKFTrust, mErr = jsoncodec.String(mv, mdt, &scratch)
+					case "okf_stale_after":
+						doc.Meta.OKFStaleAfter, mErr = jsoncodec.Int64(mv, mdt)
+					case "okf_has_stale_after":
+						doc.Meta.OKFHasStaleAfter, mErr = jsoncodec.Bool(mv, mdt)
+					case "okf_stale_malformed":
+						doc.Meta.OKFStaleMalformed, mErr = jsoncodec.Bool(mv, mdt)
+					case "okf_superseded_by":
+						doc.Meta.OKFSupersededBy, mErr = jsoncodec.String(mv, mdt, &scratch)
+					case "okf_attested":
+						doc.Meta.OKFAttested, mErr = jsoncodec.Bool(mv, mdt)
 					}
 					return mErr
 				})
@@ -705,16 +726,31 @@ type storedPageChunkMap struct {
 }
 
 type storedDocOutline struct {
-	Path             string
-	DocTitle         string
-	DocAuthor        string
-	PageCount        int
-	ExtractorVersion string
-	DocIDs           []string
-	ComplexPages     []int
-	Outline          []extract.OutlineNode
-	Captions         []extract.CaptionAnchor
-	Pages            []storedPageChunkMap
+	Path              string
+	DocTitle          string
+	DocAuthor         string
+	PageCount         int
+	ExtractorVersion  string
+	DocIDs            []string
+	ComplexPages      []int
+	Outline           []extract.OutlineNode
+	Captions          []extract.CaptionAnchor
+	Pages             []storedPageChunkMap
+	OKFRole           string
+	OKFBundle         string
+	OKFSpecVersion    string
+	OKFType           string
+	OKFDescription    string
+	OKFLicense        string
+	OKFTags           []string
+	OKFStatus         string
+	OKFTrust          string
+	OKFStaleAfter     int64
+	OKFHasStaleAfter  bool
+	OKFStaleMalformed bool
+	OKFSupersededBy   string
+	OKFAttested       bool
+	OKFFindings       []okf.Finding
 }
 
 func decodeStoredDocOutline(data []byte, out *storedDocOutline) error {
@@ -835,6 +871,63 @@ func decodeStoredDocOutline(data []byte, out *storedDocOutline) error {
 					return nil
 				})
 			}
+		case "okf_role":
+			out.OKFRole, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_bundle":
+			out.OKFBundle, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_spec_version":
+			out.OKFSpecVersion, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_type":
+			out.OKFType, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_description":
+			out.OKFDescription, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_license":
+			out.OKFLicense, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_tags":
+			out.OKFTags, err = jsoncodec.StringSlice(val, dt, &scratch)
+		case "okf_status":
+			out.OKFStatus, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_trust":
+			out.OKFTrust, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_stale_after":
+			out.OKFStaleAfter, err = jsoncodec.Int64(val, dt)
+		case "okf_has_stale_after":
+			out.OKFHasStaleAfter, err = jsoncodec.Bool(val, dt)
+		case "okf_stale_malformed":
+			out.OKFStaleMalformed, err = jsoncodec.Bool(val, dt)
+		case "okf_superseded_by":
+			out.OKFSupersededBy, err = jsoncodec.String(val, dt, &scratch)
+		case "okf_attested":
+			out.OKFAttested, err = jsoncodec.Bool(val, dt)
+		case "okf_findings":
+			if dt == jsonparser.Array {
+				err = jsoncodec.DecodeArray(val, func(elem []byte, edt jsonparser.ValueType) error {
+					if edt != jsonparser.Object {
+						return nil
+					}
+					var f okf.Finding
+					if fErr := jsoncodec.DecodeObject(elem, func(k, v []byte, vdt jsonparser.ValueType) error {
+						var kErr error
+						switch string(k) {
+						case "path":
+							f.Path, kErr = jsoncodec.String(v, vdt, &scratch)
+						case "line":
+							f.Line, kErr = jsoncodec.Int(v, vdt)
+						case "level":
+							f.Level, kErr = jsoncodec.String(v, vdt, &scratch)
+						case "code":
+							f.Code, kErr = jsoncodec.String(v, vdt, &scratch)
+						case "message":
+							f.Message, kErr = jsoncodec.String(v, vdt, &scratch)
+						}
+						return kErr
+					}); fErr != nil {
+						return fErr
+					}
+					out.OKFFindings = append(out.OKFFindings, f)
+					return nil
+				})
+			}
 		}
 		return err
 	})
@@ -871,12 +964,13 @@ func DecodeDocGraphOptions(data []byte, out *DocGraphOptions) error {
 }
 
 type storedDocEdge struct {
-	ChunkParent string
-	SourcePath  string
-	TargetKey   string
-	Kind        string
-	Page        int
-	Excerpt     string
+	ChunkParent   string
+	SourcePath    string
+	TargetKey     string
+	Kind          string
+	Page          int
+	Excerpt       string
+	TargetMissing bool
 }
 
 func decodeStoredDocEdge(data []byte, out *storedDocEdge) error {
@@ -897,6 +991,8 @@ func decodeStoredDocEdge(data []byte, out *storedDocEdge) error {
 			out.Page, err = jsoncodec.Int(val, dt)
 		case "excerpt":
 			out.Excerpt, err = jsoncodec.String(val, dt, &scratch)
+		case "target_missing":
+			out.TargetMissing, err = jsoncodec.Bool(val, dt)
 		}
 		return err
 	})

@@ -738,6 +738,7 @@ type repoChunkMeta struct {
 	OKFStatus         string        `json:"okf_status,omitempty"`
 	OKFTrust          string        `json:"okf_trust,omitempty"`
 	OKFStaleAfter     int64         `json:"okf_stale_after,omitempty"`
+	OKFHasStaleAfter  bool          `json:"okf_has_stale_after,omitempty"`
 	OKFStaleMalformed bool          `json:"okf_stale_malformed,omitempty"`
 	OKFSupersededBy   string        `json:"okf_superseded_by,omitempty"`
 	OKFAttested       bool          `json:"okf_attested,omitempty"`
@@ -2159,7 +2160,7 @@ func syncFileList(
 		var chunkOKFBundle, chunkOKFType, chunkOKFStatus, chunkOKFTrust, chunkOKFSupersededBy string
 		var chunkOKFTags []string
 		var chunkOKFStaleAfter int64
-		var chunkOKFStaleMalformed, chunkOKFAttested bool
+		var chunkOKFHasStaleAfter, chunkOKFStaleMalformed, chunkOKFAttested bool
 		if parsedOKF != nil {
 			if inBundle || parsedOKF.Role == okf.RoleConcept {
 				chunkOKFBundle = bundleInfo.CanonicalBundleKey()
@@ -2170,6 +2171,7 @@ func syncFileList(
 				chunkOKFStatus = parsedOKF.Status
 				chunkOKFTrust = string(parsedOKF.TrustTier)
 				chunkOKFStaleAfter = parsedOKF.StaleAfterUnix
+				chunkOKFHasStaleAfter = parsedOKF.HasStaleAfter
 				chunkOKFStaleMalformed = parsedOKF.MalformedStaleAfter
 				chunkOKFSupersededBy = resolvedSupersededBy
 				chunkOKFAttested = parsedOKF.AttestedDefined
@@ -2228,6 +2230,7 @@ func syncFileList(
 					OKFStatus:         chunkOKFStatus,
 					OKFTrust:          chunkOKFTrust,
 					OKFStaleAfter:     chunkOKFStaleAfter,
+					OKFHasStaleAfter:  chunkOKFHasStaleAfter,
 					OKFStaleMalformed: chunkOKFStaleMalformed,
 					OKFSupersededBy:   chunkOKFSupersededBy,
 					OKFAttested:       chunkOKFAttested,
@@ -2359,6 +2362,7 @@ func syncFileList(
 					OKFTags:           parsedOKF.Tags,
 					OKFStatus:         parsedOKF.Status,
 					OKFStaleAfter:     parsedOKF.StaleAfterUnix,
+					OKFHasStaleAfter:  parsedOKF.HasStaleAfter,
 					OKFStaleMalformed: parsedOKF.MalformedStaleAfter,
 					OKFSupersededBy:   resolvedSupersededBy,
 					OKFAttested:       parsedOKF.AttestedDefined,

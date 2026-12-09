@@ -3414,13 +3414,13 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "doc_graph",
-			Description: "Document citation graph: summary, citations, cited_by, path.",
+			Description: "Document citation graph: summary, citations, cited_by, path, okf.",
 			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"repo":        map[string]any{"type": "string"},
-					"mode":        map[string]any{"type": "string", "enum": []string{"summary", "citations", "cited_by", "path"}},
+					"mode":        map[string]any{"type": "string", "enum": []string{"summary", "citations", "cited_by", "path", "okf"}},
 					"path":        map[string]any{"type": "string"},
 					"target":      map[string]any{"type": "string", "description": "arXiv/DOI/RFC ID or path."},
 					"target_path": map[string]any{"type": "string", "description": "path mode destination."},

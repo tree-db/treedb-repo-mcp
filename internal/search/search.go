@@ -70,8 +70,21 @@ type Hit struct {
 	MatchLine        int                           `json:"match_line,omitempty"`
 	MatchEndLine     int                           `json:"match_end_line,omitempty"`
 	MatchExcerpt     string                        `json:"match_excerpt,omitempty"`
-	DuplicatePaths   []string                      `json:"duplicate_paths,omitempty"`
-	contentHash      string
+	DuplicatePaths         []string                      `json:"duplicate_paths,omitempty"`
+	OKFType                string                        `json:"okf_type,omitempty"`
+	OKFTrust               string                        `json:"okf_trust,omitempty"`
+	OKFStatus              string                        `json:"okf_status,omitempty"`
+	OKFStale               bool                          `json:"okf_stale,omitempty"`
+	OKFSupersededBy        string                        `json:"okf_superseded_by,omitempty"`
+	contentHash            string
+	okfIsConcept           bool
+	okfBundle              string
+	okfTags                []string
+	okfRawStatus           string
+	okfStaleAfter          int64
+	okfHasStaleAfter       bool
+	okfStaleMalformed      bool
+	okfDeprecatedPenalized bool
 }
 
 // SnapshotInfo identifies the indexed repository and sync watermarks attached
@@ -1525,7 +1538,16 @@ func (e *Engine) searchCodeBatch(ctx context.Context, opts CodeOptions, uniqueQ 
 	var preVecs [][]float32
 	var baseNotes []string
 	scopeVerified := false
-	if (mode == "hybrid" || mode == "vector") && e.store != nil && e.store.HasEmbedder() {
+	embedQueries := make([]string, 0, len(uniqueQ))
+	embedIndices := make([]int, 0, len(uniqueQ))
+	for idx, q := range uniqueQ {
+		parsed := parseOKFQuery(q)
+		if strings.TrimSpace(parsed.ResidualQuery) != "" {
+			embedQueries = append(embedQueries, parsed.ResidualQuery)
+			embedIndices = append(embedIndices, idx)
+		}
+	}
+	if (mode == "hybrid" || mode == "vector") && e.store != nil && e.store.HasEmbedder() && len(embedQueries) > 0 {
 		if err := e.store.VerifyEmbeddingForScope("repo"); err != nil {
 			if errors.Is(err, store.ErrEmbeddingBackfillPending) {
 				if mode == "vector" {
@@ -1538,9 +1560,15 @@ func (e *Engine) searchCodeBatch(ctx context.Context, opts CodeOptions, uniqueQ 
 			}
 		} else {
 			scopeVerified = true
-			preVecs, err = e.embedQueryBatch(ctx, uniqueQ)
-			if err != nil {
-				return Response{}, err
+			vecs, embedErr := e.embedQueryBatch(ctx, embedQueries)
+			if embedErr != nil {
+				return Response{}, embedErr
+			}
+			preVecs = make([][]float32, len(uniqueQ))
+			for i, origIdx := range embedIndices {
+				if i < len(vecs) {
+					preVecs[origIdx] = vecs[i]
+				}
 			}
 		}
 	}
@@ -1614,6 +1642,11 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	}
 
 	dedupeContent := effectiveDedupeContent(opts.DedupeContent)
+	okfQ := parseOKFQuery(opts.Query)
+	effectiveQuery := okfQ.ResidualQuery
+	if okfQ.HasQualifiers && strings.TrimSpace(effectiveQuery) == "" {
+		return e.searchCodeOKFQualifiersOnly(ctx, opts, okfQ, df, topK, preResolvedOv, start)
+	}
 
 	if preResolvedOv != nil || strings.TrimSpace(opts.Ref) != "" {
 		for attempt := 0; attempt < 2; attempt++ {
@@ -1701,7 +1734,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			spec := e.store.TextAnalyzerFor(e.store.RepoChunks)
 			var ovHits []Hit
 			if strings.TrimSpace(opts.Author) == "" && opts.PageMin <= 0 && opts.PageMax <= 0 {
-				ovHits = e.searchOverlayCode(ov, opts, df, spec, maxPerFile)
+				ovHits = e.searchOverlayCode(ov, opts, okfQ, df, spec, maxPerFile)
 			}
 			if mode == "hybrid" && len(ovHits) > 0 {
 				sort.SliceStable(ovHits, func(i, j int) bool {
@@ -1719,7 +1752,8 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 				}
 			}
 			merged := append(filtered, ovHits...)
-			merged, omittedCapOverlay, omittedDedup, hasMore := finalizeCodeHits(merged, topK, outerMaxPerFile, dedupeContent, df.mode == ResponseModePassage, false, opts.Query)
+			applyOKFDeprecatedDownWeight(merged, okfQ)
+			merged, omittedCapOverlay, omittedDedup, hasMore := finalizeCodeHits(merged, topK, outerMaxPerFile, dedupeContent, df.mode == ResponseModePassage, false, effectiveQuery)
 			baseRes.Hits = merged
 			projectResponseForMode(&baseRes, df)
 			baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
@@ -1763,7 +1797,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	resp := Response{Query: opts.Query, Mode: mode, Snapshot: e.currentSnapshot(), Hits: []Hit{}}
 	qMode := normalizeQueryMode(opts.QueryMode)
 	repoSpec := e.store.TextAnalyzerFor(e.store.RepoChunks)
-	op := effectiveOperator(opts.Operator, opts.Query, qMode, repoSpec)
+	op := effectiveOperator(opts.Operator, effectiveQuery, qMode, repoSpec)
 	fuzzyMode, err := normalizeFuzzyMode(opts.Fuzzy)
 	if err != nil {
 		return Response{}, err
@@ -1779,14 +1813,14 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	authorFilter := strings.ToLower(strings.TrimSpace(opts.Author))
 	hasPDFMetaFilter := authorFilter != "" || opts.PageMin > 0 || opts.PageMax > 0
 
-	// Pure lexical with Explain requested and no scalar filter/pathPrefix/pathGlob/excludeTests/PDF meta filter -> direct SearchText to surface full TextSearchExplain!
-	if mode == "lexical" && opts.Explain && filter == nil && pathPrefix == "" && pathGlob == "" && !opts.ExcludeTests && !hasPDFMetaFilter {
+	// Pure lexical with Explain requested and no scalar filter/pathPrefix/pathGlob/excludeTests/PDF meta filter/OKF qualifiers -> direct SearchText to surface full TextSearchExplain!
+	if mode == "lexical" && opts.Explain && filter == nil && pathPrefix == "" && pathGlob == "" && !opts.ExcludeTests && !hasPDFMetaFilter && !okfQ.HasQualifiers {
 		reqTopK := topK
 		if dedupeContent {
 			reqTopK = dedupeOverfetchTopK(topK)
 		}
 		explainFetchTopK := reqTopK * maxPerFile
-		explainExpandForRefs := e.hasIndexedPDFs() && !queryRequestsReferences(opts.Query) && maxPerFile > 0 && (!opts.internalSkipArchivePenalty || opts.internalDeferRefCollapse)
+		explainExpandForRefs := e.hasIndexedPDFs() && !queryRequestsReferences(effectiveQuery) && maxPerFile > 0 && (!opts.internalSkipArchivePenalty || opts.internalDeferRefCollapse)
 		explainCollapsePerFile := maxPerFile
 		if explainExpandForRefs {
 			expandedPerParent := max(maxPerFile*3, 6)
@@ -1798,7 +1832,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		candLimit, maxPostings := defaultDirectTextCandidateBudget(max(reqTopK, explainFetchTopK))
 		tResp, notes, err := searchTextWithBudgetRetry(e.store.RepoChunks, collections.TextSearchOptions{
 			IndexName:            store.TextIndexName,
-			Query:                opts.Query,
+			Query:                effectiveQuery,
 			QueryMode:            qMode,
 			Operator:             op,
 			Fuzzy:                fuzzyMode,
@@ -1815,9 +1849,12 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		resp.Notes = appendUniqueNotes(resp.Notes, notes...)
 		resp.Explain = tResp.Explain
 		resp.TextStats = &tResp.Stats
-		decoded := decodeRepoTextResultsWithFormat(repoSpec, tResp.Results, opts.Query, df)
-		if !opts.internalSkipArchivePenalty && !queryRequestsReferences(opts.Query) {
-			applyReferencesDownWeight(decoded)
+		decoded := decodeRepoTextResultsWithFormat(repoSpec, tResp.Results, effectiveQuery, df)
+		if !opts.internalSkipArchivePenalty {
+			applyOKFDeprecatedDownWeight(decoded, okfQ)
+			if !queryRequestsReferences(effectiveQuery) {
+				applyReferencesDownWeight(decoded)
+			}
 			sortCodeHits(decoded)
 		}
 		collapsed, omittedCap, moreAfterCollapse := collapseCodeHitsDetailed(decoded, reqTopK, explainCollapsePerFile)
@@ -1857,11 +1894,11 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	if dedupeContent {
 		reqTopK = max(reqTopK, dedupeOverfetchTopK(topK))
 	}
-	if pathPrefix != "" || pathGlob != "" || opts.ExcludeTests || hasPDFMetaFilter {
+	if pathPrefix != "" || pathGlob != "" || opts.ExcludeTests || hasPDFMetaFilter || okfQ.HasQualifiers {
 		reqTopK = max(reqTopK, min(topK*8, 200))
 	}
 	hasPageFilter := opts.PageMin > 0 || opts.PageMax > 0
-	expandParentForRefs := !hasPageFilter && e.hasIndexedPDFs() && !queryRequestsReferences(opts.Query) && maxPerFile > 0 && (!opts.internalSkipArchivePenalty || opts.internalDeferRefCollapse)
+	expandParentForRefs := !hasPageFilter && e.hasIndexedPDFs() && !queryRequestsReferences(effectiveQuery) && maxPerFile > 0 && (!opts.internalSkipArchivePenalty || opts.internalDeferRefCollapse)
 	deferParentCollapseForRefs := expandParentForRefs && !opts.internalSkipArchivePenalty
 	hybridMaxPerParent := maxPerFile
 	if hasPageFilter {
@@ -1896,12 +1933,12 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		var embedFn func(context.Context) ([]float32, error)
 		if len(qVec) == 0 {
 			if mode == "hybrid" {
-				query := opts.Query
+				query := effectiveQuery
 				embedFn = func(embedCtx context.Context) ([]float32, error) {
 					return e.embedQuery(embedCtx, query)
 				}
 			} else {
-				qVec, err = e.embedQuery(ctx, opts.Query)
+				qVec, err = e.embedQuery(ctx, effectiveQuery)
 				if err != nil {
 					return resp, err
 				}
@@ -1914,7 +1951,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			col:                e.store.RepoChunks,
 			mode:               mode,
 			vectorMode:         vectorMode,
-			query:              opts.Query,
+			query:              effectiveQuery,
 			queryMode:          qMode,
 			operator:           op,
 			fuzzy:              fuzzyMode,
@@ -1937,7 +1974,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx, e.store.RepoChunks),
 			Text: &collections.HybridTextQuery{
 				IndexName:          store.TextIndexName,
-				Query:              opts.Query,
+				Query:              effectiveQuery,
 				QueryMode:          qMode,
 				Operator:           op,
 				Fuzzy:              fuzzyMode,
@@ -1959,10 +1996,11 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	}
 	resp.Notes = appendUniqueNotes(resp.Notes, execNotes...)
 	resp.HybridStats = &hResp.Stats
-	hits := decodeRepoHybridResultsWithFormat(repoSpec, hResp.Results, opts.Query, df)
+	hits := decodeRepoHybridResultsWithFormat(repoSpec, hResp.Results, effectiveQuery, df)
 	omittedPost := 0
 	moreAfterTopK := false
-	if pathPrefix != "" || pathGlob != "" || opts.ExcludeTests || hasPDFMetaFilter || (filter != nil && usedVector) {
+	nowUnix := time.Now().UTC().Unix()
+	if pathPrefix != "" || pathGlob != "" || opts.ExcludeTests || hasPDFMetaFilter || okfQ.HasQualifiers || (filter != nil && usedVector) {
 		filtered := make([]Hit, 0, len(hits))
 		for _, h := range hits {
 			if pathPrefix != "" && !strings.HasPrefix(h.Path, pathPrefix) {
@@ -1989,6 +2027,10 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 				omittedPost++
 				continue
 			}
+			if okfQ.HasQualifiers && !okfQ.matchesHit(h, nowUnix) {
+				omittedPost++
+				continue
+			}
 			if filter != nil && usedVector && !hitMatchesCodeOpts(h, e.store.Config(), opts) {
 				omittedPost++
 				continue
@@ -1999,8 +2041,11 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	}
 	omittedCapExtra := 0
 	if hasPageFilter {
-		if !opts.internalSkipArchivePenalty && !queryRequestsReferences(opts.Query) {
-			applyReferencesDownWeight(hits)
+		if !opts.internalSkipArchivePenalty {
+			applyOKFDeprecatedDownWeight(hits, okfQ)
+			if !queryRequestsReferences(effectiveQuery) {
+				applyReferencesDownWeight(hits)
+			}
 			sortCodeHits(hits)
 		}
 		collapsePerFile := maxPerFile
@@ -2013,7 +2058,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			moreAfterTopK = true
 		}
 	}
-	if mode != "vector" && !hasPDFMetaFilter {
+	if mode != "vector" && !hasPDFMetaFilter && !okfQ.HasQualifiers {
 		boostMaxPerFile := maxPerFile
 		if deferParentCollapseForRefs && !hasPageFilter && hybridMaxPerParent > boostMaxPerFile {
 			boostMaxPerFile = hybridMaxPerParent
@@ -2021,12 +2066,15 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		hits = e.boostSingleIdentifierDefs(ctx, opts, hits, max(reqTopK, len(hits)+maxSingleIdentBoost), boostMaxPerFile, repoSpec, df)
 	}
 	finalMaxPerFile := 0
-	finalRefQuery := opts.Query
+	finalRefQuery := effectiveQuery
 	if hasPageFilter {
 		// Already applied references down-weighting before page-filtered collapse.
 		finalRefQuery = ""
 	} else if deferParentCollapseForRefs {
 		finalMaxPerFile = maxPerFile
+	}
+	if !opts.internalSkipArchivePenalty {
+		applyOKFDeprecatedDownWeight(hits, okfQ)
 	}
 	var omittedCapFinal int
 	hits, omittedCapFinal, omittedDedup, moreAfterFinal := finalizeCodeHits(hits, topK, finalMaxPerFile, dedupeContent, df.mode == ResponseModePassage, opts.internalSkipArchivePenalty, finalRefQuery)
@@ -2047,7 +2095,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	if !moreAfterTopK && (hybridTrunc || afterFilter > len(hResp.Results)+collapseRej) {
 		moreAfterTopK = true
 	}
-	if !moreAfterTopK && (pathPrefix != "" || hasPDFMetaFilter || (filter != nil && usedVector)) && len(hResp.Results) >= reqTopK {
+	if !moreAfterTopK && (pathPrefix != "" || hasPDFMetaFilter || okfQ.HasQualifiers || (filter != nil && usedVector)) && len(hResp.Results) >= reqTopK {
 		moreAfterTopK = true
 	}
 	resp.Stats = buildResultStats(resp.Hits, cands, collapseRej+omittedCapExtra, omittedPost, moreAfterTopK, budgetHit)
@@ -2057,7 +2105,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		exCandLimit, exMaxPostings := defaultDirectTextCandidateBudget(1)
 		if exResp, _, exErr := searchTextWithBudgetRetry(e.store.RepoChunks, collections.TextSearchOptions{
 			IndexName:          store.TextIndexName,
-			Query:              opts.Query,
+			Query:              effectiveQuery,
 			QueryMode:          qMode,
 			Operator:           op,
 			Fuzzy:              fuzzyMode,
@@ -2787,6 +2835,20 @@ func (e *Engine) searchUnifiedBatch(ctx context.Context, opts UnifiedOptions, un
 	if opts.PageMin > 0 || opts.PageMax > 0 {
 		wantGH = false
 	}
+	allOKFQualified := len(uniqueQ) > 0
+	embedQueries := make([]string, 0, len(uniqueQ))
+	for _, q := range uniqueQ {
+		parsed := parseOKFQuery(q)
+		if !parsed.HasQualifiers {
+			allOKFQualified = false
+		}
+		if strings.TrimSpace(parsed.ResidualQuery) != "" && (wantRepo || (!parsed.HasQualifiers && wantGH)) {
+			embedQueries = append(embedQueries, parsed.ResidualQuery)
+		}
+	}
+	if allOKFQualified {
+		wantGH = false
+	}
 	pinnedRef := opts.Ref
 	if strings.TrimSpace(opts.Ref) != "" {
 		if !wantRepo {
@@ -2801,7 +2863,7 @@ func (e *Engine) searchUnifiedBatch(ctx context.Context, opts UnifiedOptions, un
 		}
 	}
 	var baseNotes []string
-	if (mode == "hybrid" || mode == "vector") && e.store != nil && e.store.HasEmbedder() {
+	if (mode == "hybrid" || mode == "vector") && e.store != nil && e.store.HasEmbedder() && len(embedQueries) > 0 && (wantRepo || wantGH) {
 		backfillPending := false
 		if wantRepo {
 			if err := e.store.VerifyEmbeddingForScope("repo"); err != nil {
@@ -2829,8 +2891,9 @@ func (e *Engine) searchUnifiedBatch(ctx context.Context, opts UnifiedOptions, un
 			baseNotes = appendUniqueNotes(baseNotes, embeddingBackfillNote)
 		} else {
 			// Pre-warm query embedding cache in a single batch RPC so concurrent
-			// SearchUnified sub-queries hit the cache in O(1).
-			if _, err := e.embedQueryBatch(ctx, uniqueQ); err != nil {
+			// SearchUnified sub-queries hit the cache in O(1), using qualifier-stripped
+			// residual text and skipping empty qualifier-only sub-queries.
+			if _, err := e.embedQueryBatch(ctx, embedQueries); err != nil {
 				return Response{}, err
 			}
 		}
@@ -2891,6 +2954,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 	if strings.TrimSpace(opts.Query) == "" {
 		return Response{}, errors.New("query is required")
 	}
+	okfQ := parseOKFQuery(opts.Query)
 	topK := normalizeTopK(opts.TopK)
 	mode, err := e.resolveSearchMode(opts.Mode)
 	if err != nil {
@@ -2937,11 +3001,28 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 		// whenever page_min or page_max is requested, even when explicitly listed in sources.
 		wantIssues, wantPRs, wantComments = false, false, false
 	}
+	if okfQ.HasQualifiers {
+		// GitHub items are never OKF concepts; automatically restrict to repo source.
+		wantIssues, wantPRs, wantComments = false, false, false
+		if !wantRepo {
+			resp := Response{
+				Query:     opts.Query,
+				Mode:      mode,
+				ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
+				Snapshot:  e.currentSnapshot(),
+				Stats:     buildResultStats(nil, 0, 0, 0, false, false),
+				Hits:      []Hit{},
+			}
+			projectResponseForMode(&resp, df)
+			return resp, nil
+		}
+	}
 	maxPerParent := opts.MaxPerParent
 	if maxPerParent <= 0 {
 		maxPerParent = 2
 	}
 
+	needEmbed := !(okfQ.HasQualifiers && strings.TrimSpace(okfQ.ResidualQuery) == "")
 	var pinnedOverlay *commitOverlay
 	if strings.TrimSpace(opts.Ref) != "" {
 		if !wantRepo {
@@ -2951,7 +3032,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 		if ovErr != nil {
 			return Response{}, ovErr
 		}
-		if mode == "vector" && !ov.isFastPath() {
+		if mode == "vector" && needEmbed && !ov.isFastPath() {
 			return Response{}, errors.New("commit-pinned ref failed closed: pure vector mode cannot search uncommitted/diffed overlay files without drift; use lexical or hybrid mode")
 		}
 		if !ov.isFastPath() && (strings.TrimSpace(opts.Author) != "" || opts.PageMin > 0 || opts.PageMax > 0) {
@@ -2987,7 +3068,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 	var qVec []float32
 	var notes []string
 	scopeVerified := false
-	if mode == "hybrid" || mode == "vector" {
+	if (mode == "hybrid" || mode == "vector") && needEmbed {
 		// Pre-verify requested embedding scopes before making any embedding HTTP call
 		// so scope mismatches fail closed immediately without wasted work.
 		backfillPending := false
@@ -3017,7 +3098,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 			notes = appendUniqueNotes(notes, embeddingBackfillNote)
 		} else {
 			scopeVerified = true
-			qVec, err = e.embedQuery(ctx, opts.Query)
+			qVec, err = e.embedQuery(ctx, okfQ.ResidualQuery)
 			if err != nil {
 				return Response{}, err
 			}
@@ -4799,8 +4880,18 @@ type repoChunkDoc struct {
 		EndPage      int           `json:"end_page,omitempty"`
 		PageLabel    string        `json:"page_label,omitempty"`
 		BBox         *extract.BBox `json:"bbox,omitempty"`
-		Author       string        `json:"author,omitempty"`
-		IsReferences bool          `json:"is_references,omitempty"`
+		Author            string        `json:"author,omitempty"`
+		IsReferences      bool          `json:"is_references,omitempty"`
+		OKFBundle         string        `json:"okf_bundle,omitempty"`
+		OKFType           string        `json:"okf_type,omitempty"`
+		OKFTags           []string      `json:"okf_tags,omitempty"`
+		OKFStatus         string        `json:"okf_status,omitempty"`
+		OKFTrust          string        `json:"okf_trust,omitempty"`
+		OKFStaleAfter     int64         `json:"okf_stale_after,omitempty"`
+		OKFHasStaleAfter  bool          `json:"okf_has_stale_after,omitempty"`
+		OKFStaleMalformed bool          `json:"okf_stale_malformed,omitempty"`
+		OKFSupersededBy   string        `json:"okf_superseded_by,omitempty"`
+		OKFAttested       bool          `json:"okf_attested,omitempty"`
 	} `json:"meta"`
 }
 
@@ -4894,6 +4985,7 @@ func decodeRepoHybridResults(spec store.TextAnalyzerSpec, results []collections.
 
 func decodeRepoHybridResultsWithFormat(spec store.TextAnalyzerSpec, results []collections.HybridSearchResult, query string, df decodeFormat) []Hit {
 	out := make([]Hit, 0, len(results))
+	nowUnix := time.Now().UTC().Unix()
 	for _, r := range results {
 		var d repoChunkDoc
 		if !r.DocumentFound || decodeRepoChunkDoc(r.Document, &d) != nil {
@@ -4922,6 +5014,7 @@ func decodeRepoHybridResultsWithFormat(spec store.TextAnalyzerSpec, results []co
 			h.contentHash = contentBodyHash(d.Body)
 		}
 		populateRepoHitPDFMeta(&h, &d)
+		populateRepoHitOKFMeta(&h, &d, nowUnix)
 		applyHitBodyFormat(&h, d.Body, d.Meta.StartLine, d.Path, query, spec, df)
 		out = append(out, h)
 	}
@@ -4934,6 +5027,7 @@ func decodeRepoTextResults(spec store.TextAnalyzerSpec, results []collections.Te
 
 func decodeRepoTextResultsWithFormat(spec store.TextAnalyzerSpec, results []collections.TextSearchResult, query string, df decodeFormat) []Hit {
 	out := make([]Hit, 0, len(results))
+	nowUnix := time.Now().UTC().Unix()
 	for _, r := range results {
 		var d repoChunkDoc
 		if len(r.Document) == 0 || decodeRepoChunkDoc(r.Document, &d) != nil {
@@ -4960,6 +5054,7 @@ func decodeRepoTextResultsWithFormat(spec store.TextAnalyzerSpec, results []coll
 			h.contentHash = contentBodyHash(d.Body)
 		}
 		populateRepoHitPDFMeta(&h, &d)
+		populateRepoHitOKFMeta(&h, &d, nowUnix)
 		applyHitBodyFormat(&h, d.Body, d.Meta.StartLine, d.Path, query, spec, df)
 		if (df.mode != ResponseModePassage || df.explain) && len(h.MatchedTerms) == 0 {
 			h.MatchedTerms = r.MatchedTerms

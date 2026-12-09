@@ -2129,7 +2129,10 @@ def summarize_ranked(items: list[dict[str, Any]]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def detect_environment(repo_root: Path) -> dict[str, Any]:
-    git_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(repo_root), text=True).strip()
+    try:
+        git_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(repo_root), text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception:
+        git_sha = "unknown"
     go_ver = subprocess.check_output(["go", "version"], text=True).strip()
     pdf_extractor = "lit" if shutil.which("lit") else ("pdftotext" if shutil.which("pdftotext") else "none")
     cpu_brand = platform.processor() or platform.machine()
@@ -2161,6 +2164,272 @@ def detect_environment(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def run_okf_benchmark(
+    args: argparse.Namespace,
+    repo_root: Path,
+    work_dir: Path,
+    out_json_path: Path,
+) -> int:
+    env_info = detect_environment(repo_root)
+    print(f"[okf-bench] repo={repo_root} head={env_info['git_sha'][:12]}")
+
+    if args.binary:
+        binary_path = Path(args.binary).resolve()
+    else:
+        binary_path = work_dir / "treedb-repo-mcp"
+        build_env = os.environ.copy()
+        build_env["GOWORK"] = "off"
+        build_env["CGO_ENABLED"] = "0"
+        print("[okf-bench] building treedb-repo-mcp (CGO_ENABLED=0)...")
+        subprocess.run(
+            ["go", "build", "-trimpath", "-o", str(binary_path), "./cmd/treedb-repo-mcp"],
+            cwd=str(repo_root),
+            env=build_env,
+            check=True,
+        )
+
+    corpus_dir = work_dir / "okf-corpus"
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+    acme_src = repo_root / "internal" / "okf" / "testdata" / "acme_retail"
+    if not acme_src.is_dir():
+        raise RuntimeError(f"acme_retail testdata not found at {acme_src}")
+    acme_dst = corpus_dir / "acme_retail"
+    shutil.copytree(acme_src, acme_dst)
+    # Keep okf:fresh expectations calendar-independent by shifting fixed
+    # stale_after dates in the copied benchmark corpus to today + 365 days.
+    future_stale_after = time.strftime("%Y-%m-%dT00:00:00Z", time.gmtime(time.time() + 365 * 86400))
+    for md_file in acme_dst.rglob("*.md"):
+        content = md_file.read_text(encoding="utf-8", errors="replace")
+        updated = re.sub(r"(?m)^(stale_after:\s*)2026-12-31T00:00:00Z\b", rf"\g<1>{future_stale_after}", content)
+        if updated != content:
+            md_file.write_text(updated, encoding="utf-8")
+
+    mounted_bundles = ["acme_retail"]
+    upstream_dir = Path(args.okf_upstream_dir).resolve() if args.okf_upstream_dir else None
+    if upstream_dir and upstream_dir.is_dir():
+        for name in ("ga4", "stackoverflow", "crypto_bitcoin"):
+            src = upstream_dir / name
+            if src.is_dir():
+                shutil.copytree(src, corpus_dir / name)
+                mounted_bundles.append(name)
+
+    data_dir = work_dir / "okf-treedb-data"
+    print(f"[okf-bench] syncing OKF bundles {mounted_bundles}...")
+    cold_sync = run_timed_cmd(
+        [str(binary_path), "sync", "--dir", str(corpus_dir), "--data-dir", str(data_dir), "--pdf-ocr", "off"]
+    )
+    treedb_wal_excl = dir_size_bytes(data_dir, exclude_wal=True)
+    print(f"[okf-bench] cold sync: {cold_sync['wall_ms']}ms, WAL-excl={treedb_wal_excl:,} B")
+
+    # Build raw unparsed Markdown SQLite FTS5 baseline for honest Recall@5 / MRR@10 lift comparison
+    sqlite_db = work_dir / "okf_raw_fts5.sqlite"
+    conn = sqlite3.connect(str(sqlite_db))
+    conn.execute("CREATE VIRTUAL TABLE docs USING fts5(path, body)")
+    raw_files = 0
+    for p in sorted(corpus_dir.rglob("*.md")):
+        if any(part.startswith(".") for part in p.relative_to(corpus_dir).parts):
+            continue
+        rel = p.relative_to(corpus_dir).as_posix()
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        conn.execute("INSERT INTO docs(path, body) VALUES (?, ?)", (rel, txt))
+        raw_files += 1
+    conn.commit()
+
+    def sqlite_search_raw(query: str, top_k: int = 10) -> list[str]:
+        tokens = [t for t in re.findall(r"[A-Za-z0-9_]+", query) if t]
+        if not tokens:
+            return []
+        fts_q = " OR ".join(f'"{t}"' for t in tokens)
+        rows = conn.execute(
+            "SELECT path FROM docs WHERE docs MATCH ? ORDER BY bm25(docs) LIMIT ?",
+            (fts_q, top_k),
+        ).fetchall()
+        return [r[0] for r in rows]
+
+    # >= 20 competency queries spanning type/tag scoping, deprecated-to-current ranking,
+    # trust/freshness filtering, multi-hop lineage, and doc_graph(mode="okf").
+    okf_ranked_queries: list[dict[str, Any]] = [
+        {"id": "q01_type_attested", "cat": "type_tag", "query": 'okf:type="Attested Computation"', "raw_query": "Attested Computation", "expected": ["acme_retail/computations/revenue-ytd.md", "acme_retail/computations/gross-margin-period.md"]},
+        {"id": "q02_type_metric", "cat": "type_tag", "query": "okf:type=Metric okf:bundle=acme_retail", "raw_query": "Metric", "expected": ["acme_retail/metrics/revenue.md", "acme_retail/metrics/gross-margin.md"]},
+        {"id": "q03_type_policy", "cat": "type_tag", "query": "okf:type=Policy revenue recognition", "raw_query": "Policy revenue recognition", "expected": ["acme_retail/policies/revenue-recognition.md"]},
+        {"id": "q04_type_table", "cat": "type_tag", "query": 'okf:type="BigQuery Table" orders', "raw_query": "BigQuery Table orders", "expected": ["acme_retail/tables/orders.md"]},
+        {"id": "q05_type_skill", "cat": "type_tag", "query": "okf:type=Skill bigquery", "raw_query": "Skill bigquery", "expected": ["acme_retail/skills/run-on-bq.md"]},
+        {"id": "q06_tag_headline", "cat": "type_tag", "query": "okf:tag=headline-metric okf:bundle=acme_retail", "raw_query": "headline metric", "expected": ["acme_retail/metrics/revenue.md", "acme_retail/metrics/gross-margin.md"]},
+        {"id": "q07_tag_finance_margin", "cat": "type_tag", "query": "okf:tag=finance okf:tag=margin okf:status=stable", "raw_query": "finance margin stable", "expected": ["acme_retail/metrics/gross-margin.md"]},
+        {"id": "q08_tag_revenue", "cat": "type_tag", "query": "okf:tag=revenue okf:type=Metric", "raw_query": "revenue metric", "expected": ["acme_retail/metrics/revenue.md"]},
+        {"id": "q09_deprecated_ranking", "cat": "deprecation", "query": "gross margin", "raw_query": "gross margin", "expected": ["acme_retail/metrics/gross-margin.md"], "must_rank_first": "acme_retail/metrics/gross-margin.md"},
+        {"id": "q10_deprecated_only", "cat": "deprecation", "query": "okf:status=deprecated gross margin", "raw_query": "deprecated gross margin", "expected": ["acme_retail/metrics/gross-margin-legacy.md"], "must_rank_first": "acme_retail/metrics/gross-margin-legacy.md"},
+        {"id": "q11_status_current_alias", "cat": "deprecation", "query": "okf:status=current gross margin", "raw_query": "current gross margin", "expected": ["acme_retail/metrics/gross-margin.md"], "must_rank_first": "acme_retail/metrics/gross-margin.md"},
+        {"id": "q12_status_any_legacy", "cat": "deprecation", "query": "okf:status=any product cost only legacy", "raw_query": "product cost only legacy", "expected": ["acme_retail/metrics/gross-margin-legacy.md"]},
+        {"id": "q13_trust_human_metric", "cat": "trust_fresh", "query": "okf:trust=human okf:type=Metric okf:bundle=acme_retail", "raw_query": "human verified metric", "expected": ["acme_retail/metrics/revenue.md", "acme_retail/metrics/gross-margin.md"]},
+        {"id": "q14_trust_human_fresh", "cat": "trust_fresh", "query": "okf:trust=human okf:fresh okf:type=Metric revenue", "raw_query": "human fresh revenue", "expected": ["acme_retail/metrics/revenue.md"]},
+        {"id": "q15_fresh_policy", "cat": "trust_fresh", "query": "okf:fresh okf:type=Policy margin", "raw_query": "fresh policy margin", "expected": ["acme_retail/policies/margin-standard.md"]},
+        {"id": "q16_attested_revenue_ytd", "cat": "type_tag", "query": 'okf:type="Attested Computation" revenue', "raw_query": "Attested Computation revenue", "expected": ["acme_retail/computations/revenue-ytd.md"], "must_rank_first": "acme_retail/computations/revenue-ytd.md"},
+        {"id": "q17_attested_gross_margin", "cat": "type_tag", "query": 'okf:type="Attested Computation" margin', "raw_query": "Attested Computation margin", "expected": ["acme_retail/computations/gross-margin-period.md"], "must_rank_first": "acme_retail/computations/gross-margin-period.md"},
+        {"id": "q18_bundle_scoped_orders", "cat": "type_tag", "query": 'okf:bundle=acme_retail okf:type="BigQuery Table" net_amount', "raw_query": "acme_retail BigQuery Table net_amount", "expected": ["acme_retail/tables/orders.md"]},
+    ]
+    if "ga4" in mounted_bundles:
+        okf_ranked_queries.append({"id": "q19_upstream_ga4", "cat": "upstream", "query": "okf:bundle=ga4 event", "raw_query": "ga4 event", "expected_prefix": "ga4/"})
+    if "stackoverflow" in mounted_bundles:
+        okf_ranked_queries.append({"id": "q20_upstream_so", "cat": "upstream", "query": "okf:bundle=stackoverflow posts", "raw_query": "stackoverflow posts", "expected_prefix": "stackoverflow/"})
+    if "crypto_bitcoin" in mounted_bundles:
+        okf_ranked_queries.append({"id": "q21_upstream_btc", "cat": "upstream", "query": "okf:bundle=crypto_bitcoin transactions", "raw_query": "crypto_bitcoin transactions", "expected_prefix": "crypto_bitcoin/"})
+
+    graph_queries: list[dict[str, Any]] = [
+        {"id": "g01_path_attester", "mode": "path", "args": {"mode": "path", "path": "acme_retail/metrics/revenue.md", "target_path": "acme_retail/attesters/sql_equality.py", "depth": 4}, "min_hops": 2},
+        {"id": "g02_path_policy", "mode": "path", "args": {"mode": "path", "path": "acme_retail/metrics/revenue.md", "target_path": "acme_retail/policies/revenue-recognition.md", "depth": 4}, "min_hops": 1},
+        {"id": "g03_citations_revenue", "mode": "citations", "args": {"mode": "citations", "path": "acme_retail/metrics/revenue.md"}, "min_edges": 2},
+        {"id": "g04_cited_by_orders", "mode": "cited_by", "args": {"mode": "cited_by", "path": "acme_retail/tables/orders.md"}, "min_edges": 1},
+    ]
+
+    session = MCPStdioSession(
+        [str(binary_path), "mcp", "--dir", str(corpus_dir), "--data-dir", str(data_dir), "--profile=docs"]
+    )
+    try:
+        _, init_ms = session.request("initialize", {"protocolVersion": "2025-03-26"})
+        tools_resp, tools_ms = session.request("tools/list", {})
+        tools_list_raw = json.dumps(tools_resp, separators=(",", ":")).encode("utf-8")
+        tools_list_bytes = len(tools_list_raw)
+        tools_names = [t["name"] for t in tools_resp.get("result", {}).get("tools", [])]
+
+        treedb_ranked: list[dict[str, Any]] = []
+        raw_ranked: list[dict[str, Any]] = []
+        for q in okf_ranked_queries:
+            txt, lat_ms = session.call_tool("search", {"query": q["query"], "top_k": 10, "response_mode": "locations"})
+            payload = json.loads(txt)
+            hits = payload.get("hits") or []
+            paths = [h.get("path", "") for h in hits]
+
+            t0 = time.perf_counter()
+            raw_paths = sqlite_search_raw(q["raw_query"], top_k=10)
+            raw_lat_ms = (time.perf_counter() - t0) * 1000.0
+
+            def eval_paths(got_paths: list[str]) -> tuple[bool, bool, float]:
+                if "expected_prefix" in q:
+                    pref = q["expected_prefix"]
+                    rank = next((i + 1 for i, p in enumerate(got_paths) if p.startswith(pref)), 0)
+                else:
+                    exp = set(q["expected"])
+                    rank = next((i + 1 for i, p in enumerate(got_paths) if p in exp), 0)
+                r1 = rank == 1
+                if "must_rank_first" in q:
+                    r1 = bool(got_paths) and got_paths[0] == q["must_rank_first"]
+                    if not r1:
+                        rank = next((i + 1 for i, p in enumerate(got_paths) if p == q["must_rank_first"]), 0)
+                r5 = 1 <= rank <= 5
+                rr = (1.0 / rank) if (1 <= rank <= 10) else 0.0
+                return r1, r5, rr
+
+            t_r1, t_r5, t_rr = eval_paths(paths)
+            b_r1, b_r5, b_rr = eval_paths(raw_paths)
+            treedb_ranked.append({"id": q["id"], "cat": q["cat"], "hit_at_1": t_r1, "hit_at_5": t_r5, "rr": t_rr, "latency_ms": round(lat_ms, 2), "top3": paths[:3]})
+            raw_ranked.append({"id": q["id"], "cat": q["cat"], "hit_at_1": b_r1, "hit_at_5": b_r5, "rr": b_rr, "latency_ms": round(raw_lat_ms, 2), "top3": raw_paths[:3]})
+
+        # Multi-hop & citation graph queries
+        graph_out: list[dict[str, Any]] = []
+        for gq in graph_queries:
+            txt, lat_ms = session.call_tool("doc_graph", gq["args"])
+            dg = json.loads(txt)
+            if gq["mode"] == "path":
+                hops = dg.get("path_hops") or []
+                passed = bool(dg.get("found")) and len(hops) >= gq["min_hops"]
+                graph_out.append({"id": gq["id"], "mode": gq["mode"], "passed": passed, "hops": len(hops), "latency_ms": round(lat_ms, 2)})
+            else:
+                edges = dg.get("edges") or []
+                passed = len(edges) >= gq["min_edges"]
+                graph_out.append({"id": gq["id"], "mode": gq["mode"], "passed": passed, "edges": len(edges), "latency_ms": round(lat_ms, 2)})
+
+        # Warm doc_graph(mode="okf") latency (3 warmup + 20 measured calls)
+        for _ in range(3):
+            session.call_tool("doc_graph", {"mode": "okf", "top_k": 20})
+        okf_graph_lats: list[float] = []
+        last_okf_payload: dict[str, Any] = {}
+        for _ in range(20):
+            txt, lat_ms = session.call_tool("doc_graph", {"mode": "okf", "top_k": 20})
+            okf_graph_lats.append(lat_ms)
+            last_okf_payload = json.loads(txt)
+    finally:
+        session.close()
+        conn.close()
+
+    def summarize(items: list[dict[str, Any]]) -> dict[str, Any]:
+        n = max(1, len(items))
+        return {
+            "count": len(items),
+            "recall_at_1": round(sum(1 for x in items if x["hit_at_1"]) / n, 4),
+            "recall_at_5": round(sum(1 for x in items if x["hit_at_5"]) / n, 4),
+            "mrr_at_10": round(sum(x["rr"] for x in items) / n, 4),
+            "p50_ms": round(percentile([x["latency_ms"] for x in items], 0.50), 2),
+            "p95_ms": round(percentile([x["latency_ms"] for x in items], 0.95), 2),
+        }
+
+    t_sum = summarize(treedb_ranked)
+    b_sum = summarize(raw_ranked)
+    okf_p50 = round(percentile(okf_graph_lats, 0.50), 2)
+    okf_p95 = round(percentile(okf_graph_lats, 0.95), 2)
+    bundles_reported = last_okf_payload.get("okf_bundles") or []
+
+    print(
+        f"[okf-bench] MCP --profile=docs: tools={len(tools_names)} tools_list_bytes={tools_list_bytes} B | "
+        f"doc_graph(mode=okf) p50={okf_p50}ms p95={okf_p95}ms bundles={len(bundles_reported)}"
+    )
+    print(
+        f"[okf-bench] TreeDB OKF ({t_sum['count']}q): R@1={t_sum['recall_at_1']} R@5={t_sum['recall_at_5']} MRR@10={t_sum['mrr_at_10']} p50={t_sum['p50_ms']}ms | "
+        f"Raw Markdown FTS5: R@1={b_sum['recall_at_1']} R@5={b_sum['recall_at_5']} MRR@10={b_sum['mrr_at_10']}"
+    )
+    print(
+        f"[okf-bench] doc_graph lineage/citations: passed={sum(1 for x in graph_out if x['passed'])}/{len(graph_out)}"
+    )
+
+    results = {
+        "benchmark": "okf-v0.3-retrieval",
+        "environment": env_info,
+        "bundles_mounted": mounted_bundles,
+        "raw_md_files": raw_files,
+        "cold_sync_ms": cold_sync["wall_ms"],
+        "treedb_wal_excl_bytes": treedb_wal_excl,
+        "mcp_docs_profile": {
+            "tool_count": len(tools_names),
+            "tools": tools_names,
+            "tools_list_bytes": tools_list_bytes,
+            "initialize_ms": round(init_ms, 2),
+            "tools_list_ms": round(tools_ms, 2),
+        },
+        "treedb_okf_retrieval": t_sum,
+        "raw_markdown_fts5_baseline": b_sum,
+        "lift": {
+            "recall_at_1_delta": round(t_sum["recall_at_1"] - b_sum["recall_at_1"], 4),
+            "recall_at_5_delta": round(t_sum["recall_at_5"] - b_sum["recall_at_5"], 4),
+            "mrr_at_10_delta": round(t_sum["mrr_at_10"] - b_sum["mrr_at_10"], 4),
+        },
+        "doc_graph_okf": {
+            "warm_calls": len(okf_graph_lats),
+            "p50_ms": okf_p50,
+            "p95_ms": okf_p95,
+            "bundles_count": len(bundles_reported),
+            "bundles": [
+                {
+                    "bundle_root": b.get("bundle_root", ""),
+                    "okf_version": b.get("okf_version", ""),
+                    "conformant": b.get("conformant", False),
+                    "concept_count": b.get("concept_count", 0),
+                    "error_count": b.get("error_count", 0),
+                    "warning_count": b.get("warning_count", 0),
+                    "broken_link_count": b.get("broken_link_count", 0),
+                }
+                for b in bundles_reported
+            ],
+        },
+        "doc_graph_lineage": graph_out,
+        "ranked_queries_treedb": treedb_ranked,
+        "ranked_queries_raw_fts5": raw_ranked,
+    }
+    out_json_path.parent.mkdir(parents=True, exist_ok=True)
+    out_json_path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    print(f"[okf-bench] wrote {out_json_path}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Reproducible mixed-format document retrieval benchmark.")
     parser.add_argument("--binary", default="", help="Optional prebuilt treedb-repo-mcp binary path.")
@@ -2168,6 +2437,8 @@ def main() -> int:
     parser.add_argument("--out-json", default="", help="Output results.json path (default: sibling results.json).")
     parser.add_argument("--work-dir", default="", help="Optional temp working directory.")
     parser.add_argument("--keep-temp", action="store_true", help="Keep temporary corpus/DB/pack directories.")
+    parser.add_argument("--okf", action="store_true", help="Run OKF v0.3 retrieval, deprecation ranking, lineage, and doc_graph(mode=okf) benchmark.")
+    parser.add_argument("--okf-upstream-dir", default="", help="Optional directory containing upstream OKF bundles (ga4, stackoverflow, crypto_bitcoin).")
     parser.add_argument("--sqlite-ingest-worker", nargs=2, metavar=("CORPUS", "DB"), help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -2178,7 +2449,28 @@ def main() -> int:
     bench_dir = Path(__file__).resolve().parent
     repo_root = bench_dir.parent.parent
     queries_path = Path(args.queries) if args.queries else (bench_dir / "queries.json")
-    out_json_path = Path(args.out_json) if args.out_json else (bench_dir / "results.json")
+    default_out_name = "results_okf.json" if args.okf else "results.json"
+    out_json_path = Path(args.out_json) if args.out_json else (bench_dir / default_out_name)
+
+    if args.okf:
+        created_temp = False
+        if args.work_dir:
+            work_dir = Path(args.work_dir).resolve()
+            work_dir.mkdir(parents=True, exist_ok=True)
+            for stale_name in ("okf-corpus", "okf-treedb-data", "okf_raw_fts5.sqlite"):
+                stale_path = work_dir / stale_name
+                if stale_path.is_dir():
+                    shutil.rmtree(stale_path)
+                elif stale_path.exists():
+                    stale_path.unlink()
+        else:
+            work_dir = Path(tempfile.mkdtemp(prefix="treedb_okf_bench_"))
+            created_temp = True
+        try:
+            return run_okf_benchmark(args, repo_root, work_dir, out_json_path)
+        finally:
+            if created_temp and not args.keep_temp:
+                shutil.rmtree(work_dir, ignore_errors=True)
 
     queries_doc = json.loads(queries_path.read_text(encoding="utf-8"))
     queries: list[dict[str, Any]] = queries_doc["queries"]
