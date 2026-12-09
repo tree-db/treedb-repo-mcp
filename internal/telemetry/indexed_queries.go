@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -523,6 +524,31 @@ func (c *ControlStore) SchemaHealth() SchemaHealthReport {
 	return rep
 }
 
+// percentileInt64 returns the nearest-rank percentile p in [0, 1] from a
+// non-decreasing sorted slice of int64 values, returning 0 for an empty slice.
+// Using ceiling-based nearest-rank (idx = ceil(p*n) - 1, clamped to [0, n-1])
+// guarantees monotonicity: p50 <= p95 for every n >= 1.
+func percentileInt64(sorted []int64, p float64) int64 {
+	n := len(sorted)
+	if n == 0 {
+		return 0
+	}
+	if p <= 0 {
+		return sorted[0]
+	}
+	if p >= 1 {
+		return sorted[n-1]
+	}
+	idx := int(math.Ceil(p*float64(n))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= n {
+		idx = n - 1
+	}
+	return sorted[idx]
+}
+
 // computeToolBreakdownOverview summarizes per-tool metrics from slim overview projections.
 func computeToolBreakdownOverview(events []eventOverviewDoc) []ToolMetrics {
 	type acc struct {
@@ -558,11 +584,8 @@ func computeToolBreakdownOverview(events []eventOverviewDoc) []ToolMetrics {
 	out := make([]ToolMetrics, 0, len(byTool))
 	for name, a := range byTool {
 		sort.Slice(a.lats, func(i, j int) bool { return a.lats[i] < a.lats[j] })
-		var p50, p95 int64
-		if len(a.lats) > 0 {
-			p50 = a.lats[len(a.lats)/2]
-			p95 = a.lats[int(float64(len(a.lats)-1)*0.95)]
-		}
+		p50 := percentileInt64(a.lats, 0.50)
+		p95 := percentileInt64(a.lats, 0.95)
 		var errRate float64
 		var avgResp int64
 		if a.count > 0 {
@@ -626,11 +649,8 @@ func computeToolBreakdown(events []EventRecord) []ToolMetrics {
 	out := make([]ToolMetrics, 0, len(byTool))
 	for name, a := range byTool {
 		sort.Slice(a.lats, func(i, j int) bool { return a.lats[i] < a.lats[j] })
-		var p50, p95 int64
-		if len(a.lats) > 0 {
-			p50 = a.lats[len(a.lats)/2]
-			p95 = a.lats[int(float64(len(a.lats)-1)*0.95)]
-		}
+		p50 := percentileInt64(a.lats, 0.50)
+		p95 := percentileInt64(a.lats, 0.95)
 		var errRate float64
 		var avgResp int64
 		if a.count > 0 {

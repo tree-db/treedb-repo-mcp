@@ -339,11 +339,8 @@ func computeClientBreakdownOverview(events []eventOverviewDoc) []ClientMetrics {
 	out := make([]ClientMetrics, 0, len(byClient))
 	for _, a := range byClient {
 		sort.Slice(a.lats, func(i, j int) bool { return a.lats[i] < a.lats[j] })
-		var p50, p95 int64
-		if len(a.lats) > 0 {
-			p50 = a.lats[len(a.lats)/2]
-			p95 = a.lats[int(float64(len(a.lats)-1)*0.95)]
-		}
+		p50 := percentileInt64(a.lats, 0.50)
+		p95 := percentileInt64(a.lats, 0.95)
 		var errRate float64
 		if a.count > 0 {
 			errRate = float64(a.errors) * 100.0 / float64(a.count)
@@ -408,11 +405,8 @@ func computeModelBreakdownOverview(events []eventOverviewDoc) []ModelMetrics {
 	out := make([]ModelMetrics, 0, len(byModel))
 	for _, a := range byModel {
 		sort.Slice(a.lats, func(i, j int) bool { return a.lats[i] < a.lats[j] })
-		var p50, p95 int64
-		if len(a.lats) > 0 {
-			p50 = a.lats[len(a.lats)/2]
-			p95 = a.lats[int(float64(len(a.lats)-1)*0.95)]
-		}
+		p50 := percentileInt64(a.lats, 0.50)
+		p95 := percentileInt64(a.lats, 0.95)
 		var errRate float64
 		if a.count > 0 {
 			errRate = float64(a.errors) * 100.0 / float64(a.count)
@@ -555,11 +549,8 @@ func computeClientBreakdown(events []EventRecord) []ClientMetrics {
 	out := make([]ClientMetrics, 0, len(byClient))
 	for _, a := range byClient {
 		sort.Slice(a.lats, func(i, j int) bool { return a.lats[i] < a.lats[j] })
-		var p50, p95 int64
-		if len(a.lats) > 0 {
-			p50 = a.lats[len(a.lats)/2]
-			p95 = a.lats[int(float64(len(a.lats)-1)*0.95)]
-		}
+		p50 := percentileInt64(a.lats, 0.50)
+		p95 := percentileInt64(a.lats, 0.95)
 		var errRate float64
 		if a.count > 0 {
 			errRate = float64(a.errors) * 100.0 / float64(a.count)
@@ -624,11 +615,8 @@ func computeModelBreakdown(events []EventRecord) []ModelMetrics {
 	out := make([]ModelMetrics, 0, len(byModel))
 	for _, a := range byModel {
 		sort.Slice(a.lats, func(i, j int) bool { return a.lats[i] < a.lats[j] })
-		var p50, p95 int64
-		if len(a.lats) > 0 {
-			p50 = a.lats[len(a.lats)/2]
-			p95 = a.lats[int(float64(len(a.lats)-1)*0.95)]
-		}
+		p50 := percentileInt64(a.lats, 0.50)
+		p95 := percentileInt64(a.lats, 0.95)
 		var errRate float64
 		if a.count > 0 {
 			errRate = float64(a.errors) * 100.0 / float64(a.count)

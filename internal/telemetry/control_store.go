@@ -2321,9 +2321,8 @@ func (c *ControlStore) DashboardSnapshotFiltered(now time.Time, window time.Dura
 	}
 	if len(latencies) > 0 {
 		sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-		overview.P50LatencyMs24h = latencies[len(latencies)/2]
-		p95Idx := int(float64(len(latencies)-1) * 0.95)
-		overview.P95LatencyMs24h = latencies[p95Idx]
+		overview.P50LatencyMs24h = percentileInt64(latencies, 0.50)
+		overview.P95LatencyMs24h = percentileInt64(latencies, 0.95)
 	}
 	overview.ToolBreakdown = computeToolBreakdownOverview(overviewEvents)
 	overview.FailureGroups = computeFailureGroupsOverview(overviewEvents)
