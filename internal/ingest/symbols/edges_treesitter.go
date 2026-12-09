@@ -54,13 +54,17 @@ func extractTreeSitterWithEdges(langName, path string, src []byte) ([]Symbol, []
 		startLine int
 		endLine   int
 	}
+	isJSTS := langName == "typescript" || langName == "javascript"
 	callers := make([]callerSpan, 0, len(syms))
+	classCallerByStartLine := make(map[int]int, len(syms))
+	methodCallerByStartLine := make(map[int]int, len(syms))
 	for _, s := range syms {
 		if !s.IsDef {
 			continue
 		}
 		switch s.Kind {
 		case "func", "method":
+			idx := len(callers)
 			callers = append(callers, callerSpan{
 				name:      s.Name,
 				qual:      s.QualifiedName,
@@ -68,9 +72,31 @@ func extractTreeSitterWithEdges(langName, path string, src []byte) ([]Symbol, []
 				startLine: s.StartLine,
 				endLine:   s.EndLine,
 			})
+			if s.Kind == "method" {
+				if _, exists := methodCallerByStartLine[s.StartLine]; !exists {
+					methodCallerByStartLine[s.StartLine] = idx
+				}
+			}
+		case "class":
+			if isJSTS {
+				idx := len(callers)
+				callers = append(callers, callerSpan{
+					name:      s.Name,
+					qual:      s.QualifiedName,
+					kind:      s.Kind,
+					startLine: s.StartLine,
+					endLine:   s.EndLine,
+				})
+				if _, exists := classCallerByStartLine[s.StartLine]; !exists {
+					classCallerByStartLine[s.StartLine] = idx
+				}
+			}
 		}
 	}
-	enclosingCaller := func(line int) (string, string, string, int, int) {
+	enclosingCaller := func(line int, override *callerSpan) (string, string, string, int, int) {
+		if override != nil {
+			return override.name, override.qual, override.kind, override.startLine, override.endLine
+		}
 		bestIdx := -1
 		bestSpan := int(1<<31 - 1)
 		for i, c := range callers {
@@ -78,7 +104,7 @@ func extractTreeSitterWithEdges(langName, path string, src []byte) ([]Symbol, []
 				continue
 			}
 			span := c.endLine - c.startLine
-			if bestIdx < 0 || span < bestSpan {
+			if bestIdx < 0 || span < bestSpan || (span == bestSpan && callers[bestIdx].kind == "class" && c.kind != "class") {
 				bestIdx = i
 				bestSpan = span
 			}
@@ -90,8 +116,28 @@ func extractTreeSitterWithEdges(langName, path string, src []byte) ([]Symbol, []
 		return fileBase, path, "file", 1, line
 	}
 
-	var walkCalls func(n *gotreesitter.Node)
-	walkCalls = func(n *gotreesitter.Node) {
+	emitCallEdge := func(calleeName, calleeQual string, line int, snippet string, override *callerSpan) {
+		if len(edges) >= maxEdgesPerFile || calleeName == "" || tsNoiseCall(langName, calleeName, calleeQual) {
+			return
+		}
+		cName, cQual, cKind, cStart, cEnd := enclosingCaller(line, override)
+		edges = append(edges, Edge{
+			CallerName:          cName,
+			CallerQualifiedName: cQual,
+			CallerKind:          cKind,
+			CallerStartLine:     cStart,
+			CallerEndLine:       cEnd,
+			CalleeName:          calleeName,
+			CalleeQualifiedName: calleeQual,
+			Kind:                "calls",
+			Lang:                langName,
+			Line:                line,
+			Snippet:             snippet,
+		})
+	}
+
+	var walkCalls func(n *gotreesitter.Node, override *callerSpan)
+	walkCalls = func(n *gotreesitter.Node, override *callerSpan) {
 		if n == nil || len(edges) >= maxEdgesPerFile {
 			return
 		}
@@ -99,22 +145,101 @@ func extractTreeSitterWithEdges(langName, path string, src []byte) ([]Symbol, []
 		switch typ {
 		case "call_expression", "call", "method_invocation", "new_expression", "object_creation_expression":
 			calleeName, calleeQual := tsCallTarget(n, typ, lang, src)
+			line, _ := nodeLineRange(n)
+			snippet := firstLineOfNode(n, src)
 			if calleeName != "" && !tsNoiseCall(langName, calleeName, calleeQual) {
-				line, _ := nodeLineRange(n)
-				cName, cQual, cKind, cStart, cEnd := enclosingCaller(line)
-				edges = append(edges, Edge{
-					CallerName:          cName,
-					CallerQualifiedName: cQual,
-					CallerKind:          cKind,
-					CallerStartLine:     cStart,
-					CallerEndLine:       cEnd,
-					CalleeName:          calleeName,
-					CalleeQualifiedName: calleeQual,
-					Kind:                "calls",
-					Lang:                langName,
-					Line:                line,
-					Snippet:             firstLineOfNode(n, src),
-				})
+				emitCallEdge(calleeName, calleeQual, line, snippet, override)
+			}
+			// In TypeScript/JavaScript, classes and DI tokens are frequently passed
+			// as value arguments (e.g. @UseGuards(AuthGuard), moduleRef.resolve(AuthGuard),
+			// @Module({ providers: [AuthGuard] })). Emit call/reference edges for
+			// PascalCase value identifiers in argument positions while excluding
+			// type-only positions, lowercase locals, ALL_CAPS constants, and builtins.
+			if isJSTS && (typ == "call_expression" || typ == "new_expression") {
+				if argsNode := n.ChildByFieldName("arguments", lang); argsNode != nil {
+					seen := map[string]struct{}{}
+					if calleeName != "" {
+						seen[calleeName+"\x00"+calleeQual] = struct{}{}
+					}
+					tsCollectValueRefExprs(argsNode, lang, src, func(refName, refQual string, refNode *gotreesitter.Node) {
+						refLine, _ := nodeLineRange(refNode)
+						key := refName + "\x00" + refQual
+						if _, dup := seen[key]; dup {
+							return
+						}
+						seen[key] = struct{}{}
+						refSnip := snippet
+						if refLine != line {
+							refSnip = firstLineOfNode(refNode, src)
+						}
+						emitCallEdge(refName, refQual, refLine, refSnip, override)
+					})
+				}
+			}
+		case "decorator":
+			if isJSTS {
+				// Bare decorators without parentheses (e.g. @AuthGuard, @guards.AuthGuard).
+				// Decorators with parentheses contain a call_expression handled above.
+				for i := 0; i < n.ChildCount(); i++ {
+					ch := n.Child(i)
+					if ch == nil || !ch.IsNamed() {
+						continue
+					}
+					chType := ch.Type(lang)
+					if chType == "identifier" || chType == "member_expression" {
+						calleeName, calleeQual := tsExtractCalleeExpr(ch, lang, src)
+						if calleeName != "" && !tsNoiseCall(langName, calleeName, calleeQual) {
+							line, _ := nodeLineRange(n)
+							emitCallEdge(calleeName, calleeQual, line, firstLineOfNode(n, src), override)
+						}
+					}
+				}
+			}
+		case "extends_clause":
+			if isJSTS {
+				// Class inheritance (`class AdminGuard extends AuthGuard`) references
+				// the base class as a runtime value (unlike `implements`, which is type-only).
+				valNode := n.ChildByFieldName("value", lang)
+				if valNode == nil {
+					for i := 0; i < n.ChildCount(); i++ {
+						ch := n.Child(i)
+						if ch != nil && ch.IsNamed() {
+							ct := ch.Type(lang)
+							if ct == "identifier" || ct == "member_expression" {
+								valNode = ch
+								break
+							}
+						}
+					}
+				}
+				if valNode != nil {
+					calleeName, calleeQual := tsExtractCalleeExpr(valNode, lang, src)
+					if isTSValueClassLikeIdent(calleeName) {
+						line, _ := nodeLineRange(n)
+						emitCallEdge(calleeName, calleeQual, line, firstLineOfNode(n, src), override)
+					}
+				}
+			}
+		case "variable_declarator", "public_field_definition":
+			if isJSTS {
+				// Capture DI provider arrays/objects outside call expressions, e.g.
+				// `export const AUTH_PROVIDERS = [AuthGuard];` or
+				// `const p = { provide: APP_GUARD, useClass: AuthGuard };`.
+				if val := n.ChildByFieldName("value", lang); val != nil {
+					vt := val.Type(lang)
+					if vt == "array" || vt == "object" {
+						seen := map[string]struct{}{}
+						tsCollectValueRefExprs(val, lang, src, func(refName, refQual string, refNode *gotreesitter.Node) {
+							refLine, _ := nodeLineRange(refNode)
+							key := refName + "\x00" + refQual
+							if _, dup := seen[key]; dup {
+								return
+							}
+							seen[key] = struct{}{}
+							emitCallEdge(refName, refQual, refLine, firstLineOfNode(refNode, src), override)
+						})
+					}
+				}
 			}
 		case "preproc_include", "use_declaration", "import_statement", "import_from_statement", "import_declaration":
 			impTarget := tsImportTarget(n, typ, lang, src)
@@ -141,14 +266,58 @@ func extractTreeSitterWithEdges(langName, path string, src []byte) ([]Symbol, []
 				})
 			}
 		}
-		for i := 0; i < n.ChildCount(); i++ {
-			ch := n.Child(i)
-			if ch != nil && ch.IsNamed() {
-				walkCalls(ch)
+		var classSelfOverride *callerSpan
+		if isJSTS && (typ == "class_declaration" || typ == "abstract_class_declaration") {
+			cLine, _ := nodeLineRange(n)
+			if idx, ok := classCallerByStartLine[cLine]; ok {
+				classSelfOverride = &callers[idx]
 			}
 		}
+		for i := 0; i < n.ChildCount(); i++ {
+			ch := n.Child(i)
+			if ch == nil || !ch.IsNamed() {
+				continue
+			}
+			chType := ch.Type(lang)
+			childOverride := override
+			// Attribute class heritage (`extends_clause`) and direct class-level
+			// `decorator` children explicitly to the containing class so single-line
+			// classes with methods don't misattribute them to a method.
+			if classSelfOverride != nil && (chType == "class_heritage" || chType == "decorator") {
+				childOverride = classSelfOverride
+			}
+			// In tree-sitter-typescript, decorators on exported classes or class methods
+			// often appear as sibling `decorator` nodes immediately preceding the
+			// decorated declaration. Attribute those decorators to the decorated
+			// class/method so callers and multi-hop blast_radius flow through it.
+			if isJSTS && chType == "decorator" && childOverride == nil {
+				for j := i + 1; j < n.ChildCount(); j++ {
+					sib := n.Child(j)
+					if sib == nil || !sib.IsNamed() {
+						continue
+					}
+					st := sib.Type(lang)
+					if st == "decorator" || st == "comment" {
+						continue
+					}
+					sLine, _ := nodeLineRange(sib)
+					switch st {
+					case "class_declaration", "abstract_class_declaration":
+						if idx, ok := classCallerByStartLine[sLine]; ok {
+							childOverride = &callers[idx]
+						}
+					case "method_definition":
+						if idx, ok := methodCallerByStartLine[sLine]; ok {
+							childOverride = &callers[idx]
+						}
+					}
+					break
+				}
+			}
+			walkCalls(ch, childOverride)
+		}
 	}
-	walkCalls(root)
+	walkCalls(root, nil)
 	return syms, edges, nil
 }
 
@@ -284,4 +453,124 @@ func tsNoiseCall(langName, name, qual string) bool {
 		return skip
 	}
 	return false
+}
+
+// tsValueRefBuiltinNoise lists common JS/TS built-in constructors, globals, and
+// utility types that are PascalCase but should not emit call-graph reference
+// edges when passed as arguments (e.g. `expect(x).toBeInstanceOf(Error)` or
+// `Reflect.construct(Map, ...)`).
+var tsValueRefBuiltinNoise = map[string]struct{}{
+	"Object": {}, "Array": {}, "String": {}, "Number": {}, "Boolean": {},
+	"Promise": {}, "Map": {}, "Set": {}, "WeakMap": {}, "WeakSet": {},
+	"Error": {}, "TypeError": {}, "RangeError": {}, "SyntaxError": {},
+	"ReferenceError": {}, "URIError": {}, "EvalError": {}, "AggregateError": {},
+	"Date": {}, "RegExp": {}, "Symbol": {}, "BigInt": {}, "Function": {},
+	"Math": {}, "Reflect": {}, "Proxy": {}, "Intl": {}, "WebAssembly": {},
+	"Atomics": {}, "Infinity": {}, "NaN": {}, "Buffer": {},
+	"ArrayBuffer": {}, "SharedArrayBuffer": {}, "DataView": {},
+	"Int8Array": {}, "Uint8Array": {}, "Uint8ClampedArray": {},
+	"Int16Array": {}, "Uint16Array": {}, "Int32Array": {}, "Uint32Array": {},
+	"Float32Array": {}, "Float64Array": {}, "BigInt64Array": {}, "BigUint64Array": {},
+	"AbortController": {}, "AbortSignal": {}, "URLSearchParams": {},
+	"Headers": {}, "Request": {}, "Response": {}, "FormData": {},
+	"Blob": {}, "File": {}, "Event": {}, "CustomEvent": {}, "EventTarget": {},
+	"ReadableStream": {}, "WritableStream": {}, "TransformStream": {},
+	"TextEncoder": {}, "TextDecoder": {}, "WebSocket": {}, "Worker": {},
+	"Console": {}, "Window": {}, "Document": {}, "Element": {}, "HTMLElement": {},
+	"Node": {}, "NodeList": {}, "Record": {}, "Partial": {}, "Required": {},
+	"Readonly": {}, "Pick": {}, "Omit": {}, "Exclude": {}, "Extract": {},
+	"NonNullable": {}, "ReturnType": {}, "InstanceType": {}, "Awaited": {},
+}
+
+// isTSValueClassLikeIdent reports whether name looks like a user-defined
+// TypeScript/JavaScript class or constructor identifier passed as a value
+// (PascalCase with at least one lowercase letter, excluding ALL_CAPS constants,
+// single-letter generics, lowercase local variables, and JS/TS built-ins).
+func isTSValueClassLikeIdent(name string) bool {
+	if len(name) < 2 || len(name) > 96 {
+		return false
+	}
+	if name[0] < 'A' || name[0] > 'Z' {
+		return false
+	}
+	hasLower := false
+	for i := 1; i < len(name); i++ {
+		if name[i] >= 'a' && name[i] <= 'z' {
+			hasLower = true
+			break
+		}
+	}
+	if !hasLower {
+		return false
+	}
+	_, skip := tsValueRefBuiltinNoise[name]
+	return !skip
+}
+
+// tsCollectValueRefExprs walks a TypeScript/JavaScript value expression subtree
+// (such as call arguments, DI provider arrays, or provider config objects) and
+// invokes emit for each PascalCase class/symbol identifier passed as a value.
+// It intentionally stops at nested call/new expressions, function/class bodies,
+// object keys, and all type-only positions to avoid duplicates and false positives.
+func tsCollectValueRefExprs(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, emit func(name, qual string, node *gotreesitter.Node)) {
+	if n == nil {
+		return
+	}
+	switch n.Type(lang) {
+	case "identifier", "shorthand_property_identifier":
+		txt := strings.TrimSpace(n.Text(src))
+		if isTSValueClassLikeIdent(txt) {
+			emit(txt, txt, n)
+		}
+	case "member_expression":
+		nm, qual := tsExtractCalleeExpr(n, lang, src)
+		if isTSValueClassLikeIdent(nm) {
+			emit(nm, qual, n)
+		}
+	case "arguments", "array", "parenthesized_expression", "spread_element", "non_null_expression":
+		for i := 0; i < n.ChildCount(); i++ {
+			ch := n.Child(i)
+			if ch != nil && ch.IsNamed() {
+				tsCollectValueRefExprs(ch, lang, src, emit)
+			}
+		}
+	case "object":
+		for i := 0; i < n.ChildCount(); i++ {
+			ch := n.Child(i)
+			if ch == nil || !ch.IsNamed() {
+				continue
+			}
+			switch ch.Type(lang) {
+			case "pair":
+				if val := ch.ChildByFieldName("value", lang); val != nil {
+					tsCollectValueRefExprs(val, lang, src, emit)
+				}
+			case "shorthand_property_identifier", "spread_element":
+				tsCollectValueRefExprs(ch, lang, src, emit)
+			}
+		}
+	case "as_expression", "satisfies_expression":
+		// Only inspect the value expression (left side), never the type assertion (right side).
+		for i := 0; i < n.ChildCount(); i++ {
+			ch := n.Child(i)
+			if ch != nil && ch.IsNamed() {
+				tsCollectValueRefExprs(ch, lang, src, emit)
+				break
+			}
+		}
+	case "ternary_expression":
+		if cons := n.ChildByFieldName("consequence", lang); cons != nil {
+			tsCollectValueRefExprs(cons, lang, src, emit)
+		}
+		if alt := n.ChildByFieldName("alternative", lang); alt != nil {
+			tsCollectValueRefExprs(alt, lang, src, emit)
+		}
+	case "binary_expression":
+		if left := n.ChildByFieldName("left", lang); left != nil {
+			tsCollectValueRefExprs(left, lang, src, emit)
+		}
+		if right := n.ChildByFieldName("right", lang); right != nil {
+			tsCollectValueRefExprs(right, lang, src, emit)
+		}
+	}
 }

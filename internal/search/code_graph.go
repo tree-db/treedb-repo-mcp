@@ -103,6 +103,23 @@ type CodeGraphResponse struct {
 	Notes          []string              `json:"notes,omitempty"`
 }
 
+// MarshalJSON preserves compact omitempty behavior for unrelated fields while
+// always emitting an explicit "callers": [] when mode == "callers" has no hits.
+func (r CodeGraphResponse) MarshalJSON() ([]byte, error) {
+	type alias CodeGraphResponse
+	if r.Mode == "callers" && len(r.Callers) == 0 {
+		type callersWire struct {
+			alias
+			Callers []CodeGraphEdgeHit `json:"callers"`
+		}
+		return jsoncodec.Marshal(callersWire{
+			alias:   alias(r),
+			Callers: []CodeGraphEdgeHit{},
+		})
+	}
+	return jsoncodec.Marshal(alias(r))
+}
+
 type storedEdgeDoc struct {
 	ID                  string `json:"id"`
 	CallerName          string `json:"caller_name"`
@@ -621,6 +638,9 @@ func (e *Engine) codeGraphWithOverlay(
 			callers = callers[:topK]
 		}
 		resp.Callers = callers
+		if len(resp.Callers) == 0 {
+			resp.Notes = append(resp.Notes, "no call edges found; for type-only references, dynamic dispatch, or string/config mentions, try phrase_search")
+		}
 
 	case "callees":
 		callees, err := e.lookupCallees(ctx, sym, pathFilter, eqc)
@@ -649,6 +669,9 @@ func (e *Engine) codeGraphWithOverlay(
 			resp.BlastRadius = nodes
 		}
 		resp.Impact = summary
+		if summary != nil && summary.TotalImpactedSymbols == 0 {
+			resp.Notes = append(resp.Notes, "no impacted callers found in call graph; for type-only references, dynamic dispatch, or string/config mentions, try phrase_search")
+		}
 
 	case "call_path":
 		depth := opts.Depth

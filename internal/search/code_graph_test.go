@@ -1947,3 +1947,225 @@ func BenchmarkCodeGraphBlastRadius_PrecomputedVsBFS(b *testing.B) {
 		}
 	})
 }
+
+func TestCodeGraph_TypeScriptValuePassedClassCallersAndBlastRadius(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	files := map[string]string{
+		"src/auth.guard.ts": `export class AuthGuard {
+  canActivate(): boolean {
+    return true;
+  }
+}
+
+export class UnusedClass {
+  noop(): void {}
+}
+`,
+		"src/users.controller.ts": `import { Controller, Get, UseGuards } from "@nestjs/common";
+import { AuthGuard } from "./auth.guard";
+
+@Controller("users")
+@UseGuards(AuthGuard)
+export class UsersController {
+  @Get("me")
+  getProfile() {
+    return { ok: true };
+  }
+}
+`,
+		"src/billing.controller.ts": `import { Controller, Get, UseGuards } from "@nestjs/common";
+import { AuthGuard } from "./auth.guard";
+
+@Controller("billing")
+export class BillingController {
+  @Get("invoices")
+  @UseGuards(AuthGuard)
+  listInvoices() {
+    return [];
+  }
+}
+`,
+		"src/admin.controller.ts": `import { Controller, Post, UseGuards } from "@nestjs/common";
+import { AuthGuard } from "./auth.guard";
+
+@Controller("admin")
+@UseGuards(AuthGuard)
+export class AdminController {
+  @Post("reset")
+  reset() {
+    return true;
+  }
+}
+`,
+		"src/di.service.ts": `import { AuthGuard } from "./auth.guard";
+
+export class DIService {
+  async check(moduleRef: any) {
+    const guard = await moduleRef.resolve(AuthGuard);
+    return guard;
+  }
+}
+`,
+		"src/app.module.ts": `import { Module } from "@nestjs/common";
+import { UsersController } from "./users.controller";
+
+@Module({
+  controllers: [UsersController],
+})
+export class AppModule {}
+`,
+		"src/types_only.ts": `import type { AuthGuard } from "./auth.guard";
+
+export function inspectGuardType(g: AuthGuard): AuthGuard {
+  return g;
+}
+`,
+	}
+
+	for rel, content := range files {
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+
+	// 1. code_graph(mode="callers") must find all 4 value-passed call sites and exclude type-only file.
+	callersRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "AuthGuard",
+		Mode:   "callers",
+		TopK:   25,
+	})
+	if err != nil {
+		t.Fatalf("CodeGraph(callers, AuthGuard): %v", err)
+	}
+	gotCallerPaths := make(map[string]bool)
+	for _, c := range callersRes.Callers {
+		gotCallerPaths[c.Path] = true
+	}
+	for _, wantPath := range []string{
+		"src/users.controller.ts",
+		"src/billing.controller.ts",
+		"src/admin.controller.ts",
+		"src/di.service.ts",
+	} {
+		if !gotCallerPaths[wantPath] {
+			t.Errorf("code_graph(callers) missing expected caller path %s; got callers=%+v", wantPath, callersRes.Callers)
+		}
+	}
+	if gotCallerPaths["src/types_only.ts"] {
+		t.Errorf("code_graph(callers) unexpectedly included type-only file src/types_only.ts; got callers=%+v", callersRes.Callers)
+	}
+
+	// 2. code_graph(mode="blast_radius") must include direct callers and transitive AppModule via UsersController.
+	brRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "AuthGuard",
+		Mode:   "blast_radius",
+		Depth:  2,
+		TopK:   25,
+	})
+	if err != nil {
+		t.Fatalf("CodeGraph(blast_radius, AuthGuard): %v", err)
+	}
+	if brRes.Impact == nil || brRes.Impact.TotalImpactedSymbols < 4 {
+		t.Fatalf("expected blast_radius total_impacted_symbols >= 4, got %+v", brRes.Impact)
+	}
+	impactFiles := make(map[string]bool)
+	for _, p := range brRes.Impact.ImpactedFiles {
+		impactFiles[p] = true
+	}
+	for _, wantPath := range []string{
+		"src/users.controller.ts",
+		"src/billing.controller.ts",
+		"src/admin.controller.ts",
+		"src/di.service.ts",
+		"src/app.module.ts",
+	} {
+		if !impactFiles[wantPath] {
+			t.Errorf("blast_radius missing expected impacted file %s; got impacted_files=%v", wantPath, brRes.Impact.ImpactedFiles)
+		}
+	}
+
+	// 3. find_symbol(defs_only=true) + AttachSymbolCallerFiles must agree with code_graph.
+	symRes, err := eng.SearchSymbols(ctx, search.SymbolOptions{
+		Name:     "AuthGuard",
+		DefsOnly: true,
+		TopK:     5,
+	})
+	if err != nil || len(symRes.Hits) == 0 {
+		t.Fatalf("SearchSymbols(AuthGuard): hits=%d err=%v", len(symRes.Hits), err)
+	}
+	eng.AttachSymbolCallerFiles(ctx, symRes.Hits, 3, 8)
+	symCallerFiles := make(map[string]bool)
+	for _, f := range symRes.Hits[0].CallerFiles {
+		symCallerFiles[f] = true
+	}
+	for _, wantPath := range []string{
+		"src/users.controller.ts",
+		"src/billing.controller.ts",
+		"src/admin.controller.ts",
+		"src/di.service.ts",
+	} {
+		if !symCallerFiles[wantPath] {
+			t.Errorf("find_symbol caller_files missing %s; got %v", wantPath, symRes.Hits[0].CallerFiles)
+		}
+	}
+
+	// 4. Empty callers result must serialize explicit `"callers":[]` and include a phrase_search hint.
+	emptyCallers, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "UnusedClass",
+		Mode:   "callers",
+	})
+	if err != nil {
+		t.Fatalf("CodeGraph(callers, UnusedClass): %v", err)
+	}
+	rawJSON, err := json.Marshal(emptyCallers)
+	if err != nil {
+		t.Fatalf("json.Marshal(emptyCallers): %v", err)
+	}
+	if !strings.Contains(string(rawJSON), `"callers":[]`) {
+		t.Errorf("expected explicit empty callers array in JSON, got: %s", string(rawJSON))
+	}
+	if len(emptyCallers.Notes) == 0 || !strings.Contains(strings.Join(emptyCallers.Notes, " "), "phrase_search") {
+		t.Errorf("expected phrase_search hint in notes for empty callers, got notes=%v", emptyCallers.Notes)
+	}
+
+	// 5. Empty blast_radius must include a phrase_search hint in notes.
+	emptyBR, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "UnusedClass",
+		Mode:   "blast_radius",
+	})
+	if err != nil {
+		t.Fatalf("CodeGraph(blast_radius, UnusedClass): %v", err)
+	}
+	if emptyBR.Impact == nil || emptyBR.Impact.TotalImpactedSymbols != 0 {
+		t.Fatalf("expected 0 impacted symbols for UnusedClass, got %+v", emptyBR.Impact)
+	}
+	if len(emptyBR.Notes) == 0 || !strings.Contains(strings.Join(emptyBR.Notes, " "), "phrase_search") {
+		t.Errorf("expected phrase_search hint in notes for empty blast_radius, got notes=%v", emptyBR.Notes)
+	}
+}

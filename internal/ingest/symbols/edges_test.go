@@ -155,3 +155,211 @@ int dispatch(void) { return leaf(); }
 		})
 	}
 }
+
+func TestExtractWithEdges_TypeScriptValuePassedClasses(t *testing.T) {
+	src := []byte(`import { UseGuards, Module, Controller, Get } from "@nestjs/common";
+import { AuthGuard, RolesGuard, AdminGuard } from "./guards";
+import type { TypeOnlyGuard, TypeOnlyReturn, TypeArgOnly, CastOnlyType, BaseIface } from "./types";
+
+export const APP_GUARD = "APP_GUARD";
+export const AUTH_PROVIDERS = [AuthGuard, { provide: APP_GUARD, useClass: RolesGuard }];
+
+@Controller("users")
+@UseGuards(AuthGuard)
+export class UsersController {
+  @Get("me")
+  @UseGuards(AdminGuard, RolesGuard)
+  getProfile(moduleRef: any, authGuard: TypeOnlyGuard): TypeOnlyReturn {
+    const token = "auth";
+    const resolved = moduleRef.resolve(AuthGuard);
+    const typed = moduleRef.resolve<TypeArgOnly>(token);
+    const ns = moduleRef.resolve(guards.NamespacedGuard);
+    const cast = (resolved as CastOnlyType);
+    handle(authGuard, APP_GUARD, String, Error, Promise, Map, Object, { PropKeyOnly: 123 }, "StringLiteralOnly");
+    return typed ?? cast ?? ns;
+  }
+}
+
+@Module({
+  controllers: [UsersController],
+  providers: [AuthGuard, { provide: APP_GUARD, useClass: AdminGuard }],
+})
+export class AppModule {}
+
+export class SubAuthGuard extends AuthGuard {}
+
+export interface MyIface extends BaseIface {
+  guard: TypeOnlyGuard;
+}
+
+@BareDecorator
+export class DecoratedService {}
+`)
+
+	_, edges, err := ExtractWithEdges("typescript", "src/users.controller.ts", src)
+	if err != nil {
+		t.Fatalf("ExtractWithEdges(typescript): %v", err)
+	}
+
+	hasCall := func(callerQual, calleeName string) bool {
+		for _, e := range edges {
+			if e.Kind == "calls" && e.CallerQualifiedName == callerQual && e.CalleeName == calleeName {
+				return true
+			}
+		}
+		return false
+	}
+	hasAnyCallee := func(calleeName string) bool {
+		for _, e := range edges {
+			if e.Kind == "calls" && e.CalleeName == calleeName {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Positive cases: decorator args, DI lookups, provider arrays/objects, extends, bare decorator, namespaced value.
+	wantCalls := []struct {
+		callerQual string
+		calleeName string
+	}{
+		{"UsersController", "AuthGuard"},
+		{"UsersController.getProfile", "AdminGuard"},
+		{"UsersController.getProfile", "RolesGuard"},
+		{"UsersController.getProfile", "AuthGuard"},
+		{"UsersController.getProfile", "NamespacedGuard"},
+		{"AppModule", "UsersController"},
+		{"AppModule", "AuthGuard"},
+		{"AppModule", "AdminGuard"},
+		{"SubAuthGuard", "AuthGuard"},
+		{"DecoratedService", "BareDecorator"},
+		{"src/users.controller.ts", "AuthGuard"},
+		{"src/users.controller.ts", "RolesGuard"},
+	}
+	for _, w := range wantCalls {
+		if !hasCall(w.callerQual, w.calleeName) {
+			t.Errorf("missing expected call edge %s -> %s; edges=%+v", w.callerQual, w.calleeName, edges)
+		}
+	}
+
+	// Verify qualified name on namespaced class reference.
+	foundNamespaced := false
+	for _, e := range edges {
+		if e.Kind == "calls" && e.CalleeName == "NamespacedGuard" && e.CalleeQualifiedName == "guards.NamespacedGuard" {
+			foundNamespaced = true
+			break
+		}
+	}
+	if !foundNamespaced {
+		t.Errorf("expected qualified callee guards.NamespacedGuard, got edges=%+v", edges)
+	}
+
+	// Negative / no-false-positive cases: locals, ALL_CAPS constants, builtins, type-only positions, object keys, strings.
+	for _, forbidden := range []string{
+		"authGuard",
+		"token",
+		"APP_GUARD",
+		"String",
+		"Error",
+		"Promise",
+		"Map",
+		"Object",
+		"TypeOnlyGuard",
+		"TypeOnlyReturn",
+		"TypeArgOnly",
+		"CastOnlyType",
+		"BaseIface",
+		"PropKeyOnly",
+		"StringLiteralOnly",
+	} {
+		if hasAnyCallee(forbidden) {
+			t.Errorf("unexpected false-positive call edge for %q; edges=%+v", forbidden, edges)
+		}
+	}
+}
+
+func TestExtractWithEdges_TypeScriptSingleLineClassPrefersMethodCaller(t *testing.T) {
+	src := []byte(`export class Worker { run() { doWork(); } }
+`)
+	_, edges, err := ExtractWithEdges("typescript", "src/worker.ts", src)
+	if err != nil {
+		t.Fatalf("ExtractWithEdges(typescript): %v", err)
+	}
+	for _, e := range edges {
+		if e.Kind == "calls" && e.CalleeName == "doWork" {
+			if e.CallerQualifiedName != "Worker.run" || e.CallerKind != "method" {
+				t.Fatalf("expected single-line class call to attribute to method Worker.run, got caller=%q kind=%q", e.CallerQualifiedName, e.CallerKind)
+			}
+			return
+		}
+	}
+	t.Fatalf("missing expected call edge Worker.run -> doWork; edges=%+v", edges)
+}
+
+func TestExtractWithEdges_TypeScriptDecoratorSeparatedByComment(t *testing.T) {
+	src := []byte(`import { UseGuards } from "@nestjs/common";
+import { AuthGuard, AdminGuard } from "./guards";
+
+@UseGuards(AuthGuard)
+// guard comment between decorator and class
+export class UsersController {
+  @UseGuards(AdminGuard)
+  /* comment between decorator and method */
+  getProfile() {
+    return true;
+  }
+}
+`)
+	_, edges, err := ExtractWithEdges("typescript", "src/users.controller.ts", src)
+	if err != nil {
+		t.Fatalf("ExtractWithEdges(typescript): %v", err)
+	}
+	hasCall := func(callerQual, callerKind, calleeName string) bool {
+		for _, e := range edges {
+			if e.Kind == "calls" && e.CallerQualifiedName == callerQual && e.CallerKind == callerKind && e.CalleeName == calleeName {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasCall("UsersController", "class", "AuthGuard") {
+		t.Errorf("expected comment-separated class decorator to attribute to UsersController; edges=%+v", edges)
+	}
+	if !hasCall("UsersController.getProfile", "method", "AdminGuard") {
+		t.Errorf("expected comment-separated method decorator to attribute to UsersController.getProfile; edges=%+v", edges)
+	}
+}
+
+func TestExtractWithEdges_TypeScriptSingleLineClassExtendsAndDecorator(t *testing.T) {
+	src := []byte(`export class AdminGuard extends AuthGuard { canActivate() { return check(); } }
+@UseGuards(RolesGuard) class LocalGuard extends BaseGuard { canActivate() {} }
+@UseGuards(AuditGuard) export class ExportedGuard { canActivate() {} }
+`)
+	_, edges, err := ExtractWithEdges("typescript", "src/single_line.ts", src)
+	if err != nil {
+		t.Fatalf("ExtractWithEdges(typescript): %v", err)
+	}
+	hasCall := func(callerQual, callerKind, calleeName string) bool {
+		for _, e := range edges {
+			if e.Kind == "calls" && e.CallerQualifiedName == callerQual && e.CallerKind == callerKind && e.CalleeName == calleeName {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasCall("AdminGuard", "class", "AuthGuard") {
+		t.Errorf("expected single-line extends edge AdminGuard -> AuthGuard (class); edges=%+v", edges)
+	}
+	if hasCall("AdminGuard.canActivate", "method", "AuthGuard") {
+		t.Errorf("extends edge must not attribute to method AdminGuard.canActivate; edges=%+v", edges)
+	}
+	if !hasCall("AdminGuard.canActivate", "method", "check") {
+		t.Errorf("expected body call AdminGuard.canActivate -> check (method); edges=%+v", edges)
+	}
+	if !hasCall("LocalGuard", "class", "RolesGuard") || !hasCall("LocalGuard", "class", "BaseGuard") {
+		t.Errorf("expected single-line non-exported class decorator & extends to attribute to LocalGuard (class); edges=%+v", edges)
+	}
+	if !hasCall("ExportedGuard", "class", "AuditGuard") {
+		t.Errorf("expected single-line exported class decorator to attribute to ExportedGuard (class); edges=%+v", edges)
+	}
+}
