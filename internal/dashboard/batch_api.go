@@ -280,11 +280,14 @@ func (h *Handler) handleBatch(w http.ResponseWriter, r *http.Request) {
 			subReq.TLS = r.TLS
 
 			rec := newBatchResponseRecorder()
-			h.ServeHTTP(rec, subReq)
+			subStart := time.Now()
+			h.serveHTTPRoute(rec, subReq)
+			subElapsed := time.Since(subStart)
+			h.logSlowHTTP(http.MethodGet, subReq.URL.Path, rec.statusCode, subElapsed, true)
 
 			subResults[i] = batchSubResult{
 				Status:    rec.statusCode,
-				ElapsedMS: roundElapsedMS(time.Since(start)),
+				ElapsedMS: roundElapsedMS(subElapsed),
 				Body:      encodeSubResponseBody(rec.buf.Bytes()),
 			}
 		}()

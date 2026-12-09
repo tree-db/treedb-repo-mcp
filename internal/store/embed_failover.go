@@ -22,18 +22,30 @@ type failoverEndpoint struct {
 	emb embedding.Embedder
 }
 
+const (
+	defaultFailoverMaxCooldown  = 5 * time.Minute
+	defaultFailoverProbeTimeout = 5 * time.Second
+)
+
 type failoverState struct {
-	mu            sync.Mutex
-	cooldownUntil []time.Time
-	activeIdx     int
-	cooldown      time.Duration
-	now           func() time.Time
-	logf          func(string, ...any)
+	mu               sync.Mutex
+	cooldownUntil    []time.Time
+	consecutiveFails []int
+	activeIdx        int
+	cooldown         time.Duration
+	maxCooldown      time.Duration
+	probeTimeout     time.Duration
+	now              func() time.Time
+	logf             func(string, ...any)
 }
 
 func newFailoverState(n int, cooldown time.Duration, now func() time.Time, logf func(string, ...any)) *failoverState {
 	if cooldown < 0 {
 		cooldown = config.DefaultEmbedFailoverCooldown
+	}
+	maxCooldown := defaultFailoverMaxCooldown
+	if cooldown > maxCooldown {
+		maxCooldown = cooldown
 	}
 	if now == nil {
 		now = time.Now
@@ -42,11 +54,14 @@ func newFailoverState(n int, cooldown time.Duration, now func() time.Time, logf 
 		logf = log.Printf
 	}
 	return &failoverState{
-		cooldownUntil: make([]time.Time, n),
-		activeIdx:     0,
-		cooldown:      cooldown,
-		now:           now,
-		logf:          logf,
+		cooldownUntil:    make([]time.Time, n),
+		consecutiveFails: make([]int, n),
+		activeIdx:        0,
+		cooldown:         cooldown,
+		maxCooldown:      maxCooldown,
+		probeTimeout:     defaultFailoverProbeTimeout,
+		now:              now,
+		logf:             logf,
 	}
 }
 
@@ -122,7 +137,7 @@ func (e *priorityFailoverEmbedder) Close() error {
 }
 
 func (e *priorityFailoverEmbedder) Embed(ctx context.Context, text []byte) ([]float32, error) {
-	vecs, err := e.EmbedBatch(ctx, [][]byte{text})
+	vecs, err := e.embedBatch(ctx, [][]byte{text}, true)
 	if err != nil {
 		return nil, err
 	}
@@ -150,6 +165,7 @@ func (e *priorityFailoverEmbedder) markHealthy(idx int) {
 	prev := e.state.activeIdx
 	if idx >= 0 && idx < len(e.state.cooldownUntil) {
 		e.state.cooldownUntil[idx] = time.Time{}
+		e.state.consecutiveFails[idx] = 0
 	}
 	changed := prev != idx
 	if changed {
@@ -175,21 +191,59 @@ func (e *priorityFailoverEmbedder) markHealthy(idx int) {
 	}
 }
 
-func (e *priorityFailoverEmbedder) markCooldown(idx int, err error) {
+func (e *priorityFailoverEmbedder) markFailed(idx int, err error) {
 	e.state.mu.Lock()
+	var backoff time.Duration
+	var fails int
 	if idx >= 0 && idx < len(e.state.cooldownUntil) {
-		e.state.cooldownUntil[idx] = e.state.now().Add(e.state.cooldown)
+		e.state.consecutiveFails[idx]++
+		fails = e.state.consecutiveFails[idx]
+		if e.state.cooldown > 0 {
+			shift := fails - 1
+			if shift > 4 {
+				shift = 4
+			}
+			backoff = e.state.cooldown << shift
+			maxCD := e.state.maxCooldown
+			if maxCD < e.state.cooldown {
+				maxCD = e.state.cooldown
+			}
+			if backoff > maxCD || backoff <= 0 {
+				backoff = maxCD
+			}
+			e.state.cooldownUntil[idx] = e.state.now().Add(backoff)
+		} else {
+			e.state.cooldownUntil[idx] = time.Time{}
+		}
 	}
-	cooldown := e.state.cooldown
 	logf := e.state.logf
 	e.state.mu.Unlock()
 
 	if logf != nil && idx >= 0 && idx < len(e.endpoints) {
-		logf("treedb-repo-mcp: embed endpoint #%d (%s) failed (%v); cooling down for %s", idx, e.endpoints[idx].url, err, cooldown)
+		logf("treedb-repo-mcp: embed endpoint #%d (%s) failed (%v, consecutive=%d); cooling down for %s", idx, e.endpoints[idx].url, err, fails, backoff)
 	}
 }
 
+func (e *priorityFailoverEmbedder) probeTimeoutFor(idx int, singleQuery bool) time.Duration {
+	e.state.mu.Lock()
+	pt := e.state.probeTimeout
+	hasPriorFails := idx >= 0 && idx < len(e.state.consecutiveFails) && e.state.consecutiveFails[idx] > 0
+	e.state.mu.Unlock()
+	if pt <= 0 {
+		return 0
+	}
+	isNonLast := idx < len(e.endpoints)-1
+	if hasPriorFails || (singleQuery && isNonLast) {
+		return pt
+	}
+	return 0
+}
+
 func (e *priorityFailoverEmbedder) EmbedBatch(ctx context.Context, texts [][]byte) ([][]float32, error) {
+	return e.embedBatch(ctx, texts, false)
+}
+
+func (e *priorityFailoverEmbedder) embedBatch(ctx context.Context, texts [][]byte, singleQuery bool) ([][]float32, error) {
 	if len(e.endpoints) == 0 {
 		return nil, errors.New("embed failover: no endpoints configured")
 	}
@@ -205,7 +259,17 @@ func (e *priorityFailoverEmbedder) EmbedBatch(ctx context.Context, texts [][]byt
 
 	tryEndpoint := func(i int) ([][]float32, bool, error) {
 		tried[i] = true
-		vecs, err := e.endpoints[i].emb.EmbedBatch(ctx, texts)
+		callCtx := ctx
+		var cancel context.CancelFunc
+		if pt := e.probeTimeoutFor(i, singleQuery); pt > 0 {
+			if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > pt {
+				callCtx, cancel = context.WithTimeout(ctx, pt)
+			}
+		}
+		vecs, err := e.endpoints[i].emb.EmbedBatch(callCtx, texts)
+		if cancel != nil {
+			cancel()
+		}
 		if err == nil {
 			e.markHealthy(i)
 			return vecs, true, nil
@@ -218,7 +282,7 @@ func (e *priorityFailoverEmbedder) EmbedBatch(ctx context.Context, texts [][]byt
 		if !isEmbedFailoverError(err) {
 			return nil, true, err
 		}
-		e.markCooldown(i, err)
+		e.markFailed(i, err)
 		failures = append(failures, fmt.Sprintf("#%d(%s): %v", i, e.endpoints[i].url, err))
 		return nil, false, nil
 	}
@@ -282,6 +346,9 @@ func isEmbedFailoverError(err error) bool {
 		}
 	}
 
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
 		return true

@@ -473,3 +473,170 @@ func TestStoreOpen_MultiBaseURLFailoverAndOversizedBisection(t *testing.T) {
 			primaryHits.Load(), afterFailoverPrimary, secondaryHits.Load())
 	}
 }
+
+func TestPriorityFailover_ExponentialBackoffAndReset(t *testing.T) {
+	ep0 := &fakeFailoverEmbedder{id: 1, dims: 4, err: errors.New("openai_compat: HTTP 503 Service Unavailable")}
+	ep1 := &fakeFailoverEmbedder{id: 2, dims: 4}
+
+	var mu sync.Mutex
+	now := time.Unix(10000, 0)
+	state := newFailoverState(2, 30*time.Second, func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}, func(string, ...any) {})
+	emb := newPriorityFailoverEmbedder("openai_compat", 4, []failoverEndpoint{
+		{url: "http://primary/v1", emb: ep0},
+		{url: "http://secondary/v1", emb: ep1},
+	}, state)
+
+	// Expected backoff sequence: 30s -> 60s -> 120s -> 240s -> 300s (5m cap) -> 300s.
+	wantBackoffs := []time.Duration{
+		30 * time.Second,
+		60 * time.Second,
+		120 * time.Second,
+		240 * time.Second,
+		300 * time.Second,
+		300 * time.Second,
+	}
+	for i, want := range wantBackoffs {
+		vecs, err := emb.EmbedBatch(context.Background(), [][]byte{[]byte("x")})
+		if err != nil {
+			t.Fatalf("fail #%d EmbedBatch: %v", i+1, err)
+		}
+		if vecs[0][0] != 2 {
+			t.Fatalf("fail #%d expected secondary (2), got %v", i+1, vecs[0])
+		}
+		// 1 second before cooldown expires -> still in cooldown.
+		mu.Lock()
+		now = now.Add(want - time.Second)
+		mu.Unlock()
+		if !emb.isInCooldown(0) {
+			t.Fatalf("fail #%d: expected primary still in cooldown at +%v (want %v)", i+1, want-time.Second, want)
+		}
+		// Advance the remaining 1 second -> cooldown expired.
+		mu.Lock()
+		now = now.Add(time.Second)
+		mu.Unlock()
+		if emb.isInCooldown(0) {
+			t.Fatalf("fail #%d: expected primary cooldown to expire at +%v", i+1, want)
+		}
+	}
+
+	// Recovery resets consecutiveFails -> next failure starts back at 30s.
+	ep0.setErr(nil)
+	vecs, err := emb.EmbedBatch(context.Background(), [][]byte{[]byte("recovered")})
+	if err != nil || vecs[0][0] != 1 {
+		t.Fatalf("recovery EmbedBatch: vecs=%v err=%v", vecs, err)
+	}
+
+	ep0.setErr(errors.New("openai_compat: HTTP 503 Service Unavailable"))
+	vecs, err = emb.EmbedBatch(context.Background(), [][]byte{[]byte("fail-after-reset")})
+	if err != nil || vecs[0][0] != 2 {
+		t.Fatalf("post-reset fail EmbedBatch: vecs=%v err=%v", vecs, err)
+	}
+	mu.Lock()
+	now = now.Add(29 * time.Second)
+	mu.Unlock()
+	if !emb.isInCooldown(0) {
+		t.Fatalf("after reset: expected primary still in cooldown at +29s")
+	}
+	mu.Lock()
+	now = now.Add(time.Second)
+	mu.Unlock()
+	if emb.isInCooldown(0) {
+		t.Fatalf("after reset: expected primary cooldown to expire at +30s")
+	}
+}
+
+func TestPriorityFailover_ProbeTimeoutFailsOverFast(t *testing.T) {
+	t.Run("recovery_probe_on_previously_failed_primary", func(t *testing.T) {
+		var hangPrimary atomic.Bool
+		ep0 := &fakeFailoverEmbedder{
+			id:   1,
+			dims: 4,
+			onEmbed: func(ctx context.Context, _ [][]byte) ([][]float32, error) {
+				if hangPrimary.Load() {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return nil, errors.New("openai_compat: HTTP 503 Service Unavailable")
+			},
+		}
+		ep1 := &fakeFailoverEmbedder{id: 2, dims: 4}
+
+		var mu sync.Mutex
+		now := time.Unix(20000, 0)
+		state := newFailoverState(2, 30*time.Second, func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}, func(string, ...any) {})
+		state.probeTimeout = 50 * time.Millisecond
+
+		emb := newPriorityFailoverEmbedder("openai_compat", 4, []failoverEndpoint{
+			{url: "http://primary/v1", emb: ep0},
+			{url: "http://secondary/v1", emb: ep1},
+		}, state)
+
+		// First failure puts primary into cooldown with consecutiveFails=1.
+		vecs, err := emb.EmbedBatch(context.Background(), [][]byte{[]byte("a")})
+		if err != nil || vecs[0][0] != 2 {
+			t.Fatalf("initial failover: vecs=%v err=%v", vecs, err)
+		}
+
+		// Cooldown expires and primary now hangs indefinitely until ctx.Done().
+		hangPrimary.Store(true)
+		mu.Lock()
+		now = now.Add(31 * time.Second)
+		mu.Unlock()
+
+		start := time.Now()
+		vecs, err = emb.EmbedBatch(context.Background(), [][]byte{[]byte("b")})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("recovery probe EmbedBatch failed: %v", err)
+		}
+		if vecs[0][0] != 2 {
+			t.Fatalf("expected failover to secondary (2), got %v", vecs[0])
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("recovery probe took %v, want fast failover near probeTimeout (50ms)", elapsed)
+		}
+		if !emb.isInCooldown(0) {
+			t.Fatalf("expected hanging primary to re-enter cooldown")
+		}
+	})
+
+	t.Run("single_query_embed_non_last_endpoint_bounded", func(t *testing.T) {
+		ep0 := &fakeFailoverEmbedder{
+			id:   1,
+			dims: 4,
+			onEmbed: func(ctx context.Context, _ [][]byte) ([][]float32, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		ep1 := &fakeFailoverEmbedder{id: 2, dims: 4}
+
+		state := newFailoverState(2, 30*time.Second, nil, func(string, ...any) {})
+		state.probeTimeout = 50 * time.Millisecond
+		emb := newPriorityFailoverEmbedder("openai_compat", 4, []failoverEndpoint{
+			{url: "http://primary/v1", emb: ep0},
+			{url: "http://secondary/v1", emb: ep1},
+		}, state)
+
+		start := time.Now()
+		vec, err := emb.Embed(context.Background(), []byte("query"))
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("single-query Embed failed: %v", err)
+		}
+		if vec[0] != 2 {
+			t.Fatalf("expected failover to secondary (2), got %v", vec)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("single-query Embed took %v, want fast failover near probeTimeout (50ms)", elapsed)
+		}
+	})
+}

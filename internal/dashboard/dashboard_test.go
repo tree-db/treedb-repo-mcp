@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -499,17 +500,17 @@ func TestStorageHygiene_DashboardAndSchemaHealthEndpoints(t *testing.T) {
 		}
 	}
 
-	// 1. GET /api/schema-health
+	// 1. GET /api/schema-health?refresh=1 (synchronous warm-up of hygiene cache)
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/schema-health", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/schema-health?refresh=1", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /api/schema-health code=%d body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("GET /api/schema-health?refresh=1 code=%d body=%s", rec.Code, rec.Body.String())
 	}
 	var sh telemetry.SchemaHealthReport
 	if err := json.Unmarshal(rec.Body.Bytes(), &sh); err != nil {
 		t.Fatalf("decode /api/schema-health: %v", err)
 	}
-	verifyWarnings("/api/schema-health", sh.StorageWarnings, sh.StorageHygiene)
+	verifyWarnings("/api/schema-health?refresh=1", sh.StorageWarnings, sh.StorageHygiene)
 
 	// 2. GET /api/dashboard
 	rec = httptest.NewRecorder()
@@ -636,11 +637,10 @@ func TestStorageHygiene_RefreshDeadlineAndRetryBackoff(t *testing.T) {
 	h.hygieneTTL = 20 * time.Millisecond
 	h.hygieneRetryBackoff = 200 * time.Millisecond
 
-	// 1. Seed a good initial cached snapshot.
-	rec1 := httptest.NewRecorder()
-	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/api/schema-health", nil))
-	if rec1.Code != http.StatusOK {
-		t.Fatalf("initial /api/schema-health code=%d", rec1.Code)
+	// 1. Seed a good initial cached snapshot synchronously.
+	rep1 := h.cachedStorageHygiene(context.Background(), false)
+	if rep1 == nil || len(rep1.Warnings) == 0 {
+		t.Fatalf("initial cachedStorageHygiene expected warnings, got %+v", rep1)
 	}
 	if got := h.hygieneRefreshCount.Load(); got != 1 {
 		t.Fatalf("expected 1 refresh after initial call, got %d", got)
@@ -650,18 +650,10 @@ func TestStorageHygiene_RefreshDeadlineAndRetryBackoff(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	h.hygieneScanTimeout = time.Nanosecond
 
-	rec2 := httptest.NewRecorder()
-	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/schema-health", nil))
-	if rec2.Code != http.StatusOK {
-		t.Fatalf("timed-out refresh /api/schema-health code=%d", rec2.Code)
-	}
-	var sh2 telemetry.SchemaHealthReport
-	if err := json.Unmarshal(rec2.Body.Bytes(), &sh2); err != nil {
-		t.Fatalf("decode sh2: %v", err)
-	}
+	rep2 := h.cachedStorageHygiene(context.Background(), false)
 	// Must preserve the previous good snapshot rather than returning empty warnings.
-	if len(sh2.StorageWarnings) == 0 {
-		t.Fatalf("expected timed-out refresh to preserve previous cached warnings, got none")
+	if rep2 == nil || len(rep2.Warnings) == 0 {
+		t.Fatalf("expected timed-out refresh to preserve previous cached warnings, got %+v", rep2)
 	}
 	if got := h.hygieneRefreshCount.Load(); got != 2 {
 		t.Fatalf("expected refresh count=2 after timed-out refresh, got %d", got)
@@ -685,17 +677,9 @@ func TestStorageHygiene_RefreshDeadlineAndRetryBackoff(t *testing.T) {
 	if err := os.RemoveAll(bakDir); err != nil {
 		t.Fatal(err)
 	}
-	rec3 := httptest.NewRecorder()
-	h.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/schema-health", nil))
-	if rec3.Code != http.StatusOK {
-		t.Fatalf("post-backoff /api/schema-health code=%d", rec3.Code)
-	}
-	var sh3 telemetry.SchemaHealthReport
-	if err := json.Unmarshal(rec3.Body.Bytes(), &sh3); err != nil {
-		t.Fatalf("decode sh3: %v", err)
-	}
-	if len(sh3.StorageWarnings) != 0 {
-		t.Fatalf("expected post-backoff refresh to clear removed orphan warning, got %+v", sh3.StorageWarnings)
+	rep3 := h.cachedStorageHygiene(context.Background(), false)
+	if rep3 == nil || len(rep3.Warnings) != 0 {
+		t.Fatalf("expected post-backoff refresh to clear removed orphan warning, got %+v", rep3)
 	}
 	if got := h.hygieneRefreshCount.Load(); got != 3 {
 		t.Fatalf("expected refresh count=3 after backoff elapsed, got %d", got)
@@ -1635,5 +1619,211 @@ func TestComputeWaitlistDashboardCancelAndMarkup(t *testing.T) {
 	}
 	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") || strings.Contains(html, "-webkit-line-clamp") {
 		t.Fatalf("expected zero CSS motion and no -webkit-line-clamp in /dashboard HTML")
+	}
+}
+
+func TestSchemaHealth_StaleWhileRevalidateAndForceRefresh(t *testing.T) {
+	h := New(nil)
+	h.hygieneTTL = 50 * time.Millisecond
+	h.hygieneScanTimeout = 2 * time.Second
+
+	bgDone := make(chan struct{})
+	h.hygieneTasksHook = func(_ []hygieneScanTask) []hygieneScanTask {
+		return []hygieneScanTask{{
+			target: "slow-bg-repo",
+			run: func(context.Context) telemetry.DBStorageHygiene {
+				time.Sleep(300 * time.Millisecond)
+				select {
+				case <-bgDone:
+				default:
+					close(bgDone)
+				}
+				return telemetry.DBStorageHygiene{Target: "slow-bg-repo", TotalBytes: 4242}
+			},
+		}}
+	}
+
+	// Seed an expired hygiene cache entry.
+	staleReport := telemetry.AggregateStorageHygiene(telemetry.DBStorageHygiene{
+		Target:     "stale-cached-repo",
+		TotalBytes: 1234,
+	})
+	h.hygieneCache.Store(&storageHygieneCacheEntry{
+		report:    staleReport,
+		expiresAt: time.Now().Add(-time.Second),
+	})
+
+	// 1. GET /api/schema-health without ?refresh=1 must return immediately (< 200ms)
+	// with the stale cached snapshot while refreshing in the background.
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/schema-health", nil))
+	elapsed := time.Since(start)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/schema-health code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if elapsed >= 200*time.Millisecond {
+		t.Fatalf("GET /api/schema-health blocked for %v on expired hygiene cache, want < 200ms", elapsed)
+	}
+	var sh telemetry.SchemaHealthReport
+	if err := json.Unmarshal(rec.Body.Bytes(), &sh); err != nil {
+		t.Fatalf("decode /api/schema-health: %v", err)
+	}
+	if sh.StorageHygiene == nil || len(sh.StorageHygiene.Databases) != 1 || sh.StorageHygiene.Databases[0].Target != "stale-cached-repo" {
+		t.Fatalf("expected stale cached hygiene report immediately, got %+v", sh.StorageHygiene)
+	}
+
+	// Wait for background SWR refresh to finish cleanly.
+	select {
+	case <-bgDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background hygiene refresh")
+	}
+	deadline := time.Now().Add(time.Second)
+	for h.hygieneAsyncRefreshing.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 2. GET /api/schema-health?refresh=1 must still run synchronously.
+	h.hygieneTasksHook = func(_ []hygieneScanTask) []hygieneScanTask {
+		return []hygieneScanTask{{
+			target: "forced-sync-repo",
+			run: func(context.Context) telemetry.DBStorageHygiene {
+				time.Sleep(80 * time.Millisecond)
+				return telemetry.DBStorageHygiene{Target: "forced-sync-repo", TotalBytes: 7777}
+			},
+		}}
+	}
+	startFresh := time.Now()
+	recFresh := httptest.NewRecorder()
+	h.ServeHTTP(recFresh, httptest.NewRequest(http.MethodGet, "/api/schema-health?refresh=1", nil))
+	elapsedFresh := time.Since(startFresh)
+	if recFresh.Code != http.StatusOK {
+		t.Fatalf("GET /api/schema-health?refresh=1 code=%d body=%s", recFresh.Code, recFresh.Body.String())
+	}
+	if elapsedFresh < 60*time.Millisecond {
+		t.Fatalf("GET /api/schema-health?refresh=1 returned in %v, expected synchronous scan >= 60ms", elapsedFresh)
+	}
+	var shFresh telemetry.SchemaHealthReport
+	if err := json.Unmarshal(recFresh.Body.Bytes(), &shFresh); err != nil {
+		t.Fatalf("decode /api/schema-health?refresh=1: %v", err)
+	}
+	if shFresh.StorageHygiene == nil || len(shFresh.StorageHygiene.Databases) != 1 || shFresh.StorageHygiene.Databases[0].Target != "forced-sync-repo" {
+		t.Fatalf("expected forced synchronous hygiene report, got %+v", shFresh.StorageHygiene)
+	}
+}
+
+func TestSlowHTTPLogging(t *testing.T) {
+	var mu sync.Mutex
+	var logs []string
+	capture := func(format string, args ...any) {
+		mu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	}
+	resetLogs := func() {
+		mu.Lock()
+		logs = nil
+		mu.Unlock()
+	}
+	getLogs := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]string, len(logs))
+		copy(out, logs)
+		return out
+	}
+
+	h := New(nil)
+	h.slowLogf = capture
+	h.slowHTTPThreshold = 30 * time.Millisecond
+	h.slowHTTPThresholdSet = true
+	h.hygieneTasksHook = func(_ []hygieneScanTask) []hygieneScanTask {
+		return []hygieneScanTask{{
+			target: "slow-direct",
+			run: func(context.Context) telemetry.DBStorageHygiene {
+				time.Sleep(50 * time.Millisecond)
+				return telemetry.DBStorageHygiene{Target: "slow-direct"}
+			},
+		}}
+	}
+
+	// 1. Slow direct request logs [slow-http] with batch=false.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/schema-health?refresh=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("slow direct request status=%d", rec.Code)
+	}
+	got := getLogs()
+	if len(got) != 1 {
+		t.Fatalf("expected 1 slow-http log for slow direct request, got %d: %v", len(got), got)
+	}
+	if !strings.Contains(got[0], "[slow-http]") ||
+		!strings.Contains(got[0], "method=GET") ||
+		!strings.Contains(got[0], "path=/api/schema-health") ||
+		!strings.Contains(got[0], "status=200") ||
+		!strings.Contains(got[0], "batch=false") {
+		t.Fatalf("unexpected slow-http direct log: %q", got[0])
+	}
+
+	// 2. Fast direct request below threshold is silent.
+	resetLogs()
+	recFast := httptest.NewRecorder()
+	h.ServeHTTP(recFast, httptest.NewRequest(http.MethodGet, "/api/schema-health", nil))
+	if recFast.Code != http.StatusOK {
+		t.Fatalf("fast direct request status=%d", recFast.Code)
+	}
+	if len(getLogs()) != 0 {
+		t.Fatalf("expected fast request to be silent, got %v", getLogs())
+	}
+
+	// 3. Batch sub-request above threshold logs [slow-http] with batch=true (and no duplicate batch=false for sub-request).
+	resetLogs()
+	h.slowHTTPThreshold = time.Nanosecond
+	h.slowHTTPThresholdSet = true
+	batchBody := `{"requests":[{"id":"sh","path":"/api/schema-health"}]}`
+	recBatch := httptest.NewRecorder()
+	h.ServeHTTP(recBatch, httptest.NewRequest(http.MethodPost, "/api/batch", strings.NewReader(batchBody)))
+	if recBatch.Code != http.StatusOK {
+		t.Fatalf("POST /api/batch status=%d body=%s", recBatch.Code, recBatch.Body.String())
+	}
+	gotBatch := getLogs()
+	var sawSubBatchTrue, sawSubBatchFalse bool
+	for _, line := range gotBatch {
+		if strings.Contains(line, "path=/api/schema-health") && strings.Contains(line, "batch=true") {
+			sawSubBatchTrue = true
+		}
+		if strings.Contains(line, "path=/api/schema-health") && strings.Contains(line, "batch=false") {
+			sawSubBatchFalse = true
+		}
+	}
+	if !sawSubBatchTrue {
+		t.Fatalf("expected [slow-http] batch=true log for /api/schema-health sub-request, got %v", gotBatch)
+	}
+	if sawSubBatchFalse {
+		t.Fatalf("batch sub-request must not be double-logged with batch=false, got %v", gotBatch)
+	}
+
+	// 4. SSE / long-poll endpoints must be skipped even with 1ns threshold.
+	resetLogs()
+	for _, p := range []string{"/api/messages/stream", "/api/messages/wait", "/api/agents/stream"} {
+		if !isSlowHTTPSkippedPath(p) {
+			t.Fatalf("expected isSlowHTTPSkippedPath(%q) = true", p)
+		}
+	}
+	recWait := httptest.NewRecorder()
+	h.ServeHTTP(recWait, httptest.NewRequest(http.MethodGet, "/api/messages/wait?agent_id=test&timeout_ms=10", nil))
+	if len(getLogs()) != 0 {
+		t.Fatalf("expected /api/messages/wait to skip slow-http logging, got %v", getLogs())
+	}
+
+	// 5. Threshold <= 0 disables slow-http logging.
+	resetLogs()
+	h.slowHTTPThreshold = 0
+	h.slowHTTPThresholdSet = true
+	recDisabled := httptest.NewRecorder()
+	h.ServeHTTP(recDisabled, httptest.NewRequest(http.MethodGet, "/api/schema-health", nil))
+	if len(getLogs()) != 0 {
+		t.Fatalf("expected threshold=0 to disable slow-http logging, got %v", getLogs())
 	}
 }

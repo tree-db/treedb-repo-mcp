@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -79,34 +80,116 @@ type SyncController interface {
 // Server implements a JSON-RPC 2.0 Model Context Protocol (MCP) server over
 // Streamable HTTP (/mcp) and newline-delimited stdio.
 type Server struct {
-	runtimeMu         sync.RWMutex
-	store             *store.Store
-	engine            *search.Engine
-	mem               *memory.Service
-	coordMu           sync.Mutex
-	coord             *coord.Service
-	coordStore        *store.Store
-	traceStore        atomic.Pointer[traces.TraceStore]
-	ctrl              SyncController
-	multiMode         bool
-	memoryOnly        bool
-	memoryCompat      string
-	compatMu          sync.Mutex
-	codeOnly          bool
-	profile           string
-	targets           []RepoTarget
-	byLower           map[string]int
-	repoEntries       atomic.Pointer[[]repoCanonicalEntry]
-	multiCtrl         MultiSyncController
-	dynCtrl           DynamicMultiController
-	sessionMu         sync.RWMutex
-	sessionAgents     map[string]requestAgentMeta
-	sessionBindSeq    uint64
-	ghRefreshMu       sync.Mutex
-	ghRefreshInflight map[string]*ghRefreshCall
-	ghRefreshLastOK   map[string]time.Time
-	onMutation        atomic.Pointer[func()]
-	mutationTracker   atomic.Pointer[func() func()]
+	runtimeMu           sync.RWMutex
+	store               *store.Store
+	engine              *search.Engine
+	mem                 *memory.Service
+	coordMu             sync.Mutex
+	coord               *coord.Service
+	coordStore          *store.Store
+	traceStore          atomic.Pointer[traces.TraceStore]
+	ctrl                SyncController
+	multiMode           bool
+	memoryOnly          bool
+	memoryCompat        string
+	compatMu            sync.Mutex
+	codeOnly            bool
+	profile             string
+	targets             []RepoTarget
+	byLower             map[string]int
+	repoEntries         atomic.Pointer[[]repoCanonicalEntry]
+	multiCtrl           MultiSyncController
+	dynCtrl             DynamicMultiController
+	sessionMu           sync.RWMutex
+	sessionAgents       map[string]requestAgentMeta
+	sessionBindSeq      uint64
+	ghRefreshMu         sync.Mutex
+	ghRefreshInflight   map[string]*ghRefreshCall
+	ghRefreshLastOK     map[string]time.Time
+	onMutation          atomic.Pointer[func()]
+	mutationTracker     atomic.Pointer[func() func()]
+	slowMCPThreshold    time.Duration
+	slowMCPThresholdSet bool
+	slowLogf            func(string, ...any)
+}
+
+const defaultSlowMCPThreshold = 1000 * time.Millisecond
+
+var (
+	slowMCPThresholdOnce sync.Once
+	slowMCPThresholdEnv  time.Duration
+)
+
+func defaultSlowMCPThresholdFromEnv() time.Duration {
+	slowMCPThresholdOnce.Do(func() {
+		raw := strings.TrimSpace(os.Getenv("TREEDB_SLOW_MCP_MS"))
+		if raw == "" {
+			slowMCPThresholdEnv = defaultSlowMCPThreshold
+			return
+		}
+		ms, err := strconv.Atoi(raw)
+		if err != nil {
+			slowMCPThresholdEnv = defaultSlowMCPThreshold
+			return
+		}
+		if ms <= 0 {
+			slowMCPThresholdEnv = 0
+			return
+		}
+		slowMCPThresholdEnv = time.Duration(ms) * time.Millisecond
+	})
+	return slowMCPThresholdEnv
+}
+
+func (s *Server) effectiveSlowMCPThreshold() time.Duration {
+	if s == nil {
+		return 0
+	}
+	if s.slowMCPThresholdSet {
+		return s.slowMCPThreshold
+	}
+	return defaultSlowMCPThresholdFromEnv()
+}
+
+func (s *Server) maybeLogSlowMCP(name string, args jsoncodec.RawMessage, res toolCallResult, elapsed time.Duration) {
+	thresh := s.effectiveSlowMCPThreshold()
+	if thresh <= 0 || elapsed < thresh {
+		return
+	}
+	if name == "sync_now" {
+		return
+	}
+	if name == "agent_message" {
+		if act, err := jsonparser.GetString(args, "action"); err == nil && strings.EqualFold(strings.TrimSpace(act), "wait") {
+			return
+		}
+	}
+	repo := ""
+	if v, err := jsonparser.GetString(args, "repo"); err == nil {
+		repo = strings.TrimSpace(v)
+	}
+	if repo == "" {
+		if v, err := jsonparser.GetString(args, "target_repo"); err == nil {
+			repo = strings.TrimSpace(v)
+		}
+	}
+	if repo == "" {
+		if v, err := jsonparser.GetString(args, "github_repo"); err == nil {
+			repo = strings.TrimSpace(v)
+		}
+	}
+	if repo != "" {
+		repo = s.canonicalRepoName(repo)
+	}
+	if repo == "" {
+		repo = "-"
+	}
+	logf := s.slowLogf
+	if logf == nil {
+		logf = log.Printf
+	}
+	logf("[slow-mcp] tool=%s repo=%s elapsed_ms=%.1f err=%v",
+		name, repo, float64(elapsed.Microseconds())/1000.0, res.IsError)
 }
 
 // SetOnMutation registers an optional callback invoked when a mutating MCP
@@ -681,7 +764,9 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args jsoncodec.R
 		res = s.dispatchToolInner(ctx, name, args)
 		s.runtimeMu.RUnlock()
 	}
-	s.recordToolTelemetry(ctx, name, args, res, time.Since(start))
+	elapsed := time.Since(start)
+	s.maybeLogSlowMCP(name, args, res, elapsed)
+	s.recordToolTelemetry(ctx, name, args, res, elapsed)
 	s.attachPiggybackMessages(ctx, name, args, &res)
 	return res
 }

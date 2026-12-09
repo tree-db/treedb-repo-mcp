@@ -5,8 +5,10 @@ import (
 	_ "embed"
 	"encoding/csv"
 	"io"
+	"log"
 	"net"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -84,6 +86,103 @@ type Handler struct {
 	hygieneRefreshCount    atomic.Int64 // observability & unit test counter
 	hygieneAsyncRefreshing atomic.Bool
 	hygieneTasksHook       func([]hygieneScanTask) []hygieneScanTask
+
+	slowHTTPThreshold    time.Duration
+	slowHTTPThresholdSet bool
+	slowLogf             func(string, ...any)
+}
+
+const defaultSlowHTTPThreshold = 500 * time.Millisecond
+
+var (
+	slowHTTPThresholdOnce sync.Once
+	slowHTTPThresholdEnv  time.Duration
+)
+
+func defaultSlowHTTPThresholdFromEnv() time.Duration {
+	slowHTTPThresholdOnce.Do(func() {
+		slowHTTPThresholdEnv = parseSlowHTTPThresholdEnv("TREEDB_SLOW_HTTP_MS", defaultSlowHTTPThreshold)
+	})
+	return slowHTTPThresholdEnv
+}
+
+func parseSlowHTTPThresholdEnv(envKey string, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(envKey))
+	if raw == "" {
+		return fallback
+	}
+	ms, err := strconv.Atoi(raw)
+	if err != nil {
+		return fallback
+	}
+	if ms <= 0 {
+		return 0
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+func (h *Handler) effectiveSlowHTTPThreshold() time.Duration {
+	if h == nil {
+		return 0
+	}
+	if h.slowHTTPThresholdSet {
+		return h.slowHTTPThreshold
+	}
+	return defaultSlowHTTPThresholdFromEnv()
+}
+
+func isSlowHTTPSkippedPath(path string) bool {
+	switch path {
+	case "/api/messages/stream", "/api/messages/wait", "/api/agents/stream":
+		return true
+	default:
+		return strings.HasSuffix(path, "/stream")
+	}
+}
+
+func (h *Handler) logSlowHTTP(method, path string, status int, elapsed time.Duration, batch bool) {
+	thresh := h.effectiveSlowHTTPThreshold()
+	if thresh <= 0 || elapsed < thresh {
+		return
+	}
+	logf := h.slowLogf
+	if logf == nil {
+		logf = log.Printf
+	}
+	logf("[slow-http] method=%s path=%s status=%d elapsed_ms=%.1f batch=%t",
+		method, path, status, float64(elapsed.Microseconds())/1000.0, batch)
+}
+
+type slowHTTPStatusWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (w *slowHTTPStatusWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.status = code
+		w.wroteHeader = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *slowHTTPStatusWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.status = http.StatusOK
+		w.wroteHeader = true
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *slowHTTPStatusWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+func (w *slowHTTPStatusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 // New creates a dashboard HTTP handler backed by a multi-repo daemon.
@@ -482,6 +581,18 @@ func serveStaticAsset(w http.ResponseWriter, r *http.Request, contentType, cache
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	thresh := h.effectiveSlowHTTPThreshold()
+	if thresh > 0 && !isSlowHTTPSkippedPath(r.URL.Path) {
+		start := time.Now()
+		sw := &slowHTTPStatusWriter{ResponseWriter: w, status: http.StatusOK}
+		defer func() {
+			elapsed := time.Since(start)
+			if elapsed >= thresh {
+				h.logSlowHTTP(r.Method, r.URL.Path, sw.status, elapsed, false)
+			}
+		}()
+		w = sw
+	}
 	if shouldGzipRequest(r) {
 		gz := gzipWriterPool.Get().(*gzip.Writer)
 		gz.Reset(w)
@@ -495,6 +606,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}()
 		w = gw
 	}
+	h.serveHTTPRoute(w, r)
+}
+
+func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/dashboard", "/dashboard/":
 		if r.Method != http.MethodGet {
@@ -2363,7 +2478,12 @@ func (h *Handler) handleActivity(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleSchemaHealth(w http.ResponseWriter, r *http.Request) {
 	rawRefresh := strings.TrimSpace(r.URL.Query().Get("refresh"))
 	forceRefresh := strings.EqualFold(rawRefresh, "1") || strings.EqualFold(rawRefresh, "true")
-	hygiene := h.cachedStorageHygiene(r.Context(), forceRefresh)
+	var hygiene *telemetry.StorageHygieneReport
+	if forceRefresh {
+		hygiene = h.cachedStorageHygiene(r.Context(), true)
+	} else {
+		hygiene = h.cachedStorageHygieneStaleWhileRevalidate()
+	}
 
 	if h.md != nil && h.md.ControlStore() != nil {
 		rep := h.md.ControlStore().SchemaHealth()

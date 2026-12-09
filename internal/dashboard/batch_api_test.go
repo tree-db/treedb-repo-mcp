@@ -152,7 +152,8 @@ func TestBatchAPI_ParallelExecutionCommonStartAndGzip(t *testing.T) {
 		}
 	}
 
-	// Verify header propagation (e.g. Authorization / X-Scope-Header) while stripping Accept-Encoding.
+	// Verify header propagation (e.g. Authorization / X-Scope-Header) while stripping Accept-Encoding,
+	// and inject a 60ms delay on /api/traces to verify parallel execution and common-start timings.
 	var sawAuthHeader atomic.Bool
 	var sawAcceptEncoding atomic.Bool
 	h.SetTraceScopeResolver(func(r *http.Request) *traces.SecurityContext {
@@ -162,6 +163,7 @@ func TestBatchAPI_ParallelExecutionCommonStartAndGzip(t *testing.T) {
 		if r.Header.Get("Accept-Encoding") != "" {
 			sawAcceptEncoding.Store(true)
 		}
+		time.Sleep(60 * time.Millisecond)
 		return nil
 	})
 
@@ -234,19 +236,23 @@ func TestBatchAPI_ParallelExecutionCommonStartAndGzip(t *testing.T) {
 	}
 
 	// Common-start timing invariants:
-	// - schema_health slept 60ms, so its elapsed_ms must be >= 50ms.
-	// - dashboard ran concurrently and did not wait for schema_health, so dashboard elapsed_ms < schema_health elapsed_ms.
+	// - traces slept 60ms, so its elapsed_ms must be >= 50ms.
+	// - dashboard and schema_health (SWR) ran concurrently and did not wait for traces or the slow hygiene scan.
 	// - total elapsed_ms >= max sub elapsed_ms (within 0.1ms rounding).
 	dashMS := resp.Results["dashboard"].ElapsedMS
 	schemaMS := resp.Results["schema_health"].ElapsedMS
-	if schemaMS < 50.0 {
-		t.Fatalf("expected schema_health elapsed_ms >= 50ms, got %.1fms", schemaMS)
+	tracesMS := resp.Results["traces"].ElapsedMS
+	if tracesMS < 50.0 {
+		t.Fatalf("expected traces elapsed_ms >= 50ms, got %.1fms", tracesMS)
 	}
-	if dashMS >= schemaMS {
-		t.Fatalf("expected concurrent dashboard (%.1fms) to finish before slow schema_health (%.1fms)", dashMS, schemaMS)
+	if dashMS >= tracesMS {
+		t.Fatalf("expected concurrent dashboard (%.1fms) to finish before slow traces (%.1fms)", dashMS, tracesMS)
 	}
-	if resp.ElapsedMS+0.1 < schemaMS {
-		t.Fatalf("expected batch elapsed_ms (%.1fms) >= slowest sub-request (%.1fms)", resp.ElapsedMS, schemaMS)
+	if schemaMS >= tracesMS {
+		t.Fatalf("expected SWR schema_health (%.1fms) to finish before slow traces (%.1fms)", schemaMS, tracesMS)
+	}
+	if resp.ElapsedMS+0.1 < tracesMS {
+		t.Fatalf("expected batch elapsed_ms (%.1fms) >= slowest sub-request (%.1fms)", resp.ElapsedMS, tracesMS)
 	}
 }
 
