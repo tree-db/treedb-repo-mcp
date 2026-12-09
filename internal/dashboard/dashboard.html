@@ -3825,7 +3825,8 @@ function selectMessageRecipient(btn) {
     document.getElementById('msgTaskRef').value = btn.dataset.task;
   }
   document.getElementById('msgBody').focus();
-  if (state && state.active_agents) updateActiveAgentPickers(state.active_agents);
+  const pickerAgents = (state && state.active_agents) || lastRenderedAgents;
+  if (pickerAgents) updateActiveAgentPickers(pickerAgents);
 }
 
 function openQuickPushBtn(btn) {
@@ -5680,12 +5681,13 @@ function render(data) {
   const memFresh = Math.max(0, Number(ms.total || 0) - Number(ms.stale_count || 0));
   const p95Ms = Number(ov.p95_latency_ms_24h || 0);
   const p95Str = p95Ms >= 1000 ? (p95Ms / 1000).toFixed(1) + 's' : p95Ms + 'ms';
+  const sessionCount = data.session_count != null ? data.session_count : (data.sessions || []).length;
   let kpis = `
     <div class="kpi"><div class="label">Active Agents</div><div class="val" id="kpiActiveAgentsVal">${activeCount}</div><div class="hint">${as.push_connected_count || 0} live · ${inactiveCount} idle</div></div>
     <div class="kpi"><div class="label">Prompt Cache</div><div class="val">${Number(as.token_input_total || 0) > 0 ? Number(as.token_cache_hit_pct || 0).toFixed(1) + '%' : '—'}</div><div class="hint">${Number(as.token_total || 0) > 0 ? fmtTokens(as.token_cache_read || 0) + ' cached' : 'via hooks'}</div></div>
     <div class="kpi"${leaseCardStyle}><div class="label">Active Leases</div><div class="val">${ls.active_count || 0}</div><div class="hint">${leaseStaleHint}</div></div>
     <div class="kpi"><div class="label">Agent Messages</div><div class="val">${mgs.total_count || 0}</div><div class="hint">${msgHint}</div></div>
-    <div class="kpi"><div class="label">Activity (${winLabel})</div><div class="val">${ov.turns_24h || 0}</div><div class="hint">${(data.sessions || []).length} sessions</div></div>
+    <div class="kpi"><div class="label">Activity (${winLabel})</div><div class="val">${ov.turns_24h || 0}</div><div class="hint">${sessionCount} sessions</div></div>
     <div class="kpi"><div class="label">Knowledge Base</div><div class="val">${ms.total || 0}</div><div class="hint">${memFresh} fresh · ${ms.stale_count || 0} drift</div></div>
   `;
   if (!standalone) {
@@ -5770,7 +5772,7 @@ curl -s "${origin}/api/messages/wait?agent_id=my-agent&timeout_sec=25"`;
       if ((ls.stale_count || 0) > 0) {
         alerts.push(`<span class="triage-item"><span class="badge b-red">${ls.stale_count} stale lease(s)</span> <button type="button" class="sm" onclick="setDashboardView('fleet');document.getElementById('leasesPanel').scrollIntoView()">Inspect</button></span>`);
       }
-      const ms = data.message_summary || {};
+      const ms = data.messages_summary || data.message_summary || {};
       if ((ms.urgent_count || 0) > 0) {
         alerts.push(`<span class="triage-item"><span class="badge b-amber">${ms.urgent_count} urgent msg</span> <button type="button" class="sm" onclick="setDashboardView('messages')">Open Messages</button></span>`);
       }
@@ -5882,7 +5884,7 @@ curl -s "${origin}/api/messages/wait?agent_id=my-agent&timeout_sec=25"`;
             ${metaParts.length ? `<div class="session-meta trunc">${esc(metaParts.join(' · '))}</div>` : ''}
             <div class="session-summary">${esc(shortSum)}${fullSum.length > 160 ? ` <details style="display:inline"><summary style="cursor:pointer;color:var(--accent);font-size:11.5px">more</summary><div style="margin-top:4px;white-space:pre-wrap">${esc(fullSum)}</div></details>` : ''}</div>
           </div>
-          <div class="session-meta">${s.turn_count || 0} turns · ${s.mcp_call_count || 0} calls · ${relTime(s.last_seen_iso)}</div>
+          <div class="session-meta">${s.turn_count || 0} turns · ${s.mcp_call_count || s.call_count || 0} calls · ${relTime(s.last_seen_iso)}</div>
         </div>`;
       }).join('')
     : `<div class="muted">No active agent sessions in this scope/window.</div>`;
@@ -6050,10 +6052,11 @@ async function consolidateMemories(dryRun) {
   }
 }
 
-function buildDashboardPath() {
+function buildDashboardPath(compact) {
   const params = new URLSearchParams();
   if (globalRepo) params.set('repo', globalRepo);
   if (globalWindow) params.set('window', globalWindow);
+  if (compact) params.set('compact', '1');
   return '/api/dashboard?' + params.toString();
 }
 
@@ -6247,7 +6250,7 @@ async function refreshAllFallback() {
 async function refreshAll() {
   syncURL();
   const requests = [
-    { id: 'dashboard', path: buildDashboardPath() },
+    { id: 'dashboard', path: buildDashboardPath(true) },
     { id: 'agents', path: buildAgentsPath() },
     { id: 'compute', path: buildComputePath() },
     { id: 'leases', path: buildLeasesPath() },
@@ -6283,7 +6286,33 @@ async function refreshAll() {
     const isOK = (sub) => sub && sub.status >= 200 && sub.status < 300 && sub.body && typeof sub.body === 'object';
 
     if (isOK(res.dashboard)) {
-      render(res.dashboard.body);
+      const dashData = Object.assign({}, res.dashboard.body);
+      if (isOK(res.agents)) {
+        if (res.agents.body.summary) {
+          dashData.agent_summary = res.agents.body.summary;
+          if (dashData.overview) {
+            dashData.overview = Object.assign({}, dashData.overview);
+            dashData.overview.active_agents_15m = res.agents.body.summary.active_total_count || 0;
+            if ((res.agents.body.summary.total_count || 0) > (dashData.overview.active_agents_24h || 0)) {
+              dashData.overview.active_agents_24h = res.agents.body.summary.total_count;
+            }
+          }
+        }
+        if (dashData.sessions == null && Array.isArray(res.agents.body.agents)) {
+          dashData.sessions = res.agents.body.agents;
+        }
+      }
+      if (isOK(res.leases) && res.leases.body.summary) {
+        dashData.lease_summary = res.leases.body.summary;
+      }
+      if (isOK(res.messages) && res.messages.body.summary) {
+        dashData.messages_summary = res.messages.body.summary;
+      }
+      if (isOK(res.schema_health)) {
+        if (res.schema_health.body.storage_hygiene) dashData.storage_hygiene = res.schema_health.body.storage_hygiene;
+        if (res.schema_health.body.storage_warnings) dashData.storage_warnings = res.schema_health.body.storage_warnings;
+      }
+      render(dashData);
     } else {
       document.getElementById('serverMeta').textContent = 'Dashboard load error: ' + batchSubErrorMessage(res.dashboard);
     }

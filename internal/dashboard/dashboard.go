@@ -1123,6 +1123,8 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	repoFilter := h.canonicalRepoFilter(q.Get("repo"))
 	windowLabel, windowDur := parseWindowParam(q.Get("window"))
+	compact := strings.EqualFold(strings.TrimSpace(q.Get("compact")), "1") ||
+		strings.EqualFold(strings.TrimSpace(q.Get("compact")), "true")
 
 	mode := "multi-repo"
 	overallHealth := "green"
@@ -1155,35 +1157,47 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 	var lSum leaseSummary
 	var recentMessages []coord.MessageRecord
 	var mSum messageSummary
-	if coordSvc := h.coordService(); coordSvc != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			allLeases := coordSvc.ListLeases(r.Context(), coord.LeaseFilter{Repo: repoFilter, Status: "all", Limit: 200})
-			lSum = summarizeLeases(allLeases)
-			leases = filterLeasesByStatus(allLeases, "open", 100)
-			var msgSince int64
-			if windowDur > 0 {
-				msgSince = now.Add(-windowDur).Unix()
-			}
-			recentMessages = coordSvc.ListMessages(r.Context(), coord.MessageListOptions{
-				Repo:      repoFilter,
-				SinceUnix: msgSince,
-				Limit:     100,
-			})
-			mSum = summarizeMessages(recentMessages)
-		}()
+	if !compact {
+		if coordSvc := h.coordService(); coordSvc != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				allLeases := coordSvc.ListLeases(r.Context(), coord.LeaseFilter{Repo: repoFilter, Status: "all", Limit: 200})
+				lSum = summarizeLeases(allLeases)
+				leases = filterLeasesByStatus(allLeases, "open", 100)
+				var msgSince int64
+				if windowDur > 0 {
+					msgSince = now.Add(-windowDur).Unix()
+				}
+				recentMessages = coordSvc.ListMessages(r.Context(), coord.MessageListOptions{
+					Repo:      repoFilter,
+					SinceUnix: msgSince,
+					Limit:     100,
+				})
+				mSum = summarizeMessages(recentMessages)
+			}()
+		}
 	}
 
 	if h.md != nil {
 		var q24Map map[string]int
+		sessionCount := 0
 		if cs := h.md.ControlStore(); cs != nil {
-			ov, qMap, sess, turns, evs := cs.DashboardSnapshotFiltered(now, windowDur, repoFilter, 80, 80)
+			turnLimit, eventLimit := 80, 80
+			if compact {
+				// DashboardSnapshotFiltered defaults <=0 to 50; pass 1 to keep the
+				// circular event tail buffer minimal when turns/events are omitted.
+				turnLimit, eventLimit = 1, 1
+			}
+			ov, qMap, sess, turns, evs := cs.DashboardSnapshotFiltered(now, windowDur, repoFilter, turnLimit, eventLimit)
 			overview = ov
-			sessions = sess
-			teleSessions = sess
-			recentTurns = turns
-			recentEvents = evs
+			sessionCount = len(sess)
+			if !compact {
+				sessions = sess
+				teleSessions = sess
+				recentTurns = turns
+				recentEvents = evs
+			}
 			if windowDur == 24*time.Hour && repoFilter == "" {
 				q24Map = qMap
 			}
@@ -1198,7 +1212,9 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		}()
 		var activeAgents []coord.AgentSummary
 		var agentSummary coord.AgentListSummary
-		activeAgents, agentSummary = h.collectActiveAgents(r.Context(), now, windowDur, repoFilter, "", "", 100, teleSessions, coordSessions)
+		if !compact {
+			activeAgents, agentSummary = h.collectActiveAgents(r.Context(), now, windowDur, repoFilter, "", "", 100, teleSessions, coordSessions)
+		}
 		wg.Wait()
 
 		reg := h.md.RegistryConfigSnapshot()
@@ -1214,6 +1230,41 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		for _, s := range st.Summaries {
 			totalDiskMiB += s.DiskMiB
 		}
+		if backfillQueue == nil {
+			backfillQueue = []string{}
+		}
+		storageHistory := h.md.StorageHistory(30)
+		if storageHistory == nil {
+			storageHistory = []telemetry.StorageTrendSample{}
+		}
+		ocrRuntime := buildOCRRuntimeStatus(localembed.DefaultManager().Status(), st.Summaries)
+		embedTelemetry := h.md.EmbeddingTelemetrySnapshot()
+		if compact {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"generated_at":        now.Format(time.RFC3339),
+				"mode":                mode,
+				"compact":             true,
+				"active_repo":         repoFilter,
+				"active_window":       windowLabel,
+				"default_repo":        defaultRepo,
+				"allow_repo_admin":    allowRepoAdmin,
+				"repo_idle_ttl":       repoIdleTTL,
+				"repo_idle_days":      repoIdleDays,
+				"overall_health":      overallHealth,
+				"repo_count":          repoCount,
+				"total_disk_mib":      totalDiskMiB,
+				"backfill_queue":      backfillQueue,
+				"embedding_telemetry": embedTelemetry,
+				"ocr_runtime":         ocrRuntime,
+				"overview":            overview,
+				"tool_descriptions":   mcpserver.ToolDescriptions(),
+				"memory_summary":      memSummary,
+				"repos":               repoSummaries,
+				"session_count":       sessionCount,
+				"storage_history":     storageHistory,
+			})
+			return
+		}
 
 		overview.ActiveAgents15m = agentSummary.ActiveTotalCount
 		if agentSummary.TotalCount > overview.ActiveAgents24h {
@@ -1225,16 +1276,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		if recentMessages == nil {
 			recentMessages = []coord.MessageRecord{}
 		}
-		if backfillQueue == nil {
-			backfillQueue = []string{}
-		}
 		hygiene := h.cachedStorageHygieneStaleWhileRevalidate()
-		storageHistory := h.md.StorageHistory(30)
-		if storageHistory == nil {
-			storageHistory = []telemetry.StorageTrendSample{}
-		}
-		ocrRuntime := buildOCRRuntimeStatus(localembed.DefaultManager().Status(), st.Summaries)
-		embedTelemetry := h.md.EmbeddingTelemetrySnapshot()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"generated_at":        now.Format(time.RFC3339),
 			"mode":                mode,
@@ -1271,12 +1313,16 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mode = "memory-serve"
+	sessionCount := 0
 	if coordSvc := h.coordService(); coordSvc != nil {
 		sinceMin := int(windowDur.Minutes())
 		csess, cturns := coordSvc.ListTurnsAndSessions(repoFilter, "", "", sinceMin, 80)
-		sessions = csess
-		coordSessions = csess
-		recentTurns = cturns
+		sessionCount = len(csess)
+		if !compact {
+			sessions = csess
+			coordSessions = csess
+			recentTurns = cturns
+		}
 		overview.Turns24h = len(cturns)
 		active15m := map[string]struct{}{}
 		activeWin := map[string]struct{}{}
@@ -1291,8 +1337,43 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		overview.ActiveAgents24h = len(activeWin)
 	}
 
-	activeAgents, agentSummary := h.collectActiveAgents(r.Context(), now, windowDur, repoFilter, "", "", 100, teleSessions, coordSessions)
+	var activeAgents []coord.AgentSummary
+	var agentSummary coord.AgentListSummary
+	if !compact {
+		activeAgents, agentSummary = h.collectActiveAgents(r.Context(), now, windowDur, repoFilter, "", "", 100, teleSessions, coordSessions)
+	}
 	wg.Wait()
+	if backfillQueue == nil {
+		backfillQueue = []string{}
+	}
+	ocrRuntime := buildOCRRuntimeStatus(localembed.DefaultManager().Status(), nil)
+	if compact {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"generated_at":        now.Format(time.RFC3339),
+			"mode":                mode,
+			"compact":             true,
+			"active_repo":         repoFilter,
+			"active_window":       windowLabel,
+			"default_repo":        defaultRepo,
+			"allow_repo_admin":    allowRepoAdmin,
+			"repo_idle_ttl":       repoIdleTTL,
+			"repo_idle_days":      repoIdleDays,
+			"overall_health":      overallHealth,
+			"repo_count":          repoCount,
+			"total_disk_mib":      totalDiskMiB,
+			"backfill_queue":      backfillQueue,
+			"embedding_telemetry": daemon.EmptyEmbedTelemetrySnapshot(),
+			"ocr_runtime":         ocrRuntime,
+			"overview":            overview,
+			"tool_descriptions":   mcpserver.ToolDescriptions(),
+			"memory_summary":      memSummary,
+			"repos":               repoSummaries,
+			"session_count":       sessionCount,
+			"storage_history":     []telemetry.StorageTrendSample{},
+		})
+		return
+	}
+
 	overview.ActiveAgents15m = agentSummary.ActiveTotalCount
 	if agentSummary.TotalCount > overview.ActiveAgents24h {
 		overview.ActiveAgents24h = agentSummary.TotalCount
@@ -1303,12 +1384,8 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 	if recentMessages == nil {
 		recentMessages = []coord.MessageRecord{}
 	}
-	if backfillQueue == nil {
-		backfillQueue = []string{}
-	}
 
 	hygiene := h.cachedStorageHygieneStaleWhileRevalidate()
-	ocrRuntime := buildOCRRuntimeStatus(localembed.DefaultManager().Status(), nil)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"generated_at":        now.Format(time.RFC3339),
 		"mode":                mode,

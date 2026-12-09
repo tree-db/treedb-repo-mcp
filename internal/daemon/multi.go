@@ -520,6 +520,20 @@ type MultiDaemon struct {
 
 	storageTrendMu   sync.Mutex
 	lastStorageTrend time.Time
+
+	statusCache          atomic.Pointer[multiStatusCacheEntry]
+	statusRefreshRunning atomic.Bool
+	statusCacheGen       atomic.Uint64
+	statusRefreshMu      sync.Mutex
+	statusClosed         bool
+	statusRefreshWg      sync.WaitGroup
+	multiStatusFn        func() MultiStatusReport // optional test hook; defaults to m.MultiStatus
+}
+
+type multiStatusCacheEntry struct {
+	report   MultiStatusReport
+	cachedAt time.Time
+	gen      uint64
 }
 
 // NewMulti opens an isolated RW Store and Daemon for every entry in configs.
@@ -850,6 +864,12 @@ func (m *MultiDaemon) Close() error {
 	m.byLower = make(map[string]*MountedRepo)
 	m.aliasToRepos = make(map[string][]*MountedRepo)
 	m.mu.Unlock()
+
+	m.statusRefreshMu.Lock()
+	m.statusClosed = true
+	m.statusRefreshMu.Unlock()
+	m.invalidateStatusCache()
+	m.statusRefreshWg.Wait()
 
 	// Phase 1: signal every mounted repo to cancel simultaneously so sync,
 	// backfill, and watch workers begin draining in parallel.
@@ -1794,6 +1814,7 @@ func (m *MultiDaemon) AddRepoAliases(name string, aliases []string) error {
 	if !changed {
 		return nil
 	}
+	m.invalidateStatusCache()
 
 	cfg := mr.ActiveConfig()
 	canonPath := config.CanonicalPath(cfg.RepoDir)
@@ -2177,6 +2198,7 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	m.byLower[lower] = mr
 	m.registerAliasesLocked(mr)
 	m.mu.Unlock()
+	m.invalidateStatusCache()
 
 	// Persist to repos.toml atomically.
 	if err := m.persistRegistryUpsert(entry); err != nil {
@@ -2286,6 +2308,7 @@ func (m *MultiDaemon) SetRepoPinned(name string, pinned bool) error {
 	m.mu.Lock()
 	mr.Pinned = pinned
 	m.mu.Unlock()
+	m.invalidateStatusCache()
 
 	cfg := mr.ActiveConfig()
 	canonPath := config.CanonicalPath(cfg.RepoDir)
@@ -2329,6 +2352,7 @@ func (m *MultiDaemon) RemoveRepo(_ context.Context, name string, force, deleteDa
 	}
 	m.repos = kept
 	m.mu.Unlock()
+	m.invalidateStatusCache()
 
 	// Cancel the repo's lifecycle context immediately BEFORE waiting for
 	// in-flight sync/backfill/maintenance goroutines to exit so removing a
@@ -2483,6 +2507,78 @@ func ensureGitHubMirrorClone(ctx context.Context, slug, dest string) error {
 	return nil
 }
 
+// invalidateStatusCache clears the cached MultiStatusReport and bumps the
+// generation counter so any in-flight background refresh cannot repopulate a
+// pre-mutation snapshot.
+func (m *MultiDaemon) invalidateStatusCache() {
+	if m == nil {
+		return
+	}
+	m.statusCacheGen.Add(1)
+	m.statusCache.Store(nil)
+}
+
+func (m *MultiDaemon) computeMultiStatus() MultiStatusReport {
+	if m.multiStatusFn != nil {
+		return m.multiStatusFn()
+	}
+	return m.MultiStatus()
+}
+
+func (m *MultiDaemon) refreshStatusCacheSync() MultiStatusReport {
+	gen := m.statusCacheGen.Load()
+	rep := m.computeMultiStatus()
+	if m.statusCacheGen.Load() == gen {
+		m.statusCache.Store(&multiStatusCacheEntry{
+			report:   rep,
+			cachedAt: time.Now(),
+			gen:      gen,
+		})
+	}
+	return rep
+}
+
+// MultiStatusCached returns a cached MultiStatusReport when its age is within
+// maxAge. If the cache is empty or maxAge <= 0, it populates synchronously.
+// If the cached entry has expired, it returns the stale snapshot immediately
+// and triggers at most one background refresh goroutine (stale-while-revalidate).
+func (m *MultiDaemon) MultiStatusCached(maxAge time.Duration) MultiStatusReport {
+	if maxAge <= 0 {
+		return m.refreshStatusCacheSync()
+	}
+	entry := m.statusCache.Load()
+	if entry != nil && entry.gen == m.statusCacheGen.Load() {
+		if time.Since(entry.cachedAt) <= maxAge {
+			return entry.report
+		}
+		if m.statusRefreshRunning.CompareAndSwap(false, true) {
+			m.statusRefreshMu.Lock()
+			if m.statusClosed {
+				m.statusRefreshRunning.Store(false)
+				m.statusRefreshMu.Unlock()
+				return entry.report
+			}
+			m.statusRefreshWg.Add(1)
+			m.statusRefreshMu.Unlock()
+			go func() {
+				defer m.statusRefreshWg.Done()
+				defer m.statusRefreshRunning.Store(false)
+				gen := m.statusCacheGen.Load()
+				rep := m.computeMultiStatus()
+				if m.statusCacheGen.Load() == gen {
+					m.statusCache.Store(&multiStatusCacheEntry{
+						report:   rep,
+						cachedAt: time.Now(),
+						gen:      gen,
+					})
+				}
+			}()
+		}
+		return entry.report
+	}
+	return m.refreshStatusCacheSync()
+}
+
 // MultiStatus builds the unified MultiStatusReport across all mounted repositories.
 func (m *MultiDaemon) MultiStatus() MultiStatusReport {
 	var q24Map map[string]int
@@ -2617,7 +2713,17 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcpHandler)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		st := m.MultiStatus()
+		q := r.URL.Query()
+		fresh := strings.EqualFold(strings.TrimSpace(q.Get("fresh")), "1") ||
+			strings.EqualFold(strings.TrimSpace(q.Get("fresh")), "true") ||
+			strings.EqualFold(strings.TrimSpace(q.Get("refresh")), "1") ||
+			strings.EqualFold(strings.TrimSpace(q.Get("refresh")), "true")
+		var st MultiStatusReport
+		if fresh {
+			st = m.MultiStatus()
+		} else {
+			st = m.MultiStatusCached(5 * time.Second)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = jsoncodec.NewEncoder(w).Encode(map[string]any{
 			"ok":             st.OverallHealth != "error",

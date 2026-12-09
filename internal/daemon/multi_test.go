@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -537,5 +538,240 @@ func TestMultiDaemon_MaintainTraceStoreAndGlobalMemory(t *testing.T) {
 	logMu.Unlock()
 	if strings.Contains(globalLogs, "failed") {
 		t.Fatalf("unexpected error in maintainGlobalMemory logs:\n%s", globalLogs)
+	}
+}
+
+func TestMultiStatusCached_CacheHitAndInvalidation(t *testing.T) {
+	var calls atomic.Int64
+	md := &MultiDaemon{
+		multiStatusFn: func() MultiStatusReport {
+			n := int(calls.Add(1))
+			return MultiStatusReport{
+				MultiRepo:     true,
+				RepoCount:     n,
+				OverallHealth: "green",
+			}
+		},
+	}
+
+	// First call populates synchronously.
+	r1 := md.MultiStatusCached(5 * time.Second)
+	if r1.RepoCount != 1 || calls.Load() != 1 {
+		t.Fatalf("first call: repo_count=%d calls=%d, want 1/1", r1.RepoCount, calls.Load())
+	}
+
+	// Second call within TTL must hit cache without invoking multiStatusFn.
+	r2 := md.MultiStatusCached(5 * time.Second)
+	if r2.RepoCount != 1 || calls.Load() != 1 {
+		t.Fatalf("cache hit: repo_count=%d calls=%d, want 1/1", r2.RepoCount, calls.Load())
+	}
+
+	// Invalidation must force fresh computation on next call.
+	md.invalidateStatusCache()
+	r3 := md.MultiStatusCached(5 * time.Second)
+	if r3.RepoCount != 2 || calls.Load() != 2 {
+		t.Fatalf("post-invalidation: repo_count=%d calls=%d, want 2/2", r3.RepoCount, calls.Load())
+	}
+
+	// maxAge <= 0 bypasses cache and computes fresh status.
+	r4 := md.MultiStatusCached(0)
+	if r4.RepoCount != 3 || calls.Load() != 3 {
+		t.Fatalf("maxAge=0: repo_count=%d calls=%d, want 3/3", r4.RepoCount, calls.Load())
+	}
+}
+
+func TestMultiStatusCached_StaleWhileRevalidate(t *testing.T) {
+	var calls atomic.Int64
+	refreshStarted := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+
+	md := &MultiDaemon{
+		multiStatusFn: func() MultiStatusReport {
+			n := int(calls.Add(1))
+			if n == 2 {
+				close(refreshStarted)
+				<-releaseRefresh
+			}
+			return MultiStatusReport{
+				MultiRepo:     true,
+				RepoCount:     n,
+				OverallHealth: "green",
+			}
+		},
+	}
+
+	// Populate initial cache entry.
+	r1 := md.MultiStatusCached(5 * time.Second)
+	if r1.RepoCount != 1 {
+		t.Fatalf("initial repo_count=%d, want 1", r1.RepoCount)
+	}
+
+	// Backdate cachedAt so the entry is expired.
+	cur := md.statusCache.Load()
+	md.statusCache.Store(&multiStatusCacheEntry{
+		report:   cur.report,
+		cachedAt: time.Now().Add(-10 * time.Second),
+		gen:      cur.gen,
+	})
+
+	// Expired cache must return stale snapshot immediately without blocking
+	// while triggering exactly one background refresh goroutine.
+	start := time.Now()
+	rStale1 := md.MultiStatusCached(5 * time.Second)
+	rStale2 := md.MultiStatusCached(5 * time.Second)
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("SWR call blocked for %v, expected immediate stale return", elapsed)
+	}
+	if rStale1.RepoCount != 1 || rStale2.RepoCount != 1 {
+		t.Fatalf("expected stale repo_count=1, got %d / %d", rStale1.RepoCount, rStale2.RepoCount)
+	}
+
+	select {
+	case <-refreshStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background SWR refresh did not start")
+	}
+
+	// Only one background refresh should have been launched.
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("calls during SWR=%d, want 2", got)
+	}
+
+	close(releaseRefresh)
+
+	// Wait for background refresh to complete and update cache.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if r := md.MultiStatusCached(5 * time.Second); r.RepoCount == 2 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("cache did not update after SWR refresh completed (calls=%d)", calls.Load())
+}
+
+func TestMultiStatusCached_InvalidateDropsInFlightRefresh(t *testing.T) {
+	var calls atomic.Int64
+	refreshStarted := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+
+	md := &MultiDaemon{
+		multiStatusFn: func() MultiStatusReport {
+			n := int(calls.Add(1))
+			if n == 2 {
+				close(refreshStarted)
+				<-releaseRefresh
+			}
+			return MultiStatusReport{
+				MultiRepo:     true,
+				RepoCount:     n,
+				OverallHealth: "green",
+			}
+		},
+	}
+
+	_ = md.MultiStatusCached(5 * time.Second)
+	cur := md.statusCache.Load()
+	md.statusCache.Store(&multiStatusCacheEntry{
+		report:   cur.report,
+		cachedAt: time.Now().Add(-10 * time.Second),
+		gen:      cur.gen,
+	})
+
+	// Trigger background refresh (call #2).
+	_ = md.MultiStatusCached(5 * time.Second)
+	<-refreshStarted
+
+	// Invalidate while call #2 is still in flight.
+	md.invalidateStatusCache()
+	close(releaseRefresh)
+
+	// Wait until background refresh goroutine exits.
+	deadline := time.Now().Add(2 * time.Second)
+	for md.statusRefreshRunning.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if md.statusCache.Load() != nil {
+		t.Fatal("in-flight pre-invalidation refresh should not repopulate invalidated cache")
+	}
+
+	// Next call must compute call #3 synchronously.
+	r := md.MultiStatusCached(5 * time.Second)
+	if r.RepoCount != 3 {
+		t.Fatalf("post-invalidation repo_count=%d, want 3", r.RepoCount)
+	}
+}
+
+func TestMultiStatusCached_CloseWaitsForInFlightAndSuppressesNewSWR(t *testing.T) {
+	var calls atomic.Int64
+	refreshStarted := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+
+	md := &MultiDaemon{
+		multiStatusFn: func() MultiStatusReport {
+			n := int(calls.Add(1))
+			if n == 2 {
+				close(refreshStarted)
+				<-releaseRefresh
+			}
+			return MultiStatusReport{
+				MultiRepo:     true,
+				RepoCount:     n,
+				OverallHealth: "green",
+			}
+		},
+	}
+
+	// Populate initial entry, then expire it so SWR spawns call #2.
+	_ = md.MultiStatusCached(5 * time.Second)
+	cur := md.statusCache.Load()
+	md.statusCache.Store(&multiStatusCacheEntry{
+		report:   cur.report,
+		cachedAt: time.Now().Add(-10 * time.Second),
+		gen:      cur.gen,
+	})
+	_ = md.MultiStatusCached(5 * time.Second)
+	<-refreshStarted
+
+	// Close() must block until in-flight SWR goroutine completes.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- md.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close() returned early while SWR refresh was still in flight (err=%v)", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(releaseRefresh)
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() did not return after in-flight SWR refresh exited")
+	}
+
+	// After Close(), expired cache entries must not spawn new SWR goroutines.
+	md.statusCache.Store(&multiStatusCacheEntry{
+		report:   MultiStatusReport{MultiRepo: true, RepoCount: 99, OverallHealth: "green"},
+		cachedAt: time.Now().Add(-10 * time.Second),
+		gen:      md.statusCacheGen.Load(),
+	})
+	beforeCalls := calls.Load()
+	r := md.MultiStatusCached(5 * time.Second)
+	if r.RepoCount != 99 {
+		t.Fatalf("post-close expired cache returned repo_count=%d, want 99", r.RepoCount)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := calls.Load(); got != beforeCalls {
+		t.Fatalf("expected no new SWR launch after Close(); calls increased from %d to %d", beforeCalls, got)
+	}
+	if md.statusRefreshRunning.Load() {
+		t.Fatal("statusRefreshRunning should be false when SWR launch is suppressed after Close()")
 	}
 }

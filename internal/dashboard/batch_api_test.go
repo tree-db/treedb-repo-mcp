@@ -311,6 +311,9 @@ func TestDashboardHTML_BatchRefreshMarkersAndInvariants(t *testing.T) {
 		`formatBatchTimingSuffix`,
 		`formatBatchTimingTooltip`,
 		`buildSchemaHealthPath(false)`,
+		`buildDashboardPath(true)`,
+		`params.set('compact', '1')`,
+		`data.session_count`,
 		`peer sync: scoped`,
 		`handshake active`,
 		`doc_outlines_count`,
@@ -324,5 +327,103 @@ func TestDashboardHTML_BatchRefreshMarkersAndInvariants(t *testing.T) {
 	}
 	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") || strings.Contains(html, "-webkit-line-clamp") {
 		t.Fatalf("expected zero CSS motion and no -webkit-line-clamp in /dashboard HTML")
+	}
+}
+
+func TestDashboardAPI_CompactMode(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	coordSvc := h.coordService()
+	if coordSvc == nil {
+		t.Fatal("expected coordSvc in test handler")
+	}
+	if _, err := coordSvc.RecordTurn(ctx, coord.TurnInput{
+		AgentID:   "agent-compact-1",
+		SessionID: "sess-compact-1",
+		Repo:      "snissn/treedb-repo-mcp",
+		Status:    "working",
+		Summary:   "Testing compact dashboard payload deduplication with realistic turn text",
+	}); err != nil {
+		t.Fatalf("RecordTurn: %v", err)
+	}
+	if _, err := coordSvc.AcquireLease(ctx, coord.AcquireLeaseInput{
+		AgentID:  "agent-compact-1",
+		Repo:     "snissn/treedb-repo-mcp",
+		Resource: "internal/dashboard/dashboard.go",
+		Summary:  "compact test",
+		TTLSec:   300,
+	}); err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	if _, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "agent-compact-1",
+		ToAgentID:   "*",
+		Repo:        "snissn/treedb-repo-mcp",
+		Body:        "Broadcast message to verify compact mode omits recent_messages and messages_summary",
+	}); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	fullRec := httptest.NewRecorder()
+	h.ServeHTTP(fullRec, httptest.NewRequest(http.MethodGet, "/api/dashboard?window=24h", nil))
+	if fullRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/dashboard: status=%d body=%s", fullRec.Code, fullRec.Body.String())
+	}
+	var fullBody map[string]any
+	if err := json.Unmarshal(fullRec.Body.Bytes(), &fullBody); err != nil {
+		t.Fatalf("unmarshal full dashboard: %v", err)
+	}
+
+	compactRec := httptest.NewRecorder()
+	h.ServeHTTP(compactRec, httptest.NewRequest(http.MethodGet, "/api/dashboard?window=24h&compact=1", nil))
+	if compactRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/dashboard?compact=1: status=%d body=%s", compactRec.Code, compactRec.Body.String())
+	}
+	var compactBody map[string]any
+	if err := json.Unmarshal(compactRec.Body.Bytes(), &compactBody); err != nil {
+		t.Fatalf("unmarshal compact dashboard: %v", err)
+	}
+
+	// Compact response must include compact=true and core summary fields.
+	if compactFlag, ok := compactBody["compact"].(bool); !ok || !compactFlag {
+		t.Fatalf("expected compact=true in compact response, got %#v", compactBody["compact"])
+	}
+	for _, key := range []string{
+		"generated_at", "mode", "active_window", "overall_health", "repo_count",
+		"overview", "repos", "memory_summary", "session_count", "storage_history",
+		"ocr_runtime", "embedding_telemetry", "tool_descriptions",
+	} {
+		if _, ok := compactBody[key]; !ok {
+			t.Fatalf("compact response missing required key %q", key)
+		}
+	}
+	if got, ok := compactBody["session_count"].(float64); !ok || int(got) != 1 {
+		t.Fatalf("compact session_count=%#v, want 1", compactBody["session_count"])
+	}
+
+	// Compact response must omit heavy/duplicate fields already returned by sibling batch endpoints.
+	omittedKeys := []string{
+		"active_agents", "agent_summary", "recent_events", "recent_messages",
+		"messages_summary", "sessions", "recent_turns", "leases",
+		"lease_summary", "storage_hygiene", "storage_warnings",
+	}
+	for _, key := range omittedKeys {
+		if _, present := compactBody[key]; present {
+			t.Fatalf("compact response must omit %q", key)
+		}
+		// Default (non-compact) response must remain 100% unchanged and include all of them.
+		if _, present := fullBody[key]; !present {
+			t.Fatalf("default full response missing expected key %q", key)
+		}
+	}
+	if _, present := fullBody["compact"]; present {
+		t.Fatalf("default full response should not include compact key")
+	}
+
+	if compactRec.Body.Len() >= fullRec.Body.Len() {
+		t.Fatalf("expected compact payload (%d bytes) to be smaller than full payload (%d bytes)",
+			compactRec.Body.Len(), fullRec.Body.Len())
 	}
 }
