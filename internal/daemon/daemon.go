@@ -358,6 +358,62 @@ func (d *Daemon) acquireMaintainSlot(ctx context.Context) (func(), bool) {
 	}
 }
 
+const maintainSyncRetryInterval = 25 * time.Millisecond
+
+// acquireMaintainSlotAndSyncMu acquires the global maintainSem slot (if
+// configured) and d.syncMu in the strict global lock order
+// maintainSem -> syncMu -> stateMu, while never holding maintainSem while
+// waiting on a busy d.syncMu.
+//
+// When tryOnly is true, a busy d.syncMu causes the semaphore slot to be
+// released immediately and returns (nil, false) so periodic maintenance skips
+// the tick without starving other repos. When tryOnly is false, the semaphore
+// slot is released between short retry waits until both locks are acquired or
+// ctx is canceled.
+func (d *Daemon) acquireMaintainSlotAndSyncMu(ctx context.Context, tryOnly bool) (func(), bool) {
+	if d == nil {
+		return nil, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		releaseSlot, ok := d.acquireMaintainSlot(ctx)
+		if !ok {
+			return nil, false
+		}
+		if d.syncMu.TryLock() {
+			return func() {
+				d.syncMu.Unlock()
+				releaseSlot()
+			}, true
+		}
+		releaseSlot()
+		if tryOnly {
+			return nil, false
+		}
+		if timer == nil {
+			timer = time.NewTimer(maintainSyncRetryInterval)
+		} else {
+			timer.Reset(maintainSyncRetryInterval)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-timer.C:
+		}
+	}
+}
+
 func (d *Daemon) runtimeSnapshot() *daemonRuntime {
 	if d == nil {
 		return nil
@@ -883,16 +939,14 @@ func (d *Daemon) triggerSync(ctx context.Context, doRepo, doGitHub, doMaintain, 
 		d.syncMu.Unlock()
 	}
 	if doMaintain {
-		release, ok := d.acquireMaintainSlot(ctx)
+		release, ok := d.acquireMaintainSlotAndSyncMu(ctx, false)
 		if !ok {
 			res.Errors = append(res.Errors, fmt.Sprintf("maintain: %v", ctx.Err()))
 		} else {
-			d.syncMu.Lock()
 			d.stateMu.Lock()
 			gen := d.writeGen
 			d.stateMu.Unlock()
 			mStats, err := d.maintainLocked(ctx, true, true)
-			d.syncMu.Unlock()
 			release()
 			if err != nil {
 				d.stateMu.Lock()
@@ -986,10 +1040,8 @@ func (d *Daemon) RunLexicalFirstSync(ctx context.Context) error {
 	// Seal newly written text-v2 micro_posting_blocks immediately so Block-Max WAND
 	// lexical queries never hit bounded-candidate limits while waiting for GPU backfill.
 	// Store.Maintain skips vector rebuilds while EmbeddingPending(scope) is true.
-	if release, ok := d.acquireMaintainSlot(ctx); ok {
-		d.syncMu.Lock()
+	if release, ok := d.acquireMaintainSlotAndSyncMu(ctx, false); ok {
 		_, mErr := d.maintainLocked(ctx, true, false)
-		d.syncMu.Unlock()
 		release()
 		if mErr != nil && ctx.Err() == nil {
 			d.logf("[daemon] post-lexical-first maintain warning: %v", mErr)
@@ -1049,16 +1101,14 @@ func (d *Daemon) RunEmbeddingBackfill(ctx context.Context, progressFn func(done,
 	}
 	d.syncMu.Unlock()
 
-	release, ok := d.acquireMaintainSlot(ctx)
+	release, ok := d.acquireMaintainSlotAndSyncMu(ctx, false)
 	if !ok {
 		return fmt.Errorf("post-backfill maintain: %w", ctx.Err())
 	}
-	d.syncMu.Lock()
 	d.stateMu.Lock()
 	gen := d.writeGen
 	d.stateMu.Unlock()
 	_, mErr := d.maintainLocked(ctx, true, true)
-	d.syncMu.Unlock()
 	release()
 	if mErr != nil {
 		return fmt.Errorf("post-backfill maintain: %w", mErr)
@@ -1492,15 +1542,12 @@ func (d *Daemon) runMaintenance(ctx context.Context) {
 			return
 		}
 	}
-	release, ok := d.acquireMaintainSlot(ctx)
+	release, ok := d.acquireMaintainSlotAndSyncMu(ctx, true)
 	if !ok {
 		return
 	}
-	defer release()
-
-	d.syncMu.Lock()
 	mStats, err := d.maintainLocked(ctx, false, true)
-	d.syncMu.Unlock()
+	release()
 	if err != nil {
 		d.stateMu.Lock()
 		d.storageGen++
