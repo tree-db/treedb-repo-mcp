@@ -1037,6 +1037,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			if err != nil {
 				return errToolResult(err.Error())
 			}
+			var res toolCallResult
 			if rec.Status == "working" && strings.TrimSpace(rec.Summary) != "" && strings.TrimSpace(rec.Repo) != "" {
 				if overlaps := s.detectSemanticOverlaps(ctx, semanticOverlapRequest{
 					Repo:           rec.Repo,
@@ -1045,13 +1046,21 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 					ExcludeTaskRef: rec.TaskRef,
 					QueryText:      buildSemanticOverlapQueryText(rec.Summary, rec.TaskRef, ""),
 				}); len(overlaps) > 0 {
-					return jsonToolResultWithSemanticOverlaps(telemetryTurnWithOverlaps{
+					res = jsonToolResultWithSemanticOverlaps(telemetryTurnWithOverlaps{
 						TurnRecord:       rec,
 						SemanticOverlaps: overlaps,
 					}, overlaps)
 				}
 			}
-			return jsonToolResult(rec)
+			if len(res.Content) == 0 {
+				res = jsonToolResult(rec)
+			}
+			if rec.Status == "working" && !strings.EqualFold(strings.TrimSpace(input.Status), "offline") {
+				if coordSvc, cErr := s.activeCoord(); cErr == nil && coordSvc != nil {
+					appendWatcherOfflineNudgeIfNeeded(&res, coordSvc, rec.AgentID, rec.SessionID)
+				}
+			}
+			return res
 		}
 		coordSvc, err := s.activeCoord()
 		if err != nil {
@@ -1079,6 +1088,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if err != nil {
 			return errToolResult(err.Error())
 		}
+		var res toolCallResult
 		if rec.Status == "working" && strings.TrimSpace(rec.Summary) != "" && strings.TrimSpace(rec.Repo) != "" {
 			if overlaps := s.detectSemanticOverlaps(ctx, semanticOverlapRequest{
 				Repo:           rec.Repo,
@@ -1087,13 +1097,19 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 				ExcludeTaskRef: rec.TaskRef,
 				QueryText:      buildSemanticOverlapQueryText(rec.Summary, rec.TaskRef, ""),
 			}); len(overlaps) > 0 {
-				return jsonToolResultWithSemanticOverlaps(coordTurnWithOverlaps{
+				res = jsonToolResultWithSemanticOverlaps(coordTurnWithOverlaps{
 					TurnRecord:       rec,
 					SemanticOverlaps: overlaps,
 				}, overlaps)
 			}
 		}
-		return jsonToolResult(rec)
+		if len(res.Content) == 0 {
+			res = jsonToolResult(rec)
+		}
+		if rec.Status == "working" && !strings.EqualFold(strings.TrimSpace(input.Status), "offline") {
+			appendWatcherOfflineNudgeIfNeeded(&res, coordSvc, rec.AgentID, rec.SessionID)
+		}
+		return res
 
 	case "agent_activity":
 		var params agentActivityParams
@@ -3757,20 +3773,20 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":       map[string]any{"type": "string", "enum": []string{"acquire", "heartbeat", "release", "override", "inspect", "list", "check_paths"}},
-					"resource":     map[string]any{"type": "string", "description": "Canonical key e.g. \"snissn/gomap#PR-3848\" (optional for heartbeat/release/inspect with lease_id)."},
-					"repo":         map[string]any{"type": "string"},
-					"agent_id":     map[string]any{"type": "string"},
-					"session_id":   map[string]any{"type": "string"},
-					"host":         map[string]any{"type": "string"},
-					"lease_id":     map[string]any{"type": "string"},
-					"branch":       map[string]any{"type": "string"},
-					"task_ref":     map[string]any{"type": "string"},
-					"summary":      map[string]any{"type": "string"},
-					"owned_paths":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"ttl_sec":      map[string]any{"type": "integer"},
-					"reason":       map[string]any{"type": "string"},
-					"head_sha":     map[string]any{"type": "string"},
+					"action":        map[string]any{"type": "string", "enum": []string{"acquire", "heartbeat", "release", "override", "inspect", "list", "check_paths"}},
+					"resource":      map[string]any{"type": "string", "description": "Canonical key e.g. \"snissn/gomap#PR-3848\" (optional for heartbeat/release/inspect with lease_id)."},
+					"repo":          map[string]any{"type": "string"},
+					"agent_id":      map[string]any{"type": "string"},
+					"session_id":    map[string]any{"type": "string"},
+					"host":          map[string]any{"type": "string"},
+					"lease_id":      map[string]any{"type": "string"},
+					"branch":        map[string]any{"type": "string"},
+					"task_ref":      map[string]any{"type": "string"},
+					"summary":       map[string]any{"type": "string"},
+					"owned_paths":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"ttl_sec":       map[string]any{"type": "integer"},
+					"reason":        map[string]any{"type": "string"},
+					"head_sha":      map[string]any{"type": "string"},
 					"force":         map[string]any{"type": "boolean"},
 					"release_only":  map[string]any{"type": "boolean"},
 					"include_stale": map[string]any{"type": "boolean", "description": "Include expired stale leases in action=list results (default false; stale_count is always returned)."},

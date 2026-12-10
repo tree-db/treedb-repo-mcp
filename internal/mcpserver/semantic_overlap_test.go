@@ -573,7 +573,7 @@ func TestSemanticOverlapAgentLeaseAndRegisterTurnStandalone(t *testing.T) {
 	if isErr {
 		t.Fatalf("standalone register_turn(working) failed: %+v", turnWorkOut)
 	}
-	if len(turnWorkOut) != 2 || !strings.Contains(turnWorkOut[1].Text, "[TREEDB SEMANTIC OVERLAP:") {
+	if len(turnWorkOut) < 2 || !strings.Contains(turnWorkOut[1].Text, "[TREEDB SEMANTIC OVERLAP:") {
 		t.Fatalf("expected overlap notice on standalone register_turn(working), got %+v", turnWorkOut)
 	}
 	var turnWorkRec struct {
@@ -602,7 +602,7 @@ func TestSemanticOverlapAgentLeaseAndRegisterTurnStandalone(t *testing.T) {
 	if isErr {
 		t.Fatalf("standalone register_turn(default status) failed: %+v", turnDefaultOut)
 	}
-	if len(turnDefaultOut) != 2 || !strings.Contains(turnDefaultOut[1].Text, "[TREEDB SEMANTIC OVERLAP:") {
+	if len(turnDefaultOut) < 2 || !strings.Contains(turnDefaultOut[1].Text, "[TREEDB SEMANTIC OVERLAP:") {
 		t.Fatalf("expected overlap notice on standalone register_turn(default status), got %+v", turnDefaultOut)
 	}
 
@@ -810,7 +810,7 @@ func TestSemanticOverlapMultiRepoControlStoreAndCrossRepoIsolation(t *testing.T)
 	if isErr {
 		t.Fatalf("ControlStore register_turn(working) failed: %+v", out)
 	}
-	if len(out) != 2 || !strings.Contains(out[1].Text, "[TREEDB SEMANTIC OVERLAP:") {
+	if len(out) < 2 || !strings.Contains(out[1].Text, "[TREEDB SEMANTIC OVERLAP:") {
 		t.Fatalf("expected overlap notice on ControlStore register_turn(working), got %+v", out)
 	}
 	var turnRes struct {
@@ -1091,7 +1091,12 @@ func TestSemanticOverlapFailsOpenWhileEmbedQuerySlotContended(t *testing.T) {
 	if isErr {
 		t.Fatalf("register_turn failed while EmbedQuery held slot: %+v", turnOut)
 	}
-	if len(turnOut) != 1 || strings.Contains(turnOut[0].Text, "semantic_overlaps") {
+	for _, blk := range turnOut {
+		if strings.Contains(blk.Text, "[TREEDB SEMANTIC OVERLAP:") {
+			t.Fatalf("expected clean fail-open turn result while slot contended, got %+v", turnOut)
+		}
+	}
+	if len(turnOut) == 0 || strings.Contains(turnOut[0].Text, "semantic_overlaps") {
 		t.Fatalf("expected clean fail-open turn result while slot contended, got %+v", turnOut)
 	}
 	if elapsedTurn > 1500*time.Millisecond {

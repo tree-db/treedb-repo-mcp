@@ -62,6 +62,9 @@ func isGeneratedHookAgentID(agentID, sessionID string) bool {
 	if aid == "" {
 		return true
 	}
+	if sid != "" && aid == sid {
+		return true
+	}
 	// Strip non-alnum from sid prefix (8 chars) to match agy-<sid8>, agy-<repo>-<sid8>, codex-<sid8>, etc.
 	var sb strings.Builder
 	for _, r := range sid {
@@ -272,6 +275,9 @@ func coalesceAgentsBySession(byAgent map[string]*AgentSummary) []*AgentSummary {
 
 			if m.PushConnected {
 				merged.PushConnected = true
+			}
+			if m.WatchConnected {
+				merged.WatchConnected = true
 			}
 			merged.PushStreams += m.PushStreams
 			for _, tr := range m.PushTransports {

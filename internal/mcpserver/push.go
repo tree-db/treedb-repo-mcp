@@ -438,6 +438,32 @@ func (s *Server) attachPiggybackMessages(ctx context.Context, toolName string, a
 	})
 }
 
+func formatWatcherOfflineNudge(agentID, sessionID string) string {
+	aid := strings.TrimSpace(agentID)
+	sid := strings.TrimSpace(sessionID)
+	if sid != "" && !strings.HasPrefix(strings.ToLower(sid), "mcp_") {
+		return fmt.Sprintf("[WATCHER OFFLINE: arm watch_messages.py --agent-id %s --session-id %s --once --no-replay with IsDaemon=true]", aid, sid)
+	}
+	return fmt.Sprintf("[WATCHER OFFLINE: arm watch_messages.py --agent-id %s --once --no-replay with IsDaemon=true]", aid)
+}
+
+func appendWatcherOfflineNudgeIfNeeded(res *toolCallResult, coordSvc *coord.Service, agentID, sessionID string) {
+	if res == nil || res.IsError || coordSvc == nil {
+		return
+	}
+	aid := strings.TrimSpace(agentID)
+	if aid == "" {
+		return
+	}
+	if coordSvc.HasActiveWatchSubscriber(aid, sessionID) {
+		return
+	}
+	res.Content = append(res.Content, toolContent{
+		Type: "text",
+		Text: formatWatcherOfflineNudge(aid, sessionID),
+	})
+}
+
 func formatPiggybackPush(agentID string, msgs []coord.MessageRecord) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[TREEDB PUSH: %d new message(s) for %s]\n", len(msgs), agentID)

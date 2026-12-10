@@ -174,6 +174,7 @@ type AgentSummary struct {
 	HasFollowUps            bool           `json:"has_follow_ups"`
 	LastTool                string         `json:"last_tool,omitempty"`
 	PushConnected           bool           `json:"push_connected"`
+	WatchConnected          bool           `json:"watch_connected"`
 	PushStreams             int            `json:"push_streams"`
 	PushTransports          []string       `json:"push_transports,omitempty"`
 	DeliveryChannel         string         `json:"delivery_channel"` // live_push | piggyback | inbox_only
@@ -212,28 +213,29 @@ type AgentSummary struct {
 
 // AgentListSummary aggregates top-level active/inactive agent counts for KPI cards.
 type AgentListSummary struct {
-	OnlineCount        int     `json:"online_count"`
-	PushConnectedCount int     `json:"push_connected_count"`
-	ActiveCount        int     `json:"active_count"`
-	ActiveTotalCount   int     `json:"active_total_count"`
-	InactiveCount      int     `json:"inactive_count"`
-	IdleCount          int     `json:"idle_count"`
-	StaleCount         int     `json:"stale_count"`
-	TotalCount         int     `json:"total_count"`
-	WorkingCount       int     `json:"working_count,omitempty"`
-	BlockedCount       int     `json:"blocked_count,omitempty"`
-	DoneCount          int     `json:"done_count,omitempty"`
-	FollowUpsCount     int     `json:"follow_ups_count,omitempty"`
-	TokenInputTotal    int64   `json:"token_input_total,omitempty"`
-	TokenUncachedInput int64   `json:"token_uncached_input,omitempty"`
-	TokenCacheRead     int64   `json:"token_cache_read,omitempty"`
-	TokenCacheWrite    int64   `json:"token_cache_write,omitempty"`
-	TokenOutputTotal   int64   `json:"token_output_total,omitempty"`
-	TokenTotal         int64   `json:"token_total,omitempty"`
-	TokenCacheHitPct   float64 `json:"token_cache_hit_pct,omitempty"`
-	LLMCalls           int64   `json:"llm_calls,omitempty"`
-	LLMCacheHits       int64   `json:"llm_cache_hits,omitempty"`
-	LLMCacheHitPct     float64 `json:"llm_cache_hit_pct,omitempty"`
+	OnlineCount         int     `json:"online_count"`
+	PushConnectedCount  int     `json:"push_connected_count"`
+	WatchConnectedCount int     `json:"watch_connected_count,omitempty"`
+	ActiveCount         int     `json:"active_count"`
+	ActiveTotalCount    int     `json:"active_total_count"`
+	InactiveCount       int     `json:"inactive_count"`
+	IdleCount           int     `json:"idle_count"`
+	StaleCount          int     `json:"stale_count"`
+	TotalCount          int     `json:"total_count"`
+	WorkingCount        int     `json:"working_count,omitempty"`
+	BlockedCount        int     `json:"blocked_count,omitempty"`
+	DoneCount           int     `json:"done_count,omitempty"`
+	FollowUpsCount      int     `json:"follow_ups_count,omitempty"`
+	TokenInputTotal     int64   `json:"token_input_total,omitempty"`
+	TokenUncachedInput  int64   `json:"token_uncached_input,omitempty"`
+	TokenCacheRead      int64   `json:"token_cache_read,omitempty"`
+	TokenCacheWrite     int64   `json:"token_cache_write,omitempty"`
+	TokenOutputTotal    int64   `json:"token_output_total,omitempty"`
+	TokenTotal          int64   `json:"token_total,omitempty"`
+	TokenCacheHitPct    float64 `json:"token_cache_hit_pct,omitempty"`
+	LLMCalls            int64   `json:"llm_calls,omitempty"`
+	LLMCacheHits        int64   `json:"llm_cache_hits,omitempty"`
+	LLMCacheHitPct      float64 `json:"llm_cache_hit_pct,omitempty"`
 }
 
 // PushSubscription represents one low-resource live message push stream
@@ -1100,6 +1102,53 @@ func (b *pushBroker) SessionStreamCount(mcpSessionLower string) int {
 	return len(b.bySession[key])
 }
 
+// HasActiveWatch reports whether at least one live active-consumer push
+// subscription (watch, sse, longpoll — NOT passive mcp-sse) is connected for
+// agentLower, any alias in aliases, or sessionLower.
+func (b *pushBroker) HasActiveWatch(agentLower, sessionLower string, aliases map[string]struct{}) bool {
+	if b == nil {
+		return false
+	}
+	agentLow := strings.ToLower(strings.TrimSpace(agentLower))
+	sessLow := strings.ToLower(strings.TrimSpace(sessionLower))
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return false
+	}
+	hasWatchIn := func(subs map[uint64]*PushSubscription) bool {
+		for _, sub := range subs {
+			if sub != nil && transportSuppressesPiggyback(sub.Transport) {
+				return true
+			}
+		}
+		return false
+	}
+	if agentLow != "" && hasWatchIn(b.byAgent[agentLow]) {
+		return true
+	}
+	for al := range aliases {
+		alLow := strings.ToLower(strings.TrimSpace(al))
+		if alLow != "" && hasWatchIn(b.byAgent[alLow]) {
+			return true
+		}
+	}
+	if sessLow != "" {
+		if hasWatchIn(b.bySession[sessLow]) || hasWatchIn(b.byAgent[sessLow]) {
+			return true
+		}
+		for _, subs := range b.byAgent {
+			for _, sub := range subs {
+				if sub != nil && transportSuppressesPiggyback(sub.Transport) &&
+					strings.ToLower(strings.TrimSpace(sub.SessionID)) == sessLow {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (b *pushBroker) Snapshot() map[string]brokerAgentSnapshot {
 	out := make(map[string]brokerAgentSnapshot)
 	if b == nil {
@@ -1459,6 +1508,28 @@ func (s *Service) HasSessionPush(sessionID string) bool {
 		return false
 	}
 	return s.broker.SessionStreamCount(sessionID) > 0
+}
+
+// HasActiveWatchSubscriber reports whether at least one live active-consumer
+// push subscription (watch, sse, longpoll — NOT passive mcp-sse) is connected
+// for agentID, sessionID, or any canonical session alias.
+func (s *Service) HasActiveWatchSubscriber(agentID, sessionID string) bool {
+	if s == nil || s.broker == nil {
+		return false
+	}
+	agentLow := strings.ToLower(strings.TrimSpace(agentID))
+	sessLow := strings.ToLower(strings.TrimSpace(sessionID))
+	if agentLow == "" && sessLow == "" {
+		return false
+	}
+	s.mu.RLock()
+	canonSess, aliases := s.resolveSessionIdentityLocked(agentID, sessionID)
+	s.mu.RUnlock()
+	effSess := canonSess
+	if effSess == "" {
+		effSess = sessLow
+	}
+	return s.broker.HasActiveWatch(agentLow, effSess, aliases)
 }
 
 // SubscriptionMatchesBindGen reports whether the live push subscription subID
@@ -2813,6 +2884,12 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		a.PushConnected = true
 		a.PushStreams = snap.Streams
 		a.PushTransports = snap.Transports
+		for _, tr := range snap.Transports {
+			if transportSuppressesPiggyback(tr) {
+				a.WatchConnected = true
+				break
+			}
+		}
 		if a.SessionID == "" && snap.SessionID != "" {
 			a.SessionID = snap.SessionID
 		}
@@ -3109,6 +3186,9 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		summary.LLMCacheHits += a.LLMCacheHits
 		if a.PushConnected {
 			summary.PushConnectedCount++
+		}
+		if a.IsActive && a.WatchConnected {
+			summary.WatchConnectedCount++
 		}
 		if a.IsActive {
 			summary.ActiveTotalCount++

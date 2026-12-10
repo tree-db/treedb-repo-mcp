@@ -416,3 +416,148 @@ func TestDashboardAgentLanesAndFollowUps(t *testing.T) {
 		t.Fatalf("unexpected done agent in /api/dashboard: %+v", d)
 	}
 }
+
+func TestMessageStreamSessionIDOnlyAndAliasDelivery(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "mem-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	h := NewStandalone(memory.NewService(st), coordSvc)
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	// 1. Omitting both agent_id and session_id returns 400.
+	badResp, err := http.Get(ts.URL + "/api/messages/stream")
+	if err != nil {
+		t.Fatalf("GET /api/messages/stream (no identity): %v", err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 without agent_id or session_id, got %d", badResp.StatusCode)
+	}
+
+	// 2. Connect with session_id only (omitting agent_id) and transport=watch.
+	const sessID = "bbbbbbbb-1111-2222-3333-444444444444"
+	sseCtx, cancelSSE := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/messages/stream?session_id="+sessID+"&transport=watch", nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /api/messages/stream?session_id=...: %v", err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for session_id-only stream, got %d", sseResp.StatusCode)
+	}
+	if ct := sseResp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("expected text/event-stream, got %q", ct)
+	}
+
+	connectedCh := make(chan struct{}, 1)
+	msgCh := make(chan coord.MessageRecord, 2)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		var eventType string
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "event: ") {
+				eventType = strings.TrimPrefix(line, "event: ")
+			} else if strings.HasPrefix(line, "data: ") {
+				data := strings.TrimPrefix(line, "data: ")
+				if eventType == "connected" {
+					select {
+					case connectedCh <- struct{}{}:
+					default:
+					}
+				} else if eventType == "message" {
+					var m coord.MessageRecord
+					if json.Unmarshal([]byte(data), &m) == nil {
+						msgCh <- m
+					}
+				}
+			}
+		}
+	}()
+
+	select {
+	case <-connectedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for connected event on session_id-only stream")
+	}
+
+	// 3. Register two aliases under the same session_id (simulating agent_id rename across sprints).
+	ctx := context.Background()
+	if _, err := coordSvc.TouchPresence(ctx, coord.TouchPresenceInput{
+		AgentID:   "agy-sprint-old",
+		SessionID: sessID,
+		Repo:      "snissn/gomap",
+		Status:    "working",
+	}); err != nil {
+		t.Fatalf("TouchPresence(old): %v", err)
+	}
+	if _, err := coordSvc.TouchPresence(ctx, coord.TouchPresenceInput{
+		AgentID:   "agy-sprint-new",
+		SessionID: sessID,
+		Repo:      "snissn/gomap",
+		Status:    "working",
+	}); err != nil {
+		t.Fatalf("TouchPresence(new): %v", err)
+	}
+
+	if !coordSvc.HasActiveWatchSubscriber("agy-sprint-new", "") {
+		t.Fatalf("expected HasActiveWatchSubscriber=true for alias agy-sprint-new sharing session_id")
+	}
+
+	// Verify /api/agents reports watch_connected=true and watch_connected_count=1.
+	agResp, err := http.Get(ts.URL + "/api/agents")
+	if err != nil {
+		t.Fatalf("GET /api/agents: %v", err)
+	}
+	defer agResp.Body.Close()
+	var agPayload struct {
+		Agents  []coord.AgentSummary   `json:"agents"`
+		Summary coord.AgentListSummary `json:"summary"`
+	}
+	if err := json.NewDecoder(agResp.Body).Decode(&agPayload); err != nil {
+		t.Fatalf("decode /api/agents: %v", err)
+	}
+	if agPayload.Summary.WatchConnectedCount != 1 {
+		t.Fatalf("expected watch_connected_count=1, got %+v", agPayload.Summary)
+	}
+	if len(agPayload.Agents) != 1 || !agPayload.Agents[0].WatchConnected || agPayload.Agents[0].AgentID == sessID {
+		t.Fatalf("expected 1 coalesced friendly agent with watch_connected=true, got %+v", agPayload.Agents)
+	}
+
+	// 4. Send a direct message to the renamed alias and verify live delivery on the session_id stream.
+	sent, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "agy-sprint-new",
+		Repo:        "snissn/gomap",
+		Priority:    "urgent",
+		Body:        "Ping after rename",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage to alias: %v", err)
+	}
+	select {
+	case got := <-msgCh:
+		if got.ID != sent.ID || got.Body != "Ping after rename" {
+			t.Fatalf("unexpected SSE message: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for live delivery to alias on session_id-only stream")
+	}
+}

@@ -1084,3 +1084,101 @@ func TestCoalesceAgentsBySession_PreservesTokenUncachedInput(t *testing.T) {
 			got.TokenInputTotal, got.TokenUncachedInput, got.TokenCacheRead, got.TokenTotal, got.TokenCacheHitPct)
 	}
 }
+
+func TestWatchConnectedLivenessCoalescingAndAliasDelivery(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+
+	ctx := context.Background()
+
+	// 1. Passive mcp-sse stream does NOT count as an active watch subscriber.
+	_, unsubPassive, err := svc.SubscribeSessionMessages("mcp-sess-passive", "agent-passive", "mcp-sse", "sess-passive-0001", "host185", "snissn/gomap")
+	if err != nil {
+		t.Fatalf("SubscribeSessionMessages(mcp-sse): %v", err)
+	}
+	defer unsubPassive()
+
+	if svc.HasActiveWatchSubscriber("agent-passive", "sess-passive-0001") {
+		t.Fatalf("expected HasActiveWatchSubscriber=false for passive mcp-sse only")
+	}
+
+	agents, sum := svc.ListActiveAgents(ctx, ActiveAgentsOptions{})
+	if sum.PushConnectedCount != 1 || sum.WatchConnectedCount != 0 {
+		t.Fatalf("expected push_connected_count=1 watch_connected_count=0, got %+v", sum)
+	}
+	if len(agents) != 1 || !agents[0].PushConnected || agents[0].WatchConnected {
+		t.Fatalf("expected agent-passive PushConnected=true WatchConnected=false, got %+v", agents)
+	}
+
+	// 2. Active watch subscriber on canonical session + renamed alias under same session.
+	const canonSess = "aaaaaaaa-1111-2222-3333-444444444444"
+	subWatch, unsubWatch, err := svc.SubscribeMessages("agent-watch-v1", "watch", canonSess, "host185", "snissn/gomap")
+	if err != nil {
+		t.Fatalf("SubscribeMessages(watch): %v", err)
+	}
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "agent-watch-v2",
+		SessionID: canonSess,
+		Host:      "host185",
+		Repo:      "snissn/gomap",
+		Status:    "working",
+		Summary:   "Renamed after compaction",
+	}); err != nil {
+		t.Fatalf("TouchPresence(alias): %v", err)
+	}
+
+	if !svc.HasActiveWatchSubscriber("agent-watch-v1", "") {
+		t.Fatalf("expected HasActiveWatchSubscriber=true for agent-watch-v1")
+	}
+	if !svc.HasActiveWatchSubscriber("agent-watch-v2", "") {
+		t.Fatalf("expected HasActiveWatchSubscriber=true for renamed alias agent-watch-v2 via canonical session")
+	}
+	if !svc.HasActiveWatchSubscriber("agent-watch-v3", canonSess) {
+		t.Fatalf("expected HasActiveWatchSubscriber=true when canonical session matches directly")
+	}
+
+	agents, sum = svc.ListActiveAgents(ctx, ActiveAgentsOptions{})
+	if sum.PushConnectedCount != 2 || sum.WatchConnectedCount != 1 {
+		t.Fatalf("expected push_connected_count=2 watch_connected_count=1, got %+v", sum)
+	}
+	var foundWatch *AgentSummary
+	for i := range agents {
+		if agents[i].SessionID == canonSess {
+			foundWatch = &agents[i]
+			break
+		}
+	}
+	if foundWatch == nil {
+		t.Fatalf("missing coalesced watch agent in ListActiveAgents: %+v", agents)
+	}
+	if !foundWatch.PushConnected || !foundWatch.WatchConnected {
+		t.Fatalf("expected coalesced watch agent PushConnected=true WatchConnected=true, got %+v", *foundWatch)
+	}
+
+	// 3. Direct message addressed to renamed alias agent-watch-v2 is delivered live to agent-watch-v1 stream.
+	msg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "agent-watch-v2",
+		Repo:        "snissn/gomap",
+		Priority:    "high",
+		Body:        "Deliver across agent_id rename",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage to renamed alias: %v", err)
+	}
+	select {
+	case got := <-subWatch.Ch:
+		if got.ID != msg.ID || got.Body != msg.Body {
+			t.Fatalf("unexpected delivered message: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for alias-routed live delivery across agent_id rename")
+	}
+
+	// 4. Disconnecting the watch stream clears HasActiveWatchSubscriber.
+	unsubWatch()
+	if svc.HasActiveWatchSubscriber("agent-watch-v2", canonSess) {
+		t.Fatalf("expected HasActiveWatchSubscriber=false after unsubWatch")
+	}
+}

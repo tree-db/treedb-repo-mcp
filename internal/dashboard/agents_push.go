@@ -146,8 +146,15 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 	if agentID == "" {
 		agentID = strings.TrimSpace(r.Header.Get("X-Agent-Id"))
 	}
+	sessionID := strings.TrimSpace(q.Get("session_id"))
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.Header.Get("X-Session-Id"))
+	}
+	if agentID == "" && sessionID != "" {
+		agentID = sessionID
+	}
 	if agentID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "agent_id query param or X-Agent-Id header is required"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "agent_id or session_id query param (or X-Agent-Id / X-Session-Id header) is required"})
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -160,10 +167,6 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 	host := strings.TrimSpace(q.Get("host"))
 	if host == "" {
 		host = strings.TrimSpace(r.Header.Get("X-Agent-Host"))
-	}
-	sessionID := strings.TrimSpace(q.Get("session_id"))
-	if sessionID == "" {
-		sessionID = strings.TrimSpace(r.Header.Get("X-Session-Id"))
 	}
 	transport := strings.TrimSpace(q.Get("transport"))
 	if transport == "" {

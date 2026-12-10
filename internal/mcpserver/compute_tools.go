@@ -465,7 +465,11 @@ func (s *Server) handleComputeLeaseTool(ctx context.Context, args []byte) toolCa
 		if err != nil {
 			return errToolResult(err.Error())
 		}
-		return jsonToolResult(res)
+		out := jsonToolResult(res)
+		if res.Queued {
+			appendWatcherOfflineNudgeIfNeeded(&out, coordSvc, aid, sid)
+		}
+		return out
 	case "accept":
 		res, err := coordSvc.AcceptComputeLease(ctx, coord.ComputeAcceptInput{
 			LeaseID:   params.LeaseID,

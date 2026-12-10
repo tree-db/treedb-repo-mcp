@@ -3579,7 +3579,14 @@ function renderAgentCard(a, kids, showRepoLabel) {
       metaBits.push(`<span data-badge="peer-unread">${a.unread_count} unread</span>`);
     }
   }
-  if (a.push_connected) metaBits.push(`<span><span class="sdot ok"></span>live</span>`);
+  if (a.watch_connected) {
+    metaBits.push(`<span class="badge b-green" data-badge="watcher-status" title="Active watcher stream connected (${esc((a.push_transports || ['watch']).join('+'))})"><span class="sdot ok"></span>watch</span>`);
+  } else if (a.is_active) {
+    if (a.push_connected) metaBits.push(`<span><span class="sdot ok"></span>live</span>`);
+    metaBits.push(`<span class="badge b-gray" data-badge="watcher-status" title="No active watch_messages.py / SSE / long-poll watcher connected">no watcher</span>`);
+  } else if (a.push_connected) {
+    metaBits.push(`<span><span class="sdot ok"></span>live</span>`);
+  }
   if (parsedSummary && parsedSummary.hasNonOverlap) {
     metaBits.push(`<span data-badge="peer-sync"><span class="sdot ok"></span>peer sync: scoped</span>`);
   } else if (parsedSummary && parsedSummary.structured) {
