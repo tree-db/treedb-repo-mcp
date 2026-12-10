@@ -915,7 +915,39 @@ func (s *Service) loadComputeLeasesLocked(now time.Time) []ComputeLeaseRecord {
 	return leases
 }
 
+func exclusiveWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRecord) *ComputeWaiterRecord {
+	if !h.AllowExclusive || h.Status != "active" {
+		return nil
+	}
+	for i := range waiters {
+		w := waiters[i]
+		if !w.Exclusive {
+			continue
+		}
+		if !hasAllTags(h.Tags, w.RequireTags) {
+			continue
+		}
+		if h.MemTotalGB > 0 && w.EstMemGB > 0 && h.MemTotalGB < h.MemReserveGB+w.EstMemGB {
+			continue
+		}
+		if wh := normalizeHostID(w.HostID); wh != "" {
+			if wh == h.HostID {
+				return &w
+			}
+			continue
+		}
+		if h.Kind != "cloud" || w.AllowCloud || len(w.RequireTags) > 0 {
+			return &w
+		}
+	}
+	return nil
+}
+
 func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []ComputeHostStatus {
+	return s.evaluateHostsWithWaitersLocked(req, now, s.loadComputeWaitersLocked(now))
+}
+
+func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now time.Time, waitersAhead []ComputeWaiterRecord) []ComputeHostStatus {
 	nowUnix := now.Unix()
 	hosts := s.loadComputeHostsLocked()
 	leases := s.loadComputeLeasesLocked(now)
@@ -1046,6 +1078,11 @@ func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []
 			st.EffectiveState = "ready"
 		}
 
+		var blockingExcl *ComputeWaiterRecord
+		if !reqExclusive && !req.Force {
+			blockingExcl = exclusiveWaiterBlockingHost(waitersAhead, h)
+		}
+
 		// Check eligibility for this request.
 		st.Eligible = true
 		switch {
@@ -1080,6 +1117,9 @@ func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []
 		case h.ExclusiveOnly && !reqExclusive && !req.Force:
 			st.Eligible = false
 			st.SkipReason = "host is exclusive_only (e.g. isolated benchmark box)"
+		case blockingExcl != nil:
+			st.Eligible = false
+			st.SkipReason = fmt.Sprintf("draining for queued exclusive waiter %s", blockingExcl.AgentID)
 		case !reqExclusive && st.UsedSlots+reqSlots > h.MaxSlots && !req.Force:
 			st.Eligible = false
 			st.SkipReason = fmt.Sprintf("insufficient slots (%d/%d used, need %d)", st.UsedSlots, h.MaxSlots, reqSlots)
@@ -1151,7 +1191,7 @@ func (s *Service) ListComputeHosts(_ context.Context) ([]ComputeHostStatus, erro
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.evaluateHostsLocked(ComputeAcquireInput{AllowCloud: true}, s.nowFn()), nil
+	return s.evaluateHostsWithWaitersLocked(ComputeAcquireInput{AllowCloud: true}, s.nowFn(), nil), nil
 }
 
 // ComputePoolSnapshot returns the full compute pool summary for /api/compute and /dashboard.
@@ -1161,7 +1201,7 @@ func (s *Service) ComputePoolSnapshot(_ context.Context) (ComputePoolSnapshot, e
 	}
 	now := s.nowFn()
 	s.mu.RLock()
-	hosts := s.evaluateHostsLocked(ComputeAcquireInput{AllowCloud: true}, now)
+	hosts := s.evaluateHostsWithWaitersLocked(ComputeAcquireInput{AllowCloud: true}, now, nil)
 	waitlist := s.loadComputeWaitersLocked(now)
 	s.mu.RUnlock()
 

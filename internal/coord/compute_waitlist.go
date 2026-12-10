@@ -513,6 +513,7 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool
 
 	// 3. Scan active FIFO waitlist and offer eligible hosts.
 	waiters := s.loadComputeWaitersLocked(now)
+	var waitersAhead []ComputeWaiterRecord
 	for _, w := range waiters {
 		if _, skip := justRequeued[w.WaiterID]; skip {
 			continue
@@ -534,9 +535,10 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool
 			RequireTags: w.RequireTags,
 			TTLSec:      w.TTLSec,
 		}
-		candidates := s.evaluateHostsLocked(req, now)
+		candidates := s.evaluateHostsWithWaitersLocked(req, now, waitersAhead)
 		chosen := pickBestCandidate(candidates, normalizeHostID(w.HostID))
 		if chosen == nil {
+			waitersAhead = append(waitersAhead, w)
 			continue
 		}
 
@@ -577,9 +579,11 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool
 		}
 		raw, err := jsoncodec.Marshal(rec)
 		if err != nil {
+			waitersAhead = append(waitersAhead, w)
 			continue
 		}
 		if err := s.putDoc(s.computeLeaseCol, []byte(rec.LeaseID), raw); err != nil {
+			waitersAhead = append(waitersAhead, w)
 			continue
 		}
 		_, _ = s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID))
@@ -826,7 +830,7 @@ func (s *Service) DeclineComputeLease(ctx context.Context, in ComputeDeclineInpu
 }
 
 // CancelComputeWait removes a specific waiter_id (or all waiters for agent_id if waiter_id is empty).
-func (s *Service) CancelComputeWait(_ context.Context, in ComputeCancelWaitInput) (ComputeLeaseResult, error) {
+func (s *Service) CancelComputeWait(ctx context.Context, in ComputeCancelWaitInput) (ComputeLeaseResult, error) {
 	if s == nil {
 		return ComputeLeaseResult{}, errors.New("coord: compute waiter collection not initialized")
 	}
@@ -876,11 +880,16 @@ func (s *Service) CancelComputeWait(_ context.Context, in ComputeCancelWaitInput
 			}
 		}
 	}
+	var msgs []SendMessageInput
+	if len(cancelled) > 0 && !s.readOnly {
+		msgs, _ = s.advanceWaitlistLocked(s.nowFn())
+	}
 	s.mu.Unlock()
 
 	if len(cancelled) > 0 {
 		_ = s.flushUnlocked()
 	}
+	s.sendWaitlistMessages(ctx, msgs)
 	reason := fmt.Sprintf("cancelled %d compute waitlist entry(s)", len(cancelled))
 	if len(cancelled) == 0 {
 		reason = "no matching compute waitlist entries found"
