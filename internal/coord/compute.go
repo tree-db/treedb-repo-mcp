@@ -16,11 +16,11 @@ import (
 )
 
 const (
-	DefaultComputeLeaseTTLSec    = 900  // 15 minutes
-	DefaultComputePressureTTLSec = 120  // 2 minutes (in-memory only)
-	MaxComputePressureTTLSec     = 600  // 10 minutes
-	computeShadowDecaySec        = 20.0 // anti-thundering-herd shadow decay
-	defaultCloudBias             = 0.35 // prefer free LAN/local unless cloud requested
+	DefaultComputeLeaseTTLSec               = 900  // 15 minutes
+	DefaultComputePressureTTLSec            = 120  // 2 minutes (in-memory only)
+	MaxComputePressureTTLSec                = 600  // 10 minutes
+	computeShadowDecaySec                   = 20.0 // anti-thundering-herd shadow decay
+	defaultCloudBias                        = 0.35 // prefer free LAN/local unless cloud requested
 	defaultCPUOverloadRatio                 = 1.25 // load1/cores threshold marking host overloaded
 	defaultUnleasedLoadWarnRatio            = 0.75 // load1/cores threshold warning on 0-lease CPU load
 	defaultComputeProbeUnreachableThreshold = 3    // consecutive probe failures before marking host unreachable
@@ -122,17 +122,17 @@ type computeProbeHealthState struct {
 
 // ComputeLeaseRecord is a durable capacity or exclusive compute lease in TreeDB.
 type ComputeLeaseRecord struct {
-	LeaseID         string          `json:"lease_id"`
-	HostID          string          `json:"host_id"`
-	HolderAgentID   string          `json:"holder_agent_id"`
-	HolderLower     string          `json:"holder_lower,omitempty"`
-	HolderSessionID string          `json:"holder_session_id,omitempty"`
-	Repo            string          `json:"repo,omitempty"`
-	TaskRef         string          `json:"task_ref,omitempty"`
-	Workload        string          `json:"workload"`
-	Slots           int             `json:"slots"`
-	Exclusive       bool            `json:"exclusive,omitempty"`
-	EstMemGB        float64         `json:"est_mem_gb,omitempty"`
+	LeaseID         string               `json:"lease_id"`
+	HostID          string               `json:"host_id"`
+	HolderAgentID   string               `json:"holder_agent_id"`
+	HolderLower     string               `json:"holder_lower,omitempty"`
+	HolderSessionID string               `json:"holder_session_id,omitempty"`
+	Repo            string               `json:"repo,omitempty"`
+	TaskRef         string               `json:"task_ref,omitempty"`
+	Workload        string               `json:"workload"`
+	Slots           int                  `json:"slots"`
+	Exclusive       bool                 `json:"exclusive,omitempty"`
+	EstMemGB        float64              `json:"est_mem_gb,omitempty"`
 	State           string               `json:"state"` // active | pending_ack | stale | released | expired
 	IsStale         bool                 `json:"is_stale,omitempty"`
 	AckDeadline     int64                `json:"ack_deadline,omitempty"`
@@ -141,14 +141,14 @@ type ComputeLeaseRecord struct {
 	PendingWaiterID string               `json:"pending_waiter_id,omitempty"`
 	WaiterMeta      *ComputeWaiterRecord `json:"waiter_meta,omitempty"`
 	ExpiresInSec    int64                `json:"expires_in_sec,omitempty"`
-	StaleForSec     int64           `json:"stale_for_sec,omitempty"`
-	CreatedAt       int64           `json:"created_at"`
-	CreatedAtISO    string          `json:"created_at_iso"`
-	UpdatedAt       int64           `json:"updated_at"`
-	UpdatedAtISO    string          `json:"updated_at_iso"`
-	ExpiresAt       int64           `json:"expires_at"`
-	ExpiresAtISO    string          `json:"expires_at_iso"`
-	TTLSec          int64           `json:"ttl_sec"`
+	StaleForSec     int64                `json:"stale_for_sec,omitempty"`
+	CreatedAt       int64                `json:"created_at"`
+	CreatedAtISO    string               `json:"created_at_iso"`
+	UpdatedAt       int64                `json:"updated_at"`
+	UpdatedAtISO    string               `json:"updated_at_iso"`
+	ExpiresAt       int64                `json:"expires_at"`
+	ExpiresAtISO    string               `json:"expires_at_iso"`
+	TTLSec          int64                `json:"ttl_sec"`
 	Overrides       []LeaseOverrideEvent `json:"overrides,omitempty"`
 }
 
@@ -243,6 +243,7 @@ type ComputeLeaseResult struct {
 	Lease          *ComputeLeaseRecord  `json:"lease,omitempty"`
 	Waiter         *ComputeWaiterRecord `json:"waiter,omitempty"`
 	QueuePosition  int                  `json:"queue_position,omitempty"`
+	WatchAfterID   string               `json:"watch_after_id,omitempty"`
 	Host           *ComputeHostRecord   `json:"host,omitempty"`
 	RecommendedGoP int                  `json:"recommended_go_p,omitempty"`
 	Reason         string               `json:"reason,omitempty"`
@@ -1372,13 +1373,15 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 				return ComputeLeaseResult{}, wErr
 			}
 			_ = s.flushUnlocked()
+			watchAfterID := MessageCursorAt(now)
 			return ComputeLeaseResult{
 				Acquired:      false,
 				Queued:        true,
 				Waiter:        &waiter,
 				QueuePosition: pos,
-				Reason: fmt.Sprintf("%s; queued in FIFO waitlist at position %d (waiter_id=%s). Arm `watch_messages.py --agent-id %s --once --no-replay` and call `compute_lease(action=\"accept\", lease_id=...)` within %ds when offered.",
-					reason, pos, waiter.WaiterID, agentID, DefaultComputeAckTimeoutSec),
+				WatchAfterID:  watchAfterID,
+				Reason: fmt.Sprintf("%s; queued in FIFO waitlist at position %d (waiter_id=%s). Arm `watch_messages.py --agent-id %s --once --no-replay --after-id %s` and call `compute_lease(action=\"accept\", lease_id=...)` within %ds when offered.",
+					reason, pos, waiter.WaiterID, agentID, watchAfterID, DefaultComputeAckTimeoutSec),
 				Candidates: candidates,
 			}, nil
 		}

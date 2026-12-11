@@ -173,6 +173,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		transport = "sse"
 	}
 
+	cursor := coordSvc.MessageCursor()
 	sub, unsub, err := coordSvc.SubscribeMessages(agentID, transport, sessionID, host, repo)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -190,6 +191,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		"agent_id":     agentID,
 		"transport":    transport,
 		"repo":         repo,
+		"cursor":       cursor,
 		"connected_at": time.Now().UTC().Format(time.RFC3339),
 	})
 	_, _ = fmt.Fprintf(w, "event: connected\ndata: %s\n\n", string(connPayload))

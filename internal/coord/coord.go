@@ -22,9 +22,9 @@ import (
 )
 
 const (
-	ColAgentMessages = "agent_messages"
-	ColAgentLeases   = "agent_leases"
-	ColCoordTurns    = "coord_turns"
+	ColAgentMessages  = "agent_messages"
+	ColAgentLeases    = "agent_leases"
+	ColCoordTurns     = "coord_turns"
 	ColComputeHosts   = "compute_hosts"
 	ColComputeLeases  = "compute_leases"
 	ColComputeWaiters = "compute_waiters"
@@ -338,10 +338,10 @@ type Service struct {
 	flushFn  func() error
 	readOnly bool
 
-	msgCol          *collections.Collection
-	leaseCol        *collections.Collection
-	turnCol         *collections.Collection
-	presenceCol     *collections.Collection
+	msgCol           *collections.Collection
+	leaseCol         *collections.Collection
+	turnCol          *collections.Collection
+	presenceCol      *collections.Collection
 	computeHostCol   *collections.Collection
 	computeLeaseCol  *collections.Collection
 	computeWaiterCol *collections.Collection
@@ -361,15 +361,15 @@ type Service struct {
 	writeFence           *sync.RWMutex // optional external writer-only fence (RLock around collection mutations / manager-only flush)
 	exclusiveWriteLocker func() func() // optional exclusive external write locker (e.g., ControlStore.writeMu.Lock/Unlock)
 	closed               bool          // mutated only under closeMu.Lock() + mu.Lock()
-	nowFn               func() time.Time
-	stats               indexStatsTracker
-	msgCount            atomic.Int64
-	mutationTracker     atomic.Pointer[func() func()]
-	leaseCount          atomic.Int64
-	turnCount           atomic.Int64
-	presenceCount       atomic.Int64
-	repoCanonicalizer   atomic.Pointer[func(string) string]
-	repoAliasesResolver atomic.Pointer[func(string) []string]
+	nowFn                func() time.Time
+	stats                indexStatsTracker
+	msgCount             atomic.Int64
+	mutationTracker      atomic.Pointer[func() func()]
+	leaseCount           atomic.Int64
+	turnCount            atomic.Int64
+	presenceCount        atomic.Int64
+	repoCanonicalizer    atomic.Pointer[func(string) string]
+	repoAliasesResolver  atomic.Pointer[func(string) []string]
 
 	leaseRenewMu       sync.Mutex
 	lastLeaseAutoRenew map[string]int64
@@ -838,6 +838,31 @@ func newID(prefix string, now time.Time) string {
 	return fmt.Sprintf("%s_%016x_%s", prefix, now.UTC().UnixNano(), hex.EncodeToString(rnd[:]))
 }
 
+// MessageCursorAt returns a monotonic message-ID floor cursor for now.
+// Any message generated at or after now has ID > MessageCursorAt(now), while
+// messages generated before now have ID <= MessageCursorAt(now).
+func MessageCursorAt(now time.Time) string {
+	ns := now.UTC().UnixNano()
+	if ns <= 0 {
+		return "msg_0000000000000000_00000000"
+	}
+	return fmt.Sprintf("msg_%016x_ffffffff", ns-1)
+}
+
+// MessageCursor returns a monotonic message-ID floor cursor for the service's current clock.
+func (s *Service) MessageCursor() string {
+	now := time.Now().UTC()
+	if s != nil {
+		s.mu.RLock()
+		fn := s.nowFn
+		s.mu.RUnlock()
+		if fn != nil {
+			now = fn().UTC()
+		}
+	}
+	return MessageCursorAt(now)
+}
+
 func trimRunes(s string, maxRunes int) string {
 	s = strings.TrimSpace(s)
 	if maxRunes <= 0 {
@@ -1227,16 +1252,21 @@ func (s *Service) sendMessageLocked(in SendMessageInput) (MessageRecord, error) 
 		Subject:       in.Subject,
 		Body:          in.Body,
 		Truncated:     in.Truncated,
-		OriginalRunes: func() int { if in.Truncated { return in.OriginalRunes }; return 0 }(),
-		Repo:          canonRepo,
-		TaskRef:       in.TaskRef,
-		ThreadID:      in.ThreadID,
-		Priority:      normalizePriority(in.Priority),
-		CreatedAt:     now.Unix(),
-		CreatedAtISO:  now.Format(time.RFC3339),
-		ExpiresAt:     exp.Unix(),
-		ExpiresAtISO:  exp.Format(time.RFC3339),
-		DeliveryMode:  "queued",
+		OriginalRunes: func() int {
+			if in.Truncated {
+				return in.OriginalRunes
+			}
+			return 0
+		}(),
+		Repo:         canonRepo,
+		TaskRef:      in.TaskRef,
+		ThreadID:     in.ThreadID,
+		Priority:     normalizePriority(in.Priority),
+		CreatedAt:    now.Unix(),
+		CreatedAtISO: now.Format(time.RFC3339),
+		ExpiresAt:    exp.Unix(),
+		ExpiresAtISO: exp.Format(time.RFC3339),
+		DeliveryMode: "queued",
 	}
 	populateMessageLowerFields(&rec)
 
@@ -2985,21 +3015,21 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 	}
 
 	s.TouchPresencePassive(TouchPresenceInput{
-		AgentID:     rec.AgentID,
-		SessionID:   rec.SessionID,
-		Host:        rec.Host,
-		Repo:        rec.Repo,
-		Branch:      rec.Branch,
-		TaskRef:     rec.TaskRef,
-		Status:      rec.Status,
-		Summary:     rec.Summary,
-		Lane:        rec.Lane,
-		CurrentWork: rec.CurrentWork,
+		AgentID:      rec.AgentID,
+		SessionID:    rec.SessionID,
+		Host:         rec.Host,
+		Repo:         rec.Repo,
+		Branch:       rec.Branch,
+		TaskRef:      rec.TaskRef,
+		Status:       rec.Status,
+		Summary:      rec.Summary,
+		Lane:         rec.Lane,
+		CurrentWork:  rec.CurrentWork,
 		WorkSummary:  rec.WorkSummary,
 		NextSteps:    rec.NextSteps,
 		NextStepsSet: in.NextStepsSet || (in.NextSteps != nil),
 		LastTool:     "register_turn",
-		IncTurns:    true,
+		IncTurns:     true,
 	})
 	return rec, nil
 }

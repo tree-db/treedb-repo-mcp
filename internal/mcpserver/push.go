@@ -439,15 +439,31 @@ func (s *Server) attachPiggybackMessages(ctx context.Context, toolName string, a
 }
 
 func formatWatcherOfflineNudge(agentID, sessionID string) string {
+	return formatWatcherOfflineNudgeWithCursor(agentID, sessionID, "")
+}
+
+func formatWatcherOfflineNudgeWithCursor(agentID, sessionID, afterID string) string {
 	aid := strings.TrimSpace(agentID)
 	sid := strings.TrimSpace(sessionID)
+	after := strings.TrimSpace(afterID)
+	var b strings.Builder
+	fmt.Fprintf(&b, "[WATCHER OFFLINE: arm watch_messages.py --agent-id %s", aid)
 	if sid != "" && !strings.HasPrefix(strings.ToLower(sid), "mcp_") {
-		return fmt.Sprintf("[WATCHER OFFLINE: arm watch_messages.py --agent-id %s --session-id %s --once --no-replay with IsDaemon=true]", aid, sid)
+		fmt.Fprintf(&b, " --session-id %s", sid)
 	}
-	return fmt.Sprintf("[WATCHER OFFLINE: arm watch_messages.py --agent-id %s --once --no-replay with IsDaemon=true]", aid)
+	b.WriteString(" --once --no-replay")
+	if after != "" {
+		fmt.Fprintf(&b, " --after-id %s", after)
+	}
+	b.WriteString(" with IsDaemon=true]")
+	return b.String()
 }
 
 func appendWatcherOfflineNudgeIfNeeded(res *toolCallResult, coordSvc *coord.Service, agentID, sessionID string) {
+	appendWatcherOfflineNudgeWithCursorIfNeeded(res, coordSvc, agentID, sessionID, "")
+}
+
+func appendWatcherOfflineNudgeWithCursorIfNeeded(res *toolCallResult, coordSvc *coord.Service, agentID, sessionID, afterID string) {
 	if res == nil || res.IsError || coordSvc == nil {
 		return
 	}
@@ -460,7 +476,7 @@ func appendWatcherOfflineNudgeIfNeeded(res *toolCallResult, coordSvc *coord.Serv
 	}
 	res.Content = append(res.Content, toolContent{
 		Type: "text",
-		Text: formatWatcherOfflineNudge(aid, sessionID),
+		Text: formatWatcherOfflineNudgeWithCursor(aid, sessionID, afterID),
 	})
 }
 

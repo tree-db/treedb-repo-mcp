@@ -539,3 +539,41 @@ func TestListReadsDoNotBlockDuringFlushCheckpoint(t *testing.T) {
 		t.Fatal("AcquireLease did not finish after unblocking flush")
 	}
 }
+
+func TestMessageCursorAtBoundary(t *testing.T) {
+	now := time.Unix(1796947000, 123456789).UTC()
+	cur := MessageCursorAt(now)
+	if !strings.HasPrefix(cur, "msg_") || strings.Contains(cur, "-") {
+		t.Fatalf("unexpected cursor format: %q", cur)
+	}
+
+	// Any message strictly before now (even 1ns before with non-zero random suffix) must be <= cur.
+	for i := 0; i < 32; i++ {
+		beforeID := newID("msg", now.Add(-time.Nanosecond))
+		if beforeID > cur {
+			t.Fatalf("beforeID %q > cursor %q", beforeID, cur)
+		}
+		atID := newID("msg", now)
+		if atID <= cur {
+			t.Fatalf("atID %q <= cursor %q", atID, cur)
+		}
+		afterID := newID("msg", now.Add(time.Nanosecond))
+		if afterID <= cur {
+			t.Fatalf("afterID %q <= cursor %q", afterID, cur)
+		}
+	}
+
+	// Zero and pre-epoch timestamps must produce valid non-negative cursors.
+	for _, ts := range []time.Time{time.Time{}, time.Unix(0, 0).UTC(), time.Unix(-10, 0).UTC()} {
+		got := MessageCursorAt(ts)
+		if got != "msg_0000000000000000_00000000" {
+			t.Fatalf("MessageCursorAt(%v) = %q, want msg_0000000000000000_00000000", ts, got)
+		}
+	}
+
+	// Nil receiver must not panic and must return a valid cursor.
+	var nilSvc *Service
+	if got := nilSvc.MessageCursor(); !strings.HasPrefix(got, "msg_") || strings.Contains(got, "-") {
+		t.Fatalf("nil Service.MessageCursor() = %q", got)
+	}
+}

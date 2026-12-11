@@ -561,3 +561,117 @@ func TestMessageStreamSessionIDOnlyAndAliasDelivery(t *testing.T) {
 		t.Fatalf("timed out waiting for live delivery to alias on session_id-only stream")
 	}
 }
+
+func TestMessageStreamConnectedCursorReconnectReplay(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	h := NewStandalone(memory.NewService(st), coordSvc)
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	ctx := context.Background()
+	// 1. Pre-existing unread message created BEFORE watcher connects.
+	oldMsg, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "agent-cursor",
+		Body:        "Old pre-connect message",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage(old): %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	// 2. Initial connect with deliver_unread=false receives event: connected with monotonic cursor.
+	sseCtx1, cancel1 := context.WithCancel(context.Background())
+	req1, _ := http.NewRequestWithContext(sseCtx1, http.MethodGet, ts.URL+"/api/messages/stream?agent_id=agent-cursor&transport=watch&deliver_unread=false", nil)
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		cancel1()
+		t.Fatalf("GET /api/messages/stream (1): %v", err)
+	}
+	var cursor string
+	sc1 := bufio.NewScanner(resp1.Body)
+	var evName string
+	for sc1.Scan() {
+		line := sc1.Text()
+		if strings.HasPrefix(line, "event: ") {
+			evName = strings.TrimSpace(strings.TrimPrefix(line, "event: "))
+		} else if strings.HasPrefix(line, "data: ") && evName == "connected" {
+			var payload struct {
+				Cursor string `json:"cursor"`
+			}
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &payload); err != nil {
+				cancel1()
+				resp1.Body.Close()
+				t.Fatalf("decode connected payload: %v", err)
+			}
+			cursor = payload.Cursor
+			break
+		}
+	}
+	cancel1()
+	resp1.Body.Close()
+	if !strings.HasPrefix(cursor, "msg_") {
+		t.Fatalf("expected connected cursor with msg_ prefix, got %q", cursor)
+	}
+	if cursor <= oldMsg.ID {
+		t.Fatalf("expected connected cursor %q > oldMsg.ID %q", cursor, oldMsg.ID)
+	}
+
+	// 3. While disconnected, a new lease offer arrives.
+	time.Sleep(2 * time.Millisecond)
+	newMsg, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "treedb-compute-scheduler",
+		ToAgentID:   "agent-cursor",
+		Priority:    "high",
+		Body:        "Compute lease offer while disconnected",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage(new): %v", err)
+	}
+
+	// 4. Reconnect with Last-Event-ID: <cursor> (and deliver_unread omitted/true):
+	// must replay ONLY newMsg and NOT oldMsg.
+	sseCtx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel2()
+	req2, _ := http.NewRequestWithContext(sseCtx2, http.MethodGet, ts.URL+"/api/messages/stream?agent_id=agent-cursor&transport=watch", nil)
+	req2.Header.Set("Last-Event-ID", cursor)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("GET /api/messages/stream (2): %v", err)
+	}
+	defer resp2.Body.Close()
+
+	sc2 := bufio.NewScanner(resp2.Body)
+	evName = ""
+	var got coord.MessageRecord
+	for sc2.Scan() {
+		line := sc2.Text()
+		if strings.HasPrefix(line, "event: ") {
+			evName = strings.TrimSpace(strings.TrimPrefix(line, "event: "))
+		} else if strings.HasPrefix(line, "data: ") && evName == "message" {
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &got); err != nil {
+				t.Fatalf("decode replayed message: %v", err)
+			}
+			break
+		}
+	}
+	if got.ID != newMsg.ID {
+		t.Fatalf("expected reconnect with Last-Event-ID=%q to replay only %q, got %+v (old=%q)", cursor, newMsg.ID, got, oldMsg.ID)
+	}
+}

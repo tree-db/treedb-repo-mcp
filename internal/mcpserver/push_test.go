@@ -1088,8 +1088,12 @@ func TestWatcherOfflineNudge(t *testing.T) {
 	if !queuedRes.Queued {
 		t.Fatalf("expected queued=true on busy host, got %+v", queuedRes)
 	}
-	if got := findWatcherNudge(queuedBlocks); got != wantNudge {
-		t.Fatalf("compute_lease(queued=true) nudge = %q, want %q (blocks=%+v)", got, wantNudge, queuedBlocks)
+	if !strings.HasPrefix(queuedRes.WatchAfterID, "msg_") {
+		t.Fatalf("expected queued compute_lease to return monotonic watch_after_id cursor, got %q", queuedRes.WatchAfterID)
+	}
+	wantQueuedNudge := fmt.Sprintf("[WATCHER OFFLINE: arm watch_messages.py --agent-id agent-nudge --session-id %s --once --no-replay --after-id %s with IsDaemon=true]", canonSess, queuedRes.WatchAfterID)
+	if got := findWatcherNudge(queuedBlocks); got != wantQueuedNudge {
+		t.Fatalf("compute_lease(queued=true) nudge = %q, want %q (blocks=%+v)", got, wantQueuedNudge, queuedBlocks)
 	}
 
 	// 6. Connecting an active transport=watch subscriber suppresses nudge on both register_turn and queued compute_lease.
