@@ -516,6 +516,19 @@ func (s *Server) handleComputeLeaseTool(ctx context.Context, args []byte) toolCa
 			return errToolResult(err.Error())
 		}
 		return jsonToolResult(res)
+	case "affirm":
+		res, err := coordSvc.AffirmComputeLease(ctx, coord.ComputeAffirmInput{
+			LeaseID:      params.LeaseID,
+			AgentID:      aid,
+			SessionID:    sid,
+			Reason:       params.Reason,
+			TTLSec:       params.TTLSec,
+			HostPressure: params.HostPressure,
+		})
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
 	case "release":
 		res, err := coordSvc.ReleaseComputeLease(ctx, coord.ComputeReleaseInput{
 			LeaseID:   params.LeaseID,
@@ -539,6 +552,6 @@ func (s *Server) handleComputeLeaseTool(ctx context.Context, args []byte) toolCa
 		}
 		return jsonToolResult(res)
 	default:
-		return errToolResult(fmt.Sprintf("unknown compute_lease action %q (want list, status, recommend, acquire, accept, decline, cancel_wait, heartbeat, renew, release, or override)", params.Action))
+		return errToolResult(fmt.Sprintf("unknown compute_lease action %q (want list, status, recommend, acquire, accept, decline, cancel_wait, heartbeat, renew, affirm, release, or override)", params.Action))
 	}
 }

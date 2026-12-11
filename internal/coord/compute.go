@@ -16,14 +16,16 @@ import (
 )
 
 const (
-	DefaultComputeLeaseTTLSec               = 900  // 15 minutes
-	DefaultComputePressureTTLSec            = 120  // 2 minutes (in-memory only)
-	MaxComputePressureTTLSec                = 600  // 10 minutes
-	computeShadowDecaySec                   = 20.0 // anti-thundering-herd shadow decay
-	defaultCloudBias                        = 0.35 // prefer free LAN/local unless cloud requested
-	defaultCPUOverloadRatio                 = 1.25 // load1/cores threshold marking host overloaded
-	defaultUnleasedLoadWarnRatio            = 0.75 // load1/cores threshold warning on 0-lease CPU load
-	defaultComputeProbeUnreachableThreshold = 3    // consecutive probe failures before marking host unreachable
+	DefaultComputeLeaseTTLSec                     = 900     // 15 minutes
+	DefaultComputeAffirmIntervalSec         int64 = 20 * 60 // 1200s = 20 minutes
+	DefaultComputeAffirmGraceSec            int64 = 5 * 60  // 300s = 5 minutes grace window after reminder
+	DefaultComputePressureTTLSec                  = 120     // 2 minutes (in-memory only)
+	MaxComputePressureTTLSec                      = 600     // 10 minutes
+	computeShadowDecaySec                         = 20.0    // anti-thundering-herd shadow decay
+	defaultCloudBias                              = 0.35    // prefer free LAN/local unless cloud requested
+	defaultCPUOverloadRatio                       = 1.25    // load1/cores threshold marking host overloaded
+	defaultUnleasedLoadWarnRatio                  = 0.75    // load1/cores threshold warning on 0-lease CPU load
+	defaultComputeProbeUnreachableThreshold       = 3       // consecutive probe failures before marking host unreachable
 )
 
 // ComputeHostRecord is a durable compute host entry stored in TreeDB (compute_hosts).
@@ -122,34 +124,43 @@ type computeProbeHealthState struct {
 
 // ComputeLeaseRecord is a durable capacity or exclusive compute lease in TreeDB.
 type ComputeLeaseRecord struct {
-	LeaseID         string               `json:"lease_id"`
-	HostID          string               `json:"host_id"`
-	HolderAgentID   string               `json:"holder_agent_id"`
-	HolderLower     string               `json:"holder_lower,omitempty"`
-	HolderSessionID string               `json:"holder_session_id,omitempty"`
-	Repo            string               `json:"repo,omitempty"`
-	TaskRef         string               `json:"task_ref,omitempty"`
-	Workload        string               `json:"workload"`
-	Slots           int                  `json:"slots"`
-	Exclusive       bool                 `json:"exclusive,omitempty"`
-	EstMemGB        float64              `json:"est_mem_gb,omitempty"`
-	State           string               `json:"state"` // active | pending_ack | stale | released | expired
-	IsStale         bool                 `json:"is_stale,omitempty"`
-	AckDeadline     int64                `json:"ack_deadline,omitempty"`
-	AckDeadlineISO  string               `json:"ack_deadline_iso,omitempty"`
-	AckInSec        int64                `json:"ack_in_sec,omitempty"`
-	PendingWaiterID string               `json:"pending_waiter_id,omitempty"`
-	WaiterMeta      *ComputeWaiterRecord `json:"waiter_meta,omitempty"`
-	ExpiresInSec    int64                `json:"expires_in_sec,omitempty"`
-	StaleForSec     int64                `json:"stale_for_sec,omitempty"`
-	CreatedAt       int64                `json:"created_at"`
-	CreatedAtISO    string               `json:"created_at_iso"`
-	UpdatedAt       int64                `json:"updated_at"`
-	UpdatedAtISO    string               `json:"updated_at_iso"`
-	ExpiresAt       int64                `json:"expires_at"`
-	ExpiresAtISO    string               `json:"expires_at_iso"`
-	TTLSec          int64                `json:"ttl_sec"`
-	Overrides       []LeaseOverrideEvent `json:"overrides,omitempty"`
+	LeaseID              string               `json:"lease_id"`
+	HostID               string               `json:"host_id"`
+	HolderAgentID        string               `json:"holder_agent_id"`
+	HolderLower          string               `json:"holder_lower,omitempty"`
+	HolderSessionID      string               `json:"holder_session_id,omitempty"`
+	Repo                 string               `json:"repo,omitempty"`
+	TaskRef              string               `json:"task_ref,omitempty"`
+	Workload             string               `json:"workload"`
+	Slots                int                  `json:"slots"`
+	Exclusive            bool                 `json:"exclusive,omitempty"`
+	EstMemGB             float64              `json:"est_mem_gb,omitempty"`
+	State                string               `json:"state"` // active | pending_ack | stale | released | expired
+	IsStale              bool                 `json:"is_stale,omitempty"`
+	AckDeadline          int64                `json:"ack_deadline,omitempty"`
+	AckDeadlineISO       string               `json:"ack_deadline_iso,omitempty"`
+	AckInSec             int64                `json:"ack_in_sec,omitempty"`
+	PendingWaiterID      string               `json:"pending_waiter_id,omitempty"`
+	WaiterMeta           *ComputeWaiterRecord `json:"waiter_meta,omitempty"`
+	ExpiresInSec         int64                `json:"expires_in_sec,omitempty"`
+	StaleForSec          int64                `json:"stale_for_sec,omitempty"`
+	CreatedAt            int64                `json:"created_at"`
+	CreatedAtISO         string               `json:"created_at_iso"`
+	UpdatedAt            int64                `json:"updated_at"`
+	UpdatedAtISO         string               `json:"updated_at_iso"`
+	ExpiresAt            int64                `json:"expires_at"`
+	ExpiresAtISO         string               `json:"expires_at_iso"`
+	TTLSec               int64                `json:"ttl_sec"`
+	LastAffirmedAt       int64                `json:"last_affirmed_at,omitempty"`
+	NextAffirmAt         int64                `json:"next_affirm_at,omitempty"`
+	NextAffirmISO        string               `json:"next_affirm_iso,omitempty"`
+	AffirmInSec          int64                `json:"affirm_in_sec,omitempty"`
+	AffirmDeadline       int64                `json:"affirm_deadline,omitempty"`
+	AffirmDeadlineISO    string               `json:"affirm_deadline_iso,omitempty"`
+	AffirmReminderSentAt int64                `json:"affirm_reminder_sent_at,omitempty"`
+	AffirmCount          int                  `json:"affirm_count,omitempty"`
+	LastAffirmReason     string               `json:"last_affirm_reason,omitempty"`
+	Overrides            []LeaseOverrideEvent `json:"overrides,omitempty"`
 }
 
 // ComputeAcquireInput requests a compute lease or recommendation.
@@ -181,6 +192,16 @@ type ComputeHeartbeatInput struct {
 	SessionID    string                `json:"session_id,omitempty"`
 	TTLSec       int64                 `json:"ttl_sec,omitempty"`
 	TaskRef      string                `json:"task_ref,omitempty"`
+	HostPressure *ComputePressureInput `json:"host_pressure,omitempty"`
+}
+
+// ComputeAffirmInput affirms an active compute lease at its 20-minute check-in.
+type ComputeAffirmInput struct {
+	LeaseID      string                `json:"lease_id"`
+	AgentID      string                `json:"agent_id,omitempty"`
+	SessionID    string                `json:"session_id,omitempty"`
+	Reason       string                `json:"reason"`
+	TTLSec       int64                 `json:"ttl_sec,omitempty"`
 	HostPressure *ComputePressureInput `json:"host_pressure,omitempty"`
 }
 
@@ -238,6 +259,7 @@ type ComputeLeaseResult struct {
 	Cancelled      bool                 `json:"cancelled,omitempty"`
 	CancelledIDs   []string             `json:"cancelled_ids,omitempty"`
 	Renewed        bool                 `json:"renewed,omitempty"`
+	Affirmed       bool                 `json:"affirmed,omitempty"`
 	Released       bool                 `json:"released,omitempty"`
 	Overridden     bool                 `json:"overridden,omitempty"`
 	Lease          *ComputeLeaseRecord  `json:"lease,omitempty"`
@@ -394,11 +416,28 @@ func hydrateComputeLease(rec ComputeLeaseRecord, now time.Time) ComputeLeaseReco
 	nowUnix := now.Unix()
 	switch rec.State {
 	case "active":
+		if rec.LastAffirmedAt == 0 && rec.CreatedAt > 0 {
+			rec.LastAffirmedAt = rec.CreatedAt
+		}
+		if rec.NextAffirmAt == 0 && rec.LastAffirmedAt > 0 {
+			rec.NextAffirmAt = rec.LastAffirmedAt + DefaultComputeAffirmIntervalSec
+			rec.NextAffirmISO = time.Unix(rec.NextAffirmAt, 0).UTC().Format(time.RFC3339)
+		}
+		if rec.NextAffirmAt > nowUnix {
+			rec.AffirmInSec = rec.NextAffirmAt - nowUnix
+		} else {
+			rec.AffirmInSec = 0
+		}
 		if nowUnix > rec.ExpiresAt {
 			rec.State = "stale"
 			rec.IsStale = true
 			rec.ExpiresInSec = 0
 			rec.StaleForSec = nowUnix - rec.ExpiresAt
+		} else if rec.AffirmDeadline > 0 && nowUnix > rec.AffirmDeadline {
+			rec.State = "stale"
+			rec.IsStale = true
+			rec.ExpiresInSec = 0
+			rec.StaleForSec = nowUnix - rec.AffirmDeadline
 		} else {
 			rec.IsStale = false
 			rec.ExpiresInSec = rec.ExpiresAt - nowUnix
@@ -417,6 +456,13 @@ func hydrateComputeLease(rec ComputeLeaseRecord, now time.Time) ComputeLeaseReco
 	default:
 		rec.IsStale = rec.State == "stale"
 		rec.ExpiresInSec = 0
+		if rec.State == "stale" {
+			if rec.AffirmDeadline > 0 && nowUnix > rec.AffirmDeadline {
+				rec.StaleForSec = nowUnix - rec.AffirmDeadline
+			} else if rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
+				rec.StaleForSec = nowUnix - rec.ExpiresAt
+			}
+		}
 	}
 	return rec
 }
@@ -1394,6 +1440,7 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 	}
 
 	expUnix := nowUnix + ttl
+	nextAffirmAt := nowUnix + DefaultComputeAffirmIntervalSec
 	rec := ComputeLeaseRecord{
 		LeaseID:         newComputeLeaseID(),
 		HostID:          chosen.Host.HostID,
@@ -1415,6 +1462,10 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 		ExpiresAt:       expUnix,
 		ExpiresAtISO:    time.Unix(expUnix, 0).UTC().Format(time.RFC3339),
 		TTLSec:          ttl,
+		LastAffirmedAt:  nowUnix,
+		NextAffirmAt:    nextAffirmAt,
+		NextAffirmISO:   time.Unix(nextAffirmAt, 0).UTC().Format(time.RFC3339),
+		AffirmInSec:     DefaultComputeAffirmIntervalSec,
 	}
 	raw, err := jsoncodec.Marshal(rec)
 	if err != nil {
@@ -1484,6 +1535,7 @@ func (s *Service) HeartbeatComputeLease(_ context.Context, in ComputeHeartbeatIn
 	if in.HostPressure != nil {
 		s.recordPressureLocked(in.HostPressure, rec.HostID, firstNonEmpty(in.AgentID, rec.HolderAgentID), now)
 	}
+	hydrated := hydrateComputeLease(rec, now)
 	if rec.State == "released" || rec.State == "expired" {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q is already %s", lid, rec.State)
@@ -1496,6 +1548,10 @@ func (s *Service) HeartbeatComputeLease(_ context.Context, in ComputeHeartbeatIn
 	if aid != "" && !strings.EqualFold(aid, rec.HolderAgentID) {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, fmt.Errorf("NOT_LEASE_HOLDER: compute lease %q is held by %q, not %q", lid, rec.HolderAgentID, aid)
+	}
+	if (rec.AffirmDeadline > 0 && nowUnix > rec.AffirmDeadline) || (hydrated.State == "stale" && rec.AffirmDeadline > 0) {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("AFFIRM_REQUIRED: compute lease %q missed its 20m affirmation deadline (%s); inspect your job on %s and re-acquire or release", lid, rec.AffirmDeadlineISO, rec.HostID)
 	}
 	ttl := in.TTLSec
 	if ttl <= 0 {
@@ -1531,7 +1587,116 @@ func (s *Service) HeartbeatComputeLease(_ context.Context, in ComputeHeartbeatIn
 	s.mu.Unlock()
 	_ = s.flushUnlocked()
 	rec = hydrateComputeLease(rec, now)
-	return ComputeLeaseResult{Renewed: true, Lease: &rec}, nil
+	res := ComputeLeaseResult{Renewed: true, Lease: &rec}
+	if rec.NextAffirmAt > 0 && nowUnix >= rec.NextAffirmAt {
+		res.Reason = fmt.Sprintf("WARNING: 20m affirmation due (deadline %s); inspect your running job on %s and call compute_lease(action=\"affirm\", lease_id=%q, agent_id=%q, reason=\"<progress/ETA>\") or release it", rec.AffirmDeadlineISO, rec.HostID, lid, rec.HolderAgentID)
+	}
+	return res, nil
+}
+
+// AffirmComputeLease records an explicit 20-minute check-in affirmation for an active compute lease.
+func (s *Service) AffirmComputeLease(_ context.Context, in ComputeAffirmInput) (ComputeLeaseResult, error) {
+	if s == nil {
+		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
+	}
+	if s.readOnly {
+		return ComputeLeaseResult{}, errors.New("coord: store is read-only")
+	}
+	lid := strings.TrimSpace(in.LeaseID)
+	if lid == "" {
+		return ComputeLeaseResult{}, errors.New("lease_id is required")
+	}
+	reason := strings.TrimSpace(in.Reason)
+	if reason == "" {
+		return ComputeLeaseResult{}, errors.New("reason is required to affirm a compute lease (describe observed job progress/ETA)")
+	}
+	now := s.nowFn()
+	nowUnix := now.Unix()
+
+	s.mu.Lock()
+	if s.computeLeaseCol == nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
+	}
+	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
+	if err != nil || len(raw) == 0 {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
+	}
+	var rec ComputeLeaseRecord
+	if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	if in.HostPressure != nil {
+		s.recordPressureLocked(in.HostPressure, rec.HostID, firstNonEmpty(in.AgentID, rec.HolderAgentID), now)
+	}
+	aid := strings.TrimSpace(in.AgentID)
+	if aid != "" && !strings.EqualFold(aid, rec.HolderAgentID) {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("NOT_LEASE_HOLDER: compute lease %q is held by %q, not %q", lid, rec.HolderAgentID, aid)
+	}
+	hydrated := hydrateComputeLease(rec, now)
+	if hydrated.State == "released" || hydrated.State == "expired" {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q is already %s", lid, hydrated.State)
+	}
+	if hydrated.State == "pending_ack" {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q is pending_ack; call action=accept within ack_deadline", lid)
+	}
+	if hydrated.State == "stale" {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q is already stale; re-acquire if still needed", lid)
+	}
+	ttl := in.TTLSec
+	if ttl <= 0 {
+		ttl = rec.TTLSec
+	}
+	if ttl <= 0 {
+		ttl = DefaultComputeLeaseTTLSec
+	}
+	if ttl < MinLeaseTTLSec {
+		ttl = MinLeaseTTLSec
+	}
+	if ttl > MaxLeaseTTLSec {
+		ttl = MaxLeaseTTLSec
+	}
+	rec.State = "active"
+	rec.LastAffirmedAt = nowUnix
+	rec.NextAffirmAt = nowUnix + DefaultComputeAffirmIntervalSec
+	rec.NextAffirmISO = time.Unix(rec.NextAffirmAt, 0).UTC().Format(time.RFC3339)
+	rec.AffirmDeadline = 0
+	rec.AffirmDeadlineISO = ""
+	rec.AffirmReminderSentAt = 0
+	rec.AffirmCount++
+	rec.LastAffirmReason = trimRunes(reason, 240)
+	rec.TTLSec = ttl
+	rec.UpdatedAt = nowUnix
+	rec.UpdatedAtISO = now.Format(time.RFC3339)
+	rec.ExpiresAt = nowUnix + ttl
+	rec.ExpiresAtISO = time.Unix(rec.ExpiresAt, 0).UTC().Format(time.RFC3339)
+	if strings.TrimSpace(in.SessionID) != "" {
+		rec.HolderSessionID = strings.TrimSpace(in.SessionID)
+	}
+	updated, err := jsoncodec.Marshal(rec)
+	if err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	if err := s.putDoc(s.computeLeaseCol, []byte(lid), updated); err != nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, err
+	}
+	s.mu.Unlock()
+	_ = s.flushUnlocked()
+	rec = hydrateComputeLease(rec, now)
+	return ComputeLeaseResult{
+		Affirmed: true,
+		Renewed:  true,
+		Lease:    &rec,
+		Reason:   fmt.Sprintf("affirmed compute lease %s on %s (affirm #%d; next check-in at %s)", lid, rec.HostID, rec.AffirmCount, rec.NextAffirmISO),
+	}, nil
 }
 
 // ReleaseComputeLease releases a compute lease.

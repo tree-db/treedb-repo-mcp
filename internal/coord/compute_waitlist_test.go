@@ -860,3 +860,185 @@ func TestComputeCancelExclusiveWaiterUnblocksQueuedSharedWaiter(t *testing.T) {
 		t.Fatalf("expected scheduler offer message in agent-shared inbox, got %+v", inbox.Messages)
 	}
 }
+
+func TestComputeLeaseAffirm20mCheckInAndAutoStale(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	t0 := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
+	now := t0
+	svc.nowFn = func() time.Time { return now }
+
+	_, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host111", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.111",
+		Cores: 16, MemTotalGB: 64, MaxSlots: 4, Tags: []string{"linux", "bench"},
+	})
+	if err != nil {
+		t.Fatalf("register host111: %v", err)
+	}
+
+	// 1. Acquire exclusive lease on host111 at T=0, queue a waiter agy-waiter behind it.
+	exclTrue := true
+	held, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agy-holder", Workload: "bench", Exclusive: &exclTrue,
+		Repo: "snissn/treedb-repo-mcp", TaskRef: "#425", TTLSec: 3600,
+	})
+	if err != nil || !held.Acquired || held.Lease == nil {
+		t.Fatalf("holder acquire: err=%v res=%+v", err, held)
+	}
+	if held.Lease.LastAffirmedAt != t0.Unix() || held.Lease.NextAffirmAt != t0.Unix()+DefaultComputeAffirmIntervalSec {
+		t.Fatalf("unexpected initial affirm fields: %+v", held.Lease)
+	}
+	leaseID := held.Lease.LeaseID
+
+	qW, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agy-waiter", Workload: "bench", Exclusive: &exclTrue,
+		WaitIfBusy: true,
+	})
+	if err != nil || !qW.Queued || qW.Waiter == nil {
+		t.Fatalf("waiter enqueue: err=%v res=%+v", err, qW)
+	}
+
+	// 2. Advance clock to T=19m59s -> 0 check-in messages, lease still active with no AffirmDeadline.
+	now = t0.Add(19*time.Minute + 59*time.Second)
+	if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+		t.Fatalf("advance at 19m59s: %v", err)
+	}
+	inbox, err := svc.Inbox(ctx, InboxOptions{AgentID: "agy-holder"})
+	if err != nil {
+		t.Fatalf("inbox at 19m59s: %v", err)
+	}
+	if len(inbox.Messages) != 0 {
+		t.Fatalf("expected 0 check-in messages at 19m59s, got %+v", inbox.Messages)
+	}
+	active, err := svc.ListComputeLeases(ctx, "host111", "agy-holder", "active")
+	if err != nil || len(active) != 1 || active[0].AffirmDeadline != 0 {
+		t.Fatalf("expected 1 active lease without affirm deadline at 19m59s, got err=%v leases=%+v", err, active)
+	}
+
+	// 3. Advance clock to T=20m -> 1 high-priority check-in message, AffirmDeadline = T+25m.
+	now = t0.Add(20 * time.Minute)
+	if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+		t.Fatalf("advance at 20m: %v", err)
+	}
+	inbox, err = svc.Inbox(ctx, InboxOptions{AgentID: "agy-holder"})
+	if err != nil {
+		t.Fatalf("inbox at 20m: %v", err)
+	}
+	if len(inbox.Messages) != 1 {
+		t.Fatalf("expected 1 check-in message at 20m, got %d (%+v)", len(inbox.Messages), inbox.Messages)
+	}
+	msg1 := inbox.Messages[0]
+	if msg1.FromAgentID != computeSchedulerAgentID || msg1.Priority != "high" {
+		t.Fatalf("unexpected check-in message metadata: %+v", msg1)
+	}
+	if !strings.Contains(msg1.Body, "20m") || !strings.Contains(msg1.Body, "1 agent(s) waiting") || !strings.Contains(msg1.Body, `action="affirm"`) {
+		t.Fatalf("check-in message missing held minutes, waiter count, or affirm hint: %s", msg1.Body)
+	}
+	active, err = svc.ListComputeLeases(ctx, "host111", "agy-holder", "active")
+	wantDeadline1 := t0.Add(25 * time.Minute).Unix()
+	if err != nil || len(active) != 1 || active[0].AffirmDeadline != wantDeadline1 {
+		t.Fatalf("expected AffirmDeadline=%d at 20m, got err=%v leases=%+v", wantDeadline1, err, active)
+	}
+
+	// Second sweep at T=21m must NOT send duplicate reminder.
+	now = t0.Add(21 * time.Minute)
+	if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+		t.Fatalf("advance at 21m: %v", err)
+	}
+	inbox, err = svc.Inbox(ctx, InboxOptions{AgentID: "agy-holder"})
+	if err != nil {
+		t.Fatalf("inbox at 21m: %v", err)
+	}
+	if len(inbox.Messages) != 1 {
+		t.Fatalf("expected still 1 check-in message at 21m (no duplicate), got %d", len(inbox.Messages))
+	}
+
+	// 4. Plain HeartbeatComputeLease at T=22m renews TTL, returns WARNING in Reason, and does NOT clear AffirmDeadline.
+	now = t0.Add(22 * time.Minute)
+	hb, err := svc.HeartbeatComputeLease(ctx, ComputeHeartbeatInput{
+		LeaseID: leaseID, AgentID: "agy-holder", TTLSec: 3600,
+	})
+	if err != nil || !hb.Renewed || hb.Lease == nil {
+		t.Fatalf("heartbeat at 22m: err=%v res=%+v", err, hb)
+	}
+	if !strings.Contains(hb.Reason, "WARNING") {
+		t.Fatalf("expected WARNING in heartbeat reason during affirm grace window, got %q", hb.Reason)
+	}
+	if hb.Lease.AffirmDeadline != wantDeadline1 {
+		t.Fatalf("plain heartbeat must not clear AffirmDeadline: got %d want %d", hb.Lease.AffirmDeadline, wantDeadline1)
+	}
+
+	// 5. AffirmComputeLease with empty Reason fails; with valid Reason succeeds.
+	if _, err := svc.AffirmComputeLease(ctx, ComputeAffirmInput{
+		LeaseID: leaseID, AgentID: "agy-holder", Reason: "   ",
+	}); err == nil || !strings.Contains(err.Error(), "reason is required") {
+		t.Fatalf("expected empty-reason affirm to fail, got err=%v", err)
+	}
+	aff, err := svc.AffirmComputeLease(ctx, ComputeAffirmInput{
+		LeaseID: leaseID, AgentID: "agy-holder", Reason: "bench iteration 3/5 running at 1400% CPU, ETA 12m", TTLSec: 3600,
+	})
+	if err != nil || !aff.Affirmed || !aff.Renewed || aff.Lease == nil {
+		t.Fatalf("affirm at 22m failed: err=%v res=%+v", err, aff)
+	}
+	wantNextAffirm := t0.Add(42 * time.Minute).Unix()
+	if aff.Lease.AffirmCount != 1 || aff.Lease.NextAffirmAt != wantNextAffirm || aff.Lease.AffirmDeadline != 0 {
+		t.Fatalf("unexpected affirmed lease state: %+v (want next_affirm=%d)", aff.Lease, wantNextAffirm)
+	}
+	if aff.Lease.LastAffirmReason != "bench iteration 3/5 running at 1400% CPU, ETA 12m" {
+		t.Fatalf("unexpected last_affirm_reason: %q", aff.Lease.LastAffirmReason)
+	}
+
+	// 6. Advance clock to second check-in (T=42m -> reminder sent, AffirmDeadline=T+47m),
+	//    then advance to T=47m01s without affirming -> marks lease stale, sends stale notification,
+	//    AND immediately offers host111 (pending_ack) to agy-waiter in the same sweep!
+	now = t0.Add(42 * time.Minute)
+	if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+		t.Fatalf("advance at 42m: %v", err)
+	}
+	active, err = svc.ListComputeLeases(ctx, "host111", "agy-holder", "active")
+	wantDeadline2 := t0.Add(47 * time.Minute).Unix()
+	if err != nil || len(active) != 1 || active[0].AffirmDeadline != wantDeadline2 {
+		t.Fatalf("expected AffirmDeadline=%d at 42m, got err=%v leases=%+v", wantDeadline2, err, active)
+	}
+	inbox, err = svc.Inbox(ctx, InboxOptions{AgentID: "agy-holder"})
+	if err != nil || len(inbox.Messages) != 2 {
+		t.Fatalf("expected 2 check-in messages at 42m, got err=%v count=%d", err, len(inbox.Messages))
+	}
+
+	now = t0.Add(47*time.Minute + 1*time.Second)
+	if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+		t.Fatalf("advance at 47m01s: %v", err)
+	}
+
+	stale, err := svc.ListComputeLeases(ctx, "host111", "agy-holder", "stale")
+	if err != nil || len(stale) != 1 || stale[0].LeaseID != leaseID {
+		t.Fatalf("expected holder lease marked stale at 47m01s, got err=%v leases=%+v", err, stale)
+	}
+	inbox, err = svc.Inbox(ctx, InboxOptions{AgentID: "agy-holder"})
+	if err != nil || len(inbox.Messages) != 3 {
+		t.Fatalf("expected 3 messages (2 reminders + 1 stale notice) for agy-holder, got err=%v count=%d", err, len(inbox.Messages))
+	}
+	if !strings.Contains(inbox.Messages[0].Subject, "stale") && !strings.Contains(inbox.Messages[len(inbox.Messages)-1].Subject, "stale") {
+		t.Fatalf("expected stale notification subject in holder inbox, got %+v", inbox.Messages)
+	}
+
+	// agy-waiter must immediately receive a pending_ack offer on host111 in the same sweep!
+	pendingW, err := svc.ListComputeLeases(ctx, "host111", "agy-waiter", "pending_ack")
+	if err != nil || len(pendingW) != 1 {
+		t.Fatalf("expected immediate pending_ack offer for agy-waiter after auto-stale, got err=%v leases=%+v", err, pendingW)
+	}
+
+	// Both HeartbeatComputeLease and AffirmComputeLease must reject the stale lease.
+	if _, err := svc.HeartbeatComputeLease(ctx, ComputeHeartbeatInput{
+		LeaseID: leaseID, AgentID: "agy-holder",
+	}); err == nil || !strings.Contains(err.Error(), "AFFIRM_REQUIRED") {
+		t.Fatalf("expected AFFIRM_REQUIRED from heartbeat on stale lease, got err=%v", err)
+	}
+	if _, err := svc.AffirmComputeLease(ctx, ComputeAffirmInput{
+		LeaseID: leaseID, AgentID: "agy-holder", Reason: "too late",
+	}); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("expected stale rejection from affirm on stale lease, got err=%v", err)
+	}
+}

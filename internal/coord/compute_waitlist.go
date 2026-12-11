@@ -403,6 +403,98 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool
 	mutated := false
 	var msgs []SendMessageInput
 
+	// 0. Enforce 20-minute compute lease affirmation check-ins and auto-stale past grace deadline.
+	var rawLeases []ComputeLeaseRecord
+	_ = forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
+		var l ComputeLeaseRecord
+		if DecodeComputeLeaseRecord(doc, &l) == nil && l.LeaseID != "" {
+			rawLeases = append(rawLeases, l)
+		}
+		return nil
+	})
+	waiterCount := -1
+	for _, l := range rawLeases {
+		if l.State != "active" {
+			continue
+		}
+		if l.ExpiresAt > 0 && nowUnix > l.ExpiresAt {
+			continue
+		}
+		lastAff := l.LastAffirmedAt
+		if lastAff == 0 {
+			lastAff = l.CreatedAt
+		}
+		nextAff := l.NextAffirmAt
+		if nextAff == 0 && lastAff > 0 {
+			nextAff = lastAff + DefaultComputeAffirmIntervalSec
+		}
+		if nextAff <= 0 {
+			continue
+		}
+
+		// Case A: past grace deadline -> persist stale and notify holder.
+		if l.AffirmDeadline > 0 && nowUnix > l.AffirmDeadline {
+			l.State = "stale"
+			l.UpdatedAt = nowUnix
+			l.UpdatedAtISO = nowISO
+			if raw, err := jsoncodec.Marshal(l); err == nil {
+				if err := s.putDoc(s.computeLeaseCol, []byte(l.LeaseID), raw); err == nil {
+					mutated = true
+				}
+			}
+			msgs = append(msgs, SendMessageInput{
+				FromAgentID: computeSchedulerAgentID,
+				ToAgentID:   l.HolderAgentID,
+				Priority:    "high",
+				Repo:        l.Repo,
+				TaskRef:     l.TaskRef,
+				Subject:     fmt.Sprintf("Compute lease marked stale — missed 20m affirmation (%s)", l.HostID),
+				Body: fmt.Sprintf("Compute lease %s on %s was marked stale after missing its %dm affirmation deadline (%s). "+
+					"Its slots have been released back to the compute pool. "+
+					"Check %s and kill any running process from this lease if it is no longer needed, or re-acquire a lease if work must continue.",
+					l.LeaseID, l.HostID, DefaultComputeAffirmGraceSec/60, l.AffirmDeadlineISO, l.HostID),
+			})
+			continue
+		}
+
+		// Case B: check-in due, reminder not yet sent for this cycle.
+		if nowUnix >= nextAff && l.AffirmReminderSentAt < lastAff {
+			l.AffirmReminderSentAt = nowUnix
+			l.AffirmDeadline = nowUnix + DefaultComputeAffirmGraceSec
+			l.AffirmDeadlineISO = time.Unix(l.AffirmDeadline, 0).UTC().Format(time.RFC3339)
+			l.LastAffirmedAt = lastAff
+			l.NextAffirmAt = nextAff
+			l.NextAffirmISO = time.Unix(nextAff, 0).UTC().Format(time.RFC3339)
+			l.UpdatedAt = nowUnix
+			l.UpdatedAtISO = nowISO
+			if raw, err := jsoncodec.Marshal(l); err == nil {
+				if err := s.putDoc(s.computeLeaseCol, []byte(l.LeaseID), raw); err == nil {
+					mutated = true
+				}
+			}
+			if waiterCount < 0 {
+				waiterCount = len(s.loadComputeWaitersLocked(now))
+			}
+			heldMin := max(int64(1), (nowUnix-l.CreatedAt)/60)
+			msgs = append(msgs, SendMessageInput{
+				FromAgentID: computeSchedulerAgentID,
+				ToAgentID:   l.HolderAgentID,
+				Priority:    "high",
+				Repo:        l.Repo,
+				TaskRef:     l.TaskRef,
+				Subject:     fmt.Sprintf("ACTION REQUIRED: 20m compute lease check-in on %s (affirm within %dm)", l.HostID, DefaultComputeAffirmGraceSec/60),
+				Body: fmt.Sprintf("Your compute lease %s on %s has been held for %dm (%d agent(s) waiting in compute waitlist).\n"+
+					"1. Inspect your running job on %s (CPU/progress/ETA — is it stuck, single-threaded, or taking too long?).\n"+
+					"2. If still appropriate: call compute_lease(action=\"affirm\", lease_id=%q, agent_id=%q, reason=\"<observed progress & ETA>\") before %s (within %dm).\n"+
+					"3. Otherwise: kill the job and call compute_lease(action=\"release\", lease_id=%q, agent_id=%q).",
+					l.LeaseID, l.HostID, heldMin, waiterCount,
+					l.HostID,
+					l.LeaseID, l.HolderAgentID, l.AffirmDeadlineISO, DefaultComputeAffirmGraceSec/60,
+					l.LeaseID, l.HolderAgentID),
+			})
+		}
+	}
+
 	// 1. Expire any waiter with now > waiter.ExpiresAt.
 	rawWaiters := s.loadAllComputeWaitersRawLocked()
 	for _, w := range rawWaiters {
@@ -708,6 +800,12 @@ func (s *Service) AcceptComputeLease(_ context.Context, in ComputeAcceptInput) (
 	rec.UpdatedAtISO = nowISO
 	rec.ExpiresAt = expUnix
 	rec.ExpiresAtISO = time.Unix(expUnix, 0).UTC().Format(time.RFC3339)
+	rec.LastAffirmedAt = nowUnix
+	rec.NextAffirmAt = nowUnix + DefaultComputeAffirmIntervalSec
+	rec.NextAffirmISO = time.Unix(rec.NextAffirmAt, 0).UTC().Format(time.RFC3339)
+	rec.AffirmDeadline = 0
+	rec.AffirmDeadlineISO = ""
+	rec.AffirmReminderSentAt = 0
 	if strings.TrimSpace(in.SessionID) != "" {
 		rec.HolderSessionID = strings.TrimSpace(in.SessionID)
 	}

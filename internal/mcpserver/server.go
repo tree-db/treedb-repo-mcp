@@ -3835,12 +3835,12 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "compute_lease",
-			Description: "Capacity-aware compute slot and exclusive benchmark leasing with FIFO waitlist and 60s ack-to-accept offers. If busy, pass wait_if_busy=true, arm watch_messages.py --once --no-replay, and call action=\"accept\" with lease_id within 60s of the offer message (unacked offers move active agents to the back of the queue and drop inactive agents).",
+			Description: "Capacity-aware compute slot and exclusive benchmark leasing with FIFO waitlist, 60s ack-to-accept offers, and 20-minute affirmation check-ins. If busy, pass wait_if_busy=true, arm watch_messages.py --once --no-replay, and call action=\"accept\" with lease_id within 60s of the offer message (unacked offers move active agents to the back of the queue and drop inactive agents). Leases held past 20m receive a high-priority check-in reminder and must call action=\"affirm\" with a non-empty reason (observed progress/ETA) within 5m or be marked stale.",
 			Annotations: localWriteAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":        map[string]any{"type": "string", "enum": []string{"list", "status", "recommend", "acquire", "accept", "decline", "cancel_wait", "heartbeat", "renew", "release", "override"}},
+					"action":        map[string]any{"type": "string", "enum": []string{"list", "status", "recommend", "acquire", "accept", "decline", "cancel_wait", "heartbeat", "renew", "affirm", "release", "override"}},
 					"lease_id":      map[string]any{"type": "string"},
 					"host_id":       map[string]any{"type": "string"},
 					"auto_pick":     map[string]any{"type": "boolean"},

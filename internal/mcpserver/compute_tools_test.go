@@ -248,6 +248,34 @@ func TestComputeHostAndLeaseMCPTools(t *testing.T) {
 	if isErr || !strings.Contains(accTxt, `"accepted":true`) || !strings.Contains(accTxt, `"acquired":true`) {
 		t.Fatalf("accept failed: isErr=%v body=%s", isErr, accTxt)
 	}
+
+	// Affirm via MCP tool: empty reason rejected, valid reason succeeds.
+	affErrTxt, isErr := call("compute_lease", map[string]any{
+		"action":   "affirm",
+		"lease_id": listEnv.Leases[0].LeaseID,
+		"agent_id": "agy-waiter",
+		"reason":   "",
+	})
+	if !isErr || !strings.Contains(affErrTxt, "reason is required") {
+		t.Fatalf("expected empty-reason affirm to fail, got isErr=%v body=%s", isErr, affErrTxt)
+	}
+	affTxt, isErr := call("compute_lease", map[string]any{
+		"action":   "affirm",
+		"lease_id": listEnv.Leases[0].LeaseID,
+		"agent_id": "agy-waiter",
+		"reason":   "go test -race 60% complete, ETA 8m",
+	})
+	if isErr {
+		t.Fatalf("affirm failed: %s", affTxt)
+	}
+	var affRes coord.ComputeLeaseResult
+	if err := json.Unmarshal([]byte(affTxt), &affRes); err != nil {
+		t.Fatalf("decode affirm result: %v (%s)", err, affTxt)
+	}
+	if !affRes.Affirmed || !affRes.Renewed || affRes.Lease == nil ||
+		affRes.Lease.AffirmCount != 1 || affRes.Lease.LastAffirmReason != "go test -race 60% complete, ETA 8m" {
+		t.Fatalf("unexpected affirm result: %+v", affRes)
+	}
 }
 
 func TestMCPAgentAndComputeLeaseListIncludeStale(t *testing.T) {

@@ -6124,7 +6124,19 @@ function applyComputePoolData(data) {
           const ackBadge = isPendingAck
             ? `<span class="pill warn mono" title="Awaiting agent accept">PENDING ACK${l.ack_in_sec != null && l.ack_in_sec >= 0 ? ` (${l.ack_in_sec}s)` : ''}</span>`
             : '';
-          return `<div class="compute-lease-chip"><span class="pill ${pillClass}">${esc(l.workload || 'job')}${l.exclusive ? ' [EXCL]' : ` (${l.slots}s)`}</span>${ackBadge}<strong>${esc(l.holder_agent_id)}</strong><button type="button" class="sm ${isStale ? 'danger' : 'secondary'}" onclick="releaseComputeLease('${esc(l.lease_id)}')">${isStale ? 'Release Stale' : 'Release'}</button></div>`;
+          let affirmBadge = '';
+          if (!isStale && !isPendingAck) {
+            if (l.affirm_deadline) {
+              const tipParts = [];
+              if (l.affirm_deadline_iso) tipParts.push('Affirm deadline: ' + l.affirm_deadline_iso);
+              if (l.last_affirm_reason) tipParts.push('Last reason: ' + l.last_affirm_reason);
+              affirmBadge = `<span class="pill warn" title="${esc(tipParts.join(' · ') || '20m affirmation check-in due')}">affirm due</span>`;
+            } else if ((l.affirm_count || 0) > 0) {
+              const tip = l.last_affirm_reason ? `Last affirm: ${l.last_affirm_reason}` : `Affirmed ${l.affirm_count} time(s)`;
+              affirmBadge = `<span class="pill" title="${esc(tip)}">affirmed ×${l.affirm_count}</span>`;
+            }
+          }
+          return `<div class="compute-lease-chip"><span class="pill ${pillClass}">${esc(l.workload || 'job')}${l.exclusive ? ' [EXCL]' : ` (${l.slots}s)`}</span>${ackBadge}${affirmBadge}<strong>${esc(l.holder_agent_id)}</strong><button type="button" class="sm ${isStale ? 'danger' : 'secondary'}" onclick="releaseComputeLease('${esc(l.lease_id)}')">${isStale ? 'Release Stale' : 'Release'}</button></div>`;
         }).join('') || '<span class="muted" style="font-size:12px">idle</span>';
         const toggleStatus = h.status === 'draining' ? 'active' : 'draining';
         const toggleLabel = h.status === 'draining' ? 'Resume' : 'Drain';

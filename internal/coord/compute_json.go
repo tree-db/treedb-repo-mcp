@@ -146,6 +146,26 @@ func DecodeComputeLeaseRecord(data []byte, rec *ComputeLeaseRecord) error {
 			rec.ExpiresAtISO, err = jsoncodec.String(val, dt, &scratch)
 		case "ttl_sec":
 			rec.TTLSec, err = jsoncodec.Int64(val, dt)
+		case "last_affirmed_at":
+			rec.LastAffirmedAt, err = jsoncodec.Int64(val, dt)
+		case "next_affirm_at":
+			rec.NextAffirmAt, err = jsoncodec.Int64(val, dt)
+		case "next_affirm_iso":
+			rec.NextAffirmISO, err = jsoncodec.String(val, dt, &scratch)
+		case "affirm_in_sec":
+			rec.AffirmInSec, err = jsoncodec.Int64(val, dt)
+		case "affirm_deadline":
+			rec.AffirmDeadline, err = jsoncodec.Int64(val, dt)
+		case "affirm_deadline_iso":
+			rec.AffirmDeadlineISO, err = jsoncodec.String(val, dt, &scratch)
+		case "affirm_reminder_sent_at":
+			rec.AffirmReminderSentAt, err = jsoncodec.Int64(val, dt)
+		case "affirm_count":
+			var v int64
+			v, err = jsoncodec.Int64(val, dt)
+			rec.AffirmCount = int(v)
+		case "last_affirm_reason":
+			rec.LastAffirmReason, err = jsoncodec.String(val, dt, &scratch)
 		case "overrides":
 			if dt == jsonparser.Null {
 				rec.Overrides = nil
