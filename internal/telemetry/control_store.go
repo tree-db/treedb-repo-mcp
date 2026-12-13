@@ -963,20 +963,32 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 		if recheckPlan && ctx.Err() == nil {
 			if postPlan, postErr := c.manager.CompactStoragePlan(ctx, opts); postErr == nil {
 				compactRes.Storage.RemainingDebt = postPlan.Storage.RemainingDebt
-				if ctx.Err() == nil && (postPlan.Storage.RemainingDebt.ValueLogRewriteSegments > 0 ||
-					postPlan.Storage.RemainingDebt.ValueLogGCSegments > 0 ||
-					postPlan.Storage.RemainingDebt.LeafGCGenerations > 0) {
-					c.syncMu.Lock()
-					if followRes, followErr := c.manager.CompactStorage(ctx, opts); followErr == nil {
-						_ = c.settleRetiringLeafGenerationsLocked(ctx, &followRes.Storage)
-						compactRes.Storage.RemainingDebt = followRes.Storage.RemainingDebt
-					}
-					c.syncMu.Unlock()
-					if ctx.Err() == nil {
-						if finalPlan, finalErr := c.manager.CompactStoragePlan(ctx, opts); finalErr == nil {
-							compactRes.Storage.RemainingDebt = finalPlan.Storage.RemainingDebt
-						}
-					}
+			}
+		}
+		for settlePass := 0; settlePass < 2 && compactErr == nil && ctx.Err() == nil &&
+			!compactStorageHasDeferredPhase(compactRes.Storage.Phases) &&
+			(compactRes.Storage.RemainingDebt.ValueLogRewriteSegments > 0 ||
+				compactRes.Storage.RemainingDebt.ValueLogGCSegments > 0 ||
+				compactRes.Storage.RemainingDebt.LeafGCGenerations > 0); settlePass++ {
+			c.syncMu.Lock()
+			if c.backend != nil {
+				if err := c.backend.RefreshCommandWALCheckpointFallback(); err == nil {
+					_ = c.backend.Checkpoint()
+				}
+			}
+			followRes, followErr := c.manager.CompactStorage(ctx, opts)
+			followRecheck := false
+			if followErr == nil && ctx.Err() == nil {
+				followRecheck = c.settleRetiringLeafGenerationsLocked(ctx, &followRes.Storage)
+			}
+			c.syncMu.Unlock()
+			if followErr != nil {
+				break
+			}
+			compactRes.Storage.RemainingDebt = followRes.Storage.RemainingDebt
+			if followRecheck && ctx.Err() == nil {
+				if finalPlan, finalErr := c.manager.CompactStoragePlan(ctx, opts); finalErr == nil {
+					compactRes.Storage.RemainingDebt = finalPlan.Storage.RemainingDebt
 				}
 			}
 		}
