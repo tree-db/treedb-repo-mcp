@@ -530,6 +530,17 @@ func (c *packSyncController) RefreshNow(ctx context.Context) (bool, releasepack.
 	return true, res, swapErr
 }
 
+type syncStderrWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncStderrWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
 func runPackMCPWithIO(
 	ctx context.Context,
 	pf packFlags,
@@ -542,6 +553,9 @@ func runPackMCPWithIO(
 	stderr io.Writer,
 	onListen func(addr string),
 ) error {
+	if stderr != nil {
+		stderr = &syncStderrWriter{w: stderr}
+	}
 	if err := validatePackFlagExclusion(explicit); err != nil {
 		return err
 	}
@@ -613,6 +627,9 @@ func runPackMCPWithIO(
 		return fmt.Errorf("listen %q: %w", addr, err)
 	}
 	boundAddr := ln.Addr().String()
+	if stderr != nil {
+		fmt.Fprintf(stderr, "[pack-mcp] listening on http://%s/mcp (health: /health, pack=%s)\n", boundAddr, resolved.PackSource)
+	}
 	if onListen != nil {
 		onListen(boundAddr)
 	}
@@ -638,9 +655,6 @@ func runPackMCPWithIO(
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		if stderr != nil {
-			fmt.Fprintf(stderr, "[pack-mcp] listening on http://%s/mcp (health: /health, pack=%s)\n", boundAddr, resolved.PackSource)
-		}
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

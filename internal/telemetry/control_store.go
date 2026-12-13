@@ -963,6 +963,21 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 		if recheckPlan && ctx.Err() == nil {
 			if postPlan, postErr := c.manager.CompactStoragePlan(ctx, opts); postErr == nil {
 				compactRes.Storage.RemainingDebt = postPlan.Storage.RemainingDebt
+				if ctx.Err() == nil && (postPlan.Storage.RemainingDebt.ValueLogRewriteSegments > 0 ||
+					postPlan.Storage.RemainingDebt.ValueLogGCSegments > 0 ||
+					postPlan.Storage.RemainingDebt.LeafGCGenerations > 0) {
+					c.syncMu.Lock()
+					if followRes, followErr := c.manager.CompactStorage(ctx, opts); followErr == nil {
+						_ = c.settleRetiringLeafGenerationsLocked(ctx, &followRes.Storage)
+						compactRes.Storage.RemainingDebt = followRes.Storage.RemainingDebt
+					}
+					c.syncMu.Unlock()
+					if ctx.Err() == nil {
+						if finalPlan, finalErr := c.manager.CompactStoragePlan(ctx, opts); finalErr == nil {
+							compactRes.Storage.RemainingDebt = finalPlan.Storage.RemainingDebt
+						}
+					}
+				}
 			}
 		}
 		c.writeMu.Unlock()
