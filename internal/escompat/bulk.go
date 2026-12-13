@@ -12,11 +12,11 @@ import (
 	"time"
 
 	"github.com/buger/jsonparser"
-	"github.com/snissn/gomap/TreeDB/collections"
+	"treedb.dev/collections"
 
-	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 // MaxBulkBodyBytes caps NDJSON /_bulk request bodies at 32 MiB.

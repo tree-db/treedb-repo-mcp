@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/daemon"
-	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
 )
 
 func initGuardrailsGitRepo(t *testing.T, dir string) {

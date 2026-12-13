@@ -6,8 +6,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 const (

@@ -13,17 +13,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snissn/gomap/TreeDB/collections"
+	"treedb.dev/collections"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/coord"
-	"github.com/snissn/treedb-repo-mcp/internal/daemon"
-	"github.com/snissn/treedb-repo-mcp/internal/dashboard"
-	"github.com/snissn/treedb-repo-mcp/internal/ingest"
-	"github.com/snissn/treedb-repo-mcp/internal/memory"
-	"github.com/snissn/treedb-repo-mcp/internal/search"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
-	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/coord"
+	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
+	"github.com/tree-db/treedb-repo-mcp/internal/dashboard"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
+	"github.com/tree-db/treedb-repo-mcp/internal/memory"
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
 )
 
 func seedMigrationRepoFixture(t *testing.T, withVectors bool) (config.Config, string) {

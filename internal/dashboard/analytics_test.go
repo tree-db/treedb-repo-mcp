@@ -12,12 +12,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/coord"
-	"github.com/snissn/treedb-repo-mcp/internal/daemon"
-	"github.com/snissn/treedb-repo-mcp/internal/memory"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
-	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/coord"
+	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
+	"github.com/tree-db/treedb-repo-mcp/internal/memory"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
 )
 
 func TestDashboardToolCallAnalyticsAPIsAndHTML(t *testing.T) {

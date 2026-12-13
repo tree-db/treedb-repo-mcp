@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/snissn/gomap/TreeDB/collections"
-	"github.com/snissn/gomap/TreeDB/collections/chunking"
+	"treedb.dev/collections"
+	"treedb.dev/collections/chunking"
 )
 
 // IsTemplateV1 reports whether col stores documents in DocumentFormatTemplateV1.

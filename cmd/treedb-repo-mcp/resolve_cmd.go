@@ -13,11 +13,11 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/depresolve"
-	"github.com/snissn/treedb-repo-mcp/internal/hub"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
-	"github.com/snissn/treedb-repo-mcp/internal/releasepack"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/depresolve"
+	"github.com/tree-db/treedb-repo-mcp/internal/hub"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/releasepack"
 )
 
 type mapOverrideFlag map[string]string

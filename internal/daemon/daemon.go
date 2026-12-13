@@ -17,16 +17,16 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
-	"github.com/snissn/gomap/TreeDB/collections"
+	"treedb.dev/collections"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/escompat"
-	"github.com/snissn/treedb-repo-mcp/internal/ingest"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
-	"github.com/snissn/treedb-repo-mcp/internal/localembed"
-	"github.com/snissn/treedb-repo-mcp/internal/memory"
-	"github.com/snissn/treedb-repo-mcp/internal/search"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/escompat"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/localembed"
+	"github.com/tree-db/treedb-repo-mcp/internal/memory"
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 // StatusReport summarizes the live state of a repository store and optional daemon.

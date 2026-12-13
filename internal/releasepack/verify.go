@@ -16,12 +16,12 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/snissn/compress/zstd"
-	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/tree-db/compress/zstd"
+	backenddb "treedb.dev/db"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/search"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 // ExtractOptions configures safe, streaming verification and extraction of a

@@ -18,9 +18,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snissn/compress/gzip"
+	"github.com/tree-db/compress/gzip"
 
-	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest/extract"
 )
 
 func writeExecutableScript(t *testing.T, dir, name, body string) string {

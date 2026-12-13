@@ -14,13 +14,13 @@ import (
 	"sync"
 	"testing"
 
-	snissngzip "github.com/snissn/compress/gzip"
+	snissngzip "github.com/tree-db/compress/gzip"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/coord"
-	"github.com/snissn/treedb-repo-mcp/internal/daemon"
-	"github.com/snissn/treedb-repo-mcp/internal/memory"
-	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/coord"
+	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
+	"github.com/tree-db/treedb-repo-mcp/internal/memory"
+	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
 )
 
 func initBenchGitRepo(b *testing.B, dir string) {

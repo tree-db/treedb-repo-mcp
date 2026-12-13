@@ -5,10 +5,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/snissn/gomap/TreeDB/collections"
+	"treedb.dev/collections"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	ingestcontracts "github.com/snissn/treedb-repo-mcp/internal/ingest/contracts"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	ingestcontracts "github.com/tree-db/treedb-repo-mcp/internal/ingest/contracts"
 )
 
 func openTestContractsStore(t *testing.T, dataDir string, readOnly bool) *Store {

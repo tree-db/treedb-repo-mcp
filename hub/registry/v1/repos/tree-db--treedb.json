@@ -1,0 +1,26 @@
+{
+  "registry_format_version": 1,
+  "repo": "tree-db/treedb",
+  "title": "TreeDB",
+  "description": "100% pure-Go (CGO_ENABLED=0), MIT-licensed embedded and server database engine (KV, collections, SQL, BM25, vector, columnar, objstore).",
+  "homepage": "https://treedb.dev",
+  "license_spdx": "MIT",
+  "topics": [
+    "database",
+    "storage-engine",
+    "treedb",
+    "go"
+  ],
+  "packages": [
+    {
+      "ecosystem": "go",
+      "name": "treedb.dev",
+      "tag_template": "v{version}"
+    }
+  ],
+  "provenance": {
+    "mode": "upstream_release",
+    "source_repo": "tree-db/treedb",
+    "attestation_required": false
+  }
+}

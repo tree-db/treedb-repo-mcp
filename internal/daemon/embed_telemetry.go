@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
+	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
 )
 
 const (

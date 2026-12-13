@@ -5,7 +5,7 @@ import (
 
 	"github.com/buger/jsonparser"
 
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 // DecodeComputeHostRecord decodes a ComputeHostRecord JSON document using buger/jsonparser.

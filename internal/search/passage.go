@@ -8,9 +8,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/snissn/gomap/TreeDB/collections"
+	"treedb.dev/collections"
 
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 const (

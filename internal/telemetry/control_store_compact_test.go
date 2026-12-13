@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	treedb "github.com/snissn/gomap/TreeDB"
-	backenddb "github.com/snissn/gomap/TreeDB/db"
+	treedb "treedb.dev"
+	backenddb "treedb.dev/db"
 
-	"github.com/snissn/treedb-repo-mcp/internal/coord"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/coord"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 func syntheticIncompressibleText(seed int, targetLen int) string {

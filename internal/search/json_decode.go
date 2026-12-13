@@ -5,9 +5,9 @@ import (
 
 	"github.com/buger/jsonparser"
 
-	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
-	"github.com/snissn/treedb-repo-mcp/internal/okf"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest/extract"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/okf"
 )
 
 func decodeStoredPackedCalls(raw []byte, out *[]storedPackedCall) error {

@@ -6,14 +6,14 @@
 # Optional environment overrides:
 #   TREEDB_MCP_VERSION      Release tag to install (default: latest; e.g. v0.2.0)
 #   TREEDB_MCP_INSTALL_DIR  Destination directory (default: $HOME/.local/bin)
-#   TREEDB_MCP_REPO         GitHub owner/repo (default: snissn/treedb-repo-mcp)
+#   TREEDB_MCP_REPO         GitHub owner/repo (default: tree-db/treedb-repo-mcp)
 #   TREEDB_MCP_BASE_URL     Custom release download base URL (for mirrors/testing)
 #   TREEDB_MCP_SKIP_EXEC    Set to 1 to skip running `treedb-repo-mcp version` after install
 #   TREEDB_MCP_AUTO_SETUP   Set to 1 to automatically run `treedb-repo-mcp setup` (wires MCP + skills + directives)
 
 set -eu
 
-REPO="${TREEDB_MCP_REPO:-snissn/treedb-repo-mcp}"
+REPO="${TREEDB_MCP_REPO:-tree-db/treedb-repo-mcp}"
 INSTALL_DIR="${TREEDB_MCP_INSTALL_DIR:-${HOME}/.local/bin}"
 VERSION="${TREEDB_MCP_VERSION:-latest}"
 BASE_URL="${TREEDB_MCP_BASE_URL:-}"

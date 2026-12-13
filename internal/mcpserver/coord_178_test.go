@@ -12,12 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/coord"
-	"github.com/snissn/treedb-repo-mcp/internal/daemon"
-	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
-	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/coord"
+	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
+	"github.com/tree-db/treedb-repo-mcp/internal/mcpserver"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
 )
 
 func TestMultiRepoMCP178CanonicalRepoSessionMailboxAndLeaseIDOnly(t *testing.T) {

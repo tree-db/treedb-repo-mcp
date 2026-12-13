@@ -9,7 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/snissn/gomap/TreeDB/collections/embedding"
+	"treedb.dev/collections/embedding"
 )
 
 const (

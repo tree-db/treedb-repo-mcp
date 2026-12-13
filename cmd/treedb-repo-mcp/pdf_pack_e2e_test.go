@@ -14,8 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/snissn/treedb-repo-mcp/internal/releasepack"
-	"github.com/snissn/treedb-repo-mcp/internal/search"
+	"github.com/tree-db/treedb-repo-mcp/internal/releasepack"
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
 )
 
 func TestCLIPDFPortablePackZeroCloneDocsProfileE2E(t *testing.T) {

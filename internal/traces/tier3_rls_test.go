@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	treedb "github.com/snissn/gomap/TreeDB"
-	"github.com/snissn/gomap/TreeDB/collections"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
 )
 
 func TestTraceStore_Tier3EncryptionAtRest_FailClosedReopen(t *testing.T) {

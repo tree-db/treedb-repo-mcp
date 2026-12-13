@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 const (

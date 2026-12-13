@@ -9,8 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
-	"github.com/snissn/treedb-repo-mcp/internal/traces"
+	"github.com/tree-db/treedb-repo-mcp/internal/mcpserver"
+	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
 func callMCPToolJSON(t *testing.T, srv *mcpserver.Server, name string, args map[string]any) (string, bool) {

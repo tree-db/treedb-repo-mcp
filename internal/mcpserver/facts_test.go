@@ -7,11 +7,11 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/facts"
-	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
-	"github.com/snissn/treedb-repo-mcp/internal/search"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/facts"
+	"github.com/tree-db/treedb-repo-mcp/internal/mcpserver"
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 func TestMCPQueryFactsAndProfileGating(t *testing.T) {

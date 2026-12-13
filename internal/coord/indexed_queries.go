@@ -5,10 +5,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/snissn/gomap/TreeDB/collections"
+	"treedb.dev/collections"
 
-	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 // IndexTelemetrySnapshot reports live TreeDB secondary-index utilization.

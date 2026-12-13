@@ -10,9 +10,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/mem0api"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/mem0api"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 func openTestStore(t *testing.T, dataDir string, readOnly bool) *store.Store {

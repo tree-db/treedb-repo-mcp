@@ -16,13 +16,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snissn/compress/zstd"
+	"github.com/tree-db/compress/zstd"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
-	"github.com/snissn/treedb-repo-mcp/internal/releasepack"
-	"github.com/snissn/treedb-repo-mcp/internal/search"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/releasepack"
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 func seedCommandWALDurableStore(t *testing.T, headSHA string) (config.Config, string) {

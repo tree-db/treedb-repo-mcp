@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"unicode/utf8"
 
-	"github.com/snissn/treedb-repo-mcp/internal/crypto"
-	"github.com/snissn/treedb-repo-mcp/internal/memory"
+	"github.com/tree-db/treedb-repo-mcp/internal/crypto"
+	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 )
 
 // TruncationMarker is appended to oversized payload fields when truncated to MaxPayloadBytes.

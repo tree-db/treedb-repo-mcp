@@ -23,8 +23,8 @@ import (
 	"github.com/buger/jsonparser"
 	"github.com/zeebo/xxh3"
 
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
-	"github.com/snissn/treedb-repo-mcp/internal/memory"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 )
 
 const (

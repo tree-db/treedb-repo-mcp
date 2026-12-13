@@ -12,9 +12,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/snissn/gomap/TreeDB/collections/embedding"
+	"treedb.dev/collections/embedding"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
 )
 
 type failoverEndpoint struct {

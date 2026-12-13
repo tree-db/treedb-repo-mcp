@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/snissn/gomap/TreeDB/collections"
+	"treedb.dev/collections"
 )
 
 func TestIsRetriableRootPublishErrIncludesConcurrentMutation(t *testing.T) {

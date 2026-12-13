@@ -5,8 +5,8 @@ import (
 	"sort"
 	"strings"
 
-	ingestcontracts "github.com/snissn/treedb-repo-mcp/internal/ingest/contracts"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	ingestcontracts "github.com/tree-db/treedb-repo-mcp/internal/ingest/contracts"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 // RepoContractStore pairs a logical repository name with its opened TreeDB store

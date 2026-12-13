@@ -9,9 +9,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/crypto"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/crypto"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 func runKeyCommand(args []string) error {

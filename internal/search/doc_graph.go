@@ -11,11 +11,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/snissn/gomap/TreeDB/collections"
+	"treedb.dev/collections"
 
-	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
-	"github.com/snissn/treedb-repo-mcp/internal/okf"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/okf"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 func isLocalPathEdgeKind(kind string) bool {

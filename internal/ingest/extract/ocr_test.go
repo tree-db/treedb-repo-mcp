@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
-	"github.com/snissn/treedb-repo-mcp/internal/localembed"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest/extract"
+	"github.com/tree-db/treedb-repo-mcp/internal/localembed"
 )
 
 func writeFakePNG(t *testing.T, dir, name string, payload string) string {

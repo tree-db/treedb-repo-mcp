@@ -8,10 +8,10 @@ import (
 	"time"
 
 	"github.com/buger/jsonparser"
-	treedb "github.com/snissn/gomap/TreeDB"
-	backenddb "github.com/snissn/gomap/TreeDB/db"
+	treedb "treedb.dev"
+	backenddb "treedb.dev/db"
 
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 const (

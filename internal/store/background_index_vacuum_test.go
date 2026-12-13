@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	treedb "github.com/snissn/gomap/TreeDB"
-	"github.com/snissn/gomap/TreeDB/collections"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
 )
 
 func TestBuildRWTreeDBOptionsBackgroundIndexVacuumInterval(t *testing.T) {

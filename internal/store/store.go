@@ -19,15 +19,15 @@ import (
 	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
-	treedb "github.com/snissn/gomap/TreeDB"
-	"github.com/snissn/gomap/TreeDB/collections"
-	"github.com/snissn/gomap/TreeDB/collections/embedding"
-	backenddb "github.com/snissn/gomap/TreeDB/db"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+	"treedb.dev/collections/embedding"
+	backenddb "treedb.dev/db"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
-	_ "github.com/snissn/treedb-repo-mcp/internal/localembed"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	_ "github.com/tree-db/treedb-repo-mcp/internal/localembed"
 )
 
 const (

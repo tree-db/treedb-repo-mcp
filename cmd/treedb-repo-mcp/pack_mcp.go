@@ -14,15 +14,15 @@ import (
 	"sync"
 	"time"
 
-	treedb "github.com/snissn/gomap/TreeDB"
+	treedb "treedb.dev"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/daemon"
-	"github.com/snissn/treedb-repo-mcp/internal/ingest"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
-	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
-	"github.com/snissn/treedb-repo-mcp/internal/releasepack"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/mcpserver"
+	"github.com/tree-db/treedb-repo-mcp/internal/releasepack"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 type packFlags struct {

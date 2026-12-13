@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest/extract"
 )
 
 func readXLSX(ctx context.Context, path string, maxBytes int64, tableName, keyColumn string, emit func(Row) error) error {

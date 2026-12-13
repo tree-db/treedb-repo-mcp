@@ -10,10 +10,10 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/snissn/gomap/TreeDB/collections"
-	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"treedb.dev/collections"
+	backenddb "treedb.dev/db"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
 )
 
 func TestIsRetryableVectorIndexRebuildError(t *testing.T) {

@@ -16,7 +16,6 @@ permissions:
 
 env:
   GOPROXY: https://proxy.golang.org,direct
-  GONOSUMDB: github.com/snissn/gomap
 
 jobs:
   verify:
@@ -86,7 +85,7 @@ jobs:
 
           go build \
             -trimpath \
-            -ldflags "-s -w -X github.com/snissn/treedb-repo-mcp/internal/mcpserver.ServerVersion=${VERSION}" \
+            -ldflags "-s -w -X github.com/tree-db/treedb-repo-mcp/internal/mcpserver.ServerVersion=${VERSION}" \
             -o "${STAGE}/treedb-repo-mcp" \
             ./cmd/treedb-repo-mcp
 

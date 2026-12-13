@@ -8,14 +8,14 @@ import (
 	"strings"
 	"testing"
 
-	treedb "github.com/snissn/gomap/TreeDB"
-	"github.com/snissn/gomap/TreeDB/collections"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
-	"github.com/snissn/treedb-repo-mcp/internal/search"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 func TestCodeAnalyzerRetrievalEval(t *testing.T) {
@@ -299,7 +299,7 @@ func BenchmarkCodeAnalyzer(b *testing.B) {
 
 import (
 	"context"
-	"github.com/snissn/gomap/TreeDB/collections"
+	"treedb.dev/collections"
 )
 
 type HTTPServerConfig struct {

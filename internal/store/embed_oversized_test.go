@@ -14,7 +14,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
 )
 
 type stubContextReporter struct {

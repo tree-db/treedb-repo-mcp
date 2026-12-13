@@ -15,7 +15,7 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"github.com/snissn/treedb-repo-mcp/internal/ingest/symbols"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest/symbols"
 )
 
 // ContractsVersion is bumped whenever the HTTP contract extraction format or

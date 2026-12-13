@@ -12,12 +12,12 @@ import (
 	"testing"
 	"time"
 
-	treedb "github.com/snissn/gomap/TreeDB"
-	backenddb "github.com/snissn/gomap/TreeDB/db"
+	treedb "treedb.dev"
+	backenddb "treedb.dev/db"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
-	"github.com/snissn/treedb-repo-mcp/pkg/agentmemory"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/pkg/agentmemory"
 )
 
 func TestEmbeddedAgentMemoryEngineAndMCPHandler(t *testing.T) {

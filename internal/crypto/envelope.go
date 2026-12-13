@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/snissn/compress/zstd"
+	"github.com/tree-db/compress/zstd"
 )
 
 const (

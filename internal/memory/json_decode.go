@@ -6,7 +6,7 @@ import (
 
 	"github.com/buger/jsonparser"
 
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 // DecodeMemoryRecord decodes a MemoryRecord JSON document using buger/jsonparser.

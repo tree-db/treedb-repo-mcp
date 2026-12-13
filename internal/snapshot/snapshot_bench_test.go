@@ -12,10 +12,10 @@ import (
 	"strings"
 	"testing"
 
-	snissngzip "github.com/snissn/compress/gzip"
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/ingest"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	snissngzip "github.com/tree-db/compress/gzip"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 func BenchmarkSnapshotGzipRoundTrip(b *testing.B) {

@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/snissn/gomap/TreeDB/collections"
-	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"treedb.dev/collections"
+	backenddb "treedb.dev/db"
 )
 
 // Attribution: The precomputed depth-1/2/3 incoming reachability tier design

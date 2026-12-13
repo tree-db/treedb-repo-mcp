@@ -7,7 +7,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/snissn/treedb-repo-mcp/internal/depresolve"
+	"github.com/tree-db/treedb-repo-mcp/internal/depresolve"
 )
 
 var (

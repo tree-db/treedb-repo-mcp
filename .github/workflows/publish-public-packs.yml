@@ -54,7 +54,7 @@ jobs:
               gh release create "$tag" \
                 --latest=false \
                 --title "$tag" \
-                --notes "Pre-built zero-server HTTP Range TreeDB pack for $p. Query without cloning via: treedb-repo-mcp query --pack snissn/treedb-repo-mcp@${tag} --remote-range \"<query>\""
+                --notes "Pre-built zero-server HTTP Range TreeDB pack for $p. Query without cloning via: treedb-repo-mcp query --pack tree-db/treedb-repo-mcp@${tag} --remote-range \"<query>\""
             fi
             # Upload immutable generation archive & segment assets first so live
             # readers never see a manifest pointing at not-yet-uploaded files.

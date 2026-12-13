@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/search"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
 )
 
 func BenchmarkHybridSearchCandidateBudget(b *testing.B) {

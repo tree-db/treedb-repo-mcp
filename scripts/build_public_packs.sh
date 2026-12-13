@@ -12,9 +12,9 @@ TREEDB_BIN="${TREEDB_BIN:-treedb-repo-mcp}"
 OUT_DIR="${OUT_DIR:-./dist/public-packs}"
 WORK_DIR="${WORK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/treedb_public_packs_XXXXXX")}"
 PACKS="${PACKS:-ietf-rfcs arxiv-classics}"
-PACK_REPO="${PACK_REPO:-snissn/treedb-repo-mcp}"
+PACK_REPO="${PACK_REPO:-tree-db/treedb-repo-mcp}"
 ARCHIVE_SUFFIX="${ARCHIVE_SUFFIX:-}"
-CURL_UA="${CURL_UA:-treedb-repo-mcp-pack-builder/1.0 (+https://github.com/snissn/treedb-repo-mcp)}"
+CURL_UA="${CURL_UA:-treedb-repo-mcp-pack-builder/1.0 (+https://github.com/tree-db/treedb-repo-mcp)}"
 
 if ! command -v "$TREEDB_BIN" >/dev/null 2>&1 && [ ! -x "$TREEDB_BIN" ]; then
   echo "error: treedb-repo-mcp binary not found: $TREEDB_BIN" >&2

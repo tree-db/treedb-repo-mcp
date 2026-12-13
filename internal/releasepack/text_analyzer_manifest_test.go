@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snissn/compress/zstd"
-	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/tree-db/compress/zstd"
+	"treedb.dev/collections"
 
-	"github.com/snissn/treedb-repo-mcp/internal/releasepack"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/releasepack"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 func TestTextAnalyzerManifestRoundTripAndDefaults(t *testing.T) {

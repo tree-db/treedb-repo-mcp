@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/traces"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
 func TestMultiDaemon_TraceStoreLifecycleAndDisable(t *testing.T) {

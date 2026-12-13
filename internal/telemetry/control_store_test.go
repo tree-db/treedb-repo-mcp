@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/tree-db/treedb-repo-mcp/internal/coord"
 )
 
 func TestControlStoreTurnsEventsSecretGateAndPrune(t *testing.T) {

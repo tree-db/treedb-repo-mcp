@@ -34,12 +34,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/snissn/treedb-repo-mcp.git",
+    "url": "git+https://github.com/tree-db/treedb-repo-mcp.git",
     "directory": "packages/pi-treedb"
   },
   "homepage": "https://treedb.dev/agents",
   "bugs": {
-    "url": "https://github.com/snissn/treedb-repo-mcp/issues"
+    "url": "https://github.com/tree-db/treedb-repo-mcp/issues"
   },
   "license": "MIT",
   "engines": {

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
 )
 
 func TestMultiDaemon_SampleStorageTrend_HourlyThrottlingAndRestartResume(t *testing.T) {

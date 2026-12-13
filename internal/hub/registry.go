@@ -12,8 +12,8 @@ import (
 	"strings"
 
 	"github.com/buger/jsonparser"
-	"github.com/snissn/treedb-repo-mcp/internal/depresolve"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/depresolve"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 const (
@@ -21,13 +21,13 @@ const (
 	RegistryFormatVersion = 1
 
 	// DefaultRegistryURL is the default static GitHub Pages URL for the federated catalog.
-	DefaultRegistryURL = "https://snissn.github.io/treedb-repo-mcp/v1/registry.json"
+	DefaultRegistryURL = "https://tree-db.github.io/treedb-repo-mcp/v1/registry.json"
 
 	// CommunityMirrorRepo is the sole permitted source_repo for community_mirror entries.
 	CommunityMirrorRepo = "snissn/treedb-index-mirror"
 
 	// CoreProjectRepo is the core treedb-repo-mcp repository.
-	CoreProjectRepo = "snissn/treedb-repo-mcp"
+	CoreProjectRepo = "tree-db/treedb-repo-mcp"
 
 	// ProvenanceModeUpstream indicates packs published on the upstream repo's GitHub Releases
 	// (or curated corpus packs published under a dedicated pack_tag).

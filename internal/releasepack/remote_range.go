@@ -15,9 +15,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/snissn/compress/zstd"
-	treedb "github.com/snissn/gomap/TreeDB"
-	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/tree-db/compress/zstd"
+	treedb "treedb.dev"
+	backenddb "treedb.dev/db"
 )
 
 // FetchRemoteRangeOptions configures opening a release pack over HTTP Range

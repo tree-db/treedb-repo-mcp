@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	backenddb "github.com/snissn/gomap/TreeDB/db"
+	backenddb "treedb.dev/db"
 
-	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 )
 
 func TestTraceStore_PruneStripsEvenWhenPreExistingRecordMarkedStripped(t *testing.T) {

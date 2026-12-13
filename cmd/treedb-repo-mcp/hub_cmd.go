@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/snissn/treedb-repo-mcp/internal/hub"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/hub"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 func runHub(args []string) error {

@@ -1,7 +1,7 @@
 # treedb-repo-mcp · TreeDB for Agents
 
-[![CI](https://github.com/snissn/treedb-repo-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/snissn/treedb-repo-mcp/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/snissn/treedb-repo-mcp)](https://github.com/snissn/treedb-repo-mcp/releases)
+[![CI](https://github.com/tree-db/treedb-repo-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/tree-db/treedb-repo-mcp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/tree-db/treedb-repo-mcp)](https://github.com/tree-db/treedb-repo-mcp/releases)
 [![npm](https://img.shields.io/npm/v/@snissn/pi-treedb?label=%40snissn%2Fpi-treedb)](https://www.npmjs.com/package/@snissn/pi-treedb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 
@@ -49,7 +49,7 @@ pi install npm:@snissn/pi-treedb
 ### Build from Source (Go 1.26+)
 
 ```bash
-git clone https://github.com/snissn/treedb-repo-mcp.git
+git clone https://github.com/tree-db/treedb-repo-mcp.git
 cd treedb-repo-mcp
 go build -o ~/.local/bin/treedb-repo-mcp ./cmd/treedb-repo-mcp
 # Optional: build zero-dependency POSIX C99 Unix-socket CLI shim (~1.1–1.8 ms warm CLI, 1.5 MiB RSS)
@@ -60,25 +60,25 @@ make cli-shim && cp bin/treedb-cli ~/.local/bin/treedb-cli
 
 ### Zero-Clone Physical Release Packs (CI Publish → Instant MCP)
 
-1. **Publish verified physical packs in CI:** Add the workflow from **[`docs/ci-indexing.md`](docs/ci-indexing.md)** (`uses: snissn/treedb-repo-mcp@main`; see this repo's dogfood example in [`.github/workflows/treedb-index.yml`](.github/workflows/treedb-index.yml), which uses local `uses: ./`) to incrementally sync, run fail-closed `verify-pack`, and non-clobberingly publish generation-versioned `treedb-index-<shortsha>-r<run>-<attempt>.tar.zst` + `treedb-index-manifest.json` + checksum sidecars to a rolling GitHub Release (with automatic cache-miss release bootstrap and `pack-format: legacy` opt-in fallback).
+1. **Publish verified physical packs in CI:** Add the workflow from **[`docs/ci-indexing.md`](docs/ci-indexing.md)** (`uses: tree-db/treedb-repo-mcp@main`; see this repo's dogfood example in [`.github/workflows/treedb-index.yml`](.github/workflows/treedb-index.yml), which uses local `uses: ./`) to incrementally sync, run fail-closed `verify-pack`, and non-clobberingly publish generation-versioned `treedb-index-<shortsha>-r<run>-<attempt>.tar.zst` + `treedb-index-manifest.json` + checksum sidecars to a rolling GitHub Release (with automatic cache-miss release bootstrap and `pack-format: legacy` opt-in fallback).
 2. **Query with zero `git clone`:**
 
 ```bash
 # Serve MCP over stdio (or add --http 127.0.0.1:7337) with automatic 60s hot-swap refresh
-treedb-repo-mcp mcp --pack snissn/treedb-repo-mcp --refresh-interval 60s
+treedb-repo-mcp mcp --pack tree-db/treedb-repo-mcp --refresh-interval 60s
 
 # One-shot zero-clone CLI queries and pack status
-treedb-repo-mcp query --pack snissn/treedb-repo-mcp --target code "PackPhysicalStore"
-treedb-repo-mcp query --pack snissn/treedb-repo-mcp --target symbol --defs-only "VerifyPack"
-treedb-repo-mcp status --pack snissn/treedb-repo-mcp
+treedb-repo-mcp query --pack tree-db/treedb-repo-mcp --target code "PackPhysicalStore"
+treedb-repo-mcp query --pack tree-db/treedb-repo-mcp --target symbol --defs-only "VerifyPack"
+treedb-repo-mcp status --pack tree-db/treedb-repo-mcp
 
 # Try pre-built public zero-server HTTP Range document packs (zero clone, zero local .log/.tca segments)
-treedb-repo-mcp query --pack snissn/treedb-repo-mcp@treedb-pack-ietf-rfcs --remote-range "HTTP conditional validator If-Range 206 Partial Content"
-treedb-repo-mcp query --pack snissn/treedb-repo-mcp@treedb-pack-arxiv-classics --remote-range "scaled dot-product attention multi-head transformer"
-treedb-repo-mcp mcp --pack snissn/treedb-repo-mcp@treedb-pack-arxiv-classics --remote-range --profile=docs
+treedb-repo-mcp query --pack tree-db/treedb-repo-mcp@treedb-pack-ietf-rfcs --remote-range "HTTP conditional validator If-Range 206 Partial Content"
+treedb-repo-mcp query --pack tree-db/treedb-repo-mcp@treedb-pack-arxiv-classics --remote-range "scaled dot-product attention multi-head transformer"
+treedb-repo-mcp mcp --pack tree-db/treedb-repo-mcp@treedb-pack-arxiv-classics --remote-range --profile=docs
 
 # Pre-fetch into the local pack cache or inspect / prune cached generations
-treedb-repo-mcp fetch snissn/treedb-repo-mcp@treedb-index-latest
+treedb-repo-mcp fetch tree-db/treedb-repo-mcp@treedb-index-latest
 treedb-repo-mcp cache ls
 treedb-repo-mcp cache prune --budget-bytes 4294967296
 ```
@@ -224,7 +224,7 @@ End-to-end agent evaluations with exact API token accounting (no `len/4` estimat
 
 ### Bare-Metal NVMe 5-Way Comparison (vs. CodeGraph `v1.6.7`, CodeDB `v0.2.5864`, XERJ `v1.0.0-rc.105`, & `codebase-memory-mcp` `v0.12.1`)
 
-Head-to-head bare-metal Linux NVMe benchmarks (`--iters 15`, supporting incremental `--engines <list> --merge-into results.json`) comparing `treedb-repo-mcp` `v0.9.0` (`ae30014`, 100% native TreeDB, zero sidecar indexes) against **`colbymchenry/codegraph` `v1.6.7`**, **`justrach/codedb` `v0.2.5864`**, **`XERJ` `v1.0.0-rc.105`**, and **`DeusData/codebase-memory-mcp` `v0.12.1`** on `snissn/treedb-repo-mcp` (`187` files) and `snissn/gomap` (`13,346` files). See **[`benchmarks/vs-codegraph-codedb/README.md`](benchmarks/vs-codegraph-codedb/README.md)**:
+Head-to-head bare-metal Linux NVMe benchmarks (`--iters 15`, supporting incremental `--engines <list> --merge-into results.json`) comparing `treedb-repo-mcp` `v0.9.0` (`ae30014`, 100% native TreeDB, zero sidecar indexes) against **`colbymchenry/codegraph` `v1.6.7`**, **`justrach/codedb` `v0.2.5864`**, **`XERJ` `v1.0.0-rc.105`**, and **`DeusData/codebase-memory-mcp` `v0.12.1`** on `tree-db/treedb-repo-mcp` (`187` files) and `snissn/gomap` (`13,346` files). See **[`benchmarks/vs-codegraph-codedb/README.md`](benchmarks/vs-codegraph-codedb/README.md)**:
 
 - **Compressed Disk (`13,346` files):** **`331.73 MiB`** (**#1 smallest**: `2.13×` < CodeDB `705.58 MiB`, `2.22×` < CodeGraph `736.39 MiB`, `4.21×` < XERJ `1,395.60 MiB`, and **`9.08×` smaller** than `codebase-memory-mcp` `3,012.27 MiB`).
 - **Cold Index & Peak RAM (`13,346` files):** **`26.46 s`** (`2.16×` faster than `codebase-memory-mcp` `57.24 s`, `2.93×` faster than CodeGraph `77.51 s`, `16.5×` faster than XERJ `437.17 s`), **`1,106.8 MiB` peak RAM** (**#1 lowest**: `2.06×` < CodeDB, `4.01×` < CodeGraph, `6.55×` < XERJ, and **`7.30×` lower** than `codebase-memory-mcp` `8,076.5 MiB` cgroup peak).
@@ -319,7 +319,7 @@ treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target phr
 
 Newly created stores use TreeDB's slotted binary `template-v1` document format (`DocumentFormatTemplateV1`) for all 12 eligible collections (`repo_symbols`, `repo_edges`, `repo_files_meta`, `sync_state`, `memory_edges`, `agent_turns`, `mcp_events`, `repo_usage`, `agent_messages`, `agent_leases`, `coord_turns`, `agent_presence`)—eliminating repeated JSON field keys on disk while preserving `bson` for `code_graph_adj` and `json` for the 4 hybrid-searchable / vector-capable collections (`repo_chunks`, `gh_items`, `gh_comments`, `agent_memories`, which rely on `IndexStatePostfilter` and optional `ColumnStore` float32 vector projection). Existing legacy `json` databases remain fully backward-compatible on open, read, write, and search.
 
-Stop the daemon before running offline storage compaction, JSONL exports, or in-place format migrations (built on TreeDB's first-class compaction and JSONL migration APIs; see [`snissn/gomap/TreeDB/docs/guides/jsonl-migration.md`](https://github.com/snissn/gomap/blob/main/TreeDB/docs/guides/jsonl-migration.md)):
+Stop the daemon before running offline storage compaction, JSONL exports, or in-place format migrations (built on TreeDB's first-class compaction and JSONL migration APIs; see [`tree-db/treedb/docs/guides/jsonl-migration.md`](https://github.com/tree-db/treedb/blob/main/docs/guides/jsonl-migration.md)):
 
 ```bash
 # Offline storage compaction (reclaim dead vlog/leaf-vlog space and report before/after disk breakdown)

@@ -6,8 +6,8 @@ import (
 
 	"github.com/buger/jsonparser"
 
-	"github.com/snissn/treedb-repo-mcp/internal/coord"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/coord"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 func (h *Handler) handleGetCompute(w http.ResponseWriter, r *http.Request) {

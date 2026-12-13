@@ -28,16 +28,16 @@ import (
 
 	"github.com/buger/jsonparser"
 
-	"github.com/snissn/treedb-repo-mcp/internal/coord"
-	"github.com/snissn/treedb-repo-mcp/internal/daemon"
-	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
-	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
-	"github.com/snissn/treedb-repo-mcp/internal/memory"
-	"github.com/snissn/treedb-repo-mcp/internal/search"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
-	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
-	"github.com/snissn/treedb-repo-mcp/internal/traces"
+	"github.com/tree-db/treedb-repo-mcp/internal/coord"
+	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest/extract"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/memory"
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
+	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
 const (
@@ -68,7 +68,7 @@ func NormalizeProfile(raw string) (string, error) {
 
 // ServerVersion is overridden at release build time via:
 //
-//	-ldflags "-X github.com/snissn/treedb-repo-mcp/internal/mcpserver.ServerVersion=<tag>"
+//	-ldflags "-X github.com/tree-db/treedb-repo-mcp/internal/mcpserver.ServerVersion=<tag>"
 var ServerVersion = "0.17.0"
 
 // SyncController is implemented by *daemon.Daemon to expose live sync and status to MCP.

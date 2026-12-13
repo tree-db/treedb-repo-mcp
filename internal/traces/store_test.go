@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snissn/treedb-repo-mcp/internal/traces"
+	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
 type xorTestCipher struct {

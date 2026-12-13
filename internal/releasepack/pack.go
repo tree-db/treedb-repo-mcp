@@ -18,11 +18,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/snissn/compress/zstd"
-	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/tree-db/compress/zstd"
+	backenddb "treedb.dev/db"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 // PackOptions configures building a deterministic physical TreeDB release pack.
@@ -890,7 +890,7 @@ func detectGoMapModuleVersion() string {
 		if dep == nil {
 			continue
 		}
-		if dep.Path == "github.com/snissn/gomap" {
+		if dep.Path == "treedb.dev" || dep.Path == "github.com/snissn/gomap" {
 			if dep.Replace != nil && dep.Replace.Version != "" {
 				return dep.Replace.Version
 			}

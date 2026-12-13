@@ -5,10 +5,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	treedb "github.com/snissn/gomap/TreeDB"
-	"github.com/snissn/gomap/TreeDB/collections"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
 )
 
 func TestOpenReadOnly_LegacyStoreWithoutRepoSymbols(t *testing.T) {

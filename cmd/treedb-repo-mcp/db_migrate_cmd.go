@@ -19,15 +19,15 @@ import (
 	"time"
 
 	"github.com/buger/jsonparser"
-	"github.com/snissn/compress/gzip"
-	"github.com/snissn/compress/zstd"
-	treedb "github.com/snissn/gomap/TreeDB"
-	"github.com/snissn/gomap/TreeDB/collections"
-	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/tree-db/compress/gzip"
+	"github.com/tree-db/compress/zstd"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+	backenddb "treedb.dev/db"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 func effectiveFormatOverrides(targetFormat collections.DocumentFormat, userOverrides map[string]collections.DocumentFormat) map[string]collections.DocumentFormat {

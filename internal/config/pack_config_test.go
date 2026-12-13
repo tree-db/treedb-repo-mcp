@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
 )
 
 func TestReadOnlyPackConfig(t *testing.T) {

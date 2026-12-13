@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/snissn/treedb-repo-mcp/internal/hub"
+	"github.com/tree-db/treedb-repo-mcp/internal/hub"
 )
 
 func repoHubRegistryDir(t *testing.T) string {
@@ -47,8 +47,8 @@ func TestHubCommand_ValidateAndBuildRealSeededRegistry(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &valOut); err != nil {
 		t.Fatalf("unmarshal validate JSON: %v\nraw=%s", err, stdout.String())
 	}
-	if !valOut.Valid || valOut.Entries != 4 {
-		t.Fatalf("unexpected validate output: %+v (want Valid=true, Entries=4)", valOut)
+	if !valOut.Valid || valOut.Entries != 5 {
+		t.Fatalf("unexpected validate output: %+v (want Valid=true, Entries=5)", valOut)
 	}
 
 	// 2. hub build
@@ -63,7 +63,7 @@ func TestHubCommand_ValidateAndBuildRealSeededRegistry(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &buildOut); err != nil {
 		t.Fatalf("unmarshal build JSON: %v\nraw=%s", err, stdout.String())
 	}
-	if buildOut.Entries != 4 || len(buildOut.Files) != 4 {
+	if buildOut.Entries != 5 || len(buildOut.Files) != 4 {
 		t.Fatalf("unexpected build output: %+v", buildOut)
 	}
 
@@ -86,8 +86,8 @@ func TestHubCommand_ValidateAndBuildRealSeededRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeCatalog on built registry.json: %v", err)
 	}
-	if len(cat.Entries) != 4 {
-		t.Fatalf("expected 4 catalog entries, got %d", len(cat.Entries))
+	if len(cat.Entries) != 5 {
+		t.Fatalf("expected 5 catalog entries, got %d", len(cat.Entries))
 	}
 }
 

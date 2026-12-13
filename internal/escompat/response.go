@@ -6,7 +6,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 // esErrorBody models the standard Elasticsearch JSON error envelope.

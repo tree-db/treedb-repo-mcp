@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/ingest"
-	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
-	"github.com/snissn/treedb-repo-mcp/internal/releasepack"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
+	"github.com/tree-db/treedb-repo-mcp/internal/mcpserver"
+	"github.com/tree-db/treedb-repo-mcp/internal/releasepack"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 func findRepoRoot(t *testing.T) string {
@@ -299,7 +299,6 @@ func TestDogfoodWorkflowContract(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		`GONOSUMDB: github.com/snissn/gomap`,
 		`GOWORK: off`,
 		`actions/checkout@v4`,
 		`fetch-depth: 0`,

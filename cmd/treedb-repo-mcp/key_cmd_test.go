@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/snissn/treedb-repo-mcp/internal/crypto"
+	"github.com/tree-db/treedb-repo-mcp/internal/crypto"
 )
 
 func randHexKEK(t *testing.T) (string, []byte) {

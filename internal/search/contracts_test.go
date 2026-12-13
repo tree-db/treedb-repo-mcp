@@ -4,10 +4,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	ingestcontracts "github.com/snissn/treedb-repo-mcp/internal/ingest/contracts"
-	"github.com/snissn/treedb-repo-mcp/internal/search"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	ingestcontracts "github.com/tree-db/treedb-repo-mcp/internal/ingest/contracts"
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 func openContractSearchStore(t *testing.T) *store.Store {

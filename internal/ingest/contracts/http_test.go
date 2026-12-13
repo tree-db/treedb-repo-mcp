@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/snissn/treedb-repo-mcp/internal/ingest/symbols"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest/symbols"
 )
 
 func TestNormalizeHTTPPath(t *testing.T) {

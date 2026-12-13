@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snissn/compress/gzip"
+	"github.com/tree-db/compress/gzip"
 )
 
 const (

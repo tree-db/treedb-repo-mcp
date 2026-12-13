@@ -11,12 +11,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/dashboard"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
-	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
-	"github.com/snissn/treedb-repo-mcp/internal/mem0api"
-	"github.com/snissn/treedb-repo-mcp/pkg/agentmemory"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/dashboard"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/mcpserver"
+	"github.com/tree-db/treedb-repo-mcp/internal/mem0api"
+	"github.com/tree-db/treedb-repo-mcp/pkg/agentmemory"
 )
 
 func runMemoryServe(args []string) error {

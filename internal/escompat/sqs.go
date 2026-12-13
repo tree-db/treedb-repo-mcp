@@ -6,9 +6,9 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/snissn/gomap/TreeDB/collections"
+	"treedb.dev/collections"
 
-	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 // SQSNodeKind identifies an AST node in a parsed simple_query_string expression.

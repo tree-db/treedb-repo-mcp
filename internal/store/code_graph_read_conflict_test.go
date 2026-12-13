@@ -6,8 +6,8 @@ import (
 	"io"
 	"testing"
 
-	"github.com/snissn/gomap/TreeDB/collections"
-	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"treedb.dev/collections"
+	backenddb "treedb.dev/db"
 )
 
 type graphAcceptedPublicationForTest struct{ error }

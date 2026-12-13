@@ -5,9 +5,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/snissn/gomap/TreeDB/collections/chunking"
+	"treedb.dev/collections/chunking"
 
-	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
 )
 
 const maxHeadingBreadcrumbRunes = 240

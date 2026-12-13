@@ -10,7 +10,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest/extract"
 )
 
 func TestNormalizePageTextLigaturesAndDehyphenation(t *testing.T) {

@@ -18,7 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/snissn/gomap/TreeDB/objstore"
+	"treedb.dev/objstore"
 )
 
 const (

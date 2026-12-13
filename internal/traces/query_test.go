@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 )
 
 func openTestTraceStore(t *testing.T) *TraceStore {

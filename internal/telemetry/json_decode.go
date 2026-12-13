@@ -6,7 +6,7 @@ import (
 
 	"github.com/buger/jsonparser"
 
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 func decodeNextSteps(val []byte, dt jsonparser.ValueType, scratch *[]byte) ([]string, error) {

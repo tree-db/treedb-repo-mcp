@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/snissn/gomap/TreeDB/collections/embedding"
+	"treedb.dev/collections/embedding"
 )
 
 const (

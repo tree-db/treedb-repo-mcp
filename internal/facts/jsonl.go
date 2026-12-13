@@ -11,7 +11,7 @@ import (
 
 	"github.com/buger/jsonparser"
 
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 func readJSONL(ctx context.Context, data []byte, keyColumn string, emit func(Row) error) error {

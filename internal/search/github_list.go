@@ -11,8 +11,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/snissn/gomap/TreeDB/collections"
-	"github.com/snissn/gomap/TreeDB/collections/chunking"
+	"treedb.dev/collections"
+	"treedb.dev/collections/chunking"
 )
 
 const (

@@ -43,7 +43,7 @@ pi install npm:@snissn/pi-treedb
 From source (Go 1.26+):
 
 ```sh
-git clone https://github.com/snissn/treedb-repo-mcp.git
+git clone https://github.com/tree-db/treedb-repo-mcp.git
 cd treedb-repo-mcp
 go build -o ~/.local/bin/treedb-repo-mcp ./cmd/treedb-repo-mcp
 ```
@@ -51,9 +51,9 @@ go build -o ~/.local/bin/treedb-repo-mcp ./cmd/treedb-repo-mcp
 # One-shot zero-clone public HTTP Range document packs (no clone, tiny meta download + on-demand Range reads):
 #   treedb-pack-ietf-rfcs      (10 canonical IETF HTTP/QUIC/TLS/WebSocket/X.509 RFCs, ~53 KiB meta archive)
 #   treedb-pack-arxiv-classics (8 classic ML/IR/systems arXiv PDFs, ~25 KiB meta archive)
-treedb-repo-mcp query --pack snissn/treedb-repo-mcp@treedb-pack-ietf-rfcs --remote-range "HTTP conditional validator If-Range 206 Partial Content"
-treedb-repo-mcp query --pack snissn/treedb-repo-mcp@treedb-pack-arxiv-classics --remote-range "scaled dot-product attention multi-head transformer"
-treedb-repo-mcp mcp --pack snissn/treedb-repo-mcp@treedb-pack-arxiv-classics --remote-range --profile=docs
+treedb-repo-mcp query --pack tree-db/treedb-repo-mcp@treedb-pack-ietf-rfcs --remote-range "HTTP conditional validator If-Range 206 Partial Content"
+treedb-repo-mcp query --pack tree-db/treedb-repo-mcp@treedb-pack-arxiv-classics --remote-range "scaled dot-product attention multi-head transformer"
+treedb-repo-mcp mcp --pack tree-db/treedb-repo-mcp@treedb-pack-arxiv-classics --remote-range --profile=docs
 
 ## Multi-Repo Setup (`repos.toml`)
 
@@ -261,5 +261,5 @@ treedb-repo-mcp trace-tail --brain-dir ~/.gemini/antigravity-cli/brain --endpoin
 - TreeDB for Agents: https://treedb.dev/agents
 - Benchmarks Hub: https://treedb.dev/benchmarks
 - Documentation: https://treedb.dev/docs
-- Agent MCP Repository: https://github.com/snissn/treedb-repo-mcp
-- Core Storage Engine Repository: https://github.com/snissn/gomap (standalone `snissn/treedb` tracked in `snissn/gomap#5972`)
+- Agent MCP Repository: https://github.com/tree-db/treedb-repo-mcp
+- Core Storage Engine Repository: https://github.com/tree-db/treedb (`module treedb.dev`)

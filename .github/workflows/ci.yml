@@ -16,7 +16,6 @@ jobs:
     timeout-minutes: 20
     env:
       GOPROXY: https://proxy.golang.org,direct
-      GONOSUMDB: github.com/snissn/gomap
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

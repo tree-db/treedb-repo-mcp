@@ -15,7 +15,7 @@ import (
 
 	"github.com/buger/jsonparser"
 
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 // TLSConfig configures optional Tier-1 transport security (TLS 1.3 / mTLS)

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snissn/treedb-repo-mcp/internal/crypto"
+	"github.com/tree-db/treedb-repo-mcp/internal/crypto"
 )
 
 type countingPayloadCipher struct {

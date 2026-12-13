@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snissn/treedb-repo-mcp/internal/okf"
+	"github.com/tree-db/treedb-repo-mcp/internal/okf"
 )
 
 func loadFixtureTree(t *testing.T, root string) map[string][]byte {

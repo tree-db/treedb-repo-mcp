@@ -104,9 +104,9 @@ runs:
         fi
         BIN="${RUNNER_TEMP}/treedb-repo-mcp"
         if [ -f "${ACTION_PATH}/cmd/treedb-repo-mcp/main.go" ] && command -v go >/dev/null 2>&1; then
-          (cd "${ACTION_PATH}" && GONOSUMDB="${GONOSUMDB:-github.com/snissn/gomap}" GOWORK=off CGO_ENABLED=0 go build -trimpath -o "$BIN" ./cmd/treedb-repo-mcp)
+          (cd "${ACTION_PATH}" && GOWORK=off CGO_ENABLED=0 go build -trimpath -o "$BIN" ./cmd/treedb-repo-mcp)
         else
-          curl -fsSL "https://raw.githubusercontent.com/snissn/treedb-repo-mcp/main/scripts/install.sh" | sh -s -- --dir "${RUNNER_TEMP}"
+          curl -fsSL "https://raw.githubusercontent.com/tree-db/treedb-repo-mcp/main/scripts/install.sh" | sh -s -- --dir "${RUNNER_TEMP}"
         fi
         chmod +x "$BIN"
         echo "bin=$BIN" >> "$GITHUB_OUTPUT"

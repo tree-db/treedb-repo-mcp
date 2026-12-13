@@ -13,10 +13,10 @@ import (
 	"sync"
 
 	"github.com/buger/jsonparser"
-	"github.com/snissn/gomap/TreeDB/collections"
+	"treedb.dev/collections"
 
-	ingestcontracts "github.com/snissn/treedb-repo-mcp/internal/ingest/contracts"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	ingestcontracts "github.com/tree-db/treedb-repo-mcp/internal/ingest/contracts"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 // ColHTTPContracts is the native TreeDB BSON collection storing extracted HTTP

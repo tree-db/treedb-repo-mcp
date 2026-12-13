@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snissn/treedb-repo-mcp/internal/okf"
+	"github.com/tree-db/treedb-repo-mcp/internal/okf"
 )
 
 var fixedValidateNow = time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
