@@ -476,6 +476,17 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool
 				waiterCount = len(s.loadComputeWaitersLocked(now))
 			}
 			heldMin := max(int64(1), (nowUnix-l.CreatedAt)/60)
+			body := fmt.Sprintf("Your compute lease %s on %s has been held for %dm (%d agent(s) waiting in compute waitlist).\n"+
+				"1. Inspect your running job on %s (CPU/progress/ETA — is it stuck, single-threaded, or taking too long?).\n"+
+				"2. If still appropriate: call compute_lease(action=\"affirm\", lease_id=%q, agent_id=%q, reason=\"<observed progress & ETA>\") before %s (within %dm).\n"+
+				"3. Otherwise: kill the job and call compute_lease(action=\"release\", lease_id=%q, agent_id=%q).",
+				l.LeaseID, l.HostID, heldMin, waiterCount,
+				l.HostID,
+				l.LeaseID, l.HolderAgentID, l.AffirmDeadlineISO, DefaultComputeAffirmGraceSec/60,
+				l.LeaseID, l.HolderAgentID)
+			if l.Exclusive && waiterCount > 0 {
+				body += fmt.Sprintf("\n4. Default exclusive-lease staging rule: if you are between phases or can checkpoint/split this run into <=10-15m stages, release now and re-queue so the %d waiting agent(s) can drain through (unless indivisible or overridden by directive).", waiterCount)
+			}
 			msgs = append(msgs, SendMessageInput{
 				FromAgentID: computeSchedulerAgentID,
 				ToAgentID:   l.HolderAgentID,
@@ -483,14 +494,7 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool
 				Repo:        l.Repo,
 				TaskRef:     l.TaskRef,
 				Subject:     fmt.Sprintf("ACTION REQUIRED: 20m compute lease check-in on %s (affirm within %dm)", l.HostID, DefaultComputeAffirmGraceSec/60),
-				Body: fmt.Sprintf("Your compute lease %s on %s has been held for %dm (%d agent(s) waiting in compute waitlist).\n"+
-					"1. Inspect your running job on %s (CPU/progress/ETA — is it stuck, single-threaded, or taking too long?).\n"+
-					"2. If still appropriate: call compute_lease(action=\"affirm\", lease_id=%q, agent_id=%q, reason=\"<observed progress & ETA>\") before %s (within %dm).\n"+
-					"3. Otherwise: kill the job and call compute_lease(action=\"release\", lease_id=%q, agent_id=%q).",
-					l.LeaseID, l.HostID, heldMin, waiterCount,
-					l.HostID,
-					l.LeaseID, l.HolderAgentID, l.AffirmDeadlineISO, DefaultComputeAffirmGraceSec/60,
-					l.LeaseID, l.HolderAgentID),
+				Body:        body,
 			})
 		}
 	}
