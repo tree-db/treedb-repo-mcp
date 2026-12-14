@@ -645,6 +645,64 @@ class TestBackendIsolation(unittest.TestCase):
             self.assertEqual(doc["extra"]["mcp_tool_calls"], 1)
             self.assertEqual(doc["steps"][1]["tool_calls"][0]["function_name"], "mcp__treedb__code_graph")
 
+    def test_cli_judge_repair_retry_and_concurrent_deterministic_order(self) -> None:
+        from unittest import mock
+
+        seen_prompts: list[str] = []
+        replies = [
+            '{"matches":[{"golden_idx":0,"candidate_idx":0},{"golden_idx":1,"candidate_idx":0}]}',
+            '{"matches":[{"golden_idx":0,"candidate_idx":0}]}',
+        ]
+
+        def fake_raw(_backend: str, _model: str, prompt: str, _td: Path, _env: dict[str, str]) -> str:
+            seen_prompts.append(prompt)
+            return replies[len(seen_prompts) - 1]
+
+        with mock.patch.object(jg, "_invoke_cli_judge_raw", side_effect=fake_raw):
+            fn = jg.cli_judge_fn("claude", model="claude-sonnet-5-5", max_retries=2)
+            matches = fn(
+                "Fix race",
+                [{"comment": "bug A"}, {"comment": "bug B"}],
+                [{"file": "a.go", "line": 1, "title": "bug A+B", "explanation": "covers both"}],
+            )
+        self.assertEqual(matches, [(0, 0)])
+        self.assertEqual(len(seen_prompts), 2)
+        self.assertIn("duplicate judge match endpoint", seen_prompts[1])
+
+        # Concurrent scoring must preserve deterministic task order and identical metrics.
+        trials = [
+            {
+                "ok": True,
+                "task": {
+                    "task_id": f"pr-{i}",
+                    "pr_title": f"PR {i}",
+                    "is_clean": False,
+                    "golden_comments": [{"comment": f"race bug {i} in cache", "category": "bug"}],
+                },
+                "findings": [
+                    {
+                        "file": f"pkg/f{i}.go",
+                        "line": i + 1,
+                        "severity": "high",
+                        "category": "bug",
+                        "title": f"race bug {i} in cache",
+                        "explanation": f"race bug {i} in cache handler",
+                    }
+                ]
+                if i % 2 == 0
+                else [],
+                "citation_check": {"total_findings": 1 if i % 2 == 0 else 0, "grounded_count": 1 if i % 2 == 0 else 0},
+                "total_tokens": 1000 * (i + 1),
+                "num_turns": 2,
+                "wall_seconds": 5.0,
+            }
+            for i in range(6)
+        ]
+        seq = jg.score_arm_trials(trials, lambda _t, g, c: jg.lexical_fallback_matcher(g, c), profile="core", concurrency=1)
+        par = jg.score_arm_trials(trials, lambda _t, g, c: jg.lexical_fallback_matcher(g, c), profile="core", concurrency=4)
+        self.assertEqual(seq, par)
+        self.assertEqual([t["task_id"] for t in par["per_task"]], [f"pr-{i}" for i in range(6)])
+
 
 if __name__ == "__main__":
     unittest.main()

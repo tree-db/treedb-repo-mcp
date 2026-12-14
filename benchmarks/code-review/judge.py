@@ -19,6 +19,7 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import math
 import os
@@ -340,8 +341,10 @@ def build_judge_prompt(
     return (
         "You are an impartial code-review benchmark judge (Martian Code Review Bench protocol).\n"
         "Determine which candidate findings describe the SAME underlying code defect as each golden comment.\n"
-        "Different wording is fine; only the technical substance matters. Each golden comment may match at most one\n"
-        "best candidate finding, and each candidate finding may match at most one golden comment (1-to-1 matching).\n"
+        "Different wording is fine; only the technical substance matters.\n"
+        "HARD CONSTRAINT: Strict 1-to-1 matching — every `golden_idx` and every `candidate_idx` may appear\n"
+        "AT MOST ONCE across `matches`. If one candidate finding covers multiple golden comments (or vice versa),\n"
+        "emit ONLY the single strongest match pair and do NOT reuse any index.\n"
         "Also mark `false_positive_candidates`: candidate indices that do NOT correspond to any genuine defect in this PR.\n\n"
         f"PR Title: {pr_title}\n\n"
         "Golden Comments:\n"
@@ -382,8 +385,103 @@ def lexical_fallback_matcher(
     return matches
 
 
-def cli_judge_fn(backend: str, model: str = "") -> Callable[[str, list[dict[str, Any]], list[dict[str, Any]]], list[tuple[int, int]]]:
-    """Return a judge callable backed by `agy -p` or `claude -p`."""
+def _invoke_cli_judge_raw(
+    backend: str,
+    model: str,
+    prompt: str,
+    td_path: Path,
+    env: dict[str, str],
+) -> str:
+    empty_cwd = td_path / "empty_cwd"
+    empty_cwd.mkdir(parents=True, exist_ok=True)
+    if backend == "agy":
+        real_home = Path(os.environ.get("HOME") or str(Path.home()))
+        sandbox_home = td_path / "agy_home"
+        cfg_dir = sandbox_home / ".gemini" / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        real_cli = real_home / ".gemini" / "antigravity-cli"
+        cli_link = sandbox_home / ".gemini" / "antigravity-cli"
+        if real_cli.exists() and not cli_link.exists():
+            cli_link.symlink_to(real_cli)
+        real_lib = real_home / "Library"
+        lib_link = sandbox_home / "Library"
+        if real_lib.is_dir() and not lib_link.exists():
+            lib_link.symlink_to(real_lib)
+        (cfg_dir / "mcp_config.json").write_text('{"mcpServers":{}}', encoding="utf-8")
+        run_env = dict(env, HOME=str(sandbox_home))
+        cmd = [
+            "agy",
+            "-p",
+            prompt,
+            "--output-format",
+            "json",
+            "--disable-slash-commands",
+            "--sandbox",
+            "--dangerously-skip-permissions",
+        ]
+        if model:
+            cmd.extend(["--model", model])
+        proc = subprocess.run(
+            cmd,
+            cwd=str(empty_cwd),
+            env=run_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+        outer = json.loads(proc.stdout)
+        if outer.get("status") != "SUCCESS":
+            raise RuntimeError(f"agy judge failed: {outer.get('error') or outer.get('status')}")
+        return str(outer.get("response") or "")
+    if backend == "claude":
+        empty_mcp = td_path / "empty_mcp.json"
+        empty_mcp.write_text('{"mcpServers":{}}', encoding="utf-8")
+        effective_model = model or "claude-sonnet-5-5"
+        cmd = [
+            "claude",
+            "-p",
+            prompt,
+            "--output-format",
+            "json",
+            "--tools",
+            "",
+            "--max-turns",
+            "1",
+            "--model",
+            effective_model,
+            "--setting-sources",
+            "",
+            "--mcp-config",
+            str(empty_mcp),
+            "--strict-mcp-config",
+            "--disallowedTools",
+            "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch",
+        ]
+        proc = subprocess.run(
+            cmd,
+            cwd=str(empty_cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+        outer = json.loads(proc.stdout)
+        if outer.get("is_error"):
+            raise RuntimeError(f"claude judge failed: {outer.get('result')}")
+        return str(outer.get("result") or "")
+    raise ValueError(f"unsupported judge backend: {backend}")
+
+
+def cli_judge_fn(
+    backend: str,
+    model: str = "",
+    max_retries: int = 2,
+) -> Callable[[str, list[dict[str, Any]], list[dict[str, Any]]], list[tuple[int, int]]]:
+    """Return a judge callable backed by `agy -p` or `claude -p` with strict 1-to-1 repair retries."""
 
     def _judge(
         pr_title: str,
@@ -392,95 +490,32 @@ def cli_judge_fn(backend: str, model: str = "") -> Callable[[str, list[dict[str,
     ) -> list[tuple[int, int]]:
         if not golden_comments or not candidate_findings:
             return []
-        prompt = build_judge_prompt(pr_title, golden_comments, candidate_findings)
+        base_prompt = build_judge_prompt(pr_title, golden_comments, candidate_findings)
         env = dict(os.environ)
         for secret_key in ("GITHUB_TOKEN", "GH_TOKEN"):
             env.pop(secret_key, None)
+        last_err: ValueError | None = None
+        prompt = base_prompt
         with tempfile.TemporaryDirectory(prefix="rev_judge_") as td:
             td_path = Path(td)
-            empty_cwd = td_path / "empty_cwd"
-            empty_cwd.mkdir(parents=True, exist_ok=True)
-            if backend == "agy":
-                real_home = Path(os.environ.get("HOME") or str(Path.home()))
-                sandbox_home = td_path / "agy_home"
-                cfg_dir = sandbox_home / ".gemini" / "config"
-                cfg_dir.mkdir(parents=True, exist_ok=True)
-                real_cli = real_home / ".gemini" / "antigravity-cli"
-                if real_cli.exists():
-                    (sandbox_home / ".gemini" / "antigravity-cli").symlink_to(real_cli)
-                real_lib = real_home / "Library"
-                if real_lib.is_dir():
-                    (sandbox_home / "Library").symlink_to(real_lib)
-                (cfg_dir / "mcp_config.json").write_text('{"mcpServers":{}}', encoding="utf-8")
-                env["HOME"] = str(sandbox_home)
-                cmd = [
-                    "agy",
-                    "-p",
-                    prompt,
-                    "--output-format",
-                    "json",
-                    "--disable-slash-commands",
-                    "--sandbox",
-                    "--dangerously-skip-permissions",
-                ]
-                if model:
-                    cmd.extend(["--model", model])
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(empty_cwd),
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                    check=True,
-                )
-                outer = json.loads(proc.stdout)
-                if outer.get("status") != "SUCCESS":
-                    raise RuntimeError(f"agy judge failed: {outer.get('error') or outer.get('status')}")
-                raw_reply = str(outer.get("response") or "")
-            elif backend == "claude":
-                empty_mcp = td_path / "empty_mcp.json"
-                empty_mcp.write_text('{"mcpServers":{}}', encoding="utf-8")
-                effective_model = model or "claude-sonnet-5-5"
-                cmd = [
-                    "claude",
-                    "-p",
-                    prompt,
-                    "--output-format",
-                    "json",
-                    "--tools",
-                    "",
-                    "--max-turns",
-                    "1",
-                    "--model",
-                    effective_model,
-                    "--setting-sources",
-                    "",
-                    "--mcp-config",
-                    str(empty_mcp),
-                    "--strict-mcp-config",
-                    "--disallowedTools",
-                    "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch",
-                ]
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(empty_cwd),
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                    check=True,
-                )
-                outer = json.loads(proc.stdout)
-                if outer.get("is_error"):
-                    raise RuntimeError(f"claude judge failed: {outer.get('result')}")
-                raw_reply = str(outer.get("result") or "")
-            else:
-                raise ValueError(f"unsupported judge backend: {backend}")
-
-        return parse_judge_matches(raw_reply, len(golden_comments), len(candidate_findings))
+            for attempt in range(max(0, int(max_retries)) + 1):
+                raw_reply = _invoke_cli_judge_raw(backend, model, prompt, td_path, env)
+                try:
+                    return parse_judge_matches(raw_reply, len(golden_comments), len(candidate_findings))
+                except ValueError as exc:
+                    last_err = exc
+                    if attempt >= max(0, int(max_retries)):
+                        raise
+                    prompt = (
+                        f"{base_prompt}\n"
+                        f"CORRECTION REQUIRED (attempt {attempt + 2}): Your previous JSON output was rejected "
+                        f"with error: `{exc}`.\n"
+                        f"Remember: every `golden_idx` (0..{len(golden_comments) - 1}) and every "
+                        f"`candidate_idx` (0..{len(candidate_findings) - 1}) must be a strict integer appearing "
+                        "AT MOST ONCE across `matches`. Return ONLY corrected valid JSON.\n"
+                    )
+        assert last_err is not None
+        raise last_err
 
     return _judge
 
@@ -541,6 +576,7 @@ def score_arm_trials(
     trials: list[dict[str, Any]],
     judge_fn: Callable[[str, list[dict[str, Any]], list[dict[str, Any]]], list[tuple[int, int]]],
     profile: str = "core",
+    concurrency: int = 1,
 ) -> dict[str, Any]:
     """Score one arm's trials under a Martian profile ('strict', 'core', or 'all').
 
@@ -570,7 +606,48 @@ def score_arm_trials(
     golden_hit_vector: list[bool] = []
     per_task: list[dict[str, Any]] = []
 
-    for tr in trials:
+    prepared: list[tuple[int, dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]] = []
+    judge_jobs: list[tuple[int, str, list[dict[str, Any]], list[dict[str, Any]]]] = []
+    for idx, tr in enumerate(trials):
+        task = tr.get("task") or {}
+        if tr.get("ok") is False:
+            prepared.append((idx, tr, [], []))
+            continue
+        is_clean = bool(task.get("is_clean", False))
+        goldens_all = task.get("golden_comments") or []
+        goldens = [
+            g for g in goldens_all if normalize_category(str(g.get("category") or "bug")) in allowed
+        ]
+        raw_cands = [
+            c
+            for c in (tr.get("findings") or [])
+            if normalize_category(str(c.get("category") or "bug")) in allowed
+        ]
+        cands = dedup_findings(raw_cands)
+        prepared.append((idx, tr, goldens, cands))
+        if not is_clean and goldens and cands:
+            judge_jobs.append((idx, str(task.get("pr_title") or task.get("task_id") or ""), goldens, cands))
+
+    matches_by_idx: dict[int, list[tuple[int, int]]] = {}
+    workers = max(1, int(concurrency or 1))
+    if workers > 1 and len(judge_jobs) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {
+                pool.submit(judge_fn, title, g_list, c_list): idx
+                for idx, title, g_list, c_list in judge_jobs
+            }
+            try:
+                for fut in concurrent.futures.as_completed(futs):
+                    matches_by_idx[futs[fut]] = fut.result()
+            except Exception:
+                for pending in futs:
+                    pending.cancel()
+                raise
+    else:
+        for idx, title, g_list, c_list in judge_jobs:
+            matches_by_idx[idx] = judge_fn(title, g_list, c_list)
+
+    for idx, tr, goldens, cands in prepared:
         task = tr.get("task") or {}
         if tr.get("ok") is False:
             failed_trials += 1
@@ -584,16 +661,6 @@ def score_arm_trials(
             continue
         valid_trials += 1
         is_clean = bool(task.get("is_clean", False))
-        goldens_all = task.get("golden_comments") or []
-        goldens = [
-            g for g in goldens_all if normalize_category(str(g.get("category") or "bug")) in allowed
-        ]
-        raw_cands = [
-            c
-            for c in (tr.get("findings") or [])
-            if normalize_category(str(c.get("category") or "bug")) in allowed
-        ]
-        cands = dedup_findings(raw_cands)
         total_tokens += int(tr.get("total_tokens") or 0)
         total_turns += int(tr.get("num_turns") or 0)
         total_wall_s += float(tr.get("wall_seconds") or 0.0)
@@ -648,7 +715,7 @@ def score_arm_trials(
             )
             continue
 
-        matches = judge_fn(str(task.get("pr_title") or task.get("task_id") or ""), goldens, cands)
+        matches = matches_by_idx.get(idx, [])
         matched_g_set = {gi for gi, _ in matches}
         matched_c_set = {ci for _, ci in matches}
         if stale_rules:
@@ -732,6 +799,7 @@ def score_multi_judge(
     trials: list[dict[str, Any]],
     judges: dict[str, Callable[[str, list[dict[str, Any]], list[dict[str, Any]]], list[tuple[int, int]]]],
     profiles: list[str] | None = None,
+    concurrency: int = 1,
 ) -> dict[str, Any]:
     profs = profiles or ["strict", "core", "all"]
     by_judge: dict[str, dict[str, Any]] = {}
@@ -740,7 +808,7 @@ def score_multi_judge(
         by_judge[jname] = {}
         try:
             for prof in profs:
-                by_judge[jname][prof] = score_arm_trials(trials, jfn, profile=prof)
+                by_judge[jname][prof] = score_arm_trials(trials, jfn, profile=prof, concurrency=concurrency)
         except Exception as exc:
             judge_errors[jname] = str(exc)
 
@@ -791,6 +859,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Comma-separated backend=model overrides (e.g. agy=gemini-4-carbon-medium,claude=claude-sonnet-5-5)",
     )
     p.add_argument("--profiles", default="strict,core,all")
+    p.add_argument("--concurrency", type=int, default=4, help="Parallel judge worker threads per arm/profile")
     p.add_argument("--out", default="", help="Output scored JSON path")
     return p.parse_args(argv)
 
@@ -811,7 +880,7 @@ def main(argv: list[str] | None = None) -> int:
             judges[b] = cli_judge_fn(b, model=model_map.get(b, ""))
     profs = [p.strip().lower() for p in args.profiles.split(",") if p.strip()]
     scored = {
-        arm: score_multi_judge(trials, judges, profiles=profs)
+        arm: score_multi_judge(trials, judges, profiles=profs, concurrency=args.concurrency)
         for arm, trials in arms.items()
     }
     out_obj = {"input": args.input, "judge_backends": list(judges.keys()), "scores": scored}
