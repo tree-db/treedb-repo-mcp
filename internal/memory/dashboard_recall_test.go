@@ -47,6 +47,10 @@ func TestDashboardMemoryPage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			const n = 320
 			svc := dashboardMemory(t, tc.compat, n, tc.tied)
+			page := recentActivePage(context.Background(), svc.store.AgentMemories, 100, func(rec MemoryRecord) bool { return rec.Active && rec.Tier != "handoff" })
+			if wantPage := !tc.compat && !tc.tied; (len(page) == 100) != wantPage {
+				t.Fatalf("probe returned %d records, want successful page %t", len(page), wantPage)
+			}
 			var expected []string
 			for i := 1; i <= n; i++ {
 				j := n - i + 1
@@ -83,6 +87,10 @@ func TestDashboardMemoryPage(t *testing.T) {
 				if m.Tier != "handoff" || m.AccessCount != 1 {
 					t.Fatalf("unexpected handoff %s", m.ID)
 				}
+			}
+			sparse, err := svc.Recall(context.Background(), RecallOptions{ExcludeHandoffs: true, VerificationStatus: "unverified", TopK: 100})
+			if err != nil || len(sparse.Memories) != n/17 {
+				t.Fatalf("sparse fallback got %d: %v", len(sparse.Memories), err)
 			}
 			filtered, err := svc.Recall(context.Background(), RecallOptions{Namespace: "repo:other/project", TopK: 5})
 			if err != nil || len(filtered.Memories) != 0 {
