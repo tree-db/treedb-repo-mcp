@@ -98,6 +98,7 @@ var ConservativeStopWords = []string{
 // embedder for one repository.
 type Store struct {
 	cfg                config.Config
+	aliases            atomic.Pointer[[]string]
 	readOnly           bool
 	memoryOnly         bool
 	serverMemoryCompat bool
@@ -387,6 +388,7 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 		}
 	}
 
+	cfg.Aliases = append([]string(nil), cfg.Aliases...)
 	mgr := collections.NewCollectionManager(backend)
 	s := &Store{
 		cfg:                  cfg,
@@ -400,6 +402,10 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 		syncStateCache:       make(map[string]SyncStateRecord, 2),
 		syncStateLoaded:      make(map[string]bool, 2),
 		syncStatePersistedAt: make(map[string]time.Time, 2),
+	}
+	if len(cfg.Aliases) > 0 {
+		cp := append([]string(nil), cfg.Aliases...)
+		s.aliases.Store(&cp)
 	}
 
 	if cfg.Embedding.Enabled() {
@@ -440,7 +446,24 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) Config() config.Config                   { return s.cfg }
+func (s *Store) Config() config.Config {
+	cfg := s.cfg
+	if p := s.aliases.Load(); p != nil {
+		cfg.Aliases = append([]string(nil), (*p)...)
+	}
+	return cfg
+}
+
+// SetAliases atomically updates the configured repository aliases visible via
+// Config() so aliases added after mount take effect for subsequent operations
+// such as alias-aware GitHub repo-rename migration.
+func (s *Store) SetAliases(aliases []string) {
+	if s == nil {
+		return
+	}
+	cp := append([]string(nil), aliases...)
+	s.aliases.Store(&cp)
+}
 func (s *Store) ReadOnly() bool                          { return s.readOnly }
 func (s *Store) DurabilityProfile() treedb.Profile       { return s.durabilityProfile }
 func (s *Store) HasSMTrigramIndex() bool                 { return s != nil && s.hasSMTrigramIndex }

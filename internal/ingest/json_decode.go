@@ -451,6 +451,11 @@ type gqlPRNode struct {
 	Title         string
 	Body          string
 	State         string
+	IsDraft       bool
+	HeadRefOid    string
+	BaseRefOid    string
+	HeadRefName   string
+	BaseRefName   string
 	URL           string
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
@@ -520,6 +525,16 @@ func decodeGQLPRsPage(data []byte, out *gqlPRsPageResp) error {
 									n.Body, fErr = jsoncodec.String(nv, ndt, &scratch)
 								case "state":
 									n.State, fErr = jsoncodec.String(nv, ndt, &scratch)
+								case "isDraft":
+									n.IsDraft, fErr = jsoncodec.Bool(nv, ndt)
+								case "headRefOid":
+									n.HeadRefOid, fErr = jsoncodec.String(nv, ndt, &scratch)
+								case "baseRefOid":
+									n.BaseRefOid, fErr = jsoncodec.String(nv, ndt, &scratch)
+								case "headRefName":
+									n.HeadRefName, fErr = jsoncodec.String(nv, ndt, &scratch)
+								case "baseRefName":
+									n.BaseRefName, fErr = jsoncodec.String(nv, ndt, &scratch)
 								case "url":
 									n.URL, fErr = jsoncodec.String(nv, ndt, &scratch)
 								case "createdAt":
@@ -717,6 +732,16 @@ func decodeGitHubItem(data []byte, it *GitHubItem) error {
 			it.Body, err = jsoncodec.String(val, dt, &scratch)
 		case "state":
 			it.State, err = jsoncodec.String(val, dt, &scratch)
+		case "is_draft":
+			it.IsDraft, err = jsoncodec.Bool(val, dt)
+		case "head_sha":
+			it.HeadSHA, err = jsoncodec.String(val, dt, &scratch)
+		case "base_sha":
+			it.BaseSHA, err = jsoncodec.String(val, dt, &scratch)
+		case "head_ref_name":
+			it.HeadRefName, err = jsoncodec.String(val, dt, &scratch)
+		case "base_ref_name":
+			it.BaseRefName, err = jsoncodec.String(val, dt, &scratch)
 		case "author":
 			it.Author, err = jsoncodec.String(val, dt, &scratch)
 		case "author_is_bot":

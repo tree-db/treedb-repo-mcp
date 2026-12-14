@@ -729,6 +729,23 @@ func ResolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry) (NamedRepoConfi
 		}
 	}
 	aliases := normalizeRepoAliases(rawAliases, name)
+
+	// Preserve historical GitHub slugs for SyncGitHubWithOptions repo-rename
+	// migration independently of primary-name routing deduplication: a repo may
+	// keep its old registry name (e.g. name="old/foo") while updating
+	// github_repo="new/foo" and aliases=["old/foo"].
+	cfgRawAliases := append([]string(nil), entry.Aliases...)
+	if name != "" {
+		if valid, vErr := ValidateGitHubRepoSlug(name); vErr == nil {
+			cfgRawAliases = append(cfgRawAliases, valid)
+		}
+	}
+	if detectedGH != "" {
+		if valid, vErr := ValidateGitHubRepoSlug(detectedGH); vErr == nil {
+			cfgRawAliases = append(cfgRawAliases, valid)
+		}
+	}
+	cfg.Aliases = normalizeRepoAliases(cfgRawAliases, cfg.GitHubRepo)
 	return NamedRepoConfig{
 		Name:        name,
 		Aliases:     aliases,

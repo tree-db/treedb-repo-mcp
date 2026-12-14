@@ -1809,6 +1809,17 @@ func (m *MultiDaemon) AddRepoAliases(name string, aliases []string) error {
 	if changed {
 		mr.Aliases = merged
 		m.registerAliasesLocked(mr)
+		curCfg := mr.ActiveConfig()
+		updatedCfgAliases := normalizeMountedAliases(
+			append(append([]string(nil), curCfg.Aliases...), merged...),
+			curCfg.GitHubRepo,
+		)
+		if mr.Daemon != nil {
+			mr.Daemon.SetAliases(updatedCfgAliases)
+		}
+		if mr.Store != nil && (mr.Daemon == nil || mr.Store != mr.Daemon.Store()) {
+			mr.Store.SetAliases(updatedCfgAliases)
+		}
 	}
 	m.mu.Unlock()
 

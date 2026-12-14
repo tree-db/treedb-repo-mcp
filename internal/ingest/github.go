@@ -82,6 +82,11 @@ type GitHubItem struct {
 	Title        string          `json:"title"`
 	Body         string          `json:"body"`
 	State        string          `json:"state"` // "open", "closed", "merged"
+	IsDraft      bool            `json:"is_draft,omitempty"`
+	HeadSHA      string          `json:"head_sha,omitempty"`
+	BaseSHA      string          `json:"base_sha,omitempty"`
+	HeadRefName  string          `json:"head_ref_name,omitempty"`
+	BaseRefName  string          `json:"base_ref_name,omitempty"`
 	Author       string          `json:"author"`
 	AuthorIsBot  bool            `json:"author_is_bot,omitempty"`
 	URL          string          `json:"url"`
@@ -487,6 +492,11 @@ query($owner: String!, $name: String!, $cursor: String) {
         title
         body
         state
+        isDraft
+        headRefOid
+        baseRefOid
+        headRefName
+        baseRefName
         url
         createdAt
         updatedAt
@@ -968,6 +978,11 @@ func (c *GitHubClient) fetchPRs(ctx context.Context, owner, name string, since t
 				Title:        n.Title,
 				Body:         n.Body,
 				State:        strings.ToLower(n.State),
+				IsDraft:      n.IsDraft,
+				HeadSHA:      strings.TrimSpace(n.HeadRefOid),
+				BaseSHA:      strings.TrimSpace(n.BaseRefOid),
+				HeadRefName:  strings.TrimSpace(n.HeadRefName),
+				BaseRefName:  strings.TrimSpace(n.BaseRefName),
 				Author:       authorLogin(n.Author),
 				AuthorIsBot:  authorIsBot(n.Author),
 				URL:          n.URL,

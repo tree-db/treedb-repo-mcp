@@ -254,6 +254,8 @@ type Daemon struct {
 	storageCacheGen    uint64
 	storageCacheDisk   int64
 	storageCacheCorpus corpusCounts
+
+	aliases atomic.Pointer[[]string]
 }
 
 // Options configures a Daemon instance.
@@ -309,7 +311,7 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 	}
 	eng := search.NewEngine(st)
 	memSvc := memory.NewService(st)
-	return &Daemon{
+	d := &Daemon{
 		cfg: cfg,
 		runtime: &daemonRuntime{
 			store:  st,
@@ -324,7 +326,12 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 		nowFn:          time.Now,
 		openStoreFn:    openDaemonStore,
 		startedAt:      time.Now().UTC(),
-	}, nil
+	}
+	if len(cfg.Aliases) > 0 {
+		cp := append([]string(nil), cfg.Aliases...)
+		d.aliases.Store(&cp)
+	}
+	return d, nil
 }
 
 // MarkDirtyWrites records that the repo store received a write and needs
@@ -449,7 +456,25 @@ func (d *Daemon) Config() config.Config {
 	if d == nil {
 		return config.Config{}
 	}
-	return d.cfg
+	cfg := d.cfg
+	if p := d.aliases.Load(); p != nil {
+		cfg.Aliases = append([]string(nil), (*p)...)
+	}
+	return cfg
+}
+
+// SetAliases atomically updates the daemon's configured repository aliases and
+// propagates them to the currently active store so aliases added after mount
+// take effect for subsequent GitHub syncs and survive store reopens.
+func (d *Daemon) SetAliases(aliases []string) {
+	if d == nil {
+		return
+	}
+	cp := append([]string(nil), aliases...)
+	d.aliases.Store(&cp)
+	if st := d.Store(); st != nil {
+		st.SetAliases(cp)
+	}
 }
 
 // Close closes the currently active TreeDB Store and prevents future reopens.
@@ -552,7 +577,7 @@ func (d *Daemon) recoverStoreLocked(ctx context.Context) error {
 		}
 	}
 
-	newStore, openErr := d.openStore(d.cfg, false)
+	newStore, openErr := d.openStore(d.Config(), false)
 	if openErr != nil {
 		d.storeNeedsReopen.Store(true)
 		d.invalidateStorageCache()
@@ -571,6 +596,9 @@ func (d *Daemon) recoverStoreLocked(ctx context.Context) error {
 		return errors.New("daemon is closed")
 	}
 	d.runtime = newRT
+	if p := d.aliases.Load(); p != nil {
+		newStore.SetAliases(*p)
+	}
 	d.storeMu.Unlock()
 
 	d.storeNeedsReopen.Store(false)

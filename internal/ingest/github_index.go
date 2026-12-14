@@ -355,7 +355,48 @@ func indexGitHubItemsDetailed(ctx context.Context, st *store.Store, items []GitH
 			mergedUnix = it.MergedAt.UTC().Unix()
 		}
 
+		headSHA := strings.TrimSpace(it.HeadSHA)
+		baseSHA := strings.TrimSpace(it.BaseSHA)
+		headRefName := strings.TrimSpace(it.HeadRefName)
+		baseRefName := strings.TrimSpace(it.BaseRefName)
+
 		for _, ch := range chunks {
+			meta := map[string]any{
+				"kind":                     it.Kind,
+				"number":                   int64(it.Number),
+				"state":                    strings.ToLower(strings.TrimSpace(it.State)),
+				"author":                   authorLower,
+				"is_bot":                   isBot,
+				"url":                      it.URL,
+				"labels":                   labels,
+				"files_changed":            it.FilesChanged,
+				"comment_count":            len(it.Comments),
+				"chunk_count":              len(chunks),
+				"start_rune":               ch.StartOffset,
+				"end_rune":                 ch.EndOffset,
+				"created_at":               it.CreatedAt.UTC().Unix(),
+				"updated_at":               it.UpdatedAt.UTC().Unix(),
+				"merged_at":                mergedUnix,
+				"snapshot_sha256":          snapSHA,
+				"embed_fingerprint":        wantEmbedFP,
+				"bot_config_fingerprint":   wantBotFP,
+				"chunk_config_fingerprint": wantChunkFP,
+			}
+			if it.IsDraft {
+				meta["is_draft"] = true
+			}
+			if headSHA != "" {
+				meta["head_sha"] = headSHA
+			}
+			if baseSHA != "" {
+				meta["base_sha"] = baseSHA
+			}
+			if headRefName != "" {
+				meta["head_ref_name"] = headRefName
+			}
+			if baseRefName != "" {
+				meta["base_ref_name"] = baseRefName
+			}
 			doc := map[string]any{
 				"id":                      ch.ID,
 				"kind":                    it.Kind,
@@ -367,27 +408,7 @@ func indexGitHubItemsDetailed(ctx context.Context, st *store.Store, items []GitH
 				chunking.MetaFieldParent:  ch.ParentID,
 				chunking.MetaFieldOrdinal: ch.Ordinal,
 				chunking.MetaFieldKind:    chunking.KindChunk,
-				"meta": map[string]any{
-					"kind":                     it.Kind,
-					"number":                   int64(it.Number),
-					"state":                    strings.ToLower(strings.TrimSpace(it.State)),
-					"author":                   authorLower,
-					"is_bot":                   isBot,
-					"url":                      it.URL,
-					"labels":                   labels,
-					"files_changed":            it.FilesChanged,
-					"comment_count":            len(it.Comments),
-					"chunk_count":              len(chunks),
-					"start_rune":               ch.StartOffset,
-					"end_rune":                 ch.EndOffset,
-					"created_at":               it.CreatedAt.UTC().Unix(),
-					"updated_at":               it.UpdatedAt.UTC().Unix(),
-					"merged_at":                mergedUnix,
-					"snapshot_sha256":          snapSHA,
-					"embed_fingerprint":        wantEmbedFP,
-					"bot_config_fingerprint":   wantBotFP,
-					"chunk_config_fingerprint": wantChunkFP,
-				},
+				"meta":                    meta,
 			}
 			var itemEmbed []byte
 			if useEmbeddings {
@@ -511,15 +532,24 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 // embedding/progress controls (used for two-stage lexical-first + GPU backfill).
 func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubClient, fromCacheOnly bool, opts GitHubSyncOptions) (GitHubSyncStats, error) {
 	cfg := st.Config()
-	if cfg.DisableGitHub || strings.TrimSpace(cfg.GitHubRepo) == "" {
+	wantRepo := strings.TrimSpace(cfg.GitHubRepo)
+	if cfg.DisableGitHub || wantRepo == "" {
 		return GitHubSyncStats{}, nil
 	}
 	useEmbeddings := st.HasEmbedder() && !opts.SkipEmbeddings
 	prev, hasPrev, _ := st.GetSyncState("github")
-	if hasPrev && strings.TrimSpace(prev.GitHubRepo) != "" &&
-		!strings.EqualFold(strings.TrimSpace(prev.GitHubRepo), strings.TrimSpace(cfg.GitHubRepo)) {
-		return GitHubSyncStats{}, fmt.Errorf("github repo mismatch: data dir %q was indexed for %q, requested %q (use a separate --data-dir or reset the data dir to switch repositories)",
-			cfg.DataDir, prev.GitHubRepo, cfg.GitHubRepo)
+	prevRepo := strings.TrimSpace(prev.GitHubRepo)
+	repoMigrated := false
+	if hasPrev && prevRepo != "" && !strings.EqualFold(prevRepo, wantRepo) {
+		if matchesGitHubRepoAlias(prevRepo, cfg.Aliases) {
+			repoMigrated = true
+			if client != nil && client.Logf != nil {
+				client.Logf("github sync: migrating repo slug %q -> %q via configured alias", prevRepo, wantRepo)
+			}
+		} else {
+			return GitHubSyncStats{}, fmt.Errorf("github repo mismatch: data dir %q was indexed for %q, requested %q (use a separate --data-dir or reset the data dir to switch repositories)",
+				cfg.DataDir, prev.GitHubRepo, cfg.GitHubRepo)
+		}
 	}
 	wantBotFP := cfg.BotConfigFingerprint()
 	wantChunkFP := cfg.ChunkConfigFingerprint()
@@ -540,6 +570,14 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 			if useEmbeddings {
 				if err := st.RebuildVectorIndexesContext(ctx, st.GHItems, st.GHComments); err != nil {
 					return stats, err
+				}
+			}
+			if repoMigrated {
+				ghRec := prev
+				ghRec.GitHubRepo = wantRepo
+				ghRec.SyncedAt = time.Now().UTC()
+				if err := st.PutSyncState("github", ghRec); err != nil {
+					return stats, fmt.Errorf("save github sync state: %w", err)
 				}
 			}
 			return stats, nil
@@ -573,7 +611,7 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 			}
 		}
 		ghRec := store.SyncStateRecord{
-			GitHubRepo:             cfg.GitHubRepo,
+			GitHubRepo:             wantRepo,
 			IssuesCount:            stats.IssuesFetched,
 			PRsCount:               stats.PRsFetched,
 			CommentsCount:          stats.CommentsFetched,
@@ -582,6 +620,23 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 			SyncedAt:               time.Now().UTC(),
 			BotConfigFingerprint:   wantBotFP,
 			ChunkConfigFingerprint: wantChunkFP,
+		}
+		if repoMigrated {
+			if prev.IssuesCount > ghRec.IssuesCount {
+				ghRec.IssuesCount = prev.IssuesCount
+			}
+			if prev.PRsCount > ghRec.PRsCount {
+				ghRec.PRsCount = prev.PRsCount
+			}
+			if prev.CommentsCount > ghRec.CommentsCount {
+				ghRec.CommentsCount = prev.CommentsCount
+			}
+			if prev.LastIssueAt.After(ghRec.LastIssueAt) {
+				ghRec.LastIssueAt = prev.LastIssueAt
+			}
+			if prev.LastPRAt.After(ghRec.LastPRAt) {
+				ghRec.LastPRAt = prev.LastPRAt
+			}
 		}
 		if useEmbeddings {
 			ghRec.EmbedProvider = cfg.Embedding.Provider
@@ -633,7 +688,7 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 	newIssues := 0
 	newPRs := 0
 
-	stats, err := client.FetchUpdatedSince(ctx, cfg.GitHubRepo, sinceIssue, sincePR, func(batch []GitHubItem) error {
+	stats, err := client.FetchUpdatedSince(ctx, wantRepo, sinceIssue, sincePR, func(batch []GitHubItem) error {
 		toCache := make([]GitHubItem, 0, len(batch))
 		toIndex := make([]GitHubItem, 0, len(batch))
 		snapshots := lookupGHItemSnapshotsBatch(st, batch)
@@ -716,7 +771,7 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 		}
 	}
 	rec := store.SyncStateRecord{
-		GitHubRepo:             cfg.GitHubRepo,
+		GitHubRepo:             wantRepo,
 		IssuesCount:            prev.IssuesCount + newIssues,
 		PRsCount:               prev.PRsCount + newPRs,
 		CommentsCount:          prev.CommentsCount,
@@ -743,6 +798,7 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 		lastPersisted = prev.SyncedAt
 	}
 	if hasPrev &&
+		!repoMigrated &&
 		appliedIssues == 0 && appliedPRs == 0 && appliedComments == 0 &&
 		(!sinceIssue.IsZero() || !sincePR.IsZero()) &&
 		prev.SchemaVersion == store.SchemaVersion &&
@@ -758,6 +814,19 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 	return stats, nil
 }
 
+func matchesGitHubRepoAlias(prevRepo string, aliases []string) bool {
+	want := strings.TrimSpace(prevRepo)
+	if want == "" {
+		return false
+	}
+	for _, alias := range aliases {
+		if a := strings.TrimSpace(alias); a != "" && strings.EqualFold(a, want) {
+			return true
+		}
+	}
+	return false
+}
+
 func sanitizeUTF8(s string) string {
 	if !utf8.ValidString(s) {
 		s = strings.ToValidUTF8(s, " ")
@@ -767,6 +836,10 @@ func sanitizeUTF8(s string) string {
 
 func gitHubItemSnapshotSHA256(it GitHubItem) string {
 	canon := it
+	canon.HeadSHA = strings.TrimSpace(it.HeadSHA)
+	canon.BaseSHA = strings.TrimSpace(it.BaseSHA)
+	canon.HeadRefName = strings.TrimSpace(it.HeadRefName)
+	canon.BaseRefName = strings.TrimSpace(it.BaseRefName)
 	canon.CreatedAt = it.CreatedAt.UTC()
 	canon.UpdatedAt = it.UpdatedAt.UTC()
 	if it.MergedAt != nil {

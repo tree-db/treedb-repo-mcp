@@ -44,10 +44,15 @@ type GitHubOpenItem struct {
 	Number        int      `json:"number"`
 	Kind          string   `json:"kind"`
 	State         string   `json:"state"`
+	IsDraft       bool     `json:"is_draft,omitempty"`
 	Title         string   `json:"title"`
 	Author        string   `json:"author,omitempty"`
 	IsBot         bool     `json:"is_bot,omitempty"`
 	Labels        []string `json:"labels,omitempty"`
+	HeadSHA       string   `json:"head_sha,omitempty"`
+	BaseSHA       string   `json:"base_sha,omitempty"`
+	HeadRefName   string   `json:"head_ref_name,omitempty"`
+	BaseRefName   string   `json:"base_ref_name,omitempty"`
 	URL           string   `json:"url,omitempty"`
 	CreatedAt     string   `json:"created_at,omitempty"`
 	UpdatedAt     string   `json:"updated_at,omitempty"`
@@ -421,10 +426,15 @@ func (e *Engine) listGitHubOpen(ctx context.Context, opts GitHubOpenOptions, max
 				Number:        int(doc.Meta.Number),
 				Kind:          docKind,
 				State:         docState,
+				IsDraft:       doc.Meta.IsDraft,
 				Title:         doc.Title,
 				Author:        doc.Meta.Author,
 				IsBot:         doc.Meta.IsBot,
 				Labels:        labels,
+				HeadSHA:       doc.Meta.HeadSHA,
+				BaseSHA:       doc.Meta.BaseSHA,
+				HeadRefName:   doc.Meta.HeadRefName,
+				BaseRefName:   doc.Meta.BaseRefName,
 				URL:           doc.Meta.URL,
 				CreatedAt:     formatUnix(doc.Meta.CreatedAt),
 				UpdatedAt:     formatUnix(doc.Meta.UpdatedAt),

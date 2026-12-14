@@ -300,6 +300,7 @@ func (e EmbeddingConfig) OptionsMapForBaseURL(baseURL string) map[string]string 
 type Config struct {
 	RepoDir               string          `json:"repo_dir"`
 	GitHubRepo            string          `json:"github_repo"` // owner/name; auto-detected from origin if empty
+	Aliases               []string        `json:"aliases,omitempty"`
 	DataDir               string          `json:"data_dir"`    // persistent TreeDB + gh-cache dir
 	SocketPath            string          `json:"socket_path"` // per-repo daemon Unix socket
 	HTTPAddr              string          `json:"http_addr"`   // optional Streamable HTTP bind addr

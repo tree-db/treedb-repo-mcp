@@ -4924,6 +4924,11 @@ type ghItemDoc struct {
 		Kind         string   `json:"kind"`
 		Number       int64    `json:"number"`
 		State        string   `json:"state"`
+		IsDraft      bool     `json:"is_draft"`
+		HeadSHA      string   `json:"head_sha"`
+		BaseSHA      string   `json:"base_sha"`
+		HeadRefName  string   `json:"head_ref_name"`
+		BaseRefName  string   `json:"base_ref_name"`
 		Author       string   `json:"author"`
 		IsBot        bool     `json:"is_bot"`
 		URL          string   `json:"url"`

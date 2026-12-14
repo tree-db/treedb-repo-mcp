@@ -233,6 +233,16 @@ func decodeGHItemDoc(data []byte, doc *ghItemDoc) error {
 						doc.Meta.Number, mErr = jsoncodec.Int64(mv, mdt)
 					case "state":
 						doc.Meta.State, mErr = jsoncodec.String(mv, mdt, &scratch)
+					case "is_draft":
+						doc.Meta.IsDraft, mErr = jsoncodec.Bool(mv, mdt)
+					case "head_sha":
+						doc.Meta.HeadSHA, mErr = jsoncodec.String(mv, mdt, &scratch)
+					case "base_sha":
+						doc.Meta.BaseSHA, mErr = jsoncodec.String(mv, mdt, &scratch)
+					case "head_ref_name":
+						doc.Meta.HeadRefName, mErr = jsoncodec.String(mv, mdt, &scratch)
+					case "base_ref_name":
+						doc.Meta.BaseRefName, mErr = jsoncodec.String(mv, mdt, &scratch)
 					case "author":
 						doc.Meta.Author, mErr = jsoncodec.String(mv, mdt, &scratch)
 					case "is_bot":
