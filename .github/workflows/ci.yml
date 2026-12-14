@@ -48,3 +48,18 @@ jobs:
           npm ci
           npm run typecheck
           npm test
+
+  dashboard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: tree-db/treedb-site
+          ref: 0c43596508f61928d0560b6b35c1af13b2488234
+          path: design-source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node scripts/sync-agent-site.mjs --check design-source

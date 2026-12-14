@@ -74,7 +74,7 @@ func TestDashboardHTMLAndAPIs(t *testing.T) {
 
 	// GET /dashboard returns HTML
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "TreeDB Multi-Repo MCP") {
 		t.Fatalf("GET /dashboard code=%d", rec.Code)
 	}
@@ -128,7 +128,7 @@ func TestDashboardHTMLAndAPIs(t *testing.T) {
 
 	// Verify Memory & Drift Explorer + Leases + Messages HTML & zero-motion CSS
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
 	html := rec.Body.String()
 	for _, marker := range []string{
 		"Knowledge Base",
@@ -868,7 +868,7 @@ func TestDashboardCorpusStatsOCRRuntimeAndLoopbackMountGuard(t *testing.T) {
 
 	// 1. GET /dashboard HTML includes Mount Local Folder form & OCR runtime pill.
 	recHTML := httptest.NewRecorder()
-	h.ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	h.ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
 	if recHTML.Code != http.StatusOK {
 		t.Fatalf("GET /dashboard code=%d", recHTML.Code)
 	}
@@ -1192,7 +1192,7 @@ func TestDashboard_TraceAPIsAndDisabledFallback(t *testing.T) {
 
 	// 9. /dashboard HTML contains Trace Explorer & Active Agents identity markers.
 	htmlRec := httptest.NewRecorder()
-	h.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	h.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
 	html := htmlRec.Body.String()
 	for _, marker := range []string{
 		"Trace Explorer",
@@ -1214,7 +1214,7 @@ func TestDashboard_TraceAPIsAndDisabledFallback(t *testing.T) {
 func TestDashboardTraceExplorerAndAgentsNoInlineOnclickXSS(t *testing.T) {
 	h := NewStandalone(nil, nil)
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /dashboard: expected 200, got %d", rec.Code)
 	}
@@ -1377,7 +1377,7 @@ func TestDashboardEmbeddingTelemetryAndActivityLog(t *testing.T) {
 
 	// 5. HTML markers & zero CSS motion & zero inline onclick in embed renderer.
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
 	html := rec.Body.String()
 	for _, marker := range []string{"embedTelemetrySection", "renderEmbeddingTelemetry", "buildEmbedThroughputSVG", `value="embed"`} {
 		if !strings.Contains(html, marker) {
@@ -1434,7 +1434,7 @@ func TestDashboardBrandAssetsAndThemeSwitcher(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /dashboard: status=%d, want 200", rec.Code)
 	}
@@ -1601,7 +1601,7 @@ func TestComputeWaitlistDashboardCancelAndMarkup(t *testing.T) {
 
 	// Verify dashboard HTML includes waitlist UI + pending_ack markers and zero motion.
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /dashboard: status=%d, want 200", rec.Code)
 	}

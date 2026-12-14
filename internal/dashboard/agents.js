@@ -1,0 +1,233 @@
+const $ = id => document.getElementById(id);
+const work = $('work');
+const projects = $('projects');
+const search = $('search');
+const sync = $('sync');
+let selected = '';
+let stateFilter = '';
+let data;
+let pending = false;
+let updated = 0;
+let paused = false;
+
+function element(tag, css, text) {
+  const node = document.createElement(tag);
+  if (css) node.className = css;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function age(seconds) {
+  if (!seconds) return '';
+  const elapsed = Math.max(0, Date.now()/1000 - seconds);
+  if (elapsed < 60) return 'just now';
+  if (elapsed < 3600) return Math.floor(elapsed/60)+'m ago';
+  if (elapsed < 86400) return Math.floor(elapsed/3600)+'h ago';
+  return Math.floor(elapsed/86400)+'d ago';
+}
+
+function present(agent) {
+  const {status, current_work, lane, summary} = agent;
+  const terminal = ['done','idle','offline','failed','inactive'].includes(status);
+  const text = current_work || summary || lane || '';
+  let state = 'Present';
+  if (terminal) state = 'Present';
+  else if (status === 'blocked' || agent.activity_state === 'blocked') state = 'Blocked';
+  else if (/\b(?:waiting (?:for|on|to)|awaiting|queued for)\b/i.test(text)) state = 'Waiting';
+  else if (current_work || (status === 'working' && text)) state = 'Working';
+  const title = terminal ? 'Last status: '+status : text || 'No task reported';
+  const project = agent.repo || 'Unassigned';
+  return {project, title, state, agent, key:agent.agent_id,
+    searchable:[project, title, agent.agent_id, lane, agent.task_ref, agent.branch, state].join(' ').toLowerCase()};
+}
+
+function short(text) {
+  const line = text.replace(/\bcompute_lease\s+cwait_[a-f0-9]+/gi, 'compute capacity')
+    .replace(/\s*\(https?:\/\/[^ )]+\)/g, '')
+    .replace(/\s+(?:->|→)\s+(?:Stage|Wave)\s.+$/i, '')
+    .replace(/\s+/g,' ').trim() || text;
+  if (line.length <= 119) return line;
+  return line.slice(0,118).replace(/\s+\S*$/, '')+'…';
+}
+
+function field(node, label, value) {
+  if (!value) return;
+  const row = element('p');
+  row.append(element('strong','',label),document.createTextNode(value));
+  node.append(row);
+}
+
+function card(row) {
+  const box = element('details');
+  box.dataset.key = row.key;
+  const head = element('summary');
+  const meta = element('div','byline');
+  const a = row.agent;
+  meta.append(element('span','status '+row.state.toLowerCase(),row.state), element('code','',a.agent_id));
+  if (a.task_ref && a.task_ref.length < 42) meta.append(element('span','',a.task_ref));
+  const seen = element('span','age',a.push_connected ? 'Online' : a.last_seen_at ? 'Seen '+age(a.last_seen_at) : '');
+  if (a.last_seen_at) seen.title = new Date(a.last_seen_at*1000).toLocaleString();
+  meta.append(seen);
+  head.append(meta,element('div','line',short(row.title)));
+  const detail = element('div','detail');
+  if (short(row.title) !== row.title) field(detail,'Work',row.title);
+  if (a.lane !== row.title) field(detail,'Focus',a.lane);
+  field(detail,'Task',a.task_ref);
+  field(detail,'Branch',a.branch);
+  field(detail,'Parent',a.parent_agent_id);
+  field(detail,'Runtime',[a.model,a.host].filter(Boolean).join(' · '));
+  field(detail,'Presence',[a.status, a.push_connected && 'live connection', a.active_lease_count && a.active_lease_count+' active leases'].filter(Boolean).join(' · '));
+  box.append(head,detail);
+  return box;
+}
+
+function render() {
+  if (!data) return;
+  const query = search.value.toLowerCase().trim();
+  const groups = new Map();
+  const results = data.rows.filter(row => row.searchable.includes(query));
+  const stateButtons = [];
+  const focused = document.activeElement;
+  const focusedState = focused.dataset.state;
+  for (const state of ['','Working','Waiting','Blocked','Present']) {
+    const label = state === 'Present' ? 'Presence only' : state || 'All statuses';
+    const count = results.filter(r=>(!state || r.state===state) && (!selected || r.project===selected)).length;
+    if (state && !count && stateFilter!==state) continue;
+    const btn = element('button','',label);
+    btn.dataset.state = state;
+    btn.append(element('b','',count));
+    btn.setAttribute('aria-pressed',String(stateFilter===state));
+    btn.onclick = () => { stateFilter=state; render(); };
+    stateButtons.push(btn);
+  }
+  $('states').replaceChildren(...stateButtons);
+  const matches = results.filter(r=>!stateFilter || r.state===stateFilter);
+  for (const row of matches) {
+    if (!groups.has(row.project)) groups.set(row.project, []);
+    groups.get(row.project).push(row);
+  }
+  const sorted = [...groups].sort(([a,x],[b,y])=>{
+    for (const state of ['Blocked','Waiting','Working']) {
+      const difference = y.filter(r=>r.state===state).length-x.filter(r=>r.state===state).length;
+      if (difference) return difference;
+    }
+    return y.length-x.length || a.localeCompare(b);
+  });
+  const focusKey = focused.closest('details')?.dataset.key;
+  const expanded = new Set([...work.querySelectorAll('details[open]')].map(d=>d.dataset.key));
+  const buttons = new Map([['',matches.length], ...sorted.map(([key,rows])=>[key,rows.length])]);
+  if (selected && !buttons.has(selected)) buttons.set(selected,0);
+  const list = [];
+  for (const [key,count] of buttons) {
+    const btn = element('button','',key || 'All projects');
+    btn.dataset.project = key;
+    btn.append(element('b','',count));
+    btn.setAttribute('aria-pressed',String(selected === key));
+    btn.onclick = () => { selected=key; render(); };
+    list.push(btn);
+  }
+  projects.replaceChildren(...list);
+  const content = [];
+  if (data.notice) content.push(element('p','notice',data.notice));
+  for (const [key,rows] of sorted) {
+    if (selected && selected !== key) continue;
+    const group = element('div','group');
+    group.append(element('h2','',key),element('b','',rows.length));
+    content.push(group);
+    const collapse = !stateFilter && !selected && !query;
+    const visible = collapse ? rows.filter(r=>r.state!=='Present') : rows;
+    for (const row of visible) {
+      const item = card(row);
+      item.open = expanded.has(row.key);
+      content.push(item);
+    }
+    if (collapse && visible.length<rows.length) {
+      const show = element('button','showPresence','Presence only · '+(rows.length-visible.length)+' →');
+      show.dataset.presence = key;
+      show.onclick = () => {
+        selected = key;
+        stateFilter = 'Present';
+        render();
+        work.querySelector('summary')?.focus();
+      };
+      content.push(show);
+    }
+  }
+  if (!content.some(item=>item.tagName==='DETAILS' || item.dataset.presence)) {
+    content.push(element('p','empty',query || selected ? 'No matches. Try another project or search.' : 'No active agents.'));
+  }
+  work.replaceChildren(...content);
+  // A poll can remove the focused filter or agent. Keep keyboard users
+  // within the same filter group or return them to the work search.
+  let next;
+  if (focusedState!==undefined) next = stateButtons.find(b=>b.dataset.state===focusedState) || stateButtons[0];
+  else if (focused.dataset.project!==undefined) next = list.find(b=>b.dataset.project===focused.dataset.project) || list[0];
+  else if (focused.dataset.presence) next = content.find(b=>b.dataset.presence===focused.dataset.presence) || search;
+  else if (focusKey) next = content.find(d=>d.dataset.key===focusKey)?.querySelector('summary') || search;
+  next?.focus({preventScroll:true});
+}
+
+async function read(url, signal) {
+  const response = await fetch(url,{signal,cache:'no-store'});
+  if (!response.ok) throw new Error(String(response.status));
+  return response.json();
+}
+
+async function active(signal) {
+  const result = await read('/api/agents?view=now&limit=300',signal);
+  const rows = result.agents.map(present);
+  const ranks = ['Blocked','Waiting','Working','Present'];
+  rows.sort((a,b)=>ranks.indexOf(a.state)-ranks.indexOf(b.state));
+  const total = result.active_before_search ?? rows.length;
+  $('total').textContent = total;
+  return {rows,notice: total>rows.length ? 'Showing '+rows.length+' of '+total+' active agents.' : ''};
+}
+
+async function refresh() {
+  if (pending) return;
+  pending = true;
+  work.setAttribute('aria-busy','true');
+  sync.removeAttribute('data-error');
+  sync.textContent = data ? 'Refreshing…' : 'Loading agents…';
+  const controller = new AbortController();
+  const timeout = setTimeout(()=>controller.abort(),30000);
+  try {
+    data = await active(controller.signal);
+    render();
+    updated = Date.now();
+    sync.textContent = 'Updated '+new Date(updated).toLocaleTimeString();
+    $('reload').setAttribute('aria-label','Refresh');
+  } catch {
+    sync.dataset.error = '';
+    sync.textContent = data ? 'Refresh failed · showing '+new Date(updated).toLocaleTimeString() : 'Could not load agents';
+    $('reload').setAttribute('aria-label','Retry');
+    if (!data) {
+      const retry = element('button','empty','Retry');
+      retry.onclick = refresh;
+      work.replaceChildren(retry);
+    }
+  } finally {
+    clearTimeout(timeout);
+    pending = false;
+    work.setAttribute('aria-busy','false');
+  }
+}
+
+search.oninput = render;
+$('reload').onclick = refresh;
+$('now').onclick = () => { selected=''; stateFilter=''; search.value=''; render(); };
+$('pause').onclick = () => {
+  paused = !paused;
+  $('pause').textContent = paused ? '▷' : 'Ⅱ';
+  $('pause').title = paused ? 'Resume refresh' : 'Pause refresh';
+  $('pause').setAttribute('aria-label',$('pause').title);
+  if (!paused) refresh();
+};
+$('theme').onclick = () => {
+  const root = document.documentElement;
+  root.dataset.theme = root.dataset.theme==='light' ? 'dark' : 'light';
+  try { localStorage.setItem('treedb-theme',root.dataset.theme); } catch {}
+};
+setInterval(()=>{ if (!paused && !document.hidden && !window.getSelection()?.toString()) refresh(); },15000);
+document.addEventListener('visibilitychange',()=>{ if (!paused && !document.hidden && Date.now()-updated>15000) refresh(); });
+if (!location.hash || location.hash==='#main') refresh();

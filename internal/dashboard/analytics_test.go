@@ -94,7 +94,7 @@ func TestDashboardToolCallAnalyticsAPIsAndHTML(t *testing.T) {
 
 	// 1. HTML includes new Tool Call Analytics tabs & containers with zero CSS motion.
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /dashboard code=%d", rec.Code)
 	}
