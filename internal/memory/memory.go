@@ -1065,7 +1065,10 @@ func recentActivePage(ctx context.Context, col *collections.Collection, k int, m
 	defer view.Close()
 	ids := make([][]byte, 2*k)
 	next, count := 0, 0
-	truncated, err := view.VisitIndexRangeIDs("updated_at", collections.IndexRangeOptions{}, func(id []byte) (bool, error) {
+	truncated, err := view.VisitIndexRangeIDs("updated_at", collections.IndexRangeOptions{
+		Lower: collections.IndexRangeBound{Value: int64(0)},
+		Upper: collections.IndexRangeBound{Unbounded: true},
+	}, func(id []byte) (bool, error) {
 		ids[next] = append(ids[next][:0], id...)
 		next = (next + 1) % len(ids)
 		count++
