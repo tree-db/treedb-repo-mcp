@@ -18,6 +18,7 @@ try {
     {agent_id:'builder',status:'blocked',current_work:'Needs samples',repo:'org/core'},
   ];
   const reports = [];
+  let stalledModule;
   const turns = [
     {id:'one',task_ref:'#123',lane:'Lookup latency',status:'done',agent_id:'writer',repo:'tree-db/treedb',files_touched:['engine/kv/read.go'],work_summary:'Reduced read latency from 23 ms to 18 ms. Local fixture only.',head_sha:'012abcf'},
     {id:'two',task_ref:'tree-db/treedb#123',status:'done',agent_id:'reader',repo:'tree-db/treedb',work_summary:'Updated document collections.'},
@@ -32,6 +33,10 @@ try {
   await page.route('**/*',async route=>{
     const url = new URL(route.request().url());
     if (url.pathname==='/dashboard') return route.fulfill({body:html,contentType:'text/html'});
+    if (url.pathname==='/dashboard/outcomes.mjs' && !stalledModule) {
+      stalledModule = route;
+      return;
+    }
     if (url.pathname.startsWith('/dashboard/')) return route.fulfill({path:dir+url.pathname.slice(11)});
     if (url.pathname==='/api/turns') {
       reports.push(url.search);
@@ -91,9 +96,18 @@ try {
   await page.locator('#work button').click();
   await page.getByText('No active agents.').waitFor();
   assert.deepEqual(reports,[]);
+  const firstHistory = page.waitForResponse(res=>res.url().includes('/api/turns'),{timeout:4000});
   await page.locator('#recent').click();
+  await firstHistory;
+  await page.clock.fastForward(30001);
+  await page.getByText('Could not load reports').waitFor({timeout:3000});
+  assert.equal(await page.locator('#work').getAttribute('aria-busy'),'false');
+  assert.deepEqual(reports,['?status=done&limit=101&window=24h']);
+  reports.length=0;
+  await page.locator('#work button').click();
   await page.getByText('View all 3 reports →').waitFor({timeout:5000});
   assert.deepEqual(reports,['?status=done&limit=101&window=24h']);
+  await stalledModule.abort();
   assert.match(await page.locator('.notice').innerText(),/Latest 100 checkpoints · 4 agent reports/);
   assert.equal(await page.locator('details').count(),3);
   assert.equal(await page.locator('#work img').count(),0);

@@ -295,9 +295,29 @@ async function active(signal) {
   return {rows,notice: total>rows.length ? 'Showing '+rows.length+' of '+total+' active agents.' : ''};
 }
 
+// Dynamic imports have no AbortSignal and the browser can reuse a failed
+// module URL. Give Retry a fresh URL only if the import failed or stalled.
+let moduleAttempt = 0;
+async function loadOutcomes(signal) {
+  const url = './outcomes.mjs' + (moduleAttempt ? '?retry='+moduleAttempt : '');
+  let onAbort;
+  const aborted = new Promise((_,reject)=>{
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort',onAbort,{once:true});
+  });
+  try {
+    return await Promise.race([import(url),aborted]);
+  } catch (error) {
+    moduleAttempt++;
+    throw error;
+  } finally {
+    signal.removeEventListener('abort',onAbort);
+  }
+}
+
 async function historyReports(signal) {
   const [{outcomes}, result] = await Promise.all([
-    import('./outcomes.mjs'),
+    loadOutcomes(signal),
     read('/api/turns?status=done&limit=101&window='+$('period').value,signal)
   ]);
   const turns = result.turns ?? [];
@@ -328,6 +348,7 @@ async function refresh() {
     $('reload').setAttribute('aria-label','Refresh');
   } catch {
     if (pending !== controller) return;
+    controller.abort();
     sync.dataset.error = '';
     sync.textContent = data ? 'Refresh failed · showing '+new Date(updated).toLocaleTimeString() : recent ? 'Could not load reports' : 'Could not load agents';
     $('reload').setAttribute('aria-label','Retry');

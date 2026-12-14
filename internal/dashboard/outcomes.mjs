@@ -78,6 +78,8 @@ function group(matches) {
 }
 
 function classification(project, turn, report) {
+  const files = Array.isArray(turn.files_touched) ? turn.files_touched : [];
+  const normalized = files.map(file=>string(file).trim().replaceAll('\\','/').replace(/^\.\//, ''));
   let pathRules;
   let termRules;
   switch (project) {
@@ -93,8 +95,7 @@ function classification(project, turn, report) {
     default: {
       // For other projects retain an explicit directory as context without
       // interpreting its meaning or adding project-specific filter labels.
-      const files = Array.isArray(turn.files_touched) ? turn.files_touched : [];
-      const paths = files.map(f=>string(f).replace(/^\.\//,'').split('/'));
+      const paths = normalized.map(path=>path.split('/'));
       const folders = paths.map(parts=>parts.slice(0,-1).slice(0,2).join('/'));
       if (folders.length && folders.every(f=>f===folders[0] && /^[a-z0-9_-]+(?:\/[a-z0-9_-]+)?$/i.test(f))) {
         return ['General',folders[0]];
@@ -103,10 +104,8 @@ function classification(project, turn, report) {
     }
   }
 
-  const paths = Array.isArray(turn.files_touched) ? turn.files_touched : [];
   const pathMatches = [];
-  for (const file of paths) {
-    let path = string(file).trim().replace(/^\.\//, '');
+  for (let path of normalized) {
     if (path.startsWith('/') || path.split('/').includes('..')) continue;
     if (project === 'snissn/gomap') {
       // Older reports name TreeDB packages relative to the engine directory.
@@ -152,7 +151,7 @@ function reportedMeasurements(report) {
   if (/\b(?:not (?:yet )?(?:run|measured|benchmarked|tested)|no (?:measurements?|benchmarks?)|unmeasured|unbenchmarked)\b/i.test(report)) return [];
   // A future-work heading scopes subsequent bullets too. Preserve earlier
   // observations and keep the full report available in the disclosure.
-  const observed = report.split(/\b(?:next steps?|future work|follow[- ]?ups?|todo|planned work)\b\s*(?:[:–—-]|\r?\n|$)/i, 1)[0];
+  const observed = report.split(/\b(?:next steps?|future work|follow[- ]?ups?|todo|plans?|planned work|targets?|goals?|aims?|proposals?|proposed (?:work|benchmarks?|targets?)|estimates?|expected results?)\b[*_ \t]*(?:[:–—-]|\r?\n|$)/i, 1)[0];
   let prospective = false;
   for (const match of observed.matchAll(measurement)) {
     const [pair, , firstUnit, separator, , lastUnit] = match;

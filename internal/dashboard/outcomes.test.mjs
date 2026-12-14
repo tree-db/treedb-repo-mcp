@@ -190,3 +190,18 @@ test('retains measured results before a future work section', () => {
   const work_summary = 'Measured p99 from 12 ms to 8 ms. Next steps: optimize reads. Latency 8 ms → 5 ms.';
   assert.deepEqual(outcomes([completed({ work_summary })])[0].measurements, ['Measured p99 from 12 ms to 8 ms']);
 });
+
+test('classifies Windows paths before interpreting text, including generic projects', () => {
+  const [tree, other] = outcomes([
+    completed({files_touched:['.\\engine\\kv\\api.go'], work_summary:'Updated document collections.'}),
+    completed({repo:'org/repo', files_touched:['.\\src\\ui\\app.js']}),
+  ]);
+  assert.deepEqual([tree.subsystem, tree.component, other.component], ['KV','KV API','src/ui']);
+});
+
+test('plan headings apply to the whole list without hiding preceding measurements', () => {
+  for (const heading of ['Plan:', 'Targets:', '**Goals:**', '## Planned work', 'Proposed benchmarks:']) {
+    const work_summary = 'Measured p99 from 12 ms to 8 ms.\n'+heading+'\n- Reduce latency from 20 ms to 10 ms.\n- Lookup 8 → 6 ns/op.';
+    assert.deepEqual(outcomes([completed({work_summary})])[0].measurements, ['Measured p99 from 12 ms to 8 ms'], heading);
+  }
+});
