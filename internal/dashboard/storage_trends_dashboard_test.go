@@ -104,7 +104,7 @@ func TestDashboardStorageHistoryAPIAndHTMLMarkup(t *testing.T) {
 
 	// 2. Verify /dashboard HTML contains critical alert banner and 7d/30d SVG sparklines.
 	htmlRec := httptest.NewRecorder()
-	h.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	h.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /dashboard code=%d", htmlRec.Code)
 	}

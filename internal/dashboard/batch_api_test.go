@@ -299,7 +299,7 @@ func TestBatchAPI_PartialSubRequestErrorIsolation(t *testing.T) {
 func TestDashboardHTML_BatchRefreshMarkersAndInvariants(t *testing.T) {
 	h := NewStandalone(nil, nil)
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /dashboard: status=%d, want 200", rec.Code)
 	}

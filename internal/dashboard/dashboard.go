@@ -560,7 +560,7 @@ func shouldGzipRequest(r *http.Request) bool {
 	case "/api/messages/stream", "/api/messages/wait":
 		return false
 	}
-	if strings.HasSuffix(r.URL.Path, ".otf") {
+	if strings.HasSuffix(r.URL.Path, ".otf") || strings.HasSuffix(r.URL.Path, ".woff2") {
 		return false
 	}
 	return strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
@@ -610,15 +610,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/dashboard/site/") {
+		serveAgentFile(w, r, strings.TrimPrefix(r.URL.Path, "/dashboard/"))
+		return
+	}
 	switch r.URL.Path {
-	case "/dashboard", "/dashboard/":
+	case "/dashboard", "/dashboard/", "/dashboard/operations":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(dashboardHTML)
+		if r.URL.Path == "/dashboard/operations" || r.URL.Query().Has("repo") || r.URL.Query().Has("window") {
+			_, _ = w.Write(dashboardHTML)
+			return
+		}
+		_, _ = w.Write(agentPage)
+	case "/dashboard/agents.js", "/dashboard/agents.css":
+		serveAgentFile(w, r, strings.TrimPrefix(r.URL.Path, "/dashboard/"))
 
 	case "/favicon.svg":
 		serveStaticAsset(w, r, "image/svg+xml", "public, max-age=3600", dashboardFaviconSVG)

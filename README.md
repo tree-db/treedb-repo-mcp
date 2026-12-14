@@ -298,6 +298,16 @@ All 26 tools declare official MCP `annotations` (`readOnlyHint`, `destructiveHin
 
 ### Embedded Web Dashboard (`/dashboard`)
 
+Open `/dashboard` to see current work grouped by project. Filter by status, search across tasks and agent IDs, or expand a task for its original wording. **Waiting** uses explicit waiting language in the agent’s report. **Presence only** includes connections and leases without a current task. “Seen” is a presence timestamp. It does not date the task description. **Operations** opens the full workspace at `/dashboard/operations`. Existing repository and window bookmarks still open there.
+
+#### Shared TreeDB.ai design
+
+The embedded shell imports the site stylesheet, brand, licensed fonts and both Cyber Neon themes. To refresh, update the matching site revision in `scripts/sync-agent-site.mjs` and the dashboard CI job, then run `node scripts/sync-agent-site.mjs ../treedb-site` from the repository root with a clean checkout of that revision. CI runs the same command with `--check`. Avoid manual changes in `internal/dashboard/site`. The running service needs no external fonts, scripts or Node installation.
+
+For browser verification, install Playwright Core in a parent directory and run `node scripts/check-agent-page.mjs` with Chrome installed.
+
+#### HTTP views
+
 `GET /api/agents?view=now&limit=100` returns current presence (up to 300), including online agents, active leases and live connections. This view uses the six-minute activity cutoff instead of user-supplied state and window filters. It skips session history, opportunistic pruning and unread mail. Connection or lease activity alone does not imply work. Use the default endpoint for full details. `GET /api/dashboard?compact=1&memory=skip` returns a null memory summary without running memory recall. Workspace refreshes request only the selected panels and wait for outstanding reads to finish.
 
 When running with `--http` (`treedb-repo-mcp daemon --config ... --http 127.0.0.1:7337` or `treedb-repo-mcp memory-serve --http 127.0.0.1:7338`), open `http://<addr>/dashboard` to inspect and manage:

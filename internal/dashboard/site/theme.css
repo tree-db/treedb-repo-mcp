@@ -1,0 +1,36 @@
+:root[data-theme=dark] {
+  color-scheme: dark;
+  --bg: #070d12;
+  --surface: #0d1922;
+  --text: #e5f0fb;
+  --brand-green: #72ff48;
+  --accent-text: #72ff48;
+  --accent: #72ff48;
+  --accent-ink: #000000;
+  --accent-secondary: #3bc5ff;
+  --accent-red: #ff735e;
+  --glow: 0.65;
+  --border-contrast: 24%;
+  --shadow-depth: 45%;
+  --font-display: "Space Grotesk", "Source Sans Pro", system-ui, sans-serif;
+  --font-body: "Source Sans Pro", system-ui, sans-serif;
+  --font-code: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+}
+:root[data-theme=light] {
+  color-scheme: light;
+  --bg: #f4f9fc;
+  --surface: #ffffff;
+  --text: #0c1923;
+  --brand-green: #2a7334;
+  --accent-text: #2a7334;
+  --accent: #72ff48;
+  --accent-ink: #000000;
+  --accent-secondary: #006a99;
+  --accent-red: #b43528;
+  --glow: 0.28;
+  --border-contrast: 22%;
+  --shadow-depth: 14%;
+  --font-display: "Space Grotesk", "Source Sans Pro", system-ui, sans-serif;
+  --font-body: "Source Sans Pro", system-ui, sans-serif;
+  --font-code: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+}

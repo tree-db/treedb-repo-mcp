@@ -154,7 +154,7 @@ func TestKnowledgeBaseVsActivityLogAndPurge(t *testing.T) {
 
 	// 6. Verify HTML markers for Unified Activity Log, Knowledge Base, subagents, and zero CSS motion.
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
 	html := rec.Body.String()
 	for _, marker := range []string{"Unified Activity Log", "Knowledge Base", "activityFilterType", "groupAgentsWithSubagents"} {
 		if !strings.Contains(html, marker) {

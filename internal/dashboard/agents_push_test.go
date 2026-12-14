@@ -41,7 +41,7 @@ func TestDashboardActiveAgentsAndSSEPush(t *testing.T) {
 	defer ts.Close()
 
 	// 1. Verify HTML includes Active Agents & Live Push UI with zero CSS motion.
-	resp, err := http.Get(ts.URL + "/dashboard")
+	resp, err := http.Get(ts.URL + "/dashboard/operations")
 	if err != nil {
 		t.Fatalf("GET /dashboard: %v", err)
 	}
@@ -238,7 +238,7 @@ func TestDashboardStructuredAgentCardsAndPeerSyncBadges(t *testing.T) {
 
 	// 1. Verify /dashboard HTML/JS includes structured summary parser, non-truncating CSS,
 	// and Peer Sync / Handshake UI badges without introducing CSS motion.
-	resp, err := http.Get(ts.URL + "/dashboard")
+	resp, err := http.Get(ts.URL + "/dashboard/operations")
 	if err != nil {
 		t.Fatalf("GET /dashboard: %v", err)
 	}
@@ -328,7 +328,7 @@ func TestDashboardAgentLanesAndFollowUps(t *testing.T) {
 	defer ts.Close()
 
 	// 1. Verify /dashboard HTML includes quick filter pills, lane/current_work/work_summary/next_steps rendering, and zero motion.
-	resp, err := http.Get(ts.URL + "/dashboard")
+	resp, err := http.Get(ts.URL + "/dashboard/operations")
 	if err != nil {
 		t.Fatalf("GET /dashboard: %v", err)
 	}
