@@ -16,6 +16,14 @@ try {
     {agent_id:'observer',status:'done',push_connected:true,summary:'Finished old task',repo:'org/core'},
     {agent_id:'builder',status:'blocked',current_work:'Needs samples',repo:'org/core'},
   ];
+  const reports = [];
+  const turns = [
+    {id:'one',status:'done',agent_id:'writer',repo:'tree-db/treedb',files_touched:['engine/kv/read.go'],work_summary:'Reduced read latency from 23 ms to 18 ms. Local fixture only.',head_sha:'012abcf'},
+    {id:'two',status:'done',agent_id:'reader',repo:'tree-db/treedb',work_summary:'Updated document collections.'},
+    {id:'three',status:'done',agent_id:'reader',repo:'tree-db/treedb',work_summary:'Updated column store.'},
+    {id:'four',status:'done',agent_id:'reader',repo:'a/b',work_summary:'Review <img src=x>.'},
+    {id:'five',status:'working',work_summary:'In progress'},
+  ];
   let fail = false;
   let release;
   const slow = new Promise(resolve=>{release=resolve;});
@@ -24,6 +32,10 @@ try {
     const url = new URL(route.request().url());
     if (url.pathname==='/dashboard') return route.fulfill({body:html,contentType:'text/html'});
     if (url.pathname.startsWith('/dashboard/')) return route.fulfill({path:dir+url.pathname.slice(11)});
+    if (url.pathname==='/api/turns') {
+      reports.push(url.search);
+      return route.fulfill(fail ? {status:503} : {json:{turns:Array.from({length:101},(_,i)=>turns[i%turns.length])}});
+    }
     if (url.pathname==='/api/agents') {
       calls.push(url.href);
       await slow;
@@ -64,6 +76,32 @@ try {
   fail=false;
   agents.length=0;
   await page.locator('#work button').click();
+  await page.getByText('No active agents.').waitFor();
+  assert.deepEqual(reports,[]);
+  await page.locator('#recent').click();
+  await page.getByText('View all 3 reports →').waitFor({timeout:5000});
+  assert.deepEqual(reports,['?status=done&limit=101&window=24h']);
+  assert.match(await page.locator('.notice').innerText(),/Latest 100 checkpoints · 4 agent reports/);
+  assert.equal(await page.locator('details').count(),3);
+  assert.equal(await page.locator('#work img').count(),0);
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await page.getByText('View all 3 reports →').click();
+  await page.getByText('KV · 1').click();
+  assert.equal(await page.locator('details').count(),1);
+  assert.match(await page.locator('.metric').innerText(),/23 ms to 18 ms/);
+  await page.locator('summary').click();
+  assert.match(await page.locator('details').innerText(),/Local fixture only/);
+  assert.equal(await page.locator('details a').getAttribute('href'),'https://github.com/tree-db/treedb/commit/012abcf');
+  fail = true;
+  await page.locator('#period').selectOption('7d');
+  await page.getByText('Could not load reports').waitFor();
+  assert.equal(await page.locator('details').count(),0);
+  fail = false;
+  await page.locator('#work button').click();
+  await page.locator('[data-state="Measured"]').click();
+  assert.equal(await page.locator('details').count(),1);
+  assert.equal(reports.at(-1),'?status=done&limit=101&window=7d');
+  await page.locator('#now').click();
   await page.getByText('No active agents.').waitFor();
   assert.deepEqual(errors,[]);
 } finally {

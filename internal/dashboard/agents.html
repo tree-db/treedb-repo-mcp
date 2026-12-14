@@ -35,11 +35,15 @@ try { if (localStorage.getItem('treedb-theme') === 'light') document.documentEle
     </button></div>
   </div>
   <div class="toolbar">
-    <div id="views"><button id="now" aria-pressed="true">Active now <b id="total"></b></button></div>
+    <div id="views"><button id="now" aria-pressed="true">Active now <b id="total"></b></button>
+      <button id="recent" aria-pressed="false">Recent work</button></div>
+    <select id="period" aria-label="Time period" hidden>
+      <option value="1h">Past hour</option><option value="24h" selected>Past day</option><option value="7d">Past week</option>
+    </select>
     <input id="search" type="search" placeholder="Search agents or work" aria-label="Search agents or work">
   </div>
   <div class="workspace">
-    <aside><h2>Status</h2><div id="states"></div><h2>Projects</h2><div id="projects"></div></aside>
+    <aside><h2 id="filterTitle">Status</h2><div id="states"></div><h2 id="projectsTitle">Projects</h2><div id="projects"></div></aside>
     <section aria-label="Agent activity" id="work" aria-busy="true">
       <div class="placeholder"></div><div class="placeholder"></div><div class="placeholder"></div>
     </section>

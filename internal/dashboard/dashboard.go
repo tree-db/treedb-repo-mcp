@@ -627,7 +627,7 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write(agentPage)
-	case "/dashboard/agents.js", "/dashboard/agents.css":
+	case "/dashboard/outcomes.mjs", "/dashboard/agents.js", "/dashboard/agents.css":
 		serveAgentFile(w, r, strings.TrimPrefix(r.URL.Path, "/dashboard/"))
 
 	case "/favicon.svg":
