@@ -3094,7 +3094,7 @@ function syncURL() {
   if (globalRepo) sp.set('repo', globalRepo);
   if (globalWindow && globalWindow !== '24h') sp.set('window', globalWindow);
   const qs = sp.toString();
-  const url = window.location.pathname + (qs ? '?' + qs : '') + window.location.hash;
+  const url = '/dashboard/operations' + (qs ? '?' + qs : '') + window.location.hash;
   window.history.replaceState(null, '', url);
   document.getElementById('clearScopeBtn').style.display = (globalRepo || globalWindow !== '24h') ? '' : 'none';
 }
