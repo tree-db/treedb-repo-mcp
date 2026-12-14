@@ -212,3 +212,10 @@ test('retains observations after technical prose containing heading words', () =
     assert.deepEqual(outcomes([completed({work_summary})])[0].measurements, ['Measured p99 from 12 ms to 8 ms'], text);
   }
 });
+
+test('inline future sections suppress subsequent bullets across punctuation and markup', () => {
+  for (const heading of ['— next steps:', '– Plan:', '- **Targets:**', '| Goals:', '→ TODO:', '(follow-up):', 'and our next steps:', '• Future work:']) {
+    const work_summary = 'Measured p99 from 12 ms to 8 ms. Completed work '+heading+'\n- Benchmark latency from 8 ms to 4 ms.\n- Lookup 8 → 6 ns/op.';
+    assert.deepEqual(outcomes([completed({work_summary})])[0].measurements, ['Measured p99 from 12 ms to 8 ms'], heading);
+  }
+});

@@ -151,9 +151,11 @@ function reportedMeasurements(report) {
   if (/\b(?:not (?:yet )?(?:run|measured|benchmarked|tested)|no (?:measurements?|benchmarks?)|unmeasured|unbenchmarked)\b/i.test(report)) return [];
   // A future-work heading scopes subsequent bullets too. Preserve earlier
   // observations and keep the full report available in the disclosure.
-  // Require a section or sentence boundary. "Query plans:" and "Build
-  // targets:" are technical labels, even when followed by a colon.
-  const observed = report.split(/(?:^[ \t]*|[.!?;][ \t]+)(?:(?:[-+*>]|#{1,6}|\d+[.)])[ \t]+)*[*_]*(?:next steps?|future work|follow[- ]?ups?|todo|plans?|planned work|targets?|goals?|aims?|proposals?|proposed (?:work|benchmarks?|targets?)|estimates?|expected results?)\b[*_ \t]*(?:[:–—-]|\r?\n|$)/im, 1)[0];
+  // Explicit future-work labels may appear inline. Ambiguous words such
+  // as "plans" need a boundary so "Query plans:" remains ordinary prose.
+  const explicit = /\b(?:next steps?|future work|follow[- ]?ups?|todo|planned work|proposed (?:work|benchmarks?|targets?)|expected results?)\b[)*_ \t]*(?:[:–—-]|$)/im;
+  const heading = /(?:^|[.!?;:|•→–—(]|[ \t]-)[ \t]*(?:(?:[-+*>]|#{1,6}|\d+[.)])[ \t]+)*[*_]*(?:plans?|targets?|goals?|aims?|proposals?|estimates?)\b[)*_ \t]*(?:[:–—-]|$)/im;
+  const observed = report.split(explicit, 1)[0].split(heading, 1)[0];
   let prospective = false;
   for (const match of observed.matchAll(measurement)) {
     const [pair, , firstUnit, separator, , lastUnit] = match;
