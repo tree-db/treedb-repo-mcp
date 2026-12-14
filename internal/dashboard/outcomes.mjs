@@ -150,15 +150,23 @@ function reportedMeasurements(report) {
   let previousEnd = 0;
   // A direction alone also describes settings, proposed targets and ranges.
   if (/\b(?:not (?:yet )?(?:run|measured|benchmarked|tested)|no (?:measurements?|benchmarks?)|unmeasured|unbenchmarked)\b/i.test(report)) return [];
-  for (const match of report.matchAll(measurement)) {
+  // A future-work heading scopes subsequent bullets too. Preserve earlier
+  // observations and keep the full report available in the disclosure.
+  const observed = report.split(/\b(?:next steps?|future work|follow[- ]?ups?|todo|planned work)\b\s*(?:[:–—-]|\r?\n|$)/i, 1)[0];
+  let prospective = false;
+  for (const match of observed.matchAll(measurement)) {
     const [pair, , firstUnit, separator, , lastUnit] = match;
     const start = match.index;
     const lead = report.slice(previousEnd, start).split(/[\n;!?]|\.\s+/).at(-1).trimStart();
+    const sentences = observed.slice(previousEnd, start).split(/[.!?]\s+|\n/);
+    if (sentences.length > 1) prospective = false;
+    prospective ||= /\b(?:will|would|should|could|might|may|intend(?:s|ed)?|going to|hopes? to|want(?:s)? to|need(?:s)? to|next steps?|future work|plans?|planning|planned|aim(?:s|ing)?|targets?|goals?)\b/i.test(sentences.at(-1));
     previousEnd = start + pair.length;
+    if (prospective) continue;
     if (firstUnit && firstUnit.replace(/[µμ]/g, 'u') !== lastUnit.replace(/[µμ]/g, 'u')) continue;
     if (separator === 'to' && (!/\bfrom\s*$/i.test(lead) || /\b(?:range[sd]?|var(?:y|ies|ied)) from\s*$/i.test(lead))) continue;
     if (separator.includes('after') && !/\bbefore\s*[:=]?\s*$/i.test(lead)) continue;
-    const nearby = report.slice(Math.max(0,start-160),previousEnd+70);
+    const nearby = observed.slice(Math.max(0,start-160),previousEnd+70);
     if (/\b(?:targets?|aims?|goals?|plans?|planned|projects?|projected|expected|estimates?|predicted|proposed|ranges?|config(?:ured|uration)?|settings?|timeouts?|budgets?|limits?)\b/i.test(lead)) continue;
     if (/\b(?:target|expected|proposed|hypothetical|projected|unverified)\b/i.test(nearby)) continue;
     if (!/\b(?:measured|observed|bench(?:mark)?(?:ed|s)?|latency|p\d{2,3}|throughput|allocations?|durable size|read time|elapsed|runtime|dropped|rose|regressed|improved|reduced|cut)\b/i.test(lead)

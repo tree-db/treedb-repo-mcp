@@ -168,6 +168,10 @@ test('keeps plans, unrun benchmarks, ranges and configuration out of measured wo
     'p99 range: 4 ms → 12 ms',
     'Expected reduction from 55 ns/op to 42 ns/op.',
     'Read time 150 ms → 80 ms. No benchmark performed.',
+    'Implemented the new read path. Next steps: reduce latency from 20 ms to 10 ms.',
+    'Will reduce lookup cost from 20 ns/op to 10 ns/op.',
+    'The benchmark should improve from 20 ns/op to 10 ns/op.',
+    'Follow-up:\n- Reduce p99 latency from 20 ms to 10 ms.',
     'Updated timeout from 5s to 2s.',
   ]) assert.deepEqual(outcomes([completed({work_summary})])[0].measurements,[],work_summary);
   const [item] = outcomes([completed({work_summary:'Measured latency from 20 ms to 10 ms; local only, 2 trials.'})]);
@@ -180,4 +184,9 @@ test('task groups need one unambiguous reference in the same project', () => {
   for (const ref of ['#123','tree-db/treedb#123','https://github.com/tree-db/treedb/pull/123']) assert.equal(task(ref),'#123');
   for (const ref of ['#1 #2','another/repo#123','PR #123 fix','text','#0']) assert.equal(task(ref),'');
   assert.equal(task('#123',''),'');
+});
+
+test('retains measured results before a future work section', () => {
+  const work_summary = 'Measured p99 from 12 ms to 8 ms. Next steps: optimize reads. Latency 8 ms → 5 ms.';
+  assert.deepEqual(outcomes([completed({ work_summary })])[0].measurements, ['Measured p99 from 12 ms to 8 ms']);
 });
