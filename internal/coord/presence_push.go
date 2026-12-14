@@ -2671,6 +2671,27 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		}
 	}
 
+	liveSnaps := s.broker.Snapshot()
+	openLeases := s.ListLeases(ctx, LeaseFilter{
+		Repo:   opts.Repo,
+		Status: "open",
+		Limit:  200,
+	})
+
+	// Live subscriptions and leases can outlast a heartbeat. Fetch only the
+	// missing identities by primary key to preserve task and session metadata.
+	liveIDs := map[string]bool{}
+	if opts.PresenceOnly {
+		for _, snap := range liveSnaps {
+			liveIDs[strings.ToLower(snap.AgentID)] = true
+		}
+		for _, lease := range openLeases {
+			if lease.State == "active" {
+				liveIDs[strings.ToLower(lease.HolderAgentID)] = true
+			}
+		}
+	}
+
 	// 1. Load persisted agent_presence via TreeDB secondary/range indexes.
 	var presRecords []AgentPresenceRecord
 	s.mu.RLock()
@@ -2717,6 +2738,20 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 				}
 				return nil
 			})
+		}
+		if len(liveIDs) > 0 {
+			for _, rec := range presRecords {
+				delete(liveIDs, strings.ToLower(rec.AgentID))
+			}
+			ids := make([][]byte, 0, len(liveIDs))
+			for id := range liveIDs {
+				ids = append(ids, []byte(id))
+			}
+			for _, rec := range s.loadPresenceByIDsLocked(ids) {
+				if len(repoKeys) == 0 || s.repoMatchesKeys(rec.Repo, repoKeys) {
+					presRecords = append(presRecords, rec)
+				}
+			}
 		}
 	}
 	s.mu.RUnlock()
@@ -2881,7 +2916,6 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 	s.presence.cacheMu.Unlock()
 
 	// 2. Merge live push subscriptions (always online even if never called register_turn).
-	liveSnaps := s.broker.Snapshot()
 	for _, snap := range liveSnaps {
 		if len(repoKeys) > 0 && snap.Repo != "" && !s.repoMatchesKeys(snap.Repo, repoKeys) {
 			// Keep if already matched via presence/session, skip otherwise.
@@ -2963,11 +2997,6 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 	}
 
 	// 4. Merge open leases (active + stale) via indexed ListLeases.
-	openLeases := s.ListLeases(ctx, LeaseFilter{
-		Repo:   opts.Repo,
-		Status: "open",
-		Limit:  200,
-	})
 	for _, l := range openLeases {
 		a := ensure(l.HolderAgentID)
 		if a == nil {

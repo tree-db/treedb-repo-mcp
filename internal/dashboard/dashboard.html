@@ -3796,7 +3796,9 @@ function renderAgentsTable(agents) {
     : `<div class="muted" style="padding:4px 2px">No inactive or recently completed agents in this scope/window.</div>`;
 }
 
+let recipientAgents = [];
 function updateActiveAgentPickers(agents) {
+  recipientAgents = agents || [];
   const dl = document.getElementById('activeAgentOptions');
   if (dl) {
     let opts = '<option value="*">Broadcast to all agents</option>';
@@ -3830,7 +3832,7 @@ function selectMessageRecipient(btn) {
     document.getElementById('msgTaskRef').value = btn.dataset.task;
   }
   document.getElementById('msgBody').focus();
-  const pickerAgents = (state && state.active_agents) || lastRenderedAgents;
+  const pickerAgents = recipientAgents;
   if (pickerAgents) updateActiveAgentPickers(pickerAgents);
 }
 
@@ -6274,7 +6276,7 @@ async function refreshAllFallback(requests) {
 const viewRequests = {
   fleet: ['agents', 'compute', 'leases'],
   repos: ['schema_health'],
-  messages: ['messages'],
+  messages: ['agents', 'messages'],
   activity: ['agents', 'turns', 'memories'],
   tools: ['events'],
 };
@@ -6307,7 +6309,8 @@ async function refreshWorkspace(status) {
   if (activeDashboardView === 'tools' && activeAnalyticsTab === 'sessions') visible.add('sessions');
   const requests = [
     { id: 'dashboard', path: buildDashboardPath(true) },
-    { id: 'agents', path: buildAgentsPath() },
+    { id: 'agents', path: activeDashboardView === 'messages'
+      ? '/api/agents?view=now&limit=300&repo=' + encodeURIComponent(globalRepo || '') : buildAgentsPath() },
     { id: 'compute', path: buildComputePath() },
     { id: 'leases', path: buildLeasesPath() },
     { id: 'messages', path: buildMessagesPath() },
@@ -6366,7 +6369,8 @@ async function refreshWorkspace(status) {
   }
 
   if (isOK(res.agents)) {
-    applyAgentsData(res.agents.body);
+    if (activeDashboardView === 'messages') updateActiveAgentPickers(res.agents.body.agents);
+    else applyAgentsData(res.agents.body);
   } else if (res.agents) {
     showAgentMsg('Failed to load active agents: ' + batchSubErrorMessage(res.agents), false);
   }

@@ -1182,3 +1182,28 @@ func TestWatchConnectedLivenessCoalescingAndAliasDelivery(t *testing.T) {
 		t.Fatalf("expected HasActiveWatchSubscriber=false after unsubWatch")
 	}
 }
+
+func TestCurrentAgentsKeepsQuietSubscriberWork(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+	now := time.Now()
+	svc.nowFn = func() time.Time { return now }
+	ctx := context.Background()
+	_, unsub, err := svc.SubscribeMessages("Reader", "sse", "session", "host185", "example/repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsub()
+	for _, id := range []string{"Reader", "Disconnected"} {
+		_, err = svc.TouchPresence(ctx, TouchPresenceInput{AgentID: id, Repo: "example/repo", Status: "working", CurrentWork: "Reviewing changes"})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	now = now.Add(15 * time.Minute)
+	rows, _ := svc.CurrentAgents(ctx, "", "", 10)
+	if len(rows) != 1 || !rows[0].PushConnected || rows[0].CurrentWork != "Reviewing changes" {
+		t.Fatalf("quiet agent lost its work: %+v", rows)
+	}
+}
