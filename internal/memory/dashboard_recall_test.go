@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
@@ -97,6 +98,34 @@ func TestDashboardMemoryPage(t *testing.T) {
 				t.Fatalf("namespace filter: %v, %v", filtered.Memories, err)
 			}
 		})
+	}
+}
+
+func TestDashboardMemoryPageBoundary(t *testing.T) {
+	ctx := context.Background()
+	svc := dashboardMemory(t, false, 40, false)
+	col := svc.store.AgentMemories
+	for id, raw := range map[string]string{
+		"legacy": `{"id":"legacy","kind":"fact","active":true}`,
+		"a":      `{"id":"a","kind":"fact","updated_at":35,"active":true}`,
+	} {
+		if _, err := doccodec.InsertJSON(col, []byte(id), []byte(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// ID "a" sorts before row-00035 at the cutoff, but is visited later
+	// in reverse index order. Row 40 is a handoff.
+	page := recentActivePage(ctx, col, 5, func(rec MemoryRecord) bool { return rec.Active && rec.Tier != "handoff" })
+	if len(page) != 6 {
+		t.Fatalf("got %d records including boundary ties", len(page))
+	}
+	result, err := svc.Recall(ctx, RecallOptions{TopK: 5, ExcludeHandoffs: true})
+	if err != nil || len(result.Memories) != 5 || result.Memories[4].ID != "a" {
+		t.Fatalf("wrong result at cutoff: %v, %v", result.Memories, err)
+	}
+	result, err = svc.Recall(ctx, RecallOptions{TopK: 100, ExcludeHandoffs: true})
+	if err != nil || len(result.Memories) != 40 || result.Memories[39].ID != "legacy" {
+		t.Fatalf("expected 40 including legacy, got %d: %v", len(result.Memories), err)
 	}
 }
 
