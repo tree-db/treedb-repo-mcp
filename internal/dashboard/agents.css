@@ -86,3 +86,8 @@ summary::-webkit-details-marker { display:none; }
 .more { color:var(--accent-text); font-weight:600; padding:.4rem 0; }
 .more:hover { text-decoration:underline; }
 #work { scroll-margin-top:6rem; }
+
+.earlier { color:var(--accent-text); font-weight:600; margin:0 0 1.2rem 1rem; }
+.earlier::after { content:" ↓"; }
+.earlier[aria-expanded=true]::after { content:" ↑"; }
+.previous { padding-left:1rem; border-left:2px solid var(--line); }

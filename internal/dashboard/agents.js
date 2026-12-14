@@ -103,6 +103,7 @@ function reportCard(row) {
   const detail = element('div','detail');
   for (const metric of measurements.slice(1)) detail.append(element('p','metric',metric));
   field(detail,'Agent report',report);
+  field(detail,'Focus',turn.lane);
   field(detail,'Task',turn.task_ref);
   field(detail,'Revision',turn.head_sha);
   field(detail,'Branch',turn.branch);
@@ -121,6 +122,34 @@ function reportCard(row) {
   }
   box.append(head,detail);
   return box;
+}
+
+function projectReports(rows) {
+  const byIssue = new Map();
+  for (const row of rows) {
+    if (!row.issue) continue;
+    if (!byIssue.has(row.issue)) byIssue.set(row.issue, []);
+    byIssue.get(row.issue).push(row);
+  }
+  const items = [];
+  for (const row of rows) {
+    const group = byIssue.get(row.issue);
+    if (group && group[0] !== row) continue;
+    const latest = reportCard(row);
+    items.push(latest);
+    if (!group || group.length < 2) continue;
+    const toggle = element('button','earlier',row.issue+' · '+group.length+' reports');
+    toggle.setAttribute('aria-expanded','false');
+    const earlier = element('div','previous');
+    earlier.hidden = true;
+    earlier.append(...group.slice(1).map(reportCard));
+    toggle.onclick = () => {
+      earlier.hidden = !earlier.hidden;
+      toggle.setAttribute('aria-expanded',String(!earlier.hidden));
+    };
+    items.push(toggle,earlier);
+  }
+  return items;
 }
 
 function stateMatches(row,state) {
@@ -203,6 +232,10 @@ function render() {
     }
     const collapse = !recent && !stateFilter && !selected && !query;
     if (collapse) visible = rows.filter(r=>r.state!=='Present');
+    if (recent && selected && !query && !stateFilter) {
+      content.push(...projectReports(rows));
+      continue;
+    }
     for (const row of visible) {
       const item = recent ? reportCard(row) : card(row);
       item.open = expanded.has(row.key);
@@ -266,7 +299,7 @@ async function historyReports(signal) {
   const turns = result.turns ?? [];
   const rows = outcomes(turns.slice(0,100)).map((row,index)=>({
     ...row, key:row.turn.id || String(index), state:row.subsystem,
-    searchable:[row.project,row.subsystem,row.component,row.turn.agent_id,row.turn.task_ref,row.turn.head_sha,row.report].join(' ').toLowerCase()
+    searchable:[row.project,row.subsystem,row.component,row.turn.agent_id,row.turn.lane,row.turn.task_ref,row.turn.head_sha,row.report].join(' ').toLowerCase()
   }));
   const notice = (turns.length>100 ? 'Latest 100 checkpoints · ' : '')+rows.length+
     (rows.length===1 ? ' agent report' : ' agent reports')+' · Measurements as reported';

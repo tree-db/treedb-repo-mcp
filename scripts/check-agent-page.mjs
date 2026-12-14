@@ -18,8 +18,8 @@ try {
   ];
   const reports = [];
   const turns = [
-    {id:'one',status:'done',agent_id:'writer',repo:'tree-db/treedb',files_touched:['engine/kv/read.go'],work_summary:'Reduced read latency from 23 ms to 18 ms. Local fixture only.',head_sha:'012abcf'},
-    {id:'two',status:'done',agent_id:'reader',repo:'tree-db/treedb',work_summary:'Updated document collections.'},
+    {id:'one',task_ref:'#123',lane:'Lookup latency',status:'done',agent_id:'writer',repo:'tree-db/treedb',files_touched:['engine/kv/read.go'],work_summary:'Reduced read latency from 23 ms to 18 ms. Local fixture only.',head_sha:'012abcf'},
+    {id:'two',task_ref:'tree-db/treedb#123',status:'done',agent_id:'reader',repo:'tree-db/treedb',work_summary:'Updated document collections.'},
     {id:'three',status:'done',agent_id:'reader',repo:'tree-db/treedb',work_summary:'Updated column store.'},
     {id:'four',status:'done',agent_id:'reader',repo:'a/b',work_summary:'Review <img src=x>.'},
     {id:'five',status:'working',work_summary:'In progress'},
@@ -86,11 +86,18 @@ try {
   assert.equal(await page.locator('#work img').count(),0);
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   await page.getByText('View all 3 reports →').click();
+  assert.equal(await page.locator('details:visible').count(),2);
+  await page.getByText('#123 · 2 reports').click();
+  assert.equal(await page.locator('details:visible').count(),3);
+  await page.locator('#search').fill('Lookup latency');
+  assert.equal(await page.locator('details:visible').count(),1);
+  await page.locator('#search').fill('');
   await page.getByText('KV · 1').click();
   assert.equal(await page.locator('details').count(),1);
   assert.match(await page.locator('.metric').innerText(),/23 ms to 18 ms/);
   await page.locator('summary').click();
   assert.match(await page.locator('details').innerText(),/Local fixture only/);
+  assert.match(await page.locator('details').innerText(),/Lookup latency/);
   assert.equal(await page.locator('details a').getAttribute('href'),'https://github.com/tree-db/treedb/commit/012abcf');
   fail = true;
   await page.locator('#period').selectOption('7d');

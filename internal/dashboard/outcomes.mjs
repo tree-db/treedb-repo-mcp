@@ -58,6 +58,17 @@ function projectOf(turn) {
   return 'Unspecified project';
 }
 
+// Scope shorthand references to the reported repository. Never combine
+// reports on the strength of a lane, branch name or free-text mention.
+function issueOf(turn, project) {
+  if (!repoSlug.test(project)) return '';
+  const ref = string(turn.task_ref).trim();
+  if (/^#[1-9]\d*$/.test(ref)) return ref;
+  if (!taskRepo.test(ref) || projectOf({task_ref:ref}) !== project) return '';
+  const number = ref.match(/[#\/]([1-9]\d*)$/)?.[1];
+  return number ? '#'+number : '';
+}
+
 function group(matches) {
   if (!matches.length) return ['General', 'Unclassified'];
   const [, subsystem, component] = matches[0];
@@ -191,7 +202,7 @@ export function outcomes(turns) {
     const qualification = measurements.length ? report.split(/[\n;!?]|\.\s+/)
       .map(s=>s.trim()).find(s=>/\b(?:only|fixture|caveat|trials?|noisy|preliminary|provisional|inconclusive|regression|synthetic|unconfirmed|not significant)\b/i.test(s)) : '';
     result.push({
-      project, subsystem, component, title: titleOf(report), report,
+      project, subsystem, component, issue: issueOf(turn, project), title: titleOf(report), report,
       measurements, qualification, turn,
     });
   }

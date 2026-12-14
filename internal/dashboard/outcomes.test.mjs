@@ -174,3 +174,10 @@ test('keeps plans, unrun benchmarks, ranges and configuration out of measured wo
   assert.equal(item.measurements.length,1);
   assert.match(item.qualification,/local only, 2 trials/);
 });
+
+test('task groups need one unambiguous reference in the same project', () => {
+  const task = (task_ref, repo='tree-db/treedb') => outcomes([completed({repo,task_ref})])[0].issue;
+  for (const ref of ['#123','tree-db/treedb#123','https://github.com/tree-db/treedb/pull/123']) assert.equal(task(ref),'#123');
+  for (const ref of ['#1 #2','another/repo#123','PR #123 fix','text','#0']) assert.equal(task(ref),'');
+  assert.equal(task('#123',''),'');
+});
