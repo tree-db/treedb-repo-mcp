@@ -205,3 +205,10 @@ test('plan headings apply to the whole list without hiding preceding measurement
     assert.deepEqual(outcomes([completed({work_summary})])[0].measurements, ['Measured p99 from 12 ms to 8 ms'], heading);
   }
 });
+
+test('retains observations after technical prose containing heading words', () => {
+  for (const text of ['Query plans: cached.', 'Execution plan: index scan.', 'Build targets: Linux and Windows.']) {
+    const work_summary = text+' Measured p99 from 12 ms to 8 ms.';
+    assert.deepEqual(outcomes([completed({work_summary})])[0].measurements, ['Measured p99 from 12 ms to 8 ms'], text);
+  }
+});

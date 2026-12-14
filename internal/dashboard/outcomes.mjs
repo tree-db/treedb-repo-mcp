@@ -151,7 +151,9 @@ function reportedMeasurements(report) {
   if (/\b(?:not (?:yet )?(?:run|measured|benchmarked|tested)|no (?:measurements?|benchmarks?)|unmeasured|unbenchmarked)\b/i.test(report)) return [];
   // A future-work heading scopes subsequent bullets too. Preserve earlier
   // observations and keep the full report available in the disclosure.
-  const observed = report.split(/\b(?:next steps?|future work|follow[- ]?ups?|todo|plans?|planned work|targets?|goals?|aims?|proposals?|proposed (?:work|benchmarks?|targets?)|estimates?|expected results?)\b[*_ \t]*(?:[:–—-]|\r?\n|$)/i, 1)[0];
+  // Require a section or sentence boundary. "Query plans:" and "Build
+  // targets:" are technical labels, even when followed by a colon.
+  const observed = report.split(/(?:^[ \t]*|[.!?;][ \t]+)(?:(?:[-+*>]|#{1,6}|\d+[.)])[ \t]+)*[*_]*(?:next steps?|future work|follow[- ]?ups?|todo|plans?|planned work|targets?|goals?|aims?|proposals?|proposed (?:work|benchmarks?|targets?)|estimates?|expected results?)\b[*_ \t]*(?:[:–—-]|\r?\n|$)/im, 1)[0];
   let prospective = false;
   for (const match of observed.matchAll(measurement)) {
     const [pair, , firstUnit, separator, , lastUnit] = match;
