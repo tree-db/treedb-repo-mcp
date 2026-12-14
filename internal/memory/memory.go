@@ -1057,26 +1057,12 @@ func rankingMultiplier(rec MemoryRecord, accessCount int64, nowUnix int64) float
 // the cutoff, or nil to request the ordinary active-index path. Scalar index
 // scans are ascending only in treedb.dev v0.1.0. Keep a bounded suffix of
 // borrowed IDs and fetch documents newest-first from the same snapshot.
-func recentActivePage(ctx context.Context, col *collections.Collection, k int, matches func(MemoryRecord) bool) []MemoryRecord {
+func recentActivePage(ctx context.Context, col *collections.Collection, k int, matches func(MemoryRecord) bool, activeIDs [][]byte) []MemoryRecord {
 	view, err := col.OpenCollectionReadView()
 	if err != nil {
 		return nil
 	}
 	defer view.Close()
-	ids := make([][]byte, 2*k)
-	next, count := 0, 0
-	truncated, err := view.VisitIndexRangeIDs("updated_at", collections.IndexRangeOptions{
-		Lower: collections.IndexRangeBound{Value: int64(0)},
-		Upper: collections.IndexRangeBound{Unbounded: true},
-	}, func(id []byte) (bool, error) {
-		ids[next] = append(ids[next][:0], id...)
-		next = (next + 1) % len(ids)
-		count++
-		return true, ctx.Err()
-	})
-	if err != nil || truncated || count < len(ids) {
-		return nil
-	}
 	reader, err := doccodec.NewReader(col)
 	if err != nil {
 		return nil
@@ -1095,6 +1081,38 @@ func recentActivePage(ctx context.Context, col *collections.Collection, k int, m
 			return rec, false
 		}
 		return rec, true
+	}
+	// Bulk imports often share one timestamp. A tied sample only
+	// disables the optimization. It never selects or excludes a result.
+	if n := len(activeIDs); n > 2*k {
+		first, ok := read(activeIDs[n/4])
+		if !ok {
+			return nil
+		}
+		middle, ok := read(activeIDs[n/2])
+		if !ok {
+			return nil
+		}
+		if first.UpdatedAt == middle.UpdatedAt {
+			last, ok := read(activeIDs[3*n/4])
+			if !ok || middle.UpdatedAt == last.UpdatedAt {
+				return nil
+			}
+		}
+	}
+	ids := make([][]byte, 2*k)
+	next, count := 0, 0
+	truncated, err := view.VisitIndexRangeIDs("updated_at", collections.IndexRangeOptions{
+		Lower: collections.IndexRangeBound{Value: int64(0)},
+		Upper: collections.IndexRangeBound{Unbounded: true},
+	}, func(id []byte) (bool, error) {
+		ids[next] = append(ids[next][:0], id...)
+		next = (next + 1) % len(ids)
+		count++
+		return true, ctx.Err()
+	})
+	if err != nil || truncated || count < len(ids) {
+		return nil
 	}
 	// If even the kth newest unfiltered row ties the oldest retained
 	// timestamp we cannot prove completeness. Avoid decoding the suffix.
@@ -1615,7 +1633,6 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 	} else {
 		resp.Mode = "metadata"
 		var candIDs [][]byte
-		var fallback *collections.CollectionReadView
 		var idxErr error
 		switch {
 		case linkedPathFilter != "" && hasCollectionIndex(s.store.AgentMemories, "linked_paths"):
@@ -1630,7 +1647,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("active", true)
 			col := s.store.AgentMemories
 			if idxErr == nil && opts.ExcludeHandoffs && tierFilter == "" && len(candIDs) > 2*topK && hasCollectionIndex(col, "updated_at") {
-				page := recentActivePage(ctx, col, topK, matchesFilters)
+				page := recentActivePage(ctx, col, topK, matchesFilters, candIDs)
 				if err := ctx.Err(); err != nil {
 					return RecallResponse{}, err
 				}
@@ -1639,10 +1656,6 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 					// repeated copies of wide records, but cap speculative
 					// space when filters are selective.
 					matched = make([]scoredRec, 0, min(len(candIDs), 2048))
-					// Amortize snapshot acquisition across the fallback.
-					if view, err := col.OpenCollectionReadView(); err == nil {
-						fallback = view
-					}
 				} else {
 					candIDs = nil
 					matched = make([]scoredRec, 0, len(page))
@@ -1672,28 +1685,14 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 			return RecallResponse{}, fmt.Errorf("query agent_memories index: %w", idxErr)
 		}
 		if len(candIDs) > 0 {
-			if fallback != nil {
-				defer fallback.Close()
-			}
 			candReader, rErr := doccodec.NewReader(s.store.AgentMemories)
 			if rErr != nil {
 				return RecallResponse{}, fmt.Errorf("open agent_memories reader: %w", rErr)
 			}
 			defer candReader.Close()
-			get := candReader.GetIntoJSON
-			if fallback != nil {
-				get = func(id, buf []byte) ([]byte, []byte, bool, error) {
-					raw, _, found, err := fallback.GetIntoWithFormat(id, buf[:0])
-					if err != nil || !found {
-						return nil, buf, false, err
-					}
-					doc, err := candReader.JSON(raw)
-					return doc, raw, true, err
-				}
-			}
 			var rawBuf []byte
 			for _, id := range candIDs {
-				raw, nextBuf, found, err := get(id, rawBuf)
+				raw, nextBuf, found, err := candReader.GetIntoJSON(id, rawBuf)
 				rawBuf = nextBuf
 				if err != nil || !found || len(raw) == 0 {
 					continue

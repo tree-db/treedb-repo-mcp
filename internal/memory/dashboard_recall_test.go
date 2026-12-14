@@ -48,7 +48,7 @@ func TestDashboardMemoryPage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			const n = 320
 			svc := dashboardMemory(t, tc.compat, n, tc.tied)
-			page := recentActivePage(context.Background(), svc.store.AgentMemories, 100, func(rec MemoryRecord) bool { return rec.Active && rec.Tier != "handoff" })
+			page := recentActivePage(context.Background(), svc.store.AgentMemories, 100, func(rec MemoryRecord) bool { return rec.Active && rec.Tier != "handoff" }, nil)
 			if wantPage := !tc.compat && !tc.tied; (len(page) == 100) != wantPage {
 				t.Fatalf("probe returned %d records, want successful page %t", len(page), wantPage)
 			}
@@ -115,7 +115,7 @@ func TestDashboardMemoryPageBoundary(t *testing.T) {
 	}
 	// ID "a" sorts before row-00035 at the cutoff, but is visited later
 	// in reverse index order. Row 40 is a handoff.
-	page := recentActivePage(ctx, col, 5, func(rec MemoryRecord) bool { return rec.Active && rec.Tier != "handoff" })
+	page := recentActivePage(ctx, col, 5, func(rec MemoryRecord) bool { return rec.Active && rec.Tier != "handoff" }, nil)
 	if len(page) != 6 {
 		t.Fatalf("got %d records including boundary ties", len(page))
 	}
