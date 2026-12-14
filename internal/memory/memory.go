@@ -1615,6 +1615,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 	} else {
 		resp.Mode = "metadata"
 		var candIDs [][]byte
+		var fallback *collections.CollectionReadView
 		var idxErr error
 		switch {
 		case linkedPathFilter != "" && hasCollectionIndex(s.store.AgentMemories, "linked_paths"):
@@ -1638,6 +1639,10 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 					// repeated copies of wide records, but cap speculative
 					// space when filters are selective.
 					matched = make([]scoredRec, 0, min(len(candIDs), 2048))
+					// Amortize snapshot acquisition across the fallback.
+					if view, err := col.OpenCollectionReadView(); err == nil {
+						fallback = view
+					}
 				} else {
 					candIDs = nil
 					matched = make([]scoredRec, 0, len(page))
@@ -1667,14 +1672,28 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 			return RecallResponse{}, fmt.Errorf("query agent_memories index: %w", idxErr)
 		}
 		if len(candIDs) > 0 {
+			if fallback != nil {
+				defer fallback.Close()
+			}
 			candReader, rErr := doccodec.NewReader(s.store.AgentMemories)
 			if rErr != nil {
 				return RecallResponse{}, fmt.Errorf("open agent_memories reader: %w", rErr)
 			}
 			defer candReader.Close()
+			get := candReader.GetIntoJSON
+			if fallback != nil {
+				get = func(id, buf []byte) ([]byte, []byte, bool, error) {
+					raw, _, found, err := fallback.GetIntoWithFormat(id, buf[:0])
+					if err != nil || !found {
+						return nil, buf, false, err
+					}
+					doc, err := candReader.JSON(raw)
+					return doc, raw, true, err
+				}
+			}
 			var rawBuf []byte
 			for _, id := range candIDs {
-				raw, nextBuf, found, err := candReader.GetIntoJSON(id, rawBuf)
+				raw, nextBuf, found, err := get(id, rawBuf)
 				rawBuf = nextBuf
 				if err != nil || !found || len(raw) == 0 {
 					continue
