@@ -1053,6 +1053,104 @@ func rankingMultiplier(rec MemoryRecord, accessCount int64, nowUnix int64) float
 	return mult
 }
 
+// recentActivePage returns a complete metadata page, including all ties at
+// the cutoff, or nil to request the ordinary active-index path. Scalar index
+// scans are ascending only in treedb.dev v0.1.0. Keep a bounded suffix of
+// borrowed IDs and fetch documents newest-first from the same snapshot.
+func recentActivePage(ctx context.Context, col *collections.Collection, k int, matches func(MemoryRecord) bool, activeIDs [][]byte) []MemoryRecord {
+	view, err := col.OpenCollectionReadView()
+	if err != nil {
+		return nil
+	}
+	defer view.Close()
+	reader, err := doccodec.NewReader(col)
+	if err != nil {
+		return nil
+	}
+	defer reader.Close()
+	var buf []byte
+	read := func(id []byte) (MemoryRecord, bool) {
+		var rec MemoryRecord
+		raw, _, found, err := view.GetIntoWithFormat(id, buf[:0])
+		if err != nil || !found {
+			return rec, false
+		}
+		buf = raw
+		doc, err := reader.JSON(raw)
+		if err != nil || DecodeMemoryRecord(doc, &rec) != nil {
+			return rec, false
+		}
+		return rec, true
+	}
+	// Bulk imports often share one timestamp. A tied sample only
+	// disables the optimization. It never selects or excludes a result.
+	if n := len(activeIDs); n > 2*k {
+		first, ok := read(activeIDs[n/4])
+		if !ok {
+			return nil
+		}
+		middle, ok := read(activeIDs[n/2])
+		if !ok {
+			return nil
+		}
+		if first.UpdatedAt == middle.UpdatedAt {
+			last, ok := read(activeIDs[3*n/4])
+			if !ok || middle.UpdatedAt == last.UpdatedAt {
+				return nil
+			}
+		}
+	}
+	ids := make([][]byte, 2*k)
+	next, count := 0, 0
+	truncated, err := view.VisitIndexRangeIDs("updated_at", collections.IndexRangeOptions{
+		Lower: collections.IndexRangeBound{Value: int64(0)},
+		Upper: collections.IndexRangeBound{Unbounded: true},
+	}, func(id []byte) (bool, error) {
+		ids[next] = append(ids[next][:0], id...)
+		next = (next + 1) % len(ids)
+		count++
+		return true, ctx.Err()
+	})
+	if err != nil || truncated || count < len(ids) {
+		return nil
+	}
+	// If even the kth newest unfiltered row ties the oldest retained
+	// timestamp we cannot prove completeness. Avoid decoding the suffix.
+	oldest, ok := read(ids[next])
+	if !ok {
+		return nil
+	}
+	kth, ok := read(ids[(next+k)%len(ids)])
+	if !ok || kth.UpdatedAt <= oldest.UpdatedAt || kth.UpdatedAt <= 0 {
+		return nil
+	}
+	page := make([]MemoryRecord, 0, k)
+	for i := 1; i < len(ids); i++ {
+		if ctx.Err() != nil {
+			return nil
+		}
+		rec, ok := read(ids[(next+len(ids)-i)%len(ids)])
+		if !ok {
+			return nil
+		}
+		// Consume every tie so the caller can sort by ID ascending. The
+		// oldest ID is our sentinel even if all other IDs were eligible.
+		if len(page) >= k && rec.UpdatedAt < page[k-1].UpdatedAt {
+			return page
+		}
+		if rec.UpdatedAt <= oldest.UpdatedAt || rec.UpdatedAt <= 0 {
+			return nil
+		}
+		if matches(rec) {
+			page = append(page, rec)
+		}
+	}
+	if len(page) >= k {
+		return page
+	}
+	return nil
+}
+
 // Recall retrieves relevant memories by hybrid BM25F+vector search (when HasMemoryVectors),
 // lexical BM25F search, or filtered metadata lookup, applying bi-temporal validity (`as_of`),
 // soft verification+recency ranking, prompt-injection warnings, and git code-drift checks.
@@ -1547,6 +1645,29 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("kind", kindFilter)
 		case !opts.IncludeInactive && !hasAsOf && hasCollectionIndex(s.store.AgentMemories, "active"):
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("active", true)
+			col := s.store.AgentMemories
+			if idxErr == nil && opts.ExcludeHandoffs && tierFilter == "" && len(candIDs) > 2*topK && hasCollectionIndex(col, "updated_at") {
+				page := recentActivePage(ctx, col, topK, matchesFilters, candIDs)
+				if err := ctx.Err(); err != nil {
+					return RecallResponse{}, err
+				}
+				if page == nil {
+					// A large timestamp tie needs the full selector. Avoid
+					// repeated copies of wide records, but cap speculative
+					// space when filters are selective.
+					matched = make([]scoredRec, 0, min(len(candIDs), 2048))
+				} else {
+					candIDs = nil
+					matched = make([]scoredRec, 0, len(page))
+					for _, rec := range page {
+						matched = append(matched, scoredRec{rec: rec, score: float64(rec.UpdatedAt)})
+					}
+				}
+			}
+		case tierFilter == "handoff" && hasCollectionIndex(s.store.AgentMemories, "tier"):
+			// Other effective tiers may be implicit on older records.
+			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("tier", tierFilter)
+			matched = make([]scoredRec, 0, min(len(candIDs), topK))
 		default:
 			const pageSize = 4096
 			scanErr := doccodec.ForEachJSON(s.store.AgentMemories, pageSize, func(_, doc []byte) error {
