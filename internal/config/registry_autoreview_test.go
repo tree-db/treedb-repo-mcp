@@ -1,0 +1,336 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func boolPtr(v bool) *bool { return &v }
+
+func TestRegistryAutoReviewConfig_TOMLAndJSONRoundTrip(t *testing.T) {
+	tomlSrc := `
+http_addr = "127.0.0.1:7337"
+allow_repo_admin = true
+
+[auto_review]
+enabled = true
+mode = "comment"
+allowlist = [
+  "github.com/tree-db/*",
+  "https://github.com/snissn/gomap",
+]
+denylist = ["github.com/tree-db/treedb-scratch"]
+poll_interval = "45s"
+max_concurrency = 4
+timeout = "10m"
+skip_drafts = false
+skip_bots = false
+skip_existing_before = "2026-12-14T12:00:00Z"
+min_severity = "high"
+runner = "claude"
+runner_bin = "/usr/local/bin/claude"
+runner_model = "claude-sonnet-4-6"
+runner_args = ["--print", "--max-turns", "8"]
+mcp_profile = "review"
+org_discovery = false
+
+[[repos]]
+name = "tree-db/treedb-repo-mcp"
+path = "/tmp/treedb-repo-mcp"
+`
+
+	reg, err := ParseRegistryTOML(tomlSrc)
+	if err != nil {
+		t.Fatalf("ParseRegistryTOML: %v", err)
+	}
+	if reg.AutoReview == nil {
+		t.Fatalf("expected reg.AutoReview != nil")
+	}
+	ar := reg.AutoReview
+	if err := ar.Validate(); err != nil {
+		t.Fatalf("Validate() unexpected error: %v", err)
+	}
+	if !ar.Enabled || ar.Mode != "comment" || ar.PollInterval != "45s" || ar.MaxConcurrency != 4 || ar.Timeout != "10m" {
+		t.Fatalf("unexpected core fields: %+v", *ar)
+	}
+	if ar.EffectiveSkipDrafts() || ar.EffectiveSkipBots() || ar.EffectiveOrgDiscovery() {
+		t.Fatalf("explicit false pointers not preserved: skip_drafts=%v skip_bots=%v org_discovery=%v",
+			ar.EffectiveSkipDrafts(), ar.EffectiveSkipBots(), ar.EffectiveOrgDiscovery())
+	}
+	if ar.SkipExistingBefore != "2026-12-14T12:00:00Z" || ar.MinSeverity != "high" ||
+		ar.Runner != "claude" || ar.RunnerBin != "/usr/local/bin/claude" ||
+		ar.RunnerModel != "claude-sonnet-4-6" || ar.MCPProfile != "review" {
+		t.Fatalf("unexpected runner/filter fields: %+v", *ar)
+	}
+	wantAllow := []string{"github.com/tree-db/*", "https://github.com/snissn/gomap"}
+	if !reflect.DeepEqual(ar.Allowlist, wantAllow) {
+		t.Fatalf("allowlist = %#v, want %#v", ar.Allowlist, wantAllow)
+	}
+	wantDeny := []string{"github.com/tree-db/treedb-scratch"}
+	if !reflect.DeepEqual(ar.Denylist, wantDeny) {
+		t.Fatalf("denylist = %#v, want %#v", ar.Denylist, wantDeny)
+	}
+	wantArgs := []string{"--print", "--max-turns", "8"}
+	if !reflect.DeepEqual(ar.RunnerArgs, wantArgs) {
+		t.Fatalf("runner_args = %#v, want %#v (order must be preserved)", ar.RunnerArgs, wantArgs)
+	}
+
+	// Format back to TOML and re-parse.
+	formatted := FormatRegistryTOML(reg)
+	if !strings.Contains(formatted, "[auto_review]\n") {
+		t.Fatalf("formatted TOML missing [auto_review] section:\n%s", formatted)
+	}
+	reparsed, err := ParseRegistryTOML(formatted)
+	if err != nil {
+		t.Fatalf("re-parse formatted TOML: %v", err)
+	}
+	if !reflect.DeepEqual(reparsed.AutoReview, reg.AutoReview) {
+		t.Fatalf("TOML round-trip mismatch:\n got: %#v\nwant: %#v", reparsed.AutoReview, reg.AutoReview)
+	}
+
+	// SaveRegistry + LoadRegistry JSON round-trip via jsoncodec.
+	jsonPath := filepath.Join(t.TempDir(), "repos.json")
+	if err := SaveRegistry(jsonPath, reg); err != nil {
+		t.Fatalf("SaveRegistry JSON: %v", err)
+	}
+	loadedJSON, err := LoadRegistry(jsonPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry JSON: %v", err)
+	}
+	if !reflect.DeepEqual(loadedJSON.AutoReview, reg.AutoReview) {
+		t.Fatalf("JSON round-trip mismatch:\n got: %#v\nwant: %#v", loadedJSON.AutoReview, reg.AutoReview)
+	}
+}
+
+func TestRegistryAutoReviewConfig_AddAndRemoveRepoPreservesSection(t *testing.T) {
+	tmp := t.TempDir()
+	repoA := filepath.Join(tmp, "repo-a")
+	repoB := filepath.Join(tmp, "repo-b")
+	if err := os.MkdirAll(repoA, 0o755); err != nil {
+		t.Fatalf("mkdir repoA: %v", err)
+	}
+	if err := os.MkdirAll(repoB, 0o755); err != nil {
+		t.Fatalf("mkdir repoB: %v", err)
+	}
+
+	regPath := filepath.Join(tmp, "repos.toml")
+	initial := RegistryConfig{
+		HTTPAddr:       "127.0.0.1:7337",
+		AllowRepoAdmin: true,
+		AutoReview: &AutoReviewConfig{
+			Enabled:        true,
+			Mode:           "shadow",
+			Allowlist:      []string{"github.com/tree-db/*"},
+			Denylist:       []string{"tree-db/archive-*"},
+			PollInterval:   "60s",
+			MaxConcurrency: 2,
+			Timeout:        "8m",
+			SkipDrafts:     boolPtr(true),
+			SkipBots:       boolPtr(false),
+			MinSeverity:    "medium",
+			Runner:         "agy",
+			MCPProfile:     "review",
+		},
+		Repos: []RepoEntry{
+			{Name: "tree-db/repo-a", Path: repoA, DataDir: filepath.Join(tmp, "data-a")},
+		},
+	}
+	if err := SaveRegistry(regPath, initial); err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+
+	// Dynamic register_repo path uses AddRepoToRegistry; [auto_review] MUST survive intact.
+	updated, _, err := AddRepoToRegistry(regPath, RepoEntry{
+		Name:    "tree-db/repo-b",
+		Path:    repoB,
+		DataDir: filepath.Join(tmp, "data-b"),
+	})
+	if err != nil {
+		t.Fatalf("AddRepoToRegistry: %v", err)
+	}
+	if !reflect.DeepEqual(updated.AutoReview, initial.AutoReview) {
+		t.Fatalf("AddRepoToRegistry stripped/altered AutoReview:\n got: %#v\nwant: %#v", updated.AutoReview, initial.AutoReview)
+	}
+
+	reloaded, err := LoadRegistry(regPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry after AddRepoToRegistry: %v", err)
+	}
+	if !reflect.DeepEqual(reloaded.AutoReview, initial.AutoReview) {
+		t.Fatalf("reloaded AutoReview mismatch after AddRepoToRegistry:\n got: %#v\nwant: %#v", reloaded.AutoReview, initial.AutoReview)
+	}
+
+	// RemoveRepoFromRegistry must also preserve [auto_review].
+	if _, _, err := RemoveRepoFromRegistry(regPath, "tree-db/repo-b"); err != nil {
+		t.Fatalf("RemoveRepoFromRegistry: %v", err)
+	}
+	reloadedAfterRemove, err := LoadRegistry(regPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry after RemoveRepoFromRegistry: %v", err)
+	}
+	if !reflect.DeepEqual(reloadedAfterRemove.AutoReview, initial.AutoReview) {
+		t.Fatalf("reloaded AutoReview mismatch after RemoveRepoFromRegistry:\n got: %#v\nwant: %#v", reloadedAfterRemove.AutoReview, initial.AutoReview)
+	}
+}
+
+func TestAutoReviewConfig_Defaults(t *testing.T) {
+	var cfg AutoReviewConfig
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("zero AutoReviewConfig should be valid (disabled): %v", err)
+	}
+	if cfg.EffectiveMode() != "shadow" {
+		t.Fatalf("EffectiveMode() = %q, want shadow", cfg.EffectiveMode())
+	}
+	if poll, err := cfg.EffectivePollInterval(); err != nil || poll != 60*time.Second {
+		t.Fatalf("EffectivePollInterval() = %v, %v; want 60s", poll, err)
+	}
+	if cfg.EffectiveMaxConcurrency() != 2 {
+		t.Fatalf("EffectiveMaxConcurrency() = %d, want 2", cfg.EffectiveMaxConcurrency())
+	}
+	if timeout, err := cfg.EffectiveTimeout(); err != nil || timeout != 8*time.Minute {
+		t.Fatalf("EffectiveTimeout() = %v, %v; want 8m", timeout, err)
+	}
+	if !cfg.EffectiveSkipDrafts() {
+		t.Fatalf("EffectiveSkipDrafts() = false, want true")
+	}
+	if !cfg.EffectiveSkipBots() {
+		t.Fatalf("EffectiveSkipBots() = false, want true")
+	}
+	if cfg.EffectiveMinSeverity() != "medium" {
+		t.Fatalf("EffectiveMinSeverity() = %q, want medium", cfg.EffectiveMinSeverity())
+	}
+	if cfg.EffectiveRunner() != "agy" {
+		t.Fatalf("EffectiveRunner() = %q, want agy", cfg.EffectiveRunner())
+	}
+	if cfg.EffectiveMCPProfile() != "review" {
+		t.Fatalf("EffectiveMCPProfile() = %q, want review", cfg.EffectiveMCPProfile())
+	}
+	if cfg.EffectiveOrgDiscovery() {
+		t.Fatalf("EffectiveOrgDiscovery() with empty allowlist = true, want false")
+	}
+
+	exactOnly := AutoReviewConfig{Allowlist: []string{"github.com/tree-db/treedb"}}
+	if exactOnly.EffectiveOrgDiscovery() {
+		t.Fatalf("EffectiveOrgDiscovery() with exact repo allowlist = true, want false")
+	}
+
+	wildcard := AutoReviewConfig{Allowlist: []string{"github.com/tree-db/*"}}
+	if !wildcard.EffectiveOrgDiscovery() {
+		t.Fatalf("EffectiveOrgDiscovery() with org/* wildcard = false, want true")
+	}
+
+	wildcardDisabled := AutoReviewConfig{
+		Allowlist:    []string{"github.com/tree-db/*"},
+		OrgDiscovery: boolPtr(false),
+	}
+	if wildcardDisabled.EffectiveOrgDiscovery() {
+		t.Fatalf("EffectiveOrgDiscovery() with explicit false = true, want false")
+	}
+}
+
+func TestAutoReviewConfig_ValidationFailClosed(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  AutoReviewConfig
+	}{
+		{
+			name: "enabled with empty allowlist",
+			cfg:  AutoReviewConfig{Enabled: true},
+		},
+		{
+			name: "enabled with whitespace allowlist",
+			cfg:  AutoReviewConfig{Enabled: true, Allowlist: []string{"   "}},
+		},
+		{
+			name: "invalid mode",
+			cfg:  AutoReviewConfig{Mode: "approve"},
+		},
+		{
+			name: "invalid runner",
+			cfg:  AutoReviewConfig{Runner: "gpt-magic"},
+		},
+		{
+			name: "command runner without runner_bin",
+			cfg:  AutoReviewConfig{Runner: "command"},
+		},
+		{
+			name: "invalid min_severity",
+			cfg:  AutoReviewConfig{MinSeverity: "nit"},
+		},
+		{
+			name: "invalid poll_interval syntax",
+			cfg:  AutoReviewConfig{PollInterval: "notaduration"},
+		},
+		{
+			name: "zero poll_interval",
+			cfg:  AutoReviewConfig{PollInterval: "0s"},
+		},
+		{
+			name: "negative poll_interval",
+			cfg:  AutoReviewConfig{PollInterval: "-10s"},
+		},
+		{
+			name: "invalid timeout syntax",
+			cfg:  AutoReviewConfig{Timeout: "forever"},
+		},
+		{
+			name: "zero timeout",
+			cfg:  AutoReviewConfig{Timeout: "0s"},
+		},
+		{
+			name: "negative timeout",
+			cfg:  AutoReviewConfig{Timeout: "-1m"},
+		},
+		{
+			name: "negative max_concurrency",
+			cfg:  AutoReviewConfig{MaxConcurrency: -1},
+		},
+		{
+			name: "invalid skip_existing_before",
+			cfg:  AutoReviewConfig{SkipExistingBefore: "2026-12-14"},
+		},
+		{
+			name: "malformed allowlist glob",
+			cfg:  AutoReviewConfig{Allowlist: []string{"tree-db/[unclosed"}},
+		},
+		{
+			name: "allowlist missing slash",
+			cfg:  AutoReviewConfig{Enabled: true, Allowlist: []string{"tree-db"}},
+		},
+		{
+			name: "malformed denylist glob",
+			cfg:  AutoReviewConfig{Denylist: []string{"tree-db/[unclosed"}},
+		},
+		{
+			name: "nonblank denylist normalizing to empty",
+			cfg:  AutoReviewConfig{Allowlist: []string{"tree-db/*"}, Denylist: []string{"https://github.com/"}},
+		},
+		{
+			name: "nonblank allowlist normalizing to empty",
+			cfg:  AutoReviewConfig{Allowlist: []string{"https://github.com/"}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cfg.Validate(); err == nil {
+				t.Fatalf("Validate(%+v) succeeded; want error", tc.cfg)
+			}
+		})
+	}
+
+	// Unknown TOML key must fail closed.
+	if _, err := ParseRegistryTOML("[auto_review]\nunknown_key = true\n"); err == nil {
+		t.Fatalf("expected error for unknown TOML key in [auto_review]")
+	}
+
+	// Unknown JSON key must fail closed.
+	var reg RegistryConfig
+	if err := decodeRegistryConfigJSON([]byte(`{"auto_review":{"bogus":1}}`), &reg); err == nil {
+		t.Fatalf("expected error for unknown JSON key in auto_review")
+	}
+}

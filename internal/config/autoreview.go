@@ -1,0 +1,566 @@
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/buger/jsonparser"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+)
+
+const (
+	AutoReviewModeDryRun  = "dry_run"
+	AutoReviewModeShadow  = "shadow"
+	AutoReviewModeComment = "comment"
+
+	AutoReviewSeverityCritical = "critical"
+	AutoReviewSeverityHigh     = "high"
+	AutoReviewSeverityMedium   = "medium"
+	AutoReviewSeverityLow      = "low"
+
+	AutoReviewRunnerAgy     = "agy"
+	AutoReviewRunnerClaude  = "claude"
+	AutoReviewRunnerCodex   = "codex"
+	AutoReviewRunnerCommand = "command"
+
+	DefaultAutoReviewMode           = AutoReviewModeShadow
+	DefaultAutoReviewPollInterval   = 60 * time.Second
+	DefaultAutoReviewMaxConcurrency = 2
+	DefaultAutoReviewTimeout        = 8 * time.Minute
+	DefaultAutoReviewMinSeverity    = AutoReviewSeverityMedium
+	DefaultAutoReviewRunner         = AutoReviewRunnerAgy
+	DefaultAutoReviewMCPProfile     = "review"
+)
+
+// AutoReviewConfig configures the optional allowlisted GitHub PR auto-review
+// subsystem in repos.toml ([auto_review]) or repos.json ("auto_review").
+type AutoReviewConfig struct {
+	Enabled            bool     `json:"enabled,omitempty"`
+	Mode               string   `json:"mode,omitempty"`
+	Allowlist          []string `json:"allowlist,omitempty"`
+	Denylist           []string `json:"denylist,omitempty"`
+	PollInterval       string   `json:"poll_interval,omitempty"`
+	MaxConcurrency     int      `json:"max_concurrency,omitempty"`
+	Timeout            string   `json:"timeout,omitempty"`
+	SkipDrafts         *bool    `json:"skip_drafts,omitempty"`
+	SkipBots           *bool    `json:"skip_bots,omitempty"`
+	SkipExistingBefore string   `json:"skip_existing_before,omitempty"`
+	MinSeverity        string   `json:"min_severity,omitempty"`
+	Runner             string   `json:"runner,omitempty"`
+	RunnerBin          string   `json:"runner_bin,omitempty"`
+	RunnerModel        string   `json:"runner_model,omitempty"`
+	RunnerArgs         []string `json:"runner_args,omitempty"`
+	MCPProfile         string   `json:"mcp_profile,omitempty"`
+	OrgDiscovery       *bool    `json:"org_discovery,omitempty"`
+}
+
+// Configured reports whether any [auto_review] field is populated.
+func (a *AutoReviewConfig) Configured() bool {
+	if a == nil {
+		return false
+	}
+	return a.Enabled ||
+		strings.TrimSpace(a.Mode) != "" ||
+		len(a.Allowlist) > 0 ||
+		len(a.Denylist) > 0 ||
+		strings.TrimSpace(a.PollInterval) != "" ||
+		a.MaxConcurrency != 0 ||
+		strings.TrimSpace(a.Timeout) != "" ||
+		a.SkipDrafts != nil ||
+		a.SkipBots != nil ||
+		strings.TrimSpace(a.SkipExistingBefore) != "" ||
+		strings.TrimSpace(a.MinSeverity) != "" ||
+		strings.TrimSpace(a.Runner) != "" ||
+		strings.TrimSpace(a.RunnerBin) != "" ||
+		strings.TrimSpace(a.RunnerModel) != "" ||
+		len(a.RunnerArgs) > 0 ||
+		strings.TrimSpace(a.MCPProfile) != "" ||
+		a.OrgDiscovery != nil
+}
+
+// EffectiveMode returns the normalized auto-review mode (default "shadow").
+func (a *AutoReviewConfig) EffectiveMode() string {
+	if a == nil {
+		return DefaultAutoReviewMode
+	}
+	m := strings.ToLower(strings.TrimSpace(a.Mode))
+	if m == "" {
+		return DefaultAutoReviewMode
+	}
+	return m
+}
+
+// EffectivePollInterval returns the parsed polling interval (default 60s).
+func (a *AutoReviewConfig) EffectivePollInterval() (time.Duration, error) {
+	if a == nil {
+		return DefaultAutoReviewPollInterval, nil
+	}
+	raw := strings.TrimSpace(a.PollInterval)
+	if raw == "" {
+		return DefaultAutoReviewPollInterval, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid poll_interval %q: %w", a.PollInterval, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("poll_interval must be > 0, got %s", d)
+	}
+	return d, nil
+}
+
+// EffectiveMaxConcurrency returns the max concurrent review worker count (default 2).
+func (a *AutoReviewConfig) EffectiveMaxConcurrency() int {
+	if a == nil || a.MaxConcurrency <= 0 {
+		return DefaultAutoReviewMaxConcurrency
+	}
+	return a.MaxConcurrency
+}
+
+// EffectiveTimeout returns the per-PR review execution timeout (default 8m).
+func (a *AutoReviewConfig) EffectiveTimeout() (time.Duration, error) {
+	if a == nil {
+		return DefaultAutoReviewTimeout, nil
+	}
+	raw := strings.TrimSpace(a.Timeout)
+	if raw == "" {
+		return DefaultAutoReviewTimeout, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid timeout %q: %w", a.Timeout, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("timeout must be > 0, got %s", d)
+	}
+	return d, nil
+}
+
+// EffectiveSkipDrafts reports whether draft PRs are skipped (default true).
+func (a *AutoReviewConfig) EffectiveSkipDrafts() bool {
+	if a == nil || a.SkipDrafts == nil {
+		return true
+	}
+	return *a.SkipDrafts
+}
+
+// EffectiveSkipBots reports whether bot-authored PRs are skipped (default true).
+func (a *AutoReviewConfig) EffectiveSkipBots() bool {
+	if a == nil || a.SkipBots == nil {
+		return true
+	}
+	return *a.SkipBots
+}
+
+// EffectiveSkipExistingBefore parses the optional RFC3339 skip_existing_before timestamp.
+func (a *AutoReviewConfig) EffectiveSkipExistingBefore() (time.Time, bool, error) {
+	if a == nil {
+		return time.Time{}, false, nil
+	}
+	raw := strings.TrimSpace(a.SkipExistingBefore)
+	if raw == "" {
+		return time.Time{}, false, nil
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("invalid skip_existing_before %q (expected RFC3339): %w", a.SkipExistingBefore, err)
+	}
+	return t.UTC(), true, nil
+}
+
+// EffectiveMinSeverity returns the minimum finding severity to report (default "medium").
+func (a *AutoReviewConfig) EffectiveMinSeverity() string {
+	if a == nil {
+		return DefaultAutoReviewMinSeverity
+	}
+	s := strings.ToLower(strings.TrimSpace(a.MinSeverity))
+	if s == "" {
+		return DefaultAutoReviewMinSeverity
+	}
+	return s
+}
+
+// EffectiveRunner returns the normalized CLI runner kind (default "agy").
+func (a *AutoReviewConfig) EffectiveRunner() string {
+	if a == nil {
+		return DefaultAutoReviewRunner
+	}
+	r := strings.ToLower(strings.TrimSpace(a.Runner))
+	if r == "" {
+		return DefaultAutoReviewRunner
+	}
+	return r
+}
+
+// EffectiveMCPProfile returns the MCP wire profile query value (default "review").
+func (a *AutoReviewConfig) EffectiveMCPProfile() string {
+	if a == nil {
+		return DefaultAutoReviewMCPProfile
+	}
+	p := strings.TrimSpace(a.MCPProfile)
+	if p == "" {
+		return DefaultAutoReviewMCPProfile
+	}
+	return p
+}
+
+// EffectiveOrgDiscovery reports whether org-wide PR discovery is enabled.
+// When unset, defaults to true iff allowlist contains at least one concrete org/* wildcard.
+func (a *AutoReviewConfig) EffectiveOrgDiscovery() bool {
+	if a == nil {
+		return false
+	}
+	if a.OrgDiscovery != nil {
+		return *a.OrgDiscovery
+	}
+	return hasAllowlistOrgWildcard(a.Allowlist)
+}
+
+// Validate enforces fail-closed validation on all [auto_review] fields.
+func (a *AutoReviewConfig) Validate() error {
+	if a == nil {
+		return nil
+	}
+	switch a.EffectiveMode() {
+	case AutoReviewModeDryRun, AutoReviewModeShadow, AutoReviewModeComment:
+	default:
+		return fmt.Errorf("invalid mode %q (supported: %q, %q, %q)", a.Mode, AutoReviewModeDryRun, AutoReviewModeShadow, AutoReviewModeComment)
+	}
+
+	switch a.EffectiveRunner() {
+	case AutoReviewRunnerAgy, AutoReviewRunnerClaude, AutoReviewRunnerCodex:
+	case AutoReviewRunnerCommand:
+		if strings.TrimSpace(a.RunnerBin) == "" {
+			return errors.New("runner_bin is required when runner = \"command\"")
+		}
+	default:
+		return fmt.Errorf("invalid runner %q (supported: %q, %q, %q, %q)", a.Runner, AutoReviewRunnerAgy, AutoReviewRunnerClaude, AutoReviewRunnerCodex, AutoReviewRunnerCommand)
+	}
+
+	switch a.EffectiveMinSeverity() {
+	case AutoReviewSeverityCritical, AutoReviewSeverityHigh, AutoReviewSeverityMedium, AutoReviewSeverityLow:
+	default:
+		return fmt.Errorf("invalid min_severity %q (supported: %q, %q, %q, %q)", a.MinSeverity, AutoReviewSeverityCritical, AutoReviewSeverityHigh, AutoReviewSeverityMedium, AutoReviewSeverityLow)
+	}
+
+	if _, err := a.EffectivePollInterval(); err != nil {
+		return err
+	}
+	if _, err := a.EffectiveTimeout(); err != nil {
+		return err
+	}
+	if a.MaxConcurrency < 0 {
+		return fmt.Errorf("max_concurrency must be >= 0, got %d", a.MaxConcurrency)
+	}
+	if _, _, err := a.EffectiveSkipExistingBefore(); err != nil {
+		return err
+	}
+
+	validAllow := 0
+	for i, pat := range a.Allowlist {
+		if strings.TrimSpace(pat) == "" {
+			continue
+		}
+		norm := normalizeAutoReviewPattern(pat)
+		if err := validateRepoGlobPattern(norm); err != nil {
+			return fmt.Errorf("invalid allowlist[%d] pattern %q: %w", i, pat, err)
+		}
+		validAllow++
+	}
+	for i, pat := range a.Denylist {
+		if strings.TrimSpace(pat) == "" {
+			continue
+		}
+		norm := normalizeAutoReviewPattern(pat)
+		if err := validateRepoGlobPattern(norm); err != nil {
+			return fmt.Errorf("invalid denylist[%d] pattern %q: %w", i, pat, err)
+		}
+	}
+	if a.Enabled && validAllow == 0 {
+		return errors.New("allowlist must contain at least one repo pattern when enabled = true")
+	}
+	return nil
+}
+
+func validateRepoGlobPattern(norm string) error {
+	owner, repo, ok := strings.Cut(norm, "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
+		return errors.New(`expected "owner/repo" or "owner/*" glob pattern`)
+	}
+	if _, err := path.Match(norm, "org/repo"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func normalizeAutoReviewPattern(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	s = strings.TrimPrefix(s, "ssh://git@")
+	s = strings.TrimPrefix(s, "git@github.com:")
+	s = strings.TrimPrefix(s, "www.github.com/")
+	s = strings.TrimPrefix(s, "github.com/")
+	s = strings.TrimLeft(s, "/")
+	for {
+		prev := s
+		s = strings.TrimRight(s, "/")
+		s = strings.TrimSuffix(s, ".git")
+		if s == prev {
+			break
+		}
+	}
+	return s
+}
+
+func hasAllowlistOrgWildcard(allowlist []string) bool {
+	for _, pat := range allowlist {
+		norm := normalizeAutoReviewPattern(pat)
+		owner, repo, ok := strings.Cut(norm, "/")
+		if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
+			continue
+		}
+		if hasUnescapedGlobMeta(owner) {
+			continue
+		}
+		if hasUnescapedGlobMeta(repo) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnescapedGlobMeta(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '*', '?', '[':
+			return true
+		}
+	}
+	return false
+}
+
+func decodeAutoReviewConfigJSON(data []byte) (*AutoReviewConfig, error) {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var a AutoReviewConfig
+	var scratch []byte
+	err := jsoncodec.DecodeObjectStrict(trimmed, func(key, val []byte, dt jsonparser.ValueType) error {
+		var fErr error
+		switch string(key) {
+		case "enabled":
+			a.Enabled, fErr = jsoncodec.Bool(val, dt)
+		case "mode":
+			a.Mode, fErr = jsoncodec.String(val, dt, &scratch)
+		case "allowlist":
+			a.Allowlist, fErr = jsoncodec.StringSlice(val, dt, &scratch)
+		case "denylist":
+			a.Denylist, fErr = jsoncodec.StringSlice(val, dt, &scratch)
+		case "poll_interval":
+			a.PollInterval, fErr = jsoncodec.String(val, dt, &scratch)
+		case "max_concurrency":
+			a.MaxConcurrency, fErr = jsoncodec.Int(val, dt)
+		case "timeout":
+			a.Timeout, fErr = jsoncodec.String(val, dt, &scratch)
+		case "skip_drafts":
+			a.SkipDrafts, fErr = jsoncodec.BoolPtr(val, dt)
+		case "skip_bots":
+			a.SkipBots, fErr = jsoncodec.BoolPtr(val, dt)
+		case "skip_existing_before":
+			a.SkipExistingBefore, fErr = jsoncodec.String(val, dt, &scratch)
+		case "min_severity":
+			a.MinSeverity, fErr = jsoncodec.String(val, dt, &scratch)
+		case "runner":
+			a.Runner, fErr = jsoncodec.String(val, dt, &scratch)
+		case "runner_bin":
+			a.RunnerBin, fErr = jsoncodec.String(val, dt, &scratch)
+		case "runner_model":
+			a.RunnerModel, fErr = jsoncodec.String(val, dt, &scratch)
+		case "runner_args":
+			a.RunnerArgs, fErr = jsoncodec.StringSlice(val, dt, &scratch)
+		case "mcp_profile":
+			a.MCPProfile, fErr = jsoncodec.String(val, dt, &scratch)
+		case "org_discovery":
+			a.OrgDiscovery, fErr = jsoncodec.BoolPtr(val, dt)
+		default:
+			fErr = fmt.Errorf("unknown auto_review key %q", string(key))
+		}
+		return fErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+func setAutoReviewTOMLKey(a *AutoReviewConfig, key, valRaw string) error {
+	switch key {
+	case "enabled":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.enabled: %w", err)
+		}
+		a.Enabled = v
+	case "mode":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.mode: %w", err)
+		}
+		a.Mode = v
+	case "allowlist":
+		v, err := parseTOMLStringArray(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.allowlist: %w", err)
+		}
+		a.Allowlist = v
+	case "denylist":
+		v, err := parseTOMLStringArray(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.denylist: %w", err)
+		}
+		a.Denylist = v
+	case "poll_interval":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.poll_interval: %w", err)
+		}
+		a.PollInterval = v
+	case "max_concurrency":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.max_concurrency: %w", err)
+		}
+		a.MaxConcurrency = int(v)
+	case "timeout":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.timeout: %w", err)
+		}
+		a.Timeout = v
+	case "skip_drafts":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.skip_drafts: %w", err)
+		}
+		a.SkipDrafts = &v
+	case "skip_bots":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.skip_bots: %w", err)
+		}
+		a.SkipBots = &v
+	case "skip_existing_before":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.skip_existing_before: %w", err)
+		}
+		a.SkipExistingBefore = v
+	case "min_severity":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.min_severity: %w", err)
+		}
+		a.MinSeverity = v
+	case "runner":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.runner: %w", err)
+		}
+		a.Runner = v
+	case "runner_bin":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.runner_bin: %w", err)
+		}
+		a.RunnerBin = v
+	case "runner_model":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.runner_model: %w", err)
+		}
+		a.RunnerModel = v
+	case "runner_args":
+		v, err := parseTOMLStringArray(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.runner_args: %w", err)
+		}
+		a.RunnerArgs = v
+	case "mcp_profile":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.mcp_profile: %w", err)
+		}
+		a.MCPProfile = v
+	case "org_discovery":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.org_discovery: %w", err)
+		}
+		a.OrgDiscovery = &v
+	default:
+		return fmt.Errorf("unknown auto_review key %q", key)
+	}
+	return nil
+}
+
+func writeAutoReviewTOML(b *strings.Builder, a AutoReviewConfig) {
+	fmt.Fprintf(b, "enabled = %t\n", a.Enabled)
+	if strings.TrimSpace(a.Mode) != "" {
+		fmt.Fprintf(b, "mode = %s\n", strconv.Quote(a.Mode))
+	}
+	if len(a.Allowlist) > 0 {
+		fmt.Fprintf(b, "allowlist = %s\n", formatTOMLOrderedStringArray(a.Allowlist))
+	}
+	if len(a.Denylist) > 0 {
+		fmt.Fprintf(b, "denylist = %s\n", formatTOMLOrderedStringArray(a.Denylist))
+	}
+	if strings.TrimSpace(a.PollInterval) != "" {
+		fmt.Fprintf(b, "poll_interval = %s\n", strconv.Quote(a.PollInterval))
+	}
+	if a.MaxConcurrency != 0 {
+		fmt.Fprintf(b, "max_concurrency = %d\n", a.MaxConcurrency)
+	}
+	if strings.TrimSpace(a.Timeout) != "" {
+		fmt.Fprintf(b, "timeout = %s\n", strconv.Quote(a.Timeout))
+	}
+	if a.SkipDrafts != nil {
+		fmt.Fprintf(b, "skip_drafts = %t\n", *a.SkipDrafts)
+	}
+	if a.SkipBots != nil {
+		fmt.Fprintf(b, "skip_bots = %t\n", *a.SkipBots)
+	}
+	if strings.TrimSpace(a.SkipExistingBefore) != "" {
+		fmt.Fprintf(b, "skip_existing_before = %s\n", strconv.Quote(a.SkipExistingBefore))
+	}
+	if strings.TrimSpace(a.MinSeverity) != "" {
+		fmt.Fprintf(b, "min_severity = %s\n", strconv.Quote(a.MinSeverity))
+	}
+	if strings.TrimSpace(a.Runner) != "" {
+		fmt.Fprintf(b, "runner = %s\n", strconv.Quote(a.Runner))
+	}
+	if strings.TrimSpace(a.RunnerBin) != "" {
+		fmt.Fprintf(b, "runner_bin = %s\n", strconv.Quote(a.RunnerBin))
+	}
+	if strings.TrimSpace(a.RunnerModel) != "" {
+		fmt.Fprintf(b, "runner_model = %s\n", strconv.Quote(a.RunnerModel))
+	}
+	if len(a.RunnerArgs) > 0 {
+		fmt.Fprintf(b, "runner_args = %s\n", formatTOMLOrderedStringArray(a.RunnerArgs))
+	}
+	if strings.TrimSpace(a.MCPProfile) != "" {
+		fmt.Fprintf(b, "mcp_profile = %s\n", strconv.Quote(a.MCPProfile))
+	}
+	if a.OrgDiscovery != nil {
+		fmt.Fprintf(b, "org_discovery = %t\n", *a.OrgDiscovery)
+	}
+}

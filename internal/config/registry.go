@@ -107,23 +107,24 @@ func (t *TLSConfig) BuildTLSConfig() (*tls.Config, error) {
 // RegistryConfig defines a multi-repository treedb-repo-mcp daemon configuration
 // loaded from repos.toml (or repos.json).
 type RegistryConfig struct {
-	SocketPath               string       `json:"socket_path,omitempty"`
-	HTTPAddr                 string       `json:"http_addr,omitempty"`
-	DefaultRepo              string       `json:"default_repo,omitempty"`
-	ManagedMirrorsDir        string       `json:"managed_mirrors_dir,omitempty"`
-	ManagedDataDir           string       `json:"managed_data_dir,omitempty"`
-	ControlDBDir             string       `json:"control_db_dir,omitempty"`
-	TracesDBDir              string       `json:"traces_db_dir,omitempty"`
-	DisableTracesDB          bool         `json:"disable_traces_db,omitempty"`
-	OTLPHTTP                 bool         `json:"otlp_http,omitempty"`
-	AllowRepoAdmin           bool         `json:"allow_repo_admin,omitempty"`
-	RepoIdleTTL              string       `json:"repo_idle_ttl,omitempty"`
-	MaxManagedRepos          int          `json:"max_managed_repos,omitempty"`
-	MaxConcurrentMaintenance int          `json:"max_concurrent_maintenance,omitempty"`
-	LexicalFirstBackfill     *bool        `json:"lexical_first_backfill,omitempty"`
-	TLS                      *TLSConfig   `json:"tls,omitempty"`
-	Defaults                 RepoSettings `json:"defaults,omitempty"`
-	Repos                    []RepoEntry  `json:"repos"`
+	SocketPath               string            `json:"socket_path,omitempty"`
+	HTTPAddr                 string            `json:"http_addr,omitempty"`
+	DefaultRepo              string            `json:"default_repo,omitempty"`
+	ManagedMirrorsDir        string            `json:"managed_mirrors_dir,omitempty"`
+	ManagedDataDir           string            `json:"managed_data_dir,omitempty"`
+	ControlDBDir             string            `json:"control_db_dir,omitempty"`
+	TracesDBDir              string            `json:"traces_db_dir,omitempty"`
+	DisableTracesDB          bool              `json:"disable_traces_db,omitempty"`
+	OTLPHTTP                 bool              `json:"otlp_http,omitempty"`
+	AllowRepoAdmin           bool              `json:"allow_repo_admin,omitempty"`
+	RepoIdleTTL              string            `json:"repo_idle_ttl,omitempty"`
+	MaxManagedRepos          int               `json:"max_managed_repos,omitempty"`
+	MaxConcurrentMaintenance int               `json:"max_concurrent_maintenance,omitempty"`
+	LexicalFirstBackfill     *bool             `json:"lexical_first_backfill,omitempty"`
+	TLS                      *TLSConfig        `json:"tls,omitempty"`
+	AutoReview               *AutoReviewConfig `json:"auto_review,omitempty"`
+	Defaults                 RepoSettings      `json:"defaults,omitempty"`
+	Repos                    []RepoEntry       `json:"repos"`
 }
 
 // EffectiveLexicalFirstBackfill returns whether new embedding-enabled repos
@@ -577,6 +578,14 @@ func decodeRegistryConfigJSON(raw []byte, reg *RegistryConfig) error {
 			} else {
 				err = fmt.Errorf("expected tls object, got %s", dt)
 			}
+		case "auto_review":
+			if dt == jsonparser.Null {
+				reg.AutoReview = nil
+			} else if dt == jsonparser.Object {
+				reg.AutoReview, err = decodeAutoReviewConfigJSON(val)
+			} else {
+				err = fmt.Errorf("expected auto_review object, got %s", dt)
+			}
 		case "defaults":
 			if dt == jsonparser.Object {
 				err = decodeRepoSettingsJSON(val, &reg.Defaults)
@@ -792,6 +801,11 @@ func ResolveRepoConfigs(reg RegistryConfig, registryPath string) ([]NamedRepoCon
 	}
 	if _, err := reg.EffectiveRepoIdleTTL(); err != nil {
 		return nil, "", "", fmt.Errorf("repo_idle_ttl: %w", err)
+	}
+	if reg.AutoReview != nil {
+		if err := reg.AutoReview.Validate(); err != nil {
+			return nil, "", "", fmt.Errorf("auto_review: %w", err)
+		}
 	}
 	sockPath := expandHomePath(reg.SocketPath)
 	if sockPath == "" {
@@ -1293,6 +1307,11 @@ func ParseRegistryTOML(src string) (RegistryConfig, error) {
 				if reg.TLS == nil {
 					reg.TLS = &TLSConfig{}
 				}
+			case "auto_review":
+				section = "auto_review"
+				if reg.AutoReview == nil {
+					reg.AutoReview = &AutoReviewConfig{}
+				}
 			case "defaults":
 				section = "defaults"
 			case "defaults.embedding":
@@ -1350,6 +1369,10 @@ func ParseRegistryTOML(src string) (RegistryConfig, error) {
 			}
 		case "tls":
 			if err := setTLSTOMLKey(reg.TLS, key, valRaw); err != nil {
+				return RegistryConfig{}, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+		case "auto_review":
+			if err := setAutoReviewTOMLKey(reg.AutoReview, key, valRaw); err != nil {
 				return RegistryConfig{}, fmt.Errorf("line %d: %w", lineNo, err)
 			}
 		case "defaults":
@@ -2021,6 +2044,13 @@ func FormatRegistryTOML(reg RegistryConfig) string {
 		}
 		b.WriteString("[tls]\n")
 		writeTLSTOML(&b, *reg.TLS)
+	}
+	if reg.AutoReview != nil {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString("[auto_review]\n")
+		writeAutoReviewTOML(&b, *reg.AutoReview)
 	}
 	if hasAnySettings(reg.Defaults) {
 		if b.Len() > 0 {

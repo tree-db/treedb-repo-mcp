@@ -240,6 +240,7 @@ type ControlStore struct {
 	compactMu           sync.Mutex   // serializes CompactIfNeeded (lock order: compactMu -> mu -> writeMu -> collectionMu -> syncMu)
 	syncMu              sync.Mutex   // serializes FlushAll + Checkpoint without holding mu.Lock()
 	closed              bool
+	closeSyncErr        error // non-nil if Close failed to flush/checkpoint before shutting down
 	idxStats            telemetryIndexStats
 	turnsCount          atomic.Int64
 	eventsCount         atomic.Int64
@@ -302,6 +303,27 @@ func (c *ControlStore) Coord() *coord.Service {
 		return nil
 	}
 	return c.coord
+}
+
+// CollectionManager returns the underlying TreeDB CollectionManager for control.db
+// so sibling control-plane stores (such as auto-review state) can attach without
+// opening a second read-write handle on control.db.
+func (c *ControlStore) CollectionManager() *collections.CollectionManager {
+	if c == nil {
+		return nil
+	}
+	return c.manager
+}
+
+// WriteMutex returns ControlStore's writer-only RWMutex fence so attached
+// control-plane collections acquire RLock around mutations while CompactIfNeeded
+// holds Lock (matching coord.Service.SetWriteFence). Callers MUST release RLock
+// before invoking SyncDurable.
+func (c *ControlStore) WriteMutex() *sync.RWMutex {
+	if c == nil {
+		return nil
+	}
+	return &c.writeMu
 }
 
 // SetRepoCanonicalizer registers a thread-safe repository canonicalizer on
@@ -610,25 +632,33 @@ func (c *ControlStore) Close() error {
 	}
 	c.closed = true
 	var errs []error
+	var syncErrs []error
 	if c.manager != nil {
 		c.syncMu.Lock()
 		if err := c.flushAllWithRetry(); err != nil {
 			errs = append(errs, err)
+			syncErrs = append(syncErrs, err)
 		}
 		if c.backend != nil {
 			if err := c.backend.Checkpoint(); err != nil {
 				errs = append(errs, err)
+				syncErrs = append(syncErrs, err)
 			}
 		}
 		c.syncMu.Unlock()
 		if err := c.manager.Close(); err != nil {
 			errs = append(errs, err)
+			syncErrs = append(syncErrs, err)
 		}
 	}
 	if c.closeDB != nil {
 		if err := c.closeDB(); err != nil {
 			errs = append(errs, err)
+			syncErrs = append(syncErrs, err)
 		}
+	}
+	if len(syncErrs) > 0 {
+		c.closeSyncErr = fmt.Errorf("telemetry: control store closed without durable sync: %w", errors.Join(syncErrs...))
 	}
 	return errors.Join(errs...)
 }
@@ -653,7 +683,7 @@ func (c *ControlStore) SyncDurable() error {
 // dashboard readers remain unblocked).
 func (c *ControlStore) syncDurable() error {
 	if c.closed {
-		return nil
+		return c.closeSyncErr
 	}
 	err := c.syncDurableOnce()
 	if err != nil && isRetriableRootPublishErr(err) {
@@ -669,7 +699,7 @@ func (c *ControlStore) syncDurable() error {
 // directly instead of syncDurable to avoid re-acquiring writeMu.
 func (c *ControlStore) syncDurableOnce() error {
 	if c.closed {
-		return nil
+		return c.closeSyncErr
 	}
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
@@ -1215,21 +1245,21 @@ func (c *ControlStore) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, 
 
 	if coordSvc != nil {
 		coordSvc.TouchPresencePassive(coord.TouchPresenceInput{
-			AgentID:     rec.AgentID,
-			SessionID:   rec.SessionID,
-			Host:        rec.Host,
-			Repo:        rec.Repo,
-			Branch:      rec.Branch,
-			TaskRef:     rec.TaskRef,
-			Status:      rec.Status,
-			Summary:     rec.Summary,
-			Lane:        rec.Lane,
-			CurrentWork: rec.CurrentWork,
+			AgentID:      rec.AgentID,
+			SessionID:    rec.SessionID,
+			Host:         rec.Host,
+			Repo:         rec.Repo,
+			Branch:       rec.Branch,
+			TaskRef:      rec.TaskRef,
+			Status:       rec.Status,
+			Summary:      rec.Summary,
+			Lane:         rec.Lane,
+			CurrentWork:  rec.CurrentWork,
 			WorkSummary:  rec.WorkSummary,
 			NextSteps:    rec.NextSteps,
 			NextStepsSet: in.NextStepsSet || (in.NextSteps != nil),
 			LastTool:     "register_turn",
-			IncTurns:    true,
+			IncTurns:     true,
 		})
 	}
 	return rec, nil
