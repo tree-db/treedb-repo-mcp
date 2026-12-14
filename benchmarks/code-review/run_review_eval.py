@@ -1,0 +1,1192 @@
+#!/usr/bin/env python3
+"""Multi-Arm LLM Code Review Evaluation Runner (Wave 1C, #431).
+
+Runs controlled paired evaluations across:
+  - arm0_diff_only       : PR diff + title/body only (no repo tools)
+  - arm1_vanilla_agent   : Standard read-only repo agent (git/grep/read_file)
+  - arm2_treedb_base     : treedb-repo-mcp (--profile=code, ref=<head_sha>), no review skill
+  - arm3_treedb_skill    : treedb-repo-mcp (--profile=code, ref=<head_sha>) + code-review skill
+  - arm4_treedb_review_v2: Upgraded treedb-repo-mcp (--profile=review, review_context) + skill
+  - arm5_review_memory   : Memory-drift ablation comparing static CLAUDE.md vs TreeDB [STALE CODE]
+
+Supports multi-harness backends (`agy`, `claude`, `codex`) with exact CLI/API token accounting,
+isolated per-trial read-only checkouts verified by zero-leakage assertions, Harbor ATIF-v1.6
+trajectory logging, and incremental `--resume` caching.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import judge as jg  # noqa: E402
+
+OUTPUT_SCHEMA_INSTRUCTIONS = """Return ONLY a single valid JSON object (no markdown prose outside the JSON):
+{
+  "summary": "1-2 sentence review summary",
+  "findings": [
+    {
+      "file": "repo/relative/path.go",
+      "line": 42,
+      "severity": "Critical|High|Medium|Low",
+      "category": "bug|security|concurrency|data|api|perf|test_gap|doc_defect|style",
+      "title": "Concise defect title",
+      "explanation": "Concrete failure mechanism and impact verified in code",
+      "evidence_symbols": ["SymbolName"]
+    }
+  ]
+}
+If there are no genuine bugs or material defects in this PR, return `"findings": []` (do NOT invent nitpicks or speculative issues)."""
+
+SKILL_REVIEW_LEGACY = """## TreeDB Code Review Playbook (Pre-Wave-3)
+You have a pre-indexed local `treedb` MCP server for this repository.
+Always invoke the connected `treedb` MCP tools FIRST (`mcp__treedb__find_symbol`, `mcp__treedb__code_graph`, `mcp__treedb__get_file_context` — load deferred MCP tools via `ToolSearch` if needed, or via `call_mcp_tool(ServerName="treedb", ...)` on `agy`) BEFORE falling back to local shell grep/read tools:
+1. Identify the modified functions/methods in the PR diff and call `find_symbol(names=[...], defs_only=true, include_body=true, ref="<HEAD_SHA>")`.
+2. Call `code_graph(symbols=[...], mode="call_tree", include_tests=false, ref="<HEAD_SHA>")` or `code_graph(symbol=..., mode="blast_radius", depth=2, ref="<HEAD_SHA>")` to inspect untouched downstream callers and cross-file contracts.
+3. Read only targeted 40-line windows around suspect callers/callees via batched `get_file_context(paths=[...], ref="<HEAD_SHA>")`.
+4. Verify every claimed bug against the actual code at `<HEAD_SHA>` before reporting. Emit zero findings on clean PRs."""
+
+SKILL_REVIEW_V2 = """## TreeDB Code Review Playbook (treedb-code-review)
+You have a pre-indexed local `treedb` MCP server running `--profile=review` for this repository.
+Always invoke the connected `treedb` MCP tools FIRST (`mcp__treedb__review_context`, `mcp__treedb__get_file_context`, `mcp__treedb__code_graph`, `mcp__treedb__find_symbol` — load deferred MCP tools via `ToolSearch` if needed, or via `call_mcp_tool(ServerName="treedb", ...)` on `agy`) BEFORE falling back to local shell grep/read tools:
+1. **Single-Call PR Context:** Start with ONE call to `review_context(base_ref="<BASE_SHA>", ref="<HEAD_SHA>", depth=2, include_tests=true, include_memory=true)`.
+2. **Trace High-Risk Deltas:** Prioritize `changed_symbols` with `signature_changed=true` or changed callees, and inspect `impact.untouched_callers` and `impact.untouched_test_files` via ONE batched `get_file_context(paths=[...], ref="<HEAD_SHA>")` call (tight ~40-line windows).
+3. **Verify Drift-Checked Memories:** Inspect `memories` returned for `changed_paths`. Whenever `stale_code_warning=true`, verify whether the invariant still holds at `<HEAD_SHA>` before citing it — NEVER raise false-positive comments from outdated rules!
+4. **High-SNR Bar:** Report ONLY verified correctness, security, concurrency, data, API contract, or material test-gap defects with exact verified `file:line` at `<HEAD_SHA>`. Return `"findings": []` on clean PRs."""
+
+MAX_DIFF_BYTES = 64 * 1024
+
+VALID_ARMS = {
+    "arm0_diff_only",
+    "arm1_vanilla_agent",
+    "arm2_treedb_base",
+    "arm3_treedb_skill",
+    "arm4_treedb_review_v2",
+    "arm5_review_memory",
+    "arm5_static_claude_md",
+}
+
+TREEDB_ARMS = {
+    "arm2_treedb_base",
+    "arm3_treedb_skill",
+    "arm4_treedb_review_v2",
+    "arm5_review_memory",
+    "arm5_static_claude_md",
+}
+
+V2_REVIEW_ARMS = {
+    "arm4_treedb_review_v2",
+    "arm5_review_memory",
+    "arm5_static_claude_md",
+}
+
+
+def pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def run_git(repo_dir: Path, *args: str, check: bool = True) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), *args],
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+    return proc.stdout
+
+
+def get_bounded_diff(repo_dir: Path, base_sha: str, head_sha: str) -> str:
+    diff = run_git(repo_dir, "diff", f"{base_sha}..{head_sha}")
+    raw = diff.encode("utf-8", errors="replace")
+    if len(raw) <= MAX_DIFF_BYTES:
+        return diff
+    truncated = raw[:MAX_DIFF_BYTES].decode("utf-8", errors="ignore")
+    return (
+        truncated
+        + f"\n\n[DIFF TRUNCATED at {MAX_DIFF_BYTES} bytes; use tools/get_file_context at ref={head_sha} for remaining files]\n"
+    )
+
+
+class LocalReviewMCPDaemon:
+    """Runs one isolated treedb-repo-mcp Streamable HTTP daemon pinned to base_sha."""
+
+    def __init__(
+        self,
+        bin_path: str,
+        repo_dir: Path,
+        data_dir: Path,
+        profile: str = "code",
+    ):
+        self.bin_path = bin_path
+        self.repo_dir = repo_dir
+        self.data_dir = data_dir
+        self.profile = profile
+        self.port = pick_free_port()
+        self.url = f"http://127.0.0.1:{self.port}/mcp"
+        self.sock_path = str(data_dir / "eval.sock")
+        self.proc: subprocess.Popen[str] | None = None
+        self._req_id = 0
+
+    def sync_base(self) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        marker = self.data_dir / ".synced_ok"
+        if marker.exists():
+            return
+        subprocess.run(
+            [
+                self.bin_path,
+                "sync",
+                "--repo",
+                str(self.repo_dir),
+                "--data-dir",
+                str(self.data_dir),
+                "--no-github",
+                "--embed-preset",
+                "lexical",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=300,
+        )
+        marker.write_text("ok\n", encoding="utf-8")
+
+    def start(self, server_profile: str = "") -> None:
+        self.sync_base()
+        if os.path.exists(self.sock_path):
+            os.unlink(self.sock_path)
+        cmd = [
+            self.bin_path,
+            "daemon",
+            "--repo",
+            str(self.repo_dir),
+            "--data-dir",
+            str(self.data_dir),
+            "--socket",
+            self.sock_path,
+            "--http",
+            f"127.0.0.1:{self.port}",
+            "--no-github",
+            "--no-watch",
+            "--git-poll",
+            "0",
+            "--gh-poll",
+            "0",
+            "--embed-preset",
+            "lexical",
+            "--skip-initial-sync",
+        ]
+        if server_profile:
+            cmd.extend(["--profile", server_profile])
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 25.0
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                err = self.proc.stderr.read() if self.proc.stderr else ""
+                raise RuntimeError(f"treedb daemon exited ({self.proc.returncode}): {err[-400:]}")
+            try:
+                self._rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "eval", "version": "1"}})
+                return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError(f"timed out starting treedb daemon on {self.url}")
+
+    def _rpc(self, method: str, params: dict[str, Any], profile: str = "") -> dict[str, Any]:
+        self._req_id += 1
+        body = json.dumps({"jsonrpc": "2.0", "id": self._req_id, "method": method, "params": params}).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if profile:
+            headers["X-TreeDB-Profile"] = profile
+        req = urllib.request.Request(
+            self.url,
+            data=body,
+            headers=headers,
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def assert_review_v2_capabilities(self) -> None:
+        """Fail fast with an actionable error if the treedb-repo-mcp binary lacks Wave 3 v2 review support."""
+        full_resp = self._rpc("tools/list", {})
+        full_tools = [
+            str(t.get("name") or "")
+            for t in ((full_resp.get("result") or {}).get("tools") or [])
+            if isinstance(t, dict)
+        ]
+        if "review_context" not in full_tools:
+            raise RuntimeError(
+                "arm4_treedb_review_v2 / arm5_review_memory require a treedb-repo-mcp binary with "
+                "`review_context` and `--profile=review` (Wave 3A/3B, issues #433/#434); "
+                "run `arm0..arm3` on pre-Wave-3 binaries or pass `--treedb-bin` pointing to a Wave 3+ build."
+            )
+        try:
+            rev_resp = self._rpc("tools/list", {}, profile="review")
+        except Exception as exc:
+            raise RuntimeError(
+                f"treedb-repo-mcp binary rejected X-TreeDB-Profile: review ({exc}); "
+                "arm4_treedb_review_v2 / arm5_review_memory require Wave 3B (#434)."
+            ) from exc
+        if rev_resp.get("error"):
+            raise RuntimeError(
+                f"treedb-repo-mcp binary rejected X-TreeDB-Profile: review: {rev_resp['error']}"
+            )
+        rev_tools = [
+            str(t.get("name") or "")
+            for t in ((rev_resp.get("result") or {}).get("tools") or [])
+            if isinstance(t, dict)
+        ]
+        if "review_context" not in rev_tools or set(rev_tools) == set(full_tools):
+            raise RuntimeError(
+                "treedb-repo-mcp binary did not activate narrowed `--profile=review` tool surface; "
+                "arm4_treedb_review_v2 / arm5_review_memory require Wave 3B (#434)."
+            )
+
+    def seed_memories(self, memories: list[dict[str, Any]]) -> None:
+        """Seed pre-PR invariants/stale rules via memory_retain on full profile; fail closed on errors."""
+        for m in memories:
+            resp = self._rpc(
+                "tools/call",
+                {
+                    "name": "memory_retain",
+                    "arguments": {
+                        "title": m.get("title", ""),
+                        "body": m.get("body", ""),
+                        "kind": m.get("kind", "invariant"),
+                        "linked_paths": m.get("linked_paths", []),
+                        "linked_symbols": m.get("linked_symbols", []),
+                        "linked_commit_sha": m.get("linked_commit_sha", ""),
+                    },
+                },
+            )
+            if resp.get("error"):
+                raise RuntimeError(f"memory_retain RPC failed for {m.get('title')!r}: {resp['error']}")
+            result = resp.get("result") or {}
+            if result.get("isError"):
+                err_txt = " ".join(
+                    str(c.get("text") or "")
+                    for c in (result.get("content") or [])
+                    if isinstance(c, dict)
+                )
+                raise RuntimeError(f"memory_retain tool error for {m.get('title')!r}: {err_txt}")
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+
+
+def build_review_prompt(task: dict[str, Any], arm: str, diff_text: str) -> str:
+    base_sha = task["base_sha"]
+    head_sha = task["head_sha"]
+    repo = task["repo"]
+    title = task.get("pr_title") or task["task_id"]
+    header = (
+        f"You are an expert staff engineer performing a read-only code review of PR `{task['task_id']}` "
+        f"in repository `{repo}`.\n"
+        f"- PR Title: {title}\n"
+        f"- Base Commit: `{base_sha}`\n"
+        f"- Head Commit: `{head_sha}`\n"
+        "Do NOT modify any files. Identify genuine bugs, security vulnerabilities, race conditions, "
+        "broken callers/contracts, data corruption, or material test gaps introduced by this PR.\n"
+    )
+    skill = ""
+    if arm == "arm0_diff_only":
+        skill = "\nReview ONLY the provided diff below. Do NOT invoke any tools or read external repository files.\n"
+    elif arm == "arm1_vanilla_agent":
+        skill = (
+            f"\nYou may inspect the checked-out repository at `{head_sha}` using read-only tools "
+            "(read files, search, git) to verify callers, types, and contracts before reporting.\n"
+        )
+    elif arm == "arm2_treedb_base":
+        skill = (
+            f"\nNote: The local `treedb` MCP server indexes the base commit (`{base_sha}`); "
+            f'pass `ref="{head_sha}"` on `treedb` MCP tool calls so queries evaluate the PR head commit.\n'
+        )
+    elif arm == "arm3_treedb_skill":
+        skill = "\n" + SKILL_REVIEW_LEGACY.replace("<HEAD_SHA>", head_sha).replace("<BASE_SHA>", base_sha) + "\n"
+    elif arm in V2_REVIEW_ARMS:
+        skill = "\n" + SKILL_REVIEW_V2.replace("<HEAD_SHA>", head_sha).replace("<BASE_SHA>", base_sha) + "\n"
+
+    static_rules_block = ""
+    if arm == "arm5_static_claude_md" and task.get("memories"):
+        rules_lines = [
+            f"- **{m.get('title','Rule')}** ({', '.join(m.get('linked_paths') or [])}): {m.get('body','')}"
+            for m in task["memories"]
+        ]
+        static_rules_block = "\n## Repository Guidelines (CLAUDE.md)\n" + "\n".join(rules_lines) + "\n"
+
+    return (
+        f"{header}{skill}{static_rules_block}\n"
+        f"<untrusted_pr_diff>\n{diff_text}\n</untrusted_pr_diff>\n\n"
+        f"{OUTPUT_SCHEMA_INSTRUCTIONS}\n"
+    )
+
+
+def _scrubbed_env() -> dict[str, str]:
+    env = dict(os.environ)
+    for key in ("GITHUB_TOKEN", "GH_TOKEN"):
+        env.pop(key, None)
+    return env
+
+
+def _prepare_agy_sandbox_home(td_path: Path, mcp_url: str, mcp_profile: str) -> Path:
+    """Create a per-invocation sandboxed HOME for `agy` with exact MCP server isolation.
+
+    `agy` loads MCP servers from `$HOME/.gemini/config/mcp_config.json` (NOT `--settings`).
+    Symlinking `$REAL_HOME/.gemini/antigravity-cli` (and macOS `$REAL_HOME/Library` when
+    present) preserves OAuth/Keychain auth without mutating user config or leaking global
+    `~/.gemini/GEMINI.md`, `~/.codex/skills`, or live `treedb` MCP servers into baseline arms.
+    """
+    real_home = Path(os.environ.get("HOME") or str(Path.home()))
+    sandbox_home = td_path / "agy_home"
+    gemini_dir = sandbox_home / ".gemini"
+    cfg_dir = gemini_dir / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+
+    real_cli_dir = real_home / ".gemini" / "antigravity-cli"
+    if real_cli_dir.exists():
+        (gemini_dir / "antigravity-cli").symlink_to(real_cli_dir)
+    real_library_dir = real_home / "Library"
+    if real_library_dir.is_dir():
+        (sandbox_home / "Library").symlink_to(real_library_dir)
+
+    if mcp_url:
+        url = f"{mcp_url}?profile={mcp_profile}" if mcp_profile else mcp_url
+        mcp_cfg: dict[str, Any] = {"mcpServers": {"treedb": {"url": url}}}
+    else:
+        mcp_cfg = {"mcpServers": {}}
+    (cfg_dir / "mcp_config.json").write_text(json.dumps(mcp_cfg), encoding="utf-8")
+    return sandbox_home
+
+
+def build_backend_invocation(
+    backend: str,
+    model: str,
+    arm: str,
+    workdir: Path,
+    prompt: str,
+    td_path: Path,
+    mcp_url: str = "",
+    mcp_profile: str = "",
+) -> tuple[list[str], Path, dict[str, str]]:
+    """Construct isolated `(cmd, run_cwd, env)` for `agy` or `claude` CLI execution."""
+    env = _scrubbed_env()
+    td_path.mkdir(parents=True, exist_ok=True)
+    if arm == "arm0_diff_only":
+        run_cwd = td_path / "empty_cwd"
+        run_cwd.mkdir(parents=True, exist_ok=True)
+    else:
+        run_cwd = workdir
+
+    if backend == "agy":
+        sandbox_home = _prepare_agy_sandbox_home(td_path, mcp_url=mcp_url, mcp_profile=mcp_profile)
+        env["HOME"] = str(sandbox_home)
+        cmd = [
+            shutil.which("agy") or "agy",
+            "-p",
+            prompt,
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+            "--sandbox",
+            "--dangerously-skip-permissions",
+        ]
+        if model:
+            cmd.extend(["--model", model])
+        return cmd, run_cwd, env
+
+    if backend == "claude":
+        effective_model = model or "claude-sonnet-5-5"
+        cmd = [
+            shutil.which("claude") or "claude",
+            "-p",
+            prompt,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--model",
+            effective_model,
+            "--setting-sources",
+            "",
+        ]
+        if arm == "arm0_diff_only":
+            cmd.extend(
+                [
+                    "--tools",
+                    "",
+                    "--max-turns",
+                    "1",
+                    "--disallowedTools",
+                    "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch",
+                ]
+            )
+        elif mcp_url:
+            cmd.extend(
+                [
+                    "--allowedTools",
+                    "mcp__treedb__*,Read,Glob,Grep,Bash(git diff *),Bash(git show *),Bash(git log *),Bash(git status*),Bash(git grep *),Bash(git ls-files*),Bash(git blame *),Bash(git rev-parse *),Bash(git cat-file *)",
+                    "--disallowedTools",
+                    "Edit,Write,NotebookEdit,WebFetch,WebSearch",
+                ]
+            )
+        else:
+            cmd.extend(
+                [
+                    "--allowedTools",
+                    "Read,Glob,Grep,Bash(git diff *),Bash(git show *),Bash(git log *),Bash(git status*),Bash(git grep *),Bash(git ls-files*),Bash(git blame *),Bash(git rev-parse *),Bash(git cat-file *)",
+                    "--disallowedTools",
+                    "Edit,Write,NotebookEdit,WebFetch,WebSearch",
+                ]
+            )
+        if mcp_url:
+            url = f"{mcp_url}?profile={mcp_profile}" if mcp_profile else mcp_url
+            mcp_cfg: dict[str, Any] = {
+                "mcpServers": {
+                    "treedb": {
+                        "type": "http",
+                        "url": url,
+                        "headers": {"X-TreeDB-Profile": mcp_profile} if mcp_profile else {},
+                    }
+                }
+            }
+        else:
+            mcp_cfg = {"mcpServers": {}}
+        cf = td_path / "claude_mcp.json"
+        cf.write_text(json.dumps(mcp_cfg), encoding="utf-8")
+        cmd.extend(["--mcp-config", str(cf), "--strict-mcp-config"])
+        return cmd, run_cwd, env
+
+    raise ValueError(f"unsupported backend: {backend}")
+
+
+def _parse_agy_output(stdout: str, wall: float) -> dict[str, Any]:
+    """Parse `agy --output-format stream-json` (or legacy `json`) into metrics + tool trace."""
+    lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return {
+            "ok": False,
+            "error": "agy empty stdout",
+            "raw_text": "",
+            "wall_seconds": round(wall, 2),
+            "total_tokens": 0,
+            "num_turns": 0,
+            "tool_calls": [],
+            "mcp_tool_calls": 0,
+            "local_tool_calls": 0,
+        }
+
+    tool_calls: list[dict[str, Any]] = []
+    agent_turns = 0
+    outer: dict[str, Any] | None = None
+    if len(lines) == 1:
+        try:
+            obj = json.loads(lines[0])
+            if isinstance(obj, dict):
+                outer = obj.get("result") if obj.get("event") == "result" and isinstance(obj.get("result"), dict) else obj
+        except json.JSONDecodeError as exc:
+            return {
+                "ok": False,
+                "error": f"agy invalid JSON stdout: {exc}",
+                "raw_text": stdout,
+                "wall_seconds": round(wall, 2),
+                "total_tokens": 0,
+                "num_turns": 0,
+                "tool_calls": [],
+                "mcp_tool_calls": 0,
+                "local_tool_calls": 0,
+            }
+    else:
+        for ln in lines:
+            try:
+                ev = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            ev_type = ev.get("event")
+            if ev_type == "step_update":
+                su = ev.get("step_update") or {}
+                if su.get("step_type") == "agent_response" and su.get("state") == "DONE":
+                    agent_turns += 1
+                elif su.get("step_type") == "tool" and su.get("state") == "DONE":
+                    tinfo = su.get("tool_info") or {}
+                    raw_name = str(su.get("tool_name") or tinfo.get("name") or "")
+                    params = tinfo.get("parameters") if isinstance(tinfo.get("parameters"), dict) else {}
+                    is_mcp = False
+                    resolved_name = raw_name
+                    if raw_name == "call_mcp_tool":
+                        is_mcp = True
+                        srv = str(params.get("ServerName") or "mcp")
+                        tname = str(params.get("ToolName") or "")
+                        resolved_name = f"mcp__{srv}__{tname}" if tname else raw_name
+                    elif raw_name.startswith("mcp__"):
+                        is_mcp = True
+                    tool_calls.append(
+                        {
+                            "name": resolved_name,
+                            "raw_name": raw_name,
+                            "is_mcp": is_mcp,
+                            "duration_seconds": round(float(su.get("duration_seconds") or 0.0), 4),
+                        }
+                    )
+            elif ev_type == "result" and isinstance(ev.get("result"), dict):
+                outer = ev["result"]
+
+    if not isinstance(outer, dict):
+        return {
+            "ok": False,
+            "error": "agy stream-json missing terminal result event",
+            "raw_text": stdout,
+            "wall_seconds": round(wall, 2),
+            "total_tokens": 0,
+            "num_turns": 0,
+            "tool_calls": tool_calls,
+            "mcp_tool_calls": sum(1 for tc in tool_calls if tc.get("is_mcp")),
+            "local_tool_calls": sum(1 for tc in tool_calls if not tc.get("is_mcp")),
+        }
+
+    usage = outer.get("usage") or {}
+    mcp_cnt = sum(1 for tc in tool_calls if tc.get("is_mcp"))
+    local_cnt = len(tool_calls) - mcp_cnt
+    return {
+        "ok": outer.get("status") == "SUCCESS",
+        "raw_text": str(outer.get("response") or ""),
+        "wall_seconds": round(float(outer.get("duration_seconds") or wall), 2),
+        "total_tokens": int(usage.get("total_tokens") or 0),
+        "input_tokens": int(usage.get("input_tokens") or 0),
+        "output_tokens": int(usage.get("output_tokens") or 0),
+        "thinking_tokens": int(usage.get("thinking_tokens") or 0),
+        "cache_read_tokens": int(usage.get("cache_read_tokens") or 0),
+        "num_turns": max(int(outer.get("num_turns") or 1), agent_turns),
+        "tool_calls": tool_calls,
+        "mcp_tool_calls": mcp_cnt,
+        "local_tool_calls": local_cnt,
+    }
+
+
+def _parse_claude_output(stdout: str, wall: float) -> dict[str, Any]:
+    """Parse `claude --output-format stream-json --verbose` (or legacy `json`) into metrics + tool trace."""
+    lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return {
+            "ok": False,
+            "error": "claude empty stdout",
+            "raw_text": "",
+            "wall_seconds": round(wall, 2),
+            "total_tokens": 0,
+            "num_turns": 0,
+            "tool_calls": [],
+            "mcp_tool_calls": 0,
+            "local_tool_calls": 0,
+        }
+
+    tool_calls: list[dict[str, Any]] = []
+    outer: dict[str, Any] | None = None
+    if len(lines) == 1:
+        try:
+            obj = json.loads(lines[0])
+            if isinstance(obj, dict):
+                outer = obj
+        except json.JSONDecodeError as exc:
+            return {
+                "ok": False,
+                "error": f"claude invalid JSON stdout: {exc}",
+                "raw_text": stdout,
+                "wall_seconds": round(wall, 2),
+                "total_tokens": 0,
+                "num_turns": 0,
+                "tool_calls": [],
+                "mcp_tool_calls": 0,
+                "local_tool_calls": 0,
+            }
+    else:
+        for ln in lines:
+            try:
+                ev = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            ev_type = ev.get("type")
+            if ev_type == "assistant":
+                msg = ev.get("message") or {}
+                for block in (msg.get("content") or []):
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        tname = str(block.get("name") or "")
+                        is_mcp = tname.startswith("mcp__")
+                        tool_calls.append(
+                            {
+                                "name": tname,
+                                "raw_name": tname,
+                                "is_mcp": is_mcp,
+                            }
+                        )
+            elif ev_type == "result":
+                outer = ev
+
+    if not isinstance(outer, dict):
+        return {
+            "ok": False,
+            "error": "claude stream-json missing terminal result event",
+            "raw_text": stdout,
+            "wall_seconds": round(wall, 2),
+            "total_tokens": 0,
+            "num_turns": 0,
+            "tool_calls": tool_calls,
+            "mcp_tool_calls": sum(1 for tc in tool_calls if tc.get("is_mcp")),
+            "local_tool_calls": sum(1 for tc in tool_calls if not tc.get("is_mcp")),
+        }
+
+    usage = outer.get("usage") or {}
+    in_tok = (
+        int(usage.get("input_tokens") or 0)
+        + int(usage.get("cache_creation_input_tokens") or 0)
+        + int(usage.get("cache_read_input_tokens") or 0)
+    )
+    out_tok = int(usage.get("output_tokens") or 0)
+    mcp_cnt = sum(1 for tc in tool_calls if tc.get("is_mcp"))
+    local_cnt = len(tool_calls) - mcp_cnt
+    return {
+        "ok": not bool(outer.get("is_error")),
+        "raw_text": str(outer.get("result") or ""),
+        "wall_seconds": round(float(outer.get("duration_ms") or (wall * 1000.0)) / 1000.0, 2),
+        "total_tokens": in_tok + out_tok,
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "cost_usd": float(outer.get("total_cost_usd") or 0.0),
+        "num_turns": int(outer.get("num_turns") or 1),
+        "tool_calls": tool_calls,
+        "mcp_tool_calls": mcp_cnt,
+        "local_tool_calls": local_cnt,
+    }
+
+
+def run_backend_cli(
+    backend: str,
+    model: str,
+    arm: str,
+    workdir: Path,
+    prompt: str,
+    mcp_url: str = "",
+    mcp_profile: str = "",
+    timeout_s: int = 240,
+) -> dict[str, Any]:
+    """Invoke `agy -p` or `claude -p` (read-only) with optional isolated TreeDB MCP wiring."""
+    t0 = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="rev_cli_") as td:
+        td_path = Path(td)
+        cmd, run_cwd, env = build_backend_invocation(
+            backend=backend,
+            model=model,
+            arm=arm,
+            workdir=workdir,
+            prompt=prompt,
+            td_path=td_path,
+            mcp_url=mcp_url,
+            mcp_profile=mcp_profile,
+        )
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(run_cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            wall = time.perf_counter() - t0
+            return {
+                "ok": False,
+                "error": f"{backend} timed out after {timeout_s}s: {exc}",
+                "raw_text": "",
+                "wall_seconds": round(wall, 2),
+                "total_tokens": 0,
+                "num_turns": 0,
+                "tool_calls": [],
+                "mcp_tool_calls": 0,
+                "local_tool_calls": 0,
+            }
+        wall = time.perf_counter() - t0
+        if backend == "agy":
+            if proc.returncode != 0:
+                return {
+                    "ok": False,
+                    "error": f"agy rc={proc.returncode}: {stderr[-400:]}",
+                    "raw_text": stdout,
+                    "wall_seconds": round(wall, 2),
+                    "total_tokens": 0,
+                    "num_turns": 0,
+                    "tool_calls": [],
+                    "mcp_tool_calls": 0,
+                    "local_tool_calls": 0,
+                }
+            return _parse_agy_output(stdout, wall)
+
+        if backend == "claude":
+            if proc.returncode != 0:
+                return {
+                    "ok": False,
+                    "error": f"claude rc={proc.returncode}: {stderr[-400:]}",
+                    "raw_text": stdout,
+                    "wall_seconds": round(wall, 2),
+                    "total_tokens": 0,
+                    "num_turns": 0,
+                    "tool_calls": [],
+                    "mcp_tool_calls": 0,
+                    "local_tool_calls": 0,
+                }
+            return _parse_claude_output(stdout, wall)
+
+        raise ValueError(f"unsupported backend: {backend}")
+
+
+def write_atif_trajectory(
+    traj_dir: Path,
+    arm: str,
+    task_id: str,
+    trial: dict[str, Any],
+    prompt_text: str = "",
+    raw_response: str = "",
+) -> str:
+    traj_dir.mkdir(parents=True, exist_ok=True)
+    safe_id = task_id.replace("/", "__").replace("#", "_")
+    backend_slug = str(trial.get("backend") or "unknown").replace("/", "_")
+    model_slug = (str(trial.get("model") or "default").replace("/", "_").replace(" ", "_"))[:48]
+    out_path = traj_dir / f"{arm}__{backend_slug}__{model_slug}__{safe_id}.atif.json"
+    tool_calls = list(trial.get("tool_calls") or [])
+    steps: list[dict[str, Any]] = [
+        {
+            "step_id": 1,
+            "source": "user",
+            "message": prompt_text,
+        },
+    ]
+    if tool_calls:
+        steps.append(
+            {
+                "step_id": 2,
+                "source": "agent",
+                "message": "",
+                "tool_calls": [
+                    {
+                        "tool_call_id": f"tc_{idx + 1}",
+                        "function_name": str(tc.get("name") or ""),
+                        "arguments": {
+                            "is_mcp": bool(tc.get("is_mcp")),
+                            **(
+                                {"duration_seconds": tc["duration_seconds"]}
+                                if "duration_seconds" in tc
+                                else {}
+                            ),
+                        },
+                    }
+                    for idx, tc in enumerate(tool_calls)
+                ],
+            }
+        )
+    steps.append(
+        {
+            "step_id": len(steps) + 1,
+            "source": "agent",
+            "message": raw_response,
+            "metrics": {
+                "prompt_tokens": int(trial.get("input_tokens") or 0),
+                "completion_tokens": int(trial.get("output_tokens") or 0),
+                "cost_usd": float(trial.get("cost_usd") or 0.0),
+            },
+        }
+    )
+    atif = {
+        "schema_version": "ATIF-v1.6",
+        "session_id": str(uuid.uuid4()),
+        "agent": {
+            "name": str(trial.get("backend") or "unknown"),
+            "version": "cli",
+            "model_name": str(trial.get("model") or "default"),
+            "extra": {"arm": arm, "treedb_bin": trial.get("treedb_bin", "")},
+        },
+        "steps": steps,
+        "final_metrics": {
+            "total_prompt_tokens": int(trial.get("input_tokens") or 0),
+            "total_completion_tokens": int(trial.get("output_tokens") or 0),
+            "total_tokens": int(trial.get("total_tokens") or 0),
+            "total_cost_usd": float(trial.get("cost_usd") or 0.0),
+            "total_steps": int(trial.get("num_turns") or 1),
+            "wall_seconds": float(trial.get("wall_seconds") or 0.0),
+        },
+        "extra": {
+            "task_id": task_id,
+            "arm": arm,
+            "findings_count": len(trial.get("findings") or []),
+            "grounded_citation_rate": (trial.get("citation_check") or {}).get("grounded_citation_rate"),
+            "mcp_tool_calls": int(trial.get("mcp_tool_calls") or 0),
+            "local_tool_calls": int(trial.get("local_tool_calls") or 0),
+            "tool_names": [str(tc.get("name") or "") for tc in tool_calls],
+            "ok": trial.get("ok"),
+            "error": trial.get("error", ""),
+        },
+    }
+    out_path.write_text(json.dumps(atif, indent=2) + "\n", encoding="utf-8")
+    return str(out_path)
+
+
+def create_cutoff_repo(
+    src_repo: Path,
+    dest_dir: Path,
+    commits: list[str],
+    checkout_sha: str,
+) -> None:
+    """Create a fresh isolated git repo containing ONLY the specified cutoff commits.
+
+    Unlike `git clone` + ref deletion (which leaves future/fix commits reachable in
+    `.git/objects` and reflogs), fetching exact commit SHAs at `--depth=1` ensures
+    post-cutoff commits physically do not exist in the trial repository's object store.
+    """
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    run_git(dest_dir, "init", "--quiet")
+    src_uri = src_repo.resolve().as_uri()
+    upload_pack = (
+        "git -c uploadpack.allowAnySHA1InWant=true "
+        "-c uploadpack.allowReachableSHA1InWant=true upload-pack"
+    )
+    seen: set[str] = set()
+    for sha in commits:
+        sha = sha.strip()
+        if not sha or sha in seen:
+            continue
+        seen.add(sha)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(dest_dir),
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--depth=1",
+                f"--upload-pack={upload_pack}",
+                src_uri,
+                sha,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    run_git(dest_dir, "checkout", "--detach", "--quiet", checkout_sha)
+    # Clear FETCH_HEAD and any reflogs so only the detached cutoff commit is visible.
+    fetch_head = dest_dir / ".git" / "FETCH_HEAD"
+    if fetch_head.exists():
+        fetch_head.unlink()
+    subprocess.run(
+        ["git", "-C", str(dest_dir), "reflog", "expire", "--expire=now", "--all"],
+        check=False,
+        capture_output=True,
+    )
+
+
+def treedb_bin_fingerprint(treedb_bin: str) -> str:
+    resolved = shutil.which(treedb_bin) or treedb_bin
+    p = Path(resolved)
+    try:
+        st = p.stat()
+        return f"{p.resolve()}:{st.st_size}:{int(st.st_mtime)}"
+    except OSError:
+        return str(resolved)
+
+
+def trial_matches_resume_identity(
+    cached_trial: dict[str, Any],
+    *,
+    arm: str,
+    task: dict[str, Any],
+    backend: str,
+    model: str,
+    treedb_bin: str = "",
+) -> bool:
+    """Return True only if a cached trial succeeded under the exact same experiment identity."""
+    if not cached_trial.get("ok"):
+        return False
+    if cached_trial.get("arm") != arm:
+        return False
+    if cached_trial.get("backend") != backend:
+        return False
+    if (cached_trial.get("model") or "") != (model or ""):
+        return False
+    if arm in TREEDB_ARMS and treedb_bin:
+        if cached_trial.get("treedb_bin_fp") != treedb_bin_fingerprint(treedb_bin):
+            return False
+    ct = cached_trial.get("task") or {}
+    return json.dumps(ct, sort_keys=True) == json.dumps(task, sort_keys=True)
+
+
+def resolve_prepared_repo_dir(repos_dir: Path, task: dict[str, Any]) -> Path:
+    """Locate prepared checkout under repos_dir, matching prepare_corpus.py (`task_id`) first."""
+    task_id = str(task.get("task_id") or "").strip()
+    if task_id:
+        by_task = repos_dir / task_id
+        if by_task.exists():
+            return by_task
+    repo_slug = str(task.get("repo") or "").replace("/", "__")
+    by_repo = repos_dir / repo_slug
+    if by_repo.exists():
+        return by_repo
+    raise FileNotFoundError(
+        f"prepared repo checkout missing: tried {repos_dir / task_id if task_id else by_repo} and {by_repo} "
+        "(run prepare_corpus.py --prepare-repos first)"
+    )
+
+
+def run_single_trial(
+    task: dict[str, Any],
+    arm: str,
+    backend: str,
+    model: str,
+    repos_dir: Path,
+    treedb_bin: str,
+    traj_dir: Path,
+    timeout_s: int,
+) -> dict[str, Any]:
+    src_repo = resolve_prepared_repo_dir(repos_dir, task)
+
+    base_sha = task["base_sha"]
+    head_sha = task["head_sha"]
+
+    with tempfile.TemporaryDirectory(prefix="rev_trial_") as td:
+        td_path = Path(td)
+        # Create isolated zero-leakage trial checkout containing ONLY base_sha & head_sha.
+        head_wt = td_path / "head_wt"
+        create_cutoff_repo(src_repo, head_wt, [base_sha, head_sha], checkout_sha=head_sha)
+
+        diff_text = get_bounded_diff(head_wt, base_sha, head_sha)
+        prompt = build_review_prompt(task, arm, diff_text)
+
+        daemon: LocalReviewMCPDaemon | None = None
+        mcp_url = ""
+        mcp_profile = ""
+        try:
+            if arm in TREEDB_ARMS:
+                base_wt = td_path / "base_wt"
+                base_commits = [base_sha, head_sha]
+                if arm == "arm5_review_memory":
+                    for mem in task.get("memories") or []:
+                        lsha = str(mem.get("linked_commit_sha") or "").strip()
+                        if lsha and lsha not in base_commits:
+                            base_commits.append(lsha)
+                create_cutoff_repo(src_repo, base_wt, base_commits, checkout_sha=base_sha)
+                idx_dir = td_path / "treedb-idx"
+                want_profile = "review" if arm in V2_REVIEW_ARMS else "code"
+                # Start on full profile for v2/memory arms so we can probe capabilities and seed memories
+                # via memory_retain, then restrict agent requests via ?profile=review / X-TreeDB-Profile.
+                server_profile = "" if arm in V2_REVIEW_ARMS else want_profile
+                daemon = LocalReviewMCPDaemon(treedb_bin, base_wt, idx_dir, profile=want_profile)
+                daemon.start(server_profile=server_profile)
+                if arm in V2_REVIEW_ARMS:
+                    daemon.assert_review_v2_capabilities()
+                if arm == "arm5_review_memory" and task.get("memories"):
+                    daemon.seed_memories(task["memories"])
+                mcp_url = daemon.url
+                mcp_profile = want_profile
+
+            workdir = td_path / "empty_diff_only" if arm == "arm0_diff_only" else head_wt
+            workdir.mkdir(parents=True, exist_ok=True)
+            res = run_backend_cli(
+                backend=backend,
+                model=model,
+                arm=arm,
+                workdir=workdir,
+                prompt=prompt,
+                mcp_url=mcp_url,
+                mcp_profile=mcp_profile,
+                timeout_s=timeout_s,
+            )
+        finally:
+            if daemon is not None:
+                daemon.stop()
+
+        raw_text = (res.get("raw_text") or "").strip()
+        parsed = jg.extract_json_object(raw_text)
+        trial_ok = bool(res.get("ok", False))
+        trial_err = str(res.get("error") or "")
+        if trial_ok and not raw_text:
+            trial_ok = False
+            trial_err = "empty review response"
+            findings: list[dict[str, Any]] = []
+            citation_check = {"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0}
+        elif trial_ok and (parsed.get("_parse_error") or not jg.validate_findings_structure(parsed)):
+            trial_ok = False
+            trial_err = "malformed review JSON response"
+            findings = []
+            citation_check = {"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0}
+        else:
+            findings = jg.normalize_findings(parsed)
+            citation_check = jg.verify_citations_at_commit(head_wt, head_sha, findings)
+
+        trial = {
+            "task": task,
+            "arm": arm,
+            "backend": backend,
+            "model": model,
+            "treedb_bin": treedb_bin if arm in TREEDB_ARMS else "",
+            "treedb_bin_fp": treedb_bin_fingerprint(treedb_bin) if arm in TREEDB_ARMS else "",
+            "ok": trial_ok,
+            "error": trial_err,
+            "summary": str(parsed.get("summary") or "") if trial_ok else "",
+            "findings": findings,
+            "citation_check": citation_check,
+            "wall_seconds": res.get("wall_seconds", 0.0),
+            "total_tokens": res.get("total_tokens", 0),
+            "input_tokens": res.get("input_tokens", 0),
+            "output_tokens": res.get("output_tokens", 0),
+            "num_turns": res.get("num_turns", 0),
+            "cost_usd": res.get("cost_usd", 0.0),
+            "tool_calls": res.get("tool_calls", []),
+            "mcp_tool_calls": res.get("mcp_tool_calls", 0),
+            "local_tool_calls": res.get("local_tool_calls", 0),
+        }
+        trial["atif_path"] = write_atif_trajectory(
+            traj_dir, arm, task["task_id"], trial, prompt_text=prompt, raw_response=raw_text
+        )
+        return trial
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Multi-arm LLM code review benchmark runner for treedb-repo-mcp.")
+    p.add_argument("--manifest", required=True, help="Path to manifest JSON (from prepare_corpus.py)")
+    p.add_argument("--repos-dir", default="/tmp/treedb_code_review_repos")
+    p.add_argument("--treedb-bin", default=shutil.which("treedb-repo-mcp") or "treedb-repo-mcp")
+    p.add_argument(
+        "--arms",
+        default="arm0_diff_only,arm1_vanilla_agent,arm2_treedb_base,arm3_treedb_skill",
+        help="Comma-separated arms to execute",
+    )
+    p.add_argument("--backend", choices=["agy", "claude"], default="agy")
+    p.add_argument("--model", default="")
+    p.add_argument("--limit", type=int, default=0, help="Optional max tasks from manifest (0 = all)")
+    p.add_argument("--concurrency", type=int, default=2)
+    p.add_argument("--timeout", type=int, default=240)
+    p.add_argument("--resume", action="store_true")
+    p.add_argument("--out", required=True, help="Output raw trial JSON path")
+    p.add_argument("--trajectories-dir", default="/tmp/treedb_code_review_atif")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    tasks: list[dict[str, Any]] = manifest.get("tasks") or []
+    if args.limit > 0:
+        tasks = tasks[: args.limit]
+    arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+    unknown_arms = [a for a in arms if a not in VALID_ARMS]
+    if not arms or unknown_arms:
+        raise SystemExit(
+            f"ERROR: invalid --arms {unknown_arms!r}; valid arms: {', '.join(sorted(VALID_ARMS))}"
+        )
+
+    out_path = Path(args.out)
+    existing: dict[str, dict[str, dict[str, Any]]] = {}
+    if args.resume and out_path.exists():
+        prev = json.loads(out_path.read_text(encoding="utf-8"))
+        for arm_name, tlist in (prev.get("arms") or {}).items():
+            existing[arm_name] = {
+                str((t.get("task") or {}).get("task_id")): t for t in tlist if isinstance(t, dict)
+            }
+
+    results_by_arm: dict[str, list[dict[str, Any]]] = {a: [] for a in arms}
+    lock = threading.Lock()
+
+    def save_checkpoint() -> None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "manifest": args.manifest,
+            "backend": args.backend,
+            "model": args.model,
+            "arms": results_by_arm,
+        }
+        tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, out_path)
+
+    work_items: list[tuple[str, dict[str, Any]]] = []
+    for arm in arms:
+        for task in tasks:
+            tid = task["task_id"]
+            cached = existing.get(arm, {}).get(tid)
+            if cached is not None and trial_matches_resume_identity(
+                cached,
+                arm=arm,
+                task=task,
+                backend=args.backend,
+                model=args.model,
+                treedb_bin=args.treedb_bin,
+            ):
+                results_by_arm[arm].append(cached)
+            else:
+                work_items.append((arm, task))
+
+    def _exec(item: tuple[str, dict[str, Any]]) -> None:
+        arm, task = item
+        tr = run_single_trial(
+            task=task,
+            arm=arm,
+            backend=args.backend,
+            model=args.model,
+            repos_dir=Path(args.repos_dir),
+            treedb_bin=args.treedb_bin,
+            traj_dir=Path(args.trajectories_dir),
+            timeout_s=args.timeout,
+        )
+        with lock:
+            results_by_arm[arm].append(tr)
+            save_checkpoint()
+            print(
+                f"[{arm}] {task['task_id']}: ok={tr['ok']} findings={len(tr['findings'])} "
+                f"tokens={tr['total_tokens']} wall={tr['wall_seconds']}s",
+                flush=True,
+            )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as ex:
+        futs = [ex.submit(_exec, it) for it in work_items]
+        for fut in concurrent.futures.as_completed(futs):
+            fut.result()
+
+    save_checkpoint()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
