@@ -1633,8 +1633,14 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 				if err := ctx.Err(); err != nil {
 					return RecallResponse{}, err
 				}
-				if page != nil {
+				if page == nil {
+					// A large timestamp tie needs the full selector. Avoid
+					// repeated copies of wide records, but cap speculative
+					// space when filters are selective.
+					matched = make([]scoredRec, 0, min(len(candIDs), 2048))
+				} else {
 					candIDs = nil
+					matched = make([]scoredRec, 0, len(page))
 					for _, rec := range page {
 						matched = append(matched, scoredRec{rec: rec, score: float64(rec.UpdatedAt)})
 					}
@@ -1643,6 +1649,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		case tierFilter == "handoff" && hasCollectionIndex(s.store.AgentMemories, "tier"):
 			// Other effective tiers may be implicit on older records.
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("tier", tierFilter)
+			matched = make([]scoredRec, 0, min(len(candIDs), topK))
 		default:
 			const pageSize = 4096
 			scanErr := doccodec.ForEachJSON(s.store.AgentMemories, pageSize, func(_, doc []byte) error {
