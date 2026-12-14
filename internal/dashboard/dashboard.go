@@ -1146,12 +1146,15 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 
 	// Fan out independent data legs concurrently (memories, leases+messages, telemetry+status).
 	var wg sync.WaitGroup
-	var memSummary memorySummary
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_, memSummary = h.collectMemories(r.Context(), repoFilter, "", "", false, "", false, 100)
-	}()
+	var memSummary *memorySummary
+	if !compact || q.Get("memory") != "skip" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, summary := h.collectMemories(r.Context(), repoFilter, "", "", false, "", false, 100)
+			memSummary = &summary
+		}()
+	}
 
 	var leases []coord.LeaseRecord
 	var lSum leaseSummary

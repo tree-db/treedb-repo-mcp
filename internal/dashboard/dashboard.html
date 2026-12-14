@@ -2084,7 +2084,7 @@
       </div>
     </div>
     <div class="controls">
-      <span class="sub mono muted" id="lastUpdated"></span>
+      <span class="sub mono muted" id="lastUpdated"></span><span role="status" id="refreshStatus">Loading…</span>
       <button type="button" class="theme-toggle" id="themeToggle" onclick="toggleTheme()" aria-label="Switch to dark mode" title="Switch to dark mode">
         <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
         <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
@@ -3763,8 +3763,6 @@ function renderAgentsTable(agents) {
   if (stFilter === 'inactive' || stFilter === 'stale' || forceOpenInactive) inactivePart.open = true;
 
   document.getElementById('activeAgentsCountBadge').textContent = String(activeGroups.length);
-  const kpiActEl = document.getElementById('kpiActiveAgentsVal');
-  if (kpiActEl) kpiActEl.textContent = String(activeGroupsAll.length);
   document.getElementById('activeAgentsHint').textContent = activeGroups.length
     ? `${activeGroups.length} ${agentQuickFilter === 'follow_ups' ? 'with follow-ups' : 'active'}${liveCount ? ' · ' + liveCount + ' live SSE push' : ''}`
     : 'Active runs, live subagents, leases, and push streams';
@@ -5672,7 +5670,7 @@ function render(data) {
   const mgs = data.messages_summary || {};
   const diskGiB = (Number(data.total_disk_mib || 0) / 1024).toFixed(2);
   const winLabel = globalWindow === 'all' ? 'All' : globalWindow;
-  const activeCount = Number(as.active_count != null ? as.active_count : (as.active_total_count || 0));
+  const activeCount = Number(as.active_total_count ?? as.active_count ?? 0);
   const inactiveCount = Number(as.inactive_count || 0);
 
   const staleLeases = Number(ls.stale_count || 0);
@@ -5690,12 +5688,12 @@ function render(data) {
   const p95Str = p95Ms >= 1000 ? (p95Ms / 1000).toFixed(1) + 's' : p95Ms + 'ms';
   const sessionCount = data.session_count != null ? data.session_count : (data.sessions || []).length;
   let kpis = `
-    <div class="kpi"><div class="label">Active Agents</div><div class="val" id="kpiActiveAgentsVal">${activeCount}</div><div class="hint">${as.push_connected_count || 0} live · ${inactiveCount} idle</div></div>
-    <div class="kpi"><div class="label">Prompt Cache</div><div class="val">${Number(as.token_input_total || 0) > 0 ? Number(as.token_cache_hit_pct || 0).toFixed(1) + '%' : '—'}</div><div class="hint">${Number(as.token_total || 0) > 0 ? fmtTokens(as.token_cache_read || 0) + ' cached' : 'via hooks'}</div></div>
-    <div class="kpi"${leaseCardStyle}><div class="label">Active Leases</div><div class="val">${ls.active_count || 0}</div><div class="hint">${leaseStaleHint}</div></div>
-    <div class="kpi"><div class="label">Agent Messages</div><div class="val">${mgs.total_count || 0}</div><div class="hint">${msgHint}</div></div>
+    ${data.agent_summary ? `<div class="kpi"><div class="label">Active Agents</div><div class="val" id="kpiActiveAgentsVal">${activeCount}</div><div class="hint">${as.push_connected_count || 0} live · ${inactiveCount} idle</div></div>` : ''}
+    ${data.agent_summary ? `<div class="kpi"><div class="label">Prompt Cache</div><div class="val">${Number(as.token_input_total || 0) > 0 ? Number(as.token_cache_hit_pct || 0).toFixed(1) + '%' : '—'}</div><div class="hint">${Number(as.token_total || 0) > 0 ? fmtTokens(as.token_cache_read || 0) + ' cached' : 'via hooks'}</div></div>` : ''}
+    ${data.lease_summary ? `<div class="kpi"${leaseCardStyle}><div class="label">Active Leases</div><div class="val">${ls.active_count || 0}</div><div class="hint">${leaseStaleHint}</div></div>` : ''}
+    ${data.messages_summary ? `<div class="kpi"><div class="label">Agent Messages</div><div class="val">${mgs.total_count || 0}</div><div class="hint">${msgHint}</div></div>` : ''}
     <div class="kpi"><div class="label">Activity (${winLabel})</div><div class="val">${ov.turns_24h || 0}</div><div class="hint">${sessionCount} sessions</div></div>
-    <div class="kpi"><div class="label">Knowledge Base</div><div class="val">${ms.total || 0}</div><div class="hint">${memFresh} fresh · ${ms.stale_count || 0} drift</div></div>
+    ${data.memory_summary ? `<div class="kpi"><div class="label">Knowledge Base</div><div class="val">${ms.total || 0}</div><div class="hint">${memFresh} fresh · ${ms.stale_count || 0} drift</div></div>` : ''}
   `;
   if (!standalone) {
     kpis += `
@@ -6063,7 +6061,7 @@ function buildDashboardPath(compact) {
   const params = new URLSearchParams();
   if (globalRepo) params.set('repo', globalRepo);
   if (globalWindow) params.set('window', globalWindow);
-  if (compact) params.set('compact', '1');
+  if (compact) { params.set('compact', '1'); params.set('memory', 'skip'); }
   return '/api/dashboard?' + params.toString();
 }
 
@@ -6094,7 +6092,7 @@ function applyComputePoolData(data) {
   const waitlist = Array.isArray(data.waitlist) ? data.waitlist : [];
   const hintEl = document.getElementById('computeSummaryHint');
   if (hintEl) {
-    hintEl.textContent = `${hosts.length} host(s) · ${data.used_slots || 0}/${data.total_slots || 0} slots · ${data.active_leases || 0} active · ${waitlist.length} queued`;
+    hintEl.textContent = `${hosts.length} host(s) · ${data.used_slots || 0}/${data.total_slots || 0} slots · ${Array.isArray(data.active_leases) ? data.active_leases.length : data.active_leases || 0} leases · ${waitlist.length} queued`;
   }
   const tbody = document.getElementById('computeBody');
   if (tbody) {
@@ -6260,14 +6258,53 @@ function batchSubErrorMessage(sub) {
   return 'HTTP ' + (sub.status || 0);
 }
 
-async function refreshAllFallback() {
-  lastBatchMeta = null;
-  await loadDashboard();
-  await Promise.all([loadAgents(), loadComputePool(), loadLeases(), loadMessages(), loadTurns(), loadEvents(), loadToolSessions(), loadMemories(), loadSchemaHealth()]);
+async function refreshAllFallback(requests) {
+  const results = {};
+  await Promise.all(requests.map(async ({id, path}) => {
+    try {
+      const response = await fetch(path);
+      results[id] = {status: response.status, body: await response.json()};
+    } catch {
+      results[id] = {status: 503};
+    }
+  }));
+  return {results};
 }
 
+const viewRequests = {
+  fleet: ['agents', 'compute', 'leases'],
+  repos: ['schema_health'],
+  messages: ['messages'],
+  activity: ['agents', 'turns', 'memories'],
+  tools: ['events'],
+};
+let refreshing = false;
+let refreshQueued = false;
 async function refreshAll() {
   syncURL();
+  if (refreshing) {
+    refreshQueued = true;
+    return;
+  }
+  refreshing = true;
+  const status = document.getElementById('refreshStatus');
+  status.textContent = lastRefreshMs ? 'Refreshing…' : 'Loading…';
+  try {
+    await refreshWorkspace(status);
+  } catch {
+    status.textContent = 'Refresh failed. Retry with Refresh.';
+  } finally {
+    refreshing = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      refreshAll();
+    }
+  }
+}
+
+async function refreshWorkspace(status) {
+  const visible = new Set(['dashboard', ...(viewRequests[activeDashboardView] || [])]);
+  if (activeDashboardView === 'tools' && activeAnalyticsTab === 'sessions') visible.add('sessions');
   const requests = [
     { id: 'dashboard', path: buildDashboardPath(true) },
     { id: 'agents', path: buildAgentsPath() },
@@ -6279,123 +6316,113 @@ async function refreshAll() {
     { id: 'sessions', path: buildToolSessionsPath() },
     { id: 'memories', path: buildMemoriesPath() },
     { id: 'schema_health', path: buildSchemaHealthPath(false) },
-  ];
+  ].filter(({id}) => activeDashboardView === 'all' || visible.has(id));
+  let batch;
   try {
     const resp = await fetch('/api/batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requests }),
     });
-    if (!resp.ok) {
-      await refreshAllFallback();
-      return;
-    }
-    const batch = await resp.json();
-    if (!batch || !batch.results || typeof batch.results !== 'object') {
-      await refreshAllFallback();
-      return;
-    }
-    lastBatchMeta = {
-      elapsed_ms: batch.elapsed_ms,
-      count: batch.count || requests.length,
-      results: batch.results,
-    };
-
-    const res = batch.results;
-    const isOK = (sub) => sub && sub.status >= 200 && sub.status < 300 && sub.body && typeof sub.body === 'object';
-
-    if (isOK(res.dashboard)) {
-      const dashData = Object.assign({}, res.dashboard.body);
-      if (isOK(res.agents)) {
-        if (res.agents.body.summary) {
-          dashData.agent_summary = res.agents.body.summary;
-          if (dashData.overview) {
-            dashData.overview = Object.assign({}, dashData.overview);
-            dashData.overview.active_agents_15m = res.agents.body.summary.active_total_count || 0;
-            if ((res.agents.body.summary.total_count || 0) > (dashData.overview.active_agents_24h || 0)) {
-              dashData.overview.active_agents_24h = res.agents.body.summary.total_count;
-            }
-          }
-        }
-        if (dashData.sessions == null && Array.isArray(res.agents.body.agents)) {
-          dashData.sessions = res.agents.body.agents;
-        }
-      }
-      if (isOK(res.leases) && res.leases.body.summary) {
-        dashData.lease_summary = res.leases.body.summary;
-      }
-      if (isOK(res.messages) && res.messages.body.summary) {
-        dashData.messages_summary = res.messages.body.summary;
-      }
-      if (isOK(res.schema_health)) {
-        if (res.schema_health.body.storage_hygiene) dashData.storage_hygiene = res.schema_health.body.storage_hygiene;
-        if (res.schema_health.body.storage_warnings) dashData.storage_warnings = res.schema_health.body.storage_warnings;
-      }
-      render(dashData);
-    } else {
-      document.getElementById('serverMeta').textContent = 'Dashboard load error: ' + batchSubErrorMessage(res.dashboard);
-    }
-
-    if (isOK(res.agents)) {
-      applyAgentsData(res.agents.body);
-    } else if (res.agents) {
-      showAgentMsg('Failed to load active agents: ' + batchSubErrorMessage(res.agents), false);
-    }
-
-    if (isOK(res.compute)) {
-      applyComputePoolData(res.compute.body);
-    } else if (res.compute) {
-      console.warn('loadComputePool failed', batchSubErrorMessage(res.compute));
-    }
-
-    if (isOK(res.leases)) {
-      applyLeasesData(res.leases.body);
-    } else if (res.leases) {
-      showLeaseMsg('Failed to load leases: ' + batchSubErrorMessage(res.leases), false);
-    }
-
-    if (isOK(res.messages)) {
-      applyMessagesData(res.messages.body);
-    } else if (res.messages) {
-      showMessageMsg('Failed to load messages: ' + batchSubErrorMessage(res.messages), false);
-    }
-
-    if (isOK(res.turns)) {
-      applyTurnsData(res.turns.body);
-    } else if (res.turns) {
-      document.getElementById('turnsBody').innerHTML = `<tr><td colspan="6" class="muted">Failed to load activity log: ${esc(batchSubErrorMessage(res.turns))}</td></tr>`;
-    }
-
-    if (!(state && state.mode === 'memory-serve')) {
-      if (isOK(res.events)) {
-        applyEventsData(res.events.body);
-      } else if (res.events) {
-        document.getElementById('eventsBody').innerHTML = `<tr><td colspan="9" class="muted">Failed to load events: ${esc(batchSubErrorMessage(res.events))}</td></tr>`;
-      }
-
-      if (isOK(res.sessions)) {
-        applyToolSessionsData(res.sessions.body);
-      } else if (res.sessions) {
-        document.getElementById('toolSessionsBody').innerHTML = `<tr><td colspan="7" class="muted">Failed to load sessions: ${esc(batchSubErrorMessage(res.sessions))}</td></tr>`;
-      }
-    }
-
-    if (isOK(res.memories)) {
-      applyMemoriesData(res.memories.body);
-    } else if (res.memories) {
-      showMemMsg('Failed to load memories: ' + batchSubErrorMessage(res.memories), false);
-    }
-
-    if (isOK(res.schema_health)) {
-      applySchemaHealthData(res.schema_health.body);
-    } else if (res.schema_health) {
-      document.getElementById('schemaHealthSummary').textContent = 'Schema health unavailable: ' + batchSubErrorMessage(res.schema_health);
-    }
-
-    updateLastUpdatedLabel();
-  } catch (_) {
-    await refreshAllFallback();
+    if (resp.ok) batch = await resp.json();
+  } catch {
+    // Older servers may not support batching.
   }
+  if (refreshQueued) return;
+  if (!batch || !batch.results || typeof batch.results !== 'object') {
+    batch = await refreshAllFallback(requests);
+    if (refreshQueued) return;
+    lastBatchMeta = null;
+  } else {
+    lastBatchMeta = batch;
+  }
+  const res = batch.results;
+  const isOK = (sub) => sub && sub.status >= 200 && sub.status < 300 && sub.body && typeof sub.body === 'object';
+
+  if (isOK(res.dashboard)) {
+    const dashData = Object.assign({}, res.dashboard.body);
+    if (isOK(res.agents)) {
+      if (res.agents.body.summary) {
+        dashData.agent_summary = res.agents.body.summary;
+      }
+      if (dashData.sessions == null && Array.isArray(res.agents.body.agents)) {
+        dashData.sessions = res.agents.body.agents;
+      }
+    }
+    if (isOK(res.leases) && res.leases.body.summary) {
+      dashData.lease_summary = res.leases.body.summary;
+    }
+    if (isOK(res.messages) && res.messages.body.summary) {
+      dashData.messages_summary = res.messages.body.summary;
+    }
+    if (isOK(res.schema_health)) {
+      if (res.schema_health.body.storage_hygiene) dashData.storage_hygiene = res.schema_health.body.storage_hygiene;
+      if (res.schema_health.body.storage_warnings) dashData.storage_warnings = res.schema_health.body.storage_warnings;
+    }
+    if (isOK(res.memories)) dashData.memory_summary = res.memories.body.summary;
+    render(dashData);
+  } else {
+    document.getElementById('serverMeta').textContent = 'Dashboard load error: ' + batchSubErrorMessage(res.dashboard);
+  }
+
+  if (isOK(res.agents)) {
+    applyAgentsData(res.agents.body);
+  } else if (res.agents) {
+    showAgentMsg('Failed to load active agents: ' + batchSubErrorMessage(res.agents), false);
+  }
+
+  if (isOK(res.compute)) {
+    applyComputePoolData(res.compute.body);
+  } else if (res.compute) {
+    console.warn('loadComputePool failed', batchSubErrorMessage(res.compute));
+  }
+
+  if (isOK(res.leases)) {
+    applyLeasesData(res.leases.body);
+  } else if (res.leases) {
+    showLeaseMsg('Failed to load leases: ' + batchSubErrorMessage(res.leases), false);
+  }
+
+  if (isOK(res.messages)) {
+    applyMessagesData(res.messages.body);
+  } else if (res.messages) {
+    showMessageMsg('Failed to load messages: ' + batchSubErrorMessage(res.messages), false);
+  }
+
+  if (isOK(res.turns)) {
+    applyTurnsData(res.turns.body);
+  } else if (res.turns) {
+    document.getElementById('turnsBody').innerHTML = `<tr><td colspan="6" class="muted">Failed to load activity log: ${esc(batchSubErrorMessage(res.turns))}</td></tr>`;
+  }
+
+  if (!(state && state.mode === 'memory-serve')) {
+    if (isOK(res.events)) {
+      applyEventsData(res.events.body);
+    } else if (res.events) {
+      document.getElementById('eventsBody').innerHTML = `<tr><td colspan="9" class="muted">Failed to load events: ${esc(batchSubErrorMessage(res.events))}</td></tr>`;
+    }
+
+    if (isOK(res.sessions)) {
+      applyToolSessionsData(res.sessions.body);
+    } else if (res.sessions) {
+      document.getElementById('toolSessionsBody').innerHTML = `<tr><td colspan="7" class="muted">Failed to load sessions: ${esc(batchSubErrorMessage(res.sessions))}</td></tr>`;
+    }
+  }
+
+  if (isOK(res.memories)) {
+    applyMemoriesData(res.memories.body);
+  } else if (res.memories) {
+    showMemMsg('Failed to load memories: ' + batchSubErrorMessage(res.memories), false);
+  }
+
+  if (isOK(res.schema_health)) {
+    applySchemaHealthData(res.schema_health.body);
+  } else if (res.schema_health) {
+    document.getElementById('schemaHealthSummary').textContent = 'Schema health unavailable: ' + batchSubErrorMessage(res.schema_health);
+  }
+
+  updateLastUpdatedLabel();
+  status.textContent = requests.some(({id}) => !isOK(res[id])) ? 'Some data unavailable. Retry with Refresh.' : '';
 }
 
 document.addEventListener('keydown', ev => {
@@ -6434,6 +6461,7 @@ function setDashboardView(view, persist = true) {
     btn.setAttribute('aria-selected', btn.dataset.view === view ? 'true' : 'false');
   });
   if (persist) {
+    refreshAll();
     try { localStorage.setItem('treedb_dash_view', view); } catch (_) {}
   }
 }
@@ -6538,7 +6566,7 @@ syncThemeControls();
 
 refreshAll();
 setInterval(updateLastUpdatedLabel, 1000);
-setInterval(() => { if (!paused) refreshAll(); }, 10000);
+setInterval(() => { if (!paused && !refreshing && !document.hidden) refreshAll(); }, 10000);
 </script>
 </body>
 </html>

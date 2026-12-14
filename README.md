@@ -298,6 +298,8 @@ All 26 tools declare official MCP `annotations` (`readOnlyHint`, `destructiveHin
 
 ### Embedded Web Dashboard (`/dashboard`)
 
+`GET /api/agents?view=now&limit=100` returns current presence (up to 300), including online agents, active leases and live connections. This view uses the six-minute activity cutoff instead of user-supplied state and window filters. It skips session history, opportunistic pruning and unread mail. Connection or lease activity alone does not imply work. Use the default endpoint for full details. `GET /api/dashboard?compact=1&memory=skip` returns a null memory summary without running memory recall. Workspace refreshes request only the selected panels and wait for outstanding reads to finish.
+
 When running with `--http` (`treedb-repo-mcp daemon --config ... --http 127.0.0.1:7337` or `treedb-repo-mcp memory-serve --http 127.0.0.1:7338`), open `http://<addr>/dashboard` to inspect and manage:
 
 - **Cooperative Leases & Heartbeats:** Live active/stale leases, monotonic fence tokens, owned paths, TTL countdowns, override audit history, and interactive **Override** / **Retire** controls (`GET /api/leases`, `POST /api/leases/override`, `POST /api/leases/release`).

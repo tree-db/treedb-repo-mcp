@@ -140,8 +140,20 @@ type ExternalSessionHint struct {
 	MCPCallCount int
 }
 
+// CurrentAgents uses the same activity cutoff and identity rules as the full
+// roster. Live connections and leases are merged even outside the cutoff.
+func (s *Service) CurrentAgents(ctx context.Context, repo, query string, limit int) ([]AgentSummary, AgentListSummary) {
+	return s.ListActiveAgents(ctx, ActiveAgentsOptions{
+		Repo: repo, Query: query, Limit: limit, State: "active_only",
+		SinceUnix:    s.now().Unix() - activeThresholdSec,
+		PresenceOnly: true, IncludeSubagentChildren: "none",
+	})
+}
+
 // ActiveAgentsOptions configures unified active-agent discovery.
 type ActiveAgentsOptions struct {
+	// PresenceOnly skips mailbox enrichment and opportunistic maintenance on the hot polling path.
+	PresenceOnly            bool
 	Repo                    string
 	State                   string // "" / "all" | "online" | "active" | "push_ready" | "idle" | "stale"
 	Query                   string
@@ -2652,7 +2664,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 	}
 
 	// Lazy automatic expiry + duplicate cleanup for dead presence rows (at most once every 10 minutes).
-	if !s.readOnly {
+	if !s.readOnly && !opts.PresenceOnly {
 		lastPrune := s.presence.lastAutoPrune.Load()
 		if nowUnix-lastPrune >= autoPruneIntervalSec && s.presence.lastAutoPrune.CompareAndSwap(lastPrune, nowUnix) {
 			_, _ = s.PruneStalePresence(ctx, presenceExpirySec, true)
@@ -2996,10 +3008,10 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 
 	// 6. Compute unread / urgent mail counts per coalesced agent using its unified
 	//    (AgentID, SessionID, AliasIDs) identity.
-	recentMsgs := s.ListMessages(ctx, MessageListOptions{
-		Repo:  opts.Repo,
-		Limit: 200,
-	})
+	var recentMsgs []MessageRecord
+	if !opts.PresenceOnly {
+		recentMsgs = s.ListMessages(ctx, MessageListOptions{Repo: opts.Repo, Limit: 200})
+	}
 	if len(recentMsgs) > 0 && len(coalesced) > 0 {
 		type coalescedIdentity struct {
 			canonSessionLower string
