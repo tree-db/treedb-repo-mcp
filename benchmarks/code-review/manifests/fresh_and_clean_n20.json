@@ -1,0 +1,409 @@
+{
+  "schema_version": "1.0",
+  "manifest_name": "fresh_and_clean_n20",
+  "description": "N=20 post-cutoff 2026 corpus pairing 10 real PRs with verified review-caught bugs (pinned at exact pre-fix head_sha) and 10 non-trivial clean control PRs (changed_lines >= 20, zero actionable findings on first head) from tree-db/treedb-repo-mcp and tree-db/treedb.",
+  "count": 20,
+  "bug_count": 10,
+  "clean_count": 10,
+  "tasks": [
+    {
+      "task_id": "fresh_bug__treedb-repo-mcp__416",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 416,
+      "pr_title": "perf(coord): default-hide stale leases in list and auto-prune >24h expired rows",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/416",
+      "base_sha": "2a1f2a18e69106790a9d53c54cbfdf34b4930b21",
+      "head_sha": "fe790eb31cbb2dbe7dc9a362a950683c8cd646be",
+      "fix_commit_shas": [
+        "3283efe02138a81823d9fba790dc45b2a9c65b4a",
+        "43b8986f4b3ee9adf3caa07f66f986fc13f5b732"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "Deleting expired agent lease records during >24h auto-pruning in internal/coord/lease_lifecycle.go removes the only persisted fence_token watermark for that resource. Because AcquireLease and OverrideLease derive the next token from the stored record and otherwise restart at 1, reacquiring a pruned resource resets fence_token instead of monotonically increasing it.",
+          "severity": "High",
+          "category": "data",
+          "file": "internal/coord/lease_lifecycle.go",
+          "cross_file": true
+        },
+        {
+          "comment": "In internal/mcpserver/server.go, stale lease counts are computed after ListLeases truncates results to the requested limit (sorted active-first). When active leases fill the limit, hidden stale leases are omitted and stale_count is inaccurately reported as 0.",
+          "severity": "Medium",
+          "category": "bug",
+          "file": "internal/mcpserver/server.go",
+          "cross_file": true
+        }
+      ]
+    },
+    {
+      "task_id": "fresh_bug__treedb-repo-mcp__421",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 421,
+      "pr_title": "fix(coord): block new shared compute leases when exclusive waiter is queued",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/421",
+      "base_sha": "fb0793bdc7850aad2cb953e038c879854a5e4bc8",
+      "head_sha": "a1814b090c22443e2809356ad7aa6cbec4848d06",
+      "fix_commit_shas": [
+        "779f9115be5ac4b073b0ebb06dad9ccb23735390"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "In internal/coord/compute.go, the exclusive-waiter drain check treats an explicitly named host waiter as blocking solely because the host ID matches without verifying required_tags. An infeasible exclusive waiter requesting missing tags on that host will starve eligible shared acquisitions and later shared waiters until expiry because evaluateHostsWithWaitersLocked still rejects it.",
+          "severity": "Medium",
+          "category": "concurrency",
+          "file": "internal/coord/compute.go",
+          "cross_file": false
+        }
+      ]
+    },
+    {
+      "task_id": "fresh_bug__treedb-repo-mcp__422",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 422,
+      "pr_title": "feat(coord,mcp,dashboard): add watch_connected liveness, [WATCHER OFFLINE] nudge, and session_id stream support",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/422",
+      "base_sha": "fb0793bdc7850aad2cb953e038c879854a5e4bc8",
+      "head_sha": "b2161768151693efc0c2335d7d4d5b38166beecc",
+      "fix_commit_shas": [
+        "0eaba1e1d46746479c5da75747100e8657d1f515"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "In internal/coord/presence_push.go, agent-only watcher liveness lookup returns true even when the connected watcher's SessionID belongs to a different canonical session. Because PublishWithIdentity skips subscriptions bound to a different canonical session, a new session reusing an agent ID has no deliverable watcher yet [WATCHER OFFLINE] warnings are suppressed.",
+          "severity": "Medium",
+          "category": "bug",
+          "file": "internal/coord/presence_push.go",
+          "cross_file": true
+        }
+      ]
+    },
+    {
+      "task_id": "fresh_bug__treedb-repo-mcp__410",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 410,
+      "pr_title": "feat(ingest): add OKF v0.3 bundle auto-detection, line-exact frontmatter stripping, and §6.4 doc_edges (OKF-2)",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/410",
+      "base_sha": "59d8bf5cf9c167df503a5051d494cbbd704bb96b",
+      "head_sha": "e319d3e4043b8f1d0956c0b237d16b5d4a79b2c7",
+      "fix_commit_shas": [
+        "b6d36fde53a429adcf5bc3f3f3740c4eed2d6f4c",
+        "81948079f0ac8cfa3e5399fac04ca7fa1c88c93d"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "Ingesting OKF concept links as okf_link edges in internal/ingest/repo.go breaks internal/search/doc_graph.go, which only recognizes cites_path as a repo-relative path edge kind. Graph queries attempt external doc_ids lookup on okf_link targets and BFS path traversal skips them.",
+          "severity": "High",
+          "category": "bug",
+          "file": "internal/ingest/repo.go",
+          "cross_file": true
+        },
+        {
+          "comment": "Incremental file skip checks in internal/ingest/repo.go compare only file bytes and OKFVersion without the discovered OKF bundle context (bundleInfo.Root / okf_version). Adding or removing an ancestor bundle index leaves already-indexed concepts with stale okf_bundle metadata and edge targets even on full SyncRepo.",
+          "severity": "Medium",
+          "category": "data",
+          "file": "internal/ingest/repo.go",
+          "cross_file": false
+        },
+        {
+          "comment": "Extracting citations only from frontmatter-stripped chunkText in internal/ingest/repo.go silently drops external arXiv/DOI URLs declared solely in frontmatter sources[].resource because BuildBundleEdges rejects external targets.",
+          "severity": "Medium",
+          "category": "data",
+          "file": "internal/ingest/repo.go",
+          "cross_file": true
+        }
+      ]
+    },
+    {
+      "task_id": "fresh_bug__treedb-repo-mcp__393",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 393,
+      "pr_title": "feat(mcp): parallelize batch phrase/symbol/code search and add heterogeneous batch_query tool",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/393",
+      "base_sha": "e6a238fc146c483b8c3b4bc95b0c407d5b5faf40",
+      "head_sha": "aad80106d6ea619ddcbf0152ac599f0f02e32548",
+      "fix_commit_shas": [
+        "6a546a5d8d6512558017482147025f6f93d06f62"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "In internal/search/search.go, merging parallel batch search_code sub-query results does not re-enforce max_chunks_per_file across the combined hits in compact/passage/chunk response modes, allowing multiple chunks from the same file to survive and crowd other files out of top_k.",
+          "severity": "Medium",
+          "category": "bug",
+          "file": "internal/search/search.go",
+          "cross_file": false
+        },
+        {
+          "comment": "In internal/mcpserver/batch_query.go, the search_traces tool metadata omits acceptsRepo=true even though decodeSearchTracesParams and ListTracesQuery.Repo support repo filtering. As a result, a top-level batch repo default is not inherited by search_traces sub-queries, silently querying traces across all repositories.",
+          "severity": "Medium",
+          "category": "api",
+          "file": "internal/mcpserver/batch_query.go",
+          "cross_file": true
+        }
+      ]
+    },
+    {
+      "task_id": "fresh_bug__treedb__91",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 91,
+      "pr_title": "perf(query): fix radix L2 string/4G regressions, restore local pre-agg cutoff, wire PreFilterGranule, and optimize writeRadixRec5U64 (#87)",
+      "pr_url": "https://github.com/tree-db/treedb/pull/91",
+      "base_sha": "d7108dbe95553e36624d8bee5f2466f86e46b7ca",
+      "head_sha": "c7ed677eff353dd9438a6ef134a7d125c332c94d",
+      "fix_commit_shas": [
+        "19157ea8ac91cf3bcc70ce83f852e0ecbe385fdf",
+        "e7827b2dea00645fa399c60b6b00fd884a80f7f0"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "In query/exec_columnar_radix_groupby.go, buildActiveDictPredLUTs stores the first predicate LUT in ws.lutScratch and then copies a reordered more-selective predicate into the same scratch buffer before intersecting, overwriting the first predicate's LUT and silently dropping a filter conjunct.",
+          "severity": "Critical",
+          "category": "data",
+          "file": "query/exec_columnar_radix_groupby.go",
+          "cross_file": false
+        },
+        {
+          "comment": "In query/exec_columnar_radix_groupby.go, radixPhase1Worker.release assigns w.rec5Cursors to w.zcMeta.rec5Cursors and returns w.zcMeta to radixPhase1ZeroCopyPool before clearing w.rec5Cursors, creating a use-after-put data race where clearing can erase another concurrent query's active scatter cursors.",
+          "severity": "Critical",
+          "category": "concurrency",
+          "file": "query/exec_columnar_radix_groupby.go",
+          "cross_file": false
+        }
+      ]
+    },
+    {
+      "task_id": "fresh_bug__treedb__85",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 85,
+      "pr_title": "perf(collections,query): always-true zone predicate elimination and PreFilterGranule wiring (#79)",
+      "pr_url": "https://github.com/tree-db/treedb/pull/85",
+      "base_sha": "4797a207e71938eb279ad2f2c76cc2e51be6fd17",
+      "head_sha": "03acbd71fdf7d464a76139e5553d83abda1d8fc1",
+      "fix_commit_shas": [
+        "2fccb4bde53f5fde77f2e4f513c7fbc8fd8b5083"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "In query/exec_columnar.go, when zero-copy PREWHERE falls back to part-level decoding in ScanProjectedColumnsParallel, consumeCachedActiveLUTs reuses ws.order from the last evaluated granule without verifying that omitted predicates are guaranteed always-true across the entire combined surviving batch, returning rows that violate omitted predicates.",
+          "severity": "Critical",
+          "category": "data",
+          "file": "query/exec_columnar.go",
+          "cross_file": true
+        }
+      ]
+    },
+    {
+      "task_id": "fresh_bug__treedb__63",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 63,
+      "pr_title": "perf(collections,typedcolumn): lazy ValidUTF8, opt-in ZeroCopyGranules scan, and dict cache thrash guard",
+      "pr_url": "https://github.com/tree-db/treedb/pull/63",
+      "base_sha": "e3e924b0e65eceb5e08257060157fc1c9dbdfeff",
+      "head_sha": "ec1fcd14dbc6ab4f21239e24245e18727c2c7138",
+      "fix_commit_shas": [
+        "6b1e203ecc23784f22ca25f99a2f9ce01e2522be"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "In collections/column_block_cache.go, per-column dictionary usage accounting runs after releasing target.mu, allowing another worker to evict the newly published entry before adjustColDictUsage initializes its accounting state. The eviction decrement is lost while the subsequent positive add leaves phantom resident bytes that falsely trigger the thrash guard and prevent state pruning.",
+          "severity": "High",
+          "category": "concurrency",
+          "file": "collections/column_block_cache.go",
+          "cross_file": false
+        }
+      ]
+    },
+    {
+      "task_id": "fresh_bug__treedb__46",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 46,
+      "pr_title": "perf(collections,typedcolumn): PREWHERE filter-first column decoding API, string granule pruning, and cached DictValidUTF8/DictRuneLens",
+      "pr_url": "https://github.com/tree-db/treedb/pull/46",
+      "base_sha": "8981fa01d6ad4cc80754f87ccaf8066ee846ba6a",
+      "head_sha": "33fc3ca1aa7175b9bee75db56049c93cb8a9178a",
+      "fix_commit_shas": [
+        "778717586b27ba2978de3982196eabb88f009d57",
+        "6440430e9d1fd121b2682affd90b873a6d4101c4"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "In collections/typed_column_adapter.go, typedColumnAdapterComputeBlockMask normalizes negated nullable dictionary-string predicates (such as NOT(opt_date < x) -> Gte with neg=false) before checking whether null/missing rows must be preserved, causing range pruning to erroneously discard all-null granules that match document-query negation semantics.",
+          "severity": "Critical",
+          "category": "data",
+          "file": "collections/typed_column_adapter.go",
+          "cross_file": true
+        }
+      ]
+    },
+    {
+      "task_id": "fresh_bug__treedb__64",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 64,
+      "pr_title": "perf(query): zero-copy Phase-1 radix chunk handoff, de-closured scatter, and pre-sized Phase-2 tables (#58)",
+      "pr_url": "https://github.com/tree-db/treedb/pull/64",
+      "base_sha": "7cd1d9ee9edf6ca99abab419b1520c34d0464611",
+      "head_sha": "fee0ce5a3e8f9a164bb46290c45edf9b1dfef3b2",
+      "fix_commit_shas": [
+        "a91d0046e1ac01cdae25c131149743ecc79d5aeb"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "In query/exec_columnar_spill.go, when radixPartition.chunks grows beyond its four-element chunksInline array onto a separate heap slice, spilling or releasing the partition clears only the heap slice and leaves stale references in chunksInline, pinning released chunk buffers in memory after LiveMemBytes drops to zero.",
+          "severity": "High",
+          "category": "perf",
+          "file": "query/exec_columnar_spill.go",
+          "cross_file": false
+        }
+      ]
+    },
+    {
+      "task_id": "clean_ctrl__treedb-repo-mcp__414",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 414,
+      "pr_title": "fix(telemetry): use nearest-rank ceiling percentile so p95 >= p50",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/414",
+      "base_sha": "7729cbffe248c0f967092ee0f8c3bd227dee2c39",
+      "head_sha": "16e3b78379f69d2ac80867161f6425b476bd42e7",
+      "changed_lines": 259,
+      "is_clean": true,
+      "golden_comments": []
+    },
+    {
+      "task_id": "clean_ctrl__treedb-repo-mcp__387",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 387,
+      "pr_title": "fix(crypto): eliminate first-persist TOCTOU race in KeyStore.refreshIfStale",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/387",
+      "base_sha": "ac544999ec64f37bcc5e60efb290904571634b6d",
+      "head_sha": "2e4ccab015be80c821a16bab7e894dcc42dd2bf3",
+      "changed_lines": 124,
+      "is_clean": true,
+      "golden_comments": []
+    },
+    {
+      "task_id": "clean_ctrl__treedb-repo-mcp__368",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 368,
+      "pr_title": "fix(store): self-heal unpublished tails and canonical unknown segments in gcColumnAssets",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/368",
+      "base_sha": "c90637e49e47fa2e0b7b2d9e33d68f890314c7a5",
+      "head_sha": "eabd2d7dd794382335472cb19d7d7c2047cbaffd",
+      "changed_lines": 413,
+      "is_clean": true,
+      "golden_comments": []
+    },
+    {
+      "task_id": "clean_ctrl__treedb-repo-mcp__365",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 365,
+      "pr_title": "feat(daemon,traces,telemetry): wire automatic MultiDaemon column-part & text-index maintenance",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/365",
+      "base_sha": "c958200acd357b22189690b7904110b9c4449d29",
+      "head_sha": "8f59f3239adc92ce8aef25dd76b0b33958d8ee7e",
+      "changed_lines": 522,
+      "is_clean": true,
+      "golden_comments": []
+    },
+    {
+      "task_id": "clean_ctrl__treedb-repo-mcp__361",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 361,
+      "pr_title": "test(telemetry): deterministically exercise fallback-only leaf reclamation",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/361",
+      "base_sha": "4ab7172a891f030ecebc618d49e5dcddd620969b",
+      "head_sha": "a85500f6a3601d24e48bf2a0d330fccd0c916102",
+      "changed_lines": 96,
+      "is_clean": true,
+      "golden_comments": []
+    },
+    {
+      "task_id": "clean_ctrl__treedb__100",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 100,
+      "pr_title": "perf(caching): smooth cold-start fast Batch Write backpressure",
+      "pr_url": "https://github.com/tree-db/treedb/pull/100",
+      "base_sha": "6d7945fa53e2f90230e9e713a80dca491dab4a8b",
+      "head_sha": "c2b8fe5bf86fe8b4f844018edb07390cb642bf09",
+      "changed_lines": 510,
+      "is_clean": true,
+      "golden_comments": []
+    },
+    {
+      "task_id": "clean_ctrl__treedb__92",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 92,
+      "pr_title": "perf(collections): lazily cache pointer-free XXH3 dict hashes and expose PopulateDictHashes (#88)",
+      "pr_url": "https://github.com/tree-db/treedb/pull/92",
+      "base_sha": "d7108dbe95553e36624d8bee5f2466f86e46b7ca",
+      "head_sha": "68ace48ebb83e80c4b47ed655feb8a8e98e394af",
+      "changed_lines": 1455,
+      "is_clean": true,
+      "golden_comments": []
+    },
+    {
+      "task_id": "clean_ctrl__treedb__84",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 84,
+      "pr_title": "perf(typedcolumn,collections): expose AutoCodecProfile in compaction and optimize cold block/dict decode (#82)",
+      "pr_url": "https://github.com/tree-db/treedb/pull/84",
+      "base_sha": "4797a207e71938eb279ad2f2c76cc2e51be6fd17",
+      "head_sha": "12f5b06939e539dd7106dfc3dd2205ca66ecb7d1",
+      "changed_lines": 1363,
+      "is_clean": true,
+      "golden_comments": []
+    },
+    {
+      "task_id": "clean_ctrl__treedb__66",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 66,
+      "pr_title": "perf(txnhistory,memtable): cut high-index BuildPrebuiltEffects and COW bulk build/merge CPU (#29)",
+      "pr_url": "https://github.com/tree-db/treedb/pull/66",
+      "base_sha": "6019663030bc57907ae8b38e76aeb6b9cb57a5e3",
+      "head_sha": "7298f4ce2842a8a9e10e8c14a7a0ab55f12a4155",
+      "changed_lines": 2248,
+      "is_clean": true,
+      "golden_comments": []
+    },
+    {
+      "task_id": "clean_ctrl__treedb__65",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 65,
+      "pr_title": "perf(mongo_gateway): eliminate avoidable bulk insert mallocgcLarge & memclrNoHeapPointers overhead",
+      "pr_url": "https://github.com/tree-db/treedb/pull/65",
+      "base_sha": "a10d701adebe3bc0ddb8917a45d3c98741cb7292",
+      "head_sha": "758ecfca513864e78ba8526c86687f027da0b9e3",
+      "changed_lines": 1034,
+      "is_clean": true,
+      "golden_comments": []
+    }
+  ]
+}

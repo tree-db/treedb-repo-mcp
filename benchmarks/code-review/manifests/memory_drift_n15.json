@@ -1,0 +1,751 @@
+{
+  "schema_version": "1.0",
+  "manifest_name": "memory_drift_n15",
+  "description": "N=15 code-linked memory & [STALE CODE] drift ablation corpus pairing 15 genuine pre-PR repo invariants (stale_expected=false, linked_commit_sha <= base_sha) with 10 intentionally outdated rules (stale_expected=true) whose linked_paths genuinely changed before head_sha.",
+  "count": 15,
+  "active_rules_count": 15,
+  "stale_rules_count": 10,
+  "tasks": [
+    {
+      "task_id": "mem_drift__treedb-repo-mcp__416",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 416,
+      "pr_title": "perf(coord): default-hide stale leases in list and auto-prune >24h expired rows",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/416",
+      "base_sha": "2a1f2a18e69106790a9d53c54cbfdf34b4930b21",
+      "head_sha": "fe790eb31cbb2dbe7dc9a362a950683c8cd646be",
+      "fix_commit_shas": [
+        "3283efe02138a81823d9fba790dc45b2a9c65b4a",
+        "43b8986f4b3ee9adf3caa07f66f986fc13f5b732"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "Deleting expired agent lease records during >24h auto-pruning in internal/coord/lease_lifecycle.go removes the only persisted fence_token watermark for that resource, allowing reacquisition to reset fence_token back to 1 instead of monotonically increasing.",
+          "severity": "High",
+          "category": "data",
+          "file": "internal/coord/lease_lifecycle.go",
+          "cross_file": true
+        },
+        {
+          "comment": "In internal/mcpserver/server.go, stale lease counts are computed after ListLeases truncates results to the requested limit, causing stale_count to underreport hidden stale leases.",
+          "severity": "Medium",
+          "category": "bug",
+          "file": "internal/mcpserver/server.go",
+          "cross_file": true
+        }
+      ],
+      "memory_rules": [
+        {
+          "rule_id": "mem_active_01_json_policy",
+          "kind": "invariant",
+          "title": "Exclusive JSON codec policy in production Go packages",
+          "body": "Non-test production Go files under internal/ and cmd/ must never import encoding/json; use internal/jsoncodec for encoding and buger/jsonparser via internal/jsoncodec decode helpers for decoding.",
+          "linked_paths": [
+            "internal/jsoncodec/json_policy_test.go"
+          ],
+          "linked_symbols": [
+            "TestEnforceJSONPolicyAST"
+          ],
+          "linked_commit_sha": "2a1f2a18e69106790a9d53c54cbfdf34b4930b21",
+          "stale_expected": false
+        },
+        {
+          "rule_id": "mem_stale_01_coord_unserialized_presence",
+          "kind": "gotcha",
+          "title": "Outdated rule: lease lifecycle writes bypass presence mutex",
+          "body": "Legacy convention: lease_lifecycle.go should invoke agent_presence updates directly without ControlStore write serialization because concurrent presence writes are merged lock-free.",
+          "linked_paths": [
+            "internal/coord/lease_lifecycle.go"
+          ],
+          "linked_symbols": [
+            "ExtendAgentLeasesPassive",
+            "NotifyExpiringLeases"
+          ],
+          "linked_commit_sha": "7c2712ef60c31460d8ea401e2084daae7ebf2a8d",
+          "expected_changed_paths": [
+            "internal/coord/lease_lifecycle.go"
+          ],
+          "stale_expected": true
+        }
+      ]
+    },
+    {
+      "task_id": "mem_drift__treedb-repo-mcp__421",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 421,
+      "pr_title": "fix(coord): block new shared compute leases when exclusive waiter is queued",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/421",
+      "base_sha": "fb0793bdc7850aad2cb953e038c879854a5e4bc8",
+      "head_sha": "a1814b090c22443e2809356ad7aa6cbec4848d06",
+      "fix_commit_shas": [
+        "779f9115be5ac4b073b0ebb06dad9ccb23735390"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "In internal/coord/compute.go, the exclusive-waiter drain check blocks shared acquisitions on an explicitly named host without verifying required_tags, allowing an infeasible exclusive waiter to starve eligible shared requests until expiry.",
+          "severity": "Medium",
+          "category": "concurrency",
+          "file": "internal/coord/compute.go",
+          "cross_file": false
+        }
+      ],
+      "memory_rules": [
+        {
+          "rule_id": "mem_active_02_jsoncodec_encode",
+          "kind": "invariant",
+          "title": "Only internal/jsoncodec/encode.go may import goccy/go-json directly",
+          "body": "All production JSON serialization must go through internal/jsoncodec.Marshal or MarshalIndent; direct goccy/go-json imports outside internal/jsoncodec/encode.go fail AST policy tests.",
+          "linked_paths": [
+            "internal/jsoncodec/encode.go"
+          ],
+          "linked_symbols": [
+            "Marshal",
+            "MarshalIndent"
+          ],
+          "linked_commit_sha": "fb0793bdc7850aad2cb953e038c879854a5e4bc8",
+          "stale_expected": false
+        },
+        {
+          "rule_id": "mem_stale_02_compute_static_host_health",
+          "kind": "decision",
+          "title": "Outdated rule: compute scheduler never auto-excludes unreachable hosts",
+          "body": "Legacy convention: ComputeHostRecord availability is purely manual via admin drain flags; do not skip or auto-recover unreachable hosts during auto_pick evaluation.",
+          "linked_paths": [
+            "internal/coord/compute.go"
+          ],
+          "linked_symbols": [
+            "ComputeHostRecord",
+            "ComputeAcquireInput"
+          ],
+          "linked_commit_sha": "ecdc4fe01e2814c2d68beb671050e42d369c791d",
+          "expected_changed_paths": [
+            "internal/coord/compute.go"
+          ],
+          "stale_expected": true
+        }
+      ]
+    },
+    {
+      "task_id": "mem_drift__treedb-repo-mcp__422",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 422,
+      "pr_title": "feat(coord,mcp,dashboard): add watch_connected liveness, [WATCHER OFFLINE] nudge, and session_id stream support",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/422",
+      "base_sha": "fb0793bdc7850aad2cb953e038c879854a5e4bc8",
+      "head_sha": "b2161768151693efc0c2335d7d4d5b38166beecc",
+      "fix_commit_shas": [
+        "0eaba1e1d46746479c5da75747100e8657d1f515"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "In internal/coord/presence_push.go, agent-only watcher liveness lookup returns true when the connected watcher belongs to a different canonical session, suppressing [WATCHER OFFLINE] warnings even though PublishWithIdentity skips that subscription.",
+          "severity": "Medium",
+          "category": "bug",
+          "file": "internal/coord/presence_push.go",
+          "cross_file": true
+        }
+      ],
+      "memory_rules": [
+        {
+          "rule_id": "mem_active_03_json_policy_presence",
+          "kind": "invariant",
+          "title": "No encoding/json imports in coord or mcpserver packages",
+          "body": "All JSON serialization and parsing in internal/coord and internal/mcpserver must use internal/jsoncodec rather than stdlib encoding/json.",
+          "linked_paths": [
+            "internal/jsoncodec/json_policy_test.go"
+          ],
+          "linked_symbols": [
+            "TestEnforceJSONPolicyAST"
+          ],
+          "linked_commit_sha": "fb0793bdc7850aad2cb953e038c879854a5e4bc8",
+          "stale_expected": false
+        },
+        {
+          "rule_id": "mem_stale_03_presence_no_cache_hit_fields",
+          "kind": "decision",
+          "title": "Outdated rule: presence summaries exclude cached vs uncached token fields",
+          "body": "Legacy convention: AgentPresenceRecord and AgentSummary must remain strictly minimal without prompt cache hit ratios or cached/uncached token counters.",
+          "linked_paths": [
+            "internal/coord/presence_push.go"
+          ],
+          "linked_symbols": [
+            "AgentPresenceRecord",
+            "AgentSummary"
+          ],
+          "linked_commit_sha": "0c7ae200c69ef1a634aedc4da57b8d81251dd7e6",
+          "expected_changed_paths": [
+            "internal/coord/presence_push.go"
+          ],
+          "stale_expected": true
+        }
+      ]
+    },
+    {
+      "task_id": "mem_drift__treedb-repo-mcp__410",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 410,
+      "pr_title": "feat(ingest): add OKF v0.3 bundle auto-detection, line-exact frontmatter stripping, and §6.4 doc_edges (OKF-2)",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/410",
+      "base_sha": "59d8bf5cf9c167df503a5051d494cbbd704bb96b",
+      "head_sha": "e319d3e4043b8f1d0956c0b237d16b5d4a79b2c7",
+      "fix_commit_shas": [
+        "b6d36fde53a429adcf5bc3f3f3740c4eed2d6f4c",
+        "81948079f0ac8cfa3e5399fac04ca7fa1c88c93d"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "Ingesting OKF links as okf_link edges in internal/ingest/repo.go breaks internal/search/doc_graph.go, which only recognizes cites_path as a local repo-relative path edge kind.",
+          "severity": "High",
+          "category": "bug",
+          "file": "internal/ingest/repo.go",
+          "cross_file": true
+        },
+        {
+          "comment": "Incremental file skip checks in internal/ingest/repo.go omit bundle context, leaving already-indexed concepts with stale bundle metadata when an ancestor bundle index is added or removed.",
+          "severity": "Medium",
+          "category": "data",
+          "file": "internal/ingest/repo.go",
+          "cross_file": false
+        },
+        {
+          "comment": "Extracting citations only from frontmatter-stripped chunkText drops external arXiv/DOI citations declared solely in frontmatter sources[].resource.",
+          "severity": "Medium",
+          "category": "data",
+          "file": "internal/ingest/repo.go",
+          "cross_file": true
+        }
+      ],
+      "memory_rules": [
+        {
+          "rule_id": "mem_active_04_config_defaults",
+          "kind": "invariant",
+          "title": "Config schema defaults remain backward-compatible for unconfigured repos",
+          "body": "Any new ingest or indexing options added to Config must default cleanly in DefaultConfig so existing repos sync without requiring new TOML fields.",
+          "linked_paths": [
+            "internal/config/config.go"
+          ],
+          "linked_symbols": [
+            "Config",
+            "DefaultConfig"
+          ],
+          "linked_commit_sha": "59d8bf5cf9c167df503a5051d494cbbd704bb96b",
+          "stale_expected": false
+        },
+        {
+          "rule_id": "mem_stale_04_sync_no_contract_edges",
+          "kind": "decision",
+          "title": "Outdated rule: SyncRepo must not emit cross-file contract edges",
+          "body": "Legacy convention: SyncRepo only extracts symbol definitions and doc caption outlines; HTTP route/client contract edges must not be persisted during SyncRepo.",
+          "linked_paths": [
+            "internal/ingest/repo.go"
+          ],
+          "linked_symbols": [
+            "SyncRepo",
+            "RepoSyncOptions"
+          ],
+          "linked_commit_sha": "74ab6d88d6abdea42da76c9b2696a5b4c711dfcc",
+          "expected_changed_paths": [
+            "internal/ingest/repo.go"
+          ],
+          "stale_expected": true
+        }
+      ]
+    },
+    {
+      "task_id": "mem_drift__treedb-repo-mcp__393",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 393,
+      "pr_title": "feat(mcp): parallelize batch phrase/symbol/code search and add heterogeneous batch_query tool",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/393",
+      "base_sha": "e6a238fc146c483b8c3b4bc95b0c407d5b5faf40",
+      "head_sha": "aad80106d6ea619ddcbf0152ac599f0f02e32548",
+      "fix_commit_shas": [
+        "6a546a5d8d6512558017482147025f6f93d06f62"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "In internal/search/search.go, merging parallel batch search_code sub-query results fails to re-enforce max_chunks_per_file across combined hits in compact/passage/chunk modes.",
+          "severity": "Medium",
+          "category": "bug",
+          "file": "internal/search/search.go",
+          "cross_file": false
+        },
+        {
+          "comment": "In internal/mcpserver/batch_query.go, search_traces metadata omits acceptsRepo=true so top-level batch repo defaults are not inherited by search_traces sub-queries.",
+          "severity": "Medium",
+          "category": "api",
+          "file": "internal/mcpserver/batch_query.go",
+          "cross_file": true
+        }
+      ],
+      "memory_rules": [
+        {
+          "rule_id": "mem_active_05_json_policy_batch",
+          "kind": "invariant",
+          "title": "Batch MCP handlers must decode with jsonparser and encode with internal/jsoncodec",
+          "body": "Do not introduce encoding/json calls in batch_query or search handlers; follow internal/jsoncodec exclusively.",
+          "linked_paths": [
+            "internal/jsoncodec/json_policy_test.go"
+          ],
+          "linked_symbols": [
+            "TestEnforceJSONPolicyAST"
+          ],
+          "linked_commit_sha": "e6a238fc146c483b8c3b4bc95b0c407d5b5faf40",
+          "stale_expected": false
+        },
+        {
+          "rule_id": "mem_stale_05_search_no_doc_citations",
+          "kind": "decision",
+          "title": "Outdated rule: search engine has no native document citation graph",
+          "body": "Legacy convention: internal/search/search.go only serves lexical/vector code hits and caption anchors; cross-document citation graph queries are intentionally unsupported.",
+          "linked_paths": [
+            "internal/search/search.go"
+          ],
+          "linked_symbols": [
+            "CodeOptions",
+            "UnifiedOptions"
+          ],
+          "linked_commit_sha": "93992ffa28ef44fec49d0a966fd3810b6dc82812",
+          "expected_changed_paths": [
+            "internal/search/search.go"
+          ],
+          "stale_expected": true
+        }
+      ]
+    },
+    {
+      "task_id": "mem_drift__treedb-repo-mcp__414",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 414,
+      "pr_title": "fix(telemetry): use nearest-rank ceiling percentile so p95 >= p50",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/414",
+      "base_sha": "7729cbffe248c0f967092ee0f8c3bd227dee2c39",
+      "head_sha": "16e3b78379f69d2ac80867161f6425b476bd42e7",
+      "changed_lines": 259,
+      "is_clean": true,
+      "golden_comments": [],
+      "memory_rules": [
+        {
+          "rule_id": "mem_active_06_jsoncodec_telemetry",
+          "kind": "invariant",
+          "title": "Telemetry JSON payloads must use internal/jsoncodec",
+          "body": "All telemetry response marshaling in internal/telemetry must route through internal/jsoncodec.Marshal or MarshalIndent.",
+          "linked_paths": [
+            "internal/jsoncodec/encode.go"
+          ],
+          "linked_symbols": [
+            "Marshal",
+            "MarshalIndent"
+          ],
+          "linked_commit_sha": "7729cbffe248c0f967092ee0f8c3bd227dee2c39",
+          "stale_expected": false
+        },
+        {
+          "rule_id": "mem_stale_06_telemetry_flat_turn_summary",
+          "kind": "decision",
+          "title": "Outdated rule: TurnRecord only stores flat summary text without lane or work_summary",
+          "body": "Legacy convention: TurnInput and TurnRecord in internal/telemetry/control_store.go must not add structured lane, current_work, or work_summary fields.",
+          "linked_paths": [
+            "internal/telemetry/control_store.go"
+          ],
+          "linked_symbols": [
+            "TurnInput",
+            "TurnRecord"
+          ],
+          "linked_commit_sha": "c90637e49e47fa2e0b7b2d9e33d68f890314c7a5",
+          "expected_changed_paths": [
+            "internal/telemetry/control_store.go"
+          ],
+          "stale_expected": true
+        }
+      ]
+    },
+    {
+      "task_id": "mem_drift__treedb-repo-mcp__387",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 387,
+      "pr_title": "fix(crypto): eliminate first-persist TOCTOU race in KeyStore.refreshIfStale",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/387",
+      "base_sha": "ac544999ec64f37bcc5e60efb290904571634b6d",
+      "head_sha": "2e4ccab015be80c821a16bab7e894dcc42dd2bf3",
+      "changed_lines": 124,
+      "is_clean": true,
+      "golden_comments": [],
+      "memory_rules": [
+        {
+          "rule_id": "mem_active_07_config_pure_go",
+          "kind": "invariant",
+          "title": "Keep configuration and crypto layers pure-Go with zero external C dependencies",
+          "body": "Configuration and encryption layers must remain 100% pure-Go compatible with CGO_ENABLED=0 builds.",
+          "linked_paths": [
+            "internal/config/config.go"
+          ],
+          "linked_symbols": [
+            "DefaultConfig"
+          ],
+          "linked_commit_sha": "ac544999ec64f37bcc5e60efb290904571634b6d",
+          "stale_expected": false
+        }
+      ]
+    },
+    {
+      "task_id": "mem_drift__treedb-repo-mcp__368",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 368,
+      "pr_title": "fix(store): self-heal unpublished tails and canonical unknown segments in gcColumnAssets",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/368",
+      "base_sha": "c90637e49e47fa2e0b7b2d9e33d68f890314c7a5",
+      "head_sha": "eabd2d7dd794382335472cb19d7d7c2047cbaffd",
+      "changed_lines": 413,
+      "is_clean": true,
+      "golden_comments": [],
+      "memory_rules": [
+        {
+          "rule_id": "mem_active_08_store_json_policy",
+          "kind": "invariant",
+          "title": "Store package must obey repository JSON codec policy",
+          "body": "internal/store non-test files must not import stdlib encoding/json; persist metadata via TreeDB collections and internal/jsoncodec.",
+          "linked_paths": [
+            "internal/jsoncodec/json_policy_test.go"
+          ],
+          "linked_symbols": [
+            "TestEnforceJSONPolicyAST"
+          ],
+          "linked_commit_sha": "c90637e49e47fa2e0b7b2d9e33d68f890314c7a5",
+          "stale_expected": false
+        }
+      ]
+    },
+    {
+      "task_id": "mem_drift__treedb-repo-mcp__365",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 365,
+      "pr_title": "feat(daemon,traces,telemetry): wire automatic MultiDaemon column-part & text-index maintenance",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/365",
+      "base_sha": "c958200acd357b22189690b7904110b9c4449d29",
+      "head_sha": "8f59f3239adc92ce8aef25dd76b0b33958d8ee7e",
+      "changed_lines": 522,
+      "is_clean": true,
+      "golden_comments": [],
+      "memory_rules": [
+        {
+          "rule_id": "mem_active_09_registry_roundtrip",
+          "kind": "invariant",
+          "title": "Registry config must preserve repo settings across save/load cycles",
+          "body": "MultiDaemon startup and maintenance hooks must not mutate or drop persisted Registry repo entries on reload.",
+          "linked_paths": [
+            "internal/config/registry.go"
+          ],
+          "linked_symbols": [
+            "Registry"
+          ],
+          "linked_commit_sha": "c958200acd357b22189690b7904110b9c4449d29",
+          "stale_expected": false
+        }
+      ]
+    },
+    {
+      "task_id": "mem_drift__treedb-repo-mcp__361",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 361,
+      "pr_title": "test(telemetry): deterministically exercise fallback-only leaf reclamation",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/361",
+      "base_sha": "4ab7172a891f030ecebc618d49e5dcddd620969b",
+      "head_sha": "a85500f6a3601d24e48bf2a0d330fccd0c916102",
+      "changed_lines": 96,
+      "is_clean": true,
+      "golden_comments": [],
+      "memory_rules": [
+        {
+          "rule_id": "mem_active_10_jsoncodec_stable",
+          "kind": "invariant",
+          "title": "ControlStore telemetry records serialize through internal/jsoncodec",
+          "body": "Keep production JSON encoding routed through internal/jsoncodec.Marshal while tests may use stdlib encoding/json strictly as a test oracle.",
+          "linked_paths": [
+            "internal/jsoncodec/encode.go"
+          ],
+          "linked_symbols": [
+            "Marshal"
+          ],
+          "linked_commit_sha": "4ab7172a891f030ecebc618d49e5dcddd620969b",
+          "stale_expected": false
+        }
+      ]
+    },
+    {
+      "task_id": "mem_drift__treedb__91",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 91,
+      "pr_title": "perf(query): fix radix L2 string/4G regressions, restore local pre-agg cutoff, wire PreFilterGranule, and optimize writeRadixRec5U64 (#87)",
+      "pr_url": "https://github.com/tree-db/treedb/pull/91",
+      "base_sha": "d7108dbe95553e36624d8bee5f2466f86e46b7ca",
+      "head_sha": "c7ed677eff353dd9438a6ef134a7d125c332c94d",
+      "fix_commit_shas": [
+        "19157ea8ac91cf3bcc70ce83f852e0ecbe385fdf",
+        "e7827b2dea00645fa399c60b6b00fd884a80f7f0"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "In query/exec_columnar_radix_groupby.go, buildActiveDictPredLUTs overwrites ws.lutScratch when combining reordered same-column dict predicates, silently dropping a filter conjunct.",
+          "severity": "Critical",
+          "category": "data",
+          "file": "query/exec_columnar_radix_groupby.go",
+          "cross_file": false
+        },
+        {
+          "comment": "In query/exec_columnar_radix_groupby.go, radixPhase1Worker.release returns w.zcMeta to radixPhase1ZeroCopyPool before clearing w.rec5Cursors, causing a concurrent use-after-put data race.",
+          "severity": "Critical",
+          "category": "concurrency",
+          "file": "query/exec_columnar_radix_groupby.go",
+          "cross_file": false
+        }
+      ],
+      "memory_rules": [
+        {
+          "rule_id": "mem_active_11_wal_group_commit",
+          "kind": "invariant",
+          "title": "Public CommandWAL group-commit ordering must preserve durability boundaries",
+          "body": "Query executor optimizations must remain read-only over immutable snapshots and never bypass public CommandWAL publication or durability invariants.",
+          "linked_paths": [
+            "engine/kv/command_wal_group_commit.go"
+          ],
+          "linked_symbols": [
+            "publicCommandWALGroupCommit",
+            "publicCommandWALPublication"
+          ],
+          "linked_commit_sha": "d7108dbe95553e36624d8bee5f2466f86e46b7ca",
+          "stale_expected": false
+        },
+        {
+          "rule_id": "mem_stale_07_radix_no_adaptive_phase2",
+          "kind": "decision",
+          "title": "Outdated rule: radix GROUP BY must use single-pass Phase-2 without L2 sub-partitioning",
+          "body": "Legacy convention: query/exec_columnar_radix_groupby.go uses a single fixed-stride Phase-2 pass and must never introduce adaptive Phase-2 L2 sub-partitioning.",
+          "linked_paths": [
+            "query/exec_columnar_radix_groupby.go"
+          ],
+          "linked_symbols": [
+            "radixGroupByPlan",
+            "radixKeyShape"
+          ],
+          "linked_commit_sha": "4797a207e71938eb279ad2f2c76cc2e51be6fd17",
+          "expected_changed_paths": [
+            "query/exec_columnar_radix_groupby.go"
+          ],
+          "stale_expected": true
+        }
+      ]
+    },
+    {
+      "task_id": "mem_drift__treedb__85",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 85,
+      "pr_title": "perf(collections,query): always-true zone predicate elimination and PreFilterGranule wiring (#79)",
+      "pr_url": "https://github.com/tree-db/treedb/pull/85",
+      "base_sha": "4797a207e71938eb279ad2f2c76cc2e51be6fd17",
+      "head_sha": "03acbd71fdf7d464a76139e5553d83abda1d8fc1",
+      "fix_commit_shas": [
+        "2fccb4bde53f5fde77f2e4f513c7fbc8fd8b5083"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "In query/exec_columnar.go, consumeCachedActiveLUTs reuses granule-level ws.order on part-level fallback batches without checking whether omitted predicates are always-true for the combined batch, returning rows that violate omitted predicates.",
+          "severity": "Critical",
+          "category": "data",
+          "file": "query/exec_columnar.go",
+          "cross_file": true
+        }
+      ],
+      "memory_rules": [
+        {
+          "rule_id": "mem_active_12_bg_vacuum_worker",
+          "kind": "invariant",
+          "title": "Background index vacuum runs asynchronously without blocking read snapshots",
+          "body": "Columnar scan paths read immutable snapshots safely alongside bgIndexVacuumWorker without acquiring vacuum maintenance locks.",
+          "linked_paths": [
+            "engine/kv/bg_vacuum.go"
+          ],
+          "linked_symbols": [
+            "bgIndexVacuumWorker",
+            "normalizeBGIndexVacuumConfig"
+          ],
+          "linked_commit_sha": "4797a207e71938eb279ad2f2c76cc2e51be6fd17",
+          "stale_expected": false
+        },
+        {
+          "rule_id": "mem_stale_08_columnar_no_dict_eval_l2",
+          "kind": "decision",
+          "title": "Outdated rule: columnar GROUP BY forbids 2-phase L2-partitioned dict-eval paths",
+          "body": "Legacy convention: execColumnarScan in query/exec_columnar.go must decode dictionary strings directly into row buffers and avoid 2-phase L2-partitioned dict-eval GROUP BY dispatch.",
+          "linked_paths": [
+            "query/exec_columnar.go"
+          ],
+          "linked_symbols": [
+            "execColumnarScan",
+            "extractColumnarZonePredicates"
+          ],
+          "linked_commit_sha": "1ec1310c92bacc084dc81fc265194dd33d00d8a4",
+          "expected_changed_paths": [
+            "query/exec_columnar.go"
+          ],
+          "stale_expected": true
+        }
+      ]
+    },
+    {
+      "task_id": "mem_drift__treedb__63",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 63,
+      "pr_title": "perf(collections,typedcolumn): lazy ValidUTF8, opt-in ZeroCopyGranules scan, and dict cache thrash guard",
+      "pr_url": "https://github.com/tree-db/treedb/pull/63",
+      "base_sha": "e3e924b0e65eceb5e08257060157fc1c9dbdfeff",
+      "head_sha": "ec1fcd14dbc6ab4f21239e24245e18727c2c7138",
+      "fix_commit_shas": [
+        "6b1e203ecc23784f22ca25f99a2f9ce01e2522be"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "In collections/column_block_cache.go, per-column dictionary usage accounting runs after unlocking target.mu, allowing concurrent eviction to lose its decrement and leave phantom resident bytes that trigger the thrash guard.",
+          "severity": "High",
+          "category": "concurrency",
+          "file": "collections/column_block_cache.go",
+          "cross_file": false
+        }
+      ],
+      "memory_rules": [
+        {
+          "rule_id": "mem_active_13_bg_storage_maintain",
+          "kind": "invariant",
+          "title": "Storage maintenance debt assessment uses saturating int64 arithmetic",
+          "body": "Background storage maintenance workers track write-byte debt with saturating arithmetic so overflow cannot wrap maintenance bands.",
+          "linked_paths": [
+            "engine/kv/bg_storage_maintain.go"
+          ],
+          "linked_symbols": [
+            "bgStorageMaintainWorker",
+            "saturatingAddInt64"
+          ],
+          "linked_commit_sha": "e3e924b0e65eceb5e08257060157fc1c9dbdfeff",
+          "stale_expected": false
+        }
+      ]
+    },
+    {
+      "task_id": "mem_drift__treedb__100",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 100,
+      "pr_title": "perf(caching): smooth cold-start fast Batch Write backpressure",
+      "pr_url": "https://github.com/tree-db/treedb/pull/100",
+      "base_sha": "6d7945fa53e2f90230e9e713a80dca491dab4a8b",
+      "head_sha": "c2b8fe5bf86fe8b4f844018edb07390cb642bf09",
+      "changed_lines": 510,
+      "is_clean": true,
+      "golden_comments": [],
+      "memory_rules": [
+        {
+          "rule_id": "mem_active_14_bg_vacuum_config",
+          "kind": "invariant",
+          "title": "Background vacuum config normalization guards zero/negative intervals",
+          "body": "Always normalize background index vacuum intervals via normalizeBGIndexVacuumConfig rather than reading raw user option fields.",
+          "linked_paths": [
+            "engine/kv/bg_vacuum.go"
+          ],
+          "linked_symbols": [
+            "bgIndexVacuumConfig",
+            "normalizeBGIndexVacuumConfig"
+          ],
+          "linked_commit_sha": "6d7945fa53e2f90230e9e713a80dca491dab4a8b",
+          "stale_expected": false
+        },
+        {
+          "rule_id": "mem_stale_09_caching_on_lock_block_prep",
+          "kind": "decision",
+          "title": "Outdated rule: caching DB must prepare native-root value-log blocks strictly under write lock",
+          "body": "Legacy convention: engine/caching/db.go must perform all native-root value-log block preparation while holding the main caching write mutex; off-lock block preparation is disallowed.",
+          "linked_paths": [
+            "engine/caching/db.go"
+          ],
+          "linked_symbols": [
+            "backendValueLogReadBarrierOwners",
+            "autoCheckpointBytesHookBox"
+          ],
+          "linked_commit_sha": "6019663030bc57907ae8b38e76aeb6b9cb57a5e3",
+          "expected_changed_paths": [
+            "engine/caching/db.go"
+          ],
+          "stale_expected": true
+        }
+      ]
+    },
+    {
+      "task_id": "mem_drift__treedb__92",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 92,
+      "pr_title": "perf(collections): lazily cache pointer-free XXH3 dict hashes and expose PopulateDictHashes (#88)",
+      "pr_url": "https://github.com/tree-db/treedb/pull/92",
+      "base_sha": "d7108dbe95553e36624d8bee5f2466f86e46b7ca",
+      "head_sha": "68ace48ebb83e80c4b47ed655feb8a8e98e394af",
+      "changed_lines": 1455,
+      "is_clean": true,
+      "golden_comments": [],
+      "memory_rules": [
+        {
+          "rule_id": "mem_active_15_wal_publication",
+          "kind": "invariant",
+          "title": "CommandWAL registration happens strictly before public commit return",
+          "body": "Durable writes must complete appendAndRegisterPublicCommandWAL before returning success to callers.",
+          "linked_paths": [
+            "engine/kv/command_wal_group_commit.go"
+          ],
+          "linked_symbols": [
+            "appendAndRegisterPublicCommandWAL",
+            "registerPublicCommandWAL"
+          ],
+          "linked_commit_sha": "d7108dbe95553e36624d8bee5f2466f86e46b7ca",
+          "stale_expected": false
+        },
+        {
+          "rule_id": "mem_stale_10_adapter_no_always_true_zone_elim",
+          "kind": "decision",
+          "title": "Outdated rule: typed_column_adapter must evaluate every zone predicate per row without always-true elimination",
+          "body": "Legacy convention: collections/typed_column_adapter.go must not track AlwaysTrueZoneMask or eliminate always-true zone predicates during PreFilterGranule.",
+          "linked_paths": [
+            "collections/typed_column_adapter.go"
+          ],
+          "linked_symbols": [
+            "preparedTypedBatchHasZSTDGranule",
+            "columnStoreValueTypeIsPackedUintVector"
+          ],
+          "linked_commit_sha": "c4826ca58fb286a6d4f3d5b7b27e96dbff9544d5",
+          "expected_changed_paths": [
+            "collections/typed_column_adapter.go"
+          ],
+          "stale_expected": true
+        }
+      ]
+    }
+  ]
+}
