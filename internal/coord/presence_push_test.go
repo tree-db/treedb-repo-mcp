@@ -1207,3 +1207,23 @@ func TestCurrentAgentsKeepsQuietSubscriberWork(t *testing.T) {
 		t.Fatalf("quiet agent lost its work: %+v", rows)
 	}
 }
+
+func TestCurrentAgentsSearchesOldCanonicalAlias(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+	now := time.Now()
+	svc.nowFn = func() time.Time { return now }
+	ctx := context.Background()
+	for _, agent := range []string{"reviewer", "agy-90dbc0c1"} {
+		now = now.Add(400 * time.Second)
+		_, err := svc.TouchPresence(ctx, TouchPresenceInput{AgentID: agent, SessionID: "90dbc0c1-abcd", Repo: "example/repo", Status: "working", CurrentWork: "Review code"})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, _ := svc.CurrentAgents(ctx, "", "reviewer", 10)
+	if len(rows) != 1 || rows[0].AgentID != "agy-90dbc0c1" {
+		t.Fatalf("missing alias match: %+v", rows)
+	}
+}

@@ -140,6 +140,34 @@ type ExternalSessionHint struct {
 	MCPCallCount int
 }
 
+// Search older names only on an explicit query miss. Never merge an old
+// alias's task or terminal state into the current session.
+func (s *Service) currentAliasMatches(sessionID, query string, repoKeys []string) bool {
+	if !isCanonicalSessionID(sessionID) {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.presenceCol == nil {
+		return false
+	}
+	_, aliases := s.resolveSessionIdentityLocked("", sessionID)
+	for alias := range aliases {
+		if !strings.Contains(alias, query) {
+			continue
+		}
+		if len(repoKeys) == 0 {
+			return true
+		}
+		for _, rec := range s.loadPresenceByIDsLocked([][]byte{[]byte(alias)}) {
+			if s.repoMatchesKeys(rec.Repo, repoKeys) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // CurrentAgents uses the same activity cutoff and identity rules as the full
 // roster. Live connections and leases are merged even outside the cutoff.
 func (s *Service) CurrentAgents(ctx context.Context, repo, query string, limit int) ([]AgentSummary, AgentListSummary) {
@@ -3280,7 +3308,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		}
 		if qLow != "" {
 			hay := strings.ToLower(a.AgentID + " " + strings.Join(a.AliasIDs, " ") + " " + a.Host + " " + a.Repo + " " + a.TaskRef + " " + a.Branch + " " + a.Summary + " " + a.Lane + " " + a.CurrentWork + " " + a.WorkSummary + " " + strings.Join(a.NextSteps, " ") + " " + a.Client + " " + a.Model + " " + a.LastTool + " " + a.SubagentRole + " " + a.ParentAgentID)
-			if !strings.Contains(hay, qLow) {
+			if !strings.Contains(hay, qLow) && !(opts.PresenceOnly && s.currentAliasMatches(a.SessionID, qLow, repoKeys)) {
 				continue
 			}
 		}
