@@ -12,6 +12,7 @@ try {
   const agents = [
     ...Array.from({length:6},(_,i)=>({agent_id:'quiet'+i,repo:'org/big',status:'idle',push_connected:true})),
     {agent_id:'reader',status:'working',current_work:'Waiting on compute_lease cwait_0123 for PR #4',repo:'org/tree'},
+    {agent_id:'retry',status:'working',current_work:'Waiting to retry CI',repo:'org/retry'},
     {agent_id:'writer',status:'working',current_work:'Reviewing <img src=x> code',repo:'org/core'},
     {agent_id:'observer',status:'done',push_connected:true,summary:'Finished old task',repo:'org/core'},
     {agent_id:'builder',status:'blocked',current_work:'Needs samples',repo:'org/core'},
@@ -59,6 +60,18 @@ try {
   await page.locator('[data-state=""]').click();
   await page.locator('[data-project=""]').click();
   assert.equal(await page.locator('#work img').count(),0);
+  assert.equal(await page.locator('[data-state="Waiting"] b').innerText(),'2');
+  const removeWhileFocused = async (selector, match, fallback) => {
+    await page.locator(selector).first().focus();
+    for (let i=agents.length-1;i>=0;i--) if (match(agents[i])) agents.splice(i,1);
+    await page.evaluate(()=>document.getElementById('reload').click());
+    await page.waitForSelector(selector,{state:'detached',timeout:4000});
+    assert.ok(await page.locator(fallback).evaluate(el=>el===document.activeElement),selector);
+  };
+  await removeWhileFocused('[data-state="Blocked"]',a=>a.agent_id==='builder','[data-state=""]');
+  await removeWhileFocused('[data-project="org/retry"]',a=>a.agent_id==='retry','[data-project=""]');
+  await removeWhileFocused('[data-presence="org/big"]',a=>a.repo==='org/big','#search');
+  await removeWhileFocused('summary:has-text("Reviewing")',a=>a.agent_id==='writer','#search');
   await page.locator('[data-project="org/tree"]').click();
   await page.locator('summary').focus();
   await page.keyboard.press('Enter');
@@ -110,6 +123,13 @@ try {
   assert.equal(reports.at(-1),'?status=done&limit=101&window=7d');
   await page.locator('#now').click();
   await page.getByText('No active agents.').waitFor();
+  const operations = await browser.newPage();
+  await operations.route('**/*', route=>new URL(route.request().url()).pathname.startsWith('/dashboard')
+    ? route.fulfill({path:dir+'dashboard.html',contentType:'text/html'})
+    : route.fulfill({json:{}}));
+  await operations.goto('http://localhost/dashboard?repo=org/tree#fleet');
+  await operations.locator('#clearScopeBtn').click({timeout:4000});
+  assert.equal(operations.url(),'http://localhost/dashboard/operations#fleet');
   assert.deepEqual(errors,[]);
 } finally {
   await browser.close();

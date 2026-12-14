@@ -34,7 +34,7 @@ function present(agent) {
   let state = 'Present';
   if (terminal) state = 'Present';
   else if (status === 'blocked' || agent.activity_state === 'blocked') state = 'Blocked';
-  else if (/\b(?:waiting (?:for|on)|awaiting|queued for)\b/i.test(text)) state = 'Waiting';
+  else if (/\b(?:waiting (?:for|on|to)|awaiting|queued for)\b/i.test(text)) state = 'Waiting';
   else if (current_work || (status === 'working' && text)) state = 'Working';
   const title = terminal ? 'Last status: '+status : text || 'No task reported';
   const project = agent.repo || 'Unassigned';
@@ -162,7 +162,8 @@ function render() {
   const groups = new Map();
   const results = data.rows.filter(row => row.searchable.includes(query));
   const stateButtons = [];
-  const focusedState = document.activeElement.dataset.state;
+  const focused = document.activeElement;
+  const focusedState = focused.dataset.state;
   const states = recent ? ['','Measured',...new Set(data.rows.map(r=>r.subsystem))] : ['','Working','Waiting','Blocked','Present'];
   for (const state of states) {
     const label = recent ? (state==='Measured' ? 'With measurements' : state || 'All reports')
@@ -177,7 +178,6 @@ function render() {
     stateButtons.push(btn);
   }
   $('states').replaceChildren(...stateButtons);
-  if (focusedState!==undefined) stateButtons.find(b=>b.dataset.state===focusedState)?.focus({preventScroll:true});
   const matches = results.filter(r=>stateMatches(r,stateFilter));
   for (const row of matches) {
     if (!groups.has(row.project)) groups.set(row.project, []);
@@ -191,7 +191,6 @@ function render() {
     }
     return y.length-x.length || a.localeCompare(b);
   });
-  const focused = document.activeElement;
   const focusKey = focused.closest('details')?.dataset.key;
   const expanded = new Set([...work.querySelectorAll('details[open]')].map(d=>d.dataset.key));
   const buttons = new Map([['',matches.length], ...sorted.map(([key,rows])=>[key,rows.length])]);
@@ -262,9 +261,14 @@ function render() {
     content.push(element('p','empty',query || selected ? 'No matches. Try another project or search.' : recent ? 'No completed work reported in this period.' : 'No active agents.'));
   }
   work.replaceChildren(...content);
-  if (focused.dataset.project !== undefined) list.find(b=>b.dataset.project===focused.dataset.project)?.focus({preventScroll:true});
-  if (focused.dataset.presence) content.find(b=>b.dataset.presence===focused.dataset.presence)?.focus({preventScroll:true});
-  if (focusKey) content.find(d=>d.dataset.key===focusKey)?.querySelector('summary')?.focus({preventScroll:true});
+  // A poll can remove the focused filter or agent. Keep keyboard users
+  // within the same filter group or return them to the work search.
+  let next;
+  if (focusedState!==undefined) next = stateButtons.find(b=>b.dataset.state===focusedState) || stateButtons[0];
+  else if (focused.dataset.project!==undefined) next = list.find(b=>b.dataset.project===focused.dataset.project) || list[0];
+  else if (focused.dataset.presence) next = content.find(b=>b.dataset.presence===focused.dataset.presence) || search;
+  else if (focusKey) next = content.find(d=>d.dataset.key===focusKey)?.querySelector('summary') || search;
+  next?.focus({preventScroll:true});
 }
 
 function drillDown(project, subsystem) {
