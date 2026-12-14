@@ -83,6 +83,10 @@ func (h *Handler) handleListAgents(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
+	if q.Get("view") == "now" {
+		h.writeCurrentAgents(w, r, now, repo, query, limit)
+		return
+	}
 	_, winDur := parseWindowParam(q.Get("window"))
 	if raw := strings.TrimSpace(q.Get("since_minutes")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
@@ -322,4 +326,48 @@ func (h *Handler) handleMessageWait(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// Project only current work. Do not expose historical work, prompts, resume
+// commands or zero-valued counters for enrichment we deliberately skipped.
+type currentAgent struct {
+	AgentID     string `json:"agent_id"`
+	Repo        string `json:"repo,omitempty"`
+	Branch      string `json:"branch,omitempty"`
+	TaskRef     string `json:"task_ref,omitempty"`
+	Host        string `json:"host,omitempty"`
+	Model       string `json:"model,omitempty"`
+	Parent      string `json:"parent_agent_id,omitempty"`
+	Status      string `json:"status"`
+	Activity    string `json:"activity_state"`
+	Lane        string `json:"lane,omitempty"`
+	CurrentWork string `json:"current_work,omitempty"`
+	Summary     string `json:"summary,omitempty"`
+	LastSeen    int64  `json:"last_seen_at"`
+	Connected   bool   `json:"push_connected"`
+	Leases      int    `json:"active_lease_count"`
+}
+
+func (h *Handler) writeCurrentAgents(w http.ResponseWriter, r *http.Request, now time.Time, repo, query string, limit int) {
+	svc := h.coordService()
+	if svc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Agent presence unavailable"})
+		return
+	}
+	agents, summary := svc.CurrentAgents(r.Context(), repo, query, limit)
+	rows := make([]currentAgent, 0, len(agents))
+	for _, a := range agents {
+		rows = append(rows, currentAgent{
+			AgentID: a.AgentID, Repo: a.Repo, Branch: a.Branch, TaskRef: a.TaskRef,
+			Host: a.Host, Model: a.Model, Parent: a.ParentAgentID,
+			Status: a.Status, Activity: a.ActivityState, Lane: a.Lane,
+			CurrentWork: a.CurrentWork, Summary: a.Summary, LastSeen: a.LastSeenAt,
+			Connected: a.PushConnected, Leases: a.ActiveLeaseCount,
+		})
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"generated_at": now.Format(time.RFC3339), "agents": rows,
+		"active_before_search": summary.ActiveTotalCount, "limit": limit,
+	})
 }

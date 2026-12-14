@@ -675,3 +675,35 @@ func TestMessageStreamConnectedCursorReconnectReplay(t *testing.T) {
 		t.Fatalf("expected reconnect with Last-Event-ID=%q to replay only %q, got %+v (old=%q)", cursor, newMsg.ID, got, oldMsg.ID)
 	}
 }
+
+func TestNowView(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+	for _, s := range []string{"working", "done"} {
+		r := httptest.NewRecorder()
+		h.ServeHTTP(r, httptest.NewRequest("POST", "/api/agents/heartbeat", strings.NewReader(`{"agent_id":"agent-`+s+`","status":"`+s+`","current_work":"Review queries"}`)))
+		if r.Code != 200 {
+			t.Fatal(r.Body.String())
+		}
+	}
+	for _, tc := range []struct {
+		path string
+		want int
+	}{{"/api/agents?view=now", 1}, {"/api/agents", 2}} {
+		r := httptest.NewRecorder()
+		h.ServeHTTP(r, httptest.NewRequest("GET", tc.path, nil))
+		var data struct{ Agents []map[string]any }
+		if err := json.Unmarshal(r.Body.Bytes(), &data); err != nil || len(data.Agents) != tc.want {
+			t.Fatalf("%s: %v %s", tc.path, err, r.Body.String())
+		}
+		_, mail := data.Agents[0]["unread_count"]
+		if mail != (tc.want == 2) || data.Agents[0]["agent_id"] != "agent-working" {
+			t.Fatalf("%s: %s", tc.path, r.Body.String())
+		}
+	}
+	r := httptest.NewRecorder()
+	h.ServeHTTP(r, httptest.NewRequest("GET", "/api/dashboard?compact=1&memory=skip", nil))
+	if r.Code != 200 || !strings.Contains(r.Body.String(), `"memory_summary":null`) {
+		t.Fatal(r.Body.String())
+	}
+}

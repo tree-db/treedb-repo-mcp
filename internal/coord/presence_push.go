@@ -140,8 +140,48 @@ type ExternalSessionHint struct {
 	MCPCallCount int
 }
 
+// Search older names only on an explicit query miss. Never merge an old
+// alias's task or terminal state into the current session.
+func (s *Service) currentAliasMatches(sessionID, query string, repoKeys []string) bool {
+	if !isCanonicalSessionID(sessionID) {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.presenceCol == nil {
+		return false
+	}
+	_, aliases := s.resolveSessionIdentityLocked("", sessionID)
+	for alias := range aliases {
+		if !strings.Contains(alias, query) {
+			continue
+		}
+		if len(repoKeys) == 0 {
+			return true
+		}
+		for _, rec := range s.loadPresenceByIDsLocked([][]byte{[]byte(alias)}) {
+			if s.repoMatchesKeys(rec.Repo, repoKeys) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// CurrentAgents uses the same activity cutoff and identity rules as the full
+// roster. Live connections and leases are merged even outside the cutoff.
+func (s *Service) CurrentAgents(ctx context.Context, repo, query string, limit int) ([]AgentSummary, AgentListSummary) {
+	return s.ListActiveAgents(ctx, ActiveAgentsOptions{
+		Repo: repo, Query: query, Limit: limit, State: "active_only",
+		SinceUnix:    s.now().Unix() - activeThresholdSec,
+		PresenceOnly: true, IncludeSubagentChildren: "none",
+	})
+}
+
 // ActiveAgentsOptions configures unified active-agent discovery.
 type ActiveAgentsOptions struct {
+	// PresenceOnly skips mailbox enrichment and opportunistic maintenance on the hot polling path.
+	PresenceOnly            bool
 	Repo                    string
 	State                   string // "" / "all" | "online" | "active" | "push_ready" | "idle" | "stale"
 	Query                   string
@@ -2652,10 +2692,31 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 	}
 
 	// Lazy automatic expiry + duplicate cleanup for dead presence rows (at most once every 10 minutes).
-	if !s.readOnly {
+	if !s.readOnly && !opts.PresenceOnly {
 		lastPrune := s.presence.lastAutoPrune.Load()
 		if nowUnix-lastPrune >= autoPruneIntervalSec && s.presence.lastAutoPrune.CompareAndSwap(lastPrune, nowUnix) {
 			_, _ = s.PruneStalePresence(ctx, presenceExpirySec, true)
+		}
+	}
+
+	liveSnaps := s.broker.Snapshot()
+	openLeases := s.ListLeases(ctx, LeaseFilter{
+		Repo:   opts.Repo,
+		Status: "open",
+		Limit:  200,
+	})
+
+	// Live subscriptions and leases can outlast a heartbeat. Fetch only the
+	// missing identities by primary key to preserve task and session metadata.
+	liveIDs := map[string]bool{}
+	if opts.PresenceOnly {
+		for _, snap := range liveSnaps {
+			liveIDs[strings.ToLower(snap.AgentID)] = true
+		}
+		for _, lease := range openLeases {
+			if lease.State == "active" {
+				liveIDs[strings.ToLower(lease.HolderAgentID)] = true
+			}
 		}
 	}
 
@@ -2705,6 +2766,20 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 				}
 				return nil
 			})
+		}
+		if len(liveIDs) > 0 {
+			for _, rec := range presRecords {
+				delete(liveIDs, strings.ToLower(rec.AgentID))
+			}
+			ids := make([][]byte, 0, len(liveIDs))
+			for id := range liveIDs {
+				ids = append(ids, []byte(id))
+			}
+			for _, rec := range s.loadPresenceByIDsLocked(ids) {
+				if len(repoKeys) == 0 || s.repoMatchesKeys(rec.Repo, repoKeys) {
+					presRecords = append(presRecords, rec)
+				}
+			}
 		}
 	}
 	s.mu.RUnlock()
@@ -2869,7 +2944,6 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 	s.presence.cacheMu.Unlock()
 
 	// 2. Merge live push subscriptions (always online even if never called register_turn).
-	liveSnaps := s.broker.Snapshot()
 	for _, snap := range liveSnaps {
 		if len(repoKeys) > 0 && snap.Repo != "" && !s.repoMatchesKeys(snap.Repo, repoKeys) {
 			// Keep if already matched via presence/session, skip otherwise.
@@ -2951,11 +3025,6 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 	}
 
 	// 4. Merge open leases (active + stale) via indexed ListLeases.
-	openLeases := s.ListLeases(ctx, LeaseFilter{
-		Repo:   opts.Repo,
-		Status: "open",
-		Limit:  200,
-	})
 	for _, l := range openLeases {
 		a := ensure(l.HolderAgentID)
 		if a == nil {
@@ -2996,10 +3065,10 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 
 	// 6. Compute unread / urgent mail counts per coalesced agent using its unified
 	//    (AgentID, SessionID, AliasIDs) identity.
-	recentMsgs := s.ListMessages(ctx, MessageListOptions{
-		Repo:  opts.Repo,
-		Limit: 200,
-	})
+	var recentMsgs []MessageRecord
+	if !opts.PresenceOnly {
+		recentMsgs = s.ListMessages(ctx, MessageListOptions{Repo: opts.Repo, Limit: 200})
+	}
 	if len(recentMsgs) > 0 && len(coalesced) > 0 {
 		type coalescedIdentity struct {
 			canonSessionLower string
@@ -3239,7 +3308,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		}
 		if qLow != "" {
 			hay := strings.ToLower(a.AgentID + " " + strings.Join(a.AliasIDs, " ") + " " + a.Host + " " + a.Repo + " " + a.TaskRef + " " + a.Branch + " " + a.Summary + " " + a.Lane + " " + a.CurrentWork + " " + a.WorkSummary + " " + strings.Join(a.NextSteps, " ") + " " + a.Client + " " + a.Model + " " + a.LastTool + " " + a.SubagentRole + " " + a.ParentAgentID)
-			if !strings.Contains(hay, qLow) {
+			if !strings.Contains(hay, qLow) && !(opts.PresenceOnly && s.currentAliasMatches(a.SessionID, qLow, repoKeys)) {
 				continue
 			}
 		}
