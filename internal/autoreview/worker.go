@@ -1,0 +1,942 @@
+package autoreview
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+)
+
+// RepoDirResolver resolves a canonical "owner/repo" slug to its local git mirror/repo path.
+type RepoDirResolver = func(ctx context.Context, repo string) (string, error)
+
+// PRCandidate describes one GitHub pull request head commit queued for automated review.
+type PRCandidate struct {
+	Repo      string
+	PRNumber  int
+	BaseSHA   string
+	HeadSHA   string
+	PRTitle   string
+	PRBody    string
+	PRAuthor  string
+	PRURL     string
+	IsDraft   bool
+	IsBot     bool
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	Force     bool
+}
+
+// ManagerConfig configures an auto-review Manager.
+type ManagerConfig struct {
+	Store            *Store
+	Config           config.AutoReviewConfig
+	MCPBaseURL       string
+	GitHubToken      string
+	GitHubAPIBase    string
+	GitHubHTTPClient *http.Client
+	TrustedAuthors   []string
+	SkillPrompt      string
+	RepoDirResolver  RepoDirResolver
+	Runner           Runner
+	Poster           Poster
+	QueueSize        int
+	Logf             func(string, ...any)
+}
+
+type pendingReleaseEntry struct {
+	record    ReviewRecord
+	flushOnly bool
+}
+
+// Manager orchestrates bounded concurrent PR auto-review workers backed by Store,
+// safe PR-ref fetching, sandboxed CLI MCP execution, and GitHub posting.
+type Manager struct {
+	store           *Store
+	cfg             config.AutoReviewConfig
+	mcpBaseURL      string
+	repoDirResolver RepoDirResolver
+	runner          Runner
+	poster          Poster
+	logf            func(string, ...any)
+	maxConcurrency  int
+	timeout         time.Duration
+
+	queue  chan PRCandidate
+	stopCh chan struct{}
+
+	mu              sync.Mutex
+	started         bool
+	closed          bool
+	workerCtx       context.Context
+	cancel          context.CancelFunc
+	inQueued        map[string]struct{}
+	pendingReleases map[string]pendingReleaseEntry
+	wg              sync.WaitGroup
+}
+
+// NewManager validates cfg and constructs a ready-to-start Manager.
+func NewManager(cfg ManagerConfig) (*Manager, error) {
+	if cfg.Store == nil {
+		return nil, errors.New("autoreview: store is required")
+	}
+	if err := cfg.Config.Validate(); err != nil {
+		return nil, fmt.Errorf("autoreview: invalid config: %w", err)
+	}
+	if cfg.RepoDirResolver == nil {
+		return nil, errors.New("autoreview: RepoDirResolver is required")
+	}
+	timeout, err := cfg.Config.EffectiveTimeout()
+	if err != nil {
+		return nil, fmt.Errorf("autoreview: %w", err)
+	}
+	maxConc := cfg.Config.EffectiveMaxConcurrency()
+	if maxConc <= 0 {
+		maxConc = config.DefaultAutoReviewMaxConcurrency
+	}
+	queueSize := cfg.QueueSize
+	if queueSize <= 0 {
+		queueSize = max(64, maxConc*16)
+	}
+
+	apiBase := strings.TrimSpace(cfg.GitHubAPIBase)
+	if apiBase == "" {
+		apiBase = DefaultGitHubAPIBase
+	}
+
+	runner := cfg.Runner
+	if runner == nil {
+		runner = &CLIRunner{
+			Runner:      cfg.Config.EffectiveRunner(),
+			Bin:         strings.TrimSpace(cfg.Config.RunnerBin),
+			Model:       strings.TrimSpace(cfg.Config.RunnerModel),
+			Args:        append([]string(nil), cfg.Config.RunnerArgs...),
+			MCPBaseURL:  strings.TrimSpace(cfg.MCPBaseURL),
+			MCPProfile:  cfg.Config.EffectiveMCPProfile(),
+			SkillPrompt: cfg.SkillPrompt,
+			Timeout:     timeout,
+			Logf:        cfg.Logf,
+		}
+	}
+
+	poster := cfg.Poster
+	if poster == nil {
+		poster = &GitHubPoster{
+			Token:          cfg.GitHubToken,
+			APIBase:        apiBase,
+			HTTPClient:     cfg.GitHubHTTPClient,
+			TrustedAuthors: append([]string(nil), cfg.TrustedAuthors...),
+		}
+	}
+
+	return &Manager{
+		store:           cfg.Store,
+		cfg:             cfg.Config,
+		mcpBaseURL:      strings.TrimSpace(cfg.MCPBaseURL),
+		repoDirResolver: cfg.RepoDirResolver,
+		runner:          runner,
+		poster:          poster,
+		logf:            cfg.Logf,
+		maxConcurrency:  maxConc,
+		timeout:         timeout,
+		queue:           make(chan PRCandidate, queueSize),
+		stopCh:          make(chan struct{}),
+		inQueued:        make(map[string]struct{}),
+		pendingReleases: make(map[string]pendingReleaseEntry),
+	}, nil
+}
+
+func (m *Manager) log(format string, args ...any) {
+	if m != nil && m.logf != nil {
+		m.logf(format, args...)
+	}
+}
+
+// Start launches the bounded worker pool consuming submitted PR candidates.
+// Calling Start more than once or after Close is a safe no-op.
+func (m *Manager) Start(ctx context.Context) {
+	if m == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	m.mu.Lock()
+	if m.started || m.closed {
+		m.mu.Unlock()
+		return
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	m.workerCtx = workerCtx
+	m.cancel = cancel
+	m.started = true
+	for i := 0; i < m.maxConcurrency; i++ {
+		m.wg.Add(1)
+		go m.workerLoop(workerCtx)
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) workerLoop(ctx context.Context) {
+	defer m.wg.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.stopCh:
+			return
+		case cand := <-m.queue:
+			recID := ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
+			m.mu.Lock()
+			delete(m.inQueued, recID)
+			m.mu.Unlock()
+
+			if ctx.Err() != nil {
+				return
+			}
+			if _, err := m.RunOnce(ctx, cand); err != nil && !errors.Is(err, ErrHeadSHAMismatch) {
+				m.log("autoreview: worker error for %s#%d@%s: %v", cand.Repo, cand.PRNumber, shortSHA(cand.HeadSHA), err)
+			}
+		}
+	}
+}
+
+// Submit performs a non-blocking bounded enqueue of cand for background review.
+// Returns false if the manager is closed, the candidate is invalid/duplicate in
+// the queue, or the queue is full.
+func (m *Manager) Submit(cand PRCandidate) bool {
+	if m == nil {
+		return false
+	}
+	normRepo := NormalizeRepoPattern(cand.Repo)
+	if normRepo == "" || cand.PRNumber <= 0 || !IsValidCommitSHA(cand.HeadSHA) || !IsValidCommitSHA(cand.BaseSHA) {
+		return false
+	}
+	recID := ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		return false
+	}
+	if _, exists := m.inQueued[recID]; exists {
+		return false
+	}
+	select {
+	case m.queue <- cand:
+		m.inQueued[recID] = struct{}{}
+		return true
+	default:
+		return false
+	}
+}
+
+// Close stops all background workers and waits for in-flight reviews to finish.
+// Calling Close multiple times is safe.
+func (m *Manager) Close() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if !m.closed {
+		m.closed = true
+		close(m.stopCh)
+		if m.cancel != nil {
+			m.cancel()
+		}
+	}
+	m.mu.Unlock()
+	m.wg.Wait()
+}
+
+// RunOnce synchronously executes the full auto-review pipeline for a single PR
+// commit: policy check -> Store.TryClaim -> GitHub marker dedup -> safe PR-ref
+// fetch -> bounded diff & hunks -> sandboxed runner -> head_sha citation
+// grounding -> GitHub posting (or shadow/dry_run persistence) -> Store.MarkResult.
+func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, error) {
+	if m == nil {
+		return ReviewRecord{}, errors.New("autoreview: nil manager")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	normRepo := NormalizeRepoPattern(cand.Repo)
+	if _, err := config.ValidateGitHubRepoSlug(normRepo); err != nil {
+		return ReviewRecord{}, fmt.Errorf("autoreview: %w", err)
+	}
+	if cand.PRNumber <= 0 {
+		return ReviewRecord{}, fmt.Errorf("autoreview: pr_number must be > 0, got %d", cand.PRNumber)
+	}
+	baseNorm, err := normalizeCommitSHA("base_sha", cand.BaseSHA)
+	if err != nil {
+		return ReviewRecord{}, err
+	}
+	headNorm, err := normalizeCommitSHA("head_sha", cand.HeadSHA)
+	if err != nil {
+		return ReviewRecord{}, err
+	}
+
+	// Non-persistent pre-claim skips (so a draft PR can still be reviewed once marked ready).
+	if !cand.Force {
+		if cand.IsDraft && m.cfg.EffectiveSkipDrafts() {
+			return ReviewRecord{
+				ID:       ReviewRecordID(normRepo, cand.PRNumber, headNorm),
+				Repo:     normRepo,
+				PRNumber: cand.PRNumber,
+				HeadSHA:  headNorm,
+				BaseSHA:  baseNorm,
+				Status:   StatusSkipped,
+				Error:    "draft PR skipped",
+			}, nil
+		}
+		if cand.IsBot && m.cfg.EffectiveSkipBots() {
+			return ReviewRecord{
+				ID:       ReviewRecordID(normRepo, cand.PRNumber, headNorm),
+				Repo:     normRepo,
+				PRNumber: cand.PRNumber,
+				HeadSHA:  headNorm,
+				BaseSHA:  baseNorm,
+				Status:   StatusSkipped,
+				Error:    "bot-authored PR skipped",
+			}, nil
+		}
+		if (len(m.cfg.Allowlist) > 0 || len(m.cfg.Denylist) > 0) &&
+			!MatchAllowlist(normRepo, m.cfg.Allowlist, m.cfg.Denylist) {
+			return ReviewRecord{
+				ID:       ReviewRecordID(normRepo, cand.PRNumber, headNorm),
+				Repo:     normRepo,
+				PRNumber: cand.PRNumber,
+				HeadSHA:  headNorm,
+				BaseSHA:  baseNorm,
+				Status:   StatusSkipped,
+				Error:    "repo not matched by allowlist/denylist",
+			}, nil
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return ReviewRecord{}, err
+	}
+
+	mode := m.cfg.EffectiveMode()
+	runnerName := m.cfg.EffectiveRunner()
+	modelName := strings.TrimSpace(m.cfg.RunnerModel)
+	minSev := m.cfg.EffectiveMinSeverity()
+	profile := m.cfg.EffectiveMCPProfile()
+	leaseTimeout, hbInterval := claimLeasePolicy(m.timeout)
+	staleAfter := staleThreshold(leaseTimeout)
+
+	recKey := ReviewRecordID(normRepo, cand.PRNumber, headNorm)
+
+	// Retry any previously failed canceled-claim release for this head before
+	// inspecting or claiming it. releaseRunningClaim only deletes the exact
+	// orphaned running record (matching StatusRunning + CreatedAtISO).
+	if err := m.retryPendingRelease(recKey); err != nil {
+		return ReviewRecord{}, err
+	}
+
+	// Fast-path check for existing records before hitting GitHub:
+	// - Fresh StatusRunning returns immediately without touching GitHub.
+	// - Terminal records return immediately (with conditional stale reconciliation
+	//   for StatusFailed+StaleReclaimed in comment mode).
+	// - Stale StatusRunning skips preflight GitHub lookup so TryClaim transitions
+	//   it atomically into the stale-reconciliation path.
+	isExistingStaleRunning := false
+	if existing, found, gErr := m.store.Get(recKey); gErr == nil && found {
+		if existing.Status == StatusRunning {
+			refTime := recordReferenceTime(existing)
+			if refTime.IsZero() || m.store.now().Sub(refTime) <= staleAfter {
+				return existing, nil
+			}
+			isExistingStaleRunning = true
+		} else {
+			if existing.Status == StatusFailed && existing.StaleReclaimed && mode == config.AutoReviewModeComment {
+				posted, pErr := m.poster.HasPostedReview(ctx, normRepo, cand.PRNumber, headNorm)
+				if pErr != nil {
+					if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
+						(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != existing.UpdatedAtISO) {
+						return cur, nil
+					}
+					return existing, pErr
+				}
+				if posted {
+					updated, _, mErr := reconcileStaleClaimAsPosted(m.store, existing, mode)
+					if mErr != nil {
+						return existing, mErr
+					}
+					return updated, nil
+				}
+				if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
+					(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != existing.UpdatedAtISO) {
+					return cur, nil
+				}
+			}
+			return existing, nil
+		}
+	}
+
+	// In comment mode for a new claim, resolve trusted GitHub identity and check
+	// for an existing review marker BEFORE claiming the head in Store so transient
+	// GitHub/identity lookup errors (e.g. 502 on GET /user) never poison the head.
+	preAlreadyPosted := false
+	if mode == config.AutoReviewModeComment && !isExistingStaleRunning {
+		posted, pErr := m.poster.HasPostedReview(ctx, normRepo, cand.PRNumber, headNorm)
+		if pErr != nil {
+			return ReviewRecord{}, pErr
+		}
+		preAlreadyPosted = posted
+	}
+
+	outcome, err := m.store.TryClaim(normRepo, cand.PRNumber, headNorm, ClaimOptions{
+		BaseSHA:  baseNorm,
+		PRTitle:  cand.PRTitle,
+		PRAuthor: cand.PRAuthor,
+		PRURL:    cand.PRURL,
+		Mode:     mode,
+		Runner:   runnerName,
+		Model:    modelName,
+		Timeout:  leaseTimeout,
+	})
+	if err != nil {
+		return ReviewRecord{}, err
+	}
+	if !outcome.Claimed {
+		if outcome.StaleReclaimed && mode == config.AutoReviewModeComment {
+			posted, pErr := m.poster.HasPostedReview(ctx, normRepo, cand.PRNumber, headNorm)
+			if pErr != nil {
+				if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
+					(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != outcome.Record.UpdatedAtISO) {
+					return cur, nil
+				}
+				return outcome.Record, pErr
+			}
+			if posted {
+				updated, _, mErr := reconcileStaleClaimAsPosted(m.store, outcome.Record, mode)
+				if mErr != nil {
+					return outcome.Record, mErr
+				}
+				return updated, nil
+			}
+			if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
+				(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != outcome.Record.UpdatedAtISO) {
+				return cur, nil
+			}
+		}
+		return outcome.Record, nil
+	}
+
+	releaseCanceledClaim := func(cErr error) (ReviewRecord, error) {
+		if deleted, relErr := releaseRunningClaim(m.store, outcome.Record); relErr != nil {
+			m.recordPendingRelease(outcome.Record, deleted)
+			return ReviewRecord{}, errors.Join(cErr, fmt.Errorf("autoreview: release canceled claim %s: %w", outcome.Record.ID, relErr))
+		}
+		return ReviewRecord{}, cErr
+	}
+
+	// If ctx was canceled while TryClaim waited for the store lock, release the
+	// running claim immediately so a subsequent live call can review this head.
+	if cErr := ctx.Err(); cErr != nil {
+		return releaseCanceledClaim(cErr)
+	}
+
+	recID := outcome.Record.ID
+	start := time.Now()
+
+	if preAlreadyPosted {
+		rec, mErr := m.store.MarkResult(recID, ResultUpdate{
+			Status:     StatusSkippedAlreadyPosted,
+			Mode:       mode,
+			Runner:     runnerName,
+			Model:      modelName,
+			DurationMs: time.Since(start).Milliseconds(),
+		})
+		return rec, mErr
+	}
+
+	// Keep the running lease fresh across setup (repo resolution, fetch, diffs)
+	// and execution so live work is never falsely marked stale by a concurrent caller.
+	stopHeartbeat := startRunningClaimHeartbeat(m.store, outcome.Record, hbInterval)
+	defer stopHeartbeat()
+
+	handleStepErr := func(stepErr error, out ReviewOutput, findings []ReviewFinding, reportMD string) (ReviewRecord, error) {
+		stopHeartbeat()
+		// Parent context cancellation must release the claim rather than persisting
+		// a permanent StatusFailed record so a subsequent live call can review the head.
+		if cErr := ctx.Err(); cErr != nil {
+			return releaseCanceledClaim(cErr)
+		}
+		durMs := out.DurationMs
+		if durMs <= 0 {
+			durMs = time.Since(start).Milliseconds()
+		}
+		rName := strings.TrimSpace(out.Runner)
+		if rName == "" {
+			rName = runnerName
+		}
+		mdl := strings.TrimSpace(out.Model)
+		if mdl == "" {
+			mdl = modelName
+		}
+		rec, mErr := m.store.MarkResult(recID, ResultUpdate{
+			Status:         StatusFailed,
+			Mode:           mode,
+			Runner:         rName,
+			Model:          mdl,
+			FindingsCount:  len(findings),
+			Findings:       findings,
+			Summary:        out.Summary,
+			ReportMarkdown: reportMD,
+			InputTokens:    out.InputTokens,
+			OutputTokens:   out.OutputTokens,
+			DurationMs:     durMs,
+			Error:          stepErr.Error(),
+		})
+		if mErr != nil {
+			return outcome.Record, fmt.Errorf("%w (also failed to persist failure state: %v)", stepErr, mErr)
+		}
+		return rec, stepErr
+	}
+
+	repoDir, err := m.repoDirResolver(ctx, normRepo)
+	if err != nil {
+		return handleStepErr(fmt.Errorf("resolve repo dir: %w", err), ReviewOutput{}, nil, "")
+	}
+
+	if err := FetchPRHead(ctx, repoDir, cand.PRNumber, baseNorm, headNorm); err != nil {
+		if errors.Is(err, ErrHeadSHAMismatch) {
+			stopHeartbeat()
+			rec, mErr := m.store.MarkResult(recID, ResultUpdate{
+				Status:     StatusSkipped,
+				Mode:       mode,
+				Runner:     runnerName,
+				Model:      modelName,
+				DurationMs: time.Since(start).Milliseconds(),
+				Error:      fmt.Sprintf("superseded: %v", err),
+			})
+			if mErr != nil {
+				return outcome.Record, errors.Join(err, mErr)
+			}
+			return rec, err
+		}
+		return handleStepErr(err, ReviewOutput{}, nil, "")
+	}
+
+	diffText, truncated, err := GetBoundedDiff(ctx, repoDir, baseNorm, headNorm, DefaultMaxDiffBytes)
+	if err != nil {
+		return handleStepErr(err, ReviewOutput{}, nil, "")
+	}
+	hunks, err := GetDiffHunks(ctx, repoDir, baseNorm, headNorm)
+	if err != nil {
+		return handleStepErr(err, ReviewOutput{}, nil, "")
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, m.timeout)
+	defer cancel()
+
+	out, err := m.runner.Review(runCtx, ReviewRequest{
+		Repo:          normRepo,
+		RepoDir:       repoDir,
+		PRNumber:      cand.PRNumber,
+		BaseSHA:       baseNorm,
+		HeadSHA:       headNorm,
+		PRTitle:       cand.PRTitle,
+		PRBody:        cand.PRBody,
+		PRAuthor:      cand.PRAuthor,
+		PRURL:         cand.PRURL,
+		Diff:          diffText,
+		DiffTruncated: truncated,
+		DiffHunks:     hunks,
+		MCPURL:        m.mcpBaseURL,
+		MCPProfile:    profile,
+		MinSeverity:   minSev,
+		Timeout:       m.timeout,
+	})
+	if err != nil {
+		return handleStepErr(err, out, nil, "")
+	}
+
+	// Enforce citation grounding against head_sha regardless of which Runner was used.
+	verified, dropped, err := VerifyFindingCitations(ctx, repoDir, headNorm, out.Findings, hunks)
+	if err != nil {
+		return handleStepErr(err, out, nil, "")
+	}
+	if dropped > 0 {
+		m.log("autoreview: dropped %d ungrounded finding(s) for %s#%d@%s", dropped, normRepo, cand.PRNumber, shortSHA(headNorm))
+	}
+
+	filtered := FilterFindingsBySeverity(verified, minSev)
+	effRunner := strings.TrimSpace(out.Runner)
+	if effRunner == "" {
+		effRunner = runnerName
+	}
+	effModel := strings.TrimSpace(out.Model)
+	if effModel == "" {
+		effModel = modelName
+	}
+
+	postRes, err := m.poster.PostReview(ctx, PostRequest{
+		Repo:        normRepo,
+		PRNumber:    cand.PRNumber,
+		HeadSHA:     headNorm,
+		BaseSHA:     baseNorm,
+		Mode:        mode,
+		MinSeverity: minSev,
+		Runner:      effRunner,
+		Model:       effModel,
+		Summary:     out.Summary,
+		Findings:    filtered,
+		DiffHunks:   hunks,
+	})
+	if err != nil {
+		return handleStepErr(err, out, filtered, postRes.ReportMarkdown)
+	}
+
+	status := StatusCompleted
+	switch {
+	case postRes.AlreadyPosted:
+		status = StatusSkippedAlreadyPosted
+	case mode == config.AutoReviewModeShadow:
+		status = StatusShadow
+	case mode == config.AutoReviewModeDryRun:
+		status = StatusDryRun
+	}
+
+	durMs := out.DurationMs
+	if durMs <= 0 {
+		durMs = time.Since(start).Milliseconds()
+	}
+
+	stopHeartbeat()
+	rec, err := m.store.MarkResult(recID, ResultUpdate{
+		Status:          status,
+		Mode:            mode,
+		Runner:          effRunner,
+		Model:           effModel,
+		FindingsCount:   postRes.FindingsCount,
+		InlineCount:     postRes.InlineCount,
+		Findings:        filtered,
+		Summary:         out.Summary,
+		ReportMarkdown:  postRes.ReportMarkdown,
+		PostedURL:       postRes.PostedURL,
+		GitHubReviewID:  postRes.GitHubReviewID,
+		GitHubCommentID: postRes.GitHubCommentID,
+		InputTokens:     out.InputTokens,
+		OutputTokens:    out.OutputTokens,
+		DurationMs:      durMs,
+	})
+	if err != nil {
+		return rec, err
+	}
+	return rec, nil
+}
+
+const (
+	minClaimLeaseTimeout      = 150 * time.Millisecond
+	maxClaimHeartbeatInterval = 30 * time.Second
+	maxPendingReleaseEntries  = 64
+)
+
+// claimLeasePolicy derives a compatible store claim lease timeout and heartbeat
+// interval from the configured runner timeout so the heartbeat interval is
+// always strictly below the store's stale threshold (2 * leaseTimeout), even
+// when a caller configures a very short runner timeout such as 10ms.
+func claimLeasePolicy(runTimeout time.Duration) (leaseTimeout, heartbeatInterval time.Duration) {
+	if runTimeout <= 0 {
+		runTimeout = config.DefaultAutoReviewTimeout
+	}
+	leaseTimeout = runTimeout
+	if leaseTimeout < minClaimLeaseTimeout {
+		leaseTimeout = minClaimLeaseTimeout
+	}
+	heartbeatInterval = leaseTimeout / 2
+	if heartbeatInterval > maxClaimHeartbeatInterval {
+		heartbeatInterval = maxClaimHeartbeatInterval
+	}
+	return leaseTimeout, heartbeatInterval
+}
+
+func (m *Manager) recordPendingRelease(claimed ReviewRecord, flushOnly bool) {
+	if m == nil || claimed.ID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.pendingReleases) >= maxPendingReleaseEntries {
+		for k := range m.pendingReleases {
+			delete(m.pendingReleases, k)
+			break
+		}
+	}
+	m.pendingReleases[claimed.ID] = pendingReleaseEntry{record: claimed, flushOnly: flushOnly}
+}
+
+func (m *Manager) retryPendingRelease(recKey string) error {
+	if m == nil || recKey == "" {
+		return nil
+	}
+	m.mu.Lock()
+	pending, ok := m.pendingReleases[recKey]
+	m.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	if pending.flushOnly {
+		if err := flushReleasedClaim(m.store, recKey); err != nil {
+			return fmt.Errorf("autoreview: retry flush of canceled claim %s: %w", recKey, err)
+		}
+	} else if deleted, err := releaseRunningClaim(m.store, pending.record); err != nil {
+		if deleted {
+			m.mu.Lock()
+			if cur, exists := m.pendingReleases[recKey]; exists && cur.record.CreatedAtISO == pending.record.CreatedAtISO {
+				cur.flushOnly = true
+				m.pendingReleases[recKey] = cur
+			}
+			m.mu.Unlock()
+		}
+		return fmt.Errorf("autoreview: retry release of canceled claim %s: %w", recKey, err)
+	}
+	m.mu.Lock()
+	if cur, exists := m.pendingReleases[recKey]; exists && cur.record.CreatedAtISO == pending.record.CreatedAtISO {
+		delete(m.pendingReleases, recKey)
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+// startRunningClaimHeartbeat periodically refreshes UpdatedAtISO on claimed
+// while active work runs so Store.TryClaim never marks a live review stale.
+// The returned stop func is idempotent and waits for the goroutine to exit.
+func startRunningClaimHeartbeat(s *Store, claimed ReviewRecord, interval time.Duration) func() {
+	if s == nil || claimed.ID == "" {
+		return func() {}
+	}
+	if interval <= 0 {
+		_, interval = claimLeasePolicy(0)
+	}
+
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				_ = touchRunningClaim(s, claimed)
+			}
+		}
+	}()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(stopCh)
+			<-doneCh
+		})
+	}
+}
+
+func touchRunningClaim(s *Store, claimed ReviewRecord) error {
+	if s == nil || claimed.ID == "" {
+		return nil
+	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+
+	var updated bool
+	func() {
+		unlock := s.lockWriteHoldingClose()
+		defer unlock()
+		if s.closed {
+			return
+		}
+		raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(claimed.ID))
+		if gErr != nil || len(raw) == 0 {
+			return
+		}
+		var cur ReviewRecord
+		if decodeReviewRecordJSON(raw, &cur) != nil {
+			return
+		}
+		if cur.Status != StatusRunning || cur.CreatedAtISO != claimed.CreatedAtISO {
+			return
+		}
+		now := s.now()
+		cur.UpdatedAt = now.Unix()
+		cur.UpdatedAtISO = now.Format(time.RFC3339Nano)
+		payload, mErr := jsoncodec.Marshal(cur)
+		if mErr != nil {
+			return
+		}
+		if upsertJSONWithRetry(s.reviewsCol, []byte(claimed.ID), payload) == nil {
+			updated = true
+		}
+	}()
+	if updated {
+		return s.flushHoldingCloseRLock()
+	}
+	return nil
+}
+
+// reconcileStaleClaimAsPosted conditionally transitions expected from
+// StatusFailed+StaleReclaimed to StatusSkippedAlreadyPosted under the store
+// write lock. If the original owner completed or otherwise changed the record
+// while the GitHub marker lookup was in flight, the current record is preserved
+// intact and returned with reconciled=false.
+func reconcileStaleClaimAsPosted(s *Store, expected ReviewRecord, mode string) (ReviewRecord, bool, error) {
+	if s == nil {
+		return expected, false, ErrStoreClosed
+	}
+	if strings.TrimSpace(expected.ID) == "" {
+		return expected, false, errors.New("autoreview: record id is required")
+	}
+
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+
+	var (
+		result     ReviewRecord
+		reconciled bool
+		opErr      error
+	)
+	func() {
+		unlock := s.lockWriteHoldingClose()
+		defer unlock()
+		if s.closed {
+			opErr = ErrStoreClosed
+			return
+		}
+		raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(expected.ID))
+		if gErr != nil {
+			opErr = fmt.Errorf("autoreview: read record %q for stale reconcile: %w", expected.ID, gErr)
+			return
+		}
+		if len(raw) == 0 {
+			result = expected
+			return
+		}
+		var cur ReviewRecord
+		if dErr := decodeReviewRecordJSON(raw, &cur); dErr != nil {
+			opErr = fmt.Errorf("autoreview: decode record %q for stale reconcile: %w", expected.ID, dErr)
+			return
+		}
+		if cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != expected.UpdatedAtISO {
+			result = cur
+			return
+		}
+		now := s.now()
+		cur.Status = StatusSkippedAlreadyPosted
+		if m := strings.ToLower(strings.TrimSpace(mode)); m != "" {
+			cur.Mode = m
+		}
+		cur.Error = ""
+		cur.UpdatedAt = now.Unix()
+		cur.UpdatedAtISO = now.Format(time.RFC3339Nano)
+		cur.CompletedAt = now.Unix()
+		cur.CompletedAtISO = now.Format(time.RFC3339Nano)
+		payload, mErr := jsoncodec.Marshal(cur)
+		if mErr != nil {
+			opErr = fmt.Errorf("autoreview: encode reconciled record %q: %w", expected.ID, mErr)
+			return
+		}
+		if uErr := upsertJSONWithRetry(s.reviewsCol, []byte(expected.ID), payload); uErr != nil {
+			opErr = fmt.Errorf("autoreview: persist reconciled record %q: %w", expected.ID, uErr)
+			return
+		}
+		result = cur
+		reconciled = true
+	}()
+	if opErr != nil {
+		return expected, false, opErr
+	}
+	if reconciled {
+		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
+			return result, true, fmt.Errorf("autoreview: flush reconciled record %q: %w", expected.ID, fErr)
+		}
+	}
+	return result, reconciled, nil
+}
+
+func flushReleasedClaim(s *Store, recKey string) error {
+	if s == nil {
+		return ErrStoreClosed
+	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed {
+		return ErrStoreClosed
+	}
+	if fErr := s.flushHoldingCloseRLock(); fErr != nil {
+		return fmt.Errorf("autoreview: flush released claim %q: %w", recKey, fErr)
+	}
+	return nil
+}
+
+// releaseRunningClaim deletes a claimed StatusRunning record ONLY if it still
+// belongs to claimed (matching StatusRunning + CreatedAtISO). Returns whether
+// the record was deleted in-store plus any read/decode/delete/flush/closed error.
+func releaseRunningClaim(s *Store, claimed ReviewRecord) (bool, error) {
+	if s == nil {
+		return false, ErrStoreClosed
+	}
+	if claimed.ID == "" {
+		return false, nil
+	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+
+	var (
+		deleted bool
+		opErr   error
+	)
+	func() {
+		unlock := s.lockWriteHoldingClose()
+		defer unlock()
+		if s.closed {
+			opErr = ErrStoreClosed
+			return
+		}
+		raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(claimed.ID))
+		if gErr != nil {
+			opErr = fmt.Errorf("autoreview: read claim %q for release: %w", claimed.ID, gErr)
+			return
+		}
+		if len(raw) == 0 {
+			return
+		}
+		var cur ReviewRecord
+		if dErr := decodeReviewRecordJSON(raw, &cur); dErr != nil {
+			opErr = fmt.Errorf("autoreview: decode claim %q for release: %w", claimed.ID, dErr)
+			return
+		}
+		if cur.Status != StatusRunning || cur.CreatedAtISO != claimed.CreatedAtISO {
+			return
+		}
+		if dErr := deleteDocumentWithRetry(s.reviewsCol, []byte(claimed.ID)); dErr != nil {
+			opErr = fmt.Errorf("autoreview: delete claim %q for release: %w", claimed.ID, dErr)
+			return
+		}
+		deleted = true
+	}()
+	if opErr != nil {
+		return false, opErr
+	}
+	if deleted {
+		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
+			return true, fmt.Errorf("autoreview: flush released claim %q: %w", claimed.ID, fErr)
+		}
+	}
+	return deleted, nil
+}

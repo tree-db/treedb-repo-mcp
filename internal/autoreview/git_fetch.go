@@ -1,0 +1,814 @@
+package autoreview
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	// DefaultMaxDiffBytes caps the unified diff embedded into a review prompt.
+	DefaultMaxDiffBytes = 64 * 1024
+
+	// DefaultMaxDiffHunkFiles and DefaultMaxDiffHunks bound retained hunk metadata
+	// when streaming large zero-context diffs so worker memory stays strictly capped.
+	DefaultMaxDiffHunkFiles = 2048
+	DefaultMaxDiffHunks     = 16384
+
+	defaultGitCommandTimeout   = 2 * time.Minute
+	gitCmdWaitDelay            = 2 * time.Second
+	maxGitStderrBytes          = 64 * 1024
+	maxHunkHeaderLineBytes     = 8 * 1024
+	maxDiffPathHeaderLineBytes = 32 * 1024
+)
+
+// ErrHeadSHAMismatch is returned by FetchPRHead when refs/pull/<N>/head
+// resolves to a different commit than the expected head_sha (e.g. force-push).
+var ErrHeadSHAMismatch = errors.New("autoreview: fetched PR head SHA does not match expected head_sha")
+
+// DiffHunk represents one unified diff hunk range on the old (base) and new (head) sides.
+type DiffHunk struct {
+	OldStart int
+	OldCount int
+	NewStart int
+	NewCount int
+}
+
+// ContainsNewLine reports whether 1-based line on the right (head) side falls
+// inside an added or modified hunk. Pure-deletion hunks (+start,0, i.e.
+// NewCount == 0) are NOT inline-commentable on side="RIGHT" and always return false.
+func (h DiffHunk) ContainsNewLine(line int) bool {
+	return h.NewCount > 0 && line >= h.NewStart && line < h.NewStart+h.NewCount
+}
+
+// IsValidCommitSHA reports whether sha is a strict 40-character hexadecimal git commit SHA.
+func IsValidCommitSHA(sha string) bool {
+	if len(sha) != 40 {
+		return false
+	}
+	for i := 0; i < len(sha); i++ {
+		c := sha[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeCommitSHA(label, sha string) (string, error) {
+	if !IsValidCommitSHA(sha) {
+		return "", fmt.Errorf("autoreview: invalid %s %q (expected 40-char hex SHA)", label, sha)
+	}
+	return strings.ToLower(sha), nil
+}
+
+func configureProcessGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = gitCmdWaitDelay
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+}
+
+func withDefaultTimeout(ctx context.Context, fallback time.Duration) (context.Context, context.CancelFunc) {
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, fallback)
+}
+
+var repoLocalGitEnvKeys = map[string]struct{}{
+	"GIT_DIR":                          {},
+	"GIT_WORK_TREE":                    {},
+	"GIT_INDEX_FILE":                   {},
+	"GIT_OBJECT_DIRECTORY":             {},
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES": {},
+	"GIT_COMMON_DIR":                   {},
+	"GIT_NAMESPACE":                    {},
+	"GIT_SUPER_PREFIX":                 {},
+	"GIT_PREFIX":                       {},
+	"GIT_TERMINAL_PROMPT":              {},
+}
+
+func gitEnvNonInteractive() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		key, _, hasEq := strings.Cut(kv, "=")
+		if !hasEq {
+			continue
+		}
+		if _, strip := repoLocalGitEnvKeys[strings.ToUpper(strings.TrimSpace(key))]; strip {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "GIT_TERMINAL_PROMPT=0")
+}
+
+func runGitCommand(ctx context.Context, repoDir string, args ...string) ([]byte, error) {
+	runCtx, cancel := withDefaultTimeout(ctx, defaultGitCommandTimeout)
+	defer cancel()
+
+	fullArgs := make([]string, 0, len(args)+2)
+	fullArgs = append(fullArgs, "-C", repoDir)
+	fullArgs = append(fullArgs, args...)
+
+	cmd := exec.CommandContext(runCtx, "git", fullArgs...)
+	cmd.Env = gitEnvNonInteractive()
+	configureProcessGroup(cmd)
+
+	var stdout bytes.Buffer
+	stderr := &limitedBuffer{limit: maxGitStderrBytes}
+	cmd.Stdout = &stdout
+	cmd.Stderr = stderr
+
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, msg)
+		}
+		return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	return stdout.Bytes(), nil
+}
+
+// FetchPRHead safely fetches refs/pull/<prNumber>/head into refs/treedb-pr/<prNumber>
+// without touching HEAD or the checked-out working tree, then verifies both
+// headSHA and baseSHA exist locally and that refs/treedb-pr/<prNumber> matches headSHA.
+func FetchPRHead(ctx context.Context, repoDir string, prNumber int, baseSHA, headSHA string) error {
+	repoDir = strings.TrimSpace(repoDir)
+	if repoDir == "" {
+		return errors.New("autoreview: repoDir is required")
+	}
+	if strings.HasPrefix(repoDir, "-") {
+		return fmt.Errorf("autoreview: invalid repoDir %q", repoDir)
+	}
+	if prNumber <= 0 {
+		return fmt.Errorf("autoreview: pr_number must be > 0, got %d", prNumber)
+	}
+	baseNorm, err := normalizeCommitSHA("base_sha", baseSHA)
+	if err != nil {
+		return err
+	}
+	headNorm, err := normalizeCommitSHA("head_sha", headSHA)
+	if err != nil {
+		return err
+	}
+
+	localRef := fmt.Sprintf("refs/treedb-pr/%d", prNumber)
+	refspec := fmt.Sprintf("+refs/pull/%d/head:%s", prNumber, localRef)
+
+	if _, err := runGitCommand(ctx, repoDir, "fetch", "--no-tags", "origin", refspec); err != nil {
+		return fmt.Errorf("autoreview: fetch PR #%d: %w", prNumber, err)
+	}
+
+	resolvedBytes, err := runGitCommand(ctx, repoDir, "rev-parse", "--verify", localRef+"^{commit}")
+	if err != nil {
+		return fmt.Errorf("autoreview: resolve %s: %w", localRef, err)
+	}
+	resolved := strings.ToLower(strings.TrimSpace(string(resolvedBytes)))
+	if resolved != headNorm {
+		return fmt.Errorf("%w: %s resolved to %s, expected %s", ErrHeadSHAMismatch, localRef, resolved, headNorm)
+	}
+
+	if _, err := runGitCommand(ctx, repoDir, "cat-file", "-e", headNorm+"^{commit}"); err != nil {
+		return fmt.Errorf("autoreview: verify head commit %s: %w", headNorm, err)
+	}
+
+	if _, err := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); err != nil {
+		// Best-effort direct fetch of baseSHA (validated 40-char hex).
+		_, _ = runGitCommand(ctx, repoDir, "fetch", "--no-tags", "origin", baseNorm)
+		if _, vErr := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr != nil {
+			return fmt.Errorf("autoreview: base commit %s not available locally: %w", baseNorm, vErr)
+		}
+	}
+	return nil
+}
+
+// GetDiffHunks streams unified zero-context diff headers from the merge-base of
+// baseSHA and headSHA, retaining only file paths and hunk intervals within
+// bounded memory (DefaultMaxDiffHunkFiles / DefaultMaxDiffHunks). If the patch
+// exceeds metadata bounds, remaining files are omitted so findings outside the
+// retained hunk index fall back safely to body-only placement.
+func GetDiffHunks(ctx context.Context, repoDir, baseSHA, headSHA string) (map[string][]DiffHunk, error) {
+	return getDiffHunksBounded(ctx, repoDir, baseSHA, headSHA, DefaultMaxDiffHunkFiles, DefaultMaxDiffHunks)
+}
+
+func getDiffHunksBounded(ctx context.Context, repoDir, baseSHA, headSHA string, maxFiles, maxHunks int) (map[string][]DiffHunk, error) {
+	repoDir = strings.TrimSpace(repoDir)
+	if repoDir == "" || strings.HasPrefix(repoDir, "-") {
+		return nil, fmt.Errorf("autoreview: invalid repoDir %q", repoDir)
+	}
+	baseNorm, err := normalizeCommitSHA("base_sha", baseSHA)
+	if err != nil {
+		return nil, err
+	}
+	headNorm, err := normalizeCommitSHA("head_sha", headSHA)
+	if err != nil {
+		return nil, err
+	}
+
+	parentCtx, parentCancel := withDefaultTimeout(ctx, defaultGitCommandTimeout)
+	defer parentCancel()
+	cmdCtx, cmdCancel := context.WithCancel(parentCtx)
+	defer cmdCancel()
+
+	cmd := exec.CommandContext(cmdCtx, "git", "-C", repoDir, "diff", "--merge-base", "-U0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", baseNorm, headNorm, "--")
+	cmd.Env = gitEnvNonInteractive()
+	configureProcessGroup(cmd)
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("autoreview: diff hunks stdout pipe: %w", err)
+	}
+	stderr := &limitedBuffer{limit: maxGitStderrBytes}
+	cmd.Stderr = stderr
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("autoreview: start git diff hunks: %w", err)
+	}
+
+	hunks, truncated, readErr := parseDiffHunksReader(stdoutPipe, maxFiles, maxHunks)
+	if truncated {
+		_ = stdoutPipe.Close()
+		cmdCancel()
+	}
+	waitErr := cmd.Wait()
+	if parentCtx.Err() != nil {
+		return nil, parentCtx.Err()
+	}
+	if readErr != nil && !truncated {
+		return nil, fmt.Errorf("autoreview: read diff hunks: %w", readErr)
+	}
+	if waitErr != nil && !truncated {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return nil, fmt.Errorf("autoreview: compute diff hunks: %w: %s", waitErr, msg)
+		}
+		return nil, fmt.Errorf("autoreview: compute diff hunks: %w", waitErr)
+	}
+	return hunks, nil
+}
+
+// ParseDiffHunks parses unified diff output into a map from normalized file path
+// to its right-side DiffHunk intervals. Deleted files (+++ /dev/null) are omitted.
+func ParseDiffHunks(diffText string) map[string][]DiffHunk {
+	hunks, _, _ := parseDiffHunksReader(strings.NewReader(diffText), DefaultMaxDiffHunkFiles, DefaultMaxDiffHunks)
+	return hunks
+}
+
+// parseDiffHunksReader incrementally scans unified diff lines from r without
+// buffering patch bodies. Long non-header lines (e.g. minified files) are
+// discarded in O(1) memory using bufio.Reader.ReadSlice.
+func parseDiffHunksReader(r io.Reader, maxFiles, maxHunks int) (map[string][]DiffHunk, bool, error) {
+	if maxFiles <= 0 {
+		maxFiles = DefaultMaxDiffHunkFiles
+	}
+	if maxHunks <= 0 {
+		maxHunks = DefaultMaxDiffHunks
+	}
+	br := bufio.NewReaderSize(r, 32*1024)
+	hunks := make(map[string][]DiffHunk)
+	var (
+		currentFile  string
+		inFileHeader = true
+		totalHunks   int
+		lineBuf      []byte
+	)
+
+	for {
+		lineBuf = lineBuf[:0]
+		keepLimit := 0
+		lineTruncated := false
+		for firstChunk := true; ; firstChunk = false {
+			frag, err := br.ReadSlice('\n')
+			if firstChunk {
+				// Only retain header lines; discard +/- patch bodies immediately.
+				// Parse `+++ ` only while in file-header state (before the first `@@ `
+				// hunk of a file) so added lines beginning with `++ ` (rendered as
+				// `+++ `) never overwrite currentFile.
+				switch {
+				case bytes.HasPrefix(frag, []byte("diff --git ")):
+					keepLimit = maxHunkHeaderLineBytes
+				case inFileHeader && bytes.HasPrefix(frag, []byte("+++ ")):
+					keepLimit = maxDiffPathHeaderLineBytes
+				case bytes.HasPrefix(frag, []byte("@@ ")):
+					keepLimit = maxHunkHeaderLineBytes
+				}
+			}
+			if keepLimit > 0 {
+				if len(lineBuf) < keepLimit {
+					remain := keepLimit - len(lineBuf)
+					if len(frag) > remain {
+						lineBuf = append(lineBuf, frag[:remain]...)
+						lineTruncated = true
+					} else {
+						lineBuf = append(lineBuf, frag...)
+					}
+				} else if len(frag) > 0 {
+					lineTruncated = true
+				}
+			}
+			if errors.Is(err, bufio.ErrBufferFull) {
+				continue
+			}
+			if err != nil && !errors.Is(err, io.EOF) {
+				return hunks, false, err
+			}
+			if keepLimit > 0 && len(lineBuf) > 0 {
+				line := strings.TrimRight(string(lineBuf), "\r\n")
+				switch {
+				case strings.HasPrefix(line, "diff --git "):
+					currentFile = ""
+					inFileHeader = true
+				case inFileHeader && strings.HasPrefix(line, "+++ "):
+					if lineTruncated {
+						// Never index a truncated Git path as a complete filename; omit
+						// so findings on this file fall back cleanly to body-only placement.
+						currentFile = ""
+					} else {
+						p := strings.TrimPrefix(line, "+++ ")
+						if idx := strings.IndexByte(p, '\t'); idx >= 0 {
+							p = p[:idx]
+						}
+						p = unquoteGitPath(p)
+						if p == "" || p == "/dev/null" {
+							currentFile = ""
+						} else {
+							p = strings.TrimPrefix(p, "b/")
+							currentFile = normalizeRepoRelPath(p)
+						}
+					}
+				case strings.HasPrefix(line, "@@ "):
+					inFileHeader = false
+					if currentFile != "" && !lineTruncated {
+						if h, ok := parseUnifiedHunkHeader(line); ok {
+							if _, exists := hunks[currentFile]; !exists && len(hunks) >= maxFiles {
+								return hunks, true, nil
+							}
+							if totalHunks >= maxHunks {
+								return hunks, true, nil
+							}
+							hunks[currentFile] = append(hunks[currentFile], h)
+							totalHunks++
+						}
+					}
+				}
+			}
+			if errors.Is(err, io.EOF) {
+				return hunks, false, nil
+			}
+			break
+		}
+	}
+}
+
+func parseUnifiedHunkHeader(line string) (DiffHunk, bool) {
+	if !strings.HasPrefix(line, "@@ ") {
+		return DiffHunk{}, false
+	}
+	rest := strings.TrimPrefix(line, "@@ ")
+	endIdx := strings.Index(rest, " @@")
+	if endIdx < 0 {
+		return DiffHunk{}, false
+	}
+	fields := strings.Fields(rest[:endIdx])
+	if len(fields) < 2 {
+		return DiffHunk{}, false
+	}
+	oldStart, oldCount, okOld := parseHunkRange(fields[0], '-')
+	newStart, newCount, okNew := parseHunkRange(fields[1], '+')
+	if !okOld || !okNew {
+		return DiffHunk{}, false
+	}
+	return DiffHunk{
+		OldStart: oldStart,
+		OldCount: oldCount,
+		NewStart: newStart,
+		NewCount: newCount,
+	}, true
+}
+
+func parseHunkRange(spec string, prefix byte) (int, int, bool) {
+	if len(spec) < 2 || spec[0] != prefix {
+		return 0, 0, false
+	}
+	body := spec[1:]
+	if startStr, countStr, hasComma := strings.Cut(body, ","); hasComma {
+		start, err1 := strconv.Atoi(startStr)
+		count, err2 := strconv.Atoi(countStr)
+		if err1 != nil || err2 != nil || start < 0 || count < 0 {
+			return 0, 0, false
+		}
+		return start, count, true
+	}
+	start, err := strconv.Atoi(body)
+	if err != nil || start < 0 {
+		return 0, 0, false
+	}
+	return start, 1, true
+}
+
+func unquoteGitPath(raw string) string {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return raw
+	}
+	inner := raw[1 : len(raw)-1]
+	out := make([]byte, 0, len(inner))
+	for i := 0; i < len(inner); i++ {
+		if inner[i] != '\\' {
+			out = append(out, inner[i])
+			continue
+		}
+		if i+1 >= len(inner) {
+			out = append(out, '\\')
+			break
+		}
+		i++
+		switch inner[i] {
+		case 'a':
+			out = append(out, '\a')
+		case 'b':
+			out = append(out, '\b')
+		case 'f':
+			out = append(out, '\f')
+		case 'n':
+			out = append(out, '\n')
+		case 'r':
+			out = append(out, '\r')
+		case 't':
+			out = append(out, '\t')
+		case 'v':
+			out = append(out, '\v')
+		case '\\', '"':
+			out = append(out, inner[i])
+		default:
+			if inner[i] >= '0' && inner[i] <= '7' && i+2 < len(inner) &&
+				inner[i+1] >= '0' && inner[i+1] <= '7' &&
+				inner[i+2] >= '0' && inner[i+2] <= '7' {
+				v, err := strconv.ParseUint(inner[i:i+3], 8, 8)
+				if err == nil {
+					out = append(out, byte(v))
+					i += 2
+					continue
+				}
+			}
+			out = append(out, inner[i])
+		}
+	}
+	return string(out)
+}
+
+func normalizeRepoRelPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	p = filepath.ToSlash(p)
+	for strings.HasPrefix(p, "./") {
+		p = strings.TrimPrefix(p, "./")
+	}
+	if p == "" || p == "." {
+		return ""
+	}
+	return p
+}
+
+func validateCitedPath(raw string) (string, bool) {
+	if strings.ContainsAny(raw, "\x00\r\n") {
+		return "", false
+	}
+	p := normalizeRepoRelPath(raw)
+	if p == "" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "-") {
+		return "", false
+	}
+	cleaned := path.Clean(p)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", false
+	}
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == ".." || seg == "" {
+			return "", false
+		}
+	}
+	return cleaned, true
+}
+
+// IsLineInDiffHunk reports whether (filePath, line) falls inside an added or
+// modified hunk (NewCount > 0) on the head side.
+func IsLineInDiffHunk(hunks map[string][]DiffHunk, filePath string, line int) bool {
+	if len(hunks) == 0 || line <= 0 {
+		return false
+	}
+	norm := normalizeRepoRelPath(filePath)
+	if norm == "" {
+		return false
+	}
+	for _, h := range hunks[norm] {
+		if h.ContainsNewLine(line) {
+			return true
+		}
+	}
+	return false
+}
+
+// GetBoundedDiff returns the unified diff between baseSHA and headSHA capped to
+// maxBytes (default 64 KiB). When truncated, a concise note directs the reviewer
+// to use review_context or get_file_context at head_sha.
+func GetBoundedDiff(ctx context.Context, repoDir, baseSHA, headSHA string, maxBytes int) (string, bool, error) {
+	repoDir = strings.TrimSpace(repoDir)
+	if repoDir == "" || strings.HasPrefix(repoDir, "-") {
+		return "", false, fmt.Errorf("autoreview: invalid repoDir %q", repoDir)
+	}
+	baseNorm, err := normalizeCommitSHA("base_sha", baseSHA)
+	if err != nil {
+		return "", false, err
+	}
+	headNorm, err := normalizeCommitSHA("head_sha", headSHA)
+	if err != nil {
+		return "", false, err
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxDiffBytes
+	}
+
+	parentCtx, parentCancel := withDefaultTimeout(ctx, defaultGitCommandTimeout)
+	defer parentCancel()
+	cmdCtx, cmdCancel := context.WithCancel(parentCtx)
+	defer cmdCancel()
+
+	cmd := exec.CommandContext(cmdCtx, "git", "-C", repoDir, "diff", "--merge-base", "--no-color", "--no-ext-diff", baseNorm, headNorm, "--")
+	cmd.Env = gitEnvNonInteractive()
+	configureProcessGroup(cmd)
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", false, fmt.Errorf("autoreview: diff stdout pipe: %w", err)
+	}
+	stderr := &limitedBuffer{limit: maxGitStderrBytes}
+	cmd.Stderr = stderr
+
+	if err := cmd.Start(); err != nil {
+		return "", false, fmt.Errorf("autoreview: start git diff: %w", err)
+	}
+
+	buf, readErr := io.ReadAll(io.LimitReader(stdoutPipe, int64(maxBytes)+1))
+	truncated := len(buf) > maxBytes
+	if truncated {
+		// Stop git cleanly once we know output exceeds maxBytes.
+		_ = stdoutPipe.Close()
+		cmdCancel()
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil && !truncated {
+		return "", false, fmt.Errorf("autoreview: read git diff: %w", readErr)
+	}
+	if waitErr != nil && !truncated {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return "", false, fmt.Errorf("autoreview: git diff failed: %w: %s", waitErr, msg)
+		}
+		return "", false, fmt.Errorf("autoreview: git diff failed: %w", waitErr)
+	}
+	if !truncated {
+		return string(buf), false, nil
+	}
+
+	note := fmt.Sprintf("\n\n[diff truncated at %d bytes; use review_context or get_file_context at head_sha for remaining files]", maxBytes)
+	cut := maxBytes
+	if maxBytes > len(note) {
+		cut = maxBytes - len(note)
+	} else {
+		note = ""
+	}
+	if cut > len(buf) {
+		cut = len(buf)
+	}
+	prefix := truncateUTF8(buf[:cut])
+	if nl := bytes.LastIndexByte(prefix, '\n'); nl > len(prefix)/2 {
+		prefix = prefix[:nl]
+	}
+	return string(prefix) + note, true, nil
+}
+
+func truncateUTF8(b []byte) []byte {
+	if len(b) == 0 {
+		return b
+	}
+	// Back up at most 3 bytes if we split a multi-byte UTF-8 rune.
+	n := len(b)
+	for i := 1; i <= 4 && n-i >= 0; i++ {
+		if utf8.RuneStart(b[n-i]) {
+			r, size := utf8.DecodeRune(b[n-i:])
+			if r == utf8.RuneError && size == 1 {
+				return b[:n-i]
+			}
+			if n-i+size == n {
+				return b
+			}
+			return b[:n-i]
+		}
+	}
+	return b
+}
+
+// VerifyFindingCitations verifies every finding's (path, line) against actual
+// blob files at headSHA via `git cat-file blob <headSHA>:<path>`.
+// Findings referencing non-existent/non-blob paths or out-of-range lines are dropped.
+// When hunks is non-nil, InDiffHunk is populated from hunks.
+func VerifyFindingCitations(ctx context.Context, repoDir, headSHA string, findings []ReviewFinding, hunks map[string][]DiffHunk) ([]ReviewFinding, int, error) {
+	repoDir = strings.TrimSpace(repoDir)
+	if repoDir == "" || strings.HasPrefix(repoDir, "-") {
+		return nil, 0, fmt.Errorf("autoreview: invalid repoDir %q", repoDir)
+	}
+	headNorm, err := normalizeCommitSHA("head_sha", headSHA)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(findings) == 0 {
+		return nil, 0, nil
+	}
+
+	lineCounts := make(map[string]int, len(findings))
+	verified := make([]ReviewFinding, 0, len(findings))
+	dropped := 0
+
+	for _, f := range findings {
+		cleanPath, ok := validateCitedPath(f.Path)
+		if !ok || f.Line <= 0 {
+			dropped++
+			continue
+		}
+		lines, cached := lineCounts[cleanPath]
+		if !cached {
+			lc, exists, lcErr := gitBlobLineCount(ctx, repoDir, headNorm, cleanPath)
+			if lcErr != nil {
+				return nil, dropped, lcErr
+			}
+			if !exists {
+				lines = -1
+			} else {
+				lines = lc
+			}
+			lineCounts[cleanPath] = lines
+		}
+		if lines <= 0 || f.Line > lines {
+			dropped++
+			continue
+		}
+		f.Path = cleanPath
+		f.Title = strings.TrimSpace(f.Title)
+		f.Body = strings.TrimSpace(f.Body)
+		f.Category = strings.TrimSpace(f.Category)
+		f.Suggestion = strings.TrimSpace(f.Suggestion)
+		f.Severity = normalizeFindingSeverity(f.Severity)
+		if f.EndLine > 0 {
+			if f.EndLine < f.Line {
+				f.EndLine = f.Line
+			}
+			if f.EndLine > lines {
+				f.EndLine = lines
+			}
+		}
+		if hunks != nil {
+			f.InDiffHunk = IsLineInDiffHunk(hunks, f.Path, f.Line)
+		}
+		verified = append(verified, f)
+	}
+	return verified, dropped, nil
+}
+
+// gitBlobLineCount streams `git cat-file blob <headSHA>:<path>` and counts lines.
+// Returns (lineCount, true, nil) when the blob exists, or (0, false, nil) when missing or non-blob.
+func gitBlobLineCount(ctx context.Context, repoDir, headNorm, relPath string) (int, bool, error) {
+	runCtx, cancel := withDefaultTimeout(ctx, defaultGitCommandTimeout)
+	defer cancel()
+
+	spec := headNorm + ":" + relPath
+	cmd := exec.CommandContext(runCtx, "git", "-C", repoDir, "cat-file", "blob", spec)
+	cmd.Env = gitEnvNonInteractive()
+	configureProcessGroup(cmd)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, false, fmt.Errorf("autoreview: cat-file pipe: %w", err)
+	}
+	stderr := &limitedBuffer{limit: 4096}
+	cmd.Stderr = stderr
+
+	if err := cmd.Start(); err != nil {
+		return 0, false, fmt.Errorf("autoreview: start git cat-file: %w", err)
+	}
+
+	var (
+		buf        = make([]byte, 32*1024)
+		newlines   int
+		totalBytes int64
+		lastByte   byte
+		readErr    error
+	)
+	for {
+		n, rErr := stdout.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			newlines += bytes.Count(chunk, []byte{'\n'})
+			totalBytes += int64(n)
+			lastByte = chunk[n-1]
+		}
+		if rErr != nil {
+			if !errors.Is(rErr, io.EOF) {
+				readErr = rErr
+			}
+			break
+		}
+	}
+	waitErr := cmd.Wait()
+	if runCtx.Err() != nil {
+		return 0, false, runCtx.Err()
+	}
+	if readErr != nil {
+		return 0, false, readErr
+	}
+	if waitErr != nil {
+		if isGitMissingOrNonBlobErr(waitErr, stderr.String()) {
+			return 0, false, nil
+		}
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return 0, false, fmt.Errorf("autoreview: git cat-file blob %s failed: %w: %s", spec, waitErr, msg)
+		}
+		return 0, false, fmt.Errorf("autoreview: git cat-file blob %s failed: %w", spec, waitErr)
+	}
+	if totalBytes == 0 {
+		return 0, true, nil
+	}
+	if lastByte != '\n' {
+		return newlines + 1, true, nil
+	}
+	return newlines, true, nil
+}
+
+// isGitMissingOrNonBlobErr returns true ONLY when git cat-file exited normally
+// with exit code 128 and reported a confirmed missing path or non-blob object.
+// Signal kills (exit code -1) or unexpected git/repo errors return false so
+// citation verification fails closed instead of silently dropping findings.
+func isGitMissingOrNonBlobErr(waitErr error, stderrText string) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) || exitErr.ExitCode() != 128 {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(stderrText))
+	if msg == "" {
+		return false
+	}
+	return strings.Contains(msg, "not a valid object name") ||
+		strings.Contains(msg, "does not exist in") ||
+		strings.Contains(msg, "exists on disk, but not in") ||
+		strings.Contains(msg, "expected blob, got") ||
+		strings.Contains(msg, "bad file")
+}
+
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if l.limit <= 0 {
+		return len(p), nil
+	}
+	remaining := l.limit - l.buf.Len()
+	if remaining <= 0 {
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		_, _ = l.buf.Write(p[:remaining])
+		return len(p), nil
+	}
+	_, _ = l.buf.Write(p)
+	return len(p), nil
+}
+
+func (l *limitedBuffer) String() string {
+	return l.buf.String()
+}

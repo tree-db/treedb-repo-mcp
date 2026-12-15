@@ -1,0 +1,921 @@
+package autoreview
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/buger/jsonparser"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+)
+
+const (
+	// DefaultGitHubAPIBase is the default GitHub REST API origin.
+	DefaultGitHubAPIBase = "https://api.github.com"
+
+	// DefaultPosterMaxPages caps Link rel="next" pagination per endpoint during dedup checks.
+	DefaultPosterMaxPages = 20
+
+	// ReviewMarkerPrefix / ReviewMarkerSuffix delimit the hidden HTML dedup marker.
+	ReviewMarkerPrefix = "<!-- treedb-code-review:v1 "
+	ReviewMarkerSuffix = " -->"
+
+	defaultGitHubHTTPTimeout = 30 * time.Second
+	maxGitHubResponseBytes   = 8 * 1024 * 1024
+)
+
+// ErrUntrustedPosterIdentity is returned when GitHubPoster cannot establish a
+// trusted author login (e.g. GitHub App installation token without TrustedAuthors).
+// Callers must fail closed rather than treating an unknown identity as proof that
+// no review exists or trusting arbitrary commenters.
+var ErrUntrustedPosterIdentity = errors.New("autoreview: cannot verify trusted GitHub poster identity (configure TrustedAuthors)")
+
+// ErrDedupPaginationExhausted is returned by HasPostedReview when the bounded
+// MaxPages budget is reached while GitHub still advertises a next page.
+// Callers must fail closed rather than treating an incomplete scan as proof
+// that no review exists.
+var ErrDedupPaginationExhausted = errors.New("autoreview: github dedup pagination limit reached before exhausting pages")
+
+// GitHubAPIError represents a non-2xx GitHub REST API response.
+type GitHubAPIError struct {
+	Method     string
+	URL        string
+	StatusCode int
+	Message    string
+	RetryAfter string
+}
+
+func (e *GitHubAPIError) Error() string {
+	if e == nil {
+		return ""
+	}
+	base := fmt.Sprintf("autoreview: github %s %s returned HTTP %d", e.Method, e.URL, e.StatusCode)
+	if e.RetryAfter != "" {
+		base += fmt.Sprintf(" (retry-after=%s)", e.RetryAfter)
+	}
+	if strings.TrimSpace(e.Message) != "" {
+		base += ": " + strings.TrimSpace(e.Message)
+	}
+	return base
+}
+
+// InlineReviewComment is one line-anchored comment sent in POST /pulls/{pr}/reviews.
+type InlineReviewComment struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Side string `json:"side"`
+	Body string `json:"body"`
+}
+
+// PostRequest carries the grounded review output to format and optionally post to GitHub.
+type PostRequest struct {
+	Repo        string
+	PRNumber    int
+	HeadSHA     string
+	BaseSHA     string
+	Mode        string
+	MinSeverity string
+	Runner      string
+	Model       string
+	Summary     string
+	Findings    []ReviewFinding
+	DiffHunks   map[string][]DiffHunk
+}
+
+// PostResult reports the outcome of Poster.PostReview.
+type PostResult struct {
+	AlreadyPosted   bool
+	ShadowOrDryRun  bool
+	PostedURL       string
+	GitHubReviewID  int64
+	GitHubCommentID int64
+	FindingsCount   int
+	InlineCount     int
+	ReportMarkdown  string
+}
+
+// Poster checks for existing review markers and posts formatted reviews to GitHub.
+type Poster interface {
+	HasPostedReview(ctx context.Context, repo string, prNumber int, headSHA string) (bool, error)
+	PostReview(ctx context.Context, req PostRequest) (PostResult, error)
+}
+
+// GitHubPoster implements Poster against the GitHub REST API.
+type GitHubPoster struct {
+	Token          string
+	APIBase        string
+	HTTPClient     *http.Client
+	MaxPages       int
+	UserAgent      string
+	TrustedAuthors []string // optional configured GitHub login(s) trusted to own dedup markers; defaults to GET /user login for Token
+
+	mu            sync.Mutex
+	resolvedLogin string
+	loginResolved bool
+}
+
+type reviewMarkerPayload struct {
+	CommitSHA string `json:"commit_sha"`
+	Status    string `json:"status"`
+	Findings  int    `json:"findings"`
+	Runner    string `json:"runner,omitempty"`
+	Model     string `json:"model,omitempty"`
+}
+
+// FormatReviewMarker builds the hidden HTML idempotency marker embedded in every
+// posted review body and clean-review issue comment.
+func FormatReviewMarker(headSHA, status string, findings int, runner, model string) string {
+	if strings.TrimSpace(status) == "" {
+		status = StatusCompleted
+	}
+	p := reviewMarkerPayload{
+		CommitSHA: strings.ToLower(strings.TrimSpace(headSHA)),
+		Status:    strings.ToLower(strings.TrimSpace(status)),
+		Findings:  findings,
+		Runner:    strings.ToLower(strings.TrimSpace(runner)),
+		Model:     strings.TrimSpace(model),
+	}
+	raw, err := jsoncodec.Marshal(p)
+	if err != nil {
+		return fmt.Sprintf(`%s{"commit_sha":%q,"status":%q,"findings":%d}%s`, ReviewMarkerPrefix, p.CommitSHA, p.Status, p.Findings, ReviewMarkerSuffix)
+	}
+	return ReviewMarkerPrefix + string(raw) + ReviewMarkerSuffix
+}
+
+// BodyHasReviewMarkerForSHA reports whether body contains a valid
+// <!-- treedb-code-review:v1 {...} --> marker matching headSHA.
+func BodyHasReviewMarkerForSHA(body, headSHA string) bool {
+	wantSHA := strings.ToLower(strings.TrimSpace(headSHA))
+	if wantSHA == "" || body == "" {
+		return false
+	}
+	rest := body
+	for {
+		idx := strings.Index(rest, ReviewMarkerPrefix)
+		if idx < 0 {
+			return false
+		}
+		after := rest[idx+len(ReviewMarkerPrefix):]
+		endIdx := strings.Index(after, "-->")
+		if endIdx < 0 {
+			return false
+		}
+		payload := bytes.TrimSpace([]byte(after[:endIdx]))
+		if len(payload) > 0 && payload[0] == '{' {
+			var commitSHA string
+			var scratch []byte
+			_ = jsoncodec.DecodeObject(payload, func(key, val []byte, dt jsonparser.ValueType) error {
+				if string(key) == "commit_sha" && dt == jsonparser.String {
+					commitSHA, _ = jsoncodec.String(val, dt, &scratch)
+				}
+				return nil
+			})
+			if strings.EqualFold(strings.TrimSpace(commitSHA), wantSHA) {
+				return true
+			}
+		}
+		rest = after[endIdx+3:]
+	}
+}
+
+// SeverityRank returns a monotonic integer severity rank (critical=4 .. low=1, unknown=0).
+func SeverityRank(sev string) int {
+	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case config.AutoReviewSeverityCritical:
+		return 4
+	case config.AutoReviewSeverityHigh:
+		return 3
+	case config.AutoReviewSeverityMedium:
+		return 2
+	case config.AutoReviewSeverityLow:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// FilterFindingsBySeverity returns findings at or above minSeverity (default "medium").
+func FilterFindingsBySeverity(findings []ReviewFinding, minSeverity string) []ReviewFinding {
+	if len(findings) == 0 {
+		return nil
+	}
+	minSev := strings.ToLower(strings.TrimSpace(minSeverity))
+	if minSev == "" {
+		minSev = config.DefaultAutoReviewMinSeverity
+	}
+	minRank := SeverityRank(minSev)
+	if minRank == 0 {
+		minRank = SeverityRank(config.DefaultAutoReviewMinSeverity)
+	}
+	out := make([]ReviewFinding, 0, len(findings))
+	for _, f := range findings {
+		if SeverityRank(f.Severity) >= minRank {
+			f.Severity = normalizeFindingSeverity(f.Severity)
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func githubBlobURL(repo, headSHA, filePath string, line, endLine int) string {
+	slug := strings.TrimSpace(repo)
+	if valid, err := config.ValidateGitHubRepoSlug(slug); err == nil {
+		slug = valid
+	} else {
+		slug = NormalizeRepoPattern(slug)
+	}
+	sha := strings.ToLower(strings.TrimSpace(headSHA))
+	rel := normalizeRepoRelPath(filePath)
+	segs := strings.Split(rel, "/")
+	for i, seg := range segs {
+		segs[i] = url.PathEscape(seg)
+	}
+	escapedPath := strings.Join(segs, "/")
+	u := fmt.Sprintf("https://github.com/%s/blob/%s/%s", slug, sha, escapedPath)
+	if line > 0 {
+		if endLine > line {
+			u += fmt.Sprintf("#L%d-L%d", line, endLine)
+		} else {
+			u += fmt.Sprintf("#L%d", line)
+		}
+	}
+	return u
+}
+
+func formatFindingMarkdownItem(repo, headSHA string, f ReviewFinding) string {
+	var b strings.Builder
+	sev := strings.ToUpper(normalizeFindingSeverity(f.Severity))
+	if sev == "" {
+		sev = "MEDIUM"
+	}
+	link := githubBlobURL(repo, headSHA, f.Path, f.Line, f.EndLine)
+	loc := f.Path
+	if f.Line > 0 {
+		if f.EndLine > f.Line {
+			loc = fmt.Sprintf("%s:%d-%d", f.Path, f.Line, f.EndLine)
+		} else {
+			loc = fmt.Sprintf("%s:%d", f.Path, f.Line)
+		}
+	}
+	title := strings.TrimSpace(f.Title)
+	if title == "" {
+		title = "Finding"
+	}
+	fmt.Fprintf(&b, "- **[%s]** %s — [`%s`](%s)\n", sev, title, loc, link)
+	if body := strings.TrimSpace(f.Body); body != "" {
+		fmt.Fprintf(&b, "  %s\n", strings.ReplaceAll(body, "\n", "\n  "))
+	}
+	if sug := strings.TrimSpace(f.Suggestion); sug != "" {
+		fmt.Fprintf(&b, "  **Suggestion:** %s\n", strings.ReplaceAll(sug, "\n", "\n  "))
+	}
+	return b.String()
+}
+
+func formatInlineFindingBody(f ReviewFinding) string {
+	var b strings.Builder
+	sev := strings.ToUpper(normalizeFindingSeverity(f.Severity))
+	if sev == "" {
+		sev = "MEDIUM"
+	}
+	title := strings.TrimSpace(f.Title)
+	if f.Category != "" {
+		fmt.Fprintf(&b, "**[%s · %s]**", sev, strings.TrimSpace(f.Category))
+	} else {
+		fmt.Fprintf(&b, "**[%s]**", sev)
+	}
+	if title != "" {
+		fmt.Fprintf(&b, " %s", title)
+	}
+	if f.EndLine > f.Line && f.Line > 0 {
+		fmt.Fprintf(&b, " _(lines %d-%d)_", f.Line, f.EndLine)
+	}
+	if body := strings.TrimSpace(f.Body); body != "" {
+		b.WriteString("\n\n")
+		b.WriteString(body)
+	}
+	if sug := strings.TrimSpace(f.Suggestion); sug != "" {
+		b.WriteString("\n\n**Suggestion:**\n")
+		b.WriteString(sug)
+	}
+	return b.String()
+}
+
+// FormatReviewComment filters findings by min_severity, splits in-hunk inline
+// comments (NewCount > 0) from pure-deletion/untouched-caller cross-file
+// findings, and renders the markdown body with the embedded dedup marker.
+func FormatReviewComment(req PostRequest) (string, []InlineReviewComment, []ReviewFinding) {
+	filtered := FilterFindingsBySeverity(req.Findings, req.MinSeverity)
+	marker := FormatReviewMarker(req.HeadSHA, StatusCompleted, len(filtered), req.Runner, req.Model)
+
+	if len(filtered) == 0 {
+		var b strings.Builder
+		b.WriteString("## TreeDB Automated Code Review\n\n")
+		fmt.Fprintf(&b, "No actionable issues found at `%s`.\n", shortSHA(req.HeadSHA))
+		if sum := strings.TrimSpace(req.Summary); sum != "" {
+			b.WriteByte('\n')
+			b.WriteString(sum)
+			b.WriteByte('\n')
+		}
+		b.WriteByte('\n')
+		b.WriteString(marker)
+		return b.String(), nil, nil
+	}
+
+	inline := make([]InlineReviewComment, 0, len(filtered))
+	bodyOnly := make([]ReviewFinding, 0)
+	for i := range filtered {
+		f := &filtered[i]
+		inHunk := false
+		if req.DiffHunks != nil {
+			inHunk = IsLineInDiffHunk(req.DiffHunks, f.Path, f.Line)
+		} else {
+			inHunk = f.Line > 0 && f.InDiffHunk
+		}
+		f.InDiffHunk = inHunk
+		if inHunk && f.Line > 0 {
+			inline = append(inline, InlineReviewComment{
+				Path: f.Path,
+				Line: f.Line,
+				Side: "RIGHT",
+				Body: formatInlineFindingBody(*f),
+			})
+		} else {
+			bodyOnly = append(bodyOnly, *f)
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("## TreeDB Automated Code Review\n\n")
+	fmt.Fprintf(&b, "Reviewed commit `%s` — found **%d** actionable finding(s) (%d inline, %d cross-file/body).\n",
+		shortSHA(req.HeadSHA), len(filtered), len(inline), len(bodyOnly))
+	if sum := strings.TrimSpace(req.Summary); sum != "" {
+		b.WriteByte('\n')
+		b.WriteString(sum)
+		b.WriteByte('\n')
+	}
+	if len(bodyOnly) > 0 {
+		b.WriteString("\n### Cross-File Blast-Radius Findings\n\n")
+		for _, f := range bodyOnly {
+			b.WriteString(formatFindingMarkdownItem(req.Repo, req.HeadSHA, f))
+		}
+	}
+	b.WriteByte('\n')
+	b.WriteString(marker)
+	return b.String(), inline, filtered
+}
+
+// formatAllFindingsInBody renders all filtered findings into a single review body
+// (used as the single HTTP 422 retry fallback when GitHub rejects inline anchors).
+func formatAllFindingsInBody(req PostRequest, filtered []ReviewFinding) string {
+	marker := FormatReviewMarker(req.HeadSHA, StatusCompleted, len(filtered), req.Runner, req.Model)
+	var b strings.Builder
+	b.WriteString("## TreeDB Automated Code Review\n\n")
+	fmt.Fprintf(&b, "Reviewed commit `%s` — found **%d** actionable finding(s).\n", shortSHA(req.HeadSHA), len(filtered))
+	if sum := strings.TrimSpace(req.Summary); sum != "" {
+		b.WriteByte('\n')
+		b.WriteString(sum)
+		b.WriteByte('\n')
+	}
+	if len(filtered) > 0 {
+		b.WriteString("\n### Findings\n\n")
+		for _, f := range filtered {
+			b.WriteString(formatFindingMarkdownItem(req.Repo, req.HeadSHA, f))
+		}
+	}
+	b.WriteByte('\n')
+	b.WriteString(marker)
+	return b.String()
+}
+
+func (p *GitHubPoster) apiBase() string {
+	base := strings.TrimRight(strings.TrimSpace(p.APIBase), "/")
+	if base == "" {
+		return DefaultGitHubAPIBase
+	}
+	return base
+}
+
+func (p *GitHubPoster) httpClient() *http.Client {
+	if p != nil && p.HTTPClient != nil {
+		return p.HTTPClient
+	}
+	return &http.Client{Timeout: defaultGitHubHTTPTimeout}
+}
+
+func (p *GitHubPoster) maxPages() int {
+	if p != nil && p.MaxPages > 0 {
+		return p.MaxPages
+	}
+	return DefaultPosterMaxPages
+}
+
+func (p *GitHubPoster) userAgent() string {
+	if p != nil && strings.TrimSpace(p.UserAgent) != "" {
+		return strings.TrimSpace(p.UserAgent)
+	}
+	return "treedb-repo-mcp-autoreview"
+}
+
+func (p *GitHubPoster) newRequest(ctx context.Context, method, rawURL string, body []byte) (*http.Request, error) {
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", p.userAgent())
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if tok := strings.TrimSpace(p.Token); tok != "" {
+		if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
+			return nil, fmt.Errorf("autoreview: refusing to transmit GitHub token over non-HTTPS URL %q", sanitizeURLForErr(rawURL))
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	return req, nil
+}
+
+func (p *GitHubPoster) clientForRequest(hasToken bool) *http.Client {
+	base := p.httpClient()
+	originU, originErr := url.Parse(p.apiBase())
+	copied := *base
+	origCheck := base.CheckRedirect
+	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		target := ""
+		if req.URL != nil {
+			target = sanitizeURLForErr(req.URL.String())
+		}
+		if hasToken && (req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https")) {
+			return fmt.Errorf("autoreview: refusing to follow non-HTTPS redirect to %q with GitHub token", target)
+		}
+		// Never follow redirects off the configured API origin (prevents 307/308
+		// POST redirects from resending review bodies or tokens to unchecked origins).
+		if originErr != nil || req.URL == nil ||
+			!strings.EqualFold(req.URL.Scheme, originU.Scheme) ||
+			!strings.EqualFold(req.URL.Host, originU.Host) {
+			return fmt.Errorf("autoreview: refusing to follow cross-origin redirect to %q", target)
+		}
+		// Never follow redirects for POST requests (prevents 307/308 replays at
+		// different paths and 301/302/303 method downgrades to GET).
+		if len(via) > 0 && strings.EqualFold(via[0].Method, http.MethodPost) {
+			return fmt.Errorf("autoreview: refusing to follow redirect for POST request to %q", target)
+		}
+		if origCheck != nil {
+			return origCheck(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &copied
+}
+
+func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payload []byte) ([]byte, http.Header, int, error) {
+	req, err := p.newRequest(ctx, method, rawURL, payload)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	hasToken := strings.TrimSpace(p.Token) != ""
+	resp, err := p.clientForRequest(hasToken).Do(req)
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("autoreview: github %s %s: %w", method, sanitizeURLForErr(rawURL), err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.Request != nil && resp.Request.Method != method {
+		return nil, resp.Header, resp.StatusCode, fmt.Errorf("autoreview: github %s %s was redirected to %s", method, sanitizeURLForErr(rawURL), resp.Request.Method)
+	}
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubResponseBytes))
+	if err != nil {
+		return nil, resp.Header, resp.StatusCode, fmt.Errorf("autoreview: read github response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		apiErr := &GitHubAPIError{
+			Method:     method,
+			URL:        sanitizeURLForErr(rawURL),
+			StatusCode: resp.StatusCode,
+			Message:    extractGitHubErrorMessage(respBody),
+			RetryAfter: strings.TrimSpace(resp.Header.Get("Retry-After")),
+		}
+		return respBody, resp.Header, resp.StatusCode, apiErr
+	}
+	return respBody, resp.Header, resp.StatusCode, nil
+}
+
+func sanitizeURLForErr(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	u.User = nil
+	return u.String()
+}
+
+func extractGitHubErrorMessage(body []byte) string {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if trimmed[0] == '{' {
+		var msg string
+		var scratch []byte
+		_ = jsoncodec.DecodeObject(trimmed, func(key, val []byte, dt jsonparser.ValueType) error {
+			if string(key) == "message" && dt == jsonparser.String {
+				msg, _ = jsoncodec.String(val, dt, &scratch)
+			}
+			return nil
+		})
+		if msg != "" {
+			return msg
+		}
+	}
+	return truncateErrSnippet(string(trimmed), 256)
+}
+
+func parseLinkNext(linkHeader, baseOrigin string) string {
+	if strings.TrimSpace(linkHeader) == "" {
+		return ""
+	}
+	baseU, baseErr := url.Parse(baseOrigin)
+	for _, part := range strings.Split(linkHeader, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		sections := strings.Split(part, ";")
+		if len(sections) < 2 {
+			continue
+		}
+		rawTarget := strings.TrimSpace(sections[0])
+		if len(rawTarget) < 2 || rawTarget[0] != '<' || rawTarget[len(rawTarget)-1] != '>' {
+			continue
+		}
+		isNext := false
+		for _, param := range sections[1:] {
+			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+			if !ok {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(k), "rel") {
+				v = strings.Trim(strings.TrimSpace(v), `"`)
+				if v == "next" {
+					isNext = true
+					break
+				}
+			}
+		}
+		if !isNext {
+			continue
+		}
+		nextURL := strings.TrimSpace(rawTarget[1 : len(rawTarget)-1])
+		nextU, err := url.Parse(nextURL)
+		if err != nil || baseErr != nil {
+			continue
+		}
+		if !nextU.IsAbs() {
+			nextU = baseU.ResolveReference(nextU)
+		}
+		// Never forward Authorization header to a different origin.
+		if !strings.EqualFold(nextU.Scheme, baseU.Scheme) || !strings.EqualFold(nextU.Host, baseU.Host) {
+			continue
+		}
+		return nextU.String()
+	}
+	return ""
+}
+
+func (p *GitHubPoster) resolveTrustedAuthors(ctx context.Context, baseOrigin string) (map[string]struct{}, error) {
+	if len(p.TrustedAuthors) > 0 {
+		set := make(map[string]struct{}, len(p.TrustedAuthors))
+		for _, a := range p.TrustedAuthors {
+			if norm := strings.ToLower(strings.TrimSpace(a)); norm != "" {
+				set[norm] = struct{}{}
+			}
+		}
+		if len(set) > 0 {
+			return set, nil
+		}
+	}
+	if strings.TrimSpace(p.Token) == "" {
+		return nil, ErrUntrustedPosterIdentity
+	}
+
+	p.mu.Lock()
+	if p.loginResolved {
+		login := p.resolvedLogin
+		p.mu.Unlock()
+		if login == "" {
+			return nil, ErrUntrustedPosterIdentity
+		}
+		return map[string]struct{}{login: {}}, nil
+	}
+	p.mu.Unlock()
+
+	raw, _, statusCode, err := p.doJSON(ctx, http.MethodGet, baseOrigin+"/user", nil)
+	if err != nil {
+		// GitHub App installation tokens cannot call GET /user (HTTP 403).
+		// Fail closed so callers do not treat an unknown identity as proof that
+		// no review exists and post duplicates.
+		if statusCode == http.StatusForbidden {
+			return nil, fmt.Errorf("%w: GET /user returned HTTP 403", ErrUntrustedPosterIdentity)
+		}
+		return nil, err
+	}
+
+	var login string
+	var scratch []byte
+	_ = jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		if string(key) == "login" && dt == jsonparser.String {
+			login, _ = jsoncodec.String(val, dt, &scratch)
+		}
+		return nil
+	})
+	norm := strings.ToLower(strings.TrimSpace(login))
+	if norm == "" {
+		return nil, fmt.Errorf("%w: GET /user returned empty login", ErrUntrustedPosterIdentity)
+	}
+
+	p.mu.Lock()
+	p.resolvedLogin = norm
+	p.loginResolved = true
+	p.mu.Unlock()
+
+	return map[string]struct{}{norm: {}}, nil
+}
+
+// HasPostedReview paginates both GET /issues/{pr}/comments?per_page=100 AND
+// GET /pulls/{pr}/reviews?per_page=100 (following Link: rel="next" up to
+// MaxPages, default 20) and returns true ONLY if an item authored by a trusted
+// reviewing identity carries the exact headSHA treedb-code-review:v1 marker.
+func (p *GitHubPoster) HasPostedReview(ctx context.Context, repo string, prNumber int, headSHA string) (bool, error) {
+	if p == nil {
+		return false, errors.New("autoreview: nil GitHubPoster")
+	}
+	slug, err := config.ValidateGitHubRepoSlug(repo)
+	if err != nil {
+		return false, fmt.Errorf("autoreview: %w", err)
+	}
+	if prNumber <= 0 {
+		return false, fmt.Errorf("autoreview: pr_number must be > 0, got %d", prNumber)
+	}
+	headNorm, err := normalizeCommitSHA("head_sha", headSHA)
+	if err != nil {
+		return false, err
+	}
+
+	base := p.apiBase()
+	trustedAuthors, err := p.resolveTrustedAuthors(ctx, base)
+	if err != nil {
+		return false, err
+	}
+	if len(trustedAuthors) == 0 {
+		return false, ErrUntrustedPosterIdentity
+	}
+
+	endpoints := []string{
+		fmt.Sprintf("%s/repos/%s/issues/%d/comments?per_page=100", base, slug, prNumber),
+		fmt.Sprintf("%s/repos/%s/pulls/%d/reviews?per_page=100", base, slug, prNumber),
+	}
+
+	for _, startURL := range endpoints {
+		found, err := p.scanPaginatedEndpointForMarker(ctx, startURL, base, headNorm, trustedAuthors)
+		if err != nil {
+			return false, err
+		}
+		if found {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (p *GitHubPoster) scanPaginatedEndpointForMarker(ctx context.Context, startURL, baseOrigin, headNorm string, trustedAuthors map[string]struct{}) (bool, error) {
+	nextURL := startURL
+	maxPages := p.maxPages()
+	for page := 0; page < maxPages && nextURL != ""; page++ {
+		raw, hdr, _, err := p.doJSON(ctx, http.MethodGet, nextURL, nil)
+		if err != nil {
+			return false, err
+		}
+		matched := false
+		var scratch []byte
+		if dErr := jsoncodec.DecodeArray(raw, func(elem []byte, dt jsonparser.ValueType) error {
+			if matched || dt != jsonparser.Object {
+				return nil
+			}
+			var body, authorLogin string
+			_ = jsoncodec.DecodeObject(elem, func(k, v []byte, vdt jsonparser.ValueType) error {
+				switch string(k) {
+				case "body":
+					if vdt == jsonparser.String {
+						body, _ = jsoncodec.String(v, vdt, &scratch)
+					}
+				case "user":
+					if vdt == jsonparser.Object {
+						_ = jsoncodec.DecodeObject(v, func(uk, uv []byte, udt jsonparser.ValueType) error {
+							if string(uk) == "login" && udt == jsonparser.String {
+								authorLogin, _ = jsoncodec.String(uv, udt, &scratch)
+							}
+							return nil
+						})
+					}
+				}
+				return nil
+			})
+			normAuthor := strings.ToLower(strings.TrimSpace(authorLogin))
+			if _, trusted := trustedAuthors[normAuthor]; trusted && BodyHasReviewMarkerForSHA(body, headNorm) {
+				matched = true
+			}
+			return nil
+		}); dErr != nil {
+			return false, fmt.Errorf("autoreview: decode github list response: %w", dErr)
+		}
+		if matched {
+			return true, nil
+		}
+		nextURL = parseLinkNext(hdr.Get("Link"), baseOrigin)
+	}
+	if nextURL != "" {
+		return false, fmt.Errorf("%w: %s (max_pages=%d)", ErrDedupPaginationExhausted, sanitizeURLForErr(startURL), maxPages)
+	}
+	return false, nil
+}
+
+type githubIssueCommentRequest struct {
+	Body string `json:"body"`
+}
+
+type githubCreateReviewRequest struct {
+	CommitID string                `json:"commit_id"`
+	Body     string                `json:"body"`
+	Event    string                `json:"event"`
+	Comments []InlineReviewComment `json:"comments,omitempty"`
+}
+
+func decodeGitHubPostedResponse(raw []byte) (id int64, htmlURL string) {
+	var scratch []byte
+	_ = jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		switch string(key) {
+		case "id":
+			if dt == jsonparser.Number {
+				id, _ = jsoncodec.Int64(val, dt)
+			}
+		case "html_url":
+			if dt == jsonparser.String {
+				htmlURL, _ = jsoncodec.String(val, dt, &scratch)
+			}
+		}
+		return nil
+	})
+	return id, htmlURL
+}
+
+// PostReview formats and posts a review to GitHub (or formats without any GitHub
+// writes in shadow/dry_run mode). Never posts REQUEST_CHANGES.
+func (p *GitHubPoster) PostReview(ctx context.Context, req PostRequest) (PostResult, error) {
+	if p == nil {
+		return PostResult{}, errors.New("autoreview: nil GitHubPoster")
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		mode = config.DefaultAutoReviewMode
+	}
+
+	reportBody, inlineComments, filtered := FormatReviewComment(req)
+	baseRes := PostResult{
+		FindingsCount:  len(filtered),
+		InlineCount:    len(inlineComments),
+		ReportMarkdown: reportBody,
+	}
+
+	// Shadow and dry_run modes MUST make 0 GitHub POST calls.
+	if mode == config.AutoReviewModeShadow || mode == config.AutoReviewModeDryRun {
+		baseRes.ShadowOrDryRun = true
+		return baseRes, nil
+	}
+	if mode != config.AutoReviewModeComment {
+		return PostResult{}, fmt.Errorf("autoreview: unsupported post mode %q", req.Mode)
+	}
+
+	slug, err := config.ValidateGitHubRepoSlug(req.Repo)
+	if err != nil {
+		return baseRes, fmt.Errorf("autoreview: %w", err)
+	}
+	if req.PRNumber <= 0 {
+		return baseRes, fmt.Errorf("autoreview: pr_number must be > 0, got %d", req.PRNumber)
+	}
+	headNorm, err := normalizeCommitSHA("head_sha", req.HeadSHA)
+	if err != nil {
+		return baseRes, err
+	}
+
+	alreadyPosted, err := p.HasPostedReview(ctx, slug, req.PRNumber, headNorm)
+	if err != nil {
+		return baseRes, err
+	}
+	if alreadyPosted {
+		baseRes.AlreadyPosted = true
+		return baseRes, nil
+	}
+
+	base := p.apiBase()
+
+	// 0 findings -> single concise clean-review issue comment with 0 inline threads.
+	if len(filtered) == 0 {
+		payload, mErr := jsoncodec.Marshal(githubIssueCommentRequest{Body: reportBody})
+		if mErr != nil {
+			return baseRes, fmt.Errorf("autoreview: marshal issue comment: %w", mErr)
+		}
+		endpoint := fmt.Sprintf("%s/repos/%s/issues/%d/comments", base, slug, req.PRNumber)
+		raw, _, _, postErr := p.doJSON(ctx, http.MethodPost, endpoint, payload)
+		if postErr != nil {
+			return baseRes, postErr
+		}
+		id, htmlURL := decodeGitHubPostedResponse(raw)
+		if id <= 0 {
+			return baseRes, fmt.Errorf("autoreview: github issue comment POST %s returned zero id", sanitizeURLForErr(endpoint))
+		}
+		baseRes.GitHubCommentID = id
+		baseRes.PostedURL = htmlURL
+		baseRes.InlineCount = 0
+		return baseRes, nil
+	}
+
+	// >= 1 findings -> POST /pulls/{pr}/reviews with event: "COMMENT".
+	reviewURL := fmt.Sprintf("%s/repos/%s/pulls/%d/reviews", base, slug, req.PRNumber)
+	reviewReq := githubCreateReviewRequest{
+		CommitID: headNorm,
+		Body:     reportBody,
+		Event:    "COMMENT",
+		Comments: inlineComments,
+	}
+	payload, mErr := jsoncodec.Marshal(reviewReq)
+	if mErr != nil {
+		return baseRes, fmt.Errorf("autoreview: marshal pull review: %w", mErr)
+	}
+
+	raw, _, statusCode, postErr := p.doJSON(ctx, http.MethodPost, reviewURL, payload)
+	if postErr != nil {
+		// On HTTP 422 when inline comments were supplied, do a single retry
+		// posting all findings cleanly in the review body.
+		if statusCode == http.StatusUnprocessableEntity && len(inlineComments) > 0 {
+			fallbackBody := formatAllFindingsInBody(req, filtered)
+			fallbackPayload, fmErr := jsoncodec.Marshal(githubCreateReviewRequest{
+				CommitID: headNorm,
+				Body:     fallbackBody,
+				Event:    "COMMENT",
+			})
+			if fmErr != nil {
+				return baseRes, fmt.Errorf("autoreview: marshal 422 fallback review: %w", fmErr)
+			}
+			fbRaw, _, _, fbErr := p.doJSON(ctx, http.MethodPost, reviewURL, fallbackPayload)
+			if fbErr != nil {
+				return baseRes, fbErr
+			}
+			id, htmlURL := decodeGitHubPostedResponse(fbRaw)
+			if id <= 0 {
+				return baseRes, fmt.Errorf("autoreview: github fallback review POST %s returned zero id", sanitizeURLForErr(reviewURL))
+			}
+			baseRes.GitHubReviewID = id
+			baseRes.PostedURL = htmlURL
+			baseRes.InlineCount = 0
+			baseRes.ReportMarkdown = fallbackBody
+			return baseRes, nil
+		}
+		return baseRes, postErr
+	}
+
+	id, htmlURL := decodeGitHubPostedResponse(raw)
+	if id <= 0 {
+		return baseRes, fmt.Errorf("autoreview: github review POST %s returned zero id", sanitizeURLForErr(reviewURL))
+	}
+	baseRes.GitHubReviewID = id
+	baseRes.PostedURL = htmlURL
+	return baseRes, nil
+}
+
+// IsAuthOrRateLimitError reports whether err is a GitHub 401, 403, or 429 API error.
+func IsAuthOrRateLimitError(err error) bool {
+	var apiErr *GitHubAPIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.StatusCode == http.StatusUnauthorized ||
+		apiErr.StatusCode == http.StatusForbidden ||
+		apiErr.StatusCode == http.StatusTooManyRequests
+}
