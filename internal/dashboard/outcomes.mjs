@@ -159,28 +159,28 @@ function reportedMeasurements(report) {
   // observation, but do not promote an unqualified checklist of goals.
   const observed = report.split(explicit, 1)[0].split(heading, 1)[0];
   const followupStart = observed.search(/\bfollow[- ]?ups?\b[)*_ \t]*(?:[:–—-]|$)/im);
-  let pastResult = false;
   let prospective = false;
   for (const match of observed.matchAll(measurement)) {
     const [pair, , firstUnit, separator, , lastUnit] = match;
     const start = match.index;
     const lead = report.slice(previousEnd, start).split(/[\n;!?]|\.\s+/).at(-1).trimStart();
     const sentences = observed.slice(previousEnd, start).split(/[.!?]\s+|\n/);
-    if (sentences.length > 1 || (previousEnd <= followupStart && start >= followupStart)) {
-      prospective = false;
-      pastResult = false;
-    }
-    pastResult ||= /\b(?:measured|observed|recorded|verified|benchmarked|confirmed|dropped|rose|regressed|improved|reduced|cut)\b/i.test(sentences.at(-1));
+    if (sentences.length > 1) prospective = false;
+    // Only the words introducing this pair can establish result evidence.
+    // A preceding pair or a label before "follow-up" cannot qualify it.
+    const evidence = lead.split(/\bfollow[- ]?ups?\b/i).at(-1);
+    const pastResult = /\b(?:measured|observed|recorded|verified|benchmarked|confirmed|dropped|rose|regressed|improved|reduced)\b/i.test(evidence);
     prospective ||= /\b(?:will|would|should|could|might|may|intend(?:s|ed)?|going to|hopes? to|want(?:s)? to|need(?:s)? to|next steps?|future work|plans?|planning|planned|aim(?:s|ing)?|targets?|goals?)\b/i.test(sentences.at(-1));
     previousEnd = start + pair.length;
     if (prospective || (followupStart >= 0 && start >= followupStart && !pastResult)) continue;
+    if (!pastResult && /\b(?:reduce|decrease|increase|improve|raise|lower|optimize|achieve|reach|bring|aim|try)\b/i.test(lead)) continue;
     if (firstUnit && firstUnit.replace(/[µμ]/g, 'u') !== lastUnit.replace(/[µμ]/g, 'u')) continue;
     if (separator === 'to' && (!/\bfrom\s*$/i.test(lead) || /\b(?:range[sd]?|var(?:y|ies|ied)) from\s*$/i.test(lead))) continue;
     if (separator.includes('after') && !/\bbefore\s*[:=]?\s*$/i.test(lead)) continue;
     const nearby = observed.slice(Math.max(0,start-160),previousEnd+70);
     if (/\b(?:targets?|aims?|goals?|plans?|planned|projects?|projected|expected|estimates?|predicted|proposed|ranges?|config(?:ured|uration)?|settings?|timeouts?|budgets?|limits?)\b/i.test(lead)) continue;
     if (/\b(?:target|expected|proposed|hypothetical|projected|unverified)\b/i.test(nearby)) continue;
-    if (!/\b(?:measured|observed|bench(?:mark)?(?:ed|s)?|latency|p\d{2,3}|throughput|allocations?|durable size|read time|elapsed|runtime|dropped|rose|regressed|improved|reduced|cut)\b/i.test(lead)
+    if (!/\b(?:measured|observed|recorded|verified|confirmed|bench(?:mark)?(?:ed|s)?|latency|p\d{2,3}|throughput|allocations?|durable size|read time|elapsed|runtime|dropped|rose|regressed|improved|reduced|cut)\b/i.test(lead)
       && !lastUnit.includes('/')) continue;
     // Include nearby benchmark names and cohort qualifiers while avoiding
     // unrelated sentences and repeated copies of earlier numeric pairs.

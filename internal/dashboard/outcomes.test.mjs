@@ -232,3 +232,21 @@ test('distinguishes measured follow-ups from planned follow-ups', () => {
     assert.deepEqual(outcomes([completed({work_summary})])[0].measurements, [], label);
   }
 });
+
+test('each follow-up pair needs its own evidence, even within the same sentence', () => {
+  const first = 'Follow-up: Measured p99 from 12 ms to 8 ms';
+  for (const separator of ['; ', ', ', ' and ', ' then ', ' — ', '\n- ', '. ']) {
+    for (const goal of ['reduce latency from 8 ms to 5 ms.', 'lookup 8 → 5 ns/op.']) {
+      const work_summary = first+separator+goal;
+      assert.deepEqual(outcomes([completed({work_summary})])[0].measurements, [first], work_summary);
+    }
+  }
+  const work_summary = first+'; observed throughput from 15 ops/s to 18 ops/s.';
+  assert.deepEqual(outcomes([completed({work_summary})])[0].measurements, [first,'observed throughput from 15 ops/s to 18 ops/s']);
+});
+
+test('imperative instructions in completed reports are not benchmark results', () => {
+  for (const work_summary of ['Completed review; reduce latency from 8 ms to 5 ms.', 'Improve lookup from 8 ns/op to 4 ns/op.', 'Measured baseline; follow-up: reduce latency from 9 ms to 5 ms.']) {
+    assert.deepEqual(outcomes([completed({work_summary})])[0].measurements, [], work_summary);
+  }
+});
