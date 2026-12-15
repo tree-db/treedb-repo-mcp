@@ -1,1 +1,295 @@
-/* Repos & Auto Reviews view styles (populated in D8 #473). */
+/* Repos, Auto Reviews, GPU Embedding & Storage Hygiene view styles. */
+
+.repos-view {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.repos-head-left,
+.repos-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.repos-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.84rem;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.repos-check-label input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  height: auto;
+  padding: 0;
+  accent-color: var(--accent);
+}
+
+.repos-form-hint {
+  margin: 0;
+  font-size: 0.82rem;
+}
+
+.repos-subline {
+  font-size: 0.8rem;
+  line-height: 1.35;
+}
+
+.repos-name-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.repos-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.repos-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.repos-feedback {
+  padding: 8px 12px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-elevated);
+  font-size: 0.85rem;
+  margin-bottom: 10px;
+}
+
+.repos-feedback.tone-ok {
+  border-color: var(--ok);
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.repos-feedback.tone-danger {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+
+.repos-inline-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--danger);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  font-size: 0.86rem;
+}
+
+.repos-hint-banner {
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-elevated);
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+
+.repos-critical-banner {
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--danger);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  font-size: 0.86rem;
+}
+
+.repos-err-text {
+  color: var(--danger-text);
+  margin-top: 3px;
+}
+
+/* Inline Remove Confirmation Bar */
+.remove-confirm-row td {
+  background: var(--danger-bg);
+  padding: 8px 12px;
+}
+
+.remove-confirm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  font-size: 0.86rem;
+}
+
+/* Repositories Fixed Table Columns */
+.repos-table col.col-repo { width: 25%; }
+.repos-table col.col-sync { width: 19%; }
+.repos-table col.col-size { width: 15%; }
+.repos-table col.col-queries { width: 10%; }
+.repos-table col.col-retention { width: 11%; }
+.repos-table col.col-actions { width: 20%; }
+
+/* Auto Reviews Config Strip, Counters & Table */
+.repos-config-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.repos-counters-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(105px, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.repos-counter {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-elevated);
+}
+
+.repos-counter.tone-ok { border-color: var(--ok); }
+.repos-counter.tone-info { border-color: var(--info); }
+.repos-counter.tone-warn { border-color: var(--warn); }
+.repos-counter.tone-danger { border-color: var(--danger); }
+
+.repos-counter-label {
+  font: 600 0.7rem/1.1 var(--font-code);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.repos-counter-val {
+  font: 700 1.15rem/1.2 var(--font-display);
+  color: var(--text);
+}
+
+.repos-review-filters {
+  gap: 6px;
+}
+
+.reviews-table col.col-pr { width: 22%; }
+.reviews-table col.col-sha { width: 10%; }
+.reviews-table col.col-mode { width: 9%; }
+.reviews-table col.col-status { width: 14%; }
+.reviews-table col.col-findings { width: 8%; }
+.reviews-table col.col-runner { width: 15%; }
+.reviews-table col.col-tokens { width: 12%; }
+.reviews-table col.col-updated { width: 10%; }
+
+.ref-link {
+  color: var(--accent-secondary);
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.ref-link:hover {
+  text-decoration: underline;
+}
+
+/* GPU Embedding Telemetry & Storage Sparklines */
+.embed-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.embed-card,
+.embed-chart-card,
+.storage-spark-card {
+  background: var(--surface-elevated);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.embed-active-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.embed-progress-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.embed-progress-head,
+.embed-chart-head,
+.storage-spark-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.embed-bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.embed-bar-fill {
+  height: 100%;
+  background: var(--accent);
+}
+
+.repos-spark-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.repos-range-toggle {
+  margin-bottom: 0;
+}
+
+.storage-spark-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+@media (max-width: 1080px) {
+  .storage-spark-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 780px) {
+  .embed-grid,
+  .storage-spark-grid {
+    grid-template-columns: 1fr;
+  }
+}
