@@ -68,3 +68,26 @@ summary::-webkit-details-marker { display:none; }
   .line { font-size:1.1rem; }
   .age { margin-left:0; }
 }
+[hidden] { display:none !important; }
+.notice { margin-bottom:1rem; font-size:.98rem; }
+.metric { font:500 .9rem/1.55 var(--font-code); color:var(--accent-secondary); margin-top:.65rem; }
+.detail a { display:inline-block; margin-top:.75rem; }
+#period { margin:0 0 .6rem auto; }
+@media(max-width:900px) {
+  .toolbar { flex-wrap:wrap; }
+  #period { margin-left:0; }
+  #period:not([hidden]) + input { flex:1; width:0; margin-bottom:.6rem; }
+}
+
+#projects + h2 { margin-top:1.75rem; }
+.breakdown { display:flex; flex-wrap:wrap; gap:.5rem; margin-bottom:1rem; }
+.breakdown button { border:1px solid var(--edge); border-radius:.5rem; padding:.3rem .68rem; font-size:.92rem; }
+.breakdown button:hover { background:var(--tint); }
+.more { color:var(--accent-text); font-weight:600; padding:.4rem 0; }
+.more:hover { text-decoration:underline; }
+#work { scroll-margin-top:6rem; }
+
+.earlier { color:var(--accent-text); font-weight:600; margin:0 0 1.2rem 1rem; }
+.earlier::after { content:" ↓"; }
+.earlier[aria-expanded=true]::after { content:" ↑"; }
+.previous { padding-left:1rem; border-left:2px solid var(--line); }

@@ -1621,7 +1621,30 @@ func (c *ControlStore) ListTurns(filter TurnFilter) ([]TurnRecord, error) {
 			usedIdx = append(usedIdx, "created_at")
 		}
 	}
-	if len(idSets) == 1 && len(usedIdx) == 1 && usedIdx[0] == "created_at" {
+	// Preserve the range index order for status + window. A generic
+	// intersection discards that order, forcing a read and sort of every
+	// matching document even for the first page of completion reports.
+	if len(idSets) == 2 && len(usedIdx) == 2 && usedIdx[0] == "status" && usedIdx[1] == "created_at" {
+		status, ordered := idSets[0], idSets[1]
+		hits := make(map[string]bool, len(ordered))
+		for _, id := range ordered {
+			hits[string(id)] = false
+		}
+		for _, id := range status {
+			if _, ok := hits[string(id)]; ok {
+				hits[string(id)] = true
+			}
+		}
+		matches := ordered[:0]
+		for _, id := range ordered {
+			if hits[string(id)] {
+				matches = append(matches, id)
+			}
+		}
+		c.idxStats.recordIndexed(ColAgentTurns, usedIdx...)
+		fastOrdered = c.loadTurnsReverseLimitLocked(matches, limit, matchesTurn)
+		usedFastReverse, usedIndexed = true, true
+	} else if len(idSets) == 1 && len(usedIdx) == 1 && usedIdx[0] == "created_at" {
 		// FindByIndexRange returns IDs sorted ascending by (created_at, id).
 		// Traverse newest-first and stop as soon as we have limit matches.
 		c.idxStats.recordIndexed(ColAgentTurns, "created_at")

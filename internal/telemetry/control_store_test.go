@@ -542,3 +542,36 @@ func TestControlStore_ConcurrentPresenceAndTurns_ZeroRootBaseMismatch(t *testing
 		t.Fatalf("persisted turns=%d want %d", len(turns), turnWorkers*itersPerWorker)
 	}
 }
+
+func TestDoneWindowKeepsNewestMatchingTurns(t *testing.T) {
+	cs, err := OpenControlStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	since := time.Now().Add(-time.Minute).Unix()
+	for i := 0; i < 22; i++ {
+		status := "working"
+		if i%3 == 0 {
+			status = "done"
+		}
+		_, err := cs.RecordTurn(context.Background(), TurnInput{AgentID: fmt.Sprintf("worker-%d", i%2), SessionID: "fixture", Repo: "example/project", Status: status, Summary: fmt.Sprintf("Report %d", i)})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The status-only path sorts by timestamp and descending ID for ties.
+	want, err := cs.ListTurns(TurnFilter{Status: "done", AgentID: "worker-1", Limit: 3})
+	if err != nil || len(want) != 3 {
+		t.Fatalf("status-only turns %v: %v", want, err)
+	}
+	got, err := cs.ListTurns(TurnFilter{Status: "done", AgentID: "worker-1", SinceUnix: since, Limit: 3})
+	if err != nil || len(got) != len(want) {
+		t.Fatalf("window turns %v: %v", got, err)
+	}
+	for i := range got {
+		if got[i].ID != want[i].ID {
+			t.Fatalf("turn %d got %s, want %s", i, got[i].ID, want[i].ID)
+		}
+	}
+}

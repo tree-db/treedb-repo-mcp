@@ -7,7 +7,7 @@ import (
 	"path"
 )
 
-//go:embed agents.html agents.css agents.js site
+//go:embed agents.html agents.css agents.js outcomes.mjs site
 var agentFiles embed.FS
 
 var agentPage = func() []byte {
@@ -18,7 +18,7 @@ var agentPage = func() []byte {
 
 func serveAgentFile(w http.ResponseWriter, r *http.Request, name string) {
 	ct := map[string]string{
-		".woff2": "font/woff2", ".css": "text/css", ".js": "text/javascript", ".txt": "text/plain",
+		".woff2": "font/woff2", ".css": "text/css", ".js": "text/javascript", ".mjs": "text/javascript", ".txt": "text/plain",
 	}[path.Ext(name)]
 	body, err := agentFiles.ReadFile(name)
 	if err != nil || ct == "" {
