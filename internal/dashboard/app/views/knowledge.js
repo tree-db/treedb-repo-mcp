@@ -585,7 +585,7 @@ function createViewInstance() {
                 'data-kb-verify': id,
                 onClick: () => { void handleVerifyRow(m); },
               }, 'Verify')
-            : el('span', { class: 'muted kb-verified-tag' }, 'Confirmed'),
+            : el('span', { class: 'badge badge-ok kb-verified-tag' }, 'Confirmed'),
           el('button', {
             type: 'button',
             class: 'btn btn-danger btn-sm',

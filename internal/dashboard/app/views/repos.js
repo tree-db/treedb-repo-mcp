@@ -542,7 +542,6 @@ function renderRepositoriesSubview(ctx) {
       const outlines = Number(r.doc_outlines_count || 0);
 
       const nameBadges = [];
-      if (r.pinned) nameBadges.push(el('span', { class: 'badge badge-info' }, 'Pinned'));
       if (r.source_kind === 'corpus') nameBadges.push(el('span', { class: 'badge badge-warn' }, 'Corpus'));
       if (r.embedding_state && r.embedding_state !== 'disabled' && r.embedding_state !== 'ready') {
         nameBadges.push(el('span', { class: `badge badge-${healthTone(r.embedding_state)}` }, `embed: ${r.embedding_state}`));
@@ -836,8 +835,9 @@ function renderAutoReviewsSubview(ctx) {
   // Filters + Trigger Manual Review toggle
   const repoFilterInput = el('input', {
     id: 'autoReviewRepoFilter',
+    class: 'repos-review-repo-input',
     type: 'text',
-    placeholder: 'Filter repo (owner/repo)',
+    placeholder: 'owner/repo',
     value: state.reviewRepoFilter || ctx.state.repo || '',
     onChange: (ev) => {
       state.reviewRepoFilter = String(ev.target.value || '').trim();
@@ -1120,7 +1120,7 @@ function renderEmbeddingSection(ctx, dashData, query) {
     buildSparklineSVG(throughputValues, {
       width: 360,
       height: 64,
-      stroke: 'var(--accent)',
+      stroke: 'var(--accent-secondary)',
       fill: 'rgba(114, 255, 72, 0.14)',
       label: 'GPU embedding throughput sparkline',
     }),
@@ -1217,7 +1217,7 @@ function renderStorageHygieneSection(ctx, dashData, schemaData, query) {
       title: 'Column Assets (TCA)',
       val: lastSample ? fmtBytes(lastSample.total_tca_bytes) : '—',
       series: filteredHist.map((s) => Number(s.total_tca_bytes || 0)),
-      stroke: 'var(--accent)',
+      stroke: 'var(--accent-secondary)',
       fill: 'rgba(114, 255, 72, 0.14)',
     },
     {

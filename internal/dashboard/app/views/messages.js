@@ -121,6 +121,7 @@ function selectRecipient(agentId, repo = '') {
     repoManuallyEdited = false;
   }
   updateRailSelection();
+  if (dom.setComposerOpen) dom.setComposerOpen(true);
   dom.bodyInput.focus();
 }
 
@@ -144,6 +145,7 @@ function applyDeepLinkParams(ctx) {
   if (p.to && dom?.toInput) {
     dom.toInput.value = String(p.to).trim();
     updateRailSelection();
+    if (dom.setComposerOpen) dom.setComposerOpen(true);
   }
   if (p.thread_id) {
     filters.threadId = String(p.thread_id).trim();
@@ -366,6 +368,7 @@ function handleReply(msg) {
     dom.subjectInput.value = 'Re: thread';
   }
   updateRailSelection();
+  if (dom.setComposerOpen) dom.setComposerOpen(true);
   dom.bodyInput.focus();
 }
 
@@ -887,12 +890,36 @@ function mount(ctx) {
   const inlineErrorSlot = el('div', { class: 'msg-inline-error-slot' });
   const feedContainer = el('div', { id: 'messagesFeed' }, skeletonRows(4));
 
+  const composerBody = el('div', { class: 'compose-panel msg-composer', hidden: true },
+    railWrap,
+    formEl,
+  );
+  const composeToggleBtn = el('button', {
+    type: 'button',
+    class: 'btn btn-primary btn-sm',
+    'aria-expanded': 'false',
+    onClick: () => {
+      setComposerOpen(composerBody.hidden);
+      if (!composerBody.hidden) bodyInput.focus();
+    },
+  }, '+ Compose');
+
+  function setComposerOpen(open) {
+    composerBody.hidden = !open;
+    composeToggleBtn.setAttribute('aria-expanded', String(open));
+    composeToggleBtn.textContent = open ? 'Hide composer' : '+ Compose';
+    composeToggleBtn.className = open ? 'btn btn-ghost btn-sm' : 'btn btn-primary btn-sm';
+  }
+
   dom = {
     formEl,
     recipientRail,
     moreSlot,
     recipientList,
     liveCountBadge,
+    composerBody,
+    composeToggleBtn,
+    setComposerOpen,
     toInput,
     prioritySelect,
     subjectInput,
@@ -914,15 +941,15 @@ function mount(ctx) {
   };
 
   const viewNode = el('section', { id: 'messagesPanel', class: 'messages-view', 'data-view': 'messages' },
-    el('div', { class: 'panel-card' },
-      el('div', { class: 'panel-head' },
-        el('h2', { class: 'panel-title' }, 'Live Push Composer'),
-        liveCountBadge,
+    el('div', { class: 'panel-card msg-composer-card' },
+      el('div', { class: 'panel-head msg-composer-head' },
+        el('div', { class: 'msg-composer-title-group' },
+          el('h2', { class: 'panel-title' }, 'Live Push Composer'),
+          liveCountBadge,
+        ),
+        composeToggleBtn,
       ),
-      el('div', { class: 'compose-panel msg-composer' },
-        railWrap,
-        formEl,
-      ),
+      composerBody,
     ),
     el('div', { class: 'panel-card' },
       el('div', { class: 'panel-head' },

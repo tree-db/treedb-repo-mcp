@@ -93,6 +93,10 @@ test('buildURL and createStore sync view, subview, repo, window, search, and sta
   const parsedStale = parseRoute('/dashboard', staleURL.split('?')[1].split('#')[0], '#leasesPanel');
   assert.equal(parsedStale.view, 'compute');
   assert.equal(parsedStale.params.status, 'stale');
+
+  // On /dashboard/operations (default view = compute), navigating to agents preserves ?view=agents.
+  assert.equal(buildURL('/dashboard/operations', { view: 'agents' }), '/dashboard/operations?view=agents');
+  assert.equal(buildURL('/dashboard/operations', { view: 'compute' }), '/dashboard/operations');
 });
 
 test('api get/post/del/batch handle JSON, errors, DELETE, and batch fallback', async () => {

@@ -24,11 +24,11 @@
 }
 
 .repos-check-label input[type="checkbox"] {
-  width: 15px;
-  height: 15px;
-  height: auto;
+  width: 16px;
+  height: 16px;
   padding: 0;
-  accent-color: var(--accent);
+  flex-shrink: 0;
+  accent-color: var(--accent-secondary);
 }
 
 .repos-form-hint {
@@ -56,8 +56,8 @@
 
 .repos-row-actions {
   display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
+  flex-wrap: nowrap;
+  gap: 4px;
 }
 
 .repos-feedback {
@@ -135,12 +135,12 @@
 }
 
 /* Repositories Fixed Table Columns */
-.repos-table col.col-repo { width: 25%; }
-.repos-table col.col-sync { width: 19%; }
+.repos-table col.col-repo { width: 23%; }
+.repos-table col.col-sync { width: 17%; }
 .repos-table col.col-size { width: 15%; }
 .repos-table col.col-queries { width: 10%; }
 .repos-table col.col-retention { width: 11%; }
-.repos-table col.col-actions { width: 20%; }
+.repos-table col.col-actions { width: 24%; }
 
 /* Auto Reviews Config Strip, Counters & Table */
 .repos-config-strip {
@@ -148,30 +148,37 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 
 .repos-counters-bar {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(105px, 1fr));
-  gap: 8px;
-  margin-bottom: 14px;
-}
-
-.repos-counter {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 8px 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  padding: 8px 12px;
   border-radius: 8px;
   border: 1px solid var(--line);
   background: var(--surface-elevated);
+  margin-bottom: 12px;
 }
 
-.repos-counter.tone-ok { border-color: var(--ok); }
-.repos-counter.tone-info { border-color: var(--info); }
-.repos-counter.tone-warn { border-color: var(--warn); }
-.repos-counter.tone-danger { border-color: var(--danger); }
+.repos-counter {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding-right: 12px;
+  border-right: 1px solid var(--line);
+}
+.repos-counter:last-child {
+  border-right: 0;
+  padding-right: 0;
+}
+
+.repos-counter.tone-ok .repos-counter-val { color: var(--ok-text); }
+.repos-counter.tone-info .repos-counter-val { color: var(--accent-secondary); }
+.repos-counter.tone-warn .repos-counter-val { color: var(--warn-text); }
+.repos-counter.tone-danger .repos-counter-val { color: var(--danger-text); }
 
 .repos-counter-label {
   font: 600 0.7rem/1.1 var(--font-code);
@@ -181,12 +188,15 @@
 }
 
 .repos-counter-val {
-  font: 700 1.15rem/1.2 var(--font-display);
+  font: 700 0.98rem/1.2 var(--font-display);
   color: var(--text);
 }
 
 .repos-review-filters {
   gap: 6px;
+}
+.repos-review-repo-input {
+  min-width: 190px;
 }
 
 .reviews-table col.col-pr { width: 22%; }

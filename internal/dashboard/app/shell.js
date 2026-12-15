@@ -143,8 +143,19 @@ function initShell() {
           anchor: '',
           params: {},
         });
-        if (v === st.view) a.setAttribute('aria-current', 'page');
-        else a.removeAttribute('aria-current');
+        if (v === st.view) {
+          a.setAttribute('aria-current', 'page');
+          if (primaryNav && typeof primaryNav.scrollLeft === 'number' && typeof a.offsetLeft === 'number') {
+            const left = a.offsetLeft;
+            const right = left + (a.offsetWidth || 0);
+            if (left < primaryNav.scrollLeft) primaryNav.scrollLeft = left;
+            else if (right > primaryNav.scrollLeft + (primaryNav.clientWidth || 0)) {
+              primaryNav.scrollLeft = Math.max(0, right - (primaryNav.clientWidth || 0));
+            }
+          }
+        } else {
+          a.removeAttribute('aria-current');
+        }
       }
     }
     if (fleetKpiBar) {
@@ -161,7 +172,7 @@ function initShell() {
     if (autoRefreshToggle && autoRefreshDot && autoRefreshLabel) {
       autoRefreshToggle.setAttribute('aria-pressed', String(st.autoRefresh));
       autoRefreshDot.className = st.autoRefresh ? 'sdot ok' : 'sdot warn';
-      autoRefreshLabel.textContent = st.autoRefresh ? 'Auto-refresh: On' : 'Auto-refresh: Paused';
+      autoRefreshLabel.textContent = st.autoRefresh ? 'Auto: On' : 'Auto: Off';
     }
 
     // Search & scope inputs
@@ -237,10 +248,8 @@ function initShell() {
 
     if (headerHealthPill) {
       if (alerts.length > 0) {
-        headerHealthPill.hidden = false;
-        headerHealthPill.className = `app-health-pill tone-${alerts[0].tone}`;
-        headerHealthPill.textContent = alerts[0].text;
-        headerHealthPill.onclick = (ev) => { ev.preventDefault(); alerts[0].action(); };
+        // Avoid duplicating alerts already shown in #triageStrip and the KPI ribbon.
+        headerHealthPill.hidden = true;
       } else if (!standalone && overview.repo_count > 0) {
         headerHealthPill.hidden = false;
         headerHealthPill.className = `app-health-pill tone-${healthTone}`;
@@ -270,13 +279,17 @@ function initShell() {
 
     // Stable clickable <a class="kpi-card"> ribbon (never vanishes/jumps on tab switch)
     if (fleetKpiBar) {
+      const blockedCount = Number(agents.blocked_count || 0);
+      const activeHint = blockedCount > 0
+        ? `${blockedCount} blocked · ${agents.working_count || 0} working · ${agents.push_connected_count || 0} live`
+        : `${agents.working_count || 0} working · ${agents.push_connected_count || 0} live`;
       const kpiItems = [
         {
           label: 'Active Agents',
           value: String(agents.active_total_count ?? agents.active_count ?? 0),
-          hint: `${agents.working_count || 0} working · ${agents.push_connected_count || 0} live`,
+          hint: activeHint,
           view: 'agents',
-          tone: (agents.blocked_count || 0) > 0 ? 'danger' : 'ok',
+          tone: blockedCount > 0 ? 'danger' : 'ok',
         },
         {
           label: 'Compute Pool',
@@ -298,7 +311,7 @@ function initShell() {
           value: String(messages.total_count || 0),
           hint: `${messages.unacked_count || 0} unread`,
           view: 'messages',
-          tone: (messages.urgent_count || 0) > 0 ? 'danger' : 'neutral',
+          tone: (messages.urgent_count || 0) > 0 ? 'warn' : (messages.unacked_count || 0) > 0 ? 'info' : 'neutral',
         },
       ];
       if (!standalone) {

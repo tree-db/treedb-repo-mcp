@@ -912,3 +912,16 @@ test('re-rendering or unmounting a focused composer cleanly decrements editPause
     restore();
   }
 });
+
+test('buildAgentTree sorts roots by operational urgency (blocked/stale -> working -> waiting -> idle)', () => {
+  const roots = buildAgentTree([
+    { agent_id: 'idle-1', status: 'idle' },
+    { agent_id: 'wait-1', status: 'waiting' },
+    { agent_id: 'work-1', status: 'working' },
+    { agent_id: 'stale-1', status: 'working', stale_lease_count: 1 },
+    { agent_id: 'failed-1', status: 'failed', activity_state: 'blocked' },
+  ]);
+  const ids = roots.map((r) => r.agent.agent_id);
+  assert.deepEqual(ids.slice(0, 2).sort(), ['failed-1', 'stale-1']);
+  assert.deepEqual(ids.slice(2), ['work-1', 'wait-1', 'idle-1']);
+});
