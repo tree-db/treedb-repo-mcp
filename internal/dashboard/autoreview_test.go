@@ -1,0 +1,185 @@
+package dashboard_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
+	"github.com/tree-db/treedb-repo-mcp/internal/dashboard"
+)
+
+func TestDashboardAutoReviewsAPIAndHTMLSafety(t *testing.T) {
+	tmp := t.TempDir()
+	headSHA := strings.Repeat("a", 40)
+	baseSHA := strings.Repeat("b", 40)
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/tree-db/demo/pulls/7" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"number":7,"title":"PR 7","html_url":"https://github.com/tree-db/demo/pull/7","draft":false,"created_at":%q,"updated_at":%q,"head":{"sha":%q},"base":{"sha":%q},"user":{"login":"alice","type":"User"}}`, nowISO, nowISO, headSHA, baseSHA)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ghSrv.Close()
+
+	// Helper to build a minimal valid NamedRepoConfig for NewMultiWithRegistry.
+	makeRepoCfg := func(name string) []config.NamedRepoConfig {
+		rdir := filepath.Join(tmp, name+"-repo")
+		cfg, err := config.DefaultConfig(rdir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(tmp, name+"-data")
+		cfg.DisableGitHub = true
+		cfg.DisableWatch = true
+		return []config.NamedRepoConfig{{Name: "tree-db/demo", Config: cfg}}
+	}
+
+	// 1. Admin disabled -> POST /api/auto-reviews/run returns 403 Forbidden.
+	regNoAdmin := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl-noadmin"),
+		DisableTracesDB: true,
+		AllowRepoAdmin:  false,
+	}
+	mdNoAdmin, err := daemon.NewMultiWithRegistry("", regNoAdmin, makeRepoCfg("noadmin"), "", "", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry (no admin): %v", err)
+	}
+	defer func() { _ = mdNoAdmin.Close() }()
+	hNoAdmin := dashboard.New(mdNoAdmin)
+
+	req403 := httptest.NewRequest(http.MethodPost, "/api/auto-reviews/run", bytes.NewBufferString(`{"repo":"tree-db/demo","pr":7}`))
+	rec403 := httptest.NewRecorder()
+	hNoAdmin.ServeHTTP(rec403, req403)
+	if rec403.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when allow_repo_admin=false, got %d: %s", rec403.Code, rec403.Body.String())
+	}
+
+	// 2. Admin enabled, manager disabled -> 503 Service Unavailable; bad JSON -> 400 Bad Request.
+	regAdmin := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl-admin"),
+		DisableTracesDB: true,
+		AllowRepoAdmin:  true,
+		AutoReview: &config.AutoReviewConfig{
+			Enabled:   true,
+			Mode:      config.AutoReviewModeShadow,
+			Allowlist: []string{"github.com/tree-db/*"},
+		},
+	}
+	mdAdmin, err := daemon.NewMultiWithRegistry("", regAdmin, makeRepoCfg("admin"), "", "127.0.0.1:0", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry (admin): %v", err)
+	}
+	defer func() { _ = mdAdmin.Close() }()
+	hAdmin := dashboard.New(mdAdmin)
+
+	req400 := httptest.NewRequest(http.MethodPost, "/api/auto-reviews/run", bytes.NewBufferString(`{"repo":"invalid","pr":0}`))
+	req400.Header.Set("Content-Type", "application/json")
+	rec400 := httptest.NewRecorder()
+	hAdmin.ServeHTTP(rec400, req400)
+	if rec400.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid payload, got %d: %s", rec400.Code, rec400.Body.String())
+	}
+
+	req415 := httptest.NewRequest(http.MethodPost, "/api/auto-reviews/run", bytes.NewBufferString(`{"repo":"tree-db/demo","pr":7}`))
+	req415.Header.Set("Content-Type", "text/plain")
+	rec415 := httptest.NewRecorder()
+	hAdmin.ServeHTTP(rec415, req415)
+	if rec415.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 on text/plain POST, got %d: %s", rec415.Code, rec415.Body.String())
+	}
+
+	req503 := httptest.NewRequest(http.MethodPost, "/api/auto-reviews/run", bytes.NewBufferString(`{"repo":"tree-db/demo","pr":7}`))
+	req503.Header.Set("Content-Type", "application/json")
+	rec503 := httptest.NewRecorder()
+	hAdmin.ServeHTTP(rec503, req503)
+	if rec503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when manager not started, got %d: %s", rec503.Code, rec503.Body.String())
+	}
+
+	// 3. Start manager via Serve on ephemeral port -> 404 on unknown PR, 202 on valid PR, 200 on GET /api/auto-reviews.
+	mdAdmin.SetAutoReviewTestHooks(ghSrv.URL, ghSrv.Client(), nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = mdAdmin.Serve(ctx, http.NewServeMux())
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for mdAdmin.AutoReviewManager() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for MultiDaemon.Serve to start AutoReviewManager")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	req404 := httptest.NewRequest(http.MethodPost, "/api/auto-reviews/run", bytes.NewBufferString(`{"repo":"tree-db/demo","pr":999}`))
+	req404.Header.Set("Content-Type", "application/json")
+	rec404 := httptest.NewRecorder()
+	hAdmin.ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on unknown PR, got %d: %s", rec404.Code, rec404.Body.String())
+	}
+
+	req202 := httptest.NewRequest(http.MethodPost, "/api/auto-reviews/run", bytes.NewBufferString(`{"repo":"tree-db/demo","pr":7,"mode":"shadow"}`))
+	req202.Header.Set("Content-Type", "application/json")
+	rec202 := httptest.NewRecorder()
+	hAdmin.ServeHTTP(rec202, req202)
+	if rec202.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on valid manual run, got %d: %s", rec202.Code, rec202.Body.String())
+	}
+	var accepted map[string]any
+	if err := json.Unmarshal(rec202.Body.Bytes(), &accepted); err != nil {
+		t.Fatalf("unmarshal 202: %v", err)
+	}
+	if accepted["status"] != "queued" || accepted["head_sha"] != headSHA {
+		t.Fatalf("unexpected 202 payload: %+v", accepted)
+	}
+
+	reqList := httptest.NewRequest(http.MethodGet, "/api/auto-reviews?limit=10", nil)
+	recList := httptest.NewRecorder()
+	hAdmin.ServeHTTP(recList, reqList)
+	if recList.Code != http.StatusOK {
+		t.Fatalf("GET /api/auto-reviews status=%d: %s", recList.Code, recList.Body.String())
+	}
+	var listResp struct {
+		Enabled   bool                      `json:"enabled"`
+		Mode      string                    `json:"mode"`
+		Allowlist []string                  `json:"allowlist"`
+		Items     []autoreview.ReviewRecord `json:"items"`
+	}
+	if err := json.Unmarshal(recList.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal /api/auto-reviews: %v", err)
+	}
+	if !listResp.Enabled || listResp.Mode != "shadow" || len(listResp.Allowlist) != 1 {
+		t.Fatalf("unexpected /api/auto-reviews payload: %+v", listResp)
+	}
+
+	// 4. Verify /dashboard/operations HTML renders autoReviewsPanel without inline onclick handlers.
+	reqHTML := httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil)
+	recHTML := httptest.NewRecorder()
+	hAdmin.ServeHTTP(recHTML, reqHTML)
+	if recHTML.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard status=%d", recHTML.Code)
+	}
+	html := recHTML.Body.String()
+	startIdx := strings.Index(html, `id="autoReviewsPanel"`)
+	if startIdx < 0 {
+		t.Fatal("expected /dashboard HTML to contain autoReviewsPanel")
+	}
+	endIdx := strings.Index(html[startIdx:], `</section>`)
+	if endIdx < 0 || strings.Contains(html[startIdx:startIdx+endIdx], "onclick=") {
+		t.Fatal("expected autoReviewsPanel to have zero inline onclick= handlers")
+	}
+}

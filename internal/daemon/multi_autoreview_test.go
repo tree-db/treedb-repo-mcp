@@ -1,0 +1,212 @@
+package daemon
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+)
+
+func TestDeriveAutoReviewMCPBaseURL(t *testing.T) {
+	cases := []struct {
+		addr    string
+		tls     bool
+		profile string
+		want    string
+		wantErr bool
+	}{
+		{"", false, "review", "", true},
+		{"0.0.0.0:7337", false, "review", "http://127.0.0.1:7337/mcp?profile=review", false},
+		{"[::]:7337", false, "", "http://127.0.0.1:7337/mcp?profile=review", false},
+		{":8080", true, "review", "https://127.0.0.1:8080/mcp?profile=review", false},
+		{"127.0.0.1:41234", false, "full", "http://127.0.0.1:41234/mcp", false},
+	}
+	for _, tc := range cases {
+		got, err := DeriveAutoReviewMCPBaseURL(tc.addr, tc.tls, tc.profile)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("DeriveAutoReviewMCPBaseURL(%q) = %q, want error", tc.addr, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Fatalf("DeriveAutoReviewMCPBaseURL(%q, %v, %q) = (%q, %v), want (%q, nil)", tc.addr, tc.tls, tc.profile, got, err, tc.want)
+		}
+	}
+}
+
+type fakeAutoReviewRunner struct {
+	calls atomic.Int32
+}
+
+func (f *fakeAutoReviewRunner) Review(_ context.Context, req autoreview.ReviewRequest) (autoreview.ReviewOutput, error) {
+	f.calls.Add(1)
+	if req.Repo != "tree-db/demo" || req.PRNumber != 42 || !strings.Contains(req.MCPURL, "profile=review") {
+		return autoreview.ReviewOutput{}, fmt.Errorf("unexpected review request: %+v", req)
+	}
+	return autoreview.ReviewOutput{
+		Summary: "Verified org-discovered PR cleanly.",
+		Findings: []autoreview.ReviewFinding{
+			{Path: "main.go", Line: 3, Severity: "high", Title: "Demo finding", Body: "Details"},
+		},
+		InputTokens:  120,
+		OutputTokens: 45,
+		DurationMs:   25,
+	}, nil
+}
+
+func TestMultiDaemon_OrgDiscoveryHydrationAndAutoReviewRun(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "demo-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "base")
+	baseSHA := runGit("rev-parse", "HEAD")
+
+	runGit("checkout", "-b", "pr-1")
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() {\n\tprintln(1)\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "pr head")
+	headSHA := runGit("rev-parse", "HEAD")
+	runGit("update-ref", "refs/pull/42/head", headSHA)
+	runGit("checkout", "main")
+	runGit("remote", "add", "origin", repoDir)
+
+	var searchHits, prHits atomic.Int32
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/search/issues":
+			searchHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"items":[{"number":42,"repository_url":"https://api.github.com/repos/tree-db/demo","created_at":%q,"updated_at":%q}]}`, nowISO, nowISO)
+		case r.URL.Path == "/repos/tree-db/demo/pulls/42":
+			prHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"number":42,"title":"Demo PR","body":"Body","html_url":"https://github.com/tree-db/demo/pull/42","draft":false,"created_at":%q,"updated_at":%q,"head":{"sha":%q},"base":{"sha":%q},"user":{"login":"alice","type":"User"}}`, nowISO, nowISO, headSHA, baseSHA)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "repo-data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+	cfg.GitHubRepo = "tree-db/demo"
+
+	orgDisc := true
+	reg := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "control-db"),
+		DisableTracesDB: true,
+		AllowRepoAdmin:  true,
+		AutoReview: &config.AutoReviewConfig{
+			Enabled:            true,
+			Mode:               config.AutoReviewModeShadow,
+			Allowlist:          []string{"github.com/tree-db/*"},
+			PollInterval:       "1h",
+			MaxConcurrency:     1,
+			Timeout:            "30s",
+			SkipExistingBefore: time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+			OrgDiscovery:       &orgDisc,
+		},
+	}
+
+	md, err := NewMultiWithRegistry("", reg, []config.NamedRepoConfig{{Name: "tree-db/demo", Config: cfg}}, "", "127.0.0.1:0", Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() { _ = md.Close() }()
+
+	// Fail closed before HTTP binds.
+	if err := md.StartAutoReview(context.Background()); err == nil {
+		t.Fatalf("expected StartAutoReview to fail closed when boundHTTPAddr is empty")
+	}
+
+	runner := &fakeAutoReviewRunner{}
+	md.SetAutoReviewTestHooks(ghSrv.URL, ghSrv.Client(), runner, nil)
+	md.mu.Lock()
+	md.boundHTTPAddr = "127.0.0.1:47337"
+	md.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := md.StartAutoReview(ctx); err != nil {
+		t.Fatalf("StartAutoReview: %v", err)
+	}
+
+	submitted := md.PollAutoReviewOnce(ctx)
+	if submitted != 1 {
+		t.Fatalf("expected 1 submitted org-discovered PR, got %d (searchHits=%d prHits=%d)", submitted, searchHits.Load(), prHits.Load())
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		recs, err := md.AutoReviewStore().List(autoreview.ListFilter{Repo: "tree-db/demo", Limit: 10})
+		if err == nil && len(recs) == 1 && recs[0].Status == autoreview.StatusShadow {
+			if recs[0].FindingsCount != 1 || recs[0].HeadSHA != headSHA {
+				t.Fatalf("unexpected shadow review record: %+v", recs[0])
+			}
+			// Second poll must neither re-hydrate unchanged PR via REST nor re-enqueue completed record.
+			if sub2 := md.PollAutoReviewOnce(ctx); sub2 != 0 {
+				t.Fatalf("expected 0 submissions on second poll for completed PR, got %d", sub2)
+			}
+			if gotHits := prHits.Load(); gotHits != 1 {
+				t.Fatalf("expected hydration cache to keep REST prHits=1, got %d", gotHits)
+			}
+			// Simulate a previously dropped/unreviewed PR still in hydration cache
+			// (no store record for its head SHA): next poll must retry it WITHOUT
+			// issuing another REST hydration call.
+			md.autoReviewMu.Lock()
+			cached := md.autoReviewHydrated["tree-db/demo#42"]
+			cached.cand.HeadSHA = baseSHA
+			md.autoReviewHydrated["tree-db/demo#42"] = cached
+			md.autoReviewMu.Unlock()
+			if sub3 := md.PollAutoReviewOnce(ctx); sub3 != 1 {
+				t.Fatalf("expected cached unreviewed PR to retry on next poll (submitted=1), got %d", sub3)
+			}
+			if gotHits := prHits.Load(); gotHits != 1 {
+				t.Fatalf("expected cached retry to avoid repeat REST hydration (prHits=1), got %d", gotHits)
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	recs, _ := md.AutoReviewStore().List(autoreview.ListFilter{Limit: 10})
+	t.Fatalf("timed out waiting for shadow auto-review completion; runnerCalls=%d recs=%+v", runner.calls.Load(), recs)
+}

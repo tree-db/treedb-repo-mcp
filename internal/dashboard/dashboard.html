@@ -2939,6 +2939,34 @@
     </div>
   </section>
 
+  <section class="panel" id="autoReviewsPanel">
+    <div class="sec-head">
+      <h2>Auto Reviews (Allowlisted GitHub PRs)</h2>
+      <div class="filters">
+        <span class="mono muted" style="font-size:12px" id="autoReviewsSummary">loading…</span>
+        <button class="sm" type="button" id="autoReviewsRefreshBtn">Refresh</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Repo / PR</th>
+            <th>Status</th>
+            <th>Mode</th>
+            <th>Findings</th>
+            <th>Runner / Model</th>
+            <th>Tokens / Latency</th>
+            <th>Updated</th>
+          </tr>
+        </thead>
+        <tbody id="autoReviewsBody">
+          <tr><td colspan="7" class="muted">Loading auto-review status…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
   <section class="panel" id="schemaPanel">
     <div class="sec-head">
       <h2>TreeDB Schema &amp; Index Health (<code>control.db</code>)</h2>
@@ -6569,9 +6597,97 @@ function toggleTheme() {
 }
 syncThemeControls();
 
+async function loadAutoReviews() {
+  const summaryEl = document.getElementById('autoReviewsSummary');
+  const tbody = document.getElementById('autoReviewsBody');
+  if (!summaryEl || !tbody) return;
+  try {
+    const resp = await fetch('/api/auto-reviews?limit=30');
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const data = await resp.json();
+    const allow = Array.isArray(data.allowlist) && data.allowlist.length ? data.allowlist.join(', ') : 'none';
+    const counts = data.counts || {};
+    summaryEl.textContent = (data.enabled ? 'enabled' : 'disabled') +
+      ' | mode=' + (data.mode || 'shadow') +
+      ' | allowlist=' + allow +
+      ' | total=' + (counts.total || 0) +
+      ' (completed=' + (counts.completed || 0) + ', shadow=' + (counts.shadow || 0) + ', failed=' + (counts.failed || 0) + ')';
+    tbody.replaceChildren();
+    const items = Array.isArray(data.items) ? data.items : [];
+    if (items.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 7;
+      td.className = 'muted';
+      td.textContent = data.enabled ? 'No automated PR reviews recorded yet.' : 'Auto-review is disabled in repos.toml.';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    for (const item of items) {
+      const tr = document.createElement('tr');
+      const tdRepo = document.createElement('td');
+      const label = (item.repo || '') + '#' + (item.pr_number || 0) + ' ' + ((item.head_sha || '').slice(0, 8));
+      const linkURL = item.posted_url || item.pr_url || '';
+      if (typeof linkURL === 'string' && (linkURL.startsWith('https://') || linkURL.startsWith('http://'))) {
+        const a = document.createElement('a');
+        a.href = linkURL;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = label;
+        tdRepo.appendChild(a);
+      } else {
+        tdRepo.textContent = label;
+      }
+      tr.appendChild(tdRepo);
+
+      const tdStatus = document.createElement('td');
+      tdStatus.className = 'mono';
+      tdStatus.textContent = item.status || '';
+      tr.appendChild(tdStatus);
+
+      const tdMode = document.createElement('td');
+      tdMode.className = 'mono';
+      tdMode.textContent = item.mode || '';
+      tr.appendChild(tdMode);
+
+      const tdFindings = document.createElement('td');
+      tdFindings.className = 'mono';
+      tdFindings.textContent = String(item.findings_count || 0) + ' (' + String(item.inline_count || 0) + ' inline)';
+      tr.appendChild(tdFindings);
+
+      const tdRunner = document.createElement('td');
+      tdRunner.className = 'mono';
+      tdRunner.textContent = (item.runner || '') + (item.model ? ' / ' + item.model : '');
+      tr.appendChild(tdRunner);
+
+      const tdMetrics = document.createElement('td');
+      tdMetrics.className = 'mono';
+      const toks = (item.input_tokens || 0) + (item.output_tokens || 0);
+      const sec = item.duration_ms ? (item.duration_ms / 1000).toFixed(1) + 's' : '0s';
+      tdMetrics.textContent = toks + ' tok / ' + sec;
+      tr.appendChild(tdMetrics);
+
+      const tdUpd = document.createElement('td');
+      tdUpd.className = 'mono muted';
+      tdUpd.textContent = item.updated_at_iso || item.created_at_iso || '';
+      tr.appendChild(tdUpd);
+
+      tbody.appendChild(tr);
+    }
+  } catch (err) {
+    summaryEl.textContent = 'error loading auto-reviews';
+  }
+}
+const autoReviewsRefreshBtn = document.getElementById('autoReviewsRefreshBtn');
+if (autoReviewsRefreshBtn) {
+  autoReviewsRefreshBtn.addEventListener('click', () => { loadAutoReviews(); });
+}
+
 refreshAll();
+loadAutoReviews();
 setInterval(updateLastUpdatedLabel, 1000);
-setInterval(() => { if (!paused && !refreshing && !document.hidden) refreshAll(); }, 10000);
+setInterval(() => { if (!paused && !refreshing && !document.hidden) { refreshAll(); loadAutoReviews(); } }, 10000);
 </script>
 </body>
 </html>

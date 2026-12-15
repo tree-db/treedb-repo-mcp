@@ -1,0 +1,921 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/buger/jsonparser"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
+	"github.com/tree-db/treedb-repo-mcp/skills"
+)
+
+const (
+	maxAutoReviewGitHubRespBytes = 4 * 1024 * 1024
+	autoReviewInitialPollDelay   = 5 * time.Second
+)
+
+// ErrAutoReviewUnavailable indicates the auto-review manager is not running.
+var ErrAutoReviewUnavailable = errors.New("auto-review manager is unavailable")
+
+// ErrAutoReviewPRNotFound indicates the requested GitHub pull request was not found.
+var ErrAutoReviewPRNotFound = errors.New("pull request not found")
+
+// DeriveAutoReviewMCPBaseURL normalizes the daemon's actual bound HTTP listener
+// address into a loopback MCP endpoint URL with optional profile query param.
+// Fails closed when boundHTTPAddr is empty (HTTP listener disabled or failed).
+func DeriveAutoReviewMCPBaseURL(boundHTTPAddr string, tlsEnabled bool, profile string) (string, error) {
+	addr := strings.TrimSpace(boundHTTPAddr)
+	if addr == "" {
+		return "", errors.New("auto_review requires an active HTTP listener (http_addr is disabled or failed to bind)")
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("auto_review invalid bound HTTP address %q: %w", addr, err)
+	}
+	if strings.TrimSpace(port) == "" {
+		return "", fmt.Errorf("auto_review bound HTTP address %q missing port", addr)
+	}
+	h := strings.TrimSpace(host)
+	if h == "" || h == "0.0.0.0" || h == "::" || h == "*" {
+		h = "127.0.0.1"
+	}
+	scheme := "http"
+	if tlsEnabled {
+		scheme = "https"
+	}
+	base := fmt.Sprintf("%s://%s/mcp", scheme, net.JoinHostPort(h, port))
+	p := strings.ToLower(strings.TrimSpace(profile))
+	if p == "" {
+		p = config.DefaultAutoReviewMCPProfile
+	}
+	if p != "full" {
+		base += "?profile=" + url.QueryEscape(p)
+	}
+	return base, nil
+}
+
+func (m *MultiDaemon) initAutoReviewStore() {
+	if m == nil || m.control == nil {
+		return
+	}
+	st, err := autoreview.OpenOnManager(m.control.CollectionManager(), m.control.SyncDurable, m.control.WriteMutex())
+	if err != nil {
+		m.logf("[auto-review] warning: open control.db auto-review store failed: %v", err)
+		return
+	}
+	m.autoReviewMu.Lock()
+	m.autoReviewStore = st
+	m.autoReviewMu.Unlock()
+}
+
+// AutoReviewConfig returns a copy of the configured [auto_review] block.
+func (m *MultiDaemon) AutoReviewConfig() config.AutoReviewConfig {
+	if m == nil {
+		return config.AutoReviewConfig{}
+	}
+	m.regMu.Lock()
+	defer m.regMu.Unlock()
+	if m.regConfig.AutoReview == nil {
+		return config.AutoReviewConfig{}
+	}
+	return *m.regConfig.AutoReview
+}
+
+// AutoReviewStore returns the persistent auto-review store (may be nil if ControlStore is nil).
+func (m *MultiDaemon) AutoReviewStore() *autoreview.Store {
+	if m == nil {
+		return nil
+	}
+	m.autoReviewMu.Lock()
+	defer m.autoReviewMu.Unlock()
+	return m.autoReviewStore
+}
+
+// AutoReviewManager returns the running auto-review Manager (nil when disabled or not started).
+func (m *MultiDaemon) AutoReviewManager() *autoreview.Manager {
+	if m == nil {
+		return nil
+	}
+	m.autoReviewMu.Lock()
+	defer m.autoReviewMu.Unlock()
+	return m.autoReviewMgr
+}
+
+// SetAutoReviewTestHooks injects test doubles for GitHub API base, HTTP client,
+// Runner, and Poster before Serve/StartAutoReview is called.
+func (m *MultiDaemon) SetAutoReviewTestHooks(apiBase string, httpClient *http.Client, runner autoreview.Runner, poster autoreview.Poster) {
+	if m == nil {
+		return
+	}
+	m.autoReviewMu.Lock()
+	defer m.autoReviewMu.Unlock()
+	m.autoReviewAPIBase = strings.TrimSpace(apiBase)
+	m.autoReviewHTTPClient = httpClient
+	m.autoReviewRunner = runner
+	m.autoReviewPoster = poster
+}
+
+// StartAutoReview starts the auto-review Manager and periodic PR discovery loop
+// when [auto_review].enabled = true. Fails closed (logs warning, does not start)
+// if HTTP is disabled or config/store is invalid.
+func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	cfg := m.AutoReviewConfig()
+	if !cfg.Enabled {
+		return nil
+	}
+	if err := cfg.Validate(); err != nil {
+		m.logf("[auto-review] warning: invalid [auto_review] config (%v); auto-review disabled", err)
+		return err
+	}
+	m.autoReviewMu.Lock()
+	if m.autoReviewMgr != nil {
+		m.autoReviewMu.Unlock()
+		return nil
+	}
+	st := m.autoReviewStore
+	apiBase := m.autoReviewAPIBase
+	httpClient := m.autoReviewHTTPClient
+	runner := m.autoReviewRunner
+	poster := m.autoReviewPoster
+	m.autoReviewMu.Unlock()
+
+	if st == nil {
+		err := errors.New("auto_review store is unavailable (control_dir not configured)")
+		m.logf("[auto-review] warning: %v; auto-review disabled", err)
+		return err
+	}
+
+	tlsEnabled := m.regConfig.TLS.Configured()
+	if tlsEnabled && m.regConfig.TLS.RequireClientCert {
+		err := errors.New("auto_review cannot connect to loopback MCP when tls.require_client_cert = true")
+		m.logf("[auto-review] warning: %v; auto-review disabled", err)
+		return err
+	}
+	mcpURL, err := DeriveAutoReviewMCPBaseURL(m.BoundHTTPAddr(), tlsEnabled, cfg.EffectiveMCPProfile())
+	if err != nil {
+		m.logf("[auto-review] warning: %v; auto-review disabled", err)
+		return err
+	}
+
+	if _, err := st.EnsureSkipBefore(time.Now().UTC()); err != nil {
+		m.logf("[auto-review] warning: initialize skip_existing_before failed: %v", err)
+	}
+
+	token := resolveAutoReviewGitHubToken()
+	if apiBase == "" {
+		apiBase = autoreview.DefaultGitHubAPIBase
+	}
+
+	mgr, err := autoreview.NewManager(autoreview.ManagerConfig{
+		Store:            st,
+		Config:           cfg,
+		MCPBaseURL:       mcpURL,
+		GitHubToken:      token,
+		GitHubAPIBase:    apiBase,
+		GitHubHTTPClient: httpClient,
+		SkillPrompt:      skills.CodeReviewSkillMD,
+		RepoDirResolver:  m.resolveAutoReviewRepoDir,
+		Runner:           runner,
+		Poster:           poster,
+		Logf:             m.logf,
+	})
+	if err != nil {
+		m.logf("[auto-review] warning: create manager failed (%v); auto-review disabled", err)
+		return err
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	arCtx, cancel := context.WithCancel(ctx)
+	mgr.Start(arCtx)
+
+	m.autoReviewMu.Lock()
+	m.autoReviewMgr = mgr
+	m.autoReviewCancel = cancel
+	m.autoReviewWg.Add(1)
+	m.autoReviewMu.Unlock()
+
+	pollInterval, err := cfg.EffectivePollInterval()
+	if err != nil || pollInterval <= 0 {
+		pollInterval = config.DefaultAutoReviewPollInterval
+	}
+
+	m.logf("[auto-review] started mode=%s runner=%s model=%s mcp=%s allowlist=%v poll=%s org_discovery=%t",
+		cfg.EffectiveMode(), cfg.EffectiveRunner(), cfg.RunnerModel, mcpURL, cfg.Allowlist, pollInterval, cfg.EffectiveOrgDiscovery())
+
+	go func() {
+		defer m.autoReviewWg.Done()
+		initTimer := time.NewTimer(autoReviewInitialPollDelay)
+		defer initTimer.Stop()
+		select {
+		case <-arCtx.Done():
+			return
+		case <-initTimer.C:
+			m.PollAutoReviewOnce(arCtx)
+		}
+		ticker := time.NewTicker(pollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-arCtx.Done():
+				return
+			case <-ticker.C:
+				m.PollAutoReviewOnce(arCtx)
+			}
+		}
+	}()
+	return nil
+}
+
+// StopAutoReview cancels the discovery loop and drains the auto-review worker pool.
+func (m *MultiDaemon) StopAutoReview() {
+	if m == nil {
+		return
+	}
+	m.autoReviewMu.Lock()
+	cancel := m.autoReviewCancel
+	mgr := m.autoReviewMgr
+	m.autoReviewCancel = nil
+	m.autoReviewMgr = nil
+	m.autoReviewMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	m.autoReviewWg.Wait()
+	if mgr != nil {
+		mgr.Close()
+	}
+}
+
+func (m *MultiDaemon) resolveAutoReviewRepoDir(ctx context.Context, rawRepo string) (string, error) {
+	norm := autoreview.NormalizeRepoPattern(rawRepo)
+	if norm == "" || !strings.Contains(norm, "/") {
+		return "", fmt.Errorf("auto-review: invalid repo slug %q", rawRepo)
+	}
+	if mr, err := m.resolveRepoHTTP(norm); err == nil && mr != nil && mr.Store != nil {
+		if dir := strings.TrimSpace(mr.Store.Config().RepoDir); dir != "" {
+			return dir, nil
+		}
+	}
+	// Check mounted repos by GitHubRepo config in case local alias differs.
+	for _, mr := range m.Repos() {
+		if mr == nil || mr.Store == nil {
+			continue
+		}
+		mrCfg := mr.Store.Config()
+		if autoreview.NormalizeRepoPattern(mrCfg.GitHubRepo) == norm || autoreview.NormalizeRepoPattern(mr.Name) == norm {
+			if dir := strings.TrimSpace(mrCfg.RepoDir); dir != "" {
+				return dir, nil
+			}
+		}
+	}
+	// Auto-mount unmounted allowlisted repos when allow_repo_admin is enabled.
+	syncGH := false
+	res, err := m.RegisterRepo(ctx, RegisterRepoRequest{
+		GitHubRepo:     norm,
+		Pinned:         false,
+		SyncGitHub:     &syncGH,
+		WaitLexicalSec: 30,
+		AddedBy:        "auto-review",
+	})
+	if err != nil {
+		return "", fmt.Errorf("auto-review: auto-mount %s: %w", norm, err)
+	}
+	if mr, err := m.resolveRepoHTTP(res.Name); err == nil && mr != nil && mr.Store != nil && strings.TrimSpace(mr.Store.Config().RepoDir) != "" {
+		return mr.Store.Config().RepoDir, nil
+	}
+	if mr, err := m.resolveRepoHTTP(norm); err == nil && mr != nil && mr.Store != nil && strings.TrimSpace(mr.Store.Config().RepoDir) != "" {
+		return mr.Store.Config().RepoDir, nil
+	}
+	return "", fmt.Errorf("auto-review: mounted repo %q has empty repo_dir", norm)
+}
+
+// PollAutoReviewOnce runs one discovery pass over mounted allowlisted repos and
+// (when org_discovery is enabled) GitHub org PR search + REST SHA hydration.
+func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
+	if m == nil {
+		return 0
+	}
+	mgr := m.AutoReviewManager()
+	if mgr == nil {
+		return 0
+	}
+	cfg := m.AutoReviewConfig()
+	skipBefore, err := m.effectiveAutoReviewSkipBefore(cfg)
+	if err != nil {
+		m.logf("[auto-review] warning: activation watermark lookup failed (%v); skipping discovery pass", err)
+		return 0
+	}
+	submitted := 0
+
+	// 1. Mounted allowlisted repos: consume open PRs already indexed in gh_items.
+	for _, mr := range m.Repos() {
+		if ctx.Err() != nil {
+			return submitted
+		}
+		if mr == nil || mr.Store == nil || mr.Store.Config().DisableGitHub {
+			continue
+		}
+		slug := autoreview.NormalizeRepoPattern(mr.Store.Config().GitHubRepo)
+		if slug == "" {
+			slug = autoreview.NormalizeRepoPattern(mr.Name)
+		}
+		if !autoreview.MatchAllowlist(slug, cfg.Allowlist, cfg.Denylist) {
+			continue
+		}
+		eng := mr.Engine
+		if eng == nil {
+			eng = search.NewEngine(mr.Store)
+		}
+		const mountedPageLimit = 200
+		const mountedMaxPages = 10
+		baseUpdatedAfter := ""
+		if !skipBefore.IsZero() {
+			baseUpdatedAfter = skipBefore.UTC().Format(time.RFC3339)
+		}
+		openOpts := search.GitHubOpenOptions{
+			Scope:        "prs",
+			State:        "open",
+			UpdatedAfter: baseUpdatedAfter,
+			Limit:        mountedPageLimit,
+		}
+		seenMountedPR := make(map[int]struct{})
+		inTiedSecond := false
+		var tiedTimestamp time.Time
+		for page := 0; page < mountedMaxPages; page++ {
+			if ctx.Err() != nil {
+				return submitted
+			}
+			resp, err := eng.ListGitHubOpen(ctx, openOpts)
+			if err != nil {
+				break
+			}
+			newItems := 0
+			var newestUpdated, oldestUpdated time.Time
+			minNumber := 0
+			for _, item := range resp.Items {
+				if _, dup := seenMountedPR[item.Number]; dup {
+					continue
+				}
+				seenMountedPR[item.Number] = struct{}{}
+				newItems++
+				itemUpdated := parseRFC3339Loose(item.UpdatedAt)
+				if !itemUpdated.IsZero() {
+					if newestUpdated.IsZero() || itemUpdated.After(newestUpdated) {
+						newestUpdated = itemUpdated
+					}
+					if oldestUpdated.IsZero() || itemUpdated.Before(oldestUpdated) {
+						oldestUpdated = itemUpdated
+					}
+				}
+				if item.Number > 0 && (minNumber == 0 || item.Number < minNumber) {
+					minNumber = item.Number
+				}
+				if item.Number <= 0 || strings.TrimSpace(item.HeadSHA) == "" {
+					continue
+				}
+				cand := autoreview.PRCandidate{
+					Repo:      slug,
+					PRNumber:  item.Number,
+					BaseSHA:   strings.TrimSpace(item.BaseSHA),
+					HeadSHA:   strings.TrimSpace(item.HeadSHA),
+					PRTitle:   item.Title,
+					PRAuthor:  item.Author,
+					PRURL:     item.URL,
+					IsDraft:   item.IsDraft,
+					IsBot:     item.IsBot,
+					CreatedAt: parseRFC3339Loose(item.CreatedAt),
+					UpdatedAt: itemUpdated,
+				}
+				if !candidatePassesFilters(cand, cfg, skipBefore) {
+					continue
+				}
+				if m.autoReviewShouldSkipPoll(cand, cfg) {
+					continue
+				}
+				if mgr.Submit(cand) {
+					submitted++
+				}
+			}
+			if inTiedSecond {
+				if len(resp.Items) == mountedPageLimit && newItems > 0 && minNumber > 1 {
+					openOpts.NumberMax = minNumber - 1
+					continue
+				}
+				// Finished exhausting tiedTimestamp; clear NumberMax before scanning older timestamps.
+				inTiedSecond = false
+				openOpts.UpdatedAfter = baseUpdatedAfter
+				openOpts.UpdatedBefore = tiedTimestamp.UTC().Add(-time.Second).Format(time.RFC3339)
+				openOpts.NumberMax = 0
+				if !skipBefore.IsZero() && tiedTimestamp.UTC().Add(-time.Second).Before(skipBefore.UTC()) {
+					break
+				}
+				continue
+			}
+			if len(resp.Items) < mountedPageLimit || newItems == 0 || oldestUpdated.IsZero() {
+				break
+			}
+			if oldestUpdated.Before(newestUpdated) {
+				openOpts.UpdatedBefore = oldestUpdated.UTC().Format(time.RFC3339)
+				openOpts.NumberMax = 0
+			} else if minNumber > 1 {
+				// Exhaust the tied second with UpdatedAfter==UpdatedBefore==T and NumberMax,
+				// then clear NumberMax before traversing timestamps < T.
+				inTiedSecond = true
+				tiedTimestamp = oldestUpdated
+				tiedISO := tiedTimestamp.UTC().Format(time.RFC3339)
+				openOpts.UpdatedAfter = tiedISO
+				openOpts.UpdatedBefore = tiedISO
+				openOpts.NumberMax = minNumber - 1
+			} else {
+				openOpts.UpdatedBefore = oldestUpdated.UTC().Add(-time.Second).Format(time.RFC3339)
+				openOpts.NumberMax = 0
+			}
+		}
+	}
+
+	// 2. Wildcard org discovery via GitHub Search + REST PR SHA hydration.
+	if cfg.EffectiveOrgDiscovery() {
+		orgs := autoreview.ExtractAllowlistOrgs(cfg.Allowlist)
+		for _, org := range orgs {
+			if ctx.Err() != nil {
+				return submitted
+			}
+			cands, err := m.discoverOrgOpenPRs(ctx, org, cfg, skipBefore)
+			if err != nil {
+				m.logf("[auto-review] org discovery (%s) warning: %v", org, err)
+				continue
+			}
+			for _, cand := range cands {
+				if m.autoReviewShouldSkipPoll(cand, cfg) {
+					continue
+				}
+				if mgr.Submit(cand) {
+					submitted++
+				}
+			}
+		}
+	}
+	return submitted
+}
+
+// TriggerAutoReview hydrates a single GitHub PR via REST and enqueues it
+// asynchronously for review, returning the queued summary, HTTP status code, and error.
+func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prNumber int, modeOverride string) (autoreview.ReviewRecord, int, error) {
+	if m == nil {
+		return autoreview.ReviewRecord{}, http.StatusServiceUnavailable, ErrAutoReviewUnavailable
+	}
+	mgr := m.AutoReviewManager()
+	if mgr == nil {
+		return autoreview.ReviewRecord{}, http.StatusServiceUnavailable, ErrAutoReviewUnavailable
+	}
+	normRepo := autoreview.NormalizeRepoPattern(rawRepo)
+	if normRepo == "" || !strings.Contains(normRepo, "/") || prNumber <= 0 {
+		return autoreview.ReviewRecord{}, http.StatusBadRequest, errors.New("repo (owner/repo) and pr (> 0) are required")
+	}
+	cfg := m.AutoReviewConfig()
+	if (len(cfg.Allowlist) > 0 || len(cfg.Denylist) > 0) && !autoreview.MatchAllowlist(normRepo, cfg.Allowlist, cfg.Denylist) {
+		return autoreview.ReviewRecord{}, http.StatusForbidden, fmt.Errorf("repo %q is not permitted by auto_review allowlist/denylist", normRepo)
+	}
+	cand, statusCode, err := m.hydrateGitHubPR(ctx, normRepo, prNumber)
+	if err != nil {
+		if statusCode == http.StatusNotFound {
+			return autoreview.ReviewRecord{}, http.StatusNotFound, fmt.Errorf("%w: %s#%d", ErrAutoReviewPRNotFound, normRepo, prNumber)
+		}
+		return autoreview.ReviewRecord{}, http.StatusBadGateway, err
+	}
+	mode := strings.ToLower(strings.TrimSpace(modeOverride))
+	if mode == "" {
+		mode = cfg.EffectiveMode()
+	}
+	recID := autoreview.ReviewRecordID(normRepo, prNumber, cand.HeadSHA)
+	if st := m.AutoReviewStore(); st != nil && recID != "" {
+		if existing, ok, gErr := st.Get(recID); gErr == nil && ok && m.autoReviewShouldSkipPoll(cand, cfg) {
+			return existing, http.StatusOK, nil
+		}
+	}
+	cand.Mode = mode
+	cand.Force = true
+	statusLabel := "queued"
+	subRes, retainedMode := mgr.TrySubmit(cand)
+	switch subRes {
+	case autoreview.SubmitQueued:
+		statusLabel = "queued"
+	case autoreview.SubmitDuplicate:
+		statusLabel = "already_queued"
+		if retainedMode != "" {
+			mode = retainedMode
+		}
+	case autoreview.SubmitQueueFull:
+		return autoreview.ReviewRecord{}, http.StatusTooManyRequests, errors.New("auto-review queue is full; retry later")
+	case autoreview.SubmitClosed:
+		return autoreview.ReviewRecord{}, http.StatusServiceUnavailable, ErrAutoReviewUnavailable
+	default:
+		return autoreview.ReviewRecord{}, http.StatusBadRequest, errors.New("invalid pull request candidate (missing valid base/head SHA)")
+	}
+	return autoreview.ReviewRecord{
+		ID:       recID,
+		Repo:     normRepo,
+		PRNumber: prNumber,
+		HeadSHA:  cand.HeadSHA,
+		BaseSHA:  cand.BaseSHA,
+		PRTitle:  cand.PRTitle,
+		PRAuthor: cand.PRAuthor,
+		PRURL:    cand.PRURL,
+		Mode:     mode,
+		Status:   statusLabel,
+	}, http.StatusAccepted, nil
+}
+
+func (m *MultiDaemon) effectiveAutoReviewSkipBefore(cfg config.AutoReviewConfig) (time.Time, error) {
+	if t, ok, err := cfg.EffectiveSkipExistingBefore(); err != nil {
+		return time.Time{}, err
+	} else if ok {
+		return t, nil
+	}
+	st := m.AutoReviewStore()
+	if st == nil {
+		return time.Time{}, errors.New("auto-review store unavailable")
+	}
+	return st.EnsureSkipBefore(time.Now().UTC())
+}
+
+func candidatePassesFilters(cand autoreview.PRCandidate, cfg config.AutoReviewConfig, skipBefore time.Time) bool {
+	if cfg.EffectiveSkipDrafts() && cand.IsDraft {
+		return false
+	}
+	if cfg.EffectiveSkipBots() && cand.IsBot {
+		return false
+	}
+	if !skipBefore.IsZero() {
+		refTime := cand.UpdatedAt
+		if refTime.IsZero() {
+			refTime = cand.CreatedAt
+		}
+		if !refTime.IsZero() && refTime.Before(skipBefore) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *MultiDaemon) autoReviewAPIClient() (string, *http.Client, string) {
+	m.autoReviewMu.Lock()
+	apiBase := m.autoReviewAPIBase
+	client := m.autoReviewHTTPClient
+	m.autoReviewMu.Unlock()
+	if apiBase == "" {
+		apiBase = autoreview.DefaultGitHubAPIBase
+	}
+	apiBase = strings.TrimRight(apiBase, "/")
+	if client == nil {
+		client = &http.Client{Timeout: 20 * time.Second}
+	}
+	return apiBase, client, resolveAutoReviewGitHubToken()
+}
+
+func (m *MultiDaemon) doGitHubGET(ctx context.Context, rawURL string) ([]byte, int, error) {
+	apiBase, baseClient, token := m.autoReviewAPIClient()
+	originU, originErr := url.Parse(apiBase)
+	copied := *baseClient
+	origCheck := baseClient.CheckRedirect
+	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if token != "" && (req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https")) {
+			return errors.New("auto-review: refusing non-HTTPS redirect with GitHub token")
+		}
+		if originErr != nil || req.URL == nil ||
+			!strings.EqualFold(req.URL.Scheme, originU.Scheme) ||
+			!strings.EqualFold(req.URL.Host, originU.Host) {
+			return errors.New("auto-review: refusing cross-origin GitHub redirect")
+		}
+		if origCheck != nil {
+			return origCheck(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "treedb-repo-mcp-autoreview")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := copied.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAutoReviewGitHubRespBytes))
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return body, resp.StatusCode, fmt.Errorf("github GET %s returned HTTP %d", rawURL, resp.StatusCode)
+	}
+	return body, resp.StatusCode, nil
+}
+
+func (m *MultiDaemon) discoverOrgOpenPRs(ctx context.Context, org string, cfg config.AutoReviewConfig, skipBefore time.Time) ([]autoreview.PRCandidate, error) {
+	apiBase, _, _ := m.autoReviewAPIClient()
+	q := url.QueryEscape(fmt.Sprintf("is:pr is:open org:%s", org))
+	const (
+		perPage  = 100
+		maxPages = 5
+	)
+	type searchHit struct {
+		repo      string
+		prNumber  int
+		updatedAt time.Time
+		createdAt time.Time
+	}
+	var hits []searchHit
+	seenHit := make(map[string]struct{}, 64)
+	for page := 1; page <= maxPages; page++ {
+		if ctx.Err() != nil {
+			break
+		}
+		searchURL := fmt.Sprintf("%s/search/issues?q=%s&sort=updated&order=desc&per_page=%d&page=%d", apiBase, q, perPage, page)
+		body, _, err := m.doGitHubGET(ctx, searchURL)
+		if err != nil {
+			if page == 1 {
+				return nil, err
+			}
+			m.logf("[auto-review] org discovery (%s) page %d warning: %v", org, page, err)
+			break
+		}
+		pageCount := 0
+		hitOldBoundary := false
+		_, _ = jsonparser.ArrayEach(body, func(val []byte, dt jsonparser.ValueType, _ int, _ error) {
+			if dt != jsonparser.Object {
+				return
+			}
+			pageCount++
+			num, err := jsonparser.GetInt(val, "number")
+			if err != nil || num <= 0 {
+				return
+			}
+			updStr, _ := jsonparser.GetString(val, "updated_at")
+			creStr, _ := jsonparser.GetString(val, "created_at")
+			upd := parseRFC3339Loose(updStr)
+			cre := parseRFC3339Loose(creStr)
+			if !skipBefore.IsZero() {
+				ref := upd
+				if ref.IsZero() {
+					ref = cre
+				}
+				if !ref.IsZero() && ref.Before(skipBefore) {
+					hitOldBoundary = true
+					return
+				}
+			}
+			repoURL, err := jsonparser.GetString(val, "repository_url")
+			if err != nil || repoURL == "" {
+				return
+			}
+			slug := repoSlugFromAPIURL(repoURL)
+			if !autoreview.MatchAllowlist(slug, cfg.Allowlist, cfg.Denylist) {
+				return
+			}
+			key := fmt.Sprintf("%s#%d", slug, num)
+			if _, dup := seenHit[key]; dup {
+				return
+			}
+			seenHit[key] = struct{}{}
+			hits = append(hits, searchHit{
+				repo:      slug,
+				prNumber:  int(num),
+				updatedAt: upd,
+				createdAt: cre,
+			})
+		}, "items")
+		if pageCount < perPage || hitOldBoundary {
+			break
+		}
+	}
+
+	out := make([]autoreview.PRCandidate, 0, len(hits))
+	for _, h := range hits {
+		if ctx.Err() != nil {
+			break
+		}
+		hKey := fmt.Sprintf("%s#%d", h.repo, h.prNumber)
+		var (
+			cand     autoreview.PRCandidate
+			fromCache bool
+		)
+		if !h.updatedAt.IsZero() {
+			m.autoReviewMu.Lock()
+			entry, seen := m.autoReviewHydrated[hKey]
+			m.autoReviewMu.Unlock()
+			if seen && !h.updatedAt.After(entry.updatedAt) {
+				cand = entry.cand
+				fromCache = true
+			}
+		}
+		if !fromCache {
+			var err error
+			cand, _, err = m.hydrateGitHubPR(ctx, h.repo, h.prNumber)
+			if err != nil {
+				m.logf("[auto-review] hydrate %s#%d warning: %v", h.repo, h.prNumber, err)
+				continue
+			}
+			if !h.updatedAt.IsZero() {
+				m.autoReviewMu.Lock()
+				if m.autoReviewHydrated == nil {
+					m.autoReviewHydrated = make(map[string]autoReviewHydratedEntry, 64)
+				}
+				if len(m.autoReviewHydrated) >= 2048 {
+					clear(m.autoReviewHydrated)
+				}
+				m.autoReviewHydrated[hKey] = autoReviewHydratedEntry{
+					updatedAt: h.updatedAt,
+					cand:      cand,
+				}
+				m.autoReviewMu.Unlock()
+			}
+		}
+		if !candidatePassesFilters(cand, cfg, skipBefore) {
+			continue
+		}
+		out = append(out, cand)
+	}
+	return out, nil
+}
+
+func (m *MultiDaemon) autoReviewShouldSkipPoll(cand autoreview.PRCandidate, cfg config.AutoReviewConfig) bool {
+	st := m.AutoReviewStore()
+	if st == nil {
+		return false
+	}
+	recID := autoreview.ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
+	if recID == "" {
+		return false
+	}
+	rec, ok, err := st.Get(recID)
+	if err != nil || !ok {
+		return false
+	}
+	switch rec.Status {
+	case autoreview.StatusRunning:
+		// Allow stale running claims through so Manager.RunOnce can reclaim
+		// them and reconcile any already-posted GitHub review marker.
+		timeout, tErr := cfg.EffectiveTimeout()
+		if tErr != nil || timeout <= 0 {
+			timeout = config.DefaultAutoReviewTimeout
+		}
+		staleAfter := 2 * timeout
+		if staleAfter < 2*time.Minute {
+			staleAfter = 2 * time.Minute
+		}
+		refUnix := rec.UpdatedAt
+		if refUnix <= 0 {
+			refUnix = rec.CreatedAt
+		}
+		if refUnix <= 0 || time.Since(time.Unix(refUnix, 0).UTC()) > staleAfter {
+			return false
+		}
+		return true
+	case autoreview.StatusFailed:
+		// Allow stale-reclaimed failed records through to worker reconciliation.
+		if rec.StaleReclaimed {
+			return false
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+func (m *MultiDaemon) hydrateGitHubPR(ctx context.Context, normRepo string, prNumber int) (autoreview.PRCandidate, int, error) {
+	owner, name, ok := strings.Cut(normRepo, "/")
+	if !ok || owner == "" || name == "" {
+		return autoreview.PRCandidate{}, http.StatusBadRequest, fmt.Errorf("invalid repo %q", normRepo)
+	}
+	apiBase, _, _ := m.autoReviewAPIClient()
+	prURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", apiBase, url.PathEscape(owner), url.PathEscape(name), prNumber)
+	body, status, err := m.doGitHubGET(ctx, prURL)
+	if err != nil {
+		return autoreview.PRCandidate{}, status, err
+	}
+	var cand autoreview.PRCandidate
+	cand.Repo = normRepo
+	cand.PRNumber = prNumber
+	var scratch []byte
+	_ = jsoncodec.DecodeObject(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		switch string(key) {
+		case "title":
+			cand.PRTitle, _ = jsoncodec.String(val, dt, &scratch)
+		case "body":
+			cand.PRBody, _ = jsoncodec.String(val, dt, &scratch)
+		case "html_url":
+			cand.PRURL, _ = jsoncodec.String(val, dt, &scratch)
+		case "draft":
+			cand.IsDraft, _ = jsoncodec.Bool(val, dt)
+		case "created_at":
+			s, _ := jsoncodec.String(val, dt, &scratch)
+			cand.CreatedAt = parseRFC3339Loose(s)
+		case "updated_at":
+			s, _ := jsoncodec.String(val, dt, &scratch)
+			cand.UpdatedAt = parseRFC3339Loose(s)
+		case "head":
+			if dt == jsonparser.Object {
+				if sha, err := jsonparser.GetString(val, "sha"); err == nil {
+					cand.HeadSHA = strings.TrimSpace(sha)
+				}
+			}
+		case "base":
+			if dt == jsonparser.Object {
+				if sha, err := jsonparser.GetString(val, "sha"); err == nil {
+					cand.BaseSHA = strings.TrimSpace(sha)
+				}
+			}
+		case "user":
+			if dt == jsonparser.Object {
+				if login, err := jsonparser.GetString(val, "login"); err == nil {
+					cand.PRAuthor = strings.TrimSpace(login)
+				}
+				if utype, err := jsonparser.GetString(val, "type"); err == nil && strings.EqualFold(utype, "Bot") {
+					cand.IsBot = true
+				}
+			}
+		}
+		return nil
+	})
+	if strings.HasSuffix(strings.ToLower(cand.PRAuthor), "[bot]") {
+		cand.IsBot = true
+	}
+	if cand.HeadSHA == "" {
+		return autoreview.PRCandidate{}, http.StatusBadGateway, fmt.Errorf("github PR %s#%d missing head.sha", normRepo, prNumber)
+	}
+	return cand, http.StatusOK, nil
+}
+
+func repoSlugFromAPIURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 2 {
+		return ""
+	}
+	return autoreview.NormalizeRepoPattern(parts[len(parts)-2] + "/" + parts[len(parts)-1])
+}
+
+func parseRFC3339Loose(s string) time.Time {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t
+	}
+	if unix, err := strconv.ParseInt(s, 10, 64); err == nil && unix > 0 {
+		return time.Unix(unix, 0).UTC()
+	}
+	return time.Time{}
+}
+
+func resolveAutoReviewGitHubToken() string {
+	for _, k := range []string{"GITHUB_TOKEN", "GH_TOKEN"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "gh", "auth", "token").Output()
+	if err == nil {
+		if tok := strings.TrimSpace(string(out)); tok != "" {
+			return tok
+		}
+	}
+	return ""
+}

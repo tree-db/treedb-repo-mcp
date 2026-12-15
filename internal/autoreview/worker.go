@@ -31,6 +31,7 @@ type PRCandidate struct {
 	IsBot     bool
 	CreatedAt time.Time
 	UpdatedAt time.Time
+	Mode      string // optional override ("dry_run", "shadow", "comment"); defaults to Config.EffectiveMode()
 	Force     bool
 }
 
@@ -77,7 +78,7 @@ type Manager struct {
 	closed          bool
 	workerCtx       context.Context
 	cancel          context.CancelFunc
-	inQueued        map[string]struct{}
+	inQueued        map[string]string
 	pendingReleases map[string]pendingReleaseEntry
 	wg              sync.WaitGroup
 }
@@ -148,7 +149,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		timeout:         timeout,
 		queue:           make(chan PRCandidate, queueSize),
 		stopCh:          make(chan struct{}),
-		inQueued:        make(map[string]struct{}),
+		inQueued:        make(map[string]string),
 		pendingReleases: make(map[string]pendingReleaseEntry),
 	}, nil
 }
@@ -209,34 +210,57 @@ func (m *Manager) workerLoop(ctx context.Context) {
 	}
 }
 
-// Submit performs a non-blocking bounded enqueue of cand for background review.
-// Returns false if the manager is closed, the candidate is invalid/duplicate in
-// the queue, or the queue is full.
-func (m *Manager) Submit(cand PRCandidate) bool {
+// SubmitResult classifies the outcome of a non-blocking Manager.TrySubmit call.
+type SubmitResult string
+
+const (
+	SubmitQueued    SubmitResult = "queued"
+	SubmitDuplicate SubmitResult = "duplicate"
+	SubmitQueueFull SubmitResult = "queue_full"
+	SubmitClosed    SubmitResult = "closed"
+	SubmitInvalid   SubmitResult = "invalid"
+)
+
+// TrySubmit performs a non-blocking bounded enqueue of cand and distinguishes
+// fresh enqueues from duplicates (returning the retained mode), queue exhaustion,
+// closed manager, or invalid inputs.
+func (m *Manager) TrySubmit(cand PRCandidate) (SubmitResult, string) {
 	if m == nil {
-		return false
+		return SubmitClosed, ""
 	}
 	normRepo := NormalizeRepoPattern(cand.Repo)
 	if normRepo == "" || cand.PRNumber <= 0 || !IsValidCommitSHA(cand.HeadSHA) || !IsValidCommitSHA(cand.BaseSHA) {
-		return false
+		return SubmitInvalid, ""
 	}
 	recID := ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
+	effMode := strings.ToLower(strings.TrimSpace(cand.Mode))
+	if effMode == "" {
+		effMode = m.cfg.EffectiveMode()
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
-		return false
+		return SubmitClosed, ""
 	}
-	if _, exists := m.inQueued[recID]; exists {
-		return false
+	if existingMode, exists := m.inQueued[recID]; exists {
+		return SubmitDuplicate, existingMode
 	}
 	select {
 	case m.queue <- cand:
-		m.inQueued[recID] = struct{}{}
-		return true
+		m.inQueued[recID] = effMode
+		return SubmitQueued, effMode
 	default:
-		return false
+		return SubmitQueueFull, ""
 	}
+}
+
+// Submit performs a non-blocking bounded enqueue of cand for background review.
+// Returns false if the manager is closed, the candidate is invalid/duplicate in
+// the queue, or the queue is full.
+func (m *Manager) Submit(cand PRCandidate) bool {
+	res, _ := m.TrySubmit(cand)
+	return res == SubmitQueued
 }
 
 // Close stops all background workers and waits for in-flight reviews to finish.
@@ -328,6 +352,14 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	}
 
 	mode := m.cfg.EffectiveMode()
+	if ovMode := strings.ToLower(strings.TrimSpace(cand.Mode)); ovMode != "" {
+		switch ovMode {
+		case config.AutoReviewModeDryRun, config.AutoReviewModeShadow, config.AutoReviewModeComment:
+			mode = ovMode
+		default:
+			return ReviewRecord{}, fmt.Errorf("autoreview: invalid mode override %q", cand.Mode)
+		}
+	}
 	runnerName := m.cfg.EffectiveRunner()
 	modelName := strings.TrimSpace(m.cfg.RunnerModel)
 	minSev := m.cfg.EffectiveMinSeverity()

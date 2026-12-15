@@ -1,0 +1,252 @@
+package dashboard
+
+import (
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/buger/jsonparser"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+)
+
+const maxAutoReviewRunBodyBytes = 64 * 1024
+
+type autoReviewCounts struct {
+	Total       int `json:"total"`
+	Running     int `json:"running"`
+	Shadow      int `json:"shadow"`
+	DryRun      int `json:"dry_run"`
+	Completed   int `json:"completed"`
+	Skipped     int `json:"skipped"`
+	Failed      int `json:"failed"`
+	TotalIssues int `json:"total_findings"`
+}
+
+func writeAutoReviewError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"error": msg})
+}
+
+func summarizeAutoReviewRecords(items []autoreview.ReviewRecord) autoReviewCounts {
+	var c autoReviewCounts
+	c.Total = len(items)
+	for _, r := range items {
+		c.TotalIssues += r.FindingsCount
+		switch r.Status {
+		case autoreview.StatusRunning:
+			c.Running++
+		case autoreview.StatusShadow:
+			c.Shadow++
+		case autoreview.StatusDryRun:
+			c.DryRun++
+		case autoreview.StatusCompleted:
+			c.Completed++
+		case autoreview.StatusSkipped, autoreview.StatusSkippedAlreadyPosted:
+			c.Skipped++
+		case autoreview.StatusFailed:
+			c.Failed++
+		}
+	}
+	return c
+}
+
+func (h *Handler) autoReviewSummary() map[string]any {
+	if h == nil || h.md == nil {
+		return map[string]any{
+			"enabled": false,
+			"counts":  autoReviewCounts{},
+		}
+	}
+	cfg := h.md.AutoReviewConfig()
+	var items []autoreview.ReviewRecord
+	if st := h.md.AutoReviewStore(); st != nil {
+		if list, err := st.List(autoreview.ListFilter{Limit: 200}); err == nil {
+			items = list
+		}
+	}
+	counts := summarizeAutoReviewRecords(items)
+	return map[string]any{
+		"enabled":              cfg.Enabled,
+		"running_manager":      h.md.AutoReviewManager() != nil,
+		"mode":                 cfg.EffectiveMode(),
+		"allowlist":            cfg.Allowlist,
+		"denylist":             cfg.Denylist,
+		"runner":               cfg.EffectiveRunner(),
+		"runner_model":         cfg.RunnerModel,
+		"skip_existing_before": cfg.SkipExistingBefore,
+		"counts":               counts,
+	}
+}
+
+func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeAutoReviewError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if h == nil || h.md == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"enabled":              false,
+			"mode":                 config.DefaultAutoReviewMode,
+			"allowlist":            []string{},
+			"denylist":             []string{},
+			"runner":               config.DefaultAutoReviewRunner,
+			"runner_model":         "",
+			"skip_existing_before": "",
+			"counts":               autoReviewCounts{},
+			"items":                []autoreview.ReviewRecord{},
+		})
+		return
+	}
+
+	cfg := h.md.AutoReviewConfig()
+	q := r.URL.Query()
+	repoFilter := strings.TrimSpace(q.Get("repo"))
+	statusFilter := strings.TrimSpace(q.Get("status"))
+	limit := 50
+	if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
+		if v, err := strconv.Atoi(rawLim); err == nil && v > 0 {
+			limit = v
+		}
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	items := []autoreview.ReviewRecord{}
+	var allForCounts []autoreview.ReviewRecord
+	if st := h.md.AutoReviewStore(); st != nil {
+		if list, err := st.List(autoreview.ListFilter{
+			Repo:   repoFilter,
+			Status: statusFilter,
+			Limit:  limit,
+		}); err == nil && list != nil {
+			items = list
+		}
+		if all, err := st.List(autoreview.ListFilter{Repo: repoFilter, Limit: 500}); err == nil {
+			allForCounts = all
+		}
+	}
+	allowlist := cfg.Allowlist
+	if allowlist == nil {
+		allowlist = []string{}
+	}
+	denylist := cfg.Denylist
+	if denylist == nil {
+		denylist = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled":              cfg.Enabled,
+		"running_manager":      h.md.AutoReviewManager() != nil,
+		"mode":                 cfg.EffectiveMode(),
+		"allowlist":            allowlist,
+		"denylist":             denylist,
+		"runner":               cfg.EffectiveRunner(),
+		"runner_model":         cfg.RunnerModel,
+		"skip_existing_before": cfg.SkipExistingBefore,
+		"counts":               summarizeAutoReviewRecords(allForCounts),
+		"items":                items,
+	})
+}
+
+func (h *Handler) handleAutoReviewsRun(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeAutoReviewError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if h == nil || h.md == nil {
+		writeAutoReviewError(w, http.StatusServiceUnavailable, "auto-review manager is unavailable")
+		return
+	}
+	if !h.md.RegistryConfigSnapshot().AllowRepoAdmin {
+		writeAutoReviewError(w, http.StatusForbidden, "auto-review manual run requires allow_repo_admin = true in repos.toml")
+		return
+	}
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if !strings.HasPrefix(ct, "application/json") {
+		writeAutoReviewError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxAutoReviewRunBodyBytes+1))
+	if err != nil {
+		writeAutoReviewError(w, http.StatusBadRequest, "read request body: "+err.Error())
+		return
+	}
+	if len(body) > maxAutoReviewRunBodyBytes {
+		writeAutoReviewError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+
+	var (
+		repo    string
+		prNum   int
+		mode    string
+		scratch []byte
+	)
+	if err := jsoncodec.DecodeObjectStrict(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		var dErr error
+		switch string(key) {
+		case "repo":
+			repo, dErr = jsoncodec.String(val, dt, &scratch)
+		case "pr":
+			prNum, dErr = jsoncodec.Int(val, dt)
+		case "mode":
+			mode, dErr = jsoncodec.String(val, dt, &scratch)
+		default:
+			return errors.New("unknown field " + string(key))
+		}
+		return dErr
+	}); err != nil {
+		writeAutoReviewError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		return
+	}
+
+	normRepo := autoreview.NormalizeRepoPattern(repo)
+	if normRepo == "" || !strings.Contains(normRepo, "/") {
+		writeAutoReviewError(w, http.StatusBadRequest, "repo must be a valid owner/repo slug")
+		return
+	}
+	if prNum <= 0 {
+		writeAutoReviewError(w, http.StatusBadRequest, "pr must be a positive integer")
+		return
+	}
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode != "" && mode != config.AutoReviewModeShadow && mode != config.AutoReviewModeComment && mode != config.AutoReviewModeDryRun {
+		writeAutoReviewError(w, http.StatusBadRequest, "invalid mode (want shadow, comment, or dry_run)")
+		return
+	}
+
+	rec, status, err := h.md.TriggerAutoReview(r.Context(), normRepo, prNum, mode)
+	if err != nil {
+		if errors.Is(err, daemon.ErrAutoReviewUnavailable) {
+			writeAutoReviewError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		if errors.Is(err, daemon.ErrAutoReviewPRNotFound) {
+			writeAutoReviewError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if status <= 0 {
+			status = http.StatusBadGateway
+		}
+		writeAutoReviewError(w, status, err.Error())
+		return
+	}
+
+	if status <= 0 {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, map[string]any{
+		"id":       rec.ID,
+		"status":   rec.Status,
+		"repo":     rec.Repo,
+		"pr":       rec.PRNumber,
+		"head_sha": rec.HeadSHA,
+		"mode":     rec.Mode,
+	})
+}
