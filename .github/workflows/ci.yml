@@ -63,4 +63,4 @@ jobs:
         with:
           node-version: "22"
       - run: node scripts/sync-agent-site.mjs --check design-source
-      - run: node --test internal/dashboard/outcomes.test.mjs
+      - run: bash -c 'shopt -s nullglob; node --test internal/dashboard/outcomes.test.mjs internal/dashboard/app/shell.test.mjs internal/dashboard/app/views/*.test.mjs'

@@ -616,7 +616,19 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 		serveAgentFile(w, r, strings.TrimPrefix(r.URL.Path, "/dashboard/"))
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, "/dashboard/app/") {
+		serveAppFile(w, r, strings.TrimPrefix(r.URL.Path, "/dashboard/app/"))
+		return
+	}
 	switch r.URL.Path {
+	case "/dashboard/next", "/dashboard/next/":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(unifiedAppPage)
 	case "/dashboard", "/dashboard/", "/dashboard/operations":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
