@@ -1,0 +1,1130 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+// Lightweight DOM shim for zero-dependency Node testing of ES module views.
+class FakeNode {
+  constructor(nodeType) {
+    this.nodeType = nodeType;
+    this.parentNode = null;
+    this.childNodes = [];
+  }
+  appendChild(child) {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+  removeChild(child) {
+    const i = this.childNodes.indexOf(child);
+    if (i >= 0) {
+      this.childNodes.splice(i, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+  replaceChildren(...nodes) {
+    for (const c of this.childNodes) c.parentNode = null;
+    this.childNodes = [];
+    for (const n of nodes) this.appendChild(n);
+  }
+  get textContent() {
+    if (this.nodeType === 3) return this._text || '';
+    return this.childNodes.map((c) => c.textContent).join('');
+  }
+  set textContent(val) {
+    if (this.nodeType === 3) {
+      this._text = String(val ?? '');
+      return;
+    }
+    for (const c of this.childNodes) c.parentNode = null;
+    this.childNodes = [];
+    if (val !== undefined && val !== null && String(val) !== '') {
+      this.appendChild(new FakeTextNode(String(val)));
+    }
+  }
+}
+
+class FakeTextNode extends FakeNode {
+  constructor(text) {
+    super(3);
+    this._text = String(text ?? '');
+  }
+}
+
+function camelToDash(s) {
+  return s.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase());
+}
+
+function dashToCamel(s) {
+  return s.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+}
+
+class FakeElement extends FakeNode {
+  constructor(tagName) {
+    super(1);
+    this.tagName = String(tagName).toUpperCase();
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.style = {};
+    this.value = '';
+    this.checked = false;
+    this.hidden = false;
+    this.disabled = false;
+    const self = this;
+    this.dataset = new Proxy({}, {
+      get(_t, prop) {
+        if (typeof prop !== 'string') return undefined;
+        return self.attributes.get('data-' + camelToDash(prop));
+      },
+      set(_t, prop, val) {
+        if (typeof prop === 'string') {
+          self.attributes.set('data-' + camelToDash(prop), String(val));
+        }
+        return true;
+      },
+      deleteProperty(_t, prop) {
+        if (typeof prop === 'string') {
+          self.attributes.delete('data-' + camelToDash(prop));
+        }
+        return true;
+      },
+    });
+  }
+  get id() { return this.attributes.get('id') || ''; }
+  set id(v) { this.attributes.set('id', String(v)); }
+  get className() { return this.attributes.get('class') || ''; }
+  set className(v) { this.attributes.set('class', String(v)); }
+  setAttribute(k, v) {
+    const key = String(k).toLowerCase();
+    const val = String(v);
+    this.attributes.set(key, val);
+    if (key === 'value') this.value = val;
+    if (key === 'checked') this.checked = true;
+    if (key === 'disabled') this.disabled = true;
+    if (key === 'hidden') this.hidden = true;
+  }
+  getAttribute(k) {
+    const key = String(k).toLowerCase();
+    return this.attributes.has(key) ? this.attributes.get(key) : null;
+  }
+  hasAttribute(k) {
+    return this.attributes.has(String(k).toLowerCase());
+  }
+  removeAttribute(k) {
+    const key = String(k).toLowerCase();
+    this.attributes.delete(key);
+    if (key === 'checked') this.checked = false;
+    if (key === 'disabled') this.disabled = false;
+    if (key === 'hidden') this.hidden = false;
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(fn);
+  }
+  removeEventListener(type, fn) {
+    this.listeners.get(type)?.delete(fn);
+  }
+  dispatchEvent(ev) {
+    ev.target = ev.target || this;
+    let cur = this;
+    while (cur) {
+      ev.currentTarget = cur;
+      const fns = cur.listeners?.get(ev.type);
+      if (fns) {
+        for (const fn of [...fns]) fn(ev);
+      }
+      if (ev.cancelBubble) break;
+      cur = cur.parentNode;
+    }
+    return !ev.defaultPrevented;
+  }
+  click() {
+    this.dispatchEvent({
+      type: 'click',
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.cancelBubble = true; },
+    });
+  }
+  matches(selector) {
+    const sel = selector.trim();
+    if (!sel) return false;
+    // Support simple selectors: tag, .class, #id, [attr], [attr="val"], [attr*="val"]
+    const attrRe = /\[([^\]=*]+)(?:(\*)?="([^"]*)")?\]/g;
+    let rest = sel;
+    let m;
+    while ((m = attrRe.exec(sel)) !== null) {
+      const attrName = m[1].trim();
+      const isContains = m[2] === '*';
+      const attrVal = m[3];
+      if (!this.hasAttribute(attrName)) return false;
+      const actual = this.getAttribute(attrName) || '';
+      if (attrVal !== undefined) {
+        if (isContains) {
+          if (!actual.includes(attrVal)) return false;
+        } else if (actual !== attrVal) {
+          return false;
+        }
+      }
+      rest = rest.replace(m[0], '');
+    }
+    const idMatch = /#([a-zA-Z0-9_-]+)/.exec(rest);
+    if (idMatch) {
+      if (this.id !== idMatch[1]) return false;
+      rest = rest.replace(idMatch[0], '');
+    }
+    const classes = [];
+    const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+    while ((m = clsRe.exec(rest)) !== null) {
+      classes.push(m[1]);
+    }
+    rest = rest.replace(/\.([a-zA-Z0-9_-]+)/g, '');
+    if (classes.length) {
+      const mine = this.className.split(/\s+/).filter(Boolean);
+      for (const c of classes) {
+        if (!mine.includes(c)) return false;
+      }
+    }
+    const tag = rest.trim();
+    if (tag && tag !== '*' && this.tagName !== tag.toUpperCase()) return false;
+    return true;
+  }
+  closest(selector) {
+    let cur = this;
+    while (cur && cur.nodeType === 1) {
+      if (cur.matches(selector)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  querySelectorAll(selector) {
+    const out = [];
+    const walk = (node) => {
+      for (const c of node.childNodes) {
+        if (c.nodeType === 1) {
+          if (c.matches(selector)) out.push(c);
+          walk(c);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+}
+
+globalThis.Node = FakeNode;
+globalThis.document = {
+  createElement: (tag) => new FakeElement(tag),
+  createTextNode: (text) => new FakeTextNode(text),
+};
+
+const components = await import('../components.js');
+const { default: telemetryView } = await import('./telemetry.js');
+
+function makeCtx(overrides = {}) {
+  const root = document.createElement('div');
+  const calls = [];
+  const subviewHistory = [];
+  const navigateCalls = [];
+  const searchSummaries = [];
+  const toasts = [];
+  const state = {
+    view: 'telemetry',
+    subview: 'calls',
+    repo: '',
+    window: '24h',
+    search: '',
+    anchor: '',
+    params: {},
+    mode: 'multi-repo',
+    overview: { mode: 'multi-repo' },
+    ...overrides.state,
+  };
+
+  const responder = overrides.responder || ((path) => ({}));
+
+  const get = async (path, _opts) => {
+    calls.push(path);
+    return responder(path);
+  };
+
+  const batch = async (requests, _opts) => {
+    const results = {};
+    for (const req of requests) {
+      calls.push(req.path);
+      try {
+        const body = await responder(req.path);
+        results[req.id] = { status: 200, elapsed_ms: 1, body };
+      } catch (err) {
+        results[req.id] = { status: err.status || 500, elapsed_ms: 1, body: { error: err.message } };
+      }
+    }
+    return { elapsed_ms: 1, count: requests.length, results };
+  };
+
+  const ctx = {
+    root,
+    state,
+    api: { get, batch, post: async () => ({}), del: async () => ({}) },
+    ui: {
+      ...components,
+      emitToast: (msg, tone) => toasts.push({ msg, tone }),
+      setSearchSummary: (shown, total, unit) => searchSummaries.push({ shown, total, unit }),
+      setSubview: (sub) => {
+        subviewHistory.push(sub);
+        state.subview = sub;
+      },
+      navigate: (view, opts) => {
+        navigateCalls.push({ view, opts });
+        if (opts && opts.params) state.params = { ...opts.params };
+        if (opts && opts.subview) state.subview = opts.subview;
+      },
+      refreshOverview: async () => {},
+      pauseAutoRefreshWhileEditing: () => () => {},
+    },
+  };
+
+  return { ctx, calls, subviewHistory, navigateCalls, searchSummaries, toasts };
+}
+
+function sampleDashboardPayload() {
+  return {
+    mode: 'multi-repo',
+    tool_descriptions: {
+      search_code: 'Hybrid lexical + semantic code search',
+      find_symbol: 'AST-indexed symbol lookup',
+      code_graph: 'Symbol call graph traversal',
+    },
+    overview: {
+      queries_24h: 120,
+      errors_24h: 4,
+      error_rate_pct_24h: 3.3,
+      p50_latency_ms_24h: 18,
+      p95_latency_ms_24h: 92,
+      tool_health: [
+        { tool: 'search_code', count: 80, errors: 1, error_rate_pct: 1.25, zero_hits: 3, p50_ms: 15, p95_ms: 85, total_req_tokens: 4000, total_resp_tokens: 18000 },
+        { tool: 'find_symbol', count: 30, errors: 3, error_rate_pct: 10.0, zero_hits: 2, p50_ms: 9, p95_ms: 40, total_req_tokens: 1200, total_resp_tokens: 6000 },
+        { tool: 'code_graph', count: 10, errors: 0, error_rate_pct: 0, zero_hits: 0, p50_ms: 22, p95_ms: 60, total_req_tokens: 500, total_resp_tokens: 3500 },
+      ],
+      failure_groups: [
+        {
+          error_type: 'timeout',
+          tool: 'find_symbol',
+          count: 3,
+          last_seen_at: 1734000000,
+          last_seen_iso: '2026-12-15T05:00:00Z',
+          sample_error: 'deadline exceeded scanning repo',
+        },
+        {
+          error_type: 'invalid_argument',
+          tool: 'search_code',
+          count: 1,
+          last_seen_at: 1733999000,
+          last_seen_iso: '2026-12-15T04:40:00Z',
+          sample_error: 'empty query string',
+        },
+      ],
+      client_breakdown: [
+        { client_name: 'claude-code', harness: 'cli', count: 90, errors: 2, error_rate_pct: 2.2, p50_ms: 14, p95_ms: 70, total_req_tokens: 4500, total_resp_tokens: 20000, models: ['claude-sonnet-4'] },
+        { client_name: 'codex', harness: 'mcp', count: 30, errors: 2, error_rate_pct: 6.7, p50_ms: 20, p95_ms: 95, total_req_tokens: 1200, total_resp_tokens: 7500, models: ['gpt-5'] },
+      ],
+      model_breakdown: [
+        { model: 'claude-sonnet-4', count: 90, errors: 2, error_rate_pct: 2.2, p50_ms: 14, p95_ms: 70, total_req_tokens: 4500, total_resp_tokens: 20000 },
+        { model: 'gpt-5', count: 30, errors: 2, error_rate_pct: 6.7, p50_ms: 20, p95_ms: 95, total_req_tokens: 1200, total_resp_tokens: 7500 },
+      ],
+    },
+  };
+}
+
+function sampleEventsPayload() {
+  return {
+    count: 2,
+    events: [
+      {
+        id: 'ev-1',
+        tool: 'search_code',
+        repo: 'tree-db/treedb',
+        agent_id: 'worker-alpha',
+        session_id: 'sess-001',
+        client_name: 'claude-code',
+        model: 'claude-sonnet-4',
+        query_preview: 'parseTraceWindowParam',
+        args_sanitized: '{"query":"parseTraceWindowParam","limit":10}',
+        response_preview: '{"hits":4}',
+        est_req_tokens: 120,
+        est_resp_tokens: 640,
+        latency_ms: 19,
+        hits: 4,
+        is_error: false,
+        created_at: 1734000100,
+        created_at_iso: '2026-12-15T05:01:40Z',
+      },
+      {
+        id: 'ev-2',
+        tool: 'find_symbol',
+        repo: 'tree-db/treedb-repo-mcp',
+        agent_id: 'worker-beta',
+        session_id: 'sess-002',
+        client_name: 'codex',
+        model: 'gpt-5',
+        query_preview: 'MissingSym',
+        args_sanitized: '{"name":"MissingSym"}',
+        est_req_tokens: 80,
+        est_resp_tokens: 120,
+        latency_ms: 410,
+        hits: 0,
+        zero_hits: true,
+        is_error: true,
+        error_type: 'timeout',
+        error_msg: 'deadline exceeded',
+        created_at: 1734000050,
+        created_at_iso: '2026-12-15T05:00:50Z',
+      },
+    ],
+  };
+}
+
+test('exports telemetry module contract with literal id', () => {
+  assert.equal(telemetryView.id, 'telemetry');
+  assert.equal(typeof telemetryView.title, 'string');
+  assert.equal(typeof telemetryView.mount, 'function');
+  assert.equal(typeof telemetryView.refresh, 'function');
+  assert.equal(typeof telemetryView.unmount, 'function');
+});
+
+test('standalone memory-serve mode renders calm disabled notice with zero telemetry API calls', async () => {
+  const { ctx, calls } = makeCtx({
+    state: { mode: 'memory-serve', overview: { mode: 'memory-serve' } },
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  assert.equal(calls.length, 0);
+  assert.match(ctx.root.textContent, /memory-serve|standalone|multi-repo/i);
+  telemetryView.unmount(ctx);
+});
+
+test('lazy sub-tab loading: opening calls fetches only events+dashboard, never sessions or traces, and switching among core 4 tabs issues 0 extra calls', async () => {
+  const { ctx, calls } = makeCtx({
+    state: { subview: 'calls', window: '24h', repo: 'tree-db/treedb' },
+    responder: (path) => {
+      if (path.startsWith('/api/events')) return sampleEventsPayload();
+      if (path.startsWith('/api/dashboard')) return sampleDashboardPayload();
+      throw new Error('Unexpected fetch: ' + path);
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  assert.equal(calls.length, 2);
+  assert.ok(calls.some((p) => p.startsWith('/api/events?')));
+  assert.ok(calls.some((p) => p.startsWith('/api/dashboard?compact=1&memory=skip')));
+  assert.ok(!calls.some((p) => p.startsWith('/api/sessions')));
+  assert.ok(!calls.some((p) => p.startsWith('/api/traces')));
+
+  // Verify Export CSV link is present and points to /api/events?...&format=csv
+  const csvLink = ctx.root.querySelector('a[href*="format=csv"]');
+  assert.ok(csvLink, 'Export CSV link should be rendered');
+  assert.ok(csvLink.getAttribute('href').startsWith('/api/events?'));
+
+  // Switch among health, failures, clients -> 0 extra network calls
+  for (const sub of ['health', 'failures', 'clients', 'calls']) {
+    ctx.state.subview = sub;
+    await telemetryView.refresh(ctx);
+  }
+  assert.equal(calls.length, 2, 'switching among calls/health/failures/clients must issue 0 extra network calls');
+  telemetryView.unmount(ctx);
+});
+
+test('authoritative rendering of tool_health, failure_groups, client_breakdown, and model_breakdown', async () => {
+  const { ctx } = makeCtx({
+    state: { subview: 'health' },
+    responder: (path) => {
+      if (path.startsWith('/api/events')) return sampleEventsPayload();
+      if (path.startsWith('/api/dashboard')) return sampleDashboardPayload();
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  // Tool Health tab shows authoritative tool_health + tool_descriptions
+  assert.match(ctx.root.textContent, /search_code/);
+  assert.match(ctx.root.textContent, /Hybrid lexical \+ semantic code search/);
+  assert.match(ctx.root.textContent, /find_symbol/);
+  assert.ok(ctx.root.querySelector('[data-tool="search_code"]'));
+
+  // Failure Groups sub-tab shows badge count and sample error
+  const failTabBtn = ctx.root.querySelector('[data-subview="failures"]');
+  assert.ok(failTabBtn);
+  assert.match(failTabBtn.textContent, /2/);
+
+  ctx.state.subview = 'failures';
+  await telemetryView.refresh(ctx);
+  assert.match(ctx.root.textContent, /timeout/);
+  assert.match(ctx.root.textContent, /deadline exceeded scanning repo/);
+  assert.ok(ctx.root.querySelector('[data-error-type="timeout"]'));
+
+  // Clients & Models sub-tab shows side-by-side client_breakdown & model_breakdown
+  ctx.state.subview = 'clients';
+  await telemetryView.refresh(ctx);
+  assert.match(ctx.root.textContent, /claude-code/);
+  assert.match(ctx.root.textContent, /codex/);
+  assert.match(ctx.root.textContent, /claude-sonnet-4/);
+  assert.match(ctx.root.textContent, /gpt-5/);
+  telemetryView.unmount(ctx);
+});
+
+test('exact endpoint query param mapping across /api/events, /api/sessions, and /api/traces', async () => {
+  const { ctx, calls } = makeCtx({
+    state: { subview: 'calls', window: '7d', repo: 'tree-db/treedb', search: 'foo' },
+    responder: (path) => {
+      if (path.startsWith('/api/events')) return sampleEventsPayload();
+      if (path.startsWith('/api/dashboard')) return sampleDashboardPayload();
+      if (path.startsWith('/api/sessions/calls')) return { session_id: 's1', calls: [], count: 0 };
+      if (path.startsWith('/api/sessions')) return { sessions: [], count: 0 };
+      if (path.startsWith('/api/traces/rollups')) return { enabled: true, total_spans: 0, total_traces: 0, top_errors: [] };
+      if (path.startsWith('/api/traces')) return { enabled: true, traces: [], total_traces: 0 };
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  // Set Call Log filters and trigger refresh
+  const toolInput = ctx.root.querySelector('[data-filter="calls-tool"]');
+  const clientInput = ctx.root.querySelector('[data-filter="calls-client_name"]');
+  const errCheck = ctx.root.querySelector('[data-filter="calls-errors_only"]');
+  const zeroCheck = ctx.root.querySelector('[data-filter="calls-zero_hits"]');
+  assert.ok(toolInput && clientInput && errCheck && zeroCheck);
+  toolInput.value = 'search_code';
+  clientInput.value = 'claude-code';
+  errCheck.checked = true;
+  zeroCheck.checked = true;
+  const applyBtn = ctx.root.querySelector('[data-action="apply-calls-filters"]');
+  assert.ok(applyBtn);
+  applyBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const lastEventsUrl = [...calls].reverse().find((p) => p.startsWith('/api/events?'));
+  const evParams = new URL(lastEventsUrl, 'http://localhost').searchParams;
+  assert.equal(evParams.get('tool'), 'search_code');
+  assert.equal(evParams.get('client_name'), 'claude-code');
+  assert.equal(evParams.get('errors_only'), 'true');
+  assert.equal(evParams.get('zero_hits'), 'true');
+  assert.equal(evParams.get('repo'), 'tree-db/treedb');
+  assert.equal(evParams.get('window'), '7d');
+  assert.equal(evParams.get('q'), 'foo');
+  assert.equal(evParams.get('limit'), '100');
+
+  // Switch to sessions -> uses client= (NOT client_name=)
+  ctx.state.subview = 'sessions';
+  await telemetryView.refresh(ctx);
+  const sessClient = ctx.root.querySelector('[data-filter="sessions-client"]');
+  assert.ok(sessClient);
+  sessClient.value = 'codex';
+  ctx.root.querySelector('[data-action="apply-sessions-filters"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const lastSessUrl = [...calls].reverse().find((p) => p.startsWith('/api/sessions?'));
+  const sessParams = new URL(lastSessUrl, 'http://localhost').searchParams;
+  assert.equal(sessParams.get('client'), 'codex');
+  assert.equal(sessParams.get('client_name'), null);
+  assert.equal(sessParams.get('repo'), 'tree-db/treedb');
+  assert.equal(sessParams.get('q'), 'foo');
+  assert.equal(sessParams.get('limit'), '50');
+
+  // Switch to traces -> uses client= and tool_name=
+  ctx.state.subview = 'traces';
+  await telemetryView.refresh(ctx);
+  const trClient = ctx.root.querySelector('[data-filter="traces-client"]');
+  const trTool = ctx.root.querySelector('[data-filter="traces-tool_name"]');
+  assert.ok(trClient && trTool);
+  trClient.value = 'claude-code';
+  trTool.value = 'find_symbol';
+  ctx.root.querySelector('[data-action="apply-traces-filters"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const lastTraceUrl = [...calls].reverse().find((p) => p.startsWith('/api/traces?'));
+  const trParams = new URL(lastTraceUrl, 'http://localhost').searchParams;
+  assert.equal(trParams.get('client'), 'claude-code');
+  assert.equal(trParams.get('tool_name'), 'find_symbol');
+  assert.equal(trParams.get('tool'), null);
+  assert.equal(trParams.get('client_name'), null);
+  assert.equal(trParams.get('limit'), '50');
+  telemetryView.unmount(ctx);
+});
+
+test('traces window clamping: window=all -> 30d and window=15m -> 1h with inline clamp note', async () => {
+  const { ctx, calls } = makeCtx({
+    state: { subview: 'traces', window: 'all' },
+    responder: (path) => {
+      if (path.startsWith('/api/traces/rollups')) return { enabled: true, window: '30d', total_spans: 5, total_traces: 1, top_errors: [] };
+      if (path.startsWith('/api/traces')) return { enabled: true, traces: [], total_traces: 0 };
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  const tracesAllUrl = calls.find((p) => p.startsWith('/api/traces?'));
+  const rollupsAllUrl = calls.find((p) => p.startsWith('/api/traces/rollups?'));
+  assert.equal(new URL(tracesAllUrl, 'http://localhost').searchParams.get('window'), '30d');
+  assert.equal(new URL(rollupsAllUrl, 'http://localhost').searchParams.get('window'), '30d');
+  assert.match(ctx.root.textContent, /Traces window capped to 30d/i);
+
+  calls.length = 0;
+  ctx.state.window = '15m';
+  await telemetryView.refresh(ctx);
+
+  const traces15mUrl = calls.find((p) => p.startsWith('/api/traces?'));
+  const rollups15mUrl = calls.find((p) => p.startsWith('/api/traces/rollups?'));
+  assert.equal(new URL(traces15mUrl, 'http://localhost').searchParams.get('window'), '1h');
+  assert.equal(new URL(rollups15mUrl, 'http://localhost').searchParams.get('window'), '1h');
+  assert.match(ctx.root.textContent, /Traces window capped to 1h/i);
+
+  telemetryView.unmount(ctx);
+});
+
+test('Agent->Traces deep-link pre-fills session_id and agent_id, renders active filter chips, and supports Clear', async () => {
+  const { ctx, calls } = makeCtx({
+    state: {
+      subview: 'traces',
+      window: '24h',
+      params: { session_id: 'sess-deep-42', agent_id: 'agent-deep-7' },
+    },
+    responder: (path) => {
+      if (path.startsWith('/api/traces/rollups')) return { enabled: true, window: '24h', total_spans: 4, total_traces: 1, top_errors: [] };
+      if (path.startsWith('/api/traces')) return { enabled: true, traces: [], total_traces: 0 };
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  const trUrl = calls.find((p) => p.startsWith('/api/traces?'));
+  const sp = new URL(trUrl, 'http://localhost').searchParams;
+  assert.equal(sp.get('session_id'), 'sess-deep-42');
+  assert.equal(sp.get('agent_id'), 'agent-deep-7');
+  assert.match(ctx.root.textContent, /sess-deep-42/);
+  assert.match(ctx.root.textContent, /agent-deep-7/);
+
+  const clearChipBtn = ctx.root.querySelector('[data-action="clear-trace-deeplink"]');
+  assert.ok(clearChipBtn, 'Clear deep-link button should be rendered');
+  clearChipBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const afterClearUrl = [...calls].reverse().find((p) => p.startsWith('/api/traces?'));
+  const spAfter = new URL(afterClearUrl, 'http://localhost').searchParams;
+  assert.equal(spAfter.get('session_id'), null);
+  assert.equal(spAfter.get('agent_id'), null);
+
+  telemetryView.unmount(ctx);
+});
+
+test('Sessions tab opens and closes Session Trace Drawer via delegated data-session-id click', async () => {
+  const { ctx, calls } = makeCtx({
+    state: { subview: 'sessions', window: '24h' },
+    responder: (path) => {
+      if (path.startsWith('/api/sessions/calls')) {
+        return {
+          session_id: 'sess-99',
+          count: 1,
+          calls: [
+            {
+              id: 'c1',
+              tool: 'search_code',
+              repo: 'tree-db/treedb',
+              query_preview: 'compaction',
+              args_sanitized: '{"query":"compaction"}',
+              hits: 7,
+              latency_ms: 14,
+              is_error: false,
+              created_at: 1734000100,
+              created_at_iso: '2026-12-15T05:01:40Z',
+            },
+          ],
+        };
+      }
+      if (path.startsWith('/api/sessions')) {
+        return {
+          count: 1,
+          sessions: [
+            {
+              session_id: 'sess-99',
+              agent_id: 'worker-z',
+              client_name: 'claude-code',
+              model: 'claude-sonnet-4',
+              repos: ['tree-db/treedb'],
+              call_count: 5,
+              error_count: 0,
+              zero_hit_count: 1,
+              total_duration_ms: 120,
+              total_req_tokens: 500,
+              total_resp_tokens: 2100,
+              last_seen_at: 1734000100,
+              last_seen_iso: '2026-12-15T05:01:40Z',
+            },
+          ],
+        };
+      }
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  const rowTrigger = ctx.root.querySelector('[data-session-id="sess-99"]');
+  assert.ok(rowTrigger, 'session row trigger should exist');
+  rowTrigger.click();
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.ok(calls.some((p) => p.includes('/api/sessions/calls?session_id=sess-99')));
+  assert.match(ctx.root.textContent, /compaction/);
+  const closeBtn = ctx.root.querySelector('[data-action="close-session-drawer"]');
+  assert.ok(closeBtn, 'Close button should exist in session drawer');
+  closeBtn.click();
+  assert.equal(ctx.root.querySelector('.session-drawer'), null);
+
+  telemetryView.unmount(ctx);
+});
+
+test('Trace Explorer handles enabled:false gracefully with CLI setup hint', async () => {
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h' },
+    responder: (path) => {
+      if (path.startsWith('/api/traces/rollups')) return { enabled: false, total_spans: 0, total_traces: 0, top_errors: [] };
+      if (path.startsWith('/api/traces')) return { enabled: false, traces: [], total_traces: 0 };
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  assert.match(ctx.root.textContent, /traces-db|otel/i);
+  telemetryView.unmount(ctx);
+});
+
+test('Trace Explorer renders cycle-safe Span Waterfall and opens Span Payload inspector via delegated data-span-id click + XSS escaping', async () => {
+  const xssPayload = '<img src=x onerror="alert(1)"><script>evil()</script>';
+  // Construct a cyclic span tree on purpose to prove cycle-safety!
+  const childSpan = {
+    span: {
+      trace_id: 'tr-1',
+      span_id: 'sp-child',
+      parent_span_id: 'sp-root',
+      op_name: 'execute_tool',
+      tool_name: 'search_code',
+      status: 'error',
+      start_ns: 1734000000100000000,
+      duration_ms: 45,
+      tool_args_json: JSON.stringify({ q: xssPayload }),
+      error_message: xssPayload,
+    },
+    children: [],
+  };
+  const rootSpan = {
+    span: {
+      trace_id: 'tr-1',
+      span_id: 'sp-root',
+      op_name: 'chat',
+      model: 'claude-sonnet-4',
+      status: 'ok',
+      start_ns: 1734000000000000000,
+      duration_ms: 200,
+      input_text: xssPayload,
+    },
+    children: [childSpan],
+  };
+  childSpan.children.push(rootSpan); // Cycle!
+
+  const { ctx, calls } = makeCtx({
+    state: { subview: 'traces', window: '24h' },
+    responder: (path) => {
+      if (path.startsWith('/api/traces/rollups')) {
+        return {
+          enabled: true,
+          window: '24h',
+          total_spans: 2,
+          total_traces: 1,
+          error_spans: 1,
+          input_tokens: 1000,
+          output_tokens: 500,
+          cache_hit_pct: 62.5,
+          cost_usd: 0.0123,
+          p50_latency_ms: 120,
+          p95_latency_ms: 200,
+          top_errors: [{ error_type: 'tool_error', count: 1, sample_trace_id: 'tr-1', sample_message: xssPayload }],
+        };
+      }
+      if (path === '/api/traces/tr-1') {
+        return {
+          enabled: true,
+          trace_id: 'tr-1',
+          roots: [rootSpan],
+          span_count: 2,
+          start_ns: 1734000000000000000,
+          end_ns: 1734000000200000000,
+          duration_ms: 200,
+          input_tokens: 1000,
+          output_tokens: 500,
+          cost_usd: 0.0123,
+          error_count: 1,
+          has_cycles: true,
+        };
+      }
+      if (path.startsWith('/api/traces?')) {
+        return {
+          enabled: true,
+          total_traces: 1,
+          traces: [
+            {
+              trace_id: 'tr-1',
+              root_op_name: xssPayload,
+              agent_id: 'agent-1',
+              client: 'claude-code',
+              model: 'claude-sonnet-4',
+              status: 'error',
+              error_count: 1,
+              span_count: 2,
+              start_ns: 1734000000000000000,
+              duration_ms: 200,
+              input_tokens: 1000,
+              output_tokens: 500,
+              cost_usd: 0.0123,
+            },
+          ],
+        };
+      }
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  // XSS string must be rendered strictly as textContent (zero <script> or <img> elements created!)
+  assert.equal(ctx.root.querySelector('script'), null);
+  assert.equal(ctx.root.querySelector('img'), null);
+  assert.ok(ctx.root.textContent.includes(xssPayload));
+
+  // Click trace row via delegated [data-trace-id]
+  const traceTrigger = ctx.root.querySelector('[data-trace-id="tr-1"]');
+  assert.ok(traceTrigger);
+  traceTrigger.click();
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.ok(calls.includes('/api/traces/tr-1'));
+  const spanRows = ctx.root.querySelectorAll('[data-span-id]');
+  assert.equal(spanRows.length, 2, 'cycle-safe traversal must visit each span exactly once');
+
+  // Click child span via delegated [data-span-id]
+  const childTrigger = ctx.root.querySelector('[data-span-id="sp-child"]');
+  assert.ok(childTrigger);
+  childTrigger.click();
+
+  const inspector = ctx.root.querySelector('.span-inspector');
+  assert.ok(inspector, 'span payload inspector should render');
+  assert.ok(inspector.textContent.includes('search_code'));
+  assert.ok(inspector.textContent.includes(xssPayload));
+  assert.equal(inspector.querySelector('script'), null);
+  assert.equal(inspector.querySelector('img'), null);
+
+  telemetryView.unmount(ctx);
+});
+
+test('refresh failure preserves last good data and renders inline error banner with Retry', async () => {
+  let shouldFail = false;
+  const { ctx } = makeCtx({
+    state: { subview: 'calls', window: '24h' },
+    responder: (path) => {
+      if (shouldFail) throw new Error('backend unavailable');
+      if (path.startsWith('/api/events')) return sampleEventsPayload();
+      if (path.startsWith('/api/dashboard')) return sampleDashboardPayload();
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  assert.match(ctx.root.textContent, /parseTraceWindowParam/);
+
+  // Now fail on refresh -> last good data must stay visible + inline error banner + Retry
+  shouldFail = true;
+  await telemetryView.refresh(ctx);
+  assert.match(ctx.root.textContent, /parseTraceWindowParam/);
+  const banner = ctx.root.querySelector('.telemetry-error-banner');
+  assert.ok(banner, 'inline error banner should be shown');
+  assert.match(banner.textContent, /backend unavailable/);
+  assert.ok(banner.querySelector('[data-action="retry-active"]'));
+
+  telemetryView.unmount(ctx);
+});
+
+test('Call Log supports expandable safe-DOM JSON inspector, 30-row pagination, and backend tool_breakdown', async () => {
+  const manyEvents = Array.from({ length: 35 }, (_, i) => ({
+    id: `ev-${i}`,
+    tool: 'search_code',
+    repo: 'tree-db/treedb',
+    query_preview: `query-${i}`,
+    args_sanitized: JSON.stringify({ query: `query-${i}`, limit: 5 }),
+    response_preview: '{"hits":2}',
+    latency_ms: 12 + i,
+    hits: 2,
+    created_at: 1734000000 - i,
+  }));
+  const dash = sampleDashboardPayload();
+  dash.overview.tool_breakdown = dash.overview.tool_health;
+  delete dash.overview.tool_health;
+
+  const { ctx } = makeCtx({
+    state: { subview: 'calls', window: '24h' },
+    responder: (path) => {
+      if (path.startsWith('/api/events')) return { count: manyEvents.length, events: manyEvents };
+      if (path.startsWith('/api/dashboard')) return dash;
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  // Top tools summary rendered from tool_breakdown
+  assert.ok(ctx.root.querySelector('.tool-summary-card[data-tool="search_code"]'));
+
+  // Pagination: initially 30 rows shown, 5 remaining
+  const getBodyRows = () => ctx.root.querySelector('.calls-table').querySelector('tbody').querySelectorAll('tr');
+  assert.equal(getBodyRows().length, 30);
+  const showMoreBtn = ctx.root.querySelector('.pagination-bar').querySelector('button');
+  assert.ok(showMoreBtn);
+  showMoreBtn.click();
+  assert.equal(getBodyRows().length, 35);
+
+  // Expand JSON inspector on ev-0
+  const inspectBtn = ctx.root.querySelector('[data-toggle-event="ev-0"]');
+  assert.ok(inspectBtn);
+  inspectBtn.click();
+  const pre = ctx.root.querySelector('.call-inspector-box').querySelector('pre.json-pre');
+  assert.ok(pre);
+  assert.match(pre.textContent, /"query": "query-0"/);
+
+  telemetryView.unmount(ctx);
+});
+
+test('out-of-order filter response is discarded by monotonic request generation counter', async () => {
+  let resolveSlow;
+  let resolveFast;
+  let reqNum = 0;
+
+  const { ctx } = makeCtx({
+    state: { subview: 'calls', window: '24h' },
+    responder: (path) => {
+      if (path.startsWith('/api/dashboard')) return sampleDashboardPayload();
+      if (path.startsWith('/api/events')) {
+        reqNum += 1;
+        if (reqNum === 1) {
+          return sampleEventsPayload();
+        }
+        if (reqNum === 2) {
+          // Slow filter response (search_code)
+          return new Promise((r) => { resolveSlow = r; });
+        }
+        // Fast newer filter response (find_symbol)
+        return new Promise((r) => { resolveFast = r; });
+      }
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  // Trigger slow request (#2)
+  const toolInput = ctx.root.querySelector('[data-filter="calls-tool"]');
+  toolInput.value = 'search_code';
+  ctx.root.querySelector('[data-action="apply-calls-filters"]').click();
+  await new Promise((r) => setTimeout(r, 5));
+
+  // Trigger newer request (#3) before #2 resolves
+  toolInput.value = 'find_symbol';
+  ctx.root.querySelector('[data-action="apply-calls-filters"]').click();
+  await new Promise((r) => setTimeout(r, 5));
+
+  // Resolve newer (#3) first
+  resolveFast({
+    count: 1,
+    events: [{ id: 'ev-new', tool: 'find_symbol', query_preview: 'NEWER_RESULT', latency_ms: 5, hits: 1, created_at: 1734000200 }],
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(ctx.root.textContent, /NEWER_RESULT/);
+
+  // Now resolve stale (#2) — MUST be discarded!
+  resolveSlow({
+    count: 1,
+    events: [{ id: 'ev-stale', tool: 'search_code', query_preview: 'STALE_OVERWRITE', latency_ms: 5, hits: 1, created_at: 1734000100 }],
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.match(ctx.root.textContent, /NEWER_RESULT/);
+  assert.doesNotMatch(ctx.root.textContent, /STALE_OVERWRITE/);
+
+  telemetryView.unmount(ctx);
+});
+
+test('partial batch failure on /api/events surfaces retryable error state instead of empty state', async () => {
+  const { ctx } = makeCtx({
+    state: { subview: 'calls', window: '24h' },
+    responder: (path) => {
+      if (path.startsWith('/api/events')) {
+        const err = new Error('events storage timeout');
+        err.status = 500;
+        throw err;
+      }
+      if (path.startsWith('/api/dashboard')) return sampleDashboardPayload();
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  const errBox = ctx.root.querySelector('.error-state');
+  assert.ok(errBox, 'retryable error state must render when /api/events fails with no valid snapshot');
+  assert.match(errBox.textContent, /events storage timeout/);
+  assert.ok(errBox.querySelector('button'), 'error state must include a Retry button');
+  assert.doesNotMatch(ctx.root.textContent, /No MCP calls match the current filters/);
+
+  telemetryView.unmount(ctx);
+});
+
+test('clearing trace deep-link and trace filters syncs URL via ctx.ui.navigate without agent_id or session_id', async () => {
+  const { ctx, navigateCalls } = makeCtx({
+    state: {
+      subview: 'traces',
+      window: '24h',
+      params: { session_id: 'sess-deep-1', agent_id: 'agent-deep-1', keep_me: 'yes' },
+    },
+    responder: (path) => {
+      if (path.startsWith('/api/traces/rollups')) return { enabled: true, window: '24h', total_spans: 1, total_traces: 1, top_errors: [] };
+      if (path.startsWith('/api/traces')) return { enabled: true, traces: [], total_traces: 0 };
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  const clearChipBtn = ctx.root.querySelector('[data-action="clear-trace-deeplink"]');
+  assert.ok(clearChipBtn);
+  clearChipBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(navigateCalls.length, 1, 'clear-trace-deeplink must call ctx.ui.navigate');
+  assert.equal(navigateCalls[0].view, 'telemetry');
+  assert.equal(navigateCalls[0].opts.subview, 'traces');
+  assert.deepEqual(navigateCalls[0].opts.params, { keep_me: 'yes' });
+
+  // Re-apply deep-link params and test general Clear filters button
+  ctx.state.params = { session_id: 'sess-deep-2', agent_id: 'agent-deep-2', keep_me: 'yes' };
+  await telemetryView.refresh(ctx);
+  const clearAllBtn = ctx.root.querySelector('[data-action="clear-traces-filters"]');
+  assert.ok(clearAllBtn);
+  clearAllBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(navigateCalls.length, 2, 'clear-traces-filters must also call ctx.ui.navigate');
+  assert.deepEqual(navigateCalls[1].opts.params, { keep_me: 'yes' });
+
+  telemetryView.unmount(ctx);
+});
+
+test('/api/sessions/calls forwards window (when not all) and repo', async () => {
+  const { ctx, calls } = makeCtx({
+    state: { subview: 'sessions', window: '30d', repo: 'tree-db/treedb' },
+    responder: (path) => {
+      if (path.startsWith('/api/sessions/calls')) return { session_id: 'sess-30d', count: 0, calls: [] };
+      if (path.startsWith('/api/sessions')) {
+        return {
+          count: 1,
+          sessions: [{ session_id: 'sess-30d', agent_id: 'w1', client_name: 'codex', call_count: 2, last_seen_at: 1734000100 }],
+        };
+      }
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  ctx.root.querySelector('[data-session-id="sess-30d"]').click();
+  await new Promise((r) => setTimeout(r, 15));
+
+  const callUrl = calls.find((p) => p.startsWith('/api/sessions/calls?'));
+  assert.ok(callUrl, 'should fetch /api/sessions/calls');
+  const sp = new URL(callUrl, 'http://localhost').searchParams;
+  assert.equal(sp.get('session_id'), 'sess-30d');
+  assert.equal(sp.get('window'), '30d');
+  assert.equal(sp.get('repo'), 'tree-db/treedb');
+
+  // When window === 'all', omit window param
+  calls.length = 0;
+  ctx.state.window = 'all';
+  ctx.state.repo = '';
+  ctx.root.querySelector('[data-session-id="sess-30d"]').click();
+  await new Promise((r) => setTimeout(r, 15));
+
+  const callAllUrl = calls.find((p) => p.startsWith('/api/sessions/calls?'));
+  const spAll = new URL(callAllUrl, 'http://localhost').searchParams;
+  assert.equal(spAll.get('session_id'), 'sess-30d');
+  assert.equal(spAll.get('window'), null);
+  assert.equal(spAll.get('repo'), null);
+
+  telemetryView.unmount(ctx);
+});
+
+test('Call Log renders honest bounded-list caption when all 100 rows are revealed', async () => {
+  const hundredEvents = Array.from({ length: 100 }, (_, i) => ({
+    id: `ev-${i}`,
+    tool: 'search_code',
+    repo: 'tree-db/treedb',
+    query_preview: `q-${i}`,
+    latency_ms: 10,
+    hits: 1,
+    created_at: 1734000000 - i,
+  }));
+
+  const { ctx } = makeCtx({
+    state: { subview: 'calls', window: '24h' },
+    responder: (path) => {
+      if (path.startsWith('/api/events')) return { count: 100, events: hundredEvents };
+      if (path.startsWith('/api/dashboard')) return sampleDashboardPayload();
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  // Initially 30 shown -> pagination button visible, caption NOT yet shown
+  assert.doesNotMatch(ctx.root.textContent, /Showing latest 100 matching calls/);
+
+  // Click Show more until all 100 are revealed (30 -> 60 -> 90 -> 100)
+  for (let i = 0; i < 3; i++) {
+    const btn = ctx.root.querySelector('.pagination-bar')?.querySelector('button');
+    assert.ok(btn, `Show more button should exist on step ${i}`);
+    btn.click();
+  }
+
+  assert.match(ctx.root.textContent, /Showing latest 100 matching calls — refine filters or Export CSV for more\./);
+
+  telemetryView.unmount(ctx);
+});

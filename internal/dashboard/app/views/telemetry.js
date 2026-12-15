@@ -1,19 +1,2043 @@
+// Telemetry View — 6-tab MCP Analytics Suite & Interactive Span Waterfall Trace Explorer.
+// Safe DOM construction only; all interactions use delegated addEventListener.
+
+const VALID_SUBVIEWS = ['calls', 'health', 'failures', 'clients', 'sessions', 'traces'];
+const CORE_SUBVIEWS = new Set(['calls', 'health', 'failures', 'clients']);
+const TRACE_VALID_WINDOWS = new Set(['1h', '24h', '7d', '30d']);
+const CALLS_PAGE_SIZE = 30;
+const MAX_WATERFALL_DEPTH = 24;
+
+export function normalizeSubview(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  return VALID_SUBVIEWS.includes(s) ? s : 'calls';
+}
+
+export function clampTraceWindow(raw) {
+  const w = String(raw || '24h').trim().toLowerCase();
+  if (w === 'all') {
+    return { window: '30d', clamped: true, note: 'Traces window capped to 30d' };
+  }
+  if (w === '15m') {
+    return { window: '1h', clamped: true, note: 'Traces window capped to 1h' };
+  }
+  if (TRACE_VALID_WINDOWS.has(w)) {
+    return { window: w, clamped: false, note: '' };
+  }
+  return { window: '24h', clamped: false, note: '' };
+}
+
+export function getToolHealthList(dashboard) {
+  const ov = dashboard?.overview;
+  if (!ov || typeof ov !== 'object') return [];
+  if (Array.isArray(ov.tool_health) && ov.tool_health.length > 0) return ov.tool_health;
+  if (Array.isArray(ov.tool_breakdown)) return ov.tool_breakdown;
+  if (Array.isArray(ov.tool_health)) return ov.tool_health;
+  return [];
+}
+
+export function buildEventsQuery(state, filters, extra = {}) {
+  const sp = new URLSearchParams();
+  if (filters.tool) sp.set('tool', filters.tool);
+  if (filters.client_name) sp.set('client_name', filters.client_name);
+  if (filters.model) sp.set('model', filters.model);
+  if (filters.error_type) sp.set('error_type', filters.error_type);
+  if (filters.agent_id) sp.set('agent_id', filters.agent_id);
+  if (filters.min_latency_ms) sp.set('min_latency_ms', String(filters.min_latency_ms));
+  if (filters.errors_only) sp.set('errors_only', 'true');
+  if (filters.zero_hits) sp.set('zero_hits', 'true');
+  if (state.repo) sp.set('repo', state.repo);
+  if (state.window) sp.set('window', state.window);
+  if (state.search && state.search.trim()) sp.set('q', state.search.trim());
+  sp.set('limit', String(extra.limit || 100));
+  if (extra.format) sp.set('format', extra.format);
+  return '/api/events?' + sp.toString();
+}
+
+export function buildDashboardQuery(state) {
+  const sp = new URLSearchParams();
+  sp.set('compact', '1');
+  sp.set('memory', 'skip');
+  if (state.window) sp.set('window', state.window);
+  if (state.repo) sp.set('repo', state.repo);
+  return '/api/dashboard?' + sp.toString();
+}
+
+export function buildSessionsQuery(state, filters) {
+  const sp = new URLSearchParams();
+  if (filters.client) sp.set('client', filters.client);
+  if (filters.model) sp.set('model', filters.model);
+  if (filters.agent_id) sp.set('agent_id', filters.agent_id);
+  if (state.repo) sp.set('repo', state.repo);
+  if (state.search && state.search.trim()) sp.set('q', state.search.trim());
+  if (state.window) sp.set('window', state.window);
+  sp.set('limit', '50');
+  return '/api/sessions?' + sp.toString();
+}
+
+export function buildSessionCallsQuery(state, sessionId) {
+  const sp = new URLSearchParams();
+  sp.set('session_id', sessionId);
+  if (state?.window && state.window !== 'all') {
+    sp.set('window', state.window);
+  }
+  if (state?.repo) {
+    sp.set('repo', state.repo);
+  }
+  return '/api/sessions/calls?' + sp.toString();
+}
+
+export function buildTracesQuery(state, filters) {
+  const { window: win } = clampTraceWindow(state.window);
+  const sp = new URLSearchParams();
+  if (filters.client) sp.set('client', filters.client);
+  if (filters.tool_name) sp.set('tool_name', filters.tool_name);
+  if (filters.agent_id) sp.set('agent_id', filters.agent_id);
+  if (filters.session_id) sp.set('session_id', filters.session_id);
+  if (state.repo) sp.set('repo', state.repo);
+  if (filters.model) sp.set('model', filters.model);
+  if (filters.status) sp.set('status', filters.status);
+  if (state.search && state.search.trim()) sp.set('q', state.search.trim());
+  sp.set('window', win);
+  sp.set('limit', '50');
+  return '/api/traces?' + sp.toString();
+}
+
+export function buildTraceRollupsQuery(state, filters) {
+  const { window: win } = clampTraceWindow(state.window);
+  const sp = new URLSearchParams();
+  sp.set('window', win);
+  if (state.repo) sp.set('repo', state.repo);
+  if (filters.client) sp.set('client', filters.client);
+  if (filters.model) sp.set('model', filters.model);
+  if (filters.agent_id) sp.set('agent_id', filters.agent_id);
+  if (filters.session_id) sp.set('session_id', filters.session_id);
+  return '/api/traces/rollups?' + sp.toString();
+}
+
+export function flattenSpanTree(roots) {
+  const rows = [];
+  const visited = new Set();
+  const walk = (node, depth) => {
+    if (!node || typeof node !== 'object') return;
+    const span = node.span || node;
+    const sid = String(span.span_id || '');
+    if (sid) {
+      if (visited.has(sid)) return;
+      visited.add(sid);
+    }
+    rows.push({ span, depth: Math.min(depth, MAX_WATERFALL_DEPTH) });
+    const children = Array.isArray(node.children) ? node.children : [];
+    for (const child of children) {
+      walk(child, depth + 1);
+    }
+  };
+  for (const r of Array.isArray(roots) ? roots : []) {
+    walk(r, 0);
+  }
+  return rows;
+}
+
+function prettyPayload(raw) {
+  if (raw === undefined || raw === null) return '';
+  const str = String(raw).trim();
+  if (!str) return '';
+  if (str.startsWith('{') || str.startsWith('[')) {
+    try {
+      return JSON.stringify(JSON.parse(str), null, 2);
+    } catch {
+      return str;
+    }
+  }
+  return str;
+}
+
+function fmtPct(v) {
+  const n = Number(v || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0%';
+  return `${n.toFixed(1)}%`;
+}
+
+function fmtCost(usd) {
+  const n = Number(usd || 0);
+  if (!Number.isFinite(n) || n <= 0) return '$0.00';
+  if (n < 0.01) return `$${n.toFixed(4)}`;
+  return `$${n.toFixed(3)}`;
+}
+
+function nsToMs(ns) {
+  const v = Number(ns || 0);
+  if (!Number.isFinite(v) || v <= 0) return 0;
+  return v / 1e6;
+}
+
+function isSubOK(sub) {
+  return Boolean(sub && sub.status >= 200 && sub.status < 300 && sub.body && typeof sub.body === 'object');
+}
+
+async function fetchBatchOrParallel(api, requests, signal) {
+  if (typeof api.batch === 'function') {
+    return api.batch(requests, { signal });
+  }
+  const results = {};
+  await Promise.all(requests.map(async (req) => {
+    try {
+      const body = await api.get(req.path, { signal });
+      results[req.id] = { status: 200, body };
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      results[req.id] = { status: err?.status || 500, body: { error: err?.message || 'Request failed' } };
+    }
+  }));
+  return { results };
+}
+
+function createInitialState() {
+  return {
+    mounted: false,
+    ctx: null,
+    sectionEl: null,
+    subtabBarEl: null,
+    bodyEl: null,
+    onClickBound: null,
+    searchTimer: null,
+    activeSub: 'calls',
+    prevSub: '',
+    // Monotonic per-loader request generation counters
+    coreReqGen: 0,
+    sessionsReqGen: 0,
+    tracesReqGen: 0,
+    sessionDrawerGen: 0,
+    traceDetailGen: 0,
+    // Core batch cache (calls / health / failures / clients)
+    coreLoaded: false,
+    coreKey: '',
+    coreError: '',
+    eventsKey: '',
+    eventsError: '',
+    eventsData: null,
+    dashKey: '',
+    dashError: '',
+    dashboardData: null,
+    callsLimitShown: CALLS_PAGE_SIZE,
+    expandedEvents: new Set(),
+    callsFilters: {
+      tool: '',
+      client_name: '',
+      model: '',
+      error_type: '',
+      agent_id: '',
+      min_latency_ms: '',
+      errors_only: false,
+      zero_hits: false,
+    },
+    healthSort: { col: 'count', dir: 'desc' },
+    // Sessions cache
+    sessionsLoaded: false,
+    sessionsKey: '',
+    sessionsError: '',
+    sessionsData: null,
+    sessionsFilters: {
+      client: '',
+      model: '',
+      agent_id: '',
+    },
+    activeSessionId: '',
+    sessionCallsLoading: false,
+    sessionCallsError: '',
+    sessionCallsData: null,
+    expandedSessionCalls: new Set(),
+    // Traces cache
+    tracesLoaded: false,
+    tracesKey: '',
+    tracesError: '',
+    tracesData: null,
+    rollupsKey: '',
+    rollupsError: '',
+    rollupsData: null,
+    tracesFilters: {
+      client: '',
+      tool_name: '',
+      model: '',
+      status: '',
+      agent_id: '',
+      session_id: '',
+    },
+    deepLinkSig: '',
+    deepLinkActive: { session_id: '', agent_id: '' },
+    activeTraceId: '',
+    traceTreeLoading: false,
+    traceTreeError: '',
+    traceTreeData: null,
+    selectedSpanId: '',
+  };
+}
+
+let st = createInitialState();
+
+function isStandaloneMode(ctx) {
+  return ctx?.state?.overview?.mode === 'memory-serve' || ctx?.state?.mode === 'memory-serve';
+}
+
+function coreCacheKey(state, filters) {
+  return JSON.stringify([
+    state.repo || '',
+    state.window || '24h',
+    (state.search || '').trim(),
+    filters.tool,
+    filters.client_name,
+    filters.model,
+    filters.error_type,
+    filters.agent_id,
+    filters.min_latency_ms,
+    filters.errors_only,
+    filters.zero_hits,
+  ]);
+}
+
+function dashScopeKey(state) {
+  return JSON.stringify([state.repo || '', state.window || '24h']);
+}
+
+function sessionsScopeKey(state, filters) {
+  return buildSessionsQuery(state, filters);
+}
+
+function tracesScopeKey(state, filters) {
+  return buildTracesQuery(state, filters);
+}
+
+function rollupsScopeKey(state, filters) {
+  return buildTraceRollupsQuery(state, filters);
+}
+
+function renderStandaloneNotice(ctx) {
+  const { el, clearAndAppend, emptyState } = ctx.ui;
+  clearAndAppend(ctx.root, [
+    el('section', { id: 'eventsSection', class: 'panel-card telemetry-view', 'data-view': 'telemetry' },
+      el('div', { class: 'panel-head' },
+        el('h2', { class: 'panel-title' }, 'Telemetry & Traces'),
+        el('span', { class: 'badge' }, 'Standalone Mode'),
+      ),
+      emptyState(
+        'Telemetry is disabled in standalone memory-serve mode',
+        'Multi-repo MCP tool analytics, session call logs, and OpenTelemetry trace exploration require the full multi-repo daemon.',
+      ),
+    ),
+  ]);
+  ctx.ui.setSearchSummary(0, null);
+}
+
+function renderInlineErrorBanner(ctx, message) {
+  const { el } = ctx.ui;
+  return el('div', { class: 'telemetry-error-banner', role: 'alert' },
+    el('span', { class: 'telemetry-error-text' }, `Refresh failed: ${message || 'Unexpected error'} — showing last good snapshot.`),
+    el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { action: 'retry-active' } }, 'Retry'),
+  );
+}
+
+function renderSubtabBar(ctx) {
+  if (!st.subtabBarEl) return;
+  const { el, clearAndAppend } = ctx.ui;
+  const failureCount = Array.isArray(st.dashboardData?.overview?.failure_groups)
+    ? st.dashboardData.overview.failure_groups.length
+    : 0;
+
+  const tabs = [
+    { id: 'calls', label: 'Call Log' },
+    { id: 'health', label: 'Tool Health' },
+    { id: 'failures', label: 'Failure Groups', badge: failureCount > 0 ? String(failureCount) : '' },
+    { id: 'clients', label: 'Clients & Models' },
+    { id: 'sessions', label: 'Sessions' },
+    { id: 'traces', label: 'Traces' },
+  ];
+
+  const nodes = tabs.map((t) => {
+    const selected = st.activeSub === t.id;
+    return el('button', {
+      type: 'button',
+      role: 'tab',
+      class: 'subtab-btn',
+      'aria-selected': String(selected),
+      dataset: { subview: t.id },
+    },
+      t.label,
+      t.badge ? el('span', { class: 'badge badge-danger' }, t.badge) : null,
+    );
+  });
+  clearAndAppend(st.subtabBarEl, nodes);
+}
+
+function renderCallInspectorBlock(ctx, ev) {
+  const { el } = ctx.ui;
+  const parts = [];
+  if (ev.args_sanitized) {
+    parts.push(el('div', { class: 'inspector-field' },
+      el('div', { class: 'inspector-label' }, 'Arguments'),
+      el('pre', { class: 'json-pre' }, prettyPayload(ev.args_sanitized)),
+    ));
+  }
+  if (ev.response_preview) {
+    parts.push(el('div', { class: 'inspector-field' },
+      el('div', { class: 'inspector-label' }, 'Response Preview'),
+      el('pre', { class: 'json-pre' }, prettyPayload(ev.response_preview)),
+    ));
+  }
+  if (ev.fallback_note) {
+    parts.push(el('div', { class: 'inspector-field' },
+      el('div', { class: 'inspector-label' }, 'Fallback Note'),
+      el('pre', { class: 'json-pre' }, String(ev.fallback_note)),
+    ));
+  }
+  if (ev.is_error || ev.error_msg || ev.error_type) {
+    parts.push(el('div', { class: 'inspector-field' },
+      el('div', { class: 'inspector-label' }, `Error${ev.error_type ? ` (${ev.error_type})` : ''}`),
+      el('pre', { class: 'json-pre json-pre-danger' }, String(ev.error_msg || ev.error_type || 'Unknown error')),
+    ));
+  }
+  if (parts.length === 0) {
+    parts.push(el('div', { class: 'muted' }, 'No payload preview captured for this call.'));
+  }
+  return el('div', { class: 'call-inspector-box' }, parts);
+}
+
+function renderCallsTab(ctx) {
+  const { el, clearAndAppend, fmtDur, fmtTokens, relTime, fmtLocalTime, emptyState, errorState, renderPagination } = ctx.ui;
+  const nodes = [];
+  const evScope = coreCacheKey(ctx.state, st.callsFilters);
+  const dbScope = dashScopeKey(ctx.state);
+  const hasEventsForScope = Boolean(st.eventsData && st.eventsKey === evScope);
+  const hasDashForScope = Boolean(st.dashboardData && st.dashKey === dbScope);
+
+  if (st.eventsError && !hasEventsForScope && !hasDashForScope) {
+    ctx.ui.setSearchSummary(0, null);
+    clearAndAppend(st.bodyEl, errorState(st.eventsError, () => void loadCoreBatch(ctx)));
+    return;
+  }
+
+  if (st.eventsError && hasEventsForScope) {
+    nodes.push(renderInlineErrorBanner(ctx, st.eventsError));
+  } else if (st.dashError) {
+    nodes.push(renderInlineErrorBanner(ctx, st.dashError));
+  }
+
+  // Calm top-6 clickable tool summary cards from authoritative server-computed tool_health / tool_breakdown
+  const toolHealth = hasDashForScope
+    ? [...getToolHealthList(st.dashboardData)].sort((a, b) => Number(b.count || 0) - Number(a.count || 0))
+    : [];
+  const top6 = toolHealth.slice(0, 6);
+  if (top6.length > 0) {
+    nodes.push(el('div', { class: 'panel-card' },
+      el('div', { class: 'panel-head' },
+        el('h3', { class: 'panel-title' }, 'Top Tools'),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-ghost btn-sm',
+          dataset: { action: 'view-all-tools' },
+        }, `View all tools (${toolHealth.length})`),
+      ),
+      el('div', { class: 'tool-summary-grid' },
+        top6.map((t) => {
+          const active = st.callsFilters.tool === t.tool;
+          const hasErr = Number(t.errors || 0) > 0;
+          return el('button', {
+            type: 'button',
+            class: `tool-summary-card${active ? ' is-active' : ''}`,
+            dataset: { tool: t.tool },
+          },
+            el('div', { class: 'tool-card-head' },
+              el('span', { class: 'mono tool-card-name' }, t.tool),
+              hasErr
+                ? el('span', { class: 'badge badge-danger' }, `${t.errors} err`)
+                : el('span', { class: 'badge badge-ok' }, 'ok'),
+            ),
+            el('div', { class: 'tool-card-metrics tabular' },
+              el('span', null, `${t.count || 0} calls`),
+              el('span', { class: 'muted' }, `p50 ${fmtDur(t.p50_ms)} · p95 ${fmtDur(t.p95_ms)}`),
+            ),
+          );
+        }),
+      ),
+    ));
+  }
+
+  // Filter bar + Export CSV link
+  const events = Array.isArray(st.eventsData?.events) ? st.eventsData.events : [];
+  const csvHref = buildEventsQuery(ctx.state, st.callsFilters, { format: 'csv', limit: 500 });
+  const hasAnyFilter = Boolean(
+    st.callsFilters.tool || st.callsFilters.client_name || st.callsFilters.model ||
+    st.callsFilters.error_type || st.callsFilters.agent_id || st.callsFilters.min_latency_ms ||
+    st.callsFilters.errors_only || st.callsFilters.zero_hits,
+  );
+
+  nodes.push(el('div', { class: 'panel-card' },
+    el('div', { class: 'panel-head' },
+      el('h3', { class: 'panel-title' }, 'MCP Call Log'),
+      el('div', { class: 'panel-actions' },
+        hasAnyFilter
+          ? el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { action: 'clear-calls-filters' } }, 'Clear filters')
+          : null,
+        el('a', {
+          class: 'btn btn-ghost btn-sm',
+          href: csvHref,
+          download: 'treedb-mcp-events.csv',
+        }, 'Export CSV'),
+      ),
+    ),
+    el('form', { class: 'form-row telemetry-filter-bar', onSubmit: (ev) => ev.preventDefault() },
+      el('input', {
+        type: 'text',
+        placeholder: 'Tool (e.g. search_code)',
+        value: st.callsFilters.tool,
+        dataset: { filter: 'calls-tool' },
+        'aria-label': 'Filter by tool',
+      }),
+      el('input', {
+        type: 'text',
+        placeholder: 'Client (e.g. claude-code)',
+        value: st.callsFilters.client_name,
+        dataset: { filter: 'calls-client_name' },
+        'aria-label': 'Filter by client',
+      }),
+      el('input', {
+        type: 'text',
+        placeholder: 'Model',
+        value: st.callsFilters.model,
+        dataset: { filter: 'calls-model' },
+        'aria-label': 'Filter by model',
+      }),
+      el('input', {
+        type: 'text',
+        placeholder: 'Error type',
+        value: st.callsFilters.error_type,
+        dataset: { filter: 'calls-error_type' },
+        'aria-label': 'Filter by error type',
+      }),
+      el('input', {
+        type: 'text',
+        placeholder: 'Agent ID',
+        value: st.callsFilters.agent_id,
+        dataset: { filter: 'calls-agent_id' },
+        'aria-label': 'Filter by agent ID',
+      }),
+      el('input', {
+        type: 'number',
+        placeholder: 'Min ms',
+        min: '0',
+        value: st.callsFilters.min_latency_ms,
+        dataset: { filter: 'calls-min_latency_ms' },
+        class: 'input-narrow',
+        'aria-label': 'Minimum latency ms',
+      }),
+      el('label', { class: 'check-inline' },
+        el('input', {
+          type: 'checkbox',
+          checked: st.callsFilters.errors_only || false,
+          dataset: { filter: 'calls-errors_only' },
+        }),
+        'Errors only',
+      ),
+      el('label', { class: 'check-inline' },
+        el('input', {
+          type: 'checkbox',
+          checked: st.callsFilters.zero_hits || false,
+          dataset: { filter: 'calls-zero_hits' },
+        }),
+        'Zero hits',
+      ),
+      el('button', {
+        type: 'button',
+        class: 'btn btn-primary btn-sm',
+        dataset: { action: 'apply-calls-filters' },
+      }, 'Apply'),
+    ),
+    renderCallsTable(ctx),
+  ));
+
+  if (st.eventsError && !hasEventsForScope) {
+    ctx.ui.setSearchSummary(0, null);
+  } else {
+    const shown = Math.min(events.length, st.callsLimitShown);
+    ctx.ui.setSearchSummary(shown, events.length, 'calls');
+  }
+  clearAndAppend(st.bodyEl, nodes);
+
+  function renderCallsTable() {
+    if (st.eventsError && !hasEventsForScope) {
+      return errorState(st.eventsError, () => void loadCoreBatch(ctx));
+    }
+    if (events.length === 0) {
+      return emptyState('No MCP calls match the current filters', 'Try widening the time window or clearing filters.');
+    }
+    const visible = events.slice(0, st.callsLimitShown);
+    const tbodyRows = [];
+    for (let i = 0; i < visible.length; i++) {
+      const ev = visible[i];
+      const key = ev.id || `ev-${i}`;
+      const expanded = st.expandedEvents.has(key);
+      const repoLabel = ev.repo || (Array.isArray(ev.repos) ? ev.repos.join(', ') : '') || '—';
+      const clientLabel = [ev.client_name, ev.agent_id].filter(Boolean).join(' · ') || '—';
+      const totalTokens = Number(ev.est_req_tokens || 0) + Number(ev.est_resp_tokens || 0);
+      const queryText = ev.query_preview || ev.error_msg || ev.args_sanitized || '—';
+
+      tbodyRows.push(el('tr', { class: ev.is_error ? 'row-error' : '' },
+        el('td', { class: 'mono col-time', title: fmtLocalTime(ev.created_at_iso || ev.created_at) }, relTime(ev.created_at_iso || ev.created_at)),
+        el('td', { class: 'mono col-tool' },
+          el('button', { type: 'button', class: 'link-btn mono', dataset: { tool: ev.tool || '' } }, ev.tool || '—'),
+        ),
+        el('td', { class: 'mono col-repo' }, repoLabel),
+        el('td', { class: 'col-query' },
+          el('div', { class: 'query-cell-wrap' },
+            el('span', { class: 'query-preview-text mono' }, queryText),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-ghost btn-sm',
+              dataset: { toggleEvent: key },
+              'aria-expanded': String(expanded),
+            }, expanded ? 'Hide' : 'Inspect'),
+          ),
+          expanded ? renderCallInspectorBlock(ctx, ev) : null,
+        ),
+        el('td', { class: 'col-client' },
+          el('div', null, clientLabel),
+          ev.model ? el('div', { class: 'muted mono text-xs' }, ev.model) : null,
+        ),
+        el('td', { class: 'num tabular col-hits' }, String(ev.hits ?? 0)),
+        el('td', { class: 'num tabular col-tokens' }, fmtTokens(totalTokens)),
+        el('td', { class: 'num tabular col-lat' }, fmtDur(ev.latency_ms)),
+        el('td', { class: 'col-status' },
+          ev.is_error
+            ? el('span', { class: 'badge badge-danger' }, ev.error_type || 'error')
+            : (ev.zero_hits
+              ? el('span', { class: 'badge badge-warn' }, '0 hits')
+              : el('span', { class: 'badge badge-ok' }, 'ok')),
+        ),
+      ));
+    }
+
+    const pager = renderPagination(visible.length, events.length, () => {
+      st.callsLimitShown += CALLS_PAGE_SIZE;
+      renderActiveTab(ctx);
+    });
+    const limitCaption = !pager && events.length >= 100
+      ? el('div', { class: 'pagination-bar muted text-xs' }, 'Showing latest 100 matching calls — refine filters or Export CSV for more.')
+      : null;
+
+    return el('div', null,
+      el('div', { class: 'table-wrap' },
+        el('table', { class: 'data-table calls-table' },
+          el('thead', null,
+            el('tr', null,
+              el('th', { class: 'col-time' }, 'Time'),
+              el('th', { class: 'col-tool' }, 'Tool'),
+              el('th', { class: 'col-repo' }, 'Repo'),
+              el('th', { class: 'col-query' }, 'Query / Call Inspector'),
+              el('th', { class: 'col-client' }, 'Client / Agent'),
+              el('th', { class: 'num col-hits' }, 'Hits'),
+              el('th', { class: 'num col-tokens' }, 'Tokens'),
+              el('th', { class: 'num col-lat' }, 'Latency'),
+              el('th', { class: 'col-status' }, 'Status'),
+            ),
+          ),
+          el('tbody', null, tbodyRows),
+        ),
+      ),
+      pager,
+      limitCaption,
+    );
+  }
+}
+
+function renderHealthTab(ctx) {
+  const { el, clearAndAppend, fmtDur, fmtTokens, emptyState, errorState } = ctx.ui;
+  const nodes = [];
+  const dbScope = dashScopeKey(ctx.state);
+  const hasDashForScope = Boolean(st.dashboardData && st.dashKey === dbScope);
+
+  if (st.dashError && !hasDashForScope) {
+    ctx.ui.setSearchSummary(0, null);
+    clearAndAppend(st.bodyEl, errorState(st.dashError, () => void loadCoreBatch(ctx)));
+    return;
+  }
+  if (st.dashError && hasDashForScope) {
+    nodes.push(renderInlineErrorBanner(ctx, st.dashError));
+  }
+
+  const allTools = getToolHealthList(st.dashboardData);
+  const descs = st.dashboardData?.tool_descriptions || {};
+  const q = (ctx.state.search || '').trim().toLowerCase();
+  const filtered = allTools.filter((t) => {
+    if (!q) return true;
+    const name = String(t.tool || '').toLowerCase();
+    const desc = String(descs[t.tool] || '').toLowerCase();
+    return name.includes(q) || desc.includes(q);
+  });
+
+  const { col, dir } = st.healthSort;
+  const mult = dir === 'asc' ? 1 : -1;
+  const sorted = [...filtered].sort((a, b) => {
+    if (col === 'tool') return String(a.tool || '').localeCompare(String(b.tool || '')) * mult;
+    const va = col === 'tokens'
+      ? Number(a.total_req_tokens || 0) + Number(a.total_resp_tokens || 0)
+      : Number(a[col] || 0);
+    const vb = col === 'tokens'
+      ? Number(b.total_req_tokens || 0) + Number(b.total_resp_tokens || 0)
+      : Number(b[col] || 0);
+    return (va - vb) * mult;
+  });
+
+  const sortHeader = (id, label, isNum = true) => {
+    const arrow = col === id ? (dir === 'asc' ? ' ↑' : ' ↓') : '';
+    return el('th', { class: isNum ? 'num' : '' },
+      el('button', { type: 'button', class: 'sort-btn', dataset: { sortCol: id } }, `${label}${arrow}`),
+    );
+  };
+
+  let content;
+  if (sorted.length === 0) {
+    content = emptyState('No tool metrics recorded in this window', 'Invoke MCP tools or widen the global window to populate tool health.');
+  } else {
+    content = el('div', { class: 'table-wrap' },
+      el('table', { class: 'data-table health-table' },
+        el('thead', null,
+          el('tr', null,
+            sortHeader('tool', 'Tool', false),
+            el('th', { class: 'col-desc' }, 'Description'),
+            sortHeader('count', 'Calls'),
+            sortHeader('errors', 'Errors'),
+            sortHeader('error_rate_pct', 'Error %'),
+            sortHeader('zero_hits', 'Zero Hits'),
+            sortHeader('p50_ms', 'P50'),
+            sortHeader('p95_ms', 'P95'),
+            sortHeader('tokens', 'Tokens'),
+          ),
+        ),
+        el('tbody', null,
+          sorted.map((t) => {
+            const totalTok = Number(t.total_req_tokens || 0) + Number(t.total_resp_tokens || 0);
+            const errRate = Number(t.error_rate_pct || 0);
+            return el('tr', null,
+              el('td', { class: 'mono' },
+                el('button', { type: 'button', class: 'link-btn mono', dataset: { tool: t.tool || '' } }, t.tool || '—'),
+              ),
+              el('td', { class: 'muted col-desc' }, descs[t.tool] || '—'),
+              el('td', { class: 'num tabular' }, String(t.count || 0)),
+              el('td', { class: 'num tabular' },
+                Number(t.errors || 0) > 0
+                  ? el('span', { class: 'badge badge-danger' }, String(t.errors))
+                  : '0',
+              ),
+              el('td', { class: 'num tabular' },
+                errRate >= 5
+                  ? el('span', { class: 'badge badge-danger' }, fmtPct(errRate))
+                  : fmtPct(errRate),
+              ),
+              el('td', { class: 'num tabular' }, String(t.zero_hits || 0)),
+              el('td', { class: 'num tabular' }, fmtDur(t.p50_ms)),
+              el('td', { class: 'num tabular' }, fmtDur(t.p95_ms)),
+              el('td', { class: 'num tabular' }, fmtTokens(totalTok)),
+            );
+          }),
+        ),
+      ),
+    );
+  }
+
+  nodes.push(el('div', { class: 'panel-card' },
+    el('div', { class: 'panel-head' },
+      el('h3', { class: 'panel-title' }, 'Tool Health & Latency'),
+      el('span', { class: 'muted text-xs' }, 'Click any tool to filter the Call Log'),
+    ),
+    content,
+  ));
+
+  ctx.ui.setSearchSummary(sorted.length, allTools.length, 'tools');
+  clearAndAppend(st.bodyEl, nodes);
+}
+
+function renderFailuresTab(ctx) {
+  const { el, clearAndAppend, relTime, fmtLocalTime, emptyState, errorState } = ctx.ui;
+  const nodes = [];
+  const dbScope = dashScopeKey(ctx.state);
+  const hasDashForScope = Boolean(st.dashboardData && st.dashKey === dbScope);
+
+  if (st.dashError && !hasDashForScope) {
+    ctx.ui.setSearchSummary(0, null);
+    clearAndAppend(st.bodyEl, errorState(st.dashError, () => void loadCoreBatch(ctx)));
+    return;
+  }
+  if (st.dashError && hasDashForScope) {
+    nodes.push(renderInlineErrorBanner(ctx, st.dashError));
+  }
+
+  const allGroups = Array.isArray(st.dashboardData?.overview?.failure_groups)
+    ? st.dashboardData.overview.failure_groups
+    : [];
+  const q = (ctx.state.search || '').trim().toLowerCase();
+  const filtered = allGroups.filter((g) => {
+    if (!q) return true;
+    return (
+      String(g.error_type || '').toLowerCase().includes(q) ||
+      String(g.tool || '').toLowerCase().includes(q) ||
+      String(g.sample_error || '').toLowerCase().includes(q)
+    );
+  });
+
+  let content;
+  if (filtered.length === 0) {
+    content = emptyState('No failure groups in this window', 'All recorded MCP tool calls succeeded or no errors matched your search.');
+  } else {
+    content = el('div', { class: 'table-wrap' },
+      el('table', { class: 'data-table failures-table' },
+        el('thead', null,
+          el('tr', null,
+            el('th', { class: 'col-err-type' }, 'Error Type'),
+            el('th', { class: 'col-tool' }, 'Affected Tool'),
+            el('th', { class: 'num col-count' }, 'Count'),
+            el('th', { class: 'col-sample' }, 'Sample Message'),
+            el('th', { class: 'col-time' }, 'Last Seen'),
+            el('th', { class: 'col-action' }, 'Action'),
+          ),
+        ),
+        el('tbody', null,
+          filtered.map((g) => el('tr', null,
+            el('td', null, el('span', { class: 'badge badge-danger' }, g.error_type || 'error')),
+            el('td', { class: 'mono' }, g.tool || '—'),
+            el('td', { class: 'num tabular' }, String(g.count || 0)),
+            el('td', { class: 'mono col-sample' }, g.sample_error || '—'),
+            el('td', { class: 'mono col-time', title: fmtLocalTime(g.last_seen_iso || g.last_seen_at) }, relTime(g.last_seen_iso || g.last_seen_at)),
+            el('td', { class: 'col-action' },
+              el('button', {
+                type: 'button',
+                class: 'btn btn-ghost btn-sm',
+                dataset: { errorType: g.error_type || '', errorTool: g.tool || '' },
+              }, 'Inspect calls'),
+            ),
+          )),
+        ),
+      ),
+    );
+  }
+
+  nodes.push(el('div', { class: 'panel-card' },
+    el('div', { class: 'panel-head' },
+      el('h3', { class: 'panel-title' }, 'Failure Groups'),
+      el('span', { class: 'muted text-xs' }, `${allGroups.length} distinct failure groups`),
+    ),
+    content,
+  ));
+
+  ctx.ui.setSearchSummary(filtered.length, allGroups.length, 'failure groups');
+  clearAndAppend(st.bodyEl, nodes);
+}
+
+function renderClientsTab(ctx) {
+  const { el, clearAndAppend, fmtDur, fmtTokens, emptyState, errorState } = ctx.ui;
+  const nodes = [];
+  const dbScope = dashScopeKey(ctx.state);
+  const hasDashForScope = Boolean(st.dashboardData && st.dashKey === dbScope);
+
+  if (st.dashError && !hasDashForScope) {
+    ctx.ui.setSearchSummary(0, null);
+    clearAndAppend(st.bodyEl, errorState(st.dashError, () => void loadCoreBatch(ctx)));
+    return;
+  }
+  if (st.dashError && hasDashForScope) {
+    nodes.push(renderInlineErrorBanner(ctx, st.dashError));
+  }
+
+  const allClients = Array.isArray(st.dashboardData?.overview?.client_breakdown)
+    ? st.dashboardData.overview.client_breakdown
+    : [];
+  const allModels = Array.isArray(st.dashboardData?.overview?.model_breakdown)
+    ? st.dashboardData.overview.model_breakdown
+    : [];
+
+  const q = (ctx.state.search || '').trim().toLowerCase();
+  const clients = allClients.filter((c) => !q || String(c.client_name || '').toLowerCase().includes(q) || String(c.harness || '').toLowerCase().includes(q));
+  const models = allModels.filter((m) => !q || String(m.model || '').toLowerCase().includes(q));
+
+  const clientCard = el('div', { class: 'panel-card' },
+    el('div', { class: 'panel-head' },
+      el('h3', { class: 'panel-title' }, 'Clients & Harnesses'),
+      el('span', { class: 'badge' }, String(clients.length)),
+    ),
+    clients.length === 0
+      ? emptyState('No client metrics recorded')
+      : el('div', { class: 'table-wrap' },
+        el('table', { class: 'data-table breakdown-table' },
+          el('thead', null,
+            el('tr', null,
+              el('th', null, 'Client'),
+              el('th', { class: 'num' }, 'Calls'),
+              el('th', { class: 'num' }, 'Errors'),
+              el('th', { class: 'num' }, 'P50 / P95'),
+              el('th', { class: 'num' }, 'Tokens'),
+            ),
+          ),
+          el('tbody', null,
+            clients.map((c) => {
+              const totalTok = Number(c.total_req_tokens || 0) + Number(c.total_resp_tokens || 0);
+              return el('tr', null,
+                el('td', null,
+                  el('button', { type: 'button', class: 'link-btn mono', dataset: { clientFilter: c.client_name || '' } }, c.client_name || 'unknown'),
+                  c.harness ? el('div', { class: 'muted text-xs' }, c.harness) : null,
+                ),
+                el('td', { class: 'num tabular' }, String(c.count || 0)),
+                el('td', { class: 'num tabular' },
+                  Number(c.errors || 0) > 0
+                    ? el('span', { class: 'badge badge-danger' }, `${c.errors} (${fmtPct(c.error_rate_pct)})`)
+                    : '0',
+                ),
+                el('td', { class: 'num tabular' }, `${fmtDur(c.p50_ms)} / ${fmtDur(c.p95_ms)}`),
+                el('td', { class: 'num tabular' }, fmtTokens(totalTok)),
+              );
+            }),
+          ),
+        ),
+      ),
+  );
+
+  const modelCard = el('div', { class: 'panel-card' },
+    el('div', { class: 'panel-head' },
+      el('h3', { class: 'panel-title' }, 'Models'),
+      el('span', { class: 'badge' }, String(models.length)),
+    ),
+    models.length === 0
+      ? emptyState('No model metrics recorded')
+      : el('div', { class: 'table-wrap' },
+        el('table', { class: 'data-table breakdown-table' },
+          el('thead', null,
+            el('tr', null,
+              el('th', null, 'Model'),
+              el('th', { class: 'num' }, 'Calls'),
+              el('th', { class: 'num' }, 'Errors'),
+              el('th', { class: 'num' }, 'P50 / P95'),
+              el('th', { class: 'num' }, 'Tokens'),
+            ),
+          ),
+          el('tbody', null,
+            models.map((m) => {
+              const totalTok = Number(m.total_req_tokens || 0) + Number(m.total_resp_tokens || 0);
+              return el('tr', null,
+                el('td', { class: 'mono' },
+                  el('button', { type: 'button', class: 'link-btn mono', dataset: { modelFilter: m.model || '' } }, m.model || 'unknown'),
+                ),
+                el('td', { class: 'num tabular' }, String(m.count || 0)),
+                el('td', { class: 'num tabular' },
+                  Number(m.errors || 0) > 0
+                    ? el('span', { class: 'badge badge-danger' }, `${m.errors} (${fmtPct(m.error_rate_pct)})`)
+                    : '0',
+                ),
+                el('td', { class: 'num tabular' }, `${fmtDur(m.p50_ms)} / ${fmtDur(m.p95_ms)}`),
+                el('td', { class: 'num tabular' }, fmtTokens(totalTok)),
+              );
+            }),
+          ),
+        ),
+      ),
+  );
+
+  nodes.push(el('div', { class: 'clients-models-grid' }, clientCard, modelCard));
+  ctx.ui.setSearchSummary(clients.length + models.length, allClients.length + allModels.length, 'entries');
+  clearAndAppend(st.bodyEl, nodes);
+}
+
+function renderSessionDrawer(ctx) {
+  if (!st.activeSessionId) return null;
+  const { el, fmtDur, relTime, fmtLocalTime, skeletonRows, errorState, emptyState } = ctx.ui;
+
+  let body;
+  if (st.sessionCallsLoading) {
+    body = skeletonRows(4);
+  } else if (st.sessionCallsError) {
+    body = errorState(st.sessionCallsError, () => void loadSessionCalls(ctx, st.activeSessionId));
+  } else {
+    const calls = Array.isArray(st.sessionCallsData?.calls) ? st.sessionCallsData.calls : [];
+    if (calls.length === 0) {
+      body = emptyState('No calls recorded for this session');
+    } else {
+      body = el('div', { class: 'table-wrap' },
+        el('table', { class: 'data-table calls-table' },
+          el('thead', null,
+            el('tr', null,
+              el('th', { class: 'col-time' }, 'Time'),
+              el('th', { class: 'col-tool' }, 'Tool'),
+              el('th', { class: 'col-repo' }, 'Repo'),
+              el('th', { class: 'col-query' }, 'Query / Payload'),
+              el('th', { class: 'num col-hits' }, 'Hits'),
+              el('th', { class: 'num col-lat' }, 'Latency'),
+              el('th', { class: 'col-status' }, 'Status'),
+            ),
+          ),
+          el('tbody', null,
+            calls.map((c, idx) => {
+              const key = `sess-${c.id || idx}`;
+              const expanded = st.expandedSessionCalls.has(key);
+              return el('tr', { class: c.is_error ? 'row-error' : '' },
+                el('td', { class: 'mono col-time', title: fmtLocalTime(c.created_at_iso || c.created_at) }, relTime(c.created_at_iso || c.created_at)),
+                el('td', { class: 'mono col-tool' }, c.tool || '—'),
+                el('td', { class: 'mono col-repo' }, c.repo || '—'),
+                el('td', { class: 'col-query' },
+                  el('div', { class: 'query-cell-wrap' },
+                    el('span', { class: 'query-preview-text mono' }, c.query_preview || c.error_msg || '—'),
+                    el('button', {
+                      type: 'button',
+                      class: 'btn btn-ghost btn-sm',
+                      dataset: { toggleSessionCall: key },
+                      'aria-expanded': String(expanded),
+                    }, expanded ? 'Hide' : 'Inspect'),
+                  ),
+                  expanded ? renderCallInspectorBlock(ctx, c) : null,
+                ),
+                el('td', { class: 'num tabular col-hits' }, String(c.hits ?? 0)),
+                el('td', { class: 'num tabular col-lat' }, fmtDur(c.latency_ms)),
+                el('td', { class: 'col-status' },
+                  c.is_error
+                    ? el('span', { class: 'badge badge-danger' }, c.error_type || 'error')
+                    : el('span', { class: 'badge badge-ok' }, 'ok'),
+                ),
+              );
+            }),
+          ),
+        ),
+      );
+    }
+  }
+
+  return el('div', { class: 'panel-card session-drawer', 'data-drawer-session': st.activeSessionId },
+    el('div', { class: 'panel-head' },
+      el('div', { class: 'drawer-head-title' },
+        el('h3', { class: 'panel-title' }, 'Session Trace Drawer'),
+        el('span', { class: 'badge mono' }, st.activeSessionId),
+      ),
+      el('button', {
+        type: 'button',
+        class: 'btn btn-ghost btn-sm',
+        dataset: { action: 'close-session-drawer' },
+      }, 'Close'),
+    ),
+    body,
+  );
+}
+
+function renderSessionsTab(ctx) {
+  const { el, clearAndAppend, fmtDur, fmtTokens, relTime, fmtLocalTime, emptyState, errorState } = ctx.ui;
+  const nodes = [];
+  const sessScope = sessionsScopeKey(ctx.state, st.sessionsFilters);
+  const hasSessForScope = Boolean(st.sessionsData && st.sessionsKey === sessScope);
+
+  if (st.sessionsError && !hasSessForScope) {
+    ctx.ui.setSearchSummary(0, null);
+    clearAndAppend(st.bodyEl, errorState(st.sessionsError, () => void loadSessions(ctx)));
+    return;
+  }
+  if (st.sessionsError && hasSessForScope) {
+    nodes.push(renderInlineErrorBanner(ctx, st.sessionsError));
+  }
+
+  const sessions = Array.isArray(st.sessionsData?.sessions) ? st.sessionsData.sessions : [];
+  const hasFilter = Boolean(st.sessionsFilters.client || st.sessionsFilters.model || st.sessionsFilters.agent_id);
+
+  nodes.push(el('div', { class: 'panel-card' },
+    el('div', { class: 'panel-head' },
+      el('h3', { class: 'panel-title' }, 'Call-by-Call Sessions'),
+      hasFilter
+        ? el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { action: 'clear-sessions-filters' } }, 'Clear filters')
+        : null,
+    ),
+    el('form', { class: 'form-row telemetry-filter-bar', onSubmit: (ev) => ev.preventDefault() },
+      el('input', {
+        type: 'text',
+        placeholder: 'Client (e.g. claude-code)',
+        value: st.sessionsFilters.client,
+        dataset: { filter: 'sessions-client' },
+        'aria-label': 'Filter sessions by client',
+      }),
+      el('input', {
+        type: 'text',
+        placeholder: 'Model',
+        value: st.sessionsFilters.model,
+        dataset: { filter: 'sessions-model' },
+        'aria-label': 'Filter sessions by model',
+      }),
+      el('input', {
+        type: 'text',
+        placeholder: 'Agent ID',
+        value: st.sessionsFilters.agent_id,
+        dataset: { filter: 'sessions-agent_id' },
+        'aria-label': 'Filter sessions by agent ID',
+      }),
+      el('button', {
+        type: 'button',
+        class: 'btn btn-primary btn-sm',
+        dataset: { action: 'apply-sessions-filters' },
+      }, 'Apply'),
+    ),
+    sessions.length === 0
+      ? emptyState('No sessions found in this window', 'Try widening the global window or clearing filters.')
+      : el('div', { class: 'table-wrap' },
+        el('table', { class: 'data-table sessions-table' },
+          el('thead', null,
+            el('tr', null,
+              el('th', null, 'Session'),
+              el('th', null, 'Agent / Client'),
+              el('th', null, 'Model'),
+              el('th', null, 'Repos'),
+              el('th', { class: 'num' }, 'Calls'),
+              el('th', { class: 'num' }, 'Errors'),
+              el('th', { class: 'num' }, 'Duration'),
+              el('th', { class: 'num' }, 'Tokens'),
+              el('th', null, 'Last Seen'),
+            ),
+          ),
+          el('tbody', null,
+            sessions.map((s) => {
+              const sid = s.session_id || '';
+              const active = st.activeSessionId === sid;
+              const totalTok = Number(s.total_req_tokens || 0) + Number(s.total_resp_tokens || 0);
+              return el('tr', { class: active ? 'row-selected' : '' },
+                el('td', { class: 'mono' },
+                  el('button', {
+                    type: 'button',
+                    class: 'link-btn mono',
+                    dataset: { sessionId: sid },
+                  }, sid || '—'),
+                ),
+                el('td', null, [s.agent_id, s.client_name].filter(Boolean).join(' · ') || '—'),
+                el('td', { class: 'mono' }, s.model || '—'),
+                el('td', { class: 'mono' }, Array.isArray(s.repos) && s.repos.length ? s.repos.join(', ') : '—'),
+                el('td', { class: 'num tabular' }, String(s.call_count || 0)),
+                el('td', { class: 'num tabular' },
+                  Number(s.error_count || 0) > 0
+                    ? el('span', { class: 'badge badge-danger' }, String(s.error_count))
+                    : '0',
+                ),
+                el('td', { class: 'num tabular' }, fmtDur(s.total_duration_ms)),
+                el('td', { class: 'num tabular' }, fmtTokens(totalTok)),
+                el('td', { class: 'mono', title: fmtLocalTime(s.last_seen_iso || s.last_seen_at) }, relTime(s.last_seen_iso || s.last_seen_at)),
+              );
+            }),
+          ),
+        ),
+      ),
+  ));
+
+  const drawer = renderSessionDrawer(ctx);
+  if (drawer) nodes.push(drawer);
+
+  ctx.ui.setSearchSummary(sessions.length, sessions.length, 'sessions');
+  clearAndAppend(st.bodyEl, nodes);
+}
+
+function renderSpanInspector(ctx, span) {
+  const { el, definitionGrid, fmtDur, fmtTokens } = ctx.ui;
+  const meta = [
+    { label: 'Span ID', value: span.span_id, mono: true },
+    { label: 'Parent Span', value: span.parent_span_id || 'root', mono: true },
+    { label: 'Operation', value: span.op_name || '—', mono: true },
+    { label: 'Tool', value: span.tool_name || '', mono: true },
+    { label: 'Model', value: span.model || '', mono: true },
+    { label: 'Status', value: span.status || 'ok' },
+    { label: 'Duration', value: fmtDur(span.duration_ms) },
+    { label: 'Tokens', value: (span.input_tokens || span.output_tokens) ? `${fmtTokens(span.input_tokens)} in / ${fmtTokens(span.output_tokens)} out` : '' },
+    { label: 'Cost', value: span.cost_usd ? fmtCost(span.cost_usd) : '' },
+  ];
+
+  const payloadBlocks = [];
+  const fields = [
+    ['Error Message', span.error_message, true],
+    ['Tool Arguments', span.tool_args_json, false],
+    ['Tool Result', span.tool_result_text, false],
+    ['Input', span.input_text, false],
+    ['Output', span.output_text, false],
+    ['Attributes', span.attributes_json, false],
+  ];
+  for (const [label, val, isDanger] of fields) {
+    if (!val) continue;
+    payloadBlocks.push(el('div', { class: 'inspector-field' },
+      el('div', { class: 'inspector-label' }, label),
+      el('pre', { class: isDanger ? 'json-pre json-pre-danger' : 'json-pre' }, prettyPayload(val)),
+    ));
+  }
+
+  return el('div', { class: 'span-inspector' },
+    el('h4', { class: 'panel-subtitle' }, `Span Inspector · ${span.op_name || span.span_id}`),
+    definitionGrid(meta),
+    payloadBlocks.length > 0
+      ? el('div', { class: 'span-payloads' }, payloadBlocks)
+      : el('p', { class: 'muted text-xs' }, 'No payload fields stored on this span.'),
+  );
+}
+
+function renderWaterfallPanel(ctx) {
+  if (!st.activeTraceId) return null;
+  const { el, fmtDur, fmtTokens, skeletonRows, errorState, emptyState } = ctx.ui;
+
+  let body;
+  if (st.traceTreeLoading) {
+    body = skeletonRows(5);
+  } else if (st.traceTreeError) {
+    body = errorState(st.traceTreeError, () => void loadTraceTree(ctx, st.activeTraceId));
+  } else if (!st.traceTreeData) {
+    body = emptyState('Trace details unavailable');
+  } else {
+    const tree = st.traceTreeData;
+    const flat = flattenSpanTree(tree.roots);
+    const traceStartNs = Number(tree.start_ns || 0);
+    const traceDurNs = Math.max(
+      1,
+      Number(tree.end_ns || 0) - traceStartNs || Number(tree.duration_ms || 0) * 1e6 || 1,
+    );
+
+    if (flat.length === 0) {
+      body = emptyState('No spans found in this trace');
+    } else {
+      let selectedSpan = null;
+      const rows = flat.map(({ span, depth }) => {
+        const sid = String(span.span_id || '');
+        const isSel = st.selectedSpanId === sid;
+        if (isSel) selectedSpan = span;
+
+        const spanStartNs = Number(span.start_ns || traceStartNs);
+        const spanDurNs = Math.max(0, Number(span.duration_ms || 0) * 1e6);
+        const leftPct = Math.max(0, Math.min(100, ((spanStartNs - traceStartNs) / traceDurNs) * 100));
+        const widthPct = Math.max(1.5, Math.min(100 - leftPct, (spanDurNs / traceDurNs) * 100));
+        const statusTone = span.status === 'error' ? 'danger' : (span.tool_name ? 'info' : 'ok');
+
+        const bar = el('div', { class: `waterfall-bar tone-${statusTone}` });
+        bar.style.left = `${leftPct.toFixed(2)}%`;
+        bar.style.width = `${widthPct.toFixed(2)}%`;
+
+        const labelWrap = el('div', { class: 'waterfall-label' });
+        labelWrap.style.paddingLeft = `${depth * 16}px`;
+        labelWrap.appendChild(el('span', { class: `sdot ${statusTone}`, 'aria-hidden': 'true' }));
+        labelWrap.appendChild(el('span', { class: 'mono waterfall-op' }, span.tool_name ? `${span.op_name || 'tool'}:${span.tool_name}` : (span.op_name || sid)));
+
+        return el('button', {
+          type: 'button',
+          class: `waterfall-row${isSel ? ' is-selected' : ''}`,
+          dataset: { spanId: sid },
+        },
+          labelWrap,
+          el('div', { class: 'waterfall-track' }, bar),
+          el('span', { class: 'waterfall-dur mono tabular' }, fmtDur(span.duration_ms)),
+        );
+      });
+
+      const summaryBar = el('div', { class: 'waterfall-summary tabular' },
+        el('span', { class: 'badge' }, `${tree.span_count || flat.length} spans`),
+        el('span', { class: 'badge' }, fmtDur(tree.duration_ms)),
+        el('span', { class: 'badge' }, `${fmtTokens(tree.input_tokens)} in / ${fmtTokens(tree.output_tokens)} out`),
+        Number(tree.cost_usd || 0) > 0 ? el('span', { class: 'badge' }, fmtCost(tree.cost_usd)) : null,
+        Number(tree.error_count || 0) > 0 ? el('span', { class: 'badge badge-danger' }, `${tree.error_count} errors`) : null,
+        tree.has_cycles ? el('span', { class: 'badge badge-warn' }, 'cycle-safe pruned') : null,
+      );
+
+      body = el('div', null,
+        summaryBar,
+        el('div', { class: 'waterfall-list' }, rows),
+        selectedSpan ? renderSpanInspector(ctx, selectedSpan) : el('p', { class: 'muted text-xs waterfall-hint' }, 'Select any span row to inspect its payload and metadata.'),
+      );
+    }
+  }
+
+  return el('div', { class: 'panel-card waterfall-panel', 'data-waterfall-trace': st.activeTraceId },
+    el('div', { class: 'panel-head' },
+      el('div', { class: 'drawer-head-title' },
+        el('h3', { class: 'panel-title' }, 'Span Waterfall'),
+        el('span', { class: 'badge mono' }, st.activeTraceId),
+      ),
+      el('button', {
+        type: 'button',
+        class: 'btn btn-ghost btn-sm',
+        dataset: { action: 'close-waterfall' },
+      }, 'Close'),
+    ),
+    body,
+  );
+}
+
+function renderTracesTab(ctx) {
+  const { el, clearAndAppend, fmtDur, fmtTokens, relTime, fmtLocalTime, emptyState, errorState } = ctx.ui;
+  const nodes = [];
+  const trScope = tracesScopeKey(ctx.state, st.tracesFilters);
+  const roScope = rollupsScopeKey(ctx.state, st.tracesFilters);
+  const hasTracesForScope = Boolean(st.tracesData && st.tracesKey === trScope);
+  const hasRollupsForScope = Boolean(st.rollupsData && st.rollupsKey === roScope);
+
+  if (st.tracesError && !hasTracesForScope && !hasRollupsForScope) {
+    ctx.ui.setSearchSummary(0, null);
+    clearAndAppend(st.bodyEl, errorState(st.tracesError, () => void loadTraces(ctx)));
+    return;
+  }
+
+  if (st.tracesError && hasTracesForScope) {
+    nodes.push(renderInlineErrorBanner(ctx, st.tracesError));
+  } else if (st.rollupsError) {
+    nodes.push(renderInlineErrorBanner(ctx, st.rollupsError));
+  }
+
+  // Disabled state (enabled === false)
+  if (st.tracesData && st.tracesData.enabled === false) {
+    nodes.push(el('div', { class: 'panel-card' },
+      el('div', { class: 'panel-head' },
+        el('h3', { class: 'panel-title' }, 'Trace Explorer'),
+        el('span', { class: 'badge' }, 'Disabled'),
+      ),
+      emptyState(
+        'OpenTelemetry trace storage is not enabled on this daemon',
+        'Start treedb-repo-mcp with --traces-db <dir> (and optionally --otel-http-addr :4318 or --otel-grpc-addr :4317) to capture and explore span waterfalls.',
+      ),
+    ));
+    ctx.ui.setSearchSummary(0, null);
+    clearAndAppend(st.bodyEl, nodes);
+    return;
+  }
+
+  // Inline window clamping note when global window is 'all' or '15m'
+  const clamp = clampTraceWindow(ctx.state.window);
+  if (clamp.clamped) {
+    nodes.push(el('div', { class: 'trace-clamp-note', role: 'status' }, clamp.note));
+  }
+
+  // Active Agent->Traces deep-link chip(s) with Clear
+  const hasDeepLink = Boolean(st.deepLinkActive.session_id || st.deepLinkActive.agent_id);
+  if (hasDeepLink) {
+    nodes.push(el('div', { class: 'deeplink-bar' },
+      el('span', { class: 'muted text-xs' }, 'Deep-linked filter:'),
+      st.deepLinkActive.agent_id ? el('span', { class: 'badge badge-info active-filter-chip' }, `agent_id: ${st.deepLinkActive.agent_id}`) : null,
+      st.deepLinkActive.session_id ? el('span', { class: 'badge badge-info active-filter-chip' }, `session_id: ${st.deepLinkActive.session_id}`) : null,
+      el('button', {
+        type: 'button',
+        class: 'btn btn-ghost btn-sm',
+        dataset: { action: 'clear-trace-deeplink' },
+      }, 'Clear'),
+    ));
+  }
+
+  // Compact Trace KPI Strip from /api/traces/rollups (strictly scoped to current query)
+  const roll = hasRollupsForScope ? st.rollupsData : null;
+  if (roll) {
+    nodes.push(el('div', { class: 'trace-kpi-strip' },
+      el('div', { class: 'trace-kpi-item' },
+        el('span', { class: 'kpi-label' }, 'Traces'),
+        el('strong', { class: 'trace-kpi-val tabular' }, String(roll.total_traces || 0)),
+      ),
+      el('div', { class: 'trace-kpi-item' },
+        el('span', { class: 'kpi-label' }, 'Spans'),
+        el('strong', { class: 'trace-kpi-val tabular' }, String(roll.total_spans || 0)),
+      ),
+      el('div', { class: 'trace-kpi-item' },
+        el('span', { class: 'kpi-label' }, 'Error Spans'),
+        el('strong', { class: `trace-kpi-val tabular${Number(roll.error_spans || 0) > 0 ? ' text-danger' : ''}` }, String(roll.error_spans || 0)),
+      ),
+      el('div', { class: 'trace-kpi-item' },
+        el('span', { class: 'kpi-label' }, 'P50 / P95'),
+        el('strong', { class: 'trace-kpi-val tabular' }, `${fmtDur(roll.p50_latency_ms)} / ${fmtDur(roll.p95_latency_ms)}`),
+      ),
+      el('div', { class: 'trace-kpi-item' },
+        el('span', { class: 'kpi-label' }, 'Tokens (In / Out)'),
+        el('strong', { class: 'trace-kpi-val tabular' }, `${fmtTokens(roll.input_tokens)} / ${fmtTokens(roll.output_tokens)}`),
+      ),
+      el('div', { class: 'trace-kpi-item' },
+        el('span', { class: 'kpi-label' }, 'Cache Hit / Cost'),
+        el('strong', { class: 'trace-kpi-val tabular' }, `${fmtPct(roll.cache_hit_pct)} · ${fmtCost(roll.cost_usd)}`),
+      ),
+    ));
+  }
+
+  // Clickable Error Groups strip
+  const topErrors = Array.isArray(roll?.top_errors) ? roll.top_errors : [];
+  if (topErrors.length > 0) {
+    nodes.push(el('div', { class: 'trace-errors-strip' },
+      el('span', { class: 'kpi-label' }, 'Top Errors:'),
+      topErrors.map((eg) => el('button', {
+        type: 'button',
+        class: 'trace-error-chip',
+        dataset: { traceId: eg.sample_trace_id || '' },
+        title: eg.sample_message || eg.error_type,
+      },
+        el('span', { class: 'badge badge-danger' }, `${eg.error_type || 'error'} (${eg.count || 0})`),
+        eg.sample_message ? el('span', { class: 'trace-error-msg mono' }, eg.sample_message) : null,
+      )),
+    ));
+  }
+
+  // Filter bar & Trace List table
+  const traces = Array.isArray(st.tracesData?.traces) ? st.tracesData.traces : [];
+  const hasTraceFilter = Boolean(
+    st.tracesFilters.client || st.tracesFilters.tool_name || st.tracesFilters.model ||
+    st.tracesFilters.status || st.tracesFilters.agent_id || st.tracesFilters.session_id,
+  );
+
+  nodes.push(el('div', { class: 'panel-card' },
+    el('div', { class: 'panel-head' },
+      el('h3', { class: 'panel-title' }, 'Traces'),
+      hasTraceFilter
+        ? el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { action: 'clear-traces-filters' } }, 'Clear filters')
+        : null,
+    ),
+    el('form', { class: 'form-row telemetry-filter-bar', onSubmit: (ev) => ev.preventDefault() },
+      el('input', {
+        type: 'text',
+        placeholder: 'Client',
+        value: st.tracesFilters.client,
+        dataset: { filter: 'traces-client' },
+        'aria-label': 'Filter traces by client',
+      }),
+      el('input', {
+        type: 'text',
+        placeholder: 'Tool name',
+        value: st.tracesFilters.tool_name,
+        dataset: { filter: 'traces-tool_name' },
+        'aria-label': 'Filter traces by tool name',
+      }),
+      el('input', {
+        type: 'text',
+        placeholder: 'Model',
+        value: st.tracesFilters.model,
+        dataset: { filter: 'traces-model' },
+        'aria-label': 'Filter traces by model',
+      }),
+      el('select', {
+        dataset: { filter: 'traces-status' },
+        'aria-label': 'Filter traces by status',
+      },
+        el('option', { value: '', selected: !st.tracesFilters.status }, 'All statuses'),
+        el('option', { value: 'ok', selected: st.tracesFilters.status === 'ok' }, 'ok'),
+        el('option', { value: 'error', selected: st.tracesFilters.status === 'error' }, 'error'),
+      ),
+      el('input', {
+        type: 'text',
+        placeholder: 'Agent ID',
+        value: st.tracesFilters.agent_id,
+        dataset: { filter: 'traces-agent_id' },
+        'aria-label': 'Filter traces by agent ID',
+      }),
+      el('input', {
+        type: 'text',
+        placeholder: 'Session ID',
+        value: st.tracesFilters.session_id,
+        dataset: { filter: 'traces-session_id' },
+        'aria-label': 'Filter traces by session ID',
+      }),
+      el('button', {
+        type: 'button',
+        class: 'btn btn-primary btn-sm',
+        dataset: { action: 'apply-traces-filters' },
+      }, 'Apply'),
+    ),
+    (st.tracesError && !hasTracesForScope)
+      ? errorState(st.tracesError, () => void loadTraces(ctx))
+      : traces.length === 0
+      ? emptyState('No traces matched in this window', 'Try widening the window or clearing filters.')
+      : el('div', { class: 'table-wrap' },
+        el('table', { class: 'data-table traces-table' },
+          el('thead', null,
+            el('tr', null,
+              el('th', { class: 'col-time' }, 'Started'),
+              el('th', null, 'Root Op / Trace ID'),
+              el('th', null, 'Agent / Client'),
+              el('th', null, 'Model / Repo'),
+              el('th', { class: 'num' }, 'Spans'),
+              el('th', { class: 'num' }, 'Tokens'),
+              el('th', { class: 'num' }, 'Duration'),
+              el('th', { class: 'num' }, 'Cost'),
+              el('th', null, 'Status'),
+            ),
+          ),
+          el('tbody', null,
+            traces.map((tr) => {
+              const tid = tr.trace_id || '';
+              const active = st.activeTraceId === tid;
+              const startMs = nsToMs(tr.start_ns);
+              const totalTok = Number(tr.input_tokens || 0) + Number(tr.output_tokens || 0);
+              return el('tr', { class: active ? 'row-selected' : (tr.status === 'error' ? 'row-error' : '') },
+                el('td', { class: 'mono col-time', title: fmtLocalTime(startMs) }, relTime(startMs)),
+                el('td', null,
+                  el('button', {
+                    type: 'button',
+                    class: 'link-btn mono',
+                    dataset: { traceId: tid },
+                  }, tr.root_op_name || tid || '—'),
+                  el('div', { class: 'muted mono text-xs' }, tid),
+                ),
+                el('td', null, [tr.agent_id, tr.client].filter(Boolean).join(' · ') || '—'),
+                el('td', { class: 'mono' }, [tr.model, tr.repo].filter(Boolean).join(' · ') || '—'),
+                el('td', { class: 'num tabular' }, String(tr.span_count || 0)),
+                el('td', { class: 'num tabular' }, fmtTokens(totalTok)),
+                el('td', { class: 'num tabular' }, fmtDur(tr.duration_ms)),
+                el('td', { class: 'num tabular' }, fmtCost(tr.cost_usd)),
+                el('td', null,
+                  tr.status === 'error' || Number(tr.error_count || 0) > 0
+                    ? el('span', { class: 'badge badge-danger' }, tr.error_type || `${tr.error_count || 1} err`)
+                    : el('span', { class: 'badge badge-ok' }, 'ok'),
+                ),
+              );
+            }),
+          ),
+        ),
+      ),
+  ));
+
+  const waterfall = renderWaterfallPanel(ctx);
+  if (waterfall) nodes.push(waterfall);
+
+  ctx.ui.setSearchSummary(traces.length, Number(st.tracesData?.total_traces ?? traces.length), 'traces');
+  clearAndAppend(st.bodyEl, nodes);
+}
+
+function renderActiveTab(ctx) {
+  renderSubtabBar(ctx);
+  switch (st.activeSub) {
+    case 'health':
+      renderHealthTab(ctx);
+      break;
+    case 'failures':
+      renderFailuresTab(ctx);
+      break;
+    case 'clients':
+      renderClientsTab(ctx);
+      break;
+    case 'sessions':
+      renderSessionsTab(ctx);
+      break;
+    case 'traces':
+      renderTracesTab(ctx);
+      break;
+    case 'calls':
+    default:
+      renderCallsTab(ctx);
+      break;
+  }
+}
+
+async function loadCoreBatch(ctx, signal) {
+  const { clearAndAppend, skeletonRows } = ctx.ui;
+  const stateRef = st;
+  const gen = ++st.coreReqGen;
+  const evScope = coreCacheKey(ctx.state, st.callsFilters);
+  const dbScope = dashScopeKey(ctx.state);
+  if (!st.coreLoaded && st.bodyEl) {
+    clearAndAppend(st.bodyEl, skeletonRows(5));
+  }
+  try {
+    const res = await fetchBatchOrParallel(ctx.api, [
+      { id: 'events', path: buildEventsQuery(ctx.state, st.callsFilters) },
+      { id: 'dashboard', path: buildDashboardQuery(ctx.state) },
+    ], signal);
+    if (st !== stateRef || !st.mounted || signal?.aborted || gen !== st.coreReqGen) return;
+
+    const evSub = res?.results?.events;
+    const dbSub = res?.results?.dashboard;
+    if (isSubOK(evSub)) {
+      st.eventsData = evSub.body;
+      st.eventsKey = evScope;
+      st.eventsError = '';
+    } else {
+      st.eventsError = evSub?.body?.error || 'Failed to load MCP call events';
+    }
+    if (isSubOK(dbSub)) {
+      st.dashboardData = dbSub.body;
+      st.dashKey = dbScope;
+      st.dashError = '';
+    } else {
+      st.dashError = dbSub?.body?.error || 'Failed to load telemetry summary';
+    }
+
+    if (isSubOK(evSub) || isSubOK(dbSub)) {
+      st.coreLoaded = true;
+      st.coreKey = evScope;
+    }
+    st.coreError = st.eventsError || st.dashError || '';
+    renderActiveTab(st.ctx || ctx);
+  } catch (err) {
+    if (st !== stateRef || !st.mounted || signal?.aborted || gen !== st.coreReqGen) return;
+    const msg = err?.message || 'Failed to load telemetry';
+    st.coreError = msg;
+    st.eventsError = msg;
+    st.dashError = msg;
+    renderActiveTab(st.ctx || ctx);
+  }
+}
+
+async function loadSessions(ctx, signal) {
+  const { clearAndAppend, skeletonRows } = ctx.ui;
+  const stateRef = st;
+  const gen = ++st.sessionsReqGen;
+  const sessScope = sessionsScopeKey(ctx.state, st.sessionsFilters);
+  if (!st.sessionsLoaded && st.bodyEl) {
+    clearAndAppend(st.bodyEl, skeletonRows(5));
+  }
+  try {
+    const data = await ctx.api.get(buildSessionsQuery(ctx.state, st.sessionsFilters), { signal });
+    if (st !== stateRef || !st.mounted || signal?.aborted || gen !== st.sessionsReqGen) return;
+    st.sessionsData = data;
+    st.sessionsKey = sessScope;
+    st.sessionsLoaded = true;
+    st.sessionsError = '';
+    renderActiveTab(ctx);
+  } catch (err) {
+    if (st !== stateRef || !st.mounted || signal?.aborted || gen !== st.sessionsReqGen) return;
+    st.sessionsError = err?.message || 'Failed to load sessions';
+    renderActiveTab(ctx);
+  }
+}
+
+async function loadSessionCalls(ctx, sessionId) {
+  const stateRef = st;
+  const gen = ++st.sessionDrawerGen;
+  st.activeSessionId = sessionId;
+  st.sessionCallsLoading = true;
+  st.sessionCallsError = '';
+  st.expandedSessionCalls.clear();
+  renderActiveTab(ctx);
+  try {
+    const data = await ctx.api.get(buildSessionCallsQuery(ctx.state, sessionId));
+    if (st !== stateRef || !st.mounted || gen !== st.sessionDrawerGen || st.activeSessionId !== sessionId) return;
+    st.sessionCallsData = data;
+    st.sessionCallsLoading = false;
+    renderActiveTab(ctx);
+  } catch (err) {
+    if (st !== stateRef || !st.mounted || gen !== st.sessionDrawerGen || st.activeSessionId !== sessionId) return;
+    st.sessionCallsLoading = false;
+    st.sessionCallsError = err?.message || 'Failed to load session calls';
+    renderActiveTab(ctx);
+  }
+}
+
+async function loadTraces(ctx, signal) {
+  const { clearAndAppend, skeletonRows } = ctx.ui;
+  const stateRef = st;
+  const gen = ++st.tracesReqGen;
+  const trScope = tracesScopeKey(ctx.state, st.tracesFilters);
+  const roScope = rollupsScopeKey(ctx.state, st.tracesFilters);
+  if (!st.tracesLoaded && st.bodyEl) {
+    clearAndAppend(st.bodyEl, skeletonRows(5));
+  }
+  try {
+    const res = await fetchBatchOrParallel(ctx.api, [
+      { id: 'traces', path: buildTracesQuery(ctx.state, st.tracesFilters) },
+      { id: 'rollups', path: buildTraceRollupsQuery(ctx.state, st.tracesFilters) },
+    ], signal);
+    if (st !== stateRef || !st.mounted || signal?.aborted || gen !== st.tracesReqGen) return;
+
+    const trSub = res?.results?.traces;
+    const roSub = res?.results?.rollups;
+    if (isSubOK(trSub)) {
+      st.tracesData = trSub.body;
+      st.tracesKey = trScope;
+      st.tracesError = '';
+    } else {
+      st.tracesError = trSub?.body?.error || 'Failed to load traces';
+    }
+    if (isSubOK(roSub)) {
+      st.rollupsData = roSub.body;
+      st.rollupsKey = roScope;
+      st.rollupsError = '';
+    } else {
+      st.rollupsError = roSub?.body?.error || 'Failed to load trace rollups';
+    }
+    if (isSubOK(trSub) || isSubOK(roSub)) {
+      st.tracesLoaded = true;
+    }
+    renderActiveTab(ctx);
+  } catch (err) {
+    if (st !== stateRef || !st.mounted || signal?.aborted || gen !== st.tracesReqGen) return;
+    const msg = err?.message || 'Failed to load traces';
+    st.tracesError = msg;
+    st.rollupsError = msg;
+    renderActiveTab(ctx);
+  }
+}
+
+async function loadTraceTree(ctx, traceId) {
+  const stateRef = st;
+  const gen = ++st.traceDetailGen;
+  st.activeTraceId = traceId;
+  st.traceTreeLoading = true;
+  st.traceTreeError = '';
+  st.selectedSpanId = '';
+  renderActiveTab(ctx);
+  try {
+    const data = await ctx.api.get(`/api/traces/${encodeURIComponent(traceId)}`);
+    if (st !== stateRef || !st.mounted || gen !== st.traceDetailGen || st.activeTraceId !== traceId) return;
+    st.traceTreeData = data;
+    st.traceTreeLoading = false;
+    renderActiveTab(ctx);
+  } catch (err) {
+    if (st !== stateRef || !st.mounted || gen !== st.traceDetailGen || st.activeTraceId !== traceId) return;
+    st.traceTreeLoading = false;
+    st.traceTreeError = err?.message || 'Failed to load trace tree';
+    renderActiveTab(ctx);
+  }
+}
+
+function readCallsFilterInputs() {
+  if (!st.bodyEl) return;
+  const val = (k) => String(st.bodyEl.querySelector(`[data-filter="${k}"]`)?.value ?? '').trim();
+  const chk = (k) => Boolean(st.bodyEl.querySelector(`[data-filter="${k}"]`)?.checked);
+  st.callsFilters = {
+    tool: val('calls-tool'),
+    client_name: val('calls-client_name'),
+    model: val('calls-model'),
+    error_type: val('calls-error_type'),
+    agent_id: val('calls-agent_id'),
+    min_latency_ms: val('calls-min_latency_ms'),
+    errors_only: chk('calls-errors_only'),
+    zero_hits: chk('calls-zero_hits'),
+  };
+}
+
+function readSessionsFilterInputs() {
+  if (!st.bodyEl) return;
+  const val = (k) => String(st.bodyEl.querySelector(`[data-filter="${k}"]`)?.value ?? '').trim();
+  st.sessionsFilters = {
+    client: val('sessions-client'),
+    model: val('sessions-model'),
+    agent_id: val('sessions-agent_id'),
+  };
+}
+
+function readTracesFilterInputs() {
+  if (!st.bodyEl) return;
+  const val = (k) => String(st.bodyEl.querySelector(`[data-filter="${k}"]`)?.value ?? '').trim();
+  st.tracesFilters = {
+    client: val('traces-client'),
+    tool_name: val('traces-tool_name'),
+    model: val('traces-model'),
+    status: val('traces-status'),
+    agent_id: val('traces-agent_id'),
+    session_id: val('traces-session_id'),
+  };
+}
+
+function applyDeepLinkParams(ctx) {
+  const sid = String(ctx.state?.params?.session_id || '').trim();
+  const aid = String(ctx.state?.params?.agent_id || '').trim();
+  const sig = `${sid}|${aid}`;
+  if ((sid || aid) && sig !== st.deepLinkSig) {
+    st.deepLinkSig = sig;
+    st.deepLinkActive = { session_id: sid, agent_id: aid };
+    st.tracesFilters.session_id = sid;
+    st.tracesFilters.agent_id = aid;
+  }
+}
+
+function clearTraceDeepLinkParams(ctx) {
+  st.deepLinkSig = '';
+  st.deepLinkActive = { session_id: '', agent_id: '' };
+  const nextParams = { ...(ctx.state?.params || {}) };
+  delete nextParams.agent_id;
+  delete nextParams.session_id;
+  if (typeof ctx.ui?.navigate === 'function') {
+    ctx.ui.navigate('telemetry', { subview: 'traces', params: nextParams });
+  }
+}
+
+function handleDelegatedClick(ev) {
+  const ctx = st.ctx;
+  if (!ctx) return;
+  const target = ev.target;
+  if (!target || typeof target.closest !== 'function') return;
+
+  // Sub-tab switch
+  const subBtn = target.closest('[data-subview]');
+  if (subBtn) {
+    const nextSub = normalizeSubview(subBtn.dataset.subview);
+    if (nextSub !== st.activeSub) {
+      ctx.ui.setSubview(nextSub);
+    }
+    return;
+  }
+
+  // Action buttons
+  const actionBtn = target.closest('[data-action]');
+  if (actionBtn) {
+    const act = actionBtn.dataset.action;
+    if (act === 'view-all-tools') {
+      ctx.ui.setSubview('health');
+      return;
+    }
+    if (act === 'apply-calls-filters') {
+      readCallsFilterInputs();
+      st.callsLimitShown = CALLS_PAGE_SIZE;
+      void loadCoreBatch(ctx);
+      return;
+    }
+    if (act === 'clear-calls-filters') {
+      st.callsFilters = { tool: '', client_name: '', model: '', error_type: '', agent_id: '', min_latency_ms: '', errors_only: false, zero_hits: false };
+      st.callsLimitShown = CALLS_PAGE_SIZE;
+      void loadCoreBatch(ctx);
+      return;
+    }
+    if (act === 'apply-sessions-filters') {
+      readSessionsFilterInputs();
+      void loadSessions(ctx);
+      return;
+    }
+    if (act === 'clear-sessions-filters') {
+      st.sessionsFilters = { client: '', model: '', agent_id: '' };
+      void loadSessions(ctx);
+      return;
+    }
+    if (act === 'close-session-drawer') {
+      st.sessionDrawerGen += 1;
+      st.activeSessionId = '';
+      st.sessionCallsData = null;
+      st.sessionCallsError = '';
+      renderActiveTab(ctx);
+      return;
+    }
+    if (act === 'apply-traces-filters') {
+      readTracesFilterInputs();
+      void loadTraces(ctx);
+      return;
+    }
+    if (act === 'clear-traces-filters') {
+      st.tracesFilters = { client: '', tool_name: '', model: '', status: '', agent_id: '', session_id: '' };
+      clearTraceDeepLinkParams(ctx);
+      void loadTraces(ctx);
+      return;
+    }
+    if (act === 'clear-trace-deeplink') {
+      st.tracesFilters.session_id = '';
+      st.tracesFilters.agent_id = '';
+      clearTraceDeepLinkParams(ctx);
+      void loadTraces(ctx);
+      return;
+    }
+    if (act === 'close-waterfall') {
+      st.traceDetailGen += 1;
+      st.activeTraceId = '';
+      st.traceTreeData = null;
+      st.traceTreeError = '';
+      st.selectedSpanId = '';
+      renderActiveTab(ctx);
+      return;
+    }
+    if (act === 'retry-active') {
+      if (CORE_SUBVIEWS.has(st.activeSub)) void loadCoreBatch(ctx);
+      else if (st.activeSub === 'sessions') void loadSessions(ctx);
+      else if (st.activeSub === 'traces') void loadTraces(ctx);
+      return;
+    }
+  }
+
+  // Sort Tool Health
+  const sortBtn = target.closest('[data-sort-col]');
+  if (sortBtn) {
+    const col = sortBtn.dataset.sortCol;
+    if (st.healthSort.col === col) {
+      st.healthSort.dir = st.healthSort.dir === 'asc' ? 'desc' : 'asc';
+    } else {
+      st.healthSort = { col, dir: col === 'tool' ? 'asc' : 'desc' };
+    }
+    renderActiveTab(ctx);
+    return;
+  }
+
+  // Failure group -> Inspect calls
+  const errBtn = target.closest('[data-error-type]');
+  if (errBtn) {
+    st.callsFilters.error_type = errBtn.dataset.errorType || '';
+    if (errBtn.dataset.errorTool) st.callsFilters.tool = errBtn.dataset.errorTool;
+    st.callsFilters.errors_only = true;
+    st.callsLimitShown = CALLS_PAGE_SIZE;
+    st.activeSub = 'calls';
+    st.prevSub = 'calls';
+    ctx.ui.setSubview('calls');
+    void loadCoreBatch(ctx);
+    return;
+  }
+
+  // Tool click (from summary card, Call Log, or Tool Health)
+  const toolBtn = target.closest('[data-tool]');
+  if (toolBtn) {
+    const toolName = toolBtn.dataset.tool || '';
+    if (st.activeSub === 'calls' && st.callsFilters.tool === toolName) {
+      st.callsFilters.tool = '';
+    } else {
+      st.callsFilters.tool = toolName;
+    }
+    st.callsLimitShown = CALLS_PAGE_SIZE;
+    if (st.activeSub !== 'calls') {
+      st.activeSub = 'calls';
+      st.prevSub = 'calls';
+      ctx.ui.setSubview('calls');
+    }
+    void loadCoreBatch(ctx);
+    return;
+  }
+
+  // Client breakdown click -> filter Call Log
+  const clientBtn = target.closest('[data-client-filter]');
+  if (clientBtn) {
+    st.callsFilters.client_name = clientBtn.dataset.clientFilter || '';
+    st.callsLimitShown = CALLS_PAGE_SIZE;
+    st.activeSub = 'calls';
+    st.prevSub = 'calls';
+    ctx.ui.setSubview('calls');
+    void loadCoreBatch(ctx);
+    return;
+  }
+
+  // Model breakdown click -> filter Call Log
+  const modelBtn = target.closest('[data-model-filter]');
+  if (modelBtn) {
+    st.callsFilters.model = modelBtn.dataset.modelFilter || '';
+    st.callsLimitShown = CALLS_PAGE_SIZE;
+    st.activeSub = 'calls';
+    st.prevSub = 'calls';
+    ctx.ui.setSubview('calls');
+    void loadCoreBatch(ctx);
+    return;
+  }
+
+  // Toggle Call Log inspector
+  const toggleEvBtn = target.closest('[data-toggle-event]');
+  if (toggleEvBtn) {
+    const key = toggleEvBtn.dataset.toggleEvent;
+    if (st.expandedEvents.has(key)) st.expandedEvents.delete(key);
+    else st.expandedEvents.add(key);
+    renderActiveTab(ctx);
+    return;
+  }
+
+  // Toggle Session Drawer call inspector
+  const toggleSessCallBtn = target.closest('[data-toggle-session-call]');
+  if (toggleSessCallBtn) {
+    const key = toggleSessCallBtn.dataset.toggleSessionCall;
+    if (st.expandedSessionCalls.has(key)) st.expandedSessionCalls.delete(key);
+    else st.expandedSessionCalls.add(key);
+    renderActiveTab(ctx);
+    return;
+  }
+
+  // Session row -> Session Trace Drawer
+  const sessBtn = target.closest('[data-session-id]');
+  if (sessBtn && sessBtn.dataset.sessionId) {
+    void loadSessionCalls(ctx, sessBtn.dataset.sessionId);
+    return;
+  }
+
+  // Span row -> Span Payload Inspector (check before traceId in case nested)
+  const spanBtn = target.closest('[data-span-id]');
+  if (spanBtn && spanBtn.dataset.spanId) {
+    st.selectedSpanId = spanBtn.dataset.spanId;
+    renderActiveTab(ctx);
+    return;
+  }
+
+  // Trace row or Error Group chip -> Span Waterfall Panel
+  const traceBtn = target.closest('[data-trace-id]');
+  if (traceBtn && traceBtn.dataset.traceId) {
+    void loadTraceTree(ctx, traceBtn.dataset.traceId);
+  }
+}
+
 export default {
   id: 'telemetry',
   title: 'Telemetry',
-  searchPlaceholder: 'Filter tools, traces, GPU telemetry, storage, or schema health…',
+  searchPlaceholder: 'Filter tools, calls, errors, sessions, or traces…',
+
   mount(ctx) {
-    const { el, clearAndAppend } = ctx.ui;
-    clearAndAppend(ctx.root, [
-      el('section', { class: 'panel view-stub', 'data-view': 'telemetry' },
-        el('div', { class: 'panel-head' },
-          el('h2', { class: 'panel-title' }, 'Telemetry & Traces'),
-          el('span', { class: 'badge' }, 'Preview'),
-        ),
-        el('p', { class: 'muted' }, 'GPU Telemetry, Storage Hygiene, Schema Health, MCP Analytics, and Traces view module (implemented in D9 #474).'),
-      ),
-    ]);
+    st = createInitialState();
+    st.mounted = true;
+    st.ctx = ctx;
+
+    if (isStandaloneMode(ctx)) {
+      renderStandaloneNotice(ctx);
+      return;
+    }
+
+    const { el, clearAndAppend, skeletonRows } = ctx.ui;
+    st.activeSub = normalizeSubview(ctx.state?.subview);
+    applyDeepLinkParams(ctx);
+
+    st.subtabBarEl = el('div', { class: 'subtab-bar', role: 'tablist', 'aria-label': 'Telemetry sections' });
+    st.bodyEl = el('div', { class: 'telemetry-body' }, skeletonRows(5));
+    st.sectionEl = el('section', { id: 'eventsSection', class: 'telemetry-view', 'data-view': 'telemetry' },
+      st.subtabBarEl,
+      st.bodyEl,
+    );
+
+    st.onClickBound = (ev) => handleDelegatedClick(ev);
+    st.sectionEl.addEventListener('click', st.onClickBound);
+
+    clearAndAppend(ctx.root, st.sectionEl);
+    renderSubtabBar(ctx);
   },
-  async refresh() {},
-  unmount() {},
+
+  async refresh(ctx, signal) {
+    st.ctx = ctx;
+    if (isStandaloneMode(ctx)) {
+      renderStandaloneNotice(ctx);
+      return;
+    }
+
+    // If mount happened while overview was still loading in standalone mode, rebuild shell
+    if (!st.sectionEl) {
+      this.mount(ctx);
+    }
+
+    const nextSub = normalizeSubview(ctx.state?.subview);
+    const prevSub = st.prevSub;
+    st.activeSub = nextSub;
+    applyDeepLinkParams(ctx);
+
+    if (CORE_SUBVIEWS.has(nextSub)) {
+      const nextKey = coreCacheKey(ctx.state, st.callsFilters);
+      const dbScope = dashScopeKey(ctx.state);
+      const targetReady = nextSub === 'calls'
+        ? Boolean(st.eventsData && st.eventsKey === nextKey && !st.eventsError)
+        : Boolean(st.dashboardData && st.dashKey === dbScope && !st.dashError);
+      if (st.coreLoaded && st.coreKey === nextKey && targetReady && prevSub && CORE_SUBVIEWS.has(prevSub) && prevSub !== nextSub) {
+        st.prevSub = nextSub;
+        renderActiveTab(ctx);
+        return;
+      }
+      st.prevSub = nextSub;
+      await loadCoreBatch(ctx, signal);
+      return;
+    }
+
+    st.prevSub = nextSub;
+    if (nextSub === 'sessions') {
+      await loadSessions(ctx, signal);
+      return;
+    }
+    if (nextSub === 'traces') {
+      await loadTraces(ctx, signal);
+    }
+  },
+
+  onSearch(ctx, _q) {
+    st.ctx = ctx;
+    if (isStandaloneMode(ctx)) return;
+    if (st.activeSub === 'health' || st.activeSub === 'failures' || st.activeSub === 'clients') {
+      if (st.coreLoaded) renderActiveTab(ctx);
+      return;
+    }
+    if (st.searchTimer) clearTimeout(st.searchTimer);
+    st.searchTimer = setTimeout(() => {
+      st.searchTimer = null;
+      if (!st.mounted) return;
+      if (st.activeSub === 'calls') void loadCoreBatch(ctx);
+      else if (st.activeSub === 'sessions') void loadSessions(ctx);
+      else if (st.activeSub === 'traces') void loadTraces(ctx);
+    }, 150);
+  },
+
+  unmount() {
+    st.mounted = false;
+    if (st.searchTimer) {
+      clearTimeout(st.searchTimer);
+      st.searchTimer = null;
+    }
+    if (st.sectionEl && st.onClickBound) {
+      st.sectionEl.removeEventListener('click', st.onClickBound);
+    }
+    st = createInitialState();
+  },
 };
