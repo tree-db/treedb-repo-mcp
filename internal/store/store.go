@@ -1996,6 +1996,19 @@ func isRetryableVectorIndexRebuildError(err error) bool {
 		strings.Contains(msg, "diff=manifest_progress")
 }
 
+func isRetryableOrderedRootPublishConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, backenddb.ErrConcurrentModification) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "durable-root candidate base changed:") ||
+		strings.Contains(msg, "concurrent modification detected during ordered root publish") ||
+		strings.Contains(msg, "concurrent modification detected during ordered root group publish")
+}
+
 func isRetryableMaintainError(err error) bool {
 	if err == nil ||
 		backenddb.CommitPublicationAccepted(err) ||
@@ -2019,6 +2032,7 @@ func isRetryableMaintainError(err error) bool {
 	}
 	return isRetryableVectorIndexRebuildError(err) ||
 		isRetryableColumnAssetGCError(err) ||
+		isRetryableOrderedRootPublishConflict(err) ||
 		errors.Is(err, backenddb.ErrCompactStorageAuditStale)
 }
 

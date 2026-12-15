@@ -114,6 +114,73 @@ func TestIsRetryableVectorIndexRebuildError(t *testing.T) {
 	}
 }
 
+type acceptedCommitErrForTest struct{ error }
+
+func (acceptedCommitErrForTest) CommitPublicationAccepted() bool { return true }
+
+func TestIsRetryableMaintainError_OrderedRootPublishConflict(t *testing.T) {
+	baseChangedErr := errors.New("durable-root candidate base changed: base=74 current=75")
+	orderedPublishErr := errors.New("concurrent modification detected during ordered root publish")
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "durable-root candidate base changed",
+			err:  baseChangedErr,
+			want: true,
+		},
+		{
+			name: "wrapped durable-root candidate base changed",
+			err:  fmt.Errorf("Maintain: %w", baseChangedErr),
+			want: true,
+		},
+		{
+			name: "ordered root publish conflict",
+			err:  orderedPublishErr,
+			want: true,
+		},
+		{
+			name: "ErrConcurrentModification",
+			err:  backenddb.ErrConcurrentModification,
+			want: true,
+		},
+		{
+			name: "CommitPublicationAccepted blocks retry",
+			err:  acceptedCommitErrForTest{error: baseChangedErr},
+			want: false,
+		},
+		{
+			name: "ErrCommitAmbiguous blocks retry",
+			err:  errors.Join(baseChangedErr, collections.ErrCommitAmbiguous),
+			want: false,
+		},
+		{
+			name: "ErrRecoveryRequired blocks retry",
+			err:  errors.Join(baseChangedErr, backenddb.ErrRecoveryRequired),
+			want: false,
+		},
+		{
+			name: "os.PathError blocks retry",
+			err:  errors.Join(baseChangedErr, &os.PathError{Op: "sync", Path: "/tmp/seg", Err: syscall.EIO}),
+			want: false,
+		},
+		{
+			name: "context.Canceled blocks retry",
+			err:  errors.Join(baseChangedErr, context.Canceled),
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRetryableMaintainError(tc.err); got != tc.want {
+				t.Fatalf("isRetryableMaintainError(%v) = %t, want %t", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestStore_RebuildVectorIndexesContext_ConcurrentAutoCompactionAndMaintain(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.Config{
