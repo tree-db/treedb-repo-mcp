@@ -102,40 +102,27 @@ func TestDashboardStorageHistoryAPIAndHTMLMarkup(t *testing.T) {
 		t.Fatalf("unexpected latest storage_history sample: %+v", payload.StorageHistory[1])
 	}
 
-	// 2. Verify /dashboard HTML contains critical alert banner and 7d/30d SVG sparklines.
+	// 2. Verify unified dashboard assets contain storage hygiene, 7d/30d SVG sparklines, and auto-compact markers.
 	htmlRec := httptest.NewRecorder()
-	h.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
+	h.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /dashboard code=%d", htmlRec.Code)
 	}
-	html := htmlRec.Body.String()
+	assets := readAllEmbeddedAppAssets(t)
 	requiredTokens := []string{
-		`id="storageCriticalBanner"`,
-		`id="storageSectionCriticalBanner"`,
-		`id="storageHygieneSection"`,
-		`id="storageTrendBtn7d"`,
-		`id="storageTrendBtn30d"`,
-		`id="storageTrendGrid"`,
-		`renderStorageCriticalAlert`,
+		`storageHygieneSection`,
+		`storage_history`,
 		`unknown_column_segments`,
-		`incomplete_column_reachability`,
-		`renderStorageTrends`,
-		`buildSparklineCard`,
-		`setStorageTrendDays`,
 		`total_disk_bytes`,
 		`total_tca_bytes`,
 		`http://www.w3.org/2000/svg`,
-		`id="storageHygieneTable"`,
-		`id="storageHygieneBody"`,
-		`<th>Auto-Compact</th>`,
-		`renderStorageHygieneTable`,
-		`renderAutoCompactBadge`,
+		`Auto-Compact`,
 		`background_compaction`,
 		`last_err`,
 	}
 	for _, tok := range requiredTokens {
-		if !strings.Contains(html, tok) {
-			t.Errorf("expected dashboard.html to contain %q", tok)
+		if !strings.Contains(assets, tok) {
+			t.Errorf("expected unified dashboard assets to contain %q", tok)
 		}
 	}
 

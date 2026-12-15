@@ -7,7 +7,7 @@
 - **Native Embedded Entity-Relation Graph (`memory_edges`)** with **<1 ms 2-hop traversal over 10,000 edges** — zero Neo4j
 - **Automatic Git Code-Drift Warnings (`stale_code_warning`)** when `linked_paths` change after `linked_commit_sha`
 - **Anti-Poisoning Gates:** Built-in secret rejection (`ScanSecrets`), prompt-injection detection (`injection_warning` + `untrusted_data_notice`), and soft verification ranking (`owner_confirmed` > `pr_merged` > `test_verified` > `unverified`)
-- **Session Continuity & Hygiene:** `memory_handoff`, token-budgeted `memory_pack`, deterministic idempotent `memory_consolidate`, and the zero-motion `/dashboard` **Memory & Drift Explorer**
+- **Session Continuity & Hygiene:** `memory_handoff`, token-budgeted `memory_pack`, deterministic idempotent `memory_consolidate`, and the zero-motion unified `/dashboard` **TreeDB.ai Control Plane** (Knowledge Base & Drift Explorer, Agents, Compute & Leases, and Messages in both multi-repo and standalone `memory-serve` modes)
 
 ---
 

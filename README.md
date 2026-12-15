@@ -298,28 +298,26 @@ All 26 tools declare official MCP `annotations` (`readOnlyHint`, `destructiveHin
 
 ### Embedded Web Dashboard (`/dashboard`)
 
-Open `/dashboard` to see current work grouped by project. Filter by status, search across tasks and agent IDs, or expand a task for its original wording. **Waiting** uses explicit waiting language in the agent’s report. **Presence only** includes connections and leases without a current task. “Seen” is a presence timestamp. It does not date the task description. **Operations** opens the full workspace at `/dashboard/operations`. Existing repository and window bookmarks still open there.
+When running with `--http` (`treedb-repo-mcp daemon --config ... --http 127.0.0.1:7337` or `treedb-repo-mcp memory-serve --http 127.0.0.1:7338`), open `http://<addr>/dashboard` for the unified zero-motion **TreeDB.ai Control Plane** across six workspaces (the `/dashboard/operations` compatibility route and legacy `?repo=` / `?window=` / `#hash` bookmarks open directly in the matching view):
 
-**Recent work** requests `/api/turns?status=done&limit=101&window=24h` on demand. Choose the last hour, day or week. The first 100 checkpoints are deduplicated by project, agent, task, revision and normalized report. A 101st row signals truncation. The overview highlights up to two reports per project, prioritizing explicit measurements. Open a project to see the latest report for each issue and expand earlier updates. Only unambiguous references in the same project are grouped. Filters and search show individual reports, including matches by focus. The standalone service collects the window before limiting output.
+- **Agents (`?view=agents`):** Live fleet grouped by project with nested subagent trees, inline **Quick Push** messaging, lazy **Inactive / Recent** drawer, and on-demand **Completed Checkpoints** (`/api/turns?status=done&limit=101&window=24h`) with measured-result extraction and subsystem grouping.
+- **Compute & Leases (`?view=compute`, default for `/dashboard/operations`):** Compute host pool (drain/activate/remove, active & stale lease release), FIFO waitlist cancel/offer controls, and cooperative leases with monotonic fence tokens, TTL countdowns, and **Override** / **Retire** / **Release All Stale** flows.
+- **Messages (`?view=messages`):** Full inbox and broadcast (`*`) feed with priority/ack filtering and an inline compose form (`GET/POST /api/messages`, `POST /api/messages/ack`).
+- **Knowledge (`?view=knowledge`):** **Knowledge Base** & Drift Explorer (search/filter retained memories, spot `[STALE CODE]` drift warnings, verify/consolidate/invalidate in one click) alongside the **Activity Log** (`GET /api/activity-log`).
+- **Repos (`?view=repos`, multi-repo mode):** Registered repositories, local folder mount & OCR runtime status, PR **Auto Reviews** (`GET /api/auto-reviews`), GPU embedding backfill throughput, and **Storage Hygiene** (`7d`/`30d` SVG sparklines, Auto-Compact badges, and TreeDB schema health).
+- **Telemetry (`?view=telemetry`, multi-repo mode):** 6-tab MCP analytics suite (Call Log, Tool Health, Failure Groups, Clients & Models, Sessions drawer, and cycle-safe interactive **Trace Explorer** span waterfall).
 
-Subsystem and component labels come from changed paths, then explicit terminology. Mixed reports stay separate. Measurements require adjacent values with a direction and compatible units. Expand any result for the full agent report, files and revision where available. A completion is a self-report and may describe a review or an open PR. The dashboard does not verify merges, benchmark conditions or improvements.
+The persistent command bar provides **global search** (`/`), **repository & time-window scope**, shareable URLs (**Copy link**), **live-sync auto-refresh** (15s cadence that automatically pauses while hidden or editing forms, plus manual **Refresh**), and light/dark theme switching. In standalone `memory-serve` mode, `Repos` and `Telemetry` are hidden automatically while `Agents`, `Compute & Leases`, `Messages`, and `Knowledge` remain active.
 
 #### Shared TreeDB.ai design
 
-The embedded shell imports the site stylesheet, brand, licensed fonts and both Cyber Neon themes. To refresh, update the matching site revision in `scripts/sync-agent-site.mjs` and the dashboard CI job, then run `node scripts/sync-agent-site.mjs ../treedb-site` from the repository root with a clean checkout of that revision. CI runs the same command with `--check`. Avoid manual changes in `internal/dashboard/site`. The running service needs no external fonts, scripts or Node installation.
+The embedded shell imports the site stylesheet, brand, licensed fonts, and both Cyber Neon themes. To refresh, update the matching site revision in `scripts/sync-agent-site.mjs` and the dashboard CI job, then run `node scripts/sync-agent-site.mjs ../treedb-site` from the repository root with a clean checkout of that revision. CI runs the same command with `--check`. Avoid manual changes in `internal/dashboard/site`. The running service needs no external fonts, scripts, or Node installation.
 
 For browser verification, install Playwright Core in a parent directory and run `node scripts/check-agent-page.mjs` with Chrome installed.
 
 #### HTTP views
 
-`GET /api/agents?view=now&limit=100` returns current presence (up to 300), including online agents, active leases and live connections. This view uses the six-minute activity cutoff instead of user-supplied state and window filters. It skips session history, opportunistic pruning and unread mail. Connection or lease activity alone does not imply work. Use the default endpoint for full details. `GET /api/dashboard?compact=1&memory=skip` returns a null memory summary without running memory recall. Workspace refreshes request only the selected panels and wait for outstanding reads to finish.
-
-When running with `--http` (`treedb-repo-mcp daemon --config ... --http 127.0.0.1:7337` or `treedb-repo-mcp memory-serve --http 127.0.0.1:7338`), open `http://<addr>/dashboard` to inspect and manage:
-
-- **Cooperative Leases & Heartbeats:** Live active/stale leases, monotonic fence tokens, owned paths, TTL countdowns, override audit history, and interactive **Override** / **Retire** controls (`GET /api/leases`, `POST /api/leases/override`, `POST /api/leases/release`).
-- **Agent Messages & Broadcasts:** Full inbox/broadcast feed with priority and ack tracking, plus an inline compose form to message individual agents or broadcast (`*`) directly from the browser (`GET/POST /api/messages`, `POST /api/messages/ack`).
-- **Active Agents, Turn Feed & Unified Activity (`GET /api/activity`):** Live session cards, filterable turn log, and (in multi-repo mode) mounted repo health, GPU embedding backfill progress, and MCP tool-call latency telemetry.
-- **Memory & Drift Explorer:** Search/filter retained memories, spot `[STALE CODE]` drift warnings, and verify, consolidate, or invalidate entries in one click.
+`GET /api/agents?view=now&limit=100` returns current presence (up to 300), including online agents, active leases, and live connections, using the six-minute activity cutoff without running session history or opportunistic pruning. `GET /api/dashboard?compact=1&memory=skip` returns a compact snapshot without running memory recall. Active views batch their API reads via `POST /api/batch` and wait for in-flight refreshes to settle before scheduling the next tick.
 
 ## CLI Quick Query
 

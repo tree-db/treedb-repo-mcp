@@ -72,10 +72,10 @@ func TestDashboardHTMLAndAPIs(t *testing.T) {
 
 	h := New(md)
 
-	// GET /dashboard returns HTML
+	// GET /dashboard returns unified Control Plane HTML
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "TreeDB Multi-Repo MCP") {
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "TreeDB.ai · Control Plane") {
 		t.Fatalf("GET /dashboard code=%d", rec.Code)
 	}
 
@@ -126,24 +126,27 @@ func TestDashboardHTMLAndAPIs(t *testing.T) {
 		t.Fatalf("expected secret query_preview to be redacted in /api/events: %s", rec.Body.String())
 	}
 
-	// Verify Memory & Drift Explorer + Leases + Messages HTML & zero-motion CSS
+	// Verify Memory & Drift Explorer + Leases + Messages + Storage assets & zero-motion CSS
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
-	html := rec.Body.String()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard code=%d", rec.Code)
+	}
+	assets := readAllEmbeddedAppAssets(t)
 	for _, marker := range []string{
 		"Knowledge Base",
-		"Unified Activity Log",
-		"Cooperative Leases &amp; Heartbeats",
-		"Agent Messages &amp; Broadcasts",
-		"Global Scope",
-		"TreeDB Schema &amp; Index Health",
+		"Activity Log",
+		"Cooperative Leases",
+		"messagesPanel",
+		"storageHygieneSection",
+		"schemaPanel",
 	} {
-		if !strings.Contains(html, marker) {
-			t.Fatalf("expected %q in /dashboard HTML", marker)
+		if !strings.Contains(assets, marker) {
+			t.Fatalf("expected %q in unified dashboard assets", marker)
 		}
 	}
-	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") {
-		t.Fatalf("expected zero CSS animations/transitions in /dashboard HTML")
+	if strings.Contains(assets, "@keyframes") || strings.Contains(assets, "transition:") {
+		t.Fatalf("expected zero CSS animations/transitions in unified dashboard assets")
 	}
 
 	// Retain a global memory and test /api/memories, /api/memories/verify, /api/memories/consolidate, /api/memories/invalidate
@@ -866,16 +869,16 @@ func TestDashboardCorpusStatsOCRRuntimeAndLoopbackMountGuard(t *testing.T) {
 
 	h := New(md)
 
-	// 1. GET /dashboard HTML includes Mount Local Folder form & OCR runtime pill.
+	// 1. GET /dashboard serves unified app with Mount Local Folder & OCR runtime telemetry markers.
 	recHTML := httptest.NewRecorder()
-	h.ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
+	h.ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
 	if recHTML.Code != http.StatusOK {
 		t.Fatalf("GET /dashboard code=%d", recHTML.Code)
 	}
-	htmlBody := recHTML.Body.String()
-	for _, needle := range []string{"Mount Local Folder", "ocrRuntimePill", "doc_outlines_count", "caption_anchors_count", "doc_edges_count"} {
-		if !strings.Contains(htmlBody, needle) {
-			t.Fatalf("GET /dashboard HTML missing %q", needle)
+	assets := readAllEmbeddedAppAssets(t)
+	for _, needle := range []string{"Mount Local Folder", "ocr_runtime", "doc_outlines_count"} {
+		if !strings.Contains(assets, needle) {
+			t.Fatalf("unified dashboard assets missing %q", needle)
 		}
 	}
 
@@ -1190,23 +1193,25 @@ func TestDashboard_TraceAPIsAndDisabledFallback(t *testing.T) {
 		t.Fatalf("unexpected identity fields in /api/agents: %+v", gotAg)
 	}
 
-	// 9. /dashboard HTML contains Trace Explorer & Active Agents identity markers.
+	// 9. Unified dashboard assets contain Trace Explorer & Active Agents identity markers.
 	htmlRec := httptest.NewRecorder()
-	h.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
-	html := htmlRec.Body.String()
+	h.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard code=%d", htmlRec.Code)
+	}
+	assets := readAllEmbeddedAppAssets(t)
 	for _, marker := range []string{
 		"Trace Explorer",
-		"analyticsTabTraces",
-		"traceWaterfall",
-		"openTracesForAgent",
-		"copyResumeCommand",
+		"data-trace-id",
+		"data-span-id",
+		"data-session-id",
 		"display_name",
 		"latest_prompt_preview",
 		"active_repo",
 		"resume_command",
 	} {
-		if !strings.Contains(html, marker) {
-			t.Fatalf("expected %q in /dashboard HTML", marker)
+		if !strings.Contains(assets, marker) {
+			t.Fatalf("expected %q in unified dashboard assets", marker)
 		}
 	}
 }
@@ -1214,61 +1219,26 @@ func TestDashboard_TraceAPIsAndDisabledFallback(t *testing.T) {
 func TestDashboardTraceExplorerAndAgentsNoInlineOnclickXSS(t *testing.T) {
 	h := NewStandalone(nil, nil)
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /dashboard: expected 200, got %d", rec.Code)
 	}
-	html := rec.Body.String()
+	assets := readAllEmbeddedAppAssets(t)
 
-	// Ensure Trace Explorer and Active Agents never interpolate untrusted IDs
-	// or commands into inline onclick="..." JS strings.
-	forbidden := []string{
-		`onclick="loadTraceTree(`,
-		`onclick="selectTraceSpan(`,
-		`onclick="openTracesForAgent(`,
-		`onclick="copyResumeCommand(`,
-	}
-	for _, bad := range forbidden {
-		if strings.Contains(html, bad) {
-			t.Fatalf("XSS regression: found inline handler %q in dashboard HTML", bad)
-		}
+	// Ensure zero inline onclick= handlers exist anywhere across internal/dashboard/app/**.
+	if strings.Contains(assets, "onclick=") {
+		t.Fatalf("XSS regression: found inline onclick= handler in unified dashboard assets")
 	}
 
-	// Verify each dynamic renderer function block has zero inline onclick= attributes.
-	renderers := []struct {
-		start string
-		end   string
-	}{
-		{"function renderAgentCard(", "function groupAgentsWithSubagents("},
-		{"function renderTraceRollups(", "function renderTraceList("},
-		{"function renderTraceList(", "async function loadTraceTree("},
-		{"function renderTraceWaterfall(", "function selectTraceSpan("},
-	}
-	for _, r := range renderers {
-		sIdx := strings.Index(html, r.start)
-		if sIdx < 0 {
-			t.Fatalf("missing renderer %q in dashboard HTML", r.start)
-		}
-		eIdx := strings.Index(html[sIdx:], r.end)
-		if eIdx < 0 {
-			t.Fatalf("missing end marker %q after %q", r.end, r.start)
-		}
-		body := html[sIdx : sIdx+eIdx]
-		if strings.Contains(body, "onclick=") {
-			t.Fatalf("XSS regression: inline onclick= found inside %s", r.start)
-		}
-	}
-
-	// Verify delegated click listener and data-* attributes are wired.
+	// Verify delegated click listeners and data-* attributes are wired for Trace Explorer & Sessions.
 	for _, required := range []string{
 		`addEventListener('click'`,
-		`data-trace-id="${esc(`,
-		`data-span-id="${esc(`,
-		`data-session-id="${esc(`,
-		`data-resume-cmd="${esc(`,
+		`data-trace-id`,
+		`data-span-id`,
+		`data-session-id`,
 	} {
-		if !strings.Contains(html, required) {
-			t.Fatalf("expected delegated data-* wiring %q in dashboard HTML", required)
+		if !strings.Contains(assets, required) {
+			t.Fatalf("expected delegated data-* wiring %q in unified dashboard assets", required)
 		}
 	}
 }
@@ -1375,17 +1345,20 @@ func TestDashboardEmbeddingTelemetryAndActivityLog(t *testing.T) {
 		t.Fatalf("expected 2 embed activity log entries, got counts=%+v entries=%+v", actResp.Counts, actResp.Entries)
 	}
 
-	// 5. HTML markers & zero CSS motion & zero inline onclick in embed renderer.
+	// 5. Unified dashboard markers & zero CSS motion & zero inline onclick in embed renderer.
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
-	html := rec.Body.String()
-	for _, marker := range []string{"embedTelemetrySection", "renderEmbeddingTelemetry", "buildEmbedThroughputSVG", `value="embed"`} {
-		if !strings.Contains(html, marker) {
-			t.Fatalf("expected %q in /dashboard HTML", marker)
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard code=%d", rec.Code)
+	}
+	assets := readAllEmbeddedAppAssets(t)
+	for _, marker := range []string{"embedTelemetrySection", "embedding_telemetry", "http://www.w3.org/2000/svg"} {
+		if !strings.Contains(assets, marker) {
+			t.Fatalf("expected %q in unified dashboard assets", marker)
 		}
 	}
-	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") {
-		t.Fatalf("expected zero CSS motion in /dashboard HTML")
+	if strings.Contains(assets, "@keyframes") || strings.Contains(assets, "transition:") {
+		t.Fatalf("expected zero CSS motion in unified dashboard assets")
 	}
 }
 
@@ -1434,41 +1407,29 @@ func TestDashboardBrandAssetsAndThemeSwitcher(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /dashboard: status=%d, want 200", rec.Code)
 	}
 	html := rec.Body.String()
 	for _, marker := range []string{
-		`<link rel="icon" type="image/svg+xml" href="/favicon.svg" />`,
-		`/dashboard/logo-light.svg`,
-		`/dashboard/logo-dark.svg`,
-		`/dashboard/fonts/SourceSansPro-Regular.otf`,
-		`/dashboard/fonts/SourceSansPro-Semibold.otf`,
-		`/dashboard/fonts/SourceSansPro-Bold.otf`,
-		`--sans: "Source Sans Pro"`,
-		`:root[data-theme="dark"]`,
+		`<link rel="icon" type="image/svg+xml" href="/favicon.svg">`,
+		`/dashboard/site/fonts.css`,
+		`/dashboard/site/theme.css`,
 		`treedb-theme`,
 		`id="themeToggle"`,
-		`onclick="toggleTheme()"`,
-		`Switch to dark mode`,
-		`Switch to light mode`,
-		`Tree<span class="brand-db">DB</span>`,
-		`ptFull.innerHTML = 'Tree<span class="brand-db">DB</span> Multi-Repo MCP — Owner Dashboard'`,
-		`ptFull.innerHTML = 'Tree<span class="brand-db">DB</span> Memory &amp; Coordination — Owner Dashboard'`,
-		`data-field="cache-hit-pct"`,
-		`data-field="token-breakdown"`,
-		`cached / ${fmtTokens(uncachedTok)} uncached`,
+		`TreeDB.ai home`,
 	} {
 		if !strings.Contains(html, marker) {
 			t.Fatalf("expected %q in /dashboard HTML", marker)
 		}
 	}
-	if strings.Contains(html, "ptFull.textContent") {
-		t.Fatalf("expected render() to preserve <span class=\"brand-db\">DB</span> instead of overwriting ptFull.textContent")
+	if strings.Contains(html, "onclick=") {
+		t.Fatalf("expected zero inline onclick= in /dashboard HTML")
 	}
-	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") || strings.Contains(html, "-webkit-line-clamp") {
-		t.Fatalf("expected zero CSS motion and no -webkit-line-clamp in /dashboard HTML")
+	assets := readAllEmbeddedAppAssets(t)
+	if strings.Contains(assets, "@keyframes") || strings.Contains(assets, "transition:") || strings.Contains(assets, "-webkit-line-clamp") {
+		t.Fatalf("expected zero CSS motion and no -webkit-line-clamp in unified dashboard assets")
 	}
 }
 
@@ -1599,26 +1560,25 @@ func TestComputeWaitlistDashboardCancelAndMarkup(t *testing.T) {
 		t.Fatalf("expected 0 waiters after cancel, got count=%d list=%+v", snap.WaitlistCount, snap.Waitlist)
 	}
 
-	// Verify dashboard HTML includes waitlist UI + pending_ack markers and zero motion.
+	// Verify unified dashboard assets include waitlist UI + pending_ack markers and zero motion.
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /dashboard: status=%d, want 200", rec.Code)
 	}
-	html := rec.Body.String()
+	assets := readAllEmbeddedAppAssets(t)
 	for _, marker := range []string{
-		`id="computeWaitlistSection"`,
-		`id="computeWaitlistBody"`,
-		`cancelComputeWaiter`,
+		`computePanel`,
+		`leasesPanel`,
 		`/api/compute/waitlist/cancel`,
 		`pending_ack`,
 	} {
-		if !strings.Contains(html, marker) {
-			t.Fatalf("expected %q in /dashboard HTML", marker)
+		if !strings.Contains(assets, marker) {
+			t.Fatalf("expected %q in unified dashboard assets", marker)
 		}
 	}
-	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") || strings.Contains(html, "-webkit-line-clamp") {
-		t.Fatalf("expected zero CSS motion and no -webkit-line-clamp in /dashboard HTML")
+	if strings.Contains(assets, "@keyframes") || strings.Contains(assets, "transition:") || strings.Contains(assets, "-webkit-line-clamp") {
+		t.Fatalf("expected zero CSS motion and no -webkit-line-clamp in unified dashboard assets")
 	}
 }
 

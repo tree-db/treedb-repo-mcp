@@ -2,7 +2,7 @@ export const VALID_VIEWS = ['agents', 'compute', 'messages', 'knowledge', 'repos
 export const STANDALONE_HIDDEN_VIEWS = new Set(['repos', 'telemetry']);
 export const VALID_WINDOWS = new Set(['15m', '1h', '24h', '7d', '30d', 'all']);
 
-// Maps every legacy dashboard.html tab hash and section anchor to { view, subview?, anchor? }.
+// Maps every legacy operations tab hash and section anchor to { view, subview?, anchor? }.
 export const LEGACY_HASH_TO_VIEW = Object.freeze({
   fleet: { view: 'agents', subview: 'live' },
   agentsSection: { view: 'agents', subview: 'live', anchor: 'agentsSection' },

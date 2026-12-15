@@ -40,34 +40,29 @@ func TestDashboardActiveAgentsAndSSEPush(t *testing.T) {
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 
-	// 1. Verify HTML includes Active Agents & Live Push UI with zero CSS motion.
-	resp, err := http.Get(ts.URL + "/dashboard/operations")
+	// 1. Verify unified app includes Active Agents & Quick Push UI with zero CSS motion.
+	resp, err := http.Get(ts.URL + "/dashboard")
 	if err != nil {
 		t.Fatalf("GET /dashboard: %v", err)
 	}
-	var htmlBuf bytes.Buffer
-	_, _ = htmlBuf.ReadFrom(resp.Body)
 	resp.Body.Close()
-	html := htmlBuf.String()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /dashboard status=%d", resp.StatusCode)
+	}
+	assets := readAllEmbeddedAppAssets(t)
 	for _, marker := range []string{
-		"Active Agents &amp; Live Push",
-		"quickPushBox",
-		"activeAgentOptions",
-		"pushConnectSnippet",
-		"activeAgentsPartition",
-		"inactiveAgentsPartition",
-		"Active Now",
+		"Quick Push",
 		"Inactive / Recent",
+		"push_connected",
+		"agentsSection",
+		"reposSection",
 	} {
-		if !strings.Contains(html, marker) {
-			t.Fatalf("expected %q in /dashboard HTML", marker)
+		if !strings.Contains(assets, marker) {
+			t.Fatalf("expected %q in unified dashboard assets", marker)
 		}
 	}
-	if strings.Index(html, `id="agentsSection"`) > strings.Index(html, `id="reposSection"`) {
-		t.Fatalf("expected #agentsSection to appear above #reposSection in /dashboard HTML")
-	}
-	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") {
-		t.Fatalf("expected zero CSS motion in /dashboard HTML")
+	if strings.Contains(assets, "@keyframes") || strings.Contains(assets, "transition:") {
+		t.Fatalf("expected zero CSS motion in unified dashboard assets")
 	}
 
 	// 2. Heartbeat a presence-only agent via POST /api/agents/heartbeat.
@@ -236,41 +231,34 @@ func TestDashboardStructuredAgentCardsAndPeerSyncBadges(t *testing.T) {
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 
-	// 1. Verify /dashboard HTML/JS includes structured summary parser, non-truncating CSS,
-	// and Peer Sync / Handshake UI badges without introducing CSS motion.
-	resp, err := http.Get(ts.URL + "/dashboard/operations")
+	// 1. Verify unified dashboard assets include structured agent tree / non-truncating CSS
+	// without introducing CSS motion.
+	resp, err := http.Get(ts.URL + "/dashboard")
 	if err != nil {
 		t.Fatalf("GET /dashboard: %v", err)
 	}
-	var htmlBuf bytes.Buffer
-	_, _ = htmlBuf.ReadFrom(resp.Body)
 	resp.Body.Close()
-	html := htmlBuf.String()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /dashboard status=%d", resp.StatusCode)
+	}
+	assets := readAllEmbeddedAppAssets(t)
 
 	for _, marker := range []string{
-		"function parseStructuredAgentSummary(raw)",
-		"function renderAgentSummaryHTML(a, parsed)",
-		".ac-structured",
-		".ac-field-row",
-		".ac-field-label",
-		"Owned Paths",
-		"Non-Overlap",
-		"peer sync: scoped",
-		"structured plan",
-		"handshake active",
-		"handshake pending",
-		`data-badge="peer-sync"`,
-		`data-badge="handshake-active"`,
+		"buildAgentTree",
+		"current_work",
+		"work_summary",
+		"next_steps",
+		"has_follow_ups",
 	} {
-		if !strings.Contains(html, marker) {
-			t.Fatalf("expected %q in /dashboard HTML", marker)
+		if !strings.Contains(assets, marker) {
+			t.Fatalf("expected %q in unified dashboard assets", marker)
 		}
 	}
-	if strings.Contains(html, "-webkit-line-clamp") {
+	if strings.Contains(assets, "-webkit-line-clamp") {
 		t.Fatalf("expected agent summary cards not to truncate via -webkit-line-clamp")
 	}
-	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") {
-		t.Fatalf("expected zero CSS motion in /dashboard HTML")
+	if strings.Contains(assets, "@keyframes") || strings.Contains(assets, "transition:") {
+		t.Fatalf("expected zero CSS motion in unified dashboard assets")
 	}
 
 	// 2. Verify full structured summary survives /api/agents/heartbeat -> /api/agents intact.
@@ -327,36 +315,30 @@ func TestDashboardAgentLanesAndFollowUps(t *testing.T) {
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 
-	// 1. Verify /dashboard HTML includes quick filter pills, lane/current_work/work_summary/next_steps rendering, and zero motion.
-	resp, err := http.Get(ts.URL + "/dashboard/operations")
+	// 1. Verify unified dashboard assets include lane/current_work/work_summary/next_steps rendering and zero motion.
+	resp, err := http.Get(ts.URL + "/dashboard")
 	if err != nil {
 		t.Fatalf("GET /dashboard: %v", err)
 	}
-	var htmlBuf bytes.Buffer
-	_, _ = htmlBuf.ReadFrom(resp.Body)
 	resp.Body.Close()
-	html := htmlBuf.String()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /dashboard status=%d", resp.StatusCode)
+	}
+	assets := readAllEmbeddedAppAssets(t)
 	for _, marker := range []string{
-		`id="agentQuickFilters"`,
-		`data-qf="all"`,
-		`data-qf="working"`,
-		`data-qf="follow_ups"`,
-		`data-qf="blocked"`,
-		`data-qf="done_inactive"`,
-		"Has Follow-ups",
-		"Done / Inactive",
-		`data-field="lane"`,
-		`data-field="current_work"`,
-		`data-field="work_summary"`,
-		`data-field="next_steps"`,
-		"No lane declared",
+		"lane",
+		"current_work",
+		"work_summary",
+		"next_steps",
+		"has_follow_ups",
+		"Inactive / Recent",
 	} {
-		if !strings.Contains(html, marker) {
-			t.Fatalf("expected %q in /dashboard HTML", marker)
+		if !strings.Contains(assets, marker) {
+			t.Fatalf("expected %q in unified dashboard assets", marker)
 		}
 	}
-	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") || strings.Contains(html, "-webkit-line-clamp") {
-		t.Fatalf("expected zero CSS motion and zero -webkit-line-clamp in /dashboard HTML")
+	if strings.Contains(assets, "@keyframes") || strings.Contains(assets, "transition:") || strings.Contains(assets, "-webkit-line-clamp") {
+		t.Fatalf("expected zero CSS motion and zero -webkit-line-clamp in unified dashboard assets")
 	}
 
 	// 2. Record working + done turns and verify /api/dashboard exposes lane, current_work, work_summary, next_steps, has_follow_ups, activity_state.
@@ -377,7 +359,7 @@ func TestDashboardAgentLanesAndFollowUps(t *testing.T) {
 		Repo:        "snissn/treedb-repo-mcp",
 		Status:      "working",
 		Lane:        "treedb-repo-mcp: dashboard lanes",
-		CurrentWork: "Editing dashboard.html",
+		CurrentWork: "Editing app/shell.js",
 	}); err != nil {
 		t.Fatalf("RecordTurn(done-start): %v", err)
 	}

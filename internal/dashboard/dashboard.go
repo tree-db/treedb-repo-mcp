@@ -29,9 +29,6 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
-//go:embed dashboard.html
-var dashboardHTML []byte
-
 //go:embed assets/favicon.svg
 var dashboardFaviconSVG []byte
 
@@ -613,7 +610,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/dashboard/site/") {
-		serveAgentFile(w, r, strings.TrimPrefix(r.URL.Path, "/dashboard/"))
+		serveSiteFile(w, r, strings.TrimPrefix(r.URL.Path, "/dashboard/site/"))
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/dashboard/app/") {
@@ -621,14 +618,6 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
-	case "/dashboard/next", "/dashboard/next/":
-		if r.Method != http.MethodGet {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(unifiedAppPage)
 	case "/dashboard", "/dashboard/", "/dashboard/operations":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -636,13 +625,9 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		if r.URL.Path == "/dashboard/operations" || r.URL.Query().Has("repo") || r.URL.Query().Has("window") {
-			_, _ = w.Write(dashboardHTML)
-			return
-		}
-		_, _ = w.Write(agentPage)
-	case "/dashboard/outcomes.mjs", "/dashboard/agents.js", "/dashboard/agents.css":
-		serveAgentFile(w, r, strings.TrimPrefix(r.URL.Path, "/dashboard/"))
+		_, _ = w.Write(unifiedAppPage)
+	case "/dashboard/outcomes.mjs":
+		serveOutcomesFile(w, r)
 
 	case "/favicon.svg":
 		serveStaticAsset(w, r, "image/svg+xml", "public, max-age=3600", dashboardFaviconSVG)

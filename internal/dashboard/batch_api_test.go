@@ -299,34 +299,26 @@ func TestBatchAPI_PartialSubRequestErrorIsolation(t *testing.T) {
 func TestDashboardHTML_BatchRefreshMarkersAndInvariants(t *testing.T) {
 	h := NewStandalone(nil, nil)
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /dashboard: status=%d, want 200", rec.Code)
 	}
-	html := rec.Body.String()
+	assets := readAllEmbeddedAppAssets(t)
 
 	for _, marker := range []string{
 		`'/api/batch'`,
-		`refreshAllFallback`,
-		`formatBatchTimingSuffix`,
-		`formatBatchTimingTooltip`,
-		`buildSchemaHealthPath(false)`,
-		`buildDashboardPath(true)`,
-		`params.set('compact', '1')`,
-		`data.session_count`,
-		`peer sync: scoped`,
-		`handshake active`,
 		`doc_outlines_count`,
-		`Source Sans Pro`,
-		`brand-db`,
-		`id="computeWaitlistSection"`,
+		`treedb-theme`,
+		`computePanel`,
+		`leasesPanel`,
+		`/api/compute/waitlist/cancel`,
 	} {
-		if !strings.Contains(html, marker) {
-			t.Fatalf("expected %q in /dashboard HTML", marker)
+		if !strings.Contains(assets, marker) {
+			t.Fatalf("expected %q in unified dashboard assets", marker)
 		}
 	}
-	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") || strings.Contains(html, "-webkit-line-clamp") {
-		t.Fatalf("expected zero CSS motion and no -webkit-line-clamp in /dashboard HTML")
+	if strings.Contains(assets, "@keyframes") || strings.Contains(assets, "transition:") || strings.Contains(assets, "-webkit-line-clamp") {
+		t.Fatalf("expected zero CSS motion and no -webkit-line-clamp in unified dashboard assets")
 	}
 }
 

@@ -155,20 +155,23 @@ func TestKnowledgeBaseVsActivityLogAndPurge(t *testing.T) {
 		t.Fatalf("POST /api/memories/purge code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 6. Verify HTML markers for Unified Activity Log, Knowledge Base, subagents, and zero CSS motion.
+	// 6. Verify unified app assets for Activity Log, Knowledge Base, subagents, and zero CSS motion.
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
-	html := rec.Body.String()
-	for _, marker := range []string{"Unified Activity Log", "Knowledge Base", "activityFilterType", "groupAgentsWithSubagents"} {
-		if !strings.Contains(html, marker) {
-			t.Fatalf("expected %q in /dashboard HTML", marker)
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard code=%d", rec.Code)
+	}
+	assets := readAllEmbeddedAppAssets(t)
+	for _, marker := range []string{"Activity Log", "Knowledge Base", "/api/activity-log", "buildAgentTree"} {
+		if !strings.Contains(assets, marker) {
+			t.Fatalf("expected %q in unified dashboard assets", marker)
 		}
 	}
-	if strings.Contains(html, "Prune Dead Rows") {
+	if strings.Contains(assets, "Prune Dead Rows") {
 		t.Fatalf("expected Prune Dead Rows button to be removed (dead rows expire automatically)")
 	}
-	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") {
-		t.Fatalf("expected zero CSS motion in /dashboard HTML")
+	if strings.Contains(assets, "@keyframes") || strings.Contains(assets, "transition:") {
+		t.Fatalf("expected zero CSS motion in unified dashboard assets")
 	}
 }
 

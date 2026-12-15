@@ -92,28 +92,27 @@ func TestDashboardToolCallAnalyticsAPIsAndHTML(t *testing.T) {
 
 	h := New(md)
 
-	// 1. HTML includes new Tool Call Analytics tabs & containers with zero CSS motion.
+	// 1. Unified app includes Tool Call Analytics views & containers with zero CSS motion.
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/operations", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /dashboard code=%d", rec.Code)
 	}
-	html := rec.Body.String()
+	assets := readAllEmbeddedAppAssets(t)
 	for _, marker := range []string{
-		"MCP Tool Call Analytics &amp; Sessions",
-		"toolHealthBody",
-		"failureGroupsBody",
-		"clientsBody",
-		"modelsBody",
-		"toolSessionsBody",
-		"sessionTraceBox",
+		"tool_health",
+		"failure_groups",
+		"client_breakdown",
+		"model_breakdown",
+		"data-session-id",
+		"Trace Explorer",
 	} {
-		if !strings.Contains(html, marker) {
-			t.Fatalf("expected %q in /dashboard HTML", marker)
+		if !strings.Contains(assets, marker) {
+			t.Fatalf("expected %q in unified dashboard assets", marker)
 		}
 	}
-	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") {
-		t.Fatalf("expected zero CSS motion in /dashboard HTML")
+	if strings.Contains(assets, "@keyframes") || strings.Contains(assets, "transition:") {
+		t.Fatalf("expected zero CSS motion in unified dashboard assets")
 	}
 
 	// 2. GET /api/dashboard exposes tool_descriptions, failure_groups, client_breakdown, model_breakdown.
