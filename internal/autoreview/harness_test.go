@@ -305,4 +305,24 @@ func TestGeminiAndOpenCodeHarnesses_BuildIsolatedConfigs(t *testing.T) {
 	if !sliceContainsExact(npxCmd.Args, "--ignore-user-config") {
 		t.Fatalf("expected --ignore-user-config to be preserved when npx uses -p <pkg>, got args=%v", npxCmd.Args)
 	}
+	if len(npxCmd.Args) < 2 || npxCmd.Args[len(npxCmd.Args)-2] != "--" || npxCmd.Args[len(npxCmd.Args)-1] != "check" {
+		t.Fatalf("expected '--' separator before positional prompt, got args=%v", npxCmd.Args)
+	}
+	// If runner_args already includes "--", do not emit a duplicate "--".
+	dupCmd, err := cxHarness.BuildCommand(&CLIRunner{
+		Runner: config.AutoReviewRunnerCodex,
+		Args:   []string{"--"},
+	}, ReviewRequest{}, "check", "http://127.0.0.1:7337/mcp")
+	if err != nil {
+		t.Fatalf("codex dup -- BuildCommand: %v", err)
+	}
+	dashCount := 0
+	for _, a := range dupCmd.Args {
+		if a == "--" {
+			dashCount++
+		}
+	}
+	if dashCount != 1 {
+		t.Fatalf("expected exactly one '--' separator, got %d in args=%v", dashCount, dupCmd.Args)
+	}
 }

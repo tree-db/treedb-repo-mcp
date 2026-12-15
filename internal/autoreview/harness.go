@@ -248,6 +248,9 @@ func (c codexHarness) BuildCommand(r *CLIRunner, _ ReviewRequest, prompt, mcpURL
 		args = append(args, "--model", m)
 	}
 	args = append(args, execExtra...)
+	if !sliceContainsExact(execExtra, "--") {
+		args = append(args, "--")
+	}
 	args = append(args, prompt)
 	return harnessCommand{
 		Bin:  bin,
@@ -404,6 +407,9 @@ func (opencodeHarness) BuildCommand(r *CLIRunner, _ ReviewRequest, prompt, mcpUR
 		args = append(args, "--model", m)
 	}
 	args = append(args, r.Args...)
+	if !sliceContainsExact(r.Args, "--") {
+		args = append(args, "--")
+	}
 	args = append(args, prompt)
 	return harnessCommand{
 		Bin:        bin,

@@ -43,7 +43,7 @@ class TestCodexHarnesses(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--model") + 1], "gpt-6.3-astra")
             self.assertIn('model_reasoning_effort="medium"', cmd)
             self.assertIn('mcp_servers.treedb.url="http://127.0.0.1:7337/mcp?profile=review"', cmd)
-            self.assertEqual(cmd[-1], "review this diff")
+            self.assertEqual(cmd[-2:], ["--", "review this diff"])
             self.assertTrue(env["PATH"].startswith("/opt/nvm/v24/bin" + os.pathsep))
 
     def test_codex_invocation_no_mcp_in_arm0(self) -> None:

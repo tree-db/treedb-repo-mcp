@@ -532,7 +532,7 @@ def build_backend_invocation(
         if mcp_url:
             url = f"{mcp_url}?profile={mcp_profile}" if mcp_profile else mcp_url
             cmd.extend(["-c", f"mcp_servers.treedb.url={json.dumps(url)}"])
-        cmd.append(prompt)
+        cmd.extend(["--", prompt])
         return cmd, run_cwd, env
 
     raise ValueError(f"unsupported backend: {backend}")
