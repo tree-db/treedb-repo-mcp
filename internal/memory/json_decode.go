@@ -248,6 +248,8 @@ func DecodeRecallOptions(data []byte, out *RecallOptions) error {
 			out.Tag, err = jsoncodec.String(val, dt, &scratch)
 		case "linked_path":
 			out.LinkedPath, err = jsoncodec.String(val, dt, &scratch)
+		case "linked_paths":
+			out.LinkedPaths, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "ref":
 			out.Ref, err = jsoncodec.String(val, dt, &scratch)
 		case "as_of":
@@ -404,6 +406,8 @@ func DecodePackOptions(data []byte, out *PackOptions) error {
 			out.Branch, err = jsoncodec.String(val, dt, &scratch)
 		case "namespace":
 			out.Namespace, err = jsoncodec.String(val, dt, &scratch)
+		case "changed_paths":
+			out.ChangedPaths, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "ref":
 			out.Ref, err = jsoncodec.String(val, dt, &scratch)
 		case "as_of":

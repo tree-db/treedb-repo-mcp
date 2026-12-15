@@ -43,16 +43,17 @@ import (
 const (
 	ServerName = "treedb-repo-mcp"
 
-	ProfileFull = "full"
-	ProfileCode = "code"
-	ProfileDocs = "docs"
+	ProfileFull   = "full"
+	ProfileCode   = "code"
+	ProfileDocs   = "docs"
+	ProfileReview = "review"
 
 	maxIncludeImagePages = 3
 	includeImageDPI      = 150
 )
 
 // NormalizeProfile validates and normalizes an MCP tool profile name.
-// Accepts "", "full", "code" (or "code-only"), and "docs" (or "doc").
+// Accepts "", "full", "code" (or "code-only"), "docs" (or "doc"), and "review".
 func NormalizeProfile(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", ProfileFull:
@@ -61,8 +62,10 @@ func NormalizeProfile(raw string) (string, error) {
 		return ProfileCode, nil
 	case ProfileDocs, "doc":
 		return ProfileDocs, nil
+	case ProfileReview:
+		return ProfileReview, nil
 	default:
-		return "", fmt.Errorf("invalid MCP profile %q (want code, docs, or full)", raw)
+		return "", fmt.Errorf("invalid MCP profile %q (want code, docs, review, or full)", raw)
 	}
 }
 
@@ -284,6 +287,18 @@ func isDocsProfileTool(name string, multiMode bool) bool {
 	case "search", "phrase_search", "get_file_context", "doc_graph", "list_repos", "status":
 		return true
 	case "register_repo":
+		return multiMode
+	default:
+		return false
+	}
+}
+
+func isReviewProfileTool(name string, multiMode bool) bool {
+	switch name {
+	case "review_context", "find_symbol", "code_graph", "search_code", "phrase_search",
+		"get_file_context", "batch_query", "memory_pack", "search_github", "get_github_thread":
+		return true
+	case "list_repos":
 		return multiMode
 	default:
 		return false
@@ -731,6 +746,10 @@ func (s *Server) serverInstructionsFor(ctx context.Context) string {
 			"Use search(query=..., author=..., page_min=..., page_max=..., response_mode=\"passage\") or phrase_search for exact quotes. " +
 			"Inspect PDFs via get_file_context(path=..., outline=true) for O(1) TOC + page map, then get_file_context(path=..., start_page=..., end_page=..., include_image=true) (<=3 pages for rendered PNG inspection), and trace citations via doc_graph(mode=\"summary\"|\"citations\"|\"cited_by\"|\"path\")."
 	}
+	if s.activeProfile(ctx) == ProfileReview {
+		return "TreeDB code-review MCP. Start with ONE review_context(base_ref, ref) call to get diff hunks, changed symbols, untouched callers/tests, and path-linked memories. " +
+			"Follow with batched get_file_context(paths=[...], ref=...) on key untouched callers or memory_pack(changed_paths=[...], ref=...). Verify [STALE CODE] memories against ref before commenting; emit zero findings on clean PRs."
+	}
 	return "Use treedb-repo-mcp FIRST before local recursive grep/rg scans or GitHub API pagination whenever researching or navigating any registered or GitHub repository. " +
 		"Start by calling list_repos; if a needed repository is not mounted, call register_repo(github_repo=\"owner/repo\", pinned=false, wait_lexical_sec=15) so lexical and AST symbol search are ready in seconds. " +
 		"Follow the 3-Step token-efficient workflow (prefer batch_query to run heterogeneous read-only queries in parallel in one round-trip, or homogeneous batch fields phrases=[...], names=[...], queries=[...]): " +
@@ -962,6 +981,10 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		case ProfileDocs:
 			if !isDocsProfileTool(name, s.multiMode) {
 				return errToolResult(fmt.Sprintf("tool %q is unavailable in docs profile", name))
+			}
+		case ProfileReview:
+			if !isReviewProfileTool(name, s.multiMode) {
+				return errToolResult(fmt.Sprintf("tool %q is unavailable in review profile", name))
 			}
 		}
 	}
@@ -1782,6 +1805,21 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			targets, err := s.resolveSearchTargets(sel)
 			if err != nil {
 				return errToolResult(err.Error())
+			}
+			if strings.TrimSpace(opts.Ref) != "" {
+				if len(targets) != 1 {
+					return errToolResult(fmt.Sprintf("code_graph mode=contracts does not support ref %q across multiple repositories; specify a single repo", strings.TrimSpace(opts.Ref)))
+				}
+				if targets[0].Engine == nil {
+					return errToolResult("repository search engine is temporarily unavailable (reopen pending)")
+				}
+				res, err := targets[0].Engine.CodeGraph(ctx, opts)
+				if err != nil {
+					return errToolResult(err.Error())
+				}
+				res.Repo = targets[0].Name
+				compactCodeGraphForMCP(&res, true, s.multiMode)
+				return jsonToolResult(res)
 			}
 			stores := make([]search.RepoContractStore, 0, len(targets))
 			var unavailable []string
@@ -2783,69 +2821,72 @@ func enrichReviewContextMemories(
 	}
 
 	headSHA := res.Snapshot.VerifiedCommit
-	seenMem := make(map[string]struct{}, 16)
-	var out []search.ReviewMemorySummary
+	includeHandoff := false
+	graphHops := 0
+	excludeInj := true
+	packResp, err := memSvc.Pack(ctx, memory.PackOptions{
+		ChangedPaths:            probePaths,
+		Ref:                     headSHA,
+		MaxTokens:               max(maxMemoryTokens*4, 4000),
+		IncludeHandoff:          &includeHandoff,
+		GraphHops:               &graphHops,
+		ExcludeInjectionFlagged: &excludeInj,
+	})
+	if err != nil || len(packResp.Memories) == 0 {
+		return nil
+	}
+
+	seenMem := make(map[string]struct{}, len(packResp.Memories))
+	out := make([]search.ReviewMemorySummary, 0, len(packResp.Memories))
 	usedTokens := 0
 
-	for _, p := range probePaths {
+	for _, mv := range packResp.Memories {
 		if ctx.Err() != nil || usedTokens >= maxMemoryTokens {
 			break
 		}
-		rec, err := memSvc.Recall(ctx, memory.RecallOptions{
-			LinkedPath:              p,
-			Ref:                     headSHA,
-			ExcludeHandoffs:         true,
-			ExcludeInjectionFlagged: true,
-			TopK:                    10,
-		})
-		if err != nil || len(rec.Memories) == 0 {
+		if _, dup := seenMem[mv.ID]; dup {
 			continue
 		}
-		for _, mv := range rec.Memories {
-			if _, dup := seenMem[mv.ID]; dup {
-				continue
-			}
-			seenMem[mv.ID] = struct{}{}
+		seenMem[mv.ID] = struct{}{}
 
-			body := strings.TrimSpace(mv.Body)
-			headerCost := memory.EstimateTokens(mv.Title) + 24
-			remaining := maxMemoryTokens - usedTokens - headerCost
-			if remaining <= 24 {
-				return out
+		body := strings.TrimSpace(mv.Body)
+		headerCost := memory.EstimateTokens(mv.Title) + 24
+		remaining := maxMemoryTokens - usedTokens - headerCost
+		if remaining <= 24 {
+			return out
+		}
+		perMemCap := min(remaining, 320)
+		if memory.EstimateTokens(body) > perMemCap {
+			maxChars := perMemCap * 4
+			if maxChars > 16 && len(body) > maxChars {
+				body = truncateUTF8Bytes(body, maxChars-15) + "\n...[truncated]"
 			}
-			perMemCap := min(remaining, 320)
-			if memory.EstimateTokens(body) > perMemCap {
-				maxChars := perMemCap * 4
-				if maxChars > 16 && len(body) > maxChars {
-					body = truncateUTF8Bytes(body, maxChars-15) + "\n...[truncated]"
-				}
-			}
-			cost := headerCost + memory.EstimateTokens(body)
-			if usedTokens+cost > maxMemoryTokens && len(out) > 0 {
-				return out
-			}
-			usedTokens += cost
+		}
+		cost := headerCost + memory.EstimateTokens(body)
+		if usedTokens+cost > maxMemoryTokens && len(out) > 0 {
+			return out
+		}
+		usedTokens += cost
 
-			item := search.ReviewMemorySummary{
-				ID:                 mv.ID,
-				Kind:               mv.Kind,
-				Tier:               mv.Tier,
-				VerificationStatus: mv.VerificationStatus,
-				Title:              mv.Title,
-				Body:               body,
-				LinkedPaths:        mv.LinkedPaths,
-				StaleCodeWarning:   mv.StaleCodeWarning,
-				StaleCodeReason:    mv.StaleCodeReason,
-				ChangedPaths:       mv.ChangedPaths,
-				CheckedCommitSHA:   mv.CheckedCommitSHA,
-			}
-			if multiMode {
-				item.Repo = repoName
-			}
-			out = append(out, item)
-			if usedTokens >= maxMemoryTokens {
-				return out
-			}
+		item := search.ReviewMemorySummary{
+			ID:                 mv.ID,
+			Kind:               mv.Kind,
+			Tier:               mv.Tier,
+			VerificationStatus: mv.VerificationStatus,
+			Title:              mv.Title,
+			Body:               body,
+			LinkedPaths:        mv.LinkedPaths,
+			StaleCodeWarning:   mv.StaleCodeWarning,
+			StaleCodeReason:    mv.StaleCodeReason,
+			ChangedPaths:       mv.ChangedPaths,
+			CheckedCommitSHA:   mv.CheckedCommitSHA,
+		}
+		if multiMode {
+			item.Repo = repoName
+		}
+		out = append(out, item)
+		if usedTokens >= maxMemoryTokens {
+			return out
 		}
 	}
 	return out
@@ -3795,6 +3836,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"as_of":                     map[string]any{"type": "string"},
 					"tag":                       map[string]any{"type": "string"},
 					"linked_path":               map[string]any{"type": "string"},
+					"linked_paths":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"ref":                       map[string]any{"type": "string"},
 					"include_inactive":          map[string]any{"type": "boolean"},
 					"include_expired":           map[string]any{"type": "boolean"},
@@ -3883,6 +3925,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"query":                     map[string]any{"type": "string"},
 					"branch":                    map[string]any{"type": "string"},
 					"namespace":                 map[string]any{"type": "string"},
+					"changed_paths":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"max_tokens":                map[string]any{"type": "integer"},
 					"include_handoff":           map[string]any{"type": "boolean"},
 					"graph_hops":                map[string]any{"type": "integer", "enum": []int{0, 1, 2}},
@@ -4169,8 +4212,54 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 			}
 		}
 		return out
+	case ProfileReview:
+		out := make([]toolDefinition, 0, 11)
+		for _, td := range all {
+			if isReviewProfileTool(td.Name, multiMode) {
+				out = append(out, compactReviewToolDef(td, multiMode))
+			}
+		}
+		return out
 	}
 	return all
+}
+
+func compactReviewToolDef(td toolDefinition, multiMode bool) toolDefinition {
+	if td.InputSchema == nil {
+		return td
+	}
+	props, ok := td.InputSchema["properties"].(map[string]any)
+	if !ok {
+		return td
+	}
+	newProps := make(map[string]any, len(props))
+	for k, v := range props {
+		if !multiMode && (k == "repo" || k == "repos") {
+			continue
+		}
+		if m, isMap := v.(map[string]any); isMap {
+			cp := make(map[string]any, len(m))
+			for mk, mv := range m {
+				if mk == "description" {
+					continue
+				}
+				cp[mk] = mv
+			}
+			newProps[k] = cp
+		} else {
+			newProps[k] = v
+		}
+	}
+	newSchema := make(map[string]any, len(td.InputSchema))
+	for k, v := range td.InputSchema {
+		if k == "properties" {
+			newSchema[k] = newProps
+		} else {
+			newSchema[k] = v
+		}
+	}
+	td.InputSchema = newSchema
+	return td
 }
 
 // SetTraceStore attaches an explicit TraceStore to the MCP server (used in tests

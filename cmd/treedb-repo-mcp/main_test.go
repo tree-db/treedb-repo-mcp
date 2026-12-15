@@ -620,10 +620,12 @@ func TestResolveCLIProfile(t *testing.T) {
 		{"full", false, "full", false},
 		{"code", false, "code", false},
 		{"docs", false, "docs", false},
+		{"review", false, "review", false},
 		{"", true, "code", false},
 		{"code", true, "code", false},
 		{"full", true, "code", false},
 		{"docs", true, "", true},
+		{"review", true, "", true},
 		{"invalid", false, "", true},
 	}
 	for _, tc := range cases {

@@ -173,9 +173,10 @@ type RecallOptions struct {
 	Kind                    string  `json:"kind,omitempty"`
 	Tier                    string  `json:"tier,omitempty"`
 	VerificationStatus      string  `json:"verification_status,omitempty"`
-	Tag                     string  `json:"tag,omitempty"`
-	LinkedPath              string  `json:"linked_path,omitempty"`
-	Ref                     string  `json:"ref,omitempty"`
+	Tag                     string   `json:"tag,omitempty"`
+	LinkedPath              string   `json:"linked_path,omitempty"`
+	LinkedPaths             []string `json:"linked_paths,omitempty"`
+	Ref                     string   `json:"ref,omitempty"`
 	AsOf                    string  `json:"as_of,omitempty"`
 	MinConfidence           float64 `json:"min_confidence,omitempty"`
 	IncludeInactive         bool    `json:"include_inactive,omitempty"`
@@ -1250,16 +1251,47 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		return RecallResponse{}, fmt.Errorf("unsupported verification_status %q", opts.VerificationStatus)
 	}
 	tagFilter := strings.ToLower(strings.TrimSpace(opts.Tag))
-	linkedPathFilter := ""
-	linkedPathFilterBase := ""
-	linkedPathFilterAnchor := ""
-	if strings.TrimSpace(opts.LinkedPath) != "" {
-		normPath, err := normalizeOnePathStrict(opts.LinkedPath)
-		if err != nil {
-			return RecallResponse{}, fmt.Errorf("invalid linked_path: %w", err)
+	type parsedLinkedPathFilter struct {
+		full   string
+		base   string
+		anchor string
+	}
+	var linkedPathFilters []parsedLinkedPathFilter
+	seenLinkedFilter := make(map[string]struct{})
+	var uniqueLinkedBases []string
+	seenLinkedBase := make(map[string]struct{})
+	addLinkedPathFilter := func(raw, fieldName string) error {
+		if strings.TrimSpace(raw) == "" {
+			return nil
 		}
-		linkedPathFilter = normPath
-		linkedPathFilterBase, linkedPathFilterAnchor = SplitPathPageAnchor(normPath)
+		normPath, err := normalizeOnePathStrict(raw)
+		if err != nil {
+			return fmt.Errorf("invalid %s: %w", fieldName, err)
+		}
+		base, anchor := SplitPathPageAnchor(normPath)
+		dedupKey := base + "\x00" + anchor
+		if _, dup := seenLinkedFilter[dedupKey]; dup {
+			return nil
+		}
+		seenLinkedFilter[dedupKey] = struct{}{}
+		linkedPathFilters = append(linkedPathFilters, parsedLinkedPathFilter{
+			full:   normPath,
+			base:   base,
+			anchor: anchor,
+		})
+		if _, dupBase := seenLinkedBase[base]; !dupBase {
+			seenLinkedBase[base] = struct{}{}
+			uniqueLinkedBases = append(uniqueLinkedBases, base)
+		}
+		return nil
+	}
+	if err := addLinkedPathFilter(opts.LinkedPath, "linked_path"); err != nil {
+		return RecallResponse{}, err
+	}
+	for _, rawP := range opts.LinkedPaths {
+		if err := addLinkedPathFilter(rawP, "linked_paths"); err != nil {
+			return RecallResponse{}, err
+		}
 	}
 
 	nowUnix := time.Now().UTC().Unix()
@@ -1351,18 +1383,18 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 				return false
 			}
 		}
-		if linkedPathFilter != "" {
+		if len(linkedPathFilters) > 0 {
 			found := false
 			for _, lp := range rec.displayLinkedPaths() {
-				if lp == linkedPathFilter {
-					found = true
-					break
-				}
-				if linkedPathFilterAnchor == "" {
-					if lpBase, _ := SplitPathPageAnchor(lp); lpBase == linkedPathFilterBase {
+				lpBase, _ := SplitPathPageAnchor(lp)
+				for _, f := range linkedPathFilters {
+					if lp == f.full || (f.anchor == "" && lpBase == f.base) {
 						found = true
 						break
 					}
+				}
+				if found {
+					break
 				}
 			}
 			if !found {
@@ -1415,15 +1447,31 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		if tagFilter != "" && hasCollectionIndex(s.store.AgentMemories, "tags") {
 			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "tags", Value: tagFilter})
 		}
-		if linkedPathFilter != "" && hasCollectionIndex(s.store.AgentMemories, "linked_paths") {
-			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "linked_paths", Value: linkedPathFilter})
+		buildFilter := func(extra *collections.HybridScalarFilter) *collections.HybridScalarFilter {
+			cur := leaves
+			if extra != nil {
+				cur = make([]collections.HybridScalarFilter, 0, len(leaves)+1)
+				cur = append(cur, leaves...)
+				cur = append(cur, *extra)
+			}
+			if len(cur) == 1 {
+				leaf := cur[0]
+				return &leaf
+			}
+			if len(cur) > 1 {
+				return &collections.HybridScalarFilter{And: cur}
+			}
+			return nil
 		}
-		var filter *collections.HybridScalarFilter
-		if len(leaves) == 1 {
-			leaf := leaves[0]
-			filter = &leaf
-		} else if len(leaves) > 1 {
-			filter = &collections.HybridScalarFilter{And: leaves}
+		var lexicalFilters []*collections.HybridScalarFilter
+		if len(uniqueLinkedBases) > 0 && hasCollectionIndex(s.store.AgentMemories, "linked_paths") {
+			lexicalFilters = make([]*collections.HybridScalarFilter, 0, len(uniqueLinkedBases))
+			for _, base := range uniqueLinkedBases {
+				extra := collections.HybridScalarFilter{IndexName: "linked_paths", Value: base}
+				lexicalFilters = append(lexicalFilters, buildFilter(&extra))
+			}
+		} else {
+			lexicalFilters = []*collections.HybridScalarFilter{buildFilter(nil)}
 		}
 
 		fetchK := max(topK*3, 48)
@@ -1495,48 +1543,59 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		// 2. Lexical leg (lexical or hybrid mode).
 		if useMode == "lexical" || useMode == "hybrid" {
 			if hasCollectionTextIndex(s.store.AgentMemories, store.TextIndexName) {
-				hOpts := collections.HybridSearchOptions{
-					Context:              ctx,
-					TopK:                 fetchK,
-					IncludeDocuments:     true,
-					DocumentFetchOptions: doccodec.DocumentFetchOptionsExcludingEmbedding(ctx, s.store.AgentMemories),
-					Text: &collections.HybridTextQuery{
-						IndexName:          store.TextIndexName,
-						Query:              q,
-						QueryMode:          collections.TextSearchQueryModeLiteral,
-						Operator:           collections.TextSearchOperatorOR,
-						Fuzzy:              collections.TextSearchFuzzyAuto,
-						CandidateLimit:     4096,
-						MaxPostingsScanned: 262144,
-					},
-				}
-				if filter != nil {
-					hOpts.ScalarFilter = filter
-					hOpts.ScalarFilterStrategy = doccodec.HybridScalarFilterStrategy(s.store.AgentMemories)
-				}
-				hResp, err := s.store.AgentMemories.SearchHybrid(hOpts)
-				if err != nil {
-					return RecallResponse{}, fmt.Errorf("search agent_memories: %w", err)
-				}
-				if err := doccodec.MaterializeHybridResults(s.store.AgentMemories, hResp.Results); err != nil {
-					return RecallResponse{}, fmt.Errorf("materialize agent_memories: %w", err)
-				}
-				for i, r := range hResp.Results {
-					if !r.DocumentFound || len(r.Document) == 0 {
-						continue
+				lexBest := make(map[string]float64)
+				lexRecs := make(map[string]MemoryRecord)
+				for _, f := range lexicalFilters {
+					hOpts := collections.HybridSearchOptions{
+						Context:              ctx,
+						TopK:                 fetchK,
+						IncludeDocuments:     true,
+						DocumentFetchOptions: doccodec.DocumentFetchOptionsExcludingEmbedding(ctx, s.store.AgentMemories),
+						Text: &collections.HybridTextQuery{
+							IndexName:          store.TextIndexName,
+							Query:              q,
+							QueryMode:          collections.TextSearchQueryModeLiteral,
+							Operator:           collections.TextSearchOperatorOR,
+							Fuzzy:              collections.TextSearchFuzzyAuto,
+							CandidateLimit:     4096,
+							MaxPostingsScanned: 262144,
+						},
 					}
-					var rec MemoryRecord
-					if DecodeMemoryRecord(r.Document, &rec) != nil {
-						continue
+					if f != nil {
+						hOpts.ScalarFilter = f
+						hOpts.ScalarFilterStrategy = doccodec.HybridScalarFilterStrategy(s.store.AgentMemories)
 					}
-					id := rec.ID
-					if id == "" {
-						id = string(r.ID)
+					hResp, err := s.store.AgentMemories.SearchHybrid(hOpts)
+					if err != nil {
+						return RecallResponse{}, fmt.Errorf("search agent_memories: %w", err)
 					}
-					sc := r.FusedScore
-					if useMode == "hybrid" {
-						sc = memTextWeight / (memRRFK + float64(i+1))
+					if err := doccodec.MaterializeHybridResults(s.store.AgentMemories, hResp.Results); err != nil {
+						return RecallResponse{}, fmt.Errorf("materialize agent_memories: %w", err)
 					}
+					for i, r := range hResp.Results {
+						if !r.DocumentFound || len(r.Document) == 0 {
+							continue
+						}
+						var rec MemoryRecord
+						if DecodeMemoryRecord(r.Document, &rec) != nil {
+							continue
+						}
+						id := rec.ID
+						if id == "" {
+							id = string(r.ID)
+						}
+						sc := r.FusedScore
+						if useMode == "hybrid" {
+							sc = memTextWeight / (memRRFK + float64(i+1))
+						}
+						if prev, seen := lexBest[id]; !seen || sc > prev {
+							lexBest[id] = sc
+							lexRecs[id] = rec
+						}
+					}
+				}
+				for id, sc := range lexBest {
+					rec := lexRecs[id]
 					if ce, ok := fused[id]; ok {
 						ce.rec = rec
 						ce.has = true
@@ -1635,8 +1694,23 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		var candIDs [][]byte
 		var idxErr error
 		switch {
-		case linkedPathFilter != "" && hasCollectionIndex(s.store.AgentMemories, "linked_paths"):
-			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("linked_paths", linkedPathFilter)
+		case len(linkedPathFilters) > 0 && hasCollectionIndex(s.store.AgentMemories, "linked_paths"):
+			seenCand := make(map[string]struct{}, 16)
+			for _, f := range linkedPathFilters {
+				ids, fErr := s.store.AgentMemories.FindByIndexValue("linked_paths", f.base)
+				if fErr != nil {
+					idxErr = fErr
+					break
+				}
+				for _, id := range ids {
+					k := string(id)
+					if _, dup := seenCand[k]; dup {
+						continue
+					}
+					seenCand[k] = struct{}{}
+					candIDs = append(candIDs, id)
+				}
+			}
 		case tagFilter != "" && hasCollectionIndex(s.store.AgentMemories, "tags"):
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("tags", tagFilter)
 		case nsFilter != "" && hasCollectionIndex(s.store.AgentMemories, "namespace"):

@@ -10,10 +10,170 @@ import (
 )
 
 // RepoContractStore pairs a logical repository name with its opened TreeDB store
-// for multi-repo HTTP contract lookup and bridge matching.
+// (and optional commit-pinned overlay) for multi-repo HTTP contract lookup and bridge matching.
 type RepoContractStore struct {
-	Repo  string
-	Store *store.Store
+	Repo    string
+	Store   *store.Store
+	Overlay *commitOverlay
+}
+
+func (rs RepoContractStore) isMasked(filePath string) bool {
+	if rs.Overlay == nil || len(rs.Overlay.MaskedPaths) == 0 {
+		return false
+	}
+	_, masked := rs.Overlay.MaskedPaths[filePath]
+	return masked
+}
+
+func (rs RepoContractStore) iterOverlayContracts(role ingestcontracts.Role, fn func(store.HTTPContract) (bool, error)) error {
+	if rs.Overlay == nil || len(rs.Overlay.Files) == 0 {
+		return nil
+	}
+	paths := make([]string, 0, len(rs.Overlay.Files))
+	for p := range rs.Overlay.Files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		of := rs.Overlay.Files[p]
+		if of == nil || of.Status != "indexed" || len(of.Contracts) == 0 {
+			continue
+		}
+		for _, c := range of.Contracts {
+			if role != "" && c.Role != role {
+				continue
+			}
+			cont, err := fn(c)
+			if err != nil {
+				return err
+			}
+			if !cont {
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+func (rs RepoContractStore) lookupContractsByPath(normPath string, role ingestcontracts.Role) ([]store.HTTPContract, error) {
+	if rs.Store == nil {
+		return nil, nil
+	}
+	recs, err := rs.Store.LookupContractsByPath(normPath, role)
+	if err != nil {
+		return nil, err
+	}
+	if rs.Overlay == nil {
+		return recs, nil
+	}
+	filtered := recs[:0]
+	for _, c := range recs {
+		if !rs.isMasked(c.FilePath) {
+			filtered = append(filtered, c)
+		}
+	}
+	_ = rs.iterOverlayContracts(role, func(c store.HTTPContract) (bool, error) {
+		if c.Path == normPath || (c.WirePath != "" && c.WirePath == normPath) {
+			filtered = append(filtered, c)
+		}
+		return true, nil
+	})
+	return filtered, nil
+}
+
+func (rs RepoContractStore) scanResidualProvidersFunc(fn func(store.HTTPContract) (bool, error)) error {
+	if rs.Store == nil {
+		return nil
+	}
+	stopped := false
+	err := rs.Store.ScanResidualProvidersFunc(func(c store.HTTPContract) (bool, error) {
+		if rs.isMasked(c.FilePath) {
+			return true, nil
+		}
+		cont, cbErr := fn(c)
+		if !cont {
+			stopped = true
+		}
+		return cont, cbErr
+	})
+	if err != nil || stopped || rs.Overlay == nil {
+		return err
+	}
+	return rs.iterOverlayContracts(ingestcontracts.RoleProvider, fn)
+}
+
+func (rs RepoContractStore) scanContractsByNormalizedPathPrefixFunc(prefix string, role ingestcontracts.Role, fn func(store.HTTPContract) (bool, error)) error {
+	if rs.Store == nil {
+		return nil
+	}
+	stopped := false
+	err := rs.Store.ScanContractsByNormalizedPathPrefixFunc(prefix, role, func(c store.HTTPContract) (bool, error) {
+		if rs.isMasked(c.FilePath) {
+			return true, nil
+		}
+		cont, cbErr := fn(c)
+		if !cont {
+			stopped = true
+		}
+		return cont, cbErr
+	})
+	if err != nil || stopped || rs.Overlay == nil {
+		return err
+	}
+	return rs.iterOverlayContracts(role, func(c store.HTTPContract) (bool, error) {
+		if prefix == "/" || strings.HasPrefix(c.Path, prefix) || (c.WirePath != "" && strings.HasPrefix(c.WirePath, prefix)) {
+			return fn(c)
+		}
+		return true, nil
+	})
+}
+
+func (rs RepoContractStore) scanContractsByPathPrefixFunc(pathPrefix string, role ingestcontracts.Role, fn func(store.HTTPContract) (bool, error)) error {
+	if rs.Store == nil {
+		return nil
+	}
+	stopped := false
+	err := rs.Store.ScanContractsByPathPrefixFunc(pathPrefix, role, func(c store.HTTPContract) (bool, error) {
+		if rs.isMasked(c.FilePath) {
+			return true, nil
+		}
+		cont, cbErr := fn(c)
+		if !cont {
+			stopped = true
+		}
+		return cont, cbErr
+	})
+	if err != nil || stopped || rs.Overlay == nil {
+		return err
+	}
+	normPrefix, _ := ingestcontracts.NormalizeHTTPPath(pathPrefix)
+	return rs.iterOverlayContracts(role, func(c store.HTTPContract) (bool, error) {
+		if normPrefix == "" || pathMatchesPrefix(c.Path, normPrefix) {
+			return fn(c)
+		}
+		return true, nil
+	})
+}
+
+func (rs RepoContractStore) scanContractsFunc(role ingestcontracts.Role, fn func(store.HTTPContract) (bool, error)) error {
+	if rs.Store == nil {
+		return nil
+	}
+	stopped := false
+	err := rs.Store.ScanContractsFunc(role, func(c store.HTTPContract) (bool, error) {
+		if rs.isMasked(c.FilePath) {
+			return true, nil
+		}
+		cont, cbErr := fn(c)
+		if !cont {
+			stopped = true
+		}
+		return cont, cbErr
+	})
+	if err != nil || stopped || rs.Overlay == nil {
+		return err
+	}
+	return rs.iterOverlayContracts(role, fn)
 }
 
 // ContractEndpoint tags an extracted HTTPContract with the repository it came from.
@@ -210,7 +370,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 		if rs.Store == nil {
 			continue
 		}
-		recs, err := rs.Store.LookupContractsByPath(normPath, "")
+		recs, err := rs.lookupContractsByPath(normPath, "")
 		if err != nil {
 			return res, err
 		}
@@ -262,7 +422,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			qSubtreeCandidates := wholeSegmentSubtreeAncestorCandidates(qP)
 
 			if usingWire {
-				wRecs, wErr := rs.Store.LookupContractsByPath(qP, ingestcontracts.RoleProvider)
+				wRecs, wErr := rs.lookupContractsByPath(qP, ingestcontracts.RoleProvider)
 				if wErr != nil {
 					return res, wErr
 				}
@@ -295,7 +455,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			// Trailing-slash-insensitive providers (e.g. Express `app.get('/users', h)`)
 			// also serve requests with a trailing slash (`/users/`).
 			if qTrimmed != "" {
-				trimRecs, tErr := rs.Store.LookupContractsByPath(qTrimmed, ingestcontracts.RoleProvider)
+				trimRecs, tErr := rs.lookupContractsByPath(qTrimmed, ingestcontracts.RoleProvider)
 				if tErr != nil {
 					return res, tErr
 				}
@@ -313,7 +473,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 				}
 				for _, cand := range qTrimmedParamCandidates {
-					paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+					paramRecs, pErr := rs.lookupContractsByPath(cand, ingestcontracts.RoleProvider)
 					if pErr != nil {
 						return res, pErr
 					}
@@ -336,7 +496,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			// Check whole-segment parameterized provider paths (<=6 segments, exhaustive)
 			// through the native TreeDB path index.
 			for _, cand := range qParamCandidates {
-				paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+				paramRecs, pErr := rs.lookupContractsByPath(cand, ingestcontracts.RoleProvider)
 				if pErr != nil {
 					return res, pErr
 				}
@@ -360,7 +520,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			// Check parent prefixes (including root "/" and <=6-segment whole-segment
 			// parameterized ancestors) for Subtree providers via native path index.
 			for _, parent := range qSubtreeCandidates {
-				parentRecs, pErr := rs.Store.LookupContractsByPath(parent, ingestcontracts.RoleProvider)
+				parentRecs, pErr := rs.lookupContractsByPath(parent, ingestcontracts.RoleProvider)
 				if pErr != nil {
 					return res, pErr
 				}
@@ -380,7 +540,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			lowerQP := strings.ToLower(qP)
 			lowerQTrimmed := strings.ToLower(qTrimmed)
 			if lowerQP != qP {
-				lRecs, lErr := rs.Store.LookupContractsByPath(lowerQP, ingestcontracts.RoleProvider)
+				lRecs, lErr := rs.lookupContractsByPath(lowerQP, ingestcontracts.RoleProvider)
 				if lErr != nil {
 					return res, lErr
 				}
@@ -398,7 +558,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 				}
 				for _, cand := range wholeSegmentParamCandidates(lowerQP) {
-					paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+					paramRecs, pErr := rs.lookupContractsByPath(cand, ingestcontracts.RoleProvider)
 					if pErr != nil {
 						return res, pErr
 					}
@@ -417,7 +577,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 					}
 				}
 				for _, parent := range wholeSegmentSubtreeAncestorCandidates(lowerQP) {
-					parentRecs, pErr := rs.Store.LookupContractsByPath(parent, ingestcontracts.RoleProvider)
+					parentRecs, pErr := rs.lookupContractsByPath(parent, ingestcontracts.RoleProvider)
 					if pErr != nil {
 						return res, pErr
 					}
@@ -433,7 +593,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				}
 			}
 			if lowerQTrimmed != "" && lowerQTrimmed != qTrimmed {
-				ltRecs, ltErr := rs.Store.LookupContractsByPath(lowerQTrimmed, ingestcontracts.RoleProvider)
+				ltRecs, ltErr := rs.lookupContractsByPath(lowerQTrimmed, ingestcontracts.RoleProvider)
 				if ltErr != nil {
 					return res, ltErr
 				}
@@ -449,7 +609,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 				}
 				for _, cand := range wholeSegmentParamCandidates(lowerQTrimmed) {
-					paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+					paramRecs, pErr := rs.lookupContractsByPath(cand, ingestcontracts.RoleProvider)
 					if pErr != nil {
 						return res, pErr
 					}
@@ -469,7 +629,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 
 			// Residual completeness pass: stream directly from TreeDB's native
 			// residual-provider secondary index (`r\x1f`) in bounded batches.
-			if scanErr := rs.Store.ScanResidualProvidersFunc(func(r store.HTTPContract) (bool, error) {
+			if scanErr := rs.scanResidualProvidersFunc(func(r store.HTTPContract) (bool, error) {
 				if !lookupProviderAcceptsPass(r, usingWire) || !methodMatchesQuery(r, normMethod) {
 					return true, nil
 				}
@@ -516,7 +676,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			if rs.Store == nil {
 				continue
 			}
-			cRecs, cErr := rs.Store.LookupContractsByPath(slashPath, ingestcontracts.RoleConsumer)
+			cRecs, cErr := rs.lookupContractsByPath(slashPath, ingestcontracts.RoleConsumer)
 			if cErr != nil {
 				return res, cErr
 			}
@@ -533,7 +693,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			if rs.Store == nil {
 				continue
 			}
-			cRecs, cErr := rs.Store.LookupContractsByPath(trimmedNormPath, ingestcontracts.RoleConsumer)
+			cRecs, cErr := rs.lookupContractsByPath(trimmedNormPath, ingestcontracts.RoleConsumer)
 			if cErr != nil {
 				return res, cErr
 			}
@@ -555,7 +715,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			if rs.Store == nil {
 				continue
 			}
-			if scanErr := rs.Store.ScanContractsByNormalizedPathPrefixFunc("/", ingestcontracts.RoleConsumer, func(r store.HTTPContract) (bool, error) {
+			if scanErr := rs.scanContractsByNormalizedPathPrefixFunc("/", ingestcontracts.RoleConsumer, func(r store.HTTPContract) (bool, error) {
 				if !methodMatchesQuery(r, normMethod) && !(normMethod == "GET" && hasImplicitHeadProvider && r.Method == "HEAD") {
 					return true, nil
 				}
@@ -599,7 +759,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			if rs.Store == nil {
 				continue
 			}
-			if scanErr := rs.Store.ScanContractsByNormalizedPathPrefixFunc(scanPrefix, ingestcontracts.RoleConsumer, func(r store.HTTPContract) (bool, error) {
+			if scanErr := rs.scanContractsByNormalizedPathPrefixFunc(scanPrefix, ingestcontracts.RoleConsumer, func(r store.HTTPContract) (bool, error) {
 				if !methodMatchesQuery(r, normMethod) && !(normMethod == "GET" && hasImplicitHeadProvider && r.Method == "HEAD") {
 					return true, nil
 				}
@@ -696,11 +856,11 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 
 	matchedProvKeys := make(map[endpointIdentity]struct{})
 
-	streamRole := func(st *store.Store, role ingestcontracts.Role, fn func(store.HTTPContract) (bool, error)) error {
+	streamRole := func(rs RepoContractStore, role ingestcontracts.Role, fn func(store.HTTPContract) (bool, error)) error {
 		if pathPrefix != "" {
-			return st.ScanContractsByPathPrefixFunc(pathPrefix, role, fn)
+			return rs.scanContractsByPathPrefixFunc(pathPrefix, role, fn)
 		}
-		return st.ScanContractsFunc(role, fn)
+		return rs.scanContractsFunc(role, fn)
 	}
 
 	// Pass 1: Stream consumers in bounded batches and seek matching providers
@@ -711,7 +871,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 		if crs.Store == nil {
 			continue
 		}
-		err := streamRole(crs.Store, ingestcontracts.RoleConsumer, func(c store.HTTPContract) (bool, error) {
+		err := streamRole(crs, ingestcontracts.RoleConsumer, func(c store.HTTPContract) (bool, error) {
 			if !methodMatchesQuery(c, filterMethod) {
 				return true, nil
 			}
@@ -749,7 +909,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 					if prs.Store == nil {
 						continue
 					}
-					provs, lErr := prs.Store.LookupContractsByPath(cPath, ingestcontracts.RoleProvider)
+					provs, lErr := prs.lookupContractsByPath(cPath, ingestcontracts.RoleProvider)
 					if lErr != nil {
 						return false, lErr
 					}
@@ -780,7 +940,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 						}
 					}
 					if trimmedCPath != "" {
-						trimProvs, tErr := prs.Store.LookupContractsByPath(trimmedCPath, ingestcontracts.RoleProvider)
+						trimProvs, tErr := prs.lookupContractsByPath(trimmedCPath, ingestcontracts.RoleProvider)
 						if tErr != nil {
 							return false, tErr
 						}
@@ -820,7 +980,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 						if probe.path == "" || probe.path == cPath || probe.path == trimmedCPath || (probe.trimmed && probe.path == lowerC) {
 							continue
 						}
-						lProvs, lErr := prs.Store.LookupContractsByPath(probe.path, ingestcontracts.RoleProvider)
+						lProvs, lErr := prs.lookupContractsByPath(probe.path, ingestcontracts.RoleProvider)
 						if lErr != nil {
 							return false, lErr
 						}
@@ -860,7 +1020,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 						if prs.Store == nil {
 							continue
 						}
-						provs, lErr := prs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+						provs, lErr := prs.lookupContractsByPath(cand, ingestcontracts.RoleProvider)
 						if lErr != nil {
 							return false, lErr
 						}
@@ -898,7 +1058,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 							if prs.Store == nil {
 								continue
 							}
-							provs, lErr := prs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+							provs, lErr := prs.lookupContractsByPath(cand, ingestcontracts.RoleProvider)
 							if lErr != nil {
 								return false, lErr
 							}
@@ -946,7 +1106,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 							if prs.Store == nil {
 								continue
 							}
-							provs, lErr := prs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+							provs, lErr := prs.lookupContractsByPath(cand, ingestcontracts.RoleProvider)
 							if lErr != nil {
 								return false, lErr
 							}
@@ -984,7 +1144,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 						if prs.Store == nil {
 							continue
 						}
-						provs, lErr := prs.Store.LookupContractsByPath(parent, ingestcontracts.RoleProvider)
+						provs, lErr := prs.lookupContractsByPath(parent, ingestcontracts.RoleProvider)
 						if lErr != nil {
 							return false, lErr
 						}
@@ -1018,7 +1178,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 							if prs.Store == nil {
 								continue
 							}
-							provs, lErr := prs.Store.LookupContractsByPath(parent, ingestcontracts.RoleProvider)
+							provs, lErr := prs.lookupContractsByPath(parent, ingestcontracts.RoleProvider)
 							if lErr != nil {
 								return false, lErr
 							}
@@ -1052,7 +1212,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 					if prs.Store == nil {
 						continue
 					}
-					if rErr := prs.Store.ScanResidualProvidersFunc(func(p store.HTTPContract) (bool, error) {
+					if rErr := prs.scanResidualProvidersFunc(func(p store.HTTPContract) (bool, error) {
 						if !providerAcceptsPass(p, usingWire) || !methodMatchesQuery(p, filterMethod) {
 							return true, nil
 						}
@@ -1120,7 +1280,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 		if prs.Store == nil {
 			continue
 		}
-		err := streamRole(prs.Store, ingestcontracts.RoleProvider, func(p store.HTTPContract) (bool, error) {
+		err := streamRole(prs, ingestcontracts.RoleProvider, func(p store.HTTPContract) (bool, error) {
 			if !methodMatchesQuery(p, filterMethod) {
 				return true, nil
 			}

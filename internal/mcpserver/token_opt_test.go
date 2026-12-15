@@ -365,8 +365,95 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 	if got, wire := doList("X-TreeDB-Profile", "docs"); got != 6 || wire >= 6000 {
 		t.Fatalf("expected 6 tools (<6000 B) with X-TreeDB-Profile: docs, got count=%d wire=%d B", got, wire)
 	}
+	if got, wire := doList("X-TreeDB-Profile", "review"); got != 10 || wire >= 8500 {
+		t.Fatalf("expected 10 tools (<8500 B) with X-TreeDB-Profile: review, got count=%d wire=%d B", got, wire)
+	}
 	if got, wire := doList("", ""); got != 34 || wire >= 30000 {
 		t.Fatalf("expected full server to remain at 34 tools (<30000 B) for normal clients, got count=%d wire=%d B", got, wire)
+	}
+
+	// Verify ?profile=review query param, multi-repo review wire budget (<9000 B),
+	// non-widening guard, and dispatchToolInner rejection of disallowed tools.
+	reqQ := httptest.NewRequest(http.MethodPost, "/mcp?profile=review", strings.NewReader(listReq))
+	reqQ.Header.Set("Content-Type", "application/json")
+	recQ := httptest.NewRecorder()
+	srv.ServeHTTP(recQ, reqQ)
+	if recQ.Code != http.StatusOK {
+		t.Fatalf("HTTP ?profile=review returned %d: %s", recQ.Code, recQ.Body.String())
+	}
+	var envQ struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(recQ.Body.Bytes(), &envQ); err != nil {
+		t.Fatalf("unmarshal ?profile=review: %v", err)
+	}
+	if len(envQ.Result.Tools) != 10 || recQ.Body.Len() >= 8500 {
+		t.Fatalf("expected 10 tools (<8500 B) with ?profile=review, got count=%d wire=%d B", len(envQ.Result.Tools), recQ.Body.Len())
+	}
+
+	reviewSrv := mcpserver.New(nil, nil)
+	if err := reviewSrv.SetProfile(mcpserver.ProfileReview); err != nil {
+		t.Fatalf("SetProfile(review): %v", err)
+	}
+	// Non-widening guard: ?profile=full cannot widen a ProfileReview server.
+	reqWiden := httptest.NewRequest(http.MethodPost, "/mcp?profile=full", strings.NewReader(listReq))
+	reqWiden.Header.Set("Content-Type", "application/json")
+	recWiden := httptest.NewRecorder()
+	reviewSrv.ServeHTTP(recWiden, reqWiden)
+	var envWiden struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(recWiden.Body.Bytes(), &envWiden); err != nil {
+		t.Fatalf("unmarshal widen: %v", err)
+	}
+	if len(envWiden.Result.Tools) != 10 {
+		t.Fatalf("expected non-widening guard to keep 10 review tools, got %d", len(envWiden.Result.Tools))
+	}
+
+	// Disallowed tools MUST be rejected by dispatchToolInner under ProfileReview.
+	for _, blocked := range []string{"memory_retain", "compute_lease", "remove_repo"} {
+		callReq := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, blocked)
+		raw, err := reviewSrv.HandleMessage(context.Background(), []byte(callReq))
+		if err != nil {
+			t.Fatalf("HandleMessage(%s): %v", blocked, err)
+		}
+		if !strings.Contains(string(raw), "unavailable in review profile") {
+			t.Fatalf("expected %s to be rejected under review profile, got: %s", blocked, string(raw))
+		}
+	}
+
+	// Multi-repo ProfileReview wire budget (<9000 B, 11 tools including list_repos).
+	multiReviewSrv, err := mcpserver.NewMulti([]mcpserver.RepoTarget{{Name: "demo", Store: st}}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+	if err := multiReviewSrv.SetProfile(mcpserver.ProfileReview); err != nil {
+		t.Fatalf("SetProfile(review) multi: %v", err)
+	}
+	rawMulti, err := multiReviewSrv.HandleMessage(context.Background(), []byte(listReq))
+	if err != nil {
+		t.Fatalf("multi HandleMessage: %v", err)
+	}
+	var envMulti struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rawMulti, &envMulti); err != nil {
+		t.Fatalf("unmarshal multi: %v", err)
+	}
+	if len(envMulti.Result.Tools) != 11 || len(rawMulti) >= 9000 {
+		t.Fatalf("expected 11 multi-repo review tools (<9000 B), got count=%d wire=%d B", len(envMulti.Result.Tools), len(rawMulti))
 	}
 }
 

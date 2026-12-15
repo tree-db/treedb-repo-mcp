@@ -27,6 +27,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
+	ingestcontracts "github.com/tree-db/treedb-repo-mcp/internal/ingest/contracts"
 	"github.com/tree-db/treedb-repo-mcp/internal/ingest/symbols"
 	"github.com/tree-db/treedb-repo-mcp/internal/okf"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
@@ -87,6 +88,7 @@ type overlayFile struct {
 	Chunks            []overlayChunk
 	Symbols           []storedSymbolDoc
 	Edges             []storedEdgeDoc
+	Contracts         []ingestcontracts.HTTPContract
 }
 
 type commitOverlay struct {
@@ -1473,6 +1475,7 @@ func buildOverlayFileWithOKF(cfg config.Config, spec store.TextAnalyzerSpec, nor
 	}
 
 	extracted, extractedEdges, _ := symbols.ExtractWithEdges(lang, normPath, raw)
+	f.Contracts = ingestcontracts.ExtractHTTP(lang, normPath, raw, extracted)
 	if len(extracted) > 0 {
 		f.Symbols = make([]storedSymbolDoc, 0, len(extracted))
 		for i, sym := range extracted {

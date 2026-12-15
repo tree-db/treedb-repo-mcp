@@ -455,3 +455,113 @@ func TestAgentMemoryRetainRecallDriftVersioningAndReopen(t *testing.T) {
 		t.Fatalf("expected active v70 memory despite 69 inactive predecessors, got %+v", crowdRec.Memories)
 	}
 }
+
+func TestMemoryPack_ChangedPathsDeterministic(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(filepath.Join(repoDir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg", "a.go"), []byte("package pkg\nfunc A() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg", "b.go"), []byte("package pkg\nfunc B() int { return 2 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg", "c.go"), []byte("package pkg\nfunc C() int { return 3 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "base")
+	baseSHA := runGit("rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := memory.NewService(st)
+
+	mA, err := svc.Retain(ctx, memory.RetainInput{
+		Kind:            "fact",
+		Title:           "Invariant A",
+		Body:            "A must stay positive",
+		LinkedPaths:     []string{"pkg/a.go"},
+		LinkedCommitSHA: baseSHA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mB, err := svc.Retain(ctx, memory.RetainInput{
+		Kind:            "gotcha",
+		Title:           "Gotcha B",
+		Body:            "B relies on A",
+		LinkedPaths:     []string{"pkg/b.go"},
+		LinkedCommitSHA: baseSHA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Retain(ctx, memory.RetainInput{
+		Kind:            "fact",
+		Title:           "Unrelated C",
+		Body:            "C is unrelated",
+		LinkedPaths:     []string{"pkg/c.go"},
+		LinkedCommitSHA: baseSHA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Modify pkg/a.go at headSHA so mA triggers [STALE CODE] while mB stays fresh.
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg", "a.go"), []byte("package pkg\nfunc A() int { return 42 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "pkg/a.go")
+	runGit("commit", "-m", "edit a")
+	headSHA := runGit("rev-parse", "HEAD")
+
+	includeHandoff := false
+	pack, err := svc.Pack(ctx, memory.PackOptions{
+		ChangedPaths:   []string{"pkg/a.go", "pkg/b.go"},
+		Ref:            headSHA,
+		IncludeHandoff: &includeHandoff,
+		MaxTokens:      2000,
+	})
+	if err != nil {
+		t.Fatalf("Pack: %v", err)
+	}
+	if len(pack.Memories) != 2 {
+		t.Fatalf("expected exactly 2 path-linked memories (a.go and b.go), got %d: %+v", len(pack.Memories), pack.Memories)
+	}
+	byID := make(map[string]memory.MemoryView, 2)
+	for _, mv := range pack.Memories {
+		byID[mv.ID] = mv
+	}
+	if !byID[mA.ID].StaleCodeWarning {
+		t.Fatalf("expected StaleCodeWarning=true for modified pkg/a.go memory, got %+v", byID[mA.ID])
+	}
+	if byID[mB.ID].StaleCodeWarning {
+		t.Fatalf("expected StaleCodeWarning=false for unmodified pkg/b.go memory, got %+v", byID[mB.ID])
+	}
+}

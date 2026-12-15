@@ -935,7 +935,7 @@ func runDaemon(args []string) error {
 	httpBestEffort := fs.Bool("http-best-effort", false, "Keep running on Unix socket if --http bind fails (used by stdio auto-start)")
 	disableTracesDB := fs.Bool("disable-traces-db", false, "Disable the dedicated traces-db TraceStore in multi-repo daemon mode")
 	codeOnly := fs.Bool("code-only", false, "Alias for --profile=code (expose only core code navigation MCP tools)")
-	profileFlag := fs.String("profile", "", "MCP tool profile: full (default), code, or docs")
+	profileFlag := fs.String("profile", "", "MCP tool profile: full (default), code, docs, or review")
 	_ = fs.Parse(args)
 
 	profile, err := resolveCLIProfile(*profileFlag, *codeOnly)
@@ -1038,7 +1038,7 @@ func runMCPWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, s
 	readOnly := fs.Bool("readonly", false, "Open TreeDB directly in read-only mode without connecting to or starting a daemon")
 	noAutoStart := fs.Bool("no-autostart", false, "Do not auto-start the daemon if the Unix socket is not listening")
 	codeOnly := fs.Bool("code-only", false, "Alias for --profile=code (expose only core code navigation MCP tools)")
-	profileFlag := fs.String("profile", "", "MCP tool profile: full (default), code, or docs")
+	profileFlag := fs.String("profile", "", "MCP tool profile: full (default), code, docs, or review")
 	refreshInterval := fs.Duration("refresh-interval", 0, "Optional background release-pack manifest refresh interval in --pack mode (0 disables polling)")
 	if err := fs.Parse(args); err != nil {
 		return err

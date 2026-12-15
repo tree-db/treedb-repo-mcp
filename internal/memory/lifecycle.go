@@ -45,8 +45,9 @@ type HandoffInput struct {
 type PackOptions struct {
 	Query                   string  `json:"query,omitempty"`
 	Branch                  string  `json:"branch,omitempty"`
-	Namespace               string  `json:"namespace,omitempty"`
-	Ref                     string  `json:"ref,omitempty"`
+	Namespace               string   `json:"namespace,omitempty"`
+	ChangedPaths            []string `json:"changed_paths,omitempty"`
+	Ref                     string   `json:"ref,omitempty"`
 	AsOf                    string  `json:"as_of,omitempty"`
 	MaxTokens               int     `json:"max_tokens,omitempty"`
 	IncludeHandoff          *bool   `json:"include_handoff,omitempty"`
@@ -338,6 +339,7 @@ func (s *Service) Pack(ctx context.Context, opts PackOptions) (PackResponse, err
 	rec, err := s.Recall(ctx, RecallOptions{
 		Query:                   opts.Query,
 		Namespace:               opts.Namespace,
+		LinkedPaths:             opts.ChangedPaths,
 		Ref:                     opts.Ref,
 		AsOf:                    opts.AsOf,
 		VerificationStatus:      opts.VerificationStatus,

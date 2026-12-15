@@ -342,7 +342,16 @@ func CodeGraphContracts(ctx context.Context, stores []RepoContractStore, opts Co
 		return CodeGraphResponse{}, err
 	}
 	if ref := strings.TrimSpace(opts.Ref); ref != "" {
-		return CodeGraphResponse{}, fmt.Errorf("code_graph mode=contracts does not support ref %q yet; omit ref to query indexed contracts", ref)
+		hasOverlay := false
+		for _, rs := range stores {
+			if rs.Overlay != nil {
+				hasOverlay = true
+				break
+			}
+		}
+		if !hasOverlay {
+			return CodeGraphResponse{}, fmt.Errorf("code_graph mode=contracts does not support ref %q yet; omit ref to query indexed contracts", ref)
+		}
 	}
 	normalizeContractInput := func(s string) string {
 		if strings.HasPrefix(s, "http::") {
@@ -440,6 +449,27 @@ func (e *Engine) CodeGraph(ctx context.Context, opts CodeGraphOptions) (CodeGrap
 		}
 		if e == nil || e.store == nil {
 			return CodeGraphResponse{Mode: "contracts"}, errors.New("store is unavailable")
+		}
+		if strings.TrimSpace(opts.Ref) != "" {
+			for attempt := 0; attempt < 2; attempt++ {
+				ov, err := e.resolveCommitOverlay(ctx, opts.Ref)
+				if err != nil {
+					return CodeGraphResponse{Mode: "contracts"}, err
+				}
+				resp, err := CodeGraphContracts(ctx, []RepoContractStore{{Store: e.store, Overlay: ov}}, opts)
+				if err != nil {
+					return CodeGraphResponse{}, err
+				}
+				if !e.verifyOverlayBaseStable(ov) {
+					if attempt == 0 {
+						continue
+					}
+					return CodeGraphResponse{Mode: "contracts"}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
+				}
+				resp.Snapshot = ov.stampSnapshot(e.currentSnapshot())
+				resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+				return resp, nil
+			}
 		}
 		resp, err := CodeGraphContracts(ctx, []RepoContractStore{{Store: e.store}}, opts)
 		if err != nil {

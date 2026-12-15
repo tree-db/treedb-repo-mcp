@@ -1,10 +1,13 @@
 package search_test
 
 import (
+	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
 	ingestcontracts "github.com/tree-db/treedb-repo-mcp/internal/ingest/contracts"
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
@@ -1212,5 +1215,115 @@ fetch('/a');
 	frcReport, err := search.CrossRepoContractBridges([]search.RepoContractStore{{Repo: "acme/frc", Store: flaskRootCatch}}, search.CrossRepoMatchOptions{})
 	if err != nil || len(frcReport.Bridges) != 1 || frcReport.Bridges[0].Consumer.Path != "/a" {
 		t.Fatalf("expected Flask /<path:rest> to bridge only /a (not /), err=%v bridges=%+v", err, frcReport.Bridges)
+	}
+}
+
+func TestCodeGraphContracts_RefOverlay(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(filepath.Join(repoDir, "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile("api/old.go", `package api
+import "net/http"
+func Register(mux *http.ServeMux) {
+	mux.HandleFunc("GET /v1/old", func(w http.ResponseWriter, r *http.Request) {})
+}
+`)
+	writeFile("web/client.ts", `export async function load() { return fetch("/v1/old"); }
+`)
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "base")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Commit an unindexed change: delete api/old.go, add api/new.go (POST /v2/orders),
+	// and update web/client.ts to call POST /v2/orders.
+	if err := os.Remove(filepath.Join(repoDir, "api", "old.go")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile("api/new.go", `package api
+import "net/http"
+func Register(mux *http.ServeMux) {
+	mux.HandleFunc("POST /v2/orders", func(w http.ResponseWriter, r *http.Request) {})
+}
+`)
+	writeFile("web/client.ts", `export async function createOrder() { return fetch("/v2/orders", { method: "POST" }); }
+`)
+	runGitCommit(t, repoDir, "add", "-A")
+	runGitCommit(t, repoDir, "commit", "-m", "head")
+	headSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	eng := search.NewEngine(st)
+
+	// 1. Full match at headSHA must reflect POST /v2/orders and drop deleted GET /v1/old.
+	fullResp, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Mode: "contracts",
+		Ref:  headSHA,
+	})
+	if err != nil {
+		t.Fatalf("CodeGraph contracts full ref=%s: %v", headSHA, err)
+	}
+	if fullResp.Snapshot == nil || fullResp.Snapshot.VerifiedCommit != headSHA {
+		t.Fatalf("expected Snapshot.VerifiedCommit=%s, got %+v", headSHA, fullResp.Snapshot)
+	}
+	if fullResp.Contracts == nil || len(fullResp.Contracts.Bridges) != 1 || fullResp.Contracts.Bridges[0].Path != "/v2/orders" {
+		t.Fatalf("expected 1 bridge for /v2/orders at headSHA, got %+v", fullResp.Contracts)
+	}
+
+	// 2. LookupContract for new endpoint at headSHA finds provider + consumer + bridge.
+	newLookup, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Mode:   "contracts",
+		Symbol: "POST /v2/orders",
+		Ref:    headSHA,
+	})
+	if err != nil {
+		t.Fatalf("CodeGraph contracts lookup POST /v2/orders: %v", err)
+	}
+	if newLookup.ContractLookup == nil || len(newLookup.ContractLookup.Providers) != 1 || len(newLookup.ContractLookup.Consumers) != 1 {
+		t.Fatalf("expected 1 provider and 1 consumer for POST /v2/orders at headSHA, got %+v", newLookup.ContractLookup)
+	}
+
+	// 3. LookupContract for deleted endpoint at headSHA returns 0 providers and 0 consumers.
+	oldLookup, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Mode:   "contracts",
+		Symbol: "GET /v1/old",
+		Ref:    headSHA,
+	})
+	if err != nil {
+		t.Fatalf("CodeGraph contracts lookup GET /v1/old: %v", err)
+	}
+	if oldLookup.ContractLookup == nil || len(oldLookup.ContractLookup.Providers) != 0 || len(oldLookup.ContractLookup.Consumers) != 0 {
+		t.Fatalf("expected 0 providers/consumers for deleted GET /v1/old at headSHA, got %+v", oldLookup.ContractLookup)
 	}
 }
