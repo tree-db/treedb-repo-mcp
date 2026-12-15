@@ -136,7 +136,7 @@ function buildSparklineSVG(values, {
   width = 240,
   height = 56,
   stroke = 'var(--accent-secondary)',
-  fill = 'rgba(59, 197, 255, 0.14)',
+  fill = 'color-mix(in srgb, var(--accent-secondary) 14%, transparent)',
   label = 'Trend sparkline',
 } = {}) {
   const padX = 4;
@@ -1121,7 +1121,7 @@ function renderEmbeddingSection(ctx, dashData, query) {
       width: 360,
       height: 64,
       stroke: 'var(--accent-secondary)',
-      fill: 'rgba(114, 255, 72, 0.14)',
+      fill: 'color-mix(in srgb, var(--accent-secondary) 14%, transparent)',
       label: 'GPU embedding throughput sparkline',
     }),
   );
@@ -1211,28 +1211,28 @@ function renderStorageHygieneSection(ctx, dashData, schemaData, query) {
       val: lastSample ? fmtBytes(lastSample.total_disk_bytes) : '—',
       series: filteredHist.map((s) => Number(s.total_disk_bytes || 0)),
       stroke: 'var(--accent-secondary)',
-      fill: 'rgba(59, 197, 255, 0.14)',
+      fill: 'color-mix(in srgb, var(--accent-secondary) 14%, transparent)',
     },
     {
       title: 'Column Assets (TCA)',
       val: lastSample ? fmtBytes(lastSample.total_tca_bytes) : '—',
       series: filteredHist.map((s) => Number(s.total_tca_bytes || 0)),
-      stroke: 'var(--accent-secondary)',
-      fill: 'rgba(114, 255, 72, 0.14)',
+      stroke: 'var(--accent-text)',
+      fill: 'color-mix(in srgb, var(--accent-text) 14%, transparent)',
     },
     {
       title: 'Unknown Segments',
       val: lastSample ? String(Number(lastSample.unknown_column_segments || 0)) : '—',
       series: filteredHist.map((s) => Number(s.unknown_column_segments || 0)),
-      stroke: 'var(--warn)',
-      fill: 'rgba(245, 185, 66, 0.14)',
+      stroke: 'var(--accent-red)',
+      fill: 'color-mix(in srgb, var(--accent-red) 14%, transparent)',
     },
     {
       title: 'Unlinked FDs',
       val: lastSample ? String(Number(lastSample.unlinked_fds || 0)) : '—',
       series: filteredHist.map((s) => Number(s.unlinked_fds || 0)),
-      stroke: 'var(--danger)',
-      fill: 'rgba(255, 115, 94, 0.14)',
+      stroke: 'var(--accent-red)',
+      fill: 'color-mix(in srgb, var(--accent-red) 14%, transparent)',
     },
   ];
 

@@ -14,7 +14,7 @@ import {
 } from './api.js';
 import * as components from './components.js';
 
-const { el, clearAndAppend, fmtTokens, relTime, copyToClipboard } = components;
+const { el, clearAndAppend, fmtTokens, relTime, copyToClipboard, paletteIcon } = components;
 
 const loadedViewModules = new Map();
 const loadedViewCSS = new Set();
@@ -110,10 +110,13 @@ function initShell() {
     if (!searchSummary) return;
     if (total === undefined || total === null || (shown === total && !store.getState().search.trim())) {
       searchSummary.textContent = '';
+      delete searchSummary.dataset.empty;
       return;
     }
     const suffix = unit ? ` ${unit}` : '';
     searchSummary.textContent = `Showing ${shown} of ${total}${suffix}`;
+    if (shown === 0) searchSummary.dataset.empty = 'true';
+    else delete searchSummary.dataset.empty;
   }
 
   function updateSyncLabel() {
@@ -267,10 +270,10 @@ function initShell() {
       } else {
         triageStrip.hidden = false;
         const nodes = alerts.map((a) =>
-          el('div', { class: `triage-item tone-${a.tone}` },
-            el('span', { class: `sdot ${a.tone}`, 'aria-hidden': 'true' }),
+          el('div', { class: 'triage-item alert-sample' },
+            paletteIcon('warning', 16),
             el('span', null, a.text),
-            el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onClick: a.action }, 'Inspect'),
+            el('button', { type: 'button', class: 'button outline btn-sm', onClick: a.action }, 'Inspect'),
           ),
         );
         clearAndAppend(triageStrip, nodes);
@@ -296,7 +299,7 @@ function initShell() {
           value: `${compute.used_slots || 0}/${compute.total_slots || 0}`,
           hint: `${compute.hosts_count || 0} hosts · ${compute.waitlist_count || 0} queued`,
           view: 'compute',
-          tone: (compute.waitlist_count || 0) > 0 ? 'warn' : 'neutral',
+          tone: (compute.waitlist_count || 0) > 0 ? 'info' : 'neutral',
         },
         {
           label: 'Leases',
@@ -311,7 +314,7 @@ function initShell() {
           value: String(messages.total_count || 0),
           hint: `${messages.unacked_count || 0} unread`,
           view: 'messages',
-          tone: (messages.urgent_count || 0) > 0 ? 'warn' : (messages.unacked_count || 0) > 0 ? 'info' : 'neutral',
+          tone: (messages.urgent_count || 0) > 0 ? 'danger' : (messages.unacked_count || 0) > 0 ? 'info' : 'neutral',
         },
       ];
       if (!standalone) {
@@ -345,7 +348,7 @@ function initShell() {
         };
         const href = buildURL(location.pathname, { ...store.getState(), ...kpiDest });
         return el('a', {
-          class: `kpi-card tone-${k.tone}`,
+          class: 'swatch kpi-card',
           href,
           'data-kpi-dest': JSON.stringify(kpiDest),
           onClick: (ev) => {
@@ -356,7 +359,7 @@ function initShell() {
         },
           el('span', { class: 'kpi-label' }, k.label),
           el('strong', { class: 'kpi-value tabular' }, k.value),
-          el('span', { class: 'kpi-hint' }, k.hint),
+          el('span', { class: `kpi-hint tone-${k.tone || 'neutral'}` }, k.hint),
         );
       });
       clearAndAppend(fleetKpiBar, cards);

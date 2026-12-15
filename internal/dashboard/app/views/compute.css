@@ -246,14 +246,10 @@
   font-size: 0.84rem;
 }
 
-.compute-lease-row.is-stale {
-  border-color: var(--warn);
-  background: var(--warn-bg);
-}
-
+.compute-lease-row.is-stale,
 .compute-lease-row.is-offer {
-  border-color: var(--info);
-  background: var(--info-bg);
+  border-color: var(--line);
+  background: var(--raised);
 }
 
 .compute-lease-agent,
@@ -364,16 +360,15 @@
 }
 
 .btn-warn-highlight {
-  border-color: var(--warn);
-  background: var(--warn);
-  color: #10161d;
+  border-color: var(--accent-red);
+  background: var(--danger-bg);
+  color: var(--accent-red);
 }
 
 .btn-warn-highlight:hover:not(:disabled) {
-  opacity: 0.92;
-  border-color: var(--warn);
-  background: var(--warn);
-  color: #10161d;
+  border-color: var(--accent-red);
+  background: color-mix(in srgb, var(--accent-red) 20%, var(--surface));
+  color: var(--accent-red);
 }
 
 .release-outcome-banner {

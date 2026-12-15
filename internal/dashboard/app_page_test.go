@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -61,7 +62,7 @@ func TestUnifiedDashboardRoutingAndBookmarks(t *testing.T) {
 			t.Fatalf("GET %s: Cache-Control=%q, want no-store", p, cc)
 		}
 		body := rec.Body.String()
-		for _, marker := range []string{`id="viewRoot"`, `TreeDB.ai home`, `/dashboard/app/app.css`, `/dashboard/app/shell.js`} {
+		for _, marker := range []string{`id="viewRoot"`, `TreeDB.ai home`, `/dashboard/site/studio.css`, `/dashboard/app/app.css`, `/dashboard/app/shell.js`} {
 			if !strings.Contains(body, marker) {
 				t.Fatalf("GET %s: missing marker %q", p, marker)
 			}
@@ -143,6 +144,8 @@ func TestUnifiedAppShellRoutesAndGuards(t *testing.T) {
 		{"/dashboard/operations", "text/html", `TreeDB.ai home`},
 		{"/dashboard/outcomes.mjs", "text/javascript", `export`},
 		{"/dashboard/site/site.css", "text/css", `.topbar`},
+		{"/dashboard/site/studio.css", "text/css", `.view-switch`},
+		{"/dashboard/site/icons.mjs", "text/javascript", `ICON_PATHS`},
 		{"/dashboard/site/theme.css", "text/css", `--accent-ink`},
 		{"/dashboard/site/fonts.css", "text/css", `@font-face`},
 		{"/dashboard/site/space-grotesk.woff2", "font/woff2", `wOF2`},
@@ -191,5 +194,59 @@ func TestUnifiedAppShellRoutesAndGuards(t *testing.T) {
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("GET %s: status=%d, want 404", bad, rec.Code)
 		}
+	}
+}
+
+func TestEmbeddedAppStrictPaletteParity(t *testing.T) {
+	hexColorRe := regexp.MustCompile(`(?i)#[0-9a-f]{3,8}\b`)
+	rgbColorRe := regexp.MustCompile(`(?i)\brgba?\s*\(`)
+	forbiddenHighlightRe := regexp.MustCompile(`(?i)border-(top|left)-color\s*:|border-(top|left)\s*:\s*[2-9]px`)
+
+	checkedCSS := 0
+	err := fs.WalkDir(appFiles, "app", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || filepath.Ext(p) != ".css" {
+			return err
+		}
+		checkedCSS++
+		raw, rErr := appFiles.ReadFile(p)
+		if rErr != nil {
+			return rErr
+		}
+		// Strip CSS block comments before scanning for raw colors or highlight bars.
+		content := regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(string(raw), "")
+		if m := hexColorRe.FindString(content); m != "" {
+			t.Errorf("%s contains raw hex color %q; derive strictly from /dashboard/site/theme.css and studio.css tokens", p, m)
+		}
+		if m := rgbColorRe.FindString(content); m != "" {
+			t.Errorf("%s contains raw rgb/rgba color %q; derive strictly from /dashboard/site/theme.css and studio.css tokens", p, m)
+		}
+		if m := forbiddenHighlightRe.FindString(content); m != "" {
+			t.Errorf("%s contains forbidden top/left highlight rule %q", p, m)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk embedded app css: %v", err)
+	}
+	if checkedCSS == 0 {
+		t.Fatal("expected at least one embedded CSS file to be checked")
+	}
+
+	// Ensure index.html loads treedb.ai/palette's studio.css directly and components.js shares icons.mjs.
+	idxBytes, err := appFiles.ReadFile("app/index.html")
+	if err != nil {
+		t.Fatalf("read app/index.html: %v", err)
+	}
+	for _, want := range []string{`/dashboard/site/theme.css`, `/dashboard/site/fonts.css`, `/dashboard/site/studio.css`} {
+		if !strings.Contains(string(idxBytes), want) {
+			t.Errorf("app/index.html missing shared palette asset %q", want)
+		}
+	}
+	compBytes, err := appFiles.ReadFile("app/components.js")
+	if err != nil {
+		t.Fatalf("read app/components.js: %v", err)
+	}
+	if !strings.Contains(string(compBytes), `../site/icons.mjs`) {
+		t.Errorf("app/components.js must import shared TreeDB.ai icons from ../site/icons.mjs")
 	}
 }

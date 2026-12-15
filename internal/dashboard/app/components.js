@@ -1,5 +1,29 @@
-// Safe DOM construction & shared formatting primitives.
+// Safe DOM construction & shared TreeDB.ai Palette Studio primitives.
 // Never uses innerHTML on untrusted input; all click handlers attach via addEventListener.
+import { ICON_PATHS } from '../site/icons.mjs';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+export function paletteIcon(name, size = 16) {
+  const d = ICON_PATHS[name];
+  if (!d || typeof document === 'undefined' || typeof document.createElementNS !== 'function') {
+    return null;
+  }
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.8');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  const p = document.createElementNS(SVG_NS, 'path');
+  p.setAttribute('d', d);
+  svg.appendChild(p);
+  return svg;
+}
 
 export function el(tag, attrs = null, ...children) {
   const node = document.createElement(tag);

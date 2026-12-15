@@ -55,18 +55,14 @@
 
 .agent-card {
   background: var(--surface);
-  border: 1px solid var(--line);
-  border-left: 3px solid var(--line);
-  border-radius: 10px;
-  padding: 13px 16px;
+  border: 1px solid var(--line-color);
+  border-radius: 12px;
+  padding: 15px 18px;
   display: flex;
   flex-direction: column;
   gap: 9px;
+  box-shadow: var(--panel-shadow);
 }
-.agent-card.tone-ok { border-left-color: var(--ok); }
-.agent-card.tone-warn { border-left-color: var(--warn); }
-.agent-card.tone-danger { border-left-color: var(--danger); }
-.agent-card.tone-info { border-left-color: var(--info); }
 
 .agent-card-top {
   display: flex;
@@ -165,7 +161,6 @@
   flex-direction: column;
   gap: 6px;
   padding-left: 14px;
-  border-left: 2px solid var(--line);
 }
 .subagent-row {
   display: flex;

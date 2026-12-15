@@ -1,0 +1,23 @@
+// Generated from TreeDB.ai src/studio/agents/Icon.astro by scripts/sync-agent-site.mjs.
+export const ICON_PATHS = {
+  sun: "M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5",
+  moon: "M20.8 13A9 9 0 0 1 11 3.2 9 9 0 1 0 20.8 13Z",
+  bolt: "M13.5 2 4 14h7l-.5 8L20 10h-7Z",
+  flame: "M12 22c-5 0-8-3.6-8-7.6 0-3 1.4-5 3.3-6.8.1 2.1.7 3 1.6 3.7C11 9.2 12 6 11.3 2c5 2.7 8.7 7.1 8.7 12.4 0 4.1-3.2 7.6-8 7.6Zm0 0c-1.7 0-3-1.3-3-3.1 0-1.3 1.3-3.1 3-4.9 1.7 1.8 3 3.6 3 4.9a3 3 0 0 1-3 3.1Z",
+  compare: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm7 0v16",
+  reset: "M3 10a9 9 0 1 1 2 8M3 4v6h6",
+  undo: "M9 5 3 11l6 6M4 11h10a7 7 0 0 1 7 7v1",
+  pipette: "m14 5 5 5m-7-3 5 5M13 8l-9 9-1 4 4-1 9-9m-2-5 3.5-3.5a2.8 2.8 0 0 1 4 4L18 10",
+  check: "m4 12 5 5L20 6",
+  warning: "m12 3 10 17H2L12 3Zm0 6v5m0 3h.01",
+  down: "m6 9 6 6 6-6",
+  close: "M6 6l12 12M18 6 6 18",
+  terminal: "m4 6 6 6-6 6m9 0h7",
+  search: "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0Zm-2.2 5.3L21 21",
+  setup: "M9 4v5m6-5v5M5 9h14m-12 0v3a5 5 0 0 0 10 0V9m-5 8v4",
+  components: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+  type: "M4 8V4h16v4M12 4v16M8 20h8",
+  arrow: "M4 12h16m-6-6 6 6-6 6",
+  external: "M6 18 18 6M7 6h11v11",
+  sliders: "M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10M7 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0m6 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0m-6 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0",
+};

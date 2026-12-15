@@ -63,6 +63,8 @@
 .tool-summary-card {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
   gap: 6px;
   padding: 11px 13px;
   border-radius: 8px;
@@ -70,6 +72,7 @@
   background: var(--surface-elevated);
   color: var(--text);
   text-align: left;
+  white-space: normal;
   cursor: pointer;
 }
 
@@ -79,8 +82,8 @@
 }
 
 .tool-summary-card.is-active {
-  border-color: var(--accent);
-  background: var(--tint);
+  border-color: var(--control);
+  background: var(--selected);
 }
 
 .tool-card-head {
@@ -142,6 +145,7 @@
 
 /* Inline Link Buttons & Sortable Headers */
 .link-btn {
+  display: inline;
   background: transparent;
   border: 0;
   padding: 0;
@@ -149,6 +153,7 @@
   font-size: inherit;
   font-weight: 600;
   text-align: left;
+  white-space: normal;
   cursor: pointer;
   overflow-wrap: anywhere;
 }
@@ -477,9 +482,6 @@ table.data-table tbody tr.row-selected {
 
 /* Responsive Breakpoints */
 @media (max-width: 1120px) {
-  .trace-kpi-strip {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
   .tool-summary-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -497,8 +499,5 @@ table.data-table tbody tr.row-selected {
 @media (max-width: 640px) {
   .tool-summary-grid {
     grid-template-columns: 1fr;
-  }
-  .trace-kpi-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
