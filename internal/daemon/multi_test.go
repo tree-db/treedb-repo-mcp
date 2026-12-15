@@ -387,8 +387,10 @@ func TestMultiDaemon_MaintainControlStorePostPruneAndPeriodic(t *testing.T) {
 		}
 	}
 
-	// Prune path: future timestamp prunes all 600 expired events; storage compaction
-	// is handled automatically by TreeDB's default-on engine auto-maintainer.
+	// Prune path: future timestamp prunes all 600 expired events and runs
+	// CompactIfNeeded so post-prune debt is reclaimed deterministically even
+	// under continuous writes (where background auto-maintenance can starve on
+	// stale audit plans).
 	md.maintainControlStore(context.Background(), time.Now().UTC().Add(100*24*time.Hour), true)
 
 	logMu.Lock()
@@ -397,8 +399,11 @@ func TestMultiDaemon_MaintainControlStorePostPruneAndPeriodic(t *testing.T) {
 	if !strings.Contains(joined, "pruned 600 old mcp_events") {
 		t.Fatalf("expected prune log entry, got:\n%s", joined)
 	}
+	if !strings.Contains(joined, "compacted control-db:") {
+		t.Fatalf("expected maintainControlStore to compact post-prune debt, got:\n%s", joined)
+	}
 
-	// Non-prune pass must be a clean no-op without bespoke daemon compaction logs.
+	// Non-prune pass must be an idempotent no-op once debt is cleared.
 	logMu.Lock()
 	logs = nil
 	logMu.Unlock()
@@ -407,15 +412,14 @@ func TestMultiDaemon_MaintainControlStorePostPruneAndPeriodic(t *testing.T) {
 	periodicLogs := strings.Join(logs, "\n")
 	logMu.Unlock()
 	if strings.Contains(periodicLogs, "compacted control-db") || strings.Contains(periodicLogs, "deferred control-db") || strings.Contains(periodicLogs, "failed") {
-		t.Fatalf("expected clean no-op when doPrune=false, got:\n%s", periodicLogs)
+		t.Fatalf("expected clean no-op when doPrune=false after compaction, got:\n%s", periodicLogs)
 	}
 
-	// Verify TreeDB's engine-level storage maintenance hook is auto-registered on control-db
-	// and can compact the post-prune debt directly without daemon boilerplate.
+	// Explicit follow-up CompactIfNeeded must also be an idempotent no-op.
 	if st, err := cs.CompactIfNeeded(context.Background()); err != nil {
-		t.Fatalf("explicit CompactIfNeeded after prune: %v", err)
-	} else if !st.Compacted {
-		t.Fatalf("expected control-db compaction after pruning 600 events, got %+v", st)
+		t.Fatalf("explicit CompactIfNeeded after maintainControlStore: %v", err)
+	} else if st.Compacted {
+		t.Fatalf("expected zero remaining debt after maintainControlStore compaction, got %+v", st)
 	}
 }
 
