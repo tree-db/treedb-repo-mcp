@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -11,6 +12,7 @@ import (
 func TestRunSetupAllClientsIdempotentAndPreservesExisting(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("PI_CODING_AGENT_DIR", "")
 
 	// Pre-populate existing configs & memories to ensure setup preserves them.
 	if err := os.MkdirAll(filepath.Join(home, ".gemini", "config"), 0o755); err != nil {
@@ -29,6 +31,15 @@ func TestRunSetupAllClientsIdempotentAndPreservesExisting(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"theme":"dark","mcpServers":{"other":{"command":"foo"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".pi", "agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".pi", "agent", "mcp.json"), []byte(`{"settings":{"keep":true},"mcpServers":{"other":{"url":"http://example.com"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".pi", "agent", "AGENTS.md"), []byte("# Existing Pi Notes\nkeep pi notes\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -90,13 +101,45 @@ func TestRunSetupAllClientsIdempotentAndPreservesExisting(t *testing.T) {
 		t.Fatalf("unexpected codex HTTP config.toml: %s", string(codexTOML2))
 	}
 
-	// 4. Verify bundled skills installed for claude, codex, antigravity, and Cursor rule created.
+	// Verify Pi preserved top-level "settings", "other", and existing AGENTS.md + wrote codemode/toolExposure.
+	rawPi, err := os.ReadFile(filepath.Join(home, ".pi", "agent", "mcp.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var piCfg map[string]any
+	if err := json.Unmarshal(rawPi, &piCfg); err != nil {
+		t.Fatal(err)
+	}
+	if piSettings, ok := piCfg["settings"].(map[string]any); !ok || piSettings["keep"] != true {
+		t.Fatalf("expected pi mcp.json top-level settings preserved: %s", string(rawPi))
+	}
+	piServers := piCfg["mcpServers"].(map[string]any)
+	if piServers["other"] == nil || piServers["treedb"] == nil {
+		t.Fatalf("expected both other and treedb in pi mcp.json: %s", string(rawPi))
+	}
+	piTreeDB := piServers["treedb"].(map[string]any)
+	if piTreeDB["exposure"] != "codemode" {
+		t.Fatalf("expected pi exposure=codemode, got %v", piTreeDB["exposure"])
+	}
+	piAgentsMD, err := os.ReadFile(filepath.Join(home, ".pi", "agent", "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(piAgentsMD), "keep pi notes") ||
+		strings.Count(string(piAgentsMD), setupDirectiveHeader) != 1 ||
+		!strings.Contains(string(piAgentsMD), "pi-<repo-or-feature>") ||
+		!strings.Contains(string(piAgentsMD), "JSON.parse(r.content[0].text)") {
+		t.Fatalf("unexpected Pi AGENTS.md: %s", string(piAgentsMD))
+	}
+
+	// 4. Verify bundled skills installed for claude, codex, antigravity, pi, and Cursor rule created.
 	for _, skillDir := range []string{
 		filepath.Join(home, ".gemini", "skills"),
 		filepath.Join(home, ".codex", "skills"),
 		filepath.Join(home, ".claude", "skills"),
+		filepath.Join(home, ".pi", "agent", "skills"),
 	} {
-		for _, sname := range []string{"treedb-repo-mcp-search", "treedb-agent-memory", "treedb-doc-corpus", "treedb-code-review"} {
+		for _, sname := range []string{"treedb-repo-mcp-search", "treedb-agent-memory", "treedb-doc-corpus", "treedb-dependency-search", "treedb-code-review"} {
 			raw, err := os.ReadFile(filepath.Join(skillDir, sname, "SKILL.md"))
 			if err != nil {
 				t.Fatalf("expected bundled skill %s in %s: %v", sname, skillDir, err)
@@ -922,4 +965,856 @@ func TestSetupCmd_OTLPLogPromptsOptInAndIdempotent(t *testing.T) {
 	if strings.Contains(codexStr3, "log_user_prompt = false") || strings.Count(codexStr3, "log_user_prompt = true") != 1 {
 		t.Fatalf("expected log_user_prompt upgraded to true cleanly, got:\n%s", codexStr3)
 	}
+}
+
+func assertPiTreeDBEntryCommon(t *testing.T, entry map[string]any) {
+	t.Helper()
+	if got := entry["exposure"]; got != "codemode" {
+		t.Fatalf("exposure = %v, want codemode", got)
+	}
+	const wantDesc = "TreeDB commit-exact code search, AST call graph, PR review, scoped memory, traces, and multi-agent coordination."
+	if got := entry["description"]; got != wantDesc {
+		t.Fatalf("description = %q, want %q", got, wantDesc)
+	}
+	te, ok := entry["toolExposure"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected toolExposure object, got %T", entry["toolExposure"])
+	}
+	wantDirect := []string{"batch_query", "find_symbol", "search_code", "code_graph", "memory_pack"}
+	if len(te) != len(wantDirect) {
+		t.Fatalf("toolExposure len = %d, want %d (%v)", len(te), len(wantDirect), te)
+	}
+	for _, tool := range wantDirect {
+		if te[tool] != "direct" {
+			t.Fatalf("toolExposure[%q] = %v, want direct", tool, te[tool])
+		}
+	}
+}
+
+func TestRunSetupPiClient(t *testing.T) {
+	t.Run("auto_detect_default_pi_dirs", func(t *testing.T) {
+		for _, relDir := range []string{filepath.Join(".pi", "agent"), ".pi"} {
+			t.Run(relDir, func(t *testing.T) {
+				home := t.TempDir()
+				t.Setenv("HOME", home)
+				t.Setenv("PI_CODING_AGENT_DIR", "")
+				t.Setenv("PATH", t.TempDir())
+
+				if err := os.MkdirAll(filepath.Join(home, relDir), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				clients, err := resolveSetupClients(home, "auto")
+				if err != nil {
+					t.Fatalf("resolveSetupClients(auto): %v", err)
+				}
+				if len(clients) != 1 || clients[0] != "pi" {
+					t.Fatalf("auto-detected clients = %v, want [pi]", clients)
+				}
+				if err := runSetup(nil); err != nil {
+					t.Fatalf("runSetup(auto): %v", err)
+				}
+				raw, err := os.ReadFile(filepath.Join(home, ".pi", "agent", "mcp.json"))
+				if err != nil {
+					t.Fatalf("read pi mcp.json: %v", err)
+				}
+				var cfg map[string]any
+				if err := json.Unmarshal(raw, &cfg); err != nil {
+					t.Fatal(err)
+				}
+				treedb := cfg["mcpServers"].(map[string]any)["treedb"].(map[string]any)
+				assertPiTreeDBEntryCommon(t, treedb)
+				if got := treedb["command"]; got != "~/.local/bin/treedb-repo-mcp" {
+					t.Fatalf("fallback command = %v, want ~/.local/bin/treedb-repo-mcp", got)
+				}
+				args, ok := treedb["args"].([]any)
+				if !ok || len(args) != 3 || args[0] != "mcp" || args[1] != "--config" || args[2] != "~/.config/treedb-mcp/repos.toml" {
+					t.Fatalf("unexpected stdio args: %#v", treedb["args"])
+				}
+				if _, hasURL := treedb["url"]; hasURL {
+					t.Fatalf("stdio entry should omit url: %#v", treedb)
+				}
+			})
+		}
+	})
+
+	t.Run("pi_coding_agent_dir_override_and_tilde", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PATH", t.TempDir())
+
+		// Test tilde expansion via PI_CODING_AGENT_DIR.
+		customDir := filepath.Join(home, "custom-pi-agent")
+		if err := os.MkdirAll(customDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PI_CODING_AGENT_DIR", "~/custom-pi-agent")
+
+		clients, err := resolveSetupClients(home, "auto")
+		if err != nil {
+			t.Fatalf("resolveSetupClients(auto) with PI_CODING_AGENT_DIR: %v", err)
+		}
+		if len(clients) != 1 || clients[0] != "pi" {
+			t.Fatalf("auto-detected clients = %v, want [pi]", clients)
+		}
+
+		// Pre-populate unrelated server + AGENTS.md notes.
+		if err := os.WriteFile(filepath.Join(customDir, "mcp.json"), []byte(`{"mcpServers":{"keepme":{"url":"http://other.local/mcp"}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(customDir, "AGENTS.md"), []byte("# Custom Pi Rules\nkeep custom pi rule\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Run twice to verify idempotency.
+		for pass := 1; pass <= 2; pass++ {
+			if err := runSetup([]string{"--client", "pi"}); err != nil {
+				t.Fatalf("runSetup --client pi pass %d: %v", pass, err)
+			}
+		}
+
+		// Default ~/.pi/agent must NOT be created when PI_CODING_AGENT_DIR is set.
+		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "mcp.json")); !os.IsNotExist(err) {
+			t.Fatalf("expected default ~/.pi/agent/mcp.json not to be created when PI_CODING_AGENT_DIR is set")
+		}
+
+		raw, err := os.ReadFile(filepath.Join(customDir, "mcp.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		servers := cfg["mcpServers"].(map[string]any)
+		if servers["keepme"] == nil || servers["treedb"] == nil {
+			t.Fatalf("expected both keepme and treedb in custom mcp.json: %s", string(raw))
+		}
+		assertPiTreeDBEntryCommon(t, servers["treedb"].(map[string]any))
+
+		agentsRaw, err := os.ReadFile(filepath.Join(customDir, "AGENTS.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		agentsStr := string(agentsRaw)
+		if !strings.Contains(agentsStr, "keep custom pi rule") ||
+			strings.Count(agentsStr, setupDirectiveHeader) != 1 ||
+			!strings.Contains(agentsStr, "pi-<repo-or-feature>") ||
+			!strings.Contains(agentsStr, "top-level `await`") ||
+			!strings.Contains(agentsStr, "JSON.parse(r.content[0].text)") {
+			t.Fatalf("unexpected custom Pi AGENTS.md:\n%s", agentsStr)
+		}
+
+		for _, sname := range []string{"treedb-repo-mcp-search", "treedb-agent-memory", "treedb-doc-corpus", "treedb-dependency-search", "treedb-code-review"} {
+			if _, err := os.Stat(filepath.Join(customDir, "skills", sname, "SKILL.md")); err != nil {
+				t.Fatalf("expected bundled skill %s in %s: %v", sname, customDir, err)
+			}
+		}
+	})
+
+	t.Run("stdio_binary_resolution_order", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+
+		// 1. Neither PATH nor ~/.local/bin has executable (and os.Executable is a .test binary) -> fallback "~/.local/bin/treedb-repo-mcp".
+		emptyBin := t.TempDir()
+		t.Setenv("PATH", emptyBin)
+		if got := piMCPEntry(home, "", "~/.config/treedb-mcp/repos.toml")["command"]; got != "~/.local/bin/treedb-repo-mcp" {
+			t.Fatalf("fallback command = %v, want ~/.local/bin/treedb-repo-mcp", got)
+		}
+
+		// 1b. Renamed/versioned executable outside PATH and ~/.local/bin is preserved.
+		optDir := t.TempDir()
+		renamedBin := filepath.Join(optDir, "treedb-v1")
+		if err := os.WriteFile(renamedBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got := resolveTreeDBBinaryPathWith(home, func() (string, error) { return renamedBin, nil }); got != renamedBin {
+			t.Fatalf("renamed executable command = %q, want %q", got, renamedBin)
+		}
+
+		// 1c. Test binaries (.test / .test.exe) are still rejected in favor of the fallback.
+		for _, testBinName := range []string{"treedb-repo-mcp.test", "treedb-repo-mcp.test.exe"} {
+			fakeTestBin := filepath.Join(optDir, testBinName)
+			if err := os.WriteFile(fakeTestBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if got := resolveTreeDBBinaryPathWith(home, func() (string, error) { return fakeTestBin, nil }); got != "~/.local/bin/treedb-repo-mcp" {
+				t.Fatalf("test binary %q command = %q, want ~/.local/bin/treedb-repo-mcp", testBinName, got)
+			}
+		}
+
+		// 2. Non-executable ~/.local/bin/treedb-repo-mcp is ignored -> still fallback (or renamed executable).
+		localBin := filepath.Join(home, ".local", "bin", "treedb-repo-mcp")
+		if err := os.MkdirAll(filepath.Dir(localBin), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(localBin, []byte("#!/bin/sh\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := piMCPEntry(home, "", "~/.config/treedb-mcp/repos.toml")["command"]; got != "~/.local/bin/treedb-repo-mcp" {
+			t.Fatalf("non-executable local bin command = %v, want ~/.local/bin/treedb-repo-mcp", got)
+		}
+		if got := resolveTreeDBBinaryPathWith(home, func() (string, error) { return renamedBin, nil }); got != renamedBin {
+			t.Fatalf("non-executable local bin should fall through to renamed executable = %q, want %q", got, renamedBin)
+		}
+
+		// 3. Executable ~/.local/bin/treedb-repo-mcp -> resolved absolute path (takes precedence over os.Executable).
+		if err := os.Chmod(localBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got := piMCPEntry(home, "", "~/.config/treedb-mcp/repos.toml")["command"]; got != localBin {
+			t.Fatalf("executable local bin command = %v, want %s", got, localBin)
+		}
+		if got := resolveTreeDBBinaryPathWith(home, func() (string, error) { return renamedBin, nil }); got != localBin {
+			t.Fatalf("executable local bin should beat renamed executable: got %q, want %q", got, localBin)
+		}
+
+		// 4. Executable on PATH takes precedence over ~/.local/bin/treedb-repo-mcp.
+		pathBinDir := t.TempDir()
+		pathBin := filepath.Join(pathBinDir, "treedb-repo-mcp")
+		if err := os.WriteFile(pathBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", pathBinDir)
+		if got := piMCPEntry(home, "", "~/.config/treedb-mcp/repos.toml")["command"]; got != pathBin {
+			t.Fatalf("PATH bin command = %v, want %s", got, pathBin)
+		}
+	})
+
+	t.Run("http_url_dry_run_flags_and_comma_list", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+
+		// Dry-run must not create any files.
+		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--dry-run"}); err != nil {
+			t.Fatalf("dry-run pi: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "mcp.json")); !os.IsNotExist(err) {
+			t.Fatalf("expected --dry-run not to create pi mcp.json")
+		}
+		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "AGENTS.md")); !os.IsNotExist(err) {
+			t.Fatalf("expected --dry-run not to create pi AGENTS.md")
+		}
+
+		// --no-directive --no-skills writes only mcp.json.
+		if err := runSetup([]string{"--client", "pi,cursor", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("runSetup --client pi,cursor --url: %v", err)
+		}
+		raw, err := os.ReadFile(filepath.Join(home, ".pi", "agent", "mcp.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		treedb := cfg["mcpServers"].(map[string]any)["treedb"].(map[string]any)
+		assertPiTreeDBEntryCommon(t, treedb)
+		if got := treedb["url"]; got != "http://192.168.0.185:7337/mcp" {
+			t.Fatalf("url = %v, want http://192.168.0.185:7337/mcp", got)
+		}
+		if _, hasCmd := treedb["command"]; hasCmd {
+			t.Fatalf("HTTP entry should omit command: %#v", treedb)
+		}
+		if _, hasArgs := treedb["args"]; hasArgs {
+			t.Fatalf("HTTP entry should omit args: %#v", treedb)
+		}
+		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "AGENTS.md")); !os.IsNotExist(err) {
+			t.Fatalf("expected --no-directive to skip Pi AGENTS.md")
+		}
+		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "skills")); !os.IsNotExist(err) {
+			t.Fatalf("expected --no-skills to skip Pi skills")
+		}
+		if _, err := os.Stat(filepath.Join(home, ".cursor", "mcp.json")); err != nil {
+			t.Fatalf("expected comma-separated cursor config to also be created: %v", err)
+		}
+
+		// Verify unsupported --client error lists pi.
+		_, err = resolveSetupClients(home, "bogus")
+		if err == nil || !strings.Contains(err.Error(), "pi") {
+			t.Fatalf("expected unsupported --client error mentioning pi, got %v", err)
+		}
+	})
+
+	t.Run("unreadable_existing_files_fail_closed", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("chmod 0200 read-permission check requires non-root POSIX environment")
+		}
+
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+
+		piDir := filepath.Join(home, ".pi", "agent")
+		if err := os.MkdirAll(piDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Unreadable mcp.json (0200) must fail closed without clobbering.
+		mcpPath := filepath.Join(piDir, "mcp.json")
+		const origMCP = `{"mcpServers":{"other":{"url":"http://keep.local"}}}`
+		if err := os.WriteFile(mcpPath, []byte(origMCP), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(mcpPath, 0o200); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(mcpPath, 0o600) })
+
+		if err := runSetup([]string{"--client", "pi", "--no-directive", "--no-skills"}); err == nil {
+			t.Fatalf("expected error on unreadable mcp.json")
+		}
+		if err := os.Chmod(mcpPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gotMCP, err := os.ReadFile(mcpPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotMCP) != origMCP {
+			t.Fatalf("unreadable mcp.json was clobbered! got: %s", string(gotMCP))
+		}
+
+		// 2. Unreadable AGENTS.md (0200) must fail closed without clobbering.
+		agentsPath := filepath.Join(piDir, "AGENTS.md")
+		const origAgents = "# Keep Me\nimportant local instructions\n"
+		if err := os.WriteFile(agentsPath, []byte(origAgents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(agentsPath, 0o200); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(agentsPath, 0o600) })
+
+		if err := runSetup([]string{"--client", "pi", "--no-skills"}); err == nil {
+			t.Fatalf("expected error on unreadable AGENTS.md")
+		}
+		if err := os.Chmod(agentsPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gotAgents, err := os.ReadFile(agentsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotAgents) != origAgents {
+			t.Fatalf("unreadable AGENTS.md was clobbered! got: %s", string(gotAgents))
+		}
+	})
+
+	t.Run("preserve_user_settings_and_auth_across_reruns_and_transport_switches", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+		t.Setenv("PATH", t.TempDir())
+
+		piDir := filepath.Join(home, ".pi", "agent")
+		if err := os.MkdirAll(piDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mcpPath := filepath.Join(piDir, "mcp.json")
+
+		readTreeDBEntry := func(t *testing.T) map[string]any {
+			t.Helper()
+			raw, err := os.ReadFile(mcpPath)
+			if err != nil {
+				t.Fatalf("read %s: %v", mcpPath, err)
+			}
+			var cfg map[string]any
+			if err := json.Unmarshal(raw, &cfg); err != nil {
+				t.Fatalf("unmarshal %s: %v", mcpPath, err)
+			}
+			return cfg["mcpServers"].(map[string]any)["treedb"].(map[string]any)
+		}
+
+		// 1. Seed existing HTTP treedb entry with auth headers, oauth, disabled state, timeout, custom key, and stale toolExposure.
+		initialHTTP := `{
+  "mcpServers": {
+    "treedb": {
+      "url": "http://192.168.0.185:7337/mcp",
+      "type": "http",
+      "enabled": false,
+      "timeout": 30000,
+      "customTag": "keep-me",
+      "headers": {
+        "Authorization": "Bearer secret-token"
+      },
+      "oauth": {
+        "clientId": "pi-client"
+      },
+      "auth": {
+        "type": "bearer"
+      }
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(initialHTTP), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Same HTTP URL rerun must preserve headers, oauth, auth, enabled=false, timeout, customTag AND populate default toolExposure.
+		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("same-URL rerun failed: %v", err)
+		}
+		entry := readTreeDBEntry(t)
+		assertPiTreeDBEntryCommon(t, entry)
+		if entry["url"] != "http://192.168.0.185:7337/mcp" {
+			t.Fatalf("url = %v, want http://192.168.0.185:7337/mcp", entry["url"])
+		}
+		if entry["enabled"] != false {
+			t.Fatalf("enabled = %v, want false preserved", entry["enabled"])
+		}
+		if entry["customTag"] != "keep-me" {
+			t.Fatalf("customTag = %v, want keep-me preserved", entry["customTag"])
+		}
+		if hdrs, ok := entry["headers"].(map[string]any); !ok || hdrs["Authorization"] != "Bearer secret-token" {
+			t.Fatalf("same-URL headers were not preserved: %#v", entry["headers"])
+		}
+		if oauth, ok := entry["oauth"].(map[string]any); !ok || oauth["clientId"] != "pi-client" {
+			t.Fatalf("same-URL oauth was not preserved: %#v", entry["oauth"])
+		}
+		if auth, ok := entry["auth"].(map[string]any); !ok || auth["type"] != "bearer" {
+			t.Fatalf("same-URL auth was not preserved: %#v", entry["auth"])
+		}
+
+		// 2. Different HTTP URL must strip all auth/credential keys while preserving enabled=false and custom non-auth keys.
+		if err := runSetup([]string{"--client", "pi", "--url", "http://other-host:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("different-URL rerun failed: %v", err)
+		}
+		entry2 := readTreeDBEntry(t)
+		assertPiTreeDBEntryCommon(t, entry2)
+		if entry2["url"] != "http://other-host:7337/mcp" {
+			t.Fatalf("url = %v, want http://other-host:7337/mcp", entry2["url"])
+		}
+		if entry2["enabled"] != false || entry2["customTag"] != "keep-me" {
+			t.Fatalf("non-auth user settings not preserved across URL change: %#v", entry2)
+		}
+		for _, authKey := range piHTTPAuthKeys {
+			if _, exists := entry2[authKey]; exists {
+				t.Fatalf("expected auth key %q stripped when changing HTTP endpoint, got %#v", authKey, entry2)
+			}
+		}
+
+		// 2b. Switching between encoded and literal path separators (e.g. /a%2Fb/mcp vs /a/b/mcp)
+		// must be treated as distinct endpoints and strip all auth keys while preserving enabled=false.
+		initialEncodedPath := `{
+  "mcpServers": {
+    "treedb": {
+      "url": "https://example.org/a%2Fb/mcp",
+      "enabled": false,
+      "customTag": "keep-encoded-check",
+      "headers": {
+        "Authorization": "Bearer encoded-secret"
+      },
+      "oauth": {
+        "clientId": "encoded-client"
+      },
+      "auth": {
+        "type": "bearer"
+      }
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(initialEncodedPath), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runSetup([]string{"--client", "pi", "--url", "https://example.org/a/b/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("encoded->literal path rerun failed: %v", err)
+		}
+		entry2b := readTreeDBEntry(t)
+		assertPiTreeDBEntryCommon(t, entry2b)
+		if entry2b["url"] != "https://example.org/a/b/mcp" {
+			t.Fatalf("url = %v, want https://example.org/a/b/mcp", entry2b["url"])
+		}
+		if entry2b["enabled"] != false || entry2b["customTag"] != "keep-encoded-check" {
+			t.Fatalf("non-auth settings not preserved on encoded->literal path change: %#v", entry2b)
+		}
+		for _, authKey := range piHTTPAuthKeys {
+			if _, exists := entry2b[authKey]; exists {
+				t.Fatalf("expected auth key %q stripped when path encoding differs, got %#v", authKey, entry2b)
+			}
+		}
+
+		// 2c. Non-ASCII Unicode hostname case-folding (e.g. i.example vs İ.example) must NOT
+		// treat distinct hostnames as equal — must strip all auth keys while preserving enabled=false.
+		initialUnicodeHost := `{
+  "mcpServers": {
+    "treedb": {
+      "url": "https://i.example/mcp",
+      "enabled": false,
+      "customTag": "keep-idn-check",
+      "headers": {
+        "Authorization": "Bearer idn-secret"
+      },
+      "oauth": {
+        "clientId": "idn-client"
+      },
+      "auth": {
+        "type": "bearer"
+      }
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(initialUnicodeHost), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runSetup([]string{"--client", "pi", "--url", "https://İ.example/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("unicode hostname rerun failed: %v", err)
+		}
+		entry2c := readTreeDBEntry(t)
+		assertPiTreeDBEntryCommon(t, entry2c)
+		if entry2c["url"] != "https://İ.example/mcp" {
+			t.Fatalf("url = %v, want https://İ.example/mcp", entry2c["url"])
+		}
+		if entry2c["enabled"] != false || entry2c["customTag"] != "keep-idn-check" {
+			t.Fatalf("non-auth settings not preserved on unicode hostname change: %#v", entry2c)
+		}
+		for _, authKey := range piHTTPAuthKeys {
+			if _, exists := entry2c[authKey]; exists {
+				t.Fatalf("expected auth key %q stripped for distinct unicode host İ.example, got %#v", authKey, entry2c)
+			}
+		}
+
+		// 2d. Migrating an existing entry with stale/non-canonical transport type ("sse", "HTTP", "streamable_http")
+		// to Streamable HTTP must strip "type" so Pi infers Streamable HTTP cleanly while preserving same-endpoint auth and user settings.
+		for _, staleType := range []string{"sse", "HTTP", "streamable_http"} {
+			initialTyped := `{
+  "mcpServers": {
+    "treedb": {
+      "url": "http://192.168.0.185:7337/mcp",
+      "type": "` + staleType + `",
+      "enabled": false,
+      "customTag": "keep-type-migration",
+      "headers": {
+        "Authorization": "Bearer sse-token"
+      }
+    }
+  }
+}`
+			if err := os.WriteFile(mcpPath, []byte(initialTyped), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+				t.Fatalf("type=%s -> HTTP migration failed: %v", staleType, err)
+			}
+			entry2d := readTreeDBEntry(t)
+			assertPiTreeDBEntryCommon(t, entry2d)
+			if _, hasType := entry2d["type"]; hasType {
+				t.Fatalf("expected stale type=%q stripped on Streamable HTTP setup, got %#v", staleType, entry2d)
+			}
+			if entry2d["enabled"] != false || entry2d["customTag"] != "keep-type-migration" {
+				t.Fatalf("user settings not preserved on type=%q migration: %#v", staleType, entry2d)
+			}
+			if hdrs, ok := entry2d["headers"].(map[string]any); !ok || hdrs["Authorization"] != "Bearer sse-token" {
+				t.Fatalf("same-URL headers not preserved on type=%q migration: %#v", staleType, entry2d["headers"])
+			}
+		}
+
+		// 3. Switching HTTP (with auth + type=http) -> stdio strips url, auth keys, and type=http, sets command/args, preserves enabled=false & customTag.
+		if err := os.WriteFile(mcpPath, []byte(initialHTTP), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runSetup([]string{"--client", "pi", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("HTTP->stdio switch failed: %v", err)
+		}
+		entry3 := readTreeDBEntry(t)
+		assertPiTreeDBEntryCommon(t, entry3)
+		if entry3["command"] != "~/.local/bin/treedb-repo-mcp" {
+			t.Fatalf("command = %v, want ~/.local/bin/treedb-repo-mcp", entry3["command"])
+		}
+		if entry3["enabled"] != false || entry3["customTag"] != "keep-me" {
+			t.Fatalf("non-auth user settings not preserved on HTTP->stdio: %#v", entry3)
+		}
+		for _, badKey := range append([]string{"url", "type"}, piHTTPAuthKeys...) {
+			if _, exists := entry3[badKey]; exists {
+				t.Fatalf("expected HTTP key %q stripped on HTTP->stdio switch, got %#v", badKey, entry3)
+			}
+		}
+
+		// 4. Switching stdio (with cwd, env, type=stdio) -> HTTP strips command/args/cwd/env/type=stdio, sets url, preserves enabled=false & customTag.
+		initialStdio := `{
+  "mcpServers": {
+    "treedb": {
+      "command": "/usr/local/bin/treedb-repo-mcp",
+      "args": ["mcp"],
+      "cwd": "/tmp/work",
+      "env": {"FOO": "bar"},
+      "type": "stdio",
+      "enabled": false,
+      "customTag": "keep-stdio-meta"
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(initialStdio), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("stdio->HTTP switch failed: %v", err)
+		}
+		entry4 := readTreeDBEntry(t)
+		assertPiTreeDBEntryCommon(t, entry4)
+		if entry4["url"] != "http://192.168.0.185:7337/mcp" {
+			t.Fatalf("url = %v, want http://192.168.0.185:7337/mcp", entry4["url"])
+		}
+		if entry4["enabled"] != false || entry4["customTag"] != "keep-stdio-meta" {
+			t.Fatalf("user settings not preserved on stdio->HTTP: %#v", entry4)
+		}
+		for _, badKey := range append([]string{"type"}, piStdioTransportKeys...) {
+			if _, exists := entry4[badKey]; exists {
+				t.Fatalf("expected stdio key %q stripped on stdio->HTTP switch, got %#v", badKey, entry4)
+			}
+		}
+	})
+
+	t.Run("preserve_hidden_tool_and_hidden_server_restrictions", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+		t.Setenv("PATH", t.TempDir())
+
+		piDir := filepath.Join(home, ".pi", "agent")
+		if err := os.MkdirAll(piDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mcpPath := filepath.Join(piDir, "mcp.json")
+
+		readTreeDBEntry := func(t *testing.T) map[string]any {
+			t.Helper()
+			raw, err := os.ReadFile(mcpPath)
+			if err != nil {
+				t.Fatalf("read %s: %v", mcpPath, err)
+			}
+			var cfg map[string]any
+			if err := json.Unmarshal(raw, &cfg); err != nil {
+				t.Fatalf("unmarshal %s: %v", mcpPath, err)
+			}
+			return cfg["mcpServers"].(map[string]any)["treedb"].(map[string]any)
+		}
+
+		// 1. Explicit hidden tool + wildcard hidden rule ("memory_*") must be preserved
+		//    and must block auto-exposing matching default tools (memory_pack), while
+		//    still adding non-hidden default hot tools (e.g. search_code).
+		hiddenToolsCfg := `{
+  "mcpServers": {
+    "treedb": {
+      "url": "http://192.168.0.185:7337/mcp",
+      "exposure": "codemode",
+      "toolExposure": {
+        "memory_invalidate": "hidden",
+        "memory_*": "hidden"
+      }
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(hiddenToolsCfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("rerun with hidden tools failed: %v", err)
+		}
+		entry1 := readTreeDBEntry(t)
+		if entry1["exposure"] != "codemode" {
+			t.Fatalf("exposure = %v, want codemode", entry1["exposure"])
+		}
+		te1, ok := entry1["toolExposure"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected toolExposure map, got %T", entry1["toolExposure"])
+		}
+		if te1["memory_invalidate"] != "hidden" || te1["memory_*"] != "hidden" {
+			t.Fatalf("hidden tool restrictions lost: %#v", te1)
+		}
+		if _, leaked := te1["memory_pack"]; leaked {
+			t.Fatalf("wildcard memory_* hidden rule should block adding memory_pack=direct, got %#v", te1)
+		}
+		for _, wantTool := range []string{"batch_query", "find_symbol", "search_code", "code_graph"} {
+			if te1[wantTool] != "direct" {
+				t.Fatalf("expected non-hidden default tool %q=direct, got %#v", wantTool, te1)
+			}
+		}
+
+		// 2. Wildcard "*": "hidden" blocks all default hot tool promotions.
+		wildcardAllHidden := `{
+  "mcpServers": {
+    "treedb": {
+      "url": "http://192.168.0.185:7337/mcp",
+      "toolExposure": {
+        "*": "hidden",
+        "search_code": "direct"
+      }
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(wildcardAllHidden), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("rerun with wildcard * hidden failed: %v", err)
+		}
+		entry2 := readTreeDBEntry(t)
+		te2 := entry2["toolExposure"].(map[string]any)
+		if len(te2) != 2 || te2["*"] != "hidden" || te2["search_code"] != "direct" {
+			t.Fatalf("expected wildcard * hidden allowlist preserved verbatim, got %#v", te2)
+		}
+
+		// 3. Server configured with exposure="hidden" and explicit allowlist must keep
+		//    exposure="hidden" and NOT auto-expose any other default hot tools.
+		hiddenServerCfg := `{
+  "mcpServers": {
+    "treedb": {
+      "url": "http://192.168.0.185:7337/mcp",
+      "exposure": "hidden",
+      "toolExposure": {
+        "search_code": "direct"
+      }
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(hiddenServerCfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("rerun with hidden server failed: %v", err)
+		}
+		entry3 := readTreeDBEntry(t)
+		if entry3["exposure"] != "hidden" {
+			t.Fatalf("expected exposure=hidden preserved, got %v", entry3["exposure"])
+		}
+		te3, ok := entry3["toolExposure"].(map[string]any)
+		if !ok || len(te3) != 1 || te3["search_code"] != "direct" {
+			t.Fatalf("expected hidden server allowlist preserved without adding defaults, got %#v", entry3["toolExposure"])
+		}
+	})
+
+	t.Run("preserve_tool_exposure_pattern_order_for_treedb_and_unrelated_servers", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+		t.Setenv("PATH", t.TempDir())
+
+		piDir := filepath.Join(home, ".pi", "agent")
+		if err := os.MkdirAll(piDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mcpPath := filepath.Join(piDir, "mcp.json")
+
+		// Both servers have overlapping wildcard rules where first-match wins:
+		// "*" sorts alphabetically before "memory_*" and "delete_*", so map-based
+		// serialization would invert semantics.
+		orderedCfg := `{
+  "mcpServers": {
+    "other": {
+      "url": "http://other.local/mcp",
+      "toolExposure": {
+        "delete_*": "hidden",
+        "*": "direct"
+      }
+    },
+    "treedb": {
+      "url": "http://192.168.0.185:7337/mcp",
+      "exposure": "codemode",
+      "toolExposure": {
+        "memory_*": "hidden",
+        "*": "codemode"
+      }
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(orderedCfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("setup rerun with ordered toolExposure failed: %v", err)
+		}
+
+		raw, err := os.ReadFile(mcpPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Parse into orderedJSONObject to verify exact key order on BOTH servers.
+		doc, err := decodeOrderedJSONObject(raw)
+		if err != nil {
+			t.Fatalf("decodeOrderedJSONObject: %v\n%s", err, string(raw))
+		}
+		serversRaw, _ := doc.get("mcpServers")
+		servers := serversRaw.(*orderedJSONObject)
+
+		otherRaw, _ := servers.get("other")
+		otherTE := func() *orderedJSONObject {
+			v, _ := otherRaw.(*orderedJSONObject).get("toolExposure")
+			return v.(*orderedJSONObject)
+		}()
+		if len(otherTE.fields) != 2 ||
+			otherTE.fields[0].Key != "delete_*" || otherTE.fields[0].Value != "hidden" ||
+			otherTE.fields[1].Key != "*" || otherTE.fields[1].Value != "direct" {
+			t.Fatalf("unrelated server toolExposure order/contents corrupted: %#v\nraw:\n%s", otherTE.fields, string(raw))
+		}
+
+		treedbRaw, _ := servers.get("treedb")
+		treedbTE := func() *orderedJSONObject {
+			v, _ := treedbRaw.(*orderedJSONObject).get("toolExposure")
+			return v.(*orderedJSONObject)
+		}()
+		if len(treedbTE.fields) != 2 ||
+			treedbTE.fields[0].Key != "memory_*" || treedbTE.fields[0].Value != "hidden" ||
+			treedbTE.fields[1].Key != "*" || treedbTE.fields[1].Value != "codemode" {
+			t.Fatalf("treedb toolExposure order/contents corrupted (expected no defaults overriding *): %#v\nraw:\n%s", treedbTE.fields, string(raw))
+		}
+
+		// Also verify raw JSON text ordering directly (independent of decodeOrderedJSONObject).
+		rawStr := string(raw)
+		idxDelete := strings.Index(rawStr, `"delete_*"`)
+		idxOtherStar := strings.Index(rawStr[idxDelete:], `"*"`)
+		if idxDelete < 0 || idxOtherStar < 0 {
+			t.Fatalf("expected delete_* before * in raw mcp.json:\n%s", rawStr)
+		}
+		idxMem := strings.Index(rawStr, `"memory_*"`)
+		idxTreedbStar := strings.Index(rawStr[idxMem:], `"*"`)
+		if idxMem < 0 || idxTreedbStar < 0 {
+			t.Fatalf("expected memory_* before * in raw mcp.json:\n%s", rawStr)
+		}
+	})
+
+	t.Run("strip_url_credentials_query_and_fragment_from_agents_md", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+		t.Setenv("PATH", t.TempDir())
+
+		const fullURL = "https://alice:s3cr3t@example.org:7337/mcp?token=topsecret#frag"
+		if err := runSetup([]string{"--client", "pi", "--url", fullURL, "--no-skills"}); err != nil {
+			t.Fatalf("runSetup with credentialed URL failed: %v", err)
+		}
+
+		// mcp.json retains the complete URL verbatim.
+		rawMCP, err := os.ReadFile(filepath.Join(home, ".pi", "agent", "mcp.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal(rawMCP, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		treedb := cfg["mcpServers"].(map[string]any)["treedb"].(map[string]any)
+		if treedb["url"] != fullURL {
+			t.Fatalf("mcp.json url = %v, want %q", treedb["url"], fullURL)
+		}
+
+		// AGENTS.md must contain only the sanitized URL and NEVER leak userinfo, query, or fragment.
+		agentsRaw, err := os.ReadFile(filepath.Join(home, ".pi", "agent", "AGENTS.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		agentsStr := string(agentsRaw)
+		if !strings.Contains(agentsStr, "https://example.org:7337/mcp") {
+			t.Fatalf("AGENTS.md missing sanitized URL https://example.org:7337/mcp:\n%s", agentsStr)
+		}
+		for _, secret := range []string{"alice", "s3cr3t", "token=topsecret", "frag"} {
+			if strings.Contains(agentsStr, secret) {
+				t.Fatalf("AGENTS.md leaked %q from --url:\n%s", secret, agentsStr)
+			}
+		}
+	})
 }

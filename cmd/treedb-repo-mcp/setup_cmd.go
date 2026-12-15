@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/buger/jsonparser"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/skills"
@@ -23,12 +27,30 @@ func buildSetupDirective(httpURL string) string {
 	return buildIDEDirective("", httpURL)
 }
 
+func sanitizeDirectiveURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
 func buildIDEDirective(client, httpURL string) string {
 	endpointNote := "the local `treedb` MCP server"
-	if strings.TrimSpace(httpURL) != "" {
-		endpointNote = fmt.Sprintf("the `treedb` MCP server (`%s`)", strings.TrimSpace(httpURL))
+	if safeURL := sanitizeDirectiveURL(httpURL); safeURL != "" {
+		endpointNote = fmt.Sprintf("the `treedb` MCP server (`%s`)", safeURL)
 	}
 	agentIDExamples := "`agy-wave5-coordinator`, `codex-es-compat`, `claude-dashboard-ui`, `cursor-vlog-gc`"
+	piCodemodeTip := ""
 	switch strings.ToLower(strings.TrimSpace(client)) {
 	case "cursor":
 		agentIDExamples = "`cursor-<repo-or-feature>` (e.g. `cursor-vlog-gc`)"
@@ -36,6 +58,9 @@ func buildIDEDirective(client, httpURL string) string {
 		agentIDExamples = "`claude-<repo-or-feature>` (e.g. `claude-dashboard-ui`)"
 	case "codex":
 		agentIDExamples = "`codex-<repo-or-feature>` (e.g. `codex-es-compat`)"
+	case "pi":
+		agentIDExamples = "`pi-<repo-or-feature>` (e.g. `pi-treedb-setup`)"
+		piCodemodeTip = "- **Pi `codemode` tip:** Call hot tools (`batch_query`, `find_symbol`, `search_code`, `code_graph`, `memory_pack`) directly; in `codemode` snippets use top-level `await` and parse MCP JSON text with `JSON.parse(r.content[0].text)`.\n"
 	}
 	return setupDirectiveStart + "\n" +
 		setupDirectiveHeader + "\n\n" +
@@ -46,6 +71,7 @@ func buildIDEDirective(client, httpURL string) string {
 		"- Use embedded Agentic Memory the right way: call `memory_pack` at task start, `memory_retain` (with `linked_paths`/`linked_symbols`) for timeless repo invariants/decisions (verify `[STALE CODE]` warnings against `HEAD`), and scope active bug/incident handoffs (`memory_handoff` → `memory_pack`) to the current branch or `namespace=\"incident:<id>\"` when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents).\n" +
 		"- **Peer Overlap Handshake & Live Presence (mandatory at task start):** Always use a distinct, descriptive `agent_id` (" + agentIDExamples + " — never generic `agent`, `claude`, or `codex`). Call `agent_activity(limit=20)` first and inspect active peers' descriptions and owned paths; if any peer might overlap on repo, files, or roadmap, send a direct `agent_message` asking for (a) non-overlap confirmation and (b) quick feedback on your tentative plan before editing. Call `register_turn(status=\"working\", summary=\"Goal: ... | Repos: ... | Owned Paths: ... | Non-Overlap: ...\")` once at task start (and `status=\"done\"|\"idle\"|\"blocked\"|\"failed\"` at task end) so `/dashboard` renders your structured plan cleanly; use optional `agent_lease` (`acquire`/`heartbeat`/`release`/`override`) for shared-file claims.\n" +
 		"- **Hardware Compute Leasing & Trace Search:** Before heavy builds, `-race` tests, or benchmarks, call `compute_lease(action=\"acquire\", agent_id=<id>, auto_pick=true, workload=\"go-test-race\"|\"go-build\"|\"bench\", repo=<owner/repo>, reason=...)`, run on the assigned host with `recommended_go_p`, and call `compute_lease(action=\"release\", lease_id=...)` when done. Use `search_traces(q=...)` and `get_trace(trace_id=..., op_name=\"chat\", tail=5)` to inspect peer agent sessions without blowing up context. When defining/spawning subagents, enable MCP tool access (`EnableMCPTools=true`) and pass their assigned remote host or `treedb` MCP instructions explicitly.\n" +
+		piCodemodeTip +
 		setupDirectiveEnd + "\n"
 }
 
@@ -77,7 +103,7 @@ func emitIDETemplates(dir, httpURL string, dryRun bool) error {
 
 func runSetup(args []string) error {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
-	clientSel := fs.String("client", "auto", "Target client(s): auto, all, antigravity, codex, claude, cursor (comma-separated allowed)")
+	clientSel := fs.String("client", "auto", "Target client(s): auto, all, antigravity, codex, claude, cursor, pi (comma-separated allowed)")
 	httpURL := fs.String("url", "", "Optional Streamable HTTP MCP URL (e.g. http://192.168.0.185:7337/mcp); omit for local stdio auto-start")
 	cfgPath := fs.String("config", "~/.config/treedb-mcp/repos.toml", "Multi-repo registry path passed to stdio `treedb-repo-mcp mcp --config`")
 	noDirective := fs.Bool("no-directive", false, "Skip adding the TreeDB MCP directive to GEMINI.md / AGENTS.md / CLAUDE.md / Cursor rules")
@@ -210,6 +236,23 @@ func runSetup(args []string) error {
 					return err
 				}
 			}
+		case "pi":
+			piDir := resolvePiAgentDir(home)
+			p := filepath.Join(piDir, "mcp.json")
+			entry := piMCPEntryOrdered(home, url, regArg)
+			if err := upsertOrderedJSONMCPServer(p, "treedb", entry, mergePiMCPServerEntry, *dryRun); err != nil {
+				return err
+			}
+			if !*noDirective {
+				if err := ensureDirectiveFile(filepath.Join(piDir, "AGENTS.md"), buildIDEDirective("pi", sanitizeDirectiveURL(url)), *dryRun); err != nil {
+					return err
+				}
+			}
+			if !*noSkills {
+				if err := installBundledSkills(filepath.Join(piDir, "skills"), *forceSkills, *dryRun); err != nil {
+					return err
+				}
+			}
 		}
 	}
 
@@ -243,13 +286,16 @@ func resolveSetupClients(home, raw string) ([]string, error) {
 		if pathExists(filepath.Join(home, ".cursor")) {
 			detected = append(detected, "cursor")
 		}
+		if pathExists(resolvePiAgentDir(home)) || pathExists(filepath.Join(home, ".pi")) {
+			detected = append(detected, "pi")
+		}
 		if len(detected) == 0 {
 			detected = []string{"antigravity"}
 		}
 		return detected, nil
 	}
 	if sel == "all" {
-		return []string{"antigravity", "codex", "claude", "cursor"}, nil
+		return []string{"antigravity", "codex", "claude", "cursor", "pi"}, nil
 	}
 	seen := map[string]bool{}
 	var out []string
@@ -259,13 +305,13 @@ func resolveSetupClients(home, raw string) ([]string, error) {
 			c = "antigravity"
 		}
 		switch c {
-		case "antigravity", "codex", "claude", "cursor":
+		case "antigravity", "codex", "claude", "cursor", "pi":
 			if !seen[c] {
 				seen[c] = true
 				out = append(out, c)
 			}
 		default:
-			return nil, fmt.Errorf("unsupported --client %q (want auto, all, antigravity, codex, claude, cursor)", tok)
+			return nil, fmt.Errorf("unsupported --client %q (want auto, all, antigravity, codex, claude, cursor, pi)", tok)
 		}
 	}
 	if len(out) == 0 {
@@ -274,9 +320,467 @@ func resolveSetupClients(home, raw string) ([]string, error) {
 	return out, nil
 }
 
+func resolvePiAgentDir(home string) string {
+	if raw := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); raw != "" {
+		return config.ExpandHomePath(raw)
+	}
+	return filepath.Join(home, ".pi", "agent")
+}
+
 func pathExists(p string) bool {
 	_, err := os.Stat(p)
 	return err == nil
+}
+
+func isExecutableFile(p string) bool {
+	fi, err := os.Stat(p)
+	if err != nil || fi.IsDir() {
+		return false
+	}
+	return fi.Mode().Perm()&0o111 != 0
+}
+
+func isGoTestBinary(exe string) bool {
+	base := strings.ToLower(filepath.Base(exe))
+	return strings.HasSuffix(base, ".test") || strings.HasSuffix(base, ".test.exe")
+}
+
+func resolveTreeDBBinaryPath(home string) string {
+	return resolveTreeDBBinaryPathWith(home, os.Executable)
+}
+
+func resolveTreeDBBinaryPathWith(home string, execFn func() (string, error)) string {
+	if lp, err := exec.LookPath("treedb-repo-mcp"); err == nil && lp != "" {
+		if abs, err := filepath.Abs(lp); err == nil {
+			return abs
+		}
+		return lp
+	}
+	if home != "" {
+		localBin := filepath.Join(home, ".local", "bin", "treedb-repo-mcp")
+		if isExecutableFile(localBin) {
+			return localBin
+		}
+	}
+	if execFn != nil {
+		if exe, err := execFn(); err == nil && exe != "" && !isGoTestBinary(exe) && isExecutableFile(exe) {
+			if abs, err := filepath.Abs(exe); err == nil {
+				return abs
+			}
+			return exe
+		}
+	}
+	return "~/.local/bin/treedb-repo-mcp"
+}
+
+var piDefaultDirectTools = []string{
+	"batch_query",
+	"find_symbol",
+	"search_code",
+	"code_graph",
+	"memory_pack",
+}
+
+const piServerDescription = "TreeDB commit-exact code search, AST call graph, PR review, scoped memory, traces, and multi-agent coordination."
+
+func piMCPEntry(home, httpURL, cfgPath string) map[string]any {
+	te := make(map[string]string, len(piDefaultDirectTools))
+	for _, tool := range piDefaultDirectTools {
+		te[tool] = "direct"
+	}
+	entry := map[string]any{
+		"exposure":     "codemode",
+		"description":  piServerDescription,
+		"toolExposure": te,
+	}
+	if u := strings.TrimSpace(httpURL); u != "" {
+		entry["url"] = u
+		return entry
+	}
+	entry["command"] = resolveTreeDBBinaryPath(home)
+	entry["args"] = []string{"mcp", "--config", cfgPath}
+	return entry
+}
+
+func piMCPEntryOrdered(home, httpURL, cfgPath string) *orderedJSONObject {
+	entry := &orderedJSONObject{}
+	if u := strings.TrimSpace(httpURL); u != "" {
+		entry.set("url", u)
+	} else {
+		entry.set("command", resolveTreeDBBinaryPath(home))
+		entry.set("args", []string{"mcp", "--config", cfgPath})
+	}
+	entry.set("exposure", "codemode")
+	entry.set("description", piServerDescription)
+	te := &orderedJSONObject{}
+	for _, tool := range piDefaultDirectTools {
+		te.set(tool, "direct")
+	}
+	entry.set("toolExposure", te)
+	return entry
+}
+
+type orderedJSONField struct {
+	Key   string
+	Value any
+}
+
+type orderedJSONObject struct {
+	fields []orderedJSONField
+}
+
+func (o *orderedJSONObject) clone() *orderedJSONObject {
+	if o == nil {
+		return &orderedJSONObject{}
+	}
+	cp := make([]orderedJSONField, len(o.fields))
+	copy(cp, o.fields)
+	return &orderedJSONObject{fields: cp}
+}
+
+func (o *orderedJSONObject) get(key string) (any, bool) {
+	if o == nil {
+		return nil, false
+	}
+	for _, f := range o.fields {
+		if f.Key == key {
+			return f.Value, true
+		}
+	}
+	return nil, false
+}
+
+func (o *orderedJSONObject) set(key string, val any) {
+	for i := range o.fields {
+		if o.fields[i].Key == key {
+			o.fields[i].Value = val
+			return
+		}
+	}
+	o.fields = append(o.fields, orderedJSONField{Key: key, Value: val})
+}
+
+func (o *orderedJSONObject) delete(key string) {
+	for i := 0; i < len(o.fields); {
+		if o.fields[i].Key == key {
+			o.fields = append(o.fields[:i], o.fields[i+1:]...)
+			continue
+		}
+		i++
+	}
+}
+
+func (o *orderedJSONObject) MarshalJSON() ([]byte, error) {
+	if o == nil {
+		return []byte("null"), nil
+	}
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, f := range o.fields {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		kBytes, err := jsoncodec.Marshal(f.Key)
+		if err != nil {
+			return nil, err
+		}
+		vBytes, err := jsoncodec.Marshal(f.Value)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(kBytes)
+		buf.WriteByte(':')
+		buf.Write(vBytes)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
+}
+
+func decodeOrderedJSONObject(data []byte) (*orderedJSONObject, error) {
+	trimmed := bytes.TrimSpace(data)
+	if !jsoncodec.Valid(trimmed) {
+		return nil, jsoncodec.ErrInvalidJSON
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return &orderedJSONObject{}, nil
+	}
+	return parseOrderedJSONObject(trimmed)
+}
+
+func parseOrderedJSONObject(data []byte) (*orderedJSONObject, error) {
+	obj := &orderedJSONObject{}
+	var scratch []byte
+	err := jsoncodec.DecodeObject(data, func(key, value []byte, dt jsonparser.ValueType) error {
+		v, err := parseOrderedJSONValue(value, dt, &scratch)
+		if err != nil {
+			return err
+		}
+		obj.set(string(key), v)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
+func parseOrderedJSONValue(value []byte, dt jsonparser.ValueType, scratch *[]byte) (any, error) {
+	switch dt {
+	case jsonparser.Object:
+		return parseOrderedJSONObject(value)
+	case jsonparser.Array:
+		out := make([]any, 0)
+		err := jsoncodec.DecodeArray(value, func(elem []byte, elemType jsonparser.ValueType) error {
+			v, err := parseOrderedJSONValue(elem, elemType, scratch)
+			if err != nil {
+				return err
+			}
+			out = append(out, v)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return out, nil
+	case jsonparser.String:
+		return jsoncodec.String(value, dt, scratch)
+	case jsonparser.Boolean:
+		return jsoncodec.Bool(value, dt)
+	case jsonparser.Null:
+		return nil, nil
+	case jsonparser.Number:
+		return jsoncodec.RawValue(value, dt), nil
+	default:
+		return nil, fmt.Errorf("%w: unexpected JSON type %s", jsoncodec.ErrInvalidJSON, dt)
+	}
+}
+
+var piHTTPAuthKeys = []string{
+	"headers",
+	"auth",
+	"oauth",
+	"authProvider",
+	"oauthClient",
+	"bearerToken",
+	"token",
+}
+
+var piStdioTransportKeys = []string{
+	"command",
+	"args",
+	"cwd",
+	"env",
+}
+
+func asciiLowerHost(host string) (string, bool) {
+	b := make([]byte, len(host))
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c >= 0x80 {
+			return host, false
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return string(b), true
+}
+
+func sameMCPHTTPURL(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil || ua.Scheme == "" || ub.Scheme == "" || ua.Host == "" || ub.Host == "" {
+		return a == b
+	}
+	schemeA := strings.ToLower(ua.Scheme)
+	schemeB := strings.ToLower(ub.Scheme)
+	if schemeA != schemeB {
+		return false
+	}
+	normPort := func(scheme, port string) string {
+		if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+			return ""
+		}
+		return port
+	}
+	hostA, asciiA := asciiLowerHost(ua.Hostname())
+	hostB, asciiB := asciiLowerHost(ub.Hostname())
+	if !asciiA || !asciiB {
+		if ua.Hostname() != ub.Hostname() {
+			return false
+		}
+	} else if hostA != hostB {
+		return false
+	}
+	if normPort(schemeA, ua.Port()) != normPort(schemeB, ub.Port()) {
+		return false
+	}
+	return ua.User.String() == ub.User.String() && ua.EscapedPath() == ub.EscapedPath() && ua.RawQuery == ub.RawQuery
+}
+
+func isPiHiddenValue(v any) bool {
+	s, ok := v.(string)
+	return ok && strings.EqualFold(strings.TrimSpace(s), "hidden")
+}
+
+func matchesPiToolPattern(pattern, name string) bool {
+	if pattern == "*" {
+		return true
+	}
+	if !strings.Contains(pattern, "*") {
+		return pattern == name
+	}
+	pi, ni := 0, 0
+	starIdx, matchIdx := -1, 0
+	for ni < len(name) {
+		if pi < len(pattern) && pattern[pi] == name[ni] {
+			pi++
+			ni++
+		} else if pi < len(pattern) && pattern[pi] == '*' {
+			starIdx = pi
+			matchIdx = ni
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			ni = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == len(pattern)
+}
+
+func mergePiToolExposure(existing, desired *orderedJSONObject) *orderedJSONObject {
+	out := existing.clone()
+	if desired == nil {
+		return out
+	}
+	for _, df := range desired.fields {
+		matched := false
+		for _, ef := range out.fields {
+			if matchesPiToolPattern(ef.Key, df.Key) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			out.set(df.Key, df.Value)
+		}
+	}
+	return out
+}
+
+func mergePiMCPServerEntry(existing, desired *orderedJSONObject) *orderedJSONObject {
+	merged := existing.clone()
+	if desired == nil {
+		return merged
+	}
+
+	desiredURLRaw, _ := desired.get("url")
+	desiredURL, _ := desiredURLRaw.(string)
+	desiredURL = strings.TrimSpace(desiredURL)
+	if desiredURL != "" {
+		for _, k := range piStdioTransportKeys {
+			merged.delete(k)
+		}
+		merged.delete("type")
+		existingURLRaw, _ := existing.get("url")
+		existingURL, _ := existingURLRaw.(string)
+		if !sameMCPHTTPURL(existingURL, desiredURL) {
+			for _, k := range piHTTPAuthKeys {
+				merged.delete(k)
+			}
+		}
+	} else {
+		merged.delete("url")
+		merged.delete("type")
+		for _, k := range piHTTPAuthKeys {
+			merged.delete(k)
+		}
+	}
+
+	existingExposure, _ := existing.get("exposure")
+	existingHidden := isPiHiddenValue(existingExposure)
+	for _, f := range desired.fields {
+		if f.Key == "exposure" && existingHidden {
+			continue
+		}
+		if f.Key == "toolExposure" {
+			if existingHidden {
+				continue
+			}
+			var existingTE *orderedJSONObject
+			if rawTE, ok := existing.get("toolExposure"); ok {
+				existingTE, _ = rawTE.(*orderedJSONObject)
+			}
+			desiredTE, _ := f.Value.(*orderedJSONObject)
+			merged.set(f.Key, mergePiToolExposure(existingTE, desiredTE))
+			continue
+		}
+		merged.set(f.Key, f.Value)
+	}
+	return merged
+}
+
+func upsertOrderedJSONMCPServer(path, serverName string, desired *orderedJSONObject, mergeFn func(existing, desired *orderedJSONObject) *orderedJSONObject, dryRun bool) error {
+	if dryRun {
+		fmt.Printf("[dry-run] upsert mcpServers.%s in %s\n", serverName, path)
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	root := &orderedJSONObject{}
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		parsed, err := decodeOrderedJSONObject(raw)
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", path, err)
+		}
+		if parsed != nil {
+			root = parsed
+		}
+	}
+	var servers *orderedJSONObject
+	if existingServers, ok := root.get("mcpServers"); ok {
+		servers, _ = existingServers.(*orderedJSONObject)
+	}
+	if servers == nil {
+		servers = &orderedJSONObject{}
+		root.set("mcpServers", servers)
+	}
+	if mergeFn != nil {
+		var existing *orderedJSONObject
+		if prev, ok := servers.get(serverName); ok {
+			existing, _ = prev.(*orderedJSONObject)
+		}
+		servers.set(serverName, mergeFn(existing, desired))
+	} else {
+		servers.set(serverName, desired)
+	}
+	out, err := jsoncodec.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	out = append(out, '\n')
+	if err := os.WriteFile(path, out, 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("  updated %s (mcpServers.%s)\n", path, serverName)
+	return nil
 }
 
 func jsonMCPEntry(httpURL, cfgPath string, claudeHTTPType bool) map[string]any {
@@ -302,7 +806,11 @@ func upsertJSONMCPServer(path, serverName string, entry map[string]any, dryRun b
 		return err
 	}
 	root := map[string]any{}
-	if raw, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if err == nil && len(strings.TrimSpace(string(raw))) > 0 {
 		parsed, err := jsoncodec.DecodeMap(raw)
 		if err != nil {
 			return fmt.Errorf("parse %s: %w", path, err)
@@ -338,7 +846,11 @@ func upsertCodexTOMLMCP(path, httpURL, cfgPath string, dryRun bool) error {
 		return err
 	}
 	existing := ""
-	if raw, err := os.ReadFile(path); err == nil {
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if err == nil {
 		existing = string(raw)
 	}
 	var block string
@@ -399,7 +911,11 @@ func installBundledSkills(skillsDir string, force, dryRun bool) error {
 	for _, name := range names {
 		dst := filepath.Join(skillsDir, name, "SKILL.md")
 		content := bundled[name]
-		if existing, err := os.ReadFile(dst); err == nil {
+		existing, err := os.ReadFile(dst)
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("read %s: %w", dst, err)
+		}
+		if err == nil {
 			if !force && !strings.Contains(string(existing), skills.ManagedSkillMarker) {
 				if dryRun {
 					fmt.Printf("[dry-run] preserve custom skill %s (pass --force-skills to overwrite)\n", dst)
@@ -433,7 +949,11 @@ func ensureCursorRuleFile(path, directive string, dryRun bool) error {
 }
 
 func ensureCursorRuleContent(path, content string, dryRun bool) error {
-	if existing, err := os.ReadFile(path); err == nil && string(existing) == content {
+	existing, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if err == nil && string(existing) == content {
 		return nil
 	}
 	if dryRun {
@@ -452,7 +972,11 @@ func ensureCursorRuleContent(path, content string, dryRun bool) error {
 
 func ensureDirectiveFile(path, directive string, dryRun bool) error {
 	existing := ""
-	if raw, err := os.ReadFile(path); err == nil {
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if err == nil {
 		existing = string(raw)
 	}
 	// Preserve custom multi-repo fleet directives verbatim.
@@ -1052,7 +1576,11 @@ func validateCodexTOML(raw string) error {
 
 func upsertCodexTOMLOTLP(path, otlpBase string, logPrompts, dryRun bool) error {
 	existing := ""
-	if raw, err := os.ReadFile(path); err == nil {
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if err == nil {
 		existing = string(raw)
 	} else if !os.IsNotExist(err) {
 		return err

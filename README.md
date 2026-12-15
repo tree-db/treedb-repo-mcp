@@ -38,12 +38,13 @@ Paste into Claude Code, Codex, Cursor, or Pi to install and configure `treedb-re
 Follow https://treedb.dev/llms.txt to install and configure treedb-repo-mcp for this workspace.
 ```
 
-### Pi Coding Agent Extension (`@snissn/pi-treedb`)
+### Pi Coding Agent (`setup --client pi` & `@snissn/pi-treedb`)
 
-Adds workspace-scoped auto-`HEAD` commit pinning, prompt-cache-safe first-turn `<treedb_memories>` recall with `[STALE CODE]` badges, `/treedb-stats`, and `pi-otel` OpenTelemetry spans:
+Configure `~/.pi/agent/mcp.json` (with hybrid `codemode` + `toolExposure` promoting `batch_query`, `find_symbol`, `search_code`, `code_graph`, and `memory_pack` to `"direct"`), bundled skills (`~/.pi/agent/skills/`), and `~/.pi/agent/AGENTS.md` in one command — then optionally install `@snissn/pi-treedb` for workspace-scoped auto-`HEAD` commit pinning, prompt-cache-safe first-turn `<treedb_memories>` recall with `[STALE CODE]` badges, `/treedb-stats` / `/treedb-status` / `/treedb-refresh`, and `pi-otel` OpenTelemetry spans (`0.2.0` defaults to local stdio and requires `--treedb-url` or `TREEDB_MCP_URL` for shared HTTP daemons; native `mcp.json` reuse, live SSE coordination push, and `/treedb-inbox` + `/treedb-peers` arrive with `@snissn/pi-treedb` `0.3.0`, tracked in [#495](https://github.com/tree-db/treedb-repo-mcp/issues/495)):
 
 ```sh
-pi install npm:@snissn/pi-treedb
+treedb-repo-mcp setup --client pi                              # or add --url http://127.0.0.1:7337/mcp
+pi install npm:@snissn/pi-treedb                               # in 0.2.0, pass --treedb-url or TREEDB_MCP_URL for a shared HTTP daemon
 ```
 
 ### Build from Source (Go 1.26+)
@@ -185,7 +186,7 @@ Supported embedding environment variables (matching `--embed-*` flags): `TREEDB_
 
 ## Connecting MCP Clients
 
-See **[`docs/clients.md`](docs/clients.md)** for full setup snippets across **Claude Code**, **OpenAI Codex**, **Cursor**, **Pi (`@snissn/pi-treedb`)**, and shared Streamable HTTP daemons, plus [`server.json`](server.json) for Official MCP Registry metadata and [`scripts/demo.sh`](scripts/demo.sh) for a zero-network local walkthrough.
+See **[`docs/clients.md`](docs/clients.md)** for full setup snippets across **Claude Code**, **OpenAI Codex**, **Cursor**, **Pi (`setup --client pi` with hybrid `toolExposure` + `@snissn/pi-treedb`)**, and shared Streamable HTTP daemons, plus [`server.json`](server.json) for Official MCP Registry metadata and [`scripts/demo.sh`](scripts/demo.sh) for a zero-network local walkthrough.
 
 ### Multi-Repo Stdio (Claude Code / Codex / Cursor / Pi)
 

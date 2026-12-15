@@ -11,7 +11,7 @@ Pairing `treedb-repo-mcp` with its search and scoped-memory skills is critical (
 curl -fsSL https://treedb.dev/install.sh | sh
 
 # 2. Wire MCP config + install bundled skills (treedb-repo-mcp-search & treedb-agent-memory)
-#    + write client directive (CLAUDE.md / AGENTS.md / GEMINI.md / .cursor/rules/treedb.mdc)
+#    + write client directive (CLAUDE.md / AGENTS.md / GEMINI.md / .cursor/rules/treedb.mdc / ~/.pi/agent/AGENTS.md)
 treedb-repo-mcp setup
 
 # 3. Register and index the current workspace
@@ -34,10 +34,11 @@ curl -fsSL https://treedb.dev/install.sh | sh
 
 Environment overrides: `TREEDB_MCP_VERSION` (default `latest`), `TREEDB_MCP_INSTALL_DIR` (default `~/.local/bin`).
 
-Pi coding-agent extension (auto-`HEAD` commit pinning, prompt-cache-safe memory recall, OpenTelemetry spans):
+Pi coding agent setup (`~/.pi/agent/mcp.json` with hybrid `codemode` + `toolExposure`, bundled skills, `AGENTS.md`) + optional native extension (`@snissn/pi-treedb` `0.2.0` adds auto-`HEAD` commit pinning, prompt-cache-safe memory recall, `/treedb-stats`/`/treedb-status`/`/treedb-refresh`, and OpenTelemetry spans, requiring `--treedb-url` or `TREEDB_MCP_URL` for shared HTTP daemons; native `mcp.json` reuse, live SSE coordination push, and `/treedb-inbox`/`/treedb-peers` arrive in `0.3.0`, `#495`):
 
 ```sh
-pi install npm:@snissn/pi-treedb
+treedb-repo-mcp setup --client pi       # or add --url http://127.0.0.1:7337/mcp for a shared daemon
+pi install npm:@snissn/pi-treedb        # in 0.2.0, pass --treedb-url or TREEDB_MCP_URL for a shared HTTP daemon
 ```
 
 From source (Go 1.26+):
@@ -60,7 +61,7 @@ treedb-repo-mcp mcp --pack tree-db/treedb-repo-mcp@treedb-pack-arxiv-classics --
 Default registry path: `~/.config/treedb-mcp/repos.toml`.
 
 ```sh
-# 1-command client setup (auto-wires Antigravity, Codex TOML, Claude Code, Cursor + agent directive)
+# 1-command client setup (auto-wires Antigravity, Codex TOML, Claude Code, Cursor, Pi + skills + agent directive)
 treedb-repo-mcp setup
 
 # Register repositories (auto-detects owner/repo from git remote origin)
@@ -117,6 +118,35 @@ url = "http://127.0.0.1:7337/mcp"
 
 ```sh
 claude mcp add treedb -- treedb-repo-mcp mcp --config ~/.config/treedb-mcp/repos.toml
+```
+
+### Pi Coding Agent (`~/.pi/agent/mcp.json` or `$PI_CODING_AGENT_DIR/mcp.json`)
+
+```sh
+# Auto-configures hybrid codemode + toolExposure, skills, and AGENTS.md
+treedb-repo-mcp setup --client pi
+# Or shared Streamable HTTP daemon
+treedb-repo-mcp setup --client pi --url http://127.0.0.1:7337/mcp
+```
+
+```json
+{
+  "mcpServers": {
+    "treedb": {
+      "command": "~/.local/bin/treedb-repo-mcp",
+      "args": ["mcp", "--config", "~/.config/treedb-mcp/repos.toml"],
+      "exposure": "codemode",
+      "description": "TreeDB commit-exact code search, AST call graph, PR review, scoped memory, traces, and multi-agent coordination.",
+      "toolExposure": {
+        "batch_query": "direct",
+        "find_symbol": "direct",
+        "search_code": "direct",
+        "code_graph": "direct",
+        "memory_pack": "direct"
+      }
+    }
+  }
+}
 ```
 
 ### Single-Repo Stdio
