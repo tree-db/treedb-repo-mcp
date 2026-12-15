@@ -24,10 +24,13 @@ const (
 	AutoReviewSeverityMedium   = "medium"
 	AutoReviewSeverityLow      = "low"
 
-	AutoReviewRunnerAgy     = "agy"
-	AutoReviewRunnerClaude  = "claude"
-	AutoReviewRunnerCodex   = "codex"
-	AutoReviewRunnerCommand = "command"
+	AutoReviewRunnerAgy        = "agy"
+	AutoReviewRunnerClaude     = "claude"
+	AutoReviewRunnerCodex      = "codex"
+	AutoReviewRunnerCodexAlpha = "codex-alpha"
+	AutoReviewRunnerGemini     = "gemini"
+	AutoReviewRunnerOpenCode   = "opencode"
+	AutoReviewRunnerCommand    = "command"
 
 	DefaultAutoReviewMode           = AutoReviewModeShadow
 	DefaultAutoReviewPollInterval   = 60 * time.Second
@@ -54,6 +57,7 @@ type AutoReviewConfig struct {
 	MinSeverity        string   `json:"min_severity,omitempty"`
 	Runner             string   `json:"runner,omitempty"`
 	RunnerBin          string   `json:"runner_bin,omitempty"`
+	RunnerPrefixArgs   []string `json:"runner_prefix_args,omitempty"`
 	RunnerModel        string   `json:"runner_model,omitempty"`
 	RunnerArgs         []string `json:"runner_args,omitempty"`
 	MCPProfile         string   `json:"mcp_profile,omitempty"`
@@ -78,6 +82,7 @@ func (a *AutoReviewConfig) Configured() bool {
 		strings.TrimSpace(a.MinSeverity) != "" ||
 		strings.TrimSpace(a.Runner) != "" ||
 		strings.TrimSpace(a.RunnerBin) != "" ||
+		len(a.RunnerPrefixArgs) > 0 ||
 		strings.TrimSpace(a.RunnerModel) != "" ||
 		len(a.RunnerArgs) > 0 ||
 		strings.TrimSpace(a.MCPProfile) != "" ||
@@ -234,13 +239,13 @@ func (a *AutoReviewConfig) Validate() error {
 	}
 
 	switch a.EffectiveRunner() {
-	case AutoReviewRunnerAgy, AutoReviewRunnerClaude, AutoReviewRunnerCodex:
+	case AutoReviewRunnerAgy, AutoReviewRunnerClaude, AutoReviewRunnerCodex, AutoReviewRunnerCodexAlpha, AutoReviewRunnerGemini, AutoReviewRunnerOpenCode:
 	case AutoReviewRunnerCommand:
 		if strings.TrimSpace(a.RunnerBin) == "" {
 			return errors.New("runner_bin is required when runner = \"command\"")
 		}
 	default:
-		return fmt.Errorf("invalid runner %q (supported: %q, %q, %q, %q)", a.Runner, AutoReviewRunnerAgy, AutoReviewRunnerClaude, AutoReviewRunnerCodex, AutoReviewRunnerCommand)
+		return fmt.Errorf("invalid runner %q (supported: %q, %q, %q, %q, %q, %q, %q)", a.Runner, AutoReviewRunnerAgy, AutoReviewRunnerClaude, AutoReviewRunnerCodex, AutoReviewRunnerCodexAlpha, AutoReviewRunnerGemini, AutoReviewRunnerOpenCode, AutoReviewRunnerCommand)
 	}
 
 	switch a.EffectiveMinSeverity() {
@@ -384,6 +389,8 @@ func decodeAutoReviewConfigJSON(data []byte) (*AutoReviewConfig, error) {
 			a.Runner, fErr = jsoncodec.String(val, dt, &scratch)
 		case "runner_bin":
 			a.RunnerBin, fErr = jsoncodec.String(val, dt, &scratch)
+		case "runner_prefix_args":
+			a.RunnerPrefixArgs, fErr = jsoncodec.StringSlice(val, dt, &scratch)
 		case "runner_model":
 			a.RunnerModel, fErr = jsoncodec.String(val, dt, &scratch)
 		case "runner_args":
@@ -483,6 +490,12 @@ func setAutoReviewTOMLKey(a *AutoReviewConfig, key, valRaw string) error {
 			return fmt.Errorf("auto_review.runner_bin: %w", err)
 		}
 		a.RunnerBin = v
+	case "runner_prefix_args":
+		v, err := parseTOMLStringArray(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.runner_prefix_args: %w", err)
+		}
+		a.RunnerPrefixArgs = v
 	case "runner_model":
 		v, err := parseTOMLString(valRaw)
 		if err != nil {
@@ -550,6 +563,9 @@ func writeAutoReviewTOML(b *strings.Builder, a AutoReviewConfig) {
 	}
 	if strings.TrimSpace(a.RunnerBin) != "" {
 		fmt.Fprintf(b, "runner_bin = %s\n", strconv.Quote(a.RunnerBin))
+	}
+	if len(a.RunnerPrefixArgs) > 0 {
+		fmt.Fprintf(b, "runner_prefix_args = %s\n", formatTOMLOrderedStringArray(a.RunnerPrefixArgs))
 	}
 	if strings.TrimSpace(a.RunnerModel) != "" {
 		fmt.Fprintf(b, "runner_model = %s\n", strconv.Quote(a.RunnerModel))

@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
 
@@ -76,11 +75,13 @@ type Runner interface {
 	Review(ctx context.Context, req ReviewRequest) (ReviewOutput, error)
 }
 
-// CLIRunner executes a sandboxed local CLI reviewer (agy, claude, codex, or command)
-// attached to TreeDB MCP with secret-scrubbed environment and bounded timeout.
+// CLIRunner executes a sandboxed local CLI reviewer (agy, claude, codex,
+// codex-alpha, gemini, opencode, or command) attached to TreeDB MCP with
+// secret-scrubbed environment and bounded timeout.
 type CLIRunner struct {
 	Runner        string
 	Bin           string
+	PrefixArgs    []string
 	Model         string
 	Args          []string
 	MCPBaseURL    string
@@ -140,46 +141,28 @@ var baselineAllowedEnvKeys = map[string]struct{}{
 	"NO_PROXY":        {},
 }
 
-var runnerAllowedEnvKeys = map[string]map[string]struct{}{
-	config.AutoReviewRunnerAgy: {
-		"GEMINI_API_KEY":                 {},
-		"GOOGLE_API_KEY":                 {},
-		"GOOGLE_CLOUD_PROJECT":           {},
-		"GOOGLE_CLOUD_LOCATION":          {},
-		"GOOGLE_APPLICATION_CREDENTIALS": {},
-		"GOOGLE_GENAI_USE_VERTEXAI":      {},
-	},
-	config.AutoReviewRunnerClaude: {
-		"ANTHROPIC_API_KEY":       {},
-		"ANTHROPIC_BASE_URL":      {},
-		"ANTHROPIC_MODEL":         {},
-		"ANTHROPIC_AUTH_TOKEN":    {},
-		"CLAUDE_CODE_OAUTH_TOKEN": {},
-		"CLAUDE_CONFIG_DIR":       {},
-	},
-	config.AutoReviewRunnerCodex: {
-		"OPENAI_API_KEY":  {},
-		"OPENAI_BASE_URL": {},
-		"OPENAI_ORG_ID":   {},
-		"OPENAI_PROJECT":  {},
-		"CODEX_API_KEY":   {},
-		"CODEX_HOME":      {},
-	},
-	config.AutoReviewRunnerCommand: {},
-}
-
-// ScrubSubprocessEnv filters env using the strict baseline non-credential
-// allowlist and enforces GIT_TERMINAL_PROMPT=0.
-func ScrubSubprocessEnv(env []string) []string {
-	return BuildSubprocessEnv("", env, nil)
-}
-
 // BuildSubprocessEnv constructs a minimal allowlisted environment tailored to
 // runnerKind so unrelated host credentials (AWS, GitHub, cross-provider API
 // keys, SSH agent sockets) are never inherited by the review subprocess.
 func BuildSubprocessEnv(runnerKind string, env []string, extraAllowed []string) []string {
 	kind := strings.ToLower(strings.TrimSpace(runnerKind))
-	perRunner := runnerAllowedEnvKeys[kind]
+	var perRunner map[string]struct{}
+	if h, ok := LookupHarness(kind); ok {
+		keys := h.AllowedEnvKeys()
+		if len(keys) > 0 {
+			perRunner = make(map[string]struct{}, len(keys))
+			for _, k := range keys {
+				up := strings.ToUpper(strings.TrimSpace(k))
+				if up == "" {
+					continue
+				}
+				if _, blocked := neverForwardEnvKeys[up]; blocked {
+					continue
+				}
+				perRunner[up] = struct{}{}
+			}
+		}
+	}
 	var extra map[string]struct{}
 	if len(extraAllowed) > 0 {
 		extra = make(map[string]struct{}, len(extraAllowed))
@@ -222,6 +205,12 @@ func BuildSubprocessEnv(runnerKind string, env []string, extraAllowed []string) 
 		out = append(out, kv)
 	}
 	return append(out, "GIT_TERMINAL_PROMPT=0")
+}
+
+// ScrubSubprocessEnv filters env using the strict baseline non-credential
+// allowlist and enforces GIT_TERMINAL_PROMPT=0.
+func ScrubSubprocessEnv(env []string) []string {
+	return BuildSubprocessEnv("", env, nil)
 }
 
 func setEnvKey(env []string, key, value string) []string {
@@ -481,109 +470,36 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 		env = setEnvKey(env, "TREEDB_MCP_URL", mcpURL)
 	}
 
-	var (
-		bin        string
-		args       []string
-		stdinData  []byte
-		cleanupDir string
-	)
-	defer func() {
-		if cleanupDir != "" {
-			_ = os.RemoveAll(cleanupDir)
-		}
-	}()
-
-	switch kind {
-	case config.AutoReviewRunnerAgy:
-		bin = strings.TrimSpace(r.Bin)
-		if bin == "" {
-			bin = "agy"
-		}
-		tempHome, err := r.prepareAgyTempHome(mcpURL)
-		if err != nil {
-			return ReviewOutput{}, err
-		}
-		cleanupDir = tempHome
-		env = setEnvKey(env, "HOME", tempHome)
-		args = []string{
-			"-p", prompt,
-			"--output-format", "stream-json",
-			"--disable-slash-commands",
-			"--sandbox",
-			"--dangerously-skip-permissions",
-		}
-		if m := strings.TrimSpace(r.Model); m != "" {
-			args = append(args, "--model", m)
-		}
-		args = append(args, r.Args...)
-
-	case config.AutoReviewRunnerClaude:
-		bin = strings.TrimSpace(r.Bin)
-		if bin == "" {
-			bin = "claude"
-		}
-		tmpDir, mcpCfgPath, err := r.prepareClaudeMCPConfig(mcpURL)
-		if err != nil {
-			return ReviewOutput{}, err
-		}
-		cleanupDir = tmpDir
-		args = []string{
-			"-p", prompt,
-			"--output-format", "stream-json",
-			"--verbose",
-			"--setting-sources", "",
-			"--mcp-config", mcpCfgPath,
-			"--strict-mcp-config",
-			"--allowedTools", "mcp__treedb__*,Read,Glob,Grep,Bash(git diff *),Bash(git show *),Bash(git log *),Bash(git status*),Bash(git grep *),Bash(git ls-files*),Bash(git blame *),Bash(git rev-parse *),Bash(git cat-file *)",
-			"--disallowedTools", "Edit,Write,NotebookEdit,WebFetch,WebSearch",
-		}
-		if m := strings.TrimSpace(r.Model); m != "" {
-			args = append(args, "--model", m)
-		}
-		args = append(args, r.Args...)
-
-	case config.AutoReviewRunnerCodex:
-		bin = strings.TrimSpace(r.Bin)
-		if bin == "" {
-			bin = "codex"
-		}
-		args = []string{"exec", "-s", "read-only"}
-		if mcpURL != "" {
-			args = append(args, "-c", fmt.Sprintf("mcp_servers.treedb.url=%s", strconv.Quote(mcpURL)))
-		}
-		if m := strings.TrimSpace(r.Model); m != "" {
-			args = append(args, "-m", m)
-		}
-		args = append(args, r.Args...)
-		args = append(args, prompt)
-
-	case config.AutoReviewRunnerCommand:
-		bin = strings.TrimSpace(r.Bin)
-		if bin == "" {
-			return ReviewOutput{}, errors.New("autoreview: runner_bin is required when runner = \"command\"")
-		}
-		args = append([]string(nil), r.Args...)
-		stdinData = []byte(prompt)
-		env = setEnvKey(env, "TREEDB_REVIEW_REPO", req.Repo)
-		env = setEnvKey(env, "TREEDB_REVIEW_PR", strconv.Itoa(req.PRNumber))
-		env = setEnvKey(env, "TREEDB_REVIEW_BASE_SHA", strings.ToLower(strings.TrimSpace(req.BaseSHA)))
-		env = setEnvKey(env, "TREEDB_REVIEW_HEAD_SHA", strings.ToLower(strings.TrimSpace(req.HeadSHA)))
-
-	default:
-		return ReviewOutput{}, fmt.Errorf("autoreview: unsupported runner %q", kind)
+	harness, ok := LookupHarness(kind)
+	if !ok {
+		return ReviewOutput{}, fmt.Errorf("autoreview: unsupported runner %q (supported: %s)", kind, strings.Join(SupportedHarnesses(), ", "))
 	}
+
+	hCmd, err := harness.BuildCommand(r, req, prompt, mcpURL)
+	if err != nil {
+		return ReviewOutput{}, err
+	}
+	if hCmd.CleanupDir != "" {
+		defer func() {
+			_ = os.RemoveAll(hCmd.CleanupDir)
+		}()
+	}
+	for k, v := range hCmd.ExtraEnv {
+		env = setEnvKey(env, k, v)
+	}
+	env = ensureBinDirInPATH(env, hCmd.Bin)
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	start := time.Now()
-	cmd := exec.CommandContext(runCtx, bin, args...)
+	cmd := exec.CommandContext(runCtx, hCmd.Bin, hCmd.Args...)
 	cmd.Env = env
 	if strings.TrimSpace(req.RepoDir) != "" {
 		cmd.Dir = req.RepoDir
 	}
-	if len(stdinData) > 0 {
-		cmd.Stdin = bytes.NewReader(stdinData)
+	if len(hCmd.StdinData) > 0 {
+		cmd.Stdin = bytes.NewReader(hCmd.StdinData)
 	}
 	configureProcessGroup(cmd)
 
@@ -751,12 +667,18 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 		}
 	}
 
-	// 2. Parse stream-json NDJSON lines (agy event=="result" / claude type=="result").
+	// 2. Parse stream-json NDJSON lines (agy event=="result", claude type=="result",
+	// codex type=="item.completed"/"turn.completed"/"turn.failed"/"error").
 	var (
-		hasResultEvent bool
-		resultEnv      parsedEnvelope
-		lastAssistant  string
-		anyJSONLine    bool
+		hasResultEvent    bool
+		resultEnv         parsedEnvelope
+		lastAssistant     string
+		anyJSONLine       bool
+		codexInputTokens  int64
+		codexOutputTokens int64
+		codexModel        string
+		turnFailedErr     string
+		streamErr         string
 	)
 	for _, line := range bytes.Split(trimmed, []byte{'\n'}) {
 		line = bytes.TrimSpace(line)
@@ -771,8 +693,37 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 		if env.event == "result" || env.typ == "result" {
 			hasResultEvent = true
 			resultEnv = env
-		} else if env.assistantText != "" {
-			lastAssistant = env.assistantText
+		} else {
+			if env.assistantText != "" {
+				lastAssistant = env.assistantText
+			}
+			if env.typ == "turn.completed" {
+				// A completed turn clears any earlier transient reconnect/retry error notice.
+				streamErr = ""
+				codexInputTokens += env.inputTokens
+				codexOutputTokens += env.outputTokens
+				if env.model != "" && codexModel == "" {
+					codexModel = env.model
+				}
+			} else if env.typ == "step_finish" {
+				codexInputTokens += env.inputTokens
+				codexOutputTokens += env.outputTokens
+				if env.model != "" && codexModel == "" {
+					codexModel = env.model
+				}
+			} else if env.typ == "turn.failed" {
+				if msg := strings.TrimSpace(env.errMsg); msg != "" {
+					turnFailedErr = msg
+				} else {
+					turnFailedErr = "runner reported turn.failed"
+				}
+			} else if env.typ == "error" {
+				if msg := strings.TrimSpace(env.errMsg); msg != "" {
+					streamErr = msg
+				} else {
+					streamErr = "runner reported error"
+				}
+			}
 		}
 	}
 
@@ -811,10 +762,21 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 		return out, nil
 	}
 
+	if anyJSONLine && turnFailedErr != "" {
+		return ReviewOutput{}, errors.New(turnFailedErr)
+	}
+	if anyJSONLine && streamErr != "" {
+		return ReviewOutput{}, errors.New(streamErr)
+	}
 	if anyJSONLine && strings.TrimSpace(lastAssistant) != "" {
 		if extracted, ok := extractJSONObjectFromText([]byte(lastAssistant)); ok {
 			out, err := decodeReviewPayload(extracted)
 			if err == nil {
+				out.InputTokens = codexInputTokens
+				out.OutputTokens = codexOutputTokens
+				if codexModel != "" {
+					out.Model = codexModel
+				}
 				out.RawOutput = string(trimmed)
 				return out, nil
 			}
@@ -922,8 +884,13 @@ func decodeEnvelopeMeta(data []byte) (parsedEnvelope, error) {
 				env.isError, fErr = jsoncodec.Bool(val, dt)
 			}
 		case "error":
-			if dt == jsonparser.String {
+			switch dt {
+			case jsonparser.String:
 				env.errMsg, fErr = jsoncodec.String(val, dt, &scratch)
+			case jsonparser.Object:
+				if msg := extractNestedErrorMessage(val); msg != "" {
+					env.errMsg = msg
+				}
 			}
 		case "model":
 			if dt == jsonparser.String {
@@ -971,9 +938,33 @@ func decodeEnvelopeMeta(data []byte) (parsedEnvelope, error) {
 				}
 			}
 		case "message":
-			if dt == jsonparser.Object {
+			switch dt {
+			case jsonparser.Object:
 				if txt := extractAssistantMessageText(val); txt != "" {
 					env.assistantText = txt
+				}
+			case jsonparser.String:
+				if s, sErr := jsoncodec.String(val, dt, &scratch); sErr == nil && s != "" && env.errMsg == "" {
+					env.errMsg = s
+				}
+			}
+		case "item":
+			if dt == jsonparser.Object {
+				if txt := extractCodexItemAgentText(val); txt != "" {
+					env.assistantText = txt
+				}
+			}
+		case "part":
+			if dt == jsonparser.Object {
+				txt, inTok, outTok := extractOpenCodePart(val)
+				if txt != "" {
+					env.assistantText = txt
+				}
+				if inTok > 0 {
+					env.inputTokens = inTok
+				}
+				if outTok > 0 {
+					env.outputTokens = outTok
 				}
 			}
 		case "usage", "stats":
@@ -1095,6 +1086,115 @@ func extractAssistantMessageText(msgObj []byte) string {
 		return nil
 	})
 	return strings.Join(parts, "\n")
+}
+
+func extractCodexItemAgentText(itemObj []byte) string {
+	var itemType, itemText string
+	var scratch []byte
+	_ = jsoncodec.DecodeObject(itemObj, func(key, val []byte, dt jsonparser.ValueType) error {
+		switch string(key) {
+		case "type":
+			if dt == jsonparser.String {
+				itemType, _ = jsoncodec.String(val, dt, &scratch)
+			}
+		case "text":
+			if dt == jsonparser.String {
+				itemText, _ = jsoncodec.String(val, dt, &scratch)
+			}
+		}
+		return nil
+	})
+	if (itemType == "agent_message" || itemType == "message") && itemText != "" {
+		return itemText
+	}
+	return ""
+}
+
+func extractOpenCodePart(partObj []byte) (text string, inputTokens, outputTokens int64) {
+	var partType, partText string
+	var scratch []byte
+	_ = jsoncodec.DecodeObject(partObj, func(key, val []byte, dt jsonparser.ValueType) error {
+		switch string(key) {
+		case "type":
+			if dt == jsonparser.String {
+				partType, _ = jsoncodec.String(val, dt, &scratch)
+			}
+		case "text":
+			if dt == jsonparser.String {
+				partText, _ = jsoncodec.String(val, dt, &scratch)
+			}
+		case "tokens":
+			if dt == jsonparser.Object {
+				var baseIn, cacheRead, cacheWrite int64
+				_ = jsoncodec.DecodeObject(val, func(tk, tv []byte, tdt jsonparser.ValueType) error {
+					switch string(tk) {
+					case "input":
+						if tdt == jsonparser.Number {
+							if v, err := jsoncodec.Int64(tv, tdt); err == nil {
+								baseIn = v
+							}
+						}
+					case "output":
+						if tdt == jsonparser.Number {
+							if v, err := jsoncodec.Int64(tv, tdt); err == nil {
+								outputTokens = v
+							}
+						}
+					case "cache":
+						if tdt == jsonparser.Object {
+							_ = jsoncodec.DecodeObject(tv, func(ck, cv []byte, cdt jsonparser.ValueType) error {
+								if cdt != jsonparser.Number {
+									return nil
+								}
+								switch string(ck) {
+								case "read":
+									if v, err := jsoncodec.Int64(cv, cdt); err == nil {
+										cacheRead = v
+									}
+								case "write":
+									if v, err := jsoncodec.Int64(cv, cdt); err == nil {
+										cacheWrite = v
+									}
+								}
+								return nil
+							})
+						}
+					}
+					return nil
+				})
+				inputTokens = baseIn + cacheRead + cacheWrite
+			}
+		}
+		return nil
+	})
+	if (partType == "" || partType == "text") && partText != "" {
+		text = partText
+	}
+	return text, inputTokens, outputTokens
+}
+
+func extractNestedErrorMessage(errObj []byte) string {
+	var msg string
+	var scratch []byte
+	_ = jsoncodec.DecodeObject(errObj, func(key, val []byte, dt jsonparser.ValueType) error {
+		switch string(key) {
+		case "message":
+			if dt == jsonparser.String && msg == "" {
+				msg, _ = jsoncodec.String(val, dt, &scratch)
+			}
+		case "data":
+			if dt == jsonparser.Object && msg == "" {
+				_ = jsoncodec.DecodeObject(val, func(dk, dv []byte, ddt jsonparser.ValueType) error {
+					if string(dk) == "message" && ddt == jsonparser.String && msg == "" {
+						msg, _ = jsoncodec.String(dv, ddt, &scratch)
+					}
+					return nil
+				})
+			}
+		}
+		return nil
+	})
+	return msg
 }
 
 func decodeReviewPayload(data []byte) (ReviewOutput, error) {

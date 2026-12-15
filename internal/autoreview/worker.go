@@ -117,6 +117,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		runner = &CLIRunner{
 			Runner:      cfg.Config.EffectiveRunner(),
 			Bin:         strings.TrimSpace(cfg.Config.RunnerBin),
+			PrefixArgs:  append([]string(nil), cfg.Config.RunnerPrefixArgs...),
 			Model:       strings.TrimSpace(cfg.Config.RunnerModel),
 			Args:        append([]string(nil), cfg.Config.RunnerArgs...),
 			MCPBaseURL:  strings.TrimSpace(cfg.MCPBaseURL),

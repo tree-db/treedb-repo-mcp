@@ -31,10 +31,11 @@ skip_drafts = false
 skip_bots = false
 skip_existing_before = "2026-12-14T12:00:00Z"
 min_severity = "high"
-runner = "claude"
-runner_bin = "/usr/local/bin/claude"
-runner_model = "claude-sonnet-4-6"
-runner_args = ["--print", "--max-turns", "8"]
+runner = "codex-alpha"
+runner_bin = "/usr/local/bin/npx"
+runner_prefix_args = ["--yes", "@openai/codex@alpha", "--no-daemon"]
+runner_model = "gpt-6.3-astra"
+runner_args = ["--dangerously-bypass-approvals-and-sandbox", "-c", "model_reasoning_effort=\"medium\""]
 mcp_profile = "review"
 org_discovery = false
 
@@ -62,9 +63,13 @@ path = "/tmp/treedb-repo-mcp"
 			ar.EffectiveSkipDrafts(), ar.EffectiveSkipBots(), ar.EffectiveOrgDiscovery())
 	}
 	if ar.SkipExistingBefore != "2026-12-14T12:00:00Z" || ar.MinSeverity != "high" ||
-		ar.Runner != "claude" || ar.RunnerBin != "/usr/local/bin/claude" ||
-		ar.RunnerModel != "claude-sonnet-4-6" || ar.MCPProfile != "review" {
+		ar.Runner != "codex-alpha" || ar.RunnerBin != "/usr/local/bin/npx" ||
+		ar.RunnerModel != "gpt-6.3-astra" || ar.MCPProfile != "review" {
 		t.Fatalf("unexpected runner/filter fields: %+v", *ar)
+	}
+	wantPrefixArgs := []string{"--yes", "@openai/codex@alpha", "--no-daemon"}
+	if !reflect.DeepEqual(ar.RunnerPrefixArgs, wantPrefixArgs) {
+		t.Fatalf("runner_prefix_args = %#v, want %#v (order must be preserved)", ar.RunnerPrefixArgs, wantPrefixArgs)
 	}
 	wantAllow := []string{"github.com/tree-db/*", "https://github.com/snissn/gomap"}
 	if !reflect.DeepEqual(ar.Allowlist, wantAllow) {
@@ -74,7 +79,7 @@ path = "/tmp/treedb-repo-mcp"
 	if !reflect.DeepEqual(ar.Denylist, wantDeny) {
 		t.Fatalf("denylist = %#v, want %#v", ar.Denylist, wantDeny)
 	}
-	wantArgs := []string{"--print", "--max-turns", "8"}
+	wantArgs := []string{"--dangerously-bypass-approvals-and-sandbox", "-c", `model_reasoning_effort="medium"`}
 	if !reflect.DeepEqual(ar.RunnerArgs, wantArgs) {
 		t.Fatalf("runner_args = %#v, want %#v (order must be preserved)", ar.RunnerArgs, wantArgs)
 	}

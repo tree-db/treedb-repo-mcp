@@ -508,7 +508,7 @@ printf '%%s\n' '{"summary":"Codex clean.","findings":[]}'
 		"AWS_SECRET_ACCESS_KEY=<unset>",
 		"ANTHROPIC_API_KEY=<unset>",
 		"OPENAI_API_KEY=sk-openai-only",
-		`exec -s read-only -c mcp_servers.treedb.url="http://127.0.0.1:7337/mcp?profile=review"`,
+		`exec --json --ephemeral --skip-git-repo-check --ignore-user-config -s read-only -c mcp_servers.treedb.url="http://127.0.0.1:7337/mcp?profile=review"`,
 	} {
 		if !strings.Contains(cxInspect, want) {
 			t.Fatalf("codex inspect missing %q;\nfull inspect:\n%s", want, cxInspect)

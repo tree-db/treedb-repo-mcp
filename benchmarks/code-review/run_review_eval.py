@@ -384,6 +384,27 @@ def _prepare_agy_sandbox_home(td_path: Path, mcp_url: str, mcp_profile: str) -> 
     return sandbox_home
 
 
+def _resolve_runner_bin(runner_bin: str, default_name: str) -> str:
+    raw = (runner_bin or "").strip()
+    if raw:
+        if os.sep in raw or "/" in raw:
+            return str(Path(raw).resolve())
+        return shutil.which(raw) or raw
+    return shutil.which(default_name) or default_name
+
+
+def _ensure_bin_dir_in_path(env: dict[str, str], bin_path: str) -> None:
+    if os.sep not in bin_path and "/" not in bin_path:
+        return
+    parent = str(Path(bin_path).parent)
+    if not parent or parent == ".":
+        return
+    cur = env.get("PATH", "")
+    parts = cur.split(os.pathsep) if cur else []
+    if parent not in parts:
+        env["PATH"] = f"{parent}{os.pathsep}{cur}" if cur else parent
+
+
 def build_backend_invocation(
     backend: str,
     model: str,
@@ -393,8 +414,10 @@ def build_backend_invocation(
     td_path: Path,
     mcp_url: str = "",
     mcp_profile: str = "",
+    runner_bin: str = "",
+    reasoning_effort: str = "",
 ) -> tuple[list[str], Path, dict[str, str]]:
-    """Construct isolated `(cmd, run_cwd, env)` for `agy` or `claude` CLI execution."""
+    """Construct isolated `(cmd, run_cwd, env)` for `agy`, `claude`, `codex`, or `codex-alpha`."""
     env = _scrubbed_env()
     td_path.mkdir(parents=True, exist_ok=True)
     if arm == "arm0_diff_only":
@@ -406,8 +429,10 @@ def build_backend_invocation(
     if backend == "agy":
         sandbox_home = _prepare_agy_sandbox_home(td_path, mcp_url=mcp_url, mcp_profile=mcp_profile)
         env["HOME"] = str(sandbox_home)
+        bin_path = _resolve_runner_bin(runner_bin, "agy")
+        _ensure_bin_dir_in_path(env, bin_path)
         cmd = [
-            shutil.which("agy") or "agy",
+            bin_path,
             "-p",
             prompt,
             "--output-format",
@@ -422,8 +447,10 @@ def build_backend_invocation(
 
     if backend == "claude":
         effective_model = model or "claude-sonnet-5-5"
+        bin_path = _resolve_runner_bin(runner_bin, "claude")
+        _ensure_bin_dir_in_path(env, bin_path)
         cmd = [
-            shutil.which("claude") or "claude",
+            bin_path,
             "-p",
             prompt,
             "--output-format",
@@ -479,6 +506,33 @@ def build_backend_invocation(
         cf = td_path / "claude_mcp.json"
         cf.write_text(json.dumps(mcp_cfg), encoding="utf-8")
         cmd.extend(["--mcp-config", str(cf), "--strict-mcp-config"])
+        return cmd, run_cwd, env
+
+    if backend in ("codex", "codex-alpha"):
+        if backend == "codex-alpha":
+            bin_path = _resolve_runner_bin(runner_bin, "npx")
+            cmd = [bin_path, "--yes", "@openai/codex@alpha", "--no-daemon", "exec"]
+        else:
+            bin_path = _resolve_runner_bin(runner_bin, "codex")
+            cmd = [bin_path, "--no-daemon", "exec"]
+        _ensure_bin_dir_in_path(env, bin_path)
+        cmd.extend(
+            [
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--ephemeral",
+                "--skip-git-repo-check",
+                "--ignore-user-config",
+                "--json",
+            ]
+        )
+        if model:
+            cmd.extend(["--model", model])
+        if reasoning_effort:
+            cmd.extend(["-c", f"model_reasoning_effort={json.dumps(reasoning_effort)}"])
+        if mcp_url:
+            url = f"{mcp_url}?profile={mcp_profile}" if mcp_profile else mcp_url
+            cmd.extend(["-c", f"mcp_servers.treedb.url={json.dumps(url)}"])
+        cmd.append(prompt)
         return cmd, run_cwd, env
 
     raise ValueError(f"unsupported backend: {backend}")
@@ -686,6 +740,108 @@ def _parse_claude_output(stdout: str, wall: float) -> dict[str, Any]:
     }
 
 
+def _parse_codex_output(stdout: str, wall: float) -> dict[str, Any]:
+    """Parse `codex exec --json` NDJSON into metrics + tool trace."""
+    lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return {
+            "ok": False,
+            "error": "codex empty stdout",
+            "raw_text": "",
+            "wall_seconds": round(wall, 2),
+            "total_tokens": 0,
+            "num_turns": 0,
+            "tool_calls": [],
+            "mcp_tool_calls": 0,
+            "local_tool_calls": 0,
+        }
+
+    tool_calls: list[dict[str, Any]] = []
+    last_message = ""
+    in_tok = 0
+    out_tok = 0
+    cached_tok = 0
+    turns = 0
+    turn_failed_err = ""
+    stream_err = ""
+
+    for ln in lines:
+        try:
+            ev = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        ev_type = str(ev.get("type") or "")
+        if ev_type == "item.completed":
+            item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+            itype = str(item.get("type") or "")
+            if itype in ("agent_message", "message") and item.get("text"):
+                last_message = str(item["text"])
+            elif itype == "mcp_tool_call":
+                srv = str(item.get("server") or "mcp")
+                tname = str(item.get("tool") or "")
+                resolved = f"mcp__{srv}__{tname}" if tname else "mcp_tool_call"
+                tool_calls.append({"name": resolved, "raw_name": tname or itype, "is_mcp": True})
+            elif itype in ("command_execution", "file_change", "web_search"):
+                tool_calls.append({"name": itype, "raw_name": itype, "is_mcp": False})
+        elif ev_type == "turn.completed":
+            # A completed turn clears earlier transient reconnect/retry notices.
+            stream_err = ""
+            turns += 1
+            usage = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
+            in_tok += int(usage.get("input_tokens") or 0)
+            out_tok += int(usage.get("output_tokens") or 0)
+            cached_tok += int(usage.get("cached_input_tokens") or 0)
+        elif ev_type in ("turn.failed", "error"):
+            err_obj = ev.get("error")
+            if isinstance(err_obj, dict) and err_obj.get("message"):
+                msg = str(err_obj["message"])
+            elif isinstance(err_obj, dict) and isinstance(err_obj.get("data"), dict) and err_obj["data"].get("message"):
+                msg = str(err_obj["data"]["message"])
+            elif ev.get("message"):
+                msg = str(ev["message"])
+            else:
+                msg = f"codex {ev_type}"
+            if ev_type == "turn.failed":
+                turn_failed_err = msg
+            else:
+                stream_err = msg
+
+    mcp_cnt = sum(1 for tc in tool_calls if tc.get("is_mcp"))
+    local_cnt = len(tool_calls) - mcp_cnt
+    final_err = turn_failed_err or stream_err
+    if final_err:
+        return {
+            "ok": False,
+            "error": final_err,
+            "raw_text": stdout,
+            "wall_seconds": round(wall, 2),
+            "total_tokens": in_tok + out_tok,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "cache_read_tokens": cached_tok,
+            "num_turns": turns,
+            "tool_calls": tool_calls,
+            "mcp_tool_calls": mcp_cnt,
+            "local_tool_calls": local_cnt,
+        }
+    return {
+        "ok": bool(last_message),
+        "error": "" if last_message else "codex JSONL missing agent_message",
+        "raw_text": last_message,
+        "wall_seconds": round(wall, 2),
+        "total_tokens": in_tok + out_tok,
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "cache_read_tokens": cached_tok,
+        "num_turns": max(turns, 1) if last_message else turns,
+        "tool_calls": tool_calls,
+        "mcp_tool_calls": mcp_cnt,
+        "local_tool_calls": local_cnt,
+    }
+
+
 def run_backend_cli(
     backend: str,
     model: str,
@@ -695,8 +851,10 @@ def run_backend_cli(
     mcp_url: str = "",
     mcp_profile: str = "",
     timeout_s: int = 240,
+    runner_bin: str = "",
+    reasoning_effort: str = "",
 ) -> dict[str, Any]:
-    """Invoke `agy -p` or `claude -p` (read-only) with optional isolated TreeDB MCP wiring."""
+    """Invoke `agy`, `claude`, `codex`, or `codex-alpha` with optional isolated TreeDB MCP wiring."""
     t0 = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="rev_cli_") as td:
         td_path = Path(td)
@@ -709,6 +867,8 @@ def run_backend_cli(
             td_path=td_path,
             mcp_url=mcp_url,
             mcp_profile=mcp_profile,
+            runner_bin=runner_bin,
+            reasoning_effort=reasoning_effort,
         )
         proc = subprocess.Popen(
             cmd,
@@ -770,6 +930,25 @@ def run_backend_cli(
                     "local_tool_calls": 0,
                 }
             return _parse_claude_output(stdout, wall)
+
+        if backend in ("codex", "codex-alpha"):
+            if proc.returncode != 0:
+                parsed_err = _parse_codex_output(stdout, wall)
+                detail = parsed_err.get("error") or stderr[-400:]
+                return {
+                    "ok": False,
+                    "error": f"{backend} rc={proc.returncode}: {detail}",
+                    "raw_text": stdout,
+                    "wall_seconds": round(wall, 2),
+                    "total_tokens": parsed_err.get("total_tokens", 0),
+                    "input_tokens": parsed_err.get("input_tokens", 0),
+                    "output_tokens": parsed_err.get("output_tokens", 0),
+                    "num_turns": parsed_err.get("num_turns", 0),
+                    "tool_calls": parsed_err.get("tool_calls", []),
+                    "mcp_tool_calls": parsed_err.get("mcp_tool_calls", 0),
+                    "local_tool_calls": parsed_err.get("local_tool_calls", 0),
+                }
+            return _parse_codex_output(stdout, wall)
 
         raise ValueError(f"unsupported backend: {backend}")
 
@@ -936,6 +1115,8 @@ def trial_matches_resume_identity(
     backend: str,
     model: str,
     treedb_bin: str = "",
+    runner_bin: str = "",
+    reasoning_effort: str = "",
 ) -> bool:
     """Return True only if a cached trial succeeded under the exact same experiment identity."""
     if not cached_trial.get("ok"):
@@ -945,6 +1126,10 @@ def trial_matches_resume_identity(
     if cached_trial.get("backend") != backend:
         return False
     if (cached_trial.get("model") or "") != (model or ""):
+        return False
+    if (cached_trial.get("runner_bin") or "") != (runner_bin or ""):
+        return False
+    if (cached_trial.get("reasoning_effort") or "") != (reasoning_effort or ""):
         return False
     if arm in TREEDB_ARMS and treedb_bin:
         if cached_trial.get("treedb_bin_fp") != treedb_bin_fingerprint(treedb_bin):
@@ -979,6 +1164,8 @@ def run_single_trial(
     treedb_bin: str,
     traj_dir: Path,
     timeout_s: int,
+    runner_bin: str = "",
+    reasoning_effort: str = "",
 ) -> dict[str, Any]:
     src_repo = resolve_prepared_repo_dir(repos_dir, task)
 
@@ -1032,6 +1219,8 @@ def run_single_trial(
                 mcp_url=mcp_url,
                 mcp_profile=mcp_profile,
                 timeout_s=timeout_s,
+                runner_bin=runner_bin,
+                reasoning_effort=reasoning_effort,
             )
         finally:
             if daemon is not None:
@@ -1060,6 +1249,8 @@ def run_single_trial(
             "arm": arm,
             "backend": backend,
             "model": model,
+            "runner_bin": runner_bin,
+            "reasoning_effort": reasoning_effort,
             "treedb_bin": treedb_bin if arm in TREEDB_ARMS else "",
             "treedb_bin_fp": treedb_bin_fingerprint(treedb_bin) if arm in TREEDB_ARMS else "",
             "ok": trial_ok,
@@ -1093,8 +1284,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="arm0_diff_only,arm1_vanilla_agent,arm2_treedb_base,arm3_treedb_skill",
         help="Comma-separated arms to execute",
     )
-    p.add_argument("--backend", choices=["agy", "claude"], default="agy")
+    p.add_argument("--backend", choices=["agy", "claude", "codex", "codex-alpha"], default="agy")
     p.add_argument("--model", default="")
+    p.add_argument("--runner-bin", default="", help="Optional explicit binary path (e.g. /path/to/npx)")
+    p.add_argument("--reasoning-effort", default="", help="Optional model_reasoning_effort override for codex backends")
     p.add_argument("--limit", type=int, default=0, help="Optional max tasks from manifest (0 = all)")
     p.add_argument("--concurrency", type=int, default=2)
     p.add_argument("--timeout", type=int, default=240)
@@ -1153,6 +1346,8 @@ def main(argv: list[str] | None = None) -> int:
                 backend=args.backend,
                 model=args.model,
                 treedb_bin=args.treedb_bin,
+                runner_bin=args.runner_bin,
+                reasoning_effort=args.reasoning_effort,
             ):
                 results_by_arm[arm].append(cached)
             else:
@@ -1169,6 +1364,8 @@ def main(argv: list[str] | None = None) -> int:
             treedb_bin=args.treedb_bin,
             traj_dir=Path(args.trajectories_dir),
             timeout_s=args.timeout,
+            runner_bin=args.runner_bin,
+            reasoning_effort=args.reasoning_effort,
         )
         with lock:
             results_by_arm[arm].append(tr)
