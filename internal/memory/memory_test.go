@@ -2,11 +2,13 @@ package memory_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
@@ -564,4 +566,319 @@ func TestMemoryPack_ChangedPathsDeterministic(t *testing.T) {
 	if byID[mB.ID].StaleCodeWarning {
 		t.Fatalf("expected StaleCodeWarning=false for unmodified pkg/b.go memory, got %+v", byID[mB.ID])
 	}
+}
+
+func TestRecall_SkipDriftCheckUnreachableCacheAndHandoffScan(t *testing.T) {
+	ctx := context.Background()
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not installed")
+	}
+
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "init")
+	head1 := runGit(t, repoDir, "rev-parse", "HEAD")
+
+	// Create a commit on a temporary branch, retain a memory linked to it, then
+	// delete & GC the branch so the commit becomes genuinely unreachable (like a
+	// rebased/squashed PR).
+	runGit(t, repoDir, "checkout", "-b", "tmp-rebased")
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() { _ = 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "add", "main.go")
+	runGit(t, repoDir, "commit", "-m", "temporary commit")
+	unreachableSHA := runGit(t, repoDir, "rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := memory.NewService(st)
+
+	if _, err := svc.Retain(ctx, memory.RetainInput{
+		Kind:            "fact",
+		Title:           "Squashed commit note",
+		Body:            "Linked to main.go at unreachable commit",
+		LinkedPaths:     []string{"main.go"},
+		LinkedCommitSHA: unreachableSHA,
+		DedupeMode:      "off",
+	}); err != nil {
+		t.Fatalf("Retain: %v", err)
+	}
+
+	// Switch back to main and prune tmp-rebased so unreachableSHA is gone from git.
+	runGit(t, repoDir, "checkout", "main")
+	runGit(t, repoDir, "branch", "-D", "tmp-rebased")
+	runGit(t, repoDir, "reflog", "expire", "--expire=now", "--all")
+	runGit(t, repoDir, "gc", "--prune=now")
+
+	// Install a tiny git wrapper in PATH AFTER fixture setup to count `git diff-tree` calls.
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(tmp, "diff_tree.log")
+	wrapper := fmt.Sprintf("#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"diff-tree\" ]; then\n    echo 1 >> %q\n    break\n  fi\ndone\nexec %q \"$@\"\n", logFile, realGit)
+	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	countDiffTree := func() int {
+		b, err := os.ReadFile(logFile)
+		if err != nil {
+			return 0
+		}
+		n := 0
+		for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+			if strings.TrimSpace(line) != "" {
+				n++
+			}
+		}
+		return n
+	}
+
+	// 1. First Recall spawns git diff-tree once and marks StaleCodeWarning=true.
+	r1, err := svc.Recall(ctx, memory.RecallOptions{TopK: 10})
+	if err != nil {
+		t.Fatalf("Recall 1: %v", err)
+	}
+	if r1.CheckedCommitSHA != head1 || len(r1.Memories) != 1 || !r1.Memories[0].StaleCodeWarning {
+		t.Fatalf("Recall 1 unexpected: sha=%q mems=%+v", r1.CheckedCommitSHA, r1.Memories)
+	}
+	if got := countDiffTree(); got != 1 {
+		t.Fatalf("expected 1 git diff-tree call after Recall 1, got %d", got)
+	}
+
+	// 2. Second Recall within 60s TTL hits negative cache (still 1 git diff-tree call).
+	r2, err := svc.Recall(ctx, memory.RecallOptions{TopK: 10})
+	if err != nil {
+		t.Fatalf("Recall 2: %v", err)
+	}
+	if len(r2.Memories) != 1 || !r2.Memories[0].StaleCodeWarning {
+		t.Fatalf("Recall 2 unexpected: %+v", r2.Memories)
+	}
+	if got := countDiffTree(); got != 1 {
+		t.Fatalf("expected negative cache hit (still 1 git diff-tree call), got %d", got)
+	}
+
+	// 3. SkipDriftCheck=true skips HEAD resolution and all drift checks.
+	rSkip, err := svc.Recall(ctx, memory.RecallOptions{TopK: 10, SkipDriftCheck: true})
+	if err != nil {
+		t.Fatalf("Recall SkipDriftCheck: %v", err)
+	}
+	if rSkip.CheckedCommitSHA != "" || len(rSkip.Memories) != 1 || rSkip.Memories[0].StaleCodeWarning {
+		t.Fatalf("SkipDriftCheck unexpected: sha=%q mems=%+v", rSkip.CheckedCommitSHA, rSkip.Memories)
+	}
+	if got := countDiffTree(); got != 1 {
+		t.Fatalf("expected SkipDriftCheck to avoid git diff-tree (still 1), got %d", got)
+	}
+
+	// 4. Advancing HEAD invalidates negative cache automatically.
+	if err := os.WriteFile(filepath.Join(repoDir, "extra.txt"), []byte("advance head\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "add", "extra.txt")
+	runGit(t, repoDir, "commit", "-m", "advance")
+	head2 := runGit(t, repoDir, "rev-parse", "HEAD")
+	if head2 == head1 {
+		t.Fatalf("expected HEAD to advance")
+	}
+	r3, err := svc.Recall(ctx, memory.RecallOptions{TopK: 10})
+	if err != nil {
+		t.Fatalf("Recall 3 after HEAD advance: %v", err)
+	}
+	if r3.CheckedCommitSHA != head2 || len(r3.Memories) != 1 || !r3.Memories[0].StaleCodeWarning {
+		t.Fatalf("Recall 3 unexpected: sha=%q mems=%+v", r3.CheckedCommitSHA, r3.Memories)
+	}
+	if got := countDiffTree(); got != 2 {
+		t.Fatalf("expected HEAD advance to invalidate negative cache (2 git diff-tree calls), got %d", got)
+	}
+
+	// 5. Bounded handoff scan respects TopK and SinceUnix.
+	for i := 0; i < 15; i++ {
+		if _, err := svc.Handoff(ctx, memory.HandoffInput{
+			Branch:        fmt.Sprintf("feat/h-%02d", i),
+			TaskRef:       fmt.Sprintf("T-%d", i),
+			Summary:       fmt.Sprintf("Handoff #%d", i),
+			SourceAgentID: "agy-test",
+		}); err != nil {
+			t.Fatalf("Handoff %d: %v", i, err)
+		}
+	}
+	hTop, err := svc.Recall(ctx, memory.RecallOptions{
+		Tier:            "handoff",
+		IncludeInactive: true,
+		SkipDriftCheck:  true,
+		TopK:            5,
+	})
+	if err != nil {
+		t.Fatalf("Recall handoffs TopK=5: %v", err)
+	}
+	if len(hTop.Memories) != 5 {
+		t.Fatalf("expected 5 handoffs, got %d", len(hTop.Memories))
+	}
+	hFuture, err := svc.Recall(ctx, memory.RecallOptions{
+		Tier:            "handoff",
+		IncludeInactive: true,
+		SkipDriftCheck:  true,
+		SinceUnix:       time.Now().UTC().Add(1 * time.Hour).Unix(),
+		TopK:            5,
+	})
+	if err != nil {
+		t.Fatalf("Recall handoffs future SinceUnix: %v", err)
+	}
+	if len(hFuture.Memories) != 0 {
+		t.Fatalf("expected 0 handoffs for future SinceUnix, got %d", len(hFuture.Memories))
+	}
+}
+
+func BenchmarkRecall_UnreachableDriftAndHandoffs(b *testing.B) {
+	ctx := context.Background()
+
+	b.Run("UnreachableDrift", func(b *testing.B) {
+		tmp := b.TempDir()
+		repoDir := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			b.Fatal(err)
+		}
+		runGit := func(args ...string) string {
+			b.Helper()
+			cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				b.Fatalf("git %v: %v\n%s", args, err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+		runGit("init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+			b.Fatal(err)
+		}
+		runGit("add", ".")
+		runGit("commit", "-m", "init")
+
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			b.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(tmp, "data")
+		cfg.DisableGitHub = true
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer st.Close()
+		svc := memory.NewService(st)
+
+		// 12 memories each linked to a distinct commit on a temporary branch that is
+		// then deleted & pruned (mirroring rebased/squashed PR commits in production).
+		runGit("checkout", "-b", "tmp-squash")
+		for i := 0; i < 12; i++ {
+			if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte(fmt.Sprintf("package main\nfunc main() { _ = %d }\n", i)), 0o644); err != nil {
+				b.Fatal(err)
+			}
+			runGit("add", "main.go")
+			runGit("commit", "-m", fmt.Sprintf("squash-%d", i))
+			sha := runGit("rev-parse", "HEAD")
+			if _, err := svc.Retain(ctx, memory.RetainInput{
+				Kind:            "fact",
+				Title:           fmt.Sprintf("Unreachable invariant %d", i),
+				Body:            fmt.Sprintf("Fact %d referencing main.go from squashed commit", i),
+				LinkedPaths:     []string{"main.go"},
+				LinkedCommitSHA: sha,
+				DedupeMode:      "off",
+			}); err != nil {
+				b.Fatalf("Retain %d: %v", i, err)
+			}
+		}
+		runGit("checkout", "main")
+		runGit("branch", "-D", "tmp-squash")
+		runGit("reflog", "expire", "--expire=now", "--all")
+		runGit("gc", "--prune=now")
+
+		// Warm one call so reachable/subdir setup is outside timed loop.
+		if _, err := svc.Recall(ctx, memory.RecallOptions{TopK: 20}); err != nil {
+			b.Fatalf("warmup Recall: %v", err)
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := svc.Recall(ctx, memory.RecallOptions{TopK: 20})
+			if err != nil {
+				b.Fatalf("Recall: %v", err)
+			}
+			if len(res.Memories) != 12 {
+				b.Fatalf("expected 12 memories, got %d", len(res.Memories))
+			}
+		}
+	})
+
+	b.Run("HandoffScan", func(b *testing.B) {
+		tmp := b.TempDir()
+		cfg := config.Config{
+			DataDir:       filepath.Join(tmp, "data"),
+			DisableGitHub: true,
+			DisableWatch:  true,
+		}
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer st.Close()
+		svc := memory.NewService(st)
+
+		// Populate 400 historical handoffs quickly via Retain(Tier:"handoff", DedupeMode:"off").
+		for i := 0; i < 400; i++ {
+			if _, err := svc.Retain(ctx, memory.RetainInput{
+				Kind:          "fact",
+				Tier:          "handoff",
+				Title:         fmt.Sprintf("Handoff #%d", i),
+				Body:          fmt.Sprintf("Handoff checkpoint #%d with context notes", i),
+				Tags:          []string{fmt.Sprintf("branch:feat/branch-%03d", i%10), fmt.Sprintf("task:ISSUE#%d", i)},
+				SourceAgentID: fmt.Sprintf("agent-%02d", i%4),
+				DedupeMode:    "off",
+			}); err != nil {
+				b.Fatalf("Retain handoff %d: %v", i, err)
+			}
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := svc.Recall(ctx, memory.RecallOptions{
+				Tier:            "handoff",
+				IncludeInactive: true,
+				TopK:            20,
+			})
+			if err != nil {
+				b.Fatalf("Recall handoffs: %v", err)
+			}
+			if len(res.Memories) != 20 {
+				b.Fatalf("expected 20 handoffs, got %d", len(res.Memories))
+			}
+		}
+	})
 }

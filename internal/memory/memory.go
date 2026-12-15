@@ -167,24 +167,26 @@ type RetainInput struct {
 
 // RecallOptions configures memory_recall.
 type RecallOptions struct {
-	Query                   string  `json:"query,omitempty"`
-	Mode                    string  `json:"mode,omitempty"` // "" (auto) | hybrid | vector | lexical
-	Namespace               string  `json:"namespace,omitempty"`
-	Kind                    string  `json:"kind,omitempty"`
-	Tier                    string  `json:"tier,omitempty"`
-	VerificationStatus      string  `json:"verification_status,omitempty"`
+	Query                   string   `json:"query,omitempty"`
+	Mode                    string   `json:"mode,omitempty"` // "" (auto) | hybrid | vector | lexical
+	Namespace               string   `json:"namespace,omitempty"`
+	Kind                    string   `json:"kind,omitempty"`
+	Tier                    string   `json:"tier,omitempty"`
+	VerificationStatus      string   `json:"verification_status,omitempty"`
 	Tag                     string   `json:"tag,omitempty"`
 	LinkedPath              string   `json:"linked_path,omitempty"`
 	LinkedPaths             []string `json:"linked_paths,omitempty"`
 	Ref                     string   `json:"ref,omitempty"`
-	AsOf                    string  `json:"as_of,omitempty"`
-	MinConfidence           float64 `json:"min_confidence,omitempty"`
-	IncludeInactive         bool    `json:"include_inactive,omitempty"`
-	IncludeExpired          bool    `json:"include_expired,omitempty"`
-	ExcludeHandoffs         bool    `json:"exclude_handoffs,omitempty"`
-	ExcludeInjectionFlagged bool    `json:"exclude_injection_flagged,omitempty"`
-	GraphHops               int     `json:"graph_hops,omitempty"` // 0 (default), 1, or 2
-	TopK                    int     `json:"top_k,omitempty"`
+	AsOf                    string   `json:"as_of,omitempty"`
+	MinConfidence           float64  `json:"min_confidence,omitempty"`
+	IncludeInactive         bool     `json:"include_inactive,omitempty"`
+	IncludeExpired          bool     `json:"include_expired,omitempty"`
+	ExcludeHandoffs         bool     `json:"exclude_handoffs,omitempty"`
+	ExcludeInjectionFlagged bool     `json:"exclude_injection_flagged,omitempty"`
+	SkipDriftCheck          bool     `json:"skip_drift_check,omitempty"`
+	SinceUnix               int64    `json:"since_unix,omitempty"`
+	GraphHops               int      `json:"graph_hops,omitempty"` // 0 (default), 1, or 2
+	TopK                    int      `json:"top_k,omitempty"`
 }
 
 // RecallResponse is returned by memory_recall.
@@ -213,11 +215,19 @@ type accessStat struct {
 	lastAccess int64
 }
 
-const maxDriftCacheEntries = 256
+const (
+	maxDriftCacheEntries = 256
+	unreachableDriftTTL  = 60 * time.Second
+)
 
 type driftCacheKey struct {
 	fromSHA string
 	toSHA   string
+}
+
+type driftCacheEntry struct {
+	check     commitDriftCheck
+	expiresAt time.Time // zero means never expires (reachable commit pairs are immutable)
 }
 
 // Service manages code-linked and global agent memories backed by a Store's agent_memories collection.
@@ -232,7 +242,7 @@ type Service struct {
 	subdirPrefix string
 
 	driftMu    sync.RWMutex
-	driftCache map[driftCacheKey]commitDriftCheck
+	driftCache map[driftCacheKey]driftCacheEntry
 
 	mutationTracker atomic.Pointer[func() func()]
 }
@@ -269,7 +279,7 @@ func NewService(st *store.Store) *Service {
 	return &Service{
 		store:      st,
 		access:     make(map[string]accessStat),
-		driftCache: make(map[driftCacheKey]commitDriftCheck),
+		driftCache: make(map[driftCacheKey]driftCacheEntry),
 	}
 }
 
@@ -369,11 +379,12 @@ func (s *Service) cachedSubdirPrefix(ctx context.Context, repoDir string) string
 
 func (s *Service) cachedCommitDrift(ctx context.Context, repoDir, fromSHA, toSHA string) (commitDriftCheck, error) {
 	key := driftCacheKey{fromSHA: fromSHA, toSHA: toSHA}
+	now := time.Now()
 	s.driftMu.RLock()
-	dc, ok := s.driftCache[key]
+	entry, ok := s.driftCache[key]
 	s.driftMu.RUnlock()
-	if ok {
-		return dc, nil
+	if ok && (!entry.check.unreachable || now.Before(entry.expiresAt)) {
+		return entry.check, nil
 	}
 	subdir := s.cachedSubdirPrefix(ctx, repoDir)
 	dc, err := computeCommitDrift(ctx, repoDir, subdir, fromSHA, toSHA)
@@ -381,18 +392,23 @@ func (s *Service) cachedCommitDrift(ctx context.Context, repoDir, fromSHA, toSHA
 		return commitDriftCheck{}, err
 	}
 	// Reachable git commit pairs are content-addressed and immutable forever;
-	// skip caching unreachable commits so later git fetches heal immediately.
-	if !dc.unreachable {
-		s.driftMu.Lock()
-		if s.driftCache == nil {
-			s.driftCache = make(map[driftCacheKey]commitDriftCheck)
-		}
-		if len(s.driftCache) >= maxDriftCacheEntries {
-			clear(s.driftCache)
-		}
-		s.driftCache[key] = dc
-		s.driftMu.Unlock()
+	// unreachable commits (rebased/squashed/shallow clones) are negatively cached
+	// for unreachableDriftTTL (60s) and automatically invalidated when toSHA
+	// (headSHA) advances, avoiding repeated git diff-tree spawns while still
+	// self-healing after git fetches.
+	newEntry := driftCacheEntry{check: dc}
+	if dc.unreachable {
+		newEntry.expiresAt = time.Now().Add(unreachableDriftTTL)
 	}
+	s.driftMu.Lock()
+	if s.driftCache == nil {
+		s.driftCache = make(map[driftCacheKey]driftCacheEntry)
+	}
+	if len(s.driftCache) >= maxDriftCacheEntries {
+		clear(s.driftCache)
+	}
+	s.driftCache[key] = newEntry
+	s.driftMu.Unlock()
 	return dc, nil
 }
 
@@ -1152,6 +1168,117 @@ func recentActivePage(ctx context.Context, col *collections.Collection, k int, m
 	return nil
 }
 
+// recentHandoffPage scans the TreeDB `updated_at` scalar index (bounded below by
+// sinceUnix when > 0) and decodes newest-first up to k matching handoffs (plus
+// exact UpdatedAt ties at the cutoff). Returns (records, true) when complete, or
+// (nil, false) when the bounded suffix cannot prove completeness and the caller
+// should fall back to FindByIndexValue("tier", "handoff").
+func recentHandoffPage(ctx context.Context, col *collections.Collection, k int, sinceUnix int64, matches func(MemoryRecord) bool) ([]MemoryRecord, bool) {
+	if col == nil || k <= 0 {
+		return nil, false
+	}
+	view, err := col.OpenCollectionReadView()
+	if err != nil {
+		return nil, false
+	}
+	defer view.Close()
+	reader, err := doccodec.NewReader(col)
+	if err != nil {
+		return nil, false
+	}
+	defer reader.Close()
+
+	var buf []byte
+	read := func(id []byte) (MemoryRecord, bool) {
+		var rec MemoryRecord
+		raw, _, found, err := view.GetIntoWithFormat(id, buf[:0])
+		if err != nil || !found {
+			return rec, false
+		}
+		buf = raw
+		doc, err := reader.JSON(raw)
+		if err != nil || DecodeMemoryRecord(doc, &rec) != nil {
+			return rec, false
+		}
+		return rec, true
+	}
+
+	lower := collections.IndexRangeBound{Value: int64(0), Inclusive: true}
+	if sinceUnix > 0 {
+		lower = collections.IndexRangeBound{Value: sinceUnix, Inclusive: true}
+	}
+	ringCap := max(4*k, 128)
+	ids := make([][]byte, ringCap)
+	next, count := 0, 0
+	truncated, err := view.VisitIndexRangeIDs("updated_at", collections.IndexRangeOptions{
+		Lower: lower,
+		Upper: collections.IndexRangeBound{Unbounded: true},
+	}, func(id []byte) (bool, error) {
+		ids[next] = append(ids[next][:0], id...)
+		next = (next + 1) % ringCap
+		count++
+		return true, ctx.Err()
+	})
+	if err != nil || truncated {
+		return nil, false
+	}
+	if count == 0 {
+		return []MemoryRecord{}, true
+	}
+
+	// If every ID in [lower, +inf) fit inside the ring buffer, we have the exact
+	// complete set in ascending updated_at order: walk newest-first and stop once
+	// we have k matches + all ties at the kth timestamp.
+	if count <= ringCap {
+		page := make([]MemoryRecord, 0, min(k, count))
+		for i := count - 1; i >= 0; i-- {
+			if ctx.Err() != nil {
+				return nil, false
+			}
+			rec, ok := read(ids[i])
+			if !ok {
+				return nil, false
+			}
+			if len(page) >= k && rec.UpdatedAt < page[k-1].UpdatedAt {
+				return page, true
+			}
+			if matches(rec) {
+				page = append(page, rec)
+			}
+		}
+		return page, true
+	}
+
+	// Ring wrapped: ids[next] is the oldest retained sentinel.
+	oldest, ok := read(ids[next])
+	if !ok {
+		return nil, false
+	}
+	page := make([]MemoryRecord, 0, k)
+	for i := 1; i < ringCap; i++ {
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		rec, ok := read(ids[(next+ringCap-i)%ringCap])
+		if !ok {
+			return nil, false
+		}
+		if len(page) >= k && rec.UpdatedAt < page[k-1].UpdatedAt {
+			return page, true
+		}
+		if rec.UpdatedAt <= oldest.UpdatedAt {
+			return nil, false
+		}
+		if matches(rec) {
+			page = append(page, rec)
+		}
+	}
+	if len(page) >= k {
+		return page, true
+	}
+	return nil, false
+}
+
 // Recall retrieves relevant memories by hybrid BM25F+vector search (when HasMemoryVectors),
 // lexical BM25F search, or filtered metadata lookup, applying bi-temporal validity (`as_of`),
 // soft verification+recency ranking, prompt-injection warnings, and git code-drift checks.
@@ -1308,26 +1435,37 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 
 	repoDir := strings.TrimSpace(s.store.Config().RepoDir)
 	targetSHA := ""
-	if ref := strings.TrimSpace(opts.Ref); ref != "" {
-		if err := validateGitRefToken(ref); err != nil {
-			return RecallResponse{}, err
-		}
-		if repoDir == "" {
-			return RecallResponse{}, errors.New("memory_recall ref requires a configured repository directory")
-		}
-		sha, err := gitResolveCommit(ctx, repoDir, ref)
-		if err != nil {
-			return RecallResponse{}, fmt.Errorf("memory_recall ref failed closed: %w", err)
-		}
-		targetSHA = sha
-	} else if repoDir != "" {
-		if sha, ok := ingest.ResolveGitHeadFast(ctx, repoDir); ok {
+	if !opts.SkipDriftCheck {
+		if ref := strings.TrimSpace(opts.Ref); ref != "" {
+			if err := validateGitRefToken(ref); err != nil {
+				return RecallResponse{}, err
+			}
+			if repoDir == "" {
+				return RecallResponse{}, errors.New("memory_recall ref requires a configured repository directory")
+			}
+			sha, err := gitResolveCommit(ctx, repoDir, ref)
+			if err != nil {
+				return RecallResponse{}, fmt.Errorf("memory_recall ref failed closed: %w", err)
+			}
 			targetSHA = sha
+		} else if repoDir != "" {
+			if sha, ok := ingest.ResolveGitHeadFast(ctx, repoDir); ok {
+				targetSHA = sha
+			}
 		}
 	}
 	resp.CheckedCommitSHA = targetSHA
 
 	matchesFilters := func(rec MemoryRecord) bool {
+		if opts.SinceUnix > 0 {
+			ts := rec.UpdatedAt
+			if ts == 0 {
+				ts = rec.CreatedAt
+			}
+			if ts > 0 && ts < opts.SinceUnix {
+				return false
+			}
+		}
 		if hasAsOf {
 			vf := rec.ValidFrom
 			if vf == 0 {
@@ -1717,6 +1855,28 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("namespace", nsFilter)
 		case kindFilter != "" && hasCollectionIndex(s.store.AgentMemories, "kind"):
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("kind", kindFilter)
+		case tierFilter == "handoff" && !hasAsOf && hasCollectionIndex(s.store.AgentMemories, "updated_at"):
+			if page, ok := recentHandoffPage(ctx, s.store.AgentMemories, topK, opts.SinceUnix, matchesFilters); ok {
+				matched = make([]scoredRec, 0, len(page))
+				for _, rec := range page {
+					matched = append(matched, scoredRec{rec: rec, score: float64(rec.UpdatedAt)})
+				}
+			} else if hasCollectionIndex(s.store.AgentMemories, "tier") {
+				candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("tier", tierFilter)
+				matched = make([]scoredRec, 0, min(len(candIDs), topK))
+			} else {
+				const pageSize = 4096
+				scanErr := doccodec.ForEachJSON(s.store.AgentMemories, pageSize, func(_, doc []byte) error {
+					var rec MemoryRecord
+					if DecodeMemoryRecord(doc, &rec) == nil && matchesFilters(rec) {
+						matched = append(matched, scoredRec{rec: rec, score: float64(rec.UpdatedAt)})
+					}
+					return nil
+				})
+				if scanErr != nil {
+					return RecallResponse{}, fmt.Errorf("scan agent_memories: %w", scanErr)
+				}
+			}
 		case !opts.IncludeInactive && !hasAsOf && hasCollectionIndex(s.store.AgentMemories, "active"):
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("active", true)
 			col := s.store.AgentMemories
@@ -1821,7 +1981,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 			v.InjectionWarning = true
 			v.InjectionSignals = sigs
 		}
-		if targetSHA != "" && len(m.rec.LinkedPaths) > 0 && m.rec.LinkedCommitSHA != "" {
+		if !opts.SkipDriftCheck && targetSHA != "" && len(m.rec.LinkedPaths) > 0 && m.rec.LinkedCommitSHA != "" {
 			v.CheckedCommitSHA = targetSHA
 			if m.rec.LinkedCommitSHA != targetSHA {
 				dc, ok := diffCache[m.rec.LinkedCommitSHA]
@@ -1860,7 +2020,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		// Non-git corpus or untracked document SHA-256 drift check via repo_files_meta.
 		// Runs independently of git commit drift (when no explicit git ref was supplied)
 		// so memories linked to both git-tracked files and untracked PDFs report all drift.
-		if !explicitGitRef && len(m.rec.LinkedFileHashes) > 0 {
+		if !opts.SkipDriftCheck && !explicitGitRef && len(m.rec.LinkedFileHashes) > 0 {
 			drifted := s.detectDocHashDrift(m.rec.LinkedFileHashes, fileHashCache)
 			if len(drifted) > 0 {
 				docReason := fmt.Sprintf("[STALE_DOC_DRIFT] %d linked document(s) changed or removed since memory capture", len(drifted))

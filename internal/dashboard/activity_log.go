@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"context"
 	"encoding/csv"
 	"net/http"
 	"sort"
@@ -144,7 +145,7 @@ func (h *Handler) handleActivityLog(w http.ResponseWriter, r *http.Request) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			handoffs, _ := h.collectMemories(r.Context(), repoFilter, "handoff", "", false, textFilter, true, limit)
+			handoffs := h.collectHandoffsForActivityLog(r.Context(), repoFilter, textFilter, sinceUnix, limit)
 			agentLow := strings.ToLower(agentFilter)
 			for _, mv := range handoffs {
 				ts := parseISOUnix(mv.UpdatedAt)
@@ -358,6 +359,99 @@ func (h *Handler) handleActivityLog(w http.ResponseWriter, r *http.Request) {
 		"entries": entries,
 		"counts":  counts,
 	})
+}
+
+func (h *Handler) collectHandoffsForActivityLog(
+	ctx context.Context,
+	repoFilter, textFilter string,
+	sinceUnix int64,
+	limit int,
+) []memory.MemoryView {
+	type target struct {
+		name string
+		svc  *memory.Service
+	}
+	var targets []target
+	reqRepo := h.canonicalRepoFilter(repoFilter)
+	if h.md == nil {
+		if h.standaloneMem != nil && (reqRepo == "" || strings.EqualFold(reqRepo, "global")) {
+			targets = append(targets, target{name: "global", svc: h.standaloneMem})
+		}
+	} else {
+		if reqRepo == "" || strings.EqualFold(reqRepo, "global") {
+			if gm := h.md.GlobalMemory(); gm != nil {
+				targets = append(targets, target{name: "global", svc: gm})
+			}
+		}
+		if !strings.EqualFold(reqRepo, "global") {
+			for _, mr := range h.md.Repos() {
+				if reqRepo != "" && !strings.EqualFold(mr.Name, reqRepo) {
+					continue
+				}
+				if memSvc := mr.ActiveMemory(); memSvc != nil {
+					targets = append(targets, target{name: mr.Name, svc: memSvc})
+				}
+			}
+		}
+	}
+
+	trimmedQuery := strings.TrimSpace(textFilter)
+	topK := limit
+	if topK <= 0 {
+		topK = 100
+	}
+	if trimmedQuery != "" && topK < 100 {
+		topK = 100
+	}
+	opts := memory.RecallOptions{
+		Tier:            "handoff",
+		Mode:            "lexical",
+		Query:           trimmedQuery,
+		IncludeInactive: true,
+		SkipDriftCheck:  true,
+		SinceUnix:       sinceUnix,
+		TopK:            topK,
+	}
+
+	results := make([][]memory.MemoryView, len(targets))
+	if len(targets) <= 1 {
+		for i, t := range targets {
+			if rec, err := t.svc.Recall(ctx, opts); err == nil {
+				results[i] = rec.Memories
+			}
+		}
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(len(targets))
+		for i, t := range targets {
+			i, t := i, t
+			go func() {
+				defer wg.Done()
+				if rec, err := t.svc.Recall(ctx, opts); err == nil {
+					results[i] = rec.Memories
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	var all []memory.MemoryView
+	for i, t := range targets {
+		for _, mv := range results[i] {
+			mv.Repo = t.name
+			all = append(all, mv)
+		}
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		return all[i].UpdatedAt > all[j].UpdatedAt
+	})
+	if limit > 0 && len(all) > limit {
+		all = all[:limit]
+	}
+	if all == nil {
+		all = []memory.MemoryView{}
+	}
+	return all
 }
 
 func parseISOUnix(iso string) int64 {

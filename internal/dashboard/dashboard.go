@@ -3058,6 +3058,7 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 		"total_traces":  res.TotalTraces,
 		"scanned_spans": res.ScannedSpans,
 		"truncated":     res.Truncated,
+		"has_more":      res.HasMore,
 	})
 }
 

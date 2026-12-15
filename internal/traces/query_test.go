@@ -796,3 +796,505 @@ func TestTraceQuery_RollupsDecryptErrorSampleWithCipher(t *testing.T) {
 		}
 	}
 }
+
+func populateLargeTraceFixture(tb testing.TB, enableRLS bool, numTraces, spansPerTrace int) (*TraceStore, time.Time) {
+	tb.Helper()
+	ts, err := OpenTraceStore(filepath.Join(tb.TempDir(), "traces-large-db"), TraceStoreOptions{
+		EnableEngineRLS: enableRLS,
+	})
+	if err != nil {
+		tb.Fatalf("OpenTraceStore(rls=%v): %v", enableRLS, err)
+	}
+	tb.Cleanup(func() { _ = ts.Close() })
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	batch := make([]SpanRecord, 0, 256)
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		if _, err := ts.WriteSpans(ctx, batch); err != nil {
+			tb.Fatalf("WriteSpans: %v", err)
+		}
+		batch = batch[:0]
+	}
+
+	// Each trace i in [0, numTraces) has spansPerTrace spans:
+	// - Root span at t0 = base + i*10s - 120s (deliberately older than newer traces' spans
+	//   so naive early-stop without ListByTraceID completion would miss root metadata,
+	//   duration, and earlier child spans).
+	// - Child spans spread up to latestStart = base + i*10s + 9s.
+	for i := 0; i < numTraces; i++ {
+		tid := fmt.Sprintf("tr-%04d", i)
+		tenant := "tenant-a"
+		repo := "tree-db/treedb"
+		if i%2 == 1 {
+			tenant = "tenant-b"
+			repo = "tree-db/treedb-repo-mcp"
+		}
+		latestBase := base.Add(time.Duration(i) * 10 * time.Second)
+		rootStart := latestBase.Add(-120 * time.Second)
+		rootID := fmt.Sprintf("sp-%04d-root", i)
+		batch = append(batch, SpanRecord{
+			TraceID:     tid,
+			SpanID:      rootID,
+			SessionID:   fmt.Sprintf("sess-%04d", i%16),
+			AgentID:     fmt.Sprintf("agent-%02d", i%8),
+			Client:      "agy",
+			Repo:        repo,
+			OpName:      "agent.turn",
+			Provider:    "anthropic",
+			Model:       "claude-sonnet-4-6",
+			Status:      "ok",
+			StartNs:     rootStart.UnixNano(),
+			DurationMs:  500,
+			InputTokens: 100,
+			TenantID:    tenant,
+			ACLGroups:   []string{"team-core"},
+		})
+		for sIdx := 1; sIdx < spansPerTrace; sIdx++ {
+			st := "ok"
+			errType := ""
+			tool := "search_code"
+			if sIdx == spansPerTrace-1 {
+				tool = "find_symbol"
+				if i%5 == 0 {
+					st = "error"
+					errType = "timeout"
+				}
+			}
+			// Latest span is at latestBase + 9s; intermediate spans earlier.
+			spanStart := latestBase.Add(time.Duration(sIdx) * 100 * time.Millisecond)
+			if sIdx == spansPerTrace-1 {
+				spanStart = latestBase.Add(9 * time.Second)
+			}
+			batch = append(batch, SpanRecord{
+				TraceID:      tid,
+				SpanID:       fmt.Sprintf("sp-%04d-%02d", i, sIdx),
+				ParentSpanID: rootID,
+				SessionID:    fmt.Sprintf("sess-%04d", i%16),
+				AgentID:      fmt.Sprintf("agent-%02d", i%8),
+				Client:       "agy",
+				Repo:         repo,
+				OpName:       "tool.call",
+				ToolName:     tool,
+				Status:       st,
+				ErrorType:    errType,
+				StartNs:      spanStart.UnixNano(),
+				DurationMs:   50,
+				InputTokens:  10,
+				TenantID:     tenant,
+				ACLGroups:    []string{"team-core"},
+			})
+			if len(batch) >= 256 {
+				flush()
+			}
+		}
+	}
+	flush()
+	return ts, base
+}
+
+func TestListTraces_EarlyStopPreservesNewestOrderAndRLS(t *testing.T) {
+	ctx := context.Background()
+	const (
+		numTraces     = 260
+		spansPerTrace = 20 // 5,200 spans total
+		limit         = 20
+	)
+	for _, enableRLS := range []bool{false, true} {
+		t.Run(fmt.Sprintf("EngineRLS=%v", enableRLS), func(t *testing.T) {
+			ts, _ := populateLargeTraceFixture(t, enableRLS, numTraces, spansPerTrace)
+
+			// 1. Default newest-first query (Limit=20, Offset=0, Query="", MaxScanSpans=0)
+			// must early-stop well below DefaultMaxScanSpans while preserving exact
+			// multi-span metadata via ListByTraceID completion.
+			res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: limit})
+			if err != nil {
+				t.Fatalf("ListTraces: %v", err)
+			}
+			if len(res.Traces) != limit {
+				t.Fatalf("expected %d traces, got %d", limit, len(res.Traces))
+			}
+			if res.Truncated {
+				t.Fatalf("expected Truncated=false for normal page-limit early stop (not scan-budget exhaustion)")
+			}
+			if res.ScannedSpans >= 1000 {
+				t.Fatalf("expected early-stop ScannedSpans << %d (want < 1000), got %d", DefaultMaxScanSpans, res.ScannedSpans)
+			}
+			for i, tr := range res.Traces {
+				wantIdx := numTraces - 1 - i
+				wantID := fmt.Sprintf("tr-%04d", wantIdx)
+				if tr.TraceID != wantID {
+					t.Fatalf("trace[%d]: got %q, want %q", i, tr.TraceID, wantID)
+				}
+				if tr.SpanCount != spansPerTrace {
+					t.Fatalf("trace %s: got SpanCount=%d, want %d", tr.TraceID, tr.SpanCount, spansPerTrace)
+				}
+				if tr.RootOpName != "agent.turn" {
+					t.Fatalf("trace %s: got RootOpName=%q, want agent.turn", tr.TraceID, tr.RootOpName)
+				}
+				// Duration spans from rootStart (latestBase-120s) to latest span end (latestBase+9s+50ms) = 129050ms.
+				if tr.DurationMs != 129050 {
+					t.Fatalf("trace %s: got DurationMs=%d, want 129050", tr.TraceID, tr.DurationMs)
+				}
+				wantInputTokens := int64(100 + (spansPerTrace-1)*10)
+				if tr.InputTokens != wantInputTokens {
+					t.Fatalf("trace %s: got InputTokens=%d, want %d", tr.TraceID, tr.InputTokens, wantInputTokens)
+				}
+				wantErr := 0
+				if wantIdx%5 == 0 {
+					wantErr = 1
+				}
+				if tr.ErrorCount != wantErr {
+					t.Fatalf("trace %s: got ErrorCount=%d, want %d", tr.TraceID, tr.ErrorCount, wantErr)
+				}
+				if len(tr.Tools) != 2 || tr.Tools[0] != "find_symbol" || tr.Tools[1] != "search_code" {
+					t.Fatalf("trace %s: unexpected Tools=%v", tr.TraceID, tr.Tools)
+				}
+			}
+
+			// 2. Offset > 0 fallback still returns exact paginated slice.
+			page2, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 10, Offset: 5})
+			if err != nil {
+				t.Fatalf("ListTraces offset=5: %v", err)
+			}
+			if len(page2.Traces) != 10 {
+				t.Fatalf("offset=5: got %d traces, want 10", len(page2.Traces))
+			}
+			for i, tr := range page2.Traces {
+				wantID := fmt.Sprintf("tr-%04d", numTraces-1-5-i)
+				if tr.TraceID != wantID {
+					t.Fatalf("offset=5 trace[%d]: got %q, want %q", i, tr.TraceID, wantID)
+				}
+			}
+
+			// 3. RLS tenant isolation: tenant-a must ONLY see even-numbered traces with exact counts.
+			rlsRes, err := ts.ListTraces(ctx, ListTracesQuery{
+				Limit: 10,
+				Scope: &SecurityContext{TenantID: "tenant-a"},
+			})
+			if err != nil {
+				t.Fatalf("ListTraces tenant-a: %v", err)
+			}
+			if len(rlsRes.Traces) != 10 {
+				t.Fatalf("tenant-a: got %d traces, want 10", len(rlsRes.Traces))
+			}
+			for i, tr := range rlsRes.Traces {
+				wantIdx := (numTraces - 2) - 2*i
+				wantID := fmt.Sprintf("tr-%04d", wantIdx)
+				if tr.TraceID != wantID {
+					t.Fatalf("tenant-a trace[%d]: got %q, want %q", i, tr.TraceID, wantID)
+				}
+				if tr.SpanCount != spansPerTrace {
+					t.Fatalf("tenant-a trace %s: got SpanCount=%d, want %d", tr.TraceID, tr.SpanCount, spansPerTrace)
+				}
+				if tr.Repo != "tree-db/treedb" {
+					t.Fatalf("tenant-a trace %s leaked repo %q", tr.TraceID, tr.Repo)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkListTraces_LargeStore(b *testing.B) {
+	ctx := context.Background()
+	for _, enableRLS := range []bool{false, true} {
+		b.Run(fmt.Sprintf("EngineRLS=%v", enableRLS), func(b *testing.B) {
+			ts, _ := populateLargeTraceFixture(b, enableRLS, 260, 20) // 5,200 spans across 260 traces
+			b.ReportAllocs()
+			b.ResetTimer()
+			var totalScanned int64
+			for i := 0; i < b.N; i++ {
+				res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 20})
+				if err != nil {
+					b.Fatalf("ListTraces: %v", err)
+				}
+				if len(res.Traces) != 20 {
+					b.Fatalf("expected 20 traces, got %d", len(res.Traces))
+				}
+				totalScanned += int64(res.ScannedSpans)
+			}
+			b.ReportMetric(float64(totalScanned)/float64(b.N), "scanned_spans/op")
+		})
+	}
+}
+
+func TestListTraces_EarlyStopEncryptedMetadataOnlyAndDescFieldOrder(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "traces-enc-order-db")
+	cipher := xorQueryTestCipher{key: 0x3c}
+
+	// Write encrypted multi-span traces: newest trace has older span with
+	// Model="old-model" / Provider="old-provider" / ErrorType="old-error" and
+	// newer span with Model="new-model" / Provider="new-provider" / ErrorType="new-error".
+	writer, err := OpenTraceStore(dir, TraceStoreOptions{
+		PayloadCipher:   cipher,
+		PayloadEncAlg:   "xor-test",
+		PayloadKeyID:    "k1",
+		EnableEngineRLS: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore writer: %v", err)
+	}
+	base := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	spans := []SpanRecord{
+		// Older filler traces so Limit=1 triggers early stop.
+		{
+			TraceID:    "tr-older-1",
+			SpanID:     "sp-older-1",
+			OpName:     "llm.chat",
+			Model:      "filler-model",
+			Status:     "ok",
+			StartNs:    base.Add(-30 * time.Minute).UnixNano(),
+			DurationMs: 100,
+			InputText:  "secret filler 1",
+			TenantID:   "tenant-a",
+		},
+		{
+			TraceID:    "tr-older-2",
+			SpanID:     "sp-older-2",
+			OpName:     "llm.chat",
+			Model:      "filler-model",
+			Status:     "ok",
+			StartNs:    base.Add(-20 * time.Minute).UnixNano(),
+			DurationMs: 100,
+			InputText:  "secret filler 2",
+			TenantID:   "tenant-a",
+		},
+		// Target newest multi-span trace: root span is older than filler-2!
+		{
+			TraceID:      "tr-newest",
+			SpanID:       "sp-newest-root",
+			OpName:       "agent.turn",
+			SessionID:    "sess-old",
+			Provider:     "old-provider",
+			Model:        "old-model",
+			Status:       "error",
+			ErrorType:    "old-error",
+			ErrorMessage: "encrypted old error",
+			StartNs:      base.Add(-25 * time.Minute).UnixNano(),
+			DurationMs:   100,
+			InputText:    "encrypted root prompt",
+			TenantID:     "tenant-a",
+		},
+		{
+			TraceID:      "tr-newest",
+			SpanID:       "sp-newest-child",
+			ParentSpanID: "sp-newest-root",
+			OpName:       "llm.chat",
+			SessionID:    "sess-new",
+			Provider:     "new-provider",
+			Model:        "new-model",
+			Status:       "error",
+			ErrorType:    "new-error",
+			ErrorMessage: "encrypted new error",
+			StartNs:      base.Add(-1 * time.Minute).UnixNano(),
+			DurationMs:   200,
+			InputText:    "encrypted child prompt",
+			TenantID:     "tenant-a",
+		},
+	}
+	if _, err := writer.WriteSpans(ctx, spans); err != nil {
+		_ = writer.Close()
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close writer: %v", err)
+	}
+
+	// Reopen WITHOUT PayloadCipher: ListTraces must succeed on early-stopped
+	// encrypted multi-span traces without attempting payload decryption!
+	readerNoCipher, err := OpenTraceStore(dir, TraceStoreOptions{
+		EnableEngineRLS: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore without cipher: %v", err)
+	}
+	defer readerNoCipher.Close()
+
+	earlyRes, err := readerNoCipher.ListTraces(ctx, ListTracesQuery{
+		Limit: 1,
+		Scope: &SecurityContext{RedactPayloads: true},
+	})
+	if err != nil {
+		t.Fatalf("ListTraces early-stop without cipher: %v", err)
+	}
+	fullRes, err := readerNoCipher.ListTraces(ctx, ListTracesQuery{
+		Limit:        1,
+		MaxScanSpans: 100,
+		Scope:        &SecurityContext{RedactPayloads: true},
+	})
+	if err != nil {
+		t.Fatalf("ListTraces full-scan without cipher: %v", err)
+	}
+	if len(earlyRes.Traces) != 1 || len(fullRes.Traces) != 1 {
+		t.Fatalf("expected 1 trace in both results, got early=%d full=%d", len(earlyRes.Traces), len(fullRes.Traces))
+	}
+	got, want := earlyRes.Traces[0], fullRes.Traces[0]
+	if got.TraceID != "tr-newest" || got.SpanCount != 2 || got.RootOpName != "agent.turn" {
+		t.Fatalf("unexpected early-stop summary: %+v", got)
+	}
+	if got.Model != "new-model" || got.Provider != "new-provider" || got.SessionID != "sess-new" || got.ErrorType != "new-error" {
+		t.Fatalf("expected newest-span fields (desc order), got Model=%q Provider=%q SessionID=%q ErrorType=%q", got.Model, got.Provider, got.SessionID, got.ErrorType)
+	}
+	if got.Model != want.Model || got.Provider != want.Provider || got.SessionID != want.SessionID || got.ErrorType != want.ErrorType || got.SpanCount != want.SpanCount || got.DurationMs != want.DurationMs || got.ErrorCount != want.ErrorCount {
+		t.Fatalf("early-stop summary diverged from full-scan summary:\nearly=%+v\nfull =%+v", got, want)
+	}
+}
+
+func TestListTraces_PageLimitNotTruncatedNegativeStartNsAndCompletionBudget(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("PageLimit50Of51NotTruncated", func(t *testing.T) {
+		ts := openTestTraceStore(t)
+		base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		spans := make([]SpanRecord, 51)
+		for i := 0; i < 51; i++ {
+			spans[i] = SpanRecord{
+				TraceID:    fmt.Sprintf("tr-%03d", i),
+				SpanID:     fmt.Sprintf("sp-%03d", i),
+				OpName:     "llm.chat",
+				Status:     "ok",
+				StartNs:    base.Add(time.Duration(i) * time.Second).UnixNano(),
+				DurationMs: 10,
+			}
+		}
+		if _, err := ts.WriteSpans(ctx, spans); err != nil {
+			t.Fatalf("WriteSpans: %v", err)
+		}
+		res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 50})
+		if err != nil {
+			t.Fatalf("ListTraces: %v", err)
+		}
+		if len(res.Traces) != 50 {
+			t.Fatalf("expected 50 traces, got %d", len(res.Traces))
+		}
+		if res.Truncated {
+			t.Fatalf("expected Truncated=false for normal 50-of-51 page limit, got true")
+		}
+		if !res.HasMore {
+			t.Fatalf("expected HasMore=true for 50-of-51 early-stopped page")
+		}
+		if res.Traces[0].TraceID != "tr-050" || res.Traces[49].TraceID != "tr-001" {
+			t.Fatalf("unexpected page order: first=%q last=%q", res.Traces[0].TraceID, res.Traces[49].TraceID)
+		}
+	})
+
+	t.Run("NegativeStartNsCutoffUsesIndexKey", func(t *testing.T) {
+		ts := openTestTraceStore(t)
+		// Lexical trace ID order is tr-a (-3) -> tr-b (-5) -> tr-z (-1); all
+		// map to the same startNsDesc key (math.MaxInt64), so Limit=1 must NOT
+		// prematurely stop before visiting tr-z.
+		spans := []SpanRecord{
+			{TraceID: "tr-a", SpanID: "sp-a", OpName: "op", Status: "ok", StartNs: -3, DurationMs: 5},
+			{TraceID: "tr-b", SpanID: "sp-b", OpName: "op", Status: "ok", StartNs: -5, DurationMs: 5},
+			{TraceID: "tr-z", SpanID: "sp-z", OpName: "op", Status: "ok", StartNs: -1, DurationMs: 5},
+		}
+		if _, err := ts.WriteSpans(ctx, spans); err != nil {
+			t.Fatalf("WriteSpans: %v", err)
+		}
+		res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 1})
+		if err != nil {
+			t.Fatalf("ListTraces negative StartNs: %v", err)
+		}
+		if len(res.Traces) != 1 {
+			t.Fatalf("expected 1 trace, got %d", len(res.Traces))
+		}
+		if res.Traces[0].TraceID != "tr-z" {
+			t.Fatalf("expected newest negative StartNs trace tr-z, got %q", res.Traces[0].TraceID)
+		}
+		if res.Truncated {
+			t.Fatalf("expected Truncated=false for negative StartNs page")
+		}
+		if !res.HasMore {
+			t.Fatalf("expected HasMore=true when 1 of 3 negative StartNs traces returned")
+		}
+	})
+
+	t.Run("CompletionRespectsMaxScanBudget", func(t *testing.T) {
+		ts := openTestTraceStore(t)
+		base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		// Trace 2 (newest): 4 spans (1 newest error/model span + 3 older ok spans
+		// whose SpanIDs sort lexically BEFORE sp-2-z-new so a truncated trace_id
+		// index read would miss sp-2-z-new unless the discovered accumulator is
+		// preserved!).
+		// Trace 1 (middle): 4 spans (1 recent + 3 older)
+		// Trace 0 (oldest): 1 span (triggers early stop after Limit=2)
+		newestStart := base.Add(30 * time.Second).UnixNano()
+		var spans []SpanRecord
+		spans = append(spans,
+			SpanRecord{
+				TraceID:    "tr-2",
+				SpanID:     "sp-2-z-new",
+				OpName:     "tool",
+				Model:      "newest-model",
+				Status:     "error",
+				ErrorType:  "newest-err",
+				StartNs:    newestStart,
+				DurationMs: 10,
+			},
+			SpanRecord{TraceID: "tr-1", SpanID: "sp-1-z-new", OpName: "tool", Model: "tr1-model", Status: "ok", StartNs: base.Add(20 * time.Second).UnixNano(), DurationMs: 10},
+			SpanRecord{TraceID: "tr-0", SpanID: "sp-0-old", OpName: "tool", Status: "ok", StartNs: base.Add(10 * time.Second).UnixNano(), DurationMs: 10},
+		)
+		for i := 0; i < 3; i++ {
+			spans = append(spans,
+				SpanRecord{TraceID: "tr-2", SpanID: fmt.Sprintf("sp-2-a-old-%d", i), OpName: "op", Model: "old-model", Status: "ok", StartNs: base.Add(time.Duration(i) * time.Second).UnixNano(), DurationMs: 10},
+				SpanRecord{TraceID: "tr-1", SpanID: fmt.Sprintf("sp-1-a-old-%d", i), OpName: "op", Model: "old-model", Status: "ok", StartNs: base.Add(time.Duration(i) * time.Second).UnixNano(), DurationMs: 10},
+			)
+		}
+		if _, err := ts.WriteSpans(ctx, spans); err != nil {
+			t.Fatalf("WriteSpans: %v", err)
+		}
+
+		// With MaxScanSpans=5 and Limit=2: initial scan reads 2 spans (tr-2, tr-1)
+		// before stopping at tr-0; remaining budget is 3, which cannot complete all
+		// 4+4=8 spans of tr-2 & tr-1 -> must stop at budget, account for completed
+		// spans in ScannedSpans (5), set Truncated=true, AND preserve tr-2's
+		// discovered newest span metadata (LatestStartNs, Model, Status, ErrorType).
+		res, err := ts.listTracesWithEarlyStop(ctx, ListTracesQuery{Limit: 2, MaxScanSpans: 5}, true)
+		if err != nil {
+			t.Fatalf("listTracesWithEarlyStop: %v", err)
+		}
+		if len(res.Traces) != 2 {
+			t.Fatalf("expected 2 traces, got %d", len(res.Traces))
+		}
+		if !res.Truncated {
+			t.Fatalf("expected Truncated=true when completion exceeds remaining maxScan budget")
+		}
+		if res.ScannedSpans != 5 {
+			t.Fatalf("expected ScannedSpans=5 (2 initial + 3 completion within budget), got %d", res.ScannedSpans)
+		}
+		if res.Traces[0].TraceID != "tr-2" {
+			t.Fatalf("expected tr-2 first, got %q", res.Traces[0].TraceID)
+		}
+		if res.Traces[0].LatestStartNs != newestStart || res.Traces[0].Model != "newest-model" || res.Traces[0].Status != "error" || res.Traces[0].ErrorType != "newest-err" {
+			t.Fatalf("truncated completion lost discovered newest span metadata: %+v", res.Traces[0])
+		}
+	})
+
+	t.Run("SingleMultiSpanTraceLimit1HasMoreFalse", func(t *testing.T) {
+		ts := openTestTraceStore(t)
+		spans := []SpanRecord{
+			{TraceID: "tr-only", SpanID: "sp-new", OpName: "tool", Status: "ok", StartNs: 100, DurationMs: 5},
+			{TraceID: "tr-only", SpanID: "sp-old", OpName: "root", Status: "ok", StartNs: 90, DurationMs: 15},
+		}
+		if _, err := ts.WriteSpans(ctx, spans); err != nil {
+			t.Fatalf("WriteSpans: %v", err)
+		}
+		res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 1})
+		if err != nil {
+			t.Fatalf("ListTraces: %v", err)
+		}
+		if len(res.Traces) != 1 || res.Traces[0].TraceID != "tr-only" || res.Traces[0].SpanCount != 2 {
+			t.Fatalf("unexpected single-trace result: %+v", res.Traces)
+		}
+		if res.HasMore {
+			t.Fatalf("expected HasMore=false when only 1 distinct trace exists (with 2 spans) and Limit=1")
+		}
+		if res.Truncated {
+			t.Fatalf("expected Truncated=false for single 2-span trace")
+		}
+	})
+}
