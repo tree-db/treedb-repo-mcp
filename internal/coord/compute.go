@@ -1010,6 +1010,34 @@ func (s *Service) shadowMemGBLocked(hostID string, nowUnix int64) float64 {
 	return math.Round(total*100) / 100
 }
 
+func (s *Service) loadComputeHostsStrictLocked() ([]ComputeHostRecord, error) {
+	if s.computeHostCol == nil {
+		return nil, errors.New("coord: compute host collection not initialized")
+	}
+	var hosts []ComputeHostRecord
+	err := forEachDoc(s.computeHostCol, func(_, doc []byte) error {
+		var h ComputeHostRecord
+		if decErr := DecodeComputeHostRecord(doc, &h); decErr != nil {
+			return fmt.Errorf("coord: decode compute host record: %w", decErr)
+		}
+		if h.HostID == "" {
+			return errors.New("coord: compute host record missing host_id")
+		}
+		hosts = append(hosts, h)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(hosts, func(i, j int) bool {
+		if hosts[i].Kind != hosts[j].Kind {
+			return kindOrder(hosts[i].Kind) < kindOrder(hosts[j].Kind)
+		}
+		return hosts[i].HostID < hosts[j].HostID
+	})
+	return hosts, nil
+}
+
 func (s *Service) loadComputeHostsLocked() []ComputeHostRecord {
 	if s.computeHostCol == nil {
 		return nil
@@ -1086,14 +1114,117 @@ func waiterSelectorMatchesHost(w ComputeWaiterRecord, h ComputeHostRecord) bool 
 	return true
 }
 
+func staticHostInfeasibilityReason(
+	h ComputeHostRecord,
+	explicitHost string,
+	allowHosts, denyHosts, reqTags, reqAnyTags []string,
+	allowCloud bool,
+	reqSlots int,
+	reqExclusive bool,
+	reqEstMem float64,
+) string {
+	if explicitHost != "" && h.HostID != explicitHost {
+		return "host does not match requested host_id"
+	}
+	if len(allowHosts) > 0 && !containsString(allowHosts, h.HostID) {
+		return "host not in requested host_ids"
+	}
+	if len(denyHosts) > 0 && containsString(denyHosts, h.HostID) {
+		return "excluded by exclude_hosts"
+	}
+	explicitlyTargetsHost := explicitHost == h.HostID || containsString(allowHosts, h.HostID)
+	if h.Kind == "cloud" && !allowCloud && len(reqTags) == 0 && len(reqAnyTags) == 0 && !explicitlyTargetsHost {
+		return "cloud host requires allow_cloud=true or require_tags"
+	}
+	if !hasAllTags(h.Tags, reqTags) {
+		return "missing required tags"
+	}
+	if !hasAnyTag(h.Tags, reqAnyTags) {
+		return "missing any of require_any_tags"
+	}
+	if reqExclusive && !h.AllowExclusive {
+		return "host disallows exclusive leases"
+	}
+	if h.ExclusiveOnly && !reqExclusive {
+		return "host is exclusive_only (e.g. isolated benchmark box)"
+	}
+	if !reqExclusive && h.MaxSlots > 0 && reqSlots > h.MaxSlots {
+		return fmt.Sprintf("requested slots=%d exceeds host max_slots=%d", reqSlots, h.MaxSlots)
+	}
+	if h.MemTotalGB > 0 && reqEstMem > 0 && h.MemReserveGB+reqEstMem > h.MemTotalGB {
+		maxEstMem := math.Max(0, h.MemTotalGB-h.MemReserveGB)
+		return fmt.Sprintf("requested est_mem_gb=%.1fGB + reserve=%.1fGB (%.1fGB) exceeds host mem_total=%.1fGB (max est_mem_gb=%.1fGB)",
+			reqEstMem, h.MemReserveGB, h.MemReserveGB+reqEstMem, h.MemTotalGB, maxEstMem)
+	}
+	return ""
+}
+
+func (s *Service) hasStaticallyFeasibleHost(
+	hosts []ComputeHostRecord,
+	explicitHost string,
+	allowHosts, denyHosts, reqTags, reqAnyTags []string,
+	allowCloud bool,
+	reqSlots int,
+	reqExclusive bool,
+	reqEstMem float64,
+	nowUnix int64,
+) (bool, string) {
+	if explicitHost != "" {
+		for _, h := range hosts {
+			if h.HostID != explicitHost {
+				continue
+			}
+			if s.isHostExpired(h, nowUnix) {
+				return false, fmt.Sprintf("ephemeral host %q has expired", explicitHost)
+			}
+			if reason := staticHostInfeasibilityReason(h, explicitHost, allowHosts, denyHosts, reqTags, reqAnyTags, allowCloud, reqSlots, reqExclusive, reqEstMem); reason != "" {
+				return false, fmt.Sprintf("host %q cannot satisfy request: %s", explicitHost, reason)
+			}
+			return true, ""
+		}
+		return false, fmt.Sprintf("host %q is not registered", explicitHost)
+	}
+
+	nonExpired := 0
+	matchedAllow := 0
+	var reasons []string
+	for _, h := range hosts {
+		if s.isHostExpired(h, nowUnix) {
+			continue
+		}
+		nonExpired++
+		if len(allowHosts) > 0 && !containsString(allowHosts, h.HostID) {
+			continue
+		}
+		matchedAllow++
+		reason := staticHostInfeasibilityReason(h, "", allowHosts, denyHosts, reqTags, reqAnyTags, allowCloud, reqSlots, reqExclusive, reqEstMem)
+		if reason == "" {
+			return true, ""
+		}
+		reasons = append(reasons, fmt.Sprintf("%s: %s", h.HostID, reason))
+	}
+	if nonExpired == 0 {
+		return false, "no registered compute hosts available"
+	}
+	if len(allowHosts) > 0 && matchedAllow == 0 {
+		return false, fmt.Sprintf("none of requested host_ids %v are registered", allowHosts)
+	}
+	return false, fmt.Sprintf("no registered compute host can satisfy request (%s)", strings.Join(reasons, "; "))
+}
+
 func waiterMatchesHostForDrain(w ComputeWaiterRecord, h ComputeHostRecord) bool {
-	if !waiterSelectorMatchesHost(w, h) {
-		return false
-	}
-	if h.MemTotalGB > 0 && w.EstMemGB > 0 && h.MemTotalGB < h.MemReserveGB+w.EstMemGB {
-		return false
-	}
-	return true
+	return staticHostInfeasibilityReason(
+		h,
+		normalizeHostID(w.HostID),
+		normalizeHostIDs(w.HostIDs),
+		normalizeHostIDs(w.ExcludeHosts),
+		normalizeTags(w.RequireTags),
+		normalizeTags(w.RequireAnyTags),
+		w.AllowCloud,
+		w.Slots,
+		w.Exclusive,
+		w.EstMemGB,
+	) == ""
 }
 
 func exclusiveWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRecord) *ComputeWaiterRecord {
@@ -1289,18 +1420,26 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 		case !hasAnyTag(h.Tags, reqAnyTags):
 			st.Eligible = false
 			st.SkipReason = "missing any of require_any_tags"
-		case st.ExclusiveHeld && !req.Force:
-			st.Eligible = false
-			st.SkipReason = "exclusive lease held"
 		case reqExclusive && !h.AllowExclusive:
 			st.Eligible = false
 			st.SkipReason = "host disallows exclusive leases"
-		case reqExclusive && st.UsedSlots > 0 && !req.Force:
-			st.Eligible = false
-			st.SkipReason = fmt.Sprintf("exclusive requested but %d slot(s) busy", st.UsedSlots)
 		case h.ExclusiveOnly && !reqExclusive && !req.Force:
 			st.Eligible = false
 			st.SkipReason = "host is exclusive_only (e.g. isolated benchmark box)"
+		case !reqExclusive && h.MaxSlots > 0 && reqSlots > h.MaxSlots && !req.Force:
+			st.Eligible = false
+			st.SkipReason = fmt.Sprintf("requested slots=%d exceeds host max_slots=%d", reqSlots, h.MaxSlots)
+		case h.MemTotalGB > 0 && reqEstMem > 0 && h.MemReserveGB+reqEstMem > h.MemTotalGB && !req.Force:
+			st.Eligible = false
+			maxEstMem := math.Max(0, h.MemTotalGB-h.MemReserveGB)
+			st.SkipReason = fmt.Sprintf("requested est_mem_gb=%.1fGB + reserve=%.1fGB (%.1fGB) exceeds host mem_total=%.1fGB (max est_mem_gb=%.1fGB)",
+				reqEstMem, h.MemReserveGB, h.MemReserveGB+reqEstMem, h.MemTotalGB, maxEstMem)
+		case st.ExclusiveHeld && !req.Force:
+			st.Eligible = false
+			st.SkipReason = "exclusive lease held"
+		case reqExclusive && st.UsedSlots > 0 && !req.Force:
+			st.Eligible = false
+			st.SkipReason = fmt.Sprintf("exclusive requested but %d slot(s) busy", st.UsedSlots)
 		case blockingExcl != nil:
 			st.Eligible = false
 			st.SkipReason = fmt.Sprintf("draining for queued exclusive waiter %s", blockingExcl.AgentID)
@@ -1586,6 +1725,33 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 			}
 		}
 		if in.WaitIfBusy {
+			hosts, hostsErr := s.loadComputeHostsStrictLocked()
+			if hostsErr != nil {
+				s.mu.Unlock()
+				return ComputeLeaseResult{}, hostsErr
+			}
+			feasible, infeasibleReason := s.hasStaticallyFeasibleHost(
+				hosts,
+				explicitHost,
+				allowHosts,
+				denyHosts,
+				in.RequireTags,
+				in.RequireAnyTags,
+				in.AllowCloud,
+				reqSlots,
+				reqExclusive,
+				reqEstMem,
+				nowUnix,
+			)
+			if !feasible {
+				s.mu.Unlock()
+				return ComputeLeaseResult{
+					Acquired:   false,
+					Queued:     false,
+					Reason:     fmt.Sprintf("unfillable compute request — not queued: %s (adjust est_mem_gb/slots/selectors or register a matching host)", infeasibleReason),
+					Candidates: candidates,
+				}, nil
+			}
 			waiter, pos, wErr := s.enqueueComputeWaiterLocked(in, wd, reqSlots, reqExclusive, reqEstMem, ttl, now)
 			s.mu.Unlock()
 			if wErr != nil {

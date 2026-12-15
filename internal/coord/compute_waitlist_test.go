@@ -753,27 +753,53 @@ func TestComputeExclusiveWaiterAutoPickTagsCloudInfeasibleAndExpiry(t *testing.T
 		t.Fatalf("cancel agent-excl-lan: %v", err)
 	}
 
-	// 2. Explicit-host exclusive waiters with unsatisfied EstMemGB or RequireTags must NOT block shared acquires.
+	// 2. Explicit-host exclusive requests with unsatisfied EstMemGB or RequireTags are
+	//    rejected immediately (not parked in the waitlist), and even if a persisted waiter
+	//    becomes infeasible later (e.g. after a host resize), it must NOT block shared acquires.
 	// host-plain has MemTotalGB=16, MemReserveGB=4 -> EstMemGB=20 (4+20=24 > 16) can never fit.
 	qBadMem, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
 		HostID: "host-plain", AgentID: "agent-excl-bigmem", Workload: "bench", Exclusive: &exclTrue,
 		EstMemGB: 20, WaitIfBusy: true,
 	})
-	if err != nil || !qBadMem.Queued {
-		t.Fatalf("expected agent-excl-bigmem queued, got err=%v res=%+v", err, qBadMem)
+	if err != nil || qBadMem.Acquired || qBadMem.Queued {
+		t.Fatalf("expected agent-excl-bigmem rejected (not queued), got err=%v res=%+v", err, qBadMem)
+	}
+	if !strings.Contains(qBadMem.Reason, "unfillable") || !strings.Contains(qBadMem.Reason, "max est_mem_gb=12.0GB") {
+		t.Fatalf("expected actionable max est_mem_gb reason, got %q", qBadMem.Reason)
 	}
 	qBadTags, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
 		HostID: "host-plain", AgentID: "agent-excl-gpu", Workload: "bench", Exclusive: &exclTrue,
 		RequireTags: []string{"gpu"}, WaitIfBusy: true,
 	})
-	if err != nil || !qBadTags.Queued {
-		t.Fatalf("expected agent-excl-gpu queued, got err=%v res=%+v", err, qBadTags)
+	if err != nil || qBadTags.Acquired || qBadTags.Queued {
+		t.Fatalf("expected agent-excl-gpu rejected (not queued), got err=%v res=%+v", err, qBadTags)
+	}
+	if !strings.Contains(qBadTags.Reason, "unfillable") || !strings.Contains(qBadTags.Reason, "missing required tags") {
+		t.Fatalf("expected actionable missing required tags reason, got %q", qBadTags.Reason)
+	}
+	// Also verify defense-in-depth drain check on a pre-existing persisted infeasible waiter.
+	svc.mu.Lock()
+	_, _, err = svc.enqueueComputeWaiterLocked(
+		ComputeAcquireInput{HostID: "host-plain", AgentID: "agent-legacy-bigmem", Workload: "bench", Exclusive: &exclTrue, EstMemGB: 20, WaitIfBusy: true},
+		resolveWorkloadDefaults("bench"), 1, true, 20, DefaultComputeLeaseTTLSec, now,
+	)
+	svc.mu.Unlock()
+	if err != nil {
+		t.Fatalf("seed legacy infeasible waiter: %v", err)
 	}
 	okPlainAfterInfeasible, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
 		HostID: "host-plain", AgentID: "shared-plain-2", Workload: "go-build", Slots: 1,
 	})
 	if err != nil || !okPlainAfterInfeasible.Acquired {
 		t.Fatalf("expected infeasible explicit-host exclusive waiters not to block host-plain, got err=%v res=%+v", err, okPlainAfterInfeasible)
+	}
+	// AdvanceComputeWaitlist must auto-evict the persisted infeasible waiter and notify the agent.
+	if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+		t.Fatalf("advance waitlist for legacy infeasible waiter: %v", err)
+	}
+	legacyInbox, err := svc.Inbox(ctx, InboxOptions{AgentID: "agent-legacy-bigmem"})
+	if err != nil || len(legacyInbox.Messages) == 0 || !strings.Contains(legacyInbox.Messages[0].Body, "max est_mem_gb=12.0GB") {
+		t.Fatalf("expected eviction notice for agent-legacy-bigmem, got err=%v msgs=%+v", err, legacyInbox.Messages)
 	}
 
 	// 3. Expired exclusive waiter (now > waiter.ExpiresAt) no longer blocks shared acquires.
@@ -1258,5 +1284,181 @@ func TestComputeWaitlistSelectorPreservationAndPendingOfferTagCheck(t *testing.T
 	}
 	if !found2Slot {
 		t.Fatalf("expected 2-slot waiter for agy-res to survive 1-slot direct grant, waitlist=%+v", snap2.Waitlist)
+	}
+}
+
+func TestComputeWaitlistRejectsUnfillableRequestsAndAutoEvictsOnHostResize(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 15, 21, 0, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time { return now }
+
+	reserve6 := 6.0
+	allowExclFalse := false
+	exclOnlyTrue := true
+	for _, h := range []RegisterComputeHostInput{
+		{HostID: "host111", Kind: "lan", OS: "linux", Cores: 16, MemTotalGB: 29, MemReserveGB: &reserve6, MaxSlots: 4, Tags: []string{"bench", "linux"}},
+		{HostID: "host185", Kind: "lan", OS: "linux", Cores: 12, MemTotalGB: 31, MemReserveGB: &reserve6, MaxSlots: 2, Tags: []string{"linux"}},
+		{HostID: "host-excl-only", Kind: "lan", OS: "linux", Cores: 8, MemTotalGB: 32, MemReserveGB: &reserve6, MaxSlots: 2, ExclusiveOnly: &exclOnlyTrue, Tags: []string{"bench"}},
+		{HostID: "laptop", Kind: "local", OS: "darwin", Cores: 8, MemTotalGB: 16, MemReserveGB: &reserve6, MaxSlots: 1, AllowExclusive: &allowExclFalse, Tags: []string{"macos"}},
+	} {
+		if _, err := svc.RegisterComputeHost(ctx, h); err != nil {
+			t.Fatalf("register %s: %v", h.HostID, err)
+		}
+	}
+
+	// Occupy host111 exclusively (exact reproduction of busy host111 + est_mem_gb=24 > 29-6=23).
+	exclTrue := true
+	exclFalse := false
+	held111, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "holder-111", Workload: "bench", Exclusive: &exclTrue, EstMemGB: 8,
+	})
+	if err != nil || !held111.Acquired {
+		t.Fatalf("holder-111 acquire: err=%v res=%+v", err, held111)
+	}
+	held185, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host185", AgentID: "holder-185", Workload: "go-test-race", Slots: 2, EstMemGB: 6,
+	})
+	if err != nil || !held185.Acquired {
+		t.Fatalf("holder-185 acquire: err=%v res=%+v", err, held185)
+	}
+
+	// 1. est_mem_gb=24 on host111 (24+6=30 > 29) MUST NOT queue even while host111 is busy!
+	tooBig, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agy-24g", Workload: "bench", Exclusive: &exclTrue, EstMemGB: 24, WaitIfBusy: true,
+	})
+	if err != nil || tooBig.Acquired || tooBig.Queued {
+		t.Fatalf("expected est_mem_gb=24 on host111 rejected without queuing, got err=%v res=%+v", err, tooBig)
+	}
+	if !strings.Contains(tooBig.Reason, "max est_mem_gb=23.0GB") {
+		t.Fatalf("expected max est_mem_gb=23.0GB hint, got %q", tooBig.Reason)
+	}
+
+	// 2. Exact boundary est_mem_gb=23 on host111 (23+6=29 <= 29) queues cleanly.
+	okBoundary, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agy-23g", Workload: "bench", Exclusive: &exclTrue, EstMemGB: 23, WaitIfBusy: true,
+	})
+	if err != nil || !okBoundary.Queued || okBoundary.Waiter == nil {
+		t.Fatalf("expected est_mem_gb=23 on host111 to queue, got err=%v res=%+v", err, okBoundary)
+	}
+
+	// 3. Slots exceeding max_slots on explicit host -> rejected.
+	tooManySlots, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host185", AgentID: "agy-slots", Workload: "go-build", Slots: 3, Exclusive: &exclFalse, WaitIfBusy: true,
+	})
+	if err != nil || tooManySlots.Queued || !strings.Contains(tooManySlots.Reason, "exceeds host max_slots=2") {
+		t.Fatalf("expected slots=3 > max_slots=2 rejected, got err=%v res=%+v", err, tooManySlots)
+	}
+
+	// 4. Exclusive on allow_exclusive=false host -> rejected.
+	noExcl, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "laptop", AgentID: "agy-lap-excl", Workload: "bench", Exclusive: &exclTrue, EstMemGB: 4, WaitIfBusy: true,
+	})
+	if err != nil || noExcl.Queued || !strings.Contains(noExcl.Reason, "disallows exclusive") {
+		t.Fatalf("expected exclusive on laptop rejected, got err=%v res=%+v", err, noExcl)
+	}
+
+	// 5. Shared on exclusive_only=true host -> rejected.
+	exclOnlyReject, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host-excl-only", AgentID: "agy-shared-eo", Workload: "go-build", Slots: 1, Exclusive: &exclFalse, WaitIfBusy: true,
+	})
+	if err != nil || exclOnlyReject.Queued || !strings.Contains(exclOnlyReject.Reason, "exclusive_only") {
+		t.Fatalf("expected shared on exclusive_only host rejected, got err=%v res=%+v", err, exclOnlyReject)
+	}
+
+	// 6. Unknown explicit host -> rejected.
+	unknownHost, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host999", AgentID: "agy-unknown", Workload: "go-build", WaitIfBusy: true,
+	})
+	if err != nil || unknownHost.Queued || !strings.Contains(unknownHost.Reason, "not registered") {
+		t.Fatalf("expected unknown host rejected, got err=%v res=%+v", err, unknownHost)
+	}
+
+	// 7. auto_pick with est_mem_gb=99 exceeding all hosts -> rejected.
+	tooBigPool, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, AgentID: "agy-99g", Workload: "bench", Exclusive: &exclTrue, EstMemGB: 99, WaitIfBusy: true,
+	})
+	if err != nil || tooBigPool.Queued || !strings.Contains(tooBigPool.Reason, "no registered compute host can satisfy request") {
+		t.Fatalf("expected est_mem_gb=99 auto_pick rejected, got err=%v res=%+v", err, tooBigPool)
+	}
+
+	// 8. auto_pick with est_mem_gb=24, require_tags=["linux"]: host111 cannot fit (23G max),
+	//    but host185 (31-6=25G max, currently busy) CAN fit -> queues cleanly!
+	fits185, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, RequireTags: []string{"linux"}, AgentID: "agy-24g-auto", Workload: "bench", Exclusive: &exclTrue, EstMemGB: 24, WaitIfBusy: true,
+	})
+	if err != nil || !fits185.Queued {
+		t.Fatalf("expected est_mem_gb=24 auto_pick to queue because host185 fits, got err=%v res=%+v", err, fits185)
+	}
+
+	// 9. Raising host111 mem_reserve_gb from 6 -> 8 makes agy-23g (23+8=31 > 29) unfillable;
+	//    RegisterComputeHost advances waitlist, auto-evicts agy-23g, and sends a high-priority notice!
+	reserve8 := 8.0
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host111", MemReserveGB: &reserve8,
+	}); err != nil {
+		t.Fatalf("update host111 reserve: %v", err)
+	}
+	snap, err := svc.ComputePoolSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range snap.Waitlist {
+		if w.AgentID == "agy-23g" {
+			t.Fatalf("expected agy-23g auto-evicted after host111 reserve raised to 8GB, waitlist=%+v", snap.Waitlist)
+		}
+	}
+	inbox23, err := svc.Inbox(ctx, InboxOptions{AgentID: "agy-23g"})
+	if err != nil || len(inbox23.Messages) == 0 || !strings.Contains(inbox23.Messages[0].Subject, "unfillable") || !strings.Contains(inbox23.Messages[0].Body, "max est_mem_gb=21.0GB") {
+		t.Fatalf("expected unfillable eviction notice for agy-23g, got err=%v msgs=%+v", err, inbox23.Messages)
+	}
+
+	// 10. Transient offline/draining host MUST still allow wait_if_busy queuing.
+	if _, err := svc.SetComputeHostStatus(ctx, "host185", "offline"); err != nil {
+		t.Fatalf("set host185 offline: %v", err)
+	}
+	qOffline, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host185", AgentID: "agy-wait-offline", Workload: "go-build", EstMemGB: 4, WaitIfBusy: true,
+	})
+	if err != nil || !qOffline.Queued {
+		t.Fatalf("expected transient offline host to still allow queuing, got err=%v res=%+v", err, qOffline)
+	}
+
+	// 11. Malformed host record (missing host_id) causes loadComputeHostsStrictLocked to fail;
+	//     advanceWaitlistLocked must skip destructive eviction so valid waiters are preserved!
+	svc.mu.Lock()
+	putErr := svc.putDoc(svc.computeHostCol, []byte("zzz-corrupt"), []byte(`{"kind":"lan"}`))
+	svc.mu.Unlock()
+	if putErr != nil {
+		t.Fatalf("insert corrupt host record: %v", putErr)
+	}
+	if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+		t.Fatalf("advance waitlist with corrupt host record: %v", err)
+	}
+	snapAfterCorrupt, err := svc.ComputePoolSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundOffline := false
+	for _, w := range snapAfterCorrupt.Waitlist {
+		if w.AgentID == "agy-wait-offline" {
+			foundOffline = true
+		}
+	}
+	if !foundOffline {
+		t.Fatalf("expected valid waiter agy-wait-offline preserved when host registry scan fails, waitlist=%+v", snapAfterCorrupt.Waitlist)
+	}
+	offlineInbox, err := svc.Inbox(ctx, InboxOptions{AgentID: "agy-wait-offline"})
+	if err != nil || len(offlineInbox.Messages) != 0 {
+		t.Fatalf("expected no false eviction notice when host registry scan fails, got err=%v msgs=%+v", err, offlineInbox.Messages)
+	}
+	// Acquisition with WaitIfBusy must also propagate the registry scan error rather than
+	// falsely rejecting as unfillable against an incomplete host list.
+	if res, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host185", AgentID: "agy-wait-scan-err", Workload: "go-build", EstMemGB: 4, WaitIfBusy: true,
+	}); err == nil || !strings.Contains(err.Error(), "missing host_id") {
+		t.Fatalf("expected strict host scan error during WaitIfBusy acquire, got err=%v res=%+v", err, res)
 	}
 }

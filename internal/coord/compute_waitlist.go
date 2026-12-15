@@ -685,12 +685,48 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool
 		})
 	}
 
-	// 3. Scan active FIFO waitlist and offer eligible hosts.
+	// 3. Scan active FIFO waitlist, evict statically unfillable waiters, and offer eligible hosts.
+	hosts, hostsErr := s.loadComputeHostsStrictLocked()
 	waiters := s.loadComputeWaitersLocked(now)
 	var waitersAhead []ComputeWaiterRecord
 	for _, w := range waiters {
 		if _, skip := justRequeued[w.WaiterID]; skip {
 			continue
+		}
+		if hostsErr == nil {
+			if feasible, infeasibleReason := s.hasStaticallyFeasibleHost(
+				hosts,
+				normalizeHostID(w.HostID),
+				normalizeHostIDs(w.HostIDs),
+				normalizeHostIDs(w.ExcludeHosts),
+				normalizeTags(w.RequireTags),
+				normalizeTags(w.RequireAnyTags),
+				w.AllowCloud,
+				w.Slots,
+				w.Exclusive,
+				w.EstMemGB,
+				nowUnix,
+			); !feasible {
+				if deleted, err := s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID)); err == nil && deleted {
+					mutated = true
+					targetLabel := normalizeHostID(w.HostID)
+					if targetLabel == "" {
+						targetLabel = "compute pool"
+					}
+					msgs = append(msgs, SendMessageInput{
+						FromAgentID: computeSchedulerAgentID,
+						ToAgentID:   w.AgentID,
+						Priority:    "high",
+						Repo:        w.Repo,
+						TaskRef:     w.TaskRef,
+						Subject:     fmt.Sprintf("Compute waitlist entry removed — unfillable request (%s)", targetLabel),
+						Body: fmt.Sprintf("Your compute waitlist entry %s was removed because no registered compute host can satisfy it: %s. "+
+							"Re-acquire with adjusted est_mem_gb, slots, or host selectors.",
+							w.WaiterID, infeasibleReason),
+					})
+				}
+				continue
+			}
 		}
 		excl := w.Exclusive
 		req := ComputeAcquireInput{
