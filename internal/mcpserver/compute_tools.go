@@ -79,30 +79,33 @@ type computeHostParams struct {
 }
 
 type computeLeaseParams struct {
-	Action       string                      `json:"action"`
-	LeaseID      string                      `json:"lease_id"`
-	HostID       string                      `json:"host_id"`
-	AutoPick     bool                        `json:"auto_pick"`
-	AgentID      string                      `json:"agent_id"`
-	SessionID    string                      `json:"session_id"`
-	Repo         string                      `json:"repo"`
-	TaskRef      string                      `json:"task_ref"`
-	Workload     string                      `json:"workload"`
-	Slots        int                         `json:"slots"`
-	Exclusive    *bool                       `json:"exclusive"`
-	EstMemGB     float64                     `json:"est_mem_gb"`
-	AllowCloud   bool                        `json:"allow_cloud"`
-	PreferTags   []string                    `json:"prefer_tags"`
-	RequireTags  []string                    `json:"require_tags"`
-	Force        bool                        `json:"force"`
-	TTLSec       int64                       `json:"ttl_sec"`
-	WaitIfBusy   bool                        `json:"wait_if_busy"`
-	WaitTTLSec   int64                       `json:"wait_ttl_sec"`
-	WaiterID     string                      `json:"waiter_id"`
-	Reason       string                      `json:"reason"`
-	IncludeStale bool                        `json:"include_stale"`
-	Status       string                      `json:"status"`
-	HostPressure *coord.ComputePressureInput `json:"host_pressure"`
+	Action         string                      `json:"action"`
+	LeaseID        string                      `json:"lease_id"`
+	HostID         string                      `json:"host_id"`
+	HostIDs        []string                    `json:"host_ids"`
+	ExcludeHosts   []string                    `json:"exclude_hosts"`
+	AutoPick       bool                        `json:"auto_pick"`
+	AgentID        string                      `json:"agent_id"`
+	SessionID      string                      `json:"session_id"`
+	Repo           string                      `json:"repo"`
+	TaskRef        string                      `json:"task_ref"`
+	Workload       string                      `json:"workload"`
+	Slots          int                         `json:"slots"`
+	Exclusive      *bool                       `json:"exclusive"`
+	EstMemGB       float64                     `json:"est_mem_gb"`
+	AllowCloud     bool                        `json:"allow_cloud"`
+	PreferTags     []string                    `json:"prefer_tags"`
+	RequireTags    []string                    `json:"require_tags"`
+	RequireAnyTags []string                    `json:"require_any_tags"`
+	Force          bool                        `json:"force"`
+	TTLSec         int64                       `json:"ttl_sec"`
+	WaitIfBusy     bool                        `json:"wait_if_busy"`
+	WaitTTLSec     int64                       `json:"wait_ttl_sec"`
+	WaiterID       string                      `json:"waiter_id"`
+	Reason         string                      `json:"reason"`
+	IncludeStale   bool                        `json:"include_stale"`
+	Status         string                      `json:"status"`
+	HostPressure   *coord.ComputePressureInput `json:"host_pressure"`
 }
 
 func decodeComputePressureInput(data []byte, out *coord.ComputePressureInput) error {
@@ -209,6 +212,10 @@ func decodeComputeLeaseParams(data []byte, out *computeLeaseParams) error {
 			out.LeaseID, err = jsoncodec.String(val, dt, &scratch)
 		case "host_id", "host":
 			out.HostID, err = jsoncodec.String(val, dt, &scratch)
+		case "host_ids":
+			out.HostIDs, err = jsoncodec.StringSlice(val, dt, &scratch)
+		case "exclude_hosts":
+			out.ExcludeHosts, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "auto_pick":
 			out.AutoPick, err = jsoncodec.Bool(val, dt)
 		case "agent_id":
@@ -235,6 +242,8 @@ func decodeComputeLeaseParams(data []byte, out *computeLeaseParams) error {
 			out.PreferTags, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "require_tags":
 			out.RequireTags, err = jsoncodec.StringSlice(val, dt, &scratch)
+		case "require_any_tags":
+			out.RequireAnyTags, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "force":
 			out.Force, err = jsoncodec.Bool(val, dt)
 		case "ttl_sec":
@@ -417,21 +426,24 @@ func (s *Server) handleComputeLeaseTool(ctx context.Context, args []byte) toolCa
 		return jsonToolResult(snap)
 	case "recommend":
 		rec, err := coordSvc.RecommendComputeHost(ctx, coord.ComputeAcquireInput{
-			HostID:       params.HostID,
-			AutoPick:     true,
-			AgentID:      aid,
-			SessionID:    sid,
-			Repo:         params.Repo,
-			TaskRef:      params.TaskRef,
-			Workload:     params.Workload,
-			Slots:        params.Slots,
-			Exclusive:    params.Exclusive,
-			EstMemGB:     params.EstMemGB,
-			AllowCloud:   params.AllowCloud,
-			PreferTags:   params.PreferTags,
-			RequireTags:  params.RequireTags,
-			Force:        params.Force,
-			HostPressure: params.HostPressure,
+			HostID:         params.HostID,
+			HostIDs:        params.HostIDs,
+			ExcludeHosts:   params.ExcludeHosts,
+			AutoPick:       true,
+			AgentID:        aid,
+			SessionID:      sid,
+			Repo:           params.Repo,
+			TaskRef:        params.TaskRef,
+			Workload:       params.Workload,
+			Slots:          params.Slots,
+			Exclusive:      params.Exclusive,
+			EstMemGB:       params.EstMemGB,
+			AllowCloud:     params.AllowCloud,
+			PreferTags:     params.PreferTags,
+			RequireTags:    params.RequireTags,
+			RequireAnyTags: params.RequireAnyTags,
+			Force:          params.Force,
+			HostPressure:   params.HostPressure,
 		})
 		if err != nil {
 			return errToolResult(err.Error())
@@ -443,24 +455,27 @@ func (s *Server) handleComputeLeaseTool(ctx context.Context, args []byte) toolCa
 			taskRef = strings.TrimSpace(params.Reason)
 		}
 		res, err := coordSvc.AcquireComputeLease(ctx, coord.ComputeAcquireInput{
-			HostID:       params.HostID,
-			AutoPick:     params.AutoPick || strings.TrimSpace(params.HostID) == "",
-			AgentID:      aid,
-			SessionID:    sid,
-			Repo:         params.Repo,
-			TaskRef:      taskRef,
-			Workload:     params.Workload,
-			Slots:        params.Slots,
-			Exclusive:    params.Exclusive,
-			EstMemGB:     params.EstMemGB,
-			AllowCloud:   params.AllowCloud,
-			PreferTags:   params.PreferTags,
-			RequireTags:  params.RequireTags,
-			Force:        params.Force,
-			TTLSec:       params.TTLSec,
-			WaitIfBusy:   params.WaitIfBusy,
-			WaitTTLSec:   params.WaitTTLSec,
-			HostPressure: params.HostPressure,
+			HostID:         params.HostID,
+			HostIDs:        params.HostIDs,
+			ExcludeHosts:   params.ExcludeHosts,
+			AutoPick:       params.AutoPick || strings.TrimSpace(params.HostID) == "",
+			AgentID:        aid,
+			SessionID:      sid,
+			Repo:           params.Repo,
+			TaskRef:        taskRef,
+			Workload:       params.Workload,
+			Slots:          params.Slots,
+			Exclusive:      params.Exclusive,
+			EstMemGB:       params.EstMemGB,
+			AllowCloud:     params.AllowCloud,
+			PreferTags:     params.PreferTags,
+			RequireTags:    params.RequireTags,
+			RequireAnyTags: params.RequireAnyTags,
+			Force:          params.Force,
+			TTLSec:         params.TTLSec,
+			WaitIfBusy:     params.WaitIfBusy,
+			WaitTTLSec:     params.WaitTTLSec,
+			HostPressure:   params.HostPressure,
 		})
 		if err != nil {
 			return errToolResult(err.Error())

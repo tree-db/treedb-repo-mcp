@@ -856,6 +856,23 @@ function renderWaitlistPanel(ctx, needle) {
         actionNode = el('div', { class: 'waitlist-actions' }, cancelBtn);
       }
 
+      let hostTarget = item.host_id || '';
+      if (!hostTarget && Array.isArray(item.host_ids) && item.host_ids.length) {
+        hostTarget = item.host_ids.join('|');
+      }
+      if (!hostTarget) {
+        if (Array.isArray(item.require_tags) && item.require_tags.length) {
+          hostTarget = `tags:${item.require_tags.join('&')}`;
+        } else if (Array.isArray(item.require_any_tags) && item.require_any_tags.length) {
+          hostTarget = `any-tag:${item.require_any_tags.join('|')}`;
+        } else {
+          hostTarget = 'auto';
+        }
+      }
+      if (Array.isArray(item.exclude_hosts) && item.exclude_hosts.length) {
+        hostTarget += ` (-${item.exclude_hosts.join(',')})`;
+      }
+
       return el('div', {
         class: `waitlist-row${isOffer ? ' waitlist-row-offer' : ''}`,
         dataset: { waiterId: item.waiter_id || '' },
@@ -863,7 +880,7 @@ function renderWaitlistPanel(ctx, needle) {
         el('span', { class: `badge tabular ${isOffer ? 'badge-info' : ''}` }, posLabel),
         el('span', { class: 'waitlist-agent mono' }, item.agent_id || '—'),
         el('span', { class: 'waitlist-id mono muted', title: item.waiter_id }, item.waiter_id || '—'),
-        el('span', { class: 'badge' }, item.host_id || 'auto'),
+        el('span', { class: 'badge', title: hostTarget }, hostTarget),
         el('div', { class: 'waitlist-workload' },
           el('span', { class: 'badge' }, item.workload || 'custom'),
           item.exclusive ? el('span', { class: 'badge badge-warn' }, 'EXCL') : null,

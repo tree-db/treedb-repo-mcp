@@ -560,3 +560,125 @@ func TestMCPAgentAndComputeLeaseListIncludeStale(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPComputeLeaseMultiHostAndTagSelectors(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		SocketPath:   filepath.Join(tmp, "multi.sock"),
+		DefaultRepo:  "snissn/demo",
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		Defaults: config.RepoSettings{
+			DisableGitHub: &noGH,
+			DisableWatch:  &noWatch,
+		},
+		Repos: []config.RepoEntry{
+			{
+				Name:    "snissn/demo",
+				Path:    repoDir,
+				DataDir: filepath.Join(tmp, "data", "demo"),
+				Pinned:  true,
+			},
+		},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer md.Close()
+
+	srv, err := mcpserver.NewMultiFromDaemon(md)
+	if err != nil {
+		t.Fatalf("NewMultiFromDaemon: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	call := func(name string, args map[string]any) (string, bool) {
+		t.Helper()
+		b, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": name, "arguments": args},
+		})
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("call %s: %v", name, err)
+		}
+		defer resp.Body.Close()
+		var env struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+			t.Fatalf("decode %s: %v", name, err)
+		}
+		if len(env.Result.Content) == 0 {
+			return "", env.Result.IsError
+		}
+		return env.Result.Content[0].Text, env.Result.IsError
+	}
+
+	for _, h := range []map[string]any{
+		{"action": "register", "host_id": "laptop", "kind": "local", "os": "darwin", "cores": 8, "mem_total_gb": 16, "max_slots": 1, "tags": []string{"macos"}},
+		{"action": "register", "host_id": "host111", "kind": "lan", "os": "linux", "cores": 16, "mem_total_gb": 29, "max_slots": 4, "tags": []string{"bench", "gpu", "linux"}},
+		{"action": "register", "host_id": "host171", "kind": "lan", "os": "linux", "cores": 10, "mem_total_gb": 30, "max_slots": 3, "tags": []string{"bench", "gpu", "linux"}},
+	} {
+		if txt, isErr := call("compute_host", h); isErr {
+			t.Fatalf("register host %v failed: %s", h["host_id"], txt)
+		}
+	}
+
+	// host_ids=["host171","laptop"] selects host171 over laptop.
+	txt, isErr := call("compute_lease", map[string]any{
+		"action":        "acquire",
+		"host_ids":      []string{"host171", "laptop"},
+		"exclude_hosts": []string{"laptop"},
+		"agent_id":      "agy-sel-1",
+		"workload":      "go-build",
+	})
+	if isErr {
+		t.Fatalf("acquire with host_ids/exclude_hosts failed: %s", txt)
+	}
+	var acq coord.ComputeLeaseResult
+	if err := json.Unmarshal([]byte(txt), &acq); err != nil || !acq.Acquired || acq.Host == nil || acq.Host.HostID != "host171" {
+		t.Fatalf("expected acquired on host171, got err=%v res=%+v", err, acq)
+	}
+
+	// require_any_tags=["macos","nonexistent"] recommends laptop via MCP tool.
+	recTxt, isErr := call("compute_lease", map[string]any{
+		"action":           "recommend",
+		"require_any_tags": []string{"macos", "nonexistent"},
+		"workload":         "go-build",
+	})
+	if isErr {
+		t.Fatalf("recommend with require_any_tags failed: %s", recTxt)
+	}
+	var rec coord.ComputeRecommendation
+	if err := json.Unmarshal([]byte(recTxt), &rec); err != nil || rec.Recommended == nil || rec.Recommended.Host.HostID != "laptop" {
+		t.Fatalf("expected laptop recommendation, got err=%v rec=%+v", err, rec)
+	}
+}

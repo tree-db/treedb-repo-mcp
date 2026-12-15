@@ -206,6 +206,10 @@ func DecodeComputeWaiterRecord(data []byte, rec *ComputeWaiterRecord) error {
 			rec.SessionID, err = jsoncodec.String(val, dt, &scratch)
 		case "host_id":
 			rec.HostID, err = jsoncodec.String(val, dt, &scratch)
+		case "host_ids":
+			rec.HostIDs, err = jsoncodec.StringSlice(val, dt, &scratch)
+		case "exclude_hosts":
+			rec.ExcludeHosts, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "workload":
 			rec.Workload, err = jsoncodec.String(val, dt, &scratch)
 		case "repo":
@@ -222,6 +226,8 @@ func DecodeComputeWaiterRecord(data []byte, rec *ComputeWaiterRecord) error {
 			rec.EstMemGB, err = jsoncodec.Float64(val, dt)
 		case "require_tags":
 			rec.RequireTags, err = jsoncodec.StringSlice(val, dt, &scratch)
+		case "require_any_tags":
+			rec.RequireAnyTags, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "prefer_tags":
 			rec.PreferTags, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "allow_cloud":

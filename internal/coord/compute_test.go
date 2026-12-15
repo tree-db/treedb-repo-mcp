@@ -334,3 +334,183 @@ func TestComputeCPUOverloadGateUncappedRatioAndUnleasedWarnings(t *testing.T) {
 		t.Fatalf("expected stale-lease overload warning, got %q", snap185.UnleasedLoadWarning)
 	}
 }
+
+func TestComputeLocalLeastPreferredAndMultiHostSelectors(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 15, 19, 0, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time { return now }
+
+	// Register local laptop with low explicit InteractiveBias (0.25) plus three LAN hosts.
+	lowBias := 0.25
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "laptop", Kind: "local", OS: "darwin", SSHTarget: "local",
+		Cores: 8, MemTotalGB: 16, MaxSlots: 1, InteractiveBias: &lowBias,
+		Tags: []string{"apple-silicon", "interactive", "macos"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host111", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.111",
+		Cores: 16, MemTotalGB: 29, MaxSlots: 4, Tags: []string{"bench", "fast-nvme", "gpu", "linux"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host171", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.171",
+		Cores: 10, MemTotalGB: 30, MaxSlots: 3, Tags: []string{"bench", "fast-nvme", "gpu", "linux"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bias185 := 0.15
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host185", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.185",
+		Cores: 12, MemTotalGB: 31, MaxSlots: 2, InteractiveBias: &bias185,
+		Tags: []string{"bench", "fast-nvme", "gpu", "linux"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Even when host185 has high (but non-overloaded) load1/cores = 1.15 and 1/2 slots used,
+	//    and host111/host171 are excluded, local laptop STILL ranks strictly below host185.
+	memOK := 20.0
+	if _, err := svc.ReportComputePressure(ctx, ComputePressureInput{
+		HostID: "host185", MemAvailGB: &memOK, SwapPressure: "normal", Load1: 13.8, ReportedBy: "daemon-prober", TTLSec: 60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host185", AgentID: "agy-185-1", Workload: "go-build", Slots: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := svc.RecommendComputeHost(ctx, ComputeAcquireInput{
+		AutoPick: true, Workload: "go-build", ExcludeHosts: []string{"host111", "host171"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Recommended == nil || rec.Recommended.Host.HostID != "host185" {
+		t.Fatalf("expected loaded host185 to still beat local laptop, got %+v", rec)
+	}
+	var laptopScore, h185Score float64
+	for _, c := range rec.Candidates {
+		switch c.Host.HostID {
+		case "laptop":
+			laptopScore = c.Score
+		case "host185":
+			h185Score = c.Score
+		}
+	}
+	if laptopScore < defaultLocalBias || laptopScore <= h185Score {
+		t.Fatalf("expected laptop score (%.3f) >= %.1f and > host185 (%.3f)", laptopScore, defaultLocalBias, h185Score)
+	}
+
+	// 2. host_ids allowlist ("any of [host171, host185]") picks host171 without requiring auto_pick=true,
+	//    and marks host111/laptop ineligible with skip_reason.
+	resAllow, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostIDs: []string{"host171", "host185"}, AgentID: "agy-allow", Workload: "go-build",
+	})
+	if err != nil || !resAllow.Acquired || resAllow.Host == nil || resAllow.Host.HostID != "host171" {
+		t.Fatalf("expected host_ids acquire to pick host171, got err=%v res=%+v", err, resAllow)
+	}
+
+	// 3. exclude_hosts=["laptop"] prevents falling back to laptop when all LAN hosts are excluded/full.
+	resNoLaptop, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, ExcludeHosts: []string{"host111", "host171", "host185", "laptop"},
+		AgentID: "agy-nolaptop", Workload: "go-build",
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if resNoLaptop.Acquired {
+		t.Fatalf("expected no host acquired when all hosts excluded, got %+v", resNoLaptop)
+	}
+
+	// 4. require_any_tags matches hosts having ANY listed tag (e.g. ["macos", "nonexistent"] -> laptop).
+	recAny, err := svc.RecommendComputeHost(ctx, ComputeAcquireInput{
+		AutoPick: true, Workload: "go-build", RequireAnyTags: []string{"macos", "nonexistent"},
+	})
+	if err != nil || recAny.Recommended == nil || recAny.Recommended.Host.HostID != "laptop" {
+		t.Fatalf("expected require_any_tags=[macos,nonexistent] to select laptop, got err=%v rec=%+v", err, recAny)
+	}
+
+	// 5. Validation rejects conflicting host_id vs host_ids or fully-excluded host_ids.
+	if _, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", HostIDs: []string{"host171", "host185"}, AgentID: "agy-bad",
+	}); err == nil || !strings.Contains(err.Error(), "not in host_ids") {
+		t.Fatalf("expected conflict error for host_id vs host_ids, got %v", err)
+	}
+	if _, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostIDs: []string{"host111"}, ExcludeHosts: []string{"host111"}, AgentID: "agy-bad2",
+	}); err == nil || !strings.Contains(err.Error(), "excluded by exclude_hosts") {
+		t.Fatalf("expected excluded error for host_ids vs exclude_hosts, got %v", err)
+	}
+	// Blank-only host_ids must be rejected instead of degrading to unrestricted auto_pick.
+	if _, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, HostIDs: []string{" ", ""}, AgentID: "agy-blank-ids",
+	}); err == nil || !strings.Contains(err.Error(), "host_ids must contain at least one non-empty host ID") {
+		t.Fatalf("expected blank host_ids error, got %v", err)
+	}
+	// Blank-only require_any_tags must NOT unlock cloud hosts when allow_cloud=false.
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "ec2-1", Kind: "cloud", OS: "linux", Cores: 16, MemTotalGB: 32, MaxSlots: 4,
+		Tags: []string{"ec2", "linux"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recBlankAny, err := svc.RecommendComputeHost(ctx, ComputeAcquireInput{
+		AutoPick:       true,
+		Workload:       "bench",
+		ExcludeHosts:   []string{"host111", "host171", "host185", "laptop"},
+		RequireAnyTags: []string{" ", "\t"},
+	})
+	if err != nil {
+		t.Fatalf("recommend blank require_any_tags err: %v", err)
+	}
+	if recBlankAny.Recommended != nil {
+		t.Fatalf("expected blank require_any_tags not to unlock cloud host when allow_cloud=false, got %+v", recBlankAny.Recommended)
+	}
+	var ec2Skip string
+	for _, c := range recBlankAny.Candidates {
+		if c.Host.HostID == "ec2-1" {
+			ec2Skip = c.SkipReason
+		}
+	}
+	if !strings.Contains(ec2Skip, "cloud host requires") {
+		t.Fatalf("expected ec2-1 skip_reason to cite cloud guard, got %q", ec2Skip)
+	}
+	// Control: allow_cloud=true with the exact same exclusive workload recommends ec2-1.
+	recCloudCtrl, err := svc.RecommendComputeHost(ctx, ComputeAcquireInput{
+		AutoPick:       true,
+		Workload:       "bench",
+		AllowCloud:     true,
+		ExcludeHosts:   []string{"host111", "host171", "host185", "laptop"},
+		RequireAnyTags: []string{" ", "\t"},
+	})
+	if err != nil || recCloudCtrl.Recommended == nil || recCloudCtrl.Recommended.Host.HostID != "ec2-1" {
+		t.Fatalf("expected allow_cloud=true control to recommend ec2-1, got err=%v rec=%+v", err, recCloudCtrl)
+	}
+
+	// Strict local-last tiering: even if a LAN host has high InteractiveBias (> 5.0)
+	// and caller repeats prefer_tags matching laptop, LAN still strictly beats local laptop.
+	highLanBias := 8.0
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host185", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.185",
+		Cores: 12, MemTotalGB: 31, MaxSlots: 2, InteractiveBias: &highLanBias,
+		Tags: []string{"bench", "fast-nvme", "gpu", "linux"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recTier, err := svc.RecommendComputeHost(ctx, ComputeAcquireInput{
+		AutoPick:     true,
+		Workload:     "go-build",
+		ExcludeHosts: []string{"host111", "host171"},
+		PreferTags:   []string{"macos", "macos", "macos", "apple-silicon", "interactive"},
+	})
+	if err != nil || recTier.Recommended == nil || recTier.Recommended.Host.HostID != "host185" {
+		t.Fatalf("expected LAN host185 to strictly beat local laptop regardless of bias/prefer_tags, got err=%v rec=%+v", err, recTier)
+	}
+}
