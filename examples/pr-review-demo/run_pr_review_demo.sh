@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # 1-command Vendor-Neutral PR Review Bot Demo Kit:
-# Commit-exact PR inspection (ref=<pr_sha>) + AST blast radius (code_graph)
-# + code-linked architectural drift detection (memory_pack [STALE CODE])
-# over Streamable HTTP POST /mcp.
+# Single-call diff-aware review_context(base_ref, ref) over --profile=review
+# (Streamable HTTP POST /mcp?profile=review) surfacing changed AST symbols,
+# untouched 1-2 hop callers, and [STALE CODE] architectural drift alerts.
 #
 # Usage:
 #   ./examples/pr-review-demo/run_pr_review_demo.sh [--bin /path/to/treedb-repo-mcp]
@@ -104,7 +104,6 @@ echo "==> [3/4] Starting treedb-repo-mcp Streamable HTTP daemon on ${MCP_URL}...
   >"$WORK_DIR/mcp.log" 2>&1 &
 MCP_PID=$!
 
-# Wait for Streamable HTTP POST /mcp to accept JSON-RPC initialize via curl.
 READY=0
 for _ in $(seq 1 60); do
   if curl -fsS -X POST "$MCP_URL" \
@@ -124,7 +123,7 @@ if [ "$READY" -ne 1 ]; then
   exit 1
 fi
 
-echo "==> [4/4] Seeding main-branch architectural rule & running PR Review Bot at ref=<pr_sha>..."
+echo "==> [4/4] Seeding main-branch rule & running single-call review_context via --profile=review..."
 python3 - "$MCP_URL" "$META_JSON" <<'PY'
 import json
 import sys
@@ -133,17 +132,17 @@ import urllib.request
 from pathlib import Path
 
 mcp_url = sys.argv[1]
+review_url = f"{mcp_url}?profile=review"
 meta = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
 
 base_sha = meta["base_sha"]
 pr_sha = meta["pr_sha"]
 pr_branch = meta["pr_branch"]
 target_symbol = meta["target_symbol"]
-changed_files = meta["changed_files"]
 
 req_id = 1
 
-def mcp_call(method, params=None):
+def mcp_call(url, method, params=None, extra_headers=None):
     global req_id
     req_id += 1
     payload = json.dumps({
@@ -152,21 +151,19 @@ def mcp_call(method, params=None):
         "method": method,
         "params": params or {},
     }).encode("utf-8")
-    req = urllib.request.Request(
-        mcp_url,
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-        method="POST",
-    )
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=20) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
-def call_tool_json(name, arguments):
+def call_tool_json(url, name, arguments, extra_headers=None):
     t0 = time.perf_counter()
-    resp = mcp_call("tools/call", {"name": name, "arguments": arguments})
+    resp = mcp_call(url, "tools/call", {"name": name, "arguments": arguments}, extra_headers=extra_headers)
     dt_ms = (time.perf_counter() - t0) * 1000.0
     if "error" in resp:
         raise RuntimeError(f"tool {name} JSON-RPC error: {resp['error']}")
@@ -180,8 +177,8 @@ def call_tool_json(name, arguments):
     )
     return json.loads(text), dt_ms
 
-# Step A: Seed an architectural review rule anchored to main (base_sha).
-retain_res, retain_ms = call_tool_json("memory_retain", {
+# Step A: Seed an architectural review rule anchored to main (base_sha) on the full profile.
+call_tool_json(mcp_url, "memory_retain", {
     "kind": "decision",
     "title": "Pricing Rounding & Invoice Parity Invariant",
     "body": (
@@ -196,117 +193,80 @@ retain_res, retain_ms = call_tool_json("memory_retain", {
     "linked_commit_sha": base_sha,
 })
 
-# Step B: PR Review Bot — 1) Commit-exact symbol definition at ref=<pr_sha>.
-sym_res, sym_ms = call_tool_json("find_symbol", {
-    "name": target_symbol,
-    "defs_only": True,
-    "include_body": True,
-    "ref": pr_sha,
-})
+# Step B: Single-call PR Review Context via compact read-only --profile=review.
+review_headers = {"X-TreeDB-Profile": "review"}
+tools_resp = mcp_call(review_url, "tools/list", {}, extra_headers=review_headers)
+review_tools = [t["name"] for t in tools_resp.get("result", {}).get("tools", [])]
+if "review_context" not in review_tools or "memory_retain" in review_tools:
+    raise SystemExit(f"FAIL: unexpected review profile tools: {review_tools}")
 
-# Step C: PR Review Bot — 2) AST blast-radius analysis at ref=<pr_sha>.
-graph_res, graph_ms = call_tool_json("code_graph", {
-    "symbol": target_symbol,
-    "mode": "blast_radius",
+rc, rc_ms = call_tool_json(review_url, "review_context", {
+    "base_ref": base_sha,
+    "ref": pr_sha,
     "depth": 2,
-    "include_tests": False,
-    "ref": pr_sha,
-})
-
-# Step D: PR Review Bot — 3) Architectural rule & [STALE CODE] drift check at ref=<pr_sha>.
-pack_res, pack_ms = call_tool_json("memory_pack", {
-    "query": "CalculatePricing pricing rounding invoice parity invariant",
-    "ref": pr_sha,
-    "max_tokens": 1500,
-})
+    "include_tests": True,
+    "include_memory": True,
+    "max_memory_tokens": 1500,
+}, extra_headers=review_headers)
 
 # --- Strict Verification Assertions ---
-sym_hits = sym_res.get("hits") or sym_res.get("symbols") or []
-if not sym_hits:
-    raise SystemExit(f"FAIL: find_symbol returned no hits at ref={pr_sha}: {sym_res}")
+changed_syms = rc.get("changed_symbols") or []
+has_calc = any(
+    s.get("name") == target_symbol and s.get("path") == "pricing/pricing.go"
+    for s in changed_syms
+)
+if not has_calc:
+    raise SystemExit(f"FAIL: review_context did not identify modified {target_symbol}: {changed_syms}")
 
-sym_blob = json.dumps(sym_res)
-if "pricing/pricing.go" not in sym_blob or "NormalizeSeatCount" not in sym_blob:
+impact = rc.get("impact") or {}
+untouched_callers = impact.get("untouched_callers") or []
+untouched_files = sorted({c.get("path", "") for c in untouched_callers if c.get("path")})
+if "api/handler.go" not in untouched_files or "invoice/invoice.go" not in untouched_files:
     raise SystemExit(
-        f"FAIL: find_symbol at ref={pr_sha} did not reflect PR commit body:\n{sym_blob[:600]}"
+        f"FAIL: expected untouched callers including api/handler.go and invoice/invoice.go, got {untouched_files}\n"
+        f"raw impact: {json.dumps(impact, indent=2)[:800]}"
     )
 
-callers = graph_res.get("blast_radius") or graph_res.get("callers") or []
-caller_files = sorted({
-    e.get("path", "")
-    for e in callers
-    if isinstance(e, dict) and e.get("path")
-})
-impact_summary = graph_res.get("impact") or {}
-if isinstance(impact_summary, dict):
-    for f in impact_summary.get("impacted_files") or []:
-        if f and f not in caller_files:
-            caller_files.append(f)
-caller_files = sorted(set(caller_files))
-
-if len(caller_files) < 2 or "api/handler.go" not in caller_files:
-    raise SystemExit(
-        f"FAIL: expected blast radius across >=2 caller files including 2nd-hop api/handler.go, got {caller_files}\n"
-        f"raw code_graph response: {json.dumps(graph_res, indent=2)[:800]}"
-    )
-
-memories = pack_res.get("memories") or []
-drift_warnings = pack_res.get("drift_warnings") or []
-packed_md = pack_res.get("packed_markdown") or ""
+memories = rc.get("memories") or []
 has_rule = any(
     "Pricing Rounding & Invoice Parity Invariant" in (m.get("title", "") + m.get("body", ""))
     for m in memories
 )
-has_stale = (
-    any(m.get("stale_code_warning") for m in memories)
-    or bool(drift_warnings)
-    or "[STALE CODE]" in packed_md
-)
+has_stale = any(bool(m.get("stale_code_warning")) for m in memories)
+if not has_rule or not has_stale:
+    raise SystemExit(
+        f"FAIL: expected retained review rule with stale_code_warning=true in review_context memories:\n"
+        f"{json.dumps(memories, indent=2)[:800]}"
+    )
 
-if not has_rule:
-    raise SystemExit(f"FAIL: memory_pack did not surface retained review rule:\n{json.dumps(pack_res, indent=2)[:800]}")
-if not has_stale:
-    raise SystemExit(f"FAIL: memory_pack did not surface [STALE CODE] drift warning at ref={pr_sha}:\n{json.dumps(pack_res, indent=2)[:800]}")
-
-# Identify downstream callers NOT modified in the PR (high-priority review risk).
-untouched_impacted = [f for f in caller_files if f not in changed_files]
-
-# --- Render Clean Deterministic Markdown PR Review Comment ---
 print("")
 print("================================================================================")
-print("## Automated PR Review Report (treedb-repo-mcp)")
+print("## Automated PR Review Report (treedb-repo-mcp --profile=review)")
 print("")
 print(f"- **Branch:** `{pr_branch}` (`{pr_sha[:12]}` vs base `{base_sha[:12]}`)")
-print(f"- **Inspected Symbol:** `{target_symbol}` (`pricing/pricing.go`)")
-print(f"- **MCP Latencies:** `find_symbol` {sym_ms:.2f}ms | `code_graph` {graph_ms:.2f}ms | `memory_pack` {pack_ms:.2f}ms")
+print(f"- **Profile Tools:** {len(review_tools)} read-only review tools (`POST /mcp?profile=review`)")
+print(f"- **Single-Call Latency:** `review_context` {rc_ms:.2f}ms")
 print("")
-print("### 1. Commit-Exact Symbol Inspection (`find_symbol`, `ref=<pr_sha>`)")
-first_hit = sym_hits[0]
-def_path = first_hit.get("path", "pricing/pricing.go")
-def_line = first_hit.get("start_line") or first_hit.get("line") or 0
-print(f"- Verified `{target_symbol}` definition at `{def_path}:{def_line}` on commit `{pr_sha[:12]}`.")
-print("- Detected PR-specific changes inside function body (`NormalizeSeatCount` + floor-division discount calculation).")
+print("### 1. Changed Symbols (`review_context`)")
+for s in changed_syms:
+    sig = " (signature_changed)" if s.get("signature_changed") else ""
+    added = ", ".join(s.get("added_callees") or [])
+    extra = f" | added_callees: `{added}`" if added else ""
+    print(f"- `{s.get('name')}` at `{s.get('path')}:{s.get('start_line', 0)}` [{s.get('change_kind', 'modified')}]{sig}{extra}")
 print("")
-print("### 2. Downstream Blast Radius (`code_graph`, `mode=blast_radius`, `depth=2`)")
-print(f"- **Impacted Caller Files ({len(caller_files)}):** " + ", ".join(f"`{f}`" for f in caller_files))
-if untouched_impacted:
-    print("- **Review Alert (Untouched Downstream Callers):** " + ", ".join(f"`{f}`" for f in untouched_impacted) + " were not updated in this PR.")
-for edge in callers[:6]:
-    c_name = edge.get("caller_name") or edge.get("caller_qualified_name") or "unknown"
-    c_path = edge.get("path", "")
-    c_line = edge.get("line", 0)
-    hop = edge.get("hop", 1)
-    print(f"  - hop {hop}: `{c_name}` at `{c_path}:{c_line}`")
+print("### 2. Untouched Downstream Callers (1-2 hops)")
+print(f"- **Untouched Caller Files ({len(untouched_files)}):** " + ", ".join(f"`{f}`" for f in untouched_files))
+for c in untouched_callers[:6]:
+    cname = c.get("caller_name") or c.get("caller_qualified_name") or "unknown"
+    print(f"  - hop {c.get('hop', 1)}: `{cname}` at `{c.get('path')}:{c.get('line', 0)}`")
 print("")
-print("### 3. Architectural Invariants & Drift Alerts (`memory_pack`, `ref=<pr_sha>`)")
+print("### 3. Architectural Invariants & Drift Alerts")
 for m in memories:
     stale_tag = " **[STALE CODE]**" if m.get("stale_code_warning") else ""
     print(f"- **{m.get('title', 'Rule')}**{stale_tag}: {m.get('body', '').strip()}")
-for w in drift_warnings:
-    print(f"- Drift Warning: `{w}`")
 print("")
 print("### Verdict")
-print("- **CHANGES REQUESTED:** PR modifies `pricing/pricing.go` (violating/drifting from a linked architectural invariant) and impacts untouched downstream callers (`invoice/invoice.go`, `api/handler.go`).")
+print("- **CHANGES REQUESTED:** PR modifies `pricing/pricing.go` (drifting from a linked architectural invariant) and impacts untouched downstream callers (`invoice/invoice.go`, `api/handler.go`).")
 print("================================================================================")
-print(f"VERIFIED: find_symbol OK, blast_radius={len(caller_files)} files ({', '.join(caller_files)}), review_rule=HIT, stale_code_warning=TRUE")
+print(f"VERIFIED: review_context OK ({rc_ms:.2f}ms), untouched_callers={len(untouched_files)} files ({', '.join(untouched_files)}), review_rule=HIT, stale_code_warning=TRUE")
 PY

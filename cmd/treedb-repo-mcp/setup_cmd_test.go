@@ -96,7 +96,7 @@ func TestRunSetupAllClientsIdempotentAndPreservesExisting(t *testing.T) {
 		filepath.Join(home, ".codex", "skills"),
 		filepath.Join(home, ".claude", "skills"),
 	} {
-		for _, sname := range []string{"treedb-repo-mcp-search", "treedb-agent-memory", "treedb-doc-corpus"} {
+		for _, sname := range []string{"treedb-repo-mcp-search", "treedb-agent-memory", "treedb-doc-corpus", "treedb-code-review"} {
 			raw, err := os.ReadFile(filepath.Join(skillDir, sname, "SKILL.md"))
 			if err != nil {
 				t.Fatalf("expected bundled skill %s in %s: %v", sname, skillDir, err)

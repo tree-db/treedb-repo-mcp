@@ -13,6 +13,9 @@ var DocCorpusSkillMD string
 //go:embed treedb-dependency-search/SKILL.md
 var DependencySearchSkillMD string
 
+//go:embed treedb-code-review/SKILL.md
+var CodeReviewSkillMD string
+
 // ManagedSkillMarker identifies TreeDB-managed skills that `treedb-repo-mcp setup`
 // can safely upgrade in place without clobbering user-customized skills.
 const ManagedSkillMarker = "<!-- treedb-managed-skill:"
@@ -24,5 +27,6 @@ func BundledSkills() map[string]string {
 		"treedb-agent-memory":      MemorySkillMD,
 		"treedb-doc-corpus":        DocCorpusSkillMD,
 		"treedb-dependency-search": DependencySearchSkillMD,
+		"treedb-code-review":       CodeReviewSkillMD,
 	}
 }
