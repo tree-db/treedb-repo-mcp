@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
 	"github.com/tree-db/treedb-repo-mcp/internal/mcpserver"
+	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
@@ -205,13 +207,13 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 		t.Fatalf("expected sample.go and caller.go in batch phrase_search, got: %s", txt)
 	}
 
-	// 9. Compact full 33-tool schema (<30000 B) and SetCodeOnly(true) (6 tools, <6000 B).
+	// 9. Compact full 34-tool schema (<30000 B) and SetCodeOnly(true) (6 tools, <6000 B).
 	listReq := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
 	fullResp, err := srv.HandleMessage(ctx, []byte(listReq))
 	if err != nil {
 		t.Fatalf("tools/list full: %v", err)
 	}
-	t.Logf("wire tools/list full (33 tools): %d B", len(fullResp))
+	t.Logf("wire tools/list full (34 tools): %d B", len(fullResp))
 	if len(fullResp) >= 30000 {
 		t.Fatalf("expected compact full tools/list <30000 B, got %d B", len(fullResp))
 	}
@@ -238,8 +240,16 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 	if len(parsed.Result.Tools) != 6 {
 		t.Fatalf("expected 6 code-only tools, got %d: %+v", len(parsed.Result.Tools), parsed.Result.Tools)
 	}
+	for _, td := range parsed.Result.Tools {
+		if td.Name == "review_context" {
+			t.Fatalf("review_context must be excluded from ProfileCode")
+		}
+	}
 	if _, isErr = callMCPToolRaw(t, srv, "memory_recall", map[string]any{}); !isErr {
 		t.Fatalf("expected memory_recall to be rejected in code-only mode")
+	}
+	if _, isErr = callMCPToolRaw(t, srv, "review_context", map[string]any{"ref": "HEAD"}); !isErr {
+		t.Fatalf("expected review_context to be rejected in code-only mode")
 	}
 
 	// 9b. SetProfile("docs") exposes lean 6-tool doc surface (<6000 B) omitting AST/GitHub/memory tools.
@@ -267,7 +277,12 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 	if len(parsedDocs.Result.Tools) != 6 {
 		t.Fatalf("expected 6 docs-profile tools in single-repo mode, got %d: %+v", len(parsedDocs.Result.Tools), parsedDocs.Result.Tools)
 	}
-	for _, banned := range []string{"find_symbol", "code_graph", "search_github", "memory_recall"} {
+	for _, td := range parsedDocs.Result.Tools {
+		if td.Name == "review_context" {
+			t.Fatalf("review_context must be excluded from ProfileDocs")
+		}
+	}
+	for _, banned := range []string{"find_symbol", "code_graph", "review_context", "search_github", "memory_recall"} {
 		if _, isErr = callMCPToolRaw(t, srv, banned, map[string]any{}); !isErr {
 			t.Fatalf("expected %s to be rejected in docs profile", banned)
 		}
@@ -350,8 +365,307 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 	if got, wire := doList("X-TreeDB-Profile", "docs"); got != 6 || wire >= 6000 {
 		t.Fatalf("expected 6 tools (<6000 B) with X-TreeDB-Profile: docs, got count=%d wire=%d B", got, wire)
 	}
-	if got, wire := doList("", ""); got != 33 || wire >= 30000 {
-		t.Fatalf("expected full server to remain at 33 tools (<30000 B) for normal clients, got count=%d wire=%d B", got, wire)
+	if got, wire := doList("", ""); got != 34 || wire >= 30000 {
+		t.Fatalf("expected full server to remain at 34 tools (<30000 B) for normal clients, got count=%d wire=%d B", got, wire)
+	}
+}
+
+func runReviewGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	var env []string
+	for _, kv := range os.Environ() {
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 {
+			continue
+		}
+		switch strings.ToUpper(kv[:eq]) {
+		case "GIT_DIR",
+			"GIT_WORK_TREE",
+			"GIT_INDEX_FILE",
+			"GIT_OBJECT_DIRECTORY",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_COMMON_DIR",
+			"GIT_SUPER_PREFIX",
+			"GIT_PREFIX",
+			"GIT_NAMESPACE",
+			"GIT_CONFIG",
+			"GIT_CONFIG_PARAMETERS",
+			"GIT_CONFIG_COUNT",
+			"GIT_TERMINAL_PROMPT":
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestMCPReviewContextAndBatchQueryRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runReviewGit(t, repoDir, "init", "-b", "main")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile("engine.go", `package app
+
+func ComputeTotal(a int) int {
+	return helperOne(a)
+}
+
+func helperOne(a int) int { return a + 1 }
+func helperTwo(a int) int { return a * 3 }
+`)
+	writeFile("caller.go", `package app
+
+func HandleRequest(v int) int {
+	return ComputeTotal(v)
+}
+`)
+	writeFile("engine_test.go", `package app
+
+import "testing"
+
+func TestComputeTotal(t *testing.T) {
+	if ComputeTotal(2) == 0 {
+		t.Fatal("zero")
+	}
+}
+`)
+	runReviewGit(t, repoDir, "add", ".")
+	runReviewGit(t, repoDir, "commit", "-m", "base")
+	baseSHA := runReviewGit(t, repoDir, "rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Retain two memories at baseSHA: one linked to changed file engine.go (will drift at headSHA)
+	// and one linked to untouched caller.go (no drift at headSHA).
+	memSvc := memory.NewService(st)
+	if _, err := memSvc.Retain(ctx, memory.RetainInput{
+		Kind:            "invariant",
+		Title:           "ComputeTotal monotonicity invariant",
+		Body:            "ComputeTotal must never return negative values for positive inputs.",
+		LinkedPaths:     []string{"engine.go"},
+		LinkedCommitSHA: baseSHA,
+	}); err != nil {
+		t.Fatalf("Retain engine.go memory: %v", err)
+	}
+	if _, err := memSvc.Retain(ctx, memory.RetainInput{
+		Kind:            "gotcha",
+		Title:           "HandleRequest caller assumption",
+		Body:            "HandleRequest assumes ComputeTotal takes a single argument.",
+		LinkedPaths:     []string{"caller.go"},
+		LinkedCommitSHA: baseSHA,
+	}); err != nil {
+		t.Fatalf("Retain caller.go memory: %v", err)
+	}
+
+	// Create PR head commit changing ComputeTotal signature and callee without syncing TreeDB.
+	runReviewGit(t, repoDir, "checkout", "-b", "feat/sig-change")
+	writeFile("engine.go", `package app
+
+func ComputeTotal(a int, factor int) int {
+	return helperTwo(a) * factor
+}
+
+func helperOne(a int) int { return a + 1 }
+func helperTwo(a int) int { return a * 3 }
+`)
+	runReviewGit(t, repoDir, "add", ".")
+	runReviewGit(t, repoDir, "commit", "-m", "change ComputeTotal signature and callee")
+	headSHA := runReviewGit(t, repoDir, "rev-parse", "HEAD")
+	runReviewGit(t, repoDir, "checkout", "main")
+
+	srv := mcpserver.New(st, nil)
+
+	// 1. Direct MCP review_context call
+	txt, isErr := callMCPToolRaw(t, srv, "review_context", map[string]any{
+		"base_ref": baseSHA,
+		"ref":      headSHA,
+	})
+	if isErr {
+		t.Fatalf("review_context error: %s", txt)
+	}
+	if strings.Contains(txt, "\n") {
+		t.Fatalf("expected compact single-line JSON, got: %s", txt)
+	}
+	if !strings.Contains(txt, `"drift":false`) {
+		t.Fatalf("expected drift:false in review_context output, got: %s", txt)
+	}
+	var rc search.ReviewContextResponse
+	if err := json.Unmarshal([]byte(txt), &rc); err != nil {
+		t.Fatalf("unmarshal review_context: %v\nraw=%s", err, txt)
+	}
+	if rc.Snapshot == nil || rc.Snapshot.VerifiedCommit != headSHA || rc.Snapshot.BaseCommit != baseSHA || rc.Snapshot.Drift {
+		t.Fatalf("unexpected snapshot: %+v", rc.Snapshot)
+	}
+	if len(rc.ChangedFiles) != 1 || rc.ChangedFiles[0].Path != "engine.go" || rc.ChangedFiles[0].Status != "M" {
+		t.Fatalf("unexpected changed_files: %+v", rc.ChangedFiles)
+	}
+	if len(rc.ChangedSymbols) != 1 || rc.ChangedSymbols[0].Name != "ComputeTotal" || !rc.ChangedSymbols[0].SignatureChanged {
+		t.Fatalf("unexpected changed_symbols: %+v", rc.ChangedSymbols)
+	}
+	if rc.Impact == nil || len(rc.Impact.UntouchedCallers) != 1 || rc.Impact.UntouchedCallers[0].Path != "caller.go" {
+		t.Fatalf("unexpected impact untouched_callers: %+v", rc.Impact)
+	}
+	if len(rc.Impact.UntouchedTestFiles) != 1 || rc.Impact.UntouchedTestFiles[0] != "engine_test.go" {
+		t.Fatalf("unexpected impact untouched_test_files: %+v", rc.Impact)
+	}
+	if len(rc.Memories) != 2 {
+		t.Fatalf("expected 2 enriched memories (changed engine.go + untouched caller.go), got %d: %+v", len(rc.Memories), rc.Memories)
+	}
+	var sawDriftedEngineMem, sawCallerMem bool
+	for _, m := range rc.Memories {
+		if m.Title == "ComputeTotal monotonicity invariant" {
+			sawDriftedEngineMem = true
+			if !m.StaleCodeWarning || len(m.ChangedPaths) != 1 || m.ChangedPaths[0] != "engine.go" || m.CheckedCommitSHA != headSHA {
+				t.Fatalf("expected stale_code_warning+changed_paths=[engine.go] checked against %s, got %+v", headSHA, m)
+			}
+		}
+		if m.Title == "HandleRequest caller assumption" {
+			sawCallerMem = true
+			if m.StaleCodeWarning || m.CheckedCommitSHA != headSHA {
+				t.Fatalf("expected non-drifted caller.go memory checked against %s, got %+v", headSHA, m)
+			}
+		}
+	}
+	if !sawDriftedEngineMem || !sawCallerMem {
+		t.Fatalf("missing expected memories (engine=%v caller=%v): %+v", sawDriftedEngineMem, sawCallerMem, rc.Memories)
+	}
+
+	// 2. include_memory=false omits memories
+	txtNoMem, isErr := callMCPToolRaw(t, srv, "review_context", map[string]any{
+		"ref":            headSHA,
+		"include_memory": false,
+	})
+	if isErr {
+		t.Fatalf("review_context(include_memory=false) error: %s", txtNoMem)
+	}
+	if strings.Contains(txtNoMem, `"memories"`) {
+		t.Fatalf("expected memories omitted when include_memory=false, got: %s", txtNoMem)
+	}
+
+	// 3. Fail-closed on missing ref
+	if _, isErr = callMCPToolRaw(t, srv, "review_context", map[string]any{}); !isErr {
+		t.Fatalf("expected fail-closed error when ref is omitted")
+	}
+
+	// 4. batch_query round-trip inheriting shared top-level ref
+	batchTxt, isErr := callMCPToolRaw(t, srv, "batch_query", map[string]any{
+		"ref": headSHA,
+		"queries": []map[string]any{
+			{
+				"id":        "rc",
+				"tool":      "review_context",
+				"arguments": map[string]any{"base_ref": baseSHA},
+			},
+		},
+	})
+	if isErr {
+		t.Fatalf("batch_query(review_context) error: %s", batchTxt)
+	}
+	var batchResp struct {
+		Count   int `json:"count"`
+		OKCount int `json:"ok_count"`
+		Results []struct {
+			ID     string                       `json:"id"`
+			Tool   string                       `json:"tool"`
+			OK     bool                         `json:"ok"`
+			Error  string                       `json:"error"`
+			Result search.ReviewContextResponse `json:"result"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(batchTxt), &batchResp); err != nil {
+		t.Fatalf("unmarshal batch_query: %v\nraw=%s", err, batchTxt)
+	}
+	if batchResp.Count != 1 || batchResp.OKCount != 1 || len(batchResp.Results) != 1 || !batchResp.Results[0].OK {
+		t.Fatalf("unexpected batch_query result: %+v", batchResp)
+	}
+	if batchResp.Results[0].Result.Snapshot == nil || batchResp.Results[0].Result.Snapshot.VerifiedCommit != headSHA {
+		t.Fatalf("expected batch_query review_context verified_commit=%s, got %+v", headSHA, batchResp.Results[0].Result.Snapshot)
+	}
+	if len(batchResp.Results[0].Result.Memories) != 2 {
+		t.Fatalf("expected 2 memories in batch_query review_context, got %+v", batchResp.Results[0].Result.Memories)
+	}
+
+	// 5. Reject `repos` directly in review_context and in batch_query subquery arguments.
+	if errTxt, isErr := callMCPToolRaw(t, srv, "review_context", map[string]any{
+		"repos": []string{"org/repo"},
+		"ref":   headSHA,
+	}); !isErr || !strings.Contains(errTxt, "singular 'repo'") {
+		t.Fatalf("expected review_context to reject 'repos', got isErr=%v txt=%s", isErr, errTxt)
+	}
+
+	// 6. Reject multi-repo batch_query default `repos` for single-repo review_context without explicit subquery `repo`.
+	if errTxt, isErr := callMCPToolRaw(t, srv, "batch_query", map[string]any{
+		"repos": []string{"org/repoA", "org/repoB"},
+		"ref":   headSHA,
+		"queries": []map[string]any{
+			{
+				"id":        "rc_ambig",
+				"tool":      "review_context",
+				"arguments": map[string]any{},
+			},
+		},
+	}); !isErr || !strings.Contains(errTxt, "arguments.repo") {
+		t.Fatalf("expected batch_query to reject multi-repo default for review_context without explicit repo, got isErr=%v txt=%s", isErr, errTxt)
+	}
+
+	// 7. Subquery `arguments.repos` inside batch_query must fail the subquery rather than silently falling back to default repo.
+	subReposTxt, isErr := callMCPToolRaw(t, srv, "batch_query", map[string]any{
+		"ref": headSHA,
+		"queries": []map[string]any{
+			{
+				"id":   "rc_sub_repos",
+				"tool": "review_context",
+				"arguments": map[string]any{
+					"repos": []string{"org/repoB"},
+				},
+			},
+		},
+	})
+	if isErr {
+		t.Fatalf("expected batch_query wrapper to return per-subquery error, got top-level error: %s", subReposTxt)
+	}
+	if !strings.Contains(subReposTxt, "singular 'repo'") {
+		t.Fatalf("expected subquery error rejecting 'repos', got: %s", subReposTxt)
 	}
 }
 

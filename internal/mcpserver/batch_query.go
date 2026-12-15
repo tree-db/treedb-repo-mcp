@@ -31,6 +31,7 @@ var batchQueryAllowlist = map[string]batchQueryToolMeta{
 	"phrase_search":     {acceptsRepo: true, acceptsRepos: true, acceptsRef: true},
 	"find_symbol":       {acceptsRepo: true, acceptsRepos: true, acceptsRef: true},
 	"code_graph":        {acceptsRepo: true, acceptsRepos: true, acceptsRef: true},
+	"review_context":    {acceptsRepo: true, acceptsRepos: false, acceptsRef: true},
 	"doc_graph":         {acceptsRepo: true, acceptsRepos: false, acceptsRef: false},
 	"query_facts":       {acceptsRepo: true, acceptsRepos: true, acceptsRef: false},
 	"get_file_context":  {acceptsRepo: true, acceptsRepos: false, acceptsRef: true},
@@ -132,7 +133,7 @@ func roundElapsedMs(d time.Duration) float64 {
 	return math.Round(float64(d.Microseconds())/100.0) / 10.0
 }
 
-func buildSubQueryArgs(orig map[string]jsoncodec.RawMessage, meta batchQueryToolMeta, defaultRepo string, defaultRepos []string, defaultRef string) (jsoncodec.RawMessage, error) {
+func buildSubQueryArgs(toolName string, orig map[string]jsoncodec.RawMessage, meta batchQueryToolMeta, defaultRepo string, defaultRepos []string, defaultRef string) (jsoncodec.RawMessage, error) {
 	cloned := make(map[string]jsoncodec.RawMessage, len(orig)+3)
 	for k, v := range orig {
 		cloned[k] = v
@@ -159,6 +160,8 @@ func buildSubQueryArgs(orig map[string]jsoncodec.RawMessage, meta batchQueryTool
 					return nil, err
 				}
 				cloned["repo"] = jsoncodec.RawMessage(raw)
+			} else if meta.acceptsRepo && len(defaultRepos) > 1 {
+				return nil, fmt.Errorf("tool %q accepts only a single repo; specify an explicit subquery arguments.repo when batch_query sets multiple repos", toolName)
 			}
 		}
 	}
@@ -222,7 +225,7 @@ func (s *Server) handleBatchQuery(ctx context.Context, args jsoncodec.RawMessage
 			return errToolResult(fmt.Sprintf("invalid arguments for batch_query: duplicate query id %q", id))
 		}
 		seenIDs[id] = struct{}{}
-		subArgs, err := buildSubQueryArgs(q.Arguments, meta, defaultRepo, defaultRepos, defaultRef)
+		subArgs, err := buildSubQueryArgs(toolName, q.Arguments, meta, defaultRepo, defaultRepos, defaultRef)
 		if err != nil {
 			return errToolResult(fmt.Sprintf("invalid arguments for batch_query: queries[%d]: %v", i, err))
 		}

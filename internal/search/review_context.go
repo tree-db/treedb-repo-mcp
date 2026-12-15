@@ -1,0 +1,2389 @@
+package search
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest/symbols"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
+)
+
+const (
+	defaultReviewDepth      = 2
+	maxReviewDepth          = 2
+	defaultReviewMaxSymbols = 20
+	maxReviewMaxSymbols     = 50
+	defaultReviewMaxCallers = 40
+	maxReviewMaxCallers     = 100
+	maxReviewUntouchedTests = 50
+	maxReviewCalleeList     = 20
+	maxReviewSnippetRunes   = 100
+)
+
+// ReviewContextOptions configures Engine.ReviewContext and the review_context MCP tool.
+type ReviewContextOptions struct {
+	BaseRef         string `json:"base_ref,omitempty"`
+	Ref             string `json:"ref"`
+	Depth           int    `json:"depth,omitempty"`
+	MaxSymbols      int    `json:"max_symbols,omitempty"`
+	MaxCallers      int    `json:"max_callers,omitempty"`
+	IncludeTests    *bool  `json:"include_tests,omitempty"`
+	IncludeMemory   *bool  `json:"include_memory,omitempty"`
+	MaxMemoryTokens int    `json:"max_memory_tokens,omitempty"`
+}
+
+// ReviewSnapshot identifies the exact verified commit pair and overlay stats for review_context.
+type ReviewSnapshot struct {
+	VerifiedCommit string `json:"verified_commit"`
+	BaseCommit     string `json:"base_commit"`
+	IndexedCommit  string `json:"indexed_commit,omitempty"`
+	Drift          bool   `json:"drift"`
+	OverlayFiles   int    `json:"overlay_files"`
+}
+
+// DiffHunkRange is a 1-based inclusive line span modified in a changed file.
+type DiffHunkRange struct {
+	StartLine int `json:"start_line"`
+	EndLine   int `json:"end_line"`
+}
+
+// ChangedFileSummary describes one file changed between base_commit and verified_commit.
+type ChangedFileSummary struct {
+	Path         string          `json:"path"`
+	OldPath      string          `json:"old_path,omitempty"`
+	Status       string          `json:"status"` // "A", "M", "D", "R"
+	AddedLines   int             `json:"added_lines,omitempty"`
+	DeletedLines int             `json:"deleted_lines,omitempty"`
+	Binary       bool            `json:"binary,omitempty"`
+	Hunks        []DiffHunkRange `json:"hunks,omitempty"`
+}
+
+// ChangedSymbolDelta describes one AST symbol added, modified, or removed in the diff.
+type ChangedSymbolDelta struct {
+	Name             string   `json:"name"`
+	QualifiedName    string   `json:"qualified_name,omitempty"`
+	Kind             string   `json:"kind"`
+	Lang             string   `json:"lang,omitempty"`
+	Path             string   `json:"path"`
+	StartLine        int      `json:"start_line,omitempty"`
+	EndLine          int      `json:"end_line,omitempty"`
+	ChangeKind       string   `json:"change_kind"` // "added" | "modified" | "removed"
+	BaseSig          string   `json:"base_sig,omitempty"`
+	HeadSig          string   `json:"head_sig,omitempty"`
+	SignatureChanged bool     `json:"signature_changed,omitempty"`
+	AddedCallees     []string `json:"added_callees,omitempty"`
+	RemovedCallees   []string `json:"removed_callees,omitempty"`
+	IsExported       bool     `json:"is_exported,omitempty"`
+}
+
+// UntouchedCallerHit is a production call site outside changed_files that calls a changed symbol.
+type UntouchedCallerHit struct {
+	CallerName          string `json:"caller_name"`
+	CallerQualifiedName string `json:"caller_qualified_name,omitempty"`
+	CallerKind          string `json:"caller_kind,omitempty"`
+	Path                string `json:"path"`
+	Line                int    `json:"line"`
+	Snippet             string `json:"snippet,omitempty"`
+	Hop                 int    `json:"hop"`
+	TargetSymbol        string `json:"target_symbol"`
+	TargetPath          string `json:"target_path,omitempty"`
+	TargetSigChanged    bool   `json:"target_sig_changed,omitempty"`
+	TargetChangeKind    string `json:"target_change_kind,omitempty"`
+}
+
+// ReviewImpact aggregates bounded 1-2 hop blast radius across changed_symbols.
+type ReviewImpact struct {
+	Depth              int                  `json:"depth"`
+	TotalUntouched     int                  `json:"total_untouched"`
+	ByDepthCounts      map[string]int       `json:"by_depth_counts,omitempty"`
+	UntouchedCallers   []UntouchedCallerHit `json:"untouched_callers,omitempty"`
+	UntouchedTestFiles []string             `json:"untouched_test_files,omitempty"`
+	Truncated          bool                 `json:"truncated,omitempty"`
+}
+
+// ReviewMemorySummary is a compact memory record attached to review_context by mcpserver.
+type ReviewMemorySummary struct {
+	ID                 string   `json:"id"`
+	Repo               string   `json:"repo,omitempty"`
+	Kind               string   `json:"kind"`
+	Tier               string   `json:"tier,omitempty"`
+	VerificationStatus string   `json:"verification_status,omitempty"`
+	Title              string   `json:"title,omitempty"`
+	Body               string   `json:"body"`
+	LinkedPaths        []string `json:"linked_paths,omitempty"`
+	StaleCodeWarning   bool     `json:"stale_code_warning,omitempty"`
+	StaleCodeReason    string   `json:"stale_code_reason,omitempty"`
+	ChangedPaths       []string `json:"changed_paths,omitempty"`
+	CheckedCommitSHA   string   `json:"checked_commit_sha,omitempty"`
+}
+
+// ReviewContextResponse is returned by Engine.ReviewContext and the review_context MCP tool.
+type ReviewContextResponse struct {
+	Repo           string                `json:"repo,omitempty"`
+	ElapsedMs      float64               `json:"elapsed_ms"`
+	Snapshot       *ReviewSnapshot       `json:"snapshot"`
+	ChangedFiles   []ChangedFileSummary  `json:"changed_files"`
+	ChangedSymbols []ChangedSymbolDelta  `json:"changed_symbols,omitempty"`
+	Impact         *ReviewImpact         `json:"impact,omitempty"`
+	Memories       []ReviewMemorySummary `json:"memories,omitempty"`
+	Notes          []string              `json:"notes,omitempty"`
+}
+
+// ReviewContext computes a single-round-trip, commit-exact diff-aware PR review
+// bundle: changed files and hunks, AST symbol/signature/callee deltas, and
+// bounded 1-2 hop untouched callers and test files anchored to opts.Ref.
+func (e *Engine) ReviewContext(ctx context.Context, opts ReviewContextOptions) (ReviewContextResponse, error) {
+	start := time.Now()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ReviewContextResponse{}, err
+	}
+	if e == nil || e.store == nil {
+		return ReviewContextResponse{}, errors.New("review_context failed closed: store is unavailable")
+	}
+
+	headRef, err := validateCommitRefArg(opts.Ref)
+	if err != nil {
+		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: %w", err)
+	}
+	if headRef == "" {
+		return ReviewContextResponse{}, errors.New("review_context failed closed: ref is required")
+	}
+	baseRef, err := validateCommitRefArg(opts.BaseRef)
+	if err != nil {
+		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: invalid base_ref: %w", err)
+	}
+
+	depth := opts.Depth
+	if depth < 0 {
+		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: depth must be 1..%d (got %d)", maxReviewDepth, depth)
+	}
+	if depth == 0 {
+		depth = defaultReviewDepth
+	}
+	if depth > maxReviewDepth {
+		depth = maxReviewDepth
+	}
+
+	maxSymbols := opts.MaxSymbols
+	if maxSymbols <= 0 {
+		maxSymbols = defaultReviewMaxSymbols
+	}
+	if maxSymbols > maxReviewMaxSymbols {
+		maxSymbols = maxReviewMaxSymbols
+	}
+
+	maxCallers := opts.MaxCallers
+	if maxCallers <= 0 {
+		maxCallers = defaultReviewMaxCallers
+	}
+	if maxCallers > maxReviewMaxCallers {
+		maxCallers = maxReviewMaxCallers
+	}
+
+	includeTests := true
+	if opts.IncludeTests != nil {
+		includeTests = *opts.IncludeTests
+	}
+
+	cfg := e.store.Config()
+	repoDir := strings.TrimSpace(cfg.RepoDir)
+	if repoDir == "" {
+		return ReviewContextResponse{}, errors.New("review_context failed closed: repository directory is unavailable")
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		ov, ovErr := e.resolveReviewOverlay(ctx, cfg, repoDir, headRef)
+		if ovErr != nil {
+			return ReviewContextResponse{}, ovErr
+		}
+		res, err := e.reviewContextWithOverlay(ctx, cfg, repoDir, baseRef, depth, maxSymbols, maxCallers, includeTests, ov, start)
+		if err != nil {
+			return ReviewContextResponse{}, err
+		}
+		if !e.verifyOverlayBaseStable(ov) {
+			if attempt == 0 {
+				continue
+			}
+			return ReviewContextResponse{}, errors.New("review_context failed closed: base index changed concurrently during query; retry")
+		}
+		res.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+		return res, nil
+	}
+	return ReviewContextResponse{}, errors.New("review_context failed closed: base index changed concurrently during query; retry")
+}
+
+func (e *Engine) reviewContextWithOverlay(
+	ctx context.Context,
+	cfg config.Config,
+	repoDir, baseRef string,
+	depth, maxSymbols, maxCallers int,
+	includeTests bool,
+	ov *commitOverlay,
+	start time.Time,
+) (ReviewContextResponse, error) {
+	headSHA := ov.TargetSHA
+	indexedSHA := ov.BaseSHA
+	baseSHA := indexedSHA
+	if baseRef != "" {
+		resolvedBase, err := gitResolveCommitSHAScrubbed(ctx, repoDir, baseRef)
+		if err != nil {
+			return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: %w", err)
+		}
+		baseSHA = resolvedBase
+	}
+
+	snap := &ReviewSnapshot{
+		VerifiedCommit: headSHA,
+		BaseCommit:     baseSHA,
+		Drift:          false,
+		OverlayFiles:   len(ov.MaskedPaths),
+	}
+	if indexedSHA != "" && indexedSHA != baseSHA {
+		snap.IndexedCommit = indexedSHA
+	}
+
+	resp := ReviewContextResponse{
+		Snapshot:     snap,
+		ChangedFiles: []ChangedFileSummary{},
+	}
+
+	if baseSHA == headSHA {
+		resp.Impact = &ReviewImpact{
+			Depth:         depth,
+			ByDepthCounts: initDepthCounts(depth),
+		}
+		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+		return resp, nil
+	}
+
+	subdirPrefix, err := gitRepoSubdirPrefixScrubbed(ctx, repoDir)
+	if err != nil {
+		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: git rev-parse --show-prefix: %w", err)
+	}
+
+	// 1. Enumerate changed files with exact git modes and blob OIDs via plumbing diff-tree.
+	diffTreeArgs := []string{
+		"-c", "core.quotepath=false",
+		"diff-tree", "-r", "--no-commit-id", "--raw", "-z", "-M", baseSHA, headSHA,
+	}
+	if subdirPrefix != "" {
+		diffTreeArgs = append(diffTreeArgs, "--", ".")
+	}
+	rawDiffTree, err := gitRunStdoutScrubbed(ctx, repoDir, nil, diffTreeArgs...)
+	if err != nil {
+		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: git diff-tree %s..%s: %w", shortReviewSHA(baseSHA), shortReviewSHA(headSHA), err)
+	}
+	entries, err := parseReviewDiffTreeRawZ(rawDiffTree, subdirPrefix)
+	if err != nil {
+		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: parse git diff-tree: %w", err)
+	}
+	if len(entries) > defaultMaxOverlayFiles {
+		return ReviewContextResponse{}, fmt.Errorf(
+			"review_context failed closed: diff %s..%s changes %d files (exceeds safety limit %d)",
+			shortReviewSHA(baseSHA), shortReviewSHA(headSHA), len(entries), defaultMaxOverlayFiles,
+		)
+	}
+	if len(entries) == 0 {
+		resp.Impact = &ReviewImpact{
+			Depth:         depth,
+			ByDepthCounts: initDepthCounts(depth),
+		}
+		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+		return resp, nil
+	}
+
+	// Sort entries deterministically by effective path.
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].path != entries[j].path {
+			return entries[i].path < entries[j].path
+		}
+		return entries[i].oldPath < entries[j].oldPath
+	})
+
+	knownPaths := make(map[string]int, len(entries))
+	changedFilesSet := make(map[string]struct{}, len(entries)*2)
+	for i, ent := range entries {
+		knownPaths[ent.path] = i
+		changedFilesSet[ent.path] = struct{}{}
+		if ent.oldPath != "" {
+			changedFilesSet[ent.oldPath] = struct{}{}
+		}
+	}
+
+	// 2. Enforce delta byte-size bounds via git cat-file --batch-check BEFORE reading any blobs or diffs.
+	var sizeCheckOIDs []string
+	for _, ent := range entries {
+		if ent.status != "D" && isRegularGitMode(ent.dstMode) && isValidBlobOID(ent.dstOID) {
+			sizeCheckOIDs = append(sizeCheckOIDs, ent.dstOID)
+		}
+		if ent.status != "A" && isRegularGitMode(ent.srcMode) && isValidBlobOID(ent.srcOID) {
+			sizeCheckOIDs = append(sizeCheckOIDs, ent.srcOID)
+		}
+	}
+	var blobSizes map[string]int64
+	if len(sizeCheckOIDs) > 0 {
+		blobSizes, err = gitBatchCheckBlobSizesScrubbed(ctx, repoDir, sizeCheckOIDs)
+		if err != nil {
+			return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: check diff blob sizes: %w", err)
+		}
+		var totalDeltaBytes int64
+		for _, ent := range entries {
+			if ent.status != "D" && isRegularGitMode(ent.dstMode) && isValidBlobOID(ent.dstOID) {
+				totalDeltaBytes += blobSizes[ent.dstOID]
+			}
+			if ent.status != "A" && isRegularGitMode(ent.srcMode) && isValidBlobOID(ent.srcOID) {
+				totalDeltaBytes += blobSizes[ent.srcOID]
+			}
+		}
+		if totalDeltaBytes > defaultMaxOverlayTotalBytes {
+			return ReviewContextResponse{}, fmt.Errorf(
+				"review_context failed closed: diff %s..%s combined delta (%d bytes) exceeds %d MiB safety limit",
+				shortReviewSHA(baseSHA), shortReviewSHA(headSHA), totalDeltaBytes, defaultMaxOverlayTotalBytes>>20,
+			)
+		}
+	}
+
+	// 3. Collect per-file line counts (--numstat) and exact -U0 diff hunks.
+	numstatArgs := []string{
+		"-c", "core.quotepath=false",
+		"-c", "diff.relative=false",
+		"-c", "diff.external=",
+		"diff", "--numstat", "-z", "-M", "--no-ext-diff", "--no-textconv", baseSHA, headSHA, "--",
+	}
+	if subdirPrefix != "" {
+		numstatArgs = append(numstatArgs, ".")
+	}
+	rawNumstat, err := gitRunStdoutScrubbed(ctx, repoDir, nil, numstatArgs...)
+	if err != nil {
+		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: git diff --numstat: %w", err)
+	}
+	numstats := parseGitDiffNumstatZ(rawNumstat, subdirPrefix)
+
+	hunkDiffArgs := []string{
+		"-c", "core.quotepath=false",
+		"-c", "diff.relative=false",
+		"-c", "diff.noprefix=false",
+		"-c", "diff.external=",
+		"diff", "-U0", "-M", "--text", "--inter-hunk-context=0", "--no-ext-diff", "--no-textconv", "--no-color",
+		"--src-prefix=a/", "--dst-prefix=b/",
+		baseSHA, headSHA, "--",
+	}
+	if subdirPrefix != "" {
+		hunkDiffArgs = append(hunkDiffArgs, ".")
+	}
+	rawUnified, err := gitRunStdoutScrubbedLimit(ctx, repoDir, nil, defaultMaxOverlayTotalBytes, hunkDiffArgs...)
+	if err != nil {
+		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: git diff -U0: %w", err)
+	}
+	hunksByPath := parseUnifiedDiffHunks(rawUnified, subdirPrefix, knownPaths)
+
+	changedFiles := make([]ChangedFileSummary, 0, len(entries))
+	for _, ent := range entries {
+		cf := ChangedFileSummary{
+			Path:   ent.path,
+			Status: ent.status,
+		}
+		if ent.status == "R" && ent.oldPath != "" && ent.oldPath != ent.path {
+			cf.OldPath = ent.oldPath
+		}
+		if ns, ok := numstats[ent.path]; ok {
+			cf.AddedLines = ns.added
+			cf.DeletedLines = ns.deleted
+			cf.Binary = ns.binary
+		}
+		if ent.status != "D" {
+			if hi, ok := hunksByPath[ent.path]; ok && len(hi.summaryHunks) > 0 {
+				cf.Hunks = hi.summaryHunks
+			}
+		}
+		changedFiles = append(changedFiles, cf)
+	}
+	resp.ChangedFiles = changedFiles
+
+	// 4. Batch-read git blobs needed for base & head AST symbol/callee extraction.
+	maxBlobBytes := int64(symbols.MaxSourceBytes)
+	if cfg.MaxFileBytes > 0 && cfg.MaxFileBytes < maxBlobBytes {
+		maxBlobBytes = cfg.MaxFileBytes
+	}
+
+	var oidsToRead []string
+	needHeadFromGit := make([]bool, len(entries))
+	needBaseFromGit := make([]bool, len(entries))
+	headEligible := make([]bool, len(entries))
+	baseEligible := make([]bool, len(entries))
+	headParsed := make([]bool, len(entries))
+	baseParsed := make([]bool, len(entries))
+	headSkipReason := make([]string, len(entries))
+	baseSkipReason := make([]string, len(entries))
+	reuseOverlayHead := make([]bool, len(entries))
+
+	for i, ent := range entries {
+		// Head side
+		if ent.status != "D" && isRegularGitMode(ent.dstMode) && isValidBlobOID(ent.dstOID) {
+			_, headLang, include, _ := cfg.ClassifyRepoFile(ent.path)
+			if include && symbols.SupportedLang(headLang, ent.path) {
+				headEligible[i] = true
+				sz, ok := blobSizes[ent.dstOID]
+				switch {
+				case !ok:
+					headSkipReason[i] = "head blob missing"
+				case sz == 0:
+					headParsed[i] = true
+				case sz > maxBlobBytes:
+					headSkipReason[i] = fmt.Sprintf("head exceeds AST size limit (%d > %d bytes)", sz, maxBlobBytes)
+				default:
+					// Reuse already-extracted overlay AST only when within AST size limit and non-empty
+					// (if empty in overlay, re-extract from git to distinguish empty file from parse error).
+					if ov != nil && !ov.isFastPath() {
+						if ovFile := ov.Files[ent.path]; ovFile != nil && ovFile.Status == "indexed" && len(ovFile.Symbols) > 0 {
+							reuseOverlayHead[i] = true
+							headParsed[i] = true
+						}
+					}
+					if !reuseOverlayHead[i] {
+						needHeadFromGit[i] = true
+						oidsToRead = append(oidsToRead, ent.dstOID)
+					}
+				}
+			}
+		}
+		// Base side
+		if ent.status != "A" && isRegularGitMode(ent.srcMode) && isValidBlobOID(ent.srcOID) {
+			basePath := ent.oldPath
+			if basePath == "" {
+				basePath = ent.path
+			}
+			_, baseLang, include, _ := cfg.ClassifyRepoFile(basePath)
+			if include && symbols.SupportedLang(baseLang, basePath) {
+				baseEligible[i] = true
+				sz, ok := blobSizes[ent.srcOID]
+				switch {
+				case !ok:
+					baseSkipReason[i] = "base blob missing"
+				case sz == 0:
+					baseParsed[i] = true
+				case sz > maxBlobBytes:
+					baseSkipReason[i] = fmt.Sprintf("base exceeds AST size limit (%d > %d bytes)", sz, maxBlobBytes)
+				default:
+					needBaseFromGit[i] = true
+					oidsToRead = append(oidsToRead, ent.srcOID)
+				}
+			}
+		}
+	}
+
+	var blobsByOID map[string][]byte
+	if len(oidsToRead) > 0 {
+		blobsByOID, err = gitBatchReadBlobsByOIDScrubbed(ctx, repoDir, oidsToRead)
+		if err != nil {
+			return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: read diff blobs: %w", err)
+		}
+	}
+
+	// 5. Compute AST symbol and callee deltas across changed_files.
+	var allChangedSymbols []ChangedSymbolDelta
+	for i, ent := range entries {
+		if err := ctx.Err(); err != nil {
+			return ReviewContextResponse{}, err
+		}
+		var baseSyms []reviewSymbol
+		var baseEdges []reviewCallEdge
+		if needBaseFromGit[i] {
+			raw, ok := blobsByOID[ent.srcOID]
+			if !ok {
+				baseSkipReason[i] = "base blob unreadable"
+			} else if isLikelyBinaryBlob(raw) {
+				baseSkipReason[i] = "base blob is binary"
+			} else {
+				basePath := ent.oldPath
+				if basePath == "" {
+					basePath = ent.path
+				}
+				_, baseLang, _, _ := cfg.ClassifyRepoFile(basePath)
+				syms, edges, extractErr := symbols.ExtractWithEdges(baseLang, basePath, raw)
+				if extractErr != nil {
+					baseSkipReason[i] = "base AST parse error"
+				} else {
+					baseSyms = convertExtractedSymbols(syms)
+					baseEdges = convertExtractedCallEdges(edges)
+					baseParsed[i] = true
+				}
+			}
+		}
+
+		var headSyms []reviewSymbol
+		var headEdges []reviewCallEdge
+		if ent.status != "D" {
+			if reuseOverlayHead[i] {
+				ovFile := ov.Files[ent.path]
+				headSyms = convertOverlaySymbols(ovFile.Symbols)
+				headEdges = convertOverlayCallEdges(ovFile.Edges)
+			} else if needHeadFromGit[i] {
+				raw, ok := blobsByOID[ent.dstOID]
+				if !ok {
+					headSkipReason[i] = "head blob unreadable"
+				} else if isLikelyBinaryBlob(raw) {
+					headSkipReason[i] = "head blob is binary"
+				} else {
+					_, headLang, _, _ := cfg.ClassifyRepoFile(ent.path)
+					syms, edges, extractErr := symbols.ExtractWithEdges(headLang, ent.path, raw)
+					if extractErr != nil {
+						headSkipReason[i] = "head AST parse error"
+					} else {
+						headSyms = convertExtractedSymbols(syms)
+						headEdges = convertExtractedCallEdges(edges)
+						headParsed[i] = true
+					}
+				}
+			}
+		}
+
+		// Distinguish an unparsed blob from a genuinely empty symbol list so
+		// oversized or unparseable sides never produce false symbol additions or removals.
+		switch ent.status {
+		case "A":
+			if headEligible[i] && !headParsed[i] {
+				resp.Notes = append(resp.Notes, fmt.Sprintf("incomplete AST analysis for %s (%s); symbol diff skipped", ent.path, headSkipReason[i]))
+				continue
+			}
+		case "D":
+			if baseEligible[i] && !baseParsed[i] {
+				resp.Notes = append(resp.Notes, fmt.Sprintf("incomplete AST analysis for %s (%s); symbol diff skipped", ent.path, baseSkipReason[i]))
+				continue
+			}
+		default:
+			baseMissing := baseEligible[i] && !baseParsed[i]
+			headMissing := headEligible[i] && !headParsed[i]
+			if baseMissing || headMissing {
+				var reasons []string
+				if baseMissing && baseSkipReason[i] != "" {
+					reasons = append(reasons, baseSkipReason[i])
+				}
+				if headMissing && headSkipReason[i] != "" {
+					reasons = append(reasons, headSkipReason[i])
+				}
+				reason := strings.Join(reasons, "; ")
+				if reason == "" {
+					reason = "AST extraction unavailable"
+				}
+				resp.Notes = append(resp.Notes, fmt.Sprintf("incomplete AST analysis for %s (%s); symbol diff skipped", ent.path, reason))
+				continue
+			}
+		}
+
+		if len(baseSyms) == 0 && len(headSyms) == 0 {
+			continue
+		}
+		hi := hunksByPath[ent.path]
+		fileDeltas := diffFileSymbols(ent.path, ent.status, baseSyms, baseEdges, headSyms, headEdges, hi)
+		allChangedSymbols = append(allChangedSymbols, fileDeltas...)
+	}
+
+	sortChangedSymbolDeltas(allChangedSymbols)
+	symbolsTruncated := false
+	if len(allChangedSymbols) > maxSymbols {
+		allChangedSymbols = allChangedSymbols[:maxSymbols]
+		symbolsTruncated = true
+	}
+	resp.ChangedSymbols = allChangedSymbols
+
+	// 6. Compute aggregated 1-2 hop blast radius anchored to headSHA overlay (ov).
+	impact, notes, err := e.computeReviewImpact(ctx, allChangedSymbols, changedFilesSet, depth, maxCallers, includeTests, symbolsTruncated, ov)
+	if err != nil {
+		return ReviewContextResponse{}, err
+	}
+	resp.Impact = impact
+	if len(notes) > 0 {
+		resp.Notes = append(resp.Notes, notes...)
+	}
+	resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+	return resp, nil
+}
+
+func (e *Engine) computeReviewImpact(
+	ctx context.Context,
+	changedSymbols []ChangedSymbolDelta,
+	changedFilesSet map[string]struct{},
+	depth, maxCallers int,
+	includeTests bool,
+	symbolsTruncated bool,
+	ov *commitOverlay,
+) (*ReviewImpact, []string, error) {
+	impact := &ReviewImpact{
+		Depth:         depth,
+		ByDepthCounts: initDepthCounts(depth),
+		Truncated:     symbolsTruncated,
+	}
+	if len(changedSymbols) == 0 {
+		return impact, nil, nil
+	}
+
+	var notes []string
+	if e.store.RepoEdges == nil && (ov == nil || ov.isFastPath()) {
+		notes = append(notes, "repo_edges collection unavailable; impact analysis skipped")
+		return impact, notes, nil
+	}
+
+	var masked map[string]struct{}
+	if ov != nil && !ov.isFastPath() {
+		masked = ov.MaskedPaths
+	}
+	eqc := &edgeQueryCtx{
+		masked: masked,
+		ov:     ov,
+	}
+	if len(masked) > 0 {
+		maskedIDs := make(map[string]struct{}, len(masked))
+		for p := range masked {
+			maskedIDs[store.EncodeParentID(p)] = struct{}{}
+		}
+		eqc.maskedIDs = maskedIDs
+	}
+
+	if nv, nvErr := e.store.AcquireNativeGraphSnapshot(); nvErr == nil && nv != nil {
+		if nv.HasNativeData() {
+			eqc.nativeView = nv
+			defer func() { _ = nv.Close() }()
+		} else {
+			_ = nv.Close()
+		}
+	}
+	if eqc.nativeView == nil && e.store.RepoEdges != nil {
+		eqc.packedV2 = isPackedEdgesV2(e.store.RepoEdges)
+		if eqc.packedV2 {
+			eqc.docCache = make(map[string]*storedCallerEdgesDoc, 64)
+		}
+		view, viewErr := e.store.RepoEdges.OpenCollectionReadView()
+		if viewErr != nil {
+			return nil, nil, viewErr
+		}
+		defer view.Close()
+		eqc.view = view
+	}
+
+	type callerKey struct {
+		callerQual string
+		path       string
+		line       int
+	}
+	bestCaller := make(map[callerKey]UntouchedCallerHit, maxCallers)
+	untouchedTests := make(map[string]struct{})
+	seenQuerySym := make(map[string]struct{}, len(changedSymbols))
+	prodFetchCap := max(maxCallers*2, 100)
+	testFetchCap := max(maxReviewUntouchedTests*2, 100)
+
+	for _, sym := range changedSymbols {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if !includeTests && isTestSourcePath(sym.Path) {
+			continue
+		}
+		targetSym := sym.QualifiedName
+		if targetSym == "" {
+			targetSym = sym.Name
+		}
+		if targetSym == "" {
+			continue
+		}
+		qKey := strings.ToLower(targetSym) + "|" + sym.Path
+		if _, dup := seenQuerySym[qKey]; dup {
+			continue
+		}
+		seenQuerySym[qKey] = struct{}{}
+
+		hits, testPaths, truncated, err := e.computeReviewBlastRadius(ctx, targetSym, depth, prodFetchCap, testFetchCap, includeTests, changedFilesSet, eqc)
+		if err != nil {
+			return nil, nil, err
+		}
+		if truncated {
+			impact.Truncated = true
+		}
+		if includeTests {
+			for _, tp := range testPaths {
+				untouchedTests[tp] = struct{}{}
+			}
+		}
+
+		for _, h := range hits {
+			callerQual := h.CallerQualifiedName
+			if callerQual == "" {
+				callerQual = h.CallerName
+			}
+			hop := h.Hop
+			if hop <= 0 {
+				hop = 1
+			}
+			cand := UntouchedCallerHit{
+				CallerName:          h.CallerName,
+				CallerQualifiedName: callerQual,
+				CallerKind:          h.CallerKind,
+				Path:                h.Path,
+				Line:                h.Line,
+				Snippet:             truncateUTF8RunesWithEllipsis(h.Snippet, maxReviewSnippetRunes),
+				Hop:                 hop,
+				TargetSymbol:        targetSym,
+				TargetPath:          sym.Path,
+				TargetSigChanged:    sym.SignatureChanged,
+				TargetChangeKind:    sym.ChangeKind,
+			}
+			ck := callerKey{callerQual: callerQual, path: h.Path, line: h.Line}
+			if prev, exists := bestCaller[ck]; !exists || untouchedCallerBetter(cand, prev) {
+				bestCaller[ck] = cand
+			}
+		}
+	}
+
+	callers := make([]UntouchedCallerHit, 0, len(bestCaller))
+	for _, c := range bestCaller {
+		callers = append(callers, c)
+		hk := strconv.Itoa(c.Hop)
+		impact.ByDepthCounts[hk]++
+	}
+	impact.TotalUntouched = len(callers)
+
+	sort.Slice(callers, func(i, j int) bool {
+		return untouchedCallerBetter(callers[i], callers[j])
+	})
+	if len(callers) > maxCallers {
+		callers = callers[:maxCallers]
+		impact.Truncated = true
+	}
+	impact.UntouchedCallers = callers
+
+	if includeTests && len(untouchedTests) > 0 {
+		testFiles := sortedKeys(untouchedTests)
+		if len(testFiles) > maxReviewUntouchedTests {
+			testFiles = testFiles[:maxReviewUntouchedTests]
+			impact.Truncated = true
+		}
+		impact.UntouchedTestFiles = testFiles
+	}
+
+	return impact, notes, nil
+}
+
+// computeReviewBlastRadius traverses 1..maxDepth callers of sym while applying
+// the untouched-file filter BEFORE filling result budgets. Callers in
+// changedFilesSet are still expanded for hop-two discovery, and untouched
+// production callers and untouched test files have independent caps so neither
+// can crowd out the other.
+func (e *Engine) computeReviewBlastRadius(
+	ctx context.Context,
+	sym string,
+	maxDepth, prodCap, testCap int,
+	includeTests bool,
+	changedFilesSet map[string]struct{},
+	eqc *edgeQueryCtx,
+) ([]CodeGraphEdgeHit, []string, bool, error) {
+	isQualified := strings.ContainsAny(sym, ".:")
+	canUsePrecomputed := !isQualified &&
+		eqc != nil &&
+		eqc.nativeView != nil &&
+		eqc.callerPathPrefix == "" &&
+		(eqc.ov == nil || eqc.ov.isFastPath()) &&
+		len(eqc.masked) == 0 &&
+		len(eqc.maskedIDs) == 0 &&
+		eqc.nativeView.HasReachIndex()
+	if canUsePrecomputed {
+		rec, _, err := eqc.nativeView.GetCodeGraphReach(strings.ToLower(strings.TrimSpace(sym)))
+		if err != nil {
+			return nil, nil, false, err
+		}
+		// Only use the precomputed reach record when it is complete at the
+		// requested depth; if truncated, changed-file callers could have filled
+		// the cap and evicted untouched callers/tests, so fall through to the
+		// exact filtered traversal below.
+		if !rec.Truncated || (rec.TruncatedDepth > 0 && maxDepth < int(rec.TruncatedDepth)) {
+			tiers := [3][]store.NativeReachEntry{rec.D1, rec.D2, rec.D3}
+			truncated := false
+			prodHits := make([]CodeGraphEdgeHit, 0, min(prodCap, len(rec.D1)+len(rec.D2)))
+			testSet := make(map[string]struct{})
+			for hop := 1; hop <= maxDepth && hop <= 3; hop++ {
+				for _, entry := range tiers[hop-1] {
+					if !includeTests && entry.IsTest {
+						continue
+					}
+					if _, touched := changedFilesSet[entry.Path]; touched {
+						continue
+					}
+					if entry.IsTest || isTestSourcePath(entry.Path) {
+						if includeTests {
+							if _, seen := testSet[entry.Path]; !seen {
+								if len(testSet) < testCap {
+									testSet[entry.Path] = struct{}{}
+								} else {
+									truncated = true
+								}
+							}
+						}
+						continue
+					}
+					if len(prodHits) < prodCap {
+						prodHits = append(prodHits, CodeGraphEdgeHit{
+							CallerName:          entry.CallerName,
+							CallerQualifiedName: entry.CallerQualifiedName,
+							CallerKind:          entry.CallerKind,
+							CallerStartLine:     entry.CallerStartLine,
+							CallerEndLine:       entry.CallerEndLine,
+							CalleeName:          entry.CalleeName,
+							CalleeQualifiedName: entry.CalleeQualifiedName,
+							Kind:                "calls",
+							Lang:                entry.Lang,
+							Path:                entry.Path,
+							Line:                entry.Line,
+							Snippet:             entry.Snippet,
+							IsTest:              entry.IsTest,
+							Hop:                 hop,
+						})
+					} else {
+						truncated = true
+					}
+				}
+			}
+			return prodHits, sortedKeys(testSet), truncated, nil
+		}
+	}
+
+	seedLower := strings.ToLower(sym)
+	seedBareLower := strings.ToLower(bareSymbolName(sym))
+	visitedSym := map[string]struct{}{
+		seedLower:     {},
+		seedBareLower: {},
+	}
+	frontier := []string{sym}
+	var prodHits []CodeGraphEdgeHit
+	testSet := make(map[string]struct{})
+	impactedSyms := make(map[string]struct{})
+	truncated := false
+
+	for hop := 1; hop <= maxDepth && len(frontier) > 0; hop++ {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, false, err
+		}
+		var nextFrontier []string
+		for _, cur := range frontier {
+			callers, err := e.lookupCallers(ctx, cur, includeTests, 0, eqc)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			for _, c := range callers {
+				if eqc != nil && eqc.callerPathPrefix != "" && !strings.HasPrefix(c.Path, eqc.callerPathPrefix) {
+					continue
+				}
+				callerQual := c.CallerQualifiedName
+				if callerQual == "" {
+					callerQual = c.CallerName
+				}
+				if strings.EqualFold(callerQual, seedLower) || (!isQualified && strings.EqualFold(c.CallerName, seedBareLower)) {
+					continue
+				}
+				symKey := callerQual + "@" + c.Path
+				if _, seen := impactedSyms[symKey]; seen {
+					continue
+				}
+				impactedSyms[symKey] = struct{}{}
+				c.Hop = hop
+
+				isTest := c.IsTest || isTestSourcePath(c.Path)
+				if _, touched := changedFilesSet[c.Path]; !touched {
+					if isTest {
+						if includeTests {
+							if _, seen := testSet[c.Path]; !seen {
+								if len(testSet) < testCap {
+									testSet[c.Path] = struct{}{}
+								} else {
+									truncated = true
+								}
+							}
+						}
+					} else {
+						if len(prodHits) < prodCap {
+							prodHits = append(prodHits, c)
+						} else {
+							truncated = true
+						}
+					}
+				}
+
+				if hop < maxDepth {
+					nextKey := strings.ToLower(callerQual)
+					if _, seen := visitedSym[nextKey]; !seen && c.CallerKind != "file" && !isTest {
+						visitedSym[nextKey] = struct{}{}
+						if len(nextFrontier) < maxBlastRadiusFrontier {
+							nextFrontier = append(nextFrontier, callerQual)
+						} else {
+							truncated = true
+						}
+					}
+				}
+			}
+		}
+		frontier = nextFrontier
+	}
+
+	return prodHits, sortedKeys(testSet), truncated, nil
+}
+
+// resolveReviewOverlay resolves the review head commit and builds/reuses the
+// head overlay using strictly scrubbed Git commands so inherited GIT_DIR or
+// GIT_WORK_TREE variables cannot redirect head resolution to another checkout.
+func (e *Engine) resolveReviewOverlay(ctx context.Context, cfg config.Config, repoDir, ref string) (*commitOverlay, error) {
+	ref, err := validateCommitRefArg(ref)
+	if err != nil {
+		return nil, err
+	}
+	if ref == "" {
+		return nil, nil
+	}
+	rec, ok, err := e.store.GetSyncState("repo")
+	if err != nil {
+		return nil, fmt.Errorf("read repo sync state: %w", err)
+	}
+	baseSHA := strings.TrimSpace(rec.HeadSHA)
+	if !ok || baseSHA == "" {
+		return nil, errors.New("commit-pinned ref failed closed: repository has no indexed git head_sha (run sync first)")
+	}
+	if rec.WorkingTreeClean == nil || !*rec.WorkingTreeClean {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: base index at %s was not synced from a clean git working tree (commit or stash changes and run sync first)", baseSHA[:min(12, len(baseSHA))])
+	}
+	targetSHA, err := gitResolveCommitSHAScrubbed(ctx, repoDir, ref)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: %w", err)
+	}
+	if targetSHA == baseSHA {
+		return &commitOverlay{
+			BaseSHA:      baseSHA,
+			BaseSyncedAt: rec.SyncedAt,
+			TargetSHA:    targetSHA,
+		}, nil
+	}
+	if _, err := gitResolveCommitSHAScrubbed(ctx, repoDir, baseSHA); err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: indexed base commit %s is unavailable in git (%w); run sync first", baseSHA, err)
+	}
+
+	fullKey := overlayKey{
+		repoDir:     repoDir,
+		baseSHA:     baseSHA,
+		targetSHA:   targetSHA,
+		chunkConfig: cfg.ChunkConfigFingerprint(),
+	}
+	reviewKey := overlayKey{
+		repoDir:     repoDir,
+		baseSHA:     baseSHA,
+		targetSHA:   targetSHA,
+		chunkConfig: cfg.ChunkConfigFingerprint() + "|review",
+	}
+	if e.overlays != nil {
+		if cached, found := e.overlays.get(fullKey); found {
+			cp := *cached
+			cp.BaseSyncedAt = rec.SyncedAt
+			return &cp, nil
+		}
+		if cached, found := e.overlays.get(reviewKey); found {
+			cp := *cached
+			cp.BaseSyncedAt = rec.SyncedAt
+			return &cp, nil
+		}
+	}
+
+	ov, err := e.buildReviewOverlayScrubbed(ctx, cfg, repoDir, baseSHA, targetSHA, rec.SyncedAt)
+	if err != nil {
+		return nil, err
+	}
+	if e.overlays != nil {
+		e.overlays.put(reviewKey, ov)
+	}
+	return ov, nil
+}
+
+func (e *Engine) buildReviewOverlayScrubbed(ctx context.Context, cfg config.Config, repoDir, baseSHA, targetSHA string, baseSyncedAt time.Time) (*commitOverlay, error) {
+	subdirPrefix, err := gitRepoSubdirPrefixScrubbed(ctx, repoDir)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: git rev-parse --show-prefix: %w", err)
+	}
+	diffArgs := []string{"-c", "core.quotepath=false", "diff-tree", "-r", "--no-commit-id", "--raw", "-z", "-M", baseSHA, targetSHA}
+	if subdirPrefix != "" {
+		diffArgs = append(diffArgs, "--", ".")
+	}
+	diffOut, err := gitRunStdoutScrubbed(ctx, repoDir, nil, diffArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: git diff-tree %s..%s: %w", baseSHA, targetSHA, err)
+	}
+	entries, err := parseReviewDiffTreeRawZ(diffOut, subdirPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: parse git diff-tree: %w", err)
+	}
+
+	masked := make(map[string]struct{}, len(entries)*2)
+	type candidateBlob struct {
+		path string
+		oid  string
+		ext  string
+		lang string
+	}
+	var candidates []candidateBlob
+
+	ov := &commitOverlay{
+		BaseSHA:      baseSHA,
+		BaseSyncedAt: baseSyncedAt,
+		TargetSHA:    targetSHA,
+		MaskedPaths:  masked,
+		Files:        make(map[string]*overlayFile, len(entries)*2),
+	}
+
+	for _, ent := range entries {
+		switch ent.status {
+		case "D":
+			masked[ent.path] = struct{}{}
+			ov.Files[ent.path] = &overlayFile{
+				Path:       ent.path,
+				Status:     "deleted",
+				SkipReason: "not_found",
+				Detail:     fmt.Sprintf("file does not exist at commit %s", targetSHA[:min(12, len(targetSHA))]),
+			}
+			continue
+		case "R":
+			if ent.oldPath != "" {
+				masked[ent.oldPath] = struct{}{}
+				ov.Files[ent.oldPath] = &overlayFile{
+					Path:       ent.oldPath,
+					Status:     "deleted",
+					SkipReason: "not_found",
+					Detail:     fmt.Sprintf("file was renamed to %s at commit %s", ent.path, targetSHA[:min(12, len(targetSHA))]),
+				}
+			}
+			masked[ent.path] = struct{}{}
+		default:
+			masked[ent.path] = struct{}{}
+		}
+		if !isRegularGitMode(ent.dstMode) {
+			topDir, subDir := overlayTopAndSubDir(ent.path)
+			ov.Files[ent.path] = &overlayFile{
+				Path:       ent.path,
+				Status:     "excluded",
+				SkipReason: "non_regular_file",
+				Detail:     fmt.Sprintf("git mode %s is not a regular file", ent.dstMode),
+				TopDir:     topDir,
+				SubDir:     subDir,
+			}
+			continue
+		}
+		ext, lang, include, reason := cfg.ClassifyRepoFile(ent.path)
+		if !include {
+			topDir, subDir := overlayTopAndSubDir(ent.path)
+			ov.Files[ent.path] = &overlayFile{
+				Path:       ent.path,
+				Status:     "excluded",
+				SkipReason: "excluded_extension",
+				Detail:     reason,
+				Ext:        ext,
+				Lang:       lang,
+				TopDir:     topDir,
+				SubDir:     subDir,
+			}
+			continue
+		}
+		candidates = append(candidates, candidateBlob{
+			path: ent.path,
+			oid:  ent.dstOID,
+			ext:  ext,
+			lang: lang,
+		})
+	}
+
+	if len(masked) > defaultMaxOverlayFiles {
+		return nil, fmt.Errorf("commit-pinned ref %q differs from indexed base %s by %d files (exceeds overlay limit %d); run sync first",
+			targetSHA, baseSHA[:min(10, len(baseSHA))], len(masked), defaultMaxOverlayFiles)
+	}
+	if len(candidates) == 0 {
+		return ov, nil
+	}
+
+	oids := make([]string, len(candidates))
+	for i, c := range candidates {
+		oids[i] = c.oid
+	}
+	sizes, err := gitBatchCheckBlobSizesScrubbed(ctx, repoDir, oids)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: check blob sizes at %s: %w", targetSHA, err)
+	}
+
+	var toRead []candidateBlob
+	var totalBytes int64
+	for _, c := range candidates {
+		sz, ok := sizes[c.oid]
+		if !ok {
+			return nil, fmt.Errorf("commit-pinned ref failed closed: expected blob %s for %q is missing at %s", c.oid, c.path, targetSHA)
+		}
+		topDir, subDir := overlayTopAndSubDir(c.path)
+		if sz == 0 {
+			ov.Files[c.path] = &overlayFile{
+				Path:       c.path,
+				Status:     "excluded",
+				SkipReason: "empty_or_binary",
+				Detail:     "file is empty",
+				Ext:        c.ext,
+				Lang:       c.lang,
+				TopDir:     topDir,
+				SubDir:     subDir,
+			}
+			continue
+		}
+		if cfg.MaxFileBytes > 0 && sz > cfg.MaxFileBytes {
+			ov.Files[c.path] = &overlayFile{
+				Path:       c.path,
+				Status:     "excluded",
+				SkipReason: "too_large",
+				Detail:     fmt.Sprintf("file size %d exceeds max_file_bytes %d", sz, cfg.MaxFileBytes),
+				Ext:        c.ext,
+				Lang:       c.lang,
+				TopDir:     topDir,
+				SubDir:     subDir,
+			}
+			continue
+		}
+		totalBytes += sz
+		if totalBytes > defaultMaxOverlayTotalBytes {
+			return nil, fmt.Errorf("commit-pinned ref %q eligible overlay delta exceeds %d MiB budget; run sync first",
+				targetSHA[:min(12, len(targetSHA))], defaultMaxOverlayTotalBytes>>20)
+		}
+		toRead = append(toRead, c)
+	}
+	if len(toRead) == 0 {
+		return ov, nil
+	}
+
+	readOIDs := make([]string, len(toRead))
+	for i, c := range toRead {
+		readOIDs[i] = c.oid
+	}
+	blobsByOID, err := gitBatchReadBlobsByOIDScrubbed(ctx, repoDir, readOIDs)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: read blobs at %s: %w", targetSHA, err)
+	}
+
+	spec := e.store.TextAnalyzerFor(e.store.RepoChunks)
+	for _, c := range toRead {
+		blob, exists := blobsByOID[c.oid]
+		if !exists {
+			return nil, fmt.Errorf("commit-pinned ref failed closed: expected blob %s for %q could not be read at %s", c.oid, c.path, targetSHA)
+		}
+		ov.Files[c.path] = buildOverlayFile(cfg, spec, c.path, blob)
+	}
+	return ov, nil
+}
+
+func untouchedCallerBetter(a, b UntouchedCallerHit) bool {
+	if a.Hop != b.Hop {
+		return a.Hop < b.Hop
+	}
+	if a.TargetSigChanged != b.TargetSigChanged {
+		return a.TargetSigChanged
+	}
+	aRemoved := a.TargetChangeKind == "removed"
+	bRemoved := b.TargetChangeKind == "removed"
+	if aRemoved != bRemoved {
+		return aRemoved
+	}
+	if a.Path != b.Path {
+		return a.Path < b.Path
+	}
+	if a.Line != b.Line {
+		return a.Line < b.Line
+	}
+	if a.CallerQualifiedName != b.CallerQualifiedName {
+		return a.CallerQualifiedName < b.CallerQualifiedName
+	}
+	return a.TargetSymbol < b.TargetSymbol
+}
+
+func initDepthCounts(depth int) map[string]int {
+	m := make(map[string]int, depth)
+	for h := 1; h <= depth; h++ {
+		m[strconv.Itoa(h)] = 0
+	}
+	return m
+}
+
+func truncateUTF8RunesWithEllipsis(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	return truncateUTF8Runes(s, maxRunes) + "…"
+}
+
+func shortReviewSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
+func isValidBlobOID(oid string) bool {
+	if len(oid) < 7 {
+		return false
+	}
+	for i := 0; i < len(oid); i++ {
+		if oid[i] != '0' {
+			return true
+		}
+	}
+	return false
+}
+
+func isLikelyBinaryBlob(raw []byte) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	return bytes.IndexByte(raw[:min(len(raw), 8192)], 0) >= 0
+}
+
+// --- Scrubbed git plumbing helpers ---
+
+func scrubbedGitEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := strings.ToUpper(kv[:eq])
+		switch key {
+		case "GIT_DIR",
+			"GIT_WORK_TREE",
+			"GIT_INDEX_FILE",
+			"GIT_OBJECT_DIRECTORY",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_COMMON_DIR",
+			"GIT_SUPER_PREFIX",
+			"GIT_PREFIX",
+			"GIT_NAMESPACE",
+			"GIT_CONFIG",
+			"GIT_CONFIG_PARAMETERS",
+			"GIT_CONFIG_COUNT",
+			"GIT_TERMINAL_PROMPT":
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "GIT_TERMINAL_PROMPT=0")
+	return out
+}
+
+type limitedReviewStdout struct {
+	buf      bytes.Buffer
+	limit    int64
+	exceeded bool
+	cancel   context.CancelFunc
+}
+
+func (l *limitedReviewStdout) Write(p []byte) (int, error) {
+	if l.exceeded {
+		return len(p), nil
+	}
+	if int64(l.buf.Len())+int64(len(p)) > l.limit {
+		l.exceeded = true
+		if l.cancel != nil {
+			l.cancel()
+		}
+		return len(p), nil
+	}
+	return l.buf.Write(p)
+}
+
+func gitRunStdoutScrubbedLimit(ctx context.Context, repoDir string, stdin io.Reader, maxBytes int64, args ...string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "git", append([]string{"-C", repoDir}, args...)...)
+	cmd.Env = scrubbedGitEnv()
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
+	stdout := &limitedReviewStdout{limit: maxBytes, cancel: cancel}
+	var stderr bytes.Buffer
+	cmd.Stdout = stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if stdout.exceeded {
+		return nil, fmt.Errorf("unified patch exceeds %d MiB safety limit", maxBytes>>20)
+	}
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return nil, fmt.Errorf("%w: %s", err, msg)
+		}
+		return nil, err
+	}
+	return stdout.buf.Bytes(), nil
+}
+
+func gitRunStdoutScrubbed(ctx context.Context, repoDir string, stdin io.Reader, args ...string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "git", append([]string{"-C", repoDir}, args...)...)
+	cmd.Env = scrubbedGitEnv()
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return nil, fmt.Errorf("%w: %s", err, msg)
+		}
+		return nil, err
+	}
+	return stdout.Bytes(), nil
+}
+
+func gitResolveCommitSHAScrubbed(ctx context.Context, repoDir, ref string) (string, error) {
+	out, err := gitRunStdoutScrubbed(ctx, repoDir, nil, "rev-parse", "--verify", ref+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("resolve git ref %q: %w", ref, err)
+	}
+	sha := strings.TrimSpace(string(out))
+	if sha == "" {
+		return "", fmt.Errorf("resolve git ref %q: empty commit SHA", ref)
+	}
+	return sha, nil
+}
+
+func gitRepoSubdirPrefixScrubbed(ctx context.Context, repoDir string) (string, error) {
+	out, err := gitRunStdoutScrubbed(ctx, repoDir, nil, "rev-parse", "--show-prefix")
+	if err != nil {
+		return "", err
+	}
+	p := filepath.ToSlash(strings.TrimSpace(string(out)))
+	if p == "." || p == "./" {
+		return "", nil
+	}
+	if p != "" && !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	return p, nil
+}
+
+func gitBatchCheckBlobSizesScrubbed(ctx context.Context, repoDir string, oids []string) (map[string]int64, error) {
+	seen := make(map[string]struct{}, len(oids))
+	unique := make([]string, 0, len(oids))
+	var in bytes.Buffer
+	for _, oid := range oids {
+		if oid == "" {
+			continue
+		}
+		if _, dup := seen[oid]; dup {
+			continue
+		}
+		seen[oid] = struct{}{}
+		unique = append(unique, oid)
+		in.WriteString(oid)
+		in.WriteByte('\n')
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	rawOut, err := gitRunStdoutScrubbed(ctx, repoDir, &in, "cat-file", "--batch-check")
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(strings.TrimSuffix(string(rawOut), "\n"), "\n")
+	if len(lines) != len(unique) {
+		return nil, fmt.Errorf("cat-file --batch-check returned %d lines for %d OIDs", len(lines), len(unique))
+	}
+	out := make(map[string]int64, len(unique))
+	for i, line := range lines {
+		if strings.HasSuffix(line, " missing") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			return nil, fmt.Errorf("unexpected cat-file --batch-check line %q", line)
+		}
+		if fields[1] != "blob" {
+			continue
+		}
+		sz, err := strconv.ParseInt(fields[2], 10, 64)
+		if err != nil || sz < 0 {
+			return nil, fmt.Errorf("invalid blob size in %q", line)
+		}
+		out[unique[i]] = sz
+	}
+	return out, nil
+}
+
+func gitBatchReadBlobsByOIDScrubbed(ctx context.Context, repoDir string, oids []string) (map[string][]byte, error) {
+	seen := make(map[string]struct{}, len(oids))
+	unique := make([]string, 0, len(oids))
+	var in bytes.Buffer
+	for _, oid := range oids {
+		if oid == "" {
+			continue
+		}
+		if _, dup := seen[oid]; dup {
+			continue
+		}
+		seen[oid] = struct{}{}
+		unique = append(unique, oid)
+		in.WriteString(oid)
+		in.WriteByte('\n')
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	rawOut, err := gitRunStdoutScrubbed(ctx, repoDir, &in, "cat-file", "--batch")
+	if err != nil {
+		return nil, err
+	}
+	reader := bufio.NewReader(bytes.NewReader(rawOut))
+	out := make(map[string][]byte, len(unique))
+	for _, oid := range unique {
+		hdr, err := reader.ReadString('\n')
+		if err != nil {
+			return nil, fmt.Errorf("cat-file header for %q: %w", oid, err)
+		}
+		hdr = strings.TrimSuffix(hdr, "\n")
+		if strings.HasSuffix(hdr, " missing") {
+			continue
+		}
+		fields := strings.Fields(hdr)
+		if len(fields) < 3 {
+			return nil, fmt.Errorf("unexpected cat-file header %q for %q", hdr, oid)
+		}
+		objType := fields[1]
+		size, err := strconv.ParseInt(fields[2], 10, 64)
+		if err != nil || size < 0 {
+			return nil, fmt.Errorf("invalid cat-file size in %q for %q", hdr, oid)
+		}
+		buf := make([]byte, size)
+		if _, err := io.ReadFull(reader, buf); err != nil {
+			return nil, fmt.Errorf("cat-file read body for %q: %w", oid, err)
+		}
+		if b, err := reader.ReadByte(); err != nil || b != '\n' {
+			if err != nil {
+				return nil, fmt.Errorf("cat-file read trailing newline for %q: %w", oid, err)
+			}
+			return nil, fmt.Errorf("cat-file expected LF after %q, got %q", oid, b)
+		}
+		if objType == "blob" {
+			out[oid] = buf
+		}
+	}
+	return out, nil
+}
+
+// --- Git diff parsing ---
+
+type reviewDiffEntry struct {
+	srcMode string
+	dstMode string
+	srcOID  string
+	dstOID  string
+	status  string // "A", "M", "D", "R"
+	path    string
+	oldPath string
+}
+
+func parseReviewDiffTreeRawZ(raw []byte, subdirPrefix string) ([]reviewDiffEntry, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	tokens := bytes.Split(raw, []byte{0})
+	if len(tokens) > 0 && len(tokens[len(tokens)-1]) == 0 {
+		tokens = tokens[:len(tokens)-1]
+	}
+	var out []reviewDiffEntry
+	for i := 0; i < len(tokens); {
+		meta := string(tokens[i])
+		i++
+		if meta == "" {
+			continue
+		}
+		if !strings.HasPrefix(meta, ":") {
+			return nil, fmt.Errorf("unexpected diff-tree meta token %q", meta)
+		}
+		fields := strings.Fields(meta[1:])
+		if len(fields) < 5 {
+			return nil, fmt.Errorf("malformed diff-tree meta %q", meta)
+		}
+		stByte := fields[4][0]
+		ent := reviewDiffEntry{
+			srcMode: fields[0],
+			dstMode: fields[1],
+			srcOID:  fields[2],
+			dstOID:  fields[3],
+		}
+		var oldP, newP string
+		switch stByte {
+		case 'R', 'C':
+			if i+1 >= len(tokens) {
+				return nil, fmt.Errorf("truncated rename/copy entry for %q", meta)
+			}
+			oldP = filepath.ToSlash(string(tokens[i]))
+			newP = filepath.ToSlash(string(tokens[i+1]))
+			i += 2
+			if stByte == 'R' {
+				ent.status = "R"
+			} else {
+				ent.status = "A"
+			}
+		case 'D':
+			if i >= len(tokens) {
+				return nil, fmt.Errorf("truncated delete entry for %q", meta)
+			}
+			oldP = filepath.ToSlash(string(tokens[i]))
+			i++
+			ent.status = "D"
+		case 'A':
+			if i >= len(tokens) {
+				return nil, fmt.Errorf("truncated add entry for %q", meta)
+			}
+			newP = filepath.ToSlash(string(tokens[i]))
+			i++
+			ent.status = "A"
+		default: // M, T, U
+			if i >= len(tokens) {
+				return nil, fmt.Errorf("truncated entry for %q", meta)
+			}
+			p := filepath.ToSlash(string(tokens[i]))
+			oldP = p
+			newP = p
+			i++
+			ent.status = "M"
+		}
+
+		if subdirPrefix != "" {
+			inOld := oldP != "" && strings.HasPrefix(oldP, subdirPrefix)
+			inNew := newP != "" && strings.HasPrefix(newP, subdirPrefix)
+			switch ent.status {
+			case "R":
+				switch {
+				case inOld && inNew:
+					oldP = strings.TrimPrefix(oldP, subdirPrefix)
+					newP = strings.TrimPrefix(newP, subdirPrefix)
+				case inOld && !inNew:
+					ent.status = "D"
+					oldP = strings.TrimPrefix(oldP, subdirPrefix)
+					newP = ""
+				case !inOld && inNew:
+					ent.status = "A"
+					newP = strings.TrimPrefix(newP, subdirPrefix)
+					oldP = ""
+				default:
+					continue
+				}
+			case "D":
+				if !inOld {
+					continue
+				}
+				oldP = strings.TrimPrefix(oldP, subdirPrefix)
+			default:
+				if !inNew {
+					continue
+				}
+				newP = strings.TrimPrefix(newP, subdirPrefix)
+				if inOld {
+					oldP = strings.TrimPrefix(oldP, subdirPrefix)
+				}
+			}
+		}
+
+		switch ent.status {
+		case "D":
+			ent.path = oldP
+			ent.oldPath = oldP
+		case "R":
+			ent.path = newP
+			ent.oldPath = oldP
+		case "A":
+			ent.path = newP
+		default:
+			ent.path = newP
+			ent.oldPath = oldP
+		}
+		if ent.path == "" {
+			continue
+		}
+		out = append(out, ent)
+	}
+	return out, nil
+}
+
+type fileNumstat struct {
+	added   int
+	deleted int
+	binary  bool
+}
+
+func parseGitDiffNumstatZ(raw []byte, subdirPrefix string) map[string]fileNumstat {
+	out := make(map[string]fileNumstat)
+	if len(raw) == 0 {
+		return out
+	}
+	tokens := bytes.Split(raw, []byte{0})
+	for i := 0; i < len(tokens); i++ {
+		tok := string(tokens[i])
+		if tok == "" {
+			continue
+		}
+		parts := strings.SplitN(tok, "\t", 3)
+		if len(parts) < 3 {
+			continue
+		}
+		var path string
+		if parts[2] == "" {
+			// Rename record in `git diff --numstat -z -M`: "<add>\t<del>\t\0<old>\0<new>\0"
+			if i+2 >= len(tokens) {
+				break
+			}
+			// tokens[i+1] is oldPath, tokens[i+2] is newPath
+			path = filepath.ToSlash(string(tokens[i+2]))
+			i += 2
+		} else {
+			path = filepath.ToSlash(parts[2])
+		}
+		if subdirPrefix != "" {
+			if !strings.HasPrefix(path, subdirPrefix) {
+				continue
+			}
+			path = strings.TrimPrefix(path, subdirPrefix)
+		}
+		if path == "" {
+			continue
+		}
+		if parts[0] == "-" && parts[1] == "-" {
+			out[path] = fileNumstat{binary: true}
+			continue
+		}
+		add, _ := strconv.Atoi(parts[0])
+		del, _ := strconv.Atoi(parts[1])
+		out[path] = fileNumstat{added: add, deleted: del}
+	}
+	return out
+}
+
+type pureDeleteAnchor struct {
+	afterLine int
+	baseStart int
+	baseEnd   int
+}
+
+type fileHunkInfo struct {
+	headHunks    []DiffHunkRange
+	baseHunks    []DiffHunkRange
+	pureDeletes  []pureDeleteAnchor
+	summaryHunks []DiffHunkRange
+}
+
+// unquoteGitPath decodes a Git C-quoted path (e.g. `"b/core\tfile.go"` or
+// `"b/foo\303\251.go"`) emitted in unified diff headers when a path contains
+// tabs, newlines, quotes, or other control characters even under
+// core.quotepath=false. Unquoted inputs are returned unchanged.
+func unquoteGitPath(s string) string {
+	if len(s) < 2 || s[0] != '"' {
+		return s
+	}
+	trimmed := strings.TrimRight(s, "\t")
+	if len(trimmed) < 2 || trimmed[len(trimmed)-1] != '"' {
+		return s
+	}
+	inner := trimmed[1 : len(trimmed)-1]
+	out := make([]byte, 0, len(inner))
+	for i := 0; i < len(inner); i++ {
+		if inner[i] != '\\' || i+1 >= len(inner) {
+			out = append(out, inner[i])
+			continue
+		}
+		i++
+		switch inner[i] {
+		case 'a':
+			out = append(out, '\a')
+		case 'b':
+			out = append(out, '\b')
+		case 'f':
+			out = append(out, '\f')
+		case 'n':
+			out = append(out, '\n')
+		case 'r':
+			out = append(out, '\r')
+		case 't':
+			out = append(out, '\t')
+		case 'v':
+			out = append(out, '\v')
+		case '\\', '"':
+			out = append(out, inner[i])
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			val := int(inner[i] - '0')
+			for j := 0; j < 2 && i+1 < len(inner) && inner[i+1] >= '0' && inner[i+1] <= '7'; j++ {
+				i++
+				val = (val << 3) | int(inner[i]-'0')
+			}
+			out = append(out, byte(val))
+		default:
+			out = append(out, '\\', inner[i])
+		}
+	}
+	return string(out)
+}
+
+func parseUnifiedDiffHunks(raw []byte, subdirPrefix string, knownPaths map[string]int) map[string]*fileHunkInfo {
+	out := make(map[string]*fileHunkInfo)
+	if len(raw) == 0 {
+		return out
+	}
+
+	normalizeDiffPath := func(p string) string {
+		p = filepath.ToSlash(p)
+		if subdirPrefix != "" {
+			if strings.HasPrefix(p, subdirPrefix) {
+				p = strings.TrimPrefix(p, subdirPrefix)
+			}
+		}
+		return p
+	}
+	stripHeaderTabSeparator := func(rawP string) string {
+		if len(rawP) > 0 && rawP[0] != '"' && strings.HasSuffix(rawP, "\t") {
+			return strings.TrimSuffix(rawP, "\t")
+		}
+		return rawP
+	}
+
+	var curPath string
+	var curOldPath string
+	inFileHeader := true
+
+	// Iterate directly over raw bytes so arbitrarily long diff body lines (>4 MiB)
+	// are skipped without scanner token-length errors or partial-patch truncation.
+	rem := raw
+	for len(rem) > 0 {
+		var lineBytes []byte
+		if nl := bytes.IndexByte(rem, '\n'); nl >= 0 {
+			lineBytes = rem[:nl]
+			rem = rem[nl+1:]
+		} else {
+			lineBytes = rem
+			rem = nil
+		}
+		if len(lineBytes) > 0 && lineBytes[len(lineBytes)-1] == '\r' {
+			lineBytes = lineBytes[:len(lineBytes)-1]
+		}
+		if len(lineBytes) == 0 {
+			continue
+		}
+		switch lineBytes[0] {
+		case 'd':
+			if bytes.HasPrefix(lineBytes, []byte("diff --git ")) {
+				curPath = ""
+				curOldPath = ""
+				inFileHeader = true
+			}
+		case 'r':
+			if !inFileHeader {
+				continue
+			}
+			if bytes.HasPrefix(lineBytes, []byte("rename from ")) {
+				curOldPath = normalizeDiffPath(unquoteGitPath(string(lineBytes[len("rename from "):])))
+			} else if bytes.HasPrefix(lineBytes, []byte("rename to ")) {
+				curPath = normalizeDiffPath(unquoteGitPath(string(lineBytes[len("rename to "):])))
+			}
+		case '-':
+			if !inFileHeader || !bytes.HasPrefix(lineBytes, []byte("--- ")) {
+				continue
+			}
+			rawP := stripHeaderTabSeparator(string(lineBytes[len("--- "):]))
+			if rawP == "/dev/null" {
+				continue
+			}
+			unq := unquoteGitPath(rawP)
+			if strings.HasPrefix(unq, "a/") && curOldPath == "" {
+				curOldPath = normalizeDiffPath(strings.TrimPrefix(unq, "a/"))
+			}
+		case '+':
+			if !inFileHeader || !bytes.HasPrefix(lineBytes, []byte("+++ ")) {
+				continue
+			}
+			rawP := stripHeaderTabSeparator(string(lineBytes[len("+++ "):]))
+			if rawP == "/dev/null" {
+				if curPath == "" {
+					curPath = curOldPath
+				}
+				continue
+			}
+			unq := unquoteGitPath(rawP)
+			if strings.HasPrefix(unq, "b/") {
+				curPath = normalizeDiffPath(strings.TrimPrefix(unq, "b/"))
+			}
+		case '@':
+			if !bytes.HasPrefix(lineBytes, []byte("@@ ")) {
+				continue
+			}
+			inFileHeader = false
+			if curPath == "" {
+				continue
+			}
+			oldStart, oldCount, newStart, newCount, ok := parseUnifiedHunkHeader(string(lineBytes))
+			if !ok {
+				continue
+			}
+			hi := out[curPath]
+			if hi == nil {
+				hi = &fileHunkInfo{}
+				out[curPath] = hi
+			}
+			if oldCount > 0 {
+				hi.baseHunks = append(hi.baseHunks, DiffHunkRange{
+					StartLine: oldStart,
+					EndLine:   oldStart + oldCount - 1,
+				})
+			}
+			if newCount > 0 {
+				r := DiffHunkRange{
+					StartLine: newStart,
+					EndLine:   newStart + newCount - 1,
+				}
+				hi.headHunks = append(hi.headHunks, r)
+				hi.summaryHunks = append(hi.summaryHunks, r)
+			} else if oldCount > 0 {
+				hi.pureDeletes = append(hi.pureDeletes, pureDeleteAnchor{
+					afterLine: newStart,
+					baseStart: oldStart,
+					baseEnd:   oldStart + oldCount - 1,
+				})
+				anchor := newStart
+				if anchor < 1 {
+					anchor = 1
+				}
+				hi.summaryHunks = append(hi.summaryHunks, DiffHunkRange{
+					StartLine: anchor,
+					EndLine:   anchor,
+				})
+			}
+		}
+	}
+
+	for _, hi := range out {
+		hi.headHunks = mergeHunkRanges(hi.headHunks)
+		hi.baseHunks = mergeHunkRanges(hi.baseHunks)
+		hi.summaryHunks = mergeHunkRanges(hi.summaryHunks)
+	}
+	return out
+}
+
+func parseUnifiedHunkHeader(line string) (oldStart, oldCount, newStart, newCount int, ok bool) {
+	// Format: "@@ -oldStart[,oldCount] +newStart[,newCount] @@..."
+	if !strings.HasPrefix(line, "@@ ") {
+		return 0, 0, 0, 0, false
+	}
+	rest := line[3:]
+	endIdx := strings.Index(rest, " @@")
+	if endIdx < 0 {
+		return 0, 0, 0, 0, false
+	}
+	parts := strings.Fields(rest[:endIdx])
+	if len(parts) < 2 {
+		return 0, 0, 0, 0, false
+	}
+	var err error
+	oldStart, oldCount, err = parseHunkSpanToken(parts[0], '-')
+	if err != nil {
+		return 0, 0, 0, 0, false
+	}
+	newStart, newCount, err = parseHunkSpanToken(parts[1], '+')
+	if err != nil {
+		return 0, 0, 0, 0, false
+	}
+	return oldStart, oldCount, newStart, newCount, true
+}
+
+func parseHunkSpanToken(tok string, prefix byte) (int, int, error) {
+	if len(tok) < 2 || tok[0] != prefix {
+		return 0, 0, fmt.Errorf("invalid hunk span %q", tok)
+	}
+	body := tok[1:]
+	if comma := strings.IndexByte(body, ','); comma >= 0 {
+		start, err := strconv.Atoi(body[:comma])
+		if err != nil {
+			return 0, 0, err
+		}
+		count, err := strconv.Atoi(body[comma+1:])
+		if err != nil {
+			return 0, 0, err
+		}
+		return start, count, nil
+	}
+	start, err := strconv.Atoi(body)
+	if err != nil {
+		return 0, 0, err
+	}
+	return start, 1, nil
+}
+
+func mergeHunkRanges(in []DiffHunkRange) []DiffHunkRange {
+	if len(in) <= 1 {
+		return in
+	}
+	sort.Slice(in, func(i, j int) bool {
+		if in[i].StartLine != in[j].StartLine {
+			return in[i].StartLine < in[j].StartLine
+		}
+		return in[i].EndLine < in[j].EndLine
+	})
+	out := make([]DiffHunkRange, 0, len(in))
+	cur := in[0]
+	for _, r := range in[1:] {
+		if r.StartLine <= cur.EndLine+1 {
+			if r.EndLine > cur.EndLine {
+				cur.EndLine = r.EndLine
+			}
+			continue
+		}
+		out = append(out, cur)
+		cur = r
+	}
+	out = append(out, cur)
+	return out
+}
+
+// --- AST symbol & callee diffing ---
+
+type reviewSymbol struct {
+	Name          string
+	QualifiedName string
+	Kind          string
+	Lang          string
+	StartLine     int
+	EndLine       int
+	Sig           string
+	IsDef         bool
+	IsExported    bool
+}
+
+type reviewCallEdge struct {
+	CallerName          string
+	CallerQualifiedName string
+	CallerStartLine     int
+	CalleeName          string
+	CalleeQualifiedName string
+	Line                int
+}
+
+func convertExtractedSymbols(in []symbols.Symbol) []reviewSymbol {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]reviewSymbol, 0, len(in))
+	for _, s := range in {
+		qn := sanitizeOverlayUTF8(s.QualifiedName)
+		nm := sanitizeOverlayUTF8(s.Name)
+		if qn == "" {
+			qn = nm
+		}
+		out = append(out, reviewSymbol{
+			Name:          nm,
+			QualifiedName: qn,
+			Kind:          s.Kind,
+			Lang:          s.Lang,
+			StartLine:     s.StartLine,
+			EndLine:       s.EndLine,
+			Sig:           sanitizeOverlayUTF8(s.Sig),
+			IsDef:         s.IsDef,
+			IsExported:    s.IsExported,
+		})
+	}
+	return out
+}
+
+func convertOverlaySymbols(in []storedSymbolDoc) []reviewSymbol {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]reviewSymbol, 0, len(in))
+	for _, s := range in {
+		qn := s.QualifiedName
+		if qn == "" {
+			qn = s.Name
+		}
+		out = append(out, reviewSymbol{
+			Name:          s.Name,
+			QualifiedName: qn,
+			Kind:          s.Kind,
+			Lang:          s.Lang,
+			StartLine:     s.StartLine,
+			EndLine:       s.EndLine,
+			Sig:           s.Sig,
+			IsDef:         s.IsDef,
+			IsExported:    s.IsExported,
+		})
+	}
+	return out
+}
+
+func convertExtractedCallEdges(in []symbols.Edge) []reviewCallEdge {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]reviewCallEdge, 0, len(in))
+	for _, ed := range in {
+		if ed.Kind != "calls" {
+			continue
+		}
+		out = append(out, reviewCallEdge{
+			CallerName:          sanitizeOverlayUTF8(ed.CallerName),
+			CallerQualifiedName: sanitizeOverlayUTF8(ed.CallerQualifiedName),
+			CallerStartLine:     ed.CallerStartLine,
+			CalleeName:          sanitizeOverlayUTF8(ed.CalleeName),
+			CalleeQualifiedName: sanitizeOverlayUTF8(ed.CalleeQualifiedName),
+			Line:                ed.Line,
+		})
+	}
+	return out
+}
+
+func convertOverlayCallEdges(in []storedEdgeDoc) []reviewCallEdge {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]reviewCallEdge, 0, len(in))
+	for _, ed := range in {
+		if ed.Kind != "calls" {
+			continue
+		}
+		out = append(out, reviewCallEdge{
+			CallerName:          ed.CallerName,
+			CallerQualifiedName: ed.CallerQualifiedName,
+			CallerStartLine:     ed.CallerStartLine,
+			CalleeName:          ed.CalleeName,
+			CalleeQualifiedName: ed.CalleeQualifiedName,
+			Line:                ed.Line,
+		})
+	}
+	return out
+}
+
+func canonicalReviewSymbols(syms []reviewSymbol) []reviewSymbol {
+	if len(syms) == 0 {
+		return nil
+	}
+	defKeys := make(map[string]struct{}, len(syms))
+	for _, s := range syms {
+		if s.IsDef {
+			defKeys[reviewSymbolMatchKey(s)] = struct{}{}
+		}
+	}
+	out := make([]reviewSymbol, 0, len(syms))
+	for _, s := range syms {
+		if !s.IsDef {
+			if _, hasDef := defKeys[reviewSymbolMatchKey(s)]; hasDef {
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func reviewSymbolMatchKey(s reviewSymbol) string {
+	qn := strings.TrimSpace(s.QualifiedName)
+	if qn == "" {
+		qn = strings.TrimSpace(s.Name)
+	}
+	return qn + "|" + strings.ToLower(strings.TrimSpace(s.Kind))
+}
+
+func collectSymbolCallees(syms []reviewSymbol, edges []reviewCallEdge) []map[string]struct{} {
+	res := make([]map[string]struct{}, len(syms))
+	if len(syms) == 0 || len(edges) == 0 {
+		return res
+	}
+	for i, s := range syms {
+		for _, ed := range edges {
+			if ed.Line > 0 && s.StartLine > 0 && s.EndLine >= s.StartLine {
+				if ed.Line < s.StartLine || ed.Line > s.EndLine {
+					continue
+				}
+			} else if ed.CallerStartLine > 0 && s.StartLine > 0 && ed.CallerStartLine != s.StartLine {
+				continue
+			}
+			callerMatches := ed.CallerQualifiedName == s.QualifiedName ||
+				(s.QualifiedName == s.Name && ed.CallerName == s.Name) ||
+				(ed.CallerStartLine > 0 && ed.CallerStartLine == s.StartLine && ed.CallerName == s.Name)
+			if !callerMatches {
+				continue
+			}
+			callee := strings.TrimSpace(ed.CalleeQualifiedName)
+			if callee == "" {
+				callee = strings.TrimSpace(ed.CalleeName)
+			}
+			if callee == "" {
+				continue
+			}
+			if res[i] == nil {
+				res[i] = make(map[string]struct{}, 4)
+			}
+			res[i][callee] = struct{}{}
+		}
+	}
+	return res
+}
+
+func diffCalleeSets(baseSet, headSet map[string]struct{}) (added, removed []string) {
+	for c := range headSet {
+		if _, ok := baseSet[c]; !ok {
+			added = append(added, c)
+		}
+	}
+	for c := range baseSet {
+		if _, ok := headSet[c]; !ok {
+			removed = append(removed, c)
+		}
+	}
+	sort.Strings(added)
+	sort.Strings(removed)
+	if len(added) > maxReviewCalleeList {
+		added = added[:maxReviewCalleeList]
+	}
+	if len(removed) > maxReviewCalleeList {
+		removed = removed[:maxReviewCalleeList]
+	}
+	return added, removed
+}
+
+func spanOverlapsAny(startLine, endLine int, ranges []DiffHunkRange) bool {
+	if startLine <= 0 || endLine < startLine || len(ranges) == 0 {
+		return false
+	}
+	for _, r := range ranges {
+		if r.StartLine <= endLine && startLine <= r.EndLine {
+			return true
+		}
+	}
+	return false
+}
+
+func spanEnclosesPureDelete(startLine, endLine int, deletes []pureDeleteAnchor) bool {
+	if startLine <= 0 || endLine <= startLine || len(deletes) == 0 {
+		return false
+	}
+	for _, d := range deletes {
+		if d.afterLine > 0 && d.afterLine >= startLine && d.afterLine < endLine {
+			return true
+		}
+	}
+	return false
+}
+
+func diffFileSymbols(
+	path, status string,
+	baseRaw []reviewSymbol, baseEdges []reviewCallEdge,
+	headRaw []reviewSymbol, headEdges []reviewCallEdge,
+	hi *fileHunkInfo,
+) []ChangedSymbolDelta {
+	baseSyms := canonicalReviewSymbols(baseRaw)
+	headSyms := canonicalReviewSymbols(headRaw)
+	baseCallees := collectSymbolCallees(baseSyms, baseEdges)
+	headCallees := collectSymbolCallees(headSyms, headEdges)
+
+	// Deleted file: every base symbol is removed.
+	if status == "D" {
+		out := make([]ChangedSymbolDelta, 0, len(baseSyms))
+		for i, bs := range baseSyms {
+			_, rem := diffCalleeSets(baseCallees[i], nil)
+			out = append(out, ChangedSymbolDelta{
+				Name:           bs.Name,
+				QualifiedName:  bs.QualifiedName,
+				Kind:           bs.Kind,
+				Lang:           bs.Lang,
+				Path:           path,
+				StartLine:      bs.StartLine,
+				EndLine:        bs.EndLine,
+				ChangeKind:     "removed",
+				BaseSig:        bs.Sig,
+				RemovedCallees: rem,
+				IsExported:     bs.IsExported,
+			})
+		}
+		return out
+	}
+
+	// Added file: every head symbol is added.
+	if status == "A" {
+		out := make([]ChangedSymbolDelta, 0, len(headSyms))
+		for i, hs := range headSyms {
+			add, _ := diffCalleeSets(nil, headCallees[i])
+			out = append(out, ChangedSymbolDelta{
+				Name:          hs.Name,
+				QualifiedName: hs.QualifiedName,
+				Kind:          hs.Kind,
+				Lang:          hs.Lang,
+				Path:          path,
+				StartLine:     hs.StartLine,
+				EndLine:       hs.EndLine,
+				ChangeKind:    "added",
+				HeadSig:       hs.Sig,
+				AddedCallees:  add,
+				IsExported:    hs.IsExported,
+			})
+		}
+		return out
+	}
+
+	// Modified or renamed file: match base and head symbols by qualifiedName|kind.
+	baseByKey := make(map[string][]int, len(baseSyms))
+	for i, bs := range baseSyms {
+		k := reviewSymbolMatchKey(bs)
+		baseByKey[k] = append(baseByKey[k], i)
+	}
+	matchedBase := make([]bool, len(baseSyms))
+
+	var headHunks, baseHunks []DiffHunkRange
+	var pureDeletes []pureDeleteAnchor
+	if hi != nil {
+		headHunks = hi.headHunks
+		baseHunks = hi.baseHunks
+		pureDeletes = hi.pureDeletes
+	}
+
+	var out []ChangedSymbolDelta
+	for i, hs := range headSyms {
+		k := reviewSymbolMatchKey(hs)
+		cands := baseByKey[k]
+		baseIdx := -1
+		for _, ci := range cands {
+			if !matchedBase[ci] {
+				baseIdx = ci
+				matchedBase[ci] = true
+				break
+			}
+		}
+		if baseIdx < 0 {
+			add, _ := diffCalleeSets(nil, headCallees[i])
+			out = append(out, ChangedSymbolDelta{
+				Name:          hs.Name,
+				QualifiedName: hs.QualifiedName,
+				Kind:          hs.Kind,
+				Lang:          hs.Lang,
+				Path:          path,
+				StartLine:     hs.StartLine,
+				EndLine:       hs.EndLine,
+				ChangeKind:    "added",
+				HeadSig:       hs.Sig,
+				AddedCallees:  add,
+				IsExported:    hs.IsExported,
+			})
+			continue
+		}
+
+		bs := baseSyms[baseIdx]
+		sigChanged := strings.TrimSpace(bs.Sig) != strings.TrimSpace(hs.Sig)
+		addedC, removedC := diffCalleeSets(baseCallees[baseIdx], headCallees[i])
+		touched := sigChanged ||
+			len(addedC) > 0 ||
+			len(removedC) > 0 ||
+			spanOverlapsAny(hs.StartLine, hs.EndLine, headHunks) ||
+			spanEnclosesPureDelete(hs.StartLine, hs.EndLine, pureDeletes) ||
+			spanOverlapsAny(bs.StartLine, bs.EndLine, baseHunks)
+		if !touched {
+			continue
+		}
+		out = append(out, ChangedSymbolDelta{
+			Name:             hs.Name,
+			QualifiedName:    hs.QualifiedName,
+			Kind:             hs.Kind,
+			Lang:             hs.Lang,
+			Path:             path,
+			StartLine:        hs.StartLine,
+			EndLine:          hs.EndLine,
+			ChangeKind:       "modified",
+			BaseSig:          bs.Sig,
+			HeadSig:          hs.Sig,
+			SignatureChanged: sigChanged,
+			AddedCallees:     addedC,
+			RemovedCallees:   removedC,
+			IsExported:       hs.IsExported,
+		})
+	}
+
+	// Any unmatched base symbol was removed.
+	for i, bs := range baseSyms {
+		if matchedBase[i] {
+			continue
+		}
+		_, rem := diffCalleeSets(baseCallees[i], nil)
+		out = append(out, ChangedSymbolDelta{
+			Name:           bs.Name,
+			QualifiedName:  bs.QualifiedName,
+			Kind:           bs.Kind,
+			Lang:           bs.Lang,
+			Path:           path,
+			StartLine:      bs.StartLine,
+			EndLine:        bs.EndLine,
+			ChangeKind:     "removed",
+			BaseSig:        bs.Sig,
+			RemovedCallees: rem,
+			IsExported:     bs.IsExported,
+		})
+	}
+
+	return out
+}
+
+func sortChangedSymbolDeltas(deltas []ChangedSymbolDelta) {
+	changePriority := func(d ChangedSymbolDelta) int {
+		if d.SignatureChanged {
+			return 0
+		}
+		switch d.ChangeKind {
+		case "removed":
+			return 1
+		case "modified":
+			return 2
+		default:
+			return 3
+		}
+	}
+	sort.Slice(deltas, func(i, j int) bool {
+		pi, pj := changePriority(deltas[i]), changePriority(deltas[j])
+		if pi != pj {
+			return pi < pj
+		}
+		iTest, jTest := isTestSourcePath(deltas[i].Path), isTestSourcePath(deltas[j].Path)
+		if iTest != jTest {
+			return !iTest
+		}
+		if deltas[i].IsExported != deltas[j].IsExported {
+			return deltas[i].IsExported
+		}
+		if deltas[i].Path != deltas[j].Path {
+			return deltas[i].Path < deltas[j].Path
+		}
+		if deltas[i].StartLine != deltas[j].StartLine {
+			return deltas[i].StartLine < deltas[j].StartLine
+		}
+		return deltas[i].QualifiedName < deltas[j].QualifiedName
+	})
+}

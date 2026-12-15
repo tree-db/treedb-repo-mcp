@@ -832,3 +832,46 @@ func decodeGetTraceParams(data []byte, out *getTraceParams) error {
 		return err
 	})
 }
+
+type reviewContextParams struct {
+	Repo            string
+	BaseRef         string
+	Ref             string
+	Depth           int
+	MaxSymbols      int
+	MaxCallers      int
+	IncludeTests    *bool
+	IncludeMemory   *bool
+	MaxMemoryTokens int
+}
+
+func decodeReviewContextParams(data []byte, out *reviewContextParams) error {
+	*out = reviewContextParams{}
+	var scratch []byte
+	return jsoncodec.DecodeObjectStrict(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "repo":
+			out.Repo, err = jsoncodec.String(val, dt, &scratch)
+		case "repos":
+			return errors.New("review_context does not accept 'repos'; use singular 'repo'")
+		case "base_ref":
+			out.BaseRef, err = jsoncodec.String(val, dt, &scratch)
+		case "ref":
+			out.Ref, err = jsoncodec.String(val, dt, &scratch)
+		case "depth":
+			out.Depth, err = jsoncodec.Int(val, dt)
+		case "max_symbols":
+			out.MaxSymbols, err = jsoncodec.Int(val, dt)
+		case "max_callers":
+			out.MaxCallers, err = jsoncodec.Int(val, dt)
+		case "include_tests":
+			out.IncludeTests, err = jsoncodec.BoolPtr(val, dt)
+		case "include_memory":
+			out.IncludeMemory, err = jsoncodec.BoolPtr(val, dt)
+		case "max_memory_tokens":
+			out.MaxMemoryTokens, err = jsoncodec.Int(val, dt)
+		}
+		return err
+	})
+}

@@ -1823,6 +1823,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		compactCodeGraphForMCP(&res, strings.TrimSpace(opts.Ref) != "", s.multiMode)
 		return jsonToolResult(res)
 
+	case "review_context":
+		return s.handleReviewContext(ctx, args)
+
 	case "doc_graph":
 		var sel repoSelector
 		if err := decodeRepoSelector(args, &sel); err != nil {
@@ -2670,6 +2673,195 @@ func compactCodeGraphForMCP(resp *search.CodeGraphResponse, hasRef bool, multiMo
 	compactCodeGraphEdges(resp.BlastRadius, resp.Mode, resp.Symbol, false, false)
 }
 
+func (s *Server) handleReviewContext(ctx context.Context, args jsoncodec.RawMessage) toolCallResult {
+	var params reviewContextParams
+	if err := decodeReviewContextParams(args, &params); err != nil {
+		return errToolResult("invalid arguments for review_context: " + err.Error())
+	}
+	target, err := s.resolveOneTarget(params.Repo)
+	if err != nil {
+		return errToolResult(err.Error())
+	}
+	if target.Engine == nil {
+		return errToolResult("repository search engine is temporarily unavailable (reopen pending)")
+	}
+	res, err := target.Engine.ReviewContext(ctx, search.ReviewContextOptions{
+		BaseRef:         params.BaseRef,
+		Ref:             params.Ref,
+		Depth:           params.Depth,
+		MaxSymbols:      params.MaxSymbols,
+		MaxCallers:      params.MaxCallers,
+		IncludeTests:    params.IncludeTests,
+		IncludeMemory:   params.IncludeMemory,
+		MaxMemoryTokens: params.MaxMemoryTokens,
+	})
+	if err != nil {
+		return errToolResult(err.Error())
+	}
+	if s.multiMode {
+		res.Repo = target.Name
+	}
+
+	// Compact duplicate qualified names on wire.
+	for i := range res.ChangedSymbols {
+		if res.ChangedSymbols[i].QualifiedName == res.ChangedSymbols[i].Name {
+			res.ChangedSymbols[i].QualifiedName = ""
+		}
+	}
+	if res.Impact != nil {
+		for i := range res.Impact.UntouchedCallers {
+			if res.Impact.UntouchedCallers[i].CallerQualifiedName == res.Impact.UntouchedCallers[i].CallerName {
+				res.Impact.UntouchedCallers[i].CallerQualifiedName = ""
+			}
+		}
+	}
+
+	includeMemory := true
+	if params.IncludeMemory != nil {
+		includeMemory = *params.IncludeMemory
+	}
+	memSvc := target.Memory
+	if memSvc == nil && !s.multiMode {
+		memSvc = s.activeMemory()
+	}
+	if includeMemory && memSvc != nil && res.Snapshot != nil && res.Snapshot.VerifiedCommit != "" {
+		res.Memories = enrichReviewContextMemories(ctx, memSvc, target.Name, s.multiMode, &res, params.MaxMemoryTokens)
+	}
+	return jsonToolResult(res)
+}
+
+func enrichReviewContextMemories(
+	ctx context.Context,
+	memSvc *memory.Service,
+	repoName string,
+	multiMode bool,
+	res *search.ReviewContextResponse,
+	maxMemoryTokens int,
+) []search.ReviewMemorySummary {
+	if memSvc == nil || res == nil || res.Snapshot == nil {
+		return nil
+	}
+	if maxMemoryTokens <= 0 {
+		maxMemoryTokens = 1200
+	}
+	if maxMemoryTokens < 200 {
+		maxMemoryTokens = 200
+	}
+	if maxMemoryTokens > 12000 {
+		maxMemoryTokens = 12000
+	}
+
+	// Collect unique candidate paths: changed_files (including rename old_path) first,
+	// then untouched_callers file paths in ranked order.
+	const maxProbePaths = 32
+	seenPaths := make(map[string]struct{}, maxProbePaths)
+	probePaths := make([]string, 0, maxProbePaths)
+	addPath := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || len(probePaths) >= maxProbePaths {
+			return
+		}
+		if _, dup := seenPaths[p]; dup {
+			return
+		}
+		seenPaths[p] = struct{}{}
+		probePaths = append(probePaths, p)
+	}
+	for _, cf := range res.ChangedFiles {
+		addPath(cf.Path)
+		if cf.OldPath != "" {
+			addPath(cf.OldPath)
+		}
+	}
+	if res.Impact != nil {
+		for _, uc := range res.Impact.UntouchedCallers {
+			addPath(uc.Path)
+		}
+	}
+	if len(probePaths) == 0 {
+		return nil
+	}
+
+	headSHA := res.Snapshot.VerifiedCommit
+	seenMem := make(map[string]struct{}, 16)
+	var out []search.ReviewMemorySummary
+	usedTokens := 0
+
+	for _, p := range probePaths {
+		if ctx.Err() != nil || usedTokens >= maxMemoryTokens {
+			break
+		}
+		rec, err := memSvc.Recall(ctx, memory.RecallOptions{
+			LinkedPath:              p,
+			Ref:                     headSHA,
+			ExcludeHandoffs:         true,
+			ExcludeInjectionFlagged: true,
+			TopK:                    10,
+		})
+		if err != nil || len(rec.Memories) == 0 {
+			continue
+		}
+		for _, mv := range rec.Memories {
+			if _, dup := seenMem[mv.ID]; dup {
+				continue
+			}
+			seenMem[mv.ID] = struct{}{}
+
+			body := strings.TrimSpace(mv.Body)
+			headerCost := memory.EstimateTokens(mv.Title) + 24
+			remaining := maxMemoryTokens - usedTokens - headerCost
+			if remaining <= 24 {
+				return out
+			}
+			perMemCap := min(remaining, 320)
+			if memory.EstimateTokens(body) > perMemCap {
+				maxChars := perMemCap * 4
+				if maxChars > 16 && len(body) > maxChars {
+					body = truncateUTF8Bytes(body, maxChars-15) + "\n...[truncated]"
+				}
+			}
+			cost := headerCost + memory.EstimateTokens(body)
+			if usedTokens+cost > maxMemoryTokens && len(out) > 0 {
+				return out
+			}
+			usedTokens += cost
+
+			item := search.ReviewMemorySummary{
+				ID:                 mv.ID,
+				Kind:               mv.Kind,
+				Tier:               mv.Tier,
+				VerificationStatus: mv.VerificationStatus,
+				Title:              mv.Title,
+				Body:               body,
+				LinkedPaths:        mv.LinkedPaths,
+				StaleCodeWarning:   mv.StaleCodeWarning,
+				StaleCodeReason:    mv.StaleCodeReason,
+				ChangedPaths:       mv.ChangedPaths,
+				CheckedCommitSHA:   mv.CheckedCommitSHA,
+			}
+			if multiMode {
+				item.Repo = repoName
+			}
+			out = append(out, item)
+			if usedTokens >= maxMemoryTokens {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.TrimSpace(s[:cut])
+}
+
 func jsonToolResult(v any) toolCallResult {
 	var buf bytes.Buffer
 	enc := jsoncodec.NewEncoder(&buf)
@@ -3154,9 +3346,9 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"index_rich_docs":    map[string]any{"type": "boolean"},
 					"max_doc_bytes":      map[string]any{"type": "integer"},
 					"pdf_ocr":            map[string]any{"type": "string", "enum": []string{"auto", "all", "off"}},
-					"pinned":             map[string]any{"type": "boolean", "description": "Pin repo against idle eviction (default: false)."},
-					"sync_github":        map[string]any{"type": "boolean", "description": "Index and poll GitHub issues/PRs/comments (default: true when pinned=true, false when pinned=false so unpinned dynamic repos stay code+symbol+embeddings only without saturating CPU/RAM/GitHub API quota)."},
-					"disable_github":     map[string]any{"type": "boolean", "description": "Legacy inverse of sync_github; explicitly disables/enables GitHub issue/PR indexing."},
+					"pinned":             map[string]any{"type": "boolean", "description": "Pin against idle eviction (default: false)."},
+					"sync_github":        map[string]any{"type": "boolean", "description": "Index/poll GitHub issues/PRs (default: true when pinned=true, false when pinned=false)."},
+					"disable_github":     map[string]any{"type": "boolean", "description": "Legacy inverse of sync_github."},
 					"added_by":           map[string]any{"type": "string"},
 					"wait_lexical_sec":   map[string]any{"type": "integer"},
 				},
@@ -3183,22 +3375,22 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"agent_id":      map[string]any{"type": "string", "description": "Agent ID."},
-					"session_id":    map[string]any{"type": "string", "description": "Session ID."},
-					"host":          map[string]any{"type": "string", "description": "Host name."},
-					"repo":          map[string]any{"type": "string", "description": "Repo slug."},
-					"task_ref":      map[string]any{"type": "string", "description": "Issue/PR/task ref."},
-					"branch":        map[string]any{"type": "string", "description": "Git branch."},
-					"head_sha":      map[string]any{"type": "string", "description": "Git HEAD SHA."},
-					"status":        map[string]any{"type": "string", "enum": []string{"working", "blocked", "done", "failed", "idle"}, "description": "Status (default: working)."},
-					"lane":          map[string]any{"type": "string", "description": "Direct ownership lane (sticky across turns)."},
-					"current_work":  map[string]any{"type": "string", "description": "1-line active work (cleared on done/idle)."},
-					"work_summary":  map[string]any{"type": "string", "description": "Completed work/outcomes summary."},
-					"next_steps":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Recommended follow-up next steps."},
-					"summary":       map[string]any{"type": "string", "description": "Turn summary (optional if structured fields set)."},
-					"tools_used":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Key tools used."},
-					"files_touched": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Files touched."},
-					"next_action":   map[string]any{"type": "string", "description": "Next step."},
+					"agent_id":      map[string]any{"type": "string"},
+					"session_id":    map[string]any{"type": "string"},
+					"host":          map[string]any{"type": "string"},
+					"repo":          map[string]any{"type": "string"},
+					"task_ref":      map[string]any{"type": "string"},
+					"branch":        map[string]any{"type": "string"},
+					"head_sha":      map[string]any{"type": "string"},
+					"status":        map[string]any{"type": "string", "enum": []string{"working", "blocked", "done", "failed", "idle"}},
+					"lane":          map[string]any{"type": "string", "description": "Ownership lane (sticky)."},
+					"current_work":  map[string]any{"type": "string", "description": "1-line active work."},
+					"work_summary":  map[string]any{"type": "string", "description": "Completed outcomes."},
+					"next_steps":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"summary":       map[string]any{"type": "string"},
+					"tools_used":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"files_touched": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"next_action":   map[string]any{"type": "string"},
 				},
 				"required": []string{"agent_id", "session_id"},
 			},
@@ -3301,14 +3493,14 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "search_github",
-			Description: "Search GitHub issues/PRs/reviews/comments; omit query with state, scope=issues|prs, label, author, exclude_bots, number_min/max, or updated_after/before to list issues/PRs.",
+			Description: "Search or filter GitHub issues/PRs/reviews/comments (omit query with filters to list).",
 			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"repo":              map[string]any{"type": "string"},
 					"repos":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"query":             map[string]any{"type": "string", "description": "Optional when filtering issues/PRs by state, scope, label, author, exclude_bots, number, or updated_at."},
+					"query":             map[string]any{"type": "string"},
 					"scope":             map[string]any{"type": "string", "enum": []string{"all", "issues", "prs", "comments"}},
 					"mode":              map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
 					"vector_mode":       map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}},
@@ -3436,6 +3628,26 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"summary_only":  map[string]any{"type": "boolean"},
 					"top_k":         map[string]any{"type": "integer"},
 				},
+			},
+		},
+		{
+			Name:        "review_context",
+			Description: "Diff-aware PR review: changed files/hunks, AST symbol/callee deltas, untouched 1-2 hop callers/tests, drift-checked memories.",
+			Annotations: readOnlyAnn,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":              map[string]any{"type": "string"},
+					"base_ref":          map[string]any{"type": "string"},
+					"ref":               map[string]any{"type": "string"},
+					"depth":             map[string]any{"type": "integer"},
+					"max_symbols":       map[string]any{"type": "integer"},
+					"max_callers":       map[string]any{"type": "integer"},
+					"include_tests":     map[string]any{"type": "boolean"},
+					"include_memory":    map[string]any{"type": "boolean"},
+					"max_memory_tokens": map[string]any{"type": "integer"},
+				},
+				"required": []string{"ref"},
 			},
 		},
 		{
@@ -3713,7 +3925,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "agent_activity",
-			Description: "Inspect active agents, sessions, recent turns, active/stale leases, and unread inbox. Pass heartbeat=true with agent_id to record live presence.",
+			Description: "Inspect active agents, sessions, turns, leases, and inbox (heartbeat=true records presence).",
 			Annotations: activityAnn,
 			InputSchema: map[string]any{
 				"type": "object",
@@ -3738,7 +3950,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "agent_message",
-			Description: "Send, read inbox, ack, or wait for durable agent/user messages (direct agent_id or \"*\" broadcast; SSE/piggyback push; secret-scanned).",
+			Description: "Send, read inbox, ack, or wait for durable agent messages (direct or \"*\" broadcast; secret-scanned).",
 			Annotations: localWriteAnn,
 			InputSchema: map[string]any{
 				"type": "object",
@@ -3768,13 +3980,13 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "agent_lease",
-			Description: "Cooperative heartbeat lease for claiming PRs, issues, branches, or paths with monotonic fence_token, path-overlap checks, and audited overrides.",
+			Description: "Cooperative heartbeat lease for PRs/issues/branches/paths with fence_token, path-overlap checks, and audited overrides.",
 			Annotations: localWriteAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"action":        map[string]any{"type": "string", "enum": []string{"acquire", "heartbeat", "release", "override", "inspect", "list", "check_paths"}},
-					"resource":      map[string]any{"type": "string", "description": "Canonical key e.g. \"snissn/gomap#PR-3848\" (optional for heartbeat/release/inspect with lease_id)."},
+					"resource":      map[string]any{"type": "string", "description": "Key e.g. owner/repo#PR-1 (optional with lease_id)."},
 					"repo":          map[string]any{"type": "string"},
 					"agent_id":      map[string]any{"type": "string"},
 					"session_id":    map[string]any{"type": "string"},
@@ -3789,7 +4001,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"head_sha":      map[string]any{"type": "string"},
 					"force":         map[string]any{"type": "boolean"},
 					"release_only":  map[string]any{"type": "boolean"},
-					"include_stale": map[string]any{"type": "boolean", "description": "Include expired stale leases in action=list results (default false; stale_count is always returned)."},
+					"include_stale": map[string]any{"type": "boolean", "description": "Include expired stale leases (default: false)."},
 					"status":        map[string]any{"type": "string", "enum": []string{"open", "active", "stale", "released", "overridden", "all"}},
 					"limit":         map[string]any{"type": "integer"},
 				},
@@ -3835,7 +4047,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "compute_lease",
-			Description: "Capacity-aware compute leasing with FIFO waitlist (wait_if_busy=true + 60s action=accept), 20m action=affirm check-ins (5m grace or auto-stale), and staged exclusive default (split exclusive=true work into <=10-15m stages, release & re-queue between stages unless indivisible/overridden).",
+			Description: "Capacity-aware compute leasing: FIFO waitlist (wait_if_busy + 60s accept), 20m affirm (5m grace), staged exclusive (<=10-15m stages).",
 			Annotations: localWriteAnn,
 			InputSchema: map[string]any{
 				"type": "object",
@@ -3861,7 +4073,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"wait_ttl_sec":  map[string]any{"type": "integer"},
 					"waiter_id":     map[string]any{"type": "string"},
 					"reason":        map[string]any{"type": "string"},
-					"include_stale": map[string]any{"type": "boolean", "description": "Include expired stale compute leases in action=list results (default false; stale_count is always returned)."},
+					"include_stale": map[string]any{"type": "boolean", "description": "Include expired stale leases (default: false)."},
 					"status":        map[string]any{"type": "string", "enum": []string{"open", "active", "pending_ack", "stale", "released", "all"}},
 					"host_pressure": map[string]any{"type": "object"},
 				},
