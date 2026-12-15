@@ -482,7 +482,7 @@ func (s *Server) handleComputeLeaseTool(ctx context.Context, args []byte) toolCa
 		}
 		out := jsonToolResult(res)
 		if res.Queued {
-			appendWatcherOfflineNudgeWithCursorIfNeeded(&out, coordSvc, aid, sid, res.WatchAfterID)
+			appendWatcherOfflineNudgeForClientIfNeeded(&out, coordSvc, s.resolveRequestHarness(ctx, aid), aid, sid, res.WatchAfterID)
 		}
 		return out
 	case "accept":

@@ -160,7 +160,7 @@ func inferHarness(clientName, userAgent, agentID string) string {
 		return "claude-code"
 	case strings.Contains(hay, "cursor"):
 		return "cursor"
-	case strings.Contains(hay, "pi-treedb") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(agentID)), "pi-"):
+	case strings.EqualFold(strings.TrimSpace(clientName), "pi") || strings.Contains(hay, "pi-treedb") || strings.Contains(hay, "pi-coding-agent") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(agentID)), "pi-"):
 		return "pi"
 	case strings.Contains(hay, "windsurf"):
 		return "windsurf"
@@ -190,6 +190,53 @@ func (s *Server) lookupSessionAgent(mcpSessionID string) requestAgentMeta {
 	s.sessionMu.RLock()
 	defer s.sessionMu.RUnlock()
 	return s.sessionAgents[mcpSessionID]
+}
+
+// resolveHarnessFromMeta resolves the active client harness from per-request
+// metadata, bound MCP session metadata, and caller agentID with precedence:
+// explicit non-generic request Harness -> explicit non-generic bound session
+// Harness -> non-generic inferred harness (ClientName/UserAgent/agentID) ->
+// explicit/bound generic fallback.
+func resolveHarnessFromMeta(reqMeta, bound requestAgentMeta, agentID string) string {
+	reqH := strings.TrimSpace(reqMeta.Harness)
+	if reqH != "" && !isGenericHarness(reqH) {
+		return strings.ToLower(reqH)
+	}
+	boundH := strings.TrimSpace(bound.Harness)
+	if boundH != "" && !isGenericHarness(boundH) {
+		return strings.ToLower(boundH)
+	}
+	clientName := strings.TrimSpace(reqMeta.ClientName)
+	if clientName == "" {
+		clientName = strings.TrimSpace(bound.ClientName)
+	}
+	userAgent := strings.TrimSpace(reqMeta.UserAgent)
+	if userAgent == "" {
+		userAgent = strings.TrimSpace(bound.UserAgent)
+	}
+	inferred := inferHarness(clientName, userAgent, agentID)
+	if inferred != "" && !isGenericHarness(inferred) {
+		return inferred
+	}
+	if reqH != "" {
+		return strings.ToLower(reqH)
+	}
+	if boundH != "" {
+		return strings.ToLower(boundH)
+	}
+	return inferred
+}
+
+// resolveRequestHarness resolves the active client harness for the request with
+// precedence: explicit request context Harness -> bound MCP session Harness ->
+// inferred harness from ClientName/UserAgent/agentID.
+func (s *Server) resolveRequestHarness(ctx context.Context, agentID string) string {
+	meta := agentMetaFromContext(ctx)
+	var bound requestAgentMeta
+	if mcpSess := mcpSessionIDFromContext(ctx); mcpSess != "" && s != nil {
+		bound = s.lookupSessionAgent(mcpSess)
+	}
+	return resolveHarnessFromMeta(meta, bound, agentID)
 }
 
 // resolveEffectiveSessionID picks the most specific session identifier for the
@@ -443,10 +490,26 @@ func formatWatcherOfflineNudge(agentID, sessionID string) string {
 }
 
 func formatWatcherOfflineNudgeWithCursor(agentID, sessionID, afterID string) string {
+	return formatWatcherOfflineNudgeForClient("", agentID, sessionID, afterID)
+}
+
+func formatWatcherOfflineNudgeForClient(client, agentID, sessionID, afterID string) string {
 	aid := strings.TrimSpace(agentID)
 	sid := strings.TrimSpace(sessionID)
 	after := strings.TrimSpace(afterID)
 	var b strings.Builder
+	if strings.EqualFold(strings.TrimSpace(client), "pi") {
+		fmt.Fprintf(&b, "[WATCHER OFFLINE: install @snissn/pi-treedb for native Pi SSE push wakeups, or run watch_messages.py --agent-id %s", aid)
+		if sid != "" && !strings.HasPrefix(strings.ToLower(sid), "mcp_") {
+			fmt.Fprintf(&b, " --session-id %s", sid)
+		}
+		b.WriteString(" --once --no-replay")
+		if after != "" {
+			fmt.Fprintf(&b, " --after-id %s", after)
+		}
+		b.WriteByte(']')
+		return b.String()
+	}
 	fmt.Fprintf(&b, "[WATCHER OFFLINE: arm watch_messages.py --agent-id %s", aid)
 	if sid != "" && !strings.HasPrefix(strings.ToLower(sid), "mcp_") {
 		fmt.Fprintf(&b, " --session-id %s", sid)
@@ -460,10 +523,14 @@ func formatWatcherOfflineNudgeWithCursor(agentID, sessionID, afterID string) str
 }
 
 func appendWatcherOfflineNudgeIfNeeded(res *toolCallResult, coordSvc *coord.Service, agentID, sessionID string) {
-	appendWatcherOfflineNudgeWithCursorIfNeeded(res, coordSvc, agentID, sessionID, "")
+	appendWatcherOfflineNudgeForClientIfNeeded(res, coordSvc, "", agentID, sessionID, "")
 }
 
 func appendWatcherOfflineNudgeWithCursorIfNeeded(res *toolCallResult, coordSvc *coord.Service, agentID, sessionID, afterID string) {
+	appendWatcherOfflineNudgeForClientIfNeeded(res, coordSvc, "", agentID, sessionID, afterID)
+}
+
+func appendWatcherOfflineNudgeForClientIfNeeded(res *toolCallResult, coordSvc *coord.Service, client, agentID, sessionID, afterID string) {
 	if res == nil || res.IsError || coordSvc == nil {
 		return
 	}
@@ -476,7 +543,7 @@ func appendWatcherOfflineNudgeWithCursorIfNeeded(res *toolCallResult, coordSvc *
 	}
 	res.Content = append(res.Content, toolContent{
 		Type: "text",
-		Text: formatWatcherOfflineNudgeWithCursor(aid, sessionID, afterID),
+		Text: formatWatcherOfflineNudgeForClient(client, aid, sessionID, afterID),
 	})
 }
 

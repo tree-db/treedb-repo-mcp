@@ -47,9 +47,13 @@ func isCanonicalSessionID(sid string) bool {
 	return true
 }
 
+func normalizePresenceSessionKey(sessionID string) string {
+	return strings.ToLower(strings.TrimSpace(sessionID))
+}
+
 func isHarnessHookClient(client string) bool {
 	switch strings.ToLower(strings.TrimSpace(client)) {
-	case "antigravity", "codex", "claude-code", "agent-hook":
+	case "antigravity", "codex", "claude-code", "pi", "agent-hook":
 		return true
 	default:
 		return false
@@ -62,7 +66,7 @@ func isGeneratedHookAgentID(agentID, sessionID string) bool {
 	if aid == "" {
 		return true
 	}
-	if sid != "" && aid == sid {
+	if sid != "" && (aid == sid || aid == "pi-"+sid) {
 		return true
 	}
 	// Strip non-alnum from sid prefix (8 chars) to match agy-<sid8>, agy-<repo>-<sid8>, codex-<sid8>, etc.
@@ -80,8 +84,11 @@ func isGeneratedHookAgentID(agentID, sessionID string) bool {
 		if strings.HasPrefix(aid, "agy-") || strings.HasPrefix(aid, "codex-") || strings.HasPrefix(aid, "claude-") || strings.HasPrefix(aid, "agent-hook-") {
 			return true
 		}
+		if len(shortSID) == 8 && strings.HasPrefix(aid, "pi-") {
+			return true
+		}
 	}
-	return aid == "antigravity" || aid == "codex" || aid == "claude-code"
+	return aid == "antigravity" || aid == "codex" || aid == "claude-code" || aid == "pi"
 }
 
 func mergeSubagentLinks(dst, src []SubagentLink) []SubagentLink {
@@ -140,7 +147,7 @@ func coalesceAgentsBySession(byAgent map[string]*AgentSummary) []*AgentSummary {
 			continue
 		}
 		if isCanonicalSessionID(a.SessionID) {
-			key := strings.ToLower(strings.TrimSpace(a.SessionID))
+			key := normalizePresenceSessionKey(a.SessionID)
 			groups[key] = append(groups[key], a)
 		} else {
 			standalone = append(standalone, a)
@@ -500,6 +507,16 @@ func resolveSubagentLinks(agents []*AgentSummary, includeChildren string) {
 	}
 }
 
+func hasPresenceUsage(rec AgentPresenceRecord) bool {
+	return rec.TokenInputTotal > 0 ||
+		rec.TokenCacheRead > 0 ||
+		rec.TokenCacheWrite > 0 ||
+		rec.TokenOutputTotal > 0 ||
+		rec.TokenTotal > 0 ||
+		rec.LLMCalls > 0 ||
+		rec.LLMCacheHits > 0
+}
+
 // PruneStalePresence deletes expired inactive presence records (older than
 // maxAgeSec, defaulting to 7 days) and optionally removes redundant split
 // duplicate records sharing the same canonical session_id. Records with active
@@ -565,7 +582,7 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 			if toDelete[rec.AgentLower] || !isCanonicalSessionID(rec.SessionID) {
 				continue
 			}
-			key := strings.ToLower(strings.TrimSpace(rec.SessionID))
+			key := normalizePresenceSessionKey(rec.SessionID)
 			bySess[key] = append(bySess[key], rec)
 		}
 		for _, members := range bySess {
@@ -595,12 +612,12 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 			sortByFresh(hookRows)
 			sortByFresh(friendlyRows)
 			for _, dup := range hookRows[min(1, len(hookRows)):] {
-				if !protected[dup.AgentLower] && dup.LastSeenAt > 0 && nowUnix-dup.LastSeenAt > 3600 {
+				if !protected[dup.AgentLower] && !hasPresenceUsage(dup) && dup.LastSeenAt > 0 && nowUnix-dup.LastSeenAt > 3600 {
 					toDelete[dup.AgentLower] = true
 				}
 			}
 			for _, dup := range friendlyRows[min(1, len(friendlyRows)):] {
-				if !protected[dup.AgentLower] && dup.LastSeenAt > 0 && nowUnix-dup.LastSeenAt > deadNoTurnExpirySec {
+				if !protected[dup.AgentLower] && !hasPresenceUsage(dup) && dup.LastSeenAt > 0 && nowUnix-dup.LastSeenAt > deadNoTurnExpirySec {
 					toDelete[dup.AgentLower] = true
 				}
 			}

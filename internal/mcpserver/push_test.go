@@ -20,6 +20,7 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/mcpserver"
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
+	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
 )
 
 func TestMCPPiggybackPushAndSSENotifications(t *testing.T) {
@@ -1123,5 +1124,392 @@ func TestWatcherOfflineNudge(t *testing.T) {
 	})
 	if got := findWatcherNudge(watchedQueueBlocks); got != "" {
 		t.Fatalf("compute_lease(queued=true) with active watch subscriber unexpectedly emitted nudge: %q", got)
+	}
+}
+
+func TestPiHarnessClassificationAndWatcherOfflineNudge(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		SocketPath:   filepath.Join(tmp, "multi.sock"),
+		DefaultRepo:  "snissn/demo",
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		Defaults: config.RepoSettings{
+			DisableGitHub: &noGH,
+			DisableWatch:  &noWatch,
+		},
+		Repos: []config.RepoEntry{
+			{
+				Name:    "snissn/demo",
+				Path:    repoDir,
+				DataDir: filepath.Join(tmp, "data", "demo"),
+				Pinned:  true,
+			},
+		},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer md.Close()
+
+	srv, err := mcpserver.NewMultiFromDaemon(md)
+	if err != nil {
+		t.Fatalf("NewMultiFromDaemon: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	type contentBlock struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	initClient := func(baseURL, clientName, userAgent string) string {
+		t.Helper()
+		payload := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "initialize",
+			"params": map[string]any{
+				"protocolVersion": "2025-03-26",
+				"clientInfo": map[string]any{
+					"name":    clientName,
+					"version": "1.9.0",
+				},
+			},
+		}
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/mcp", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		if userAgent != "" {
+			req.Header.Set("User-Agent", userAgent)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /mcp initialize(%s): %v", clientName, err)
+		}
+		_ = resp.Body.Close()
+		sid := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id"))
+		if resp.StatusCode != http.StatusOK || sid == "" {
+			t.Fatalf("initialize(%s) failed: status=%d sid=%q", clientName, resp.StatusCode, sid)
+		}
+		return sid
+	}
+	postMCP := func(baseURL string, headers map[string]string, name string, args map[string]any) []contentBlock {
+		t.Helper()
+		payload := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      name,
+				"arguments": args,
+			},
+		}
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/mcp", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /mcp %s: %v", name, err)
+		}
+		defer resp.Body.Close()
+		var env struct {
+			Result struct {
+				Content []contentBlock `json:"content"`
+				IsError bool           `json:"isError"`
+			} `json:"result"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+			t.Fatalf("decode %s: %v", name, err)
+		}
+		if env.Result.IsError {
+			t.Fatalf("tool %s returned error: %+v", name, env.Result.Content)
+		}
+		return env.Result.Content
+	}
+	findWatcherNudge := func(blocks []contentBlock) string {
+		for _, blk := range blocks {
+			if strings.Contains(blk.Text, "[WATCHER OFFLINE:") {
+				return blk.Text
+			}
+		}
+		return ""
+	}
+	assertLatestEventHarness := func(agentID, wantHarness string) {
+		t.Helper()
+		evs, err := md.ControlStore().ListEvents(telemetry.EventFilter{
+			AgentID: agentID,
+			Limit:   10,
+		})
+		if err != nil {
+			t.Fatalf("ListEvents(agent=%s): %v", agentID, err)
+		}
+		if len(evs) == 0 {
+			t.Fatalf("expected telemetry event for agent %s", agentID)
+		}
+		if evs[0].Harness != wantHarness {
+			t.Fatalf("agent %s telemetry harness = %q, want %q (client=%q ua=%q)", agentID, evs[0].Harness, wantHarness, evs[0].ClientName, evs[0].UserAgent)
+		}
+	}
+
+	const piSess = "dddddddd-1111-2222-3333-444444444444"
+
+	// 1. Pi 1.9.0 native initialize (clientInfo.name="pi", User-Agent="undici") classifies as "pi" (NOT "node")
+	//    and receives the Pi-specific [WATCHER OFFLINE] nudge without IsDaemon=true on register_turn (ControlStore path).
+	piMCPSess := initClient(ts.URL, "pi", "undici")
+	piTurnBlocks := postMCP(ts.URL, map[string]string{
+		"Mcp-Session-Id": piMCPSess,
+		"User-Agent":     "undici",
+	}, "register_turn", map[string]any{
+		"agent_id":   "custom-agent",
+		"session_id": piSess,
+		"status":     "working",
+		"summary":    "Working from Pi native MCP client",
+	})
+	wantPiNudge := fmt.Sprintf("[WATCHER OFFLINE: install @snissn/pi-treedb for native Pi SSE push wakeups, or run watch_messages.py --agent-id custom-agent --session-id %s --once --no-replay]", piSess)
+	if got := findWatcherNudge(piTurnBlocks); got != wantPiNudge {
+		t.Fatalf("Pi register_turn nudge = %q, want %q", got, wantPiNudge)
+	}
+	if strings.Contains(findWatcherNudge(piTurnBlocks), "IsDaemon=true") {
+		t.Fatalf("Pi nudge must not mention IsDaemon=true: %q", findWatcherNudge(piTurnBlocks))
+	}
+	assertLatestEventHarness("custom-agent", "pi")
+
+	// 2. Pi nudge with mcp_-prefixed session_id omits --session-id.
+	piMCPEphemeral := postMCP(ts.URL, map[string]string{
+		"Mcp-Session-Id": piMCPSess,
+		"User-Agent":     "undici",
+	}, "register_turn", map[string]any{
+		"agent_id":   "custom-agent-mcp",
+		"session_id": "mcp_ephemeral999",
+		"status":     "working",
+		"summary":    "Working with mcp_ session",
+	})
+	wantPiNoSess := "[WATCHER OFFLINE: install @snissn/pi-treedb for native Pi SSE push wakeups, or run watch_messages.py --agent-id custom-agent-mcp --once --no-replay]"
+	if got := findWatcherNudge(piMCPEphemeral); got != wantPiNoSess {
+		t.Fatalf("Pi register_turn(mcp_ session) nudge = %q, want %q", got, wantPiNoSess)
+	}
+
+	// 3. Queued compute_lease from the same Pi session receives Pi-specific nudge with --after-id and no IsDaemon=true.
+	postMCP(ts.URL, nil, "compute_host", map[string]any{
+		"action":       "register",
+		"host_id":      "host-pi-busy",
+		"cores":        8,
+		"mem_total_gb": 32,
+		"max_slots":    1,
+	})
+	postMCP(ts.URL, nil, "compute_lease", map[string]any{
+		"action":   "acquire",
+		"host_id":  "host-pi-busy",
+		"agent_id": "agent-holder",
+		"workload": "go-build",
+	})
+	piQueuedBlocks := postMCP(ts.URL, map[string]string{
+		"Mcp-Session-Id": piMCPSess,
+		"User-Agent":     "undici",
+	}, "compute_lease", map[string]any{
+		"action":       "acquire",
+		"host_id":      "host-pi-busy",
+		"agent_id":     "custom-agent",
+		"session_id":   piSess,
+		"workload":     "go-build",
+		"wait_if_busy": true,
+	})
+	var queuedRes coord.ComputeLeaseResult
+	if err := json.Unmarshal([]byte(piQueuedBlocks[0].Text), &queuedRes); err != nil {
+		t.Fatalf("decode Pi compute_lease queued result: %v", err)
+	}
+	if !queuedRes.Queued || !strings.HasPrefix(queuedRes.WatchAfterID, "msg_") {
+		t.Fatalf("expected queued=true with watch_after_id, got %+v", queuedRes)
+	}
+	wantPiQueuedNudge := fmt.Sprintf("[WATCHER OFFLINE: install @snissn/pi-treedb for native Pi SSE push wakeups, or run watch_messages.py --agent-id custom-agent --session-id %s --once --no-replay --after-id %s]", piSess, queuedRes.WatchAfterID)
+	if got := findWatcherNudge(piQueuedBlocks); got != wantPiQueuedNudge {
+		t.Fatalf("Pi compute_lease(queued=true) nudge = %q, want %q", got, wantPiQueuedNudge)
+	}
+
+	// 4. Stateless Pi signals (X-Client-Name=pi, User-Agent containing pi-coding-agent / pi-treedb, agent_id pi-*, X-Harness=pi)
+	//    all resolve to "pi" over generic undici/node User-Agents.
+	piCases := []struct {
+		name    string
+		headers map[string]string
+		agentID string
+	}{
+		{
+			name:    "x-client-name-pi-over-undici",
+			headers: map[string]string{"X-Client-Name": "pi", "User-Agent": "undici"},
+			agentID: "stateless-pi-client",
+		},
+		{
+			name:    "generic-x-harness-node-refined-by-x-client-name-pi",
+			headers: map[string]string{"X-Harness": "node", "X-Client-Name": "pi", "User-Agent": "undici"},
+			agentID: "stateless-pi-over-generic-harness",
+		},
+		{
+			name:    "ua-pi-coding-agent-over-undici",
+			headers: map[string]string{"User-Agent": "pi-coding-agent/1.9.0 undici"},
+			agentID: "stateless-pi-ua",
+		},
+		{
+			name:    "ua-pi-treedb-over-node",
+			headers: map[string]string{"User-Agent": "pi-treedb/0.3.0 node/22"},
+			agentID: "stateless-pi-ext",
+		},
+		{
+			name:    "agent-id-pi-prefix-over-undici",
+			headers: map[string]string{"User-Agent": "undici"},
+			agentID: "pi-worker-stateless",
+		},
+		{
+			name:    "explicit-x-harness-pi-overrides-antigravity-session",
+			headers: map[string]string{"Mcp-Session-Id": initClient(ts.URL, "antigravity", "Go-http-client/1.1"), "X-Harness": "pi"},
+			agentID: "override-to-pi",
+		},
+	}
+	for _, tc := range piCases {
+		t.Run(tc.name, func(t *testing.T) {
+			blocks := postMCP(ts.URL, tc.headers, "register_turn", map[string]any{
+				"agent_id":   tc.agentID,
+				"session_id": piSess,
+				"status":     "working",
+				"summary":    "Testing Pi signal " + tc.name,
+			})
+			want := fmt.Sprintf("[WATCHER OFFLINE: install @snissn/pi-treedb for native Pi SSE push wakeups, or run watch_messages.py --agent-id %s --session-id %s --once --no-replay]", tc.agentID, piSess)
+			if got := findWatcherNudge(blocks); got != want {
+				t.Fatalf("%s: nudge = %q, want %q", tc.name, got, want)
+			}
+			assertLatestEventHarness(tc.agentID, "pi")
+		})
+	}
+
+	// 5. Non-Pi clients (including "api-client" over undici and "antigravity") MUST keep the exact default nudge with IsDaemon=true
+	//    and MUST NOT be misclassified as "pi".
+	apiMCPSess := initClient(ts.URL, "api-client", "undici")
+	apiBlocks := postMCP(ts.URL, map[string]string{
+		"Mcp-Session-Id": apiMCPSess,
+		"User-Agent":     "undici",
+	}, "register_turn", map[string]any{
+		"agent_id":   "custom-api-client",
+		"session_id": piSess,
+		"status":     "working",
+		"summary":    "Non-Pi client containing substring pi",
+	})
+	wantAPINudge := fmt.Sprintf("[WATCHER OFFLINE: arm watch_messages.py --agent-id custom-api-client --session-id %s --once --no-replay with IsDaemon=true]", piSess)
+	if got := findWatcherNudge(apiBlocks); got != wantAPINudge {
+		t.Fatalf("api-client nudge = %q, want %q", got, wantAPINudge)
+	}
+	assertLatestEventHarness("custom-api-client", "node")
+
+	// Bound generic session ("node" from clientInfo.name="api-client" + User-Agent="undici")
+	// followed by a Pi-prefixed agent_id MUST refine to "pi" consistently in BOTH
+	// the watcher offline nudge AND recorded telemetry!
+	genericPiMCPSess := initClient(ts.URL, "api-client", "undici")
+	genericBoundPiBlocks := postMCP(ts.URL, map[string]string{
+		"Mcp-Session-Id": genericPiMCPSess,
+		"User-Agent":     "undici",
+	}, "register_turn", map[string]any{
+		"agent_id":   "pi-worker-bound",
+		"session_id": piSess,
+		"status":     "working",
+		"summary":    "Bound generic node session refined by pi- agent_id",
+	})
+	wantBoundPiNudge := fmt.Sprintf("[WATCHER OFFLINE: install @snissn/pi-treedb for native Pi SSE push wakeups, or run watch_messages.py --agent-id pi-worker-bound --session-id %s --once --no-replay]", piSess)
+	if got := findWatcherNudge(genericBoundPiBlocks); got != wantBoundPiNudge {
+		t.Fatalf("generic-bound pi- agent nudge = %q, want %q", got, wantBoundPiNudge)
+	}
+	assertLatestEventHarness("pi-worker-bound", "pi")
+
+	agyMCPSess := initClient(ts.URL, "antigravity", "Go-http-client/1.1")
+	agyBlocks := postMCP(ts.URL, map[string]string{
+		"Mcp-Session-Id": agyMCPSess,
+	}, "register_turn", map[string]any{
+		"agent_id":   "agy-worker-default",
+		"session_id": piSess,
+		"status":     "working",
+		"summary":    "Antigravity client preserves default nudge",
+	})
+	wantAgyNudge := fmt.Sprintf("[WATCHER OFFLINE: arm watch_messages.py --agent-id agy-worker-default --session-id %s --once --no-replay with IsDaemon=true]", piSess)
+	if got := findWatcherNudge(agyBlocks); got != wantAgyNudge {
+		t.Fatalf("antigravity nudge = %q, want %q", got, wantAgyNudge)
+	}
+	assertLatestEventHarness("agy-worker-default", "antigravity")
+
+	// Explicit X-Harness=antigravity overrides bound Pi session harness.
+	overrideAgyBlocks := postMCP(ts.URL, map[string]string{
+		"Mcp-Session-Id": piMCPSess,
+		"X-Harness":      "antigravity",
+	}, "register_turn", map[string]any{
+		"agent_id":   "override-to-agy",
+		"session_id": piSess,
+		"status":     "working",
+		"summary":    "Explicit X-Harness precedence check",
+	})
+	wantOverrideAgy := fmt.Sprintf("[WATCHER OFFLINE: arm watch_messages.py --agent-id override-to-agy --session-id %s --once --no-replay with IsDaemon=true]", piSess)
+	if got := findWatcherNudge(overrideAgyBlocks); got != wantOverrideAgy {
+		t.Fatalf("X-Harness override nudge = %q, want %q", got, wantOverrideAgy)
+	}
+
+	// 6. activeCoord fallback path (dynCtrl == nil, NewMemoryOnlyWithCoord) also applies Pi-specific vs default nudges.
+	memStore, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "mem-fallback-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open fallback: %v", err)
+	}
+	defer memStore.Close()
+	memCoord, err := coord.OpenOnManager(memStore.Manager(), memStore.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager fallback: %v", err)
+	}
+	defer memCoord.Close()
+	fallbackSrv := mcpserver.NewMemoryOnlyWithCoord(memStore, memory.NewService(memStore), memCoord)
+	fallbackTS := httptest.NewServer(fallbackSrv)
+	defer fallbackTS.Close()
+
+	fbPiSess := initClient(fallbackTS.URL, "pi", "undici")
+	fbPiBlocks := postMCP(fallbackTS.URL, map[string]string{
+		"Mcp-Session-Id": fbPiSess,
+		"User-Agent":     "undici",
+	}, "register_turn", map[string]any{
+		"agent_id":   "fallback-pi-agent",
+		"session_id": piSess,
+		"status":     "working",
+		"summary":    "Testing activeCoord fallback path for Pi",
+	})
+	wantFBPi := fmt.Sprintf("[WATCHER OFFLINE: install @snissn/pi-treedb for native Pi SSE push wakeups, or run watch_messages.py --agent-id fallback-pi-agent --session-id %s --once --no-replay]", piSess)
+	if got := findWatcherNudge(fbPiBlocks); got != wantFBPi {
+		t.Fatalf("fallback Pi register_turn nudge = %q, want %q", got, wantFBPi)
+	}
+
+	fbDefaultBlocks := postMCP(fallbackTS.URL, nil, "register_turn", map[string]any{
+		"agent_id":   "fallback-default-agent",
+		"session_id": piSess,
+		"status":     "working",
+		"summary":    "Testing activeCoord fallback path for default client",
+	})
+	wantFBDefault := fmt.Sprintf("[WATCHER OFFLINE: arm watch_messages.py --agent-id fallback-default-agent --session-id %s --once --no-replay with IsDaemon=true]", piSess)
+	if got := findWatcherNudge(fbDefaultBlocks); got != wantFBDefault {
+		t.Fatalf("fallback default register_turn nudge = %q, want %q", got, wantFBDefault)
 	}
 }
