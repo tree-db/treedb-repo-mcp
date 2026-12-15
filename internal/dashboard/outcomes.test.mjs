@@ -219,3 +219,16 @@ test('inline future sections suppress subsequent bullets across punctuation and 
     assert.deepEqual(outcomes([completed({work_summary})])[0].measurements, ['Measured p99 from 12 ms to 8 ms'], heading);
   }
 });
+
+test('distinguishes measured follow-ups from planned follow-ups', () => {
+  for (const label of ['Benchmark follow-up:', 'Follow-up:', 'Follow up —', '**Follow-up:**\n-']) {
+    const work_summary = label+' Measured p99 from 12 ms to 8 ms.\n- Reduce latency from 8 ms to 5 ms.';
+    const [row] = outcomes([completed({work_summary})]);
+    assert.equal(row.measurements.length, 1, label);
+    assert.match(row.measurements[0], /Measured p99 from 12 ms to 8 ms/);
+  }
+  for (const label of ['Benchmark follow-up:', 'Follow-up:', 'Follow up —', '**Follow-up:**']) {
+    const work_summary = label+'\n- Reduce latency from 20 ms to 10 ms.\n- Lookup 8 → 6 ns/op.';
+    assert.deepEqual(outcomes([completed({work_summary})])[0].measurements, [], label);
+  }
+});
