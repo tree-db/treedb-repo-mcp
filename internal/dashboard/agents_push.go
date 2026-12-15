@@ -328,24 +328,70 @@ func (h *Handler) handleMessageWait(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-// Project only current work. Do not expose historical work, prompts, resume
-// commands or zero-valued counters for enrichment we deliberately skipped.
+// Project current active agents with operational presence fields while omitting
+// mailbox enrichment (unread_count / urgent_unread_count) skipped on the hot path.
 type currentAgent struct {
-	AgentID     string `json:"agent_id"`
-	Repo        string `json:"repo,omitempty"`
-	Branch      string `json:"branch,omitempty"`
-	TaskRef     string `json:"task_ref,omitempty"`
-	Host        string `json:"host,omitempty"`
-	Model       string `json:"model,omitempty"`
-	Parent      string `json:"parent_agent_id,omitempty"`
-	Status      string `json:"status"`
-	Activity    string `json:"activity_state"`
-	Lane        string `json:"lane,omitempty"`
-	CurrentWork string `json:"current_work,omitempty"`
-	Summary     string `json:"summary,omitempty"`
-	LastSeen    int64  `json:"last_seen_at"`
-	Connected   bool   `json:"push_connected"`
-	Leases      int    `json:"active_lease_count"`
+	AgentID                 string               `json:"agent_id"`
+	SessionID               string               `json:"session_id,omitempty"`
+	Repo                    string               `json:"repo,omitempty"`
+	Branch                  string               `json:"branch,omitempty"`
+	TaskRef                 string               `json:"task_ref,omitempty"`
+	Host                    string               `json:"host,omitempty"`
+	Client                  string               `json:"client,omitempty"`
+	Model                   string               `json:"model,omitempty"`
+	Parent                  string               `json:"parent_agent_id,omitempty"`
+	ParentSessionID         string               `json:"parent_session_id,omitempty"`
+	SubagentRole            string               `json:"subagent_role,omitempty"`
+	SubagentChildren        []coord.SubagentLink `json:"subagent_children,omitempty"`
+	SubagentCount           int                  `json:"subagent_count,omitempty"`
+	ActiveSubagentCount     int                  `json:"active_subagent_count,omitempty"`
+	HistoricalSubagentCount int                  `json:"historical_subagent_count,omitempty"`
+	Status                  string               `json:"status"`
+	State                   string               `json:"state"`
+	Activity                string               `json:"activity_state"`
+	IsActive                bool                 `json:"is_active"`
+	Lane                    string               `json:"lane,omitempty"`
+	CurrentWork             string               `json:"current_work,omitempty"`
+	WorkSummary             string               `json:"work_summary,omitempty"`
+	NextSteps               []string             `json:"next_steps,omitempty"`
+	HasFollowUps            bool                 `json:"has_follow_ups"`
+	Summary                 string               `json:"summary,omitempty"`
+	LastTool                string               `json:"last_tool,omitempty"`
+	LastSeen                int64                `json:"last_seen_at"`
+	Connected               bool                 `json:"push_connected"`
+	WatchConnected          bool                 `json:"watch_connected"`
+	PushTransports          []string             `json:"push_transports,omitempty"`
+	DeliveryChannel         string               `json:"delivery_channel"`
+	Leases                  int                  `json:"active_lease_count"`
+	StaleLeaseCount         int                  `json:"stale_lease_count"`
+	LeasedResources         []string             `json:"leased_resources,omitempty"`
+	TokenTotal              int64                `json:"token_total,omitempty"`
+	TokenInputTotal         int64                `json:"token_input_total,omitempty"`
+	TokenUncachedInput      int64                `json:"token_uncached_input,omitempty"`
+	TokenCacheRead          int64                `json:"token_cache_read,omitempty"`
+	TokenCacheWrite         int64                `json:"token_cache_write,omitempty"`
+	TokenOutputTotal        int64                `json:"token_output_total,omitempty"`
+	TokenCacheHitPct        float64              `json:"token_cache_hit_pct,omitempty"`
+	LLMCalls                int64                `json:"llm_calls,omitempty"`
+	LLMCacheHitPct          float64              `json:"llm_cache_hit_pct,omitempty"`
+	DisplayName             string               `json:"display_name,omitempty"`
+	LatestPromptPreview     string               `json:"latest_prompt_preview,omitempty"`
+	ActiveRepo              string               `json:"active_repo,omitempty"`
+	ResumeCommand           string               `json:"resume_command,omitempty"`
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if n == maxRunes {
+			return s[:i]
+		}
+		n++
+	}
+	return s
 }
 
 func (h *Handler) writeCurrentAgents(w http.ResponseWriter, r *http.Request, now time.Time, repo, query string, limit int) {
@@ -358,16 +404,61 @@ func (h *Handler) writeCurrentAgents(w http.ResponseWriter, r *http.Request, now
 	rows := make([]currentAgent, 0, len(agents))
 	for _, a := range agents {
 		rows = append(rows, currentAgent{
-			AgentID: a.AgentID, Repo: a.Repo, Branch: a.Branch, TaskRef: a.TaskRef,
-			Host: a.Host, Model: a.Model, Parent: a.ParentAgentID,
-			Status: a.Status, Activity: a.ActivityState, Lane: a.Lane,
-			CurrentWork: a.CurrentWork, Summary: a.Summary, LastSeen: a.LastSeenAt,
-			Connected: a.PushConnected, Leases: a.ActiveLeaseCount,
+			AgentID:                 a.AgentID,
+			SessionID:               a.SessionID,
+			Repo:                    a.Repo,
+			Branch:                  a.Branch,
+			TaskRef:                 a.TaskRef,
+			Host:                    a.Host,
+			Client:                  a.Client,
+			Model:                   a.Model,
+			Parent:                  a.ParentAgentID,
+			ParentSessionID:         a.ParentSessionID,
+			SubagentRole:            a.SubagentRole,
+			SubagentChildren:        a.SubagentChildren,
+			SubagentCount:           a.SubagentCount,
+			ActiveSubagentCount:     a.ActiveSubagentCount,
+			HistoricalSubagentCount: a.HistoricalSubagentCount,
+			Status:                  a.Status,
+			State:                   a.State,
+			Activity:                a.ActivityState,
+			IsActive:                a.IsActive,
+			Lane:                    a.Lane,
+			CurrentWork:             a.CurrentWork,
+			WorkSummary:             a.WorkSummary,
+			NextSteps:               a.NextSteps,
+			HasFollowUps:            a.HasFollowUps,
+			Summary:                 a.Summary,
+			LastTool:                a.LastTool,
+			LastSeen:                a.LastSeenAt,
+			Connected:               a.PushConnected,
+			WatchConnected:          a.WatchConnected,
+			PushTransports:          a.PushTransports,
+			DeliveryChannel:         a.DeliveryChannel,
+			Leases:                  a.ActiveLeaseCount,
+			StaleLeaseCount:         a.StaleLeaseCount,
+			LeasedResources:         a.LeasedResources,
+			TokenTotal:              a.TokenTotal,
+			TokenInputTotal:         a.TokenInputTotal,
+			TokenUncachedInput:      a.TokenUncachedInput,
+			TokenCacheRead:          a.TokenCacheRead,
+			TokenCacheWrite:         a.TokenCacheWrite,
+			TokenOutputTotal:        a.TokenOutputTotal,
+			TokenCacheHitPct:        a.TokenCacheHitPct,
+			LLMCalls:                a.LLMCalls,
+			LLMCacheHitPct:          a.LLMCacheHitPct,
+			DisplayName:             a.DisplayName,
+			LatestPromptPreview:     truncateRunes(a.LatestPromptPreview, 240),
+			ActiveRepo:              a.ActiveRepo,
+			ResumeCommand:           a.ResumeCommand,
 		})
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"generated_at": now.Format(time.RFC3339), "agents": rows,
-		"active_before_search": summary.ActiveTotalCount, "limit": limit,
+		"generated_at":         now.Format(time.RFC3339),
+		"agents":               rows,
+		"summary":              summary,
+		"active_before_search": summary.ActiveTotalCount,
+		"limit":                limit,
 	})
 }

@@ -679,9 +679,33 @@ func TestMessageStreamConnectedCursorReconnectReplay(t *testing.T) {
 func TestNowView(t *testing.T) {
 	h, cleanup := newTestBatchHandler(t)
 	defer cleanup()
-	for _, s := range []string{"working", "done"} {
+
+	longPrompt := strings.Repeat("🚀", 260) // 260 runes (> 240 rune cap)
+	workingBody, _ := json.Marshal(map[string]any{
+		"agent_id":              "agent-working",
+		"session_id":            "sess-now-0001",
+		"client":                "antigravity",
+		"status":                "working",
+		"current_work":          "Review queries",
+		"work_summary":          "Reviewed 3 queries",
+		"next_steps":            []string{"Ship D1", "Run bench"},
+		"last_tool":             "search_code",
+		"token_input_total":     1000,
+		"token_cache_read":      800,
+		"token_output_total":    200,
+		"llm_calls":             10,
+		"llm_cache_hits":        8,
+		"display_name":          "Worker Alpha",
+		"latest_prompt_preview": longPrompt,
+		"active_repo":           "tree-db/treedb-repo-mcp",
+		"resume_command":        "codex resume sess-now-0001",
+	})
+	for _, body := range []string{
+		string(workingBody),
+		`{"agent_id":"agent-done","status":"done","current_work":"Review queries"}`,
+	} {
 		r := httptest.NewRecorder()
-		h.ServeHTTP(r, httptest.NewRequest("POST", "/api/agents/heartbeat", strings.NewReader(`{"agent_id":"agent-`+s+`","status":"`+s+`","current_work":"Review queries"}`)))
+		h.ServeHTTP(r, httptest.NewRequest("POST", "/api/agents/heartbeat", strings.NewReader(body)))
 		if r.Code != 200 {
 			t.Fatal(r.Body.String())
 		}
@@ -692,7 +716,10 @@ func TestNowView(t *testing.T) {
 	}{{"/api/agents?view=now", 1}, {"/api/agents", 2}} {
 		r := httptest.NewRecorder()
 		h.ServeHTTP(r, httptest.NewRequest("GET", tc.path, nil))
-		var data struct{ Agents []map[string]any }
+		var data struct {
+			Agents  []map[string]any `json:"agents"`
+			Summary map[string]any   `json:"summary"`
+		}
 		if err := json.Unmarshal(r.Body.Bytes(), &data); err != nil || len(data.Agents) != tc.want {
 			t.Fatalf("%s: %v %s", tc.path, err, r.Body.String())
 		}
@@ -700,10 +727,119 @@ func TestNowView(t *testing.T) {
 		if mail != (tc.want == 2) || data.Agents[0]["agent_id"] != "agent-working" {
 			t.Fatalf("%s: %s", tc.path, r.Body.String())
 		}
+		if tc.path == "/api/agents?view=now" {
+			if data.Summary == nil {
+				t.Fatalf("expected summary in /api/agents?view=now response, got %s", r.Body.String())
+			}
+			a := data.Agents[0]
+			for _, field := range []string{
+				"session_id", "client", "state", "is_active", "watch_connected",
+				"delivery_channel", "stale_lease_count", "work_summary", "next_steps",
+				"has_follow_ups", "last_tool", "token_total", "token_input_total",
+				"token_cache_read", "token_cache_hit_pct", "llm_calls", "llm_cache_hit_pct",
+				"display_name", "latest_prompt_preview", "active_repo", "resume_command",
+			} {
+				if _, ok := a[field]; !ok {
+					t.Fatalf("expected enriched field %q in /api/agents?view=now, got %s", field, r.Body.String())
+				}
+			}
+			preview, _ := a["latest_prompt_preview"].(string)
+			if len([]rune(preview)) > 240 {
+				t.Fatalf("expected latest_prompt_preview <= 240 runes, got %d", len([]rune(preview)))
+			}
+			if a["has_follow_ups"] != true || a["client"] != "antigravity" || a["display_name"] != "Worker Alpha" {
+				t.Fatalf("unexpected enriched field values: %+v", a)
+			}
+		}
 	}
 	r := httptest.NewRecorder()
 	h.ServeHTTP(r, httptest.NewRequest("GET", "/api/dashboard?compact=1&memory=skip", nil))
 	if r.Code != 200 || !strings.Contains(r.Body.String(), `"memory_summary":null`) {
 		t.Fatal(r.Body.String())
+	}
+}
+
+func TestCurrentAgents_IncludesActiveSubagentLinksAndSkipsHistory(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+
+	// Parent agent declares one active child and one historical (non-existent/inactive) child.
+	if _, err := svc.TouchPresence(ctx, coord.TouchPresenceInput{
+		AgentID:   "parent-coord",
+		SessionID: "sess-parent-0001",
+		Status:    "working",
+		SubagentChildren: []coord.SubagentLink{
+			{AgentID: "child-active", SessionID: "sess-child-active", Role: "worker"},
+			{AgentID: "child-historical", SessionID: "sess-child-hist", Role: "reviewer"},
+		},
+	}); err != nil {
+		t.Fatalf("TouchPresence(parent): %v", err)
+	}
+	if _, err := svc.TouchPresence(ctx, coord.TouchPresenceInput{
+		AgentID:         "child-active",
+		SessionID:       "sess-child-active",
+		ParentSessionID: "sess-parent-0001",
+		ParentAgentID:   "parent-coord",
+		SubagentRole:    "worker",
+		Status:          "working",
+	}); err != nil {
+		t.Fatalf("TouchPresence(child-active): %v", err)
+	}
+
+	// Verify CurrentAgents links active child and excludes historical child from SubagentChildren.
+	agents, _ := svc.CurrentAgents(ctx, "", "", 50)
+	var parent *coord.AgentSummary
+	for i := range agents {
+		if agents[i].AgentID == "parent-coord" {
+			parent = &agents[i]
+			break
+		}
+	}
+	if parent == nil {
+		t.Fatalf("expected parent-coord in CurrentAgents, got %+v", agents)
+	}
+	if parent.ActiveSubagentCount != 1 || parent.HistoricalSubagentCount != 1 || parent.SubagentCount != 2 {
+		t.Fatalf("unexpected subagent counts on parent: active=%d hist=%d total=%d",
+			parent.ActiveSubagentCount, parent.HistoricalSubagentCount, parent.SubagentCount)
+	}
+	if len(parent.SubagentChildren) != 1 || parent.SubagentChildren[0].AgentID != "child-active" {
+		t.Fatalf("expected only active child in SubagentChildren, got %+v", parent.SubagentChildren)
+	}
+
+	// Verify /api/agents?view=now exposes subagent_children + counts.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/agents?view=now", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/agents?view=now status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Agents []struct {
+			AgentID                 string               `json:"agent_id"`
+			SubagentChildren        []coord.SubagentLink `json:"subagent_children"`
+			SubagentCount           int                  `json:"subagent_count"`
+			ActiveSubagentCount     int                  `json:"active_subagent_count"`
+			HistoricalSubagentCount int                  `json:"historical_subagent_count"`
+		} `json:"agents"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /api/agents?view=now: %v", err)
+	}
+	foundParent := false
+	for _, a := range payload.Agents {
+		if a.AgentID == "parent-coord" {
+			foundParent = true
+			if a.ActiveSubagentCount != 1 || a.HistoricalSubagentCount != 1 || a.SubagentCount != 2 {
+				t.Fatalf("unexpected HTTP subagent counts: %+v", a)
+			}
+			if len(a.SubagentChildren) != 1 || a.SubagentChildren[0].AgentID != "child-active" {
+				t.Fatalf("expected only child-active in HTTP subagent_children, got %+v", a.SubagentChildren)
+			}
+		}
+	}
+	if !foundParent {
+		t.Fatalf("parent-coord missing from /api/agents?view=now: %+v", payload.Agents)
 	}
 }

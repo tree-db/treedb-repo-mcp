@@ -174,8 +174,172 @@ func (s *Service) CurrentAgents(ctx context.Context, repo, query string, limit i
 	return s.ListActiveAgents(ctx, ActiveAgentsOptions{
 		Repo: repo, Query: query, Limit: limit, State: "active_only",
 		SinceUnix:    s.now().Unix() - activeThresholdSec,
-		PresenceOnly: true, IncludeSubagentChildren: "none",
+		PresenceOnly: true, IncludeSubagentChildren: "active_only",
 	})
+}
+
+// MessageCountSummary aggregates message counts across all matching non-expired
+// messages in a repo/window without applying any row truncation limit.
+type MessageCountSummary struct {
+	TotalCount   int
+	UnackedCount int
+	UrgentCount  int
+}
+
+// CountMessagesSummary counts all non-expired messages matching repo and
+// sinceUnix without row limit truncation.
+func (s *Service) CountMessagesSummary(ctx context.Context, repo string, sinceUnix int64) MessageCountSummary {
+	if s == nil || (ctx != nil && ctx.Err() != nil) {
+		return MessageCountSummary{}
+	}
+	repoKeys := s.repoMatchKeys(repo)
+	s.mu.RLock()
+	if s.closed || s.msgCol == nil {
+		s.mu.RUnlock()
+		return MessageCountSummary{}
+	}
+	nowUnix := s.now().Unix()
+
+	var idSets [][][]byte
+	var usedIdx []string
+	canUseNormalized := !s.readOnly || collectionHasIndex(s.msgCol, "repo_lower")
+	if canUseNormalized && len(repoKeys) > 0 {
+		if ids, err := findByRepoLowerKeys(s.msgCol, repoKeys); err == nil {
+			idSets = append(idSets, ids)
+			usedIdx = append(usedIdx, "repo_lower")
+		}
+	}
+	if sinceUnix > 0 {
+		if ids, _, err := s.msgCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: sinceUnix, Inclusive: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
+		}); err == nil {
+			idSets = append(idSets, ids)
+			usedIdx = append(usedIdx, "created_at")
+		}
+	}
+
+	var candidates []MessageRecord
+	if len(idSets) > 0 {
+		s.stats.recordIndexed(ColAgentMessages, usedIdx...)
+		candidates, _ = s.loadMessagesByIDsLocked(intersectIDSets(idSets))
+	} else {
+		if ids, _, err := s.msgCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: nowUnix - MaxMessageTTLSec, Inclusive: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
+		}); err == nil {
+			s.stats.recordIndexed(ColAgentMessages, "created_at")
+			candidates, _ = s.loadMessagesByIDsLocked(ids)
+		} else {
+			s.stats.recordFullScan()
+			_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
+				var rec MessageRecord
+				if DecodeMessageRecord(doc, &rec) == nil {
+					candidates = append(candidates, rec)
+				}
+				return nil
+			})
+		}
+	}
+	s.mu.RUnlock()
+
+	var sum MessageCountSummary
+	for _, rec := range candidates {
+		if ctx != nil && ctx.Err() != nil {
+			return MessageCountSummary{}
+		}
+		if rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
+			continue
+		}
+		if sinceUnix > 0 && rec.CreatedAt < sinceUnix {
+			continue
+		}
+		if len(repoKeys) > 0 && !s.repoMatchesKeys(rec.Repo, repoKeys) {
+			continue
+		}
+		sum.TotalCount++
+		if rec.AckCount == 0 {
+			sum.UnackedCount++
+		}
+		if rec.Priority == "urgent" {
+			sum.UrgentCount++
+		}
+	}
+	return sum
+}
+
+// LeaseCountSummary aggregates active and stale lease counts across all
+// matching open leases without applying any row truncation limit.
+type LeaseCountSummary struct {
+	ActiveCount int
+	StaleCount  int
+}
+
+// CountLeaseSummary counts all active and stale leases matching repo without
+// row limit truncation.
+func (s *Service) CountLeaseSummary(ctx context.Context, repo string) LeaseCountSummary {
+	if s == nil || (ctx != nil && ctx.Err() != nil) {
+		return LeaseCountSummary{}
+	}
+	repoKeys := s.repoMatchKeys(repo)
+	s.mu.RLock()
+	if s.closed || s.leaseCol == nil {
+		s.mu.RUnlock()
+		return LeaseCountSummary{}
+	}
+	now := s.now()
+
+	var idSets [][][]byte
+	var usedIdx []string
+	if len(repoKeys) > 0 && (!s.readOnly || collectionHasIndex(s.leaseCol, "repo_lower")) {
+		if ids, err := findByRepoLowerKeys(s.leaseCol, repoKeys); err == nil {
+			idSets = append(idSets, ids)
+			usedIdx = append(usedIdx, "repo_lower")
+		}
+	}
+	activeIDs, err1 := s.leaseCol.FindByIndexValue("state", "active")
+	staleIDs, err2 := s.leaseCol.FindByIndexValue("state", "stale")
+	if err1 == nil && err2 == nil {
+		idSets = append(idSets, unionIDSets(activeIDs, staleIDs))
+		usedIdx = append(usedIdx, "state")
+	}
+
+	var candidates []LeaseRecord
+	if len(idSets) > 0 {
+		s.stats.recordIndexed(ColAgentLeases, usedIdx...)
+		candidates = s.loadLeasesByIDsLocked(intersectIDSets(idSets))
+	} else {
+		s.stats.recordFullScan()
+		_ = forEachDoc(s.leaseCol, func(_, doc []byte) error {
+			var rec LeaseRecord
+			if DecodeLeaseRecord(doc, &rec) == nil {
+				candidates = append(candidates, rec)
+			}
+			return nil
+		})
+	}
+	s.mu.RUnlock()
+
+	var sum LeaseCountSummary
+	for _, rec := range candidates {
+		if ctx != nil && ctx.Err() != nil {
+			return LeaseCountSummary{}
+		}
+		rec = hydrateLease(rec, now)
+		if rec.State == "pruned" {
+			continue
+		}
+		if len(repoKeys) > 0 && !s.repoMatchesKeys(rec.Repo, repoKeys) {
+			continue
+		}
+		switch rec.State {
+		case "active":
+			sum.ActiveCount++
+		case "stale":
+			sum.StaleCount++
+		}
+	}
+	return sum
 }
 
 // ActiveAgentsOptions configures unified active-agent discovery.

@@ -25,6 +25,7 @@ const (
 // routes, and /api/batch itself (recursion) are intentionally excluded.
 var batchAllowedPaths = map[string]struct{}{
 	"/api/dashboard":      {},
+	"/api/overview":       {},
 	"/api/agents":         {},
 	"/api/compute":        {},
 	"/api/leases":         {},

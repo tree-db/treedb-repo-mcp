@@ -121,7 +121,12 @@ func setupPerfBenchHandler(b *testing.B) (*Handler, func()) {
 			Hits:            5,
 			ZeroHits:        i%19 == 0,
 			IsError:         i%37 == 0,
-			ErrorMsg:        func() string { if i%37 == 0 { return "unknown repo" }; return "" }(),
+			ErrorMsg: func() string {
+				if i%37 == 0 {
+					return "unknown repo"
+				}
+				return ""
+			}(),
 		})
 	}
 
@@ -145,14 +150,19 @@ func setupPerfBenchHandler(b *testing.B) (*Handler, func()) {
 	// Seed 24 presence rows with token/cache metrics.
 	for i := 0; i < 24; i++ {
 		_, err := coordSvc.TouchPresence(ctx, coord.TouchPresenceInput{
-			AgentID:          fmt.Sprintf("agy-worker-%02d", i),
-			SessionID:        fmt.Sprintf("sess-%02d", i),
-			Host:             "Michaels-Laptop-2",
-			Client:           clients[i%len(clients)],
-			Model:            models[i%len(models)],
-			Repo:             repoNames[i%numRepos],
-			Branch:           "main",
-			Status:           func() string { if i < 6 { return "working" }; return "idle" }(),
+			AgentID:   fmt.Sprintf("agy-worker-%02d", i),
+			SessionID: fmt.Sprintf("sess-%02d", i),
+			Host:      "Michaels-Laptop-2",
+			Client:    clients[i%len(clients)],
+			Model:     models[i%len(models)],
+			Repo:      repoNames[i%numRepos],
+			Branch:    "main",
+			Status: func() string {
+				if i < 6 {
+					return "working"
+				}
+				return "idle"
+			}(),
 			Summary:          fmt.Sprintf("Active agent summary %d", i),
 			LastTool:         "run_command",
 			TokenInputTotal:  500_000_000,
@@ -202,10 +212,13 @@ func BenchmarkDashboardEndpoints(b *testing.B) {
 		path string
 	}{
 		{"dashboard", "/api/dashboard?window=24h"},
+		{"overview_uncached", "/api/overview?window=24h&fresh=1"},
+		{"overview_warm", "/api/overview?window=24h"},
 		{"activity-log", "/api/activity-log?window=24h&limit=120"},
 		{"memories", "/api/memories?limit=100"},
 		{"events", "/api/events?window=24h&limit=100"},
 		{"agents", "/api/agents?window=24h&limit=100"},
+		{"agents_now", "/api/agents?view=now&limit=100"},
 		{"sessions", "/api/sessions?window=24h&limit=60"},
 		{"schema-health", "/api/schema-health"},
 		{"messages", "/api/messages?limit=100"},
@@ -215,6 +228,7 @@ func BenchmarkDashboardEndpoints(b *testing.B) {
 	for _, ep := range endpoints {
 		b.Run(ep.name, func(b *testing.B) {
 			b.ReportAllocs()
+			var lastBytes int
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				rec := httptest.NewRecorder()
@@ -223,7 +237,9 @@ func BenchmarkDashboardEndpoints(b *testing.B) {
 				if rec.Code != http.StatusOK {
 					b.Fatalf("%s returned %d", ep.path, rec.Code)
 				}
+				lastBytes = rec.Body.Len()
 			}
+			b.ReportMetric(float64(lastBytes), "payload_B")
 		})
 	}
 
