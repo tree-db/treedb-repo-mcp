@@ -250,3 +250,61 @@ test('imperative instructions in completed reports are not benchmark results', (
     assert.deepEqual(outcomes([completed({work_summary})])[0].measurements, [], work_summary);
   }
 });
+
+test('emits structuredMeasurements alongside legacy measurements strings', () => {
+  const report = 'Ordered reads (~175.8 → ~151.1 ns/op); durable size: 7.4 GiB -> 5.1 GiB; p99 latency dropped from 12 ms to 8 ms; Latency before: 400µs, after: 300us.';
+  const [outcome] = outcomes([completed({ work_summary: report })]);
+  assert.equal(outcome.measurements.length, 4);
+  assert.deepEqual(outcome.structuredMeasurements, [
+    {
+      context: 'Ordered reads',
+      before: '~175.8',
+      after: '~151.1',
+      unit: 'ns/op',
+      raw: 'Ordered reads (~175.8 → ~151.1 ns/op)',
+    },
+    {
+      context: 'durable size',
+      before: '7.4',
+      after: '5.1',
+      unit: 'GiB',
+      raw: 'durable size: 7.4 GiB -> 5.1 GiB',
+    },
+    {
+      context: 'p99 latency dropped',
+      before: '12',
+      after: '8',
+      unit: 'ms',
+      raw: 'p99 latency dropped from 12 ms to 8 ms',
+    },
+    {
+      context: 'Latency',
+      before: '400',
+      after: '300',
+      unit: 'us',
+      raw: 'Latency before: 400µs, after: 300us',
+    },
+  ]);
+
+  const [unmeasured] = outcomes([completed({ work_summary: 'Completed cleanup with no benchmark numbers.' })]);
+  assert.deepEqual(unmeasured.structuredMeasurements, []);
+});
+
+test('canonicalizes legacy snissn/* repo aliases to tree-db/*', () => {
+  const cases = [
+    ['snissn/treedb-site', 'tree-db/treedb-site'],
+    ['snissn/treedb-strategy', 'tree-db/treedb-strategy'],
+    ['snissn/JSONBench', 'tree-db/JSONBench'],
+    ['snissn/jsonbench', 'tree-db/JSONBench'],
+    ['tree-db/JSONBench', 'tree-db/JSONBench'],
+    ['snissn/ClickBench', 'tree-db/ClickBench'],
+    ['tree-db/ClickBench', 'tree-db/ClickBench'],
+    ['snissn/go-crc32-asm', 'tree-db/go-crc32-asm'],
+    ['snissn/treedb-repo-mcp', 'tree-db/treedb-repo-mcp'],
+  ];
+  for (const [inputRepo, expected] of cases) {
+    const [outcome] = outcomes([completed({ repo: inputRepo, task_ref: `${inputRepo}#42`, work_summary: `Done in ${inputRepo}.` })]);
+    assert.equal(outcome.project, expected, inputRepo);
+    assert.equal(outcome.issue, '#42', inputRepo);
+  }
+});

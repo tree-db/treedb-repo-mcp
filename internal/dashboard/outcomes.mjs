@@ -48,11 +48,28 @@ function string(value) {
   return typeof value === 'string' ? value : '';
 }
 
+const CANONICAL_REPOS = Object.freeze({
+  'snissn/treedb-site': 'tree-db/treedb-site',
+  'snissn/treedb-strategy': 'tree-db/treedb-strategy',
+  'snissn/jsonbench': 'tree-db/JSONBench',
+  'tree-db/jsonbench': 'tree-db/JSONBench',
+  'snissn/clickbench': 'tree-db/ClickBench',
+  'tree-db/clickbench': 'tree-db/ClickBench',
+  'snissn/go-crc32-asm': 'tree-db/go-crc32-asm',
+  'snissn/treedb-repo-mcp': 'tree-db/treedb-repo-mcp',
+});
+
+export function canonicalRepo(repo) {
+  const lower = string(repo).trim().toLowerCase();
+  if (!lower) return '';
+  return Object.hasOwn(CANONICAL_REPOS, lower) ? CANONICAL_REPOS[lower] : lower;
+}
+
 function projectOf(turn) {
   const repo = string(turn.repo).trim();
   const project = repo.match(repoSlug)?.[1] ?? string(turn.task_ref).trim().match(taskRepo)?.[1];
   if (project) {
-    return project.toLowerCase().replace(/^snissn\/treedb-repo-mcp$/, 'tree-db/treedb-repo-mcp');
+    return canonicalRepo(project);
   }
   if (repo.toLowerCase() === 'global') return 'Global';
   return 'Unspecified project';
@@ -144,11 +161,24 @@ const measurement = new RegExp(
   'gu',
 );
 
+function cleanMeasurementContext(context) {
+  return String(context || '')
+    .trim()
+    .replace(/\s*\bbefore\s*[:=]?\s*$/i, '')
+    .replace(/\s*\bfrom\s*$/i, '')
+    .replace(/[\s:([—–-]+$/, '')
+    .trim();
+}
+
 function reportedMeasurements(report) {
-  const result = new Set();
+  const seen = new Set();
+  const measurements = [];
+  const structuredMeasurements = [];
   let previousEnd = 0;
   // A direction alone also describes settings, proposed targets and ranges.
-  if (/\b(?:not (?:yet )?(?:run|measured|benchmarked|tested)|no (?:measurements?|benchmarks?)|unmeasured|unbenchmarked)\b/i.test(report)) return [];
+  if (/\b(?:not (?:yet )?(?:run|measured|benchmarked|tested)|no (?:measurements?|benchmarks?)|unmeasured|unbenchmarked)\b/i.test(report)) {
+    return { measurements, structuredMeasurements };
+  }
   // A future-work heading scopes subsequent bullets too. Preserve earlier
   // observations and keep the full report available in the disclosure.
   // Explicit future-work labels may appear inline. Ambiguous words such
@@ -161,7 +191,7 @@ function reportedMeasurements(report) {
   const followupStart = observed.search(/\bfollow[- ]?ups?\b[)*_ \t]*(?:[:–—-]|$)/im);
   let prospective = false;
   for (const match of observed.matchAll(measurement)) {
-    const [pair, , firstUnit, separator, , lastUnit] = match;
+    const [pair, beforeVal, firstUnit, separator, afterVal, lastUnit] = match;
     const start = match.index;
     const lead = report.slice(previousEnd, start).split(/[\n;!?]|\.\s+/).at(-1).trimStart();
     const sentences = observed.slice(previousEnd, start).split(/[.!?]\s+|\n/);
@@ -186,9 +216,19 @@ function reportedMeasurements(report) {
     // unrelated sentences and repeated copies of earlier numeric pairs.
     const context = lead.length <= 120 ? lead : '…' + lead.slice(-119).replace(/^\S*\s/, '');
     const close = report[previousEnd] === ')' && context.lastIndexOf('(') > context.lastIndexOf(')') ? ')' : '';
-    result.add(context + pair + close);
+    const raw = context + pair + close;
+    if (seen.has(raw)) continue;
+    seen.add(raw);
+    measurements.push(raw);
+    structuredMeasurements.push({
+      context: cleanMeasurementContext(context),
+      before: String(beforeVal || '').trim(),
+      after: String(afterVal || '').trim(),
+      unit: String(lastUnit || firstUnit || '').trim(),
+      raw,
+    });
   }
-  return [...result];
+  return { measurements, structuredMeasurements };
 }
 
 function timestamp(turn) {
@@ -217,12 +257,12 @@ export function outcomes(turns) {
     seen.add(key);
 
     const [subsystem, component] = classification(project, turn, report);
-    const measurements = reportedMeasurements(report);
+    const { measurements, structuredMeasurements } = reportedMeasurements(report);
     const qualification = measurements.length ? report.split(/[\n;!?]|\.\s+/)
       .map(s=>s.trim()).find(s=>/\b(?:only|fixture|caveat|trials?|noisy|preliminary|provisional|inconclusive|regression|synthetic|unconfirmed|not significant)\b/i.test(s)) : '';
     result.push({
       project, subsystem, component, issue: issueOf(turn, project), title: titleOf(report), report,
-      measurements, qualification, turn,
+      measurements, structuredMeasurements, qualification, turn,
     });
   }
   return result;
