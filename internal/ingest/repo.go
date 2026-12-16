@@ -337,9 +337,16 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 	ignoredSet := gitIgnoredPaths(cfg.RepoDir, normPaths)
 	var missingDirPrefixes []string
 	metaReader, mrErr := doccodec.NewReader(st.RepoFilesMeta)
-	if mrErr == nil {
-		defer metaReader.Close()
+	if mrErr != nil {
+		metaReader = nil
 	}
+	closeMetaReader := func() {
+		if metaReader != nil {
+			_ = metaReader.Close()
+			metaReader = nil
+		}
+	}
+	defer closeMetaReader()
 	var rawBuf []byte
 	for _, norm := range normPaths {
 		parentID := store.EncodeParentID(norm)
@@ -379,6 +386,9 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		}
 		toIndex = append(toIndex, norm)
 	}
+	// Release the TreeDB snapshot before performing any delete/ingest/index
+	// writes so COW B+Tree freelist pages are not pinned across commits.
+	closeMetaReader()
 	if len(missingDirPrefixes) > 0 {
 		if allMeta, err := loadAllRepoFileMeta(st); err == nil {
 			for oldPath := range allMeta {

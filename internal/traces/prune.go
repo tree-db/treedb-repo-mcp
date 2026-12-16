@@ -125,10 +125,6 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 				return res, fmt.Errorf("traces: prune tier-1 scan: %w", err)
 			}
 			if len(candidateIDs) > 0 {
-				reader, err := doccodec.NewReader(col)
-				if err != nil {
-					return res, err
-				}
 				const updChunk = 256
 				updIDs := make([][]byte, 0, updChunk)
 				updDocs := make([][]byte, 0, updChunk)
@@ -148,59 +144,67 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					return nil
 				}
 
-				for _, id := range candidateIDs {
+				for idx := 0; idx < len(candidateIDs); {
 					if err := ctx.Err(); err != nil {
-						_ = reader.Close()
 						return res, err
 					}
-					var doc []byte
-					var found bool
-					doc, rawBuf, found, err = reader.GetIntoJSONContext(bypassCtx, id, rawBuf)
+					// Scope doccodec.Reader (and its underlying TreeDB snapshot)
+					// strictly to reading each batch so UpdateBatchJSONContext
+					// never commits while a snapshot pins COW B+Tree freelist
+					// reclamation.
+					reader, err := doccodec.NewReader(col)
 					if err != nil {
-						_ = reader.Close()
 						return res, err
 					}
-					if !found || len(doc) == 0 {
-						continue
-					}
-					var rec SpanRecord
-					if err := decodeSpanRecordWithScratch(doc, &rec, &scratch); err != nil {
-						_ = reader.Close()
-						return res, err
-					}
-					if !hasStrippablePayload(&rec) {
-						continue
-					}
-					rec.InputText = ""
-					rec.OutputText = ""
-					rec.ToolArgsJSON = ""
-					rec.ToolResultText = ""
-					rec.ErrorMessage = ""
-					rec.AttributesJSON = ""
-					rec.PayloadEncAlg = ""
-					rec.PayloadKeyID = ""
-					rec.PayloadStripped = true
-					rec.StartNsDesc = startNsDesc(rec.StartNs)
-
-					raw, err := marshalSpanForStorage(&rec)
-					if err != nil {
-						_ = reader.Close()
-						return res, err
-					}
-					idCopy := make([]byte, len(id))
-					copy(idCopy, id)
-					updIDs = append(updIDs, idCopy)
-					updDocs = append(updDocs, raw)
-					if len(updIDs) >= updChunk {
-						if err := flushUpdates(); err != nil {
+					for ; idx < len(candidateIDs) && len(updIDs) < updChunk; idx++ {
+						if err := ctx.Err(); err != nil {
 							_ = reader.Close()
 							return res, err
 						}
+						id := candidateIDs[idx]
+						var doc []byte
+						var found bool
+						doc, rawBuf, found, err = reader.GetIntoJSONContext(bypassCtx, id, rawBuf)
+						if err != nil {
+							_ = reader.Close()
+							return res, err
+						}
+						if !found || len(doc) == 0 {
+							continue
+						}
+						var rec SpanRecord
+						if err := decodeSpanRecordWithScratch(doc, &rec, &scratch); err != nil {
+							_ = reader.Close()
+							return res, err
+						}
+						if !hasStrippablePayload(&rec) {
+							continue
+						}
+						rec.InputText = ""
+						rec.OutputText = ""
+						rec.ToolArgsJSON = ""
+						rec.ToolResultText = ""
+						rec.ErrorMessage = ""
+						rec.AttributesJSON = ""
+						rec.PayloadEncAlg = ""
+						rec.PayloadKeyID = ""
+						rec.PayloadStripped = true
+						rec.StartNsDesc = startNsDesc(rec.StartNs)
+
+						raw, err := marshalSpanForStorage(&rec)
+						if err != nil {
+							_ = reader.Close()
+							return res, err
+						}
+						idCopy := make([]byte, len(id))
+						copy(idCopy, id)
+						updIDs = append(updIDs, idCopy)
+						updDocs = append(updDocs, raw)
 					}
-				}
-				_ = reader.Close()
-				if err := flushUpdates(); err != nil {
-					return res, err
+					_ = reader.Close()
+					if err := flushUpdates(); err != nil {
+						return res, err
+					}
 				}
 			}
 		}

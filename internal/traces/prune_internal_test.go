@@ -3,6 +3,7 @@ package traces
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -138,5 +139,60 @@ func TestTraceStore_SettleRetiringLeafGenerationsNoDebtQuiet(t *testing.T) {
 	recheck, err := ts.settleRetiringLeafGenerationsLocked(context.Background(), &storage)
 	if err != nil || recheck {
 		t.Fatalf("no-debt settleRetiringLeafGenerationsLocked = (%v, %v), want (false, nil)", recheck, err)
+	}
+}
+
+func TestTraceStore_PruneMultiBatchStripsAllAndReleasesSnapshots(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{
+		RawPayloadTTL: 14 * 24 * time.Hour,
+		MetadataTTL:   90 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	oldTs := now.Add(-20 * 24 * time.Hour).UnixNano()
+	const totalSpans = 600 // > 2 x updChunk (256) to exercise multi-batch reader scoping
+	batch := make([]SpanRecord, totalSpans)
+	for i := range batch {
+		batch[i] = SpanRecord{
+			TraceID:    fmt.Sprintf("trace-%04d", i),
+			SpanID:     fmt.Sprintf("span-%04d", i),
+			StartNs:    oldTs + int64(i),
+			InputText:  fmt.Sprintf("payload input %d", i),
+			OutputText: fmt.Sprintf("payload output %d", i),
+		}
+	}
+	if _, err := ts.WriteSpans(ctx, batch); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	pr, err := ts.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if pr.StrippedPayloads != totalSpans {
+		t.Fatalf("StrippedPayloads = %d, want %d", pr.StrippedPayloads, totalSpans)
+	}
+	for _, idx := range []int{0, 255, 256, 511, 512, totalSpans - 1} {
+		got, ok, err := ts.GetSpan(ctx, batch[idx].TraceID, batch[idx].SpanID)
+		if err != nil || !ok {
+			t.Fatalf("GetSpan(%d): ok=%v err=%v", idx, ok, err)
+		}
+		if !got.PayloadStripped || got.InputText != "" || got.OutputText != "" {
+			t.Fatalf("span %d not stripped: %+v", idx, got)
+		}
+	}
+	// Second prune should be a clean no-op.
+	pr2, err := ts.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("Prune #2: %v", err)
+	}
+	if pr2.StrippedPayloads != 0 || pr2.DeletedSpans != 0 {
+		t.Fatalf("Prune #2 mutated unexpectedly: %+v", pr2)
 	}
 }
