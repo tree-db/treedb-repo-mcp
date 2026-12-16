@@ -866,3 +866,25 @@ test('refresh failure preserves last good data with inline error banner and Retr
 
   reposView.unmount(h.ctx);
 });
+
+test('Mounted Repositories omits leading dash when indexed_sha is empty and deduplicates matching SHAs', async () => {
+  const h = createHarness({
+    stateOverrides: { subview: 'list' },
+    getImpl: async () => ({
+      repos: [
+        { name: 'tree-db/only-head', head_sha: '8a91bc2d4e1f' },
+        { name: 'tree-db/in-sync', head_sha: 'abcdef129999', indexed_sha: 'abcdef129999' },
+        { name: 'tree-db/lagging', head_sha: '22222222aaaa', indexed_sha: '11111111bbbb', lag_commits: 3 },
+      ],
+    }),
+  });
+  await reposView.mount(h.ctx);
+  await reposView.refresh(h.ctx);
+  const text = h.root.textContent;
+  assert.doesNotMatch(text, /— \/ 8a91bc2d/, 'must omit leading "— / " when indexed_sha is unset');
+  assert.match(text, /8a91bc2d/);
+  assert.doesNotMatch(text, /abcdef12 \/ abcdef12/, 'must deduplicate matching indexed_sha and head_sha');
+  assert.match(text, /abcdef12/);
+  assert.match(text, /11111111 \/ 22222222/, 'must show indexed / head when lagging');
+  reposView.unmount(h.ctx);
+});

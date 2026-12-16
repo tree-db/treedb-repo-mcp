@@ -137,6 +137,14 @@
   font-size: 0.8rem;
   color: var(--accent-secondary);
 }
+.meta-branch {
+  display: inline-block;
+  max-width: 24ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
 
 /* Nested Subagent Tree */
 .subagent-section {

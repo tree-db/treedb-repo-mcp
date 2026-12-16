@@ -533,8 +533,11 @@ function renderRepositoriesSubview(ctx) {
     for (const r of filtered) {
       const name = String(r.name || '');
       const isScoped = ctx.state.repo === name;
-      const headShort = r.head_sha ? String(r.head_sha).slice(0, 8) : '—';
-      const idxShort = r.indexed_sha ? String(r.indexed_sha).slice(0, 8) : '—';
+      const headShort = r.head_sha ? String(r.head_sha).slice(0, 8) : '';
+      const idxShort = r.indexed_sha ? String(r.indexed_sha).slice(0, 8) : '';
+      const shaSummary = idxShort && headShort
+        ? (idxShort === headShort ? idxShort : `${idxShort} / ${headShort}`)
+        : (headShort || idxShort || '—');
       const lagLabel = r.lag_unknown
         ? 'lag unknown'
         : (Number(r.lag_commits || 0) > 0 ? `${r.lag_commits} behind` : 'up to date');
@@ -625,7 +628,7 @@ function renderRepositoriesSubview(ctx) {
           r.health_reason ? el('div', { class: 'muted repos-subline' }, r.health_reason) : null,
         ),
         el('td', null,
-          el('div', { class: 'mono repos-subline' }, `${idxShort} / ${headShort}`),
+          el('div', { class: 'mono repos-subline' }, shaSummary),
           el('div', { class: 'muted repos-subline' }, `${lagLabel} · ${r.watcher_state || 'idle'} · ${relTime(r.last_repo_sync)}`),
         ),
         el('td', { class: 'num' },

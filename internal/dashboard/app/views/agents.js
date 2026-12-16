@@ -564,7 +564,7 @@ function renderAgentCard(ctx, node) {
     metaItems.push(el('span', { class: 'meta-item meta-repo' }, agent.repo));
   }
   if (agent.branch) {
-    metaItems.push(el('span', { class: 'meta-item mono' }, `⎇ ${agent.branch}`));
+    metaItems.push(el('span', { class: 'meta-item mono meta-branch', title: agent.branch }, `⎇ ${agent.branch}`));
   }
   if (agent.host) {
     metaItems.push(el('span', { class: 'meta-item mono' }, `@${agent.host}`));
