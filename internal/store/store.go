@@ -176,6 +176,9 @@ type SyncStateRecord struct {
 	CommentsCount          int       `json:"comments_count,omitempty"`
 	LastIssueAt            time.Time `json:"last_issue_at,omitempty"`
 	LastPRAt               time.Time `json:"last_pr_at,omitempty"`
+	LastIssueObservedAt    time.Time `json:"last_issue_observed_at,omitempty"`
+	LastPRObservedAt       time.Time `json:"last_pr_observed_at,omitempty"`
+	LastPRProbeFingerprint string    `json:"last_pr_probe_fingerprint,omitempty"`
 	SyncedAt               time.Time `json:"synced_at,omitempty"`
 	EmbedProvider          string    `json:"embed_provider,omitempty"`
 	EmbedModel             string    `json:"embed_model,omitempty"`
@@ -2459,6 +2462,12 @@ func DecodeSyncStateRecord(raw []byte, rec *SyncStateRecord) error {
 			rec.LastIssueAt, err = jsoncodec.DecodeTime(val, dt)
 		case "last_pr_at":
 			rec.LastPRAt, err = jsoncodec.DecodeTime(val, dt)
+		case "last_issue_observed_at":
+			rec.LastIssueObservedAt, err = jsoncodec.DecodeTime(val, dt)
+		case "last_pr_observed_at":
+			rec.LastPRObservedAt, err = jsoncodec.DecodeTime(val, dt)
+		case "last_pr_probe_fingerprint":
+			rec.LastPRProbeFingerprint, err = jsoncodec.String(val, dt, &scratch)
 		case "synced_at":
 			rec.SyncedAt, err = jsoncodec.DecodeTime(val, dt)
 		case "embed_provider":
@@ -2567,6 +2576,9 @@ func SyncStateEqualExceptSyncedAt(a, b SyncStateRecord) bool {
 		a.CommentsCount == b.CommentsCount &&
 		a.LastIssueAt.Equal(b.LastIssueAt) &&
 		a.LastPRAt.Equal(b.LastPRAt) &&
+		a.LastIssueObservedAt.Equal(b.LastIssueObservedAt) &&
+		a.LastPRObservedAt.Equal(b.LastPRObservedAt) &&
+		a.LastPRProbeFingerprint == b.LastPRProbeFingerprint &&
 		a.EmbedProvider == b.EmbedProvider &&
 		a.EmbedModel == b.EmbedModel &&
 		a.EmbedDims == b.EmbedDims &&

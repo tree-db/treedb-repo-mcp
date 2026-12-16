@@ -248,6 +248,8 @@ type Daemon struct {
 	lastRepoError         string
 	lastGitHubError       string
 	ghRateLogUntil        time.Time
+	ghPollIntervalFn      func() time.Duration
+	ghPollWakeCh          chan struct{}
 
 	storageMu          sync.Mutex
 	storageCacheValid  bool
@@ -267,6 +269,11 @@ type Options struct {
 	// multiple Daemon instances in a MultiDaemon process. Lock order is always
 	// maintainSem -> syncMu -> stateMu.
 	MaintainSem chan struct{}
+	// GitHubPollIntervalFn optionally computes the effective GitHub poll
+	// interval dynamically before each poll wait (e.g. MultiDaemon tiered
+	// cadence for unpinned/idle repos). When nil or returning <= 0, Daemon
+	// uses cfg.GitHubPollInterval.
+	GitHubPollIntervalFn func() time.Duration
 }
 
 func githubSyncAllowedForConfig(cfg config.Config) bool {
@@ -318,14 +325,16 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 			engine: eng,
 			mem:    memSvc,
 		},
-		ghClient:       ghClient,
-		logf:           logf,
-		syncRepoFn:     ingest.SyncRepo,
-		maintainSem:    opts.MaintainSem,
-		reopenCooldown: defaultReopenCooldown,
-		nowFn:          time.Now,
-		openStoreFn:    openDaemonStore,
-		startedAt:      time.Now().UTC(),
+		ghClient:         ghClient,
+		logf:             logf,
+		syncRepoFn:       ingest.SyncRepo,
+		maintainSem:      opts.MaintainSem,
+		reopenCooldown:   defaultReopenCooldown,
+		nowFn:            time.Now,
+		openStoreFn:      openDaemonStore,
+		startedAt:        time.Now().UTC(),
+		ghPollIntervalFn: opts.GitHubPollIntervalFn,
+		ghPollWakeCh:     make(chan struct{}, 1),
 	}
 	if len(cfg.Aliases) > 0 {
 		cp := append([]string(nil), cfg.Aliases...)
@@ -1481,16 +1490,87 @@ func (d *Daemon) runGitPoller(ctx context.Context) {
 	}
 }
 
-func (d *Daemon) runGitHubPoller(ctx context.Context) {
-	ticker := time.NewTicker(d.cfg.GitHubPollInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			d.runGitHubPollTick(ctx)
+// SetGitHubPollIntervalFn installs or replaces the dynamic GitHub poll interval
+// resolver and wakes the GitHub poller loop so changes take effect promptly.
+func (d *Daemon) SetGitHubPollIntervalFn(fn func() time.Duration) {
+	if d == nil {
+		return
+	}
+	d.stateMu.Lock()
+	d.ghPollIntervalFn = fn
+	d.stateMu.Unlock()
+	d.NotifyGitHubPollScheduleChanged()
+}
+
+// NotifyGitHubPollScheduleChanged wakes the GitHub poller loop so it can
+// re-evaluate its effective poll interval immediately (e.g. on pin/unpin).
+func (d *Daemon) NotifyGitHubPollScheduleChanged() {
+	if d == nil || d.ghPollWakeCh == nil {
+		return
+	}
+	select {
+	case d.ghPollWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Daemon) effectiveGitHubPollInterval() time.Duration {
+	if d == nil || d.cfg.GitHubPollInterval <= 0 {
+		return 0
+	}
+	d.stateMu.Lock()
+	fn := d.ghPollIntervalFn
+	d.stateMu.Unlock()
+	if fn != nil {
+		if eff := fn(); eff > 0 {
+			return eff
 		}
+	}
+	return d.cfg.GitHubPollInterval
+}
+
+func (d *Daemon) runGitHubPoller(ctx context.Context) {
+	for {
+		interval := d.effectiveGitHubPollInterval()
+		if interval <= 0 {
+			return
+		}
+		waitStart := d.now()
+		for {
+			remaining := interval - d.now().Sub(waitStart)
+			if remaining <= 0 {
+				break
+			}
+			sleepFor := remaining
+			if d.cfg.GitHubPollInterval > 0 && sleepFor > d.cfg.GitHubPollInterval {
+				// Re-evaluate long adaptive waits (e.g. 15m idle) at the base
+				// cadence (e.g. 60s) while preserving waitStart so ordinary
+				// query activity reactivates an idle repo promptly without
+				// waiting the full idle timer.
+				sleepFor = d.cfg.GitHubPollInterval
+			}
+			timer := time.NewTimer(sleepFor)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+				interval = d.effectiveGitHubPollInterval()
+				if interval <= 0 {
+					return
+				}
+			case <-d.ghPollWakeCh:
+				timer.Stop()
+				interval = d.effectiveGitHubPollInterval()
+				if interval <= 0 {
+					return
+				}
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		d.runGitHubPollTick(ctx)
 	}
 }
 

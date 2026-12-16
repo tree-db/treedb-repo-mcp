@@ -1484,6 +1484,40 @@ func forEachDoc(col *collections.Collection, fn func(id, doc []byte) error) erro
 	return err
 }
 
+// RepoLastUsedAt returns the latest recorded UTC usage timestamp for repo
+// (checking canonical name and registered aliases) via O(1) point lookups.
+func (c *ControlStore) RepoLastUsedAt(repo string) time.Time {
+	if c == nil {
+		return time.Time{}
+	}
+	keys := c.repoMatchKeys(repo)
+	if len(keys) == 0 {
+		return time.Time{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return time.Time{}
+	}
+	c.usageMu.RLock()
+	defer c.usageMu.RUnlock()
+	var latest int64
+	for _, key := range keys {
+		raw, err := doccodec.GetJSON(c.usageCol, []byte(key))
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		var u RepoUsage
+		if DecodeRepoUsage(raw, &u) == nil && u.LastUsedAt > latest {
+			latest = u.LastUsedAt
+		}
+	}
+	if latest <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(latest, 0).UTC()
+}
+
 // RepoUsageMap returns all persisted repo usage records keyed by canonical lowercase
 // repo name, merging legacy alias rows into canonical repo totals.
 func (c *ControlStore) RepoUsageMap() map[string]RepoUsage {

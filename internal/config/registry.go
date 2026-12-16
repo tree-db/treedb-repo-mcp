@@ -273,13 +273,14 @@ type RepoEntry struct {
 
 // NamedRepoConfig pairs a canonical registry repo name with its resolved Config.
 type NamedRepoConfig struct {
-	Name        string
-	Aliases     []string `json:"aliases,omitempty"`
-	Config      Config
-	Pinned      bool
-	AutoManaged bool
-	AddedAt     time.Time
-	AddedBy     string
+	Name                       string
+	Aliases                    []string `json:"aliases,omitempty"`
+	Config                     Config
+	Pinned                     bool
+	AutoManaged                bool
+	GitHubPollIntervalExplicit bool
+	AddedAt                    time.Time
+	AddedBy                    string
 }
 
 // DefaultRegistryPath returns the default ~/.config/treedb-mcp/repos.toml path.
@@ -756,13 +757,14 @@ func ResolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry) (NamedRepoConfi
 	}
 	cfg.Aliases = normalizeRepoAliases(cfgRawAliases, cfg.GitHubRepo)
 	return NamedRepoConfig{
-		Name:        name,
-		Aliases:     aliases,
-		Config:      cfg,
-		Pinned:      entry.Pinned,
-		AutoManaged: entry.AutoManaged,
-		AddedAt:     addedAt,
-		AddedBy:     strings.TrimSpace(entry.AddedBy),
+		Name:                       name,
+		Aliases:                    aliases,
+		Config:                     cfg,
+		Pinned:                     entry.Pinned,
+		AutoManaged:                entry.AutoManaged,
+		GitHubPollIntervalExplicit: strings.TrimSpace(entry.RepoSettings.GitHubPollInterval) != "",
+		AddedAt:                    addedAt,
+		AddedBy:                    strings.TrimSpace(entry.AddedBy),
 	}, nil
 }
 

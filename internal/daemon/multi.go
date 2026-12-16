@@ -315,17 +315,18 @@ func combineOverallHealth(summaries []RepoSummary) string {
 
 // MountedRepo represents one isolated repository managed by a MultiDaemon.
 type MountedRepo struct {
-	Name        string
-	Aliases     []string
-	Store       *store.Store
-	Daemon      *Daemon
-	Engine      *search.Engine
-	Memory      *memory.Service
-	Pinned      bool
-	AutoManaged bool
-	AddedAt     time.Time
-	AddedBy     string
-	EmbedStatus BackfillStatus
+	Name                       string
+	Aliases                    []string
+	Store                      *store.Store
+	Daemon                     *Daemon
+	Engine                     *search.Engine
+	Memory                     *memory.Service
+	Pinned                     bool
+	AutoManaged                bool
+	GitHubPollIntervalExplicit bool
+	AddedAt                    time.Time
+	AddedBy                    string
+	EmbedStatus                BackfillStatus
 
 	mu         *sync.RWMutex
 	lifeMu     sync.Mutex
@@ -548,6 +549,59 @@ type MultiDaemon struct {
 	autoReviewRunner     autoreview.Runner
 	autoReviewPoster     autoreview.Poster
 	autoReviewHydrated   map[string]autoReviewHydratedEntry
+
+	nowFn func() time.Time // optional test hook; defaults to time.Now().UTC()
+}
+
+const (
+	// Tiered minimum GitHub poll intervals for unpinned repos without an
+	// explicit per-repo github_poll_interval override. Pinned repos and
+	// explicitly overridden repos keep their configured github_poll_interval.
+	defaultUnpinnedGitHubPollMinInterval     = 5 * time.Minute
+	defaultIdleUnpinnedGitHubPollMinInterval = 15 * time.Minute
+	defaultGitHubPollIdleThreshold           = 1 * time.Hour
+)
+
+func (m *MultiDaemon) now() time.Time {
+	if m != nil && m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now().UTC()
+}
+
+// effectiveGitHubPollInterval computes the adaptive GitHub poll cadence for mr:
+//   - Pinned repos or repos with an explicit per-repo github_poll_interval keep
+//     their configured github_poll_interval (e.g. 60s).
+//   - Active unpinned repos (added or queried within defaultGitHubPollIdleThreshold)
+//     poll at max(base, 5m).
+//   - Idle unpinned repos (no activity for >= defaultGitHubPollIdleThreshold)
+//     poll at max(base, 15m).
+func (m *MultiDaemon) effectiveGitHubPollInterval(mr *MountedRepo) time.Duration {
+	if mr == nil {
+		return 0
+	}
+	base := mr.ActiveConfig().GitHubPollInterval
+	if base <= 0 {
+		return 0
+	}
+	if mr.GitHubPollIntervalExplicit || mr.IsPinned() {
+		return base
+	}
+	lastActivity := mr.AddedAt
+	if m != nil && m.control != nil {
+		if lastUsed := m.control.RepoLastUsedAt(mr.Name); lastUsed.After(lastActivity) {
+			lastActivity = lastUsed
+		}
+	}
+	minInterval := defaultUnpinnedGitHubPollMinInterval
+	now := m.now()
+	if lastActivity.IsZero() || now.Sub(lastActivity) >= defaultGitHubPollIdleThreshold {
+		minInterval = defaultIdleUnpinnedGitHubPollMinInterval
+	}
+	if base >= minInterval {
+		return base
+	}
+	return minInterval
 }
 
 type autoReviewHydratedEntry struct {
@@ -802,24 +856,28 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 	}
 	addedAt := item.AddedAt
 	if addedAt.IsZero() {
-		addedAt = time.Now().UTC()
+		addedAt = m.now()
 	}
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	mr := &MountedRepo{
-		Name:        name,
-		Aliases:     normalizeMountedAliases(item.Aliases, name),
-		Store:       st,
-		Daemon:      d,
-		Engine:      d.Engine(),
-		Memory:      d.Memory(),
-		Pinned:      item.Pinned,
-		AutoManaged: item.AutoManaged,
-		AddedAt:     addedAt,
-		AddedBy:     item.AddedBy,
-		mu:          &m.mu,
-		lifeCtx:     lifeCtx,
-		lifeCancel:  lifeCancel,
+		Name:                       name,
+		Aliases:                    normalizeMountedAliases(item.Aliases, name),
+		Store:                      st,
+		Daemon:                     d,
+		Engine:                     d.Engine(),
+		Memory:                     d.Memory(),
+		Pinned:                     item.Pinned,
+		AutoManaged:                item.AutoManaged,
+		GitHubPollIntervalExplicit: item.GitHubPollIntervalExplicit,
+		AddedAt:                    addedAt,
+		AddedBy:                    item.AddedBy,
+		mu:                         &m.mu,
+		lifeCtx:                    lifeCtx,
+		lifeCancel:                 lifeCancel,
 	}
+	d.SetGitHubPollIntervalFn(func() time.Duration {
+		return m.effectiveGitHubPollInterval(mr)
+	})
 	if !st.HasEmbedder() {
 		mr.EmbedStatus.SetState("disabled", "")
 	} else if st.NeedsEmbeddingBackfill() {
@@ -2579,6 +2637,9 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		}
 		if m.control != nil {
 			m.control.TouchRepo(existing.Name, req.AddedBy, "register_repo")
+			if existing.Daemon != nil {
+				existing.Daemon.NotifyGitHubPollScheduleChanged()
+			}
 		}
 		if req.Pinned && !existing.IsPinned() {
 			_ = m.SetRepoPinned(existing.Name, true)
@@ -2879,8 +2940,12 @@ func (m *MultiDaemon) SetRepoPinned(name string, pinned bool) error {
 		return err
 	}
 	m.mu.Lock()
+	changed := mr.Pinned != pinned
 	mr.Pinned = pinned
 	m.mu.Unlock()
+	if changed && mr.Daemon != nil {
+		mr.Daemon.NotifyGitHubPollScheduleChanged()
+	}
 	m.invalidateStatusCache()
 
 	cfg := mr.ActiveConfig()

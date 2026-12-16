@@ -597,6 +597,22 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 			}
 			stats.CommentsFetched += len(it.Comments)
 		}
+		var latestPRFP string
+		if !latestPR.IsZero() {
+			cutoff := latestPR.Add(-time.Second)
+			var fps []string
+			for _, it := range items {
+				if it.Kind == "pr" && !it.UpdatedAt.IsZero() && !it.UpdatedAt.Before(cutoff) {
+					if fp := prItemProbeFingerprint(it); fp != "" {
+						fps = append(fps, fp)
+					}
+				}
+			}
+			if len(fps) > 0 {
+				sort.Strings(fps)
+				latestPRFP = strings.Join(fps, "\n")
+			}
+		}
 		_, _, oversized, err := indexGitHubItemsDetailed(ctx, st, items, useEmbeddings)
 		stats.OversizedEmbedTexts += oversized
 		if err != nil {
@@ -617,6 +633,7 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 			CommentsCount:          stats.CommentsFetched,
 			LastIssueAt:            latestIssue,
 			LastPRAt:               latestPR,
+			LastPRProbeFingerprint: latestPRFP,
 			SyncedAt:               time.Now().UTC(),
 			BotConfigFingerprint:   wantBotFP,
 			ChunkConfigFingerprint: wantChunkFP,
@@ -658,8 +675,11 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 		}
 	}
 
-	sinceIssue := prev.LastIssueAt
-	sincePR := prev.LastPRAt
+	rawSinceIssue := prev.LastIssueAt
+	rawSincePR := prev.LastPRAt
+	sinceIssue := effectiveIncrementalSince(rawSinceIssue, prev.LastIssueObservedAt)
+	sincePR := effectiveIncrementalSince(rawSincePR, prev.LastPRObservedAt)
+	expectedPRFP := prev.LastPRProbeFingerprint
 	oversizedTotal := 0
 	if fullReindexNeeded {
 		cached, cacheErr := LoadGitHubCache(cfg.GitHubCacheDir())
@@ -670,8 +690,11 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 				return GitHubSyncStats{}, fmt.Errorf("re-index cached github items: %w", err)
 			}
 		} else {
+			rawSinceIssue = time.Time{}
+			rawSincePR = time.Time{}
 			sinceIssue = time.Time{}
 			sincePR = time.Time{}
+			expectedPRFP = ""
 		}
 	}
 
@@ -688,7 +711,12 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 	newIssues := 0
 	newPRs := 0
 
-	stats, err := client.FetchUpdatedSince(ctx, wantRepo, sinceIssue, sincePR, func(batch []GitHubItem) error {
+	fetchStart := client.now().UTC()
+	stats, err := client.fetchUpdatedSinceWithHints(ctx, wantRepo, sinceIssue, sincePR, fetchWatermarkHints{
+		rawSinceIssue: rawSinceIssue,
+		rawSincePR:    rawSincePR,
+		expectedPRFP:  expectedPRFP,
+	}, func(batch []GitHubItem) error {
 		toCache := make([]GitHubItem, 0, len(batch))
 		toIndex := make([]GitHubItem, 0, len(batch))
 		snapshots := lookupGHItemSnapshotsBatch(st, batch)
@@ -765,6 +793,20 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 	if stats.LatestPRAt.After(latestPR) {
 		latestPR = stats.LatestPRAt
 	}
+	lastIssueObservedAt := prev.LastIssueObservedAt
+	if stats.IssuesPageFetched {
+		lastIssueObservedAt = fetchStart
+	}
+	lastPRObservedAt := prev.LastPRObservedAt
+	if stats.PRsPageFetched {
+		lastPRObservedAt = fetchStart
+	}
+	lastPRFP := prev.LastPRProbeFingerprint
+	if stats.LatestPRProbeFingerprint != "" {
+		lastPRFP = stats.LatestPRProbeFingerprint
+	} else if stats.PRsPageFetched && latestPR.IsZero() {
+		lastPRFP = ""
+	}
 	if useEmbeddings {
 		if err := st.RebuildVectorIndexesContext(ctx, st.GHItems, st.GHComments); err != nil {
 			return stats, err
@@ -777,7 +819,10 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 		CommentsCount:          prev.CommentsCount,
 		LastIssueAt:            latestIssue,
 		LastPRAt:               latestPR,
-		SyncedAt:               time.Now().UTC(),
+		LastIssueObservedAt:    lastIssueObservedAt,
+		LastPRObservedAt:       lastPRObservedAt,
+		LastPRProbeFingerprint: lastPRFP,
+		SyncedAt:               client.now().UTC(),
 		BotConfigFingerprint:   wantBotFP,
 		ChunkConfigFingerprint: wantChunkFP,
 	}
@@ -812,6 +857,22 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 		return stats, fmt.Errorf("save github sync state: %w", err)
 	}
 	return stats, nil
+}
+
+const githubWatermarkSettleMargin = 30 * time.Second
+
+func effectiveIncrementalSince(lastItemAt, lastObservedAt time.Time) time.Time {
+	if lastItemAt.IsZero() {
+		return time.Time{}
+	}
+	if !lastObservedAt.IsZero() && lastObservedAt.Sub(lastItemAt) >= githubWatermarkSettleMargin {
+		// Once a page fetch started well after the lastItemAt 1-second timestamp
+		// closed, advance by +2s so FetchUpdatedSince's -1s tolerance yields an
+		// exact cutoff of lastItemAt + 1s (skipping unchanged repos via the
+		// 1-point probe while catching any update at the next GitHub timestamp).
+		return lastItemAt.Add(2 * time.Second)
+	}
+	return lastItemAt
 }
 
 func matchesGitHubRepoAlias(prevRepo string, aliases []string) bool {
