@@ -1577,7 +1577,8 @@ func execDBCompact(args []string, stdout, stderr io.Writer) error {
 
 	start := time.Now()
 	if err := func() error {
-		ctx := context.Background()
+		ctx, stop := signalContext()
+		defer stop()
 		profile := detectPersistedProfile(srcDir)
 		backend, cleanup, openErr := openTreeDBRWWithKeyRing(srcDir, profile, keyRing)
 		if openErr != nil {
