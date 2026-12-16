@@ -626,6 +626,7 @@ func buildMigrationRWOptions(profile treedb.Profile, dbDir string) treedb.Option
 	opts.BackgroundCheckpointInterval = -1
 	opts.BackgroundCheckpointIdleDuration = -1
 	opts.BackgroundIndexVacuumInterval = -1
+	opts.BackgroundStorageCompactionInterval = -1
 	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 	opts.LeafPageReadCacheEntries = 8192
 	opts.ValueLog.GroupedFrameCacheEntries = 512

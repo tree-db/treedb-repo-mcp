@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	treedb "treedb.dev"
 	"treedb.dev/collections"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
@@ -1045,5 +1046,18 @@ func TestDBCompact_EncryptedAtRest(t *testing.T) {
 	errBuf.Reset()
 	if err := execDBCompact([]string{"--db", plainDir, "--json"}, &out, &errBuf); err != nil {
 		t.Fatalf("execDBCompact plaintext with inherited TREEDB_ENCRYPT_* env failed: %v (stderr=%s)", err, errBuf.String())
+	}
+}
+
+func TestBuildMigrationRWOptions_DisablesBackgroundStorageCompaction(t *testing.T) {
+	opts := buildMigrationRWOptions(treedb.ProfileDurable, t.TempDir())
+	if opts.BackgroundStorageCompactionInterval >= 0 {
+		t.Fatalf("BackgroundStorageCompactionInterval=%v want < 0 so offline db compact never races bgStorageMaintainWorker", opts.BackgroundStorageCompactionInterval)
+	}
+	if opts.BackgroundCheckpointInterval >= 0 {
+		t.Fatalf("BackgroundCheckpointInterval=%v want < 0", opts.BackgroundCheckpointInterval)
+	}
+	if opts.BackgroundIndexVacuumInterval >= 0 {
+		t.Fatalf("BackgroundIndexVacuumInterval=%v want < 0", opts.BackgroundIndexVacuumInterval)
 	}
 }
