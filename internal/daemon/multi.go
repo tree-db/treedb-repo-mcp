@@ -3125,6 +3125,13 @@ func (m *MultiDaemon) MultiStatusCached(maxAge time.Duration) MultiStatusReport 
 			return entry.report
 		}
 		if m.statusRefreshRunning.CompareAndSwap(false, true) {
+			// Re-check statusCache after winning the CAS: an in-flight SWR
+			// refresh may have stored a fresh entry and cleared
+			// statusRefreshRunning between our initial Load() and CAS().
+			if latest := m.statusCache.Load(); latest != nil && latest.gen == m.statusCacheGen.Load() && time.Since(latest.cachedAt) <= maxAge {
+				m.statusRefreshRunning.Store(false)
+				return latest.report
+			}
 			m.statusRefreshMu.Lock()
 			if m.statusClosed {
 				m.statusRefreshRunning.Store(false)

@@ -654,6 +654,80 @@ func TestMultiStatusCached_StaleWhileRevalidate(t *testing.T) {
 	t.Fatalf("cache did not update after SWR refresh completed (calls=%d)", calls.Load())
 }
 
+func TestMultiStatusCached_StaleWhileRevalidate_NoSpuriousDuplicateRefresh(t *testing.T) {
+	for iter := 0; iter < 25; iter++ {
+		var calls atomic.Int64
+		refreshStarted := make(chan struct{})
+		releaseRefresh := make(chan struct{})
+
+		md := &MultiDaemon{
+			multiStatusFn: func() MultiStatusReport {
+				n := int(calls.Add(1))
+				if n == 2 {
+					close(refreshStarted)
+					<-releaseRefresh
+				}
+				return MultiStatusReport{
+					MultiRepo:     true,
+					RepoCount:     n,
+					OverallHealth: "green",
+				}
+			},
+		}
+
+		if r := md.MultiStatusCached(5 * time.Second); r.RepoCount != 1 {
+			t.Fatalf("iter %d: initial repo_count=%d, want 1", iter, r.RepoCount)
+		}
+		cur := md.statusCache.Load()
+		md.statusCache.Store(&multiStatusCacheEntry{
+			report:   cur.report,
+			cachedAt: time.Now().Add(-10 * time.Second),
+			gen:      cur.gen,
+		})
+
+		_ = md.MultiStatusCached(5 * time.Second)
+		<-refreshStarted
+
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						_ = md.MultiStatusCached(5 * time.Second)
+					}
+				}
+			}()
+		}
+
+		close(releaseRefresh)
+		deadline := time.Now().Add(2 * time.Second)
+		updated := false
+		for time.Now().Before(deadline) {
+			if r := md.MultiStatusCached(5 * time.Second); r.RepoCount == 2 {
+				updated = true
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(stop)
+		wg.Wait()
+		md.statusRefreshWg.Wait()
+
+		if !updated {
+			t.Fatalf("iter %d: cache did not update to RepoCount=2 (calls=%d)", iter, calls.Load())
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("iter %d: spurious duplicate SWR refresh launched: calls=%d, want 2", iter, got)
+		}
+	}
+}
+
 func TestMultiStatusCached_InvalidateDropsInFlightRefresh(t *testing.T) {
 	var calls atomic.Int64
 	refreshStarted := make(chan struct{})
