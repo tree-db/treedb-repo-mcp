@@ -16,8 +16,10 @@ func (x graphAcceptedPublicationForTest) Unwrap() error                 { return
 func (graphAcceptedPublicationForTest) CommitPublicationAccepted() bool { return true }
 
 func TestNativeGraphReadConflict(t *testing.T) {
-	// db.finalizeCommitLocked wraps this private sentinel with the two roots.
+	// db.finalizeCommitLocked may either wrap a private sentinel or format
+	// "durable-root candidate base changed: base=X current=Y" directly.
 	stale := fmt.Errorf("%w: base=47 current=48", errors.New("durable-root candidate base changed"))
+	staleDirect := errors.New("durable-root candidate base changed: base=70 current=71")
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -25,10 +27,13 @@ func TestNativeGraphReadConflict(t *testing.T) {
 	}{
 		{"stale root", stale, true},
 		{"wrapped stale root", fmt.Errorf("open read cut: %w", stale), true},
+		{"direct stale root", staleDirect, true},
+		{"wrapped direct stale root", fmt.Errorf("scan native code graph reverse edges: %w", staleDirect), true},
 		{"ordered group", errors.New("concurrent modification detected during ordered root group publish"), true},
 		{"typed conflict", backenddb.ErrConcurrentModification, true},
 		{"wrapped collection conflict", fmt.Errorf("scan: %w", collections.ErrConcurrentMutation), true},
 		{"accepted stale flush", graphAcceptedPublicationForTest{stale}, false},
+		{"accepted direct stale flush", graphAcceptedPublicationForTest{staleDirect}, false},
 		{"ambiguous", errors.Join(collections.ErrCommitAmbiguous, stale), false},
 		{"media failure", errors.Join(stale, io.ErrUnexpectedEOF), false},
 		{"unrelated", errors.New("metadata read failed"), false},

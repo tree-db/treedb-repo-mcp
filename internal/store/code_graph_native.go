@@ -956,10 +956,14 @@ func isTransientNativeScanErr(err error) bool {
 		if errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, collections.ErrConcurrentMutation) {
 			return true
 		}
-		// These three leaf errors are private in the pinned TreeDB API.
-		switch err.Error() {
-		case "durable-root candidate base changed", "concurrent modification detected during ordered root publish",
-			"concurrent modification detected during ordered root group publish":
+		// These three leaf errors are private in the pinned TreeDB API;
+		// durable-root candidate base conflicts may also be formatted directly
+		// with ": base=X current=Y" without wrapping a bare sentinel.
+		msg := err.Error()
+		if msg == "durable-root candidate base changed" ||
+			strings.HasPrefix(msg, "durable-root candidate base changed:") ||
+			msg == "concurrent modification detected during ordered root publish" ||
+			msg == "concurrent modification detected during ordered root group publish" {
 			return true
 		}
 		break
@@ -1381,7 +1385,7 @@ func (s *Store) discoverNextCalleeBatchLocked(cursor []byte, limit int) ([]strin
 		var nextCalleeEsc []byte
 		var found bool
 		var scanErr error
-		for attempt := 0; attempt < 4; attempt++ {
+		for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
 			nextCalleeEsc = nil
 			found = false
 			_, scanErr = s.CodeGraphAdj.ScanDocumentsAfterFunc(cur, 1, func(rec collections.DocumentRecord) (bool, error) {
@@ -1399,7 +1403,8 @@ func (s *Store) discoverNextCalleeBatchLocked(cursor []byte, limit int) ([]strin
 				found = true
 				return false, nil
 			})
-			if scanErr != nil && !found && isTransientNativeScanErr(scanErr) && attempt < 3 {
+			if scanErr != nil && !found && isTransientNativeScanErr(scanErr) && attempt+1 < maxNativeReadRetryAttempts {
+				time.Sleep(nativeReadRetryBackoff(attempt))
 				continue
 			}
 			break
