@@ -17,7 +17,7 @@ import (
 
 	"github.com/tree-db/compress/zstd"
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // FetchRemoteRangeOptions configures opening a release pack over HTTP Range

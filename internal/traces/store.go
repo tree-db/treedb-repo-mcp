@@ -17,7 +17,7 @@ import (
 	"github.com/buger/jsonparser"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
@@ -1036,7 +1036,8 @@ func (s *TraceStore) InspectStorageHygiene(ctx context.Context) store.StorageHyg
 	snap.BGCompactStats = store.ExtractBGCompactStats(s.backend)
 
 	plan, err := s.manager.CompactStoragePlan(ctx, collections.CompactStorageOptions{
-		Mode: backenddb.CompactStorageExhaustive,
+		Mode:                    backenddb.CompactStorageExhaustive,
+		AllowStaleAuditSnapshot: true,
 	})
 	if err != nil {
 		snap.CompactPlanError = err.Error()

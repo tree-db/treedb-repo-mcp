@@ -1099,3 +1099,42 @@ func TestFetchIntoDirRejectsOpenDestinationStore(t *testing.T) {
 	}
 	assertPackSearchable(t, intoDir, "snissn/openlock", "v2.0.0", "OpenLockV2")
 }
+
+func TestValidateGenerationDir_FormatJSONRebindSizeChange(t *testing.T) {
+	ctx := context.Background()
+	cacheDir := filepath.Join(t.TempDir(), "pack-cache")
+	gh := newMockGitHubReleaseServer(t)
+	pack := buildPhysicalPackFixture(t, "snissn/fmtjson", "v1.0.0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "FmtJSONSentinel", "")
+	gh.setRelease("snissn/fmtjson", "v1.0.0", &mockReleaseAsset{pack: pack, etag: `"f1"`})
+
+	res, err := releasepack.Fetch(ctx, releasepack.FetchOptions{
+		Spec:       "snissn/fmtjson@v1.0.0",
+		CacheDir:   cacheDir,
+		APIBaseURL: gh.srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Fetch #1: %v", err)
+	}
+
+	fmtPath := filepath.Join(res.PackDir, "treedb", "format.json")
+	orig, err := os.ReadFile(fmtPath)
+	if err != nil {
+		t.Fatalf("read format.json: %v", err)
+	}
+	// Simulate store_id decimal width changing by 2 bytes while remaining valid JSON.
+	padded := append(append([]byte(nil), orig...), ' ', ' ')
+	if err := os.WriteFile(fmtPath, padded, 0o644); err != nil {
+		t.Fatalf("write padded format.json: %v", err)
+	}
+	if _, err := releasepack.ValidateGenerationDir(res.PackDir, res.ArchiveSHA256); err != nil {
+		t.Fatalf("ValidateGenerationDir rejected valid size-shifted format.json: %v", err)
+	}
+
+	// Corrupt/truncated format.json must still fail validation.
+	if err := os.WriteFile(fmtPath, orig[:len(orig)/2], 0o644); err != nil {
+		t.Fatalf("write truncated format.json: %v", err)
+	}
+	if _, err := releasepack.ValidateGenerationDir(res.PackDir, res.ArchiveSHA256); err == nil {
+		t.Fatalf("ValidateGenerationDir accepted truncated invalid format.json")
+	}
+}

@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // Attribution: The precomputed depth-1/2/3 incoming reachability tier design

@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
@@ -494,7 +494,8 @@ func (c *ControlStore) InspectStorageHygiene(ctx context.Context) DBStorageHygie
 	}
 	if !c.closed && c.manager != nil && ctx.Err() == nil {
 		plan, err := c.manager.CompactStoragePlan(ctx, collections.CompactStorageOptions{
-			Mode: backenddb.CompactStorageExhaustive,
+			Mode:                    backenddb.CompactStorageExhaustive,
+			AllowStaleAuditSnapshot: true,
 		})
 		if err != nil {
 			out.Errors = append(out.Errors, "compact_storage_plan: "+err.Error())

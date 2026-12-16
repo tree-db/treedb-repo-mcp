@@ -22,7 +22,7 @@ import (
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/collections/embedding"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
@@ -2914,7 +2914,8 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 
 	if ctx.Err() == nil {
 		plan, err := s.manager.CompactStoragePlan(ctx, collections.CompactStorageOptions{
-			Mode: backenddb.CompactStorageExhaustive,
+			Mode:                    backenddb.CompactStorageExhaustive,
+			AllowStaleAuditSnapshot: true,
 		})
 		if err != nil {
 			snap.CompactPlanError = err.Error()

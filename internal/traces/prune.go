@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
@@ -441,6 +441,7 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 
 	opts := collections.CompactStorageOptions{
 		Mode:                                backenddb.CompactStorageFull,
+		AllowStaleAuditSnapshot:             true,
 		LeafPackForce:                       false,
 		LeafPackMinExpectedReclaimBytes:     256 << 10,
 		LeafPackMinExpectedReclaimRatioPPM:  250_000,

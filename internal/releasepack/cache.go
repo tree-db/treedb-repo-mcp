@@ -392,6 +392,17 @@ func ValidateGenerationDir(genDir, expectedArchiveSHA string) (Manifest, error) 
 			if stat.Size() <= 0 || stat.Size() < mf.Bytes {
 				return Manifest{}, fmt.Errorf("releasepack: installed file %q truncated (got %d, want >= %d)", mf.Path, stat.Size(), mf.Bytes)
 			}
+		} else if mf.Path == "treedb/format.json" {
+			// RebindDurableRootSnapshotLayoutWithContextV1 rewrites store_id in
+			// format.json after extraction, which may change its JSON byte length
+			// by a few bytes depending on the decimal width of the new uint64.
+			if stat.Size() <= 0 || stat.Size() > 1<<20 {
+				return Manifest{}, fmt.Errorf("releasepack: installed file %q has invalid size %d", mf.Path, stat.Size())
+			}
+			raw, readErr := os.ReadFile(fp)
+			if readErr != nil || !jsoncodec.Valid(raw) {
+				return Manifest{}, fmt.Errorf("releasepack: installed file %q is not valid JSON", mf.Path)
+			}
 		} else if stat.Size() != mf.Bytes {
 			return Manifest{}, fmt.Errorf("releasepack: installed file %q size mismatch (got %d, want %d)", mf.Path, stat.Size(), mf.Bytes)
 		}

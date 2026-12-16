@@ -17,7 +17,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
@@ -926,6 +926,7 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 	// checkpoint leaf slack (4-28 KiB) does not cause repeat compactions.
 	opts := collections.CompactStorageOptions{
 		Mode:                                backenddb.CompactStorageFull,
+		AllowStaleAuditSnapshot:             true,
 		LeafPackForce:                       false,
 		LeafPackMinExpectedReclaimBytes:     256 << 10,
 		LeafPackMinExpectedReclaimRatioPPM:  250_000,

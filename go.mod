@@ -9,10 +9,10 @@ require (
 	github.com/odvcencio/gotreesitter v0.58.0
 	github.com/tree-db/compress v1.20.5-treedb.1
 	github.com/yuin/goldmark v1.7.13
-	github.com/zeebo/xxh3 v1.1.1-0.20261202184556-c6fdb4dbc380
+	github.com/zeebo/xxh3 v1.2.0
 	golang.org/x/sys v0.48.0
 	gopkg.in/yaml.v3 v3.0.1
-	treedb.dev v0.1.0
+	treedb.dev v0.1.3-0.20261216012914-b31ad87feee1
 )
 
 require (
@@ -33,7 +33,7 @@ require (
 	github.com/tidwall/pretty v1.2.0 // indirect
 	github.com/tphakala/simd v1.0.22 // indirect
 	github.com/tree-db/go-crc32-asm v0.1.0 // indirect
-	github.com/tree-db/minlz v0.1.1 // indirect
+	github.com/tree-db/minlz v0.2.0 // indirect
 	github.com/twpayne/go-geom v1.6.1 // indirect
 	go.mongodb.org/mongo-driver/v2 v2.6.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
