@@ -2210,7 +2210,7 @@ func TestManager_StaleReconcileCAS_LiveRunningSkipsGitHub_ShortTimeoutLease_AndF
 	})
 
 	// (c) Very short Timeout="10ms" uses compatible claim lease (>= 150ms) so live
-	// 40ms setup is NOT falsely marked StaleReclaimed at 30ms.
+	// setup is NOT falsely marked StaleReclaimed at +35ms (> 2*10ms, < 2*150ms).
 	t.Run("ShortRunnerTimeoutUsesCompatibleClaimLease", func(t *testing.T) {
 		fx := newTestGitFixture(t, 77)
 		store, err := Open(t.TempDir())
@@ -2218,6 +2218,10 @@ func TestManager_StaleReconcileCAS_LiveRunningSkipsGitHub_ShortTimeoutLease_AndF
 			t.Fatalf("Open store: %v", err)
 		}
 		defer func() { _ = store.Close() }()
+
+		var nowNano atomic.Int64
+		nowNano.Store(time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC).UnixNano())
+		store.nowFn = func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }
 
 		setupEntered := make(chan struct{})
 		releaseSetup := make(chan struct{})
@@ -2250,7 +2254,7 @@ func TestManager_StaleReconcileCAS_LiveRunningSkipsGitHub_ShortTimeoutLease_AndF
 		}()
 
 		<-setupEntered
-		time.Sleep(35 * time.Millisecond) // > 2 * 10ms, < 2 * minClaimLeaseTimeout (300ms)
+		nowNano.Add(int64(35 * time.Millisecond)) // > 2 * 10ms, < 2 * minClaimLeaseTimeout (300ms)
 		concurrentRec, err := mgr.RunOnce(context.Background(), cand)
 		if err != nil {
 			t.Fatalf("concurrent RunOnce: %v", err)
