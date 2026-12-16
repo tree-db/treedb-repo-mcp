@@ -2913,9 +2913,14 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 	}
 
 	if ctx.Err() == nil {
+		// On large DBs (>= 64 MiB), AllowStaleAuditSnapshot prevents retry loops
+		// under continuous writes and enables TreeDB's O(1) metadata-first
+		// index-bloat fast path. On smaller DBs, run an exact plan so a small
+		// index-vacuum fast-path short-circuit cannot mask larger leaf_vlog or
+		// value_vlog debt from byte-threshold callers (e.g., idle maintenance).
 		plan, err := s.manager.CompactStoragePlan(ctx, collections.CompactStorageOptions{
 			Mode:                    backenddb.CompactStorageExhaustive,
-			AllowStaleAuditSnapshot: true,
+			AllowStaleAuditSnapshot: snap.TotalBytes >= 64<<20,
 		})
 		if err != nil {
 			snap.CompactPlanError = err.Error()
