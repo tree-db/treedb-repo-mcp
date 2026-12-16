@@ -8,6 +8,7 @@ export interface GitWorkspaceContext {
   headSha: string;
   isDirty: boolean;
   repoSlug?: string;
+  branch?: string;
 }
 
 const GIT_TIMEOUT_MS = 2000;
@@ -73,16 +74,19 @@ export async function resolveGitContext(cwd: string): Promise<GitWorkspaceContex
     return undefined;
   }
 
-  const [porcelain, originUrl] = await Promise.all([
+  const [porcelain, originUrl, rawBranch] = await Promise.all([
     runGit(repoRoot, ["status", "--porcelain", "--untracked-files=no"]),
     runGit(repoRoot, ["config", "--get", "remote.origin.url"]),
+    runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]),
   ]);
 
   const repoSlug = originUrl ? parseGitHubSlug(originUrl) : undefined;
+  const branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : undefined;
   return {
     repoRoot,
     headSha,
     isDirty: Boolean(porcelain && porcelain.length > 0),
     repoSlug,
+    branch,
   };
 }

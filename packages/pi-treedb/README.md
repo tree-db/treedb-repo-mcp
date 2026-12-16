@@ -1,13 +1,13 @@
 # @snissn/pi-treedb
 
-Pi coding-agent extension for **[`treedb-repo-mcp`](https://github.com/snissn/treedb-repo-mcp)** — commit-pinned local code search, pure-Go AST symbol lookup, GitHub issue/PR search, code-linked persistent agent memory with automatic git drift warnings, and OpenTelemetry span instrumentation.
+Pi 1.9.0+ native-MCP + live SSE coordination companion for **[`treedb-repo-mcp`](https://github.com/tree-db/treedb-repo-mcp)** — zero split-brain `mcp.json` reuse, hybrid `codemode` + direct tool exposure across all 34+ `mcp__treedb__*` tools, automatic `HEAD` commit-pinning & coordination-identity middleware, zero-token live SSE push steering/follow-up delivery, prompt-cache-safe first-turn `memory_pack`, OpenTelemetry span instrumentation, and all 5 official TreeDB skills bundled.
 
 ## Prerequisites
 
 Install the static `treedb-repo-mcp` binary (Linux/macOS, `amd64`/`arm64`):
 
 ```sh
-curl -fsSL https://treedb.dev/install.sh | sh
+curl -fsSL https://treedb.ai/install.sh | sh
 ```
 
 ## Install in Pi
@@ -22,31 +22,49 @@ Or test locally from a checkout of this repository:
 pi -e ./packages/pi-treedb
 ```
 
-## Features
+## What's New in v0.3.0
 
-- **Automatic `HEAD` commit pinning**: Resolves `git rev-parse HEAD` in the active workspace and injects `ref` automatically on `treedb_search`, `treedb_find_symbol`, `treedb_phrase_search`, `treedb_file_context`, and `treedb_memory_recall` (fail-closed overlay verification; pass `ref: ""` or `--treedb-no-auto-ref` to opt out).
-- **Prompt-cache-safe first-turn memory recall**: Loads active project memories via `memory_recall` on the first turn of a session into a compact `<treedb_memories>` block, flags `[STALE CODE]` warnings when linked files changed since `linked_commit_sha`, keeps the block byte-identical across turns to preserve prompt caching, and refreshes automatically after `session_compact` or `/treedb-refresh`.
-- **OpenTelemetry composition (`pi-otel`-compatible)**: Emits `treedb.mcp.*` client spans via `@opentelemetry/api` with `gen_ai.tool.name`, `treedb.latency_ms`, `treedb.response_bytes`, `treedb.estimated_tokens`, `treedb.verified_commit`, `treedb.overlay_files`, and `treedb.stale_memories` whenever a global OTel `TracerProvider` (such as `pi-otel`) is active.
-- **Session telemetry & status commands**: `/treedb-stats`, `/treedb-status`, and `/treedb-refresh`.
+- **Native Pi 1.9.0 MCP integration (zero split-brain)**:
+  - Reuses an existing `"treedb"` entry in `$PI_CODING_AGENT_DIR/mcp.json` (`~/.pi/agent/mcp.json`) or trusted `.pi/mcp.json` without registering a conflicting server (notifies once via `ctx.ui.notify` if `--treedb-url` differs from `mcp.json`). In HTTP daemon mode (`mcp.json` configures `url`), the companion shares the HTTP endpoint with zero stdio child processes. In local stdio mode (`mcp.json` configures `command`), Pi runs `treedb-repo-mcp mcp` for model tool calls while the companion lazily opens at most one session-scoped stdio helper client (`treedb-repo-mcp mcp`, which multiplexes cleanly over the local Unix socket daemon so index and memory state stay unified) for first-turn `memory_pack`, presence heartbeats, and slash commands, closing it on `session_shutdown`.
+  - When `"treedb"` is not configured in `mcp.json`, auto-registers `"treedb"` via `pi.registerMcpServer("treedb", ...)` over Streamable HTTP (`--treedb-url` / `TREEDB_MCP_URL`) or resolved stdio (`--treedb-bin` / `TREEDB_MCP_BIN` / `PATH` / `~/.local/bin/treedb-repo-mcp`) using hybrid exposure (`exposure: "codemode"` with `batch_query`, `find_symbol`, `search_code`, `code_graph`, and `memory_pack` exposed `"direct"`).
+  - Removes stale manual `treedb_*` wrapper tools so the model uses the complete, drift-free 34+ `mcp__treedb__*` surface (including `review_context`, `batch_query`, `doc_graph`, `search_traces`, `get_trace`, and all 6 coordination tools).
+- **Mutable `tool_call` + `tool_result` middleware (direct AND `codemode`-nested)**:
+  - Auto-pins `ref: git.headSha` on commit-aware tools (`search`, `search_code`, `find_symbol`, `phrase_search`, `code_graph`, `get_file_context`, `memory_recall`, `memory_pack`, `review_context`, `batch_query`) when targeting the workspace repo (opt out with `ref: ""` or `--treedb-no-auto-ref`).
+  - Auto-selects the workspace `repo` in multi-repo mode and auto-links `linked_commit_sha` on `memory_retain`.
+  - Injects a deterministic, prompt-cache-safe 1-line `<treedb_session agent_id="..." session_id="..." ... />` hint on `before_agent_start`. Callers **must** pass `agent_id` and `session_id` explicitly on direct `mcp__treedb__register_turn` calls because Pi validates required JSON-schema arguments before `tool_call` runs; `tool_call` middleware retains `agent_id`/`session_id` auto-injection as defense-in-depth for optional-arg tools (`agent_activity`, `agent_message`, `agent_lease`, `compute_lease`) and `codemode` calls, plus provenance overrides (`host`, workspace `branch`/`head_sha`).
+  - Records latency, response bytes, estimated tokens, `verified_commit`, `overlay_files`, and `stale_memories` into `SessionTelemetry` and emits `pi-otel`-compatible OpenTelemetry spans (`INSTRUMENTATION_VERSION = "0.3.0"`).
+- **Zero-token live SSE push coordination bridge**:
+  - Subscribes via `fetch` SSE to `<httpBase>/api/messages/stream?agent_id=<id>&session_id=<sid>&deliver_unread=false` (omitting `transport` so `treedb-repo-mcp` marks the session as an active `"sse"` watcher and suppresses `[WATCHER OFFLINE]` nudges).
+  - Reconnects with exponential backoff (`1s..30s`), `after_id` / `Last-Event-ID` cursor catch-up, bounded LRU deduplication, and self-echo filtering.
+  - Injects incoming messages via `pi.sendMessage({ customType: "treedb-push", ... }, { triggerTurn: true, deliverAs })` — routing urgent alerts, `treedb-compute-scheduler` 60s lease offers, and 20m lease check-ins as `"steer"`, and normal peer messages as `"followUp"`.
+- **Prompt-cache-safe `memory_pack` + real session presence**:
+  - Prefers `memory_pack` (falling back to `memory_recall`) on the first turn, keeping `<treedb_memories>` byte-identical across turns until `session_compact` or `/treedb-refresh`.
+  - Emits lifecycle presence (`online` / `working` / `idle` / `offline`) with `client: "pi"`, real `session_id`, `repo`, and `branch` on `session_start`, `before_agent_start`, `agent_end`, and `session_shutdown` (omitting `summary` so task summaries from `register_turn` are preserved).
+- **5 bundled official TreeDB skills**:
+  - `treedb-repo-mcp-search` (with Pi `codemode` usage tip)
+  - `treedb-agent-memory`
+  - `treedb-code-review`
+  - `treedb-doc-corpus`
+  - `treedb-dependency-search`
 
 ## Configuration
 
 | Flag | Environment Variable | Purpose |
 | --- | --- | --- |
-| `--treedb-url` | `TREEDB_MCP_URL` | Connect to a shared Streamable HTTP daemon (e.g. `http://127.0.0.1:7337/mcp`) |
+| `--treedb-url` | `TREEDB_MCP_URL` | Streamable HTTP URL for `treedb-repo-mcp` (e.g. `http://127.0.0.1:7337/mcp`) |
 | `--treedb-config` | `TREEDB_MCP_CONFIG` | Multi-repo `repos.toml` path (auto-detected at `~/.config/treedb-mcp/repos.toml` if present) |
 | `--treedb-bin` | `TREEDB_MCP_BIN` | Explicit path to `treedb-repo-mcp` binary |
 | *(none)* | `TREEDB_MCP_REPO` | Default target repo name in multi-repo mode |
+| *(none)* | `TREEDB_AGENT_ID` | Override persistent coordination `agent_id` (default `pi-<repo>-<sid8>`) |
 | `--treedb-no-auto-ref` | `TREEDB_PI_AUTO_PIN_REF=0` | Disable automatic `HEAD` commit pinning |
-| `--treedb-no-auto-memory` | `TREEDB_PI_AUTO_MEMORY=0` | Disable automatic first-turn `<treedb_memories>` recall |
+| `--treedb-no-auto-memory` | `TREEDB_PI_AUTO_MEMORY=0` | Disable automatic first-turn `memory_pack` recall |
+| `--treedb-no-push` | `TREEDB_PI_PUSH=0` | Disable the live zero-token SSE push coordination bridge |
+| *(none)* | `TREEDB_PI_AUTO_PRESENCE=0` | Disable automatic `agent_activity` presence heartbeats |
 
-## Registered Tools
+## Slash Commands
 
-- `treedb_search` — Unified BM25F/hybrid search across code, docs, and GitHub issues/PRs (defaults to compact `passage` mode)
-- `treedb_find_symbol` — Pure-Go AST symbol-definition lookup (`defs_only: true` by default)
-- `treedb_phrase_search` — Native Block-Max WAND exact phrase and proximity (`slop`) search
-- `treedb_file_context` — Targeted commit-pinned line-range or chunk reader
-- `treedb_memory_recall` — Code-linked memory recall with automatic git drift warnings
-- `treedb_memory_retain` — Persist code-linked memories (with fail-closed secret scanning and `supersedes_id` versioning)
-- `treedb_memory_invalidate` — Soft-invalidate outdated memories
-- `treedb_status` — Inspect repo commit lag, watcher health, and TreeDB storage stats
+- `/treedb-stats` — Show local TreeDB MCP latency (`p50`/`p95`), commit-pinning, token estimates, and SSE push bridge counters.
+- `/treedb-status [repo]` — Inspect resolved MCP transport source, identity, push bridge state, and live `treedb-repo-mcp` index freshness.
+- `/treedb-inbox [all]` — Inspect unread (or all) TreeDB coordination inbox messages for this Pi session.
+- `/treedb-peers [repo]` — List active peer agents and open leases across the TreeDB coordination plane.
+- `/treedb-refresh` — Clear cached `memory_pack` and mounted repo metadata so fresh context reloads on the next turn.

@@ -1,7 +1,7 @@
 import { SpanKind, SpanStatusCode, trace, type Tracer } from "@opentelemetry/api";
 
 export const INSTRUMENTATION_NAME = "@snissn/pi-treedb";
-export const INSTRUMENTATION_VERSION = "0.2.0";
+export const INSTRUMENTATION_VERSION = "0.3.0";
 
 export interface ToolCallObservation {
   piToolName: string;
@@ -10,12 +10,31 @@ export interface ToolCallObservation {
   responseBytes: number;
   estimatedTokens: number;
   autoPinnedRef: boolean;
+  codemodeNested?: boolean;
   verifiedCommit?: string;
   baseCommit?: string;
   overlayFiles?: number;
   drift?: boolean;
   staleMemories?: number;
   isError: boolean;
+}
+
+export interface CompletedToolCallInput {
+  piToolName: string;
+  mcpToolName: string;
+  latencyMs: number;
+  responseBytes: number;
+  autoPinnedRef: boolean;
+  codemodeNested?: boolean;
+  verifiedCommit?: string;
+  baseCommit?: string;
+  overlayFiles?: number;
+  drift?: boolean;
+  staleMemories?: number;
+  isError: boolean;
+  errorMessage?: string;
+  startTimeMs?: number;
+  endTimeMs?: number;
 }
 
 export interface TelemetrySummary {
@@ -158,6 +177,68 @@ export class SessionTelemetry {
         }
       },
     );
+  }
+
+  /**
+   * Records metrics and emits a `pi-otel`-compatible OpenTelemetry span for a
+   * native Pi `mcp__treedb__*` tool call observed via `tool_call` + `tool_result`.
+   */
+  recordCompletedToolCall(input: CompletedToolCallInput): void {
+    const tracer = this.getTracer();
+    const estTokens = estimateTokens(input.responseBytes);
+    const span = tracer.startSpan(`treedb.mcp.${input.mcpToolName}`, {
+      kind: SpanKind.CLIENT,
+      startTime: input.startTimeMs,
+      attributes: {
+        "gen_ai.tool.name": input.piToolName,
+        "treedb.mcp.tool": input.mcpToolName,
+        "treedb.auto_pinned_ref": input.autoPinnedRef,
+        "treedb.codemode_nested": Boolean(input.codemodeNested),
+      },
+    });
+    try {
+      span.setAttribute("treedb.latency_ms", Number(input.latencyMs.toFixed(2)));
+      span.setAttribute("treedb.response_bytes", input.responseBytes);
+      span.setAttribute("treedb.estimated_tokens", estTokens);
+      span.setAttribute("treedb.error", input.isError);
+      if (input.verifiedCommit) {
+        span.setAttribute("treedb.verified_commit", input.verifiedCommit);
+      }
+      if (input.baseCommit) {
+        span.setAttribute("treedb.base_commit", input.baseCommit);
+      }
+      if (typeof input.overlayFiles === "number") {
+        span.setAttribute("treedb.overlay_files", input.overlayFiles);
+      }
+      if (typeof input.drift === "boolean") {
+        span.setAttribute("treedb.drift", input.drift);
+      }
+      if (typeof input.staleMemories === "number" && input.staleMemories > 0) {
+        span.setAttribute("treedb.stale_memories", input.staleMemories);
+      }
+      span.setStatus({
+        code: input.isError ? SpanStatusCode.ERROR : SpanStatusCode.OK,
+        ...(input.isError && input.errorMessage ? { message: input.errorMessage } : {}),
+      });
+    } finally {
+      span.end(input.endTimeMs);
+    }
+
+    this.record({
+      piToolName: input.piToolName,
+      mcpToolName: input.mcpToolName,
+      latencyMs: input.latencyMs,
+      responseBytes: input.responseBytes,
+      estimatedTokens: estTokens,
+      autoPinnedRef: input.autoPinnedRef,
+      codemodeNested: input.codemodeNested,
+      verifiedCommit: input.verifiedCommit,
+      baseCommit: input.baseCommit,
+      overlayFiles: input.overlayFiles,
+      drift: input.drift,
+      staleMemories: input.staleMemories,
+      isError: input.isError,
+    });
   }
 
   record(obs: ToolCallObservation): void {

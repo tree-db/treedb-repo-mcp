@@ -1,7 +1,7 @@
 {
   "name": "@snissn/pi-treedb",
-  "version": "0.2.0",
-  "description": "Pi coding agent extension for TreeDB: commit-pinned code search, AST symbols, GitHub history, code-linked agent memory with git drift warnings, and OpenTelemetry spans.",
+  "version": "0.3.0",
+  "description": "Pi 1.9.0 native-MCP companion for treedb-repo-mcp: zero split-brain mcp.json reuse, hybrid codemode exposure, commit-pinned tool middleware, zero-token live SSE push coordination, prompt-cache-safe memory_pack, OpenTelemetry spans, and 5 bundled TreeDB skills.",
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
@@ -14,6 +14,7 @@
   "files": [
     "src",
     "dist/src",
+    "skills",
     "README.md"
   ],
   "keywords": [
@@ -21,23 +22,28 @@
     "pi-extension",
     "treedb",
     "mcp",
+    "codemode",
     "code-search",
     "ast-symbols",
     "agent-memory",
+    "multi-agent",
     "commit-pinned",
     "opentelemetry"
   ],
   "pi": {
     "extensions": [
       "./src/index.ts"
+    ],
+    "skills": [
+      "./skills"
     ]
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/tree-db/treedb-repo-mcp.git",
+    "url": "https://github.com/tree-db/treedb-repo-mcp.git",
     "directory": "packages/pi-treedb"
   },
-  "homepage": "https://treedb.dev/agents",
+  "homepage": "https://github.com/tree-db/treedb-repo-mcp",
   "bugs": {
     "url": "https://github.com/tree-db/treedb-repo-mcp/issues"
   },
@@ -58,13 +64,11 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "typebox": "*"
+    "@earendil-works/pi-coding-agent": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "^1.7.0",
+    "@earendil-works/pi-coding-agent": "^1.9.0",
     "@types/node": "^22.15.0",
-    "typebox": "^1.3.27",
     "typescript": "^5.8.3"
   }
 }
