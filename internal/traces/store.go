@@ -1040,15 +1040,13 @@ func (s *TraceStore) InspectStorageHygiene(ctx context.Context) store.StorageHyg
 	}
 	snap.BGCompactStats = store.ExtractBGCompactStats(s.backend)
 
-	plan, err := s.manager.CompactStoragePlan(ctx, collections.CompactStorageOptions{
-		Mode:                    backenddb.CompactStorageExhaustive,
-		AllowStaleAuditSnapshot: true,
-	})
+	plan, err := s.manager.CompactStoragePlan(ctx, store.CompactStoragePlanOptionsForHygiene(snap.TotalBytes))
 	if err != nil {
 		snap.CompactPlanError = err.Error()
 	} else {
 		snap.HasCompactPlan = true
 		snap.HasCompactDebt = plan.HasDebt()
+		snap.CompactPlanMetadataFastPath = plan.Storage.Audit.MetadataFastPath
 		snap.LeafPackUnsupported = s.leafPackUnsupported.Load()
 		snap.CompactDebt = plan.Storage.RemainingDebt
 		snap.TypedStorageDebt = plan.TypedStorage

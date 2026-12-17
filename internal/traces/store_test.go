@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
@@ -1268,5 +1269,59 @@ func TestTraceStore_ConcurrentWriteSpansCompactAndQueries_ZeroErrors(t *testing.
 	wantQueueFlushed := int64(queueWriters * batchesPerWkr * spansPerBatch)
 	if qStats.FlushedSpans != wantQueueFlushed {
 		t.Fatalf("queue FlushedSpans=%d, want %d (stats=%+v)", qStats.FlushedSpans, wantQueueFlushed, qStats)
+	}
+}
+
+func TestTraceStore_InspectStorageHygiene_MetadataOnlyOnLargeDB(t *testing.T) {
+	ctx := context.Background()
+	ts, err := traces.OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), traces.TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	now := time.Now().UTC().UnixNano()
+	if _, err := ts.WriteSpans(ctx, []traces.SpanRecord{{
+		TraceID:   "trace-hygiene-01",
+		SpanID:    "span-hygiene-01",
+		StartNs:   now,
+		InputText: "hygiene test",
+	}}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	smallSnap := ts.InspectStorageHygiene(ctx)
+	if smallSnap.CompactPlanError != "" || !smallSnap.HasCompactPlan {
+		t.Fatalf("small TraceStore.InspectStorageHygiene failed: %+v", smallSnap)
+	}
+	if smallSnap.CompactPlanMetadataFastPath {
+		t.Fatalf("expected small traces-db (< 64 MiB) to use exact plan, got MetadataFastPath=true: %+v", smallSnap)
+	}
+
+	// Sparse-pad dbDir to >= 64 MiB so InspectStorageHygiene takes TreeDB's O(1)
+	// MetadataOnly fast path.
+	padPath := filepath.Join(smallSnap.DBDir, ".test_hygiene_size_pad")
+	f, err := os.Create(padPath)
+	if err != nil {
+		t.Fatalf("create sparse pad file: %v", err)
+	}
+	if err := f.Truncate(store.HygieneMetadataOnlyThresholdBytes); err != nil {
+		_ = f.Close()
+		t.Fatalf("truncate sparse pad file: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close sparse pad file: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(padPath) })
+
+	largeSnap := ts.InspectStorageHygiene(ctx)
+	if largeSnap.TotalBytes < store.HygieneMetadataOnlyThresholdBytes {
+		t.Fatalf("expected TotalBytes >= %d, got %d", store.HygieneMetadataOnlyThresholdBytes, largeSnap.TotalBytes)
+	}
+	if largeSnap.CompactPlanError != "" || !largeSnap.HasCompactPlan {
+		t.Fatalf("large TraceStore.InspectStorageHygiene failed: %+v", largeSnap)
+	}
+	if !largeSnap.CompactPlanMetadataFastPath {
+		t.Fatalf("expected large traces-db (>= 64 MiB) to use MetadataFastPath, got %+v", largeSnap)
 	}
 }

@@ -526,3 +526,57 @@ func TestInspectStorageHygieneSnapshot_PreservesDiskUsageAndWarnsOnPlanTimeout(t
 		}
 	}
 }
+
+func TestControlStore_InspectStorageHygiene_MetadataOnlyOnLargeDB(t *testing.T) {
+	ctx := context.Background()
+	cs, err := OpenControlStore(filepath.Join(t.TempDir(), "control-db"))
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer cs.Close()
+
+	smallRep := cs.InspectStorageHygiene(ctx)
+	if !smallRep.HasCompactPlan || len(smallRep.Errors) != 0 {
+		t.Fatalf("small ControlStore.InspectStorageHygiene failed: %+v", smallRep)
+	}
+	if smallRep.CompactPlanMetadataFastPath {
+		t.Fatalf("expected small control-db (< 64 MiB) to use exact plan, got MetadataFastPath=true: %+v", smallRep)
+	}
+
+	padPath := filepath.Join(smallRep.DBDir, ".test_hygiene_size_pad")
+	f, err := os.Create(padPath)
+	if err != nil {
+		t.Fatalf("create sparse pad file: %v", err)
+	}
+	if err := f.Truncate(store.HygieneMetadataOnlyThresholdBytes); err != nil {
+		_ = f.Close()
+		t.Fatalf("truncate sparse pad file: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close sparse pad file: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(padPath) })
+
+	largeRep := cs.InspectStorageHygiene(ctx)
+	if largeRep.TotalBytes < store.HygieneMetadataOnlyThresholdBytes {
+		t.Fatalf("expected TotalBytes >= %d, got %d", store.HygieneMetadataOnlyThresholdBytes, largeRep.TotalBytes)
+	}
+	if !largeRep.HasCompactPlan || len(largeRep.Errors) != 0 {
+		t.Fatalf("large ControlStore.InspectStorageHygiene failed: %+v", largeRep)
+	}
+	if !largeRep.CompactPlanMetadataFastPath {
+		t.Fatalf("expected large control-db (>= 64 MiB) to use MetadataFastPath, got %+v", largeRep)
+	}
+
+	// Verify InspectStorageHygieneSnapshot propagates CompactPlanMetadataFastPath.
+	fromSnap := InspectStorageHygieneSnapshot(ctx, "traces-db", store.StorageHygieneSnapshot{
+		DataDir:                     largeRep.RootDir,
+		DBDir:                       largeRep.DBDir,
+		TotalBytes:                  largeRep.TotalBytes,
+		HasCompactPlan:              true,
+		CompactPlanMetadataFastPath: true,
+	})
+	if !fromSnap.CompactPlanMetadataFastPath {
+		t.Fatalf("expected InspectStorageHygieneSnapshot to preserve CompactPlanMetadataFastPath, got %+v", fromSnap)
+	}
+}

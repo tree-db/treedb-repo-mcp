@@ -2872,6 +2872,7 @@ type StorageHygieneSnapshot struct {
 	IncompleteColumnReachability int                                                `json:"incomplete_column_reachability,omitempty"`
 	HasCompactPlan               bool                                               `json:"has_compact_plan"`
 	HasCompactDebt               bool                                               `json:"has_compact_debt,omitempty"`
+	CompactPlanMetadataFastPath  bool                                               `json:"compact_plan_metadata_fast_path,omitempty"`
 	LeafPackUnsupported          bool                                               `json:"leaf_pack_unsupported,omitempty"`
 	CompactDebt                  backenddb.CompactStorageDebt                       `json:"compact_debt"`
 	TypedStorageDebt             map[string]collections.TypedStorageCompactionStats `json:"typed_storage_debt,omitempty"`
@@ -2900,6 +2901,30 @@ func ExtractBGCompactStats(backend *backenddb.DB) map[string]string {
 		}
 	}
 	return out
+}
+
+// HygieneMetadataOnlyThresholdBytes is the on-disk DB size threshold at or
+// above which InspectStorageHygiene uses TreeDB's O(1) metadata-only
+// CompactStoragePlan fast path (matching TreeDB's
+// compactStorageAutoMetadataFastPathMinTotalBytes = 64 MiB).
+const HygieneMetadataOnlyThresholdBytes int64 = 64 << 20
+
+// CompactStoragePlanOptionsForHygiene returns the CompactStorageOptions used by
+// InspectStorageHygiene for a database with the given on-disk byte size.
+//
+// On large DBs (>= 64 MiB), MetadataOnly + AllowStaleAuditSnapshot keep HTTP
+// and watchdog inspection strictly O(1) using TreeDB's warm ref-tracker, cached
+// leaf-generation live stats, and O(1) index-vacuum metadata without multi-GiB
+// index walks or leaf_vlog decrypt scans. On smaller DBs (< 64 MiB), it runs an
+// exact plan so small-DB unit/soak tests and byte-threshold callers retain full
+// reachability checks.
+func CompactStoragePlanOptionsForHygiene(totalBytes int64) collections.CompactStorageOptions {
+	large := totalBytes >= HygieneMetadataOnlyThresholdBytes
+	return collections.CompactStorageOptions{
+		Mode:                    backenddb.CompactStorageExhaustive,
+		AllowStaleAuditSnapshot: large,
+		MetadataOnly:            large,
+	}
 }
 
 // InspectStorageHygiene inspects on-disk footprint, dry-run ColumnAssetGC
@@ -2959,20 +2984,13 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 	}
 
 	if ctx.Err() == nil {
-		// On large DBs (>= 64 MiB), AllowStaleAuditSnapshot prevents retry loops
-		// under continuous writes and enables TreeDB's O(1) metadata-first
-		// index-bloat fast path. On smaller DBs, run an exact plan so a small
-		// index-vacuum fast-path short-circuit cannot mask larger leaf_vlog or
-		// value_vlog debt from byte-threshold callers (e.g., idle maintenance).
-		plan, err := s.manager.CompactStoragePlan(ctx, collections.CompactStorageOptions{
-			Mode:                    backenddb.CompactStorageExhaustive,
-			AllowStaleAuditSnapshot: snap.TotalBytes >= 64<<20,
-		})
+		plan, err := s.manager.CompactStoragePlan(ctx, CompactStoragePlanOptionsForHygiene(snap.TotalBytes))
 		if err != nil {
 			snap.CompactPlanError = err.Error()
 		} else {
 			snap.HasCompactPlan = true
 			snap.HasCompactDebt = plan.HasDebt()
+			snap.CompactPlanMetadataFastPath = plan.Storage.Audit.MetadataFastPath
 			snap.LeafPackUnsupported = s.leafPackUnsupported.Load()
 			snap.CompactDebt = plan.Storage.RemainingDebt
 			snap.TypedStorageDebt = plan.TypedStorage

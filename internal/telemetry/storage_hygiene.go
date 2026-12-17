@@ -354,6 +354,7 @@ type DBStorageHygiene struct {
 	UnknownColumnSegments        int                                                `json:"unknown_column_segments,omitempty"`
 	IncompleteColumnReachability int                                                `json:"incomplete_column_reachability,omitempty"`
 	HasCompactPlan               bool                                               `json:"has_compact_plan,omitempty"`
+	CompactPlanMetadataFastPath  bool                                               `json:"compact_plan_metadata_fast_path,omitempty"`
 	HasColumnAssetGC             bool                                               `json:"has_column_asset_gc,omitempty"`
 	HasLeafVlogCount             bool                                               `json:"has_leaf_vlog_count,omitempty"`
 	CompactReclaimableBytes      int64                                              `json:"compact_reclaimable_bytes"`
@@ -834,14 +835,12 @@ func (c *ControlStore) InspectStorageHygiene(ctx context.Context) DBStorageHygie
 		out.BackgroundCompaction = ParseBackgroundCompactionStats(c.backend.Stats())
 	}
 	if !c.closed && c.manager != nil && ctx.Err() == nil {
-		plan, err := c.manager.CompactStoragePlan(ctx, collections.CompactStorageOptions{
-			Mode:                    backenddb.CompactStorageExhaustive,
-			AllowStaleAuditSnapshot: true,
-		})
+		plan, err := c.manager.CompactStoragePlan(ctx, store.CompactStoragePlanOptionsForHygiene(usage.TotalBytes))
 		if err != nil {
 			out.Errors = append(out.Errors, "compact_storage_plan: "+err.Error())
 		} else {
 			out.HasCompactPlan = true
+			out.CompactPlanMetadataFastPath = plan.Storage.Audit.MetadataFastPath
 			out.LeafPackUnsupported = c.leafPackUnsupported.Load()
 			out.CompactDebt = plan.Storage.RemainingDebt
 			reclaimable := store.CompactStorageDebtBytes(plan.Storage.RemainingDebt)
@@ -925,6 +924,7 @@ func InspectStorageHygieneSnapshot(ctx context.Context, target string, snap stor
 		UnknownColumnSegments:        snap.UnknownColumnSegments,
 		IncompleteColumnReachability: snap.IncompleteColumnReachability,
 		HasCompactPlan:               snap.HasCompactPlan && snap.CompactPlanError == "",
+		CompactPlanMetadataFastPath:  snap.CompactPlanMetadataFastPath,
 		HasColumnAssetGC:             snap.ScanError == "" && snap.ColumnAssetGCError == "" && (snap.HasCompactPlan || snap.CompactPlanError != ""),
 		HasLeafVlogCount:             hasLeafVlogCnt,
 		CompactReclaimableBytes:      snap.CompactReclaimableBytes,
