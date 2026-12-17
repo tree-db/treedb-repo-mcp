@@ -493,6 +493,12 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 	if err := json.Unmarshal(rawMulti, &envMulti); err != nil {
 		t.Fatalf("unmarshal multi: %v", err)
 	}
+	for _, key := range []string{"view", "offset", "page_token", "max_bytes"} {
+		if !strings.Contains(string(rawMulti), `"`+key+`"`) {
+			t.Fatalf("review profile missing %s", key)
+		}
+	}
+	t.Logf("multi review tools/list: %d B", len(rawMulti))
 	if len(envMulti.Result.Tools) != 11 || len(rawMulti) >= 9000 {
 		t.Fatalf("expected 11 multi-repo review tools (<9000 B), got count=%d wire=%d B", len(envMulti.Result.Tools), len(rawMulti))
 	}
@@ -678,6 +684,24 @@ func helperTwo(a int) int { return a * 3 }
 	}
 	if len(rc.Memories) != 2 {
 		t.Fatalf("expected 2 enriched memories (changed engine.go + untouched caller.go), got %d: %+v", len(rc.Memories), rc.Memories)
+	}
+	// Paged calls share the same real overlay, memory enrichment and JSON decoder.
+	for view, marker := range map[string]string{
+		"outline": `"stale_memories":1`, "symbols": `"head_sig"`, "tests": "engine_test.go",
+		"callers": "caller.go", "memories": "ComputeTotal monotonicity invariant",
+	} {
+		raw, failed := callMCPToolRaw(t, srv, "review_context", map[string]any{"base_ref": baseSHA, "ref": headSHA, "view": view})
+		if failed || len(raw) > 16384 || !strings.Contains(raw, marker) || !strings.Contains(raw, headSHA) || !strings.Contains(raw, baseSHA) {
+			t.Fatalf("view %s: %s", view, raw)
+		}
+		if view == "outline" && (strings.Contains(raw, `"head_sig"`) || strings.Contains(raw, `"untouched_callers"`)) {
+			t.Fatalf("outline leaked detail: %s", raw)
+		}
+	}
+	for _, bad := range []map[string]any{{"ref": "HEAD", "base_ref": baseSHA, "view": "outline"}, {"ref": headSHA, "base_ref": baseSHA, "view": "unknown"}, {"ref": headSHA, "base_ref": baseSHA, "view": "symbols", "offset": 1}, {"ref": headSHA, "base_ref": baseSHA, "view": "symbols", "offset": -1}, {"ref": headSHA, "base_ref": baseSHA, "page_token": "abc"}} {
+		if raw, failed := callMCPToolRaw(t, srv, "review_context", bad); !failed {
+			t.Fatalf("accepted %v: %s", bad, raw)
+		}
 	}
 	var sawDriftedEngineMem, sawCallerMem bool
 	for _, m := range rc.Memories {

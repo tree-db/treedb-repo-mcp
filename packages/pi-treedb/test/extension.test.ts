@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   trace,
@@ -3099,4 +3099,156 @@ test("security & config parity: custom remote HTTP headers (CWE-319), credential
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+const coverageSHA = "c".repeat(40);
+const coverageTool = "mcp__treedb__get_file_context";
+
+function reviewCoverageHarness(t: TestContext, enabled = true) {
+  const former = process.env.TREEDB_REVIEW_REUSE;
+  if (enabled) process.env.TREEDB_REVIEW_REUSE = "1";
+  else delete process.env.TREEDB_REVIEW_REUSE;
+  t.after(() => {
+    if (former === undefined) delete process.env.TREEDB_REVIEW_REUSE;
+    else process.env.TREEDB_REVIEW_REUSE = former;
+  });
+  const harness = createMockPiHarness();
+  const ctx = makeMockContext({ cwd: process.cwd() });
+  const nextCtx = makeMockContext({ cwd: process.cwd(), sessionId: "next-session" });
+  const client = new TreeDBClient({ mode: "http", httpUrl: "http://127.0.0.1:1/mcp" });
+  client.callTool = async () => ({
+    parsed: { repos: [] }, isError: false, text: "", responseBytes: 0, staleMemories: 0,
+  });
+  createPiTreeDBExtension({
+    client,
+    gitResolver: async () => undefined,
+    enablePush: false,
+  })(harness.pi);
+  let id = 0;
+  return {
+    async call(extra: Record<string, unknown>, context = ctx, parentToolCallId?: string) {
+      const input: Record<string, unknown> = {
+        repo: "org/repo", ref: coverageSHA, max_bytes: 16384, ...extra,
+      };
+      const event = { toolName: coverageTool, toolCallId: String(++id), parentToolCallId, input };
+      await harness.handlers.get("tool_call")![0]!({ ...event, type: "tool_call" }, context);
+      return { ...event, type: "tool_result" };
+    },
+    result(event: object, response: object | string, extra: Record<string, unknown> = {}, context = ctx) {
+      const text = typeof response === "string" ? response : JSON.stringify(response);
+      return harness.handlers.get("tool_result")![0]!({
+        ...event, content: [{ type: "text", text }], isError: false, ...extra,
+      }, context);
+    },
+    compact() { harness.handlers.get("session_compact")![0]!({}, ctx); },
+    nextCtx,
+  };
+}
+
+function coverageFile(start_line: number, end_line: number, path = "code.go") {
+  return {
+    path, start_line, end_line, status: "indexed",
+    content: Array.from({ length: end_line - start_line + 1 }, (_, i) => `line ${start_line + i}`).join("\n"),
+  };
+}
+
+function coverageResponse(...files: object[]) {
+  return {
+    repo: "org/repo", ref: coverageSHA,
+    snapshot: { repo: "org/repo", verified_commit: coverageSHA, drift: false }, files,
+  };
+}
+
+test("opt-in review reuse narrows only contiguous partial overlaps and names omitted lines", async (t) => {
+  const h = reviewCoverageHarness(t);
+  const seed = await h.call({ path: "code.go", start_line: 10, end_line: 20 });
+  const page = { ...coverageResponse(coverageFile(10, 15)), next: { path_index: 0, start_line: 16 } };
+  assert.equal(h.result(seed, page), undefined);
+  const spanning = await h.call({ path: "code.go", start_line: 5, end_line: 20 });
+  assert.deepEqual([spanning.input.start_line, spanning.input.end_line], [5, 20], "interior overlap");
+  const fullyCovered = await h.call({ path: "code.go", start_line: 11, end_line: 13 });
+  assert.deepEqual([fullyCovered.input.start_line, fullyCovered.input.end_line], [11, 13]);
+  const reread = await h.call({ path: "code.go", start_line: 10, end_line: 20, max_bytes: undefined });
+  assert.deepEqual([reread.input.start_line, reread.input.end_line], [10, 20]);
+  const requestedPaths = [
+    { path: "code.go", start_line: 12, end_line: 20 },
+    { path: "other.go", start_line: 1, end_line: 2 },
+  ];
+  const partial = await h.call({ paths: requestedPaths });
+  assert.equal(requestedPaths[0]!.start_line, 12);
+  assert.deepEqual(partial.input.paths, [
+    { path: "code.go", start_line: 16, end_line: 20 },
+    { path: "other.go", start_line: 1, end_line: 2 },
+  ]);
+  const response = coverageResponse(coverageFile(16, 20), coverageFile(1, 2, "other.go"));
+  const changed = h.result(partial, response);
+  assert.equal(changed.content[0].text, JSON.stringify(response));
+  assert.match(changed.content[1].text, /12.15/);
+  assert.match(changed.content[1].text, /only omitted lines with max_bytes/);
+  const suffix = await h.call({ path: "code.go", start_line: 8, end_line: 13 });
+  assert.deepEqual([suffix.input.start_line, suffix.input.end_line], [8, 9]);
+  const error = h.result(suffix, "failure", { isError: true });
+  assert.match(error.content[1].text, /only omitted lines with max_bytes/);
+});
+
+test("review reuse requires matching visible pinned source and discards stale pending calls", async (t) => {
+  const h = reviewCoverageHarness(t);
+  const digest = coverageResponse(coverageFile(10, 15));
+  const request = { path: "code.go", start_line: 10, end_line: 15 };
+  for (const [response, extra, nested] of [
+    ["truncated JSON", { structuredContent: digest }, undefined],
+    [digest, { details: { fullOutputPath: "/tmp/pi-output" } }, undefined],
+    [digest, { isError: true }, undefined],
+    [{ ...digest, repo: "org/other" }, {}, undefined],
+    [{ ...digest, snapshot: { ...digest.snapshot, ref: coverageSHA, verified_commit: "b".repeat(40) } }, {}, undefined],
+    [{ ...digest, snapshot: { ...digest.snapshot, drift: true } }, {}, undefined],
+    [coverageResponse({ ...coverageFile(10, 15), content: "only one line" }), {}, undefined],
+    [coverageResponse({ ...coverageFile(10, 15), chunk_ordinal: 0 }), {}, undefined],
+    [coverageResponse({ ...coverageFile(10, 15), error: "excluded" }), {}, undefined],
+    [coverageResponse(coverageFile(10, 13)), {}, undefined],
+    [{ repo: "org/repo", snapshot: digest.snapshot, chunks: [coverageFile(10, 15)] }, {}, undefined],
+    [digest, {}, "codemode-parent"],
+  ] as const) {
+    h.result(await h.call(request, undefined, nested), response, extra);
+    const untrimmed = await h.call({ ...request, end_line: 20 });
+    assert.equal(untrimmed.input.start_line, 10, JSON.stringify(response));
+  }
+  h.result(await h.call(request), digest);
+  const wrongRef = await h.call({ ...request, end_line: 20, ref: "b".repeat(40) });
+  assert.equal(wrongRef.input.start_line, 10);
+  const beforeCompaction = await h.call(request);
+  h.compact();
+  h.result(beforeCompaction, digest);
+  assert.equal((await h.call({ ...request, end_line: 20 })).input.start_line, 10);
+  h.result(await h.call(request), digest);
+  const oldPending = await h.call(request);
+  assert.equal((await h.call({ ...request, end_line: 20 }, h.nextCtx)).input.start_line, 10);
+  h.result(oldPending, digest, {}, h.nextCtx);
+  assert.equal((await h.call({ ...request, end_line: 20 }, h.nextCtx)).input.start_line, 10);
+});
+
+test("review reuse defaults to off", async (t) => {
+  const h = reviewCoverageHarness(t, false);
+  const first = await h.call({ path: "code.go", start_line: 10, end_line: 15 });
+  h.result(first, coverageResponse(coverageFile(10, 15)));
+  assert.equal((await h.call({ path: "code.go", start_line: 12, end_line: 20 })).input.start_line, 12);
+});
+
+
+test("partial overlap saves visible bytes after the reuse notice", async (t) => {
+  const h = reviewCoverageHarness(t);
+  const paddedFile = (start: number, end: number) => {
+    const file = coverageFile(start, end);
+    file.content = file.content.split("\n").map((line) => `${line} ${"x".repeat(160)}`).join("\n");
+    return file;
+  };
+  const first = await h.call({ path: "code.go", start_line: 1, end_line: 30 });
+  h.result(first, coverageResponse(paddedFile(1, 30)));
+  const overlap = await h.call({ path: "code.go", start_line: 10, end_line: 40 });
+  assert.equal(overlap.input.start_line, 31);
+  const adjusted = h.result(overlap, coverageResponse(paddedFile(31, 40)));
+  const baseline = Buffer.byteLength(JSON.stringify(coverageResponse(paddedFile(10, 40))));
+  const actual = Buffer.byteLength(adjusted.content.map(({ text }: { text: string }) => text).join("\n"));
+  assert.ok(baseline - actual > 3000);
+  t.diagnostic(`21 previously visible lines omitted; ${baseline} → ${actual} visible bytes including reuse notice`);
 });

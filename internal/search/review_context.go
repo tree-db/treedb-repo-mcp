@@ -1315,7 +1315,7 @@ func gitRunStdoutScrubbedLimit(ctx context.Context, repoDir string, stdin io.Rea
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, "git", append([]string{"-C", repoDir}, args...)...)
+	cmd := exec.CommandContext(runCtx, "git", append([]string{"--no-replace-objects", "-C", repoDir}, args...)...)
 	cmd.Env = scrubbedGitEnv()
 	if stdin != nil {
 		cmd.Stdin = stdin
@@ -1344,7 +1344,7 @@ func gitRunStdoutScrubbed(ctx context.Context, repoDir string, stdin io.Reader, 
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, "git", append([]string{"-C", repoDir}, args...)...)
+	cmd := exec.CommandContext(runCtx, "git", append([]string{"--no-replace-objects", "-C", repoDir}, args...)...)
 	cmd.Env = scrubbedGitEnv()
 	if stdin != nil {
 		cmd.Stdin = stdin
@@ -1379,7 +1379,7 @@ func gitRepoSubdirPrefixScrubbed(ctx context.Context, repoDir string) (string, e
 	if err != nil {
 		return "", err
 	}
-	p := filepath.ToSlash(strings.TrimSpace(string(out)))
+	p := filepath.ToSlash(strings.TrimSuffix(string(out), "\n"))
 	if p == "." || p == "./" {
 		return "", nil
 	}

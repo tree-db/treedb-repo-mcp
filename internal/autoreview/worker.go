@@ -563,11 +563,22 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		return handleStepErr(err, ReviewOutput{}, nil, "")
 	}
 
-	diffText, truncated, err := GetBoundedDiff(ctx, repoDir, baseNorm, headNorm, DefaultMaxDiffBytes)
+	// The target tip is retained for the record and poster. The reviewer
+	// needs the same unique merge base as the PR diff, including after
+	// target-only commits. Reject ambiguous merge bases like diff --merge-base.
+	bases, err := runGitCommand(ctx, repoDir, "merge-base", "--all", baseNorm, headNorm)
 	if err != nil {
 		return handleStepErr(err, ReviewOutput{}, nil, "")
 	}
-	hunks, err := GetDiffHunks(ctx, repoDir, baseNorm, headNorm)
+	reviewBase := strings.TrimSpace(string(bases))
+	if !IsValidCommitSHA(reviewBase) {
+		return handleStepErr(errors.New("review requires one merge base"), ReviewOutput{}, nil, "")
+	}
+	diffText, truncated, err := GetBoundedDiff(ctx, repoDir, reviewBase, headNorm, DefaultMaxDiffBytes)
+	if err != nil {
+		return handleStepErr(err, ReviewOutput{}, nil, "")
+	}
+	hunks, err := GetDiffHunks(ctx, repoDir, reviewBase, headNorm)
 	if err != nil {
 		return handleStepErr(err, ReviewOutput{}, nil, "")
 	}
@@ -579,7 +590,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		Repo:          normRepo,
 		RepoDir:       repoDir,
 		PRNumber:      cand.PRNumber,
-		BaseSHA:       baseNorm,
+		BaseSHA:       reviewBase,
 		HeadSHA:       headNorm,
 		PRTitle:       cand.PRTitle,
 		PRBody:        cand.PRBody,

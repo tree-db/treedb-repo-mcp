@@ -16,6 +16,15 @@ func findSym(t *testing.T, syms []Symbol, name string) Symbol {
 	return Symbol{}
 }
 
+func TestExtractGoInvalidSourcePosition(t *testing.T) {
+	for _, src := range []string{"package example\n// before \xff\n", "not a package"} {
+		syms, edges, err := ExtractWithEdges("go", "invalid.go", []byte(src))
+		if err == nil || len(syms) != 0 || len(edges) != 0 {
+			t.Fatalf("invalid input %q: symbols=%v edges=%v err=%v", src, syms, edges, err)
+		}
+	}
+}
+
 func TestExtract_Go(t *testing.T) {
 	src := []byte(`package demo
 

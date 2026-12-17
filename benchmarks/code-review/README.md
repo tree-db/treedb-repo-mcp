@@ -66,3 +66,34 @@ python3 benchmarks/code-review/judge.py \
 - Static public benchmarks (Martian offline) can overlap model training corpora; we pair them with `fresh_and_clean_n20.json` (post-cutoff PRs + clean controls) as a generalization check and false-positive discipline test alongside the public benchmark.
 - Clean control PRs are scored separately in **Clean-PR False-Positive Rate** so bug-PR precision does not shift artificially with control-PR ratio.
 - Ruby (Discourse) relies primarily on TreeDB lexical/phrase search rather than full AST call graphs; language breakdowns can be derived by grouping `per_task` entries in `judge.py` output by repository/language alongside aggregate scores.
+
+## Matched Pi review costs
+
+Run the offline scorecard against sanitized JSON arrays. It makes no model calls.
+
+```sh
+python3 -m unittest discover -s benchmarks/code-review -p 'test*cost*.py'
+python3 benchmarks/code-review/review_cost.py baseline.json
+python3 benchmarks/code-review/review_cost.py baseline.json candidate.json
+```
+
+For #556 use DeepSeek low only. Pair the original TreeDB #490 diff with a separately adjudicated clean control in both arms. Freeze the exact diff, provider, model, effort, tool set, cache policy and repeat index before collecting receipts. Use fresh sessions and the same trusted metadata and untrusted content. Record any skill, server, adapter or completeness-marker change. Verify the pinned head and base and check each cited path and line outside the model. Keep raw prompts, private traces and credentials outside the repository.
+
+Configure the Pi adapter as in [the package README](../../packages/pi-treedb/README.md) with an isolated agent directory and only the review-profile MCP tools. Set REUSE=0 for the baseline and REUSE=1 for the candidate. Point REVIEW_AGENT_DIR at the isolated directory containing mcp.json. Supply the matching skill and review prompt on stdin. For example, with PI_ADAPTER pointing at the package directory:
+
+```sh
+PI_CODING_AGENT_DIR="${REVIEW_AGENT_DIR:?}" TREEDB_REVIEW_REUSE="${REUSE:?}" \
+  TREEDB_PI_AUTO_MEMORY=0 TREEDB_PI_AUTO_PRESENCE=0 TREEDB_PI_PUSH=0 \
+  pi -p --mode json -e "$PI_ADAPTER" --provider openrouter --model deepseek/deepseek-v4.1-flash-1214 \
+  --thinking low --no-session --no-context-files --no-prompt-templates --no-builtin-tools \
+  --tools 'mcp__treedb__get_file_context,mcp__treedb__search_code,mcp__treedb__find_symbol,mcp__treedb__code_graph,mcp__treedb__review_context,mcp__treedb__phrase_search' <prompt
+```
+
+Each row describes one completed, manually verified run. See [the test fixture](test_review_cost.py) for a complete pair.
+
+- Match on repo, case, head and base (full hashes), diff_sha256, provider, model, effort, cache policy and repeat. Supply server, adapter, skill and a unique evidence reference such as a digest of the run log.
+- Count calls, verified successful MCP calls, source_reads with actual visible source, overflows, model requests and billed_requests. Set review_verified only after checking the review snapshot. Reject errors, drift, missing charges or incomplete reviews before scoring.
+- Sum provider USD totals as decimal strings. Sum input (uncached), cache_read, cache_write, reasoning and other_output (total output less reasoning) separately. Set usage_requests to the number of requests with explicit provider counters, positive prompt tokens and positive output tokens. It must match requests. A completed review also needs visible output. Never fill missing usage with zero. Local cost estimates may disagree with the billed total.
+- Adjudicate expected, found and false_positives as arrays of stable defect IDs. A clean case has an empty expected array. The `undetected` list reports each missed defect with its full replay key, even if the baseline missed it too or another repeat found it. For #490 the historical low run found the recoverable-root and mixed-encoding issues and missed convergence. Check convergence separately by deterministic regression. Never count that regression as a model finding.
+
+Positive cache savings mean fewer cached input tokens. The decomposition first varies request count at the baseline mean, then mean cached tokens at the candidate request count. These are accounting terms, not causal effects. Check per-cell deltas for shifts to uncached input and reasoning. Passing requires lower aggregate cached and total prompt tokens, at least 25% lower provider spend, no lost findings and no new false positives. A group without both a clean control and a positive baseline detection, or a zero-cache baseline, cannot establish savings. A small matched check does not estimate population recall.

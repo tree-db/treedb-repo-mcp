@@ -107,6 +107,7 @@ var repoLocalGitEnvKeys = map[string]struct{}{
 	"GIT_NAMESPACE":                    {},
 	"GIT_SUPER_PREFIX":                 {},
 	"GIT_PREFIX":                       {},
+	"GIT_NO_REPLACE_OBJECTS":           {},
 	"GIT_TERMINAL_PROMPT":              {},
 }
 
@@ -123,7 +124,7 @@ func gitEnvNonInteractive() []string {
 		}
 		out = append(out, kv)
 	}
-	return append(out, "GIT_TERMINAL_PROMPT=0")
+	return append(out, "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1")
 }
 
 func runGitCommand(ctx context.Context, repoDir string, args ...string) ([]byte, error) {
@@ -234,7 +235,7 @@ func getDiffHunksBounded(ctx context.Context, repoDir, baseSHA, headSHA string, 
 	cmdCtx, cmdCancel := context.WithCancel(parentCtx)
 	defer cmdCancel()
 
-	cmd := exec.CommandContext(cmdCtx, "git", "-C", repoDir, "diff", "--merge-base", "-U0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", baseNorm, headNorm, "--")
+	cmd := exec.CommandContext(cmdCtx, "git", "-C", repoDir, "diff", "--merge-base", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", baseNorm, headNorm, "--")
 	cmd.Env = gitEnvNonInteractive()
 	configureProcessGroup(cmd)
 
@@ -557,7 +558,7 @@ func GetBoundedDiff(ctx context.Context, repoDir, baseSHA, headSHA string, maxBy
 	cmdCtx, cmdCancel := context.WithCancel(parentCtx)
 	defer cmdCancel()
 
-	cmd := exec.CommandContext(cmdCtx, "git", "-C", repoDir, "diff", "--merge-base", "--no-color", "--no-ext-diff", baseNorm, headNorm, "--")
+	cmd := exec.CommandContext(cmdCtx, "git", "-C", repoDir, "diff", "--merge-base", "--no-color", "--no-ext-diff", "--no-textconv", baseNorm, headNorm, "--")
 	cmd.Env = gitEnvNonInteractive()
 	configureProcessGroup(cmd)
 

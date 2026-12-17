@@ -248,7 +248,8 @@ func gitRunStdout(ctx context.Context, repoDir string, stdin io.Reader, args ...
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, "git", append([]string{"-C", repoDir}, args...)...)
+	cmd := exec.CommandContext(runCtx, "git", append([]string{"--no-replace-objects", "-C", repoDir}, args...)...)
+	cmd.Env = scrubbedGitEnv()
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
@@ -298,7 +299,8 @@ func gitHashCommitBlobBounded(ctx context.Context, repoDir, targetSHA, lookupPat
 	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, "git", "-C", repoDir, "cat-file", "blob", targetSHA+":"+treePath)
+	cmd := exec.CommandContext(runCtx, "git", "--no-replace-objects", "-C", repoDir, "cat-file", "blob", targetSHA+":"+treePath)
+	cmd.Env = scrubbedGitEnv()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return "", err
@@ -503,7 +505,7 @@ func gitRepoSubdirPrefix(ctx context.Context, repoDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	p := filepath.ToSlash(strings.TrimSpace(string(out)))
+	p := filepath.ToSlash(strings.TrimSuffix(string(out), "\n"))
 	if p == "." || p == "./" {
 		return "", nil
 	}
@@ -848,7 +850,7 @@ func (e *Engine) buildCommitOverlay(ctx context.Context, cfg config.Config, repo
 			if subdirPrefix != "" {
 				treePath = subdirPrefix + norm
 			}
-			if out, gErr := gitRunStdout(ctx, repoDir, nil, "ls-tree", "--full-tree", "-z", targetSHA, "--", treePath); gErr == nil && len(out) > 0 {
+			if out, gErr := gitRunStdout(ctx, repoDir, nil, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", targetSHA, "--", treePath); gErr == nil && len(out) > 0 {
 				for _, tok := range bytes.Split(out, []byte{0}) {
 					if len(tok) == 0 {
 						continue
@@ -1038,7 +1040,8 @@ func gitReadBlobPrefixByOID(ctx context.Context, repoDir, oid string, maxBytes i
 	if repoDir == "" || oid == "" || maxBytes <= 0 {
 		return nil, nil
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "cat-file", "blob", oid)
+	cmd := exec.CommandContext(ctx, "git", "--no-replace-objects", "-C", repoDir, "cat-file", "blob", oid)
+	cmd.Env = scrubbedGitEnv()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -1074,8 +1077,8 @@ func gitBatchListBlobOIDsAtCommit(ctx context.Context, repoDir, subdirPrefix, ta
 	if len(relPaths) == 0 {
 		return nil, nil
 	}
-	args := make([]string, 0, len(relPaths)+5)
-	args = append(args, "ls-tree", "--full-tree", "-z", targetSHA, "--")
+	args := make([]string, 0, len(relPaths)+6)
+	args = append(args, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", targetSHA, "--")
 	for _, p := range relPaths {
 		if subdirPrefix != "" {
 			args = append(args, subdirPrefix+p)
@@ -1292,7 +1295,7 @@ func classifyCommitPathWithPrefix(ctx context.Context, cfg config.Config, repoDi
 	if subdirPrefix != "" {
 		treePath = subdirPrefix + lookupPath
 	}
-	out, err := gitRunStdout(ctx, repoDir, nil, "ls-tree", "--full-tree", "-z", targetSHA, "--", treePath)
+	out, err := gitRunStdout(ctx, repoDir, nil, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", targetSHA, "--", treePath)
 	if err != nil || len(out) == 0 {
 		return "not_found", "not_found", fmt.Sprintf("file does not exist at commit %s", targetSHA[:min(12, len(targetSHA))])
 	}

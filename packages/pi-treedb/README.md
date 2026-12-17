@@ -48,6 +48,45 @@ example, a single-repository review endpoint without `list_repos`), pass the
 SHA explicitly as `ref`. On a multi-repository endpoint also pass the target
 `repo` explicitly. Verify the returned commit before relying on the source.
 
+### Opt-in source range reuse
+
+Use an endpoint that supports `review_context` views and `get_file_context` with
+`max_bytes`. For an isolated Pi review, put the following in
+`$REVIEW_AGENT_DIR/mcp.json` with your review endpoint URL. Keep any existing
+per-tool overrides when editing an existing configuration.
+
+```json
+{
+  "mcpServers": {
+    "treedb": {
+      "url": "http://127.0.0.1:7337/mcp?profile=review",
+      "exposure": "codemode",
+      "toolExposure": {
+        "get_file_context": "direct",
+        "review_context": "direct",
+        "batch_query": "direct",
+        "find_symbol": "direct",
+        "search_code": "direct",
+        "phrase_search": "direct",
+        "code_graph": "direct",
+        "memory_pack": "direct"
+      }
+    }
+  }
+}
+```
+
+Add `TREEDB_REVIEW_REUSE=1` to the isolated Pi command above. Use the direct
+`mcp__treedb__get_file_context` tool with the exact `repo`, full commit SHA as
+`ref`, explicit line ranges, and `max_bytes: 16384`. A direct request can reuse
+previously visible lines at the same repo, commit, and path when the remaining
+range is contiguous. The result names the omitted lines. Apply any cursor
+against the narrowed ranges. For an exact reread, request only the omitted lines
+with `max_bytes` or restart with reuse disabled. Omit `max_bytes` only for
+legacy servers and check the actual returned end line. Fully covered ranges still execute
+as requested. Coverage is cleared on session changes, history navigation, and
+compaction, and nested codemode results are ineligible for reuse.
+
 ## What's New in v0.3.1
 
 The bundled `treedb-code-review` skill now explains how to pin source reads

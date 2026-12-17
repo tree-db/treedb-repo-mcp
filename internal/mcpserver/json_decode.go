@@ -485,20 +485,20 @@ func decodeAgentMessageParams(data []byte, out *agentMessageParams) error {
 }
 
 type agentLeaseParams struct {
-	Action      string
-	Resource    string
-	Repo        string
-	AgentID     string
-	SessionID   string
-	Host        string
-	LeaseID     string
-	Branch      string
-	TaskRef     string
-	Summary     string
-	OwnedPaths  []string
-	TTLSec      int64
-	Reason      string
-	HeadSHA     string
+	Action       string
+	Resource     string
+	Repo         string
+	AgentID      string
+	SessionID    string
+	Host         string
+	LeaseID      string
+	Branch       string
+	TaskRef      string
+	Summary      string
+	OwnedPaths   []string
+	TTLSec       int64
+	Reason       string
+	HeadSHA      string
 	Force        bool
 	ReleaseOnly  bool
 	IncludeStale bool
@@ -576,6 +576,7 @@ type getFileContextParams struct {
 	Outline      bool
 	IncludeImage bool
 	Full         bool
+	MaxBytes     *int
 }
 
 func decodeGetFileContextParams(data []byte, out *getFileContextParams) error {
@@ -621,6 +622,10 @@ func decodeGetFileContextParams(data []byte, out *getFileContextParams) error {
 			out.IncludeImage, err = jsoncodec.Bool(val, dt)
 		case "full":
 			out.Full, err = jsoncodec.Bool(val, dt)
+		case "max_bytes":
+			var maxBytes int
+			maxBytes, err = jsoncodec.Int(val, dt)
+			out.MaxBytes = &maxBytes
 		}
 		return err
 	})
@@ -834,6 +839,9 @@ func decodeGetTraceParams(data []byte, out *getTraceParams) error {
 }
 
 type reviewContextParams struct {
+	View            string
+	Offset          int
+	PageToken       string
 	Repo            string
 	BaseRef         string
 	Ref             string
@@ -851,6 +859,12 @@ func decodeReviewContextParams(data []byte, out *reviewContextParams) error {
 	return jsoncodec.DecodeObjectStrict(data, func(key, val []byte, dt jsonparser.ValueType) error {
 		var err error
 		switch string(key) {
+		case "view":
+			out.View, err = jsoncodec.String(val, dt, &scratch)
+		case "offset":
+			out.Offset, err = jsoncodec.Int(val, dt)
+		case "page_token":
+			out.PageToken, err = jsoncodec.String(val, dt, &scratch)
 		case "repo":
 			out.Repo, err = jsoncodec.String(val, dt, &scratch)
 		case "repos":

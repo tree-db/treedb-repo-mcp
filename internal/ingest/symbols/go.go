@@ -31,7 +31,13 @@ func extractGoWithEdges(path string, src []byte) ([]Symbol, []Edge, error) {
 	if file == nil {
 		return nil, nil, err
 	}
-	baseOffset := fset.File(file.Pos()).Base()
+	// A failed parse can return an empty AST with no package position.
+	// Keep partial trees usable whenever the parser supplied a token file.
+	sourceFile := fset.File(file.Pos())
+	if sourceFile == nil {
+		return nil, nil, err
+	}
+	baseOffset := sourceFile.Base()
 	const maxSliceBytes = 1024
 	sliceSrc := func(start, end token.Pos) string {
 		if !start.IsValid() || !end.IsValid() {

@@ -25,6 +25,7 @@ import {
   type DiscoveredMcpConfig,
 } from "./mcp-config.js";
 import { FirstTurnMemoryCache, formatMemoryBlock, formatMemoryPackBlock } from "./memory-hook.js";
+import { ReviewCoverage, type ReviewRead } from "./review-coverage.js";
 import {
   classifyPushDelivery,
   formatPushMessage,
@@ -76,6 +77,7 @@ interface PendingToolCall {
   startEpochMs: number;
   autoPinnedRef: boolean;
   codemodeNested: boolean;
+  reviewRead?: ReviewRead;
 }
 
 const MCP_TOOL_PREFIX = `mcp__${TREEDB_SERVER_NAME}__`;
@@ -499,6 +501,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
   return function piTreedb(pi: ExtensionAPI): void {
     const telemetry = opts.telemetry ?? new SessionTelemetry();
     const memoryCache = new FirstTurnMemoryCache();
+    const reviewCoverage = process.env.TREEDB_REVIEW_REUSE === "1" ? new ReviewCoverage() : undefined;
     const gitResolver = opts.gitResolver ?? resolveGitContext;
     const piHost = hostname();
 
@@ -940,6 +943,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
     // 1. Session Start: Native MCP Registration (Zero Split-Brain) + Live SSE
     // -----------------------------------------------------------------------
     pi.on("session_start", async (event, ctx) => {
+      reviewCoverage?.clear();
       lastUiContext = ctx;
       if (event.reason && event.reason !== "startup") {
         memoryCache.invalidate();
@@ -1050,6 +1054,9 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
 
       const mcpToolName = event.toolName.slice(MCP_TOOL_PREFIX.length);
       const input = event.input as Record<string, unknown>;
+      const reviewGeneration = mcpToolName === "get_file_context" && !event.parentToolCallId
+        ? reviewCoverage?.enterSession(resolveSessionId(ctx))
+        : undefined;
 
       const needsGit =
         COMMIT_AWARE_TOOLS.has(mcpToolName) ||
@@ -1308,6 +1315,9 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         }
       }
 
+      const reviewRead = reviewGeneration === undefined
+        ? undefined
+        : reviewCoverage?.prepare(input, reviewGeneration);
       pendingToolCalls.set(event.toolCallId, {
         piToolName: event.toolName,
         mcpToolName,
@@ -1315,6 +1325,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         startEpochMs: Date.now(),
         autoPinnedRef,
         codemodeNested: Boolean(event.parentToolCallId),
+        reviewRead,
       });
 
       return undefined;
@@ -1323,7 +1334,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
     // -----------------------------------------------------------------------
     // 3. tool_result Middleware: SessionTelemetry + pi-otel OTel Spans
     // -----------------------------------------------------------------------
-    pi.on("tool_result", (event) => {
+    pi.on("tool_result", (event, ctx) => {
       if (!event.toolName.startsWith(MCP_TOOL_PREFIX)) return undefined;
       const mcpToolName = event.toolName.slice(MCP_TOOL_PREFIX.length);
       const pending = pendingToolCalls.get(event.toolCallId);
@@ -1334,7 +1345,22 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       const endEpochMs = Date.now();
       const latencyMs = pending ? Math.max(0, performance.now() - pending.startedPerfMs) : 0;
       const text = extractTextFromContent(event.content);
-      const responseBytes = Buffer.byteLength(text, "utf8");
+      let responseBytes = Buffer.byteLength(text, "utf8");
+      const reviewRead = pending?.reviewRead;
+      let reuseNotice: string | undefined;
+      if (reviewRead && mcpToolName === "get_file_context" && !event.parentToolCallId) {
+        const details = event.details as { fullOutputPath?: unknown } | undefined;
+        if (
+          !event.isError && !details?.fullOutputPath && event.content.length === 1 &&
+          event.content[0]?.type === "text" && responseBytes <= reviewRead.maxBytes
+        ) {
+          reviewCoverage?.observe(reviewRead, resolveSessionId(ctx), tryParseObject(text));
+        }
+        if (reviewRead.omitted.length > 0) {
+          reuseNotice = `TreeDB review reuse omitted previously visible ${reviewRead.omitted.join(", ")} (path numbers are 1-based in this request). Follow any continuation using the narrowed range. To reread, request only omitted lines with max_bytes or disable reuse.`;
+          responseBytes += Buffer.byteLength(`\n${reuseNotice}`, "utf8");
+        }
+      }
 
       let parsed: Record<string, unknown> | undefined;
       const structured = (event as { structuredContent?: unknown }).structuredContent;
@@ -1365,6 +1391,12 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         endTimeMs: endEpochMs,
       });
 
+      if (reuseNotice) {
+        return {
+          content: [...event.content, { type: "text", text: reuseNotice }],
+          structuredContent: event.structuredContent,
+        };
+      }
       return undefined;
     });
 
@@ -1482,12 +1514,16 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       );
     });
 
+    pi.on("session_tree", () => reviewCoverage?.clear());
+
     pi.on("session_compact", () => {
+      reviewCoverage?.clear();
       memoryCache.invalidate();
       cachedSessionTag = undefined;
     });
 
     pi.on("session_shutdown", async (_event, ctx) => {
+      reviewCoverage?.clear();
       await stopPushBridge();
       resetMountedReposCache();
       const uiTarget = ctx ?? lastUiContext;
