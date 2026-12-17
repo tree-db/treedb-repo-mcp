@@ -2698,12 +2698,20 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	const phraseMaxPostings = 262144
 
 	if opts.Explain && len(leaves) == 0 {
-		fetchTopK := max(reqTopK, topK*maxPerParent)
+		const maxExplainFetchTopK = 2000
+		fetchTopK := reqTopK
+		if topK > 0 && maxPerParent > 0 {
+			if topK > maxExplainFetchTopK/maxPerParent {
+				fetchTopK = max(fetchTopK, maxExplainFetchTopK)
+			} else {
+				fetchTopK = max(fetchTopK, topK*maxPerParent)
+			}
+		}
+		fetchTopK = min(fetchTopK, maxExplainFetchTopK)
 		tResp, err := col.SearchText(collections.TextSearchOptions{
 			IndexName:            store.TextIndexName,
 			Phrase:               phraseQ,
 			TopK:                 fetchTopK,
-			CandidateLimit:       phraseCandLimit,
 			MaxPostingsScanned:   phraseMaxPostings,
 			IncludeDocuments:     true,
 			DocumentFetchOptions: excludeEmbeddingFetchOpts(ctx, col),
@@ -2727,8 +2735,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			cands = len(tResp.Results)
 		}
 		budgetHit := tResp.Stats.Truncated ||
-			tResp.Stats.TextPostingsScanned >= phraseMaxPostings ||
-			tResp.Stats.TextCandidatesReturned >= phraseCandLimit
+			tResp.Stats.TextPostingsScanned >= phraseMaxPostings
 		// Detect retrieval window truncation independently of final hit count so
 		// post-filters that underfill topK never report an incomplete scan as exhaustive,
 		// while gating Block-Max skips on threshold activation so disjoint non-overlapping

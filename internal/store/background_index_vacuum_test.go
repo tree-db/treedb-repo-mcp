@@ -16,6 +16,9 @@ func TestBuildRWTreeDBOptionsBackgroundIndexVacuumInterval(t *testing.T) {
 	if daemonOpts.BackgroundIndexVacuumInterval != 5*time.Minute {
 		t.Fatalf("daemon BackgroundIndexVacuumInterval = %v, want %v", daemonOpts.BackgroundIndexVacuumInterval, 5*time.Minute)
 	}
+	if daemonOpts.BackgroundStorageCompactionInterval != 0 {
+		t.Fatalf("daemon BackgroundStorageCompactionInterval = %v, want 0 (TreeDB default)", daemonOpts.BackgroundStorageCompactionInterval)
+	}
 
 	oneShotOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, false, false)
 	if oneShotOpts.BackgroundIndexVacuumInterval != -1 {
@@ -26,8 +29,17 @@ func TestBuildRWTreeDBOptionsBackgroundIndexVacuumInterval(t *testing.T) {
 	if bulkOpts.BackgroundIndexVacuumInterval != -1 {
 		t.Fatalf("bulkSync BackgroundIndexVacuumInterval = %v, want -1", bulkOpts.BackgroundIndexVacuumInterval)
 	}
+	if bulkOpts.BackgroundStorageCompactionInterval != -1 {
+		t.Fatalf("bulkSync BackgroundStorageCompactionInterval = %v, want -1", bulkOpts.BackgroundStorageCompactionInterval)
+	}
 
-	lowMemOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, false, true)
+	lowMemOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, true, true)
+	if lowMemOpts.BackgroundIndexVacuumInterval != 5*time.Minute {
+		t.Fatalf("lowMemoryCache daemon BackgroundIndexVacuumInterval = %v, want %v", lowMemOpts.BackgroundIndexVacuumInterval, 5*time.Minute)
+	}
+	if lowMemOpts.BackgroundStorageCompactionInterval != 0 {
+		t.Fatalf("lowMemoryCache daemon BackgroundStorageCompactionInterval = %v, want 0 (TreeDB default)", lowMemOpts.BackgroundStorageCompactionInterval)
+	}
 	if lowMemOpts.LeafPageReadCacheEntries != 8192 ||
 		lowMemOpts.ValueLog.GroupedFrameCacheEntries != 1024 ||
 		lowMemOpts.ValueLog.GroupedFrameCacheMaxBytes != 16<<20 {
@@ -58,6 +70,9 @@ func TestCommandWALMaintainTextIndexesWithActiveBackgroundIndexVacuum(t *testing
 
 	if got := statsSnap()["treedb.bg_vacuum.enabled"]; got != "true" {
 		t.Fatalf("treedb.bg_vacuum.enabled = %q, want %q", got, "true")
+	}
+	if got := statsSnap()["treedb.bg_storage_compact.enabled"]; got != "true" {
+		t.Fatalf("treedb.bg_storage_compact.enabled = %q, want %q", got, "true")
 	}
 
 	mgr := collections.NewCollectionManager(backend)

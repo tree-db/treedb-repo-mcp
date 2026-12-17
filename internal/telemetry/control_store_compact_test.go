@@ -505,9 +505,11 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 	p99 := overlapLatencies[p99Idx]
 	maxP99 := 15 * time.Millisecond
 	if testRaceEnabled {
-		// Go's race detector adds 5-10x instrumentation and GC overhead;
+		// Go's race detector adds 5-10x instrumentation and GC overhead while
+		// live writers now run concurrently with CompactIfNeeded without a
+		// writeMu stall (and CI runs all packages in parallel on 2 vCPUs);
 		// keep a strict non-blocking bound while enforcing < 15ms on non-race builds.
-		maxP99 = 100 * time.Millisecond
+		maxP99 = 500 * time.Millisecond
 	}
 	t.Logf("concurrent dashboard reads overlapping CompactIfNeeded: overlap_samples=%d total_samples=%d coord_reads=%d p50=%s p99=%s max=%s deferredDuringBurst=%v (race=%v, limit=%s)",
 		len(overlapLatencies), len(latencies), coordReadOps.Load(), overlapLatencies[len(overlapLatencies)/2], p99, overlapLatencies[len(overlapLatencies)-1], deferredAny.Load(), testRaceEnabled, maxP99)
@@ -802,5 +804,110 @@ func TestControlStore_CompactIfNeeded_SettlesRetiringFallbackLeafGeneration(t *t
 		if err != nil || string(got) != syntheticIncompressibleText(i+n, 192) {
 			t.Fatalf("bad current value %d: %q, %v", i, got, err)
 		}
+	}
+}
+
+func TestOpenControlStore_EnablesTreeDBSelfMaintenance(t *testing.T) {
+	opts := buildControlStoreTreeDBOptions(t.TempDir())
+	if opts.BackgroundIndexVacuumInterval < 0 {
+		t.Fatalf("control-db BackgroundIndexVacuumInterval = %v, want >= 0 (enabled)", opts.BackgroundIndexVacuumInterval)
+	}
+	if opts.BackgroundStorageCompactionInterval < 0 {
+		t.Fatalf("control-db BackgroundStorageCompactionInterval = %v, want >= 0 (enabled)", opts.BackgroundStorageCompactionInterval)
+	}
+
+	_, closeDB, statsSnap, err := treedb.OpenBackendWithCachedLeafLogStats(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLogStats: %v", err)
+	}
+	defer func() {
+		if err := closeDB(); err != nil {
+			t.Errorf("closeDB: %v", err)
+		}
+	}()
+
+	snap := statsSnap()
+	if runtime.GOOS != "windows" && snap["treedb.bg_vacuum.enabled"] != "true" {
+		t.Fatalf("treedb.bg_vacuum.enabled = %q, want %q", snap["treedb.bg_vacuum.enabled"], "true")
+	}
+	if snap["treedb.bg_storage_compact.enabled"] != "true" {
+		t.Fatalf("treedb.bg_storage_compact.enabled = %q, want %q", snap["treedb.bg_storage_compact.enabled"], "true")
+	}
+
+	cs, err := OpenControlStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	bgStats := store.ExtractBGCompactStats(cs.backend)
+	if bgStats["treedb.bg_storage_compact.enabled"] != "true" {
+		t.Fatalf("OpenControlStore bg_storage_compact.enabled = %q, want %q", bgStats["treedb.bg_storage_compact.enabled"], "true")
+	}
+}
+
+func TestControlStore_CompactIfNeeded_DoesNotHoldWriteMuAcrossCompaction(t *testing.T) {
+	dir := t.TempDir()
+	cs, err := OpenControlStore(dir)
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	ctx := context.Background()
+	pad := strings.Repeat("write-mu-free-", 32)
+	for i := 0; i < 600; i++ {
+		if err := cs.RecordEvent(EventInput{
+			Tool:            "search_code",
+			Repo:            "org/demo",
+			AgentID:         fmt.Sprintf("agent-%03d", i%32),
+			SessionID:       fmt.Sprintf("sess-%03d", i%32),
+			QueryPreview:    fmt.Sprintf("q-%04d", i),
+			ArgsSanitized:   fmt.Sprintf(`{"i":%d,"p":"%s"}`, i, pad),
+			ResponsePreview: fmt.Sprintf(`{"i":%d,"r":"%s"}`, i, pad[:128]),
+			LatencyMs:       3,
+		}); err != nil {
+			t.Fatalf("RecordEvent %d: %v", i, err)
+		}
+		if (i+1)%150 == 0 {
+			if err := cs.SyncDurable(); err != nil {
+				t.Fatalf("SyncDurable: %v", err)
+			}
+		}
+	}
+	if _, _, err := cs.Prune(time.Now().UTC().Add(100*24*time.Hour), 30*24*time.Hour, 90*24*time.Hour); err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if err := cs.SyncDurable(); err != nil {
+		t.Fatalf("SyncDurable after prune: %v", err)
+	}
+
+	// Hold writeMu.RLock() (simulating an active concurrent writer). Because
+	// CompactIfNeeded never acquires writeMu.Lock() across CompactStoragePlan
+	// or CompactStorage, it must complete cleanly without deadlocking.
+	cs.writeMu.RLock()
+	done := make(chan struct {
+		st  ControlStoreCompactStats
+		err error
+	}, 1)
+	go func() {
+		st, cErr := cs.CompactIfNeeded(ctx)
+		done <- struct {
+			st  ControlStoreCompactStats
+			err error
+		}{st: st, err: cErr}
+	}()
+	select {
+	case res := <-done:
+		cs.writeMu.RUnlock()
+		if res.err != nil {
+			t.Fatalf("CompactIfNeeded while writeMu.RLock held failed: %v", res.err)
+		}
+		if !res.st.Compacted {
+			t.Fatalf("expected CompactIfNeeded to compact post-prune debt, got %+v", res.st)
+		}
+	case <-time.After(10 * time.Second):
+		cs.writeMu.RUnlock()
+		t.Fatal("CompactIfNeeded deadlocked waiting for writeMu.Lock() while writeMu.RLock() was held")
 	}
 }

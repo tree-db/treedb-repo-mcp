@@ -144,7 +144,7 @@ Healthy post-maintenance indicators:
   ```
   Confirm `0` genuinely unlinked (`nlink == 0`) FDs after maintenance/GC (allowing ~5–8 s for `index.db.bak` ghost drain), bounded total FDs across both `value_vlog` and `leaf_vlog` that do not grow across repeated maintenance cycles, and expected on-disk footprint (compact internal-node-only `index.db` plus compressed `leaf_vlog` and `value_vlog` segments). Note that Linux `/proc/$PID/fd` shows `(deleted)` on live hard-linked `leaf_vlog/manifest.stage.tmp.*` / promoted pack handles whose `nlink > 0`; those are active inodes pinned by TreeDB durable-root tokens, not leaks.
 
-Periodic maintenance runs every `--maintain-interval` (default `15m`). To force sealing/compaction immediately without restarting, invoke MCP `sync_now` with `{"repo": true, "github": true, "maintain": true}`.
+TreeDB self-maintains storage compaction, `text_v2` sealing, typed-column part merging, and `index.db` online vacuuming automatically via its built-in background maintainers (`--maintain-interval` is retained only for CLI/config backwards compatibility). To force sealing/compaction immediately without restarting, invoke MCP `sync_now` with `{"repo": true, "github": true, "maintain": true}` (or run offline `treedb-repo-mcp db compact --db /path/to/repo-db --maintain`).
 
 ### 5. Safe upgrades & atomic DB regeneration (preserving `gh-cache`)
 

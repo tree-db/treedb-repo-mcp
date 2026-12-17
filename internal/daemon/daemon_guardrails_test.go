@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -258,7 +259,9 @@ func TestDaemon_MaintenanceSemaphoreSerializesAcrossRepos(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d.runMaintenance(ctx)
+			if _, err := d.TriggerSync(ctx, false, false, true); err != nil {
+				t.Errorf("TriggerSync(maintain=true): %v", err)
+			}
 		}()
 	}
 	wg.Wait()
@@ -271,17 +274,18 @@ func TestDaemon_MaintenanceSemaphoreSerializesAcrossRepos(t *testing.T) {
 	}
 }
 
-func TestDaemon_RunMaintenance_SkipsCleanIdleRepoAndResumesOnWrite(t *testing.T) {
+func TestDaemon_StartBackgroundSync_DoesNotRunPeriodicDBMaintenance(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	repoDir := filepath.Join(tmp, "repo")
-	initTestGitRepo(t, repoDir, map[string]string{"README.md": "# clean-skip\n"})
+	initTestGitRepo(t, repoDir, map[string]string{"README.md": "# self-maint\n"})
 
 	st, err := store.OpenForDaemon(config.Config{
-		RepoDir:       repoDir,
-		DataDir:       filepath.Join(tmp, "db"),
-		DisableGitHub: true,
-		DisableWatch:  true,
+		RepoDir:          repoDir,
+		DataDir:          filepath.Join(tmp, "db"),
+		DisableGitHub:    true,
+		DisableWatch:     true,
+		MaintainInterval: 15 * time.Millisecond, // deprecated/no-op in live daemon
 	})
 	if err != nil {
 		t.Fatalf("store.OpenForDaemon: %v", err)
@@ -299,41 +303,96 @@ func TestDaemon_RunMaintenance_SkipsCleanIdleRepoAndResumesOnWrite(t *testing.T)
 		return collections.TextIndexMaintenanceManagerStats{CollectionsScanned: 1}, nil
 	}
 
-	// Mark dirty -> first maintenance runs.
 	d.MarkDirtyWrites()
-	d.runMaintenance(ctx)
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("expected 1 maintenance call after dirty write, got %d", got)
+	bgCtx, cancel := context.WithCancel(ctx)
+	waitBG := d.StartBackgroundSync(bgCtx)
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	waitBG()
+
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("expected StartBackgroundSync to run 0 periodic DB maintenance calls, got %d", got)
 	}
 
-	// Second tick with 0 writes -> skipped (even if idleDebtCheckInterval elapsed).
-	d.stateMu.Lock()
-	d.lastIdleDebtCheck = time.Now().UTC().Add(-2 * time.Hour)
-	d.stateMu.Unlock()
-	d.runMaintenance(ctx)
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("expected clean repo with 0 writes to skip maintenance, got %d calls", got)
-	}
-
-	// After a new write marks it dirty -> maintenance resumes.
-	d.setRepoSyncResult(nil, true)
-	d.runMaintenance(ctx)
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("expected maintenance to resume after write, got %d calls", got)
-	}
-
-	// Next tick with 0 writes -> skipped again.
-	d.runMaintenance(ctx)
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("expected clean repo to skip again after maintenance, got %d calls", got)
-	}
-
-	// Explicit manual sync_now(maintain=true) forces maintenance even when clean.
+	// Explicit manual sync_now(maintain=true) still executes on demand.
 	if _, err := d.TriggerSync(ctx, false, false, true); err != nil {
 		t.Fatalf("TriggerSync(maintain=true): %v", err)
 	}
-	if got := calls.Load(); got != 3 {
+	if got := calls.Load(); got != 1 {
 		t.Fatalf("expected explicit TriggerSync(maintain=true) to run maintenance, got %d calls", got)
+	}
+}
+
+func TestDaemon_CachedStorageMetricsRefreshesAfterTTLWithoutWrites(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	initTestGitRepo(t, repoDir, map[string]string{"README.md": "# cache-ttl\n"})
+
+	cfg := config.Config{
+		RepoDir:       repoDir,
+		DataDir:       filepath.Join(tmp, "db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}
+	st, err := store.OpenForDaemon(cfg)
+	if err != nil {
+		t.Fatalf("store.OpenForDaemon: %v", err)
+	}
+	defer st.Close()
+
+	d, err := New(st, Options{})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	d.nowFn = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+	advance := func(delta time.Duration) {
+		nowMu.Lock()
+		curNow = curNow.Add(delta)
+		nowMu.Unlock()
+	}
+	d.storageCacheTTL = 30 * time.Second
+
+	// Populate initial cached disk usage.
+	disk1 := d.Status().DiskUsageBytes
+	if disk1 <= 0 {
+		t.Fatalf("expected positive initial DiskUsageBytes, got %d", disk1)
+	}
+
+	// Simulate background TreeDB storage file change on disk with ZERO
+	// application writes (storageGen unchanged).
+	probeFile := filepath.Join(cfg.DBDir(), "bg_compact_probe.tmp")
+	if err := os.WriteFile(probeFile, make([]byte, 64<<10), 0o600); err != nil {
+		t.Fatalf("WriteFile probe: %v", err)
+	}
+
+	// Within TTL, cached value is still returned.
+	advance(10 * time.Second)
+	if got := d.Status().DiskUsageBytes; got != disk1 {
+		t.Fatalf("expected cached DiskUsageBytes=%d within TTL, got %d", disk1, got)
+	}
+
+	// Once TTL elapses, disk usage refreshes without requiring any app write.
+	advance(25 * time.Second)
+	disk2 := d.Status().DiskUsageBytes
+	if disk2 < disk1+(64<<10) {
+		t.Fatalf("expected refreshed DiskUsageBytes >= %d after TTL, got %d", disk1+(64<<10), disk2)
+	}
+
+	// Simulate background space reclamation removing the file; refreshes after TTL.
+	if err := os.Remove(probeFile); err != nil {
+		t.Fatalf("Remove probe: %v", err)
+	}
+	advance(31 * time.Second)
+	disk3 := d.Status().DiskUsageBytes
+	if disk3 >= disk2 {
+		t.Fatalf("expected refreshed DiskUsageBytes < %d after space reclamation + TTL, got %d", disk2, disk3)
 	}
 }
 

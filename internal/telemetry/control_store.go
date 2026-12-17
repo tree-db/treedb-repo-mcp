@@ -232,12 +232,12 @@ type ControlStore struct {
 	coord     *coord.Service
 
 	mu                  sync.RWMutex // RLock for all active operations; Lock ONLY for Close()
-	writeMu             sync.RWMutex // writer-only gate (NEVER taken by dashboard readers): RLock for mutations, Lock for CompactStorage
+	writeMu             sync.RWMutex // writer-only gate (NEVER taken by dashboard readers): RLock for mutations, Lock for syncDurable conflict escalation / MaintainTextIndexes
 	eventsMu            sync.RWMutex // narrow per-collection lock for mcp_events reads vs mutations
 	turnsMu             sync.RWMutex // narrow per-collection lock for agent_turns reads vs mutations
 	usageMu             sync.RWMutex // narrow per-collection lock for repo_usage reads vs mutations
 	trendsMu            sync.RWMutex // narrow per-collection lock for storage_trends reads vs mutations
-	compactMu           sync.Mutex   // serializes CompactIfNeeded (lock order: compactMu -> mu -> writeMu -> collectionMu -> syncMu)
+	compactMu           sync.Mutex   // serializes explicit CompactIfNeeded / MaintainTextIndexes (lock order: compactMu -> mu -> writeMu -> collectionMu -> syncMu)
 	syncMu              sync.Mutex   // serializes FlushAll + Checkpoint without holding mu.Lock()
 	closed              bool
 	closeSyncErr        error // non-nil if Close failed to flush/checkpoint before shutting down
@@ -260,13 +260,7 @@ func OpenControlStore(dir string) (*ControlStore, error) {
 	if err := os.MkdirAll(dbDir, 0o755); err != nil {
 		return nil, fmt.Errorf("telemetry: create dir: %w", err)
 	}
-	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
-	opts.IndexOuterLeavesInValueLog = true
-	opts.ValueLog.PointerThreshold = 512
-	opts.BackgroundCheckpointInterval = -1
-	opts.BackgroundCheckpointIdleDuration = -1
-	opts.BackgroundIndexVacuumInterval = -1
-	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+	opts := buildControlStoreTreeDBOptions(dbDir)
 
 	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
 	if err != nil {
@@ -295,6 +289,17 @@ func OpenControlStore(dir string) (*ControlStore, error) {
 	})
 	cs.coord = coordSvc
 	return cs, nil
+}
+
+func buildControlStoreTreeDBOptions(dbDir string) treedb.Options {
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
+	opts.IndexOuterLeavesInValueLog = true
+	opts.ValueLog.PointerThreshold = 512
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = 5 * time.Minute
+	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+	return opts
 }
 
 // Coord returns the shared agent messaging, lease, and coordination service backed by control.db.
@@ -801,17 +806,26 @@ func compactStorageHasDeferredPhase(phases []backenddb.CompactStoragePhaseStats)
 }
 
 func isTransientCompactConflict(err error) bool {
-	if err == nil {
+	if err == nil ||
+		backenddb.CommitPublicationAccepted(err) ||
+		errors.Is(err, collections.ErrCommitAmbiguous) ||
+		errors.Is(err, collections.ErrRecoveryRequired) ||
+		errors.Is(err, backenddb.ErrRecoveryRequired) ||
+		errors.Is(err, backenddb.ErrClosed) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	if isRetriableRootPublishErr(err) ||
 		errors.Is(err, collections.ErrConcurrentMutation) ||
-		errors.Is(err, backenddb.ErrCompactStorageAuditStale) {
+		errors.Is(err, backenddb.ErrCompactStorageAuditStale) ||
+		errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
 		return true
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "buffered root base mismatch") ||
-		strings.Contains(msg, "concurrent mutation")
+		strings.Contains(msg, "concurrent mutation") ||
+		strings.Contains(msg, "concurrent schema modification detected")
 }
 
 // MaintainTextIndexes runs debt-gated TreeDB text_v2 logical maintenance on
@@ -876,10 +890,11 @@ func (c *ControlStore) MaintainTextIndexes(ctx context.Context) (collections.Tex
 
 // CompactIfNeeded inspects control-db compaction debt and runs full TreeDB
 // storage compaction when policy debt is non-empty, reclaiming dead leaf_vlog,
-// value_vlog, and index.db slack. It never holds c.mu.Lock() or per-collection
-// read locks across I/O so concurrent dashboard and coordination readers stay
-// unblocked while writer mutations are fenced via c.writeMu and Close() remains
-// deadlock- and race-free.
+// value_vlog, and index.db slack. It relies on TreeDB's online COW/MVCC
+// compaction concurrency and never holds c.mu.Lock(), c.writeMu.Lock(),
+// c.syncMu.Lock(), or per-collection read locks across CompactStoragePlan or
+// CompactStorage so concurrent dashboard readers and live writers stay
+// unblocked while Close() remains deadlock- and race-free.
 func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompactStats, error) {
 	var stats ControlStoreCompactStats
 	if c == nil {
@@ -895,6 +910,9 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 
 	// Strict lock order: compactMu -> coord.closeMu -> coord.flushMu -> mu -> writeMu -> coord.mu / collectionMu -> syncMu.
 	// Dashboard and coord readers never acquire writeMu/compactMu/syncMu.
+	// CompactIfNeeded never holds writeMu or syncMu across CompactStoragePlan or
+	// CompactStorage (syncDurable only briefly takes syncMu, escalating to
+	// writeMu solely on a retriable root-publish conflict).
 	// Close() acquires coord.Close -> mu.Lock -> syncMu (never compactMu/writeMu).
 	c.compactMu.Lock()
 	defer c.compactMu.Unlock()
@@ -912,8 +930,6 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 	}
 
 	dbDir := filepath.Join(c.dir, "db")
-	// Perform filesystem size inspection outside writeMu.Lock() so writers are
-	// never held behind directory walks.
 	beforeUsage, walkErr := store.ScanDBDirStorageUsageContext(ctx, dbDir)
 	if walkErr != nil {
 		return stats, walkErr
@@ -940,10 +956,7 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 			return stats, err
 		}
 
-		// Acquire the writer-only fence before preflight flush and retain it
-		// through planning and compaction; always release before any retry sleep.
-		c.writeMu.Lock()
-		syncErr := c.syncDurableOnce()
+		syncErr := c.syncDurable()
 		var plan collections.CompactStorageStats
 		var planErr error
 		if syncErr == nil {
@@ -952,7 +965,6 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 			planErr = syncErr
 		}
 		if planErr != nil {
-			c.writeMu.Unlock()
 			if !isTransientCompactConflict(planErr) {
 				return stats, fmt.Errorf("telemetry: compact storage plan: %w", planErr)
 			}
@@ -975,22 +987,18 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 		ignoreLeafPack := c.leafPackUnsupported.Load()
 		stats.LeafPackUnsupported = ignoreLeafPack
 		if !hasActionableCompactDebt(plan.Storage.RemainingDebt, ignoreLeafPack) {
-			c.writeMu.Unlock()
 			stats.DurationMs = time.Since(start).Milliseconds()
 			return stats, nil
 		}
 		if err := ctx.Err(); err != nil {
-			c.writeMu.Unlock()
 			return stats, err
 		}
 
-		c.syncMu.Lock()
 		compactRes, compactErr := c.manager.CompactStorage(ctx, opts)
 		recheckPlan := false
 		if compactErr == nil && ctx.Err() == nil {
 			recheckPlan = c.settleRetiringLeafGenerationsLocked(ctx, &compactRes.Storage)
 		}
-		c.syncMu.Unlock()
 		if recheckPlan && ctx.Err() == nil {
 			if postPlan, postErr := c.manager.CompactStoragePlan(ctx, opts); postErr == nil {
 				compactRes.Storage.RemainingDebt = postPlan.Storage.RemainingDebt
@@ -1001,18 +1009,18 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 			(compactRes.Storage.RemainingDebt.ValueLogRewriteSegments > 0 ||
 				compactRes.Storage.RemainingDebt.ValueLogGCSegments > 0 ||
 				compactRes.Storage.RemainingDebt.LeafGCGenerations > 0); settlePass++ {
-			c.syncMu.Lock()
 			if c.backend != nil {
+				c.syncMu.Lock()
 				if err := c.backend.RefreshCommandWALCheckpointFallback(); err == nil {
 					_ = c.backend.Checkpoint()
 				}
+				c.syncMu.Unlock()
 			}
 			followRes, followErr := c.manager.CompactStorage(ctx, opts)
 			followRecheck := false
 			if followErr == nil && ctx.Err() == nil {
 				followRecheck = c.settleRetiringLeafGenerationsLocked(ctx, &followRes.Storage)
 			}
-			c.syncMu.Unlock()
 			if followErr != nil {
 				break
 			}
@@ -1023,7 +1031,6 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 				}
 			}
 		}
-		c.writeMu.Unlock()
 
 		if compactErr != nil {
 			if !isTransientCompactConflict(compactErr) {
@@ -1062,7 +1069,6 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 		break
 	}
 
-	// Measure post-compaction disk bytes outside writeMu.Lock().
 	if afterUsage, uErr := store.ScanDBDirStorageUsageContext(ctx, dbDir); uErr == nil {
 		stats.AfterBytes = afterUsage.TotalBytes
 	}
@@ -1081,7 +1087,7 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 // ConvergeFallback and leaves the packed source generation retiring behind the
 // pre-pack fallback slot until a subsequent CompactStorage call.
 //
-// Caller must hold c.compactMu, c.mu.RLock, c.writeMu.Lock, and c.syncMu.Lock.
+// Caller must hold c.compactMu and c.mu.RLock.
 func (c *ControlStore) settleRetiringLeafGenerationsLocked(ctx context.Context, storage *backenddb.CompactStorageStats) bool {
 	if c == nil || c.backend == nil || storage == nil {
 		return false

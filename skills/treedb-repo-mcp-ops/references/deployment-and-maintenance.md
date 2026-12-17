@@ -18,7 +18,7 @@
 | `--git-branch` | — | *(current branch upstream)* | Optional git branch to track when `--git-poll` is enabled |
 | `--gh-poll` | — | `60s` | GitHub incremental poll interval (`0` disables) |
 | `--watch-debounce` | — | `1200ms` | Filesystem change debounce window |
-| `--maintain-interval` | — | `5m` | Periodic `MaintainTextIndexes` sealing/compaction (`0` disables) |
+| `--maintain-interval` | — | `5m` | Deprecated no-op for live daemon DB maintenance (retained for config/flag compatibility; TreeDB self-maintains storage, `text_v2`, column parts, and `index.db` vacuum automatically) |
 | `--max-file-bytes` | — | `2097152` (2 MiB) | Max single indexed file size |
 | `--chunk-size` | — | `3000` | Target chunk size in runes |
 | `--chunk-overlap` | — | `300` | Chunk overlap in runes |

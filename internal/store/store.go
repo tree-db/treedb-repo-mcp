@@ -226,40 +226,43 @@ func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync, backgr
 	opts.ValueLog.PointerThreshold = 512
 	opts.BackgroundCheckpointInterval = -1
 	opts.BackgroundCheckpointIdleDuration = -1
-	// Keep one-shot Open / OpenForSync callers out of background index vacuuming
-	// so finite jobs (snapshot, import, bulk sync) run compaction deterministically
-	// via explicit Maintain() -> CompactStorage.
-	opts.BackgroundIndexVacuumInterval = -1
-	// Disable background generational value-log maintenance so compaction
-	// runs deterministically inside explicit Maintain() -> CompactStorage.
+	// Disable background generational value-log maintenance; TreeDB's built-in
+	// bgStorageMaintainWorker and bgVac self-maintain long-lived daemon stores.
 	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 	if bulkSync {
-		// Bound bulk-ingest read/frame cache memory so one-shot syncs keep peak
-		// RSS low without shrinking daemon/query serving caches or lowering
-		// TreeDB's default FlushThreshold (which would amplify COW leaf rewrites).
+		// One-shot bulk sync: disable background storage compaction and index
+		// vacuuming so finite jobs run compaction deterministically via explicit
+		// Maintain() -> CompactStorage, and bound read/frame cache memory.
+		opts.BackgroundIndexVacuumInterval = -1
+		opts.BackgroundStorageCompactionInterval = -1
 		opts.LeafPageReadCacheEntries = 8192
 		opts.ValueLog.GroupedFrameCacheEntries = 512
 		opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
-	} else if lowMemoryCache {
-		// Standalone agentmemory / server-memory compat processes serve focused
-		// memory graphs rather than multi-GB code indexes, so right-size native
-		// TreeDB leaf/frame caches (~32 MiB leaf + ~16 MiB frame instead of ~152 MiB + 64 MiB).
-		opts.LeafPageReadCacheEntries = 8192
-		opts.ValueLog.GroupedFrameCacheEntries = 1024
-		opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
 	} else {
 		if backgroundIndexVacuum {
-			// Long-lived daemon serving mode: enable conservative background
-			// index vacuuming now that snissn/gomap#5899 (#6170) validates base
-			// root descriptors before Command WAL append so concurrent
-			// VacuumIndexOnline cannot poison the handle.
+			// Long-lived daemon serving mode: enable TreeDB's background index
+			// vacuuming alongside default-on bgStorageMaintainWorker (which also
+			// runs CollectionManager's text_v2 / vector / column-part hooks).
 			opts.BackgroundIndexVacuumInterval = 5 * time.Minute
+		} else {
+			// Keep one-shot Open(cfg, false) callers (CLI/snapshot/import/tests)
+			// out of background index vacuuming so finite jobs stay deterministic.
+			opts.BackgroundIndexVacuumInterval = -1
 		}
-		// Keep hot text_v2 and code_graph_adj pages warm inside TreeDB's own
-		// bounded native caches.
-		opts.LeafPageReadCacheEntries = 32768
-		opts.ValueLog.GroupedFrameCacheEntries = 4096
-		opts.ValueLog.GroupedFrameCacheMaxBytes = 64 << 20
+		if lowMemoryCache {
+			// Standalone agentmemory / server-memory compat processes serve focused
+			// memory graphs rather than multi-GB code indexes, so right-size native
+			// TreeDB leaf/frame caches (~32 MiB leaf + ~16 MiB frame instead of ~152 MiB + 64 MiB).
+			opts.LeafPageReadCacheEntries = 8192
+			opts.ValueLog.GroupedFrameCacheEntries = 1024
+			opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
+		} else {
+			// Keep hot text_v2 and code_graph_adj pages warm inside TreeDB's own
+			// bounded native caches.
+			opts.LeafPageReadCacheEntries = 32768
+			opts.ValueLog.GroupedFrameCacheEntries = 4096
+			opts.ValueLog.GroupedFrameCacheMaxBytes = 64 << 20
+		}
 	}
 	return opts
 }
@@ -275,10 +278,11 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 // lean server-memory compat index schema (namespace + sm_trigrams).
 func OpenForMemory(cfg config.Config, readOnly bool, serverMemoryCompat bool) (*Store, error) {
 	return openWithOptions(cfg, openOptions{
-		ReadOnly:           readOnly,
-		MemoryOnly:         true,
-		LowMemoryCache:     true,
-		ServerMemoryCompat: serverMemoryCompat,
+		ReadOnly:              readOnly,
+		BackgroundIndexVacuum: !readOnly,
+		MemoryOnly:            true,
+		LowMemoryCache:        true,
+		ServerMemoryCompat:    serverMemoryCompat,
 	})
 }
 
@@ -893,12 +897,34 @@ func (s *Store) settleRetiringLeafGenerations(ctx context.Context, storage *back
 		storage.LeafGenerationGC.GenerationsRetiring == 0 {
 		return nil
 	}
-	gcStats, err := s.backend.LeafGenerationGC(ctx, backenddb.LeafGenerationGCOptions{
-		ConvergeFallback:           true,
-		DetachSealedCurrentWriters: true,
-	})
-	if err != nil {
-		return fmt.Errorf("settle retiring leaf generations: %w", err)
+	const maxAttempts = 4
+	var (
+		gcStats backenddb.LeafGenerationGCStats
+		err     error
+	)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		gcStats, err = s.backend.LeafGenerationGC(ctx, backenddb.LeafGenerationGCOptions{
+			ConvergeFallback:           true,
+			DetachSealedCurrentWriters: true,
+		})
+		if err == nil {
+			break
+		}
+		if !isRetryableMaintainError(err) {
+			return fmt.Errorf("settle retiring leaf generations: %w", err)
+		}
+		if attempt+1 == maxAttempts {
+			// Concurrent writers or auto-maintenance kept advancing the
+			// recoverable root set; defer physical leaf-generation GC cleanly
+			// instead of failing Maintain/CompactStorage.
+			return nil
+		}
+		if waitErr := waitRetryBackoff(ctx, attempt); waitErr != nil {
+			return waitErr
+		}
 	}
 	storage.LeafGenerationGC.GenerationsRetiring = gcStats.GenerationsRetiring
 	storage.LeafGenerationGC.GenerationsDeleted += gcStats.GenerationsDeleted
@@ -2043,7 +2069,8 @@ func isRetryableMaintainError(err error) bool {
 	return isRetryableVectorIndexRebuildError(err) ||
 		isRetryableColumnAssetGCError(err) ||
 		isRetryableOrderedRootPublishConflict(err) ||
-		errors.Is(err, backenddb.ErrCompactStorageAuditStale)
+		errors.Is(err, backenddb.ErrCompactStorageAuditStale) ||
+		errors.Is(err, backenddb.ErrRecoverableRootSetStale)
 }
 
 func waitRetryBackoff(ctx context.Context, attempt int) error {

@@ -3,8 +3,17 @@ package traces
 import (
 	"context"
 	"fmt"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 func TestTraceStore_MaintainTextIndexes_And_CompactColumnParts_WithEngineRLS(t *testing.T) {
@@ -111,5 +120,239 @@ func TestTraceStore_MaintainTextIndexes_NoOpWhenBM25Disabled(t *testing.T) {
 	}
 	if stats.CollectionsScanned != 0 || stats.IndexesRewritten != 0 {
 		t.Fatalf("expected zero stats when BM25 disabled, got %+v", stats)
+	}
+}
+
+func TestOpenTraceStore_EnablesTreeDBSelfMaintenance(t *testing.T) {
+	opts := buildTraceStoreTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), TraceStoreOptions{EnableBM25: true})
+	if opts.BackgroundIndexVacuumInterval < 0 {
+		t.Fatalf("traces BackgroundIndexVacuumInterval = %v, want >= 0 (enabled)", opts.BackgroundIndexVacuumInterval)
+	}
+	if opts.BackgroundStorageCompactionInterval < 0 {
+		t.Fatalf("traces BackgroundStorageCompactionInterval = %v, want >= 0 (enabled)", opts.BackgroundStorageCompactionInterval)
+	}
+
+	_, closeDB, statsSnap, err := treedb.OpenBackendWithCachedLeafLogStats(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLogStats: %v", err)
+	}
+	defer func() {
+		if err := closeDB(); err != nil {
+			t.Errorf("closeDB: %v", err)
+		}
+	}()
+
+	snap := statsSnap()
+	if runtime.GOOS != "windows" && snap["treedb.bg_vacuum.enabled"] != "true" {
+		t.Fatalf("treedb.bg_vacuum.enabled = %q, want %q", snap["treedb.bg_vacuum.enabled"], "true")
+	}
+	if snap["treedb.bg_storage_compact.enabled"] != "true" {
+		t.Fatalf("treedb.bg_storage_compact.enabled = %q, want %q", snap["treedb.bg_storage_compact.enabled"], "true")
+	}
+
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{EnableBM25: true})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer func() { _ = ts.Close() }()
+
+	bgStats := store.ExtractBGCompactStats(ts.backend)
+	if bgStats["treedb.bg_storage_compact.enabled"] != "true" {
+		t.Fatalf("OpenTraceStore bg_storage_compact.enabled = %q, want %q", bgStats["treedb.bg_storage_compact.enabled"], "true")
+	}
+}
+
+func TestTraceStore_CompactIfNeeded_DoesNotBlockConcurrentWriteSpans(t *testing.T) {
+	ctx := context.Background()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{EnableBM25: true})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer func() { _ = ts.Close() }()
+
+	now := time.Now().UTC()
+	payload := strings.Repeat("trace-compaction-payload-", 48)
+	for b := 0; b < 8; b++ {
+		batch := make([]SpanRecord, 0, 32)
+		for i := 0; i < 32; i++ {
+			idx := b*32 + i
+			age := 100 * 24 * time.Hour
+			if idx%4 == 0 {
+				age = time.Hour
+			}
+			batch = append(batch, SpanRecord{
+				TraceID:    fmt.Sprintf("tr-%02d", b),
+				SpanID:     fmt.Sprintf("sp-%03d", idx),
+				StartNs:    now.Add(-age).UnixNano(),
+				DurationMs: 12,
+				Status:     "ok",
+				InputText:  fmt.Sprintf("in-%d %s", idx, payload),
+				OutputText: fmt.Sprintf("out-%d %s", idx, payload),
+			})
+		}
+		if _, err := ts.WriteSpans(ctx, batch); err != nil {
+			t.Fatalf("WriteSpans batch %d: %v", b, err)
+		}
+		if err := ts.SyncDurable(); err != nil {
+			t.Fatalf("SyncDurable batch %d: %v", b, err)
+		}
+	}
+	if _, err := ts.Prune(ctx, now); err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+
+	// Deterministic proof: holding ts.writeMu.Lock() (simulating an active
+	// WriteSpans/Prune writer) MUST NOT block CompactIfNeeded.
+	ts.writeMu.Lock()
+	compactDone := make(chan error, 1)
+	go func() {
+		_, cErr := ts.CompactIfNeeded(ctx)
+		compactDone <- cErr
+	}()
+	select {
+	case cErr := <-compactDone:
+		ts.writeMu.Unlock()
+		if cErr != nil {
+			t.Fatalf("CompactIfNeeded while writeMu held failed: %v", cErr)
+		}
+	case <-time.After(10 * time.Second):
+		ts.writeMu.Unlock()
+		t.Fatal("CompactIfNeeded deadlocked/blocked waiting on writeMu")
+	}
+
+	// Concurrent live WriteSpans + CompactIfNeeded under -race must complete
+	// cleanly with zero errors or data races.
+	stopWrite := make(chan struct{})
+	var writeWG sync.WaitGroup
+	var writeErr error
+	writeWG.Add(1)
+	go func() {
+		defer writeWG.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stopWrite:
+				return
+			default:
+			}
+			_, err := ts.WriteSpans(ctx, []SpanRecord{{
+				TraceID:    "tr-concurrent",
+				SpanID:     fmt.Sprintf("sp-live-%d", i),
+				StartNs:    now.UnixNano(),
+				DurationMs: 5,
+				Status:     "ok",
+				InputText:  "concurrent live span",
+			}})
+			if err != nil {
+				writeErr = err
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	for i := 0; i < 2; i++ {
+		if _, err := ts.CompactIfNeeded(ctx); err != nil {
+			close(stopWrite)
+			writeWG.Wait()
+			t.Fatalf("concurrent CompactIfNeeded #%d failed: %v", i, err)
+		}
+	}
+	close(stopWrite)
+	writeWG.Wait()
+	if writeErr != nil {
+		t.Fatalf("concurrent WriteSpans failed during CompactIfNeeded: %v", writeErr)
+	}
+}
+
+func TestTraceStore_TreeDBAutoMaintenanceHookCompactsColumnPartsAndReducesDebt(t *testing.T) {
+	ctx := context.Background()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{
+		EnableBM25:      true,
+		EnableEngineRLS: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer func() { _ = ts.Close() }()
+
+	base := time.Now().UTC().Add(-2 * time.Hour)
+	// Exceed collections.DefaultTypedStorageCompactPartThreshold (16) so the
+	// TreeDB StorageMaintenanceCoordinatorHook sees real insert-only part
+	// compaction debt and merges parts automatically without daemon loops.
+	for b := 0; b < 18; b++ {
+		batch := make([]SpanRecord, 0, 4)
+		for i := 0; i < 4; i++ {
+			idx := b*4 + i
+			batch = append(batch, SpanRecord{
+				TraceID:      fmt.Sprintf("auto-trace-%02d", b),
+				SpanID:       fmt.Sprintf("auto-span-%03d", idx),
+				TenantID:     fmt.Sprintf("tenant-%d", idx%2),
+				SessionID:    "sess-auto",
+				AgentID:      "agent-auto",
+				Client:       "codex",
+				Repo:         "tree-db/treedb-repo-mcp",
+				Model:        "gpt-5",
+				Status:       "ok",
+				StartNs:      base.Add(time.Duration(idx) * time.Second).UnixNano(),
+				DurationMs:   15,
+				InputTokens:  80,
+				OutputTokens: 40,
+				InputText:    fmt.Sprintf("auto hook input %d", idx),
+				OutputText:   fmt.Sprintf("auto hook output %d", idx),
+			})
+		}
+		if _, err := ts.WriteSpans(ctx, batch); err != nil {
+			t.Fatalf("WriteSpans batch %d: %v", b, err)
+		}
+		if err := ts.SyncDurable(); err != nil {
+			t.Fatalf("SyncDurable batch %d: %v", b, err)
+		}
+	}
+
+	planOpts := collections.CompactStorageOptions{
+		Mode:                    backenddb.CompactStorageFull,
+		AllowStaleAuditSnapshot: true,
+	}
+	planBefore, err := ts.manager.CompactStoragePlan(ctx, planOpts)
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(before): %v", err)
+	}
+	if !planBefore.TypedStorage[ColSpans].RemainingPartCompactionDebt {
+		t.Fatalf("expected typed-column part compaction debt before TreeDB auto-maintenance hook, got %+v", planBefore.TypedStorage[ColSpans])
+	}
+
+	coordPlan, err := ts.backend.PlanStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("PlanStorageMaintenanceCoordinatorHooks: %v", err)
+	}
+	if !coordPlan.StructuralDebt {
+		t.Fatalf("expected TreeDB coordinator hook to detect trace typed-column StructuralDebt, got %+v", coordPlan)
+	}
+
+	didWork, err := ts.backend.RunStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks: %v", err)
+	}
+	if !didWork {
+		t.Fatalf("expected TreeDB coordinator hook to compact trace column parts (didWork=false)")
+	}
+
+	planAfter, err := ts.manager.CompactStoragePlan(ctx, planOpts)
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(after): %v", err)
+	}
+	if planAfter.TypedStorage[ColSpans].RemainingPartCompactionDebt {
+		t.Fatalf("expected typed-column part compaction debt cleared by TreeDB auto-maintenance hook, got %+v", planAfter.TypedStorage[ColSpans])
+	}
+
+	rollups, err := ts.ComputeRollups(ctx, RollupQuery{
+		Scope:         &SecurityContext{TenantID: "tenant-0"},
+		ForceColumnar: true,
+	})
+	if err != nil {
+		t.Fatalf("ComputeRollups after TreeDB auto-maintenance hook: %v", err)
+	}
+	if rollups.TotalSpans != 36 {
+		t.Fatalf("expected 36 spans for tenant-0 after TreeDB auto-maintenance hook, got %d", rollups.TotalSpans)
 	}
 }

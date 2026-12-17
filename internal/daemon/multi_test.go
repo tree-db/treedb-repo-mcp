@@ -387,10 +387,9 @@ func TestMultiDaemon_MaintainControlStorePostPruneAndPeriodic(t *testing.T) {
 		}
 	}
 
-	// Prune path: future timestamp prunes all 600 expired events and runs
-	// CompactIfNeeded so post-prune debt is reclaimed deterministically even
-	// under continuous writes (where background auto-maintenance can starve on
-	// stale audit plans).
+	// Prune path: future timestamp prunes all 600 expired events without running
+	// daemon-side compaction (TreeDB's built-in background maintainers handle
+	// compaction automatically).
 	md.maintainControlStore(context.Background(), time.Now().UTC().Add(100*24*time.Hour), true)
 
 	logMu.Lock()
@@ -399,11 +398,11 @@ func TestMultiDaemon_MaintainControlStorePostPruneAndPeriodic(t *testing.T) {
 	if !strings.Contains(joined, "pruned 600 old mcp_events") {
 		t.Fatalf("expected prune log entry, got:\n%s", joined)
 	}
-	if !strings.Contains(joined, "compacted control-db:") {
-		t.Fatalf("expected maintainControlStore to compact post-prune debt, got:\n%s", joined)
+	if strings.Contains(joined, "compacted control-db:") || strings.Contains(joined, "maintained control-db text indexes:") {
+		t.Fatalf("expected maintainControlStore to perform only app-level Prune (no daemon compaction), got:\n%s", joined)
 	}
 
-	// Non-prune pass must be an idempotent no-op once debt is cleared.
+	// Non-prune pass must be a pure no-op.
 	logMu.Lock()
 	logs = nil
 	logMu.Unlock()
@@ -411,15 +410,21 @@ func TestMultiDaemon_MaintainControlStorePostPruneAndPeriodic(t *testing.T) {
 	logMu.Lock()
 	periodicLogs := strings.Join(logs, "\n")
 	logMu.Unlock()
-	if strings.Contains(periodicLogs, "compacted control-db") || strings.Contains(periodicLogs, "deferred control-db") || strings.Contains(periodicLogs, "failed") {
-		t.Fatalf("expected clean no-op when doPrune=false after compaction, got:\n%s", periodicLogs)
+	if periodicLogs != "" {
+		t.Fatalf("expected clean no-op when doPrune=false, got:\n%s", periodicLogs)
 	}
 
-	// Explicit follow-up CompactIfNeeded must also be an idempotent no-op.
+	// Explicit operator CompactIfNeeded still compacts post-prune debt cleanly
+	// and is idempotent on a second call.
 	if st, err := cs.CompactIfNeeded(context.Background()); err != nil {
-		t.Fatalf("explicit CompactIfNeeded after maintainControlStore: %v", err)
+		t.Fatalf("explicit CompactIfNeeded(1): %v", err)
+	} else if !st.Compacted {
+		t.Fatalf("expected explicit CompactIfNeeded to compact post-prune debt, got %+v", st)
+	}
+	if st, err := cs.CompactIfNeeded(context.Background()); err != nil {
+		t.Fatalf("explicit CompactIfNeeded(2): %v", err)
 	} else if st.Compacted {
-		t.Fatalf("expected zero remaining debt after maintainControlStore compaction, got %+v", st)
+		t.Fatalf("expected zero remaining debt after explicit CompactIfNeeded, got %+v", st)
 	}
 }
 
@@ -475,11 +480,14 @@ func TestMultiDaemon_MaintainTraceStoreAndGlobalMemory(t *testing.T) {
 	}
 	ctx := context.Background()
 	now := time.Now().UTC()
-	for b := 0; b < 5; b++ {
-		batch := make([]traces.SpanRecord, 0, 6)
-		for i := 0; i < 6; i++ {
-			idx := b*6 + i
-			start := now.Add(-time.Duration(idx) * time.Second).UnixNano()
+	for b := 0; b < 3; b++ {
+		batch := make([]traces.SpanRecord, 0, 4)
+		for i := 0; i < 4; i++ {
+			idx := b*4 + i
+			age := time.Duration(idx) * time.Second
+			if i == 0 {
+				age = 100 * 24 * time.Hour // expired beyond MetadataTTL
+			}
 			batch = append(batch, traces.SpanRecord{
 				TraceID:    fmt.Sprintf("tr-%02d", b),
 				SpanID:     fmt.Sprintf("sp-%03d", idx),
@@ -490,7 +498,7 @@ func TestMultiDaemon_MaintainTraceStoreAndGlobalMemory(t *testing.T) {
 				Repo:       "org/demo",
 				Model:      "gpt-5",
 				Status:     "ok",
-				StartNs:    start,
+				StartNs:    now.Add(-age).UnixNano(),
 				DurationMs: 10,
 				InputText:  fmt.Sprintf("input %d", idx),
 				OutputText: fmt.Sprintf("output %d", idx),
@@ -501,47 +509,47 @@ func TestMultiDaemon_MaintainTraceStoreAndGlobalMemory(t *testing.T) {
 		}
 	}
 
-	// Periodic (doPrune=false) pass must automatically compact traces-db column parts.
+	// Non-prune pass must be a pure no-op (no daemon-side column-part, text_v2,
+	// or storage compaction; TreeDB self-maintains those automatically).
 	md.maintainTraceStore(ctx, now, false)
 	logMu.Lock()
-	firstLogs := strings.Join(logs, "\n")
+	noPruneLogs := strings.Join(logs, "\n")
 	logs = nil
 	logMu.Unlock()
-	if !strings.Contains(firstLogs, "compacted traces-db column parts: rows=30") {
-		t.Fatalf("expected automatic column-part compaction log, got:\n%s", firstLogs)
-	}
-	if strings.Contains(firstLogs, "failed") {
-		t.Fatalf("unexpected error in maintainTraceStore logs:\n%s", firstLogs)
+	if noPruneLogs != "" {
+		t.Fatalf("expected no-op on maintainTraceStore(doPrune=false), got:\n%s", noPruneLogs)
 	}
 
-	// Second periodic pass must be an idempotent no-op with zero compaction logs.
-	md.maintainTraceStore(ctx, now, false)
+	// Prune pass runs only app-level TTL Prune without daemon-side compaction.
+	md.maintainTraceStore(ctx, now, true)
 	logMu.Lock()
-	secondLogs := strings.Join(logs, "\n")
-	logs = nil
+	pruneLogs := strings.Join(logs, "\n")
 	logMu.Unlock()
-	if strings.Contains(secondLogs, "compacted traces-db column parts") || strings.Contains(secondLogs, "failed") {
-		t.Fatalf("expected idempotent no-op on second maintainTraceStore pass, got:\n%s", secondLogs)
+	if !strings.Contains(pruneLogs, "pruned traces-db: stripped=0 payloads, deleted=3 expired spans") {
+		t.Fatalf("expected app-level TTL prune log, got:\n%s", pruneLogs)
+	}
+	if strings.Contains(pruneLogs, "compacted traces-db") || strings.Contains(pruneLogs, "maintained traces-db") || strings.Contains(pruneLogs, "failed") {
+		t.Fatalf("unexpected daemon compaction or error log in maintainTraceStore:\n%s", pruneLogs)
 	}
 
-	// Global memory periodic maintenance must execute cleanly without errors.
-	if md.GlobalMemory() == nil {
-		t.Fatal("expected GlobalMemory to be initialized")
+	// Verify live daemon stores (traces-db, global-memory, repo) open with
+	// TreeDB's built-in background storage compaction active.
+	if snap := ts.InspectStorageHygiene(ctx); snap.BGCompactStats["treedb.bg_storage_compact.enabled"] != "true" {
+		t.Fatalf("expected traces-db bg_storage_compact enabled, got %+v", snap.BGCompactStats)
+	}
+	if md.globalStore == nil || md.GlobalMemory() == nil {
+		t.Fatal("expected GlobalMemory and globalStore to be initialized")
+	}
+	if snap := md.globalStore.InspectStorageHygiene(ctx); snap.BGCompactStats["treedb.bg_storage_compact.enabled"] != "true" {
+		t.Fatalf("expected global-memory bg_storage_compact enabled, got %+v", snap.BGCompactStats)
 	}
 	if _, err := md.GlobalMemory().Retain(ctx, memory.RetainInput{
 		Namespace: "global",
 		Kind:      "fact",
-		Title:     "Periodic maintenance test",
-		Body:      "Verify MultiDaemon.maintainGlobalMemory runs text_v2 maintenance cleanly.",
+		Title:     "TreeDB self-maintenance test",
+		Body:      "Verify global-memory writes work cleanly under TreeDB self-maintenance.",
 	}); err != nil {
 		t.Fatalf("GlobalMemory.Retain: %v", err)
-	}
-	md.maintainGlobalMemory(ctx)
-	logMu.Lock()
-	globalLogs := strings.Join(logs, "\n")
-	logMu.Unlock()
-	if strings.Contains(globalLogs, "failed") {
-		t.Fatalf("unexpected error in maintainGlobalMemory logs:\n%s", globalLogs)
 	}
 }
 

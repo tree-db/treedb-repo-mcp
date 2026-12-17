@@ -183,7 +183,10 @@ func buildStatusReportWithStorage(st *store.Store, rt *DaemonRuntimeStatus, cols
 	return rep
 }
 
-const defaultReopenCooldown = 5 * time.Second
+const (
+	defaultReopenCooldown  = 5 * time.Second
+	defaultStorageCacheTTL = 30 * time.Second
+)
 
 type daemonRuntime struct {
 	store  *store.Store
@@ -192,8 +195,10 @@ type daemonRuntime struct {
 }
 
 // Daemon owns the single read-write TreeDB Store for one repository, runs
-// realtime filesystem watching + periodic GitHub polling + TreeDB maintenance,
-// and exposes MCP and health HTTP endpoints over a Unix socket and optional TCP addr.
+// realtime filesystem watching + periodic Git/GitHub polling, and exposes MCP
+// and health HTTP endpoints over a Unix socket and optional TCP addr.
+// Routine TreeDB storage, text_v2, column-part, and index vacuum maintenance
+// is handled automatically by TreeDB's built-in background maintainers.
 type Daemon struct {
 	cfg             config.Config
 	storeMu         sync.RWMutex
@@ -211,6 +216,7 @@ type Daemon struct {
 	openStoreFn       func(config.Config, bool) (*store.Store, error)
 	lastReopenAttempt time.Time // protected by syncMu
 	storeNeedsReopen  atomic.Bool
+	reopenWakeCh      chan struct{}
 
 	warmupMu     sync.Mutex
 	warmupCancel context.CancelFunc
@@ -221,39 +227,35 @@ type Daemon struct {
 	syncMu      sync.Mutex
 	maintainSem chan struct{}
 
-	stateMu               sync.Mutex
-	startedAt             time.Time
-	watching              bool
-	watchDegraded         bool
-	watchedDirs           int
-	gitPolling            bool
-	gitPullsApplied       int64
-	gitSyncPending        bool
-	githubPolling         bool
-	repoChangesApplied    int64
-	dirtyWrites           bool
-	writeGen              uint64
-	maintainedWriteGen    uint64
-	storageGen            uint64
-	initialSyncing        bool
-	lastGitPoll           time.Time
-	lastRepoSync          time.Time
-	lastGitHubSync        time.Time
-	lastMaintain          time.Time
-	lastIdleDebtCheck     time.Time
-	idleDebtCheckInterval time.Duration
-	idleDebtMinBytes      int64
-	lastGitSkip           string
-	lastGitError          string
-	lastRepoError         string
-	lastGitHubError       string
-	ghRateLogUntil        time.Time
-	ghPollIntervalFn      func() time.Duration
-	ghPollWakeCh          chan struct{}
+	stateMu            sync.Mutex
+	startedAt          time.Time
+	watching           bool
+	watchDegraded      bool
+	watchedDirs        int
+	gitPolling         bool
+	gitPullsApplied    int64
+	gitSyncPending     bool
+	githubPolling      bool
+	repoChangesApplied int64
+	storageGen         uint64
+	initialSyncing     bool
+	lastGitPoll        time.Time
+	lastRepoSync       time.Time
+	lastGitHubSync     time.Time
+	lastMaintain       time.Time
+	lastGitSkip        string
+	lastGitError       string
+	lastRepoError      string
+	lastGitHubError    string
+	ghRateLogUntil     time.Time
+	ghPollIntervalFn   func() time.Duration
+	ghPollWakeCh       chan struct{}
 
 	storageMu          sync.Mutex
 	storageCacheValid  bool
 	storageCacheGen    uint64
+	storageCacheAt     time.Time
+	storageCacheTTL    time.Duration
 	storageCacheDisk   int64
 	storageCacheCorpus corpusCounts
 
@@ -332,6 +334,7 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 		reopenCooldown:   defaultReopenCooldown,
 		nowFn:            time.Now,
 		openStoreFn:      openDaemonStore,
+		reopenWakeCh:     make(chan struct{}, 1),
 		startedAt:        time.Now().UTC(),
 		ghPollIntervalFn: opts.GitHubPollIntervalFn,
 		ghPollWakeCh:     make(chan struct{}, 1),
@@ -343,15 +346,12 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 	return d, nil
 }
 
-// MarkDirtyWrites records that the repo store received a write and needs
-// background maintenance on the next maintenance tick.
+// MarkDirtyWrites invalidates cached storage telemetry after a store mutation.
 func (d *Daemon) MarkDirtyWrites() {
 	if d == nil {
 		return
 	}
 	d.stateMu.Lock()
-	d.dirtyWrites = true
-	d.writeGen++
 	d.storageGen++
 	d.stateMu.Unlock()
 }
@@ -549,17 +549,29 @@ func (d *Daemon) invalidateStorageCache() {
 	d.stateMu.Unlock()
 }
 
+func (d *Daemon) notifyStoreReopenPending() {
+	if d == nil || d.reopenWakeCh == nil {
+		return
+	}
+	select {
+	case d.reopenWakeCh <- struct{}{}:
+	default:
+	}
+}
+
 // recoverStoreLocked closes the active TreeDB store (releasing its exclusive
 // LOCK) and reopens it read-write while holding d.syncMu, enforcing a bounded
 // cooldown between reopen attempts.
 func (d *Daemon) recoverStoreLocked(ctx context.Context) error {
 	d.storeNeedsReopen.Store(true)
 	if ctx != nil && ctx.Err() != nil {
+		d.notifyStoreReopenPending()
 		return ctx.Err()
 	}
 	now := d.now()
 	if d.reopenCooldown > 0 && !d.lastReopenAttempt.IsZero() {
 		if elapsed := now.Sub(d.lastReopenAttempt); elapsed >= 0 && elapsed < d.reopenCooldown {
+			d.notifyStoreReopenPending()
 			return fmt.Errorf("store reopen cooldown active (%s remaining)", (d.reopenCooldown - elapsed).Round(time.Millisecond))
 		}
 	}
@@ -589,6 +601,7 @@ func (d *Daemon) recoverStoreLocked(ctx context.Context) error {
 	newStore, openErr := d.openStore(d.Config(), false)
 	if openErr != nil {
 		d.storeNeedsReopen.Store(true)
+		d.notifyStoreReopenPending()
 		d.invalidateStorageCache()
 		return fmt.Errorf("reopen store: %w", openErr)
 	}
@@ -732,6 +745,7 @@ func (d *Daemon) runStoreWriteLocked(ctx context.Context, fn func(st *store.Stor
 	retryErr := fn(st)
 	if store.IsReopenRequiredError(retryErr) {
 		d.storeNeedsReopen.Store(true)
+		d.notifyStoreReopenPending()
 	}
 	return retryErr
 }
@@ -791,8 +805,6 @@ func (d *Daemon) RunESBulkWrite(ctx context.Context, fn func(st *store.Store) er
 		d.storageMu.Unlock()
 
 		d.stateMu.Lock()
-		d.dirtyWrites = true
-		d.writeGen++
 		d.storageGen++
 		d.stateMu.Unlock()
 	}
@@ -876,9 +888,16 @@ func (d *Daemon) cachedStorageMetrics() (int64, corpusCounts) {
 	d.storageMu.Lock()
 	defer d.storageMu.Unlock()
 
+	now := d.now()
+	ttl := d.storageCacheTTL
+	if ttl <= 0 {
+		ttl = defaultStorageCacheTTL
+	}
 	genBefore := d.currentStorageGen()
-	if d.storageCacheValid && d.storageCacheGen == genBefore {
-		return d.storageCacheDisk, d.storageCacheCorpus
+	if d.storageCacheValid && d.storageCacheGen == genBefore && !d.storageCacheAt.IsZero() {
+		if elapsed := now.Sub(d.storageCacheAt); elapsed >= 0 && elapsed < ttl {
+			return d.storageCacheDisk, d.storageCacheCorpus
+		}
 	}
 	diskBytes := st.DiskUsageBytes()
 	corpus := computeCorpusCounts(st)
@@ -886,6 +905,7 @@ func (d *Daemon) cachedStorageMetrics() (int64, corpusCounts) {
 	if genAfter == genBefore {
 		d.storageCacheValid = true
 		d.storageCacheGen = genAfter
+		d.storageCacheAt = now
 		d.storageCacheDisk = diskBytes
 		d.storageCacheCorpus = corpus
 	}
@@ -980,9 +1000,6 @@ func (d *Daemon) triggerSync(ctx context.Context, doRepo, doGitHub, doMaintain, 
 		if !ok {
 			res.Errors = append(res.Errors, fmt.Sprintf("maintain: %v", ctx.Err()))
 		} else {
-			d.stateMu.Lock()
-			gen := d.writeGen
-			d.stateMu.Unlock()
 			mStats, err := d.maintainLocked(ctx, true, true)
 			release()
 			if err != nil {
@@ -994,11 +1011,6 @@ func (d *Daemon) triggerSync(ctx context.Context, doRepo, doGitHub, doMaintain, 
 				now := d.now()
 				d.stateMu.Lock()
 				d.lastMaintain = now
-				d.lastIdleDebtCheck = now
-				d.maintainedWriteGen = gen
-				if d.writeGen == gen {
-					d.dirtyWrites = false
-				}
 				d.storageGen++
 				d.stateMu.Unlock()
 				res.Maintain = &mStats
@@ -1142,9 +1154,6 @@ func (d *Daemon) RunEmbeddingBackfill(ctx context.Context, progressFn func(done,
 	if !ok {
 		return fmt.Errorf("post-backfill maintain: %w", ctx.Err())
 	}
-	d.stateMu.Lock()
-	gen := d.writeGen
-	d.stateMu.Unlock()
 	_, mErr := d.maintainLocked(ctx, true, true)
 	release()
 	if mErr != nil {
@@ -1153,11 +1162,6 @@ func (d *Daemon) RunEmbeddingBackfill(ctx context.Context, progressFn func(done,
 	now := d.now()
 	d.stateMu.Lock()
 	d.lastMaintain = now
-	d.lastIdleDebtCheck = now
-	d.maintainedWriteGen = gen
-	if d.writeGen == gen {
-		d.dirtyWrites = false
-	}
 	d.storageGen++
 	d.stateMu.Unlock()
 	d.startVectorWarmup(ctx)
@@ -1219,8 +1223,6 @@ func (d *Daemon) setRepoSyncResult(err error, changed bool) {
 	d.lastRepoError = ""
 	if changed {
 		d.repoChangesApplied++
-		d.dirtyWrites = true
-		d.writeGen++
 		d.storageGen++
 	}
 	d.stateMu.Unlock()
@@ -1242,8 +1244,6 @@ func (d *Daemon) setGitHubSyncResult(err error, changed bool) {
 	}
 	d.lastGitHubError = ""
 	if changed {
-		d.dirtyWrites = true
-		d.writeGen++
 		d.storageGen++
 	}
 }
@@ -1419,9 +1419,10 @@ func (d *Daemon) pollGitAndSync(ctx context.Context, syncEvenIfUnchanged bool) (
 }
 
 // StartBackgroundSync launches the filesystem watcher, optional remote git
-// mirror poller, GitHub poller, and periodic TreeDB maintenance goroutines.
-// Returns a wait function that blocks until all background loops exit after ctx
-// is canceled.
+// mirror poller, GitHub poller, and event-driven store-reopen recovery
+// goroutines. Periodic DB maintenance is delegated to TreeDB's built-in
+// background maintainers. Returns a wait function that blocks until all
+// background loops exit after ctx is canceled.
 func (d *Daemon) StartBackgroundSync(ctx context.Context) func() {
 	var wg sync.WaitGroup
 
@@ -1458,13 +1459,11 @@ func (d *Daemon) StartBackgroundSync(ctx context.Context) func() {
 		}()
 	}
 
-	if d.cfg.MaintainInterval > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			d.runMaintainLoop(ctx)
-		}()
-	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		d.runStoreReopenLoop(ctx)
+	}()
 
 	warmupDone := d.startVectorWarmup(ctx)
 
@@ -1615,128 +1614,43 @@ func (d *Daemon) runGitHubPollTick(ctx context.Context) {
 	}
 }
 
-func (d *Daemon) runMaintainLoop(ctx context.Context) {
-	ticker := time.NewTicker(d.cfg.MaintainInterval)
-	defer ticker.Stop()
+func (d *Daemon) runStoreReopenLoop(ctx context.Context) {
 	for {
+		if !d.storeNeedsReopen.Load() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-d.reopenWakeCh:
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		wait := d.reopenCooldown
+		if wait <= 0 {
+			wait = 50 * time.Millisecond
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
-			d.runMaintenance(ctx)
+		case <-timer.C:
 		}
+		d.recoverPendingStoreReopen(ctx)
 	}
 }
 
-func (d *Daemon) runMaintenance(ctx context.Context) {
-	d.stateMu.Lock()
-	dirty := d.dirtyWrites || d.writeGen != d.maintainedWriteGen
-	gen := d.writeGen
-	hasMaintained := !d.lastMaintain.IsZero()
-	d.stateMu.Unlock()
-	if !dirty {
-		if d.storeNeedsReopen.Load() {
-			d.syncMu.Lock()
-			err := d.ensureStoreOpenLocked(ctx)
-			d.syncMu.Unlock()
-			if err != nil && ctx.Err() == nil {
-				d.logf("[daemon] maintain store reopen error: %v", err)
-			}
-		}
-		// Skip maintenance completely when 0 writes have occurred since the last
-		// successful maintenance. On a freshly started daemon (hasMaintained==false),
-		// allow a one-time idle storage debt check for pre-existing debt on disk.
-		if hasMaintained || !d.shouldRunIdleDebtMaintenance(ctx) {
-			return
-		}
-	}
-	release, ok := d.acquireMaintainSlotAndSyncMu(ctx, true)
-	if !ok {
+func (d *Daemon) recoverPendingStoreReopen(ctx context.Context) {
+	if d == nil || !d.storeNeedsReopen.Load() {
 		return
 	}
-	mStats, err := d.maintainLocked(ctx, false, true)
-	release()
-	if err != nil {
-		d.stateMu.Lock()
-		d.storageGen++
-		d.stateMu.Unlock()
-		if ctx.Err() == nil {
-			d.logf("[daemon] maintain error: %v", err)
-		}
-		return
+	d.syncMu.Lock()
+	err := d.ensureStoreOpenLocked(ctx)
+	d.syncMu.Unlock()
+	if err != nil && ctx.Err() == nil {
+		d.logf("[daemon] pending store reopen error: %v", err)
 	}
-	now := d.now()
-	d.stateMu.Lock()
-	d.lastMaintain = now
-	d.lastIdleDebtCheck = now
-	d.maintainedWriteGen = gen
-	d.storageGen++
-	if d.writeGen == gen {
-		d.dirtyWrites = false
-	}
-	d.stateMu.Unlock()
-	if mStats.IndexesRewritten > 0 || mStats.StorageCompacted {
-		d.logf("[daemon] maintenance completed: collections=%d rewritten=%d compacted=%v", mStats.CollectionsScanned, mStats.IndexesRewritten, mStats.StorageCompacted)
-	}
-}
-
-const (
-	defaultIdleDebtCheckInterval       = time.Hour
-	idleDebtCompactMinBytes      int64 = 16 << 20
-	idleDebtBloatMinBytes        int64 = 1 << 20
-	idleDebtBloatRatio                 = 2.0
-)
-
-func (d *Daemon) shouldRunIdleDebtMaintenance(ctx context.Context) bool {
-	if d == nil || ctx.Err() != nil {
-		return false
-	}
-	now := time.Now().UTC()
-	d.stateMu.Lock()
-	interval := d.idleDebtCheckInterval
-	if interval <= 0 {
-		interval = defaultIdleDebtCheckInterval
-	}
-	minBytes := d.idleDebtMinBytes
-	if minBytes <= 0 {
-		minBytes = idleDebtCompactMinBytes
-	}
-	if !d.lastIdleDebtCheck.IsZero() && now.Sub(d.lastIdleDebtCheck) < interval {
-		d.stateMu.Unlock()
-		return false
-	}
-	d.lastIdleDebtCheck = now
-	d.stateMu.Unlock()
-
-	st := d.Store()
-	if st == nil || st.ReadOnly() {
-		return false
-	}
-	snap := st.InspectStorageHygiene(ctx)
-	if ctx.Err() != nil {
-		return false
-	}
-	if snap.ReclaimableColumnSegments > 0 || snap.CompactReclaimableBytes >= minBytes {
-		return true
-	}
-	for _, ts := range snap.TypedStorageDebt {
-		if ts.Enabled && (ts.RemainingPartCompactionDebt || ts.RemainingRewriteSegments > 0 || ts.RemainingGCSegments > 0) {
-			return true
-		}
-	}
-	if snap.CompactReclaimableBytes >= idleDebtBloatMinBytes {
-		coreBytes := snap.IndexDBBytes + snap.LeafLogBytes + snap.ValueLogBytes
-		if coreBytes <= 0 {
-			coreBytes = snap.TotalBytes - snap.ColumnAssetsBytes
-		}
-		if coreBytes > 0 {
-			liveBytes := coreBytes - snap.CompactReclaimableBytes
-			if liveBytes <= 0 || float64(coreBytes)/float64(liveBytes) >= idleDebtBloatRatio {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (d *Daemon) runRepoWatcher(ctx context.Context) {

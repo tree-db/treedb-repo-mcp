@@ -136,9 +136,9 @@ func TestTraceStore_SettleRetiringLeafGenerationsNoDebtQuiet(t *testing.T) {
 	defer ts.Close()
 
 	var storage backenddb.CompactStorageStats
-	recheck, err := ts.settleRetiringLeafGenerationsLocked(context.Background(), &storage)
+	recheck, err := ts.settleRetiringLeafGenerations(context.Background(), &storage)
 	if err != nil || recheck {
-		t.Fatalf("no-debt settleRetiringLeafGenerationsLocked = (%v, %v), want (false, nil)", recheck, err)
+		t.Fatalf("no-debt settleRetiringLeafGenerations = (%v, %v), want (false, nil)", recheck, err)
 	}
 }
 

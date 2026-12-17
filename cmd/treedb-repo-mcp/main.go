@@ -20,6 +20,7 @@ import (
 	"time"
 
 	treedb "treedb.dev"
+
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
 	"github.com/tree-db/treedb-repo-mcp/internal/crypto"
@@ -133,7 +134,7 @@ func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.gitBranch, "git-branch", "", "Optional git branch to track when --git-poll is enabled (defaults to current branch's upstream)")
 	fs.DurationVar(&f.ghPoll, "gh-poll", 60*time.Second, "GitHub incremental poll interval in daemon mode (0 to disable)")
 	fs.DurationVar(&f.watchDebounce, "watch-debounce", 1200*time.Millisecond, "Filesystem watch debounce interval")
-	fs.DurationVar(&f.maintainInt, "maintain-interval", 5*time.Minute, "Periodic TreeDB text-v2 maintenance interval (0 to disable)")
+	fs.DurationVar(&f.maintainInt, "maintain-interval", 5*time.Minute, "Deprecated no-op for live daemon DB maintenance (retained for config/flag backwards compatibility; TreeDB self-maintains storage, text_v2, column parts, and index vacuum automatically)")
 	fs.Int64Var(&f.maxFileBytes, "max-file-bytes", 2*1024*1024, "Maximum single repo file size in bytes")
 	fs.IntVar(&f.chunkSize, "chunk-size", 3000, "Target chunk size in runes")
 	fs.IntVar(&f.chunkOverlap, "chunk-overlap", 300, "Chunk overlap in runes")

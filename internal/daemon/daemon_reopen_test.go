@@ -439,18 +439,6 @@ func TestDaemonAutoReopenAllWritePaths(t *testing.T) {
 		if st := d.Status(); st.Daemon.LastGitHubError != "" {
 			t.Fatalf("expected LastGitHubError cleared, got %+v", st.Daemon)
 		}
-
-		// runMaintenance (dirtyWrites=true from gh poll IssuesFetched=1)
-		d.runMaintenance(ctx)
-		if openCalls.Load() != 4 || maintCalls.Load() != 4 {
-			t.Fatalf("runMaintenance unexpected counts: open=%d maint=%d", openCalls.Load(), maintCalls.Load())
-		}
-		d.stateMu.Lock()
-		dirty := d.dirtyWrites
-		d.stateMu.Unlock()
-		if dirty {
-			t.Fatal("expected dirtyWrites cleared after runMaintenance recovery")
-		}
 	})
 
 	t.Run("runRepoWatcher_SyncRepoPaths_NoRequeueOnSingleRetrySuccess", func(t *testing.T) {
@@ -599,30 +587,60 @@ func TestDaemonAutoReopenGitPollAndMaintenanceRecovery(t *testing.T) {
 		}
 	})
 
-	t.Run("runMaintenance_recovers_pending_reopen_when_clean", func(t *testing.T) {
+	t.Run("recoverPendingStoreReopen_recovers_pending_reopen_when_clean", func(t *testing.T) {
 		d, _ := newReopenTestDaemon(t, true)
 		var openCalls atomic.Int32
 		d.openStoreFn = func(cfg config.Config, ro bool) (*store.Store, error) {
 			openCalls.Add(1)
 			return store.Open(cfg, ro)
 		}
-		d.maintainFn = func(context.Context, *store.Store, bool, bool) (collections.TextIndexMaintenanceManagerStats, error) {
-			return collections.TextIndexMaintenanceManagerStats{}, nil
-		}
 		d.reopenCooldown = 0
 		origStore := d.Store()
 		d.storeNeedsReopen.Store(true)
 
-		d.runMaintenance(context.Background())
+		d.recoverPendingStoreReopen(context.Background())
 
 		if openCalls.Load() != 1 {
-			t.Fatalf("expected openCalls=1 during runMaintenance, got %d", openCalls.Load())
+			t.Fatalf("expected openCalls=1 during recoverPendingStoreReopen, got %d", openCalls.Load())
 		}
 		if d.storeNeedsReopen.Load() {
-			t.Fatal("expected storeNeedsReopen cleared after runMaintenance recovery")
+			t.Fatal("expected storeNeedsReopen cleared after recoverPendingStoreReopen recovery")
 		}
 		if d.Store() == nil || d.Store() == origStore {
-			t.Fatal("expected active store swapped after runMaintenance recovery")
+			t.Fatal("expected active store swapped after recoverPendingStoreReopen recovery")
+		}
+	})
+
+	t.Run("StartBackgroundSync_event_driven_store_reopen_recovery", func(t *testing.T) {
+		d, _ := newReopenTestDaemon(t, true)
+		var openCalls atomic.Int32
+		d.openStoreFn = func(cfg config.Config, ro bool) (*store.Store, error) {
+			openCalls.Add(1)
+			return store.Open(cfg, ro)
+		}
+		d.reopenCooldown = 20 * time.Millisecond
+		origStore := d.Store()
+
+		bgCtx, cancel := context.WithCancel(context.Background())
+		waitBG := d.StartBackgroundSync(bgCtx)
+		defer func() {
+			cancel()
+			waitBG()
+		}()
+
+		d.storeNeedsReopen.Store(true)
+		d.notifyStoreReopenPending()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if openCalls.Load() >= 1 && !d.storeNeedsReopen.Load() && d.Store() != nil && d.Store() != origStore {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if openCalls.Load() != 1 || d.storeNeedsReopen.Load() || d.Store() == nil || d.Store() == origStore {
+			t.Fatalf("expected background reopen recovery, got openCalls=%d needsReopen=%v swapped=%v",
+				openCalls.Load(), d.storeNeedsReopen.Load(), d.Store() != nil && d.Store() != origStore)
 		}
 	})
 }

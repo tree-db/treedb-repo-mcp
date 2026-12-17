@@ -1221,7 +1221,9 @@ func (m *MultiDaemon) RepoAliasesFor(raw string) []string {
 }
 
 // StartBackgroundSync starts fsnotify watchers, git pollers, GitHub pollers,
-// maintenance loops, the serialized GPU backfill worker, and the idle reaper.
+// the serialized GPU backfill worker, and the idle reaper/TTL pruner.
+// TreeDB's built-in background maintainers handle storage compaction, index
+// vacuuming, text_v2 maintenance, and typed-column compaction automatically.
 func (m *MultiDaemon) StartBackgroundSync(ctx context.Context) func() {
 	m.bgMu.Lock()
 	m.bgCtx = ctx
@@ -1443,23 +1445,8 @@ func (m *MultiDaemon) runBackfillWorker(ctx context.Context) {
 	}
 }
 
-func (m *MultiDaemon) acquireMaintainSlot(ctx context.Context) (func(), bool) {
-	if m == nil || m.maintainSem == nil {
-		return func() {}, true
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	select {
-	case m.maintainSem <- struct{}{}:
-		return func() { <-m.maintainSem }, true
-	case <-ctx.Done():
-		return nil, false
-	}
-}
-
 func (m *MultiDaemon) maintainControlStore(ctx context.Context, now time.Time, doPrune bool) {
-	if m == nil || m.control == nil {
+	if m == nil || m.control == nil || !doPrune {
 		return
 	}
 	if ctx == nil {
@@ -1468,55 +1455,16 @@ func (m *MultiDaemon) maintainControlStore(ctx context.Context, now time.Time, d
 	if ctx.Err() != nil {
 		return
 	}
-	if doPrune {
-		de, dt, err := m.control.Prune(now, 30*24*time.Hour, 90*24*time.Hour)
-		if err != nil {
-			m.logf("[telemetry] prune control-db failed: %v", err)
-		} else if de > 0 || dt > 0 {
-			m.logf("[telemetry] pruned %d old mcp_events and %d old agent_turns", de, dt)
-		}
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	release, ok := m.acquireMaintainSlot(ctx)
-	if !ok {
-		return
-	}
-	mStats, err := m.control.MaintainTextIndexes(ctx)
-	release()
+	de, dt, err := m.control.Prune(now, 30*24*time.Hour, 90*24*time.Hour)
 	if err != nil {
-		if ctx.Err() == nil {
-			m.logf("[telemetry] maintain control-db text indexes failed: %v", err)
-		}
-	} else if mStats.IndexesRewritten > 0 {
-		m.logf("[telemetry] maintained control-db text indexes: collections=%d rewritten=%d", mStats.CollectionsScanned, mStats.IndexesRewritten)
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	releaseCompact, ok := m.acquireMaintainSlot(ctx)
-	if !ok {
-		return
-	}
-	cStats, cErr := m.control.CompactIfNeeded(ctx)
-	releaseCompact()
-	if cErr != nil {
-		if ctx.Err() == nil {
-			m.logf("[telemetry] compact control-db failed: %v", cErr)
-		}
-	} else if cStats.Compacted {
-		m.logf("[telemetry] compacted control-db: before=%.1fMiB after=%.1fMiB reclaimed=%.1fMiB duration=%dms deferred=%v",
-			float64(cStats.BeforeBytes)/(1024*1024),
-			float64(cStats.AfterBytes)/(1024*1024),
-			float64(cStats.ReclaimedBytes)/(1024*1024),
-			cStats.DurationMs,
-			cStats.Deferred)
+		m.logf("[telemetry] prune control-db failed: %v", err)
+	} else if de > 0 || dt > 0 {
+		m.logf("[telemetry] pruned %d old mcp_events and %d old agent_turns", de, dt)
 	}
 }
 
 func (m *MultiDaemon) maintainTraceStore(ctx context.Context, now time.Time, doPrune bool) {
-	if m == nil || m.traces == nil {
+	if m == nil || m.traces == nil || !doPrune {
 		return
 	}
 	if ctx == nil {
@@ -1525,117 +1473,20 @@ func (m *MultiDaemon) maintainTraceStore(ctx context.Context, now time.Time, doP
 	if ctx.Err() != nil {
 		return
 	}
-	if doPrune {
-		pr, err := m.traces.Prune(ctx, now)
-		if err != nil {
-			if ctx.Err() == nil {
-				m.logf("[traces] prune traces-db failed: %v", err)
-			}
-		} else if pr.StrippedPayloads > 0 || pr.DeletedSpans > 0 {
-			m.logf("[traces] pruned traces-db: stripped=%d payloads, deleted=%d expired spans", pr.StrippedPayloads, pr.DeletedSpans)
-		}
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	if m.traces.ColumnarEnabled() {
-		release, ok := m.acquireMaintainSlot(ctx)
-		if !ok {
-			return
-		}
-		cStats, err := m.traces.CompactColumnParts(ctx)
-		release()
-		if err != nil {
-			if ctx.Err() == nil {
-				m.logf("[traces] compact traces-db column parts failed: %v", err)
-			}
-		} else if cStats.Compacted {
-			m.logf("[traces] compacted traces-db column parts: rows=%d superseded=%d", cStats.RowsCompacted, len(cStats.SupersededRefs))
-		}
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	if m.traces.BM25Enabled() {
-		release, ok := m.acquireMaintainSlot(ctx)
-		if !ok {
-			return
-		}
-		mStats, err := m.traces.MaintainTextIndexes(ctx)
-		release()
-		if err != nil {
-			if ctx.Err() == nil {
-				m.logf("[traces] maintain traces-db text indexes failed: %v", err)
-			}
-		} else if mStats.IndexesRewritten > 0 {
-			m.logf("[traces] maintained traces-db text indexes: collections=%d rewritten=%d", mStats.CollectionsScanned, mStats.IndexesRewritten)
-		}
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	releaseCompact, ok := m.acquireMaintainSlot(ctx)
-	if !ok {
-		return
-	}
-	compactCtx, compactCancel := context.WithTimeout(ctx, traceCompactTimeout)
-	cStats, cErr := m.traces.CompactIfNeeded(compactCtx)
-	compactCancel()
-	releaseCompact()
-	if cErr != nil {
-		if ctx.Err() == nil {
-			m.logf("[traces] compact traces-db failed: %v", cErr)
-		}
-	} else if cStats.Compacted {
-		m.logf("[traces] compacted traces-db: before=%.1fMiB after=%.1fMiB reclaimed=%.1fMiB duration=%dms deferred=%v",
-			float64(cStats.BeforeBytes)/(1024*1024),
-			float64(cStats.AfterBytes)/(1024*1024),
-			float64(cStats.ReclaimedBytes)/(1024*1024),
-			cStats.DurationMs,
-			cStats.Deferred)
-	} else if cStats.Deferred {
-		m.logf("[traces] compact traces-db deferred due to concurrent writes (before=%.1fMiB duration=%dms)",
-			float64(cStats.BeforeBytes)/(1024*1024), cStats.DurationMs)
-	}
-}
-
-func (m *MultiDaemon) maintainGlobalMemory(ctx context.Context) {
-	if m == nil || m.globalStore == nil {
-		return
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	release, ok := m.acquireMaintainSlot(ctx)
-	if !ok {
-		return
-	}
-	// Run debt-gated text_v2 logical maintenance and delta-gated HNSW vector
-	// rebuilds on global-memory; outer storage compaction is handled
-	// automatically by TreeDB's default-on engine auto-maintainer.
-	mStats, err := m.globalStore.Maintain(ctx, false, false)
-	release()
+	pr, err := m.traces.Prune(ctx, now)
 	if err != nil {
 		if ctx.Err() == nil {
-			m.logf("[global-memory] maintain global-memory failed: %v", err)
+			m.logf("[traces] prune traces-db failed: %v", err)
 		}
-	} else if mStats.IndexesRewritten > 0 {
-		m.logf("[global-memory] maintained global-memory indexes: collections=%d rewritten=%d", mStats.CollectionsScanned, mStats.IndexesRewritten)
+	} else if pr.StrippedPayloads > 0 || pr.DeletedSpans > 0 {
+		m.logf("[traces] pruned traces-db: stripped=%d payloads, deleted=%d expired spans", pr.StrippedPayloads, pr.DeletedSpans)
 	}
 }
 
 const (
-	storageTrendMinInterval  = time.Hour
-	storageTrendScanTimeout  = 15 * time.Second
-	storageTrendPerDBTimeout = 4 * time.Second
-	// TraceStore.CompactIfNeeded holds writeMu while running CompactStorage;
-	// keep live hourly compaction bounded to 30s so incremental churn compacts
-	// cleanly while IngestQueue absorbs incoming spans without risking queue
-	// saturation on oversized legacy DBs (which should use offline `db compact`).
-	traceCompactTimeout        = 30 * time.Second
+	storageTrendMinInterval    = time.Hour
+	storageTrendScanTimeout    = 15 * time.Second
+	storageTrendPerDBTimeout   = 4 * time.Second
 	storageTrendMaxHistoryDays = 30
 	storageTrendMaxSamples     = 720
 )
@@ -2251,7 +2102,6 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 		doPrune := lastPrune.IsZero() || now.Sub(lastPrune) >= 24*time.Hour
 		m.maintainControlStore(ctx, now, doPrune)
 		m.maintainTraceStore(ctx, now, doPrune)
-		m.maintainGlobalMemory(ctx)
 		if doPrune {
 			lastPrune = now
 		}

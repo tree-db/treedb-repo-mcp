@@ -40,9 +40,9 @@ type TraceStore struct {
 	bm25Enabled     bool
 
 	mu        sync.RWMutex // RLock for active operations; Lock ONLY for Close()
-	writeMu   sync.Mutex   // serializes span mutations and CompactIfNeeded
+	writeMu   sync.Mutex   // serializes span mutations (WriteSpans, Prune, CompactColumnParts, MaintainTextIndexes)
 	encMu     sync.Mutex   // serializes reusable TemplateV1Encoder + batch insert
-	compactMu sync.Mutex   // serializes CompactIfNeeded
+	compactMu sync.Mutex   // serializes explicit CompactIfNeeded / CompactColumnParts / MaintainTextIndexes
 	syncMu    sync.Mutex   // serializes FlushAll + Checkpoint
 	closed    bool
 
@@ -79,19 +79,7 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 		profile = treedb.ProfileNoWALFast
 	}
 
-	tdbOpts := treedb.OptionsForSemantic(profile, dbDir)
-	tdbOpts.IndexOuterLeavesInValueLog = true
-	tdbOpts.ValueLog.PointerThreshold = 512
-	tdbOpts.BackgroundCheckpointInterval = -1
-	tdbOpts.BackgroundCheckpointIdleDuration = -1
-	tdbOpts.BackgroundIndexVacuumInterval = -1
-	tdbOpts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
-	if opts.EnableBM25 && opts.PayloadCipher == nil {
-		tdbOpts.FlushThreshold = 8 << 20
-	}
-	if opts.EncryptionKeyRing != nil {
-		tdbOpts.EncryptionKeyRing = opts.EncryptionKeyRing
-	}
+	tdbOpts := buildTraceStoreTreeDBOptions(profile, dbDir, opts)
 
 	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(tdbOpts)
 	if err != nil {
@@ -110,6 +98,23 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 		return nil, err
 	}
 	return ts, nil
+}
+
+func buildTraceStoreTreeDBOptions(profile treedb.Profile, dbDir string, opts TraceStoreOptions) treedb.Options {
+	tdbOpts := treedb.OptionsForSemantic(profile, dbDir)
+	tdbOpts.IndexOuterLeavesInValueLog = true
+	tdbOpts.ValueLog.PointerThreshold = 512
+	tdbOpts.BackgroundCheckpointInterval = -1
+	tdbOpts.BackgroundCheckpointIdleDuration = -1
+	tdbOpts.BackgroundIndexVacuumInterval = 5 * time.Minute
+	tdbOpts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+	if opts.EnableBM25 && opts.PayloadCipher == nil {
+		tdbOpts.FlushThreshold = 8 << 20
+	}
+	if opts.EncryptionKeyRing != nil {
+		tdbOpts.EncryptionKeyRing = opts.EncryptionKeyRing
+	}
+	return tdbOpts
 }
 
 // Dir returns the root directory of the TraceStore.

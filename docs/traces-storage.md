@@ -44,12 +44,13 @@ treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml --http 127.0.0.1
 - **Stage 0 RLS `Scope` & encryption seam:** Optional `omitempty` fields `tenant_id`, `project_id`, `owner_id`, `acl_groups`, and `sensitivity` are enforced at the query boundary on both columnar and row-scan paths (`Scope.ACLGroups` falls back to row-scan; no unfiltered metadata-direct shortcuts are ever used when `Scope != nil`). Optional `PayloadCipher` encrypts heavy payload fields with span-bound AAD on write and decrypts on read.
 - **Pre-write secret redaction & truncation:** `memory.RedactSecrets` replaces credentials, tokens, PEM private keys, and high-entropy secrets in-place with `[REDACTED]`. Payload fields exceeding `MaxPayloadBytes` (default `256 KiB`) are truncated on UTF-8 boundaries with `payload_truncated: true`.
 
-## Two-Tier TTL Pruning & Storage Hygiene
+## Two-Tier TTL Pruning & TreeDB Self-Maintenance
 
-The multi-repo daemon maintenance loop runs `TraceStore.Prune` (daily) and `TraceStore.CompactIfNeeded` (hourly):
+The multi-repo daemon runs only pure application-level TTL pruning (`TraceStore.Prune`, daily). Storage compaction (value-log rewrite/GC, leaf-generation pack/GC, `index.db` online vacuum), `typed_column_part` compaction, and `text_v2` BM25 index maintenance are handled automatically inside TreeDB by its built-in background maintainers (`bgStorageMaintainWorker` + `CollectionManager` auto-maintenance hooks + `bgVac`):
 
 - **Tier 1 (`RawPayloadTTL`, default `14d`):** strips heavy payload fields (`input_text`, `output_text`, `tool_args_json`, `tool_result_text`, `error_message`, `attributes_json`) while preserving typed metadata, `error_type`, token counts, latency, and `cost_usd` for long-term rollups.
-- **Tier 2 (`MetadataTTL`, default `90d`):** deletes expired `SpanRecord` documents and reclaims dead value-log, leaf-log, and typed-storage space via `CompactIfNeeded`.
+- **Tier 2 (`MetadataTTL`, default `90d`):** deletes expired `SpanRecord` documents; TreeDB's built-in background maintainers reclaim dead value-log, leaf-log, `index.db`, `text_v2`, and typed-storage space automatically without stalling live ingestion.
+- **Explicit operator compaction:** Offline or on-demand compaction remains available via `treedb-repo-mcp db compact` (and `TraceStore.CompactIfNeeded` without locking out concurrent span writers).
 - **Dashboard storage hygiene:** `traces-db` is registered in `/api/dashboard` (`storage_hygiene.databases`) alongside `control-db`, `global-memory`, and mounted repository databases.
 
 ## Verified 4-Axis Benchmark (`BenchmarkTracesWedge`)
