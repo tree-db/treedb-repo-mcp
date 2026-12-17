@@ -48,6 +48,12 @@ example, a single-repository review endpoint without `list_repos`), pass the
 SHA explicitly as `ref`. On a multi-repository endpoint also pass the target
 `repo` explicitly. Verify the returned commit before relying on the source.
 
+## What's New in v0.3.1
+
+The bundled `treedb-code-review` skill now explains how to pin source reads
+to the PR head, scope file listings, check per-file search limits and resume
+partial reads. See [Isolated PR review](#isolated-pr-review) for setup.
+
 ## What's New in v0.3.0
 
 - **Native Pi 1.9.0 MCP integration (zero split-brain)**:
@@ -58,7 +64,7 @@ SHA explicitly as `ref`. On a multi-repository endpoint also pass the target
   - Auto-pins `ref: git.headSha` on commit-aware tools (`search`, `search_code`, `find_symbol`, `phrase_search`, `code_graph`, `get_file_context`, `memory_recall`, `memory_pack`, `review_context`, `batch_query`) when targeting the workspace repo (opt out with `ref: ""` or `--treedb-no-auto-ref`).
   - Auto-selects the workspace `repo` in multi-repo mode and auto-links `linked_commit_sha` on `memory_retain`.
   - Injects a deterministic, prompt-cache-safe 1-line `<treedb_session agent_id="..." session_id="..." ... />` hint on `before_agent_start`. Callers **must** pass `agent_id` and `session_id` explicitly on direct `mcp__treedb__register_turn` calls because Pi validates required JSON-schema arguments before `tool_call` runs; `tool_call` middleware retains `agent_id`/`session_id` auto-injection as defense-in-depth for optional-arg tools (`agent_activity`, `agent_message`, `agent_lease`, `compute_lease`) and `codemode` calls, plus provenance overrides (`host`, workspace `branch`/`head_sha`).
-  - Records latency, response bytes, estimated tokens, `verified_commit`, `overlay_files`, and `stale_memories` into `SessionTelemetry` and emits `pi-otel`-compatible OpenTelemetry spans (`INSTRUMENTATION_VERSION = "0.3.0"`).
+  - Records latency, response bytes, estimated tokens, `verified_commit`, `overlay_files`, and `stale_memories` into `SessionTelemetry` and emits `pi-otel`-compatible OpenTelemetry spans.
 - **Zero-token live SSE push coordination bridge**:
   - Subscribes via `fetch` SSE to `<httpBase>/api/messages/stream?agent_id=<id>&session_id=<sid>&deliver_unread=false` (omitting `transport` so `treedb-repo-mcp` marks the session as an active `"sse"` watcher and suppresses `[WATCHER OFFLINE]` nudges).
   - Reconnects with exponential backoff (`1s..30s`), `after_id` / `Last-Event-ID` cursor catch-up, bounded LRU deduplication, and self-echo filtering.

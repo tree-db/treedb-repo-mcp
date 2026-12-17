@@ -506,7 +506,7 @@ test("discoverMcpConfig & session_start reuse mcp.json with zero split-brain and
   }
 });
 
-test("tool_call + tool_result middleware (direct & codemode), memory_pack cache, presence, OTel v0.3.0, and all 5 slash commands", async () => {
+test("tool_call + tool_result middleware (direct & codemode), memory_pack cache, presence, OTel, and all 5 slash commands", async () => {
   const headSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const baseSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
   const sessionUuid = "deadbeef-1234-5678-90ab-cdef12345678";
@@ -535,7 +535,7 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
         text: JSON.stringify({
           handoff: {
             id: `handoff_${packCount}`,
-            title: "Pi v0.3.0",
+            title: `Pi v${INSTRUMENTATION_VERSION}`,
             body: "Migrating to native MCP + SSE push.",
           },
           memories: [
@@ -610,7 +610,7 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     return { text: JSON.stringify({ ok: true }) };
   });
 
-  // In-memory OTel TracerProvider to assert v0.3.0 spans from tool_result middleware.
+  // In-memory OTel TracerProvider to assert spans from tool_result middleware.
   const recordedSpans: Array<{
     tracerVersion?: string;
     name: string;
@@ -1077,11 +1077,10 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     assert.equal(recallCount, 1);
     assert.match(turn3.systemPrompt, /recall_1/);
 
-    // 7. Verify OTel spans carry v0.3.0 version + commit & codemode attributes.
+    // 7. Verify OTel spans carry the package version + commit & codemode attributes.
     const searchSpan = recordedSpans.find((s) => s.name === "treedb.mcp.search_code");
     assert.ok(searchSpan);
     assert.equal(searchSpan.tracerVersion, INSTRUMENTATION_VERSION);
-    assert.equal(searchSpan.tracerVersion, "0.3.0");
     assert.equal(searchSpan.ended, true);
     assert.equal(searchSpan.attributes["gen_ai.tool.name"], "mcp__treedb__search_code");
     assert.equal(searchSpan.attributes["treedb.auto_pinned_ref"], true);
@@ -1098,7 +1097,7 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     assert.ok(notifications.some((n) => n.msg.includes("TreeDB Session Telemetry") && n.msg.includes("Calls: 2")));
 
     await harness.commands.get("treedb-status")!.handler("", ctx);
-    assert.ok(notifications.some((n) => n.msg.includes("v0.3.0") && n.msg.includes(sessionUuid) && n.msg.includes('"health":"green"')));
+    assert.ok(notifications.some((n) => n.msg.includes(`v${INSTRUMENTATION_VERSION}`) && n.msg.includes(sessionUuid) && n.msg.includes('"health":"green"')));
 
     await harness.commands.get("treedb-inbox")!.handler("", ctx);
     assert.ok(notifications.some((n) => n.msg.includes("TreeDB Inbox (1 message)") && n.msg.includes("peer-coordinator")));
@@ -1158,6 +1157,9 @@ rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   if (msg.method === "initialize") {
+    if (msg.params.clientInfo.name !== "@snissn/pi-treedb" || msg.params.clientInfo.version !== "${INSTRUMENTATION_VERSION}") {
+      throw new Error("unexpected MCP client identity");
+    }
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: {} } }) + "\\n");
   } else if (msg.method === "tools/call") {
     process.stdout.write(JSON.stringify({
@@ -2627,7 +2629,7 @@ test("package bundles all 5 official TreeDB skills with valid frontmatter and Pi
     files: string[];
     pi: { extensions: string[]; skills: string[] };
   };
-  assert.equal(pkgJson.version, "0.3.0");
+  assert.equal(pkgJson.version, INSTRUMENTATION_VERSION);
   assert.ok(pkgJson.files.includes("skills"));
   assert.deepEqual(pkgJson.pi.skills, ["./skills"]);
 

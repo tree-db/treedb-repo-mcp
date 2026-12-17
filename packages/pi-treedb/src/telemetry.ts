@@ -1,7 +1,7 @@
 import { SpanKind, SpanStatusCode, trace, type Tracer } from "@opentelemetry/api";
 
 export const INSTRUMENTATION_NAME = "@snissn/pi-treedb";
-export const INSTRUMENTATION_VERSION = "0.3.0";
+export const INSTRUMENTATION_VERSION = "0.3.1";
 
 export interface ToolCallObservation {
   piToolName: string;

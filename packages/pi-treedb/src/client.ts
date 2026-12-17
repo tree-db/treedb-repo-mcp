@@ -4,6 +4,8 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
 
+import { INSTRUMENTATION_NAME, INSTRUMENTATION_VERSION } from "./telemetry.js";
+
 export interface TransportConfig {
   mode: "http" | "stdio";
   httpUrl?: string;
@@ -486,7 +488,7 @@ export class TreeDBClient {
       {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: {},
-        clientInfo: { name: "@snissn/pi-treedb", version: "0.3.0" },
+        clientInfo: { name: INSTRUMENTATION_NAME, version: INSTRUMENTATION_VERSION },
       },
       signal,
     );

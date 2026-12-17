@@ -492,7 +492,7 @@ function formatPeersReport(parsed?: Record<string, unknown>, rawText?: string): 
 }
 
 /**
- * Factory for the `@snissn/pi-treedb` v0.3.0 Pi 1.9.0 native-MCP + live SSE
+ * Factory for the `@snissn/pi-treedb` Pi 1.9.0 native-MCP + live SSE
  * coordination companion extension.
  */
 export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {

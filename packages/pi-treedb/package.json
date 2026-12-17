@@ -1,6 +1,6 @@
 {
   "name": "@snissn/pi-treedb",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Pi 1.9.0 native-MCP companion for treedb-repo-mcp: zero split-brain mcp.json reuse, hybrid codemode exposure, commit-pinned tool middleware, zero-token live SSE push coordination, prompt-cache-safe memory_pack, OpenTelemetry spans, and 5 bundled TreeDB skills.",
   "type": "module",
   "main": "./dist/src/index.js",
