@@ -8,6 +8,13 @@ description: "High-precision, low-token PR code review workflow backed by treedb
 
 Use `treedb` MCP (`--profile=review` or `?profile=review`) **first** when reviewing pull requests or commit ranges instead of running sequential `git grep`, `find`, or whole-file read loops.
 
+## Before calling search tools
+
+- Pass the full PR head SHA as `ref` on every source lookup, including symbol searches. Confirm `snapshot.verified_commit` before citing source.
+- Give `search_code` a nonempty query. Omit it only for an intentional file listing scoped by `path_prefix` or `path_glob`.
+- For literal callers, use `phrase_search(phrase="FunctionName(", exact_literal=true, response_mode="locations", max_per_parent=4)`. Check `stats.omitted_by_parent_cap` even if `truncated` is false. Raise the per-file cap when you need additional matches in the same file.
+- Track coverage by commit, path and returned chunk ranges. If a requested range ends early, resume at the last returned `end_line + 1`. Reuse earlier reads for overlapping lines.
+
 ## 4-Step High-Precision Review Protocol
 
 1. **Step 0 — Load Deferred Review Tools (Claude Code / deferred-MCP clients):**

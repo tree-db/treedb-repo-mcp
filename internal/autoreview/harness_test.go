@@ -326,3 +326,11 @@ func TestGeminiAndOpenCodeHarnesses_BuildIsolatedConfigs(t *testing.T) {
 		t.Fatalf("expected exactly one '--' separator, got %d in args=%v", dashCount, dupCmd.Args)
 	}
 }
+
+func TestFallbackReviewRetrieval(t *testing.T) {
+	for _, hint := range []string{"head_sha as ref", "path_glob", "max_per_parent", "end_line plus one"} {
+		if !strings.Contains(DefaultCodeReviewSkillMD, hint) {
+			t.Errorf("missing fallback review guidance %q", hint)
+		}
+	}
+}

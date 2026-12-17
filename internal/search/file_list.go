@@ -17,6 +17,35 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
+// HasSearchScope reports whether a code search supplies a term or file filter.
+// A repository or revision alone selects a snapshot, not a subset of its files.
+func (opts CodeOptions) HasSearchScope() bool {
+	if strings.TrimSpace(opts.Query) != "" {
+		return true
+	}
+	for _, q := range opts.Queries {
+		if strings.TrimSpace(q) != "" {
+			return true
+		}
+	}
+	// Apply the same normalization as listCodeFilesWithOverlay to a copy.
+	// Keep the full profile's raw listing dispatch unchanged.
+	opts.Path = normalizeListingPath(opts.Path)
+	opts.PathPrefix = normalizeListingPath(opts.PathPrefix)
+	opts.Ext = normalizeListingExt(opts.Ext)
+	opts.TopDir = normalizeTopDirFilter(opts.TopDir)
+	opts.SubDir = normalizeTopDirFilter(opts.SubDir)
+	return hasFileListFilter(opts)
+}
+
+func normalizeListingPath(raw string) string {
+	return strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(raw)), "/")
+}
+
+func normalizeListingExt(raw string) string {
+	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "."))
+}
+
 func hasFileListFilter(opts CodeOptions) bool {
 	return strings.TrimSpace(opts.PathPrefix) != "" ||
 		strings.TrimSpace(opts.PathGlob) != "" ||
@@ -207,11 +236,11 @@ func (h *fileListMaxHeap) Pop() any {
 
 func (e *Engine) listCodeFilesWithOverlay(ctx context.Context, opts CodeOptions, topK int, ov *commitOverlay, start time.Time) (Response, error) {
 
-	exactPath := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(opts.Path)), "/")
-	pathPrefix := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(opts.PathPrefix)), "/")
+	exactPath := normalizeListingPath(opts.Path)
+	pathPrefix := normalizeListingPath(opts.PathPrefix)
 	topDir := normalizeTopDirFilter(opts.TopDir)
 	subDir := normalizeTopDirFilter(opts.SubDir)
-	extFilter := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opts.Ext), "."))
+	extFilter := normalizeListingExt(opts.Ext)
 	langFilter := strings.ToLower(strings.TrimSpace(opts.Lang))
 	globFilter := strings.TrimSpace(opts.PathGlob)
 	authorFilter := strings.ToLower(strings.TrimSpace(opts.Author))

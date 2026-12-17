@@ -19,8 +19,34 @@ pi install npm:@snissn/pi-treedb
 Or test locally from a checkout of this repository:
 
 ```sh
+npm ci --prefix ./packages/pi-treedb
 pi -e ./packages/pi-treedb
 ```
+
+### Isolated PR review
+
+Configure the isolated Pi agent directory's `mcp.json` with a multi-repository
+`treedb` HTTP endpoint ending in `/mcp?profile=review`. Check that `list_repos`
+identifies the target checkout's GitHub origin. Run Pi in a separate, clean
+checkout of the **reviewed project** detached at the PR head SHA. Load the
+extension from the MCP checkout by absolute path.
+
+```sh
+npm ci --prefix "$MCP_CHECKOUT/packages/pi-treedb" || exit 1
+cd "$REVIEW_CHECKOUT" || exit 1
+test "$(git rev-parse HEAD)" = "$PR_HEAD_SHA" || exit 1
+PI_CODING_AGENT_DIR="$REVIEW_AGENT_DIR" TREEDB_PI_AUTO_MEMORY=0 \
+  TREEDB_PI_AUTO_PRESENCE=0 TREEDB_PI_PUSH=0 \
+  pi -e "$MCP_CHECKOUT/packages/pi-treedb"
+```
+
+Use the bundled `treedb-code-review` skill. To check automatic pinning, inspect
+a `get_file_context` call made without an explicit `ref`. The outgoing request
+should include the head SHA and the response should report it in
+`snapshot.verified_commit`. If the endpoint cannot match the workspace (for
+example, a single-repository review endpoint without `list_repos`), pass the
+SHA explicitly as `ref`. On a multi-repository endpoint also pass the target
+`repo` explicitly. Verify the returned commit before relying on the source.
 
 ## What's New in v0.3.0
 

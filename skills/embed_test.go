@@ -1,6 +1,7 @@
 package skills
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -39,6 +40,10 @@ func TestBundledCodeReviewSkill(t *testing.T) {
 		ManagedSkillMarker,
 		"<!-- treedb-managed-skill: treedb-code-review v1 -->",
 		"ToolSearch",
+		"omitted_by_parent_cap",
+		"exact_literal=true",
+		"end_line + 1",
+		"path_glob",
 		"review_context",
 		"get_file_context",
 		"[STALE CODE]",
@@ -47,5 +52,15 @@ func TestBundledCodeReviewSkill(t *testing.T) {
 		if !strings.Contains(md, want) {
 			t.Fatalf("expected treedb-code-review SKILL.md to contain %q", want)
 		}
+	}
+}
+
+func TestPiReviewSkillParity(t *testing.T) {
+	data, err := os.ReadFile("../packages/pi-treedb/skills/treedb-code-review/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != CodeReviewSkillMD {
+		t.Fatal("sync the Pi review skill with skills/treedb-code-review/SKILL.md")
 	}
 }

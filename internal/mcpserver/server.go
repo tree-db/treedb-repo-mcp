@@ -1667,6 +1667,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if err := search.DecodeCodeOptions(args, &opts); err != nil {
 			return errToolResult("invalid arguments for search_code: " + err.Error())
 		}
+		if s.activeProfile(ctx) == ProfileReview && !opts.HasSearchScope() {
+			return errToolResult("search_code: supply a query or scope a file listing with path_prefix or path_glob")
+		}
 		if strings.TrimSpace(opts.ResponseMode) == "" && !opts.Explain {
 			opts.ResponseMode = search.ResponseModeLocations
 		}
@@ -4227,6 +4230,13 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 }
 
 func compactReviewToolDef(td toolDefinition, multiMode bool) toolDefinition {
+	switch td.Name {
+	case "search_code":
+		td.Description = "Search code/docs. Supply a query or file filter (e.g. path_glob)."
+	case "phrase_search":
+		td.Description = "Phrase search. Default max_per_parent without explain: locations 1, passage 2."
+	}
+
 	if td.InputSchema == nil {
 		return td
 	}

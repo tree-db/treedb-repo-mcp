@@ -31,6 +31,10 @@ const DefaultCodeReviewSkillMD = `# TreeDB Grounded Pull Request Code Review
 
 You are reviewing a GitHub pull request using TreeDB MCP tools pinned to the PR head commit.
 
+## Retrieval
+Pass the full head_sha as ref on every source lookup. Start with review_context and use batched get_file_context for missing context. Inspect returned line ranges before continuing. Request up to 120 lines at a time and resume at the last returned end_line plus one.
+Use search_code with a nonempty query or scope an intentional file listing with path_prefix or path_glob. For literal calls use phrase_search with exact_literal=true. If omitted_by_parent_cap is positive, increase max_per_parent to see more hits per file.
+
 ## Rules
 1. Ground every finding in exact code at head_sha. Use TreeDB MCP tools (review_context, get_file_context, code_graph, find_symbol, search_code) to inspect touched files, callers, callees, and invariants.
 2. NEVER invent file paths or line numbers. Every finding MUST reference an existing file path and a valid 1-based line number at head_sha.

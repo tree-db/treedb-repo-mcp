@@ -62,6 +62,44 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 
 	srv := mcpserver.New(st, nil)
 
+	t.Run("review search scope", func(t *testing.T) {
+		const hint = "supply a query or scope"
+		if txt, failed := callMCPToolRaw(t, srv, "search_code", map[string]any{"top_k": 40}); failed || strings.Contains(txt, hint) {
+			t.Fatalf("full profile changed: %s", txt)
+		}
+		for _, tc := range []struct {
+			name, tool, args, want string
+			fail                   bool
+		}{
+			{"empty", "search_code", `{"top_k":40}`, hint, true},
+			{"blank", "search_code", `{"repo":"a/b","ref":"HEAD","query":" ","queries":["","  "],"path_prefix":" ","response_mode":"locations"}`, hint, true},
+			{"multi", "search_code", `{"repos":["a/b"],"page_min":-1}`, hint, true},
+			{"normalized away", "search_code", `{"path":"/","path_prefix":" / ","top_dir":"/","sub_dir":"//","ext":"."}`, hint, true},
+			{"extension", "search_code", `{"path_prefix":"/","ext":".go"}`, "sample.go", false},
+			{"prefix", "search_code", `{"path_prefix":"sample"}`, "sample.go", false},
+			{"listing", "search_code", `{"path_glob":"sample.go"}`, "sample.go", false},
+			{"terms", "search_code", `{"queries":[" ","TargetFn"]}`, "sample.go", false},
+			{"batch", "batch_query", `{"ref":"HEAD","queries":[{"tool":"search_code","arguments":{}}]}`, hint, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, tc.tool, tc.args)
+				req := httptest.NewRequest(http.MethodPost, "/mcp?profile=review", strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+				var env struct {
+					Result struct {
+						IsError bool `json:"isError"`
+					}
+				}
+				t.Logf("response bytes: %d", rec.Body.Len())
+				if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &env) != nil || env.Result.IsError != tc.fail || !strings.Contains(rec.Body.String(), tc.want) {
+					t.Errorf("want %q, isError=%v, got %.350s", tc.want, tc.fail, rec.Body.String())
+				}
+			})
+		}
+	})
+
 	// 1. Compact single-line JSON without HTML escaping of <, >, & and without redundant snapshot when ref="".
 	txt, isErr := callMCPToolRaw(t, srv, "phrase_search", map[string]any{
 		"phrase": "unique_wire_phrase",
@@ -390,6 +428,9 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 	}
 	if err := json.Unmarshal(recQ.Body.Bytes(), &envQ); err != nil {
 		t.Fatalf("unmarshal ?profile=review: %v", err)
+	}
+	if !strings.Contains(recQ.Body.String(), "locations 1, passage 2") {
+		t.Error("missing phrase_search per-file caps in review tools/list")
 	}
 	if len(envQ.Result.Tools) != 10 || recQ.Body.Len() >= 8500 {
 		t.Fatalf("expected 10 tools (<8500 B) with ?profile=review, got count=%d wire=%d B", len(envQ.Result.Tools), recQ.Body.Len())
