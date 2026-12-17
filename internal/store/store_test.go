@@ -2103,3 +2103,46 @@ func TestSyncStateRecordSourceKindPersistence(t *testing.T) {
 		t.Fatalf("RO SourceKind = %q, want %q", roRec.SourceKind, config.SourceKindCorpus)
 	}
 }
+
+func TestSyncStateRecordMatchesEmbeddingLegacyFingerprintlessProviderCheck(t *testing.T) {
+	legacyOpenAI := store.SyncStateRecord{
+		EmbedProvider: "openai_compat",
+		EmbedModel:    "BAAI/bge-m3",
+		EmbedDims:     1024,
+	}
+	sameProvider := config.EmbeddingConfig{
+		Provider:   "openai_compat",
+		Model:      "baai/bge-m3",
+		Dimensions: 1024,
+		BaseURL:    "http://192.168.0.171:8089/v1",
+	}
+	if !legacyOpenAI.MatchesEmbedding(sameProvider) {
+		t.Fatal("expected fingerprintless legacy record to match same provider with canonical model/dims")
+	}
+	diffProvider := config.EmbeddingConfig{
+		Provider:   "managed_llama",
+		Model:      "BAAI/bge-m3",
+		Dimensions: 1024,
+	}
+	if legacyOpenAI.MatchesEmbedding(diffProvider) {
+		t.Fatal("expected fingerprintless legacy openai_compat record NOT to match managed_llama with differing default normalization")
+	}
+	legacyManagedUpper := store.SyncStateRecord{
+		EmbedProvider: "managed_llama",
+		EmbedModel:    "Model.gguf",
+		EmbedDims:     768,
+	}
+	managedLower := config.EmbeddingConfig{
+		Provider:   "managed_llama",
+		Model:      "model.gguf",
+		Dimensions: 768,
+	}
+	if legacyManagedUpper.MatchesEmbedding(managedLower) {
+		t.Fatal("expected fingerprintless managed_llama Model.gguf NOT to match model.gguf")
+	}
+	managedUpper := managedLower
+	managedUpper.Model = "Model.gguf"
+	if !legacyManagedUpper.MatchesEmbedding(managedUpper) {
+		t.Fatal("expected fingerprintless managed_llama Model.gguf to match exact Model.gguf")
+	}
+}

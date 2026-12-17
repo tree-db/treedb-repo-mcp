@@ -140,8 +140,10 @@ func runPull(args []string) error {
 	}
 	cfg.GitHubRepo = validSlug
 	fp := strings.TrimSpace(*embedFP)
+	var expectedEmb *config.EmbeddingConfig
 	if fp == "" {
-		fp = cfg.Embedding.Fingerprint()
+		emb := cfg.Embedding
+		expectedEmb = &emb
 	}
 
 	ctx, cancel := signalContext()
@@ -153,6 +155,7 @@ func runPull(args []string) error {
 		DestDataDir:              cfg.DataDir,
 		StoreConfig:              cfg,
 		ExpectedEmbedFingerprint: fp,
+		ExpectedEmbedding:        expectedEmb,
 		AllowFingerprintMismatch: *allowMismatch,
 		APIBaseURL:               strings.TrimSpace(*apiBase),
 	})

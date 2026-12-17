@@ -18,6 +18,7 @@ import (
 
 	"github.com/buger/jsonparser"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
@@ -59,6 +60,9 @@ type FetchOptions struct {
 	Offline bool
 	// ExpectedEmbedFingerprint, if non-empty and !AllowFingerprintMismatch, must match manifest.EmbedFingerprint.
 	ExpectedEmbedFingerprint string
+	// ExpectedEmbedding, when non-nil and its Fingerprint() matches ExpectedEmbedFingerprint,
+	// allows verified legacy v1 fingerprints via ExpectedEmbedding.MatchesFingerprint.
+	ExpectedEmbedding *config.EmbeddingConfig
 	// AllowFingerprintMismatch allows fetching a pack whose embedding fingerprint differs.
 	AllowFingerprintMismatch bool
 	// Token is an optional GitHub token (falls back to GITHUB_TOKEN / GH_TOKEN).
@@ -186,7 +190,7 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 		if !cachedOK {
 			return FetchResult{}, fmt.Errorf("%w: %s@%s", ErrOfflineCacheMiss, target.Repo, target.Tag)
 		}
-		if err := checkEmbedFingerprint(cachedManifest, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
+		if err := checkEmbedFingerprint(cachedManifest, opts.ExpectedEmbedFingerprint, opts.ExpectedEmbedding, opts.AllowFingerprintMismatch); err != nil {
 			return FetchResult{}, err
 		}
 		cachedPtr.LastAccessedAt = nowStr
@@ -196,7 +200,7 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 
 	// Versioned tags (non-latest) with !Refresh return immediately with 0 HTTP requests.
 	if target.Tag != DefaultReleaseTag && !opts.Refresh && cachedOK {
-		if err := checkEmbedFingerprint(cachedManifest, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
+		if err := checkEmbedFingerprint(cachedManifest, opts.ExpectedEmbedFingerprint, opts.ExpectedEmbedding, opts.AllowFingerprintMismatch); err != nil {
 			return FetchResult{}, err
 		}
 		cachedPtr.LastAccessedAt = nowStr
@@ -243,7 +247,7 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 			}
 		}
 		if target.Tag != DefaultReleaseTag && !opts.Refresh && cachedOK {
-			if err := checkEmbedFingerprint(cachedManifest, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
+			if err := checkEmbedFingerprint(cachedManifest, opts.ExpectedEmbedFingerprint, opts.ExpectedEmbedding, opts.AllowFingerprintMismatch); err != nil {
 				return FetchResult{}, err
 			}
 			cachedPtr.LastAccessedAt = nowStr
@@ -266,7 +270,7 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 		return FetchResult{}, err
 	}
 	if notModified && cachedOK {
-		if err := checkEmbedFingerprint(cachedManifest, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
+		if err := checkEmbedFingerprint(cachedManifest, opts.ExpectedEmbedFingerprint, opts.ExpectedEmbedding, opts.AllowFingerprintMismatch); err != nil {
 			return FetchResult{}, err
 		}
 		cachedPtr.LastAccessedAt = nowStr
@@ -281,7 +285,7 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 	if !manifestMatchesTarget(outerManifest, target) {
 		return FetchResult{}, fmt.Errorf("releasepack: remote manifest target mismatch: got %s@%s, want %s@%s", outerManifest.Repo, outerManifest.Tag, target.Repo, target.Tag)
 	}
-	if err := checkEmbedFingerprint(outerManifest, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
+	if err := checkEmbedFingerprint(outerManifest, opts.ExpectedEmbedFingerprint, opts.ExpectedEmbedding, opts.AllowFingerprintMismatch); err != nil {
 		return FetchResult{}, err
 	}
 
@@ -434,14 +438,14 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 		if !existingMatchesTarget {
 			return FetchResult{}, fmt.Errorf("%w: %s@%s into %q", ErrOfflineCacheMiss, target.Repo, target.Tag, destClean)
 		}
-		if err := checkEmbedFingerprint(existingM, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
+		if err := checkEmbedFingerprint(existingM, opts.ExpectedEmbedFingerprint, opts.ExpectedEmbedding, opts.AllowFingerprintMismatch); err != nil {
 			return FetchResult{}, err
 		}
 		return buildFetchResult(target, destClean, true, existingM), nil
 	}
 
 	if target.Tag != DefaultReleaseTag && !opts.Refresh && existingMatchesTarget {
-		if err := checkEmbedFingerprint(existingM, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
+		if err := checkEmbedFingerprint(existingM, opts.ExpectedEmbedFingerprint, opts.ExpectedEmbedding, opts.AllowFingerprintMismatch); err != nil {
 			return FetchResult{}, err
 		}
 		return buildFetchResult(target, destClean, true, existingM), nil
@@ -459,7 +463,7 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 		target = resolvedTarget
 		existingMatchesTarget = hasExisting && manifestMatchesTarget(existingM, target)
 		if target.Tag != DefaultReleaseTag && !opts.Refresh && existingMatchesTarget {
-			if err := checkEmbedFingerprint(existingM, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
+			if err := checkEmbedFingerprint(existingM, opts.ExpectedEmbedFingerprint, opts.ExpectedEmbedding, opts.AllowFingerprintMismatch); err != nil {
 				return FetchResult{}, err
 			}
 			return buildFetchResult(target, destClean, true, existingM), nil
@@ -482,7 +486,7 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 	if !manifestMatchesTarget(outerManifest, target) {
 		return FetchResult{}, fmt.Errorf("releasepack: remote manifest target mismatch: got %s@%s, want %s@%s", outerManifest.Repo, outerManifest.Tag, target.Repo, target.Tag)
 	}
-	if err := checkEmbedFingerprint(outerManifest, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
+	if err := checkEmbedFingerprint(outerManifest, opts.ExpectedEmbedFingerprint, opts.ExpectedEmbedding, opts.AllowFingerprintMismatch); err != nil {
 		return FetchResult{}, err
 	}
 
@@ -1030,16 +1034,19 @@ func parseAndValidateFetchedManifest(raw []byte) (Manifest, error) {
 	return m, nil
 }
 
-func checkEmbedFingerprint(m Manifest, expectedFP string, allowMismatch bool) error {
+func checkEmbedFingerprint(m Manifest, expectedFP string, expectedCfg *config.EmbeddingConfig, allowMismatch bool) error {
 	want := strings.TrimSpace(expectedFP)
 	if want == "" || allowMismatch {
 		return nil
 	}
 	got := strings.TrimSpace(m.EmbedFingerprint)
-	if got != want {
-		return fmt.Errorf("%w: pack has %q, expected %q", ErrFingerprintMismatch, got, want)
+	if got == want {
+		return nil
 	}
-	return nil
+	if expectedCfg != nil && expectedCfg.Enabled() && expectedCfg.Fingerprint() == want && expectedCfg.MatchesFingerprint(got) {
+		return nil
+	}
+	return fmt.Errorf("%w: pack has %q, expected %q", ErrFingerprintMismatch, got, want)
 }
 
 func manifestMatchesTarget(m Manifest, target PackTarget) bool {

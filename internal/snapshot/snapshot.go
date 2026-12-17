@@ -678,7 +678,8 @@ type PullOptions struct {
 	DestDataDir              string
 	StoreConfig              config.Config
 	Token                    string // optional GITHUB_TOKEN / GH_TOKEN
-	ExpectedEmbedFingerprint string // if non-empty and !AllowFingerprintMismatch, must match manifest.EmbedFingerprint
+	ExpectedEmbedFingerprint string                  // if non-empty and !AllowFingerprintMismatch, must exactly match manifest.EmbedFingerprint
+	ExpectedEmbedding        *config.EmbeddingConfig // optional config-derived expectation (accepts compatible legacy v1 fingerprints when ExpectedEmbedFingerprint is empty)
 	AllowFingerprintMismatch bool
 	APIBaseURL               string       // defaults to "https://api.github.com"
 	HTTPClient               *http.Client // optional custom HTTP client
@@ -796,9 +797,16 @@ func PullFromGitHubRelease(ctx context.Context, opts PullOptions) (PullResult, e
 	if err := decodeManifestJSON(manifestRaw, &m); err != nil {
 		return PullResult{}, fmt.Errorf("snapshot: parse manifest: %w", err)
 	}
-	if wantFP := strings.TrimSpace(opts.ExpectedEmbedFingerprint); wantFP != "" && !opts.AllowFingerprintMismatch {
-		if strings.TrimSpace(m.EmbedFingerprint) != wantFP {
-			return PullResult{}, fmt.Errorf("%w: snapshot has %q, expected %q", ErrFingerprintMismatch, m.EmbedFingerprint, wantFP)
+	if !opts.AllowFingerprintMismatch {
+		gotFP := strings.TrimSpace(m.EmbedFingerprint)
+		if wantFP := strings.TrimSpace(opts.ExpectedEmbedFingerprint); wantFP != "" {
+			if gotFP != wantFP {
+				return PullResult{}, fmt.Errorf("%w: snapshot has %q, expected %q", ErrFingerprintMismatch, m.EmbedFingerprint, wantFP)
+			}
+		} else if opts.ExpectedEmbedding != nil && opts.ExpectedEmbedding.Enabled() {
+			if !opts.ExpectedEmbedding.MatchesFingerprint(gotFP) {
+				return PullResult{}, fmt.Errorf("%w: snapshot has %q, expected %q", ErrFingerprintMismatch, m.EmbedFingerprint, opts.ExpectedEmbedding.Fingerprint())
+			}
 		}
 	}
 

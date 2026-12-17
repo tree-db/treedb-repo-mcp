@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -168,9 +170,78 @@ func (e EmbeddingConfig) Validate() error {
 	return nil
 }
 
+// CanonicalModelSlug normalizes an embedding model identifier into a stable
+// lowercase slug for vector-space compatibility checks.
+func CanonicalModelSlug(model string) string {
+	return strings.ToLower(strings.TrimSpace(model))
+}
+
+func (e EmbeddingConfig) effectiveModel() string {
+	if m := strings.TrimSpace(e.Model); m != "" {
+		return m
+	}
+	return strings.TrimSpace(e.ExtraOptions["model"])
+}
+
+// CanonicalModelSlug returns the normalized model slug for e.
+func (e EmbeddingConfig) CanonicalModelSlug() string {
+	return CanonicalModelSlug(e.effectiveModel())
+}
+
+func (e EmbeddingConfig) effectiveNormalize() bool {
+	if e.Normalize {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
+		// localembed treats every value except "false" (case-insensitive) as true.
+		return !strings.EqualFold(strings.TrimSpace(e.ExtraOptions["normalize"]), "false")
+	}
+	b, err := strconv.ParseBool(strings.TrimSpace(e.ExtraOptions["normalize"]))
+	return err == nil && b
+}
+
+func (e EmbeddingConfig) effectiveSendDimensions() bool {
+	if e.SendDimensions {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
+		// localembed/provider.go enables send_dimensions only for "true" (case-insensitive).
+		return strings.EqualFold(strings.TrimSpace(e.ExtraOptions["send_dimensions"]), "true")
+	}
+	b, err := strconv.ParseBool(strings.TrimSpace(e.ExtraOptions["send_dimensions"]))
+	return err == nil && b
+}
+
+func (e EmbeddingConfig) effectivePooling() string {
+	raw := strings.ToLower(strings.TrimSpace(e.ExtraOptions["pooling"]))
+	isManaged := strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama")
+	if raw == "" && strings.TrimSpace(e.Preset) != "" {
+		if p, ok := LookupEmbedPreset(e.Preset); ok {
+			if isManaged || CanonicalModelSlug(p.Model) == e.CanonicalModelSlug() {
+				raw = strings.ToLower(strings.TrimSpace(p.Pooling))
+			}
+		}
+	}
+	if raw == "mean" {
+		return ""
+	}
+	if isManaged {
+		if raw == "last" {
+			return "last"
+		}
+		return ""
+	}
+	return raw
+}
+
 // Fingerprint returns a deterministic identifier of all embedding parameters
 // that affect generated vector values or query/corpus vector compatibility
 // (empty when embeddings are disabled).
+//
+// For neural embedding models, the fingerprint is transport-independent
+// ("v2|<canonical_model_slug>|<dims>|<hash>"): changing endpoints (base_url,
+// base_urls, failover_cooldown) or API adapters (provider) for the same
+// canonical model does not invalidate existing vector embeddings.
 func (e EmbeddingConfig) Fingerprint() string {
 	if !e.Enabled() {
 		return ""
@@ -182,18 +253,79 @@ func (e EmbeddingConfig) Fingerprint() string {
 		}
 		return fmt.Sprintf("v1|hashing|%d", e.Dimensions)
 	}
+	slug := e.CanonicalModelSlug()
 	var b strings.Builder
-	baseURLForHash := ""
-	if urls := e.EffectiveBaseURLs(); len(urls) > 0 {
-		baseURLForHash = urls[0]
+	writeField := func(k, v string) {
+		fmt.Fprintf(&b, "%d:%s=%d:%s\n", len(k), k, len(v), v)
+	}
+	writeField("model", slug)
+	writeField("dimensions", strconv.Itoa(e.Dimensions))
+	writeField("normalize", strconv.FormatBool(e.effectiveNormalize()))
+	writeField("send_dimensions", strconv.FormatBool(e.effectiveSendDimensions()))
+	writeField("query_prefix", e.QueryPrefix)
+	if pooling := e.effectivePooling(); pooling != "" {
+		writeField("pooling", pooling)
+	}
+	isManagedLlama := strings.EqualFold(provider, "managed_llama")
+	if isManagedLlama {
+		// Match OptionsMap / localembed precedence (explicit ExtraOptions["artifact_file"],
+		// then preset ArtifactFile, then Model): omit artifact_file only when it is an
+		// exact case-sensitive built-in preset artifact matching the canonical model slug,
+		// while canonicalizing explicit and implicit artifact_file identically.
+		artifact := strings.TrimSpace(e.ExtraOptions["artifact_file"])
+		if artifact == "" && strings.TrimSpace(e.Preset) != "" {
+			if p, ok := LookupEmbedPreset(e.Preset); ok {
+				artifact = strings.TrimSpace(p.ArtifactFile)
+			}
+		}
+		if artifact == "" {
+			artifact = e.effectiveModel()
+		}
+		if artifact != "" && !(CanonicalModelSlug(artifact) == slug && isBuiltinPresetArtifact(artifact)) {
+			writeField("artifact_file", artifact)
+		}
+	}
+	if len(e.ExtraOptions) > 0 {
+		keys := make([]string, 0, len(e.ExtraOptions))
+		for k := range e.ExtraOptions {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "api_key_env", "batch_size", "timeout", "timeout_ms", "max_retries", "encoding_format", "vector_mode", "max_context_tokens",
+				"base_url", "base_urls", "failover_cooldown", "model", "normalize", "send_dimensions", "pooling":
+				continue
+			case "artifact_file":
+				if isManagedLlama {
+					continue
+				}
+			}
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			writeField("opt:"+k, e.ExtraOptions[k])
+		}
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return fmt.Sprintf("v2|%s|%d|%s", slug, e.Dimensions, hex.EncodeToString(sum[:8]))
+}
+
+// LegacyV1Fingerprint computes the historical v1 fingerprint for e at a
+// specific baseURL, preserving exact cryptographic verification of all
+// vector-affecting parameters (normalize, send_dimensions, query_prefix, and
+// semantic ExtraOptions such as pooling) when migrating legacy v1 corpora.
+func (e EmbeddingConfig) LegacyV1Fingerprint(baseURL string) string {
+	if !e.Enabled() {
+		return ""
+	}
+	provider := strings.TrimSpace(e.Provider)
+	if provider == "hashing" {
+		return e.Fingerprint()
 	}
 	if provider == "managed_llama" {
-		// Managed local llama-server binds an ephemeral loopback port per wake;
-		// keep Fingerprint stable across daemon restarts and idle auto-sleep.
-		baseURLForHash = ""
+		baseURL = ""
 	}
+	var b strings.Builder
 	fmt.Fprintf(&b, "provider=%s\ndimensions=%d\nmodel=%s\nbase_url=%s\nnormalize=%t\nsend_dimensions=%t\nquery_prefix=%s\n",
-		provider, e.Dimensions, strings.TrimSpace(e.Model), baseURLForHash, e.Normalize, e.SendDimensions, e.QueryPrefix)
+		provider, e.Dimensions, strings.TrimSpace(e.Model), strings.TrimSpace(baseURL), e.Normalize, e.SendDimensions, e.QueryPrefix)
 	if len(e.ExtraOptions) > 0 {
 		keys := make([]string, 0, len(e.ExtraOptions))
 		for k := range e.ExtraOptions {
@@ -210,6 +342,115 @@ func (e EmbeddingConfig) Fingerprint() string {
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return fmt.Sprintf("v1|%s|%s|%d|%s", provider, strings.TrimSpace(e.Model), e.Dimensions, hex.EncodeToString(sum[:8]))
+}
+
+func isBuiltinPresetArtifact(artifact string) bool {
+	for _, p := range builtinEmbedPresets {
+		if strings.TrimSpace(p.ArtifactFile) == artifact {
+			return true
+		}
+	}
+	return false
+}
+
+func (e EmbeddingConfig) hasAmbiguousLegacyFingerprint() bool {
+	if strings.Contains(e.QueryPrefix, "\nopt:") {
+		return true
+	}
+	for k, v := range e.ExtraOptions {
+		if strings.ContainsAny(k, "\r\n") || strings.ContainsAny(v, "\r\n") {
+			return true
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "api_key_env", "batch_size", "timeout", "encoding_format", "vector_mode", "max_context_tokens":
+			continue
+		default:
+			// Legacy v1 serialized query_prefix and opt:k=v with raw newlines,
+			// so semantic ExtraOptions cannot be unambiguously distinguished from
+			// a multiline query_prefix in a legacy digest.
+			return true
+		}
+	}
+	if strings.TrimSpace(e.ExtraOptions["pooling"]) != "" {
+		return false
+	}
+	if e.effectivePooling() != "" {
+		return true
+	}
+	slug := e.CanonicalModelSlug()
+	for _, p := range builtinEmbedPresets {
+		pooling := strings.ToLower(strings.TrimSpace(p.Pooling))
+		if pooling == "" || pooling == "mean" {
+			continue
+		}
+		if CanonicalModelSlug(p.Model) == slug || CanonicalModelSlug(p.ArtifactFile) == slug {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchesFingerprint reports whether a stored embedding fingerprint is
+// compatible with e. For v2 and hashing fingerprints it requires exact
+// equality. For legacy v1 neural fingerprints on remote providers it verifies
+// the exact legacy v1 SHA-256 digest (including normalize, send_dimensions,
+// query_prefix, and semantic ExtraOptions) against e's configured endpoints and
+// loopback tunnel equivalents (127.0.0.1 / localhost on the same port/path),
+// failing closed whenever any vector-affecting parameter changed or for
+// managed_llama where legacy v1 omitted preset-derived pooling/artifact metadata.
+func (e EmbeddingConfig) MatchesFingerprint(stored string) bool {
+	stored = strings.TrimSpace(stored)
+	if !e.Enabled() {
+		return stored == ""
+	}
+	if stored == "" {
+		return false
+	}
+	if stored == e.Fingerprint() {
+		return true
+	}
+	if !strings.HasPrefix(stored, "v1|") ||
+		strings.EqualFold(strings.TrimSpace(e.Provider), "hashing") ||
+		strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") ||
+		e.hasAmbiguousLegacyFingerprint() {
+		return false
+	}
+	legacyCfg := e
+	if parts := strings.Split(stored, "|"); len(parts) == 5 && CanonicalModelSlug(parts[2]) == e.CanonicalModelSlug() {
+		legacyCfg.Model = parts[2]
+	}
+	seen := make(map[string]struct{}, 8)
+	tryURL := func(raw string) bool {
+		if _, dup := seen[raw]; dup {
+			return false
+		}
+		seen[raw] = struct{}{}
+		return stored == legacyCfg.LegacyV1Fingerprint(raw)
+	}
+	if tryURL("") {
+		return true
+	}
+	for _, raw := range e.EffectiveBaseURLs() {
+		if tryURL(raw) {
+			return true
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			continue
+		}
+		port := u.Port()
+		if port == "" {
+			continue
+		}
+		for _, loopHost := range []string{"127.0.0.1:" + port, "localhost:" + port} {
+			cand := *u
+			cand.Host = loopHost
+			if tryURL(cand.String()) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // OptionsMap returns the option map passed to TreeDB embedding.Config.

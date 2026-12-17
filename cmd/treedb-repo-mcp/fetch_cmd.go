@@ -51,6 +51,7 @@ func runFetchWithWriters(ctx context.Context, args []string, stdout, stderr io.W
 	spec := strings.TrimSpace(posArgs[0])
 
 	expectedFP := strings.TrimSpace(*embedFingerprint)
+	var expectedEmb *config.EmbeddingConfig
 	if expectedFP == "" && (strings.TrimSpace(*embedPreset) != "" || strings.TrimSpace(*embedProvider) != "") {
 		emb := config.EmbeddingConfig{
 			Preset:     strings.TrimSpace(*embedPreset),
@@ -69,6 +70,8 @@ func runFetchWithWriters(ctx context.Context, args []string, stdout, stderr io.W
 			return err
 		}
 		expectedFP = emb.Fingerprint()
+		embCopy := emb
+		expectedEmb = &embCopy
 	}
 
 	opts := releasepack.FetchOptions{
@@ -80,6 +83,7 @@ func runFetchWithWriters(ctx context.Context, args []string, stdout, stderr io.W
 		Refresh:                  *refresh,
 		Offline:                  *offline,
 		ExpectedEmbedFingerprint: expectedFP,
+		ExpectedEmbedding:        expectedEmb,
 		AllowFingerprintMismatch: *allowFPMismatch,
 		APIBaseURL:               strings.TrimSpace(*apiBase),
 	}

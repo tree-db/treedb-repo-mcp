@@ -270,7 +270,7 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 	if err != nil {
 		return FetchRemoteRangeResult{}, err
 	}
-	if err := checkEmbedFingerprint(m, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
+	if err := checkEmbedFingerprint(m, opts.ExpectedEmbedFingerprint, opts.ExpectedEmbedding, opts.AllowFingerprintMismatch); err != nil {
 		return FetchRemoteRangeResult{}, err
 	}
 
@@ -584,7 +584,7 @@ func fetchRemoteRangeFromGitHubRelease(ctx context.Context, spec string, opts Fe
 	if !manifestMatchesTarget(m, target) {
 		return FetchRemoteRangeResult{}, fmt.Errorf("releasepack: manifest repo/tag (%s@%s) does not match requested target %s@%s", m.Repo, m.Tag, target.Repo, target.Tag)
 	}
-	if err := checkEmbedFingerprint(m, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
+	if err := checkEmbedFingerprint(m, opts.ExpectedEmbedFingerprint, opts.ExpectedEmbedding, opts.AllowFingerprintMismatch); err != nil {
 		return FetchRemoteRangeResult{}, err
 	}
 	if strings.TrimSpace(m.RemoteIndexArchiveName) == "" || len(m.RemoteSegments) == 0 {

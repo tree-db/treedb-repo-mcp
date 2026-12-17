@@ -195,11 +195,18 @@ func (r SyncStateRecord) MatchesEmbedding(e config.EmbeddingConfig) bool {
 		return true
 	}
 	if r.EmbedFingerprint != "" {
-		return r.EmbedFingerprint == e.Fingerprint()
+		return e.MatchesFingerprint(r.EmbedFingerprint)
 	}
-	return r.EmbedProvider == strings.TrimSpace(e.Provider) &&
-		r.EmbedModel == strings.TrimSpace(e.Model) &&
-		r.EmbedDims == e.Dimensions
+	if !strings.EqualFold(strings.TrimSpace(r.EmbedProvider), strings.TrimSpace(e.Provider)) || r.EmbedDims != e.Dimensions {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(e.Provider), "hashing") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
+		return strings.TrimSpace(r.EmbedModel) == strings.TrimSpace(e.Model)
+	}
+	return config.CanonicalModelSlug(r.EmbedModel) == e.CanonicalModelSlug()
 }
 
 type openOptions struct {

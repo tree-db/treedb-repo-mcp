@@ -539,6 +539,403 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 		t.Fatalf("Fingerprint drifted between base_url and base_url+base_urls: %q vs %q", single.Fingerprint(), mixed.Fingerprint())
 	}
 
+	// Transport/endpoint changes (tunnel vs direct LAN IP vs local fallback),
+	// provider adapter changes, and model casing must NOT invalidate embeddings.
+	tunnel := EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 1024,
+		BaseURL:    "http://127.0.0.1:8089/v1",
+		Model:      "BAAI/bge-m3",
+		Normalize:  true,
+	}
+	directLAN := EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 1024,
+		BaseURLs:   []string{"http://192.168.0.171:8089/v1", "http://127.0.0.1:8090/v1"},
+		Model:      "baai/bge-m3",
+		Normalize:  true,
+	}
+	otherAdapter := EmbeddingConfig{
+		Provider:   "ollama",
+		Dimensions: 1024,
+		Model:      " BAAI/bge-m3 ",
+		Normalize:  true,
+	}
+	if !strings.HasPrefix(tunnel.Fingerprint(), "v2|baai/bge-m3|1024|") {
+		t.Fatalf("unexpected v2 fingerprint format: %q", tunnel.Fingerprint())
+	}
+	if tunnel.Fingerprint() != directLAN.Fingerprint() {
+		t.Fatalf("endpoint/case change drifted Fingerprint: %q vs %q", tunnel.Fingerprint(), directLAN.Fingerprint())
+	}
+	if tunnel.Fingerprint() != otherAdapter.Fingerprint() {
+		t.Fatalf("provider adapter change drifted Fingerprint: %q vs %q", tunnel.Fingerprint(), otherAdapter.Fingerprint())
+	}
+	// ExtraOptions["model"] fallback and Model override must match OptionsMap precedence.
+	viaExtraModel := EmbeddingConfig{
+		Provider:     "openai_compat",
+		Dimensions:   1024,
+		BaseURL:      "http://192.168.0.171:8089/v1",
+		Normalize:    true,
+		ExtraOptions: map[string]string{"model": "BAAI/bge-m3"},
+	}
+	if viaExtraModel.Fingerprint() != directLAN.Fingerprint() {
+		t.Fatalf("expected ExtraOptions[model] to match Model v2 fingerprint: %q vs %q", viaExtraModel.Fingerprint(), directLAN.Fingerprint())
+	}
+	withOverriddenExtraModel := directLAN
+	withOverriddenExtraModel.ExtraOptions = map[string]string{"model": "other/ignored-model"}
+	if withOverriddenExtraModel.Fingerprint() != directLAN.Fingerprint() {
+		t.Fatalf("expected Model to override ExtraOptions[model] in v2 fingerprint: %q vs %q", withOverriddenExtraModel.Fingerprint(), directLAN.Fingerprint())
+	}
+	withHTTPTransportOpts := directLAN
+	withHTTPTransportOpts.ExtraOptions = map[string]string{
+		"timeout_ms":  "45000",
+		"max_retries": "5",
+	}
+	if withHTTPTransportOpts.Fingerprint() != directLAN.Fingerprint() {
+		t.Fatalf("timeout_ms/max_retries must not change v2 Fingerprint: %q vs %q", withHTTPTransportOpts.Fingerprint(), directLAN.Fingerprint())
+	}
+	// managed_llama defaults Normalize=true when omitted, while openai_compat
+	// defaults Normalize=false; effectiveNormalize must distinguish them.
+	llamaDefaultNorm := EmbeddingConfig{
+		Provider:   "managed_llama",
+		Dimensions: 1024,
+		Model:      "BAAI/bge-m3",
+	}
+	openaiDefaultNorm := EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 1024,
+		BaseURL:    "http://192.168.0.171:8089/v1",
+		Model:      "BAAI/bge-m3",
+	}
+	llamaExplicitNorm := EmbeddingConfig{
+		Provider:   "managed_llama",
+		Dimensions: 1024,
+		Model:      "BAAI/bge-m3",
+		Normalize:  true,
+	}
+	if llamaDefaultNorm.Fingerprint() == openaiDefaultNorm.Fingerprint() {
+		t.Fatalf("expected managed_llama default normalize=true to differ from openai_compat default normalize=false: %q", llamaDefaultNorm.Fingerprint())
+	}
+	if llamaDefaultNorm.Fingerprint() != llamaExplicitNorm.Fingerprint() {
+		t.Fatalf("expected managed_llama default normalize=true to match explicit Normalize=true: %q vs %q", llamaDefaultNorm.Fingerprint(), llamaExplicitNorm.Fingerprint())
+	}
+	// managed_llama treats every ExtraOptions["normalize"] value except "false"
+	// as true (localembed/provider.go), so "0" must still fingerprint as
+	// normalized while "false" fingerprints as unnormalized.
+	llamaNormZero := EmbeddingConfig{
+		Provider:     "managed_llama",
+		Dimensions:   1024,
+		Model:        "BAAI/bge-m3",
+		ExtraOptions: map[string]string{"normalize": "0"},
+	}
+	llamaNormFalse := EmbeddingConfig{
+		Provider:     "managed_llama",
+		Dimensions:   1024,
+		Model:        "BAAI/bge-m3",
+		ExtraOptions: map[string]string{"normalize": "false"},
+	}
+	if llamaNormZero.Fingerprint() != llamaDefaultNorm.Fingerprint() {
+		t.Fatalf("expected managed_llama ExtraOptions[normalize]=0 to match normalized fingerprint %q, got %q", llamaDefaultNorm.Fingerprint(), llamaNormZero.Fingerprint())
+	}
+	if llamaNormZero.Fingerprint() == llamaNormFalse.Fingerprint() {
+		t.Fatalf("expected managed_llama normalize=0 and normalize=false to produce distinct fingerprints, got %q", llamaNormZero.Fingerprint())
+	}
+	// managed_llama resolves Model as a case-sensitive artifact filename when
+	// artifact_file is unset, so distinct casings must produce distinct v2
+	// fingerprints and fail closed on legacy v1 matching.
+	llamaUpperArtifact := EmbeddingConfig{
+		Provider:   "managed_llama",
+		Dimensions: 768,
+		Model:      "Model.gguf",
+		Normalize:  true,
+	}
+	llamaLowerArtifact := EmbeddingConfig{
+		Provider:   "managed_llama",
+		Dimensions: 768,
+		Model:      "model.gguf",
+		Normalize:  true,
+	}
+	if llamaUpperArtifact.Fingerprint() == llamaLowerArtifact.Fingerprint() {
+		t.Fatalf("expected case-sensitive managed_llama artifact filenames to produce distinct fingerprints, got %q", llamaUpperArtifact.Fingerprint())
+	}
+	if llamaLowerArtifact.MatchesFingerprint(llamaUpperArtifact.LegacyV1Fingerprint("")) {
+		t.Fatalf("expected case-sensitive managed_llama model.gguf NOT to match legacy Model.gguf v1 fingerprint")
+	}
+	// Explicit ExtraOptions["artifact_file"] matching implicit Model must produce
+	// the exact same v2 fingerprint for managed_llama.
+	llamaExplicitArtifact := llamaUpperArtifact
+	llamaExplicitArtifact.ExtraOptions = map[string]string{"artifact_file": "Model.gguf"}
+	if llamaUpperArtifact.Fingerprint() != llamaExplicitArtifact.Fingerprint() {
+		t.Fatalf("expected implicit and explicit managed_llama artifact_file to match: %q vs %q", llamaUpperArtifact.Fingerprint(), llamaExplicitArtifact.Fingerprint())
+	}
+	// Length-prefixed v2 digest encoding prevents multiline QueryPrefix from
+	// colliding with pooling fields.
+	multilinePrefixMean := EmbeddingConfig{
+		Provider:    "managed_llama",
+		Dimensions:  768,
+		Model:       "Model.gguf",
+		Normalize:   true,
+		QueryPrefix: "query:\npooling=last",
+	}
+	shortPrefixLast := EmbeddingConfig{
+		Provider:     "managed_llama",
+		Dimensions:   768,
+		Model:        "Model.gguf",
+		Normalize:    true,
+		QueryPrefix:  "query:",
+		ExtraOptions: map[string]string{"pooling": "last"},
+	}
+	if multilinePrefixMean.Fingerprint() == shortPrefixLast.Fingerprint() {
+		t.Fatalf("expected multiline QueryPrefix with mean pooling NOT to collide with last pooling: %q", multilinePrefixMean.Fingerprint())
+	}
+	// Two managed presets that resolve to different GGUF artifacts (Q4 vs Q8)
+	// must produce distinct fingerprints even when the caller supplies the same
+	// explicit Model override.
+	gemmaQ4 := EmbeddingConfig{Preset: "embeddinggemma-2", Managed: true, Model: "shared-gemma-alias"}
+	if err := ApplyEmbedPreset(&gemmaQ4, gemmaQ4.Preset); err != nil {
+		t.Fatalf("ApplyEmbedPreset(embeddinggemma-2): %v", err)
+	}
+	gemmaQ8 := EmbeddingConfig{Preset: "embeddinggemma-2-q8", Managed: true, Model: "shared-gemma-alias"}
+	if err := ApplyEmbedPreset(&gemmaQ8, gemmaQ8.Preset); err != nil {
+		t.Fatalf("ApplyEmbedPreset(embeddinggemma-2-q8): %v", err)
+	}
+	if gemmaQ4.Fingerprint() == gemmaQ8.Fingerprint() {
+		t.Fatalf("expected embeddinggemma-2 (Q4) and embeddinggemma-2-q8 (Q8) with shared explicit Model to produce distinct fingerprints, got %q", gemmaQ4.Fingerprint())
+	}
+	if gemmaQ8.MatchesFingerprint(gemmaQ4.LegacyV1Fingerprint("")) {
+		t.Fatalf("expected embeddinggemma-2-q8 NOT to accept ambiguous legacy v1 fingerprint from embeddinggemma-2 Q4")
+	}
+	// An unmodified managed preset and a preset-cleared copy with the same
+	// resolved built-in GGUF and default mean pooling must share the same v2
+	// fingerprint.
+	gemmaDefault := EmbeddingConfig{Preset: "embeddinggemma-2", Managed: true}
+	if err := ApplyEmbedPreset(&gemmaDefault, gemmaDefault.Preset); err != nil {
+		t.Fatalf("ApplyEmbedPreset(embeddinggemma-2 default): %v", err)
+	}
+	gemmaDefaultNoPreset := gemmaDefault
+	gemmaDefaultNoPreset.Preset = ""
+	if gemmaDefault.Fingerprint() != gemmaDefaultNoPreset.Fingerprint() {
+		t.Fatalf("expected managed preset and preset-cleared equivalent to match: %q vs %q", gemmaDefault.Fingerprint(), gemmaDefaultNoPreset.Fingerprint())
+	}
+	// Legacy v1 managed_llama fingerprints must fail closed even when transitioning
+	// from an overridden Q4 preset to the default Q8 preset.
+	gemmaQ4AsQ8Model := EmbeddingConfig{Preset: "embeddinggemma-2", Managed: true, Model: "embeddinggemma-2-Q8_0.gguf"}
+	if err := ApplyEmbedPreset(&gemmaQ4AsQ8Model, gemmaQ4AsQ8Model.Preset); err != nil {
+		t.Fatalf("ApplyEmbedPreset(q4 override): %v", err)
+	}
+	gemmaQ8Default := EmbeddingConfig{Preset: "embeddinggemma-2-q8", Managed: true}
+	if err := ApplyEmbedPreset(&gemmaQ8Default, gemmaQ8Default.Preset); err != nil {
+		t.Fatalf("ApplyEmbedPreset(q8 default): %v", err)
+	}
+	if gemmaQ8Default.MatchesFingerprint(gemmaQ4AsQ8Model.LegacyV1Fingerprint("")) {
+		t.Fatalf("expected default embeddinggemma-2-q8 NOT to accept legacy v1 fingerprint from overridden embeddinggemma-2 Q4")
+	}
+	// openai_compat parses ExtraOptions["normalize"] via strconv.ParseBool, so
+	// all truthy representations ("1", "t", "T", "true", "TRUE", "True") must
+	// match Normalize: true while falsy values match Normalize: false.
+	for _, raw := range []string{"1", "t", "T", "true", "TRUE", "True"} {
+		cfg := EmbeddingConfig{
+			Provider:     "openai_compat",
+			Dimensions:   1024,
+			BaseURL:      "http://192.168.0.171:8089/v1",
+			Model:        "BAAI/bge-m3",
+			ExtraOptions: map[string]string{"normalize": raw},
+		}
+		if cfg.Fingerprint() != tunnel.Fingerprint() {
+			t.Fatalf("expected openai_compat ExtraOptions[normalize]=%q to match normalized fingerprint %q, got %q", raw, tunnel.Fingerprint(), cfg.Fingerprint())
+		}
+	}
+	for _, raw := range []string{"0", "f", "F", "false", "FALSE", "False"} {
+		cfg := EmbeddingConfig{
+			Provider:     "openai_compat",
+			Dimensions:   1024,
+			BaseURL:      "http://192.168.0.171:8089/v1",
+			Model:        "BAAI/bge-m3",
+			ExtraOptions: map[string]string{"normalize": raw},
+		}
+		if cfg.Fingerprint() != openaiDefaultNorm.Fingerprint() {
+			t.Fatalf("expected openai_compat ExtraOptions[normalize]=%q to match unnormalized fingerprint %q, got %q", raw, openaiDefaultNorm.Fingerprint(), cfg.Fingerprint())
+		}
+	}
+
+	// Cross-provider send_dimensions="1": openai_compat parses "1" as true via
+	// strconv.ParseBool while managed_llama only enables "true".
+	openaiSendDim1 := EmbeddingConfig{
+		Provider:     "openai_compat",
+		Dimensions:   1024,
+		BaseURL:      "http://192.168.0.171:8089/v1",
+		Model:        "BAAI/bge-m3",
+		Normalize:    true,
+		ExtraOptions: map[string]string{"send_dimensions": "1"},
+	}
+	llamaSendDim1 := EmbeddingConfig{
+		Provider:     "managed_llama",
+		Dimensions:   1024,
+		Model:        "BAAI/bge-m3",
+		Normalize:    true,
+		ExtraOptions: map[string]string{"send_dimensions": "1"},
+	}
+	if openaiSendDim1.Fingerprint() == llamaSendDim1.Fingerprint() {
+		t.Fatalf("expected openai_compat and managed_llama with send_dimensions=1 to have distinct fingerprints, got %q", openaiSendDim1.Fingerprint())
+	}
+
+	// Preset-derived pooling (qwen3 -> last) must differ from manual managed_llama
+	// default pooling (mean) even when model/dims/normalize/query_prefix match.
+	qwenPresetCfg := EmbeddingConfig{Preset: "qwen3-embedding-0.6b", Managed: true}
+	if err := ApplyEmbedPreset(&qwenPresetCfg, qwenPresetCfg.Preset); err != nil {
+		t.Fatalf("ApplyEmbedPreset(qwen3): %v", err)
+	}
+	if qwenPresetCfg.Provider != "managed_llama" {
+		t.Fatalf("expected managed qwen3 preset to resolve to managed_llama, got %q", qwenPresetCfg.Provider)
+	}
+	qwenManualMean := EmbeddingConfig{
+		Provider:    qwenPresetCfg.Provider,
+		Model:       qwenPresetCfg.Model,
+		Dimensions:  qwenPresetCfg.Dimensions,
+		Normalize:   qwenPresetCfg.Normalize,
+		QueryPrefix: qwenPresetCfg.QueryPrefix,
+	}
+	if qwenPresetCfg.Fingerprint() == qwenManualMean.Fingerprint() {
+		t.Fatalf("expected preset-derived last pooling to differ from default mean pooling, got identical %q", qwenPresetCfg.Fingerprint())
+	}
+	// External openai_compat using the same qwen3 preset also resolves last pooling,
+	// matching managed_llama and differing from manual default mean pooling.
+	qwenOpenAIPreset := EmbeddingConfig{Preset: "qwen3-embedding-0.6b"}
+	if err := ApplyEmbedPreset(&qwenOpenAIPreset, qwenOpenAIPreset.Preset); err != nil {
+		t.Fatalf("ApplyEmbedPreset(qwen3 openai_compat): %v", err)
+	}
+	if qwenOpenAIPreset.Fingerprint() != qwenPresetCfg.Fingerprint() {
+		t.Fatalf("expected qwen3 openai_compat preset to match managed_llama preset fingerprint: %q vs %q", qwenOpenAIPreset.Fingerprint(), qwenPresetCfg.Fingerprint())
+	}
+	if qwenOpenAIPreset.Fingerprint() == qwenManualMean.Fingerprint() {
+		t.Fatalf("expected qwen3 openai_compat preset (last) to differ from manual default mean pooling, got %q", qwenOpenAIPreset.Fingerprint())
+	}
+	// Remote openai_compat Qwen3 preset vs preset-cleared copy must also fail
+	// closed on legacy v1 fingerprints because v1 omitted preset-derived pooling.
+	qwenOpenAINoPreset := qwenOpenAIPreset
+	qwenOpenAINoPreset.Preset = ""
+	qwenOpenAILegacyV1 := qwenOpenAIPreset.LegacyV1Fingerprint(qwenOpenAIPreset.BaseURL)
+	if qwenOpenAIPreset.MatchesFingerprint(qwenOpenAILegacyV1) {
+		t.Fatalf("expected remote qwen3 preset NOT to accept ambiguous legacy v1 fingerprint %q", qwenOpenAILegacyV1)
+	}
+	if qwenOpenAINoPreset.MatchesFingerprint(qwenOpenAILegacyV1) {
+		t.Fatalf("expected preset-cleared remote qwen3 NOT to accept ambiguous legacy v1 fingerprint %q", qwenOpenAILegacyV1)
+	}
+	// Remote openai_compat preset with an explicit custom model alias does not
+	// send preset pooling over HTTP, so clearing Preset keeps the same v2 fingerprint.
+	qwenRemoteAlias := EmbeddingConfig{Preset: "qwen3-embedding-0.6b", Model: "shared-alias"}
+	if err := ApplyEmbedPreset(&qwenRemoteAlias, qwenRemoteAlias.Preset); err != nil {
+		t.Fatalf("ApplyEmbedPreset(qwen3 remote alias): %v", err)
+	}
+	qwenRemoteAliasNoPreset := qwenRemoteAlias
+	qwenRemoteAliasNoPreset.Preset = ""
+	if qwenRemoteAlias.Fingerprint() != qwenRemoteAliasNoPreset.Fingerprint() {
+		t.Fatalf("expected remote custom-alias preset and preset-cleared copy to share v2 fingerprint: %q vs %q", qwenRemoteAlias.Fingerprint(), qwenRemoteAliasNoPreset.Fingerprint())
+	}
+	// Legacy v1 must fail closed when multiline QueryPrefix could collide with
+	// newline-delimited ExtraOptions in the historical digest.
+	multilineLegacyOrig := EmbeddingConfig{
+		Provider:    "openai_compat",
+		Dimensions:  768,
+		BaseURL:     "http://127.0.0.1:8089/v1",
+		Model:       "nomic-embed",
+		Normalize:   false,
+		QueryPrefix: "query:\nopt:normalize=true",
+	}
+	multilineLegacyMoved := EmbeddingConfig{
+		Provider:     "openai_compat",
+		Dimensions:   768,
+		BaseURL:      "http://192.168.0.171:8089/v1",
+		Model:        "nomic-embed",
+		Normalize:    false,
+		QueryPrefix:  "query:",
+		ExtraOptions: map[string]string{"normalize": "true"},
+	}
+	if multilineLegacyOrig.MatchesFingerprint(multilineLegacyOrig.LegacyV1Fingerprint(multilineLegacyOrig.BaseURL)) {
+		t.Fatal("expected multiline QueryPrefix to fail closed on legacy v1 matching")
+	}
+	if multilineLegacyMoved.MatchesFingerprint(multilineLegacyOrig.LegacyV1Fingerprint(multilineLegacyOrig.BaseURL)) {
+		t.Fatal("expected moved config with ExtraOptions[normalize]=true NOT to match colliding multiline legacy v1 fingerprint")
+	}
+	// An unambiguous multiline QueryPrefix (no "\nopt:" line) must still match
+	// its own legacy v1 fingerprint during migration.
+	safeMultiline := EmbeddingConfig{
+		Provider:    "openai_compat",
+		Dimensions:  1024,
+		BaseURL:     "http://192.168.0.171:8089/v1",
+		Model:       "BAAI/bge-m3",
+		Normalize:   true,
+		QueryPrefix: "Retrieve relevant code\nQuery: ",
+	}
+	if !safeMultiline.MatchesFingerprint(safeMultiline.LegacyV1Fingerprint("http://127.0.0.1:8089/v1")) {
+		t.Fatal("expected unambiguous multiline QueryPrefix to match its legacy v1 fingerprint")
+	}
+	// Legacy v1 did not hash preset-derived pooling, so ambiguous managed_llama
+	// configs for last-pooling models must fail closed on legacy v1 fingerprints.
+	qwenLegacyV1 := qwenPresetCfg.LegacyV1Fingerprint("")
+	if qwenManualMean.MatchesFingerprint(qwenLegacyV1) {
+		t.Fatalf("expected manual mean-pooling managed_llama NOT to accept ambiguous legacy v1 fingerprint %q", qwenLegacyV1)
+	}
+	if qwenPresetCfg.MatchesFingerprint(qwenLegacyV1) {
+		t.Fatalf("expected preset last-pooling managed_llama NOT to accept ambiguous legacy v1 fingerprint %q", qwenLegacyV1)
+	}
+
+	// Legacy v1 neural fingerprints must verify the exact legacy SHA-256 digest
+	// (including semantic options like pooling and query_prefix) across configured
+	// endpoints and loopback tunnel equivalents, even when model casing changed.
+	legacyTunnelV1 := tunnel.LegacyV1Fingerprint("http://127.0.0.1:8089/v1")
+	if !strings.HasPrefix(legacyTunnelV1, "v1|openai_compat|BAAI/bge-m3|1024|") {
+		t.Fatalf("unexpected legacy v1 fingerprint: %q", legacyTunnelV1)
+	}
+	// directLAN uses lowercase "baai/bge-m3" and must still match the stored
+	// "BAAI/bge-m3" legacy v1 digest via the loopback equivalent of :8089.
+	if !directLAN.MatchesFingerprint(legacyTunnelV1) {
+		t.Fatalf("expected directLAN (lowercase model) to match legacy loopback tunnel v1 fingerprint %q", legacyTunnelV1)
+	}
+	directLANExactModel := directLAN
+	directLANExactModel.Model = "BAAI/bge-m3"
+	if !directLANExactModel.MatchesFingerprint(legacyTunnelV1) {
+		t.Fatalf("expected directLAN to match legacy loopback tunnel v1 fingerprint %q", legacyTunnelV1)
+	}
+	// Legacy v1 managed_llama fingerprints fail closed (v1 omitted preset pooling/artifact).
+	llamaMean := EmbeddingConfig{
+		Provider:     "managed_llama",
+		Dimensions:   768,
+		Model:        "embeddinggemma-300m-q8_0",
+		Normalize:    true,
+		ExtraOptions: map[string]string{"pooling": "mean"},
+	}
+	llamaLast := EmbeddingConfig{
+		Provider:     "managed_llama",
+		Dimensions:   768,
+		Model:        "embeddinggemma-300m-q8_0",
+		Normalize:    true,
+		ExtraOptions: map[string]string{"pooling": "last"},
+	}
+	if llamaMean.Fingerprint() == llamaLast.Fingerprint() {
+		t.Fatalf("expected pooling=mean and pooling=last to produce distinct v2 fingerprints")
+	}
+	if llamaLast.MatchesFingerprint(llamaMean.LegacyV1Fingerprint("")) {
+		t.Fatalf("expected pooling=last NOT to match legacy pooling=mean v1 fingerprint")
+	}
+	if directLANExactModel.MatchesFingerprint("v1|openai_compat|BAAI/bge-m3|768|abcdef0123456789") {
+		t.Fatalf("expected dims mismatch to fail MatchesFingerprint")
+	}
+	if directLANExactModel.MatchesFingerprint("v1|openai_compat|other/model|1024|abcdef0123456789") {
+		t.Fatalf("expected model mismatch to fail MatchesFingerprint")
+	}
+	if directLANExactModel.MatchesFingerprint("v1|hashing|1024") {
+		t.Fatalf("expected hashing fingerprint not to match neural model")
+	}
+	withPrefix := directLANExactModel
+	withPrefix.QueryPrefix = "query: "
+	if directLANExactModel.MatchesFingerprint(withPrefix.Fingerprint()) {
+		t.Fatalf("expected v2 query_prefix mismatch to fail MatchesFingerprint")
+	}
+	if withPrefix.MatchesFingerprint(legacyTunnelV1) {
+		t.Fatalf("expected query_prefix change NOT to match legacy v1 fingerprint %q", legacyTunnelV1)
+	}
+
 	// OptionsMap falls back to EffectiveBaseURLs()[0] when BaseURL is empty.
 	opts := multiOnly.OptionsMap()
 	if opts["base_url"] != "http://192.168.0.171:8089/v1" {

@@ -267,6 +267,7 @@ func resolvePackSource(ctx context.Context, pf packFlags, embedCfg config.Embedd
 				MaxBytes:                 pf.maxBytes,
 				Yes:                      pf.yes,
 				ExpectedEmbedFingerprint: embedCfg.Fingerprint(),
+		ExpectedEmbedding:        &embedCfg,
 				APIBaseURL:               strings.TrimSpace(pf.apiBase),
 				PinGeneration:            true,
 			},
@@ -312,6 +313,7 @@ func resolvePackSource(ctx context.Context, pf packFlags, embedCfg config.Embedd
 		Yes:                      pf.yes,
 		Offline:                  pf.offline,
 		ExpectedEmbedFingerprint: embedCfg.Fingerprint(),
+		ExpectedEmbedding:        &embedCfg,
 		APIBaseURL:               strings.TrimSpace(pf.apiBase),
 		PinGeneration:            true,
 	}

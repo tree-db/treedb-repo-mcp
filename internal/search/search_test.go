@@ -2766,7 +2766,7 @@ func TestSearchUnifiedEmbedsQueryOnce(t *testing.T) {
 		Provider:   "openai_compat",
 		Dimensions: 4,
 		BaseURL:    embSrv.URL,
-		Model:      "test-embed-4d",
+		Model:      fmt.Sprintf("test-embed-4d-unified-once-%d", time.Now().UnixNano()),
 		Normalize:  true,
 	}
 

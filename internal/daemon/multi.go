@@ -2778,21 +2778,24 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 				packAPIBase = strings.TrimSpace(os.Getenv("TREEDB_MCP_SNAPSHOT_API_BASE"))
 			}
 			pullCtx, pullCancel := context.WithTimeout(ctx, 60*time.Second)
+			embedCfg := resolved.Config.Embedding
 			packRes, packErr := releasepack.FetchIntoDir(pullCtx, releasepack.FetchOptions{
 				Repo:                     ghSlug,
-				ExpectedEmbedFingerprint: resolved.Config.Embedding.Fingerprint(),
+				ExpectedEmbedFingerprint: embedCfg.Fingerprint(),
+				ExpectedEmbedding:        &embedCfg,
 				APIBaseURL:               packAPIBase,
 			}, resolved.Config.DataDir)
 			if packErr == nil {
 				hydratedFromSnapshot = true
 				m.logf("[%s] hydrated physical TreeDB release pack (sha=%s, %d bytes)", name, packRes.IndexedSHA, packRes.ArchiveBytes)
 			} else if errors.Is(packErr, releasepack.ErrPackNotFound) {
+				pullEmb := resolved.Config.Embedding
 				pullRes, pullErr := snapshot.PullFromGitHubRelease(pullCtx, snapshot.PullOptions{
-					GitHubRepo:               ghSlug,
-					DestDataDir:              resolved.Config.DataDir,
-					StoreConfig:              resolved.Config,
-					ExpectedEmbedFingerprint: resolved.Config.Embedding.Fingerprint(),
-					APIBaseURL:               os.Getenv("TREEDB_MCP_SNAPSHOT_API_BASE"),
+					GitHubRepo:        ghSlug,
+					DestDataDir:       resolved.Config.DataDir,
+					StoreConfig:       resolved.Config,
+					ExpectedEmbedding: &pullEmb,
+					APIBaseURL:        os.Getenv("TREEDB_MCP_SNAPSHOT_API_BASE"),
 				})
 				if pullErr == nil {
 					hydratedFromSnapshot = true

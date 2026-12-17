@@ -14,6 +14,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
 	"github.com/tree-db/treedb-repo-mcp/internal/snapshot"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
@@ -242,5 +243,70 @@ func TestPullFromGitHubRelease(t *testing.T) {
 	syms, err := eng.SearchSymbols(ctx, search.SymbolOptions{Name: "HelloPull", TopK: 5})
 	if err != nil || len(syms.Hits) == 0 {
 		t.Fatalf("expected HelloPull symbol in hydrated store, got %+v err=%v", syms.Hits, err)
+	}
+
+	// Config-derived ExpectedEmbedding accepts compatible legacy v1 manifests,
+	// whereas an explicit ExpectedEmbedFingerprint pin requires exact match
+	// even when StoreConfig has a compatible EmbeddingConfig.
+	embCfg := config.EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 1024,
+		BaseURL:    "http://192.168.0.171:8089/v1",
+		Model:      "BAAI/bge-m3",
+		Normalize:  true,
+	}
+	legacyV1Manifest := m
+	legacyV1Manifest.EmbedFingerprint = embCfg.LegacyV1Fingerprint("http://127.0.0.1:8089/v1")
+	legacyManifestRaw, err := jsoncodec.Marshal(legacyV1Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/snissn/demo/releases/tags/" + snapshot.DefaultReleaseTag:
+			_ = jsoncodec.NewEncoder(w).Encode(map[string]any{
+				"tag_name": snapshot.DefaultReleaseTag,
+				"assets": []map[string]any{
+					{"name": snapshot.ManifestFileName, "browser_download_url": "http://" + r.Host + "/dl/manifest.json"},
+					{"name": legacyV1Manifest.ArchiveName, "browser_download_url": "http://" + r.Host + "/dl/archive.tar.gz"},
+				},
+			})
+		case "/dl/manifest.json":
+			_, _ = w.Write(legacyManifestRaw)
+		case "/dl/archive.tar.gz":
+			_, _ = w.Write(archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer legacySrv.Close()
+
+	storeWithEmb := config.Config{
+		RepoDir:       repoDir,
+		DataDir:       filepath.Join(tmp, "legacy-explicit-pin"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+		Embedding:     embCfg,
+	}
+	_, err = snapshot.PullFromGitHubRelease(ctx, snapshot.PullOptions{
+		GitHubRepo:               "snissn/demo",
+		DestDataDir:              storeWithEmb.DataDir,
+		StoreConfig:              storeWithEmb,
+		ExpectedEmbedFingerprint: embCfg.Fingerprint(),
+		APIBaseURL:               legacySrv.URL,
+	})
+	if !errors.Is(err, snapshot.ErrFingerprintMismatch) {
+		t.Fatalf("expected explicit ExpectedEmbedFingerprint pin to reject legacy v1 manifest with ErrFingerprintMismatch, got %v", err)
+	}
+
+	legacyCompatDir := filepath.Join(tmp, "legacy-config-derived")
+	if _, err := snapshot.PullFromGitHubRelease(ctx, snapshot.PullOptions{
+		GitHubRepo:        "snissn/demo",
+		DestDataDir:       legacyCompatDir,
+		StoreConfig:       config.Config{RepoDir: repoDir, DataDir: legacyCompatDir, DisableGitHub: true, DisableWatch: true},
+		ExpectedEmbedding: &embCfg,
+		APIBaseURL:        legacySrv.URL,
+	}); err != nil {
+		t.Fatalf("expected config-derived ExpectedEmbedding to accept compatible legacy v1 manifest, got %v", err)
 	}
 }

@@ -278,12 +278,14 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		opts.SkipEmbeddings = true
 	}
 	useEmbeddings := st.HasEmbedder() && !opts.SkipEmbeddings
-	// If the embedding model/config changed since the last repo sync, perform a
-	// full reconciliation so unchanged files are re-embedded rather than mixing
-	// incompatible vectors in the same index.
+	// If the embedding model/config changed (or needs a one-time compatible
+	// legacy v1->v2 fingerprint metadata upgrade) since the last repo sync,
+	// perform a full reconciliation before publishing the v2 watermark.
 	if useEmbeddings {
+		wantFP := cfg.Embedding.Fingerprint()
 		if prevState, hasState, err := st.GetSyncState("repo"); err == nil && hasState &&
-			(prevState.FilesIndexed > 0 || prevState.ChunksIndexed > 0) && !prevState.MatchesEmbedding(cfg.Embedding) {
+			(prevState.FilesIndexed > 0 || prevState.ChunksIndexed > 0) &&
+			(!prevState.MatchesEmbedding(cfg.Embedding) || (prevState.EmbedFingerprint != "" && prevState.EmbedFingerprint != wantFP)) {
 			return SyncRepo(ctx, st, opts)
 		}
 	}
@@ -1322,7 +1324,7 @@ func syncFileList(
 			(prev.ExtractionQuality == "scanned_no_text" ||
 				prev.ExtractionQuality == "truncated_no_text" ||
 				prev.ExtractionQuality == "corrupt_pdf")
-		embedMatches := isSkippedQuality || !hasEmbedder || (prev.EmbedFingerprint != "" && prev.EmbedFingerprint == wantEmbedFP)
+		embedMatches := isSkippedQuality || !hasEmbedder || (prev.EmbedFingerprint != "" && cfg.Embedding.MatchesFingerprint(prev.EmbedFingerprint))
 		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
 		extractorMatches := prev.ExtractorVersion != "" && prev.ExtractorVersion == wantExtractorVersion
 		extractCfgMatches := prev.ExtractConfigFingerprint == wantExtractCfg
@@ -1331,6 +1333,11 @@ func syncFileList(
 		if hadPrev && prev.SHA256 == shaHex && extractorMatches && extractCfgMatches && embedMatches && chunkMatches &&
 			(prev.ChunkCount > 0 || isSkippedQuality) {
 			if docCitationsMatch {
+				if hasEmbedder && !isSkippedQuality && prev.EmbedFingerprint != wantEmbedFP {
+					updatedMeta := prev
+					updatedMeta.EmbedFingerprint = wantEmbedFP
+					return processedRepoFile{norm: norm, unchanged: true, metaOnly: true, meta: updatedMeta}
+				}
 				return processedRepoFile{norm: norm, unchanged: true}
 			}
 			citationsBackfillOnly = true
@@ -1477,6 +1484,9 @@ func syncFileList(
 				return processedRepoFile{norm: norm, err: uoErr}
 			}
 			updatedMeta := prev
+			if hasEmbedder && !isSkippedQuality && updatedMeta.EmbedFingerprint != wantEmbedFP {
+				updatedMeta.EmbedFingerprint = wantEmbedFP
+			}
 			updatedMeta.DocCitationsVersion = DocCitationsVersion
 			updatedMeta.DocEdgeCount = len(docEdges)
 			return processedRepoFile{
@@ -1643,7 +1653,7 @@ func syncFileList(
 				prev.ExtractionQuality == "richdoc_encrypted" ||
 				prev.ExtractionQuality == "richdoc_empty" ||
 				prev.ExtractionQuality == "richdoc_limit_exceeded")
-		embedMatches := isSkippedQuality || !hasEmbedder || (prev.EmbedFingerprint != "" && prev.EmbedFingerprint == wantEmbedFP)
+		embedMatches := isSkippedQuality || !hasEmbedder || (prev.EmbedFingerprint != "" && cfg.Embedding.MatchesFingerprint(prev.EmbedFingerprint))
 		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
 		extractorMatches := prev.ExtractorVersion != "" && prev.ExtractorVersion == wantExtractorVersion
 		extractCfgMatches := prev.ExtractConfigFingerprint == wantExtractCfg
@@ -1652,6 +1662,11 @@ func syncFileList(
 		if hadPrev && prev.SHA256 == shaHex && extractorMatches && extractCfgMatches && embedMatches && chunkMatches &&
 			(prev.ChunkCount > 0 || isSkippedQuality) {
 			if docCitationsMatch {
+				if hasEmbedder && !isSkippedQuality && prev.EmbedFingerprint != wantEmbedFP {
+					updatedMeta := prev
+					updatedMeta.EmbedFingerprint = wantEmbedFP
+					return processedRepoFile{norm: norm, unchanged: true, metaOnly: true, meta: updatedMeta}
+				}
 				return processedRepoFile{norm: norm, unchanged: true}
 			}
 			citationsBackfillOnly = true
@@ -1778,6 +1793,9 @@ func syncFileList(
 				return processedRepoFile{norm: norm, err: uoErr}
 			}
 			updatedMeta := prev
+			if hasEmbedder && !isSkippedQuality && updatedMeta.EmbedFingerprint != wantEmbedFP {
+				updatedMeta.EmbedFingerprint = wantEmbedFP
+			}
 			updatedMeta.DocCitationsVersion = DocCitationsVersion
 			updatedMeta.DocEdgeCount = len(docEdges)
 			return processedRepoFile{
@@ -1944,7 +1962,7 @@ func syncFileList(
 		sum := sha256.Sum256(raw)
 		shaHex := hex.EncodeToString(sum[:])
 		prev, hadPrev := prevMetaSnap[norm]
-		embedMatches := !hasEmbedder || (prev.EmbedFingerprint != "" && prev.EmbedFingerprint == wantEmbedFP)
+		embedMatches := !hasEmbedder || (prev.EmbedFingerprint != "" && cfg.Embedding.MatchesFingerprint(prev.EmbedFingerprint))
 		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
 		richDocCleared := prev.ExtractorVersion == "" && prev.ExtractConfigFingerprint == ""
 		symbolsMatch := !hasSymbols || prev.SymbolsVersion == symbols.SymbolsVersion
@@ -1971,6 +1989,11 @@ func syncFileList(
 		okfMatches := prev.OKFVersion == wantOKFVer && okfBundleContextMatches(prev.OKFBundleContext, wantOKFBundleCtx, hasFullRepoFiles)
 		if hadPrev && prev.SHA256 == shaHex && prev.ChunkCount > 0 && embedMatches && chunkMatches && richDocCleared && okfMatches {
 			if symbolsMatch && edgesMatch && contractsMatch && docCitationsMatch {
+				if hasEmbedder && prev.EmbedFingerprint != wantEmbedFP {
+					updatedMeta := prev
+					updatedMeta.EmbedFingerprint = wantEmbedFP
+					return processedRepoFile{norm: norm, unchanged: true, metaOnly: true, meta: updatedMeta}
+				}
 				return processedRepoFile{norm: norm, unchanged: true}
 			}
 			// Automatic one-time symbol/edge/contract/doc-citation backfill for outdated stores:
@@ -1995,6 +2018,9 @@ func syncFileList(
 			var fileDocEdges []pendingDocEdge
 			var textOutline *pendingOutline
 			updatedMeta := prev
+			if hasEmbedder && updatedMeta.EmbedFingerprint != wantEmbedFP {
+				updatedMeta.EmbedFingerprint = wantEmbedFP
+			}
 			if wantSym {
 				updatedMeta.SymbolsVersion = symbols.SymbolsVersion
 				updatedMeta.SymbolCount = len(fileSymbols)
@@ -2421,12 +2447,22 @@ func syncFileList(
 	}
 
 	incompleteNativeBackfill := false
+	var unchangedMetaUpgrades []RepoFileMeta
 	consumeFile := func(res processedRepoFile) error {
 		if res.err != nil {
 			return res.err
 		}
 		if res.unchanged {
 			stats.FilesUnchanged++
+			if res.metaOnly {
+				unchangedMetaUpgrades = append(unchangedMetaUpgrades, res.meta)
+				if len(unchangedMetaUpgrades) >= opts.BatchChunks {
+					if err := upsertRepoFileMetasBatch(st, existingMeta, unchangedMetaUpgrades); err != nil {
+						return err
+					}
+					unchangedMetaUpgrades = unchangedMetaUpgrades[:0]
+				}
+			}
 			return nil
 		}
 		if res.skipped {
@@ -2562,6 +2598,11 @@ func syncFileList(
 	}
 	if appliedBatches != submittedBatches {
 		return fmt.Errorf("repo ingest pipeline incomplete: applied %d of %d batches", appliedBatches, submittedBatches)
+	}
+	if len(unchangedMetaUpgrades) > 0 {
+		if err := upsertRepoFileMetasBatch(st, existingMeta, unchangedMetaUpgrades); err != nil {
+			return err
+		}
 	}
 	if len(staleToDelete) > 0 {
 		del, err := deleteRepoFiles(st, staleToDelete, existingMeta)
