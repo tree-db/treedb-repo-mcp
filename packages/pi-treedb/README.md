@@ -87,6 +87,28 @@ legacy servers and check the actual returned end line. Fully covered ranges stil
 as requested. Coverage is cleared on session changes, history navigation, and
 compaction, and nested codemode results are ineligible for reuse.
 
+#### Pinned evidence view consumption (`review_context(view="evidence")`)
+
+When `TREEDB_REVIEW_REUSE=1` is set and the connected server advertises
+`"evidence"` in `mcp__treedb__review_context`'s `view` enum (feature-negotiated
+via Pi tool schema introspection), direct `review_context(view="evidence")` calls
+with explicit full-SHA `base_ref` and `ref` also seed verified coverage for
+returned `status="indexed"` intervals:
+
+- Only single-block, visible responses (`<= 16384` UTF-8 bytes, non-error, no
+  spill file) whose `repo`, `base_ref`, `head_ref`, `snapshot` (`drift: false`,
+  matching `base_commit` and `verified_commit`), continuation (`offset`,
+  `next_offset`, `page_token`), and per-file `status="indexed"`, `ref`, canonical
+  relative text path, and exact line count all validate enter coverage.
+- Subsequent overlapping `get_file_context` reads skip only the already visible
+  edge while preserving full intentional rereads and interior overlaps; errored,
+  truncated, or omitted evidence entries never enter coverage.
+- On older servers whose `review_context` schema lacks `"evidence"` (or when
+  `TREEDB_REVIEW_REUSE` is unset), behavior is unchanged and the skill falls back
+  to existing `outline`/`callers`/`symbols` views or legacy `review_context` plus
+  bounded `get_file_context` reads. Keep at least one separate direct verified
+  head `get_file_context` read for audit before reporting findings.
+
 #### Opt-in bounded range defaulting (`TREEDB_REVIEW_BOUND_RANGES=1`)
 
 Add `TREEDB_REVIEW_BOUND_RANGES=1` alongside `TREEDB_REVIEW_REUSE=1` on a
@@ -110,10 +132,10 @@ programmatic runner setup) to keep direct commit-pinned text range reads bounded
   document/page/outline/full/chunk requests, non-canonical paths, mixed batches,
   and codemode/nested calls without normalizing or partially rewriting inputs.
 - **Oversized single-line escape:** if a single line cannot fit in `16384`
-  bytes, the error appends an opt-out hint explaining how to disable
-  `TREEDB_REVIEW_BOUND_RANGES` (unset or `0`) for an isolated explicit
-  single-line retry without `max_bytes` (marking unresolved evidence if still
-  truncated).
+  bytes, the error appends an opt-out hint explaining how to restart with
+  `TREEDB_REVIEW_BOUND_RANGES` unset or `0` for an isolated explicit
+  single-line retry without `max_bytes` (marking unresolved evidence if the line
+  still fails or is truncated).
 
 ## What's New in v0.3.1
 

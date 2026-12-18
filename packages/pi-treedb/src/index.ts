@@ -26,9 +26,13 @@ import {
 } from "./mcp-config.js";
 import { FirstTurnMemoryCache, formatMemoryBlock, formatMemoryPackBlock } from "./memory-hook.js";
 import {
+  captureExplicitEvidenceRequest,
   isOversizedLineError,
+  MAX_SOURCE_PAGE_BYTES,
   OVERSIZED_LINE_ESCAPE_NOTICE,
   ReviewCoverage,
+  type ExplicitEvidenceRequest,
+  type ReviewEvidenceRead,
   type ReviewRead,
 } from "./review-coverage.js";
 import {
@@ -67,6 +71,12 @@ export interface PiTreeDBOptions {
    * introspection via `pi.getAllTools()` is unavailable.
    */
   supportsBoundedSourceReads?: boolean;
+  /**
+   * Optional runner override for whether the connected TreeDB server supports
+   * `review_context(view="evidence")` when tool schema introspection via
+   * `pi.getAllTools()` is unavailable.
+   */
+  supportsEvidenceView?: boolean;
 }
 
 interface MountedRepoEntry {
@@ -89,6 +99,7 @@ interface PendingToolCall {
   autoPinnedRef: boolean;
   codemodeNested: boolean;
   reviewRead?: ReviewRead;
+  reviewEvidence?: ReviewEvidenceRead;
   boundedRangeActive?: boolean;
 }
 
@@ -356,6 +367,35 @@ function detectBoundedSourceReadSupport(
     }
   }
   return override === true;
+}
+
+function detectEvidenceViewSupport(
+  pi: ExtensionAPI,
+  override?: boolean,
+): boolean {
+  if (override === false) return false;
+  if (typeof pi.getAllTools === "function") {
+    try {
+      const tools = pi.getAllTools();
+      if (Array.isArray(tools)) {
+        const tool = tools.find((t) => t?.name === `${MCP_TOOL_PREFIX}review_context`);
+        if (tool && tool.parameters && typeof tool.parameters === "object" && !Array.isArray(tool.parameters)) {
+          const props = (tool.parameters as Record<string, unknown>).properties;
+          if (props && typeof props === "object" && !Array.isArray(props)) {
+            const viewProp = (props as Record<string, unknown>).view;
+            if (viewProp && typeof viewProp === "object" && !Array.isArray(viewProp)) {
+              const enumVals = (viewProp as Record<string, unknown>).enum;
+              return Array.isArray(enumVals) && enumVals.includes("evidence");
+            }
+          }
+          return false;
+        }
+      }
+    } catch {
+      // Fall through to explicit runner confirmation.
+    }
+  }
+  return override !== undefined ? override : true;
 }
 
 /**
@@ -1094,9 +1134,15 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
 
       const mcpToolName = event.toolName.slice(MCP_TOOL_PREFIX.length);
       const input = event.input as Record<string, unknown>;
-      const reviewGeneration = mcpToolName === "get_file_context" && !event.parentToolCallId
+      const isDirectReviewRead = mcpToolName === "get_file_context" && !event.parentToolCallId;
+      const isDirectEvidenceCall = mcpToolName === "review_context" && !event.parentToolCallId;
+      const reviewGeneration = (isDirectReviewRead || isDirectEvidenceCall)
         ? reviewCoverage?.enterSession(resolveSessionId(ctx))
         : undefined;
+      const requestedEvidence: ExplicitEvidenceRequest | undefined =
+        isDirectEvidenceCall && reviewGeneration !== undefined
+          ? captureExplicitEvidenceRequest(input)
+          : undefined;
 
       const needsGit =
         COMMIT_AWARE_TOOLS.has(mcpToolName) ||
@@ -1353,17 +1399,23 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
             pendingToolCalls.delete(id);
           }
         }
+        while (pendingToolCalls.size >= 128) {
+          const oldest = pendingToolCalls.keys().next().value;
+          if (oldest === undefined) break;
+          pendingToolCalls.delete(oldest);
+        }
       }
 
       const boundRangesActive =
+        isDirectReviewRead &&
         reviewBoundRangesEnabled &&
         reviewGeneration !== undefined &&
         detectBoundedSourceReadSupport(pi, opts.supportsBoundedSourceReads);
 
       const prepared =
-        reviewGeneration === undefined
-          ? undefined
-          : reviewCoverage?.prepare(input, reviewGeneration, { boundRanges: boundRangesActive });
+        isDirectReviewRead && reviewGeneration !== undefined
+          ? reviewCoverage?.prepare(input, reviewGeneration, { boundRanges: boundRangesActive })
+          : undefined;
 
       if (prepared?.kind === "block") {
         const nowEpochMs = Date.now();
@@ -1383,6 +1435,13 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       }
 
       const reviewRead = prepared?.kind === "ready" ? prepared.read : undefined;
+      const reviewEvidence =
+        isDirectEvidenceCall &&
+        reviewGeneration !== undefined &&
+        requestedEvidence !== undefined &&
+        detectEvidenceViewSupport(pi, opts.supportsEvidenceView)
+          ? reviewCoverage?.prepareEvidence(input, reviewGeneration, resolveSessionId(ctx), requestedEvidence)
+          : undefined;
       pendingToolCalls.set(event.toolCallId, {
         piToolName: event.toolName,
         mcpToolName,
@@ -1391,6 +1450,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         autoPinnedRef,
         codemodeNested: Boolean(event.parentToolCallId),
         reviewRead,
+        reviewEvidence,
         boundedRangeActive: boundRangesActive,
       });
 
@@ -1432,6 +1492,21 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         if (event.isError && pending?.boundedRangeActive && isOversizedLineError(text)) {
           oversizedLineNotice = OVERSIZED_LINE_ESCAPE_NOTICE;
           responseBytes += Buffer.byteLength(`\n${oversizedLineNotice}`, "utf8");
+        }
+      } else if (mcpToolName === "review_context" && !event.parentToolCallId && pending?.reviewEvidence) {
+        const details = event.details as { fullOutputPath?: unknown } | undefined;
+        if (
+          !event.isError &&
+          !details?.fullOutputPath &&
+          event.content.length === 1 &&
+          event.content[0]?.type === "text" &&
+          responseBytes <= MAX_SOURCE_PAGE_BYTES
+        ) {
+          reviewCoverage?.observeEvidenceResult(
+            pending.reviewEvidence,
+            resolveSessionId(ctx),
+            tryParseObject(text),
+          );
         }
       }
 
@@ -1857,6 +1932,7 @@ export {
   type PushIncompleteRecoveryInfo,
 } from "./push-bridge.js";
 export {
+  captureExplicitEvidenceRequest,
   DEFAULT_REVIEW_MAX_BYTES,
   isCanonicalRelativePath,
   isEligibleTextPath,
@@ -1866,6 +1942,8 @@ export {
   OVERSIZED_LINE_ESCAPE_NOTICE,
   ReviewCoverage,
   textRange,
+  type ExplicitEvidenceRequest,
+  type ReviewEvidenceRead,
   type ReviewPrepareOptions,
   type ReviewPrepareResult,
   type ReviewRead,

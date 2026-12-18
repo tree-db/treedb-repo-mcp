@@ -13,8 +13,8 @@ const RANGE_EXAMPLE = '{"path":"pkg/x.go","start_line":10,"end_line":40}';
 
 export const OVERSIZED_LINE_ESCAPE_NOTICE =
   "Bounded range defaulting (TREEDB_REVIEW_BOUND_RANGES=1) re-applies max_bytes=16384 when max_bytes is omitted. " +
-  "For an isolated explicit single-line retry without max_bytes, disable TREEDB_REVIEW_BOUND_RANGES (unset or set TREEDB_REVIEW_BOUND_RANGES=0); " +
-  "if the line is still truncated, mark it as unresolved evidence.";
+  "For an isolated explicit single-line retry without max_bytes, unset TREEDB_REVIEW_BOUND_RANGES or set TREEDB_REVIEW_BOUND_RANGES=0 before starting the process; " +
+  "if the line still fails or is truncated, mark it as unresolved evidence.";
 
 type Row = Record<string, unknown>;
 type Span = { start: number; end: number };
@@ -30,6 +30,20 @@ export interface ReviewRead {
   omitted: string[];
 }
 
+export interface ExplicitEvidenceRequest {
+  baseRef: string;
+  headRef: string;
+  offset: number;
+}
+
+export interface ReviewEvidenceRead {
+  generation: number;
+  repo: string;
+  baseRef: string;
+  headRef: string;
+  offset: number;
+}
+
 export interface ReviewPrepareOptions {
   boundRanges?: boolean;
 }
@@ -38,6 +52,19 @@ export type ReviewPrepareResult =
   | { kind: "passthrough" }
   | { kind: "block"; reason: string }
   | { kind: "ready"; read: ReviewRead };
+
+export function captureExplicitEvidenceRequest(input: Row): ExplicitEvidenceRequest | undefined {
+  if (input.view !== "evidence" || input.repos !== undefined) return undefined;
+  const { base_ref: baseRef, ref: headRef, offset: rawOffset, page_token: rawToken } = input;
+  if (typeof baseRef !== "string" || !FULL_SHA.test(baseRef)) return undefined;
+  if (typeof headRef !== "string" || !FULL_SHA.test(headRef)) return undefined;
+  const offset = rawOffset === undefined ? 0 : rawOffset;
+  if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) return undefined;
+  if (rawToken !== undefined && typeof rawToken !== "string") return undefined;
+  const hasToken = typeof rawToken === "string" && rawToken.trim().length > 0;
+  if ((offset > 0) !== hasToken) return undefined;
+  return { baseRef, headRef, offset };
+}
 
 function record(value: unknown): Row | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Row : undefined;
@@ -312,7 +339,88 @@ export class ReviewCoverage {
       if (end < requested.end && next?.path_index !== index && file.total_lines !== end) continue;
       const content = file.content === undefined && end === requested.start ? "" : file.content;
       if (typeof content !== "string" || content.split("\n").length !== end - requested.start + 1) continue;
-      this.add(this.key(read.repo, read.ref, requested.path), { start: requested.start, end });
+      if (!this.add(this.key(read.repo, read.ref, requested.path), { start: requested.start, end })) return;
+    }
+  }
+
+  prepareEvidence(
+    input: Row,
+    generation: number,
+    sessionId: string,
+    requested: ExplicitEvidenceRequest | undefined,
+  ): ReviewEvidenceRead | undefined {
+    if (!requested || sessionId !== this.sessionId || generation !== this.generation) return undefined;
+    if (input.view !== "evidence" || input.repos !== undefined) return undefined;
+    const repo = input.repo;
+    if (typeof repo !== "string" || repo.length === 0 || repo.length > 256 || repo !== repo.trim()) {
+      return undefined;
+    }
+    if (input.base_ref !== requested.baseRef || input.ref !== requested.headRef) return undefined;
+    const finalOffset = input.offset === undefined ? 0 : input.offset;
+    if (finalOffset !== requested.offset) return undefined;
+    return {
+      generation,
+      repo,
+      baseRef: requested.baseRef,
+      headRef: requested.headRef,
+      offset: requested.offset,
+    };
+  }
+
+  observeEvidenceResult(
+    evidence: ReviewEvidenceRead,
+    sessionId: string,
+    response: Row | undefined,
+  ): void {
+    if (sessionId !== this.sessionId || evidence.generation !== this.generation || !response) return;
+    if (response.view !== "evidence" || response.repo !== evidence.repo) return;
+
+    const expectedBase = evidence.baseRef.toLowerCase();
+    const expectedHead = evidence.headRef.toLowerCase();
+    if (typeof response.base_ref !== "string" || response.base_ref.toLowerCase() !== expectedBase) return;
+    if (typeof response.head_ref !== "string" || response.head_ref.toLowerCase() !== expectedHead) return;
+
+    const snapshot = record(response.snapshot);
+    if (!snapshot || snapshot.drift !== false) return;
+    if (snapshot.repo !== undefined && snapshot.repo !== evidence.repo) return;
+    if (typeof snapshot.base_commit !== "string" || snapshot.base_commit.toLowerCase() !== expectedBase) return;
+    if (typeof snapshot.verified_commit !== "string" || snapshot.verified_commit.toLowerCase() !== expectedHead) return;
+
+    if (typeof response.offset !== "number" || !Number.isSafeInteger(response.offset) || response.offset !== evidence.offset) return;
+    if (response.page_token !== undefined && typeof response.page_token !== "string") return;
+    const hasNextOffset = response.next_offset !== undefined;
+    const hasPageToken = typeof response.page_token === "string" && response.page_token.trim().length > 0;
+    if (hasNextOffset) {
+      if (
+        typeof response.next_offset !== "number" ||
+        !Number.isSafeInteger(response.next_offset) ||
+        response.next_offset <= response.offset
+      ) {
+        return;
+      }
+      if (!hasPageToken) return;
+    } else if (hasPageToken) {
+      return;
+    }
+
+    const files = response.files;
+    if (!Array.isArray(files)) return;
+
+    for (const rawFile of files) {
+      const file = record(rawFile);
+      if (!file) continue;
+      if (file.status !== "indexed" || file.truncated === true) continue;
+      if (file.error !== undefined || file.skip_reason !== undefined) continue;
+      if (typeof file.reason === "string" && file.reason.trim().length > 0) continue;
+      if (typeof file.path !== "string" || !isEligibleTextPath(file.path)) continue;
+      if (typeof file.ref !== "string" || file.ref.toLowerCase() !== expectedHead) continue;
+      const start = file.start_line;
+      const end = file.end_line;
+      if (!line(start) || !line(end) || end < start) continue;
+      if (file.total_lines !== undefined && (!line(file.total_lines) || end > file.total_lines)) continue;
+      if (typeof file.content !== "string") continue;
+      if (file.content.split("\n").length !== end - start + 1) continue;
+      if (!this.add(this.key(evidence.repo, evidence.headRef, file.path), { start, end })) return;
     }
   }
 
@@ -320,7 +428,7 @@ export class ReviewCoverage {
     return JSON.stringify([repo, ref.toLowerCase(), path]);
   }
 
-  private add(key: string, span: Span): void {
+  private add(key: string, span: Span): boolean {
     const ordered = [...(this.covered.get(key) ?? []), span].sort((a, b) => a.start - b.start);
     const merged: Span[] = [];
     for (const current of ordered) {
@@ -328,8 +436,12 @@ export class ReviewCoverage {
       if (previous && current.start <= previous.end + 1) previous.end = Math.max(previous.end, current.end);
       else merged.push({ ...current });
     }
+    if (merged.length > MAX_RANGES_PER_FILE || (!this.covered.has(key) && this.covered.size >= MAX_FILES)) {
+      this.covered.clear();
+      return false;
+    }
     this.covered.delete(key);
-    this.covered.set(key, merged.slice(-MAX_RANGES_PER_FILE));
-    if (this.covered.size > MAX_FILES) this.covered.delete(this.covered.keys().next().value!);
+    this.covered.set(key, merged);
+    return true;
   }
 }

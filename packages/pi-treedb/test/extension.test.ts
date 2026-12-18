@@ -3730,3 +3730,525 @@ test("issue #567: preserves full rereads, interior overlaps, EOF, blank lines, c
   const stillUncovered = await h.call({ path: "pkg/sw.go", start_line: 1, end_line: 20 }, h.nextCtx);
   assert.deepEqual([stillUncovered.input.start_line, stillUncovered.input.end_line], [1, 20]);
 });
+
+const evidenceBaseSHA = "a".repeat(40);
+const evidenceHeadSHA = "b".repeat(40);
+const evidenceTool = "mcp__treedb__review_context";
+
+function evidenceFile(
+  start_line: number,
+  end_line: number,
+  path = "pkg/caller.go",
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    path,
+    ref: evidenceHeadSHA,
+    start_line,
+    end_line,
+    total_lines: Math.max(end_line + 10, 50),
+    content: Array.from({ length: end_line - start_line + 1 }, (_, i) => `line ${start_line + i}`).join("\n"),
+    status: "indexed",
+    truncated: false,
+    reason: "",
+    relation_ids: [0],
+    ...overrides,
+  };
+}
+
+function evidenceResponse(
+  files: object[],
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    repo: "org/repo",
+    view: "evidence",
+    base_ref: evidenceBaseSHA,
+    head_ref: evidenceHeadSHA,
+    snapshot: {
+      repo: "org/repo",
+      base_commit: evidenceBaseSHA,
+      verified_commit: evidenceHeadSHA,
+      drift: false,
+    },
+    evidence_status: "partial",
+    partial_reasons: ["omitted_neighbor"],
+    frontier: [],
+    work: {},
+    offset: 0,
+    truncated: false,
+    truncation_reason: "",
+    omitted_relations: 1,
+    total_relations: 3,
+    relations: [
+      {
+        id: 0,
+        file_index: 0,
+        path: "pkg/caller.go",
+        caller_name: "CallerA",
+        callee_name: "Target",
+        call_line: 22,
+        relation: "caller",
+        route_kind: "direct",
+        hop: 1,
+        is_test: false,
+        ambiguous_matches: 0,
+      },
+      {
+        id: 1,
+        file_index: 0,
+        path: "pkg/caller.go",
+        caller_name: "CallerA",
+        callee_name: "Target",
+        call_line: 22,
+        relation: "caller",
+        route_kind: "direct",
+        hop: 1,
+        is_test: false,
+        ambiguous_matches: 0,
+      },
+    ],
+    files,
+    ...overrides,
+  };
+}
+
+function evidenceReviewHarness(
+  t: TestContext,
+  options: {
+    reuse?: boolean;
+    boundRanges?: boolean;
+    serverMode?: "evidence" | "legacy" | "unknown";
+    gitResolver?: NonNullable<Parameters<typeof createPiTreeDBExtension>[0]>["gitResolver"];
+  } = {},
+) {
+  const {
+    reuse = true,
+    boundRanges = false,
+    serverMode = "evidence",
+    gitResolver = async () => undefined,
+  } = options;
+  const prevReuse = process.env.TREEDB_REVIEW_REUSE;
+  const prevBound = process.env.TREEDB_REVIEW_BOUND_RANGES;
+  if (reuse) process.env.TREEDB_REVIEW_REUSE = "1";
+  else delete process.env.TREEDB_REVIEW_REUSE;
+  if (boundRanges) process.env.TREEDB_REVIEW_BOUND_RANGES = "1";
+  else delete process.env.TREEDB_REVIEW_BOUND_RANGES;
+  t.after(() => {
+    if (prevReuse === undefined) delete process.env.TREEDB_REVIEW_REUSE;
+    else process.env.TREEDB_REVIEW_REUSE = prevReuse;
+    if (prevBound === undefined) delete process.env.TREEDB_REVIEW_BOUND_RANGES;
+    else process.env.TREEDB_REVIEW_BOUND_RANGES = prevBound;
+  });
+
+  const harness = createMockPiHarness();
+  if (serverMode === "evidence") {
+    harness.setAllTools([
+      {
+        name: evidenceTool,
+        parameters: {
+          type: "object",
+          properties: {
+            repo: { type: "string" },
+            base_ref: { type: "string" },
+            ref: { type: "string" },
+            view: {
+              type: "string",
+              enum: ["outline", "symbols", "callers", "tests", "memories", "evidence"],
+            },
+            offset: { type: "integer" },
+            page_token: { type: "string" },
+          },
+        },
+      },
+      {
+        name: coverageTool,
+        parameters: {
+          type: "object",
+          properties: {
+            path: { type: "string" },
+            paths: { type: "array" },
+            start_line: { type: "integer" },
+            end_line: { type: "integer" },
+            max_bytes: { type: "integer" },
+          },
+        },
+      },
+    ]);
+  } else if (serverMode === "legacy") {
+    harness.setAllTools([
+      {
+        name: evidenceTool,
+        parameters: {
+          type: "object",
+          properties: {
+            repo: { type: "string" },
+            base_ref: { type: "string" },
+            ref: { type: "string" },
+            view: {
+              type: "string",
+              enum: ["outline", "symbols", "callers", "tests", "memories"],
+            },
+          },
+        },
+      },
+      {
+        name: coverageTool,
+        parameters: {
+          type: "object",
+          properties: {
+            path: { type: "string" },
+            paths: { type: "array" },
+            start_line: { type: "integer" },
+            end_line: { type: "integer" },
+          },
+        },
+      },
+    ]);
+  } else {
+    harness.setAllTools([]);
+  }
+
+  const telemetry = new SessionTelemetry();
+  const ctx = makeMockContext({ cwd: process.cwd(), sessionId: "ev-sess-1" });
+  const nextCtx = makeMockContext({ cwd: process.cwd(), sessionId: "ev-sess-2" });
+  const client = new TreeDBClient({ mode: "http", httpUrl: "http://127.0.0.1:1/mcp" });
+  client.callTool = async () => ({
+    parsed: { repos: [] }, isError: false, text: "", responseBytes: 0, staleMemories: 0,
+  });
+  createPiTreeDBExtension({
+    client,
+    telemetry,
+    gitResolver,
+    enablePush: false,
+  })(harness.pi);
+
+  let id = 0;
+  return {
+    ctx,
+    nextCtx,
+    telemetry,
+    async callEvidence(extra: Record<string, unknown> = {}, context = ctx, parentToolCallId?: string) {
+      const input: Record<string, unknown> = {
+        repo: "org/repo",
+        base_ref: evidenceBaseSHA,
+        ref: evidenceHeadSHA,
+        view: "evidence",
+        ...extra,
+      };
+      const event = { toolName: evidenceTool, toolCallId: `ev-${++id}`, parentToolCallId, input };
+      const toolCallResult = await harness.handlers.get("tool_call")![0]!({ ...event, type: "tool_call" }, context);
+      return { ...event, type: "tool_result", toolCallResult };
+    },
+    async callRead(extra: Record<string, unknown>, context = ctx, parentToolCallId?: string) {
+      const input: Record<string, unknown> = {
+        repo: "org/repo",
+        ref: evidenceHeadSHA,
+        max_bytes: 16384,
+        ...extra,
+      };
+      const event = { toolName: coverageTool, toolCallId: `rd-${++id}`, parentToolCallId, input };
+      const toolCallResult = await harness.handlers.get("tool_call")![0]!({ ...event, type: "tool_call" }, context);
+      return { ...event, type: "tool_result", toolCallResult };
+    },
+    result(event: object, response: object | string, extra: Record<string, unknown> = {}, context = ctx) {
+      const text = typeof response === "string" ? response : JSON.stringify(response);
+      return harness.handlers.get("tool_result")![0]!({
+        ...event, content: [{ type: "text", text }], isError: false, ...extra,
+      }, context);
+    },
+    compact() { harness.handlers.get("session_compact")![0]!({}, ctx); },
+    tree() { harness.handlers.get("session_tree")![0]!({}, ctx); },
+    async start(context = ctx) {
+      await harness.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, context);
+    },
+    async shutdown(context = ctx) {
+      await harness.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, context);
+    },
+  };
+}
+
+test("issue #569: opt-in review_context(view='evidence') seeds verified indexed intervals only, skips already-visible edge, and preserves full rereads", async (t) => {
+  const h = evidenceReviewHarness(t);
+
+  // Evidence view with: certified indexed interval (pkg/caller.go 20..26), duplicate relation,
+  // omitted neighbor, and one errored file (pkg/err.go 1..5).
+  const evCall = await h.callEvidence();
+  assert.equal(evCall.toolCallResult, undefined);
+  const evPage = evidenceResponse([
+    evidenceFile(20, 26, "pkg/caller.go", { relation_ids: [0, 1] }),
+    evidenceFile(1, 5, "pkg/err.go", { status: "error", reason: "unreadable file", relation_ids: [1] }),
+  ]);
+  assert.equal(h.result(evCall, evPage), undefined);
+
+  // Overlapping read skips ONLY the already visible leading edge (20..26 -> 27..35).
+  const leadOverlap = await h.callRead({ path: "pkg/caller.go", start_line: 20, end_line: 35 });
+  assert.deepEqual([leadOverlap.input.start_line, leadOverlap.input.end_line], [27, 35]);
+
+  // Overlapping read skips ONLY the already visible trailing edge (15..24 -> 15..19).
+  const trailOverlap = await h.callRead({ path: "pkg/caller.go", start_line: 15, end_line: 24 });
+  assert.deepEqual([trailOverlap.input.start_line, trailOverlap.input.end_line], [15, 19]);
+
+  // Full intentional reread of covered lines is preserved unchanged.
+  const fullReread = await h.callRead({ path: "pkg/caller.go", start_line: 21, end_line: 25 });
+  assert.deepEqual([fullReread.input.start_line, fullReread.input.end_line], [21, 25]);
+
+  // Interior overlap (15..30 around 20..26) is preserved unchanged.
+  const interior = await h.callRead({ path: "pkg/caller.go", start_line: 15, end_line: 30 });
+  assert.deepEqual([interior.input.start_line, interior.input.end_line], [15, 30]);
+
+  // Errored file in evidence view must NOT enter coverage.
+  const errFileRead = await h.callRead({ path: "pkg/err.go", start_line: 1, end_line: 10 });
+  assert.deepEqual([errFileRead.input.start_line, errFileRead.input.end_line], [1, 10]);
+
+  // Pending evidence call is consumed at most once (re-delivering same toolCallId after clear grants zero coverage).
+  h.compact();
+  h.result(evCall, evPage);
+  const afterReplay = await h.callRead({ path: "pkg/caller.go", start_line: 20, end_line: 35 });
+  assert.deepEqual([afterReplay.input.start_line, afterReplay.input.end_line], [20, 35]);
+});
+
+test("issue #569: falsified evidence snapshot, content shape, continuation, repo, envelope, or session generation grants zero coverage", async (t) => {
+  const h = evidenceReviewHarness(t);
+  const validFile = evidenceFile(20, 26, "pkg/f.go");
+  const validPage = evidenceResponse([validFile]);
+  const oversizedContent = `${"x".repeat(17000)}`;
+
+  const falsifiedCases: Array<{
+    label: string;
+    callExtra?: Record<string, unknown>;
+    response: object | string;
+    resultExtra?: Record<string, unknown>;
+    parentId?: string;
+  }> = [
+    { label: "snapshot.drift=true", response: evidenceResponse([validFile], { snapshot: { ...validPage.snapshot, drift: true } }) },
+    { label: "wrong snapshot.verified_commit", response: evidenceResponse([validFile], { snapshot: { ...validPage.snapshot, verified_commit: "f".repeat(40) } }) },
+    { label: "wrong snapshot.base_commit", response: evidenceResponse([validFile], { snapshot: { ...validPage.snapshot, base_commit: "e".repeat(40) } }) },
+    { label: "wrong snapshot.repo", response: evidenceResponse([validFile], { snapshot: { ...validPage.snapshot, repo: "org/other" } }) },
+    { label: "wrong response.repo", response: evidenceResponse([validFile], { repo: "org/other" }) },
+    { label: "wrong response.head_ref", response: evidenceResponse([validFile], { head_ref: "f".repeat(40) }) },
+    { label: "wrong response.base_ref", response: evidenceResponse([validFile], { base_ref: "e".repeat(40) }) },
+    { label: "wrong response.view", response: evidenceResponse([validFile], { view: "outline" }) },
+    { label: "wrong file.ref", response: evidenceResponse([evidenceFile(20, 26, "pkg/f.go", { ref: "f".repeat(40) })]) },
+    { label: "non-indexed status", response: evidenceResponse([evidenceFile(20, 26, "pkg/f.go", { status: "deleted" })]) },
+    { label: "truncated file", response: evidenceResponse([evidenceFile(20, 26, "pkg/f.go", { truncated: true })]) },
+    { label: "non-empty file reason", response: evidenceResponse([evidenceFile(20, 26, "pkg/f.go", { reason: "oversized" })]) },
+    { label: "missing file content", response: evidenceResponse([evidenceFile(20, 26, "pkg/f.go", { content: undefined })]) },
+    { label: "line count mismatch", response: evidenceResponse([evidenceFile(20, 26, "pkg/f.go", { content: "only\ntwo" })]) },
+    { label: "non-canonical path", response: evidenceResponse([evidenceFile(20, 26, "../pkg/f.go")]) },
+    { label: "document path", response: evidenceResponse([evidenceFile(20, 26, "docs/spec.pdf")]) },
+    { label: "continuation offset mismatch", response: evidenceResponse([validFile], { offset: 5 }) },
+    { label: "continuation next_offset without page_token", response: evidenceResponse([validFile], { next_offset: 5, page_token: "" }) },
+    { label: "continuation next_offset <= offset", response: evidenceResponse([validFile], { offset: 0, next_offset: 0, page_token: "tok" }) },
+    { label: "continuation page_token without next_offset", response: evidenceResponse([validFile], { page_token: "tok" }) },
+    { label: "continuation non-string page_token", response: evidenceResponse([validFile], { next_offset: 5, page_token: 123 }) },
+    { label: "saved-spill-only", response: validPage, resultExtra: { details: { fullOutputPath: "/tmp/spill.json" } } },
+    {
+      label: "multi-block content",
+      response: validPage,
+      resultExtra: {
+        content: [
+          { type: "text", text: JSON.stringify(validPage) },
+          { type: "text", text: "extra block" },
+        ],
+      },
+    },
+    {
+      label: "oversized > 16384B",
+      response: evidenceResponse([evidenceFile(20, 20, "pkg/f.go", { content: oversizedContent })]),
+    },
+    { label: "isError=true", response: validPage, resultExtra: { isError: true } },
+    { label: "truncated text with structuredContent", response: "truncated", resultExtra: { structuredContent: validPage } },
+    { label: "nested codemode", response: validPage, parentId: "codemode-parent" },
+    { label: "missing repo identity", callExtra: { repo: undefined }, response: validPage },
+    { label: "named ref instead of full SHA", callExtra: { ref: "HEAD" }, response: validPage },
+    { label: "named base_ref instead of full SHA", callExtra: { base_ref: "main" }, response: validPage },
+  ];
+
+  for (const c of falsifiedCases) {
+    const ev = await h.callEvidence(c.callExtra ?? {}, h.ctx, c.parentId);
+    h.result(ev, c.response, c.resultExtra ?? {});
+    const read = await h.callRead({ path: "pkg/f.go", start_line: 20, end_line: 35 });
+    assert.deepEqual(
+      [read.input.start_line, read.input.end_line],
+      [20, 35],
+      `expected zero coverage credit for falsified case: ${c.label}`,
+    );
+  }
+
+  // Missing / unknown toolCallId grants zero coverage.
+  h.result({ toolName: evidenceTool, toolCallId: "unknown-id", type: "tool_result", input: {} }, validPage);
+  const afterUnknown = await h.callRead({ path: "pkg/f.go", start_line: 20, end_line: 35 });
+  assert.deepEqual([afterUnknown.input.start_line, afterUnknown.input.end_line], [20, 35]);
+
+  // Generation invalidation on compaction, tree switch, session start, session shutdown, and session switch.
+  for (const [label, invalidate] of [
+    ["compaction", async () => h.compact()],
+    ["tree switch", async () => h.tree()],
+    ["session_start", async () => h.start()],
+    ["session_shutdown", async () => h.shutdown()],
+  ] as const) {
+    const ev = await h.callEvidence();
+    await invalidate();
+    h.result(ev, validPage);
+    const read = await h.callRead({ path: "pkg/f.go", start_line: 20, end_line: 35 });
+    assert.deepEqual([read.input.start_line, read.input.end_line], [20, 35], `stale after ${label}`);
+  }
+
+  const evBeforeSwitch = await h.callEvidence({}, h.ctx);
+  await h.callRead({ path: "pkg/f.go", start_line: 1, end_line: 5 }, h.nextCtx);
+  h.result(evBeforeSwitch, validPage, {}, h.nextCtx);
+  const afterSwitch = await h.callRead({ path: "pkg/f.go", start_line: 20, end_line: 35 }, h.nextCtx);
+  assert.deepEqual([afterSwitch.input.start_line, afterSwitch.input.end_line], [20, 35], "stale after session switch");
+});
+
+test("issue #569: session change during await and overlapping evidence requests at different refs", async (t) => {
+  // 1. Session change during await inside tool_call invalidates pending evidence state.
+  let releaseGit!: () => void;
+  let blockNextGit = false;
+  const hAwait = evidenceReviewHarness(t, {
+    gitResolver: async () => {
+      if (blockNextGit) {
+        blockNextGit = false;
+        await new Promise<void>((r) => {
+          releaseGit = r;
+        });
+      }
+      return undefined;
+    },
+  });
+
+  blockNextGit = true;
+  const inFlightPromise = hAwait.callEvidence();
+  // Yield once so callEvidence enters gitResolver await.
+  await Promise.resolve();
+  // Trigger compaction while tool_call is mid-await.
+  hAwait.compact();
+  releaseGit();
+  const inFlightEv = await inFlightPromise;
+  hAwait.result(inFlightEv, evidenceResponse([evidenceFile(10, 20, "pkg/await.go")]));
+  const afterAwaitCompact = await hAwait.callRead({ path: "pkg/await.go", start_line: 10, end_line: 30 });
+  assert.deepEqual(
+    [afterAwaitCompact.input.start_line, afterAwaitCompact.input.end_line],
+    [10, 30],
+    "compaction during tool_call await must prevent coverage credit",
+  );
+
+  // 2. Overlapping evidence requests at different full-SHA refs stay isolated and can finish out of order.
+  const h = evidenceReviewHarness(t);
+  const headA = "1".repeat(40);
+  const headB = "2".repeat(40);
+  const evA = await h.callEvidence({ ref: headA });
+  const evB = await h.callEvidence({ ref: headB });
+
+  // Finish B before A.
+  h.result(
+    evB,
+    evidenceResponse([evidenceFile(30, 40, "pkg/shared.go", { ref: headB })], {
+      head_ref: headB,
+      snapshot: { repo: "org/repo", base_commit: evidenceBaseSHA, verified_commit: headB, drift: false },
+    }),
+  );
+  h.result(
+    evA,
+    evidenceResponse([evidenceFile(10, 20, "pkg/shared.go", { ref: headA })], {
+      head_ref: headA,
+      snapshot: { repo: "org/repo", base_commit: evidenceBaseSHA, verified_commit: headA, drift: false },
+    }),
+  );
+
+  const readA = await h.callRead({ path: "pkg/shared.go", ref: headA, start_line: 10, end_line: 25 });
+  assert.deepEqual([readA.input.start_line, readA.input.end_line], [21, 25]);
+  const readB = await h.callRead({ path: "pkg/shared.go", ref: headB, start_line: 10, end_line: 25 });
+  assert.deepEqual([readB.input.start_line, readB.input.end_line], [10, 25], "headA coverage must not leak to headB");
+  const readB2 = await h.callRead({ path: "pkg/shared.go", ref: headB, start_line: 30, end_line: 45 });
+  assert.deepEqual([readB2.input.start_line, readB2.input.end_line], [41, 45]);
+});
+
+test("issue #569: default mode, old server lacking view='evidence', and SKILL.md byte parity", async (t) => {
+  // 1. Default mode (TREEDB_REVIEW_REUSE off) -> zero coverage credit, unchanged behavior.
+  const hDefault = evidenceReviewHarness(t, { reuse: false, serverMode: "evidence" });
+  const evDef = await hDefault.callEvidence();
+  hDefault.result(evDef, evidenceResponse([evidenceFile(20, 26, "pkg/caller.go")]));
+  const readDef = await hDefault.callRead({ path: "pkg/caller.go", start_line: 20, end_line: 35 });
+  assert.deepEqual([readDef.input.start_line, readDef.input.end_line], [20, 35]);
+
+  // 2. Old server lacking "evidence" in review_context view enum -> zero coverage credit even with TREEDB_REVIEW_REUSE=1.
+  const hOld = evidenceReviewHarness(t, { reuse: true, serverMode: "legacy" });
+  const evOld = await hOld.callEvidence();
+  hOld.result(evOld, evidenceResponse([evidenceFile(20, 26, "pkg/caller.go")]));
+  const readOld = await hOld.callRead({ path: "pkg/caller.go", start_line: 20, end_line: 35 });
+  assert.deepEqual([readOld.input.start_line, readOld.input.end_line], [20, 35]);
+
+  // 3. Byte parity between skills/treedb-code-review/SKILL.md and packages/pi-treedb/skills/treedb-code-review/SKILL.md.
+  const pkgRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const repoRoot = join(pkgRoot, "..", "..");
+  const rootSkill = readFileSync(join(repoRoot, "skills", "treedb-code-review", "SKILL.md"), "utf8");
+  const piSkill = readFileSync(join(pkgRoot, "skills", "treedb-code-review", "SKILL.md"), "utf8");
+  assert.equal(piSkill, rootSkill, "Pi bundled SKILL.md must be byte-identical to root skills/treedb-code-review/SKILL.md");
+
+  // 4. Required #569 playbook guidance and anti-leakage checks.
+  assert.match(rootSkill, /view="evidence"/);
+  assert.match(rootSkill, /code_graph\(mode="callers"/);
+  assert.match(rootSkill, /\{"path":"pkg\/x\.go","start_line":10,"end_line":40\}/);
+  assert.doesNotMatch(rootSkill, /\bbatch_query\b/);
+  assert.doesNotMatch(rootSkill, /\bvacuum_online\b/i);
+});
+
+test("issue #569: valid continuation pages, auto-repo confirmation vs auto-pinned ref rejection, and interval overflow clear", async (t) => {
+  // 1. Valid continuation page credits coverage; invalid request continuation (offset > 0 without page_token) does not.
+  const h = evidenceReviewHarness(t);
+  const badReq = await h.callEvidence({ offset: 12 });
+  h.result(badReq, evidenceResponse([evidenceFile(10, 20, "pkg/page.go")], { offset: 12, next_offset: 24, page_token: "tok-1" }));
+  const afterBadReq = await h.callRead({ path: "pkg/page.go", start_line: 10, end_line: 30 });
+  assert.deepEqual([afterBadReq.input.start_line, afterBadReq.input.end_line], [10, 30]);
+
+  const goodReq = await h.callEvidence({ offset: 12, page_token: "tok-1" });
+  h.result(goodReq, evidenceResponse([evidenceFile(10, 20, "pkg/page.go")], { offset: 12, next_offset: 24, page_token: "tok-1" }));
+  const afterGoodReq = await h.callRead({ path: "pkg/page.go", start_line: 10, end_line: 30 });
+  assert.deepEqual([afterGoodReq.input.start_line, afterGoodReq.input.end_line], [21, 30]);
+
+  // 2. Final outgoing repo populated via TREEDB_MCP_REPO is confirmed, while auto-pinned ref (omitted before await) is rejected.
+  const prevRepo = process.env.TREEDB_MCP_REPO;
+  process.env.TREEDB_MCP_REPO = "org/repo";
+  t.after(() => {
+    if (prevRepo === undefined) delete process.env.TREEDB_MCP_REPO;
+    else process.env.TREEDB_MCP_REPO = prevRepo;
+  });
+  const hAuto = evidenceReviewHarness(t, {
+    gitResolver: async () => ({
+      repoRoot: process.cwd(),
+      headSha: evidenceHeadSHA,
+      isDirty: false,
+      repoSlug: "org/repo",
+      branch: "main",
+    }),
+  });
+  // Explicit (base_ref, ref) with omitted repo -> TREEDB_MCP_REPO fills input.repo -> confirmed and credited.
+  const autoRepoEv = await hAuto.callEvidence({ repo: undefined });
+  assert.equal(autoRepoEv.input.repo, "org/repo");
+  hAuto.result(autoRepoEv, evidenceResponse([evidenceFile(10, 20, "pkg/autorepo.go")]));
+  const afterAutoRepo = await hAuto.callRead({ path: "pkg/autorepo.go", start_line: 10, end_line: 30 });
+  assert.deepEqual([afterAutoRepo.input.start_line, afterAutoRepo.input.end_line], [21, 30]);
+
+  // Omitted ref before await (even if git headSha exists) -> must NOT credit coverage.
+  const omittedRefEv = await hAuto.callEvidence({ ref: undefined });
+  hAuto.result(omittedRefEv, evidenceResponse([evidenceFile(10, 20, "pkg/omittedref.go")]));
+  const afterOmittedRef = await hAuto.callRead({ path: "pkg/omittedref.go", start_line: 10, end_line: 30 });
+  assert.deepEqual([afterOmittedRef.input.start_line, afterOmittedRef.input.end_line], [10, 30]);
+
+  // 3. Interval metadata overflow (> 32 disjoint spans in one file) clears coverage cleanly.
+  const hOverflow = evidenceReviewHarness(t);
+  for (let i = 0; i < 32; i++) {
+    const start = i * 10 + 1;
+    const ev = await hOverflow.callEvidence();
+    hOverflow.result(ev, evidenceResponse([evidenceFile(start, start + 2, "pkg/many.go")]));
+  }
+  const beforeOverflow = await hOverflow.callRead({ path: "pkg/many.go", start_line: 1, end_line: 5 });
+  assert.deepEqual([beforeOverflow.input.start_line, beforeOverflow.input.end_line], [4, 5]);
+  // 33rd disjoint interval triggers overflow clear.
+  const ev33 = await hOverflow.callEvidence();
+  hOverflow.result(ev33, evidenceResponse([evidenceFile(401, 403, "pkg/many.go")]));
+  const afterOverflow = await hOverflow.callRead({ path: "pkg/many.go", start_line: 1, end_line: 5 });
+  assert.deepEqual([afterOverflow.input.start_line, afterOverflow.input.end_line], [1, 5], "overflow must clear interval metadata");
+});
