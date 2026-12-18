@@ -222,15 +222,42 @@ func TestControlStore_CompactIfNeeded_5000WriteChurn(t *testing.T) {
 		}
 	}
 
-	// Second call must be a fast idempotent no-op (neither compacted nor deferred).
+	// Second call should be a fast idempotent no-op. Under contended -race CI
+	// runners where CompactIfNeeded(1) takes >2s, TreeDB's background
+	// privateCOWVlogCodecUpgrade worker (WriteQuiet=2s, MinActiveBytes=1 MiB)
+	// can seal the active ~3.15 MiB incompressible value-log segment right
+	// between calls 1 and 2, turning its ~80% pruned payload into genuine
+	// ValueLogRewrite debt. When that happens, allow that single genuine
+	// reclamation pass (ValueLogRewriteSegments > 0 && AfterBytes < BeforeBytes),
+	// verify RemainingDebt.Empty(), and then assert CompactIfNeeded(3) is a true
+	// idempotent no-op.
 	stats2, err := cs.CompactIfNeeded(ctx)
 	if err != nil {
 		t.Fatalf("CompactIfNeeded(2): %v", err)
 	}
-	if stats2.Compacted || stats2.Deferred {
-		t.Fatalf("expected second CompactIfNeeded to be a no-op (Compacted=false, Deferred=false), got %+v", stats2)
+	if stats2.Deferred {
+		t.Fatalf("expected second CompactIfNeeded not to defer, got %+v", stats2)
 	}
-	if !stats2.LeafPackUnsupported && !stats2.RemainingDebt.Empty() {
+	if stats2.Compacted {
+		if stats2.BeforeDebt.ValueLogRewriteSegments == 0 || stats2.AfterBytes >= stats2.BeforeBytes {
+			t.Fatalf("expected second CompactIfNeeded to be a no-op (Compacted=false, Deferred=false), got %+v", stats2)
+		}
+		t.Logf("second CompactIfNeeded reclaimed newly sealed value-log segment: before=%d B after=%d B reclaimed=%d B",
+			stats2.BeforeBytes, stats2.AfterBytes, stats2.ReclaimedBytes)
+		if !stats2.LeafPackUnsupported && !stats2.RemainingDebt.Empty() {
+			t.Fatalf("expected RemainingDebt.Empty() after second call reclamation, got %+v", stats2.RemainingDebt)
+		}
+		stats3, err := cs.CompactIfNeeded(ctx)
+		if err != nil {
+			t.Fatalf("CompactIfNeeded(3): %v", err)
+		}
+		if stats3.Compacted || stats3.Deferred {
+			t.Fatalf("expected third CompactIfNeeded to be a no-op (Compacted=false, Deferred=false), got %+v", stats3)
+		}
+		if !stats3.LeafPackUnsupported && !stats3.RemainingDebt.Empty() {
+			t.Fatalf("expected RemainingDebt.Empty() on third call, got %+v", stats3.RemainingDebt)
+		}
+	} else if !stats2.LeafPackUnsupported && !stats2.RemainingDebt.Empty() {
 		t.Fatalf("expected RemainingDebt.Empty() on second call, got %+v", stats2.RemainingDebt)
 	}
 
