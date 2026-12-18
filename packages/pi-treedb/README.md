@@ -87,6 +87,34 @@ legacy servers and check the actual returned end line. Fully covered ranges stil
 as requested. Coverage is cleared on session changes, history navigation, and
 compaction, and nested codemode results are ineligible for reuse.
 
+#### Opt-in bounded range defaulting (`TREEDB_REVIEW_BOUND_RANGES=1`)
+
+Add `TREEDB_REVIEW_BOUND_RANGES=1` alongside `TREEDB_REVIEW_REUSE=1` on a
+confirmed bounded-read server (verified via the `mcp__treedb__get_file_context`
+tool schema exposing `max_bytes`, or `supportsBoundedSourceReads: true` in
+programmatic runner setup) to keep direct commit-pinned text range reads bounded:
+
+- Defaults `max_bytes: 16384` when `max_bytes` is omitted on direct,
+  commit-pinned (`ref` = full 40-hex SHA) canonical relative text requests with
+  explicit inclusive `start_line`/`end_line` bounds (single path or `paths` up
+  to 16 items).
+- Leaves valid explicit `max_bytes` (`4096..16384`) unchanged and rejects
+  invalid explicit `max_bytes` without silent coercion.
+- Rejects malformed line ranges (such as missing `end_line`, missing
+  `start_line`, inverted bounds, or typos like `end_line_suffix`) locally with a
+  short actionable diagnostic naming the failing path index and showing
+  `{"path":"pkg/x.go","start_line":10,"end_line":40}`, logging the failure in
+  session telemetry with no false coverage.
+- Preserves legacy servers, disabled mode, unpinned/named refs, intentional
+  unbounded single-path reads (no `start_line`/`end_line`/`max_bytes`),
+  document/page/outline/full/chunk requests, non-canonical paths, mixed batches,
+  and codemode/nested calls without normalizing or partially rewriting inputs.
+- **Oversized single-line escape:** if a single line cannot fit in `16384`
+  bytes, the error appends an opt-out hint explaining how to disable
+  `TREEDB_REVIEW_BOUND_RANGES` (unset or `0`) for an isolated explicit
+  single-line retry without `max_bytes` (marking unresolved evidence if still
+  truncated).
+
 ## What's New in v0.3.1
 
 The bundled `treedb-code-review` skill now explains how to pin source reads
@@ -131,6 +159,8 @@ partial reads. See [Isolated PR review](#isolated-pr-review) for setup.
 | `--treedb-no-auto-memory` | `TREEDB_PI_AUTO_MEMORY=0` | Disable automatic first-turn `memory_pack` recall |
 | `--treedb-no-push` | `TREEDB_PI_PUSH=0` | Disable the live zero-token SSE push coordination bridge |
 | *(none)* | `TREEDB_PI_AUTO_PRESENCE=0` | Disable automatic `agent_activity` presence heartbeats |
+| *(none)* | `TREEDB_REVIEW_REUSE=1` | Opt into isolated review source range reuse for direct commit-pinned `get_file_context` calls |
+| *(none)* | `TREEDB_REVIEW_BOUND_RANGES=1` | Opt into defaulting `max_bytes=16384` and validating paired line ranges on direct commit-pinned text reads (requires `TREEDB_REVIEW_REUSE=1` and a confirmed bounded server) |
 
 ## Slash Commands
 

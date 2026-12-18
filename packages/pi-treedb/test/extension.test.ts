@@ -58,6 +58,7 @@ interface MockPiHarness {
   registeredMcpServers: Map<string, McpServerConfig>;
   externalMcpServers: RegisteredMcpServer[];
   sentMessages: RecordedSentMessage[];
+  setAllTools: (next: Array<{ name: string; parameters?: Record<string, unknown> }> | undefined) => void;
 }
 
 function createMockPiHarness(): MockPiHarness {
@@ -68,6 +69,7 @@ function createMockPiHarness(): MockPiHarness {
   const registeredMcpServers = new Map<string, McpServerConfig>();
   const externalMcpServers: RegisteredMcpServer[] = [];
   const sentMessages: RecordedSentMessage[] = [];
+  let allTools: Array<{ name: string; parameters?: Record<string, unknown> }> | undefined;
 
   const pi = {
     registerFlag(name: string, options: { default?: unknown }) {
@@ -106,6 +108,9 @@ function createMockPiHarness(): MockPiHarness {
     ) {
       sentMessages.push({ message, options });
     },
+    getAllTools() {
+      return allTools ?? [];
+    },
     on(event: string, handler: (event: any, ctx: any) => any) {
       const list = handlers.get(event) ?? [];
       list.push(handler);
@@ -129,6 +134,9 @@ function createMockPiHarness(): MockPiHarness {
     registeredMcpServers,
     externalMcpServers,
     sentMessages,
+    setAllTools(next: Array<{ name: string; parameters?: Record<string, unknown> }> | undefined) {
+      allTools = next;
+    },
   };
 }
 
@@ -3251,4 +3259,474 @@ test("partial overlap saves visible bytes after the reuse notice", async (t) => 
   const actual = Buffer.byteLength(adjusted.content.map(({ text }: { text: string }) => text).join("\n"));
   assert.ok(baseline - actual > 3000);
   t.diagnostic(`21 previously visible lines omitted; ${baseline} → ${actual} visible bytes including reuse notice`);
+});
+
+function boundedReviewHarness(
+  t: TestContext,
+  options: {
+    reuse?: boolean;
+    boundRanges?: boolean;
+    serverMode?: "bounded" | "legacy" | "unknown";
+    supportsBoundedSourceReads?: boolean;
+  } = {},
+) {
+  const {
+    reuse = true,
+    boundRanges = true,
+    serverMode = "bounded",
+    supportsBoundedSourceReads,
+  } = options;
+  const prevReuse = process.env.TREEDB_REVIEW_REUSE;
+  const prevBound = process.env.TREEDB_REVIEW_BOUND_RANGES;
+  if (reuse) process.env.TREEDB_REVIEW_REUSE = "1";
+  else delete process.env.TREEDB_REVIEW_REUSE;
+  if (boundRanges) process.env.TREEDB_REVIEW_BOUND_RANGES = "1";
+  else delete process.env.TREEDB_REVIEW_BOUND_RANGES;
+  t.after(() => {
+    if (prevReuse === undefined) delete process.env.TREEDB_REVIEW_REUSE;
+    else process.env.TREEDB_REVIEW_REUSE = prevReuse;
+    if (prevBound === undefined) delete process.env.TREEDB_REVIEW_BOUND_RANGES;
+    else process.env.TREEDB_REVIEW_BOUND_RANGES = prevBound;
+  });
+
+  const harness = createMockPiHarness();
+  if (serverMode === "bounded") {
+    harness.setAllTools([
+      {
+        name: coverageTool,
+        parameters: {
+          type: "object",
+          properties: {
+            path: { type: "string" },
+            paths: { type: "array" },
+            start_line: { type: "integer" },
+            end_line: { type: "integer" },
+            max_bytes: { type: "integer" },
+          },
+        },
+      },
+    ]);
+  } else if (serverMode === "legacy") {
+    harness.setAllTools([
+      {
+        name: coverageTool,
+        parameters: {
+          type: "object",
+          properties: {
+            path: { type: "string" },
+            paths: { type: "array" },
+            start_line: { type: "integer" },
+            end_line: { type: "integer" },
+          },
+        },
+      },
+    ]);
+  } else {
+    harness.setAllTools([]);
+  }
+
+  const telemetry = new SessionTelemetry();
+  const ctx = makeMockContext({ cwd: process.cwd(), sessionId: "review-sess-1" });
+  const nextCtx = makeMockContext({ cwd: process.cwd(), sessionId: "review-sess-2" });
+  const client = new TreeDBClient({ mode: "http", httpUrl: "http://127.0.0.1:1/mcp" });
+  client.callTool = async () => ({
+    parsed: { repos: [] }, isError: false, text: "", responseBytes: 0, staleMemories: 0,
+  });
+  createPiTreeDBExtension({
+    client,
+    telemetry,
+    gitResolver: async () => undefined,
+    enablePush: false,
+    ...(supportsBoundedSourceReads !== undefined ? { supportsBoundedSourceReads } : {}),
+  } as Parameters<typeof createPiTreeDBExtension>[0])(harness.pi);
+
+  let id = 0;
+  return {
+    telemetry,
+    ctx,
+    nextCtx,
+    async call(extra: Record<string, unknown>, context = ctx, parentToolCallId?: string) {
+      const input: Record<string, unknown> = {
+        repo: "org/repo",
+        ref: coverageSHA,
+        ...extra,
+      };
+      const event = { toolName: coverageTool, toolCallId: String(++id), parentToolCallId, input };
+      const toolCallResult = await harness.handlers.get("tool_call")![0]!({ ...event, type: "tool_call" }, context);
+      return { ...event, type: "tool_result", toolCallResult };
+    },
+    result(event: object, response: object | string, extra: Record<string, unknown> = {}, context = ctx) {
+      const text = typeof response === "string" ? response : JSON.stringify(response);
+      return harness.handlers.get("tool_result")![0]!({
+        ...event, content: [{ type: "text", text }], isError: false, ...extra,
+      }, context);
+    },
+    compact() { harness.handlers.get("session_compact")![0]!({}, ctx); },
+    tree() { harness.handlers.get("session_tree")![0]!({}, ctx); },
+  };
+}
+
+test("issue #567: bounded ranges default max_bytes=16384, track returned intervals, resume from next.start_line, and reject malformed ranges", async (t) => {
+  const h = boundedReviewHarness(t);
+
+  // 1. Direct explicit pinned 760-1120 range without max_bytes -> defaults to 16384.
+  const first = await h.call({ path: "pkg/engine.go", start_line: 760, end_line: 1120 });
+  assert.equal(first.toolCallResult, undefined);
+  assert.equal(first.input.max_bytes, 16384);
+
+  // Server returns only lines 760..910 with next.start_line = 911.
+  const page1 = {
+    ...coverageResponse(coverageFile(760, 910, "pkg/engine.go")),
+    next: { path_index: 0, start_line: 911 },
+  };
+  assert.equal(h.result(first, page1), undefined);
+
+  // Next request for 760-1120 resumes from returned next.start_line (911) with max_bytes=16384.
+  const second = await h.call({ path: "pkg/engine.go", start_line: 760, end_line: 1120 });
+  assert.equal(second.toolCallResult, undefined);
+  assert.equal(second.input.max_bytes, 16384);
+  assert.deepEqual([second.input.start_line, second.input.end_line], [911, 1120]);
+  const page2 = coverageResponse(coverageFile(911, 1120, "pkg/engine.go"));
+  const res2 = h.result(second, page2);
+  assert.match(res2.content[1].text, /760-910/);
+
+  // 2. Missing end_line and end_line_suffix on single and multi-path requests -> short actionable block + telemetry error + no false coverage.
+  const beforeErrors = h.telemetry.summary().errorCalls;
+  const badCases: Array<{ label: string; input: Record<string, unknown>; expectedIndex: number; expectedMatch: RegExp }> = [
+    {
+      label: "single missing end_line",
+      input: { path: "pkg/bad.go", start_line: 10 },
+      expectedIndex: 0,
+      expectedMatch: /missing end_line/i,
+    },
+    {
+      label: "single end_line_suffix",
+      input: { path: "pkg/bad.go", start_line: 10, end_line_suffix: 40 },
+      expectedIndex: 0,
+      expectedMatch: /end_line_suffix/,
+    },
+    {
+      label: "multi-path missing end_line",
+      input: {
+        paths: [
+          { path: "pkg/ok.go", start_line: 1, end_line: 20 },
+          { path: "pkg/bad.go", start_line: 30 },
+        ],
+      },
+      expectedIndex: 1,
+      expectedMatch: /missing end_line/i,
+    },
+    {
+      label: "multi-path end_line_suffix",
+      input: {
+        paths: [
+          { path: "pkg/ok.go", start_line: 1, end_line: 20 },
+          { path: "pkg/bad.go", start_line: 30, end_line_suffix: 60 },
+        ],
+      },
+      expectedIndex: 1,
+      expectedMatch: /end_line_suffix/,
+    },
+  ];
+
+  for (const c of badCases) {
+    const res = await h.call(c.input);
+    assert.equal(res.toolCallResult?.block, true, c.label);
+    const reason = String(res.toolCallResult?.reason ?? "");
+    assert.ok(reason.includes(`path index ${c.expectedIndex}`), `${c.label}: ${reason}`);
+    assert.ok(reason.includes('{"path":"pkg/x.go","start_line":10,"end_line":40}'), `${c.label}: ${reason}`);
+    assert.match(reason, c.expectedMatch, `${c.label}: ${reason}`);
+    assert.ok(reason.length <= 220, `${c.label}: diagnostic should be short (${reason.length} chars)`);
+    assert.equal(res.input.end_line, undefined, `${c.label}: must not invent end_line`);
+  }
+  assert.equal(h.telemetry.summary().errorCalls, beforeErrors + badCases.length);
+
+  // Confirm no false coverage entered for pkg/bad.go or pkg/ok.go.
+  const verify = await h.call({ path: "pkg/ok.go", start_line: 1, end_line: 20 });
+  assert.deepEqual([verify.input.start_line, verify.input.end_line, verify.input.max_bytes], [1, 20, 16384]);
+});
+
+test("issue #567: bounded ranges gate on env, server capability, incompatible modes, and explicit max_bytes validation", async (t) => {
+  // Disabled when TREEDB_REVIEW_BOUND_RANGES is unset.
+  const disabled = boundedReviewHarness(t, { reuse: true, boundRanges: false, serverMode: "bounded" });
+  const d1 = await disabled.call({ path: "pkg/a.go", start_line: 10, end_line: 40 });
+  assert.equal(d1.toolCallResult, undefined);
+  assert.equal(d1.input.max_bytes, undefined);
+
+  // Disabled when TREEDB_REVIEW_BOUND_RANGES=1 without TREEDB_REVIEW_REUSE=1.
+  const noReuse = boundedReviewHarness(t, { reuse: false, boundRanges: true, serverMode: "bounded" });
+  const nr1 = await noReuse.call({ path: "pkg/a.go", start_line: 10, end_line: 40 });
+  assert.equal(nr1.toolCallResult, undefined);
+  assert.equal(nr1.input.max_bytes, undefined);
+
+  // Legacy server (no max_bytes property in tool schema) preserves behavior even if runner override is true.
+  const legacy = boundedReviewHarness(t, {
+    reuse: true,
+    boundRanges: true,
+    serverMode: "legacy",
+    supportsBoundedSourceReads: true,
+  });
+  const l1 = await legacy.call({ path: "pkg/a.go", start_line: 10, end_line: 40 });
+  assert.equal(l1.toolCallResult, undefined);
+  assert.equal(l1.input.max_bytes, undefined);
+  const l2 = await legacy.call({ path: "pkg/a.go", start_line: 10 });
+  assert.equal(l2.toolCallResult, undefined);
+
+  // Unknown server capability fails closed unless explicitly confirmed in runner setup.
+  const unknown = boundedReviewHarness(t, { reuse: true, boundRanges: true, serverMode: "unknown" });
+  const u1 = await unknown.call({ path: "pkg/a.go", start_line: 10, end_line: 40 });
+  assert.equal(u1.toolCallResult, undefined);
+  assert.equal(u1.input.max_bytes, undefined);
+
+  const confirmedUnknown = boundedReviewHarness(t, {
+    reuse: true,
+    boundRanges: true,
+    serverMode: "unknown",
+    supportsBoundedSourceReads: true,
+  });
+  const cu1 = await confirmedUnknown.call({ path: "pkg/a.go", start_line: 10, end_line: 40 });
+  assert.equal(cu1.toolCallResult, undefined);
+  assert.equal(cu1.input.max_bytes, 16384);
+
+  // Preserves behavior for unpinned ref, incompatible modes, repos, and nested/codemode calls.
+  const h = boundedReviewHarness(t);
+  for (const [label, extra, parentId] of [
+    ["unpinned ref", { ref: undefined, path: "pkg/a.go", start_line: 10, end_line: 40 }, undefined],
+    ["named ref", { ref: "main", path: "pkg/a.go", start_line: 10, end_line: 40 }, undefined],
+    ["full mode", { path: "pkg/a.go", start_line: 10, end_line: 40, full: true }, undefined],
+    ["outline mode", { path: "pkg/a.go", start_line: 10, end_line: 40, outline: true }, undefined],
+    ["include_image mode", { path: "pkg/a.go", start_line: 10, end_line: 40, include_image: true }, undefined],
+    ["start_page mode", { path: "pkg/a.go", start_line: 10, end_line: 40, start_page: 1 }, undefined],
+    ["end_page mode", { path: "pkg/a.go", start_line: 10, end_line: 40, end_page: 2 }, undefined],
+    ["chunk_ordinal mode", { path: "pkg/a.go", start_line: 10, end_line: 40, chunk_ordinal: 0 }, undefined],
+    ["multi-repo repos", { repos: ["org/a", "org/b"], path: "pkg/a.go", start_line: 10, end_line: 40 }, undefined],
+    ["codemode nested", { path: "pkg/a.go", start_line: 10, end_line: 40 }, "codemode-parent-1"],
+  ] as const) {
+    const res = await h.call({ ...extra }, undefined, parentId);
+    assert.equal(res.toolCallResult, undefined, label);
+    assert.equal(res.input.max_bytes, undefined, label);
+  }
+
+  // Valid explicit byte caps are left unchanged.
+  for (const validCap of [4096, 8192, 16384]) {
+    const res = await h.call({ path: "pkg/a.go", start_line: 10, end_line: 40, max_bytes: validCap });
+    assert.equal(res.toolCallResult, undefined);
+    assert.equal(res.input.max_bytes, validCap);
+  }
+
+  // Invalid explicit byte caps are rejected locally without silent coercion.
+  const errBefore = h.telemetry.summary().errorCalls;
+  const invalidCaps: unknown[] = [0, -1, 4095, 16385, 4096.5, null, "8192"];
+  for (const badCap of invalidCaps) {
+    const res = await h.call({ path: "pkg/a.go", start_line: 10, end_line: 40, max_bytes: badCap });
+    assert.equal(res.toolCallResult?.block, true, `cap=${String(badCap)}`);
+    assert.match(String(res.toolCallResult?.reason ?? ""), /4096.*16384/);
+    assert.equal(res.input.max_bytes, badCap, "must not coerce invalid max_bytes");
+  }
+  assert.equal(h.telemetry.summary().errorCalls, errBefore + invalidCaps.length);
+});
+
+test("issue #567: canonical relative-path, document extension, mixed batch, 16-path cap, and unbounded read checks", async (t) => {
+  const h = boundedReviewHarness(t);
+
+  // Seed coverage on pkg/a.go lines 1..10 so we can also verify mixed batches are never partly rewritten.
+  const seed = await h.call({ path: "pkg/a.go", start_line: 1, end_line: 10 });
+  h.result(seed, coverageResponse(coverageFile(1, 10, "pkg/a.go")));
+
+  // Non-canonical and document paths must pass through untouched (no normalization, no max_bytes default).
+  const ineligiblePaths = [
+    "/pkg/x.go",
+    "C:/pkg/x.go",
+    "./pkg/x.go",
+    "pkg/./x.go",
+    "pkg/../pkg/x.go",
+    "pkg//x.go",
+    "pkg/x.go/",
+    "pkg\\x.go",
+    " pkg/x.go",
+    "pkg/x.go ",
+    "pkg/x.go\n",
+    "docs/spec.pdf",
+    "docs/Spec.PDF",
+    "docs/report.docx",
+    "docs/sheet.xlsx",
+    "docs/deck.pptx",
+    "docs/book.epub",
+    "docs/guide.html",
+    "docs/guide.htm",
+    "docs/GUIDE.HTML",
+  ];
+  for (const badPath of ineligiblePaths) {
+    const res = await h.call({ path: badPath, start_line: 10, end_line: 40 });
+    assert.equal(res.toolCallResult, undefined, `ineligible path should pass through: ${JSON.stringify(badPath)}`);
+    assert.equal(res.input.max_bytes, undefined, `must not default max_bytes for: ${JSON.stringify(badPath)}`);
+    assert.equal(res.input.path, badPath, `must not normalize path: ${JSON.stringify(badPath)}`);
+  }
+
+  // Mixed batches (valid covered text path + document or non-canonical path) must not default or partly rewrite.
+  for (const mixedPaths of [
+    [
+      { path: "pkg/a.go", start_line: 1, end_line: 20 },
+      { path: "docs/spec.pdf", start_line: 1, end_line: 5 },
+    ],
+    [
+      { path: "pkg/a.go", start_line: 1, end_line: 20 },
+      { path: "docs/guide.html", start_line: 1, end_line: 20 },
+    ],
+    [
+      { path: "pkg/a.go", start_line: 1, end_line: 20 },
+      { path: "pkg//b.go", start_line: 1, end_line: 20 },
+    ],
+  ]) {
+    const res = await h.call({ paths: mixedPaths });
+    assert.equal(res.toolCallResult, undefined);
+    assert.equal(res.input.max_bytes, undefined);
+    assert.deepEqual(res.input.paths, mixedPaths);
+  }
+
+  // Up to 16 canonical text paths default max_bytes=16384; 17 paths pass through without defaulting.
+  const sixteen = Array.from({ length: 16 }, (_, i) => ({
+    path: `pkg/f${i}.go`,
+    start_line: 1,
+    end_line: 10,
+  }));
+  const res16 = await h.call({ paths: sixteen });
+  assert.equal(res16.toolCallResult, undefined);
+  assert.equal(res16.input.max_bytes, 16384);
+
+  const seventeen = [...sixteen, { path: "pkg/f16.go", start_line: 1, end_line: 10 }];
+  const res17 = await h.call({ paths: seventeen });
+  assert.equal(res17.toolCallResult, undefined);
+  assert.equal(res17.input.max_bytes, undefined);
+
+  // Intentional unbounded single-path read without start_line/end_line/max_bytes is preserved.
+  const unbounded = await h.call({ path: "pkg/unbounded.go" });
+  assert.equal(unbounded.toolCallResult, undefined);
+  assert.equal(unbounded.input.max_bytes, undefined);
+
+  // Additional malformed range shapes: missing start_line, inverted range, top-level start_line with paths.
+  for (const [label, extra, expectedIndex] of [
+    ["missing start_line", { path: "pkg/x.go", end_line: 40 }, 0],
+    ["inverted range", { path: "pkg/x.go", start_line: 50, end_line: 10 }, 0],
+    ["top-level start_line with paths", { start_line: 1, paths: [{ path: "pkg/x.go", start_line: 1, end_line: 10 }] }, 0],
+  ] as const) {
+    const res = await h.call({ ...extra });
+    assert.equal(res.toolCallResult?.block, true, label);
+    assert.ok(String(res.toolCallResult?.reason ?? "").includes(`path index ${expectedIndex}`), label);
+    assert.ok(String(res.toolCallResult?.reason ?? "").includes('{"path":"pkg/x.go","start_line":10,"end_line":40}'), label);
+  }
+});
+
+test("issue #567: oversized single-line error appends opt-out escape notice without coverage and deliberate opt-out reaches server unchanged", async (t) => {
+  const h = boundedReviewHarness(t);
+  const call = await h.call({ path: "pkg/huge.go", start_line: 42, end_line: 42 });
+  assert.equal(call.toolCallResult, undefined);
+  assert.equal(call.input.max_bytes, 16384);
+
+  const serverError =
+    "max_bytes=16384 cannot fit a complete result at path index 0, start_line 42; increase max_bytes up to 16384 or request that path and line without max_bytes";
+  const res = h.result(call, serverError, { isError: true });
+  assert.equal(res.content[0].text, serverError);
+  assert.match(res.content[1].text, /TREEDB_REVIEW_BOUND_RANGES/);
+  assert.match(res.content[1].text, /unresolved evidence/i);
+  assert.equal(h.telemetry.summary().errorCalls, 1);
+
+  // Zero coverage from failed oversized-line call.
+  const retrySame = await h.call({ path: "pkg/huge.go", start_line: 40, end_line: 45 });
+  assert.deepEqual([retrySame.input.start_line, retrySame.input.end_line, retrySame.input.max_bytes], [40, 45, 16384]);
+
+  // Deliberate opt-out (TREEDB_REVIEW_BOUND_RANGES disabled) sends single-line request without max_bytes unchanged.
+  const optOut = boundedReviewHarness(t, { reuse: true, boundRanges: false, serverMode: "bounded" });
+  const escaped = await optOut.call({ path: "pkg/huge.go", start_line: 42, end_line: 42 });
+  assert.equal(escaped.toolCallResult, undefined);
+  assert.equal(escaped.input.max_bytes, undefined);
+  assert.deepEqual([escaped.input.start_line, escaped.input.end_line], [42, 42]);
+});
+
+test("issue #567: preserves full rereads, interior overlaps, EOF, blank lines, continuation indexes, out-of-order, cancellation, compaction, session fork, repo switch, and named base reads", async (t) => {
+  const h = boundedReviewHarness(t);
+
+  // Seed lines 10..20 via smaller valid cap (4096).
+  const seed = await h.call({ path: "pkg/a.go", start_line: 10, end_line: 20, max_bytes: 4096 });
+  assert.equal(seed.input.max_bytes, 4096);
+  h.result(seed, coverageResponse(coverageFile(10, 20, "pkg/a.go")));
+
+  // Full reread & interior overlap stay unchanged (while still defaulting max_bytes=16384).
+  const fullReread = await h.call({ path: "pkg/a.go", start_line: 12, end_line: 18 });
+  assert.deepEqual([fullReread.input.start_line, fullReread.input.end_line, fullReread.input.max_bytes], [12, 18, 16384]);
+  const interior = await h.call({ path: "pkg/a.go", start_line: 5, end_line: 25 });
+  assert.deepEqual([interior.input.start_line, interior.input.end_line, interior.input.max_bytes], [5, 25, 16384]);
+
+  // EOF short return enters coverage when total_lines === end_line.
+  const eofCall = await h.call({ path: "pkg/short.go", start_line: 1, end_line: 50 });
+  h.result(eofCall, coverageResponse({ ...coverageFile(1, 12, "pkg/short.go"), total_lines: 12 }));
+  const afterEof = await h.call({ path: "pkg/short.go", start_line: 5, end_line: 20 });
+  assert.deepEqual([afterEof.input.start_line, afterEof.input.end_line], [13, 20]);
+
+  // Blank single line (content === undefined and content === "").
+  const blankCall = await h.call({ path: "pkg/blank.go", start_line: 5, end_line: 5 });
+  h.result(blankCall, coverageResponse({ path: "pkg/blank.go", start_line: 5, end_line: 5, status: "indexed" }));
+  const afterBlank = await h.call({ path: "pkg/blank.go", start_line: 5, end_line: 8 });
+  assert.deepEqual([afterBlank.input.start_line, afterBlank.input.end_line], [6, 8]);
+
+  // Multiple paths: narrowed continuation index remains relative to outgoing request.
+  const batchCall = await h.call({
+    paths: [
+      { path: "pkg/a.go", start_line: 15, end_line: 30 },
+      { path: "pkg/b.go", start_line: 1, end_line: 40 },
+    ],
+  });
+  assert.equal(batchCall.input.max_bytes, 16384);
+  assert.deepEqual(batchCall.input.paths, [
+    { path: "pkg/a.go", start_line: 21, end_line: 30 },
+    { path: "pkg/b.go", start_line: 1, end_line: 40 },
+  ]);
+  const batchPage = {
+    ...coverageResponse(coverageFile(21, 30, "pkg/a.go"), coverageFile(1, 15, "pkg/b.go")),
+    next: { path_index: 1, start_line: 16 },
+  };
+  const batchRes = h.result(batchCall, batchPage);
+  assert.match(batchRes.content[1].text, /path 1 lines 15-20/);
+  const bResume = await h.call({ path: "pkg/b.go", start_line: 1, end_line: 40 });
+  assert.deepEqual([bResume.input.start_line, bResume.input.end_line], [16, 40]);
+
+  // Out-of-order results & cancellation (never-finished call enters no coverage).
+  const cancelled = await h.call({ path: "pkg/cancel.go", start_line: 1, end_line: 10 });
+  void cancelled;
+  const ooo1 = await h.call({ path: "pkg/ooo.go", start_line: 1, end_line: 10 });
+  const ooo2 = await h.call({ path: "pkg/ooo.go", start_line: 11, end_line: 20 });
+  h.result(ooo2, coverageResponse(coverageFile(11, 20, "pkg/ooo.go")));
+  h.result(ooo1, coverageResponse(coverageFile(1, 10, "pkg/ooo.go")));
+  const afterOoo = await h.call({ path: "pkg/ooo.go", start_line: 5, end_line: 25 });
+  assert.deepEqual([afterOoo.input.start_line, afterOoo.input.end_line], [21, 25]);
+  const afterCancel = await h.call({ path: "pkg/cancel.go", start_line: 1, end_line: 20 });
+  assert.deepEqual([afterCancel.input.start_line, afterCancel.input.end_line], [1, 20]);
+
+  // Mismatched SHA, repo switch, and named base read do not reuse or default erroneously.
+  const otherSha = await h.call({ path: "pkg/a.go", start_line: 15, end_line: 25, ref: "d".repeat(40) });
+  assert.deepEqual([otherSha.input.start_line, otherSha.input.end_line, otherSha.input.max_bytes], [15, 25, 16384]);
+  const otherRepo = await h.call({ repo: "org/other-repo", path: "pkg/a.go", start_line: 15, end_line: 25 });
+  assert.deepEqual([otherRepo.input.start_line, otherRepo.input.end_line, otherRepo.input.max_bytes], [15, 25, 16384]);
+  const namedBase = await h.call({ path: "pkg/a.go", start_line: 15, end_line: 25, ref: "origin/main" });
+  assert.deepEqual([namedBase.input.start_line, namedBase.input.end_line, namedBase.input.max_bytes], [15, 25, undefined]);
+
+  // Compaction & session fork/switch invalidate stale in-flight calls and clear coverage.
+  const preCompact = await h.call({ path: "pkg/comp.go", start_line: 1, end_line: 10 });
+  h.compact();
+  h.result(preCompact, coverageResponse(coverageFile(1, 10, "pkg/comp.go")));
+  const postCompact = await h.call({ path: "pkg/comp.go", start_line: 1, end_line: 20 });
+  assert.deepEqual([postCompact.input.start_line, postCompact.input.end_line], [1, 20]);
+
+  const preFork = await h.call({ path: "pkg/fork.go", start_line: 1, end_line: 10 });
+  h.tree();
+  h.result(preFork, coverageResponse(coverageFile(1, 10, "pkg/fork.go")));
+  const postFork = await h.call({ path: "pkg/fork.go", start_line: 1, end_line: 20 });
+  assert.deepEqual([postFork.input.start_line, postFork.input.end_line], [1, 20]);
+
+  const preSwitch = await h.call({ path: "pkg/sw.go", start_line: 1, end_line: 10 });
+  const inNextSess = await h.call({ path: "pkg/sw.go", start_line: 1, end_line: 20 }, h.nextCtx);
+  assert.deepEqual([inNextSess.input.start_line, inNextSess.input.end_line], [1, 20]);
+  h.result(preSwitch, coverageResponse(coverageFile(1, 10, "pkg/sw.go")), {}, h.nextCtx);
+  const stillUncovered = await h.call({ path: "pkg/sw.go", start_line: 1, end_line: 20 }, h.nextCtx);
+  assert.deepEqual([stillUncovered.input.start_line, stillUncovered.input.end_line], [1, 20]);
 });

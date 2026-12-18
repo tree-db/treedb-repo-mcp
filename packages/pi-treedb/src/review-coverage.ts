@@ -1,8 +1,20 @@
 const MAX_FILES = 128;
 const MAX_RANGES_PER_FILE = 32;
 const MAX_PATHS_PER_READ = 16;
+export const MIN_SOURCE_PAGE_BYTES = 4096;
+export const MAX_SOURCE_PAGE_BYTES = 16384;
+export const DEFAULT_REVIEW_MAX_BYTES = MAX_SOURCE_PAGE_BYTES;
 const FULL_SHA = /^[a-f0-9]{40}$/i;
 const INCOMPATIBLE_MODES = ["full", "outline", "include_image", "start_page", "end_page", "chunk_ordinal"];
+const DOCUMENT_EXTENSIONS = new Set([".pdf", ".docx", ".xlsx", ".pptx", ".epub", ".html", ".htm"]);
+const LINE_RANGE_TYPO_KEY = /^(?:(?:start|end)_line.+|.+_(?:start|end)_line|(?:start|end)Line|from_line|to_line)$/i;
+const OVERSIZED_LINE_ERROR_RE = /\bmax_bytes=\d+\s+cannot fit a complete result\b/;
+const RANGE_EXAMPLE = '{"path":"pkg/x.go","start_line":10,"end_line":40}';
+
+export const OVERSIZED_LINE_ESCAPE_NOTICE =
+  "Bounded range defaulting (TREEDB_REVIEW_BOUND_RANGES=1) re-applies max_bytes=16384 when max_bytes is omitted. " +
+  "For an isolated explicit single-line retry without max_bytes, disable TREEDB_REVIEW_BOUND_RANGES (unset or set TREEDB_REVIEW_BOUND_RANGES=0); " +
+  "if the line is still truncated, mark it as unresolved evidence.";
 
 type Row = Record<string, unknown>;
 type Span = { start: number; end: number };
@@ -13,9 +25,19 @@ export interface ReviewRead {
   repo: string;
   ref: string;
   maxBytes: number;
+  defaultedMaxBytes: boolean;
   requests: RequestedSpan[];
   omitted: string[];
 }
+
+export interface ReviewPrepareOptions {
+  boundRanges?: boolean;
+}
+
+export type ReviewPrepareResult =
+  | { kind: "passthrough" }
+  | { kind: "block"; reason: string }
+  | { kind: "ready"; read: ReviewRead };
 
 function record(value: unknown): Row | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Row : undefined;
@@ -26,11 +48,48 @@ function line(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value < Number.MAX_SAFE_INTEGER;
 }
 
-function textRange(value: unknown): (RequestedSpan & { input: Row }) | undefined {
+export function isCanonicalRelativePath(path: string): boolean {
+  if (path.length === 0 || path.length > 4096 || path !== path.trim()) return false;
+  if (path.includes("\\") || path.includes("\0") || /[\r\n]/.test(path)) return false;
+  if (path.startsWith("/") || path.endsWith("/") || path.includes("//")) return false;
+  if (/^[a-zA-Z]:/.test(path)) return false;
+  const segments = path.split("/");
+  for (const seg of segments) {
+    if (seg === "" || seg === "." || seg === "..") return false;
+  }
+  return true;
+}
+
+function isDocumentPath(path: string): boolean {
+  const slash = path.lastIndexOf("/");
+  const base = slash >= 0 ? path.slice(slash + 1) : path;
+  const dot = base.lastIndexOf(".");
+  if (dot < 0) return false;
+  return DOCUMENT_EXTENSIONS.has(base.slice(dot).toLowerCase());
+}
+
+export function isEligibleTextPath(path: string): boolean {
+  return isCanonicalRelativePath(path) && !isDocumentPath(path);
+}
+
+export function isOversizedLineError(text: string): boolean {
+  return OVERSIZED_LINE_ERROR_RE.test(text);
+}
+
+function findLineRangeTypoKey(obj: Row): string | undefined {
+  for (const key of Object.keys(obj)) {
+    if (key !== "start_line" && key !== "end_line" && LINE_RANGE_TYPO_KEY.test(key)) {
+      return key;
+    }
+  }
+  return undefined;
+}
+
+export function textRange(value: unknown): (RequestedSpan & { input: Row }) | undefined {
   const input = record(value);
   if (!input || INCOMPATIBLE_MODES.some((name) => input[name] !== undefined)) return undefined;
   const { path, start_line: start, end_line: end } = input;
-  if (typeof path !== "string" || path.length === 0 || path.length > 4096 || path !== path.trim()) return undefined;
+  if (typeof path !== "string" || !isEligibleTextPath(path)) return undefined;
   if (!line(start) || !line(end) || end < start) return undefined;
   return { input, path, start, end };
 }
@@ -67,25 +126,130 @@ export class ReviewCoverage {
     return this.generation;
   }
 
-  prepare(input: Row, generation: number): ReviewRead | undefined {
-    if (generation !== this.generation) return undefined;
-    const { max_bytes: maxBytes, repo, ref } = input;
-    if (typeof maxBytes !== "number" || !Number.isInteger(maxBytes) || maxBytes < 4096 || maxBytes > 16384) return undefined;
-    if (typeof repo !== "string" || repo.length === 0 || repo.length > 256 || repo !== repo.trim()) return undefined;
-    if (typeof ref !== "string" || !FULL_SHA.test(ref)) return undefined;
-    if (input.repos !== undefined || INCOMPATIBLE_MODES.some((name) => input[name] !== undefined)) return undefined;
+  prepare(input: Row, generation: number, options: ReviewPrepareOptions = {}): ReviewPrepareResult {
+    if (generation !== this.generation) return { kind: "passthrough" };
+    const boundRanges = options.boundRanges === true;
+    const { max_bytes: rawMaxBytes, repo, ref } = input;
+    if (typeof repo !== "string" || repo.length === 0 || repo.length > 256 || repo !== repo.trim()) {
+      return { kind: "passthrough" };
+    }
+    if (typeof ref !== "string" || !FULL_SHA.test(ref)) return { kind: "passthrough" };
+    if (input.repos !== undefined || INCOMPATIBLE_MODES.some((name) => input[name] !== undefined)) {
+      return { kind: "passthrough" };
+    }
 
     const batch = input.paths !== undefined;
-    if (batch && (input.path !== undefined || input.start_line !== undefined || input.end_line !== undefined)) return undefined;
     const rawPaths = batch ? input.paths : [input];
-    if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > MAX_PATHS_PER_READ) return undefined;
-    const paths = rawPaths.map(textRange);
-    if (paths.some((path) => !path)) return undefined;
+    if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > MAX_PATHS_PER_READ) {
+      return { kind: "passthrough" };
+    }
+
+    // Whole-request canonical relative-path and text eligibility check: never normalize
+    // inputs, never partly rewrite a mixed batch, and never default max_bytes on
+    // non-canonical or document paths.
+    const items: Row[] = [];
+    for (const raw of rawPaths) {
+      const item = record(raw);
+      if (!item || INCOMPATIBLE_MODES.some((name) => item[name] !== undefined)) {
+        return { kind: "passthrough" };
+      }
+      if (typeof item.path !== "string" || !isEligibleTextPath(item.path)) {
+        return { kind: "passthrough" };
+      }
+      items.push(item);
+    }
+
+    const hasValidMaxBytes =
+      typeof rawMaxBytes === "number" &&
+      Number.isInteger(rawMaxBytes) &&
+      rawMaxBytes >= MIN_SOURCE_PAGE_BYTES &&
+      rawMaxBytes <= MAX_SOURCE_PAGE_BYTES;
+
+    let maxBytes: number;
+    let defaultedMaxBytes = false;
+    let paths: Array<RequestedSpan & { input: Row }>;
+
+    if (!boundRanges) {
+      if (!hasValidMaxBytes) return { kind: "passthrough" };
+      if (batch && (input.path !== undefined || input.start_line !== undefined || input.end_line !== undefined)) {
+        return { kind: "passthrough" };
+      }
+      const parsed = items.map(textRange);
+      if (parsed.some((p) => !p)) return { kind: "passthrough" };
+      maxBytes = rawMaxBytes;
+      paths = parsed as Array<RequestedSpan & { input: Row }>;
+    } else {
+      if (rawMaxBytes !== undefined && !hasValidMaxBytes) {
+        return {
+          kind: "block",
+          reason: `Invalid get_file_context max_bytes: must be an integer from ${MIN_SOURCE_PAGE_BYTES} to ${MAX_SOURCE_PAGE_BYTES} (or omit max_bytes to default to ${DEFAULT_REVIEW_MAX_BYTES}).`,
+        };
+      }
+      if (batch) {
+        if (input.path !== undefined) return { kind: "passthrough" };
+        if (
+          input.start_line !== undefined ||
+          input.end_line !== undefined ||
+          findLineRangeTypoKey(input) !== undefined
+        ) {
+          return {
+            kind: "block",
+            reason: `Invalid get_file_context range at path index 0: pass start_line and end_line on each paths item (e.g. ${RANGE_EXAMPLE}).`,
+          };
+        }
+      }
+
+      const hasAnyRangeIntent =
+        rawMaxBytes !== undefined ||
+        items.some(
+          (item) =>
+            item.start_line !== undefined ||
+            item.end_line !== undefined ||
+            findLineRangeTypoKey(item) !== undefined,
+        );
+      if (!hasAnyRangeIntent) {
+        return { kind: "passthrough" };
+      }
+
+      paths = [];
+      for (let index = 0; index < items.length; index++) {
+        const item = items[index]!;
+        const typoKey = findLineRangeTypoKey(item);
+        if (typoKey) {
+          return {
+            kind: "block",
+            reason: `Invalid get_file_context range at path index ${index}: unexpected "${typoKey}" (use start_line and end_line, e.g. ${RANGE_EXAMPLE}).`,
+          };
+        }
+        const parsed = textRange(item);
+        if (!parsed) {
+          const detail =
+            item.start_line !== undefined && item.end_line === undefined
+              ? "missing end_line"
+              : item.start_line === undefined && item.end_line !== undefined
+                ? "missing start_line"
+                : "require 1-based integer start_line <= end_line";
+          return {
+            kind: "block",
+            reason: `Invalid get_file_context range at path index ${index}: ${detail} (use ${RANGE_EXAMPLE}).`,
+          };
+        }
+        paths.push(parsed);
+      }
+
+      if (rawMaxBytes === undefined) {
+        input.max_bytes = DEFAULT_REVIEW_MAX_BYTES;
+        maxBytes = DEFAULT_REVIEW_MAX_BYTES;
+        defaultedMaxBytes = true;
+      } else {
+        maxBytes = rawMaxBytes;
+      }
+    }
 
     const omitted: string[] = [];
     const revisedPaths = [...rawPaths];
     const requests = paths.map((range, index) => {
-      const { input: rangeInput, path, start, end } = range!;
+      const { input: rangeInput, path, start, end } = range;
       const key = this.key(repo, ref, path);
       const missing = uncovered({ start, end }, this.covered.get(key) ?? []);
       // A complete reread or an interior overlap retains the original request.
@@ -105,7 +269,10 @@ export class ReviewCoverage {
       return { path, ...remaining };
     });
     if (batch && omitted.length > 0) input.paths = revisedPaths;
-    return { generation, repo, ref, maxBytes, requests, omitted };
+    return {
+      kind: "ready",
+      read: { generation, repo, ref, maxBytes, defaultedMaxBytes, requests, omitted },
+    };
   }
 
   observe(read: ReviewRead, sessionId: string, response: Row | undefined): void {

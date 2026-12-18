@@ -25,7 +25,12 @@ import {
   type DiscoveredMcpConfig,
 } from "./mcp-config.js";
 import { FirstTurnMemoryCache, formatMemoryBlock, formatMemoryPackBlock } from "./memory-hook.js";
-import { ReviewCoverage, type ReviewRead } from "./review-coverage.js";
+import {
+  isOversizedLineError,
+  OVERSIZED_LINE_ESCAPE_NOTICE,
+  ReviewCoverage,
+  type ReviewRead,
+} from "./review-coverage.js";
 import {
   classifyPushDelivery,
   formatPushMessage,
@@ -56,6 +61,12 @@ export interface PiTreeDBOptions {
   projectMcpJsonPath?: string;
   pushInitialBackoffMs?: number;
   pushMaxBackoffMs?: number;
+  /**
+   * Explicit runner confirmation that the connected TreeDB server supports
+   * `get_file_context` `max_bytes` bounded source pages when tool schema
+   * introspection via `pi.getAllTools()` is unavailable.
+   */
+  supportsBoundedSourceReads?: boolean;
 }
 
 interface MountedRepoEntry {
@@ -78,6 +89,7 @@ interface PendingToolCall {
   autoPinnedRef: boolean;
   codemodeNested: boolean;
   reviewRead?: ReviewRead;
+  boundedRangeActive?: boolean;
 }
 
 const MCP_TOOL_PREFIX = `mcp__${TREEDB_SERVER_NAME}__`;
@@ -321,6 +333,31 @@ function hasNonEmptyArray(value: unknown): boolean {
   return Array.isArray(value) && value.length > 0;
 }
 
+function detectBoundedSourceReadSupport(
+  pi: ExtensionAPI,
+  override?: boolean,
+): boolean {
+  if (override === false) return false;
+  if (typeof pi.getAllTools === "function") {
+    try {
+      const tools = pi.getAllTools();
+      if (Array.isArray(tools)) {
+        const tool = tools.find((t) => t?.name === `${MCP_TOOL_PREFIX}get_file_context`);
+        if (tool && tool.parameters && typeof tool.parameters === "object" && !Array.isArray(tool.parameters)) {
+          const props = (tool.parameters as Record<string, unknown>).properties;
+          if (props && typeof props === "object" && !Array.isArray(props)) {
+            const maxBytesProp = (props as Record<string, unknown>).max_bytes;
+            return Boolean(maxBytesProp && typeof maxBytesProp === "object" && !Array.isArray(maxBytesProp));
+          }
+        }
+      }
+    } catch {
+      // Fall through to explicit runner confirmation.
+    }
+  }
+  return override === true;
+}
+
 /**
  * Derives a deterministic, URL-safe default TreeDB agent_id (`pi-<repo>-<sid8>`)
  * from the persistent Pi session UUID and workspace repo name.
@@ -501,7 +538,10 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
   return function piTreedb(pi: ExtensionAPI): void {
     const telemetry = opts.telemetry ?? new SessionTelemetry();
     const memoryCache = new FirstTurnMemoryCache();
-    const reviewCoverage = process.env.TREEDB_REVIEW_REUSE === "1" ? new ReviewCoverage() : undefined;
+    const reviewReuseEnabled = process.env.TREEDB_REVIEW_REUSE === "1";
+    const reviewBoundRangesEnabled =
+      reviewReuseEnabled && process.env.TREEDB_REVIEW_BOUND_RANGES === "1";
+    const reviewCoverage = reviewReuseEnabled ? new ReviewCoverage() : undefined;
     const gitResolver = opts.gitResolver ?? resolveGitContext;
     const piHost = hostname();
 
@@ -1315,9 +1355,34 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         }
       }
 
-      const reviewRead = reviewGeneration === undefined
-        ? undefined
-        : reviewCoverage?.prepare(input, reviewGeneration);
+      const boundRangesActive =
+        reviewBoundRangesEnabled &&
+        reviewGeneration !== undefined &&
+        detectBoundedSourceReadSupport(pi, opts.supportsBoundedSourceReads);
+
+      const prepared =
+        reviewGeneration === undefined
+          ? undefined
+          : reviewCoverage?.prepare(input, reviewGeneration, { boundRanges: boundRangesActive });
+
+      if (prepared?.kind === "block") {
+        const nowEpochMs = Date.now();
+        telemetry.recordCompletedToolCall({
+          piToolName: event.toolName,
+          mcpToolName,
+          latencyMs: Math.max(0, performance.now() - nowPerf),
+          responseBytes: Buffer.byteLength(prepared.reason, "utf8"),
+          autoPinnedRef,
+          codemodeNested: Boolean(event.parentToolCallId),
+          isError: true,
+          errorMessage: prepared.reason.slice(0, 300),
+          startTimeMs: nowEpochMs,
+          endTimeMs: nowEpochMs,
+        });
+        return { block: true, reason: prepared.reason };
+      }
+
+      const reviewRead = prepared?.kind === "ready" ? prepared.read : undefined;
       pendingToolCalls.set(event.toolCallId, {
         piToolName: event.toolName,
         mcpToolName,
@@ -1326,6 +1391,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         autoPinnedRef,
         codemodeNested: Boolean(event.parentToolCallId),
         reviewRead,
+        boundedRangeActive: boundRangesActive,
       });
 
       return undefined;
@@ -1348,17 +1414,24 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       let responseBytes = Buffer.byteLength(text, "utf8");
       const reviewRead = pending?.reviewRead;
       let reuseNotice: string | undefined;
-      if (reviewRead && mcpToolName === "get_file_context" && !event.parentToolCallId) {
-        const details = event.details as { fullOutputPath?: unknown } | undefined;
-        if (
-          !event.isError && !details?.fullOutputPath && event.content.length === 1 &&
-          event.content[0]?.type === "text" && responseBytes <= reviewRead.maxBytes
-        ) {
-          reviewCoverage?.observe(reviewRead, resolveSessionId(ctx), tryParseObject(text));
+      let oversizedLineNotice: string | undefined;
+      if (mcpToolName === "get_file_context" && !event.parentToolCallId) {
+        if (reviewRead) {
+          const details = event.details as { fullOutputPath?: unknown } | undefined;
+          if (
+            !event.isError && !details?.fullOutputPath && event.content.length === 1 &&
+            event.content[0]?.type === "text" && responseBytes <= reviewRead.maxBytes
+          ) {
+            reviewCoverage?.observe(reviewRead, resolveSessionId(ctx), tryParseObject(text));
+          }
+          if (reviewRead.omitted.length > 0) {
+            reuseNotice = `TreeDB review reuse omitted previously visible ${reviewRead.omitted.join(", ")} (path numbers are 1-based in this request). Follow any continuation using the narrowed range. To reread, request only omitted lines with max_bytes or disable reuse.`;
+            responseBytes += Buffer.byteLength(`\n${reuseNotice}`, "utf8");
+          }
         }
-        if (reviewRead.omitted.length > 0) {
-          reuseNotice = `TreeDB review reuse omitted previously visible ${reviewRead.omitted.join(", ")} (path numbers are 1-based in this request). Follow any continuation using the narrowed range. To reread, request only omitted lines with max_bytes or disable reuse.`;
-          responseBytes += Buffer.byteLength(`\n${reuseNotice}`, "utf8");
+        if (event.isError && pending?.boundedRangeActive && isOversizedLineError(text)) {
+          oversizedLineNotice = OVERSIZED_LINE_ESCAPE_NOTICE;
+          responseBytes += Buffer.byteLength(`\n${oversizedLineNotice}`, "utf8");
         }
       }
 
@@ -1391,9 +1464,12 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         endTimeMs: endEpochMs,
       });
 
-      if (reuseNotice) {
+      const extraNotices: Array<{ type: "text"; text: string }> = [];
+      if (reuseNotice) extraNotices.push({ type: "text", text: reuseNotice });
+      if (oversizedLineNotice) extraNotices.push({ type: "text", text: oversizedLineNotice });
+      if (extraNotices.length > 0) {
         return {
-          content: [...event.content, { type: "text", text: reuseNotice }],
+          content: [...event.content, ...extraNotices],
           structuredContent: event.structuredContent,
         };
       }
@@ -1780,6 +1856,20 @@ export {
   type PushDeliveryMode,
   type PushIncompleteRecoveryInfo,
 } from "./push-bridge.js";
+export {
+  DEFAULT_REVIEW_MAX_BYTES,
+  isCanonicalRelativePath,
+  isEligibleTextPath,
+  isOversizedLineError,
+  MAX_SOURCE_PAGE_BYTES,
+  MIN_SOURCE_PAGE_BYTES,
+  OVERSIZED_LINE_ESCAPE_NOTICE,
+  ReviewCoverage,
+  textRange,
+  type ReviewPrepareOptions,
+  type ReviewPrepareResult,
+  type ReviewRead,
+} from "./review-coverage.js";
 export {
   estimateTokens,
   INSTRUMENTATION_NAME,
