@@ -123,6 +123,54 @@ func TestTraceStore_MaintainTextIndexes_NoOpWhenBM25Disabled(t *testing.T) {
 	}
 }
 
+func TestBuildTraceStoreTreeDBOptions_PreservesProfileMaintenanceDefaults(t *testing.T) {
+	profiles := []treedb.Profile{
+		treedb.ProfileCommandWALDurable,
+		treedb.ProfileNoWALFast,
+	}
+	for _, profile := range profiles {
+		t.Run(string(profile), func(t *testing.T) {
+			dbDir := t.TempDir()
+			defaults := treedb.OptionsForSemantic(profile, dbDir)
+			got := buildTraceStoreTreeDBOptions(profile, dbDir, TraceStoreOptions{EnableBM25: true})
+
+			if got.BackgroundCheckpointInterval != defaults.BackgroundCheckpointInterval {
+				t.Fatalf("BackgroundCheckpointInterval = %v, want profile default %v", got.BackgroundCheckpointInterval, defaults.BackgroundCheckpointInterval)
+			}
+			if got.BackgroundCheckpointInterval == -1 {
+				t.Fatalf("BackgroundCheckpointInterval = -1 (disabled), want profile default")
+			}
+			if got.BackgroundCheckpointIdleDuration != defaults.BackgroundCheckpointIdleDuration {
+				t.Fatalf("BackgroundCheckpointIdleDuration = %v, want profile default %v", got.BackgroundCheckpointIdleDuration, defaults.BackgroundCheckpointIdleDuration)
+			}
+			if got.BackgroundCheckpointIdleDuration == -1 {
+				t.Fatalf("BackgroundCheckpointIdleDuration = -1 (disabled), want profile default")
+			}
+			if got.BackgroundIndexVacuumInterval != defaults.BackgroundIndexVacuumInterval {
+				t.Fatalf("BackgroundIndexVacuumInterval = %v, want profile default %v", got.BackgroundIndexVacuumInterval, defaults.BackgroundIndexVacuumInterval)
+			}
+			if got.BackgroundIndexVacuumInterval == 5*time.Minute {
+				t.Fatalf("BackgroundIndexVacuumInterval = 5m (legacy override), want profile default")
+			}
+			if got.ValueLog.Generational.Policy != defaults.ValueLog.Generational.Policy {
+				t.Fatalf("ValueLog.Generational.Policy = %v, want profile default %v", got.ValueLog.Generational.Policy, defaults.ValueLog.Generational.Policy)
+			}
+			if got.ValueLog.Generational.Policy == treedb.ValueLogGenerationOff {
+				t.Fatalf("ValueLog.Generational.Policy = ValueLogGenerationOff, want profile default")
+			}
+			if !got.IndexOuterLeavesInValueLog {
+				t.Fatalf("IndexOuterLeavesInValueLog = false, want true")
+			}
+			if got.ValueLog.PointerThreshold != 512 {
+				t.Fatalf("ValueLog.PointerThreshold = %d, want 512", got.ValueLog.PointerThreshold)
+			}
+			if got.FlushThreshold != 8<<20 {
+				t.Fatalf("FlushThreshold = %d, want %d when EnableBM25 && PayloadCipher == nil", got.FlushThreshold, 8<<20)
+			}
+		})
+	}
+}
+
 func TestOpenTraceStore_EnablesTreeDBSelfMaintenance(t *testing.T) {
 	opts := buildTraceStoreTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), TraceStoreOptions{EnableBM25: true})
 	if opts.BackgroundIndexVacuumInterval < 0 {
