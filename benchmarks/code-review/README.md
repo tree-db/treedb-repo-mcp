@@ -97,3 +97,31 @@ Each row describes one completed, manually verified run. See [the test fixture](
 - Adjudicate expected, found and false_positives as arrays of stable defect IDs. A clean case has an empty expected array. The `undetected` list reports each missed defect with its full replay key, even if the baseline missed it too or another repeat found it. For #490 the historical low run found the recoverable-root and mixed-encoding issues and missed convergence. Check convergence separately by deterministic regression. Never count that regression as a model finding.
 
 Positive cache savings mean fewer cached input tokens. The decomposition first varies request count at the baseline mean, then mean cached tokens at the candidate request count. These are accounting terms, not causal effects. Check per-cell deltas for shifts to uncached input and reasoning. Passing requires lower aggregate cached and total prompt tokens, at least 25% lower provider spend, no lost findings and no new false positives. A group without both a clean control and a positive baseline detection, or a zero-cache baseline, cannot establish savings. A small matched check does not estimate population recall.
+
+## Turn and cached-token accounting (`review_turns.py`)
+
+`review_turns.py` is a streaming offline CLI that separates model generation requests from tool RPCs/logical calls and computes per-turn elapsed tool union wall time without double counting interleaved calls. It consumes `review_cost.py` (`index`, `totals`, `cache_delta`) as-is for qualifiable receipts and never retains raw prompts, model responses, secrets, or machine paths.
+
+```sh
+python3 -m unittest discover -s benchmarks/code-review -p 'test_review_turns.py'
+python3 -m unittest discover -s benchmarks/code-review -p 'test*cost*.py'
+python3 benchmarks/code-review/review_turns.py --help
+python3 benchmarks/code-review/review_turns.py benchmarks/code-review/review_turns_synthetic.jsonl
+python3 benchmarks/code-review/review_turns.py --from-pi --run-id local-1 /path/to/pi_events.jsonl
+python3 benchmarks/code-review/review_turns.py --import-556 /path/to/sanitized_556.txt
+python3 benchmarks/code-review/review_turns.py --bench-streaming
+```
+
+### Versioned input format (`treedb.review_turns.v1`)
+
+Each JSONL line is one sanitized record:
+
+- `run_meta`: run identity and scorecard metadata (`run_id`, `case`, `repo`, `head`, `base`, `diff_sha256`, `provider`, `model`, `effort`, `cache`, `repeat`, `clean`, `expected`, `found`, `false_positives`, `evidence`, `server`, `adapter`, `skill`, `review_verified`, optional `count_only`).
+- `assistant_turn`: one provider usage record per assistant generation (`request_ordinal`, `timestamp_ms`, `duration_ms`, `stop_reason`, `usage`: `{input, cache_read, cache_write, output, reasoning, provider_usd, pi_estimate_usd, cost_source}`). `other_output = output - reasoning` is computed once. `provider_total` charges are kept separate from `pi_estimate` totals; negative, missing, mismatched, duplicate, `reasoning > output`, zero-cache, or non-`stop` final runs are flagged non-qualifiable while preserving failed-attempt spend in diagnostics.
+- `tool_start` / `tool_end`: zero or more tool calls between assistant generations, keyed strictly by `call_id` (and optional `parent_call_id` for nested calls). Tracks `tool_category` (`R`/`G`/`S`/`F`/`P`/`C`/`L`/`B`/`other`), `batch_width`, `logical_calls` vs `rpc_calls`, `bounded`, `is_error`, `spill`, `verified`, `source_read`, and explicit `visible_intervals` (`{path, ref, start_line, end_line}`). Pending tool state is released at each turn boundary for bounded streaming memory.
+- Count-only replay (`--import-556`): imports the sanitized per-request counter table from `#556` as diagnostic-only records (`count_only: true`, `qualifiable: false`). Never guesses result pairing or source visibility from ordering, and refuses promotion to `review_cost.py` receipts.
+
+### Example (`review_turns_synthetic.jsonl`)
+
+See [`review_turns_synthetic.jsonl`](review_turns_synthetic.jsonl) for a complete two-request, interleaved multi-tool (`call_a` `[1300, 1500]` + `call_b` `[1350, 1450]` -> `elapsed_tool_union_ms: 200`) fixture that reconciles directly against `review_cost.summarize()`.
+
