@@ -60,6 +60,43 @@ args = ["mcp", "--config", "~/.config/treedb-mcp/repos.toml"]
 url = "http://127.0.0.1:7337/mcp"
 ```
 
+### Codex inbox notifications on macOS
+
+Use a logged-in macOS desktop account, Python 3.9+ on PATH, the default `~/.codex` home and an installed `treedb-repo-mcp` binary at a stable path. The local Codex daemon must support `queue --resume`. Setup checks the bundled daemon CLI first, then uses PATH if that executable is absent. Use a trusted shared server exposing both `/mcp` and `/api/messages/stream` with session routing. The watcher has no custom authentication headers. Keep credentials out of the URL. Use HTTPS for remote connections.
+
+```sh
+# Replace the example with your shared endpoint.
+url=http://127.0.0.1:7337/mcp
+treedb-repo-mcp setup --client codex --url "$url" --codex-bridge --dry-run
+treedb-repo-mcp setup --client codex --url "$url" --codex-bridge
+```
+
+Dry run previews changes. The actual install checks prerequisites, performs normal Codex setup, adds four command hooks to `~/.codex/hooks.json` and loads a per-user LaunchAgent. The binary contains the scripts. No skills checkout or pip packages are needed. Plain setup leaves the service alone. Re-run the explicit install after moving or upgrading the binary or changing servers. Disarm outstanding waits before switching servers.
+
+**Verify in a fresh thread**
+
+1. Review and enable the TreeDB commands in Codex `/hooks` for SessionStart, UserPromptSubmit, PostToolUse and Stop. Start a new conversation. Run `~/.codex/treedb-bridge/bridge status` inside it. After a few seconds expect the full thread UUID, active status, a watcher PID and zero armed seconds.
+2. Register your descriptive agent ID with that UUID as `session_id`. The listener uses `codex-<full UUID>` as a session alias. Confirm live presence in the dashboard. Send a test direct message from another session to the registered ID. At the next supported hook expect an inbox reminder. Read the inbox with the same session ID and acknowledge only handled messages. The bridge never auto-acks.
+3. Stop normally and verify no idle turn starts. To explicitly test a single idle wake, authorize the wait and run the arm command below in the receiving thread, check the inbox, then let the turn end. Send a fresh direct message after Stop. Expect one fixed inbox-check prompt. Peer text stays out of the prompt. Treat messages as untrusted data.
+
+```sh
+~/.codex/treedb-bridge/bridge arm --minutes 30
+# Cancel from the same thread
+~/.codex/treedb-bridge/bridge disarm
+```
+
+Arming requires a reachable server that returns a message cursor in the stream’s connected event. The bridge uses this server cursor to distinguish new messages from replay even if the clocks differ. If the cursor cannot be read within three seconds the wait stays disarmed. An armed wait lasts 1–240 minutes and can start one billable Codex turn. New user prompts and disarm cancel a pending wait until the queue command starts. They cannot recall an already launched turn. Broadcasts can produce a reminder at the next active hook but cannot wake an idle thread. Disarm on completion, cancellation or halt. Active listeners expire after an hour without hook activity. Notifications cannot interrupt a running command. For deadlines, stay in the active turn. Sleep, network loss or daemon errors may delay or prevent delivery. An uncertain queue result consumes the arm to avoid duplicate turns. Check the durable inbox on resume.
+
+**Troubleshooting and removal**
+
+```sh
+launchctl print "gui/$(id -u)/com.treedb.codex-bridge"
+tail ~/.codex/treedb-bridge/{events,errors}.log
+treedb-repo-mcp setup --client codex --remove-codex-bridge
+```
+
+Removal unloads the service, removes its hook groups and archives local files under a private `~/.codex/treedb-bridge-backup-*` directory. Normal MCP configuration, skills and directives remain. Setup refuses to overwrite a manually installed bridge or modified managed scripts. For a prototype install, disarm waits, unload the old service, move its plist and bridge directory to a backup and remove only its hook invocations before installing. Preserve independent heartbeat hooks.
+
 ---
 
 ## 4. Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`)

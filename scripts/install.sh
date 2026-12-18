@@ -202,6 +202,11 @@ main() {
     say "  ${target_bin} repo add \"\$(pwd)\" && ${target_bin} sync"
   fi
 
+  if [ "$os" = "darwin" ]; then
+    say "Optional Codex inbox notifications for a shared server (review /hooks after setup)"
+    say "  ${target_bin} setup --client codex --url http://127.0.0.1:7337/mcp --codex-bridge --dry-run"
+  fi
+
   case ":${PATH:-}:" in
     *":${INSTALL_DIR}:"*) ;;
     *)

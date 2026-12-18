@@ -114,6 +114,15 @@ Or for a shared Streamable HTTP daemon:
 url = "http://127.0.0.1:7337/mcp"
 ```
 
+Optional Codex inbox notifications on macOS require Python 3.9+, the default Codex home, a local Codex daemon supporting `codex queue --resume` and a shared HTTP server. Only install on request. Use the actual server URL and a binary whose setup help lists `--codex-bridge`.
+
+```sh
+treedb-repo-mcp setup --client codex --url http://127.0.0.1:7337/mcp --codex-bridge --dry-run
+# Repeat without --dry-run to install the login service and hooks.
+```
+
+Review the hooks in `/hooks`. From a new thread run `~/.codex/treedb-bridge/bridge status`. Idle wake is off by default. Only arm for an expressly authorized wait. [Verification and removal](https://github.com/tree-db/treedb-repo-mcp/blob/main/docs/clients.md#codex-inbox-notifications-on-macos).
+
 ### Claude Code
 
 ```sh

@@ -304,9 +304,11 @@ func runAgentWatch(args []string) error {
 	repo := fs.String("repo", "", "Optional repository filter")
 	host, _ := os.Hostname()
 	hostFlag := fs.String("host", host, "Host machine name reported in live presence")
+	sessionID := fs.String("session-id", "", "Canonical session UUID for routing and acknowledgement")
 	format := fs.String("format", "json", "Output format: json (NDJSON) or text")
 	autoAck := fs.Bool("ack", false, "Automatically acknowledge each received message")
 	once := fs.Bool("once", false, "Exit cleanly after receiving the first message")
+	cursorOnly := fs.Bool("cursor-only", false, "Print the server message cursor on connect and exit without replay or acknowledgement")
 	noReplay := fs.Bool("no-replay", false, "Do not replay existing unread messages on connect")
 	execCmd := fs.String("exec", "", "Optional shell command to invoke on each pushed message (receives TREEDB_MSG_* env vars and JSON on stdin)")
 	if err := fs.Parse(args); err != nil {
@@ -322,24 +324,40 @@ func runAgentWatch(args []string) error {
 
 	// Dedicated client with zero total Timeout so idle SSE streams stay open forever.
 	streamClient := &http.Client{}
+	if *cursorOnly {
+		var stop context.CancelFunc
+		ctx, stop = context.WithTimeout(ctx, 5*time.Second)
+		defer stop()
+	}
 	ackClient := &http.Client{Timeout: 5 * time.Second}
 
 	lastID := ""
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
+			if *cursorOnly {
+				return ctx.Err()
+			}
 			return nil
 		}
 		q := url.Values{}
 		q.Set("agent_id", aid)
-		q.Set("transport", "watch")
+		if *cursorOnly {
+			// A passive lookup must not stamp live messages as delivered.
+			q.Set("transport", "mcp-sse")
+		} else {
+			q.Set("transport", "watch")
+		}
+		if sid := strings.TrimSpace(*sessionID); sid != "" {
+			q.Set("session_id", sid)
+		}
 		if strings.TrimSpace(*repo) != "" {
 			q.Set("repo", strings.TrimSpace(*repo))
 		}
 		if strings.TrimSpace(*hostFlag) != "" {
 			q.Set("host", strings.TrimSpace(*hostFlag))
 		}
-		if *noReplay {
+		if *noReplay || *cursorOnly {
 			q.Set("deliver_unread", "false")
 		}
 		endpoint := base + "/api/messages/stream?" + q.Encode()
@@ -354,6 +372,9 @@ func runAgentWatch(args []string) error {
 
 		resp, err := streamClient.Do(req)
 		if err != nil {
+			if *cursorOnly {
+				return err
+			}
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -369,6 +390,9 @@ func runAgentWatch(args []string) error {
 		if resp.StatusCode != http.StatusOK {
 			msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			resp.Body.Close()
+			if *cursorOnly {
+				return fmt.Errorf("server message cursor: HTTP %d", resp.StatusCode)
+			}
 			fmt.Fprintf(os.Stderr, "[agent watch] HTTP %d (%s); retrying in %s\n", resp.StatusCode, strings.TrimSpace(string(msg)), backoff)
 			select {
 			case <-time.After(backoff):
@@ -382,7 +406,7 @@ func runAgentWatch(args []string) error {
 		backoff = time.Second
 		sc := bufio.NewScanner(resp.Body)
 		sc.Buffer(make([]byte, 32*1024), 1024*1024)
-		var eventType, eventID string
+		var eventType, eventID, cursor string
 		var dataLines []string
 
 		flushEvent := func() bool {
@@ -397,6 +421,13 @@ func runAgentWatch(args []string) error {
 			evID := eventID
 			eventType = ""
 			eventID = ""
+			if *cursorOnly {
+				if evType == "connected" {
+					cursor, _ = jsonparser.GetString([]byte(payload), "cursor")
+					return true
+				}
+				return false
+			}
 			if evType != "message" {
 				return false
 			}
@@ -420,7 +451,7 @@ func runAgentWatch(args []string) error {
 				runWatchExecHook(ctx, *execCmd, msg, payload)
 			}
 			if *autoAck && msg.ID != "" {
-				ackRaw, _ := jsoncodec.Marshal(coord.AckInput{AgentID: aid, MessageID: msg.ID})
+				ackRaw, _ := jsoncodec.Marshal(coord.AckInput{AgentID: aid, SessionID: strings.TrimSpace(*sessionID), MessageID: msg.ID})
 				if ackResp, aErr := ackClient.Post(base+"/api/messages/ack", "application/json", bytes.NewReader(ackRaw)); aErr == nil {
 					_ = ackResp.Body.Close()
 				}
@@ -433,6 +464,12 @@ func runAgentWatch(args []string) error {
 			if line == "" {
 				if flushEvent() {
 					resp.Body.Close()
+					if *cursorOnly {
+						if cursor == "" {
+							return errors.New("missing server message cursor")
+						}
+						fmt.Println(cursor)
+					}
 					return nil
 				}
 				continue
@@ -449,6 +486,12 @@ func runAgentWatch(args []string) error {
 			}
 		}
 		resp.Body.Close()
+		if *cursorOnly {
+			if err := sc.Err(); err != nil {
+				return err
+			}
+			return errors.New("stream closed before server message cursor")
+		}
 		if ctx.Err() != nil {
 			return nil
 		}

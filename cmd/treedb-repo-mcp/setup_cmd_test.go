@@ -1818,3 +1818,21 @@ func TestRunSetupPiClient(t *testing.T) {
 		}
 	})
 }
+
+func TestBridgeSetupOptions(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, raw := range []string{"", "https://example.org", "https://u:p@example.org/mcp", "https://example.org/mcp?token=test", "file:///mcp"} {
+		if err := runSetup([]string{"--client", "codex", "--codex-bridge", "--url", raw, "--dry-run"}); err == nil {
+			t.Errorf("accepted %q", raw)
+		}
+	}
+	for _, args := range [][]string{{"--client", "codex", "--codex-bridge", "--url", "https://example.org/mcp", "--dry-run"}, {"--client", "codex", "--remove-codex-bridge", "--dry-run"}} {
+		if err := runSetup(args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if files, err := os.ReadDir(home); err != nil || len(files) > 0 {
+		t.Fatalf("dry run wrote files: %v %v", files, err)
+	}
+}

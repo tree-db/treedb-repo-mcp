@@ -21,6 +21,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.3"
+      - name: Test Codex bridge lifecycle
+        run: python3 -B -m unittest discover -s cmd/treedb-repo-mcp/codexbridge
+
       - name: Vet and Test
         run: |
           if [ -f go.mod ]; then
