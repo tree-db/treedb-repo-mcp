@@ -24,29 +24,59 @@ const (
 	evidenceMaxCoalescedWidth     = 40
 )
 
+type reviewEvidenceWireArg struct {
+	Index     int                        `json:"index"`
+	Kind      string                     `json:"kind"`
+	Expr      string                     `json:"expr,omitempty"`
+	StartCol  int                        `json:"start_col,omitempty"`
+	EndCol    int                        `json:"end_col,omitempty"`
+	Location  *search.ReviewEvidenceSpan `json:"location,omitempty"`
+	IsNilLit  bool                       `json:"is_nil_lit,omitempty"`
+	IsBoolLit bool                       `json:"is_bool_lit,omitempty"`
+	IsZeroLit bool                       `json:"is_zero_lit,omitempty"`
+}
+
+type reviewEvidenceWireRouteStep struct {
+	CallerName          string `json:"caller_name"`
+	CallerQualifiedName string `json:"caller_qualified_name,omitempty"`
+	CallerKind          string `json:"caller_kind,omitempty"`
+	CalleeName          string `json:"callee_name"`
+	CalleeQualifiedName string `json:"callee_qualified_name,omitempty"`
+	Path                string `json:"path"`
+	CallLine            int    `json:"call_line"`
+	CallEndLine         int    `json:"call_end_line,omitempty"`
+	EnclosingStartLine  int    `json:"enclosing_start_line,omitempty"`
+	EnclosingEndLine    int    `json:"enclosing_end_line,omitempty"`
+	FileChanged         bool   `json:"file_changed,omitempty"`
+	LineChanged         bool   `json:"line_changed,omitempty"`
+	IsTest              bool   `json:"is_test,omitempty"`
+}
+
 type reviewEvidenceRelation struct {
-	ID                  int                              `json:"id"`
-	FileIndex           int                              `json:"file_index"`
-	Path                string                           `json:"path"`
-	CallerName          string                           `json:"caller_name"`
-	CallerQualifiedName string                           `json:"caller_qualified_name,omitempty"`
-	CallerKind          string                           `json:"caller_kind,omitempty"`
-	CalleeName          string                           `json:"callee_name"`
-	CalleeQualifiedName string                           `json:"callee_qualified_name,omitempty"`
-	CallLine            int                              `json:"call_line"`
-	CallEndLine         int                              `json:"call_end_line,omitempty"`
-	Relation            string                           `json:"relation"`
-	RouteKind           string                           `json:"route_kind,omitempty"`
-	Hop                 int                              `json:"hop"`
-	SeedSymbol          string                           `json:"seed_symbol"`
-	SeedKind            string                           `json:"seed_kind,omitempty"`
-	FileChanged         bool                             `json:"file_changed,omitempty"`
-	LineChanged         bool                             `json:"line_changed,omitempty"`
-	IsTest              bool                             `json:"is_test,omitempty"`
-	AmbiguousMatches    int                              `json:"ambiguous_matches,omitempty"`
-	Route               []search.ReviewEvidenceRouteStep `json:"route,omitempty"`
-	CallSpan            *search.ReviewEvidenceSpan       `json:"call_span,omitempty"`
-	Arguments           []search.ReviewEvidenceArgExpr   `json:"arguments,omitempty"`
+	ID                  int                           `json:"id"`
+	FileIndex           int                           `json:"file_index"`
+	Path                string                        `json:"path"`
+	CallerName          string                        `json:"caller_name"`
+	CallerQualifiedName string                        `json:"caller_qualified_name,omitempty"`
+	CallerKind          string                        `json:"caller_kind,omitempty"`
+	CalleeName          string                        `json:"callee_name"`
+	CalleeQualifiedName string                        `json:"callee_qualified_name,omitempty"`
+	CallLine            int                           `json:"call_line"`
+	CallEndLine         int                           `json:"call_end_line,omitempty"`
+	EnclosingStartLine  int                           `json:"enclosing_start_line,omitempty"`
+	EnclosingEndLine    int                           `json:"enclosing_end_line,omitempty"`
+	Relation            string                        `json:"relation"`
+	RouteKind           string                        `json:"route_kind,omitempty"`
+	Hop                 int                           `json:"hop"`
+	SeedSymbol          string                        `json:"seed_symbol"`
+	SeedKind            string                        `json:"seed_kind,omitempty"`
+	FileChanged         bool                          `json:"file_changed,omitempty"`
+	LineChanged         bool                          `json:"line_changed,omitempty"`
+	IsTest              bool                          `json:"is_test,omitempty"`
+	AmbiguousMatches    int                           `json:"ambiguous_matches,omitempty"`
+	Route               []reviewEvidenceWireRouteStep `json:"route,omitempty"`
+	CallSpan            *search.ReviewEvidenceSpan    `json:"call_span,omitempty"`
+	Arguments           []reviewEvidenceWireArg       `json:"arguments,omitempty"`
 }
 
 type reviewEvidenceFile struct {
@@ -787,6 +817,80 @@ func packReviewEvidencePage(
 			if calleeQual == c.CalleeName {
 				calleeQual = ""
 			}
+			callEndLine := c.CallEndLine
+			if callEndLine == c.CallLine {
+				callEndLine = 0
+			}
+			var enclosingStart, enclosingEnd int
+			var wireRoute []reviewEvidenceWireRouteStep
+			if len(c.Route) > 1 || (len(c.Route) == 1 && (c.Route[0].CallerName != c.CallerName || c.Route[0].CalleeName != c.CalleeName || c.Route[0].Path != c.Path || c.Route[0].CallLine != c.CallLine)) {
+				wireRoute = make([]reviewEvidenceWireRouteStep, len(c.Route))
+				for ri, rs := range c.Route {
+					rCallerQual := rs.CallerQualifiedName
+					if rCallerQual == rs.CallerName {
+						rCallerQual = ""
+					}
+					rCalleeQual := rs.CalleeQualifiedName
+					if rCalleeQual == rs.CalleeName {
+						rCalleeQual = ""
+					}
+					rCallEnd := rs.CallEndLine
+					if rCallEnd == rs.CallLine {
+						rCallEnd = 0
+					}
+					wireRoute[ri] = reviewEvidenceWireRouteStep{
+						CallerName:          rs.CallerName,
+						CallerQualifiedName: rCallerQual,
+						CallerKind:          rs.CallerKind,
+						CalleeName:          rs.CalleeName,
+						CalleeQualifiedName: rCalleeQual,
+						Path:                rs.Path,
+						CallLine:            rs.CallLine,
+						CallEndLine:         rCallEnd,
+						EnclosingStartLine:  rs.EnclosingStartLine,
+						EnclosingEndLine:    rs.EnclosingEndLine,
+						FileChanged:         rs.FileChanged,
+						LineChanged:         rs.LineChanged,
+						IsTest:              rs.IsTest,
+					}
+				}
+			} else if len(c.Route) == 1 {
+				enclosingStart = c.Route[0].EnclosingStartLine
+				enclosingEnd = c.Route[0].EnclosingEndLine
+			}
+			if enclosingStart == 0 && len(wireRoute) == 0 {
+				enclosingStart = c.EnclosingStartLine
+				enclosingEnd = c.EnclosingEndLine
+			}
+			var wireArgs []reviewEvidenceWireArg
+			if len(c.Arguments) > 0 {
+				wireArgs = make([]reviewEvidenceWireArg, len(c.Arguments))
+				for ai, arg := range c.Arguments {
+					var loc *search.ReviewEvidenceSpan
+					var startCol, endCol int
+					sameLine := (arg.Location.Path == "" || arg.Location.Path == c.Path) &&
+						arg.Location.StartLine == c.CallLine &&
+						(arg.Location.EndLine == 0 || arg.Location.EndLine == c.CallLine)
+					if sameLine {
+						startCol = arg.Location.StartCol
+						endCol = arg.Location.EndCol
+					} else if arg.Location.Path != "" || arg.Location.StartLine > 0 {
+						locCopy := arg.Location
+						loc = &locCopy
+					}
+					wireArgs[ai] = reviewEvidenceWireArg{
+						Index:     arg.Index,
+						Kind:      arg.Kind,
+						Expr:      arg.Expr,
+						StartCol:  startCol,
+						EndCol:    endCol,
+						Location:  loc,
+						IsNilLit:  arg.IsNilLit,
+						IsBoolLit: arg.IsBoolLit,
+						IsZeroLit: arg.IsZeroLit,
+					}
+				}
+			}
 			rels[i] = reviewEvidenceRelation{
 				ID:                  baseOffset + start + i,
 				FileIndex:           r2w[i],
@@ -797,7 +901,9 @@ func packReviewEvidencePage(
 				CalleeName:          c.CalleeName,
 				CalleeQualifiedName: calleeQual,
 				CallLine:            c.CallLine,
-				CallEndLine:         c.CallEndLine,
+				CallEndLine:         callEndLine,
+				EnclosingStartLine:  enclosingStart,
+				EnclosingEndLine:    enclosingEnd,
 				Relation:            c.Relation,
 				RouteKind:           c.RouteKind,
 				Hop:                 c.Hop,
@@ -807,9 +913,9 @@ func packReviewEvidencePage(
 				LineChanged:         c.LineChanged,
 				IsTest:              c.IsTest,
 				AmbiguousMatches:    c.AmbiguousMatches,
-				Route:               c.Route,
+				Route:               wireRoute,
 				CallSpan:            c.CallSpan,
-				Arguments:           c.Arguments,
+				Arguments:           wireArgs,
 			}
 		}
 

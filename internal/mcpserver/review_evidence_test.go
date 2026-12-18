@@ -847,3 +847,126 @@ func BenchmarkReviewEvidencePage(b *testing.B) {
 		}
 	}
 }
+
+func TestReviewEvidenceCompactWireRelationEncoding(t *testing.T) {
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	resp := search.ReviewContextResponse{
+		Repo: "tree-db/demo",
+		Snapshot: &search.ReviewSnapshot{
+			BaseCommit:     baseSHA,
+			VerifiedCommit: headSHA,
+			Drift:          false,
+		},
+		Evidence: &search.ReviewEvidence{
+			Status: search.ReviewEvidenceStatusComplete,
+			Candidates: []search.ReviewEvidenceCandidate{
+				{
+					Path:                "pkg/a.go",
+					CallerName:          "WrapShort",
+					CallerQualifiedName: "WrapShort",
+					CalleeName:          "BuildWithOpts",
+					CalleeQualifiedName: "BuildWithOpts",
+					CallLine:            10,
+					CallEndLine:         10,
+					Relation:            "former_target_caller",
+					RouteKind:           "default_literal",
+					Hop:                 1,
+					SeedSymbol:          "BuildWithOpts",
+					Route: []search.ReviewEvidenceRouteStep{
+						{
+							CallerName: "WrapShort", CallerQualifiedName: "WrapShort",
+							CalleeName: "BuildWithOpts", CalleeQualifiedName: "BuildWithOpts",
+							Path: "pkg/a.go", CallLine: 10, CallEndLine: 10,
+							EnclosingStartLine: 7, EnclosingEndLine: 12,
+						},
+					},
+					Arguments: []search.ReviewEvidenceArgExpr{
+						{Index: 0, Kind: "ident", Expr: "p", Location: search.ReviewEvidenceSpan{Path: "pkg/a.go", StartLine: 10, EndLine: 10, StartCol: 15, EndCol: 16}},
+						{Index: 1, Kind: "literal", Expr: "nil", IsNilLit: true, IsZeroLit: true, Location: search.ReviewEvidenceSpan{Path: "pkg/a.go", StartLine: 10, EndLine: 10, StartCol: 18, EndCol: 21}},
+						{Index: 2, Kind: "literal", Expr: "false", IsBoolLit: true, IsZeroLit: true, Location: search.ReviewEvidenceSpan{Path: "pkg/a.go", StartLine: 11, EndLine: 11, StartCol: 2, EndCol: 7}},
+					},
+				},
+				{
+					Path:                "pkg/b.go",
+					CallerName:          "Outer",
+					CallerQualifiedName: "Outer",
+					CalleeName:          "WrapShort",
+					CalleeQualifiedName: "WrapShort",
+					CallLine:            20,
+					CallEndLine:         21,
+					Relation:            "former_target_caller",
+					RouteKind:           "forwarded_expr",
+					Hop:                 2,
+					SeedSymbol:          "BuildWithOpts",
+					Route: []search.ReviewEvidenceRouteStep{
+						{CallerName: "Outer", CallerQualifiedName: "Outer", CalleeName: "WrapShort", CalleeQualifiedName: "WrapShort", Path: "pkg/b_test.go", CallLine: 20, CallEndLine: 21, IsTest: true},
+						{CallerName: "WrapShort", CallerQualifiedName: "WrapShort", CalleeName: "BuildWithOpts", CalleeQualifiedName: "BuildWithOpts", Path: "pkg/a.go", CallLine: 10, CallEndLine: 10},
+					},
+				},
+			},
+			TotalCandidates: 2,
+			PageSize:        64,
+		},
+	}
+	fetchFn := func(ctx context.Context, ref string, reqs []search.FileContextRequest) (search.BatchFileContextResponse, error) {
+		drift := false
+		items := make([]search.FileContextItem, len(reqs))
+		for i, req := range reqs {
+			lines := make([]string, req.EndLine)
+			for j := range lines {
+				lines[j] = fmt.Sprintf("line %d", j+1)
+			}
+			items[i] = search.FileContextItem{
+				Path: req.Path, Status: "indexed", StartLine: req.StartLine, EndLine: req.EndLine, TotalLines: len(lines),
+				Content: strings.Join(lines[req.StartLine-1:req.EndLine], "\n"),
+			}
+		}
+		return search.BatchFileContextResponse{Snapshot: &search.SnapshotInfo{VerifiedCommit: ref, Drift: &drift}, Files: items}, nil
+	}
+	got := packReviewEvidencePage(context.Background(), resp, reviewContextParams{View: "evidence", BaseRef: baseSHA, Ref: headSHA}, fetchFn, nil)
+	if got.IsError {
+		t.Fatalf("unexpected error: %s", got.Content[0].Text)
+	}
+	var page struct {
+		Relations []reviewEvidenceRelation `json:"relations"`
+	}
+	if err := json.Unmarshal([]byte(got.Content[0].Text), &page); err != nil {
+		t.Fatalf("unmarshal page: %v", err)
+	}
+	if len(page.Relations) != 2 {
+		t.Fatalf("expected 2 relations, got %d", len(page.Relations))
+	}
+	r0 := page.Relations[0]
+	if len(r0.Route) != 0 {
+		t.Fatalf("expected redundant hop-1 route to be omitted, got %+v", r0.Route)
+	}
+	if r0.CallEndLine != 0 {
+		t.Fatalf("expected single-line call_end_line to be omitted, got %d", r0.CallEndLine)
+	}
+	if r0.EnclosingStartLine != 7 || r0.EnclosingEndLine != 12 {
+		t.Fatalf("expected enclosing bounds (7..12) to be preserved when singleton route is omitted, got %d..%d", r0.EnclosingStartLine, r0.EnclosingEndLine)
+	}
+	if r0.Arguments[0].Location != nil || r0.Arguments[1].Location != nil {
+		t.Fatalf("expected same-line argument locations to be omitted, got %+v", r0.Arguments)
+	}
+	if r0.Arguments[0].StartCol != 15 || r0.Arguments[0].EndCol != 16 || r0.Arguments[1].StartCol != 18 || r0.Arguments[1].EndCol != 21 {
+		t.Fatalf("expected same-line argument columns to be preserved, got %+v", r0.Arguments)
+	}
+	if !r0.Arguments[1].IsNilLit || !r0.Arguments[1].IsZeroLit {
+		t.Fatalf("expected is_nil_lit and is_zero_lit to be preserved for nil arg, got %+v", r0.Arguments[1])
+	}
+	if r0.Arguments[2].Location == nil || r0.Arguments[2].Location.StartLine != 11 {
+		t.Fatalf("expected multi-line argument location to be preserved, got %+v", r0.Arguments[2])
+	}
+	r1 := page.Relations[1]
+	if len(r1.Route) != 2 || r1.CallEndLine != 21 {
+		t.Fatalf("expected multi-hop route and multi-line call_end_line to be preserved, got route=%d end=%d", len(r1.Route), r1.CallEndLine)
+	}
+	if r1.Route[0].CallerQualifiedName != "" || r1.Route[0].CalleeQualifiedName != "" {
+		t.Fatalf("expected duplicate route qualified names to be omitted, got %+v", r1.Route[0])
+	}
+	if !r1.Route[0].IsTest {
+		t.Fatalf("expected route[0].is_test=true to be preserved, got %+v", r1.Route[0])
+	}
+}

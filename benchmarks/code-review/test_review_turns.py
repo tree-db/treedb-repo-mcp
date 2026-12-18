@@ -485,6 +485,35 @@ class ReviewTurnsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             review_turns.to_cost_receipt(unver_run)
 
+    def test_pi_camel_case_total_from_provider(self) -> None:
+        pi_events = [
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "stop",
+                    "usage": {
+                        "input": 1000,
+                        "cacheRead": 500,
+                        "cacheWrite": 0,
+                        "output": 120,
+                        "reasoning": 40,
+                        "cost": {
+                            "input": 0.005,
+                            "output": 0.002,
+                            "total": 0.0006946,
+                            "totalFromProvider": True,
+                        },
+                    },
+                },
+            }
+        ]
+        recs = list(review_turns.convert_pi_events(pi_events, run_id="pi-provider"))
+        run = review_turns.summarize_stream(io.StringIO("\n".join(json.dumps(r) for r in recs)))["runs"][0]
+        self.assertEqual(run["billed_requests"], 1)
+        self.assertEqual(run["provider_usd"], "0.0006946")
+        self.assertEqual(run["cost_sources"], ["provider_total"])
+
 
 if __name__ == "__main__":
     unittest.main()
