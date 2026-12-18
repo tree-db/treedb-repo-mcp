@@ -35,14 +35,16 @@ const (
 
 // ReviewContextOptions configures Engine.ReviewContext and the review_context MCP tool.
 type ReviewContextOptions struct {
-	BaseRef         string `json:"base_ref,omitempty"`
-	Ref             string `json:"ref"`
-	Depth           int    `json:"depth,omitempty"`
-	MaxSymbols      int    `json:"max_symbols,omitempty"`
-	MaxCallers      int    `json:"max_callers,omitempty"`
-	IncludeTests    *bool  `json:"include_tests,omitempty"`
-	IncludeMemory   *bool  `json:"include_memory,omitempty"`
-	MaxMemoryTokens int    `json:"max_memory_tokens,omitempty"`
+	BaseRef         string                 `json:"base_ref,omitempty"`
+	Ref             string                 `json:"ref"`
+	Depth           int                    `json:"depth,omitempty"`
+	MaxSymbols      int                    `json:"max_symbols,omitempty"`
+	MaxCallers      int                    `json:"max_callers,omitempty"`
+	IncludeTests    *bool                  `json:"include_tests,omitempty"`
+	IncludeMemory   *bool                  `json:"include_memory,omitempty"`
+	MaxMemoryTokens int                    `json:"max_memory_tokens,omitempty"`
+	IncludeEvidence bool                   `json:"include_evidence,omitempty"`
+	Evidence        *ReviewEvidenceOptions `json:"evidence,omitempty"`
 }
 
 // ReviewSnapshot identifies the exact verified commit pair and overlay stats for review_context.
@@ -138,6 +140,7 @@ type ReviewContextResponse struct {
 	ChangedFiles   []ChangedFileSummary  `json:"changed_files"`
 	ChangedSymbols []ChangedSymbolDelta  `json:"changed_symbols,omitempty"`
 	Impact         *ReviewImpact         `json:"impact,omitempty"`
+	Evidence       *ReviewEvidence       `json:"evidence,omitempty"`
 	Memories       []ReviewMemorySummary `json:"memories,omitempty"`
 	Notes          []string              `json:"notes,omitempty"`
 }
@@ -212,7 +215,7 @@ func (e *Engine) ReviewContext(ctx context.Context, opts ReviewContextOptions) (
 		if ovErr != nil {
 			return ReviewContextResponse{}, ovErr
 		}
-		res, err := e.reviewContextWithOverlay(ctx, cfg, repoDir, baseRef, depth, maxSymbols, maxCallers, includeTests, ov, start)
+		res, err := e.reviewContextWithOverlay(ctx, cfg, repoDir, baseRef, depth, maxSymbols, maxCallers, includeTests, opts.IncludeEvidence, opts.Evidence, ov, start)
 		if err != nil {
 			return ReviewContextResponse{}, err
 		}
@@ -234,6 +237,8 @@ func (e *Engine) reviewContextWithOverlay(
 	repoDir, baseRef string,
 	depth, maxSymbols, maxCallers int,
 	includeTests bool,
+	includeEvidence bool,
+	evidenceOpts *ReviewEvidenceOptions,
 	ov *commitOverlay,
 	start time.Time,
 ) (ReviewContextResponse, error) {
@@ -267,6 +272,9 @@ func (e *Engine) reviewContextWithOverlay(
 		resp.Impact = &ReviewImpact{
 			Depth:         depth,
 			ByDepthCounts: initDepthCounts(depth),
+		}
+		if includeEvidence {
+			resp.Evidence = emptyReviewEvidence(evidenceOpts)
 		}
 		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 		return resp, nil
@@ -303,6 +311,9 @@ func (e *Engine) reviewContextWithOverlay(
 		resp.Impact = &ReviewImpact{
 			Depth:         depth,
 			ByDepthCounts: initDepthCounts(depth),
+		}
+		if includeEvidence {
+			resp.Evidence = emptyReviewEvidence(evidenceOpts)
 		}
 		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 		return resp, nil
@@ -498,6 +509,16 @@ func (e *Engine) reviewContextWithOverlay(
 
 	// 5. Compute AST symbol and callee deltas across changed_files.
 	var allChangedSymbols []ChangedSymbolDelta
+	var evInput *reviewEvidenceInput
+	if includeEvidence {
+		evInput = &reviewEvidenceInput{
+			entries:         entries,
+			changedFilesSet: changedFilesSet,
+			hunksByPath:     hunksByPath,
+			headSymsByPath:  make(map[string][]reviewSymbol, len(entries)),
+			headBlobsByPath: make(map[string][]byte, len(entries)),
+		}
+	}
 	for i, ent := range entries {
 		if err := ctx.Err(); err != nil {
 			return ReviewContextResponse{}, err
@@ -541,6 +562,9 @@ func (e *Engine) reviewContextWithOverlay(
 				} else if isLikelyBinaryBlob(raw) {
 					headSkipReason[i] = "head blob is binary"
 				} else {
+					if evInput != nil {
+						evInput.headBlobsByPath[ent.path] = raw
+					}
 					_, headLang, _, _ := cfg.ClassifyRepoFile(ent.path)
 					syms, edges, extractErr := symbols.ExtractWithEdges(headLang, ent.path, raw)
 					if extractErr != nil {
@@ -553,6 +577,9 @@ func (e *Engine) reviewContextWithOverlay(
 				}
 			}
 		}
+		if evInput != nil && len(headSyms) > 0 {
+			evInput.headSymsByPath[ent.path] = headSyms
+		}
 
 		// Distinguish an unparsed blob from a genuinely empty symbol list so
 		// oversized or unparseable sides never produce false symbol additions or removals.
@@ -560,11 +587,17 @@ func (e *Engine) reviewContextWithOverlay(
 		case "A":
 			if headEligible[i] && !headParsed[i] {
 				resp.Notes = append(resp.Notes, fmt.Sprintf("incomplete AST analysis for %s (%s); symbol diff skipped", ent.path, headSkipReason[i]))
+				if evInput != nil {
+					evInput.partialReasons = append(evInput.partialReasons, classifyASTSkipReason(ent.path, headSkipReason[i]))
+				}
 				continue
 			}
 		case "D":
 			if baseEligible[i] && !baseParsed[i] {
 				resp.Notes = append(resp.Notes, fmt.Sprintf("incomplete AST analysis for %s (%s); symbol diff skipped", ent.path, baseSkipReason[i]))
+				if evInput != nil {
+					evInput.partialReasons = append(evInput.partialReasons, classifyASTSkipReason(ent.path, baseSkipReason[i]))
+				}
 				continue
 			}
 		default:
@@ -583,7 +616,27 @@ func (e *Engine) reviewContextWithOverlay(
 					reason = "AST extraction unavailable"
 				}
 				resp.Notes = append(resp.Notes, fmt.Sprintf("incomplete AST analysis for %s (%s); symbol diff skipped", ent.path, reason))
+				if evInput != nil {
+					evInput.partialReasons = append(evInput.partialReasons, classifyASTSkipReason(ent.path, reason))
+				}
 				continue
+			}
+		}
+
+		if evInput != nil && ent.status != "D" && !headEligible[i] && isRegularGitMode(ent.dstMode) {
+			_, headLang, include, _ := cfg.ClassifyRepoFile(ent.path)
+			if !include {
+				evInput.partialReasons = append(evInput.partialReasons, ReviewEvidencePartialReason{
+					Code:    "excluded_source",
+					Path:    ent.path,
+					Message: fmt.Sprintf("changed file %s is excluded from indexing", ent.path),
+				})
+			} else if !symbols.SupportedLang(headLang, ent.path) {
+				evInput.partialReasons = append(evInput.partialReasons, ReviewEvidencePartialReason{
+					Code:    "unsupported_language",
+					Path:    ent.path,
+					Message: fmt.Sprintf("changed file %s uses unsupported language %q for AST symbol extraction", ent.path, headLang),
+				})
 			}
 		}
 
@@ -596,6 +649,9 @@ func (e *Engine) reviewContextWithOverlay(
 	}
 
 	sortChangedSymbolDeltas(allChangedSymbols)
+	if evInput != nil {
+		evInput.allChangedSymbols = allChangedSymbols
+	}
 	symbolsTruncated := false
 	if len(allChangedSymbols) > maxSymbols {
 		allChangedSymbols = allChangedSymbols[:maxSymbols]
@@ -603,8 +659,22 @@ func (e *Engine) reviewContextWithOverlay(
 	}
 	resp.ChangedSymbols = allChangedSymbols
 
-	// 6. Compute aggregated 1-2 hop blast radius anchored to headSHA overlay (ov).
-	impact, notes, err := e.computeReviewImpact(ctx, allChangedSymbols, changedFilesSet, depth, maxCallers, includeTests, symbolsTruncated, ov)
+	// 6. Compute aggregated 1-2 hop blast radius anchored to headSHA overlay (ov),
+	// sharing snapshot acquisition with opt-in review evidence search when enabled.
+	var eqc *edgeQueryCtx
+	var closeEQC func()
+	if len(allChangedSymbols) > 0 || includeEvidence {
+		var eqcErr error
+		eqc, closeEQC, eqcErr = e.openReviewEdgeQueryCtx(ov)
+		if eqcErr != nil {
+			return ReviewContextResponse{}, eqcErr
+		}
+		if closeEQC != nil {
+			defer closeEQC()
+		}
+	}
+
+	impact, notes, err := e.computeReviewImpactWithEQC(ctx, allChangedSymbols, changedFilesSet, depth, maxCallers, includeTests, symbolsTruncated, ov, eqc)
 	if err != nil {
 		return ReviewContextResponse{}, err
 	}
@@ -612,34 +682,21 @@ func (e *Engine) reviewContextWithOverlay(
 	if len(notes) > 0 {
 		resp.Notes = append(resp.Notes, notes...)
 	}
+	if includeEvidence {
+		ev, evErr := e.computeReviewEvidence(ctx, cfg, repoDir, subdirPrefix, baseSHA, headSHA, evidenceOpts, includeTests, evInput, eqc)
+		if evErr != nil {
+			return ReviewContextResponse{}, evErr
+		}
+		resp.Evidence = ev
+	}
 	resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 	return resp, nil
 }
 
-func (e *Engine) computeReviewImpact(
-	ctx context.Context,
-	changedSymbols []ChangedSymbolDelta,
-	changedFilesSet map[string]struct{},
-	depth, maxCallers int,
-	includeTests bool,
-	symbolsTruncated bool,
-	ov *commitOverlay,
-) (*ReviewImpact, []string, error) {
-	impact := &ReviewImpact{
-		Depth:         depth,
-		ByDepthCounts: initDepthCounts(depth),
-		Truncated:     symbolsTruncated,
+func (e *Engine) openReviewEdgeQueryCtx(ov *commitOverlay) (*edgeQueryCtx, func(), error) {
+	if e.store.CodeGraphAdj == nil && e.store.RepoEdges == nil && (ov == nil || ov.isFastPath()) {
+		return nil, nil, nil
 	}
-	if len(changedSymbols) == 0 {
-		return impact, nil, nil
-	}
-
-	var notes []string
-	if e.store.RepoEdges == nil && (ov == nil || ov.isFastPath()) {
-		notes = append(notes, "repo_edges collection unavailable; impact analysis skipped")
-		return impact, notes, nil
-	}
-
 	var masked map[string]struct{}
 	if ov != nil && !ov.isFastPath() {
 		masked = ov.MaskedPaths
@@ -656,10 +713,11 @@ func (e *Engine) computeReviewImpact(
 		eqc.maskedIDs = maskedIDs
 	}
 
+	var closeFn func()
 	if nv, nvErr := e.store.AcquireNativeGraphSnapshot(); nvErr == nil && nv != nil {
 		if nv.HasNativeData() {
 			eqc.nativeView = nv
-			defer func() { _ = nv.Close() }()
+			closeFn = func() { _ = nv.Close() }
 		} else {
 			_ = nv.Close()
 		}
@@ -671,10 +729,46 @@ func (e *Engine) computeReviewImpact(
 		}
 		view, viewErr := e.store.RepoEdges.OpenCollectionReadView()
 		if viewErr != nil {
+			if closeFn != nil {
+				closeFn()
+			}
 			return nil, nil, viewErr
 		}
-		defer view.Close()
 		eqc.view = view
+		prevClose := closeFn
+		closeFn = func() {
+			view.Close()
+			if prevClose != nil {
+				prevClose()
+			}
+		}
+	}
+	return eqc, closeFn, nil
+}
+
+func (e *Engine) computeReviewImpactWithEQC(
+	ctx context.Context,
+	changedSymbols []ChangedSymbolDelta,
+	changedFilesSet map[string]struct{},
+	depth, maxCallers int,
+	includeTests bool,
+	symbolsTruncated bool,
+	ov *commitOverlay,
+	eqc *edgeQueryCtx,
+) (*ReviewImpact, []string, error) {
+	impact := &ReviewImpact{
+		Depth:         depth,
+		ByDepthCounts: initDepthCounts(depth),
+		Truncated:     symbolsTruncated,
+	}
+	if len(changedSymbols) == 0 {
+		return impact, nil, nil
+	}
+
+	var notes []string
+	if eqc == nil || (e.store.RepoEdges == nil && eqc.nativeView == nil && (ov == nil || ov.isFastPath())) {
+		notes = append(notes, "repo_edges collection unavailable; impact analysis skipped")
+		return impact, notes, nil
 	}
 
 	type callerKey struct {
