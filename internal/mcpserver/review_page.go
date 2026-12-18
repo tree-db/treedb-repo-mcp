@@ -26,7 +26,7 @@ func (p reviewContextParams) pageError() string {
 			return "review_context: offset and page_token require a view"
 		}
 		return ""
-	case "outline", "symbols", "callers", "tests", "memories":
+	case "outline", "symbols", "callers", "tests", "memories", "evidence":
 	default:
 		return "review_context: unknown view"
 	}

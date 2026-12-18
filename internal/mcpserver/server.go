@@ -2731,6 +2731,14 @@ func (s *Server) handleReviewContext(ctx context.Context, args jsoncodec.RawMess
 	if target.Engine == nil {
 		return errToolResult("repository search engine is temporarily unavailable (reopen pending)")
 	}
+	isEvidence := params.View == "evidence"
+	var evOpts *search.ReviewEvidenceOptions
+	if isEvidence {
+		evOpts = &search.ReviewEvidenceOptions{
+			PageSize: maxEvidenceRelationsPerQuery,
+			Offset:   params.Offset,
+		}
+	}
 	res, err := target.Engine.ReviewContext(ctx, search.ReviewContextOptions{
 		BaseRef:         params.BaseRef,
 		Ref:             params.Ref,
@@ -2740,12 +2748,17 @@ func (s *Server) handleReviewContext(ctx context.Context, args jsoncodec.RawMess
 		IncludeTests:    params.IncludeTests,
 		IncludeMemory:   params.IncludeMemory,
 		MaxMemoryTokens: params.MaxMemoryTokens,
+		IncludeEvidence: isEvidence,
+		Evidence:        evOpts,
 	})
 	if err != nil {
 		return errToolResult(err.Error())
 	}
 	if s.multiMode {
 		res.Repo = target.Name
+	}
+	if isEvidence {
+		return s.buildReviewEvidencePage(ctx, target, res, params)
 	}
 
 	// Compact duplicate qualified names on wire.
@@ -3684,13 +3697,13 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "review_context",
-			Description: "PR hunks, symbol deltas, callers, tests and memories. For 16 KiB views use full SHAs, then offset=next_offset with page_token.",
+			Description: "PR hunks, symbol deltas, callers, tests, memories and evidence. For 16 KiB views use full SHAs, then offset=next_offset with page_token.",
 			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"repo":              map[string]any{"type": "string"},
-					"view":              map[string]any{"type": "string", "enum": []string{"outline", "symbols", "callers", "tests", "memories"}},
+					"view":              map[string]any{"type": "string", "enum": []string{"outline", "symbols", "callers", "tests", "memories", "evidence"}},
 					"offset":            map[string]any{"type": "integer", "minimum": 0},
 					"page_token":        map[string]any{"type": "string"},
 					"base_ref":          map[string]any{"type": "string"},
@@ -4257,7 +4270,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 func compactReviewToolDef(td toolDefinition, multiMode bool) toolDefinition {
 	switch td.Name {
 	case "review_context":
-		td.Description = "PR impact. Full SHAs for views. Resume via offset=next_offset and page_token."
+		td.Description = "PR impact & evidence. Full SHAs for views. Resume via offset=next_offset and page_token."
 	case "get_file_context":
 		td.Description = "Read lines at ref. Batch <=16 paths."
 	case "memory_pack":

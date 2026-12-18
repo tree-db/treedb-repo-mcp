@@ -3,6 +3,8 @@ package search
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
@@ -220,6 +223,7 @@ type ReviewEvidence struct {
 	Frontier        []ReviewEvidenceFrontierEntry `json:"frontier,omitempty"`
 	PartialReasons  []ReviewEvidencePartialReason `json:"partial_reasons,omitempty"`
 	Work            ReviewEvidenceWork            `json:"work"`
+	OrderedDigest   string                        `json:"ordered_digest,omitempty"`
 }
 
 type normalizedEvidenceOpts struct {
@@ -1624,6 +1628,15 @@ func (e *Engine) computeReviewEvidence(
 	}
 
 	ev.TotalCandidates = len(ranked)
+	// Compute an offset-independent digest over the full ordered candidate list
+	// (after the fixed-prefix enrichment/sort) so pagination tokens stay identical
+	// across engine-sliced continuation pages while still detecting any mutation.
+	{
+		h := sha256.New()
+		if err := jsoncodec.NewEncoder(h).Encode(ranked); err == nil {
+			ev.OrderedDigest = hex.EncodeToString(h.Sum(nil))
+		}
+	}
 	if opts.offset >= len(ranked) {
 		ev.Candidates = nil
 		ev.OmittedCount = len(ranked)

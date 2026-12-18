@@ -58,8 +58,7 @@ func (s *Server) readSourcePage(ctx context.Context, params getFileContextParams
 		if strings.TrimSpace(path.Path) == "" || path.StartLine < 1 || path.EndLine < path.StartLine {
 			return errToolResult(fmt.Sprintf("max_bytes requires a path and explicit 1-based start_line <= end_line at path index %d", i))
 		}
-		switch strings.ToLower(filepath.Ext(filepath.Clean(strings.TrimSpace(path.Path)))) {
-		case ".pdf", ".docx", ".xlsx", ".pptx", ".epub":
+		if isSourcePageDocExt(path.Path) {
 			return errToolResult(fmt.Sprintf("max_bytes requires source text at path index %d; use document context for this path", i))
 		}
 		reqs[i] = search.FileContextRequest{
@@ -82,13 +81,9 @@ func (s *Server) readSourcePage(ctx context.Context, params getFileContextParams
 			return errToolResult(fmt.Sprintf("max_bytes requires source text at path index %d; use document context for this path", i))
 		}
 	}
-	batch, err := target.Engine.GetFilesContextAtRef(ctx, reqs, ref)
+	batch, err := fetchExactSourceBatch(ctx, target.Engine, ref, reqs)
 	if err != nil {
 		return errToolResult(err.Error())
-	}
-	if batch.Snapshot == nil || batch.Snapshot.Drift == nil || *batch.Snapshot.Drift ||
-		!strings.EqualFold(batch.Snapshot.VerifiedCommit, ref) {
-		return errToolResult("get_file_context could not verify the requested source commit")
 	}
 	if target.Name != "" && (s.multiMode || batch.Repo == "") {
 		batch.Repo = target.Name
@@ -113,9 +108,7 @@ func packSourcePage(batch search.BatchFileContextResponse, paths []fileContextPa
 		req := reqs[i]
 		item.ChunkOrdinal = nil
 		hasLines := item.Status == "indexed" && item.Error == ""
-		if hasLines && (item.StartLine != req.StartLine || item.EndLine < item.StartLine ||
-			item.EndLine != min(req.EndLine, item.TotalLines) ||
-			strings.Count(item.Content, "\n") != item.EndLine-item.StartLine || !utf8.ValidString(item.Content)) {
+		if hasLines && !verifyExactSourceItem(req, item) {
 			return errToolResult(fmt.Sprintf("get_file_context could not verify complete source lines at path index %d, start_line %d", i, req.StartLine))
 		}
 
@@ -178,4 +171,35 @@ func packSourcePage(batch search.BatchFileContextResponse, paths []fileContextPa
 		return errToolResult(fmt.Sprintf("max_bytes=%d cannot fit a complete result at path index %d, start_line %d; increase max_bytes up to %d or request that path and line without max_bytes", maxBytes, i, req.StartLine, maxSourcePageBytes))
 	}
 	return lastGood
+}
+
+func isSourcePageDocExt(path string) bool {
+	switch strings.ToLower(filepath.Ext(filepath.Clean(strings.TrimSpace(path)))) {
+	case ".pdf", ".docx", ".xlsx", ".pptx", ".epub":
+		return true
+	}
+	return false
+}
+
+func fetchExactSourceBatch(ctx context.Context, engine *search.Engine, ref string, reqs []search.FileContextRequest) (search.BatchFileContextResponse, error) {
+	batch, err := engine.GetFilesContextAtRef(ctx, reqs, ref)
+	if err != nil {
+		return search.BatchFileContextResponse{}, err
+	}
+	if batch.Snapshot == nil || batch.Snapshot.Drift == nil || *batch.Snapshot.Drift ||
+		!strings.EqualFold(batch.Snapshot.VerifiedCommit, ref) {
+		return search.BatchFileContextResponse{}, fmt.Errorf("get_file_context could not verify the requested source commit")
+	}
+	if len(batch.Files) != len(reqs) {
+		return search.BatchFileContextResponse{}, fmt.Errorf("get_file_context returned a mismatched batch")
+	}
+	return batch, nil
+}
+
+func verifyExactSourceItem(req search.FileContextRequest, item search.FileContextItem) bool {
+	return item.StartLine == req.StartLine &&
+		item.EndLine >= item.StartLine &&
+		item.EndLine == min(req.EndLine, item.TotalLines) &&
+		strings.Count(item.Content, "\n") == item.EndLine-item.StartLine &&
+		utf8.ValidString(item.Content)
 }
