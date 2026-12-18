@@ -14,12 +14,14 @@ import (
 )
 
 const (
-	maxEvidenceRelationsPerQuery = 64
-	maxEvidenceFilesPerPage      = search.MaxFileContextBatch
-	evidenceContextBefore        = 2
-	evidenceContextAfter         = 2
-	evidenceMaxEnclosingLookback = 6
-	evidenceMaxCoalescedWidth    = 40
+	maxEvidenceRelationsPerQuery  = 64
+	maxEvidenceFilesPerPage       = search.MaxFileContextBatch
+	maxEvidenceWirePartialReasons = 4
+	maxEvidenceWireFrontier       = 4
+	evidenceContextBefore         = 2
+	evidenceContextAfter          = 2
+	evidenceMaxEnclosingLookback  = 6
+	evidenceMaxCoalescedWidth     = 40
 )
 
 type reviewEvidenceRelation struct {
@@ -516,7 +518,13 @@ func packReviewEvidencePage(
 
 	analysisTruncated := ev.Truncated
 	partialReasons := ev.PartialReasons
+	if len(partialReasons) > maxEvidenceWirePartialReasons {
+		partialReasons = partialReasons[:maxEvidenceWirePartialReasons]
+	}
 	frontier := ev.Frontier
+	if len(frontier) > maxEvidenceWireFrontier {
+		frontier = frontier[:maxEvidenceWireFrontier]
+	}
 
 	fitEmptyOrMetadata := func(page reviewEvidencePage) toolCallResult {
 		res := jsonToolResult(page)

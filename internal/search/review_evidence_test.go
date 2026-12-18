@@ -1016,3 +1016,121 @@ func BenchmarkReviewEvidence(b *testing.B) {
 		b.ReportMetric(float64(totalCands)/float64(b.N), "candidates/op")
 	})
 }
+
+func TestReviewEvidence_AmbiguousRemovedCallDoesNotStarveSamePackageSeed(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	reviewEvidenceRunGit(t, repoDir, "init", "-b", "main")
+	reviewEvidenceRunGit(t, repoDir, "config", "user.email", "test@example.com")
+	reviewEvidenceRunGit(t, repoDir, "config", "user.name", "Test")
+
+	reviewEvidenceWriteFile(t, repoDir, "go.mod", "module example.com/seedprio\n\ngo 1.22\n")
+	// Unrelated earlier-alphabetical packages defining generic Get() methods with many callers.
+	var noisyA strings.Builder
+	noisyA.WriteString("package aa\n\ntype BoxA struct{}\nfunc (BoxA) Get(k string) int { return len(k) }\n")
+	for i := 0; i < 6; i++ {
+		fmt.Fprintf(&noisyA, "func CallA%d(b BoxA) int { return b.Get(\"x\") }\n", i)
+	}
+	reviewEvidenceWriteFile(t, repoDir, "aa/box.go", noisyA.String())
+	reviewEvidenceWriteFile(t, repoDir, "ab/box.go", "package ab\n\ntype BoxB struct{}\nfunc (BoxB) Get(k string) int { return len(k) }\nfunc CallB0(b BoxB) int { return b.Get(\"y\") }\n")
+
+	// Target package later alphabetically than aa/ and ab/.
+	baseEngine := `package zz
+
+type Source interface{ Get(string) int }
+
+func buildWithOpts(n int, compress bool) int {
+	if compress {
+		return n + 1
+	}
+	return n
+}
+
+func buildShort(n int) int {
+	return buildWithOpts(n, false)
+}
+
+func legacyEntry(n int) int {
+	return buildShort(n)
+}
+
+func activeEntry(src Source, n int) int {
+	_ = src.Get("k")
+	return buildShort(n)
+}
+`
+	reviewEvidenceWriteFile(t, repoDir, "zz/engine.go", baseEngine)
+	reviewEvidenceRunGit(t, repoDir, "add", ".")
+	reviewEvidenceRunGit(t, repoDir, "commit", "-m", "base")
+	baseSHA := reviewEvidenceRunGit(t, repoDir, "rev-parse", "HEAD")
+
+	headEngine := `package zz
+
+type Source interface{ Get(string) int }
+
+func buildWithOpts(n int, compress bool) int {
+	if compress {
+		return n + 1
+	}
+	return n
+}
+
+func buildShort(n int) int {
+	return buildWithOpts(n, false)
+}
+
+func legacyEntry(n int) int {
+	return buildShort(n)
+}
+
+func activeEntry(src Source, n int) int {
+	return buildWithOpts(n, true)
+}
+`
+	reviewEvidenceWriteFile(t, repoDir, "zz/engine.go", headEngine)
+	reviewEvidenceRunGit(t, repoDir, "add", ".")
+	reviewEvidenceRunGit(t, repoDir, "commit", "-m", "migrate activeEntry")
+	headSHA := reviewEvidenceRunGit(t, repoDir, "rev-parse", "HEAD")
+
+	st, err := store.Open(config.Config{
+		RepoDir:       repoDir,
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	res, err := eng.ReviewContext(ctx, search.ReviewContextOptions{
+		BaseRef:         baseSHA,
+		Ref:             headSHA,
+		IncludeEvidence: true,
+		Evidence: &search.ReviewEvidenceOptions{
+			MaxInspectedEdges: 6,
+			MaxHops:           2,
+			MaxSeeds:          8,
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext: %v", err)
+	}
+	if res.Evidence == nil {
+		t.Fatalf("expected non-nil Evidence")
+	}
+	foundLegacy := false
+	for _, cand := range res.Evidence.Candidates {
+		if cand.Path == "zz/engine.go" && cand.CallerName == "legacyEntry" {
+			foundLegacy = true
+			break
+		}
+	}
+	if !foundLegacy {
+		t.Fatalf("expected zz/engine.go legacyEntry caller to survive tight edge budget ahead of overloaded src.Get; seeds=%+v candidates=%+v", res.Evidence.Seeds, res.Evidence.Candidates)
+	}
+}

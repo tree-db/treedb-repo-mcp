@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"path"
 	"sort"
 	"strings"
 
@@ -1060,27 +1061,52 @@ func (e *Engine) computeReviewEvidence(
 	}
 
 	// Bounded symbol existence & overload ambiguity check at head.
-	checkHeadDef := func(sym string) (stillExists bool, defPath string, ambiguousCount int) {
+	checkHeadDef := func(sym, contextPath string) (stillExists bool, defPath string, ambiguousCount int) {
 		bare := bareSymbolName(sym)
 		lowerSym := strings.ToLower(sym)
 		lowerBare := strings.ToLower(bare)
 
 		found := make(map[string]struct{}, 4)
 		var firstPath string
+		contextDir := ""
+		if contextPath != "" {
+			contextDir = path.Dir(contextPath)
+		}
+		pathRank := func(p string) int {
+			if p == "" {
+				return 3
+			}
+			if contextPath != "" && p == contextPath {
+				return 0
+			}
+			if contextDir != "" && path.Dir(p) == contextDir {
+				return 1
+			}
+			return 2
+		}
+		considerPath := func(p string) {
+			if p == "" {
+				return
+			}
+			if firstPath == "" {
+				firstPath = p
+				return
+			}
+			rNew, rCur := pathRank(p), pathRank(firstPath)
+			if rNew < rCur || (rNew == rCur && p < firstPath) {
+				firstPath = p
+			}
+		}
 		if paths := headByQual[lowerSym]; len(paths) > 0 {
 			for _, p := range paths {
 				found[lowerSym+"@"+p] = struct{}{}
-				if firstPath == "" {
-					firstPath = p
-				}
+				considerPath(p)
 			}
 		} else if entries := headByBare[lowerBare]; len(entries) > 0 {
 			for _, ent := range entries {
 				found[strings.ToLower(ent)] = struct{}{}
-				if firstPath == "" {
-					if at := strings.LastIndexByte(ent, '@'); at >= 0 {
-						firstPath = ent[at+1:]
-					}
+				if at := strings.LastIndexByte(ent, '@'); at >= 0 {
+					considerPath(ent[at+1:])
 				}
 			}
 		}
@@ -1132,9 +1158,7 @@ func (e *Engine) computeReviewEvidence(
 									continue
 								}
 								found[strings.ToLower(qn)+"@"+sdoc.Path] = struct{}{}
-								if firstPath == "" {
-									firstPath = sdoc.Path
-								}
+								considerPath(sdoc.Path)
 							}
 						}
 						view.Close()
@@ -1187,7 +1211,7 @@ func (e *Engine) computeReviewEvidence(
 			if bare == "" {
 				continue
 			}
-			stillExists, defPath, ambig := checkHeadDef(remCallee)
+			stillExists, defPath, ambig := checkHeadDef(remCallee, sym.Path)
 			replacedBy := pickReplacementCallee(remCallee, sym.AddedCallees)
 			if ambig > 1 {
 				ev.AmbiguityCount += ambig - 1
@@ -1198,15 +1222,18 @@ func (e *Engine) computeReviewEvidence(
 					Message: fmt.Sprintf("removed call target %q matches %d definitions at head", remCallee, ambig),
 				})
 			}
+			wasRemoved := false
 			if !stillExists {
-				if _, wasRemoved := removedSyms[strings.ToLower(remCallee)]; wasRemoved {
+				if _, ok := removedSyms[strings.ToLower(remCallee)]; ok {
+					wasRemoved = true
 					addPartial(ReviewEvidencePartialReason{
 						Code:    "deleted_definition",
 						Symbol:  remCallee,
 						Path:    sym.Path,
 						Message: fmt.Sprintf("former call target %q was removed at head", remCallee),
 					})
-				} else if _, wasRemovedBare := removedSyms[strings.ToLower(bare)]; wasRemovedBare {
+				} else if _, ok := removedSyms[strings.ToLower(bare)]; ok {
+					wasRemoved = true
 					addPartial(ReviewEvidencePartialReason{
 						Code:    "deleted_definition",
 						Symbol:  remCallee,
@@ -1220,11 +1247,19 @@ func (e *Engine) computeReviewEvidence(
 						Path:    sym.Path,
 						Message: fmt.Sprintf("former call target %q could not be resolved to a definition at head", remCallee),
 					})
+					continue
 				}
 			}
-			prio := 0
-			if !stillExists {
-				prio = 2
+			prio := 1
+			switch {
+			case ambig > 1:
+				prio = 5
+			case !stillExists && wasRemoved:
+				prio = 3
+			case defPath == sym.Path || (defPath != "" && path.Dir(defPath) == path.Dir(sym.Path)):
+				prio = 0
+			default:
+				prio = 1
 			}
 			addSeed(seedEntry{
 				seed: ReviewEvidenceSeed{
@@ -1265,9 +1300,10 @@ func (e *Engine) computeReviewEvidence(
 			seedKind = "removed_symbol"
 			prio = 2
 		}
-		_, _, ambig := checkHeadDef(targetSym)
+		_, _, ambig := checkHeadDef(targetSym, sym.Path)
 		if ambig > 1 {
 			ev.AmbiguityCount += ambig - 1
+			prio += 3
 			addPartial(ReviewEvidencePartialReason{
 				Code:    "overload_ambiguity",
 				Symbol:  targetSym,
