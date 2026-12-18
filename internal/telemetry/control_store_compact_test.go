@@ -199,7 +199,16 @@ func TestControlStore_CompactIfNeeded_5000WriteChurn(t *testing.T) {
 		t.Fatalf("expected leaf-generation-pack to be supported on Linux, got LeafPackUnsupported=true")
 	}
 	if !stats.LeafPackUnsupported {
-		if !stats.RemainingDebt.Empty() {
+		// Under contended -race CI runners where CompactIfNeeded(1) runs >2s
+		// (e.g. consolidating sub-1 MiB leaf generations), background
+		// privateCOWVlogCodecUpgrade can seal the active value-log segment after
+		// value-log-gc finishes, leaving 1 ValueLogGC segment for call 2 to drain.
+		d := stats.RemainingDebt
+		onlyPendingVlogGC := d.ValueLogGCSegments > 0 &&
+			d.ValueLogRewriteSegments == 0 && d.ValueLogCodecUpgradeSegments == 0 &&
+			d.LeafPackGenerations == 0 && d.LeafGCGenerations == 0 &&
+			d.ZeroByteValueLogFiles == 0 && !d.IndexVacuumRequired
+		if !d.Empty() && !onlyPendingVlogGC {
 			t.Fatalf("expected RemainingDebt.Empty() after compaction, got %+v", stats.RemainingDebt)
 		}
 		if reductionPct < 40.0 {
@@ -239,7 +248,7 @@ func TestControlStore_CompactIfNeeded_5000WriteChurn(t *testing.T) {
 		t.Fatalf("expected second CompactIfNeeded not to defer, got %+v", stats2)
 	}
 	if stats2.Compacted {
-		if stats2.BeforeDebt.ValueLogRewriteSegments == 0 || stats2.AfterBytes >= stats2.BeforeBytes {
+		if (stats2.BeforeDebt.ValueLogRewriteSegments == 0 && stats2.BeforeDebt.ValueLogGCSegments == 0) || stats2.AfterBytes >= stats2.BeforeBytes {
 			t.Fatalf("expected second CompactIfNeeded to be a no-op (Compacted=false, Deferred=false), got %+v", stats2)
 		}
 		t.Logf("second CompactIfNeeded reclaimed newly sealed value-log segment: before=%d B after=%d B reclaimed=%d B",
