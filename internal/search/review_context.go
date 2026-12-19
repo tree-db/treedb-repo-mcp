@@ -636,6 +636,7 @@ func (e *Engine) reviewContextWithOverlay(
 		switch ent.status {
 		case "A":
 			if headEligible[i] && !headParsed[i] {
+				pkgEdgesPartial = true
 				resp.Notes = append(resp.Notes, fmt.Sprintf("incomplete AST analysis for %s (%s); symbol diff skipped", ent.path, headSkipReason[i]))
 				if evInput != nil {
 					evInput.partialReasons = append(evInput.partialReasons, classifyASTSkipReason(ent.path, headSkipReason[i]))
@@ -644,6 +645,7 @@ func (e *Engine) reviewContextWithOverlay(
 			}
 		case "D":
 			if baseEligible[i] && !baseParsed[i] {
+				pkgEdgesPartial = true
 				resp.Notes = append(resp.Notes, fmt.Sprintf("incomplete AST analysis for %s (%s); symbol diff skipped", ent.path, baseSkipReason[i]))
 				if evInput != nil {
 					evInput.partialReasons = append(evInput.partialReasons, classifyASTSkipReason(ent.path, baseSkipReason[i]))
@@ -654,6 +656,7 @@ func (e *Engine) reviewContextWithOverlay(
 			baseMissing := baseEligible[i] && !baseParsed[i]
 			headMissing := headEligible[i] && !headParsed[i]
 			if baseMissing || headMissing {
+				pkgEdgesPartial = true
 				var reasons []string
 				if baseMissing && baseSkipReason[i] != "" {
 					reasons = append(reasons, baseSkipReason[i])
