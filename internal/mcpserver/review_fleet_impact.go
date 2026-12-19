@@ -1,13 +1,16 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"sort"
@@ -22,13 +25,16 @@ import (
 )
 
 const (
-	maxFleetImpactSymbols  = 10
-	maxFleetImpactHits     = 25
-	maxFleetImpactWorkers  = 8
-	fleetImpactTimeout     = 45 * time.Millisecond
-	maxConsumerGoFileBytes = 512 << 10 // 512 KiB per consumer Go file parsed for receiver resolution
-	maxConsumerPkgEntries  = 256       // max directory entries scanned per consumer Go package
-	maxConsumerPkgFiles    = 64        // max sibling Go files parsed per consumer Go package
+	maxFleetImpactSymbols     = 10
+	maxFleetImpactHits        = 25
+	maxFleetImpactWorkers     = 8
+	fleetImpactTimeout        = 45 * time.Millisecond
+	maxConsumerGoFileBytes    = 512 << 10 // 512 KiB per consumer Go file parsed for receiver resolution
+	maxConsumerPkgEntries     = 256       // max directory entries scanned per consumer Go package
+	maxConsumerPkgFiles       = 64        // max sibling Go files parsed per consumer Go package
+	maxProviderPkgClauseBytes = 64 << 10  // 64 KiB prefix read for provider package clause
+	maxProviderGoModBytes     = 1 << 20   // 1 MiB cap when reading provider go.mod
+	maxProviderGitListBytes   = 256 << 10 // 256 KiB cap when listing provider package files from git
 )
 
 // FleetCallerHit describes one downstream call site in a sibling registered repo
@@ -84,6 +90,7 @@ type fleetTargetSymbol struct {
 	query            string
 	priority         int
 	signatureChanged bool
+	changeKind       string
 	path             string
 	name             string
 	kind             string
@@ -124,6 +131,7 @@ func selectFleetImpactSymbols(changed []search.ChangedSymbolDelta, limit int) ([
 			query:            q,
 			priority:         fleetSymbolPriority(s),
 			signatureChanged: s.SignatureChanged,
+			changeKind:       s.ChangeKind,
 			path:             s.Path,
 			name:             s.Name,
 			kind:             s.Kind,
@@ -173,6 +181,7 @@ func computeFleetImpact(
 	targets []RepoTarget,
 	selfRepo string,
 	changed []search.ChangedSymbolDelta,
+	snapshot *search.ReviewSnapshot,
 ) *FleetImpactSummary {
 	if len(targets) == 0 || len(changed) == 0 {
 		return nil
@@ -219,32 +228,37 @@ func computeFleetImpact(
 	qCtx, cancel := context.WithTimeout(ctx, fleetImpactTimeout)
 	defer cancel()
 
-	prov := fleetProviderIdentity{
-		selfRepo:      selfNorm,
-		repoBase:      path.Base(selfNorm),
-		pkgImportPath: make(map[string]string, len(symbols)),
-		declaredPkg:   make(map[string]string, len(symbols)),
+	// Prepare provider identity inside the 45ms deadline context so large
+	// provider files or git metadata lookups cannot stall before fan-out.
+	provReady := make(chan fleetProviderIdentity, 1)
+	go func() {
+		defer close(provReady)
+		provReady <- buildFleetProviderIdentity(qCtx, selfTarget, selfNorm, symbols, snapshot)
+	}()
+	var prov fleetProviderIdentity
+	select {
+	case p := <-provReady:
+		prov = p
+	case <-qCtx.Done():
+		notes := make([]string, len(siblings))
+		for i, t := range siblings {
+			notes[i] = fleetSkipNote(t.Name, qCtx.Err())
+		}
+		sort.Strings(notes)
+		return &FleetImpactSummary{
+			Notes:     notes,
+			Truncated: symbolsTruncated,
+		}
 	}
-	if selfTarget != nil && selfTarget.Engine != nil && selfTarget.Engine.Store() != nil {
-		repoDir := strings.TrimSpace(selfTarget.Engine.Store().Config().RepoDir)
-		if repoDir != "" {
-			var root *os.Root
-			var modCache map[string]goModLookupResult
-			if r, rErr := os.OpenRoot(repoDir); rErr == nil {
-				root = r
-				modCache = make(map[string]goModLookupResult, len(symbols)*2)
-				defer func() { _ = root.Close() }()
-			}
-			for _, sym := range symbols {
-				relDir := path.Dir(strings.TrimPrefix(strings.ReplaceAll(sym.path, "\\", "/"), "./"))
-				if _, ok := prov.declaredPkg[relDir]; ok {
-					continue
-				}
-				if root != nil {
-					prov.pkgImportPath[relDir] = resolveGoPackageImportPath(root, relDir, modCache)
-				}
-				prov.declaredPkg[relDir] = readGoPackageClauseName(filepath.Join(repoDir, filepath.FromSlash(relDir)))
-			}
+	if qCtx.Err() != nil {
+		notes := make([]string, len(siblings))
+		for i, t := range siblings {
+			notes[i] = fleetSkipNote(t.Name, qCtx.Err())
+		}
+		sort.Strings(notes)
+		return &FleetImpactSummary{
+			Notes:     notes,
+			Truncated: symbolsTruncated,
 		}
 	}
 
@@ -443,11 +457,13 @@ func computeFleetImpact(
 }
 
 type fleetProviderIdentity struct {
-	selfRepo      string
-	repoBase      string
-	modulePath    string
-	pkgImportPath map[string]string
-	declaredPkg   map[string]string
+	selfRepo          string
+	repoBase          string
+	modulePath        string
+	pkgImportPath     map[string]string
+	declaredPkg       map[string]string
+	basePkgImportPath map[string]string
+	baseDeclaredPkg   map[string]string
 }
 
 func (p fleetProviderIdentity) expectedImportPath(relDir string) string {
@@ -463,6 +479,131 @@ func (p fleetProviderIdentity) expectedImportPath(relDir string) string {
 		return p.modulePath
 	}
 	return p.modulePath + "/" + relDir
+}
+
+func (p fleetProviderIdentity) expectedImportPathFor(relDir string, useBase bool) string {
+	if useBase && p.basePkgImportPath != nil {
+		if imp, ok := p.basePkgImportPath[relDir]; ok {
+			return imp
+		}
+	}
+	return p.expectedImportPath(relDir)
+}
+
+func (p fleetProviderIdentity) declaredPkgFor(relDir string, useBase bool) string {
+	if useBase && p.baseDeclaredPkg != nil {
+		if pkg, ok := p.baseDeclaredPkg[relDir]; ok {
+			return pkg
+		}
+	}
+	return p.declaredPkg[relDir]
+}
+
+func buildFleetProviderIdentity(
+	ctx context.Context,
+	selfTarget *RepoTarget,
+	selfNorm string,
+	symbols []fleetTargetSymbol,
+	snapshot *search.ReviewSnapshot,
+) fleetProviderIdentity {
+	prov := fleetProviderIdentity{
+		selfRepo:          selfNorm,
+		repoBase:          path.Base(selfNorm),
+		pkgImportPath:     make(map[string]string, len(symbols)),
+		declaredPkg:       make(map[string]string, len(symbols)),
+		basePkgImportPath: make(map[string]string, len(symbols)),
+		baseDeclaredPkg:   make(map[string]string, len(symbols)),
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return prov
+	}
+	if selfTarget == nil || selfTarget.Engine == nil || selfTarget.Engine.Store() == nil {
+		return prov
+	}
+	repoDir := strings.TrimSpace(selfTarget.Engine.Store().Config().RepoDir)
+	if repoDir == "" {
+		return prov
+	}
+
+	var baseSHA, headSHA string
+	if snapshot != nil {
+		if s := strings.TrimSpace(snapshot.BaseCommit); isSafeFleetGitRef(s) {
+			baseSHA = s
+		}
+		if s := strings.TrimSpace(snapshot.VerifiedCommit); isSafeFleetGitRef(s) {
+			headSHA = s
+		}
+	}
+
+	var root *os.Root
+	var modCache map[string]goModLookupResult
+	if r, rErr := os.OpenRoot(repoDir); rErr == nil {
+		root = r
+		modCache = make(map[string]goModLookupResult, len(symbols)*2)
+		defer func() { _ = root.Close() }()
+	}
+
+	gitModCache := make(map[gitModCacheKey]goModLookupResult, len(symbols)*2)
+	commitAvail := make(map[string]bool, 2)
+
+	for _, sym := range symbols {
+		if ctx != nil && ctx.Err() != nil {
+			return prov
+		}
+		relDir := normalizeFleetRelDir(sym.path)
+		useBase := sym.changeKind == "removed"
+		var impMap, pkgMap map[string]string
+		var rev string
+		if useBase {
+			impMap = prov.basePkgImportPath
+			pkgMap = prov.baseDeclaredPkg
+			rev = baseSHA
+		} else {
+			impMap = prov.pkgImportPath
+			pkgMap = prov.declaredPkg
+			rev = headSHA
+		}
+		if _, ok := pkgMap[relDir]; ok {
+			continue
+		}
+
+		var resolvedImp, resolvedPkg string
+		var gotImpFromGit, gotPkgFromGit bool
+		if rev != "" {
+			if avail, checked := commitAvail[rev]; !checked || avail {
+				imp, ok := resolveGoPackageImportPathFromGit(ctx, repoDir, rev, relDir, gitModCache, commitAvail)
+				if ok {
+					resolvedImp = imp
+					gotImpFromGit = true
+				}
+				if ctx != nil && ctx.Err() != nil {
+					return prov
+				}
+				if avail, checked := commitAvail[rev]; !checked || avail {
+					pkg, pOK := readGoPackageClauseNameFromGit(ctx, repoDir, rev, relDir)
+					if pOK {
+						resolvedPkg = pkg
+						gotPkgFromGit = true
+					}
+					if !pOK {
+						commitAvail[rev] = false
+					}
+				}
+			}
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return prov
+		}
+		if !gotImpFromGit && root != nil {
+			resolvedImp = resolveGoPackageImportPath(root, relDir, modCache)
+		}
+		if !gotPkgFromGit && root != nil {
+			resolvedPkg = readGoPackageClauseNameFromRoot(ctx, root, relDir)
+		}
+		impMap[relDir] = resolvedImp
+		pkgMap[relDir] = resolvedPkg
+	}
+	return prov
 }
 
 type fleetEdgeMatch int
@@ -768,11 +909,316 @@ func readGoModulePathFromRoot(root *os.Root, relDir string) (string, bool) {
 	if err != nil || !info.Mode().IsRegular() {
 		return "", false
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(f, maxProviderGoModBytes))
 	if err != nil {
 		return "", true
 	}
 	return parseGoModulePath(raw), true
+}
+
+type gitModCacheKey struct {
+	commitSHA string
+	dir       string
+}
+
+func normalizeFleetRelDir(symPath string) string {
+	norm := path.Dir(strings.TrimPrefix(strings.ReplaceAll(symPath, "\\", "/"), "./"))
+	norm = path.Clean(norm)
+	norm = strings.TrimPrefix(norm, "./")
+	if norm == "" || norm == "/" {
+		return "."
+	}
+	return norm
+}
+
+func isSafeFleetGitRef(ref string) bool {
+	if ref == "" || strings.HasPrefix(ref, "-") || strings.ContainsRune(ref, ':') {
+		return false
+	}
+	for i := 0; i < len(ref); i++ {
+		c := ref[i]
+		if c <= 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func scrubbedFleetGitEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 {
+			continue
+		}
+		switch strings.ToUpper(kv[:eq]) {
+		case "GIT_DIR",
+			"GIT_WORK_TREE",
+			"GIT_INDEX_FILE",
+			"GIT_OBJECT_DIRECTORY",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_COMMON_DIR",
+			"GIT_SUPER_PREFIX",
+			"GIT_PREFIX",
+			"GIT_NAMESPACE",
+			"GIT_CONFIG",
+			"GIT_CONFIG_PARAMETERS",
+			"GIT_CONFIG_COUNT",
+			"GIT_TERMINAL_PROMPT":
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "GIT_TERMINAL_PROMPT=0")
+	return out
+}
+
+func readGitBlobPrefixScrubbed(ctx context.Context, repoDir, commitSHA, relPath string, maxBytes int64) (data []byte, found bool, err error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	if !isSafeFleetGitRef(commitSHA) || maxBytes <= 0 {
+		return nil, false, errors.New("invalid git ref or size limit")
+	}
+	norm := path.Clean(strings.ReplaceAll(relPath, "\\", "/"))
+	norm = strings.TrimPrefix(norm, "./")
+	if norm == "" || norm == "." || strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "..") {
+		return nil, false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "git", "--no-replace-objects", "-C", repoDir, "show", commitSHA+":./"+norm)
+	cmd.Env = scrubbedFleetGitEnv()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, false, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, false, err
+	}
+	buf, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes+1))
+	truncated := int64(len(buf)) > maxBytes
+	if truncated {
+		buf = buf[:maxBytes]
+		cancel()
+		_ = stdout.Close()
+	}
+	waitErr := cmd.Wait()
+	if truncated {
+		return buf, true, nil
+	}
+	if waitErr != nil {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		msg := strings.TrimSpace(stderr.String())
+		if strings.Contains(msg, "does not exist in") || strings.Contains(msg, "exists on disk, but not in") {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("%w: %s", waitErr, msg)
+	}
+	if readErr != nil {
+		return nil, false, readErr
+	}
+	return buf, true, nil
+}
+
+func gitCommitExistsScrubbed(ctx context.Context, repoDir, commitSHA string) bool {
+	if (ctx != nil && ctx.Err() != nil) || !isSafeFleetGitRef(commitSHA) {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmd := exec.CommandContext(ctx, "git", "--no-replace-objects", "-C", repoDir, "cat-file", "-e", commitSHA+"^{commit}")
+	cmd.Env = scrubbedFleetGitEnv()
+	return cmd.Run() == nil
+}
+
+func resolveGoPackageImportPathFromGit(
+	ctx context.Context,
+	repoDir, commitSHA, relDir string,
+	cache map[gitModCacheKey]goModLookupResult,
+	commitAvail map[string]bool,
+) (string, bool) {
+	if repoDir == "" || !isSafeFleetGitRef(commitSHA) || (ctx != nil && ctx.Err() != nil) {
+		return "", false
+	}
+	norm := path.Clean(strings.ReplaceAll(relDir, "\\", "/"))
+	norm = strings.TrimPrefix(norm, "./")
+	if norm == "" || norm == "/" {
+		norm = "."
+	}
+	if strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "..") {
+		return "", true
+	}
+	cur := norm
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return "", false
+		}
+		key := gitModCacheKey{commitSHA: commitSHA, dir: cur}
+		res, ok := cache[key]
+		if !ok {
+			goModRel := "go.mod"
+			if cur != "." {
+				goModRel = cur + "/go.mod"
+			}
+			raw, found, err := readGitBlobPrefixScrubbed(ctx, repoDir, commitSHA, goModRel, maxProviderGoModBytes)
+			if err != nil {
+				if commitAvail != nil && (ctx == nil || ctx.Err() == nil) {
+					commitAvail[commitSHA] = false
+				}
+				return "", false
+			}
+			var mod string
+			if found {
+				mod = parseGoModulePath(raw)
+			}
+			res = goModLookupResult{modulePath: mod, found: found}
+			if cache != nil {
+				cache[key] = res
+			}
+		}
+		if res.found {
+			if commitAvail != nil {
+				commitAvail[commitSHA] = true
+			}
+			if res.modulePath == "" {
+				return "", true
+			}
+			if cur == "." {
+				if norm == "." {
+					return res.modulePath, true
+				}
+				return res.modulePath + "/" + norm, true
+			}
+			if norm == cur {
+				return res.modulePath, true
+			}
+			sub := strings.TrimPrefix(norm, cur+"/")
+			if sub == "" || sub == "." {
+				return res.modulePath, true
+			}
+			return res.modulePath + "/" + sub, true
+		}
+		if cur == "." {
+			if commitAvail != nil {
+				avail, checked := commitAvail[commitSHA]
+				if !checked {
+					avail = gitCommitExistsScrubbed(ctx, repoDir, commitSHA)
+					commitAvail[commitSHA] = avail
+				}
+				if !avail {
+					return "", false
+				}
+			}
+			return "", true
+		}
+		parent := path.Dir(cur)
+		if parent == cur || parent == "" || parent == "/" || strings.HasPrefix(parent, "..") {
+			return "", true
+		}
+		cur = parent
+	}
+}
+
+func readGoPackageClauseNameFromGit(ctx context.Context, repoDir, commitSHA, relDir string) (string, bool) {
+	if repoDir == "" || !isSafeFleetGitRef(commitSHA) || (ctx != nil && ctx.Err() != nil) {
+		return "", false
+	}
+	norm := path.Clean(strings.ReplaceAll(relDir, "\\", "/"))
+	norm = strings.TrimPrefix(norm, "./")
+	if norm == "" || norm == "/" {
+		norm = "."
+	}
+	if strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "..") {
+		return "", true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dirSpec := "./"
+	if norm != "." {
+		dirSpec = "./" + norm + "/"
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "git", "--no-replace-objects", "-C", repoDir, "ls-tree", "-z", commitSHA, "--", dirSpec)
+	cmd.Env = scrubbedFleetGitEnv()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", false
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return "", false
+	}
+	raw, _ := io.ReadAll(io.LimitReader(stdout, maxProviderGitListBytes+1))
+	truncated := int64(len(raw)) > maxProviderGitListBytes
+	if truncated {
+		raw = raw[:maxProviderGitListBytes]
+		cancel()
+		_ = stdout.Close()
+	}
+	waitErr := cmd.Wait()
+	if waitErr != nil && !truncated {
+		return "", false
+	}
+	if len(raw) == 0 {
+		return "", true
+	}
+
+	fset := token.NewFileSet()
+	seen := 0
+	for _, rec := range bytes.Split(raw, []byte{0}) {
+		if ctx.Err() != nil {
+			return "", false
+		}
+		if len(rec) == 0 {
+			continue
+		}
+		seen++
+		if seen > maxConsumerPkgEntries {
+			break
+		}
+		tab := bytes.IndexByte(rec, '\t')
+		if tab <= 0 || tab+1 >= len(rec) {
+			continue
+		}
+		meta := strings.Fields(string(rec[:tab]))
+		if len(meta) < 2 || meta[1] != "blob" || meta[0] == "120000" {
+			continue
+		}
+		base := path.Base(string(rec[tab+1:]))
+		if !strings.HasSuffix(base, ".go") || strings.HasSuffix(base, "_test.go") {
+			continue
+		}
+		childRel := base
+		if norm != "." {
+			childRel = norm + "/" + base
+		}
+		src, found, rErr := readGitBlobPrefixScrubbed(ctx, repoDir, commitSHA, childRel, maxProviderPkgClauseBytes)
+		if rErr != nil {
+			return "", false
+		}
+		if !found || len(src) == 0 {
+			continue
+		}
+		if f, pErr := parser.ParseFile(fset, childRel, src, parser.PackageClauseOnly); pErr == nil && f != nil && f.Name != nil {
+			if pkg := strings.TrimSpace(f.Name.Name); pkg != "" && pkg != "main" {
+				return pkg, true
+			}
+		}
+	}
+	return "", true
 }
 
 func resolveGoPackageImportPath(root *os.Root, relDir string, cache map[string]goModLookupResult) string {
@@ -827,27 +1273,85 @@ func resolveGoPackageImportPath(root *os.Root, relDir string, cache map[string]g
 	}
 }
 
-func readGoPackageClauseName(absDir string) string {
-	entries, err := os.ReadDir(absDir)
+func readGoPackageClauseNameFromRoot(ctx context.Context, root *os.Root, relDir string) string {
+	if root == nil || (ctx != nil && ctx.Err() != nil) {
+		return ""
+	}
+	norm := path.Clean(strings.ReplaceAll(relDir, "\\", "/"))
+	norm = strings.TrimPrefix(norm, "./")
+	if norm == "" || norm == "/" {
+		norm = "."
+	}
+	if strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "..") {
+		return ""
+	}
+	dirFile, err := root.Open(filepath.FromSlash(norm))
 	if err != nil {
 		return ""
 	}
+	defer func() { _ = dirFile.Close() }()
+
 	fset := token.NewFileSet()
-	for _, ent := range entries {
-		if ent.IsDir() {
-			continue
+	seenEntries := 0
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return ""
 		}
-		name := ent.Name()
-		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		if f, pErr := parser.ParseFile(fset, filepath.Join(absDir, name), nil, parser.PackageClauseOnly); pErr == nil && f != nil && f.Name != nil {
-			if pkg := strings.TrimSpace(f.Name.Name); pkg != "" && pkg != "main" {
-				return pkg
+		entries, rErr := dirFile.ReadDir(64)
+		for _, ent := range entries {
+			if ctx != nil && ctx.Err() != nil {
+				return ""
 			}
+			seenEntries++
+			if seenEntries > maxConsumerPkgEntries {
+				return ""
+			}
+			if ent.IsDir() {
+				continue
+			}
+			name := ent.Name()
+			if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			childRel := name
+			if norm != "." {
+				childRel = norm + "/" + name
+			}
+			src, ok := readBoundedFilePrefixFromRoot(root, childRel, maxProviderPkgClauseBytes)
+			if !ok || len(src) == 0 {
+				continue
+			}
+			if f, pErr := parser.ParseFile(fset, childRel, src, parser.PackageClauseOnly); pErr == nil && f != nil && f.Name != nil {
+				if pkg := strings.TrimSpace(f.Name.Name); pkg != "" && pkg != "main" {
+					return pkg
+				}
+			}
+		}
+		if rErr != nil {
+			break
 		}
 	}
 	return ""
+}
+
+func readBoundedFilePrefixFromRoot(root *os.Root, relPath string, maxBytes int64) ([]byte, bool) {
+	if root == nil || maxBytes <= 0 {
+		return nil, false
+	}
+	f, err := root.Open(filepath.FromSlash(relPath))
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	src, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return nil, false
+	}
+	return src, true
 }
 
 func parseGoConsumerFile(root *os.Root, relPath string) *parsedGoConsumerFile {
@@ -1054,12 +1558,12 @@ func isAllDigits(s string) bool {
 	return true
 }
 
-func matchProviderImportPath(impPath string, prov fleetProviderIdentity, relDir string) bool {
-	expectedImp := prov.expectedImportPath(relDir)
+func matchProviderImportPath(impPath string, prov fleetProviderIdentity, relDir string, useBase bool) bool {
+	expectedImp := prov.expectedImportPathFor(relDir, useBase)
 	if expectedImp != "" {
 		return impPath == expectedImp
 	}
-	declaredPkg := prov.declaredPkg[relDir]
+	declaredPkg := prov.declaredPkgFor(relDir, useBase)
 	dirBase := ""
 	if d := path.Base(relDir); d != "" && d != "." && d != "/" {
 		dirBase = d
@@ -1092,13 +1596,14 @@ func matchProviderImportPath(impPath string, prov fleetProviderIdentity, relDir 
 }
 
 func matchProviderImports(cf *parsedGoConsumerFile, prov fleetProviderIdentity, relDir string, sym fleetTargetSymbol) (localNames map[string]struct{}, hasDotImport bool) {
-	declaredPkg := prov.declaredPkg[relDir]
+	useBase := sym.changeKind == "removed"
+	declaredPkg := prov.declaredPkgFor(relDir, useBase)
 
 	for _, imp := range cf.imports {
 		if imp.alias == "_" {
 			continue
 		}
-		if !matchProviderImportPath(imp.path, prov, relDir) {
+		if !matchProviderImportPath(imp.path, prov, relDir, useBase) {
 			continue
 		}
 		if imp.alias == "." {
@@ -1122,12 +1627,12 @@ func matchProviderImports(cf *parsedGoConsumerFile, prov fleetProviderIdentity, 
 	return localNames, hasDotImport
 }
 
-func hasOtherDotImport(cf *parsedGoConsumerFile, prov fleetProviderIdentity, relDir string) bool {
+func hasOtherDotImport(cf *parsedGoConsumerFile, prov fleetProviderIdentity, relDir string, useBase bool) bool {
 	for _, imp := range cf.imports {
 		if imp.alias != "." {
 			continue
 		}
-		if !matchProviderImportPath(imp.path, prov, relDir) {
+		if !matchProviderImportPath(imp.path, prov, relDir, useBase) {
 			return true
 		}
 	}
@@ -1427,8 +1932,9 @@ func classifyFleetEdge(
 		qualified = true
 	}
 
-	relDir := path.Dir(strings.TrimPrefix(strings.ReplaceAll(sym.path, "\\", "/"), "./"))
-	declaredPkg := prov.declaredPkg[relDir]
+	relDir := normalizeFleetRelDir(sym.path)
+	useBase := sym.changeKind == "removed"
+	declaredPkg := prov.declaredPkgFor(relDir, useBase)
 	isGo := strings.EqualFold(edge.Lang, "go") || strings.HasSuffix(strings.ToLower(edge.Path), ".go")
 
 	recvType := ""
@@ -1502,7 +2008,7 @@ func classifyFleetEdge(
 		if isGoLocalSymbolShadowed(cf, pkg, edge, q) {
 			return fleetEdgeNoMatch
 		}
-		if hasOtherDotImport(cf, prov, relDir) {
+		if hasOtherDotImport(cf, prov, relDir, useBase) {
 			return fleetEdgeUnresolvedReceiver
 		}
 		return fleetEdgeVerified

@@ -2794,7 +2794,7 @@ func (s *Server) handleReviewContext(ctx context.Context, args jsoncodec.RawMess
 		return reviewPageResult(res, params)
 	}
 	if s.multiMode && includeFleetImpact {
-		if fleetImpact := computeFleetImpact(ctx, s.allTargets(), target.Name, res.ChangedSymbols); fleetImpact != nil {
+		if fleetImpact := computeFleetImpact(ctx, s.allTargets(), target.Name, res.ChangedSymbols, res.Snapshot); fleetImpact != nil {
 			return jsonToolResult(reviewContextWithFleetResponse{
 				ReviewContextResponse: res,
 				FleetImpact:           fleetImpact,

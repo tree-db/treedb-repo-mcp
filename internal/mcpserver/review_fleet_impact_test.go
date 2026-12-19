@@ -342,7 +342,7 @@ func TestHandleReviewContext_FleetImpactCapsAndPriority(t *testing.T) {
 		{Name: "snissn/unavailable"},
 	}
 	start := time.Now()
-	summary := computeFleetImpact(context.Background(), targets, "snissn/provider", changed)
+	summary := computeFleetImpact(context.Background(), targets, "snissn/provider", changed, nil)
 	elapsed := time.Since(start)
 	t.Logf("computeFleetImpact elapsed: %v", elapsed)
 	if summary == nil {
@@ -366,7 +366,7 @@ func TestHandleReviewContext_FleetImpactCapsAndPriority(t *testing.T) {
 	// Verify canceled context returns cleanly without failing or hanging.
 	cCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	cancelled := computeFleetImpact(cCtx, targets, "snissn/provider", changed)
+	cancelled := computeFleetImpact(cCtx, targets, "snissn/provider", changed, nil)
 	if cancelled != nil && len(cancelled.Hits) > 0 {
 		t.Fatalf("expected no hits with canceled context, got %+v", cancelled)
 	}
@@ -2809,5 +2809,285 @@ func UseMyIntPlain(m MyIntPlain) error {
 		if h, ok := byCaller[forbidden]; ok {
 			t.Fatalf("unexpected caller %s leaked into fleet_impact hits: %+v", forbidden, h)
 		}
+	}
+}
+
+func TestHandleReviewContext_FleetImpactDeletedNestedModule(t *testing.T) {
+	tmp := t.TempDir()
+
+	repoProvider := filepath.Join(tmp, "provider")
+	if err := os.MkdirAll(repoProvider, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, repoProvider, "init", "-b", "main")
+	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/root\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "root.go", "package root\n\nfunc RootHelper() {}\n")
+	fleetWriteFile(t, repoProvider, "libs/client/go.mod", "module example.com/client\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "libs/client/client.go", `package client
+
+func Fetch() string { return "ok" }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "base with nested module")
+	baseSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	// Commit 2 modifies Fetch while nested module still exists (tests VerifiedCommit
+	// consistency after working tree later deletes the nested module).
+	fleetWriteFile(t, repoProvider, "libs/client/client.go", `package client
+
+func Fetch(id string) string { return id }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "modify nested module")
+	modSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	// Commit 3 deletes the nested module completely from the working tree.
+	fleetRunGit(t, repoProvider, "rm", "-r", "libs/client")
+	fleetRunGit(t, repoProvider, "commit", "-m", "delete nested module")
+	delSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	// Consumer importing the true nested module path example.com/client.
+	repoConsumer := filepath.Join(tmp, "consumer")
+	fleetWriteFile(t, repoConsumer, "go.mod", "module example.com/consumer\n\ngo 1.24\n")
+	fleetWriteFile(t, repoConsumer, "use.go", `package consumer
+
+import "example.com/client"
+
+func Run() string {
+	return client.Fetch()
+}
+`)
+
+	// Unrelated repo importing example.com/root/libs/client must NOT match.
+	repoWrong := filepath.Join(tmp, "wrongmod")
+	fleetWriteFile(t, repoWrong, "go.mod", "module example.com/wrongmod\n\ngo 1.24\n")
+	fleetWriteFile(t, repoWrong, "wrong.go", `package wrongmod
+
+import "example.com/root/libs/client"
+
+func RunWrong() string {
+	return client.Fetch()
+}
+`)
+
+	stProvider := fleetOpenAndSync(t, repoProvider)
+	stConsumer := fleetOpenAndSync(t, repoConsumer)
+	stWrong := fleetOpenAndSync(t, repoWrong)
+
+	multiSrv, err := NewMulti([]RepoTarget{
+		{Name: "snissn/provider", Store: stProvider},
+		{Name: "snissn/consumer", Store: stConsumer},
+		{Name: "snissn/wrongmod", Store: stWrong},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+
+	// 1. Deleted nested module (modSHA -> delSHA): removed Fetch must resolve from baseSHA (modSHA).
+	txt, isErr := callToolJSON(t, multiSrv, "review_context", map[string]any{
+		"repo":     "snissn/provider",
+		"base_ref": modSHA,
+		"ref":      delSHA,
+	})
+	if isErr {
+		t.Fatalf("review_context delete nested module failed: %s", txt)
+	}
+	var got struct {
+		FleetImpact *FleetImpactSummary `json:"fleet_impact"`
+	}
+	if err := json.Unmarshal([]byte(txt), &got); err != nil {
+		t.Fatalf("unmarshal: %v\nraw=%s", err, txt)
+	}
+	if got.FleetImpact == nil {
+		t.Fatalf("expected fleet_impact for deleted nested module, got: %s", txt)
+	}
+	var foundConsumer bool
+	for _, h := range got.FleetImpact.Hits {
+		if h.Repo == "snissn/wrongmod" {
+			t.Fatalf("wrong module consumer leaked into fleet_impact hits: %+v", got.FleetImpact.Hits)
+		}
+		if h.Repo == "snissn/consumer" && h.Path == "use.go" && h.CallerName == "Run" && h.TargetSymbol == "Fetch" {
+			foundConsumer = true
+		}
+	}
+	if !foundConsumer {
+		t.Fatalf("expected consumer importing example.com/client to match removed Fetch, got: %+v", got.FleetImpact)
+	}
+
+	// 2. Historical modification (baseSHA -> modSHA) reviewed while working tree is at delSHA:
+	// VerifiedCommit must resolve libs/client as example.com/client instead of falling back to root.
+	txtMod, isErr := callToolJSON(t, multiSrv, "review_context", map[string]any{
+		"repo":     "snissn/provider",
+		"base_ref": baseSHA,
+		"ref":      modSHA,
+	})
+	if isErr {
+		t.Fatalf("review_context historical mod failed: %s", txtMod)
+	}
+	var gotMod struct {
+		FleetImpact *FleetImpactSummary `json:"fleet_impact"`
+	}
+	if err := json.Unmarshal([]byte(txtMod), &gotMod); err != nil {
+		t.Fatalf("unmarshal mod: %v\nraw=%s", err, txtMod)
+	}
+	if gotMod.FleetImpact == nil {
+		t.Fatalf("expected fleet_impact for historical nested module mod, got: %s", txtMod)
+	}
+	var foundModConsumer bool
+	for _, h := range gotMod.FleetImpact.Hits {
+		if h.Repo == "snissn/wrongmod" {
+			t.Fatalf("wrong module consumer leaked into historical mod hits: %+v", gotMod.FleetImpact.Hits)
+		}
+		if h.Repo == "snissn/consumer" && h.Path == "use.go" && h.CallerName == "Run" && h.TargetSymbol == "Fetch" {
+			foundModConsumer = true
+		}
+	}
+	if !foundModConsumer {
+		t.Fatalf("expected consumer importing example.com/client to match modified Fetch at VerifiedCommit, got: %+v", gotMod.FleetImpact)
+	}
+
+	// 3. Fallback to working tree when BaseCommit is empty or unavailable.
+	targets := []RepoTarget{
+		{Name: "snissn/provider", Store: stProvider, Engine: search.NewEngine(stProvider)},
+		{Name: "snissn/consumer", Store: stConsumer, Engine: search.NewEngine(stConsumer)},
+		{Name: "snissn/wrongmod", Store: stWrong, Engine: search.NewEngine(stWrong)},
+	}
+	changedRemoved := []search.ChangedSymbolDelta{{
+		Name:        "Fetch",
+		Kind:        "function",
+		Lang:        "go",
+		Path:        "libs/client/client.go",
+		ChangeKind:  "removed",
+		IsPublicAPI: true,
+	}}
+	// Empty BaseCommit falls back cleanly to working tree (root module example.com/root/libs/client).
+	provEmpty := buildFleetProviderIdentity(context.Background(), &targets[0], "snissn/provider", []fleetTargetSymbol{{
+		query:      "Fetch",
+		changeKind: "removed",
+		path:       "libs/client/client.go",
+		name:       "Fetch",
+		kind:       "function",
+	}}, &search.ReviewSnapshot{})
+	if gotImp := provEmpty.expectedImportPathFor("libs/client", true); gotImp != "example.com/root/libs/client" {
+		t.Fatalf("empty BaseCommit fallback = %q, want example.com/root/libs/client", gotImp)
+	}
+	// Unavailable full-hex BaseCommit falls back cleanly to working tree.
+	provBadSHA := buildFleetProviderIdentity(context.Background(), &targets[0], "snissn/provider", []fleetTargetSymbol{{
+		query:      "Fetch",
+		changeKind: "removed",
+		path:       "libs/client/client.go",
+		name:       "Fetch",
+		kind:       "function",
+	}}, &search.ReviewSnapshot{
+		BaseCommit: "0000000000000000000000000000000000000000",
+	})
+	if gotImp := provBadSHA.expectedImportPathFor("libs/client", true); gotImp != "example.com/root/libs/client" {
+		t.Fatalf("unavailable BaseCommit fallback = %q, want example.com/root/libs/client", gotImp)
+	}
+	// Valid BaseCommit via direct computeFleetImpact matches snissn/consumer only.
+	direct := computeFleetImpact(context.Background(), targets, "snissn/provider", changedRemoved, &search.ReviewSnapshot{
+		BaseCommit:     modSHA,
+		VerifiedCommit: delSHA,
+	})
+	if direct == nil || len(direct.Hits) != 1 || direct.Hits[0].Repo != "snissn/consumer" {
+		t.Fatalf("expected direct computeFleetImpact to match only snissn/consumer, got: %+v", direct)
+	}
+}
+
+func TestFleetImpactProviderPackageClauseBoundedAndDeadline(t *testing.T) {
+	tmp := t.TempDir()
+
+	// Create a valid 128 MiB sparse generated Go file with package clause at the top.
+	bigPath := filepath.Join(tmp, "pkg", "a_generated.go")
+	if err := os.MkdirAll(filepath.Dir(bigPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(bigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := []byte("package gen\n\nvar Data = []byte{\n")
+	if _, err := f.Write(header); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	const hugeSize = 128 << 20
+	if err := f.Truncate(hugeSize); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := os.OpenRoot(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	// Verify prefix read is strictly bounded to maxProviderPkgClauseBytes.
+	prefix, ok := readBoundedFilePrefixFromRoot(root, "pkg/a_generated.go", maxProviderPkgClauseBytes)
+	if !ok {
+		t.Fatalf("expected readBoundedFilePrefixFromRoot to succeed")
+	}
+	if len(prefix) != maxProviderPkgClauseBytes {
+		t.Fatalf("expected bounded prefix len=%d, got %d", maxProviderPkgClauseBytes, len(prefix))
+	}
+
+	// Verify package clause parsing reads bounded prefix and completes well under 45ms.
+	start := time.Now()
+	pkgName := readGoPackageClauseNameFromRoot(context.Background(), root, "pkg")
+	elapsed := time.Since(start)
+	t.Logf("readGoPackageClauseNameFromRoot(128MiB sparse) elapsed: %v", elapsed)
+	if pkgName != "gen" {
+		t.Fatalf("expected package name gen, got %q", pkgName)
+	}
+	if elapsed >= fleetImpactTimeout {
+		t.Fatalf("expected bounded provider package clause read under %v, took %v", fleetImpactTimeout, elapsed)
+	}
+
+	// Verify a file with >64 KiB of leading comment before `package` is skipped safely
+	// and falls through to the next normal file in the directory.
+	commentDir := filepath.Join(tmp, "commentpkg")
+	if err := os.MkdirAll(commentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hugeComment := "// " + strings.Repeat("x", maxProviderPkgClauseBytes+4096) + "\npackage hidden\n"
+	fleetWriteFile(t, tmp, "commentpkg/a_comment.go", hugeComment)
+	fleetWriteFile(t, tmp, "commentpkg/b_real.go", "package realpkg\n")
+	if got := readGoPackageClauseNameFromRoot(context.Background(), root, "commentpkg"); got != "realpkg" {
+		t.Fatalf("expected fallback to realpkg after oversized header, got %q", got)
+	}
+
+	// Verify canceled context immediately stops provider package clause reading.
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := readGoPackageClauseNameFromRoot(cCtx, root, "pkg"); got != "" {
+		t.Fatalf("expected empty package name for canceled ctx, got %q", got)
+	}
+
+	// Verify git blob prefix read is also bounded to maxProviderPkgClauseBytes.
+	gitRepo := filepath.Join(tmp, "gitrepo")
+	if err := os.MkdirAll(gitRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, gitRepo, "init", "-b", "main")
+	largeContent := "package gitgen\n// " + strings.Repeat("a", maxProviderPkgClauseBytes*4) + "\n"
+	fleetWriteFile(t, gitRepo, "big.go", largeContent)
+	fleetRunGit(t, gitRepo, "add", ".")
+	fleetRunGit(t, gitRepo, "commit", "-m", "large generated file")
+	sha := fleetRunGit(t, gitRepo, "rev-parse", "HEAD")
+
+	gitPrefix, found, gErr := readGitBlobPrefixScrubbed(context.Background(), gitRepo, sha, "big.go", maxProviderPkgClauseBytes)
+	if gErr != nil || !found {
+		t.Fatalf("readGitBlobPrefixScrubbed failed: found=%v err=%v", found, gErr)
+	}
+	if len(gitPrefix) != maxProviderPkgClauseBytes {
+		t.Fatalf("expected git prefix len=%d, got %d", maxProviderPkgClauseBytes, len(gitPrefix))
+	}
+	gitPkg, gOK := readGoPackageClauseNameFromGit(context.Background(), gitRepo, sha, ".")
+	if !gOK || gitPkg != "gitgen" {
+		t.Fatalf("readGoPackageClauseNameFromGit = (%q, %v), want (gitgen, true)", gitPkg, gOK)
 	}
 }
