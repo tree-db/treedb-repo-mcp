@@ -292,7 +292,7 @@ func OpenControlStore(dir string) (*ControlStore, error) {
 }
 
 func buildControlStoreTreeDBOptions(dbDir string) treedb.Options {
-	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
+	opts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, dbDir)
 	opts.IndexOuterLeavesInValueLog = true
 	opts.ValueLog.PointerThreshold = 512
 	return opts

@@ -16,8 +16,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	backenddb "treedb.dev/engine/db"
-
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
 	"github.com/tree-db/treedb-repo-mcp/internal/mcpserver"
@@ -139,15 +137,7 @@ func Open(opts Options) (*Engine, error) {
 		Embedding:     emb,
 	}
 	if !opts.ReadOnly {
-		_, hasPersisted, err := backenddb.LoadPersistedDurabilityProfile(cfg.DBDir())
-		if err != nil {
-			return nil, fmt.Errorf("agentmemory: load persisted durability profile: %w", err)
-		}
-		if !hasPersisted {
-			cfg.DurabilityProfile = config.DurabilityProfileCommandWALDurable
-		} else {
-			cfg.DurabilityProfile = config.DurabilityProfileAuto
-		}
+		cfg.DurabilityProfile = config.DurabilityProfileAuto
 	}
 	st, err := store.OpenForMemory(cfg, opts.ReadOnly, compat == mcpserver.MemoryCompatServerMemory)
 	if err != nil {
