@@ -4911,3 +4911,291 @@ func ConstantConversionSafe() []byte {
 		expectNone("ConstantConversionSafe", "")
 	})
 }
+
+func TestGoPerfLifecycleAnalyzer_Issue624UnaryAndIfCondRelease(t *testing.T) {
+	runFixture := func(t *testing.T, relPath, src string) ([]StaticDiagnostic, func(startFn, endFn, rule string, want int), func(startFn, endFn string)) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, relPath), []byte(src), 0o600); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		spans := collectChangedFuncSpans(dir, []string{relPath}, nil, true)
+		diags := analyzeGoResourceLifecycle(spans, nil)
+		lineOf := func(needle string) int {
+			for i, line := range strings.Split(src, "\n") {
+				if strings.Contains(line, needle) {
+					return i + 1
+				}
+			}
+			t.Fatalf("needle %q not found in %s", needle, relPath)
+			return 0
+		}
+		diagsIn := func(startFn, endFn string) []StaticDiagnostic {
+			lo := lineOf("func " + startFn + "(")
+			hi := len(strings.Split(src, "\n")) + 1
+			if endFn != "" {
+				hi = lineOf("func " + endFn + "(")
+			}
+			var out []StaticDiagnostic
+			for _, d := range diags {
+				if d.Line >= lo && d.Line < hi {
+					out = append(out, d)
+				}
+			}
+			return out
+		}
+		expectRule := func(startFn, endFn, rule string, want int) {
+			t.Helper()
+			got := 0
+			inRange := diagsIn(startFn, endFn)
+			for _, d := range inRange {
+				if d.Rule == rule {
+					got++
+				}
+			}
+			if got != want {
+				t.Errorf("%s: got %d %q diagnostics, want %d (all=%+v)", startFn, got, rule, want, inRange)
+			}
+		}
+		expectNone := func(startFn, endFn string) {
+			t.Helper()
+			if inRange := diagsIn(startFn, endFn); len(inRange) != 0 {
+				t.Errorf("%s: expected 0 diagnostics, got %+v", startFn, inRange)
+			}
+		}
+		return diags, expectRule, expectNone
+	}
+
+	t.Run("UnarySizeExpressionsAndConstants", func(t *testing.T) {
+		src := `package p
+
+func UnaryNegCappedWarns(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, -n)
+}
+
+func UnaryPlusUncappedWarns(n uint32) []byte {
+	return make([]byte, +n)
+}
+
+func UnaryXorCappedWarns(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, ^n)
+}
+
+func UnaryNegAssignedWarns(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	m := -n
+	return make([]byte, m)
+}
+
+func UnaryNegBeforeDivWarns(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, (-n)/2)
+}
+
+func UnaryNegAroundMinWarns(n uint32) []byte {
+	return make([]byte, -min(n, 1024))
+}
+
+func UnaryPlusCappedSafe(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, +n)
+}
+
+func UnaryPlusAroundDivSafe(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, (+n)/2)
+}
+
+func UnaryPlusAroundMinSafe(n uint32) []byte {
+	return make([]byte, +min(n, 1024))
+}
+
+func ConstDivisorSafe(n uint32) []byte {
+	const maxDiv = 4
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, n/maxDiv)
+}
+
+func NegConstDivisorWarns(n uint32) []byte {
+	const badDiv = -2
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, n/badDiv)
+}
+`
+		_, expectRule, expectNone := runFixture(t, "issue624_unary_sizes.go", src)
+		expectRule("UnaryNegCappedWarns", "UnaryPlusUncappedWarns", "unbounded-alloc-from-input", 1)
+		expectRule("UnaryPlusUncappedWarns", "UnaryXorCappedWarns", "unbounded-alloc-from-input", 1)
+		expectRule("UnaryXorCappedWarns", "UnaryNegAssignedWarns", "unbounded-alloc-from-input", 1)
+		expectRule("UnaryNegAssignedWarns", "UnaryNegBeforeDivWarns", "unbounded-alloc-from-input", 1)
+		expectRule("UnaryNegBeforeDivWarns", "UnaryNegAroundMinWarns", "unbounded-alloc-from-input", 1)
+		expectRule("UnaryNegAroundMinWarns", "UnaryPlusCappedSafe", "unbounded-alloc-from-input", 1)
+		expectNone("UnaryPlusCappedSafe", "UnaryPlusAroundDivSafe")
+		expectNone("UnaryPlusAroundDivSafe", "UnaryPlusAroundMinSafe")
+		expectNone("UnaryPlusAroundMinSafe", "ConstDivisorSafe")
+		expectNone("ConstDivisorSafe", "NegConstDivisorWarns")
+		expectRule("NegConstDivisorWarns", "", "unbounded-alloc-from-input", 1)
+	})
+
+	t.Run("IfConditionSynchronousReleases", func(t *testing.T) {
+		src := `package p
+
+import "os"
+
+func IfCondCloseSafe() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	if f.Close() != nil {
+		return nil
+	}
+	return nil
+}
+
+func IfCondCloseAndSafe(flag bool) error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	if f.Close() != nil && flag {
+		return nil
+	}
+	return nil
+}
+
+func IfCondShortCircuitAndLeakWarns(flag bool) error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	if flag && f.Close() != nil {
+		return nil
+	}
+	return nil
+}
+
+func IfCondShortCircuitAndElseClosedSafe(flag bool) error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	if flag && f.Close() != nil {
+		return nil
+	} else {
+		_ = f.Close()
+		return nil
+	}
+}
+
+func IfCondShortCircuitOrLeakWarns(flag bool) error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	if flag || f.Close() != nil {
+		return nil
+	}
+	return nil
+}
+
+func IfCondShortCircuitOrThenClosedSafe(flag bool) error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	if flag || f.Close() != nil {
+		_ = f.Close()
+		return nil
+	}
+	return nil
+}
+
+func IfCondNegatedCloseSafe() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	if !(f.Close() == nil) {
+		return nil
+	}
+	return nil
+}
+`
+		_, expectRule, expectNone := runFixture(t, "issue624_if_cond_close.go", src)
+		expectNone("IfCondCloseSafe", "IfCondCloseAndSafe")
+		expectNone("IfCondCloseAndSafe", "IfCondShortCircuitAndLeakWarns")
+		expectRule("IfCondShortCircuitAndLeakWarns", "IfCondShortCircuitAndElseClosedSafe", "resource-leak-early-return", 1)
+		expectNone("IfCondShortCircuitAndElseClosedSafe", "IfCondShortCircuitOrLeakWarns")
+		expectRule("IfCondShortCircuitOrLeakWarns", "IfCondShortCircuitOrThenClosedSafe", "resource-leak-early-return", 1)
+		expectNone("IfCondShortCircuitOrThenClosedSafe", "IfCondNegatedCloseSafe")
+		expectNone("IfCondNegatedCloseSafe", "")
+	})
+
+	t.Run("IfCondUnsafeIntrinsicNotEvaluated", func(t *testing.T) {
+		src := `package p
+
+import (
+	"os"
+	u "unsafe"
+)
+
+func IfCondUnsafeSizeofLeakWarns() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	if u.Sizeof(f.Close()) > 0 {
+		return nil
+	}
+	_ = f.Close()
+	return nil
+}
+
+func IfCondUnsafeAlignofLeakWarns() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	if u.Alignof(f.Close()) > 0 {
+		return nil
+	}
+	_ = f.Close()
+	return nil
+}
+
+func IfCondParenUnsafeSizeofLeakWarns() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	if (u.Sizeof)(f.Close()) > 0 {
+		return nil
+	}
+	_ = f.Close()
+	return nil
+}
+`
+		_, expectRule, _ := runFixture(t, "issue624_if_cond_unsafe.go", src)
+		expectRule("IfCondUnsafeSizeofLeakWarns", "IfCondUnsafeAlignofLeakWarns", "resource-leak-early-return", 1)
+		expectRule("IfCondUnsafeAlignofLeakWarns", "IfCondParenUnsafeSizeofLeakWarns", "resource-leak-early-return", 1)
+		expectRule("IfCondParenUnsafeSizeofLeakWarns", "", "resource-leak-early-return", 1)
+	})
+}
