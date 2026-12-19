@@ -1968,6 +1968,7 @@ func resolveGoCallTargetWithPkg(
 		}
 	}
 	recordFields(enclosing.Type.Params)
+	recordFields(enclosing.Type.Results)
 
 	recordAssign := func(tok token.Token, lhs, rhs []ast.Expr) {
 		if tok != token.DEFINE && tok != token.ASSIGN {
@@ -2248,6 +2249,7 @@ func resolveGoCallTargetWithPkg(
 			endLine := cf.fset.PositionFor(s.End(), false).Line
 			if edge.Line >= startLine && edge.Line <= endLine {
 				recordFields(s.Type.Params)
+				recordFields(s.Type.Results)
 				return true
 			}
 			if edge.Line > 0 && endLine < edge.Line {
