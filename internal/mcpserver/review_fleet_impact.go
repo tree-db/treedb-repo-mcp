@@ -1725,6 +1725,12 @@ func resolveGoCallTargetWithPkg(
 	recvType string,
 ) receiverOrigin {
 	bindings := make(map[string]receiverOrigin)
+	// pinned marks bindings whose declared static type already resolves to a
+	// concrete provider or non-provider origin, so an ordinary '=' cannot swap
+	// them to an unknown factory result in valid Go. Interface/inferred/unknown
+	// bindings (e.g. `var c io.Closer = &Local{}`) are not pinned and are
+	// invalidated whenever '=' assigns an unknown or multi-result RHS.
+	pinned := make(map[string]bool)
 	fileCtxs := map[*parsedGoConsumerFile]fileImportCtx{
 		cf: buildFileImportCtx(cf, localNames, hasDotImport),
 	}
@@ -1884,6 +1890,7 @@ func resolveGoCallTargetWithPkg(
 			if pv.entry.typ != nil {
 				o = evalTypeIn(pv.entry.typ, pv.file)
 			}
+			pinned[pv.entry.name] = o != receiverOriginUnknown
 			if o == receiverOriginUnknown && pv.entry.val != nil {
 				o = classifyGoValueExpr(pv.entry.val, bindings, pfCtx.localNames, pfCtx.allImportNames, pfCtx.hasDotImport, recvType, localTypes, localInterfaces, "", "", pv.file.structFlds, evalStructField, evalAlias, evalEmbeds)
 			}
@@ -1897,6 +1904,7 @@ func resolveGoCallTargetWithPkg(
 		if v.typ != nil {
 			o = evalType(v.typ)
 		}
+		pinned[v.name] = o != receiverOriginUnknown
 		if o == receiverOriginUnknown && v.val != nil {
 			o = evalExpr(v.val, "", "")
 		}
@@ -1938,7 +1946,9 @@ func resolveGoCallTargetWithPkg(
 		fld := enclosing.Recv.List[0]
 		if len(fld.Names) > 0 && fld.Names[0] != nil {
 			recvIdent = fld.Names[0].Name
-			bindings[recvIdent] = evalType(fld.Type)
+			o := evalType(fld.Type)
+			bindings[recvIdent] = o
+			pinned[recvIdent] = o != receiverOriginUnknown
 		}
 		if rt := unwrapGoTypeIdent(fld.Type); rt != "" && hasStruct(rt) {
 			recvStructName = rt
@@ -1954,6 +1964,7 @@ func resolveGoCallTargetWithPkg(
 			for _, id := range fld.Names {
 				if id != nil && id.Name != "" && id.Name != "_" {
 					bindings[id.Name] = o
+					pinned[id.Name] = o != receiverOriginUnknown
 				}
 			}
 		}
@@ -1961,6 +1972,9 @@ func resolveGoCallTargetWithPkg(
 	recordFields(enclosing.Type.Params)
 
 	recordAssign := func(tok token.Token, lhs, rhs []ast.Expr) {
+		if tok != token.DEFINE && tok != token.ASSIGN {
+			return
+		}
 		isDefine := tok == token.DEFINE
 		if len(lhs) == len(rhs) {
 			for i, l := range lhs {
@@ -1969,25 +1983,25 @@ func resolveGoCallTargetWithPkg(
 					continue
 				}
 				o := evalExpr(rhs[i], recvIdent, recvStructName)
-				if isDefine || o != receiverOriginUnknown {
+				if isDefine {
+					delete(pinned, id.Name)
+					bindings[id.Name] = o
+				} else if !pinned[id.Name] || o != receiverOriginUnknown {
 					bindings[id.Name] = o
 				}
 			}
 			return
 		}
-		if len(rhs) == 1 && len(lhs) > 0 {
-			for i, l := range lhs {
-				id, ok := l.(*ast.Ident)
-				if !ok || id == nil || id.Name == "" || id.Name == "_" {
-					continue
-				}
-				o := receiverOriginUnknown
-				if i == 0 {
-					o = evalExpr(rhs[0], recvIdent, recvStructName)
-				}
-				if isDefine || o != receiverOriginUnknown {
-					bindings[id.Name] = o
-				}
+		for _, l := range lhs {
+			id, ok := l.(*ast.Ident)
+			if !ok || id == nil || id.Name == "" || id.Name == "_" {
+				continue
+			}
+			if isDefine {
+				delete(pinned, id.Name)
+				bindings[id.Name] = receiverOriginUnknown
+			} else if !pinned[id.Name] {
+				bindings[id.Name] = receiverOriginUnknown
 			}
 		}
 	}
@@ -2016,6 +2030,7 @@ func resolveGoCallTargetWithPkg(
 				if edge.Line == 0 || edge.Line >= bodyStart {
 					for _, expr := range []ast.Expr{s.Key, s.Value} {
 						if id, ok := expr.(*ast.Ident); ok && id != nil && id.Name != "" && id.Name != "_" {
+							delete(pinned, id.Name)
 							bindings[id.Name] = receiverOriginUnknown
 						}
 					}
@@ -2048,7 +2063,10 @@ func resolveGoCallTargetWithPkg(
 					if vs.Type != nil {
 						o = evalType(vs.Type)
 					}
-					if o == receiverOriginUnknown {
+					if o != receiverOriginUnknown {
+						pinned[id.Name] = true
+					} else {
+						delete(pinned, id.Name)
 						if len(vs.Values) == len(vs.Names) {
 							o = evalExpr(vs.Values[i], recvIdent, recvStructName)
 						} else if len(vs.Values) == 1 && i == 0 {
