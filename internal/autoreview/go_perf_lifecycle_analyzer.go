@@ -828,7 +828,7 @@ func analyzeGoResourceLifecycle(changedSpans []goFuncSpan, diffHunks map[string]
 		initLocked := make(map[string]*resourceAcquire)
 		initCapped := make(map[string]bool)
 
-		endHeld, _, _, _, exits := lc.walkBlock(sp.decl.Body, initHeld, initLocked, initCapped, nil)
+		endHeld, _, _, _, exits := lc.walkBlockWithDeclared(sp.decl.Body, initHeld, initLocked, initCapped, nil, collectFuncDeclDeclared(sp.decl))
 		// Flag mutex/resource leaks that fall off the end of the function body
 		// without an explicit return or release.
 		if !exits {
@@ -1248,6 +1248,37 @@ func (lc *lifecycleChecker) restoreShadow(shadow map[string]varScopeSnapshot, ca
 	}
 }
 
+func collectFieldListNames(dst map[string]bool, fl *ast.FieldList) map[string]bool {
+	if fl == nil {
+		return dst
+	}
+	for _, field := range fl.List {
+		for _, name := range field.Names {
+			if name == nil || name.Name == "_" || name.Name == "" {
+				continue
+			}
+			if dst == nil {
+				dst = make(map[string]bool)
+			}
+			dst[name.Name] = true
+		}
+	}
+	return dst
+}
+
+func collectFuncDeclDeclared(decl *ast.FuncDecl) map[string]bool {
+	if decl == nil {
+		return nil
+	}
+	var declared map[string]bool
+	declared = collectFieldListNames(declared, decl.Recv)
+	if decl.Type != nil {
+		declared = collectFieldListNames(declared, decl.Type.Params)
+		declared = collectFieldListNames(declared, decl.Type.Results)
+	}
+	return declared
+}
+
 func (lc *lifecycleChecker) walkBlock(
 	block *ast.BlockStmt,
 	held map[string]*resourceAcquire,
@@ -1255,10 +1286,22 @@ func (lc *lifecycleChecker) walkBlock(
 	capped map[string]bool,
 	deferred map[string]string,
 ) (map[string]*resourceAcquire, map[string]*resourceAcquire, map[string]bool, map[string]string, bool) {
+	return lc.walkBlockWithDeclared(block, held, locked, capped, deferred, nil)
+}
+
+func (lc *lifecycleChecker) walkBlockWithDeclared(
+	block *ast.BlockStmt,
+	held map[string]*resourceAcquire,
+	locked map[string]*resourceAcquire,
+	capped map[string]bool,
+	deferred map[string]string,
+	initialDeclared map[string]bool,
+) (map[string]*resourceAcquire, map[string]*resourceAcquire, map[string]bool, map[string]string, bool) {
 	if block == nil {
 		return held, locked, capped, deferred, false
 	}
-	return lc.walkStmts(block.List, held, locked, capped, deferred, true)
+	curHeld, curLocked, curCapped, curDeferred, exits, _ := lc.walkStmtsWithAcqDeclared(block.List, held, locked, capped, deferred, true, initialDeclared)
+	return curHeld, curLocked, curCapped, curDeferred, exits
 }
 
 func (lc *lifecycleChecker) walkStmts(
@@ -1281,6 +1324,18 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 	deferred map[string]string,
 	restoreOnExit bool,
 ) (map[string]*resourceAcquire, map[string]*resourceAcquire, map[string]bool, map[string]string, bool, *resourceAcquire) {
+	return lc.walkStmtsWithAcqDeclared(stmts, held, locked, capped, deferred, restoreOnExit, nil)
+}
+
+func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
+	stmts []ast.Stmt,
+	held map[string]*resourceAcquire,
+	locked map[string]*resourceAcquire,
+	capped map[string]bool,
+	deferred map[string]string,
+	restoreOnExit bool,
+	initialDeclared map[string]bool,
+) (map[string]*resourceAcquire, map[string]*resourceAcquire, map[string]bool, map[string]string, bool, *resourceAcquire) {
 	curHeld := cloneAcquireMap(held)
 	curLocked := cloneAcquireMap(locked)
 	curCapped := cloneBoolMap(capped)
@@ -1295,9 +1350,9 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 		curDeferred[key] = relKind
 	}
 	var shadowed map[string]varScopeSnapshot
-	var declaredInBlock map[string]bool
+	declaredInBlock := cloneBoolMap(initialDeclared)
 	saveShadow := func(name string) {
-		if !restoreOnExit || name == "" || name == "_" {
+		if !restoreOnExit || name == "" || name == "_" || declaredInBlock[name] {
 			return
 		}
 		if shadowed == nil {
@@ -1471,7 +1526,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 			}
 			// Detect simple tainted aliases (e.g. n := size, length := int(hdr.Len))
 			// and wire-decoded integer sizes (binary.*Endian.Uint*).
-			lc.recordAssignTaints(s, curCapped)
+			lc.recordAssignTaints(s, curCapped, declaredInBlock)
 			// Release any resources closed on the RHS against outer bindings
 			// before newly defined LHS identifiers enter scope.
 			for _, rhs := range s.Rhs {
@@ -1605,13 +1660,33 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 						continue
 					}
 					sawClause = true
+					clauseCapped := curCapped
+					var commShadow map[string]varScopeSnapshot
+					var commDeclared map[string]bool
 					if cc.Comm != nil {
 						lc.checkSelectCommOperands(cc.Comm, curHeld, curLocked, curCapped)
 						if !hasDefault && len(curLocked) > 0 {
 							lc.checkSelectCommBlocking(cc.Comm, curLocked)
 						}
+						if as, ok := cc.Comm.(*ast.AssignStmt); ok {
+							clauseCapped = cloneBoolMap(curCapped)
+							commShadow, commDeclared = lc.applySelectCommAssign(as, clauseCapped)
+						}
 					}
-					cHeld, cLocked, cCapped, cDeferred, cExits := lc.walkBlock(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, curCapped, curDeferred)
+					clauseRetStart := len(lc.syncReturns)
+					breakStart := len(lc.breakStack[frameIdx].breaks)
+					cHeld, cLocked, cCapped, cDeferred, cExits := lc.walkBlockWithDeclared(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, clauseCapped, curDeferred, commDeclared)
+					if len(commShadow) > 0 {
+						if lc.syncIIFE {
+							for i := clauseRetStart; i < len(lc.syncReturns); i++ {
+								lc.restoreShadowCappedOnly(commShadow, lc.syncReturns[i].capped)
+							}
+						}
+						for i := breakStart; i < len(lc.breakStack[frameIdx].breaks); i++ {
+							lc.restoreShadowCappedOnly(commShadow, lc.breakStack[frameIdx].breaks[i].capped)
+						}
+						lc.restoreShadow(commShadow, cCapped)
+					}
 					if !cExits {
 						surviving = append(surviving, branchState{
 							held:     cHeld,
@@ -2068,6 +2143,32 @@ func (lc *lifecycleChecker) checkSelectCommOperands(comm ast.Stmt, held, locked 
 	}
 }
 
+func (lc *lifecycleChecker) applySelectCommAssign(as *ast.AssignStmt, capped map[string]bool) (map[string]varScopeSnapshot, map[string]bool) {
+	if as == nil {
+		return nil, nil
+	}
+	var shadow map[string]varScopeSnapshot
+	if as.Tok == token.DEFINE {
+		shadow = lc.captureStmtShadow(as, capped)
+	}
+	lc.recordAssignTaints(as, capped, nil)
+	var declared map[string]bool
+	if as.Tok == token.DEFINE {
+		for _, lhs := range as.Lhs {
+			if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" && id.Name != "" {
+				if declared == nil {
+					declared = make(map[string]bool)
+				}
+				if !declared[id.Name] {
+					declared[id.Name] = true
+					lc.bindNewVar(id.Name)
+				}
+			}
+		}
+	}
+	return shadow, declared
+}
+
 func (lc *lifecycleChecker) checkSelectCommBlocking(comm ast.Stmt, locked map[string]*resourceAcquire) {
 	line := lc.span.fset.Position(comm.Pos()).Line
 	switch c := comm.(type) {
@@ -2429,8 +2530,8 @@ func (lc *lifecycleChecker) deferredClosureReleases(fl *ast.FuncLit, held map[st
 		nextBindingID:  lc.nextBindingID,
 		varBindingID:   cloneIntMap(lc.varBindingID),
 	}
-	sub.bindFuncLitParams(fl.Type, nil)
-	endHeld, _, _, _, exits := sub.walkBlock(fl.Body, cloneAcquireMap(held), make(map[string]*resourceAcquire), make(map[string]bool), nil)
+	closureParams := sub.bindFuncLitParams(fl.Type, nil)
+	endHeld, _, _, _, exits := sub.walkBlockWithDeclared(fl.Body, cloneAcquireMap(held), make(map[string]*resourceAcquire), make(map[string]bool), nil, closureParams)
 	if !exits {
 		for k := range endHeld {
 			sub.quietStillHeld[k] = true
@@ -2805,15 +2906,15 @@ func (lc *lifecycleChecker) applyBindingUpdate(u bindingUpdate, capped map[strin
 	}
 }
 
-func (lc *lifecycleChecker) recordAssignTaints(as *ast.AssignStmt, capped map[string]bool) {
+func (lc *lifecycleChecker) recordAssignTaints(as *ast.AssignStmt, capped map[string]bool, declaredInBlock map[string]bool) {
 	if lc.quiet || as == nil {
 		return
 	}
 	if len(as.Lhs) != len(as.Rhs) {
-		if as.Tok == token.DEFINE {
-			for _, lhs := range as.Lhs {
-				if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" && id.Name != "" {
-					delete(capped, id.Name)
+		for _, lhs := range as.Lhs {
+			if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" && id.Name != "" {
+				delete(capped, id.Name)
+				if as.Tok == token.DEFINE && !declaredInBlock[id.Name] {
 					delete(lc.taintedVars, id.Name)
 				}
 			}
@@ -3076,7 +3177,7 @@ func (lc *lifecycleChecker) analyzeFuncLitWithState(
 		subHeld = cloneAcquireMap(callerHeld)
 	}
 	subLocked := cloneAcquireMap(callerLocked)
-	endHeld, endLocked, endCapped, endDeferred, exits := sub.walkBlock(fl.Body, subHeld, subLocked, subCapped, nil)
+	endHeld, endLocked, endCapped, endDeferred, exits := sub.walkBlockWithDeclared(fl.Body, subHeld, subLocked, subCapped, nil, shadowedParams)
 	var surviving []branchState
 	if !exits {
 		endLine := lc.span.fset.Position(fl.Body.Rbrace).Line

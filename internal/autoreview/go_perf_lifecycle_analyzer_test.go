@@ -3984,3 +3984,316 @@ func IIFEShortCircuitLHSDeferUnlockSafe(mu *sync.Mutex, b bool, ch chan int) {
 		expectNone("IIFEShortCircuitLHSDeferUnlockSafe", "")
 	})
 }
+
+func TestGoPerfLifecycleAnalyzer_CodexRound12Findings(t *testing.T) {
+	runFixture := func(t *testing.T, rel, src string) (
+		expectRule func(funcName, nextFuncName, rule string, wantCount int),
+		expectRules func(funcName, nextFuncName string, want ...string),
+		expectNone func(funcName, nextFuncName string),
+	) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(src), 0o600); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		spans := collectChangedFuncSpans(dir, []string{rel}, nil, true)
+		diags := analyzeGoResourceLifecycle(spans, nil)
+
+		lineOf := func(substr string) int {
+			t.Helper()
+			for i, ln := range strings.Split(src, "\n") {
+				if strings.Contains(ln, substr) {
+					return i + 1
+				}
+			}
+			t.Fatalf("substring %q not found in fixture", substr)
+			return 0
+		}
+
+		diagsInFunc := func(funcName, nextFuncName string) []StaticDiagnostic {
+			start := lineOf("func " + funcName)
+			end := 1 << 30
+			if nextFuncName != "" {
+				end = lineOf("func " + nextFuncName)
+			}
+			var out []StaticDiagnostic
+			for _, d := range diags {
+				if d.Line >= start && d.Line < end {
+					out = append(out, d)
+				}
+			}
+			return out
+		}
+
+		expectRule = func(funcName, nextFuncName, rule string, wantCount int) {
+			t.Helper()
+			got := diagsInFunc(funcName, nextFuncName)
+			count := 0
+			for _, d := range got {
+				if d.Rule == rule {
+					count++
+				}
+			}
+			if count != wantCount || len(got) != wantCount {
+				t.Errorf("%s: want %d %q diagnostic(s) and 0 others, got: %+v", funcName, wantCount, rule, got)
+			}
+		}
+
+		expectRules = func(funcName, nextFuncName string, want ...string) {
+			t.Helper()
+			got := diagsInFunc(funcName, nextFuncName)
+			wantMap := make(map[string]int)
+			for _, r := range want {
+				wantMap[r]++
+			}
+			gotMap := make(map[string]int)
+			for _, d := range got {
+				gotMap[d.Rule]++
+			}
+			match := len(got) == len(want)
+			for r, c := range wantMap {
+				if gotMap[r] != c {
+					match = false
+				}
+			}
+			if !match {
+				t.Errorf("%s: want rules %v, got: %+v", funcName, want, got)
+			}
+		}
+
+		expectNone = func(funcName, nextFuncName string) {
+			t.Helper()
+			if got := diagsInFunc(funcName, nextFuncName); len(got) != 0 {
+				t.Errorf("%s: expected 0 diagnostics, got: %+v", funcName, got)
+			}
+		}
+
+		return expectRule, expectRules, expectNone
+	}
+
+	t.Run("MultiResultReassign", func(t *testing.T) {
+		src := `package p
+
+func MultiResultReassignMapWarns(n int, sizes map[string]int) {
+	if n > 1024 {
+		return
+	}
+	var ok bool
+	n, ok = sizes["x"]
+	_ = ok
+	_ = make([]byte, n)
+}
+
+func MultiResultRedeclareParamWarns(n int, sizes map[string]int) {
+	if n > 1024 {
+		return
+	}
+	n, ok := sizes["x"]
+	_ = ok
+	_ = make([]byte, n)
+}
+
+func MultiResultBlankAssignWarns(n int, sizes map[string]int) {
+	if n > 1024 {
+		return
+	}
+	n, _ = sizes["x"]
+	_ = make([]byte, n)
+}
+
+func MultiResultInnerShadowSafe(n int, sizes map[string]int) {
+	if n > 1024 {
+		return
+	}
+	{
+		n, ok := sizes["x"]
+		_, _ = n, ok
+	}
+	_ = make([]byte, n)
+}
+
+func MultiResultOtherVarSafe(n int, sizes map[string]int) {
+	if n > 1024 {
+		return
+	}
+	var m int
+	var ok bool
+	m, ok = sizes["x"]
+	_, _ = m, ok
+	_ = make([]byte, n)
+}
+`
+		expectRule, _, expectNone := runFixture(t, "round12_multi_assign.go", src)
+		expectRule("MultiResultReassignMapWarns", "MultiResultRedeclareParamWarns", "unbounded-alloc-from-input", 1)
+		expectRule("MultiResultRedeclareParamWarns", "MultiResultBlankAssignWarns", "unbounded-alloc-from-input", 1)
+		expectRule("MultiResultBlankAssignWarns", "MultiResultInnerShadowSafe", "unbounded-alloc-from-input", 1)
+		expectNone("MultiResultInnerShadowSafe", "MultiResultOtherVarSafe")
+		expectNone("MultiResultOtherVarSafe", "")
+	})
+
+	t.Run("SelectReceiveBinding", func(t *testing.T) {
+		src := `package p
+
+import "sync"
+
+func SelectReceiveReassignWarns(n int, ch chan int) {
+	if n > 1024 {
+		return
+	}
+	select {
+	case n = <-ch:
+		_ = make([]byte, n)
+	default:
+	}
+}
+
+func SelectReceiveMultiReassignWarns(n int, ch chan int) {
+	if n > 1024 {
+		return
+	}
+	var ok bool
+	select {
+	case n, ok = <-ch:
+		_ = ok
+		_ = make([]byte, n)
+	default:
+	}
+}
+
+func SelectReceiveInvalidatesAfterWarns(n int, ch chan int) {
+	if n > 1024 {
+		return
+	}
+	select {
+	case n = <-ch:
+	default:
+	}
+	_ = make([]byte, n)
+}
+
+func SelectReceiveShadowMutexStillLeaks(mu *sync.Mutex, ch chan *sync.Mutex) {
+	mu.Lock()
+	select {
+	case mu, ok := <-ch:
+		_ = ok
+		mu.Unlock()
+	default:
+	}
+}
+
+func SelectReceiveShadowCapPreservedAfterSafe(n int, ch chan int) {
+	if n > 1024 {
+		return
+	}
+	select {
+	case n, ok := <-ch:
+		_, _ = n, ok
+		break
+	default:
+		_ = make([]byte, n)
+	}
+	_ = make([]byte, n)
+}
+
+func SelectReceiveShadowReusedInBodySafe(ch chan *sync.Mutex) {
+	select {
+	case mu, ok := <-ch:
+		_ = ok
+		mu.Lock()
+		mu, ok2 := mu, true
+		_ = ok2
+		mu.Unlock()
+	default:
+	}
+}
+`
+		expectRule, _, expectNone := runFixture(t, "round12_select_recv.go", src)
+		expectRule("SelectReceiveReassignWarns", "SelectReceiveMultiReassignWarns", "unbounded-alloc-from-input", 1)
+		expectRule("SelectReceiveMultiReassignWarns", "SelectReceiveInvalidatesAfterWarns", "unbounded-alloc-from-input", 1)
+		expectRule("SelectReceiveInvalidatesAfterWarns", "SelectReceiveShadowMutexStillLeaks", "unbounded-alloc-from-input", 1)
+		expectRule("SelectReceiveShadowMutexStillLeaks", "SelectReceiveShadowCapPreservedAfterSafe", "resource-leak-early-return", 1)
+		expectNone("SelectReceiveShadowCapPreservedAfterSafe", "SelectReceiveShadowReusedInBodySafe")
+		expectNone("SelectReceiveShadowReusedInBodySafe", "")
+	})
+
+	t.Run("ReuseParamBinding", func(t *testing.T) {
+		src := `package p
+
+import "sync"
+
+type S struct {
+	mu sync.Mutex
+}
+
+func ReuseParamMutexSafe(mu *sync.Mutex) {
+	mu.Lock()
+	mu, ok := mu, true
+	_ = ok
+	mu.Unlock()
+}
+
+func (s *S) ReuseReceiverSafe() {
+	s.mu.Lock()
+	s, ok := s, true
+	_ = ok
+	s.mu.Unlock()
+}
+
+func ReuseNamedReturnSafe() (mu *sync.Mutex) {
+	mu = &sync.Mutex{}
+	mu.Lock()
+	mu, ok := mu, true
+	_ = ok
+	mu.Unlock()
+	return
+}
+
+func ReuseClosureParamSafe() {
+	fn := func(mu *sync.Mutex) {
+		mu.Lock()
+		mu, ok := mu, true
+		_ = ok
+		mu.Unlock()
+	}
+	_ = fn
+}
+
+func ReuseDeferredClosureParamSafe(m *sync.Mutex) {
+	m.Lock()
+	defer func(mu *sync.Mutex) {
+		mu.Lock()
+		mu, ok := mu, true
+		_ = ok
+		mu.Unlock()
+	}(m)
+	m.Unlock()
+}
+
+func InnerBlockShadowParamStillLeaks(mu *sync.Mutex) {
+	mu.Lock()
+	{
+		mu, ok := &sync.Mutex{}, true
+		_ = ok
+		mu.Unlock()
+	}
+}
+
+func ReuseCappedParamSafe(n int) {
+	if n > 1024 {
+		return
+	}
+	n, ok := n, true
+	_ = ok
+	_ = make([]byte, n)
+}
+`
+		expectRule, _, expectNone := runFixture(t, "round12_reuse_param.go", src)
+		expectNone("ReuseParamMutexSafe", "(s *S) ReuseReceiverSafe")
+		expectNone("(s *S) ReuseReceiverSafe", "ReuseNamedReturnSafe")
+		expectNone("ReuseNamedReturnSafe", "ReuseClosureParamSafe")
+		expectNone("ReuseClosureParamSafe", "ReuseDeferredClosureParamSafe")
+		expectNone("ReuseDeferredClosureParamSafe", "InnerBlockShadowParamStillLeaks")
+		expectRule("InnerBlockShadowParamStillLeaks", "ReuseCappedParamSafe", "resource-leak-early-return", 1)
+		expectNone("ReuseCappedParamSafe", "")
+	})
+}
