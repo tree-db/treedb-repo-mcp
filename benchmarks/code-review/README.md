@@ -139,8 +139,8 @@ Evaluate whether any candidate `(model, effort)` is fit for **Pass 1 (Decompose 
 
 In addition to `arm0..arm5` (unchanged), `run_review_eval.py` supports:
 
-- **`arm6_layered_ci_complement`**: `--profile=review` + `review_context` + Pass 1/2/3 layered review playbook with conceptual test audit (`MISSING_TEST_PREDICTED_FAIL`) and strict zero test execution.
-- **`arm7_with_go_vet`**: `arm6_layered_ci_complement` plus opt-in read-only `go vet ./...` / `StaticAnalyzer` diagnostics (still zero test execution).
+- **`arm6_layered_ci_complement`**: `--profile=review` + `review_context` + Pass 1/2/3 layered review playbook with conceptual test audit (`MISSING_TEST_PREDICTED_FAIL`) and zero test execution. For `claude` layered trials, Bash commands are restricted by `--allowedTools` (omitting test commands); for `codex`/`codex-alpha` and `agy`, the zero-test rule is a **prompt instruction only** because those CLI invocations do not configure a command allowlist.
+- **`arm7_with_go_vet`**: `arm6_layered_ci_complement` plus opt-in read-only `go vet ./...` / `StaticAnalyzer` diagnostics (same zero-test enforcement scope as `arm6_layered_ci_complement`).
 
 ### Quota Guardrails (`run_review_eval.py`)
 
@@ -200,13 +200,13 @@ python3 benchmarks/code-review/qualify_models.py \
 
 `qualify_models.py` classifies each `(model, effort)` per pass as `QUALIFIED`, `BORDERLINE`, or `NOT_QUALIFIED` (override via `--thresholds-json`):
 
-- **Pass 1 (Decompose):** `QUALIFIED` requires valid JSON `>= 95%`, layer coverage `>= 85%`, claim coverage `>= 80%`, and mean tokens `<= 25,000` (`BORDERLINE` down to `80%` / `60%` / `40,000`, or when structured `pass1` layer/claim telemetry is absent).
-- **Pass 2 (Audit):** `QUALIFIED` requires cross-file recall `>= 75%` and `MISSING_TEST_PREDICTED_FAIL` / `test_gap` recall `>= 67%` (`BORDERLINE` down to `50%` / `33%`).
+- **Pass 1 (Decompose):** `QUALIFIED` requires valid JSON `>= 95%`, layer coverage `>= 85%`, claim coverage `>= 80%`, and mean trial tokens `<= 25,000` (`BORDERLINE` down to `80%` / `60%` / `40,000`, or when structured `pass1` layer/claim telemetry is absent). Because the combined layered prompt does not yet expose independently measured per-pass token counts, `pass1.mean_tokens` is evaluated as a **whole-trial proxy** (`pass1.tokens_basis = "whole_trial_proxy"`).
+- **Pass 2 (Audit):** `QUALIFIED` requires cross-file recall `>= 75%` and `MISSING_TEST_PREDICTED_FAIL` / `test_gap` recall `>= 67%` (`BORDERLINE` down to `50%` / `33%`). `pass2.pass2_tokens` is reported as `null` when `pass2.tokens` is omitted or `0` (whole-trial usage remains in `budget_summary` only).
 - **Pass 3 (Defender):** `QUALIFIED` requires Clean-PR FP% `= 0%`, FP suppression `>= 60%`, and TP preservation `>= 90%` (`BORDERLINE` up to `34%` Clean-PR FP%, `>= 40%` FP suppression, `>= 75%` TP preservation, or when Defender draft/kept telemetry is absent).
 
 ### Adding New Models, Effort Levels, or PRs
 
-1. **New model or effort level:** pass it via `--models` / `--efforts` (for `qualify_models.py --dry-run`) and `--model` / `--reasoning-effort` (for `run_review_eval.py`). Add its `(input_per_1m, output_per_1m)` rate to `DEFAULT_PRICING_PER_1M_TOKENS` in `run_review_eval.py`; otherwise the fail-closed fallback rate (`$15/$60` per 1M) applies automatically.
+1. **New model or effort level:** pass it via `--models` / `--efforts` (for `qualify_models.py --dry-run`) and `--model` / `--reasoning-effort` (for `run_review_eval.py`). Nonempty `--reasoning-effort` overrides are supported **only** on `codex` and `codex-alpha` and are rejected on `agy` and `claude` (omit `--reasoning-effort` for model-only runs on those backends). Add the model's `(input_per_1m, output_per_1m)` rate to `DEFAULT_PRICING_PER_1M_TOKENS` in `run_review_eval.py`; otherwise the fail-closed fallback rate (`$15/$60` per 1M) applies automatically.
 2. **New qualification PR:** pin exact `base_sha`, `head_sha`, and (for `hard_multifile`) `fix_commit_shas` in `manifests/qualify_n8.json` (keeping `6..8` tasks total, `qual_bucket` in `{"hard_multifile", "clean_control", "claim_or_test_gap"}`, `changed_lines >= 20` on clean controls, positive-integer `expected_layers_total` and `expected_claims_total` values >= 1 on every task set independently of model output as the Pass 1 coverage denominators, and matching `count` / `hard_count` / `clean_count` / `claim_gap_count` / `golden_comments_count`). Re-run `prepare_corpus.py --validate-manifests` and `test_qualify_models.py`.
 3. **Custom thresholds:** supply `--thresholds-json path/to/thresholds.json` to `qualify_models.py` without editing code.
 

@@ -437,6 +437,8 @@ class TestQuotaGuardrailsAndResume(unittest.TestCase):
                         str(manifest_path),
                         "--arms",
                         "arm6_layered_ci_complement,arm7_with_go_vet",
+                        "--backend",
+                        "codex",
                         "--model",
                         "gpt-6.2-medium",
                         "--reasoning-effort",
@@ -2272,7 +2274,7 @@ class TestQualifyModelsScorecard(unittest.TestCase):
             out_path = td_path / "out.json"
             calls: list[str] = []
 
-            def fail_once(**kwargs):
+            def fail_known_usage(**kwargs):
                 calls.append(kwargs["task"]["task_id"])
                 return {
                     "task": kwargs["task"],
@@ -2283,21 +2285,23 @@ class TestQualifyModelsScorecard(unittest.TestCase):
                     "reasoning_effort": "",
                     "treedb_bin_fp": rre.treedb_bin_fingerprint(kwargs["treedb_bin"]),
                     "ok": False,
-                    "error": "timeout",
-                    "usage_unknown": True,
+                    "error": "rate_limit_after_usage",
+                    "usage_unknown": False,
+                    "token_usage_known": True,
+                    "cost_usage_known": True,
                     "summary": "",
                     "findings": [],
                     "citation_check": {"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0},
                     "wall_seconds": 10.0,
-                    "total_tokens": 0,
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                    "cost_usd": 0.0,
-                    "num_turns": 0,
+                    "total_tokens": 50000,
+                    "input_tokens": 40000,
+                    "output_tokens": 10000,
+                    "cost_usd": 0.32,
+                    "num_turns": 1,
                 }
 
-            # Run 1: fails task 0, charges 50,000, stops with exit 3.
-            with mock.patch.object(rre, "run_single_trial", side_effect=fail_once), redirect_stdout(io.StringIO()):
+            # Run 1: fails task 0 with known 50,000 tokens, stops with exit 3 at 50,000 cap.
+            with mock.patch.object(rre, "run_single_trial", side_effect=fail_known_usage), redirect_stdout(io.StringIO()):
                 rc1 = rre.main(
                     [
                         "--manifest",
@@ -2319,7 +2323,7 @@ class TestQualifyModelsScorecard(unittest.TestCase):
 
             # Run 2: resume with same 50,000 cap must stop BEFORE relaunching task 0!
             calls.clear()
-            with mock.patch.object(rre, "run_single_trial", side_effect=fail_once), redirect_stdout(io.StringIO()):
+            with mock.patch.object(rre, "run_single_trial", side_effect=fail_known_usage), redirect_stdout(io.StringIO()):
                 rc2 = rre.main(
                     [
                         "--manifest",
@@ -3119,6 +3123,657 @@ class TestQualifyModelsScorecard(unittest.TestCase):
             self.assertEqual(saved["prior_budget_charges"][0]["budget_charged_tokens"], 9000)
             self.assertAlmostEqual(saved["prior_budget_charges"][0]["budget_charged_cost_usd"], 0.06, places=6)
             self.assertEqual(saved["budget_summary"]["total_tokens"], 19000)
+
+    def test_issue_630_followup_regressions(self) -> None:
+        # 1. PRRT_kwDOV7_xSs7Gjdwz / PRRT_kwDOV7_xSs7Gjhga: exclude out-of-manifest tasks
+        #    from qualification metrics while retaining charges; keep raw-task fallback when manifest=None.
+        here = Path(__file__).resolve().parent
+        qual_manifest = json.loads((here / "manifests" / "qualify_n8.json").read_text(encoding="utf-8"))
+        sentry_manifest = json.loads((here / "manifests" / "martian_n20_pilot.json").read_text(encoding="utf-8"))
+        sentry_task = next(t for t in sentry_manifest["tasks"] if t["task_id"] == "martian__sentry__sentry__93824")
+
+        in_manifest_trials = []
+        for idx, t in enumerate(qual_manifest["tasks"]):
+            findings = []
+            matched = []
+            for gi, gc in enumerate(t.get("golden_comments") or []):
+                if t["task_id"] == "qual_hard__treedb__462" and qm._is_missing_test_golden(gc):
+                    continue
+                matched.append(gi)
+            in_manifest_trials.append(
+                {
+                    "attempt_id": f"oom-in-{idx}",
+                    "task": t,
+                    "arm": "arm6_layered_ci_complement",
+                    "model": "m-oom",
+                    "reasoning_effort": "medium",
+                    "ok": True,
+                    "wall_seconds": 2.0,
+                    "total_tokens": 5000,
+                    "input_tokens": 4000,
+                    "output_tokens": 1000,
+                    "cost_usd": 0.05,
+                    "findings": findings,
+                    "matched_golden_indices": matched,
+                    "pass1": {
+                        "valid_json": True,
+                        "change_layers": [f"L{i}" for i in range(t.get("expected_layers_total", 1))],
+                        "claim_ledger": [f"C{i}" for i in range(t.get("expected_claims_total", 1))],
+                    },
+                }
+            )
+        base_rep = qm.score_qualification_trials(in_manifest_trials, manifest=qual_manifest)
+        base_row = base_rep["scorecard"][0]
+        self.assertEqual(base_row["pass2"]["status"], qm.STATUS_BORDERLINE)
+        base_mtest_hits = base_row["pass2"]["missing_test_hits"]
+        base_mtest_total = base_row["pass2"]["missing_test_total"]
+
+        # Add out-of-manifest bug trial matching its golden comments + out-of-manifest clean FP trial.
+        oom_bug_trial = {
+            "attempt_id": "oom-sentry-93824",
+            "task": sentry_task,
+            "arm": "arm6_layered_ci_complement",
+            "model": "m-oom",
+            "reasoning_effort": "medium",
+            "ok": True,
+            "wall_seconds": 2.0,
+            "total_tokens": 9000,
+            "input_tokens": 7000,
+            "output_tokens": 2000,
+            "cost_usd": 0.09,
+            "findings": [],
+            "matched_golden_indices": list(range(len(sentry_task.get("golden_comments") or []))),
+        }
+        oom_clean_trial = {
+            "attempt_id": "oom-clean-fp",
+            "task": {
+                "task_id": "other_repo__clean__999",
+                "repo": "other/repo",
+                "is_clean": True,
+                "golden_comments": [],
+            },
+            "arm": "arm6_layered_ci_complement",
+            "model": "m-oom",
+            "reasoning_effort": "medium",
+            "ok": True,
+            "wall_seconds": 1.0,
+            "total_tokens": 3000,
+            "input_tokens": 2400,
+            "output_tokens": 600,
+            "cost_usd": 0.03,
+            "findings": [{"file": "a.go", "line": 1, "severity": "High", "category": "bug", "title": "FP", "explanation": "fp"}],
+        }
+        with_oom = qm.score_qualification_trials(
+            in_manifest_trials + [oom_bug_trial, oom_clean_trial],
+            manifest=qual_manifest,
+        )
+        oom_row = with_oom["scorecard"][0]
+        self.assertTrue(oom_row["complete"])
+        self.assertEqual(oom_row["observed_tasks"], len(qual_manifest["tasks"]))
+        self.assertEqual(oom_row["pass2"]["status"], qm.STATUS_BORDERLINE)
+        self.assertEqual(oom_row["pass2"]["missing_test_hits"], base_mtest_hits)
+        self.assertEqual(oom_row["pass2"]["missing_test_total"], base_mtest_total)
+        self.assertEqual(oom_row["pass3"]["clean_pr_fp_count"], 0)
+        self.assertEqual(len(oom_row["out_of_manifest"]), 2)
+        self.assertEqual(with_oom["budget_summary"]["out_of_manifest_count"], 2)
+        self.assertEqual(
+            with_oom["budget_summary"]["total_tokens"],
+            base_rep["budget_summary"]["total_tokens"] + 12000,
+        )
+        self.assertAlmostEqual(
+            with_oom["budget_summary"]["estimated_cost_usd"],
+            base_rep["budget_summary"]["estimated_cost_usd"] + 0.12,
+            places=4,
+        )
+        self.assertIn("Out-of-Manifest Evidence", qm.render_markdown_report(with_oom))
+
+        # Raw-task fallback preserved when manifest is omitted.
+        no_manifest_rep = qm.score_qualification_trials([oom_clean_trial], manifest=None)
+        self.assertEqual(no_manifest_rep["scorecard"][0]["pass3"]["clean_pr_fp_count"], 1)
+        self.assertEqual(no_manifest_rep["budget_summary"]["out_of_manifest_count"], 0)
+
+        # 2. PRRT_kwDOV7_xSs7GjhgV: missing-test finding must NOT match production-defect golden.
+        rollover_task = next(t for t in qual_manifest["tasks"] if t["task_id"] == "qual_hard__treedb__462")
+        goldens = list(rollover_task["golden_comments"])
+        prod_indices = {i for i, g in enumerate(goldens) if not qm._is_missing_test_golden(g)}
+        test_indices = {i for i, g in enumerate(goldens) if qm._is_missing_test_golden(g)}
+        self.assertTrue(prod_indices)
+        self.assertTrue(test_indices)
+        test_only_finding = {
+            "file": "collections/native_domain_rollover.go",
+            "line": 120,
+            "category": "MISSING_TEST_PREDICTED_FAIL",
+            "title": "Missing regression test for prepareNativeEngineRollover pendingTextBackfill rollover fence",
+            "explanation": (
+                "Add a regression test covering prepareNativeEngineRollover keeping "
+                "pendingTextBackfill fence across rollover before draining."
+            ),
+            "evidence_symbols": ["prepareNativeEngineRollover", "pendingTextBackfill"],
+        }
+        matched_idx, _ = qm._match_goldens_for_trial(goldens, [test_only_finding])
+        self.assertFalse(matched_idx & prod_indices)
+        self.assertTrue(matched_idx & test_indices)
+
+        # 3. PRRT_kwDOV7_xSs7GjhgY: preserve successful trial evidence when a later checkpoint
+        #    carries only its charge in prior_budget_charges (charge counted once; failures still suppressed).
+        task0 = qual_manifest["tasks"][0]
+        cp_a = {
+            "run_id": "run-a",
+            "model": "cand-a",
+            "reasoning_effort": "medium",
+            "arms": {
+                "arm6_layered_ci_complement": [
+                    {
+                        "attempt_id": "ok-a-1",
+                        "run_id": "run-a",
+                        "task": task0,
+                        "ok": True,
+                        "wall_seconds": 3.0,
+                        "total_tokens": 10000,
+                        "input_tokens": 8000,
+                        "output_tokens": 2000,
+                        "cost_usd": 0.10,
+                        "findings": [],
+                    },
+                    {
+                        "attempt_id": "fail-a-1",
+                        "run_id": "run-a",
+                        "task": task0,
+                        "ok": False,
+                        "error": "boom",
+                        "wall_seconds": 1.0,
+                        "total_tokens": 4000,
+                        "input_tokens": 3200,
+                        "output_tokens": 800,
+                        "cost_usd": 0.04,
+                        "findings": [],
+                    },
+                ]
+            },
+        }
+        cp_b = {
+            "run_id": "run-b",
+            "resumed_from_run_id": "run-a",
+            "model": "cand-b",
+            "reasoning_effort": "medium",
+            "prior_budget_charges": [
+                {
+                    "attempt_id": "ok-a-1",
+                    "run_id": "run-a",
+                    "arm": "arm6_layered_ci_complement",
+                    "task_id": task0["task_id"],
+                    "ok": True,
+                    "budget_charged_tokens": 12000,
+                    "budget_charged_cost_usd": 0.12,
+                },
+                {
+                    "attempt_id": "fail-a-1",
+                    "run_id": "run-a",
+                    "arm": "arm6_layered_ci_complement",
+                    "task_id": task0["task_id"],
+                    "ok": False,
+                    "budget_charged_tokens": 4000,
+                    "budget_charged_cost_usd": 0.04,
+                },
+            ],
+            "arms": {
+                "arm6_layered_ci_complement": [
+                    {
+                        "attempt_id": "ok-b-1",
+                        "run_id": "run-b",
+                        "task": task0,
+                        "ok": True,
+                        "wall_seconds": 2.0,
+                        "total_tokens": 8000,
+                        "input_tokens": 6400,
+                        "output_tokens": 1600,
+                        "cost_usd": 0.08,
+                        "findings": [],
+                    }
+                ]
+            },
+        }
+        rec_trials, rec_priors = qm.reconcile_checkpoint_payloads([cp_a, cp_b])
+        rec_ids = [t["attempt_id"] for t in rec_trials]
+        self.assertIn("ok-a-1", rec_ids)
+        self.assertIn("ok-b-1", rec_ids)
+        self.assertNotIn("fail-a-1", rec_ids)
+        self.assertEqual([p["attempt_id"] for p in rec_priors], ["fail-a-1"])
+        rec_rep = qm.score_qualification_trials(rec_trials, manifest=qual_manifest, prior_budget_charges=rec_priors)
+        models_seen = {r["model"] for r in rec_rep["scorecard"]}
+        self.assertEqual(models_seen, {"cand-a", "cand-b"})
+        # Total tokens: ok-a-1 max(10000, 12000) + ok-b-1 8000 + fail-a-1 prior 4000 = 24000 (counted once).
+        self.assertEqual(rec_rep["budget_summary"]["total_tokens"], 24000)
+        self.assertAlmostEqual(rec_rep["budget_summary"]["estimated_cost_usd"], 0.24, places=4)
+        self.assertEqual(rec_rep["budget_summary"]["prior_budget_charges_count"], 1)
+
+        # Also verify direct call to score_qualification_trials without reconcile_checkpoint_payloads.
+        direct_rep = qm.score_qualification_trials(
+            [{**t, "model": "cand-a"} for t in cp_a["arms"]["arm6_layered_ci_complement"]]
+            + [{**t, "model": "cand-b"} for t in cp_b["arms"]["arm6_layered_ci_complement"]],
+            manifest=qual_manifest,
+            prior_budget_charges=cp_b["prior_budget_charges"],
+        )
+        self.assertEqual({r["model"] for r in direct_rep["scorecard"]}, {"cand-a", "cand-b"})
+        self.assertEqual(direct_rep["budget_summary"]["total_tokens"], 24000)
+
+        # 4. PRRT_kwDOV7_xSs7Gjhgb: do not attribute whole-trial tokens to pass2 when pass2.tokens is 0.
+        p2_zero_trial = {
+            "attempt_id": "p2-zero-1",
+            "task": task0,
+            "arm": "arm6_layered_ci_complement",
+            "model": "m-tok",
+            "reasoning_effort": "medium",
+            "ok": True,
+            "wall_seconds": 3.0,
+            "total_tokens": 45000,
+            "input_tokens": 36000,
+            "output_tokens": 9000,
+            "cost_usd": 0.45,
+            "findings": [],
+            "pass1": {
+                "valid_json": True,
+                "change_layers": [f"L{i}" for i in range(task0.get("expected_layers_total", 1))],
+                "claim_ledger": [f"C{i}" for i in range(task0.get("expected_claims_total", 1))],
+            },
+            "pass2": {"failure_modes_checked": ["liveness"], "tokens": 0},
+        }
+        p2_zero_rep = qm.score_qualification_trials([p2_zero_trial], manifest=qual_manifest)
+        p2_zero_row = p2_zero_rep["scorecard"][0]
+        self.assertIsNone(p2_zero_row["pass2"]["pass2_tokens"])
+        self.assertEqual(p2_zero_row["pass2"]["pass2_tokens_measured_trials"], 0)
+        self.assertEqual(p2_zero_row["pass1"]["tokens_basis"], "whole_trial_proxy")
+        self.assertEqual(p2_zero_rep["budget_summary"]["total_tokens"], 45000)
+        self.assertTrue(any("whole-trial proxy" in n for n in p2_zero_row["pass1"]["notes"]))
+
+        # 5. PRRT_kwDOV7_xSs7Gjhgc: reject Defender measurements contradicting defender_skipped=true.
+        contradictory_skip = {
+            "defender_skipped": True,
+            "draft_findings": 2,
+            "kept_findings": 1,
+            "disproved_findings": 1,
+            "false_positive_drafts": 1,
+            "false_positive_kept": 0,
+            "true_positive_drafts": 1,
+            "true_positive_kept": 1,
+        }
+        self.assertEqual(
+            qm._extract_valid_defender_counts(contradictory_skip, is_clean=False, findings_count=1),
+            (None, None),
+        )
+        self.assertEqual(
+            qm._extract_valid_defender_counts(
+                {"defender_skipped": "true", "false_positive_drafts": 1, "false_positive_kept": 0},
+                is_clean=False,
+                findings_count=0,
+            ),
+            (None, None),
+        )
+        contra_rep = qm.score_qualification_trials(
+            [
+                {
+                    **p2_zero_trial,
+                    "attempt_id": "contra-skip-1",
+                    "findings": [{"file": "x.go", "line": 1, "severity": "High", "category": "bug", "title": "t", "explanation": "e"}],
+                    "pass3": contradictory_skip,
+                }
+            ],
+            manifest=qual_manifest,
+        )
+        contra_p3 = contra_rep["scorecard"][0]["pass3"]
+        self.assertIsNone(contra_p3["fp_suppression_rate"])
+        self.assertIsNone(contra_p3["tp_preservation_rate"])
+
+        # 6. PRRT_kwDOV7_xSs7Gjhge: reject nonempty --reasoning-effort on agy/claude; allow model-only.
+        with tempfile.TemporaryDirectory(prefix="cr_effort_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=1)
+            for unsupported_backend in ("agy", "claude"):
+                with self.assertRaises(ValueError):
+                    rre.build_backend_invocation(
+                        backend=unsupported_backend,
+                        model="some-model",
+                        arm="arm0_diff_only",
+                        workdir=td_path,
+                        prompt="hi",
+                        td_path=td_path / f"tmp_{unsupported_backend}",
+                        reasoning_effort="medium",
+                    )
+                with self.assertRaises(SystemExit) as ctx:
+                    rre.main(
+                        [
+                            "--manifest",
+                            str(manifest_path),
+                            "--backend",
+                            unsupported_backend,
+                            "--model",
+                            "some-model",
+                            "--reasoning-effort",
+                            "medium",
+                            "--dry-run",
+                            "--out",
+                            str(td_path / f"out_{unsupported_backend}.json"),
+                        ]
+                    )
+                self.assertIn("only supported for backends", str(ctx.exception))
+                # Model-only run without --reasoning-effort succeeds.
+                with redirect_stdout(io.StringIO()):
+                    rc_ok = rre.main(
+                        [
+                            "--manifest",
+                            str(manifest_path),
+                            "--backend",
+                            unsupported_backend,
+                            "--model",
+                            "some-model",
+                            "--dry-run",
+                            "--out",
+                            str(td_path / f"out_{unsupported_backend}_ok.json"),
+                        ]
+                    )
+                self.assertEqual(rc_ok, 0)
+
+        # 8. PRRT_kwDOV7_xSs7Gjhgj: guard numeric conversions against unicode digits & overflow.
+        self.assertIsNone(rre._parse_nonneg_int("¹"))
+        self.assertIsNone(rre._parse_nonneg_int("9" * 5000))
+        self.assertEqual(rre._parse_nonneg_int("123"), 123)
+        self.assertIsNone(rre._parse_nonneg_float(10**400))
+        self.assertEqual(rre._parse_nonneg_float("1.25"), 1.25)
+
+        class OverflowExitProc:
+            returncode = 1
+
+            def communicate(self, timeout=None):
+                return ("stdout", "stderr")
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 1
+
+        with mock.patch.object(rre.subprocess, "Popen", return_value=OverflowExitProc()), mock.patch.object(
+            rre, "_parse_claude_output", side_effect=OverflowError("int too large to convert to float")
+        ):
+            res_ov = rre.run_backend_cli(
+                backend="claude", model="claude-sonnet-5-5", arm="arm0_diff_only", workdir=Path("."), prompt="hi"
+            )
+        self.assertFalse(res_ov["ok"])
+        self.assertTrue(res_ov["usage_unknown"])
+        self.assertIn("usage parse error", res_ov["error"])
+
+        # 9. PRRT_kwDOV7_xSs7Gjhgl (Major): preserve unknown_usage_stop across two consecutive
+        #    resumes even when reservation is positive and token cap exceeds reservation.
+        for extra_flags in ({}, {"token_usage_known": False}):
+            with tempfile.TemporaryDirectory(prefix="cr_unk_resume_") as td:
+                td_path = Path(td)
+                manifest_path = _make_sample_manifest(td_path, count=2)
+                out_path = td_path / "out.json"
+                calls: list[str] = []
+
+                def timeout_trial(**kwargs):
+                    calls.append(kwargs["task"]["task_id"])
+                    return {
+                        "task": kwargs["task"],
+                        "arm": kwargs["arm"],
+                        "backend": kwargs["backend"],
+                        "model": kwargs["model"],
+                        "runner_bin": "",
+                        "reasoning_effort": "",
+                        "treedb_bin_fp": rre.treedb_bin_fingerprint(kwargs["treedb_bin"]),
+                        "ok": False,
+                        "error": "timed out after 240s",
+                        "usage_unknown": True,
+                        "summary": "",
+                        "findings": [],
+                        "citation_check": {"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0},
+                        "wall_seconds": 240.0,
+                        "total_tokens": 0,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "cost_usd": 0.0,
+                        "num_turns": 0,
+                        **extra_flags,
+                    }
+
+                with mock.patch.object(rre, "run_single_trial", side_effect=timeout_trial), redirect_stdout(io.StringIO()):
+                    rc1 = rre.main(
+                        [
+                            "--manifest",
+                            str(manifest_path),
+                            "--arms",
+                            "arm6_layered_ci_complement",
+                            "--model",
+                            "gpt-6.2-medium",
+                            "--max-total-tokens",
+                            "200000",
+                            "--est-tokens-per-trial",
+                            "50000",
+                            "--out",
+                            str(out_path),
+                        ]
+                    )
+                self.assertEqual(rc1, rre.BUDGET_STOP_EXIT_CODE)
+                self.assertEqual(len(calls), 1)
+
+                # Two consecutive resumes with cap well above the 50,000 reservation must BOTH stop.
+                for resume_idx in (1, 2):
+                    calls.clear()
+                    with mock.patch.object(rre, "run_single_trial", side_effect=timeout_trial), redirect_stdout(io.StringIO()):
+                        rc_r = rre.main(
+                            [
+                                "--manifest",
+                                str(manifest_path),
+                                "--arms",
+                                "arm6_layered_ci_complement",
+                                "--model",
+                                "gpt-6.2-medium",
+                                "--max-total-tokens",
+                                "200000",
+                                "--est-tokens-per-trial",
+                                "50000",
+                                "--resume",
+                                "--out",
+                                str(out_path),
+                            ]
+                        )
+                    self.assertEqual(rc_r, rre.BUDGET_STOP_EXIT_CODE, f"extra_flags={extra_flags} resume={resume_idx}")
+                    self.assertEqual(calls, [], f"extra_flags={extra_flags} resume={resume_idx}")
+                    saved_r = json.loads(out_path.read_text(encoding="utf-8"))
+                    self.assertTrue(saved_r["budget_summary"]["budget_stopped"])
+                    self.assertIn("unknown_usage_stop", saved_r["budget_summary"]["budget_stop_reason"])
+
+        # 10. PRRT_kwDOV7_xSs7Gjhgm: dry-run shows quota stops already known from resumed checkpoint.
+        with tempfile.TemporaryDirectory(prefix="cr_dry_stop_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=2)
+            manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+            out_path = td_path / "resumed.json"
+            out_path.write_text(
+                json.dumps(
+                    {
+                        "run_id": "prior-1",
+                        "prior_budget_charges": [
+                            {
+                                "attempt_id": "p-1",
+                                "arm": "arm6_layered_ci_complement",
+                                "task_id": manifest_obj["tasks"][0]["task_id"],
+                                "ok": False,
+                                "budget_charged_tokens": 50000,
+                                "budget_charged_cost_usd": 0.25,
+                                "usage_unknown": False,
+                            }
+                        ],
+                        "arms": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_dr = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--model",
+                        "gpt-6.2-medium",
+                        "--max-total-tokens",
+                        "50000",
+                        "--resume",
+                        "--dry-run",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc_dr, 0)
+            out_txt = buf.getvalue()
+            self.assertIn("cached_tokens=50000", out_txt)
+            self.assertIn("eligible_to_launch=0", out_txt)
+            self.assertIn("quota_stop=true", out_txt)
+            self.assertIn("NOT eligible to launch", out_txt)
+            self.assertIn(manifest_obj["tasks"][0]["task_id"], out_txt)
+
+        # 11. PRRT_kwDOV7_xSs7Gjhgq: reject directory --out before paid work; keep dry-run read-only
+        #     and preserve existing checkpoint on resume preflight.
+        with tempfile.TemporaryDirectory(prefix="cr_out_val_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=1)
+            dir_out = td_path / "existing_dir"
+            dir_out.mkdir()
+            with mock.patch.object(rre, "run_single_trial") as mocked:
+                with self.assertRaises(SystemExit) as ctx:
+                    rre.main(
+                        [
+                            "--manifest",
+                            str(manifest_path),
+                            "--arms",
+                            "arm6_layered_ci_complement",
+                            "--model",
+                            "gpt-6.2-medium",
+                            "--out",
+                            str(dir_out),
+                        ]
+                    )
+            self.assertIn("not a directory", str(ctx.exception))
+            mocked.assert_not_called()
+
+            # Dry-run must NOT create missing parent directories.
+            missing_parent_out = td_path / "new_parent" / "plan.json"
+            with redirect_stdout(io.StringIO()):
+                rc_ro = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--model",
+                        "gpt-6.2-medium",
+                        "--dry-run",
+                        "--out",
+                        str(missing_parent_out),
+                    ]
+                )
+            self.assertEqual(rc_ro, 0)
+            self.assertFalse(missing_parent_out.parent.exists())
+
+            # Resume dry-run preflight preserves existing checkpoint contents untouched.
+            existing_cp = td_path / "keep.json"
+            sentinel = json.dumps({"run_id": "keep-me", "arms": {}, "prior_budget_charges": []}) + "\n"
+            existing_cp.write_text(sentinel, encoding="utf-8")
+            with redirect_stdout(io.StringIO()):
+                rc_keep = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--model",
+                        "gpt-6.2-medium",
+                        "--resume",
+                        "--dry-run",
+                        "--out",
+                        str(existing_cp),
+                    ]
+                )
+            self.assertEqual(rc_keep, 0)
+            self.assertEqual(existing_cp.read_text(encoding="utf-8"), sentinel)
+
+        # 12. PRRT_kwDOV7_xSs7Gjhgu: Decimal precision stops after 10 x $0.01 charges at --max-cost-usd 0.10.
+        with tempfile.TemporaryDirectory(prefix="cr_decimal_cap_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=12)
+            out_path = td_path / "decimal.json"
+            calls = []
+
+            def penny_trial(**kwargs):
+                calls.append(kwargs["task"]["task_id"])
+                return {
+                    "task": kwargs["task"],
+                    "arm": kwargs["arm"],
+                    "backend": kwargs["backend"],
+                    "model": kwargs["model"],
+                    "runner_bin": "",
+                    "reasoning_effort": "",
+                    "treedb_bin_fp": rre.treedb_bin_fingerprint(kwargs["treedb_bin"]),
+                    "ok": True,
+                    "error": "",
+                    "summary": "ok",
+                    "findings": [],
+                    "citation_check": {"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0},
+                    "wall_seconds": 1.0,
+                    "total_tokens": 100,
+                    "input_tokens": 80,
+                    "output_tokens": 20,
+                    "cost_usd": 0.01,
+                    "num_turns": 1,
+                }
+
+            with mock.patch.object(rre, "run_single_trial", side_effect=penny_trial), redirect_stdout(io.StringIO()):
+                rc_d1 = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--model",
+                        "gpt-6.2-medium",
+                        "--max-prs",
+                        "12",
+                        "--max-cost-usd",
+                        "0.10",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc_d1, rre.BUDGET_STOP_EXIT_CODE)
+            self.assertEqual(len(calls), 10)
+            saved_d1 = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(saved_d1["budget_summary"]["total_cost_usd"], 0.10, places=6)
+
+            # Resume with same checkpoint (10 x $0.01 loaded from JSON) must also stop before trial 11.
+            calls.clear()
+            with mock.patch.object(rre, "run_single_trial", side_effect=penny_trial), redirect_stdout(io.StringIO()):
+                rc_d2 = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--model",
+                        "gpt-6.2-medium",
+                        "--max-prs",
+                        "12",
+                        "--max-cost-usd",
+                        "0.10",
+                        "--resume",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc_d2, rre.BUDGET_STOP_EXIT_CODE)
+            self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

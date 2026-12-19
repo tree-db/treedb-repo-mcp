@@ -94,6 +94,13 @@ def _extract_valid_defender_counts(
     Returns `(None, None)` if any present count is malformed or contradicts
     `draft_findings`, `is_clean`, or `len(findings)`.
     """
+    if p3.get("defender_skipped") is not None and not isinstance(p3.get("defender_skipped"), bool):
+        return None, None
+    if p3.get("defender_skipped") is True:
+        # Defender was skipped: reject any contradictory draft/count telemetry;
+        # valid zero-draft skips are credited separately by _is_valid_defender_skip.
+        return None, None
+
     draft_findings: int | None = None
     if "draft_findings" in p3 and p3.get("draft_findings") is not None:
         raw_drafts = p3.get("draft_findings")
@@ -364,7 +371,8 @@ def _match_goldens_for_trial(
             continue
 
         for fi, f in enumerate(findings):
-            if g_is_test and not _is_missing_test_finding(f):
+            f_is_test = _is_missing_test_finding(f)
+            if g_is_test != f_is_test:
                 continue
             f_file = jg.normalize_rel_path(str(f.get("file") or ""))
             f_text = f"{f.get('title', '')} {f.get('explanation', '')}"
@@ -391,7 +399,7 @@ def _match_goldens_for_trial(
             )
             missing_test_specific = (
                 g_is_test
-                and _is_missing_test_finding(f)
+                and f_is_test
                 and (
                     (same_file and overlap >= 2 and (shared_idents >= 1 or overlap_ratio >= 0.25))
                     or strong_lexical
@@ -434,7 +442,7 @@ def _classify_pass1(
         notes.append("valid_json_rate below borderline floor")
         return STATUS_NOT_QUALIFIED, notes
     if mean_tokens > thresholds["borderline_mean_tokens"]:
-        notes.append("mean_tokens exceeds borderline ceiling")
+        notes.append("mean_tokens (whole-trial proxy) exceeds borderline ceiling")
         return STATUS_NOT_QUALIFIED, notes
     if layer_coverage is not None and layer_coverage < thresholds["borderline_layer_coverage"]:
         notes.append("layer_coverage below borderline floor")
@@ -619,6 +627,20 @@ def _legacy_failed_charge_signature(rec: dict[str, Any], *, is_prior_entry: bool
     return (arm, tid, err, tok, cost)
 
 
+def _merge_prior_charge_onto_trial(trial: dict[str, Any], prior: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of `trial` preserving the maximum recorded budget charge from `prior`."""
+    merged = dict(trial)
+    p_tok = float(prior.get("budget_charged_tokens") or 0) if _is_finite_number(prior.get("budget_charged_tokens")) else 0.0
+    t_tok = float(trial.get("budget_charged_tokens") or trial.get("total_tokens") or 0) if _is_finite_number(trial.get("budget_charged_tokens") or trial.get("total_tokens")) else 0.0
+    if p_tok > t_tok:
+        merged["budget_charged_tokens"] = int(p_tok)
+    p_cost = float(prior.get("budget_charged_cost_usd") or 0) if _is_finite_number(prior.get("budget_charged_cost_usd")) else 0.0
+    t_cost = float(trial.get("budget_charged_cost_usd") or trial.get("cost_usd") or 0) if _is_finite_number(trial.get("budget_charged_cost_usd") or trial.get("cost_usd")) else 0.0
+    if p_cost > t_cost:
+        merged["budget_charged_cost_usd"] = round(p_cost, 6)
+    return merged
+
+
 def reconcile_checkpoint_payloads(
     payloads: Sequence[Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -706,19 +728,36 @@ def reconcile_checkpoint_payloads(
 
     all_priors_raw = [p for plist in per_payload_priors for p in plist]
     deduped_priors, superseded_ids = _dedupe_prior_charges(all_priors_raw)
+    prior_by_attempt_id = {
+        str(p.get("attempt_id") or "").strip(): p
+        for p in deduped_priors
+        if str(p.get("attempt_id") or "").strip()
+    }
 
     reconciled_trials: list[dict[str, Any]] = []
     seen_trial_ids: set[str] = set()
+    kept_ok_attempt_ids: set[str] = set()
     for tlist in per_payload_trials:
         for t in tlist:
             aid = str(t.get("attempt_id") or "").strip()
             if aid:
-                if aid in superseded_ids or aid in seen_trial_ids:
+                if aid in seen_trial_ids:
                     continue
+                if aid in superseded_ids:
+                    if not bool(t.get("ok")):
+                        continue
+                    # Preserve full successful trial evidence when a later checkpoint carries only its charge.
+                    t = _merge_prior_charge_onto_trial(t, prior_by_attempt_id[aid])
+                    kept_ok_attempt_ids.add(aid)
                 seen_trial_ids.add(aid)
             reconciled_trials.append(t)
 
-    return reconciled_trials, deduped_priors
+    filtered_priors = [
+        p
+        for p in deduped_priors
+        if str(p.get("attempt_id") or "").strip() not in kept_ok_attempt_ids
+    ]
+    return reconciled_trials, filtered_priors
 
 
 def _task_revision_mismatch_reason(raw_task: dict[str, Any], manifest_task: dict[str, Any]) -> str:
@@ -746,29 +785,48 @@ def score_qualification_trials(
         k: dict(DEFAULT_THRESHOLDS[k]) | dict((thresholds or {}).get(k) or {})
         for k in ("pass1", "pass2", "pass3")
     }
+    has_manifest = isinstance(manifest, dict) and isinstance(manifest.get("tasks"), list)
     manifest_tasks: dict[str, dict[str, Any]] = {}
-    if isinstance(manifest, dict):
+    if has_manifest:
         for t in manifest.get("tasks") or []:
             if isinstance(t, dict) and t.get("task_id"):
                 manifest_tasks[str(t["task_id"])] = t
 
     deduped_priors, superseded_attempt_ids = _dedupe_prior_charges(prior_budget_charges)
+    prior_by_attempt_id = {
+        str(p.get("attempt_id") or "").strip(): p
+        for p in deduped_priors
+        if str(p.get("attempt_id") or "").strip()
+    }
 
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     seen_trial_attempt_ids: set[str] = set()
+    kept_ok_attempt_ids: set[str] = set()
     for t in trials:
         aid = str(t.get("attempt_id") or "").strip()
         if aid:
-            if aid in superseded_attempt_ids or aid in seen_trial_attempt_ids:
+            if aid in seen_trial_attempt_ids:
                 continue
+            if aid in superseded_attempt_ids:
+                if not bool(t.get("ok")):
+                    continue
+                t = _merge_prior_charge_onto_trial(t, prior_by_attempt_id[aid])
+                kept_ok_attempt_ids.add(aid)
             seen_trial_attempt_ids.add(aid)
         model = str(t.get("model") or "unknown").strip() or "unknown"
         effort = str(t.get("reasoning_effort") or t.get("effort") or "default").strip() or "default"
         grouped[(model, effort)].append(t)
 
+    deduped_priors = [
+        p
+        for p in deduped_priors
+        if str(p.get("attempt_id") or "").strip() not in kept_ok_attempt_ids
+    ]
+
     scorecard: list[dict[str, Any]] = []
     per_task: list[dict[str, Any]] = []
     mismatched_evidence: list[dict[str, Any]] = []
+    out_of_manifest_evidence: list[dict[str, Any]] = []
     prior_charges_count = 0
     prior_charged_tokens = 0
     prior_charged_cost = 0.0
@@ -823,6 +881,7 @@ def score_qualification_trials(
         saw_p3_tp_counts = False
         group_tokens_total = 0
         row_mismatches: list[dict[str, Any]] = []
+        row_out_of_manifest: list[dict[str, Any]] = []
         observed_task_ids: set[str] = set()
         observed_clean_ok_task_ids: set[str] = set()
         scored_trials = 0
@@ -852,6 +911,23 @@ def score_qualification_trials(
             group_cost += cost
             total_tokens_all += tok
             total_cost_all += cost
+
+            if has_manifest and manifest_task is None:
+                oom_rec = {
+                    "model": model,
+                    "effort": effort,
+                    "task_id": tid,
+                    "arm": str(tr.get("arm") or ""),
+                    "reason": (
+                        f"task_id={tid or '<missing>'!r} is not in manifest "
+                        f"{(manifest or {}).get('manifest_name') or '<supplied>'!r}"
+                    ),
+                    "total_tokens": tok,
+                    "estimated_cost_usd": round(cost, 4),
+                }
+                row_out_of_manifest.append(oom_rec)
+                out_of_manifest_evidence.append(oom_rec)
+                continue
 
             if manifest_task is not None:
                 mismatch_reason = _task_revision_mismatch_reason(raw_task, manifest_task)
@@ -915,8 +991,6 @@ def score_qualification_trials(
             p2_tok = p2.get("tokens") if p2 is not None else None
             if _is_finite_number(p2_tok) and p2_tok > 0:
                 pass2_tokens_list.append(int(p2_tok))
-            else:
-                pass2_tokens_list.append(tok)
 
             if is_clean:
                 if bool(tr.get("ok", False)):
@@ -1083,6 +1157,21 @@ def score_qualification_trials(
                 f"{len(missing_clean_ok_task_ids)}/{len(expected_clean_task_ids)} planned clean controls"
             )
 
+        if scored_trials > 0 and len(pass2_tokens_list) < scored_trials:
+            p2_notes.append(
+                f"pass2.tokens unmeasured on {scored_trials - len(pass2_tokens_list)}/{scored_trials} trial(s) "
+                "(whole-trial tokens remain in budget_summary only)"
+            )
+
+        if row_out_of_manifest:
+            oom_note = (
+                f"excluded {len(row_out_of_manifest)} out-of-manifest trial(s) from qualification credit "
+                "(budget charges retained)"
+            )
+            p1_notes.append(oom_note)
+            p2_notes.append(oom_note)
+            p3_notes.append(oom_note)
+
         if row_mismatches:
             mm_note = (
                 f"excluded {len(row_mismatches)} revision-mismatched trial(s) from qualification credit "
@@ -1102,6 +1191,7 @@ def score_qualification_trials(
                 "observed_tasks": len(observed_task_ids),
                 "missing_task_ids": missing_task_ids,
                 "revision_mismatches": row_mismatches,
+                "out_of_manifest": row_out_of_manifest,
                 "total_tokens": group_tokens_total,
                 "estimated_cost_usd": round(group_cost, 4),
                 "pass1": {
@@ -1112,6 +1202,7 @@ def score_qualification_trials(
                     "p50_wall_seconds": p50_wall,
                     "p95_wall_seconds": p95_wall,
                     "mean_tokens": round(mean_tokens, 1),
+                    "tokens_basis": "whole_trial_proxy",
                     "total_tokens": group_tokens_total,
                     "notes": p1_notes,
                 },
@@ -1124,7 +1215,8 @@ def score_qualification_trials(
                     "missing_test_hits": mtest_hit,
                     "missing_test_total": mtest_total,
                     "overall_defect_recall": round(overall_recall, 4) if overall_recall is not None else None,
-                    "pass2_tokens": sum(pass2_tokens_list),
+                    "pass2_tokens": sum(pass2_tokens_list) if pass2_tokens_list else None,
+                    "pass2_tokens_measured_trials": len(pass2_tokens_list),
                     "match_modes": sorted(match_modes),
                     "notes": p2_notes,
                 },
@@ -1154,12 +1246,14 @@ def score_qualification_trials(
             "prior_budget_charged_tokens": prior_charged_tokens,
             "prior_budget_charged_cost_usd": round(prior_charged_cost, 4),
             "revision_mismatches_count": len(mismatched_evidence),
+            "out_of_manifest_count": len(out_of_manifest_evidence),
             "clean_prs_evaluated": total_clean_prs,
             "clean_prs_defender_skipped": total_clean_skipped,
         },
         "scorecard": scorecard,
         "per_task": per_task,
         "mismatched_evidence": mismatched_evidence,
+        "out_of_manifest_evidence": out_of_manifest_evidence,
     }
 
 
@@ -1241,6 +1335,15 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                 f"- `{mm.get('model')}` / `{mm.get('effort')}` `{mm.get('task_id')}` "
                 f"({mm.get('total_tokens', 0):,} tokens, ${float(mm.get('estimated_cost_usd', 0.0)):.4f}): "
                 f"{mm.get('reason', '')}"
+            )
+    out_of_manifest_ev = report.get("out_of_manifest_evidence") or []
+    if out_of_manifest_ev:
+        lines.extend(["", "## Out-of-Manifest Evidence (Charges Retained, Not Credited)"])
+        for oom in out_of_manifest_ev:
+            lines.append(
+                f"- `{oom.get('model')}` / `{oom.get('effort')}` `{oom.get('task_id')}` "
+                f"({oom.get('total_tokens', 0):,} tokens, ${float(oom.get('estimated_cost_usd', 0.0)):.4f}): "
+                f"{oom.get('reason', '')}"
             )
     return "\n".join(lines) + "\n"
 
