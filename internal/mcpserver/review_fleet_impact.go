@@ -8,6 +8,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/buger/jsonparser"
@@ -309,6 +311,7 @@ func computeFleetImpact(
 						consumerRoot = r
 					}
 				}
+				consumerFset := token.NewFileSet()
 				consumerFiles := make(map[string]*parsedGoConsumerFile)
 				consumerPkgs := make(map[goPkgCacheKey]*parsedGoConsumerPkg)
 				for _, sym := range symbols {
@@ -326,7 +329,7 @@ func computeFleetImpact(
 						break
 					}
 					for _, edge := range resp.Callers {
-						match := classifyFleetEdge(qCtx, edge, prov, sym, consumerRoot, consumerFiles, consumerPkgs)
+						match := classifyFleetEdgeWithFset(qCtx, edge, prov, sym, consumerRoot, consumerFset, consumerFiles, consumerPkgs)
 						if match == fleetEdgeNoMatch {
 							continue
 						}
@@ -467,6 +470,11 @@ type fleetProviderIdentity struct {
 	baseDeclaredPkg   map[string]string
 }
 
+type providerPkgIdentity struct {
+	importPath  string
+	declaredPkg string
+}
+
 func (p fleetProviderIdentity) expectedImportPath(relDir string) string {
 	if p.pkgImportPath != nil {
 		if imp, ok := p.pkgImportPath[relDir]; ok {
@@ -498,6 +506,116 @@ func (p fleetProviderIdentity) declaredPkgFor(relDir string, useBase bool) strin
 		}
 	}
 	return p.declaredPkg[relDir]
+}
+
+// identitiesFor returns the provider package identities to match for relDir
+// given a symbol's changeKind:
+//   - "removed": base identity only (falling back to head if base is absent)
+//   - "modified": head identity, plus base identity when distinct (so callers
+//     still on the pre-rename module path or package name are retained)
+//   - otherwise (e.g. "added"): head identity only
+func (p fleetProviderIdentity) identitiesFor(relDir, changeKind string) []providerPkgIdentity {
+	if changeKind == "removed" {
+		return []providerPkgIdentity{{
+			importPath:  p.expectedImportPathFor(relDir, true),
+			declaredPkg: p.declaredPkgFor(relDir, true),
+		}}
+	}
+	head := providerPkgIdentity{
+		importPath:  p.expectedImportPath(relDir),
+		declaredPkg: p.declaredPkg[relDir],
+	}
+	if changeKind != "modified" {
+		return []providerPkgIdentity{head}
+	}
+	baseImp, hasBaseImp := p.basePkgImportPath[relDir]
+	basePkg, hasBasePkg := p.baseDeclaredPkg[relDir]
+	if !hasBaseImp && !hasBasePkg {
+		return []providerPkgIdentity{head}
+	}
+	if baseImp == "" {
+		baseImp = head.importPath
+	}
+	if basePkg == "" {
+		basePkg = head.declaredPkg
+	}
+	base := providerPkgIdentity{
+		importPath:  baseImp,
+		declaredPkg: basePkg,
+	}
+	if base == head {
+		return []providerPkgIdentity{head}
+	}
+	return []providerPkgIdentity{head, base}
+}
+
+func resolveProviderDirIdentity(
+	ctx context.Context,
+	repoDir string,
+	root *os.Root,
+	rev string,
+	relDir string,
+	hintPath string,
+	useGit bool,
+	allowRootFallback bool,
+	modCache map[string]goModLookupResult,
+	gitModCache map[gitModCacheKey]goModLookupResult,
+	commitAvail map[string]bool,
+) (resolvedImp, resolvedPkg string, gotAny bool) {
+	var gotImpFromGit, gotPkgFromGit bool
+	if useGit && rev != "" {
+		if avail, checked := commitAvail[rev]; !checked || avail {
+			// Run go.mod import-path lookup and package-clause lookup in parallel
+			// so both fit comfortably inside the 45ms fleet-impact budget.
+			var (
+				impOK  bool
+				pkgOK  bool
+				impVal string
+				pkgVal string
+				wg     sync.WaitGroup
+			)
+			impAvail := make(map[string]bool, 1)
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				impVal, impOK = resolveGoPackageImportPathFromGit(ctx, repoDir, rev, relDir, gitModCache, impAvail)
+			}()
+			go func() {
+				defer wg.Done()
+				pkgVal, pkgOK = readGoPackageClauseNameFromGitWithHint(ctx, repoDir, rev, relDir, hintPath)
+			}()
+			wg.Wait()
+			if impOK {
+				resolvedImp = impVal
+				gotImpFromGit = true
+			}
+			if pkgOK {
+				resolvedPkg = pkgVal
+				gotPkgFromGit = true
+			}
+			if commitAvail != nil && (ctx == nil || ctx.Err() == nil) {
+				if gotImpFromGit || gotPkgFromGit {
+					commitAvail[rev] = true
+				} else {
+					commitAvail[rev] = false
+				}
+			}
+		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return resolvedImp, resolvedPkg, gotImpFromGit || gotPkgFromGit
+	}
+	if allowRootFallback {
+		if !gotImpFromGit && root != nil {
+			resolvedImp = resolveGoPackageImportPath(root, relDir, modCache)
+			gotAny = true
+		}
+		if !gotPkgFromGit && root != nil {
+			resolvedPkg = readGoPackageClauseNameFromRoot(ctx, root, relDir)
+			gotAny = true
+		}
+	}
+	return resolvedImp, resolvedPkg, gotAny || gotImpFromGit || gotPkgFromGit
 }
 
 func buildFleetProviderIdentity(
@@ -553,63 +671,54 @@ func buildFleetProviderIdentity(
 		}
 	}
 
+	baseChecked := make(map[string]bool, len(symbols))
 	for _, sym := range symbols {
 		if ctx != nil && ctx.Err() != nil {
 			return prov
 		}
 		relDir := normalizeFleetRelDir(sym.path)
-		useBase := sym.changeKind == "removed"
-		var impMap, pkgMap map[string]string
-		var rev string
-		if useBase {
-			impMap = prov.basePkgImportPath
-			pkgMap = prov.baseDeclaredPkg
-			rev = baseSHA
-		} else {
-			impMap = prov.pkgImportPath
-			pkgMap = prov.declaredPkg
-			rev = headSHA
-		}
-		if _, ok := pkgMap[relDir]; ok {
-			continue
-		}
-
-		var resolvedImp, resolvedPkg string
-		var gotImpFromGit, gotPkgFromGit bool
-		useGit := rev != "" && (useBase || !headMatchesWorktree)
-		if useGit {
-			if avail, checked := commitAvail[rev]; !checked || avail {
-				imp, ok := resolveGoPackageImportPathFromGit(ctx, repoDir, rev, relDir, gitModCache, commitAvail)
-				if ok {
-					resolvedImp = imp
-					gotImpFromGit = true
-				}
+		if sym.changeKind == "removed" {
+			if _, ok := prov.baseDeclaredPkg[relDir]; !ok {
+				imp, pkg, _ := resolveProviderDirIdentity(ctx, repoDir, root, baseSHA, relDir, sym.path, baseSHA != "", true, modCache, gitModCache, commitAvail)
 				if ctx != nil && ctx.Err() != nil {
 					return prov
 				}
-				if avail, checked := commitAvail[rev]; !checked || avail {
-					pkg, pOK := readGoPackageClauseNameFromGit(ctx, repoDir, rev, relDir)
-					if pOK {
-						resolvedPkg = pkg
-						gotPkgFromGit = true
+				prov.basePkgImportPath[relDir] = imp
+				prov.baseDeclaredPkg[relDir] = pkg
+			}
+			continue
+		}
+
+		if _, ok := prov.declaredPkg[relDir]; !ok {
+			useGit := headSHA != "" && !headMatchesWorktree
+			imp, pkg, _ := resolveProviderDirIdentity(ctx, repoDir, root, headSHA, relDir, sym.path, useGit, true, modCache, gitModCache, commitAvail)
+			if ctx != nil && ctx.Err() != nil {
+				return prov
+			}
+			prov.pkgImportPath[relDir] = imp
+			prov.declaredPkg[relDir] = pkg
+		}
+
+		// For modified APIs, also retain the base identity so consumers still
+		// importing the old module path or declared package name remain matched.
+		if sym.changeKind == "modified" && baseSHA != "" && !baseChecked[relDir] {
+			baseChecked[relDir] = true
+			if _, ok := prov.baseDeclaredPkg[relDir]; !ok {
+				if headSHA != "" && strings.EqualFold(baseSHA, headSHA) {
+					prov.basePkgImportPath[relDir] = prov.pkgImportPath[relDir]
+					prov.baseDeclaredPkg[relDir] = prov.declaredPkg[relDir]
+				} else {
+					imp, pkg, gotAny := resolveProviderDirIdentity(ctx, repoDir, root, baseSHA, relDir, sym.path, true, false, modCache, gitModCache, commitAvail)
+					if ctx != nil && ctx.Err() != nil {
+						return prov
 					}
-					if !pOK {
-						commitAvail[rev] = false
+					if gotAny {
+						prov.basePkgImportPath[relDir] = imp
+						prov.baseDeclaredPkg[relDir] = pkg
 					}
 				}
 			}
 		}
-		if ctx != nil && ctx.Err() != nil {
-			return prov
-		}
-		if !gotImpFromGit && root != nil {
-			resolvedImp = resolveGoPackageImportPath(root, relDir, modCache)
-		}
-		if !gotPkgFromGit && root != nil {
-			resolvedPkg = readGoPackageClauseNameFromRoot(ctx, root, relDir)
-		}
-		impMap[relDir] = resolvedImp
-		pkgMap[relDir] = resolvedPkg
 	}
 	return prov
 }
@@ -650,6 +759,8 @@ type parsedGoConsumerFile struct {
 	localValueDecls map[string]struct{}            // top-level non-method func, type, var, const names
 	structFlds      map[string]map[string]ast.Expr // struct type name -> field name -> type expr
 	pkgVars         []goVarDeclEntry
+	typesChecked    bool
+	typesInfo       *types.Info
 }
 
 type parsedGoPkgField struct {
@@ -680,6 +791,128 @@ type parsedGoConsumerPkg struct {
 	localValueDecls map[string]struct{}
 	structFlds      map[string]map[string]parsedGoPkgField
 	pkgVars         []parsedGoPkgVar
+	typesChecked    bool
+	typesFullPkg    bool
+	typesInfo       *types.Info
+}
+
+type fleetStubImporter struct {
+	pkgs map[string]*types.Package
+}
+
+func (s *fleetStubImporter) Import(impPath string) (*types.Package, error) {
+	if s.pkgs == nil {
+		s.pkgs = make(map[string]*types.Package)
+	}
+	if p, ok := s.pkgs[impPath]; ok {
+		return p, nil
+	}
+	name := goImportDefaultName(impPath)
+	if name == "" {
+		name = path.Base(impPath)
+	}
+	p := types.NewPackage(impPath, name)
+	p.MarkComplete()
+	s.pkgs[impPath] = p
+	return p, nil
+}
+
+func newFleetTypesInfo() *types.Info {
+	return &types.Info{
+		Defs:   make(map[*ast.Ident]types.Object),
+		Uses:   make(map[*ast.Ident]types.Object),
+		Scopes: make(map[ast.Node]*types.Scope),
+	}
+}
+
+// fleetIdentObject returns the lexical types.Object for id, preferring
+// info.ObjectOf(id) and falling back to go/types' lexical scope tree
+// (Scope.Innermost + LookupParent) when an unrelated unresolved import causes
+// go/types to omit an entry from info.Uses (e.g. `for _, c = range closers`
+// where closers has element type []io.Closer).
+func fleetIdentObject(info *types.Info, file *ast.File, id *ast.Ident) types.Object {
+	if info == nil || id == nil {
+		return nil
+	}
+	if obj := info.ObjectOf(id); obj != nil {
+		return obj
+	}
+	if file == nil || !id.Pos().IsValid() {
+		return nil
+	}
+	fileScope := info.Scopes[file]
+	if fileScope == nil {
+		return nil
+	}
+	s := fileScope.Innermost(id.Pos())
+	if s == nil {
+		s = fileScope
+	}
+	if _, obj := s.LookupParent(id.Name, id.Pos()); obj != nil && obj.Parent() != types.Universe {
+		return obj
+	}
+	return nil
+}
+
+// ensureConsumerTypesInfo runs stdlib go/types (with a zero-subprocess stub
+// importer and ignored type errors) to populate exact Go lexical scope and
+// binding resolution in info.Defs / info.Uses. When pkg has multiple files that
+// share cf.fset, all files are checked together so package-level declarations
+// in sibling files are included.
+func ensureConsumerTypesInfo(cf *parsedGoConsumerFile, pkg *parsedGoConsumerPkg) (*types.Info, bool) {
+	if cf == nil || cf.file == nil || cf.fset == nil {
+		return nil, false
+	}
+	if pkg != nil && len(pkg.files) > 1 {
+		if pkg.typesChecked {
+			return pkg.typesInfo, pkg.typesFullPkg
+		}
+		sameFset := true
+		astFiles := make([]*ast.File, 0, len(pkg.files))
+		for _, sf := range pkg.files {
+			if sf == nil || sf.file == nil {
+				continue
+			}
+			if sf.fset != cf.fset {
+				sameFset = false
+				break
+			}
+			astFiles = append(astFiles, sf.file)
+		}
+		if sameFset && len(astFiles) > 0 {
+			info := newFleetTypesInfo()
+			cfg := types.Config{
+				Importer:                 &fleetStubImporter{},
+				Error:                    func(error) {},
+				FakeImportC:              true,
+				DisableUnusedImportCheck: true,
+			}
+			_, _ = cfg.Check(cf.pkgName, cf.fset, astFiles, info)
+			pkg.typesInfo = info
+			pkg.typesFullPkg = true
+			pkg.typesChecked = true
+			return info, true
+		}
+		pkg.typesChecked = true
+		pkg.typesFullPkg = false
+		info, _ := ensureConsumerTypesInfo(cf, nil)
+		pkg.typesInfo = info
+		return info, false
+	}
+	if cf.typesChecked {
+		return cf.typesInfo, true
+	}
+	info := newFleetTypesInfo()
+	cfg := types.Config{
+		Importer:                 &fleetStubImporter{},
+		Error:                    func(error) {},
+		FakeImportC:              true,
+		DisableUnusedImportCheck: true,
+	}
+	_, _ = cfg.Check(cf.pkgName, cf.fset, []*ast.File{cf.file}, info)
+	cf.typesInfo = info
+	cf.typesChecked = true
+	return info, true
 }
 
 func (p *parsedGoConsumerPkg) anyImportsProvider(prov fleetProviderIdentity, relDir string, sym fleetTargetSymbol) bool {
@@ -845,7 +1078,7 @@ func loadGoConsumerPkg(
 			}
 			sf, ok := consumerFiles[childRel]
 			if !ok {
-				sf = parseGoConsumerFile(root, childRel)
+				sf = parseGoConsumerFileWithFset(root, childRel, cf.fset)
 				if consumerFiles != nil {
 					consumerFiles[childRel] = sf
 				}
@@ -873,9 +1106,10 @@ func loadGoConsumerPkg(
 }
 
 type goVarDeclEntry struct {
-	name string
-	typ  ast.Expr
-	val  ast.Expr
+	name  string
+	ident *ast.Ident
+	typ   ast.Expr
+	val   ast.Expr
 }
 
 type goModLookupResult struct {
@@ -1193,6 +1427,10 @@ func resolveGoPackageImportPathFromGit(
 }
 
 func readGoPackageClauseNameFromGit(ctx context.Context, repoDir, commitSHA, relDir string) (string, bool) {
+	return readGoPackageClauseNameFromGitWithHint(ctx, repoDir, commitSHA, relDir, "")
+}
+
+func readGoPackageClauseNameFromGitWithHint(ctx context.Context, repoDir, commitSHA, relDir, hintPath string) (string, bool) {
 	if repoDir == "" || !isSafeFleetGitRef(commitSHA) || (ctx != nil && ctx.Err() != nil) {
 		return "", false
 	}
@@ -1206,6 +1444,30 @@ func readGoPackageClauseNameFromGit(ctx context.Context, repoDir, commitSHA, rel
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	// Fast path: when the changed symbol's own Go file path is known and lies
+	// inside relDir, read its package clause directly in a single git show call
+	// instead of running ls-tree + show sequentially.
+	if hint := strings.TrimPrefix(path.Clean(strings.ReplaceAll(hintPath, "\\", "/")), "./"); hint != "" &&
+		strings.HasSuffix(hint, ".go") && !strings.HasSuffix(hint, "_test.go") &&
+		!strings.HasPrefix(hint, "/") && !strings.HasPrefix(hint, "..") {
+		hintDir := path.Dir(hint)
+		if hintDir == "" || hintDir == "/" {
+			hintDir = "."
+		}
+		if hintDir == norm {
+			if raw, found, err := readGitBlobPrefixScrubbed(ctx, repoDir, commitSHA, hint, maxProviderPkgClauseBytes); err == nil && found && len(raw) > 0 {
+				fset := token.NewFileSet()
+				if f, pErr := parser.ParseFile(fset, hint, raw, parser.PackageClauseOnly); pErr == nil && f != nil && f.Name != nil {
+					if name := strings.TrimSpace(f.Name.Name); name != "" && name != "_" {
+						return name, true
+					}
+				}
+			}
+			if ctx.Err() != nil {
+				return "", false
+			}
+		}
 	}
 	dirSpec := "./"
 	if norm != "." {
@@ -1418,8 +1680,15 @@ func readBoundedFilePrefixFromRoot(root *os.Root, relPath string, maxBytes int64
 }
 
 func parseGoConsumerFile(root *os.Root, relPath string) *parsedGoConsumerFile {
+	return parseGoConsumerFileWithFset(root, relPath, token.NewFileSet())
+}
+
+func parseGoConsumerFileWithFset(root *os.Root, relPath string, fset *token.FileSet) *parsedGoConsumerFile {
 	if root == nil {
 		return nil
+	}
+	if fset == nil {
+		fset = token.NewFileSet()
 	}
 	norm := strings.TrimPrefix(path.Clean(strings.ReplaceAll(relPath, "\\", "/")), "./")
 	if norm == "" || norm == "." || strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "..") {
@@ -1438,7 +1707,6 @@ func parseGoConsumerFile(root *os.Root, relPath string) *parsedGoConsumerFile {
 	if err != nil || int64(len(src)) > maxConsumerGoFileBytes {
 		return nil
 	}
-	fset := token.NewFileSet()
 	file, _ := parser.ParseFile(fset, norm, src, 0)
 	if file == nil {
 		return nil
@@ -1583,9 +1851,10 @@ func parseGoConsumerFile(root *os.Root, relPath string) *parsedGoConsumerFile {
 							val = vs.Values[0]
 						}
 						cf.pkgVars = append(cf.pkgVars, goVarDeclEntry{
-							name: id.Name,
-							typ:  vs.Type,
-							val:  val,
+							name:  id.Name,
+							ident: id,
+							typ:   vs.Type,
+							val:   val,
 						})
 					}
 				}
@@ -1621,12 +1890,11 @@ func isAllDigits(s string) bool {
 	return true
 }
 
-func matchProviderImportPath(impPath string, prov fleetProviderIdentity, relDir string, useBase bool) bool {
-	expectedImp := prov.expectedImportPathFor(relDir, useBase)
-	if expectedImp != "" {
-		return impPath == expectedImp
+func matchSingleProviderImportPath(impPath string, id providerPkgIdentity, prov fleetProviderIdentity, relDir string) bool {
+	if id.importPath != "" {
+		return impPath == id.importPath
 	}
-	declaredPkg := prov.declaredPkgFor(relDir, useBase)
+	declaredPkg := id.declaredPkg
 	dirBase := ""
 	if d := path.Base(relDir); d != "" && d != "." && d != "/" {
 		dirBase = d
@@ -1658,15 +1926,48 @@ func matchProviderImportPath(impPath string, prov fleetProviderIdentity, relDir 
 	return false
 }
 
-func matchProviderImports(cf *parsedGoConsumerFile, prov fleetProviderIdentity, relDir string, sym fleetTargetSymbol) (localNames map[string]struct{}, hasDotImport bool) {
-	useBase := sym.changeKind == "removed"
-	declaredPkg := prov.declaredPkgFor(relDir, useBase)
+func matchProviderImportPath(impPath string, prov fleetProviderIdentity, relDir, changeKind string) bool {
+	for _, id := range prov.identitiesFor(relDir, changeKind) {
+		if matchSingleProviderImportPath(impPath, id, prov, relDir) {
+			return true
+		}
+	}
+	return false
+}
 
-	for _, imp := range cf.imports {
+func matchProviderImports(cf *parsedGoConsumerFile, prov fleetProviderIdentity, relDir string, sym fleetTargetSymbol) (localNames map[string]struct{}, hasDotImport bool) {
+	ids := prov.identitiesFor(relDir, sym.changeKind)
+	var otherNames map[string]struct{}
+	matched := make([][]int, len(cf.imports))
+	for i, imp := range cf.imports {
 		if imp.alias == "_" {
 			continue
 		}
-		if !matchProviderImportPath(imp.path, prov, relDir, useBase) {
+		var hits []int
+		for j, id := range ids {
+			if matchSingleProviderImportPath(imp.path, id, prov, relDir) {
+				hits = append(hits, j)
+			}
+		}
+		if len(hits) > 0 {
+			matched[i] = hits
+			continue
+		}
+		if len(ids) > 1 && imp.alias != "." {
+			if otherNames == nil {
+				otherNames = make(map[string]struct{}, len(cf.imports))
+			}
+			if imp.alias != "" {
+				otherNames[imp.alias] = struct{}{}
+			} else if def := goImportDefaultName(imp.path); def != "" {
+				otherNames[def] = struct{}{}
+			}
+		}
+	}
+
+	for i, imp := range cf.imports {
+		hits := matched[i]
+		if len(hits) == 0 {
 			continue
 		}
 		if imp.alias == "." {
@@ -1680,21 +1981,34 @@ func matchProviderImports(cf *parsedGoConsumerFile, prov fleetProviderIdentity, 
 			localNames[imp.alias] = struct{}{}
 			continue
 		}
-		if declaredPkg != "" {
-			localNames[declaredPkg] = struct{}{}
-		} else if def := goImportDefaultName(imp.path); def != "" {
-			localNames[def] = struct{}{}
+		for k, j := range hits {
+			id := ids[j]
+			name := id.declaredPkg
+			if name == "" {
+				name = goImportDefaultName(imp.path)
+			}
+			if name == "" {
+				continue
+			}
+			// Guard secondary (base) declared package names against colliding
+			// with another non-matching import in the same file.
+			if k > 0 && otherNames != nil {
+				if _, claimed := otherNames[name]; claimed {
+					continue
+				}
+			}
+			localNames[name] = struct{}{}
 		}
 	}
 	return localNames, hasDotImport
 }
 
-func hasOtherDotImport(cf *parsedGoConsumerFile, prov fleetProviderIdentity, relDir string, useBase bool) bool {
+func hasOtherDotImport(cf *parsedGoConsumerFile, prov fleetProviderIdentity, relDir, changeKind string) bool {
 	for _, imp := range cf.imports {
 		if imp.alias != "." {
 			continue
 		}
-		if !matchProviderImportPath(imp.path, prov, relDir, useBase) {
+		if !matchProviderImportPath(imp.path, prov, relDir, changeKind) {
 			return true
 		}
 	}
@@ -1734,7 +2048,125 @@ func fieldListContainsIdent(fl *ast.FieldList, name string) bool {
 	return false
 }
 
+func unwrapCallFun(expr ast.Expr) ast.Expr {
+	for expr != nil {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.IndexListExpr:
+			expr = e.X
+		default:
+			return expr
+		}
+	}
+	return nil
+}
+
+func findUnqualifiedCallIdentsAtLine(cf *parsedGoConsumerFile, edge search.CodeGraphEdgeHit, name string) []*ast.Ident {
+	if cf == nil || cf.file == nil || name == "" || edge.Line <= 0 {
+		return nil
+	}
+	var root ast.Node = cf.file
+	if enclosing := findEnclosingGoFunc(cf, edge); enclosing != nil && enclosing.Body != nil {
+		root = enclosing.Body
+	}
+	var out []*ast.Ident
+	ast.Inspect(root, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		startLine := cf.fset.PositionFor(n.Pos(), false).Line
+		endLine := cf.fset.PositionFor(n.End(), false).Line
+		if startLine > edge.Line || endLine < edge.Line {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok || call == nil {
+			return true
+		}
+		fun := unwrapCallFun(call.Fun)
+		id, ok := fun.(*ast.Ident)
+		if !ok || id == nil || id.Name != name {
+			return true
+		}
+		if cf.fset.PositionFor(id.Pos(), false).Line == edge.Line || cf.fset.PositionFor(call.Pos(), false).Line == edge.Line {
+			out = append(out, id)
+		}
+		return true
+	})
+	return out
+}
+
+func findQualifiedCallPrefixesAtLine(cf *parsedGoConsumerFile, edge search.CodeGraphEdgeHit, prefix, calleeName string) []*ast.Ident {
+	if cf == nil || cf.file == nil || prefix == "" || edge.Line <= 0 {
+		return nil
+	}
+	var root ast.Node = cf.file
+	if enclosing := findEnclosingGoFunc(cf, edge); enclosing != nil && enclosing.Body != nil {
+		root = enclosing.Body
+	}
+	var out []*ast.Ident
+	ast.Inspect(root, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		startLine := cf.fset.PositionFor(n.Pos(), false).Line
+		endLine := cf.fset.PositionFor(n.End(), false).Line
+		if startLine > edge.Line || endLine < edge.Line {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok || call == nil {
+			return true
+		}
+		sel, ok := unwrapCallFun(call.Fun).(*ast.SelectorExpr)
+		if !ok || sel == nil || sel.Sel == nil {
+			return true
+		}
+		if calleeName != "" && sel.Sel.Name != calleeName {
+			return true
+		}
+		rx := sel.X
+		for {
+			p, ok := rx.(*ast.ParenExpr)
+			if !ok || p == nil {
+				break
+			}
+			rx = p.X
+		}
+		id, ok := rx.(*ast.Ident)
+		if !ok || id == nil || id.Name != prefix {
+			return true
+		}
+		callLine := cf.fset.PositionFor(call.Pos(), false).Line
+		selLine := cf.fset.PositionFor(sel.Sel.Pos(), false).Line
+		if callLine == edge.Line || selLine == edge.Line {
+			out = append(out, id)
+		}
+		return true
+	})
+	return out
+}
+
 func isGoLocalSymbolShadowed(cf *parsedGoConsumerFile, pkg *parsedGoConsumerPkg, edge search.CodeGraphEdgeHit, name string) bool {
+	if info, fullPkg := ensureConsumerTypesInfo(cf, pkg); info != nil && edge.Line > 0 {
+		if callIdents := findUnqualifiedCallIdentsAtLine(cf, edge, name); len(callIdents) > 0 {
+			for _, id := range callIdents {
+				if fleetIdentObject(info, cf.file, id) != nil {
+					continue
+				}
+				if !fullPkg && pkg != nil {
+					if _, inPkg := pkg.localValueDecls[name]; inPkg {
+						continue
+					}
+				}
+				return false
+			}
+			return true
+		}
+	}
 	if _, ok := cf.localValueDecls[name]; ok {
 		return true
 	}
@@ -1781,8 +2213,11 @@ func isGoLocalSymbolShadowed(cf *parsedGoConsumerFile, pkg *parsedGoConsumerPkg,
 			if s.Tok == token.DEFINE {
 				for _, l := range s.Lhs {
 					if id, ok := l.(*ast.Ident); ok && id != nil && id.Name == name {
-						shadowed = true
-						return false
+						endLine := cf.fset.PositionFor(s.End(), false).Line
+						if edge.Line == 0 || endLine < edge.Line || !exprsContainUnqualifiedCall(s.Rhs, name) {
+							shadowed = true
+							return false
+						}
 					}
 				}
 			}
@@ -1800,8 +2235,11 @@ func isGoLocalSymbolShadowed(cf *parsedGoConsumerFile, pkg *parsedGoConsumerPkg,
 					}
 					for _, id := range vs.Names {
 						if id != nil && id.Name == name {
-							shadowed = true
-							return false
+							endLine := cf.fset.PositionFor(vs.End(), false).Line
+							if edge.Line == 0 || endLine < edge.Line || !exprsContainUnqualifiedCall(vs.Values, name) {
+								shadowed = true
+								return false
+							}
 						}
 					}
 				}
@@ -1821,6 +2259,33 @@ func isGoLocalSymbolShadowed(cf *parsedGoConsumerFile, pkg *parsedGoConsumerPkg,
 		return true
 	})
 	return shadowed
+}
+
+func exprsContainUnqualifiedCall(exprs []ast.Expr, calleeName string) bool {
+	if calleeName == "" {
+		return false
+	}
+	found := false
+	for _, expr := range exprs {
+		if expr == nil || found {
+			continue
+		}
+		ast.Inspect(expr, func(n ast.Node) bool {
+			if n == nil || found {
+				return false
+			}
+			call, ok := n.(*ast.CallExpr)
+			if !ok || call == nil {
+				return true
+			}
+			if id, ok := unwrapCallFun(call.Fun).(*ast.Ident); ok && id != nil && id.Name == calleeName {
+				found = true
+				return false
+			}
+			return true
+		})
+	}
+	return found
 }
 
 func exprsContainQualifiedCall(exprs []ast.Expr, prefix, calleeName string) bool {
@@ -1868,6 +2333,21 @@ func isGoImportShadowed(cf *parsedGoConsumerFile, edge search.CodeGraphEdgeHit, 
 	if cf == nil || name == "" {
 		return false
 	}
+	calleeName := strings.TrimSpace(edge.CalleeName)
+	if info, _ := ensureConsumerTypesInfo(cf, nil); info != nil && edge.Line > 0 {
+		if callPrefixes := findQualifiedCallPrefixesAtLine(cf, edge, name, calleeName); len(callPrefixes) > 0 {
+			for _, id := range callPrefixes {
+				obj := fleetIdentObject(info, cf.file, id)
+				if obj == nil {
+					return false
+				}
+				if _, isPkg := obj.(*types.PkgName); isPkg {
+					return false
+				}
+			}
+			return true
+		}
+	}
 	enclosing := findEnclosingGoFunc(cf, edge)
 	if enclosing == nil {
 		return false
@@ -1877,7 +2357,6 @@ func isGoImportShadowed(cf *parsedGoConsumerFile, edge search.CodeGraphEdgeHit, 
 		fieldListContainsIdent(enclosing.Type.Results, name) {
 		return true
 	}
-	calleeName := strings.TrimSpace(edge.CalleeName)
 	shadowed := false
 	ast.Inspect(enclosing.Body, func(n ast.Node) bool {
 		if n == nil || shadowed {
@@ -1980,6 +2459,19 @@ func classifyFleetEdge(
 	consumerFiles map[string]*parsedGoConsumerFile,
 	consumerPkgs map[goPkgCacheKey]*parsedGoConsumerPkg,
 ) fleetEdgeMatch {
+	return classifyFleetEdgeWithFset(ctx, edge, prov, sym, consumerRoot, nil, consumerFiles, consumerPkgs)
+}
+
+func classifyFleetEdgeWithFset(
+	ctx context.Context,
+	edge search.CodeGraphEdgeHit,
+	prov fleetProviderIdentity,
+	sym fleetTargetSymbol,
+	consumerRoot *os.Root,
+	consumerFset *token.FileSet,
+	consumerFiles map[string]*parsedGoConsumerFile,
+	consumerPkgs map[goPkgCacheKey]*parsedGoConsumerPkg,
+) fleetEdgeMatch {
 	q := strings.TrimSpace(edge.CalleeQualifiedName)
 	if q == "" {
 		return fleetEdgeNoMatch
@@ -1995,8 +2487,6 @@ func classifyFleetEdge(
 	}
 
 	relDir := normalizeFleetRelDir(sym.path)
-	useBase := sym.changeKind == "removed"
-	declaredPkg := prov.declaredPkgFor(relDir, useBase)
 	isGo := strings.EqualFold(edge.Lang, "go") || strings.HasSuffix(strings.ToLower(edge.Path), ".go")
 
 	recvType := ""
@@ -2027,7 +2517,7 @@ func classifyFleetEdge(
 		}
 		cf, cached := consumerFiles[edge.Path]
 		if !cached {
-			cf = parseGoConsumerFile(consumerRoot, edge.Path)
+			cf = parseGoConsumerFileWithFset(consumerRoot, edge.Path, consumerFset)
 			consumerFiles[edge.Path] = cf
 		}
 		if cf == nil {
@@ -2070,7 +2560,7 @@ func classifyFleetEdge(
 		if isGoLocalSymbolShadowed(cf, pkg, edge, q) {
 			return fleetEdgeNoMatch
 		}
-		if hasOtherDotImport(cf, prov, relDir, useBase) {
+		if hasOtherDotImport(cf, prov, relDir, sym.changeKind) {
 			return fleetEdgeUnresolvedReceiver
 		}
 		return fleetEdgeVerified
@@ -2082,7 +2572,7 @@ func classifyFleetEdge(
 	}
 
 	if !isGo || consumerRoot == nil || (ctx != nil && ctx.Err() != nil) {
-		if fleetEdgeMatchesProvider(q, prov.selfRepo, declaredPkg, sym) {
+		if fleetEdgeMatchesProviderIdentities(q, prov, relDir, sym) {
 			return fleetEdgeVerified
 		}
 		return fleetEdgeNoMatch
@@ -2090,11 +2580,11 @@ func classifyFleetEdge(
 
 	cf, cached := consumerFiles[edge.Path]
 	if !cached {
-		cf = parseGoConsumerFile(consumerRoot, edge.Path)
+		cf = parseGoConsumerFileWithFset(consumerRoot, edge.Path, consumerFset)
 		consumerFiles[edge.Path] = cf
 	}
 	if cf == nil {
-		if fleetEdgeMatchesProvider(q, prov.selfRepo, declaredPkg, sym) {
+		if fleetEdgeMatchesProviderIdentities(q, prov, relDir, sym) {
 			return fleetEdgeVerified
 		}
 		return fleetEdgeNoMatch
@@ -2290,6 +2780,11 @@ func resolveGoReceiverOriginWithPkg(
 	return resolveGoCallTargetWithPkg(cf, pkg, prov, relDir, sym, edge, prefix, nil, localNames, hasDotImport, recvType)
 }
 
+type goBindingKey struct {
+	obj  types.Object
+	name string
+}
+
 func resolveGoCallTargetWithPkg(
 	cf *parsedGoConsumerFile,
 	pkg *parsedGoConsumerPkg,
@@ -2303,13 +2798,23 @@ func resolveGoCallTargetWithPkg(
 	hasDotImport bool,
 	recvType string,
 ) receiverOrigin {
-	bindings := make(map[string]receiverOrigin)
+	typesInfo, _ := ensureConsumerTypesInfo(cf, pkg)
+	identKey := func(id *ast.Ident) goBindingKey {
+		if id == nil {
+			return goBindingKey{}
+		}
+		if obj := fleetIdentObject(typesInfo, cf.file, id); obj != nil {
+			return goBindingKey{obj: obj}
+		}
+		return goBindingKey{name: id.Name}
+	}
+	bindings := make(map[goBindingKey]receiverOrigin)
 	// pinned marks bindings whose declared static type already resolves to a
 	// concrete provider or non-provider origin, so an ordinary '=' cannot swap
 	// them to an unknown factory result in valid Go. Interface/inferred/unknown
 	// bindings (e.g. `var c io.Closer = &Local{}`) are not pinned and are
 	// invalidated whenever '=' assigns an unknown or multi-result RHS.
-	pinned := make(map[string]bool)
+	pinned := make(map[goBindingKey]bool)
 	fileCtxs := map[*parsedGoConsumerFile]fileImportCtx{
 		cf: buildFileImportCtx(cf, localNames, hasDotImport),
 	}
@@ -2479,7 +2984,55 @@ func resolveGoCallTargetWithPkg(
 
 	cfCtx := fileCtxs[cf]
 	evalExpr := func(expr ast.Expr, recvIdent, recvStructName string) receiverOrigin {
-		return classifyGoValueExpr(expr, bindings, cfCtx.localNames, cfCtx.allImportNames, cfCtx.hasDotImport, recvType, localTypes, localInterfaces, recvIdent, recvStructName, cf.structFlds, evalStructField, evalAlias, evalDefined, evalEmbeds)
+		return classifyGoValueExpr(expr, bindings, identKey, cfCtx.localNames, cfCtx.allImportNames, cfCtx.hasDotImport, recvType, localTypes, localInterfaces, recvIdent, recvStructName, cf.structFlds, evalStructField, evalAlias, evalDefined, evalEmbeds)
+	}
+	lookupPrefix := func() receiverOrigin {
+		if typesInfo != nil && edge.Line > 0 && prefix != "" {
+			if callPrefixes := findQualifiedCallPrefixesAtLine(cf, edge, prefix, targetMethod); len(callPrefixes) > 0 {
+				sawUnknown := false
+				for _, id := range callPrefixes {
+					if o, ok := bindings[identKey(id)]; ok {
+						switch o {
+						case receiverOriginProvider:
+							return receiverOriginProvider
+						case receiverOriginUnknown:
+							sawUnknown = true
+						}
+					} else {
+						sawUnknown = true
+					}
+				}
+				if sawUnknown {
+					return receiverOriginUnknown
+				}
+				return receiverOriginOther
+			}
+		}
+		if o, ok := bindings[goBindingKey{name: prefix}]; ok {
+			return o
+		}
+		return receiverOriginUnknown
+	}
+	setPkgVar := func(entry goVarDeclEntry, o receiverOrigin) {
+		var k goBindingKey
+		if entry.ident != nil {
+			k = identKey(entry.ident)
+		} else {
+			k = goBindingKey{name: entry.name}
+		}
+		pinned[k] = o != receiverOriginUnknown
+		// Do not seed mutable package-level interface/untyped vars from their
+		// initializer; another function in the package may reassign them before
+		// this call site executes.
+		if o != receiverOriginUnknown {
+			bindings[k] = o
+		}
+		if k.obj != nil {
+			// Also store under bare name when no object-keyed lookup is available.
+			if o != receiverOriginUnknown {
+				bindings[goBindingKey{name: entry.name}] = o
+			}
+		}
 	}
 
 	if pkg != nil {
@@ -2491,12 +3044,7 @@ func resolveGoCallTargetWithPkg(
 			if pv.entry.typ != nil {
 				o = evalTypeIn(pv.entry.typ, pv.file)
 			}
-			pinned[pv.entry.name] = o != receiverOriginUnknown
-			// Do not seed mutable package-level interface/untyped vars from their
-			// initializer; another function in the package may reassign them.
-			if o != receiverOriginUnknown {
-				bindings[pv.entry.name] = o
-			}
+			setPkgVar(pv.entry, o)
 		}
 	}
 	for _, v := range cf.pkgVars {
@@ -2504,13 +3052,7 @@ func resolveGoCallTargetWithPkg(
 		if v.typ != nil {
 			o = evalType(v.typ)
 		}
-		pinned[v.name] = o != receiverOriginUnknown
-		// Do not seed mutable package-level interface/untyped vars from their
-		// initializer; another function in the package may reassign them before
-		// this call site executes.
-		if o != receiverOriginUnknown {
-			bindings[v.name] = o
-		}
+		setPkgVar(v, o)
 	}
 
 	evalExprRecvs := func(recvIdent, recvStructName string) receiverOrigin {
@@ -2534,10 +3076,7 @@ func resolveGoCallTargetWithPkg(
 		if len(exprRecvs) > 0 {
 			return evalExprRecvs("", "")
 		}
-		if o, ok := bindings[prefix]; ok {
-			return o
-		}
-		return receiverOriginUnknown
+		return lookupPrefix()
 	}
 
 	recvIdent := ""
@@ -2547,8 +3086,9 @@ func resolveGoCallTargetWithPkg(
 		if len(fld.Names) > 0 && fld.Names[0] != nil {
 			recvIdent = fld.Names[0].Name
 			o := evalType(fld.Type)
-			bindings[recvIdent] = o
-			pinned[recvIdent] = o != receiverOriginUnknown
+			k := identKey(fld.Names[0])
+			bindings[k] = o
+			pinned[k] = o != receiverOriginUnknown
 		}
 		if rt := unwrapGoTypeIdent(fld.Type); rt != "" && hasStruct(rt) {
 			recvStructName = rt
@@ -2563,8 +3103,9 @@ func resolveGoCallTargetWithPkg(
 			o := evalType(fld.Type)
 			for _, id := range fld.Names {
 				if id != nil && id.Name != "" && id.Name != "_" {
-					bindings[id.Name] = o
-					pinned[id.Name] = o != receiverOriginUnknown
+					k := identKey(id)
+					bindings[k] = o
+					pinned[k] = o != receiverOriginUnknown
 				}
 			}
 		}
@@ -2588,11 +3129,12 @@ func resolveGoCallTargetWithPkg(
 					continue
 				}
 				o := rhsOrigins[i]
+				k := identKey(id)
 				if isDefine {
-					delete(pinned, id.Name)
-					bindings[id.Name] = o
-				} else if !pinned[id.Name] || o != receiverOriginUnknown {
-					bindings[id.Name] = o
+					delete(pinned, k)
+					bindings[k] = o
+				} else if !pinned[k] || o != receiverOriginUnknown {
+					bindings[k] = o
 				}
 			}
 			return
@@ -2602,19 +3144,21 @@ func resolveGoCallTargetWithPkg(
 			if !ok || id == nil || id.Name == "" || id.Name == "_" {
 				continue
 			}
+			k := identKey(id)
 			if isDefine {
-				delete(pinned, id.Name)
-				bindings[id.Name] = receiverOriginUnknown
-			} else if !pinned[id.Name] {
-				bindings[id.Name] = receiverOriginUnknown
+				delete(pinned, k)
+				bindings[k] = receiverOriginUnknown
+			} else if !pinned[k] {
+				bindings[k] = receiverOriginUnknown
 			}
 		}
 	}
 
 	// invalidateOuterWrites walks a completed nested block/stmt and marks any
 	// unpinned outer binding overwritten by '=' or 'for ... = range' as
-	// receiverOriginUnknown while respecting lexical shadowing (':=', 'var',
-	// and closure params/named results) inside that block.
+	// receiverOriginUnknown while respecting lexical shadowing. When go/types
+	// info is available, bindings are keyed by types.Object so shadowed inner
+	// variables never collide with outer ones.
 	var invalidateOuterWrites func(root ast.Node, shadowed map[string]bool)
 	invalidateOuterWrites = func(root ast.Node, shadowed map[string]bool) {
 		if root == nil {
@@ -2634,12 +3178,19 @@ func resolveGoCallTargetWithPkg(
 			}
 		}()
 
-		invalidateIdent := func(name string) {
-			if name == "" || name == "_" || shadowed[name] || pinned[name] {
+		invalidateIdent := func(id *ast.Ident) {
+			if id == nil || id.Name == "" || id.Name == "_" {
 				return
 			}
-			if _, ok := bindings[name]; ok {
-				bindings[name] = receiverOriginUnknown
+			k := identKey(id)
+			if k.obj == nil && shadowed[id.Name] {
+				return
+			}
+			if pinned[k] {
+				return
+			}
+			if _, ok := bindings[k]; ok {
+				bindings[k] = receiverOriginUnknown
 			}
 		}
 		addFieldsShadow := func(fl *ast.FieldList) {
@@ -2673,7 +3224,7 @@ func resolveGoCallTargetWithPkg(
 						if s.Tok == token.DEFINE {
 							addShadow(id.Name)
 						} else if s.Tok == token.ASSIGN {
-							invalidateIdent(id.Name)
+							invalidateIdent(id)
 						}
 					} else {
 						walk(l)
@@ -2748,7 +3299,7 @@ func resolveGoCallTargetWithPkg(
 					if s.Tok == token.DEFINE {
 						addShadow(id.Name)
 					} else if s.Tok == token.ASSIGN {
-						invalidateIdent(id.Name)
+						invalidateIdent(id)
 					}
 				} else {
 					walk(expr)
@@ -2809,12 +3360,12 @@ func resolveGoCallTargetWithPkg(
 		}
 	}
 
-	rhsHasTargetCall := func(expr ast.Expr) bool {
-		if expr == nil || edge.Line <= 0 {
+	nodeHasTargetCall := func(node ast.Node) bool {
+		if node == nil || edge.Line <= 0 {
 			return false
 		}
 		if len(exprRecvs) > 0 {
-			rPos, rEnd := expr.Pos(), expr.End()
+			rPos, rEnd := node.Pos(), node.End()
 			for _, er := range exprRecvs {
 				if er != nil && er.Pos() >= rPos && er.End() <= rEnd {
 					return true
@@ -2823,7 +3374,7 @@ func resolveGoCallTargetWithPkg(
 			return false
 		}
 		found := false
-		ast.Inspect(expr, func(n ast.Node) bool {
+		ast.Inspect(node, func(n ast.Node) bool {
 			if n == nil || found {
 				return false
 			}
@@ -2884,7 +3435,46 @@ func resolveGoCallTargetWithPkg(
 			return false
 		}
 		switch s := n.(type) {
-		case *ast.IfStmt, *ast.ForStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.BlockStmt, *ast.CaseClause, *ast.CommClause:
+		case *ast.ForStmt:
+			endLine := cf.fset.PositionFor(s.End(), false).Line
+			if edge.Line > 0 && endLine < edge.Line {
+				invalidateOuterWrites(s, make(map[string]bool))
+				return false
+			}
+			// Walk ForStmt in Go execution order rather than AST field order:
+			// Init runs once, Cond before each iteration, Body before Post.
+			if s.Init != nil && nodeHasTargetCall(s.Init) {
+				ast.Inspect(s.Init, walkNode)
+				return false
+			}
+			if s.Init != nil {
+				ast.Inspect(s.Init, walkNode)
+			}
+			if s.Cond != nil && nodeHasTargetCall(s.Cond) {
+				// On iteration 2+, Cond may observe writes from Body or Post;
+				// retain uncertain origins as unresolved instead of discarding.
+				invalidateOuterWrites(s.Body, make(map[string]bool))
+				invalidateOuterWrites(s.Post, make(map[string]bool))
+				ast.Inspect(s.Cond, walkNode)
+				return false
+			}
+			if s.Post != nil && nodeHasTargetCall(s.Post) {
+				invalidateOuterWrites(s.Body, make(map[string]bool))
+				ast.Inspect(s.Post, walkNode)
+				return false
+			}
+			if s.Post != nil {
+				// Defer Post assignments when resolving Body calls: on the
+				// first iteration Body runs before Post, while on subsequent
+				// iterations Post writes may apply. Mark modified unpinned
+				// bindings as unresolved instead of overwriting them eagerly.
+				invalidateOuterWrites(s.Post, make(map[string]bool))
+			}
+			if s.Body != nil {
+				ast.Inspect(s.Body, walkNode)
+			}
+			return false
+		case *ast.IfStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.BlockStmt, *ast.CaseClause, *ast.CommClause:
 			endLine := cf.fset.PositionFor(n.End(), false).Line
 			if edge.Line > 0 && endLine < edge.Line {
 				invalidateOuterWrites(s, make(map[string]bool))
@@ -2901,12 +3491,13 @@ func resolveGoCallTargetWithPkg(
 				if edge.Line == 0 || edge.Line >= bodyStart {
 					for _, expr := range []ast.Expr{s.Key, s.Value} {
 						if id, ok := expr.(*ast.Ident); ok && id != nil && id.Name != "" && id.Name != "_" {
+							k := identKey(id)
 							if s.Tok == token.DEFINE {
-								delete(pinned, id.Name)
-								bindings[id.Name] = receiverOriginUnknown
-							} else if s.Tok == token.ASSIGN && !pinned[id.Name] {
-								if _, exists := bindings[id.Name]; exists {
-									bindings[id.Name] = receiverOriginUnknown
+								delete(pinned, k)
+								bindings[k] = receiverOriginUnknown
+							} else if s.Tok == token.ASSIGN && !pinned[k] {
+								if _, exists := bindings[k]; exists {
+									bindings[k] = receiverOriginUnknown
 								}
 							}
 						}
@@ -2929,7 +3520,7 @@ func resolveGoCallTargetWithPkg(
 			if edge.Line > 0 && endLine >= edge.Line {
 				inRhs := false
 				for _, r := range s.Rhs {
-					if rhsHasTargetCall(r) {
+					if nodeHasTargetCall(r) {
 						inRhs = true
 						break
 					}
@@ -2951,11 +3542,39 @@ func resolveGoCallTargetWithPkg(
 			if !ok || gd.Tok != token.VAR {
 				return true
 			}
+			type varUpdate struct {
+				key    goBindingKey
+				origin receiverOrigin
+				pin    bool
+			}
 			for _, spec := range gd.Specs {
 				vs, ok := spec.(*ast.ValueSpec)
 				if !ok {
 					continue
 				}
+				endLine := cf.fset.PositionFor(vs.End(), false).Line
+				if edge.Line > 0 && endLine >= edge.Line {
+					inInit := false
+					for _, val := range vs.Values {
+						if nodeHasTargetCall(val) {
+							inInit = true
+							break
+						}
+					}
+					if inInit {
+						for _, val := range vs.Values {
+							vStart := cf.fset.PositionFor(val.Pos(), false).Line
+							vEnd := cf.fset.PositionFor(val.End(), false).Line
+							if vEnd < edge.Line || (vStart <= edge.Line && vEnd >= edge.Line) {
+								ast.Inspect(val, walkNode)
+							}
+						}
+						return false
+					}
+				}
+				// Evaluate all initializer expressions against pre-declaration
+				// bindings before installing any of this ValueSpec's bindings.
+				updates := make([]varUpdate, 0, len(vs.Names))
 				for i, id := range vs.Names {
 					if id == nil || id.Name == "" || id.Name == "_" {
 						continue
@@ -2964,19 +3583,30 @@ func resolveGoCallTargetWithPkg(
 					if vs.Type != nil {
 						o = evalType(vs.Type)
 					}
-					if o != receiverOriginUnknown {
-						pinned[id.Name] = true
-					} else {
-						delete(pinned, id.Name)
+					pin := o != receiverOriginUnknown
+					if !pin {
 						if len(vs.Values) == len(vs.Names) {
 							o = evalExpr(vs.Values[i], recvIdent, recvStructName)
 						} else if len(vs.Values) == 1 && i == 0 {
 							o = evalExpr(vs.Values[0], recvIdent, recvStructName)
 						}
 					}
-					bindings[id.Name] = o
+					updates = append(updates, varUpdate{
+						key:    identKey(id),
+						origin: o,
+						pin:    pin,
+					})
+				}
+				for _, u := range updates {
+					if u.pin {
+						pinned[u.key] = true
+					} else {
+						delete(pinned, u.key)
+					}
+					bindings[u.key] = u.origin
 				}
 			}
+			return false
 		}
 		return true
 	}
@@ -3016,10 +3646,7 @@ func resolveGoCallTargetWithPkg(
 		}
 	}
 
-	if o, ok := bindings[prefix]; ok {
-		return o
-	}
-	return receiverOriginUnknown
+	return lookupPrefix()
 }
 
 func unwrapGoTypeIdent(expr ast.Expr) string {
@@ -3161,7 +3788,8 @@ func classifyGoTypeExpr(
 
 func classifyGoValueExpr(
 	expr ast.Expr,
-	bindings map[string]receiverOrigin,
+	bindings map[goBindingKey]receiverOrigin,
+	identKey func(*ast.Ident) goBindingKey,
 	localNames map[string]struct{},
 	allImportNames map[string]struct{},
 	hasDotImport bool,
@@ -3204,7 +3832,12 @@ func classifyGoValueExpr(
 		case *ast.TypeAssertExpr:
 			return classifyGoTypeExpr(e.Type, localNames, allImportNames, hasDotImport, recvType, localTypes, localInterfaces, evalAlias, evalDefined, evalEmbeds)
 		case *ast.Ident:
-			if o, ok := bindings[e.Name]; ok {
+			if identKey != nil {
+				if o, ok := bindings[identKey(e)]; ok {
+					return o
+				}
+			}
+			if o, ok := bindings[goBindingKey{name: e.Name}]; ok {
 				return o
 			}
 			return receiverOriginUnknown
@@ -3238,6 +3871,15 @@ func isGoBuiltinType(name string) bool {
 	default:
 		return false
 	}
+}
+
+func fleetEdgeMatchesProviderIdentities(calleeQual string, prov fleetProviderIdentity, relDir string, sym fleetTargetSymbol) bool {
+	for _, id := range prov.identitiesFor(relDir, sym.changeKind) {
+		if fleetEdgeMatchesProvider(calleeQual, prov.selfRepo, id.declaredPkg, sym) {
+			return true
+		}
+	}
+	return false
 }
 
 func fleetEdgeMatchesProvider(calleeQual, selfRepo, declaredPkg string, sym fleetTargetSymbol) bool {

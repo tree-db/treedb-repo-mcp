@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"go/ast"
 	"go/build"
+	"go/constant"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io"
 	"os"
 	"os/exec"
@@ -37,6 +39,7 @@ type goFuncSpan struct {
 	inHunk    bool
 	decl      *ast.FuncDecl
 	fset      *token.FileSet
+	typesInfo *types.Info
 }
 
 type goEscapeEventKind int
@@ -287,6 +290,7 @@ func collectChangedFuncSpans(worktreeDir string, changedGoFiles []string, diffHu
 			continue
 		}
 		initIdx := 0
+		var fileSpans []goFuncSpan
 		for _, decl := range af.Decls {
 			fd, ok := decl.(*ast.FuncDecl)
 			if !ok || fd.Name == nil || fd.Body == nil {
@@ -312,7 +316,7 @@ func collectChangedFuncSpans(worktreeDir string, changedGoFiles []string, diffHu
 			if onlyInHunk && !inHunk {
 				continue
 			}
-			spans = append(spans, goFuncSpan{
+			fileSpans = append(fileSpans, goFuncSpan{
 				relPath:   relPath,
 				key:       key,
 				name:      fd.Name.Name,
@@ -323,6 +327,22 @@ func collectChangedFuncSpans(worktreeDir string, changedGoFiles []string, diffHu
 				fset:      fset,
 			})
 		}
+		if len(fileSpans) > 0 && af.Name != nil {
+			info := &types.Info{
+				Types: make(map[ast.Expr]types.TypeAndValue),
+			}
+			cfg := types.Config{
+				Importer:                 nil,
+				Error:                    func(error) {},
+				FakeImportC:              true,
+				DisableUnusedImportCheck: true,
+			}
+			_, _ = cfg.Check(af.Name.Name, fset, []*ast.File{af}, info)
+			for i := range fileSpans {
+				fileSpans[i].typesInfo = info
+			}
+		}
+		spans = append(spans, fileSpans...)
 	}
 	return spans
 }
@@ -1594,11 +1614,15 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 				}
 			}
 			lc.checkExprsInStmt(s.Cond, curHeld, curLocked, curCapped)
+			// Apply synchronous releases evaluated unconditionally in s.Cond
+			// (e.g. `if f.Close() != nil`) before cloning branch states.
+			lc.releaseFromExpr(s.Cond, curHeld, curLocked)
 
 			thenHeld := cloneAcquireMap(curHeld)
 			thenLocked := cloneAcquireMap(curLocked)
 			thenCapped := cloneBoolMap(curCapped)
 			thenDeferred := cloneDeferredMap(curDeferred)
+			lc.releaseFromCondForBranch(s.Cond, true, thenHeld, thenLocked)
 
 			// Skip reporting leak for `f, err := Open(...); if err != nil { return ... }`.
 			if lastAssignAcq != nil && lastAssignAcq.errVarName != "" && isErrNotNilCond(s.Cond, lastAssignAcq.errVarName) {
@@ -1616,6 +1640,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 				elseDeferred = cloneDeferredMap(curDeferred)
 				elseExits    bool
 			)
+			lc.releaseFromCondForBranch(s.Cond, false, elseHeld, elseLocked)
 			if s.Else != nil {
 				lc.applyNegativeCapGuards(s.Cond, elseCapped, true)
 				if eb, ok := s.Else.(*ast.BlockStmt); ok {
@@ -1652,10 +1677,10 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 					{held: elseHeld, locked: elseLocked, capped: elseCapped, deferred: elseDeferred},
 				})
 			} else {
-				// No else branch: merge surviving then path with unchanged incoming state.
+				// No else branch: merge surviving then path with false-condition state.
 				curHeld, curLocked, curCapped, curDeferred = mergeBranchStates([]branchState{
 					{held: thenHeld, locked: thenLocked, capped: thenCapped, deferred: thenDeferred},
-					{held: curHeld, locked: curLocked, capped: curCapped, deferred: curDeferred},
+					{held: elseHeld, locked: elseLocked, capped: elseCapped, deferred: elseDeferred},
 				})
 			}
 			lc.restoreShadow(initShadow, curCapped)
@@ -2607,31 +2632,104 @@ func matchReleaseCall(ce *ast.CallExpr) (string, string, bool) {
 }
 
 // releaseFromExpr removes resources released by synchronously evaluated call
-// expressions on assignment right-hand sides (e.g. `err = f.Close()`,
-// `if err := f.Close(); err != nil`, `err = errors.Join(err, f.Close())`).
-// It intentionally does not descend into function literals or short-circuiting
-// binary expressions.
+// expressions (e.g. `err = f.Close()`, `if err := f.Close(); err != nil`,
+// `if f.Close() != nil`, `err = errors.Join(err, f.Close())`).
+// It intentionally does not descend into function literals or the RHS of
+// short-circuiting binary expressions (`&&`, `||`).
 func (lc *lifecycleChecker) releaseFromExpr(expr ast.Expr, held, locked map[string]*resourceAcquire) {
 	if expr == nil {
 		return
 	}
-	ce, ok := unwrapParens(expr).(*ast.CallExpr)
-	if !ok {
+	switch v := expr.(type) {
+	case *ast.ParenExpr:
+		lc.releaseFromExpr(v.X, held, locked)
+	case *ast.UnaryExpr:
+		lc.releaseFromExpr(v.X, held, locked)
+	case *ast.StarExpr:
+		lc.releaseFromExpr(v.X, held, locked)
+	case *ast.SelectorExpr:
+		lc.releaseFromExpr(v.X, held, locked)
+	case *ast.BinaryExpr:
+		lc.releaseFromExpr(v.X, held, locked)
+		if v.Op != token.LAND && v.Op != token.LOR {
+			lc.releaseFromExpr(v.Y, held, locked)
+		}
+	case *ast.CallExpr:
+		if key, relKind, hit := lc.matchReleaseCall(v); hit {
+			if acq, exists := held[key]; exists && acq.releaseKind == relKind {
+				delete(held, key)
+			}
+			if acq, exists := locked[key]; exists && acq.releaseKind == relKind {
+				delete(locked, key)
+			}
+		}
+		if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
+			lc.releaseFromExpr(sel.X, held, locked)
+		}
+		for _, arg := range v.Args {
+			lc.releaseFromExpr(arg, held, locked)
+		}
+	case *ast.TypeAssertExpr:
+		lc.releaseFromExpr(v.X, held, locked)
+	case *ast.IndexExpr:
+		lc.releaseFromExpr(v.X, held, locked)
+		lc.releaseFromExpr(v.Index, held, locked)
+	case *ast.IndexListExpr:
+		lc.releaseFromExpr(v.X, held, locked)
+		for _, idx := range v.Indices {
+			lc.releaseFromExpr(idx, held, locked)
+		}
+	case *ast.SliceExpr:
+		lc.releaseFromExpr(v.X, held, locked)
+		lc.releaseFromExpr(v.Low, held, locked)
+		lc.releaseFromExpr(v.High, held, locked)
+		lc.releaseFromExpr(v.Max, held, locked)
+	case *ast.CompositeLit:
+		for _, elt := range v.Elts {
+			lc.releaseFromExpr(elt, held, locked)
+		}
+	case *ast.KeyValueExpr:
+		lc.releaseFromExpr(v.Key, held, locked)
+		lc.releaseFromExpr(v.Value, held, locked)
+	}
+}
+
+// releaseFromCondForBranch applies releases from short-circuiting boolean
+// expressions that are guaranteed to have executed on the given branch
+// (RHS of `&&` when entering the `then` branch; RHS of `||` when entering
+// the `else` branch). Negation (`!`) flips the branch polarity.
+func (lc *lifecycleChecker) releaseFromCondForBranch(expr ast.Expr, branchIsThen bool, held, locked map[string]*resourceAcquire) {
+	if expr == nil {
 		return
 	}
-	if key, relKind, hit := lc.matchReleaseCall(ce); hit {
-		if acq, exists := held[key]; exists && acq.releaseKind == relKind {
-			delete(held, key)
+	switch v := unwrapParens(expr).(type) {
+	case *ast.UnaryExpr:
+		if v.Op == token.NOT {
+			lc.releaseFromCondForBranch(v.X, !branchIsThen, held, locked)
+			return
 		}
-		if acq, exists := locked[key]; exists && acq.releaseKind == relKind {
-			delete(locked, key)
+		lc.releaseFromExpr(v.X, held, locked)
+	case *ast.BinaryExpr:
+		switch v.Op {
+		case token.LAND:
+			if branchIsThen {
+				lc.releaseFromCondForBranch(v.X, true, held, locked)
+				lc.releaseFromCondForBranch(v.Y, true, held, locked)
+			} else {
+				lc.releaseFromExpr(v.X, held, locked)
+			}
+		case token.LOR:
+			if !branchIsThen {
+				lc.releaseFromCondForBranch(v.X, false, held, locked)
+				lc.releaseFromCondForBranch(v.Y, false, held, locked)
+			} else {
+				lc.releaseFromExpr(v.X, held, locked)
+			}
+		default:
+			lc.releaseFromExpr(v, held, locked)
 		}
-	}
-	if sel, ok := ce.Fun.(*ast.SelectorExpr); ok {
-		lc.releaseFromExpr(sel.X, held, locked)
-	}
-	for _, arg := range ce.Args {
-		lc.releaseFromExpr(arg, held, locked)
+	default:
+		lc.releaseFromExpr(v, held, locked)
 	}
 }
 
@@ -3046,11 +3144,11 @@ func (lc *lifecycleChecker) recordAssignTaints(as *ast.AssignStmt, capped map[st
 		if as.Tok != token.ASSIGN && as.Tok != token.DEFINE {
 			switch as.Tok {
 			case token.QUO_ASSIGN:
-				if capped[id.Name] && isPosIntLit(rhs) {
+				if capped[id.Name] && lc.isPosIntLit(rhs) {
 					continue
 				}
 			case token.SHR_ASSIGN:
-				if capped[id.Name] && isNonNegIntLit(rhs) {
+				if capped[id.Name] && lc.isNonNegIntLit(rhs) {
 					continue
 				}
 			}
@@ -3064,6 +3162,43 @@ func (lc *lifecycleChecker) recordAssignTaints(as *ast.AssignStmt, capped map[st
 	for _, u := range updates {
 		lc.applyBindingUpdate(u, capped)
 	}
+}
+
+func (lc *lifecycleChecker) parseIntLit(expr ast.Expr) (int64, bool) {
+	if expr == nil {
+		return 0, false
+	}
+	if lc != nil && lc.span.typesInfo != nil {
+		if tv, ok := lc.span.typesInfo.Types[expr]; ok && tv.Value != nil && tv.Value.Kind() == constant.Int {
+			if n, exact := constant.Int64Val(tv.Value); exact {
+				return n, true
+			}
+			return 0, false
+		}
+	}
+	return parseIntLit(expr)
+}
+
+func (lc *lifecycleChecker) isPosIntLit(expr ast.Expr) bool {
+	n, ok := lc.parseIntLit(expr)
+	return ok && n > 0
+}
+
+func (lc *lifecycleChecker) isNonNegIntLit(expr ast.Expr) bool {
+	n, ok := lc.parseIntLit(expr)
+	return ok && n >= 0
+}
+
+func (lc *lifecycleChecker) isConstantIntExpr(expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	if lc != nil && lc.span.typesInfo != nil {
+		if tv, ok := lc.span.typesInfo.Types[expr]; ok && tv.Value != nil && tv.Value.Kind() == constant.Int {
+			return true
+		}
+	}
+	return isConstantIntExpr(expr)
 }
 
 func parseIntLit(expr ast.Expr) (int64, bool) {
@@ -3109,7 +3244,7 @@ func isConstantIntExpr(expr ast.Expr) bool {
 	case *ast.BasicLit:
 		return v.Kind == token.INT
 	case *ast.UnaryExpr:
-		if v.Op == token.ADD || v.Op == token.SUB {
+		if v.Op == token.ADD || v.Op == token.SUB || v.Op == token.XOR {
 			return isConstantIntExpr(v.X)
 		}
 	case *ast.BinaryExpr:
@@ -3123,7 +3258,7 @@ func (lc *lifecycleChecker) isPreservedCappedExpr(expr ast.Expr, capped map[stri
 		return false
 	}
 	expr = unwrapParens(expr)
-	if isConstantIntExpr(expr) {
+	if lc.isConstantIntExpr(expr) {
 		return true
 	}
 	switch v := expr.(type) {
@@ -3133,6 +3268,13 @@ func (lc *lifecycleChecker) isPreservedCappedExpr(expr ast.Expr, capped map[stri
 		}
 		_, tainted := lc.taintedVars[v.Name]
 		return !tainted
+	case *ast.UnaryExpr:
+		if v.Op == token.ADD {
+			return lc.isPreservedCappedExpr(v.X, capped)
+		}
+		// Negation (-x) and bitwise complement (^x) can wrap/enlarge even a
+		// capped operand; do not preserve upper bounds through them.
+		return false
 	case *ast.CallExpr:
 		if fnID, ok := v.Fun.(*ast.Ident); ok && len(v.Args) == 1 {
 			if fnID.Name == "len" || fnID.Name == "cap" {
@@ -3152,9 +3294,9 @@ func (lc *lifecycleChecker) isPreservedCappedExpr(expr ast.Expr, capped map[stri
 	case *ast.BinaryExpr:
 		switch v.Op {
 		case token.QUO:
-			return lc.isPreservedCappedExpr(v.X, capped) && isPosIntLit(v.Y)
+			return lc.isPreservedCappedExpr(v.X, capped) && lc.isPosIntLit(v.Y)
 		case token.SHR:
-			return lc.isPreservedCappedExpr(v.X, capped) && isNonNegIntLit(v.Y)
+			return lc.isPreservedCappedExpr(v.X, capped) && lc.isNonNegIntLit(v.Y)
 		}
 	}
 	return false
@@ -3176,6 +3318,17 @@ func (lc *lifecycleChecker) exprTaintOriginMode(expr ast.Expr, capped map[string
 		}
 		origin, ok := lc.taintedVars[v.Name]
 		return origin, ok
+	case *ast.UnaryExpr:
+		switch v.Op {
+		case token.ADD:
+			// Unary plus preserves input provenance without enlarging value.
+			return lc.exprTaintOriginMode(v.X, capped, ignoreCaps)
+		case token.SUB, token.XOR:
+			// Unary negation and bitwise complement can wrap or enlarge even
+			// a capped value (e.g. -uint32(1) == 4294967295, ^uint32(0) ==
+			// 4294967295). Preserve provenance and invalidate operand bounds.
+			return lc.exprTaintOriginMode(v.X, capped, true)
+		}
 	case *ast.CallExpr:
 		// min(...) clears taint only if at least one argument is bounded (untainted).
 		// When ignoreCaps is true (inside enlarging arithmetic such as min(n, 512)*1e9),
@@ -3219,11 +3372,11 @@ func (lc *lifecycleChecker) exprTaintOriginMode(expr ast.Expr, capped map[string
 		if !ignoreCaps {
 			switch v.Op {
 			case token.QUO:
-				if lc.isPreservedCappedExpr(v.X, capped) && isPosIntLit(v.Y) {
+				if lc.isPreservedCappedExpr(v.X, capped) && lc.isPosIntLit(v.Y) {
 					return "", false
 				}
 			case token.SHR:
-				if lc.isPreservedCappedExpr(v.X, capped) && isNonNegIntLit(v.Y) {
+				if lc.isPreservedCappedExpr(v.X, capped) && lc.isNonNegIntLit(v.Y) {
 					return "", false
 				}
 			}
