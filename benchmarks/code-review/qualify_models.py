@@ -1109,7 +1109,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     manifest: dict[str, Any] = {}
     if args.manifest and args.manifest.is_file():
         manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
-    elif args.dry_run:
+    else:
         print(f"ERROR: manifest not found: {args.manifest}", file=sys.stderr)
         return 1
 
