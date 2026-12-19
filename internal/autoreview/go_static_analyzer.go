@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/importer"
 	"go/parser"
 	"go/token"
@@ -1060,6 +1061,9 @@ func runBoundedGoTypesDisambiguator(
 				}
 				name := ent.Name()
 				if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+					continue
+				}
+				if match, mErr := build.Default.MatchFile(absDir, name); mErr != nil || !match {
 					continue
 				}
 				full := filepath.Join(absDir, name)
