@@ -2645,3 +2645,169 @@ func UseCloserSwapLocalToC() error {
 		}
 	}
 }
+
+func TestFleetImpact_DefinedInterfaceReceiverOriginUnresolved(t *testing.T) {
+	tmp := t.TempDir()
+
+	repoProvider := filepath.Join(tmp, "provider")
+	if err := os.MkdirAll(repoProvider, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, repoProvider, "init", "-b", "main")
+	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/provider\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "api.go", `package provider
+
+type Client struct{}
+
+func NewClient() *Client { return &Client{} }
+
+func (c *Client) Close() error { return nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "base")
+	baseSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	fleetWriteFile(t, repoProvider, "api.go", `package provider
+
+import "context"
+
+type Client struct{}
+
+func NewClient() *Client { return &Client{} }
+
+func (c *Client) Close(ctx context.Context) error { return nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "change Close signature")
+	headSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	repoConsumer := filepath.Join(tmp, "consumer")
+	if err := os.MkdirAll(repoConsumer, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetWriteFile(t, repoConsumer, "go.mod", "module example.com/consumer\n\ngo 1.24\n")
+	fleetWriteFile(t, repoConsumer, "pkgdef/types.go", `package pkgdef
+
+import "io"
+
+type SiblingCloser io.Closer
+`)
+	fleetWriteFile(t, repoConsumer, "pkgdef/use.go", `package pkgdef
+
+import (
+	"io"
+
+	"example.com/provider"
+)
+
+var _ *provider.Client
+
+type Closer io.Closer
+type ChainedCloser Closer
+type MyErr error
+type MyAny any
+
+type Local struct{}
+
+func (l *Local) Close() error { return nil }
+
+type MyInt int
+
+func (m MyInt) Close() error { return nil }
+
+type MyIntPlain int
+
+func Use(c Closer) error {
+	return c.Close()
+}
+
+func UseChained(c ChainedCloser) error {
+	return c.Close()
+}
+
+func UseSibling(c SiblingCloser) error {
+	return c.Close()
+}
+
+func UseMyErr(e MyErr) error {
+	return e.Close()
+}
+
+func UseMyAny(a MyAny) error {
+	return a.Close()
+}
+
+func UseLocal(l *Local) error {
+	return l.Close()
+}
+
+func UseMyInt(m MyInt) error {
+	return m.Close()
+}
+
+func UseMyIntPlain(m MyIntPlain) error {
+	return m.Close()
+}
+`)
+
+	stProvider := fleetOpenAndSync(t, repoProvider)
+	stConsumer := fleetOpenAndSync(t, repoConsumer)
+
+	multiSrv, err := NewMulti([]RepoTarget{
+		{Name: "snissn/provider", Store: stProvider},
+		{Name: "snissn/consumer", Store: stConsumer},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+
+	txt, isErr := callToolJSON(t, multiSrv, "review_context", map[string]any{
+		"repo":     "snissn/provider",
+		"base_ref": baseSHA,
+		"ref":      headSHA,
+	})
+	if isErr {
+		t.Fatalf("review_context failed: %s", txt)
+	}
+
+	var got struct {
+		FleetImpact *FleetImpactSummary `json:"fleet_impact"`
+	}
+	if err := json.Unmarshal([]byte(txt), &got); err != nil {
+		t.Fatalf("unmarshal: %v\nraw=%s", err, txt)
+	}
+	if got.FleetImpact == nil {
+		t.Fatalf("expected fleet_impact, got: %s", txt)
+	}
+
+	byCaller := make(map[string]FleetCallerHit, len(got.FleetImpact.Hits))
+	for _, h := range got.FleetImpact.Hits {
+		byCaller[h.Path+":"+h.CallerName] = h
+	}
+
+	for _, unresolved := range []string{
+		"pkgdef/use.go:Use",
+		"pkgdef/use.go:UseChained",
+		"pkgdef/use.go:UseSibling",
+		"pkgdef/use.go:UseMyErr",
+		"pkgdef/use.go:UseMyAny",
+	} {
+		h, ok := byCaller[unresolved]
+		if !ok {
+			t.Fatalf("missing expected unresolved caller %s; got hits=%+v", unresolved, got.FleetImpact.Hits)
+		}
+		if !h.UnresolvedReceiver {
+			t.Fatalf("expected %s to have unresolved_receiver=true, got %+v", unresolved, h)
+		}
+	}
+
+	for _, forbidden := range []string{
+		"pkgdef/use.go:UseLocal",
+		"pkgdef/use.go:UseMyInt",
+		"pkgdef/use.go:UseMyIntPlain",
+	} {
+		if h, ok := byCaller[forbidden]; ok {
+			t.Fatalf("unexpected caller %s leaked into fleet_impact hits: %+v", forbidden, h)
+		}
+	}
+}
