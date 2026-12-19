@@ -433,20 +433,29 @@ func TestMultiPassRunner_ManagerDispatchAndSingleDefault(t *testing.T) {
 		PassRunnerFactory: func(pass int, _ config.PassConfig) Runner {
 			return fakeRunnerFunc(func(ctx context.Context, _ ReviewRequest) (ReviewOutput, error) {
 				passes = append(passes, pass)
-				if pass == 1 {
+				switch pass {
+				case 1:
 					return ReviewOutput{
 						RawOutput:    `{"change_layers":[{"name":"Core","summary":"Adds added.go","files":["added.go"]}],"before_boundary_summary":"before","after_boundary_summary":"after","claim_ledger":["safe"]}`,
 						DurationMs:   100,
 						InputTokens:  100,
 						OutputTokens: 50,
 					}, nil
+				case 2:
+					return ReviewOutput{
+						RawOutput:    `{"schema_version":2,"summary":"mp ok","why_it_matters":"matters","claim_audit":[{"claim":"safe","status":"verified","evidence":[{"path":"no_such_file.go","start_line":5}]}],"findings":[{"path":"added.go","line":1,"severity":"high","category":"bug","finding_kind":"defect","title":"real","body":"body","evidence":[{"path":"added.go","start_line":1},{"path":"ghost.go","start_line":99}]}]}`,
+						DurationMs:   250,
+						InputTokens:  300,
+						OutputTokens: 120,
+					}, nil
+				default:
+					return ReviewOutput{
+						RawOutput:    `{"verdicts":[{"finding_index":0,"verdict":"UPHOLD_VERIFIED_STATIC","reason":"verified real"}]}`,
+						DurationMs:   50,
+						InputTokens:  60,
+						OutputTokens: 20,
+					}, nil
 				}
-				return ReviewOutput{
-					RawOutput:    `{"schema_version":2,"summary":"mp ok","why_it_matters":"matters","claim_audit":[{"claim":"safe","status":"verified","evidence":[{"path":"no_such_file.go","start_line":5}]}],"findings":[{"path":"added.go","line":1,"severity":"high","category":"bug","finding_kind":"defect","title":"real","body":"body","evidence":[{"path":"added.go","start_line":1},{"path":"ghost.go","start_line":99}]}]}`,
-					DurationMs:   250,
-					InputTokens:  300,
-					OutputTokens: 120,
-				}, nil
 			})
 		},
 		Poster: mpPoster,
@@ -460,11 +469,11 @@ func TestMultiPassRunner_ManagerDispatchAndSingleDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunOnce multipass: %v", err)
 	}
-	if !reflect.DeepEqual(passes, []int{1, 2}) {
-		t.Fatalf("multipass passes = %v, want [1 2]", passes)
+	if !reflect.DeepEqual(passes, []int{1, 2, 3}) {
+		t.Fatalf("multipass passes = %v, want [1 2 3]", passes)
 	}
-	if rec.InputTokens != 400 || rec.OutputTokens != 170 || rec.DurationMs != 350 {
-		t.Fatalf("record telemetry = (%d,%d,%d), want (400,170,350)", rec.InputTokens, rec.OutputTokens, rec.DurationMs)
+	if rec.InputTokens != 460 || rec.OutputTokens != 190 || rec.DurationMs != 400 {
+		t.Fatalf("record telemetry = (%d,%d,%d), want (460,190,400)", rec.InputTokens, rec.OutputTokens, rec.DurationMs)
 	}
 	if len(mpPoster.reqs) != 1 || mpPoster.reqs[0].ReportV2 == nil {
 		t.Fatalf("expected ReportV2 attached to PostRequest")

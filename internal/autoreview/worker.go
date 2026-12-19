@@ -51,6 +51,7 @@ type ManagerConfig struct {
 	Runner            Runner
 	PassRunnerFactory PassRunnerFactory
 	Pass3Defender     Pass3Defender
+	GuardMemoryWriter GuardMemoryWriter
 	Poster            Poster
 	QueueSize         int
 	Logf              func(string, ...any)
@@ -134,28 +135,52 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 
 	runner := cfg.Runner
 	if cfg.Config.EffectivePipelineMode() == config.AutoReviewPipelineMultipass {
+		pass3 := cfg.Pass3Defender
 		if runner == nil {
+			if pass3 == nil {
+				pass3 = &DefaultDefender{
+					Config:        cfg.Config,
+					SkillPrompt:   cfg.SkillPrompt,
+					MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
+					Timeout:       timeout,
+					RunnerFactory: cfg.PassRunnerFactory,
+					GuardWriter:   cfg.GuardMemoryWriter,
+					Logf:          cfg.Logf,
+				}
+			}
 			runner = &MultiPassRunner{
 				Config:        cfg.Config,
 				SkillPrompt:   cfg.SkillPrompt,
 				MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
 				Timeout:       timeout,
 				RunnerFactory: cfg.PassRunnerFactory,
-				Pass3:         cfg.Pass3Defender,
+				Pass3:         pass3,
 				Logf:          cfg.Logf,
 			}
 		} else if _, ok := runner.(reviewV2Runner); !ok {
 			supplied := runner
+			suppliedFactory := func(int, config.PassConfig) Runner {
+				return supplied
+			}
+			if pass3 == nil {
+				pass3 = &DefaultDefender{
+					Config:        cfg.Config,
+					SkillPrompt:   cfg.SkillPrompt,
+					MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
+					Timeout:       timeout,
+					RunnerFactory: suppliedFactory,
+					GuardWriter:   cfg.GuardMemoryWriter,
+					Logf:          cfg.Logf,
+				}
+			}
 			runner = &MultiPassRunner{
-				Config:      cfg.Config,
-				SkillPrompt: cfg.SkillPrompt,
-				MCPBaseURL:  strings.TrimSpace(cfg.MCPBaseURL),
-				Timeout:     timeout,
-				RunnerFactory: func(int, config.PassConfig) Runner {
-					return supplied
-				},
-				Pass3: cfg.Pass3Defender,
-				Logf:  cfg.Logf,
+				Config:        cfg.Config,
+				SkillPrompt:   cfg.SkillPrompt,
+				MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
+				Timeout:       timeout,
+				RunnerFactory: suppliedFactory,
+				Pass3:         pass3,
+				Logf:          cfg.Logf,
 			}
 		}
 	} else if runner == nil {
@@ -749,7 +774,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		}
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, m.timeout)
+	runCtx, cancel := context.WithTimeout(WithReviewMode(ctx, mode), m.timeout)
 	defer cancel()
 
 	runReq := ReviewRequest{

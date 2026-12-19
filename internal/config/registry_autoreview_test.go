@@ -562,3 +562,83 @@ pass3_effort = "HIGH"
 		})
 	}
 }
+
+func TestAutoReviewConfig_RetainDefenderGuards(t *testing.T) {
+	var nilCfg *AutoReviewConfig
+	if !nilCfg.EffectiveRetainDefenderGuards() {
+		t.Fatalf("nil EffectiveRetainDefenderGuards() = false, want true")
+	}
+
+	// Default is true in shadow and comment modes, false in dry_run mode.
+	cases := []struct {
+		mode string
+		want bool
+	}{
+		{mode: "", want: true},
+		{mode: AutoReviewModeShadow, want: true},
+		{mode: AutoReviewModeComment, want: true},
+		{mode: AutoReviewModeDryRun, want: false},
+	}
+	for _, tc := range cases {
+		cfg := AutoReviewConfig{Mode: tc.mode}
+		if got := cfg.EffectiveRetainDefenderGuards(); got != tc.want {
+			t.Fatalf("mode %q: EffectiveRetainDefenderGuards() = %t, want %t", tc.mode, got, tc.want)
+		}
+	}
+
+	// Explicit override wins over mode default.
+	f := false
+	tr := true
+	if (&AutoReviewConfig{Mode: AutoReviewModeShadow, RetainDefenderGuards: &f}).EffectiveRetainDefenderGuards() {
+		t.Fatalf("explicit false in shadow mode should return false")
+	}
+	if !(&AutoReviewConfig{Mode: AutoReviewModeDryRun, RetainDefenderGuards: &tr}).EffectiveRetainDefenderGuards() {
+		t.Fatalf("explicit true in dry_run mode should return true")
+	}
+	if !(&AutoReviewConfig{RetainDefenderGuards: &f}).Configured() {
+		t.Fatalf("Configured() = false when RetainDefenderGuards is set, want true")
+	}
+
+	// TOML and JSON round-trip.
+	tomlSrc := `
+[auto_review]
+enabled = true
+mode = "dry_run"
+allowlist = ["tree-db/*"]
+retain_defender_guards = true
+`
+	reg, err := ParseRegistryTOML(tomlSrc)
+	if err != nil {
+		t.Fatalf("ParseRegistryTOML: %v", err)
+	}
+	if reg.AutoReview == nil || reg.AutoReview.RetainDefenderGuards == nil || !*reg.AutoReview.RetainDefenderGuards {
+		t.Fatalf("TOML retain_defender_guards not parsed: %#v", reg.AutoReview)
+	}
+	reparsed, err := ParseRegistryTOML(FormatRegistryTOML(reg))
+	if err != nil {
+		t.Fatalf("re-parse TOML: %v", err)
+	}
+	if !reflect.DeepEqual(reparsed.AutoReview, reg.AutoReview) {
+		t.Fatalf("TOML round-trip mismatch:\n got: %#v\nwant: %#v", reparsed.AutoReview, reg.AutoReview)
+	}
+
+	jsonPath := filepath.Join(t.TempDir(), "repos.json")
+	if err := SaveRegistry(jsonPath, reg); err != nil {
+		t.Fatalf("SaveRegistry JSON: %v", err)
+	}
+	loadedJSON, err := LoadRegistry(jsonPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry JSON: %v", err)
+	}
+	if !reflect.DeepEqual(loadedJSON.AutoReview, reg.AutoReview) {
+		t.Fatalf("JSON round-trip mismatch:\n got: %#v\nwant: %#v", loadedJSON.AutoReview, reg.AutoReview)
+	}
+
+	// Non-bool fails closed in TOML and JSON.
+	if _, err := ParseRegistryTOML("[auto_review]\nretain_defender_guards = \"yes\"\n"); err == nil {
+		t.Fatalf("expected error for non-bool retain_defender_guards in TOML")
+	}
+	if err := decodeRegistryConfigJSON([]byte(`{"auto_review":{"retain_defender_guards":"yes"}}`), &reg); err == nil {
+		t.Fatalf("expected error for non-bool retain_defender_guards in JSON")
+	}
+}
