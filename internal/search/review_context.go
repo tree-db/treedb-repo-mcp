@@ -544,6 +544,7 @@ func (e *Engine) reviewContextWithOverlay(
 	var allChangedSymbols []ChangedSymbolDelta
 	basePkgEdges := make(map[packageEdgeKey]string)
 	headPkgEdges := make(map[packageEdgeKey]string)
+	pkgEdgesPartial := false
 	var evInput *reviewEvidenceInput
 	if includeEvidence {
 		evInput = &reviewEvidenceInput{
@@ -689,18 +690,25 @@ func (e *Engine) reviewContextWithOverlay(
 			}
 		}
 
-		if ent.status != "A" && len(baseImports) > 0 {
-			recordCrossPackageEdges(basePkgEdges, basePath, baseLang, baseRaw, baseImports, baseEdges)
-		}
-		if ent.status != "D" && len(headImports) > 0 {
-			recordCrossPackageEdges(headPkgEdges, ent.path, headLang, headRaw, headImports, headEdges)
+		baseRawCount := len(baseEdges) + len(baseImports)
+		headRawCount := len(headEdges) + len(headImports)
+		edgesComplete := baseRawCount < reviewMaxEdgesPerFile && headRawCount < reviewMaxEdgesPerFile
+		if !edgesComplete {
+			pkgEdgesPartial = true
+		} else {
+			if ent.status != "A" && len(baseImports) > 0 {
+				recordCrossPackageEdges(basePkgEdges, basePath, baseLang, baseRaw, baseImports, baseEdges)
+			}
+			if ent.status != "D" && len(headImports) > 0 {
+				recordCrossPackageEdges(headPkgEdges, ent.path, headLang, headRaw, headImports, headEdges)
+			}
 		}
 
 		if len(baseSyms) == 0 && len(headSyms) == 0 {
 			continue
 		}
 		hi := hunksByPath[ent.path]
-		fileDeltas := diffFileSymbols(ent.path, ent.status, baseSyms, baseEdges, headSyms, headEdges, hi)
+		fileDeltas := diffFileSymbols(ent.path, basePath, ent.status, baseSyms, baseEdges, headSyms, headEdges, hi)
 		allChangedSymbols = append(allChangedSymbols, fileDeltas...)
 	}
 
@@ -718,7 +726,7 @@ func (e *Engine) reviewContextWithOverlay(
 		}
 		siblingPkgEdges = loadUnchangedSiblingPackageEdges(ctx, repoDir, subdirPrefix, baseSHA, cfg, basePkgEdges, headPkgEdges, changedPkgPaths, blobsByOID, maxBlobBytes)
 	}
-	resp.PackageGraphDelta = diffPackageGraphDelta(basePkgEdges, headPkgEdges, siblingPkgEdges)
+	resp.PackageGraphDelta = diffPackageGraphDelta(basePkgEdges, headPkgEdges, siblingPkgEdges, pkgEdgesPartial)
 	if evInput != nil {
 		evInput.allChangedSymbols = allChangedSymbols
 	}
@@ -2243,9 +2251,11 @@ func splitExtractedEdges(in []symbols.Edge) (calls []reviewCallEdge, imports []r
 			if target == "" {
 				continue
 			}
+			// Leave LocalName empty for non-Go edges because the extractor populates
+			// CalleeName with the import target's short name rather than the local binding;
+			// Go files resolve exact aliases via go/parser.ImportsOnly.
 			imports = append(imports, reviewImportEdge{
-				LocalName: strings.TrimSpace(sanitizeOverlayUTF8(ed.CalleeName)),
-				Target:    target,
+				Target: target,
 			})
 		}
 	}
@@ -2275,9 +2285,11 @@ func splitOverlayEdges(in []storedEdgeDoc) (calls []reviewCallEdge, imports []re
 			if target == "" {
 				continue
 			}
+			// Leave LocalName empty for non-Go edges because the extractor populates
+			// CalleeName with the import target's short name rather than the local binding;
+			// Go files resolve exact aliases via go/parser.ImportsOnly.
 			imports = append(imports, reviewImportEdge{
-				LocalName: strings.TrimSpace(ed.CalleeName),
-				Target:    target,
+				Target: target,
 			})
 		}
 	}
@@ -2286,8 +2298,9 @@ func splitOverlayEdges(in []storedEdgeDoc) (calls []reviewCallEdge, imports []re
 
 // --- Public API & cross-package boundary classification ---
 
+const reviewMaxEdgesPerFile = 2000
+
 func normalizeReviewPath(p string) string {
-	p = strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
 	if p == "" {
 		return ""
 	}
@@ -2363,6 +2376,11 @@ func defaultGoImportAlias(impPath string) string {
 	if isGoMajorVersionSeg(base) {
 		if dir := path.Dir(impPath); dir != "." && dir != "/" {
 			base = path.Base(dir)
+		}
+	}
+	if strings.HasPrefix(impPath, "gopkg.in/") {
+		if i := strings.LastIndex(base, "."); i > 0 && isGoMajorVersionSeg(base[i+1:]) {
+			base = base[:i]
 		}
 	}
 	return base
@@ -2472,7 +2490,7 @@ func recordCrossPackageEdges(
 	imports, aliases := buildImportEdgesAndAliases(norm, isGo, raw, fallbackImports)
 	for _, imp := range imports {
 		toPkg := strings.TrimSpace(imp.Target)
-		if toPkg == "" || toPkg == fromPkg {
+		if toPkg == "" || (!isGo && toPkg == fromPkg) {
 			continue
 		}
 		putPackageEdgeSample(dst, packageEdgeKey{
@@ -2497,7 +2515,7 @@ func recordCrossPackageEdges(
 			continue
 		}
 		toPkg := aliases[prefix]
-		if toPkg == "" || toPkg == fromPkg {
+		if toPkg == "" || (!isGo && toPkg == fromPkg) {
 			continue
 		}
 		putPackageEdgeSample(dst, packageEdgeKey{
@@ -2666,7 +2684,7 @@ func loadUnchangedSiblingPackageEdges(
 	return siblingEdges
 }
 
-func diffPackageGraphDelta(baseEdges, headEdges, siblingEdges map[packageEdgeKey]string) *PackageGraphDelta {
+func diffPackageGraphDelta(baseEdges, headEdges, siblingEdges map[packageEdgeKey]string, partial bool) *PackageGraphDelta {
 	var added, removed []PackageEdgeDelta
 	for k, sample := range headEdges {
 		if _, inSib := siblingEdges[k]; inSib {
@@ -2694,12 +2712,12 @@ func diffPackageGraphDelta(baseEdges, headEdges, siblingEdges map[packageEdgeKey
 			})
 		}
 	}
-	if len(added) == 0 && len(removed) == 0 {
+	if len(added) == 0 && len(removed) == 0 && !partial {
 		return nil
 	}
 	sortPackageEdgeDeltas(added)
 	sortPackageEdgeDeltas(removed)
-	truncated := false
+	truncated := partial
 	if len(added) > maxReviewPackageEdges {
 		added = added[:maxReviewPackageEdges]
 		truncated = true
@@ -2843,11 +2861,14 @@ func spanEnclosesPureDelete(startLine, endLine int, deletes []pureDeleteAnchor) 
 }
 
 func diffFileSymbols(
-	path, status string,
+	path, basePath, status string,
 	baseRaw []reviewSymbol, baseEdges []reviewCallEdge,
 	headRaw []reviewSymbol, headEdges []reviewCallEdge,
 	hi *fileHunkInfo,
 ) []ChangedSymbolDelta {
+	if basePath == "" {
+		basePath = path
+	}
 	baseSyms := canonicalReviewSymbols(baseRaw)
 	headSyms := canonicalReviewSymbols(headRaw)
 	baseCallees := collectSymbolCallees(baseSyms, baseEdges)
@@ -2863,14 +2884,14 @@ func diffFileSymbols(
 				QualifiedName:  bs.QualifiedName,
 				Kind:           bs.Kind,
 				Lang:           bs.Lang,
-				Path:           path,
+				Path:           basePath,
 				StartLine:      bs.StartLine,
 				EndLine:        bs.EndLine,
 				ChangeKind:     "removed",
 				BaseSig:        bs.Sig,
 				RemovedCallees: rem,
 				IsExported:     bs.IsExported,
-				IsPublicAPI:    isPublicAPIPath(path, bs.IsExported),
+				IsPublicAPI:    isPublicAPIPath(basePath, bs.IsExported),
 			})
 		}
 		return out
@@ -2988,14 +3009,14 @@ func diffFileSymbols(
 			QualifiedName:  bs.QualifiedName,
 			Kind:           bs.Kind,
 			Lang:           bs.Lang,
-			Path:           path,
+			Path:           basePath,
 			StartLine:      bs.StartLine,
 			EndLine:        bs.EndLine,
 			ChangeKind:     "removed",
 			BaseSig:        bs.Sig,
 			RemovedCallees: rem,
 			IsExported:     bs.IsExported,
-			IsPublicAPI:    isPublicAPIPath(path, bs.IsExported),
+			IsPublicAPI:    isPublicAPIPath(basePath, bs.IsExported),
 		})
 	}
 
