@@ -1977,12 +1977,16 @@ func resolveGoCallTargetWithPkg(
 		}
 		isDefine := tok == token.DEFINE
 		if len(lhs) == len(rhs) {
+			rhsOrigins := make([]receiverOrigin, len(rhs))
+			for i, r := range rhs {
+				rhsOrigins[i] = evalExpr(r, recvIdent, recvStructName)
+			}
 			for i, l := range lhs {
 				id, ok := l.(*ast.Ident)
 				if !ok || id == nil || id.Name == "" || id.Name == "_" {
 					continue
 				}
-				o := evalExpr(rhs[i], recvIdent, recvStructName)
+				o := rhsOrigins[i]
 				if isDefine {
 					delete(pinned, id.Name)
 					bindings[id.Name] = o
@@ -2006,6 +2010,204 @@ func resolveGoCallTargetWithPkg(
 		}
 	}
 
+	// invalidateOuterWrites walks a completed nested block/stmt and marks any
+	// unpinned outer binding overwritten by '=' or 'for ... = range' as
+	// receiverOriginUnknown while respecting lexical shadowing (':=', 'var',
+	// and closure params/named results) inside that block.
+	var invalidateOuterWrites func(root ast.Node, shadowed map[string]bool)
+	invalidateOuterWrites = func(root ast.Node, shadowed map[string]bool) {
+		if root == nil {
+			return
+		}
+		var undo []string
+		addShadow := func(name string) {
+			if name == "" || name == "_" || shadowed[name] {
+				return
+			}
+			shadowed[name] = true
+			undo = append(undo, name)
+		}
+		defer func() {
+			for _, name := range undo {
+				delete(shadowed, name)
+			}
+		}()
+
+		invalidateIdent := func(name string) {
+			if name == "" || name == "_" || shadowed[name] || pinned[name] {
+				return
+			}
+			if _, ok := bindings[name]; ok {
+				bindings[name] = receiverOriginUnknown
+			}
+		}
+		addFieldsShadow := func(fl *ast.FieldList) {
+			if fl == nil {
+				return
+			}
+			for _, fld := range fl.List {
+				for _, id := range fld.Names {
+					if id != nil {
+						addShadow(id.Name)
+					}
+				}
+			}
+		}
+
+		var walk func(n ast.Node)
+		visit := func(n ast.Node) bool {
+			if n == nil {
+				return false
+			}
+			switch s := n.(type) {
+			case *ast.BlockStmt, *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.CaseClause, *ast.CommClause, *ast.FuncLit:
+				invalidateOuterWrites(s, shadowed)
+				return false
+			case *ast.AssignStmt:
+				for _, r := range s.Rhs {
+					walk(r)
+				}
+				for _, l := range s.Lhs {
+					if id, ok := l.(*ast.Ident); ok && id != nil {
+						if s.Tok == token.DEFINE {
+							addShadow(id.Name)
+						} else if s.Tok == token.ASSIGN {
+							invalidateIdent(id.Name)
+						}
+					} else {
+						walk(l)
+					}
+				}
+				return false
+			case *ast.DeclStmt:
+				gd, ok := s.Decl.(*ast.GenDecl)
+				if !ok || gd.Tok != token.VAR {
+					return false
+				}
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for _, val := range vs.Values {
+						walk(val)
+					}
+					for _, id := range vs.Names {
+						if id != nil {
+							addShadow(id.Name)
+						}
+					}
+				}
+				return false
+			}
+			return true
+		}
+		walk = func(n ast.Node) {
+			if n == nil {
+				return
+			}
+			ast.Inspect(n, visit)
+		}
+
+		switch s := root.(type) {
+		case *ast.BlockStmt:
+			if s == nil {
+				return
+			}
+			for _, st := range s.List {
+				walk(st)
+			}
+		case *ast.IfStmt:
+			if s == nil {
+				return
+			}
+			walk(s.Init)
+			walk(s.Cond)
+			if s.Body != nil {
+				walk(s.Body)
+			}
+			walk(s.Else)
+		case *ast.ForStmt:
+			if s == nil {
+				return
+			}
+			walk(s.Init)
+			walk(s.Cond)
+			walk(s.Post)
+			if s.Body != nil {
+				walk(s.Body)
+			}
+		case *ast.RangeStmt:
+			if s == nil {
+				return
+			}
+			walk(s.X)
+			for _, expr := range []ast.Expr{s.Key, s.Value} {
+				if id, ok := expr.(*ast.Ident); ok && id != nil {
+					if s.Tok == token.DEFINE {
+						addShadow(id.Name)
+					} else if s.Tok == token.ASSIGN {
+						invalidateIdent(id.Name)
+					}
+				} else {
+					walk(expr)
+				}
+			}
+			if s.Body != nil {
+				walk(s.Body)
+			}
+		case *ast.SwitchStmt:
+			if s == nil {
+				return
+			}
+			walk(s.Init)
+			walk(s.Tag)
+			if s.Body != nil {
+				walk(s.Body)
+			}
+		case *ast.TypeSwitchStmt:
+			if s == nil {
+				return
+			}
+			walk(s.Init)
+			walk(s.Assign)
+			if s.Body != nil {
+				walk(s.Body)
+			}
+		case *ast.CaseClause:
+			if s == nil {
+				return
+			}
+			for _, expr := range s.List {
+				walk(expr)
+			}
+			for _, st := range s.Body {
+				walk(st)
+			}
+		case *ast.CommClause:
+			if s == nil {
+				return
+			}
+			walk(s.Comm)
+			for _, st := range s.Body {
+				walk(st)
+			}
+		case *ast.FuncLit:
+			if s == nil {
+				return
+			}
+			if s.Type != nil {
+				addFieldsShadow(s.Type.Params)
+				addFieldsShadow(s.Type.Results)
+			}
+			if s.Body != nil {
+				walk(s.Body)
+			}
+		default:
+			walk(root)
+		}
+	}
+
 	ast.Inspect(enclosing.Body, func(n ast.Node) bool {
 		if n == nil {
 			return false
@@ -2018,20 +2220,28 @@ func resolveGoCallTargetWithPkg(
 		case *ast.IfStmt, *ast.ForStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.BlockStmt, *ast.CaseClause, *ast.CommClause:
 			endLine := cf.fset.PositionFor(n.End(), false).Line
 			if edge.Line > 0 && endLine < edge.Line {
+				invalidateOuterWrites(s, make(map[string]bool))
 				return false
 			}
 		case *ast.RangeStmt:
 			endLine := cf.fset.PositionFor(s.End(), false).Line
 			if edge.Line > 0 && endLine < edge.Line {
+				invalidateOuterWrites(s, make(map[string]bool))
 				return false
 			}
-			if s.Tok == token.DEFINE && s.Body != nil {
+			if s.Body != nil {
 				bodyStart := cf.fset.PositionFor(s.Body.Pos(), false).Line
 				if edge.Line == 0 || edge.Line >= bodyStart {
 					for _, expr := range []ast.Expr{s.Key, s.Value} {
 						if id, ok := expr.(*ast.Ident); ok && id != nil && id.Name != "" && id.Name != "_" {
-							delete(pinned, id.Name)
-							bindings[id.Name] = receiverOriginUnknown
+							if s.Tok == token.DEFINE {
+								delete(pinned, id.Name)
+								bindings[id.Name] = receiverOriginUnknown
+							} else if s.Tok == token.ASSIGN && !pinned[id.Name] {
+								if _, exists := bindings[id.Name]; exists {
+									bindings[id.Name] = receiverOriginUnknown
+								}
+							}
 						}
 					}
 				}
@@ -2041,6 +2251,9 @@ func resolveGoCallTargetWithPkg(
 			if edge.Line >= startLine && edge.Line <= endLine {
 				recordFields(s.Type.Params)
 				return true
+			}
+			if edge.Line > 0 && endLine < edge.Line {
+				invalidateOuterWrites(s, make(map[string]bool))
 			}
 			return false
 		case *ast.AssignStmt:

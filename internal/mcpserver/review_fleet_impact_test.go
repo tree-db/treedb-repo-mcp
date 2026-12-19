@@ -2415,3 +2415,233 @@ func UsePkgCloserReassignFactory() error {
 		}
 	}
 }
+
+func TestFleetImpact_CompletedBlockWritesAndParallelAssignSwap(t *testing.T) {
+	tmp := t.TempDir()
+
+	repoProvider := filepath.Join(tmp, "provider")
+	if err := os.MkdirAll(repoProvider, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, repoProvider, "init", "-b", "main")
+	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/provider\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "api.go", `package provider
+
+type Client struct{}
+
+func NewClient() *Client { return &Client{} }
+
+func (c *Client) Close() error { return nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "base")
+	baseSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	fleetWriteFile(t, repoProvider, "api.go", `package provider
+
+import "context"
+
+type Client struct{}
+
+func NewClient() *Client { return &Client{} }
+
+func (c *Client) Close(ctx context.Context) error { return nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "change Close signature")
+	headSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	repoConsumer := filepath.Join(tmp, "consumer")
+	if err := os.MkdirAll(repoConsumer, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetWriteFile(t, repoConsumer, "go.mod", "module example.com/consumer\n\ngo 1.24\n")
+	fleetWriteFile(t, repoConsumer, "pkgblocks/use.go", `package pkgblocks
+
+import (
+	"io"
+
+	"example.com/provider"
+)
+
+var _ *provider.Client
+
+type Local struct{}
+
+func (l *Local) Close() error { return nil }
+
+func UseCloserReassignInIf(flag bool) error {
+	var c io.Closer = &Local{}
+	if flag {
+		c = &provider.Client{}
+	}
+	return c.Close()
+}
+
+func UseCloserReassignInRange(closers []io.Closer) error {
+	var c io.Closer = &Local{}
+	for _, c = range closers {
+		break
+	}
+	return c.Close()
+}
+
+func UseCloserReassignInElseAfterInnerShadow(flag bool) error {
+	var c io.Closer = &Local{}
+	if flag {
+		if flag {
+			c := &Local{}
+			_ = c
+		} else {
+			c = &provider.Client{}
+		}
+	}
+	return c.Close()
+}
+
+func UseCloserReassignInClosure() error {
+	var c io.Closer = &Local{}
+	fn := func() {
+		c = &provider.Client{}
+	}
+	fn()
+	return c.Close()
+}
+
+func UseCloserReassignInSelect(ch <-chan io.Closer) error {
+	var c io.Closer = &Local{}
+	select {
+	case c = <-ch:
+	default:
+	}
+	return c.Close()
+}
+
+func UseCloserShadowDefineInIf(flag bool) error {
+	var c io.Closer = &Local{}
+	if flag {
+		c := &provider.Client{}
+		_ = c
+	}
+	return c.Close()
+}
+
+func UseCloserShadowVarInIf(flag bool) error {
+	var c io.Closer = &Local{}
+	if flag {
+		var c io.Closer = &Local{}
+		c = &provider.Client{}
+		_ = c
+	}
+	return c.Close()
+}
+
+func UseCloserShadowInIfInitElse(flag bool) error {
+	var c io.Closer = &Local{}
+	if c := io.Closer(&Local{}); flag {
+		_ = c
+	} else {
+		c = &provider.Client{}
+	}
+	return c.Close()
+}
+
+func UseCloserShadowInRangeDefine(closers []io.Closer) error {
+	var c io.Closer = &Local{}
+	for _, c := range closers {
+		c = &provider.Client{}
+		_ = c
+	}
+	return c.Close()
+}
+
+func UseCloserSwapProviderToOther() error {
+	var c io.Closer = &provider.Client{}
+	var other io.Closer = &Local{}
+	c, other = other, c
+	return other.Close()
+}
+
+func UseCloserSwapLocalToC() error {
+	var c io.Closer = &provider.Client{}
+	var other io.Closer = &Local{}
+	c, other = other, c
+	return c.Close()
+}
+`)
+
+	stProvider := fleetOpenAndSync(t, repoProvider)
+	stConsumer := fleetOpenAndSync(t, repoConsumer)
+
+	multiSrv, err := NewMulti([]RepoTarget{
+		{Name: "snissn/provider", Store: stProvider},
+		{Name: "snissn/consumer", Store: stConsumer},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+
+	txt, isErr := callToolJSON(t, multiSrv, "review_context", map[string]any{
+		"repo":     "snissn/provider",
+		"base_ref": baseSHA,
+		"ref":      headSHA,
+	})
+	if isErr {
+		t.Fatalf("review_context failed: %s", txt)
+	}
+
+	var got struct {
+		FleetImpact *FleetImpactSummary `json:"fleet_impact"`
+	}
+	if err := json.Unmarshal([]byte(txt), &got); err != nil {
+		t.Fatalf("unmarshal: %v\nraw=%s", err, txt)
+	}
+	if got.FleetImpact == nil {
+		t.Fatalf("expected fleet_impact, got: %s", txt)
+	}
+
+	byCaller := make(map[string]FleetCallerHit, len(got.FleetImpact.Hits))
+	for _, h := range got.FleetImpact.Hits {
+		byCaller[h.Path+":"+h.CallerName] = h
+	}
+
+	for _, unresolved := range []string{
+		"pkgblocks/use.go:UseCloserReassignInIf",
+		"pkgblocks/use.go:UseCloserReassignInRange",
+		"pkgblocks/use.go:UseCloserReassignInElseAfterInnerShadow",
+		"pkgblocks/use.go:UseCloserReassignInClosure",
+		"pkgblocks/use.go:UseCloserReassignInSelect",
+	} {
+		h, ok := byCaller[unresolved]
+		if !ok {
+			t.Fatalf("missing expected unresolved caller %s; got hits=%+v", unresolved, got.FleetImpact.Hits)
+		}
+		if !h.UnresolvedReceiver {
+			t.Fatalf("expected %s to have unresolved_receiver=true, got %+v", unresolved, h)
+		}
+	}
+
+	for _, verified := range []string{
+		"pkgblocks/use.go:UseCloserSwapProviderToOther",
+	} {
+		h, ok := byCaller[verified]
+		if !ok {
+			t.Fatalf("missing expected verified caller %s; got hits=%+v", verified, got.FleetImpact.Hits)
+		}
+		if h.UnresolvedReceiver {
+			t.Fatalf("expected %s to be verified (unresolved_receiver=false), got %+v", verified, h)
+		}
+	}
+
+	for _, forbidden := range []string{
+		"pkgblocks/use.go:UseCloserShadowDefineInIf",
+		"pkgblocks/use.go:UseCloserShadowVarInIf",
+		"pkgblocks/use.go:UseCloserShadowInIfInitElse",
+		"pkgblocks/use.go:UseCloserShadowInRangeDefine",
+		"pkgblocks/use.go:UseCloserSwapLocalToC",
+	} {
+		if h, ok := byCaller[forbidden]; ok {
+			t.Fatalf("unexpected caller %s leaked into fleet_impact hits: %+v", forbidden, h)
+		}
+	}
+}
