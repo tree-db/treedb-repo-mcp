@@ -2764,10 +2764,24 @@ func collectGoUnshadowedImportCalls(filePath string, raw []byte, aliases map[str
 		case *ast.BlockStmt:
 			walkBlock(node)
 		case *ast.CallExpr:
-			if sel, ok := node.Fun.(*ast.SelectorExpr); ok {
+			funExpr := node.Fun
+			for {
+				switch fe := funExpr.(type) {
+				case *ast.ParenExpr:
+					funExpr = fe.X
+				case *ast.IndexExpr:
+					funExpr = fe.X
+				case *ast.IndexListExpr:
+					funExpr = fe.X
+				default:
+					goto doneUnwrapCallFun
+				}
+			}
+		doneUnwrapCallFun:
+			if sel, ok := funExpr.(*ast.SelectorExpr); ok {
 				if id, ok := sel.X.(*ast.Ident); ok && sel.Sel != nil {
 					if pkg := aliases[id.Name]; pkg != "" && shadow[id.Name] == 0 {
-						line := fset.Position(sel.Sel.Pos()).Line
+						line := fset.PositionFor(node.Pos(), false).Line
 						out.byLine[goUnshadowedCallKey{line: line, prefix: id.Name, sel: sel.Sel.Name}] = true
 						out.byQual[id.Name+"."+sel.Sel.Name] = true
 					}
