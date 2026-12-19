@@ -184,31 +184,46 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 		apiBase = autoreview.DefaultGitHubAPIBase
 	}
 
-	var guardWriter autoreview.GuardMemoryWriter
-	if gm := m.GlobalMemory(); gm != nil {
-		guardWriter = autoreview.GuardMemoryWriterFunc(func(wctx context.Context, cand autoreview.GuardMemoryCandidate) error {
-			ns := ""
-			if repo := strings.TrimSpace(cand.Repo); repo != "" {
-				ns = "repo:" + strings.ToLower(repo)
+	guardWriter := autoreview.GuardMemoryWriterFunc(func(wctx context.Context, cand autoreview.GuardMemoryCandidate) error {
+		norm := autoreview.NormalizeRepoPattern(cand.Repo)
+		if norm == "" {
+			return nil
+		}
+		var mem *memory.Service
+		if mr, rErr := m.resolveRepoHTTP(norm); rErr == nil && mr != nil {
+			mem = mr.Memory
+		}
+		if mem == nil {
+			for _, mr := range m.Repos() {
+				if mr == nil || mr.Store == nil || mr.Memory == nil {
+					continue
+				}
+				if strings.EqualFold(autoreview.NormalizeRepoPattern(mr.Store.Config().GitHubRepo), norm) {
+					mem = mr.Memory
+					break
+				}
 			}
-			kind := strings.TrimSpace(cand.Kind)
-			if kind == "" {
-				kind = autoreview.GuardMemoryKindInvariant
-			}
-			_, rErr := gm.Retain(wctx, memory.RetainInput{
-				Namespace:       ns,
-				Kind:            kind,
-				Title:           cand.Title,
-				Body:            cand.Body,
-				Tags:            []string{"auto-review", "defender-guard"},
-				LinkedPaths:     cand.LinkedPaths,
-				LinkedSymbols:   cand.LinkedSymbols,
-				LinkedCommitSHA: cand.LinkedCommitSHA,
-				SourceAgentID:   "autoreview-defender",
-			})
-			return rErr
+		}
+		if mem == nil {
+			return nil
+		}
+		kind := strings.TrimSpace(cand.Kind)
+		if kind == "" {
+			kind = autoreview.GuardMemoryKindInvariant
+		}
+		_, rErr := mem.Retain(wctx, memory.RetainInput{
+			Namespace:       "repo:" + strings.ToLower(norm),
+			Kind:            kind,
+			Title:           cand.Title,
+			Body:            cand.Body,
+			Tags:            []string{"auto-review", "defender-guard"},
+			LinkedPaths:     cand.LinkedPaths,
+			LinkedSymbols:   cand.LinkedSymbols,
+			LinkedCommitSHA: cand.LinkedCommitSHA,
+			SourceAgentID:   "autoreview-defender",
 		})
-	}
+		return rErr
+	})
 
 	mgr, err := autoreview.NewManager(autoreview.ManagerConfig{
 		Store:             st,
