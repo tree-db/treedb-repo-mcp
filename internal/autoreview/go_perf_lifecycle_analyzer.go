@@ -1311,8 +1311,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 					lastAssignAcq = initAcq
 				}
 			}
-			lc.checkExprBlocking(s.Cond, curLocked)
-			lc.checkAllocsInNode(s.Cond, curCapped)
+			lc.checkExprsInStmt(s.Cond, curLocked, curCapped)
 
 			thenHeld := cloneAcquireMap(curHeld)
 			thenLocked := cloneAcquireMap(curLocked)
@@ -1694,7 +1693,7 @@ func (lc *lifecycleChecker) checkExprsInStmt(node ast.Node, locked map[string]*r
 	if len(locked) > 0 {
 		lc.checkExprBlocking(node, locked)
 	}
-	lc.checkAllocsInNode(node, capped)
+	lc.checkAllocsInNode(node, locked, capped)
 }
 
 func (lc *lifecycleChecker) checkSelectCommOperands(comm ast.Stmt, locked map[string]*resourceAcquire, capped map[string]bool) {
@@ -2354,6 +2353,11 @@ func (lc *lifecycleChecker) checkDeclStmt(ds *ast.DeclStmt, held, locked map[str
 				}
 			}
 		}
+		// Release any resources closed by initializer expressions against outer
+		// bindings before newly declared identifiers enter scope.
+		for _, val := range vs.Values {
+			lc.releaseFromExpr(val, held, locked)
+		}
 		if declareBinding != nil {
 			for _, name := range vs.Names {
 				if name != nil {
@@ -2545,25 +2549,34 @@ func (lc *lifecycleChecker) isPreservedCappedExpr(expr ast.Expr, capped map[stri
 }
 
 func (lc *lifecycleChecker) exprTaintOrigin(expr ast.Expr, capped map[string]bool) (string, bool) {
+	return lc.exprTaintOriginMode(expr, capped, false)
+}
+
+func (lc *lifecycleChecker) exprTaintOriginMode(expr ast.Expr, capped map[string]bool, ignoreCaps bool) (string, bool) {
 	if expr == nil {
 		return "", false
 	}
 	expr = unwrapParens(expr)
 	switch v := expr.(type) {
 	case *ast.Ident:
-		if capped[v.Name] {
+		if !ignoreCaps && capped[v.Name] {
 			return "", false
 		}
 		origin, ok := lc.taintedVars[v.Name]
 		return origin, ok
 	case *ast.CallExpr:
 		// min(...) clears taint only if at least one argument is bounded (untainted).
+		// When ignoreCaps is true (inside enlarging arithmetic such as min(n, 512)*1e9),
+		// preserve input provenance so the enlarged result still requires a bound.
 		if fnID, ok := v.Fun.(*ast.Ident); ok && fnID.Name == "min" && len(v.Args) > 0 {
 			var firstOrigin string
 			for _, arg := range v.Args {
-				origin, tainted := lc.exprTaintOrigin(arg, capped)
+				origin, tainted := lc.exprTaintOriginMode(arg, capped, ignoreCaps)
 				if !tainted {
-					return "", false
+					if !ignoreCaps {
+						return "", false
+					}
+					continue
 				}
 				if firstOrigin == "" {
 					firstOrigin = origin
@@ -2573,7 +2586,7 @@ func (lc *lifecycleChecker) exprTaintOrigin(expr ast.Expr, capped map[string]boo
 		}
 		// Integer conversions: int(n), int64(n), uint32(n), etc.
 		if fnID, ok := v.Fun.(*ast.Ident); ok && isIntegerSizeType(fnID) && len(v.Args) == 1 {
-			return lc.exprTaintOrigin(v.Args[0], capped)
+			return lc.exprTaintOriginMode(v.Args[0], capped, ignoreCaps)
 		}
 		// Wire-decoded lengths: binary.BigEndian.Uint32(...) / LittleEndian.Uint64(...)
 		if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
@@ -2585,17 +2598,32 @@ func (lc *lifecycleChecker) exprTaintOrigin(expr ast.Expr, capped map[string]boo
 			}
 		}
 	case *ast.BinaryExpr:
-		// Arithmetic on a tainted size (e.g. n * 4, n + headerLen) remains tainted.
+		// Preserve non-enlarging arithmetic on a proven capped expression when
+		// evaluating the expression itself (not nested inside enlarging arithmetic).
+		if !ignoreCaps {
+			switch v.Op {
+			case token.SUB, token.QUO:
+				if lc.isPreservedCappedExpr(v.X, capped) && isPosIntLit(v.Y) {
+					return "", false
+				}
+			case token.SHR:
+				if lc.isPreservedCappedExpr(v.X, capped) && isNonNegIntLit(v.Y) {
+					return "", false
+				}
+			}
+		}
+		// Arithmetic on an input-origin size (even if the operand itself was capped,
+		// e.g. n * 1000000000) preserves input provenance so the result requires a bound.
 		switch v.Op {
 		case token.ADD, token.SUB, token.MUL, token.SHL:
-			if o, ok := lc.exprTaintOrigin(v.X, capped); ok {
+			if o, ok := lc.exprTaintOriginMode(v.X, capped, true); ok {
 				return o, true
 			}
-			if o, ok := lc.exprTaintOrigin(v.Y, capped); ok {
+			if o, ok := lc.exprTaintOriginMode(v.Y, capped, true); ok {
 				return o, true
 			}
 		case token.QUO, token.SHR:
-			if o, ok := lc.exprTaintOrigin(v.X, capped); ok {
+			if o, ok := lc.exprTaintOriginMode(v.X, capped, true); ok {
 				return o, true
 			}
 		}
@@ -2621,20 +2649,36 @@ func (lc *lifecycleChecker) isMinClampedExpr(expr ast.Expr, capped map[string]bo
 }
 
 func (lc *lifecycleChecker) analyzeFuncLit(fl *ast.FuncLit) {
+	lc.analyzeFuncLitWithState(fl, nil, nil)
+}
+
+func (lc *lifecycleChecker) analyzeFuncLitWithState(fl *ast.FuncLit, initLocked map[string]*resourceAcquire, initCapped map[string]bool) {
 	if lc.quiet || fl == nil || fl.Body == nil {
 		return
 	}
 	sub := &lifecycleChecker{
-		span:         lc.span,
-		diffHunks:    lc.diffHunks,
-		reported:     lc.reported,
-		taintedVars:  collectTaintedSizeParamsFromFuncType(fl.Type, lc.taintedVars),
-		namedReturns: collectNamedReturnsFromFuncType(fl.Type),
+		span:          lc.span,
+		diffHunks:     lc.diffHunks,
+		reported:      lc.reported,
+		taintedVars:   collectTaintedSizeParamsFromFuncType(fl.Type, lc.taintedVars),
+		namedReturns:  collectNamedReturnsFromFuncType(fl.Type),
+		nextBindingID: lc.nextBindingID,
+		varBindingID:  cloneIntMap(lc.varBindingID),
 	}
-	initHeld := make(map[string]*resourceAcquire)
-	initLocked := make(map[string]*resourceAcquire)
-	initCapped := make(map[string]bool)
-	endHeld, _, _, exits := sub.walkBlock(fl.Body, initHeld, initLocked, initCapped)
+	subCapped := cloneBoolMap(initCapped)
+	if fl.Type != nil && fl.Type.Params != nil {
+		for _, field := range fl.Type.Params.List {
+			for _, name := range field.Names {
+				if name != nil && name.Name != "_" && name.Name != "" {
+					delete(subCapped, name.Name)
+					sub.bindNewVar(name.Name)
+				}
+			}
+		}
+	}
+	subHeld := make(map[string]*resourceAcquire)
+	subLocked := cloneAcquireMap(initLocked)
+	endHeld, _, _, exits := sub.walkBlock(fl.Body, subHeld, subLocked, subCapped)
 	if !exits {
 		endLine := lc.span.fset.Position(fl.Body.Rbrace).Line
 		for _, acq := range sortedAcquires(endHeld) {
@@ -2644,7 +2688,7 @@ func (lc *lifecycleChecker) analyzeFuncLit(fl *ast.FuncLit) {
 	lc.diags = append(lc.diags, sub.diags...)
 }
 
-func (lc *lifecycleChecker) checkAllocsInNode(node ast.Node, capped map[string]bool) {
+func (lc *lifecycleChecker) checkAllocsInNode(node ast.Node, locked map[string]*resourceAcquire, capped map[string]bool) {
 	if lc.quiet || node == nil {
 		return
 	}
@@ -2657,6 +2701,15 @@ func (lc *lifecycleChecker) checkAllocsInNode(node ast.Node, capped map[string]b
 		ce, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
+		}
+		// Immediately invoked closure runs synchronously with caller's active locks
+		// and caps for captured unshadowed bindings.
+		if fl, isLit := unwrapParens(ce.Fun).(*ast.FuncLit); isLit {
+			lc.analyzeFuncLitWithState(fl, locked, capped)
+			for _, arg := range ce.Args {
+				lc.checkAllocsInNode(arg, locked, capped)
+			}
+			return false
 		}
 		line := lc.span.fset.Position(ce.Pos()).Line
 		// make([]T, len[, cap])

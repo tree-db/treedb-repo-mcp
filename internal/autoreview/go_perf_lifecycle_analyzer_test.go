@@ -2660,3 +2660,312 @@ func ReacquireErrorOnlyAcquireLeaksFirst(ctx context.Context, sem semType) {
 		expectLeakAt("ReacquireErrorOnlyAcquireLeaksFirst", "", semStart+2, fmt.Sprintf("acquired at line %d on \"sem\"", semStart+1))
 	})
 }
+
+func TestGoPerfLifecycleAnalyzer_CodexRound9Findings(t *testing.T) {
+	dir := t.TempDir()
+	rel := "round9.go"
+	src := `package p
+
+import (
+	"bytes"
+	"os"
+	"sync"
+)
+
+func CappedMulInMakeWarns(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, n*1000000000)
+}
+
+func CappedAddInMakeWarns(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, n+1000000000)
+}
+
+func CappedShiftInMakeWarns(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, n<<20)
+}
+
+func CappedMinMulInMakeWarns(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, min(n, 512)*1000000000)
+}
+
+func CappedSubInMakeSafe(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, n-1)
+}
+
+func CappedDivInMakeSafe(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, n/2)
+}
+
+func CappedShrInMakeSafe(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, n>>1)
+}
+
+func CappedMulThenMinSafe(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, min(n*1000000000, 1024))
+}
+
+func CappedMulAssignedThenMakeWarns(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	m := n * 1000000000
+	return make([]byte, m)
+}
+
+func CappedMulAsGuardBoundWarns(n, k int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	if k > n*1000000000 {
+		return nil
+	}
+	return make([]byte, k)
+}
+
+func CappedMulInGrowWarns(b *bytes.Buffer, n int) {
+	if n > 1024 {
+		return
+	}
+	b.Grow(n * 1000000000)
+}
+
+func IIFEBlockingSendWhileLockedWarns(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	func() {
+		ch <- 1
+	}()
+}
+
+func ParenIIFEBlockingSendWhileLockedWarns(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	(func() {
+		ch <- 1
+	})()
+}
+
+func IIFEInIfCondWhileLockedWarns(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	if func() bool {
+		ch <- 1
+		return true
+	}() {
+	}
+}
+
+func IIFECapturedCapSafe(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	var out []byte
+	func() {
+		out = make([]byte, n)
+	}()
+	return out
+}
+
+func IIFEShadowedCapParamWarns(n, m int) {
+	if n > 1024 {
+		return
+	}
+	func(n int) {
+		_ = make([]byte, n)
+	}(m)
+}
+
+func IIFEShadowedMutexUnlockStillWarns(mu, other *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	func(mu *sync.Mutex) {
+		mu.Unlock()
+		ch <- 1
+	}(other)
+}
+
+func DeferClosureBlockingWhileLockedSafe(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	defer func() {
+		ch <- 1
+	}()
+}
+
+func GoClosureBlockingWhileLockedSafe(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	go func() {
+		ch <- 1
+	}()
+}
+
+func StoredClosureBlockingWhileLockedSafe(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	fn := func() {
+		ch <- 1
+	}
+	_ = fn
+}
+
+func GoArgIIFEBlockingWhileLockedWarns(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	go func(v int) {
+		_ = v
+	}(func() int {
+		ch <- 1
+		return 1
+	}())
+}
+
+func VarInitCloseNoLeak() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	var closeErr = f.Close()
+	return closeErr
+}
+
+func VarInitBlankCloseNoLeak() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	var _ = f.Close()
+	return nil
+}
+
+func VarInitShadowSelfCloseNoLeak() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	{
+		var f = f.Close()
+		return f
+	}
+}
+
+func DeferredClosureVarInitCloseNoLeak() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		var closeErr = f.Close()
+		_ = closeErr
+	}()
+	return nil
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, rel), []byte(src), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	spans := collectChangedFuncSpans(dir, []string{rel}, nil, true)
+	diags := analyzeGoResourceLifecycle(spans, nil)
+
+	lineOf := func(substr string) int {
+		t.Helper()
+		for i, ln := range strings.Split(src, "\n") {
+			if strings.Contains(ln, substr) {
+				return i + 1
+			}
+		}
+		t.Fatalf("substring %q not found in fixture", substr)
+		return 0
+	}
+
+	diagsInFunc := func(funcName, nextFuncName string) []StaticDiagnostic {
+		start := lineOf("func " + funcName)
+		end := 1 << 30
+		if nextFuncName != "" {
+			end = lineOf("func " + nextFuncName)
+		}
+		var out []StaticDiagnostic
+		for _, d := range diags {
+			if d.Line >= start && d.Line < end {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+
+	expectRule := func(funcName, nextFuncName, rule string, wantCount int) {
+		t.Helper()
+		got := diagsInFunc(funcName, nextFuncName)
+		count := 0
+		for _, d := range got {
+			if d.Rule == rule {
+				count++
+			}
+		}
+		if count != wantCount || len(got) != wantCount {
+			t.Errorf("%s: want %d %q diagnostic(s) and 0 others, got: %+v", funcName, wantCount, rule, got)
+		}
+	}
+
+	expectNone := func(funcName, nextFuncName string) {
+		t.Helper()
+		if got := diagsInFunc(funcName, nextFuncName); len(got) != 0 {
+			t.Errorf("%s: expected 0 diagnostics, got: %+v", funcName, got)
+		}
+	}
+
+	// 1. Recheck bounds after arithmetic in allocation-size expressions.
+	expectRule("CappedMulInMakeWarns", "CappedAddInMakeWarns", "unbounded-alloc-from-input", 1)
+	expectRule("CappedAddInMakeWarns", "CappedShiftInMakeWarns", "unbounded-alloc-from-input", 1)
+	expectRule("CappedShiftInMakeWarns", "CappedMinMulInMakeWarns", "unbounded-alloc-from-input", 1)
+	expectRule("CappedMinMulInMakeWarns", "CappedSubInMakeSafe", "unbounded-alloc-from-input", 1)
+	expectNone("CappedSubInMakeSafe", "CappedDivInMakeSafe")
+	expectNone("CappedDivInMakeSafe", "CappedShrInMakeSafe")
+	expectNone("CappedShrInMakeSafe", "CappedMulThenMinSafe")
+	expectNone("CappedMulThenMinSafe", "CappedMulAssignedThenMakeWarns")
+	expectRule("CappedMulAssignedThenMakeWarns", "CappedMulAsGuardBoundWarns", "unbounded-alloc-from-input", 1)
+	expectRule("CappedMulAsGuardBoundWarns", "CappedMulInGrowWarns", "unbounded-alloc-from-input", 1)
+	expectRule("CappedMulInGrowWarns", "IIFEBlockingSendWhileLockedWarns", "unbounded-alloc-from-input", 1)
+
+	// 2. Carry caller lock/cap state into immediately invoked closures.
+	expectRule("IIFEBlockingSendWhileLockedWarns", "ParenIIFEBlockingSendWhileLockedWarns", "blocking-op-while-locked", 1)
+	expectRule("ParenIIFEBlockingSendWhileLockedWarns", "IIFEInIfCondWhileLockedWarns", "blocking-op-while-locked", 1)
+	expectRule("IIFEInIfCondWhileLockedWarns", "IIFECapturedCapSafe", "blocking-op-while-locked", 1)
+	expectNone("IIFECapturedCapSafe", "IIFEShadowedCapParamWarns")
+	expectRule("IIFEShadowedCapParamWarns", "IIFEShadowedMutexUnlockStillWarns", "unbounded-alloc-from-input", 1)
+	expectRule("IIFEShadowedMutexUnlockStillWarns", "DeferClosureBlockingWhileLockedSafe", "blocking-op-while-locked", 1)
+	expectNone("DeferClosureBlockingWhileLockedSafe", "GoClosureBlockingWhileLockedSafe")
+	expectNone("GoClosureBlockingWhileLockedSafe", "StoredClosureBlockingWhileLockedSafe")
+	expectNone("StoredClosureBlockingWhileLockedSafe", "GoArgIIFEBlockingWhileLockedWarns")
+	expectRule("GoArgIIFEBlockingWhileLockedWarns", "VarInitCloseNoLeak", "blocking-op-while-locked", 1)
+
+	// 3. Apply release handling to variable declaration initializers.
+	expectNone("VarInitCloseNoLeak", "VarInitBlankCloseNoLeak")
+	expectNone("VarInitBlankCloseNoLeak", "VarInitShadowSelfCloseNoLeak")
+	expectNone("VarInitShadowSelfCloseNoLeak", "DeferredClosureVarInitCloseNoLeak")
+	expectNone("DeferredClosureVarInitCloseNoLeak", "")
+}
