@@ -664,6 +664,24 @@ func syncCITopology(
 		}
 	}
 	changed := !hasTopo || workflowsDeleted || hasUntracked || len(prevWorkflowSHAs) != len(currWorkflowSHAs)
+	if !changed && existingTopo != nil {
+		// Detect additions/deletions of workflow files excluded from RepoFilesMeta (e.g., .yaml).
+		cachedPaths := make([]string, 0, len(existingTopo.Workflows))
+		for _, wf := range existingTopo.Workflows {
+			cachedPaths = append(cachedPaths, wf.WorkflowPath)
+		}
+		sort.Strings(cachedPaths)
+		if len(cachedPaths) != len(workflowPaths) {
+			changed = true
+		} else {
+			for i := range workflowPaths {
+				if cachedPaths[i] != workflowPaths[i] {
+					changed = true
+					break
+				}
+			}
+		}
+	}
 	if !changed {
 		for p, sha := range currWorkflowSHAs {
 			if prevWorkflowSHAs[p] != sha {
