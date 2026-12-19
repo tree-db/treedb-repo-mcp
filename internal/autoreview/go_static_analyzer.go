@@ -543,13 +543,21 @@ func runGoVetJSON(ctx context.Context, goBin string, env []string, worktreeRoot,
 		return nil, ctx.Err()
 	}
 
-	// `go vet -json` writes concatenated JSON objects to stderr (and/or stdout in older setups).
+	// `go vet -json` writes concatenated JSON objects to stderr (and/or stdout in older setups),
+	// and may also emit plaintext compile errors for broken packages in the same batch.
 	combined := stderr.String()
 	if strings.TrimSpace(combined) == "" {
 		combined = stdout.String()
 	}
 	diags, parsedObjs := parseGoVetJSONStream(combined, worktreeRoot)
+	nonJSON := strings.TrimSpace(stripJSONObjects(combined))
 	if parsedObjs > 0 {
+		if runErr != nil && nonJSON != "" {
+			if len(nonJSON) > 512 {
+				nonJSON = nonJSON[:512]
+			}
+			return diags, fmt.Errorf("%w: %s", runErr, nonJSON)
+		}
 		return diags, nil
 	}
 	if runErr != nil {
@@ -566,6 +574,44 @@ func runGoVetJSON(ctx context.Context, goBin string, env []string, worktreeRoot,
 		return nil, runErr
 	}
 	return nil, nil
+}
+
+// stripJSONObjects removes top-level `{...}` JSON objects from mixed `go vet -json`
+// output so plaintext compilation errors emitted alongside valid JSON remain visible.
+func stripJSONObjects(raw string) string {
+	var b strings.Builder
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if depth > 0 {
+			if inStr {
+				if escaped {
+					escaped = false
+				} else if ch == '\\' {
+					escaped = true
+				} else if ch == '"' {
+					inStr = false
+				}
+			} else if ch == '"' {
+				inStr = true
+			} else if ch == '{' {
+				depth++
+			} else if ch == '}' {
+				depth--
+			}
+			continue
+		}
+		if ch == '{' {
+			depth = 1
+			inStr = false
+			escaped = false
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
 }
 
 // parseGoVetJSONStream splits concatenated pretty-printed JSON objects emitted
