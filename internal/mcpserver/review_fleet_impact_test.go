@@ -3532,6 +3532,14 @@ func UseForCondSideEffectReassign(p *provider.Client, flag bool) {
 		_ = c.Close()
 	}
 }
+
+func UseForBodyLaterAssign(p *provider.Client) {
+	var c io.Closer = &Local{}
+	for i := 0; i < 2; i++ {
+		_ = c.Close()
+		c = p
+	}
+}
 `
 		fleetWriteFile(t, consumerRootDir, "use.go", src)
 		consumerRoot, err := os.OpenRoot(consumerRootDir)
@@ -3577,6 +3585,7 @@ func UseForCondSideEffectReassign(p *provider.Client, flag bool) {
 			{"UseVarInitClosureShadow", "return c.Close()", fleetEdgeNoMatch},
 			{"UseVarInitSideEffectReassign", "_ = c.Close()", fleetEdgeUnresolvedReceiver},
 			{"UseForCondSideEffectReassign", "_ = c.Close()", fleetEdgeUnresolvedReceiver},
+			{"UseForBodyLaterAssign", "_ = c.Close()", fleetEdgeUnresolvedReceiver},
 		}
 
 		lines := strings.Split(src, "\n")
@@ -3869,6 +3878,13 @@ import (
 )
 func UseCollision() { _ = oldpkg.Hello(1) }
 `)
+	fleetWriteFile(t, consumerDir, "same_new_collision.go", `package c
+import (
+	"example.com/same/pkg"
+	"example.com/other/newpkg"
+)
+func UseNewCollision() { _ = newpkg.Hello(1) }
+`)
 	sameChecks := []struct {
 		name string
 		edge search.CodeGraphEdgeHit
@@ -3877,6 +3893,7 @@ func UseCollision() { _ = oldpkg.Hello(1) }
 		{"same-mod-oldpkg", search.CodeGraphEdgeHit{Path: "same_old.go", Lang: "go", Line: 3, CallerName: "UseSameOld", CalleeName: "Hello", CalleeQualifiedName: "oldpkg.Hello"}, fleetEdgeVerified},
 		{"same-mod-newpkg", search.CodeGraphEdgeHit{Path: "same_new.go", Lang: "go", Line: 3, CallerName: "UseSameNew", CalleeName: "Hello", CalleeQualifiedName: "newpkg.Hello"}, fleetEdgeVerified},
 		{"same-mod-oldpkg-collision", search.CodeGraphEdgeHit{Path: "same_collision.go", Lang: "go", Line: 6, CallerName: "UseCollision", CalleeName: "Hello", CalleeQualifiedName: "oldpkg.Hello"}, fleetEdgeNoMatch},
+		{"same-mod-newpkg-collision", search.CodeGraphEdgeHit{Path: "same_new_collision.go", Lang: "go", Line: 6, CallerName: "UseNewCollision", CalleeName: "Hello", CalleeQualifiedName: "newpkg.Hello"}, fleetEdgeNoMatch},
 	}
 	for _, tc := range sameChecks {
 		if got := classifyFleetEdge(context.Background(), tc.edge, provSameMod, symMod, consumerRoot, files, pkgs); got != tc.want {
