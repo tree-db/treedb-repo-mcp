@@ -499,4 +499,37 @@ func WaitExisting(a, b <-chan struct{}) {
 	if !foundCase {
 		t.Fatalf("expected select hint at pkg/core/waiter.go:7, got %+v", selResp.TestCoverage.UncoveredBranches)
 	}
+
+	// Verify standalone blocking channel send `ch <- v` is detected as a channel-wait hint.
+	runGitCommit(t, repoDir, "checkout", "-b", "feat-chan-send", "main")
+	writeFile("pkg/core/sender.go", `package core
+
+func SendVal(ch chan<- int, v int) {
+	ch <- v
+}
+`)
+	runGitCommit(t, repoDir, "add", "pkg/core/sender.go")
+	runGitCommit(t, repoDir, "commit", "-m", "add blocking channel send")
+	sendHeadSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+	runGitCommit(t, repoDir, "checkout", "main")
+
+	sendResp, err := eng.ReviewContext(ctx, search.ReviewContextOptions{
+		BaseRef: baseSHA,
+		Ref:     sendHeadSHA,
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext(chan send): %v", err)
+	}
+	if sendResp.TestCoverage == nil {
+		t.Fatalf("expected non-nil TestCoverage for channel send")
+	}
+	foundSend := false
+	for _, h := range sendResp.TestCoverage.UncoveredBranches {
+		if h.Path == "pkg/core/sender.go" && h.Kind == "select" && h.Line == 4 {
+			foundSend = true
+		}
+	}
+	if !foundSend {
+		t.Fatalf("expected select hint for blocking send at pkg/core/sender.go:4, got %+v", sendResp.TestCoverage.UncoveredBranches)
+	}
 }

@@ -73,6 +73,7 @@ type reviewPage struct {
 	ChangedFiles   []search.ChangedFileSummary  `json:"changed_files,omitempty"`
 	ChangedSymbols []search.ChangedSymbolDelta  `json:"changed_symbols,omitempty"`
 	Impact         *search.ReviewImpact         `json:"impact,omitempty"`
+	TestCoverage   *search.ReviewTestCoverage   `json:"test_coverage,omitempty"`
 	Memories       []search.ReviewMemorySummary `json:"memories,omitempty"`
 	Notes          []string                     `json:"notes,omitempty"`
 }
@@ -163,6 +164,9 @@ func reviewPageResult(r search.ReviewContextResponse, p reviewContextParams) too
 			c := impact
 			c.UntouchedTestFiles = tests[start:end]
 			page.Impact = &c
+			if start == 0 {
+				page.TestCoverage = r.TestCoverage
+			}
 		case "memories":
 			page.Memories = r.Memories[start:end]
 		}

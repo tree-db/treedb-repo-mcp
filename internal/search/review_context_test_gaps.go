@@ -443,6 +443,10 @@ func (v *goBranchVisitor) Visit(node ast.Node) ast.Visitor {
 		if n.Op == token.ARROW && !v.inCommHeader {
 			v.add(n.OpPos, "select")
 		}
+	case *ast.SendStmt:
+		if !v.inCommHeader {
+			v.add(n.Arrow, "select")
+		}
 	case *ast.DeferStmt:
 		v.add(n.Defer, "defer")
 	case *ast.CallExpr:
