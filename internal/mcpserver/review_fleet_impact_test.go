@@ -927,9 +927,11 @@ func CloseUnrelatedExpr() error {
 		}
 	}
 
-	// Cyclic alias and unknown expression receiver in a file importing provider must be retained as unresolved.
+	// Cyclic alias, unknown expression receiver, and un-typed call into another
+	// imported package in a file importing provider must be retained as unresolved.
 	for _, unresolved := range []string{
 		"pkgalias/alias_same.go:CloseCycleAlias",
+		"pkgexpr/expr.go:CloseOtherExpr",
 		"pkgexpr/expr.go:CloseUnknownExpr",
 	} {
 		h, ok := byCaller[unresolved]
@@ -941,10 +943,9 @@ func CloseUnrelatedExpr() error {
 		}
 	}
 
-	// Other-provider alias and other-provider expression receivers must be rejected.
+	// Other-provider alias and unrelated expression receiver without a provider import must be rejected.
 	for _, forbidden := range []string{
 		"pkgalias/alias_same.go:CloseOtherAlias",
-		"pkgexpr/expr.go:CloseOtherExpr",
 		"pkgexprother/expr.go:CloseUnrelatedExpr",
 	} {
 		if h, ok := byCaller[forbidden]; ok {
@@ -1172,6 +1173,193 @@ func UseDefaultImportShadowParam(provider *Local) error {
 		"pkgshadow/shadow.go:UseShadowParam:Client.Close",
 		"pkgshadow/shadow.go:UseShadowFuncCall:Open",
 		"pkgshadow/shadow_default.go:UseDefaultImportShadowParam:Client.Close",
+	} {
+		if h, ok := byCaller[forbidden]; ok {
+			t.Fatalf("unexpected caller %s leaked into fleet_impact hits: %+v", forbidden, h)
+		}
+	}
+}
+
+func TestFleetImpactFactoryReturnAndEmbeddedOverride(t *testing.T) {
+	tmp := t.TempDir()
+
+	repoProvider := filepath.Join(tmp, "provider")
+	if err := os.MkdirAll(repoProvider, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, repoProvider, "init", "-b", "main")
+	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/provider\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "api.go", `package provider
+
+type Client struct{}
+
+func NewClient() *Client { return &Client{} }
+
+func (c *Client) Close() error { return nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "base")
+	baseSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	fleetWriteFile(t, repoProvider, "api.go", `package provider
+
+import "context"
+
+type Client struct{}
+
+func NewClient() *Client { return &Client{} }
+
+func (c *Client) Close(ctx context.Context) error { return nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "change Close signature")
+	headSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	repoConsumer := filepath.Join(tmp, "consumer")
+	if err := os.MkdirAll(repoConsumer, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetWriteFile(t, repoConsumer, "go.mod", "module example.com/consumer\n\ngo 1.24\n")
+
+	// (a) Factory return assigned to a variable: package of factory does not prove return type.
+	fleetWriteFile(t, repoConsumer, "pkgfactory/use.go", `package pkgfactory
+
+import (
+	"example.com/factory"
+	"example.com/provider"
+)
+
+var _ *provider.Client
+
+func UseFactoryClient() error {
+	c := factory.NewClient()
+	return c.Close()
+}
+
+func UseFactoryExpr() error {
+	return factory.NewClient().Close()
+}
+`)
+	fleetWriteFile(t, repoConsumer, "pkgfactoryother/use.go", `package pkgfactoryother
+
+import "example.com/factory"
+
+func UseFactoryNoProvider() error {
+	c := factory.NewClient()
+	return c.Close()
+}
+`)
+
+	// (b) Embedded wrapper with local method override (same-file, nested, and cross-file sibling override).
+	fleetWriteFile(t, repoConsumer, "pkgoverride/wrapper.go", `package pkgoverride
+
+import "example.com/provider"
+
+type OverrideWrapper struct {
+	*provider.Client
+}
+
+func (w *OverrideWrapper) Close() error { return nil }
+
+type OuterOverridden struct {
+	*OverrideWrapper
+}
+
+type SiblingOverrideWrapper struct {
+	*provider.Client
+}
+
+type NonOverrideWrapper struct {
+	*provider.Client
+}
+
+func (w *NonOverrideWrapper) Ping() error { return nil }
+
+func CloseOverridden(w *OverrideWrapper) error {
+	return w.Close()
+}
+
+func CloseOuterOverridden(w *OuterOverridden) error {
+	return w.Close()
+}
+
+func CloseSiblingOverridden(w *SiblingOverrideWrapper) error {
+	return w.Close()
+}
+
+func CloseNonOverride(w *NonOverrideWrapper) error {
+	return w.Close()
+}
+`)
+	fleetWriteFile(t, repoConsumer, "pkgoverride/sibling_override.go", `package pkgoverride
+
+func (w *SiblingOverrideWrapper) Close() error { return nil }
+`)
+
+	stProvider := fleetOpenAndSync(t, repoProvider)
+	stConsumer := fleetOpenAndSync(t, repoConsumer)
+
+	multiSrv, err := NewMulti([]RepoTarget{
+		{Name: "snissn/provider", Store: stProvider},
+		{Name: "snissn/consumer", Store: stConsumer},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+
+	txt, isErr := callToolJSON(t, multiSrv, "review_context", map[string]any{
+		"repo":     "snissn/provider",
+		"base_ref": baseSHA,
+		"ref":      headSHA,
+	})
+	if isErr {
+		t.Fatalf("review_context failed: %s", txt)
+	}
+
+	var got struct {
+		FleetImpact *FleetImpactSummary `json:"fleet_impact"`
+	}
+	if err := json.Unmarshal([]byte(txt), &got); err != nil {
+		t.Fatalf("unmarshal: %v\nraw=%s", err, txt)
+	}
+	if got.FleetImpact == nil {
+		t.Fatalf("expected fleet_impact, got: %s", txt)
+	}
+
+	byCaller := make(map[string]FleetCallerHit, len(got.FleetImpact.Hits))
+	for _, h := range got.FleetImpact.Hits {
+		byCaller[h.Path+":"+h.CallerName] = h
+	}
+
+	// Wrapper with an unrelated local method must still verify promoted Client.Close.
+	h, ok := byCaller["pkgoverride/wrapper.go:CloseNonOverride"]
+	if !ok {
+		t.Fatalf("missing expected verified caller CloseNonOverride; got hits=%+v", got.FleetImpact.Hits)
+	}
+	if h.UnresolvedReceiver {
+		t.Fatalf("expected CloseNonOverride to be verified, got %+v", h)
+	}
+
+	// Factory return values in a file importing provider must be retained as unresolved.
+	for _, unresolved := range []string{
+		"pkgfactory/use.go:UseFactoryClient",
+		"pkgfactory/use.go:UseFactoryExpr",
+	} {
+		h, ok := byCaller[unresolved]
+		if !ok {
+			t.Fatalf("missing expected unresolved caller %s; got hits=%+v", unresolved, got.FleetImpact.Hits)
+		}
+		if !h.UnresolvedReceiver {
+			t.Fatalf("expected %s to have unresolved_receiver=true, got %+v", unresolved, h)
+		}
+	}
+
+	// Overridden wrappers (same-file, outer, sibling-file) and factory calls without provider import must be rejected.
+	for _, forbidden := range []string{
+		"pkgfactoryother/use.go:UseFactoryNoProvider",
+		"pkgoverride/wrapper.go:CloseOverridden",
+		"pkgoverride/wrapper.go:CloseOuterOverridden",
+		"pkgoverride/wrapper.go:CloseSiblingOverridden",
 	} {
 		if h, ok := byCaller[forbidden]; ok {
 			t.Fatalf("unexpected caller %s leaked into fleet_impact hits: %+v", forbidden, h)

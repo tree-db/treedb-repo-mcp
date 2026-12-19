@@ -479,6 +479,7 @@ type parsedGoConsumerFile struct {
 	localTypes      map[string]struct{}
 	typeAliases     map[string]ast.Expr            // type alias name (`type A = T`) -> target type expr
 	typeEmbeds      map[string][]ast.Expr          // struct/interface name -> anonymous embedded type exprs
+	typeMethods     map[string]map[string]bool     // local type name -> declared method names
 	localValueDecls map[string]struct{}            // top-level non-method func, type, var, const names
 	structFlds      map[string]map[string]ast.Expr // struct type name -> field name -> type expr
 	pkgVars         []goVarDeclEntry
@@ -506,6 +507,7 @@ type parsedGoConsumerPkg struct {
 	localTypes      map[string]struct{}
 	typeAliases     map[string]parsedGoPkgField
 	typeEmbeds      map[string][]parsedGoPkgField
+	typeMethods     map[string]map[string]bool
 	localValueDecls map[string]struct{}
 	structFlds      map[string]map[string]parsedGoPkgField
 	pkgVars         []parsedGoPkgVar
@@ -544,6 +546,18 @@ func (p *parsedGoConsumerPkg) mergeFile(cf *parsedGoConsumerFile) {
 				dst = append(dst, parsedGoPkgField{typ: e, file: cf})
 			}
 			p.typeEmbeds[name] = dst
+		}
+	}
+	for tName, methods := range cf.typeMethods {
+		dst, ok := p.typeMethods[tName]
+		if !ok {
+			dst = make(map[string]bool, len(methods))
+			p.typeMethods[tName] = dst
+		}
+		for mName, hasMethod := range methods {
+			if hasMethod {
+				dst[mName] = true
+			}
 		}
 	}
 	for name := range cf.localValueDecls {
@@ -593,6 +607,7 @@ func loadGoConsumerPkg(
 		localTypes:      make(map[string]struct{}),
 		typeAliases:     make(map[string]parsedGoPkgField),
 		typeEmbeds:      make(map[string][]parsedGoPkgField),
+		typeMethods:     make(map[string]map[string]bool),
 		localValueDecls: make(map[string]struct{}),
 		structFlds:      make(map[string]map[string]parsedGoPkgField),
 	}
@@ -766,6 +781,7 @@ func parseGoConsumerFile(root *os.Root, relPath string) *parsedGoConsumerFile {
 		localTypes:      make(map[string]struct{}),
 		typeAliases:     make(map[string]ast.Expr),
 		typeEmbeds:      make(map[string][]ast.Expr),
+		typeMethods:     make(map[string]map[string]bool),
 		localValueDecls: make(map[string]struct{}),
 		structFlds:      make(map[string]map[string]ast.Expr),
 	}
@@ -797,8 +813,19 @@ func parseGoConsumerFile(root *os.Root, relPath string) *parsedGoConsumerFile {
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
-			if d.Recv == nil && d.Name != nil && d.Name.Name != "" && d.Name.Name != "_" {
-				cf.localValueDecls[d.Name.Name] = struct{}{}
+			if d.Recv == nil {
+				if d.Name != nil && d.Name.Name != "" && d.Name.Name != "_" {
+					cf.localValueDecls[d.Name.Name] = struct{}{}
+				}
+			} else if d.Name != nil && d.Name.Name != "" && d.Name.Name != "_" && len(d.Recv.List) > 0 {
+				if recvName := unwrapGoTypeIdent(d.Recv.List[0].Type); recvName != "" {
+					methods, ok := cf.typeMethods[recvName]
+					if !ok {
+						methods = make(map[string]bool)
+						cf.typeMethods[recvName] = methods
+					}
+					methods[d.Name.Name] = true
+				}
 			}
 		case *ast.GenDecl:
 			switch d.Tok {
@@ -1337,23 +1364,19 @@ func classifyFleetEdge(
 					return fleetEdgeNoMatch
 				}
 			}
-			switch resolveGoCallTargetWithPkg(cf, pkg, prov, relDir, sym, edge, "", exprRecvs, localNames, hasDotImport, recvType) {
+			res := resolveGoCallTargetWithPkg(cf, pkg, prov, relDir, sym, edge, "", exprRecvs, localNames, hasDotImport, recvType)
+			if pkg == nil && (res == receiverOriginUnknown || (res == receiverOriginProvider && len(cf.typeEmbeds) > 0)) {
+				pkg = loadGoConsumerPkg(ctx, consumerRoot, edge.Path, cf, consumerFiles, consumerPkgs)
+				if pkg != nil && len(pkg.files) > 1 {
+					res = resolveGoCallTargetWithPkg(cf, pkg, prov, relDir, sym, edge, "", exprRecvs, localNames, hasDotImport, recvType)
+				}
+			}
+			switch res {
 			case receiverOriginProvider:
 				return fleetEdgeVerified
 			case receiverOriginOther:
 				return fleetEdgeNoMatch
 			default:
-				if pkg == nil {
-					pkg = loadGoConsumerPkg(ctx, consumerRoot, edge.Path, cf, consumerFiles, consumerPkgs)
-					if pkg != nil && len(pkg.files) > 1 {
-						switch resolveGoCallTargetWithPkg(cf, pkg, prov, relDir, sym, edge, "", exprRecvs, localNames, hasDotImport, recvType) {
-						case receiverOriginProvider:
-							return fleetEdgeVerified
-						case receiverOriginOther:
-							return fleetEdgeNoMatch
-						}
-					}
-				}
 				return fleetEdgeUnresolvedReceiver
 			}
 		}
@@ -1433,22 +1456,22 @@ func classifyFleetEdge(
 		return fleetEdgeUnresolvedReceiver
 	}
 
-	switch resolveGoReceiverOriginWithPkg(cf, nil, prov, relDir, sym, edge, prefix, localNames, hasDotImport, recvType) {
+	res := resolveGoReceiverOriginWithPkg(cf, nil, prov, relDir, sym, edge, prefix, localNames, hasDotImport, recvType)
+	if res == receiverOriginUnknown || (res == receiverOriginProvider && len(cf.typeEmbeds) > 0) {
+		// If file-local resolution was inconclusive, or if an embedded wrapper
+		// might be overridden by a method declared in a sibling file, retry with
+		// sibling package declarations.
+		pkg := loadGoConsumerPkg(ctx, consumerRoot, edge.Path, cf, consumerFiles, consumerPkgs)
+		if pkg != nil && len(pkg.files) > 1 {
+			res = resolveGoReceiverOriginWithPkg(cf, pkg, prov, relDir, sym, edge, prefix, localNames, hasDotImport, recvType)
+		}
+	}
+	switch res {
 	case receiverOriginProvider:
 		return fleetEdgeVerified
 	case receiverOriginOther:
 		return fleetEdgeNoMatch
 	default:
-		// If file-local resolution was inconclusive, retry with sibling package declarations.
-		pkg := loadGoConsumerPkg(ctx, consumerRoot, edge.Path, cf, consumerFiles, consumerPkgs)
-		if pkg != nil && len(pkg.files) > 1 {
-			switch resolveGoReceiverOriginWithPkg(cf, pkg, prov, relDir, sym, edge, prefix, localNames, hasDotImport, recvType) {
-			case receiverOriginProvider:
-				return fleetEdgeVerified
-			case receiverOriginOther:
-				return fleetEdgeNoMatch
-			}
-		}
 		return fleetEdgeUnresolvedReceiver
 	}
 }
@@ -1579,8 +1602,24 @@ func resolveGoCallTargetWithPkg(
 		return fctx
 	}
 	localTypes := cf.localTypes
+	typeMethods := cf.typeMethods
 	if pkg != nil {
 		localTypes = pkg.localTypes
+		typeMethods = pkg.typeMethods
+	}
+	targetMethod := strings.TrimSpace(sym.name)
+	if dot := strings.LastIndexByte(targetMethod, '.'); dot >= 0 {
+		targetMethod = strings.TrimSpace(targetMethod[dot+1:])
+	}
+	if targetMethod == "" {
+		if dot := strings.LastIndexByte(sym.query, '.'); dot >= 0 {
+			targetMethod = strings.TrimSpace(sym.query[dot+1:])
+		} else {
+			targetMethod = strings.TrimSpace(sym.query)
+		}
+	}
+	if targetMethod == "" {
+		targetMethod = strings.TrimSpace(edge.CalleeName)
 	}
 
 	visitedAliases := make(map[string]struct{})
@@ -1620,6 +1659,9 @@ func resolveGoCallTargetWithPkg(
 			if len(fileEmbeds) == 0 {
 				return receiverOriginUnknown, false
 			}
+		}
+		if targetMethod != "" && typeMethods[name][targetMethod] {
+			return receiverOriginOther, true
 		}
 		if _, seen := visitedEmbeds[name]; seen {
 			return receiverOriginUnknown, true
@@ -2059,9 +2101,9 @@ func classifyGoValueExpr(
 					if _, isProv := localNames[id.Name]; isProv {
 						return receiverOriginProvider
 					}
-					if _, isImp := allImportNames[id.Name]; isImp {
-						return receiverOriginOther
-					}
+					// A function call into another imported package does not establish
+					// its return type (e.g. factory.NewClient() may return *provider.Client).
+					return receiverOriginUnknown
 				}
 			case *ast.Ident:
 				if fn.Name == "new" && len(e.Args) == 1 {
