@@ -102,6 +102,7 @@ func fleetOpenAndSync(t *testing.T, repoDir string) *store.Store {
 }
 
 func TestHandleReviewContext_FleetImpactCrossRepo(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	// Repo A: exported public API FormatQuote changes signature; unexported helperScale changes body.
@@ -302,6 +303,7 @@ func helperScale(n int) int {
 }
 
 func TestHandleReviewContext_FleetImpactCapsAndPriority(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	// Verify symbol selection prioritizes removed & signature_changed, ignores non-public, deduplicates, and caps at 10.
 	var changed []search.ChangedSymbolDelta
 	for i := 0; i < 6; i++ {
@@ -373,6 +375,7 @@ func TestHandleReviewContext_FleetImpactCapsAndPriority(t *testing.T) {
 }
 
 func TestHandleReviewContext_FleetImpactMethodReceivers(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	// Provider repo exports (*Client).Close and changes its signature.
@@ -579,6 +582,7 @@ func UseWrongModule(client *provider.Client) error {
 }
 
 func TestHandleReviewContext_FleetImpactCrossFileAndDotImport(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -774,6 +778,7 @@ func (s *UnrelatedService) Stop() error {
 }
 
 func TestFleetImpactTypeAliasesAndExprReceivers(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -972,6 +977,7 @@ func CloseUnrelatedExpr() error {
 }
 
 func TestFleetImpactEmbeddedWrappersAndImportShadowing(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -1201,6 +1207,7 @@ func UseDefaultImportShadowParam(provider *Local) error {
 }
 
 func TestFleetImpactFactoryReturnAndEmbeddedOverride(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -1437,6 +1444,7 @@ func (w *SiblingOverrideWrapper) Close() error { return nil }
 }
 
 func TestFleetImpactShadowedBindingsAndSiblingLocalClient(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -1657,6 +1665,7 @@ func (c *Client) Use() error {
 }
 
 func TestFleetImpactPkgFuncRangeAndImportedInterface(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	// Provider exports both package-level func Close() and method func (*Client) Close().
@@ -1883,6 +1892,7 @@ func fleetLineOf(t *testing.T, src, substr string) int {
 }
 
 func TestFleetImpactSwitchAndSelectClauseIsolation(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	// Provider repo: (*Client).Close changes signature.
@@ -2042,7 +2052,15 @@ func UseSwitchImportShadow(x int) {
 	}
 }
 
+func setFleetImpactTimeoutForTest(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := fleetImpactTimeout
+	fleetImpactTimeout = d
+	t.Cleanup(func() { fleetImpactTimeout = prev })
+}
+
 func TestFleetImpactNestedGoModuleResolution(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	// Provider repo with root module example.com/root and nested module example.com/client under libs/client.
@@ -2178,7 +2196,7 @@ func UseWrongNestedSub(n int) int {
 	} {
 		h, ok := byCaller[want.key]
 		if !ok {
-			t.Fatalf("missing expected verified caller %s; got hits=%+v", want.key, got.FleetImpact.Hits)
+			t.Fatalf("missing expected verified caller %s; got hits=%+v notes=%+v", want.key, got.FleetImpact.Hits, got.FleetImpact.Notes)
 		}
 		if h.UnresolvedReceiver {
 			t.Fatalf("expected %s to be verified, got %+v", want.key, h)
@@ -2228,6 +2246,7 @@ func UseWrongNestedSub(n int) int {
 }
 
 func TestFleetImpactReassignInvalidatesStaleOrigin(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -2417,6 +2436,7 @@ func UsePkgCloserReassignFactory() error {
 }
 
 func TestFleetImpact_CompletedBlockWritesAndParallelAssignSwap(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -2647,6 +2667,7 @@ func UseCloserSwapLocalToC() error {
 }
 
 func TestFleetImpact_DefinedInterfaceReceiverOriginUnresolved(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -2813,6 +2834,7 @@ func UseMyIntPlain(m MyIntPlain) error {
 }
 
 func TestHandleReviewContext_FleetImpactDeletedNestedModule(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -3093,6 +3115,7 @@ func TestFleetImpactProviderPackageClauseBoundedAndDeadline(t *testing.T) {
 }
 
 func TestFleetImpact_DeclaredPkgOverridesImportBasename(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	consumerRootDir := filepath.Join(tmp, "consumer")
@@ -3183,6 +3206,7 @@ func CallProvider() {
 }
 
 func TestFleetImpact_AssignRhsCallUsesPreAssignBindings(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	consumerRootDir := filepath.Join(tmp, "consumer")
@@ -3371,5 +3395,534 @@ func TestFleetImpactDirtyGoModUsesVerifiedCommit(t *testing.T) {
 	)
 	if got := prov.pkgImportPath["pkg"]; got != "example.com/committed/pkg" {
 		t.Fatalf("pkgImportPath[pkg] = %q, want %q (must read verified commit when go.mod is dirty)", got, "example.com/committed/pkg")
+	}
+}
+
+func TestFleetImpact_GoTypesForPostVarInitAndDotImport(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
+	t.Run("ForPostAndVarInit", func(t *testing.T) {
+		tmp := t.TempDir()
+		consumerRootDir := filepath.Join(tmp, "consumer")
+		if err := os.MkdirAll(consumerRootDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		src := `package use
+
+import (
+	"io"
+
+	"example.com/provider"
+)
+
+type Local struct{ err error }
+
+func (l *Local) Close() error { return nil }
+
+func UseForPostLocal(p *provider.Client, flag bool) {
+	var c io.Closer = p
+	local := &Local{}
+	for ; flag; c = local {
+		_ = c.Close()
+	}
+}
+
+func UseForPostProvider(p *provider.Client, flag bool) {
+	var c io.Closer = &Local{}
+	for ; flag; c = p {
+		_ = c.Close()
+	}
+}
+
+func UseForPostUnrelatedProvider(p *provider.Client) {
+	var c io.Closer = p
+	for i := 0; i < 3; i++ {
+		_ = c.Close()
+	}
+}
+
+func UseForPostUnrelatedLocal() {
+	var c io.Closer = &Local{}
+	for i := 0; i < 3; i++ {
+		_ = c.Close()
+	}
+}
+
+func UseForPostSingleLine(p *provider.Client, flag bool) {
+	var c io.Closer = p
+	local := &Local{}
+	for ; flag; c = local { _ = c.Close() }
+}
+
+func UseCallInForPost(p *provider.Client, flag bool) {
+	var c io.Closer = p
+	var err error
+	for ; flag; err = c.Close() {
+		_ = err
+	}
+}
+
+func UseCallInForPostWithBodyWrite(p *provider.Client, flag bool) {
+	var c io.Closer = p
+	local := &Local{}
+	var err error
+	for ; flag; err = c.Close() {
+		c = local
+		_ = err
+	}
+}
+
+func UseCallInForInit(p *provider.Client, flag bool) {
+	var c io.Closer = p
+	local := &Local{}
+	var err error
+	for err = c.Close(); flag; c = local {
+		_ = err
+	}
+}
+
+func UseVarInitShadow(p *provider.Client) {
+	var c io.Closer = p
+	{
+		var c = &Local{err: c.Close()}
+		_ = c.Close()
+	}
+}
+
+func UseVarInitShadowMultiLine(p *provider.Client) {
+	var c io.Closer = p
+	{
+		var c = &Local{
+			err: c.Close(),
+		}
+		_ = c
+	}
+}
+
+func UseVarInitMultiSpec(p *provider.Client) {
+	var c io.Closer = p
+	{
+		var (
+			d = &Local{}
+			c = &Local{err: c.Close()}
+		)
+		_ = d
+		_ = c
+	}
+}
+
+func UseVarInitParallel(p *provider.Client) {
+	var c io.Closer = p
+	{
+		var c, d = &Local{err: c.Close()}, c
+		_ = c
+		_ = d
+	}
+}
+
+func UseVarInitClosureOuter(p *provider.Client) {
+	var c io.Closer = p
+	{
+		var c = &Local{err: func() error { return c.Close() }()}
+		_ = c
+	}
+}
+
+func UseVarInitClosureShadow(p *provider.Client) {
+	var c io.Closer = p
+	{
+		var c = &Local{err: func() error { c := &Local{}; return c.Close() }()}
+		_ = c
+	}
+}
+
+func UseVarInitSideEffectReassign(p *provider.Client) {
+	var c io.Closer = &Local{}
+	var ignored = func() int { c = p; return 0 }()
+	_ = ignored
+	_ = c.Close()
+}
+
+func UseForCondSideEffectReassign(p *provider.Client, flag bool) {
+	var c io.Closer = &Local{}
+	for func() bool { c = p; return flag }() {
+		_ = c.Close()
+	}
+}
+
+func UseForBodyLaterAssign(p *provider.Client) {
+	var c io.Closer = &Local{}
+	for i := 0; i < 2; i++ {
+		_ = c.Close()
+		c = p
+	}
+}
+
+func UseCallInForPostWithPrevPostWrite(p *provider.Client, flag bool) {
+	var c io.Closer = &Local{}
+	var err error
+	for ; flag; err, c = c.Close(), p {
+		_ = err
+	}
+}
+`
+		fleetWriteFile(t, consumerRootDir, "use.go", src)
+		consumerRoot, err := os.OpenRoot(consumerRootDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = consumerRoot.Close() }()
+
+		prov := fleetProviderIdentity{
+			selfRepo:      "snissn/provider",
+			modulePath:    "example.com/provider",
+			repoBase:      "provider",
+			pkgImportPath: map[string]string{".": "example.com/provider"},
+			declaredPkg:   map[string]string{".": "provider"},
+		}
+		sym := fleetTargetSymbol{
+			name:       "Close",
+			query:      "Client.Close",
+			kind:       "method",
+			path:       "api.go",
+			changeKind: "modified",
+		}
+
+		cases := []struct {
+			caller string
+			needle string
+			want   fleetEdgeMatch
+		}{
+			{"UseForPostLocal", "_ = c.Close()", fleetEdgeUnresolvedReceiver},
+			{"UseForPostProvider", "_ = c.Close()", fleetEdgeUnresolvedReceiver},
+			{"UseForPostUnrelatedProvider", "_ = c.Close()", fleetEdgeVerified},
+			{"UseForPostUnrelatedLocal", "_ = c.Close()", fleetEdgeNoMatch},
+			{"UseForPostSingleLine", "for ; flag; c = local { _ = c.Close() }", fleetEdgeUnresolvedReceiver},
+			{"UseCallInForPost", "for ; flag; err = c.Close() {", fleetEdgeVerified},
+			{"UseCallInForPostWithBodyWrite", "for ; flag; err = c.Close() {", fleetEdgeUnresolvedReceiver},
+			{"UseCallInForInit", "for err = c.Close(); flag; c = local {", fleetEdgeVerified},
+			{"UseVarInitShadow", "var c = &Local{err: c.Close()}", fleetEdgeVerified},
+			{"UseVarInitShadow", "_ = c.Close()", fleetEdgeNoMatch},
+			{"UseVarInitShadowMultiLine", "err: c.Close(),", fleetEdgeVerified},
+			{"UseVarInitMultiSpec", "c = &Local{err: c.Close()}", fleetEdgeVerified},
+			{"UseVarInitParallel", "var c, d = &Local{err: c.Close()}, c", fleetEdgeVerified},
+			{"UseVarInitClosureOuter", "return c.Close()", fleetEdgeVerified},
+			{"UseVarInitClosureShadow", "return c.Close()", fleetEdgeNoMatch},
+			{"UseVarInitSideEffectReassign", "_ = c.Close()", fleetEdgeUnresolvedReceiver},
+			{"UseForCondSideEffectReassign", "_ = c.Close()", fleetEdgeUnresolvedReceiver},
+			{"UseForBodyLaterAssign", "_ = c.Close()", fleetEdgeUnresolvedReceiver},
+			{"UseCallInForPostWithPrevPostWrite", "err, c = c.Close(), p", fleetEdgeUnresolvedReceiver},
+		}
+
+		lines := strings.Split(src, "\n")
+		findLineInFunc := func(funcName, substr string) int {
+			inFunc := false
+			for i, line := range lines {
+				if strings.HasPrefix(line, "func "+funcName+"(") {
+					inFunc = true
+					continue
+				}
+				if inFunc && strings.HasPrefix(line, "}") {
+					break
+				}
+				if inFunc && strings.Contains(line, substr) {
+					return i + 1
+				}
+			}
+			t.Fatalf("substr %q not found in func %s", substr, funcName)
+			return 0
+		}
+
+		files := make(map[string]*parsedGoConsumerFile)
+		pkgs := make(map[goPkgCacheKey]*parsedGoConsumerPkg)
+		for _, tc := range cases {
+			edge := search.CodeGraphEdgeHit{
+				Path:                "use.go",
+				Lang:                "go",
+				Line:                findLineInFunc(tc.caller, tc.needle),
+				CallerName:          tc.caller,
+				CalleeName:          "Close",
+				CalleeQualifiedName: "c.Close",
+			}
+			if got := classifyFleetEdge(context.Background(), edge, prov, sym, consumerRoot, files, pkgs); got != tc.want {
+				t.Errorf("%s (%q, line %d): classifyFleetEdge = %v, want %v", tc.caller, tc.needle, edge.Line, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("DotImportDeclScope", func(t *testing.T) {
+		tmp := t.TempDir()
+		consumerRootDir := filepath.Join(tmp, "consumer")
+		if err := os.MkdirAll(consumerRootDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		src := `package dotuse
+
+import . "example.com/provider"
+
+func DotShortVarRHS() {
+	Fetch := Fetch()
+	_ = Fetch
+}
+
+func DotShortVarThenCall() {
+	Fetch := Fetch()
+	_ = Fetch()
+}
+
+func DotVarRHS() {
+	var Fetch = Fetch()
+	_ = Fetch
+}
+
+func DotVarThenCall() {
+	var Fetch = Fetch()
+	_ = Fetch()
+}
+
+func DotParamShadow(Fetch func() int) {
+	Fetch := Fetch()
+	_ = Fetch
+}
+
+func DotOuterLocalShadow() {
+	Fetch := func() int { return 1 }
+	{
+		Fetch := Fetch()
+		_ = Fetch
+	}
+}
+`
+		pkgShadowSrc := `package dotuse
+
+import . "example.com/provider"
+
+var Fetch = func() int { return 1 }
+
+func DotPkgVarShadow() {
+	_ = Fetch()
+}
+`
+		fleetWriteFile(t, consumerRootDir, "dotuse/use.go", src)
+		fleetWriteFile(t, consumerRootDir, "dotpkg/use.go", pkgShadowSrc)
+		consumerRoot, err := os.OpenRoot(consumerRootDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = consumerRoot.Close() }()
+
+		prov := fleetProviderIdentity{
+			selfRepo:      "snissn/provider",
+			modulePath:    "example.com/provider",
+			repoBase:      "provider",
+			pkgImportPath: map[string]string{".": "example.com/provider"},
+			declaredPkg:   map[string]string{".": "provider"},
+		}
+		sym := fleetTargetSymbol{
+			name:       "Fetch",
+			query:      "Fetch",
+			kind:       "function",
+			path:       "api.go",
+			changeKind: "modified",
+		}
+
+		cases := []struct {
+			file   string
+			body   string
+			caller string
+			needle string
+			want   fleetEdgeMatch
+		}{
+			{"dotuse/use.go", src, "DotShortVarRHS", "Fetch := Fetch()", fleetEdgeVerified},
+			{"dotuse/use.go", src, "DotShortVarThenCall", "Fetch := Fetch()", fleetEdgeVerified},
+			{"dotuse/use.go", src, "DotShortVarThenCall", "_ = Fetch()", fleetEdgeNoMatch},
+			{"dotuse/use.go", src, "DotVarRHS", "var Fetch = Fetch()", fleetEdgeVerified},
+			{"dotuse/use.go", src, "DotVarThenCall", "var Fetch = Fetch()", fleetEdgeVerified},
+			{"dotuse/use.go", src, "DotVarThenCall", "_ = Fetch()", fleetEdgeNoMatch},
+			{"dotuse/use.go", src, "DotParamShadow", "Fetch := Fetch()", fleetEdgeNoMatch},
+			{"dotuse/use.go", src, "DotOuterLocalShadow", "Fetch := Fetch()", fleetEdgeNoMatch},
+			{"dotpkg/use.go", pkgShadowSrc, "DotPkgVarShadow", "_ = Fetch()", fleetEdgeNoMatch},
+		}
+
+		findLineInFunc := func(body, funcName, substr string) int {
+			lines := strings.Split(body, "\n")
+			inFunc := false
+			for i, line := range lines {
+				if strings.HasPrefix(line, "func "+funcName+"(") {
+					inFunc = true
+					continue
+				}
+				if inFunc && strings.HasPrefix(line, "}") {
+					break
+				}
+				if inFunc && strings.Contains(line, substr) {
+					return i + 1
+				}
+			}
+			t.Fatalf("substr %q not found in func %s", substr, funcName)
+			return 0
+		}
+
+		files := make(map[string]*parsedGoConsumerFile)
+		pkgs := make(map[goPkgCacheKey]*parsedGoConsumerPkg)
+		for _, tc := range cases {
+			edge := search.CodeGraphEdgeHit{
+				Path:                tc.file,
+				Lang:                "go",
+				Line:                findLineInFunc(tc.body, tc.caller, tc.needle),
+				CallerName:          tc.caller,
+				CalleeName:          "Fetch",
+				CalleeQualifiedName: "Fetch",
+			}
+			if got := classifyFleetEdge(context.Background(), edge, prov, sym, consumerRoot, files, pkgs); got != tc.want {
+				t.Errorf("%s (%q, line %d): classifyFleetEdge = %v, want %v", tc.caller, tc.needle, edge.Line, got, tc.want)
+			}
+		}
+	})
+}
+
+func TestFleetImpact_ModifiedAPIRetainsBaseIdentity(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
+	tmp := t.TempDir()
+
+	// Provider renames both module path (old -> new) and declared package (oldpkg -> newpkg)
+	// alongside changing Hello's signature.
+	repoProvider := filepath.Join(tmp, "provider")
+	if err := os.MkdirAll(repoProvider, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, repoProvider, "init", "-b", "main")
+	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/old\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "pkg/api.go", "package oldpkg\n\nfunc Hello(a int) int { return a }\n")
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "base")
+	baseSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/new\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "pkg/api.go", "package newpkg\n\nfunc Hello(a, b int) int { return a + b }\n")
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "rename module/pkg and modify sig")
+	headSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	stProvider := fleetOpenAndSync(t, repoProvider)
+	selfTarget := &RepoTarget{Name: "snissn/provider", Store: stProvider}
+	selfTarget.Engine = search.NewEngine(stProvider)
+
+	symMod := fleetTargetSymbol{name: "Hello", query: "Hello", kind: "function", path: "pkg/api.go", changeKind: "modified"}
+	symAdded := fleetTargetSymbol{name: "Added", query: "Added", kind: "function", path: "pkg/api.go", changeKind: "added"}
+	symRemoved := fleetTargetSymbol{name: "Hello", query: "Hello", kind: "function", path: "pkg/api.go", changeKind: "removed"}
+
+	prov := buildFleetProviderIdentity(
+		context.Background(),
+		selfTarget,
+		"snissn/provider",
+		[]fleetTargetSymbol{symMod, symAdded, symRemoved},
+		&search.ReviewSnapshot{BaseCommit: baseSHA, VerifiedCommit: headSHA},
+	)
+	if prov.pkgImportPath["pkg"] != "example.com/new/pkg" || prov.declaredPkg["pkg"] != "newpkg" {
+		t.Fatalf("unexpected head identity: imp=%q pkg=%q", prov.pkgImportPath["pkg"], prov.declaredPkg["pkg"])
+	}
+	if prov.basePkgImportPath["pkg"] != "example.com/old/pkg" || prov.baseDeclaredPkg["pkg"] != "oldpkg" {
+		t.Fatalf("unexpected base identity: imp=%q pkg=%q", prov.basePkgImportPath["pkg"], prov.baseDeclaredPkg["pkg"])
+	}
+
+	consumerDir := filepath.Join(tmp, "consumer")
+	if err := os.MkdirAll(consumerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetWriteFile(t, consumerDir, "old.go", `package c
+import "example.com/old/pkg"
+func UseOld() { _ = oldpkg.Hello(1) }
+`)
+	fleetWriteFile(t, consumerDir, "new.go", `package c
+import "example.com/new/pkg"
+func UseNew() { _ = newpkg.Hello(1, 2) }
+`)
+	fleetWriteFile(t, consumerDir, "old_alias.go", `package c
+import o "example.com/old/pkg"
+func UseOldAlias() { _ = o.Hello(1) }
+`)
+	fleetWriteFile(t, consumerDir, "old_dot.go", `package c
+import . "example.com/old/pkg"
+func UseOldDot() { _ = Hello(1) }
+`)
+	fleetWriteFile(t, consumerDir, "unrelated.go", `package c
+import "example.com/unrelated/pkg"
+func UseUnrelated() { _ = pkg.Hello(1) }
+`)
+	consumerRoot, err := os.OpenRoot(consumerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = consumerRoot.Close() }()
+
+	files := make(map[string]*parsedGoConsumerFile)
+	pkgs := make(map[goPkgCacheKey]*parsedGoConsumerPkg)
+	checks := []struct {
+		name string
+		edge search.CodeGraphEdgeHit
+		sym  fleetTargetSymbol
+		want fleetEdgeMatch
+	}{
+		{"modified-old-module", search.CodeGraphEdgeHit{Path: "old.go", Lang: "go", Line: 3, CallerName: "UseOld", CalleeName: "Hello", CalleeQualifiedName: "oldpkg.Hello"}, symMod, fleetEdgeVerified},
+		{"modified-new-module", search.CodeGraphEdgeHit{Path: "new.go", Lang: "go", Line: 3, CallerName: "UseNew", CalleeName: "Hello", CalleeQualifiedName: "newpkg.Hello"}, symMod, fleetEdgeVerified},
+		{"modified-old-alias", search.CodeGraphEdgeHit{Path: "old_alias.go", Lang: "go", Line: 3, CallerName: "UseOldAlias", CalleeName: "Hello", CalleeQualifiedName: "o.Hello"}, symMod, fleetEdgeVerified},
+		{"modified-old-dot", search.CodeGraphEdgeHit{Path: "old_dot.go", Lang: "go", Line: 3, CallerName: "UseOldDot", CalleeName: "Hello", CalleeQualifiedName: "Hello"}, symMod, fleetEdgeVerified},
+		{"modified-unrelated", search.CodeGraphEdgeHit{Path: "unrelated.go", Lang: "go", Line: 3, CallerName: "UseUnrelated", CalleeName: "Hello", CalleeQualifiedName: "pkg.Hello"}, symMod, fleetEdgeNoMatch},
+		{"added-rejects-base", search.CodeGraphEdgeHit{Path: "old.go", Lang: "go", Line: 3, CallerName: "UseOld", CalleeName: "Added", CalleeQualifiedName: "oldpkg.Added"}, symAdded, fleetEdgeNoMatch},
+		{"removed-accepts-base", search.CodeGraphEdgeHit{Path: "old.go", Lang: "go", Line: 3, CallerName: "UseOld", CalleeName: "Hello", CalleeQualifiedName: "oldpkg.Hello"}, symRemoved, fleetEdgeVerified},
+		{"removed-rejects-head", search.CodeGraphEdgeHit{Path: "new.go", Lang: "go", Line: 3, CallerName: "UseNew", CalleeName: "Hello", CalleeQualifiedName: "newpkg.Hello"}, symRemoved, fleetEdgeNoMatch},
+	}
+	for _, tc := range checks {
+		if got := classifyFleetEdge(context.Background(), tc.edge, prov, tc.sym, consumerRoot, files, pkgs); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// Same module path with declared package rename (oldpkg -> newpkg), including
+	// collision guard when another import claims oldpkg.
+	provSameMod := fleetProviderIdentity{
+		selfRepo:          "snissn/provider",
+		repoBase:          "provider",
+		pkgImportPath:     map[string]string{"pkg": "example.com/same/pkg"},
+		declaredPkg:       map[string]string{"pkg": "newpkg"},
+		basePkgImportPath: map[string]string{"pkg": "example.com/same/pkg"},
+		baseDeclaredPkg:   map[string]string{"pkg": "oldpkg"},
+	}
+	fleetWriteFile(t, consumerDir, "same_old.go", `package c
+import "example.com/same/pkg"
+func UseSameOld() { _ = oldpkg.Hello(1) }
+`)
+	fleetWriteFile(t, consumerDir, "same_new.go", `package c
+import "example.com/same/pkg"
+func UseSameNew() { _ = newpkg.Hello(1, 2) }
+`)
+	fleetWriteFile(t, consumerDir, "same_collision.go", `package c
+import (
+	"example.com/same/pkg"
+	"example.com/other/oldpkg"
+)
+func UseCollision() { _ = oldpkg.Hello(1) }
+`)
+	fleetWriteFile(t, consumerDir, "same_new_collision.go", `package c
+import (
+	"example.com/same/pkg"
+	"example.com/other/newpkg"
+)
+func UseNewCollision() { _ = newpkg.Hello(1) }
+`)
+	sameChecks := []struct {
+		name string
+		edge search.CodeGraphEdgeHit
+		want fleetEdgeMatch
+	}{
+		{"same-mod-oldpkg", search.CodeGraphEdgeHit{Path: "same_old.go", Lang: "go", Line: 3, CallerName: "UseSameOld", CalleeName: "Hello", CalleeQualifiedName: "oldpkg.Hello"}, fleetEdgeVerified},
+		{"same-mod-newpkg", search.CodeGraphEdgeHit{Path: "same_new.go", Lang: "go", Line: 3, CallerName: "UseSameNew", CalleeName: "Hello", CalleeQualifiedName: "newpkg.Hello"}, fleetEdgeVerified},
+		{"same-mod-oldpkg-collision", search.CodeGraphEdgeHit{Path: "same_collision.go", Lang: "go", Line: 6, CallerName: "UseCollision", CalleeName: "Hello", CalleeQualifiedName: "oldpkg.Hello"}, fleetEdgeNoMatch},
+		{"same-mod-newpkg-collision", search.CodeGraphEdgeHit{Path: "same_new_collision.go", Lang: "go", Line: 6, CallerName: "UseNewCollision", CalleeName: "Hello", CalleeQualifiedName: "newpkg.Hello"}, fleetEdgeNoMatch},
+	}
+	for _, tc := range sameChecks {
+		if got := classifyFleetEdge(context.Background(), tc.edge, provSameMod, symMod, consumerRoot, files, pkgs); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
