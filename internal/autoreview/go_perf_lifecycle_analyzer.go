@@ -38,6 +38,7 @@ type goFuncSpan struct {
 	endLine   int
 	inHunk    bool
 	decl      *ast.FuncDecl
+	file      *ast.File
 	fset      *token.FileSet
 	typesInfo *types.Info
 }
@@ -324,15 +325,17 @@ func collectChangedFuncSpans(worktreeDir string, changedGoFiles []string, diffHu
 				endLine:   endLine,
 				inHunk:    inHunk,
 				decl:      fd,
+				file:      af,
 				fset:      fset,
 			})
 		}
 		if len(fileSpans) > 0 && af.Name != nil {
 			info := &types.Info{
 				Types: make(map[ast.Expr]types.TypeAndValue),
+				Uses:  make(map[*ast.Ident]types.Object),
 			}
 			cfg := types.Config{
-				Importer:                 nil,
+				Importer:                 unsafeOnlyImporter{},
 				Error:                    func(error) {},
 				FakeImportC:              true,
 				DisableUnusedImportCheck: true,
@@ -2634,6 +2637,75 @@ func matchReleaseCall(ce *ast.CallExpr) (string, string, bool) {
 // releaseFromExpr removes resources released by synchronously evaluated call
 // expressions (e.g. `err = f.Close()`, `if err := f.Close(); err != nil`,
 // `if f.Close() != nil`, `err = errors.Join(err, f.Close())`).
+type unsafeOnlyImporter struct{}
+
+func (unsafeOnlyImporter) Import(path string) (*types.Package, error) {
+	if path == "unsafe" {
+		return types.Unsafe, nil
+	}
+	return nil, fmt.Errorf("unsupported import %q", path)
+}
+
+// isUnevaluatedUnsafeCall reports whether call is unsafe.Sizeof, unsafe.Alignof,
+// or unsafe.Offsetof (including aliased or dot-imported "unsafe"), whose
+// arguments Go does not evaluate at runtime.
+func (lc *lifecycleChecker) isUnevaluatedUnsafeCall(call *ast.CallExpr) bool {
+	if call == nil || call.Fun == nil {
+		return false
+	}
+	isUnsafeFn := func(name string) bool {
+		return name == "Sizeof" || name == "Alignof" || name == "Offsetof"
+	}
+	switch fn := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		if fn.Sel == nil || !isUnsafeFn(fn.Sel.Name) {
+			return false
+		}
+		id, ok := fn.X.(*ast.Ident)
+		if !ok {
+			return false
+		}
+		if lc.span.typesInfo != nil && lc.span.typesInfo.Uses != nil {
+			if obj := lc.span.typesInfo.Uses[id]; obj != nil {
+				pkgName, ok := obj.(*types.PkgName)
+				return ok && pkgName.Imported() == types.Unsafe
+			}
+		}
+		if lc.span.file != nil {
+			for _, imp := range lc.span.file.Imports {
+				if imp.Path == nil || imp.Path.Value != `"unsafe"` {
+					continue
+				}
+				alias := "unsafe"
+				if imp.Name != nil {
+					alias = imp.Name.Name
+				}
+				if alias == id.Name {
+					return true
+				}
+			}
+		}
+	case *ast.Ident:
+		if !isUnsafeFn(fn.Name) {
+			return false
+		}
+		if lc.span.typesInfo != nil && lc.span.typesInfo.Uses != nil {
+			if obj := lc.span.typesInfo.Uses[fn]; obj != nil {
+				b, ok := obj.(*types.Builtin)
+				return ok && b.Pkg() == types.Unsafe
+			}
+		}
+		if lc.span.file != nil {
+			for _, imp := range lc.span.file.Imports {
+				if imp.Path != nil && imp.Path.Value == `"unsafe"` && imp.Name != nil && imp.Name.Name == "." {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // It intentionally does not descend into function literals or the RHS of
 // short-circuiting binary expressions (`&&`, `||`).
 func (lc *lifecycleChecker) releaseFromExpr(expr ast.Expr, held, locked map[string]*resourceAcquire) {
@@ -2665,6 +2737,9 @@ func (lc *lifecycleChecker) releaseFromExpr(expr ast.Expr, held, locked map[stri
 		}
 		if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
 			lc.releaseFromExpr(sel.X, held, locked)
+		}
+		if lc.isUnevaluatedUnsafeCall(v) {
+			return
 		}
 		for _, arg := range v.Args {
 			lc.releaseFromExpr(arg, held, locked)

@@ -1984,7 +1984,7 @@ func matchProviderImports(cf *parsedGoConsumerFile, prov fleetProviderIdentity, 
 			localNames[imp.alias] = struct{}{}
 			continue
 		}
-		for k, j := range hits {
+		for _, j := range hits {
 			id := ids[j]
 			name := id.declaredPkg
 			if name == "" {
@@ -1993,9 +1993,9 @@ func matchProviderImports(cf *parsedGoConsumerFile, prov fleetProviderIdentity, 
 			if name == "" {
 				continue
 			}
-			// Guard secondary (base) declared package names against colliding
-			// with another non-matching import in the same file.
-			if k > 0 && otherNames != nil {
+			// Guard inferred declared package names (both head and base) against
+			// colliding with another non-matching import in the same file.
+			if otherNames != nil {
 				if _, claimed := otherNames[name]; claimed {
 					continue
 				}
@@ -3477,6 +3477,10 @@ func resolveGoCallTargetWithPkg(
 				invalidateOuterWrites(s.Post, make(map[string]bool))
 			}
 			if s.Body != nil {
+				// Invalidate loop-carried writes from Body itself (e.g. an
+				// assignment after the target call) before walking Body in
+				// order so iteration 2+ writes are never ignored.
+				invalidateOuterWrites(s.Body, make(map[string]bool))
 				ast.Inspect(s.Body, walkNode)
 			}
 			return false

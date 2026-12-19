@@ -5148,4 +5148,41 @@ func IfCondNegatedCloseSafe() error {
 		expectNone("IfCondShortCircuitOrThenClosedSafe", "IfCondNegatedCloseSafe")
 		expectNone("IfCondNegatedCloseSafe", "")
 	})
+
+	t.Run("IfCondUnsafeIntrinsicNotEvaluated", func(t *testing.T) {
+		src := `package p
+
+import (
+	"os"
+	u "unsafe"
+)
+
+func IfCondUnsafeSizeofLeakWarns() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	if u.Sizeof(f.Close()) > 0 {
+		return nil
+	}
+	_ = f.Close()
+	return nil
+}
+
+func IfCondUnsafeAlignofLeakWarns() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	if u.Alignof(f.Close()) > 0 {
+		return nil
+	}
+	_ = f.Close()
+	return nil
+}
+`
+		_, expectRule, _ := runFixture(t, "issue624_if_cond_unsafe.go", src)
+		expectRule("IfCondUnsafeSizeofLeakWarns", "IfCondUnsafeAlignofLeakWarns", "resource-leak-early-return", 1)
+		expectRule("IfCondUnsafeAlignofLeakWarns", "", "resource-leak-early-return", 1)
+	})
 }
