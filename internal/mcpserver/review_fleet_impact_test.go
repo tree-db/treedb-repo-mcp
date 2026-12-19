@@ -952,3 +952,229 @@ func CloseUnrelatedExpr() error {
 		}
 	}
 }
+
+func TestFleetImpactEmbeddedWrappersAndImportShadowing(t *testing.T) {
+	tmp := t.TempDir()
+
+	repoProvider := filepath.Join(tmp, "provider")
+	if err := os.MkdirAll(repoProvider, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, repoProvider, "init", "-b", "main")
+	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/provider\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "api.go", `package provider
+
+type Client struct{}
+
+func NewClient() *Client { return &Client{} }
+
+func (c *Client) Close() error { return nil }
+
+func Open(dsn string) (*Client, error) { return &Client{}, nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "base")
+	baseSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	fleetWriteFile(t, repoProvider, "api.go", `package provider
+
+import "context"
+
+type Client struct{}
+
+func NewClient() *Client { return &Client{} }
+
+func (c *Client) Close(ctx context.Context) error { return nil }
+
+func Open(ctx context.Context, dsn string) (*Client, error) { return &Client{}, nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "change Close and Open signatures")
+	headSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	repoConsumer := filepath.Join(tmp, "consumer")
+	if err := os.MkdirAll(repoConsumer, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetWriteFile(t, repoConsumer, "go.mod", "module example.com/consumer\n\ngo 1.24\n")
+
+	// (a) Promoted methods via embedded wrapper structs (same-file, nested, cross-file, other, cyclic).
+	fleetWriteFile(t, repoConsumer, "pkgwrap/wrapper.go", `package pkgwrap
+
+import (
+	"example.com/other"
+	"example.com/provider"
+)
+
+type Wrapper struct {
+	*provider.Client
+}
+
+type Outer struct {
+	*Wrapper
+}
+
+type OtherWrapper struct {
+	*other.Client
+}
+
+type EmbedCycleA struct {
+	*EmbedCycleB
+}
+
+type EmbedCycleB struct {
+	*EmbedCycleA
+}
+
+func CloseWrapper(c *Wrapper) error {
+	return c.Close()
+}
+
+func CloseOuter(c *Outer) error {
+	return c.Close()
+}
+
+func CloseOtherWrapper(c *OtherWrapper) error {
+	return c.Close()
+}
+
+func CloseCycleWrapper(c *EmbedCycleA) error {
+	return c.Close()
+}
+`)
+	fleetWriteFile(t, repoConsumer, "pkgwrap/use_cross.go", `package pkgwrap
+
+func CloseCrossWrapper(c *Wrapper) error {
+	return c.Close()
+}
+`)
+
+	// (b) Import identifier shadowed by parameters / local variables.
+	fleetWriteFile(t, repoConsumer, "pkgshadow/shadow.go", `package pkgshadow
+
+import (
+	prov "example.com/provider"
+)
+
+type Local struct{}
+
+func (l *Local) Close() error { return nil }
+
+func (l *Local) Open(dsn string) error { return nil }
+
+func UseShadowParam(prov *Local) error {
+	return prov.Close()
+}
+
+func UseShadowFuncCall(prov *Local) error {
+	return prov.Open("x")
+}
+
+func unknownClient() interface{ Close() error } { return nil }
+
+func UseShadowLocalUnknown() error {
+	prov := unknownClient()
+	return prov.Close()
+}
+
+func UseShadowProviderParam(prov *prov.Client) error {
+	return prov.Close()
+}
+
+func UseUnshadowed() error {
+	prov, _ := prov.Open("x")
+	return prov.Close()
+}
+`)
+	fleetWriteFile(t, repoConsumer, "pkgshadow/shadow_default.go", `package pkgshadow
+
+import "example.com/provider"
+
+func UseDefaultImportShadowParam(provider *Local) error {
+	return provider.Close()
+}
+`)
+
+	stProvider := fleetOpenAndSync(t, repoProvider)
+	stConsumer := fleetOpenAndSync(t, repoConsumer)
+
+	multiSrv, err := NewMulti([]RepoTarget{
+		{Name: "snissn/provider", Store: stProvider},
+		{Name: "snissn/consumer", Store: stConsumer},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+
+	txt, isErr := callToolJSON(t, multiSrv, "review_context", map[string]any{
+		"repo":     "snissn/provider",
+		"base_ref": baseSHA,
+		"ref":      headSHA,
+	})
+	if isErr {
+		t.Fatalf("review_context failed: %s", txt)
+	}
+
+	var got struct {
+		FleetImpact *FleetImpactSummary `json:"fleet_impact"`
+	}
+	if err := json.Unmarshal([]byte(txt), &got); err != nil {
+		t.Fatalf("unmarshal: %v\nraw=%s", err, txt)
+	}
+	if got.FleetImpact == nil {
+		t.Fatalf("expected fleet_impact, got: %s", txt)
+	}
+
+	byCaller := make(map[string]FleetCallerHit, len(got.FleetImpact.Hits))
+	for _, h := range got.FleetImpact.Hits {
+		key := h.Path + ":" + h.CallerName + ":" + h.TargetSymbol
+		byCaller[key] = h
+	}
+
+	// Verified callers: wrapper, nested wrapper, cross-file wrapper, provider-typed shadow param, unshadowed RHS + follow-up.
+	for _, verified := range []string{
+		"pkgwrap/wrapper.go:CloseWrapper:Client.Close",
+		"pkgwrap/wrapper.go:CloseOuter:Client.Close",
+		"pkgwrap/use_cross.go:CloseCrossWrapper:Client.Close",
+		"pkgshadow/shadow.go:UseShadowProviderParam:Client.Close",
+		"pkgshadow/shadow.go:UseUnshadowed:Open",
+		"pkgshadow/shadow.go:UseUnshadowed:Client.Close",
+	} {
+		h, ok := byCaller[verified]
+		if !ok {
+			t.Fatalf("missing expected verified caller %s; got hits=%+v", verified, got.FleetImpact.Hits)
+		}
+		if h.UnresolvedReceiver {
+			t.Fatalf("expected %s to be verified (unresolved_receiver=false), got %+v", verified, h)
+		}
+		if !h.TargetSigChanged {
+			t.Fatalf("expected %s to have TargetSigChanged=true, got %+v", verified, h)
+		}
+	}
+
+	// Unresolved callers: cyclic embedded wrapper and shadowed unknown local variable.
+	for _, unresolved := range []string{
+		"pkgwrap/wrapper.go:CloseCycleWrapper:Client.Close",
+		"pkgshadow/shadow.go:UseShadowLocalUnknown:Client.Close",
+	} {
+		h, ok := byCaller[unresolved]
+		if !ok {
+			t.Fatalf("missing expected unresolved caller %s; got hits=%+v", unresolved, got.FleetImpact.Hits)
+		}
+		if !h.UnresolvedReceiver {
+			t.Fatalf("expected %s to have unresolved_receiver=true, got %+v", unresolved, h)
+		}
+	}
+
+	// Rejected callers: other-provider wrapper and shadowed imports bound to *Local.
+	for _, forbidden := range []string{
+		"pkgwrap/wrapper.go:CloseOtherWrapper:Client.Close",
+		"pkgshadow/shadow.go:UseShadowParam:Client.Close",
+		"pkgshadow/shadow.go:UseShadowFuncCall:Open",
+		"pkgshadow/shadow_default.go:UseDefaultImportShadowParam:Client.Close",
+	} {
+		if h, ok := byCaller[forbidden]; ok {
+			t.Fatalf("unexpected caller %s leaked into fleet_impact hits: %+v", forbidden, h)
+		}
+	}
+}
