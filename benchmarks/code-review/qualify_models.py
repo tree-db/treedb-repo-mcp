@@ -620,8 +620,9 @@ def score_qualification_trials(
                 valid_json_hits += 1
 
             p2 = tr.get("pass2") if isinstance(tr.get("pass2"), dict) else None
-            if p2 is not None and isinstance(p2.get("tokens"), (int, float)):
-                pass2_tokens_list.append(int(p2["tokens"]))
+            p2_tok = p2.get("tokens") if p2 is not None else None
+            if _is_finite_number(p2_tok) and p2_tok > 0:
+                pass2_tokens_list.append(int(p2_tok))
             else:
                 pass2_tokens_list.append(tok)
 
