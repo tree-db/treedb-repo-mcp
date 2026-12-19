@@ -117,10 +117,10 @@ func buildGoToolEnv(baseEnv []string) []string {
 // executes `go test` or any subcommand outside compile/vet-only inspection.
 func validateGoSubcommand(sub string) error {
 	switch strings.ToLower(strings.TrimSpace(sub)) {
-	case "vet":
+	case "vet", "build":
 		return nil
 	default:
-		return fmt.Errorf("autoreview: forbidden go subcommand %q (only \"vet\" is allowed; go test is strictly prohibited)", sub)
+		return fmt.Errorf("autoreview: forbidden go subcommand %q (only \"vet\" and \"build\" are allowed; go test is strictly prohibited)", sub)
 	}
 }
 
@@ -246,29 +246,57 @@ func (a *GoStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeReq
 		}
 	}
 
-	// Lazily create the base_sha worktree ONLY when head_sha emitted at least
-	// one vet/staticcheck diagnostic on modified packages.
+	// Lazily create the base_sha worktree at most once, ONLY when head_sha
+	// emitted at least one diagnostic/event that needs base_sha diffing.
+	var (
+		baseDir        string
+		baseCleanup    func()
+		baseCreateErr  error
+		baseCreateDone bool
+	)
+	ensureBaseDir := func() (string, error) {
+		if baseCreateDone {
+			return baseDir, baseCreateErr
+		}
+		baseCreateDone = true
+		if baseNorm == "" {
+			baseCreateErr = errors.New("base_sha unavailable")
+			return "", baseCreateErr
+		}
+		dir, cleanup, bErr := createTempWorktree(runCtx, repoDir, baseNorm, "treedb-go-base-*")
+		if bErr != nil {
+			baseCreateErr = bErr
+			return "", bErr
+		}
+		baseDir = dir
+		baseCleanup = cleanup
+		return baseDir, nil
+	}
+	defer func() {
+		if baseCleanup != nil {
+			baseCleanup()
+		}
+	}()
+
 	netNewVet := headVet
 	netNewSC := headSC
 	if baseNorm != "" && (len(headVet) > 0 || len(headSC) > 0) && runCtx.Err() == nil {
-		baseDir, baseCleanup, bErr := createTempWorktree(runCtx, repoDir, baseNorm, "treedb-go-base-*")
+		bDir, bErr := ensureBaseDir()
 		if bErr != nil {
 			warnings = append(warnings, fmt.Sprintf("base worktree unavailable (diagnostics unfiltered): %v", bErr))
 		} else {
-			defer baseCleanup()
-
 			if len(headVet) > 0 && runCtx.Err() == nil {
 				var baseVet []StaticDiagnostic
 				for modRel, pkgSet := range vetPkgByMod {
-					baseModRoot := joinModRoot(baseDir, modRel)
+					baseModRoot := joinModRoot(bDir, modRel)
 					if !fileExists(filepath.Join(baseModRoot, "go.mod")) {
 						continue
 					}
-					pkgs := sortedExistingPkgPatterns(baseDir, modRel, pkgSet)
+					pkgs := sortedExistingPkgPatterns(bDir, modRel, pkgSet)
 					if len(pkgs) == 0 {
 						continue
 					}
-					diags, vErr := runGoVetJSON(runCtx, goBin, env, baseDir, baseModRoot, pkgs)
+					diags, vErr := runGoVetJSON(runCtx, goBin, env, bDir, baseModRoot, pkgs)
 					if len(diags) > 0 {
 						baseVet = append(baseVet, diags...)
 					}
@@ -285,15 +313,15 @@ func (a *GoStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeReq
 				var baseSC []StaticDiagnostic
 				scBaseOK := true
 				for modRel, pkgSet := range scPkgByMod {
-					baseModRoot := joinModRoot(baseDir, modRel)
+					baseModRoot := joinModRoot(bDir, modRel)
 					if !fileExists(filepath.Join(baseModRoot, "go.mod")) {
 						continue
 					}
-					pkgs := sortedExistingPkgPatterns(baseDir, modRel, pkgSet)
+					pkgs := sortedExistingPkgPatterns(bDir, modRel, pkgSet)
 					if len(pkgs) == 0 {
 						continue
 					}
-					diags, sErr := runStaticcheckJSON(runCtx, staticcheckBin, env, baseDir, baseModRoot, pkgs)
+					diags, sErr := runStaticcheckJSON(runCtx, staticcheckBin, env, bDir, baseModRoot, pkgs)
 					if sErr != nil {
 						warnings = append(warnings, fmt.Sprintf("base staticcheck (%s): %v", modRel, sErr))
 						scBaseOK = false
@@ -308,6 +336,15 @@ func (a *GoStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeReq
 		}
 	}
 
+	// Go -gcflags=-m escape/inlining diff and AST resource-lifecycle/taint checks
+	// on modified functions in req.DiffHunks.
+	var perfLifecycleDiags []StaticDiagnostic
+	if runCtx.Err() == nil {
+		plDiags, plWarnings := runGoPerfLifecycleChecks(runCtx, goBin, env, headDir, modGroups, changedGoFiles, req.DiffHunks, baseNorm, ensureBaseDir)
+		perfLifecycleDiags = plDiags
+		warnings = append(warnings, plWarnings...)
+	}
+
 	// Bounded stdlib go/types disambiguator for changed interface methods and
 	// changed symbols with > 20 syntax-only callers.
 	if runCtx.Err() == nil {
@@ -319,7 +356,7 @@ func (a *GoStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeReq
 		}
 	}
 
-	combined := make([]StaticDiagnostic, 0, len(netNewVet)+len(netNewSC)+len(allDisambig))
+	combined := make([]StaticDiagnostic, 0, len(netNewVet)+len(netNewSC)+len(perfLifecycleDiags)+len(allDisambig))
 	for _, d := range netNewVet {
 		if req.DiffHunks != nil {
 			d.InDiffHunk = IsLineInDiffHunk(req.DiffHunks, d.Path, d.Line)
@@ -327,6 +364,12 @@ func (a *GoStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeReq
 		combined = append(combined, d)
 	}
 	for _, d := range netNewSC {
+		if req.DiffHunks != nil {
+			d.InDiffHunk = IsLineInDiffHunk(req.DiffHunks, d.Path, d.Line)
+		}
+		combined = append(combined, d)
+	}
+	for _, d := range perfLifecycleDiags {
 		if req.DiffHunks != nil {
 			d.InDiffHunk = IsLineInDiffHunk(req.DiffHunks, d.Path, d.Line)
 		}
