@@ -368,32 +368,33 @@ export class ReviewCoverage {
     };
   }
 
-  observe(read: ReviewRead, sessionId: string, response: Row | undefined): void {
-    if (sessionId !== this.sessionId || read.generation !== this.generation || !response) return;
+  observe(read: ReviewRead, sessionId: string, response: Row | undefined): boolean {
+    if (sessionId !== this.sessionId || read.generation !== this.generation || !response) return false;
     const snapshot = record(response.snapshot);
-    if (response.repo !== read.repo || snapshot?.drift !== false || snapshot.verified_commit !== read.ref.toLowerCase()) return;
-    if (snapshot.repo !== undefined && snapshot.repo !== read.repo) return;
-    if (response.ref !== undefined && response.ref !== read.ref && response.ref !== read.ref.toLowerCase()) return;
+    if (response.repo !== read.repo || snapshot?.drift !== false || snapshot.verified_commit !== read.ref.toLowerCase()) return false;
+    if (snapshot.repo !== undefined && snapshot.repo !== read.repo) return false;
+    if (response.ref !== undefined && response.ref !== read.ref && response.ref !== read.ref.toLowerCase()) return false;
     const files = response.files;
-    if (!Array.isArray(files) || files.length > read.requests.length) return;
+    if (!Array.isArray(files) || files.length > read.requests.length) return false;
 
     // Each response row corresponds to an attempted input path. A page can end
     // inside the last visible row, or before the first unvisited sibling.
     const next = record(response.next);
-    if (response.next !== undefined && !next) return;
+    if (response.next !== undefined && !next) return false;
     if (next) {
       const { path_index: index, start_line: start } = next;
-      if (typeof index !== "number" || (index !== files.length - 1 && index !== files.length)) return;
+      if (typeof index !== "number" || (index !== files.length - 1 && index !== files.length)) return false;
       const request = read.requests[index];
-      if (!request || !line(start) || start < request.start || start > request.end) return;
+      if (!request || !line(start) || start < request.start || start > request.end) return false;
       if (index === files.length) {
-        if (start !== request.start) return;
+        if (start !== request.start) return false;
       } else {
         const previous = record(files[index]);
-        if (!line(previous?.end_line) || start !== previous.end_line + 1) return;
+        if (!line(previous?.end_line) || start !== previous.end_line + 1) return false;
       }
-    } else if (files.length !== read.requests.length) return;
+    } else if (files.length !== read.requests.length) return false;
 
+    let accepted = false;
     for (let index = 0; index < files.length; index++) {
       const requested = read.requests[index]!;
       const file = record(files[index]);
@@ -405,8 +406,10 @@ export class ReviewCoverage {
       if (end < requested.end && next?.path_index !== index && file.total_lines !== end) continue;
       const content = file.content === undefined && end === requested.start ? "" : file.content;
       if (typeof content !== "string" || content.split("\n").length !== end - requested.start + 1) continue;
-      if (!this.add(this.key(read.repo, read.ref, requested.path), { start: requested.start, end })) return;
+      if (!this.add(this.key(read.repo, read.ref, requested.path), { start: requested.start, end })) return accepted;
+      accepted = true;
     }
+    return accepted;
   }
 
   prepareEvidence(

@@ -1,3 +1,4 @@
+import { ReviewCoverage } from "../src/review-coverage.js";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -4305,7 +4306,7 @@ test("review_context(view=hunks) seeds verified coverage and soft turn-budget nu
   let sawBudgetNotice = false;
   for (let i = 1; i <= 12; i++) {
     const req = await h.callRead({ path: `pkg/f${i}.go`, start_line: 1, end_line: 20 });
-    const res = h.result(req, coverageResponse(coverageFile(1, 20, `pkg/f${i}.go`)));
+    const res = h.result(req, { ...coverageResponse(coverageFile(1, 20, `pkg/f${i}.go`)), ref: evidenceHeadSHA, snapshot: { repo: "org/repo", verified_commit: evidenceHeadSHA, drift: false } });
     if (i < 12) {
       assert.equal(res, undefined, `unexpected notice on read ${i}`);
     } else {
@@ -4316,4 +4317,21 @@ test("review_context(view=hunks) seeds verified coverage and soft turn-budget nu
     }
   }
   assert.equal(sawBudgetNotice, true);
+});
+
+test("ReviewCoverage.observe returns false on drifted, malformed, or unavailable responses without advancing read budget", () => {
+  const cov = new ReviewCoverage();
+  const sid = "sess-neg";
+  const gen = cov.enterSession(sid);
+  const ref = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const req = { repo: "org/repo", ref, requests: [{ path: "pkg/a.go", start: 1, end: 2 }], omitted: [], maxBytes: 16384, defaultedMaxBytes: false, generation: gen };
+  assert.equal(cov.observe(req, sid, undefined), false);
+  assert.equal(cov.observe(req, sid, { repo: "org/repo", snapshot: { drift: true, verified_commit: ref }, files: [] }), false);
+  assert.equal(cov.observe(req, sid, { repo: "org/repo", snapshot: { drift: false, verified_commit: ref }, files: [{ path: "pkg/a.go", status: "unavailable" }] }), false);
+  const ok = cov.observe(req, sid, {
+    repo: "org/repo",
+    snapshot: { drift: false, verified_commit: ref },
+    files: [{ path: "pkg/a.go", status: "indexed", start_line: 1, end_line: 2, total_lines: 2, content: "a\nb" }],
+  });
+  assert.equal(ok, true);
 });

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 
@@ -51,6 +52,20 @@ func isReviewTestPath(path string) bool {
 		strings.HasSuffix(lower, ".spec.js") ||
 		strings.HasPrefix(lower, "test_") ||
 		strings.Contains(lower, "/test_")
+}
+
+func isCanonicalExactSourcePath(p string) bool {
+	if p == "" || strings.TrimSpace(p) != p {
+		return false
+	}
+	if strings.ContainsRune(p, 0) || strings.ContainsRune(p, '\\') || strings.HasPrefix(p, "/") {
+		return false
+	}
+	clean := path.Clean(p)
+	if clean != p || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return false
+	}
+	return true
 }
 
 func buildReviewHunkWindows(changed []search.ChangedFileSummary) []reviewHunkWindow {
@@ -182,50 +197,81 @@ func (s *Server) buildReviewHunksPage(
 
 	batchEnd := min(total, start+search.MaxFileContextBatch)
 	slice := windows[start:batchEnd]
-	reqs := make([]search.FileContextRequest, len(slice))
+	validReqs := make([]search.FileContextRequest, 0, len(slice))
+	reqIdxBySlice := make([]int, len(slice))
 	for i, w := range slice {
-		reqs[i] = search.FileContextRequest{
+		if !isCanonicalExactSourcePath(w.Path) {
+			reqIdxBySlice[i] = -1
+			continue
+		}
+		reqIdxBySlice[i] = len(validReqs)
+		validReqs = append(validReqs, search.FileContextRequest{
 			Path:        w.Path,
 			StartLine:   w.StartLine,
 			EndLine:     w.EndLine,
 			ExactSource: true,
+		})
+	}
+	var batch search.BatchFileContextResponse
+	if len(validReqs) > 0 {
+		var err error
+		batch, err = fetchExactSourceBatch(ctx, target.Engine, params.Ref, validReqs)
+		if err != nil {
+			return errToolResult("review_context: hunks fetch failed: " + err.Error())
 		}
 	}
-	batch, err := fetchExactSourceBatch(ctx, target.Engine, params.Ref, reqs)
-	if err != nil {
-		return errToolResult("review_context: hunks fetch failed: " + err.Error())
-	}
 
-	files := make([]reviewEvidenceFile, 0, len(batch.Files))
+	files := make([]reviewEvidenceFile, 0, len(slice))
 	var lastGood toolCallResult
-	for i, item := range batch.Files {
-		w := slice[i]
+	for i, w := range slice {
 		var ef reviewEvidenceFile
-		if item.Status == "indexed" && item.Error == "" && verifyExactSourceItem(reqs[i], item) {
-			ef = reviewEvidenceFile{
-				Path:       item.Path,
-				Ref:        res.Snapshot.VerifiedCommit,
-				StartLine:  item.StartLine,
-				EndLine:    item.EndLine,
-				TotalLines: item.TotalLines,
-				Content:    item.Content,
-				Status:     "indexed",
-			}
-		} else {
-			reason := item.Error
-			if reason == "" {
-				reason = item.SkipReason
-			}
-			if reason == "" {
-				reason = "source unavailable"
-			}
+		reqIdx := reqIdxBySlice[i]
+		if reqIdx < 0 {
 			ef = reviewEvidenceFile{
 				Path:      w.Path,
 				Ref:       res.Snapshot.VerifiedCommit,
 				StartLine: w.StartLine,
 				EndLine:   w.EndLine,
 				Status:    "unavailable",
-				Reason:    reason,
+				Reason:    "unsupported exact-source path",
+			}
+		} else if reqIdx < len(batch.Files) {
+			item := batch.Files[reqIdx]
+			if item.Status == "indexed" && item.Error == "" && verifyExactSourceItem(validReqs[reqIdx], item) {
+				ef = reviewEvidenceFile{
+					Path:       item.Path,
+					Ref:        res.Snapshot.VerifiedCommit,
+					StartLine:  item.StartLine,
+					EndLine:    item.EndLine,
+					TotalLines: item.TotalLines,
+					Content:    item.Content,
+					Status:     "indexed",
+				}
+			} else {
+				reason := item.Error
+				if reason == "" {
+					reason = item.SkipReason
+				}
+				if reason == "" {
+					reason = "source unavailable"
+				}
+				ef = reviewEvidenceFile{
+					Path:      w.Path,
+					Ref:       res.Snapshot.VerifiedCommit,
+					StartLine: w.StartLine,
+					EndLine:   w.EndLine,
+					Status:    "unavailable",
+					Reason:    reason,
+				}
+			}
+		} else {
+			ef = reviewEvidenceFile{
+				Path:      w.Path,
+				Ref:       res.Snapshot.VerifiedCommit,
+				StartLine: w.StartLine,
+				EndLine:   w.EndLine,
+				Status:    "unavailable",
+				Reason:    "source unavailable",
 			}
 		}
 
