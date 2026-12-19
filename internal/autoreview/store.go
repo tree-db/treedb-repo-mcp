@@ -45,15 +45,20 @@ var (
 
 // ReviewFinding captures one grounded review finding persisted in ReviewRecord.
 type ReviewFinding struct {
-	Path       string `json:"path"`
-	Line       int    `json:"line,omitempty"`
-	EndLine    int    `json:"end_line,omitempty"`
-	Severity   string `json:"severity,omitempty"`
-	Category   string `json:"category,omitempty"`
-	Title      string `json:"title,omitempty"`
-	Body       string `json:"body"`
-	Suggestion string `json:"suggestion,omitempty"`
-	InDiffHunk bool   `json:"in_diff_hunk,omitempty"`
+	Path        string           `json:"path"`
+	Line        int              `json:"line,omitempty"`
+	EndLine     int              `json:"end_line,omitempty"`
+	Severity    string           `json:"severity,omitempty"`
+	Category    string           `json:"category,omitempty"`
+	Title       string           `json:"title,omitempty"`
+	Body        string           `json:"body"`
+	Suggestion  string           `json:"suggestion,omitempty"`
+	InDiffHunk  bool             `json:"in_diff_hunk,omitempty"`
+	FindingKind string           `json:"finding_kind,omitempty"`
+	Epistemic   string           `json:"epistemic,omitempty"`
+	BlastRadius string           `json:"blast_radius,omitempty"`
+	Evidence    []EvidenceRef    `json:"evidence,omitempty"`
+	TestSpec    *MissingTestSpec `json:"test_spec,omitempty"`
 }
 
 // ReviewRecord is one idempotent PR auto-review execution record persisted in
@@ -1285,6 +1290,46 @@ func decodeReviewFindingJSON(data []byte, out *ReviewFinding) error {
 			out.Suggestion, err = jsoncodec.String(val, dt, &scratch)
 		case "in_diff_hunk":
 			out.InDiffHunk, err = jsoncodec.Bool(val, dt)
+		case "finding_kind":
+			out.FindingKind, err = jsoncodec.String(val, dt, &scratch)
+		case "epistemic":
+			out.Epistemic, err = jsoncodec.String(val, dt, &scratch)
+		case "blast_radius":
+			out.BlastRadius, err = jsoncodec.String(val, dt, &scratch)
+		case "evidence":
+			if dt == jsonparser.Null {
+				out.Evidence = nil
+			} else if dt == jsonparser.Array {
+				var refs []EvidenceRef
+				err = jsoncodec.DecodeArray(val, func(elem []byte, elemType jsonparser.ValueType) error {
+					if elemType != jsonparser.Object {
+						return fmt.Errorf("expected evidence object, got %s", elemType)
+					}
+					var ref EvidenceRef
+					if rErr := decodeEvidenceRefJSON(elem, &ref); rErr != nil {
+						return rErr
+					}
+					refs = append(refs, ref)
+					return nil
+				})
+				if err == nil {
+					out.Evidence = refs
+				}
+			} else {
+				err = fmt.Errorf("expected evidence array, got %s", dt)
+			}
+		case "test_spec":
+			if dt == jsonparser.Null {
+				out.TestSpec = nil
+			} else if dt == jsonparser.Object {
+				var spec MissingTestSpec
+				err = decodeMissingTestSpecJSON(val, &spec)
+				if err == nil {
+					out.TestSpec = normalizeMissingTestSpec(&spec)
+				}
+			} else {
+				err = fmt.Errorf("expected test_spec object, got %s", dt)
+			}
 		}
 		return err
 	})

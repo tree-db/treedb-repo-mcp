@@ -633,38 +633,45 @@ func truncateUTF8(b []byte) []byte {
 	return b
 }
 
-// VerifyFindingCitations verifies every finding's (path, line) against actual
-// blob files at headSHA via `git cat-file blob <headSHA>:<path>`.
+// VerifyFindingCitations verifies every finding's (path, line) and any
+// Schema v2 evidence[] hops against actual blob files at headSHA via
+// `git cat-file blob <headSHA>:<path>`.
 // Findings referencing non-existent/non-blob paths or out-of-range lines are dropped.
+// Invalid evidence[] hops on retained findings are stripped.
 // When hunks is non-nil, InDiffHunk is populated from hunks.
 func VerifyFindingCitations(ctx context.Context, repoDir, headSHA string, findings []ReviewFinding, hunks map[string][]DiffHunk) ([]ReviewFinding, int, error) {
+	verified, dropped, _, err := VerifyFindingCitationsWithNotes(ctx, repoDir, headSHA, findings, hunks)
+	return verified, dropped, err
+}
+
+// VerifyFindingCitationsWithNotes verifies every finding's primary citation
+// and Schema v2 evidence[] hops against headSHA, returning retained findings,
+// dropped finding count, and diagnostic notes for stripped evidence hops.
+func VerifyFindingCitationsWithNotes(ctx context.Context, repoDir, headSHA string, findings []ReviewFinding, hunks map[string][]DiffHunk) ([]ReviewFinding, int, []string, error) {
 	repoDir = strings.TrimSpace(repoDir)
 	if repoDir == "" || strings.HasPrefix(repoDir, "-") {
-		return nil, 0, fmt.Errorf("autoreview: invalid repoDir %q", repoDir)
+		return nil, 0, nil, fmt.Errorf("autoreview: invalid repoDir %q", repoDir)
 	}
 	headNorm, err := normalizeCommitSHA("head_sha", headSHA)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	if len(findings) == 0 {
-		return nil, 0, nil
+		return nil, 0, nil, nil
 	}
 
 	lineCounts := make(map[string]int, len(findings))
-	verified := make([]ReviewFinding, 0, len(findings))
-	dropped := 0
-
-	for _, f := range findings {
-		cleanPath, ok := validateCitedPath(f.Path)
-		if !ok || f.Line <= 0 {
-			dropped++
-			continue
+	var lookupErr error
+	lookupLineCount := func(cleanPath string) (int, bool) {
+		if lookupErr != nil {
+			return 0, false
 		}
 		lines, cached := lineCounts[cleanPath]
 		if !cached {
 			lc, exists, lcErr := gitBlobLineCount(ctx, repoDir, headNorm, cleanPath)
 			if lcErr != nil {
-				return nil, dropped, lcErr
+				lookupErr = lcErr
+				return 0, false
 			}
 			if !exists {
 				lines = -1
@@ -673,7 +680,27 @@ func VerifyFindingCitations(ctx context.Context, repoDir, headSHA string, findin
 			}
 			lineCounts[cleanPath] = lines
 		}
-		if lines <= 0 || f.Line > lines {
+		if lines <= 0 {
+			return 0, false
+		}
+		return lines, true
+	}
+
+	verified := make([]ReviewFinding, 0, len(findings))
+	var notes []string
+	dropped := 0
+
+	for _, f := range findings {
+		cleanPath, ok := validateCitedPath(f.Path)
+		if !ok || f.Line <= 0 {
+			dropped++
+			continue
+		}
+		lines, exists := lookupLineCount(cleanPath)
+		if lookupErr != nil {
+			return nil, dropped, notes, lookupErr
+		}
+		if !exists || f.Line > lines {
 			dropped++
 			continue
 		}
@@ -691,12 +718,20 @@ func VerifyFindingCitations(ctx context.Context, repoDir, headSHA string, findin
 				f.EndLine = lines
 			}
 		}
+		if len(f.Evidence) > 0 {
+			grounded, evNotes := GroundEvidenceRefs(f.Evidence, lookupLineCount)
+			if lookupErr != nil {
+				return nil, dropped, notes, lookupErr
+			}
+			f.Evidence = grounded
+			notes = append(notes, evNotes...)
+		}
 		if hunks != nil {
 			f.InDiffHunk = IsLineInDiffHunk(hunks, f.Path, f.Line)
 		}
 		verified = append(verified, f)
 	}
-	return verified, dropped, nil
+	return verified, dropped, notes, nil
 }
 
 // gitBlobLineCount streams `git cat-file blob <headSHA>:<path>` and counts lines.
