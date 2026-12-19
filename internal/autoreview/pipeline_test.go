@@ -264,10 +264,10 @@ func TestMultiPassRunner_Pass1AndPass2Flow(t *testing.T) {
 		}
 	}
 
-	// Pass 2 must keep trusted StaticAnalysis OUTSIDE <untrusted_pr_content> and <pass1_decomposition>,
-	// and include the 5-point rubric.
+	// Pass 2 must keep StaticAnalysis (wrapped in <untrusted_static_analysis>) OUTSIDE
+	// <untrusted_pr_content> and <pass1_decomposition>, and include the 5-point rubric.
 	p2 := prompts[2]
-	saIdx := strings.Index(p2, "Static Analysis Pre-Pass (Trusted Tool Output)")
+	saIdx := strings.Index(p2, "Static Analysis Pre-Pass Output (UNTRUSTED TOOL DATA")
 	saMsgIdx := strings.Index(p2, "lostcancel")
 	p1OpenIdx := strings.Index(p2, "\n<pass1_decomposition>\n")
 	untrustedOpenIdx := strings.Index(p2, "\n<untrusted_pr_content>\n")
@@ -275,7 +275,7 @@ func TestMultiPassRunner_Pass1AndPass2Flow(t *testing.T) {
 		t.Fatalf("pass 2 prompt missing expected sections: sa=%d saMsg=%d p1=%d untrusted=%d", saIdx, saMsgIdx, p1OpenIdx, untrustedOpenIdx)
 	}
 	if !(saIdx < p1OpenIdx && saMsgIdx < p1OpenIdx && p1OpenIdx < untrustedOpenIdx) {
-		t.Fatalf("trusted StaticAnalysis must appear strictly outside <pass1_decomposition> and <untrusted_pr_content>: sa=%d saMsg=%d p1=%d untrusted=%d", saIdx, saMsgIdx, p1OpenIdx, untrustedOpenIdx)
+		t.Fatalf("StaticAnalysis must appear strictly outside <pass1_decomposition> and <untrusted_pr_content>: sa=%d saMsg=%d p1=%d untrusted=%d", saIdx, saMsgIdx, p1OpenIdx, untrustedOpenIdx)
 	}
 	for _, needle := range []string{
 		"Failure containment",
