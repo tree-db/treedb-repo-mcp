@@ -3335,3 +3335,41 @@ func UseAssignRhsSingleLineClosureShadow(p *provider.Client) {
 		}
 	}
 }
+
+func TestFleetImpactDirtyGoModUsesVerifiedCommit(t *testing.T) {
+	tmp := t.TempDir()
+
+	repoProvider := filepath.Join(tmp, "provider")
+	if err := os.MkdirAll(repoProvider, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, repoProvider, "init", "-b", "main")
+	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/committed\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "pkg/api.go", "package pkg\n\nfunc Hello(a int) int { return a }\n")
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "base")
+	baseSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	fleetWriteFile(t, repoProvider, "pkg/api.go", "package pkg\n\nfunc Hello(a, b int) int { return a + b }\n")
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "change signature")
+	headSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	stProvider := fleetOpenAndSync(t, repoProvider)
+
+	// Dirty go.mod in the working tree while HEAD remains at headSHA.
+	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/dirty\n\ngo 1.24\n")
+
+	selfTarget := &RepoTarget{Name: "snissn/provider", Store: stProvider}
+	selfTarget.Engine = search.NewEngine(stProvider)
+	prov := buildFleetProviderIdentity(
+		context.Background(),
+		selfTarget,
+		"snissn/provider",
+		[]fleetTargetSymbol{{name: "Hello", path: "pkg/api.go", changeKind: "modified"}},
+		&search.ReviewSnapshot{BaseCommit: baseSHA, VerifiedCommit: headSHA},
+	)
+	if got := prov.pkgImportPath["pkg"]; got != "example.com/committed/pkg" {
+		t.Fatalf("pkgImportPath[pkg] = %q, want %q (must read verified commit when go.mod is dirty)", got, "example.com/committed/pkg")
+	}
+}
