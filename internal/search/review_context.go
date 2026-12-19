@@ -167,6 +167,7 @@ type ReviewContextResponse struct {
 	Impact            *ReviewImpact            `json:"impact,omitempty"`
 	TestCoverage      *ReviewTestCoverage      `json:"test_coverage,omitempty"`
 	CIGates           *store.CITopologySummary `json:"ci_gates,omitempty"`
+	MissingCoChanges  []store.CoChangeHint     `json:"missing_cochanges,omitempty"`
 	Evidence          *ReviewEvidence          `json:"evidence,omitempty"`
 	PotentialClones   []SemanticCloneHint      `json:"potential_clones,omitempty"`
 	Memories          []ReviewMemorySummary    `json:"memories,omitempty"`
@@ -788,6 +789,17 @@ func (e *Engine) reviewContextWithOverlay(
 		return ReviewContextResponse{}, err
 	}
 	resp.Impact = impact
+	if len(changedFilesSet) > 0 && e.store != nil {
+		changedList := make([]string, 0, len(changedFilesSet))
+		for p := range changedFilesSet {
+			changedList = append(changedList, p)
+		}
+		if candidates, hErr := e.store.QueryMissingCoChangesCandidates(changedList, store.DefaultCoChangeMinCount, store.DefaultCoChangeMinProb); hErr == nil && len(candidates) > 0 {
+			if hints, fErr := filterCoChangeHintsAtCommit(ctx, repoDir, subdirPrefix, headSHA, candidates, store.DefaultCoChangeLimit); fErr == nil && len(hints) > 0 {
+				resp.MissingCoChanges = hints
+			}
+		}
+	}
 	if len(notes) > 0 {
 		resp.Notes = append(resp.Notes, notes...)
 	}
@@ -1600,6 +1612,78 @@ func gitRepoSubdirPrefixScrubbed(ctx context.Context, repoDir string) (string, e
 		p += "/"
 	}
 	return p, nil
+}
+
+func filterCoChangeHintsAtCommit(
+	ctx context.Context,
+	repoDir, subdirPrefix, commitSHA string,
+	candidates []store.CoChangeHint,
+	limit int,
+) ([]store.CoChangeHint, error) {
+	if len(candidates) == 0 || limit <= 0 {
+		return nil, nil
+	}
+	const chunkSize = 64
+	out := make([]store.CoChangeHint, 0, min(limit, len(candidates)))
+	for start := 0; start < len(candidates) && len(out) < limit; start += chunkSize {
+		end := start + chunkSize
+		if end > len(candidates) {
+			end = len(candidates)
+		}
+		chunk := candidates[start:end]
+		args := make([]string, 0, len(chunk)+6)
+		args = append(args, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", commitSHA, "--")
+		for _, h := range chunk {
+			if subdirPrefix != "" {
+				args = append(args, subdirPrefix+h.File)
+			} else {
+				args = append(args, h.File)
+			}
+		}
+		rawOut, err := gitRunStdoutScrubbed(ctx, repoDir, nil, args...)
+		if err != nil {
+			return nil, err
+		}
+		exists := make(map[string]struct{}, len(chunk))
+		for _, tok := range bytes.Split(rawOut, []byte{0}) {
+			if len(tok) == 0 {
+				continue
+			}
+			entry := string(tok)
+			tabIdx := strings.IndexByte(entry, '\t')
+			if tabIdx < 0 {
+				continue
+			}
+			fields := strings.Fields(entry[:tabIdx])
+			if len(fields) < 3 {
+				continue
+			}
+			mode, objType := fields[0], fields[1]
+			if objType != "blob" || !isRegularGitMode(mode) {
+				continue
+			}
+			p := filepath.ToSlash(entry[tabIdx+1:])
+			if subdirPrefix != "" {
+				if !strings.HasPrefix(p, subdirPrefix) {
+					continue
+				}
+				p = strings.TrimPrefix(p, subdirPrefix)
+			}
+			exists[p] = struct{}{}
+		}
+		for _, h := range chunk {
+			if _, ok := exists[h.File]; ok {
+				out = append(out, h)
+				if len(out) >= limit {
+					break
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 func gitBatchCheckBlobSizesScrubbed(ctx context.Context, repoDir string, oids []string) (map[string]int64, error) {
