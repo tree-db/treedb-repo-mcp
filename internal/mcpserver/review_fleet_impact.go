@@ -27,6 +27,8 @@ const (
 	maxFleetImpactWorkers  = 8
 	fleetImpactTimeout     = 45 * time.Millisecond
 	maxConsumerGoFileBytes = 512 << 10 // 512 KiB per consumer Go file parsed for receiver resolution
+	maxConsumerPkgEntries  = 256       // max directory entries scanned per consumer Go package
+	maxConsumerPkgFiles    = 64        // max sibling Go files parsed per consumer Go package
 )
 
 // FleetCallerHit describes one downstream call site in a sibling registered repo
@@ -283,6 +285,7 @@ func computeFleetImpact(
 					}
 				}
 				consumerFiles := make(map[string]*parsedGoConsumerFile)
+				consumerPkgs := make(map[goPkgCacheKey]*parsedGoConsumerPkg)
 				for _, sym := range symbols {
 					if qCtx.Err() != nil {
 						sr.note = fleetSkipNote(t.Name, qCtx.Err())
@@ -298,7 +301,7 @@ func computeFleetImpact(
 						break
 					}
 					for _, edge := range resp.Callers {
-						match := classifyFleetEdge(qCtx, edge, prov, sym, consumerRoot, consumerFiles)
+						match := classifyFleetEdge(qCtx, edge, prov, sym, consumerRoot, consumerFiles, consumerPkgs)
 						if match == fleetEdgeNoMatch {
 							continue
 						}
@@ -468,13 +471,191 @@ type parsedGoConsumerImport struct {
 }
 
 type parsedGoConsumerFile struct {
-	fset        *token.FileSet
-	file        *ast.File
-	imports     []parsedGoConsumerImport
-	importNames map[string]struct{} // all non-blank, non-dot local import identifiers
-	localTypes  map[string]struct{}
-	structFlds  map[string]map[string]ast.Expr // struct type name -> field name -> type expr
-	pkgVars     []goVarDeclEntry
+	fset            *token.FileSet
+	file            *ast.File
+	pkgName         string
+	imports         []parsedGoConsumerImport
+	importNames     map[string]struct{} // all non-blank, non-dot local import identifiers
+	localTypes      map[string]struct{}
+	localValueDecls map[string]struct{}            // top-level non-method func, type, var, const names
+	structFlds      map[string]map[string]ast.Expr // struct type name -> field name -> type expr
+	pkgVars         []goVarDeclEntry
+}
+
+type parsedGoPkgField struct {
+	typ  ast.Expr
+	file *parsedGoConsumerFile
+}
+
+type parsedGoPkgVar struct {
+	entry goVarDeclEntry
+	file  *parsedGoConsumerFile
+}
+
+type goPkgCacheKey struct {
+	dir          string
+	pkg          string
+	includeTests bool
+}
+
+type parsedGoConsumerPkg struct {
+	files           []*parsedGoConsumerFile
+	truncated       bool
+	localTypes      map[string]struct{}
+	localValueDecls map[string]struct{}
+	structFlds      map[string]map[string]parsedGoPkgField
+	pkgVars         []parsedGoPkgVar
+}
+
+func (p *parsedGoConsumerPkg) anyImportsProvider(prov fleetProviderIdentity, relDir string, sym fleetTargetSymbol) bool {
+	if p == nil {
+		return false
+	}
+	for _, sf := range p.files {
+		ln, dot := matchProviderImports(sf, prov, relDir, sym)
+		if len(ln) > 0 || dot {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *parsedGoConsumerPkg) mergeFile(cf *parsedGoConsumerFile) {
+	if cf == nil {
+		return
+	}
+	p.files = append(p.files, cf)
+	for name := range cf.localTypes {
+		p.localTypes[name] = struct{}{}
+	}
+	for name := range cf.localValueDecls {
+		p.localValueDecls[name] = struct{}{}
+	}
+	for sName, flds := range cf.structFlds {
+		dst, ok := p.structFlds[sName]
+		if !ok {
+			dst = make(map[string]parsedGoPkgField, len(flds))
+			p.structFlds[sName] = dst
+		}
+		for fName, fTyp := range flds {
+			if _, exists := dst[fName]; !exists {
+				dst[fName] = parsedGoPkgField{typ: fTyp, file: cf}
+			}
+		}
+	}
+	for _, v := range cf.pkgVars {
+		p.pkgVars = append(p.pkgVars, parsedGoPkgVar{entry: v, file: cf})
+	}
+}
+
+func loadGoConsumerPkg(
+	ctx context.Context,
+	root *os.Root,
+	relFilePath string,
+	cf *parsedGoConsumerFile,
+	consumerFiles map[string]*parsedGoConsumerFile,
+	consumerPkgs map[goPkgCacheKey]*parsedGoConsumerPkg,
+) *parsedGoConsumerPkg {
+	if cf == nil {
+		return nil
+	}
+	normFile := strings.TrimPrefix(path.Clean(strings.ReplaceAll(relFilePath, "\\", "/")), "./")
+	pkgDir := path.Dir(normFile)
+	if pkgDir == "" {
+		pkgDir = "."
+	}
+	isTestFile := strings.HasSuffix(strings.ToLower(normFile), "_test.go")
+	key := goPkgCacheKey{dir: pkgDir, pkg: cf.pkgName, includeTests: isTestFile}
+	if consumerPkgs != nil {
+		if cached, ok := consumerPkgs[key]; ok {
+			return cached
+		}
+	}
+	pkg := &parsedGoConsumerPkg{
+		localTypes:      make(map[string]struct{}),
+		localValueDecls: make(map[string]struct{}),
+		structFlds:      make(map[string]map[string]parsedGoPkgField),
+	}
+	pkg.mergeFile(cf)
+	if root == nil || cf.pkgName == "" || (ctx != nil && ctx.Err() != nil) {
+		pkg.truncated = true
+		return pkg
+	}
+	dirFile, err := root.Open(filepath.FromSlash(pkgDir))
+	if err != nil {
+		pkg.truncated = true
+		if consumerPkgs != nil {
+			consumerPkgs[key] = pkg
+		}
+		return pkg
+	}
+	defer func() { _ = dirFile.Close() }()
+
+	seenEntries := 0
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			pkg.truncated = true
+			return pkg
+		}
+		entries, rErr := dirFile.ReadDir(64)
+		for _, ent := range entries {
+			seenEntries++
+			if seenEntries > maxConsumerPkgEntries {
+				pkg.truncated = true
+				break
+			}
+			if ctx != nil && ctx.Err() != nil {
+				pkg.truncated = true
+				return pkg
+			}
+			if ent.IsDir() {
+				continue
+			}
+			name := ent.Name()
+			if !strings.HasSuffix(name, ".go") {
+				continue
+			}
+			if !isTestFile && strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			childRel := name
+			if pkgDir != "." {
+				childRel = pkgDir + "/" + name
+			}
+			if childRel == normFile {
+				continue
+			}
+			if len(pkg.files) >= maxConsumerPkgFiles {
+				pkg.truncated = true
+				break
+			}
+			sf, ok := consumerFiles[childRel]
+			if !ok {
+				sf = parseGoConsumerFile(root, childRel)
+				if consumerFiles != nil {
+					consumerFiles[childRel] = sf
+				}
+			}
+			if sf == nil {
+				pkg.truncated = true
+				continue
+			}
+			if sf.pkgName != cf.pkgName {
+				continue
+			}
+			pkg.mergeFile(sf)
+		}
+		if pkg.truncated || rErr != nil {
+			if rErr != nil && !errors.Is(rErr, io.EOF) {
+				pkg.truncated = true
+			}
+			break
+		}
+	}
+	if consumerPkgs != nil && (ctx == nil || ctx.Err() == nil) {
+		consumerPkgs[key] = pkg
+	}
+	return pkg
 }
 
 type goVarDeclEntry struct {
@@ -553,12 +734,18 @@ func parseGoConsumerFile(root *os.Root, relPath string) *parsedGoConsumerFile {
 	if file == nil {
 		return nil
 	}
+	pkgName := ""
+	if file.Name != nil {
+		pkgName = strings.TrimSpace(file.Name.Name)
+	}
 	cf := &parsedGoConsumerFile{
-		fset:        fset,
-		file:        file,
-		importNames: make(map[string]struct{}, len(file.Imports)),
-		localTypes:  make(map[string]struct{}),
-		structFlds:  make(map[string]map[string]ast.Expr),
+		fset:            fset,
+		file:            file,
+		pkgName:         pkgName,
+		importNames:     make(map[string]struct{}, len(file.Imports)),
+		localTypes:      make(map[string]struct{}),
+		localValueDecls: make(map[string]struct{}),
+		structFlds:      make(map[string]map[string]ast.Expr),
 	}
 	for _, imp := range file.Imports {
 		if imp == nil || imp.Path == nil {
@@ -586,51 +773,68 @@ func parseGoConsumerFile(root *os.Root, relPath string) *parsedGoConsumerFile {
 		}
 	}
 	for _, decl := range file.Decls {
-		gd, ok := decl.(*ast.GenDecl)
-		if !ok {
-			continue
-		}
-		switch gd.Tok {
-		case token.TYPE:
-			for _, spec := range gd.Specs {
-				ts, ok := spec.(*ast.TypeSpec)
-				if !ok || ts.Name == nil || ts.Name.Name == "" {
-					continue
-				}
-				cf.localTypes[ts.Name.Name] = struct{}{}
-				if st, ok := ts.Type.(*ast.StructType); ok && st.Fields != nil {
-					flds := make(map[string]ast.Expr, len(st.Fields.List))
-					for _, fld := range st.Fields.List {
-						for _, id := range fld.Names {
-							if id != nil && id.Name != "" && id.Name != "_" {
-								flds[id.Name] = fld.Type
-							}
-						}
-					}
-					cf.structFlds[ts.Name.Name] = flds
-				}
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Recv == nil && d.Name != nil && d.Name.Name != "" && d.Name.Name != "_" {
+				cf.localValueDecls[d.Name.Name] = struct{}{}
 			}
-		case token.VAR:
-			for _, spec := range gd.Specs {
-				vs, ok := spec.(*ast.ValueSpec)
-				if !ok {
-					continue
-				}
-				for i, id := range vs.Names {
-					if id == nil || id.Name == "" || id.Name == "_" {
+		case *ast.GenDecl:
+			switch d.Tok {
+			case token.TYPE:
+				for _, spec := range d.Specs {
+					ts, ok := spec.(*ast.TypeSpec)
+					if !ok || ts.Name == nil || ts.Name.Name == "" {
 						continue
 					}
-					var val ast.Expr
-					if len(vs.Values) == len(vs.Names) {
-						val = vs.Values[i]
-					} else if len(vs.Values) == 1 && i == 0 {
-						val = vs.Values[0]
+					cf.localTypes[ts.Name.Name] = struct{}{}
+					cf.localValueDecls[ts.Name.Name] = struct{}{}
+					if st, ok := ts.Type.(*ast.StructType); ok && st.Fields != nil {
+						flds := make(map[string]ast.Expr, len(st.Fields.List))
+						for _, fld := range st.Fields.List {
+							for _, id := range fld.Names {
+								if id != nil && id.Name != "" && id.Name != "_" {
+									flds[id.Name] = fld.Type
+								}
+							}
+						}
+						cf.structFlds[ts.Name.Name] = flds
 					}
-					cf.pkgVars = append(cf.pkgVars, goVarDeclEntry{
-						name: id.Name,
-						typ:  vs.Type,
-						val:  val,
-					})
+				}
+			case token.CONST:
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for _, id := range vs.Names {
+						if id != nil && id.Name != "" && id.Name != "_" {
+							cf.localValueDecls[id.Name] = struct{}{}
+						}
+					}
+				}
+			case token.VAR:
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, id := range vs.Names {
+						if id == nil || id.Name == "" || id.Name == "_" {
+							continue
+						}
+						cf.localValueDecls[id.Name] = struct{}{}
+						var val ast.Expr
+						if len(vs.Values) == len(vs.Names) {
+							val = vs.Values[i]
+						} else if len(vs.Values) == 1 && i == 0 {
+							val = vs.Values[0]
+						}
+						cf.pkgVars = append(cf.pkgVars, goVarDeclEntry{
+							name: id.Name,
+							typ:  vs.Type,
+							val:  val,
+						})
+					}
 				}
 			}
 		}
@@ -664,8 +868,11 @@ func isAllDigits(s string) bool {
 	return true
 }
 
-func matchProviderImports(cf *parsedGoConsumerFile, prov fleetProviderIdentity, relDir string, sym fleetTargetSymbol) (localNames map[string]struct{}, hasDotImport bool) {
+func matchProviderImportPath(impPath string, prov fleetProviderIdentity, relDir string) bool {
 	expectedImp := prov.expectedImportPath(relDir)
+	if expectedImp != "" {
+		return impPath == expectedImp
+	}
 	declaredPkg := prov.declaredPkg[relDir]
 	dirBase := ""
 	if d := path.Base(relDir); d != "" && d != "." && d != "/" {
@@ -679,29 +886,33 @@ func matchProviderImports(cf *parsedGoConsumerFile, prov fleetProviderIdentity, 
 			repoStripped = s
 		}
 	}
+	def := goImportDefaultName(impPath)
+	if def == "" {
+		return false
+	}
+	if declaredPkg != "" && strings.EqualFold(def, declaredPkg) {
+		return true
+	}
+	if dirBase != "" && strings.EqualFold(def, dirBase) {
+		return true
+	}
+	if repoBase != "" && strings.EqualFold(def, repoBase) {
+		return true
+	}
+	if repoStripped != "" && strings.EqualFold(def, repoStripped) {
+		return true
+	}
+	return false
+}
+
+func matchProviderImports(cf *parsedGoConsumerFile, prov fleetProviderIdentity, relDir string, sym fleetTargetSymbol) (localNames map[string]struct{}, hasDotImport bool) {
+	declaredPkg := prov.declaredPkg[relDir]
 
 	for _, imp := range cf.imports {
 		if imp.alias == "_" {
 			continue
 		}
-		matched := false
-		if expectedImp != "" {
-			matched = imp.path == expectedImp
-		} else {
-			def := goImportDefaultName(imp.path)
-			if def != "" {
-				if declaredPkg != "" && strings.EqualFold(def, declaredPkg) {
-					matched = true
-				} else if dirBase != "" && strings.EqualFold(def, dirBase) {
-					matched = true
-				} else if repoBase != "" && strings.EqualFold(def, repoBase) {
-					matched = true
-				} else if repoStripped != "" && strings.EqualFold(def, repoStripped) {
-					matched = true
-				}
-			}
-		}
-		if !matched {
+		if !matchProviderImportPath(imp.path, prov, relDir) {
 			continue
 		}
 		if imp.alias == "." {
@@ -725,6 +936,140 @@ func matchProviderImports(cf *parsedGoConsumerFile, prov fleetProviderIdentity, 
 	return localNames, hasDotImport
 }
 
+func hasOtherDotImport(cf *parsedGoConsumerFile, prov fleetProviderIdentity, relDir string) bool {
+	for _, imp := range cf.imports {
+		if imp.alias != "." {
+			continue
+		}
+		if !matchProviderImportPath(imp.path, prov, relDir) {
+			return true
+		}
+	}
+	return false
+}
+
+func findEnclosingGoFunc(cf *parsedGoConsumerFile, edge search.CodeGraphEdgeHit) *ast.FuncDecl {
+	var enclosing *ast.FuncDecl
+	for _, decl := range cf.file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		start := cf.fset.PositionFor(fn.Pos(), false).Line
+		end := cf.fset.PositionFor(fn.End(), false).Line
+		if edge.Line >= start && edge.Line <= end {
+			return fn
+		}
+		if enclosing == nil && edge.CallerName != "" && fn.Name != nil && fn.Name.Name == edge.CallerName {
+			enclosing = fn
+		}
+	}
+	return enclosing
+}
+
+func fieldListContainsIdent(fl *ast.FieldList, name string) bool {
+	if fl == nil {
+		return false
+	}
+	for _, fld := range fl.List {
+		for _, id := range fld.Names {
+			if id != nil && id.Name == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isGoLocalSymbolShadowed(cf *parsedGoConsumerFile, pkg *parsedGoConsumerPkg, edge search.CodeGraphEdgeHit, name string) bool {
+	if _, ok := cf.localValueDecls[name]; ok {
+		return true
+	}
+	if pkg != nil {
+		if _, ok := pkg.localValueDecls[name]; ok {
+			return true
+		}
+	}
+	enclosing := findEnclosingGoFunc(cf, edge)
+	if enclosing == nil {
+		return false
+	}
+	if fieldListContainsIdent(enclosing.Recv, name) ||
+		fieldListContainsIdent(enclosing.Type.Params, name) ||
+		fieldListContainsIdent(enclosing.Type.Results, name) {
+		return true
+	}
+	shadowed := false
+	ast.Inspect(enclosing.Body, func(n ast.Node) bool {
+		if n == nil || shadowed {
+			return false
+		}
+		startLine := cf.fset.PositionFor(n.Pos(), false).Line
+		if edge.Line > 0 && startLine > edge.Line {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.BlockStmt:
+			endLine := cf.fset.PositionFor(n.End(), false).Line
+			if edge.Line > 0 && endLine < edge.Line {
+				return false
+			}
+		case *ast.FuncLit:
+			endLine := cf.fset.PositionFor(s.End(), false).Line
+			if edge.Line >= startLine && edge.Line <= endLine {
+				if fieldListContainsIdent(s.Type.Params, name) || fieldListContainsIdent(s.Type.Results, name) {
+					shadowed = true
+					return false
+				}
+				return true
+			}
+			return false
+		case *ast.AssignStmt:
+			if s.Tok == token.DEFINE {
+				for _, l := range s.Lhs {
+					if id, ok := l.(*ast.Ident); ok && id != nil && id.Name == name {
+						shadowed = true
+						return false
+					}
+				}
+			}
+		case *ast.DeclStmt:
+			gd, ok := s.Decl.(*ast.GenDecl)
+			if !ok {
+				return true
+			}
+			switch gd.Tok {
+			case token.VAR, token.CONST:
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for _, id := range vs.Names {
+						if id != nil && id.Name == name {
+							shadowed = true
+							return false
+						}
+					}
+				}
+			case token.TYPE:
+				for _, spec := range gd.Specs {
+					ts, ok := spec.(*ast.TypeSpec)
+					if !ok || ts.Name == nil {
+						continue
+					}
+					if ts.Name.Name == name {
+						shadowed = true
+						return false
+					}
+				}
+			}
+		}
+		return true
+	})
+	return shadowed
+}
+
 func classifyFleetEdge(
 	ctx context.Context,
 	edge search.CodeGraphEdgeHit,
@@ -732,28 +1077,72 @@ func classifyFleetEdge(
 	sym fleetTargetSymbol,
 	consumerRoot *os.Root,
 	consumerFiles map[string]*parsedGoConsumerFile,
+	consumerPkgs map[goPkgCacheKey]*parsedGoConsumerPkg,
 ) fleetEdgeMatch {
 	q := strings.TrimSpace(edge.CalleeQualifiedName)
 	if q == "" {
 		return fleetEdgeNoMatch
 	}
 	var prefix string
+	qualified := false
 	if idx := strings.Index(q, "::"); idx > 0 {
 		prefix = q[:idx]
+		qualified = true
 	} else if idx := strings.IndexByte(q, '.'); idx > 0 {
 		prefix = q[:idx]
-	} else {
-		// Reject bare unqualified name collisions (e.g. local Close()).
-		return fleetEdgeNoMatch
-	}
-	prefix = strings.TrimSpace(prefix)
-	if prefix == "" {
-		return fleetEdgeNoMatch
+		qualified = true
 	}
 
 	relDir := path.Dir(strings.TrimPrefix(strings.ReplaceAll(sym.path, "\\", "/"), "./"))
 	declaredPkg := prov.declaredPkg[relDir]
 	isGo := strings.EqualFold(edge.Lang, "go") || strings.HasSuffix(strings.ToLower(edge.Path), ".go")
+
+	recvType := ""
+	if dot := strings.IndexByte(sym.query, '.'); dot > 0 {
+		recvType = strings.TrimSpace(sym.query[:dot])
+	}
+	isMethod := strings.EqualFold(sym.kind, "method") || recvType != ""
+
+	if !qualified {
+		// Unqualified bare call: only accept Go calls resolved via an exact dot import
+		// of the provider package without local or package-level shadowing.
+		if !isGo || isMethod || consumerRoot == nil || (ctx != nil && ctx.Err() != nil) {
+			return fleetEdgeNoMatch
+		}
+		targetName := strings.TrimSpace(sym.name)
+		if targetName == "" {
+			targetName = strings.TrimSpace(sym.query)
+		}
+		if targetName != "" && q != targetName {
+			return fleetEdgeNoMatch
+		}
+		cf, cached := consumerFiles[edge.Path]
+		if !cached {
+			cf = parseGoConsumerFile(consumerRoot, edge.Path)
+			consumerFiles[edge.Path] = cf
+		}
+		if cf == nil {
+			return fleetEdgeNoMatch
+		}
+		_, hasDotImport := matchProviderImports(cf, prov, relDir, sym)
+		if !hasDotImport {
+			return fleetEdgeNoMatch
+		}
+		pkg := loadGoConsumerPkg(ctx, consumerRoot, edge.Path, cf, consumerFiles, consumerPkgs)
+		if isGoLocalSymbolShadowed(cf, pkg, edge, q) {
+			return fleetEdgeNoMatch
+		}
+		if hasOtherDotImport(cf, prov, relDir) {
+			return fleetEdgeUnresolvedReceiver
+		}
+		return fleetEdgeVerified
+	}
+
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" {
+		return fleetEdgeNoMatch
+	}
+
 	if !isGo || consumerRoot == nil || (ctx != nil && ctx.Err() != nil) {
 		if fleetEdgeMatchesProvider(q, prov.selfRepo, declaredPkg, sym) {
 			return fleetEdgeVerified
@@ -775,18 +1164,29 @@ func classifyFleetEdge(
 
 	localNames, hasDotImport := matchProviderImports(cf, prov, relDir, sym)
 	if len(localNames) == 0 && !hasDotImport {
-		// Consumer file does not import the provider package.
-		return fleetEdgeNoMatch
+		if !isMethod {
+			// Package-level qualified function call requires a file-local import.
+			return fleetEdgeNoMatch
+		}
+		// Method receivers may be typed via structs/vars declared in sibling files
+		// of the same Go package without this file importing the provider directly.
+		pkg := loadGoConsumerPkg(ctx, consumerRoot, edge.Path, cf, consumerFiles, consumerPkgs)
+		if !pkg.anyImportsProvider(prov, relDir, sym) && !pkg.truncated {
+			return fleetEdgeNoMatch
+		}
+		switch resolveGoReceiverOriginWithPkg(cf, pkg, prov, relDir, sym, edge, prefix, localNames, hasDotImport, recvType) {
+		case receiverOriginProvider:
+			return fleetEdgeVerified
+		case receiverOriginOther:
+			return fleetEdgeNoMatch
+		default:
+			return fleetEdgeUnresolvedReceiver
+		}
 	}
 	if _, ok := localNames[prefix]; ok {
 		return fleetEdgeVerified
 	}
 
-	recvType := ""
-	if dot := strings.IndexByte(sym.query, '.'); dot > 0 {
-		recvType = strings.TrimSpace(sym.query[:dot])
-	}
-	isMethod := strings.EqualFold(sym.kind, "method") || recvType != ""
 	if !isMethod {
 		return fleetEdgeNoMatch
 	}
@@ -798,25 +1198,33 @@ func classifyFleetEdge(
 		return fleetEdgeUnresolvedReceiver
 	}
 
-	switch resolveGoReceiverOrigin(cf, edge, prefix, localNames, hasDotImport, recvType) {
+	switch resolveGoReceiverOriginWithPkg(cf, nil, prov, relDir, sym, edge, prefix, localNames, hasDotImport, recvType) {
 	case receiverOriginProvider:
 		return fleetEdgeVerified
 	case receiverOriginOther:
 		return fleetEdgeNoMatch
 	default:
+		// If file-local resolution was inconclusive, retry with sibling package declarations.
+		pkg := loadGoConsumerPkg(ctx, consumerRoot, edge.Path, cf, consumerFiles, consumerPkgs)
+		if pkg != nil && len(pkg.files) > 1 {
+			switch resolveGoReceiverOriginWithPkg(cf, pkg, prov, relDir, sym, edge, prefix, localNames, hasDotImport, recvType) {
+			case receiverOriginProvider:
+				return fleetEdgeVerified
+			case receiverOriginOther:
+				return fleetEdgeNoMatch
+			}
+		}
 		return fleetEdgeUnresolvedReceiver
 	}
 }
 
-func resolveGoReceiverOrigin(
-	cf *parsedGoConsumerFile,
-	edge search.CodeGraphEdgeHit,
-	prefix string,
-	localNames map[string]struct{},
-	hasDotImport bool,
-	recvType string,
-) receiverOrigin {
-	bindings := make(map[string]receiverOrigin)
+type fileImportCtx struct {
+	localNames     map[string]struct{}
+	allImportNames map[string]struct{}
+	hasDotImport   bool
+}
+
+func buildFileImportCtx(cf *parsedGoConsumerFile, localNames map[string]struct{}, hasDotImport bool) fileImportCtx {
 	allImportNames := cf.importNames
 	// Ensure provider aliases are always recognized as import names even if declaredPkg differed from path.Base.
 	if len(localNames) > 0 {
@@ -828,14 +1236,96 @@ func resolveGoReceiverOrigin(
 			allImportNames[k] = struct{}{}
 		}
 	}
+	return fileImportCtx{
+		localNames:     localNames,
+		allImportNames: allImportNames,
+		hasDotImport:   hasDotImport,
+	}
+}
 
+func resolveGoReceiverOriginWithPkg(
+	cf *parsedGoConsumerFile,
+	pkg *parsedGoConsumerPkg,
+	prov fleetProviderIdentity,
+	relDir string,
+	sym fleetTargetSymbol,
+	edge search.CodeGraphEdgeHit,
+	prefix string,
+	localNames map[string]struct{},
+	hasDotImport bool,
+	recvType string,
+) receiverOrigin {
+	bindings := make(map[string]receiverOrigin)
+	fileCtxs := map[*parsedGoConsumerFile]fileImportCtx{
+		cf: buildFileImportCtx(cf, localNames, hasDotImport),
+	}
+	getFileCtx := func(f *parsedGoConsumerFile) fileImportCtx {
+		if fctx, ok := fileCtxs[f]; ok {
+			return fctx
+		}
+		ln, dot := matchProviderImports(f, prov, relDir, sym)
+		fctx := buildFileImportCtx(f, ln, dot)
+		fileCtxs[f] = fctx
+		return fctx
+	}
+	localTypes := cf.localTypes
+	if pkg != nil {
+		localTypes = pkg.localTypes
+	}
+
+	evalTypeIn := func(expr ast.Expr, f *parsedGoConsumerFile) receiverOrigin {
+		fctx := getFileCtx(f)
+		return classifyGoTypeExpr(expr, fctx.localNames, fctx.allImportNames, fctx.hasDotImport, recvType, localTypes)
+	}
 	evalType := func(expr ast.Expr) receiverOrigin {
-		return classifyGoTypeExpr(expr, localNames, allImportNames, hasDotImport, recvType, cf.localTypes)
+		return evalTypeIn(expr, cf)
 	}
-	evalExpr := func(expr ast.Expr, recvIdent, recvStructName string) receiverOrigin {
-		return classifyGoValueExpr(expr, bindings, localNames, allImportNames, hasDotImport, recvType, cf.localTypes, recvIdent, recvStructName, cf.structFlds)
+	evalStructField := func(structName, fieldName string) receiverOrigin {
+		if pkg != nil {
+			if flds, ok := pkg.structFlds[structName]; ok {
+				if pf, ok := flds[fieldName]; ok {
+					return evalTypeIn(pf.typ, pf.file)
+				}
+			}
+		} else if flds, ok := cf.structFlds[structName]; ok {
+			if fType, ok := flds[fieldName]; ok {
+				return evalType(fType)
+			}
+		}
+		return receiverOriginUnknown
+	}
+	hasStruct := func(structName string) bool {
+		if pkg != nil {
+			_, ok := pkg.structFlds[structName]
+			return ok
+		}
+		_, ok := cf.structFlds[structName]
+		return ok
 	}
 
+	cfCtx := fileCtxs[cf]
+	evalExpr := func(expr ast.Expr, recvIdent, recvStructName string) receiverOrigin {
+		return classifyGoValueExpr(expr, bindings, cfCtx.localNames, cfCtx.allImportNames, cfCtx.hasDotImport, recvType, localTypes, recvIdent, recvStructName, cf.structFlds, evalStructField)
+	}
+
+	if pkg != nil {
+		for _, pv := range pkg.pkgVars {
+			if pv.file == cf {
+				continue
+			}
+			pfCtx := getFileCtx(pv.file)
+			var o receiverOrigin
+			if pv.entry.typ != nil {
+				o = evalTypeIn(pv.entry.typ, pv.file)
+			}
+			if o == receiverOriginUnknown && pv.entry.val != nil {
+				o = classifyGoValueExpr(pv.entry.val, bindings, pfCtx.localNames, pfCtx.allImportNames, pfCtx.hasDotImport, recvType, localTypes, "", "", pv.file.structFlds, evalStructField)
+			}
+			if o != receiverOriginUnknown {
+				bindings[pv.entry.name] = o
+			}
+		}
+	}
 	for _, v := range cf.pkgVars {
 		var o receiverOrigin
 		if v.typ != nil {
@@ -849,22 +1339,7 @@ func resolveGoReceiverOrigin(
 		}
 	}
 
-	var enclosing *ast.FuncDecl
-	for _, decl := range cf.file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Body == nil {
-			continue
-		}
-		start := cf.fset.PositionFor(fn.Pos(), false).Line
-		end := cf.fset.PositionFor(fn.End(), false).Line
-		if edge.Line >= start && edge.Line <= end {
-			enclosing = fn
-			break
-		}
-		if enclosing == nil && edge.CallerName != "" && fn.Name != nil && fn.Name.Name == edge.CallerName {
-			enclosing = fn
-		}
-	}
+	enclosing := findEnclosingGoFunc(cf, edge)
 	if enclosing == nil {
 		if o, ok := bindings[prefix]; ok {
 			return o
@@ -882,10 +1357,8 @@ func resolveGoReceiverOrigin(
 				bindings[recvIdent] = o
 			}
 		}
-		if rt := unwrapGoTypeIdent(fld.Type); rt != "" {
-			if _, ok := cf.structFlds[rt]; ok {
-				recvStructName = rt
-			}
+		if rt := unwrapGoTypeIdent(fld.Type); rt != "" && hasStruct(rt) {
+			recvStructName = rt
 		}
 	}
 
@@ -1006,11 +1479,7 @@ func resolveGoReceiverOrigin(
 			}
 			if inner, ok := sel.X.(*ast.SelectorExpr); ok && inner.Sel != nil && inner.Sel.Name == prefix {
 				if id, ok := inner.X.(*ast.Ident); ok && id.Name == recvIdent {
-					if flds, ok := cf.structFlds[recvStructName]; ok {
-						if fType, ok := flds[prefix]; ok {
-							foundField = evalType(fType)
-						}
-					}
+					foundField = evalStructField(recvStructName, prefix)
 				}
 			}
 			return false
@@ -1111,6 +1580,7 @@ func classifyGoValueExpr(
 	localTypes map[string]struct{},
 	recvIdent, recvStructName string,
 	structFlds map[string]map[string]ast.Expr,
+	evalStructField func(structName, fieldName string) receiverOrigin,
 ) receiverOrigin {
 	for expr != nil {
 		switch e := expr.(type) {
@@ -1151,6 +1621,9 @@ func classifyGoValueExpr(
 		case *ast.SelectorExpr:
 			if id, ok := e.X.(*ast.Ident); ok && id != nil && e.Sel != nil {
 				if recvIdent != "" && recvStructName != "" && id.Name == recvIdent {
+					if evalStructField != nil {
+						return evalStructField(recvStructName, e.Sel.Name)
+					}
 					if flds, ok := structFlds[recvStructName]; ok {
 						if fType, ok := flds[e.Sel.Name]; ok {
 							return classifyGoTypeExpr(fType, localNames, allImportNames, hasDotImport, recvType, localTypes)

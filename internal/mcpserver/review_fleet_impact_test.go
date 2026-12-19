@@ -571,3 +571,198 @@ func UseWrongModule(client *provider.Client) error {
 		}
 	}
 }
+
+func TestHandleReviewContext_FleetImpactCrossFileAndDotImport(t *testing.T) {
+	tmp := t.TempDir()
+
+	repoProvider := filepath.Join(tmp, "provider")
+	if err := os.MkdirAll(repoProvider, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, repoProvider, "init", "-b", "main")
+	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/provider\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "api.go", `package provider
+
+type Client struct{}
+
+func (c *Client) Close() error { return nil }
+
+func FormatQuote(amount int) string { return "" }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "base")
+	baseSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	fleetWriteFile(t, repoProvider, "api.go", `package provider
+
+import "context"
+
+type Client struct{}
+
+func (c *Client) Close(ctx context.Context) error { return nil }
+
+func FormatQuote(amount int, currency string) string { return currency }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "change public api")
+	headSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	repoConsumer := filepath.Join(tmp, "consumer")
+	if err := os.MkdirAll(repoConsumer, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetWriteFile(t, repoConsumer, "go.mod", "module example.com/consumer\n\ngo 1.24\n")
+
+	// (a) Cross-file struct field receiver: types.go imports provider, service.go does not.
+	fleetWriteFile(t, repoConsumer, "pkgcross/types.go", `package pkgcross
+
+import "example.com/provider"
+
+type Service struct {
+	client *provider.Client
+}
+`)
+	fleetWriteFile(t, repoConsumer, "pkgcross/service.go", `package pkgcross
+
+func (s *Service) Stop() error {
+	return s.client.Close()
+}
+`)
+
+	// (b) Dot-imported unqualified call FormatQuote() plus local shadowing & ambiguity cases.
+	fleetWriteFile(t, repoConsumer, "pkgdot/use_dot.go", `package pkgdot
+
+import . "example.com/provider"
+
+func UseDot() string {
+	return FormatQuote(10)
+}
+`)
+	fleetWriteFile(t, repoConsumer, "pkgdot/use_dot_shadow.go", `package pkgdot
+
+import . "example.com/provider"
+
+func UseDotShadowLocal() string {
+	FormatQuote := func(int) string { return "" }
+	return FormatQuote(10)
+}
+`)
+	fleetWriteFile(t, repoConsumer, "pkgdotlocal/local.go", `package pkgdotlocal
+
+func FormatQuote(int) string { return "" }
+`)
+	fleetWriteFile(t, repoConsumer, "pkgdotlocal/use_dot.go", `package pkgdotlocal
+
+import . "example.com/provider"
+
+func UseDotPkgShadowed() string {
+	return FormatQuote(10)
+}
+`)
+	fleetWriteFile(t, repoConsumer, "pkgdotambig/use_dot_ambig.go", `package pkgdotambig
+
+import (
+	. "example.com/other"
+	. "example.com/provider"
+)
+
+func UseDotAmbig() string {
+	return FormatQuote(10)
+}
+`)
+
+	// (c) Unrelated package where NO file in the package directory imports provider.
+	fleetWriteFile(t, repoConsumer, "pkgunrelated/types.go", `package pkgunrelated
+
+import "example.com/other"
+
+type UnrelatedService struct {
+	client *other.Client
+}
+`)
+	fleetWriteFile(t, repoConsumer, "pkgunrelated/service.go", `package pkgunrelated
+
+func (s *UnrelatedService) Stop() error {
+	return s.client.Close()
+}
+`)
+
+	stProvider := fleetOpenAndSync(t, repoProvider)
+	stConsumer := fleetOpenAndSync(t, repoConsumer)
+
+	multiSrv, err := NewMulti([]RepoTarget{
+		{Name: "snissn/provider", Store: stProvider},
+		{Name: "snissn/consumer", Store: stConsumer},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+
+	txt, isErr := callToolJSON(t, multiSrv, "review_context", map[string]any{
+		"repo":     "snissn/provider",
+		"base_ref": baseSHA,
+		"ref":      headSHA,
+	})
+	if isErr {
+		t.Fatalf("review_context failed: %s", txt)
+	}
+
+	var got struct {
+		FleetImpact *FleetImpactSummary `json:"fleet_impact"`
+	}
+	if err := json.Unmarshal([]byte(txt), &got); err != nil {
+		t.Fatalf("unmarshal: %v\nraw=%s", err, txt)
+	}
+	if got.FleetImpact == nil {
+		t.Fatalf("expected fleet_impact, got: %s", txt)
+	}
+
+	byCaller := make(map[string]FleetCallerHit, len(got.FleetImpact.Hits))
+	for _, h := range got.FleetImpact.Hits {
+		byCaller[h.Path+":"+h.CallerName] = h
+	}
+
+	// (a) Cross-file struct field receiver must be verified.
+	cross, ok := byCaller["pkgcross/service.go:Stop"]
+	if !ok {
+		t.Fatalf("missing cross-file method caller pkgcross/service.go:Stop; got hits=%+v", got.FleetImpact.Hits)
+	}
+	if cross.UnresolvedReceiver {
+		t.Fatalf("expected pkgcross/service.go:Stop to be verified (unresolved_receiver=false), got %+v", cross)
+	}
+	if cross.TargetSymbol != "Client.Close" || !cross.TargetSigChanged {
+		t.Fatalf("unexpected metadata for pkgcross/service.go:Stop: %+v", cross)
+	}
+
+	// (b) Dot-imported unqualified FormatQuote() must be verified.
+	dotHit, ok := byCaller["pkgdot/use_dot.go:UseDot"]
+	if !ok {
+		t.Fatalf("missing dot-import caller pkgdot/use_dot.go:UseDot; got hits=%+v", got.FleetImpact.Hits)
+	}
+	if dotHit.UnresolvedReceiver {
+		t.Fatalf("expected pkgdot/use_dot.go:UseDot to be verified (unresolved_receiver=false), got %+v", dotHit)
+	}
+	if dotHit.TargetSymbol != "FormatQuote" || !dotHit.TargetSigChanged {
+		t.Fatalf("unexpected metadata for pkgdot/use_dot.go:UseDot: %+v", dotHit)
+	}
+
+	// Ambiguous multiple dot imports should be retained as unresolved_receiver=true.
+	ambigHit, ok := byCaller["pkgdotambig/use_dot_ambig.go:UseDotAmbig"]
+	if !ok {
+		t.Fatalf("missing ambiguous dot-import caller pkgdotambig/use_dot_ambig.go:UseDotAmbig; got hits=%+v", got.FleetImpact.Hits)
+	}
+	if !ambigHit.UnresolvedReceiver {
+		t.Fatalf("expected pkgdotambig/use_dot_ambig.go:UseDotAmbig to have unresolved_receiver=true, got %+v", ambigHit)
+	}
+
+	// Shadowed dot-import calls and unrelated package without provider import must be rejected.
+	for _, forbidden := range []string{
+		"pkgdot/use_dot_shadow.go:UseDotShadowLocal",
+		"pkgdotlocal/use_dot.go:UseDotPkgShadowed",
+		"pkgunrelated/service.go:Stop",
+	} {
+		if h, ok := byCaller[forbidden]; ok {
+			t.Fatalf("unexpected caller %s leaked into fleet_impact hits: %+v", forbidden, h)
+		}
+	}
+}
