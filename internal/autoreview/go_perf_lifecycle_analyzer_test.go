@@ -2150,3 +2150,271 @@ func VarDeclSemAcquireDeferReleaseSafe(ctx context.Context, sem Sem) error {
 	}
 	expectNone("VarDeclSemAcquireDeferReleaseSafe", "")
 }
+
+func TestGoPerfLifecycleAnalyzer_CodexRound7Findings(t *testing.T) {
+	const src = `package p
+
+import (
+	"os"
+	"sync"
+)
+
+// 1. PRRT_kwDOV7_xSs7Gdrdt: replace cap state with sole surviving branch state.
+func IfThenExitsElseInvalidatesCapWarns(n, m int, b bool) []byte {
+	if n > 1024 {
+		return nil
+	}
+	if b {
+		return nil
+	} else {
+		n = m
+	}
+	return make([]byte, n)
+}
+
+func IfElseExitsThenInvalidatesCapWarns(n, m int, b bool) []byte {
+	if n > 1024 {
+		return nil
+	}
+	if b {
+		n = m
+	} else {
+		return nil
+	}
+	return make([]byte, n)
+}
+
+func IfNoElseThenExitsPreservesGuardSafe(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, n)
+}
+
+func IfThenExitsElsePreservesCapSafe(n int, b bool) []byte {
+	if n > 1024 {
+		return nil
+	}
+	if b {
+		return nil
+	} else {
+		_ = n
+	}
+	return make([]byte, n)
+}
+
+// 2. PRRT_kwDOV7_xSs7Gdrdw: keep resource acquisitions distinct across shadowed bindings.
+func ShadowedFileInnerDeferCloseLeaksOuter() {
+	f, _ := os.Open("a")
+	{
+		f, _ := os.Open("b")
+		defer f.Close()
+	}
+	_ = f
+}
+
+func ShadowedVarFileInnerDeferCloseLeaksOuter() {
+	f, _ := os.Open("a")
+	{
+		var f, _ = os.Open("b")
+		defer f.Close()
+	}
+	_ = f
+}
+
+func ShadowedFileBothClosedSafe() {
+	f, _ := os.Open("a")
+	{
+		f, _ := os.Open("b")
+		defer f.Close()
+	}
+	f.Close()
+}
+
+func ShadowedFileInnerLeaksInnerEvenIfOuterClosed() {
+	f, _ := os.Open("a")
+	{
+		f, _ := os.Open("b")
+		_ = f
+	}
+	f.Close()
+}
+
+func ShadowedFileIfInitErrCheckLeaksOuter() error {
+	f, _ := os.Open("a")
+	if f, err := os.Open("b"); err != nil {
+		return err
+	} else {
+		defer f.Close()
+	}
+	_ = f
+	return nil
+}
+
+func ShadowedFileInnerReturnTransfersOnlyInner() *os.File {
+	f, _ := os.Open("a")
+	{
+		f, _ := os.Open("b")
+		return f
+	}
+}
+
+func ShadowedFileInnerDeferredClosureCloseLeaksOuter() {
+	f, _ := os.Open("a")
+	{
+		f, _ := os.Open("b")
+		defer func() { f.Close() }()
+	}
+	_ = f
+}
+
+func ShadowedFileClosureShadowsOuterLeaksOuter() {
+	f, _ := os.Open("a")
+	defer func() {
+		f, _ := os.Open("b")
+		f.Close()
+	}()
+	_ = f
+}
+
+func ShadowedMutexInnerUnlockLeaksOuter() {
+	var mu sync.Mutex
+	mu.Lock()
+	{
+		var mu sync.Mutex
+		mu.Lock()
+		mu.Unlock()
+	}
+}
+
+// 3. PRRT_kwDOV7_xSs7Gdrdz: inspect evaluated switch-case expressions.
+func SwitchCaseExprUnboundedAllocWarns(n int) {
+	switch {
+	case len(make([]byte, n)) > 0:
+	}
+}
+
+func SwitchCaseExprBlockingWhileLockedWarns(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	switch {
+	case <-ch > 0:
+	}
+}
+
+func SwitchCaseExprMultipleClausesWarns(n, x int) {
+	switch x {
+	case 1:
+	case len(make([]byte, n)):
+	}
+}
+
+func SwitchCaseExprCappedAllocSafe(n int) {
+	if n > 1024 {
+		return
+	}
+	switch {
+	case len(make([]byte, n)) > 0:
+	}
+}
+`
+	dir := t.TempDir()
+	full := filepath.Join(dir, "codex_r7.go")
+	if err := os.WriteFile(full, []byte(src), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	spans := collectChangedFuncSpans(dir, []string{"codex_r7.go"}, nil, true)
+	diags := analyzeGoResourceLifecycle(spans, nil)
+
+	lineOf := func(substr string) int {
+		t.Helper()
+		for i, ln := range strings.Split(src, "\n") {
+			if strings.Contains(ln, substr) {
+				return i + 1
+			}
+		}
+		t.Fatalf("substring %q not found in fixture", substr)
+		return 0
+	}
+
+	diagsInFunc := func(funcName, nextFuncName string) []StaticDiagnostic {
+		start := lineOf("func " + funcName)
+		end := 1 << 30
+		if nextFuncName != "" {
+			end = lineOf("func " + nextFuncName)
+		}
+		var out []StaticDiagnostic
+		for _, d := range diags {
+			if d.Line >= start && d.Line < end {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+
+	expectRule := func(funcName, nextFuncName, rule string, wantCount int) {
+		t.Helper()
+		got := diagsInFunc(funcName, nextFuncName)
+		count := 0
+		for _, d := range got {
+			if d.Rule == rule {
+				count++
+			}
+		}
+		if count != wantCount || len(got) != wantCount {
+			t.Errorf("%s: want %d %q diagnostic(s) and 0 others, got: %+v", funcName, wantCount, rule, got)
+		}
+	}
+
+	expectNone := func(funcName, nextFuncName string) {
+		t.Helper()
+		if got := diagsInFunc(funcName, nextFuncName); len(got) != 0 {
+			t.Errorf("%s: expected 0 diagnostics, got: %+v", funcName, got)
+		}
+	}
+
+	expectLeakContains := func(funcName, nextFuncName, wantSubstr string) {
+		t.Helper()
+		got := diagsInFunc(funcName, nextFuncName)
+		if len(got) != 1 || got[0].Rule != "resource-leak-early-return" || !strings.Contains(got[0].Message, wantSubstr) {
+			t.Errorf("%s: want 1 resource-leak-early-return containing %q, got: %+v", funcName, wantSubstr, got)
+		}
+	}
+
+	// 1. Sole surviving branch replaces cap state.
+	expectRule("IfThenExitsElseInvalidatesCapWarns", "IfElseExitsThenInvalidatesCapWarns", "unbounded-alloc-from-input", 1)
+	expectRule("IfElseExitsThenInvalidatesCapWarns", "IfNoElseThenExitsPreservesGuardSafe", "unbounded-alloc-from-input", 1)
+	expectNone("IfNoElseThenExitsPreservesGuardSafe", "IfThenExitsElsePreservesCapSafe")
+	expectNone("IfThenExitsElsePreservesCapSafe", "ShadowedFileInnerDeferCloseLeaksOuter")
+
+	// 2. Shadowed resource bindings remain distinct.
+	expectLeakContains("ShadowedFileInnerDeferCloseLeaksOuter", "ShadowedVarFileInnerDeferCloseLeaksOuter", fmt.Sprintf("acquired at line %d on \"f\"", lineOf("func ShadowedFileInnerDeferCloseLeaksOuter")+1))
+	expectLeakContains("ShadowedVarFileInnerDeferCloseLeaksOuter", "ShadowedFileBothClosedSafe", fmt.Sprintf("acquired at line %d on \"f\"", lineOf("func ShadowedVarFileInnerDeferCloseLeaksOuter")+1))
+	expectNone("ShadowedFileBothClosedSafe", "ShadowedFileInnerLeaksInnerEvenIfOuterClosed")
+	expectLeakContains("ShadowedFileInnerLeaksInnerEvenIfOuterClosed", "ShadowedFileIfInitErrCheckLeaksOuter", fmt.Sprintf("acquired at line %d on \"f\"", lineOf("func ShadowedFileInnerLeaksInnerEvenIfOuterClosed")+3))
+	expectLeakContains("ShadowedFileIfInitErrCheckLeaksOuter", "ShadowedFileInnerReturnTransfersOnlyInner", fmt.Sprintf("acquired at line %d on \"f\"", lineOf("func ShadowedFileIfInitErrCheckLeaksOuter")+1))
+	expectLeakContains("ShadowedFileInnerReturnTransfersOnlyInner", "ShadowedFileInnerDeferredClosureCloseLeaksOuter", fmt.Sprintf("acquired at line %d on \"f\"", lineOf("func ShadowedFileInnerReturnTransfersOnlyInner")+1))
+	expectLeakContains("ShadowedFileInnerDeferredClosureCloseLeaksOuter", "ShadowedFileClosureShadowsOuterLeaksOuter", fmt.Sprintf("acquired at line %d on \"f\"", lineOf("func ShadowedFileInnerDeferredClosureCloseLeaksOuter")+1))
+	expectLeakContains("ShadowedFileClosureShadowsOuterLeaksOuter", "ShadowedMutexInnerUnlockLeaksOuter", fmt.Sprintf("acquired at line %d on \"f\"", lineOf("func ShadowedFileClosureShadowsOuterLeaksOuter")+1))
+	muDiags := diagsInFunc("ShadowedMutexInnerUnlockLeaksOuter", "SwitchCaseExprUnboundedAllocWarns")
+	wantOuterMuLeak := fmt.Sprintf("acquired at line %d on \"mu\"", lineOf("func ShadowedMutexInnerUnlockLeaksOuter")+2)
+	sawOuterMuLeak, sawNestedLock := false, false
+	for _, d := range muDiags {
+		if d.Rule == "resource-leak-early-return" && strings.Contains(d.Message, wantOuterMuLeak) {
+			sawOuterMuLeak = true
+		} else if d.Rule == "blocking-op-while-locked" {
+			sawNestedLock = true
+		} else {
+			t.Errorf("ShadowedMutexInnerUnlockLeaksOuter: unexpected diagnostic: %+v", d)
+		}
+	}
+	if !sawOuterMuLeak || !sawNestedLock {
+		t.Errorf("ShadowedMutexInnerUnlockLeaksOuter: want outer mu leak (%q) and nested lock warning, got: %+v", wantOuterMuLeak, muDiags)
+	}
+
+	// 3. Evaluated switch-case expressions are inspected.
+	expectRule("SwitchCaseExprUnboundedAllocWarns", "SwitchCaseExprBlockingWhileLockedWarns", "unbounded-alloc-from-input", 1)
+	expectRule("SwitchCaseExprBlockingWhileLockedWarns", "SwitchCaseExprMultipleClausesWarns", "blocking-op-while-locked", 1)
+	expectRule("SwitchCaseExprMultipleClausesWarns", "SwitchCaseExprCappedAllocSafe", "unbounded-alloc-from-input", 1)
+	expectNone("SwitchCaseExprCappedAllocSafe", "")
+}
