@@ -31,7 +31,6 @@ const (
 	maxFleetImpactSymbols     = 10
 	maxFleetImpactHits        = 25
 	maxFleetImpactWorkers     = 8
-	fleetImpactTimeout        = 45 * time.Millisecond
 	maxConsumerGoFileBytes    = 512 << 10 // 512 KiB per consumer Go file parsed for receiver resolution
 	maxConsumerPkgEntries     = 256       // max directory entries scanned per consumer Go package
 	maxConsumerPkgFiles       = 64        // max sibling Go files parsed per consumer Go package
@@ -39,6 +38,10 @@ const (
 	maxProviderGoModBytes     = 1 << 20   // 1 MiB cap when reading provider go.mod
 	maxProviderGitListBytes   = 256 << 10 // 256 KiB cap when listing provider package files from git
 )
+
+// fleetImpactTimeout bounds interactive cross-repo fan-out (<50ms SLA in
+// production); tests may override it via t.Cleanup to avoid -race CI jitter.
+var fleetImpactTimeout = 45 * time.Millisecond
 
 // FleetCallerHit describes one downstream call site in a sibling registered repo
 // that references a public API symbol changed in the reviewed repository.
@@ -3457,6 +3460,9 @@ func resolveGoCallTargetWithPkg(
 				invalidateOuterWrites(s.Post, make(map[string]bool))
 				ast.Inspect(s.Cond, walkNode)
 				return false
+			}
+			if s.Cond != nil {
+				ast.Inspect(s.Cond, walkNode)
 			}
 			if s.Post != nil && nodeHasTargetCall(s.Post) {
 				invalidateOuterWrites(s.Body, make(map[string]bool))

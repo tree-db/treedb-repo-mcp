@@ -2042,7 +2042,15 @@ func UseSwitchImportShadow(x int) {
 	}
 }
 
+func setFleetImpactTimeoutForTest(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := fleetImpactTimeout
+	fleetImpactTimeout = d
+	t.Cleanup(func() { fleetImpactTimeout = prev })
+}
+
 func TestFleetImpactNestedGoModuleResolution(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	// Provider repo with root module example.com/root and nested module example.com/client under libs/client.
@@ -2178,7 +2186,7 @@ func UseWrongNestedSub(n int) int {
 	} {
 		h, ok := byCaller[want.key]
 		if !ok {
-			t.Fatalf("missing expected verified caller %s; got hits=%+v", want.key, got.FleetImpact.Hits)
+			t.Fatalf("missing expected verified caller %s; got hits=%+v notes=%+v", want.key, got.FleetImpact.Hits, got.FleetImpact.Notes)
 		}
 		if h.UnresolvedReceiver {
 			t.Fatalf("expected %s to be verified, got %+v", want.key, h)
@@ -2813,6 +2821,7 @@ func UseMyIntPlain(m MyIntPlain) error {
 }
 
 func TestHandleReviewContext_FleetImpactDeletedNestedModule(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -3516,6 +3525,13 @@ func UseVarInitSideEffectReassign(p *provider.Client) {
 	_ = ignored
 	_ = c.Close()
 }
+
+func UseForCondSideEffectReassign(p *provider.Client, flag bool) {
+	var c io.Closer = &Local{}
+	for func() bool { c = p; return flag }() {
+		_ = c.Close()
+	}
+}
 `
 		fleetWriteFile(t, consumerRootDir, "use.go", src)
 		consumerRoot, err := os.OpenRoot(consumerRootDir)
@@ -3560,6 +3576,7 @@ func UseVarInitSideEffectReassign(p *provider.Client) {
 			{"UseVarInitClosureOuter", "return c.Close()", fleetEdgeVerified},
 			{"UseVarInitClosureShadow", "return c.Close()", fleetEdgeNoMatch},
 			{"UseVarInitSideEffectReassign", "_ = c.Close()", fleetEdgeUnresolvedReceiver},
+			{"UseForCondSideEffectReassign", "_ = c.Close()", fleetEdgeUnresolvedReceiver},
 		}
 
 		lines := strings.Split(src, "\n")
@@ -3730,6 +3747,7 @@ func DotPkgVarShadow() {
 }
 
 func TestFleetImpact_ModifiedAPIRetainsBaseIdentity(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	// Provider renames both module path (old -> new) and declared package (oldpkg -> newpkg)
