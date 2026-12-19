@@ -139,6 +139,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	if err != nil {
 		return stats, fmt.Errorf("load existing repo_files_meta: %w", err)
 	}
+	prevWorkflowSHAs := collectWorkflowSHAs(existingMeta)
 
 	present := make(map[string]struct{}, len(files))
 	seenPaths := make(map[string]struct{}, len(files))
@@ -171,6 +172,13 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 			toDelete = append(toDelete, path)
 		}
 	}
+	workflowsDeleted := false
+	for _, path := range toDelete {
+		if IsWorkflowFile(path) {
+			workflowsDeleted = true
+			break
+		}
+	}
 	if len(toDelete) > 0 {
 		deleted, err := deleteRepoFiles(st, toDelete, existingMeta)
 		if err != nil {
@@ -181,6 +189,9 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 
 	if err := syncFileList(ctx, st, repoRoot, changedPaths, allRepoFiles, existingMeta, &stats, opts); err != nil {
 		return stats, err
+	}
+	if err := syncCITopology(st, repoRoot, allRepoFiles, prevWorkflowSHAs, existingMeta, workflowsDeleted); err != nil {
+		return stats, fmt.Errorf("update ci topology: %w", err)
 	}
 
 	if useEmbeddings {
@@ -260,6 +271,10 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	if err := st.PutSyncState("repo", rec); err != nil {
 		return stats, fmt.Errorf("save repo sync state: %w", err)
 	}
+	if stats.HeadSHA != "" {
+		// Evolutionary co-change mining is fail-open on missing git history/shallow clones.
+		_, _ = MineCoChanges(ctx, st, cfg.RepoDir, CoChangeMineOptions{})
+	}
 	symbols.ReleaseIdlePools()
 	debug.FreeOSMemory()
 	return stats, nil
@@ -335,6 +350,12 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		}
 		seen[norm] = struct{}{}
 		normPaths = append(normPaths, norm)
+	}
+	for _, norm := range normPaths {
+		if IsWorkflowFile(norm) || isWorkflowAncestorDir(norm) {
+			// Promote workflow updates/deletes (including .github or .github/workflows moves) to full SyncRepo so cached CI topology stays exact.
+			return SyncRepo(ctx, st, opts)
+		}
 	}
 	ignoredSet := gitIgnoredPaths(cfg.RepoDir, normPaths)
 	var missingDirPrefixes []string
