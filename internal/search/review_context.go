@@ -705,7 +705,20 @@ func (e *Engine) reviewContextWithOverlay(
 	}
 
 	sortChangedSymbolDeltas(allChangedSymbols)
-	resp.PackageGraphDelta = diffPackageGraphDelta(basePkgEdges, headPkgEdges)
+	var siblingPkgEdges map[packageEdgeKey]string
+	if hasCandidatePackageEdgeDelta(basePkgEdges, headPkgEdges) {
+		changedPkgPaths := make(map[string]struct{}, len(entries)*2)
+		for _, ent := range entries {
+			if p := normalizeReviewPath(ent.path); p != "" {
+				changedPkgPaths[p] = struct{}{}
+			}
+			if p := normalizeReviewPath(ent.oldPath); p != "" {
+				changedPkgPaths[p] = struct{}{}
+			}
+		}
+		siblingPkgEdges = loadUnchangedSiblingPackageEdges(ctx, repoDir, subdirPrefix, baseSHA, cfg, basePkgEdges, headPkgEdges, changedPkgPaths, blobsByOID, maxBlobBytes)
+	}
+	resp.PackageGraphDelta = diffPackageGraphDelta(basePkgEdges, headPkgEdges, siblingPkgEdges)
 	if evInput != nil {
 		evInput.allChangedSymbols = allChangedSymbols
 	}
@@ -2495,9 +2508,170 @@ func recordCrossPackageEdges(
 	}
 }
 
-func diffPackageGraphDelta(baseEdges, headEdges map[packageEdgeKey]string) *PackageGraphDelta {
+func hasCandidatePackageEdgeDelta(baseEdges, headEdges map[packageEdgeKey]string) bool {
+	for k := range headEdges {
+		if _, ok := baseEdges[k]; !ok {
+			return true
+		}
+	}
+	for k := range baseEdges {
+		if _, ok := headEdges[k]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+// loadUnchangedSiblingPackageEdges inspects unchanged regular source files in
+// packages that have candidate added/removed cross-package edges so edges
+// already present (or retained) in untouched sibling files are not misreported.
+func loadUnchangedSiblingPackageEdges(
+	ctx context.Context,
+	repoDir, subdirPrefix, baseSHA string,
+	cfg config.Config,
+	baseEdges, headEdges map[packageEdgeKey]string,
+	changedPaths map[string]struct{},
+	blobsByOID map[string][]byte,
+	maxBlobBytes int64,
+) map[packageEdgeKey]string {
+	pkgSet := make(map[string]struct{})
+	for k := range headEdges {
+		if _, ok := baseEdges[k]; !ok && k.FromPkg != "" {
+			pkgSet[k.FromPkg] = struct{}{}
+		}
+	}
+	for k := range baseEdges {
+		if _, ok := headEdges[k]; !ok && k.FromPkg != "" {
+			pkgSet[k.FromPkg] = struct{}{}
+		}
+	}
+	if len(pkgSet) == 0 || baseSHA == "" || repoDir == "" {
+		return nil
+	}
+	pkgs := make([]string, 0, len(pkgSet))
+	for p := range pkgSet {
+		pkgs = append(pkgs, p)
+	}
+	sort.Strings(pkgs)
+
+	const maxSiblingsPerPkg = 200
+	type siblingRef struct {
+		path string
+		lang string
+		oid  string
+	}
+	var siblings []siblingRef
+	var missingOIDs []string
+
+	for _, pkg := range pkgs {
+		if ctx.Err() != nil {
+			return nil
+		}
+		target := subdirPrefix
+		if pkg != "." {
+			target = subdirPrefix + pkg + "/"
+		}
+		var out []byte
+		var err error
+		if target == "" {
+			out, err = gitRunStdoutScrubbed(ctx, repoDir, nil, "ls-tree", "-z", baseSHA)
+		} else {
+			out, err = gitRunStdoutScrubbed(ctx, repoDir, nil, "ls-tree", "-z", baseSHA, "--", target)
+		}
+		if err != nil || len(out) == 0 {
+			continue
+		}
+		pkgCount := 0
+		for _, rec := range bytes.Split(out, []byte{0}) {
+			if len(rec) == 0 || pkgCount >= maxSiblingsPerPkg {
+				continue
+			}
+			tab := bytes.IndexByte(rec, '\t')
+			if tab <= 0 {
+				continue
+			}
+			meta := strings.Fields(string(rec[:tab]))
+			if len(meta) < 3 || meta[1] != "blob" || !isRegularGitMode(meta[0]) || !isValidBlobOID(meta[2]) {
+				continue
+			}
+			rawPath := filepath.ToSlash(string(rec[tab+1:]))
+			if subdirPrefix != "" {
+				if !strings.HasPrefix(rawPath, subdirPrefix) {
+					continue
+				}
+				rawPath = strings.TrimPrefix(rawPath, subdirPrefix)
+			}
+			relPath := normalizeReviewPath(rawPath)
+			if relPath == "" {
+				continue
+			}
+			if _, isChanged := changedPaths[relPath]; isChanged {
+				continue
+			}
+			_, lang, include, _ := cfg.ClassifyRepoFile(relPath)
+			if !include || !symbols.SupportedLang(lang, relPath) {
+				continue
+			}
+			oid := meta[2]
+			siblings = append(siblings, siblingRef{path: relPath, lang: lang, oid: oid})
+			if _, cached := blobsByOID[oid]; !cached {
+				missingOIDs = append(missingOIDs, oid)
+			}
+			pkgCount++
+		}
+	}
+	if len(siblings) == 0 {
+		return nil
+	}
+
+	var fetched map[string][]byte
+	if len(missingOIDs) > 0 {
+		sizes, err := gitBatchCheckBlobSizesScrubbed(ctx, repoDir, missingOIDs)
+		if err != nil {
+			return nil
+		}
+		readOIDs := make([]string, 0, len(missingOIDs))
+		for _, oid := range missingOIDs {
+			if sz, ok := sizes[oid]; ok && sz > 0 && sz <= maxBlobBytes {
+				readOIDs = append(readOIDs, oid)
+			}
+		}
+		if len(readOIDs) > 0 {
+			fetched, err = gitBatchReadBlobsByOIDScrubbed(ctx, repoDir, readOIDs)
+			if err != nil {
+				return nil
+			}
+		}
+	}
+
+	siblingEdges := make(map[packageEdgeKey]string)
+	for _, s := range siblings {
+		raw, ok := blobsByOID[s.oid]
+		if !ok {
+			raw, ok = fetched[s.oid]
+		}
+		if !ok || len(raw) == 0 {
+			continue
+		}
+		_, edges, extractErr := symbols.ExtractWithEdges(s.lang, s.path, raw)
+		if extractErr != nil {
+			continue
+		}
+		calls, imports := splitExtractedEdges(edges)
+		if len(imports) == 0 {
+			continue
+		}
+		recordCrossPackageEdges(siblingEdges, s.path, s.lang, raw, imports, calls)
+	}
+	return siblingEdges
+}
+
+func diffPackageGraphDelta(baseEdges, headEdges, siblingEdges map[packageEdgeKey]string) *PackageGraphDelta {
 	var added, removed []PackageEdgeDelta
 	for k, sample := range headEdges {
+		if _, inSib := siblingEdges[k]; inSib {
+			continue
+		}
 		if _, exists := baseEdges[k]; !exists {
 			added = append(added, PackageEdgeDelta{
 				FromPkg:      k.FromPkg,
@@ -2508,6 +2682,9 @@ func diffPackageGraphDelta(baseEdges, headEdges map[packageEdgeKey]string) *Pack
 		}
 	}
 	for k, sample := range baseEdges {
+		if _, inSib := siblingEdges[k]; inSib {
+			continue
+		}
 		if _, exists := headEdges[k]; !exists {
 			removed = append(removed, PackageEdgeDelta{
 				FromPkg:      k.FromPkg,

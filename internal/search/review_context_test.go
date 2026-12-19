@@ -1164,6 +1164,15 @@ func SharedB() int {
 	return shared.Value()
 }
 `)
+	// Untouched sibling shared_c already imports & calls pkg/existing; adding it in shared_a must not be reported as added.
+	writeFile("pkg/api/shared_c.go", `package api
+
+import "example.com/demo/pkg/existing"
+
+func SharedC() int {
+	return existing.Value()
+}
+`)
 	writeFile("pkg/api/wrapper.go", `package api
 
 func WrapClient(x int) int {
@@ -1296,19 +1305,13 @@ func helper(x int) int {
 	return x + 2
 }
 `)
-	// shared_a removes shared, but shared_b still imports shared -> shared must NOT be in removed_edges.
+	// shared_a removes shared (retained in untouched shared_b) and adds existing (already in untouched shared_c).
 	writeFile("pkg/api/shared_a.go", `package api
 
+import "example.com/demo/pkg/existing"
+
 func SharedA() int {
-	return 1
-}
-`)
-	writeFile("pkg/api/shared_b.go", `package api
-
-import "example.com/demo/pkg/shared"
-
-func SharedB() int {
-	return shared.Value() + 1
+	return existing.Value()
 }
 `)
 	writeFile("pkg/api/client_test.go", `package api
@@ -1457,7 +1460,11 @@ func KeptAlias(x int) int {
 	}
 	if hasEdge(resp.PackageGraphDelta.RemovedEdges, "pkg/api", "example.com/demo/pkg/shared", "imports", "") ||
 		hasEdge(resp.PackageGraphDelta.RemovedEdges, "pkg/api", "example.com/demo/pkg/shared", "calls", "") {
-		t.Errorf("shared edge retained in shared_b.go must not appear in removed_edges: %+v", resp.PackageGraphDelta.RemovedEdges)
+		t.Errorf("shared edge retained in untouched shared_b.go must not appear in removed_edges: %+v", resp.PackageGraphDelta.RemovedEdges)
+	}
+	if hasEdge(resp.PackageGraphDelta.AddedEdges, "pkg/api", "example.com/demo/pkg/existing", "imports", "") ||
+		hasEdge(resp.PackageGraphDelta.AddedEdges, "pkg/api", "example.com/demo/pkg/existing", "calls", "") {
+		t.Errorf("existing edge already present in untouched shared_c.go must not appear in added_edges: %+v", resp.PackageGraphDelta.AddedEdges)
 	}
 	if hasEdge(resp.PackageGraphDelta.AddedEdges, "pkg/api", "example.com/demo/pkg/kept", "calls", "") ||
 		hasEdge(resp.PackageGraphDelta.RemovedEdges, "pkg/api", "example.com/demo/pkg/kept", "calls", "") {
