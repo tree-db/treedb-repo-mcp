@@ -1133,6 +1133,9 @@ func activeEntry(src Source, n int) int {
 	if !foundLegacy {
 		t.Fatalf("expected zz/engine.go legacyEntry caller to survive tight edge budget ahead of overloaded src.Get; seeds=%+v candidates=%+v", res.Evidence.Seeds, res.Evidence.Candidates)
 	}
+	if len(res.Evidence.Candidates) > 0 && res.Evidence.Candidates[0].AmbiguousMatches > 1 {
+		t.Fatalf("expected unambiguous candidates to rank ahead of overloaded generic matches; got first=%+v", res.Evidence.Candidates[0])
+	}
 }
 
 func TestPhraseSearchPunctuationOnlyReturnsEmptyWithNote(t *testing.T) {

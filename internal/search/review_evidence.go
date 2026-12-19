@@ -1716,7 +1716,7 @@ func (e *Engine) computeReviewEvidence(
 	for _, c := range candByKey {
 		ranked = append(ranked, c)
 	}
-	sortEvidenceCandidates(ranked)
+	sortEvidenceCandidates(ranked, in.changedFilesSet)
 
 	// Enrich a fixed, offset-independent prefix via bounded syntax inspection
 	// (call spans + argument expressions) so pagination never reorders, repeats,
@@ -1728,7 +1728,7 @@ func (e *Engine) computeReviewEvidence(
 		if err := e.enrichEvidenceCandidatesSyntax(ctx, cfg, repoDir, subdirPrefix, headSHA, opts, in.headBlobsByPath, ranked[:fixedEnrichCap], &ev.Work, addPartial); err != nil {
 			return nil, err
 		}
-		sortEvidenceCandidates(ranked[:fixedEnrichCap])
+		sortEvidenceCandidates(ranked[:fixedEnrichCap], in.changedFilesSet)
 	}
 
 	ev.TotalCandidates = len(ranked)
@@ -1931,11 +1931,23 @@ func mergeEvidenceCandidate(prev, cand ReviewEvidenceCandidate) ReviewEvidenceCa
 	return best
 }
 
-func sortEvidenceCandidates(cands []ReviewEvidenceCandidate) {
+func sortEvidenceCandidates(cands []ReviewEvidenceCandidate, changedFiles map[string]struct{}) {
 	sort.SliceStable(cands, func(i, j int) bool {
 		a, b := cands[i], cands[j]
 		if a.IsTest != b.IsTest {
 			return !a.IsTest
+		}
+		aAmbig := a.AmbiguousMatches > 1
+		bAmbig := b.AmbiguousMatches > 1
+		if aAmbig != bAmbig {
+			return !aAmbig
+		}
+		if len(changedFiles) > 0 {
+			_, aSeedChanged := changedFiles[a.SeedPath]
+			_, bSeedChanged := changedFiles[b.SeedPath]
+			if aSeedChanged != bSeedChanged {
+				return aSeedChanged
+			}
 		}
 		ra, rb := relationPriority(a.Relation), relationPriority(b.Relation)
 		if ra != rb {
