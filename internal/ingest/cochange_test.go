@@ -154,7 +154,8 @@ func TestStore_CoChangeRoundTrip(t *testing.T) {
 		p, _ := store.NewCoChangePair("hub.go", sib)
 		capPairs[p] = 8
 	}
-	if err := stRW.MergeCoChangeDeltas(capFiles, capPairs, wantSHA, 10); err != nil {
+	capSHA := strings.Repeat("b", 40)
+	if err := stRW.MergeCoChangeDeltas(capFiles, capPairs, capSHA, 10); err != nil {
 		t.Fatalf("MergeCoChangeDeltas cap: %v", err)
 	}
 	capped, err := stRW.QueryMissingCoChanges([]string{"hub.go"}, 3, 0.60, 50)

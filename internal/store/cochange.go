@@ -79,10 +79,11 @@ func NormalizeCoChangePath(p string) string {
 // CoChangeMeta stores the evolutionary co-change watermark and totals natively
 // inside ColSyncState.
 type CoChangeMeta struct {
-	SchemaVersion int       `json:"schema_version,omitempty"`
-	LastCommitSHA string    `json:"last_commit_sha,omitempty"`
-	CommitsMined  int       `json:"commits_mined,omitempty"`
-	UpdatedAt     time.Time `json:"updated_at,omitempty"`
+	SchemaVersion   int       `json:"schema_version,omitempty"`
+	LastCommitSHA   string    `json:"last_commit_sha,omitempty"`
+	CommitsMined    int       `json:"commits_mined,omitempty"`
+	InProgressBatch bool      `json:"in_progress_batch,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at,omitempty"`
 }
 
 // CoChangeHint describes a historically co-changed sibling file absent from the
@@ -256,6 +257,31 @@ func (s *Store) MergeCoChangeDeltas(fileCounts map[string]int, pairCounts map[Co
 	mu := s.coChangeLock()
 	mu.Lock()
 	defer mu.Unlock()
+
+	prev, _, err := s.getCoChangeMetaLocked()
+	if err != nil {
+		return err
+	}
+	if lastCommitSHA != "" && !prev.InProgressBatch && strings.EqualFold(prev.LastCommitSHA, lastCommitSHA) {
+		return nil
+	}
+	// Persist an in-progress marker before mutating file records so any partial
+	// write or crash triggers a clean rebuild instead of double-counting on retry.
+	if len(affected) > 0 {
+		inProg := prev
+		if inProg.SchemaVersion == 0 {
+			inProg.SchemaVersion = coChangeSchemaVersion
+		}
+		inProg.InProgressBatch = true
+		inProg.UpdatedAt = time.Now().UTC()
+		rawMeta, mErr := jsoncodec.Marshal(inProg)
+		if mErr != nil {
+			return fmt.Errorf("store: marshal co-change in-progress meta: %w", mErr)
+		}
+		if _, uErr := doccodec.UpsertJSON(s.SyncState, []byte(coChangeMetaKey), rawMeta); uErr != nil {
+			return fmt.Errorf("store: mark co-change batch in progress: %w", uErr)
+		}
+	}
 
 	if len(affected) > 0 {
 		sortedFiles := make([]string, 0, len(affected))
@@ -532,6 +558,8 @@ func decodeCoChangeMeta(raw []byte, meta *CoChangeMeta) error {
 			meta.LastCommitSHA, err = jsoncodec.String(val, dt, &scratch)
 		case "commits_mined":
 			meta.CommitsMined, err = jsoncodec.Int(val, dt)
+		case "in_progress_batch":
+			meta.InProgressBatch, err = jsoncodec.Bool(val, dt)
 		case "updated_at":
 			meta.UpdatedAt, err = jsoncodec.DecodeTime(val, dt)
 		}

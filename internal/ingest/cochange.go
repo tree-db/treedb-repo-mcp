@@ -75,14 +75,14 @@ func MineCoChanges(ctx context.Context, st *store.Store, repoDir string, opts Co
 	if err != nil {
 		return stats, fmt.Errorf("read co-change watermark: %w", err)
 	}
-	if hasMeta && meta.LastCommitSHA != "" && strings.EqualFold(meta.LastCommitSHA, headSHA) {
+	if hasMeta && !meta.InProgressBatch && meta.LastCommitSHA != "" && strings.EqualFold(meta.LastCommitSHA, headSHA) {
 		stats.UpToDate = true
 		return stats, nil
 	}
 
 	revRange := headSHA
-	resetBeforeMerge := false
-	if hasMeta && meta.LastCommitSHA != "" && isHexCommitSHA(meta.LastCommitSHA) {
+	resetBeforeMerge := hasMeta && meta.InProgressBatch
+	if !resetBeforeMerge && hasMeta && meta.LastCommitSHA != "" && isHexCommitSHA(meta.LastCommitSHA) {
 		if isGitAncestor(ctx, repoDir, meta.LastCommitSHA, headSHA) {
 			revRange = meta.LastCommitSHA + ".." + headSHA
 		} else {
@@ -134,6 +134,7 @@ func runCoChangeGitLog(ctx context.Context, repoDir, revRange string, maxCommits
 		"--no-renames",
 		"--no-ext-diff",
 		"--no-textconv",
+		"--relative",
 		"-n", strconv.Itoa(maxCommits),
 		"--name-only",
 		"--pretty=format:%x1e%H%x00",
