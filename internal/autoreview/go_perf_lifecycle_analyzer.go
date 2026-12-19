@@ -909,6 +909,26 @@ func cloneBoolMap(src map[string]bool) map[string]bool {
 	return dst
 }
 
+func replaceAcquireMap(dst, src map[string]*resourceAcquire) {
+	if dst == nil {
+		return
+	}
+	clear(dst)
+	for k, v := range src {
+		dst[k] = v
+	}
+}
+
+func replaceBoolMap(dst, src map[string]bool) {
+	if dst == nil {
+		return
+	}
+	clear(dst)
+	for k, v := range src {
+		dst[k] = v
+	}
+}
+
 func cloneIntMap(src map[string]int) map[string]int {
 	if len(src) == 0 {
 		return nil
@@ -1128,6 +1148,43 @@ func (lc *lifecycleChecker) captureStmtShadow(stmt ast.Stmt, capped map[string]b
 		}
 	}
 	return lc.captureVarShadow(names, capped)
+}
+
+func rangeTargetNames(s *ast.RangeStmt) []string {
+	if s == nil || s.Tok == token.ILLEGAL {
+		return nil
+	}
+	var names []string
+	for _, expr := range []ast.Expr{s.Key, s.Value} {
+		if id, ok := unwrapParens(expr).(*ast.Ident); ok && id.Name != "" && id.Name != "_" {
+			names = append(names, id.Name)
+		}
+	}
+	return names
+}
+
+func (lc *lifecycleChecker) captureRangeShadow(s *ast.RangeStmt, capped map[string]bool) map[string]varScopeSnapshot {
+	if s == nil || s.Tok != token.DEFINE {
+		return nil
+	}
+	return lc.captureVarShadow(rangeTargetNames(s), capped)
+}
+
+func (lc *lifecycleChecker) applyRangeBindings(s *ast.RangeStmt, capped map[string]bool) {
+	if s == nil || s.Tok == token.ILLEGAL {
+		return
+	}
+	for _, name := range rangeTargetNames(s) {
+		if !lc.quiet && capped != nil {
+			delete(capped, name)
+		}
+		if s.Tok == token.DEFINE {
+			if !lc.quiet {
+				delete(lc.taintedVars, name)
+			}
+			lc.bindNewVar(name)
+		}
+	}
 }
 
 func (lc *lifecycleChecker) restoreShadowCappedOnly(shadow map[string]varScopeSnapshot, capped map[string]bool) {
@@ -1662,7 +1719,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 					return curHeld, curLocked, curCapped, true, lastAssignAcq
 				}
 			}
-			loopCapped := lc.reconcileLoopEntryCapped(labels, s.Body, s.Post, curHeld, curLocked, curCapped)
+			loopCapped := lc.reconcileLoopEntryCapped(labels, s.Body, s.Post, nil, curHeld, curLocked, curCapped)
 			lc.checkExprsInStmt(s.Cond, curHeld, curLocked, loopCapped)
 			frameIdx := lc.pushBreakFrame(labels, true)
 			bodyHeld, bodyLocked, bodyCapped, bodyExits := lc.walkBlock(s.Body, curHeld, curLocked, loopCapped)
@@ -1725,9 +1782,13 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 
 		case *ast.RangeStmt:
 			lc.checkExprsInStmt(s.X, curHeld, curLocked, curCapped)
-			loopCapped := lc.reconcileLoopEntryCapped(labels, s.Body, nil, curHeld, curLocked, curCapped)
+			rangeShadow := lc.captureRangeShadow(s, curCapped)
+			retStart := len(lc.syncReturns)
+			loopCapped := lc.reconcileLoopEntryCapped(labels, s.Body, nil, s, curHeld, curLocked, curCapped)
+			bodyInitCapped := cloneBoolMap(loopCapped)
+			lc.applyRangeBindings(s, bodyInitCapped)
 			frameIdx := lc.pushBreakFrame(labels, true)
-			bodyHeld, bodyLocked, bodyCapped, bodyExits := lc.walkBlock(s.Body, curHeld, curLocked, loopCapped)
+			bodyHeld, bodyLocked, bodyCapped, bodyExits := lc.walkBlock(s.Body, curHeld, curLocked, bodyInitCapped)
 			frame := lc.popBreakFrame(frameIdx)
 
 			surviving := []branchState{
@@ -1743,6 +1804,12 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 				})
 			}
 			curHeld, curLocked, curCapped = mergeBranchStates(surviving)
+			if lc.syncIIFE && len(rangeShadow) > 0 {
+				for i := retStart; i < len(lc.syncReturns); i++ {
+					lc.restoreShadowCappedOnly(rangeShadow, lc.syncReturns[i].capped)
+				}
+			}
+			lc.restoreShadow(rangeShadow, curCapped)
 			lastAssignAcq = nil
 
 		case *ast.BranchStmt:
@@ -1789,6 +1856,7 @@ func (lc *lifecycleChecker) reconcileLoopEntryCapped(
 	labels []string,
 	body *ast.BlockStmt,
 	post ast.Stmt,
+	rangeStmt *ast.RangeStmt,
 	held map[string]*resourceAcquire,
 	locked map[string]*resourceAcquire,
 	capped map[string]bool,
@@ -1812,8 +1880,14 @@ func (lc *lifecycleChecker) reconcileLoopEntryCapped(
 			varBindingID:  cloneIntMap(lc.varBindingID),
 			suppressDiags: true,
 		}
+		iterCapped := cloneBoolMap(entryCapped)
+		var simRangeShadow map[string]varScopeSnapshot
+		if rangeStmt != nil {
+			simRangeShadow = sim.captureRangeShadow(rangeStmt, entryCapped)
+			sim.applyRangeBindings(rangeStmt, iterCapped)
+		}
 		frameIdx := sim.pushBreakFrame(labels, true)
-		bHeld, bLocked, bCapped, bExits := sim.walkBlock(body, cloneAcquireMap(held), cloneAcquireMap(locked), cloneBoolMap(entryCapped))
+		bHeld, bLocked, bCapped, bExits := sim.walkBlock(body, cloneAcquireMap(held), cloneAcquireMap(locked), iterCapped)
 		frame := sim.popBreakFrame(frameIdx)
 
 		var backEdges []branchState
@@ -1838,6 +1912,7 @@ func (lc *lifecycleChecker) reconcileLoopEntryCapped(
 			return entryCapped
 		}
 		_, _, backCapped := mergeBranchStates(backEdges)
+		sim.restoreShadow(simRangeShadow, backCapped)
 		changed := false
 		for k := range entryCapped {
 			if !backCapped[k] {
@@ -2938,6 +3013,21 @@ func (lc *lifecycleChecker) checkAllocsInNode(node ast.Node, held, locked map[st
 	ast.Inspect(node, func(n ast.Node) bool {
 		if fl, isLit := n.(*ast.FuncLit); isLit {
 			lc.analyzeFuncLit(fl)
+			return false
+		}
+		if be, isBin := n.(*ast.BinaryExpr); isBin && (be.Op == token.LAND || be.Op == token.LOR) {
+			lc.checkAllocsInNode(be.X, held, locked, capped)
+			rhsHeld := cloneAcquireMap(held)
+			rhsLocked := cloneAcquireMap(locked)
+			rhsCapped := cloneBoolMap(capped)
+			lc.checkAllocsInNode(be.Y, rhsHeld, rhsLocked, rhsCapped)
+			mergedHeld, mergedLocked, mergedCapped := mergeBranchStates([]branchState{
+				{held: held, locked: locked, capped: capped},
+				{held: rhsHeld, locked: rhsLocked, capped: rhsCapped},
+			})
+			replaceAcquireMap(held, mergedHeld)
+			replaceAcquireMap(locked, mergedLocked)
+			replaceBoolMap(capped, mergedCapped)
 			return false
 		}
 		ce, ok := n.(*ast.CallExpr)

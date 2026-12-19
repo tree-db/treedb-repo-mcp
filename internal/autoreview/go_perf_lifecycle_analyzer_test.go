@@ -3315,3 +3315,267 @@ func LoopIIFEEnlargeWarns(n int, more func() bool) {
 	expectRule("LoopChainedEnlargeWarns", "LoopIIFEEnlargeWarns", "unbounded-alloc-from-input", 1)
 	expectRule("LoopIIFEEnlargeWarns", "", "unbounded-alloc-from-input", 1)
 }
+
+func TestGoPerfLifecycleAnalyzer_CodexRound10Findings(t *testing.T) {
+	dir := t.TempDir()
+	rel := "round10.go"
+	src := `package p
+
+import (
+	"os"
+	"sync"
+)
+
+func RangeAssignValueInvalidatesCapWarns(n int, sizes []int) {
+	if n > 1024 {
+		return
+	}
+	for _, n = range sizes {
+		_ = make([]byte, n)
+	}
+}
+
+func RangeAssignKeyInvalidatesCapWarns(n int, sizes []int) {
+	if n > 1024 {
+		return
+	}
+	for n = range sizes {
+		_ = make([]byte, n)
+	}
+}
+
+func RangeAssignWithGuardSafe(n int, sizes []int) {
+	if n > 1024 {
+		return
+	}
+	for _, n = range sizes {
+		if n > 1024 {
+			continue
+		}
+		_ = make([]byte, n)
+	}
+}
+
+func RangeAssignTrailingGuardStillWarns(n int, sizes []int) {
+	if n > 1024 {
+		return
+	}
+	for _, n = range sizes {
+		_ = make([]byte, n)
+		if n > 1024 {
+			return
+		}
+	}
+}
+
+func RangeAssignBackEdgeChainedWarns(n, k int, sizes []int) {
+	if n > 1024 || k > 1024 {
+		return
+	}
+	for _, n = range sizes {
+		_ = make([]byte, k)
+		k = n
+	}
+}
+
+func RangeAssignPostLoopInvalidatedWarns(n int, sizes []int) {
+	if n > 1024 {
+		return
+	}
+	for _, n = range sizes {
+		_ = n
+	}
+	_ = make([]byte, n)
+}
+
+func RangeDefineRestoresOuterCapSafe(n int, sizes []int) {
+	if n > 1024 {
+		return
+	}
+	for _, n := range sizes {
+		_ = n
+	}
+	_ = make([]byte, n)
+}
+
+func RangeDefineDoesNotCloseOuterFileWarns(files []*os.File) {
+	f, _ := os.Open("x")
+	for _, f := range files {
+		f.Close()
+	}
+}
+
+func RangeDefineInsideIIFEReturnRestoresOuterCapSafe(n int, sizes []int, cond bool) []byte {
+	if n > 1024 {
+		return nil
+	}
+	func() {
+		for _, n := range sizes {
+			if cond {
+				return
+			}
+			_ = n
+		}
+	}()
+	return make([]byte, n)
+}
+
+func ShortCircuitAndIIFEUnlockWarns(mu *sync.Mutex, b bool, ch chan int) {
+	mu.Lock()
+	_ = b && func() bool {
+		mu.Unlock()
+		return true
+	}()
+	ch <- 1
+}
+
+func ShortCircuitOrIIFEUnlockWarns(mu *sync.Mutex, b bool, ch chan int) {
+	mu.Lock()
+	_ = b || func() bool {
+		mu.Unlock()
+		return true
+	}()
+	ch <- 1
+}
+
+func ShortCircuitLHSIIFEUnlockSafe(mu *sync.Mutex, b bool, ch chan int) {
+	mu.Lock()
+	_ = func() bool {
+		mu.Unlock()
+		return true
+	}() && b
+	ch <- 1
+}
+
+func ShortCircuitAndIIFELockWarns(mu *sync.Mutex, b bool, ch chan int) {
+	_ = b && func() bool {
+		mu.Lock()
+		return true
+	}()
+	ch <- 1
+}
+
+func ShortCircuitAndIIFECapInvalidationWarns(n int, b bool) []byte {
+	if n > 1024 {
+		return nil
+	}
+	_ = b && func() bool {
+		n *= 1000000000
+		return true
+	}()
+	return make([]byte, n)
+}
+
+func ShortCircuitAndIIFECloseWarns(b bool) {
+	f, _ := os.Open("x")
+	_ = b && func() bool {
+		f.Close()
+		return true
+	}()
+}
+
+func ShortCircuitAndIIFENoOpPreservesCapSafe(n int, b bool) []byte {
+	if n > 1024 {
+		return nil
+	}
+	_ = b && func() bool {
+		return true
+	}()
+	return make([]byte, n)
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, rel), []byte(src), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	spans := collectChangedFuncSpans(dir, []string{rel}, nil, true)
+	diags := analyzeGoResourceLifecycle(spans, nil)
+
+	lineOf := func(substr string) int {
+		t.Helper()
+		for i, ln := range strings.Split(src, "\n") {
+			if strings.Contains(ln, substr) {
+				return i + 1
+			}
+		}
+		t.Fatalf("substring %q not found in fixture", substr)
+		return 0
+	}
+
+	diagsInFunc := func(funcName, nextFuncName string) []StaticDiagnostic {
+		start := lineOf("func " + funcName)
+		end := 1 << 30
+		if nextFuncName != "" {
+			end = lineOf("func " + nextFuncName)
+		}
+		var out []StaticDiagnostic
+		for _, d := range diags {
+			if d.Line >= start && d.Line < end {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+
+	expectRule := func(funcName, nextFuncName, rule string, wantCount int) {
+		t.Helper()
+		got := diagsInFunc(funcName, nextFuncName)
+		count := 0
+		for _, d := range got {
+			if d.Rule == rule {
+				count++
+			}
+		}
+		if count != wantCount || len(got) != wantCount {
+			t.Errorf("%s: want %d %q diagnostic(s) and 0 others, got: %+v", funcName, wantCount, rule, got)
+		}
+	}
+
+	expectRules := func(funcName, nextFuncName string, want ...string) {
+		t.Helper()
+		got := diagsInFunc(funcName, nextFuncName)
+		wantMap := make(map[string]int)
+		for _, r := range want {
+			wantMap[r]++
+		}
+		gotMap := make(map[string]int)
+		for _, d := range got {
+			gotMap[d.Rule]++
+		}
+		match := len(got) == len(want)
+		for r, c := range wantMap {
+			if gotMap[r] != c {
+				match = false
+			}
+		}
+		if !match {
+			t.Errorf("%s: want rules %v, got: %+v", funcName, want, got)
+		}
+	}
+
+	expectNone := func(funcName, nextFuncName string) {
+		t.Helper()
+		if got := diagsInFunc(funcName, nextFuncName); len(got) != 0 {
+			t.Errorf("%s: expected 0 diagnostics, got: %+v", funcName, got)
+		}
+	}
+
+	// 1. Apply range-variable bindings before analyzing the loop body and back-edges.
+	expectRule("RangeAssignValueInvalidatesCapWarns", "RangeAssignKeyInvalidatesCapWarns", "unbounded-alloc-from-input", 1)
+	expectRule("RangeAssignKeyInvalidatesCapWarns", "RangeAssignWithGuardSafe", "unbounded-alloc-from-input", 1)
+	expectNone("RangeAssignWithGuardSafe", "RangeAssignTrailingGuardStillWarns")
+	expectRule("RangeAssignTrailingGuardStillWarns", "RangeAssignBackEdgeChainedWarns", "unbounded-alloc-from-input", 1)
+	expectRule("RangeAssignBackEdgeChainedWarns", "RangeAssignPostLoopInvalidatedWarns", "unbounded-alloc-from-input", 1)
+	expectRule("RangeAssignPostLoopInvalidatedWarns", "RangeDefineRestoresOuterCapSafe", "unbounded-alloc-from-input", 1)
+	expectNone("RangeDefineRestoresOuterCapSafe", "RangeDefineDoesNotCloseOuterFileWarns")
+	expectRule("RangeDefineDoesNotCloseOuterFileWarns", "RangeDefineInsideIIFEReturnRestoresOuterCapSafe", "resource-leak-early-return", 1)
+	expectNone("RangeDefineInsideIIFEReturnRestoresOuterCapSafe", "ShortCircuitAndIIFEUnlockWarns")
+
+	// 2. Merge skipped paths when propagating short-circuit IIFE state.
+	expectRules("ShortCircuitAndIIFEUnlockWarns", "ShortCircuitOrIIFEUnlockWarns", "blocking-op-while-locked", "resource-leak-early-return")
+	expectRules("ShortCircuitOrIIFEUnlockWarns", "ShortCircuitLHSIIFEUnlockSafe", "blocking-op-while-locked", "resource-leak-early-return")
+	expectNone("ShortCircuitLHSIIFEUnlockSafe", "ShortCircuitAndIIFELockWarns")
+	expectRules("ShortCircuitAndIIFELockWarns", "ShortCircuitAndIIFECapInvalidationWarns", "blocking-op-while-locked", "resource-leak-early-return")
+	expectRule("ShortCircuitAndIIFECapInvalidationWarns", "ShortCircuitAndIIFECloseWarns", "unbounded-alloc-from-input", 1)
+	expectRule("ShortCircuitAndIIFECloseWarns", "ShortCircuitAndIIFENoOpPreservesCapSafe", "resource-leak-early-return", 1)
+	expectNone("ShortCircuitAndIIFENoOpPreservesCapSafe", "")
+}
