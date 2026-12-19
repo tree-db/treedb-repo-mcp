@@ -115,6 +115,38 @@ func TestControlStore_CompactIfNeeded_5000WriteChurn(t *testing.T) {
 		t.Fatalf("SyncDurable after old batch: %v", err)
 	}
 
+	written, err := cs.ListTurns(TurnFilter{Limit: oldTurns + 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	distinct := make(map[string]bool, oldTurns)
+	for _, turn := range written {
+		distinct[turn.ID] = true
+	}
+	if len(written) != oldTurns || len(distinct) != oldTurns {
+		t.Fatalf("before close: got %d turns (%d distinct), want %d", len(written), len(distinct), oldTurns)
+	}
+
+	// Seal the old cohort before appending retained records. On a cold open
+	// the cached writer cannot resume the old segment. Prune then leaves a
+	// wholly dead source for GC instead of a mixed segment whose rewrite may
+	// still be protected by the alternate durable root on a no-WAL checkpoint.
+	if err := cs.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cs = nil
+	dbDir := filepath.Join(dir, "db")
+	// A clean reopen can reuse the prior writer via its RID watermark
+	// token. Drop only the closed fixture's advisory cache so Open scans
+	// segment headers and starts a new writer without that token.
+	if err := os.Remove(filepath.Join(dbDir, "vlog_rid_watermark.json")); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	cs, err = OpenControlStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	// Advance past the Unix second boundary so Prune cleanly separates the old
 	// 80% from the retained 20% using the real created_at secondary index.
 	cutUnix := time.Now().UTC().Unix() + 1
@@ -173,7 +205,6 @@ func TestControlStore_CompactIfNeeded_5000WriteChurn(t *testing.T) {
 		t.Fatalf("Prune deleted (%d events, %d turns), want (%d, %d)", delEvents, delTurns, oldEvents, oldTurns)
 	}
 
-	dbDir := filepath.Join(dir, "db")
 	preUsage := store.ScanDBDirStorageUsage(dbDir)
 	preBytes := dirTotalBytesForTest(t, dbDir)
 	if preBytes <= 0 {
@@ -185,7 +216,7 @@ func TestControlStore_CompactIfNeeded_5000WriteChurn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompactIfNeeded(1): %v", err)
 	}
-	if !stats.Compacted {
+	if stats.Deferred || !stats.Compacted {
 		t.Fatalf("expected first CompactIfNeeded to compact bloated control-db, got %+v", stats)
 	}
 	postUsage := store.ScanDBDirStorageUsage(dbDir)
@@ -199,10 +230,8 @@ func TestControlStore_CompactIfNeeded_5000WriteChurn(t *testing.T) {
 		t.Fatalf("expected leaf-generation-pack to be supported on Linux, got LeafPackUnsupported=true")
 	}
 	if !stats.LeafPackUnsupported {
-		// Under contended -race CI runners where CompactIfNeeded(1) runs >2s
-		// (e.g. consolidating sub-1 MiB leaf generations), background
-		// privateCOWVlogCodecUpgrade can seal the active value-log segment after
-		// value-log-gc finishes, leaving 1 ValueLogGC segment for call 2 to drain.
+		// The post-apply audit may find residual GC. A follow-up pass
+		// must demonstrate physical progress before we accept it.
 		d := stats.RemainingDebt
 		onlyPendingVlogGC := d.ValueLogGCSegments > 0 &&
 			d.ValueLogRewriteSegments == 0 && d.ValueLogCodecUpgradeSegments == 0 &&
@@ -231,15 +260,8 @@ func TestControlStore_CompactIfNeeded_5000WriteChurn(t *testing.T) {
 		}
 	}
 
-	// Second call should be a fast idempotent no-op. Under contended -race CI
-	// runners where CompactIfNeeded(1) takes >2s, TreeDB's background
-	// privateCOWVlogCodecUpgrade worker (WriteQuiet=2s, MinActiveBytes=1 MiB)
-	// can seal the active ~3.15 MiB incompressible value-log segment right
-	// between calls 1 and 2, turning its ~80% pruned payload into genuine
-	// ValueLogRewrite debt. When that happens, allow that single genuine
-	// reclamation pass (ValueLogRewriteSegments > 0 && AfterBytes < BeforeBytes),
-	// verify RemainingDebt.Empty(), and then assert CompactIfNeeded(3) is a true
-	// idempotent no-op.
+	// Require convergence to a non-deferred no-op. Compacted alone
+	// does not imply the planner's candidate was actually reclaimed.
 	stats2, err := cs.CompactIfNeeded(ctx)
 	if err != nil {
 		t.Fatalf("CompactIfNeeded(2): %v", err)
@@ -253,7 +275,7 @@ func TestControlStore_CompactIfNeeded_5000WriteChurn(t *testing.T) {
 		}
 		t.Logf("second CompactIfNeeded reclaimed newly sealed value-log segment: before=%d B after=%d B reclaimed=%d B",
 			stats2.BeforeBytes, stats2.AfterBytes, stats2.ReclaimedBytes)
-		if !stats2.LeafPackUnsupported && !stats2.RemainingDebt.Empty() {
+		if hasActionableCompactDebt(stats2.RemainingDebt, stats2.LeafPackUnsupported) {
 			t.Fatalf("expected RemainingDebt.Empty() after second call reclamation, got %+v", stats2.RemainingDebt)
 		}
 		stats3, err := cs.CompactIfNeeded(ctx)
@@ -263,13 +285,17 @@ func TestControlStore_CompactIfNeeded_5000WriteChurn(t *testing.T) {
 		if stats3.Compacted || stats3.Deferred {
 			t.Fatalf("expected third CompactIfNeeded to be a no-op (Compacted=false, Deferred=false), got %+v", stats3)
 		}
-		if !stats3.LeafPackUnsupported && !stats3.RemainingDebt.Empty() {
+		if hasActionableCompactDebt(stats3.RemainingDebt, stats3.LeafPackUnsupported) {
 			t.Fatalf("expected RemainingDebt.Empty() on third call, got %+v", stats3.RemainingDebt)
 		}
-	} else if !stats2.LeafPackUnsupported && !stats2.RemainingDebt.Empty() {
+	} else if hasActionableCompactDebt(stats2.RemainingDebt, stats2.LeafPackUnsupported) {
 		t.Fatalf("expected RemainingDebt.Empty() on second call, got %+v", stats2.RemainingDebt)
 	}
 
+	finalUsage := store.ScanDBDirStorageUsage(dbDir)
+	if finalUsage.ValueLogBytes >= preUsage.ValueLogBytes {
+		t.Fatalf("expected value-log reclamation after pruning the sealed cohort: before=%d after=%d", preUsage.ValueLogBytes, finalUsage.ValueLogBytes)
+	}
 	// Verify all remaining records are readable.
 	turns, err := cs.ListTurns(TurnFilter{Limit: keepTurns + 50})
 	if err != nil {
@@ -306,6 +332,11 @@ func TestControlStore_CompactIfNeeded_5000WriteChurn(t *testing.T) {
 	reopenedTurns, err := cs2.ListTurns(TurnFilter{Limit: keepTurns + 50})
 	if err != nil || len(reopenedTurns) != keepTurns {
 		t.Fatalf("after reopen ListTurns len=%d err=%v, want %d", len(reopenedTurns), err, keepTurns)
+	}
+	for _, tr := range reopenedTurns {
+		if !keptTurnSummaries[tr.ID] {
+			t.Fatalf("unexpected turn ID after reopen: %s", tr.ID)
+		}
 	}
 	reopenedEvents, err := cs2.ListEvents(EventFilter{Limit: keepEvents + 50})
 	if err != nil || len(reopenedEvents) != keepEvents {
@@ -761,6 +792,13 @@ func TestControlStore_CompactIfNeeded_SettlesRetiringFallbackLeafGeneration(t *t
 	opts.BackgroundIndexVacuumInterval = -1
 	opts.DisableBackgroundPrune = true
 	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+	// Exercise parallel leaf writers even on single-CPU runners where
+	// automatic worker selection leaves just one writable generation.
+	if prev := runtime.GOMAXPROCS(0); prev < 2 {
+		runtime.GOMAXPROCS(2)
+		t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+	}
+	opts.FlushApplyConcurrency = 2
 	opts.ValueLog.Generational.LeafSegmentTargetBytes = 8 << 10
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1") // the test advances maintenance explicitly
 	backend, closeDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
