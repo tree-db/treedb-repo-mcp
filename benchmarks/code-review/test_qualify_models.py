@@ -13,7 +13,7 @@ import shutil
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -102,7 +102,7 @@ class TestQualifyManifestAndArms(unittest.TestCase):
             self.assertGreaterEqual(ec, 1)
             complete_trials.append(
                 {
-                    "task": {"task_id": t["task_id"]},
+                    "task": dict(t),
                     "arm": "arm6_layered_ci_complement",
                     "model": "model-q8-p1",
                     "reasoning_effort": "medium",
@@ -399,6 +399,7 @@ class TestQualifyManifestAndArms(unittest.TestCase):
             }
             clean_trial = {
                 **t6,
+                "attempt_id": "synth-clean-attempt-1",
                 "task": clean_task,
                 "findings": [],
                 "pass3": {
@@ -608,6 +609,7 @@ class TestQuotaGuardrailsAndResume(unittest.TestCase):
                 "model": "gpt-6.2-medium",
                 "runner_bin": "",
                 "reasoning_effort": "medium",
+                "prompt_fp": rre.prompt_template_fingerprint("arm6_layered_ci_complement"),
                 "treedb_bin_fp": fp,
                 "ok": True,
                 "error": "",
@@ -2514,6 +2516,609 @@ class TestQualifyModelsScorecard(unittest.TestCase):
             self.assertIn("45,100", md)
             self.assertIn("Prior-attempt budget charges", md)
             self.assertIn("$1.0820", md)
+
+    def test_pr621_coderabbit_round2_regressions(self) -> None:
+        # 1. prepare_corpus validates declared golden_comments_count against computed total.
+        with tempfile.TemporaryDirectory(prefix="pr621_cr1_") as td:
+            mdir = Path(td) / "manifests"
+            shutil.copytree(pc.DEFAULT_MANIFESTS_DIR, mdir)
+            qpath = mdir / "qualify_n8.json"
+            orig = json.loads(qpath.read_text(encoding="utf-8"))
+            # Drop one golden from a task that still has other goldens without updating golden_comments_count.
+            mutated = json.loads(json.dumps(orig))
+            for task in mutated["tasks"]:
+                if len(task.get("golden_comments") or []) >= 2:
+                    task["golden_comments"].pop()
+                    break
+            qpath.write_text(json.dumps(mutated), encoding="utf-8")
+            with self.assertRaises(pc.CorpusError) as ctx:
+                pc.validate_manifests(mdir)
+            self.assertIn("golden_comments_count", str(ctx.exception))
+
+        # 2. qualify_models requires trial repo/base_sha/head_sha to match manifest before crediting.
+        with tempfile.TemporaryDirectory(prefix="pr621_cr2_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=2)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            t0, t1 = manifest["tasks"]
+            t0_updated = {**t0, "head_sha": "f" * 40}
+            updated_manifest = {**manifest, "tasks": [t0_updated, t1]}
+            old_t0_trial = {
+                "attempt_id": "mm-1",
+                "task": t0,
+                "arm": "arm6_layered_ci_complement",
+                "model": "m-rev",
+                "reasoning_effort": "medium",
+                "ok": True,
+                "wall_seconds": 3.0,
+                "total_tokens": 12000,
+                "input_tokens": 9600,
+                "output_tokens": 2400,
+                "cost_usd": 0.12,
+                "findings": [],
+                "pass1": {
+                    "valid_json": True,
+                    "change_layers": ["L1", "L2"],
+                    "layers_covered": 2,
+                    "claim_ledger": ["C1"],
+                    "claims_covered": 1,
+                },
+            }
+            matching_t1_trial = {
+                **old_t0_trial,
+                "attempt_id": "mm-2",
+                "task": t1,
+                "total_tokens": 8000,
+                "input_tokens": 6400,
+                "output_tokens": 1600,
+                "cost_usd": 0.08,
+                "pass3": {
+                    "draft_findings": 0,
+                    "kept_findings": 0,
+                    "disproved_findings": 0,
+                    "defender_skipped": True,
+                },
+            }
+            rep = qm.score_qualification_trials([old_t0_trial, matching_t1_trial], manifest=updated_manifest)
+            row = rep["scorecard"][0]
+            self.assertFalse(row["complete"])
+            self.assertEqual(row["missing_task_ids"], [t0["task_id"]])
+            self.assertEqual(row["observed_tasks"], 1)
+            self.assertEqual(len(row["revision_mismatches"]), 1)
+            self.assertEqual(row["revision_mismatches"][0]["task_id"], t0["task_id"])
+            self.assertEqual(row["total_tokens"], 20000)
+            self.assertAlmostEqual(row["estimated_cost_usd"], 0.20, places=4)
+            self.assertEqual(rep["budget_summary"]["total_tokens"], 20000)
+            self.assertEqual(rep["budget_summary"]["revision_mismatches_count"], 1)
+            self.assertEqual(row["pass1"]["status"], qm.STATUS_BORDERLINE)
+            md = qm.render_markdown_report(rep)
+            self.assertIn("Revision-Mismatched Evidence", md)
+
+        # 3. Pass 3 requires successful results for all planned clean controls before allowing QUALIFIED.
+        clean_tasks = [
+            {
+                "task_id": f"clean_{i}",
+                "repo": "example/synth",
+                "base_sha": f"{i + 1:040x}",
+                "head_sha": f"{i + 11:040x}",
+                "is_clean": True,
+                "qual_bucket": "clean_control",
+                "changed_lines": 40,
+                "expected_layers_total": 1,
+                "expected_claims_total": 1,
+                "golden_comments": [],
+            }
+            for i in range(3)
+        ]
+        bug_task = {
+            "task_id": "bug_0",
+            "repo": "example/synth",
+            "base_sha": "a" * 40,
+            "head_sha": "b" * 40,
+            "is_clean": False,
+            "qual_bucket": "hard_multifile",
+            "expected_layers_total": 1,
+            "expected_claims_total": 1,
+            "golden_comments": [],
+        }
+        p3_manifest = {"manifest_name": "p3_clean_check", "tasks": [bug_task, *clean_tasks]}
+        p3_trials = [
+            {
+                "attempt_id": "p3-bug",
+                "task": bug_task,
+                "arm": "arm6_layered_ci_complement",
+                "model": "m-p3",
+                "reasoning_effort": "medium",
+                "ok": True,
+                "wall_seconds": 2.0,
+                "total_tokens": 5000,
+                "findings": [{"file": f"f{i}.go", "line": i + 1, "severity": "High", "category": "bug", "title": f"bug {i}"} for i in range(5)],
+                "pass3": {
+                    "draft_findings": 10,
+                    "kept_findings": 5,
+                    "disproved_findings": 5,
+                    "false_positive_drafts": 5,
+                    "false_positive_kept": 0,
+                    "true_positive_drafts": 5,
+                    "true_positive_kept": 5,
+                    "defender_skipped": False,
+                },
+            },
+            {
+                "attempt_id": "p3-c0",
+                "task": clean_tasks[0],
+                "arm": "arm6_layered_ci_complement",
+                "model": "m-p3",
+                "reasoning_effort": "medium",
+                "ok": True,
+                "wall_seconds": 2.0,
+                "total_tokens": 2000,
+                "findings": [],
+                "pass3": {"draft_findings": 0, "kept_findings": 0, "disproved_findings": 0, "defender_skipped": True},
+            },
+            {
+                "attempt_id": "p3-c1",
+                "task": clean_tasks[1],
+                "arm": "arm6_layered_ci_complement",
+                "model": "m-p3",
+                "reasoning_effort": "medium",
+                "ok": False,
+                "error": "timeout",
+                "wall_seconds": 240.0,
+                "total_tokens": 0,
+                "findings": [],
+            },
+            {
+                "attempt_id": "p3-c2",
+                "task": clean_tasks[2],
+                "arm": "arm6_layered_ci_complement",
+                "model": "m-p3",
+                "reasoning_effort": "medium",
+                "ok": False,
+                "error": "timeout",
+                "wall_seconds": 240.0,
+                "total_tokens": 0,
+                "findings": [],
+            },
+        ]
+        p3_rep = qm.score_qualification_trials(p3_trials, manifest=p3_manifest)
+        p3_row = p3_rep["scorecard"][0]
+        self.assertTrue(p3_row["complete"])
+        self.assertEqual(p3_row["pass3"]["clean_pr_total"], 1)
+        self.assertEqual(p3_row["pass3"]["clean_pr_fp_count"], 0)
+        self.assertEqual(p3_row["pass3"]["clean_pr_failed_count"], 2)
+        self.assertAlmostEqual(p3_row["pass3"]["clean_pr_fp_rate"], 0.0)
+        self.assertEqual(p3_row["pass3"]["status"], qm.STATUS_BORDERLINE)
+        self.assertTrue(any("clean-control" in n for n in p3_row["pass3"]["notes"]))
+        # When all 3 clean controls succeed with 0 findings, Pass 3 reaches QUALIFIED.
+        p3_trials_all_ok = [
+            {**tr, "ok": True, "error": "", "pass3": {"draft_findings": 0, "kept_findings": 0, "disproved_findings": 0, "defender_skipped": True}}
+            if tr["task"]["is_clean"]
+            else tr
+            for tr in p3_trials
+        ]
+        p3_rep_ok = qm.score_qualification_trials(p3_trials_all_ok, manifest=p3_manifest)
+        self.assertEqual(p3_rep_ok["scorecard"][0]["pass3"]["status"], qm.STATUS_QUALIFIED)
+
+        # 4. Prevent double-counting across resumed checkpoint snapshots (with IDs and legacy without IDs).
+        with tempfile.TemporaryDirectory(prefix="pr621_cr4_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=2)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            t0, t1 = manifest["tasks"]
+            snap1 = {
+                "run_id": "run-1",
+                "model": "gpt-6.2-medium",
+                "reasoning_effort": "medium",
+                "arms": {
+                    "arm6_layered_ci_complement": [
+                        {
+                            "attempt_id": "att-fail-1",
+                            "run_id": "run-1",
+                            "task": t0,
+                            "arm": "arm6_layered_ci_complement",
+                            "model": "gpt-6.2-medium",
+                            "reasoning_effort": "medium",
+                            "ok": False,
+                            "error": "timeout",
+                            "total_tokens": 0,
+                            "budget_charged_tokens": 45000,
+                            "budget_charged_cost_usd": 1.0,
+                            "findings": [],
+                        }
+                    ]
+                },
+            }
+            snap2 = {
+                "run_id": "run-2",
+                "resumed_from_run_id": "run-1",
+                "model": "gpt-6.2-medium",
+                "reasoning_effort": "medium",
+                "prior_budget_charges": [
+                    {
+                        "attempt_id": "att-fail-1",
+                        "run_id": "run-1",
+                        "arm": "arm6_layered_ci_complement",
+                        "task_id": t0["task_id"],
+                        "ok": False,
+                        "budget_charged_tokens": 45000,
+                        "budget_charged_cost_usd": 1.0,
+                        "superseded": True,
+                        "error": "timeout",
+                    }
+                ],
+                "arms": {
+                    "arm6_layered_ci_complement": [
+                        {
+                            "attempt_id": "att-ok-1",
+                            "run_id": "run-2",
+                            "task": t0,
+                            "arm": "arm6_layered_ci_complement",
+                            "model": "gpt-6.2-medium",
+                            "reasoning_effort": "medium",
+                            "ok": True,
+                            "total_tokens": 10000,
+                            "cost_usd": 0.1,
+                            "findings": [],
+                        }
+                    ]
+                },
+            }
+            distinct_run = {
+                "run_id": "run-3",
+                "model": "gpt-6.2-medium",
+                "reasoning_effort": "medium",
+                "arms": {
+                    "arm6_layered_ci_complement": [
+                        {
+                            "attempt_id": "att-ok-2",
+                            "run_id": "run-3",
+                            "task": t1,
+                            "arm": "arm6_layered_ci_complement",
+                            "model": "gpt-6.2-medium",
+                            "reasoning_effort": "medium",
+                            "ok": True,
+                            "total_tokens": 5000,
+                            "cost_usd": 0.05,
+                            "findings": [],
+                        }
+                    ]
+                },
+            }
+            s1_path = td_path / "s1.json"
+            s2_path = td_path / "s2.json"
+            s3_path = td_path / "s3.json"
+            s1_path.write_text(json.dumps(snap1), encoding="utf-8")
+            s2_path.write_text(json.dumps(snap2), encoding="utf-8")
+            s3_path.write_text(json.dumps(distinct_run), encoding="utf-8")
+            out_json = td_path / "reconciled.json"
+            with redirect_stdout(io.StringIO()):
+                rc = qm.main(
+                    ["--manifest", str(manifest_path), "--input", str(s1_path), str(s2_path), str(s3_path), "--out-json", str(out_json)]
+                )
+            self.assertEqual(rc, 0)
+            rec_rep = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(rec_rep["budget_summary"]["total_trials"], 2)
+            self.assertEqual(rec_rep["budget_summary"]["prior_budget_charges_count"], 1)
+            self.assertEqual(rec_rep["budget_summary"]["total_tokens"], 60000)
+            self.assertAlmostEqual(rec_rep["budget_summary"]["estimated_cost_usd"], 1.15, places=4)
+
+            # Legacy overlapping snapshots without attempt_id must be rejected.
+            legacy1 = {
+                "model": "gpt-6.2-medium",
+                "arms": {
+                    "arm6_layered_ci_complement": [
+                        {
+                            "task": t0,
+                            "arm": "arm6_layered_ci_complement",
+                            "model": "gpt-6.2-medium",
+                            "ok": False,
+                            "error": "timeout",
+                            "budget_charged_tokens": 45000,
+                            "budget_charged_cost_usd": 1.0,
+                            "findings": [],
+                        }
+                    ]
+                },
+            }
+            legacy2 = {
+                "model": "gpt-6.2-medium",
+                "prior_budget_charges": [
+                    {
+                        "arm": "arm6_layered_ci_complement",
+                        "task_id": t0["task_id"],
+                        "ok": False,
+                        "error": "timeout",
+                        "budget_charged_tokens": 45000,
+                        "budget_charged_cost_usd": 1.0,
+                    }
+                ],
+                "arms": {"arm6_layered_ci_complement": []},
+            }
+            l1_path = td_path / "l1.json"
+            l2_path = td_path / "l2.json"
+            l1_path.write_text(json.dumps(legacy1), encoding="utf-8")
+            l2_path.write_text(json.dumps(legacy2), encoding="utf-8")
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc_legacy = qm.main(["--manifest", str(manifest_path), "--input", str(l1_path), str(l2_path)])
+            self.assertEqual(rc_legacy, 1)
+            self.assertIn("overlapping checkpoint", err_buf.getvalue())
+
+        # 5. README documents required positive-integer expected_layers_total / expected_claims_total.
+        readme_text = (Path(__file__).resolve().parent / "README.md").read_text(encoding="utf-8")
+        self.assertIn("expected_layers_total", readme_text)
+        self.assertIn("expected_claims_total", readme_text)
+        self.assertIn("independently of model output", readme_text)
+
+        # 6. Partial token breakdown conservatively prices unaccounted remainder tokens.
+        in_rate, out_rate, _ = rre.lookup_model_pricing("gemini-4-carbon")
+        partial_in_cost = rre.estimate_trial_cost_usd("gemini-4-carbon", 1_000, 0, total_tokens=100_000)
+        partial_out_cost = rre.estimate_trial_cost_usd("gemini-4-carbon", 0, 1_000, total_tokens=100_000)
+        expected_partial_in = round((1_000 * in_rate + 99_000 * max(in_rate, out_rate)) / 1_000_000.0, 6)
+        expected_partial_out = round((1_000 * out_rate + 99_000 * max(in_rate, out_rate)) / 1_000_000.0, 6)
+        self.assertAlmostEqual(partial_in_cost, expected_partial_in, places=6)
+        self.assertAlmostEqual(partial_out_cost, expected_partial_out, places=6)
+        self.assertAlmostEqual(
+            rre.estimate_trial_cost_usd("gemini-4-carbon", 1_000, 0, reported_cost_usd=0.42, total_tokens=100_000),
+            0.42,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            rre.estimate_trial_cost_usd("gemini-4-carbon", 80_000, 20_000, total_tokens=100_000),
+            round((80_000 * in_rate + 20_000 * out_rate) / 1_000_000.0, 6),
+            places=6,
+        )
+
+        # 7. Non-finite and negative --max-cost-usd values rejected before running trials.
+        with tempfile.TemporaryDirectory(prefix="pr621_cr7_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=2)
+            out_path = td_path / "out.json"
+            for bad_val in ("nan", "inf", "-inf", "-0.01"):
+                with self.assertRaises(SystemExit):
+                    rre.main(
+                        [
+                            "--manifest",
+                            str(manifest_path),
+                            "--max-cost-usd",
+                            bad_val,
+                            "--dry-run",
+                            "--out",
+                            str(out_path),
+                        ]
+                    )
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    rre.main(
+                        [
+                            "--manifest",
+                            str(manifest_path),
+                            "--max-cost-usd",
+                            "0",
+                            "--dry-run",
+                            "--out",
+                            str(out_path),
+                        ]
+                    ),
+                    0,
+                )
+
+        # 8. Resuming a USD-only Claude result under an active token quota reserves tokens, preserves USD, and stops.
+        with tempfile.TemporaryDirectory(prefix="pr621_cr8_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=2)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            fake_bin = td_path / "treedb-repo-mcp"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fp = rre.treedb_bin_fingerprint(str(fake_bin))
+            out_path = td_path / "claude_cost_only.json"
+            reused_claude = {
+                "attempt_id": "claude-ok-1",
+                "task": manifest["tasks"][0],
+                "arm": "arm6_layered_ci_complement",
+                "backend": "claude",
+                "model": "claude-sonnet",
+                "runner_bin": "",
+                "reasoning_effort": "",
+                "prompt_fp": rre.prompt_template_fingerprint("arm6_layered_ci_complement"),
+                "treedb_bin_fp": fp,
+                "ok": True,
+                "error": "",
+                "findings": [],
+                "wall_seconds": 5.0,
+                "total_tokens": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": 0.25,
+                "token_usage_known": False,
+                "cost_usage_known": True,
+                "usage_unknown": False,
+            }
+            out_path.write_text(
+                json.dumps(
+                    {
+                        "run_id": "r-cost-only",
+                        "manifest": str(manifest_path),
+                        "backend": "claude",
+                        "model": "claude-sonnet",
+                        "arms": {"arm6_layered_ci_complement": [reused_claude]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            calls: list[str] = []
+            with mock.patch.object(rre, "run_single_trial", side_effect=lambda **kw: calls.append(kw["task"]["task_id"]) or reused_claude), redirect_stdout(io.StringIO()):
+                rc = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--treedb-bin",
+                        str(fake_bin),
+                        "--backend",
+                        "claude",
+                        "--model",
+                        "claude-sonnet",
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--max-total-tokens",
+                        "200000",
+                        "--est-tokens-per-trial",
+                        "50000",
+                        "--resume",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, rre.BUDGET_STOP_EXIT_CODE)
+            self.assertEqual(calls, [])
+            saved = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["budget_summary"]["cached_tokens"], 50000)
+            self.assertAlmostEqual(saved["budget_summary"]["cached_cost_usd"], 0.25, places=6)
+            self.assertIn("unknown_usage_stop", saved["budget_summary"]["budget_stop_reason"])
+
+            # Same check when cost-only record is in prior_budget_charges without usage_unknown.
+            out_prior = td_path / "claude_prior_cost_only.json"
+            out_prior.write_text(
+                json.dumps(
+                    {
+                        "run_id": "r-prior-cost-only",
+                        "manifest": str(manifest_path),
+                        "backend": "claude",
+                        "model": "claude-sonnet",
+                        "prior_budget_charges": [
+                            {
+                                "attempt_id": "claude-prior-1",
+                                "arm": "arm6_layered_ci_complement",
+                                "task_id": manifest["tasks"][0]["task_id"],
+                                "ok": False,
+                                "budget_charged_tokens": 0,
+                                "budget_charged_cost_usd": 0.30,
+                                "usage_unknown": False,
+                            }
+                        ],
+                        "arms": {"arm6_layered_ci_complement": []},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            calls.clear()
+            with mock.patch.object(rre, "run_single_trial", side_effect=lambda **kw: calls.append(kw["task"]["task_id"]) or reused_claude), redirect_stdout(io.StringIO()):
+                rc_p = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--treedb-bin",
+                        str(fake_bin),
+                        "--backend",
+                        "claude",
+                        "--model",
+                        "claude-sonnet",
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--max-total-tokens",
+                        "200000",
+                        "--est-tokens-per-trial",
+                        "50000",
+                        "--resume",
+                        "--out",
+                        str(out_prior),
+                    ]
+                )
+            self.assertEqual(rc_p, rre.BUDGET_STOP_EXIT_CODE)
+            self.assertEqual(calls, [])
+            saved_p = json.loads(out_prior.read_text(encoding="utf-8"))
+            self.assertEqual(saved_p["budget_summary"]["cached_tokens"], 50000)
+            self.assertAlmostEqual(saved_p["budget_summary"]["cached_cost_usd"], 0.30, places=6)
+
+        # 9. Prompt fingerprint invalidates cached trials when playbook/schema changes while keeping prior charge.
+        fp_before = rre.prompt_template_fingerprint("arm6_layered_ci_complement")
+        with mock.patch.object(rre, "SKILL_REVIEW_LAYERED_CI_COMPLEMENT", rre.SKILL_REVIEW_LAYERED_CI_COMPLEMENT + "\n# changed"):
+            fp_playbook_changed = rre.prompt_template_fingerprint("arm6_layered_ci_complement")
+        with mock.patch.object(rre, "LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS", rre.LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS + "\n"):
+            fp_schema_changed = rre.prompt_template_fingerprint("arm6_layered_ci_complement")
+        self.assertNotEqual(fp_before, fp_playbook_changed)
+        self.assertNotEqual(fp_before, fp_schema_changed)
+
+        with tempfile.TemporaryDirectory(prefix="pr621_cr9_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=1)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            fake_bin = td_path / "treedb-repo-mcp"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            bin_fp = rre.treedb_bin_fingerprint(str(fake_bin))
+            out_path = td_path / "prompt_fp.json"
+            stale_trial = {
+                "attempt_id": "stale-prompt-1",
+                "task": manifest["tasks"][0],
+                "arm": "arm6_layered_ci_complement",
+                "backend": "codex",
+                "model": "gpt-6.2-medium",
+                "runner_bin": "",
+                "reasoning_effort": "medium",
+                "prompt_fp": "deadbeef00000000",
+                "treedb_bin_fp": bin_fp,
+                "ok": True,
+                "wall_seconds": 1.0,
+                "findings": [],
+                "total_tokens": 9000,
+                "input_tokens": 7000,
+                "output_tokens": 2000,
+                "cost_usd": 0.06,
+            }
+            out_path.write_text(
+                json.dumps(
+                    {
+                        "run_id": "r-stale-prompt",
+                        "manifest": str(manifest_path),
+                        "backend": "codex",
+                        "model": "gpt-6.2-medium",
+                        "reasoning_effort": "medium",
+                        "arms": {"arm6_layered_ci_complement": [stale_trial]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            calls = []
+
+            def fresh_trial(**kwargs):
+                calls.append(kwargs["task"]["task_id"])
+                return {
+                    **stale_trial,
+                    "attempt_id": "fresh-prompt-2",
+                    "prompt_fp": rre.prompt_template_fingerprint(kwargs["arm"]),
+                    "total_tokens": 10000,
+                    "cost_usd": 0.07,
+                }
+
+            with mock.patch.object(rre, "run_single_trial", side_effect=fresh_trial), redirect_stdout(io.StringIO()):
+                rc = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--treedb-bin",
+                        str(fake_bin),
+                        "--backend",
+                        "codex",
+                        "--model",
+                        "gpt-6.2-medium",
+                        "--reasoning-effort",
+                        "medium",
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--resume",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, [manifest["tasks"][0]["task_id"]])
+            saved = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved["prior_budget_charges"]), 1)
+            self.assertEqual(saved["prior_budget_charges"][0]["attempt_id"], "stale-prompt-1")
+            self.assertEqual(saved["prior_budget_charges"][0]["budget_charged_tokens"], 9000)
+            self.assertAlmostEqual(saved["prior_budget_charges"][0]["budget_charged_cost_usd"], 0.06, places=6)
+            self.assertEqual(saved["budget_summary"]["total_tokens"], 19000)
 
 
 if __name__ == "__main__":

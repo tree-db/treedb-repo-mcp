@@ -1457,9 +1457,10 @@ def validate_manifests(manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR) -> dic
         ("hard_count", q8_hard),
         ("clean_count", q8_clean),
         ("claim_gap_count", q8_claim_gap),
+        ("golden_comments_count", q8_golden_total),
     ):
         declared = q8.get(field)
-        if declared is not None and declared != actual:
+        if declared is not None and (isinstance(declared, bool) or declared != actual):
             errors.append(f"qualify_n8: declared {field}={declared} != actual {actual}")
 
     if errors:

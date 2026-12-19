@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import math
 import os
@@ -216,14 +217,23 @@ def estimate_trial_cost_usd(
     total_tokens: int = 0,
 ) -> float:
     """Return reported USD when positive, otherwise a conservative estimate (never $0 on unknown models)."""
-    if reported_cost_usd and reported_cost_usd > 0.0:
-        return float(reported_cost_usd)
+    if reported_cost_usd is not None:
+        rep_cost = float(reported_cost_usd)
+        if math.isfinite(rep_cost) and rep_cost > 0.0:
+            return rep_cost
     in_tok = max(0, int(input_tokens or 0))
     out_tok = max(0, int(output_tokens or 0))
-    if in_tok == 0 and out_tok == 0 and total_tokens and total_tokens > 0:
-        in_tok = int(round(total_tokens * 0.8))
-        out_tok = max(0, int(total_tokens) - in_tok)
+    tot_tok = max(0, int(total_tokens or 0))
     in_rate, out_rate, _ = lookup_model_pricing(model)
+    if in_tok == 0 and out_tok == 0 and tot_tok > 0:
+        in_tok = int(round(tot_tok * 0.8))
+        out_tok = max(0, tot_tok - in_tok)
+        return round((in_tok * in_rate + out_tok * out_rate) / 1_000_000.0, 6)
+    remainder = max(0, tot_tok - (in_tok + out_tok))
+    if remainder > 0:
+        # Conservatively price any unaccounted tokens outside the reported input/output split.
+        max_rate = max(in_rate, out_rate)
+        return round((in_tok * in_rate + out_tok * out_rate + remainder * max_rate) / 1_000_000.0, 6)
     return round((in_tok * in_rate + out_tok * out_rate) / 1_000_000.0, 6)
 
 
@@ -1356,6 +1366,24 @@ def treedb_bin_fingerprint(treedb_bin: str) -> str:
         return str(resolved)
 
 
+def prompt_template_fingerprint(arm: str) -> str:
+    """Return a stable SHA-256 fingerprint of the review prompt template and output schema for `arm`."""
+    sentinel_task: dict[str, Any] = {
+        "task_id": "__PROMPT_FP_TASK__",
+        "repo": "__PROMPT_FP_REPO__",
+        "pr_title": "__PROMPT_FP_TITLE__",
+        "base_sha": "__PROMPT_FP_BASE__",
+        "head_sha": "__PROMPT_FP_HEAD__",
+        "memories": (
+            [{"title": "__T__", "linked_paths": ["__P__"], "body": "__B__"}]
+            if arm == "arm5_static_claude_md"
+            else []
+        ),
+    }
+    rendered = build_review_prompt(sentinel_task, arm, "__PROMPT_FP_DIFF__")
+    return hashlib.sha256(rendered.encode("utf-8")).hexdigest()[:16]
+
+
 def trial_matches_resume_identity(
     cached_trial: dict[str, Any],
     *,
@@ -1379,6 +1407,8 @@ def trial_matches_resume_identity(
     if (cached_trial.get("runner_bin") or "") != (runner_bin or ""):
         return False
     if (cached_trial.get("reasoning_effort") or "") != (reasoning_effort or ""):
+        return False
+    if cached_trial.get("prompt_fp") != prompt_template_fingerprint(arm):
         return False
     if arm in TREEDB_ARMS and treedb_bin:
         if cached_trial.get("treedb_bin_fp") != treedb_bin_fingerprint(treedb_bin):
@@ -1494,12 +1524,14 @@ def run_single_trial(
             citation_check = jg.verify_citations_at_commit(head_wt, head_sha, findings)
 
         trial = {
+            "attempt_id": str(uuid.uuid4()),
             "task": task,
             "arm": arm,
             "backend": backend,
             "model": model,
             "runner_bin": runner_bin,
             "reasoning_effort": reasoning_effort,
+            "prompt_fp": prompt_template_fingerprint(arm),
             "treedb_bin": treedb_bin if arm in TREEDB_ARMS else "",
             "treedb_bin_fp": treedb_bin_fingerprint(treedb_bin) if arm in TREEDB_ARMS else "",
             "ok": trial_ok,
@@ -1648,8 +1680,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.max_total_tokens < 0:
         raise SystemExit("ERROR: --max-total-tokens must be >= 0")
-    if args.max_cost_usd < 0.0:
-        raise SystemExit("ERROR: --max-cost-usd must be >= 0")
+    if not math.isfinite(args.max_cost_usd) or args.max_cost_usd < 0.0:
+        raise SystemExit("ERROR: --max-cost-usd must be finite and >= 0")
     if args.max_prs is not None and args.max_prs < 0:
         raise SystemExit("ERROR: --max-prs must be >= 0")
     if args.est_tokens_per_trial < 0:
@@ -1673,28 +1705,72 @@ def main(argv: list[str] | None = None) -> int:
             f"ERROR: invalid --arms {unknown_arms!r}; valid arms: {', '.join(sorted(VALID_ARMS))}"
         )
 
-    def _trial_budget_charge(t: dict[str, Any], arm_name: str = "") -> tuple[int, float]:
-        tok = max(int(t.get("budget_charged_tokens") or 0), int(t.get("total_tokens") or 0))
-        if tok <= 0 and bool(t.get("usage_unknown")):
-            tok = estimate_max_trial_tokens(arm_name or str(t.get("arm") or ""), args.est_tokens_per_trial)
-        est_cost = estimate_trial_cost_usd(
-            str(t.get("model") or args.model or ""),
-            int(t.get("input_tokens") or 0),
-            int(t.get("output_tokens") or 0),
-            reported_cost_usd=float(t.get("cost_usd") or 0.0),
-            total_tokens=tok,
-        )
-        cost = max(float(t.get("budget_charged_cost_usd") or 0.0), est_cost)
-        return tok, cost
+    def _safe_nonneg_float(val: Any) -> float:
+        parsed = _parse_nonneg_float(val)
+        return parsed if parsed is not None else 0.0
 
+    def _trial_usage_known_flags(t: dict[str, Any]) -> tuple[bool, bool]:
+        raw_tok = max(int(t.get("budget_charged_tokens") or 0), int(t.get("total_tokens") or 0))
+        known_cost = max(_safe_nonneg_float(t.get("budget_charged_cost_usd")), _safe_nonneg_float(t.get("cost_usd")))
+        token_known = (
+            (bool(t["token_usage_known"]) and raw_tok > 0)
+            if "token_usage_known" in t
+            else (raw_tok > 0)
+        )
+        cost_known = (
+            (bool(t["cost_usage_known"]) or token_known or known_cost > 0.0)
+            if "cost_usage_known" in t
+            else (known_cost > 0.0 or raw_tok > 0)
+        )
+        return token_known, cost_known
+
+    def _trial_budget_charge(t: dict[str, Any], arm_name: str = "") -> tuple[int, float, bool]:
+        raw_tok = max(int(t.get("budget_charged_tokens") or 0), int(t.get("total_tokens") or 0))
+        known_cost = max(_safe_nonneg_float(t.get("budget_charged_cost_usd")), _safe_nonneg_float(t.get("cost_usd")))
+        token_known, cost_known = _trial_usage_known_flags(t)
+        missing_active_token = args.max_total_tokens > 0 and not token_known
+        missing_active_cost = args.max_cost_usd > 0.0 and not cost_known
+        needs_stop = (missing_active_token and raw_tok <= 0) or (
+            missing_active_cost and known_cost <= 0.0 and raw_tok <= 0
+        )
+
+        tok = raw_tok
+        if tok <= 0 and (bool(t.get("usage_unknown")) or missing_active_token or (missing_active_cost and not cost_known)):
+            tok = estimate_max_trial_tokens(arm_name or str(t.get("arm") or ""), args.est_tokens_per_trial)
+
+        if known_cost > 0.0:
+            # Preserve known provider/recorded USD independently of token reservations.
+            cost = known_cost
+        elif missing_active_cost or bool(t.get("usage_unknown")) or raw_tok > 0:
+            cost = estimate_trial_cost_usd(
+                str(t.get("model") or args.model or ""),
+                int(t.get("input_tokens") or 0),
+                int(t.get("output_tokens") or 0),
+                reported_cost_usd=0.0,
+                total_tokens=tok,
+            )
+        else:
+            cost = 0.0
+        return tok, cost, needs_stop
+
+    run_id = str(uuid.uuid4())
+    prev_run_id = ""
     out_path = Path(args.out)
     existing_by_arm: dict[str, dict[str, list[dict[str, Any]]]] = {}
     prior_budget_charges: list[dict[str, Any]] = []
+    seen_prior_attempt_ids: set[str] = set()
     if args.resume and out_path.exists():
         prev = json.loads(out_path.read_text(encoding="utf-8"))
+        prev_run_id = str(prev.get("run_id") or "")
         for entry in (prev.get("prior_budget_charges") or []):
             if isinstance(entry, dict):
-                prior_budget_charges.append(dict(entry))
+                e_copy = dict(entry)
+                aid = str(e_copy.get("attempt_id") or "").strip()
+                if aid:
+                    if aid in seen_prior_attempt_ids:
+                        continue
+                    seen_prior_attempt_ids.add(aid)
+                prior_budget_charges.append(e_copy)
         for arm_name, tlist in (prev.get("arms") or {}).items():
             if not isinstance(tlist, list):
                 continue
@@ -1713,6 +1789,7 @@ def main(argv: list[str] | None = None) -> int:
     cached_count = 0
     cached_tokens = 0
     cached_cost_usd = 0.0
+    resumed_unknown_usage_reason = ""
     for arm in arms:
         for task in tasks:
             tid = task["task_id"]
@@ -1736,11 +1813,32 @@ def main(argv: list[str] | None = None) -> int:
                 reused_keys.add((arm, tid, reused_idx))
                 results_by_arm[arm].append(cached)
                 cached_count += 1
-                c_tok, c_cost = _trial_budget_charge(cached, arm)
+                c_tok, c_cost, c_needs_stop = _trial_budget_charge(cached, arm)
                 cached_tokens += c_tok
                 cached_cost_usd += c_cost
+                if c_needs_stop and not resumed_unknown_usage_reason:
+                    resumed_unknown_usage_reason = (
+                        f"unknown_usage_stop: reused result [{arm}] {tid} lacks required usage "
+                        f"counters for active quota (reserved {c_tok} tokens / ${c_cost:.4f})"
+                    )
             else:
                 work_items.append((arm, task))
+
+    # Account for previously loaded prior_budget_charges under the active quota before appending new ones.
+    for entry in prior_budget_charges:
+        p_tok, p_cost, p_needs_stop = _trial_budget_charge(entry, str(entry.get("arm") or ""))
+        cached_tokens += p_tok
+        cached_cost_usd += p_cost
+        if p_needs_stop:
+            entry["budget_charged_tokens"] = p_tok
+            entry["budget_charged_cost_usd"] = round(p_cost, 6)
+            entry["usage_unknown"] = True
+            if not resumed_unknown_usage_reason:
+                resumed_unknown_usage_reason = (
+                    f"unknown_usage_stop: prior attempt [{entry.get('arm') or ''}] "
+                    f"{entry.get('task_id') or ''} lacks required usage counters for active quota "
+                    f"(reserved {p_tok} tokens / ${p_cost:.4f})"
+                )
 
     # Preserve prior charged failed/unreused attempts against resumed budget without reusing them as results.
     for arm_name, by_tid in existing_by_arm.items():
@@ -1748,22 +1846,37 @@ def main(argv: list[str] | None = None) -> int:
             for idx, prev_trial in enumerate(candidates):
                 if (arm_name, tid_key, idx) in reused_keys:
                     continue
-                p_tok, p_cost = _trial_budget_charge(prev_trial, arm_name)
-                if p_tok > 0 or p_cost > 0.0:
-                    prior_budget_charges.append(
-                        {
-                            "arm": arm_name,
-                            "task_id": tid_key,
-                            "ok": bool(prev_trial.get("ok")),
-                            "budget_charged_tokens": p_tok,
-                            "budget_charged_cost_usd": round(p_cost, 6),
-                            "usage_unknown": bool(prev_trial.get("usage_unknown")),
-                            "error": str(prev_trial.get("error") or ""),
-                        }
-                    )
-    for entry in prior_budget_charges:
-        cached_tokens += int(entry.get("budget_charged_tokens") or 0)
-        cached_cost_usd += float(entry.get("budget_charged_cost_usd") or 0.0)
+                aid = str(prev_trial.get("attempt_id") or "").strip()
+                if aid and aid in seen_prior_attempt_ids:
+                    continue
+                p_tok, p_cost, p_needs_stop = _trial_budget_charge(prev_trial, arm_name)
+                if p_tok > 0 or p_cost > 0.0 or p_needs_stop:
+                    p_entry: dict[str, Any] = {
+                        "attempt_id": aid,
+                        "run_id": str(prev_trial.get("run_id") or prev_run_id or ""),
+                        "arm": arm_name,
+                        "task_id": tid_key,
+                        "ok": bool(prev_trial.get("ok")),
+                        "budget_charged_tokens": p_tok,
+                        "budget_charged_cost_usd": round(p_cost, 6),
+                        "usage_unknown": bool(prev_trial.get("usage_unknown")) or p_needs_stop,
+                        "superseded": True,
+                        "error": str(prev_trial.get("error") or ""),
+                    }
+                    if "token_usage_known" in prev_trial:
+                        p_entry["token_usage_known"] = bool(prev_trial["token_usage_known"])
+                    if "cost_usage_known" in prev_trial:
+                        p_entry["cost_usage_known"] = bool(prev_trial["cost_usage_known"])
+                    if aid:
+                        seen_prior_attempt_ids.add(aid)
+                    prior_budget_charges.append(p_entry)
+                    cached_tokens += p_tok
+                    cached_cost_usd += p_cost
+                    if p_needs_stop and not resumed_unknown_usage_reason:
+                        resumed_unknown_usage_reason = (
+                            f"unknown_usage_stop: prior attempt [{arm_name}] {tid_key} lacks required "
+                            f"usage counters for active quota (reserved {p_tok} tokens / ${p_cost:.4f})"
+                        )
 
     if args.dry_run:
         print(
@@ -1816,6 +1929,8 @@ def main(argv: list[str] | None = None) -> int:
     def save_checkpoint() -> None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
+            "run_id": run_id,
+            "resumed_from_run_id": prev_run_id,
             "manifest": args.manifest,
             "backend": args.backend,
             "model": args.model,
@@ -1907,6 +2022,9 @@ def main(argv: list[str] | None = None) -> int:
             runner_bin=args.runner_bin,
             reasoning_effort=args.reasoning_effort,
         )
+        tr.setdefault("attempt_id", str(uuid.uuid4()))
+        tr.setdefault("run_id", run_id)
+        tr.setdefault("prompt_fp", prompt_template_fingerprint(arm))
         return _record_trial(arm, task, tr)
 
     has_hard_cap = args.max_total_tokens > 0 or args.max_cost_usd > 0.0
@@ -1917,6 +2035,11 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
         for item in work_items:
+            if resumed_unknown_usage_reason:
+                budget_stopped = True
+                budget_stop_reason = resumed_unknown_usage_reason
+                print(f"BUDGET STOP: {budget_stop_reason}", flush=True)
+                break
             total_charged_tokens = spent_tokens + cached_tokens
             total_charged_cost_usd = spent_cost_usd + cached_cost_usd
             if args.max_total_tokens > 0 and total_charged_tokens >= args.max_total_tokens:
