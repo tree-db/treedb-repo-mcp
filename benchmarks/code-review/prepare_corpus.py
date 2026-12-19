@@ -1441,6 +1441,12 @@ def validate_manifests(manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR) -> dic
             q8_claim_gap += 1
             if is_clean is not False:
                 errors.append(f"qualify_n8[{idx}]: claim_or_test_gap task must have is_clean=false")
+        for exp_field in ("expected_layers_total", "expected_claims_total"):
+            exp_val = t.get(exp_field)
+            if not isinstance(exp_val, int) or isinstance(exp_val, bool) or exp_val < 1:
+                errors.append(
+                    f"qualify_n8[{idx}]: {exp_field} must be a positive integer >= 1, got {exp_val!r}"
+                )
 
     if q8_hard < 2 or q8_clean < 2 or q8_claim_gap < 1:
         errors.append(

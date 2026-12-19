@@ -88,6 +88,45 @@ class TestQualifyManifestAndArms(unittest.TestCase):
         tids = {t["task_id"] for t in manifest["tasks"]}
         self.assertIn("qual_hard__treedb__462", tids)
 
+        # Every task in qualify_n8.json carries positive integer independent Pass 1 expectations.
+        self.assertEqual(len(manifest["tasks"]), 8)
+        complete_trials = []
+        for t in manifest["tasks"]:
+            el = t.get("expected_layers_total")
+            ec = t.get("expected_claims_total")
+            self.assertIsInstance(el, int)
+            self.assertNotIsInstance(el, bool)
+            self.assertGreaterEqual(el, 1)
+            self.assertIsInstance(ec, int)
+            self.assertNotIsInstance(ec, bool)
+            self.assertGreaterEqual(ec, 1)
+            complete_trials.append(
+                {
+                    "task": {"task_id": t["task_id"]},
+                    "arm": "arm6_layered_ci_complement",
+                    "model": "model-q8-p1",
+                    "reasoning_effort": "medium",
+                    "ok": True,
+                    "wall_seconds": 5.0,
+                    "total_tokens": 5000,
+                    "findings": [],
+                    "pass1": {
+                        "valid_json": True,
+                        "change_layers": [f"layer-{i}" for i in range(el)],
+                        "layers_covered": el,
+                        "claim_ledger": [f"claim-{i}" for i in range(ec)],
+                        "claims_covered": ec,
+                    },
+                }
+            )
+        rep = qm.score_qualification_trials(complete_trials, manifest=manifest)
+        p1 = rep["scorecard"][0]["pass1"]
+        self.assertIsNotNone(p1["layer_coverage"])
+        self.assertIsNotNone(p1["claim_coverage"])
+        self.assertAlmostEqual(p1["layer_coverage"], 1.0)
+        self.assertAlmostEqual(p1["claim_coverage"], 1.0)
+        self.assertEqual(p1["status"], qm.STATUS_QUALIFIED)
+
     def test_mutated_qualify_n8_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="qual_manifest_test_") as td:
             mdir = Path(td) / "manifests"
@@ -118,6 +157,17 @@ class TestQualifyManifestAndArms(unittest.TestCase):
             qpath.write_text(json.dumps(bad_hard), encoding="utf-8")
             with self.assertRaises(pc.CorpusError):
                 pc.validate_manifests(mdir)
+
+            for exp_field in ("expected_layers_total", "expected_claims_total"):
+                for bad_val in (None, 0, -1, True):
+                    bad_exp = copy.deepcopy(orig)
+                    if bad_val is None:
+                        bad_exp["tasks"][0].pop(exp_field, None)
+                    else:
+                        bad_exp["tasks"][0][exp_field] = bad_val
+                    qpath.write_text(json.dumps(bad_exp), encoding="utf-8")
+                    with self.assertRaises(pc.CorpusError, msg=f"{exp_field}={bad_val!r}"):
+                        pc.validate_manifests(mdir)
 
     def test_arm6_and_arm7_definitions_preserve_existing_arms(self) -> None:
         for existing in (
@@ -1967,7 +2017,18 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         manifest_no_exp = json.loads(
             (pc.DEFAULT_MANIFESTS_DIR / "qualify_n8.json").read_text(encoding="utf-8")
         )
-        task_462 = next(t for t in manifest_no_exp["tasks"] if t["task_id"] == "qual_hard__treedb__462")
+        task_462 = dict(
+            next(t for t in manifest_no_exp["tasks"] if t["task_id"] == "qual_hard__treedb__462")
+        )
+        for key in (
+            "expected_layers_total",
+            "expected_layer_count",
+            "expected_layers",
+            "expected_claims_total",
+            "expected_claim_count",
+            "expected_claims",
+        ):
+            task_462.pop(key, None)
         self_reported = {
             "task": task_462,
             "arm": "arm6_layered_ci_complement",
@@ -2369,6 +2430,90 @@ class TestQualifyModelsScorecard(unittest.TestCase):
                 est_tokens_per_trial=0,
             ),
         )
+
+    def test_prior_budget_charges_included_in_report_without_counting_as_trials(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="qual_prior_charges_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=2)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            retry_cost = 0.002
+            checkpoint_path = td_path / "resumed_checkpoint.json"
+            checkpoint = {
+                "manifest": str(manifest_path),
+                "backend": "codex",
+                "model": "gpt-6.2-medium",
+                "reasoning_effort": "medium",
+                "prior_budget_charges": [
+                    {
+                        "arm": "arm6_layered_ci_complement",
+                        "task_id": manifest["tasks"][0]["task_id"],
+                        "ok": False,
+                        "budget_charged_tokens": 45000,
+                        "budget_charged_cost_usd": 1.08,
+                        "usage_unknown": True,
+                        "error": "codex timed out after 240s",
+                    },
+                    # Malformed/zero entries must be ignored.
+                    {"budget_charged_tokens": 0, "budget_charged_cost_usd": 0.0},
+                    {"budget_charged_tokens": -100, "budget_charged_cost_usd": -0.5},
+                    {"budget_charged_tokens": True, "budget_charged_cost_usd": False},
+                    "not-a-dict",
+                ],
+                "arms": {
+                    "arm6_layered_ci_complement": [
+                        {
+                            "task": manifest["tasks"][0],
+                            "arm": "arm6_layered_ci_complement",
+                            "backend": "codex",
+                            "model": "gpt-6.2-medium",
+                            "reasoning_effort": "medium",
+                            "ok": True,
+                            "wall_seconds": 2.0,
+                            "total_tokens": 100,
+                            "input_tokens": 80,
+                            "output_tokens": 20,
+                            "cost_usd": retry_cost,
+                            "findings": [],
+                        }
+                    ]
+                },
+            }
+            checkpoint_path.write_text(json.dumps(checkpoint), encoding="utf-8")
+
+            out_json = td_path / "scorecard.json"
+            out_md = td_path / "scorecard.md"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = qm.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--input",
+                        str(checkpoint_path),
+                        "--format",
+                        "json",
+                        "--out-json",
+                        str(out_json),
+                        "--out-md",
+                        str(out_md),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            report = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(len(report["scorecard"]), 1)
+            self.assertEqual(report["scorecard"][0]["trials"], 1)
+            b = report["budget_summary"]
+            self.assertEqual(b["total_trials"], 1)
+            self.assertEqual(b["prior_budget_charges_count"], 1)
+            self.assertEqual(b["prior_budget_charged_tokens"], 45000)
+            self.assertAlmostEqual(b["prior_budget_charged_cost_usd"], 1.08, places=4)
+            self.assertEqual(b["total_tokens"], 45100)
+            self.assertAlmostEqual(b["estimated_cost_usd"], round(1.08 + retry_cost, 4), places=4)
+            md = out_md.read_text(encoding="utf-8")
+            self.assertIn("Total trials: **1**", md)
+            self.assertIn("45,100", md)
+            self.assertIn("Prior-attempt budget charges", md)
+            self.assertIn("$1.0820", md)
 
 
 if __name__ == "__main__":

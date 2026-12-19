@@ -566,11 +566,22 @@ def flatten_trial_records(payload: Any) -> list[dict[str, Any]]:
     raise ValueError("unrecognized trial JSON structure (expected 'arms' dict or 'trials' list)")
 
 
+def extract_prior_budget_charges(payload: Any) -> list[dict[str, Any]]:
+    """Extract top-level `prior_budget_charges` entries from resumed runner checkpoints."""
+    if not isinstance(payload, dict):
+        return []
+    raw = payload.get("prior_budget_charges")
+    if not isinstance(raw, list):
+        return []
+    return [dict(entry) for entry in raw if isinstance(entry, dict)]
+
+
 def score_qualification_trials(
     trials: Sequence[dict[str, Any]],
     *,
     manifest: dict[str, Any] | None = None,
     thresholds: dict[str, dict[str, float]] | None = None,
+    prior_budget_charges: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Deterministically score trials per `(model, effort)` across Pass 1, Pass 2, and Pass 3."""
     eff_thresholds = {
@@ -591,8 +602,23 @@ def score_qualification_trials(
 
     scorecard: list[dict[str, Any]] = []
     per_task: list[dict[str, Any]] = []
-    total_tokens_all = 0
-    total_cost_all = 0.0
+    prior_charges_count = 0
+    prior_charged_tokens = 0
+    prior_charged_cost = 0.0
+    for entry in prior_budget_charges or ():
+        if not isinstance(entry, dict):
+            continue
+        raw_tok = entry.get("budget_charged_tokens")
+        p_tok = int(float(raw_tok)) if (_is_finite_number(raw_tok) and float(raw_tok) > 0) else 0
+        raw_cost = entry.get("budget_charged_cost_usd")
+        p_cost = float(raw_cost) if (_is_finite_number(raw_cost) and float(raw_cost) > 0) else 0.0
+        if p_tok > 0 or p_cost > 0.0:
+            prior_charges_count += 1
+            prior_charged_tokens += p_tok
+            prior_charged_cost += p_cost
+
+    total_tokens_all = prior_charged_tokens
+    total_cost_all = prior_charged_cost
     total_trials_all = 0
     total_clean_skipped = 0
     total_clean_prs = 0
@@ -909,6 +935,9 @@ def score_qualification_trials(
             "total_trials": total_trials_all,
             "total_tokens": total_tokens_all,
             "estimated_cost_usd": round(total_cost_all, 4),
+            "prior_budget_charges_count": prior_charges_count,
+            "prior_budget_charged_tokens": prior_charged_tokens,
+            "prior_budget_charged_cost_usd": round(prior_charged_cost, 4),
             "clean_prs_evaluated": total_clean_prs,
             "clean_prs_defender_skipped": total_clean_skipped,
         },
@@ -968,6 +997,17 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"- Clean-PR Defender zero-cost skips: **{b.get('clean_prs_defender_skipped', 0)} / {b.get('clean_prs_evaluated', 0)}**",
         ]
     )
+    if (
+        b.get("prior_budget_charges_count", 0)
+        or b.get("prior_budget_charged_tokens", 0)
+        or b.get("prior_budget_charged_cost_usd", 0.0)
+    ):
+        lines.append(
+            f"- Prior-attempt budget charges (not counted as trials): "
+            f"**{b.get('prior_budget_charges_count', 0)}** "
+            f"({b.get('prior_budget_charged_tokens', 0):,} tokens, "
+            f"${float(b.get('prior_budget_charged_cost_usd', 0.0)):.4f})"
+        )
 
     notes_lines: list[str] = []
     for row in report.get("scorecard") or []:
@@ -1106,15 +1146,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     all_trials: list[dict[str, Any]] = []
+    all_prior_charges: list[dict[str, Any]] = []
     for raw_path in args.input:
         payload = json.loads(Path(raw_path).read_text(encoding="utf-8"))
         all_trials.extend(flatten_trial_records(payload))
+        all_prior_charges.extend(extract_prior_budget_charges(payload))
 
     thresholds = None
     if args.thresholds_json:
         thresholds = json.loads(args.thresholds_json.read_text(encoding="utf-8"))
 
-    report = score_qualification_trials(all_trials, manifest=manifest, thresholds=thresholds)
+    report = score_qualification_trials(
+        all_trials,
+        manifest=manifest,
+        thresholds=thresholds,
+        prior_budget_charges=all_prior_charges,
+    )
     md = render_markdown_report(report)
     if args.out_json:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
