@@ -1148,3 +1148,336 @@ func NamedReturnExplicitNilLeaks(bad bool) (f *os.File, err error) {
 	expectRule("NamedReturnDifferentVarLeaks", "NamedReturnExplicitNilLeaks", "resource-leak-early-return", 1)
 	expectRule("NamedReturnExplicitNilLeaks", "", "resource-leak-early-return", 1)
 }
+
+func TestGoPerfLifecycleAnalyzer_CodexPR620Round3Regressions(t *testing.T) {
+	src := `package sample
+
+import (
+	"encoding/binary"
+	"errors"
+	"os"
+	"sync"
+)
+
+// 1. PRRT_kwDOV7_xSs7Gddon: release calls on assignment RHS and stmt initializers.
+func AssignCloseSafe() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	err = f.Close()
+	return err
+}
+
+func IfInitCloseSafe() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func AssignWrappedCloseSafe() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	err = errors.Join(err, f.Close())
+	return err
+}
+
+func AssignCloseClosureStillLeaks() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	fn := func() error { return f.Close() }
+	_ = fn
+	return nil
+}
+
+func ForInitCloseSafe() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	for err := f.Close(); err != nil; {
+		return err
+	}
+	return nil
+}
+
+// 2. PRRT_kwDOV7_xSs7Gddop: propagate resource acquisitions out of loop bodies.
+func InfiniteLoopBreakWarns(mu *sync.Mutex, ch chan int) {
+	for {
+		mu.Lock()
+		break
+	}
+	ch <- 1
+}
+
+func InfiniteLoopConditionalBreakWarns(mu *sync.Mutex, b bool, ch chan int) {
+	for {
+		mu.Lock()
+		if b {
+			break
+		}
+		mu.Unlock()
+	}
+	ch <- 1
+}
+
+func ConditionalForBreakWarns(mu *sync.Mutex, ch chan int) {
+	for i := 0; i < 3; i++ {
+		mu.Lock()
+		break
+	}
+	ch <- 1
+}
+
+func ConditionalForBodyWarns(mu *sync.Mutex, b bool, ch chan int) {
+	for i := 0; i < 3; i++ {
+		if b {
+			mu.Lock()
+		}
+	}
+	ch <- 1
+}
+
+func RangeLoopBreakWarns(xs []int, mu *sync.Mutex, ch chan int) {
+	for _, x := range xs {
+		_ = x
+		mu.Lock()
+		break
+	}
+	ch <- 1
+}
+
+func LabeledOuterBreakWarns(x int, mu *sync.Mutex, ch chan int) {
+outer:
+	for {
+		switch x {
+		case 1:
+			mu.Lock()
+			break outer
+		}
+		mu.Unlock()
+	}
+	ch <- 1
+}
+
+func SwitchBreakInsideLoopWarns(x int, mu *sync.Mutex, ch chan int) {
+	for {
+		switch x {
+		case 1:
+			mu.Lock()
+			break
+		}
+		break
+	}
+	ch <- 1
+}
+
+func InfiniteLoopUnlockedBreakSafe(mu *sync.Mutex, ch chan int) {
+	for {
+		mu.Lock()
+		mu.Unlock()
+		break
+	}
+	ch <- 1
+}
+
+// 3. PRRT_kwDOV7_xSs7Gddoq: record taint introduced by var declarations.
+func VarWireAllocWarns(hdr []byte) []byte {
+	var n = binary.BigEndian.Uint32(hdr)
+	return make([]byte, n)
+}
+
+func VarGroupedWireAllocWarns(hdr []byte) []byte {
+	var (
+		n   = binary.BigEndian.Uint32(hdr)
+		buf = make([]byte, n)
+	)
+	return buf
+}
+
+func VarMinClampedSafe(size int) []byte {
+	var n = min(size, 1024)
+	return make([]byte, n)
+}
+
+func VarConstSafe() []byte {
+	var n = 256
+	return make([]byte, n)
+}
+
+// 4. PRRT_kwDOV7_xSs7Gddor: analyze function literals with their own control-flow state.
+func FuncLitCappedOuterSafe(n int) []byte {
+	get := func() []byte {
+		if n > 1024 {
+			return nil
+		}
+		return make([]byte, n)
+	}
+	return get()
+}
+
+func FuncLitUncappedOuterWarns(n int) []byte {
+	get := func() []byte {
+		return make([]byte, n)
+	}
+	return get()
+}
+
+func FuncLitOwnUncappedParamWarns() []byte {
+	get := func(m int) []byte {
+		return make([]byte, m)
+	}
+	return get(10)
+}
+
+func FuncLitOwnCappedParamSafe() []byte {
+	get := func(m int) []byte {
+		if m > 1024 {
+			return nil
+		}
+		return make([]byte, m)
+	}
+	return get(10)
+}
+
+func FuncLitCapDoesNotEscapeToOuter(n int) []byte {
+	get := func() []byte {
+		if n > 1024 {
+			return nil
+		}
+		return make([]byte, n)
+	}
+	_ = get()
+	return make([]byte, n)
+}
+
+func FuncLitNamedReturnSafe() func() (*os.File, error) {
+	return func() (f *os.File, err error) {
+		f, err = os.Open("x")
+		if err != nil {
+			return
+		}
+		return
+	}
+}
+
+func FuncLitShadowedNonIntSafe(n int) []byte {
+	get := func(n []byte) []byte {
+		return make([]byte, len(n))
+	}
+	return get(nil)
+}
+`
+	dir := t.TempDir()
+	full := filepath.Join(dir, "codex_r3.go")
+	if err := os.WriteFile(full, []byte(src), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	spans := collectChangedFuncSpans(dir, []string{"codex_r3.go"}, nil, true)
+	diags := analyzeGoResourceLifecycle(spans, nil)
+
+	lineOf := func(substr string) int {
+		t.Helper()
+		for i, ln := range strings.Split(src, "\n") {
+			if strings.Contains(ln, substr) {
+				return i + 1
+			}
+		}
+		t.Fatalf("substring %q not found in fixture", substr)
+		return 0
+	}
+
+	diagsInFunc := func(funcName, nextFuncName string) []StaticDiagnostic {
+		start := lineOf("func " + funcName)
+		end := 1 << 30
+		if nextFuncName != "" {
+			end = lineOf("func " + nextFuncName)
+		}
+		var out []StaticDiagnostic
+		for _, d := range diags {
+			if d.Line >= start && d.Line < end {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+
+	expectRule := func(funcName, nextFuncName, rule string, wantCount int) {
+		t.Helper()
+		got := diagsInFunc(funcName, nextFuncName)
+		count := 0
+		for _, d := range got {
+			if d.Rule == rule {
+				count++
+			}
+		}
+		if count != wantCount || len(got) != wantCount {
+			t.Errorf("%s: want %d %q diagnostic(s) and 0 others, got: %+v", funcName, wantCount, rule, got)
+		}
+	}
+
+	expectRules := func(funcName, nextFuncName string, wantRules ...string) {
+		t.Helper()
+		got := diagsInFunc(funcName, nextFuncName)
+		for _, want := range wantRules {
+			found := false
+			for _, d := range got {
+				if d.Rule == want {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("%s: expected rule %q, got: %+v", funcName, want, got)
+			}
+		}
+	}
+
+	expectNone := func(funcName, nextFuncName string) {
+		t.Helper()
+		if got := diagsInFunc(funcName, nextFuncName); len(got) != 0 {
+			t.Errorf("%s: expected 0 diagnostics, got: %+v", funcName, got)
+		}
+	}
+
+	// 1. Release calls on assignment RHS and statement initializers.
+	expectNone("AssignCloseSafe", "IfInitCloseSafe")
+	expectNone("IfInitCloseSafe", "AssignWrappedCloseSafe")
+	expectNone("AssignWrappedCloseSafe", "AssignCloseClosureStillLeaks")
+	expectRule("AssignCloseClosureStillLeaks", "ForInitCloseSafe", "resource-leak-early-return", 1)
+	expectNone("ForInitCloseSafe", "InfiniteLoopBreakWarns")
+
+	// 2. Resource propagation out of loop bodies.
+	expectRules("InfiniteLoopBreakWarns", "InfiniteLoopConditionalBreakWarns", "blocking-op-while-locked", "resource-leak-early-return")
+	expectRules("InfiniteLoopConditionalBreakWarns", "ConditionalForBreakWarns", "blocking-op-while-locked", "resource-leak-early-return")
+	expectRules("ConditionalForBreakWarns", "ConditionalForBodyWarns", "blocking-op-while-locked", "resource-leak-early-return")
+	expectRules("ConditionalForBodyWarns", "RangeLoopBreakWarns", "blocking-op-while-locked", "resource-leak-early-return")
+	expectRules("RangeLoopBreakWarns", "LabeledOuterBreakWarns", "blocking-op-while-locked", "resource-leak-early-return")
+	expectRules("LabeledOuterBreakWarns", "SwitchBreakInsideLoopWarns", "blocking-op-while-locked", "resource-leak-early-return")
+	expectRules("SwitchBreakInsideLoopWarns", "InfiniteLoopUnlockedBreakSafe", "blocking-op-while-locked", "resource-leak-early-return")
+	expectNone("InfiniteLoopUnlockedBreakSafe", "VarWireAllocWarns")
+
+	// 3. Taint introduced by var declarations.
+	expectRule("VarWireAllocWarns", "VarGroupedWireAllocWarns", "unbounded-alloc-from-input", 1)
+	expectRule("VarGroupedWireAllocWarns", "VarMinClampedSafe", "unbounded-alloc-from-input", 1)
+	expectNone("VarMinClampedSafe", "VarConstSafe")
+	expectNone("VarConstSafe", "FuncLitCappedOuterSafe")
+
+	// 4. Function literals analyzed with their own control-flow state.
+	expectNone("FuncLitCappedOuterSafe", "FuncLitUncappedOuterWarns")
+	expectRule("FuncLitUncappedOuterWarns", "FuncLitOwnUncappedParamWarns", "unbounded-alloc-from-input", 1)
+	expectRule("FuncLitOwnUncappedParamWarns", "FuncLitOwnCappedParamSafe", "unbounded-alloc-from-input", 1)
+	expectNone("FuncLitOwnCappedParamSafe", "FuncLitCapDoesNotEscapeToOuter")
+	expectRule("FuncLitCapDoesNotEscapeToOuter", "FuncLitNamedReturnSafe", "unbounded-alloc-from-input", 1)
+	expectNone("FuncLitNamedReturnSafe", "FuncLitShadowedNonIntSafe")
+	expectNone("FuncLitShadowedNonIntSafe", "")
+}

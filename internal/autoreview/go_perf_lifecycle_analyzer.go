@@ -759,6 +759,13 @@ type resourceAcquire struct {
 	reported    bool
 }
 
+type breakFrame struct {
+	labels    []string
+	isLoop    bool
+	breaks    []branchState
+	continues []branchState
+}
+
 type lifecycleChecker struct {
 	span      goFuncSpan
 	diffHunks map[string][]DiffHunk
@@ -769,6 +776,8 @@ type lifecycleChecker struct {
 	taintedVars map[string]string // varName -> origin label
 	// Named return result identifiers for resolving bare `return` ownership transfers.
 	namedReturns map[string]bool
+	// Active loop/switch/select frames for break/continue propagation.
+	breakStack []breakFrame
 }
 
 func analyzeGoResourceLifecycle(changedSpans []goFuncSpan, diffHunks map[string][]DiffHunk) []StaticDiagnostic {
@@ -869,6 +878,39 @@ func sortedAcquires(m map[string]*resourceAcquire) []*resourceAcquire {
 	return out
 }
 
+func (lc *lifecycleChecker) pushBreakFrame(labels []string, isLoop bool) int {
+	idx := len(lc.breakStack)
+	lc.breakStack = append(lc.breakStack, breakFrame{
+		labels: labels,
+		isLoop: isLoop,
+	})
+	return idx
+}
+
+func (lc *lifecycleChecker) popBreakFrame(idx int) breakFrame {
+	frame := lc.breakStack[idx]
+	lc.breakStack = lc.breakStack[:idx]
+	return frame
+}
+
+func (lc *lifecycleChecker) findBreakTarget(label *ast.Ident, loopOnly bool) *breakFrame {
+	for i := len(lc.breakStack) - 1; i >= 0; i-- {
+		fr := &lc.breakStack[i]
+		if loopOnly && !fr.isLoop {
+			continue
+		}
+		if label == nil {
+			return fr
+		}
+		for _, l := range fr.labels {
+			if l == label.Name {
+				return fr
+			}
+		}
+	}
+	return nil
+}
+
 func (lc *lifecycleChecker) walkBlock(
 	block *ast.BlockStmt,
 	held map[string]*resourceAcquire,
@@ -884,6 +926,15 @@ func (lc *lifecycleChecker) walkBlock(
 	var lastAssignAcq *resourceAcquire
 
 	for _, stmt := range block.List {
+		var labels []string
+		for {
+			ls, ok := stmt.(*ast.LabeledStmt)
+			if !ok {
+				break
+			}
+			labels = append(labels, ls.Label.Name)
+			stmt = ls.Stmt
+		}
 		stmtLine := lc.span.fset.Position(stmt.Pos()).Line
 		switch s := stmt.(type) {
 		case *ast.DeferStmt:
@@ -948,6 +999,9 @@ func (lc *lifecycleChecker) walkBlock(
 			// and wire-decoded integer sizes (binary.*Endian.Uint*).
 			lc.recordAssignTaints(s, curCapped)
 			lc.checkExprsInStmt(s, curLocked, curCapped)
+			for _, rhs := range s.Rhs {
+				releaseFromExpr(rhs, curHeld, curLocked)
+			}
 			if acq, ok := lc.matchAssignAcquire(s, stmtLine); ok {
 				curHeld[acq.key] = acq
 				lastAssignAcq = acq
@@ -956,7 +1010,7 @@ func (lc *lifecycleChecker) walkBlock(
 			lastAssignAcq = nil
 
 		case *ast.DeclStmt:
-			lc.checkExprsInStmt(s, curLocked, curCapped)
+			lc.checkDeclStmt(s, curLocked, curCapped)
 			lastAssignAcq = nil
 
 		case *ast.SendStmt:
@@ -1051,6 +1105,7 @@ func (lc *lifecycleChecker) walkBlock(
 		case *ast.SelectStmt:
 			hasDefault := selectHasDefault(s)
 			if s.Body != nil {
+				frameIdx := lc.pushBreakFrame(labels, false)
 				sawClause := false
 				var surviving []branchState
 				for _, clause := range s.Body.List {
@@ -1071,6 +1126,8 @@ func (lc *lifecycleChecker) walkBlock(
 						})
 					}
 				}
+				frame := lc.popBreakFrame(frameIdx)
+				surviving = append(surviving, frame.breaks...)
 				if sawClause {
 					if len(surviving) == 0 {
 						return curHeld, curLocked, curCapped, true
@@ -1091,6 +1148,7 @@ func (lc *lifecycleChecker) walkBlock(
 			}
 			lc.checkExprsInStmt(s.Tag, curLocked, curCapped)
 			if s.Body != nil {
+				frameIdx := lc.pushBreakFrame(labels, false)
 				hasDefault := false
 				var surviving []branchState
 				for _, clause := range s.Body.List {
@@ -1110,6 +1168,8 @@ func (lc *lifecycleChecker) walkBlock(
 						})
 					}
 				}
+				frame := lc.popBreakFrame(frameIdx)
+				surviving = append(surviving, frame.breaks...)
 				if !hasDefault {
 					// Without a default clause, the incoming state can bypass every case.
 					surviving = append(surviving, branchState{
@@ -1127,16 +1187,86 @@ func (lc *lifecycleChecker) walkBlock(
 
 		case *ast.ForStmt:
 			if s.Init != nil {
-				lc.walkBlock(&ast.BlockStmt{List: []ast.Stmt{s.Init}}, curHeld, curLocked, curCapped)
+				initBlock := &ast.BlockStmt{List: []ast.Stmt{s.Init}}
+				var initExits bool
+				curHeld, curLocked, curCapped, initExits = lc.walkBlock(initBlock, curHeld, curLocked, curCapped)
+				if initExits {
+					return curHeld, curLocked, curCapped, true
+				}
 			}
 			lc.checkExprsInStmt(s.Cond, curLocked, curCapped)
 			lc.checkExprsInStmt(s.Post, curLocked, curCapped)
-			lc.walkBlock(s.Body, curHeld, curLocked, curCapped)
+			frameIdx := lc.pushBreakFrame(labels, true)
+			bodyHeld, bodyLocked, bodyCapped, bodyExits := lc.walkBlock(s.Body, curHeld, curLocked, curCapped)
+			frame := lc.popBreakFrame(frameIdx)
+
+			var surviving []branchState
+			surviving = append(surviving, frame.breaks...)
+			if s.Cond != nil {
+				// Conditional loops may exit after zero iterations, after a continue,
+				// or after completing the body.
+				surviving = append(surviving, branchState{
+					held:   curHeld,
+					locked: curLocked,
+					capped: curCapped,
+				})
+				surviving = append(surviving, frame.continues...)
+				if !bodyExits {
+					surviving = append(surviving, branchState{
+						held:   bodyHeld,
+						locked: bodyLocked,
+						capped: bodyCapped,
+					})
+				}
+			}
+			if len(surviving) == 0 {
+				return curHeld, curLocked, curCapped, true
+			}
+			curHeld, curLocked, curCapped = mergeBranchStates(surviving)
 			lastAssignAcq = nil
 
 		case *ast.RangeStmt:
 			lc.checkExprsInStmt(s.X, curLocked, curCapped)
-			lc.walkBlock(s.Body, curHeld, curLocked, curCapped)
+			frameIdx := lc.pushBreakFrame(labels, true)
+			bodyHeld, bodyLocked, bodyCapped, bodyExits := lc.walkBlock(s.Body, curHeld, curLocked, curCapped)
+			frame := lc.popBreakFrame(frameIdx)
+
+			surviving := []branchState{
+				{held: curHeld, locked: curLocked, capped: curCapped},
+			}
+			surviving = append(surviving, frame.breaks...)
+			surviving = append(surviving, frame.continues...)
+			if !bodyExits {
+				surviving = append(surviving, branchState{
+					held:   bodyHeld,
+					locked: bodyLocked,
+					capped: bodyCapped,
+				})
+			}
+			curHeld, curLocked, curCapped = mergeBranchStates(surviving)
+			lastAssignAcq = nil
+
+		case *ast.BranchStmt:
+			if s.Tok == token.BREAK {
+				if target := lc.findBreakTarget(s.Label, false); target != nil {
+					target.breaks = append(target.breaks, branchState{
+						held:   cloneAcquireMap(curHeld),
+						locked: cloneAcquireMap(curLocked),
+						capped: cloneBoolMap(curCapped),
+					})
+				}
+				return curHeld, curLocked, curCapped, true
+			}
+			if s.Tok == token.CONTINUE {
+				if target := lc.findBreakTarget(s.Label, true); target != nil {
+					target.continues = append(target.continues, branchState{
+						held:   cloneAcquireMap(curHeld),
+						locked: cloneAcquireMap(curLocked),
+						capped: cloneBoolMap(curCapped),
+					})
+				}
+				return curHeld, curLocked, curCapped, true
+			}
 			lastAssignAcq = nil
 
 		case *ast.BlockStmt:
@@ -1419,6 +1549,35 @@ func matchReleaseCall(ce *ast.CallExpr) (string, string, bool) {
 	return "", "", false
 }
 
+// releaseFromExpr removes resources released by synchronously evaluated call
+// expressions on assignment right-hand sides (e.g. `err = f.Close()`,
+// `if err := f.Close(); err != nil`, `err = errors.Join(err, f.Close())`).
+// It intentionally does not descend into function literals or short-circuiting
+// binary expressions.
+func releaseFromExpr(expr ast.Expr, held, locked map[string]*resourceAcquire) {
+	if expr == nil {
+		return
+	}
+	ce, ok := unwrapParens(expr).(*ast.CallExpr)
+	if !ok {
+		return
+	}
+	if key, relKind, hit := matchReleaseCall(ce); hit {
+		if acq, exists := held[key]; exists && acq.releaseKind == relKind {
+			delete(held, key)
+		}
+		if acq, exists := locked[key]; exists && acq.releaseKind == relKind {
+			delete(locked, key)
+		}
+	}
+	if sel, ok := ce.Fun.(*ast.SelectorExpr); ok {
+		releaseFromExpr(sel.X, held, locked)
+	}
+	for _, arg := range ce.Args {
+		releaseFromExpr(arg, held, locked)
+	}
+}
+
 type relCall struct {
 	key  string
 	kind string
@@ -1555,11 +1714,18 @@ func isErrNotNilCond(cond ast.Expr, errVar string) bool {
 // --- Unbounded Allocation Taint Checks ---
 
 func collectNamedReturns(fd *ast.FuncDecl) map[string]bool {
-	var named map[string]bool
-	if fd == nil || fd.Type == nil || fd.Type.Results == nil {
+	if fd == nil {
 		return nil
 	}
-	for _, field := range fd.Type.Results.List {
+	return collectNamedReturnsFromFuncType(fd.Type)
+}
+
+func collectNamedReturnsFromFuncType(ft *ast.FuncType) map[string]bool {
+	var named map[string]bool
+	if ft == nil || ft.Results == nil {
+		return nil
+	}
+	for _, field := range ft.Results.List {
 		for _, name := range field.Names {
 			if name != nil && name.Name != "_" && name.Name != "" {
 				if named == nil {
@@ -1573,17 +1739,30 @@ func collectNamedReturns(fd *ast.FuncDecl) map[string]bool {
 }
 
 func collectTaintedSizeParams(fd *ast.FuncDecl) map[string]string {
-	tainted := make(map[string]string)
-	if fd == nil || fd.Type == nil || fd.Type.Params == nil {
+	if fd == nil {
+		return make(map[string]string)
+	}
+	return collectTaintedSizeParamsFromFuncType(fd.Type, nil)
+}
+
+func collectTaintedSizeParamsFromFuncType(ft *ast.FuncType, base map[string]string) map[string]string {
+	tainted := make(map[string]string, len(base))
+	for k, v := range base {
+		tainted[k] = v
+	}
+	if ft == nil || ft.Params == nil {
 		return tainted
 	}
-	for _, field := range fd.Type.Params.List {
-		if !isIntegerSizeType(field.Type) {
-			continue
-		}
+	for _, field := range ft.Params.List {
+		isInt := isIntegerSizeType(field.Type)
 		for _, name := range field.Names {
-			if name != nil && name.Name != "_" {
+			if name == nil || name.Name == "_" {
+				continue
+			}
+			if isInt {
 				tainted[name.Name] = fmt.Sprintf("parameter %q", name.Name)
+			} else {
+				delete(tainted, name.Name)
 			}
 		}
 	}
@@ -1601,6 +1780,50 @@ func isIntegerSizeType(expr ast.Expr) bool {
 		return true
 	}
 	return false
+}
+
+func (lc *lifecycleChecker) checkDeclStmt(ds *ast.DeclStmt, locked map[string]*resourceAcquire, capped map[string]bool) {
+	gd, ok := ds.Decl.(*ast.GenDecl)
+	if !ok || gd.Tok != token.VAR {
+		lc.checkExprsInStmt(ds, locked, capped)
+		return
+	}
+	for _, spec := range gd.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			lc.checkExprsInStmt(spec, locked, capped)
+			continue
+		}
+		for _, val := range vs.Values {
+			lc.checkExprsInStmt(val, locked, capped)
+		}
+		if len(vs.Values) == len(vs.Names) {
+			for i, name := range vs.Names {
+				lc.recordBindingTaint(name, vs.Values[i], capped)
+			}
+		}
+	}
+}
+
+func (lc *lifecycleChecker) recordBindingTaint(id *ast.Ident, rhs ast.Expr, capped map[string]bool) {
+	if id == nil || id.Name == "_" || rhs == nil {
+		return
+	}
+	// Clamping via min(x, cap) clears taint only when at least one operand is bounded.
+	if lc.isMinClampedExpr(rhs, capped) {
+		capped[id.Name] = true
+		return
+	}
+	// Keep destination capped only when the RHS is a pure constant/literal,
+	// a capped/untainted value, or a provably non-enlarging expression.
+	if lc.isPreservedCappedExpr(rhs, capped) {
+		capped[id.Name] = true
+		return
+	}
+	if origin, isTainted := lc.exprTaintOrigin(rhs, capped); isTainted {
+		lc.taintedVars[id.Name] = origin
+	}
+	delete(capped, id.Name)
 }
 
 func (lc *lifecycleChecker) recordAssignTaints(as *ast.AssignStmt, capped map[string]bool) {
@@ -1629,21 +1852,7 @@ func (lc *lifecycleChecker) recordAssignTaints(as *ast.AssignStmt, capped map[st
 			delete(capped, id.Name)
 			continue
 		}
-		// Clamping via min(x, cap) clears taint only when at least one operand is bounded.
-		if lc.isMinClampedExpr(rhs, capped) {
-			capped[id.Name] = true
-			continue
-		}
-		// Keep destination capped only when the RHS is a pure constant/literal,
-		// a capped/untainted value, or a provably non-enlarging expression.
-		if lc.isPreservedCappedExpr(rhs, capped) {
-			capped[id.Name] = true
-			continue
-		}
-		if origin, isTainted := lc.exprTaintOrigin(rhs, capped); isTainted {
-			lc.taintedVars[id.Name] = origin
-		}
-		delete(capped, id.Name)
+		lc.recordBindingTaint(id, rhs, capped)
 	}
 }
 
@@ -1811,12 +2020,40 @@ func (lc *lifecycleChecker) isMinClampedExpr(expr ast.Expr, capped map[string]bo
 	return false
 }
 
+func (lc *lifecycleChecker) analyzeFuncLit(fl *ast.FuncLit) {
+	if fl == nil || fl.Body == nil {
+		return
+	}
+	sub := &lifecycleChecker{
+		span:         lc.span,
+		diffHunks:    lc.diffHunks,
+		reported:     lc.reported,
+		taintedVars:  collectTaintedSizeParamsFromFuncType(fl.Type, lc.taintedVars),
+		namedReturns: collectNamedReturnsFromFuncType(fl.Type),
+	}
+	initHeld := make(map[string]*resourceAcquire)
+	initLocked := make(map[string]*resourceAcquire)
+	initCapped := make(map[string]bool)
+	endHeld, _, _, exits := sub.walkBlock(fl.Body, initHeld, initLocked, initCapped)
+	if !exits {
+		endLine := lc.span.fset.Position(fl.Body.Rbrace).Line
+		for _, acq := range sortedAcquires(endHeld) {
+			sub.emitLeak(acq, endLine, "function exits")
+		}
+	}
+	lc.diags = append(lc.diags, sub.diags...)
+}
+
 func (lc *lifecycleChecker) checkAllocsInNode(node ast.Node, capped map[string]bool) {
 	if node == nil {
 		return
 	}
 	// Track `bytes.NewBuffer(make([]byte, n))` by only reporting the inner make once.
 	ast.Inspect(node, func(n ast.Node) bool {
+		if fl, isLit := n.(*ast.FuncLit); isLit {
+			lc.analyzeFuncLit(fl)
+			return false
+		}
 		ce, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
