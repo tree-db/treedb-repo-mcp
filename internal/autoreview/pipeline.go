@@ -197,6 +197,10 @@ func (f Pass3DefenderFunc) Defend(ctx context.Context, req Pass3DefendRequest) (
 	return f(ctx, req)
 }
 
+// InvariantMatcher resolves symbol-anchored invariants touched by a specific
+// review request (repo, changed paths/symbols/callers, head SHA).
+type InvariantMatcher func(ctx context.Context, req ReviewRequest) ([]TouchedInvariant, error)
+
 // MultiPassRunner orchestrates Pass 1 (decompose: change layers, boundary
 // summary, claim ledger) -> Pass 2 (5-point failure-mode rubric & conceptual
 // test audit) -> optional Pass 3 (Defender hook seam for #544).
@@ -209,6 +213,7 @@ type MultiPassRunner struct {
 	RunnerFactory     PassRunnerFactory
 	Pass3             Pass3Defender
 	TouchedInvariants []TouchedInvariant
+	InvariantMatcher  InvariantMatcher
 	Logf              func(string, ...any)
 }
 
@@ -333,7 +338,18 @@ func (m *MultiPassRunner) Pass2Audit(ctx context.Context, req ReviewRequest, pas
 		return ReviewReportV2{}, ReviewOutput{}, errors.New("autoreview: nil MultiPassRunner")
 	}
 	passCfg := m.Config.EffectivePassConfig(2)
-	prompt := BuildPass2PromptWithInvariants(m.SkillPrompt, req, pass1, m.TouchedInvariants)
+	invariants := m.TouchedInvariants
+	if m.InvariantMatcher != nil {
+		matched, mErr := m.InvariantMatcher(ctx, req)
+		if mErr != nil {
+			if m.Logf != nil {
+				m.Logf("[auto-review] warning: match touched invariants for %s#%d failed: %v", req.Repo, req.PRNumber, mErr)
+			}
+		} else {
+			invariants = matched
+		}
+	}
+	prompt := BuildPass2PromptWithInvariants(m.SkillPrompt, req, pass1, invariants)
 
 	rawRes, err := m.invokePass(ctx, 2, passCfg, req, prompt)
 	if err != nil {

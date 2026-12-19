@@ -52,6 +52,7 @@ type ManagerConfig struct {
 	PassRunnerFactory PassRunnerFactory
 	Pass3Defender     Pass3Defender
 	GuardMemoryWriter GuardMemoryWriter
+	InvariantMatcher  InvariantMatcher
 	Poster            Poster
 	QueueSize         int
 	Logf              func(string, ...any)
@@ -149,13 +150,14 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 				}
 			}
 			runner = &MultiPassRunner{
-				Config:        cfg.Config,
-				SkillPrompt:   cfg.SkillPrompt,
-				MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
-				Timeout:       timeout,
-				RunnerFactory: cfg.PassRunnerFactory,
-				Pass3:         pass3,
-				Logf:          cfg.Logf,
+				Config:           cfg.Config,
+				SkillPrompt:      cfg.SkillPrompt,
+				MCPBaseURL:       strings.TrimSpace(cfg.MCPBaseURL),
+				Timeout:          timeout,
+				RunnerFactory:    cfg.PassRunnerFactory,
+				Pass3:            pass3,
+				InvariantMatcher: cfg.InvariantMatcher,
+				Logf:             cfg.Logf,
 			}
 		} else if _, ok := runner.(reviewV2Runner); !ok {
 			supplied := runner
@@ -174,13 +176,14 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 				}
 			}
 			runner = &MultiPassRunner{
-				Config:        cfg.Config,
-				SkillPrompt:   cfg.SkillPrompt,
-				MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
-				Timeout:       timeout,
-				RunnerFactory: suppliedFactory,
-				Pass3:         pass3,
-				Logf:          cfg.Logf,
+				Config:           cfg.Config,
+				SkillPrompt:      cfg.SkillPrompt,
+				MCPBaseURL:       strings.TrimSpace(cfg.MCPBaseURL),
+				Timeout:          timeout,
+				RunnerFactory:    suppliedFactory,
+				Pass3:            pass3,
+				InvariantMatcher: cfg.InvariantMatcher,
+				Logf:             cfg.Logf,
 			}
 		}
 	} else if runner == nil {
