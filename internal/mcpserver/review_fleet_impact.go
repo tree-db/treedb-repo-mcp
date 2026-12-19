@@ -2183,6 +2183,9 @@ func classifyGoTypeExpr(
 			if _, local := localTypes[name]; local {
 				return receiverOriginOther
 			}
+			if name == "error" || name == "any" {
+				return receiverOriginUnknown
+			}
 			if isGoBuiltinType(name) {
 				return receiverOriginOther
 			}
