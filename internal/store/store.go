@@ -224,11 +224,6 @@ func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync, backgr
 	opts := treedb.OptionsForSemantic(profile, dbDir)
 	opts.IndexOuterLeavesInValueLog = true
 	opts.ValueLog.PointerThreshold = 512
-	opts.BackgroundCheckpointInterval = -1
-	opts.BackgroundCheckpointIdleDuration = -1
-	// Disable background generational value-log maintenance; TreeDB's built-in
-	// bgStorageMaintainWorker and bgVac self-maintain long-lived daemon stores.
-	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 	if bulkSync {
 		// One-shot bulk sync: disable background storage compaction and index
 		// vacuuming so finite jobs run compaction deterministically via explicit
@@ -239,12 +234,7 @@ func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync, backgr
 		opts.ValueLog.GroupedFrameCacheEntries = 512
 		opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
 	} else {
-		if backgroundIndexVacuum {
-			// Long-lived daemon serving mode: enable TreeDB's background index
-			// vacuuming alongside default-on bgStorageMaintainWorker (which also
-			// runs CollectionManager's text_v2 / vector / column-part hooks).
-			opts.BackgroundIndexVacuumInterval = 5 * time.Minute
-		} else {
+		if !backgroundIndexVacuum {
 			// Keep one-shot Open(cfg, false) callers (CLI/snapshot/import/tests)
 			// out of background index vacuuming so finite jobs stay deterministic.
 			opts.BackgroundIndexVacuumInterval = -1
