@@ -254,22 +254,21 @@ func extractWorkflowTriggers(onNode *yaml.Node) []string {
 }
 
 func classifyWorkflowTriggers(triggers []string) (prGated, nightlyOrManualOnly bool) {
-	hasPush := false
-	hasScheduleOrManual := false
+	if len(triggers) == 0 {
+		return false, false
+	}
+	allScheduleOrManual := true
 	for _, t := range triggers {
 		switch t {
 		case "pull_request", "pull_request_target":
 			prGated = true
-		case "push":
-			hasPush = true
+			allScheduleOrManual = false
 		case "schedule", "workflow_dispatch":
-			hasScheduleOrManual = true
+		default:
+			allScheduleOrManual = false
 		}
 	}
-	if !prGated && !hasPush && hasScheduleOrManual {
-		nightlyOrManualOnly = true
-	}
-	return prGated, nightlyOrManualOnly
+	return prGated, allScheduleOrManual
 }
 
 func extractWorkflowCommands(jobsNode *yaml.Node) []string {
