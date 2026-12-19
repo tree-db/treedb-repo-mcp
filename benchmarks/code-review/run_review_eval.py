@@ -773,7 +773,10 @@ def _to_decimal_usd(val: Any) -> Decimal:
 
 
 def _quantize_usd(val: Decimal) -> float:
-    return float(val.quantize(_COST_QUANT, rounding=ROUND_HALF_UP))
+    try:
+        return float(val.quantize(_COST_QUANT, rounding=ROUND_HALF_UP))
+    except InvalidOperation:
+        return float(val)
 
 
 def _parse_agy_output(stdout: str, wall: float) -> dict[str, Any]:
@@ -1951,7 +1954,7 @@ def main(argv: list[str] | None = None) -> int:
         cached_cost_usd += p_cost
         if p_needs_stop:
             entry["budget_charged_tokens"] = p_tok
-            entry["budget_charged_cost_usd"] = _quantize_usd(p_cost)
+            entry["budget_charged_cost_usd"] = float(p_cost)
             entry["usage_unknown"] = True
             if not resumed_unknown_usage_reason:
                 resumed_unknown_usage_reason = (
