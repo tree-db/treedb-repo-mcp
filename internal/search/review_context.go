@@ -6,9 +6,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -31,6 +35,7 @@ const (
 	maxReviewUntouchedTests = 50
 	maxReviewCalleeList     = 20
 	maxReviewSnippetRunes   = 100
+	maxReviewPackageEdges   = 50
 )
 
 // ReviewContextOptions configures Engine.ReviewContext and the review_context MCP tool.
@@ -89,21 +94,40 @@ type ChangedSymbolDelta struct {
 	AddedCallees     []string `json:"added_callees,omitempty"`
 	RemovedCallees   []string `json:"removed_callees,omitempty"`
 	IsExported       bool     `json:"is_exported,omitempty"`
+	IsPublicAPI      bool     `json:"is_public_api,omitempty"`
 }
 
 // UntouchedCallerHit is a production call site outside changed_files that calls a changed symbol.
 type UntouchedCallerHit struct {
-	CallerName          string `json:"caller_name"`
-	CallerQualifiedName string `json:"caller_qualified_name,omitempty"`
-	CallerKind          string `json:"caller_kind,omitempty"`
-	Path                string `json:"path"`
-	Line                int    `json:"line"`
-	Snippet             string `json:"snippet,omitempty"`
-	Hop                 int    `json:"hop"`
-	TargetSymbol        string `json:"target_symbol"`
-	TargetPath          string `json:"target_path,omitempty"`
-	TargetSigChanged    bool   `json:"target_sig_changed,omitempty"`
-	TargetChangeKind    string `json:"target_change_kind,omitempty"`
+	CallerName             string `json:"caller_name"`
+	CallerQualifiedName    string `json:"caller_qualified_name,omitempty"`
+	CallerKind             string `json:"caller_kind,omitempty"`
+	Path                   string `json:"path"`
+	Line                   int    `json:"line"`
+	Snippet                string `json:"snippet,omitempty"`
+	Hop                    int    `json:"hop"`
+	TargetSymbol           string `json:"target_symbol"`
+	TargetPath             string `json:"target_path,omitempty"`
+	TargetSigChanged       bool   `json:"target_sig_changed,omitempty"`
+	TargetChangeKind       string `json:"target_change_kind,omitempty"`
+	IsPublicAPI            bool   `json:"is_public_api,omitempty"`
+	CrossesPackageBoundary bool   `json:"crosses_package_boundary,omitempty"`
+}
+
+// PackageEdgeDelta describes one net-new or removed cross-package dependency edge.
+type PackageEdgeDelta struct {
+	FromPkg      string `json:"from_pkg"`
+	ToPkg        string `json:"to_pkg"`
+	Kind         string `json:"kind"` // "imports" | "calls"
+	SampleSymbol string `json:"sample_symbol,omitempty"`
+}
+
+// PackageGraphDelta summarizes net-new and removed cross-package import/call edges
+// across changed files between base_commit and verified_commit.
+type PackageGraphDelta struct {
+	AddedEdges   []PackageEdgeDelta `json:"added_edges,omitempty"`
+	RemovedEdges []PackageEdgeDelta `json:"removed_edges,omitempty"`
+	Truncated    bool               `json:"truncated,omitempty"`
 }
 
 // ReviewImpact aggregates bounded 1-2 hop blast radius across changed_symbols.
@@ -134,15 +158,20 @@ type ReviewMemorySummary struct {
 
 // ReviewContextResponse is returned by Engine.ReviewContext and the review_context MCP tool.
 type ReviewContextResponse struct {
-	Repo           string                `json:"repo,omitempty"`
-	ElapsedMs      float64               `json:"elapsed_ms"`
-	Snapshot       *ReviewSnapshot       `json:"snapshot"`
-	ChangedFiles   []ChangedFileSummary  `json:"changed_files"`
-	ChangedSymbols []ChangedSymbolDelta  `json:"changed_symbols,omitempty"`
-	Impact         *ReviewImpact         `json:"impact,omitempty"`
-	Evidence       *ReviewEvidence       `json:"evidence,omitempty"`
-	Memories       []ReviewMemorySummary `json:"memories,omitempty"`
-	Notes          []string              `json:"notes,omitempty"`
+	Repo              string                   `json:"repo,omitempty"`
+	ElapsedMs         float64                  `json:"elapsed_ms"`
+	Snapshot          *ReviewSnapshot          `json:"snapshot"`
+	ChangedFiles      []ChangedFileSummary     `json:"changed_files"`
+	ChangedSymbols    []ChangedSymbolDelta     `json:"changed_symbols,omitempty"`
+	PackageGraphDelta *PackageGraphDelta       `json:"package_graph_delta,omitempty"`
+	Impact            *ReviewImpact            `json:"impact,omitempty"`
+	TestCoverage      *ReviewTestCoverage      `json:"test_coverage,omitempty"`
+	CIGates           *store.CITopologySummary `json:"ci_gates,omitempty"`
+	MissingCoChanges  []store.CoChangeHint     `json:"missing_cochanges,omitempty"`
+	Evidence          *ReviewEvidence          `json:"evidence,omitempty"`
+	PotentialClones   []SemanticCloneHint      `json:"potential_clones,omitempty"`
+	Memories          []ReviewMemorySummary    `json:"memories,omitempty"`
+	Notes             []string                 `json:"notes,omitempty"`
 }
 
 // ReviewContext computes a single-round-trip, commit-exact diff-aware PR review
@@ -224,6 +253,13 @@ func (e *Engine) ReviewContext(ctx context.Context, opts ReviewContextOptions) (
 				continue
 			}
 			return ReviewContextResponse{}, errors.New("review_context failed closed: base index changed concurrently during query; retry")
+		}
+		if ciGates, ok, ciErr := e.store.GetCITopology(); ciErr == nil && ok && !ciGates.IsEmpty() {
+			if ov == nil || ov.TargetSHA == "" || ov.TargetSHA == ov.BaseSHA {
+				res.CIGates = ciGates
+			} else if out, dErr := gitRunStdoutScrubbed(ctx, repoDir, nil, "diff", "--name-only", ov.BaseSHA, ov.TargetSHA, "--", ".github/workflows"); dErr == nil && len(bytes.TrimSpace(out)) == 0 {
+				res.CIGates = ciGates
+			}
 		}
 		res.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 		return res, nil
@@ -443,6 +479,7 @@ func (e *Engine) reviewContextWithOverlay(
 	headSkipReason := make([]string, len(entries))
 	baseSkipReason := make([]string, len(entries))
 	reuseOverlayHead := make([]bool, len(entries))
+	needHeadRawForImports := make([]bool, len(entries))
 
 	for i, ent := range entries {
 		// Head side
@@ -465,6 +502,15 @@ func (e *Engine) reviewContextWithOverlay(
 						if ovFile := ov.Files[ent.path]; ovFile != nil && ovFile.Status == "indexed" && len(ovFile.Symbols) > 0 {
 							reuseOverlayHead[i] = true
 							headParsed[i] = true
+							// When reusing overlay edges for a Go file that has qualified exported calls
+							// alongside imports, fetch its blob in the same cat-file batch so go/parser.ImportsOnly
+							// can resolve import aliases symmetrically with the base side.
+							// Also include changed non-test blobs in the same batch when includeTests is true
+							// so static uncovered-branch scanning reuses one cat-file read.
+							if (includeTests && !isTestSourcePath(ent.path)) || (isGoReviewFile(headLang, ent.path) && hasPotentialGoImportCall(ovFile.Edges)) {
+								needHeadRawForImports[i] = true
+								oidsToRead = append(oidsToRead, ent.dstOID)
+							}
 						}
 					}
 					if !reuseOverlayHead[i] {
@@ -507,8 +553,11 @@ func (e *Engine) reviewContextWithOverlay(
 		}
 	}
 
-	// 5. Compute AST symbol and callee deltas across changed_files.
+	// 5. Compute AST symbol, callee, and cross-package edge deltas across changed_files.
 	var allChangedSymbols []ChangedSymbolDelta
+	basePkgEdges := make(map[packageEdgeKey]string)
+	headPkgEdges := make(map[packageEdgeKey]string)
+	pkgEdgesPartial := false
 	var evInput *reviewEvidenceInput
 	if includeEvidence {
 		evInput = &reviewEvidenceInput{
@@ -519,12 +568,23 @@ func (e *Engine) reviewContextWithOverlay(
 			headBlobsByPath: make(map[string][]byte, len(entries)),
 		}
 	}
+	var testCovBlobs map[string][]byte
+	if includeTests {
+		testCovBlobs = make(map[string][]byte, len(entries))
+	}
 	for i, ent := range entries {
 		if err := ctx.Err(); err != nil {
 			return ReviewContextResponse{}, err
 		}
+		basePath := ent.oldPath
+		if basePath == "" {
+			basePath = ent.path
+		}
+		var baseLang string
+		var baseRaw []byte
 		var baseSyms []reviewSymbol
 		var baseEdges []reviewCallEdge
+		var baseImports []reviewImportEdge
 		if needBaseFromGit[i] {
 			raw, ok := blobsByOID[ent.srcOID]
 			if !ok {
@@ -532,29 +592,35 @@ func (e *Engine) reviewContextWithOverlay(
 			} else if isLikelyBinaryBlob(raw) {
 				baseSkipReason[i] = "base blob is binary"
 			} else {
-				basePath := ent.oldPath
-				if basePath == "" {
-					basePath = ent.path
-				}
-				_, baseLang, _, _ := cfg.ClassifyRepoFile(basePath)
+				baseRaw = raw
+				_, baseLang, _, _ = cfg.ClassifyRepoFile(basePath)
 				syms, edges, extractErr := symbols.ExtractWithEdges(baseLang, basePath, raw)
 				if extractErr != nil {
 					baseSkipReason[i] = "base AST parse error"
 				} else {
 					baseSyms = convertExtractedSymbols(syms)
-					baseEdges = convertExtractedCallEdges(edges)
+					baseEdges, baseImports = splitExtractedEdges(edges)
 					baseParsed[i] = true
 				}
 			}
 		}
 
+		var headLang string
+		var headRaw []byte
 		var headSyms []reviewSymbol
 		var headEdges []reviewCallEdge
+		var headImports []reviewImportEdge
 		if ent.status != "D" {
 			if reuseOverlayHead[i] {
+				_, headLang, _, _ = cfg.ClassifyRepoFile(ent.path)
 				ovFile := ov.Files[ent.path]
 				headSyms = convertOverlaySymbols(ovFile.Symbols)
-				headEdges = convertOverlayCallEdges(ovFile.Edges)
+				headEdges, headImports = splitOverlayEdges(ovFile.Edges)
+				if needHeadRawForImports[i] {
+					if raw, ok := blobsByOID[ent.dstOID]; ok && !isLikelyBinaryBlob(raw) {
+						headRaw = raw
+					}
+				}
 			} else if needHeadFromGit[i] {
 				raw, ok := blobsByOID[ent.dstOID]
 				if !ok {
@@ -562,16 +628,17 @@ func (e *Engine) reviewContextWithOverlay(
 				} else if isLikelyBinaryBlob(raw) {
 					headSkipReason[i] = "head blob is binary"
 				} else {
+					headRaw = raw
 					if evInput != nil {
 						evInput.headBlobsByPath[ent.path] = raw
 					}
-					_, headLang, _, _ := cfg.ClassifyRepoFile(ent.path)
+					_, headLang, _, _ = cfg.ClassifyRepoFile(ent.path)
 					syms, edges, extractErr := symbols.ExtractWithEdges(headLang, ent.path, raw)
 					if extractErr != nil {
 						headSkipReason[i] = "head AST parse error"
 					} else {
 						headSyms = convertExtractedSymbols(syms)
-						headEdges = convertExtractedCallEdges(edges)
+						headEdges, headImports = splitExtractedEdges(edges)
 						headParsed[i] = true
 					}
 				}
@@ -580,12 +647,16 @@ func (e *Engine) reviewContextWithOverlay(
 		if evInput != nil && len(headSyms) > 0 {
 			evInput.headSymsByPath[ent.path] = headSyms
 		}
+		if testCovBlobs != nil && len(headRaw) > 0 && !isTestSourcePath(ent.path) {
+			testCovBlobs[ent.path] = headRaw
+		}
 
 		// Distinguish an unparsed blob from a genuinely empty symbol list so
 		// oversized or unparseable sides never produce false symbol additions or removals.
 		switch ent.status {
 		case "A":
 			if headEligible[i] && !headParsed[i] {
+				pkgEdgesPartial = true
 				resp.Notes = append(resp.Notes, fmt.Sprintf("incomplete AST analysis for %s (%s); symbol diff skipped", ent.path, headSkipReason[i]))
 				if evInput != nil {
 					evInput.partialReasons = append(evInput.partialReasons, classifyASTSkipReason(ent.path, headSkipReason[i]))
@@ -594,6 +665,7 @@ func (e *Engine) reviewContextWithOverlay(
 			}
 		case "D":
 			if baseEligible[i] && !baseParsed[i] {
+				pkgEdgesPartial = true
 				resp.Notes = append(resp.Notes, fmt.Sprintf("incomplete AST analysis for %s (%s); symbol diff skipped", ent.path, baseSkipReason[i]))
 				if evInput != nil {
 					evInput.partialReasons = append(evInput.partialReasons, classifyASTSkipReason(ent.path, baseSkipReason[i]))
@@ -604,6 +676,7 @@ func (e *Engine) reviewContextWithOverlay(
 			baseMissing := baseEligible[i] && !baseParsed[i]
 			headMissing := headEligible[i] && !headParsed[i]
 			if baseMissing || headMissing {
+				pkgEdgesPartial = true
 				var reasons []string
 				if baseMissing && baseSkipReason[i] != "" {
 					reasons = append(reasons, baseSkipReason[i])
@@ -640,18 +713,55 @@ func (e *Engine) reviewContextWithOverlay(
 			}
 		}
 
+		baseRawCount := len(baseEdges) + len(baseImports)
+		headRawCount := len(headEdges) + len(headImports)
+		edgesComplete := baseRawCount < reviewMaxEdgesPerFile && headRawCount < reviewMaxEdgesPerFile
+		if !edgesComplete {
+			pkgEdgesPartial = true
+		} else {
+			if ent.status != "A" && len(baseImports) > 0 {
+				recordCrossPackageEdges(basePkgEdges, basePath, baseLang, baseRaw, baseImports, baseEdges)
+			}
+			if ent.status != "D" && len(headImports) > 0 {
+				recordCrossPackageEdges(headPkgEdges, ent.path, headLang, headRaw, headImports, headEdges)
+			}
+		}
+
 		if len(baseSyms) == 0 && len(headSyms) == 0 {
 			continue
 		}
 		hi := hunksByPath[ent.path]
-		fileDeltas := diffFileSymbols(ent.path, ent.status, baseSyms, baseEdges, headSyms, headEdges, hi)
+		fileDeltas := diffFileSymbols(subdirPrefix, ent.path, basePath, ent.status, baseSyms, baseEdges, headSyms, headEdges, hi)
 		allChangedSymbols = append(allChangedSymbols, fileDeltas...)
 	}
 
 	sortChangedSymbolDeltas(allChangedSymbols)
+	var siblingPkgEdges map[packageEdgeKey]string
+	if hasCandidatePackageEdgeDelta(basePkgEdges, headPkgEdges) {
+		changedPkgPaths := make(map[string]struct{}, len(entries)*2)
+		for _, ent := range entries {
+			if p := normalizeReviewPath(ent.path); p != "" {
+				changedPkgPaths[p] = struct{}{}
+			}
+			if p := normalizeReviewPath(ent.oldPath); p != "" {
+				changedPkgPaths[p] = struct{}{}
+			}
+		}
+		var sibPartial bool
+		siblingPkgEdges, sibPartial = loadUnchangedSiblingPackageEdges(ctx, repoDir, subdirPrefix, baseSHA, cfg, basePkgEdges, headPkgEdges, changedPkgPaths, blobsByOID, maxBlobBytes)
+		if sibPartial {
+			pkgEdgesPartial = true
+		}
+	}
+	resp.PackageGraphDelta = diffPackageGraphDelta(basePkgEdges, headPkgEdges, siblingPkgEdges, pkgEdgesPartial)
 	if evInput != nil {
 		evInput.allChangedSymbols = allChangedSymbols
 	}
+	var maskedPaths map[string]struct{}
+	if ov != nil {
+		maskedPaths = ov.MaskedPaths
+	}
+	resp.PotentialClones = e.detectReviewSemanticClones(ctx, repoDir, entries, blobsByOID, allChangedSymbols, changedFilesSet, maskedPaths, defaultSemanticCloneMinScore)
 	symbolsTruncated := false
 	if len(allChangedSymbols) > maxSymbols {
 		allChangedSymbols = allChangedSymbols[:maxSymbols]
@@ -674,13 +784,31 @@ func (e *Engine) reviewContextWithOverlay(
 		}
 	}
 
-	impact, notes, err := e.computeReviewImpactWithEQC(ctx, allChangedSymbols, changedFilesSet, depth, maxCallers, includeTests, symbolsTruncated, ov, eqc)
+	impact, notes, err := e.computeReviewImpactWithEQC(ctx, subdirPrefix, allChangedSymbols, changedFilesSet, depth, maxCallers, includeTests, symbolsTruncated, ov, eqc)
 	if err != nil {
 		return ReviewContextResponse{}, err
 	}
 	resp.Impact = impact
+	if len(changedFilesSet) > 0 && e.store != nil {
+		changedList := make([]string, 0, len(changedFilesSet))
+		for p := range changedFilesSet {
+			changedList = append(changedList, p)
+		}
+		if candidates, hErr := e.store.QueryMissingCoChangesCandidates(changedList, store.DefaultCoChangeMinCount, store.DefaultCoChangeMinProb); hErr == nil && len(candidates) > 0 {
+			if hints, fErr := filterCoChangeHintsAtCommit(ctx, repoDir, subdirPrefix, headSHA, candidates, store.DefaultCoChangeLimit); fErr == nil && len(hints) > 0 {
+				resp.MissingCoChanges = hints
+			}
+		}
+	}
 	if len(notes) > 0 {
 		resp.Notes = append(resp.Notes, notes...)
+	}
+	if includeTests && len(allChangedSymbols) > 0 {
+		cov, covErr := e.computeReviewTestCoverage(ctx, allChangedSymbols, changedFilesSet, hunksByPath, testCovBlobs, depth, symbolsTruncated, eqc)
+		if covErr != nil {
+			return ReviewContextResponse{}, covErr
+		}
+		resp.TestCoverage = cov
 	}
 	if includeEvidence {
 		ev, evErr := e.computeReviewEvidence(ctx, cfg, repoDir, subdirPrefix, baseSHA, headSHA, evidenceOpts, includeTests, evInput, eqc)
@@ -748,6 +876,7 @@ func (e *Engine) openReviewEdgeQueryCtx(ov *commitOverlay) (*edgeQueryCtx, func(
 
 func (e *Engine) computeReviewImpactWithEQC(
 	ctx context.Context,
+	subdirPrefix string,
 	changedSymbols []ChangedSymbolDelta,
 	changedFilesSet map[string]struct{},
 	depth, maxCallers int,
@@ -825,17 +954,19 @@ func (e *Engine) computeReviewImpactWithEQC(
 				hop = 1
 			}
 			cand := UntouchedCallerHit{
-				CallerName:          h.CallerName,
-				CallerQualifiedName: callerQual,
-				CallerKind:          h.CallerKind,
-				Path:                h.Path,
-				Line:                h.Line,
-				Snippet:             truncateUTF8RunesWithEllipsis(h.Snippet, maxReviewSnippetRunes),
-				Hop:                 hop,
-				TargetSymbol:        targetSym,
-				TargetPath:          sym.Path,
-				TargetSigChanged:    sym.SignatureChanged,
-				TargetChangeKind:    sym.ChangeKind,
+				CallerName:             h.CallerName,
+				CallerQualifiedName:    callerQual,
+				CallerKind:             h.CallerKind,
+				Path:                   h.Path,
+				Line:                   h.Line,
+				Snippet:                truncateUTF8RunesWithEllipsis(h.Snippet, maxReviewSnippetRunes),
+				Hop:                    hop,
+				TargetSymbol:           targetSym,
+				TargetPath:             sym.Path,
+				TargetSigChanged:       sym.SignatureChanged,
+				TargetChangeKind:       sym.ChangeKind,
+				IsPublicAPI:            isPublicAPIPathWithPrefix(subdirPrefix, h.Path, isCallerSymbolExported(h)),
+				CrossesPackageBoundary: crossesPackageBoundary(h.Path, sym.Path),
 			}
 			ck := callerKey{callerQual: callerQual, path: h.Path, line: h.Line}
 			if prev, exists := bestCaller[ck]; !exists || untouchedCallerBetter(cand, prev) {
@@ -1483,6 +1614,78 @@ func gitRepoSubdirPrefixScrubbed(ctx context.Context, repoDir string) (string, e
 	return p, nil
 }
 
+func filterCoChangeHintsAtCommit(
+	ctx context.Context,
+	repoDir, subdirPrefix, commitSHA string,
+	candidates []store.CoChangeHint,
+	limit int,
+) ([]store.CoChangeHint, error) {
+	if len(candidates) == 0 || limit <= 0 {
+		return nil, nil
+	}
+	const chunkSize = 64
+	out := make([]store.CoChangeHint, 0, min(limit, len(candidates)))
+	for start := 0; start < len(candidates) && len(out) < limit; start += chunkSize {
+		end := start + chunkSize
+		if end > len(candidates) {
+			end = len(candidates)
+		}
+		chunk := candidates[start:end]
+		args := make([]string, 0, len(chunk)+6)
+		args = append(args, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", commitSHA, "--")
+		for _, h := range chunk {
+			if subdirPrefix != "" {
+				args = append(args, subdirPrefix+h.File)
+			} else {
+				args = append(args, h.File)
+			}
+		}
+		rawOut, err := gitRunStdoutScrubbed(ctx, repoDir, nil, args...)
+		if err != nil {
+			return nil, err
+		}
+		exists := make(map[string]struct{}, len(chunk))
+		for _, tok := range bytes.Split(rawOut, []byte{0}) {
+			if len(tok) == 0 {
+				continue
+			}
+			entry := string(tok)
+			tabIdx := strings.IndexByte(entry, '\t')
+			if tabIdx < 0 {
+				continue
+			}
+			fields := strings.Fields(entry[:tabIdx])
+			if len(fields) < 3 {
+				continue
+			}
+			mode, objType := fields[0], fields[1]
+			if objType != "blob" || !isRegularGitMode(mode) {
+				continue
+			}
+			p := filepath.ToSlash(entry[tabIdx+1:])
+			if subdirPrefix != "" {
+				if !strings.HasPrefix(p, subdirPrefix) {
+					continue
+				}
+				p = strings.TrimPrefix(p, subdirPrefix)
+			}
+			exists[p] = struct{}{}
+		}
+		for _, h := range chunk {
+			if _, ok := exists[h.File]; ok {
+				out = append(out, h)
+				if len(out) >= limit {
+					break
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
 func gitBatchCheckBlobSizesScrubbed(ctx context.Context, repoDir string, oids []string) (map[string]int64, error) {
 	seen := make(map[string]struct{}, len(oids))
 	unique := make([]string, 0, len(oids))
@@ -2086,6 +2289,17 @@ type reviewCallEdge struct {
 	Line                int
 }
 
+type reviewImportEdge struct {
+	LocalName string
+	Target    string
+}
+
+type packageEdgeKey struct {
+	FromPkg string
+	ToPkg   string
+	Kind    string
+}
+
 func convertExtractedSymbols(in []symbols.Symbol) []reviewSymbol {
 	if len(in) == 0 {
 		return nil
@@ -2137,46 +2351,946 @@ func convertOverlaySymbols(in []storedSymbolDoc) []reviewSymbol {
 	return out
 }
 
-func convertExtractedCallEdges(in []symbols.Edge) []reviewCallEdge {
+func splitExtractedEdges(in []symbols.Edge) (calls []reviewCallEdge, imports []reviewImportEdge) {
 	if len(in) == 0 {
-		return nil
+		return nil, nil
 	}
-	out := make([]reviewCallEdge, 0, len(in))
 	for _, ed := range in {
-		if ed.Kind != "calls" {
-			continue
+		switch ed.Kind {
+		case "calls":
+			calls = append(calls, reviewCallEdge{
+				CallerName:          sanitizeOverlayUTF8(ed.CallerName),
+				CallerQualifiedName: sanitizeOverlayUTF8(ed.CallerQualifiedName),
+				CallerStartLine:     ed.CallerStartLine,
+				CalleeName:          sanitizeOverlayUTF8(ed.CalleeName),
+				CalleeQualifiedName: sanitizeOverlayUTF8(ed.CalleeQualifiedName),
+				Line:                ed.Line,
+			})
+		case "imports":
+			target := strings.TrimSpace(sanitizeOverlayUTF8(ed.CalleeQualifiedName))
+			if target == "" {
+				target = strings.TrimSpace(sanitizeOverlayUTF8(ed.CalleeName))
+			}
+			if target == "" {
+				continue
+			}
+			// Leave LocalName empty for non-Go edges because the extractor populates
+			// CalleeName with the import target's short name rather than the local binding;
+			// Go files resolve exact aliases via go/parser.ImportsOnly.
+			imports = append(imports, reviewImportEdge{
+				Target: target,
+			})
 		}
-		out = append(out, reviewCallEdge{
-			CallerName:          sanitizeOverlayUTF8(ed.CallerName),
-			CallerQualifiedName: sanitizeOverlayUTF8(ed.CallerQualifiedName),
-			CallerStartLine:     ed.CallerStartLine,
-			CalleeName:          sanitizeOverlayUTF8(ed.CalleeName),
-			CalleeQualifiedName: sanitizeOverlayUTF8(ed.CalleeQualifiedName),
-			Line:                ed.Line,
-		})
 	}
-	return out
+	return calls, imports
 }
 
-func convertOverlayCallEdges(in []storedEdgeDoc) []reviewCallEdge {
+func splitOverlayEdges(in []storedEdgeDoc) (calls []reviewCallEdge, imports []reviewImportEdge) {
 	if len(in) == 0 {
-		return nil
+		return nil, nil
 	}
-	out := make([]reviewCallEdge, 0, len(in))
 	for _, ed := range in {
-		if ed.Kind != "calls" {
+		switch ed.Kind {
+		case "calls":
+			calls = append(calls, reviewCallEdge{
+				CallerName:          ed.CallerName,
+				CallerQualifiedName: ed.CallerQualifiedName,
+				CallerStartLine:     ed.CallerStartLine,
+				CalleeName:          ed.CalleeName,
+				CalleeQualifiedName: ed.CalleeQualifiedName,
+				Line:                ed.Line,
+			})
+		case "imports":
+			target := strings.TrimSpace(ed.CalleeQualifiedName)
+			if target == "" {
+				target = strings.TrimSpace(ed.CalleeName)
+			}
+			if target == "" {
+				continue
+			}
+			// Leave LocalName empty for non-Go edges because the extractor populates
+			// CalleeName with the import target's short name rather than the local binding;
+			// Go files resolve exact aliases via go/parser.ImportsOnly.
+			imports = append(imports, reviewImportEdge{
+				Target: target,
+			})
+		}
+	}
+	return calls, imports
+}
+
+// --- Public API & cross-package boundary classification ---
+
+const reviewMaxEdgesPerFile = 2000
+
+func normalizeReviewPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	p = path.Clean(p)
+	p = strings.TrimPrefix(p, "./")
+	p = strings.TrimPrefix(p, "/")
+	if p == "." {
+		return ""
+	}
+	return p
+}
+
+func isPublicAPIPath(p string, isExported bool) bool {
+	return isPublicAPIPathWithPrefix("", p, isExported)
+}
+
+func isPublicAPIPathWithPrefix(subdirPrefix, p string, isExported bool) bool {
+	if !isExported {
+		return false
+	}
+	norm := normalizeReviewPath(p)
+	if norm == "" {
+		return false
+	}
+	if strings.HasSuffix(strings.ToLower(norm), "_test.go") {
+		return false
+	}
+	full := norm
+	if pref := normalizeReviewPath(subdirPrefix); pref != "" {
+		full = pref + "/" + norm
+	}
+	if dir := path.Dir(full); dir != "." {
+		for _, seg := range strings.Split(dir, "/") {
+			if seg == "internal" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isCallerSymbolExported(h CodeGraphEdgeHit) bool {
+	if h.CallerKind == "file" || h.CallerName == "" {
+		return false
+	}
+	if isGoReviewFile(h.Lang, h.Path) {
+		return ast.IsExported(h.CallerName)
+	}
+	if strings.EqualFold(h.Lang, "python") || strings.HasSuffix(strings.ToLower(h.Path), ".py") {
+		return !strings.HasPrefix(h.CallerName, "_")
+	}
+	return false
+}
+
+func crossesPackageBoundary(callerPath, targetPath string) bool {
+	cp := normalizeReviewPath(callerPath)
+	tp := normalizeReviewPath(targetPath)
+	if cp == "" || tp == "" {
+		return false
+	}
+	return path.Dir(cp) != path.Dir(tp)
+}
+
+func isGoReviewFile(lang, filePath string) bool {
+	return strings.EqualFold(lang, "go") || strings.HasSuffix(strings.ToLower(filePath), ".go")
+}
+
+func isGoMajorVersionSeg(seg string) bool {
+	if len(seg) < 2 || seg[0] != 'v' || seg[1] == '0' {
+		return false
+	}
+	v, err := strconv.Atoi(seg[1:])
+	return err == nil && v >= 2
+}
+
+func defaultGoImportAlias(impPath string) string {
+	base := path.Base(impPath)
+	if base == "." || base == "/" || base == "" {
+		return ""
+	}
+	if isGoMajorVersionSeg(base) {
+		if dir := path.Dir(impPath); dir != "." && dir != "/" {
+			base = path.Base(dir)
+		}
+	}
+	if strings.HasPrefix(impPath, "gopkg.in/") {
+		if i := strings.LastIndex(base, "."); i > 0 && isGoMajorVersionSeg(base[i+1:]) {
+			base = base[:i]
+		}
+	}
+	return base
+}
+
+func splitQualifiedCallPrefix(calleeQual string) (prefix, rest string, ok bool) {
+	if idx := strings.Index(calleeQual, "::"); idx > 0 && idx+2 < len(calleeQual) {
+		return calleeQual[:idx], calleeQual[idx+2:], true
+	}
+	if idx := strings.IndexByte(calleeQual, '.'); idx > 0 && idx+1 < len(calleeQual) {
+		return calleeQual[:idx], calleeQual[idx+1:], true
+	}
+	return "", "", false
+}
+
+func hasPotentialGoImportCall(edges []storedEdgeDoc) bool {
+	hasImport := false
+	hasQualExportedCall := false
+	for _, ed := range edges {
+		switch ed.Kind {
+		case "imports":
+			hasImport = true
+		case "calls":
+			if !hasQualExportedCall && ed.CalleeName != "" && ast.IsExported(ed.CalleeName) {
+				if _, _, ok := splitQualifiedCallPrefix(ed.CalleeQualifiedName); ok {
+					hasQualExportedCall = true
+				}
+			}
+		}
+		if hasImport && hasQualExportedCall {
+			return true
+		}
+	}
+	return false
+}
+
+func buildImportEdgesAndAliases(filePath string, isGo bool, raw []byte, fallback []reviewImportEdge) ([]reviewImportEdge, map[string]string) {
+	imports := fallback
+	if isGo && len(raw) > 0 {
+		fset := token.NewFileSet()
+		if f, err := parser.ParseFile(fset, filePath, raw, parser.ImportsOnly); err == nil && f != nil {
+			goImports := make([]reviewImportEdge, 0, len(f.Imports))
+			for _, imp := range f.Imports {
+				if imp == nil || imp.Path == nil {
+					continue
+				}
+				impPath, unqErr := strconv.Unquote(imp.Path.Value)
+				if unqErr != nil {
+					impPath = strings.Trim(imp.Path.Value, `"`)
+				}
+				impPath = strings.TrimSpace(impPath)
+				if impPath == "" {
+					continue
+				}
+				var local string
+				if imp.Name != nil {
+					if imp.Name.Name != "_" && imp.Name.Name != "." {
+						local = imp.Name.Name
+					}
+				} else {
+					local = defaultGoImportAlias(impPath)
+				}
+				goImports = append(goImports, reviewImportEdge{
+					LocalName: local,
+					Target:    impPath,
+				})
+			}
+			imports = goImports
+		}
+	}
+
+	aliases := make(map[string]string, len(imports))
+	for _, imp := range imports {
+		if imp.LocalName == "" || imp.Target == "" {
 			continue
 		}
-		out = append(out, reviewCallEdge{
-			CallerName:          ed.CallerName,
-			CallerQualifiedName: ed.CallerQualifiedName,
-			CallerStartLine:     ed.CallerStartLine,
-			CalleeName:          ed.CalleeName,
-			CalleeQualifiedName: ed.CalleeQualifiedName,
-			Line:                ed.Line,
-		})
+		if prev, exists := aliases[imp.LocalName]; exists && prev != imp.Target {
+			// Ambiguous local alias across different import paths: do not misattribute calls.
+			aliases[imp.LocalName] = ""
+			continue
+		}
+		aliases[imp.LocalName] = imp.Target
 	}
-	return out
+	return imports, aliases
+}
+
+func putPackageEdgeSample(dst map[packageEdgeKey]string, key packageEdgeKey, sample string) {
+	prev, exists := dst[key]
+	if !exists || (sample != "" && (prev == "" || sample < prev)) {
+		dst[key] = sample
+	}
+}
+
+type goUnshadowedCallKey struct {
+	line   int
+	prefix string
+	sel    string
+}
+
+type goImportCallBindings struct {
+	byLine map[goUnshadowedCallKey]bool
+	byQual map[string]bool
+}
+
+func collectGoUnshadowedImportCalls(filePath string, raw []byte, aliases map[string]string) (goImportCallBindings, bool) {
+	if len(raw) == 0 || len(aliases) == 0 {
+		return goImportCallBindings{}, false
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, filePath, raw, 0)
+	if err != nil || f == nil {
+		return goImportCallBindings{}, false
+	}
+	out := goImportCallBindings{
+		byLine: make(map[goUnshadowedCallKey]bool),
+		byQual: make(map[string]bool),
+	}
+	shadow := make(map[string]int)
+	pushName := func(id *ast.Ident) {
+		if id == nil || id.Name == "" || id.Name == "_" {
+			return
+		}
+		shadow[id.Name]++
+	}
+	popNames := func(names []string) {
+		for _, n := range names {
+			if shadow[n] <= 1 {
+				delete(shadow, n)
+			} else {
+				shadow[n]--
+			}
+		}
+	}
+	bindNames := func(ids []*ast.Ident, scope *[]string) {
+		for _, id := range ids {
+			if id == nil || id.Name == "" || id.Name == "_" {
+				continue
+			}
+			pushName(id)
+			*scope = append(*scope, id.Name)
+		}
+	}
+	bindExprIdent := func(expr ast.Expr, scope *[]string) {
+		if id, ok := expr.(*ast.Ident); ok {
+			pushName(id)
+			if id.Name != "" && id.Name != "_" {
+				*scope = append(*scope, id.Name)
+			}
+		}
+	}
+	bindFieldList := func(fl *ast.FieldList, scope *[]string) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			if field != nil {
+				bindNames(field.Names, scope)
+			}
+		}
+	}
+
+	var walk func(n ast.Node)
+	var walkStmt func(s ast.Stmt, scope *[]string)
+	walkBlock := func(b *ast.BlockStmt) {
+		if b == nil {
+			return
+		}
+		var scope []string
+		for _, stmt := range b.List {
+			walkStmt(stmt, &scope)
+		}
+		popNames(scope)
+	}
+	walkExpr := func(e ast.Expr) {
+		if e != nil {
+			walk(e)
+		}
+	}
+	walkStmtList := func(stmts []ast.Stmt) {
+		var scope []string
+		for _, s := range stmts {
+			walkStmt(s, &scope)
+		}
+		popNames(scope)
+	}
+	walkDecl := func(d ast.Decl, scope *[]string) {
+		if gd, ok := d.(*ast.GenDecl); ok {
+			for _, spec := range gd.Specs {
+				switch sp := spec.(type) {
+				case *ast.ValueSpec:
+					for _, v := range sp.Values {
+						walkExpr(v)
+					}
+					if scope != nil {
+						bindNames(sp.Names, scope)
+					}
+				case *ast.TypeSpec:
+					if sp.Type != nil {
+						walkExpr(sp.Type)
+					}
+					if scope != nil {
+						bindNames([]*ast.Ident{sp.Name}, scope)
+					}
+				}
+			}
+			return
+		}
+		if d != nil {
+			walk(d)
+		}
+	}
+	walkStmt = func(s ast.Stmt, scope *[]string) {
+		if s == nil {
+			return
+		}
+		switch st := s.(type) {
+		case *ast.BlockStmt:
+			walkBlock(st)
+		case *ast.DeclStmt:
+			walkDecl(st.Decl, scope)
+		case *ast.AssignStmt:
+			for _, rhs := range st.Rhs {
+				walkExpr(rhs)
+			}
+			if st.Tok == token.DEFINE {
+				for _, lhs := range st.Lhs {
+					bindExprIdent(lhs, scope)
+				}
+			} else {
+				for _, lhs := range st.Lhs {
+					walkExpr(lhs)
+				}
+			}
+		case *ast.IfStmt:
+			var inner []string
+			if st.Init != nil {
+				walkStmt(st.Init, &inner)
+			}
+			walkExpr(st.Cond)
+			walkBlock(st.Body)
+			if st.Else != nil {
+				walkStmt(st.Else, &inner)
+			}
+			popNames(inner)
+		case *ast.ForStmt:
+			var inner []string
+			if st.Init != nil {
+				walkStmt(st.Init, &inner)
+			}
+			walkExpr(st.Cond)
+			walkStmt(st.Post, &inner)
+			walkBlock(st.Body)
+			popNames(inner)
+		case *ast.RangeStmt:
+			var inner []string
+			walkExpr(st.X)
+			if st.Tok == token.DEFINE {
+				bindExprIdent(st.Key, &inner)
+				bindExprIdent(st.Value, &inner)
+			} else {
+				walkExpr(st.Key)
+				walkExpr(st.Value)
+			}
+			walkBlock(st.Body)
+			popNames(inner)
+		case *ast.SwitchStmt:
+			var inner []string
+			if st.Init != nil {
+				walkStmt(st.Init, &inner)
+			}
+			walkExpr(st.Tag)
+			if st.Body != nil {
+				for _, cs := range st.Body.List {
+					if cc, ok := cs.(*ast.CaseClause); ok {
+						for _, e := range cc.List {
+							walkExpr(e)
+						}
+						walkStmtList(cc.Body)
+					}
+				}
+			}
+			popNames(inner)
+		case *ast.TypeSwitchStmt:
+			var inner []string
+			if st.Init != nil {
+				walkStmt(st.Init, &inner)
+			}
+			var boundName *ast.Ident
+			switch as := st.Assign.(type) {
+			case *ast.AssignStmt:
+				for _, rhs := range as.Rhs {
+					walkExpr(rhs)
+				}
+				if as.Tok == token.DEFINE && len(as.Lhs) == 1 {
+					if id, ok := as.Lhs[0].(*ast.Ident); ok && id.Name != "_" {
+						boundName = id
+					}
+				}
+			case *ast.ExprStmt:
+				walkExpr(as.X)
+			}
+			if st.Body != nil {
+				for _, cs := range st.Body.List {
+					if cc, ok := cs.(*ast.CaseClause); ok {
+						for _, e := range cc.List {
+							walkExpr(e)
+						}
+						var caseScope []string
+						if boundName != nil {
+							bindNames([]*ast.Ident{boundName}, &caseScope)
+						}
+						for _, bs := range cc.Body {
+							walkStmt(bs, &caseScope)
+						}
+						popNames(caseScope)
+					}
+				}
+			}
+			popNames(inner)
+		case *ast.SelectStmt:
+			if st.Body != nil {
+				for _, cs := range st.Body.List {
+					if cc, ok := cs.(*ast.CommClause); ok {
+						var commScope []string
+						if cc.Comm != nil {
+							walkStmt(cc.Comm, &commScope)
+						}
+						for _, bs := range cc.Body {
+							walkStmt(bs, &commScope)
+						}
+						popNames(commScope)
+					}
+				}
+			}
+		case *ast.LabeledStmt:
+			walkStmt(st.Stmt, scope)
+		default:
+			walk(st)
+		}
+	}
+
+	walk = func(n ast.Node) {
+		if n == nil {
+			return
+		}
+		switch node := n.(type) {
+		case *ast.FuncDecl:
+			var scope []string
+			bindFieldList(node.Recv, &scope)
+			if node.Type != nil {
+				bindFieldList(node.Type.TypeParams, &scope)
+				bindFieldList(node.Type.Params, &scope)
+				bindFieldList(node.Type.Results, &scope)
+			}
+			walkBlock(node.Body)
+			popNames(scope)
+		case *ast.FuncLit:
+			var scope []string
+			if node.Type != nil {
+				bindFieldList(node.Type.Params, &scope)
+				bindFieldList(node.Type.Results, &scope)
+			}
+			walkBlock(node.Body)
+			popNames(scope)
+		case *ast.BlockStmt:
+			walkBlock(node)
+		case *ast.CallExpr:
+			funExpr := node.Fun
+			for {
+				switch fe := funExpr.(type) {
+				case *ast.ParenExpr:
+					funExpr = fe.X
+				case *ast.IndexExpr:
+					funExpr = fe.X
+				case *ast.IndexListExpr:
+					funExpr = fe.X
+				default:
+					goto doneUnwrapCallFun
+				}
+			}
+		doneUnwrapCallFun:
+			if sel, ok := funExpr.(*ast.SelectorExpr); ok {
+				if id, ok := sel.X.(*ast.Ident); ok && sel.Sel != nil {
+					if pkg := aliases[id.Name]; pkg != "" && shadow[id.Name] == 0 {
+						line := fset.PositionFor(node.Pos(), false).Line
+						out.byLine[goUnshadowedCallKey{line: line, prefix: id.Name, sel: sel.Sel.Name}] = true
+						out.byQual[id.Name+"."+sel.Sel.Name] = true
+					}
+				}
+			}
+			ast.Inspect(node.Fun, func(child ast.Node) bool {
+				if fl, ok := child.(*ast.FuncLit); ok {
+					walk(fl)
+					return false
+				}
+				if ce, ok := child.(*ast.CallExpr); ok {
+					walk(ce)
+					return false
+				}
+				return true
+			})
+			for _, arg := range node.Args {
+				walk(arg)
+			}
+		case *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.AssignStmt, *ast.DeclStmt, *ast.LabeledStmt:
+			var scope []string
+			walkStmt(node.(ast.Stmt), &scope)
+			popNames(scope)
+		default:
+			ast.Inspect(node, func(child ast.Node) bool {
+				if child == node || child == nil {
+					return true
+				}
+				switch child.(type) {
+				case *ast.FuncDecl, *ast.FuncLit, *ast.BlockStmt, *ast.CallExpr,
+					*ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.AssignStmt, *ast.DeclStmt, *ast.LabeledStmt:
+					walk(child)
+					return false
+				}
+				return true
+			})
+		}
+	}
+
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok {
+			walk(fd)
+			continue
+		}
+		walkDecl(d, nil)
+	}
+	return out, true
+}
+
+func recordCrossPackageEdges(
+	dst map[packageEdgeKey]string,
+	filePath, lang string,
+	raw []byte,
+	fallbackImports []reviewImportEdge,
+	calls []reviewCallEdge,
+) {
+	norm := normalizeReviewPath(filePath)
+	if norm == "" {
+		return
+	}
+	fromPkg := path.Dir(norm)
+	isGo := isGoReviewFile(lang, norm)
+	imports, aliases := buildImportEdgesAndAliases(norm, isGo, raw, fallbackImports)
+	for _, imp := range imports {
+		toPkg := strings.TrimSpace(imp.Target)
+		if toPkg == "" || (!isGo && toPkg == fromPkg) {
+			continue
+		}
+		putPackageEdgeSample(dst, packageEdgeKey{
+			FromPkg: fromPkg,
+			ToPkg:   toPkg,
+			Kind:    "imports",
+		}, "")
+	}
+	if len(aliases) == 0 || len(calls) == 0 {
+		return
+	}
+	var goBindings goImportCallBindings
+	haveGoBindings := false
+	if isGo && len(raw) > 0 {
+		goBindings, haveGoBindings = collectGoUnshadowedImportCalls(norm, raw, aliases)
+	}
+	for _, c := range calls {
+		qual := strings.TrimSpace(c.CalleeQualifiedName)
+		if qual == "" || qual == c.CalleeName {
+			continue
+		}
+		if isGo && (c.CalleeName == "" || !ast.IsExported(c.CalleeName)) {
+			continue
+		}
+		prefix, _, ok := splitQualifiedCallPrefix(qual)
+		if !ok {
+			continue
+		}
+		toPkg := aliases[prefix]
+		if toPkg == "" || (!isGo && toPkg == fromPkg) {
+			continue
+		}
+		if haveGoBindings {
+			if c.Line > 0 {
+				if !goBindings.byLine[goUnshadowedCallKey{line: c.Line, prefix: prefix, sel: c.CalleeName}] {
+					continue
+				}
+			} else if !goBindings.byQual[prefix+"."+c.CalleeName] {
+				continue
+			}
+		}
+		putPackageEdgeSample(dst, packageEdgeKey{
+			FromPkg: fromPkg,
+			ToPkg:   toPkg,
+			Kind:    "calls",
+		}, qual)
+	}
+}
+
+func hasCandidatePackageEdgeDelta(baseEdges, headEdges map[packageEdgeKey]string) bool {
+	for k := range headEdges {
+		if _, ok := baseEdges[k]; !ok {
+			return true
+		}
+	}
+	for k := range baseEdges {
+		if _, ok := headEdges[k]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+// loadUnchangedSiblingPackageEdges inspects unchanged regular source files in
+// packages that have candidate added/removed cross-package edges so edges
+// already present (or retained) in untouched sibling files are not misreported.
+func loadUnchangedSiblingPackageEdges(
+	ctx context.Context,
+	repoDir, subdirPrefix, baseSHA string,
+	cfg config.Config,
+	baseEdges, headEdges map[packageEdgeKey]string,
+	changedPaths map[string]struct{},
+	blobsByOID map[string][]byte,
+	maxBlobBytes int64,
+) (map[packageEdgeKey]string, bool) {
+	pkgSet := make(map[string]struct{})
+	for k := range headEdges {
+		if _, ok := baseEdges[k]; !ok && k.FromPkg != "" {
+			pkgSet[k.FromPkg] = struct{}{}
+		}
+	}
+	for k := range baseEdges {
+		if _, ok := headEdges[k]; !ok && k.FromPkg != "" {
+			pkgSet[k.FromPkg] = struct{}{}
+		}
+	}
+	if len(pkgSet) == 0 || baseSHA == "" || repoDir == "" {
+		return nil, false
+	}
+	pkgs := make([]string, 0, len(pkgSet))
+	for p := range pkgSet {
+		pkgs = append(pkgs, p)
+	}
+	sort.Strings(pkgs)
+
+	const (
+		maxSiblingsPerPkg        = 200
+		maxAggregateSiblingBytes = int64(16 << 20)
+		maxSiblingBatchBytes     = int64(4 << 20)
+	)
+	type siblingRef struct {
+		path string
+		lang string
+		oid  string
+	}
+	var siblings []siblingRef
+	var missingOIDs []string
+	partial := false
+
+	for _, pkg := range pkgs {
+		if ctx.Err() != nil {
+			return nil, true
+		}
+		target := subdirPrefix
+		if pkg != "." {
+			target = subdirPrefix + pkg + "/"
+		}
+		var out []byte
+		var err error
+		if target == "" {
+			out, err = gitRunStdoutScrubbed(ctx, repoDir, nil, "ls-tree", "--full-tree", "-z", baseSHA)
+		} else {
+			out, err = gitRunStdoutScrubbed(ctx, repoDir, nil, "ls-tree", "--full-tree", "-z", baseSHA, "--", target)
+		}
+		if err != nil {
+			partial = true
+			continue
+		}
+		if len(out) == 0 {
+			continue
+		}
+		pkgCount := 0
+		for _, rec := range bytes.Split(out, []byte{0}) {
+			if len(rec) == 0 {
+				continue
+			}
+			tab := bytes.IndexByte(rec, '\t')
+			if tab <= 0 {
+				continue
+			}
+			meta := strings.Fields(string(rec[:tab]))
+			if len(meta) < 3 || meta[1] != "blob" || !isRegularGitMode(meta[0]) || !isValidBlobOID(meta[2]) {
+				continue
+			}
+			rawPath := filepath.ToSlash(string(rec[tab+1:]))
+			if subdirPrefix != "" {
+				if !strings.HasPrefix(rawPath, subdirPrefix) {
+					continue
+				}
+				rawPath = strings.TrimPrefix(rawPath, subdirPrefix)
+			}
+			relPath := normalizeReviewPath(rawPath)
+			if relPath == "" {
+				continue
+			}
+			if _, isChanged := changedPaths[relPath]; isChanged {
+				continue
+			}
+			_, lang, include, _ := cfg.ClassifyRepoFile(relPath)
+			if !include || !symbols.SupportedLang(lang, relPath) {
+				continue
+			}
+			if pkgCount >= maxSiblingsPerPkg {
+				partial = true
+				break
+			}
+			oid := meta[2]
+			siblings = append(siblings, siblingRef{path: relPath, lang: lang, oid: oid})
+			if _, cached := blobsByOID[oid]; !cached {
+				missingOIDs = append(missingOIDs, oid)
+			}
+			pkgCount++
+		}
+	}
+	if len(siblings) == 0 {
+		return nil, partial
+	}
+
+	siblingEdges := make(map[packageEdgeKey]string)
+	processSibling := func(s siblingRef, raw []byte) {
+		if len(raw) == 0 {
+			return
+		}
+		_, edges, extractErr := symbols.ExtractWithEdges(s.lang, s.path, raw)
+		if extractErr != nil {
+			partial = true
+			return
+		}
+		if len(edges) >= reviewMaxEdgesPerFile {
+			partial = true
+			return
+		}
+		calls, imports := splitExtractedEdges(edges)
+		if len(imports) == 0 {
+			return
+		}
+		recordCrossPackageEdges(siblingEdges, s.path, s.lang, raw, imports, calls)
+	}
+
+	var uncached []siblingRef
+	for _, s := range siblings {
+		if raw, ok := blobsByOID[s.oid]; ok {
+			processSibling(s, raw)
+		} else {
+			uncached = append(uncached, s)
+		}
+	}
+	if len(uncached) > 0 {
+		sizes, err := gitBatchCheckBlobSizesScrubbed(ctx, repoDir, missingOIDs)
+		if err != nil {
+			return siblingEdges, true
+		}
+		var (
+			aggBytes   int64
+			batchBytes int64
+			batchRefs  []siblingRef
+			batchOIDs  []string
+		)
+		flushBatch := func() bool {
+			if len(batchOIDs) == 0 {
+				return true
+			}
+			fetched, fErr := gitBatchReadBlobsByOIDScrubbed(ctx, repoDir, batchOIDs)
+			if fErr != nil {
+				partial = true
+				return false
+			}
+			for _, s := range batchRefs {
+				processSibling(s, fetched[s.oid])
+			}
+			batchRefs = batchRefs[:0]
+			batchOIDs = batchOIDs[:0]
+			batchBytes = 0
+			return true
+		}
+		for _, s := range uncached {
+			sz, ok := sizes[s.oid]
+			if !ok || sz < 0 || sz > maxBlobBytes {
+				partial = true
+				continue
+			}
+			if sz == 0 {
+				continue
+			}
+			if aggBytes+sz > maxAggregateSiblingBytes {
+				partial = true
+				break
+			}
+			if len(batchOIDs) > 0 && batchBytes+sz > maxSiblingBatchBytes {
+				if !flushBatch() {
+					break
+				}
+			}
+			batchRefs = append(batchRefs, s)
+			batchOIDs = append(batchOIDs, s.oid)
+			batchBytes += sz
+			aggBytes += sz
+		}
+		_ = flushBatch()
+	}
+	return siblingEdges, partial
+}
+
+func diffPackageGraphDelta(baseEdges, headEdges, siblingEdges map[packageEdgeKey]string, partial bool) *PackageGraphDelta {
+	if partial {
+		return &PackageGraphDelta{Truncated: true}
+	}
+	var added, removed []PackageEdgeDelta
+	for k, sample := range headEdges {
+		if _, inSib := siblingEdges[k]; inSib {
+			continue
+		}
+		if _, exists := baseEdges[k]; !exists {
+			added = append(added, PackageEdgeDelta{
+				FromPkg:      k.FromPkg,
+				ToPkg:        k.ToPkg,
+				Kind:         k.Kind,
+				SampleSymbol: sample,
+			})
+		}
+	}
+	for k, sample := range baseEdges {
+		if _, inSib := siblingEdges[k]; inSib {
+			continue
+		}
+		if _, exists := headEdges[k]; !exists {
+			removed = append(removed, PackageEdgeDelta{
+				FromPkg:      k.FromPkg,
+				ToPkg:        k.ToPkg,
+				Kind:         k.Kind,
+				SampleSymbol: sample,
+			})
+		}
+	}
+	if len(added) == 0 && len(removed) == 0 && !partial {
+		return nil
+	}
+	sortPackageEdgeDeltas(added)
+	sortPackageEdgeDeltas(removed)
+	truncated := partial
+	if len(added) > maxReviewPackageEdges {
+		added = added[:maxReviewPackageEdges]
+		truncated = true
+	}
+	if len(removed) > maxReviewPackageEdges {
+		removed = removed[:maxReviewPackageEdges]
+		truncated = true
+	}
+	return &PackageGraphDelta{
+		AddedEdges:   added,
+		RemovedEdges: removed,
+		Truncated:    truncated,
+	}
+}
+
+func sortPackageEdgeDeltas(edges []PackageEdgeDelta) {
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].FromPkg != edges[j].FromPkg {
+			return edges[i].FromPkg < edges[j].FromPkg
+		}
+		if edges[i].ToPkg != edges[j].ToPkg {
+			return edges[i].ToPkg < edges[j].ToPkg
+		}
+		if edges[i].Kind != edges[j].Kind {
+			return edges[i].Kind < edges[j].Kind
+		}
+		return edges[i].SampleSymbol < edges[j].SampleSymbol
+	})
 }
 
 func canonicalReviewSymbols(syms []reviewSymbol) []reviewSymbol {
@@ -2292,11 +3406,14 @@ func spanEnclosesPureDelete(startLine, endLine int, deletes []pureDeleteAnchor) 
 }
 
 func diffFileSymbols(
-	path, status string,
+	subdirPrefix, path, basePath, status string,
 	baseRaw []reviewSymbol, baseEdges []reviewCallEdge,
 	headRaw []reviewSymbol, headEdges []reviewCallEdge,
 	hi *fileHunkInfo,
 ) []ChangedSymbolDelta {
+	if basePath == "" {
+		basePath = path
+	}
 	baseSyms := canonicalReviewSymbols(baseRaw)
 	headSyms := canonicalReviewSymbols(headRaw)
 	baseCallees := collectSymbolCallees(baseSyms, baseEdges)
@@ -2312,13 +3429,14 @@ func diffFileSymbols(
 				QualifiedName:  bs.QualifiedName,
 				Kind:           bs.Kind,
 				Lang:           bs.Lang,
-				Path:           path,
+				Path:           basePath,
 				StartLine:      bs.StartLine,
 				EndLine:        bs.EndLine,
 				ChangeKind:     "removed",
 				BaseSig:        bs.Sig,
 				RemovedCallees: rem,
 				IsExported:     bs.IsExported,
+				IsPublicAPI:    isPublicAPIPathWithPrefix(subdirPrefix, basePath, bs.IsExported),
 			})
 		}
 		return out
@@ -2341,6 +3459,7 @@ func diffFileSymbols(
 				HeadSig:       hs.Sig,
 				AddedCallees:  add,
 				IsExported:    hs.IsExported,
+				IsPublicAPI:   isPublicAPIPathWithPrefix(subdirPrefix, path, hs.IsExported),
 			})
 		}
 		return out
@@ -2388,6 +3507,7 @@ func diffFileSymbols(
 				HeadSig:       hs.Sig,
 				AddedCallees:  add,
 				IsExported:    hs.IsExported,
+				IsPublicAPI:   isPublicAPIPathWithPrefix(subdirPrefix, path, hs.IsExported),
 			})
 			continue
 		}
@@ -2419,6 +3539,7 @@ func diffFileSymbols(
 			AddedCallees:     addedC,
 			RemovedCallees:   removedC,
 			IsExported:       hs.IsExported,
+			IsPublicAPI:      isPublicAPIPathWithPrefix(subdirPrefix, path, hs.IsExported),
 		})
 	}
 
@@ -2433,13 +3554,14 @@ func diffFileSymbols(
 			QualifiedName:  bs.QualifiedName,
 			Kind:           bs.Kind,
 			Lang:           bs.Lang,
-			Path:           path,
+			Path:           basePath,
 			StartLine:      bs.StartLine,
 			EndLine:        bs.EndLine,
 			ChangeKind:     "removed",
 			BaseSig:        bs.Sig,
 			RemovedCallees: rem,
 			IsExported:     bs.IsExported,
+			IsPublicAPI:    isPublicAPIPathWithPrefix(subdirPrefix, basePath, bs.IsExported),
 		})
 	}
 
