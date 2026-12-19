@@ -229,7 +229,8 @@ func (a *GoStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeReq
 		vetDiags, vetErr := runGoVetJSON(runCtx, goBin, env, headDir, mg.modRoot, mg.pkgPatterns)
 		if vetErr != nil {
 			warnings = append(warnings, fmt.Sprintf("go vet (%s): %v", mg.modRel, vetErr))
-		} else {
+		}
+		if len(vetDiags) > 0 {
 			headVet = append(headVet, vetDiags...)
 			recordDiagPackages(vetPkgByMod, mg.modRel, vetDiags)
 		}
@@ -258,7 +259,6 @@ func (a *GoStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeReq
 
 			if len(headVet) > 0 && runCtx.Err() == nil {
 				var baseVet []StaticDiagnostic
-				vetBaseOK := true
 				for modRel, pkgSet := range vetPkgByMod {
 					baseModRoot := joinModRoot(baseDir, modRel)
 					if !fileExists(filepath.Join(baseModRoot, "go.mod")) {
@@ -269,14 +269,14 @@ func (a *GoStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeReq
 						continue
 					}
 					diags, vErr := runGoVetJSON(runCtx, goBin, env, baseDir, baseModRoot, pkgs)
+					if len(diags) > 0 {
+						baseVet = append(baseVet, diags...)
+					}
 					if vErr != nil {
 						warnings = append(warnings, fmt.Sprintf("base go vet (%s): %v", modRel, vErr))
-						vetBaseOK = false
-						break
 					}
-					baseVet = append(baseVet, diags...)
 				}
-				if vetBaseOK {
+				if len(baseVet) > 0 {
 					netNewVet = filterNetNewDiagnostics(headVet, baseVet, req.DiffHunks)
 				}
 			}
@@ -1010,8 +1010,30 @@ func filterNetNewDiagnostics(headDiags, baseDiags []StaticDiagnostic, hunks map[
 	return out
 }
 
+func staticDiagPriority(d StaticDiagnostic) int {
+	switch strings.ToLower(strings.TrimSpace(d.Severity)) {
+	case "critical":
+		return 0
+	case "high":
+		return 1
+	case "medium":
+		return 2
+	case "low":
+		return 3
+	case "info":
+		return 5
+	}
+	if strings.EqualFold(strings.TrimSpace(d.Category), "context") {
+		return 5
+	}
+	return 4
+}
+
 func sortStaticDiagnostics(diags []StaticDiagnostic) {
 	slices.SortFunc(diags, func(a, b StaticDiagnostic) int {
+		if pa, pb := staticDiagPriority(a), staticDiagPriority(b); pa != pb {
+			return pa - pb
+		}
 		if c := strings.Compare(a.Analyzer, b.Analyzer); c != 0 {
 			return c
 		}
