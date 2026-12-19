@@ -1665,30 +1665,44 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 			hasDefault := selectHasDefault(s)
 			if s.Body != nil {
 				frameIdx := lc.pushBreakFrame(labels, false)
-				sawClause := false
-				var surviving []branchState
+				clauses := make([]*ast.CommClause, 0, len(s.Body.List))
 				for _, clause := range s.Body.List {
-					cc, ok := clause.(*ast.CommClause)
-					if !ok {
-						continue
+					if cc, ok := clause.(*ast.CommClause); ok {
+						clauses = append(clauses, cc)
 					}
-					sawClause = true
-					clauseCapped := curCapped
+				}
+				// Pass 1: Go evaluates every channel operand and send value in
+				// source order before choosing a case or blocking on the select.
+				commonHeld := cloneAcquireMap(curHeld)
+				commonLocked := cloneAcquireMap(curLocked)
+				commonCapped := cloneBoolMap(curCapped)
+				commonDeferred := cloneDeferredMap(curDeferred)
+				for _, cc := range clauses {
+					if cc.Comm != nil {
+						lc.checkSelectCommOperands(cc.Comm, commonHeld, commonLocked, commonCapped)
+					}
+				}
+				// Pass 2: analyze blocking checks, receive assignments, and clause
+				// bodies starting from clones of the shared post-operand state.
+				var surviving []branchState
+				for _, cc := range clauses {
+					clauseHeld := cloneAcquireMap(commonHeld)
+					clauseLocked := cloneAcquireMap(commonLocked)
+					clauseCapped := cloneBoolMap(commonCapped)
+					clauseDeferred := cloneDeferredMap(commonDeferred)
 					var commShadow map[string]varScopeSnapshot
 					var commDeclared map[string]bool
 					if cc.Comm != nil {
-						lc.checkSelectCommOperands(cc.Comm, curHeld, curLocked, curCapped)
-						if !hasDefault && len(curLocked) > 0 {
-							lc.checkSelectCommBlocking(cc.Comm, curLocked)
+						if !hasDefault && len(commonLocked) > 0 {
+							lc.checkSelectCommBlocking(cc.Comm, commonLocked)
 						}
 						if as, ok := cc.Comm.(*ast.AssignStmt); ok {
-							clauseCapped = cloneBoolMap(curCapped)
 							commShadow, commDeclared = lc.applySelectCommAssign(as, clauseCapped)
 						}
 					}
 					clauseRetStart := len(lc.syncReturns)
 					breakStart := len(lc.breakStack[frameIdx].breaks)
-					cHeld, cLocked, cCapped, cDeferred, cExits := lc.walkBlockWithDeclared(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, clauseCapped, curDeferred, commDeclared)
+					cHeld, cLocked, cCapped, cDeferred, cExits := lc.walkBlockWithDeclared(&ast.BlockStmt{List: cc.Body}, clauseHeld, clauseLocked, clauseCapped, clauseDeferred, commDeclared)
 					if len(commShadow) > 0 {
 						if lc.syncIIFE {
 							for i := clauseRetStart; i < len(lc.syncReturns); i++ {
@@ -1711,9 +1725,9 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 				}
 				frame := lc.popBreakFrame(frameIdx)
 				surviving = append(surviving, frame.breaks...)
-				if sawClause {
+				if len(clauses) > 0 {
 					if len(surviving) == 0 {
-						return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
+						return commonHeld, commonLocked, commonCapped, commonDeferred, true, lastAssignAcq
 					}
 					curHeld, curLocked, curCapped, curDeferred = mergeBranchStates(surviving)
 				}
@@ -3125,7 +3139,13 @@ func (lc *lifecycleChecker) isPreservedCappedExpr(expr ast.Expr, capped map[stri
 				return true
 			}
 			if isIntegerSizeType(fnID) {
-				return lc.isPreservedCappedExpr(v.Args[0], capped)
+				// Narrowing or signedness-changing conversions can break an upper
+				// bound on input-origin values (e.g. uint32(int8(128))). Only
+				// preserve caps when the operand has no input provenance.
+				if _, tainted := lc.exprTaintOriginMode(v.Args[0], capped, true); !tainted {
+					return lc.isPreservedCappedExpr(v.Args[0], capped)
+				}
+				return false
 			}
 		}
 		return lc.isMinClampedExpr(v, capped)
@@ -3176,9 +3196,12 @@ func (lc *lifecycleChecker) exprTaintOriginMode(expr ast.Expr, capped map[string
 			}
 			return firstOrigin, firstOrigin != ""
 		}
-		// Integer conversions: int(n), int64(n), uint32(n), etc.
+		// Integer conversions: int(n), int8(n), int64(n), uint32(n), etc.
+		// Narrowing or signedness changes can turn a capped value into a huge
+		// allocation size (e.g. uint32(int8(128)) == 4294967168). Preserve input
+		// provenance and invalidate operand caps conservatively.
 		if fnID, ok := v.Fun.(*ast.Ident); ok && isIntegerSizeType(fnID) && len(v.Args) == 1 {
-			return lc.exprTaintOriginMode(v.Args[0], capped, ignoreCaps)
+			return lc.exprTaintOriginMode(v.Args[0], capped, true)
 		}
 		// Wire-decoded lengths: binary.BigEndian.Uint32(...) / LittleEndian.Uint64(...)
 		if sel, ok := v.Fun.(*ast.SelectorExpr); ok {

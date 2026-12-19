@@ -4714,3 +4714,200 @@ func ExprStmtClosureWrappingCloseStillLeaks() {
 		expectRule("ExprStmtClosureWrappingCloseStillLeaks", "", "resource-leak-early-return", 1)
 	})
 }
+
+func TestGoPerfLifecycleAnalyzer_CodexRound15Findings(t *testing.T) {
+	runFixture := func(t *testing.T, rel, src string) (
+		diagsInFunc func(funcName, nextFuncName string) []StaticDiagnostic,
+		expectRule func(funcName, nextFuncName, rule string, wantCount int),
+		expectNone func(funcName, nextFuncName string),
+		lineOf func(substr string) int,
+	) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(src), 0o600); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		spans := collectChangedFuncSpans(dir, []string{rel}, nil, true)
+		diags := analyzeGoResourceLifecycle(spans, nil)
+
+		lineOf = func(substr string) int {
+			t.Helper()
+			for i, ln := range strings.Split(src, "\n") {
+				if strings.Contains(ln, substr) {
+					return i + 1
+				}
+			}
+			t.Fatalf("substring %q not found in fixture", substr)
+			return 0
+		}
+
+		diagsInFunc = func(funcName, nextFuncName string) []StaticDiagnostic {
+			start := lineOf("func " + funcName)
+			end := 1 << 30
+			if nextFuncName != "" {
+				end = lineOf("func " + nextFuncName)
+			}
+			var out []StaticDiagnostic
+			for _, d := range diags {
+				if d.Line >= start && d.Line < end {
+					out = append(out, d)
+				}
+			}
+			return out
+		}
+
+		expectRule = func(funcName, nextFuncName, rule string, wantCount int) {
+			t.Helper()
+			got := diagsInFunc(funcName, nextFuncName)
+			count := 0
+			for _, d := range got {
+				if d.Rule == rule {
+					count++
+				}
+			}
+			if count != wantCount || len(got) != wantCount {
+				t.Errorf("%s: want %d %q diagnostic(s) and 0 others, got: %+v", funcName, wantCount, rule, got)
+			}
+		}
+
+		expectNone = func(funcName, nextFuncName string) {
+			t.Helper()
+			if got := diagsInFunc(funcName, nextFuncName); len(got) != 0 {
+				t.Errorf("%s: expected 0 diagnostics, got: %+v", funcName, got)
+			}
+		}
+
+		return diagsInFunc, expectRule, expectNone, lineOf
+	}
+
+	t.Run("SelectOperandsEvaluatedBeforeClauseBodies", func(t *testing.T) {
+		src := `package p
+
+import "sync"
+
+func SelectLaterOperandLocksBeforeEarlierBody(ch, other chan int) {
+	var mu sync.Mutex
+	select {
+	case ch <- 1:
+		<-other
+	case ch <- func() int { mu.Lock(); return 2 }():
+	default:
+	}
+	mu.Unlock()
+}
+
+func SelectLaterOperandLocksBeforeBlockingWait(ch chan int) {
+	var mu sync.Mutex
+	select {
+	case ch <- 1:
+	case ch <- func() int { mu.Lock(); return 2 }():
+	}
+	mu.Unlock()
+}
+
+func SelectLaterOperandUnlocksBeforeBlockingWaitSafe(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	select {
+	case ch <- 1:
+	case ch <- func() int { mu.Unlock(); return 2 }():
+	}
+}
+
+func SelectLaterOperandUncapsBeforeEarlierBody(ch chan int, n, raw int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	var out []byte
+	select {
+	case ch <- 1:
+		out = make([]byte, n)
+	case ch <- func() int { n = raw; return 2 }():
+	default:
+	}
+	return out
+}
+
+func SelectOperandSourceOrderRecvBeforeLockSafe(ch, other chan int) {
+	var mu sync.Mutex
+	select {
+	case ch <- func() int { return <-other }():
+	case ch <- func() int { mu.Lock(); return 2 }():
+	default:
+	}
+	mu.Unlock()
+}
+`
+		_, expectRule, expectNone, _ := runFixture(t, "round15_select_eval_order.go", src)
+		expectRule("SelectLaterOperandLocksBeforeEarlierBody", "SelectLaterOperandLocksBeforeBlockingWait", "blocking-op-while-locked", 1)
+		expectRule("SelectLaterOperandLocksBeforeBlockingWait", "SelectLaterOperandUnlocksBeforeBlockingWaitSafe", "blocking-op-while-locked", 2)
+		expectNone("SelectLaterOperandUnlocksBeforeBlockingWaitSafe", "SelectLaterOperandUncapsBeforeEarlierBody")
+		expectRule("SelectLaterOperandUncapsBeforeEarlierBody", "SelectOperandSourceOrderRecvBeforeLockSafe", "unbounded-alloc-from-input", 1)
+		expectNone("SelectOperandSourceOrderRecvBeforeLockSafe", "")
+	})
+
+	t.Run("IntegerConversionsInvalidateCaps", func(t *testing.T) {
+		src := `package p
+
+func NarrowingAndSignednessConversionWarns(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, uint32(int8(n)))
+}
+
+func AssignedConversionInvalidatesCapWarns(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	m := uint32(int8(n))
+	return make([]byte, m)
+}
+
+func SignedToUnsignedConversionWarns(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, uint(n))
+}
+
+func ConversionBeforeDivWarns(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, uint32(n)/2)
+}
+
+func ConversionAroundMinClampWarns(n int) []byte {
+	return make([]byte, uint32(int8(min(n, 1024))))
+}
+
+func ConversionRevalidatedSafe(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	m := int64(n)
+	if m > 1024 {
+		return nil
+	}
+	return make([]byte, m)
+}
+
+func MinClampAfterConversionSafe(n int) []byte {
+	return make([]byte, min(uint32(int8(n)), 1024))
+}
+
+func ConstantConversionSafe() []byte {
+	return make([]byte, uint32(16))
+}
+`
+		_, expectRule, expectNone, _ := runFixture(t, "round15_int_conversion_bounds.go", src)
+		expectRule("NarrowingAndSignednessConversionWarns", "AssignedConversionInvalidatesCapWarns", "unbounded-alloc-from-input", 1)
+		expectRule("AssignedConversionInvalidatesCapWarns", "SignedToUnsignedConversionWarns", "unbounded-alloc-from-input", 1)
+		expectRule("SignedToUnsignedConversionWarns", "ConversionBeforeDivWarns", "unbounded-alloc-from-input", 1)
+		expectRule("ConversionBeforeDivWarns", "ConversionAroundMinClampWarns", "unbounded-alloc-from-input", 1)
+		expectRule("ConversionAroundMinClampWarns", "ConversionRevalidatedSafe", "unbounded-alloc-from-input", 1)
+		expectNone("ConversionRevalidatedSafe", "MinClampAfterConversionSafe")
+		expectNone("MinClampAfterConversionSafe", "ConstantConversionSafe")
+		expectNone("ConstantConversionSafe", "")
+	})
+}
