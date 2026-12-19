@@ -629,3 +629,61 @@ func TestPoster_SchemaV2SummaryAndMissingTestSpec(t *testing.T) {
 		}
 	})
 }
+
+func TestVerifyFindingCitations_GroundsEvidenceHops(t *testing.T) {
+	ctx := context.Background()
+	fx := newTestGitFixture(t, 542)
+	if err := FetchPRHead(ctx, fx.MirrorDir, 542, fx.BaseSHA, fx.HeadSHA); err != nil {
+		t.Fatalf("FetchPRHead error: %v", err)
+	}
+
+	probe, dropped, err := VerifyFindingCitations(ctx, fx.MirrorDir, fx.HeadSHA, []ReviewFinding{
+		{
+			Path:     "added.go",
+			Line:     1,
+			Severity: config.AutoReviewSeverityHigh,
+			Title:    "Evidence grounding test",
+			Evidence: []EvidenceRef{
+				{Path: "added.go", StartLine: 1, EndLine: 9999, Layer: "impl", Role: "valid_clamped"},
+				{Path: "missing.go", StartLine: 5, Layer: "io", Role: "missing_file"},
+				{Path: "added.go", StartLine: 9999, Layer: "impl", Role: "out_of_range"},
+				{Path: "../escape.go", StartLine: 1, Layer: "impl", Role: "traversal"},
+			},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("VerifyFindingCitations error: %v", err)
+	}
+	if dropped != 0 || len(probe) != 1 {
+		t.Fatalf("expected 1 retained finding, got len=%d dropped=%d", len(probe), dropped)
+	}
+	if len(probe[0].Evidence) != 1 {
+		t.Fatalf("expected 1 grounded evidence hop, got %+v", probe[0].Evidence)
+	}
+	if probe[0].Evidence[0].Path != "added.go" || probe[0].Evidence[0].StartLine != 1 || probe[0].Evidence[0].EndLine <= 0 || probe[0].Evidence[0].EndLine >= 9999 {
+		t.Fatalf("expected clamped EndLine on valid hop, got %+v", probe[0].Evidence[0])
+	}
+
+	verified, dropped2, notes, err := VerifyFindingCitationsWithNotes(ctx, fx.MirrorDir, fx.HeadSHA, []ReviewFinding{
+		{
+			Path:     "added.go",
+			Line:     1,
+			Severity: config.AutoReviewSeverityHigh,
+			Title:    "Evidence grounding notes test",
+			Evidence: []EvidenceRef{
+				{Path: "missing.go", StartLine: 5, Role: "missing_file"},
+				{Path: "added.go", StartLine: 9999, Role: "out_of_range"},
+				{Path: "../escape.go", StartLine: 1, Role: "traversal"},
+			},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("VerifyFindingCitationsWithNotes error: %v", err)
+	}
+	if dropped2 != 0 || len(verified) != 1 || len(verified[0].Evidence) != 0 {
+		t.Fatalf("expected all invalid hops stripped, got %+v", verified)
+	}
+	if len(notes) != 3 {
+		t.Fatalf("expected 3 diagnostic notes, got %d: %v", len(notes), notes)
+	}
+}
