@@ -30,13 +30,17 @@ export interface ReviewRead {
   omitted: string[];
 }
 
+export type ReviewSourceView = "evidence" | "hunks";
+
 export interface ExplicitEvidenceRequest {
+  view: ReviewSourceView;
   baseRef: string;
   headRef: string;
   offset: number;
 }
 
 export interface ReviewEvidenceRead {
+  view: ReviewSourceView;
   generation: number;
   repo: string;
   baseRef: string;
@@ -54,7 +58,8 @@ export type ReviewPrepareResult =
   | { kind: "ready"; read: ReviewRead };
 
 export function captureExplicitEvidenceRequest(input: Row): ExplicitEvidenceRequest | undefined {
-  if (input.view !== "evidence" || input.repos !== undefined) return undefined;
+  const view = input.view;
+  if ((view !== "evidence" && view !== "hunks") || input.repos !== undefined) return undefined;
   const { base_ref: baseRef, ref: headRef, offset: rawOffset, page_token: rawToken } = input;
   if (typeof baseRef !== "string" || !FULL_SHA.test(baseRef)) return undefined;
   if (typeof headRef !== "string" || !FULL_SHA.test(headRef)) return undefined;
@@ -63,7 +68,7 @@ export function captureExplicitEvidenceRequest(input: Row): ExplicitEvidenceRequ
   if (rawToken !== undefined && typeof rawToken !== "string") return undefined;
   const hasToken = typeof rawToken === "string" && rawToken.trim().length > 0;
   if ((offset > 0) !== hasToken) return undefined;
-  return { baseRef, headRef, offset };
+  return { view, baseRef, headRef, offset };
 }
 
 function record(value: unknown): Row | undefined {
@@ -151,10 +156,21 @@ export class ReviewCoverage {
   private sessionId?: string;
   private generation = 0;
   private readonly covered = new Map<string, Span[]>();
+  private sourceReadCount = 0;
 
   clear(): void {
     this.generation++;
     this.covered.clear();
+    this.sourceReadCount = 0;
+  }
+
+  recordSourceRead(generation: number, sessionId: string): string | undefined {
+    if (generation !== this.generation || sessionId !== this.sessionId) return undefined;
+    this.sourceReadCount += 1;
+    if (this.sourceReadCount === 12 || this.sourceReadCount === 20 || this.sourceReadCount === 30) {
+      return `[TreeDB review budget] ${this.sourceReadCount} source-read calls used in this review. Batch any remaining spans into one get_file_context(paths=[...]) call and finalize your verified findings.`;
+    }
+    return undefined;
   }
 
   enterSession(sessionId: string): number {
@@ -400,7 +416,7 @@ export class ReviewCoverage {
     requested: ExplicitEvidenceRequest | undefined,
   ): ReviewEvidenceRead | undefined {
     if (!requested || sessionId !== this.sessionId || generation !== this.generation) return undefined;
-    if (input.view !== "evidence" || input.repos !== undefined) return undefined;
+    if (input.view !== requested.view || input.repos !== undefined) return undefined;
     const repo = input.repo;
     if (typeof repo !== "string" || repo.length === 0 || repo.length > 256 || repo !== repo.trim()) {
       return undefined;
@@ -409,6 +425,7 @@ export class ReviewCoverage {
     const finalOffset = input.offset === undefined ? 0 : input.offset;
     if (finalOffset !== requested.offset) return undefined;
     return {
+      view: requested.view,
       generation,
       repo,
       baseRef: requested.baseRef,
@@ -423,7 +440,7 @@ export class ReviewCoverage {
     response: Row | undefined,
   ): void {
     if (sessionId !== this.sessionId || evidence.generation !== this.generation || !response) return;
-    if (response.view !== "evidence" || response.repo !== evidence.repo) return;
+    if (response.view !== evidence.view || response.repo !== evidence.repo) return;
 
     const expectedBase = evidence.baseRef.toLowerCase();
     const expectedHead = evidence.headRef.toLowerCase();

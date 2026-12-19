@@ -2760,6 +2760,9 @@ func (s *Server) handleReviewContext(ctx context.Context, args jsoncodec.RawMess
 	if isEvidence {
 		return s.buildReviewEvidencePage(ctx, target, res, params)
 	}
+	if params.View == "hunks" {
+		return s.buildReviewHunksPage(ctx, target, res, params)
+	}
 
 	// Compact duplicate qualified names on wire.
 	for i := range res.ChangedSymbols {
@@ -3703,7 +3706,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 				"type": "object",
 				"properties": map[string]any{
 					"repo":              map[string]any{"type": "string"},
-					"view":              map[string]any{"type": "string", "enum": []string{"outline", "symbols", "callers", "tests", "memories", "evidence"}},
+					"view":              map[string]any{"type": "string", "enum": []string{"outline", "hunks", "symbols", "callers", "tests", "memories", "evidence"}},
 					"offset":            map[string]any{"type": "integer", "minimum": 0},
 					"page_token":        map[string]any{"type": "string"},
 					"base_ref":          map[string]any{"type": "string"},

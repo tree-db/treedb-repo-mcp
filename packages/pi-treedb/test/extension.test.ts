@@ -4287,3 +4287,33 @@ test("phase C: batch paths validation reports all bad indices with rename hints 
   assert.equal(itemOutline.toolCallResult?.block, true);
   assert.match(itemOutline.toolCallResult?.reason ?? "", /path index 1.*"outline"/i);
 });
+
+
+test("review_context(view=hunks) seeds verified coverage and soft turn-budget nudge fires at 12 reads", async (t) => {
+  const h = evidenceReviewHarness(t);
+
+  // 1. view="hunks" seeds verified coverage just like view="evidence".
+  const hk = await h.callEvidence({ view: "hunks" });
+  h.result(hk, {
+    ...evidenceResponse([evidenceFile(10, 25, "pkg/changed.go")]),
+    view: "hunks",
+  });
+  const afterHunks = await h.callRead({ path: "pkg/changed.go", start_line: 10, end_line: 40 });
+  assert.deepEqual([afterHunks.input.start_line, afterHunks.input.end_line], [26, 40]);
+
+  // 2. Soft turn-budget nudge fires at the 12th verified source read without blocking.
+  let sawBudgetNotice = false;
+  for (let i = 1; i <= 12; i++) {
+    const req = await h.callRead({ path: `pkg/f${i}.go`, start_line: 1, end_line: 20 });
+    const res = h.result(req, coverageResponse(coverageFile(1, 20, `pkg/f${i}.go`)));
+    if (i < 12) {
+      assert.equal(res, undefined, `unexpected notice on read ${i}`);
+    } else {
+      assert.ok(res && Array.isArray(res.content), "expected budget notice on 12th read");
+      const joined = res.content.map((c: { text?: string }) => c.text ?? "").join("\n");
+      assert.match(joined, /\[TreeDB review budget\] 12 source-read calls used/i);
+      sawBudgetNotice = true;
+    }
+  }
+  assert.equal(sawBudgetNotice, true);
+});
