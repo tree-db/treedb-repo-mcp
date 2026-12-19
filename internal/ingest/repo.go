@@ -260,6 +260,10 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	if err := st.PutSyncState("repo", rec); err != nil {
 		return stats, fmt.Errorf("save repo sync state: %w", err)
 	}
+	if stats.HeadSHA != "" {
+		// Evolutionary co-change mining is fail-open on missing git history/shallow clones.
+		_, _ = MineCoChanges(ctx, st, cfg.RepoDir, CoChangeMineOptions{})
+	}
 	symbols.ReleaseIdlePools()
 	debug.FreeOSMemory()
 	return stats, nil

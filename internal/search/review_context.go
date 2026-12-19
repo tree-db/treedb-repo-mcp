@@ -165,6 +165,7 @@ type ReviewContextResponse struct {
 	ChangedSymbols    []ChangedSymbolDelta  `json:"changed_symbols,omitempty"`
 	PackageGraphDelta *PackageGraphDelta    `json:"package_graph_delta,omitempty"`
 	Impact            *ReviewImpact         `json:"impact,omitempty"`
+	MissingCoChanges  []store.CoChangeHint  `json:"missing_cochanges,omitempty"`
 	Evidence          *ReviewEvidence       `json:"evidence,omitempty"`
 	Memories          []ReviewMemorySummary `json:"memories,omitempty"`
 	Notes             []string              `json:"notes,omitempty"`
@@ -761,6 +762,15 @@ func (e *Engine) reviewContextWithOverlay(
 		return ReviewContextResponse{}, err
 	}
 	resp.Impact = impact
+	if len(changedFilesSet) > 0 && e.store != nil {
+		changedList := make([]string, 0, len(changedFilesSet))
+		for p := range changedFilesSet {
+			changedList = append(changedList, p)
+		}
+		if hints, hErr := e.store.QueryMissingCoChanges(changedList, store.DefaultCoChangeMinCount, store.DefaultCoChangeMinProb, store.DefaultCoChangeLimit); hErr == nil && len(hints) > 0 {
+			resp.MissingCoChanges = hints
+		}
+	}
 	if len(notes) > 0 {
 		resp.Notes = append(resp.Notes, notes...)
 	}
