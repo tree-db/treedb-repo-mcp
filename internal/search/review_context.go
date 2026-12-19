@@ -2788,9 +2788,6 @@ func collectGoUnshadowedImportCalls(filePath string, raw []byte, aliases map[str
 				}
 			}
 			ast.Inspect(node.Fun, func(child ast.Node) bool {
-				if child == node.Fun {
-					return true
-				}
 				if fl, ok := child.(*ast.FuncLit); ok {
 					walk(fl)
 					return false
