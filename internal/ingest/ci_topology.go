@@ -622,6 +622,41 @@ func ciTopologyEqualIgnoringTime(a, b store.CITopologySummary) bool {
 	return true
 }
 
+func collectWorkflowPaths(allRepoFiles []string) []string {
+	var paths []string
+	var seen map[string]struct{}
+	for _, rel := range allRepoFiles {
+		norm := strings.TrimPrefix(filepath.ToSlash(rel), "./")
+		if !IsWorkflowFile(norm) {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		paths = append(paths, norm)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+func loadCappedWorkflowFiles(paths []string, readFn func(path string) WorkflowFile) ([]WorkflowFile, string) {
+	total := len(paths)
+	var truncationWarning string
+	if total > maxWorkflows {
+		paths = paths[:maxWorkflows]
+		truncationWarning = fmt.Sprintf("workflow count %d exceeds cap %d; truncated", total, maxWorkflows)
+	}
+	files := make([]WorkflowFile, 0, len(paths))
+	for _, p := range paths {
+		files = append(files, readFn(p))
+	}
+	return files, truncationWarning
+}
+
 func syncCITopology(
 	st *store.Store,
 	repoRoot *os.Root,
@@ -633,14 +668,7 @@ func syncCITopology(
 	if st == nil || repoRoot == nil {
 		return nil
 	}
-	var workflowPaths []string
-	for _, rel := range allRepoFiles {
-		norm := filepath.ToSlash(rel)
-		if IsWorkflowFile(norm) {
-			workflowPaths = append(workflowPaths, norm)
-		}
-	}
-	sort.Strings(workflowPaths)
+	workflowPaths := collectWorkflowPaths(allRepoFiles)
 
 	existingTopo, hasTopo, topoErr := st.GetCITopology()
 	if topoErr != nil {
@@ -694,22 +722,29 @@ func syncCITopology(
 		return nil
 	}
 
-	wfFiles := make([]WorkflowFile, 0, len(workflowPaths))
-	for _, p := range workflowPaths {
+	wfFiles, truncationWarning := loadCappedWorkflowFiles(workflowPaths, func(p string) WorkflowFile {
 		_, raw, safeOK, tooLarge, err := readSafeRepoFile(repoRoot, p, maxWorkflowFileBytes)
 		switch {
 		case tooLarge:
-			wfFiles = append(wfFiles, WorkflowFile{Path: p, TooLarge: true})
+			return WorkflowFile{Path: p, TooLarge: true}
 		case !safeOK:
-			wfFiles = append(wfFiles, WorkflowFile{Path: p, ReadNote: "skipped unsafe or non-regular workflow path"})
+			return WorkflowFile{Path: p, ReadNote: "skipped unsafe or non-regular workflow path"}
 		case err != nil:
-			wfFiles = append(wfFiles, WorkflowFile{Path: p, ReadNote: fmt.Sprintf("read workflow failed: %v", err)})
+			return WorkflowFile{Path: p, ReadNote: fmt.Sprintf("read workflow failed: %v", err)}
 		default:
-			wfFiles = append(wfFiles, WorkflowFile{Path: p, Content: raw})
+			return WorkflowFile{Path: p, Content: raw}
 		}
-	}
+	})
 
 	summary := ParseCITopology(wfFiles, time.Now().UTC())
+	if truncationWarning != "" {
+		warnings := make([]string, 0, min(len(summary.Warnings)+1, maxWarnings))
+		appendBoundedWarning(&warnings, truncationWarning)
+		for _, w := range summary.Warnings {
+			appendBoundedWarning(&warnings, w)
+		}
+		summary.Warnings = warnings
+	}
 	if hasUntracked && hasTopo && existingTopo != nil && ciTopologyEqualIgnoringTime(*existingTopo, summary) {
 		return nil
 	}
