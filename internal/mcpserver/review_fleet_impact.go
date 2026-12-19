@@ -3597,6 +3597,9 @@ func resolveGoCallTargetWithPkg(
 						pin:    pin,
 					})
 				}
+				for _, val := range vs.Values {
+					ast.Inspect(val, walkNode)
+				}
 				for _, u := range updates {
 					if u.pin {
 						pinned[u.key] = true

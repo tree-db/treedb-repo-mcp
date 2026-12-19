@@ -3509,6 +3509,13 @@ func UseVarInitClosureShadow(p *provider.Client) {
 		_ = c
 	}
 }
+
+func UseVarInitSideEffectReassign(p *provider.Client) {
+	var c io.Closer = &Local{}
+	var ignored = func() int { c = p; return 0 }()
+	_ = ignored
+	_ = c.Close()
+}
 `
 		fleetWriteFile(t, consumerRootDir, "use.go", src)
 		consumerRoot, err := os.OpenRoot(consumerRootDir)
@@ -3552,6 +3559,7 @@ func UseVarInitClosureShadow(p *provider.Client) {
 			{"UseVarInitParallel", "var c, d = &Local{err: c.Close()}, c", fleetEdgeVerified},
 			{"UseVarInitClosureOuter", "return c.Close()", fleetEdgeVerified},
 			{"UseVarInitClosureShadow", "return c.Close()", fleetEdgeNoMatch},
+			{"UseVarInitSideEffectReassign", "_ = c.Close()", fleetEdgeUnresolvedReceiver},
 		}
 
 		lines := strings.Split(src, "\n")
