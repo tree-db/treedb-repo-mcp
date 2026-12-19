@@ -158,17 +158,20 @@ type ReviewMemorySummary struct {
 
 // ReviewContextResponse is returned by Engine.ReviewContext and the review_context MCP tool.
 type ReviewContextResponse struct {
-	Repo              string                `json:"repo,omitempty"`
-	ElapsedMs         float64               `json:"elapsed_ms"`
-	Snapshot          *ReviewSnapshot       `json:"snapshot"`
-	ChangedFiles      []ChangedFileSummary  `json:"changed_files"`
-	ChangedSymbols    []ChangedSymbolDelta  `json:"changed_symbols,omitempty"`
-	PackageGraphDelta *PackageGraphDelta    `json:"package_graph_delta,omitempty"`
-	Impact            *ReviewImpact         `json:"impact,omitempty"`
-	MissingCoChanges  []store.CoChangeHint  `json:"missing_cochanges,omitempty"`
-	Evidence          *ReviewEvidence       `json:"evidence,omitempty"`
-	Memories          []ReviewMemorySummary `json:"memories,omitempty"`
-	Notes             []string              `json:"notes,omitempty"`
+	Repo              string                   `json:"repo,omitempty"`
+	ElapsedMs         float64                  `json:"elapsed_ms"`
+	Snapshot          *ReviewSnapshot          `json:"snapshot"`
+	ChangedFiles      []ChangedFileSummary     `json:"changed_files"`
+	ChangedSymbols    []ChangedSymbolDelta     `json:"changed_symbols,omitempty"`
+	PackageGraphDelta *PackageGraphDelta       `json:"package_graph_delta,omitempty"`
+	Impact            *ReviewImpact            `json:"impact,omitempty"`
+	TestCoverage      *ReviewTestCoverage      `json:"test_coverage,omitempty"`
+	CIGates           *store.CITopologySummary `json:"ci_gates,omitempty"`
+	MissingCoChanges  []store.CoChangeHint     `json:"missing_cochanges,omitempty"`
+	Evidence          *ReviewEvidence          `json:"evidence,omitempty"`
+	PotentialClones   []SemanticCloneHint      `json:"potential_clones,omitempty"`
+	Memories          []ReviewMemorySummary    `json:"memories,omitempty"`
+	Notes             []string                 `json:"notes,omitempty"`
 }
 
 // ReviewContext computes a single-round-trip, commit-exact diff-aware PR review
@@ -250,6 +253,13 @@ func (e *Engine) ReviewContext(ctx context.Context, opts ReviewContextOptions) (
 				continue
 			}
 			return ReviewContextResponse{}, errors.New("review_context failed closed: base index changed concurrently during query; retry")
+		}
+		if ciGates, ok, ciErr := e.store.GetCITopology(); ciErr == nil && ok && !ciGates.IsEmpty() {
+			if ov == nil || ov.TargetSHA == "" || ov.TargetSHA == ov.BaseSHA {
+				res.CIGates = ciGates
+			} else if out, dErr := gitRunStdoutScrubbed(ctx, repoDir, nil, "diff", "--name-only", ov.BaseSHA, ov.TargetSHA, "--", ".github/workflows"); dErr == nil && len(bytes.TrimSpace(out)) == 0 {
+				res.CIGates = ciGates
+			}
 		}
 		res.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 		return res, nil
@@ -495,7 +505,9 @@ func (e *Engine) reviewContextWithOverlay(
 							// When reusing overlay edges for a Go file that has qualified exported calls
 							// alongside imports, fetch its blob in the same cat-file batch so go/parser.ImportsOnly
 							// can resolve import aliases symmetrically with the base side.
-							if isGoReviewFile(headLang, ent.path) && hasPotentialGoImportCall(ovFile.Edges) {
+							// Also include changed non-test blobs in the same batch when includeTests is true
+							// so static uncovered-branch scanning reuses one cat-file read.
+							if (includeTests && !isTestSourcePath(ent.path)) || (isGoReviewFile(headLang, ent.path) && hasPotentialGoImportCall(ovFile.Edges)) {
 								needHeadRawForImports[i] = true
 								oidsToRead = append(oidsToRead, ent.dstOID)
 							}
@@ -555,6 +567,10 @@ func (e *Engine) reviewContextWithOverlay(
 			headSymsByPath:  make(map[string][]reviewSymbol, len(entries)),
 			headBlobsByPath: make(map[string][]byte, len(entries)),
 		}
+	}
+	var testCovBlobs map[string][]byte
+	if includeTests {
+		testCovBlobs = make(map[string][]byte, len(entries))
 	}
 	for i, ent := range entries {
 		if err := ctx.Err(); err != nil {
@@ -631,12 +647,16 @@ func (e *Engine) reviewContextWithOverlay(
 		if evInput != nil && len(headSyms) > 0 {
 			evInput.headSymsByPath[ent.path] = headSyms
 		}
+		if testCovBlobs != nil && len(headRaw) > 0 && !isTestSourcePath(ent.path) {
+			testCovBlobs[ent.path] = headRaw
+		}
 
 		// Distinguish an unparsed blob from a genuinely empty symbol list so
 		// oversized or unparseable sides never produce false symbol additions or removals.
 		switch ent.status {
 		case "A":
 			if headEligible[i] && !headParsed[i] {
+				pkgEdgesPartial = true
 				resp.Notes = append(resp.Notes, fmt.Sprintf("incomplete AST analysis for %s (%s); symbol diff skipped", ent.path, headSkipReason[i]))
 				if evInput != nil {
 					evInput.partialReasons = append(evInput.partialReasons, classifyASTSkipReason(ent.path, headSkipReason[i]))
@@ -645,6 +665,7 @@ func (e *Engine) reviewContextWithOverlay(
 			}
 		case "D":
 			if baseEligible[i] && !baseParsed[i] {
+				pkgEdgesPartial = true
 				resp.Notes = append(resp.Notes, fmt.Sprintf("incomplete AST analysis for %s (%s); symbol diff skipped", ent.path, baseSkipReason[i]))
 				if evInput != nil {
 					evInput.partialReasons = append(evInput.partialReasons, classifyASTSkipReason(ent.path, baseSkipReason[i]))
@@ -655,6 +676,7 @@ func (e *Engine) reviewContextWithOverlay(
 			baseMissing := baseEligible[i] && !baseParsed[i]
 			headMissing := headEligible[i] && !headParsed[i]
 			if baseMissing || headMissing {
+				pkgEdgesPartial = true
 				var reasons []string
 				if baseMissing && baseSkipReason[i] != "" {
 					reasons = append(reasons, baseSkipReason[i])
@@ -709,7 +731,7 @@ func (e *Engine) reviewContextWithOverlay(
 			continue
 		}
 		hi := hunksByPath[ent.path]
-		fileDeltas := diffFileSymbols(ent.path, basePath, ent.status, baseSyms, baseEdges, headSyms, headEdges, hi)
+		fileDeltas := diffFileSymbols(subdirPrefix, ent.path, basePath, ent.status, baseSyms, baseEdges, headSyms, headEdges, hi)
 		allChangedSymbols = append(allChangedSymbols, fileDeltas...)
 	}
 
@@ -735,6 +757,11 @@ func (e *Engine) reviewContextWithOverlay(
 	if evInput != nil {
 		evInput.allChangedSymbols = allChangedSymbols
 	}
+	var maskedPaths map[string]struct{}
+	if ov != nil {
+		maskedPaths = ov.MaskedPaths
+	}
+	resp.PotentialClones = e.detectReviewSemanticClones(ctx, repoDir, entries, blobsByOID, allChangedSymbols, changedFilesSet, maskedPaths, defaultSemanticCloneMinScore)
 	symbolsTruncated := false
 	if len(allChangedSymbols) > maxSymbols {
 		allChangedSymbols = allChangedSymbols[:maxSymbols]
@@ -757,7 +784,7 @@ func (e *Engine) reviewContextWithOverlay(
 		}
 	}
 
-	impact, notes, err := e.computeReviewImpactWithEQC(ctx, allChangedSymbols, changedFilesSet, depth, maxCallers, includeTests, symbolsTruncated, ov, eqc)
+	impact, notes, err := e.computeReviewImpactWithEQC(ctx, subdirPrefix, allChangedSymbols, changedFilesSet, depth, maxCallers, includeTests, symbolsTruncated, ov, eqc)
 	if err != nil {
 		return ReviewContextResponse{}, err
 	}
@@ -775,6 +802,13 @@ func (e *Engine) reviewContextWithOverlay(
 	}
 	if len(notes) > 0 {
 		resp.Notes = append(resp.Notes, notes...)
+	}
+	if includeTests && len(allChangedSymbols) > 0 {
+		cov, covErr := e.computeReviewTestCoverage(ctx, allChangedSymbols, changedFilesSet, hunksByPath, testCovBlobs, depth, symbolsTruncated, eqc)
+		if covErr != nil {
+			return ReviewContextResponse{}, covErr
+		}
+		resp.TestCoverage = cov
 	}
 	if includeEvidence {
 		ev, evErr := e.computeReviewEvidence(ctx, cfg, repoDir, subdirPrefix, baseSHA, headSHA, evidenceOpts, includeTests, evInput, eqc)
@@ -842,6 +876,7 @@ func (e *Engine) openReviewEdgeQueryCtx(ov *commitOverlay) (*edgeQueryCtx, func(
 
 func (e *Engine) computeReviewImpactWithEQC(
 	ctx context.Context,
+	subdirPrefix string,
 	changedSymbols []ChangedSymbolDelta,
 	changedFilesSet map[string]struct{},
 	depth, maxCallers int,
@@ -930,7 +965,7 @@ func (e *Engine) computeReviewImpactWithEQC(
 				TargetPath:             sym.Path,
 				TargetSigChanged:       sym.SignatureChanged,
 				TargetChangeKind:       sym.ChangeKind,
-				IsPublicAPI:            isPublicAPIPath(h.Path, isCallerSymbolExported(h)),
+				IsPublicAPI:            isPublicAPIPathWithPrefix(subdirPrefix, h.Path, isCallerSymbolExported(h)),
 				CrossesPackageBoundary: crossesPackageBoundary(h.Path, sym.Path),
 			}
 			ck := callerKey{callerQual: callerQual, path: h.Path, line: h.Line}
@@ -2402,6 +2437,10 @@ func normalizeReviewPath(p string) string {
 }
 
 func isPublicAPIPath(p string, isExported bool) bool {
+	return isPublicAPIPathWithPrefix("", p, isExported)
+}
+
+func isPublicAPIPathWithPrefix(subdirPrefix, p string, isExported bool) bool {
 	if !isExported {
 		return false
 	}
@@ -2412,7 +2451,11 @@ func isPublicAPIPath(p string, isExported bool) bool {
 	if strings.HasSuffix(strings.ToLower(norm), "_test.go") {
 		return false
 	}
-	if dir := path.Dir(norm); dir != "." {
+	full := norm
+	if pref := normalizeReviewPath(subdirPrefix); pref != "" {
+		full = pref + "/" + norm
+	}
+	if dir := path.Dir(full); dir != "." {
 		for _, seg := range strings.Split(dir, "/") {
 			if seg == "internal" {
 				return false
@@ -2562,6 +2605,347 @@ func putPackageEdgeSample(dst map[packageEdgeKey]string, key packageEdgeKey, sam
 	}
 }
 
+type goUnshadowedCallKey struct {
+	line   int
+	prefix string
+	sel    string
+}
+
+type goImportCallBindings struct {
+	byLine map[goUnshadowedCallKey]bool
+	byQual map[string]bool
+}
+
+func collectGoUnshadowedImportCalls(filePath string, raw []byte, aliases map[string]string) (goImportCallBindings, bool) {
+	if len(raw) == 0 || len(aliases) == 0 {
+		return goImportCallBindings{}, false
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, filePath, raw, 0)
+	if err != nil || f == nil {
+		return goImportCallBindings{}, false
+	}
+	out := goImportCallBindings{
+		byLine: make(map[goUnshadowedCallKey]bool),
+		byQual: make(map[string]bool),
+	}
+	shadow := make(map[string]int)
+	pushName := func(id *ast.Ident) {
+		if id == nil || id.Name == "" || id.Name == "_" {
+			return
+		}
+		shadow[id.Name]++
+	}
+	popNames := func(names []string) {
+		for _, n := range names {
+			if shadow[n] <= 1 {
+				delete(shadow, n)
+			} else {
+				shadow[n]--
+			}
+		}
+	}
+	bindNames := func(ids []*ast.Ident, scope *[]string) {
+		for _, id := range ids {
+			if id == nil || id.Name == "" || id.Name == "_" {
+				continue
+			}
+			pushName(id)
+			*scope = append(*scope, id.Name)
+		}
+	}
+	bindExprIdent := func(expr ast.Expr, scope *[]string) {
+		if id, ok := expr.(*ast.Ident); ok {
+			pushName(id)
+			if id.Name != "" && id.Name != "_" {
+				*scope = append(*scope, id.Name)
+			}
+		}
+	}
+	bindFieldList := func(fl *ast.FieldList, scope *[]string) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			if field != nil {
+				bindNames(field.Names, scope)
+			}
+		}
+	}
+
+	var walk func(n ast.Node)
+	var walkStmt func(s ast.Stmt, scope *[]string)
+	walkBlock := func(b *ast.BlockStmt) {
+		if b == nil {
+			return
+		}
+		var scope []string
+		for _, stmt := range b.List {
+			walkStmt(stmt, &scope)
+		}
+		popNames(scope)
+	}
+	walkExpr := func(e ast.Expr) {
+		if e != nil {
+			walk(e)
+		}
+	}
+	walkStmtList := func(stmts []ast.Stmt) {
+		var scope []string
+		for _, s := range stmts {
+			walkStmt(s, &scope)
+		}
+		popNames(scope)
+	}
+	walkDecl := func(d ast.Decl, scope *[]string) {
+		if gd, ok := d.(*ast.GenDecl); ok {
+			for _, spec := range gd.Specs {
+				switch sp := spec.(type) {
+				case *ast.ValueSpec:
+					for _, v := range sp.Values {
+						walkExpr(v)
+					}
+					if scope != nil {
+						bindNames(sp.Names, scope)
+					}
+				case *ast.TypeSpec:
+					if sp.Type != nil {
+						walkExpr(sp.Type)
+					}
+					if scope != nil {
+						bindNames([]*ast.Ident{sp.Name}, scope)
+					}
+				}
+			}
+			return
+		}
+		if d != nil {
+			walk(d)
+		}
+	}
+	walkStmt = func(s ast.Stmt, scope *[]string) {
+		if s == nil {
+			return
+		}
+		switch st := s.(type) {
+		case *ast.BlockStmt:
+			walkBlock(st)
+		case *ast.DeclStmt:
+			walkDecl(st.Decl, scope)
+		case *ast.AssignStmt:
+			for _, rhs := range st.Rhs {
+				walkExpr(rhs)
+			}
+			if st.Tok == token.DEFINE {
+				for _, lhs := range st.Lhs {
+					bindExprIdent(lhs, scope)
+				}
+			} else {
+				for _, lhs := range st.Lhs {
+					walkExpr(lhs)
+				}
+			}
+		case *ast.IfStmt:
+			var inner []string
+			if st.Init != nil {
+				walkStmt(st.Init, &inner)
+			}
+			walkExpr(st.Cond)
+			walkBlock(st.Body)
+			if st.Else != nil {
+				walkStmt(st.Else, &inner)
+			}
+			popNames(inner)
+		case *ast.ForStmt:
+			var inner []string
+			if st.Init != nil {
+				walkStmt(st.Init, &inner)
+			}
+			walkExpr(st.Cond)
+			walkStmt(st.Post, &inner)
+			walkBlock(st.Body)
+			popNames(inner)
+		case *ast.RangeStmt:
+			var inner []string
+			walkExpr(st.X)
+			if st.Tok == token.DEFINE {
+				bindExprIdent(st.Key, &inner)
+				bindExprIdent(st.Value, &inner)
+			} else {
+				walkExpr(st.Key)
+				walkExpr(st.Value)
+			}
+			walkBlock(st.Body)
+			popNames(inner)
+		case *ast.SwitchStmt:
+			var inner []string
+			if st.Init != nil {
+				walkStmt(st.Init, &inner)
+			}
+			walkExpr(st.Tag)
+			if st.Body != nil {
+				for _, cs := range st.Body.List {
+					if cc, ok := cs.(*ast.CaseClause); ok {
+						for _, e := range cc.List {
+							walkExpr(e)
+						}
+						walkStmtList(cc.Body)
+					}
+				}
+			}
+			popNames(inner)
+		case *ast.TypeSwitchStmt:
+			var inner []string
+			if st.Init != nil {
+				walkStmt(st.Init, &inner)
+			}
+			var boundName *ast.Ident
+			switch as := st.Assign.(type) {
+			case *ast.AssignStmt:
+				for _, rhs := range as.Rhs {
+					walkExpr(rhs)
+				}
+				if as.Tok == token.DEFINE && len(as.Lhs) == 1 {
+					if id, ok := as.Lhs[0].(*ast.Ident); ok && id.Name != "_" {
+						boundName = id
+					}
+				}
+			case *ast.ExprStmt:
+				walkExpr(as.X)
+			}
+			if st.Body != nil {
+				for _, cs := range st.Body.List {
+					if cc, ok := cs.(*ast.CaseClause); ok {
+						for _, e := range cc.List {
+							walkExpr(e)
+						}
+						var caseScope []string
+						if boundName != nil {
+							bindNames([]*ast.Ident{boundName}, &caseScope)
+						}
+						for _, bs := range cc.Body {
+							walkStmt(bs, &caseScope)
+						}
+						popNames(caseScope)
+					}
+				}
+			}
+			popNames(inner)
+		case *ast.SelectStmt:
+			if st.Body != nil {
+				for _, cs := range st.Body.List {
+					if cc, ok := cs.(*ast.CommClause); ok {
+						var commScope []string
+						if cc.Comm != nil {
+							walkStmt(cc.Comm, &commScope)
+						}
+						for _, bs := range cc.Body {
+							walkStmt(bs, &commScope)
+						}
+						popNames(commScope)
+					}
+				}
+			}
+		case *ast.LabeledStmt:
+			walkStmt(st.Stmt, scope)
+		default:
+			walk(st)
+		}
+	}
+
+	walk = func(n ast.Node) {
+		if n == nil {
+			return
+		}
+		switch node := n.(type) {
+		case *ast.FuncDecl:
+			var scope []string
+			bindFieldList(node.Recv, &scope)
+			if node.Type != nil {
+				bindFieldList(node.Type.TypeParams, &scope)
+				bindFieldList(node.Type.Params, &scope)
+				bindFieldList(node.Type.Results, &scope)
+			}
+			walkBlock(node.Body)
+			popNames(scope)
+		case *ast.FuncLit:
+			var scope []string
+			if node.Type != nil {
+				bindFieldList(node.Type.Params, &scope)
+				bindFieldList(node.Type.Results, &scope)
+			}
+			walkBlock(node.Body)
+			popNames(scope)
+		case *ast.BlockStmt:
+			walkBlock(node)
+		case *ast.CallExpr:
+			funExpr := node.Fun
+			for {
+				switch fe := funExpr.(type) {
+				case *ast.ParenExpr:
+					funExpr = fe.X
+				case *ast.IndexExpr:
+					funExpr = fe.X
+				case *ast.IndexListExpr:
+					funExpr = fe.X
+				default:
+					goto doneUnwrapCallFun
+				}
+			}
+		doneUnwrapCallFun:
+			if sel, ok := funExpr.(*ast.SelectorExpr); ok {
+				if id, ok := sel.X.(*ast.Ident); ok && sel.Sel != nil {
+					if pkg := aliases[id.Name]; pkg != "" && shadow[id.Name] == 0 {
+						line := fset.PositionFor(node.Pos(), false).Line
+						out.byLine[goUnshadowedCallKey{line: line, prefix: id.Name, sel: sel.Sel.Name}] = true
+						out.byQual[id.Name+"."+sel.Sel.Name] = true
+					}
+				}
+			}
+			ast.Inspect(node.Fun, func(child ast.Node) bool {
+				if fl, ok := child.(*ast.FuncLit); ok {
+					walk(fl)
+					return false
+				}
+				if ce, ok := child.(*ast.CallExpr); ok {
+					walk(ce)
+					return false
+				}
+				return true
+			})
+			for _, arg := range node.Args {
+				walk(arg)
+			}
+		case *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.AssignStmt, *ast.DeclStmt, *ast.LabeledStmt:
+			var scope []string
+			walkStmt(node.(ast.Stmt), &scope)
+			popNames(scope)
+		default:
+			ast.Inspect(node, func(child ast.Node) bool {
+				if child == node || child == nil {
+					return true
+				}
+				switch child.(type) {
+				case *ast.FuncDecl, *ast.FuncLit, *ast.BlockStmt, *ast.CallExpr,
+					*ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.AssignStmt, *ast.DeclStmt, *ast.LabeledStmt:
+					walk(child)
+					return false
+				}
+				return true
+			})
+		}
+	}
+
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok {
+			walk(fd)
+			continue
+		}
+		walkDecl(d, nil)
+	}
+	return out, true
+}
+
 func recordCrossPackageEdges(
 	dst map[packageEdgeKey]string,
 	filePath, lang string,
@@ -2590,6 +2974,11 @@ func recordCrossPackageEdges(
 	if len(aliases) == 0 || len(calls) == 0 {
 		return
 	}
+	var goBindings goImportCallBindings
+	haveGoBindings := false
+	if isGo && len(raw) > 0 {
+		goBindings, haveGoBindings = collectGoUnshadowedImportCalls(norm, raw, aliases)
+	}
 	for _, c := range calls {
 		qual := strings.TrimSpace(c.CalleeQualifiedName)
 		if qual == "" || qual == c.CalleeName {
@@ -2605,6 +2994,15 @@ func recordCrossPackageEdges(
 		toPkg := aliases[prefix]
 		if toPkg == "" || (!isGo && toPkg == fromPkg) {
 			continue
+		}
+		if haveGoBindings {
+			if c.Line > 0 {
+				if !goBindings.byLine[goUnshadowedCallKey{line: c.Line, prefix: prefix, sel: c.CalleeName}] {
+					continue
+				}
+			} else if !goBindings.byQual[prefix+"."+c.CalleeName] {
+				continue
+			}
 		}
 		putPackageEdgeSample(dst, packageEdgeKey{
 			FromPkg: fromPkg,
@@ -3008,7 +3406,7 @@ func spanEnclosesPureDelete(startLine, endLine int, deletes []pureDeleteAnchor) 
 }
 
 func diffFileSymbols(
-	path, basePath, status string,
+	subdirPrefix, path, basePath, status string,
 	baseRaw []reviewSymbol, baseEdges []reviewCallEdge,
 	headRaw []reviewSymbol, headEdges []reviewCallEdge,
 	hi *fileHunkInfo,
@@ -3038,7 +3436,7 @@ func diffFileSymbols(
 				BaseSig:        bs.Sig,
 				RemovedCallees: rem,
 				IsExported:     bs.IsExported,
-				IsPublicAPI:    isPublicAPIPath(basePath, bs.IsExported),
+				IsPublicAPI:    isPublicAPIPathWithPrefix(subdirPrefix, basePath, bs.IsExported),
 			})
 		}
 		return out
@@ -3061,7 +3459,7 @@ func diffFileSymbols(
 				HeadSig:       hs.Sig,
 				AddedCallees:  add,
 				IsExported:    hs.IsExported,
-				IsPublicAPI:   isPublicAPIPath(path, hs.IsExported),
+				IsPublicAPI:   isPublicAPIPathWithPrefix(subdirPrefix, path, hs.IsExported),
 			})
 		}
 		return out
@@ -3109,7 +3507,7 @@ func diffFileSymbols(
 				HeadSig:       hs.Sig,
 				AddedCallees:  add,
 				IsExported:    hs.IsExported,
-				IsPublicAPI:   isPublicAPIPath(path, hs.IsExported),
+				IsPublicAPI:   isPublicAPIPathWithPrefix(subdirPrefix, path, hs.IsExported),
 			})
 			continue
 		}
@@ -3141,7 +3539,7 @@ func diffFileSymbols(
 			AddedCallees:     addedC,
 			RemovedCallees:   removedC,
 			IsExported:       hs.IsExported,
-			IsPublicAPI:      isPublicAPIPath(path, hs.IsExported),
+			IsPublicAPI:      isPublicAPIPathWithPrefix(subdirPrefix, path, hs.IsExported),
 		})
 	}
 
@@ -3163,7 +3561,7 @@ func diffFileSymbols(
 			BaseSig:        bs.Sig,
 			RemovedCallees: rem,
 			IsExported:     bs.IsExported,
-			IsPublicAPI:    isPublicAPIPath(basePath, bs.IsExported),
+			IsPublicAPI:    isPublicAPIPathWithPrefix(subdirPrefix, basePath, bs.IsExported),
 		})
 	}
 
