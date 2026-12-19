@@ -2969,3 +2969,349 @@ func DeferredClosureVarInitCloseNoLeak() error {
 	expectNone("VarInitShadowSelfCloseNoLeak", "DeferredClosureVarInitCloseNoLeak")
 	expectNone("DeferredClosureVarInitCloseNoLeak", "")
 }
+
+func TestGoPerfLifecycleAnalyzer_IIFEStateDeferShadowLoopBackEdge(t *testing.T) {
+	dir := t.TempDir()
+	rel := "pkg/final_codex_p2.go"
+	if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	src := `package pkg
+
+import (
+	"os"
+	"sync"
+)
+
+type svc struct {
+	mu sync.Mutex
+}
+
+func IIFEUnlockPropagatesToCallerSafe(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	func() {
+		mu.Unlock()
+	}()
+	ch <- 1
+}
+
+func IIFEConditionalUnlockAllPathsSafe(mu *sync.Mutex, ch chan int, cond bool) {
+	mu.Lock()
+	func() {
+		if cond {
+			mu.Unlock()
+			return
+		}
+		mu.Unlock()
+	}()
+	ch <- 1
+}
+
+func IIFEPartialUnlockStillWarns(mu *sync.Mutex, ch chan int, cond bool) {
+	mu.Lock()
+	func() {
+		if cond {
+			mu.Unlock()
+		}
+	}()
+	ch <- 1
+}
+
+func IIFELockPropagatesToCallerWarns(mu *sync.Mutex, ch chan int) {
+	func() {
+		mu.Lock()
+	}()
+	ch <- 1
+}
+
+func IIFELockCallerUnlockSafe(mu *sync.Mutex) {
+	func() {
+		mu.Lock()
+	}()
+	mu.Unlock()
+}
+
+func IIFECapInvalidationPropagatesWarns(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	func() {
+		n *= 1000000000
+	}()
+	return make([]byte, n)
+}
+
+func IIFEShadowedParamDoesNotInvalidateOuterCapSafe(n, m int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	func(n int) {
+		n *= 1000000000
+		_ = n
+	}(m)
+	return make([]byte, n)
+}
+
+func IIFEInnerBlockShadowReturnPreservesOuterCapSafe(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	func() {
+		{
+			n := 999999999
+			_ = n
+			return
+		}
+	}()
+	return make([]byte, n)
+}
+
+func IIFEArgEvaluatedBeforeBodyUnlockWarns(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	func(x int) {
+		_ = x
+		mu.Unlock()
+	}(func() int {
+		ch <- 1
+		return 1
+	}())
+}
+
+func IIFELocalMutexLeakWarns() {
+	func() {
+		var localMu sync.Mutex
+		localMu.Lock()
+	}()
+}
+
+func DeferClosureShadowedFileParamStillLeaks(other *os.File) {
+	f, _ := os.Open("x")
+	defer func(f *os.File) {
+		f.Close()
+	}(other)
+}
+
+func DeferClosureShadowedNamedReturnStillLeaks() {
+	f, _ := os.Open("x")
+	defer func() (f *os.File) {
+		f.Close()
+		return
+	}()
+}
+
+func DeferClosureShadowedReceiverStillLeaks(s, other *svc) {
+	s.mu.Lock()
+	defer func(s *svc) {
+		s.mu.Unlock()
+	}(other)
+}
+
+func DeferClosureUnshadowedCloseSafe() {
+	f, _ := os.Open("x")
+	defer func() {
+		f.Close()
+	}()
+}
+
+func LoopBackEdgeMulEnlargeWarns(n int, more func() bool) {
+	if n > 1024 {
+		return
+	}
+	for more() {
+		_ = make([]byte, n)
+		n *= 1000000000
+	}
+}
+
+func LoopPostMulEnlargeWarns(n int, more func() bool) {
+	if n > 1024 {
+		return
+	}
+	for ; more(); n *= 1000000000 {
+		_ = make([]byte, n)
+	}
+}
+
+func LoopRangeMulEnlargeWarns(n int, items []int) {
+	if n > 1024 {
+		return
+	}
+	for range items {
+		_ = make([]byte, n)
+		n *= 1000000000
+	}
+}
+
+func LoopContinueAfterEnlargeWarns(n int, more func() bool, cond bool) {
+	if n > 1024 {
+		return
+	}
+	for more() {
+		_ = make([]byte, n)
+		if cond {
+			n *= 1000000000
+			continue
+		}
+		break
+	}
+}
+
+func LoopBreakAfterEnlargeSafe(n int, more func() bool) {
+	if n > 1024 {
+		return
+	}
+	for more() {
+		_ = make([]byte, n)
+		n *= 1000000000
+		break
+	}
+}
+
+func LoopShrinkSafe(n int) {
+	if n > 1024 {
+		return
+	}
+	for n > 0 {
+		_ = make([]byte, n)
+		n /= 2
+	}
+}
+
+func LoopShadowVarSafe(n int, more func() bool) {
+	if n > 1024 {
+		return
+	}
+	for more() {
+		_ = make([]byte, n)
+		n := 1000000000
+		_ = n
+	}
+}
+
+func LoopChainedEnlargeWarns(n, k int, more func() bool) {
+	if n > 1024 || k > 1024 {
+		return
+	}
+	for more() {
+		_ = make([]byte, n)
+		n = k
+		k *= 1000000000
+	}
+}
+
+func LoopIIFEEnlargeWarns(n int, more func() bool) {
+	if n > 1024 {
+		return
+	}
+	for more() {
+		_ = make([]byte, n)
+		func() {
+			n *= 1000000000
+		}()
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, rel), []byte(src), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	spans := collectChangedFuncSpans(dir, []string{rel}, nil, true)
+	diags := analyzeGoResourceLifecycle(spans, nil)
+
+	lineOf := func(substr string) int {
+		t.Helper()
+		for i, ln := range strings.Split(src, "\n") {
+			if strings.Contains(ln, substr) {
+				return i + 1
+			}
+		}
+		t.Fatalf("substring %q not found in fixture", substr)
+		return 0
+	}
+
+	diagsInFunc := func(funcName, nextFuncName string) []StaticDiagnostic {
+		start := lineOf("func " + funcName)
+		end := 1 << 30
+		if nextFuncName != "" {
+			end = lineOf("func " + nextFuncName)
+		}
+		var out []StaticDiagnostic
+		for _, d := range diags {
+			if d.Line >= start && d.Line < end {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+
+	expectRule := func(funcName, nextFuncName, rule string, wantCount int) {
+		t.Helper()
+		got := diagsInFunc(funcName, nextFuncName)
+		count := 0
+		for _, d := range got {
+			if d.Rule == rule {
+				count++
+			}
+		}
+		if count != wantCount || len(got) != wantCount {
+			t.Errorf("%s: want %d %q diagnostic(s) and 0 others, got: %+v", funcName, wantCount, rule, got)
+		}
+	}
+
+	expectRules := func(funcName, nextFuncName string, want ...string) {
+		t.Helper()
+		got := diagsInFunc(funcName, nextFuncName)
+		wantMap := make(map[string]int)
+		for _, r := range want {
+			wantMap[r]++
+		}
+		gotMap := make(map[string]int)
+		for _, d := range got {
+			gotMap[d.Rule]++
+		}
+		match := len(got) == len(want)
+		for r, c := range wantMap {
+			if gotMap[r] != c {
+				match = false
+			}
+		}
+		if !match {
+			t.Errorf("%s: want rules %v, got: %+v", funcName, want, got)
+		}
+	}
+
+	expectNone := func(funcName, nextFuncName string) {
+		t.Helper()
+		if got := diagsInFunc(funcName, nextFuncName); len(got) != 0 {
+			t.Errorf("%s: expected 0 diagnostics, got: %+v", funcName, got)
+		}
+	}
+
+	// 1. Propagate synchronous closure state back to the caller.
+	expectNone("IIFEUnlockPropagatesToCallerSafe", "IIFEConditionalUnlockAllPathsSafe")
+	expectNone("IIFEConditionalUnlockAllPathsSafe", "IIFEPartialUnlockStillWarns")
+	expectRules("IIFEPartialUnlockStillWarns", "IIFELockPropagatesToCallerWarns", "blocking-op-while-locked", "resource-leak-early-return")
+	expectRules("IIFELockPropagatesToCallerWarns", "IIFELockCallerUnlockSafe", "blocking-op-while-locked", "resource-leak-early-return")
+	expectNone("IIFELockCallerUnlockSafe", "IIFECapInvalidationPropagatesWarns")
+	expectRule("IIFECapInvalidationPropagatesWarns", "IIFEShadowedParamDoesNotInvalidateOuterCapSafe", "unbounded-alloc-from-input", 1)
+	expectNone("IIFEShadowedParamDoesNotInvalidateOuterCapSafe", "IIFEInnerBlockShadowReturnPreservesOuterCapSafe")
+	expectNone("IIFEInnerBlockShadowReturnPreservesOuterCapSafe", "IIFEArgEvaluatedBeforeBodyUnlockWarns")
+	expectRule("IIFEArgEvaluatedBeforeBodyUnlockWarns", "IIFELocalMutexLeakWarns", "blocking-op-while-locked", 1)
+	expectRule("IIFELocalMutexLeakWarns", "DeferClosureShadowedFileParamStillLeaks", "resource-leak-early-return", 1)
+
+	// 2. Bind deferred closure parameters before checking releases.
+	expectRule("DeferClosureShadowedFileParamStillLeaks", "DeferClosureShadowedNamedReturnStillLeaks", "resource-leak-early-return", 1)
+	expectRule("DeferClosureShadowedNamedReturnStillLeaks", "DeferClosureShadowedReceiverStillLeaks", "resource-leak-early-return", 1)
+	expectRule("DeferClosureShadowedReceiverStillLeaks", "DeferClosureUnshadowedCloseSafe", "resource-leak-early-return", 1)
+	expectNone("DeferClosureUnshadowedCloseSafe", "LoopBackEdgeMulEnlargeWarns")
+
+	// 3. Reconcile loop back-edge state before checking the body.
+	expectRule("LoopBackEdgeMulEnlargeWarns", "LoopPostMulEnlargeWarns", "unbounded-alloc-from-input", 1)
+	expectRule("LoopPostMulEnlargeWarns", "LoopRangeMulEnlargeWarns", "unbounded-alloc-from-input", 1)
+	expectRule("LoopRangeMulEnlargeWarns", "LoopContinueAfterEnlargeWarns", "unbounded-alloc-from-input", 1)
+	expectRule("LoopContinueAfterEnlargeWarns", "LoopBreakAfterEnlargeSafe", "unbounded-alloc-from-input", 1)
+	expectNone("LoopBreakAfterEnlargeSafe", "LoopShrinkSafe")
+	expectNone("LoopShrinkSafe", "LoopShadowVarSafe")
+	expectNone("LoopShadowVarSafe", "LoopChainedEnlargeWarns")
+	expectRule("LoopChainedEnlargeWarns", "LoopIIFEEnlargeWarns", "unbounded-alloc-from-input", 1)
+	expectRule("LoopIIFEEnlargeWarns", "", "unbounded-alloc-from-input", 1)
+}
