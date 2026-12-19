@@ -302,7 +302,14 @@ class TestBackendIsolation(unittest.TestCase):
 
         # Resume identity must reject mismatched backend/model/head_sha/failed status.
         task = {"task_id": "t1", "repo": "o/r", "base_sha": "aaa", "head_sha": "bbb"}
-        cached = {"ok": True, "arm": "arm1_vanilla_agent", "backend": "agy", "model": "m1", "task": task}
+        cached = {
+            "ok": True,
+            "arm": "arm1_vanilla_agent",
+            "backend": "agy",
+            "model": "m1",
+            "prompt_fp": rre.prompt_template_fingerprint("arm1_vanilla_agent"),
+            "task": task,
+        }
         self.assertTrue(rre.trial_matches_resume_identity(cached, arm="arm1_vanilla_agent", task=task, backend="agy", model="m1"))
         self.assertFalse(rre.trial_matches_resume_identity(cached, arm="arm1_vanilla_agent", task=task, backend="claude", model="m1"))
         self.assertFalse(rre.trial_matches_resume_identity(cached, arm="arm1_vanilla_agent", task=task, backend="agy", model="m2"))
@@ -702,6 +709,33 @@ class TestBackendIsolation(unittest.TestCase):
         par = jg.score_arm_trials(trials, lambda _t, g, c: jg.lexical_fallback_matcher(g, c), profile="core", concurrency=4)
         self.assertEqual(seq, par)
         self.assertEqual([t["task_id"] for t in par["per_task"]], [f"pr-{i}" for i in range(6)])
+
+    def test_normalize_category_missing_test_aliases(self) -> None:
+        for raw in ("MISSING_TEST_PREDICTED_FAIL", "missing-test-predicted-fail", "MISSING_BOUNDARY_TEST", "missing boundary test"):
+            self.assertEqual(jg.normalize_category(raw), "test_gap", raw)
+        findings = jg.normalize_findings(
+            {
+                "findings": [
+                    {
+                        "file": "pkg/foo.go",
+                        "line": 10,
+                        "severity": "medium",
+                        "category": "MISSING_TEST_PREDICTED_FAIL",
+                        "title": "Missing rollover regression test",
+                        "explanation": "Add test covering rollover fence failure path.",
+                    },
+                    {
+                        "file": "pkg/bar.go",
+                        "line": 20,
+                        "severity": "low",
+                        "category": "MISSING_BOUNDARY_TEST",
+                        "title": "Missing boundary test",
+                        "explanation": "Boundary value is untested.",
+                    },
+                ]
+            }
+        )
+        self.assertEqual([f["category"] for f in findings], ["test_gap", "test_gap"])
 
 
 if __name__ == "__main__":

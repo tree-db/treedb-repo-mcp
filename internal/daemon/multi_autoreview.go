@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
 	"github.com/tree-db/treedb-repo-mcp/skills"
 )
@@ -183,18 +185,105 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 		apiBase = autoreview.DefaultGitHubAPIBase
 	}
 
+	guardWriter := autoreview.GuardMemoryWriterFunc(func(wctx context.Context, cand autoreview.GuardMemoryCandidate) error {
+		mr := m.resolveAutoReviewMountedRepo(cand.Repo)
+		if mr == nil || mr.Memory == nil {
+			return nil
+		}
+		writer := autoreview.NewGuardMemoryWriter(mr.Memory)
+		if writer == nil {
+			return nil
+		}
+		return writer.WriteGuardMemory(wctx, cand)
+	})
+
+	invariantMatcher := func(mctx context.Context, req autoreview.ReviewRequest) ([]autoreview.TouchedInvariant, error) {
+		norm := autoreview.NormalizeRepoPattern(req.Repo)
+		if norm == "" {
+			return nil, nil
+		}
+		mr := m.resolveAutoReviewMountedRepo(norm)
+		if mr == nil || mr.Memory == nil {
+			return nil, nil
+		}
+		changedPaths := make([]string, 0, len(req.DiffHunks))
+		for p := range req.DiffHunks {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				changedPaths = append(changedPaths, p)
+			}
+		}
+		sort.Strings(changedPaths)
+		var changedSyms, callerSyms []string
+		if mr.Engine != nil && strings.TrimSpace(req.BaseSHA) != "" && strings.TrimSpace(req.HeadSHA) != "" {
+			falseVal := false
+			if rc, rcErr := mr.Engine.ReviewContext(mctx, search.ReviewContextOptions{
+				BaseRef:       req.BaseSHA,
+				Ref:           req.HeadSHA,
+				IncludeTests:  &falseVal,
+				IncludeMemory: &falseVal,
+			}); rcErr == nil {
+				for _, cf := range rc.ChangedFiles {
+					if cf.Path != "" {
+						changedPaths = append(changedPaths, cf.Path)
+					}
+					if cf.OldPath != "" {
+						changedPaths = append(changedPaths, cf.OldPath)
+					}
+				}
+				for _, sym := range rc.ChangedSymbols {
+					if sym.QualifiedName != "" {
+						changedSyms = append(changedSyms, sym.QualifiedName)
+					}
+					if sym.Name != "" && sym.Name != sym.QualifiedName {
+						changedSyms = append(changedSyms, sym.Name)
+					}
+				}
+				if rc.Impact != nil {
+					for _, hit := range rc.Impact.UntouchedCallers {
+						if hit.Hop != 1 {
+							continue
+						}
+						if hit.CallerQualifiedName != "" {
+							callerSyms = append(callerSyms, hit.CallerQualifiedName)
+						}
+						if hit.CallerName != "" && hit.CallerName != hit.CallerQualifiedName {
+							callerSyms = append(callerSyms, hit.CallerName)
+						}
+					}
+				}
+			}
+		}
+		if len(changedPaths) == 0 && len(changedSyms) == 0 && len(callerSyms) == 0 {
+			return nil, nil
+		}
+		matches, err := mr.Memory.MatchTouchedInvariants(mctx, memory.TouchedInvariantOptions{
+			Namespace:      "repo:" + strings.ToLower(norm),
+			ChangedPaths:   changedPaths,
+			ChangedSymbols: changedSyms,
+			CallerSymbols:  callerSyms,
+			Ref:            strings.TrimSpace(req.HeadSHA),
+		})
+		if err != nil {
+			return nil, err
+		}
+		return autoreview.TouchedInvariantsFromMatches(matches), nil
+	}
+
 	mgr, err := autoreview.NewManager(autoreview.ManagerConfig{
-		Store:            st,
-		Config:           cfg,
-		MCPBaseURL:       mcpURL,
-		GitHubToken:      token,
-		GitHubAPIBase:    apiBase,
-		GitHubHTTPClient: httpClient,
-		SkillPrompt:      skills.CodeReviewSkillMD,
-		RepoDirResolver:  m.resolveAutoReviewRepoDir,
-		Runner:           runner,
-		Poster:           poster,
-		Logf:             m.logf,
+		Store:             st,
+		Config:            cfg,
+		MCPBaseURL:        mcpURL,
+		GitHubToken:       token,
+		GitHubAPIBase:     apiBase,
+		GitHubHTTPClient:  httpClient,
+		SkillPrompt:       skills.CodeReviewSkillMD,
+		RepoDirResolver:   m.resolveAutoReviewRepoDir,
+		GuardMemoryWriter: guardWriter,
+		InvariantMatcher:  invariantMatcher,
+		Runner:            runner,
+		Poster:            poster,
+		Logf:              m.logf,
 	})
 	if err != nil {
 		m.logf("[auto-review] warning: create manager failed (%v); auto-review disabled", err)
@@ -264,6 +353,26 @@ func (m *MultiDaemon) StopAutoReview() {
 	if mgr != nil {
 		mgr.Close()
 	}
+}
+
+func (m *MultiDaemon) resolveAutoReviewMountedRepo(rawRepo string) *MountedRepo {
+	norm := autoreview.NormalizeRepoPattern(rawRepo)
+	if norm == "" {
+		return nil
+	}
+	if mr, err := m.resolveRepoHTTP(norm); err == nil && mr != nil && mr.Memory != nil {
+		return mr
+	}
+	for _, mr := range m.Repos() {
+		if mr == nil || mr.Store == nil || mr.Memory == nil {
+			continue
+		}
+		mrCfg := mr.Store.Config()
+		if autoreview.NormalizeRepoPattern(mrCfg.GitHubRepo) == norm || autoreview.NormalizeRepoPattern(mr.Name) == norm {
+			return mr
+		}
+	}
+	return nil
 }
 
 func (m *MultiDaemon) resolveAutoReviewRepoDir(ctx context.Context, rawRepo string) (string, error) {
@@ -724,7 +833,7 @@ func (m *MultiDaemon) discoverOrgOpenPRs(ctx context.Context, org string, cfg co
 		}
 		hKey := fmt.Sprintf("%s#%d", h.repo, h.prNumber)
 		var (
-			cand     autoreview.PRCandidate
+			cand      autoreview.PRCandidate
 			fromCache bool
 		)
 		if !h.updatedAt.IsZero() {

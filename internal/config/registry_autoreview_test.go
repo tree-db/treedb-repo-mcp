@@ -339,3 +339,306 @@ func TestAutoReviewConfig_ValidationFailClosed(t *testing.T) {
 		t.Fatalf("expected error for unknown JSON key in auto_review")
 	}
 }
+
+func TestAutoReviewConfig_StaticAnalysisValidation(t *testing.T) {
+	var def AutoReviewConfig
+	if def.StaticAnalysisEnabled {
+		t.Fatalf("StaticAnalysisEnabled default = true, want false")
+	}
+	if def.Configured() {
+		t.Fatalf("zero AutoReviewConfig.Configured() = true, want false")
+	}
+	if d, err := def.EffectiveStaticAnalysisTimeout(); err != nil || d != DefaultAutoReviewStaticAnalysisTimeout {
+		t.Fatalf("EffectiveStaticAnalysisTimeout() = %v, %v; want %v, nil", d, err, DefaultAutoReviewStaticAnalysisTimeout)
+	}
+	if err := def.Validate(); err != nil {
+		t.Fatalf("Validate(default) unexpected error: %v", err)
+	}
+
+	enabledOnly := AutoReviewConfig{StaticAnalysisEnabled: true}
+	if !enabledOnly.Configured() {
+		t.Fatalf("Configured() = false when StaticAnalysisEnabled=true, want true")
+	}
+	timeoutOnly := AutoReviewConfig{StaticAnalysisTimeout: "45s"}
+	if !timeoutOnly.Configured() {
+		t.Fatalf("Configured() = false when StaticAnalysisTimeout set, want true")
+	}
+	if d, err := timeoutOnly.EffectiveStaticAnalysisTimeout(); err != nil || d != 45*time.Second {
+		t.Fatalf("EffectiveStaticAnalysisTimeout() = %v, %v; want 45s, nil", d, err)
+	}
+
+	// TOML and JSON round-trip.
+	tomlSrc := `
+[auto_review]
+enabled = true
+allowlist = ["github.com/tree-db/*"]
+static_analysis_enabled = true
+static_analysis_timeout = "45s"
+`
+	reg, err := ParseRegistryTOML(tomlSrc)
+	if err != nil {
+		t.Fatalf("ParseRegistryTOML: %v", err)
+	}
+	if reg.AutoReview == nil || !reg.AutoReview.StaticAnalysisEnabled || reg.AutoReview.StaticAnalysisTimeout != "45s" {
+		t.Fatalf("unexpected parsed AutoReview: %#v", reg.AutoReview)
+	}
+	if err := reg.AutoReview.Validate(); err != nil {
+		t.Fatalf("Validate() unexpected error: %v", err)
+	}
+
+	formatted := FormatRegistryTOML(reg)
+	reparsed, err := ParseRegistryTOML(formatted)
+	if err != nil {
+		t.Fatalf("re-parse TOML: %v", err)
+	}
+	if !reflect.DeepEqual(reparsed.AutoReview, reg.AutoReview) {
+		t.Fatalf("TOML round-trip mismatch:\n got: %#v\nwant: %#v", reparsed.AutoReview, reg.AutoReview)
+	}
+
+	jsonPath := filepath.Join(t.TempDir(), "repos.json")
+	if err := SaveRegistry(jsonPath, reg); err != nil {
+		t.Fatalf("SaveRegistry JSON: %v", err)
+	}
+	loadedJSON, err := LoadRegistry(jsonPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry JSON: %v", err)
+	}
+	if !reflect.DeepEqual(loadedJSON.AutoReview, reg.AutoReview) {
+		t.Fatalf("JSON round-trip mismatch:\n got: %#v\nwant: %#v", loadedJSON.AutoReview, reg.AutoReview)
+	}
+
+	// Invalid values fail closed.
+	invalidCases := []struct {
+		name string
+		cfg  AutoReviewConfig
+	}{
+		{name: "bad syntax", cfg: AutoReviewConfig{StaticAnalysisTimeout: "soon"}},
+		{name: "zero timeout", cfg: AutoReviewConfig{StaticAnalysisTimeout: "0s"}},
+		{name: "negative timeout", cfg: AutoReviewConfig{StaticAnalysisTimeout: "-10s"}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cfg.Validate(); err == nil {
+				t.Fatalf("Validate(%+v) succeeded, want error", tc.cfg)
+			}
+		})
+	}
+	if _, err := ParseRegistryTOML("[auto_review]\nstatic_analysis_enabled = \"yes\"\n"); err == nil {
+		t.Fatalf("expected error for non-bool static_analysis_enabled in TOML")
+	}
+	if _, err := ParseRegistryTOML("[auto_review]\nstatic_analysis_timeout = 123\n"); err == nil {
+		t.Fatalf("expected error for non-string static_analysis_timeout in TOML")
+	}
+	if err := decodeRegistryConfigJSON([]byte(`{"auto_review":{"static_analysis_enabled":"yes"}}`), &reg); err == nil {
+		t.Fatalf("expected error for non-bool static_analysis_enabled in JSON")
+	}
+	if err := decodeRegistryConfigJSON([]byte(`{"auto_review":{"static_analysis_timeout":123}}`), &reg); err == nil {
+		t.Fatalf("expected error for non-string static_analysis_timeout in JSON")
+	}
+}
+
+func TestAutoReviewConfig_PerPassOverrides(t *testing.T) {
+	var def AutoReviewConfig
+	if def.EffectivePipelineMode() != AutoReviewPipelineSingle {
+		t.Fatalf("EffectivePipelineMode() default = %q, want %q", def.EffectivePipelineMode(), AutoReviewPipelineSingle)
+	}
+	if def.Configured() {
+		t.Fatalf("zero AutoReviewConfig.Configured() = true, want false")
+	}
+	if err := def.Validate(); err != nil {
+		t.Fatalf("Validate(default) unexpected error: %v", err)
+	}
+
+	// Fallback to top-level Runner/RunnerModel when pass overrides are unset.
+	base := AutoReviewConfig{
+		Runner:      "codex-alpha",
+		RunnerModel: "gpt-6.3-astra",
+	}
+	for _, pass := range []int{1, 2, 3, 99} {
+		got := base.EffectivePassConfig(pass)
+		want := PassConfig{Runner: "codex-alpha", Model: "gpt-6.3-astra"}
+		if got != want {
+			t.Fatalf("EffectivePassConfig(%d) = %+v, want %+v", pass, got, want)
+		}
+	}
+
+	// Configured() detects pipeline_mode and any per-pass field.
+	for name, cfg := range map[string]AutoReviewConfig{
+		"pipeline_mode": {PipelineMode: "multipass"},
+		"pass1_runner":  {Pass1Runner: "claude"},
+		"pass1_model":   {Pass1Model: "claude-opus-4-6"},
+		"pass1_effort":  {Pass1Effort: "low"},
+		"pass2_runner":  {Pass2Runner: "codex"},
+		"pass2_model":   {Pass2Model: "gpt-6.3-astra"},
+		"pass2_effort":  {Pass2Effort: "xhigh"},
+		"pass3_runner":  {Pass3Runner: "gemini"},
+		"pass3_model":   {Pass3Model: "gemini-3-pro"},
+		"pass3_effort":  {Pass3Effort: "high"},
+	} {
+		if !cfg.Configured() {
+			t.Fatalf("Configured() = false for %s, want true", name)
+		}
+	}
+
+	// TOML and JSON round-trip with mixed overrides and fallbacks.
+	tomlSrc := `
+[auto_review]
+enabled = true
+allowlist = ["github.com/tree-db/*"]
+pipeline_mode = "multipass"
+runner = "codex-alpha"
+runner_model = "gpt-6.3-astra"
+pass1_runner = "claude"
+pass1_model = "claude-sonnet-4-6"
+pass1_effort = "medium"
+pass2_effort = "xhigh"
+pass3_runner = "gemini"
+pass3_model = "gemini-3-pro"
+pass3_effort = "HIGH"
+`
+	reg, err := ParseRegistryTOML(tomlSrc)
+	if err != nil {
+		t.Fatalf("ParseRegistryTOML: %v", err)
+	}
+	ar := reg.AutoReview
+	if ar == nil {
+		t.Fatal("expected AutoReview != nil")
+	}
+	if err := ar.Validate(); err != nil {
+		t.Fatalf("Validate() unexpected error: %v", err)
+	}
+	if ar.EffectivePipelineMode() != AutoReviewPipelineMultipass {
+		t.Fatalf("EffectivePipelineMode() = %q, want %q", ar.EffectivePipelineMode(), AutoReviewPipelineMultipass)
+	}
+	if got, want := ar.EffectivePassConfig(1), (PassConfig{Runner: "claude", Model: "claude-sonnet-4-6", Effort: "medium"}); got != want {
+		t.Fatalf("EffectivePassConfig(1) = %+v, want %+v", got, want)
+	}
+	if got, want := ar.EffectivePassConfig(2), (PassConfig{Runner: "codex-alpha", Model: "gpt-6.3-astra", Effort: "xhigh"}); got != want {
+		t.Fatalf("EffectivePassConfig(2) = %+v, want %+v", got, want)
+	}
+	if got, want := ar.EffectivePassConfig(3), (PassConfig{Runner: "gemini", Model: "gemini-3-pro", Effort: "high"}); got != want {
+		t.Fatalf("EffectivePassConfig(3) = %+v, want %+v", got, want)
+	}
+
+	formatted := FormatRegistryTOML(reg)
+	reparsed, err := ParseRegistryTOML(formatted)
+	if err != nil {
+		t.Fatalf("re-parse TOML: %v", err)
+	}
+	if !reflect.DeepEqual(reparsed.AutoReview, ar) {
+		t.Fatalf("TOML round-trip mismatch:\n got: %#v\nwant: %#v", reparsed.AutoReview, ar)
+	}
+
+	jsonPath := filepath.Join(t.TempDir(), "repos.json")
+	if err := SaveRegistry(jsonPath, reg); err != nil {
+		t.Fatalf("SaveRegistry JSON: %v", err)
+	}
+	loadedJSON, err := LoadRegistry(jsonPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry JSON: %v", err)
+	}
+	if !reflect.DeepEqual(loadedJSON.AutoReview, ar) {
+		t.Fatalf("JSON round-trip mismatch:\n got: %#v\nwant: %#v", loadedJSON.AutoReview, ar)
+	}
+
+	// Validation fails closed on invalid pipeline_mode, pass runners, and efforts.
+	invalidCases := []struct {
+		name string
+		cfg  AutoReviewConfig
+	}{
+		{name: "invalid pipeline_mode", cfg: AutoReviewConfig{PipelineMode: "swarm"}},
+		{name: "invalid pass1_runner", cfg: AutoReviewConfig{Pass1Runner: "bogus"}},
+		{name: "pass2_runner command without runner_bin", cfg: AutoReviewConfig{Pass2Runner: "command"}},
+		{name: "invalid pass3_runner", cfg: AutoReviewConfig{Pass3Runner: "bogus"}},
+		{name: "invalid pass1_effort", cfg: AutoReviewConfig{Pass1Effort: "turbo"}},
+		{name: "invalid pass2_effort", cfg: AutoReviewConfig{Pass2Effort: "extreme"}},
+		{name: "invalid pass3_effort", cfg: AutoReviewConfig{Pass3Effort: "ultra"}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cfg.Validate(); err == nil {
+				t.Fatalf("Validate(%+v) succeeded, want error", tc.cfg)
+			}
+		})
+	}
+}
+
+func TestAutoReviewConfig_RetainDefenderGuards(t *testing.T) {
+	var nilCfg *AutoReviewConfig
+	if !nilCfg.EffectiveRetainDefenderGuards() {
+		t.Fatalf("nil EffectiveRetainDefenderGuards() = false, want true")
+	}
+
+	// Default is true in shadow and comment modes, false in dry_run mode.
+	cases := []struct {
+		mode string
+		want bool
+	}{
+		{mode: "", want: true},
+		{mode: AutoReviewModeShadow, want: true},
+		{mode: AutoReviewModeComment, want: true},
+		{mode: AutoReviewModeDryRun, want: false},
+	}
+	for _, tc := range cases {
+		cfg := AutoReviewConfig{Mode: tc.mode}
+		if got := cfg.EffectiveRetainDefenderGuards(); got != tc.want {
+			t.Fatalf("mode %q: EffectiveRetainDefenderGuards() = %t, want %t", tc.mode, got, tc.want)
+		}
+	}
+
+	// Explicit override wins over mode default.
+	f := false
+	tr := true
+	if (&AutoReviewConfig{Mode: AutoReviewModeShadow, RetainDefenderGuards: &f}).EffectiveRetainDefenderGuards() {
+		t.Fatalf("explicit false in shadow mode should return false")
+	}
+	if !(&AutoReviewConfig{Mode: AutoReviewModeDryRun, RetainDefenderGuards: &tr}).EffectiveRetainDefenderGuards() {
+		t.Fatalf("explicit true in dry_run mode should return true")
+	}
+	if !(&AutoReviewConfig{RetainDefenderGuards: &f}).Configured() {
+		t.Fatalf("Configured() = false when RetainDefenderGuards is set, want true")
+	}
+
+	// TOML and JSON round-trip.
+	tomlSrc := `
+[auto_review]
+enabled = true
+mode = "dry_run"
+allowlist = ["tree-db/*"]
+retain_defender_guards = true
+`
+	reg, err := ParseRegistryTOML(tomlSrc)
+	if err != nil {
+		t.Fatalf("ParseRegistryTOML: %v", err)
+	}
+	if reg.AutoReview == nil || reg.AutoReview.RetainDefenderGuards == nil || !*reg.AutoReview.RetainDefenderGuards {
+		t.Fatalf("TOML retain_defender_guards not parsed: %#v", reg.AutoReview)
+	}
+	reparsed, err := ParseRegistryTOML(FormatRegistryTOML(reg))
+	if err != nil {
+		t.Fatalf("re-parse TOML: %v", err)
+	}
+	if !reflect.DeepEqual(reparsed.AutoReview, reg.AutoReview) {
+		t.Fatalf("TOML round-trip mismatch:\n got: %#v\nwant: %#v", reparsed.AutoReview, reg.AutoReview)
+	}
+
+	jsonPath := filepath.Join(t.TempDir(), "repos.json")
+	if err := SaveRegistry(jsonPath, reg); err != nil {
+		t.Fatalf("SaveRegistry JSON: %v", err)
+	}
+	loadedJSON, err := LoadRegistry(jsonPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry JSON: %v", err)
+	}
+	if !reflect.DeepEqual(loadedJSON.AutoReview, reg.AutoReview) {
+		t.Fatalf("JSON round-trip mismatch:\n got: %#v\nwant: %#v", loadedJSON.AutoReview, reg.AutoReview)
+	}
+
+	// Non-bool fails closed in TOML and JSON.
+	if _, err := ParseRegistryTOML("[auto_review]\nretain_defender_guards = \"yes\"\n"); err == nil {
+		t.Fatalf("expected error for non-bool retain_defender_guards in TOML")
+	}
+	if err := decodeRegistryConfigJSON([]byte(`{"auto_review":{"retain_defender_guards":"yes"}}`), &reg); err == nil {
+		t.Fatalf("expected error for non-bool retain_defender_guards in JSON")
+	}
+}
