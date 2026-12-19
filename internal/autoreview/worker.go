@@ -52,6 +52,7 @@ type ManagerConfig struct {
 	PassRunnerFactory     PassRunnerFactory
 	Pass3Defender         Pass3Defender
 	GuardMemoryWriter     GuardMemoryWriter
+	InvariantMatcher      InvariantMatcher
 	Poster                Poster
 	RemediationDispatcher RemediationDispatcher
 	RemediationRecipient  string
@@ -153,13 +154,14 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 				}
 			}
 			runner = &MultiPassRunner{
-				Config:        cfg.Config,
-				SkillPrompt:   cfg.SkillPrompt,
-				MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
-				Timeout:       timeout,
-				RunnerFactory: cfg.PassRunnerFactory,
-				Pass3:         pass3,
-				Logf:          cfg.Logf,
+				Config:           cfg.Config,
+				SkillPrompt:      cfg.SkillPrompt,
+				MCPBaseURL:       strings.TrimSpace(cfg.MCPBaseURL),
+				Timeout:          timeout,
+				RunnerFactory:    cfg.PassRunnerFactory,
+				Pass3:            pass3,
+				InvariantMatcher: cfg.InvariantMatcher,
+				Logf:             cfg.Logf,
 			}
 		} else if _, ok := runner.(reviewV2Runner); !ok {
 			supplied := runner
@@ -178,13 +180,14 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 				}
 			}
 			runner = &MultiPassRunner{
-				Config:        cfg.Config,
-				SkillPrompt:   cfg.SkillPrompt,
-				MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
-				Timeout:       timeout,
-				RunnerFactory: suppliedFactory,
-				Pass3:         pass3,
-				Logf:          cfg.Logf,
+				Config:           cfg.Config,
+				SkillPrompt:      cfg.SkillPrompt,
+				MCPBaseURL:       strings.TrimSpace(cfg.MCPBaseURL),
+				Timeout:          timeout,
+				RunnerFactory:    suppliedFactory,
+				Pass3:            pass3,
+				InvariantMatcher: cfg.InvariantMatcher,
+				Logf:             cfg.Logf,
 			}
 		}
 	} else if runner == nil {
@@ -861,19 +864,22 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		effModel = modelName
 	}
 
+	pkgGraphDiff := computeGoPackageGraphDiff(ctx, repoDir, reviewBase, headNorm, hunks)
+
 	postRes, err := m.poster.PostReview(ctx, PostRequest{
-		Repo:        normRepo,
-		PRNumber:    cand.PRNumber,
-		HeadSHA:     headNorm,
-		BaseSHA:     baseNorm,
-		Mode:        mode,
-		MinSeverity: minSev,
-		Runner:      effRunner,
-		Model:       effModel,
-		Summary:     out.Summary,
-		Findings:    filtered,
-		DiffHunks:   hunks,
-		ReportV2:    reportV2,
+		Repo:             normRepo,
+		PRNumber:         cand.PRNumber,
+		HeadSHA:          headNorm,
+		BaseSHA:          baseNorm,
+		Mode:             mode,
+		MinSeverity:      minSev,
+		Runner:           effRunner,
+		Model:            effModel,
+		Summary:          out.Summary,
+		Findings:         filtered,
+		DiffHunks:        hunks,
+		ReportV2:         reportV2,
+		PackageGraphDiff: pkgGraphDiff,
 	})
 	if err != nil {
 		return handleStepErr(err, out, filtered, postRes.ReportMarkdown)

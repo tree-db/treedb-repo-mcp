@@ -1,9 +1,14 @@
 package autoreview
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -12,6 +17,10 @@ import (
 const (
 	mermaidMaxLabelRunes = 160
 	mermaidSummaryTitle  = "Architecture Boundary Diff (Mermaid)"
+
+	maxPkgDiffEdges     = 50
+	maxPkgDiffFiles     = 256
+	maxPkgDiffBlobBytes = 512 * 1024
 )
 
 // PackageEdgeDiff represents one added or removed cross-package dependency
@@ -333,4 +342,204 @@ func RenderMermaidArchitectureDiff(diff *PackageGraphDiff, findings []ReviewFind
 	}
 	b.WriteString("\n</details>")
 	return b.String()
+}
+
+// computeGoPackageGraphDiff computes net added/removed intra-repo Go import
+// edges for packages touched between baseSHA and headSHA. It inspects all
+// direct non-test .go files in each changed package at both commits so
+// unchanged sibling files prevent false edge additions or removals.
+// Errors are fail-open (returns nil).
+func computeGoPackageGraphDiff(
+	ctx context.Context,
+	repoDir, baseSHA, headSHA string,
+	hunks map[string][]DiffHunk,
+) *PackageGraphDiff {
+	changedFiles := collectChangedFilesFromDiff(ctx, repoDir, baseSHA, headSHA, hunks)
+	if len(changedFiles) == 0 {
+		return nil
+	}
+
+	pkgSet := make(map[string]struct{})
+	for _, f := range changedFiles {
+		if !strings.HasSuffix(f, ".go") || strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		dir := normalizePkgMatchPath(path.Dir(f))
+		if dir == "" {
+			dir = "."
+		}
+		if dir == "vendor" || strings.HasPrefix(dir, "vendor/") {
+			continue
+		}
+		pkgSet[dir] = struct{}{}
+	}
+	if len(pkgSet) == 0 {
+		return nil
+	}
+
+	modPath := readGoModulePathAtCommit(ctx, repoDir, headSHA)
+	if modPath == "" {
+		modPath = readGoModulePathAtCommit(ctx, repoDir, baseSHA)
+	}
+	if modPath == "" {
+		return nil
+	}
+
+	changedPkgs := make([]string, 0, len(pkgSet))
+	for p := range pkgSet {
+		changedPkgs = append(changedPkgs, p)
+	}
+	sort.Strings(changedPkgs)
+
+	baseEdges, basePartial := collectPackageImportEdgesAtCommit(ctx, repoDir, baseSHA, modPath, changedPkgs)
+	headEdges, headPartial := collectPackageImportEdgesAtCommit(ctx, repoDir, headSHA, modPath, changedPkgs)
+	if basePartial || headPartial {
+		return &PackageGraphDiff{Truncated: true}
+	}
+
+	var added, removed []PackageEdgeDiff
+	for e := range headEdges {
+		if _, exists := baseEdges[e]; !exists {
+			added = append(added, e)
+		}
+	}
+	for e := range baseEdges {
+		if _, exists := headEdges[e]; !exists {
+			removed = append(removed, e)
+		}
+	}
+	if len(added) == 0 && len(removed) == 0 {
+		return nil
+	}
+
+	added = canonicalEdgeDiffs(added)
+	removed = canonicalEdgeDiffs(removed)
+	truncated := false
+	if len(added) > maxPkgDiffEdges {
+		added = added[:maxPkgDiffEdges]
+		truncated = true
+	}
+	if len(removed) > maxPkgDiffEdges {
+		removed = removed[:maxPkgDiffEdges]
+		truncated = true
+	}
+	return &PackageGraphDiff{
+		AddedEdges:   added,
+		RemovedEdges: removed,
+		Truncated:    truncated,
+	}
+}
+
+func readGoModulePathAtCommit(ctx context.Context, repoDir, commitSHA string) string {
+	raw, err := runGitCommand(ctx, repoDir, "show", commitSHA+":go.mod")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = line[:idx]
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "module" {
+			mod := fields[1]
+			if unq, uErr := strconv.Unquote(mod); uErr == nil {
+				mod = unq
+			}
+			return strings.TrimSuffix(strings.TrimSpace(mod), "/")
+		}
+	}
+	return ""
+}
+
+func collectPackageImportEdgesAtCommit(
+	ctx context.Context,
+	repoDir, commitSHA, modPath string,
+	pkgs []string,
+) (map[PackageEdgeDiff]struct{}, bool) {
+	edges := make(map[PackageEdgeDiff]struct{})
+	filesRead := 0
+	fset := token.NewFileSet()
+	modPrefix := modPath + "/"
+
+	for _, pkg := range pkgs {
+		args := []string{"--literal-pathspecs", "ls-tree", "--full-tree", "--long", "-z", commitSHA}
+		if pkg != "." {
+			args = append(args, "--", pkg+"/")
+		}
+		rawTree, err := runGitCommand(ctx, repoDir, args...)
+		if err != nil {
+			return nil, true
+		}
+		for _, tok := range bytes.Split(rawTree, []byte{0}) {
+			if len(tok) == 0 {
+				continue
+			}
+			entry := string(tok)
+			tabIdx := strings.IndexByte(entry, '\t')
+			if tabIdx < 0 {
+				continue
+			}
+			fields := strings.Fields(entry[:tabIdx])
+			if len(fields) < 4 {
+				continue
+			}
+			mode, objType, sizeStr := fields[0], fields[1], fields[3]
+			if objType != "blob" || (mode != "100644" && mode != "100755") {
+				continue
+			}
+			relPath := strings.TrimPrefix(strings.ReplaceAll(entry[tabIdx+1:], "\\", "/"), "./")
+			if !strings.HasSuffix(relPath, ".go") || strings.HasSuffix(relPath, "_test.go") {
+				continue
+			}
+			if pkgDir := normalizePkgMatchPath(path.Dir(relPath)); (pkgDir == "" && pkg != ".") || (pkgDir != "" && pkgDir != pkg) {
+				continue
+			}
+			if filesRead >= maxPkgDiffFiles {
+				return nil, true
+			}
+			sz, sErr := strconv.ParseInt(sizeStr, 10, 64)
+			if sErr != nil || sz < 0 || sz > maxPkgDiffBlobBytes {
+				return nil, true
+			}
+			src, rErr := runGitCommand(ctx, repoDir, "cat-file", "blob", commitSHA+":"+relPath)
+			if rErr != nil {
+				return nil, true
+			}
+			filesRead++
+			parsed, pErr := parser.ParseFile(fset, relPath, src, parser.ImportsOnly)
+			if pErr != nil && parsed == nil {
+				continue
+			}
+			if parsed == nil {
+				continue
+			}
+			for _, imp := range parsed.Imports {
+				if imp.Path == nil {
+					continue
+				}
+				impPath, uErr := strconv.Unquote(imp.Path.Value)
+				if uErr != nil {
+					continue
+				}
+				var toPkg string
+				switch {
+				case impPath == modPath:
+					toPkg = "."
+				case strings.HasPrefix(impPath, modPrefix):
+					toPkg = normalizePkgMatchPath(strings.TrimPrefix(impPath, modPrefix))
+				default:
+					continue
+				}
+				if toPkg == "" || toPkg == pkg {
+					continue
+				}
+				edges[PackageEdgeDiff{
+					FromPkg: pkg,
+					ToPkg:   toPkg,
+					Kind:    "import",
+				}] = struct{}{}
+			}
+		}
+	}
+	return edges, false
 }

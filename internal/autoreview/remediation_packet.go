@@ -3,7 +3,6 @@ package autoreview
 import (
 	"context"
 	"fmt"
-	"path"
 	"sort"
 	"strings"
 
@@ -166,62 +165,89 @@ func sanitizeMissingTestSpec(spec *MissingTestSpec) *MissingTestSpec {
 	}
 }
 
-func invariantMatchesFinding(inv TouchedInvariant, f ReviewFinding) bool {
-	findingPaths := make(map[string]struct{}, 1+len(f.Evidence))
-	findingDirs := make(map[string]struct{}, 1+len(f.Evidence))
-	addPath := func(raw string) {
-		rel := normalizeRepoRelPath(raw)
-		if rel == "" {
-			return
-		}
-		findingPaths[rel] = struct{}{}
-		dir := normalizePkgMatchPath(path.Dir(rel))
-		if dir != "" && dir != "." {
-			findingDirs[dir] = struct{}{}
-		}
-	}
-	addPath(f.Path)
-	for _, ev := range f.Evidence {
-		addPath(ev.Path)
-	}
+func isIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
 
-	checkInvPath := func(raw string) bool {
-		rel := normalizeRepoRelPath(raw)
-		if rel == "" {
+func isTokenByte(b byte, allowHyphen bool) bool {
+	return isIdentByte(b) || (allowHyphen && b == '-')
+}
+
+func containsBoundedToken(haystackLower, token string, allowHyphen bool) bool {
+	needle := strings.ToLower(strings.TrimSpace(token))
+	if needle == "" || haystackLower == "" {
+		return false
+	}
+	offset := 0
+	for {
+		idx := strings.Index(haystackLower[offset:], needle)
+		if idx < 0 {
 			return false
 		}
-		if _, ok := findingPaths[rel]; ok {
+		start := offset + idx
+		end := start + len(needle)
+		leftOK := start == 0 || !isTokenByte(haystackLower[start-1], allowHyphen)
+		rightOK := end == len(haystackLower) || !isTokenByte(haystackLower[end], allowHyphen)
+		if leftOK && rightOK {
 			return true
 		}
-		dir := normalizePkgMatchPath(rel)
-		if _, ok := findingDirs[dir]; ok {
-			return true
+		offset = start + 1
+	}
+}
+
+func invariantSharesPathWithFinding(inv TouchedInvariant, f ReviewFinding) bool {
+	findingPaths := make(map[string]struct{}, 1+len(f.Evidence))
+	if rel := normalizeRepoRelPath(f.Path); rel != "" {
+		findingPaths[rel] = struct{}{}
+	}
+	for _, ev := range f.Evidence {
+		if rel := normalizeRepoRelPath(ev.Path); rel != "" {
+			findingPaths[rel] = struct{}{}
+		}
+	}
+	if len(findingPaths) == 0 {
+		return false
+	}
+	checkList := func(paths []string) bool {
+		for _, p := range paths {
+			rel := normalizeRepoRelPath(p)
+			if rel == "" {
+				continue
+			}
+			if _, ok := findingPaths[rel]; ok {
+				return true
+			}
 		}
 		return false
 	}
-	for _, p := range inv.MatchedPaths {
-		if checkInvPath(p) {
-			return true
-		}
-	}
-	for _, p := range inv.LinkedPaths {
-		if checkInvPath(p) {
-			return true
-		}
+	return checkList(inv.MatchedPaths) || checkList(inv.LinkedPaths) || checkList(inv.MatchedCallers)
+}
+
+func invariantHasPathAnchors(inv TouchedInvariant) bool {
+	return len(inv.MatchedPaths) > 0 || len(inv.LinkedPaths) > 0 || len(inv.MatchedCallers) > 0
+}
+
+// invariantMatchesFinding returns true only when f carries an explicit
+// association with inv: either citing inv.ID directly, or citing one of inv's
+// anchored symbols while sharing an exact path with inv (or when inv has no
+// path anchors). Path-only overlaps remain coupled constraints instead of
+// confirmed violations.
+func invariantMatchesFinding(inv TouchedInvariant, f ReviewFinding) bool {
+	haystack := strings.ToLower(f.Title + "\n" + f.Body + "\n" + f.Suggestion)
+	if id := strings.TrimSpace(inv.ID); id != "" && containsBoundedToken(haystack, id, true) {
+		return true
 	}
 
-	haystack := strings.ToLower(f.Title + "\n" + f.Body + "\n" + f.Suggestion)
-	checkSym := func(sym string) bool {
-		s := strings.ToLower(strings.TrimSpace(sym))
-		return s != "" && strings.Contains(haystack, s)
+	if invariantHasPathAnchors(inv) && !invariantSharesPathWithFinding(inv, f) {
+		return false
 	}
 	for _, sym := range inv.MatchedSymbols {
-		if checkSym(sym) {
+		if containsBoundedToken(haystack, sym, false) {
 			return true
 		}
 	}
 	for _, sym := range inv.LinkedSymbols {
-		if checkSym(sym) {
+		if containsBoundedToken(haystack, sym, false) {
 			return true
 		}
 	}

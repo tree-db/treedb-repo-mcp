@@ -193,6 +193,7 @@ func TestRemediationPacket_BuildsAndDispatchesOnHighFindings(t *testing.T) {
 			MatchKind:      "path",
 			LinkedPaths:    []string{"internal/store/claim.go"},
 			MatchedPaths:   []string{"internal/store/claim.go"},
+			LinkedSymbols:  []string{"s.mu"},
 		},
 		{
 			ID:             "inv-coupled-002",
@@ -308,6 +309,146 @@ func TestRemediationPacket_BuildsAndDispatchesOnHighFindings(t *testing.T) {
 		}
 		if decoded.PRNumber != 55 || decoded.HeadSHA != headSHA {
 			t.Fatalf("decoded header mismatch: %+v", decoded)
+		}
+	})
+
+	t.Run("distinguishes explicit invariant violation from path-only coupled invariants in same file", func(t *testing.T) {
+		sameFileInvariants := []TouchedInvariant{
+			{
+				ID:             "inv-lock-001",
+				Title:          "Hold mutex in TryClaim",
+				Body:           "TryClaim must hold s.mu while updating running claims.",
+				InvariantClass: "concurrency",
+				MatchKind:      "symbol",
+				LinkedPaths:    []string{"internal/store/claim.go"},
+				MatchedPaths:   []string{"internal/store/claim.go"},
+				LinkedSymbols:  []string{"TryClaim"},
+				MatchedSymbols: []string{"TryClaim"},
+			},
+			{
+				ID:             "inv-durability-002",
+				Title:          "Flush WAL before ack",
+				Body:           "SyncWAL must return nil before returning success.",
+				InvariantClass: "durability",
+				MatchKind:      "path",
+				LinkedPaths:    []string{"internal/store/claim.go"},
+				MatchedPaths:   []string{"internal/store/claim.go"},
+				LinkedSymbols:  []string{"SyncWAL"},
+			},
+			{
+				ID:             "inv-path-only-003",
+				Title:          "Preserve canonical claim key format",
+				Body:           "Never alter the record key prefix format.",
+				InvariantClass: "schema",
+				MatchKind:      "path",
+				LinkedPaths:    []string{"internal/store/claim.go"},
+				MatchedPaths:   []string{"internal/store/claim.go"},
+			},
+		}
+
+		// Finding touches TryClaim in internal/store/claim.go — must only violate inv-lock-001.
+		pkt, ok := BuildRemediationPacket(RemediationBuildInput{
+			Repo:     "snissn/treedb-repo-mcp",
+			PRNumber: 88,
+			HeadSHA:  headSHA,
+			Findings: []ReviewFinding{
+				{
+					Path:        "internal/store/claim.go",
+					Line:        42,
+					Severity:    "high",
+					Category:    "concurrency",
+					FindingKind: FindingKindDefect,
+					Title:       "Race in TryClaim",
+					Body:        "Mutates claims map without holding mutex; also check inv-path-only-0030 typo.",
+				},
+			},
+			TouchedInvariants: sameFileInvariants,
+		})
+		if !ok {
+			t.Fatal("expected packet to build")
+		}
+		if !reflect.DeepEqual(pkt.ViolatedInvariantIDs, []string{"inv-lock-001"}) {
+			t.Fatalf("violated_invariant_ids = %v, want [inv-lock-001]", pkt.ViolatedInvariantIDs)
+		}
+		if !reflect.DeepEqual(pkt.Findings[0].ViolatedInvariantIDs, []string{"inv-lock-001"}) {
+			t.Fatalf("finding violated_invariant_ids = %v, want [inv-lock-001]", pkt.Findings[0].ViolatedInvariantIDs)
+		}
+		joined := strings.Join(pkt.FixConstraints, "\n")
+		for _, want := range []string{
+			"Restore violated invariant inv-lock-001",
+			"Preserve coupled invariant inv-durability-002",
+			"Preserve coupled invariant inv-path-only-003",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("missing expected constraint %q in:\n%s", want, joined)
+			}
+		}
+		for _, forbid := range []string{
+			"Restore violated invariant inv-durability-002",
+			"Restore violated invariant inv-path-only-003",
+		} {
+			if strings.Contains(joined, forbid) {
+				t.Fatalf("unexpected false violation constraint %q in:\n%s", forbid, joined)
+			}
+		}
+
+		// Explicit ID citation marks only the cited path-only invariant as violated.
+		pktID, ok := BuildRemediationPacket(RemediationBuildInput{
+			Repo:     "snissn/treedb-repo-mcp",
+			PRNumber: 89,
+			HeadSHA:  headSHA,
+			Findings: []ReviewFinding{
+				{
+					Path:        "internal/store/claim.go",
+					Line:        12,
+					Severity:    "high",
+					Category:    "bug",
+					FindingKind: FindingKindDefect,
+					Title:       "Key prefix changed",
+					Body:        "Violates inv-path-only-003 by dropping the separator.",
+				},
+			},
+			TouchedInvariants: sameFileInvariants,
+		})
+		if !ok {
+			t.Fatal("expected packet to build for explicit ID citation")
+		}
+		if !reflect.DeepEqual(pktID.ViolatedInvariantIDs, []string{"inv-path-only-003"}) {
+			t.Fatalf("violated_invariant_ids = %v, want [inv-path-only-003]", pktID.ViolatedInvariantIDs)
+		}
+
+		// Path-only overlap with zero explicit association produces zero violated IDs
+		// while preserving all three as coupled constraints.
+		pktNone, ok := BuildRemediationPacket(RemediationBuildInput{
+			Repo:     "snissn/treedb-repo-mcp",
+			PRNumber: 90,
+			HeadSHA:  headSHA,
+			Findings: []ReviewFinding{
+				{
+					Path:        "internal/store/claim.go",
+					Line:        8,
+					Severity:    "high",
+					Category:    "bug",
+					FindingKind: FindingKindDefect,
+					Title:       "Nil pointer dereference",
+					Body:        "Unrelated helper panics on nil input.",
+				},
+			},
+			TouchedInvariants: sameFileInvariants,
+		})
+		if !ok {
+			t.Fatal("expected packet to build for unrelated high finding")
+		}
+		if len(pktNone.ViolatedInvariantIDs) != 0 {
+			t.Fatalf("expected zero violated_invariant_ids for path-only overlap, got %v", pktNone.ViolatedInvariantIDs)
+		}
+		if len(pktNone.FixConstraints) != 3 {
+			t.Fatalf("expected 3 coupled constraints, got %v", pktNone.FixConstraints)
+		}
+		for _, c := range pktNone.FixConstraints {
+			if !strings.HasPrefix(c, "Preserve coupled invariant ") {
+				t.Fatalf("expected coupled constraint prefix, got %q", c)
+			}
 		}
 	})
 
@@ -507,4 +648,172 @@ func (remediationNoopPoster) PostReview(_ context.Context, req PostRequest) (Pos
 		InlineCount:    len(inline),
 		ReportMarkdown: body,
 	}, nil
+}
+
+type remediationCapturePoster struct {
+	reqs []PostRequest
+}
+
+func (p *remediationCapturePoster) HasPostedReview(context.Context, string, int, string) (bool, error) {
+	return false, nil
+}
+
+func (p *remediationCapturePoster) PostReview(_ context.Context, req PostRequest) (PostResult, error) {
+	p.reqs = append(p.reqs, req)
+	body, inline, filtered := FormatReviewComment(req)
+	return PostResult{
+		FindingsCount:  len(filtered),
+		InlineCount:    len(inline),
+		ReportMarkdown: body,
+	}, nil
+}
+
+func TestManager_RunOnce_PopulatesPackageGraphDiffAndMermaid(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := Open(tmp)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	remoteDir := filepath.Join(tmp, "remote.git")
+	workDir := filepath.Join(tmp, "work")
+	if _, err := runGitCommand(context.Background(), tmp, "init", "--bare", remoteDir); err != nil {
+		t.Fatalf("init bare: %v", err)
+	}
+	if _, err := runGitCommand(context.Background(), tmp, "init", workDir); err != nil {
+		t.Fatalf("init work: %v", err)
+	}
+	mustGit := func(args ...string) string {
+		t.Helper()
+		out, gErr := runGitCommand(context.Background(), workDir, args...)
+		if gErr != nil {
+			t.Fatalf("git %v: %v", args, gErr)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(workDir, rel)
+		if mkErr := os.MkdirAll(filepath.Dir(full), 0o755); mkErr != nil {
+			t.Fatalf("mkdir %s: %v", rel, mkErr)
+		}
+		if wErr := os.WriteFile(full, []byte(content), 0o644); wErr != nil {
+			t.Fatalf("write %s: %v", rel, wErr)
+		}
+	}
+
+	mustGit("config", "user.email", "test@example.com")
+	mustGit("config", "user.name", "Test")
+	mustGit("remote", "add", "origin", remoteDir)
+
+	writeFile("go.mod", "module example.com/demo\n\ngo 1.25\n")
+	writeFile("internal/store/store.go", "package store\n\nfunc Open() int { return 1 }\n")
+	writeFile("internal/api/handler.go", "package api\n\nfunc Handle() int { return 0 }\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "base without cross-pkg import")
+	baseNoImport := mustGit("rev-parse", "HEAD")
+	mustGit("push", "origin", "HEAD:refs/heads/main")
+
+	// PR 201 adds internal/api -> internal/store import.
+	writeFile("internal/api/handler.go", "package api\n\nimport \"example.com/demo/internal/store\"\n\nfunc Handle() int { return store.Open() }\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "add import edge")
+	headWithImport := mustGit("rev-parse", "HEAD")
+	mustGit("push", "origin", "HEAD:refs/pull/201/head")
+
+	// PR 202 removes the only import edge internal/api -> internal/store.
+	writeFile("internal/api/handler.go", "package api\n\nfunc Handle() int { return 2 }\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "remove import edge")
+	headRemovedImport := mustGit("rev-parse", "HEAD")
+	mustGit("push", "origin", "HEAD:refs/pull/202/head")
+
+	// PR 203: both handler.go and sibling.go import internal/store at base,
+	// and PR only removes it from handler.go -> net package edge unchanged (nil).
+	writeFile("internal/api/handler.go", "package api\n\nimport \"example.com/demo/internal/store\"\n\nfunc Handle() int { return store.Open() }\n")
+	writeFile("internal/api/sibling.go", "package api\n\nimport \"example.com/demo/internal/store\"\n\nfunc Other() int { return store.Open() }\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "base with sibling import")
+	baseWithSibling := mustGit("rev-parse", "HEAD")
+	writeFile("internal/api/handler.go", "package api\n\nfunc Handle() int { return 3 }\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "remove handler import while sibling keeps it")
+	headSiblingKeeps := mustGit("rev-parse", "HEAD")
+	mustGit("push", "origin", "HEAD:refs/pull/203/head")
+
+	poster := &remediationCapturePoster{}
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:     true,
+			Allowlist:   []string{"snissn/*"},
+			Mode:        config.AutoReviewModeShadow,
+			MinSeverity: "medium",
+		},
+		RepoDirResolver: func(_ context.Context, _ string) (string, error) { return workDir, nil },
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			return ReviewOutput{Summary: "boundary review"}, nil
+		}),
+		Poster: poster,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// 1. Added cross-package import edge.
+	rec1, err := mgr.RunOnce(context.Background(), PRCandidate{
+		Repo:     "snissn/treedb-repo-mcp",
+		PRNumber: 201,
+		BaseSHA:  baseNoImport,
+		HeadSHA:  headWithImport,
+	})
+	if err != nil {
+		t.Fatalf("RunOnce PR 201: %v", err)
+	}
+	if len(poster.reqs) != 1 || poster.reqs[0].PackageGraphDiff == nil {
+		t.Fatalf("expected PostRequest.PackageGraphDiff populated for PR 201, got %+v", poster.reqs)
+	}
+	wantAdded := []PackageEdgeDiff{{FromPkg: "internal/api", ToPkg: "internal/store", Kind: "import"}}
+	if !reflect.DeepEqual(poster.reqs[0].PackageGraphDiff.AddedEdges, wantAdded) || len(poster.reqs[0].PackageGraphDiff.RemovedEdges) != 0 {
+		t.Fatalf("unexpected PackageGraphDiff for PR 201: %+v", poster.reqs[0].PackageGraphDiff)
+	}
+	if !strings.Contains(rec1.ReportMarkdown, "<details><summary>Architecture Boundary Diff (Mermaid)</summary>") ||
+		!strings.Contains(rec1.ReportMarkdown, "internal/api") ||
+		!strings.Contains(rec1.ReportMarkdown, "internal/store") {
+		t.Fatalf("expected Mermaid architecture diff in ReportMarkdown for PR 201, got:\n%s", rec1.ReportMarkdown)
+	}
+
+	// 2. Removed cross-package import edge.
+	if _, err := mgr.RunOnce(context.Background(), PRCandidate{
+		Repo:     "snissn/treedb-repo-mcp",
+		PRNumber: 202,
+		BaseSHA:  headWithImport,
+		HeadSHA:  headRemovedImport,
+	}); err != nil {
+		t.Fatalf("RunOnce PR 202: %v", err)
+	}
+	if len(poster.reqs) != 2 || poster.reqs[1].PackageGraphDiff == nil {
+		t.Fatalf("expected PostRequest.PackageGraphDiff populated for PR 202, got %+v", poster.reqs)
+	}
+	if !reflect.DeepEqual(poster.reqs[1].PackageGraphDiff.RemovedEdges, wantAdded) || len(poster.reqs[1].PackageGraphDiff.AddedEdges) != 0 {
+		t.Fatalf("unexpected PackageGraphDiff for PR 202: %+v", poster.reqs[1].PackageGraphDiff)
+	}
+
+	// 3. Unchanged sibling still holds edge -> net diff is empty (nil) and diagram omitted.
+	rec3, err := mgr.RunOnce(context.Background(), PRCandidate{
+		Repo:     "snissn/treedb-repo-mcp",
+		PRNumber: 203,
+		BaseSHA:  baseWithSibling,
+		HeadSHA:  headSiblingKeeps,
+	})
+	if err != nil {
+		t.Fatalf("RunOnce PR 203: %v", err)
+	}
+	if len(poster.reqs) != 3 || poster.reqs[2].PackageGraphDiff != nil {
+		t.Fatalf("expected nil PackageGraphDiff when sibling preserves edge, got %+v", poster.reqs[2].PackageGraphDiff)
+	}
+	if strings.Contains(rec3.ReportMarkdown, "Architecture Boundary Diff (Mermaid)") {
+		t.Fatalf("expected Mermaid diagram omitted when net package diff is empty, got:\n%s", rec3.ReportMarkdown)
+	}
 }
