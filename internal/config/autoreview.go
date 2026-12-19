@@ -32,36 +32,39 @@ const (
 	AutoReviewRunnerOpenCode   = "opencode"
 	AutoReviewRunnerCommand    = "command"
 
-	DefaultAutoReviewMode           = AutoReviewModeShadow
-	DefaultAutoReviewPollInterval   = 60 * time.Second
-	DefaultAutoReviewMaxConcurrency = 2
-	DefaultAutoReviewTimeout        = 8 * time.Minute
-	DefaultAutoReviewMinSeverity    = AutoReviewSeverityMedium
-	DefaultAutoReviewRunner         = AutoReviewRunnerAgy
-	DefaultAutoReviewMCPProfile     = "review"
+	DefaultAutoReviewMode                  = AutoReviewModeShadow
+	DefaultAutoReviewPollInterval          = 60 * time.Second
+	DefaultAutoReviewMaxConcurrency        = 2
+	DefaultAutoReviewTimeout               = 8 * time.Minute
+	DefaultAutoReviewStaticAnalysisTimeout = 90 * time.Second
+	DefaultAutoReviewMinSeverity           = AutoReviewSeverityMedium
+	DefaultAutoReviewRunner                = AutoReviewRunnerAgy
+	DefaultAutoReviewMCPProfile            = "review"
 )
 
 // AutoReviewConfig configures the optional allowlisted GitHub PR auto-review
 // subsystem in repos.toml ([auto_review]) or repos.json ("auto_review").
 type AutoReviewConfig struct {
-	Enabled            bool     `json:"enabled,omitempty"`
-	Mode               string   `json:"mode,omitempty"`
-	Allowlist          []string `json:"allowlist,omitempty"`
-	Denylist           []string `json:"denylist,omitempty"`
-	PollInterval       string   `json:"poll_interval,omitempty"`
-	MaxConcurrency     int      `json:"max_concurrency,omitempty"`
-	Timeout            string   `json:"timeout,omitempty"`
-	SkipDrafts         *bool    `json:"skip_drafts,omitempty"`
-	SkipBots           *bool    `json:"skip_bots,omitempty"`
-	SkipExistingBefore string   `json:"skip_existing_before,omitempty"`
-	MinSeverity        string   `json:"min_severity,omitempty"`
-	Runner             string   `json:"runner,omitempty"`
-	RunnerBin          string   `json:"runner_bin,omitempty"`
-	RunnerPrefixArgs   []string `json:"runner_prefix_args,omitempty"`
-	RunnerModel        string   `json:"runner_model,omitempty"`
-	RunnerArgs         []string `json:"runner_args,omitempty"`
-	MCPProfile         string   `json:"mcp_profile,omitempty"`
-	OrgDiscovery       *bool    `json:"org_discovery,omitempty"`
+	Enabled               bool     `json:"enabled,omitempty"`
+	Mode                  string   `json:"mode,omitempty"`
+	Allowlist             []string `json:"allowlist,omitempty"`
+	Denylist              []string `json:"denylist,omitempty"`
+	PollInterval          string   `json:"poll_interval,omitempty"`
+	MaxConcurrency        int      `json:"max_concurrency,omitempty"`
+	Timeout               string   `json:"timeout,omitempty"`
+	SkipDrafts            *bool    `json:"skip_drafts,omitempty"`
+	SkipBots              *bool    `json:"skip_bots,omitempty"`
+	SkipExistingBefore    string   `json:"skip_existing_before,omitempty"`
+	MinSeverity           string   `json:"min_severity,omitempty"`
+	Runner                string   `json:"runner,omitempty"`
+	RunnerBin             string   `json:"runner_bin,omitempty"`
+	RunnerPrefixArgs      []string `json:"runner_prefix_args,omitempty"`
+	RunnerModel           string   `json:"runner_model,omitempty"`
+	RunnerArgs            []string `json:"runner_args,omitempty"`
+	MCPProfile            string   `json:"mcp_profile,omitempty"`
+	OrgDiscovery          *bool    `json:"org_discovery,omitempty"`
+	StaticAnalysisEnabled bool     `json:"static_analysis_enabled,omitempty"`
+	StaticAnalysisTimeout string   `json:"static_analysis_timeout,omitempty"`
 }
 
 // Configured reports whether any [auto_review] field is populated.
@@ -86,7 +89,9 @@ func (a *AutoReviewConfig) Configured() bool {
 		strings.TrimSpace(a.RunnerModel) != "" ||
 		len(a.RunnerArgs) > 0 ||
 		strings.TrimSpace(a.MCPProfile) != "" ||
-		a.OrgDiscovery != nil
+		a.OrgDiscovery != nil ||
+		a.StaticAnalysisEnabled ||
+		strings.TrimSpace(a.StaticAnalysisTimeout) != ""
 }
 
 // EffectiveMode returns the normalized auto-review mode (default "shadow").
@@ -227,6 +232,26 @@ func (a *AutoReviewConfig) EffectiveOrgDiscovery() bool {
 	return hasAllowlistOrgWildcard(a.Allowlist)
 }
 
+// EffectiveStaticAnalysisTimeout returns the parsed opt-in static-analysis
+// pre-pass timeout (default 90s).
+func (a *AutoReviewConfig) EffectiveStaticAnalysisTimeout() (time.Duration, error) {
+	if a == nil {
+		return DefaultAutoReviewStaticAnalysisTimeout, nil
+	}
+	raw := strings.TrimSpace(a.StaticAnalysisTimeout)
+	if raw == "" {
+		return DefaultAutoReviewStaticAnalysisTimeout, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid static_analysis_timeout %q: %w", a.StaticAnalysisTimeout, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("static_analysis_timeout must be > 0, got %s", d)
+	}
+	return d, nil
+}
+
 // Validate enforces fail-closed validation on all [auto_review] fields.
 func (a *AutoReviewConfig) Validate() error {
 	if a == nil {
@@ -258,6 +283,9 @@ func (a *AutoReviewConfig) Validate() error {
 		return err
 	}
 	if _, err := a.EffectiveTimeout(); err != nil {
+		return err
+	}
+	if _, err := a.EffectiveStaticAnalysisTimeout(); err != nil {
 		return err
 	}
 	if a.MaxConcurrency < 0 {
@@ -399,6 +427,10 @@ func decodeAutoReviewConfigJSON(data []byte) (*AutoReviewConfig, error) {
 			a.MCPProfile, fErr = jsoncodec.String(val, dt, &scratch)
 		case "org_discovery":
 			a.OrgDiscovery, fErr = jsoncodec.BoolPtr(val, dt)
+		case "static_analysis_enabled":
+			a.StaticAnalysisEnabled, fErr = jsoncodec.Bool(val, dt)
+		case "static_analysis_timeout":
+			a.StaticAnalysisTimeout, fErr = jsoncodec.String(val, dt, &scratch)
 		default:
 			fErr = fmt.Errorf("unknown auto_review key %q", string(key))
 		}
@@ -520,6 +552,18 @@ func setAutoReviewTOMLKey(a *AutoReviewConfig, key, valRaw string) error {
 			return fmt.Errorf("auto_review.org_discovery: %w", err)
 		}
 		a.OrgDiscovery = &v
+	case "static_analysis_enabled":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.static_analysis_enabled: %w", err)
+		}
+		a.StaticAnalysisEnabled = v
+	case "static_analysis_timeout":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.static_analysis_timeout: %w", err)
+		}
+		a.StaticAnalysisTimeout = v
 	default:
 		return fmt.Errorf("unknown auto_review key %q", key)
 	}
@@ -578,5 +622,11 @@ func writeAutoReviewTOML(b *strings.Builder, a AutoReviewConfig) {
 	}
 	if a.OrgDiscovery != nil {
 		fmt.Fprintf(b, "org_discovery = %t\n", *a.OrgDiscovery)
+	}
+	if a.StaticAnalysisEnabled {
+		fmt.Fprintf(b, "static_analysis_enabled = %t\n", a.StaticAnalysisEnabled)
+	}
+	if strings.TrimSpace(a.StaticAnalysisTimeout) != "" {
+		fmt.Fprintf(b, "static_analysis_timeout = %s\n", strconv.Quote(a.StaticAnalysisTimeout))
 	}
 }
