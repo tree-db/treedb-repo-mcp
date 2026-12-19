@@ -220,18 +220,28 @@ func computeFleetImpact(
 	defer cancel()
 
 	prov := fleetProviderIdentity{
-		selfRepo:    selfNorm,
-		repoBase:    path.Base(selfNorm),
-		declaredPkg: make(map[string]string, len(symbols)),
+		selfRepo:      selfNorm,
+		repoBase:      path.Base(selfNorm),
+		pkgImportPath: make(map[string]string, len(symbols)),
+		declaredPkg:   make(map[string]string, len(symbols)),
 	}
 	if selfTarget != nil && selfTarget.Engine != nil && selfTarget.Engine.Store() != nil {
 		repoDir := strings.TrimSpace(selfTarget.Engine.Store().Config().RepoDir)
 		if repoDir != "" {
-			prov.modulePath = readGoModulePath(repoDir)
+			var root *os.Root
+			var modCache map[string]goModLookupResult
+			if r, rErr := os.OpenRoot(repoDir); rErr == nil {
+				root = r
+				modCache = make(map[string]goModLookupResult, len(symbols)*2)
+				defer func() { _ = root.Close() }()
+			}
 			for _, sym := range symbols {
 				relDir := path.Dir(strings.TrimPrefix(strings.ReplaceAll(sym.path, "\\", "/"), "./"))
 				if _, ok := prov.declaredPkg[relDir]; ok {
 					continue
+				}
+				if root != nil {
+					prov.pkgImportPath[relDir] = resolveGoPackageImportPath(root, relDir, modCache)
 				}
 				prov.declaredPkg[relDir] = readGoPackageClauseName(filepath.Join(repoDir, filepath.FromSlash(relDir)))
 			}
@@ -433,13 +443,19 @@ func computeFleetImpact(
 }
 
 type fleetProviderIdentity struct {
-	selfRepo    string
-	repoBase    string
-	modulePath  string
-	declaredPkg map[string]string
+	selfRepo      string
+	repoBase      string
+	modulePath    string
+	pkgImportPath map[string]string
+	declaredPkg   map[string]string
 }
 
 func (p fleetProviderIdentity) expectedImportPath(relDir string) string {
+	if p.pkgImportPath != nil {
+		if imp, ok := p.pkgImportPath[relDir]; ok {
+			return imp
+		}
+	}
 	if p.modulePath == "" {
 		return ""
 	}
@@ -705,11 +721,12 @@ type goVarDeclEntry struct {
 	val  ast.Expr
 }
 
-func readGoModulePath(repoDir string) string {
-	raw, err := os.ReadFile(filepath.Join(repoDir, "go.mod"))
-	if err != nil {
-		return ""
-	}
+type goModLookupResult struct {
+	modulePath string
+	found      bool
+}
+
+func parseGoModulePath(raw []byte) string {
 	for _, line := range strings.Split(string(raw), "\n") {
 		if idx := strings.Index(line, "//"); idx >= 0 {
 			line = line[:idx]
@@ -724,6 +741,82 @@ func readGoModulePath(repoDir string) string {
 		}
 	}
 	return ""
+}
+
+func readGoModulePathFromRoot(root *os.Root, relDir string) (string, bool) {
+	if root == nil {
+		return "", false
+	}
+	goModRel := "go.mod"
+	if relDir != "" && relDir != "." {
+		goModRel = relDir + "/go.mod"
+	}
+	f, err := root.Open(filepath.FromSlash(goModRel))
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if err != nil {
+		return "", true
+	}
+	return parseGoModulePath(raw), true
+}
+
+func resolveGoPackageImportPath(root *os.Root, relDir string, cache map[string]goModLookupResult) string {
+	if root == nil {
+		return ""
+	}
+	norm := path.Clean(strings.ReplaceAll(relDir, "\\", "/"))
+	norm = strings.TrimPrefix(norm, "./")
+	if norm == "" || norm == "/" {
+		norm = "."
+	}
+	if strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "..") {
+		return ""
+	}
+	cur := norm
+	for {
+		res, ok := cache[cur]
+		if !ok {
+			mod, found := readGoModulePathFromRoot(root, cur)
+			res = goModLookupResult{modulePath: mod, found: found}
+			if cache != nil {
+				cache[cur] = res
+			}
+		}
+		if res.found {
+			if res.modulePath == "" {
+				return ""
+			}
+			if cur == "." {
+				if norm == "." {
+					return res.modulePath
+				}
+				return res.modulePath + "/" + norm
+			}
+			if norm == cur {
+				return res.modulePath
+			}
+			sub := strings.TrimPrefix(norm, cur+"/")
+			if sub == "" || sub == "." {
+				return res.modulePath
+			}
+			return res.modulePath + "/" + sub
+		}
+		if cur == "." {
+			return ""
+		}
+		parent := path.Dir(cur)
+		if parent == cur || parent == "" || parent == "/" || strings.HasPrefix(parent, "..") {
+			return ""
+		}
+		cur = parent
+	}
 }
 
 func readGoPackageClauseName(absDir string) string {
@@ -1217,7 +1310,7 @@ func isGoImportShadowed(cf *parsedGoConsumerFile, edge search.CodeGraphEdgeHit, 
 			return false
 		}
 		switch s := n.(type) {
-		case *ast.IfStmt, *ast.ForStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.BlockStmt:
+		case *ast.IfStmt, *ast.ForStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.BlockStmt, *ast.CaseClause, *ast.CommClause:
 			endLine := cf.fset.PositionFor(n.End(), false).Line
 			if edge.Line > 0 && endLine < edge.Line {
 				return false
@@ -1908,7 +2001,7 @@ func resolveGoCallTargetWithPkg(
 			return false
 		}
 		switch s := n.(type) {
-		case *ast.IfStmt, *ast.ForStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.BlockStmt:
+		case *ast.IfStmt, *ast.ForStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.BlockStmt, *ast.CaseClause, *ast.CommClause:
 			endLine := cf.fset.PositionFor(n.End(), false).Line
 			if edge.Line > 0 && endLine < edge.Line {
 				return false

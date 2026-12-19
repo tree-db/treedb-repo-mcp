@@ -1869,3 +1869,360 @@ func UseLocalStruct(c *LocalStruct) error {
 		}
 	}
 }
+
+func fleetLineOf(t *testing.T, src, substr string) int {
+	t.Helper()
+	lines := strings.Split(src, "\n")
+	for i, line := range lines {
+		if strings.Contains(line, substr) {
+			return i + 1
+		}
+	}
+	t.Fatalf("substring %q not found in source:\n%s", substr, src)
+	return 0
+}
+
+func TestFleetImpactSwitchAndSelectClauseIsolation(t *testing.T) {
+	tmp := t.TempDir()
+
+	// Provider repo: (*Client).Close changes signature.
+	repoProvider := filepath.Join(tmp, "provider")
+	if err := os.MkdirAll(repoProvider, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, repoProvider, "init", "-b", "main")
+	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/provider\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "client.go", `package provider
+
+type Client struct{}
+
+func (c *Client) Close() error { return nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "initial")
+	baseSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	fleetWriteFile(t, repoProvider, "client.go", `package provider
+
+type Client struct{}
+
+func (c *Client) Close(force bool) error { return nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "change Close signature")
+	headSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	// Consumer repo: switch case and select comm clause bindings must not leak into sibling cases.
+	repoConsumer := filepath.Join(tmp, "consumer")
+	if err := os.MkdirAll(repoConsumer, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, repoConsumer, "init", "-b", "main")
+	fleetWriteFile(t, repoConsumer, "go.mod", "module example.com/consumer\n\ngo 1.24\n")
+
+	switchSrc := `package pkgswitch
+
+import "example.com/provider"
+
+type Local struct{}
+
+func (l *Local) Close() error { return nil }
+
+func UseSwitchCases(c *provider.Client, x int) {
+	switch x {
+	case 0:
+		c := &Local{}
+		c.Close() // case0-local-close
+	case 1:
+		c.Close() // case1-provider-close
+	}
+}
+
+func UseSelectCases(c *provider.Client, ch <-chan *Local) {
+	select {
+	case c := <-ch:
+		c.Close() // comm-local-close
+	default:
+		c.Close() // default-provider-close
+	}
+}
+
+func UseSwitchImportShadow(x int) {
+	switch x {
+	case 0:
+		provider := &Local{}
+		provider.Close() // case0-import-shadow
+	case 1:
+		var c *provider.Client
+		c.Close() // case1-import-ok
+	}
+}
+`
+	fleetWriteFile(t, repoConsumer, "pkgswitch/use.go", switchSrc)
+
+	case0LocalLine := fleetLineOf(t, switchSrc, "case0-local-close")
+	case1ProviderLine := fleetLineOf(t, switchSrc, "case1-provider-close")
+	commLocalLine := fleetLineOf(t, switchSrc, "comm-local-close")
+	defaultProviderLine := fleetLineOf(t, switchSrc, "default-provider-close")
+	case0ImportShadowLine := fleetLineOf(t, switchSrc, "case0-import-shadow")
+	case1ImportOkLine := fleetLineOf(t, switchSrc, "case1-import-ok")
+
+	stProvider := fleetOpenAndSync(t, repoProvider)
+	stConsumer := fleetOpenAndSync(t, repoConsumer)
+
+	multiSrv, err := NewMulti([]RepoTarget{
+		{Name: "snissn/provider", Store: stProvider},
+		{Name: "snissn/consumer", Store: stConsumer},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+
+	txt, isErr := callToolJSON(t, multiSrv, "review_context", map[string]any{
+		"repo":     "snissn/provider",
+		"base_ref": baseSHA,
+		"ref":      headSHA,
+	})
+	if isErr {
+		t.Fatalf("review_context failed: %s", txt)
+	}
+
+	var got struct {
+		FleetImpact *FleetImpactSummary `json:"fleet_impact"`
+	}
+	if err := json.Unmarshal([]byte(txt), &got); err != nil {
+		t.Fatalf("unmarshal: %v\nraw=%s", err, txt)
+	}
+	if got.FleetImpact == nil {
+		t.Fatalf("expected fleet_impact, got: %s", txt)
+	}
+
+	byLine := make(map[int]FleetCallerHit, len(got.FleetImpact.Hits))
+	for _, h := range got.FleetImpact.Hits {
+		if h.Path == "pkgswitch/use.go" {
+			byLine[h.Line] = h
+		}
+	}
+
+	for _, wantVerified := range []struct {
+		name string
+		line int
+	}{
+		{"case1-provider-close", case1ProviderLine},
+		{"default-provider-close", defaultProviderLine},
+		{"case1-import-ok", case1ImportOkLine},
+	} {
+		h, ok := byLine[wantVerified.line]
+		if !ok {
+			t.Fatalf("missing verified hit for %s at line %d; got hits=%+v", wantVerified.name, wantVerified.line, got.FleetImpact.Hits)
+		}
+		if h.UnresolvedReceiver {
+			t.Fatalf("expected %s (line %d) to be verified, got %+v", wantVerified.name, wantVerified.line, h)
+		}
+		if h.TargetSymbol != "Client.Close" || !h.TargetSigChanged {
+			t.Fatalf("unexpected target metadata for %s: %+v", wantVerified.name, h)
+		}
+	}
+
+	for _, forbidden := range []struct {
+		name string
+		line int
+	}{
+		{"case0-local-close", case0LocalLine},
+		{"case0-import-shadow", case0ImportShadowLine},
+	} {
+		if h, ok := byLine[forbidden.line]; ok {
+			t.Fatalf("unexpected hit for %s at line %d: %+v", forbidden.name, forbidden.line, h)
+		}
+	}
+
+	// comm-local-close receives from <-ch (not *provider.Client), so it must never be verified.
+	if h, ok := byLine[commLocalLine]; ok && !h.UnresolvedReceiver {
+		t.Fatalf("expected %s (line %d) not to be verified, got %+v", "comm-local-close", commLocalLine, h)
+	}
+}
+
+func TestFleetImpactNestedGoModuleResolution(t *testing.T) {
+	tmp := t.TempDir()
+
+	// Provider repo with root module example.com/root and nested module example.com/client under libs/client.
+	repoProvider := filepath.Join(tmp, "root")
+	if err := os.MkdirAll(repoProvider, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, repoProvider, "init", "-b", "main")
+	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/root\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "libs/client/go.mod", "module example.com/client\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "libs/client/client.go", `package client
+
+type Client struct{}
+
+func (c *Client) Close() error { return nil }
+`)
+	fleetWriteFile(t, repoProvider, "libs/client/sub/sub.go", `package sub
+
+func SubHelper(n int) int { return n }
+`)
+	fleetWriteFile(t, repoProvider, "libs/other/other.go", `package other
+
+func OtherFormat(n int) int { return n }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "initial")
+	baseSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	fleetWriteFile(t, repoProvider, "libs/client/client.go", `package client
+
+type Client struct{}
+
+func (c *Client) Close(force bool) error { return nil }
+`)
+	fleetWriteFile(t, repoProvider, "libs/client/sub/sub.go", `package sub
+
+func SubHelper(n int, scale int) int { return n * scale }
+`)
+	fleetWriteFile(t, repoProvider, "libs/other/other.go", `package other
+
+func OtherFormat(n int, unit string) int { return n }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "change nested and root module APIs")
+	headSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	// Consumer repo: one package imports the true owning modules, another imports the wrong root-prefixed paths.
+	repoConsumer := filepath.Join(tmp, "consumer")
+	if err := os.MkdirAll(repoConsumer, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, repoConsumer, "init", "-b", "main")
+	fleetWriteFile(t, repoConsumer, "go.mod", "module example.com/consumer\n\ngo 1.24\n")
+
+	fleetWriteFile(t, repoConsumer, "valid/use.go", `package valid
+
+import (
+	"example.com/client"
+	"example.com/client/sub"
+	"example.com/root/libs/other"
+)
+
+func UseNestedClient(c *client.Client) error {
+	return c.Close()
+}
+
+func UseNestedSub(n int) int {
+	return sub.SubHelper(n)
+}
+
+func UseRootOther(n int) int {
+	return other.OtherFormat(n)
+}
+`)
+	fleetWriteFile(t, repoConsumer, "wrongmod/use.go", `package wrongmod
+
+import (
+	"example.com/root/libs/client"
+	"example.com/root/libs/client/sub"
+)
+
+func UseWrongNestedClient(c *client.Client) error {
+	return c.Close()
+}
+
+func UseWrongNestedSub(n int) int {
+	return sub.SubHelper(n)
+}
+`)
+
+	stProvider := fleetOpenAndSync(t, repoProvider)
+	stConsumer := fleetOpenAndSync(t, repoConsumer)
+
+	multiSrv, err := NewMulti([]RepoTarget{
+		{Name: "snissn/root", Store: stProvider},
+		{Name: "snissn/consumer", Store: stConsumer},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+
+	txt, isErr := callToolJSON(t, multiSrv, "review_context", map[string]any{
+		"repo":     "snissn/root",
+		"base_ref": baseSHA,
+		"ref":      headSHA,
+	})
+	if isErr {
+		t.Fatalf("review_context failed: %s", txt)
+	}
+
+	var got struct {
+		FleetImpact *FleetImpactSummary `json:"fleet_impact"`
+	}
+	if err := json.Unmarshal([]byte(txt), &got); err != nil {
+		t.Fatalf("unmarshal: %v\nraw=%s", err, txt)
+	}
+	if got.FleetImpact == nil {
+		t.Fatalf("expected fleet_impact, got: %s", txt)
+	}
+
+	byCaller := make(map[string]FleetCallerHit, len(got.FleetImpact.Hits))
+	for _, h := range got.FleetImpact.Hits {
+		byCaller[h.Path+":"+h.CallerName] = h
+	}
+
+	for _, want := range []struct {
+		key    string
+		target string
+	}{
+		{"valid/use.go:UseNestedClient", "Client.Close"},
+		{"valid/use.go:UseNestedSub", "SubHelper"},
+		{"valid/use.go:UseRootOther", "OtherFormat"},
+	} {
+		h, ok := byCaller[want.key]
+		if !ok {
+			t.Fatalf("missing expected verified caller %s; got hits=%+v", want.key, got.FleetImpact.Hits)
+		}
+		if h.UnresolvedReceiver {
+			t.Fatalf("expected %s to be verified, got %+v", want.key, h)
+		}
+		if h.TargetSymbol != want.target || !h.TargetSigChanged {
+			t.Fatalf("unexpected target metadata for %s: %+v", want.key, h)
+		}
+	}
+
+	for _, forbidden := range []string{
+		"wrongmod/use.go:UseWrongNestedClient",
+		"wrongmod/use.go:UseWrongNestedSub",
+	} {
+		if h, ok := byCaller[forbidden]; ok {
+			t.Fatalf("unexpected wrong-module caller %s leaked into fleet_impact hits: %+v", forbidden, h)
+		}
+	}
+
+	// Unit checks for owning go.mod resolution edge cases (including module boundary with empty go.mod).
+	edgeDir := t.TempDir()
+	fleetWriteFile(t, edgeDir, "go.mod", "module example.com/root\n")
+	fleetWriteFile(t, edgeDir, "libs/client/go.mod", "module example.com/client\n")
+	fleetWriteFile(t, edgeDir, "libs/broken/go.mod", "// missing module directive\n")
+	root, err := os.OpenRoot(edgeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	cache := make(map[string]goModLookupResult)
+	cases := []struct {
+		relDir string
+		want   string
+	}{
+		{".", "example.com/root"},
+		{"libs/other", "example.com/root/libs/other"},
+		{"libs/client", "example.com/client"},
+		{"libs/client/sub/deep", "example.com/client/sub/deep"},
+		{"libs/broken", ""},
+		{"libs/broken/sub", ""},
+		{"../escape", ""},
+	}
+	for _, tc := range cases {
+		if gotImp := resolveGoPackageImportPath(root, tc.relDir, cache); gotImp != tc.want {
+			t.Fatalf("resolveGoPackageImportPath(%q) = %q, want %q", tc.relDir, gotImp, tc.want)
+		}
+	}
+}
