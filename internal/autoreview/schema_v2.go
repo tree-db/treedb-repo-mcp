@@ -67,15 +67,16 @@ type ClaimAuditItem struct {
 // ReviewReportV2 is the Schema v2 structured review output produced by single-
 // or multi-pass review runs and consumed by FormatReviewComment / GitHubPoster.
 type ReviewReportV2 struct {
-	SchemaVersion             int              `json:"schema_version,omitempty"`
-	Summary                   string           `json:"summary"`
-	WhyItMatters              string           `json:"why_it_matters,omitempty"`
-	OperationalRecoveryImpact string           `json:"operational_recovery_impact,omitempty"`
-	ClaimAudit                []ClaimAuditItem `json:"claim_audit,omitempty"`
-	PRCIBlindSpots            []string         `json:"pr_ci_blind_spots,omitempty"`
-	CheckedBoundaries         []string         `json:"checked_boundaries,omitempty"`
-	Findings                  []ReviewFinding  `json:"findings,omitempty"`
-	DiagnosticNotes           []string         `json:"diagnostic_notes,omitempty"`
+	SchemaVersion             int                `json:"schema_version,omitempty"`
+	Summary                   string             `json:"summary"`
+	WhyItMatters              string             `json:"why_it_matters,omitempty"`
+	OperationalRecoveryImpact string             `json:"operational_recovery_impact,omitempty"`
+	ClaimAudit                []ClaimAuditItem   `json:"claim_audit,omitempty"`
+	PRCIBlindSpots            []string           `json:"pr_ci_blind_spots,omitempty"`
+	CheckedBoundaries         []string           `json:"checked_boundaries,omitempty"`
+	Findings                  []ReviewFinding    `json:"findings,omitempty"`
+	DiagnosticNotes           []string           `json:"diagnostic_notes,omitempty"`
+	MatchedInvariants         []TouchedInvariant `json:"-"`
 }
 
 // FileLineCountLookup returns the 1-based line count for a validated

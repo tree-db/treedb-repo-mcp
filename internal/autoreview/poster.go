@@ -90,6 +90,7 @@ type PostRequest struct {
 	Findings               []ReviewFinding
 	DiffHunks              map[string][]DiffHunk
 	ReportV2               *ReviewReportV2
+	PackageGraphDiff       *PackageGraphDiff
 	PrimaryLanguage        string
 	DeveloperPreviewNotice string
 }
@@ -513,6 +514,11 @@ func FormatReviewComment(req PostRequest) (string, []InlineReviewComment, []Revi
 		b.WriteString("## TreeDB Automated Code Review\n\n")
 		fmt.Fprintf(&b, "No actionable issues found at `%s`.\n", shortSHA(req.HeadSHA))
 		writeReviewSummaryMarkdown(&b, req, summary)
+		if mermaid := RenderMermaidArchitectureDiff(req.PackageGraphDiff, nil); mermaid != "" {
+			b.WriteByte('\n')
+			b.WriteString(mermaid)
+			b.WriteByte('\n')
+		}
 		b.WriteByte('\n')
 		b.WriteString(marker)
 		return b.String(), nil, nil
@@ -546,6 +552,11 @@ func FormatReviewComment(req PostRequest) (string, []InlineReviewComment, []Revi
 	fmt.Fprintf(&b, "Reviewed commit `%s` — found **%d** actionable finding(s) (%d inline, %d cross-file/body).\n",
 		shortSHA(req.HeadSHA), len(filtered), len(inline), len(bodyOnly))
 	writeReviewSummaryMarkdown(&b, req, summary)
+	if mermaid := RenderMermaidArchitectureDiff(req.PackageGraphDiff, filtered); mermaid != "" {
+		b.WriteByte('\n')
+		b.WriteString(mermaid)
+		b.WriteByte('\n')
+	}
 	if len(bodyOnly) > 0 {
 		b.WriteString("\n### Cross-File Blast-Radius Findings\n\n")
 		for _, f := range bodyOnly {
@@ -569,6 +580,11 @@ func formatAllFindingsInBody(req PostRequest, filtered []ReviewFinding) string {
 	b.WriteString("## TreeDB Automated Code Review\n\n")
 	fmt.Fprintf(&b, "Reviewed commit `%s` — found **%d** actionable finding(s).\n", shortSHA(req.HeadSHA), len(filtered))
 	writeReviewSummaryMarkdown(&b, req, summary)
+	if mermaid := RenderMermaidArchitectureDiff(req.PackageGraphDiff, filtered); mermaid != "" {
+		b.WriteByte('\n')
+		b.WriteString(mermaid)
+		b.WriteByte('\n')
+	}
 	if len(filtered) > 0 {
 		b.WriteString("\n### Findings\n\n")
 		for _, f := range filtered {
