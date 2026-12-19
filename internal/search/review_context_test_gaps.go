@@ -415,8 +415,10 @@ func (v *goBranchVisitor) Visit(node ast.Node) ast.Visitor {
 	}
 	switch n := node.(type) {
 	case *ast.IfStmt:
-		if isGoErrNotNilExpr(n.Cond) {
-			v.add(n.If, "err_check")
+		if pos := v.findGoErrNotNilPos(n.Cond); pos.IsValid() {
+			if !v.add(n.If, "err_check") {
+				v.add(pos, "err_check")
+			}
 		}
 	case *ast.SelectStmt:
 		prev := v.inSelectHinted
@@ -457,6 +459,37 @@ func (v *goBranchVisitor) Visit(node ast.Node) ast.Visitor {
 		}
 	}
 	return v
+}
+
+func (v *goBranchVisitor) findGoErrNotNilPos(expr ast.Expr) token.Pos {
+	if expr == nil {
+		return token.NoPos
+	}
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return v.findGoErrNotNilPos(e.X)
+	case *ast.BinaryExpr:
+		switch e.Op {
+		case token.NEQ:
+			if (isGoErrIdent(e.X) && isGoNilIdent(e.Y)) || (isGoNilIdent(e.X) && isGoErrIdent(e.Y)) {
+				return e.Pos()
+			}
+		case token.LAND, token.LOR:
+			lp := v.findGoErrNotNilPos(e.X)
+			rp := v.findGoErrNotNilPos(e.Y)
+			if lp.IsValid() && lineInHunks(v.fset.PositionFor(lp, false).Line, v.hunks) {
+				return lp
+			}
+			if rp.IsValid() && lineInHunks(v.fset.PositionFor(rp, false).Line, v.hunks) {
+				return rp
+			}
+			if lp.IsValid() {
+				return lp
+			}
+			return rp
+		}
+	}
+	return token.NoPos
 }
 
 func isGoErrNotNilExpr(expr ast.Expr) bool {
