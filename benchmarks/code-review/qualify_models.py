@@ -643,16 +643,17 @@ def score_qualification_trials(
             findings = list(tr.get("findings") or [])
 
             wall = float(tr.get("wall_seconds") or 0.0)
-            tok = int(tr.get("total_tokens") or 0)
+            tok = int(tr.get("budget_charged_tokens") or tr.get("total_tokens") or 0)
             in_tok = int(tr.get("input_tokens") or 0)
             out_tok = int(tr.get("output_tokens") or 0)
-            cost = rre.estimate_trial_cost_usd(
+            est_cost = rre.estimate_trial_cost_usd(
                 model,
                 in_tok,
                 out_tok,
                 reported_cost_usd=float(tr.get("cost_usd") or 0.0),
-                total_tokens=tok,
+                total_tokens=int(tr.get("total_tokens") or 0),
             )
+            cost = max(float(tr.get("budget_charged_cost_usd") or 0.0), est_cost)
             walls.append(wall)
             tokens_list.append(tok)
             group_cost += cost
