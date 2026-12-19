@@ -1678,7 +1678,7 @@ def main(argv: list[str] | None = None) -> int:
         if tok <= 0 and bool(t.get("usage_unknown")):
             tok = estimate_max_trial_tokens(arm_name or str(t.get("arm") or ""), args.est_tokens_per_trial)
         est_cost = estimate_trial_cost_usd(
-            args.model or str(t.get("model") or ""),
+            str(t.get("model") or args.model or ""),
             int(t.get("input_tokens") or 0),
             int(t.get("output_tokens") or 0),
             reported_cost_usd=float(t.get("cost_usd") or 0.0),
