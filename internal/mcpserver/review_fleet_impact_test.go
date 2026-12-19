@@ -326,10 +326,10 @@ func TestHandleReviewContext_FleetImpactCapsAndPriority(t *testing.T) {
 	// Consumer calls every one of those 6 Sig/Rem symbols plus 5 callers each (> 25 hits total).
 	repoConsumer := filepath.Join(tmp, "consumer")
 	var b strings.Builder
-	b.WriteString("package consumer\n\n")
+	b.WriteString("package consumer\n\nimport \"example.com/provider\"\n\n")
 	for _, sym := range []string{"RemOne", "SigOne", "SigTwo", "SigThree", "SigFour", "SigFive"} {
 		for j := 0; j < 5; j++ {
-			fmt.Fprintf(&b, "func Call_%s_%d() { %s() }\n", sym, j, sym)
+			fmt.Fprintf(&b, "func Call_%s_%d() { provider.%s() }\n", sym, j, sym)
 		}
 	}
 	fleetWriteFile(t, repoConsumer, "many.go", b.String())

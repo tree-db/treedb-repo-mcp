@@ -3,9 +3,9 @@ package mcpserver
 import (
 	"context"
 	"errors"
+	"path"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/buger/jsonparser"
@@ -199,11 +199,13 @@ func computeFleetImpact(
 	defer cancel()
 
 	type siblingResult struct {
+		idx       int
 		hits      []FleetCallerHit
 		note      string
 		truncated bool
 	}
 	results := make([]siblingResult, len(siblings))
+	completed := make([]bool, len(siblings))
 
 	workers := len(siblings)
 	if workers > maxFleetImpactWorkers {
@@ -214,27 +216,28 @@ func computeFleetImpact(
 		work <- i
 	}
 	close(work)
+	doneCh := make(chan siblingResult, len(siblings))
 
-	var wg sync.WaitGroup
-	wg.Add(workers)
 	for w := 0; w < workers; w++ {
 		go func() {
-			defer wg.Done()
 			for idx := range work {
 				t := siblings[idx]
+				sr := siblingResult{idx: idx}
 				if qCtx.Err() != nil {
-					results[idx].note = fleetSkipNote(t.Name, qCtx.Err())
+					sr.note = fleetSkipNote(t.Name, qCtx.Err())
+					doneCh <- sr
 					continue
 				}
 				if t.Engine == nil || t.Engine.Store() == nil {
-					results[idx].note = "skipped " + t.Name + ": unavailable"
+					sr.note = "skipped " + t.Name + ": unavailable"
+					doneCh <- sr
 					continue
 				}
 				if t.Engine.Store().RepoEdges == nil {
-					results[idx].note = "skipped " + t.Name + ": call graph unavailable"
+					sr.note = "skipped " + t.Name + ": call graph unavailable"
+					doneCh <- sr
 					continue
 				}
-				var sr siblingResult
 				for _, sym := range symbols {
 					if qCtx.Err() != nil {
 						sr.note = fleetSkipNote(t.Name, qCtx.Err())
@@ -250,6 +253,9 @@ func computeFleetImpact(
 						break
 					}
 					for _, edge := range resp.Callers {
+						if !fleetEdgeMatchesProvider(edge.CalleeQualifiedName, selfNorm, sym) {
+							continue
+						}
 						caller := edge.CallerName
 						if caller == "" {
 							caller = edge.CallerQualifiedName
@@ -267,11 +273,30 @@ func computeFleetImpact(
 						sr.truncated = true
 					}
 				}
-				results[idx] = sr
+				doneCh <- sr
 			}
 		}()
 	}
-	wg.Wait()
+
+	remaining := len(siblings)
+	timedOut := false
+	for remaining > 0 && !timedOut {
+		select {
+		case sr := <-doneCh:
+			results[sr.idx] = sr
+			completed[sr.idx] = true
+			remaining--
+		case <-qCtx.Done():
+			timedOut = true
+		}
+	}
+	if timedOut {
+		for i, t := range siblings {
+			if !completed[i] {
+				results[i].note = fleetSkipNote(t.Name, qCtx.Err())
+			}
+		}
+	}
 
 	symPriority := make(map[string]int, len(symbols))
 	for _, sym := range symbols {
@@ -349,6 +374,37 @@ func computeFleetImpact(
 		Notes:     notes,
 		Truncated: truncated,
 	}
+}
+
+func fleetEdgeMatchesProvider(calleeQual, selfRepo string, sym fleetTargetSymbol) bool {
+	q := strings.TrimSpace(calleeQual)
+	if q == "" {
+		return false
+	}
+	var prefix string
+	if idx := strings.Index(q, "::"); idx > 0 {
+		prefix = q[:idx]
+	} else if idx := strings.IndexByte(q, '.'); idx > 0 {
+		prefix = q[:idx]
+	} else {
+		// Reject bare unqualified name collisions (e.g. local Close()).
+		return false
+	}
+	prefix = strings.ToLower(strings.TrimSpace(prefix))
+	if prefix == "" {
+		return false
+	}
+	if dir := path.Base(path.Dir(strings.TrimPrefix(sym.path, "./"))); dir != "" && dir != "." && dir != "/" {
+		if strings.EqualFold(prefix, dir) {
+			return true
+		}
+	}
+	if repoBase := path.Base(strings.TrimSpace(selfRepo)); repoBase != "" && repoBase != "." && repoBase != "/" {
+		if strings.EqualFold(prefix, repoBase) {
+			return true
+		}
+	}
+	return false
 }
 
 func fleetSkipNote(repo string, err error) string {
