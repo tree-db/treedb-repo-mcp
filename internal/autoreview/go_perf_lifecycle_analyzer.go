@@ -1069,16 +1069,26 @@ func (lc *lifecycleChecker) walkStmts(
 		stmtLine := lc.span.fset.Position(stmt.Pos()).Line
 		switch s := stmt.(type) {
 		case *ast.DeferStmt:
+			// Inspect synchronously evaluated function/receiver and arguments
+			// against the incoming state before applying deferred-release handling.
+			if s.Call != nil {
+				lc.checkExprsInStmt(s.Call.Fun, curLocked, curCapped)
+				for _, arg := range s.Call.Args {
+					lc.checkExprsInStmt(arg, curLocked, curCapped)
+				}
+			}
 			// Defer protects subsequent returns from leak reports, while keeping
 			// mutexes locked until function exit for blocking-op checks.
 			if key, relKind, ok := matchReleaseCall(s.Call); ok {
 				if acq, exists := curHeld[key]; exists && acq.releaseKind == relKind {
 					delete(curHeld, key)
 				}
-			} else if fl, ok := s.Call.Fun.(*ast.FuncLit); ok && fl.Body != nil {
-				for key, relKind := range lc.deferredClosureReleases(fl, curHeld) {
-					if acq, exists := curHeld[key]; exists && acq.releaseKind == relKind {
-						delete(curHeld, key)
+			} else if s.Call != nil {
+				if fl, ok := s.Call.Fun.(*ast.FuncLit); ok && fl.Body != nil {
+					for key, relKind := range lc.deferredClosureReleases(fl, curHeld) {
+						if acq, exists := curHeld[key]; exists && acq.releaseKind == relKind {
+							delete(curHeld, key)
+						}
 					}
 				}
 			}
@@ -1160,8 +1170,7 @@ func (lc *lifecycleChecker) walkStmts(
 			lastAssignAcq = nil
 
 		case *ast.DeclStmt:
-			lc.checkDeclStmt(s, curLocked, curCapped, saveShadow)
-			lastAssignAcq = nil
+			lastAssignAcq = lc.checkDeclStmt(s, curHeld, curLocked, curCapped, saveShadow)
 
 		case *ast.SendStmt:
 			if len(curLocked) > 0 {
@@ -1268,8 +1277,11 @@ func (lc *lifecycleChecker) walkStmts(
 						continue
 					}
 					sawClause = true
-					if cc.Comm != nil && !hasDefault && len(curLocked) > 0 {
-						lc.checkSelectCommBlocking(cc.Comm, curLocked)
+					if cc.Comm != nil {
+						lc.checkSelectCommOperands(cc.Comm, curLocked, curCapped)
+						if !hasDefault && len(curLocked) > 0 {
+							lc.checkSelectCommBlocking(cc.Comm, curLocked)
+						}
 					}
 					cHeld, cLocked, cCapped, cExits := lc.walkBlock(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, curCapped)
 					if !cExits {
@@ -1544,6 +1556,31 @@ func (lc *lifecycleChecker) checkExprsInStmt(node ast.Node, locked map[string]*r
 	lc.checkAllocsInNode(node, capped)
 }
 
+func (lc *lifecycleChecker) checkSelectCommOperands(comm ast.Stmt, locked map[string]*resourceAcquire, capped map[string]bool) {
+	if lc.quiet || comm == nil {
+		return
+	}
+	switch c := comm.(type) {
+	case *ast.SendStmt:
+		lc.checkExprsInStmt(c.Chan, locked, capped)
+		lc.checkExprsInStmt(c.Value, locked, capped)
+	case *ast.ExprStmt:
+		if ue, ok := unwrapParens(c.X).(*ast.UnaryExpr); ok && ue.Op == token.ARROW {
+			lc.checkExprsInStmt(ue.X, locked, capped)
+		} else {
+			lc.checkExprsInStmt(c.X, locked, capped)
+		}
+	case *ast.AssignStmt:
+		for _, rhs := range c.Rhs {
+			if ue, ok := unwrapParens(rhs).(*ast.UnaryExpr); ok && ue.Op == token.ARROW {
+				lc.checkExprsInStmt(ue.X, locked, capped)
+			} else {
+				lc.checkExprsInStmt(rhs, locked, capped)
+			}
+		}
+	}
+}
+
 func (lc *lifecycleChecker) checkSelectCommBlocking(comm ast.Stmt, locked map[string]*resourceAcquire) {
 	line := lc.span.fset.Position(comm.Pos()).Line
 	switch c := comm.(type) {
@@ -1761,7 +1798,33 @@ func (lc *lifecycleChecker) matchAssignAcquire(as *ast.AssignStmt, line int) (*r
 	if as == nil || len(as.Lhs) == 0 || len(as.Rhs) != 1 {
 		return nil, false
 	}
-	ce, ok := as.Rhs[0].(*ast.CallExpr)
+	resIdent, ok := as.Lhs[0].(*ast.Ident)
+	if !ok {
+		return nil, false
+	}
+	var errIdent *ast.Ident
+	if len(as.Lhs) >= 2 {
+		errIdent, _ = as.Lhs[1].(*ast.Ident)
+	}
+	return lc.matchAcquireCall(len(as.Lhs), resIdent, errIdent, as.Rhs[0], line)
+}
+
+func (lc *lifecycleChecker) matchValueSpecAcquire(vs *ast.ValueSpec, line int) (*resourceAcquire, bool) {
+	if vs == nil || len(vs.Names) == 0 || len(vs.Values) != 1 {
+		return nil, false
+	}
+	var errIdent *ast.Ident
+	if len(vs.Names) >= 2 {
+		errIdent = vs.Names[1]
+	}
+	return lc.matchAcquireCall(len(vs.Names), vs.Names[0], errIdent, vs.Values[0], line)
+}
+
+func (lc *lifecycleChecker) matchAcquireCall(lhsCount int, resIdent, errIdent *ast.Ident, rhs ast.Expr, line int) (*resourceAcquire, bool) {
+	if lhsCount == 0 || resIdent == nil || resIdent.Name == "" {
+		return nil, false
+	}
+	ce, ok := rhs.(*ast.CallExpr)
 	if !ok {
 		return nil, false
 	}
@@ -1780,13 +1843,9 @@ func (lc *lifecycleChecker) matchAssignAcquire(as *ast.AssignStmt, line int) (*r
 	default:
 		return nil, false
 	}
-	resIdent, ok := as.Lhs[0].(*ast.Ident)
-	if !ok || resIdent.Name == "" {
-		return nil, false
-	}
 	// Distinguish error-only receiver-owned Acquire calls (e.g. sem.Acquire(ctx, 1))
 	// from resource-returning Acquire calls (e.g. conn, err := pool.Acquire(ctx)).
-	if acqKind == "Acquire" && len(as.Lhs) == 1 &&
+	if acqKind == "Acquire" && lhsCount == 1 &&
 		(resIdent.Name == "_" || isErrorVarName(resIdent.Name) || (len(ce.Args) == 2 && isCtxExpr(ce.Args[0]))) {
 		var errVar string
 		if resIdent.Name != "_" {
@@ -1804,10 +1863,8 @@ func (lc *lifecycleChecker) matchAssignAcquire(as *ast.AssignStmt, line int) (*r
 		return nil, false
 	}
 	var errVar string
-	if len(as.Lhs) >= 2 {
-		if ei, ok := as.Lhs[1].(*ast.Ident); ok && ei.Name != "_" {
-			errVar = ei.Name
-		}
+	if errIdent != nil && errIdent.Name != "_" {
+		errVar = errIdent.Name
 	}
 	return &resourceAcquire{
 		key:         resIdent.Name,
@@ -2080,16 +2137,18 @@ func isIntegerSizeType(expr ast.Expr) bool {
 	return false
 }
 
-func (lc *lifecycleChecker) checkDeclStmt(ds *ast.DeclStmt, locked map[string]*resourceAcquire, capped map[string]bool, saveShadow func(string)) {
+func (lc *lifecycleChecker) checkDeclStmt(ds *ast.DeclStmt, held, locked map[string]*resourceAcquire, capped map[string]bool, saveShadow func(string)) *resourceAcquire {
 	if lc.quiet {
-		return
+		return nil
 	}
 	gd, ok := ds.Decl.(*ast.GenDecl)
 	if !ok || gd.Tok != token.VAR {
 		lc.checkExprsInStmt(ds, locked, capped)
-		return
+		return nil
 	}
+	var lastAcq *resourceAcquire
 	for _, spec := range gd.Specs {
+		lastAcq = nil
 		vs, ok := spec.(*ast.ValueSpec)
 		if !ok {
 			lc.checkExprsInStmt(spec, locked, capped)
@@ -2130,7 +2189,13 @@ func (lc *lifecycleChecker) checkDeclStmt(ds *ast.DeclStmt, locked map[string]*r
 				}
 			}
 		}
+		specLine := lc.span.fset.Position(vs.Pos()).Line
+		if acq, ok := lc.matchValueSpecAcquire(vs, specLine); ok {
+			held[acq.key] = acq
+			lastAcq = acq
+		}
 	}
+	return lastAcq
 }
 
 func (lc *lifecycleChecker) evalBindingUpdate(id *ast.Ident, rhs ast.Expr, capped map[string]bool) (bindingUpdate, bool) {

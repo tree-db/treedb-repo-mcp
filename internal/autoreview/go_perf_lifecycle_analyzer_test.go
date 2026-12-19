@@ -1928,3 +1928,225 @@ func PoolAcquireReturnsConnMissingReleaseWarns(ctx context.Context, pool Pool) e
 		t.Errorf("PoolAcquireReturnsConnMissingReleaseWarns: expected 1 resource-leak-early-return on \"conn\", got: %+v", poolLeakDiags)
 	}
 }
+
+func TestGoPerfLifecycleAnalyzer_CodexRound6Findings(t *testing.T) {
+	const src = `package p
+
+import (
+	"context"
+	"os"
+	"sync"
+)
+
+type Closer interface{ Close() error }
+type Sem interface {
+	Acquire(ctx context.Context, n int64) error
+	Release(n int64)
+}
+
+func consume[T any](v T) {}
+func getCloser(v int) Closer { return nil }
+func pickCh(v int) chan int { return nil }
+func pickChBytes(b []byte) chan []byte { return nil }
+
+// 1. PRRT_kwDOV7_xSs7GdopA: inspect synchronously evaluated deferred-call args & fun.
+func DeferArgBlockingWhileLockedWarns(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	defer consume(<-ch)
+}
+
+func DeferArgUnboundedAllocWarns(n int) {
+	defer consume(make([]byte, n))
+}
+
+func DeferReceiverBlockingWhileLockedWarns(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	defer getCloser(<-ch).Close()
+}
+
+func DeferCallNotSynchronousSafe(mu *sync.Mutex) {
+	mu.Lock()
+	defer mu.Unlock()
+	defer mu.Lock()
+}
+
+// 2. PRRT_kwDOV7_xSs7GdopD: inspect select communication operands even with default.
+func SelectDefaultSendUnboundedAllocWarns(ch chan []byte, n int) {
+	select {
+	case ch <- make([]byte, n):
+	default:
+	}
+}
+
+func SelectDefaultSendBlockingValueWarns(mu *sync.Mutex, ch, other chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	select {
+	case ch <- <-other:
+	default:
+	}
+}
+
+func SelectDefaultRecvChanArgBlockingWarns(mu *sync.Mutex, other chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	select {
+	case <-pickCh(<-other):
+	default:
+	}
+}
+
+func SelectDefaultAssignRecvChanArgAllocWarns(n int) {
+	select {
+	case v := <-pickChBytes(make([]byte, n)):
+		_ = v
+	default:
+	}
+}
+
+func SelectDefaultSimpleRecvSafe(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	select {
+	case <-ch:
+	default:
+	}
+}
+
+func SelectDefaultSimpleSendSafe(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	select {
+	case ch <- 1:
+	default:
+	}
+}
+
+func SelectNoDefaultSimpleRecvOneBlocking(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	select {
+	case <-ch:
+	}
+}
+
+// 3. PRRT_kwDOV7_xSs7GdopE: record resource acquisitions in var declarations.
+func VarDeclOpenMissingCloseWarns() error {
+	var f, err = os.Open("x")
+	if err != nil {
+		return err
+	}
+	_ = f
+	return nil
+}
+
+func VarDeclOpenDeferCloseSafe() error {
+	var f, err = os.Open("x")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return nil
+}
+
+func VarDeclSemAcquireMissingReleaseWarns(ctx context.Context, sem Sem) error {
+	var err = sem.Acquire(ctx, 1)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func VarDeclSemAcquireDeferReleaseSafe(ctx context.Context, sem Sem) error {
+	var err = sem.Acquire(ctx, 1)
+	if err != nil {
+		return err
+	}
+	defer sem.Release(1)
+	return nil
+}
+`
+	dir := t.TempDir()
+	full := filepath.Join(dir, "codex_r6.go")
+	if err := os.WriteFile(full, []byte(src), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	spans := collectChangedFuncSpans(dir, []string{"codex_r6.go"}, nil, true)
+	diags := analyzeGoResourceLifecycle(spans, nil)
+
+	lineOf := func(substr string) int {
+		t.Helper()
+		for i, ln := range strings.Split(src, "\n") {
+			if strings.Contains(ln, substr) {
+				return i + 1
+			}
+		}
+		t.Fatalf("substring %q not found in fixture", substr)
+		return 0
+	}
+
+	diagsInFunc := func(funcName, nextFuncName string) []StaticDiagnostic {
+		start := lineOf("func " + funcName)
+		end := 1 << 30
+		if nextFuncName != "" {
+			end = lineOf("func " + nextFuncName)
+		}
+		var out []StaticDiagnostic
+		for _, d := range diags {
+			if d.Line >= start && d.Line < end {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+
+	expectRule := func(funcName, nextFuncName, rule string, wantCount int) {
+		t.Helper()
+		got := diagsInFunc(funcName, nextFuncName)
+		count := 0
+		for _, d := range got {
+			if d.Rule == rule {
+				count++
+			}
+		}
+		if count != wantCount || len(got) != wantCount {
+			t.Errorf("%s: want %d %q diagnostic(s) and 0 others, got: %+v", funcName, wantCount, rule, got)
+		}
+	}
+
+	expectNone := func(funcName, nextFuncName string) {
+		t.Helper()
+		if got := diagsInFunc(funcName, nextFuncName); len(got) != 0 {
+			t.Errorf("%s: expected 0 diagnostics, got: %+v", funcName, got)
+		}
+	}
+
+	// 1. Deferred-call synchronous arguments & receiver.
+	expectRule("DeferArgBlockingWhileLockedWarns", "DeferArgUnboundedAllocWarns", "blocking-op-while-locked", 1)
+	expectRule("DeferArgUnboundedAllocWarns", "DeferReceiverBlockingWhileLockedWarns", "unbounded-alloc-from-input", 1)
+	expectRule("DeferReceiverBlockingWhileLockedWarns", "DeferCallNotSynchronousSafe", "blocking-op-while-locked", 1)
+	expectNone("DeferCallNotSynchronousSafe", "SelectDefaultSendUnboundedAllocWarns")
+
+	// 2. Select communication operands even with default.
+	expectRule("SelectDefaultSendUnboundedAllocWarns", "SelectDefaultSendBlockingValueWarns", "unbounded-alloc-from-input", 1)
+	expectRule("SelectDefaultSendBlockingValueWarns", "SelectDefaultRecvChanArgBlockingWarns", "blocking-op-while-locked", 1)
+	expectRule("SelectDefaultRecvChanArgBlockingWarns", "SelectDefaultAssignRecvChanArgAllocWarns", "blocking-op-while-locked", 1)
+	expectRule("SelectDefaultAssignRecvChanArgAllocWarns", "SelectDefaultSimpleRecvSafe", "unbounded-alloc-from-input", 1)
+	expectNone("SelectDefaultSimpleRecvSafe", "SelectDefaultSimpleSendSafe")
+	expectNone("SelectDefaultSimpleSendSafe", "SelectNoDefaultSimpleRecvOneBlocking")
+	expectRule("SelectNoDefaultSimpleRecvOneBlocking", "VarDeclOpenMissingCloseWarns", "blocking-op-while-locked", 1)
+
+	// 3. Variable declaration resource acquisitions.
+	fileLeakDiags := diagsInFunc("VarDeclOpenMissingCloseWarns", "VarDeclOpenDeferCloseSafe")
+	if len(fileLeakDiags) != 1 || fileLeakDiags[0].Rule != "resource-leak-early-return" || !strings.Contains(fileLeakDiags[0].Message, `"f"`) {
+		t.Errorf("VarDeclOpenMissingCloseWarns: expected 1 resource-leak-early-return on \"f\", got: %+v", fileLeakDiags)
+	}
+	expectNone("VarDeclOpenDeferCloseSafe", "VarDeclSemAcquireMissingReleaseWarns")
+	semLeakDiags := diagsInFunc("VarDeclSemAcquireMissingReleaseWarns", "VarDeclSemAcquireDeferReleaseSafe")
+	if len(semLeakDiags) != 1 || semLeakDiags[0].Rule != "resource-leak-early-return" || !strings.Contains(semLeakDiags[0].Message, `"sem"`) {
+		t.Errorf("VarDeclSemAcquireMissingReleaseWarns: expected 1 resource-leak-early-return on \"sem\", got: %+v", semLeakDiags)
+	}
+	expectNone("VarDeclSemAcquireDeferReleaseSafe", "")
+}
