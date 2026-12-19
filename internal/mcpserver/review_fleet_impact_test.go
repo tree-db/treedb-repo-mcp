@@ -766,3 +766,189 @@ func (s *UnrelatedService) Stop() error {
 		}
 	}
 }
+
+func TestFleetImpactTypeAliasesAndExprReceivers(t *testing.T) {
+	tmp := t.TempDir()
+
+	repoProvider := filepath.Join(tmp, "provider")
+	if err := os.MkdirAll(repoProvider, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, repoProvider, "init", "-b", "main")
+	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/provider\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "api.go", `package provider
+
+type Client struct{}
+
+func NewClient() *Client { return &Client{} }
+
+func (c *Client) Close() error { return nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "base")
+	baseSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	fleetWriteFile(t, repoProvider, "api.go", `package provider
+
+import "context"
+
+type Client struct{}
+
+func NewClient() *Client { return &Client{} }
+
+func (c *Client) Close(ctx context.Context) error { return nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "change Close signature")
+	headSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	repoConsumer := filepath.Join(tmp, "consumer")
+	if err := os.MkdirAll(repoConsumer, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetWriteFile(t, repoConsumer, "go.mod", "module example.com/consumer\n\ngo 1.24\n")
+
+	// (a) Type alias receivers: same-file, cross-file, other-provider alias, and cyclic alias.
+	fleetWriteFile(t, repoConsumer, "pkgalias/alias_same.go", `package pkgalias
+
+import (
+	"example.com/other"
+	"example.com/provider"
+)
+
+type Alias = provider.Client
+type OtherAlias = other.Client
+type CycleA = CycleB
+type CycleB = CycleA
+
+func CloseSameAlias(c *Alias) error {
+	return c.Close()
+}
+
+func CloseOtherAlias(c *OtherAlias) error {
+	return c.Close()
+}
+
+func CloseCycleAlias(c *CycleA) error {
+	return c.Close()
+}
+`)
+	fleetWriteFile(t, repoConsumer, "pkgalias/alias_cross.go", `package pkgalias
+
+func CloseCrossAlias(c *Alias) error {
+	return c.Close()
+}
+`)
+
+	// (b) Expression receivers: provider.NewClient().Close(), other.NewClient().Close(),
+	// and unknownHelper().Close() in a file importing provider.
+	fleetWriteFile(t, repoConsumer, "pkgexpr/expr.go", `package pkgexpr
+
+import (
+	"example.com/other"
+	"example.com/provider"
+)
+
+func unknownHelper() interface{ Close() error } { return nil }
+
+func CloseProviderExpr() error {
+	return provider.NewClient().Close()
+}
+
+func CloseOtherExpr() error {
+	return other.NewClient().Close()
+}
+
+func CloseUnknownExpr() error {
+	return unknownHelper().Close()
+}
+`)
+
+	// Unrelated package expression receiver with no provider import must be rejected.
+	fleetWriteFile(t, repoConsumer, "pkgexprother/expr.go", `package pkgexprother
+
+import "example.com/other"
+
+func CloseUnrelatedExpr() error {
+	return other.NewClient().Close()
+}
+`)
+
+	stProvider := fleetOpenAndSync(t, repoProvider)
+	stConsumer := fleetOpenAndSync(t, repoConsumer)
+
+	multiSrv, err := NewMulti([]RepoTarget{
+		{Name: "snissn/provider", Store: stProvider},
+		{Name: "snissn/consumer", Store: stConsumer},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+
+	txt, isErr := callToolJSON(t, multiSrv, "review_context", map[string]any{
+		"repo":     "snissn/provider",
+		"base_ref": baseSHA,
+		"ref":      headSHA,
+	})
+	if isErr {
+		t.Fatalf("review_context failed: %s", txt)
+	}
+
+	var got struct {
+		FleetImpact *FleetImpactSummary `json:"fleet_impact"`
+	}
+	if err := json.Unmarshal([]byte(txt), &got); err != nil {
+		t.Fatalf("unmarshal: %v\nraw=%s", err, txt)
+	}
+	if got.FleetImpact == nil {
+		t.Fatalf("expected fleet_impact, got: %s", txt)
+	}
+
+	byCaller := make(map[string]FleetCallerHit, len(got.FleetImpact.Hits))
+	for _, h := range got.FleetImpact.Hits {
+		byCaller[h.Path+":"+h.CallerName] = h
+	}
+
+	// Same-file and cross-file provider type alias callers must be verified.
+	for _, verified := range []string{
+		"pkgalias/alias_same.go:CloseSameAlias",
+		"pkgalias/alias_cross.go:CloseCrossAlias",
+		"pkgexpr/expr.go:CloseProviderExpr",
+	} {
+		h, ok := byCaller[verified]
+		if !ok {
+			t.Fatalf("missing expected verified caller %s; got hits=%+v", verified, got.FleetImpact.Hits)
+		}
+		if h.UnresolvedReceiver {
+			t.Fatalf("expected %s to be verified (unresolved_receiver=false), got %+v", verified, h)
+		}
+		if h.TargetSymbol != "Client.Close" || !h.TargetSigChanged {
+			t.Fatalf("unexpected metadata for %s: %+v", verified, h)
+		}
+	}
+
+	// Cyclic alias and unknown expression receiver in a file importing provider must be retained as unresolved.
+	for _, unresolved := range []string{
+		"pkgalias/alias_same.go:CloseCycleAlias",
+		"pkgexpr/expr.go:CloseUnknownExpr",
+	} {
+		h, ok := byCaller[unresolved]
+		if !ok {
+			t.Fatalf("missing expected unresolved caller %s; got hits=%+v", unresolved, got.FleetImpact.Hits)
+		}
+		if !h.UnresolvedReceiver {
+			t.Fatalf("expected %s to have unresolved_receiver=true, got %+v", unresolved, h)
+		}
+	}
+
+	// Other-provider alias and other-provider expression receivers must be rejected.
+	for _, forbidden := range []string{
+		"pkgalias/alias_same.go:CloseOtherAlias",
+		"pkgexpr/expr.go:CloseOtherExpr",
+		"pkgexprother/expr.go:CloseUnrelatedExpr",
+	} {
+		if h, ok := byCaller[forbidden]; ok {
+			t.Fatalf("unexpected caller %s leaked into fleet_impact hits: %+v", forbidden, h)
+		}
+	}
+}
