@@ -2500,3 +2500,48 @@ func TestRound4QuickWinRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestChangedFileLinesFromDiffAndPrimaryLanguage(t *testing.T) {
+	diffText := strings.Join([]string{
+		"diff --git a/README.md b/README.md",
+		"--- a/README.md",
+		"+++ b/README.md",
+		"@@ -1,2 +1,4 @@",
+		" keep",
+		"+line1",
+		"+line2",
+		"+line3",
+		"diff --git a/internal/app/foo.go b/internal/app/foo.go",
+		"--- a/internal/app/foo.go",
+		"+++ b/internal/app/foo.go",
+		"@@ -1,10 +1,11 @@",
+		" ctx1",
+		" ctx2",
+		"+one",
+		"diff --git a/engine/core.cpp b/engine/core.cpp",
+		"--- a/engine/core.cpp",
+		"+++ b/engine/core.cpp",
+		"@@ -1,2 +1,5 @@",
+		"+a",
+		"+b",
+		"+c",
+		"+d",
+	}, "\n")
+	lines := changedFileLinesFromDiff(diffText, nil)
+	if got := DetectPrimaryPRLanguage(lines); got != "cpp" {
+		t.Fatalf("DetectPrimaryPRLanguage = %q, want cpp (lines=%+v)", got, lines)
+	}
+	notice := resolveDeveloperPreviewNotice(PostRequest{PrimaryLanguage: DetectPrimaryPRLanguage(lines)})
+	if notice == "" {
+		t.Fatal("expected non-empty Developer Preview notice for cpp PR")
+	}
+
+	// Fallback to hunks when diff text was truncated/omitted.
+	fallback := changedFileLinesFromDiff("", map[string][]DiffHunk{
+		"scripts/tool.py": {{NewStart: 1, NewCount: 12}},
+		"internal/a.go":   {{NewStart: 1, NewCount: 2}},
+	})
+	if got := DetectPrimaryPRLanguage(fallback); got != "python" {
+		t.Fatalf("DetectPrimaryPRLanguage(fallback) = %q, want python (lines=%+v)", got, fallback)
+	}
+}
