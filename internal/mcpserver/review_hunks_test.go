@@ -71,3 +71,26 @@ func TestBuildReviewHunkWindows_SplitsLongHunkIntoConsecutiveWindows(t *testing.
 		t.Fatalf("wins[2] = %+v, want 241..263", wins[2])
 	}
 }
+
+func TestBuildReviewHunkWindows_OverlapTrimDoesNotSkipLines(t *testing.T) {
+	files := []search.ChangedFileSummary{
+		{
+			Path:   "pkg/overlap.go",
+			Status: "M",
+			Hunks: []search.DiffHunkRange{
+				{StartLine: 1, EndLine: 115},
+				{StartLine: 120, EndLine: 300},
+			},
+		},
+	}
+	wins := buildReviewHunkWindows(files)
+	if len(wins) != 3 {
+		t.Fatalf("expected 3 contiguous windows, got %d: %+v", len(wins), wins)
+	}
+	want := [][2]int{{1, 120}, {121, 240}, {241, 305}}
+	for i, w := range want {
+		if wins[i].StartLine != w[0] || wins[i].EndLine != w[1] {
+			t.Fatalf("window[%d] = %d-%d, want %d-%d", i, wins[i].StartLine, wins[i].EndLine, w[0], w[1])
+		}
+	}
+}
