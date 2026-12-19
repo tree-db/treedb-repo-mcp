@@ -103,6 +103,18 @@ export function isOversizedLineError(text: string): boolean {
   return OVERSIZED_LINE_ERROR_RE.test(text);
 }
 
+const BATCH_ONLY_SINGLE_MODES = ["outline", "include_image", "start_page", "end_page"];
+
+function suggestedRangeKey(typoKey: string): string {
+  const lower = typoKey.toLowerCase();
+  if (lower.includes("start") || lower.startsWith("from")) return "start_line";
+  return "end_line";
+}
+
+function findBatchOnlySingleMode(obj: Row): string | undefined {
+  return BATCH_ONLY_SINGLE_MODES.find((name) => obj[name] !== undefined);
+}
+
 function findLineRangeTypoKey(obj: Row): string | undefined {
   for (const key of Object.keys(obj)) {
     if (key !== "start_line" && key !== "end_line" && LINE_RANGE_TYPO_KEY.test(key)) {
@@ -161,11 +173,23 @@ export class ReviewCoverage {
       return { kind: "passthrough" };
     }
     if (typeof ref !== "string" || !FULL_SHA.test(ref)) return { kind: "passthrough" };
-    if (input.repos !== undefined || INCOMPATIBLE_MODES.some((name) => input[name] !== undefined)) {
+    if (input.repos !== undefined) {
+      return { kind: "passthrough" };
+    }
+    const batch = input.paths !== undefined;
+    if (boundRanges && batch) {
+      const topBatchMode = findBatchOnlySingleMode(input);
+      if (topBatchMode) {
+        return {
+          kind: "block",
+          reason: `Invalid get_file_context batch: "${topBatchMode}" is only supported with single-path "path", not batch "paths" (omit "${topBatchMode}" and pass start_line and end_line on each paths item, e.g. ${RANGE_EXAMPLE}).`,
+        };
+      }
+    }
+    if (INCOMPATIBLE_MODES.some((name) => input[name] !== undefined)) {
       return { kind: "passthrough" };
     }
 
-    const batch = input.paths !== undefined;
     const rawPaths = batch ? input.paths : [input];
     if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > MAX_PATHS_PER_READ) {
       return { kind: "passthrough" };
@@ -175,9 +199,21 @@ export class ReviewCoverage {
     // inputs, never partly rewrite a mixed batch, and never default max_bytes on
     // non-canonical or document paths.
     const items: Row[] = [];
-    for (const raw of rawPaths) {
-      const item = record(raw);
-      if (!item || INCOMPATIBLE_MODES.some((name) => item[name] !== undefined)) {
+    for (let index = 0; index < rawPaths.length; index++) {
+      const item = record(rawPaths[index]);
+      if (!item) {
+        return { kind: "passthrough" };
+      }
+      if (boundRanges && batch) {
+        const itemBatchMode = findBatchOnlySingleMode(item);
+        if (itemBatchMode) {
+          return {
+            kind: "block",
+            reason: `Invalid get_file_context batch at path index ${index}: "${itemBatchMode}" is only supported with single-path "path", not batch "paths" (omit "${itemBatchMode}" and pass start_line and end_line on each paths item, e.g. ${RANGE_EXAMPLE}).`,
+          };
+        }
+      }
+      if (INCOMPATIBLE_MODES.some((name) => item[name] !== undefined)) {
         return { kind: "passthrough" };
       }
       if (typeof item.path !== "string" || !isEligibleTextPath(item.path)) {
@@ -239,14 +275,16 @@ export class ReviewCoverage {
       }
 
       paths = [];
+      const rangeErrors: Array<{ index: number; detail: string }> = [];
       for (let index = 0; index < items.length; index++) {
         const item = items[index]!;
         const typoKey = findLineRangeTypoKey(item);
         if (typoKey) {
-          return {
-            kind: "block",
-            reason: `Invalid get_file_context range at path index ${index}: unexpected "${typoKey}" (use start_line and end_line, e.g. ${RANGE_EXAMPLE}).`,
-          };
+          rangeErrors.push({
+            index,
+            detail: `unexpected "${typoKey}" — rename to "${suggestedRangeKey(typoKey)}"`,
+          });
+          continue;
         }
         const parsed = textRange(item);
         if (!parsed) {
@@ -256,12 +294,24 @@ export class ReviewCoverage {
               : item.start_line === undefined && item.end_line !== undefined
                 ? "missing start_line"
                 : "require 1-based integer start_line <= end_line";
-          return {
-            kind: "block",
-            reason: `Invalid get_file_context range at path index ${index}: ${detail} (use ${RANGE_EXAMPLE}).`,
-          };
+          rangeErrors.push({ index, detail });
+          continue;
         }
         paths.push(parsed);
+      }
+      if (rangeErrors.length === 1) {
+        const err = rangeErrors[0]!;
+        return {
+          kind: "block",
+          reason: `Invalid get_file_context range at path index ${err.index}: ${err.detail} (use start_line and end_line, e.g. ${RANGE_EXAMPLE}).`,
+        };
+      }
+      if (rangeErrors.length > 1) {
+        const summary = rangeErrors.map((err) => `index ${err.index} (${err.detail})`).join("; ");
+        return {
+          kind: "block",
+          reason: `Invalid get_file_context range at ${rangeErrors.length} paths items: ${summary} (use start_line and end_line, e.g. ${RANGE_EXAMPLE}).`,
+        };
       }
 
       if (rawMaxBytes === undefined) {

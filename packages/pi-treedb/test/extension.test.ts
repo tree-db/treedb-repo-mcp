@@ -4252,3 +4252,38 @@ test("issue #569: valid continuation pages, auto-repo confirmation vs auto-pinne
   const afterOverflow = await hOverflow.callRead({ path: "pkg/many.go", start_line: 1, end_line: 5 });
   assert.deepEqual([afterOverflow.input.start_line, afterOverflow.input.end_line], [1, 5], "overflow must clear interval metadata");
 });
+
+test("phase C: batch paths validation reports all bad indices with rename hints and blocks outline on paths", async (t) => {
+  const h = boundedReviewHarness(t);
+
+  // 1. Multiple batch items with end_line_end -> single block reporting ALL bad indices and rename hint.
+  const multiTypo = await h.call({
+    paths: [
+      { path: "pkg/a.go", start_line: 1, end_line_end: 40 },
+      { path: "pkg/b.go", start_line: 10, end_line: 50 },
+      { path: "pkg/c.go", start_line: 20, end_line_end: 80 },
+    ],
+  });
+  assert.equal(multiTypo.toolCallResult?.block, true);
+  assert.match(multiTypo.toolCallResult?.reason ?? "", /2 paths items/i);
+  assert.match(multiTypo.toolCallResult?.reason ?? "", /index 0.*end_line_end.*rename to "end_line"/i);
+  assert.match(multiTypo.toolCallResult?.reason ?? "", /index 2.*end_line_end.*rename to "end_line"/i);
+
+  // 2. Top-level outline combined with batch paths -> blocked locally with actionable guidance.
+  const topOutline = await h.call({
+    outline: true,
+    paths: [{ path: "pkg/a.go", start_line: 1, end_line: 40 }],
+  });
+  assert.equal(topOutline.toolCallResult?.block, true);
+  assert.match(topOutline.toolCallResult?.reason ?? "", /"outline".*only supported with single-path/i);
+
+  // 3. Per-item outline inside batch paths -> blocked locally with path index.
+  const itemOutline = await h.call({
+    paths: [
+      { path: "pkg/a.go", start_line: 1, end_line: 40 },
+      { path: "pkg/b.go", outline: true },
+    ],
+  });
+  assert.equal(itemOutline.toolCallResult?.block, true);
+  assert.match(itemOutline.toolCallResult?.reason ?? "", /path index 1.*"outline"/i);
+});
