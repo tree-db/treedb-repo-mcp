@@ -569,14 +569,12 @@ func fetchRemoteRangeFromGitHubRelease(ctx context.Context, spec string, opts Fe
 	if fellBack {
 		target = resolvedTarget
 	}
-	manifestURL := rel.assetURL(ManifestFileName, token)
-	if manifestURL == "" {
-		return FetchRemoteRangeResult{}, fmt.Errorf("%w: %s@%s missing %s", ErrPackNotFound, target.Repo, target.Tag, ManifestFileName)
-	}
-	manifestRaw, _, _, err := fetchManifestAsset(ctx, client, apiBase, manifestURL, token, "")
+	discovered, err := discoverReleaseManifest(ctx, client, apiBase, target, rel, token, "")
 	if err != nil {
 		return FetchRemoteRangeResult{}, err
 	}
+	rel = discovered.release
+	manifestRaw := discovered.raw
 	m, err := parseAndValidateFetchedManifest(manifestRaw)
 	if err != nil {
 		return FetchRemoteRangeResult{}, err

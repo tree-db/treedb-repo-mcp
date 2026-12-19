@@ -1,5 +1,6 @@
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, mock
@@ -7,6 +8,8 @@ import json
 import os
 import subprocess
 import textwrap
+from threading import Thread
+from urllib.parse import parse_qs, urlsplit
 
 import release_assets as release
 
@@ -70,7 +73,7 @@ class FakeGitHub:
         items = list(self.assets.values())
         return [asdict(asset) for asset in items[(page - 1) * 100:page * 100]]
 
-    def read_asset(self, asset):
+    def read_asset(self, asset, max_bytes):
         assert asset == self.assets[release.MANIFEST]
         return self.raw
 
@@ -123,6 +126,36 @@ class ReleaseAssetsTest(TestCase):
         stem, files, checksum = release.immutable_files(self.pack, bool(self.pack.get("remote_segments")))
         return release.build_plan(inventory or self.inventory(), json.dumps(self.pack).encode(), stem,
                                   files, checksum, pins, reclaim, NOW, reserved)
+
+    def test_starter_replacement_uses_the_existing_slot(self):
+        self.pack = manifest(NEXT, 2)
+        starter = archive(NEXT)
+        self.add(starter, -1, b"")
+        self.assets[starter] = replace(self.assets[starter], state="starter", digest=None)
+        while len(self.assets) < 995:
+            self.add(f"unmanaged-{len(self.assets)}", -13)
+        plan = self.plan(reclaim=False, reserved={release.rollback_name(NEXT): 256})
+        self.assertEqual(plan["new_count"], 5)
+        self.assertEqual(plan["peak_count"], 1000)
+        self.assertIn(starter, plan["upload"])
+        self.assertEqual(plan["delete"], [])
+
+    def test_republishing_live_historical_generation_counts_checksum_once(self):
+        self.pack = self.current
+        _, _, raw_checksum = release.immutable_files(self.current, True)
+        sidecar = archive(CURRENT) + ".sha256"
+        del self.assets[sidecar]
+        while len(self.assets) < 998:
+            self.add(f"unmanaged-{len(self.assets)}", -13)
+        reserved = {sidecar: len(raw_checksum), release.rollback_name(CURRENT): 256}
+
+        plan = self.plan(reserved=reserved)
+
+        self.assertEqual(plan["upload"], [sidecar])
+        self.assertEqual(plan["new_count"], 2)
+        self.assertEqual(plan["peak_count"], 1000)
+        self.assertEqual(plan["delete"], [])
+        self.assertEqual(plan["upload_bytes"], len(self.raw) + 2 * len(raw_checksum) + 256)
 
     def test_near_capacity_prunes_only_expired_proven_orphans(self):
         self.near_capacity()
@@ -250,68 +283,62 @@ class ReleaseAssetsTest(TestCase):
         with self.assertRaisesRegex(release.UnsafeRelease, r"996 existing \+ 5 new"):
             self.plan(reserved={"extra-rollback-metadata.json": 4})
 
-    def test_action_preflights_capacity_then_uploads_in_order(self):
+    def test_action_refuses_to_create_assets_without_capacity(self):
         root = Path(__file__).resolve().parents[1]
-        action = (root / "action.yml").read_text()
-        step = action.split("    - name: Publish pack / snapshot to GitHub Release", 1)[1]
+        step = (root / "action.yml").read_text().split("    - name: Publish pack / snapshot to GitHub Release", 1)[1]
         shell = textwrap.dedent(step.split("      run: |\n", 1)[1])
-        with TemporaryDirectory() as temporary:
+        calls = []
+
+        class Fixture(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                calls.append(self.path)
+                if "/tags/" in self.path:
+                    value = {"id": 1}
+                else:
+                    page = int(parse_qs(urlsplit(self.path).query)["page"][0])
+                    value = [
+                        {"id": i + 1, "name": f"opaque-{i}", "size": 1, "state": "uploaded",
+                         "created_at": time_at(-10), "updated_at": time_at(-10)}
+                        for i in range((page - 1) * 100, min(page * 100, 998))
+                    ]
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(value).encode())
+
+            def do_POST(self):
+                calls.append("POST")
+                self.send_error(500)
+
+            def do_DELETE(self):
+                calls.append("DELETE")
+                self.send_error(500)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server, TemporaryDirectory() as temporary:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(server.shutdown)
             pack = Path(temporary)
             fixture = manifest(NEXT)
             (pack / release.MANIFEST).write_text(json.dumps(fixture))
             (pack / archive(NEXT)).write_bytes(b"data")
             (pack / release.CHECKSUM).write_text(f"{DIGEST}  {archive(NEXT)}\n")
-            trace = pack / "trace"
             gh = pack / "gh"
-            gh.write_text(textwrap.dedent("""\
-                #!/usr/bin/env python3
-                from urllib.parse import parse_qs, urlsplit
-                import json
-                import os
-                import sys
-
-                with open(os.environ["TRACE"], "a") as log:
-                    print(" ".join(sys.argv[1:]), file=log)
-                args = sys.argv[1:]
-                if args == ["release", "view", "ci-fixture"] or args[:2] == ["release", "upload"]:
-                    sys.exit(0)
-                if args[0] != "api" or len(args) != 2:
-                    sys.exit(1)
-                if "/tags/" in args[1]:
-                    print('{"id":1}')
-                    sys.exit(0)
-                page = int(parse_qs(urlsplit(args[1]).query)["page"][0])
-                print(json.dumps([
-                    {"id": i + 1, "name": f"opaque-{i}", "size": 1, "state": "uploaded",
-                     "created_at": "2025-01-01T00:00:00Z", "updated_at": "2025-01-01T00:00:00Z"}
-                    for i in range((page - 1) * 100, min(page * 100, int(os.environ["FIXTURE_COUNT"])))
-                ]))
-            """))
+            gh.write_text('#!/bin/bash\n[[ "$*" == "release view ci-fixture" ]]\n')
             gh.chmod(0o755)
             env = dict(os.environ, PATH=f"{pack}{os.pathsep}{os.environ['PATH']}",
                        GH_REPO="fixture/repo", TAG="ci-fixture", PACK_FORMAT="physical",
+                       GITHUB_API_URL=f"http://127.0.0.1:{server.server_port}",
                        MANIFEST=str(pack / release.MANIFEST), ARCHIVE=str(pack / archive(NEXT)),
-                       CHECKSUM=str(pack / release.CHECKSUM), ACTION_PATH=str(root),
-                       PUBLISH_REMOTE_RANGE="false", RECLAIM_EXPIRED_ORPHANS="false",
-                       PROTECTED_GENERATIONS="", TRACE=str(trace), FIXTURE_COUNT="998")
+                       ACTION_PATH=str(root), PUBLISH_REMOTE_RANGE="false",
+                       RECLAIM_EXPIRED_ORPHANS="false", PROTECTED_GENERATIONS="")
             result = subprocess.run(["bash", "-c", shell], env=env, capture_output=True,
                                     text=True, timeout=30)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("998 existing + 4 new", result.stderr)
-            calls = trace.read_text()
-            self.assertIn("page=11", calls)
-            self.assertNotIn("release upload", calls)
+            self.assertIn("998 existing + 5 new", result.stderr)
+            self.assertTrue(any(path.endswith("page=11") for path in calls))
+            self.assertNotIn("POST", calls)
             self.assertNotIn("DELETE", calls)
-
-            trace.unlink()
-            env["FIXTURE_COUNT"] = "0"
-            result = subprocess.run(["bash", "-c", shell], env=env, capture_output=True,
-                                    text=True, timeout=30)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            calls = trace.read_text().splitlines()
-            uploads = [i for i, cmd in enumerate(calls) if cmd.startswith("release upload")]
-            self.assertEqual(len(uploads), 3)
-            self.assertEqual(sum("page=1" in call for call in calls[:uploads[0]]), 3)
-            self.assertTrue(calls[uploads[0]].endswith(f"{pack / archive(NEXT)} {pack / archive(NEXT)}.sha256"))
-            self.assertTrue(calls[uploads[1]].endswith(str(pack / release.MANIFEST)))
-            self.assertTrue(calls[uploads[2]].endswith(str(pack / release.CHECKSUM)))

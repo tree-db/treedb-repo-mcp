@@ -282,12 +282,13 @@ func TestDogfoodWorkflowContract(t *testing.T) {
 }
 
 type nonClobberingMockRelease struct {
-	mu       sync.RWMutex
-	assets   map[string][]byte // filename -> bytes (retains old .tar.zst alongside new .tar.zst)
-	etag     string
-	srv      *httptest.Server
-	repoSlug string
-	tag      string
+	mu                  sync.RWMutex
+	assets              map[string][]byte // filename -> bytes (retains old .tar.zst alongside new .tar.zst)
+	etag                string
+	missingManifestSeen chan struct{}
+	srv                 *httptest.Server
+	repoSlug            string
+	tag                 string
 }
 
 func newNonClobberingMockRelease(t *testing.T, repoSlug, tag string) *nonClobberingMockRelease {
@@ -341,6 +342,12 @@ func (m *nonClobberingMockRelease) handle(w http.ResponseWriter, r *http.Request
 				"name":                 name,
 				"browser_download_url": m.srv.URL + "/dl/" + name,
 			})
+		}
+		if _, found := m.assets[releasepack.ManifestFileName]; !found && m.missingManifestSeen != nil {
+			select {
+			case m.missingManifestSeen <- struct{}{}:
+			default:
+			}
 		}
 		m.mu.RUnlock()
 		w.Header().Set("Content-Type", "application/json")
@@ -581,8 +588,46 @@ func BetaWidgetV2(x int) int {
 		t.Fatalf("remove repoDir: %v", err)
 	}
 
-	// 6. Non-clobbering release update: both old and new .tar.zst remain live while manifest flips.
+	// 6. The release briefly has no public manifest during replacement.
+	// An already open store continues to serve the pinned snapshot and a cold
+	// reader waits for fresh discovery without reading the old generation.
+	gapSeen := make(chan struct{}, 1)
+	ghMock.mu.Lock()
+	delete(ghMock.assets, releasepack.ManifestFileName)
+	ghMock.assets["treedb-index-rollback-fixture.json"] = []byte("{}")
+	ghMock.missingManifestSeen = gapSeen
+	ghMock.mu.Unlock()
+
+	if got := callTool(7, "find_symbol", `{"name":"AlphaWidgetV1","defs_only":true,"top_k":5}`); !strings.Contains(got, "AlphaWidgetV1") {
+		t.Fatalf("open reader lost the pinned snapshot during manifest replacement: %s", got)
+	}
+
+	type coldResult struct {
+		result releasepack.FetchResult
+		err    error
+	}
+	cold := make(chan coldResult, 1)
+	coldCache := t.TempDir()
+	recoveryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	go func() {
+		result, err := releasepack.Fetch(recoveryCtx, releasepack.FetchOptions{
+			Spec:       repoSlug + "@" + tag,
+			CacheDir:   coldCache,
+			APIBaseURL: ghMock.srv.URL,
+		})
+		cold <- coldResult{result, err}
+	}()
+	select {
+	case <-gapSeen:
+	case <-recoveryCtx.Done():
+		t.Fatal("cold reader did not observe the manifest gap")
+	}
 	ghMock.publishPack(t, pack2, `"etag-commit-2"`)
+	recovered := <-cold
+	if recovered.err != nil || recovered.result.IndexedSHA != sha2 || recovered.result.CacheHit {
+		t.Fatalf("cold reader did not recover the new generation: %+v", recovered)
+	}
 
 	for _, archName := range []string{pack1.Manifest.ArchiveName, pack2.Manifest.ArchiveName} {
 		resp, err := http.Get(ghMock.srv.URL + "/dl/" + archName)

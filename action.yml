@@ -27,7 +27,7 @@ inputs:
     required: false
     default: "physical"
   retain-assets:
-    description: "Completed-generation retention target (minimum three). Preflight preserves all previously published generations."
+    description: "Keep at least this many completed generations after promotion, with a minimum of three and additional grace and pin protection"
     required: false
     default: "3"
   reclaim-expired-orphans:
@@ -35,7 +35,7 @@ inputs:
     required: false
     default: "false"
   protected-generations:
-    description: "Space-separated generation stems with active reader leases, to exclude from reclamation"
+    description: "Space-separated generation stems with active reader leases, to exclude from reclamation and retirement"
     required: false
     default: ""
   bootstrap-from-release:
@@ -355,6 +355,7 @@ runs:
         PACK_FORMAT: ${{ steps.snapshot.outputs.pack_format }}
         EMBED_PRESET: ${{ inputs.embed-preset }}
         ACTION_PATH: ${{ github.action_path }}
+        INPUT_RETAIN_ASSETS: ${{ inputs.retain-assets }}
         RECLAIM_EXPIRED_ORPHANS: ${{ inputs.reclaim-expired-orphans }}
         PROTECTED_GENERATIONS: ${{ inputs.protected-generations }}
         PUBLISH_REMOTE_RANGE: ${{ inputs.publish-remote-range }}
@@ -369,7 +370,11 @@ runs:
 
         if [ "$PACK_FORMAT" = "physical" ]; then
           # The calling workflow must hold the tag's writer slot across both commands.
-          args=(--tag "$TAG" --dir "$(dirname "$MANIFEST")" --pins "$PROTECTED_GENERATIONS")
+          retain="${INPUT_RETAIN_ASSETS:-3}"
+          if ! [[ "$retain" =~ ^[0-9]+$ ]]; then
+            retain=3
+          fi
+          args=(--tag "$TAG" --dir "$(dirname "$MANIFEST")" --pins "$PROTECTED_GENERATIONS" --retain "$retain")
           if [ "$PUBLISH_REMOTE_RANGE" = "true" ]; then
             args+=(--remote)
           fi
