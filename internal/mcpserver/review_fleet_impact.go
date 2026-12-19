@@ -137,7 +137,8 @@ func selectFleetImpactSymbols(changed []search.ChangedSymbolDelta, limit int) ([
 	selected := make([]fleetTargetSymbol, 0, min(len(candidates), limit))
 	truncated := false
 	for _, c := range candidates {
-		key := strings.ToLower(c.query)
+		pkgDir := path.Dir(strings.TrimPrefix(strings.ReplaceAll(c.path, "\\", "/"), "./"))
+		key := strings.ToLower(pkgDir + "\x00" + c.query)
 		if _, dup := seen[key]; dup {
 			continue
 		}
