@@ -1,0 +1,325 @@
+name: Qualify MCP Engine and Distribution
+
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: Versioned release request JSON
+        required: true
+        type: string
+      mode:
+        description: Engine resolution mode
+        required: true
+        type: choice
+        options:
+          - candidate
+          - released
+  pull_request:
+    paths:
+      - .github/workflows/qualify-engine.yml
+      - .github/release/h/**
+      - cmd/treedb-repo-mcp/codex_bridge.go
+      - cmd/treedb-repo-mcp/codexbridge/**
+
+permissions:
+  contents: read
+
+env:
+  GOWORK: 'off'
+  PYTHONDONTWRITEBYTECODE: '1'
+  QUALIFICATION_MODE: ${{ inputs.mode }}
+
+jobs:
+  fixtures:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s .github/release/h -p 'test_*.py'
+
+  native-archive-fixture:
+    if: github.event_name == 'pull_request'
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build and smoke-test the PR archive on disposable macOS
+        run: |
+          umask 0022
+          python3 .github/release/h/qualify.py pr-native-archive \
+            --source . --out "$RUNNER_TEMP/pr-archive"
+          python3 .github/release/h/native.py --source . \
+            --archive "$RUNNER_TEMP/pr-archive/treedb-repo-mcp_v0.0.0-pr_darwin_arm64.tar.gz" \
+            --version v0.0.0-pr --sha "$GITHUB_SHA" --out "$RUNNER_TEMP/pr-native-smoke.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr-native-smoke
+          path: ${{ runner.temp }}/pr-native-smoke.json
+          if-no-files-found: error
+          overwrite: true
+
+  pins:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      engine_sha: ${{ steps.identity.outputs.engine_sha }}
+      version: ${{ steps.identity.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: mcp
+          persist-credentials: false
+      - name: Pin the immutable request and authorize the engine source
+        id: identity
+        env:
+          QUALIFICATION_REQUEST: ${{ inputs.request }}
+          QUALIFICATION_READ_TOKEN: ${{ github.token }}
+        run: python3 mcp/.github/release/h/qualify.py prepare --source mcp --request "$RUNNER_TEMP/request.json"
+      - uses: actions/checkout@v4
+        with:
+          repository: tree-db/treedb
+          ref: ${{ steps.identity.outputs.engine_sha }}
+          path: engine
+          persist-credentials: false
+      - name: Validate the pinned contract before publishing input evidence
+        run: |
+          python3 mcp/.github/release/h/qualify.py validate --source mcp --engine engine \
+            --request "$RUNNER_TEMP/request.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-input
+          path: ${{ runner.temp }}/request.json
+          if-no-files-found: error
+          overwrite: true
+
+  mcp-engine:
+    needs: pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: mcp
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: tree-db/treedb
+          ref: ${{ needs.pins.outputs.engine_sha }}
+          path: engine
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcp-input
+          path: ${{ runner.temp }}/pins
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: mcp/go.mod
+          cache-dependency-path: mcp/go.sum
+      - name: Qualify the pinned engine and index reopen
+        run: |
+          umask 0022
+          python3 -m unittest discover -s mcp/.github/release/h -p 'test_*.py'
+          python3 mcp/.github/release/h/qualify.py engine --source mcp --engine engine \
+            --request "$RUNNER_TEMP/pins/request.json" --mode "$QUALIFICATION_MODE" \
+            --out "$RUNNER_TEMP/mcp-engine"
+      - name: Bind engine evidence to the qualifying job
+        run: |
+          python3 mcp/.github/release/h/qualify.py record --source mcp --engine engine \
+            --request "$RUNNER_TEMP/pins/request.json" --mode "$QUALIFICATION_MODE" \
+            --out "$RUNNER_TEMP/mcp-engine" --slot mcp-engine
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mcp-engine
+          path: ${{ runner.temp }}/mcp-engine/
+          if-no-files-found: warn
+          overwrite: true
+
+  mcp-ui:
+    needs: pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: mcp
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: tree-db/treedb
+          ref: ${{ needs.pins.outputs.engine_sha }}
+          path: engine
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: tree-db/treedb-site
+          ref: c10390799af047c26a358f1dcc85d86ec43cdf8d
+          path: design-source
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcp-input
+          path: ${{ runner.temp }}/pins
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: mcp/packages/pi-treedb/package-lock.json
+      - name: Check Pi application
+        working-directory: mcp/packages/pi-treedb
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+      - name: Check dashboard design and behavior
+        working-directory: mcp
+        run: |
+          node scripts/sync-agent-site.mjs --check ../design-source
+          shopt -s nullglob
+          node --test internal/dashboard/outcomes.test.mjs internal/dashboard/app/shell.test.mjs internal/dashboard/app/views/*.test.mjs
+      - name: Bind UI evidence to the qualifying job
+        run: |
+          python3 mcp/.github/release/h/qualify.py record --source mcp --engine engine \
+            --request "$RUNNER_TEMP/pins/request.json" --mode "$QUALIFICATION_MODE" \
+            --out "$RUNNER_TEMP/mcp-ui" --slot mcp-ui
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-ui
+          path: ${{ runner.temp }}/mcp-ui/
+          if-no-files-found: error
+          overwrite: true
+
+  mcp-build:
+    needs: pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux-amd64, linux-arm64, darwin-amd64, darwin-arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: mcp
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: tree-db/treedb
+          ref: ${{ needs.pins.outputs.engine_sha }}
+          path: engine
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcp-input
+          path: ${{ runner.temp }}/pins
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: mcp/go.mod
+          cache: false
+      - name: Build and validate release target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          umask 0022
+          python3 mcp/.github/release/h/qualify.py build --source mcp --engine engine \
+            --request "$RUNNER_TEMP/pins/request.json" --mode "$QUALIFICATION_MODE" \
+            --target "$TARGET" --out "$RUNNER_TEMP/target"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-build-${{ matrix.target }}
+          path: ${{ runner.temp }}/target/
+          if-no-files-found: error
+          overwrite: true
+
+  mcp-native-darwin:
+    needs: [pins, mcp-build]
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: mcp
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcp-build-darwin-arm64
+          path: ${{ runner.temp }}/darwin
+      - name: Verify embedded bridge with an isolated real launchd
+        env:
+          VERSION: ${{ needs.pins.outputs.version }}
+        run: |
+          umask 0022
+          python3 mcp/.github/release/h/native.py --source mcp \
+            --archive "$RUNNER_TEMP/darwin/treedb-repo-mcp_${VERSION}_darwin_arm64.tar.gz" \
+            --version "$VERSION" --sha "$GITHUB_SHA" --out "$RUNNER_TEMP/native-smoke.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-native-smoke
+          path: ${{ runner.temp }}/native-smoke.json
+          if-no-files-found: error
+          overwrite: true
+
+  mcp-packaging:
+    needs: [pins, mcp-build, mcp-native-darwin]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: mcp
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: tree-db/treedb
+          ref: ${{ needs.pins.outputs.engine_sha }}
+          path: engine
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcp-input
+          path: ${{ runner.temp }}/pins
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mcp-build-*
+          path: ${{ runner.temp }}/builds
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcp-native-smoke
+          path: ${{ runner.temp }}/native
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: mcp/go.mod
+          cache: false
+      - name: Assemble the immutable, native-qualified release bundle
+        run: |
+          umask 0022
+          python3 mcp/.github/release/h/qualify.py combine --source mcp --engine engine \
+            --request "$RUNNER_TEMP/pins/request.json" --mode "$QUALIFICATION_MODE" \
+            --artifacts "$RUNNER_TEMP/builds" --native "$RUNNER_TEMP/native/native-smoke.json" \
+            --out "$RUNNER_TEMP/mcp-packaging"
+          python3 mcp/.github/release/h/qualify.py record --source mcp --engine engine \
+            --request "$RUNNER_TEMP/pins/request.json" --mode "$QUALIFICATION_MODE" \
+            --out "$RUNNER_TEMP/mcp-packaging" --slot mcp-packaging
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-packaging
+          path: ${{ runner.temp }}/mcp-packaging/
+          if-no-files-found: error
+          overwrite: true
