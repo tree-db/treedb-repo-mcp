@@ -38,20 +38,26 @@ type PRCandidate struct {
 
 // ManagerConfig configures an auto-review Manager.
 type ManagerConfig struct {
-	Store            *Store
-	Config           config.AutoReviewConfig
-	MCPBaseURL       string
-	GitHubToken      string
-	GitHubAPIBase    string
-	GitHubHTTPClient *http.Client
-	TrustedAuthors   []string
-	SkillPrompt      string
-	RepoDirResolver  RepoDirResolver
-	StaticAnalyzers  *AnalyzerRegistry
-	Runner           Runner
-	Poster           Poster
-	QueueSize        int
-	Logf             func(string, ...any)
+	Store                 *Store
+	Config                config.AutoReviewConfig
+	MCPBaseURL            string
+	GitHubToken           string
+	GitHubAPIBase         string
+	GitHubHTTPClient      *http.Client
+	TrustedAuthors        []string
+	SkillPrompt           string
+	RepoDirResolver       RepoDirResolver
+	StaticAnalyzers       *AnalyzerRegistry
+	Runner                Runner
+	PassRunnerFactory     PassRunnerFactory
+	Pass3Defender         Pass3Defender
+	GuardMemoryWriter     GuardMemoryWriter
+	InvariantMatcher      InvariantMatcher
+	Poster                Poster
+	RemediationDispatcher RemediationDispatcher
+	RemediationRecipient  string
+	QueueSize             int
+	Logf                  func(string, ...any)
 }
 
 type pendingReleaseEntry struct {
@@ -62,16 +68,18 @@ type pendingReleaseEntry struct {
 // Manager orchestrates bounded concurrent PR auto-review workers backed by Store,
 // safe PR-ref fetching, sandboxed CLI MCP execution, and GitHub posting.
 type Manager struct {
-	store           *Store
-	cfg             config.AutoReviewConfig
-	mcpBaseURL      string
-	repoDirResolver RepoDirResolver
-	staticAnalyzers *AnalyzerRegistry
-	runner          Runner
-	poster          Poster
-	logf            func(string, ...any)
-	maxConcurrency  int
-	timeout         time.Duration
+	store                 *Store
+	cfg                   config.AutoReviewConfig
+	mcpBaseURL            string
+	repoDirResolver       RepoDirResolver
+	staticAnalyzers       *AnalyzerRegistry
+	runner                Runner
+	poster                Poster
+	remediationDispatcher RemediationDispatcher
+	remediationRecipient  string
+	logf                  func(string, ...any)
+	maxConcurrency        int
+	timeout               time.Duration
 
 	queue  chan PRCandidate
 	stopCh chan struct{}
@@ -131,7 +139,58 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	}
 
 	runner := cfg.Runner
-	if runner == nil {
+	if cfg.Config.EffectivePipelineMode() == config.AutoReviewPipelineMultipass {
+		pass3 := cfg.Pass3Defender
+		if runner == nil {
+			if pass3 == nil {
+				pass3 = &DefaultDefender{
+					Config:        cfg.Config,
+					SkillPrompt:   cfg.SkillPrompt,
+					MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
+					Timeout:       timeout,
+					RunnerFactory: cfg.PassRunnerFactory,
+					GuardWriter:   cfg.GuardMemoryWriter,
+					Logf:          cfg.Logf,
+				}
+			}
+			runner = &MultiPassRunner{
+				Config:           cfg.Config,
+				SkillPrompt:      cfg.SkillPrompt,
+				MCPBaseURL:       strings.TrimSpace(cfg.MCPBaseURL),
+				Timeout:          timeout,
+				RunnerFactory:    cfg.PassRunnerFactory,
+				Pass3:            pass3,
+				InvariantMatcher: cfg.InvariantMatcher,
+				Logf:             cfg.Logf,
+			}
+		} else if _, ok := runner.(reviewV2Runner); !ok {
+			supplied := runner
+			suppliedFactory := func(int, config.PassConfig) Runner {
+				return supplied
+			}
+			if pass3 == nil {
+				pass3 = &DefaultDefender{
+					Config:        cfg.Config,
+					SkillPrompt:   cfg.SkillPrompt,
+					MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
+					Timeout:       timeout,
+					RunnerFactory: suppliedFactory,
+					GuardWriter:   cfg.GuardMemoryWriter,
+					Logf:          cfg.Logf,
+				}
+			}
+			runner = &MultiPassRunner{
+				Config:           cfg.Config,
+				SkillPrompt:      cfg.SkillPrompt,
+				MCPBaseURL:       strings.TrimSpace(cfg.MCPBaseURL),
+				Timeout:          timeout,
+				RunnerFactory:    suppliedFactory,
+				Pass3:            pass3,
+				InvariantMatcher: cfg.InvariantMatcher,
+				Logf:             cfg.Logf,
+			}
+		}
+	} else if runner == nil {
 		runner = &CLIRunner{
 			Runner:      cfg.Config.EffectiveRunner(),
 			Bin:         strings.TrimSpace(cfg.Config.RunnerBin),
@@ -157,20 +216,22 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	}
 
 	return &Manager{
-		store:           cfg.Store,
-		cfg:             cfg.Config,
-		mcpBaseURL:      strings.TrimSpace(cfg.MCPBaseURL),
-		repoDirResolver: cfg.RepoDirResolver,
-		staticAnalyzers: staticAnalyzers,
-		runner:          runner,
-		poster:          poster,
-		logf:            cfg.Logf,
-		maxConcurrency:  maxConc,
-		timeout:         timeout,
-		queue:           make(chan PRCandidate, queueSize),
-		stopCh:          make(chan struct{}),
-		inQueued:        make(map[string]string),
-		pendingReleases: make(map[string]pendingReleaseEntry),
+		store:                 cfg.Store,
+		cfg:                   cfg.Config,
+		mcpBaseURL:            strings.TrimSpace(cfg.MCPBaseURL),
+		repoDirResolver:       cfg.RepoDirResolver,
+		staticAnalyzers:       staticAnalyzers,
+		runner:                runner,
+		poster:                poster,
+		remediationDispatcher: cfg.RemediationDispatcher,
+		remediationRecipient:  strings.TrimSpace(cfg.RemediationRecipient),
+		logf:                  cfg.Logf,
+		maxConcurrency:        maxConc,
+		timeout:               timeout,
+		queue:                 make(chan PRCandidate, queueSize),
+		stopCh:                make(chan struct{}),
+		inQueued:              make(map[string]string),
+		pendingReleases:       make(map[string]pendingReleaseEntry),
 	}, nil
 }
 
@@ -722,10 +783,10 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		}
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, m.timeout)
+	runCtx, cancel := context.WithTimeout(WithReviewMode(ctx, mode), m.timeout)
 	defer cancel()
 
-	out, err := m.runner.Review(runCtx, ReviewRequest{
+	runReq := ReviewRequest{
 		Repo:           normRepo,
 		RepoDir:        repoDir,
 		PRNumber:       cand.PRNumber,
@@ -743,13 +804,39 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		MCPProfile:     profile,
 		MinSeverity:    minSev,
 		Timeout:        m.timeout,
-	})
+	}
+
+	var (
+		out      ReviewOutput
+		reportV2 *ReviewReportV2
+	)
+	if v2Runner, ok := m.runner.(reviewV2Runner); ok {
+		r2, o, rErr := v2Runner.ReviewV2(runCtx, runReq)
+		out, err = o, rErr
+		if err == nil {
+			reportV2 = &r2
+		}
+	} else {
+		out, err = m.runner.Review(runCtx, runReq)
+	}
 	if err != nil {
 		return handleStepErr(err, out, nil, "")
 	}
 
 	// Enforce citation grounding against head_sha regardless of which Runner was used.
-	verified, dropped, err := VerifyFindingCitations(ctx, repoDir, headNorm, out.Findings, hunks)
+	var (
+		verified []ReviewFinding
+		dropped  int
+	)
+	if reportV2 != nil {
+		var evNotes []string
+		verified, dropped, evNotes, err = VerifyFindingCitationsWithNotes(ctx, repoDir, headNorm, out.Findings, hunks)
+		if err == nil {
+			appendUniqueNotes(&reportV2.DiagnosticNotes, evNotes)
+		}
+	} else {
+		verified, dropped, err = VerifyFindingCitations(ctx, repoDir, headNorm, out.Findings, hunks)
+	}
 	if err != nil {
 		return handleStepErr(err, out, nil, "")
 	}
@@ -758,6 +845,16 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	}
 
 	filtered := FilterFindingsBySeverity(verified, minSev)
+	if reportV2 != nil {
+		var droppedBoundary int
+		filtered, droppedBoundary = capMissingBoundaryTests(filtered, MaxMissingBoundaryTestFindings)
+		if droppedBoundary > 0 {
+			appendUniqueNotes(&reportV2.DiagnosticNotes, []string{
+				fmt.Sprintf("capped %d missing_boundary_test finding(s) to max %d", droppedBoundary, MaxMissingBoundaryTestFindings),
+			})
+		}
+		reportV2.Findings = filtered
+	}
 	effRunner := strings.TrimSpace(out.Runner)
 	if effRunner == "" {
 		effRunner = runnerName
@@ -767,21 +864,45 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		effModel = modelName
 	}
 
+	pkgGraphDiff := computeGoPackageGraphDiff(ctx, repoDir, reviewBase, headNorm, hunks)
+
 	postRes, err := m.poster.PostReview(ctx, PostRequest{
-		Repo:        normRepo,
-		PRNumber:    cand.PRNumber,
-		HeadSHA:     headNorm,
-		BaseSHA:     baseNorm,
-		Mode:        mode,
-		MinSeverity: minSev,
-		Runner:      effRunner,
-		Model:       effModel,
-		Summary:     out.Summary,
-		Findings:    filtered,
-		DiffHunks:   hunks,
+		Repo:             normRepo,
+		PRNumber:         cand.PRNumber,
+		HeadSHA:          headNorm,
+		BaseSHA:          baseNorm,
+		Mode:             mode,
+		MinSeverity:      minSev,
+		Runner:           effRunner,
+		Model:            effModel,
+		Summary:          out.Summary,
+		Findings:         filtered,
+		DiffHunks:        hunks,
+		ReportV2:         reportV2,
+		PackageGraphDiff: pkgGraphDiff,
 	})
 	if err != nil {
 		return handleStepErr(err, out, filtered, postRes.ReportMarkdown)
+	}
+
+	if m.remediationDispatcher != nil && m.remediationRecipient != "" && mode != config.AutoReviewModeDryRun && !postRes.AlreadyPosted {
+		var touched []TouchedInvariant
+		if reportV2 != nil && len(reportV2.MatchedInvariants) > 0 {
+			touched = reportV2.MatchedInvariants
+		} else if mp, ok := m.runner.(*MultiPassRunner); ok && mp.InvariantMatcher == nil {
+			touched = mp.TouchedInvariants
+		}
+		if pkt, ok := BuildRemediationPacket(RemediationBuildInput{
+			Repo:              normRepo,
+			PRNumber:          cand.PRNumber,
+			HeadSHA:           headNorm,
+			BaseSHA:           baseNorm,
+			Summary:           out.Summary,
+			Findings:          filtered,
+			TouchedInvariants: touched,
+		}); ok {
+			_, _ = DispatchRemediationPacket(ctx, m.remediationDispatcher, m.remediationRecipient, mode, pkt, m.log)
+		}
 	}
 
 	status := StatusCompleted
@@ -828,6 +949,10 @@ const (
 	maxClaimHeartbeatInterval = 30 * time.Second
 	maxPendingReleaseEntries  = 64
 )
+
+type reviewV2Runner interface {
+	ReviewV2(ctx context.Context, req ReviewRequest) (ReviewReportV2, ReviewOutput, error)
+}
 
 // claimLeasePolicy derives a compatible store claim lease timeout and heartbeat
 // interval from the configured runner timeout so the heartbeat interval is

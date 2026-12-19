@@ -2814,13 +2814,22 @@ func enrichReviewContextMemories(
 	}
 
 	// Collect unique candidate paths: changed_files (including rename old_path) first,
-	// then untouched_callers file paths in ranked order.
+	// then untouched_callers file paths in ranked order. Also collect changed symbols
+	// and 1-hop untouched caller symbols for the Living Invariant Twin (#546).
 	const maxProbePaths = 32
+	const maxProbeSymbols = 64
 	seenPaths := make(map[string]struct{}, maxProbePaths)
 	probePaths := make([]string, 0, maxProbePaths)
-	addPath := func(p string) {
+	changedPaths := make([]string, 0, len(res.ChangedFiles))
+	addPath := func(p string, isChanged bool) {
 		p = strings.TrimSpace(p)
-		if p == "" || len(probePaths) >= maxProbePaths {
+		if p == "" {
+			return
+		}
+		if isChanged {
+			changedPaths = append(changedPaths, p)
+		}
+		if len(probePaths) >= maxProbePaths {
 			return
 		}
 		if _, dup := seenPaths[p]; dup {
@@ -2830,17 +2839,56 @@ func enrichReviewContextMemories(
 		probePaths = append(probePaths, p)
 	}
 	for _, cf := range res.ChangedFiles {
-		addPath(cf.Path)
+		addPath(cf.Path, true)
 		if cf.OldPath != "" {
-			addPath(cf.OldPath)
+			addPath(cf.OldPath, true)
 		}
 	}
+
+	changedSymbols := make([]string, 0, len(res.ChangedSymbols)*2)
+	seenChangedSyms := make(map[string]struct{}, len(res.ChangedSymbols)*2)
+	addChangedSym := func(sym string) {
+		sym = strings.TrimSpace(sym)
+		if sym == "" || len(changedSymbols) >= maxProbeSymbols {
+			return
+		}
+		key := strings.ToLower(sym)
+		if _, dup := seenChangedSyms[key]; dup {
+			return
+		}
+		seenChangedSyms[key] = struct{}{}
+		changedSymbols = append(changedSymbols, sym)
+	}
+	for _, cs := range res.ChangedSymbols {
+		addChangedSym(cs.QualifiedName)
+		addChangedSym(cs.Name)
+	}
+
+	var callerSymbols []string
 	if res.Impact != nil {
+		callerSymbols = make([]string, 0, len(res.Impact.UntouchedCallers)*2)
+		seenCallerSyms := make(map[string]struct{}, len(res.Impact.UntouchedCallers)*2)
+		addCallerSym := func(sym string) {
+			sym = strings.TrimSpace(sym)
+			if sym == "" || len(callerSymbols) >= maxProbeSymbols {
+				return
+			}
+			key := strings.ToLower(sym)
+			if _, dup := seenCallerSyms[key]; dup {
+				return
+			}
+			seenCallerSyms[key] = struct{}{}
+			callerSymbols = append(callerSymbols, sym)
+		}
 		for _, uc := range res.Impact.UntouchedCallers {
-			addPath(uc.Path)
+			addPath(uc.Path, false)
+			if uc.Hop <= 1 {
+				addCallerSym(uc.CallerQualifiedName)
+				addCallerSym(uc.CallerName)
+			}
 		}
 	}
-	if len(probePaths) == 0 {
+	if len(probePaths) == 0 && len(changedSymbols) == 0 && len(callerSymbols) == 0 {
 		return nil
 	}
 
@@ -2848,23 +2896,48 @@ func enrichReviewContextMemories(
 	includeHandoff := false
 	graphHops := 0
 	excludeInj := true
-	packResp, err := memSvc.Pack(ctx, memory.PackOptions{
-		ChangedPaths:            probePaths,
+
+	// 1. Intersect touched invariants by changed_paths, changed_symbols, and
+	//    1-hop untouched caller symbols, preserving [STALE CODE] drift warnings.
+	invMatches, invErr := memSvc.MatchTouchedInvariants(ctx, memory.TouchedInvariantOptions{
+		ChangedPaths:            changedPaths,
+		ChangedSymbols:          changedSymbols,
+		CallerSymbols:           callerSymbols,
 		Ref:                     headSHA,
-		MaxTokens:               max(maxMemoryTokens*4, 4000),
-		IncludeHandoff:          &includeHandoff,
-		GraphHops:               &graphHops,
+		MaxTokens:               maxMemoryTokens,
 		ExcludeInjectionFlagged: &excludeInj,
 	})
-	if err != nil || len(packResp.Memories) == 0 {
+	var candidates []memory.MemoryView
+	if invErr == nil && len(invMatches) > 0 {
+		candidates = make([]memory.MemoryView, 0, len(invMatches))
+		for _, m := range invMatches {
+			candidates = append(candidates, m.Memory)
+		}
+	}
+
+	// 2. Also pack path-linked memories (gotchas, decisions, architecture, etc.).
+	if len(probePaths) > 0 {
+		packResp, err := memSvc.Pack(ctx, memory.PackOptions{
+			ChangedPaths:            probePaths,
+			Ref:                     headSHA,
+			MaxTokens:               max(maxMemoryTokens*4, 4000),
+			IncludeHandoff:          &includeHandoff,
+			GraphHops:               &graphHops,
+			ExcludeInjectionFlagged: &excludeInj,
+		})
+		if err == nil && len(packResp.Memories) > 0 {
+			candidates = append(candidates, packResp.Memories...)
+		}
+	}
+	if len(candidates) == 0 {
 		return nil
 	}
 
-	seenMem := make(map[string]struct{}, len(packResp.Memories))
-	out := make([]search.ReviewMemorySummary, 0, len(packResp.Memories))
+	seenMem := make(map[string]struct{}, len(candidates))
+	out := make([]search.ReviewMemorySummary, 0, len(candidates))
 	usedTokens := 0
 
-	for _, mv := range packResp.Memories {
+	for _, mv := range candidates {
 		if ctx.Err() != nil || usedTokens >= maxMemoryTokens {
 			break
 		}
@@ -3822,6 +3895,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"repo":                map[string]any{"type": "string", "description": "Repo name or \"global\"."},
 					"namespace":           map[string]any{"type": "string"},
 					"kind":                map[string]any{"type": "string", "enum": []string{"architecture", "invariant", "decision", "gotcha", "runbook", "preference", "fact", "procedure"}},
+					"invariant_class":     map[string]any{"type": "string", "enum": memory.ValidInvariantClasses(), "description": "Optional class for kind=\"invariant\" records in the Living Invariant Twin."},
 					"tier":                map[string]any{"type": "string", "enum": []string{"handoff", "episodic", "semantic", "procedural"}},
 					"title":               map[string]any{"type": "string"},
 					"body":                map[string]any{"type": "string"},
