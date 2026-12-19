@@ -1728,3 +1728,203 @@ func DeferClosureAssignCloseSafe() error {
 	expectNone("DeferClosureAllBranchesUnlockSafe", "DeferClosureAssignCloseSafe")
 	expectNone("DeferClosureAssignCloseSafe", "")
 }
+
+func TestGoPerfLifecycleAnalyzer_CodexPR620Round5Regressions(t *testing.T) {
+	src := `package sample
+
+import "context"
+
+type Sem interface {
+	Acquire(ctx context.Context, n int64) error
+	Release(n int64)
+}
+
+type Conn interface {
+	Release()
+}
+
+type Pool interface {
+	Acquire(ctx context.Context) (Conn, error)
+}
+
+// 1. PRRT_kwDOV7_xSs7GdkYa: inspect assignment expressions before updating cap state.
+func AssignLenOfMakeSelfWarns(n int) {
+	n = len(make([]byte, n))
+	_ = n
+}
+
+func AssignParallelCapAndAllocWarns(n int) {
+	var b []byte
+	n, b = 1, make([]byte, n)
+	_, _ = n, b
+}
+
+func AssignParallelSimultaneousTaintWarns(n int) []byte {
+	var m int
+	n, m = 1, n
+	_ = n
+	return make([]byte, m)
+}
+
+func AssignLHSMakeIndexWarns(n int, a []int) {
+	n, a[len(make([]byte, n))] = 1, 2
+	_ = n
+}
+
+// 2. PRRT_kwDOV7_xSs7GdkYc: keep cap facts scoped to the variable binding.
+func ShadowInnerBlockDefineWarns(n int) []byte {
+	{
+		n := 1024
+		_ = n
+	}
+	return make([]byte, n)
+}
+
+func ShadowInnerBlockVarWarns(n int) []byte {
+	{
+		var n = 1024
+		_ = n
+	}
+	return make([]byte, n)
+}
+
+func ShadowInnerBlockZeroVarWarns(n int) []byte {
+	{
+		var n int
+		_ = n
+	}
+	return make([]byte, n)
+}
+
+func ShadowCappedOuterWithTaintedInnerSafe(n, m int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	{
+		n := m
+		_ = n
+	}
+	return make([]byte, n)
+}
+
+func ShadowIfInitScopedSafeInsideWarnsOutside(n int) []byte {
+	if n := 1024; n > 0 {
+		return make([]byte, n)
+	}
+	return make([]byte, n)
+}
+
+// 3. PRRT_kwDOV7_xSs7GdkYd: distinguish error-only Acquire calls from resource returns.
+func SemaphoreAcquireDeferReleaseSafe(ctx context.Context, sem Sem) error {
+	if err := sem.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer sem.Release(1)
+	return nil
+}
+
+func SemaphoreAcquireMissingReleaseWarns(ctx context.Context, sem Sem) error {
+	if err := sem.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	return nil
+}
+
+func PoolAcquireReturnsConnDeferSafe(ctx context.Context, pool Pool) error {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+	return nil
+}
+
+func PoolAcquireReturnsConnMissingReleaseWarns(ctx context.Context, pool Pool) error {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	_ = conn
+	return nil
+}
+`
+	dir := t.TempDir()
+	full := filepath.Join(dir, "codex_r5.go")
+	if err := os.WriteFile(full, []byte(src), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	spans := collectChangedFuncSpans(dir, []string{"codex_r5.go"}, nil, true)
+	diags := analyzeGoResourceLifecycle(spans, nil)
+
+	lineOf := func(substr string) int {
+		t.Helper()
+		for i, ln := range strings.Split(src, "\n") {
+			if strings.Contains(ln, substr) {
+				return i + 1
+			}
+		}
+		t.Fatalf("substring %q not found in fixture", substr)
+		return 0
+	}
+
+	diagsInFunc := func(funcName, nextFuncName string) []StaticDiagnostic {
+		start := lineOf("func " + funcName)
+		end := 1 << 30
+		if nextFuncName != "" {
+			end = lineOf("func " + nextFuncName)
+		}
+		var out []StaticDiagnostic
+		for _, d := range diags {
+			if d.Line >= start && d.Line < end {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+
+	expectRule := func(funcName, nextFuncName, rule string, wantCount int) {
+		t.Helper()
+		got := diagsInFunc(funcName, nextFuncName)
+		count := 0
+		for _, d := range got {
+			if d.Rule == rule {
+				count++
+			}
+		}
+		if count != wantCount || len(got) != wantCount {
+			t.Errorf("%s: want %d %q diagnostic(s) and 0 others, got: %+v", funcName, wantCount, rule, got)
+		}
+	}
+
+	expectNone := func(funcName, nextFuncName string) {
+		t.Helper()
+		if got := diagsInFunc(funcName, nextFuncName); len(got) != 0 {
+			t.Errorf("%s: expected 0 diagnostics, got: %+v", funcName, got)
+		}
+	}
+
+	// 1. Inspect assignment expressions before updating cap state.
+	expectRule("AssignLenOfMakeSelfWarns", "AssignParallelCapAndAllocWarns", "unbounded-alloc-from-input", 1)
+	expectRule("AssignParallelCapAndAllocWarns", "AssignParallelSimultaneousTaintWarns", "unbounded-alloc-from-input", 1)
+	expectRule("AssignParallelSimultaneousTaintWarns", "AssignLHSMakeIndexWarns", "unbounded-alloc-from-input", 1)
+	expectRule("AssignLHSMakeIndexWarns", "ShadowInnerBlockDefineWarns", "unbounded-alloc-from-input", 1)
+
+	// 2. Keep cap facts scoped to the variable binding.
+	expectRule("ShadowInnerBlockDefineWarns", "ShadowInnerBlockVarWarns", "unbounded-alloc-from-input", 1)
+	expectRule("ShadowInnerBlockVarWarns", "ShadowInnerBlockZeroVarWarns", "unbounded-alloc-from-input", 1)
+	expectRule("ShadowInnerBlockZeroVarWarns", "ShadowCappedOuterWithTaintedInnerSafe", "unbounded-alloc-from-input", 1)
+	expectNone("ShadowCappedOuterWithTaintedInnerSafe", "ShadowIfInitScopedSafeInsideWarnsOutside")
+	expectRule("ShadowIfInitScopedSafeInsideWarnsOutside", "SemaphoreAcquireDeferReleaseSafe", "unbounded-alloc-from-input", 1)
+
+	// 3. Distinguish error-only Acquire calls from resource returns.
+	expectNone("SemaphoreAcquireDeferReleaseSafe", "SemaphoreAcquireMissingReleaseWarns")
+	semLeakDiags := diagsInFunc("SemaphoreAcquireMissingReleaseWarns", "PoolAcquireReturnsConnDeferSafe")
+	if len(semLeakDiags) != 1 || semLeakDiags[0].Rule != "resource-leak-early-return" || !strings.Contains(semLeakDiags[0].Message, `"sem"`) {
+		t.Errorf("SemaphoreAcquireMissingReleaseWarns: expected 1 resource-leak-early-return on \"sem\", got: %+v", semLeakDiags)
+	}
+	expectNone("PoolAcquireReturnsConnDeferSafe", "PoolAcquireReturnsConnMissingReleaseWarns")
+	poolLeakDiags := diagsInFunc("PoolAcquireReturnsConnMissingReleaseWarns", "")
+	if len(poolLeakDiags) != 1 || poolLeakDiags[0].Rule != "resource-leak-early-return" || !strings.Contains(poolLeakDiags[0].Message, `"conn"`) {
+		t.Errorf("PoolAcquireReturnsConnMissingReleaseWarns: expected 1 resource-leak-early-return on \"conn\", got: %+v", poolLeakDiags)
+	}
+}

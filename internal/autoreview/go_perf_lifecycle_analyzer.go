@@ -920,6 +920,93 @@ func (lc *lifecycleChecker) findBreakTarget(label *ast.Ident, loopOnly bool) *br
 	return nil
 }
 
+type varScopeSnapshot struct {
+	hadCapped bool
+	cappedVal bool
+	hadTaint  bool
+	taintVal  string
+}
+
+type bindingUpdate struct {
+	name      string
+	setCapped bool
+	delCapped bool
+	setTaint  bool
+	taintOrig string
+}
+
+func (lc *lifecycleChecker) captureVarShadow(names []string, capped map[string]bool) map[string]varScopeSnapshot {
+	if lc.quiet || len(names) == 0 {
+		return nil
+	}
+	var shadow map[string]varScopeSnapshot
+	for _, name := range names {
+		if name == "" || name == "_" {
+			continue
+		}
+		if shadow == nil {
+			shadow = make(map[string]varScopeSnapshot, len(names))
+		}
+		if _, exists := shadow[name]; exists {
+			continue
+		}
+		tVal, hadTaint := lc.taintedVars[name]
+		cVal, hadCapped := capped[name]
+		shadow[name] = varScopeSnapshot{
+			hadCapped: hadCapped,
+			cappedVal: cVal,
+			hadTaint:  hadTaint,
+			taintVal:  tVal,
+		}
+	}
+	return shadow
+}
+
+func (lc *lifecycleChecker) captureStmtShadow(stmt ast.Stmt, capped map[string]bool) map[string]varScopeSnapshot {
+	if lc.quiet || stmt == nil {
+		return nil
+	}
+	var names []string
+	switch s := stmt.(type) {
+	case *ast.AssignStmt:
+		if s.Tok == token.DEFINE {
+			for _, lhs := range s.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" && id.Name != "" {
+					names = append(names, id.Name)
+				}
+			}
+		}
+	case *ast.DeclStmt:
+		if gd, ok := s.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+			for _, spec := range gd.Specs {
+				if vs, ok := spec.(*ast.ValueSpec); ok {
+					for _, id := range vs.Names {
+						if id != nil && id.Name != "_" && id.Name != "" {
+							names = append(names, id.Name)
+						}
+					}
+				}
+			}
+		}
+	}
+	return lc.captureVarShadow(names, capped)
+}
+
+func (lc *lifecycleChecker) restoreShadow(shadow map[string]varScopeSnapshot, capped map[string]bool) {
+	for name, snap := range shadow {
+		if snap.hadCapped {
+			capped[name] = snap.cappedVal
+		} else {
+			delete(capped, name)
+		}
+		if snap.hadTaint {
+			lc.taintedVars[name] = snap.taintVal
+		} else {
+			delete(lc.taintedVars, name)
+		}
+	}
+}
+
 func (lc *lifecycleChecker) walkBlock(
 	block *ast.BlockStmt,
 	held map[string]*resourceAcquire,
@@ -929,12 +1016,47 @@ func (lc *lifecycleChecker) walkBlock(
 	if block == nil {
 		return held, locked, capped, false
 	}
+	return lc.walkStmts(block.List, held, locked, capped, true)
+}
+
+func (lc *lifecycleChecker) walkStmts(
+	stmts []ast.Stmt,
+	held map[string]*resourceAcquire,
+	locked map[string]*resourceAcquire,
+	capped map[string]bool,
+	restoreOnExit bool,
+) (map[string]*resourceAcquire, map[string]*resourceAcquire, map[string]bool, bool) {
 	curHeld := cloneAcquireMap(held)
 	curLocked := cloneAcquireMap(locked)
 	curCapped := cloneBoolMap(capped)
+	var shadowed map[string]varScopeSnapshot
+	saveShadow := func(name string) {
+		if !restoreOnExit || lc.quiet || name == "" || name == "_" {
+			return
+		}
+		if shadowed == nil {
+			shadowed = make(map[string]varScopeSnapshot)
+		}
+		if _, exists := shadowed[name]; exists {
+			return
+		}
+		tVal, hadTaint := lc.taintedVars[name]
+		cVal, hadCapped := curCapped[name]
+		shadowed[name] = varScopeSnapshot{
+			hadCapped: hadCapped,
+			cappedVal: cVal,
+			hadTaint:  hadTaint,
+			taintVal:  tVal,
+		}
+	}
+	if restoreOnExit {
+		defer func() {
+			lc.restoreShadow(shadowed, curCapped)
+		}()
+	}
 	var lastAssignAcq *resourceAcquire
 
-	for _, stmt := range block.List {
+	for _, stmt := range stmts {
 		var labels []string
 		for {
 			ls, ok := stmt.(*ast.LabeledStmt)
@@ -1014,10 +1136,19 @@ func (lc *lifecycleChecker) walkBlock(
 			lastAssignAcq = nil
 
 		case *ast.AssignStmt:
+			// Inspect all RHS expressions and LHS index/selector subexpressions
+			// against the incoming state before applying assignment updates.
+			lc.checkExprsInStmt(s, curLocked, curCapped)
+			if s.Tok == token.DEFINE {
+				for _, lhs := range s.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok {
+						saveShadow(id.Name)
+					}
+				}
+			}
 			// Detect simple tainted aliases (e.g. n := size, length := int(hdr.Len))
 			// and wire-decoded integer sizes (binary.*Endian.Uint*).
 			lc.recordAssignTaints(s, curCapped)
-			lc.checkExprsInStmt(s, curLocked, curCapped)
 			for _, rhs := range s.Rhs {
 				releaseFromExpr(rhs, curHeld, curLocked)
 			}
@@ -1029,7 +1160,7 @@ func (lc *lifecycleChecker) walkBlock(
 			lastAssignAcq = nil
 
 		case *ast.DeclStmt:
-			lc.checkDeclStmt(s, curLocked, curCapped)
+			lc.checkDeclStmt(s, curLocked, curCapped, saveShadow)
 			lastAssignAcq = nil
 
 		case *ast.SendStmt:
@@ -1040,14 +1171,16 @@ func (lc *lifecycleChecker) walkBlock(
 			lastAssignAcq = nil
 
 		case *ast.IfStmt:
+			var initShadow map[string]varScopeSnapshot
 			if s.Init != nil {
-				initBlock := &ast.BlockStmt{List: []ast.Stmt{s.Init}}
+				initShadow = lc.captureStmtShadow(s.Init, curCapped)
 				if acq, ok := matchStmtAssignAcquire(lc, s.Init); ok {
 					lastAssignAcq = acq
 				}
 				var initExits bool
-				curHeld, curLocked, curCapped, initExits = lc.walkBlock(initBlock, curHeld, curLocked, curCapped)
+				curHeld, curLocked, curCapped, initExits = lc.walkStmts([]ast.Stmt{s.Init}, curHeld, curLocked, curCapped, false)
 				if initExits {
+					lc.restoreShadow(initShadow, curCapped)
 					return curHeld, curLocked, curCapped, true
 				}
 			}
@@ -1090,6 +1223,7 @@ func (lc *lifecycleChecker) walkBlock(
 			}
 			// If a branch explicitly unlocked a lock on all surviving paths, reflect it.
 			if thenExits && elseExits {
+				lc.restoreShadow(initShadow, curCapped)
 				return curHeld, curLocked, curCapped, true
 			} else if thenExits {
 				curHeld = elseHeld
@@ -1119,6 +1253,7 @@ func (lc *lifecycleChecker) walkBlock(
 					{held: curHeld, locked: curLocked, capped: curCapped},
 				})
 			}
+			lc.restoreShadow(initShadow, curCapped)
 			lastAssignAcq = nil
 
 		case *ast.SelectStmt:
@@ -1157,11 +1292,13 @@ func (lc *lifecycleChecker) walkBlock(
 			lastAssignAcq = nil
 
 		case *ast.SwitchStmt:
+			var initShadow map[string]varScopeSnapshot
 			if s.Init != nil {
-				initBlock := &ast.BlockStmt{List: []ast.Stmt{s.Init}}
+				initShadow = lc.captureStmtShadow(s.Init, curCapped)
 				var initExits bool
-				curHeld, curLocked, curCapped, initExits = lc.walkBlock(initBlock, curHeld, curLocked, curCapped)
+				curHeld, curLocked, curCapped, initExits = lc.walkStmts([]ast.Stmt{s.Init}, curHeld, curLocked, curCapped, false)
 				if initExits {
+					lc.restoreShadow(initShadow, curCapped)
 					return curHeld, curLocked, curCapped, true
 				}
 			}
@@ -1198,26 +1335,40 @@ func (lc *lifecycleChecker) walkBlock(
 					})
 				}
 				if len(surviving) == 0 {
+					lc.restoreShadow(initShadow, curCapped)
 					return curHeld, curLocked, curCapped, true
 				}
 				curHeld, curLocked, curCapped = mergeBranchStates(surviving)
 			}
+			lc.restoreShadow(initShadow, curCapped)
 			lastAssignAcq = nil
 
 		case *ast.TypeSwitchStmt:
+			var scopeShadow map[string]varScopeSnapshot
 			if s.Init != nil {
-				initBlock := &ast.BlockStmt{List: []ast.Stmt{s.Init}}
+				scopeShadow = lc.captureStmtShadow(s.Init, curCapped)
 				var initExits bool
-				curHeld, curLocked, curCapped, initExits = lc.walkBlock(initBlock, curHeld, curLocked, curCapped)
+				curHeld, curLocked, curCapped, initExits = lc.walkStmts([]ast.Stmt{s.Init}, curHeld, curLocked, curCapped, false)
 				if initExits {
+					lc.restoreShadow(scopeShadow, curCapped)
 					return curHeld, curLocked, curCapped, true
 				}
 			}
 			if s.Assign != nil {
-				assignBlock := &ast.BlockStmt{List: []ast.Stmt{s.Assign}}
+				assignShadow := lc.captureStmtShadow(s.Assign, curCapped)
+				if scopeShadow == nil {
+					scopeShadow = assignShadow
+				} else {
+					for k, v := range assignShadow {
+						if _, exists := scopeShadow[k]; !exists {
+							scopeShadow[k] = v
+						}
+					}
+				}
 				var assignExits bool
-				curHeld, curLocked, curCapped, assignExits = lc.walkBlock(assignBlock, curHeld, curLocked, curCapped)
+				curHeld, curLocked, curCapped, assignExits = lc.walkStmts([]ast.Stmt{s.Assign}, curHeld, curLocked, curCapped, false)
 				if assignExits {
+					lc.restoreShadow(scopeShadow, curCapped)
 					return curHeld, curLocked, curCapped, true
 				}
 			}
@@ -1253,10 +1404,12 @@ func (lc *lifecycleChecker) walkBlock(
 					})
 				}
 				if len(surviving) == 0 {
+					lc.restoreShadow(scopeShadow, curCapped)
 					return curHeld, curLocked, curCapped, true
 				}
 				curHeld, curLocked, curCapped = mergeBranchStates(surviving)
 			}
+			lc.restoreShadow(scopeShadow, curCapped)
 			lastAssignAcq = nil
 
 		case *ast.GoStmt:
@@ -1277,11 +1430,13 @@ func (lc *lifecycleChecker) walkBlock(
 			lastAssignAcq = nil
 
 		case *ast.ForStmt:
+			var initShadow map[string]varScopeSnapshot
 			if s.Init != nil {
-				initBlock := &ast.BlockStmt{List: []ast.Stmt{s.Init}}
+				initShadow = lc.captureStmtShadow(s.Init, curCapped)
 				var initExits bool
-				curHeld, curLocked, curCapped, initExits = lc.walkBlock(initBlock, curHeld, curLocked, curCapped)
+				curHeld, curLocked, curCapped, initExits = lc.walkStmts([]ast.Stmt{s.Init}, curHeld, curLocked, curCapped, false)
 				if initExits {
+					lc.restoreShadow(initShadow, curCapped)
 					return curHeld, curLocked, curCapped, true
 				}
 			}
@@ -1311,9 +1466,11 @@ func (lc *lifecycleChecker) walkBlock(
 				}
 			}
 			if len(surviving) == 0 {
+				lc.restoreShadow(initShadow, curCapped)
 				return curHeld, curLocked, curCapped, true
 			}
 			curHeld, curLocked, curCapped = mergeBranchStates(surviving)
+			lc.restoreShadow(initShadow, curCapped)
 			lastAssignAcq = nil
 
 		case *ast.RangeStmt:
@@ -1573,11 +1730,23 @@ func (lc *lifecycleChecker) matchCallAcquire(ce *ast.CallExpr, line int) (*resou
 	return nil, false
 }
 
+func isCtxExpr(expr ast.Expr) bool {
+	s := strings.ToLower(formatExprCompact(expr))
+	return strings.Contains(s, "ctx") || strings.Contains(s, "context")
+}
+
 func isCtxOnlyOrEmpty(args []ast.Expr) bool {
 	if len(args) == 0 {
 		return true
 	}
-	return len(args) == 1 && strings.Contains(strings.ToLower(formatExprCompact(args[0])), "ctx")
+	return len(args) == 1 && isCtxExpr(args[0])
+}
+
+func isErrorVarName(name string) bool {
+	if name == "err" || strings.HasSuffix(name, "Err") {
+		return true
+	}
+	return strings.HasPrefix(name, "err") && len(name) > 3 && name[3] >= 'A' && name[3] <= 'Z'
 }
 
 func matchStmtAssignAcquire(lc *lifecycleChecker, stmt ast.Stmt) (*resourceAcquire, bool) {
@@ -1612,7 +1781,26 @@ func (lc *lifecycleChecker) matchAssignAcquire(as *ast.AssignStmt, line int) (*r
 		return nil, false
 	}
 	resIdent, ok := as.Lhs[0].(*ast.Ident)
-	if !ok || resIdent.Name == "_" || resIdent.Name == "" {
+	if !ok || resIdent.Name == "" {
+		return nil, false
+	}
+	// Distinguish error-only receiver-owned Acquire calls (e.g. sem.Acquire(ctx, 1))
+	// from resource-returning Acquire calls (e.g. conn, err := pool.Acquire(ctx)).
+	if acqKind == "Acquire" && len(as.Lhs) == 1 &&
+		(resIdent.Name == "_" || isErrorVarName(resIdent.Name) || (len(ce.Args) == 2 && isCtxExpr(ce.Args[0]))) {
+		var errVar string
+		if resIdent.Name != "_" {
+			errVar = resIdent.Name
+		}
+		return &resourceAcquire{
+			key:         formatExprCompact(sel.X),
+			errVarName:  errVar,
+			acquireKind: acqKind,
+			releaseKind: relKind,
+			line:        line,
+		}, true
+	}
+	if resIdent.Name == "_" {
 		return nil, false
 	}
 	var errVar string
@@ -1892,7 +2080,7 @@ func isIntegerSizeType(expr ast.Expr) bool {
 	return false
 }
 
-func (lc *lifecycleChecker) checkDeclStmt(ds *ast.DeclStmt, locked map[string]*resourceAcquire, capped map[string]bool) {
+func (lc *lifecycleChecker) checkDeclStmt(ds *ast.DeclStmt, locked map[string]*resourceAcquire, capped map[string]bool, saveShadow func(string)) {
 	if lc.quiet {
 		return
 	}
@@ -1910,39 +2098,93 @@ func (lc *lifecycleChecker) checkDeclStmt(ds *ast.DeclStmt, locked map[string]*r
 		for _, val := range vs.Values {
 			lc.checkExprsInStmt(val, locked, capped)
 		}
+		if saveShadow != nil {
+			for _, name := range vs.Names {
+				if name != nil {
+					saveShadow(name.Name)
+				}
+			}
+		}
 		if len(vs.Values) == len(vs.Names) {
+			updates := make([]bindingUpdate, 0, len(vs.Names))
 			for i, name := range vs.Names {
-				lc.recordBindingTaint(name, vs.Values[i], capped)
+				if u, ok := lc.evalBindingUpdate(name, vs.Values[i], capped); ok {
+					updates = append(updates, u)
+				}
+			}
+			for _, u := range updates {
+				lc.applyBindingUpdate(u, capped)
+			}
+		} else if len(vs.Values) == 0 {
+			for _, name := range vs.Names {
+				if name != nil && name.Name != "_" && name.Name != "" {
+					capped[name.Name] = true
+					delete(lc.taintedVars, name.Name)
+				}
+			}
+		} else {
+			for _, name := range vs.Names {
+				if name != nil && name.Name != "_" && name.Name != "" {
+					delete(capped, name.Name)
+					delete(lc.taintedVars, name.Name)
+				}
 			}
 		}
 	}
 }
 
-func (lc *lifecycleChecker) recordBindingTaint(id *ast.Ident, rhs ast.Expr, capped map[string]bool) {
-	if id == nil || id.Name == "_" || rhs == nil {
-		return
+func (lc *lifecycleChecker) evalBindingUpdate(id *ast.Ident, rhs ast.Expr, capped map[string]bool) (bindingUpdate, bool) {
+	if id == nil || id.Name == "_" || id.Name == "" || rhs == nil {
+		return bindingUpdate{}, false
 	}
 	// Clamping via min(x, cap) clears taint only when at least one operand is bounded.
 	if lc.isMinClampedExpr(rhs, capped) {
-		capped[id.Name] = true
-		return
+		return bindingUpdate{name: id.Name, setCapped: true}, true
 	}
 	// Keep destination capped only when the RHS is a pure constant/literal,
 	// a capped/untainted value, or a provably non-enlarging expression.
 	if lc.isPreservedCappedExpr(rhs, capped) {
-		capped[id.Name] = true
+		return bindingUpdate{name: id.Name, setCapped: true}, true
+	}
+	u := bindingUpdate{name: id.Name, delCapped: true}
+	if origin, isTainted := lc.exprTaintOrigin(rhs, capped); isTainted {
+		u.setTaint = true
+		u.taintOrig = origin
+	}
+	return u, true
+}
+
+func (lc *lifecycleChecker) applyBindingUpdate(u bindingUpdate, capped map[string]bool) {
+	if u.setCapped {
+		capped[u.name] = true
 		return
 	}
-	if origin, isTainted := lc.exprTaintOrigin(rhs, capped); isTainted {
-		lc.taintedVars[id.Name] = origin
+	if u.setTaint {
+		lc.taintedVars[u.name] = u.taintOrig
 	}
-	delete(capped, id.Name)
+	if u.delCapped {
+		delete(capped, u.name)
+	}
 }
 
 func (lc *lifecycleChecker) recordAssignTaints(as *ast.AssignStmt, capped map[string]bool) {
-	if lc.quiet || as == nil || len(as.Lhs) != len(as.Rhs) {
+	if lc.quiet || as == nil {
 		return
 	}
+	if len(as.Lhs) != len(as.Rhs) {
+		if as.Tok == token.DEFINE {
+			for _, lhs := range as.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" && id.Name != "" {
+					delete(capped, id.Name)
+					delete(lc.taintedVars, id.Name)
+				}
+			}
+		}
+		return
+	}
+	// Evaluate all RHS expressions against incoming state before applying
+	// updates so simultaneous assignments preserve Go's evaluation semantics.
+	var updates []bindingUpdate
 	for i, lhs := range as.Lhs {
 		id, ok := lhs.(*ast.Ident)
 		if !ok || id.Name == "_" {
@@ -1962,10 +2204,15 @@ func (lc *lifecycleChecker) recordAssignTaints(as *ast.AssignStmt, capped map[st
 					continue
 				}
 			}
-			delete(capped, id.Name)
+			updates = append(updates, bindingUpdate{name: id.Name, delCapped: true})
 			continue
 		}
-		lc.recordBindingTaint(id, rhs, capped)
+		if u, ok := lc.evalBindingUpdate(id, rhs, capped); ok {
+			updates = append(updates, u)
+		}
+	}
+	for _, u := range updates {
+		lc.applyBindingUpdate(u, capped)
 	}
 }
 
