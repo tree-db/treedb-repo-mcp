@@ -158,17 +158,18 @@ type ReviewMemorySummary struct {
 
 // ReviewContextResponse is returned by Engine.ReviewContext and the review_context MCP tool.
 type ReviewContextResponse struct {
-	Repo              string                `json:"repo,omitempty"`
-	ElapsedMs         float64               `json:"elapsed_ms"`
-	Snapshot          *ReviewSnapshot       `json:"snapshot"`
-	ChangedFiles      []ChangedFileSummary  `json:"changed_files"`
-	ChangedSymbols    []ChangedSymbolDelta  `json:"changed_symbols,omitempty"`
-	PackageGraphDelta *PackageGraphDelta    `json:"package_graph_delta,omitempty"`
-	Impact            *ReviewImpact         `json:"impact,omitempty"`
-	TestCoverage      *ReviewTestCoverage   `json:"test_coverage,omitempty"`
-	Evidence          *ReviewEvidence       `json:"evidence,omitempty"`
-	Memories          []ReviewMemorySummary `json:"memories,omitempty"`
-	Notes             []string              `json:"notes,omitempty"`
+	Repo              string                   `json:"repo,omitempty"`
+	ElapsedMs         float64                  `json:"elapsed_ms"`
+	Snapshot          *ReviewSnapshot          `json:"snapshot"`
+	ChangedFiles      []ChangedFileSummary     `json:"changed_files"`
+	ChangedSymbols    []ChangedSymbolDelta     `json:"changed_symbols,omitempty"`
+	PackageGraphDelta *PackageGraphDelta       `json:"package_graph_delta,omitempty"`
+	Impact            *ReviewImpact            `json:"impact,omitempty"`
+	TestCoverage      *ReviewTestCoverage      `json:"test_coverage,omitempty"`
+	CIGates           *store.CITopologySummary `json:"ci_gates,omitempty"`
+	Evidence          *ReviewEvidence          `json:"evidence,omitempty"`
+	Memories          []ReviewMemorySummary    `json:"memories,omitempty"`
+	Notes             []string                 `json:"notes,omitempty"`
 }
 
 // ReviewContext computes a single-round-trip, commit-exact diff-aware PR review
@@ -250,6 +251,13 @@ func (e *Engine) ReviewContext(ctx context.Context, opts ReviewContextOptions) (
 				continue
 			}
 			return ReviewContextResponse{}, errors.New("review_context failed closed: base index changed concurrently during query; retry")
+		}
+		if ciGates, ok, ciErr := e.store.GetCITopology(); ciErr == nil && ok && !ciGates.IsEmpty() {
+			if ov == nil || ov.TargetSHA == "" || ov.TargetSHA == ov.BaseSHA {
+				res.CIGates = ciGates
+			} else if out, dErr := gitRunStdoutScrubbed(ctx, repoDir, nil, "diff", "--name-only", ov.BaseSHA, ov.TargetSHA, "--", ".github/workflows"); dErr == nil && len(bytes.TrimSpace(out)) == 0 {
+				res.CIGates = ciGates
+			}
 		}
 		res.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 		return res, nil
