@@ -77,7 +77,12 @@ func GuardMemoryCandidateToRetainInput(cand GuardMemoryCandidate) memory.RetainI
 	if kind == "" {
 		kind = GuardMemoryKindInvariant
 	}
+	var namespace string
+	if norm := NormalizeRepoPattern(cand.Repo); norm != "" {
+		namespace = "repo:" + strings.ToLower(norm)
+	}
 	return memory.RetainInput{
+		Namespace:       namespace,
 		Kind:            kind,
 		Tier:            "semantic",
 		Title:           strings.TrimSpace(cand.Title),
