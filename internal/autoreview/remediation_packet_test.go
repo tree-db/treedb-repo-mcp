@@ -817,3 +817,195 @@ func TestManager_RunOnce_PopulatesPackageGraphDiffAndMermaid(t *testing.T) {
 		t.Fatalf("expected Mermaid diagram omitted when net package diff is empty, got:\n%s", rec3.ReportMarkdown)
 	}
 }
+
+type passthroughTestDefender struct{}
+
+func (passthroughTestDefender) Defend(_ context.Context, req Pass3DefendRequest) (Pass3DefendResult, error) {
+	// Deliberately construct a fresh ReviewReportV2 without MatchedInvariants to
+	// ensure ReviewV2 preserves request-local matched invariants across Pass 3.
+	return Pass3DefendResult{
+		Report: ReviewReportV2{
+			SchemaVersion: req.Pass2.SchemaVersion,
+			Summary:       req.Pass2.Summary,
+			Findings:      req.Pass2.Findings,
+		},
+	}, nil
+}
+
+func TestManager_RunOnce_InvariantMatcherFlowsToRemediationPacket(t *testing.T) {
+	headSHA := strings.Repeat("c", 40)
+	baseSHA := strings.Repeat("d", 40)
+
+	makePassRunner := func() func(pass int, _ config.PassConfig) Runner {
+		return func(pass int, _ config.PassConfig) Runner {
+			return fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+				if pass == 1 {
+					return ReviewOutput{
+						RawOutput: `{"change_layers":[{"name":"store","summary":"claim update","files":["internal/store/claim.go"],"symbols":["claim"]}],"before_boundary_summary":"before","after_boundary_summary":"after","claim_ledger":["holds lock"]}`,
+					}, nil
+				}
+				return ReviewOutput{
+					RawOutput: `{"schema_version":2,"summary":"lock issue","findings":[{"path":"internal/store/claim.go","line":2,"severity":"high","finding_kind":"defect","title":"Missing lock","body":"Violates inv-lock-001 while updating claim state"}]}`,
+				}, nil
+			})
+		}
+	}
+
+	t.Run("matched invariants flow through Pass3 into remediation packet", func(t *testing.T) {
+		tmp := t.TempDir()
+		st, err := Open(tmp)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		repoDir := initRemediationTestRepo(t, tmp, baseSHA, headSHA)
+		realBase, realHead := remediationRepoSHAs(t, repoDir)
+
+		matched := []TouchedInvariant{
+			{
+				ID:             "inv-lock-001",
+				Title:          "Hold store mutex before updating claim",
+				Body:           "Callers must hold s.mu across claim updates.",
+				InvariantClass: "concurrency",
+				MatchKind:      "path",
+				LinkedPaths:    []string{"internal/store/claim.go"},
+				MatchedPaths:   []string{"internal/store/claim.go"},
+			},
+			{
+				ID:             "inv-coupled-002",
+				Title:          "Flush WAL before ack",
+				Body:           "Never ack before WAL fsync returns.",
+				InvariantClass: "durability",
+				MatchKind:      "caller",
+				LinkedPaths:    []string{"internal/wal/sync.go"},
+				MatchedPaths:   []string{"internal/wal/sync.go"},
+			},
+		}
+
+		var dispatched []RemediationDispatchRequest
+		mp := &MultiPassRunner{
+			Config: config.AutoReviewConfig{
+				Enabled:     true,
+				Allowlist:   []string{"snissn/*"},
+				Mode:        config.AutoReviewModeComment,
+				MinSeverity: "medium",
+			},
+			RunnerFactory:     makePassRunner(),
+			Pass3:             passthroughTestDefender{},
+			TouchedInvariants: nil, // static fallback intentionally nil
+			InvariantMatcher: func(_ context.Context, _ ReviewRequest) ([]TouchedInvariant, error) {
+				return matched, nil
+			},
+		}
+		mgr, err := NewManager(ManagerConfig{
+			Store:           st,
+			Config:          mp.Config,
+			RepoDirResolver: func(_ context.Context, _ string) (string, error) { return repoDir, nil },
+			Runner:          mp,
+			Poster:          &remediationNoopPoster{},
+			RemediationDispatcher: RemediationDispatcherFunc(func(_ context.Context, req RemediationDispatchRequest) error {
+				dispatched = append(dispatched, req)
+				return nil
+			}),
+			RemediationRecipient: "worker-551",
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		if _, err := mgr.RunOnce(context.Background(), PRCandidate{
+			Repo:     "snissn/treedb-repo-mcp",
+			PRNumber: 102,
+			BaseSHA:  realBase,
+			HeadSHA:  realHead,
+		}); err != nil {
+			t.Fatalf("RunOnce: %v", err)
+		}
+		if len(dispatched) != 1 {
+			t.Fatalf("expected 1 dispatched packet, got %d", len(dispatched))
+		}
+		var pkt RemediationPacket
+		if err := json.Unmarshal([]byte(dispatched[0].Body), &pkt); err != nil {
+			t.Fatalf("unmarshal packet: %v", err)
+		}
+		if !reflect.DeepEqual(pkt.ViolatedInvariantIDs, []string{"inv-lock-001"}) {
+			t.Fatalf("violated_invariant_ids = %v, want [inv-lock-001]", pkt.ViolatedInvariantIDs)
+		}
+		joined := strings.Join(pkt.FixConstraints, "\n")
+		if !strings.Contains(joined, "inv-lock-001") {
+			t.Fatalf("expected violated invariant inv-lock-001 in fix_constraints, got %v", pkt.FixConstraints)
+		}
+		if !strings.Contains(joined, "inv-coupled-002") {
+			t.Fatalf("expected coupled invariant inv-coupled-002 in fix_constraints, got %v", pkt.FixConstraints)
+		}
+	})
+
+	t.Run("empty matcher result does not leak static fallback invariants", func(t *testing.T) {
+		tmp := t.TempDir()
+		st, err := Open(tmp)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		repoDir := initRemediationTestRepo(t, tmp, baseSHA, headSHA)
+		realBase, realHead := remediationRepoSHAs(t, repoDir)
+
+		var dispatched []RemediationDispatchRequest
+		mp := &MultiPassRunner{
+			Config: config.AutoReviewConfig{
+				Enabled:     true,
+				Allowlist:   []string{"snissn/*"},
+				Mode:        config.AutoReviewModeComment,
+				MinSeverity: "medium",
+			},
+			RunnerFactory: makePassRunner(),
+			TouchedInvariants: []TouchedInvariant{
+				{
+					ID:           "inv-lock-001",
+					Title:        "Stale static fallback invariant",
+					Body:         "Must not leak when matcher returned empty.",
+					MatchedPaths: []string{"internal/store/claim.go"},
+				},
+			},
+			InvariantMatcher: func(_ context.Context, _ ReviewRequest) ([]TouchedInvariant, error) {
+				return nil, nil
+			},
+		}
+		mgr, err := NewManager(ManagerConfig{
+			Store:           st,
+			Config:          mp.Config,
+			RepoDirResolver: func(_ context.Context, _ string) (string, error) { return repoDir, nil },
+			Runner:          mp,
+			Poster:          &remediationNoopPoster{},
+			RemediationDispatcher: RemediationDispatcherFunc(func(_ context.Context, req RemediationDispatchRequest) error {
+				dispatched = append(dispatched, req)
+				return nil
+			}),
+			RemediationRecipient: "worker-551",
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		if _, err := mgr.RunOnce(context.Background(), PRCandidate{
+			Repo:     "snissn/treedb-repo-mcp",
+			PRNumber: 102,
+			BaseSHA:  realBase,
+			HeadSHA:  realHead,
+		}); err != nil {
+			t.Fatalf("RunOnce: %v", err)
+		}
+		if len(dispatched) != 1 {
+			t.Fatalf("expected 1 dispatched packet, got %d", len(dispatched))
+		}
+		var pkt RemediationPacket
+		if err := json.Unmarshal([]byte(dispatched[0].Body), &pkt); err != nil {
+			t.Fatalf("unmarshal packet: %v", err)
+		}
+		if len(pkt.ViolatedInvariantIDs) != 0 || len(pkt.FixConstraints) != 0 {
+			t.Fatalf("expected no leaked fallback invariants, got violated=%v constraints=%v", pkt.ViolatedInvariantIDs, pkt.FixConstraints)
+		}
+	})
+}

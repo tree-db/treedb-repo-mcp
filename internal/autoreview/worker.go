@@ -887,7 +887,9 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 
 	if m.remediationDispatcher != nil && m.remediationRecipient != "" && mode != config.AutoReviewModeDryRun && !postRes.AlreadyPosted {
 		var touched []TouchedInvariant
-		if mp, ok := m.runner.(*MultiPassRunner); ok {
+		if reportV2 != nil && len(reportV2.MatchedInvariants) > 0 {
+			touched = reportV2.MatchedInvariants
+		} else if mp, ok := m.runner.(*MultiPassRunner); ok && mp.InvariantMatcher == nil {
 			touched = mp.TouchedInvariants
 		}
 		if pkt, ok := BuildRemediationPacket(RemediationBuildInput{
