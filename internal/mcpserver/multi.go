@@ -759,6 +759,9 @@ func (s *Server) runFanOutResponse(
 	var errs []string
 	anyChildTruncated := false
 	anyBudgetExhausted := false
+	totalCandidatesEvaluated := 0
+	totalOmittedByParentCap := 0
+	totalOmittedByPostFilter := 0
 	for _, p := range parts {
 		if p.err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", p.name, p.err))
@@ -773,6 +776,9 @@ func (s *Server) runFanOutResponse(
 			merged.Mode = "mixed"
 		}
 		if p.res.Stats != nil {
+			totalCandidatesEvaluated += p.res.Stats.CandidatesEvaluated
+			totalOmittedByParentCap += p.res.Stats.OmittedByParentCap
+			totalOmittedByPostFilter += p.res.Stats.OmittedByPostFilter
 			if p.res.Stats.Truncated {
 				anyChildTruncated = true
 			}
@@ -803,6 +809,9 @@ func (s *Server) runFanOutResponse(
 	}
 
 	sort.SliceStable(allHits, func(i, j int) bool {
+		if merged.Mode == "phrase" && allHits[i].ExactLiteralMatch() != allHits[j].ExactLiteralMatch() {
+			return allHits[i].ExactLiteralMatch()
+		}
 		if allHits[i].Score != allHits[j].Score {
 			return allHits[i].Score > allHits[j].Score
 		}
@@ -828,6 +837,10 @@ func (s *Server) runFanOutResponse(
 	merged.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 	merged.Stats = &search.ResultStats{
 		ReturnedHits:             len(allHits),
+		UniqueParents:            search.CountUniqueParents(allHits),
+		CandidatesEvaluated:      totalCandidatesEvaluated,
+		OmittedByParentCap:       totalOmittedByParentCap,
+		OmittedByPostFilter:      totalOmittedByPostFilter,
 		Truncated:                truncated,
 		CandidateBudgetExhausted: anyBudgetExhausted,
 	}

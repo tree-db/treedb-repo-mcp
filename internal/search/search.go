@@ -69,6 +69,8 @@ type Hit struct {
 	MatchFields            []string                      `json:"match_fields,omitempty"`
 	MatchLine              int                           `json:"match_line,omitempty"`
 	MatchEndLine           int                           `json:"match_end_line,omitempty"`
+	MatchCount             int                           `json:"match_count,omitempty"`
+	MatchLines             []int                         `json:"match_lines,omitempty"`
 	MatchExcerpt           string                        `json:"match_excerpt,omitempty"`
 	DuplicatePaths         []string                      `json:"duplicate_paths,omitempty"`
 	OKFType                string                        `json:"okf_type,omitempty"`
@@ -85,7 +87,12 @@ type Hit struct {
 	okfHasStaleAfter       bool
 	okfStaleMalformed      bool
 	okfDeprecatedPenalized bool
+	exactLiteralMatch      bool
 }
+
+// ExactLiteralMatch reports whether this phrase_search hit contained the exact
+// query literal substring (used to rank exact matches ahead of token-only hits).
+func (h Hit) ExactLiteralMatch() bool { return h.exactLiteralMatch }
 
 // SnapshotInfo identifies the indexed repository and sync watermarks attached
 // to search and context responses so callers can verify provenance inline.
@@ -316,6 +323,10 @@ func (e *Engine) currentSnapshot() *SnapshotInfo {
 	return snap
 }
 
+// CountUniqueParents returns the number of distinct parent documents (files or
+// GitHub threads, scoped by Repo when set) represented in hits.
+func CountUniqueParents(hits []Hit) int { return countUniqueParents(hits) }
+
 func countUniqueParents(hits []Hit) int {
 	if len(hits) == 0 {
 		return 0
@@ -329,6 +340,9 @@ func countUniqueParents(hits []Hit) int {
 			key = fmt.Sprintf("gh:%d", h.Number)
 		} else {
 			key = h.Source + ":" + h.ID
+		}
+		if h.Repo != "" {
+			key = h.Repo + "\x00" + key
 		}
 		seen[key] = struct{}{}
 	}
@@ -2598,6 +2612,9 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			ovHits := e.searchOverlayPhrase(ov, opts, df, spec, maxPerParent)
 			merged := append(filtered, ovHits...)
 			sort.SliceStable(merged, func(i, j int) bool {
+				if merged[i].exactLiteralMatch != merged[j].exactLiteralMatch {
+					return merged[i].exactLiteralMatch
+				}
 				if merged[i].Score != merged[j].Score {
 					return merged[i].Score > merged[j].Score
 				}
@@ -2709,8 +2726,8 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	reqTopK := topK
 	if needsPostFilter {
 		reqTopK = min(max(topK*8, 64), 400)
-	} else if df.mode == ResponseModeLocations && colName == "repo" {
-		reqTopK = min(max(topK*3, 48), 200)
+	} else {
+		reqTopK = min(max(topK*4, 64), 200)
 	}
 
 	const phraseCandLimit = 4096
@@ -2818,6 +2835,9 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	if df.mode == ResponseModeLocations && colName == "repo" && !opts.ExcludeTests && len(hits) > 1 {
 		// Surface production files ahead of test files while preserving BM25 order within each group.
 		sort.SliceStable(hits, func(i, j int) bool {
+			if hits[i].exactLiteralMatch != hits[j].exactLiteralMatch {
+				return hits[i].exactLiteralMatch
+			}
 			return !isTestSourcePath(hits[i].Path) && isTestSourcePath(hits[j].Path)
 		})
 		for i := range hits {
@@ -5311,6 +5331,13 @@ func phraseParentKey(h Hit) string {
 	return h.Source + ":" + h.ID
 }
 
+type phraseCandidate struct {
+	hit       Hit
+	body      string
+	startLine int
+	info      phraseMatchInfo
+}
+
 type phraseCollector struct {
 	opts          PhraseOptions
 	spec          store.TextAnalyzerSpec
@@ -5320,6 +5347,8 @@ type phraseCollector struct {
 	maxPerParent  int
 	analyzer      collections.TextAnalyzer
 	analyzerOpts  *collections.TextAnalyzerOptions
+	exactCands    []phraseCandidate
+	tokenCands    []phraseCandidate
 	out           []Hit
 	seenBodies    map[string]int
 	parentCounts  map[string]int
@@ -5408,6 +5437,19 @@ func (c *phraseCollector) add(h Hit, body string, fields []struct{ name, text st
 		c.omittedPost++
 		return
 	}
+	cand := phraseCandidate{hit: h, body: body, startLine: startLine, info: info}
+	if info.exactMatched {
+		c.exactCands = append(c.exactCands, cand)
+	} else {
+		c.tokenCands = append(c.tokenCands, cand)
+	}
+}
+
+func (c *phraseCollector) emit(cand phraseCandidate) {
+	h := cand.hit
+	body := cand.body
+	startLine := cand.startLine
+	info := cand.info
 
 	var bodyHash string
 	if h.Source == "repo" && strings.TrimSpace(body) != "" {
@@ -5440,12 +5482,17 @@ func (c *phraseCollector) add(h Hit, body string, fields []struct{ name, text st
 		return
 	}
 
+	h.exactLiteralMatch = info.exactMatched
 	if len(info.matchFields) > 0 {
 		h.MatchFields = info.matchFields
 	}
 	if info.matchLine > 0 {
 		h.MatchLine = info.matchLine
 		h.MatchEndLine = info.matchEndLine
+	}
+	if info.matchCount > 1 {
+		h.MatchCount = info.matchCount
+		h.MatchLines = info.matchLines
 	}
 	switch c.df.mode {
 	case ResponseModeLocations:
@@ -5498,6 +5545,16 @@ func (c *phraseCollector) add(h Hit, body string, fields []struct{ name, text st
 	c.out = append(c.out, h)
 }
 
+func (c *phraseCollector) finalize() ([]Hit, int, int, bool) {
+	for _, cand := range c.exactCands {
+		c.emit(cand)
+	}
+	for _, cand := range c.tokenCands {
+		c.emit(cand)
+	}
+	return c.out, c.omittedCap, c.omittedPost, c.moreAfterTopK
+}
+
 func decodePhraseHybridResultsForCollection(colName string, spec store.TextAnalyzerSpec, df decodeFormat, results []collections.HybridSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool) {
 	c := newPhraseCollector(spec, df, opts, effSlop, topK, maxPerParent)
 	for _, r := range results {
@@ -5510,7 +5567,7 @@ func decodePhraseHybridResultsForCollection(colName string, spec store.TextAnaly
 		}
 		c.add(h, body, fields, startLine)
 	}
-	return c.out, c.omittedCap, c.omittedPost, c.moreAfterTopK
+	return c.finalize()
 }
 
 func decodePhraseTextResultsForCollection(colName string, spec store.TextAnalyzerSpec, df decodeFormat, results []collections.TextSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool) {
@@ -5525,7 +5582,7 @@ func decodePhraseTextResultsForCollection(colName string, spec store.TextAnalyze
 		}
 		c.add(h, body, fields, startLine)
 	}
-	return c.out, c.omittedCap, c.omittedPost, c.moreAfterTopK
+	return c.finalize()
 }
 
 func appendUniqueString(slice []string, v string) []string {

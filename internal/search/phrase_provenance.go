@@ -190,12 +190,117 @@ func buildCenteredSnippet(text string, startByte, endByte int, windowRunes int) 
 	return strings.TrimSpace(sb.String())
 }
 
+const maxPhraseMatchLines = 8
+
+// countExactSingleLineLiterals counts all non-overlapping case-insensitive
+// single-line occurrences of phrase in text and collects up to maxLines
+// distinct 1-based line numbers (when chunkStartLine > 0).
+func countExactSingleLineLiterals(text, phrase string, chunkStartLine, maxLines int) (int, []int) {
+	needle := strings.ToLower(strings.TrimSpace(phrase))
+	if needle == "" || strings.ContainsAny(needle, "\r\n") || text == "" {
+		return 0, nil
+	}
+	count := 0
+	var lines []int
+	lastLine := 0
+	lineNum := chunkStartLine
+	offset := 0
+	for offset <= len(text) {
+		nl := strings.IndexByte(text[offset:], '\n')
+		var line string
+		var nextOffset int
+		if nl < 0 {
+			line = text[offset:]
+			nextOffset = len(text) + 1
+		} else {
+			line = text[offset : offset+nl]
+			nextOffset = offset + nl + 1
+		}
+		lowerLine := strings.ToLower(line)
+		pos := 0
+		for pos <= len(lowerLine)-len(needle) {
+			idx := strings.Index(lowerLine[pos:], needle)
+			if idx < 0 {
+				break
+			}
+			count++
+			if chunkStartLine > 0 && maxLines > 0 && lineNum != lastLine && len(lines) < maxLines {
+				lines = append(lines, lineNum)
+				lastLine = lineNum
+			}
+			pos += idx + len(needle)
+		}
+		offset = nextOffset
+		lineNum++
+	}
+	return count, lines
+}
+
+// countTokenizedPhraseMatches counts non-overlapping tokenized phrase matches
+// in text (bounded by phrasePositionMatchBudget) and collects up to maxLines
+// distinct 1-based line numbers (when chunkStartLine > 0).
+func countTokenizedPhraseMatches(text string, queryTokens []collections.TextToken, slop int, analyzer collections.TextAnalyzer, analyzerOpts *collections.TextAnalyzerOptions, chunkStartLine, maxLines int) (int, []int) {
+	if len(queryTokens) == 0 || text == "" {
+		return 0, nil
+	}
+	if slop < 0 {
+		slop = 0
+	}
+	docTokens, err := collections.AnalyzeTextWithOptions(analyzer, analyzerOpts, text)
+	if err != nil || len(docTokens) < len(queryTokens) {
+		return 0, nil
+	}
+	count := 0
+	var lines []int
+	lastLine := 0
+	recordOffset := func(startByte int) {
+		count++
+		if chunkStartLine > 0 && maxLines > 0 && len(lines) < maxLines && startByte >= 0 && startByte <= len(text) {
+			ln := chunkStartLine + strings.Count(text[:startByte], "\n")
+			if ln != lastLine {
+				lines = append(lines, ln)
+				lastLine = ln
+			}
+		}
+	}
+	if len(queryTokens) == 1 {
+		want := queryTokens[0].Term
+		for _, dt := range docTokens {
+			if dt.Term == want {
+				recordOffset(dt.StartOffset)
+			}
+		}
+		return count, lines
+	}
+	first := queryTokens[0].Term
+	steps := 0
+	for i := 0; i < len(docTokens); i++ {
+		if steps >= phrasePositionMatchBudget {
+			break
+		}
+		if docTokens[i].Term != first {
+			continue
+		}
+		if endOffset, matched := matchPhraseFrom(docTokens, i, queryTokens, 1, 0, slop, &steps); matched {
+			recordOffset(docTokens[i].StartOffset)
+			// Advance past the matched span to avoid overlapping recounts.
+			for i+1 < len(docTokens) && docTokens[i+1].StartOffset < endOffset {
+				i++
+			}
+		}
+	}
+	return count, lines
+}
+
 type phraseMatchInfo struct {
 	matched      bool
+	exactMatched bool
 	bodyMatched  bool
 	matchFields  []string
 	matchLine    int
 	matchEndLine int
+	matchCount   int
+	matchLines   []int
 	matchExcerpt string
 	snippet      string
 }
@@ -210,17 +315,18 @@ func analyzePhraseMatch(fields []struct{ name, text string }, chunkStartLine int
 		if strings.TrimSpace(f.text) == "" {
 			continue
 		}
-		var sb, eb int
-		var ok bool
-		if exactLiteral {
-			sb, eb, ok = findExactSingleLineLiteral(f.text, phrase)
-		} else {
+		sb, eb, exactOK := findExactSingleLineLiteral(f.text, phrase)
+		ok := exactOK
+		if !ok && !exactLiteral {
 			sb, eb, ok = findTokenizedPhraseSpan(f.text, qTokens, slop, analyzer, analyzerOpts)
 		}
 		if !ok {
 			continue
 		}
 		info.matched = true
+		if exactOK {
+			info.exactMatched = true
+		}
 		info.matchFields = append(info.matchFields, f.name)
 		if f.name == "body" {
 			info.bodyMatched = true
@@ -229,6 +335,17 @@ func analyzePhraseMatch(fields []struct{ name, text string }, chunkStartLine int
 			if chunkStartLine > 0 {
 				info.matchLine = chunkStartLine + strings.Count(f.text[:sb], "\n")
 				info.matchEndLine = chunkStartLine + strings.Count(f.text[:eb], "\n")
+			}
+			var cnt int
+			var lines []int
+			if exactOK {
+				cnt, lines = countExactSingleLineLiterals(f.text, phrase, chunkStartLine, maxPhraseMatchLines)
+			} else {
+				cnt, lines = countTokenizedPhraseMatches(f.text, qTokens, slop, analyzer, analyzerOpts, chunkStartLine, maxPhraseMatchLines)
+			}
+			if cnt > 1 {
+				info.matchCount = cnt
+				info.matchLines = lines
 			}
 		} else if info.matchExcerpt == "" {
 			info.matchExcerpt = f.text[sb:eb]

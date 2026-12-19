@@ -1996,17 +1996,17 @@ func (e *Engine) searchOverlayPhrase(
 		var fileHits []Hit
 		for _, ch := range f.Chunks {
 			var startB, endB int
-			var matched bool
+			var matched, exactMatch bool
 			matchField := "body"
-			if opts.ExactLiteral {
-				startB, endB, matched = findExactSingleLineLiteral(ch.Body, phrase)
-				if !matched && !opts.BodyOnly {
-					if sb, eb, ok := findExactSingleLineLiteral(ch.Path, phrase); ok {
-						startB, endB, matched = sb, eb, true
-						matchField = "path"
-					}
+			startB, endB, exactMatch = findExactSingleLineLiteral(ch.Body, phrase)
+			matched = exactMatch
+			if !matched && !opts.BodyOnly {
+				if sb, eb, ok := findExactSingleLineLiteral(ch.Path, phrase); ok {
+					startB, endB, matched, exactMatch = sb, eb, true, true
+					matchField = "path"
 				}
-			} else {
+			}
+			if !matched && !opts.ExactLiteral {
 				startB, endB, matched = findTokenizedPhraseSpan(ch.Body, qToks, opts.Slop, spec.Analyzer, spec.Options)
 				if !matched && !opts.BodyOnly {
 					if sb, eb, ok := findTokenizedPhraseSpan(ch.Path, qToks, opts.Slop, spec.Analyzer, spec.Options); ok {
@@ -2021,23 +2021,24 @@ func (e *Engine) searchOverlayPhrase(
 			snip, matchedTerms := extractSnippet(ch.Body, phrase, spec.Analyzer, spec.Options)
 			ord := ch.ChunkOrdinal
 			h := Hit{
-				ID:           ch.ID,
-				Source:       "repo",
-				Score:        10.0 + float64(len(qToks)),
-				ScoreKind:    "overlay_phrase",
-				Title:        ch.Title,
-				Path:         ch.Path,
-				Ext:          ch.Ext,
-				Lang:         ch.Lang,
-				Heading:      ch.Heading,
-				StartLine:    ch.StartLine,
-				EndLine:      ch.EndLine,
-				ChunkOrdinal: &ord,
-				ChunkCount:   ch.ChunkCount,
-				MatchFields:  []string{matchField},
-				MatchedTerms: matchedTerms,
-				Snippet:      snip,
-				contentHash:  contentBodyHash(ch.Body),
+				ID:                ch.ID,
+				Source:            "repo",
+				Score:             10.0 + float64(len(qToks)),
+				ScoreKind:         "overlay_phrase",
+				Title:             ch.Title,
+				Path:              ch.Path,
+				Ext:               ch.Ext,
+				Lang:              ch.Lang,
+				Heading:           ch.Heading,
+				StartLine:         ch.StartLine,
+				EndLine:           ch.EndLine,
+				ChunkOrdinal:      &ord,
+				ChunkCount:        ch.ChunkCount,
+				MatchFields:       []string{matchField},
+				MatchedTerms:      matchedTerms,
+				Snippet:           snip,
+				contentHash:       contentBodyHash(ch.Body),
+				exactLiteralMatch: exactMatch,
 			}
 			if matchField == "body" {
 				exBudget := 240
@@ -2048,6 +2049,17 @@ func (e *Engine) searchOverlayPhrase(
 				h.MatchLine = ml
 				h.MatchEndLine = me
 				h.MatchExcerpt = ex
+				var cnt int
+				var lines []int
+				if exactMatch {
+					cnt, lines = countExactSingleLineLiterals(ch.Body, phrase, ch.StartLine, maxPhraseMatchLines)
+				} else {
+					cnt, lines = countTokenizedPhraseMatches(ch.Body, qToks, opts.Slop, spec.Analyzer, spec.Options, ch.StartLine, maxPhraseMatchLines)
+				}
+				if cnt > 1 {
+					h.MatchCount = cnt
+					h.MatchLines = lines
+				}
 			}
 			applyHitBodyFormat(&h, ch.Body, ch.StartLine, ch.Path, phrase, spec, ovDF)
 			fileHits = append(fileHits, h)
