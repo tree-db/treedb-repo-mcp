@@ -242,3 +242,87 @@ func TestHandleReviewContext_HunksPaginationBoundsAndUnsupportedPaths(t *testing
 		}
 	}
 }
+
+func TestHandleReviewContext_HunksSingleWindowExceedsPageBudgetFallback(t *testing.T) {
+	repoDir := t.TempDir()
+	runEvidenceGit(t, repoDir, "init")
+	if err := os.MkdirAll(filepath.Join(repoDir, "pkg"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	writeFile("pkg/huge.go", "package pkg\nfunc Huge() {}\n")
+	writeFile("pkg/tail.go", "package pkg\nfunc Tail() int { return 1 }\n")
+	runEvidenceGit(t, repoDir, "add", ".")
+	runEvidenceGit(t, repoDir, "commit", "-m", "base")
+	baseSHA := runEvidenceGit(t, repoDir, "rev-parse", "HEAD")
+
+	// Single 5-line hunk with >20 KiB on one line triggers single-window >16 KiB fallback.
+	writeFile("pkg/huge.go", "package pkg\nvar Big = `"+strings.Repeat("a", 20_000)+"`\n")
+	writeFile("pkg/tail.go", "package pkg\nfunc Tail() int { return 2 }\n")
+	runEvidenceGit(t, repoDir, "add", ".")
+	runEvidenceGit(t, repoDir, "commit", "-m", "head")
+	headSHA := runEvidenceGit(t, repoDir, "rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DisableGitHub = true
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	srv := New(st, nil)
+
+	text1, isErr := callEvidenceTool(t, srv, "review_context", map[string]any{
+		"view":     "hunks",
+		"base_ref": baseSHA,
+		"ref":      headSHA,
+		"offset":   0,
+	})
+	if isErr {
+		t.Fatalf("page 1 error: %s", text1)
+	}
+	if len(text1) > reviewPageLimit {
+		t.Fatalf("fallback page exceeded 16 KiB: %d", len(text1))
+	}
+	var p1 reviewHunksPage
+	if err := json.Unmarshal([]byte(text1), &p1); err != nil {
+		t.Fatalf("unmarshal p1: %v", err)
+	}
+	if len(p1.Files) != 1 || p1.Files[0].Path != "pkg/huge.go" || p1.Files[0].Status != "unavailable" || !p1.Files[0].Truncated {
+		t.Fatalf("expected truncated unavailable fallback for pkg/huge.go, got %+v", p1.Files)
+	}
+	if p1.NextOffset != 1 || p1.PageToken == "" {
+		t.Fatalf("expected continuation to offset 1, got next=%d token=%q", p1.NextOffset, p1.PageToken)
+	}
+
+	text2, isErr := callEvidenceTool(t, srv, "review_context", map[string]any{
+		"view":       "hunks",
+		"base_ref":   baseSHA,
+		"ref":        headSHA,
+		"offset":     p1.NextOffset,
+		"page_token": p1.PageToken,
+	})
+	if isErr {
+		t.Fatalf("page 2 error: %s", text2)
+	}
+	var p2 reviewHunksPage
+	if err := json.Unmarshal([]byte(text2), &p2); err != nil {
+		t.Fatalf("unmarshal p2: %v", err)
+	}
+	if len(p2.Files) != 1 || p2.Files[0].Path != "pkg/tail.go" || p2.Files[0].Status != "indexed" {
+		t.Fatalf("expected indexed pkg/tail.go on page 2, got %+v", p2.Files)
+	}
+}

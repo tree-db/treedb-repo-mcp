@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 func TestReviewPageBudget(t *testing.T) {
@@ -156,5 +157,49 @@ func TestReviewPageOversizedPrefix(t *testing.T) {
 	var page sourcePage
 	if got.IsError || json.Unmarshal([]byte(got.Content[0].Text), &page) != nil || len(page.Files) != 1 || page.Files[0].Content != "ok" || page.Next == nil || page.Next.StartLine != 2 {
 		t.Fatalf("lost fitting prefix: %+v", got)
+	}
+}
+
+func TestReviewPageResult_OutlineSurfacesDeterministicSignalsWithinBudget(t *testing.T) {
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	resp := search.ReviewContextResponse{
+		Repo: "org/repo",
+		Snapshot: &search.ReviewSnapshot{
+			BaseCommit:     baseSHA,
+			VerifiedCommit: headSHA,
+			Drift:          false,
+		},
+		ChangedFiles: []search.ChangedFileSummary{{Path: "pkg/a.go", Status: "M"}},
+		PackageGraphDelta: &search.PackageGraphDelta{
+			AddedEdges: []search.PackageEdgeDelta{{}},
+		},
+		CIGates: &store.CITopologySummary{
+			SchemaVersion: 1,
+			Workflows:     []store.CIWorkflowSummary{{Name: "CI", }},
+		},
+		MissingCoChanges: []store.CoChangeHint{
+			{File: "pkg/b.go", TriggeredBy: "pkg/a.go", CoChangeCount: 8, FileCount: 9, Probability: 0.89},
+		},
+		PotentialClones: []search.SemanticCloneHint{
+			{AddedSymbol: "NewHelper", AddedPath: "pkg/a.go", AddedStartLine: 10, AddedEndLine: 25, MatchPath: "pkg/util.go", MatchStartLine: 1, MatchEndLine: 15},
+		},
+	}
+	res := reviewPageResult(resp, reviewContextParams{View: "outline", BaseRef: baseSHA, Ref: headSHA})
+	if res.IsError {
+		t.Fatalf("unexpected error: %+v", res)
+	}
+	if len(res.Content[0].Text) > reviewPageLimit {
+		t.Fatalf("outline page exceeded %d bytes: %d", reviewPageLimit, len(res.Content[0].Text))
+	}
+	var page reviewPage
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &page); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if page.PackageGraphDelta == nil || page.CIGates == nil || len(page.MissingCoChanges) != 1 || len(page.PotentialClones) != 1 {
+		t.Fatalf("expected all 4 deterministic signals on outline page 0, got %+v", page)
+	}
+	if page.Counts.MissingCoChanges != 1 || page.Counts.PotentialClones != 1 {
+		t.Fatalf("expected signal counts populated, got %+v", page.Counts)
 	}
 }

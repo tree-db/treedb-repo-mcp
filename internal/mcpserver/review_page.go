@@ -7,6 +7,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 const reviewPageLimit = 16 << 10
@@ -63,6 +64,8 @@ type reviewCounts struct {
 	UncoveredBranches int `json:"uncovered_branches,omitempty"`
 	Memories          int `json:"memories"`
 	StaleMemories     int `json:"stale_memories"`
+	MissingCoChanges  int `json:"missing_cochanges,omitempty"`
+	PotentialClones   int `json:"potential_clones,omitempty"`
 	Notes             int `json:"notes"`
 }
 
@@ -75,11 +78,15 @@ type reviewPage struct {
 	NextOffset     int                          `json:"next_offset,omitempty"`
 	PageToken      string                       `json:"page_token,omitempty"`
 	ChangedFiles   []search.ChangedFileSummary  `json:"changed_files,omitempty"`
-	ChangedSymbols []search.ChangedSymbolDelta  `json:"changed_symbols,omitempty"`
-	Impact         *search.ReviewImpact         `json:"impact,omitempty"`
-	TestCoverage   *search.ReviewTestCoverage   `json:"test_coverage,omitempty"`
-	Memories       []search.ReviewMemorySummary `json:"memories,omitempty"`
-	Notes          []string                     `json:"notes,omitempty"`
+	ChangedSymbols    []search.ChangedSymbolDelta  `json:"changed_symbols,omitempty"`
+	PackageGraphDelta *search.PackageGraphDelta    `json:"package_graph_delta,omitempty"`
+	Impact            *search.ReviewImpact         `json:"impact,omitempty"`
+	TestCoverage      *search.ReviewTestCoverage   `json:"test_coverage,omitempty"`
+	CIGates           *store.CITopologySummary     `json:"ci_gates,omitempty"`
+	MissingCoChanges  []store.CoChangeHint         `json:"missing_cochanges,omitempty"`
+	PotentialClones   []search.SemanticCloneHint   `json:"potential_clones,omitempty"`
+	Memories          []search.ReviewMemorySummary `json:"memories,omitempty"`
+	Notes             []string                     `json:"notes,omitempty"`
 }
 
 // reviewPageResult is a projection of the completed legacy result. Recompute on
@@ -96,7 +103,7 @@ func reviewPageResult(r search.ReviewContextResponse, p reviewContextParams) too
 	callers, tests := impact.UntouchedCallers, impact.UntouchedTestFiles
 	impact.UntouchedCallers = nil
 	impact.UntouchedTestFiles = nil
-	counts := reviewCounts{Files: len(r.ChangedFiles), Symbols: len(r.ChangedSymbols), Callers: len(callers), Tests: len(tests), Memories: len(r.Memories), Notes: len(r.Notes)}
+	counts := reviewCounts{Files: len(r.ChangedFiles), Symbols: len(r.ChangedSymbols), Callers: len(callers), Tests: len(tests), Memories: len(r.Memories), MissingCoChanges: len(r.MissingCoChanges), PotentialClones: len(r.PotentialClones), Notes: len(r.Notes)}
 	var tc search.ReviewTestCoverage
 	if r.TestCoverage != nil {
 		tc = *r.TestCoverage
@@ -167,6 +174,27 @@ func reviewPageResult(r search.ReviewContextResponse, p reviewContextParams) too
 			page.Memories = r.Memories[lo:hi]
 			lo, hi = bounds(counts.Notes)
 			page.Notes = r.Notes[lo:hi]
+			if start == 0 {
+				// Surface compact #610/#614/#618/#619 deterministic signals on outline page 1
+				// only when they fit comfortably inside the 16 KiB page budget.
+				withSignals := page
+				withSignals.PackageGraphDelta = r.PackageGraphDelta
+				withSignals.CIGates = r.CIGates
+				if len(r.MissingCoChanges) > 5 {
+					withSignals.MissingCoChanges = r.MissingCoChanges[:5]
+				} else if len(r.MissingCoChanges) > 0 {
+					withSignals.MissingCoChanges = r.MissingCoChanges
+				}
+				if len(r.PotentialClones) > 5 {
+					withSignals.PotentialClones = r.PotentialClones[:5]
+				} else if len(r.PotentialClones) > 0 {
+					withSignals.PotentialClones = r.PotentialClones
+				}
+				cand := jsonToolResult(withSignals)
+				if !cand.IsError && len(cand.Content) > 0 && len(cand.Content[0].Text) <= reviewPageLimit {
+					return cand
+				}
+			}
 		case "symbols":
 			page.ChangedSymbols = r.ChangedSymbols[start:end]
 		case "callers":
