@@ -731,7 +731,11 @@ func (e *Engine) reviewContextWithOverlay(
 	if evInput != nil {
 		evInput.allChangedSymbols = allChangedSymbols
 	}
-	resp.PotentialClones = e.detectReviewSemanticClones(ctx, repoDir, entries, blobsByOID, allChangedSymbols, changedFilesSet, defaultSemanticCloneMinScore)
+	var maskedPaths map[string]struct{}
+	if ov != nil {
+		maskedPaths = ov.MaskedPaths
+	}
+	resp.PotentialClones = e.detectReviewSemanticClones(ctx, repoDir, entries, blobsByOID, allChangedSymbols, changedFilesSet, maskedPaths, defaultSemanticCloneMinScore)
 	symbolsTruncated := false
 	if len(allChangedSymbols) > maxSymbols {
 		allChangedSymbols = allChangedSymbols[:maxSymbols]

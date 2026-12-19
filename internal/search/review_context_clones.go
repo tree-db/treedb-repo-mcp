@@ -206,6 +206,7 @@ func (e *Engine) detectReviewSemanticClones(
 	blobsByOID map[string][]byte,
 	changedSymbols []ChangedSymbolDelta,
 	changedFilesSet map[string]struct{},
+	maskedPaths map[string]struct{},
 	minScore float64,
 ) []SemanticCloneHint {
 	if e == nil || e.store == nil || !e.store.HasEmbedder() || e.store.RepoChunks == nil {
@@ -325,12 +326,25 @@ func (e *Engine) detectReviewSemanticClones(
 			if cloneCtx.Err() != nil {
 				break
 			}
-			buf := vectorSearchBufPool.Get().(*collections.VectorIndexSearchBuffer)
-			buf.Reset()
-			vResp, searchErr := e.store.RepoChunks.SearchVectorIndexWithBuffer(vOpts, buf)
-			vStats := vResp.Stats
-			if searchErr == nil {
-				kept = kept[:0]
+			type vecSearchResult struct {
+				kept  []ownedVectorCandidate
+				stats collections.VectorIndexSearchStats
+				err   error
+			}
+			doneCh := make(chan vecSearchResult, 1)
+			go func() {
+				buf := vectorSearchBufPool.Get().(*collections.VectorIndexSearchBuffer)
+				buf.Reset()
+				defer func() {
+					buf.Reset()
+					vectorSearchBufPool.Put(buf)
+				}()
+				vResp, searchErr := e.store.RepoChunks.SearchVectorIndexWithBuffer(vOpts, buf)
+				if searchErr != nil {
+					doneCh <- vecSearchResult{stats: vResp.Stats, err: searchErr}
+					return
+				}
+				var out []ownedVectorCandidate
 				for _, r := range vResp.Results {
 					if r.Score < minScore {
 						continue
@@ -340,18 +354,29 @@ func (e *Engine) detectReviewSemanticClones(
 					if _, changed := changedFilesSet[parent]; changed {
 						continue
 					}
-					kept = append(kept, ownedVectorCandidate{
+					if _, masked := maskedPaths[parent]; masked {
+						continue
+					}
+					out = append(out, ownedVectorCandidate{
 						id:    id,
 						score: r.Score,
 					})
 				}
-				buf.Reset()
-				vectorSearchBufPool.Put(buf)
+				doneCh <- vecSearchResult{kept: out, stats: vResp.Stats}
+			}()
+			var res vecSearchResult
+			select {
+			case res = <-doneCh:
+			case <-cloneCtx.Done():
+				kept = nil
+				attempt = maxVectorAttempts
+				continue
+			}
+			if res.err == nil {
+				kept = res.kept
 				break
 			}
-			buf.Reset()
-			vectorSearchBufPool.Put(buf)
-			if !isRetryablePreparedVectorErr(searchErr, vStats) {
+			if !isRetryablePreparedVectorErr(res.err, res.stats) {
 				kept = nil
 				break
 			}
