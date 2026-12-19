@@ -818,6 +818,79 @@ func TestManager_RunOnce_PopulatesPackageGraphDiffAndMermaid(t *testing.T) {
 	}
 }
 
+func TestComputeGoPackageGraphDiff_RenamedFileIncludesSourcePackage(t *testing.T) {
+	tmp := t.TempDir()
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustGit := func(args ...string) string {
+		t.Helper()
+		out, err := runGitCommand(context.Background(), workDir, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(workDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustGit("init", "-b", "main")
+	mustGit("config", "user.email", "test@example.com")
+	mustGit("config", "user.name", "Test")
+
+	writeFile("go.mod", "module example.com/demo\n\ngo 1.25\n")
+	writeFile("internal/store/store.go", "package store\n\nfunc Open() int { return 1 }\n")
+	// Keep package name identical so git detects an exact R100 rename on git mv.
+	writeFile("internal/old/importer.go", "package shared\n\nimport \"example.com/demo/internal/store\"\n\nfunc Run() int { return store.Open() }\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "base with sole importer in internal/old")
+	baseSHA := mustGit("rev-parse", "HEAD")
+
+	if err := os.MkdirAll(filepath.Join(workDir, "internal/new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustGit("mv", "internal/old/importer.go", "internal/new/importer.go")
+	mustGit("commit", "-m", "rename sole importer to internal/new")
+	headSHA := mustGit("rev-parse", "HEAD")
+
+	// Sanity check: default git diff detects this as an R100 rename.
+	statusOut := mustGit("diff", "--name-status", "--merge-base", baseSHA, headSHA, "--")
+	if !strings.HasPrefix(statusOut, "R100\t") {
+		t.Fatalf("expected R100 rename in git diff, got %q", statusOut)
+	}
+
+	diff := computeGoPackageGraphDiff(context.Background(), workDir, baseSHA, headSHA, nil)
+	if diff == nil {
+		t.Fatalf("expected non-nil PackageGraphDiff for cross-directory rename")
+	}
+	wantAdded := []PackageEdgeDiff{{FromPkg: "internal/new", ToPkg: "internal/store", Kind: "import"}}
+	wantRemoved := []PackageEdgeDiff{{FromPkg: "internal/old", ToPkg: "internal/store", Kind: "import"}}
+	if !reflect.DeepEqual(diff.AddedEdges, wantAdded) {
+		t.Fatalf("AddedEdges=%+v want %+v", diff.AddedEdges, wantAdded)
+	}
+	if !reflect.DeepEqual(diff.RemovedEdges, wantRemoved) {
+		t.Fatalf("RemovedEdges=%+v want %+v", diff.RemovedEdges, wantRemoved)
+	}
+
+	mermaid := RenderMermaidArchitectureDiff(diff, nil)
+	if !strings.Contains(mermaid, "internal/old") ||
+		!strings.Contains(mermaid, "internal/new") ||
+		!strings.Contains(mermaid, "internal/store") ||
+		!strings.Contains(mermaid, "added · import") ||
+		!strings.Contains(mermaid, "removed · import") {
+		t.Fatalf("expected both added and removed edges in Mermaid diff, got:\n%s", mermaid)
+	}
+}
+
 type passthroughTestDefender struct{}
 
 func (passthroughTestDefender) Defend(_ context.Context, req Pass3DefendRequest) (Pass3DefendResult, error) {

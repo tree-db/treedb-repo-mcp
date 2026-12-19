@@ -354,7 +354,7 @@ func computeGoPackageGraphDiff(
 	repoDir, baseSHA, headSHA string,
 	hunks map[string][]DiffHunk,
 ) *PackageGraphDiff {
-	changedFiles := collectChangedFilesFromDiff(ctx, repoDir, baseSHA, headSHA, hunks)
+	changedFiles := collectChangedFilesForGraphDiff(ctx, repoDir, baseSHA, headSHA, hunks)
 	if len(changedFiles) == 0 {
 		return nil
 	}
@@ -428,6 +428,39 @@ func computeGoPackageGraphDiff(
 		RemovedEdges: removed,
 		Truncated:    truncated,
 	}
+}
+
+// collectChangedFilesForGraphDiff enumerates changed paths between baseSHA and
+// headSHA with rename detection disabled so moves across directories include
+// both the source and destination packages.
+func collectChangedFilesForGraphDiff(ctx context.Context, repoDir, baseSHA, headSHA string, hunks map[string][]DiffHunk) []string {
+	seen := make(map[string]struct{}, len(hunks))
+	if out, err := runGitCommand(ctx, repoDir, "diff", "--name-only", "--no-renames", "-z", "--merge-base", baseSHA, headSHA, "--"); err == nil {
+		for _, tok := range bytes.Split(out, []byte{0}) {
+			if len(tok) == 0 {
+				continue
+			}
+			if clean, ok := validateCitedPath(string(tok)); ok {
+				seen[clean] = struct{}{}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		for f := range hunks {
+			if clean, ok := validateCitedPath(f); ok {
+				seen[clean] = struct{}{}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	files := make([]string, 0, len(seen))
+	for f := range seen {
+		files = append(files, f)
+	}
+	sort.Strings(files)
+	return files
 }
 
 func readGoModulePathAtCommit(ctx context.Context, repoDir, commitSHA string) string {
