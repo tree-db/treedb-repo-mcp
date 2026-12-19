@@ -1,0 +1,168 @@
+name: Reconcile TreeDB
+run-name: Sync TreeDB ${{ inputs.engine_tag || github.event.client_payload.engine_tag }}
+on:
+  schedule:
+    - cron: '39 8 * * *'
+  repository_dispatch:
+    types: [treedb-released]
+  workflow_dispatch:
+    inputs:
+      engine_tag:
+        description: Stable engine tag, or empty to scan for outstanding releases
+        type: string
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: sync-treedb
+  queue: max
+env:
+  GOWORK: 'off'
+  GOFLAGS: ''
+  GOPROXY: https://proxy.golang.org
+  FIRST_STABLE: ${{ vars.FIRST_STABLE }}
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main' && vars.TREEDB_RELEASE_ENABLED == 'true'
+    environment: dependency-updates
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    outputs:
+      ready: ${{ steps.prepare.outputs.ready }}
+      recover: ${{ steps.prepare.outputs.recover }}
+      completed: ${{ steps.prepare.outputs.completed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: python3 -B -m unittest discover -s .github/release/l
+      - uses: actions/create-github-app-token@v2
+        id: updater
+        with:
+          app-id: ${{ vars.UPDATE_APP_ID }}
+          private-key: ${{ secrets.UPDATE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-actions: write
+          permission-pull-requests: write
+      - id: prepare
+        env:
+          ENGINE_TAG: ${{ inputs.engine_tag || github.event.client_payload.engine_tag }}
+          REVIEWED_AUTO_MERGE: ${{ vars.REVIEWED_AUTO_MERGE }}
+          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
+          GH_TOKEN: ${{ steps.updater.outputs.token }}
+        run: python3 -B .github/release/l/sync.py prepare
+      - uses: actions/upload-artifact@v4
+        if: steps.prepare.outputs.ready == 'true'
+        with:
+          name: mcp-ready-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ready.json
+          if-no-files-found: error
+
+  authorize:
+    needs: prepare
+    if: needs.prepare.outputs.ready == 'true' && needs.prepare.outputs.recover != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcp-ready-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+      - env:
+          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/release/l/sync.py authorize
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-authorization-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/authorization.json
+          if-no-files-found: error
+
+  promote:
+    needs: [prepare, authorize]
+    if: >-
+      always() && needs.prepare.result == 'success' && needs.prepare.outputs.ready == 'true' &&
+      (needs.authorize.result == 'success' ||
+       (needs.authorize.result == 'skipped' && needs.prepare.outputs.recover == 'true'))
+    environment: release-publisher
+    permissions:
+      actions: write
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcp-ready-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+      - env:
+          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/release/l/sync.py stage
+      - uses: actions/create-github-app-token@v2
+        id: writer
+        with:
+          app-id: ${{ vars.WRITER_APP_ID }}
+          private-key: ${{ secrets.WRITER_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-actions: read
+          permission-administration: read
+      - env:
+          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
+          GH_TOKEN: ${{ steps.writer.outputs.token }}
+          WRITER_ID: ${{ vars.WRITER_APP_ID }}
+        run: python3 -B .github/release/l/sync.py promote
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-promotion-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/promotion.json
+          if-no-files-found: error
+
+  finalize:
+    needs: promote
+    runs-on: ubuntu-latest
+    timeout-minutes: 42
+    permissions:
+      contents: write
+      actions: write
+    outputs:
+      completed: ${{ steps.finalize.outputs.completed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcp-promotion-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+      - id: finalize
+        env:
+          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/release/l/sync.py finalize
+
+  notify:
+    continue-on-error: true
+    needs: [prepare, finalize]
+    if: always() && (needs.finalize.outputs.completed != '' || needs.prepare.outputs.completed != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.TREEDB_RECONCILE_TOKEN }}
+          ENGINE_TAG: ${{ needs.finalize.outputs.completed || needs.prepare.outputs.completed }}
+        run: gh workflow run reconcile-release.yml --ref main -R tree-db/treedb -f engine_tag="$ENGINE_TAG"

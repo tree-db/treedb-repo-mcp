@@ -1,11 +1,23 @@
 name: Release
+run-name: ${{ inputs.authorization_run && format('Promote MCP {0} from sync {1}/{2}', inputs.engine_tag, inputs.authorization_run, inputs.authorization_attempt) || 'MCP release checks' }}
 
 on:
-  push:
-    tags:
-      - "v*"
+  pull_request:
+    paths:
+      - '.github/release/l/**'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/sync-treedb.yml'
   workflow_dispatch:
     inputs:
+      engine_tag:
+        description: Stable engine tag for an authorized promotion
+        type: string
+      authorization_run:
+        description: Protected sync authorization run ID
+        type: string
+      authorization_attempt:
+        description: Protected sync authorization run attempt
+        type: string
       tag:
         description: "Version label for dry-run build artifacts (does not publish a GitHub Release)"
         required: false
@@ -15,10 +27,22 @@ permissions:
   contents: read
 
 env:
+  GOWORK: 'off'
   GOPROXY: https://proxy.golang.org,direct
 
 jobs:
+  publisher-tests:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s .github/release/l
+
   verify:
+    if: github.event_name == 'workflow_dispatch' && inputs.authorization_run == '' && inputs.engine_tag == '' && inputs.authorization_attempt == ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -29,7 +53,8 @@ jobs:
       - name: Vet and Test
         run: |
           go vet ./...
-          go test -race ./...
+          go test -trimpath -race ./internal/...
+          go test -race ./cmd/treedb-repo-mcp
 
   build:
     needs: verify
@@ -58,11 +83,7 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            VERSION="${GITHUB_REF_NAME}"
-          else
-            VERSION="${INPUT_TAG:-v0.0.0-dev}"
-          fi
+          VERSION="${INPUT_TAG:-v0.0.0-dev}"
           case "${VERSION}" in
             *[!A-Za-z0-9._+-]*|"")
               echo "Invalid version string: ${VERSION}" >&2
@@ -84,7 +105,6 @@ jobs:
           mkdir -p dist
 
           go build \
-            -trimpath \
             -ldflags "-s -w -X github.com/tree-db/treedb-repo-mcp/internal/mcpserver.ServerVersion=${VERSION}" \
             -o "${STAGE}/treedb-repo-mcp" \
             ./cmd/treedb-repo-mcp
@@ -112,12 +132,10 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  publish:
+  dry-run-bundle:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      contents: write
     steps:
       - name: Download all target archives
         uses: actions/download-artifact@v4
@@ -141,24 +159,32 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        env:
+  mcp-release:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      inputs.authorization_run != '' && inputs.authorization_attempt != '' && inputs.engine_tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: mcp-promotion-${{ inputs.engine_tag }}
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          EXTRA_FLAGS=""
-          case "${TAG}" in
-            *-*) EXTRA_FLAGS="--prerelease" ;;
-          esac
-          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/*.tar.gz dist/SHA256SUMS --repo "${GITHUB_REPOSITORY}" --clobber
-          else
-            # shellcheck disable=SC2086
-            gh release create "${TAG}" dist/*.tar.gz dist/SHA256SUMS \
-              --repo "${GITHUB_REPOSITORY}" \
-              --title "${TAG}" \
-              --generate-notes \
-              ${EXTRA_FLAGS}
-          fi
+          ENGINE_TAG: ${{ inputs.engine_tag }}
+          AUTHORIZATION_RUN: ${{ inputs.authorization_run }}
+          AUTHORIZATION_ATTEMPT: ${{ inputs.authorization_attempt }}
+        run: python3 -B .github/release/l/sync.py publish
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-release
+          path: ${{ runner.temp }}/result/
+          if-no-files-found: error
+          overwrite: true
