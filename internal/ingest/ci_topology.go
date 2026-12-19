@@ -1,6 +1,8 @@
 package ingest
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -603,6 +605,15 @@ func collectWorkflowSHAs(meta map[string]RepoFileMeta) map[string]string {
 	return out
 }
 
+func computeWorkflowFingerprint(retainedPaths []string, totalCount int, workflowSHAs map[string]string) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "total=%d\n", totalCount)
+	for _, p := range retainedPaths {
+		fmt.Fprintf(h, "%s\x00%s\n", p, workflowSHAs[p])
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func ciTopologyEqualIgnoringTime(a, b store.CITopologySummary) bool {
 	if !slices.Equal(a.Warnings, b.Warnings) || len(a.Workflows) != len(b.Workflows) {
 		return false
@@ -713,7 +724,12 @@ func syncCITopology(
 		wantTruncationWarning = formatWorkflowTruncationWarning(len(workflowPaths))
 	}
 
-	changed := !hasTopo || workflowsDeleted || hasUntracked || len(prevWorkflowSHAs) != len(currWorkflowSHAs)
+	currFingerprint := computeWorkflowFingerprint(retainedPaths, len(workflowPaths), currWorkflowSHAs)
+	fingerprintMatches := hasTopo && existingTopo != nil &&
+		existingTopo.WorkflowFingerprint != "" &&
+		existingTopo.WorkflowFingerprint == currFingerprint
+
+	changed := !hasTopo || workflowsDeleted || hasUntracked || !fingerprintMatches || len(prevWorkflowSHAs) != len(currWorkflowSHAs)
 	if !changed && existingTopo != nil {
 		// Detect additions/deletions of workflow files excluded from RepoFilesMeta (e.g., .yaml).
 		cachedPaths := make([]string, 0, len(existingTopo.Workflows))
@@ -761,7 +777,8 @@ func syncCITopology(
 		}
 		summary.Warnings = warnings
 	}
-	if hasUntracked && hasTopo && existingTopo != nil && ciTopologyEqualIgnoringTime(*existingTopo, summary) {
+	summary.WorkflowFingerprint = currFingerprint
+	if hasUntracked && fingerprintMatches && ciTopologyEqualIgnoringTime(*existingTopo, summary) {
 		return nil
 	}
 	return st.PutCITopology(summary)

@@ -32,10 +32,11 @@ type CIWorkflowSummary struct {
 // CITopologySummary is the cached static CI-topology map persisted natively in
 // TreeDB ColSyncState under CITopologyStateKey (zero sidecar files or caches).
 type CITopologySummary struct {
-	SchemaVersion int                 `json:"schema_version,omitempty"`
-	Workflows     []CIWorkflowSummary `json:"workflows,omitempty"`
-	UpdatedAtUnix int64               `json:"updated_at_unix,omitempty"`
-	Warnings      []string            `json:"warnings,omitempty"`
+	SchemaVersion       int                 `json:"schema_version,omitempty"`
+	Workflows           []CIWorkflowSummary `json:"workflows,omitempty"`
+	UpdatedAtUnix       int64               `json:"updated_at_unix,omitempty"`
+	Warnings            []string            `json:"warnings,omitempty"`
+	WorkflowFingerprint string              `json:"workflow_fingerprint,omitempty"`
 }
 
 // IsEmpty reports whether summary contains no workflow entries or warnings.
@@ -115,6 +116,8 @@ func DecodeCITopologySummary(raw []byte, out *CITopologySummary) error {
 			out.UpdatedAtUnix, err = jsoncodec.Int64(val, dt)
 		case "warnings":
 			out.Warnings, err = jsoncodec.StringSlice(val, dt, &scratch)
+		case "workflow_fingerprint":
+			out.WorkflowFingerprint, err = jsoncodec.String(val, dt, &scratch)
 		case "workflows":
 			if dt == jsonparser.Null {
 				out.Workflows = nil

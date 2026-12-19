@@ -51,7 +51,8 @@ func TestStore_CITopologyRoundTripReopen(t *testing.T) {
 				ParseNote:    "yaml: line 1: did not find expected ',' or ']'",
 			},
 		},
-		Warnings: []string{".github/workflows/broken.yml: malformed workflow YAML"},
+		Warnings:            []string{".github/workflows/broken.yml: malformed workflow YAML"},
+		WorkflowFingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	}
 
 	if err := st.PutCITopology(want); err != nil {

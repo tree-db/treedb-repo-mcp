@@ -224,3 +224,105 @@ func TestSyncCITopology_CappedUnchangedSyncIsNoOpAndDetectsCountChanges(t *testi
 		t.Fatalf("after adding extra workflow: Warnings=%v want Warnings[0]=%q", topo4.Warnings, wantWarnMore)
 	}
 }
+
+func TestSyncCITopology_InterruptedSyncRebuildsOnFingerprintMismatch(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	dataDir := filepath.Join(tmp, "db")
+	wfDir := filepath.Join(repoDir, ".github", "workflows")
+	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rel := ".github/workflows/ci.yml"
+	wfPath := filepath.Join(repoDir, filepath.FromSlash(rel))
+	if err := os.WriteFile(wfPath, []byte("name: CI\non: pull_request\njobs:\n  test:\n    steps:\n      - run: go test -short ./...\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := os.OpenRoot(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	st, err := store.Open(config.Config{RepoDir: repoDir, DataDir: dataDir, DisableGitHub: true}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	allFiles := []string{rel}
+	metaV1 := map[string]RepoFileMeta{rel: {SHA256: "sha-v1"}}
+	if err := syncCITopology(st, root, allFiles, nil, metaV1, false); err != nil {
+		t.Fatalf("initial syncCITopology: %v", err)
+	}
+	topoV1, ok, err := st.GetCITopology()
+	if err != nil || !ok {
+		t.Fatalf("GetCITopology v1: ok=%v err=%v", ok, err)
+	}
+	if topoV1.WorkflowFingerprint == "" {
+		t.Fatalf("expected non-empty WorkflowFingerprint after initial sync")
+	}
+
+	// Simulate an interrupted sync: ci.yml on disk and repo_files_meta were updated
+	// to v2, but the prior sync aborted before updating ci_topology. On the next
+	// sync, prevWorkflowSHAs matches currWorkflowSHAs (both sha-v2).
+	if err := os.WriteFile(wfPath, []byte("name: CI\non: pull_request\njobs:\n  test:\n    steps:\n      - run: go test -race ./...\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	metaV2 := map[string]RepoFileMeta{rel: {SHA256: "sha-v2"}}
+	prevV2 := collectWorkflowSHAs(metaV2)
+	if err := syncCITopology(st, root, allFiles, prevV2, metaV2, false); err != nil {
+		t.Fatalf("recovery syncCITopology (stale fingerprint): %v", err)
+	}
+	topoV2, ok, err := st.GetCITopology()
+	if err != nil || !ok {
+		t.Fatalf("GetCITopology v2: ok=%v err=%v", ok, err)
+	}
+	if topoV2.WorkflowFingerprint == topoV1.WorkflowFingerprint || topoV2.WorkflowFingerprint == "" {
+		t.Fatalf("expected WorkflowFingerprint updated from %q, got %q", topoV1.WorkflowFingerprint, topoV2.WorkflowFingerprint)
+	}
+	if len(topoV2.Workflows) != 1 || !slices.Contains(topoV2.Workflows[0].Commands, "go test -race ./...") {
+		t.Fatalf("expected refreshed ci.yml commands after interrupted sync, got %+v", topoV2.Workflows)
+	}
+
+	// Unchanged sync with matching fingerprint stays a no-op.
+	const sentinelUnix int64 = 42
+	topoV2.UpdatedAtUnix = sentinelUnix
+	if err := st.PutCITopology(*topoV2); err != nil {
+		t.Fatalf("PutCITopology sentinel: %v", err)
+	}
+	if err := syncCITopology(st, root, allFiles, prevV2, metaV2, false); err != nil {
+		t.Fatalf("noop syncCITopology: %v", err)
+	}
+	topoNoop, ok, err := st.GetCITopology()
+	if err != nil || !ok {
+		t.Fatalf("GetCITopology noop: ok=%v err=%v", ok, err)
+	}
+	if topoNoop.UpdatedAtUnix != sentinelUnix {
+		t.Fatalf("expected unchanged sync to be no-op (UpdatedAtUnix=%d, want %d)", topoNoop.UpdatedAtUnix, sentinelUnix)
+	}
+
+	// Missing fingerprint (legacy cached topology) must also trigger a rebuild.
+	if err := os.WriteFile(wfPath, []byte("name: CI\non: pull_request\njobs:\n  test:\n    steps:\n      - run: go vet ./...\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	topoNoop.WorkflowFingerprint = ""
+	if err := st.PutCITopology(*topoNoop); err != nil {
+		t.Fatalf("PutCITopology empty fingerprint: %v", err)
+	}
+	if err := syncCITopology(st, root, allFiles, prevV2, metaV2, false); err != nil {
+		t.Fatalf("recovery syncCITopology (missing fingerprint): %v", err)
+	}
+	topoV3, ok, err := st.GetCITopology()
+	if err != nil || !ok {
+		t.Fatalf("GetCITopology v3: ok=%v err=%v", ok, err)
+	}
+	if topoV3.WorkflowFingerprint == "" {
+		t.Fatalf("expected missing WorkflowFingerprint to be populated on rebuild")
+	}
+	if len(topoV3.Workflows) != 1 || !slices.Contains(topoV3.Workflows[0].Commands, "go vet ./...") {
+		t.Fatalf("expected refreshed ci.yml commands when fingerprint missing, got %+v", topoV3.Workflows)
+	}
+}
