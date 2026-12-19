@@ -371,31 +371,32 @@ func scanGoUncoveredBranches(filePath string, raw []byte, hunks []DiffHunkRange,
 }
 
 type goBranchVisitor struct {
-	filePath     string
-	fset         *token.FileSet
-	lines        [][]byte
-	hunks        []DiffHunkRange
-	syms         []branchCandidateSym
-	seen         map[branchDedupKey]struct{}
-	hints        []UncoveredBranchHint
-	inCommHeader bool
+	filePath       string
+	fset           *token.FileSet
+	lines          [][]byte
+	hunks          []DiffHunkRange
+	syms           []branchCandidateSym
+	seen           map[branchDedupKey]struct{}
+	hints          []UncoveredBranchHint
+	inSelectHinted bool
+	inCommHeader   bool
 }
 
-func (v *goBranchVisitor) add(pos token.Pos, kind string) {
+func (v *goBranchVisitor) add(pos token.Pos, kind string) bool {
 	if !pos.IsValid() || len(v.hints) > maxReviewUncoveredBranchHints {
-		return
+		return false
 	}
 	line := v.fset.PositionFor(pos, false).Line
 	if line <= 0 || !lineInHunks(line, v.hunks) {
-		return
+		return false
 	}
 	symName, uncovered := matchUncoveredBranchSymbol(line, v.syms)
 	if !uncovered {
-		return
+		return false
 	}
 	dk := branchDedupKey{line: line, kind: kind}
 	if _, dup := v.seen[dk]; dup {
-		return
+		return true
 	}
 	v.seen[dk] = struct{}{}
 	v.hints = append(v.hints, UncoveredBranchHint{
@@ -405,6 +406,7 @@ func (v *goBranchVisitor) add(pos token.Pos, kind string) {
 		Kind:    kind,
 		Snippet: branchLineSnippet(v.lines, line),
 	})
+	return true
 }
 
 func (v *goBranchVisitor) Visit(node ast.Node) ast.Visitor {
@@ -417,12 +419,19 @@ func (v *goBranchVisitor) Visit(node ast.Node) ast.Visitor {
 			v.add(n.If, "err_check")
 		}
 	case *ast.SelectStmt:
-		v.add(n.Select, "select")
+		prev := v.inSelectHinted
+		v.inSelectHinted = v.add(n.Select, "select")
+		if n.Body != nil {
+			ast.Walk(v, n.Body)
+		}
+		v.inSelectHinted = prev
+		return nil
 	case *ast.CommClause:
-		// Suppress double-flagging `case <-ch:` header alongside its enclosing select.
+		// Suppress double-flagging `case <-ch:` header only when its enclosing select
+		// actually produced a hint; a new case added to an unchanged select must still be flagged.
 		if n.Comm != nil {
 			prev := v.inCommHeader
-			v.inCommHeader = true
+			v.inCommHeader = v.inSelectHinted
 			ast.Walk(v, n.Comm)
 			v.inCommHeader = prev
 		}

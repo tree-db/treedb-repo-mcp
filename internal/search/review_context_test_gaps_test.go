@@ -448,4 +448,55 @@ def py_untested_risky(err):
 			t.Fatalf("uncovered_branches not deterministically sorted: prev=%+v cur=%+v", prev, cur)
 		}
 	}
+
+	// Verify a newly added `case <-ch:` inside an unchanged existing select is still flagged.
+	runGitCommit(t, repoDir, "checkout", "-b", "feat-existing-select", "main")
+	writeFile("pkg/core/waiter.go", `package core
+
+func WaitExisting(a, b <-chan struct{}) {
+	select {
+	case <-a:
+		return
+	}
+}
+`)
+	runGitCommit(t, repoDir, "add", "pkg/core/waiter.go")
+	runGitCommit(t, repoDir, "commit", "-m", "add existing select")
+	selBaseSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	writeFile("pkg/core/waiter.go", `package core
+
+func WaitExisting(a, b <-chan struct{}) {
+	select {
+	case <-a:
+		return
+	case <-b:
+		return
+	}
+}
+`)
+	runGitCommit(t, repoDir, "add", "pkg/core/waiter.go")
+	runGitCommit(t, repoDir, "commit", "-m", "add case to existing select")
+	selHeadSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+	runGitCommit(t, repoDir, "checkout", "main")
+
+	selResp, err := eng.ReviewContext(ctx, search.ReviewContextOptions{
+		BaseRef: selBaseSHA,
+		Ref:     selHeadSHA,
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext(existing select): %v", err)
+	}
+	if selResp.TestCoverage == nil || len(selResp.TestCoverage.UncoveredBranches) == 0 {
+		t.Fatalf("expected uncovered branch hint for new case in existing select, got %+v", selResp.TestCoverage)
+	}
+	foundCase := false
+	for _, h := range selResp.TestCoverage.UncoveredBranches {
+		if h.Path == "pkg/core/waiter.go" && h.Kind == "select" && h.Line == 7 {
+			foundCase = true
+		}
+	}
+	if !foundCase {
+		t.Fatalf("expected select hint at pkg/core/waiter.go:7, got %+v", selResp.TestCoverage.UncoveredBranches)
+	}
 }
