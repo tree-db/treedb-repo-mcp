@@ -74,6 +74,8 @@ LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS = """Return ONLY a single valid JSON object (
   ],
   "pass1": {
     "change_layers": ["layer name: concise before->after summary"],
+    "layers_total": 1,
+    "layers_covered": 1,
     "claim_ledger": ["concrete PR claim checked against code"],
     "claims_total": 1,
     "claims_covered": 1
@@ -93,7 +95,7 @@ LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS = """Return ONLY a single valid JSON object (
     "defender_skipped": true
   }
 }
-The `pass1`, `pass2`, and `pass3` telemetry objects are optional structured records for layered qualification scoring; omit or set `tokens` to 0 if unknown. When Pass 3 Defender evaluates draft findings, populate `false_positive_drafts`, `false_positive_kept`, `true_positive_drafts`, and `true_positive_kept` as integer counts (use `0` when skipped or no drafts exist). If there are no genuine bugs or material defects in this PR, return `"findings": []` and set `"defender_skipped": true` (do NOT invent nitpicks or speculative issues)."""
+The `pass1`, `pass2`, and `pass3` telemetry objects are optional structured records for layered qualification scoring; omit or set `tokens` to 0 if unknown. In `pass1`, populate `layers_total`/`layers_covered` and `claims_total`/`claims_covered` as integer counts matching the non-empty structured entries in `change_layers` and `claim_ledger` (use `0` when empty or unknown). When Pass 3 Defender evaluates draft findings, populate `false_positive_drafts`, `false_positive_kept`, `true_positive_drafts`, and `true_positive_kept` as integer counts (use `0` when skipped or no drafts exist). Set `"defender_skipped": true` ONLY when Pass 3 Defender was not executed because there were zero draft findings (`"draft_findings": 0`) — never because Defender ran and disproved drafts (set `"defender_skipped": false` in that case, even if `"findings": []`). If there are no genuine bugs or material defects in this PR, return `"findings": []` (do NOT invent nitpicks or speculative issues)."""
 
 SKILL_REVIEW_LEGACY = """## TreeDB Code Review Playbook (Pre-Wave-3)
 You have a pre-indexed local `treedb` MCP server for this repository.

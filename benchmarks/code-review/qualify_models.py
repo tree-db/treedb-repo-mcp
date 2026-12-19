@@ -67,6 +67,103 @@ def _percentile(values: Sequence[float], pct: float) -> float:
     return round(float(ordered[rank]), 3)
 
 
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _is_nonempty_structured_entry(entry: Any) -> bool:
+    if isinstance(entry, str):
+        return bool(entry.strip())
+    if isinstance(entry, dict):
+        return any(
+            (isinstance(v, str) and bool(v.strip()))
+            or _is_finite_number(v)
+            or (isinstance(v, (list, dict)) and len(v) > 0)
+            for v in entry.values()
+        )
+    return False
+
+
+def _valid_entries(raw: Any) -> list[Any] | None:
+    if not isinstance(raw, list):
+        return None
+    return [entry for entry in raw if _is_nonempty_structured_entry(entry)]
+
+
+def _expected_task_count(
+    task: dict[str, Any],
+    *,
+    count_keys: tuple[str, ...],
+    list_keys: tuple[str, ...],
+) -> float | None:
+    for key in count_keys:
+        val = task.get(key)
+        if _is_finite_number(val) and float(val) > 0:
+            return float(val)
+    for key in list_keys:
+        entries = _valid_entries(task.get(key))
+        if entries:
+            return float(len(entries))
+    return None
+
+
+def _compute_pass1_coverage(
+    p1: dict[str, Any],
+    task: dict[str, Any],
+    *,
+    entries_key: str,
+    covered_key: str,
+    total_key: str,
+    task_count_keys: tuple[str, ...],
+    task_list_keys: tuple[str, ...],
+) -> float | None:
+    """Compute bounded [0.0, 1.0] Pass 1 coverage against an explicit denominator.
+
+    Never fabricates 1.0 from telemetry presence, bare lists, or empty entries.
+    """
+    valid = _valid_entries(p1.get(entries_key))
+    raw_total = p1.get(total_key)
+    raw_cov = p1.get(covered_key)
+    task_total = _expected_task_count(task, count_keys=task_count_keys, list_keys=task_list_keys)
+
+    if task_total is not None:
+        if _is_finite_number(raw_cov):
+            cov = min(float(raw_cov), float(len(valid))) if valid is not None else float(raw_cov)
+        elif valid is not None:
+            cov = float(len(valid))
+        else:
+            return None
+        return max(0.0, min(1.0, cov / task_total))
+
+    if _is_finite_number(raw_total) and float(raw_total) > 0 and _is_finite_number(raw_cov):
+        cov = min(float(raw_cov), float(len(valid))) if valid is not None else float(raw_cov)
+        return max(0.0, min(1.0, cov / float(raw_total)))
+
+    return None
+
+
+def _is_valid_defender_skip(p3: dict[str, Any] | None) -> bool:
+    """Credit a zero-cost Defender skip only when draft_findings is zero."""
+    if not isinstance(p3, dict):
+        return False
+    if p3.get("defender_skipped") is False:
+        return False
+    drafts = p3.get("draft_findings")
+    if drafts is None:
+        no_drafts = True
+    else:
+        no_drafts = _is_finite_number(drafts) and float(drafts) == 0.0
+    if not no_drafts:
+        return False
+    for key in ("false_positive_drafts", "true_positive_drafts"):
+        val = p3.get(key)
+        if val is not None and (not _is_finite_number(val) or float(val) != 0.0):
+            return False
+    return p3.get("defender_skipped") is True or (
+        _is_finite_number(drafts) and float(drafts) == 0.0
+    )
+
+
 def _fmt_rate(val: float | None) -> str:
     if val is None:
         return "n/a"
@@ -487,20 +584,32 @@ def score_qualification_trials(
             p1 = tr.get("pass1") if isinstance(tr.get("pass1"), dict) else None
             if p1 is not None:
                 is_valid = bool(p1.get("valid_json", tr.get("ok", False)))
-                layers = p1.get("change_layers")
-                if isinstance(layers, list):
+                layer_cov = _compute_pass1_coverage(
+                    p1,
+                    task,
+                    entries_key="change_layers",
+                    covered_key="layers_covered",
+                    total_key="layers_total",
+                    task_count_keys=("expected_layers_total", "expected_layer_count", "layers_total"),
+                    task_list_keys=("expected_layers",),
+                )
+                if layer_cov is not None:
                     saw_layer_telemetry = True
-                    layer_scores.append(1.0 if len(layers) >= 1 else 0.0)
+                    layer_scores.append(layer_cov)
                 else:
                     layer_scores.append(0.0)
-                c_total = p1.get("claims_total")
-                c_cov = p1.get("claims_covered")
-                if isinstance(c_total, (int, float)) and c_total > 0 and isinstance(c_cov, (int, float)):
+                claim_cov = _compute_pass1_coverage(
+                    p1,
+                    task,
+                    entries_key="claim_ledger",
+                    covered_key="claims_covered",
+                    total_key="claims_total",
+                    task_count_keys=("expected_claims_total", "expected_claim_count", "claims_total"),
+                    task_list_keys=("expected_claims",),
+                )
+                if claim_cov is not None:
                     saw_claim_telemetry = True
-                    claim_scores.append(max(0.0, min(1.0, float(c_cov) / float(c_total))))
-                elif isinstance(p1.get("claim_ledger"), list):
-                    saw_claim_telemetry = True
-                    claim_scores.append(1.0 if len(p1["claim_ledger"]) >= 1 else 0.0)
+                    claim_scores.append(claim_cov)
                 else:
                     claim_scores.append(0.0)
             else:
@@ -563,8 +672,9 @@ def score_qualification_trials(
                 )
 
             p3 = tr.get("pass3") if isinstance(tr.get("pass3"), dict) else None
+            is_defender_skip = bool(tr.get("ok", False)) and _is_valid_defender_skip(p3)
             if p3 is not None and bool(tr.get("ok", False)):
-                if is_clean and (p3.get("defender_skipped") is True or p3.get("draft_findings") == 0):
+                if is_clean and is_defender_skip:
                     clean_skipped += 1
                     total_clean_skipped += 1
                 if isinstance(p3.get("false_positive_drafts"), (int, float)) and isinstance(
@@ -593,7 +703,7 @@ def score_qualification_trials(
                         "is_clean": True,
                         "ok": bool(tr.get("ok", False)),
                         "findings_count": len(findings),
-                        "defender_skipped": bool(p3 and p3.get("defender_skipped")),
+                        "defender_skipped": is_defender_skip,
                     }
                 )
 

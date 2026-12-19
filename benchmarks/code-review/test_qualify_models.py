@@ -203,6 +203,8 @@ class TestQualifyManifestAndArms(unittest.TestCase):
                 ],
                 "pass1": {
                     "change_layers": ["rollover: preserves fence", "text_search: readview"],
+                    "layers_total": 2,
+                    "layers_covered": 2,
                     "claim_ledger": ["zero-lock fence holds across rollover"],
                     "claims_total": 1,
                     "claims_covered": 1,
@@ -860,6 +862,8 @@ class TestQualifyModelsScorecard(unittest.TestCase):
                 "pass1": {
                     "valid_json": True,
                     "change_layers": ["rollover", "text_search", "tests"],
+                    "layers_covered": 3,
+                    "layers_total": 3,
                     "claim_ledger": ["zero-lock fence", "exact-seal"],
                     "claims_covered": 2,
                     "claims_total": 2,
@@ -923,6 +927,8 @@ class TestQualifyModelsScorecard(unittest.TestCase):
                 "pass1": {
                     "valid_json": True,
                     "change_layers": ["telemetry", "tests"],
+                    "layers_covered": 2,
+                    "layers_total": 2,
                     "claim_ledger": ["p95 >= p50"],
                     "claims_covered": 1,
                     "claims_total": 1,
@@ -1144,7 +1150,10 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         }
 
         # Layers present, claim telemetry omitted -> claim_coverage is None -> BORDERLINE, not QUALIFIED.
-        only_layers = {**base, "pass1": {"valid_json": True, "change_layers": ["layer_a"]}}
+        only_layers = {
+            **base,
+            "pass1": {"valid_json": True, "change_layers": ["layer_a"], "layers_total": 1, "layers_covered": 1},
+        }
         rep_layers = qm.score_qualification_trials([only_layers], manifest=manifest)
         p1_layers = rep_layers["scorecard"][0]["pass1"]
         self.assertEqual(p1_layers["layer_coverage"], 1.0)
@@ -1175,13 +1184,21 @@ class TestQualifyModelsScorecard(unittest.TestCase):
             self.assertIn(f'"{key}"', rre.LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS)
 
         # Ensure the example JSON object inside LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS parses cleanly
-        # and supplies the exact Defender fields consumed by score_qualification_trials().
+        # and supplies the exact Pass 1 coverage and Pass 3 Defender fields consumed by score_qualification_trials().
         start = rre.LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS.index("{")
         end = rre.LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS.rindex("}") + 1
         example = json.loads(rre.LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS[start:end])
+        for key in ("layers_total", "layers_covered", "claims_total", "claims_covered"):
+            self.assertIn(key, example["pass1"])
+            self.assertIsInstance(example["pass1"][key], int)
         for key in required_keys:
             self.assertIn(key, example["pass3"])
             self.assertIsInstance(example["pass3"][key], int)
+        self.assertIn("draft_findings", rre.LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS)
+        self.assertNotIn(
+            'return `"findings": []` and set `"defender_skipped": true`',
+            rre.LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS,
+        )
 
     def test_missing_pass1_telemetry_reduces_coverage_and_failed_clean_controls_excluded(self) -> None:
         manifest = self._build_manifest_for_scoring()
@@ -1198,6 +1215,8 @@ class TestQualifyModelsScorecard(unittest.TestCase):
                 "pass1": {
                     "valid_json": True,
                     "change_layers": ["layer_a"],
+                    "layers_total": 1,
+                    "layers_covered": 1,
                     "claim_ledger": ["claim_a"],
                     "claims_total": 1,
                     "claims_covered": 1,
@@ -1452,6 +1471,153 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         self.assertEqual(p3_ok["fp_suppression_rate"], 1.0)
         self.assertEqual(p3_ok["tp_preservation_rate"], 1.0)
         self.assertEqual(p3_ok["status"], qm.STATUS_QUALIFIED)
+
+    def test_pass1_empty_or_bare_lists_cannot_fabricate_coverage(self) -> None:
+        manifest = self._build_manifest_for_scoring()
+        base = {
+            "task": manifest["tasks"][0],
+            "arm": "arm6_layered_ci_complement",
+            "model": "model-p1-cov",
+            "reasoning_effort": "medium",
+            "ok": True,
+            "wall_seconds": 5.0,
+            "total_tokens": 5000,
+            "input_tokens": 4000,
+            "output_tokens": 1000,
+            "findings": [],
+        }
+
+        # Empty-string entries without denominators cannot produce coverage or QUALIFIED.
+        empty_rep = qm.score_qualification_trials(
+            [{**base, "pass1": {"valid_json": True, "change_layers": [""], "claim_ledger": [""]}}],
+            manifest=manifest,
+        )
+        p1_empty = empty_rep["scorecard"][0]["pass1"]
+        self.assertIsNone(p1_empty["layer_coverage"])
+        self.assertIsNone(p1_empty["claim_coverage"])
+        self.assertNotEqual(p1_empty["status"], qm.STATUS_QUALIFIED)
+
+        # Bare non-empty lists without layers_total/claims_total (or manifest counts) yield None.
+        bare_rep = qm.score_qualification_trials(
+            [{**base, "pass1": {"valid_json": True, "change_layers": ["layer_a"], "claim_ledger": ["claim_a"]}}],
+            manifest=manifest,
+        )
+        p1_bare = bare_rep["scorecard"][0]["pass1"]
+        self.assertIsNone(p1_bare["layer_coverage"])
+        self.assertIsNone(p1_bare["claim_coverage"])
+        self.assertNotEqual(p1_bare["status"], qm.STATUS_QUALIFIED)
+
+        # Empty-content entries with self-reported counts are clamped to 0.0 valid entries.
+        spoofed_rep = qm.score_qualification_trials(
+            [
+                {
+                    **base,
+                    "pass1": {
+                        "valid_json": True,
+                        "change_layers": ["", "   ", {"layer": ""}],
+                        "layers_total": 1,
+                        "layers_covered": 1,
+                        "claim_ledger": [""],
+                        "claims_total": 1,
+                        "claims_covered": 1,
+                    },
+                }
+            ],
+            manifest=manifest,
+        )
+        p1_spoofed = spoofed_rep["scorecard"][0]["pass1"]
+        self.assertEqual(p1_spoofed["layer_coverage"], 0.0)
+        self.assertEqual(p1_spoofed["claim_coverage"], 0.0)
+        self.assertEqual(p1_spoofed["status"], qm.STATUS_NOT_QUALIFIED)
+
+        # Task manifest expected layers override smaller self-reported totals.
+        manifest_with_expected = copy.deepcopy(manifest)
+        manifest_with_expected["tasks"][0]["expected_layers"] = ["rollover", "readview", "tests", "docs"]
+        partial_rep = qm.score_qualification_trials(
+            [
+                {
+                    **base,
+                    "pass1": {
+                        "valid_json": True,
+                        "change_layers": [{"layer": "rollover", "summary": "a->b"}, "readview: fence"],
+                        "layers_total": 2,
+                        "layers_covered": 2,
+                        "claim_ledger": ["claim_a"],
+                        "claims_total": 2,
+                        "claims_covered": 1,
+                    },
+                }
+            ],
+            manifest=manifest_with_expected,
+        )
+        p1_partial = partial_rep["scorecard"][0]["pass1"]
+        self.assertAlmostEqual(p1_partial["layer_coverage"], 0.5)
+        self.assertAlmostEqual(p1_partial["claim_coverage"], 0.5)
+        self.assertEqual(p1_partial["status"], qm.STATUS_NOT_QUALIFIED)
+
+    def test_contradictory_defender_skip_not_credited(self) -> None:
+        manifest = self._build_manifest_for_scoring()
+        clean_base = {
+            "task": manifest["tasks"][1],
+            "arm": "arm6_layered_ci_complement",
+            "model": "model-p3-skip",
+            "reasoning_effort": "medium",
+            "ok": True,
+            "wall_seconds": 4.0,
+            "total_tokens": 4000,
+            "findings": [],
+        }
+
+        # Defender ran on 2 drafts and disproved both, yet reported defender_skipped=True.
+        contradictory = {
+            **clean_base,
+            "pass3": {
+                "draft_findings": 2,
+                "kept_findings": 0,
+                "disproved_findings": 2,
+                "false_positive_drafts": 2,
+                "false_positive_kept": 0,
+                "true_positive_drafts": 0,
+                "true_positive_kept": 0,
+                "defender_skipped": True,
+            },
+        }
+        rep_contra = qm.score_qualification_trials([contradictory], manifest=manifest)
+        self.assertEqual(rep_contra["scorecard"][0]["pass3"]["clean_pr_zero_cost_skip_rate"], 0.0)
+        self.assertEqual(rep_contra["budget_summary"]["clean_prs_defender_skipped"], 0)
+        self.assertFalse(rep_contra["per_task"][0]["defender_skipped"])
+
+        # Contradictory false_positive_drafts > 0 with draft_findings=0 is also rejected.
+        contra_fp = {
+            **clean_base,
+            "pass3": {
+                "draft_findings": 0,
+                "false_positive_drafts": 2,
+                "defender_skipped": True,
+            },
+        }
+        rep_fp = qm.score_qualification_trials([contra_fp], manifest=manifest)
+        self.assertEqual(rep_fp["scorecard"][0]["pass3"]["clean_pr_zero_cost_skip_rate"], 0.0)
+        self.assertFalse(rep_fp["per_task"][0]["defender_skipped"])
+
+        # Explicit defender_skipped=False with draft_findings=0 is not credited as a skip.
+        not_skipped = {
+            **clean_base,
+            "pass3": {"draft_findings": 0, "defender_skipped": False},
+        }
+        rep_ns = qm.score_qualification_trials([not_skipped], manifest=manifest)
+        self.assertEqual(rep_ns["scorecard"][0]["pass3"]["clean_pr_zero_cost_skip_rate"], 0.0)
+        self.assertFalse(rep_ns["per_task"][0]["defender_skipped"])
+
+        # Genuine skip (draft_findings=0, defender_skipped=True) IS credited.
+        genuine = {
+            **clean_base,
+            "pass3": {"draft_findings": 0, "kept_findings": 0, "defender_skipped": True},
+        }
+        rep_ok = qm.score_qualification_trials([genuine], manifest=manifest)
+        self.assertEqual(rep_ok["scorecard"][0]["pass3"]["clean_pr_zero_cost_skip_rate"], 1.0)
+        self.assertEqual(rep_ok["budget_summary"]["clean_prs_defender_skipped"], 1)
+        self.assertTrue(rep_ok["per_task"][0]["defender_skipped"])
 
     def test_cli_dry_run_on_checked_in_qualify_n8(self) -> None:
         buf = io.StringIO()
