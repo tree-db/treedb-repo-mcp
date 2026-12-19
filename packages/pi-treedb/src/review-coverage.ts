@@ -111,8 +111,24 @@ function suggestedRangeKey(typoKey: string): string {
   return "end_line";
 }
 
+function isActiveIncompatibleMode(name: string, value: unknown): boolean {
+  if (value === undefined) return false;
+  if (name === "full" || name === "outline" || name === "include_image") {
+    return value !== false;
+  }
+  if (name === "start_page" || name === "end_page") {
+    return value !== 0;
+  }
+  // chunk_ordinal (including 0) is always active when present.
+  return true;
+}
+
+function findActiveIncompatibleMode(obj: Row): string | undefined {
+  return INCOMPATIBLE_MODES.find((name) => isActiveIncompatibleMode(name, obj[name]));
+}
+
 function findBatchOnlySingleMode(obj: Row): string | undefined {
-  return BATCH_ONLY_SINGLE_MODES.find((name) => obj[name] !== undefined);
+  return BATCH_ONLY_SINGLE_MODES.find((name) => isActiveIncompatibleMode(name, obj[name]));
 }
 
 function findLineRangeTypoKey(obj: Row): string | undefined {
@@ -177,6 +193,15 @@ export class ReviewCoverage {
       return { kind: "passthrough" };
     }
     const batch = input.paths !== undefined;
+    if (boundRanges && rawMaxBytes !== undefined) {
+      const topIncompat = findActiveIncompatibleMode(input);
+      if (topIncompat) {
+        return {
+          kind: "block",
+          reason: `Invalid get_file_context: max_bytes cannot be combined with "${topIncompat}" (omit "${topIncompat}" and pass explicit start_line and end_line, e.g. ${RANGE_EXAMPLE}).`,
+        };
+      }
+    }
     if (boundRanges && batch) {
       const topBatchMode = findBatchOnlySingleMode(input);
       if (topBatchMode) {
@@ -203,6 +228,15 @@ export class ReviewCoverage {
       const item = record(rawPaths[index]);
       if (!item) {
         return { kind: "passthrough" };
+      }
+      if (boundRanges && rawMaxBytes !== undefined) {
+        const itemIncompat = findActiveIncompatibleMode(item);
+        if (itemIncompat) {
+          return {
+            kind: "block",
+            reason: `Invalid get_file_context at path index ${index}: max_bytes cannot be combined with "${itemIncompat}" (omit "${itemIncompat}" and pass explicit start_line and end_line, e.g. ${RANGE_EXAMPLE}).`,
+          };
+        }
       }
       if (boundRanges && batch) {
         const itemBatchMode = findBatchOnlySingleMode(item);
