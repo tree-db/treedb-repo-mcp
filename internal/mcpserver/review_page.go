@@ -53,13 +53,17 @@ func (p reviewContextParams) pageError() string {
 }
 
 type reviewCounts struct {
-	Files         int `json:"files"`
-	Symbols       int `json:"symbols"`
-	Callers       int `json:"callers"`
-	Tests         int `json:"tests"`
-	Memories      int `json:"memories"`
-	StaleMemories int `json:"stale_memories"`
-	Notes         int `json:"notes"`
+	Files             int `json:"files"`
+	Symbols           int `json:"symbols"`
+	Callers           int `json:"callers"`
+	Tests             int `json:"tests"`
+	PRTestCallers     int `json:"pr_test_callers,omitempty"`
+	ExistingTests     int `json:"existing_test_callers,omitempty"`
+	UntestedSymbols   int `json:"untested_changed_symbols,omitempty"`
+	UncoveredBranches int `json:"uncovered_branches,omitempty"`
+	Memories          int `json:"memories"`
+	StaleMemories     int `json:"stale_memories"`
+	Notes             int `json:"notes"`
 }
 
 type reviewPage struct {
@@ -93,12 +97,21 @@ func reviewPageResult(r search.ReviewContextResponse, p reviewContextParams) too
 	impact.UntouchedCallers = nil
 	impact.UntouchedTestFiles = nil
 	counts := reviewCounts{Files: len(r.ChangedFiles), Symbols: len(r.ChangedSymbols), Callers: len(callers), Tests: len(tests), Memories: len(r.Memories), Notes: len(r.Notes)}
+	var tc search.ReviewTestCoverage
+	if r.TestCoverage != nil {
+		tc = *r.TestCoverage
+		counts.PRTestCallers = len(tc.PRTestCallers)
+		counts.ExistingTests = len(tc.ExistingTestCallers)
+		counts.UntestedSymbols = len(tc.UntestedChangedSymbols)
+		counts.UncoveredBranches = len(tc.UncoveredBranches)
+	}
 	for _, m := range r.Memories {
 		if m.StaleCodeWarning {
 			counts.StaleMemories++
 		}
 	}
-	total := map[string]int{"outline": counts.Files + counts.Symbols + counts.Memories + counts.Notes, "symbols": counts.Symbols, "callers": counts.Callers, "tests": counts.Tests, "memories": counts.Memories}[p.View]
+	testsTotal := counts.Tests + counts.PRTestCallers + counts.ExistingTests + counts.UntestedSymbols + counts.UncoveredBranches
+	total := map[string]int{"outline": counts.Files + counts.Symbols + counts.Memories + counts.Notes, "symbols": counts.Symbols, "callers": counts.Callers, "tests": testsTotal, "memories": counts.Memories}[p.View]
 	start := p.Offset
 	if start < 0 || start >= total && start != 0 {
 		return errToolResult("review_context: offset outside view, restart at zero")
@@ -161,11 +174,30 @@ func reviewPageResult(r search.ReviewContextResponse, p reviewContextParams) too
 			c.UntouchedCallers = callers[start:end]
 			page.Impact = &c
 		case "tests":
+			pos := 0
+			bounds := func(size int) (int, int) {
+				lo, hi := min(size, max(0, start-pos)), min(size, max(0, end-pos))
+				pos += size
+				return lo, hi
+			}
 			c := impact
-			c.UntouchedTestFiles = tests[start:end]
+			lo, hi := bounds(counts.Tests)
+			c.UntouchedTestFiles = tests[lo:hi]
 			page.Impact = &c
-			if start == 0 {
-				page.TestCoverage = r.TestCoverage
+			if r.TestCoverage != nil {
+				var ptc search.ReviewTestCoverage
+				lo, hi = bounds(counts.PRTestCallers)
+				ptc.PRTestCallers = tc.PRTestCallers[lo:hi]
+				lo, hi = bounds(counts.ExistingTests)
+				ptc.ExistingTestCallers = tc.ExistingTestCallers[lo:hi]
+				lo, hi = bounds(counts.UntestedSymbols)
+				ptc.UntestedChangedSymbols = tc.UntestedChangedSymbols[lo:hi]
+				lo, hi = bounds(counts.UncoveredBranches)
+				ptc.UncoveredBranches = tc.UncoveredBranches[lo:hi]
+				ptc.Truncated = tc.Truncated
+				if len(ptc.PRTestCallers) > 0 || len(ptc.ExistingTestCallers) > 0 || len(ptc.UntestedChangedSymbols) > 0 || len(ptc.UncoveredBranches) > 0 || ptc.Truncated {
+					page.TestCoverage = &ptc
+				}
 			}
 		case "memories":
 			page.Memories = r.Memories[start:end]
