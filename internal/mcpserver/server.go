@@ -1975,7 +1975,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			return errToolResult("path and paths are mutually exclusive")
 		}
 		if !hasPath && !hasPaths {
-			return errToolResult("path or paths is required")
+			return errToolResult(`path or paths is required (e.g. path="pkg/x.go", start_line=1, end_line=120 or paths=[{"path":"pkg/x.go","start_line":1,"end_line":120}])`)
 		}
 		if params.MaxBytes != nil {
 			return s.readSourcePage(ctx, params)

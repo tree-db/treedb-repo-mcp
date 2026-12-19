@@ -28,10 +28,23 @@ func (p reviewContextParams) pageError() string {
 		return ""
 	case "outline", "symbols", "callers", "tests", "memories", "evidence":
 	default:
-		return "review_context: unknown view"
+		return "review_context: unknown view (valid views: outline, evidence, symbols, callers, tests, memories)"
 	}
-	if !isReviewSHA(p.Ref) || !isReviewSHA(p.BaseRef) {
-		return "review_context: views require full base_ref and ref commit SHAs"
+	baseOK := isReviewSHA(p.BaseRef)
+	refOK := isReviewSHA(p.Ref)
+	if !baseOK || !refOK {
+		var details []string
+		if strings.TrimSpace(p.BaseRef) == "" {
+			details = append(details, "missing base_ref")
+		} else if !baseOK {
+			details = append(details, "invalid base_ref (need 40- or 64-char hex SHA)")
+		}
+		if strings.TrimSpace(p.Ref) == "" {
+			details = append(details, "missing ref")
+		} else if !refOK {
+			details = append(details, "invalid ref (need 40- or 64-char hex SHA)")
+		}
+		return "review_context: views require full base_ref and ref commit SHAs (" + strings.Join(details, "; ") + ")"
 	}
 	if p.Offset < 0 || (p.Offset > 0) != (p.PageToken != "") {
 		return "review_context: use next_offset and page_token together, or start at zero"
