@@ -48,3 +48,26 @@ func TestBuildReviewHunkWindows_CoalescesAndOrdersProdBeforeTests(t *testing.T) 
 		t.Fatalf("wins[2] = %+v, want pkg/foo_test.go:5-20 (IsTest=true)", wins[2])
 	}
 }
+
+func TestBuildReviewHunkWindows_SplitsLongHunkIntoConsecutiveWindows(t *testing.T) {
+	changed := []search.ChangedFileSummary{
+		{
+			Path:   "pkg/new_large.go",
+			Status: "A",
+			Hunks:  []search.DiffHunkRange{{StartLine: 1, EndLine: 258}},
+		},
+	}
+	wins := buildReviewHunkWindows(changed)
+	if len(wins) != 3 {
+		t.Fatalf("expected 3 windows covering 1..263, got %d: %+v", len(wins), wins)
+	}
+	if wins[0].StartLine != 1 || wins[0].EndLine != 120 {
+		t.Fatalf("wins[0] = %+v, want 1..120", wins[0])
+	}
+	if wins[1].StartLine != 121 || wins[1].EndLine != 240 {
+		t.Fatalf("wins[1] = %+v, want 121..240", wins[1])
+	}
+	if wins[2].StartLine != 241 || wins[2].EndLine != 263 {
+		t.Fatalf("wins[2] = %+v, want 241..263", wins[2])
+	}
+}

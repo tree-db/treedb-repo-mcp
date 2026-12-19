@@ -84,24 +84,33 @@ func buildReviewHunkWindows(changed []search.ChangedFileSummary) []reviewHunkWin
 				el = h.StartLine
 			}
 			el += hunkContextLines
-			if el-sl+1 > hunkMaxWindowLines {
-				el = sl + hunkMaxWindowLines - 1
-			}
-			if len(fileWins) > 0 {
-				prev := &fileWins[len(fileWins)-1]
-				if sl <= prev.EndLine+hunkCoalesceGapLines && el-prev.StartLine+1 <= hunkMaxWindowLines {
-					if el > prev.EndLine {
-						prev.EndLine = el
-					}
-					continue
+			for curStart := sl; curStart <= el; curStart += hunkMaxWindowLines {
+				curEnd := curStart + hunkMaxWindowLines - 1
+				if curEnd > el {
+					curEnd = el
 				}
+				if len(fileWins) > 0 {
+					prev := &fileWins[len(fileWins)-1]
+					if curStart <= prev.EndLine+hunkCoalesceGapLines && curEnd-prev.StartLine+1 <= hunkMaxWindowLines {
+						if curEnd > prev.EndLine {
+							prev.EndLine = curEnd
+						}
+						continue
+					}
+					if curStart <= prev.EndLine {
+						curStart = prev.EndLine + 1
+						if curStart > curEnd {
+							continue
+						}
+					}
+				}
+				fileWins = append(fileWins, reviewHunkWindow{
+					Path:      f.Path,
+					StartLine: curStart,
+					EndLine:   curEnd,
+					IsTest:    isTest,
+				})
 			}
-			fileWins = append(fileWins, reviewHunkWindow{
-				Path:      f.Path,
-				StartLine: sl,
-				EndLine:   el,
-				IsTest:    isTest,
-			})
 		}
 		windows = append(windows, fileWins...)
 	}
