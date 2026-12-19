@@ -2721,6 +2721,10 @@ func (s *Server) handleReviewContext(ctx context.Context, args jsoncodec.RawMess
 	if err := decodeReviewContextParams(args, &params); err != nil {
 		return errToolResult("invalid arguments for review_context: " + err.Error())
 	}
+	includeFleetImpact, err := decodeIncludeFleetImpact(args)
+	if err != nil {
+		return errToolResult("invalid arguments for review_context: " + err.Error())
+	}
 	if msg := params.pageError(); msg != "" {
 		return errToolResult(msg)
 	}
@@ -2788,6 +2792,14 @@ func (s *Server) handleReviewContext(ctx context.Context, args jsoncodec.RawMess
 	}
 	if params.View != "" {
 		return reviewPageResult(res, params)
+	}
+	if s.multiMode && includeFleetImpact {
+		if fleetImpact := computeFleetImpact(ctx, s.allTargets(), target.Name, res.ChangedSymbols, res.Snapshot); fleetImpact != nil {
+			return jsonToolResult(reviewContextWithFleetResponse{
+				ReviewContextResponse: res,
+				FleetImpact:           fleetImpact,
+			})
+		}
 	}
 	return jsonToolResult(res)
 }
@@ -3775,18 +3787,19 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":              map[string]any{"type": "string"},
-					"view":              map[string]any{"type": "string", "enum": []string{"outline", "symbols", "callers", "tests", "memories", "evidence"}},
-					"offset":            map[string]any{"type": "integer", "minimum": 0},
-					"page_token":        map[string]any{"type": "string"},
-					"base_ref":          map[string]any{"type": "string"},
-					"ref":               map[string]any{"type": "string"},
-					"depth":             map[string]any{"type": "integer"},
-					"max_symbols":       map[string]any{"type": "integer"},
-					"max_callers":       map[string]any{"type": "integer"},
-					"include_tests":     map[string]any{"type": "boolean"},
-					"include_memory":    map[string]any{"type": "boolean"},
-					"max_memory_tokens": map[string]any{"type": "integer"},
+					"repo":                 map[string]any{"type": "string"},
+					"view":                 map[string]any{"type": "string", "enum": []string{"outline", "symbols", "callers", "tests", "memories", "evidence"}},
+					"offset":               map[string]any{"type": "integer", "minimum": 0},
+					"page_token":           map[string]any{"type": "string"},
+					"base_ref":             map[string]any{"type": "string"},
+					"ref":                  map[string]any{"type": "string"},
+					"depth":                map[string]any{"type": "integer"},
+					"max_symbols":          map[string]any{"type": "integer"},
+					"max_callers":          map[string]any{"type": "integer"},
+					"include_tests":        map[string]any{"type": "boolean"},
+					"include_memory":       map[string]any{"type": "boolean"},
+					"include_fleet_impact": map[string]any{"type": "boolean"},
+					"max_memory_tokens":    map[string]any{"type": "integer"},
 				},
 				"required": []string{"ref"},
 			},
