@@ -549,7 +549,7 @@ func buildFleetProviderIdentity(
 	headMatchesWorktree := false
 	if headSHA != "" && root != nil {
 		if localHEAD, ok := ingest.ResolveGitHeadFast(ctx, repoDir); ok && strings.EqualFold(localHEAD, headSHA) {
-			headMatchesWorktree = true
+			headMatchesWorktree = isFleetGoWorktreeClean(ctx, repoDir, symbols)
 		}
 	}
 
@@ -1035,6 +1035,61 @@ func readGitBlobPrefixScrubbed(ctx context.Context, repoDir, commitSHA, relPath 
 		return nil, false, readErr
 	}
 	return buf, true, nil
+}
+
+func isFleetGoWorktreeClean(ctx context.Context, repoDir string, symbols []fleetTargetSymbol) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	seen := make(map[string]struct{}, len(symbols)*2+1)
+	paths := make([]string, 0, len(symbols)*2+1)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		paths = append(paths, p)
+	}
+	add("go.mod")
+	for _, sym := range symbols {
+		if sym.changeKind == "removed" {
+			continue
+		}
+		relDir := normalizeFleetRelDir(sym.path)
+		if relDir == "." {
+			add(":(glob)*.go")
+			continue
+		}
+		add(relDir)
+		cur := relDir
+		for cur != "." && cur != "/" && cur != "" && !strings.HasPrefix(cur, "..") {
+			add(path.Join(cur, "go.mod"))
+			parent := path.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+	if len(paths) == 0 {
+		return false
+	}
+	args := make([]string, 0, len(paths)+7)
+	args = append(args, "--no-replace-objects", "-C", repoDir, "status", "--porcelain=v1", "--untracked-files=normal", "--")
+	args = append(args, paths...)
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Env = scrubbedFleetGitEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	return len(bytes.TrimSpace(out)) == 0
 }
 
 func gitCommitExistsScrubbed(ctx context.Context, repoDir, commitSHA string) bool {
