@@ -1326,9 +1326,12 @@ func (s *Store) ClearCodeGraphReachIndex() error {
 	defer s.codeGraphMu.Unlock()
 	s.nativeReachGen.Add(1)
 
-	// Invalidate precomputed reach index readiness BEFORE mutating adjacency
-	// records so an interrupted or failed sync leaves readers on live-BFS
-	// fallback and ensures the next sync rebuilds the reach index.
+	return s.deleteAllReachRecordsLocked()
+}
+
+func (s *Store) deleteAllReachRecordsLocked() error {
+	// Both clear and rebuild must hide the index before deleting any records.
+	// An unreadable readiness marker is not evidence of absence.
 	if _, found, err := getIntoWithRetry(s.CodeGraphAdj, nativeCGReachMetaDocID); err != nil {
 		return fmt.Errorf("check native reach readiness marker: %w", err)
 	} else if found {
@@ -1336,27 +1339,8 @@ func (s *Store) ClearCodeGraphReachIndex() error {
 			return fmt.Errorf("invalidate native reach readiness marker: %w", err)
 		}
 	}
-	return s.deleteAllReachRecordsLocked()
-}
-
-func (s *Store) deleteAllReachRecordsLocked() error {
-	if _, found, err := getIntoWithRetry(s.CodeGraphAdj, nativeCGReachMetaDocID); err == nil && found {
-		if _, err := s.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
-			return fmt.Errorf("delete native reach readiness marker: %w", err)
-		}
-	}
-	const batchSize = 4096
-	prefix := []byte{'x', nativeCGSep}
-	afterID := []byte{'x', nativeCGSepPrev}
 	for {
-		ids := make([][]byte, 0, batchSize)
-		_, err := s.CodeGraphAdj.ScanDocumentsAfterFunc(afterID, batchSize, func(rec collections.DocumentRecord) (bool, error) {
-			if !bytes.HasPrefix(rec.ID, prefix) {
-				return false, nil
-			}
-			ids = append(ids, append([]byte(nil), rec.ID...))
-			return true, nil
-		})
+		ids, err := scanReachIDs(s.CodeGraphAdj.ScanDocumentsAfterFunc)
 		if err != nil {
 			return fmt.Errorf("scan existing native reach records: %w", err)
 		}
@@ -1370,6 +1354,34 @@ func (s *Store) deleteAllReachRecordsLocked() error {
 		if deleted == 0 {
 			return nil
 		}
+	}
+}
+
+func scanReachIDs(scan func([]byte, int, func(collections.DocumentRecord) (bool, error)) (bool, error)) ([][]byte, error) {
+	const batchSize = 4096
+	prefix := []byte{'x', nativeCGSep}
+	afterID := []byte{'x', nativeCGSepPrev}
+	ids := make([][]byte, 0, batchSize)
+	// The scan can flush buffered adjacency writes before opening a snapshot.
+	// Only retry a known conflict before the first callback. Never pass a
+	// partial batch to DeleteBatch or retry a deletion.
+	for attempt := 0; ; attempt++ {
+		visited := false
+		_, err := scan(afterID, batchSize, func(rec collections.DocumentRecord) (bool, error) {
+			visited = true
+			if !bytes.HasPrefix(rec.ID, prefix) {
+				return false, nil
+			}
+			ids = append(ids, bytes.Clone(rec.ID))
+			return true, nil
+		})
+		if err == nil {
+			return ids, nil
+		}
+		if visited || attempt+1 >= maxNativeReadRetryAttempts || !isTransientNativeScanErr(err) {
+			return nil, err
+		}
+		time.Sleep(nativeReadRetryBackoff(attempt))
 	}
 }
 
