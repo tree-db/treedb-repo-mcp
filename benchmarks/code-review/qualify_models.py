@@ -192,6 +192,8 @@ def _match_goldens_for_trial(
             continue
 
         for fi, f in enumerate(findings):
+            if g_is_test and not _is_missing_test_finding(f):
+                continue
             f_file = jg.normalize_rel_path(str(f.get("file") or ""))
             f_text = f"{f.get('title', '')} {f.get('explanation', '')}"
             f_tokens = _distinctive_tokens(f_text, excluded=g_file_parts)
@@ -286,20 +288,31 @@ def _classify_pass2(
     thresholds: dict[str, float],
 ) -> tuple[str, list[str]]:
     notes: list[str] = []
-    primary = cross_file_recall if cross_file_recall is not None else overall_defect_recall
-    if primary is None:
+    has_cross = cross_file_recall is not None
+    has_mtest = missing_test_recall is not None
+    primary = cross_file_recall if has_cross else overall_defect_recall
+    if primary is None and not has_mtest:
         return STATUS_NOT_QUALIFIED, ["no bug tasks evaluated for pass2"]
 
-    if primary < thresholds["borderline_cross_file_recall"]:
+    if not has_cross and not has_mtest:
+        notes.append("missing cross_file_recall and missing_test_recall measurements")
+    elif not has_cross:
+        notes.append("missing cross_file_recall measurement")
+    elif not has_mtest:
+        notes.append("missing missing_test_recall measurement")
+
+    if primary is not None and primary < thresholds["borderline_cross_file_recall"]:
         notes.append("cross_file_recall below borderline floor")
         return STATUS_NOT_QUALIFIED, notes
-    if missing_test_recall is not None and missing_test_recall < thresholds["borderline_missing_test_recall"]:
+    if has_mtest and missing_test_recall < thresholds["borderline_missing_test_recall"]:
         notes.append("missing_test_recall below borderline floor")
         return STATUS_NOT_QUALIFIED, notes
 
     if (
-        primary >= thresholds["qualified_cross_file_recall"]
-        and (missing_test_recall is None or missing_test_recall >= thresholds["qualified_missing_test_recall"])
+        has_cross
+        and has_mtest
+        and cross_file_recall >= thresholds["qualified_cross_file_recall"]
+        and missing_test_recall >= thresholds["qualified_missing_test_recall"]
     ):
         return STATUS_QUALIFIED, notes
     return STATUS_BORDERLINE, notes
@@ -550,8 +563,8 @@ def score_qualification_trials(
                 )
 
             p3 = tr.get("pass3") if isinstance(tr.get("pass3"), dict) else None
-            if p3 is not None:
-                if is_clean and bool(tr.get("ok", False)) and (p3.get("defender_skipped") is True or p3.get("draft_findings") == 0):
+            if p3 is not None and bool(tr.get("ok", False)):
+                if is_clean and (p3.get("defender_skipped") is True or p3.get("draft_findings") == 0):
                     clean_skipped += 1
                     total_clean_skipped += 1
                 if isinstance(p3.get("false_positive_drafts"), (int, float)) and isinstance(

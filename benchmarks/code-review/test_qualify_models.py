@@ -1259,6 +1259,200 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         )
         self.assertEqual(status_both, qm.STATUS_QUALIFIED)
 
+    def test_ordinary_bug_finding_cannot_match_test_gap_golden(self) -> None:
+        manifest = json.loads(
+            (pc.DEFAULT_MANIFESTS_DIR / "qualify_n8.json").read_text(encoding="utf-8")
+        )
+        task_462 = next(t for t in manifest["tasks"] if t["task_id"] == "qual_hard__treedb__462")
+        desc = (
+            "Concurrent SearchText during collection rollover with unflushed primary rows "
+            "drops the collection-level pendingTextBackfill fence before text-v2 backfill "
+            "materialization completes."
+        )
+
+        # Even on the test file with strong lexical overlap and shared identifiers,
+        # an ordinary concurrency finding without test-gap evidence must NOT match golden 2.
+        bug_on_test_file = [
+            {
+                "file": "collections/native_text_large_corpus_test.go",
+                "line": 120,
+                "severity": "High",
+                "category": "concurrency",
+                "title": "pendingTextBackfill fence dropped during rollover",
+                "explanation": desc,
+            }
+        ]
+        matched_test_file, _ = qm._match_goldens_for_trial(task_462["golden_comments"], bug_on_test_file)
+        self.assertNotIn(2, matched_test_file)
+
+        # On the production rollover file, the ordinary bug finding must NOT be consumed by golden 2.
+        bug_on_prod_file = [
+            {
+                "file": "collections/native_domain_rollover.go",
+                "line": 22,
+                "severity": "High",
+                "category": "concurrency",
+                "title": "pendingTextBackfill fence dropped during rollover",
+                "explanation": desc,
+            }
+        ]
+        matched_prod, _ = qm._match_goldens_for_trial(task_462["golden_comments"], bug_on_prod_file)
+        self.assertNotIn(2, matched_prod)
+        self.assertEqual(matched_prod, {0})
+
+        # A finding WITH explicit test-gap evidence DOES match golden 2.
+        test_gap_finding = [
+            {
+                "file": "collections/native_text_large_corpus_test.go",
+                "line": 120,
+                "severity": "Medium",
+                "category": "MISSING_TEST_PREDICTED_FAIL",
+                "title": "Missing regression test for rollover pendingTextBackfill fence",
+                "explanation": desc,
+            }
+        ]
+        matched_gap, _ = qm._match_goldens_for_trial(task_462["golden_comments"], test_gap_finding)
+        self.assertEqual(matched_gap, {2})
+
+    def test_pass2_requires_both_cross_file_and_missing_test_recall_for_qualified(self) -> None:
+        thresholds = dict(qm.DEFAULT_THRESHOLDS["pass2"])
+
+        st_no_mtest, notes_no_mtest = qm._classify_pass2(
+            cross_file_recall=1.0,
+            missing_test_recall=None,
+            overall_defect_recall=1.0,
+            thresholds=thresholds,
+        )
+        self.assertEqual(st_no_mtest, qm.STATUS_BORDERLINE)
+        self.assertTrue(any("missing_test_recall" in n for n in notes_no_mtest))
+
+        st_no_cross, notes_no_cross = qm._classify_pass2(
+            cross_file_recall=None,
+            missing_test_recall=1.0,
+            overall_defect_recall=1.0,
+            thresholds=thresholds,
+        )
+        self.assertEqual(st_no_cross, qm.STATUS_BORDERLINE)
+        self.assertTrue(any("cross_file_recall" in n for n in notes_no_cross))
+
+        st_only_overall, notes_only_overall = qm._classify_pass2(
+            cross_file_recall=None,
+            missing_test_recall=None,
+            overall_defect_recall=1.0,
+            thresholds=thresholds,
+        )
+        self.assertEqual(st_only_overall, qm.STATUS_BORDERLINE)
+        self.assertTrue(any("cross_file_recall" in n and "missing_test_recall" in n for n in notes_only_overall))
+
+        st_none, notes_none = qm._classify_pass2(
+            cross_file_recall=None,
+            missing_test_recall=None,
+            overall_defect_recall=None,
+            thresholds=thresholds,
+        )
+        self.assertEqual(st_none, qm.STATUS_NOT_QUALIFIED)
+        self.assertTrue(any("no bug tasks" in n for n in notes_none))
+
+        st_mtest_fail, notes_mtest_fail = qm._classify_pass2(
+            cross_file_recall=None,
+            missing_test_recall=0.0,
+            overall_defect_recall=None,
+            thresholds=thresholds,
+        )
+        self.assertEqual(st_mtest_fail, qm.STATUS_NOT_QUALIFIED)
+        self.assertTrue(any("cross_file_recall" in n for n in notes_mtest_fail))
+        self.assertTrue(any("missing_test_recall below borderline floor" in n for n in notes_mtest_fail))
+
+        st_both, notes_both = qm._classify_pass2(
+            cross_file_recall=1.0,
+            missing_test_recall=1.0,
+            overall_defect_recall=1.0,
+            thresholds=thresholds,
+        )
+        self.assertEqual(st_both, qm.STATUS_QUALIFIED)
+        self.assertEqual(notes_both, [])
+
+        # Checked-in fresh_bug__treedb-repo-mcp__416 has cross-file goldens only (no test_gap golden).
+        manifest = json.loads(
+            (pc.DEFAULT_MANIFESTS_DIR / "qualify_n8.json").read_text(encoding="utf-8")
+        )
+        task_416 = next(t for t in manifest["tasks"] if t["task_id"] == "fresh_bug__treedb-repo-mcp__416")
+        rep = qm.score_qualification_trials(
+            [
+                {
+                    "task": task_416,
+                    "arm": "arm6_layered_ci_complement",
+                    "model": "model-p2",
+                    "reasoning_effort": "medium",
+                    "ok": True,
+                    "wall_seconds": 5.0,
+                    "total_tokens": 5000,
+                    "findings": [],
+                    "matched_golden_indices": [0, 1],
+                }
+            ],
+            manifest=manifest,
+        )
+        p2 = rep["scorecard"][0]["pass2"]
+        self.assertEqual(p2["cross_file_recall"], 1.0)
+        self.assertIsNone(p2["missing_test_recall"])
+        self.assertEqual(p2["status"], qm.STATUS_BORDERLINE)
+        self.assertTrue(any("missing_test_recall" in n for n in p2["notes"]))
+
+    def test_failed_bug_trial_excluded_from_pass3_defender_measurements(self) -> None:
+        manifest = self._build_manifest_for_scoring()
+        clean_trial = {
+            "task": manifest["tasks"][1],
+            "arm": "arm6_layered_ci_complement",
+            "model": "model-p3-fail",
+            "reasoning_effort": "medium",
+            "ok": True,
+            "wall_seconds": 4.0,
+            "total_tokens": 4000,
+            "findings": [],
+            "pass3": {
+                "defender_skipped": True,
+                "draft_findings": 0,
+                "kept_findings": 0,
+            },
+        }
+        bug_trial = {
+            "task": manifest["tasks"][0],
+            "arm": "arm6_layered_ci_complement",
+            "model": "model-p3-fail",
+            "reasoning_effort": "medium",
+            "ok": False,
+            "error": "malformed findings",
+            "wall_seconds": 10.0,
+            "total_tokens": 10000,
+            "findings": [],
+            "pass3": {
+                "draft_findings": 2,
+                "kept_findings": 1,
+                "disproved_findings": 1,
+                "false_positive_drafts": 1,
+                "false_positive_kept": 0,
+                "true_positive_drafts": 1,
+                "true_positive_kept": 1,
+                "defender_skipped": False,
+            },
+        }
+
+        rep_failed = qm.score_qualification_trials([clean_trial, bug_trial], manifest=manifest)
+        p3_failed = rep_failed["scorecard"][0]["pass3"]
+        self.assertEqual(p3_failed["clean_pr_fp_rate"], 0.0)
+        self.assertIsNone(p3_failed["fp_suppression_rate"])
+        self.assertIsNone(p3_failed["tp_preservation_rate"])
+        self.assertEqual(p3_failed["status"], qm.STATUS_BORDERLINE)
+        self.assertTrue(any("draft/kept telemetry" in n for n in p3_failed["notes"]))
+
+        # Flipping the bug trial to ok=True admits the Defender measurements -> QUALIFIED.
+        rep_ok = qm.score_qualification_trials([clean_trial, {**bug_trial, "ok": True}], manifest=manifest)
+        p3_ok = rep_ok["scorecard"][0]["pass3"]
+        self.assertEqual(p3_ok["fp_suppression_rate"], 1.0)
+        self.assertEqual(p3_ok["tp_preservation_rate"], 1.0)
+        self.assertEqual(p3_ok["status"], qm.STATUS_QUALIFIED)
+
     def test_cli_dry_run_on_checked_in_qualify_n8(self) -> None:
         buf = io.StringIO()
         with redirect_stdout(buf):
