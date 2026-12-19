@@ -1033,6 +1033,7 @@ func runBoundedGoTypesDisambiguator(
 	)
 
 	for _, mg := range modGroups {
+		modPath := readGoModModulePath(filepath.Join(mg.modRoot, "go.mod"))
 		for _, relDir := range mg.pkgDirs {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -1099,9 +1100,13 @@ func runBoundedGoTypesDisambiguator(
 				Importer: imp,
 				Error:    func(error) {}, // soft-ignore missing third-party imports
 			}
-			tpkg, _ := tcfg.Check(relDir, fset, files, info)
+			impPath := canonicalGoImportPath(modPath, mg.modRel, relDir)
+			tpkg, _ := tcfg.Check(impPath, fset, files, info)
 			if tpkg != nil {
-				imp.byPath[relDir] = tpkg
+				imp.byPath[impPath] = tpkg
+				if impPath != relDir {
+					imp.byPath[relDir] = tpkg
+				}
 			}
 			parsedPkgs = append(parsedPkgs, &parsedPkgInfo{
 				relDir: relDir,
@@ -1188,7 +1193,7 @@ func runBoundedGoTypesDisambiguator(
 							continue
 						}
 						iface, ok := obj.Type().Underlying().(*types.Interface)
-						if !ok || iface.NumMethods() == 0 {
+						if !ok || iface.NumMethods() == 0 || interfaceHasInvalidType(iface) {
 							continue
 						}
 						impls := findInterfaceImplementations(iface, namedTypes)
@@ -1244,6 +1249,84 @@ func runBoundedGoTypesDisambiguator(
 	}
 
 	return diags, nil
+}
+
+func readGoModModulePath(goModFile string) string {
+	data, err := os.ReadFile(goModFile)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "module ") {
+			rest := strings.TrimSpace(strings.TrimPrefix(trim, "module "))
+			if idx := strings.Index(rest, "//"); idx >= 0 {
+				rest = strings.TrimSpace(rest[:idx])
+			}
+			return strings.Trim(rest, `"`)
+		}
+	}
+	return ""
+}
+
+func canonicalGoImportPath(modPath, modDir, relDir string) string {
+	if modPath == "" {
+		return relDir
+	}
+	sub := relDir
+	if modDir != "" && modDir != "." {
+		sub = strings.TrimPrefix(relDir, modDir)
+		sub = strings.TrimPrefix(sub, "/")
+	}
+	if sub == "" || sub == "." {
+		return modPath
+	}
+	return modPath + "/" + sub
+}
+
+func interfaceHasInvalidType(iface *types.Interface) bool {
+	if iface == nil {
+		return true
+	}
+	for i := 0; i < iface.NumMethods(); i++ {
+		if signatureHasInvalidType(iface.Method(i).Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+func signatureHasInvalidType(t types.Type) bool {
+	if t == nil {
+		return true
+	}
+	if b, ok := t.(*types.Basic); ok && b.Kind() == types.Invalid {
+		return true
+	}
+	switch v := t.(type) {
+	case *types.Signature:
+		for _, tuple := range []*types.Tuple{v.Params(), v.Results()} {
+			if tuple == nil {
+				continue
+			}
+			for i := 0; i < tuple.Len(); i++ {
+				if signatureHasInvalidType(tuple.At(i).Type()) {
+					return true
+				}
+			}
+		}
+	case *types.Pointer:
+		return signatureHasInvalidType(v.Elem())
+	case *types.Slice:
+		return signatureHasInvalidType(v.Elem())
+	case *types.Array:
+		return signatureHasInvalidType(v.Elem())
+	case *types.Map:
+		return signatureHasInvalidType(v.Key()) || signatureHasInvalidType(v.Elem())
+	case *types.Chan:
+		return signatureHasInvalidType(v.Elem())
+	}
+	return false
 }
 
 func findInterfaceImplementations(iface *types.Interface, namedTypes []*types.Named) []string {
