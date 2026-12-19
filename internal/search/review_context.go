@@ -711,7 +711,7 @@ func (e *Engine) reviewContextWithOverlay(
 			continue
 		}
 		hi := hunksByPath[ent.path]
-		fileDeltas := diffFileSymbols(ent.path, basePath, ent.status, baseSyms, baseEdges, headSyms, headEdges, hi)
+		fileDeltas := diffFileSymbols(subdirPrefix, ent.path, basePath, ent.status, baseSyms, baseEdges, headSyms, headEdges, hi)
 		allChangedSymbols = append(allChangedSymbols, fileDeltas...)
 	}
 
@@ -759,7 +759,7 @@ func (e *Engine) reviewContextWithOverlay(
 		}
 	}
 
-	impact, notes, err := e.computeReviewImpactWithEQC(ctx, allChangedSymbols, changedFilesSet, depth, maxCallers, includeTests, symbolsTruncated, ov, eqc)
+	impact, notes, err := e.computeReviewImpactWithEQC(ctx, subdirPrefix, allChangedSymbols, changedFilesSet, depth, maxCallers, includeTests, symbolsTruncated, ov, eqc)
 	if err != nil {
 		return ReviewContextResponse{}, err
 	}
@@ -833,6 +833,7 @@ func (e *Engine) openReviewEdgeQueryCtx(ov *commitOverlay) (*edgeQueryCtx, func(
 
 func (e *Engine) computeReviewImpactWithEQC(
 	ctx context.Context,
+	subdirPrefix string,
 	changedSymbols []ChangedSymbolDelta,
 	changedFilesSet map[string]struct{},
 	depth, maxCallers int,
@@ -921,7 +922,7 @@ func (e *Engine) computeReviewImpactWithEQC(
 				TargetPath:             sym.Path,
 				TargetSigChanged:       sym.SignatureChanged,
 				TargetChangeKind:       sym.ChangeKind,
-				IsPublicAPI:            isPublicAPIPath(h.Path, isCallerSymbolExported(h)),
+				IsPublicAPI:            isPublicAPIPathWithPrefix(subdirPrefix, h.Path, isCallerSymbolExported(h)),
 				CrossesPackageBoundary: crossesPackageBoundary(h.Path, sym.Path),
 			}
 			ck := callerKey{callerQual: callerQual, path: h.Path, line: h.Line}
@@ -2321,6 +2322,10 @@ func normalizeReviewPath(p string) string {
 }
 
 func isPublicAPIPath(p string, isExported bool) bool {
+	return isPublicAPIPathWithPrefix("", p, isExported)
+}
+
+func isPublicAPIPathWithPrefix(subdirPrefix, p string, isExported bool) bool {
 	if !isExported {
 		return false
 	}
@@ -2331,7 +2336,11 @@ func isPublicAPIPath(p string, isExported bool) bool {
 	if strings.HasSuffix(strings.ToLower(norm), "_test.go") {
 		return false
 	}
-	if dir := path.Dir(norm); dir != "." {
+	full := norm
+	if pref := normalizeReviewPath(subdirPrefix); pref != "" {
+		full = pref + "/" + norm
+	}
+	if dir := path.Dir(full); dir != "." {
 		for _, seg := range strings.Split(dir, "/") {
 			if seg == "internal" {
 				return false
@@ -2481,6 +2490,336 @@ func putPackageEdgeSample(dst map[packageEdgeKey]string, key packageEdgeKey, sam
 	}
 }
 
+type goUnshadowedCallKey struct {
+	line   int
+	prefix string
+	sel    string
+}
+
+type goImportCallBindings struct {
+	byLine map[goUnshadowedCallKey]bool
+	byQual map[string]bool
+}
+
+func collectGoUnshadowedImportCalls(filePath string, raw []byte, aliases map[string]string) (goImportCallBindings, bool) {
+	if len(raw) == 0 || len(aliases) == 0 {
+		return goImportCallBindings{}, false
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, filePath, raw, 0)
+	if err != nil || f == nil {
+		return goImportCallBindings{}, false
+	}
+	out := goImportCallBindings{
+		byLine: make(map[goUnshadowedCallKey]bool),
+		byQual: make(map[string]bool),
+	}
+	shadow := make(map[string]int)
+	pushName := func(id *ast.Ident) {
+		if id == nil || id.Name == "" || id.Name == "_" {
+			return
+		}
+		shadow[id.Name]++
+	}
+	popNames := func(names []string) {
+		for _, n := range names {
+			if shadow[n] <= 1 {
+				delete(shadow, n)
+			} else {
+				shadow[n]--
+			}
+		}
+	}
+	bindNames := func(ids []*ast.Ident, scope *[]string) {
+		for _, id := range ids {
+			if id == nil || id.Name == "" || id.Name == "_" {
+				continue
+			}
+			pushName(id)
+			*scope = append(*scope, id.Name)
+		}
+	}
+	bindExprIdent := func(expr ast.Expr, scope *[]string) {
+		if id, ok := expr.(*ast.Ident); ok {
+			pushName(id)
+			if id.Name != "" && id.Name != "_" {
+				*scope = append(*scope, id.Name)
+			}
+		}
+	}
+	bindFieldList := func(fl *ast.FieldList, scope *[]string) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			if field != nil {
+				bindNames(field.Names, scope)
+			}
+		}
+	}
+
+	var walk func(n ast.Node)
+	var walkStmt func(s ast.Stmt, scope *[]string)
+	walkBlock := func(b *ast.BlockStmt) {
+		if b == nil {
+			return
+		}
+		var scope []string
+		for _, stmt := range b.List {
+			walkStmt(stmt, &scope)
+		}
+		popNames(scope)
+	}
+	walkExpr := func(e ast.Expr) {
+		if e != nil {
+			walk(e)
+		}
+	}
+	walkStmtList := func(stmts []ast.Stmt) {
+		var scope []string
+		for _, s := range stmts {
+			walkStmt(s, &scope)
+		}
+		popNames(scope)
+	}
+	walkDecl := func(d ast.Decl, scope *[]string) {
+		if gd, ok := d.(*ast.GenDecl); ok {
+			for _, spec := range gd.Specs {
+				switch sp := spec.(type) {
+				case *ast.ValueSpec:
+					for _, v := range sp.Values {
+						walkExpr(v)
+					}
+					if scope != nil {
+						bindNames(sp.Names, scope)
+					}
+				case *ast.TypeSpec:
+					if sp.Type != nil {
+						walkExpr(sp.Type)
+					}
+					if scope != nil {
+						bindNames([]*ast.Ident{sp.Name}, scope)
+					}
+				}
+			}
+			return
+		}
+		if d != nil {
+			walk(d)
+		}
+	}
+	walkStmt = func(s ast.Stmt, scope *[]string) {
+		if s == nil {
+			return
+		}
+		switch st := s.(type) {
+		case *ast.BlockStmt:
+			walkBlock(st)
+		case *ast.DeclStmt:
+			walkDecl(st.Decl, scope)
+		case *ast.AssignStmt:
+			for _, rhs := range st.Rhs {
+				walkExpr(rhs)
+			}
+			if st.Tok == token.DEFINE {
+				for _, lhs := range st.Lhs {
+					bindExprIdent(lhs, scope)
+				}
+			} else {
+				for _, lhs := range st.Lhs {
+					walkExpr(lhs)
+				}
+			}
+		case *ast.IfStmt:
+			var inner []string
+			if st.Init != nil {
+				walkStmt(st.Init, &inner)
+			}
+			walkExpr(st.Cond)
+			walkBlock(st.Body)
+			if st.Else != nil {
+				walkStmt(st.Else, &inner)
+			}
+			popNames(inner)
+		case *ast.ForStmt:
+			var inner []string
+			if st.Init != nil {
+				walkStmt(st.Init, &inner)
+			}
+			walkExpr(st.Cond)
+			walkStmt(st.Post, &inner)
+			walkBlock(st.Body)
+			popNames(inner)
+		case *ast.RangeStmt:
+			var inner []string
+			walkExpr(st.X)
+			if st.Tok == token.DEFINE {
+				bindExprIdent(st.Key, &inner)
+				bindExprIdent(st.Value, &inner)
+			} else {
+				walkExpr(st.Key)
+				walkExpr(st.Value)
+			}
+			walkBlock(st.Body)
+			popNames(inner)
+		case *ast.SwitchStmt:
+			var inner []string
+			if st.Init != nil {
+				walkStmt(st.Init, &inner)
+			}
+			walkExpr(st.Tag)
+			if st.Body != nil {
+				for _, cs := range st.Body.List {
+					if cc, ok := cs.(*ast.CaseClause); ok {
+						for _, e := range cc.List {
+							walkExpr(e)
+						}
+						walkStmtList(cc.Body)
+					}
+				}
+			}
+			popNames(inner)
+		case *ast.TypeSwitchStmt:
+			var inner []string
+			if st.Init != nil {
+				walkStmt(st.Init, &inner)
+			}
+			var boundName *ast.Ident
+			switch as := st.Assign.(type) {
+			case *ast.AssignStmt:
+				for _, rhs := range as.Rhs {
+					walkExpr(rhs)
+				}
+				if as.Tok == token.DEFINE && len(as.Lhs) == 1 {
+					if id, ok := as.Lhs[0].(*ast.Ident); ok && id.Name != "_" {
+						boundName = id
+					}
+				}
+			case *ast.ExprStmt:
+				walkExpr(as.X)
+			}
+			if st.Body != nil {
+				for _, cs := range st.Body.List {
+					if cc, ok := cs.(*ast.CaseClause); ok {
+						for _, e := range cc.List {
+							walkExpr(e)
+						}
+						var caseScope []string
+						if boundName != nil {
+							bindNames([]*ast.Ident{boundName}, &caseScope)
+						}
+						for _, bs := range cc.Body {
+							walkStmt(bs, &caseScope)
+						}
+						popNames(caseScope)
+					}
+				}
+			}
+			popNames(inner)
+		case *ast.SelectStmt:
+			if st.Body != nil {
+				for _, cs := range st.Body.List {
+					if cc, ok := cs.(*ast.CommClause); ok {
+						var commScope []string
+						if cc.Comm != nil {
+							walkStmt(cc.Comm, &commScope)
+						}
+						for _, bs := range cc.Body {
+							walkStmt(bs, &commScope)
+						}
+						popNames(commScope)
+					}
+				}
+			}
+		case *ast.LabeledStmt:
+			walkStmt(st.Stmt, scope)
+		default:
+			walk(st)
+		}
+	}
+
+	walk = func(n ast.Node) {
+		if n == nil {
+			return
+		}
+		switch node := n.(type) {
+		case *ast.FuncDecl:
+			var scope []string
+			bindFieldList(node.Recv, &scope)
+			if node.Type != nil {
+				bindFieldList(node.Type.TypeParams, &scope)
+				bindFieldList(node.Type.Params, &scope)
+				bindFieldList(node.Type.Results, &scope)
+			}
+			walkBlock(node.Body)
+			popNames(scope)
+		case *ast.FuncLit:
+			var scope []string
+			if node.Type != nil {
+				bindFieldList(node.Type.Params, &scope)
+				bindFieldList(node.Type.Results, &scope)
+			}
+			walkBlock(node.Body)
+			popNames(scope)
+		case *ast.BlockStmt:
+			walkBlock(node)
+		case *ast.CallExpr:
+			if sel, ok := node.Fun.(*ast.SelectorExpr); ok {
+				if id, ok := sel.X.(*ast.Ident); ok && sel.Sel != nil {
+					if pkg := aliases[id.Name]; pkg != "" && shadow[id.Name] == 0 {
+						line := fset.Position(sel.Sel.Pos()).Line
+						out.byLine[goUnshadowedCallKey{line: line, prefix: id.Name, sel: sel.Sel.Name}] = true
+						out.byQual[id.Name+"."+sel.Sel.Name] = true
+					}
+				}
+			}
+			ast.Inspect(node.Fun, func(child ast.Node) bool {
+				if child == node.Fun {
+					return true
+				}
+				if fl, ok := child.(*ast.FuncLit); ok {
+					walk(fl)
+					return false
+				}
+				if ce, ok := child.(*ast.CallExpr); ok {
+					walk(ce)
+					return false
+				}
+				return true
+			})
+			for _, arg := range node.Args {
+				walk(arg)
+			}
+		case *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.AssignStmt, *ast.DeclStmt, *ast.LabeledStmt:
+			var scope []string
+			walkStmt(node.(ast.Stmt), &scope)
+			popNames(scope)
+		default:
+			ast.Inspect(node, func(child ast.Node) bool {
+				if child == node || child == nil {
+					return true
+				}
+				switch child.(type) {
+				case *ast.FuncDecl, *ast.FuncLit, *ast.BlockStmt, *ast.CallExpr,
+					*ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.AssignStmt, *ast.DeclStmt, *ast.LabeledStmt:
+					walk(child)
+					return false
+				}
+				return true
+			})
+		}
+	}
+
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok {
+			walk(fd)
+			continue
+		}
+		walkDecl(d, nil)
+	}
+	return out, true
+}
+
 func recordCrossPackageEdges(
 	dst map[packageEdgeKey]string,
 	filePath, lang string,
@@ -2509,6 +2848,11 @@ func recordCrossPackageEdges(
 	if len(aliases) == 0 || len(calls) == 0 {
 		return
 	}
+	var goBindings goImportCallBindings
+	haveGoBindings := false
+	if isGo && len(raw) > 0 {
+		goBindings, haveGoBindings = collectGoUnshadowedImportCalls(norm, raw, aliases)
+	}
 	for _, c := range calls {
 		qual := strings.TrimSpace(c.CalleeQualifiedName)
 		if qual == "" || qual == c.CalleeName {
@@ -2524,6 +2868,15 @@ func recordCrossPackageEdges(
 		toPkg := aliases[prefix]
 		if toPkg == "" || (!isGo && toPkg == fromPkg) {
 			continue
+		}
+		if haveGoBindings {
+			if c.Line > 0 {
+				if !goBindings.byLine[goUnshadowedCallKey{line: c.Line, prefix: prefix, sel: c.CalleeName}] {
+					continue
+				}
+			} else if !goBindings.byQual[prefix+"."+c.CalleeName] {
+				continue
+			}
 		}
 		putPackageEdgeSample(dst, packageEdgeKey{
 			FromPkg: fromPkg,
@@ -2927,7 +3280,7 @@ func spanEnclosesPureDelete(startLine, endLine int, deletes []pureDeleteAnchor) 
 }
 
 func diffFileSymbols(
-	path, basePath, status string,
+	subdirPrefix, path, basePath, status string,
 	baseRaw []reviewSymbol, baseEdges []reviewCallEdge,
 	headRaw []reviewSymbol, headEdges []reviewCallEdge,
 	hi *fileHunkInfo,
@@ -2957,7 +3310,7 @@ func diffFileSymbols(
 				BaseSig:        bs.Sig,
 				RemovedCallees: rem,
 				IsExported:     bs.IsExported,
-				IsPublicAPI:    isPublicAPIPath(basePath, bs.IsExported),
+				IsPublicAPI:    isPublicAPIPathWithPrefix(subdirPrefix, basePath, bs.IsExported),
 			})
 		}
 		return out
@@ -2980,7 +3333,7 @@ func diffFileSymbols(
 				HeadSig:       hs.Sig,
 				AddedCallees:  add,
 				IsExported:    hs.IsExported,
-				IsPublicAPI:   isPublicAPIPath(path, hs.IsExported),
+				IsPublicAPI:   isPublicAPIPathWithPrefix(subdirPrefix, path, hs.IsExported),
 			})
 		}
 		return out
@@ -3028,7 +3381,7 @@ func diffFileSymbols(
 				HeadSig:       hs.Sig,
 				AddedCallees:  add,
 				IsExported:    hs.IsExported,
-				IsPublicAPI:   isPublicAPIPath(path, hs.IsExported),
+				IsPublicAPI:   isPublicAPIPathWithPrefix(subdirPrefix, path, hs.IsExported),
 			})
 			continue
 		}
@@ -3060,7 +3413,7 @@ func diffFileSymbols(
 			AddedCallees:     addedC,
 			RemovedCallees:   removedC,
 			IsExported:       hs.IsExported,
-			IsPublicAPI:      isPublicAPIPath(path, hs.IsExported),
+			IsPublicAPI:      isPublicAPIPathWithPrefix(subdirPrefix, path, hs.IsExported),
 		})
 	}
 
@@ -3082,7 +3435,7 @@ func diffFileSymbols(
 			BaseSig:        bs.Sig,
 			RemovedCallees: rem,
 			IsExported:     bs.IsExported,
-			IsPublicAPI:    isPublicAPIPath(basePath, bs.IsExported),
+			IsPublicAPI:    isPublicAPIPathWithPrefix(subdirPrefix, basePath, bs.IsExported),
 		})
 	}
 
