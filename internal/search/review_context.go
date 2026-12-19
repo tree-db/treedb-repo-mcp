@@ -165,6 +165,7 @@ type ReviewContextResponse struct {
 	ChangedSymbols    []ChangedSymbolDelta  `json:"changed_symbols,omitempty"`
 	PackageGraphDelta *PackageGraphDelta    `json:"package_graph_delta,omitempty"`
 	Impact            *ReviewImpact         `json:"impact,omitempty"`
+	TestCoverage      *ReviewTestCoverage   `json:"test_coverage,omitempty"`
 	Evidence          *ReviewEvidence       `json:"evidence,omitempty"`
 	Memories          []ReviewMemorySummary `json:"memories,omitempty"`
 	Notes             []string              `json:"notes,omitempty"`
@@ -494,7 +495,9 @@ func (e *Engine) reviewContextWithOverlay(
 							// When reusing overlay edges for a Go file that has qualified exported calls
 							// alongside imports, fetch its blob in the same cat-file batch so go/parser.ImportsOnly
 							// can resolve import aliases symmetrically with the base side.
-							if isGoReviewFile(headLang, ent.path) && hasPotentialGoImportCall(ovFile.Edges) {
+							// Also include changed non-test blobs in the same batch when includeTests is true
+							// so static uncovered-branch scanning reuses one cat-file read.
+							if (includeTests && !isTestSourcePath(ent.path)) || (isGoReviewFile(headLang, ent.path) && hasPotentialGoImportCall(ovFile.Edges)) {
 								needHeadRawForImports[i] = true
 								oidsToRead = append(oidsToRead, ent.dstOID)
 							}
@@ -553,6 +556,10 @@ func (e *Engine) reviewContextWithOverlay(
 			headSymsByPath:  make(map[string][]reviewSymbol, len(entries)),
 			headBlobsByPath: make(map[string][]byte, len(entries)),
 		}
+	}
+	var testCovBlobs map[string][]byte
+	if includeTests {
+		testCovBlobs = make(map[string][]byte, len(entries))
 	}
 	for i, ent := range entries {
 		if err := ctx.Err(); err != nil {
@@ -628,6 +635,9 @@ func (e *Engine) reviewContextWithOverlay(
 		}
 		if evInput != nil && len(headSyms) > 0 {
 			evInput.headSymsByPath[ent.path] = headSyms
+		}
+		if testCovBlobs != nil && len(headRaw) > 0 && !isTestSourcePath(ent.path) {
+			testCovBlobs[ent.path] = headRaw
 		}
 
 		// Distinguish an unparsed blob from a genuinely empty symbol list so
@@ -738,6 +748,13 @@ func (e *Engine) reviewContextWithOverlay(
 	resp.Impact = impact
 	if len(notes) > 0 {
 		resp.Notes = append(resp.Notes, notes...)
+	}
+	if includeTests && len(allChangedSymbols) > 0 {
+		cov, covErr := e.computeReviewTestCoverage(ctx, allChangedSymbols, changedFilesSet, hunksByPath, testCovBlobs, depth, symbolsTruncated, eqc)
+		if covErr != nil {
+			return ReviewContextResponse{}, covErr
+		}
+		resp.TestCoverage = cov
 	}
 	if includeEvidence {
 		ev, evErr := e.computeReviewEvidence(ctx, cfg, repoDir, subdirPrefix, baseSHA, headSHA, evidenceOpts, includeTests, evInput, eqc)
