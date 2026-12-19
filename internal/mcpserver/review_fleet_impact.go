@@ -20,6 +20,7 @@ import (
 
 	"github.com/buger/jsonparser"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
 )
@@ -545,6 +546,12 @@ func buildFleetProviderIdentity(
 
 	gitModCache := make(map[gitModCacheKey]goModLookupResult, len(symbols)*2)
 	commitAvail := make(map[string]bool, 2)
+	headMatchesWorktree := false
+	if headSHA != "" && root != nil {
+		if localHEAD, ok := ingest.ResolveGitHeadFast(ctx, repoDir); ok && strings.EqualFold(localHEAD, headSHA) {
+			headMatchesWorktree = true
+		}
+	}
 
 	for _, sym := range symbols {
 		if ctx != nil && ctx.Err() != nil {
@@ -569,7 +576,8 @@ func buildFleetProviderIdentity(
 
 		var resolvedImp, resolvedPkg string
 		var gotImpFromGit, gotPkgFromGit bool
-		if rev != "" {
+		useGit := rev != "" && (useBase || !headMatchesWorktree)
+		if useGit {
 			if avail, checked := commitAvail[rev]; !checked || avail {
 				imp, ok := resolveGoPackageImportPathFromGit(ctx, repoDir, rev, relDir, gitModCache, commitAvail)
 				if ok {
