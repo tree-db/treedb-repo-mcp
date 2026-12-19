@@ -27,9 +27,17 @@ inputs:
     required: false
     default: "physical"
   retain-assets:
-    description: "Number of historical treedb-index-*.tar.zst archives to retain on the rolling release tag for in-flight readers before deleting older ones (clamped to >= 1)"
+    description: "Completed-generation retention target (minimum three). Preflight preserves all previously published generations."
     required: false
     default: "3"
+  reclaim-expired-orphans:
+    description: "Allow capacity preflight to reclaim proven expired unpublished generations on tags whose publishers follow the documented manifest protocol"
+    required: false
+    default: "false"
+  protected-generations:
+    description: "Space-separated generation stems with active reader leases, to exclude from reclamation"
+    required: false
+    default: ""
   bootstrap-from-release:
     description: "When actions/cache misses in physical mode, attempt best-effort bootstrap from the last published release pack before incremental sync"
     required: false
@@ -346,11 +354,12 @@ runs:
         TAG: ${{ inputs.release-tag }}
         PACK_FORMAT: ${{ steps.snapshot.outputs.pack_format }}
         EMBED_PRESET: ${{ inputs.embed-preset }}
-        INPUT_RETAIN_ASSETS: ${{ inputs.retain-assets }}
+        ACTION_PATH: ${{ github.action_path }}
+        RECLAIM_EXPIRED_ORPHANS: ${{ inputs.reclaim-expired-orphans }}
+        PROTECTED_GENERATIONS: ${{ inputs.protected-generations }}
         PUBLISH_REMOTE_RANGE: ${{ inputs.publish-remote-range }}
         MANIFEST: ${{ steps.snapshot.outputs.manifest_path }}
         ARCHIVE: ${{ steps.snapshot.outputs.archive_path }}
-        CHECKSUM: ${{ steps.snapshot.outputs.checksum_path }}
       run: |
         set -euo pipefail
         if ! gh release view "$TAG" >/dev/null 2>&1; then
@@ -359,77 +368,18 @@ runs:
         fi
 
         if [ "$PACK_FORMAT" = "physical" ]; then
-          ARCHIVE_NAME="$(basename "$ARCHIVE")"
-          ARCHIVE_CHECKSUM="$(dirname "$ARCHIVE")/${ARCHIVE_NAME}.sha256"
-          cp "$CHECKSUM" "$ARCHIVE_CHECKSUM"
-
-          # Non-clobbering publish order:
-          # 1. Upload SHA-versioned archive + generation-specific checksum sidecar first (--clobber keeps same-SHA reruns idempotent without touching older SHA generations).
-          gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE_CHECKSUM" --clobber
-          if [ "${PUBLISH_REMOTE_RANGE:-false}" = "true" ]; then
-            OUT_DIR="$(dirname "$ARCHIVE")"
-            EXTRA_ASSETS=()
-            while IFS= read -r EXTRA_NAME; do
-              [ -n "$EXTRA_NAME" ] || continue
-              EXTRA_ASSETS+=("$OUT_DIR/$EXTRA_NAME")
-            done < <(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print("\n".join(([m["remote_index_archive_name"]] if m.get("remote_index_archive_name") else []) + [s["asset_name"] for s in (m.get("remote_segments") or []) if s.get("asset_name")]))' "$MANIFEST")
-            if [ "${#EXTRA_ASSETS[@]}" -gt 0 ]; then
-              gh release upload "$TAG" "${EXTRA_ASSETS[@]}" --clobber
-            fi
+          # The calling workflow must hold the tag's writer slot across both commands.
+          args=(--tag "$TAG" --dir "$(dirname "$MANIFEST")" --pins "$PROTECTED_GENERATIONS")
+          if [ "$PUBLISH_REMOTE_RANGE" = "true" ]; then
+            args+=(--remote)
           fi
-          # 2. Flip treedb-index-manifest.json once all generation-versioned assets are live.
-          gh release upload "$TAG" "$MANIFEST" --clobber
-          # 3. Update the convenience treedb-index.sha256 sidecar after the manifest flip (in-flight readers resolve their generation-specific .tar.zst.sha256).
-          gh release upload "$TAG" "$CHECKSUM" --clobber
-
-          # 4. Prune older superseded treedb-index-*.tar.zst assets (and their paired .sha256 sidecars), clamping retain >= 1 and explicitly exempting the just-uploaded archive.
-          RETAIN="${INPUT_RETAIN_ASSETS:-3}"
-          if ! [[ "$RETAIN" =~ ^[0-9]+$ ]] || [ "$RETAIN" -lt 1 ]; then
-            RETAIN=1
+          if [ "$RECLAIM_EXPIRED_ORPHANS" = "true" ]; then
+            args+=(--reclaim-expired-orphans)
           fi
-          OLD_ASSETS="$(gh release view "$TAG" --json assets | python3 -c '
-        import json, sys
-
-        data = json.load(sys.stdin)
-        current = sys.argv[1]
-        retain = max(1, int(sys.argv[2]))
-        raw_assets = [a for a in (data.get("assets") or []) if isinstance(a.get("name"), str)]
-        all_names = {a["name"] for a in raw_assets}
-        archives = [
-            a for a in raw_assets
-            if a["name"].startswith("treedb-index-")
-            and not a["name"].startswith("treedb-index-meta-")
-            and a["name"].endswith(".tar.zst")
-            and a["name"] != current
-        ]
-        archives.sort(
-            key=lambda a: (a.get("updatedAt") or "", a.get("createdAt") or "", a.get("name") or ""),
-            reverse=True,
-        )
-        keep_others = max(0, retain - 1)
-        def stem_of(arch_name):
-            return arch_name[len("treedb-index-"):-len(".tar.zst")]
-        retained_stems = {stem_of(current)} | {stem_of(a["name"]) for a in archives[:keep_others]}
-        for a in archives[keep_others:]:
-            name = a["name"]
-            print(name)
-            cs_name = name + ".sha256"
-            if cs_name in all_names:
-                print(cs_name)
-        for a in raw_assets:
-            name = a["name"]
-            if name.startswith("treedb-index-meta-") and name.endswith(".tar.zst"):
-                st = name[len("treedb-index-meta-"):-len(".tar.zst")]
-                if st not in retained_stems:
-                    print(name)
-            elif name.startswith("treedb-seg-") and (name.endswith(".log") or name.endswith(".tca")):
-                if not any(name.startswith("treedb-seg-" + st + "-") for st in retained_stems):
-                    print(name)
-        ' "$ARCHIVE_NAME" "$RETAIN")"
-          while IFS= read -r NAME; do
-            [ -n "$NAME" ] || continue
-            gh release delete-asset "$TAG" "$NAME" -y
-          done <<< "$OLD_ASSETS"
+          plan="$(python3 "$ACTION_PATH/scripts/release_assets.py" "${args[@]}")"
+          printf '%s\n' "$plan"
+          plan_id="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])' <<< "$plan")"
+          python3 "$ACTION_PATH/scripts/release_assets.py" "${args[@]}" --serialized --apply "$plan_id"
         else
           gh release upload "$TAG" "$ARCHIVE" "$MANIFEST" --clobber
         fi

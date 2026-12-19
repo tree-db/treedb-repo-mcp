@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: treedb-index-main
+  group: treedb-release-treedb-index-latest
   cancel-in-progress: false
 
 permissions:
@@ -79,11 +79,20 @@ In multi-repo daemon mode, calling `register_repo(github_repo="owner/repo")` on 
    - `treedb-index-manifest.json` (format/schema metadata, per-file SHA-256 inventory, archive SHA-256, and embedding fingerprint)
    - `treedb-index.sha256` (standard SHA-256 checksum sidecar)
 4. **Fail-closed verification gate:** Before uploading anything to GitHub Releases, the action runs `treedb-repo-mcp verify-pack --dir "$OUT_DIR"`, verifying archive checksums, bounded streaming extraction, embedded-vs-outer manifest equality, per-file digests, read-only TreeDB open, and a live smoke query.
-5. **Non-clobbering atomic release publish:**
-   - Creates the rolling release `$TAG` with `--latest=false` if missing (so rolling index tags never hijack `/releases/latest` binary installers).
-   - Uploads the unique generation-versioned `treedb-index-<shortsha>-r<run_id>-<attempt>.tar.zst` and its paired checksum sidecar `treedb-index-<shortsha>-r<run_id>-<attempt>.tar.zst.sha256` **first** (`gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE_CHECKSUM" --clobber` — every run/rerun gets a distinct filename so previously published manifest generations are never overwritten).
-   - Flips `treedb-index-manifest.json` with `--clobber` only **after** both generation-versioned assets are live, then updates the convenience `treedb-index.sha256` sidecar (in-flight readers resolve their manifest's generation-specific `.tar.zst.sha256` sidecar first and fall back to `treedb-index.sha256`).
-   - Clamps `retain-assets` to `>= 1`, keeps the just-uploaded archive (explicitly exempted) plus the newest remaining `treedb-index-*.tar.zst` assets up to `retain-assets` total (reducing torn-read risk for in-flight downloaders when `retain-assets >= 2`), and deletes older superseded archives (along with their paired `.tar.zst.sha256` sidecars) via `gh release delete-asset`.
+5. **Release planning and publication:** The action creates a missing release with `--latest=false`, enumerates every asset page, reads the live manifest, and calculates the peak for the new generation and public metadata. It requires a matching plan before uploads or pruning. The calling workflow must serialize all physical publishers and manual repairs for the same repository and tag. Use the same tag-specific concurrency group in every workflow for that tag, with `cancel-in-progress: false`.
+6. **Generation first:** The publisher uploads generation-specific archives, checksum sidecars and optional remote assets before changing the manifest. Generation assets are immutable. The GitHub public metadata update uses delete and reupload, so brief gaps are possible during a replacement. Readers prefer the generation-specific checksum and can fall back to `treedb-index.sha256` on older packs.
+
+### Capacity and dry runs
+
+After running `verify-pack`, preview capacity with the same pack directory and reader pins the writer will use:
+
+```bash
+python3 scripts/release_assets.py --repo owner/repo --tag treedb-index-latest --dir /tmp/treedb-out
+```
+
+Pass `--remote` for packs built with remote layout, and `--pins "stem1 stem2"` to protect active reader leases. The output includes the current, unpruned peak and planned peak counts, exact deletions, and the plan ID. It accounts for GitHub's 1,000-asset limit and requires every new asset to be strictly under 2 GiB. A manual write requires `--apply PLAN_ID --serialized` while holding the same writer slot as CI. The publisher checks the plan and inventory again before writes and checks for unexpected changes after pruning.
+
+Enable `reclaim-expired-orphans: "true"` in the action or `--reclaim-expired-orphans` in the CLI only after verifying the tag's writer history. Every writer must reserve the recognized run/attempt namespace for TreeDB packs and replace the manifest with a newly uploaded asset on each promotion or restoration. Use the live manifest's immutable asset creation time as the cutoff. When every recognized asset of a distinct generation arrived strictly after that cutoff and has aged at least 48 hours, the generation never became current on the tag. The planner protects the live generation, all possibly published rollback generations, pinned readers, newer assets in their grace period and ambiguous or foreign names. It prunes whole proven orphan groups only when capacity requires it. If the tag's writer history or reader pins cannot be established, leave reclamation disabled.
 
 ### Building & Verifying Packs Locally
 
@@ -107,7 +116,9 @@ treedb-repo-mcp verify-pack --dir /tmp/treedb-out
 | Input | Default | Description |
 | --- | --- | --- |
 | `pack-format` | `physical` | `physical` (verified SHA-versioned `.tar.zst` physical TreeDB pack) or `legacy` (logical JSONL `treedb-index.tar.gz` snapshot). |
-| `retain-assets` | `"3"` | Number of historical `treedb-index-*.tar.zst` archives retained on the rolling release tag (clamped to `>= 1`, always exempting the just-uploaded archive). |
+| `retain-assets` | `"3"` | Minimum completed-generation retention target. Capacity preflight protects all potentially published generations. |
+| `reclaim-expired-orphans` | `"false"` | Allow capacity recovery for expired generations with verified unpublished provenance. |
+| `protected-generations` | `""` | Space-separated generation stems with active reader leases. |
 | `bootstrap-from-release` | `"true"` | Best-effort `fetch --into` bootstrap from `$TAG` when `actions/cache` misses in `physical` mode. |
 | `embed-preset` | `embeddinggemma-2` | Embedding preset (`embeddinggemma-2`, `embeddinggemma-2-q8`, `embeddinggemma-2-256`, `jina-code-v2`, `jina-code-v2-onnx`, `qwen3-embedding-0.6b`, `qwen3-embedding-0.6b-512`, or `lexical`). |
 | `embed-dims` | `""` | Optional Matryoshka dimension override. |

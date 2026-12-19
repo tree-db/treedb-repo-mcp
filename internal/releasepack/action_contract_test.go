@@ -198,62 +198,27 @@ func TestActionYMLPhysicalPackContract(t *testing.T) {
 		}
 	}
 
-	// Ordering invariant 1: verify-pack MUST precede any gh release upload.
+	// Verify before the planner reads and applies a matching live inventory.
 	verifyIdx := strings.Index(content, `verify-pack --dir "$OUT_DIR"`)
-	firstUploadIdx := strings.Index(content, `gh release upload`)
-	if verifyIdx < 0 || firstUploadIdx < 0 {
-		t.Fatalf("action.yml must contain both verify-pack (%d) and gh release upload (%d)", verifyIdx, firstUploadIdx)
+	planCmd := `plan="$(python3 "$ACTION_PATH/scripts/release_assets.py" "${args[@]}")"`
+	applyCmd := `python3 "$ACTION_PATH/scripts/release_assets.py" "${args[@]}" --serialized --apply "$plan_id"`
+	planIdx := strings.Index(content, planCmd)
+	applyIdx := strings.Index(content, applyCmd)
+	if verifyIdx < 0 || !(verifyIdx < planIdx && planIdx < applyIdx) {
+		t.Errorf("action.yml must order verify-pack, release planning, and matched plan apply (got %d, %d, %d)", verifyIdx, planIdx, applyIdx)
 	}
-	if verifyIdx >= firstUploadIdx {
-		t.Errorf("action.yml must run verify-pack (%d) BEFORE gh release upload (%d)", verifyIdx, firstUploadIdx)
-	}
-
-	// Ordering invariant 2: SHA-versioned archive + generation checksum MUST precede manifest pointer flip, which precedes convenience checksum update.
-	archiveUploadCmd := `gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE_CHECKSUM" --clobber`
-	manifestUploadCmd := `gh release upload "$TAG" "$MANIFEST" --clobber`
-	checksumUploadCmd := `gh release upload "$TAG" "$CHECKSUM" --clobber`
-	archiveUploadIdx := strings.Index(content, archiveUploadCmd)
-	manifestUploadIdx := strings.Index(content, manifestUploadCmd)
-	checksumUploadIdx := strings.Index(content, checksumUploadCmd)
-	if archiveUploadIdx < 0 {
-		t.Fatalf("action.yml missing archive+checksum-first upload command %q", archiveUploadCmd)
-	}
-	if manifestUploadIdx < 0 {
-		t.Fatalf("action.yml missing manifest upload command %q", manifestUploadCmd)
-	}
-	if checksumUploadIdx < 0 {
-		t.Fatalf("action.yml missing shared checksum upload command %q", checksumUploadCmd)
-	}
-	if !(archiveUploadIdx < manifestUploadIdx && manifestUploadIdx < checksumUploadIdx) {
-		t.Errorf("action.yml must upload archive+gen-checksum (%d) BEFORE manifest (%d) BEFORE shared checksum (%d)", archiveUploadIdx, manifestUploadIdx, checksumUploadIdx)
-	}
-	if !strings.Contains(content, `GH_REPO: ${{ github.repository }}`) {
-		t.Errorf("action.yml publish step must pass GH_REPO via env")
-	}
-
-	// Release creation must not hijack GitHub /releases/latest.
-	if !strings.Contains(content, `gh release create "$TAG" --latest=false`) {
-		t.Errorf("action.yml should create rolling index release with --latest=false so it does not hijack /releases/latest")
-	}
-
-	// Retention clamping (>= 1), current-archive exemption, and delete-asset call.
 	for _, token := range []string{
-		`-lt 1`,
-		`RETAIN=1`,
-		`ARCHIVE_NAME=`,
-		`!= current`,
-		`treedb-index-`,
-		`.tar.zst`,
-		`gh release delete-asset "$TAG" "$NAME" -y`,
+		`GH_REPO: ${{ github.repository }}`,
+		`gh release create "$TAG" --latest=false`,
+		`args+=(--remote)`,
+		`args+=(--reclaim-expired-orphans)`,
+		`--pins "$PROTECTED_GENERATIONS"`,
 	} {
 		if !strings.Contains(content, token) {
-			t.Errorf("action.yml missing asset retention requirement %q", token)
+			t.Errorf("action.yml missing release preflight requirement %q", token)
 		}
 	}
-	deleteAssetIdx := strings.Index(content, `gh release delete-asset "$TAG" "$NAME" -y`)
-	if deleteAssetIdx <= manifestUploadIdx {
-		t.Errorf("action.yml must prune old assets (%d) AFTER flipping manifest+checksum (%d)", deleteAssetIdx, manifestUploadIdx)
-	}
+	assertYAMLInputDefault(t, inputsBlock, "reclaim-expired-orphans", "false")
 
 	// Legacy fallback preserved cleanly.
 	for _, token := range []string{
@@ -286,8 +251,8 @@ func TestDogfoodWorkflowContract(t *testing.T) {
 	}
 
 	concurrencyBlock := extractTopLevelYAMLBlock(content, "concurrency")
-	if !strings.Contains(concurrencyBlock, "group: treedb-index-main") {
-		t.Errorf("treedb-index.yml concurrency group must be treedb-index-main:\n%s", concurrencyBlock)
+	if !strings.Contains(concurrencyBlock, "group: treedb-release-treedb-index-latest") {
+		t.Errorf("treedb-index.yml concurrency group must be treedb-release-treedb-index-latest:\n%s", concurrencyBlock)
 	}
 	if !strings.Contains(concurrencyBlock, "cancel-in-progress: false") {
 		t.Errorf("treedb-index.yml concurrency must set cancel-in-progress: false:\n%s", concurrencyBlock)
@@ -1078,102 +1043,6 @@ exit %d
 			t.Fatalf("expected empty %s after wipe, entries=%d err=%v", dataDir, len(entries), err)
 		}
 	})
-}
-
-func TestActionYMLPublishScriptExecutionWithMockGH(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not installed")
-	}
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 not installed")
-	}
-	repoRoot := findRepoRoot(t)
-	raw, err := os.ReadFile(filepath.Join(repoRoot, "action.yml"))
-	if err != nil {
-		t.Fatalf("read action.yml: %v", err)
-	}
-	script := extractActionStepRunScript(t, string(raw), "Publish pack / snapshot to GitHub Release")
-
-	tmp := t.TempDir()
-	outDir := filepath.Join(tmp, "out")
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		t.Fatalf("mkdir out: %v", err)
-	}
-	archivePath := filepath.Join(outDir, "treedb-index-cccccccccccc.tar.zst")
-	manifestPath := filepath.Join(outDir, "treedb-index-manifest.json")
-	checksumPath := filepath.Join(outDir, "treedb-index.sha256")
-	for _, p := range []string{archivePath, manifestPath, checksumPath} {
-		if err := os.WriteFile(p, []byte("test-data\n"), 0o644); err != nil {
-			t.Fatalf("write %s: %v", p, err)
-		}
-	}
-
-	logPath := filepath.Join(tmp, "gh.log")
-	mockBinDir := filepath.Join(tmp, "bin")
-	if err := os.MkdirAll(mockBinDir, 0o755); err != nil {
-		t.Fatalf("mkdir bin: %v", err)
-	}
-	mockGH := `#!/usr/bin/env bash
-set -euo pipefail
-echo "$*" >> "$MOCK_GH_LOG"
-if [ "$1" = "release" ] && [ "$2" = "view" ]; then
-  if [ "${4:-}" = "--json" ]; then
-    cat <<'JSON'
-{"assets":[
-  {"name":"treedb-index-aaaaaaaaaaaa.tar.zst","updatedAt":"2026-04-01T00:00:00Z"},
-  {"name":"treedb-index-aaaaaaaaaaaa.tar.zst.sha256","updatedAt":"2026-04-01T00:00:00Z"},
-  {"name":"treedb-index-bbbbbbbbbbbb.tar.zst","updatedAt":"2026-04-02T00:00:00Z"},
-  {"name":"treedb-index-bbbbbbbbbbbb.tar.zst.sha256","updatedAt":"2026-04-02T00:00:00Z"},
-  {"name":"treedb-index-cccccccccccc.tar.zst","updatedAt":"2026-04-03T00:00:00Z"},
-  {"name":"treedb-index-cccccccccccc.tar.zst.sha256","updatedAt":"2026-04-03T00:00:00Z"},
-  {"name":"treedb-index-manifest.json","updatedAt":"2026-04-03T00:00:00Z"},
-  {"name":"treedb-index.sha256","updatedAt":"2026-04-03T00:00:00Z"}
-]}
-JSON
-  fi
-  exit 0
-fi
-exit 0
-`
-	if err := os.WriteFile(filepath.Join(mockBinDir, "gh"), []byte(mockGH), 0o755); err != nil {
-		t.Fatalf("write mock gh: %v", err)
-	}
-
-	cmd := exec.Command("bash", "-c", script)
-	cmd.Env = append(os.Environ(),
-		"PATH="+mockBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"MOCK_GH_LOG="+logPath,
-		"GH_TOKEN=dummy",
-		"GH_REPO=snissn/treedb-repo-mcp",
-		"TAG=treedb-index-latest",
-		"PACK_FORMAT=physical",
-		"EMBED_PRESET=lexical",
-		"INPUT_RETAIN_ASSETS=2",
-		"MANIFEST="+manifestPath,
-		"ARCHIVE="+archivePath,
-		"CHECKSUM="+checksumPath,
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("publish script failed: %v\noutput:\n%s", err, string(out))
-	}
-
-	logBytes, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatalf("read mock gh log: %v", err)
-	}
-	logText := string(logBytes)
-	uploadArchIdx := strings.Index(logText, "release upload treedb-index-latest "+archivePath+" "+archivePath+".sha256 --clobber")
-	uploadManIdx := strings.Index(logText, "release upload treedb-index-latest "+manifestPath+" --clobber")
-	uploadCSIdx := strings.Index(logText, "release upload treedb-index-latest "+checksumPath+" --clobber")
-	delOldArchIdx := strings.Index(logText, "release delete-asset treedb-index-latest treedb-index-aaaaaaaaaaaa.tar.zst -y")
-	delOldCSIdx := strings.Index(logText, "release delete-asset treedb-index-latest treedb-index-aaaaaaaaaaaa.tar.zst.sha256 -y")
-	if !(uploadArchIdx >= 0 && uploadArchIdx < uploadManIdx && uploadManIdx < uploadCSIdx && uploadCSIdx < delOldArchIdx && delOldCSIdx > uploadCSIdx) {
-		t.Fatalf("unexpected gh publish/prune sequence:\n%s", logText)
-	}
-	if strings.Contains(logText, "delete-asset treedb-index-latest treedb-index-bbbbbbbbbbbb") ||
-		strings.Contains(logText, "delete-asset treedb-index-latest treedb-index-cccccccccccc") {
-		t.Fatalf("publish script unexpectedly deleted retained/current archive:\n%s", logText)
-	}
 }
 
 func TestArchiveNameForSHAWithSuffix(t *testing.T) {

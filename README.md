@@ -71,7 +71,7 @@ make cli-shim && cp bin/treedb-cli ~/.local/bin/treedb-cli
 
 ### Zero-Clone Physical Release Packs (CI Publish → Instant MCP)
 
-1. **Publish verified physical packs in CI:** Add the workflow from **[`docs/ci-indexing.md`](docs/ci-indexing.md)** (`uses: tree-db/treedb-repo-mcp@main`; see this repo's dogfood example in [`.github/workflows/treedb-index.yml`](.github/workflows/treedb-index.yml), which uses local `uses: ./`) to incrementally sync, run fail-closed `verify-pack`, and non-clobberingly publish generation-versioned `treedb-index-<shortsha>-r<run>-<attempt>.tar.zst` + `treedb-index-manifest.json` + checksum sidecars to a rolling GitHub Release (with automatic cache-miss release bootstrap and `pack-format: legacy` opt-in fallback).
+1. **Publish verified physical packs in CI:** Add the workflow from **[`docs/ci-indexing.md`](docs/ci-indexing.md)** (`uses: tree-db/treedb-repo-mcp@main`; see this repo's dogfood example in [`.github/workflows/treedb-index.yml`](.github/workflows/treedb-index.yml), which uses local `uses: ./`) to incrementally sync, run fail-closed `verify-pack`, and non-clobberingly publish generation-versioned `treedb-index-<shortsha>-r<run>-<attempt>.tar.zst` + `treedb-index-manifest.json` + checksum sidecars to a rolling GitHub Release (with automatic cache-miss release bootstrap and `pack-format: legacy` opt-in fallback). The rolling release preflight plans by default and protects the live pack, prior publications, reader pins, assets younger than 48 hours, and foreign assets. See [capacity and dry runs](docs/ci-indexing.md#capacity-and-dry-runs) for serialization, preview and opt-in orphan recovery.
 2. **Query with zero `git clone`:**
 
 ```bash
