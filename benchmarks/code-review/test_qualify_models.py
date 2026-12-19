@@ -3855,6 +3855,121 @@ class TestQualifyModelsScorecard(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertEqual(calls, ["repo__t1"])
 
+    def test_issue_631_precision_and_long_out_basename(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            manifest_path = td_path / "m.json"
+            tasks = [
+                {
+                    "task_id": f"repo__p{i}",
+                    "repo": "org/repo",
+                    "pr_number": i,
+                    "base_sha": "a" * 40,
+                    "head_sha": "b" * 40,
+                    "is_clean_control": True,
+                }
+                for i in range(2)
+            ]
+            manifest_path.write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
+
+            # 1) Full Decimal precision must survive conversion to prior_budget_charges across resumes.
+            out_prec = td_path / "prec.json"
+            calls = []
+
+            def sub_microdollar_fail(task, arm, **kwargs):
+                calls.append(task["task_id"])
+                return {
+                    "task_id": task["task_id"],
+                    "arm": arm,
+                    "model": "claude-sonnet-4-5",
+                    "ok": False,
+                    "error": "boom",
+                    "total_tokens": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cost_usd": 0.0100004,
+                    "wall_seconds": 0.5,
+                    "token_usage_known": False,
+                    "cost_usage_known": True,
+                    "usage_unknown": False,
+                    "findings": [],
+                }
+
+            with mock.patch.object(rre, "run_single_trial", side_effect=sub_microdollar_fail), redirect_stdout(io.StringIO()):
+                rc1 = rre.main(
+                    [
+                        "--manifest", str(manifest_path),
+                        "--arms", "arm6_layered_ci_complement",
+                        "--treedb-bin", "",
+                        "--backend", "claude",
+                        "--model", "claude-sonnet-4-5",
+                        "--max-prs", "2",
+                        "--max-cost-usd", "0.0100004",
+                        "--out", str(out_prec),
+                    ]
+                )
+            self.assertEqual(rc1, rre.BUDGET_STOP_EXIT_CODE)
+            self.assertEqual(calls, ["repo__p0"])
+
+            # Resume 1 moves repo__p0 into prior_budget_charges; must keep exact 0.0100004 and stop.
+            calls.clear()
+            with mock.patch.object(rre, "run_single_trial", side_effect=sub_microdollar_fail), redirect_stdout(io.StringIO()):
+                rc2 = rre.main(
+                    [
+                        "--manifest", str(manifest_path),
+                        "--arms", "arm6_layered_ci_complement",
+                        "--treedb-bin", "",
+                        "--backend", "claude",
+                        "--model", "claude-sonnet-4-5",
+                        "--max-prs", "2",
+                        "--max-cost-usd", "0.0100004",
+                        "--resume",
+                        "--out", str(out_prec),
+                    ]
+                )
+            self.assertEqual(rc2, rre.BUDGET_STOP_EXIT_CODE)
+            self.assertEqual(calls, [])
+            saved = json.loads(out_prec.read_text(encoding="utf-8"))
+            self.assertEqual(saved["prior_budget_charges"][0]["budget_charged_cost_usd"], 0.0100004)
+
+            # Resume 2 reads prior_budget_charges and must still stop without launching.
+            calls.clear()
+            with mock.patch.object(rre, "run_single_trial", side_effect=sub_microdollar_fail), redirect_stdout(io.StringIO()):
+                rc3 = rre.main(
+                    [
+                        "--manifest", str(manifest_path),
+                        "--arms", "arm6_layered_ci_complement",
+                        "--treedb-bin", "",
+                        "--backend", "claude",
+                        "--model", "claude-sonnet-4-5",
+                        "--max-prs", "2",
+                        "--max-cost-usd", "0.0100004",
+                        "--resume",
+                        "--out", str(out_prec),
+                    ]
+                )
+            self.assertEqual(rc3, rre.BUDGET_STOP_EXIT_CODE)
+            self.assertEqual(calls, [])
+
+            # 2) Valid long basename (234 chars) must pass preflight AND save_checkpoint without ENAMETOOLONG.
+            long_out = td_path / ("x" * 234 + ".json")
+            calls.clear()
+            with mock.patch.object(rre, "run_single_trial", side_effect=sub_microdollar_fail), redirect_stdout(io.StringIO()):
+                rc_long = rre.main(
+                    [
+                        "--manifest", str(manifest_path),
+                        "--arms", "arm6_layered_ci_complement",
+                        "--treedb-bin", "",
+                        "--backend", "claude",
+                        "--model", "claude-sonnet-4-5",
+                        "--max-prs", "1",
+                        "--max-cost-usd", "1.0",
+                        "--out", str(long_out),
+                    ]
+                )
+            self.assertEqual(rc_long, 0)
+            self.assertTrue(long_out.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1677,11 +1677,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _open_checkpoint_temp(parent: Path):
+    """Create a short-named temp file in `parent` independent of output basename length."""
+    return tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=parent,
+        prefix=".treedb-ckpt-",
+        suffix=".tmp",
+        delete=False,
+    )
+
+
 def _validate_out_path(raw_out: str, out_path: Path, *, dry_run: bool) -> None:
     """Validate `--out` before reading resume state or launching any paid backend work.
 
-    Dry-run stays strictly read-only. Non-dry-run probes directory writability using a
-    temporary file in `out_path.parent` without altering or removing an existing checkpoint.
+    Dry-run stays strictly read-only. Non-dry-run probes directory writability using the
+    same short-named temporary file helper as `save_checkpoint` without altering existing files.
     """
     if (raw_out and raw_out.endswith(os.sep)) or (out_path.exists() and out_path.is_dir()):
         raise SystemExit(f"ERROR: --out path must be a file path, not a directory: {out_path}")
@@ -1691,12 +1703,9 @@ def _validate_out_path(raw_out: str, out_path: Path, *, dry_run: bool) -> None:
         return
     try:
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            dir=out_path.parent,
-            prefix=f".{out_path.name}.preflight.",
-            delete=True,
-        ):
-            pass
+        with _open_checkpoint_temp(out_path.parent) as tf:
+            probe_path = Path(tf.name)
+        probe_path.unlink(missing_ok=True)
     except OSError as exc:
         raise SystemExit(f"ERROR: --out destination is not writable: {out_path} ({exc})")
 
@@ -1969,7 +1978,7 @@ def main(argv: list[str] | None = None) -> int:
                         "task_id": tid_key,
                         "ok": bool(prev_trial.get("ok")),
                         "budget_charged_tokens": p_tok,
-                        "budget_charged_cost_usd": _quantize_usd(p_cost),
+                        "budget_charged_cost_usd": float(p_cost),
                         "usage_unknown": bool(prev_trial.get("usage_unknown")) or p_needs_stop,
                         "superseded": True,
                         "error": str(prev_trial.get("error") or ""),
@@ -2060,15 +2069,18 @@ def main(argv: list[str] | None = None) -> int:
             "prior_budget_charges": prior_budget_charges,
             "arms": results_by_arm,
         }
-        tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        tmp_path: Path | None = None
         try:
-            tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            with _open_checkpoint_temp(out_path.parent) as tf:
+                tmp_path = Path(tf.name)
+                tf.write(json.dumps(payload, indent=2) + "\n")
             os.replace(tmp_path, out_path)
         except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             raise
 
     def _record_trial(arm: str, task: dict[str, Any], tr: dict[str, Any]) -> tuple[bool, int, Decimal]:
