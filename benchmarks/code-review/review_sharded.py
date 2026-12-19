@@ -75,11 +75,26 @@ def fetch_changed_prod_files(mcp_url: str, repo: str, base_sha: str, head_sha: s
                     break
                 except json.JSONDecodeError:
                     continue
-        content = ((body_obj.get("result") or {}).get("content") or [{}])[0].get("text", "{}")
-        outline = json.loads(content)
+        if body_obj.get("error"):
+            raise RuntimeError(f"review_context JSON-RPC error at offset {offset}: {body_obj[error]}")
+        result = body_obj.get("result")
+        if not isinstance(result, dict) or result.get("isError"):
+            raise RuntimeError(f"review_context tool error at offset {offset}: {result}")
+        content_items = result.get("content")
+        if not isinstance(content_items, list) or not content_items or not isinstance(content_items[0].get("text"), str):
+            raise RuntimeError(f"review_context missing text content at offset {offset}")
+        outline = json.loads(content_items[0]["text"])
+        snap = outline.get("snapshot")
+        if (
+            not isinstance(snap, dict)
+            or snap.get("drift") is not False
+            or str(snap.get("base_commit") or "").lower() != base_sha.lower()
+            or str(snap.get("verified_commit") or "").lower() != head_sha.lower()
+        ):
+            raise RuntimeError(f"review_context snapshot verification failed at offset {offset}: {snap}")
         for cf in outline.get("changed_files") or []:
             path = cf.get("path", "")
-            if path and path not in seen and cf.get("status") != "D" and not cf.get("binary") and not _is_test_path(path):
+            if path and path not in seen and not cf.get("binary") and not _is_test_path(path):
                 seen.add(path)
                 files.append(path)
         next_off = outline.get("next_offset")
