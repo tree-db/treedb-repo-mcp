@@ -703,6 +703,33 @@ class TestBackendIsolation(unittest.TestCase):
         self.assertEqual(seq, par)
         self.assertEqual([t["task_id"] for t in par["per_task"]], [f"pr-{i}" for i in range(6)])
 
+    def test_normalize_category_missing_test_aliases(self) -> None:
+        for raw in ("MISSING_TEST_PREDICTED_FAIL", "missing-test-predicted-fail", "MISSING_BOUNDARY_TEST", "missing boundary test"):
+            self.assertEqual(jg.normalize_category(raw), "test_gap", raw)
+        findings = jg.normalize_findings(
+            {
+                "findings": [
+                    {
+                        "file": "pkg/foo.go",
+                        "line": 10,
+                        "severity": "medium",
+                        "category": "MISSING_TEST_PREDICTED_FAIL",
+                        "title": "Missing rollover regression test",
+                        "explanation": "Add test covering rollover fence failure path.",
+                    },
+                    {
+                        "file": "pkg/bar.go",
+                        "line": 20,
+                        "severity": "low",
+                        "category": "MISSING_BOUNDARY_TEST",
+                        "title": "Missing boundary test",
+                        "explanation": "Boundary value is untested.",
+                    },
+                ]
+            }
+        )
+        self.assertEqual([f["category"] for f in findings], ["test_gap", "test_gap"])
+
 
 if __name__ == "__main__":
     unittest.main()

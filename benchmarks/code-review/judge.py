@@ -66,7 +66,7 @@ def normalize_category(raw: str) -> str:
         return "bug"
     if c in {"performance", "latency", "memory", "allocation"}:
         return "perf"
-    if c in {"testing", "test", "missing_test"}:
+    if c in {"testing", "test", "missing_test", "missing_test_predicted_fail", "missing_boundary_test"}:
         return "test_gap"
     if c in {"doc", "docs", "documentation", "comment"}:
         return "doc_defect"

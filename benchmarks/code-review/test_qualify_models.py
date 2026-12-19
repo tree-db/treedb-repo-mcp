@@ -1230,6 +1230,35 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         self.assertEqual(rep["budget_summary"]["clean_prs_evaluated"], 0)
         self.assertEqual(rep["budget_summary"]["clean_prs_defender_skipped"], 0)
 
+    def test_pass3_requires_both_defender_rates_for_qualified(self) -> None:
+        thresholds = dict(qm.DEFAULT_THRESHOLDS["pass3"])
+
+        status_missing_tp, notes_missing_tp = qm._classify_pass3(
+            clean_pr_fp_rate=0.0,
+            fp_suppression_rate=1.0,
+            tp_preservation_rate=None,
+            thresholds=thresholds,
+        )
+        self.assertEqual(status_missing_tp, qm.STATUS_BORDERLINE)
+        self.assertTrue(any("tp_preservation_rate" in n for n in notes_missing_tp))
+
+        status_missing_fp, notes_missing_fp = qm._classify_pass3(
+            clean_pr_fp_rate=0.0,
+            fp_suppression_rate=None,
+            tp_preservation_rate=1.0,
+            thresholds=thresholds,
+        )
+        self.assertEqual(status_missing_fp, qm.STATUS_BORDERLINE)
+        self.assertTrue(any("fp_suppression_rate" in n for n in notes_missing_fp))
+
+        status_both, _ = qm._classify_pass3(
+            clean_pr_fp_rate=0.0,
+            fp_suppression_rate=1.0,
+            tp_preservation_rate=1.0,
+            thresholds=thresholds,
+        )
+        self.assertEqual(status_both, qm.STATUS_QUALIFIED)
+
     def test_cli_dry_run_on_checked_in_qualify_n8(self) -> None:
         buf = io.StringIO()
         with redirect_stdout(buf):

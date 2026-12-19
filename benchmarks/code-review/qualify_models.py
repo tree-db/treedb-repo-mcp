@@ -313,9 +313,14 @@ def _classify_pass3(
     thresholds: dict[str, float],
 ) -> tuple[str, list[str]]:
     notes: list[str] = []
-    has_p3_telemetry = fp_suppression_rate is not None or tp_preservation_rate is not None
-    if not has_p3_telemetry:
+    has_fp = fp_suppression_rate is not None
+    has_tp = tp_preservation_rate is not None
+    if not has_fp and not has_tp:
         notes.append("missing pass3 defender draft/kept telemetry")
+    elif not has_fp:
+        notes.append("missing pass3 fp_suppression_rate telemetry")
+    elif not has_tp:
+        notes.append("missing pass3 tp_preservation_rate telemetry")
     if clean_pr_fp_rate is None:
         notes.append("no clean control PRs evaluated")
 
@@ -330,11 +335,12 @@ def _classify_pass3(
         return STATUS_NOT_QUALIFIED, notes
 
     if (
-        has_p3_telemetry
+        has_fp
+        and has_tp
         and clean_pr_fp_rate is not None
         and clean_pr_fp_rate <= thresholds["qualified_clean_pr_fp_rate"]
-        and (fp_suppression_rate is None or fp_suppression_rate >= thresholds["qualified_fp_suppression_rate"])
-        and (tp_preservation_rate is None or tp_preservation_rate >= thresholds["qualified_tp_preservation_rate"])
+        and fp_suppression_rate >= thresholds["qualified_fp_suppression_rate"]
+        and tp_preservation_rate >= thresholds["qualified_tp_preservation_rate"]
     ):
         return STATUS_QUALIFIED, notes
     return STATUS_BORDERLINE, notes
