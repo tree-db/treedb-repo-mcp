@@ -6,9 +6,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -31,6 +35,7 @@ const (
 	maxReviewUntouchedTests = 50
 	maxReviewCalleeList     = 20
 	maxReviewSnippetRunes   = 100
+	maxReviewPackageEdges   = 50
 )
 
 // ReviewContextOptions configures Engine.ReviewContext and the review_context MCP tool.
@@ -89,21 +94,40 @@ type ChangedSymbolDelta struct {
 	AddedCallees     []string `json:"added_callees,omitempty"`
 	RemovedCallees   []string `json:"removed_callees,omitempty"`
 	IsExported       bool     `json:"is_exported,omitempty"`
+	IsPublicAPI      bool     `json:"is_public_api,omitempty"`
 }
 
 // UntouchedCallerHit is a production call site outside changed_files that calls a changed symbol.
 type UntouchedCallerHit struct {
-	CallerName          string `json:"caller_name"`
-	CallerQualifiedName string `json:"caller_qualified_name,omitempty"`
-	CallerKind          string `json:"caller_kind,omitempty"`
-	Path                string `json:"path"`
-	Line                int    `json:"line"`
-	Snippet             string `json:"snippet,omitempty"`
-	Hop                 int    `json:"hop"`
-	TargetSymbol        string `json:"target_symbol"`
-	TargetPath          string `json:"target_path,omitempty"`
-	TargetSigChanged    bool   `json:"target_sig_changed,omitempty"`
-	TargetChangeKind    string `json:"target_change_kind,omitempty"`
+	CallerName             string `json:"caller_name"`
+	CallerQualifiedName    string `json:"caller_qualified_name,omitempty"`
+	CallerKind             string `json:"caller_kind,omitempty"`
+	Path                   string `json:"path"`
+	Line                   int    `json:"line"`
+	Snippet                string `json:"snippet,omitempty"`
+	Hop                    int    `json:"hop"`
+	TargetSymbol           string `json:"target_symbol"`
+	TargetPath             string `json:"target_path,omitempty"`
+	TargetSigChanged       bool   `json:"target_sig_changed,omitempty"`
+	TargetChangeKind       string `json:"target_change_kind,omitempty"`
+	IsPublicAPI            bool   `json:"is_public_api,omitempty"`
+	CrossesPackageBoundary bool   `json:"crosses_package_boundary,omitempty"`
+}
+
+// PackageEdgeDelta describes one net-new or removed cross-package dependency edge.
+type PackageEdgeDelta struct {
+	FromPkg      string `json:"from_pkg"`
+	ToPkg        string `json:"to_pkg"`
+	Kind         string `json:"kind"` // "imports" | "calls"
+	SampleSymbol string `json:"sample_symbol,omitempty"`
+}
+
+// PackageGraphDelta summarizes net-new and removed cross-package import/call edges
+// across changed files between base_commit and verified_commit.
+type PackageGraphDelta struct {
+	AddedEdges   []PackageEdgeDelta `json:"added_edges,omitempty"`
+	RemovedEdges []PackageEdgeDelta `json:"removed_edges,omitempty"`
+	Truncated    bool               `json:"truncated,omitempty"`
 }
 
 // ReviewImpact aggregates bounded 1-2 hop blast radius across changed_symbols.
@@ -134,15 +158,16 @@ type ReviewMemorySummary struct {
 
 // ReviewContextResponse is returned by Engine.ReviewContext and the review_context MCP tool.
 type ReviewContextResponse struct {
-	Repo           string                `json:"repo,omitempty"`
-	ElapsedMs      float64               `json:"elapsed_ms"`
-	Snapshot       *ReviewSnapshot       `json:"snapshot"`
-	ChangedFiles   []ChangedFileSummary  `json:"changed_files"`
-	ChangedSymbols []ChangedSymbolDelta  `json:"changed_symbols,omitempty"`
-	Impact         *ReviewImpact         `json:"impact,omitempty"`
-	Evidence       *ReviewEvidence       `json:"evidence,omitempty"`
-	Memories       []ReviewMemorySummary `json:"memories,omitempty"`
-	Notes          []string              `json:"notes,omitempty"`
+	Repo              string                `json:"repo,omitempty"`
+	ElapsedMs         float64               `json:"elapsed_ms"`
+	Snapshot          *ReviewSnapshot       `json:"snapshot"`
+	ChangedFiles      []ChangedFileSummary  `json:"changed_files"`
+	ChangedSymbols    []ChangedSymbolDelta  `json:"changed_symbols,omitempty"`
+	PackageGraphDelta *PackageGraphDelta    `json:"package_graph_delta,omitempty"`
+	Impact            *ReviewImpact         `json:"impact,omitempty"`
+	Evidence          *ReviewEvidence       `json:"evidence,omitempty"`
+	Memories          []ReviewMemorySummary `json:"memories,omitempty"`
+	Notes             []string              `json:"notes,omitempty"`
 }
 
 // ReviewContext computes a single-round-trip, commit-exact diff-aware PR review
@@ -443,6 +468,7 @@ func (e *Engine) reviewContextWithOverlay(
 	headSkipReason := make([]string, len(entries))
 	baseSkipReason := make([]string, len(entries))
 	reuseOverlayHead := make([]bool, len(entries))
+	needHeadRawForImports := make([]bool, len(entries))
 
 	for i, ent := range entries {
 		// Head side
@@ -465,6 +491,13 @@ func (e *Engine) reviewContextWithOverlay(
 						if ovFile := ov.Files[ent.path]; ovFile != nil && ovFile.Status == "indexed" && len(ovFile.Symbols) > 0 {
 							reuseOverlayHead[i] = true
 							headParsed[i] = true
+							// When reusing overlay edges for a Go file that has qualified exported calls
+							// alongside imports, fetch its blob in the same cat-file batch so go/parser.ImportsOnly
+							// can resolve import aliases symmetrically with the base side.
+							if isGoReviewFile(headLang, ent.path) && hasPotentialGoImportCall(ovFile.Edges) {
+								needHeadRawForImports[i] = true
+								oidsToRead = append(oidsToRead, ent.dstOID)
+							}
 						}
 					}
 					if !reuseOverlayHead[i] {
@@ -507,8 +540,10 @@ func (e *Engine) reviewContextWithOverlay(
 		}
 	}
 
-	// 5. Compute AST symbol and callee deltas across changed_files.
+	// 5. Compute AST symbol, callee, and cross-package edge deltas across changed_files.
 	var allChangedSymbols []ChangedSymbolDelta
+	basePkgEdges := make(map[packageEdgeKey]string)
+	headPkgEdges := make(map[packageEdgeKey]string)
 	var evInput *reviewEvidenceInput
 	if includeEvidence {
 		evInput = &reviewEvidenceInput{
@@ -523,8 +558,15 @@ func (e *Engine) reviewContextWithOverlay(
 		if err := ctx.Err(); err != nil {
 			return ReviewContextResponse{}, err
 		}
+		basePath := ent.oldPath
+		if basePath == "" {
+			basePath = ent.path
+		}
+		var baseLang string
+		var baseRaw []byte
 		var baseSyms []reviewSymbol
 		var baseEdges []reviewCallEdge
+		var baseImports []reviewImportEdge
 		if needBaseFromGit[i] {
 			raw, ok := blobsByOID[ent.srcOID]
 			if !ok {
@@ -532,29 +574,35 @@ func (e *Engine) reviewContextWithOverlay(
 			} else if isLikelyBinaryBlob(raw) {
 				baseSkipReason[i] = "base blob is binary"
 			} else {
-				basePath := ent.oldPath
-				if basePath == "" {
-					basePath = ent.path
-				}
-				_, baseLang, _, _ := cfg.ClassifyRepoFile(basePath)
+				baseRaw = raw
+				_, baseLang, _, _ = cfg.ClassifyRepoFile(basePath)
 				syms, edges, extractErr := symbols.ExtractWithEdges(baseLang, basePath, raw)
 				if extractErr != nil {
 					baseSkipReason[i] = "base AST parse error"
 				} else {
 					baseSyms = convertExtractedSymbols(syms)
-					baseEdges = convertExtractedCallEdges(edges)
+					baseEdges, baseImports = splitExtractedEdges(edges)
 					baseParsed[i] = true
 				}
 			}
 		}
 
+		var headLang string
+		var headRaw []byte
 		var headSyms []reviewSymbol
 		var headEdges []reviewCallEdge
+		var headImports []reviewImportEdge
 		if ent.status != "D" {
 			if reuseOverlayHead[i] {
+				_, headLang, _, _ = cfg.ClassifyRepoFile(ent.path)
 				ovFile := ov.Files[ent.path]
 				headSyms = convertOverlaySymbols(ovFile.Symbols)
-				headEdges = convertOverlayCallEdges(ovFile.Edges)
+				headEdges, headImports = splitOverlayEdges(ovFile.Edges)
+				if needHeadRawForImports[i] {
+					if raw, ok := blobsByOID[ent.dstOID]; ok && !isLikelyBinaryBlob(raw) {
+						headRaw = raw
+					}
+				}
 			} else if needHeadFromGit[i] {
 				raw, ok := blobsByOID[ent.dstOID]
 				if !ok {
@@ -562,16 +610,17 @@ func (e *Engine) reviewContextWithOverlay(
 				} else if isLikelyBinaryBlob(raw) {
 					headSkipReason[i] = "head blob is binary"
 				} else {
+					headRaw = raw
 					if evInput != nil {
 						evInput.headBlobsByPath[ent.path] = raw
 					}
-					_, headLang, _, _ := cfg.ClassifyRepoFile(ent.path)
+					_, headLang, _, _ = cfg.ClassifyRepoFile(ent.path)
 					syms, edges, extractErr := symbols.ExtractWithEdges(headLang, ent.path, raw)
 					if extractErr != nil {
 						headSkipReason[i] = "head AST parse error"
 					} else {
 						headSyms = convertExtractedSymbols(syms)
-						headEdges = convertExtractedCallEdges(edges)
+						headEdges, headImports = splitExtractedEdges(edges)
 						headParsed[i] = true
 					}
 				}
@@ -640,6 +689,13 @@ func (e *Engine) reviewContextWithOverlay(
 			}
 		}
 
+		if ent.status != "A" && len(baseImports) > 0 {
+			recordCrossPackageEdges(basePkgEdges, basePath, baseLang, baseRaw, baseImports, baseEdges)
+		}
+		if ent.status != "D" && len(headImports) > 0 {
+			recordCrossPackageEdges(headPkgEdges, ent.path, headLang, headRaw, headImports, headEdges)
+		}
+
 		if len(baseSyms) == 0 && len(headSyms) == 0 {
 			continue
 		}
@@ -649,6 +705,7 @@ func (e *Engine) reviewContextWithOverlay(
 	}
 
 	sortChangedSymbolDeltas(allChangedSymbols)
+	resp.PackageGraphDelta = diffPackageGraphDelta(basePkgEdges, headPkgEdges)
 	if evInput != nil {
 		evInput.allChangedSymbols = allChangedSymbols
 	}
@@ -825,17 +882,19 @@ func (e *Engine) computeReviewImpactWithEQC(
 				hop = 1
 			}
 			cand := UntouchedCallerHit{
-				CallerName:          h.CallerName,
-				CallerQualifiedName: callerQual,
-				CallerKind:          h.CallerKind,
-				Path:                h.Path,
-				Line:                h.Line,
-				Snippet:             truncateUTF8RunesWithEllipsis(h.Snippet, maxReviewSnippetRunes),
-				Hop:                 hop,
-				TargetSymbol:        targetSym,
-				TargetPath:          sym.Path,
-				TargetSigChanged:    sym.SignatureChanged,
-				TargetChangeKind:    sym.ChangeKind,
+				CallerName:             h.CallerName,
+				CallerQualifiedName:    callerQual,
+				CallerKind:             h.CallerKind,
+				Path:                   h.Path,
+				Line:                   h.Line,
+				Snippet:                truncateUTF8RunesWithEllipsis(h.Snippet, maxReviewSnippetRunes),
+				Hop:                    hop,
+				TargetSymbol:           targetSym,
+				TargetPath:             sym.Path,
+				TargetSigChanged:       sym.SignatureChanged,
+				TargetChangeKind:       sym.ChangeKind,
+				IsPublicAPI:            isPublicAPIPath(h.Path, isCallerSymbolExported(h)),
+				CrossesPackageBoundary: crossesPackageBoundary(h.Path, sym.Path),
 			}
 			ck := callerKey{callerQual: callerQual, path: h.Path, line: h.Line}
 			if prev, exists := bestCaller[ck]; !exists || untouchedCallerBetter(cand, prev) {
@@ -2086,6 +2145,17 @@ type reviewCallEdge struct {
 	Line                int
 }
 
+type reviewImportEdge struct {
+	LocalName string
+	Target    string
+}
+
+type packageEdgeKey struct {
+	FromPkg string
+	ToPkg   string
+	Kind    string
+}
+
 func convertExtractedSymbols(in []symbols.Symbol) []reviewSymbol {
 	if len(in) == 0 {
 		return nil
@@ -2137,46 +2207,350 @@ func convertOverlaySymbols(in []storedSymbolDoc) []reviewSymbol {
 	return out
 }
 
-func convertExtractedCallEdges(in []symbols.Edge) []reviewCallEdge {
+func splitExtractedEdges(in []symbols.Edge) (calls []reviewCallEdge, imports []reviewImportEdge) {
 	if len(in) == 0 {
-		return nil
+		return nil, nil
 	}
-	out := make([]reviewCallEdge, 0, len(in))
 	for _, ed := range in {
-		if ed.Kind != "calls" {
-			continue
+		switch ed.Kind {
+		case "calls":
+			calls = append(calls, reviewCallEdge{
+				CallerName:          sanitizeOverlayUTF8(ed.CallerName),
+				CallerQualifiedName: sanitizeOverlayUTF8(ed.CallerQualifiedName),
+				CallerStartLine:     ed.CallerStartLine,
+				CalleeName:          sanitizeOverlayUTF8(ed.CalleeName),
+				CalleeQualifiedName: sanitizeOverlayUTF8(ed.CalleeQualifiedName),
+				Line:                ed.Line,
+			})
+		case "imports":
+			target := strings.TrimSpace(sanitizeOverlayUTF8(ed.CalleeQualifiedName))
+			if target == "" {
+				target = strings.TrimSpace(sanitizeOverlayUTF8(ed.CalleeName))
+			}
+			if target == "" {
+				continue
+			}
+			imports = append(imports, reviewImportEdge{
+				LocalName: strings.TrimSpace(sanitizeOverlayUTF8(ed.CalleeName)),
+				Target:    target,
+			})
 		}
-		out = append(out, reviewCallEdge{
-			CallerName:          sanitizeOverlayUTF8(ed.CallerName),
-			CallerQualifiedName: sanitizeOverlayUTF8(ed.CallerQualifiedName),
-			CallerStartLine:     ed.CallerStartLine,
-			CalleeName:          sanitizeOverlayUTF8(ed.CalleeName),
-			CalleeQualifiedName: sanitizeOverlayUTF8(ed.CalleeQualifiedName),
-			Line:                ed.Line,
-		})
 	}
-	return out
+	return calls, imports
 }
 
-func convertOverlayCallEdges(in []storedEdgeDoc) []reviewCallEdge {
+func splitOverlayEdges(in []storedEdgeDoc) (calls []reviewCallEdge, imports []reviewImportEdge) {
 	if len(in) == 0 {
-		return nil
+		return nil, nil
 	}
-	out := make([]reviewCallEdge, 0, len(in))
 	for _, ed := range in {
-		if ed.Kind != "calls" {
+		switch ed.Kind {
+		case "calls":
+			calls = append(calls, reviewCallEdge{
+				CallerName:          ed.CallerName,
+				CallerQualifiedName: ed.CallerQualifiedName,
+				CallerStartLine:     ed.CallerStartLine,
+				CalleeName:          ed.CalleeName,
+				CalleeQualifiedName: ed.CalleeQualifiedName,
+				Line:                ed.Line,
+			})
+		case "imports":
+			target := strings.TrimSpace(ed.CalleeQualifiedName)
+			if target == "" {
+				target = strings.TrimSpace(ed.CalleeName)
+			}
+			if target == "" {
+				continue
+			}
+			imports = append(imports, reviewImportEdge{
+				LocalName: strings.TrimSpace(ed.CalleeName),
+				Target:    target,
+			})
+		}
+	}
+	return calls, imports
+}
+
+// --- Public API & cross-package boundary classification ---
+
+func normalizeReviewPath(p string) string {
+	p = strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	if p == "" {
+		return ""
+	}
+	p = path.Clean(p)
+	p = strings.TrimPrefix(p, "./")
+	p = strings.TrimPrefix(p, "/")
+	if p == "." {
+		return ""
+	}
+	return p
+}
+
+func isPublicAPIPath(p string, isExported bool) bool {
+	if !isExported {
+		return false
+	}
+	norm := normalizeReviewPath(p)
+	if norm == "" {
+		return false
+	}
+	if strings.HasSuffix(strings.ToLower(norm), "_test.go") {
+		return false
+	}
+	if dir := path.Dir(norm); dir != "." {
+		for _, seg := range strings.Split(dir, "/") {
+			if seg == "internal" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isCallerSymbolExported(h CodeGraphEdgeHit) bool {
+	if h.CallerKind == "file" || h.CallerName == "" {
+		return false
+	}
+	if isGoReviewFile(h.Lang, h.Path) {
+		return ast.IsExported(h.CallerName)
+	}
+	if strings.EqualFold(h.Lang, "python") || strings.HasSuffix(strings.ToLower(h.Path), ".py") {
+		return !strings.HasPrefix(h.CallerName, "_")
+	}
+	return false
+}
+
+func crossesPackageBoundary(callerPath, targetPath string) bool {
+	cp := normalizeReviewPath(callerPath)
+	tp := normalizeReviewPath(targetPath)
+	if cp == "" || tp == "" {
+		return false
+	}
+	return path.Dir(cp) != path.Dir(tp)
+}
+
+func isGoReviewFile(lang, filePath string) bool {
+	return strings.EqualFold(lang, "go") || strings.HasSuffix(strings.ToLower(filePath), ".go")
+}
+
+func isGoMajorVersionSeg(seg string) bool {
+	if len(seg) < 2 || seg[0] != 'v' || seg[1] == '0' {
+		return false
+	}
+	v, err := strconv.Atoi(seg[1:])
+	return err == nil && v >= 2
+}
+
+func defaultGoImportAlias(impPath string) string {
+	base := path.Base(impPath)
+	if base == "." || base == "/" || base == "" {
+		return ""
+	}
+	if isGoMajorVersionSeg(base) {
+		if dir := path.Dir(impPath); dir != "." && dir != "/" {
+			base = path.Base(dir)
+		}
+	}
+	return base
+}
+
+func splitQualifiedCallPrefix(calleeQual string) (prefix, rest string, ok bool) {
+	if idx := strings.Index(calleeQual, "::"); idx > 0 && idx+2 < len(calleeQual) {
+		return calleeQual[:idx], calleeQual[idx+2:], true
+	}
+	if idx := strings.IndexByte(calleeQual, '.'); idx > 0 && idx+1 < len(calleeQual) {
+		return calleeQual[:idx], calleeQual[idx+1:], true
+	}
+	return "", "", false
+}
+
+func hasPotentialGoImportCall(edges []storedEdgeDoc) bool {
+	hasImport := false
+	hasQualExportedCall := false
+	for _, ed := range edges {
+		switch ed.Kind {
+		case "imports":
+			hasImport = true
+		case "calls":
+			if !hasQualExportedCall && ed.CalleeName != "" && ast.IsExported(ed.CalleeName) {
+				if _, _, ok := splitQualifiedCallPrefix(ed.CalleeQualifiedName); ok {
+					hasQualExportedCall = true
+				}
+			}
+		}
+		if hasImport && hasQualExportedCall {
+			return true
+		}
+	}
+	return false
+}
+
+func buildImportEdgesAndAliases(filePath string, isGo bool, raw []byte, fallback []reviewImportEdge) ([]reviewImportEdge, map[string]string) {
+	imports := fallback
+	if isGo && len(raw) > 0 {
+		fset := token.NewFileSet()
+		if f, err := parser.ParseFile(fset, filePath, raw, parser.ImportsOnly); err == nil && f != nil {
+			goImports := make([]reviewImportEdge, 0, len(f.Imports))
+			for _, imp := range f.Imports {
+				if imp == nil || imp.Path == nil {
+					continue
+				}
+				impPath, unqErr := strconv.Unquote(imp.Path.Value)
+				if unqErr != nil {
+					impPath = strings.Trim(imp.Path.Value, `"`)
+				}
+				impPath = strings.TrimSpace(impPath)
+				if impPath == "" {
+					continue
+				}
+				var local string
+				if imp.Name != nil {
+					if imp.Name.Name != "_" && imp.Name.Name != "." {
+						local = imp.Name.Name
+					}
+				} else {
+					local = defaultGoImportAlias(impPath)
+				}
+				goImports = append(goImports, reviewImportEdge{
+					LocalName: local,
+					Target:    impPath,
+				})
+			}
+			imports = goImports
+		}
+	}
+
+	aliases := make(map[string]string, len(imports))
+	for _, imp := range imports {
+		if imp.LocalName == "" || imp.Target == "" {
 			continue
 		}
-		out = append(out, reviewCallEdge{
-			CallerName:          ed.CallerName,
-			CallerQualifiedName: ed.CallerQualifiedName,
-			CallerStartLine:     ed.CallerStartLine,
-			CalleeName:          ed.CalleeName,
-			CalleeQualifiedName: ed.CalleeQualifiedName,
-			Line:                ed.Line,
-		})
+		if prev, exists := aliases[imp.LocalName]; exists && prev != imp.Target {
+			// Ambiguous local alias across different import paths: do not misattribute calls.
+			aliases[imp.LocalName] = ""
+			continue
+		}
+		aliases[imp.LocalName] = imp.Target
 	}
-	return out
+	return imports, aliases
+}
+
+func putPackageEdgeSample(dst map[packageEdgeKey]string, key packageEdgeKey, sample string) {
+	prev, exists := dst[key]
+	if !exists || (sample != "" && (prev == "" || sample < prev)) {
+		dst[key] = sample
+	}
+}
+
+func recordCrossPackageEdges(
+	dst map[packageEdgeKey]string,
+	filePath, lang string,
+	raw []byte,
+	fallbackImports []reviewImportEdge,
+	calls []reviewCallEdge,
+) {
+	norm := normalizeReviewPath(filePath)
+	if norm == "" {
+		return
+	}
+	fromPkg := path.Dir(norm)
+	isGo := isGoReviewFile(lang, norm)
+	imports, aliases := buildImportEdgesAndAliases(norm, isGo, raw, fallbackImports)
+	for _, imp := range imports {
+		toPkg := strings.TrimSpace(imp.Target)
+		if toPkg == "" || toPkg == fromPkg {
+			continue
+		}
+		putPackageEdgeSample(dst, packageEdgeKey{
+			FromPkg: fromPkg,
+			ToPkg:   toPkg,
+			Kind:    "imports",
+		}, "")
+	}
+	if len(aliases) == 0 || len(calls) == 0 {
+		return
+	}
+	for _, c := range calls {
+		qual := strings.TrimSpace(c.CalleeQualifiedName)
+		if qual == "" || qual == c.CalleeName {
+			continue
+		}
+		if isGo && (c.CalleeName == "" || !ast.IsExported(c.CalleeName)) {
+			continue
+		}
+		prefix, _, ok := splitQualifiedCallPrefix(qual)
+		if !ok {
+			continue
+		}
+		toPkg := aliases[prefix]
+		if toPkg == "" || toPkg == fromPkg {
+			continue
+		}
+		putPackageEdgeSample(dst, packageEdgeKey{
+			FromPkg: fromPkg,
+			ToPkg:   toPkg,
+			Kind:    "calls",
+		}, qual)
+	}
+}
+
+func diffPackageGraphDelta(baseEdges, headEdges map[packageEdgeKey]string) *PackageGraphDelta {
+	var added, removed []PackageEdgeDelta
+	for k, sample := range headEdges {
+		if _, exists := baseEdges[k]; !exists {
+			added = append(added, PackageEdgeDelta{
+				FromPkg:      k.FromPkg,
+				ToPkg:        k.ToPkg,
+				Kind:         k.Kind,
+				SampleSymbol: sample,
+			})
+		}
+	}
+	for k, sample := range baseEdges {
+		if _, exists := headEdges[k]; !exists {
+			removed = append(removed, PackageEdgeDelta{
+				FromPkg:      k.FromPkg,
+				ToPkg:        k.ToPkg,
+				Kind:         k.Kind,
+				SampleSymbol: sample,
+			})
+		}
+	}
+	if len(added) == 0 && len(removed) == 0 {
+		return nil
+	}
+	sortPackageEdgeDeltas(added)
+	sortPackageEdgeDeltas(removed)
+	truncated := false
+	if len(added) > maxReviewPackageEdges {
+		added = added[:maxReviewPackageEdges]
+		truncated = true
+	}
+	if len(removed) > maxReviewPackageEdges {
+		removed = removed[:maxReviewPackageEdges]
+		truncated = true
+	}
+	return &PackageGraphDelta{
+		AddedEdges:   added,
+		RemovedEdges: removed,
+		Truncated:    truncated,
+	}
+}
+
+func sortPackageEdgeDeltas(edges []PackageEdgeDelta) {
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].FromPkg != edges[j].FromPkg {
+			return edges[i].FromPkg < edges[j].FromPkg
+		}
+		if edges[i].ToPkg != edges[j].ToPkg {
+			return edges[i].ToPkg < edges[j].ToPkg
+		}
+		if edges[i].Kind != edges[j].Kind {
+			return edges[i].Kind < edges[j].Kind
+		}
+		return edges[i].SampleSymbol < edges[j].SampleSymbol
+	})
 }
 
 func canonicalReviewSymbols(syms []reviewSymbol) []reviewSymbol {
@@ -2319,6 +2693,7 @@ func diffFileSymbols(
 				BaseSig:        bs.Sig,
 				RemovedCallees: rem,
 				IsExported:     bs.IsExported,
+				IsPublicAPI:    isPublicAPIPath(path, bs.IsExported),
 			})
 		}
 		return out
@@ -2341,6 +2716,7 @@ func diffFileSymbols(
 				HeadSig:       hs.Sig,
 				AddedCallees:  add,
 				IsExported:    hs.IsExported,
+				IsPublicAPI:   isPublicAPIPath(path, hs.IsExported),
 			})
 		}
 		return out
@@ -2388,6 +2764,7 @@ func diffFileSymbols(
 				HeadSig:       hs.Sig,
 				AddedCallees:  add,
 				IsExported:    hs.IsExported,
+				IsPublicAPI:   isPublicAPIPath(path, hs.IsExported),
 			})
 			continue
 		}
@@ -2419,6 +2796,7 @@ func diffFileSymbols(
 			AddedCallees:     addedC,
 			RemovedCallees:   removedC,
 			IsExported:       hs.IsExported,
+			IsPublicAPI:      isPublicAPIPath(path, hs.IsExported),
 		})
 	}
 
@@ -2440,6 +2818,7 @@ func diffFileSymbols(
 			BaseSig:        bs.Sig,
 			RemovedCallees: rem,
 			IsExported:     bs.IsExported,
+			IsPublicAPI:    isPublicAPIPath(path, bs.IsExported),
 		})
 	}
 

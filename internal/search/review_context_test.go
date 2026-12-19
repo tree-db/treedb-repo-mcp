@@ -854,7 +854,9 @@ func TestReviewContext_OversizedASTSideReportsIncompleteAnalysis(t *testing.T) {
 	if len(fwd.ChangedSymbols) != 0 {
 		t.Fatalf("expected no false removals when head exceeds AST limit, got %+v", fwd.ChangedSymbols)
 	}
-	if !slices.ContainsFunc(fwd.Notes, func(n string) bool { return strings.Contains(n, "incomplete AST analysis") && strings.Contains(n, "big.go") }) {
+	if !slices.ContainsFunc(fwd.Notes, func(n string) bool {
+		return strings.Contains(n, "incomplete AST analysis") && strings.Contains(n, "big.go")
+	}) {
 		t.Fatalf("expected incomplete AST analysis note for big.go, got notes=%+v", fwd.Notes)
 	}
 
@@ -869,7 +871,9 @@ func TestReviewContext_OversizedASTSideReportsIncompleteAnalysis(t *testing.T) {
 	if len(rev.ChangedSymbols) != 0 {
 		t.Fatalf("expected no false additions when base exceeds AST limit, got %+v", rev.ChangedSymbols)
 	}
-	if !slices.ContainsFunc(rev.Notes, func(n string) bool { return strings.Contains(n, "incomplete AST analysis") && strings.Contains(n, "big.go") }) {
+	if !slices.ContainsFunc(rev.Notes, func(n string) bool {
+		return strings.Contains(n, "incomplete AST analysis") && strings.Contains(n, "big.go")
+	}) {
 		t.Fatalf("expected incomplete AST analysis note in reverse, got notes=%+v", rev.Notes)
 	}
 }
@@ -1106,5 +1110,435 @@ func TestReviewContext_Round2Regressions(t *testing.T) {
 	}
 	if hunksByFile["a b.go"] == 0 || hunksByFile["a b.go\t"] == 0 {
 		t.Fatalf("expected non-empty hunks for both 'a b.go' and 'a b.go\\t', got %+v", hunksByFile)
+	}
+}
+
+func TestReviewContext_BoundaryDiffAndPublicAPI(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Base commit: public, internal, nested internal, internal_api, _test.go, and cross-package callers.
+	writeFile("pkg/api/client.go", `package api
+
+import (
+	"example.com/demo/pkg/kept"
+	"example.com/demo/pkg/olddep"
+)
+
+func NewClient(x int) int {
+	return olddep.DoOld(kept.DoKept(x))
+}
+
+func helper(x int) int {
+	return x + 1
+}
+`)
+	writeFile("pkg/api/shared_a.go", `package api
+
+import "example.com/demo/pkg/shared"
+
+func SharedA() int {
+	return shared.Value()
+}
+`)
+	writeFile("pkg/api/shared_b.go", `package api
+
+import "example.com/demo/pkg/shared"
+
+func SharedB() int {
+	return shared.Value()
+}
+`)
+	writeFile("pkg/api/wrapper.go", `package api
+
+func WrapClient(x int) int {
+	return NewClient(x)
+}
+`)
+	writeFile("pkg/api/client_test.go", `package api
+
+func TestHelper() int {
+	return helper(1)
+}
+`)
+	writeFile("pkg/consumer/app.go", `package consumer
+
+import "example.com/demo/pkg/api"
+
+func RunApp(x int) int {
+	return api.NewClient(x)
+}
+
+func runPrivate(x int) int {
+	return api.NewClient(x)
+}
+`)
+	writeFile("internal/worker/worker.go", `package worker
+
+import "example.com/demo/pkg/api"
+
+func RunWorker(x int) int {
+	return api.NewClient(x)
+}
+`)
+	writeFile("internal/core/engine.go", `package core
+
+func Compute(x int) int {
+	return calc(x)
+}
+
+func calc(x int) int {
+	return x * 2
+}
+`)
+	writeFile("pkg/internal/sub/util.go", `package sub
+
+func SubUtil(x int) int {
+	return x
+}
+`)
+	writeFile("pkg/internal_api/pub.go", `package internal_api
+
+func PublicNearInternal(x int) int {
+	return x
+}
+`)
+	writeFile("pkg/sidefx/init.go", `package sidefx
+`)
+	writeFile("README.md", "hello\n")
+
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "base commit")
+	baseSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	// Index at baseSHA so head goes through review overlay reuse too.
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Head commit 1: non-AST diff only -> package_graph_delta must be nil/omitted.
+	writeFile("README.md", "hello docs\n")
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "docs only")
+	docsSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	eng := search.NewEngine(st)
+	docsResp, err := eng.ReviewContext(context.Background(), search.ReviewContextOptions{
+		BaseRef: baseSHA,
+		Ref:     docsSHA,
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext docs-only: %v", err)
+	}
+	if docsResp.PackageGraphDelta != nil {
+		t.Fatalf("expected nil package_graph_delta for non-AST diff, got %+v", docsResp.PackageGraphDelta)
+	}
+	docsJSON, err := json.Marshal(docsResp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(docsJSON), `"package_graph_delta"`) {
+		t.Fatalf("expected package_graph_delta omitted on wire for non-AST diff, got %s", docsJSON)
+	}
+
+	// Empty diff (base == head) -> package_graph_delta must be nil/omitted.
+	emptyResp, err := eng.ReviewContext(context.Background(), search.ReviewContextOptions{
+		BaseRef: baseSHA,
+		Ref:     baseSHA,
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext empty: %v", err)
+	}
+	if emptyResp.PackageGraphDelta != nil {
+		t.Fatalf("expected nil package_graph_delta for empty diff, got %+v", emptyResp.PackageGraphDelta)
+	}
+
+	// Head commit 2: rich boundary diff, aliased imports, shared package retained in sibling, import-only file.
+	runGitCommit(t, repoDir, "checkout", "-b", "feat/boundary", baseSHA)
+	writeFile("pkg/api/client.go", `package api
+
+import (
+	"example.com/demo/pkg/kept"
+	nd "example.com/demo/pkg/newdep"
+)
+
+func NewClient(x int, scale int) int {
+	return nd.DoNew(kept.DoKept(x)) * scale
+}
+
+func helper(x int) int {
+	return x + 2
+}
+`)
+	// shared_a removes shared, but shared_b still imports shared -> shared must NOT be in removed_edges.
+	writeFile("pkg/api/shared_a.go", `package api
+
+func SharedA() int {
+	return 1
+}
+`)
+	writeFile("pkg/api/shared_b.go", `package api
+
+import "example.com/demo/pkg/shared"
+
+func SharedB() int {
+	return shared.Value() + 1
+}
+`)
+	writeFile("pkg/api/client_test.go", `package api
+
+func TestHelper() int {
+	return helper(2)
+}
+`)
+	writeFile("internal/core/engine.go", `package core
+
+func Compute(x int) int {
+	return calc(x) + 1
+}
+
+func calc(x int) int {
+	return x * 3
+}
+`)
+	writeFile("pkg/internal/sub/util.go", `package sub
+
+func SubUtil(x int) int {
+	return x + 1
+}
+`)
+	writeFile("pkg/internal_api/pub.go", `package internal_api
+
+func PublicNearInternal(x int) int {
+	return x + 1
+}
+`)
+	// Import-only file with zero symbols.
+	writeFile("pkg/api/sidefx.go", `package api
+
+import _ "example.com/demo/pkg/sidefx"
+`)
+	// Aliased unchanged import call in touched file must NOT produce false removed edge!
+	writeFile("pkg/api/aliased_kept.go", `package api
+
+import kp "example.com/demo/pkg/kept"
+
+func KeptAlias(x int) int {
+	return kp.DoKept(x) + 1
+}
+`)
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "boundary changes")
+	// Add kept alias file first in base? Actually let's test unchanged aliased import explicitly below.
+	headSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	resp, err := eng.ReviewContext(context.Background(), search.ReviewContextOptions{
+		BaseRef: baseSHA,
+		Ref:     headSHA,
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext boundary: %v", err)
+	}
+
+	// 1. Check IsPublicAPI on ChangedSymbolDelta.
+	wantSymPublic := map[string]bool{
+		"pkg/api/client.go:NewClient":                true,
+		"pkg/api/client.go:helper":                   false,
+		"pkg/api/client_test.go:TestHelper":          false,
+		"internal/core/engine.go:Compute":            false,
+		"internal/core/engine.go:calc":               false,
+		"pkg/internal/sub/util.go:SubUtil":           false,
+		"pkg/internal_api/pub.go:PublicNearInternal": true,
+	}
+	gotSymPublic := make(map[string]bool, len(resp.ChangedSymbols))
+	for _, s := range resp.ChangedSymbols {
+		gotSymPublic[s.Path+":"+s.Name] = s.IsPublicAPI
+	}
+	for k, want := range wantSymPublic {
+		got, ok := gotSymPublic[k]
+		if !ok {
+			t.Fatalf("missing changed symbol %s in %+v", k, resp.ChangedSymbols)
+		}
+		if got != want {
+			t.Errorf("symbol %s: is_public_api=%v, want %v", k, got, want)
+		}
+	}
+
+	// 2. Check IsPublicAPI and CrossesPackageBoundary on UntouchedCallerHit.
+	if resp.Impact == nil {
+		t.Fatalf("expected non-nil impact")
+	}
+	type callerExpect struct {
+		isPublic bool
+		crosses  bool
+	}
+	wantCallers := map[string]callerExpect{
+		"pkg/consumer/app.go:RunApp":          {isPublic: true, crosses: true},
+		"pkg/consumer/app.go:runPrivate":      {isPublic: false, crosses: true},
+		"internal/worker/worker.go:RunWorker": {isPublic: false, crosses: true},
+		"pkg/api/wrapper.go:WrapClient":       {isPublic: true, crosses: false},
+	}
+	gotCallers := make(map[string]callerExpect, len(resp.Impact.UntouchedCallers))
+	for _, c := range resp.Impact.UntouchedCallers {
+		gotCallers[c.Path+":"+c.CallerName] = callerExpect{
+			isPublic: c.IsPublicAPI,
+			crosses:  c.CrossesPackageBoundary,
+		}
+	}
+	for k, want := range wantCallers {
+		got, ok := gotCallers[k]
+		if !ok {
+			t.Fatalf("missing untouched caller %s in %+v", k, resp.Impact.UntouchedCallers)
+		}
+		if got != want {
+			t.Errorf("caller %s: got %+v, want %+v", k, got, want)
+		}
+	}
+
+	// 3. Check PackageGraphDelta added/removed edges and sorting.
+	if resp.PackageGraphDelta == nil {
+		t.Fatalf("expected non-nil package_graph_delta")
+	}
+	if resp.PackageGraphDelta.Truncated {
+		t.Fatalf("unexpected truncation: %+v", resp.PackageGraphDelta)
+	}
+	hasEdge := func(edges []search.PackageEdgeDelta, from, to, kind, sample string) bool {
+		for _, ed := range edges {
+			if ed.FromPkg == from && ed.ToPkg == to && ed.Kind == kind && (sample == "" || ed.SampleSymbol == sample) {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasEdge(resp.PackageGraphDelta.AddedEdges, "pkg/api", "example.com/demo/pkg/newdep", "imports", "") {
+		t.Errorf("expected added import edge to newdep, got %+v", resp.PackageGraphDelta.AddedEdges)
+	}
+	if !hasEdge(resp.PackageGraphDelta.AddedEdges, "pkg/api", "example.com/demo/pkg/newdep", "calls", "nd.DoNew") {
+		t.Errorf("expected added call edge nd.DoNew to newdep, got %+v", resp.PackageGraphDelta.AddedEdges)
+	}
+	if !hasEdge(resp.PackageGraphDelta.AddedEdges, "pkg/api", "example.com/demo/pkg/sidefx", "imports", "") {
+		t.Errorf("expected added blank import edge to sidefx from symbol-less file, got %+v", resp.PackageGraphDelta.AddedEdges)
+	}
+	if !hasEdge(resp.PackageGraphDelta.RemovedEdges, "pkg/api", "example.com/demo/pkg/olddep", "imports", "") {
+		t.Errorf("expected removed import edge to olddep, got %+v", resp.PackageGraphDelta.RemovedEdges)
+	}
+	if !hasEdge(resp.PackageGraphDelta.RemovedEdges, "pkg/api", "example.com/demo/pkg/olddep", "calls", "olddep.DoOld") {
+		t.Errorf("expected removed call edge olddep.DoOld to olddep, got %+v", resp.PackageGraphDelta.RemovedEdges)
+	}
+	if hasEdge(resp.PackageGraphDelta.AddedEdges, "pkg/api", "example.com/demo/pkg/kept", "imports", "") ||
+		hasEdge(resp.PackageGraphDelta.RemovedEdges, "pkg/api", "example.com/demo/pkg/kept", "imports", "") {
+		t.Errorf("unchanged kept import should not appear in delta: %+v", resp.PackageGraphDelta)
+	}
+	if hasEdge(resp.PackageGraphDelta.RemovedEdges, "pkg/api", "example.com/demo/pkg/shared", "imports", "") ||
+		hasEdge(resp.PackageGraphDelta.RemovedEdges, "pkg/api", "example.com/demo/pkg/shared", "calls", "") {
+		t.Errorf("shared edge retained in shared_b.go must not appear in removed_edges: %+v", resp.PackageGraphDelta.RemovedEdges)
+	}
+	if hasEdge(resp.PackageGraphDelta.AddedEdges, "pkg/api", "example.com/demo/pkg/kept", "calls", "") ||
+		hasEdge(resp.PackageGraphDelta.RemovedEdges, "pkg/api", "example.com/demo/pkg/kept", "calls", "") {
+		t.Errorf("unchanged kept call edge should not appear in delta: %+v", resp.PackageGraphDelta)
+	}
+
+	// Verify wire JSON contract.
+	wire, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(wire, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := raw["package_graph_delta"]; !ok {
+		t.Fatalf("expected package_graph_delta key in JSON: %s", wire)
+	}
+
+	// 4. Verify unchanged aliased import does NOT produce false removed edge when head uses overlay.
+	aliasBaseSHA := headSHA
+	// Sync at headSHA so next diff tests overlay reuse with unchanged aliased import kp.DoKept.
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo head: %v", err)
+	}
+	writeFile("pkg/api/aliased_kept.go", `package api
+
+import kp "example.com/demo/pkg/kept"
+
+func KeptAlias(x int) int {
+	return kp.DoKept(x) + 42
+}
+`)
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "touch aliased file without changing import")
+	aliasHeadSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	aliasResp, err := eng.ReviewContext(context.Background(), search.ReviewContextOptions{
+		BaseRef: aliasBaseSHA,
+		Ref:     aliasHeadSHA,
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext alias unchanged: %v", err)
+	}
+	if aliasResp.PackageGraphDelta != nil {
+		t.Fatalf("expected nil package_graph_delta when aliased import call is unchanged, got %+v", aliasResp.PackageGraphDelta)
+	}
+
+	// 5. Verify 50-edge truncation cap and deterministic ordering.
+	var sb strings.Builder
+	sb.WriteString("package fanout\n\nimport (\n")
+	for i := 54; i >= 0; i-- {
+		fmt.Fprintf(&sb, "\t_ \"example.com/demo/p%02d\"\n", i)
+	}
+	sb.WriteString(")\n")
+	writeFile("pkg/fanout/fanout.go", sb.String())
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "add 55 imports")
+	fanoutSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	fanoutResp, err := eng.ReviewContext(context.Background(), search.ReviewContextOptions{
+		BaseRef: aliasHeadSHA,
+		Ref:     fanoutSHA,
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext fanout: %v", err)
+	}
+	if fanoutResp.PackageGraphDelta == nil {
+		t.Fatalf("expected non-nil package_graph_delta for fanout")
+	}
+	if len(fanoutResp.PackageGraphDelta.AddedEdges) != 50 {
+		t.Fatalf("expected 50 capped added_edges, got %d", len(fanoutResp.PackageGraphDelta.AddedEdges))
+	}
+	if !fanoutResp.PackageGraphDelta.Truncated {
+		t.Fatalf("expected truncated=true for 55 added edges")
+	}
+	for i := 1; i < len(fanoutResp.PackageGraphDelta.AddedEdges); i++ {
+		prev := fanoutResp.PackageGraphDelta.AddedEdges[i-1]
+		cur := fanoutResp.PackageGraphDelta.AddedEdges[i]
+		if prev.FromPkg > cur.FromPkg || (prev.FromPkg == cur.FromPkg && prev.ToPkg > cur.ToPkg) {
+			t.Fatalf("added_edges not deterministically sorted at %d: %+v > %+v", i, prev, cur)
+		}
 	}
 }
