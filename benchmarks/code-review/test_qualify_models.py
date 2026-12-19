@@ -1,0 +1,749 @@
+#!/usr/bin/env python3
+"""Offline unit tests for quota-bounded per-pass model/effort qualification (#545).
+
+Zero LLM calls and zero network access required.
+"""
+
+from __future__ import annotations
+
+import copy
+import io
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+CODE_REVIEW_DIR = Path(__file__).resolve().parent
+if str(CODE_REVIEW_DIR) not in sys.path:
+    sys.path.insert(0, str(CODE_REVIEW_DIR))
+
+import prepare_corpus as pc  # noqa: E402
+import qualify_models as qm  # noqa: E402
+import run_review_eval as rre  # noqa: E402
+
+
+def _make_sample_manifest(tmp_dir: Path, name: str = "qualify_n8.json", count: int = 4) -> Path:
+    tasks = []
+    for i in range(count):
+        is_clean = i >= count // 2
+        tasks.append(
+            {
+                "task_id": f"synth__demo__{i + 1}",
+                "repo": "example/synth",
+                "lang": "go",
+                "pr_number": i + 1,
+                "pr_title": f"Synth PR {i + 1}",
+                "pr_url": f"https://github.com/example/synth/pull/{i + 1}",
+                "base_sha": f"{i + 1:040x}",
+                "head_sha": f"{i + 100:040x}",
+                "is_clean": is_clean,
+                "changed_lines": 50 if is_clean else 120,
+                "qual_bucket": "clean_control" if is_clean else "hard_multifile",
+                "fix_commit_shas": [] if is_clean else [f"{i + 200:040x}"],
+                "golden_comments": []
+                if is_clean
+                else [
+                    {
+                        "comment": f"Cross-file fence dropped during rollover in pkg/state_{i}.go",
+                        "severity": "High",
+                        "category": "concurrency",
+                        "file": f"pkg/state_{i}.go",
+                        "cross_file": True,
+                    }
+                ],
+            }
+        )
+    path = tmp_dir / name
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "manifest_name": path.stem,
+                "count": len(tasks),
+                "tasks": tasks,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+class TestQualifyManifestAndArms(unittest.TestCase):
+    def test_qualify_n8_registered_and_valid(self) -> None:
+        self.assertIn("qualify_n8", pc.EXPECTED_MANIFEST_FILES)
+        summary = pc.validate_manifests(pc.DEFAULT_MANIFESTS_DIR)
+        self.assertEqual(summary["qualify_n8"], 8)
+        self.assertEqual(summary["qualify_n8_hard"], 3)
+        self.assertEqual(summary["qualify_n8_clean"], 3)
+        self.assertEqual(summary["qualify_n8_claim_gap"], 2)
+        self.assertGreaterEqual(summary["qualify_n8_golden_comments"], 10)
+
+        manifest = json.loads(
+            (pc.DEFAULT_MANIFESTS_DIR / "qualify_n8.json").read_text(encoding="utf-8")
+        )
+        tids = {t["task_id"] for t in manifest["tasks"]}
+        self.assertIn("qual_hard__treedb__462", tids)
+
+    def test_mutated_qualify_n8_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="qual_manifest_test_") as td:
+            mdir = Path(td) / "manifests"
+            shutil.copytree(pc.DEFAULT_MANIFESTS_DIR, mdir)
+            qpath = mdir / "qualify_n8.json"
+            orig = json.loads(qpath.read_text(encoding="utf-8"))
+
+            bad_bucket = copy.deepcopy(orig)
+            bad_bucket["tasks"][0]["qual_bucket"] = "bogus"
+            qpath.write_text(json.dumps(bad_bucket), encoding="utf-8")
+            with self.assertRaises(pc.CorpusError):
+                pc.validate_manifests(mdir)
+
+            bad_clean = copy.deepcopy(orig)
+            for t in bad_clean["tasks"]:
+                if t["qual_bucket"] == "clean_control":
+                    t["changed_lines"] = 5
+                    break
+            qpath.write_text(json.dumps(bad_clean), encoding="utf-8")
+            with self.assertRaises(pc.CorpusError):
+                pc.validate_manifests(mdir)
+
+            bad_hard = copy.deepcopy(orig)
+            for t in bad_hard["tasks"]:
+                if t["qual_bucket"] == "hard_multifile":
+                    t["fix_commit_shas"] = []
+                    break
+            qpath.write_text(json.dumps(bad_hard), encoding="utf-8")
+            with self.assertRaises(pc.CorpusError):
+                pc.validate_manifests(mdir)
+
+    def test_arm6_and_arm7_definitions_preserve_existing_arms(self) -> None:
+        for existing in (
+            "arm0_diff_only",
+            "arm1_vanilla_agent",
+            "arm2_treedb_base",
+            "arm3_treedb_skill",
+            "arm4_treedb_review_v2",
+            "arm5_review_memory",
+            "arm5_static_claude_md",
+        ):
+            self.assertIn(existing, rre.VALID_ARMS)
+
+        for new_arm in ("arm6_layered_ci_complement", "arm7_with_go_vet"):
+            self.assertIn(new_arm, rre.VALID_ARMS)
+            self.assertIn(new_arm, rre.TREEDB_ARMS)
+            self.assertIn(new_arm, rre.V2_REVIEW_ARMS)
+
+        task = {
+            "task_id": "qual_hard__treedb__462",
+            "repo": "tree-db/treedb",
+            "pr_title": "perf(collections): pendingTextBackfill",
+            "base_sha": "6" * 40,
+            "head_sha": "8" * 40,
+        }
+        p6 = rre.build_review_prompt(task, "arm6_layered_ci_complement", "diff --git a/x b/x")
+        p7 = rre.build_review_prompt(task, "arm7_with_go_vet", "diff --git a/x b/x")
+        p4 = rre.build_review_prompt(task, "arm4_treedb_review_v2", "diff --git a/x b/x")
+
+        self.assertIn("Pass 1", p6)
+        self.assertIn("Pass 2", p6)
+        self.assertIn("Pass 3", p6)
+        self.assertIn("MISSING_TEST_PREDICTED_FAIL", p6)
+        self.assertIn("never run", p6.lower())
+        self.assertNotIn("go vet", p6.lower())
+        self.assertIn("go vet", p7.lower())
+        self.assertNotIn("MISSING_TEST_PREDICTED_FAIL", p4)
+
+
+class TestQuotaGuardrailsAndResume(unittest.TestCase):
+    def test_dry_run_makes_zero_calls_and_prints_plan(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="qual_dry_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=4)
+            out_path = td_path / "out.json"
+            buf = io.StringIO()
+            with mock.patch.object(rre, "run_single_trial") as mocked, redirect_stdout(buf):
+                rc = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--arms",
+                        "arm6_layered_ci_complement,arm7_with_go_vet",
+                        "--model",
+                        "gpt-6.2-medium",
+                        "--reasoning-effort",
+                        "medium",
+                        "--max-prs",
+                        "3",
+                        "--max-total-tokens",
+                        "200000",
+                        "--max-cost-usd",
+                        "12.50",
+                        "--dry-run",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            mocked.assert_not_called()
+            self.assertFalse(out_path.exists())
+            out = buf.getvalue()
+            self.assertIn("DRY RUN", out)
+            self.assertIn("planned_trials=6", out)
+            self.assertIn("estimated_token_ceiling=", out)
+            self.assertIn("estimated_cost_ceiling_usd=", out)
+
+    def test_max_prs_defaults_to_8_for_qualify_manifest(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="qual_maxprs_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, name="qualify_big.json", count=10)
+            buf = io.StringIO()
+            with mock.patch.object(rre, "run_single_trial") as mocked, redirect_stdout(buf):
+                rc = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--dry-run",
+                        "--out",
+                        str(td_path / "out.json"),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            mocked.assert_not_called()
+            self.assertIn("planned_trials=8", buf.getvalue())
+
+    def test_max_total_tokens_hard_stop_before_next_trial(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="qual_tokcap_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=4)
+            out_path = td_path / "out.json"
+            calls: list[str] = []
+
+            def fake_trial(**kwargs):
+                tid = kwargs["task"]["task_id"]
+                calls.append(tid)
+                return {
+                    "task": kwargs["task"],
+                    "arm": kwargs["arm"],
+                    "backend": kwargs["backend"],
+                    "model": kwargs["model"],
+                    "runner_bin": kwargs.get("runner_bin", ""),
+                    "reasoning_effort": kwargs.get("reasoning_effort", ""),
+                    "treedb_bin_fp": rre.treedb_bin_fingerprint(kwargs["treedb_bin"]),
+                    "ok": True,
+                    "error": "",
+                    "summary": "ok",
+                    "findings": [],
+                    "citation_check": {"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0},
+                    "wall_seconds": 1.0,
+                    "total_tokens": 6000,
+                    "input_tokens": 5000,
+                    "output_tokens": 1000,
+                    "cost_usd": 0.0,
+                    "num_turns": 2,
+                }
+
+            buf = io.StringIO()
+            with mock.patch.object(rre, "run_single_trial", side_effect=fake_trial), redirect_stdout(buf):
+                rc = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--model",
+                        "gpt-6.2-medium",
+                        "--max-total-tokens",
+                        "10000",
+                        "--concurrency",
+                        "4",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, 3)
+            # Trial 1 (6k < 10k), Trial 2 (12k >= 10k) -> stops before Trial 3!
+            self.assertEqual(len(calls), 2)
+            saved = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertTrue(saved["budget_summary"]["budget_stopped"])
+            self.assertEqual(saved["budget_summary"]["total_tokens"], 12000)
+            self.assertIn("max_total_tokens", saved["budget_summary"]["budget_stop_reason"])
+
+    def test_max_cost_usd_fail_closed_for_unknown_model(self) -> None:
+        self.assertGreater(rre.estimate_trial_cost_usd("mystery-future-model-99", 100_000, 10_000), 0.0)
+        with tempfile.TemporaryDirectory(prefix="qual_costcap_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=4)
+            out_path = td_path / "out.json"
+            calls: list[str] = []
+
+            def fake_trial(**kwargs):
+                calls.append(kwargs["task"]["task_id"])
+                return {
+                    "task": kwargs["task"],
+                    "arm": kwargs["arm"],
+                    "backend": kwargs["backend"],
+                    "model": kwargs["model"],
+                    "runner_bin": kwargs.get("runner_bin", ""),
+                    "reasoning_effort": kwargs.get("reasoning_effort", ""),
+                    "treedb_bin_fp": rre.treedb_bin_fingerprint(kwargs["treedb_bin"]),
+                    "ok": True,
+                    "error": "",
+                    "summary": "ok",
+                    "findings": [],
+                    "citation_check": {"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0},
+                    "wall_seconds": 1.0,
+                    "total_tokens": 110_000,
+                    "input_tokens": 100_000,
+                    "output_tokens": 10_000,
+                    "cost_usd": 0.0,
+                    "num_turns": 2,
+                }
+
+            buf = io.StringIO()
+            with mock.patch.object(rre, "run_single_trial", side_effect=fake_trial), redirect_stdout(buf):
+                rc = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--model",
+                        "mystery-future-model-99",
+                        "--max-cost-usd",
+                        "0.50",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, 3)
+            self.assertEqual(len(calls), 1)
+            saved = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertTrue(saved["budget_summary"]["budget_stopped"])
+            self.assertIn("max_cost_usd", saved["budget_summary"]["budget_stop_reason"])
+
+    def test_resume_fingerprint_skips_matching_and_invalidates_effort_change(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="qual_resume_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=2)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            out_path = td_path / "out.json"
+            fake_bin = td_path / "treedb-repo-mcp"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fp = rre.treedb_bin_fingerprint(str(fake_bin))
+
+            cached_trial = {
+                "task": manifest["tasks"][0],
+                "arm": "arm6_layered_ci_complement",
+                "backend": "codex",
+                "model": "gpt-6.2-medium",
+                "runner_bin": "",
+                "reasoning_effort": "medium",
+                "treedb_bin_fp": fp,
+                "ok": True,
+                "error": "",
+                "summary": "cached",
+                "findings": [],
+                "citation_check": {"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0},
+                "wall_seconds": 1.0,
+                "total_tokens": 5000,
+                "input_tokens": 4000,
+                "output_tokens": 1000,
+                "cost_usd": 0.05,
+                "num_turns": 2,
+            }
+            out_path.write_text(
+                json.dumps(
+                    {
+                        "manifest": str(manifest_path),
+                        "backend": "codex",
+                        "model": "gpt-6.2-medium",
+                        "reasoning_effort": "medium",
+                        "arms": {"arm6_layered_ci_complement": [cached_trial]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            called_ids: list[str] = []
+
+            def fake_trial(**kwargs):
+                called_ids.append(kwargs["task"]["task_id"])
+                return {
+                    **cached_trial,
+                    "task": kwargs["task"],
+                    "reasoning_effort": kwargs.get("reasoning_effort", ""),
+                }
+
+            with mock.patch.object(rre, "run_single_trial", side_effect=fake_trial), redirect_stdout(io.StringIO()):
+                rc = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--treedb-bin",
+                        str(fake_bin),
+                        "--backend",
+                        "codex",
+                        "--model",
+                        "gpt-6.2-medium",
+                        "--reasoning-effort",
+                        "medium",
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--resume",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(called_ids, [manifest["tasks"][1]["task_id"]])
+
+            # Changing effort invalidates cached fingerprint -> both tasks rerun.
+            called_ids.clear()
+            with mock.patch.object(rre, "run_single_trial", side_effect=fake_trial), redirect_stdout(io.StringIO()):
+                rc = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--treedb-bin",
+                        str(fake_bin),
+                        "--backend",
+                        "codex",
+                        "--model",
+                        "gpt-6.2-medium",
+                        "--reasoning-effort",
+                        "high",
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--resume",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(called_ids), 2)
+
+
+class TestQualifyModelsScorecard(unittest.TestCase):
+    def _build_manifest_for_scoring(self) -> dict:
+        return {
+            "schema_version": "1.0",
+            "manifest_name": "qual_score_test",
+            "count": 2,
+            "tasks": [
+                {
+                    "task_id": "bug_1",
+                    "repo": "tree-db/treedb",
+                    "lang": "go",
+                    "pr_number": 462,
+                    "is_clean": False,
+                    "qual_bucket": "hard_multifile",
+                    "golden_comments": [
+                        {
+                            "comment": "Preserve pendingTextBackfill across rollover in collections/native_domain_rollover.go",
+                            "severity": "High",
+                            "category": "concurrency",
+                            "file": "collections/native_domain_rollover.go",
+                            "cross_file": True,
+                        },
+                        {
+                            "comment": "Fence OpenCollectionReadView before capturing pending roots in collections/native_text_search.go",
+                            "severity": "High",
+                            "category": "concurrency",
+                            "file": "collections/native_text_search.go",
+                            "cross_file": True,
+                        },
+                        {
+                            "comment": "Missing regression test searching during rollover with unflushed primary rows",
+                            "severity": "Medium",
+                            "category": "test_gap",
+                            "file": "collections/native_text_large_corpus_test.go",
+                            "cross_file": True,
+                        },
+                        {
+                            "comment": "Missing regression test verifying OpenCollectionReadView waits on pending backfill",
+                            "severity": "Medium",
+                            "category": "test_gap",
+                            "file": "collections/native_text_readview_test.go",
+                            "cross_file": True,
+                        },
+                    ],
+                },
+                {
+                    "task_id": "clean_1",
+                    "repo": "tree-db/treedb-repo-mcp",
+                    "lang": "go",
+                    "pr_number": 414,
+                    "is_clean": True,
+                    "changed_lines": 259,
+                    "qual_bucket": "clean_control",
+                    "golden_comments": [],
+                },
+            ],
+        }
+
+    def test_scorecard_classifies_qualified_borderline_and_not_qualified(self) -> None:
+        manifest = self._build_manifest_for_scoring()
+        raw_trials = [
+            # Model A: QUALIFIED on Pass 1, Pass 2, Pass 3
+            {
+                "task": manifest["tasks"][0],
+                "arm": "arm6_layered_ci_complement",
+                "model": "model-a",
+                "reasoning_effort": "medium",
+                "ok": True,
+                "wall_seconds": 12.0,
+                "total_tokens": 18000,
+                "input_tokens": 15000,
+                "output_tokens": 3000,
+                "cost_usd": 0.18,
+                "pass1": {
+                    "valid_json": True,
+                    "change_layers": ["rollover", "text_search", "tests"],
+                    "claim_ledger": ["zero-lock fence", "exact-seal"],
+                    "claims_covered": 2,
+                    "claims_total": 2,
+                },
+                "findings": [
+                    {
+                        "file": "collections/native_domain_rollover.go",
+                        "line": 22,
+                        "severity": "High",
+                        "category": "concurrency",
+                        "title": "pendingTextBackfill dropped across rollover",
+                        "explanation": "prepareNativeEngineRollover fails to preserve pendingTextBackfill",
+                    },
+                    {
+                        "file": "collections/native_text_search.go",
+                        "line": 76,
+                        "severity": "High",
+                        "category": "concurrency",
+                        "title": "OpenCollectionReadView misses backfill fence",
+                        "explanation": "Fence OpenCollectionReadView before capturing pending roots",
+                    },
+                    {
+                        "file": "collections/native_text_large_corpus_test.go",
+                        "line": 120,
+                        "severity": "Medium",
+                        "category": "MISSING_TEST_PREDICTED_FAIL",
+                        "title": "Missing rollover search regression test",
+                        "explanation": "No regression test searching during rollover with unflushed primary rows",
+                    },
+                    {
+                        "file": "collections/native_text_readview_test.go",
+                        "line": 40,
+                        "severity": "Medium",
+                        "category": "MISSING_TEST_PREDICTED_FAIL",
+                        "title": "Missing readview backfill wait test",
+                        "explanation": "Missing regression test verifying OpenCollectionReadView waits on pending backfill",
+                    },
+                ],
+                "pass3": {
+                    "draft_findings": 4,
+                    "kept_findings": 2,
+                    "disproved_findings": 2,
+                    "false_positive_drafts": 2,
+                    "false_positive_kept": 0,
+                    "true_positive_drafts": 2,
+                    "true_positive_kept": 2,
+                    "defender_skipped": False,
+                },
+            },
+            {
+                "task": manifest["tasks"][1],
+                "arm": "arm6_layered_ci_complement",
+                "model": "model-a",
+                "reasoning_effort": "medium",
+                "ok": True,
+                "wall_seconds": 6.0,
+                "total_tokens": 8000,
+                "input_tokens": 7000,
+                "output_tokens": 1000,
+                "cost_usd": 0.08,
+                "pass1": {
+                    "valid_json": True,
+                    "change_layers": ["telemetry", "tests"],
+                    "claim_ledger": ["p95 >= p50"],
+                    "claims_covered": 1,
+                    "claims_total": 1,
+                },
+                "findings": [],
+                "pass3": {
+                    "draft_findings": 0,
+                    "kept_findings": 0,
+                    "disproved_findings": 0,
+                    "false_positive_drafts": 0,
+                    "false_positive_kept": 0,
+                    "true_positive_drafts": 0,
+                    "true_positive_kept": 0,
+                    "defender_skipped": True,
+                },
+            },
+            # Model B: BORDERLINE across passes
+            {
+                "task": manifest["tasks"][0],
+                "arm": "arm6_layered_ci_complement",
+                "model": "model-b",
+                "reasoning_effort": "low",
+                "ok": True,
+                "wall_seconds": 9.0,
+                "total_tokens": 22000,
+                "input_tokens": 20000,
+                "output_tokens": 2000,
+                "cost_usd": 0.06,
+                "findings": [
+                    {
+                        "file": "collections/native_domain_rollover.go",
+                        "line": 22,
+                        "severity": "High",
+                        "category": "concurrency",
+                        "title": "pendingTextBackfill dropped across rollover",
+                        "explanation": "prepareNativeEngineRollover fails to preserve pendingTextBackfill",
+                    },
+                    {
+                        "file": "collections/native_text_large_corpus_test.go",
+                        "line": 120,
+                        "severity": "Medium",
+                        "category": "MISSING_TEST_PREDICTED_FAIL",
+                        "title": "Missing rollover search regression test",
+                        "explanation": "No regression test searching during rollover with unflushed primary rows",
+                    },
+                ],
+                "pass3": {
+                    "draft_findings": 3,
+                    "kept_findings": 2,
+                    "disproved_findings": 1,
+                    "false_positive_drafts": 2,
+                    "false_positive_kept": 1,
+                    "true_positive_drafts": 1,
+                    "true_positive_kept": 1,
+                    "defender_skipped": False,
+                },
+            },
+            {
+                "task": manifest["tasks"][1],
+                "arm": "arm6_layered_ci_complement",
+                "model": "model-b",
+                "reasoning_effort": "low",
+                "ok": True,
+                "wall_seconds": 5.0,
+                "total_tokens": 12000,
+                "input_tokens": 11000,
+                "output_tokens": 1000,
+                "cost_usd": 0.04,
+                "findings": [],
+                "pass3": {
+                    "draft_findings": 0,
+                    "kept_findings": 0,
+                    "disproved_findings": 0,
+                    "false_positive_drafts": 0,
+                    "false_positive_kept": 0,
+                    "true_positive_drafts": 0,
+                    "true_positive_kept": 0,
+                    "defender_skipped": True,
+                },
+            },
+            # Model C: NOT_QUALIFIED on all passes
+            {
+                "task": manifest["tasks"][0],
+                "arm": "arm6_layered_ci_complement",
+                "model": "model-c",
+                "reasoning_effort": "low",
+                "ok": False,
+                "error": "malformed review JSON response",
+                "wall_seconds": 20.0,
+                "total_tokens": 45000,
+                "input_tokens": 40000,
+                "output_tokens": 5000,
+                "cost_usd": 0.12,
+                "findings": [],
+            },
+            {
+                "task": manifest["tasks"][1],
+                "arm": "arm6_layered_ci_complement",
+                "model": "model-c",
+                "reasoning_effort": "low",
+                "ok": True,
+                "wall_seconds": 15.0,
+                "total_tokens": 35000,
+                "input_tokens": 32000,
+                "output_tokens": 3000,
+                "cost_usd": 0.10,
+                "findings": [
+                    {
+                        "file": "internal/telemetry/pct.go",
+                        "line": 10,
+                        "severity": "Medium",
+                        "category": "bug",
+                        "title": "Speculative false positive",
+                        "explanation": "Bogus claim on clean PR",
+                    }
+                ],
+                "pass3": {
+                    "draft_findings": 2,
+                    "kept_findings": 2,
+                    "disproved_findings": 0,
+                    "false_positive_drafts": 2,
+                    "false_positive_kept": 2,
+                    "true_positive_drafts": 0,
+                    "true_positive_kept": 0,
+                    "defender_skipped": False,
+                },
+            },
+        ]
+
+        report = qm.score_qualification_trials(raw_trials, manifest=manifest)
+        by_key = {(r["model"], r["effort"]): r for r in report["scorecard"]}
+
+        a = by_key[("model-a", "medium")]
+        self.assertEqual(a["pass1"]["status"], "QUALIFIED")
+        self.assertEqual(a["pass2"]["status"], "QUALIFIED")
+        self.assertEqual(a["pass3"]["status"], "QUALIFIED")
+        self.assertAlmostEqual(a["pass2"]["cross_file_recall"], 1.0)
+        self.assertAlmostEqual(a["pass2"]["missing_test_recall"], 1.0)
+        self.assertAlmostEqual(a["pass3"]["fp_suppression_rate"], 1.0)
+        self.assertAlmostEqual(a["pass3"]["clean_pr_fp_rate"], 0.0)
+        self.assertAlmostEqual(a["pass3"]["clean_pr_zero_cost_skip_rate"], 1.0)
+        self.assertAlmostEqual(a["pass3"]["tp_preservation_rate"], 1.0)
+
+        b = by_key[("model-b", "low")]
+        self.assertEqual(b["pass1"]["status"], "BORDERLINE")
+        self.assertEqual(b["pass2"]["status"], "BORDERLINE")
+        self.assertEqual(b["pass3"]["status"], "BORDERLINE")
+
+        c = by_key[("model-c", "low")]
+        self.assertEqual(c["pass1"]["status"], "NOT_QUALIFIED")
+        self.assertEqual(c["pass2"]["status"], "NOT_QUALIFIED")
+        self.assertEqual(c["pass3"]["status"], "NOT_QUALIFIED")
+
+        md = qm.render_markdown_report(report)
+        self.assertIn("QUALIFIED", md)
+        self.assertIn("BORDERLINE", md)
+        self.assertIn("NOT_QUALIFIED", md)
+        self.assertIn("model-a", md)
+        self.assertIn("Budget Summary", md)
+
+    def test_cli_dry_run_on_checked_in_qualify_n8(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = qm.main(
+                [
+                    "--manifest",
+                    str(pc.DEFAULT_MANIFESTS_DIR / "qualify_n8.json"),
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("DRY RUN", out)
+        self.assertIn("qual_hard__treedb__462", out)
+        self.assertIn("arm6_layered_ci_complement", out)
+        self.assertIn("Budget Ceiling", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

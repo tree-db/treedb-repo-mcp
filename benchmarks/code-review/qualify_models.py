@@ -1,0 +1,771 @@
+#!/usr/bin/env python3
+"""Offline deterministic per-pass (model, effort) qualification suite (#545).
+
+Computes Pass 1 / Pass 2 / Pass 3 qualification statuses (`QUALIFIED`,
+`BORDERLINE`, `NOT_QUALIFIED`) directly from raw trial JSON files with zero
+LLM calls, and supports `--dry-run` planning against `qualify_n8.json`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Sequence
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import judge as jg  # noqa: E402
+import run_review_eval as rre  # noqa: E402
+
+SCHEMA_VERSION = "1.0"
+DEFAULT_MANIFEST = HERE / "manifests" / "qualify_n8.json"
+DEFAULT_ARMS = "arm6_layered_ci_complement,arm7_with_go_vet"
+
+STATUS_QUALIFIED = "QUALIFIED"
+STATUS_BORDERLINE = "BORDERLINE"
+STATUS_NOT_QUALIFIED = "NOT_QUALIFIED"
+
+DEFAULT_THRESHOLDS: dict[str, dict[str, float]] = {
+    "pass1": {
+        "qualified_valid_json_rate": 0.95,
+        "qualified_layer_coverage": 0.85,
+        "qualified_claim_coverage": 0.80,
+        "qualified_mean_tokens": 25_000.0,
+        "borderline_valid_json_rate": 0.80,
+        "borderline_layer_coverage": 0.60,
+        "borderline_mean_tokens": 40_000.0,
+    },
+    "pass2": {
+        "qualified_cross_file_recall": 0.75,
+        "qualified_missing_test_recall": 0.67,
+        "borderline_cross_file_recall": 0.50,
+        "borderline_missing_test_recall": 0.33,
+    },
+    "pass3": {
+        "qualified_clean_pr_fp_rate": 0.0,
+        "qualified_fp_suppression_rate": 0.60,
+        "qualified_tp_preservation_rate": 0.90,
+        "borderline_clean_pr_fp_rate": 0.34,
+        "borderline_fp_suppression_rate": 0.40,
+        "borderline_tp_preservation_rate": 0.75,
+    },
+}
+
+
+def _percentile(values: Sequence[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    rank = max(0, min(len(ordered) - 1, math.ceil((pct / 100.0) * len(ordered)) - 1))
+    return round(float(ordered[rank]), 3)
+
+
+def _fmt_rate(val: float | None) -> str:
+    if val is None:
+        return "n/a"
+    return f"{val * 100:.1f}%"
+
+
+def _is_missing_test_golden(golden: dict[str, Any]) -> bool:
+    cat = str(golden.get("category") or "").strip().lower()
+    lbl = str(golden.get("expected_label") or "").strip().upper()
+    return cat == "test_gap" or lbl == "MISSING_TEST_PREDICTED_FAIL"
+
+
+def _is_missing_test_finding(finding: dict[str, Any]) -> bool:
+    cat = str(finding.get("category") or "").strip().upper()
+    title = str(finding.get("title") or "").strip().upper()
+    expl = str(finding.get("explanation") or "").strip().upper()
+    return (
+        cat in ("TEST_GAP", "MISSING_TEST_PREDICTED_FAIL", "MISSING_BOUNDARY_TEST")
+        or "MISSING_TEST_PREDICTED_FAIL" in title
+        or "MISSING_TEST_PREDICTED_FAIL" in expl
+        or "MISSING REGRESSION TEST" in title
+        or "MISSING TEST" in title
+    )
+
+
+def _match_goldens_for_trial(
+    golden_comments: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+    explicit_matched_indices: Sequence[int] | None = None,
+) -> tuple[set[int], str]:
+    """Return `(matched_golden_indices, match_mode)` deterministically without LLM calls."""
+    if not golden_comments:
+        return set(), "none"
+    if explicit_matched_indices is not None:
+        valid = {int(i) for i in explicit_matched_indices if 0 <= int(i) < len(golden_comments)}
+        return valid, "adjudicated"
+
+    matched: set[int] = set()
+    used_findings: set[int] = set()
+
+    # Deterministic lexical matching (reusing judge.lexical_fallback_matcher) plus
+    # file + MISSING_TEST_PREDICTED_FAIL category compatibility check.
+    for gi, fi in jg.lexical_fallback_matcher(golden_comments, findings):
+        if 0 <= gi < len(golden_comments):
+            matched.add(gi)
+            used_findings.add(fi)
+
+    for gi, g in enumerate(golden_comments):
+        if gi in matched:
+            continue
+        g_file = jg.normalize_rel_path(str(g.get("file") or ""))
+        g_tokens = jg._token_set(str(g.get("comment") or ""))
+        g_is_test = _is_missing_test_golden(g)
+        for fi, f in enumerate(findings):
+            if fi in used_findings:
+                continue
+            f_file = jg.normalize_rel_path(str(f.get("file") or ""))
+            f_tokens = jg._token_set(f"{f.get('title', '')} {f.get('explanation', '')}")
+            overlap = len(g_tokens & f_tokens)
+            same_file = bool(g_file and f_file and g_file == f_file)
+            if same_file and (overlap >= 2 or (g_is_test and _is_missing_test_finding(f))):
+                matched.add(gi)
+                used_findings.add(fi)
+                break
+            if g_is_test and _is_missing_test_finding(f) and overlap >= 3:
+                matched.add(gi)
+                used_findings.add(fi)
+                break
+    return matched, "deterministic_lexical"
+
+
+def _classify_pass1(
+    *,
+    valid_json_rate: float,
+    layer_coverage: float | None,
+    claim_coverage: float | None,
+    mean_tokens: float,
+    thresholds: dict[str, float],
+) -> tuple[str, list[str]]:
+    notes: list[str] = []
+    has_p1_telemetry = layer_coverage is not None or claim_coverage is not None
+    if not has_p1_telemetry:
+        notes.append("missing pass1 layer/claim telemetry")
+
+    if valid_json_rate < thresholds["borderline_valid_json_rate"]:
+        notes.append("valid_json_rate below borderline floor")
+        return STATUS_NOT_QUALIFIED, notes
+    if mean_tokens > thresholds["borderline_mean_tokens"]:
+        notes.append("mean_tokens exceeds borderline ceiling")
+        return STATUS_NOT_QUALIFIED, notes
+    if layer_coverage is not None and layer_coverage < thresholds["borderline_layer_coverage"]:
+        notes.append("layer_coverage below borderline floor")
+        return STATUS_NOT_QUALIFIED, notes
+
+    if (
+        has_p1_telemetry
+        and valid_json_rate >= thresholds["qualified_valid_json_rate"]
+        and (layer_coverage is None or layer_coverage >= thresholds["qualified_layer_coverage"])
+        and (claim_coverage is None or claim_coverage >= thresholds["qualified_claim_coverage"])
+        and mean_tokens <= thresholds["qualified_mean_tokens"]
+    ):
+        return STATUS_QUALIFIED, notes
+    return STATUS_BORDERLINE, notes
+
+
+def _classify_pass2(
+    *,
+    cross_file_recall: float | None,
+    missing_test_recall: float | None,
+    overall_defect_recall: float | None,
+    thresholds: dict[str, float],
+) -> tuple[str, list[str]]:
+    notes: list[str] = []
+    primary = cross_file_recall if cross_file_recall is not None else overall_defect_recall
+    if primary is None:
+        return STATUS_NOT_QUALIFIED, ["no bug tasks evaluated for pass2"]
+
+    if primary < thresholds["borderline_cross_file_recall"]:
+        notes.append("cross_file_recall below borderline floor")
+        return STATUS_NOT_QUALIFIED, notes
+    if missing_test_recall is not None and missing_test_recall < thresholds["borderline_missing_test_recall"]:
+        notes.append("missing_test_recall below borderline floor")
+        return STATUS_NOT_QUALIFIED, notes
+
+    if (
+        primary >= thresholds["qualified_cross_file_recall"]
+        and (missing_test_recall is None or missing_test_recall >= thresholds["qualified_missing_test_recall"])
+    ):
+        return STATUS_QUALIFIED, notes
+    return STATUS_BORDERLINE, notes
+
+
+def _classify_pass3(
+    *,
+    clean_pr_fp_rate: float | None,
+    fp_suppression_rate: float | None,
+    tp_preservation_rate: float | None,
+    thresholds: dict[str, float],
+) -> tuple[str, list[str]]:
+    notes: list[str] = []
+    has_p3_telemetry = fp_suppression_rate is not None or tp_preservation_rate is not None
+    if not has_p3_telemetry:
+        notes.append("missing pass3 defender draft/kept telemetry")
+    if clean_pr_fp_rate is None:
+        notes.append("no clean control PRs evaluated")
+
+    if clean_pr_fp_rate is not None and clean_pr_fp_rate > thresholds["borderline_clean_pr_fp_rate"]:
+        notes.append("clean_pr_fp_rate exceeds borderline ceiling")
+        return STATUS_NOT_QUALIFIED, notes
+    if fp_suppression_rate is not None and fp_suppression_rate < thresholds["borderline_fp_suppression_rate"]:
+        notes.append("fp_suppression_rate below borderline floor")
+        return STATUS_NOT_QUALIFIED, notes
+    if tp_preservation_rate is not None and tp_preservation_rate < thresholds["borderline_tp_preservation_rate"]:
+        notes.append("tp_preservation_rate below borderline floor")
+        return STATUS_NOT_QUALIFIED, notes
+
+    if (
+        has_p3_telemetry
+        and clean_pr_fp_rate is not None
+        and clean_pr_fp_rate <= thresholds["qualified_clean_pr_fp_rate"]
+        and (fp_suppression_rate is None or fp_suppression_rate >= thresholds["qualified_fp_suppression_rate"])
+        and (tp_preservation_rate is None or tp_preservation_rate >= thresholds["qualified_tp_preservation_rate"])
+    ):
+        return STATUS_QUALIFIED, notes
+    return STATUS_BORDERLINE, notes
+
+
+def flatten_trial_records(payload: Any) -> list[dict[str, Any]]:
+    """Accept raw `run_review_eval.py` output dicts or bare lists of trial dicts."""
+    if isinstance(payload, list):
+        return [t for t in payload if isinstance(t, dict)]
+    if not isinstance(payload, dict):
+        raise ValueError("trial input JSON must be an object or array")
+    if isinstance(payload.get("trials"), list):
+        default_model = str(payload.get("model") or "")
+        default_effort = str(payload.get("reasoning_effort") or payload.get("effort") or "")
+        out = []
+        for t in payload["trials"]:
+            if isinstance(t, dict):
+                row = dict(t)
+                row.setdefault("model", default_model)
+                row.setdefault("reasoning_effort", default_effort)
+                out.append(row)
+        return out
+    if isinstance(payload.get("arms"), dict):
+        default_model = str(payload.get("model") or "")
+        default_effort = str(payload.get("reasoning_effort") or payload.get("effort") or "")
+        out = []
+        for arm_name, tlist in payload["arms"].items():
+            if not isinstance(tlist, list):
+                continue
+            for t in tlist:
+                if isinstance(t, dict):
+                    row = dict(t)
+                    row.setdefault("arm", arm_name)
+                    row.setdefault("model", default_model)
+                    row.setdefault("reasoning_effort", default_effort)
+                    out.append(row)
+        return out
+    raise ValueError("unrecognized trial JSON structure (expected 'arms' dict or 'trials' list)")
+
+
+def score_qualification_trials(
+    trials: Sequence[dict[str, Any]],
+    *,
+    manifest: dict[str, Any] | None = None,
+    thresholds: dict[str, dict[str, float]] | None = None,
+) -> dict[str, Any]:
+    """Deterministically score trials per `(model, effort)` across Pass 1, Pass 2, and Pass 3."""
+    eff_thresholds = {
+        k: dict(DEFAULT_THRESHOLDS[k]) | dict((thresholds or {}).get(k) or {})
+        for k in ("pass1", "pass2", "pass3")
+    }
+    manifest_tasks: dict[str, dict[str, Any]] = {}
+    if isinstance(manifest, dict):
+        for t in manifest.get("tasks") or []:
+            if isinstance(t, dict) and t.get("task_id"):
+                manifest_tasks[str(t["task_id"])] = t
+
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for t in trials:
+        model = str(t.get("model") or "unknown").strip() or "unknown"
+        effort = str(t.get("reasoning_effort") or t.get("effort") or "default").strip() or "default"
+        grouped[(model, effort)].append(t)
+
+    scorecard: list[dict[str, Any]] = []
+    per_task: list[dict[str, Any]] = []
+    total_tokens_all = 0
+    total_cost_all = 0.0
+    total_trials_all = 0
+    total_clean_skipped = 0
+    total_clean_prs = 0
+
+    for (model, effort) in sorted(grouped.keys()):
+        group = grouped[(model, effort)]
+        n_trials = len(group)
+        total_trials_all += n_trials
+
+        valid_json_hits = 0
+        layer_scores: list[float] = []
+        claim_scores: list[float] = []
+        walls: list[float] = []
+        tokens_list: list[int] = []
+        pass2_tokens_list: list[int] = []
+        group_cost = 0.0
+
+        cross_total = 0
+        cross_hit = 0
+        mtest_total = 0
+        mtest_hit = 0
+        all_gold_total = 0
+        all_gold_hit = 0
+        match_modes: set[str] = set()
+
+        clean_total = 0
+        clean_fp_prs = 0
+        clean_skipped = 0
+        draft_fps_total = 0
+        kept_fps_total = 0
+        draft_tps_total = 0
+        kept_tps_total = 0
+        saw_p3_fp_counts = False
+        saw_p3_tp_counts = False
+
+        for tr in group:
+            raw_task = tr.get("task") if isinstance(tr.get("task"), dict) else {}
+            tid = str(raw_task.get("task_id") or tr.get("task_id") or "")
+            task = manifest_tasks.get(tid) or raw_task
+            is_clean = bool(task.get("is_clean", False))
+            golden_comments = list(task.get("golden_comments") or [])
+            findings = list(tr.get("findings") or [])
+
+            wall = float(tr.get("wall_seconds") or 0.0)
+            tok = int(tr.get("total_tokens") or 0)
+            in_tok = int(tr.get("input_tokens") or 0)
+            out_tok = int(tr.get("output_tokens") or 0)
+            cost = rre.estimate_trial_cost_usd(
+                model,
+                in_tok,
+                out_tok,
+                reported_cost_usd=float(tr.get("cost_usd") or 0.0),
+                total_tokens=tok,
+            )
+            walls.append(wall)
+            tokens_list.append(tok)
+            group_cost += cost
+            total_tokens_all += tok
+            total_cost_all += cost
+
+            p1 = tr.get("pass1") if isinstance(tr.get("pass1"), dict) else None
+            if p1 is not None:
+                is_valid = bool(p1.get("valid_json", tr.get("ok", False)))
+                layers = p1.get("change_layers")
+                if isinstance(layers, list):
+                    layer_scores.append(1.0 if len(layers) >= 1 else 0.0)
+                c_total = p1.get("claims_total")
+                c_cov = p1.get("claims_covered")
+                if isinstance(c_total, (int, float)) and c_total > 0 and isinstance(c_cov, (int, float)):
+                    claim_scores.append(max(0.0, min(1.0, float(c_cov) / float(c_total))))
+                elif isinstance(p1.get("claim_ledger"), list):
+                    claim_scores.append(1.0 if len(p1["claim_ledger"]) >= 1 else 0.0)
+            else:
+                is_valid = bool(tr.get("ok", False))
+            if is_valid:
+                valid_json_hits += 1
+
+            p2 = tr.get("pass2") if isinstance(tr.get("pass2"), dict) else None
+            if p2 is not None and isinstance(p2.get("tokens"), (int, float)):
+                pass2_tokens_list.append(int(p2["tokens"]))
+            else:
+                pass2_tokens_list.append(tok)
+
+            if is_clean:
+                clean_total += 1
+                total_clean_prs += 1
+                if findings:
+                    clean_fp_prs += 1
+            else:
+                explicit = tr.get("matched_golden_indices")
+                if explicit is None and p2 is not None:
+                    explicit = p2.get("matched_golden_indices")
+                matched, mode = _match_goldens_for_trial(
+                    golden_comments,
+                    findings,
+                    explicit_matched_indices=explicit if isinstance(explicit, list) else None,
+                )
+                if mode != "none":
+                    match_modes.add(mode)
+                for gi, gc in enumerate(golden_comments):
+                    hit = gi in matched
+                    all_gold_total += 1
+                    if hit:
+                        all_gold_hit += 1
+                    if jg.is_cross_file_golden(gc):
+                        cross_total += 1
+                        if hit:
+                            cross_hit += 1
+                    if _is_missing_test_golden(gc):
+                        mtest_total += 1
+                        if hit:
+                            mtest_hit += 1
+                per_task.append(
+                    {
+                        "model": model,
+                        "effort": effort,
+                        "task_id": tid,
+                        "arm": str(tr.get("arm") or ""),
+                        "is_clean": False,
+                        "golden_count": len(golden_comments),
+                        "matched_count": len(matched),
+                        "findings_count": len(findings),
+                        "match_mode": mode,
+                    }
+                )
+
+            p3 = tr.get("pass3") if isinstance(tr.get("pass3"), dict) else None
+            if p3 is not None:
+                if is_clean and (p3.get("defender_skipped") is True or p3.get("draft_findings") == 0):
+                    clean_skipped += 1
+                    total_clean_skipped += 1
+                if isinstance(p3.get("false_positive_drafts"), (int, float)) and isinstance(
+                    p3.get("false_positive_kept"), (int, float)
+                ):
+                    saw_p3_fp_counts = True
+                    draft_fps_total += int(p3["false_positive_drafts"])
+                    kept_fps_total += int(p3["false_positive_kept"])
+                if isinstance(p3.get("true_positive_drafts"), (int, float)) and isinstance(
+                    p3.get("true_positive_kept"), (int, float)
+                ):
+                    saw_p3_tp_counts = True
+                    draft_tps_total += int(p3["true_positive_drafts"])
+                    kept_tps_total += int(p3["true_positive_kept"])
+            elif is_clean and not findings:
+                # Without explicit Pass 3 telemetry we do not assume Defender skip.
+                pass
+
+            if is_clean:
+                per_task.append(
+                    {
+                        "model": model,
+                        "effort": effort,
+                        "task_id": tid,
+                        "arm": str(tr.get("arm") or ""),
+                        "is_clean": True,
+                        "findings_count": len(findings),
+                        "defender_skipped": bool(p3 and p3.get("defender_skipped")),
+                    }
+                )
+
+        valid_json_rate = valid_json_hits / n_trials if n_trials else 0.0
+        layer_coverage = (sum(layer_scores) / len(layer_scores)) if layer_scores else None
+        claim_coverage = (sum(claim_scores) / len(claim_scores)) if claim_scores else None
+        mean_tokens = (sum(tokens_list) / n_trials) if n_trials else 0.0
+        p50_wall = _percentile(walls, 50)
+        p95_wall = _percentile(walls, 95)
+
+        p1_status, p1_notes = _classify_pass1(
+            valid_json_rate=valid_json_rate,
+            layer_coverage=layer_coverage,
+            claim_coverage=claim_coverage,
+            mean_tokens=mean_tokens,
+            thresholds=eff_thresholds["pass1"],
+        )
+
+        cross_recall = (cross_hit / cross_total) if cross_total else None
+        mtest_recall = (mtest_hit / mtest_total) if mtest_total else None
+        overall_recall = (all_gold_hit / all_gold_total) if all_gold_total else None
+        p2_status, p2_notes = _classify_pass2(
+            cross_file_recall=cross_recall,
+            missing_test_recall=mtest_recall,
+            overall_defect_recall=overall_recall,
+            thresholds=eff_thresholds["pass2"],
+        )
+
+        clean_fp_rate = (clean_fp_prs / clean_total) if clean_total else None
+        clean_skip_rate = (clean_skipped / clean_total) if clean_total else None
+        fp_supp_rate = (
+            ((draft_fps_total - kept_fps_total) / draft_fps_total)
+            if (saw_p3_fp_counts and draft_fps_total > 0)
+            else None
+        )
+        tp_pres_rate = (
+            (kept_tps_total / draft_tps_total)
+            if (saw_p3_tp_counts and draft_tps_total > 0)
+            else None
+        )
+        p3_status, p3_notes = _classify_pass3(
+            clean_pr_fp_rate=clean_fp_rate,
+            fp_suppression_rate=fp_supp_rate,
+            tp_preservation_rate=tp_pres_rate,
+            thresholds=eff_thresholds["pass3"],
+        )
+
+        scorecard.append(
+            {
+                "model": model,
+                "effort": effort,
+                "trials": n_trials,
+                "total_tokens": sum(tokens_list),
+                "estimated_cost_usd": round(group_cost, 4),
+                "pass1": {
+                    "status": p1_status,
+                    "valid_json_rate": round(valid_json_rate, 4),
+                    "layer_coverage": round(layer_coverage, 4) if layer_coverage is not None else None,
+                    "claim_coverage": round(claim_coverage, 4) if claim_coverage is not None else None,
+                    "p50_wall_seconds": p50_wall,
+                    "p95_wall_seconds": p95_wall,
+                    "mean_tokens": round(mean_tokens, 1),
+                    "total_tokens": sum(tokens_list),
+                    "notes": p1_notes,
+                },
+                "pass2": {
+                    "status": p2_status,
+                    "cross_file_recall": round(cross_recall, 4) if cross_recall is not None else None,
+                    "cross_file_hits": cross_hit,
+                    "cross_file_total": cross_total,
+                    "missing_test_recall": round(mtest_recall, 4) if mtest_recall is not None else None,
+                    "missing_test_hits": mtest_hit,
+                    "missing_test_total": mtest_total,
+                    "overall_defect_recall": round(overall_recall, 4) if overall_recall is not None else None,
+                    "pass2_tokens": sum(pass2_tokens_list),
+                    "match_modes": sorted(match_modes),
+                    "notes": p2_notes,
+                },
+                "pass3": {
+                    "status": p3_status,
+                    "fp_suppression_rate": round(fp_supp_rate, 4) if fp_supp_rate is not None else None,
+                    "clean_pr_fp_rate": round(clean_fp_rate, 4) if clean_fp_rate is not None else None,
+                    "clean_pr_fp_count": clean_fp_prs,
+                    "clean_pr_total": clean_total,
+                    "clean_pr_zero_cost_skip_rate": round(clean_skip_rate, 4) if clean_skip_rate is not None else None,
+                    "tp_preservation_rate": round(tp_pres_rate, 4) if tp_pres_rate is not None else None,
+                    "notes": p3_notes,
+                },
+            }
+        )
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "manifest": (manifest or {}).get("manifest_name", ""),
+        "thresholds": eff_thresholds,
+        "budget_summary": {
+            "total_trials": total_trials_all,
+            "total_tokens": total_tokens_all,
+            "estimated_cost_usd": round(total_cost_all, 4),
+            "clean_prs_evaluated": total_clean_prs,
+            "clean_prs_defender_skipped": total_clean_skipped,
+        },
+        "scorecard": scorecard,
+        "per_task": per_task,
+    }
+
+
+def render_markdown_report(report: dict[str, Any]) -> str:
+    """Render Markdown per-pass `(model, effort)` qualification matrix + Budget Summary."""
+    lines = [
+        "# Model & Effort Qualification Matrix",
+        "",
+        f"Manifest: `{report.get('manifest') or 'unspecified'}`",
+        "",
+        "| Model | Effort | Trials | Pass 1 (Decompose) | Pass 2 (Audit) | Pass 3 (Defender) | Tokens | Est. USD |",
+        "| --- | --- | ---: | --- | --- | --- | ---: | ---: |",
+    ]
+    for row in report.get("scorecard") or []:
+        p1 = row["pass1"]
+        p2 = row["pass2"]
+        p3 = row["pass3"]
+        p1_cell = (
+            f"**{p1['status']}** (json={_fmt_rate(p1['valid_json_rate'])}, "
+            f"layer={_fmt_rate(p1['layer_coverage'])}, claim={_fmt_rate(p1['claim_coverage'])}, "
+            f"p50={p1['p50_wall_seconds']:.1f}s)"
+        )
+        p2_cell = (
+            f"**{p2['status']}** (cross={_fmt_rate(p2['cross_file_recall'])}, "
+            f"miss_test={_fmt_rate(p2['missing_test_recall'])})"
+        )
+        p3_cell = (
+            f"**{p3['status']}** (fp_supp={_fmt_rate(p3['fp_suppression_rate'])}, "
+            f"clean_fp={_fmt_rate(p3['clean_pr_fp_rate'])}, "
+            f"tp_keep={_fmt_rate(p3['tp_preservation_rate'])}, "
+            f"skip={_fmt_rate(p3['clean_pr_zero_cost_skip_rate'])})"
+        )
+        lines.append(
+            f"| `{row['model']}` | `{row['effort']}` | {row['trials']} | "
+            f"{p1_cell} | {p2_cell} | {p3_cell} | {row['total_tokens']:,} | "
+            f"${row['estimated_cost_usd']:.4f} |"
+        )
+
+    b = report.get("budget_summary") or {}
+    lines.extend(
+        [
+            "",
+            "## Budget Summary",
+            f"- Total trials: **{b.get('total_trials', 0)}**",
+            f"- Total tokens: **{b.get('total_tokens', 0):,}**",
+            f"- Estimated cost (USD): **${float(b.get('estimated_cost_usd', 0.0)):.4f}**",
+            f"- Clean-PR Defender zero-cost skips: **{b.get('clean_prs_defender_skipped', 0)} / {b.get('clean_prs_evaluated', 0)}**",
+        ]
+    )
+
+    notes_lines: list[str] = []
+    for row in report.get("scorecard") or []:
+        for pkey in ("pass1", "pass2", "pass3"):
+            for note in row[pkey].get("notes") or []:
+                notes_lines.append(f"- `{row['model']}` / `{row['effort']}` `{pkey}`: {note}")
+    if notes_lines:
+        lines.extend(["", "## Qualification Notes", *notes_lines])
+    return "\n".join(lines) + "\n"
+
+
+def render_dry_run_plan(
+    *,
+    manifest_path: Path,
+    manifest: dict[str, Any],
+    models: list[str],
+    efforts: list[str],
+    arms: list[str],
+    max_prs: int,
+    max_total_tokens: int,
+    max_cost_usd: float,
+    est_tokens_per_trial: int,
+) -> str:
+    tasks = list(manifest.get("tasks") or [])
+    if max_prs > 0:
+        tasks = tasks[:max_prs]
+    combos = [(m, e) for m in models for e in efforts]
+    total_trials = 0
+    total_tokens = 0
+    total_cost = 0.0
+    lines = [
+        "# DRY RUN — Quota-Bounded Model/Effort Qualification Plan",
+        "",
+        f"Manifest: `{manifest_path}` (`{len(tasks)}` PRs selected, max_prs=`{max_prs}`)",
+        f"Arms: {', '.join(f'`{a}`' for a in arms)}",
+        f"Models × Efforts: {len(combos)} combo(s)",
+        "",
+        "| Model | Effort | Planned Trials | Est. Token Ceiling | Est. Cost Ceiling (USD) |",
+        "| --- | --- | ---: | ---: | ---: |",
+    ]
+    for model, effort in combos:
+        work_items = [(arm, task) for arm in arms for task in tasks]
+        est = rre.estimate_plan_budget(work_items, model, est_tokens_per_trial=est_tokens_per_trial)
+        total_trials += est["planned_trials"]
+        total_tokens += est["estimated_token_ceiling"]
+        total_cost += est["estimated_cost_ceiling_usd"]
+        lines.append(
+            f"| `{model}` | `{effort}` | {est['planned_trials']} | "
+            f"{est['estimated_token_ceiling']:,} | ${est['estimated_cost_ceiling_usd']:.4f} |"
+        )
+    lines.extend(
+        [
+            "",
+            "## Budget Ceiling",
+            f"- Total planned trials: **{total_trials}** (0 LLM calls executed)",
+            f"- Total estimated token ceiling: **{total_tokens:,}** "
+            f"(quota cap: `{max_total_tokens if max_total_tokens > 0 else 'unlimited'}`)",
+            f"- Total estimated cost ceiling: **${total_cost:.4f}** "
+            f"(quota cap: `{f'${max_cost_usd:.4f}' if max_cost_usd > 0 else 'unlimited'}`)",
+            "",
+            "## Selected Tasks",
+        ]
+    )
+    for t in tasks:
+        bucket = t.get("qual_bucket") or ("clean_control" if t.get("is_clean") else "bug")
+        gc_cnt = len(t.get("golden_comments") or [])
+        lines.append(f"- `{t['task_id']}` (`{bucket}`, golden_comments={gc_cnt})")
+    return "\n".join(lines) + "\n"
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Offline per-pass (model, effort) qualification scorer and dry-run planner."
+    )
+    p.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST, help="Qualification manifest JSON")
+    p.add_argument(
+        "--input",
+        nargs="*",
+        default=[],
+        help="Raw trial JSON file(s) from run_review_eval.py",
+    )
+    p.add_argument("--dry-run", action="store_true", help="Print planned matrix & token/cost ceiling (0 LLM calls)")
+    p.add_argument("--models", default="gpt-6.2-medium", help="Comma-separated candidate models for --dry-run")
+    p.add_argument("--efforts", default="medium", help="Comma-separated reasoning efforts for --dry-run")
+    p.add_argument("--arms", default=DEFAULT_ARMS, help="Comma-separated arms for --dry-run")
+    p.add_argument("--max-prs", type=int, default=8, help="PR cap for --dry-run (default: 8)")
+    p.add_argument("--max-total-tokens", type=int, default=0, help="Quota token ceiling shown in --dry-run")
+    p.add_argument("--max-cost-usd", type=float, default=0.0, help="Quota USD ceiling shown in --dry-run")
+    p.add_argument("--est-tokens-per-trial", type=int, default=0, help="Optional per-trial ceiling override")
+    p.add_argument("--thresholds-json", type=Path, help="Optional JSON overriding DEFAULT_THRESHOLDS")
+    p.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p.add_argument("--out-json", type=Path, help="Optional path to write JSON scorecard")
+    p.add_argument("--out-md", type=Path, help="Optional path to write Markdown scorecard")
+    return p.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    manifest: dict[str, Any] = {}
+    if args.manifest and args.manifest.is_file():
+        manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    elif args.dry_run:
+        print(f"ERROR: manifest not found: {args.manifest}", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        models = [m.strip() for m in args.models.split(",") if m.strip()]
+        efforts = [e.strip() for e in args.efforts.split(",") if e.strip()]
+        arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+        unknown_arms = [a for a in arms if a not in rre.VALID_ARMS]
+        if not models or not efforts or not arms or unknown_arms:
+            print(
+                f"ERROR: invalid --models/--efforts/--arms (unknown arms: {unknown_arms!r})",
+                file=sys.stderr,
+            )
+            return 1
+        md = render_dry_run_plan(
+            manifest_path=args.manifest,
+            manifest=manifest,
+            models=models,
+            efforts=efforts,
+            arms=arms,
+            max_prs=args.max_prs,
+            max_total_tokens=args.max_total_tokens,
+            max_cost_usd=args.max_cost_usd,
+            est_tokens_per_trial=args.est_tokens_per_trial,
+        )
+        print(md, end="")
+        if args.out_md:
+            args.out_md.parent.mkdir(parents=True, exist_ok=True)
+            args.out_md.write_text(md, encoding="utf-8")
+        return 0
+
+    if not args.input:
+        print("ERROR: pass --input <trial.json ...> or --dry-run", file=sys.stderr)
+        return 2
+
+    all_trials: list[dict[str, Any]] = []
+    for raw_path in args.input:
+        payload = json.loads(Path(raw_path).read_text(encoding="utf-8"))
+        all_trials.extend(flatten_trial_records(payload))
+
+    thresholds = None
+    if args.thresholds_json:
+        thresholds = json.loads(args.thresholds_json.read_text(encoding="utf-8"))
+
+    report = score_qualification_trials(all_trials, manifest=manifest, thresholds=thresholds)
+    md = render_markdown_report(report)
+    if args.out_json:
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if args.out_md:
+        args.out_md.parent.mkdir(parents=True, exist_ok=True)
+        args.out_md.write_text(md, encoding="utf-8")
+
+    if args.format == "json":
+        print(json.dumps(report, indent=2))
+    else:
+        print(md, end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

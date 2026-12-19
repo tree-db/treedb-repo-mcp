@@ -2,12 +2,14 @@
 """Multi-Arm LLM Code Review Evaluation Runner (Wave 1C, #431).
 
 Runs controlled paired evaluations across:
-  - arm0_diff_only       : PR diff + title/body only (no repo tools)
-  - arm1_vanilla_agent   : Standard read-only repo agent (git/grep/read_file)
-  - arm2_treedb_base     : treedb-repo-mcp (--profile=code, ref=<head_sha>), no review skill
-  - arm3_treedb_skill    : treedb-repo-mcp (--profile=code, ref=<head_sha>) + code-review skill
-  - arm4_treedb_review_v2: Upgraded treedb-repo-mcp (--profile=review, review_context) + skill
-  - arm5_review_memory   : Memory-drift ablation comparing static CLAUDE.md vs TreeDB [STALE CODE]
+  - arm0_diff_only             : PR diff + title/body only (no repo tools)
+  - arm1_vanilla_agent         : Standard read-only repo agent (git/grep/read_file)
+  - arm2_treedb_base           : treedb-repo-mcp (--profile=code, ref=<head_sha>), no review skill
+  - arm3_treedb_skill          : treedb-repo-mcp (--profile=code, ref=<head_sha>) + code-review skill
+  - arm4_treedb_review_v2      : Upgraded treedb-repo-mcp (--profile=review, review_context) + skill
+  - arm5_review_memory         : Memory-drift ablation comparing static CLAUDE.md vs TreeDB [STALE CODE]
+  - arm6_layered_ci_complement : Multi-pass Pass 1/2/3 layered CI-complement review (zero test execution)
+  - arm7_with_go_vet           : arm6 plus opt-in read-only go vet / StaticAnalyzer diagnostics
 
 Supports multi-harness backends (`agy`, `claude`, `codex`) with exact CLI/API token accounting,
 isolated per-trial read-only checkouts verified by zero-leakage assertions, Harbor ATIF-v1.6
@@ -72,7 +74,26 @@ Always invoke the connected `treedb` MCP tools FIRST (`mcp__treedb__review_conte
 3. **Verify Drift-Checked Memories:** Inspect `memories` returned for `changed_paths`. Whenever `stale_code_warning=true`, verify whether the invariant still holds at `<HEAD_SHA>` before citing it — NEVER raise false-positive comments from outdated rules!
 4. **High-SNR Bar:** Report ONLY verified correctness, security, concurrency, data, API contract, or material test-gap defects with exact verified `file:line` at `<HEAD_SHA>`. Return `"findings": []` on clean PRs."""
 
+SKILL_REVIEW_LAYERED_CI_COMPLEMENT = """## TreeDB Layered CI-Complement Review Playbook (Pass 1 -> Pass 2 -> Pass 3)
+You have a pre-indexed local `treedb` MCP server running `--profile=review` for this repository.
+Zero Test Execution Invariant: **never run tests** (`go test`, `pytest`, etc.) and never block on CI — this review is fast, read-only, and runs simultaneously with CI.
+1. **Pass 1 — Decompose & Claim Ledger:** Start with `review_context(base_ref="<BASE_SHA>", ref="<HEAD_SHA>", depth=2, include_tests=true, include_memory=true)`. Organize the PR into 3-6 semantic Change Layers, summarize the before->after boundary, and extract concrete PR claims into a Claim Ledger.
+2. **Pass 2 — Failure-Mode Rubric & Conceptual Test Audit:** Inspect `impact.untouched_callers`, `impact.untouched_test_files`, and drift-checked `memories` via batched `get_file_context(paths=[...], ref="<HEAD_SHA>")`. Audit:
+   - Failure containment (post-install/post-commit blast radius)
+   - Wait/retry/fence liveness on error and cancellation
+   - Crash/replay/idempotency consistency
+   - Claim-vs-code mismatches
+   - Conceptual test audit of changed tests (happy-path-only, weak assertions, mocked failure paths): emit category `MISSING_TEST_PREDICTED_FAIL` when a concrete bug lacks regression coverage.
+3. **Pass 3 — Adversarial Static Defender:** Before emitting any finding, verify reachability at `<HEAD_SHA>` (upstream locks/guards, untouched covering tests, CI-gate redundancy). Skip Defender work on clean PRs (`"findings": []`)."""
+
+GO_VET_COMPLEMENT_NOTE = """
+## Opt-In Read-Only Static Diagnostics (`arm7_with_go_vet`)
+For Go repositories, you may incorporate read-only compile/vet diagnostics (`go vet ./...` / `StaticAnalyzer` interface disambiguation). Do NOT run `go test` or any mutating command. Verify every diagnostic against actual code at `<HEAD_SHA>` before reporting.
+"""
+
 MAX_DIFF_BYTES = 64 * 1024
+BUDGET_STOP_EXIT_CODE = 3
+DEFAULT_QUALIFY_MAX_PRS = 8
 
 VALID_ARMS = {
     "arm0_diff_only",
@@ -82,6 +103,8 @@ VALID_ARMS = {
     "arm4_treedb_review_v2",
     "arm5_review_memory",
     "arm5_static_claude_md",
+    "arm6_layered_ci_complement",
+    "arm7_with_go_vet",
 }
 
 TREEDB_ARMS = {
@@ -90,13 +113,111 @@ TREEDB_ARMS = {
     "arm4_treedb_review_v2",
     "arm5_review_memory",
     "arm5_static_claude_md",
+    "arm6_layered_ci_complement",
+    "arm7_with_go_vet",
 }
 
 V2_REVIEW_ARMS = {
     "arm4_treedb_review_v2",
     "arm5_review_memory",
     "arm5_static_claude_md",
+    "arm6_layered_ci_complement",
+    "arm7_with_go_vet",
 }
+
+LAYERED_ARMS = {
+    "arm6_layered_ci_complement",
+    "arm7_with_go_vet",
+}
+
+EST_TOKENS_PER_TRIAL_BY_ARM: dict[str, int] = {
+    "arm0_diff_only": 8_000,
+    "arm1_vanilla_agent": 32_000,
+    "arm2_treedb_base": 32_000,
+    "arm3_treedb_skill": 32_000,
+    "arm4_treedb_review_v2": 28_000,
+    "arm5_review_memory": 28_000,
+    "arm5_static_claude_md": 28_000,
+    "arm6_layered_ci_complement": 45_000,
+    "arm7_with_go_vet": 50_000,
+}
+
+# Approximate conservative (input_usd_per_1m, output_usd_per_1m) rates for fail-closed budget guards.
+DEFAULT_PRICING_PER_1M_TOKENS: tuple[tuple[str, float, float], ...] = (
+    ("deepseek-v4", 0.30, 1.20),
+    ("deepseek", 0.55, 2.19),
+    ("gemini-4-carbon", 1.25, 5.00),
+    ("gemini", 2.00, 8.00),
+    ("claude-sonnet", 3.00, 15.00),
+    ("claude-opus", 15.00, 75.00),
+    ("claude", 3.00, 15.00),
+    ("gpt-6.3", 5.00, 20.00),
+    ("gpt-6.2", 4.00, 16.00),
+    ("gpt-6", 5.00, 20.00),
+    ("gpt-5", 3.00, 15.00),
+)
+FALLBACK_PRICING_PER_1M_TOKENS: tuple[float, float] = (15.00, 60.00)
+
+
+def lookup_model_pricing(model: str) -> tuple[float, float, bool]:
+    """Return `(input_per_1m, output_per_1m, matched)` with a conservative fail-closed fallback."""
+    norm = (model or "").strip().lower()
+    for prefix, in_rate, out_rate in DEFAULT_PRICING_PER_1M_TOKENS:
+        if prefix in norm:
+            return in_rate, out_rate, True
+    return FALLBACK_PRICING_PER_1M_TOKENS[0], FALLBACK_PRICING_PER_1M_TOKENS[1], False
+
+
+def estimate_trial_cost_usd(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    reported_cost_usd: float = 0.0,
+    total_tokens: int = 0,
+) -> float:
+    """Return reported USD when positive, otherwise a conservative estimate (never $0 on unknown models)."""
+    if reported_cost_usd and reported_cost_usd > 0.0:
+        return float(reported_cost_usd)
+    in_tok = max(0, int(input_tokens or 0))
+    out_tok = max(0, int(output_tokens or 0))
+    if in_tok == 0 and out_tok == 0 and total_tokens and total_tokens > 0:
+        in_tok = int(round(total_tokens * 0.8))
+        out_tok = max(0, int(total_tokens) - in_tok)
+    in_rate, out_rate, _ = lookup_model_pricing(model)
+    return round((in_tok * in_rate + out_tok * out_rate) / 1_000_000.0, 6)
+
+
+def estimate_max_trial_tokens(arm: str, override: int = 0) -> int:
+    if override and override > 0:
+        return int(override)
+    return EST_TOKENS_PER_TRIAL_BY_ARM.get(arm, 45_000)
+
+
+def estimate_plan_budget(
+    work_items: list[tuple[str, dict[str, Any]]],
+    model: str,
+    est_tokens_per_trial: int = 0,
+) -> dict[str, Any]:
+    in_rate, out_rate, matched = lookup_model_pricing(model)
+    est_total_tokens = sum(
+        estimate_max_trial_tokens(arm, est_tokens_per_trial) for arm, _ in work_items
+    )
+    est_in = int(round(est_total_tokens * 0.8))
+    est_out = est_total_tokens - est_in
+    est_cost = (est_in * in_rate + est_out * out_rate) / 1_000_000.0
+    return {
+        "planned_trials": len(work_items),
+        "estimated_token_ceiling": est_total_tokens,
+        "estimated_cost_ceiling_usd": round(est_cost, 4),
+        "pricing_model_matched": matched,
+        "pricing_input_per_1m_usd": in_rate,
+        "pricing_output_per_1m_usd": out_rate,
+    }
+
+
+def is_qualify_manifest(manifest_path: str | Path) -> bool:
+    name = Path(manifest_path).name.lower()
+    return "qualify" in name
 
 
 def pick_free_port() -> int:
@@ -329,6 +450,10 @@ def build_review_prompt(task: dict[str, Any], arm: str, diff_text: str) -> str:
         )
     elif arm == "arm3_treedb_skill":
         skill = "\n" + SKILL_REVIEW_LEGACY.replace("<HEAD_SHA>", head_sha).replace("<BASE_SHA>", base_sha) + "\n"
+    elif arm in LAYERED_ARMS:
+        skill = "\n" + SKILL_REVIEW_LAYERED_CI_COMPLEMENT.replace("<HEAD_SHA>", head_sha).replace("<BASE_SHA>", base_sha) + "\n"
+        if arm == "arm7_with_go_vet":
+            skill += GO_VET_COMPLEMENT_NOTE.replace("<HEAD_SHA>", head_sha)
     elif arm in V2_REVIEW_ARMS:
         skill = "\n" + SKILL_REVIEW_V2.replace("<HEAD_SHA>", head_sha).replace("<BASE_SHA>", base_sha) + "\n"
 
@@ -1289,6 +1414,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--runner-bin", default="", help="Optional explicit binary path (e.g. /path/to/npx)")
     p.add_argument("--reasoning-effort", default="", help="Optional model_reasoning_effort override for codex backends")
     p.add_argument("--limit", type=int, default=0, help="Optional max tasks from manifest (0 = all)")
+    p.add_argument(
+        "--max-prs",
+        type=int,
+        default=None,
+        help="Hard cap on PRs evaluated (defaults to 8 for qualify* manifests, 0=unlimited otherwise)",
+    )
+    p.add_argument(
+        "--max-total-tokens",
+        type=int,
+        default=0,
+        help="Hard token stop before launching the next trial (0 = unlimited; exits 3 on stop)",
+    )
+    p.add_argument(
+        "--max-cost-usd",
+        type=float,
+        default=0.0,
+        help="Approximate fail-closed USD stop before launching the next trial (0 = unlimited; exits 3 on stop)",
+    )
+    p.add_argument(
+        "--est-tokens-per-trial",
+        type=int,
+        default=0,
+        help="Optional override for estimated token ceiling per trial in --dry-run (0 = arm default)",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print planned trials and estimated token/cost ceilings without calling any LLM",
+    )
     p.add_argument("--concurrency", type=int, default=2)
     p.add_argument("--timeout", type=int, default=240)
     p.add_argument("--resume", action="store_true")
@@ -1297,10 +1451,62 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _format_dry_run_plan(
+    *,
+    manifest_path: str,
+    arms: list[str],
+    tasks: list[dict[str, Any]],
+    work_items: list[tuple[str, dict[str, Any]]],
+    cached_count: int,
+    model: str,
+    reasoning_effort: str,
+    max_prs: int,
+    max_total_tokens: int,
+    max_cost_usd: float,
+    est_tokens_per_trial: int,
+) -> str:
+    est = estimate_plan_budget(work_items, model, est_tokens_per_trial=est_tokens_per_trial)
+    lines = [
+        "DRY RUN (0 LLM calls, 0 checkouts, 0 daemons)",
+        f"manifest={manifest_path}",
+        f"model={model or '(default)'} effort={reasoning_effort or '(default)'}",
+        f"arms={','.join(arms)}",
+        f"tasks_selected={len(tasks)} max_prs={max_prs if max_prs > 0 else 'unlimited'}",
+        f"cached_resume_skips={cached_count} planned_trials={est['planned_trials']}",
+        f"estimated_token_ceiling={est['estimated_token_ceiling']}",
+        f"estimated_cost_ceiling_usd={est['estimated_cost_ceiling_usd']:.4f} "
+        f"(matched_pricing={est['pricing_model_matched']}, "
+        f"in=${est['pricing_input_per_1m_usd']:.2f}/1M, out=${est['pricing_output_per_1m_usd']:.2f}/1M)",
+        f"quota_max_total_tokens={max_total_tokens if max_total_tokens > 0 else 'unlimited'} "
+        f"quota_max_cost_usd={f'{max_cost_usd:.4f}' if max_cost_usd > 0 else 'unlimited'}",
+    ]
+    for arm, task in work_items:
+        lines.append(
+            f"  - [{arm}] {task['task_id']} (est_tokens={estimate_max_trial_tokens(arm, est_tokens_per_trial)})"
+        )
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.max_total_tokens < 0:
+        raise SystemExit("ERROR: --max-total-tokens must be >= 0")
+    if args.max_cost_usd < 0.0:
+        raise SystemExit("ERROR: --max-cost-usd must be >= 0")
+    if args.max_prs is not None and args.max_prs < 0:
+        raise SystemExit("ERROR: --max-prs must be >= 0")
+    if args.est_tokens_per_trial < 0:
+        raise SystemExit("ERROR: --est-tokens-per-trial must be >= 0")
+
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     tasks: list[dict[str, Any]] = manifest.get("tasks") or []
+    effective_max_prs = (
+        args.max_prs
+        if args.max_prs is not None
+        else (DEFAULT_QUALIFY_MAX_PRS if is_qualify_manifest(args.manifest) else 0)
+    )
+    if effective_max_prs > 0:
+        tasks = tasks[:effective_max_prs]
     if args.limit > 0:
         tasks = tasks[: args.limit]
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
@@ -1322,19 +1528,10 @@ def main(argv: list[str] | None = None) -> int:
     results_by_arm: dict[str, list[dict[str, Any]]] = {a: [] for a in arms}
     lock = threading.Lock()
 
-    def save_checkpoint() -> None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "manifest": args.manifest,
-            "backend": args.backend,
-            "model": args.model,
-            "arms": results_by_arm,
-        }
-        tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-        tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_path, out_path)
-
     work_items: list[tuple[str, dict[str, Any]]] = []
+    cached_count = 0
+    cached_tokens = 0
+    cached_cost_usd = 0.0
     for arm in arms:
         for task in tasks:
             tid = task["task_id"]
@@ -1350,8 +1547,94 @@ def main(argv: list[str] | None = None) -> int:
                 reasoning_effort=args.reasoning_effort,
             ):
                 results_by_arm[arm].append(cached)
+                cached_count += 1
+                cached_tokens += int(cached.get("total_tokens") or 0)
+                cached_cost_usd += estimate_trial_cost_usd(
+                    args.model or str(cached.get("model") or ""),
+                    int(cached.get("input_tokens") or 0),
+                    int(cached.get("output_tokens") or 0),
+                    reported_cost_usd=float(cached.get("cost_usd") or 0.0),
+                    total_tokens=int(cached.get("total_tokens") or 0),
+                )
             else:
                 work_items.append((arm, task))
+
+    if args.dry_run:
+        print(
+            _format_dry_run_plan(
+                manifest_path=args.manifest,
+                arms=arms,
+                tasks=tasks,
+                work_items=work_items,
+                cached_count=cached_count,
+                model=args.model,
+                reasoning_effort=args.reasoning_effort,
+                max_prs=effective_max_prs,
+                max_total_tokens=args.max_total_tokens,
+                max_cost_usd=args.max_cost_usd,
+                est_tokens_per_trial=args.est_tokens_per_trial,
+            )
+        )
+        return 0
+
+    spent_tokens = 0
+    spent_cost_usd = 0.0
+    launched_trials = 0
+    budget_stopped = False
+    budget_stop_reason = ""
+
+    def current_budget_summary() -> dict[str, Any]:
+        return {
+            "max_prs": effective_max_prs,
+            "max_total_tokens": args.max_total_tokens,
+            "max_cost_usd": args.max_cost_usd,
+            "cached_resume_skips": cached_count,
+            "launched_trials": launched_trials,
+            "planned_trials": len(work_items),
+            "spent_tokens": spent_tokens,
+            "cached_tokens": cached_tokens,
+            "total_tokens": spent_tokens + cached_tokens,
+            "spent_cost_usd": round(spent_cost_usd, 6),
+            "cached_cost_usd": round(cached_cost_usd, 6),
+            "total_cost_usd": round(spent_cost_usd + cached_cost_usd, 6),
+            "budget_stopped": budget_stopped,
+            "budget_stop_reason": budget_stop_reason,
+        }
+
+    def save_checkpoint() -> None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "manifest": args.manifest,
+            "backend": args.backend,
+            "model": args.model,
+            "reasoning_effort": args.reasoning_effort,
+            "budget_summary": current_budget_summary(),
+            "arms": results_by_arm,
+        }
+        tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, out_path)
+
+    def _record_trial(arm: str, task: dict[str, Any], tr: dict[str, Any]) -> None:
+        nonlocal spent_tokens, spent_cost_usd
+        t_tok = int(tr.get("total_tokens") or 0)
+        t_cost = estimate_trial_cost_usd(
+            args.model or str(tr.get("model") or ""),
+            int(tr.get("input_tokens") or 0),
+            int(tr.get("output_tokens") or 0),
+            reported_cost_usd=float(tr.get("cost_usd") or 0.0),
+            total_tokens=t_tok,
+        )
+        with lock:
+            spent_tokens += t_tok
+            spent_cost_usd += t_cost
+            results_by_arm[arm].append(tr)
+            save_checkpoint()
+            print(
+                f"[{arm}] {task['task_id']}: ok={tr['ok']} findings={len(tr['findings'])} "
+                f"tokens={t_tok} est_cost=${t_cost:.4f} wall={tr['wall_seconds']}s",
+                flush=True,
+            )
 
     def _exec(item: tuple[str, dict[str, Any]]) -> None:
         arm, task = item
@@ -1367,22 +1650,43 @@ def main(argv: list[str] | None = None) -> int:
             runner_bin=args.runner_bin,
             reasoning_effort=args.reasoning_effort,
         )
-        with lock:
-            results_by_arm[arm].append(tr)
-            save_checkpoint()
+        _record_trial(arm, task, tr)
+
+    has_hard_cap = args.max_total_tokens > 0 or args.max_cost_usd > 0.0
+    if has_hard_cap:
+        if args.concurrency > 1:
             print(
-                f"[{arm}] {task['task_id']}: ok={tr['ok']} findings={len(tr['findings'])} "
-                f"tokens={tr['total_tokens']} wall={tr['wall_seconds']}s",
+                f"NOTE: clamping --concurrency from {args.concurrency} to 1 to enforce hard budget guardrails.",
                 flush=True,
             )
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as ex:
-        futs = [ex.submit(_exec, it) for it in work_items]
-        for fut in concurrent.futures.as_completed(futs):
-            fut.result()
+        for item in work_items:
+            if args.max_total_tokens > 0 and spent_tokens >= args.max_total_tokens:
+                budget_stopped = True
+                budget_stop_reason = (
+                    f"max_total_tokens reached before launching next trial "
+                    f"({spent_tokens} >= {args.max_total_tokens})"
+                )
+                print(f"BUDGET STOP: {budget_stop_reason}", flush=True)
+                break
+            if args.max_cost_usd > 0.0 and spent_cost_usd >= args.max_cost_usd:
+                budget_stopped = True
+                budget_stop_reason = (
+                    f"max_cost_usd reached before launching next trial "
+                    f"(${spent_cost_usd:.4f} >= ${args.max_cost_usd:.4f})"
+                )
+                print(f"BUDGET STOP: {budget_stop_reason}", flush=True)
+                break
+            launched_trials += 1
+            _exec(item)
+    else:
+        launched_trials = len(work_items)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as ex:
+            futs = [ex.submit(_exec, it) for it in work_items]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
 
     save_checkpoint()
-    return 0
+    return BUDGET_STOP_EXIT_CODE if budget_stopped else 0
 
 
 if __name__ == "__main__":
