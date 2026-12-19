@@ -234,7 +234,8 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 				for _, sym := range rc.ChangedSymbols {
 					if sym.QualifiedName != "" {
 						changedSyms = append(changedSyms, sym.QualifiedName)
-					} else if sym.Name != "" {
+					}
+					if sym.Name != "" && sym.Name != sym.QualifiedName {
 						changedSyms = append(changedSyms, sym.Name)
 					}
 				}
@@ -245,7 +246,8 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 						}
 						if hit.CallerQualifiedName != "" {
 							callerSyms = append(callerSyms, hit.CallerQualifiedName)
-						} else if hit.CallerName != "" {
+						}
+						if hit.CallerName != "" && hit.CallerName != hit.CallerQualifiedName {
 							callerSyms = append(callerSyms, hit.CallerName)
 						}
 					}
