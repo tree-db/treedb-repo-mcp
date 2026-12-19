@@ -1460,7 +1460,35 @@ func classifyFleetEdge(
 	} else if !isMethod {
 		return fleetEdgeNoMatch
 	} else if recvType != "" && prefix == recvType {
-		if _, hasLocal := cf.localTypes[recvType]; !hasLocal {
+		pkg := loadGoConsumerPkg(ctx, consumerRoot, edge.Path, cf, consumerFiles, consumerPkgs)
+		localTypes := cf.localTypes
+		if pkg != nil {
+			localTypes = pkg.localTypes
+		}
+		if enclosing := findEnclosingGoFunc(cf, edge); enclosing != nil && enclosing.Recv != nil && len(enclosing.Recv.List) > 0 {
+			fld := enclosing.Recv.List[0]
+			if len(fld.Names) > 0 && fld.Names[0] != nil && unwrapGoTypeIdent(fld.Type) == recvType {
+				// goCallTarget normalizes calls on the enclosing method receiver to recvType.Method.
+				switch resolveGoReceiverOriginWithPkg(cf, pkg, prov, relDir, sym, edge, fld.Names[0].Name, localNames, hasDotImport, recvType) {
+				case receiverOriginProvider:
+					return fleetEdgeVerified
+				case receiverOriginOther:
+					return fleetEdgeNoMatch
+				default:
+					return fleetEdgeUnresolvedReceiver
+				}
+			}
+		}
+		switch resolveGoReceiverOriginWithPkg(cf, pkg, prov, relDir, sym, edge, prefix, localNames, hasDotImport, recvType) {
+		case receiverOriginProvider:
+			return fleetEdgeVerified
+		case receiverOriginOther:
+			return fleetEdgeNoMatch
+		}
+		if _, hasLocal := localTypes[recvType]; hasLocal || pkg == nil || pkg.truncated {
+			return fleetEdgeUnresolvedReceiver
+		}
+		if hasDotImport {
 			return fleetEdgeVerified
 		}
 		return fleetEdgeUnresolvedReceiver
@@ -1812,9 +1840,7 @@ func resolveGoCallTargetWithPkg(
 		fld := enclosing.Recv.List[0]
 		if len(fld.Names) > 0 && fld.Names[0] != nil {
 			recvIdent = fld.Names[0].Name
-			if o := evalType(fld.Type); o != receiverOriginUnknown {
-				bindings[recvIdent] = o
-			}
+			bindings[recvIdent] = evalType(fld.Type)
 		}
 		if rt := unwrapGoTypeIdent(fld.Type); rt != "" && hasStruct(rt) {
 			recvStructName = rt
@@ -1827,9 +1853,6 @@ func resolveGoCallTargetWithPkg(
 		}
 		for _, fld := range fl.List {
 			o := evalType(fld.Type)
-			if o == receiverOriginUnknown {
-				continue
-			}
 			for _, id := range fld.Names {
 				if id != nil && id.Name != "" && id.Name != "_" {
 					bindings[id.Name] = o
@@ -1839,22 +1862,32 @@ func resolveGoCallTargetWithPkg(
 	}
 	recordFields(enclosing.Type.Params)
 
-	recordAssign := func(lhs, rhs []ast.Expr) {
+	recordAssign := func(tok token.Token, lhs, rhs []ast.Expr) {
+		isDefine := tok == token.DEFINE
 		if len(lhs) == len(rhs) {
 			for i, l := range lhs {
 				id, ok := l.(*ast.Ident)
 				if !ok || id == nil || id.Name == "" || id.Name == "_" {
 					continue
 				}
-				if o := evalExpr(rhs[i], recvIdent, recvStructName); o != receiverOriginUnknown {
+				o := evalExpr(rhs[i], recvIdent, recvStructName)
+				if isDefine || o != receiverOriginUnknown {
 					bindings[id.Name] = o
 				}
 			}
 			return
 		}
 		if len(rhs) == 1 && len(lhs) > 0 {
-			if id, ok := lhs[0].(*ast.Ident); ok && id != nil && id.Name != "" && id.Name != "_" {
-				if o := evalExpr(rhs[0], recvIdent, recvStructName); o != receiverOriginUnknown {
+			for i, l := range lhs {
+				id, ok := l.(*ast.Ident)
+				if !ok || id == nil || id.Name == "" || id.Name == "_" {
+					continue
+				}
+				o := receiverOriginUnknown
+				if i == 0 {
+					o = evalExpr(rhs[0], recvIdent, recvStructName)
+				}
+				if isDefine || o != receiverOriginUnknown {
 					bindings[id.Name] = o
 				}
 			}
@@ -1883,7 +1916,7 @@ func resolveGoCallTargetWithPkg(
 			}
 			return false
 		case *ast.AssignStmt:
-			recordAssign(s.Lhs, s.Rhs)
+			recordAssign(s.Tok, s.Lhs, s.Rhs)
 		case *ast.DeclStmt:
 			gd, ok := s.Decl.(*ast.GenDecl)
 			if !ok || gd.Tok != token.VAR {
@@ -1909,9 +1942,7 @@ func resolveGoCallTargetWithPkg(
 							o = evalExpr(vs.Values[0], recvIdent, recvStructName)
 						}
 					}
-					if o != receiverOriginUnknown {
-						bindings[id.Name] = o
-					}
+					bindings[id.Name] = o
 				}
 			}
 		}

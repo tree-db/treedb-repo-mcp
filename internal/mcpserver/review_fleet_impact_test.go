@@ -1425,3 +1425,223 @@ func (w *SiblingOverrideWrapper) Close() error { return nil }
 		}
 	}
 }
+
+func TestFleetImpactShadowedBindingsAndSiblingLocalClient(t *testing.T) {
+	tmp := t.TempDir()
+
+	repoProvider := filepath.Join(tmp, "provider")
+	if err := os.MkdirAll(repoProvider, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, repoProvider, "init", "-b", "main")
+	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/provider\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "api.go", `package provider
+
+type Client struct{}
+
+func NewClient() *Client { return &Client{} }
+
+func (c *Client) Close() error { return nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "base")
+	baseSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	fleetWriteFile(t, repoProvider, "api.go", `package provider
+
+import "context"
+
+type Client struct{}
+
+func NewClient() *Client { return &Client{} }
+
+func (c *Client) Close(ctx context.Context) error { return nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "change Close signature")
+	headSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	repoConsumer := filepath.Join(tmp, "consumer")
+	if err := os.MkdirAll(repoConsumer, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetWriteFile(t, repoConsumer, "go.mod", "module example.com/consumer\n\ngo 1.24\n")
+
+	// (a) Inner declarations shadowing outer *Local bindings with unknown-origin values.
+	fleetWriteFile(t, repoConsumer, "pkgshadowdecl/shadow.go", `package pkgshadowdecl
+
+import (
+	"example.com/factory"
+	"example.com/provider"
+)
+
+var _ *provider.Client
+
+type Local struct{}
+
+func (l *Local) Close() error { return nil }
+
+func UseShortDeclShadow(c *Local) error {
+	{
+		c := factory.NewClient()
+		return c.Close()
+	}
+}
+
+func UseShortDeclMultiShadow(c *Local) error {
+	{
+		c, err := factory.NewClient()
+		_ = err
+		return c.Close()
+	}
+}
+
+func UseVarDeclShadow(c *Local) error {
+	{
+		var c = factory.NewClient()
+		return c.Close()
+	}
+}
+
+func UseClosureParamShadow(c *Local) error {
+	fn := func(c interface{ Close() error }) error {
+		return c.Close()
+	}
+	return fn(nil)
+}
+
+func UseUnshadowedLocal(c *Local) error {
+	return c.Close()
+}
+
+func UsePlainAssignLocal(c *Local) error {
+	c = factory.NewClient()
+	return c.Close()
+}
+
+func UsePlainAssignProvider(c *provider.Client) error {
+	c = factory.NewClient()
+	return c.Close()
+}
+`)
+
+	// (b) Sibling-file local type named Client must not be treated as provider.Client.
+	fleetWriteFile(t, repoConsumer, "pkglocalclient/types.go", `package pkglocalclient
+
+type Client struct{}
+`)
+	fleetWriteFile(t, repoConsumer, "pkglocalclient/use.go", `package pkglocalclient
+
+import "example.com/provider"
+
+var _ *provider.Client
+
+func (c *Client) Close() error { return nil }
+
+func (c *Client) Use() error {
+	return c.Close()
+}
+
+func UseProviderParam(c *provider.Client) error {
+	return c.Close()
+}
+`)
+
+	// (c) Sibling-file embedded wrapper named Client without local override still verifies.
+	fleetWriteFile(t, repoConsumer, "pkglocalembed/types.go", `package pkglocalembed
+
+import "example.com/provider"
+
+type Client struct {
+	*provider.Client
+}
+`)
+	fleetWriteFile(t, repoConsumer, "pkglocalembed/use.go", `package pkglocalembed
+
+import "example.com/provider"
+
+var _ *provider.Client
+
+func (c *Client) Use() error {
+	return c.Close()
+}
+`)
+
+	stProvider := fleetOpenAndSync(t, repoProvider)
+	stConsumer := fleetOpenAndSync(t, repoConsumer)
+
+	multiSrv, err := NewMulti([]RepoTarget{
+		{Name: "snissn/provider", Store: stProvider},
+		{Name: "snissn/consumer", Store: stConsumer},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+
+	txt, isErr := callToolJSON(t, multiSrv, "review_context", map[string]any{
+		"repo":     "snissn/provider",
+		"base_ref": baseSHA,
+		"ref":      headSHA,
+	})
+	if isErr {
+		t.Fatalf("review_context failed: %s", txt)
+	}
+
+	var got struct {
+		FleetImpact *FleetImpactSummary `json:"fleet_impact"`
+	}
+	if err := json.Unmarshal([]byte(txt), &got); err != nil {
+		t.Fatalf("unmarshal: %v\nraw=%s", err, txt)
+	}
+	if got.FleetImpact == nil {
+		t.Fatalf("expected fleet_impact, got: %s", txt)
+	}
+
+	byCaller := make(map[string]FleetCallerHit, len(got.FleetImpact.Hits))
+	for _, h := range got.FleetImpact.Hits {
+		byCaller[h.Path+":"+h.CallerName] = h
+	}
+
+	// Shadowed unknown-origin declarations must be retained as unresolved_receiver=true.
+	for _, unresolved := range []string{
+		"pkgshadowdecl/shadow.go:UseShortDeclShadow",
+		"pkgshadowdecl/shadow.go:UseShortDeclMultiShadow",
+		"pkgshadowdecl/shadow.go:UseVarDeclShadow",
+		"pkgshadowdecl/shadow.go:UseClosureParamShadow",
+	} {
+		h, ok := byCaller[unresolved]
+		if !ok {
+			t.Fatalf("missing expected unresolved caller %s; got hits=%+v", unresolved, got.FleetImpact.Hits)
+		}
+		if !h.UnresolvedReceiver {
+			t.Fatalf("expected %s to have unresolved_receiver=true, got %+v", unresolved, h)
+		}
+	}
+
+	// Verified callers: plain assign to *provider.Client, provider param beside sibling local Client,
+	// and sibling embedded wrapper named Client without override.
+	for _, verified := range []string{
+		"pkgshadowdecl/shadow.go:UsePlainAssignProvider",
+		"pkglocalclient/use.go:UseProviderParam",
+		"pkglocalembed/use.go:Use",
+	} {
+		h, ok := byCaller[verified]
+		if !ok {
+			t.Fatalf("missing expected verified caller %s; got hits=%+v", verified, got.FleetImpact.Hits)
+		}
+		if h.UnresolvedReceiver {
+			t.Fatalf("expected %s to be verified (unresolved_receiver=false), got %+v", verified, h)
+		}
+	}
+
+	// Rejected callers: unshadowed/plain-assigned *Local and sibling-file unrelated Client.Close.
+	for _, forbidden := range []string{
+		"pkgshadowdecl/shadow.go:UseUnshadowedLocal",
+		"pkgshadowdecl/shadow.go:UsePlainAssignLocal",
+		"pkglocalclient/use.go:Use",
+	} {
+		if h, ok := byCaller[forbidden]; ok {
+			t.Fatalf("unexpected caller %s leaked into fleet_impact hits: %+v", forbidden, h)
+		}
+	}
+}
