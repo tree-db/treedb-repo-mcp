@@ -306,6 +306,66 @@ func (m *Manager) runStaticAnalysis(
 	return results
 }
 
+func changedFileLinesFromDiff(diffText string, hunks map[string][]DiffHunk) []ChangedFileLines {
+	counts := make(map[string]int, len(hunks))
+	var curFile string
+	inHunk := false
+	for _, line := range strings.Split(diffText, "\n") {
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			curFile = ""
+			inHunk = false
+		case strings.HasPrefix(line, "+++ "):
+			p := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
+			if p == "/dev/null" {
+				// Keep curFile if set from "--- a/..." for deleted files.
+			} else if after, ok := strings.CutPrefix(p, "b/"); ok {
+				curFile = after
+			}
+			inHunk = false
+		case strings.HasPrefix(line, "--- "):
+			p := strings.TrimSpace(strings.TrimPrefix(line, "--- "))
+			if p != "/dev/null" && curFile == "" {
+				if after, ok := strings.CutPrefix(p, "a/"); ok {
+					curFile = after
+				}
+			}
+			inHunk = false
+		case strings.HasPrefix(line, "@@ "):
+			inHunk = curFile != ""
+		case inHunk && (strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-")):
+			counts[curFile]++
+		}
+	}
+	for p, hs := range hunks {
+		if counts[p] > 0 {
+			continue
+		}
+		total := 0
+		for _, h := range hs {
+			if h.NewCount > 0 {
+				total += h.NewCount
+			} else if h.OldCount > 0 {
+				total += h.OldCount
+			}
+		}
+		if total > 0 {
+			counts[p] = total
+		}
+	}
+	if len(counts) == 0 {
+		return nil
+	}
+	out := make([]ChangedFileLines, 0, len(counts))
+	for p, n := range counts {
+		if n > 0 {
+			out = append(out, ChangedFileLines{Path: p, ChangedLines: n})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}
+
 func collectChangedFilesFromDiff(ctx context.Context, repoDir, baseSHA, headSHA string, hunks map[string][]DiffHunk) []string {
 	seen := make(map[string]struct{}, len(hunks))
 	if out, err := runGitCommand(ctx, repoDir, "diff", "--name-only", "--merge-base", baseSHA, headSHA, "--"); err == nil {
@@ -865,6 +925,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	}
 
 	pkgGraphDiff := computeGoPackageGraphDiff(ctx, repoDir, reviewBase, headNorm, hunks)
+	primaryLang := DetectPrimaryPRLanguage(changedFileLinesFromDiff(diffText, hunks))
 
 	postRes, err := m.poster.PostReview(ctx, PostRequest{
 		Repo:             normRepo,
@@ -880,6 +941,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		DiffHunks:        hunks,
 		ReportV2:         reportV2,
 		PackageGraphDiff: pkgGraphDiff,
+		PrimaryLanguage:  primaryLang,
 	})
 	if err != nil {
 		return handleStepErr(err, out, filtered, postRes.ReportMarkdown)
