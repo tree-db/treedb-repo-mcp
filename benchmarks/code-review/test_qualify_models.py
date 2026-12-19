@@ -1128,6 +1128,108 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         matched_real, _ = qm._match_goldens_for_trial(task_462["golden_comments"], real_findings)
         self.assertEqual(matched_real, {0})
 
+    def test_pass1_requires_both_layer_and_claim_coverage_for_qualified(self) -> None:
+        manifest = self._build_manifest_for_scoring()
+        base = {
+            "task": manifest["tasks"][0],
+            "arm": "arm6_layered_ci_complement",
+            "model": "model-p1",
+            "reasoning_effort": "medium",
+            "ok": True,
+            "wall_seconds": 5.0,
+            "total_tokens": 5000,
+            "input_tokens": 4000,
+            "output_tokens": 1000,
+            "findings": [],
+        }
+
+        # Layers present, claim telemetry omitted -> claim_coverage is None -> BORDERLINE, not QUALIFIED.
+        only_layers = {**base, "pass1": {"valid_json": True, "change_layers": ["layer_a"]}}
+        rep_layers = qm.score_qualification_trials([only_layers], manifest=manifest)
+        p1_layers = rep_layers["scorecard"][0]["pass1"]
+        self.assertEqual(p1_layers["layer_coverage"], 1.0)
+        self.assertIsNone(p1_layers["claim_coverage"])
+        self.assertEqual(p1_layers["status"], "BORDERLINE")
+        self.assertIn("missing pass1 claim telemetry", p1_layers["notes"])
+
+        # Claims present, layer telemetry omitted -> layer_coverage is None -> BORDERLINE, not QUALIFIED.
+        only_claims = {
+            **base,
+            "pass1": {"valid_json": True, "claim_ledger": ["claim_a"], "claims_total": 1, "claims_covered": 1},
+        }
+        rep_claims = qm.score_qualification_trials([only_claims], manifest=manifest)
+        p1_claims = rep_claims["scorecard"][0]["pass1"]
+        self.assertIsNone(p1_claims["layer_coverage"])
+        self.assertEqual(p1_claims["claim_coverage"], 1.0)
+        self.assertEqual(p1_claims["status"], "BORDERLINE")
+        self.assertIn("missing pass1 layer telemetry", p1_claims["notes"])
+
+    def test_layered_schema_includes_defender_counts_consumed_by_scorer(self) -> None:
+        required_keys = (
+            "false_positive_drafts",
+            "false_positive_kept",
+            "true_positive_drafts",
+            "true_positive_kept",
+        )
+        for key in required_keys:
+            self.assertIn(f'"{key}"', rre.LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS)
+
+        # Ensure the example JSON object inside LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS parses cleanly
+        # and supplies the exact Defender fields consumed by score_qualification_trials().
+        start = rre.LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS.index("{")
+        end = rre.LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS.rindex("}") + 1
+        example = json.loads(rre.LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS[start:end])
+        for key in required_keys:
+            self.assertIn(key, example["pass3"])
+            self.assertIsInstance(example["pass3"][key], int)
+
+    def test_missing_pass1_telemetry_reduces_coverage_and_failed_clean_controls_excluded(self) -> None:
+        manifest = self._build_manifest_for_scoring()
+        trials = [
+            {
+                "task": manifest["tasks"][0],
+                "arm": "arm6_layered_ci_complement",
+                "model": "model-gap",
+                "reasoning_effort": "medium",
+                "ok": True,
+                "wall_seconds": 6.0,
+                "total_tokens": 6000,
+                "findings": [],
+                "pass1": {
+                    "valid_json": True,
+                    "change_layers": ["layer_a"],
+                    "claim_ledger": ["claim_a"],
+                    "claims_total": 1,
+                    "claims_covered": 1,
+                },
+            },
+            {
+                # Second trial omits pass1 telemetry entirely -> dilutes coverage to 0.5.
+                # Also a clean control that failed (ok=False) -> must NOT count as clean-PR evidence.
+                "task": manifest["tasks"][1],
+                "arm": "arm6_layered_ci_complement",
+                "model": "model-gap",
+                "reasoning_effort": "medium",
+                "ok": False,
+                "error": "timeout",
+                "wall_seconds": 30.0,
+                "total_tokens": 0,
+                "findings": [],
+                "pass3": {"defender_skipped": True, "draft_findings": 0},
+            },
+        ]
+        rep = qm.score_qualification_trials(trials, manifest=manifest)
+        row = rep["scorecard"][0]
+        self.assertAlmostEqual(row["pass1"]["layer_coverage"], 0.5)
+        self.assertAlmostEqual(row["pass1"]["claim_coverage"], 0.5)
+        self.assertNotEqual(row["pass1"]["status"], "QUALIFIED")
+        self.assertEqual(row["pass3"]["clean_pr_total"], 0)
+        self.assertEqual(row["pass3"]["clean_pr_failed_count"], 1)
+        self.assertIsNone(row["pass3"]["clean_pr_fp_rate"])
+        self.assertIsNone(row["pass3"]["clean_pr_zero_cost_skip_rate"])
+        self.assertEqual(rep["budget_summary"]["clean_prs_evaluated"], 0)
+        self.assertEqual(rep["budget_summary"]["clean_prs_defender_skipped"], 0)
+
     def test_cli_dry_run_on_checked_in_qualify_n8(self) -> None:
         buf = io.StringIO()
         with redirect_stdout(buf):

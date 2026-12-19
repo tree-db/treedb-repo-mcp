@@ -247,9 +247,14 @@ def _classify_pass1(
     thresholds: dict[str, float],
 ) -> tuple[str, list[str]]:
     notes: list[str] = []
-    has_p1_telemetry = layer_coverage is not None or claim_coverage is not None
-    if not has_p1_telemetry:
+    has_layer = layer_coverage is not None
+    has_claim = claim_coverage is not None
+    if not has_layer and not has_claim:
         notes.append("missing pass1 layer/claim telemetry")
+    elif not has_layer:
+        notes.append("missing pass1 layer telemetry")
+    elif not has_claim:
+        notes.append("missing pass1 claim telemetry")
 
     if valid_json_rate < thresholds["borderline_valid_json_rate"]:
         notes.append("valid_json_rate below borderline floor")
@@ -262,10 +267,11 @@ def _classify_pass1(
         return STATUS_NOT_QUALIFIED, notes
 
     if (
-        has_p1_telemetry
+        has_layer
+        and has_claim
         and valid_json_rate >= thresholds["qualified_valid_json_rate"]
-        and (layer_coverage is None or layer_coverage >= thresholds["qualified_layer_coverage"])
-        and (claim_coverage is None or claim_coverage >= thresholds["qualified_claim_coverage"])
+        and layer_coverage >= thresholds["qualified_layer_coverage"]
+        and claim_coverage >= thresholds["qualified_claim_coverage"]
         and mean_tokens <= thresholds["qualified_mean_tokens"]
     ):
         return STATUS_QUALIFIED, notes
