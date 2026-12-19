@@ -102,6 +102,7 @@ func fleetOpenAndSync(t *testing.T, repoDir string) *store.Store {
 }
 
 func TestHandleReviewContext_FleetImpactCrossRepo(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	// Repo A: exported public API FormatQuote changes signature; unexported helperScale changes body.
@@ -302,6 +303,7 @@ func helperScale(n int) int {
 }
 
 func TestHandleReviewContext_FleetImpactCapsAndPriority(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	// Verify symbol selection prioritizes removed & signature_changed, ignores non-public, deduplicates, and caps at 10.
 	var changed []search.ChangedSymbolDelta
 	for i := 0; i < 6; i++ {
@@ -373,6 +375,7 @@ func TestHandleReviewContext_FleetImpactCapsAndPriority(t *testing.T) {
 }
 
 func TestHandleReviewContext_FleetImpactMethodReceivers(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	// Provider repo exports (*Client).Close and changes its signature.
@@ -579,6 +582,7 @@ func UseWrongModule(client *provider.Client) error {
 }
 
 func TestHandleReviewContext_FleetImpactCrossFileAndDotImport(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -774,6 +778,7 @@ func (s *UnrelatedService) Stop() error {
 }
 
 func TestFleetImpactTypeAliasesAndExprReceivers(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -972,6 +977,7 @@ func CloseUnrelatedExpr() error {
 }
 
 func TestFleetImpactEmbeddedWrappersAndImportShadowing(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -1201,6 +1207,7 @@ func UseDefaultImportShadowParam(provider *Local) error {
 }
 
 func TestFleetImpactFactoryReturnAndEmbeddedOverride(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -1437,6 +1444,7 @@ func (w *SiblingOverrideWrapper) Close() error { return nil }
 }
 
 func TestFleetImpactShadowedBindingsAndSiblingLocalClient(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -1657,6 +1665,7 @@ func (c *Client) Use() error {
 }
 
 func TestFleetImpactPkgFuncRangeAndImportedInterface(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	// Provider exports both package-level func Close() and method func (*Client) Close().
@@ -1883,6 +1892,7 @@ func fleetLineOf(t *testing.T, src, substr string) int {
 }
 
 func TestFleetImpactSwitchAndSelectClauseIsolation(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	// Provider repo: (*Client).Close changes signature.
@@ -2236,6 +2246,7 @@ func UseWrongNestedSub(n int) int {
 }
 
 func TestFleetImpactReassignInvalidatesStaleOrigin(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -2425,6 +2436,7 @@ func UsePkgCloserReassignFactory() error {
 }
 
 func TestFleetImpact_CompletedBlockWritesAndParallelAssignSwap(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -2655,6 +2667,7 @@ func UseCloserSwapLocalToC() error {
 }
 
 func TestFleetImpact_DefinedInterfaceReceiverOriginUnresolved(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	repoProvider := filepath.Join(tmp, "provider")
@@ -3102,6 +3115,7 @@ func TestFleetImpactProviderPackageClauseBoundedAndDeadline(t *testing.T) {
 }
 
 func TestFleetImpact_DeclaredPkgOverridesImportBasename(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	consumerRootDir := filepath.Join(tmp, "consumer")
@@ -3192,6 +3206,7 @@ func CallProvider() {
 }
 
 func TestFleetImpact_AssignRhsCallUsesPreAssignBindings(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	tmp := t.TempDir()
 
 	consumerRootDir := filepath.Join(tmp, "consumer")
@@ -3384,6 +3399,7 @@ func TestFleetImpactDirtyGoModUsesVerifiedCommit(t *testing.T) {
 }
 
 func TestFleetImpact_GoTypesForPostVarInitAndDotImport(t *testing.T) {
+	setFleetImpactTimeoutForTest(t, 5*time.Second)
 	t.Run("ForPostAndVarInit", func(t *testing.T) {
 		tmp := t.TempDir()
 		consumerRootDir := filepath.Join(tmp, "consumer")
@@ -3540,6 +3556,14 @@ func UseForBodyLaterAssign(p *provider.Client) {
 		c = p
 	}
 }
+
+func UseCallInForPostWithPrevPostWrite(p *provider.Client, flag bool) {
+	var c io.Closer = &Local{}
+	var err error
+	for ; flag; err, c = c.Close(), p {
+		_ = err
+	}
+}
 `
 		fleetWriteFile(t, consumerRootDir, "use.go", src)
 		consumerRoot, err := os.OpenRoot(consumerRootDir)
@@ -3586,6 +3610,7 @@ func UseForBodyLaterAssign(p *provider.Client) {
 			{"UseVarInitSideEffectReassign", "_ = c.Close()", fleetEdgeUnresolvedReceiver},
 			{"UseForCondSideEffectReassign", "_ = c.Close()", fleetEdgeUnresolvedReceiver},
 			{"UseForBodyLaterAssign", "_ = c.Close()", fleetEdgeUnresolvedReceiver},
+			{"UseCallInForPostWithPrevPostWrite", "err, c = c.Close(), p", fleetEdgeUnresolvedReceiver},
 		}
 
 		lines := strings.Split(src, "\n")

@@ -3466,6 +3466,7 @@ func resolveGoCallTargetWithPkg(
 			}
 			if s.Post != nil && nodeHasTargetCall(s.Post) {
 				invalidateOuterWrites(s.Body, make(map[string]bool))
+				invalidateOuterWrites(s.Post, make(map[string]bool))
 				ast.Inspect(s.Post, walkNode)
 				return false
 			}
