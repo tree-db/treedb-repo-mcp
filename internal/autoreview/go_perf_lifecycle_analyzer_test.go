@@ -934,7 +934,7 @@ func CapReassignedConstSafe(n int) []byte {
 	return make([]byte, n)
 }
 
-func CapNonEnlargingSubSafe(n int) []byte {
+func CapSubInvalidatesCapWarns(n int) []byte {
 	if n > 1024 {
 		return nil
 	}
@@ -958,7 +958,7 @@ func CapNonEnlargingShrSafe(n int) []byte {
 	return make([]byte, n)
 }
 
-func CapNonEnlargingCompoundSafe(n int) []byte {
+func CapSubCompoundInvalidatesCapWarns(n int) []byte {
 	if n > 1024 {
 		return nil
 	}
@@ -1118,11 +1118,11 @@ func NamedReturnExplicitNilLeaks(bad bool) (f *os.File, err error) {
 	expectRule("CapEnlargedAdd", "CapEnlargedShlAssign", "unbounded-alloc-from-input", 1)
 	expectRule("CapEnlargedShlAssign", "CapEnlargedInBranch", "unbounded-alloc-from-input", 1)
 	expectRule("CapEnlargedInBranch", "CapReassignedConstSafe", "unbounded-alloc-from-input", 1)
-	expectNone("CapReassignedConstSafe", "CapNonEnlargingSubSafe")
-	expectNone("CapNonEnlargingSubSafe", "CapNonEnlargingDivSafe")
+	expectNone("CapReassignedConstSafe", "CapSubInvalidatesCapWarns")
+	expectRule("CapSubInvalidatesCapWarns", "CapNonEnlargingDivSafe", "unbounded-alloc-from-input", 1)
 	expectNone("CapNonEnlargingDivSafe", "CapNonEnlargingShrSafe")
-	expectNone("CapNonEnlargingShrSafe", "CapNonEnlargingCompoundSafe")
-	expectNone("CapNonEnlargingCompoundSafe", "CapReassignedMinSafe")
+	expectNone("CapNonEnlargingShrSafe", "CapSubCompoundInvalidatesCapWarns")
+	expectRule("CapSubCompoundInvalidatesCapWarns", "CapReassignedMinSafe", "unbounded-alloc-from-input", 1)
 	expectNone("CapReassignedMinSafe", "SelectDefaultUnlockSafe")
 
 	// 3. Select clause state propagation.
@@ -2700,7 +2700,7 @@ func CappedMinMulInMakeWarns(n int) []byte {
 	return make([]byte, min(n, 512)*1000000000)
 }
 
-func CappedSubInMakeSafe(n int) []byte {
+func CappedSubInMakeWarns(n int) []byte {
 	if n > 1024 {
 		return nil
 	}
@@ -2942,8 +2942,8 @@ func DeferredClosureVarInitCloseNoLeak() error {
 	expectRule("CappedMulInMakeWarns", "CappedAddInMakeWarns", "unbounded-alloc-from-input", 1)
 	expectRule("CappedAddInMakeWarns", "CappedShiftInMakeWarns", "unbounded-alloc-from-input", 1)
 	expectRule("CappedShiftInMakeWarns", "CappedMinMulInMakeWarns", "unbounded-alloc-from-input", 1)
-	expectRule("CappedMinMulInMakeWarns", "CappedSubInMakeSafe", "unbounded-alloc-from-input", 1)
-	expectNone("CappedSubInMakeSafe", "CappedDivInMakeSafe")
+	expectRule("CappedMinMulInMakeWarns", "CappedSubInMakeWarns", "unbounded-alloc-from-input", 1)
+	expectRule("CappedSubInMakeWarns", "CappedDivInMakeSafe", "unbounded-alloc-from-input", 1)
 	expectNone("CappedDivInMakeSafe", "CappedShrInMakeSafe")
 	expectNone("CappedShrInMakeSafe", "CappedMulThenMinSafe")
 	expectNone("CappedMulThenMinSafe", "CappedMulAssignedThenMakeWarns")
@@ -4295,5 +4295,199 @@ func ReuseCappedParamSafe(n int) {
 		expectNone("ReuseDeferredClosureParamSafe", "InnerBlockShadowParamStillLeaks")
 		expectRule("InnerBlockShadowParamStillLeaks", "ReuseCappedParamSafe", "resource-leak-early-return", 1)
 		expectNone("ReuseCappedParamSafe", "")
+	})
+}
+
+func TestGoPerfLifecycleAnalyzer_CodexRound13Findings(t *testing.T) {
+	runFixture := func(t *testing.T, rel, src string) (
+		expectRule func(funcName, nextFuncName, rule string, wantCount int),
+		expectNone func(funcName, nextFuncName string),
+	) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(src), 0o600); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		spans := collectChangedFuncSpans(dir, []string{rel}, nil, true)
+		diags := analyzeGoResourceLifecycle(spans, nil)
+
+		lineOf := func(substr string) int {
+			t.Helper()
+			for i, ln := range strings.Split(src, "\n") {
+				if strings.Contains(ln, substr) {
+					return i + 1
+				}
+			}
+			t.Fatalf("substring %q not found in fixture", substr)
+			return 0
+		}
+
+		diagsInFunc := func(funcName, nextFuncName string) []StaticDiagnostic {
+			start := lineOf("func " + funcName)
+			end := 1 << 30
+			if nextFuncName != "" {
+				end = lineOf("func " + nextFuncName)
+			}
+			var out []StaticDiagnostic
+			for _, d := range diags {
+				if d.Line >= start && d.Line < end {
+					out = append(out, d)
+				}
+			}
+			return out
+		}
+
+		expectRule = func(funcName, nextFuncName, rule string, wantCount int) {
+			t.Helper()
+			got := diagsInFunc(funcName, nextFuncName)
+			count := 0
+			for _, d := range got {
+				if d.Rule == rule {
+					count++
+				}
+			}
+			if count != wantCount || len(got) != wantCount {
+				t.Errorf("%s: want %d %q diagnostic(s) and 0 others, got: %+v", funcName, wantCount, rule, got)
+			}
+		}
+
+		expectNone = func(funcName, nextFuncName string) {
+			t.Helper()
+			if got := diagsInFunc(funcName, nextFuncName); len(got) != 0 {
+				t.Errorf("%s: expected 0 diagnostics, got: %+v", funcName, got)
+			}
+		}
+
+		return expectRule, expectNone
+	}
+
+	t.Run("SubtractionUnderflowInvalidatesCap", func(t *testing.T) {
+		src := `package p
+
+func SubAssignUint32UnderflowWarns(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	n -= 1
+	return make([]byte, n)
+}
+
+func SubExprUint32UnderflowWarns(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, n-1)
+}
+
+func SubReassignUint32UnderflowWarns(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	n = n - 1
+	return make([]byte, n)
+}
+
+func SubThenDivUint32Warns(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	n -= 1
+	n /= 2
+	return make([]byte, n)
+}
+
+func SubThenMinClampedSafe(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	return make([]byte, min(n-1, 1024))
+}
+
+func DivAndShrStillPreservedSafe(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	n /= 2
+	n >>= 1
+	return make([]byte, n)
+}
+`
+		expectRule, expectNone := runFixture(t, "round13_sub_underflow.go", src)
+		expectRule("SubAssignUint32UnderflowWarns", "SubExprUint32UnderflowWarns", "unbounded-alloc-from-input", 1)
+		expectRule("SubExprUint32UnderflowWarns", "SubReassignUint32UnderflowWarns", "unbounded-alloc-from-input", 1)
+		expectRule("SubReassignUint32UnderflowWarns", "SubThenDivUint32Warns", "unbounded-alloc-from-input", 1)
+		expectRule("SubThenDivUint32Warns", "SubThenMinClampedSafe", "unbounded-alloc-from-input", 1)
+		expectNone("SubThenMinClampedSafe", "DivAndShrStillPreservedSafe")
+		expectNone("DivAndShrStillPreservedSafe", "")
+	})
+
+	t.Run("NestedReleaseInReturn", func(t *testing.T) {
+		src := `package p
+
+import (
+	"errors"
+	"fmt"
+	"os"
+)
+
+func ReturnErrorsJoinCloseSafe() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Close())
+}
+
+func ReturnFmtErrorfCloseSafe() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("close: %w", f.Close())
+}
+
+func ReturnMultiResultCloseSafe() (int, error) {
+	f, err := os.Open("x")
+	if err != nil {
+		return 0, err
+	}
+	return 0, errors.Join(f.Close())
+}
+
+func ReturnSyncIIFENestedCloseSafe() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	return func() error {
+		return errors.Join(f.Close())
+	}()
+}
+
+func ReturnClosureWrappingCloseStillLeaks() func() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return nil
+	}
+	return func() error {
+		return f.Close()
+	}
+}
+
+func ReturnShortCircuitCloseStillLeaks(ok bool) bool {
+	f, err := os.Open("x")
+	if err != nil {
+		return false
+	}
+	return ok && f.Close() == nil
+}
+`
+		expectRule, expectNone := runFixture(t, "round13_return_nested_release.go", src)
+		expectNone("ReturnErrorsJoinCloseSafe", "ReturnFmtErrorfCloseSafe")
+		expectNone("ReturnFmtErrorfCloseSafe", "ReturnMultiResultCloseSafe")
+		expectNone("ReturnMultiResultCloseSafe", "ReturnSyncIIFENestedCloseSafe")
+		expectNone("ReturnSyncIIFENestedCloseSafe", "ReturnClosureWrappingCloseStillLeaks")
+		expectRule("ReturnClosureWrappingCloseStillLeaks", "ReturnShortCircuitCloseStillLeaks", "resource-leak-early-return", 1)
+		expectRule("ReturnShortCircuitCloseStillLeaks", "", "resource-leak-early-return", 1)
 	})
 }

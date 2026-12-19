@@ -1452,20 +1452,20 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 		case *ast.ReturnStmt:
 			if lc.quiet {
 				lc.quietSawReturn = true
-				for k, acq := range curHeld {
-					if lc.returnExprsReleaseAcquire(s.Results, acq) {
-						continue
-					}
+				for _, retExpr := range s.Results {
+					lc.releaseFromExpr(retExpr, curHeld, curLocked)
+				}
+				for k := range curHeld {
 					lc.quietStillHeld[k] = true
 				}
 				return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 			}
 			lc.checkExprsInStmt(s, curHeld, curLocked, curCapped)
+			for _, retExpr := range s.Results {
+				lc.releaseFromExpr(retExpr, curHeld, curLocked)
+			}
 			for _, acq := range sortedAcquires(curHeld) {
 				if lc.syncIIFE && !isLocalBindingKey(acq.heldKey(), lc.syncOrigNextBindingID) {
-					continue
-				}
-				if lc.returnExprsReleaseAcquire(s.Results, acq) {
 					continue
 				}
 				if acq.varName != "" && lc.returnExprsTransferResource(s.Results, acq) {
@@ -2645,20 +2645,6 @@ func unwrapParens(expr ast.Expr) ast.Expr {
 	}
 }
 
-func (lc *lifecycleChecker) returnExprsReleaseAcquire(results []ast.Expr, acq *resourceAcquire) bool {
-	if acq == nil {
-		return false
-	}
-	targetKey := acq.heldKey()
-	for _, expr := range results {
-		if key, kind, ok := lc.matchReleaseCall(asCallExpr(unwrapParens(expr))); ok &&
-			key == targetKey && kind == acq.releaseKind {
-			return true
-		}
-	}
-	return false
-}
-
 func (lc *lifecycleChecker) returnExprsTransferResource(results []ast.Expr, acq *resourceAcquire) bool {
 	if acq == nil || acq.varName == "" {
 		return false
@@ -2931,10 +2917,11 @@ func (lc *lifecycleChecker) recordAssignTaints(as *ast.AssignStmt, capped map[st
 		}
 		rhs := as.Rhs[i]
 		// Compound assignments (e.g. n *= 1000000000, n += 100, n <<= 4) invalidate
-		// established caps unless the operation is provably non-enlarging.
+		// established caps unless the operation is provably non-enlarging and cannot
+		// wrap on unsigned underflow.
 		if as.Tok != token.ASSIGN && as.Tok != token.DEFINE {
 			switch as.Tok {
-			case token.SUB_ASSIGN, token.QUO_ASSIGN:
+			case token.QUO_ASSIGN:
 				if capped[id.Name] && isPosIntLit(rhs) {
 					continue
 				}
@@ -3034,7 +3021,7 @@ func (lc *lifecycleChecker) isPreservedCappedExpr(expr ast.Expr, capped map[stri
 		return lc.isMinClampedExpr(v, capped)
 	case *ast.BinaryExpr:
 		switch v.Op {
-		case token.SUB, token.QUO:
+		case token.QUO:
 			return lc.isPreservedCappedExpr(v.X, capped) && isPosIntLit(v.Y)
 		case token.SHR:
 			return lc.isPreservedCappedExpr(v.X, capped) && isNonNegIntLit(v.Y)
@@ -3093,11 +3080,12 @@ func (lc *lifecycleChecker) exprTaintOriginMode(expr ast.Expr, capped map[string
 			}
 		}
 	case *ast.BinaryExpr:
-		// Preserve non-enlarging arithmetic on a proven capped expression when
-		// evaluating the expression itself (not nested inside enlarging arithmetic).
+		// Preserve non-enlarging arithmetic that cannot underflow on a proven
+		// capped expression when evaluating the expression itself (not nested
+		// inside enlarging arithmetic).
 		if !ignoreCaps {
 			switch v.Op {
-			case token.SUB, token.QUO:
+			case token.QUO:
 				if lc.isPreservedCappedExpr(v.X, capped) && isPosIntLit(v.Y) {
 					return "", false
 				}
