@@ -1617,14 +1617,16 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 results_by_arm[arm].append(cached)
                 cached_count += 1
-                cached_tokens += int(cached.get("total_tokens") or 0)
-                cached_cost_usd += estimate_trial_cost_usd(
+                cached_tok = int(cached.get("budget_charged_tokens") or cached.get("total_tokens") or 0)
+                cached_tokens += cached_tok
+                cached_est_cost = estimate_trial_cost_usd(
                     args.model or str(cached.get("model") or ""),
                     int(cached.get("input_tokens") or 0),
                     int(cached.get("output_tokens") or 0),
                     reported_cost_usd=float(cached.get("cost_usd") or 0.0),
-                    total_tokens=int(cached.get("total_tokens") or 0),
+                    total_tokens=cached_tok,
                 )
+                cached_cost_usd += max(float(cached.get("budget_charged_cost_usd") or 0.0), cached_est_cost)
             else:
                 work_items.append((arm, task))
 
@@ -1766,19 +1768,21 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
         for item in work_items:
-            if args.max_total_tokens > 0 and spent_tokens >= args.max_total_tokens:
+            total_charged_tokens = spent_tokens + cached_tokens
+            total_charged_cost_usd = spent_cost_usd + cached_cost_usd
+            if args.max_total_tokens > 0 and total_charged_tokens >= args.max_total_tokens:
                 budget_stopped = True
                 budget_stop_reason = (
                     f"max_total_tokens reached before launching next trial "
-                    f"({spent_tokens} >= {args.max_total_tokens})"
+                    f"({total_charged_tokens} >= {args.max_total_tokens})"
                 )
                 print(f"BUDGET STOP: {budget_stop_reason}", flush=True)
                 break
-            if args.max_cost_usd > 0.0 and spent_cost_usd >= args.max_cost_usd:
+            if args.max_cost_usd > 0.0 and total_charged_cost_usd >= args.max_cost_usd:
                 budget_stopped = True
                 budget_stop_reason = (
                     f"max_cost_usd reached before launching next trial "
-                    f"(${spent_cost_usd:.4f} >= ${args.max_cost_usd:.4f})"
+                    f"(${total_charged_cost_usd:.4f} >= ${args.max_cost_usd:.4f})"
                 )
                 print(f"BUDGET STOP: {budget_stop_reason}", flush=True)
                 break
