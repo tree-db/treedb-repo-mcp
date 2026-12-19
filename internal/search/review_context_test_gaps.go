@@ -72,9 +72,15 @@ func (e *Engine) computeReviewTestCoverage(
 	prTestSet := make(map[string]struct{})
 	existingTestSet := make(map[string]struct{})
 	untestedSet := make(map[string]struct{})
-	seenQuerySym := make(map[string]struct{}, len(changedSymbols))
 	byPath := make(map[string][]symTestStatus)
 	truncated := symbolsTruncated
+
+	type cachedCallerResult struct {
+		prTests       []string
+		existingTests []string
+		reachTrunc    bool
+	}
+	callerCache := make(map[string]cachedCallerResult, len(changedSymbols))
 
 	for _, sym := range changedSymbols {
 		if err := ctx.Err(); err != nil {
@@ -92,33 +98,33 @@ func (e *Engine) computeReviewTestCoverage(
 		}
 
 		qKey := strings.ToLower(targetSym) + "|" + sym.Path
-		if _, dup := seenQuerySym[qKey]; dup {
-			continue
-		}
-		seenQuerySym[qKey] = struct{}{}
-
-		prTests, existingTests, reachTrunc, err := e.collectSymbolTestCallers(ctx, targetSym, depth, changedFilesSet, eqc)
-		if err != nil {
-			return nil, err
-		}
-		if reachTrunc {
-			truncated = true
-		}
-		for _, tp := range prTests {
-			prTestSet[tp] = struct{}{}
-		}
-		for _, tp := range existingTests {
-			existingTestSet[tp] = struct{}{}
+		res, cached := callerCache[qKey]
+		if !cached {
+			prTests, existingTests, reachTrunc, err := e.collectSymbolTestCallers(ctx, targetSym, depth, changedFilesSet, eqc)
+			if err != nil {
+				return nil, err
+			}
+			res = cachedCallerResult{prTests: prTests, existingTests: existingTests, reachTrunc: reachTrunc}
+			callerCache[qKey] = res
+			if reachTrunc {
+				truncated = true
+			}
+			for _, tp := range prTests {
+				prTestSet[tp] = struct{}{}
+			}
+			for _, tp := range existingTests {
+				existingTestSet[tp] = struct{}{}
+			}
 		}
 
 		if isTestableProductionSymbol(sym) {
-			if len(prTests) == 0 && len(existingTests) == 0 {
+			if len(res.prTests) == 0 && len(res.existingTests) == 0 {
 				untestedSet[targetSym] = struct{}{}
 			}
 			byPath[sym.Path] = append(byPath[sym.Path], symTestStatus{
 				sym:         sym,
 				displayName: targetSym,
-				hasPRTest:   len(prTests) > 0,
+				hasPRTest:   len(res.prTests) > 0,
 			})
 		}
 	}
