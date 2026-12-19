@@ -117,3 +117,110 @@ func TestSyncCITopology_PreservesTruncationWarningFirstAndSkipsExtraFiles(t *tes
 		}
 	}
 }
+
+func TestSyncCITopology_CappedUnchangedSyncIsNoOpAndDetectsCountChanges(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	dataDir := filepath.Join(tmp, "db")
+	wfDir := filepath.Join(repoDir, ".github", "workflows")
+	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	total := maxWorkflows + 4
+	allFiles := make([]string, 0, total)
+	meta := make(map[string]RepoFileMeta, total)
+	for i := 0; i < total; i++ {
+		rel := fmt.Sprintf(".github/workflows/wf-%03d.yml", i)
+		allFiles = append(allFiles, rel)
+		content := fmt.Sprintf("name: WF-%03d\non: pull_request\njobs:\n  t:\n    steps:\n      - run: go test ./...\n", i)
+		if err := os.WriteFile(filepath.Join(repoDir, filepath.FromSlash(rel)), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		meta[rel] = RepoFileMeta{SHA256: fmt.Sprintf("sha-%03d", i)}
+	}
+	prevSHAs := collectWorkflowSHAs(meta)
+
+	root, err := os.OpenRoot(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	st, err := store.Open(config.Config{RepoDir: repoDir, DataDir: dataDir, DisableGitHub: true}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Initial sync writes capped topology with truncation warning.
+	if err := syncCITopology(st, root, allFiles, nil, meta, false); err != nil {
+		t.Fatalf("initial syncCITopology: %v", err)
+	}
+	topo1, ok, err := st.GetCITopology()
+	if err != nil || !ok {
+		t.Fatalf("GetCITopology 1: ok=%v err=%v", ok, err)
+	}
+	if len(topo1.Workflows) != maxWorkflows {
+		t.Fatalf("workflows len=%d want %d", len(topo1.Workflows), maxWorkflows)
+	}
+	wantWarn := formatWorkflowTruncationWarning(total)
+	if len(topo1.Warnings) == 0 || topo1.Warnings[0] != wantWarn {
+		t.Fatalf("Warnings=%v want Warnings[0]=%q", topo1.Warnings, wantWarn)
+	}
+
+	// Stamp a sentinel timestamp; an unchanged second sync must return early without rewriting.
+	const sentinelUnix int64 = 1
+	topo1.UpdatedAtUnix = sentinelUnix
+	if err := st.PutCITopology(*topo1); err != nil {
+		t.Fatalf("PutCITopology sentinel: %v", err)
+	}
+	if err := syncCITopology(st, root, allFiles, prevSHAs, meta, false); err != nil {
+		t.Fatalf("unchanged syncCITopology: %v", err)
+	}
+	topo2, ok, err := st.GetCITopology()
+	if err != nil || !ok {
+		t.Fatalf("GetCITopology 2: ok=%v err=%v", ok, err)
+	}
+	if topo2.UpdatedAtUnix != sentinelUnix {
+		t.Fatalf("expected unchanged capped sync to be a no-op (UpdatedAtUnix=%d, want %d)", topo2.UpdatedAtUnix, sentinelUnix)
+	}
+
+	// If cached truncation count disagrees with total count, sync must refresh it.
+	topo2.Warnings = []string{formatWorkflowTruncationWarning(total - 1)}
+	topo2.UpdatedAtUnix = sentinelUnix
+	if err := st.PutCITopology(*topo2); err != nil {
+		t.Fatalf("PutCITopology stale count: %v", err)
+	}
+	if err := syncCITopology(st, root, allFiles, prevSHAs, meta, false); err != nil {
+		t.Fatalf("stale-count syncCITopology: %v", err)
+	}
+	topo3, ok, err := st.GetCITopology()
+	if err != nil || !ok {
+		t.Fatalf("GetCITopology 3: ok=%v err=%v", ok, err)
+	}
+	if topo3.UpdatedAtUnix == sentinelUnix {
+		t.Fatalf("expected truncation count mismatch to trigger refresh")
+	}
+	if len(topo3.Warnings) == 0 || topo3.Warnings[0] != wantWarn {
+		t.Fatalf("after stale count refresh: Warnings=%v want Warnings[0]=%q", topo3.Warnings, wantWarn)
+	}
+
+	// Adding an untracked .yaml workflow beyond cap must update the truncation warning count.
+	extraRel := ".github/workflows/wf-extra.yaml"
+	if err := os.WriteFile(filepath.Join(repoDir, filepath.FromSlash(extraRel)), []byte("name: Extra\non: push\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	allFilesMore := append(append([]string(nil), allFiles...), extraRel)
+	if err := syncCITopology(st, root, allFilesMore, prevSHAs, meta, false); err != nil {
+		t.Fatalf("expanded syncCITopology: %v", err)
+	}
+	topo4, ok, err := st.GetCITopology()
+	if err != nil || !ok {
+		t.Fatalf("GetCITopology 4: ok=%v err=%v", ok, err)
+	}
+	wantWarnMore := formatWorkflowTruncationWarning(total + 1)
+	if len(topo4.Warnings) == 0 || topo4.Warnings[0] != wantWarnMore {
+		t.Fatalf("after adding extra workflow: Warnings=%v want Warnings[0]=%q", topo4.Warnings, wantWarnMore)
+	}
+}

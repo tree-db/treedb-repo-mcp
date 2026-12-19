@@ -79,7 +79,7 @@ func ParseCITopology(files []WorkflowFile, now time.Time) store.CITopologySummar
 		return filtered[i].Path < filtered[j].Path
 	})
 	if len(filtered) > maxWorkflows {
-		appendBoundedWarning(&summary.Warnings, fmt.Sprintf("workflow count %d exceeds cap %d; truncated", len(filtered), maxWorkflows))
+		appendBoundedWarning(&summary.Warnings, formatWorkflowTruncationWarning(len(filtered)))
 		filtered = filtered[:maxWorkflows]
 	}
 
@@ -643,12 +643,27 @@ func collectWorkflowPaths(allRepoFiles []string) []string {
 	return paths
 }
 
+func formatWorkflowTruncationWarning(total int) string {
+	return fmt.Sprintf("workflow count %d exceeds cap %d; truncated", total, maxWorkflows)
+}
+
+func existingWorkflowTruncationWarning(warnings []string) string {
+	if len(warnings) == 0 {
+		return ""
+	}
+	suffix := fmt.Sprintf(" exceeds cap %d; truncated", maxWorkflows)
+	if strings.HasPrefix(warnings[0], "workflow count ") && strings.HasSuffix(warnings[0], suffix) {
+		return warnings[0]
+	}
+	return ""
+}
+
 func loadCappedWorkflowFiles(paths []string, readFn func(path string) WorkflowFile) ([]WorkflowFile, string) {
 	total := len(paths)
 	var truncationWarning string
 	if total > maxWorkflows {
 		paths = paths[:maxWorkflows]
-		truncationWarning = fmt.Sprintf("workflow count %d exceeds cap %d; truncated", total, maxWorkflows)
+		truncationWarning = formatWorkflowTruncationWarning(total)
 	}
 	files := make([]WorkflowFile, 0, len(paths))
 	for _, p := range paths {
@@ -691,6 +706,13 @@ func syncCITopology(
 			break
 		}
 	}
+	retainedPaths := workflowPaths
+	var wantTruncationWarning string
+	if len(workflowPaths) > maxWorkflows {
+		retainedPaths = workflowPaths[:maxWorkflows]
+		wantTruncationWarning = formatWorkflowTruncationWarning(len(workflowPaths))
+	}
+
 	changed := !hasTopo || workflowsDeleted || hasUntracked || len(prevWorkflowSHAs) != len(currWorkflowSHAs)
 	if !changed && existingTopo != nil {
 		// Detect additions/deletions of workflow files excluded from RepoFilesMeta (e.g., .yaml).
@@ -699,15 +721,9 @@ func syncCITopology(
 			cachedPaths = append(cachedPaths, wf.WorkflowPath)
 		}
 		sort.Strings(cachedPaths)
-		if len(cachedPaths) != len(workflowPaths) {
+		if !slices.Equal(cachedPaths, retainedPaths) ||
+			existingWorkflowTruncationWarning(existingTopo.Warnings) != wantTruncationWarning {
 			changed = true
-		} else {
-			for i := range workflowPaths {
-				if cachedPaths[i] != workflowPaths[i] {
-					changed = true
-					break
-				}
-			}
 		}
 	}
 	if !changed {
