@@ -32,6 +32,17 @@ jobs:
       recover: ${{ steps.prepare.outputs.recover }}
       completed: ${{ steps.prepare.outputs.completed }}
     steps:
+      - uses: actions/create-github-app-token@v2
+        id: reader
+        with:
+          app-id: ${{ vars.READER_APP_ID }}
+          private-key: ${{ secrets.READER_APP_PRIVATE_KEY }}
+          owner: tree-db
+          repositories: treedb,treedb-cluster,treedb-bench,treedb-repo-mcp
+          permission-actions: read
+          permission-contents: read
+          permission-actions-variables: read
+          permission-issues: read
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -52,7 +63,7 @@ jobs:
         env:
           ENGINE_TAG: ${{ inputs.engine_tag || github.event.client_payload.engine_tag }}
           REVIEWED_AUTO_MERGE: ${{ vars.REVIEWED_AUTO_MERGE }}
-          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
+          QUALIFICATION_READ_TOKEN: ${{ steps.reader.outputs.token }}
           GH_TOKEN: ${{ steps.updater.outputs.token }}
         run: python3 -B .github/release/l/sync.py prepare
       - uses: actions/upload-artifact@v4
@@ -65,12 +76,24 @@ jobs:
   authorize:
     needs: prepare
     if: needs.prepare.outputs.ready == 'true' && needs.prepare.outputs.recover != 'true'
+    environment: release-evidence
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
       actions: read
     steps:
+      - uses: actions/create-github-app-token@v2
+        id: reader
+        with:
+          app-id: ${{ vars.READER_APP_ID }}
+          private-key: ${{ secrets.READER_APP_PRIVATE_KEY }}
+          owner: tree-db
+          repositories: treedb,treedb-cluster,treedb-bench,treedb-repo-mcp
+          permission-actions: read
+          permission-contents: read
+          permission-actions-variables: read
+          permission-issues: read
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -79,7 +102,7 @@ jobs:
           name: mcp-ready-${{ github.run_attempt }}
           path: ${{ runner.temp }}
       - env:
-          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
+          QUALIFICATION_READ_TOKEN: ${{ steps.reader.outputs.token }}
           GH_TOKEN: ${{ github.token }}
         run: python3 -B .github/release/l/sync.py authorize
       - uses: actions/upload-artifact@v4
@@ -101,6 +124,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 18
     steps:
+      - uses: actions/create-github-app-token@v2
+        id: reader
+        with:
+          app-id: ${{ vars.READER_APP_ID }}
+          private-key: ${{ secrets.READER_APP_PRIVATE_KEY }}
+          owner: tree-db
+          repositories: treedb,treedb-cluster,treedb-bench,treedb-repo-mcp
+          permission-actions: read
+          permission-contents: read
+          permission-actions-variables: read
+          permission-issues: read
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -109,7 +143,7 @@ jobs:
           name: mcp-ready-${{ github.run_attempt }}
           path: ${{ runner.temp }}
       - env:
-          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
+          QUALIFICATION_READ_TOKEN: ${{ steps.reader.outputs.token }}
           GH_TOKEN: ${{ github.token }}
         run: python3 -B .github/release/l/sync.py stage
       - uses: actions/create-github-app-token@v2
@@ -121,7 +155,7 @@ jobs:
           permission-actions: read
           permission-administration: read
       - env:
-          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
+          QUALIFICATION_READ_TOKEN: ${{ steps.reader.outputs.token }}
           GH_TOKEN: ${{ steps.writer.outputs.token }}
           WRITER_ID: ${{ vars.WRITER_APP_ID }}
         run: python3 -B .github/release/l/sync.py promote
@@ -133,6 +167,7 @@ jobs:
 
   finalize:
     needs: promote
+    environment: release-evidence
     runs-on: ubuntu-latest
     timeout-minutes: 42
     permissions:
@@ -141,6 +176,17 @@ jobs:
     outputs:
       completed: ${{ steps.finalize.outputs.completed }}
     steps:
+      - uses: actions/create-github-app-token@v2
+        id: reader
+        with:
+          app-id: ${{ vars.READER_APP_ID }}
+          private-key: ${{ secrets.READER_APP_PRIVATE_KEY }}
+          owner: tree-db
+          repositories: treedb,treedb-cluster,treedb-bench,treedb-repo-mcp
+          permission-actions: read
+          permission-contents: read
+          permission-actions-variables: read
+          permission-issues: read
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -150,7 +196,7 @@ jobs:
           path: ${{ runner.temp }}
       - id: finalize
         env:
-          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
+          QUALIFICATION_READ_TOKEN: ${{ steps.reader.outputs.token }}
           GH_TOKEN: ${{ github.token }}
         run: python3 -B .github/release/l/sync.py finalize
 
@@ -158,11 +204,20 @@ jobs:
     continue-on-error: true
     needs: [prepare, finalize]
     if: always() && (needs.finalize.outputs.completed != '' || needs.prepare.outputs.completed != '')
+    environment: release-callback
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
     steps:
+      - uses: actions/create-github-app-token@v2
+        id: callback
+        with:
+          app-id: ${{ vars.CALLBACK_APP_ID }}
+          private-key: ${{ secrets.CALLBACK_APP_PRIVATE_KEY }}
+          owner: tree-db
+          repositories: treedb
+          permission-actions: write
       - env:
-          GH_TOKEN: ${{ secrets.TREEDB_RECONCILE_TOKEN }}
+          GH_TOKEN: ${{ steps.callback.outputs.token }}
           ENGINE_TAG: ${{ needs.finalize.outputs.completed || needs.prepare.outputs.completed }}
         run: gh workflow run reconcile-release.yml --ref main -R tree-db/treedb -f engine_tag="$ENGINE_TAG"
