@@ -3091,3 +3091,247 @@ func TestFleetImpactProviderPackageClauseBoundedAndDeadline(t *testing.T) {
 		t.Fatalf("readGoPackageClauseNameFromGit = (%q, %v), want (gitgen, true)", gitPkg, gOK)
 	}
 }
+
+func TestFleetImpact_DeclaredPkgOverridesImportBasename(t *testing.T) {
+	tmp := t.TempDir()
+
+	consumerRootDir := filepath.Join(tmp, "consumer")
+	if err := os.MkdirAll(consumerRootDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetWriteFile(t, consumerRootDir, "app.go", `package app
+
+import (
+	"example.com/logging"
+	"example.org/logging"
+)
+
+func CallUnrelated() {
+	logging.Print()
+}
+
+func CallProvider() {
+	log.Print()
+}
+`)
+	consumerRoot, err := os.OpenRoot(consumerRootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = consumerRoot.Close() }()
+
+	prov := fleetProviderIdentity{
+		selfRepo:      "snissn/logging",
+		modulePath:    "example.com/logging",
+		repoBase:      "logging",
+		pkgImportPath: map[string]string{".": "example.com/logging"},
+		declaredPkg:   map[string]string{".": "log"},
+	}
+	sym := fleetTargetSymbol{
+		name:       "Print",
+		query:      "Print",
+		kind:       "function",
+		path:       "log.go",
+		changeKind: "modified",
+	}
+
+	files := make(map[string]*parsedGoConsumerFile)
+	pkgs := make(map[goPkgCacheKey]*parsedGoConsumerPkg)
+
+	unrelatedEdge := search.CodeGraphEdgeHit{
+		Path:                "app.go",
+		Lang:                "go",
+		Line:                9,
+		CallerName:          "CallUnrelated",
+		CalleeName:          "Print",
+		CalleeQualifiedName: "logging.Print",
+	}
+	if got := classifyFleetEdge(context.Background(), unrelatedEdge, prov, sym, consumerRoot, files, pkgs); got != fleetEdgeNoMatch {
+		t.Fatalf("expected unrelated logging.Print() to return fleetEdgeNoMatch, got %v", got)
+	}
+
+	providerEdge := search.CodeGraphEdgeHit{
+		Path:                "app.go",
+		Lang:                "go",
+		Line:                13,
+		CallerName:          "CallProvider",
+		CalleeName:          "Print",
+		CalleeQualifiedName: "log.Print",
+	}
+	if got := classifyFleetEdge(context.Background(), providerEdge, prov, sym, consumerRoot, files, pkgs); got != fleetEdgeVerified {
+		t.Fatalf("expected provider log.Print() to return fleetEdgeVerified, got %v", got)
+	}
+
+	// Verify fallback to import-path basename when declaredPkg is unavailable.
+	provNoDeclared := fleetProviderIdentity{
+		selfRepo:      "snissn/logging",
+		modulePath:    "example.com/logging",
+		repoBase:      "logging",
+		pkgImportPath: map[string]string{".": "example.com/logging"},
+	}
+	cf := files["app.go"]
+	if cf == nil {
+		t.Fatalf("expected app.go to be parsed and cached")
+	}
+	localNames, hasDot := matchProviderImports(cf, provNoDeclared, ".", sym)
+	if hasDot {
+		t.Fatalf("did not expect dot import")
+	}
+	if _, ok := localNames["logging"]; !ok || len(localNames) != 1 {
+		t.Fatalf("expected fallback localNames={logging}, got %v", localNames)
+	}
+}
+
+func TestFleetImpact_AssignRhsCallUsesPreAssignBindings(t *testing.T) {
+	tmp := t.TempDir()
+
+	consumerRootDir := filepath.Join(tmp, "consumer")
+	if err := os.MkdirAll(consumerRootDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := `package use
+
+import (
+	"io"
+
+	"example.com/provider"
+)
+
+type Local struct{ err error }
+
+func (l *Local) Close() error { return nil }
+
+func UseAssignRhsSameLine(p *provider.Client) {
+	var c io.Closer = p
+	c = &Local{err: c.Close()}
+	_ = c
+}
+
+func UseAssignRhsMultiLine(p *provider.Client) {
+	var c io.Closer = p
+	c = &Local{
+		err: c.Close(),
+	}
+	_ = c
+}
+
+func UseShadowDefineRhsOuter(p *provider.Client) {
+	var c io.Closer = p
+	{
+		c := &Local{err: c.Close()}
+		_ = c
+	}
+}
+
+func UseAssignRhsClosureShadow(p *provider.Client) {
+	var c io.Closer = p
+	c = func() io.Closer {
+		c := &Local{}
+		_ = c.Close()
+		return c
+	}()
+	_ = c
+}
+
+func UseAssignRhsClosureNoShadow(p *provider.Client) {
+	var c io.Closer = p
+	c = func() io.Closer {
+		_ = c.Close()
+		return &Local{}
+	}()
+	_ = c
+}
+
+func UseIfInitThenCall(p *provider.Client) {
+	var c io.Closer = p
+	if c = (&Local{}); c.Close() != nil {
+		return
+	}
+	_ = c
+}
+
+func UseReassignThenNextLineCall(p *provider.Client) error {
+	var c io.Closer = p
+	c = &Local{}
+	return c.Close()
+}
+
+func UseAssignRhsSingleLineClosureShadow(p *provider.Client) {
+	var c io.Closer = p
+	c = &Local{err: func() error { c = &Local{}; return c.Close() }()}
+	_ = c
+}
+`
+	fleetWriteFile(t, consumerRootDir, "use.go", src)
+	consumerRoot, err := os.OpenRoot(consumerRootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = consumerRoot.Close() }()
+
+	prov := fleetProviderIdentity{
+		selfRepo:      "snissn/provider",
+		modulePath:    "example.com/provider",
+		repoBase:      "provider",
+		pkgImportPath: map[string]string{".": "example.com/provider"},
+		declaredPkg:   map[string]string{".": "provider"},
+	}
+	sym := fleetTargetSymbol{
+		name:       "Close",
+		query:      "Client.Close",
+		kind:       "method",
+		path:       "api.go",
+		changeKind: "modified",
+	}
+
+	cases := []struct {
+		caller string
+		needle string
+		want   fleetEdgeMatch
+	}{
+		{"UseAssignRhsSameLine", "c = &Local{err: c.Close()}", fleetEdgeVerified},
+		{"UseAssignRhsMultiLine", "err: c.Close(),", fleetEdgeVerified},
+		{"UseShadowDefineRhsOuter", "c := &Local{err: c.Close()}", fleetEdgeVerified},
+		{"UseAssignRhsClosureShadow", "_ = c.Close()\n", fleetEdgeNoMatch},
+		{"UseAssignRhsClosureNoShadow", "\t\t_ = c.Close()\n", fleetEdgeVerified},
+		{"UseIfInitThenCall", "if c = (&Local{}); c.Close() != nil {", fleetEdgeNoMatch},
+		{"UseReassignThenNextLineCall", "return c.Close()", fleetEdgeNoMatch},
+		{"UseAssignRhsSingleLineClosureShadow", "func() error { c = &Local{}; return c.Close() }()", fleetEdgeNoMatch},
+	}
+
+	// Locate exact lines per function body so duplicate needles resolve accurately.
+	lines := strings.Split(src, "\n")
+	findLineInFunc := func(funcName, substr string) int {
+		inFunc := false
+		for i, line := range lines {
+			if strings.HasPrefix(line, "func "+funcName+"(") {
+				inFunc = true
+				continue
+			}
+			if inFunc && strings.HasPrefix(line, "}") {
+				break
+			}
+			if inFunc && strings.Contains(line, substr) {
+				return i + 1
+			}
+		}
+		t.Fatalf("substr %q not found in func %s", substr, funcName)
+		return 0
+	}
+
+	files := make(map[string]*parsedGoConsumerFile)
+	pkgs := make(map[goPkgCacheKey]*parsedGoConsumerPkg)
+	for _, tc := range cases {
+		edge := search.CodeGraphEdgeHit{
+			Path:                "use.go",
+			Lang:                "go",
+			Line:                findLineInFunc(tc.caller, strings.TrimSpace(tc.needle)),
+			CallerName:          tc.caller,
+			CalleeName:          "Close",
+			CalleeQualifiedName: "c.Close",
+		}
+		if got := classifyFleetEdge(context.Background(), edge, prov, sym, consumerRoot, files, pkgs); got != tc.want {
+			t.Errorf("%s (line %d): classifyFleetEdge = %v, want %v", tc.caller, edge.Line, got, tc.want)
+		}
+	}
+}

@@ -1619,8 +1619,7 @@ func matchProviderImports(cf *parsedGoConsumerFile, prov fleetProviderIdentity, 
 		}
 		if declaredPkg != "" {
 			localNames[declaredPkg] = struct{}{}
-		}
-		if def := goImportDefaultName(imp.path); def != "" {
+		} else if def := goImportDefaultName(imp.path); def != "" {
 			localNames[def] = struct{}{}
 		}
 	}
@@ -2747,7 +2746,73 @@ func resolveGoCallTargetWithPkg(
 		}
 	}
 
-	ast.Inspect(enclosing.Body, func(n ast.Node) bool {
+	rhsHasTargetCall := func(expr ast.Expr) bool {
+		if expr == nil || edge.Line <= 0 {
+			return false
+		}
+		if len(exprRecvs) > 0 {
+			rPos, rEnd := expr.Pos(), expr.End()
+			for _, er := range exprRecvs {
+				if er != nil && er.Pos() >= rPos && er.End() <= rEnd {
+					return true
+				}
+			}
+			return false
+		}
+		found := false
+		ast.Inspect(expr, func(n ast.Node) bool {
+			if n == nil || found {
+				return false
+			}
+			if cf.fset.PositionFor(n.Pos(), false).Line > edge.Line || cf.fset.PositionFor(n.End(), false).Line < edge.Line {
+				return false
+			}
+			call, ok := n.(*ast.CallExpr)
+			if !ok || call == nil {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel == nil || sel.Sel == nil {
+				return true
+			}
+			if targetMethod != "" && sel.Sel.Name != targetMethod {
+				return true
+			}
+			callLine := cf.fset.PositionFor(call.Pos(), false).Line
+			selLine := cf.fset.PositionFor(sel.Sel.Pos(), false).Line
+			if callLine != edge.Line && selLine != edge.Line {
+				return true
+			}
+			if prefix != "" {
+				rx := sel.X
+				for {
+					p, ok := rx.(*ast.ParenExpr)
+					if !ok || p == nil {
+						break
+					}
+					rx = p.X
+				}
+				switch r := rx.(type) {
+				case *ast.Ident:
+					if r.Name != prefix {
+						return true
+					}
+				case *ast.SelectorExpr:
+					if r.Sel == nil || r.Sel.Name != prefix {
+						return true
+					}
+				default:
+					return true
+				}
+			}
+			found = true
+			return false
+		})
+		return found
+	}
+
+	var walkNode func(n ast.Node) bool
+	walkNode = func(n ast.Node) bool {
 		if n == nil {
 			return false
 		}
@@ -2797,6 +2862,26 @@ func resolveGoCallTargetWithPkg(
 			}
 			return false
 		case *ast.AssignStmt:
+			endLine := cf.fset.PositionFor(s.End(), false).Line
+			if edge.Line > 0 && endLine >= edge.Line {
+				inRhs := false
+				for _, r := range s.Rhs {
+					if rhsHasTargetCall(r) {
+						inRhs = true
+						break
+					}
+				}
+				if inRhs {
+					for _, r := range s.Rhs {
+						rStart := cf.fset.PositionFor(r.Pos(), false).Line
+						rEnd := cf.fset.PositionFor(r.End(), false).Line
+						if rEnd < edge.Line || (rStart <= edge.Line && rEnd >= edge.Line) {
+							ast.Inspect(r, walkNode)
+						}
+					}
+					return false
+				}
+			}
 			recordAssign(s.Tok, s.Lhs, s.Rhs)
 		case *ast.DeclStmt:
 			gd, ok := s.Decl.(*ast.GenDecl)
@@ -2831,7 +2916,8 @@ func resolveGoCallTargetWithPkg(
 			}
 		}
 		return true
-	})
+	}
+	ast.Inspect(enclosing.Body, walkNode)
 
 	if len(exprRecvs) > 0 {
 		return evalExprRecvs(recvIdent, recvStructName)
