@@ -38,22 +38,26 @@ type PRCandidate struct {
 
 // ManagerConfig configures an auto-review Manager.
 type ManagerConfig struct {
-	Store             *Store
-	Config            config.AutoReviewConfig
-	MCPBaseURL        string
-	GitHubToken       string
-	GitHubAPIBase     string
-	GitHubHTTPClient  *http.Client
-	TrustedAuthors    []string
-	SkillPrompt       string
-	RepoDirResolver   RepoDirResolver
-	StaticAnalyzers   *AnalyzerRegistry
-	Runner            Runner
-	PassRunnerFactory PassRunnerFactory
-	Pass3Defender     Pass3Defender
-	Poster            Poster
-	QueueSize         int
-	Logf              func(string, ...any)
+	Store                 *Store
+	Config                config.AutoReviewConfig
+	MCPBaseURL            string
+	GitHubToken           string
+	GitHubAPIBase         string
+	GitHubHTTPClient      *http.Client
+	TrustedAuthors        []string
+	SkillPrompt           string
+	RepoDirResolver       RepoDirResolver
+	StaticAnalyzers       *AnalyzerRegistry
+	Runner                Runner
+	PassRunnerFactory     PassRunnerFactory
+	Pass3Defender         Pass3Defender
+	GuardMemoryWriter     GuardMemoryWriter
+	InvariantMatcher      InvariantMatcher
+	Poster                Poster
+	RemediationDispatcher RemediationDispatcher
+	RemediationRecipient  string
+	QueueSize             int
+	Logf                  func(string, ...any)
 }
 
 type pendingReleaseEntry struct {
@@ -64,16 +68,18 @@ type pendingReleaseEntry struct {
 // Manager orchestrates bounded concurrent PR auto-review workers backed by Store,
 // safe PR-ref fetching, sandboxed CLI MCP execution, and GitHub posting.
 type Manager struct {
-	store           *Store
-	cfg             config.AutoReviewConfig
-	mcpBaseURL      string
-	repoDirResolver RepoDirResolver
-	staticAnalyzers *AnalyzerRegistry
-	runner          Runner
-	poster          Poster
-	logf            func(string, ...any)
-	maxConcurrency  int
-	timeout         time.Duration
+	store                 *Store
+	cfg                   config.AutoReviewConfig
+	mcpBaseURL            string
+	repoDirResolver       RepoDirResolver
+	staticAnalyzers       *AnalyzerRegistry
+	runner                Runner
+	poster                Poster
+	remediationDispatcher RemediationDispatcher
+	remediationRecipient  string
+	logf                  func(string, ...any)
+	maxConcurrency        int
+	timeout               time.Duration
 
 	queue  chan PRCandidate
 	stopCh chan struct{}
@@ -134,28 +140,54 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 
 	runner := cfg.Runner
 	if cfg.Config.EffectivePipelineMode() == config.AutoReviewPipelineMultipass {
+		pass3 := cfg.Pass3Defender
 		if runner == nil {
+			if pass3 == nil {
+				pass3 = &DefaultDefender{
+					Config:        cfg.Config,
+					SkillPrompt:   cfg.SkillPrompt,
+					MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
+					Timeout:       timeout,
+					RunnerFactory: cfg.PassRunnerFactory,
+					GuardWriter:   cfg.GuardMemoryWriter,
+					Logf:          cfg.Logf,
+				}
+			}
 			runner = &MultiPassRunner{
-				Config:        cfg.Config,
-				SkillPrompt:   cfg.SkillPrompt,
-				MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
-				Timeout:       timeout,
-				RunnerFactory: cfg.PassRunnerFactory,
-				Pass3:         cfg.Pass3Defender,
-				Logf:          cfg.Logf,
+				Config:           cfg.Config,
+				SkillPrompt:      cfg.SkillPrompt,
+				MCPBaseURL:       strings.TrimSpace(cfg.MCPBaseURL),
+				Timeout:          timeout,
+				RunnerFactory:    cfg.PassRunnerFactory,
+				Pass3:            pass3,
+				InvariantMatcher: cfg.InvariantMatcher,
+				Logf:             cfg.Logf,
 			}
 		} else if _, ok := runner.(reviewV2Runner); !ok {
 			supplied := runner
+			suppliedFactory := func(int, config.PassConfig) Runner {
+				return supplied
+			}
+			if pass3 == nil {
+				pass3 = &DefaultDefender{
+					Config:        cfg.Config,
+					SkillPrompt:   cfg.SkillPrompt,
+					MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
+					Timeout:       timeout,
+					RunnerFactory: suppliedFactory,
+					GuardWriter:   cfg.GuardMemoryWriter,
+					Logf:          cfg.Logf,
+				}
+			}
 			runner = &MultiPassRunner{
-				Config:      cfg.Config,
-				SkillPrompt: cfg.SkillPrompt,
-				MCPBaseURL:  strings.TrimSpace(cfg.MCPBaseURL),
-				Timeout:     timeout,
-				RunnerFactory: func(int, config.PassConfig) Runner {
-					return supplied
-				},
-				Pass3: cfg.Pass3Defender,
-				Logf:  cfg.Logf,
+				Config:           cfg.Config,
+				SkillPrompt:      cfg.SkillPrompt,
+				MCPBaseURL:       strings.TrimSpace(cfg.MCPBaseURL),
+				Timeout:          timeout,
+				RunnerFactory:    suppliedFactory,
+				Pass3:            pass3,
+				InvariantMatcher: cfg.InvariantMatcher,
+				Logf:             cfg.Logf,
 			}
 		}
 	} else if runner == nil {
@@ -184,20 +216,22 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	}
 
 	return &Manager{
-		store:           cfg.Store,
-		cfg:             cfg.Config,
-		mcpBaseURL:      strings.TrimSpace(cfg.MCPBaseURL),
-		repoDirResolver: cfg.RepoDirResolver,
-		staticAnalyzers: staticAnalyzers,
-		runner:          runner,
-		poster:          poster,
-		logf:            cfg.Logf,
-		maxConcurrency:  maxConc,
-		timeout:         timeout,
-		queue:           make(chan PRCandidate, queueSize),
-		stopCh:          make(chan struct{}),
-		inQueued:        make(map[string]string),
-		pendingReleases: make(map[string]pendingReleaseEntry),
+		store:                 cfg.Store,
+		cfg:                   cfg.Config,
+		mcpBaseURL:            strings.TrimSpace(cfg.MCPBaseURL),
+		repoDirResolver:       cfg.RepoDirResolver,
+		staticAnalyzers:       staticAnalyzers,
+		runner:                runner,
+		poster:                poster,
+		remediationDispatcher: cfg.RemediationDispatcher,
+		remediationRecipient:  strings.TrimSpace(cfg.RemediationRecipient),
+		logf:                  cfg.Logf,
+		maxConcurrency:        maxConc,
+		timeout:               timeout,
+		queue:                 make(chan PRCandidate, queueSize),
+		stopCh:                make(chan struct{}),
+		inQueued:              make(map[string]string),
+		pendingReleases:       make(map[string]pendingReleaseEntry),
 	}, nil
 }
 
@@ -749,7 +783,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		}
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, m.timeout)
+	runCtx, cancel := context.WithTimeout(WithReviewMode(ctx, mode), m.timeout)
 	defer cancel()
 
 	runReq := ReviewRequest{
@@ -830,22 +864,45 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		effModel = modelName
 	}
 
+	pkgGraphDiff := computeGoPackageGraphDiff(ctx, repoDir, reviewBase, headNorm, hunks)
+
 	postRes, err := m.poster.PostReview(ctx, PostRequest{
-		Repo:        normRepo,
-		PRNumber:    cand.PRNumber,
-		HeadSHA:     headNorm,
-		BaseSHA:     baseNorm,
-		Mode:        mode,
-		MinSeverity: minSev,
-		Runner:      effRunner,
-		Model:       effModel,
-		Summary:     out.Summary,
-		Findings:    filtered,
-		DiffHunks:   hunks,
-		ReportV2:    reportV2,
+		Repo:             normRepo,
+		PRNumber:         cand.PRNumber,
+		HeadSHA:          headNorm,
+		BaseSHA:          baseNorm,
+		Mode:             mode,
+		MinSeverity:      minSev,
+		Runner:           effRunner,
+		Model:            effModel,
+		Summary:          out.Summary,
+		Findings:         filtered,
+		DiffHunks:        hunks,
+		ReportV2:         reportV2,
+		PackageGraphDiff: pkgGraphDiff,
 	})
 	if err != nil {
 		return handleStepErr(err, out, filtered, postRes.ReportMarkdown)
+	}
+
+	if m.remediationDispatcher != nil && m.remediationRecipient != "" && mode != config.AutoReviewModeDryRun && !postRes.AlreadyPosted {
+		var touched []TouchedInvariant
+		if reportV2 != nil && len(reportV2.MatchedInvariants) > 0 {
+			touched = reportV2.MatchedInvariants
+		} else if mp, ok := m.runner.(*MultiPassRunner); ok && mp.InvariantMatcher == nil {
+			touched = mp.TouchedInvariants
+		}
+		if pkt, ok := BuildRemediationPacket(RemediationBuildInput{
+			Repo:              normRepo,
+			PRNumber:          cand.PRNumber,
+			HeadSHA:           headNorm,
+			BaseSHA:           baseNorm,
+			Summary:           out.Summary,
+			Findings:          filtered,
+			TouchedInvariants: touched,
+		}); ok {
+			_, _ = DispatchRemediationPacket(ctx, m.remediationDispatcher, m.remediationRecipient, mode, pkt, m.log)
+		}
 	}
 
 	status := StatusCompleted

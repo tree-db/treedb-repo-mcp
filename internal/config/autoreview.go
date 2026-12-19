@@ -87,6 +87,7 @@ type AutoReviewConfig struct {
 	OrgDiscovery          *bool    `json:"org_discovery,omitempty"`
 	StaticAnalysisEnabled bool     `json:"static_analysis_enabled,omitempty"`
 	StaticAnalysisTimeout string   `json:"static_analysis_timeout,omitempty"`
+	RetainDefenderGuards  *bool    `json:"retain_defender_guards,omitempty"`
 }
 
 // Configured reports whether any [auto_review] field is populated.
@@ -123,7 +124,8 @@ func (a *AutoReviewConfig) Configured() bool {
 		strings.TrimSpace(a.MCPProfile) != "" ||
 		a.OrgDiscovery != nil ||
 		a.StaticAnalysisEnabled ||
-		strings.TrimSpace(a.StaticAnalysisTimeout) != ""
+		strings.TrimSpace(a.StaticAnalysisTimeout) != "" ||
+		a.RetainDefenderGuards != nil
 }
 
 // EffectivePipelineMode returns the normalized pipeline mode (default "single").
@@ -329,6 +331,19 @@ func (a *AutoReviewConfig) EffectiveStaticAnalysisTimeout() (time.Duration, erro
 		return 0, fmt.Errorf("static_analysis_timeout must be > 0, got %s", d)
 	}
 	return d, nil
+}
+
+// EffectiveRetainDefenderGuards reports whether Pass 3 Defender persists
+// GuardMemoryCandidate invariants for disproved findings. Defaults to true in
+// shadow and comment modes, and false in dry_run mode.
+func (a *AutoReviewConfig) EffectiveRetainDefenderGuards() bool {
+	if a == nil {
+		return true
+	}
+	if a.RetainDefenderGuards != nil {
+		return *a.RetainDefenderGuards
+	}
+	return a.EffectiveMode() != AutoReviewModeDryRun
 }
 
 // Validate enforces fail-closed validation on all [auto_review] fields.
@@ -567,6 +582,8 @@ func decodeAutoReviewConfigJSON(data []byte) (*AutoReviewConfig, error) {
 			a.StaticAnalysisEnabled, fErr = jsoncodec.Bool(val, dt)
 		case "static_analysis_timeout":
 			a.StaticAnalysisTimeout, fErr = jsoncodec.String(val, dt, &scratch)
+		case "retain_defender_guards":
+			a.RetainDefenderGuards, fErr = jsoncodec.BoolPtr(val, dt)
 		default:
 			fErr = fmt.Errorf("unknown auto_review key %q", string(key))
 		}
@@ -760,6 +777,12 @@ func setAutoReviewTOMLKey(a *AutoReviewConfig, key, valRaw string) error {
 			return fmt.Errorf("auto_review.static_analysis_timeout: %w", err)
 		}
 		a.StaticAnalysisTimeout = v
+	case "retain_defender_guards":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.retain_defender_guards: %w", err)
+		}
+		a.RetainDefenderGuards = &v
 	default:
 		return fmt.Errorf("unknown auto_review key %q", key)
 	}
@@ -854,5 +877,8 @@ func writeAutoReviewTOML(b *strings.Builder, a AutoReviewConfig) {
 	}
 	if strings.TrimSpace(a.StaticAnalysisTimeout) != "" {
 		fmt.Fprintf(b, "static_analysis_timeout = %s\n", strconv.Quote(a.StaticAnalysisTimeout))
+	}
+	if a.RetainDefenderGuards != nil {
+		fmt.Fprintf(b, "retain_defender_guards = %t\n", *a.RetainDefenderGuards)
 	}
 }
