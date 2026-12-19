@@ -1475,7 +1475,6 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       const reviewRead = pending?.reviewRead;
       let reuseNotice: string | undefined;
       let oversizedLineNotice: string | undefined;
-      let budgetNotice: string | undefined;
       if (mcpToolName === "get_file_context" && !event.parentToolCallId) {
         if (reviewRead) {
           const details = event.details as { fullOutputPath?: unknown } | undefined;
@@ -1483,10 +1482,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
             !event.isError && !details?.fullOutputPath && event.content.length === 1 &&
             event.content[0]?.type === "text" && responseBytes <= reviewRead.maxBytes
           ) {
-            const sid = resolveSessionId(ctx);
-            if (reviewCoverage?.observe(reviewRead, sid, tryParseObject(text))) {
-              budgetNotice = reviewCoverage.recordSourceRead(reviewRead.generation, sid);
-            }
+            reviewCoverage?.observe(reviewRead, resolveSessionId(ctx), tryParseObject(text));
           }
           if (reviewRead.omitted.length > 0) {
             reuseNotice = `TreeDB review reuse omitted previously visible ${reviewRead.omitted.join(", ")} (path numbers are 1-based in this request). Follow any continuation using the narrowed range. To reread, request only omitted lines with max_bytes or disable reuse.`;
@@ -1546,7 +1542,6 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       const extraNotices: Array<{ type: "text"; text: string }> = [];
       if (reuseNotice) extraNotices.push({ type: "text", text: reuseNotice });
       if (oversizedLineNotice) extraNotices.push({ type: "text", text: oversizedLineNotice });
-      if (budgetNotice) extraNotices.push({ type: "text", text: budgetNotice });
       if (extraNotices.length > 0) {
         return {
           content: [...event.content, ...extraNotices],
