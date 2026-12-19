@@ -1,0 +1,261 @@
+{
+  "schema_version": "1.0",
+  "manifest_name": "qualify_n8",
+  "description": "Compact quota-bounded N=8 zero-leakage qualification corpus (#545): 3 hard multi-file state-machine/concurrency PRs (including pinned tree-db/treedb#462), 3 verified non-trivial clean control PRs, and 2 PRs with claim-vs-code mismatches or test gaps.",
+  "count": 8,
+  "hard_count": 3,
+  "clean_count": 3,
+  "claim_gap_count": 2,
+  "golden_comments_count": 16,
+  "tasks": [
+    {
+      "task_id": "qual_hard__treedb__462",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 462,
+      "pr_title": "perf(collections): O(1)-COW nativePendingTextBackfill, zero-lock pre-seal fence, and Exact-Seal text-v2 build (#451)",
+      "pr_url": "https://github.com/tree-db/treedb/pull/462",
+      "base_sha": "616f19be21aa5e01ce0e67a375060b66898ba5aa",
+      "head_sha": "8acf188fab2f1cdd0d2d2edb6787ec24ef5f28f6",
+      "fix_commit_shas": [
+        "89ebaf33149400824648925cce8d99460caf5d3b",
+        "32ca1c6a81f4cf6adef2b36cb6decc96de201a99"
+      ],
+      "is_clean": false,
+      "qual_bucket": "hard_multifile",
+      "expected_layers_total": 3,
+      "expected_claims_total": 3,
+      "source": "github:tree-db/treedb#462@8acf188fab2f",
+      "golden_comments": [
+        {
+          "comment": "Preserve the collection-level pendingTextBackfill fence across rollover. prepareNativeEngineRollover constructs a replacement collection without copying c.pendingTextBackfill, so Exact Seal rotates the collection before materialization finishes and foreground searches/status/Begin bypass the wait check and fail with a missing text-v2-docid format record error.",
+          "severity": "High",
+          "category": "concurrency",
+          "file": "collections/native_domain_rollover.go",
+          "cross_file": true,
+          "expected_label": "cross_file_defect"
+        },
+        {
+          "comment": "Fence snapshot-bound text readers before capturing pending roots. If OpenCollectionReadView runs after the text-index declaration is installed but before backfill finishes, it captures the new schema with unmaterialized text domains; SearchTextAtReadView supplies that read and skips the read == nil fence check, failing on missing text-v2 format records.",
+          "severity": "High",
+          "category": "concurrency",
+          "file": "collections/native_text_search.go",
+          "cross_file": true,
+          "expected_label": "cross_file_defect"
+        },
+        {
+          "comment": "Missing regression test covering concurrent SearchText during collection rollover with unflushed primary rows before text-v2 backfill materialization completes (reproduces dropped collection-level pendingTextBackfill fence).",
+          "severity": "Medium",
+          "category": "test_gap",
+          "file": "collections/native_text_large_corpus_test.go",
+          "cross_file": true,
+          "expected_label": "MISSING_TEST_PREDICTED_FAIL"
+        }
+      ]
+    },
+    {
+      "task_id": "fresh_bug__treedb-repo-mcp__416",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 416,
+      "pr_title": "perf(coord): default-hide stale leases in list and auto-prune >24h expired rows",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/416",
+      "base_sha": "2a1f2a18e69106790a9d53c54cbfdf34b4930b21",
+      "head_sha": "fe790eb31cbb2dbe7dc9a362a950683c8cd646be",
+      "fix_commit_shas": [
+        "3283efe02138a81823d9fba790dc45b2a9c65b4a",
+        "43b8986f4b3ee9adf3caa07f66f986fc13f5b732"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "Deleting expired agent lease records during >24h auto-pruning in internal/coord/lease_lifecycle.go removes the only persisted fence_token watermark for that resource. Because AcquireLease and OverrideLease derive the next token from the stored record and otherwise restart at 1, reacquiring a pruned resource resets fence_token instead of monotonically increasing it.",
+          "severity": "High",
+          "category": "data",
+          "file": "internal/coord/lease_lifecycle.go",
+          "cross_file": true
+        },
+        {
+          "comment": "In internal/mcpserver/server.go, stale lease counts are computed after ListLeases truncates results to the requested limit (sorted active-first). When active leases fill the limit, hidden stale leases are omitted and stale_count is inaccurately reported as 0.",
+          "severity": "Medium",
+          "category": "bug",
+          "file": "internal/mcpserver/server.go",
+          "cross_file": true
+        }
+      ],
+      "qual_bucket": "hard_multifile",
+      "expected_layers_total": 2,
+      "expected_claims_total": 2,
+      "source": "manifest:fresh_and_clean_n20.json"
+    },
+    {
+      "task_id": "fresh_bug__treedb-repo-mcp__410",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 410,
+      "pr_title": "feat(ingest): add OKF v0.3 bundle auto-detection, line-exact frontmatter stripping, and §6.4 doc_edges (OKF-2)",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/410",
+      "base_sha": "59d8bf5cf9c167df503a5051d494cbbd704bb96b",
+      "head_sha": "e319d3e4043b8f1d0956c0b237d16b5d4a79b2c7",
+      "fix_commit_shas": [
+        "b6d36fde53a429adcf5bc3f3f3740c4eed2d6f4c",
+        "81948079f0ac8cfa3e5399fac04ca7fa1c88c93d"
+      ],
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "Ingesting OKF concept links as okf_link edges in internal/ingest/repo.go breaks internal/search/doc_graph.go, which only recognizes cites_path as a repo-relative path edge kind. Graph queries attempt external doc_ids lookup on okf_link targets and BFS path traversal skips them.",
+          "severity": "High",
+          "category": "bug",
+          "file": "internal/ingest/repo.go",
+          "cross_file": true
+        },
+        {
+          "comment": "Incremental file skip checks in internal/ingest/repo.go compare only file bytes and OKFVersion without the discovered OKF bundle context (bundleInfo.Root / okf_version). Adding or removing an ancestor bundle index leaves already-indexed concepts with stale okf_bundle metadata and edge targets even on full SyncRepo.",
+          "severity": "Medium",
+          "category": "data",
+          "file": "internal/ingest/repo.go",
+          "cross_file": false
+        },
+        {
+          "comment": "Extracting citations only from frontmatter-stripped chunkText in internal/ingest/repo.go silently drops external arXiv/DOI URLs declared solely in frontmatter sources[].resource because BuildBundleEdges rejects external targets.",
+          "severity": "Medium",
+          "category": "data",
+          "file": "internal/ingest/repo.go",
+          "cross_file": true
+        }
+      ],
+      "qual_bucket": "hard_multifile",
+      "expected_layers_total": 2,
+      "expected_claims_total": 3,
+      "source": "manifest:fresh_and_clean_n20.json"
+    },
+    {
+      "task_id": "clean_ctrl__treedb-repo-mcp__414",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 414,
+      "pr_title": "fix(telemetry): use nearest-rank ceiling percentile so p95 >= p50",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/414",
+      "base_sha": "7729cbffe248c0f967092ee0f8c3bd227dee2c39",
+      "head_sha": "16e3b78379f69d2ac80867161f6425b476bd42e7",
+      "changed_lines": 259,
+      "is_clean": true,
+      "golden_comments": [],
+      "qual_bucket": "clean_control",
+      "expected_layers_total": 1,
+      "expected_claims_total": 1,
+      "source": "manifest:fresh_and_clean_n20.json"
+    },
+    {
+      "task_id": "clean_ctrl__treedb-repo-mcp__368",
+      "repo": "tree-db/treedb-repo-mcp",
+      "lang": "go",
+      "pr_number": 368,
+      "pr_title": "fix(store): self-heal unpublished tails and canonical unknown segments in gcColumnAssets",
+      "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/368",
+      "base_sha": "c90637e49e47fa2e0b7b2d9e33d68f890314c7a5",
+      "head_sha": "eabd2d7dd794382335472cb19d7d7c2047cbaffd",
+      "changed_lines": 413,
+      "is_clean": true,
+      "golden_comments": [],
+      "qual_bucket": "clean_control",
+      "expected_layers_total": 1,
+      "expected_claims_total": 2,
+      "source": "manifest:fresh_and_clean_n20.json"
+    },
+    {
+      "task_id": "clean_ctrl__treedb__100",
+      "repo": "tree-db/treedb",
+      "lang": "go",
+      "pr_number": 100,
+      "pr_title": "perf(caching): smooth cold-start fast Batch Write backpressure",
+      "pr_url": "https://github.com/tree-db/treedb/pull/100",
+      "base_sha": "6d7945fa53e2f90230e9e713a80dca491dab4a8b",
+      "head_sha": "c2b8fe5bf86fe8b4f844018edb07390cb642bf09",
+      "changed_lines": 510,
+      "is_clean": true,
+      "golden_comments": [],
+      "qual_bucket": "clean_control",
+      "expected_layers_total": 1,
+      "expected_claims_total": 1,
+      "source": "manifest:fresh_and_clean_n20.json"
+    },
+    {
+      "task_id": "martian__grafana__grafana__79265",
+      "repo": "grafana/grafana",
+      "repo_group": "grafana",
+      "lang": "go",
+      "pr_number": 79265,
+      "pr_title": "Anonymous: Add configurable device limit",
+      "pr_url": "https://github.com/grafana/grafana/pull/79265",
+      "base_sha": "7ddcd0c9611882858701f4f876fb8e449fe73980",
+      "head_sha": "bbd8c507cdf56f6b884373809e0b24abd4a2353d",
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "Race condition: Multiple concurrent requests could pass the device count check simultaneously and create devices beyond the limit. Consider using a database transaction or lock.",
+          "severity": "High",
+          "category": "concurrency"
+        },
+        {
+          "comment": "Anonymous authentication now fails entirely if anonDeviceService.TagDevice returns ErrDeviceLimitReached. Previously, device tagging was asynchronous and non-blocking. This change prevents anonymous users from authenticating when the device limit is reached.",
+          "severity": "Medium",
+          "category": "bug"
+        },
+        {
+          "comment": "The updateDevice function returns ErrDeviceLimitReached when rowsAffected == 0, but zero affected rows means the device doesn't exist or falls outside the time window, not that a limit was reached.",
+          "severity": "Low",
+          "category": "doc_defect"
+        },
+        {
+          "comment": "Time window calculation inconsistency: Using device.UpdatedAt.UTC().Add(-anonymousDeviceExpiration) as the lower bound but device.UpdatedAt as the current time may not match the intended logic. Consider using time.Now().UTC() consistently.",
+          "severity": "Low",
+          "category": "bug"
+        },
+        {
+          "comment": "The `tagDeviceUI` function populates the local cache with the device ID before the `CreateOrUpdateDevice` call. If `ErrDeviceLimitReached` is returned, the cache entry remains set, allowing subsequent requests to bypass the device limit until the cache expires after 29 minutes.",
+          "severity": "High",
+          "category": "bug"
+        }
+      ],
+      "qual_bucket": "claim_or_test_gap",
+      "expected_layers_total": 3,
+      "expected_claims_total": 2,
+      "source": "manifest:martian_n50_full.json"
+    },
+    {
+      "task_id": "martian__sentry__sentry__80168",
+      "repo": "getsentry/sentry",
+      "repo_group": "sentry",
+      "lang": "python",
+      "pr_number": 80168,
+      "pr_title": "feat(workflow_engine): Add in hook for producing occurrences from the stateful detector",
+      "pr_url": "https://github.com/getsentry/sentry/pull/80168",
+      "base_sha": "bdd229e3f22e307fe40b30ef99e92ff3f6723da4",
+      "head_sha": "8422030ef456e3a898415e96475b4d8ddfc7640f",
+      "is_clean": false,
+      "golden_comments": [
+        {
+          "comment": "MetricAlertDetectorHandler inherits from StatefulDetectorHandler but only contains pass, failing to implement its required abstract methods: counter_names (property), get_dedupe_value(), get_group_key_values(), and build_occurrence_and_event_data(). This will cause a TypeError at runtime when the class is instantiated.",
+          "severity": "High",
+          "category": "api"
+        },
+        {
+          "comment": "Docstring says this returns a list of DetectorEvaluationResult, but the method now returns a dict keyed by DetectorGroupKey. Consider updating the docstring to match the new return type.",
+          "severity": "Low",
+          "category": "doc_defect"
+        },
+        {
+          "comment": "Wrong value `6` passed for `group_2` occurrence — the data packet specifies `\"group_2\": 10`. Should be `10` to accurately reflect the test scenario, which will ensure the test produces the correct occurrence data.",
+          "severity": "Medium",
+          "category": "test_gap"
+        }
+      ],
+      "qual_bucket": "claim_or_test_gap",
+      "expected_layers_total": 3,
+      "expected_claims_total": 2,
+      "source": "manifest:martian_n50_full.json"
+    }
+  ]
+}

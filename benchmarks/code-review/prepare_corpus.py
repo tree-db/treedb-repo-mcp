@@ -6,7 +6,7 @@ Stdlib-only Python 3 tooling for tree-db/treedb-repo-mcp#429 (Wave 1A).
 Capabilities:
   - --validate-manifests: offline structural, count, and schema validation for
     martian_n20_pilot.json, martian_n50_full.json, fresh_and_clean_n20.json,
-    and memory_drift_n15.json.
+    memory_drift_n15.json, and qualify_n8.json.
   - --prepare-repos: shallow, commit-exact isolated repository checkouts pinned
     to each task's base_sha and head_sha without post-head_sha refs or tags,
     followed immediately by validate_zero_leakage().
@@ -94,7 +94,9 @@ EXPECTED_MANIFEST_FILES = {
     "martian_n50": "martian_n50_full.json",
     "fresh_clean": "fresh_and_clean_n20.json",
     "memory_drift": "memory_drift_n15.json",
+    "qualify_n8": "qualify_n8.json",
 }
+VALID_QUAL_BUCKETS = frozenset({"hard_multifile", "clean_control", "claim_or_test_gap"})
 
 PSEUDO_REF_FILES = (
     "FETCH_HEAD",
@@ -1389,6 +1391,78 @@ def validate_manifests(manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR) -> dic
     if stale_rule_count < 10:
         errors.append(f"memory_drift: expected >= 10 stale rules, got {stale_rule_count}")
 
+    # --- 5. qualify_n8.json ---
+    q8 = loaded["qualify_n8"]
+    q8_tasks = q8.get("tasks")
+    if q8.get("schema_version") != SCHEMA_VERSION:
+        errors.append(f"qualify_n8: unexpected schema_version {q8.get('schema_version')!r}")
+    if not isinstance(q8_tasks, list):
+        errors.append("qualify_n8: tasks must be a list")
+        q8_tasks = []
+    if not (6 <= len(q8_tasks) <= 8) or q8.get("count") != len(q8_tasks):
+        errors.append(
+            f"qualify_n8: expected 6..8 tasks with matching count, got count={q8.get('count')} len={len(q8_tasks)}"
+        )
+
+    seen_q8: set[str] = set()
+    q8_hard = 0
+    q8_clean = 0
+    q8_claim_gap = 0
+    q8_golden_total = 0
+    for idx, t in enumerate(q8_tasks):
+        q8_golden_total += _validate_task_common(
+            t, ctx=f"qualify_n8[{idx}]", seen_ids=seen_q8, errors=errors
+        )
+        if not isinstance(t, dict):
+            continue
+        bucket = t.get("qual_bucket")
+        if not isinstance(bucket, str) or bucket not in VALID_QUAL_BUCKETS:
+            errors.append(f"qualify_n8[{idx}]: invalid qual_bucket {bucket!r}")
+            continue
+        is_clean = t.get("is_clean")
+        if bucket == "clean_control":
+            q8_clean += 1
+            if is_clean is not True:
+                errors.append(f"qualify_n8[{idx}]: clean_control task must have is_clean=true")
+            changed_lines = t.get("changed_lines")
+            if not isinstance(changed_lines, int) or isinstance(changed_lines, bool) or changed_lines < 20:
+                errors.append(
+                    f"qualify_n8[{idx}]: clean_control task must have changed_lines >= 20, got {changed_lines!r}"
+                )
+        elif bucket == "hard_multifile":
+            q8_hard += 1
+            if is_clean is not False:
+                errors.append(f"qualify_n8[{idx}]: hard_multifile task must have is_clean=false")
+            if not t.get("fix_commit_shas"):
+                errors.append(
+                    f"qualify_n8[{idx}]: hard_multifile task must record fix_commit_shas for zero-leakage checks"
+                )
+        else:
+            q8_claim_gap += 1
+            if is_clean is not False:
+                errors.append(f"qualify_n8[{idx}]: claim_or_test_gap task must have is_clean=false")
+        for exp_field in ("expected_layers_total", "expected_claims_total"):
+            exp_val = t.get(exp_field)
+            if not isinstance(exp_val, int) or isinstance(exp_val, bool) or exp_val < 1:
+                errors.append(
+                    f"qualify_n8[{idx}]: {exp_field} must be a positive integer >= 1, got {exp_val!r}"
+                )
+
+    if q8_hard < 2 or q8_clean < 2 or q8_claim_gap < 1:
+        errors.append(
+            f"qualify_n8: expected >=2 hard_multifile, >=2 clean_control, >=1 claim_or_test_gap; "
+            f"got hard={q8_hard}, clean={q8_clean}, claim_gap={q8_claim_gap}"
+        )
+    for field, actual in (
+        ("hard_count", q8_hard),
+        ("clean_count", q8_clean),
+        ("claim_gap_count", q8_claim_gap),
+        ("golden_comments_count", q8_golden_total),
+    ):
+        declared = q8.get(field)
+        if declared is not None and (isinstance(declared, bool) or declared != actual):
+            errors.append(f"qualify_n8: declared {field}={declared} != actual {actual}")
+
     if errors:
         raise CorpusError("manifest validation failed:\n  - " + "\n  - ".join(errors))
 
@@ -1404,6 +1478,11 @@ def validate_manifests(manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR) -> dic
         "memory_drift": len(md_tasks),
         "memory_drift_active_rules": active_rule_count,
         "memory_drift_stale_rules": stale_rule_count,
+        "qualify_n8": len(q8_tasks),
+        "qualify_n8_hard": q8_hard,
+        "qualify_n8_clean": q8_clean,
+        "qualify_n8_claim_gap": q8_claim_gap,
+        "qualify_n8_golden_comments": q8_golden_total,
     }
 
 
@@ -2048,7 +2127,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--validate-manifests",
         action="store_true",
-        help="Run offline structural, count, and schema validation across all 4 manifests.",
+        help="Run offline structural, count, and schema validation across all 5 manifests.",
     )
     p.add_argument(
         "--prepare-repos",
@@ -2143,7 +2222,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"martian_n20={summary['martian_n20']}, "
                 f"martian_n50={summary['martian_n50']} ({summary['martian_n50_golden_comments']} golden comments), "
                 f"fresh_clean={summary['fresh_clean']} ({summary['fresh_clean_bug']} bug, {summary['fresh_clean_clean']} clean), "
-                f"memory_drift={summary['memory_drift']} ({summary['memory_drift_active_rules']} active rules, {summary['memory_drift_stale_rules']} stale rules)"
+                f"memory_drift={summary['memory_drift']} ({summary['memory_drift_active_rules']} active rules, {summary['memory_drift_stale_rules']} stale rules), "
+                f"qualify_n8={summary['qualify_n8']} ({summary['qualify_n8_hard']} hard, {summary['qualify_n8_clean']} clean, {summary['qualify_n8_claim_gap']} claim_gap)"
             )
 
         if args.prepare_repos:
