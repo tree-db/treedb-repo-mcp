@@ -2418,3 +2418,245 @@ func SwitchCaseExprCappedAllocSafe(n int) {
 	expectRule("SwitchCaseExprMultipleClausesWarns", "SwitchCaseExprCappedAllocSafe", "unbounded-alloc-from-input", 1)
 	expectNone("SwitchCaseExprCappedAllocSafe", "")
 }
+
+func TestGoPerfLifecycleAnalyzer_CodexRound8Findings(t *testing.T) {
+	t.Run("InitOrdinalsStableAcrossHunkFilter", func(t *testing.T) {
+		src := `package sample
+
+var firstInit int
+var secondInit int
+
+func init() {
+	firstInit = 1
+}
+
+func init() {
+	secondInit = 2
+}
+`
+		dir := t.TempDir()
+		rel := "inits.go"
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(src), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		secondInitLine := 0
+		for i, ln := range strings.Split(src, "\n") {
+			if strings.Contains(ln, "secondInit = 2") {
+				secondInitLine = i + 1
+				break
+			}
+		}
+		if secondInitLine == 0 {
+			t.Fatalf("secondInit line not found")
+		}
+		hunks := map[string][]DiffHunk{
+			rel: {{NewStart: secondInitLine, NewCount: 1}},
+		}
+		baseSpans := collectChangedFuncSpans(dir, []string{rel}, nil, false)
+		headSpans := collectChangedFuncSpans(dir, []string{rel}, hunks, true)
+		if len(baseSpans) != 2 || baseSpans[0].key != "init#0" || baseSpans[1].key != "init#1" {
+			t.Fatalf("unexpected base spans: %+v", baseSpans)
+		}
+		if len(headSpans) != 1 || headSpans[0].key != "init#1" {
+			t.Fatalf("expected head span key init#1 matching base, got: %+v", headSpans)
+		}
+	})
+
+	t.Run("LoopPostAndReacquire", func(t *testing.T) {
+		const src = `package sample
+
+import (
+	"context"
+	"os"
+)
+
+type semType struct{}
+
+func (semType) Acquire(context.Context, int64) error { return nil }
+func (semType) Release(int64)                        {}
+
+func LoopPostInvalidatesCapWarns(n int, more func() bool) []byte {
+	if n > 1024 {
+		return nil
+	}
+	for ; more(); n *= 2 {
+	}
+	return make([]byte, n)
+}
+
+func LoopPostContinueInvalidatesCapWarns(n int, more, skip func() bool) []byte {
+	if n > 1024 {
+		return nil
+	}
+	for ; more(); n *= 2 {
+		if skip() {
+			continue
+		}
+		return nil
+	}
+	return make([]byte, n)
+}
+
+func LoopPostBreakStillInvalidatesCapWarns(n int, more, done func() bool) []byte {
+	if n > 1024 {
+		return nil
+	}
+	for ; more(); n *= 2 {
+		if done() {
+			break
+		}
+	}
+	return make([]byte, n)
+}
+
+func LoopPostNonEnlargingSafe(n int, more func() bool) []byte {
+	if n > 1024 {
+		return nil
+	}
+	for ; more(); n /= 2 {
+	}
+	return make([]byte, n)
+}
+
+func LoopPostUnrelatedSafe(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	for i := 0; i < 4; i += 1 {
+	}
+	return make([]byte, n)
+}
+
+func ReacquireLeaksFirst() {
+	f, _ := os.Open("a")
+	f, _ = os.Open("b")
+	defer f.Close()
+}
+
+func ReacquireBothUnclosedLeaksBoth() {
+	f, _ := os.Open("a")
+	f, _ = os.Open("b")
+	_ = f
+}
+
+func ReacquireAfterCloseSafe() {
+	f, _ := os.Open("a")
+	f.Close()
+	f, _ = os.Open("b")
+	defer f.Close()
+}
+
+func ReacquireSameBlockRedeclareLeaksFirst() {
+	f, err1 := os.Open("a")
+	f, err2 := os.Open("b")
+	_, _ = err1, err2
+	defer f.Close()
+}
+
+func ReacquireInErrBranchSafe() error {
+	f, err := os.Open("a")
+	if err != nil {
+		f, err = os.Open("b")
+		if err != nil {
+			return err
+		}
+	}
+	defer f.Close()
+	return nil
+}
+
+func ReacquireErrorOnlyAcquireLeaksFirst(ctx context.Context, sem semType) {
+	err := sem.Acquire(ctx, 1)
+	err = sem.Acquire(ctx, 1)
+	_ = err
+	sem.Release(1)
+}
+`
+		dir := t.TempDir()
+		rel := "codex_r8.go"
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(src), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		spans := collectChangedFuncSpans(dir, []string{rel}, nil, true)
+		diags := analyzeGoResourceLifecycle(spans, nil)
+
+		lineOf := func(substr string) int {
+			t.Helper()
+			for i, ln := range strings.Split(src, "\n") {
+				if strings.Contains(ln, substr) {
+					return i + 1
+				}
+			}
+			t.Fatalf("substring %q not found in fixture", substr)
+			return 0
+		}
+
+		diagsInFunc := func(funcName, nextFuncName string) []StaticDiagnostic {
+			start := lineOf("func " + funcName)
+			end := 1 << 30
+			if nextFuncName != "" {
+				end = lineOf("func " + nextFuncName)
+			}
+			var out []StaticDiagnostic
+			for _, d := range diags {
+				if d.Line >= start && d.Line < end {
+					out = append(out, d)
+				}
+			}
+			return out
+		}
+
+		expectRule := func(funcName, nextFuncName, rule string, wantCount int) {
+			t.Helper()
+			got := diagsInFunc(funcName, nextFuncName)
+			count := 0
+			for _, d := range got {
+				if d.Rule == rule {
+					count++
+				}
+			}
+			if count != wantCount || len(got) != wantCount {
+				t.Errorf("%s: want %d %q diagnostic(s) and 0 others, got: %+v", funcName, wantCount, rule, got)
+			}
+		}
+
+		expectNone := func(funcName, nextFuncName string) {
+			t.Helper()
+			if got := diagsInFunc(funcName, nextFuncName); len(got) != 0 {
+				t.Errorf("%s: expected 0 diagnostics, got: %+v", funcName, got)
+			}
+		}
+
+		expectLeakAt := func(funcName, nextFuncName string, wantLine int, wantSubstr string) {
+			t.Helper()
+			got := diagsInFunc(funcName, nextFuncName)
+			if len(got) != 1 || got[0].Rule != "resource-leak-early-return" || got[0].Line != wantLine || !strings.Contains(got[0].Message, wantSubstr) {
+				t.Errorf("%s: want 1 resource-leak-early-return at line %d containing %q, got: %+v", funcName, wantLine, wantSubstr, got)
+			}
+		}
+
+		// Loop-post cap invalidation tests.
+		expectRule("LoopPostInvalidatesCapWarns", "LoopPostContinueInvalidatesCapWarns", "unbounded-alloc-from-input", 1)
+		expectRule("LoopPostContinueInvalidatesCapWarns", "LoopPostBreakStillInvalidatesCapWarns", "unbounded-alloc-from-input", 1)
+		expectRule("LoopPostBreakStillInvalidatesCapWarns", "LoopPostNonEnlargingSafe", "unbounded-alloc-from-input", 1)
+		expectNone("LoopPostNonEnlargingSafe", "LoopPostUnrelatedSafe")
+		expectNone("LoopPostUnrelatedSafe", "ReacquireLeaksFirst")
+
+		// Reacquisition leak tests.
+		fnStart := lineOf("func ReacquireLeaksFirst")
+		expectLeakAt("ReacquireLeaksFirst", "ReacquireBothUnclosedLeaksBoth", fnStart+2, fmt.Sprintf("acquired at line %d on \"f\"", fnStart+1))
+		bothDiags := diagsInFunc("ReacquireBothUnclosedLeaksBoth", "ReacquireAfterCloseSafe")
+		bothStart := lineOf("func ReacquireBothUnclosedLeaksBoth")
+		if len(bothDiags) != 2 ||
+			bothDiags[0].Rule != "resource-leak-early-return" || !strings.Contains(bothDiags[0].Message, fmt.Sprintf("acquired at line %d on \"f\"", bothStart+1)) ||
+			bothDiags[1].Rule != "resource-leak-early-return" || !strings.Contains(bothDiags[1].Message, fmt.Sprintf("acquired at line %d on \"f\"", bothStart+2)) {
+			t.Errorf("ReacquireBothUnclosedLeaksBoth: want 2 resource-leak-early-return diagnostics for both opens, got: %+v", bothDiags)
+		}
+		expectNone("ReacquireAfterCloseSafe", "ReacquireSameBlockRedeclareLeaksFirst")
+		redeclStart := lineOf("func ReacquireSameBlockRedeclareLeaksFirst")
+		expectLeakAt("ReacquireSameBlockRedeclareLeaksFirst", "ReacquireInErrBranchSafe", redeclStart+2, fmt.Sprintf("acquired at line %d on \"f\"", redeclStart+1))
+		expectNone("ReacquireInErrBranchSafe", "ReacquireErrorOnlyAcquireLeaksFirst")
+		semStart := lineOf("func ReacquireErrorOnlyAcquireLeaksFirst")
+		expectLeakAt("ReacquireErrorOnlyAcquireLeaksFirst", "", semStart+2, fmt.Sprintf("acquired at line %d on \"sem\"", semStart+1))
+	})
+}

@@ -292,6 +292,11 @@ func collectChangedFuncSpans(worktreeDir string, changedGoFiles []string, diffHu
 			if !ok || fd.Name == nil || fd.Body == nil {
 				continue
 			}
+			key := canonicalFuncDeclKey(fd)
+			if key == "init" {
+				key = fmt.Sprintf("init#%d", initIdx)
+				initIdx++
+			}
 			startLine := fset.Position(fd.Pos()).Line
 			endLine := fset.Position(fd.End()).Line
 			inHunk := true
@@ -306,11 +311,6 @@ func collectChangedFuncSpans(worktreeDir string, changedGoFiles []string, diffHu
 			}
 			if onlyInHunk && !inHunk {
 				continue
-			}
-			key := canonicalFuncDeclKey(fd)
-			if key == "init" {
-				key = fmt.Sprintf("init#%d", initIdx)
-				initIdx++
 			}
 			spans = append(spans, goFuncSpan{
 				relPath:   relPath,
@@ -849,6 +849,17 @@ func (lc *lifecycleChecker) emit(d StaticDiagnostic) {
 	lc.diags = append(lc.diags, d)
 }
 
+func (lc *lifecycleChecker) recordHeldAcquire(held map[string]*resourceAcquire, acq *resourceAcquire, line int) {
+	if acq == nil {
+		return
+	}
+	key := acq.heldKey()
+	if prev, exists := held[key]; exists && prev != acq {
+		lc.emitLeak(prev, line, "reassignment")
+	}
+	held[key] = acq
+}
+
 func (lc *lifecycleChecker) emitLeak(acq *resourceAcquire, leakLine int, reason string) {
 	if lc.quiet || acq == nil || acq.reported {
 		return
@@ -1269,7 +1280,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 				}
 			}
 			if acq, ok := lc.matchAssignAcquire(s, stmtLine); ok {
-				curHeld[acq.heldKey()] = acq
+				lc.recordHeldAcquire(curHeld, acq, stmtLine)
 				lastAssignAcq = acq
 				continue
 			}
@@ -1556,24 +1567,51 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 				}
 			}
 			lc.checkExprsInStmt(s.Cond, curLocked, curCapped)
-			lc.checkExprsInStmt(s.Post, curLocked, curCapped)
 			frameIdx := lc.pushBreakFrame(labels, true)
 			bodyHeld, bodyLocked, bodyCapped, bodyExits := lc.walkBlock(s.Body, curHeld, curLocked, curCapped)
 			frame := lc.popBreakFrame(frameIdx)
+
+			applyPost := func(st branchState) (branchState, bool) {
+				if s.Post == nil {
+					return st, false
+				}
+				pHeld, pLocked, pCapped, pExits := lc.walkStmts([]ast.Stmt{s.Post}, st.held, st.locked, st.capped, false)
+				return branchState{held: pHeld, locked: pLocked, capped: pCapped}, pExits
+			}
 
 			var surviving []branchState
 			surviving = append(surviving, frame.breaks...)
 			if s.Cond != nil {
 				// Conditional loops may exit after zero iterations, after a continue,
-				// or after completing the body.
+				// or after completing the body. Apply s.Post to surviving body
+				// fallthrough and continue paths before merging continuation states.
 				surviving = append(surviving, branchState{
 					held:   curHeld,
 					locked: curLocked,
 					capped: curCapped,
 				})
-				surviving = append(surviving, frame.continues...)
+				for _, cont := range frame.continues {
+					if postState, postExits := applyPost(cont); !postExits {
+						surviving = append(surviving, postState)
+					}
+				}
 				if !bodyExits {
-					surviving = append(surviving, branchState{
+					if postState, postExits := applyPost(branchState{
+						held:   bodyHeld,
+						locked: bodyLocked,
+						capped: bodyCapped,
+					}); !postExits {
+						surviving = append(surviving, postState)
+					}
+				}
+			} else if s.Post != nil {
+				// Still evaluate s.Post on surviving continue/fallthrough paths of
+				// an unconditional loop even though only breaks exit the loop.
+				for _, cont := range frame.continues {
+					applyPost(cont)
+				}
+				if !bodyExits {
+					applyPost(branchState{
 						held:   bodyHeld,
 						locked: bodyLocked,
 						capped: bodyCapped,
@@ -2328,7 +2366,7 @@ func (lc *lifecycleChecker) checkDeclStmt(ds *ast.DeclStmt, held, locked map[str
 		}
 		specLine := lc.span.fset.Position(vs.Pos()).Line
 		if acq, ok := lc.matchValueSpecAcquire(vs, specLine); ok {
-			held[acq.heldKey()] = acq
+			lc.recordHeldAcquire(held, acq, specLine)
 			lastAcq = acq
 		}
 	}
