@@ -64,6 +64,7 @@ type MemoryRecord struct {
 	ID                 string            `json:"id"`
 	Namespace          string            `json:"namespace"`
 	Kind               string            `json:"kind"`
+	InvariantClass     string            `json:"invariant_class,omitempty"`
 	Tier               string            `json:"tier,omitempty"`
 	VerificationStatus string            `json:"verification_status,omitempty"`
 	Confidence         float64           `json:"confidence,omitempty"`
@@ -104,6 +105,7 @@ type MemoryView struct {
 	Score              float64           `json:"score,omitempty"`
 	Namespace          string            `json:"namespace"`
 	Kind               string            `json:"kind"`
+	InvariantClass     string            `json:"invariant_class,omitempty"`
 	Tier               string            `json:"tier"`
 	VerificationStatus string            `json:"verification_status"`
 	Confidence         float64           `json:"confidence"`
@@ -144,6 +146,7 @@ type MemoryView struct {
 type RetainInput struct {
 	Namespace          string            `json:"namespace,omitempty"`
 	Kind               string            `json:"kind,omitempty"`
+	InvariantClass     string            `json:"invariant_class,omitempty"`
 	Tier               string            `json:"tier,omitempty"`
 	VerificationStatus string            `json:"verification_status,omitempty"`
 	Confidence         *float64          `json:"confidence,omitempty"`
@@ -548,6 +551,10 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 	if !validKinds[kind] {
 		return MemoryView{}, fmt.Errorf("unsupported memory kind %q (want fact, decision, gotcha, preference, or procedure)", in.Kind)
 	}
+	invClass, err := NormalizeInvariantClass(in.InvariantClass)
+	if err != nil {
+		return MemoryView{}, err
+	}
 	tier := strings.ToLower(strings.TrimSpace(in.Tier))
 	if tier == "" {
 		if kind == "procedure" {
@@ -611,8 +618,8 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 	srcAgent := strings.TrimSpace(in.SourceAgentID)
 
 	// Run secret-scanning gate across ALL persisted user-supplied text fields BEFORE persisting.
-	scanInputs := make([]string, 0, 7+len(in.Tags)+len(linkedPaths)+len(linkedSymbols))
-	scanInputs = append(scanInputs, rawNamespace, ns, title, body, linkedCommitInput, srcTurn, srcAgent)
+	scanInputs := make([]string, 0, 8+len(in.Tags)+len(linkedPaths)+len(linkedSymbols))
+	scanInputs = append(scanInputs, rawNamespace, ns, invClass, title, body, linkedCommitInput, srcTurn, srcAgent)
 	scanInputs = append(scanInputs, in.Tags...)
 	scanInputs = append(scanInputs, linkedPaths...)
 	scanInputs = append(scanInputs, linkedSymbols...)
@@ -730,6 +737,7 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 		ID:                 newID,
 		Namespace:          ns,
 		Kind:               kind,
+		InvariantClass:     invClass,
 		Tier:               tier,
 		VerificationStatus: verStatus,
 		Confidence:         conf,
@@ -1981,76 +1989,9 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 			v.InjectionWarning = true
 			v.InjectionSignals = sigs
 		}
-		if !opts.SkipDriftCheck && targetSHA != "" && len(m.rec.LinkedPaths) > 0 && m.rec.LinkedCommitSHA != "" {
-			v.CheckedCommitSHA = targetSHA
-			if m.rec.LinkedCommitSHA != targetSHA {
-				dc, ok := diffCache[m.rec.LinkedCommitSHA]
-				if !ok {
-					var driftErr error
-					dc, driftErr = s.cachedCommitDrift(ctx, repoDir, m.rec.LinkedCommitSHA, targetSHA)
-					if driftErr != nil {
-						return RecallResponse{}, driftErr
-					}
-					diffCache[m.rec.LinkedCommitSHA] = dc
-				}
-				if dc.unreachable {
-					v.StaleCodeWarning = true
-					v.StaleCodeReason = fmt.Sprintf("linked commit %s is unreachable in git", shortSHA(m.rec.LinkedCommitSHA))
-				} else {
-					var changed []string
-					seenChanged := make(map[string]struct{})
-					for _, lp := range m.rec.displayLinkedPaths() {
-						lpBase, _ := SplitPathPageAnchor(lp)
-						if _, hit := dc.changed[lpBase]; hit {
-							if _, dup := seenChanged[lp]; !dup {
-								seenChanged[lp] = struct{}{}
-								changed = append(changed, lp)
-							}
-						}
-					}
-					if len(changed) > 0 {
-						sort.Strings(changed)
-						v.StaleCodeWarning = true
-						v.ChangedPaths = changed
-						v.StaleCodeReason = fmt.Sprintf("%d linked file(s) changed between %s and %s", len(changed), shortSHA(m.rec.LinkedCommitSHA), shortSHA(targetSHA))
-					}
-				}
-			}
-		}
-		// Non-git corpus or untracked document SHA-256 drift check via repo_files_meta.
-		// Runs independently of git commit drift (when no explicit git ref was supplied)
-		// so memories linked to both git-tracked files and untracked PDFs report all drift.
-		if !opts.SkipDriftCheck && !explicitGitRef && len(m.rec.LinkedFileHashes) > 0 {
-			drifted := s.detectDocHashDrift(m.rec.LinkedFileHashes, fileHashCache)
-			if len(drifted) > 0 {
-				docReason := fmt.Sprintf("[STALE_DOC_DRIFT] %d linked document(s) changed or removed since memory capture", len(drifted))
-				if !v.StaleCodeWarning {
-					v.StaleCodeWarning = true
-					v.ChangedPaths = drifted
-					v.StaleCodeReason = docReason
-				} else {
-					seenPaths := make(map[string]struct{}, len(v.ChangedPaths)+len(drifted))
-					merged := make([]string, 0, len(v.ChangedPaths)+len(drifted))
-					for _, p := range v.ChangedPaths {
-						if _, dup := seenPaths[p]; !dup {
-							seenPaths[p] = struct{}{}
-							merged = append(merged, p)
-						}
-					}
-					for _, p := range drifted {
-						if _, dup := seenPaths[p]; !dup {
-							seenPaths[p] = struct{}{}
-							merged = append(merged, p)
-						}
-					}
-					sort.Strings(merged)
-					v.ChangedPaths = merged
-					if v.StaleCodeReason == "" {
-						v.StaleCodeReason = docReason
-					} else {
-						v.StaleCodeReason += "; " + docReason
-					}
-				}
+		if !opts.SkipDriftCheck {
+			if err := s.applyDriftCheck(ctx, repoDir, targetSHA, explicitGitRef, m.rec, &v, diffCache, fileHashCache); err != nil {
+				return RecallResponse{}, err
 			}
 		}
 		returnedIDs = append(returnedIDs, m.rec.ID)
@@ -2253,12 +2194,98 @@ func validateGitRefToken(ref string) error {
 	return nil
 }
 
+func (s *Service) applyDriftCheck(
+	ctx context.Context,
+	repoDir string,
+	targetSHA string,
+	explicitGitRef bool,
+	rec MemoryRecord,
+	v *MemoryView,
+	diffCache map[string]commitDriftCheck,
+	fileHashCache map[string]string,
+) error {
+	if targetSHA != "" && len(rec.LinkedPaths) > 0 && rec.LinkedCommitSHA != "" {
+		v.CheckedCommitSHA = targetSHA
+		if rec.LinkedCommitSHA != targetSHA {
+			dc, ok := diffCache[rec.LinkedCommitSHA]
+			if !ok {
+				var driftErr error
+				dc, driftErr = s.cachedCommitDrift(ctx, repoDir, rec.LinkedCommitSHA, targetSHA)
+				if driftErr != nil {
+					return driftErr
+				}
+				diffCache[rec.LinkedCommitSHA] = dc
+			}
+			if dc.unreachable {
+				v.StaleCodeWarning = true
+				v.StaleCodeReason = fmt.Sprintf("linked commit %s is unreachable in git", shortSHA(rec.LinkedCommitSHA))
+			} else {
+				var changed []string
+				seenChanged := make(map[string]struct{})
+				for _, lp := range rec.displayLinkedPaths() {
+					lpBase, _ := SplitPathPageAnchor(lp)
+					if _, hit := dc.changed[lpBase]; hit {
+						if _, dup := seenChanged[lp]; !dup {
+							seenChanged[lp] = struct{}{}
+							changed = append(changed, lp)
+						}
+					}
+				}
+				if len(changed) > 0 {
+					sort.Strings(changed)
+					v.StaleCodeWarning = true
+					v.ChangedPaths = changed
+					v.StaleCodeReason = fmt.Sprintf("%d linked file(s) changed between %s and %s", len(changed), shortSHA(rec.LinkedCommitSHA), shortSHA(targetSHA))
+				}
+			}
+		}
+	}
+	// Non-git corpus or untracked document SHA-256 drift check via repo_files_meta.
+	// Runs independently of git commit drift (when no explicit git ref was supplied)
+	// so memories linked to both git-tracked files and untracked PDFs report all drift.
+	if !explicitGitRef && len(rec.LinkedFileHashes) > 0 {
+		drifted := s.detectDocHashDrift(rec.LinkedFileHashes, fileHashCache)
+		if len(drifted) > 0 {
+			docReason := fmt.Sprintf("[STALE_DOC_DRIFT] %d linked document(s) changed or removed since memory capture", len(drifted))
+			if !v.StaleCodeWarning {
+				v.StaleCodeWarning = true
+				v.ChangedPaths = drifted
+				v.StaleCodeReason = docReason
+			} else {
+				seenPaths := make(map[string]struct{}, len(v.ChangedPaths)+len(drifted))
+				merged := make([]string, 0, len(v.ChangedPaths)+len(drifted))
+				for _, p := range v.ChangedPaths {
+					if _, dup := seenPaths[p]; !dup {
+						seenPaths[p] = struct{}{}
+						merged = append(merged, p)
+					}
+				}
+				for _, p := range drifted {
+					if _, dup := seenPaths[p]; !dup {
+						seenPaths[p] = struct{}{}
+						merged = append(merged, p)
+					}
+				}
+				sort.Strings(merged)
+				v.ChangedPaths = merged
+				if v.StaleCodeReason == "" {
+					v.StaleCodeReason = docReason
+				} else {
+					v.StaleCodeReason += "; " + docReason
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func recordToView(rec MemoryRecord, score float64) MemoryView {
 	v := MemoryView{
 		ID:                 rec.ID,
 		Score:              score,
 		Namespace:          rec.Namespace,
 		Kind:               rec.Kind,
+		InvariantClass:     rec.InvariantClass,
 		Tier:               effectiveTier(rec),
 		VerificationStatus: effectiveVerification(rec),
 		Confidence:         effectiveConfidence(rec),
