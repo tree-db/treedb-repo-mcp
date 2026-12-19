@@ -22,6 +22,8 @@ func DecodeMemoryRecord(data []byte, rec *MemoryRecord) error {
 			rec.Namespace, err = jsoncodec.String(val, dt, &scratch)
 		case "kind":
 			rec.Kind, err = jsoncodec.String(val, dt, &scratch)
+		case "invariant_class":
+			rec.InvariantClass, err = jsoncodec.String(val, dt, &scratch)
 		case "tier":
 			rec.Tier, err = jsoncodec.String(val, dt, &scratch)
 		case "verification_status":
@@ -158,6 +160,8 @@ func DecodeRetainInput(data []byte, out *RetainInput) error {
 			out.Namespace, err = jsoncodec.String(val, dt, &scratch)
 		case "kind":
 			out.Kind, err = jsoncodec.String(val, dt, &scratch)
+		case "invariant_class":
+			out.InvariantClass, err = jsoncodec.String(val, dt, &scratch)
 		case "tier":
 			out.Tier, err = jsoncodec.String(val, dt, &scratch)
 		case "verification_status":
