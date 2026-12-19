@@ -137,3 +137,119 @@ func TestReviewContext_FlagsMissingCoChangeSibling(t *testing.T) {
 		t.Fatalf("expected missing_cochanges omitted when empty, got: %s", string(wireBoth))
 	}
 }
+
+func TestReviewContext_FiltersDeletedCoChangeSiblingsWithoutConsumingCap(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Build 6 commits touching hub.go + 3 obsolete siblings (2 deleted, 1 renamed)
+	// so they rank strictly above the live siblings (4 commits each).
+	deletedSiblings := []string{"deleted_a.go", "deleted_b.go", "renamed_old.go"}
+	liveSiblings := make([]string, 0, store.DefaultCoChangeLimit)
+	for i := 1; i <= store.DefaultCoChangeLimit; i++ {
+		liveSiblings = append(liveSiblings, fmt.Sprintf("live_%02d.go", i))
+	}
+
+	for i := 1; i <= 6; i++ {
+		writeFile("hub.go", fmt.Sprintf("package demo\n\nfunc Hub(v int) int { return v + %d }\n", i))
+		for _, f := range deletedSiblings {
+			writeFile(f, fmt.Sprintf("package demo\n\nfunc f_%s(v int) int { return v + %d }\n", strings.TrimSuffix(f, ".go"), i))
+		}
+		if i <= 4 {
+			for _, f := range liveSiblings {
+				writeFile(f, fmt.Sprintf("package demo\n\nfunc f_%s(v int) int { return v + %d }\n", strings.TrimSuffix(f, ".go"), i))
+			}
+		}
+		runGitCommit(t, repoDir, "add", ".")
+		runGitCommit(t, repoDir, "commit", "-m", fmt.Sprintf("history %d", i))
+	}
+
+	// Delete two siblings and rename the third before baseSHA.
+	for _, f := range []string{"deleted_a.go", "deleted_b.go"} {
+		if err := os.Remove(filepath.Join(repoDir, f)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Rename(filepath.Join(repoDir, "renamed_old.go"), filepath.Join(repoDir, "renamed_new.go")); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "add", "-A")
+	runGitCommit(t, repoDir, "commit", "-m", "delete and rename obsolete siblings")
+	baseSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Unfiltered QueryMissingCoChanges still includes the obsolete top-ranked siblings.
+	rawHints, err := st.QueryMissingCoChanges([]string{"hub.go"}, store.DefaultCoChangeMinCount, store.DefaultCoChangeMinProb, store.DefaultCoChangeLimit)
+	if err != nil {
+		t.Fatalf("QueryMissingCoChanges: %v", err)
+	}
+	if len(rawHints) != store.DefaultCoChangeLimit {
+		t.Fatalf("expected raw capped hints = %d, got %+v", store.DefaultCoChangeLimit, rawHints)
+	}
+
+	// PR branch modifies hub.go only.
+	runGitCommit(t, repoDir, "checkout", "-b", "feat/hub-only")
+	writeFile("hub.go", "package demo\n\nfunc Hub(v int) int { return v + 999 }\n")
+	runGitCommit(t, repoDir, "add", "hub.go")
+	runGitCommit(t, repoDir, "commit", "-m", "update hub only")
+	headSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+	runGitCommit(t, repoDir, "checkout", "main")
+
+	eng := search.NewEngine(st)
+	res, err := eng.ReviewContext(context.Background(), search.ReviewContextOptions{
+		BaseRef: baseSHA,
+		Ref:     headSHA,
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext: %v", err)
+	}
+
+	// All 3 obsolete siblings must be filtered out without consuming the 10-result cap.
+	if len(res.MissingCoChanges) != store.DefaultCoChangeLimit {
+		t.Fatalf("expected %d live missing co-change hints, got %d: %+v", store.DefaultCoChangeLimit, len(res.MissingCoChanges), res.MissingCoChanges)
+	}
+	gotSet := make(map[string]struct{}, len(res.MissingCoChanges))
+	for _, h := range res.MissingCoChanges {
+		gotSet[h.File] = struct{}{}
+	}
+	for _, dead := range deletedSiblings {
+		if _, found := gotSet[dead]; found {
+			t.Fatalf("obsolete sibling %q should have been filtered out: %+v", dead, res.MissingCoChanges)
+		}
+	}
+	for _, live := range liveSiblings {
+		if _, found := gotSet[live]; !found {
+			t.Fatalf("expected live sibling %q to survive cap after filtering obsolete paths: %+v", live, res.MissingCoChanges)
+		}
+	}
+}

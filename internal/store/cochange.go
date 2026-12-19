@@ -437,6 +437,25 @@ func (s *Store) ResetCoChanges() error {
 // partner file (keeping the strongest evidence), deterministically sorted, and
 // capped at limit (hard-capped at MaxCoChangeLimit = 10).
 func (s *Store) QueryMissingCoChanges(changedFiles []string, minCount int, minProb float64, limit int) ([]CoChangeHint, error) {
+	if limit <= 0 {
+		limit = DefaultCoChangeLimit
+	}
+	if limit > MaxCoChangeLimit {
+		limit = MaxCoChangeLimit
+	}
+	return s.queryMissingCoChanges(changedFiles, minCount, minProb, limit)
+}
+
+// QueryMissingCoChangesCandidates returns all deduplicated, deterministically
+// sorted missing co-change candidates meeting minCount and minProb without
+// truncating to MaxCoChangeLimit. Callers that filter candidates against a
+// specific commit tree should call this before applying the final result cap
+// so deleted or renamed files do not consume the limit.
+func (s *Store) QueryMissingCoChangesCandidates(changedFiles []string, minCount int, minProb float64) ([]CoChangeHint, error) {
+	return s.queryMissingCoChanges(changedFiles, minCount, minProb, 0)
+}
+
+func (s *Store) queryMissingCoChanges(changedFiles []string, minCount int, minProb float64, limit int) ([]CoChangeHint, error) {
 	if s == nil || s.SyncState == nil || len(changedFiles) == 0 {
 		return nil, nil
 	}
@@ -448,12 +467,6 @@ func (s *Store) QueryMissingCoChanges(changedFiles []string, minCount int, minPr
 	}
 	if minProb > 1.0 {
 		return nil, nil
-	}
-	if limit <= 0 {
-		limit = DefaultCoChangeLimit
-	}
-	if limit > MaxCoChangeLimit {
-		limit = MaxCoChangeLimit
 	}
 
 	changedSet := make(map[string]struct{}, len(changedFiles))
@@ -531,7 +544,7 @@ func (s *Store) QueryMissingCoChanges(changedFiles []string, minCount int, minPr
 		}
 		return out[i].TriggeredBy < out[j].TriggeredBy
 	})
-	if len(out) > limit {
+	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
 	return out, nil
