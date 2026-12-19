@@ -412,7 +412,7 @@ func (c *Client) Close(ctx context.Context) error { return nil }
 	// 1. verified receiver param call (client.Close())
 	// 2. verified aliased import receiver param call (c.Close())
 	// 3. verified struct field receiver call (s.client.Close())
-	// 4. verified vs rejected mixed file (p.Close() kept, o.Close() rejected)
+	// 4. mixed file (p.Close() verified, o.Close() via imported *other.Conn unresolved)
 	// 5. unresolved receiver call where provider is imported (u.Close() -> UnresolvedReceiver=true)
 	// 6. unrelated package without importing provider (client.Close() rejected)
 	// 7. same short package name from a different module path (client.Close() rejected)
@@ -470,7 +470,7 @@ func UseUnresolved(get func() *provider.Client) error {
 	return client.Close()
 }
 `)
-	fleetWriteFile(t, repoConsumer, "use_other.go", `package consumer
+	fleetWriteFile(t, repoConsumer, "pkgother/use_other.go", `package pkgother
 
 import "example.com/other"
 
@@ -478,7 +478,7 @@ func UseOther(client *other.Client) error {
 	return client.Close()
 }
 `)
-	fleetWriteFile(t, repoConsumer, "use_wrong_module.go", `package consumer
+	fleetWriteFile(t, repoConsumer, "pkgwrong/use_wrong_module.go", `package pkgwrong
 
 import "example.com/other/provider"
 
@@ -526,7 +526,6 @@ func UseWrongModule(client *provider.Client) error {
 		"use_param.go:UseParam",
 		"use_alias.go:UseAlias",
 		"use_field.go:Stop",
-		"use_mixed.go:UseMixedProvider",
 	} {
 		h, ok := byCaller[wantVerified]
 		if !ok {
@@ -540,15 +539,23 @@ func UseWrongModule(client *provider.Client) error {
 		}
 	}
 
-	// Ensure mixed file only reported p.Close() (not o.Close()).
-	mixedCount := 0
+	// Mixed file reports p.Close() as verified and o.Close() (*other.Conn,
+	// whose imported definition is unknown cross-package) as unresolved.
+	var mixedVerified, mixedUnresolved int
 	for _, h := range got.FleetImpact.Hits {
 		if h.Path == "use_mixed.go" {
-			mixedCount++
+			if h.UnresolvedReceiver {
+				mixedUnresolved++
+			} else {
+				mixedVerified++
+			}
+			if h.TargetSymbol != "Client.Close" || !h.TargetSigChanged {
+				t.Fatalf("unexpected target metadata for use_mixed.go: %+v", h)
+			}
 		}
 	}
-	if mixedCount != 1 {
-		t.Fatalf("expected exactly 1 hit in use_mixed.go (p.Close only), got %d: %+v", mixedCount, got.FleetImpact.Hits)
+	if mixedVerified != 1 || mixedUnresolved != 1 {
+		t.Fatalf("expected 1 verified (p.Close) and 1 unresolved (o.Close) hit in use_mixed.go, got verified=%d unresolved=%d: %+v", mixedVerified, mixedUnresolved, got.FleetImpact.Hits)
 	}
 
 	// Unresolved receiver call in a file importing provider must be retained and marked unresolved.
@@ -560,10 +567,10 @@ func UseWrongModule(client *provider.Client) error {
 		t.Fatalf("expected use_unresolved.go:UseUnresolved to have unresolved_receiver=true, got %+v", unres)
 	}
 
-	// Files not importing the exact provider module must be rejected.
+	// Packages not importing the exact provider module must be rejected.
 	for _, forbidden := range []string{
-		"use_other.go:UseOther",
-		"use_wrong_module.go:UseWrongModule",
+		"pkgother/use_other.go:UseOther",
+		"pkgwrong/use_wrong_module.go:UseWrongModule",
 	} {
 		if h, ok := byCaller[forbidden]; ok {
 			t.Fatalf("unrelated caller %s must not be attributed to provider Client.Close: %+v", forbidden, h)
@@ -934,10 +941,12 @@ func CloseUnrelatedExpr() error {
 		}
 	}
 
-	// Cyclic alias, provider factory expression without return-type evidence,
-	// unknown expression receiver, and un-typed call into another imported
-	// package in a file importing provider must be retained as unresolved.
+	// Cyclic alias, imported alias without cross-package type info, provider
+	// factory expression without return-type evidence, unknown expression
+	// receiver, and un-typed call into another imported package in a file
+	// importing provider must be retained as unresolved.
 	for _, unresolved := range []string{
+		"pkgalias/alias_same.go:CloseOtherAlias",
 		"pkgalias/alias_same.go:CloseCycleAlias",
 		"pkgexpr/expr.go:CloseProviderExpr",
 		"pkgexpr/expr.go:CloseOtherExpr",
@@ -952,9 +961,8 @@ func CloseUnrelatedExpr() error {
 		}
 	}
 
-	// Other-provider alias and unrelated expression receiver without a provider import must be rejected.
+	// Unrelated expression receiver without a provider import must be rejected.
 	for _, forbidden := range []string{
-		"pkgalias/alias_same.go:CloseOtherAlias",
 		"pkgexprother/expr.go:CloseUnrelatedExpr",
 	} {
 		if h, ok := byCaller[forbidden]; ok {
@@ -1161,9 +1169,12 @@ func UseDefaultImportShadowParam(provider *Local) error {
 		}
 	}
 
-	// Unresolved callers: cyclic embedded wrapper, shadowed unknown local variable,
-	// and follow-up method call on a provider factory return value without return-type evidence.
+	// Unresolved callers: imported embedded wrapper without cross-package type
+	// info, cyclic embedded wrapper, shadowed unknown local variable, and
+	// follow-up method call on a provider factory return value without
+	// return-type evidence.
 	for _, unresolved := range []string{
+		"pkgwrap/wrapper.go:CloseOtherWrapper:Client.Close",
 		"pkgwrap/wrapper.go:CloseCycleWrapper:Client.Close",
 		"pkgshadow/shadow.go:UseShadowLocalUnknown:Client.Close",
 		"pkgshadow/shadow.go:UseUnshadowed:Client.Close",
@@ -1177,9 +1188,8 @@ func UseDefaultImportShadowParam(provider *Local) error {
 		}
 	}
 
-	// Rejected callers: other-provider wrapper and shadowed imports bound to *Local.
+	// Rejected callers: shadowed imports bound to *Local.
 	for _, forbidden := range []string{
-		"pkgwrap/wrapper.go:CloseOtherWrapper:Client.Close",
 		"pkgshadow/shadow.go:UseShadowParam:Client.Close",
 		"pkgshadow/shadow.go:UseShadowFuncCall:Open",
 		"pkgshadow/shadow_default.go:UseDefaultImportShadowParam:Client.Close",
@@ -1639,6 +1649,220 @@ func (c *Client) Use() error {
 		"pkgshadowdecl/shadow.go:UseUnshadowedLocal",
 		"pkgshadowdecl/shadow.go:UsePlainAssignLocal",
 		"pkglocalclient/use.go:Use",
+	} {
+		if h, ok := byCaller[forbidden]; ok {
+			t.Fatalf("unexpected caller %s leaked into fleet_impact hits: %+v", forbidden, h)
+		}
+	}
+}
+
+func TestFleetImpactPkgFuncRangeAndImportedInterface(t *testing.T) {
+	tmp := t.TempDir()
+
+	// Provider exports both package-level func Close() and method func (*Client) Close().
+	// Only Client.Close changes signature.
+	repoProvider := filepath.Join(tmp, "provider")
+	if err := os.MkdirAll(repoProvider, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, repoProvider, "init", "-b", "main")
+	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/provider\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "api.go", `package provider
+
+type Client struct{}
+
+func Close() error { return nil }
+
+func (c *Client) Close() error { return nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "base")
+	baseSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	fleetWriteFile(t, repoProvider, "api.go", `package provider
+
+import "context"
+
+type Client struct{}
+
+func Close() error { return nil }
+
+func (c *Client) Close(ctx context.Context) error { return nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "change Client.Close signature")
+	headSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	repoConsumer := filepath.Join(tmp, "consumer")
+	if err := os.MkdirAll(repoConsumer, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetWriteFile(t, repoConsumer, "go.mod", "module example.com/consumer\n\ngo 1.24\n")
+
+	// (1) Package-level function call provider.Close() must not match changed method Client.Close.
+	// Shadowed import variable typed *provider.Client must still verify.
+	fleetWriteFile(t, repoConsumer, "pkgfunc/use.go", `package pkgfunc
+
+import "example.com/provider"
+
+func UsePkgClose() error {
+	return provider.Close()
+}
+
+func UseShadowedMethod(provider *provider.Client) error {
+	return provider.Close()
+}
+
+func UseClientMethod(c *provider.Client) error {
+	return c.Close()
+}
+`)
+
+	// (2) Range loop bindings shadowing an outer *Local must be retained as unresolved.
+	fleetWriteFile(t, repoConsumer, "pkgrange/use.go", `package pkgrange
+
+import "example.com/provider"
+
+type Local struct{}
+
+func (l *Local) Close() error { return nil }
+
+func UseRangeValueShadow(c *Local, clients []*provider.Client) error {
+	for _, c := range clients {
+		_ = c.Close()
+	}
+	return nil
+}
+
+func UseRangeKeyShadow(c *Local, clients map[*provider.Client]int) error {
+	for c := range clients {
+		_ = c.Close()
+	}
+	return nil
+}
+
+func UseAfterRangeShadow(c *Local, clients []*provider.Client) error {
+	for _, c := range clients {
+		_ = c
+	}
+	return c.Close()
+}
+
+func UseRangeAssignLocal(c *Local, locals []*Local) error {
+	for _, c = range locals {
+		_ = c.Close()
+	}
+	return nil
+}
+`)
+
+	// (3) Imported interface receivers (e.g. io.Closer) must be retained as unresolved,
+	// while local non-interface, non-alias, non-embedding structs are still rejected.
+	fleetWriteFile(t, repoConsumer, "pkgimpiface/use.go", `package pkgimpiface
+
+import (
+	"io"
+
+	"example.com/provider"
+)
+
+var _ *provider.Client
+
+type LocalStruct struct{}
+
+func (l *LocalStruct) Close() error { return nil }
+
+type EmbeddedImported struct {
+	io.Closer
+}
+
+func UseIOCloser(c io.Closer) error {
+	return c.Close()
+}
+
+func UseEmbeddedIOCloser(c *EmbeddedImported) error {
+	return c.Close()
+}
+
+func UseLocalStruct(c *LocalStruct) error {
+	return c.Close()
+}
+`)
+
+	stProvider := fleetOpenAndSync(t, repoProvider)
+	stConsumer := fleetOpenAndSync(t, repoConsumer)
+
+	multiSrv, err := NewMulti([]RepoTarget{
+		{Name: "snissn/provider", Store: stProvider},
+		{Name: "snissn/consumer", Store: stConsumer},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+
+	txt, isErr := callToolJSON(t, multiSrv, "review_context", map[string]any{
+		"repo":     "snissn/provider",
+		"base_ref": baseSHA,
+		"ref":      headSHA,
+	})
+	if isErr {
+		t.Fatalf("review_context failed: %s", txt)
+	}
+
+	var got struct {
+		FleetImpact *FleetImpactSummary `json:"fleet_impact"`
+	}
+	if err := json.Unmarshal([]byte(txt), &got); err != nil {
+		t.Fatalf("unmarshal: %v\nraw=%s", err, txt)
+	}
+	if got.FleetImpact == nil {
+		t.Fatalf("expected fleet_impact, got: %s", txt)
+	}
+
+	byCaller := make(map[string]FleetCallerHit, len(got.FleetImpact.Hits))
+	for _, h := range got.FleetImpact.Hits {
+		byCaller[h.Path+":"+h.CallerName] = h
+	}
+
+	// Verified callers: shadowed import parameter typed *provider.Client and direct client param.
+	for _, verified := range []string{
+		"pkgfunc/use.go:UseShadowedMethod",
+		"pkgfunc/use.go:UseClientMethod",
+	} {
+		h, ok := byCaller[verified]
+		if !ok {
+			t.Fatalf("missing expected verified caller %s; got hits=%+v", verified, got.FleetImpact.Hits)
+		}
+		if h.UnresolvedReceiver {
+			t.Fatalf("expected %s to be verified (unresolved_receiver=false), got %+v", verified, h)
+		}
+		if h.TargetSymbol != "Client.Close" || !h.TargetSigChanged {
+			t.Fatalf("unexpected target metadata for %s: %+v", verified, h)
+		}
+	}
+
+	// Unresolved callers: range-loop shadowed bindings and imported interface receivers.
+	for _, unresolved := range []string{
+		"pkgrange/use.go:UseRangeValueShadow",
+		"pkgrange/use.go:UseRangeKeyShadow",
+		"pkgimpiface/use.go:UseIOCloser",
+		"pkgimpiface/use.go:UseEmbeddedIOCloser",
+	} {
+		h, ok := byCaller[unresolved]
+		if !ok {
+			t.Fatalf("missing expected unresolved caller %s; got hits=%+v", unresolved, got.FleetImpact.Hits)
+		}
+		if !h.UnresolvedReceiver {
+			t.Fatalf("expected %s to have unresolved_receiver=true, got %+v", unresolved, h)
+		}
+	}
+
+	// Rejected callers: unshadowed package-level provider.Close(), unshadowed/assigned *Local, and local concrete struct.
+	for _, forbidden := range []string{
+		"pkgfunc/use.go:UsePkgClose",
+		"pkgrange/use.go:UseAfterRangeShadow",
+		"pkgrange/use.go:UseRangeAssignLocal",
+		"pkgimpiface/use.go:UseLocalStruct",
 	} {
 		if h, ok := byCaller[forbidden]; ok {
 			t.Fatalf("unexpected caller %s leaked into fleet_impact hits: %+v", forbidden, h)

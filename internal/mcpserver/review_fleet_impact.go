@@ -1451,6 +1451,11 @@ func classifyFleetEdge(
 	}
 	if _, ok := localNames[prefix]; ok {
 		if !isGoImportShadowed(cf, edge, prefix) {
+			if recvType != "" || isMethod {
+				// Unshadowed package import call (e.g. provider.Close()) cannot
+				// match a changed receiver method (e.g. (*Client).Close).
+				return fleetEdgeNoMatch
+			}
 			return fleetEdgeVerified
 		}
 		if !isMethod {
@@ -1903,10 +1908,25 @@ func resolveGoCallTargetWithPkg(
 			return false
 		}
 		switch s := n.(type) {
-		case *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.BlockStmt:
+		case *ast.IfStmt, *ast.ForStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.BlockStmt:
 			endLine := cf.fset.PositionFor(n.End(), false).Line
 			if edge.Line > 0 && endLine < edge.Line {
 				return false
+			}
+		case *ast.RangeStmt:
+			endLine := cf.fset.PositionFor(s.End(), false).Line
+			if edge.Line > 0 && endLine < edge.Line {
+				return false
+			}
+			if s.Tok == token.DEFINE && s.Body != nil {
+				bodyStart := cf.fset.PositionFor(s.Body.Pos(), false).Line
+				if edge.Line == 0 || edge.Line >= bodyStart {
+					for _, expr := range []ast.Expr{s.Key, s.Value} {
+						if id, ok := expr.(*ast.Ident); ok && id != nil && id.Name != "" && id.Name != "_" {
+							bindings[id.Name] = receiverOriginUnknown
+						}
+					}
+				}
 			}
 		case *ast.FuncLit:
 			endLine := cf.fset.PositionFor(s.End(), false).Line
@@ -2039,7 +2059,10 @@ func classifyGoTypeExpr(
 					return receiverOriginUnknown
 				}
 				if _, isImp := allImportNames[id.Name]; isImp {
-					return receiverOriginOther
+					// An imported type may be an interface (e.g. io.Closer) or an
+					// alias holding *provider.Client, so do not classify it as
+					// another provider without cross-package type information.
+					return receiverOriginUnknown
 				}
 			}
 			return receiverOriginUnknown
