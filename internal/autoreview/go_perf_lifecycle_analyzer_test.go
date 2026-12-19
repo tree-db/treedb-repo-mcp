@@ -5180,9 +5180,22 @@ func IfCondUnsafeAlignofLeakWarns() error {
 	_ = f.Close()
 	return nil
 }
+
+func IfCondParenUnsafeSizeofLeakWarns() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	if (u.Sizeof)(f.Close()) > 0 {
+		return nil
+	}
+	_ = f.Close()
+	return nil
+}
 `
 		_, expectRule, _ := runFixture(t, "issue624_if_cond_unsafe.go", src)
 		expectRule("IfCondUnsafeSizeofLeakWarns", "IfCondUnsafeAlignofLeakWarns", "resource-leak-early-return", 1)
-		expectRule("IfCondUnsafeAlignofLeakWarns", "", "resource-leak-early-return", 1)
+		expectRule("IfCondUnsafeAlignofLeakWarns", "IfCondParenUnsafeSizeofLeakWarns", "resource-leak-early-return", 1)
+		expectRule("IfCondParenUnsafeSizeofLeakWarns", "", "resource-leak-early-return", 1)
 	})
 }

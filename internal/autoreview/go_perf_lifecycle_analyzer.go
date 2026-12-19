@@ -2656,7 +2656,15 @@ func (lc *lifecycleChecker) isUnevaluatedUnsafeCall(call *ast.CallExpr) bool {
 	isUnsafeFn := func(name string) bool {
 		return name == "Sizeof" || name == "Alignof" || name == "Offsetof"
 	}
-	switch fn := call.Fun.(type) {
+	fun := call.Fun
+	for {
+		pe, ok := fun.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		fun = pe.X
+	}
+	switch fn := fun.(type) {
 	case *ast.SelectorExpr:
 		if fn.Sel == nil || !isUnsafeFn(fn.Sel.Name) {
 			return false
