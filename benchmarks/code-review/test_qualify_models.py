@@ -903,13 +903,13 @@ class TestQualifyModelsScorecard(unittest.TestCase):
                     },
                 ],
                 "pass3": {
-                    "draft_findings": 4,
-                    "kept_findings": 2,
+                    "draft_findings": 6,
+                    "kept_findings": 4,
                     "disproved_findings": 2,
                     "false_positive_drafts": 2,
                     "false_positive_kept": 0,
-                    "true_positive_drafts": 2,
-                    "true_positive_kept": 2,
+                    "true_positive_drafts": 4,
+                    "true_positive_kept": 4,
                     "defender_skipped": False,
                 },
             },
@@ -1046,11 +1046,11 @@ class TestQualifyModelsScorecard(unittest.TestCase):
                     }
                 ],
                 "pass3": {
-                    "draft_findings": 2,
-                    "kept_findings": 2,
+                    "draft_findings": 1,
+                    "kept_findings": 1,
                     "disproved_findings": 0,
-                    "false_positive_drafts": 2,
-                    "false_positive_kept": 2,
+                    "false_positive_drafts": 1,
+                    "false_positive_kept": 1,
                     "true_positive_drafts": 0,
                     "true_positive_kept": 0,
                     "defender_skipped": False,
@@ -1465,8 +1465,28 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         self.assertEqual(p3_failed["status"], qm.STATUS_BORDERLINE)
         self.assertTrue(any("draft/kept telemetry" in n for n in p3_failed["notes"]))
 
-        # Flipping the bug trial to ok=True admits the Defender measurements -> QUALIFIED.
-        rep_ok = qm.score_qualification_trials([clean_trial, {**bug_trial, "ok": True}], manifest=manifest)
+        # Flipping the bug trial to ok=True with matching findings admits the Defender measurements -> QUALIFIED.
+        rep_ok = qm.score_qualification_trials(
+            [
+                clean_trial,
+                {
+                    **bug_trial,
+                    "ok": True,
+                    "error": "",
+                    "findings": [
+                        {
+                            "file": "collections/native_domain_rollover.go",
+                            "line": 22,
+                            "severity": "High",
+                            "category": "concurrency",
+                            "title": "pendingTextBackfill dropped across rollover",
+                            "explanation": "prepareNativeEngineRollover fails to preserve pendingTextBackfill",
+                        }
+                    ],
+                },
+            ],
+            manifest=manifest,
+        )
         p3_ok = rep_ok["scorecard"][0]["pass3"]
         self.assertEqual(p3_ok["fp_suppression_rate"], 1.0)
         self.assertEqual(p3_ok["tp_preservation_rate"], 1.0)
@@ -1618,6 +1638,260 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         self.assertEqual(rep_ok["scorecard"][0]["pass3"]["clean_pr_zero_cost_skip_rate"], 1.0)
         self.assertEqual(rep_ok["budget_summary"]["clean_prs_defender_skipped"], 1)
         self.assertTrue(rep_ok["per_task"][0]["defender_skipped"])
+
+    def test_failed_non_clean_trial_excluded_from_pass2_credit(self) -> None:
+        manifest = json.loads(
+            (pc.DEFAULT_MANIFESTS_DIR / "qualify_n8.json").read_text(encoding="utf-8")
+        )
+        task_462 = next(t for t in manifest["tasks"] if t["task_id"] == "qual_hard__treedb__462")
+        matching_findings = [
+            {
+                "file": "collections/native_domain_rollover.go",
+                "line": 22,
+                "severity": "High",
+                "category": "concurrency",
+                "title": "Preserve pendingTextBackfill fence across rollover",
+                "explanation": "prepareNativeEngineRollover constructs a replacement collection without copying c.pendingTextBackfill.",
+                "evidence_symbols": ["prepareNativeEngineRollover", "pendingTextBackfill"],
+            },
+            {
+                "file": "collections/native_text_search.go",
+                "line": 76,
+                "severity": "High",
+                "category": "concurrency",
+                "title": "Fence OpenCollectionReadView before capturing pending roots",
+                "explanation": "SearchTextAtReadView supplies an unfenced read view and skips the read == nil fence check on missing text-v2 format records.",
+                "evidence_symbols": ["OpenCollectionReadView", "SearchTextAtReadView"],
+            },
+            {
+                "file": "collections/native_text_large_corpus_test.go",
+                "line": 120,
+                "severity": "Medium",
+                "category": "MISSING_TEST_PREDICTED_FAIL",
+                "title": "Missing regression test for concurrent SearchText during rollover",
+                "explanation": "No regression test covers concurrent SearchText during collection rollover with unflushed primary rows before text-v2 backfill materialization completes (pendingTextBackfill fence).",
+                "evidence_symbols": ["SearchText", "pendingTextBackfill"],
+            },
+        ]
+        failed_trial = {
+            "task": task_462,
+            "arm": "arm6_layered_ci_complement",
+            "model": "model-p2-fail",
+            "reasoning_effort": "medium",
+            "ok": False,
+            "error": "backend exited with status 1",
+            "wall_seconds": 8.0,
+            "total_tokens": 9000,
+            "findings": matching_findings,
+        }
+
+        rep_failed = qm.score_qualification_trials([failed_trial], manifest=manifest)
+        p2_failed = rep_failed["scorecard"][0]["pass2"]
+        self.assertEqual(p2_failed["cross_file_recall"], 0.0)
+        self.assertEqual(p2_failed["cross_file_hits"], 0)
+        self.assertEqual(p2_failed["cross_file_total"], 3)
+        self.assertEqual(p2_failed["missing_test_recall"], 0.0)
+        self.assertEqual(p2_failed["missing_test_hits"], 0)
+        self.assertEqual(p2_failed["missing_test_total"], 1)
+        self.assertEqual(p2_failed["overall_defect_recall"], 0.0)
+        self.assertEqual(p2_failed["status"], qm.STATUS_NOT_QUALIFIED)
+        self.assertIn("failed_trial", p2_failed["match_modes"])
+        self.assertEqual(rep_failed["per_task"][0]["matched_count"], 0)
+        self.assertEqual(rep_failed["per_task"][0]["match_mode"], "failed_trial")
+
+        # Even explicit matched_golden_indices cannot grant recall credit to a failed trial.
+        rep_explicit = qm.score_qualification_trials(
+            [{**failed_trial, "matched_golden_indices": [0, 1, 2]}],
+            manifest=manifest,
+        )
+        p2_explicit = rep_explicit["scorecard"][0]["pass2"]
+        self.assertEqual(p2_explicit["cross_file_recall"], 0.0)
+        self.assertEqual(p2_explicit["missing_test_recall"], 0.0)
+        self.assertEqual(p2_explicit["status"], qm.STATUS_NOT_QUALIFIED)
+        self.assertEqual(rep_explicit["per_task"][0]["matched_count"], 0)
+        self.assertEqual(rep_explicit["per_task"][0]["match_mode"], "failed_trial")
+
+        # Flipping ok=True on the exact same findings credits 100% recall and QUALIFIED.
+        rep_ok = qm.score_qualification_trials([{**failed_trial, "ok": True, "error": ""}], manifest=manifest)
+        p2_ok = rep_ok["scorecard"][0]["pass2"]
+        self.assertEqual(p2_ok["cross_file_recall"], 1.0)
+        self.assertEqual(p2_ok["missing_test_recall"], 1.0)
+        self.assertEqual(p2_ok["status"], qm.STATUS_QUALIFIED)
+
+    def test_defender_count_validation_rejects_malformed_and_contradictory_telemetry(self) -> None:
+        self.assertTrue(qm._is_valid_nonneg_int(0))
+        self.assertTrue(qm._is_valid_nonneg_int(3))
+        self.assertTrue(qm._is_valid_nonneg_int(2.0))
+        for bad in (True, False, -1, -0.5, 1.5, float("nan"), float("inf"), float("-inf"), "1", None, []):
+            self.assertFalse(qm._is_valid_nonneg_int(bad), f"expected invalid: {bad!r}")
+
+        manifest = self._build_manifest_for_scoring()
+        bug_task = manifest["tasks"][0]
+        clean_task = manifest["tasks"][1]
+        one_finding = [
+            {
+                "file": "collections/native_domain_rollover.go",
+                "line": 22,
+                "severity": "High",
+                "category": "concurrency",
+                "title": "pendingTextBackfill dropped",
+                "explanation": "dropped across rollover",
+            }
+        ]
+        clean_base = {
+            "task": clean_task,
+            "arm": "arm6_layered_ci_complement",
+            "model": "model-p3-val",
+            "reasoning_effort": "medium",
+            "ok": True,
+            "wall_seconds": 4.0,
+            "total_tokens": 4000,
+            "findings": [],
+        }
+
+        # Exact Codex regression case: clean control with findings=[], draft_findings=0,
+        # fp=1/0, tp=1/1 must be rejected and MUST NOT qualify Pass 3.
+        spoofed_clean = {
+            **clean_base,
+            "pass3": {
+                "draft_findings": 0,
+                "kept_findings": 0,
+                "false_positive_drafts": 1,
+                "false_positive_kept": 0,
+                "true_positive_drafts": 1,
+                "true_positive_kept": 1,
+                "defender_skipped": True,
+            },
+        }
+        rep_spoof = qm.score_qualification_trials([spoofed_clean], manifest=manifest)
+        p3_spoof = rep_spoof["scorecard"][0]["pass3"]
+        self.assertIsNone(p3_spoof["fp_suppression_rate"])
+        self.assertIsNone(p3_spoof["tp_preservation_rate"])
+        self.assertEqual(p3_spoof["clean_pr_zero_cost_skip_rate"], 0.0)
+        self.assertNotEqual(p3_spoof["status"], qm.STATUS_QUALIFIED)
+
+        # Clean control cannot fabricate TP preservation even when counts sum properly.
+        clean_with_tp = {
+            **clean_base,
+            "findings": one_finding,
+            "pass3": {
+                "draft_findings": 1,
+                "false_positive_drafts": 0,
+                "false_positive_kept": 0,
+                "true_positive_drafts": 1,
+                "true_positive_kept": 1,
+                "defender_skipped": False,
+            },
+        }
+        self.assertEqual(
+            qm._extract_valid_defender_counts(clean_with_tp["pass3"], is_clean=True, findings_count=1),
+            (None, None),
+        )
+
+        # Malformed types, negative counts, kept > drafts, sum > draft_findings, kept != len(findings).
+        invalid_cases = [
+            # bool / non-int float / negative / NaN / Inf
+            ({"draft_findings": True, "false_positive_drafts": 1, "false_positive_kept": 0}, False, 0),
+            ({"draft_findings": 1.5, "false_positive_drafts": 1, "false_positive_kept": 0}, False, 0),
+            ({"draft_findings": -1, "false_positive_drafts": 0, "false_positive_kept": 0}, False, 0),
+            ({"draft_findings": float("nan"), "false_positive_drafts": 1, "false_positive_kept": 0}, False, 0),
+            ({"draft_findings": float("inf"), "false_positive_drafts": 1, "false_positive_kept": 0}, False, 0),
+            ({"false_positive_drafts": True, "false_positive_kept": False}, False, 0),
+            ({"true_positive_drafts": 1.2, "true_positive_kept": 1}, False, 1),
+            ({"false_positive_drafts": 1, "false_positive_kept": -1}, False, 0),
+            # Partial pair
+            ({"false_positive_drafts": 1}, False, 0),
+            ({"true_positive_kept": 1}, False, 1),
+            # kept > drafts
+            ({"false_positive_drafts": 1, "false_positive_kept": 2}, False, 2),
+            ({"true_positive_drafts": 1, "true_positive_kept": 2}, False, 2),
+            # draft sums exceed draft_findings (both pairs and single pair)
+            (
+                {
+                    "draft_findings": 1,
+                    "false_positive_drafts": 1,
+                    "false_positive_kept": 0,
+                    "true_positive_drafts": 1,
+                    "true_positive_kept": 1,
+                },
+                False,
+                1,
+            ),
+            ({"draft_findings": 1, "false_positive_drafts": 2, "false_positive_kept": 0}, False, 0),
+            ({"draft_findings": 1, "true_positive_drafts": 2, "true_positive_kept": 1}, False, 1),
+            # fp_kept + tp_kept contradicts len(findings)
+            (
+                {
+                    "draft_findings": 2,
+                    "false_positive_drafts": 1,
+                    "false_positive_kept": 0,
+                    "true_positive_drafts": 1,
+                    "true_positive_kept": 1,
+                },
+                False,
+                0,
+            ),
+            (
+                {
+                    "draft_findings": 2,
+                    "false_positive_drafts": 1,
+                    "false_positive_kept": 0,
+                    "true_positive_drafts": 1,
+                    "true_positive_kept": 1,
+                },
+                False,
+                2,
+            ),
+        ]
+        for p3, is_clean_flag, f_count in invalid_cases:
+            self.assertEqual(
+                qm._extract_valid_defender_counts(p3, is_clean=is_clean_flag, findings_count=f_count),
+                (None, None),
+                f"expected rejection for p3={p3!r}, is_clean={is_clean_flag}, findings={f_count}",
+            )
+
+        # Valid clean control with suppressed FP draft (and TP 0/0) IS accepted for fp_suppression_rate only.
+        valid_clean_fp = {
+            **clean_base,
+            "pass3": {
+                "draft_findings": 1,
+                "false_positive_drafts": 1,
+                "false_positive_kept": 0,
+                "true_positive_drafts": 0,
+                "true_positive_kept": 0,
+                "defender_skipped": False,
+            },
+        }
+        rep_valid_clean = qm.score_qualification_trials([valid_clean_fp], manifest=manifest)
+        p3_vc = rep_valid_clean["scorecard"][0]["pass3"]
+        self.assertEqual(p3_vc["fp_suppression_rate"], 1.0)
+        self.assertIsNone(p3_vc["tp_preservation_rate"])
+        self.assertEqual(p3_vc["status"], qm.STATUS_BORDERLINE)
+
+        # Valid bug trial with consistent counts IS accepted.
+        valid_bug = {
+            "task": bug_task,
+            "arm": "arm6_layered_ci_complement",
+            "model": "model-p3-val",
+            "reasoning_effort": "medium",
+            "ok": True,
+            "wall_seconds": 6.0,
+            "total_tokens": 6000,
+            "findings": one_finding,
+            "pass3": {
+                "draft_findings": 2,
+                "false_positive_drafts": 1,
+                "false_positive_kept": 0,
+                "true_positive_drafts": 1,
+                "true_positive_kept": 1,
+                "defender_skipped": False,
+            },
+        }
+        rep_ok = qm.score_qualification_trials([valid_clean_fp, valid_bug], manifest=manifest)
+        p3_ok = rep_ok["scorecard"][0]["pass3"]
+        self.assertEqual(p3_ok["fp_suppression_rate"], 1.0)
+        self.assertEqual(p3_ok["tp_preservation_rate"], 1.0)
+        self.assertEqual(p3_ok["status"], qm.STATUS_QUALIFIED)
 
     def test_cli_dry_run_on_checked_in_qualify_n8(self) -> None:
         buf = io.StringIO()

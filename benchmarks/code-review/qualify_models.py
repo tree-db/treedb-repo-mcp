@@ -71,6 +71,84 @@ def _is_finite_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
+def _is_valid_nonneg_int(val: Any) -> bool:
+    """Return True iff `val` is a finite non-negative integer (rejects bools)."""
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return val >= 0
+    if isinstance(val, float):
+        return math.isfinite(val) and val >= 0.0 and val.is_integer()
+    return False
+
+
+def _extract_valid_defender_counts(
+    p3: dict[str, Any],
+    *,
+    is_clean: bool,
+    findings_count: int,
+) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+    """Validate Pass 3 Defender draft/kept telemetry before aggregation.
+
+    Returns `((fp_drafts, fp_kept) | None, (tp_drafts, tp_kept) | None)`.
+    Returns `(None, None)` if any present count is malformed or contradicts
+    `draft_findings`, `is_clean`, or `len(findings)`.
+    """
+    draft_findings: int | None = None
+    if "draft_findings" in p3 and p3.get("draft_findings") is not None:
+        raw_drafts = p3.get("draft_findings")
+        if not _is_valid_nonneg_int(raw_drafts):
+            return None, None
+        draft_findings = int(raw_drafts)
+
+    fp_pair: tuple[int, int] | None = None
+    raw_fp_d = p3.get("false_positive_drafts")
+    raw_fp_k = p3.get("false_positive_kept")
+    if raw_fp_d is not None or raw_fp_k is not None:
+        if not (_is_valid_nonneg_int(raw_fp_d) and _is_valid_nonneg_int(raw_fp_k)):
+            return None, None
+        fp_d, fp_k = int(raw_fp_d), int(raw_fp_k)
+        if fp_k > fp_d:
+            return None, None
+        fp_pair = (fp_d, fp_k)
+
+    tp_pair: tuple[int, int] | None = None
+    raw_tp_d = p3.get("true_positive_drafts")
+    raw_tp_k = p3.get("true_positive_kept")
+    if raw_tp_d is not None or raw_tp_k is not None:
+        if not (_is_valid_nonneg_int(raw_tp_d) and _is_valid_nonneg_int(raw_tp_k)):
+            return None, None
+        tp_d, tp_k = int(raw_tp_d), int(raw_tp_k)
+        if tp_k > tp_d:
+            return None, None
+        tp_pair = (tp_d, tp_k)
+
+    if fp_pair is None and tp_pair is None:
+        return None, None
+
+    if draft_findings is not None:
+        if fp_pair is not None and tp_pair is not None:
+            if fp_pair[0] + tp_pair[0] > draft_findings:
+                return None, None
+        elif fp_pair is not None and fp_pair[0] > draft_findings:
+            return None, None
+        elif tp_pair is not None and tp_pair[0] > draft_findings:
+            return None, None
+
+    if is_clean and tp_pair is not None and (tp_pair[0] != 0 or tp_pair[1] != 0):
+        return None, None
+
+    if fp_pair is not None and tp_pair is not None:
+        if fp_pair[1] + tp_pair[1] != findings_count:
+            return None, None
+    elif fp_pair is not None and fp_pair[1] > findings_count:
+        return None, None
+    elif tp_pair is not None and tp_pair[1] > findings_count:
+        return None, None
+
+    return fp_pair, tp_pair
+
+
 def _is_nonempty_structured_entry(entry: Any) -> bool:
     if isinstance(entry, str):
         return bool(entry.strip())
@@ -635,14 +713,18 @@ def score_qualification_trials(
                 else:
                     clean_failed += 1
             else:
-                explicit = tr.get("matched_golden_indices")
-                if explicit is None and p2 is not None:
-                    explicit = p2.get("matched_golden_indices")
-                matched, mode = _match_goldens_for_trial(
-                    golden_comments,
-                    findings,
-                    explicit_matched_indices=explicit if isinstance(explicit, list) else None,
-                )
+                if not bool(tr.get("ok", False)):
+                    matched: set[int] = set()
+                    mode = "failed_trial"
+                else:
+                    explicit = tr.get("matched_golden_indices")
+                    if explicit is None and p2 is not None:
+                        explicit = p2.get("matched_golden_indices")
+                    matched, mode = _match_goldens_for_trial(
+                        golden_comments,
+                        findings,
+                        explicit_matched_indices=explicit if isinstance(explicit, list) else None,
+                    )
                 if mode != "none":
                     match_modes.add(mode)
                 for gi, gc in enumerate(golden_comments):
@@ -678,18 +760,19 @@ def score_qualification_trials(
                 if is_clean and is_defender_skip:
                     clean_skipped += 1
                     total_clean_skipped += 1
-                if isinstance(p3.get("false_positive_drafts"), (int, float)) and isinstance(
-                    p3.get("false_positive_kept"), (int, float)
-                ):
+                fp_pair, tp_pair = _extract_valid_defender_counts(
+                    p3,
+                    is_clean=is_clean,
+                    findings_count=len(findings),
+                )
+                if fp_pair is not None:
                     saw_p3_fp_counts = True
-                    draft_fps_total += int(p3["false_positive_drafts"])
-                    kept_fps_total += int(p3["false_positive_kept"])
-                if isinstance(p3.get("true_positive_drafts"), (int, float)) and isinstance(
-                    p3.get("true_positive_kept"), (int, float)
-                ):
+                    draft_fps_total += fp_pair[0]
+                    kept_fps_total += fp_pair[1]
+                if tp_pair is not None:
                     saw_p3_tp_counts = True
-                    draft_tps_total += int(p3["true_positive_drafts"])
-                    kept_tps_total += int(p3["true_positive_kept"])
+                    draft_tps_total += tp_pair[0]
+                    kept_tps_total += tp_pair[1]
             elif is_clean and not findings:
                 # Without explicit Pass 3 telemetry we do not assume Defender skip.
                 pass
