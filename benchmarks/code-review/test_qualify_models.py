@@ -3775,6 +3775,86 @@ class TestQualifyModelsScorecard(unittest.TestCase):
             self.assertEqual(rc_d2, rre.BUDGET_STOP_EXIT_CODE)
             self.assertEqual(calls, [])
 
+    def test_resume_preserves_token_based_cost_estimate_for_codex_agy(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            manifest_path = td_path / "m.json"
+            out_path = td_path / "out.json"
+            tasks = [
+                {
+                    "task_id": f"repo__t{i}",
+                    "repo": "org/repo",
+                    "pr_number": i,
+                    "base_sha": "a" * 40,
+                    "head_sha": "b" * 40,
+                    "is_clean_control": True,
+                }
+                for i in range(2)
+            ]
+            manifest_path.write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
+
+            calls = []
+
+            def codex_trial(task, arm, **kwargs):
+                calls.append(task["task_id"])
+                return {
+                    "task_id": task["task_id"],
+                    "task": task,
+                    "arm": arm,
+                    "backend": "codex",
+                    "prompt_fp": rre.prompt_template_fingerprint(arm),
+                    "model": "gpt-6.2-medium",
+                    "ok": True,
+                    "total_tokens": 1000,
+                    "input_tokens": 800,
+                    "output_tokens": 200,
+                    "cost_usd": 0.0,
+                    "wall_seconds": 1.0,
+                    "token_usage_known": True,
+                    "cost_usage_known": False,
+                    "usage_unknown": False,
+                    "findings": [],
+                    "pass1": {"valid_json": True, "layers": [], "claims": []},
+                    "pass2": {"tokens": 0},
+                    "pass3": {"defender_skipped": True, "drafts_total": 0, "suppressed_count": 0, "retained_count": 0},
+                }
+
+            # Initial run: complete only task 0 via max-prs 1 under --max-cost-usd 10.
+            with mock.patch.object(rre, "run_single_trial", side_effect=codex_trial), redirect_stdout(io.StringIO()):
+                rc1 = rre.main(
+                    [
+                        "--manifest", str(manifest_path),
+                        "--arms", "arm6_layered_ci_complement",
+                        "--treedb-bin", "",
+                        "--backend", "codex",
+                        "--model", "gpt-6.2-medium",
+                        "--max-prs", "1",
+                        "--max-cost-usd", "10.0",
+                        "--out", str(out_path),
+                    ]
+                )
+            self.assertEqual(rc1, 0)
+            self.assertEqual(calls, ["repo__t0"])
+
+            # Resume with max-prs 2 under --max-cost-usd 10: must launch task 1 instead of unknown_usage_stop.
+            calls.clear()
+            with mock.patch.object(rre, "run_single_trial", side_effect=codex_trial), redirect_stdout(io.StringIO()):
+                rc2 = rre.main(
+                    [
+                        "--manifest", str(manifest_path),
+                        "--arms", "arm6_layered_ci_complement",
+                        "--treedb-bin", "",
+                        "--backend", "codex",
+                        "--model", "gpt-6.2-medium",
+                        "--max-prs", "2",
+                        "--max-cost-usd", "10.0",
+                        "--resume",
+                        "--out", str(out_path),
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(calls, ["repo__t1"])
+
 
 if __name__ == "__main__":
     unittest.main()

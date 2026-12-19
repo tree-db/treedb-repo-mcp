@@ -1826,7 +1826,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             token_known = charged_tok > 0
         if "cost_usage_known" in t:
-            cost_known = bool(t["cost_usage_known"]) and (charged_cost > 0 or token_known)
+            cost_known = (bool(t["cost_usage_known"]) and charged_cost > 0) or (
+                not is_unknown_flag and token_known
+            )
         elif is_unknown_flag:
             cost_known = False
         else:
