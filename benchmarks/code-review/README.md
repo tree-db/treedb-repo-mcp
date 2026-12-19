@@ -125,3 +125,88 @@ Each JSONL line is one sanitized record:
 
 See [`review_turns_synthetic.jsonl`](review_turns_synthetic.jsonl) for a complete two-request, interleaved multi-tool (`call_a` `[1300, 1500]` + `call_b` `[1350, 1450]` -> `elapsed_tool_union_ms: 200`) fixture that reconciles directly against `review_cost.summarize()`.
 
+## Quota-Bounded Per-Pass Model & Effort Qualification (`qualify_models.py`, #545)
+
+Evaluate whether any candidate `(model, effort)` is fit for **Pass 1 (Decompose & Claim Ledger)**, **Pass 2 (Failure-Mode Audit & Conceptual Test Audit)**, and **Pass 3 (Adversarial Static Defender)** without burning unbounded API credits.
+
+### Compact Pinned Manifest (`manifests/qualify_n8.json`)
+
+- **3 `hard_multifile` PRs** (all pinned with `fix_commit_shas` for zero-leakage validation): `qual_hard__treedb__462` (`tree-db/treedb#462`, F1 rollover fence + F2 read-view fence + `MISSING_TEST_PREDICTED_FAIL` regression test gap at pre-fix `8acf188fab2f`), `fresh_bug__treedb-repo-mcp__416`, and `fresh_bug__treedb-repo-mcp__410`.
+- **3 `clean_control` PRs** (`changed_lines >= 20`, empty `golden_comments`): `clean_ctrl__treedb-repo-mcp__414`, `clean_ctrl__treedb-repo-mcp__368`, and `clean_ctrl__treedb__100` (measures Clean-PR FP% and Defender zero-cost skip rate).
+- **2 `claim_or_test_gap` PRs**: `martian__grafana__grafana__79265` (Go concurrency + error-message mismatch) and `martian__sentry__sentry__80168` (Python abstract API + docstring-vs-code mismatch + test fixture gap).
+
+### Layered Evaluation Arms
+
+In addition to `arm0..arm5` (unchanged), `run_review_eval.py` supports:
+
+- **`arm6_layered_ci_complement`**: `--profile=review` + `review_context` + Pass 1/2/3 layered review playbook with conceptual test audit (`MISSING_TEST_PREDICTED_FAIL`) and strict zero test execution.
+- **`arm7_with_go_vet`**: `arm6_layered_ci_complement` plus opt-in read-only `go vet ./...` / `StaticAnalyzer` diagnostics (still zero test execution).
+
+### Quota Guardrails (`run_review_eval.py`)
+
+- `--max-prs <N>`: hard PR cap (automatically defaults to `8` for `qualify*` manifests; pass an explicit value to override).
+- `--max-total-tokens <N>`: stop-before-next-trial token threshold once spent/reserved tokens reach `N` (clamps `--concurrency` to `1`, saves checkpoint, exits with code **`3`**). External CLI backends cannot enforce mid-flight token caps, so an already-launched trial may overshoot before the runner stops.
+- `--max-cost-usd <USD>`: approximate fail-closed stop-before-next-trial USD threshold (unknown models fall back to a conservative rate rather than `$0.00`; exits **`3`** on stop). External CLI backends cannot enforce mid-flight USD caps, so an already-launched trial may overshoot before the runner stops.
+- `--dry-run`: prints exact planned trials, resume skips, estimated token ceiling, and estimated USD ceiling without creating checkouts, starting daemons, or calling any LLM.
+- `--resume`: fingerprint-cached skipping keyed by `(arm, task, backend, model, runner_bin, reasoning_effort, treedb_bin_fp)`. Only `ok=True` results are reused; prior charged failed/timed-out attempts remain counted against resumed quota budgets.
+
+### Workflow
+
+```sh
+# 1. Validate all 5 manifests (including qualify_n8.json) and run offline unit tests
+python3 benchmarks/code-review/prepare_corpus.py --validate-manifests
+python3 -m unittest discover -s benchmarks/code-review -p 'test_qualify_models.py' -v
+
+# 2. Preview exact trial matrix and token/cost ceiling (0 LLM calls)
+python3 benchmarks/code-review/qualify_models.py \
+  --manifest benchmarks/code-review/manifests/qualify_n8.json \
+  --models gpt-6.2-medium,gpt-6.3-astra \
+  --efforts low,medium \
+  --arms arm6_layered_ci_complement,arm7_with_go_vet \
+  --max-total-tokens 400000 --max-cost-usd 10.00 \
+  --dry-run
+
+# 3. Preview a single runner invocation (0 LLM calls)
+python3 benchmarks/code-review/run_review_eval.py \
+  --manifest benchmarks/code-review/manifests/qualify_n8.json \
+  --arms arm6_layered_ci_complement \
+  --backend codex --model gpt-6.2-medium --reasoning-effort medium \
+  --max-prs 8 --max-total-tokens 250000 --max-cost-usd 5.00 \
+  --resume --dry-run --out /tmp/qualify_gpt62_med.json
+
+# 4. Prepare checkouts for qualify_n8.json (uses the same --repos-dir as the paid run)
+python3 benchmarks/code-review/prepare_corpus.py \
+  --prepare-repos \
+  --manifest benchmarks/code-review/manifests/qualify_n8.json \
+  --repos-dir /tmp/treedb_qualify_repos
+
+# 5. (Optional, paid) Drop --dry-run to execute within the stop-before-next-trial thresholds, then score offline
+python3 benchmarks/code-review/run_review_eval.py \
+  --manifest benchmarks/code-review/manifests/qualify_n8.json \
+  --repos-dir /tmp/treedb_qualify_repos \
+  --arms arm6_layered_ci_complement \
+  --backend codex --model gpt-6.2-medium --reasoning-effort medium \
+  --max-prs 8 --max-total-tokens 250000 --max-cost-usd 5.00 \
+  --resume --out /tmp/qualify_gpt62_med.json
+
+python3 benchmarks/code-review/qualify_models.py \
+  --manifest benchmarks/code-review/manifests/qualify_n8.json \
+  --input /tmp/qualify_gpt62_med.json \
+  --out-json /tmp/qualify_scorecard.json \
+  --out-md /tmp/qualify_scorecard.md
+```
+
+### Pass-Level Classification Thresholds
+
+`qualify_models.py` classifies each `(model, effort)` per pass as `QUALIFIED`, `BORDERLINE`, or `NOT_QUALIFIED` (override via `--thresholds-json`):
+
+- **Pass 1 (Decompose):** `QUALIFIED` requires valid JSON `>= 95%`, layer coverage `>= 85%`, claim coverage `>= 80%`, and mean tokens `<= 25,000` (`BORDERLINE` down to `80%` / `60%` / `40,000`, or when structured `pass1` layer/claim telemetry is absent).
+- **Pass 2 (Audit):** `QUALIFIED` requires cross-file recall `>= 75%` and `MISSING_TEST_PREDICTED_FAIL` / `test_gap` recall `>= 67%` (`BORDERLINE` down to `50%` / `33%`).
+- **Pass 3 (Defender):** `QUALIFIED` requires Clean-PR FP% `= 0%`, FP suppression `>= 60%`, and TP preservation `>= 90%` (`BORDERLINE` up to `34%` Clean-PR FP%, `>= 40%` FP suppression, `>= 75%` TP preservation, or when Defender draft/kept telemetry is absent).
+
+### Adding New Models, Effort Levels, or PRs
+
+1. **New model or effort level:** pass it via `--models` / `--efforts` (for `qualify_models.py --dry-run`) and `--model` / `--reasoning-effort` (for `run_review_eval.py`). Add its `(input_per_1m, output_per_1m)` rate to `DEFAULT_PRICING_PER_1M_TOKENS` in `run_review_eval.py`; otherwise the fail-closed fallback rate (`$15/$60` per 1M) applies automatically.
+2. **New qualification PR:** pin exact `base_sha`, `head_sha`, and (for `hard_multifile`) `fix_commit_shas` in `manifests/qualify_n8.json` (keeping `6..8` tasks total, `qual_bucket` in `{"hard_multifile", "clean_control", "claim_or_test_gap"}`, `changed_lines >= 20` on clean controls, positive-integer `expected_layers_total` and `expected_claims_total` values >= 1 on every task set independently of model output as the Pass 1 coverage denominators, and matching `count` / `hard_count` / `clean_count` / `claim_gap_count` / `golden_comments_count`). Re-run `prepare_corpus.py --validate-manifests` and `test_qualify_models.py`.
+3. **Custom thresholds:** supply `--thresholds-json path/to/thresholds.json` to `qualify_models.py` without editing code.
+
