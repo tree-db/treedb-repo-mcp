@@ -1885,15 +1885,13 @@ func resolveGoCallTargetWithPkg(
 			if pv.file == cf {
 				continue
 			}
-			pfCtx := getFileCtx(pv.file)
 			var o receiverOrigin
 			if pv.entry.typ != nil {
 				o = evalTypeIn(pv.entry.typ, pv.file)
 			}
 			pinned[pv.entry.name] = o != receiverOriginUnknown
-			if o == receiverOriginUnknown && pv.entry.val != nil {
-				o = classifyGoValueExpr(pv.entry.val, bindings, pfCtx.localNames, pfCtx.allImportNames, pfCtx.hasDotImport, recvType, localTypes, localInterfaces, "", "", pv.file.structFlds, evalStructField, evalAlias, evalEmbeds)
-			}
+			// Do not seed mutable package-level interface/untyped vars from their
+			// initializer; another function in the package may reassign them.
 			if o != receiverOriginUnknown {
 				bindings[pv.entry.name] = o
 			}
@@ -1905,9 +1903,9 @@ func resolveGoCallTargetWithPkg(
 			o = evalType(v.typ)
 		}
 		pinned[v.name] = o != receiverOriginUnknown
-		if o == receiverOriginUnknown && v.val != nil {
-			o = evalExpr(v.val, "", "")
-		}
+		// Do not seed mutable package-level interface/untyped vars from their
+		// initializer; another function in the package may reassign them before
+		// this call site executes.
 		if o != receiverOriginUnknown {
 			bindings[v.name] = o
 		}
