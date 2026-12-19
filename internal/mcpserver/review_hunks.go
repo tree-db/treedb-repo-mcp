@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"path"
 	"sort"
 	"strings"
@@ -307,9 +306,13 @@ func (s *Server) buildReviewHunksPage(
 		ef.Content = ""
 		ef.Status = "unavailable"
 		ef.Truncated = true
-		ef.Reason = fmt.Sprintf("window %s:%d-%d exceeds %d-byte page budget; fetch via get_file_context", w.Path, w.StartLine, w.EndLine, reviewPageLimit)
+		ef.Reason = "window exceeds 16 KiB page budget; fetch narrower range via get_file_context"
 		page.Files = []reviewEvidenceFile{ef}
-		return jsonToolResult(page)
+		fb := jsonToolResult(page)
+		if !fb.IsError && len(fb.Content) > 0 && len(fb.Content[0].Text) > reviewPageLimit {
+			return errToolResult("review_context: hunks window metadata exceeds 16 KiB page budget; use get_file_context with a narrower range")
+		}
+		return fb
 	}
 	if lastGood.Content != nil {
 		return lastGood
