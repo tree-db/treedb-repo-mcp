@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import json
 import math
@@ -115,6 +116,9 @@ Always invoke the connected `treedb` MCP tools FIRST (`mcp__treedb__review_conte
 3. **Verify Drift-Checked Memories:** Inspect `memories` returned for `changed_paths`. Whenever `stale_code_warning=true`, verify whether the invariant still holds at `<HEAD_SHA>` before citing it — NEVER raise false-positive comments from outdated rules!
 4. **High-SNR Bar:** Report ONLY verified correctness, security, concurrency, data, API contract, or material test-gap defects with exact verified `file:line` at `<HEAD_SHA>`. Return `"findings": []` on clean PRs."""
 
+# Zero-test enforcement note: Claude layered trials restrict Bash via --allowedTools
+# (omitting test commands). For codex/codex-alpha and agy, this invariant is a prompt
+# instruction only because those CLI invocations do not configure a command allowlist.
 SKILL_REVIEW_LAYERED_CI_COMPLEMENT = """## TreeDB Layered CI-Complement Review Playbook (Pass 1 -> Pass 2 -> Pass 3)
 You have a pre-indexed local `treedb` MCP server running `--profile=review` for this repository.
 Zero Test Execution Invariant: **never run tests** (`go test`, `pytest`, etc.) and never block on CI — this review is fast, read-only, and runs simultaneously with CI.
@@ -135,6 +139,8 @@ For Go repositories, you may incorporate read-only compile/vet diagnostics (`go 
 MAX_DIFF_BYTES = 64 * 1024
 BUDGET_STOP_EXIT_CODE = 3
 DEFAULT_QUALIFY_MAX_PRS = 8
+REASONING_EFFORT_BACKENDS = frozenset({"codex", "codex-alpha"})
+_COST_QUANT = Decimal("0.000001")
 
 VALID_ARMS = {
     "arm0_diff_only",
@@ -596,6 +602,11 @@ def build_backend_invocation(
     reasoning_effort: str = "",
 ) -> tuple[list[str], Path, dict[str, str]]:
     """Construct isolated `(cmd, run_cwd, env)` for `agy`, `claude`, `codex`, or `codex-alpha`."""
+    if reasoning_effort and backend not in REASONING_EFFORT_BACKENDS:
+        raise ValueError(
+            f"reasoning_effort={reasoning_effort!r} is only supported for backends "
+            f"{sorted(REASONING_EFFORT_BACKENDS)}, not {backend!r}"
+        )
     env = _scrubbed_env()
     td_path.mkdir(parents=True, exist_ok=True)
     if arm == "arm0_diff_only":
@@ -727,8 +738,11 @@ def _parse_nonneg_int(val: Any) -> int | None:
         return None
     if isinstance(val, str):
         s = val.strip()
-        if s.isdigit():
-            return int(s)
+        if s.isascii() and s.isdigit():
+            try:
+                return int(s)
+            except (ValueError, OverflowError):
+                return None
     return None
 
 
@@ -737,11 +751,29 @@ def _parse_nonneg_float(val: Any) -> float | None:
         return None
     try:
         f = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(f) or f < 0.0:
         return None
     return f
+
+
+def _to_decimal_usd(val: Any) -> Decimal:
+    if isinstance(val, Decimal):
+        return val if val.is_finite() and val >= 0 else Decimal("0")
+    if isinstance(val, bool) or val is None:
+        return Decimal("0")
+    try:
+        d = Decimal(str(val))
+    except (InvalidOperation, ValueError, TypeError):
+        return Decimal("0")
+    if not d.is_finite() or d < 0:
+        return Decimal("0")
+    return d
+
+
+def _quantize_usd(val: Decimal) -> float:
+    return float(val.quantize(_COST_QUANT, rounding=ROUND_HALF_UP))
 
 
 def _parse_agy_output(stdout: str, wall: float) -> dict[str, Any]:
@@ -1170,7 +1202,7 @@ def run_backend_cli(
         def _parse_nonzero(parser_fn: Any) -> dict[str, Any]:
             try:
                 parsed_err = parser_fn(stdout, wall)
-            except (TypeError, ValueError, AttributeError) as exc:
+            except (TypeError, ValueError, OverflowError, AttributeError) as exc:
                 return {
                     "ok": False,
                     "error": f"{backend} rc={proc.returncode}: usage parse error: {exc}; {stderr[-400:]}",
@@ -1185,8 +1217,10 @@ def run_backend_cli(
                     "mcp_tool_calls": 0,
                     "local_tool_calls": 0,
                 }
-            has_tok = int(parsed_err.get("total_tokens") or 0) > 0
-            has_cost = float(parsed_err.get("cost_usd") or 0.0) > 0.0
+            parsed_tok = _parse_nonneg_int(parsed_err.get("total_tokens"))
+            parsed_cost = _parse_nonneg_float(parsed_err.get("cost_usd"))
+            has_tok = (parsed_tok or 0) > 0
+            has_cost = (parsed_cost or 0.0) > 0.0
             has_usage = has_tok or (backend == "claude" and has_cost)
             detail = parsed_err.get("error") or stderr[-400:]
             return {
@@ -1594,7 +1628,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--backend", choices=["agy", "claude", "codex", "codex-alpha"], default="agy")
     p.add_argument("--model", default="")
     p.add_argument("--runner-bin", default="", help="Optional explicit binary path (e.g. /path/to/npx)")
-    p.add_argument("--reasoning-effort", default="", help="Optional model_reasoning_effort override for codex backends")
+    p.add_argument(
+        "--reasoning-effort",
+        default="",
+        help="Optional model_reasoning_effort override (supported on codex and codex-alpha only; rejected on agy/claude)",
+    )
     p.add_argument("--limit", type=int, default=0, help="Optional max tasks from manifest (0 = all)")
     p.add_argument(
         "--max-prs",
@@ -1639,6 +1677,55 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _validate_out_path(raw_out: str, out_path: Path, *, dry_run: bool) -> None:
+    """Validate `--out` before reading resume state or launching any paid backend work.
+
+    Dry-run stays strictly read-only. Non-dry-run probes directory writability using a
+    temporary file in `out_path.parent` without altering or removing an existing checkpoint.
+    """
+    if (raw_out and raw_out.endswith(os.sep)) or (out_path.exists() and out_path.is_dir()):
+        raise SystemExit(f"ERROR: --out path must be a file path, not a directory: {out_path}")
+    if out_path.parent.exists() and not out_path.parent.is_dir():
+        raise SystemExit(f"ERROR: --out parent path is not a directory: {out_path.parent}")
+    if dry_run:
+        return
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=out_path.parent,
+            prefix=f".{out_path.name}.preflight.",
+            delete=True,
+        ):
+            pass
+    except OSError as exc:
+        raise SystemExit(f"ERROR: --out destination is not writable: {out_path} ({exc})")
+
+
+def _check_quota_stop_reason(
+    *,
+    resumed_unknown_usage_reason: str,
+    total_charged_tokens: int,
+    max_total_tokens: int,
+    total_charged_cost_usd: Decimal,
+    max_cost_usd: Decimal,
+) -> str:
+    if resumed_unknown_usage_reason:
+        return resumed_unknown_usage_reason
+    if max_total_tokens > 0 and total_charged_tokens >= max_total_tokens:
+        return (
+            f"max_total_tokens stop-before-next-trial threshold reached "
+            f"({total_charged_tokens} >= {max_total_tokens}; "
+            f"CLI backends cannot enforce mid-flight caps)"
+        )
+    if max_cost_usd > 0 and total_charged_cost_usd >= max_cost_usd:
+        return (
+            f"max_cost_usd stop-before-next-trial threshold reached "
+            f"(${float(total_charged_cost_usd):.4f} >= ${float(max_cost_usd):.4f}; "
+            f"CLI backends cannot enforce mid-flight caps)"
+        )
+    return ""
+
+
 def _format_dry_run_plan(
     *,
     manifest_path: str,
@@ -1650,25 +1737,36 @@ def _format_dry_run_plan(
     reasoning_effort: str,
     max_prs: int,
     max_total_tokens: int,
-    max_cost_usd: float,
+    max_cost_usd: Decimal,
     est_tokens_per_trial: int,
+    cached_tokens: int = 0,
+    cached_cost_usd: Decimal = Decimal("0"),
+    known_stop_reason: str = "",
 ) -> str:
     est = estimate_plan_budget(work_items, model, est_tokens_per_trial=est_tokens_per_trial)
+    eligible = 0 if known_stop_reason else est["planned_trials"]
     lines = [
         "DRY RUN (0 LLM calls, 0 checkouts, 0 daemons)",
         f"manifest={manifest_path}",
         f"model={model or '(default)'} effort={reasoning_effort or '(default)'}",
         f"arms={','.join(arms)}",
         f"tasks_selected={len(tasks)} max_prs={max_prs if max_prs > 0 else 'unlimited'}",
-        f"cached_resume_skips={cached_count} planned_trials={est['planned_trials']}",
+        f"cached_resume_skips={cached_count} cached_tokens={cached_tokens} "
+        f"cached_cost_usd={float(cached_cost_usd):.4f} planned_trials={est['planned_trials']} "
+        f"eligible_to_launch={eligible}",
         f"estimated_token_ceiling={est['estimated_token_ceiling']}",
         f"estimated_cost_ceiling_usd={est['estimated_cost_ceiling_usd']:.4f} "
         f"(matched_pricing={est['pricing_model_matched']}, "
         f"in=${est['pricing_input_per_1m_usd']:.2f}/1M, out=${est['pricing_output_per_1m_usd']:.2f}/1M)",
         f"quota_max_total_tokens={max_total_tokens if max_total_tokens > 0 else 'unlimited'} "
-        f"quota_max_cost_usd={f'{max_cost_usd:.4f}' if max_cost_usd > 0 else 'unlimited'} "
+        f"quota_max_cost_usd={f'{float(max_cost_usd):.4f}' if max_cost_usd > 0 else 'unlimited'} "
         f"(stop-before-next-trial thresholds; CLI backends cannot enforce mid-flight caps)",
     ]
+    if known_stop_reason:
+        lines.append(f"quota_stop=true known_stop_reason={known_stop_reason}")
+        lines.append(
+            f"pending_tasks ({len(work_items)}, NOT eligible to launch due to known quota stop):"
+        )
     for arm, task in work_items:
         lines.append(
             f"  - [{arm}] {task['task_id']} (est_tokens={estimate_max_trial_tokens(arm, est_tokens_per_trial)})"
@@ -1682,10 +1780,19 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("ERROR: --max-total-tokens must be >= 0")
     if not math.isfinite(args.max_cost_usd) or args.max_cost_usd < 0.0:
         raise SystemExit("ERROR: --max-cost-usd must be finite and >= 0")
+    max_cost_usd_dec = _to_decimal_usd(args.max_cost_usd)
     if args.max_prs is not None and args.max_prs < 0:
         raise SystemExit("ERROR: --max-prs must be >= 0")
     if args.est_tokens_per_trial < 0:
         raise SystemExit("ERROR: --est-tokens-per-trial must be >= 0")
+    if args.reasoning_effort and args.backend not in REASONING_EFFORT_BACKENDS:
+        raise SystemExit(
+            f"ERROR: --reasoning-effort={args.reasoning_effort!r} is only supported for backends "
+            f"{', '.join(sorted(REASONING_EFFORT_BACKENDS))}, not {args.backend!r} "
+            "(omit --reasoning-effort for model-only runs)"
+        )
+    out_path = Path(args.out)
+    _validate_out_path(args.out, out_path, dry_run=args.dry_run)
 
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     tasks: list[dict[str, Any]] = manifest.get("tasks") or []
@@ -1705,57 +1812,59 @@ def main(argv: list[str] | None = None) -> int:
             f"ERROR: invalid --arms {unknown_arms!r}; valid arms: {', '.join(sorted(VALID_ARMS))}"
         )
 
-    def _safe_nonneg_float(val: Any) -> float:
-        parsed = _parse_nonneg_float(val)
-        return parsed if parsed is not None else 0.0
-
     def _trial_usage_known_flags(t: dict[str, Any]) -> tuple[bool, bool]:
-        raw_tok = max(int(t.get("budget_charged_tokens") or 0), int(t.get("total_tokens") or 0))
-        known_cost = max(_safe_nonneg_float(t.get("budget_charged_cost_usd")), _safe_nonneg_float(t.get("cost_usd")))
-        token_known = (
-            (bool(t["token_usage_known"]) and raw_tok > 0)
-            if "token_usage_known" in t
-            else (raw_tok > 0)
-        )
-        cost_known = (
-            (bool(t["cost_usage_known"]) or token_known or known_cost > 0.0)
-            if "cost_usage_known" in t
-            else (known_cost > 0.0 or raw_tok > 0)
-        )
+        measured_tok = int(t.get("total_tokens") or 0)
+        charged_tok = max(int(t.get("budget_charged_tokens") or 0), measured_tok)
+        measured_cost = _to_decimal_usd(t.get("cost_usd"))
+        charged_cost = max(_to_decimal_usd(t.get("budget_charged_cost_usd")), measured_cost)
+        is_unknown_flag = bool(t.get("usage_unknown"))
+        if "token_usage_known" in t:
+            token_known = bool(t["token_usage_known"]) and charged_tok > 0
+        elif is_unknown_flag:
+            # Never treat an estimated reservation on an unknown-usage trial as measured usage.
+            token_known = False
+        else:
+            token_known = charged_tok > 0
+        if "cost_usage_known" in t:
+            cost_known = bool(t["cost_usage_known"]) and (charged_cost > 0 or token_known)
+        elif is_unknown_flag:
+            cost_known = False
+        else:
+            cost_known = charged_cost > 0 or token_known
         return token_known, cost_known
 
-    def _trial_budget_charge(t: dict[str, Any], arm_name: str = "") -> tuple[int, float, bool]:
+    def _trial_budget_charge(t: dict[str, Any], arm_name: str = "") -> tuple[int, Decimal, bool]:
         raw_tok = max(int(t.get("budget_charged_tokens") or 0), int(t.get("total_tokens") or 0))
-        known_cost = max(_safe_nonneg_float(t.get("budget_charged_cost_usd")), _safe_nonneg_float(t.get("cost_usd")))
+        known_cost = max(_to_decimal_usd(t.get("budget_charged_cost_usd")), _to_decimal_usd(t.get("cost_usd")))
         token_known, cost_known = _trial_usage_known_flags(t)
         missing_active_token = args.max_total_tokens > 0 and not token_known
-        missing_active_cost = args.max_cost_usd > 0.0 and not cost_known
-        needs_stop = (missing_active_token and raw_tok <= 0) or (
-            missing_active_cost and known_cost <= 0.0 and raw_tok <= 0
-        )
+        missing_active_cost = max_cost_usd_dec > 0 and not cost_known
+        # Stop whenever usage required by an active cap is unknown, even if a reservation is positive.
+        needs_stop = missing_active_token or missing_active_cost
 
         tok = raw_tok
         if tok <= 0 and (bool(t.get("usage_unknown")) or missing_active_token or (missing_active_cost and not cost_known)):
             tok = estimate_max_trial_tokens(arm_name or str(t.get("arm") or ""), args.est_tokens_per_trial)
 
-        if known_cost > 0.0:
+        if known_cost > 0:
             # Preserve known provider/recorded USD independently of token reservations.
             cost = known_cost
         elif missing_active_cost or bool(t.get("usage_unknown")) or raw_tok > 0:
-            cost = estimate_trial_cost_usd(
-                str(t.get("model") or args.model or ""),
-                int(t.get("input_tokens") or 0),
-                int(t.get("output_tokens") or 0),
-                reported_cost_usd=0.0,
-                total_tokens=tok,
+            cost = _to_decimal_usd(
+                estimate_trial_cost_usd(
+                    str(t.get("model") or args.model or ""),
+                    int(t.get("input_tokens") or 0),
+                    int(t.get("output_tokens") or 0),
+                    reported_cost_usd=0.0,
+                    total_tokens=tok,
+                )
             )
         else:
-            cost = 0.0
+            cost = Decimal("0")
         return tok, cost, needs_stop
 
     run_id = str(uuid.uuid4())
     prev_run_id = ""
-    out_path = Path(args.out)
     existing_by_arm: dict[str, dict[str, list[dict[str, Any]]]] = {}
     prior_budget_charges: list[dict[str, Any]] = []
     seen_prior_attempt_ids: set[str] = set()
@@ -1788,7 +1897,7 @@ def main(argv: list[str] | None = None) -> int:
     reused_keys: set[tuple[str, str, int]] = set()
     cached_count = 0
     cached_tokens = 0
-    cached_cost_usd = 0.0
+    cached_cost_usd = Decimal("0")
     resumed_unknown_usage_reason = ""
     for arm in arms:
         for task in tasks:
@@ -1831,7 +1940,7 @@ def main(argv: list[str] | None = None) -> int:
         cached_cost_usd += p_cost
         if p_needs_stop:
             entry["budget_charged_tokens"] = p_tok
-            entry["budget_charged_cost_usd"] = round(p_cost, 6)
+            entry["budget_charged_cost_usd"] = _quantize_usd(p_cost)
             entry["usage_unknown"] = True
             if not resumed_unknown_usage_reason:
                 resumed_unknown_usage_reason = (
@@ -1850,7 +1959,7 @@ def main(argv: list[str] | None = None) -> int:
                 if aid and aid in seen_prior_attempt_ids:
                     continue
                 p_tok, p_cost, p_needs_stop = _trial_budget_charge(prev_trial, arm_name)
-                if p_tok > 0 or p_cost > 0.0 or p_needs_stop:
+                if p_tok > 0 or p_cost > 0 or p_needs_stop:
                     p_entry: dict[str, Any] = {
                         "attempt_id": aid,
                         "run_id": str(prev_trial.get("run_id") or prev_run_id or ""),
@@ -1858,7 +1967,7 @@ def main(argv: list[str] | None = None) -> int:
                         "task_id": tid_key,
                         "ok": bool(prev_trial.get("ok")),
                         "budget_charged_tokens": p_tok,
-                        "budget_charged_cost_usd": round(p_cost, 6),
+                        "budget_charged_cost_usd": _quantize_usd(p_cost),
                         "usage_unknown": bool(prev_trial.get("usage_unknown")) or p_needs_stop,
                         "superseded": True,
                         "error": str(prev_trial.get("error") or ""),
@@ -1879,6 +1988,13 @@ def main(argv: list[str] | None = None) -> int:
                         )
 
     if args.dry_run:
+        known_stop_reason = _check_quota_stop_reason(
+            resumed_unknown_usage_reason=resumed_unknown_usage_reason,
+            total_charged_tokens=cached_tokens,
+            max_total_tokens=args.max_total_tokens,
+            total_charged_cost_usd=cached_cost_usd,
+            max_cost_usd=max_cost_usd_dec,
+        )
         print(
             _format_dry_run_plan(
                 manifest_path=args.manifest,
@@ -1890,16 +2006,19 @@ def main(argv: list[str] | None = None) -> int:
                 reasoning_effort=args.reasoning_effort,
                 max_prs=effective_max_prs,
                 max_total_tokens=args.max_total_tokens,
-                max_cost_usd=args.max_cost_usd,
+                max_cost_usd=max_cost_usd_dec,
                 est_tokens_per_trial=args.est_tokens_per_trial,
+                cached_tokens=cached_tokens,
+                cached_cost_usd=cached_cost_usd,
+                known_stop_reason=known_stop_reason,
             )
         )
         return 0
 
     spent_tokens = 0
-    spent_cost_usd = 0.0
+    spent_cost_usd = Decimal("0")
     reserved_tokens = 0
-    reserved_cost_usd = 0.0
+    reserved_cost_usd = Decimal("0")
     unknown_usage_trials = 0
     launched_trials = 0
     budget_stopped = False
@@ -1909,7 +2028,7 @@ def main(argv: list[str] | None = None) -> int:
         return {
             "max_prs": effective_max_prs,
             "max_total_tokens": args.max_total_tokens,
-            "max_cost_usd": args.max_cost_usd,
+            "max_cost_usd": float(max_cost_usd_dec),
             "cached_resume_skips": cached_count,
             "launched_trials": launched_trials,
             "planned_trials": len(work_items),
@@ -1918,10 +2037,10 @@ def main(argv: list[str] | None = None) -> int:
             "unknown_usage_trials": unknown_usage_trials,
             "cached_tokens": cached_tokens,
             "total_tokens": spent_tokens + cached_tokens,
-            "spent_cost_usd": round(spent_cost_usd, 6),
-            "reserved_cost_usd": round(reserved_cost_usd, 6),
-            "cached_cost_usd": round(cached_cost_usd, 6),
-            "total_cost_usd": round(spent_cost_usd + cached_cost_usd, 6),
+            "spent_cost_usd": _quantize_usd(spent_cost_usd),
+            "reserved_cost_usd": _quantize_usd(reserved_cost_usd),
+            "cached_cost_usd": _quantize_usd(cached_cost_usd),
+            "total_cost_usd": _quantize_usd(spent_cost_usd + cached_cost_usd),
             "budget_stopped": budget_stopped,
             "budget_stop_reason": budget_stop_reason,
         }
@@ -1940,30 +2059,37 @@ def main(argv: list[str] | None = None) -> int:
             "arms": results_by_arm,
         }
         tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-        tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_path, out_path)
+        try:
+            tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_path, out_path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
-    def _record_trial(arm: str, task: dict[str, Any], tr: dict[str, Any]) -> tuple[bool, int, float]:
+    def _record_trial(arm: str, task: dict[str, Any], tr: dict[str, Any]) -> tuple[bool, int, Decimal]:
         nonlocal spent_tokens, spent_cost_usd, reserved_tokens, reserved_cost_usd, unknown_usage_trials
         t_tok = int(tr.get("total_tokens") or 0)
         t_in_tok = int(tr.get("input_tokens") or 0)
         t_out_tok = int(tr.get("output_tokens") or 0)
-        t_reported_cost = float(tr.get("cost_usd") or 0.0)
+        t_reported_cost = _to_decimal_usd(tr.get("cost_usd"))
         token_known = (
             bool(tr["token_usage_known"]) if "token_usage_known" in tr else (t_tok > 0)
         )
         cost_known = (
             (bool(tr["cost_usage_known"]) or token_known)
             if "cost_usage_known" in tr
-            else (t_reported_cost > 0.0 or t_tok > 0)
+            else (t_reported_cost > 0 or t_tok > 0)
         )
         missing_active_token_cap = args.max_total_tokens > 0 and not token_known
-        missing_active_cost_cap = args.max_cost_usd > 0.0 and not cost_known
+        missing_active_cost_cap = max_cost_usd_dec > 0 and not cost_known
         usage_unknown = (
             bool(tr.get("usage_unknown"))
             or missing_active_token_cap
             or missing_active_cost_cap
-            or (not bool(tr.get("ok")) and t_tok <= 0 and t_reported_cost <= 0.0)
+            or (not bool(tr.get("ok")) and t_tok <= 0 and t_reported_cost <= 0)
         )
         if usage_unknown:
             charge_tok = max(t_tok, estimate_max_trial_tokens(arm, args.est_tokens_per_trial))
@@ -1971,25 +2097,33 @@ def main(argv: list[str] | None = None) -> int:
             charge_out = max(0, charge_tok - charge_in) if t_out_tok <= 0 else t_out_tok
             charge_cost = max(
                 t_reported_cost,
-                estimate_trial_cost_usd(
-                    args.model or str(tr.get("model") or ""),
-                    charge_in,
-                    charge_out,
-                    reported_cost_usd=t_reported_cost,
-                    total_tokens=charge_tok,
+                _to_decimal_usd(
+                    estimate_trial_cost_usd(
+                        args.model or str(tr.get("model") or ""),
+                        charge_in,
+                        charge_out,
+                        reported_cost_usd=float(t_reported_cost),
+                        total_tokens=charge_tok,
+                    )
                 ),
             )
             tr["usage_unknown"] = True
             tr["budget_charged_tokens"] = charge_tok
-            tr["budget_charged_cost_usd"] = round(charge_cost, 6)
+            tr["budget_charged_cost_usd"] = _quantize_usd(charge_cost)
         else:
             charge_tok = t_tok
-            charge_cost = estimate_trial_cost_usd(
-                args.model or str(tr.get("model") or ""),
-                t_in_tok,
-                t_out_tok,
-                reported_cost_usd=t_reported_cost,
-                total_tokens=t_tok,
+            charge_cost = (
+                t_reported_cost
+                if t_reported_cost > 0
+                else _to_decimal_usd(
+                    estimate_trial_cost_usd(
+                        args.model or str(tr.get("model") or ""),
+                        t_in_tok,
+                        t_out_tok,
+                        reported_cost_usd=0.0,
+                        total_tokens=t_tok,
+                    )
+                )
             )
         with lock:
             spent_tokens += charge_tok
@@ -2003,12 +2137,12 @@ def main(argv: list[str] | None = None) -> int:
             suffix = " [UNKNOWN_USAGE_RESERVED]" if usage_unknown else ""
             print(
                 f"[{arm}] {task['task_id']}: ok={tr['ok']} findings={len(tr['findings'])} "
-                f"tokens={t_tok} charged={charge_tok} est_cost=${charge_cost:.4f} wall={tr['wall_seconds']}s{suffix}",
+                f"tokens={t_tok} charged={charge_tok} est_cost=${float(charge_cost):.4f} wall={tr['wall_seconds']}s{suffix}",
                 flush=True,
             )
         return usage_unknown, charge_tok, charge_cost
 
-    def _exec(item: tuple[str, dict[str, Any]]) -> tuple[bool, int, float]:
+    def _exec(item: tuple[str, dict[str, Any]]) -> tuple[bool, int, Decimal]:
         arm, task = item
         tr = run_single_trial(
             task=task,
@@ -2027,7 +2161,7 @@ def main(argv: list[str] | None = None) -> int:
         tr.setdefault("prompt_fp", prompt_template_fingerprint(arm))
         return _record_trial(arm, task, tr)
 
-    has_hard_cap = args.max_total_tokens > 0 or args.max_cost_usd > 0.0
+    has_hard_cap = args.max_total_tokens > 0 or max_cost_usd_dec > 0
     if has_hard_cap:
         if args.concurrency > 1:
             print(
@@ -2035,29 +2169,16 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
         for item in work_items:
-            if resumed_unknown_usage_reason:
+            stop_reason = _check_quota_stop_reason(
+                resumed_unknown_usage_reason=resumed_unknown_usage_reason,
+                total_charged_tokens=spent_tokens + cached_tokens,
+                max_total_tokens=args.max_total_tokens,
+                total_charged_cost_usd=spent_cost_usd + cached_cost_usd,
+                max_cost_usd=max_cost_usd_dec,
+            )
+            if stop_reason:
                 budget_stopped = True
-                budget_stop_reason = resumed_unknown_usage_reason
-                print(f"BUDGET STOP: {budget_stop_reason}", flush=True)
-                break
-            total_charged_tokens = spent_tokens + cached_tokens
-            total_charged_cost_usd = spent_cost_usd + cached_cost_usd
-            if args.max_total_tokens > 0 and total_charged_tokens >= args.max_total_tokens:
-                budget_stopped = True
-                budget_stop_reason = (
-                    f"max_total_tokens stop-before-next-trial threshold reached "
-                    f"({total_charged_tokens} >= {args.max_total_tokens}; "
-                    f"CLI backends cannot enforce mid-flight caps)"
-                )
-                print(f"BUDGET STOP: {budget_stop_reason}", flush=True)
-                break
-            if args.max_cost_usd > 0.0 and total_charged_cost_usd >= args.max_cost_usd:
-                budget_stopped = True
-                budget_stop_reason = (
-                    f"max_cost_usd stop-before-next-trial threshold reached "
-                    f"(${total_charged_cost_usd:.4f} >= ${args.max_cost_usd:.4f}; "
-                    f"CLI backends cannot enforce mid-flight caps)"
-                )
+                budget_stop_reason = stop_reason
                 print(f"BUDGET STOP: {budget_stop_reason}", flush=True)
                 break
             launched_trials += 1
@@ -2067,7 +2188,7 @@ def main(argv: list[str] | None = None) -> int:
                 budget_stop_reason = (
                     f"unknown_usage_stop: launched trial [{item[0]}] {item[1]['task_id']} "
                     f"returned unknown token usage (charged conservative reservation "
-                    f"{charge_tok} tokens / ${charge_cost:.4f})"
+                    f"{charge_tok} tokens / ${float(charge_cost):.4f})"
                 )
                 print(f"BUDGET STOP: {budget_stop_reason}", flush=True)
                 break
