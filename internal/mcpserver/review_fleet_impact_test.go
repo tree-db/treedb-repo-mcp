@@ -371,3 +371,203 @@ func TestHandleReviewContext_FleetImpactCapsAndPriority(t *testing.T) {
 		t.Fatalf("expected no hits with canceled context, got %+v", cancelled)
 	}
 }
+
+func TestHandleReviewContext_FleetImpactMethodReceivers(t *testing.T) {
+	tmp := t.TempDir()
+
+	// Provider repo exports (*Client).Close and changes its signature.
+	repoProvider := filepath.Join(tmp, "provider")
+	if err := os.MkdirAll(repoProvider, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetRunGit(t, repoProvider, "init", "-b", "main")
+	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/provider\n\ngo 1.24\n")
+	fleetWriteFile(t, repoProvider, "client.go", `package provider
+
+type Client struct{}
+
+func NewClient() *Client { return &Client{} }
+
+func (c *Client) Close() error { return nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "base")
+	baseSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	fleetWriteFile(t, repoProvider, "client.go", `package provider
+
+import "context"
+
+type Client struct{}
+
+func NewClient() *Client { return &Client{} }
+
+func (c *Client) Close(ctx context.Context) error { return nil }
+`)
+	fleetRunGit(t, repoProvider, "add", ".")
+	fleetRunGit(t, repoProvider, "commit", "-m", "change Client.Close signature")
+	headSHA := fleetRunGit(t, repoProvider, "rev-parse", "HEAD")
+
+	// Consumer repo with:
+	// 1. verified receiver param call (client.Close())
+	// 2. verified aliased import factory call (c.Close())
+	// 3. verified struct field receiver call (s.client.Close())
+	// 4. verified vs rejected mixed file (p.Close() kept, o.Close() rejected)
+	// 5. unresolved receiver call where provider is imported (u.Close() -> UnresolvedReceiver=true)
+	// 6. unrelated package without importing provider (client.Close() rejected)
+	// 7. same short package name from a different module path (client.Close() rejected)
+	repoConsumer := filepath.Join(tmp, "consumer")
+	if err := os.MkdirAll(repoConsumer, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fleetWriteFile(t, repoConsumer, "go.mod", "module example.com/consumer\n\ngo 1.24\n")
+	fleetWriteFile(t, repoConsumer, "use_param.go", `package consumer
+
+import "example.com/provider"
+
+func UseParam(client *provider.Client) error {
+	return client.Close()
+}
+`)
+	fleetWriteFile(t, repoConsumer, "use_alias.go", `package consumer
+
+import prov "example.com/provider"
+
+func UseAlias() error {
+	c := prov.NewClient()
+	return c.Close()
+}
+`)
+	fleetWriteFile(t, repoConsumer, "use_field.go", `package consumer
+
+import "example.com/provider"
+
+type Service struct {
+	client *provider.Client
+}
+
+func (s *Service) Stop() error {
+	return s.client.Close()
+}
+`)
+	fleetWriteFile(t, repoConsumer, "use_mixed.go", `package consumer
+
+import (
+	"example.com/other"
+	"example.com/provider"
+)
+
+func UseMixedProvider(p *provider.Client, o *other.Conn) error {
+	_ = o.Close()
+	return p.Close()
+}
+`)
+	fleetWriteFile(t, repoConsumer, "use_unresolved.go", `package consumer
+
+import "example.com/provider"
+
+func UseUnresolved(get func() *provider.Client) error {
+	client := get()
+	return client.Close()
+}
+`)
+	fleetWriteFile(t, repoConsumer, "use_other.go", `package consumer
+
+import "example.com/other"
+
+func UseOther(client *other.Client) error {
+	return client.Close()
+}
+`)
+	fleetWriteFile(t, repoConsumer, "use_wrong_module.go", `package consumer
+
+import "example.com/other/provider"
+
+func UseWrongModule(client *provider.Client) error {
+	return client.Close()
+}
+`)
+
+	stProvider := fleetOpenAndSync(t, repoProvider)
+	stConsumer := fleetOpenAndSync(t, repoConsumer)
+
+	multiSrv, err := NewMulti([]RepoTarget{
+		{Name: "snissn/provider", Store: stProvider},
+		{Name: "snissn/consumer", Store: stConsumer},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+
+	txt, isErr := callToolJSON(t, multiSrv, "review_context", map[string]any{
+		"repo":     "snissn/provider",
+		"base_ref": baseSHA,
+		"ref":      headSHA,
+	})
+	if isErr {
+		t.Fatalf("review_context failed: %s", txt)
+	}
+
+	var got struct {
+		FleetImpact *FleetImpactSummary `json:"fleet_impact"`
+	}
+	if err := json.Unmarshal([]byte(txt), &got); err != nil {
+		t.Fatalf("unmarshal: %v\nraw=%s", err, txt)
+	}
+	if got.FleetImpact == nil {
+		t.Fatalf("expected fleet_impact for exported method Client.Close change, got: %s", txt)
+	}
+
+	byCaller := make(map[string]FleetCallerHit, len(got.FleetImpact.Hits))
+	for _, h := range got.FleetImpact.Hits {
+		byCaller[h.Path+":"+h.CallerName] = h
+	}
+
+	for _, wantVerified := range []string{
+		"use_param.go:UseParam",
+		"use_alias.go:UseAlias",
+		"use_field.go:Stop",
+		"use_mixed.go:UseMixedProvider",
+	} {
+		h, ok := byCaller[wantVerified]
+		if !ok {
+			t.Fatalf("missing verified method caller %s; got hits=%+v", wantVerified, got.FleetImpact.Hits)
+		}
+		if h.UnresolvedReceiver {
+			t.Fatalf("expected %s to be verified (unresolved_receiver=false), got %+v", wantVerified, h)
+		}
+		if h.TargetSymbol != "Client.Close" || !h.TargetSigChanged {
+			t.Fatalf("unexpected target metadata for %s: %+v", wantVerified, h)
+		}
+	}
+
+	// Ensure mixed file only reported p.Close() (not o.Close()).
+	mixedCount := 0
+	for _, h := range got.FleetImpact.Hits {
+		if h.Path == "use_mixed.go" {
+			mixedCount++
+		}
+	}
+	if mixedCount != 1 {
+		t.Fatalf("expected exactly 1 hit in use_mixed.go (p.Close only), got %d: %+v", mixedCount, got.FleetImpact.Hits)
+	}
+
+	// Unresolved receiver call in a file importing provider must be retained and marked unresolved.
+	unres, ok := byCaller["use_unresolved.go:UseUnresolved"]
+	if !ok {
+		t.Fatalf("missing unresolved receiver caller use_unresolved.go:UseUnresolved; got hits=%+v", got.FleetImpact.Hits)
+	}
+	if !unres.UnresolvedReceiver {
+		t.Fatalf("expected use_unresolved.go:UseUnresolved to have unresolved_receiver=true, got %+v", unres)
+	}
+
+	// Files not importing the exact provider module must be rejected.
+	for _, forbidden := range []string{
+		"use_other.go:UseOther",
+		"use_wrong_module.go:UseWrongModule",
+	} {
+		if h, ok := byCaller[forbidden]; ok {
+			t.Fatalf("unrelated caller %s must not be attributed to provider Client.Close: %+v", forbidden, h)
+		}
+	}
+}
