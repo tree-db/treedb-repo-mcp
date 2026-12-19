@@ -58,6 +58,39 @@ OUTPUT_SCHEMA_INSTRUCTIONS = """Return ONLY a single valid JSON object (no markd
 }
 If there are no genuine bugs or material defects in this PR, return `"findings": []` (do NOT invent nitpicks or speculative issues)."""
 
+LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS = """Return ONLY a single valid JSON object (no markdown prose outside the JSON):
+{
+  "summary": "1-2 sentence review summary",
+  "findings": [
+    {
+      "file": "repo/relative/path.go",
+      "line": 42,
+      "severity": "Critical|High|Medium|Low",
+      "category": "bug|security|concurrency|data|api|perf|test_gap|doc_defect|style|MISSING_TEST_PREDICTED_FAIL",
+      "title": "Concise defect title",
+      "explanation": "Concrete failure mechanism and impact verified in code",
+      "evidence_symbols": ["SymbolName"]
+    }
+  ],
+  "pass1": {
+    "change_layers": ["layer name: concise before->after summary"],
+    "claim_ledger": ["concrete PR claim checked against code"],
+    "claims_total": 1,
+    "claims_covered": 1
+  },
+  "pass2": {
+    "failure_modes_checked": ["failure_containment", "liveness", "crash_replay", "claim_mismatch", "test_audit"],
+    "tokens": 0
+  },
+  "pass3": {
+    "draft_findings": 0,
+    "kept_findings": 0,
+    "disproved_findings": 0,
+    "defender_skipped": true
+  }
+}
+The `pass1`, `pass2`, and `pass3` telemetry objects are optional structured records for layered qualification scoring; omit or set `tokens` to 0 if unknown. If there are no genuine bugs or material defects in this PR, return `"findings": []` and set `"defender_skipped": true` (do NOT invent nitpicks or speculative issues)."""
+
 SKILL_REVIEW_LEGACY = """## TreeDB Code Review Playbook (Pre-Wave-3)
 You have a pre-indexed local `treedb` MCP server for this repository.
 Always invoke the connected `treedb` MCP tools FIRST (`mcp__treedb__find_symbol`, `mcp__treedb__code_graph`, `mcp__treedb__get_file_context` — load deferred MCP tools via `ToolSearch` if needed, or via `call_mcp_tool(ServerName="treedb", ...)` on `agy`) BEFORE falling back to local shell grep/read tools:
@@ -465,10 +498,13 @@ def build_review_prompt(task: dict[str, Any], arm: str, diff_text: str) -> str:
         ]
         static_rules_block = "\n## Repository Guidelines (CLAUDE.md)\n" + "\n".join(rules_lines) + "\n"
 
+    schema_instructions = (
+        LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS if arm in LAYERED_ARMS else OUTPUT_SCHEMA_INSTRUCTIONS
+    )
     return (
         f"{header}{skill}{static_rules_block}\n"
         f"<untrusted_pr_diff>\n{diff_text}\n</untrusted_pr_diff>\n\n"
-        f"{OUTPUT_SCHEMA_INSTRUCTIONS}\n"
+        f"{schema_instructions}\n"
     )
 
 
@@ -673,6 +709,7 @@ def _parse_agy_output(stdout: str, wall: float) -> dict[str, Any]:
             "raw_text": "",
             "wall_seconds": round(wall, 2),
             "total_tokens": 0,
+            "usage_unknown": True,
             "num_turns": 0,
             "tool_calls": [],
             "mcp_tool_calls": 0,
@@ -694,6 +731,7 @@ def _parse_agy_output(stdout: str, wall: float) -> dict[str, Any]:
                 "raw_text": stdout,
                 "wall_seconds": round(wall, 2),
                 "total_tokens": 0,
+                "usage_unknown": True,
                 "num_turns": 0,
                 "tool_calls": [],
                 "mcp_tool_calls": 0,
@@ -743,6 +781,7 @@ def _parse_agy_output(stdout: str, wall: float) -> dict[str, Any]:
             "raw_text": stdout,
             "wall_seconds": round(wall, 2),
             "total_tokens": 0,
+            "usage_unknown": True,
             "num_turns": 0,
             "tool_calls": tool_calls,
             "mcp_tool_calls": sum(1 for tc in tool_calls if tc.get("is_mcp")),
@@ -750,17 +789,20 @@ def _parse_agy_output(stdout: str, wall: float) -> dict[str, Any]:
         }
 
     usage = outer.get("usage") or {}
+    total_tok = int(usage.get("total_tokens") or 0)
+    ok_status = outer.get("status") == "SUCCESS"
     mcp_cnt = sum(1 for tc in tool_calls if tc.get("is_mcp"))
     local_cnt = len(tool_calls) - mcp_cnt
     return {
-        "ok": outer.get("status") == "SUCCESS",
+        "ok": ok_status,
         "raw_text": str(outer.get("response") or ""),
         "wall_seconds": round(float(outer.get("duration_seconds") or wall), 2),
-        "total_tokens": int(usage.get("total_tokens") or 0),
+        "total_tokens": total_tok,
         "input_tokens": int(usage.get("input_tokens") or 0),
         "output_tokens": int(usage.get("output_tokens") or 0),
         "thinking_tokens": int(usage.get("thinking_tokens") or 0),
         "cache_read_tokens": int(usage.get("cache_read_tokens") or 0),
+        "usage_unknown": (not ok_status and total_tok <= 0),
         "num_turns": max(int(outer.get("num_turns") or 1), agent_turns),
         "tool_calls": tool_calls,
         "mcp_tool_calls": mcp_cnt,
@@ -778,6 +820,7 @@ def _parse_claude_output(stdout: str, wall: float) -> dict[str, Any]:
             "raw_text": "",
             "wall_seconds": round(wall, 2),
             "total_tokens": 0,
+            "usage_unknown": True,
             "num_turns": 0,
             "tool_calls": [],
             "mcp_tool_calls": 0,
@@ -798,6 +841,7 @@ def _parse_claude_output(stdout: str, wall: float) -> dict[str, Any]:
                 "raw_text": stdout,
                 "wall_seconds": round(wall, 2),
                 "total_tokens": 0,
+                "usage_unknown": True,
                 "num_turns": 0,
                 "tool_calls": [],
                 "mcp_tool_calls": 0,
@@ -835,6 +879,7 @@ def _parse_claude_output(stdout: str, wall: float) -> dict[str, Any]:
             "raw_text": stdout,
             "wall_seconds": round(wall, 2),
             "total_tokens": 0,
+            "usage_unknown": True,
             "num_turns": 0,
             "tool_calls": tool_calls,
             "mcp_tool_calls": sum(1 for tc in tool_calls if tc.get("is_mcp")),
@@ -848,16 +893,20 @@ def _parse_claude_output(stdout: str, wall: float) -> dict[str, Any]:
         + int(usage.get("cache_read_input_tokens") or 0)
     )
     out_tok = int(usage.get("output_tokens") or 0)
+    total_tok = in_tok + out_tok
+    cost_usd = float(outer.get("total_cost_usd") or 0.0)
+    ok_status = not bool(outer.get("is_error"))
     mcp_cnt = sum(1 for tc in tool_calls if tc.get("is_mcp"))
     local_cnt = len(tool_calls) - mcp_cnt
     return {
-        "ok": not bool(outer.get("is_error")),
+        "ok": ok_status,
         "raw_text": str(outer.get("result") or ""),
         "wall_seconds": round(float(outer.get("duration_ms") or (wall * 1000.0)) / 1000.0, 2),
-        "total_tokens": in_tok + out_tok,
+        "total_tokens": total_tok,
         "input_tokens": in_tok,
         "output_tokens": out_tok,
-        "cost_usd": float(outer.get("total_cost_usd") or 0.0),
+        "cost_usd": cost_usd,
+        "usage_unknown": (not ok_status and total_tok <= 0 and cost_usd <= 0.0),
         "num_turns": int(outer.get("num_turns") or 1),
         "tool_calls": tool_calls,
         "mcp_tool_calls": mcp_cnt,
@@ -875,6 +924,7 @@ def _parse_codex_output(stdout: str, wall: float) -> dict[str, Any]:
             "raw_text": "",
             "wall_seconds": round(wall, 2),
             "total_tokens": 0,
+            "usage_unknown": True,
             "num_turns": 0,
             "tool_calls": [],
             "mcp_tool_calls": 0,
@@ -936,16 +986,18 @@ def _parse_codex_output(stdout: str, wall: float) -> dict[str, Any]:
     mcp_cnt = sum(1 for tc in tool_calls if tc.get("is_mcp"))
     local_cnt = len(tool_calls) - mcp_cnt
     final_err = turn_failed_err or stream_err
+    total_tok = in_tok + out_tok
     if final_err:
         return {
             "ok": False,
             "error": final_err,
             "raw_text": stdout,
             "wall_seconds": round(wall, 2),
-            "total_tokens": in_tok + out_tok,
+            "total_tokens": total_tok,
             "input_tokens": in_tok,
             "output_tokens": out_tok,
             "cache_read_tokens": cached_tok,
+            "usage_unknown": total_tok <= 0,
             "num_turns": turns,
             "tool_calls": tool_calls,
             "mcp_tool_calls": mcp_cnt,
@@ -956,10 +1008,11 @@ def _parse_codex_output(stdout: str, wall: float) -> dict[str, Any]:
         "error": "" if last_message else "codex JSONL missing agent_message",
         "raw_text": last_message,
         "wall_seconds": round(wall, 2),
-        "total_tokens": in_tok + out_tok,
+        "total_tokens": total_tok,
         "input_tokens": in_tok,
         "output_tokens": out_tok,
         "cache_read_tokens": cached_tok,
+        "usage_unknown": (not bool(last_message) and total_tok <= 0),
         "num_turns": max(turns, 1) if last_message else turns,
         "tool_calls": tool_calls,
         "mcp_tool_calls": mcp_cnt,
@@ -1020,6 +1073,7 @@ def run_backend_cli(
                 "raw_text": "",
                 "wall_seconds": round(wall, 2),
                 "total_tokens": 0,
+                "usage_unknown": True,
                 "num_turns": 0,
                 "tool_calls": [],
                 "mcp_tool_calls": 0,
@@ -1028,50 +1082,49 @@ def run_backend_cli(
         wall = time.perf_counter() - t0
         if backend == "agy":
             if proc.returncode != 0:
+                parsed_err = _parse_agy_output(stdout, wall)
+                has_usage = int(parsed_err.get("total_tokens") or 0) > 0
+                detail = parsed_err.get("error") or stderr[-400:]
                 return {
+                    **parsed_err,
                     "ok": False,
-                    "error": f"agy rc={proc.returncode}: {stderr[-400:]}",
+                    "error": f"agy rc={proc.returncode}: {detail}",
                     "raw_text": stdout,
                     "wall_seconds": round(wall, 2),
-                    "total_tokens": 0,
-                    "num_turns": 0,
-                    "tool_calls": [],
-                    "mcp_tool_calls": 0,
-                    "local_tool_calls": 0,
+                    "usage_unknown": not has_usage,
                 }
             return _parse_agy_output(stdout, wall)
 
         if backend == "claude":
             if proc.returncode != 0:
+                parsed_err = _parse_claude_output(stdout, wall)
+                has_usage = (
+                    int(parsed_err.get("total_tokens") or 0) > 0
+                    or float(parsed_err.get("cost_usd") or 0.0) > 0.0
+                )
+                detail = parsed_err.get("error") or stderr[-400:]
                 return {
+                    **parsed_err,
                     "ok": False,
-                    "error": f"claude rc={proc.returncode}: {stderr[-400:]}",
+                    "error": f"claude rc={proc.returncode}: {detail}",
                     "raw_text": stdout,
                     "wall_seconds": round(wall, 2),
-                    "total_tokens": 0,
-                    "num_turns": 0,
-                    "tool_calls": [],
-                    "mcp_tool_calls": 0,
-                    "local_tool_calls": 0,
+                    "usage_unknown": not has_usage,
                 }
             return _parse_claude_output(stdout, wall)
 
         if backend in ("codex", "codex-alpha"):
             if proc.returncode != 0:
                 parsed_err = _parse_codex_output(stdout, wall)
+                has_usage = int(parsed_err.get("total_tokens") or 0) > 0
                 detail = parsed_err.get("error") or stderr[-400:]
                 return {
+                    **parsed_err,
                     "ok": False,
                     "error": f"{backend} rc={proc.returncode}: {detail}",
                     "raw_text": stdout,
                     "wall_seconds": round(wall, 2),
-                    "total_tokens": parsed_err.get("total_tokens", 0),
-                    "input_tokens": parsed_err.get("input_tokens", 0),
-                    "output_tokens": parsed_err.get("output_tokens", 0),
-                    "num_turns": parsed_err.get("num_turns", 0),
-                    "tool_calls": parsed_err.get("tool_calls", []),
-                    "mcp_tool_calls": parsed_err.get("mcp_tool_calls", 0),
-                    "local_tool_calls": parsed_err.get("local_tool_calls", 0),
+                    "usage_unknown": not has_usage,
                 }
             return _parse_codex_output(stdout, wall)
 
@@ -1393,6 +1446,16 @@ def run_single_trial(
             "mcp_tool_calls": res.get("mcp_tool_calls", 0),
             "local_tool_calls": res.get("local_tool_calls", 0),
         }
+        if res.get("usage_unknown"):
+            trial["usage_unknown"] = True
+        if arm in LAYERED_ARMS:
+            for pkey in ("pass1", "pass2", "pass3"):
+                raw_p = parsed.get(pkey)
+                if isinstance(raw_p, dict):
+                    p_copy = dict(raw_p)
+                    if pkey == "pass1":
+                        p_copy["valid_json"] = bool(p_copy.get("valid_json", trial_ok)) and trial_ok
+                    trial[pkey] = p_copy
         trial["atif_path"] = write_atif_trajectory(
             traj_dir, arm, task["task_id"], trial, prompt_text=prompt, raw_response=raw_text
         )
@@ -1436,7 +1499,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--est-tokens-per-trial",
         type=int,
         default=0,
-        help="Optional override for estimated token ceiling per trial in --dry-run (0 = arm default)",
+        help="Optional override for estimated token ceiling/reservation per trial in --dry-run and unknown-usage fallback (0 = arm default)",
     )
     p.add_argument(
         "--dry-run",
@@ -1579,6 +1642,9 @@ def main(argv: list[str] | None = None) -> int:
 
     spent_tokens = 0
     spent_cost_usd = 0.0
+    reserved_tokens = 0
+    reserved_cost_usd = 0.0
+    unknown_usage_trials = 0
     launched_trials = 0
     budget_stopped = False
     budget_stop_reason = ""
@@ -1592,9 +1658,12 @@ def main(argv: list[str] | None = None) -> int:
             "launched_trials": launched_trials,
             "planned_trials": len(work_items),
             "spent_tokens": spent_tokens,
+            "reserved_tokens": reserved_tokens,
+            "unknown_usage_trials": unknown_usage_trials,
             "cached_tokens": cached_tokens,
             "total_tokens": spent_tokens + cached_tokens,
             "spent_cost_usd": round(spent_cost_usd, 6),
+            "reserved_cost_usd": round(reserved_cost_usd, 6),
             "cached_cost_usd": round(cached_cost_usd, 6),
             "total_cost_usd": round(spent_cost_usd + cached_cost_usd, 6),
             "budget_stopped": budget_stopped,
@@ -1615,28 +1684,59 @@ def main(argv: list[str] | None = None) -> int:
         tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp_path, out_path)
 
-    def _record_trial(arm: str, task: dict[str, Any], tr: dict[str, Any]) -> None:
-        nonlocal spent_tokens, spent_cost_usd
+    def _record_trial(arm: str, task: dict[str, Any], tr: dict[str, Any]) -> tuple[bool, int, float]:
+        nonlocal spent_tokens, spent_cost_usd, reserved_tokens, reserved_cost_usd, unknown_usage_trials
         t_tok = int(tr.get("total_tokens") or 0)
-        t_cost = estimate_trial_cost_usd(
-            args.model or str(tr.get("model") or ""),
-            int(tr.get("input_tokens") or 0),
-            int(tr.get("output_tokens") or 0),
-            reported_cost_usd=float(tr.get("cost_usd") or 0.0),
-            total_tokens=t_tok,
+        t_in_tok = int(tr.get("input_tokens") or 0)
+        t_out_tok = int(tr.get("output_tokens") or 0)
+        t_reported_cost = float(tr.get("cost_usd") or 0.0)
+        usage_unknown = bool(tr.get("usage_unknown")) or (
+            not bool(tr.get("ok")) and t_tok <= 0 and t_reported_cost <= 0.0
         )
+        if usage_unknown:
+            charge_tok = max(t_tok, estimate_max_trial_tokens(arm, args.est_tokens_per_trial))
+            charge_in = int(round(charge_tok * 0.8)) if t_in_tok <= 0 else t_in_tok
+            charge_out = max(0, charge_tok - charge_in) if t_out_tok <= 0 else t_out_tok
+            charge_cost = max(
+                t_reported_cost,
+                estimate_trial_cost_usd(
+                    args.model or str(tr.get("model") or ""),
+                    charge_in,
+                    charge_out,
+                    reported_cost_usd=t_reported_cost,
+                    total_tokens=charge_tok,
+                ),
+            )
+            tr["usage_unknown"] = True
+            tr["budget_charged_tokens"] = charge_tok
+            tr["budget_charged_cost_usd"] = round(charge_cost, 6)
+        else:
+            charge_tok = t_tok
+            charge_cost = estimate_trial_cost_usd(
+                args.model or str(tr.get("model") or ""),
+                t_in_tok,
+                t_out_tok,
+                reported_cost_usd=t_reported_cost,
+                total_tokens=t_tok,
+            )
         with lock:
-            spent_tokens += t_tok
-            spent_cost_usd += t_cost
+            spent_tokens += charge_tok
+            spent_cost_usd += charge_cost
+            if usage_unknown:
+                unknown_usage_trials += 1
+                reserved_tokens += charge_tok
+                reserved_cost_usd += charge_cost
             results_by_arm[arm].append(tr)
             save_checkpoint()
+            suffix = " [UNKNOWN_USAGE_RESERVED]" if usage_unknown else ""
             print(
                 f"[{arm}] {task['task_id']}: ok={tr['ok']} findings={len(tr['findings'])} "
-                f"tokens={t_tok} est_cost=${t_cost:.4f} wall={tr['wall_seconds']}s",
+                f"tokens={t_tok} charged={charge_tok} est_cost=${charge_cost:.4f} wall={tr['wall_seconds']}s{suffix}",
                 flush=True,
             )
+        return usage_unknown, charge_tok, charge_cost
 
-    def _exec(item: tuple[str, dict[str, Any]]) -> None:
+    def _exec(item: tuple[str, dict[str, Any]]) -> tuple[bool, int, float]:
         arm, task = item
         tr = run_single_trial(
             task=task,
@@ -1650,7 +1750,7 @@ def main(argv: list[str] | None = None) -> int:
             runner_bin=args.runner_bin,
             reasoning_effort=args.reasoning_effort,
         )
-        _record_trial(arm, task, tr)
+        return _record_trial(arm, task, tr)
 
     has_hard_cap = args.max_total_tokens > 0 or args.max_cost_usd > 0.0
     if has_hard_cap:
@@ -1677,7 +1777,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"BUDGET STOP: {budget_stop_reason}", flush=True)
                 break
             launched_trials += 1
-            _exec(item)
+            usage_unknown, charge_tok, charge_cost = _exec(item)
+            if usage_unknown:
+                budget_stopped = True
+                budget_stop_reason = (
+                    f"unknown_usage_stop: launched trial [{item[0]}] {item[1]['task_id']} "
+                    f"returned unknown token usage (charged conservative reservation "
+                    f"{charge_tok} tokens / ${charge_cost:.4f})"
+                )
+                print(f"BUDGET STOP: {budget_stop_reason}", flush=True)
+                break
     else:
         launched_trials = len(work_items)
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as ex:

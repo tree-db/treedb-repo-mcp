@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -91,49 +92,149 @@ def _is_missing_test_finding(finding: dict[str, Any]) -> bool:
     )
 
 
+_MATCH_STOPWORDS: frozenset[str] = frozenset(
+    {
+        # Common English function words (3+ chars).
+        "the", "and", "for", "are", "but", "not", "you", "all", "any", "can",
+        "had", "her", "was", "one", "our", "out", "get", "has", "him", "his",
+        "how", "its", "may", "new", "now", "old", "see", "two", "way", "who",
+        "did", "let", "put", "say", "she", "too", "use", "with", "this", "that",
+        "from", "they", "will", "would", "there", "their", "what", "about",
+        "which", "when", "make", "like", "time", "just", "know", "take", "into",
+        "your", "good", "some", "could", "them", "other", "than", "then", "look",
+        "only", "come", "over", "also", "back", "after", "used", "work", "first",
+        "well", "even", "want", "because", "these", "give", "most", "more",
+        "before", "without", "between", "under", "while", "where", "during",
+        "still", "being", "been", "does", "done", "were", "have", "here", "both",
+        "each", "such", "should", "must", "might", "needs", "need", "cannot",
+        "never", "always", "already", "until", "unless", "though", "through",
+        "across", "against", "within", "since", "above", "below", "instead",
+        # Generic code-review boilerplate words that do not identify a defect.
+        "error", "errors", "err", "return", "returns", "returning", "returned",
+        "fail", "fails", "failed", "failing", "failure", "failures", "check",
+        "checks", "checked", "missing", "empty", "null", "nil", "none", "true",
+        "false", "value", "values", "name", "names", "file", "files", "line",
+        "lines", "code", "function", "func", "method", "call", "calls", "called",
+        "calling", "type", "struct", "field", "class", "bug", "issue", "fix",
+        "add", "added", "adding", "remove", "removed", "reject", "invalid",
+        "valid", "handling", "handle", "consider", "ensure", "verify",
+        "verifying", "covering", "cover", "covers", "update", "updated",
+        "updating", "test", "tests", "testing", "unit", "path", "paths", "data",
+        "state", "record", "records", "entry", "entries", "row", "rows", "key",
+        "keys", "item", "items", "list", "map", "set", "count", "size", "level",
+        "current", "existing", "collection", "collections", "repo", "package",
+        "module", "service", "handler", "result", "results", "response",
+        "request", "input", "output", "param", "params", "arg", "args", "case",
+        "logic", "behavior", "expected", "actual", "found", "cause", "causes",
+        "causing", "allow", "allows", "allowing", "prevent", "prevents",
+        "preventing", "run", "runs", "running", "pass", "passes", "passed",
+        "using", "uses",
+    }
+)
+
+
+def _distinctive_tokens(text: str, excluded: set[str] | None = None) -> set[str]:
+    toks = {
+        tok
+        for tok in jg._token_set(text)
+        if tok not in _MATCH_STOPWORDS and not tok.isdigit()
+    }
+    if excluded:
+        toks -= excluded
+    return toks
+
+
+def _extract_code_identifiers(text: str, excluded: set[str] | None = None) -> set[str]:
+    raw = text or ""
+    idents: set[str] = set()
+    for word in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", raw):
+        low = word.lower()
+        if low in _MATCH_STOPWORDS:
+            continue
+        is_snake = "_" in word and len(word) >= 5
+        is_camel = len(word) >= 6 and any(c.isupper() for c in word[1:]) and any(c.islower() for c in word)
+        if is_snake or is_camel:
+            idents.add(low)
+    for hyph in re.findall(r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+", raw):
+        if len(hyph) >= 8 and (hyph.count("-") >= 2 or any(c.isdigit() for c in hyph)):
+            idents.add(hyph.lower())
+    if excluded:
+        idents -= excluded
+    return idents
+
+
 def _match_goldens_for_trial(
     golden_comments: list[dict[str, Any]],
     findings: list[dict[str, Any]],
     explicit_matched_indices: Sequence[int] | None = None,
 ) -> tuple[set[int], str]:
-    """Return `(matched_golden_indices, match_mode)` deterministically without LLM calls."""
+    """Return `(matched_golden_indices, match_mode)` deterministically without LLM calls.
+
+    Requires defect-specific lexical evidence (distinctive non-stopword defect tokens
+    and/or shared code identifiers) rather than generic same-file word overlap or
+    zero-overlap category matches.
+    """
     if not golden_comments:
         return set(), "none"
     if explicit_matched_indices is not None:
         valid = {int(i) for i in explicit_matched_indices if 0 <= int(i) < len(golden_comments)}
         return valid, "adjudicated"
 
+    candidates: list[tuple[tuple[int, int, int, float], int, int]] = []
+    for gi, g in enumerate(golden_comments):
+        g_file = jg.normalize_rel_path(str(g.get("file") or ""))
+        g_text = str(g.get("comment") or "")
+        g_file_parts = {p.lower() for p in re.split(r"[/\.]+", g_file) if len(p) >= 3}
+        g_tokens = _distinctive_tokens(g_text, excluded=g_file_parts)
+        g_idents = _extract_code_identifiers(g_text, excluded=g_file_parts)
+        g_is_test = _is_missing_test_golden(g)
+        if not g_tokens and not g_idents:
+            continue
+
+        for fi, f in enumerate(findings):
+            f_file = jg.normalize_rel_path(str(f.get("file") or ""))
+            f_text = f"{f.get('title', '')} {f.get('explanation', '')}"
+            f_tokens = _distinctive_tokens(f_text, excluded=g_file_parts)
+            f_ev_syms: set[str] = set()
+            for sym in f.get("evidence_symbols") or []:
+                s = str(sym or "").strip().lower()
+                if s:
+                    f_ev_syms.add(s)
+                    if "." in s:
+                        f_ev_syms.add(s.rsplit(".", 1)[-1])
+            f_idents = (_extract_code_identifiers(f_text, excluded=g_file_parts) | f_ev_syms) - g_file_parts
+
+            same_file = bool(g_file and f_file and g_file == f_file)
+            overlap = len(g_tokens & f_tokens)
+            shared_idents = len(g_idents & f_idents)
+            min_len = max(1, min(len(g_tokens), len(f_tokens))) if (g_tokens and f_tokens) else 1
+            overlap_ratio = overlap / min_len if (g_tokens and f_tokens) else 0.0
+
+            strong_lexical = overlap >= 3 and overlap_ratio >= 0.35
+            same_file_specific = same_file and (
+                (shared_idents >= 1 and overlap >= 2)
+                or (overlap >= 3 and overlap_ratio >= 0.25)
+            )
+            missing_test_specific = (
+                g_is_test
+                and _is_missing_test_finding(f)
+                and (
+                    (same_file and overlap >= 2 and (shared_idents >= 1 or overlap_ratio >= 0.25))
+                    or strong_lexical
+                )
+            )
+            if strong_lexical or same_file_specific or missing_test_specific:
+                rank = (shared_idents, 1 if same_file else 0, overlap, round(overlap_ratio, 4))
+                candidates.append((rank, gi, fi))
+
+    candidates.sort(reverse=True)
     matched: set[int] = set()
     used_findings: set[int] = set()
-
-    # Deterministic lexical matching (reusing judge.lexical_fallback_matcher) plus
-    # file + MISSING_TEST_PREDICTED_FAIL category compatibility check.
-    for gi, fi in jg.lexical_fallback_matcher(golden_comments, findings):
-        if 0 <= gi < len(golden_comments):
-            matched.add(gi)
-            used_findings.add(fi)
-
-    for gi, g in enumerate(golden_comments):
-        if gi in matched:
+    for _, gi, fi in candidates:
+        if gi in matched or fi in used_findings:
             continue
-        g_file = jg.normalize_rel_path(str(g.get("file") or ""))
-        g_tokens = jg._token_set(str(g.get("comment") or ""))
-        g_is_test = _is_missing_test_golden(g)
-        for fi, f in enumerate(findings):
-            if fi in used_findings:
-                continue
-            f_file = jg.normalize_rel_path(str(f.get("file") or ""))
-            f_tokens = jg._token_set(f"{f.get('title', '')} {f.get('explanation', '')}")
-            overlap = len(g_tokens & f_tokens)
-            same_file = bool(g_file and f_file and g_file == f_file)
-            if same_file and (overlap >= 2 or (g_is_test and _is_missing_test_finding(f))):
-                matched.add(gi)
-                used_findings.add(fi)
-                break
-            if g_is_test and _is_missing_test_finding(f) and overlap >= 3:
-                matched.add(gi)
-                used_findings.add(fi)
-                break
+        matched.add(gi)
+        used_findings.add(fi)
     return matched, "deterministic_lexical"
 
 

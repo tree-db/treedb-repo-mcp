@@ -156,6 +156,203 @@ class TestQualifyManifestAndArms(unittest.TestCase):
         self.assertIn("go vet", p7.lower())
         self.assertNotIn("MISSING_TEST_PREDICTED_FAIL", p4)
 
+        # Layered pass telemetry schema is requested on arm6/arm7 only (arm0..arm5 untouched).
+        for layered_prompt in (p6, p7):
+            self.assertIn('"pass1"', layered_prompt)
+            self.assertIn('"pass2"', layered_prompt)
+            self.assertIn('"pass3"', layered_prompt)
+            self.assertIn('"change_layers"', layered_prompt)
+            self.assertIn('"defender_skipped"', layered_prompt)
+        for non_layered_arm in (
+            "arm0_diff_only",
+            "arm1_vanilla_agent",
+            "arm2_treedb_base",
+            "arm3_treedb_skill",
+            "arm4_treedb_review_v2",
+            "arm5_review_memory",
+            "arm5_static_claude_md",
+        ):
+            p_other = rre.build_review_prompt(task, non_layered_arm, "diff --git a/x b/x")
+            self.assertNotIn('"pass1"', p_other)
+            self.assertNotIn('"change_layers"', p_other)
+            self.assertNotIn('"defender_skipped"', p_other)
+
+    def test_run_single_trial_persists_layered_pass_telemetry_only_for_layered_arms(self) -> None:
+        task = {
+            "task_id": "qual_hard__treedb__462",
+            "repo": "tree-db/treedb",
+            "pr_title": "perf(collections): pendingTextBackfill",
+            "base_sha": "6" * 40,
+            "head_sha": "8" * 40,
+            "is_clean": False,
+            "golden_comments": [],
+        }
+        raw_reply = json.dumps(
+            {
+                "summary": "Found rollover fence bug.",
+                "findings": [
+                    {
+                        "file": "collections/native_domain_rollover.go",
+                        "line": 22,
+                        "severity": "High",
+                        "category": "concurrency",
+                        "title": "pendingTextBackfill dropped across rollover",
+                        "explanation": "prepareNativeEngineRollover fails to preserve pendingTextBackfill",
+                        "evidence_symbols": ["prepareNativeEngineRollover"],
+                    }
+                ],
+                "pass1": {
+                    "change_layers": ["rollover: preserves fence", "text_search: readview"],
+                    "claim_ledger": ["zero-lock fence holds across rollover"],
+                    "claims_total": 1,
+                    "claims_covered": 1,
+                },
+                "pass2": {
+                    "failure_modes_checked": ["failure_containment", "liveness"],
+                    "tokens": 6400,
+                },
+                "pass3": {
+                    "draft_findings": 2,
+                    "kept_findings": 1,
+                    "disproved_findings": 1,
+                    "false_positive_drafts": 1,
+                    "false_positive_kept": 0,
+                    "true_positive_drafts": 1,
+                    "true_positive_kept": 1,
+                    "defender_skipped": False,
+                },
+            }
+        )
+        fake_res = {
+            "ok": True,
+            "error": "",
+            "raw_text": raw_reply,
+            "wall_seconds": 3.5,
+            "total_tokens": 12000,
+            "input_tokens": 10000,
+            "output_tokens": 2000,
+            "num_turns": 3,
+            "cost_usd": 0.12,
+            "tool_calls": [],
+            "mcp_tool_calls": 2,
+            "local_tool_calls": 0,
+        }
+
+        class FakeDaemon:
+            def __init__(self, *args, **kwargs):
+                self.url = "http://127.0.0.1:0/mcp"
+
+            def start(self, server_profile: str = "") -> None:
+                pass
+
+            def assert_review_v2_capabilities(self) -> None:
+                pass
+
+            def seed_memories(self, memories) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory(prefix="qual_pass_tel_") as td:
+            td_path = Path(td)
+            repos_dir = td_path / "repos"
+            (repos_dir / task["task_id"]).mkdir(parents=True)
+            traj_dir = td_path / "traj"
+            with (
+                mock.patch.object(rre, "create_cutoff_repo"),
+                mock.patch.object(rre, "get_bounded_diff", return_value="diff --git a/x b/x"),
+                mock.patch.object(rre, "LocalReviewMCPDaemon", FakeDaemon),
+                mock.patch.object(rre, "run_backend_cli", return_value=fake_res),
+                mock.patch.object(
+                    rre.jg,
+                    "verify_citations_at_commit",
+                    return_value={"total_findings": 1, "grounded_count": 1, "grounded_citation_rate": 1.0},
+                ),
+            ):
+                t6 = rre.run_single_trial(
+                    task=task,
+                    arm="arm6_layered_ci_complement",
+                    backend="codex",
+                    model="gpt-6.2-medium",
+                    repos_dir=repos_dir,
+                    treedb_bin="treedb-repo-mcp",
+                    traj_dir=traj_dir,
+                    timeout_s=30,
+                )
+                self.assertIn("pass1", t6)
+                self.assertIn("pass2", t6)
+                self.assertIn("pass3", t6)
+                self.assertTrue(t6["pass1"]["valid_json"])
+                self.assertEqual(len(t6["pass1"]["change_layers"]), 2)
+                self.assertEqual(t6["pass2"]["tokens"], 6400)
+                self.assertEqual(t6["pass3"]["disproved_findings"], 1)
+                self.assertEqual(t6["pass3"]["false_positive_drafts"], 1)
+
+                # Non-layered arm does not serialize pass1/pass2/pass3 telemetry.
+                t4 = rre.run_single_trial(
+                    task=task,
+                    arm="arm4_treedb_review_v2",
+                    backend="codex",
+                    model="gpt-6.2-medium",
+                    repos_dir=repos_dir,
+                    treedb_bin="treedb-repo-mcp",
+                    traj_dir=traj_dir,
+                    timeout_s=30,
+                )
+                self.assertNotIn("pass1", t4)
+                self.assertNotIn("pass2", t4)
+                self.assertNotIn("pass3", t4)
+
+                # Malformed findings structure forces pass1.valid_json=False.
+                bad_reply = json.dumps(
+                    {
+                        "summary": "bad",
+                        "findings": "not-a-list",
+                        "pass1": {"valid_json": True, "change_layers": ["x"]},
+                    }
+                )
+                with mock.patch.object(
+                    rre,
+                    "run_backend_cli",
+                    return_value={**fake_res, "raw_text": bad_reply},
+                ):
+                    t_bad = rre.run_single_trial(
+                        task=task,
+                        arm="arm7_with_go_vet",
+                        backend="codex",
+                        model="gpt-6.2-medium",
+                        repos_dir=repos_dir,
+                        treedb_bin="treedb-repo-mcp",
+                        traj_dir=traj_dir,
+                        timeout_s=30,
+                    )
+                self.assertFalse(t_bad["ok"])
+                self.assertFalse(t_bad["pass1"]["valid_json"])
+
+            # Verify runner-produced pass telemetry flows straight into qualify_models scorecard.
+            clean_task = {**task, "task_id": "clean_1", "is_clean": True, "golden_comments": []}
+            clean_trial = {
+                **t6,
+                "task": clean_task,
+                "findings": [],
+                "pass3": {
+                    "draft_findings": 0,
+                    "kept_findings": 0,
+                    "disproved_findings": 0,
+                    "defender_skipped": True,
+                },
+            }
+            report = qm.score_qualification_trials([t6, clean_trial])
+            row = report["scorecard"][0]
+            self.assertEqual(row["pass1"]["status"], "QUALIFIED")
+            self.assertAlmostEqual(row["pass1"]["layer_coverage"], 1.0)
+            self.assertAlmostEqual(row["pass1"]["claim_coverage"], 1.0)
+            self.assertEqual(row["pass2"]["pass2_tokens"], 12800)
+            self.assertAlmostEqual(row["pass3"]["clean_pr_zero_cost_skip_rate"], 1.0)
+            self.assertAlmostEqual(row["pass3"]["fp_suppression_rate"], 1.0)
+            self.assertAlmostEqual(row["pass3"]["tp_preservation_rate"], 1.0)
+
 
 class TestQuotaGuardrailsAndResume(unittest.TestCase):
     def test_dry_run_makes_zero_calls_and_prints_plan(self) -> None:
@@ -426,6 +623,165 @@ class TestQuotaGuardrailsAndResume(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             self.assertEqual(len(called_ids), 2)
+
+    def test_unknown_usage_timeout_and_nonzero_exit_fail_closed(self) -> None:
+        # 1. Timeout marks usage_unknown=True.
+        class TimeoutProc:
+            pid = 12345
+
+            def __init__(self, *args, **kwargs):
+                self._calls = 0
+
+            def communicate(self, timeout=None):
+                self._calls += 1
+                if self._calls == 1:
+                    raise rre.subprocess.TimeoutExpired(cmd=["codex"], timeout=timeout or 1)
+                return ("", "")
+
+        with (
+            mock.patch.object(rre.subprocess, "Popen", TimeoutProc),
+            mock.patch.object(rre.os, "killpg"),
+        ):
+            res = rre.run_backend_cli(
+                backend="codex",
+                model="gpt-6.2-medium",
+                arm="arm6_layered_ci_complement",
+                workdir=Path("."),
+                prompt="hi",
+                timeout_s=5,
+            )
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("usage_unknown"))
+        self.assertEqual(res["total_tokens"], 0)
+
+        # 2. Nonzero exit for agy/claude without usage marks usage_unknown=True;
+        #    nonzero exit WITH usage preserves the reported tokens/cost.
+        class ExitProc:
+            returncode = 1
+            pid = 12346
+
+            def __init__(self, stdout: str, stderr: str):
+                self._stdout = stdout
+                self._stderr = stderr
+
+            def communicate(self, timeout=None):
+                return (self._stdout, self._stderr)
+
+        with mock.patch.object(rre.subprocess, "Popen", return_value=ExitProc("", "boom")):
+            res_agy_unk = rre.run_backend_cli(
+                backend="agy", model="m", arm="arm0_diff_only", workdir=Path("."), prompt="hi"
+            )
+        self.assertFalse(res_agy_unk["ok"])
+        self.assertTrue(res_agy_unk.get("usage_unknown"))
+
+        agy_stdout = json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "status": "ERROR",
+                    "response": "",
+                    "usage": {"total_tokens": 4200, "input_tokens": 3500, "output_tokens": 700},
+                },
+            }
+        )
+        with mock.patch.object(rre.subprocess, "Popen", return_value=ExitProc(agy_stdout, "boom")):
+            res_agy_known = rre.run_backend_cli(
+                backend="agy", model="m", arm="arm0_diff_only", workdir=Path("."), prompt="hi"
+            )
+        self.assertFalse(res_agy_known["ok"])
+        self.assertFalse(res_agy_known.get("usage_unknown"))
+        self.assertEqual(res_agy_known["total_tokens"], 4200)
+
+        claude_stdout = json.dumps(
+            {
+                "type": "result",
+                "is_error": True,
+                "result": "boom",
+                "total_cost_usd": 0.25,
+                "usage": {"input_tokens": 2000, "output_tokens": 500},
+            }
+        )
+        with mock.patch.object(rre.subprocess, "Popen", return_value=ExitProc("", "boom")):
+            res_cl_unk = rre.run_backend_cli(
+                backend="claude", model="claude-sonnet-5-5", arm="arm0_diff_only", workdir=Path("."), prompt="hi"
+            )
+        self.assertFalse(res_cl_unk["ok"])
+        self.assertTrue(res_cl_unk.get("usage_unknown"))
+
+        with mock.patch.object(rre.subprocess, "Popen", return_value=ExitProc(claude_stdout, "boom")):
+            res_cl_known = rre.run_backend_cli(
+                backend="claude", model="claude-sonnet-5-5", arm="arm0_diff_only", workdir=Path("."), prompt="hi"
+            )
+        self.assertFalse(res_cl_known["ok"])
+        self.assertFalse(res_cl_known.get("usage_unknown"))
+        self.assertEqual(res_cl_known["total_tokens"], 2500)
+        self.assertAlmostEqual(res_cl_known["cost_usd"], 0.25)
+
+        # 3. Runner charges --est-tokens-per-trial reservation and triggers unknown_usage_stop.
+        with tempfile.TemporaryDirectory(prefix="qual_unk_stop_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=4)
+            out_path = td_path / "out.json"
+            calls: list[str] = []
+
+            def fake_timeout_trial(**kwargs):
+                calls.append(kwargs["task"]["task_id"])
+                return {
+                    "task": kwargs["task"],
+                    "arm": kwargs["arm"],
+                    "backend": kwargs["backend"],
+                    "model": kwargs["model"],
+                    "runner_bin": "",
+                    "reasoning_effort": "",
+                    "treedb_bin_fp": rre.treedb_bin_fingerprint(kwargs["treedb_bin"]),
+                    "ok": False,
+                    "error": "codex timed out after 240s",
+                    "usage_unknown": True,
+                    "summary": "",
+                    "findings": [],
+                    "citation_check": {"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0},
+                    "wall_seconds": 240.0,
+                    "total_tokens": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cost_usd": 0.0,
+                    "num_turns": 0,
+                }
+
+            with mock.patch.object(rre, "run_single_trial", side_effect=fake_timeout_trial), redirect_stdout(io.StringIO()):
+                rc = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--model",
+                        "gpt-6.2-medium",
+                        "--max-total-tokens",
+                        "200000",
+                        "--max-cost-usd",
+                        "20.0",
+                        "--est-tokens-per-trial",
+                        "50000",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, rre.BUDGET_STOP_EXIT_CODE)
+            self.assertEqual(len(calls), 1)
+            saved = json.loads(out_path.read_text(encoding="utf-8"))
+            bs = saved["budget_summary"]
+            self.assertTrue(bs["budget_stopped"])
+            self.assertIn("unknown_usage_stop", bs["budget_stop_reason"])
+            self.assertEqual(bs["unknown_usage_trials"], 1)
+            self.assertEqual(bs["reserved_tokens"], 50000)
+            self.assertEqual(bs["spent_tokens"], 50000)
+            self.assertEqual(bs["total_tokens"], 50000)
+            self.assertGreater(bs["reserved_cost_usd"], 0.0)
+            self.assertGreater(bs["spent_cost_usd"], 0.0)
+            tr_saved = saved["arms"]["arm6_layered_ci_complement"][0]
+            self.assertEqual(tr_saved["budget_charged_tokens"], 50000)
+            self.assertGreater(tr_saved["budget_charged_cost_usd"], 0.0)
 
 
 class TestQualifyModelsScorecard(unittest.TestCase):
@@ -726,6 +1082,51 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         self.assertIn("NOT_QUALIFIED", md)
         self.assertIn("model-a", md)
         self.assertIn("Budget Summary", md)
+
+    def test_unrelated_same_file_finding_does_not_match_golden(self) -> None:
+        manifest = json.loads(
+            (pc.DEFAULT_MANIFESTS_DIR / "qualify_n8.json").read_text(encoding="utf-8")
+        )
+        task_462 = next(t for t in manifest["tasks"] if t["task_id"] == "qual_hard__treedb__462")
+
+        # Exact regression case from Codex review: unrelated finding in the same file
+        # sharing only generic stop/domain words ("the", "collection", "error").
+        unrelated_findings = [
+            {
+                "file": "collections/native_domain_rollover.go",
+                "line": 12,
+                "severity": "Medium",
+                "category": "bug",
+                "title": "Reject empty collection names",
+                "explanation": "Return an error when the collection name is empty.",
+            },
+            {
+                "file": "collections/native_text_large_corpus_test.go",
+                "line": 5,
+                "severity": "Medium",
+                "category": "MISSING_TEST_PREDICTED_FAIL",
+                "title": "Missing regression test",
+                "explanation": "Add a unit test for this file.",
+            },
+        ]
+        matched, mode = qm._match_goldens_for_trial(task_462["golden_comments"], unrelated_findings)
+        self.assertEqual(mode, "deterministic_lexical")
+        self.assertEqual(matched, set())
+
+        # Genuine defect-specific finding referencing the target identifier DOES match golden 0.
+        real_findings = [
+            {
+                "file": "collections/native_domain_rollover.go",
+                "line": 22,
+                "severity": "High",
+                "category": "concurrency",
+                "title": "pendingTextBackfill fence dropped during rollover",
+                "explanation": "prepareNativeEngineRollover does not copy pendingTextBackfill to the replacement collection.",
+                "evidence_symbols": ["prepareNativeEngineRollover"],
+            }
+        ]
+        matched_real, _ = qm._match_goldens_for_trial(task_462["golden_comments"], real_findings)
+        self.assertEqual(matched_real, {0})
 
     def test_cli_dry_run_on_checked_in_qualify_n8(self) -> None:
         buf = io.StringIO()
