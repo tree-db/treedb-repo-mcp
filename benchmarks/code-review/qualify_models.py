@@ -576,6 +576,164 @@ def extract_prior_budget_charges(payload: Any) -> list[dict[str, Any]]:
     return [dict(entry) for entry in raw if isinstance(entry, dict)]
 
 
+def _dedupe_prior_charges(
+    prior_budget_charges: Sequence[dict[str, Any]] | None,
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Deduplicate `prior_budget_charges` by non-empty `attempt_id` and return `(deduped, superseded_ids)`."""
+    deduped: list[dict[str, Any]] = []
+    index_by_attempt_id: dict[str, int] = {}
+    superseded_ids: set[str] = set()
+    for entry in prior_budget_charges or ():
+        if not isinstance(entry, dict):
+            continue
+        aid = str(entry.get("attempt_id") or "").strip()
+        if aid:
+            superseded_ids.add(aid)
+            if aid in index_by_attempt_id:
+                prev_idx = index_by_attempt_id[aid]
+                prev_e = deduped[prev_idx]
+                prev_tok = float(prev_e.get("budget_charged_tokens") or 0) if _is_finite_number(prev_e.get("budget_charged_tokens")) else 0.0
+                new_tok = float(entry.get("budget_charged_tokens") or 0) if _is_finite_number(entry.get("budget_charged_tokens")) else 0.0
+                prev_cost = float(prev_e.get("budget_charged_cost_usd") or 0) if _is_finite_number(prev_e.get("budget_charged_cost_usd")) else 0.0
+                new_cost = float(entry.get("budget_charged_cost_usd") or 0) if _is_finite_number(entry.get("budget_charged_cost_usd")) else 0.0
+                if new_tok > prev_tok or new_cost > prev_cost:
+                    deduped[prev_idx] = dict(entry)
+                continue
+            index_by_attempt_id[aid] = len(deduped)
+        deduped.append(dict(entry))
+    return deduped, superseded_ids
+
+
+def _legacy_failed_charge_signature(rec: dict[str, Any], *, is_prior_entry: bool) -> tuple[str, str, str, int, float]:
+    arm = str(rec.get("arm") or "")
+    if is_prior_entry:
+        tid = str(rec.get("task_id") or "")
+    else:
+        raw_task = rec.get("task") if isinstance(rec.get("task"), dict) else {}
+        tid = str(raw_task.get("task_id") or rec.get("task_id") or "")
+    err = str(rec.get("error") or "")
+    raw_tok = rec.get("budget_charged_tokens") if is_prior_entry else (rec.get("budget_charged_tokens") or rec.get("total_tokens"))
+    tok = int(float(raw_tok)) if (_is_finite_number(raw_tok) and float(raw_tok) > 0) else 0
+    raw_cost = rec.get("budget_charged_cost_usd") if is_prior_entry else (rec.get("budget_charged_cost_usd") or rec.get("cost_usd"))
+    cost = round(float(raw_cost), 4) if (_is_finite_number(raw_cost) and float(raw_cost) > 0) else 0.0
+    return (arm, tid, err, tok, cost)
+
+
+def reconcile_checkpoint_payloads(
+    payloads: Sequence[Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Flatten and reconcile trials + `prior_budget_charges` across checkpoint payloads.
+
+    Prevents double-counting when an older checkpoint snapshot and its resumed successor are
+    scored together:
+      - When stable `attempt_id` values are present, superseded failed attempts are dropped from
+        the trial list (retained once in `prior_budget_charges`), and duplicated trials/charges
+        with the same `attempt_id` are deduplicated.
+      - When legacy snapshots lack `attempt_id`, overlapping `run_id` / `resumed_from_run_id`
+        lineage or matching un-IDed failed-attempt charges across distinct files are rejected.
+    """
+    per_payload_trials: list[list[dict[str, Any]]] = []
+    per_payload_priors: list[list[dict[str, Any]]] = []
+    run_ids_by_idx: list[str] = []
+    resumed_from_by_idx: list[str] = []
+
+    for payload in payloads:
+        trials = flatten_trial_records(payload)
+        priors = extract_prior_budget_charges(payload)
+        per_payload_trials.append(trials)
+        per_payload_priors.append(priors)
+        run_ids_by_idx.append(str(payload.get("run_id") or "").strip() if isinstance(payload, dict) else "")
+        resumed_from_by_idx.append(
+            str(payload.get("resumed_from_run_id") or "").strip() if isinstance(payload, dict) else ""
+        )
+
+    # Reject overlapping legacy snapshots lacking attempt_id values.
+    if len(payloads) > 1:
+        seen_run_ids: dict[str, int] = {}
+        for idx, rid in enumerate(run_ids_by_idx):
+            if not rid:
+                continue
+            if rid in seen_run_ids:
+                other = seen_run_ids[rid]
+                has_all_ids = all(str(t.get("attempt_id") or "").strip() for t in per_payload_trials[idx] + per_payload_trials[other]) and all(
+                    str(p.get("attempt_id") or "").strip() for p in per_payload_priors[idx] + per_payload_priors[other]
+                )
+                if not has_all_ids:
+                    raise ValueError(
+                        f"overlapping checkpoint snapshots share run_id={rid!r} without stable attempt_id values; "
+                        "pass only the latest resumed checkpoint"
+                    )
+            else:
+                seen_run_ids[rid] = idx
+
+        run_id_to_idx = {rid: idx for idx, rid in enumerate(run_ids_by_idx) if rid}
+        for idx, parent_rid in enumerate(resumed_from_by_idx):
+            if parent_rid and parent_rid in run_id_to_idx and run_id_to_idx[parent_rid] != idx:
+                other = run_id_to_idx[parent_rid]
+                has_all_ids = all(str(t.get("attempt_id") or "").strip() for t in per_payload_trials[idx] + per_payload_trials[other]) and all(
+                    str(p.get("attempt_id") or "").strip() for p in per_payload_priors[idx] + per_payload_priors[other]
+                )
+                if not has_all_ids:
+                    raise ValueError(
+                        f"overlapping checkpoint snapshots (resumed_from_run_id={parent_rid!r}) lack stable "
+                        "attempt_id values; pass only the latest resumed checkpoint"
+                    )
+
+        # Detect un-IDed failed trials in one file echoed in prior_budget_charges of another.
+        unid_failed_sigs_by_idx: list[set[tuple[str, str, str, int, float]]] = []
+        for trials in per_payload_trials:
+            sigs: set[tuple[str, str, str, int, float]] = set()
+            for t in trials:
+                if not bool(t.get("ok")) and not str(t.get("attempt_id") or "").strip():
+                    sigs.add(_legacy_failed_charge_signature(t, is_prior_entry=False))
+            unid_failed_sigs_by_idx.append(sigs)
+        for idx, priors in enumerate(per_payload_priors):
+            for p in priors:
+                if str(p.get("attempt_id") or "").strip():
+                    continue
+                if bool(p.get("ok")):
+                    continue
+                p_sig = _legacy_failed_charge_signature(p, is_prior_entry=True)
+                if p_sig[3] == 0 and p_sig[4] == 0.0:
+                    continue
+                for other_idx, other_sigs in enumerate(unid_failed_sigs_by_idx):
+                    if other_idx != idx and p_sig in other_sigs:
+                        raise ValueError(
+                            f"overlapping checkpoint snapshots detected for {p_sig[0]}/{p_sig[1]} "
+                            "(failed attempt appears as both trial row and prior_budget_charges without attempt_id); "
+                            "pass only the latest resumed checkpoint"
+                        )
+
+    all_priors_raw = [p for plist in per_payload_priors for p in plist]
+    deduped_priors, superseded_ids = _dedupe_prior_charges(all_priors_raw)
+
+    reconciled_trials: list[dict[str, Any]] = []
+    seen_trial_ids: set[str] = set()
+    for tlist in per_payload_trials:
+        for t in tlist:
+            aid = str(t.get("attempt_id") or "").strip()
+            if aid:
+                if aid in superseded_ids or aid in seen_trial_ids:
+                    continue
+                seen_trial_ids.add(aid)
+            reconciled_trials.append(t)
+
+    return reconciled_trials, deduped_priors
+
+
+def _task_revision_mismatch_reason(raw_task: dict[str, Any], manifest_task: dict[str, Any]) -> str:
+    """Return a non-empty reason if `raw_task` does not match pinned manifest repo/base_sha/head_sha."""
+    mismatches: list[str] = []
+    for field in ("repo", "base_sha", "head_sha"):
+        expected = str(manifest_task.get(field) or "").strip()
+        if not expected:
+            continue
+        actual = str(raw_task.get(field) or "").strip()
+        if actual != expected:
+            mismatches.append(f"{field}={actual or '<missing>'!r} != manifest {expected!r}")
+    return "; ".join(mismatches)
+
+
 def score_qualification_trials(
     trials: Sequence[dict[str, Any]],
     *,
@@ -594,20 +752,27 @@ def score_qualification_trials(
             if isinstance(t, dict) and t.get("task_id"):
                 manifest_tasks[str(t["task_id"])] = t
 
+    deduped_priors, superseded_attempt_ids = _dedupe_prior_charges(prior_budget_charges)
+
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    seen_trial_attempt_ids: set[str] = set()
     for t in trials:
+        aid = str(t.get("attempt_id") or "").strip()
+        if aid:
+            if aid in superseded_attempt_ids or aid in seen_trial_attempt_ids:
+                continue
+            seen_trial_attempt_ids.add(aid)
         model = str(t.get("model") or "unknown").strip() or "unknown"
         effort = str(t.get("reasoning_effort") or t.get("effort") or "default").strip() or "default"
         grouped[(model, effort)].append(t)
 
     scorecard: list[dict[str, Any]] = []
     per_task: list[dict[str, Any]] = []
+    mismatched_evidence: list[dict[str, Any]] = []
     prior_charges_count = 0
     prior_charged_tokens = 0
     prior_charged_cost = 0.0
-    for entry in prior_budget_charges or ():
-        if not isinstance(entry, dict):
-            continue
+    for entry in deduped_priors:
         raw_tok = entry.get("budget_charged_tokens")
         p_tok = int(float(raw_tok)) if (_is_finite_number(raw_tok) and float(raw_tok) > 0) else 0
         raw_cost = entry.get("budget_charged_cost_usd")
@@ -656,14 +821,17 @@ def score_qualification_trials(
         kept_tps_total = 0
         saw_p3_fp_counts = False
         saw_p3_tp_counts = False
+        group_tokens_total = 0
+        row_mismatches: list[dict[str, Any]] = []
         observed_task_ids: set[str] = set()
+        observed_clean_ok_task_ids: set[str] = set()
+        scored_trials = 0
 
         for tr in group:
             raw_task = tr.get("task") if isinstance(tr.get("task"), dict) else {}
             tid = str(raw_task.get("task_id") or tr.get("task_id") or "")
-            if tid:
-                observed_task_ids.add(tid)
-            task = manifest_tasks.get(tid) or raw_task
+            manifest_task = manifest_tasks.get(tid)
+            task = manifest_task or raw_task
             is_clean = bool(task.get("is_clean", False))
             golden_comments = list(task.get("golden_comments") or [])
             findings = list(tr.get("findings") or [])
@@ -680,11 +848,32 @@ def score_qualification_trials(
                 total_tokens=int(tr.get("total_tokens") or 0),
             )
             cost = max(float(tr.get("budget_charged_cost_usd") or 0.0), est_cost)
-            walls.append(wall)
-            tokens_list.append(tok)
+            group_tokens_total += tok
             group_cost += cost
             total_tokens_all += tok
             total_cost_all += cost
+
+            if manifest_task is not None:
+                mismatch_reason = _task_revision_mismatch_reason(raw_task, manifest_task)
+                if mismatch_reason:
+                    mm_rec = {
+                        "model": model,
+                        "effort": effort,
+                        "task_id": tid,
+                        "arm": str(tr.get("arm") or ""),
+                        "reason": mismatch_reason,
+                        "total_tokens": tok,
+                        "estimated_cost_usd": round(cost, 4),
+                    }
+                    row_mismatches.append(mm_rec)
+                    mismatched_evidence.append(mm_rec)
+                    continue
+
+            if tid:
+                observed_task_ids.add(tid)
+            scored_trials += 1
+            walls.append(wall)
+            tokens_list.append(tok)
 
             p1 = tr.get("pass1") if isinstance(tr.get("pass1"), dict) else None
             if p1 is not None:
@@ -733,6 +922,8 @@ def score_qualification_trials(
                 if bool(tr.get("ok", False)):
                     clean_total += 1
                     total_clean_prs += 1
+                    if tid:
+                        observed_clean_ok_task_ids.add(tid)
                     if findings:
                         clean_fp_prs += 1
                 else:
@@ -817,10 +1008,10 @@ def score_qualification_trials(
                     }
                 )
 
-        valid_json_rate = valid_json_hits / n_trials if n_trials else 0.0
-        layer_coverage = (sum(layer_scores) / n_trials) if (n_trials and saw_layer_telemetry) else None
-        claim_coverage = (sum(claim_scores) / n_trials) if (n_trials and saw_claim_telemetry) else None
-        mean_tokens = (sum(tokens_list) / n_trials) if n_trials else 0.0
+        valid_json_rate = valid_json_hits / scored_trials if scored_trials else 0.0
+        layer_coverage = (sum(layer_scores) / scored_trials) if (scored_trials and saw_layer_telemetry) else None
+        claim_coverage = (sum(claim_scores) / scored_trials) if (scored_trials and saw_claim_telemetry) else None
+        mean_tokens = (sum(tokens_list) / scored_trials) if scored_trials else 0.0
         p50_wall = _percentile(walls, 50)
         p95_wall = _percentile(walls, 95)
 
@@ -878,6 +1069,29 @@ def score_qualification_trials(
             p2_notes.append(incomplete_note)
             p3_notes.append(incomplete_note)
 
+        expected_clean_task_ids = sorted(
+            t_id for t_id, t_obj in manifest_tasks.items() if bool(t_obj.get("is_clean", False))
+        )
+        missing_clean_ok_task_ids = [
+            t_id for t_id in expected_clean_task_ids if t_id not in observed_clean_ok_task_ids
+        ]
+        if missing_clean_ok_task_ids:
+            if p3_status == STATUS_QUALIFIED:
+                p3_status = STATUS_BORDERLINE
+            p3_notes.append(
+                f"missing successful clean-control results for "
+                f"{len(missing_clean_ok_task_ids)}/{len(expected_clean_task_ids)} planned clean controls"
+            )
+
+        if row_mismatches:
+            mm_note = (
+                f"excluded {len(row_mismatches)} revision-mismatched trial(s) from qualification credit "
+                "(budget charges retained)"
+            )
+            p1_notes.append(mm_note)
+            p2_notes.append(mm_note)
+            p3_notes.append(mm_note)
+
         scorecard.append(
             {
                 "model": model,
@@ -887,7 +1101,8 @@ def score_qualification_trials(
                 "expected_tasks": len(expected_task_ids),
                 "observed_tasks": len(observed_task_ids),
                 "missing_task_ids": missing_task_ids,
-                "total_tokens": sum(tokens_list),
+                "revision_mismatches": row_mismatches,
+                "total_tokens": group_tokens_total,
                 "estimated_cost_usd": round(group_cost, 4),
                 "pass1": {
                     "status": p1_status,
@@ -897,7 +1112,7 @@ def score_qualification_trials(
                     "p50_wall_seconds": p50_wall,
                     "p95_wall_seconds": p95_wall,
                     "mean_tokens": round(mean_tokens, 1),
-                    "total_tokens": sum(tokens_list),
+                    "total_tokens": group_tokens_total,
                     "notes": p1_notes,
                 },
                 "pass2": {
@@ -938,11 +1153,13 @@ def score_qualification_trials(
             "prior_budget_charges_count": prior_charges_count,
             "prior_budget_charged_tokens": prior_charged_tokens,
             "prior_budget_charged_cost_usd": round(prior_charged_cost, 4),
+            "revision_mismatches_count": len(mismatched_evidence),
             "clean_prs_evaluated": total_clean_prs,
             "clean_prs_defender_skipped": total_clean_skipped,
         },
         "scorecard": scorecard,
         "per_task": per_task,
+        "mismatched_evidence": mismatched_evidence,
     }
 
 
@@ -1016,6 +1233,15 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                 notes_lines.append(f"- `{row['model']}` / `{row['effort']}` `{pkey}`: {note}")
     if notes_lines:
         lines.extend(["", "## Qualification Notes", *notes_lines])
+    mismatched_ev = report.get("mismatched_evidence") or []
+    if mismatched_ev:
+        lines.extend(["", "## Revision-Mismatched Evidence (Charges Retained, Not Credited)"])
+        for mm in mismatched_ev:
+            lines.append(
+                f"- `{mm.get('model')}` / `{mm.get('effort')}` `{mm.get('task_id')}` "
+                f"({mm.get('total_tokens', 0):,} tokens, ${float(mm.get('estimated_cost_usd', 0.0)):.4f}): "
+                f"{mm.get('reason', '')}"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -1145,12 +1371,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("ERROR: pass --input <trial.json ...> or --dry-run", file=sys.stderr)
         return 2
 
-    all_trials: list[dict[str, Any]] = []
-    all_prior_charges: list[dict[str, Any]] = []
-    for raw_path in args.input:
-        payload = json.loads(Path(raw_path).read_text(encoding="utf-8"))
-        all_trials.extend(flatten_trial_records(payload))
-        all_prior_charges.extend(extract_prior_budget_charges(payload))
+    payloads = [json.loads(Path(raw_path).read_text(encoding="utf-8")) for raw_path in args.input]
+    try:
+        all_trials, all_prior_charges = reconcile_checkpoint_payloads(payloads)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     thresholds = None
     if args.thresholds_json:

@@ -302,7 +302,14 @@ class TestBackendIsolation(unittest.TestCase):
 
         # Resume identity must reject mismatched backend/model/head_sha/failed status.
         task = {"task_id": "t1", "repo": "o/r", "base_sha": "aaa", "head_sha": "bbb"}
-        cached = {"ok": True, "arm": "arm1_vanilla_agent", "backend": "agy", "model": "m1", "task": task}
+        cached = {
+            "ok": True,
+            "arm": "arm1_vanilla_agent",
+            "backend": "agy",
+            "model": "m1",
+            "prompt_fp": rre.prompt_template_fingerprint("arm1_vanilla_agent"),
+            "task": task,
+        }
         self.assertTrue(rre.trial_matches_resume_identity(cached, arm="arm1_vanilla_agent", task=task, backend="agy", model="m1"))
         self.assertFalse(rre.trial_matches_resume_identity(cached, arm="arm1_vanilla_agent", task=task, backend="claude", model="m1"))
         self.assertFalse(rre.trial_matches_resume_identity(cached, arm="arm1_vanilla_agent", task=task, backend="agy", model="m2"))
