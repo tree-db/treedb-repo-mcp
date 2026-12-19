@@ -166,6 +166,7 @@ type ReviewContextResponse struct {
 	PackageGraphDelta *PackageGraphDelta    `json:"package_graph_delta,omitempty"`
 	Impact            *ReviewImpact         `json:"impact,omitempty"`
 	Evidence          *ReviewEvidence       `json:"evidence,omitempty"`
+	PotentialClones   []SemanticCloneHint   `json:"potential_clones,omitempty"`
 	Memories          []ReviewMemorySummary `json:"memories,omitempty"`
 	Notes             []string              `json:"notes,omitempty"`
 }
@@ -730,6 +731,7 @@ func (e *Engine) reviewContextWithOverlay(
 	if evInput != nil {
 		evInput.allChangedSymbols = allChangedSymbols
 	}
+	resp.PotentialClones = e.detectReviewSemanticClones(ctx, repoDir, entries, blobsByOID, allChangedSymbols, changedFilesSet, defaultSemanticCloneMinScore)
 	symbolsTruncated := false
 	if len(allChangedSymbols) > maxSymbols {
 		allChangedSymbols = allChangedSymbols[:maxSymbols]
