@@ -316,3 +316,47 @@ func TestSyncRepo_UpdatesCITopology(t *testing.T) {
 		t.Fatalf("expected ci_topology cleared after removing all workflows, got ok=%v %+v", ok, topo6)
 	}
 }
+
+func TestSyncRepoPathsWorkflowAncestorRemoval(t *testing.T) {
+	for _, removedDir := range []string{".github/workflows", ".github"} {
+		t.Run(removedDir, func(t *testing.T) {
+			repoDir := t.TempDir()
+			dataDir := t.TempDir()
+			wfPath := filepath.Join(repoDir, ".github/workflows/ci.yml")
+			if err := os.MkdirAll(filepath.Dir(wfPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(wfPath, []byte("name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go test ./...\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			st, err := store.Open(config.Config{RepoDir: repoDir, DataDir: dataDir, DisableGitHub: true}, false)
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+			if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+				t.Fatalf("initial SyncRepo: %v", err)
+			}
+			topo, ok, err := st.GetCITopology()
+			if err != nil || !ok || len(topo.Workflows) != 1 {
+				t.Fatalf("expected cached ci_topology before delete, ok=%v err=%v topo=%+v", ok, err, topo)
+			}
+			if err := os.RemoveAll(filepath.Join(repoDir, removedDir)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ingest.SyncRepoPaths(context.Background(), st, []string{removedDir}, ingest.RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+				t.Fatalf("SyncRepoPaths(%q): %v", removedDir, err)
+			}
+			topo, ok, err = st.GetCITopology()
+			if err != nil {
+				t.Fatalf("GetCITopology after removing %s: %v", removedDir, err)
+			}
+			if ok || topo != nil {
+				t.Fatalf("expected ci_topology cleared after removing %s, got ok=%v %+v", removedDir, ok, topo)
+			}
+		})
+	}
+}

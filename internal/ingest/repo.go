@@ -352,8 +352,8 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		normPaths = append(normPaths, norm)
 	}
 	for _, norm := range normPaths {
-		if IsWorkflowFile(norm) {
-			// Promote workflow updates/deletes to full SyncRepo so cached CI topology stays exact.
+		if IsWorkflowFile(norm) || isWorkflowAncestorDir(norm) {
+			// Promote workflow updates/deletes (including .github or .github/workflows moves) to full SyncRepo so cached CI topology stays exact.
 			return SyncRepo(ctx, st, opts)
 		}
 	}

@@ -39,6 +39,14 @@ type WorkflowFile struct {
 
 // IsWorkflowFile reports whether relPath is a direct child YAML workflow file
 // under .github/workflows/.
+// isWorkflowAncestorDir reports whether relPath identifies ".github" or
+// ".github/workflows" itself (e.g., when a watcher reports a directory rename
+// or deletion without individual child workflow file events).
+func isWorkflowAncestorDir(relPath string) bool {
+	cleaned := filepath.ToSlash(filepath.Clean(strings.TrimSpace(relPath)))
+	return cleaned == ".github" || cleaned == ".github/workflows"
+}
+
 func IsWorkflowFile(relPath string) bool {
 	norm := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
 	if !strings.HasPrefix(norm, workflowDirPrefix) {
