@@ -78,17 +78,20 @@ type InlineReviewComment struct {
 
 // PostRequest carries the grounded review output to format and optionally post to GitHub.
 type PostRequest struct {
-	Repo        string
-	PRNumber    int
-	HeadSHA     string
-	BaseSHA     string
-	Mode        string
-	MinSeverity string
-	Runner      string
-	Model       string
-	Summary     string
-	Findings    []ReviewFinding
-	DiffHunks   map[string][]DiffHunk
+	Repo                   string
+	PRNumber               int
+	HeadSHA                string
+	BaseSHA                string
+	Mode                   string
+	MinSeverity            string
+	Runner                 string
+	Model                  string
+	Summary                string
+	Findings               []ReviewFinding
+	DiffHunks              map[string][]DiffHunk
+	ReportV2               *ReviewReportV2
+	PrimaryLanguage        string
+	DeveloperPreviewNotice string
 }
 
 // PostResult reports the outcome of Poster.PostReview.
@@ -251,11 +254,166 @@ func githubBlobURL(repo, headSHA, filePath string, line, endLine int) string {
 	return u
 }
 
+func resolveDeveloperPreviewNotice(req PostRequest) string {
+	if notice := strings.TrimSpace(req.DeveloperPreviewNotice); notice != "" {
+		return notice
+	}
+	if lang := strings.TrimSpace(req.PrimaryLanguage); lang != "" {
+		return strings.TrimSpace(FormatDeveloperPreviewNotice(lang))
+	}
+	return ""
+}
+
+func formatEvidenceLoc(ev EvidenceRef) string {
+	if ev.StartLine > 0 {
+		if ev.EndLine > ev.StartLine {
+			return fmt.Sprintf("%s:%d-%d", ev.Path, ev.StartLine, ev.EndLine)
+		}
+		return fmt.Sprintf("%s:%d", ev.Path, ev.StartLine)
+	}
+	return ev.Path
+}
+
+func formatEvidenceAnnotation(ev EvidenceRef) string {
+	var parts []string
+	if layer := strings.TrimSpace(ev.Layer); layer != "" {
+		parts = append(parts, layer)
+	}
+	if role := strings.TrimSpace(ev.Role); role != "" {
+		parts = append(parts, role)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(parts, " · ") + ")"
+}
+
+func writeEvidenceChainMarkdown(b *strings.Builder, repo, headSHA, indent string, evidence []EvidenceRef, withLinks bool) {
+	if len(evidence) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "%s**Evidence Chain:**\n", indent)
+	for _, ev := range evidence {
+		loc := formatEvidenceLoc(ev)
+		ann := formatEvidenceAnnotation(ev)
+		if withLinks && strings.TrimSpace(repo) != "" && strings.TrimSpace(headSHA) != "" {
+			link := githubBlobURL(repo, headSHA, ev.Path, ev.StartLine, ev.EndLine)
+			fmt.Fprintf(b, "%s- [`%s`](%s)%s\n", indent, loc, link, ann)
+		} else {
+			fmt.Fprintf(b, "%s- `%s`%s\n", indent, loc, ann)
+		}
+	}
+}
+
+func writeTestSpecMarkdown(b *strings.Builder, indent string, spec *MissingTestSpec) {
+	if spec == nil {
+		return
+	}
+	spec = normalizeMissingTestSpec(spec)
+	if spec == nil {
+		return
+	}
+	fmt.Fprintf(b, "%s**Proposed Test:**\n", indent)
+	if spec.TargetFile != "" {
+		fmt.Fprintf(b, "%s- **Target file:** `%s`\n", indent, spec.TargetFile)
+	}
+	if spec.TestName != "" {
+		fmt.Fprintf(b, "%s- **Test name:** `%s`\n", indent, spec.TestName)
+	}
+	if spec.SetupFault != "" {
+		fmt.Fprintf(b, "%s- **Setup / injected fault:** %s\n", indent, spec.SetupFault)
+	}
+	if spec.PredictedFailureMode != "" {
+		fmt.Fprintf(b, "%s- **Predicted failure mode:** %s\n", indent, spec.PredictedFailureMode)
+	}
+	if spec.Assertion != "" {
+		fmt.Fprintf(b, "%s- **Assertion:** %s\n", indent, spec.Assertion)
+	}
+}
+
+func formatFindingMetaTags(f ReviewFinding) string {
+	var parts []string
+	if ep := strings.TrimSpace(f.Epistemic); ep != "" {
+		parts = append(parts, fmt.Sprintf("epistemic: `%s`", ep))
+	}
+	if br := strings.TrimSpace(f.BlastRadius); br != "" {
+		parts = append(parts, fmt.Sprintf("blast_radius: `%s`", br))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "_" + strings.Join(parts, " · ") + "_"
+}
+
+func writeReviewSummaryMarkdown(b *strings.Builder, req PostRequest, summary string) {
+	if notice := resolveDeveloperPreviewNotice(req); notice != "" {
+		b.WriteByte('\n')
+		b.WriteString(notice)
+		b.WriteByte('\n')
+	}
+	if sum := strings.TrimSpace(summary); sum != "" {
+		b.WriteByte('\n')
+		b.WriteString(sum)
+		b.WriteByte('\n')
+	}
+	v2 := req.ReportV2
+	if v2 == nil {
+		return
+	}
+	if why := strings.TrimSpace(v2.WhyItMatters); why != "" {
+		b.WriteString("\n### Why It Matters\n\n")
+		b.WriteString(why)
+		b.WriteByte('\n')
+	}
+	if impact := strings.TrimSpace(v2.OperationalRecoveryImpact); impact != "" {
+		b.WriteString("\n### Operational / Recovery Impact\n\n")
+		b.WriteString(impact)
+		b.WriteByte('\n')
+	}
+	if len(v2.ClaimAudit) > 0 {
+		b.WriteString("\n### Broken/Conditional PR Claims\n\n")
+		for _, item := range v2.ClaimAudit {
+			claim := strings.TrimSpace(item.Claim)
+			if claim == "" {
+				continue
+			}
+			status := strings.ToUpper(strings.TrimSpace(item.Status))
+			if status != "" {
+				fmt.Fprintf(b, "- **[%s]** %s\n", status, claim)
+			} else {
+				fmt.Fprintf(b, "- %s\n", claim)
+			}
+			if detail := strings.TrimSpace(item.Detail); detail != "" {
+				fmt.Fprintf(b, "  %s\n", strings.ReplaceAll(detail, "\n", "\n  "))
+			}
+			if len(item.Evidence) > 0 {
+				writeEvidenceChainMarkdown(b, req.Repo, req.HeadSHA, "  ", item.Evidence, true)
+			}
+		}
+	}
+	if spots := trimNonEmptyStrings(v2.PRCIBlindSpots); len(spots) > 0 {
+		b.WriteString("\n### PR-CI Blind Spots\n\n")
+		for _, s := range spots {
+			fmt.Fprintf(b, "- %s\n", s)
+		}
+	}
+	if bounds := trimNonEmptyStrings(v2.CheckedBoundaries); len(bounds) > 0 {
+		b.WriteString("\n### Checked Boundaries\n\n")
+		for _, s := range bounds {
+			fmt.Fprintf(b, "- %s\n", s)
+		}
+	}
+}
+
 func formatFindingMarkdownItem(repo, headSHA string, f ReviewFinding) string {
 	var b strings.Builder
 	sev := strings.ToUpper(normalizeFindingSeverity(f.Severity))
 	if sev == "" {
 		sev = "MEDIUM"
+	}
+	badge := sev
+	if kind := strings.TrimSpace(f.FindingKind); kind != "" && !strings.EqualFold(kind, FindingKindDefect) {
+		badge = fmt.Sprintf("%s · %s", sev, strings.ToLower(kind))
 	}
 	link := githubBlobURL(repo, headSHA, f.Path, f.Line, f.EndLine)
 	loc := f.Path
@@ -270,9 +428,18 @@ func formatFindingMarkdownItem(repo, headSHA string, f ReviewFinding) string {
 	if title == "" {
 		title = "Finding"
 	}
-	fmt.Fprintf(&b, "- **[%s]** %s — [`%s`](%s)\n", sev, title, loc, link)
+	fmt.Fprintf(&b, "- **[%s]** %s — [`%s`](%s)\n", badge, title, loc, link)
+	if meta := formatFindingMetaTags(f); meta != "" {
+		fmt.Fprintf(&b, "  %s\n", meta)
+	}
 	if body := strings.TrimSpace(f.Body); body != "" {
 		fmt.Fprintf(&b, "  %s\n", strings.ReplaceAll(body, "\n", "\n  "))
+	}
+	if len(f.Evidence) > 0 {
+		writeEvidenceChainMarkdown(&b, repo, headSHA, "  ", f.Evidence, true)
+	}
+	if f.TestSpec != nil {
+		writeTestSpecMarkdown(&b, "  ", f.TestSpec)
 	}
 	if sug := strings.TrimSpace(f.Suggestion); sug != "" {
 		fmt.Fprintf(&b, "  **Suggestion:** %s\n", strings.ReplaceAll(sug, "\n", "\n  "))
@@ -286,21 +453,35 @@ func formatInlineFindingBody(f ReviewFinding) string {
 	if sev == "" {
 		sev = "MEDIUM"
 	}
-	title := strings.TrimSpace(f.Title)
-	if f.Category != "" {
-		fmt.Fprintf(&b, "**[%s · %s]**", sev, strings.TrimSpace(f.Category))
-	} else {
-		fmt.Fprintf(&b, "**[%s]**", sev)
+	badgeParts := []string{sev}
+	if cat := strings.TrimSpace(f.Category); cat != "" {
+		badgeParts = append(badgeParts, cat)
 	}
-	if title != "" {
+	if kind := strings.TrimSpace(f.FindingKind); kind != "" && !strings.EqualFold(kind, FindingKindDefect) {
+		badgeParts = append(badgeParts, strings.ToLower(kind))
+	}
+	fmt.Fprintf(&b, "**[%s]**", strings.Join(badgeParts, " · "))
+	if title := strings.TrimSpace(f.Title); title != "" {
 		fmt.Fprintf(&b, " %s", title)
 	}
 	if f.EndLine > f.Line && f.Line > 0 {
 		fmt.Fprintf(&b, " _(lines %d-%d)_", f.Line, f.EndLine)
 	}
+	if meta := formatFindingMetaTags(f); meta != "" {
+		b.WriteString("\n\n")
+		b.WriteString(meta)
+	}
 	if body := strings.TrimSpace(f.Body); body != "" {
 		b.WriteString("\n\n")
 		b.WriteString(body)
+	}
+	if len(f.Evidence) > 0 {
+		b.WriteString("\n\n")
+		writeEvidenceChainMarkdown(&b, "", "", "", f.Evidence, false)
+	}
+	if f.TestSpec != nil {
+		b.WriteString("\n\n")
+		writeTestSpecMarkdown(&b, "", f.TestSpec)
 	}
 	if sug := strings.TrimSpace(f.Suggestion); sug != "" {
 		b.WriteString("\n\n**Suggestion:**\n")
@@ -309,22 +490,29 @@ func formatInlineFindingBody(f ReviewFinding) string {
 	return b.String()
 }
 
-// FormatReviewComment filters findings by min_severity, splits in-hunk inline
-// comments (NewCount > 0) from pure-deletion/untouched-caller cross-file
-// findings, and renders the markdown body with the embedded dedup marker.
+// FormatReviewComment filters findings by min_severity, caps
+// missing_boundary_test findings to MaxMissingBoundaryTestFindings, splits
+// in-hunk inline comments (NewCount > 0) from pure-deletion/untouched-caller
+// cross-file findings, and renders the markdown body with the embedded dedup
+// marker.
 func FormatReviewComment(req PostRequest) (string, []InlineReviewComment, []ReviewFinding) {
-	filtered := FilterFindingsBySeverity(req.Findings, req.MinSeverity)
+	summary := req.Summary
+	if strings.TrimSpace(summary) == "" && req.ReportV2 != nil {
+		summary = req.ReportV2.Summary
+	}
+	rawFindings := req.Findings
+	if len(rawFindings) == 0 && req.ReportV2 != nil && len(req.ReportV2.Findings) > 0 {
+		rawFindings = req.ReportV2.Findings
+	}
+	filtered := FilterFindingsBySeverity(rawFindings, req.MinSeverity)
+	filtered, _ = capMissingBoundaryTests(filtered, MaxMissingBoundaryTestFindings)
 	marker := FormatReviewMarker(req.HeadSHA, StatusCompleted, len(filtered), req.Runner, req.Model)
 
 	if len(filtered) == 0 {
 		var b strings.Builder
 		b.WriteString("## TreeDB Automated Code Review\n\n")
 		fmt.Fprintf(&b, "No actionable issues found at `%s`.\n", shortSHA(req.HeadSHA))
-		if sum := strings.TrimSpace(req.Summary); sum != "" {
-			b.WriteByte('\n')
-			b.WriteString(sum)
-			b.WriteByte('\n')
-		}
+		writeReviewSummaryMarkdown(&b, req, summary)
 		b.WriteByte('\n')
 		b.WriteString(marker)
 		return b.String(), nil, nil
@@ -357,11 +545,7 @@ func FormatReviewComment(req PostRequest) (string, []InlineReviewComment, []Revi
 	b.WriteString("## TreeDB Automated Code Review\n\n")
 	fmt.Fprintf(&b, "Reviewed commit `%s` — found **%d** actionable finding(s) (%d inline, %d cross-file/body).\n",
 		shortSHA(req.HeadSHA), len(filtered), len(inline), len(bodyOnly))
-	if sum := strings.TrimSpace(req.Summary); sum != "" {
-		b.WriteByte('\n')
-		b.WriteString(sum)
-		b.WriteByte('\n')
-	}
+	writeReviewSummaryMarkdown(&b, req, summary)
 	if len(bodyOnly) > 0 {
 		b.WriteString("\n### Cross-File Blast-Radius Findings\n\n")
 		for _, f := range bodyOnly {
@@ -376,15 +560,15 @@ func FormatReviewComment(req PostRequest) (string, []InlineReviewComment, []Revi
 // formatAllFindingsInBody renders all filtered findings into a single review body
 // (used as the single HTTP 422 retry fallback when GitHub rejects inline anchors).
 func formatAllFindingsInBody(req PostRequest, filtered []ReviewFinding) string {
+	summary := req.Summary
+	if strings.TrimSpace(summary) == "" && req.ReportV2 != nil {
+		summary = req.ReportV2.Summary
+	}
 	marker := FormatReviewMarker(req.HeadSHA, StatusCompleted, len(filtered), req.Runner, req.Model)
 	var b strings.Builder
 	b.WriteString("## TreeDB Automated Code Review\n\n")
 	fmt.Fprintf(&b, "Reviewed commit `%s` — found **%d** actionable finding(s).\n", shortSHA(req.HeadSHA), len(filtered))
-	if sum := strings.TrimSpace(req.Summary); sum != "" {
-		b.WriteByte('\n')
-		b.WriteString(sum)
-		b.WriteByte('\n')
-	}
+	writeReviewSummaryMarkdown(&b, req, summary)
 	if len(filtered) > 0 {
 		b.WriteString("\n### Findings\n\n")
 		for _, f := range filtered {
