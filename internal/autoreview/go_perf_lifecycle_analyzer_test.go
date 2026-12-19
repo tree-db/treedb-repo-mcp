@@ -1481,3 +1481,250 @@ func FuncLitShadowedNonIntSafe(n int) []byte {
 	expectNone("FuncLitNamedReturnSafe", "FuncLitShadowedNonIntSafe")
 	expectNone("FuncLitShadowedNonIntSafe", "")
 }
+
+func TestGoPerfLifecycleAnalyzer_CodexPR620Round4Regressions(t *testing.T) {
+	const src = `package p
+
+import (
+	"net/http"
+	"os"
+	"sync"
+	"time"
+)
+
+func consume(v any) {}
+
+func TypeSwitchUnlockAllPathsSafe(mu *sync.Mutex, v any, ch chan int) {
+	mu.Lock()
+	switch v.(type) {
+	case int:
+		mu.Unlock()
+	default:
+		mu.Unlock()
+	}
+	ch <- 1
+}
+
+func TypeSwitchUnlockMissingDefaultWarns(mu *sync.Mutex, v any, ch chan int) {
+	mu.Lock()
+	switch v.(type) {
+	case int:
+		mu.Unlock()
+	}
+	ch <- 1
+}
+
+func TypeSwitchUnlockAllReturnSafe(mu *sync.Mutex, v any) {
+	mu.Lock()
+	switch v.(type) {
+	case int:
+		mu.Unlock()
+		return
+	default:
+		mu.Unlock()
+		return
+	}
+}
+
+func TypeSwitchInitAndGuardBlockingWarns(mu *sync.Mutex, ch chan any) {
+	mu.Lock()
+	defer mu.Unlock()
+	switch x := (<-ch).(type) {
+	case int:
+		_ = x
+	}
+}
+
+func GoStmtBlockingArgWarns(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	go consume(<-ch)
+}
+
+func GoStmtAsyncBlockingCallSafe(mu *sync.Mutex, url string) {
+	mu.Lock()
+	defer mu.Unlock()
+	go time.Sleep(time.Second)
+	go http.Get(url)
+	go func() {
+		ch := make(chan int)
+		<-ch
+	}()
+}
+
+func GoStmtBlockingArgFuncReceiverWarns(mu *sync.Mutex, ch chan func(int)) {
+	mu.Lock()
+	defer mu.Unlock()
+	go (<-ch)(1)
+}
+
+func GoStmtAllocArgWarns(n int) {
+	go consume(make([]byte, n))
+}
+
+func GoStmtSyncReleaseArgSafe() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	go consume(f.Close())
+	return nil
+}
+
+func DeferClosureConditionalUnlockWarns(mu *sync.Mutex, release bool) {
+	mu.Lock()
+	defer func() {
+		if release {
+			mu.Unlock()
+		}
+	}()
+	return
+}
+
+func DeferClosureUnconditionalUnlockSafe(mu *sync.Mutex) {
+	mu.Lock()
+	defer func() {
+		mu.Unlock()
+	}()
+	return
+}
+
+func DeferClosureEarlyReturnWithoutUnlockWarns(mu *sync.Mutex, skip bool) {
+	mu.Lock()
+	defer func() {
+		if skip {
+			return
+		}
+		mu.Unlock()
+	}()
+	return
+}
+
+func DeferClosureAllPathsUnlockWithReturnSafe(mu *sync.Mutex, fast bool) {
+	mu.Lock()
+	defer func() {
+		if fast {
+			mu.Unlock()
+			return
+		}
+		mu.Unlock()
+	}()
+	return
+}
+
+func DeferClosureAllBranchesUnlockSafe(mu *sync.Mutex, a bool) {
+	mu.Lock()
+	defer func() {
+		if a {
+			mu.Unlock()
+		} else {
+			mu.Unlock()
+		}
+	}()
+	return
+}
+
+func DeferClosureAssignCloseSafe() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+	return nil
+}
+`
+	dir := t.TempDir()
+	full := filepath.Join(dir, "codex_r4.go")
+	if err := os.WriteFile(full, []byte(src), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	spans := collectChangedFuncSpans(dir, []string{"codex_r4.go"}, nil, true)
+	diags := analyzeGoResourceLifecycle(spans, nil)
+
+	lineOf := func(substr string) int {
+		t.Helper()
+		for i, ln := range strings.Split(src, "\n") {
+			if strings.Contains(ln, substr) {
+				return i + 1
+			}
+		}
+		t.Fatalf("substring %q not found in fixture", substr)
+		return 0
+	}
+
+	diagsInFunc := func(funcName, nextFuncName string) []StaticDiagnostic {
+		start := lineOf("func " + funcName)
+		end := 1 << 30
+		if nextFuncName != "" {
+			end = lineOf("func " + nextFuncName)
+		}
+		var out []StaticDiagnostic
+		for _, d := range diags {
+			if d.Line >= start && d.Line < end {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+
+	expectRule := func(funcName, nextFuncName, rule string, wantCount int) {
+		t.Helper()
+		got := diagsInFunc(funcName, nextFuncName)
+		count := 0
+		for _, d := range got {
+			if d.Rule == rule {
+				count++
+			}
+		}
+		if count != wantCount || len(got) != wantCount {
+			t.Errorf("%s: want %d %q diagnostic(s) and 0 others, got: %+v", funcName, wantCount, rule, got)
+		}
+	}
+
+	expectRules := func(funcName, nextFuncName string, wantRules ...string) {
+		t.Helper()
+		got := diagsInFunc(funcName, nextFuncName)
+		for _, want := range wantRules {
+			found := false
+			for _, d := range got {
+				if d.Rule == want {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("%s: expected rule %q, got: %+v", funcName, want, got)
+			}
+		}
+	}
+
+	expectNone := func(funcName, nextFuncName string) {
+		t.Helper()
+		if got := diagsInFunc(funcName, nextFuncName); len(got) != 0 {
+			t.Errorf("%s: expected 0 diagnostics, got: %+v", funcName, got)
+		}
+	}
+
+	// 1. Type switch control-flow propagation.
+	expectNone("TypeSwitchUnlockAllPathsSafe", "TypeSwitchUnlockMissingDefaultWarns")
+	expectRules("TypeSwitchUnlockMissingDefaultWarns", "TypeSwitchUnlockAllReturnSafe", "blocking-op-while-locked", "resource-leak-early-return")
+	expectNone("TypeSwitchUnlockAllReturnSafe", "TypeSwitchInitAndGuardBlockingWarns")
+	expectRule("TypeSwitchInitAndGuardBlockingWarns", "GoStmtBlockingArgWarns", "blocking-op-while-locked", 1)
+
+	// 2. Synchronously evaluated goroutine-call function/args.
+	expectRule("GoStmtBlockingArgWarns", "GoStmtAsyncBlockingCallSafe", "blocking-op-while-locked", 1)
+	expectNone("GoStmtAsyncBlockingCallSafe", "GoStmtBlockingArgFuncReceiverWarns")
+	expectRule("GoStmtBlockingArgFuncReceiverWarns", "GoStmtAllocArgWarns", "blocking-op-while-locked", 1)
+	expectRule("GoStmtAllocArgWarns", "GoStmtSyncReleaseArgSafe", "unbounded-alloc-from-input", 1)
+	expectNone("GoStmtSyncReleaseArgSafe", "DeferClosureConditionalUnlockWarns")
+
+	// 3. Deferred closure must release on every path.
+	expectRule("DeferClosureConditionalUnlockWarns", "DeferClosureUnconditionalUnlockSafe", "resource-leak-early-return", 1)
+	expectNone("DeferClosureUnconditionalUnlockSafe", "DeferClosureEarlyReturnWithoutUnlockWarns")
+	expectRule("DeferClosureEarlyReturnWithoutUnlockWarns", "DeferClosureAllPathsUnlockWithReturnSafe", "resource-leak-early-return", 1)
+	expectNone("DeferClosureAllPathsUnlockWithReturnSafe", "DeferClosureAllBranchesUnlockSafe")
+	expectNone("DeferClosureAllBranchesUnlockSafe", "DeferClosureAssignCloseSafe")
+	expectNone("DeferClosureAssignCloseSafe", "")
+}

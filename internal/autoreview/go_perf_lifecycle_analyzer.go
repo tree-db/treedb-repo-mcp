@@ -778,6 +778,12 @@ type lifecycleChecker struct {
 	namedReturns map[string]bool
 	// Active loop/switch/select frames for break/continue propagation.
 	breakStack []breakFrame
+
+	// Quiet mode evaluates deferred closures for guaranteed release paths without
+	// emitting diagnostics or mutating caller state.
+	quiet          bool
+	quietSawReturn bool
+	quietStillHeld map[string]bool
 }
 
 func analyzeGoResourceLifecycle(changedSpans []goFuncSpan, diffHunks map[string][]DiffHunk) []StaticDiagnostic {
@@ -816,6 +822,9 @@ func analyzeGoResourceLifecycle(changedSpans []goFuncSpan, diffHunks map[string]
 }
 
 func (lc *lifecycleChecker) emit(d StaticDiagnostic) {
+	if lc.quiet {
+		return
+	}
 	key := fmt.Sprintf("%s:%d:%s:%s", d.Path, d.Line, d.Rule, d.Message)
 	if _, dup := lc.reported[key]; dup {
 		return
@@ -827,7 +836,7 @@ func (lc *lifecycleChecker) emit(d StaticDiagnostic) {
 }
 
 func (lc *lifecycleChecker) emitLeak(acq *resourceAcquire, leakLine int, reason string) {
-	if acq == nil || acq.reported {
+	if lc.quiet || acq == nil || acq.reported {
 		return
 	}
 	acq.reported = true
@@ -945,15 +954,25 @@ func (lc *lifecycleChecker) walkBlock(
 					delete(curHeld, key)
 				}
 			} else if fl, ok := s.Call.Fun.(*ast.FuncLit); ok && fl.Body != nil {
-				for _, rel := range collectReleaseCallsInBlock(fl.Body) {
-					if acq, exists := curHeld[rel.key]; exists && acq.releaseKind == rel.kind {
-						delete(curHeld, rel.key)
+				for key, relKind := range lc.deferredClosureReleases(fl, curHeld) {
+					if acq, exists := curHeld[key]; exists && acq.releaseKind == relKind {
+						delete(curHeld, key)
 					}
 				}
 			}
 			lastAssignAcq = nil
 
 		case *ast.ReturnStmt:
+			if lc.quiet {
+				lc.quietSawReturn = true
+				for k, acq := range curHeld {
+					if returnExprsReleaseAcquire(s.Results, acq) {
+						continue
+					}
+					lc.quietStillHeld[k] = true
+				}
+				return curHeld, curLocked, curCapped, true
+			}
 			lc.checkExprsInStmt(s, curLocked, curCapped)
 			for _, acq := range sortedAcquires(curHeld) {
 				if returnExprsReleaseAcquire(s.Results, acq) {
@@ -1185,6 +1204,78 @@ func (lc *lifecycleChecker) walkBlock(
 			}
 			lastAssignAcq = nil
 
+		case *ast.TypeSwitchStmt:
+			if s.Init != nil {
+				initBlock := &ast.BlockStmt{List: []ast.Stmt{s.Init}}
+				var initExits bool
+				curHeld, curLocked, curCapped, initExits = lc.walkBlock(initBlock, curHeld, curLocked, curCapped)
+				if initExits {
+					return curHeld, curLocked, curCapped, true
+				}
+			}
+			if s.Assign != nil {
+				assignBlock := &ast.BlockStmt{List: []ast.Stmt{s.Assign}}
+				var assignExits bool
+				curHeld, curLocked, curCapped, assignExits = lc.walkBlock(assignBlock, curHeld, curLocked, curCapped)
+				if assignExits {
+					return curHeld, curLocked, curCapped, true
+				}
+			}
+			if s.Body != nil {
+				frameIdx := lc.pushBreakFrame(labels, false)
+				hasDefault := false
+				var surviving []branchState
+				for _, clause := range s.Body.List {
+					cc, ok := clause.(*ast.CaseClause)
+					if !ok {
+						continue
+					}
+					if cc.List == nil {
+						hasDefault = true
+					}
+					cHeld, cLocked, cCapped, cExits := lc.walkBlock(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, curCapped)
+					if !cExits {
+						surviving = append(surviving, branchState{
+							held:   cHeld,
+							locked: cLocked,
+							capped: cCapped,
+						})
+					}
+				}
+				frame := lc.popBreakFrame(frameIdx)
+				surviving = append(surviving, frame.breaks...)
+				if !hasDefault {
+					// Without a default clause, the incoming state can bypass every case.
+					surviving = append(surviving, branchState{
+						held:   curHeld,
+						locked: curLocked,
+						capped: curCapped,
+					})
+				}
+				if len(surviving) == 0 {
+					return curHeld, curLocked, curCapped, true
+				}
+				curHeld, curLocked, curCapped = mergeBranchStates(surviving)
+			}
+			lastAssignAcq = nil
+
+		case *ast.GoStmt:
+			if s.Call != nil {
+				lc.checkExprsInStmt(s.Call.Fun, curLocked, curCapped)
+				for _, arg := range s.Call.Args {
+					lc.checkExprsInStmt(arg, curLocked, curCapped)
+				}
+				if sel, ok := unwrapParens(s.Call.Fun).(*ast.SelectorExpr); ok {
+					releaseFromExpr(sel.X, curHeld, curLocked)
+				} else {
+					releaseFromExpr(s.Call.Fun, curHeld, curLocked)
+				}
+				for _, arg := range s.Call.Args {
+					releaseFromExpr(arg, curHeld, curLocked)
+				}
+			}
+			lastAssignAcq = nil
+
 		case *ast.ForStmt:
 			if s.Init != nil {
 				initBlock := &ast.BlockStmt{List: []ast.Stmt{s.Init}}
@@ -1287,7 +1378,7 @@ func (lc *lifecycleChecker) walkBlock(
 }
 
 func (lc *lifecycleChecker) checkExprsInStmt(node ast.Node, locked map[string]*resourceAcquire, capped map[string]bool) {
-	if node == nil {
+	if lc.quiet || node == nil {
 		return
 	}
 	if len(locked) > 0 {
@@ -1315,7 +1406,7 @@ func (lc *lifecycleChecker) checkSelectCommBlocking(comm ast.Stmt, locked map[st
 }
 
 func (lc *lifecycleChecker) checkExprBlocking(node ast.Node, locked map[string]*resourceAcquire) {
-	if node == nil || len(locked) == 0 {
+	if lc.quiet || node == nil || len(locked) == 0 {
 		return
 	}
 	ast.Inspect(node, func(n ast.Node) bool {
@@ -1326,7 +1417,13 @@ func (lc *lifecycleChecker) checkExprBlocking(node ast.Node, locked map[string]*
 		if _, isLit := n.(*ast.FuncLit); isLit {
 			return false
 		}
-		if _, isGo := n.(*ast.GoStmt); isGo {
+		if gs, isGo := n.(*ast.GoStmt); isGo {
+			if gs.Call != nil {
+				lc.checkExprBlocking(gs.Call.Fun, locked)
+				for _, arg := range gs.Call.Args {
+					lc.checkExprBlocking(arg, locked)
+				}
+			}
 			return false
 		}
 		switch v := n.(type) {
@@ -1578,24 +1675,37 @@ func releaseFromExpr(expr ast.Expr, held, locked map[string]*resourceAcquire) {
 	}
 }
 
-type relCall struct {
-	key  string
-	kind string
-}
-
-func collectReleaseCallsInBlock(block *ast.BlockStmt) []relCall {
-	var out []relCall
-	ast.Inspect(block, func(n ast.Node) bool {
-		ce, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
+// deferredClosureReleases walks fl.Body in quiet mode starting from held and
+// returns key -> releaseKind for every resource in held that is provably
+// released on all returning and fallthrough paths of the closure.
+func (lc *lifecycleChecker) deferredClosureReleases(fl *ast.FuncLit, held map[string]*resourceAcquire) map[string]string {
+	if fl == nil || fl.Body == nil || len(held) == 0 {
+		return nil
+	}
+	sub := &lifecycleChecker{
+		span:           lc.span,
+		diffHunks:      lc.diffHunks,
+		reported:       make(map[string]struct{}),
+		quiet:          true,
+		quietStillHeld: make(map[string]bool),
+	}
+	endHeld, _, _, exits := sub.walkBlock(fl.Body, cloneAcquireMap(held), make(map[string]*resourceAcquire), make(map[string]bool))
+	if !exits {
+		for k := range endHeld {
+			sub.quietStillHeld[k] = true
 		}
-		if key, kind, hit := matchReleaseCall(ce); hit {
-			out = append(out, relCall{key: key, kind: kind})
+	} else if !sub.quietSawReturn {
+		// No return statement and no fallthrough (e.g., unconditional infinite loop):
+		// cannot prove release runs.
+		return nil
+	}
+	released := make(map[string]string)
+	for k, acq := range held {
+		if !sub.quietStillHeld[k] {
+			released[k] = acq.releaseKind
 		}
-		return true
-	})
-	return out
+	}
+	return released
 }
 
 type branchState struct {
@@ -1783,6 +1893,9 @@ func isIntegerSizeType(expr ast.Expr) bool {
 }
 
 func (lc *lifecycleChecker) checkDeclStmt(ds *ast.DeclStmt, locked map[string]*resourceAcquire, capped map[string]bool) {
+	if lc.quiet {
+		return
+	}
 	gd, ok := ds.Decl.(*ast.GenDecl)
 	if !ok || gd.Tok != token.VAR {
 		lc.checkExprsInStmt(ds, locked, capped)
@@ -1827,7 +1940,7 @@ func (lc *lifecycleChecker) recordBindingTaint(id *ast.Ident, rhs ast.Expr, capp
 }
 
 func (lc *lifecycleChecker) recordAssignTaints(as *ast.AssignStmt, capped map[string]bool) {
-	if as == nil || len(as.Lhs) != len(as.Rhs) {
+	if lc.quiet || as == nil || len(as.Lhs) != len(as.Rhs) {
 		return
 	}
 	for i, lhs := range as.Lhs {
@@ -2021,7 +2134,7 @@ func (lc *lifecycleChecker) isMinClampedExpr(expr ast.Expr, capped map[string]bo
 }
 
 func (lc *lifecycleChecker) analyzeFuncLit(fl *ast.FuncLit) {
-	if fl == nil || fl.Body == nil {
+	if lc.quiet || fl == nil || fl.Body == nil {
 		return
 	}
 	sub := &lifecycleChecker{
@@ -2045,7 +2158,7 @@ func (lc *lifecycleChecker) analyzeFuncLit(fl *ast.FuncLit) {
 }
 
 func (lc *lifecycleChecker) checkAllocsInNode(node ast.Node, capped map[string]bool) {
-	if node == nil {
+	if lc.quiet || node == nil {
 		return
 	}
 	// Track `bytes.NewBuffer(make([]byte, n))` by only reporting the inner make once.
