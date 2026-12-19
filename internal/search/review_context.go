@@ -724,7 +724,11 @@ func (e *Engine) reviewContextWithOverlay(
 				changedPkgPaths[p] = struct{}{}
 			}
 		}
-		siblingPkgEdges = loadUnchangedSiblingPackageEdges(ctx, repoDir, subdirPrefix, baseSHA, cfg, basePkgEdges, headPkgEdges, changedPkgPaths, blobsByOID, maxBlobBytes)
+		var sibPartial bool
+		siblingPkgEdges, sibPartial = loadUnchangedSiblingPackageEdges(ctx, repoDir, subdirPrefix, baseSHA, cfg, basePkgEdges, headPkgEdges, changedPkgPaths, blobsByOID, maxBlobBytes)
+		if sibPartial {
+			pkgEdgesPartial = true
+		}
 	}
 	resp.PackageGraphDelta = diffPackageGraphDelta(basePkgEdges, headPkgEdges, siblingPkgEdges, pkgEdgesPartial)
 	if evInput != nil {
@@ -2551,7 +2555,7 @@ func loadUnchangedSiblingPackageEdges(
 	changedPaths map[string]struct{},
 	blobsByOID map[string][]byte,
 	maxBlobBytes int64,
-) map[packageEdgeKey]string {
+) (map[packageEdgeKey]string, bool) {
 	pkgSet := make(map[string]struct{})
 	for k := range headEdges {
 		if _, ok := baseEdges[k]; !ok && k.FromPkg != "" {
@@ -2564,7 +2568,7 @@ func loadUnchangedSiblingPackageEdges(
 		}
 	}
 	if len(pkgSet) == 0 || baseSHA == "" || repoDir == "" {
-		return nil
+		return nil, false
 	}
 	pkgs := make([]string, 0, len(pkgSet))
 	for p := range pkgSet {
@@ -2572,7 +2576,11 @@ func loadUnchangedSiblingPackageEdges(
 	}
 	sort.Strings(pkgs)
 
-	const maxSiblingsPerPkg = 200
+	const (
+		maxSiblingsPerPkg        = 200
+		maxAggregateSiblingBytes = int64(16 << 20)
+		maxSiblingBatchBytes     = int64(4 << 20)
+	)
 	type siblingRef struct {
 		path string
 		lang string
@@ -2580,10 +2588,11 @@ func loadUnchangedSiblingPackageEdges(
 	}
 	var siblings []siblingRef
 	var missingOIDs []string
+	partial := false
 
 	for _, pkg := range pkgs {
 		if ctx.Err() != nil {
-			return nil
+			return nil, true
 		}
 		target := subdirPrefix
 		if pkg != "." {
@@ -2592,16 +2601,20 @@ func loadUnchangedSiblingPackageEdges(
 		var out []byte
 		var err error
 		if target == "" {
-			out, err = gitRunStdoutScrubbed(ctx, repoDir, nil, "ls-tree", "-z", baseSHA)
+			out, err = gitRunStdoutScrubbed(ctx, repoDir, nil, "ls-tree", "--full-tree", "-z", baseSHA)
 		} else {
-			out, err = gitRunStdoutScrubbed(ctx, repoDir, nil, "ls-tree", "-z", baseSHA, "--", target)
+			out, err = gitRunStdoutScrubbed(ctx, repoDir, nil, "ls-tree", "--full-tree", "-z", baseSHA, "--", target)
 		}
-		if err != nil || len(out) == 0 {
+		if err != nil {
+			partial = true
+			continue
+		}
+		if len(out) == 0 {
 			continue
 		}
 		pkgCount := 0
 		for _, rec := range bytes.Split(out, []byte{0}) {
-			if len(rec) == 0 || pkgCount >= maxSiblingsPerPkg {
+			if len(rec) == 0 {
 				continue
 			}
 			tab := bytes.IndexByte(rec, '\t')
@@ -2630,6 +2643,10 @@ func loadUnchangedSiblingPackageEdges(
 			if !include || !symbols.SupportedLang(lang, relPath) {
 				continue
 			}
+			if pkgCount >= maxSiblingsPerPkg {
+				partial = true
+				break
+			}
 			oid := meta[2]
 			siblings = append(siblings, siblingRef{path: relPath, lang: lang, oid: oid})
 			if _, cached := blobsByOID[oid]; !cached {
@@ -2639,52 +2656,98 @@ func loadUnchangedSiblingPackageEdges(
 		}
 	}
 	if len(siblings) == 0 {
-		return nil
-	}
-
-	var fetched map[string][]byte
-	if len(missingOIDs) > 0 {
-		sizes, err := gitBatchCheckBlobSizesScrubbed(ctx, repoDir, missingOIDs)
-		if err != nil {
-			return nil
-		}
-		readOIDs := make([]string, 0, len(missingOIDs))
-		for _, oid := range missingOIDs {
-			if sz, ok := sizes[oid]; ok && sz > 0 && sz <= maxBlobBytes {
-				readOIDs = append(readOIDs, oid)
-			}
-		}
-		if len(readOIDs) > 0 {
-			fetched, err = gitBatchReadBlobsByOIDScrubbed(ctx, repoDir, readOIDs)
-			if err != nil {
-				return nil
-			}
-		}
+		return nil, partial
 	}
 
 	siblingEdges := make(map[packageEdgeKey]string)
-	for _, s := range siblings {
-		raw, ok := blobsByOID[s.oid]
-		if !ok {
-			raw, ok = fetched[s.oid]
-		}
-		if !ok || len(raw) == 0 {
-			continue
+	processSibling := func(s siblingRef, raw []byte) {
+		if len(raw) == 0 {
+			return
 		}
 		_, edges, extractErr := symbols.ExtractWithEdges(s.lang, s.path, raw)
 		if extractErr != nil {
-			continue
+			partial = true
+			return
+		}
+		if len(edges) >= reviewMaxEdgesPerFile {
+			partial = true
+			return
 		}
 		calls, imports := splitExtractedEdges(edges)
 		if len(imports) == 0 {
-			continue
+			return
 		}
 		recordCrossPackageEdges(siblingEdges, s.path, s.lang, raw, imports, calls)
 	}
-	return siblingEdges
+
+	var uncached []siblingRef
+	for _, s := range siblings {
+		if raw, ok := blobsByOID[s.oid]; ok {
+			processSibling(s, raw)
+		} else {
+			uncached = append(uncached, s)
+		}
+	}
+	if len(uncached) > 0 {
+		sizes, err := gitBatchCheckBlobSizesScrubbed(ctx, repoDir, missingOIDs)
+		if err != nil {
+			return siblingEdges, true
+		}
+		var (
+			aggBytes   int64
+			batchBytes int64
+			batchRefs  []siblingRef
+			batchOIDs  []string
+		)
+		flushBatch := func() bool {
+			if len(batchOIDs) == 0 {
+				return true
+			}
+			fetched, fErr := gitBatchReadBlobsByOIDScrubbed(ctx, repoDir, batchOIDs)
+			if fErr != nil {
+				partial = true
+				return false
+			}
+			for _, s := range batchRefs {
+				processSibling(s, fetched[s.oid])
+			}
+			batchRefs = batchRefs[:0]
+			batchOIDs = batchOIDs[:0]
+			batchBytes = 0
+			return true
+		}
+		for _, s := range uncached {
+			sz, ok := sizes[s.oid]
+			if !ok || sz < 0 || sz > maxBlobBytes {
+				partial = true
+				continue
+			}
+			if sz == 0 {
+				continue
+			}
+			if aggBytes+sz > maxAggregateSiblingBytes {
+				partial = true
+				break
+			}
+			if len(batchOIDs) > 0 && batchBytes+sz > maxSiblingBatchBytes {
+				if !flushBatch() {
+					break
+				}
+			}
+			batchRefs = append(batchRefs, s)
+			batchOIDs = append(batchOIDs, s.oid)
+			batchBytes += sz
+			aggBytes += sz
+		}
+		_ = flushBatch()
+	}
+	return siblingEdges, partial
 }
 
 func diffPackageGraphDelta(baseEdges, headEdges, siblingEdges map[packageEdgeKey]string, partial bool) *PackageGraphDelta {
+	if partial {
+		return &PackageGraphDelta{Truncated: true}
+	}
 	var added, removed []PackageEdgeDelta
 	for k, sample := range headEdges {
 		if _, inSib := siblingEdges[k]; inSib {
