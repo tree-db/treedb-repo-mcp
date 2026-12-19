@@ -1,0 +1,600 @@
+package autoreview
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestGoPerfLifecycleAnalyzer_EscapeAndLockLeak(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain not available")
+	}
+
+	tmpParent := t.TempDir()
+	t.Setenv("TMPDIR", tmpParent)
+
+	// Subtest 1: Clean baseline — pre-existing escape (shifted), still inlineable,
+	// defer Unlock, unlocked channel op, and capped allocations must emit 0 net-new
+	// escape or lifecycle diagnostics.
+	t.Run("CleanBaseline", func(t *testing.T) {
+		baseFiles := map[string]string{
+			"go.mod": "module example.com/perfclean\n\ngo 1.24\n",
+			"pkg/clean.go": `package pkg
+
+import "sync"
+
+type Service struct {
+	mu sync.Mutex
+	ch chan int
+}
+
+func PreExistingEscape(x int) *int {
+	v := x
+	return &v
+}
+
+func InlineHelper(x int) int {
+	return x + 1
+}
+
+func (s *Service) SafeLock(bad bool) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if bad {
+		return -1
+	}
+	return 1
+}
+
+func (s *Service) SafeExplicitUnlock(bad bool) int {
+	s.mu.Lock()
+	if bad {
+		s.mu.Unlock()
+		return -1
+	}
+	s.mu.Unlock()
+	s.ch <- 42
+	return 1
+}
+
+func (s *Service) SafeNonBlockingSelect() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case s.ch <- 1:
+	default:
+	}
+}
+
+func SafeAllocIfCap(size int) []byte {
+	if size < 0 || size > 4096 {
+		return nil
+	}
+	return make([]byte, size)
+}
+
+func SafeAllocMin(size int) []byte {
+	n := min(size, 1024)
+	return make([]byte, n)
+}
+`,
+		}
+		headFiles := map[string]string{
+			"pkg/clean.go": `package pkg
+
+// shifted comment to verify line-shift tolerance
+
+import "sync"
+
+type Service struct {
+	mu sync.Mutex
+	ch chan int
+}
+
+func PreExistingEscape(x int) *int {
+	v := x
+	return &v
+}
+
+func InlineHelper(x int) int {
+	return x + 2
+}
+
+func (s *Service) SafeLock(bad bool) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if bad {
+		return -1
+	}
+	return 2
+}
+
+func (s *Service) SafeExplicitUnlock(bad bool) int {
+	s.mu.Lock()
+	if bad {
+		s.mu.Unlock()
+		return -1
+	}
+	s.mu.Unlock()
+	s.ch <- 42
+	return 2
+}
+
+func (s *Service) SafeNonBlockingSelect() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case s.ch <- 1:
+	default:
+	}
+}
+
+func SafeAllocIfCap(size int) []byte {
+	if size < 0 || size > 4096 {
+		return nil
+	}
+	return make([]byte, size)
+}
+
+func SafeAllocMin(size int) []byte {
+	n := min(size, 1024)
+	return make([]byte, n)
+}
+`,
+		}
+
+		repoDir, baseSHA, headSHA := initGoStaticFixtureRepo(t, baseFiles, headFiles)
+		hunks, err := GetDiffHunks(context.Background(), repoDir, baseSHA, headSHA)
+		if err != nil {
+			t.Fatalf("GetDiffHunks: %v", err)
+		}
+
+		analyzer := &GoStaticAnalyzer{
+			Timeout:            60 * time.Second,
+			DisableStaticcheck: true,
+		}
+		res, err := analyzer.AnalyzeDiff(context.Background(), StaticAnalyzeRequest{
+			Repo:         "example/perfclean",
+			RepoDir:      repoDir,
+			BaseSHA:      baseSHA,
+			HeadSHA:      headSHA,
+			Language:     "go",
+			ChangedFiles: []string{"pkg/clean.go"},
+			DiffHunks:    hunks,
+		})
+		if err != nil {
+			t.Fatalf("AnalyzeDiff unexpected error: %v", err)
+		}
+		if res.Skipped {
+			t.Fatalf("AnalyzeDiff unexpectedly skipped: %s", res.SkipReason)
+		}
+		for _, d := range res.Diagnostics {
+			if d.Analyzer == goEscapeAnalyzerName || d.Analyzer == goLifecycleAnalyzerName {
+				t.Fatalf("expected 0 escape/lifecycle diagnostics on clean baseline, got: %+v", res.Diagnostics)
+			}
+		}
+		if wtCount := countGitWorktrees(t, repoDir); wtCount != 1 {
+			t.Fatalf("expected 1 git worktree after clean run, got %d", wtCount)
+		}
+	})
+
+	// Subtest 2: Regressions — net-new heap escape, lost inlining, missing
+	// Unlock on early return, blocking channel op while holding lock, and
+	// unbounded make([]byte, size) from parameter without cap check.
+	t.Run("Regressions", func(t *testing.T) {
+		baseFiles := map[string]string{
+			"go.mod": "module example.com/perfreg\n\ngo 1.24\n",
+			"pkg/reg.go": `package pkg
+
+import "sync"
+
+var sink int
+
+type Worker struct {
+	mu sync.Mutex
+	ch chan int
+}
+
+func PreExisting(x int) *int {
+	v := x
+	return &v
+}
+
+func HotValue(x int) int {
+	return x + 1
+}
+
+func FormerlyInlineable(x int) int {
+	return x * 2
+}
+
+func (w *Worker) Handle(bad bool) int {
+	return 0
+}
+
+func (w *Worker) SendLocked() {
+}
+
+func AllocBuffer(size int) []byte {
+	return nil
+}
+`,
+		}
+
+		headFiles := map[string]string{
+			"pkg/reg.go": `package pkg
+
+// shifted comment
+
+import "sync"
+
+var sink int
+
+type Worker struct {
+	mu sync.Mutex
+	ch chan int
+}
+
+func PreExisting(x int) *int {
+	v := x
+	return &v
+}
+
+func HotValue(x int) int {
+	escaped := x + 1
+	sink = escaped
+	return *(&escaped)
+}
+
+func FormerlyInlineable(x int) int {
+	sum := x
+	for i := 0; i < 20; i++ {
+		if i%3 == 0 {
+			sum += (i * x) ^ (sum + 1)
+			sink += sum * 3
+		} else if i%3 == 1 {
+			sum -= (i + x) * (sum - 2)
+			sink -= sum * 5
+		} else {
+			sum += (sum >> 1) + i*i
+			sink ^= sum + i
+		}
+		sink += sum + x*i
+		sum ^= sink & 0xff
+	}
+	return sum
+}
+
+func (w *Worker) Handle(bad bool) int {
+	w.mu.Lock()
+	if bad {
+		return -1
+	}
+	w.mu.Unlock()
+	return 1
+}
+
+func (w *Worker) SendLocked() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.ch <- 7
+}
+
+func AllocBuffer(size int) []byte {
+	return make([]byte, size)
+}
+`,
+		}
+
+		// Replace HotValue with an unmistakable net-new escape using interface/pointer return.
+		headFiles["pkg/reg.go"] = strings.Replace(
+			headFiles["pkg/reg.go"],
+			`func HotValue(x int) int {
+	escaped := x + 1
+	sink = escaped
+	return *(&escaped)
+}`,
+			`var anySink any
+
+func HotValue(x int) int {
+	escaped := x + 1
+	anySink = &escaped
+	return escaped
+}`,
+			1,
+		)
+
+		repoDir, baseSHA, headSHA := initGoStaticFixtureRepo(t, baseFiles, headFiles)
+		hunks, err := GetDiffHunks(context.Background(), repoDir, baseSHA, headSHA)
+		if err != nil {
+			t.Fatalf("GetDiffHunks: %v", err)
+		}
+
+		analyzer := &GoStaticAnalyzer{
+			Timeout:            60 * time.Second,
+			DisableStaticcheck: true,
+		}
+
+		// Warm build cache once, then assert warm-cache single-package wall time < 5s.
+		if _, err := analyzer.AnalyzeDiff(context.Background(), StaticAnalyzeRequest{
+			Repo:         "example/perfreg",
+			RepoDir:      repoDir,
+			BaseSHA:      baseSHA,
+			HeadSHA:      headSHA,
+			Language:     "go",
+			ChangedFiles: []string{"pkg/reg.go"},
+			DiffHunks:    hunks,
+		}); err != nil {
+			t.Fatalf("warmup AnalyzeDiff: %v", err)
+		}
+
+		start := time.Now()
+		res, err := analyzer.AnalyzeDiff(context.Background(), StaticAnalyzeRequest{
+			Repo:         "example/perfreg",
+			RepoDir:      repoDir,
+			BaseSHA:      baseSHA,
+			HeadSHA:      headSHA,
+			Language:     "go",
+			ChangedFiles: []string{"pkg/reg.go"},
+			DiffHunks:    hunks,
+		})
+		elapsed := time.Since(start)
+		t.Logf("warm single-package AnalyzeDiff took %v (skipped=%v reason=%q diags=%d)", elapsed, res.Skipped, res.SkipReason, len(res.Diagnostics))
+		if err != nil {
+			t.Fatalf("AnalyzeDiff unexpected error: %v", err)
+		}
+		if res.Skipped {
+			t.Fatalf("AnalyzeDiff unexpectedly skipped: %s", res.SkipReason)
+		}
+		if elapsed >= 5*time.Second {
+			t.Fatalf("warm single-package AnalyzeDiff took %v, want < 5s", elapsed)
+		}
+
+		var (
+			foundHeapEscape  bool
+			foundPreExisting bool
+			foundLostInline  bool
+			foundLockLeak    bool
+			foundBlockingOp  bool
+			foundUnbounded   bool
+		)
+		for _, d := range res.Diagnostics {
+			switch {
+			case d.Analyzer == goEscapeAnalyzerName && d.Category == "performance" &&
+				(d.Rule == "heap-escape" || d.Rule == "moved-to-heap") &&
+				strings.Contains(d.Message, "HotValue"):
+				foundHeapEscape = true
+			case d.Analyzer == goEscapeAnalyzerName && strings.Contains(d.Message, "PreExisting"):
+				foundPreExisting = true
+			case d.Analyzer == goEscapeAnalyzerName && d.Category == "performance" &&
+				d.Rule == "lost-inlining" && strings.Contains(d.Message, "FormerlyInlineable"):
+				foundLostInline = true
+			case d.Analyzer == goLifecycleAnalyzerName &&
+				(d.Category == "concurrency" || d.Category == "bug") &&
+				d.Rule == "resource-leak-early-return" && strings.Contains(d.Message, "Lock"):
+				foundLockLeak = true
+			case d.Analyzer == goLifecycleAnalyzerName && d.Category == "concurrency" &&
+				d.Rule == "blocking-op-while-locked" && strings.Contains(d.Message, "channel send"):
+				foundBlockingOp = true
+			case d.Analyzer == goLifecycleAnalyzerName && d.Category == "security" &&
+				d.Rule == "unbounded-alloc-from-input" && strings.Contains(d.Message, "size"):
+				foundUnbounded = true
+			}
+		}
+
+		if !foundHeapEscape {
+			t.Errorf("expected net-new heap escape diagnostic for HotValue, got: %+v", res.Diagnostics)
+		}
+		if foundPreExisting {
+			t.Errorf("pre-existing escape in PreExisting should be suppressed, got: %+v", res.Diagnostics)
+		}
+		if !foundLostInline {
+			t.Errorf("expected lost-inlining diagnostic for FormerlyInlineable, got: %+v", res.Diagnostics)
+		}
+		if !foundLockLeak {
+			t.Errorf("expected resource-leak-early-return diagnostic for missing Unlock(), got: %+v", res.Diagnostics)
+		}
+		if !foundBlockingOp {
+			t.Errorf("expected blocking-op-while-locked diagnostic for channel send under Lock, got: %+v", res.Diagnostics)
+		}
+		if !foundUnbounded {
+			t.Errorf("expected unbounded-alloc-from-input diagnostic for make([]byte, size), got: %+v", res.Diagnostics)
+		}
+
+		if wtCount := countGitWorktrees(t, repoDir); wtCount != 1 {
+			t.Fatalf("expected 1 git worktree after regression run, got %d", wtCount)
+		}
+	})
+
+	// Verify 0 leaked temp worktree directories across both subtests.
+	entries, err := os.ReadDir(tmpParent)
+	if err != nil {
+		t.Fatalf("ReadDir(tmpParent): %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 leaked temp entries in %s, got %d", tmpParent, len(entries))
+	}
+}
+
+func TestGoPerfLifecycleAnalyzer_ParseAndCapAndSubcommandGuard(t *testing.T) {
+	// Subcommand guard allows only vet and build; strictly forbids test/run/generate.
+	for _, allowed := range []string{"vet", "build"} {
+		if err := validateGoSubcommand(allowed); err != nil {
+			t.Fatalf("validateGoSubcommand(%q) unexpected err: %v", allowed, err)
+		}
+	}
+	for _, forbidden := range []string{"test", "run", "generate", "install"} {
+		if err := validateGoSubcommand(forbidden); err == nil {
+			t.Fatalf("expected validateGoSubcommand(%q) to fail", forbidden)
+		}
+	}
+
+	wtRoot := "/tmp/wt"
+	modRoot := "/tmp/wt/submod"
+	// Escapes to heap (exact suffix matches, duplicate -m=2 header ignored).
+	if ev, ok := parseGoEscapeLine("./pkg/a.go:12:5: buf escapes to heap", wtRoot, modRoot); !ok ||
+		ev.kind != goEscapeHeap || ev.relPath != "submod/pkg/a.go" || ev.line != 12 || ev.symbol != "buf" {
+		t.Fatalf("unexpected parseGoEscapeLine heap result: ok=%v ev=%+v", ok, ev)
+	}
+	if _, ok := parseGoEscapeLine("./pkg/a.go:12:5: buf escapes to heap in Foo:", wtRoot, modRoot); ok {
+		t.Fatalf("expected duplicate -m=2 header line ending in ':' to be ignored")
+	}
+	if ev, ok := parseGoEscapeLine("./pkg/a.go:8:2: moved to heap: v", wtRoot, modRoot); !ok ||
+		ev.kind != goEscapeMovedToHeap || ev.symbol != "v" || ev.relPath != "submod/pkg/a.go" {
+		t.Fatalf("unexpected parseGoEscapeLine moved-to-heap result: ok=%v ev=%+v", ok, ev)
+	}
+	if ev, ok := parseGoEscapeLine("./pkg/a.go:3:6: can inline (*Svc).Run with cost 12 as: method(*Svc) func() {}", wtRoot, modRoot); !ok ||
+		ev.kind != goInlineCan || ev.funcKey != "(*Svc).Run" {
+		t.Fatalf("unexpected parseGoEscapeLine can inline result: ok=%v ev=%+v", ok, ev)
+	}
+	if ev, ok := parseGoEscapeLine("./pkg/a.go:15:6: cannot inline Hot: function too complex: cost 91 exceeds budget 80", wtRoot, modRoot); !ok ||
+		ev.kind != goInlineCannot || ev.funcKey != "Hot" || !strings.Contains(ev.message, "cost 91") {
+		t.Fatalf("unexpected parseGoEscapeLine cannot inline result: ok=%v ev=%+v", ok, ev)
+	}
+
+	// Escape diagnostic cap enforces max 10, prioritizing InDiffHunk == true.
+	var many []StaticDiagnostic
+	for i := 0; i < 15; i++ {
+		many = append(many, StaticDiagnostic{
+			Analyzer:   goEscapeAnalyzerName,
+			Path:       "pkg/a.go",
+			Line:       i + 1,
+			Category:   "performance",
+			Rule:       "heap-escape",
+			Message:    fmt.Sprintf("v%d escapes to heap", i),
+			InDiffHunk: i >= 10, // 5 in-hunk items should all survive at the top
+		})
+	}
+	capped := capEscapeDiagnostics(many, maxGoEscapeDiagnostics)
+	if len(capped) != maxGoEscapeDiagnostics {
+		t.Fatalf("capEscapeDiagnostics len = %d, want %d", len(capped), maxGoEscapeDiagnostics)
+	}
+	for i := 0; i < 5; i++ {
+		if !capped[i].InDiffHunk {
+			t.Fatalf("expected capped[%d] to be InDiffHunk=true, got %+v", i, capped[i])
+		}
+	}
+}
+
+func TestGoPerfLifecycleAnalyzer_OpenLeakAndFailOpenCompileError(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain not available")
+	}
+
+	// Verify Open() early-return leak detection while skipping err != nil and
+	// ownership transfer (return f, nil).
+	tmpSrc := `package sample
+
+import "os"
+
+func LeakFile(path string, bad bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	if bad {
+		return os.ErrInvalid
+	}
+	return f.Close()
+}
+
+func ReturnOwnership(path string) (*os.File, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+`
+	dir := t.TempDir()
+	full := filepath.Join(dir, "sample.go")
+	if err := os.WriteFile(full, []byte(tmpSrc), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	spans := collectChangedFuncSpans(dir, []string{"sample.go"}, nil, true)
+	diags := analyzeGoResourceLifecycle(spans, nil)
+	if len(diags) != 1 {
+		t.Fatalf("expected exactly 1 Open leak diagnostic (LeakFile only), got %+v", diags)
+	}
+	if diags[0].Rule != "resource-leak-early-return" || !strings.Contains(diags[0].Message, "Open") || diags[0].Line != 11 {
+		t.Fatalf("unexpected Open leak diag: %+v", diags[0])
+	}
+
+	// Verify fail-open on compile error (e.g. missing symbol / cross-OS build error).
+	repoDir, baseSHA, headSHA := initGoStaticFixtureRepo(t,
+		map[string]string{
+			"go.mod":     "module example.com/failopen\n\ngo 1.24\n",
+			"pkg/bad.go": "package pkg\nfunc F() int { return 1 }\n",
+		},
+		map[string]string{
+			"pkg/bad.go": "package pkg\nfunc F() int { return undefinedSymbol }\n",
+		},
+	)
+	hunks, err := GetDiffHunks(context.Background(), repoDir, baseSHA, headSHA)
+	if err != nil {
+		t.Fatalf("GetDiffHunks: %v", err)
+	}
+	analyzer := &GoStaticAnalyzer{
+		Timeout:            60 * time.Second,
+		DisableStaticcheck: true,
+	}
+	res, err := analyzer.AnalyzeDiff(context.Background(), StaticAnalyzeRequest{
+		RepoDir:      repoDir,
+		BaseSHA:      baseSHA,
+		HeadSHA:      headSHA,
+		Language:     "go",
+		ChangedFiles: []string{"pkg/bad.go"},
+		DiffHunks:    hunks,
+	})
+	if err != nil {
+		t.Fatalf("expected fail-open on compile error, got err: %v", err)
+	}
+	if !strings.Contains(res.SkipReason, "go build -gcflags=-m") {
+		t.Fatalf("expected compact note about go build -gcflags=-m failure, got SkipReason=%q", res.SkipReason)
+	}
+}
+
+func TestGoPerfLifecycleAnalyzer_TaintWireAndBufferGrow(t *testing.T) {
+	src := `package sample
+
+import (
+	"bytes"
+	"encoding/binary"
+)
+
+func WireAlloc(hdr []byte) []byte {
+	n := binary.BigEndian.Uint32(hdr)
+	return make([]byte, n)
+}
+
+func GrowUncapped(n int) {
+	var b bytes.Buffer
+	b.Grow(n)
+}
+
+func SafeSliceCopy(src []byte) []byte {
+	return make([]byte, len(src))
+}
+`
+	dir := t.TempDir()
+	full := filepath.Join(dir, "wire.go")
+	if err := os.WriteFile(full, []byte(src), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	spans := collectChangedFuncSpans(dir, []string{"wire.go"}, nil, true)
+	diags := analyzeGoResourceLifecycle(spans, nil)
+	if len(diags) != 2 {
+		t.Fatalf("expected 2 unbounded alloc diagnostics (WireAlloc + GrowUncapped), got %+v", diags)
+	}
+	for _, d := range diags {
+		if d.Category != "security" || d.Rule != "unbounded-alloc-from-input" {
+			t.Fatalf("unexpected diag: %+v", d)
+		}
+	}
+}

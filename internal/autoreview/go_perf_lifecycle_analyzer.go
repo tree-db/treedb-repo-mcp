@@ -1,0 +1,1712 @@
+package autoreview
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"go/ast"
+	"go/build"
+	"go/parser"
+	"go/token"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+)
+
+const (
+	goEscapeAnalyzerName      = "go-escape"
+	goLifecycleAnalyzerName   = "go-lifecycle"
+	maxGoEscapeDiagnostics    = 10
+	maxGoLifecycleDiagnostics = 20
+	maxGoBuildStderrNoteBytes = 512
+)
+
+type goFuncSpan struct {
+	relPath   string
+	key       string
+	name      string
+	startLine int
+	endLine   int
+	inHunk    bool
+	decl      *ast.FuncDecl
+	fset      *token.FileSet
+}
+
+type goEscapeEventKind int
+
+const (
+	goEscapeHeap goEscapeEventKind = iota + 1
+	goEscapeMovedToHeap
+	goInlineCan
+	goInlineCannot
+)
+
+type goEscapeEvent struct {
+	kind    goEscapeEventKind
+	relPath string
+	line    int
+	funcKey string
+	symbol  string
+	message string
+}
+
+// runGoBuildEscapeCheck runs `GOWORK=off go build -gcflags=-m=2` (compile-only,
+// NEVER `go test`) on the given package patterns and returns parsed escape and
+// inlining events scoped to files in targetRelPaths. It fails open on build-tag
+// or cross-OS compilation errors with a compact error note.
+func runGoBuildEscapeCheck(
+	ctx context.Context,
+	goBin string,
+	env []string,
+	worktreeRoot string,
+	modRoot string,
+	pkgPatterns []string,
+	targetRelPaths map[string]struct{},
+) ([]goEscapeEvent, error) {
+	if err := validateGoSubcommand("build"); err != nil {
+		return nil, err
+	}
+	if len(pkgPatterns) == 0 {
+		return nil, nil
+	}
+
+	args := make([]string, 0, len(pkgPatterns)+5)
+	args = append(args, "build", "-o", os.DevNull, "-gcflags=-m=2")
+	args = append(args, pkgPatterns...)
+
+	cmd := exec.CommandContext(ctx, goBin, args...)
+	cmd.Dir = modRoot
+	cmd.Env = env
+	configureProcessGroup(cmd)
+
+	// Stream compiler diagnostics line-by-line so large packages never blow up
+	// memory or truncate relevant escape/inlining events.
+	pr, pw := io.Pipe()
+	cmd.Stdout = io.Discard
+	cmd.Stderr = pw
+
+	var (
+		events   []goEscapeEvent
+		errLines []string
+		wg       sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sc := bufio.NewScanner(pr)
+		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			if ev, ok := parseGoEscapeLine(line, worktreeRoot, modRoot); ok {
+				if len(targetRelPaths) == 0 {
+					events = append(events, ev)
+				} else if _, match := targetRelPaths[ev.relPath]; match {
+					events = append(events, ev)
+				}
+				continue
+			}
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "\t") {
+				continue
+			}
+			if len(errLines) < 6 && !isBenignGoCompilerInfo(trimmed) {
+				errLines = append(errLines, trimmed)
+			}
+		}
+		_, _ = io.Copy(io.Discard, pr)
+	}()
+
+	runErr := cmd.Run()
+	_ = pw.Close()
+	wg.Wait()
+	_ = pr.Close()
+
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if runErr != nil {
+		note := compactCompilerError(errLines, runErr)
+		return nil, fmt.Errorf("%s", note)
+	}
+	return events, nil
+}
+
+func isBenignGoCompilerInfo(line string) bool {
+	return strings.Contains(line, "does not escape") ||
+		strings.Contains(line, "leaking param") ||
+		strings.Contains(line, "inlining call to") ||
+		strings.Contains(line, "can inline ") ||
+		strings.Contains(line, "cannot inline ") ||
+		strings.Contains(line, "moved to heap:") ||
+		strings.Contains(line, "escapes to heap") ||
+		strings.Contains(line, "devirtualizing ") ||
+		strings.Contains(line, "inlined ") ||
+		strings.Contains(line, "inline ")
+}
+
+func compactCompilerError(errLines []string, runErr error) string {
+	msg := strings.TrimSpace(strings.Join(errLines, "; "))
+	if msg == "" {
+		msg = runErr.Error()
+	}
+	if len(msg) > maxGoBuildStderrNoteBytes {
+		msg = msg[:maxGoBuildStderrNoteBytes]
+	}
+	return msg
+}
+
+// parseGoEscapeLine parses a single line emitted by `go build -gcflags=-m` (or
+// `-gcflags=-m=2`). It recognizes:
+//   - `<file>:<line>:<col>: <expr> escapes to heap`
+//   - `<file>:<line>:<col>: moved to heap: <sym>`
+//   - `<file>:<line>:<col>: can inline <fn>[ with cost ...]`
+//   - `<file>:<line>:<col>: cannot inline <fn>: <reason>`
+func parseGoEscapeLine(line, worktreeRoot, modRoot string) (goEscapeEvent, bool) {
+	if line == "" || line[0] == ' ' || line[0] == '\t' || line[0] == '#' || strings.HasPrefix(line, "<") {
+		return goEscapeEvent{}, false
+	}
+
+	// Split "<pos>: <msg>" by finding ": " after file:line:col.
+	sep := strings.Index(line, ": ")
+	if sep <= 0 {
+		return goEscapeEvent{}, false
+	}
+	posPart := line[:sep]
+	msgPart := strings.TrimSpace(line[sep+2:])
+	if msgPart == "" {
+		return goEscapeEvent{}, false
+	}
+
+	var (
+		ev goEscapeEvent
+		ok bool
+	)
+	switch {
+	case strings.HasSuffix(msgPart, "escapes to heap"):
+		ev.kind = goEscapeHeap
+		ev.symbol = strings.TrimSpace(strings.TrimSuffix(msgPart, "escapes to heap"))
+		ev.message = msgPart
+		ok = ev.symbol != ""
+	case strings.HasPrefix(msgPart, "moved to heap:"):
+		ev.kind = goEscapeMovedToHeap
+		ev.symbol = strings.TrimSpace(strings.TrimPrefix(msgPart, "moved to heap:"))
+		ev.message = msgPart
+		ok = true
+	case strings.HasPrefix(msgPart, "can inline "):
+		ev.kind = goInlineCan
+		rest := strings.TrimSpace(strings.TrimPrefix(msgPart, "can inline "))
+		if idx := strings.Index(rest, " with cost "); idx >= 0 {
+			rest = strings.TrimSpace(rest[:idx])
+		}
+		if idx := strings.Index(rest, " as: "); idx >= 0 {
+			rest = strings.TrimSpace(rest[:idx])
+		}
+		ev.funcKey = rest
+		ev.symbol = rest
+		ev.message = "can inline " + rest
+		ok = rest != ""
+	case strings.HasPrefix(msgPart, "cannot inline "):
+		ev.kind = goInlineCannot
+		rest := strings.TrimSpace(strings.TrimPrefix(msgPart, "cannot inline "))
+		fnName, reason, hasReason := strings.Cut(rest, ":")
+		ev.funcKey = strings.TrimSpace(fnName)
+		ev.symbol = ev.funcKey
+		if hasReason {
+			ev.message = fmt.Sprintf("cannot inline %s: %s", ev.funcKey, strings.TrimSpace(reason))
+		} else {
+			ev.message = "cannot inline " + ev.funcKey
+		}
+		ok = ev.funcKey != ""
+	}
+	if !ok {
+		return goEscapeEvent{}, false
+	}
+
+	relPath, lineNo := parseGoToolPosWithModRoot(posPart, worktreeRoot, modRoot)
+	if relPath == "" || lineNo <= 0 {
+		return goEscapeEvent{}, false
+	}
+	ev.relPath = relPath
+	ev.line = lineNo
+	return ev, true
+}
+
+func parseGoToolPosWithModRoot(posn, worktreeRoot, modRoot string) (string, int) {
+	posn = strings.TrimSpace(posn)
+	if posn == "" {
+		return "", 0
+	}
+	filePart := posn
+	lineNo := 0
+	parts := strings.Split(posn, ":")
+	if len(parts) >= 3 {
+		if l, err := strconvAtoiPos(parts[len(parts)-2]); err == nil {
+			lineNo = l
+			filePart = strings.Join(parts[:len(parts)-2], ":")
+		}
+	} else if len(parts) == 2 {
+		if l, err := strconvAtoiPos(parts[1]); err == nil {
+			lineNo = l
+			filePart = parts[0]
+		}
+	}
+	if filePart == "" {
+		return "", 0
+	}
+	if !filepath.IsAbs(filePart) && modRoot != "" {
+		filePart = filepath.Join(modRoot, filePart)
+	}
+	return relWorktreePath(filePart, worktreeRoot), lineNo
+}
+
+// collectChangedFuncSpans parses non-test Go files in changedGoFiles and
+// returns function spans. When onlyInHunk is true, only functions overlapping
+// diffHunks are returned (if diffHunks is nil, all functions are included).
+func collectChangedFuncSpans(worktreeDir string, changedGoFiles []string, diffHunks map[string][]DiffHunk, onlyInHunk bool) []goFuncSpan {
+	fset := token.NewFileSet()
+	var spans []goFuncSpan
+	for _, relPath := range changedGoFiles {
+		if strings.HasSuffix(relPath, "_test.go") {
+			continue
+		}
+		absPath := filepath.Join(worktreeDir, filepath.FromSlash(relPath))
+		dir := filepath.Dir(absPath)
+		name := filepath.Base(absPath)
+		if match, err := build.Default.MatchFile(dir, name); err != nil || !match {
+			continue
+		}
+		af, err := parser.ParseFile(fset, absPath, nil, 0)
+		if err != nil {
+			continue
+		}
+		initIdx := 0
+		for _, decl := range af.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Name == nil || fd.Body == nil {
+				continue
+			}
+			startLine := fset.Position(fd.Pos()).Line
+			endLine := fset.Position(fd.End()).Line
+			inHunk := true
+			if diffHunks != nil {
+				inHunk = false
+				for ln := startLine; ln <= endLine; ln++ {
+					if IsLineInDiffHunk(diffHunks, relPath, ln) {
+						inHunk = true
+						break
+					}
+				}
+			}
+			if onlyInHunk && !inHunk {
+				continue
+			}
+			key := canonicalFuncDeclKey(fd)
+			if key == "init" {
+				key = fmt.Sprintf("init#%d", initIdx)
+				initIdx++
+			}
+			spans = append(spans, goFuncSpan{
+				relPath:   relPath,
+				key:       key,
+				name:      fd.Name.Name,
+				startLine: startLine,
+				endLine:   endLine,
+				inHunk:    inHunk,
+				decl:      fd,
+				fset:      fset,
+			})
+		}
+	}
+	return spans
+}
+
+func canonicalFuncDeclKey(fd *ast.FuncDecl) string {
+	if fd == nil || fd.Name == nil {
+		return ""
+	}
+	if fd.Recv == nil || len(fd.Recv.List) == 0 {
+		return fd.Name.Name
+	}
+	recv := formatRecvType(fd.Recv.List[0].Type)
+	if recv == "" {
+		return fd.Name.Name
+	}
+	return recv + "." + fd.Name.Name
+}
+
+func formatRecvType(expr ast.Expr) string {
+	switch t := expr.(type) {
+	case *ast.StarExpr:
+		base := formatRecvBase(t.X)
+		if base == "" {
+			return ""
+		}
+		return "(*" + base + ")"
+	default:
+		return formatRecvBase(t)
+	}
+}
+
+func formatRecvBase(expr ast.Expr) string {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		return t.Name
+	case *ast.IndexExpr:
+		return formatRecvBase(t.X)
+	case *ast.IndexListExpr:
+		return formatRecvBase(t.X)
+	default:
+		return ""
+	}
+}
+
+func normalizeCompilerFuncKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Strip generic type arguments like (*Foo[go.shape.int]).Bar -> (*Foo).Bar
+	for {
+		open := strings.IndexByte(s, '[')
+		if open < 0 {
+			break
+		}
+		closeIdx := strings.IndexByte(s[open:], ']')
+		if closeIdx < 0 {
+			break
+		}
+		s = s[:open] + s[open+closeIdx+1:]
+	}
+	// Strip anonymous closure suffix (.func1, .func2.1) so escapes/inlining map
+	// back cleanly when needed.
+	return s
+}
+
+func pathDirSlash(rel string) string {
+	idx := strings.LastIndexByte(rel, '/')
+	if idx < 0 {
+		return "."
+	}
+	return rel[:idx]
+}
+
+func findEnclosingFuncSpan(spansByFile map[string][]goFuncSpan, relPath string, line int) (goFuncSpan, bool) {
+	for _, sp := range spansByFile[relPath] {
+		if line >= sp.startLine && line <= sp.endLine {
+			return sp, true
+		}
+	}
+	return goFuncSpan{}, false
+}
+
+// runGoPerfLifecycleChecks runs both:
+//  1. Compiler escape & inlining diff (`go build -gcflags=-m=2`) on modified
+//     functions in req.DiffHunks (lazily invoking base_sha only when head_sha
+//     emits escape or non-inlineable events on modified functions).
+//  2. AST resource-lifecycle & taint-boundary checks on modified functions.
+func runGoPerfLifecycleChecks(
+	ctx context.Context,
+	goBin string,
+	env []string,
+	headDir string,
+	modGroups []goModuleGroup,
+	changedGoFiles []string,
+	diffHunks map[string][]DiffHunk,
+	baseNorm string,
+	ensureBaseDir func() (string, error),
+) ([]StaticDiagnostic, []string) {
+	var (
+		diags    []StaticDiagnostic
+		warnings []string
+	)
+
+	changedSpans := collectChangedFuncSpans(headDir, changedGoFiles, diffHunks, true)
+	if len(changedSpans) == 0 {
+		return nil, nil
+	}
+
+	// 1. AST resource-lifecycle & taint-boundary checks on changed functions only.
+	lifecycleDiags := analyzeGoResourceLifecycle(changedSpans, diffHunks)
+	diags = append(diags, lifecycleDiags...)
+
+	// 2. Compiler escape & inlining diff on changed functions only.
+	if baseNorm == "" || ctx.Err() != nil {
+		return diags, warnings
+	}
+
+	spansByFile := make(map[string][]goFuncSpan)
+	targetFiles := make(map[string]struct{})
+	changedFuncKeys := make(map[string]map[string]struct{})
+	for _, sp := range changedSpans {
+		spansByFile[sp.relPath] = append(spansByFile[sp.relPath], sp)
+		targetFiles[sp.relPath] = struct{}{}
+		fnSet, ok := changedFuncKeys[sp.relPath]
+		if !ok {
+			fnSet = make(map[string]struct{})
+			changedFuncKeys[sp.relPath] = fnSet
+		}
+		fnSet[sp.key] = struct{}{}
+	}
+
+	type modEscapeHit struct {
+		mg     goModuleGroup
+		events []goEscapeEvent
+	}
+	var (
+		headHits       []modEscapeHit
+		needBaseLookup bool
+	)
+	for _, mg := range modGroups {
+		if ctx.Err() != nil {
+			break
+		}
+		// Only build packages that contain at least one modified non-test function.
+		pkgSet := make(map[string]struct{})
+		for _, pkgDir := range mg.pkgDirs {
+			for relFile := range targetFiles {
+				if pathDirSlash(relFile) == pkgDir {
+					pkgSet[pkgDir] = struct{}{}
+				}
+			}
+		}
+		if len(pkgSet) == 0 {
+			continue
+		}
+		pkgs := sortedExistingPkgPatterns(headDir, mg.modRel, pkgSet)
+		if len(pkgs) == 0 {
+			continue
+		}
+		evs, err := runGoBuildEscapeCheck(ctx, goBin, env, headDir, mg.modRoot, pkgs, targetFiles)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("go build -gcflags=-m (%s): %v", mg.modRel, err))
+			continue
+		}
+		// Filter head events to modified functions only.
+		var scoped []goEscapeEvent
+		for _, ev := range evs {
+			if ev.kind == goInlineCan || ev.kind == goInlineCannot {
+				ev.funcKey = normalizeCompilerFuncKey(ev.funcKey)
+				if _, isChanged := changedFuncKeys[ev.relPath][ev.funcKey]; !isChanged {
+					continue
+				}
+				scoped = append(scoped, ev)
+				if ev.kind == goInlineCannot {
+					needBaseLookup = true
+				}
+				continue
+			}
+			if sp, ok := findEnclosingFuncSpan(spansByFile, ev.relPath, ev.line); ok {
+				ev.funcKey = sp.key
+				scoped = append(scoped, ev)
+				needBaseLookup = true
+			}
+		}
+		if len(scoped) > 0 {
+			headHits = append(headHits, modEscapeHit{mg: mg, events: scoped})
+		}
+	}
+
+	if !needBaseLookup || ctx.Err() != nil {
+		return diags, warnings
+	}
+
+	baseDir, err := ensureBaseDir()
+	if err != nil {
+		warnings = append(warnings, fmt.Sprintf("base worktree unavailable for escape/inlining diff: %v", err))
+		return diags, warnings
+	}
+
+	var escapeDiags []StaticDiagnostic
+	for _, hit := range headHits {
+		if ctx.Err() != nil {
+			break
+		}
+		baseModRoot := joinModRoot(baseDir, hit.mg.modRel)
+		if !fileExists(filepath.Join(baseModRoot, "go.mod")) {
+			continue
+		}
+		// Restrict base build to packages containing events in headHits.
+		pkgSet := make(map[string]struct{})
+		for _, ev := range hit.events {
+			d := pathDirSlash(ev.relPath)
+			pkgSet[d] = struct{}{}
+		}
+		pkgs := sortedExistingPkgPatterns(baseDir, hit.mg.modRel, pkgSet)
+		if len(pkgs) == 0 {
+			continue
+		}
+		baseEvents, bErr := runGoBuildEscapeCheck(ctx, goBin, env, baseDir, baseModRoot, pkgs, targetFiles)
+		if bErr != nil {
+			warnings = append(warnings, fmt.Sprintf("base go build -gcflags=-m (%s): %v", hit.mg.modRel, bErr))
+			continue
+		}
+		baseRelFiles := make([]string, 0, len(targetFiles))
+		for f := range targetFiles {
+			baseRelFiles = append(baseRelFiles, f)
+		}
+		sort.Strings(baseRelFiles)
+		baseSpans := collectChangedFuncSpans(baseDir, baseRelFiles, nil, false)
+		baseSpansByFile := make(map[string][]goFuncSpan)
+		for _, sp := range baseSpans {
+			baseSpansByFile[sp.relPath] = append(baseSpansByFile[sp.relPath], sp)
+		}
+		for i := range baseEvents {
+			ev := &baseEvents[i]
+			if ev.kind == goInlineCan || ev.kind == goInlineCannot {
+				ev.funcKey = normalizeCompilerFuncKey(ev.funcKey)
+			} else if sp, ok := findEnclosingFuncSpan(baseSpansByFile, ev.relPath, ev.line); ok {
+				ev.funcKey = sp.key
+			}
+		}
+
+		escapeDiags = append(escapeDiags, diffEscapeAndInliningEvents(hit.events, baseEvents, diffHunks)...)
+	}
+
+	escapeDiags = capEscapeDiagnostics(escapeDiags, maxGoEscapeDiagnostics)
+	diags = append(diags, escapeDiags...)
+	return diags, warnings
+}
+
+type escapeFingerprint struct {
+	relPath string
+	funcKey string
+	kind    goEscapeEventKind
+	symbol  string
+}
+
+type funcFileKey struct {
+	relPath string
+	funcKey string
+}
+
+// diffEscapeAndInliningEvents compares head_sha and base_sha compiler events
+// on changed functions and emits ONLY net-new heap escapes and lost inlining.
+func diffEscapeAndInliningEvents(headEvents, baseEvents []goEscapeEvent, diffHunks map[string][]DiffHunk) []StaticDiagnostic {
+	baseEscapeCounts := make(map[escapeFingerprint]int)
+	baseCanInline := make(map[funcFileKey]bool)
+	for _, ev := range baseEvents {
+		switch ev.kind {
+		case goEscapeHeap, goEscapeMovedToHeap:
+			if ev.funcKey == "" {
+				continue
+			}
+			baseEscapeCounts[escapeFingerprint{
+				relPath: ev.relPath,
+				funcKey: ev.funcKey,
+				kind:    ev.kind,
+				symbol:  ev.symbol,
+			}]++
+		case goInlineCan:
+			if ev.funcKey != "" {
+				baseCanInline[funcFileKey{relPath: ev.relPath, funcKey: ev.funcKey}] = true
+			}
+		}
+	}
+
+	// Group head escapes by fingerprint so line-shifted pre-existing escapes are
+	// subtracted cleanly while keeping in-hunk net-new duplicates.
+	type indexedEvent struct {
+		ev     goEscapeEvent
+		inHunk bool
+	}
+	escGroups := make(map[escapeFingerprint][]indexedEvent)
+	var escOrder []escapeFingerprint
+	headCanInline := make(map[funcFileKey]bool)
+	headCannotInline := make(map[funcFileKey]goEscapeEvent)
+
+	for _, ev := range headEvents {
+		switch ev.kind {
+		case goEscapeHeap, goEscapeMovedToHeap:
+			if ev.funcKey == "" {
+				continue
+			}
+			fp := escapeFingerprint{
+				relPath: ev.relPath,
+				funcKey: ev.funcKey,
+				kind:    ev.kind,
+				symbol:  ev.symbol,
+			}
+			if _, ok := escGroups[fp]; !ok {
+				escOrder = append(escOrder, fp)
+			}
+			inHunk := diffHunks != nil && IsLineInDiffHunk(diffHunks, ev.relPath, ev.line)
+			escGroups[fp] = append(escGroups[fp], indexedEvent{ev: ev, inHunk: inHunk})
+		case goInlineCan:
+			if ev.funcKey != "" {
+				headCanInline[funcFileKey{relPath: ev.relPath, funcKey: ev.funcKey}] = true
+			}
+		case goInlineCannot:
+			if ev.funcKey != "" {
+				headCannotInline[funcFileKey{relPath: ev.relPath, funcKey: ev.funcKey}] = ev
+			}
+		}
+	}
+
+	var diags []StaticDiagnostic
+	for _, fp := range escOrder {
+		items := escGroups[fp]
+		sup := baseEscapeCounts[fp]
+		if sup >= len(items) {
+			continue
+		}
+		if sup > 0 {
+			sort.SliceStable(items, func(i, j int) bool {
+				return !items[i].inHunk && items[j].inHunk
+			})
+			items = items[sup:]
+		}
+		for _, it := range items {
+			ev := it.ev
+			rule := "heap-escape"
+			if ev.kind == goEscapeMovedToHeap {
+				rule = "moved-to-heap"
+			}
+			diags = append(diags, StaticDiagnostic{
+				Analyzer:   goEscapeAnalyzerName,
+				Path:       ev.relPath,
+				Line:       ev.line,
+				Severity:   "medium",
+				Category:   "performance",
+				Rule:       rule,
+				Title:      fmt.Sprintf("Net-new heap escape in %s", ev.funcKey),
+				Message:    fmt.Sprintf("Net-new compiler escape in %s (absent at base_sha): %s", ev.funcKey, ev.message),
+				InDiffHunk: it.inHunk,
+			})
+		}
+	}
+
+	// Report lost inlining only for functions that were `can inline` at base_sha
+	// and are no longer `can inline` at head_sha.
+	var lostKeys []funcFileKey
+	for fk := range baseCanInline {
+		if headCanInline[fk] {
+			continue
+		}
+		if _, hasHeadEvent := headCannotInline[fk]; hasHeadEvent {
+			lostKeys = append(lostKeys, fk)
+		}
+	}
+	sort.Slice(lostKeys, func(i, j int) bool {
+		if lostKeys[i].relPath != lostKeys[j].relPath {
+			return lostKeys[i].relPath < lostKeys[j].relPath
+		}
+		return lostKeys[i].funcKey < lostKeys[j].funcKey
+	})
+	for _, fk := range lostKeys {
+		ev := headCannotInline[fk]
+		inHunk := diffHunks != nil && IsLineInDiffHunk(diffHunks, ev.relPath, ev.line)
+		diags = append(diags, StaticDiagnostic{
+			Analyzer:   goEscapeAnalyzerName,
+			Path:       ev.relPath,
+			Line:       ev.line,
+			Severity:   "medium",
+			Category:   "performance",
+			Rule:       "lost-inlining",
+			Title:      fmt.Sprintf("Lost inlining on %s", fk.funcKey),
+			Message:    fmt.Sprintf("Function %s was inlineable at base_sha but is no longer inlineable at head_sha: %s", fk.funcKey, ev.message),
+			InDiffHunk: inHunk,
+		})
+	}
+
+	return diags
+}
+
+func capEscapeDiagnostics(diags []StaticDiagnostic, limit int) []StaticDiagnostic {
+	if len(diags) == 0 {
+		return nil
+	}
+	slices.SortFunc(diags, func(a, b StaticDiagnostic) int {
+		if a.InDiffHunk != b.InDiffHunk {
+			if a.InDiffHunk {
+				return -1
+			}
+			return 1
+		}
+		if c := strings.Compare(a.Rule, b.Rule); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		if a.Line != b.Line {
+			return a.Line - b.Line
+		}
+		return strings.Compare(a.Message, b.Message)
+	})
+	if limit > 0 && len(diags) > limit {
+		return diags[:limit]
+	}
+	return diags
+}
+
+// --- AST Resource-Lifecycle & Taint-Boundary Checks ---
+
+type resourceAcquire struct {
+	key         string // receiver expr (for mutex/acquire) or var name (for Open/Acquire return)
+	varName     string // non-empty when bound to a returned variable (ownership-transferable)
+	errVarName  string // non-empty for `res, err := Open(...)`
+	acquireKind string // "Lock", "RLock", "Open", "Acquire"
+	releaseKind string // "Unlock", "RUnlock", "Close", "Release"
+	isMutex     bool
+	line        int
+	reported    bool
+}
+
+type lifecycleChecker struct {
+	span      goFuncSpan
+	diffHunks map[string][]DiffHunk
+	diags     []StaticDiagnostic
+	reported  map[string]struct{}
+
+	// Integer/wire parameters and simple local aliases for unbounded alloc checks.
+	taintedVars map[string]string // varName -> origin label
+}
+
+func analyzeGoResourceLifecycle(changedSpans []goFuncSpan, diffHunks map[string][]DiffHunk) []StaticDiagnostic {
+	var all []StaticDiagnostic
+	for _, sp := range changedSpans {
+		if sp.decl == nil || sp.decl.Body == nil {
+			continue
+		}
+		lc := &lifecycleChecker{
+			span:        sp,
+			diffHunks:   diffHunks,
+			reported:    make(map[string]struct{}),
+			taintedVars: collectTaintedSizeParams(sp.decl),
+		}
+		initHeld := make(map[string]*resourceAcquire)
+		initLocked := make(map[string]*resourceAcquire)
+		initCapped := make(map[string]bool)
+
+		endHeld, _, _, exits := lc.walkBlock(sp.decl.Body, initHeld, initLocked, initCapped)
+		// Flag mutex/resource leaks that fall off the end of the function body
+		// without an explicit return or release.
+		if !exits {
+			for _, acq := range sortedAcquires(endHeld) {
+				lc.emitLeak(acq, sp.endLine, "function exits")
+			}
+		}
+		all = append(all, lc.diags...)
+	}
+
+	sortStaticDiagnostics(all)
+	if len(all) > maxGoLifecycleDiagnostics {
+		all = all[:maxGoLifecycleDiagnostics]
+	}
+	return all
+}
+
+func (lc *lifecycleChecker) emit(d StaticDiagnostic) {
+	key := fmt.Sprintf("%s:%d:%s:%s", d.Path, d.Line, d.Rule, d.Message)
+	if _, dup := lc.reported[key]; dup {
+		return
+	}
+	lc.reported[key] = struct{}{}
+	d.Analyzer = goLifecycleAnalyzerName
+	d.InDiffHunk = lc.diffHunks != nil && IsLineInDiffHunk(lc.diffHunks, d.Path, d.Line)
+	lc.diags = append(lc.diags, d)
+}
+
+func (lc *lifecycleChecker) emitLeak(acq *resourceAcquire, leakLine int, reason string) {
+	if acq == nil || acq.reported {
+		return
+	}
+	acq.reported = true
+	category := "bug"
+	severity := "medium"
+	if acq.isMutex {
+		category = "concurrency"
+		severity = "high"
+	}
+	lc.emit(StaticDiagnostic{
+		Path:     lc.span.relPath,
+		Line:     leakLine,
+		Severity: severity,
+		Category: category,
+		Rule:     "resource-leak-early-return",
+		Title:    fmt.Sprintf("Unreleased %s (%s) on %s", acq.acquireKind, acq.key, reason),
+		Message:  fmt.Sprintf("%s acquired at line %d on %q is not released with %s() before %s at line %d (consider defer).", acq.acquireKind, acq.line, acq.key, acq.releaseKind, reason, leakLine),
+	})
+}
+
+func cloneAcquireMap(src map[string]*resourceAcquire) map[string]*resourceAcquire {
+	dst := make(map[string]*resourceAcquire, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func cloneBoolMap(src map[string]bool) map[string]bool {
+	dst := make(map[string]bool, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func sortedAcquires(m map[string]*resourceAcquire) []*resourceAcquire {
+	out := make([]*resourceAcquire, 0, len(m))
+	for _, v := range m {
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].line != out[j].line {
+			return out[i].line < out[j].line
+		}
+		return out[i].key < out[j].key
+	})
+	return out
+}
+
+func (lc *lifecycleChecker) walkBlock(
+	block *ast.BlockStmt,
+	held map[string]*resourceAcquire,
+	locked map[string]*resourceAcquire,
+	capped map[string]bool,
+) (map[string]*resourceAcquire, map[string]*resourceAcquire, map[string]bool, bool) {
+	if block == nil {
+		return held, locked, capped, false
+	}
+	curHeld := cloneAcquireMap(held)
+	curLocked := cloneAcquireMap(locked)
+	curCapped := cloneBoolMap(capped)
+	var lastAssignAcq *resourceAcquire
+
+	for _, stmt := range block.List {
+		stmtLine := lc.span.fset.Position(stmt.Pos()).Line
+		switch s := stmt.(type) {
+		case *ast.DeferStmt:
+			// Defer protects subsequent returns from leak reports, while keeping
+			// mutexes locked until function exit for blocking-op checks.
+			if key, relKind, ok := matchReleaseCall(s.Call); ok {
+				if acq, exists := curHeld[key]; exists && acq.releaseKind == relKind {
+					delete(curHeld, key)
+				}
+			} else if fl, ok := s.Call.Fun.(*ast.FuncLit); ok && fl.Body != nil {
+				for _, rel := range collectReleaseCallsInBlock(fl.Body) {
+					if acq, exists := curHeld[rel.key]; exists && acq.releaseKind == rel.kind {
+						delete(curHeld, rel.key)
+					}
+				}
+			}
+			lastAssignAcq = nil
+
+		case *ast.ReturnStmt:
+			lc.checkExprsInStmt(s, curLocked, curCapped)
+			for _, acq := range sortedAcquires(curHeld) {
+				if acq.varName != "" && returnExprsContainIdent(s.Results, acq.varName) {
+					continue
+				}
+				lc.emitLeak(acq, stmtLine, "early return")
+			}
+			return curHeld, curLocked, curCapped, true
+
+		case *ast.ExprStmt:
+			if key, relKind, ok := matchReleaseCall(asCallExpr(s.X)); ok {
+				if acq, exists := curHeld[key]; exists && acq.releaseKind == relKind {
+					delete(curHeld, key)
+				}
+				if acq, exists := curLocked[key]; exists && acq.releaseKind == relKind {
+					delete(curLocked, key)
+				}
+				lastAssignAcq = nil
+				continue
+			}
+			if acq, ok := lc.matchCallAcquire(asCallExpr(s.X), stmtLine); ok {
+				if acq.isMutex && len(curLocked) > 0 {
+					lc.emitBlockingOp(stmtLine, curLocked, fmt.Sprintf("nested %s.%s()", acq.key, acq.acquireKind), "high")
+				}
+				curHeld[acq.key] = acq
+				if acq.isMutex {
+					curLocked[acq.key] = acq
+				}
+				lastAssignAcq = nil
+				continue
+			}
+			lc.checkExprsInStmt(s, curLocked, curCapped)
+			lastAssignAcq = nil
+
+		case *ast.AssignStmt:
+			// Detect simple tainted aliases (e.g. n := size, length := int(hdr.Len))
+			// and wire-decoded integer sizes (binary.*Endian.Uint*).
+			lc.recordAssignTaints(s, curCapped)
+			lc.checkExprsInStmt(s, curLocked, curCapped)
+			if acq, ok := lc.matchAssignAcquire(s, stmtLine); ok {
+				curHeld[acq.key] = acq
+				lastAssignAcq = acq
+				continue
+			}
+			lastAssignAcq = nil
+
+		case *ast.DeclStmt:
+			lc.checkExprsInStmt(s, curLocked, curCapped)
+			lastAssignAcq = nil
+
+		case *ast.SendStmt:
+			if len(curLocked) > 0 {
+				lc.emitBlockingOp(stmtLine, curLocked, "blocking channel send (<-)", "high")
+			}
+			lc.checkExprsInStmt(s, curLocked, curCapped)
+			lastAssignAcq = nil
+
+		case *ast.IfStmt:
+			if s.Init != nil {
+				initBlock := &ast.BlockStmt{List: []ast.Stmt{s.Init}}
+				if acq, ok := matchStmtAssignAcquire(lc, s.Init); ok {
+					lastAssignAcq = acq
+				}
+				var initExits bool
+				curHeld, curLocked, curCapped, initExits = lc.walkBlock(initBlock, curHeld, curLocked, curCapped)
+				if initExits {
+					return curHeld, curLocked, curCapped, true
+				}
+			}
+			lc.checkExprBlocking(s.Cond, curLocked)
+			lc.checkAllocsInNode(s.Cond, curCapped)
+
+			thenHeld := cloneAcquireMap(curHeld)
+			thenLocked := cloneAcquireMap(curLocked)
+			thenCapped := cloneBoolMap(curCapped)
+
+			// Skip reporting leak for `f, err := Open(...); if err != nil { return ... }`.
+			if lastAssignAcq != nil && lastAssignAcq.errVarName != "" && isErrNotNilCond(s.Cond, lastAssignAcq.errVarName) {
+				delete(thenHeld, lastAssignAcq.key)
+			}
+			applyPositiveCapGuards(s.Cond, thenCapped)
+			applyNegativeCapGuards(s.Cond, curCapped, false)
+
+			thenHeld, thenLocked, thenCapped, thenExits := lc.walkBlock(s.Body, thenHeld, thenLocked, thenCapped)
+
+			var (
+				elseHeld   = cloneAcquireMap(curHeld)
+				elseLocked = cloneAcquireMap(curLocked)
+				elseCapped = cloneBoolMap(curCapped)
+				elseExits  bool
+			)
+			if s.Else != nil {
+				applyNegativeCapGuards(s.Cond, elseCapped, true)
+				if eb, ok := s.Else.(*ast.BlockStmt); ok {
+					elseHeld, elseLocked, elseCapped, elseExits = lc.walkBlock(eb, elseHeld, elseLocked, elseCapped)
+				} else {
+					wrap := &ast.BlockStmt{List: []ast.Stmt{s.Else}}
+					elseHeld, elseLocked, elseCapped, elseExits = lc.walkBlock(wrap, elseHeld, elseLocked, elseCapped)
+				}
+			}
+
+			// Propagate early-return upper-bound guard into the continuation:
+			// `if n > max { return err }` guarantees `n` is capped afterwards.
+			if thenExits && s.Else == nil {
+				applyNegativeCapGuards(s.Cond, curCapped, true)
+			}
+			// If a branch explicitly unlocked a lock on all surviving paths, reflect it.
+			if thenExits && elseExits {
+				return curHeld, curLocked, curCapped, true
+			} else if thenExits {
+				curHeld = elseHeld
+				curLocked = elseLocked
+				for k, v := range elseCapped {
+					if v {
+						curCapped[k] = true
+					}
+				}
+			} else if elseExits {
+				curHeld = thenHeld
+				curLocked = thenLocked
+				for k, v := range thenCapped {
+					if v {
+						curCapped[k] = true
+					}
+				}
+			} else if s.Else != nil {
+				// Keep mutex locked / resource held if held in either surviving branch.
+				for k, v := range thenHeld {
+					curHeld[k] = v
+				}
+				for k, v := range elseHeld {
+					curHeld[k] = v
+				}
+				// Release only if released in BOTH surviving branches.
+				for k := range cloneAcquireMap(curHeld) {
+					_, inThen := thenHeld[k]
+					_, inElse := elseHeld[k]
+					if !inThen && !inElse {
+						delete(curHeld, k)
+					}
+				}
+				for k := range cloneAcquireMap(curLocked) {
+					_, inThen := thenLocked[k]
+					_, inElse := elseLocked[k]
+					if !inThen && !inElse {
+						delete(curLocked, k)
+					}
+				}
+			}
+			lastAssignAcq = nil
+
+		case *ast.SelectStmt:
+			hasDefault := selectHasDefault(s)
+			if s.Body != nil {
+				for _, clause := range s.Body.List {
+					cc, ok := clause.(*ast.CommClause)
+					if !ok {
+						continue
+					}
+					if cc.Comm != nil && !hasDefault && len(curLocked) > 0 {
+						lc.checkSelectCommBlocking(cc.Comm, curLocked)
+					}
+					lc.walkBlock(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, curCapped)
+				}
+			}
+			lastAssignAcq = nil
+
+		case *ast.SwitchStmt:
+			lc.checkExprsInStmt(s.Tag, curLocked, curCapped)
+			if s.Body != nil {
+				for _, clause := range s.Body.List {
+					cc, ok := clause.(*ast.CaseClause)
+					if !ok {
+						continue
+					}
+					lc.walkBlock(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, curCapped)
+				}
+			}
+			lastAssignAcq = nil
+
+		case *ast.ForStmt:
+			if s.Init != nil {
+				lc.walkBlock(&ast.BlockStmt{List: []ast.Stmt{s.Init}}, curHeld, curLocked, curCapped)
+			}
+			lc.checkExprsInStmt(s.Cond, curLocked, curCapped)
+			lc.checkExprsInStmt(s.Post, curLocked, curCapped)
+			lc.walkBlock(s.Body, curHeld, curLocked, curCapped)
+			lastAssignAcq = nil
+
+		case *ast.RangeStmt:
+			lc.checkExprsInStmt(s.X, curLocked, curCapped)
+			lc.walkBlock(s.Body, curHeld, curLocked, curCapped)
+			lastAssignAcq = nil
+
+		case *ast.BlockStmt:
+			lc.walkBlock(s, curHeld, curLocked, curCapped)
+			lastAssignAcq = nil
+
+		default:
+			lc.checkExprsInStmt(s, curLocked, curCapped)
+			lastAssignAcq = nil
+		}
+	}
+
+	return curHeld, curLocked, curCapped, false
+}
+
+func (lc *lifecycleChecker) checkExprsInStmt(node ast.Node, locked map[string]*resourceAcquire, capped map[string]bool) {
+	if node == nil {
+		return
+	}
+	if len(locked) > 0 {
+		lc.checkExprBlocking(node, locked)
+	}
+	lc.checkAllocsInNode(node, capped)
+}
+
+func (lc *lifecycleChecker) checkSelectCommBlocking(comm ast.Stmt, locked map[string]*resourceAcquire) {
+	line := lc.span.fset.Position(comm.Pos()).Line
+	switch c := comm.(type) {
+	case *ast.SendStmt:
+		lc.emitBlockingOp(line, locked, "blocking channel send in select without default", "high")
+	case *ast.ExprStmt:
+		if ue, ok := c.X.(*ast.UnaryExpr); ok && ue.Op == token.ARROW {
+			lc.emitBlockingOp(line, locked, "blocking channel receive in select without default", "high")
+		}
+	case *ast.AssignStmt:
+		for _, rhs := range c.Rhs {
+			if ue, ok := rhs.(*ast.UnaryExpr); ok && ue.Op == token.ARROW {
+				lc.emitBlockingOp(line, locked, "blocking channel receive in select without default", "high")
+			}
+		}
+	}
+}
+
+func (lc *lifecycleChecker) checkExprBlocking(node ast.Node, locked map[string]*resourceAcquire) {
+	if node == nil || len(locked) == 0 {
+		return
+	}
+	ast.Inspect(node, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		// Don't descend into nested function literals (closures run later or in goroutines).
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		if _, isGo := n.(*ast.GoStmt); isGo {
+			return false
+		}
+		switch v := n.(type) {
+		case *ast.UnaryExpr:
+			if v.Op == token.ARROW {
+				line := lc.span.fset.Position(v.Pos()).Line
+				lc.emitBlockingOp(line, locked, "blocking channel receive (<-)", "high")
+			}
+		case *ast.CallExpr:
+			line := lc.span.fset.Position(v.Pos()).Line
+			if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
+				if pkg, isPkg := sel.X.(*ast.Ident); isPkg {
+					if desc, sev, hit := classifyPkgBlockingCall(pkg.Name, sel.Sel.Name); hit {
+						lc.emitBlockingOp(line, locked, desc, sev)
+						return true
+					}
+				}
+				if sel.Sel.Name == "Lock" || sel.Sel.Name == "RLock" {
+					recv := formatExprCompact(sel.X)
+					lc.emitBlockingOp(line, locked, fmt.Sprintf("nested %s.%s()", recv, sel.Sel.Name), "high")
+					return true
+				}
+				if desc, sev, hit := classifyMethodBlockingCall(sel.Sel.Name); hit {
+					lc.emitBlockingOp(line, locked, desc, sev)
+					return true
+				}
+			}
+		}
+		return true
+	})
+}
+
+func classifyPkgBlockingCall(pkgName, fnName string) (string, string, bool) {
+	switch pkgName {
+	case "time":
+		if fnName == "Sleep" {
+			return "time.Sleep()", "medium", true
+		}
+	case "os":
+		switch fnName {
+		case "Open", "OpenFile", "Create", "ReadFile", "WriteFile", "Stat", "Lstat", "Remove", "RemoveAll", "Rename", "Mkdir", "MkdirAll":
+			return fmt.Sprintf("blocking I/O call %s.%s()", pkgName, fnName), "medium", true
+		}
+	case "io":
+		switch fnName {
+		case "ReadAll", "Copy", "CopyBuffer", "CopyN", "ReadFull", "WriteString":
+			return fmt.Sprintf("blocking I/O call %s.%s()", pkgName, fnName), "medium", true
+		}
+	case "http":
+		switch fnName {
+		case "Get", "Post", "PostForm", "Head":
+			return fmt.Sprintf("blocking network call %s.%s()", pkgName, fnName), "medium", true
+		}
+	case "net":
+		switch fnName {
+		case "Dial", "DialTimeout", "Listen":
+			return fmt.Sprintf("blocking network call %s.%s()", pkgName, fnName), "medium", true
+		}
+	}
+	return "", "", false
+}
+
+func classifyMethodBlockingCall(methodName string) (string, string, bool) {
+	switch methodName {
+	case "Dial", "DialContext", "Query", "QueryContext", "ExecContext", "Sync", "ReadFrom", "WriteTo", "RoundTrip":
+		return fmt.Sprintf("blocking I/O method .%s()", methodName), "medium", true
+	}
+	return "", "", false
+}
+
+func (lc *lifecycleChecker) emitBlockingOp(line int, locked map[string]*resourceAcquire, desc, severity string) {
+	locks := sortedAcquires(locked)
+	if len(locks) == 0 {
+		return
+	}
+	names := make([]string, 0, len(locks))
+	for _, l := range locks {
+		names = append(names, fmt.Sprintf("%s.%s (line %d)", l.key, l.acquireKind, l.line))
+	}
+	lc.emit(StaticDiagnostic{
+		Path:     lc.span.relPath,
+		Line:     line,
+		Severity: severity,
+		Category: "concurrency",
+		Rule:     "blocking-op-while-locked",
+		Title:    fmt.Sprintf("Blocking op while holding lock (%s)", desc),
+		Message:  fmt.Sprintf("%s invoked while holding mutex %s; this risks contention or deadlock.", desc, strings.Join(names, ", ")),
+	})
+}
+
+func selectHasDefault(s *ast.SelectStmt) bool {
+	if s == nil || s.Body == nil {
+		return false
+	}
+	for _, clause := range s.Body.List {
+		if cc, ok := clause.(*ast.CommClause); ok && cc.Comm == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func asCallExpr(expr ast.Expr) *ast.CallExpr {
+	ce, _ := expr.(*ast.CallExpr)
+	return ce
+}
+
+func (lc *lifecycleChecker) matchCallAcquire(ce *ast.CallExpr, line int) (*resourceAcquire, bool) {
+	if ce == nil {
+		return nil, false
+	}
+	sel, ok := ce.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil {
+		return nil, false
+	}
+	switch sel.Sel.Name {
+	case "Lock":
+		recv := formatExprCompact(sel.X)
+		return &resourceAcquire{
+			key:         recv,
+			acquireKind: "Lock",
+			releaseKind: "Unlock",
+			isMutex:     true,
+			line:        line,
+		}, true
+	case "RLock":
+		recv := formatExprCompact(sel.X)
+		return &resourceAcquire{
+			key:         recv,
+			acquireKind: "RLock",
+			releaseKind: "RUnlock",
+			isMutex:     true,
+			line:        line,
+		}, true
+	case "Acquire":
+		if len(ce.Args) == 0 || isCtxOnlyOrEmpty(ce.Args) {
+			recv := formatExprCompact(sel.X)
+			return &resourceAcquire{
+				key:         recv,
+				acquireKind: "Acquire",
+				releaseKind: "Release",
+				isMutex:     true,
+				line:        line,
+			}, true
+		}
+	}
+	return nil, false
+}
+
+func isCtxOnlyOrEmpty(args []ast.Expr) bool {
+	if len(args) == 0 {
+		return true
+	}
+	return len(args) == 1 && strings.Contains(strings.ToLower(formatExprCompact(args[0])), "ctx")
+}
+
+func matchStmtAssignAcquire(lc *lifecycleChecker, stmt ast.Stmt) (*resourceAcquire, bool) {
+	as, ok := stmt.(*ast.AssignStmt)
+	if !ok {
+		return nil, false
+	}
+	return lc.matchAssignAcquire(as, lc.span.fset.Position(as.Pos()).Line)
+}
+
+func (lc *lifecycleChecker) matchAssignAcquire(as *ast.AssignStmt, line int) (*resourceAcquire, bool) {
+	if as == nil || len(as.Lhs) == 0 || len(as.Rhs) != 1 {
+		return nil, false
+	}
+	ce, ok := as.Rhs[0].(*ast.CallExpr)
+	if !ok {
+		return nil, false
+	}
+	sel, ok := ce.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil {
+		return nil, false
+	}
+	var acqKind, relKind string
+	switch sel.Sel.Name {
+	case "Open", "OpenFile":
+		acqKind = sel.Sel.Name
+		relKind = "Close"
+	case "Acquire":
+		acqKind = "Acquire"
+		relKind = "Release"
+	default:
+		return nil, false
+	}
+	resIdent, ok := as.Lhs[0].(*ast.Ident)
+	if !ok || resIdent.Name == "_" || resIdent.Name == "" {
+		return nil, false
+	}
+	var errVar string
+	if len(as.Lhs) >= 2 {
+		if ei, ok := as.Lhs[1].(*ast.Ident); ok && ei.Name != "_" {
+			errVar = ei.Name
+		}
+	}
+	return &resourceAcquire{
+		key:         resIdent.Name,
+		varName:     resIdent.Name,
+		errVarName:  errVar,
+		acquireKind: acqKind,
+		releaseKind: relKind,
+		line:        line,
+	}, true
+}
+
+func matchReleaseCall(ce *ast.CallExpr) (string, string, bool) {
+	if ce == nil {
+		return "", "", false
+	}
+	sel, ok := ce.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil {
+		return "", "", false
+	}
+	switch sel.Sel.Name {
+	case "Unlock", "RUnlock", "Close", "Release":
+		return formatExprCompact(sel.X), sel.Sel.Name, true
+	}
+	return "", "", false
+}
+
+type relCall struct {
+	key  string
+	kind string
+}
+
+func collectReleaseCallsInBlock(block *ast.BlockStmt) []relCall {
+	var out []relCall
+	ast.Inspect(block, func(n ast.Node) bool {
+		ce, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if key, kind, hit := matchReleaseCall(ce); hit {
+			out = append(out, relCall{key: key, kind: kind})
+		}
+		return true
+	})
+	return out
+}
+
+func returnExprsContainIdent(results []ast.Expr, name string) bool {
+	for _, expr := range results {
+		found := false
+		ast.Inspect(expr, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == name {
+				found = true
+				return false
+			}
+			return true
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+func isErrNotNilCond(cond ast.Expr, errVar string) bool {
+	be, ok := cond.(*ast.BinaryExpr)
+	if !ok || be.Op != token.NEQ {
+		return false
+	}
+	lIdent, lOK := be.X.(*ast.Ident)
+	rIdent, rOK := be.Y.(*ast.Ident)
+	if lOK && lIdent.Name == errVar && rOK && rIdent.Name == "nil" {
+		return true
+	}
+	if rOK && rIdent.Name == errVar && lOK && lIdent.Name == "nil" {
+		return true
+	}
+	return false
+}
+
+// --- Unbounded Allocation Taint Checks ---
+
+func collectTaintedSizeParams(fd *ast.FuncDecl) map[string]string {
+	tainted := make(map[string]string)
+	if fd == nil || fd.Type == nil || fd.Type.Params == nil {
+		return tainted
+	}
+	for _, field := range fd.Type.Params.List {
+		if !isIntegerSizeType(field.Type) {
+			continue
+		}
+		for _, name := range field.Names {
+			if name != nil && name.Name != "_" {
+				tainted[name.Name] = fmt.Sprintf("parameter %q", name.Name)
+			}
+		}
+	}
+	return tainted
+}
+
+func isIntegerSizeType(expr ast.Expr) bool {
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	switch id.Name {
+	case "int", "int8", "int16", "int32", "int64",
+		"uint", "uint8", "uint16", "uint32", "uint64", "uintptr":
+		return true
+	}
+	return false
+}
+
+func (lc *lifecycleChecker) recordAssignTaints(as *ast.AssignStmt, capped map[string]bool) {
+	if as == nil || len(as.Lhs) != len(as.Rhs) {
+		return
+	}
+	for i, lhs := range as.Lhs {
+		id, ok := lhs.(*ast.Ident)
+		if !ok || id.Name == "_" {
+			continue
+		}
+		rhs := as.Rhs[i]
+		// Clamping via min(x, cap) clears taint.
+		if isMinClampedExpr(rhs) {
+			capped[id.Name] = true
+			continue
+		}
+		if origin, isTainted := lc.exprTaintOrigin(rhs, capped); isTainted {
+			lc.taintedVars[id.Name] = origin
+			// Direct reassignment of a variable to itself or uncapped expr clears cap.
+			if id.Name != formatExprCompact(rhs) {
+				delete(capped, id.Name)
+			}
+		}
+	}
+}
+
+func (lc *lifecycleChecker) exprTaintOrigin(expr ast.Expr, capped map[string]bool) (string, bool) {
+	if expr == nil {
+		return "", false
+	}
+	// Strip parentheses.
+	for {
+		pe, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		expr = pe.X
+	}
+	if isMinClampedExpr(expr) {
+		return "", false
+	}
+	switch v := expr.(type) {
+	case *ast.Ident:
+		if capped[v.Name] {
+			return "", false
+		}
+		origin, ok := lc.taintedVars[v.Name]
+		return origin, ok
+	case *ast.CallExpr:
+		// Integer conversions: int(n), int64(n), uint32(n), etc.
+		if fnID, ok := v.Fun.(*ast.Ident); ok && isIntegerSizeType(fnID) && len(v.Args) == 1 {
+			return lc.exprTaintOrigin(v.Args[0], capped)
+		}
+		// Wire-decoded lengths: binary.BigEndian.Uint32(...) / LittleEndian.Uint64(...)
+		if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
+			if strings.HasPrefix(sel.Sel.Name, "Uint") {
+				s := formatExprCompact(sel.X)
+				if strings.Contains(s, "BigEndian") || strings.Contains(s, "LittleEndian") || strings.Contains(s, "NativeEndian") {
+					return fmt.Sprintf("wire value %s.%s(...)", s, sel.Sel.Name), true
+				}
+			}
+		}
+	case *ast.BinaryExpr:
+		// Arithmetic on a tainted size (e.g. n * 4, n + headerLen) remains tainted.
+		switch v.Op {
+		case token.ADD, token.SUB, token.MUL, token.SHL:
+			if o, ok := lc.exprTaintOrigin(v.X, capped); ok {
+				return o, true
+			}
+			if o, ok := lc.exprTaintOrigin(v.Y, capped); ok {
+				return o, true
+			}
+		}
+	}
+	return "", false
+}
+
+func isMinClampedExpr(expr ast.Expr) bool {
+	ce, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	if id, ok := ce.Fun.(*ast.Ident); ok && id.Name == "min" {
+		return true
+	}
+	return false
+}
+
+func (lc *lifecycleChecker) checkAllocsInNode(node ast.Node, capped map[string]bool) {
+	if node == nil || len(lc.taintedVars) == 0 {
+		return
+	}
+	// Track `bytes.NewBuffer(make([]byte, n))` by only reporting the inner make once.
+	ast.Inspect(node, func(n ast.Node) bool {
+		ce, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		line := lc.span.fset.Position(ce.Pos()).Line
+		// make([]T, len[, cap])
+		if id, ok := ce.Fun.(*ast.Ident); ok && id.Name == "make" && len(ce.Args) >= 2 {
+			if _, isSlice := ce.Args[0].(*ast.ArrayType); isSlice {
+				for _, szArg := range ce.Args[1:] {
+					if origin, tainted := lc.exprTaintOrigin(szArg, capped); tainted {
+						lc.emit(StaticDiagnostic{
+							Path:     lc.span.relPath,
+							Line:     line,
+							Severity: "high",
+							Category: "security",
+							Rule:     "unbounded-alloc-from-input",
+							Title:    "Unbounded slice allocation from input size",
+							Message:  fmt.Sprintf("make(..., %s) allocates directly from uncapped %s without a preceding upper-bound check (e.g. if n > max || min(n, max)).", formatExprCompact(szArg), origin),
+						})
+						break
+					}
+				}
+			}
+			return true
+		}
+		// bytes.NewBuffer(buf) where size is tainted (usually a make call already handled)
+		// or buf.Grow(n) where n is an uncapped tainted parameter/wire value.
+		if sel, ok := ce.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Grow" && len(ce.Args) == 1 {
+			if origin, tainted := lc.exprTaintOrigin(ce.Args[0], capped); tainted {
+				lc.emit(StaticDiagnostic{
+					Path:     lc.span.relPath,
+					Line:     line,
+					Severity: "high",
+					Category: "security",
+					Rule:     "unbounded-alloc-from-input",
+					Title:    "Unbounded buffer Grow from input size",
+					Message:  fmt.Sprintf("%s.Grow(%s) allocates directly from uncapped %s without a preceding upper-bound check.", formatExprCompact(sel.X), formatExprCompact(ce.Args[0]), origin),
+				})
+			}
+		}
+		return true
+	})
+}
+
+// applyPositiveCapGuards records variables bounded inside an `if` body whose
+// condition contains `n < cap` / `n <= cap` (conjunction `&&`).
+func applyPositiveCapGuards(cond ast.Expr, capped map[string]bool) {
+	if cond == nil {
+		return
+	}
+	if be, ok := cond.(*ast.BinaryExpr); ok {
+		if be.Op == token.LAND {
+			applyPositiveCapGuards(be.X, capped)
+			applyPositiveCapGuards(be.Y, capped)
+			return
+		}
+		if name, ok := matchUpperBoundIdent(be, false); ok {
+			capped[name] = true
+		}
+	}
+}
+
+// applyNegativeCapGuards records variables bounded when a guard condition like
+// `n > cap` / `n >= cap` (disjunction `||`) exited/returned (or for the `else`
+// branch).
+func applyNegativeCapGuards(cond ast.Expr, capped map[string]bool, apply bool) {
+	if cond == nil || !apply {
+		return
+	}
+	if be, ok := cond.(*ast.BinaryExpr); ok {
+		if be.Op == token.LOR {
+			applyNegativeCapGuards(be.X, capped, true)
+			applyNegativeCapGuards(be.Y, capped, true)
+			return
+		}
+		if name, ok := matchUpperBoundIdent(be, true); ok {
+			capped[name] = true
+		}
+	}
+}
+
+// matchUpperBoundIdent returns the identifier being upper-bounded by be.
+// When negated is false, matches `n < cap` / `n <= cap` / `cap > n` / `cap >= n`.
+// When negated is true, matches `n > cap` / `n >= cap` / `cap < n` / `cap <= n`.
+func matchUpperBoundIdent(be *ast.BinaryExpr, negated bool) (string, bool) {
+	if be == nil {
+		return "", false
+	}
+	xID, xOK := be.X.(*ast.Ident)
+	yID, yOK := be.Y.(*ast.Ident)
+	if !negated {
+		if xOK && (be.Op == token.LSS || be.Op == token.LEQ) && xID.Name != "nil" {
+			return xID.Name, true
+		}
+		if yOK && (be.Op == token.GTR || be.Op == token.GEQ) && yID.Name != "nil" {
+			return yID.Name, true
+		}
+		return "", false
+	}
+	if xOK && (be.Op == token.GTR || be.Op == token.GEQ) && xID.Name != "nil" {
+		return xID.Name, true
+	}
+	if yOK && (be.Op == token.LSS || be.Op == token.LEQ) && yID.Name != "nil" {
+		return yID.Name, true
+	}
+	return "", false
+}
+
+func formatExprCompact(expr ast.Expr) string {
+	var buf bytes.Buffer
+	if expr == nil {
+		return ""
+	}
+	formatExprTo(&buf, expr)
+	return buf.String()
+}
+
+func formatExprTo(buf *bytes.Buffer, expr ast.Expr) {
+	switch v := expr.(type) {
+	case *ast.Ident:
+		buf.WriteString(v.Name)
+	case *ast.SelectorExpr:
+		formatExprTo(buf, v.X)
+		buf.WriteByte('.')
+		buf.WriteString(v.Sel.Name)
+	case *ast.StarExpr:
+		buf.WriteByte('*')
+		formatExprTo(buf, v.X)
+	case *ast.UnaryExpr:
+		buf.WriteString(v.Op.String())
+		formatExprTo(buf, v.X)
+	case *ast.BinaryExpr:
+		formatExprTo(buf, v.X)
+		buf.WriteByte(' ')
+		buf.WriteString(v.Op.String())
+		buf.WriteByte(' ')
+		formatExprTo(buf, v.Y)
+	case *ast.ParenExpr:
+		buf.WriteByte('(')
+		formatExprTo(buf, v.X)
+		buf.WriteByte(')')
+	case *ast.CallExpr:
+		formatExprTo(buf, v.Fun)
+		buf.WriteByte('(')
+		for i, arg := range v.Args {
+			if i > 0 {
+				buf.WriteString(", ")
+			}
+			formatExprTo(buf, arg)
+		}
+		buf.WriteByte(')')
+	case *ast.BasicLit:
+		buf.WriteString(v.Value)
+	case *ast.IndexExpr:
+		formatExprTo(buf, v.X)
+		buf.WriteByte('[')
+		formatExprTo(buf, v.Index)
+		buf.WriteByte(']')
+	default:
+		buf.WriteString("expr")
+	}
+}
