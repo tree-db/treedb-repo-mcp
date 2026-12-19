@@ -19,6 +19,7 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
 	"github.com/tree-db/treedb-repo-mcp/skills"
 )
@@ -183,18 +184,45 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 		apiBase = autoreview.DefaultGitHubAPIBase
 	}
 
+	var guardWriter autoreview.GuardMemoryWriter
+	if gm := m.GlobalMemory(); gm != nil {
+		guardWriter = autoreview.GuardMemoryWriterFunc(func(wctx context.Context, cand autoreview.GuardMemoryCandidate) error {
+			ns := ""
+			if repo := strings.TrimSpace(cand.Repo); repo != "" {
+				ns = "repo:" + strings.ToLower(repo)
+			}
+			kind := strings.TrimSpace(cand.Kind)
+			if kind == "" {
+				kind = autoreview.GuardMemoryKindInvariant
+			}
+			_, rErr := gm.Retain(wctx, memory.RetainInput{
+				Namespace:       ns,
+				Kind:            kind,
+				Title:           cand.Title,
+				Body:            cand.Body,
+				Tags:            []string{"auto-review", "defender-guard"},
+				LinkedPaths:     cand.LinkedPaths,
+				LinkedSymbols:   cand.LinkedSymbols,
+				LinkedCommitSHA: cand.LinkedCommitSHA,
+				SourceAgentID:   "autoreview-defender",
+			})
+			return rErr
+		})
+	}
+
 	mgr, err := autoreview.NewManager(autoreview.ManagerConfig{
-		Store:            st,
-		Config:           cfg,
-		MCPBaseURL:       mcpURL,
-		GitHubToken:      token,
-		GitHubAPIBase:    apiBase,
-		GitHubHTTPClient: httpClient,
-		SkillPrompt:      skills.CodeReviewSkillMD,
-		RepoDirResolver:  m.resolveAutoReviewRepoDir,
-		Runner:           runner,
-		Poster:           poster,
-		Logf:             m.logf,
+		Store:             st,
+		Config:            cfg,
+		MCPBaseURL:        mcpURL,
+		GitHubToken:       token,
+		GitHubAPIBase:     apiBase,
+		GitHubHTTPClient:  httpClient,
+		SkillPrompt:       skills.CodeReviewSkillMD,
+		RepoDirResolver:   m.resolveAutoReviewRepoDir,
+		Runner:            runner,
+		Poster:            poster,
+		GuardMemoryWriter: guardWriter,
+		Logf:              m.logf,
 	})
 	if err != nil {
 		m.logf("[auto-review] warning: create manager failed (%v); auto-review disabled", err)
@@ -724,7 +752,7 @@ func (m *MultiDaemon) discoverOrgOpenPRs(ctx context.Context, org string, cfg co
 		}
 		hKey := fmt.Sprintf("%s#%d", h.repo, h.prNumber)
 		var (
-			cand     autoreview.PRCandidate
+			cand      autoreview.PRCandidate
 			fromCache bool
 		)
 		if !h.updatedAt.IsZero() {
