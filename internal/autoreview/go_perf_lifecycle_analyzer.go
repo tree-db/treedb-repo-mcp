@@ -1047,6 +1047,14 @@ func (lc *lifecycleChecker) walkBlock(
 						delete(curLocked, k)
 					}
 				}
+			} else {
+				// No else branch: merge any resource acquired or locked in the non-exiting then path.
+				for k, v := range thenHeld {
+					curHeld[k] = v
+				}
+				for k, v := range thenLocked {
+					curLocked[k] = v
+				}
 			}
 			lastAssignAcq = nil
 
@@ -1094,7 +1102,11 @@ func (lc *lifecycleChecker) walkBlock(
 			lastAssignAcq = nil
 
 		case *ast.BlockStmt:
-			lc.walkBlock(s, curHeld, curLocked, curCapped)
+			bHeld, bLocked, bCapped, bExits := lc.walkBlock(s, curHeld, curLocked, curCapped)
+			curHeld, curLocked, curCapped = bHeld, bLocked, bCapped
+			if bExits {
+				return curHeld, curLocked, curCapped, true
+			}
 			lastAssignAcq = nil
 
 		default:
@@ -1543,7 +1555,7 @@ func isMinClampedExpr(expr ast.Expr) bool {
 }
 
 func (lc *lifecycleChecker) checkAllocsInNode(node ast.Node, capped map[string]bool) {
-	if node == nil || len(lc.taintedVars) == 0 {
+	if node == nil {
 		return
 	}
 	// Track `bytes.NewBuffer(make([]byte, n))` by only reporting the inner make once.
