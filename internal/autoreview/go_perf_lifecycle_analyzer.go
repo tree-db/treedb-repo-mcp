@@ -828,11 +828,14 @@ func analyzeGoResourceLifecycle(changedSpans []goFuncSpan, diffHunks map[string]
 		initLocked := make(map[string]*resourceAcquire)
 		initCapped := make(map[string]bool)
 
-		endHeld, _, _, _, exits := lc.walkBlockWithDeclared(sp.decl.Body, initHeld, initLocked, initCapped, nil, collectFuncDeclDeclared(sp.decl))
+		endHeld, _, _, endDeferred, exits := lc.walkBlockWithDeclared(sp.decl.Body, initHeld, initLocked, initCapped, nil, collectFuncDeclDeclared(sp.decl))
 		// Flag mutex/resource leaks that fall off the end of the function body
 		// without an explicit return or release.
 		if !exits {
 			for _, acq := range sortedAcquires(endHeld) {
+				if endDeferred[acq.heldKey()] == acq.releaseKind {
+					continue
+				}
 				lc.emitLeak(acq, sp.endLine, "function exits")
 			}
 		}
@@ -1340,8 +1343,8 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 	curLocked := cloneAcquireMap(locked)
 	curCapped := cloneBoolMap(capped)
 	curDeferred := cloneDeferredMap(deferred)
-	recordSyncDefer := func(key, relKind string) {
-		if !lc.syncIIFE || key == "" || relKind == "" {
+	recordDefer := func(key, relKind string) {
+		if key == "" || relKind == "" {
 			return
 		}
 		if curDeferred == nil {
@@ -1427,7 +1430,9 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 				if acq, exists := curHeld[key]; exists && acq.releaseKind == relKind {
 					delete(curHeld, key)
 				}
-				recordSyncDefer(key, relKind)
+				if lc.syncIIFE {
+					recordDefer(key, relKind)
+				}
 			} else if s.Call != nil {
 				if fl, ok := s.Call.Fun.(*ast.FuncLit); ok && fl.Body != nil {
 					candidates := curHeld
@@ -1440,10 +1445,11 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 						}
 					}
 					for key, relKind := range lc.deferredClosureReleases(fl, candidates) {
-						if acq, exists := curHeld[key]; exists && acq.releaseKind == relKind {
-							delete(curHeld, key)
-						}
-						recordSyncDefer(key, relKind)
+						// Deferred closures capture variables by reference and read them at
+						// execution time, so keep the acquisition in curHeld to catch
+						// reassignment before exit; suppress the exit/return leak only when
+						// the binding remains protected by this defer.
+						recordDefer(key, relKind)
 					}
 				}
 			}
@@ -1455,7 +1461,10 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 				for _, retExpr := range s.Results {
 					lc.releaseFromExpr(retExpr, curHeld, curLocked)
 				}
-				for k := range curHeld {
+				for k, acq := range curHeld {
+					if curDeferred[k] == acq.releaseKind {
+						continue
+					}
 					lc.quietStillHeld[k] = true
 				}
 				return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
@@ -1466,6 +1475,9 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 			}
 			for _, acq := range sortedAcquires(curHeld) {
 				if lc.syncIIFE && !isLocalBindingKey(acq.heldKey(), lc.syncOrigNextBindingID) {
+					continue
+				}
+				if curDeferred[acq.heldKey()] == acq.releaseKind {
 					continue
 				}
 				if acq.varName != "" && lc.returnExprsTransferResource(s.Results, acq) {
@@ -1511,6 +1523,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 				continue
 			}
 			lc.checkExprsInStmt(s, curHeld, curLocked, curCapped)
+			lc.releaseFromExpr(s.X, curHeld, curLocked)
 			lastAssignAcq = nil
 
 		case *ast.AssignStmt:
@@ -2112,10 +2125,131 @@ func (lc *lifecycleChecker) checkExprsInStmt(node ast.Node, held, locked map[str
 	if lc.quiet || node == nil {
 		return
 	}
-	if len(locked) > 0 {
-		lc.checkExprBlocking(node, locked)
+	lc.checkExprNode(node, held, locked, capped)
+}
+
+func (lc *lifecycleChecker) checkExprNode(node ast.Node, held, locked map[string]*resourceAcquire, capped map[string]bool) {
+	if lc.quiet || node == nil {
+		return
 	}
-	lc.checkAllocsInNode(node, held, locked, capped)
+	switch v := node.(type) {
+	case *ast.FuncLit:
+		// Non-invoked closures run later or in goroutines, not in caller's lock state.
+		lc.analyzeFuncLit(v)
+	case *ast.GoStmt:
+		if v.Call != nil {
+			lc.checkExprNode(v.Call.Fun, held, locked, capped)
+			for _, arg := range v.Call.Args {
+				lc.checkExprNode(arg, held, locked, capped)
+			}
+		}
+	case *ast.DeferStmt:
+		if v.Call != nil {
+			lc.checkExprNode(v.Call.Fun, held, locked, capped)
+			for _, arg := range v.Call.Args {
+				lc.checkExprNode(arg, held, locked, capped)
+			}
+		}
+	case *ast.CallExpr:
+		// Immediately invoked closure runs synchronously with caller's active locks
+		// and caps for captured unshadowed bindings; evaluate arguments first per Go
+		// order, then propagate released/acquired resources and cap changes back.
+		if fl, isLit := unwrapParens(v.Fun).(*ast.FuncLit); isLit {
+			for _, arg := range v.Args {
+				lc.checkExprNode(arg, held, locked, capped)
+			}
+			lc.analyzeFuncLitWithState(fl, true, held, locked, capped)
+			return
+		}
+		lc.checkExprNode(v.Fun, held, locked, capped)
+		for _, arg := range v.Args {
+			lc.checkExprNode(arg, held, locked, capped)
+		}
+		lc.checkCallBlocking(v, locked)
+		lc.checkCallAlloc(v, capped)
+	case *ast.UnaryExpr:
+		lc.checkExprNode(v.X, held, locked, capped)
+		if v.Op == token.ARROW && len(locked) > 0 {
+			line := lc.span.fset.Position(v.Pos()).Line
+			lc.emitBlockingOp(line, locked, "blocking channel receive (<-)", "high")
+		}
+	case *ast.BinaryExpr:
+		if v.Op == token.LAND || v.Op == token.LOR {
+			lc.checkExprNode(v.X, held, locked, capped)
+			rhsHeld := cloneAcquireMap(held)
+			rhsLocked := cloneAcquireMap(locked)
+			rhsCapped := cloneBoolMap(capped)
+			lc.checkExprNode(v.Y, rhsHeld, rhsLocked, rhsCapped)
+			mergedHeld, mergedLocked, mergedCapped, _ := mergeBranchStates([]branchState{
+				{held: held, locked: locked, capped: capped},
+				{held: rhsHeld, locked: rhsLocked, capped: rhsCapped},
+			})
+			replaceAcquireMap(held, mergedHeld)
+			replaceAcquireMap(locked, mergedLocked)
+			replaceBoolMap(capped, mergedCapped)
+			return
+		}
+		lc.checkExprNode(v.X, held, locked, capped)
+		lc.checkExprNode(v.Y, held, locked, capped)
+	case *ast.ParenExpr:
+		lc.checkExprNode(v.X, held, locked, capped)
+	case *ast.StarExpr:
+		lc.checkExprNode(v.X, held, locked, capped)
+	case *ast.SelectorExpr:
+		lc.checkExprNode(v.X, held, locked, capped)
+	case *ast.IndexExpr:
+		lc.checkExprNode(v.X, held, locked, capped)
+		lc.checkExprNode(v.Index, held, locked, capped)
+	case *ast.IndexListExpr:
+		lc.checkExprNode(v.X, held, locked, capped)
+		for _, idx := range v.Indices {
+			lc.checkExprNode(idx, held, locked, capped)
+		}
+	case *ast.SliceExpr:
+		lc.checkExprNode(v.X, held, locked, capped)
+		lc.checkExprNode(v.Low, held, locked, capped)
+		lc.checkExprNode(v.High, held, locked, capped)
+		lc.checkExprNode(v.Max, held, locked, capped)
+	case *ast.TypeAssertExpr:
+		lc.checkExprNode(v.X, held, locked, capped)
+	case *ast.CompositeLit:
+		for _, elt := range v.Elts {
+			lc.checkExprNode(elt, held, locked, capped)
+		}
+	case *ast.KeyValueExpr:
+		lc.checkExprNode(v.Key, held, locked, capped)
+		lc.checkExprNode(v.Value, held, locked, capped)
+	case *ast.AssignStmt:
+		for _, lhs := range v.Lhs {
+			lc.checkExprNode(lhs, held, locked, capped)
+		}
+		for _, rhs := range v.Rhs {
+			lc.checkExprNode(rhs, held, locked, capped)
+		}
+	case *ast.ReturnStmt:
+		for _, res := range v.Results {
+			lc.checkExprNode(res, held, locked, capped)
+		}
+	case *ast.ExprStmt:
+		lc.checkExprNode(v.X, held, locked, capped)
+	case *ast.SendStmt:
+		lc.checkExprNode(v.Chan, held, locked, capped)
+		lc.checkExprNode(v.Value, held, locked, capped)
+	case *ast.IncDecStmt:
+		lc.checkExprNode(v.X, held, locked, capped)
+	case *ast.DeclStmt:
+		lc.checkExprNode(v.Decl, held, locked, capped)
+	case *ast.GenDecl:
+		for _, spec := range v.Specs {
+			lc.checkExprNode(spec, held, locked, capped)
+		}
+	case *ast.ValueSpec:
+		for _, val := range v.Values {
+			lc.checkExprNode(val, held, locked, capped)
+		}
+	case *ast.LabeledStmt:
+		lc.checkExprNode(v.Stmt, held, locked, capped)
+	}
 }
 
 func (lc *lifecycleChecker) checkSelectCommOperands(comm ast.Stmt, held, locked map[string]*resourceAcquire, capped map[string]bool) {
@@ -2187,55 +2321,28 @@ func (lc *lifecycleChecker) checkSelectCommBlocking(comm ast.Stmt, locked map[st
 	}
 }
 
-func (lc *lifecycleChecker) checkExprBlocking(node ast.Node, locked map[string]*resourceAcquire) {
-	if lc.quiet || node == nil || len(locked) == 0 {
+func (lc *lifecycleChecker) checkCallBlocking(v *ast.CallExpr, locked map[string]*resourceAcquire) {
+	if lc.quiet || v == nil || len(locked) == 0 {
 		return
 	}
-	ast.Inspect(node, func(n ast.Node) bool {
-		if n == nil {
-			return false
-		}
-		// Don't descend into nested function literals (closures run later or in goroutines).
-		if _, isLit := n.(*ast.FuncLit); isLit {
-			return false
-		}
-		if gs, isGo := n.(*ast.GoStmt); isGo {
-			if gs.Call != nil {
-				lc.checkExprBlocking(gs.Call.Fun, locked)
-				for _, arg := range gs.Call.Args {
-					lc.checkExprBlocking(arg, locked)
-				}
-			}
-			return false
-		}
-		switch v := n.(type) {
-		case *ast.UnaryExpr:
-			if v.Op == token.ARROW {
-				line := lc.span.fset.Position(v.Pos()).Line
-				lc.emitBlockingOp(line, locked, "blocking channel receive (<-)", "high")
-			}
-		case *ast.CallExpr:
-			line := lc.span.fset.Position(v.Pos()).Line
-			if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
-				if pkg, isPkg := sel.X.(*ast.Ident); isPkg {
-					if desc, sev, hit := classifyPkgBlockingCall(pkg.Name, sel.Sel.Name); hit {
-						lc.emitBlockingOp(line, locked, desc, sev)
-						return true
-					}
-				}
-				if sel.Sel.Name == "Lock" || sel.Sel.Name == "RLock" {
-					recv := formatExprCompact(sel.X)
-					lc.emitBlockingOp(line, locked, fmt.Sprintf("nested %s.%s()", recv, sel.Sel.Name), "high")
-					return true
-				}
-				if desc, sev, hit := classifyMethodBlockingCall(sel.Sel.Name); hit {
-					lc.emitBlockingOp(line, locked, desc, sev)
-					return true
-				}
+	line := lc.span.fset.Position(v.Pos()).Line
+	if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
+		if pkg, isPkg := sel.X.(*ast.Ident); isPkg {
+			if desc, sev, hit := classifyPkgBlockingCall(pkg.Name, sel.Sel.Name); hit {
+				lc.emitBlockingOp(line, locked, desc, sev)
+				return
 			}
 		}
-		return true
-	})
+		if sel.Sel.Name == "Lock" || sel.Sel.Name == "RLock" {
+			recv := formatExprCompact(sel.X)
+			lc.emitBlockingOp(line, locked, fmt.Sprintf("nested %s.%s()", recv, sel.Sel.Name), "high")
+			return
+		}
+		if desc, sev, hit := classifyMethodBlockingCall(sel.Sel.Name); hit {
+			lc.emitBlockingOp(line, locked, desc, sev)
+			return
+		}
+	}
 }
 
 func classifyPkgBlockingCall(pkgName, fnName string) (string, string, bool) {
@@ -2531,9 +2638,12 @@ func (lc *lifecycleChecker) deferredClosureReleases(fl *ast.FuncLit, held map[st
 		varBindingID:   cloneIntMap(lc.varBindingID),
 	}
 	closureParams := sub.bindFuncLitParams(fl.Type, nil)
-	endHeld, _, _, _, exits := sub.walkBlockWithDeclared(fl.Body, cloneAcquireMap(held), make(map[string]*resourceAcquire), make(map[string]bool), nil, closureParams)
+	endHeld, _, _, endDeferred, exits := sub.walkBlockWithDeclared(fl.Body, cloneAcquireMap(held), make(map[string]*resourceAcquire), make(map[string]bool), nil, closureParams)
 	if !exits {
-		for k := range endHeld {
+		for k, acq := range endHeld {
+			if endDeferred[k] == acq.releaseKind {
+				continue
+			}
 			sub.quietStillHeld[k] = true
 		}
 	} else if !sub.quietSawReturn {
@@ -3173,6 +3283,9 @@ func (lc *lifecycleChecker) analyzeFuncLitWithState(
 			if sync && !isLocalBindingKey(acq.heldKey(), origNextBindingID) {
 				continue
 			}
+			if endDeferred[acq.heldKey()] == acq.releaseKind {
+				continue
+			}
 			sub.emitLeak(acq, endLine, "function exits")
 		}
 		if sync {
@@ -3242,83 +3355,46 @@ func (lc *lifecycleChecker) analyzeFuncLitWithState(
 	lc.diags = append(lc.diags, sub.diags...)
 }
 
-func (lc *lifecycleChecker) checkAllocsInNode(node ast.Node, held, locked map[string]*resourceAcquire, capped map[string]bool) {
-	if lc.quiet || node == nil {
+func (lc *lifecycleChecker) checkCallAlloc(ce *ast.CallExpr, capped map[string]bool) {
+	if lc.quiet || ce == nil {
 		return
 	}
-	// Track `bytes.NewBuffer(make([]byte, n))` by only reporting the inner make once.
-	ast.Inspect(node, func(n ast.Node) bool {
-		if fl, isLit := n.(*ast.FuncLit); isLit {
-			lc.analyzeFuncLit(fl)
-			return false
-		}
-		if be, isBin := n.(*ast.BinaryExpr); isBin && (be.Op == token.LAND || be.Op == token.LOR) {
-			lc.checkAllocsInNode(be.X, held, locked, capped)
-			rhsHeld := cloneAcquireMap(held)
-			rhsLocked := cloneAcquireMap(locked)
-			rhsCapped := cloneBoolMap(capped)
-			lc.checkAllocsInNode(be.Y, rhsHeld, rhsLocked, rhsCapped)
-			mergedHeld, mergedLocked, mergedCapped, _ := mergeBranchStates([]branchState{
-				{held: held, locked: locked, capped: capped},
-				{held: rhsHeld, locked: rhsLocked, capped: rhsCapped},
-			})
-			replaceAcquireMap(held, mergedHeld)
-			replaceAcquireMap(locked, mergedLocked)
-			replaceBoolMap(capped, mergedCapped)
-			return false
-		}
-		ce, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		// Immediately invoked closure runs synchronously with caller's active locks
-		// and caps for captured unshadowed bindings; evaluate arguments first per Go
-		// order, then propagate released/acquired resources and cap changes back.
-		if fl, isLit := unwrapParens(ce.Fun).(*ast.FuncLit); isLit {
-			for _, arg := range ce.Args {
-				lc.checkAllocsInNode(arg, held, locked, capped)
-			}
-			lc.analyzeFuncLitWithState(fl, true, held, locked, capped)
-			return false
-		}
-		line := lc.span.fset.Position(ce.Pos()).Line
-		// make([]T, len[, cap])
-		if id, ok := ce.Fun.(*ast.Ident); ok && id.Name == "make" && len(ce.Args) >= 2 {
-			if _, isSlice := ce.Args[0].(*ast.ArrayType); isSlice {
-				for _, szArg := range ce.Args[1:] {
-					if origin, tainted := lc.exprTaintOrigin(szArg, capped); tainted {
-						lc.emit(StaticDiagnostic{
-							Path:     lc.span.relPath,
-							Line:     line,
-							Severity: "high",
-							Category: "security",
-							Rule:     "unbounded-alloc-from-input",
-							Title:    "Unbounded slice allocation from input size",
-							Message:  fmt.Sprintf("make(..., %s) allocates directly from uncapped %s without a preceding upper-bound check (e.g. if n > max || min(n, max)).", formatExprCompact(szArg), origin),
-						})
-						break
-					}
+	line := lc.span.fset.Position(ce.Pos()).Line
+	// make([]T, len[, cap])
+	if id, ok := ce.Fun.(*ast.Ident); ok && id.Name == "make" && len(ce.Args) >= 2 {
+		if _, isSlice := ce.Args[0].(*ast.ArrayType); isSlice {
+			for _, szArg := range ce.Args[1:] {
+				if origin, tainted := lc.exprTaintOrigin(szArg, capped); tainted {
+					lc.emit(StaticDiagnostic{
+						Path:     lc.span.relPath,
+						Line:     line,
+						Severity: "high",
+						Category: "security",
+						Rule:     "unbounded-alloc-from-input",
+						Title:    "Unbounded slice allocation from input size",
+						Message:  fmt.Sprintf("make(..., %s) allocates directly from uncapped %s without a preceding upper-bound check (e.g. if n > max || min(n, max)).", formatExprCompact(szArg), origin),
+					})
+					break
 				}
 			}
-			return true
 		}
-		// bytes.NewBuffer(buf) where size is tainted (usually a make call already handled)
-		// or buf.Grow(n) where n is an uncapped tainted parameter/wire value.
-		if sel, ok := ce.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Grow" && len(ce.Args) == 1 {
-			if origin, tainted := lc.exprTaintOrigin(ce.Args[0], capped); tainted {
-				lc.emit(StaticDiagnostic{
-					Path:     lc.span.relPath,
-					Line:     line,
-					Severity: "high",
-					Category: "security",
-					Rule:     "unbounded-alloc-from-input",
-					Title:    "Unbounded buffer Grow from input size",
-					Message:  fmt.Sprintf("%s.Grow(%s) allocates directly from uncapped %s without a preceding upper-bound check.", formatExprCompact(sel.X), formatExprCompact(ce.Args[0]), origin),
-				})
-			}
+		return
+	}
+	// bytes.NewBuffer(buf) where size is tainted (usually a make call already handled)
+	// or buf.Grow(n) where n is an uncapped tainted parameter/wire value.
+	if sel, ok := ce.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Grow" && len(ce.Args) == 1 {
+		if origin, tainted := lc.exprTaintOrigin(ce.Args[0], capped); tainted {
+			lc.emit(StaticDiagnostic{
+				Path:     lc.span.relPath,
+				Line:     line,
+				Severity: "high",
+				Category: "security",
+				Rule:     "unbounded-alloc-from-input",
+				Title:    "Unbounded buffer Grow from input size",
+				Message:  fmt.Sprintf("%s.Grow(%s) allocates directly from uncapped %s without a preceding upper-bound check.", formatExprCompact(sel.X), formatExprCompact(ce.Args[0]), origin),
+			})
 		}
-		return true
-	})
+	}
 }
 
 // applyPositiveCapGuards records variables bounded inside an `if` body whose

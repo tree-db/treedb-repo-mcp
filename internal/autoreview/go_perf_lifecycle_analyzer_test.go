@@ -4491,3 +4491,226 @@ func ReturnShortCircuitCloseStillLeaks(ok bool) bool {
 		expectRule("ReturnShortCircuitCloseStillLeaks", "", "resource-leak-early-return", 1)
 	})
 }
+
+func TestGoPerfLifecycleAnalyzer_CodexRound14Findings(t *testing.T) {
+	runFixture := func(t *testing.T, rel, src string) (
+		diagsInFunc func(funcName, nextFuncName string) []StaticDiagnostic,
+		expectRule func(funcName, nextFuncName, rule string, wantCount int),
+		expectNone func(funcName, nextFuncName string),
+		lineOf func(substr string) int,
+	) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(src), 0o600); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		spans := collectChangedFuncSpans(dir, []string{rel}, nil, true)
+		diags := analyzeGoResourceLifecycle(spans, nil)
+
+		lineOf = func(substr string) int {
+			t.Helper()
+			for i, ln := range strings.Split(src, "\n") {
+				if strings.Contains(ln, substr) {
+					return i + 1
+				}
+			}
+			t.Fatalf("substring %q not found in fixture", substr)
+			return 0
+		}
+
+		diagsInFunc = func(funcName, nextFuncName string) []StaticDiagnostic {
+			start := lineOf("func " + funcName)
+			end := 1 << 30
+			if nextFuncName != "" {
+				end = lineOf("func " + nextFuncName)
+			}
+			var out []StaticDiagnostic
+			for _, d := range diags {
+				if d.Line >= start && d.Line < end {
+					out = append(out, d)
+				}
+			}
+			return out
+		}
+
+		expectRule = func(funcName, nextFuncName, rule string, wantCount int) {
+			t.Helper()
+			got := diagsInFunc(funcName, nextFuncName)
+			count := 0
+			for _, d := range got {
+				if d.Rule == rule {
+					count++
+				}
+			}
+			if count != wantCount || len(got) != wantCount {
+				t.Errorf("%s: want %d %q diagnostic(s) and 0 others, got: %+v", funcName, wantCount, rule, got)
+			}
+		}
+
+		expectNone = func(funcName, nextFuncName string) {
+			t.Helper()
+			if got := diagsInFunc(funcName, nextFuncName); len(got) != 0 {
+				t.Errorf("%s: expected 0 diagnostics, got: %+v", funcName, got)
+			}
+		}
+
+		return diagsInFunc, expectRule, expectNone, lineOf
+	}
+
+	t.Run("BlockingChecksInEvaluationOrder", func(t *testing.T) {
+		src := `package p
+
+import "sync"
+
+func consume(bool, int) {}
+
+func LockInEarlierArgBlocksLaterRecvWarns(mu *sync.Mutex, ch chan int) {
+	consume(func() bool { mu.Lock(); return true }(), <-ch)
+	mu.Unlock()
+}
+
+func UnlockInEarlierArgAllowsLaterRecvSafe(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	consume(func() bool { mu.Unlock(); return true }(), <-ch)
+}
+
+func RecvBeforeLockArgSafe(mu *sync.Mutex, ch chan int) {
+	consume(func() bool { _ = <-ch; return true }(), func() int { mu.Lock(); return 1 }())
+	mu.Unlock()
+}
+
+func BinaryNonShortCircuitLockThenRecvWarns(mu *sync.Mutex, ch chan int) int {
+	v := func() int { mu.Lock(); return 1 }() + <-ch
+	mu.Unlock()
+	return v
+}
+
+func BinaryNonShortCircuitUnlockThenRecvSafe(mu *sync.Mutex, ch chan int) int {
+	mu.Lock()
+	return func() int { mu.Unlock(); return 1 }() + <-ch
+}
+
+func ShortCircuitLockThenRecvWarns(mu *sync.Mutex, ch chan bool) bool {
+	ok := func() bool { mu.Lock(); return true }() && <-ch
+	mu.Unlock()
+	return ok
+}
+
+func ShortCircuitUnlockThenRecvSafe(mu *sync.Mutex, ch chan bool) bool {
+	mu.Lock()
+	return func() bool { mu.Unlock(); return true }() && <-ch
+}
+`
+		_, expectRule, expectNone, _ := runFixture(t, "round14_eval_order_blocking.go", src)
+		expectRule("LockInEarlierArgBlocksLaterRecvWarns", "UnlockInEarlierArgAllowsLaterRecvSafe", "blocking-op-while-locked", 1)
+		expectNone("UnlockInEarlierArgAllowsLaterRecvSafe", "RecvBeforeLockArgSafe")
+		expectNone("RecvBeforeLockArgSafe", "BinaryNonShortCircuitLockThenRecvWarns")
+		expectRule("BinaryNonShortCircuitLockThenRecvWarns", "BinaryNonShortCircuitUnlockThenRecvSafe", "blocking-op-while-locked", 1)
+		expectNone("BinaryNonShortCircuitUnlockThenRecvSafe", "ShortCircuitLockThenRecvWarns")
+		expectRule("ShortCircuitLockThenRecvWarns", "ShortCircuitUnlockThenRecvSafe", "blocking-op-while-locked", 1)
+		expectNone("ShortCircuitUnlockThenRecvSafe", "")
+	})
+
+	t.Run("DeferredClosurePreservesAcquisitionUntilExit", func(t *testing.T) {
+		src := `package p
+
+import "os"
+
+func DeferredClosureReassignedLeaksFirst() {
+	f, _ := os.Open("a")
+	defer func() { f.Close() }()
+	f, _ = os.Open("b")
+	defer f.Close()
+}
+
+func DeferredClosureNoReassignSafe() {
+	f, _ := os.Open("a")
+	defer func() { f.Close() }()
+}
+
+func DeferredClosureReassignedNoSecondDeferLeaksFirstOnly() {
+	f, _ := os.Open("a")
+	defer func() { f.Close() }()
+	f, _ = os.Open("b")
+}
+
+func ValueDeferReassignedLeaksSecondOnly() {
+	f, _ := os.Open("a")
+	defer f.Close()
+	f, _ = os.Open("b")
+}
+
+func DeferredClosureEarlyReturnSafe() error {
+	f, err := os.Open("a")
+	if err != nil {
+		return err
+	}
+	defer func() { f.Close() }()
+	return nil
+}
+
+func ConditionalDeferredClosureStillLeaks(cond bool) {
+	f, _ := os.Open("a")
+	if cond {
+		defer func() { f.Close() }()
+	}
+}
+`
+		diagsInFunc, _, expectNone, lineOf := runFixture(t, "round14_deferred_closure.go", src)
+		expectLeakAt := func(funcName, nextFuncName string, wantLine int, wantSubstr string) {
+			t.Helper()
+			got := diagsInFunc(funcName, nextFuncName)
+			if len(got) != 1 || got[0].Rule != "resource-leak-early-return" || got[0].Line != wantLine || !strings.Contains(got[0].Message, wantSubstr) {
+				t.Errorf("%s: want 1 resource-leak-early-return at line %d containing %q, got: %+v", funcName, wantLine, wantSubstr, got)
+			}
+		}
+
+		fn1 := lineOf("func DeferredClosureReassignedLeaksFirst")
+		expectLeakAt("DeferredClosureReassignedLeaksFirst", "DeferredClosureNoReassignSafe", fn1+3, fmt.Sprintf("acquired at line %d on \"f\"", fn1+1))
+		expectNone("DeferredClosureNoReassignSafe", "DeferredClosureReassignedNoSecondDeferLeaksFirstOnly")
+		fn3 := lineOf("func DeferredClosureReassignedNoSecondDeferLeaksFirstOnly")
+		expectLeakAt("DeferredClosureReassignedNoSecondDeferLeaksFirstOnly", "ValueDeferReassignedLeaksSecondOnly", fn3+3, fmt.Sprintf("acquired at line %d on \"f\"", fn3+1))
+		fn4 := lineOf("func ValueDeferReassignedLeaksSecondOnly")
+		expectLeakAt("ValueDeferReassignedLeaksSecondOnly", "DeferredClosureEarlyReturnSafe", fn4+4, fmt.Sprintf("acquired at line %d on \"f\"", fn4+3))
+		expectNone("DeferredClosureEarlyReturnSafe", "ConditionalDeferredClosureStillLeaks")
+		fn6 := lineOf("func ConditionalDeferredClosureStillLeaks")
+		expectLeakAt("ConditionalDeferredClosureStillLeaks", "", fn6+5, fmt.Sprintf("acquired at line %d on \"f\"", fn6+1))
+	})
+
+	t.Run("NestedReleaseInExprStmt", func(t *testing.T) {
+		src := `package p
+
+import (
+	"log"
+	"os"
+)
+
+func ExprStmtNestedCloseSafe() {
+	f, _ := os.Open("x")
+	log.Print(f.Close())
+}
+
+func ExprStmtParenCloseSafe() {
+	f, _ := os.Open("x")
+	(f.Close())
+}
+
+func ExprStmtDeferredClosureNestedCloseSafe() {
+	f, _ := os.Open("x")
+	defer func() {
+		log.Print(f.Close())
+	}()
+}
+
+func ExprStmtClosureWrappingCloseStillLeaks() {
+	f, _ := os.Open("x")
+	log.Print(func() error { return f.Close() })
+}
+`
+		_, expectRule, expectNone, _ := runFixture(t, "round14_expr_stmt_release.go", src)
+		expectNone("ExprStmtNestedCloseSafe", "ExprStmtParenCloseSafe")
+		expectNone("ExprStmtParenCloseSafe", "ExprStmtDeferredClosureNestedCloseSafe")
+		expectNone("ExprStmtDeferredClosureNestedCloseSafe", "ExprStmtClosureWrappingCloseStillLeaks")
+		expectRule("ExprStmtClosureWrappingCloseStillLeaks", "", "resource-leak-early-return", 1)
+	})
+}
