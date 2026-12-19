@@ -339,3 +339,100 @@ func TestAutoReviewConfig_ValidationFailClosed(t *testing.T) {
 		t.Fatalf("expected error for unknown JSON key in auto_review")
 	}
 }
+
+func TestAutoReviewConfig_StaticAnalysisValidation(t *testing.T) {
+	var def AutoReviewConfig
+	if def.StaticAnalysisEnabled {
+		t.Fatalf("StaticAnalysisEnabled default = true, want false")
+	}
+	if def.Configured() {
+		t.Fatalf("zero AutoReviewConfig.Configured() = true, want false")
+	}
+	if d, err := def.EffectiveStaticAnalysisTimeout(); err != nil || d != DefaultAutoReviewStaticAnalysisTimeout {
+		t.Fatalf("EffectiveStaticAnalysisTimeout() = %v, %v; want %v, nil", d, err, DefaultAutoReviewStaticAnalysisTimeout)
+	}
+	if err := def.Validate(); err != nil {
+		t.Fatalf("Validate(default) unexpected error: %v", err)
+	}
+
+	enabledOnly := AutoReviewConfig{StaticAnalysisEnabled: true}
+	if !enabledOnly.Configured() {
+		t.Fatalf("Configured() = false when StaticAnalysisEnabled=true, want true")
+	}
+	timeoutOnly := AutoReviewConfig{StaticAnalysisTimeout: "45s"}
+	if !timeoutOnly.Configured() {
+		t.Fatalf("Configured() = false when StaticAnalysisTimeout set, want true")
+	}
+	if d, err := timeoutOnly.EffectiveStaticAnalysisTimeout(); err != nil || d != 45*time.Second {
+		t.Fatalf("EffectiveStaticAnalysisTimeout() = %v, %v; want 45s, nil", d, err)
+	}
+
+	// TOML and JSON round-trip.
+	tomlSrc := `
+[auto_review]
+enabled = true
+allowlist = ["github.com/tree-db/*"]
+static_analysis_enabled = true
+static_analysis_timeout = "45s"
+`
+	reg, err := ParseRegistryTOML(tomlSrc)
+	if err != nil {
+		t.Fatalf("ParseRegistryTOML: %v", err)
+	}
+	if reg.AutoReview == nil || !reg.AutoReview.StaticAnalysisEnabled || reg.AutoReview.StaticAnalysisTimeout != "45s" {
+		t.Fatalf("unexpected parsed AutoReview: %#v", reg.AutoReview)
+	}
+	if err := reg.AutoReview.Validate(); err != nil {
+		t.Fatalf("Validate() unexpected error: %v", err)
+	}
+
+	formatted := FormatRegistryTOML(reg)
+	reparsed, err := ParseRegistryTOML(formatted)
+	if err != nil {
+		t.Fatalf("re-parse TOML: %v", err)
+	}
+	if !reflect.DeepEqual(reparsed.AutoReview, reg.AutoReview) {
+		t.Fatalf("TOML round-trip mismatch:\n got: %#v\nwant: %#v", reparsed.AutoReview, reg.AutoReview)
+	}
+
+	jsonPath := filepath.Join(t.TempDir(), "repos.json")
+	if err := SaveRegistry(jsonPath, reg); err != nil {
+		t.Fatalf("SaveRegistry JSON: %v", err)
+	}
+	loadedJSON, err := LoadRegistry(jsonPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry JSON: %v", err)
+	}
+	if !reflect.DeepEqual(loadedJSON.AutoReview, reg.AutoReview) {
+		t.Fatalf("JSON round-trip mismatch:\n got: %#v\nwant: %#v", loadedJSON.AutoReview, reg.AutoReview)
+	}
+
+	// Invalid values fail closed.
+	invalidCases := []struct {
+		name string
+		cfg  AutoReviewConfig
+	}{
+		{name: "bad syntax", cfg: AutoReviewConfig{StaticAnalysisTimeout: "soon"}},
+		{name: "zero timeout", cfg: AutoReviewConfig{StaticAnalysisTimeout: "0s"}},
+		{name: "negative timeout", cfg: AutoReviewConfig{StaticAnalysisTimeout: "-10s"}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cfg.Validate(); err == nil {
+				t.Fatalf("Validate(%+v) succeeded, want error", tc.cfg)
+			}
+		})
+	}
+	if _, err := ParseRegistryTOML("[auto_review]\nstatic_analysis_enabled = \"yes\"\n"); err == nil {
+		t.Fatalf("expected error for non-bool static_analysis_enabled in TOML")
+	}
+	if _, err := ParseRegistryTOML("[auto_review]\nstatic_analysis_timeout = 123\n"); err == nil {
+		t.Fatalf("expected error for non-string static_analysis_timeout in TOML")
+	}
+	if err := decodeRegistryConfigJSON([]byte(`{"auto_review":{"static_analysis_enabled":"yes"}}`), &reg); err == nil {
+		t.Fatalf("expected error for non-bool static_analysis_enabled in JSON")
+	}
+	if err := decodeRegistryConfigJSON([]byte(`{"auto_review":{"static_analysis_timeout":123}}`), &reg); err == nil {
+		t.Fatalf("expected error for non-string static_analysis_timeout in JSON")
+	}
+}
