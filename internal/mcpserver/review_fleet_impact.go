@@ -3,7 +3,11 @@ package mcpserver
 import (
 	"context"
 	"errors"
+	"go/parser"
+	"go/token"
+	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -179,9 +183,16 @@ func computeFleetImpact(
 	selfNorm := strings.TrimSpace(selfRepo)
 	siblings := make([]RepoTarget, 0, len(targets))
 	seenRepos := make(map[string]struct{}, len(targets))
-	for _, t := range targets {
+	var selfTarget *RepoTarget
+	for i := range targets {
+		t := targets[i]
 		name := strings.TrimSpace(t.Name)
-		if name == "" || strings.EqualFold(name, selfNorm) {
+		if name == "" {
+			continue
+		}
+		if strings.EqualFold(name, selfNorm) {
+			cp := t
+			selfTarget = &cp
 			continue
 		}
 		low := strings.ToLower(name)
@@ -198,6 +209,20 @@ func computeFleetImpact(
 
 	qCtx, cancel := context.WithTimeout(ctx, fleetImpactTimeout)
 	defer cancel()
+
+	pkgNameCache := make(map[string]string, len(symbols))
+	if selfTarget != nil && selfTarget.Engine != nil && selfTarget.Engine.Store() != nil {
+		repoDir := strings.TrimSpace(selfTarget.Engine.Store().Config().RepoDir)
+		if repoDir != "" {
+			for _, sym := range symbols {
+				relDir := path.Dir(strings.TrimPrefix(strings.ReplaceAll(sym.path, "\\", "/"), "./"))
+				if _, ok := pkgNameCache[relDir]; ok {
+					continue
+				}
+				pkgNameCache[relDir] = readGoPackageClauseName(filepath.Join(repoDir, filepath.FromSlash(relDir)))
+			}
+		}
+	}
 
 	type siblingResult struct {
 		idx       int
@@ -254,7 +279,8 @@ func computeFleetImpact(
 						break
 					}
 					for _, edge := range resp.Callers {
-						if !fleetEdgeMatchesProvider(edge.CalleeQualifiedName, selfNorm, sym) {
+						relDir := path.Dir(strings.TrimPrefix(strings.ReplaceAll(sym.path, "\\", "/"), "./"))
+						if !fleetEdgeMatchesProvider(edge.CalleeQualifiedName, selfNorm, pkgNameCache[relDir], sym) {
 							continue
 						}
 						caller := edge.CallerName
@@ -377,7 +403,30 @@ func computeFleetImpact(
 	}
 }
 
-func fleetEdgeMatchesProvider(calleeQual, selfRepo string, sym fleetTargetSymbol) bool {
+func readGoPackageClauseName(absDir string) string {
+	entries, err := os.ReadDir(absDir)
+	if err != nil {
+		return ""
+	}
+	fset := token.NewFileSet()
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		if f, pErr := parser.ParseFile(fset, filepath.Join(absDir, name), nil, parser.PackageClauseOnly); pErr == nil && f != nil && f.Name != nil {
+			if pkg := strings.TrimSpace(f.Name.Name); pkg != "" && pkg != "main" {
+				return pkg
+			}
+		}
+	}
+	return ""
+}
+
+func fleetEdgeMatchesProvider(calleeQual, selfRepo, declaredPkg string, sym fleetTargetSymbol) bool {
 	q := strings.TrimSpace(calleeQual)
 	if q == "" {
 		return false
@@ -395,6 +444,9 @@ func fleetEdgeMatchesProvider(calleeQual, selfRepo string, sym fleetTargetSymbol
 	if prefix == "" {
 		return false
 	}
+	if declaredPkg != "" && strings.EqualFold(prefix, declaredPkg) {
+		return true
+	}
 	if dir := path.Base(path.Dir(strings.TrimPrefix(sym.path, "./"))); dir != "" && dir != "." && dir != "/" {
 		if strings.EqualFold(prefix, dir) {
 			return true
@@ -402,6 +454,9 @@ func fleetEdgeMatchesProvider(calleeQual, selfRepo string, sym fleetTargetSymbol
 	}
 	if repoBase := path.Base(strings.TrimSpace(selfRepo)); repoBase != "" && repoBase != "." && repoBase != "/" {
 		if strings.EqualFold(prefix, repoBase) {
+			return true
+		}
+		if stripped := strings.TrimPrefix(repoBase, "go-"); stripped != repoBase && stripped != "" && strings.EqualFold(prefix, stripped) {
 			return true
 		}
 	}
