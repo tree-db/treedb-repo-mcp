@@ -891,6 +891,54 @@ func TestComputeGoPackageGraphDiff_RenamedFileIncludesSourcePackage(t *testing.T
 	}
 }
 
+func TestComputeGoPackageGraphDiff_ModuleRenameHasNoSpuriousEdgeDiff(t *testing.T) {
+	tmp := t.TempDir()
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustGit := func(args ...string) string {
+		t.Helper()
+		out, err := runGitCommand(context.Background(), workDir, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(workDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustGit("init", "-b", "main")
+	mustGit("config", "user.email", "test@example.com")
+	mustGit("config", "user.name", "Test")
+
+	writeFile("go.mod", "module example.com/old\n\ngo 1.25\n")
+	writeFile("internal/store/store.go", "package store\n\nfunc Open() int { return 1 }\n")
+	writeFile("internal/a/a.go", "package a\n\nimport \"example.com/old/internal/store\"\n\nfunc Run() int { return store.Open() }\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "base module example.com/old")
+	baseSHA := mustGit("rev-parse", "HEAD")
+
+	writeFile("go.mod", "module example.com/new\n\ngo 1.25\n")
+	writeFile("internal/a/a.go", "package a\n\nimport \"example.com/new/internal/store\"\n\nfunc Run() int { return store.Open() }\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "rename module to example.com/new")
+	headSHA := mustGit("rev-parse", "HEAD")
+
+	diff := computeGoPackageGraphDiff(context.Background(), workDir, baseSHA, headSHA, nil)
+	if diff != nil {
+		t.Fatalf("expected nil PackageGraphDiff when only Go module path was renamed, got: %+v", diff)
+	}
+}
+
 type passthroughTestDefender struct{}
 
 func (passthroughTestDefender) Defend(_ context.Context, req Pass3DefendRequest) (Pass3DefendResult, error) {

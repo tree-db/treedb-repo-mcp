@@ -377,12 +377,16 @@ func computeGoPackageGraphDiff(
 		return nil
 	}
 
-	modPath := readGoModulePathAtCommit(ctx, repoDir, headSHA)
-	if modPath == "" {
-		modPath = readGoModulePathAtCommit(ctx, repoDir, baseSHA)
-	}
-	if modPath == "" {
+	baseModPath := readGoModulePathAtCommit(ctx, repoDir, baseSHA)
+	headModPath := readGoModulePathAtCommit(ctx, repoDir, headSHA)
+	if baseModPath == "" && headModPath == "" {
 		return nil
+	}
+	if baseModPath == "" {
+		baseModPath = headModPath
+	}
+	if headModPath == "" {
+		headModPath = baseModPath
 	}
 
 	changedPkgs := make([]string, 0, len(pkgSet))
@@ -391,8 +395,8 @@ func computeGoPackageGraphDiff(
 	}
 	sort.Strings(changedPkgs)
 
-	baseEdges, basePartial := collectPackageImportEdgesAtCommit(ctx, repoDir, baseSHA, modPath, changedPkgs)
-	headEdges, headPartial := collectPackageImportEdgesAtCommit(ctx, repoDir, headSHA, modPath, changedPkgs)
+	baseEdges, basePartial := collectPackageImportEdgesAtCommit(ctx, repoDir, baseSHA, baseModPath, changedPkgs)
+	headEdges, headPartial := collectPackageImportEdgesAtCommit(ctx, repoDir, headSHA, headModPath, changedPkgs)
 	if basePartial || headPartial {
 		return &PackageGraphDiff{Truncated: true}
 	}
