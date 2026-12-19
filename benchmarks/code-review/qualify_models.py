@@ -422,8 +422,11 @@ def score_qualification_trials(
         match_modes: set[str] = set()
 
         clean_total = 0
+        clean_failed = 0
         clean_fp_prs = 0
         clean_skipped = 0
+        saw_layer_telemetry = False
+        saw_claim_telemetry = False
         draft_fps_total = 0
         kept_fps_total = 0
         draft_tps_total = 0
@@ -461,15 +464,24 @@ def score_qualification_trials(
                 is_valid = bool(p1.get("valid_json", tr.get("ok", False)))
                 layers = p1.get("change_layers")
                 if isinstance(layers, list):
+                    saw_layer_telemetry = True
                     layer_scores.append(1.0 if len(layers) >= 1 else 0.0)
+                else:
+                    layer_scores.append(0.0)
                 c_total = p1.get("claims_total")
                 c_cov = p1.get("claims_covered")
                 if isinstance(c_total, (int, float)) and c_total > 0 and isinstance(c_cov, (int, float)):
+                    saw_claim_telemetry = True
                     claim_scores.append(max(0.0, min(1.0, float(c_cov) / float(c_total))))
                 elif isinstance(p1.get("claim_ledger"), list):
+                    saw_claim_telemetry = True
                     claim_scores.append(1.0 if len(p1["claim_ledger"]) >= 1 else 0.0)
+                else:
+                    claim_scores.append(0.0)
             else:
                 is_valid = bool(tr.get("ok", False))
+                layer_scores.append(0.0)
+                claim_scores.append(0.0)
             if is_valid:
                 valid_json_hits += 1
 
@@ -480,10 +492,13 @@ def score_qualification_trials(
                 pass2_tokens_list.append(tok)
 
             if is_clean:
-                clean_total += 1
-                total_clean_prs += 1
-                if findings:
-                    clean_fp_prs += 1
+                if bool(tr.get("ok", False)):
+                    clean_total += 1
+                    total_clean_prs += 1
+                    if findings:
+                        clean_fp_prs += 1
+                else:
+                    clean_failed += 1
             else:
                 explicit = tr.get("matched_golden_indices")
                 if explicit is None and p2 is not None:
@@ -524,7 +539,7 @@ def score_qualification_trials(
 
             p3 = tr.get("pass3") if isinstance(tr.get("pass3"), dict) else None
             if p3 is not None:
-                if is_clean and (p3.get("defender_skipped") is True or p3.get("draft_findings") == 0):
+                if is_clean and bool(tr.get("ok", False)) and (p3.get("defender_skipped") is True or p3.get("draft_findings") == 0):
                     clean_skipped += 1
                     total_clean_skipped += 1
                 if isinstance(p3.get("false_positive_drafts"), (int, float)) and isinstance(
@@ -551,14 +566,15 @@ def score_qualification_trials(
                         "task_id": tid,
                         "arm": str(tr.get("arm") or ""),
                         "is_clean": True,
+                        "ok": bool(tr.get("ok", False)),
                         "findings_count": len(findings),
                         "defender_skipped": bool(p3 and p3.get("defender_skipped")),
                     }
                 )
 
         valid_json_rate = valid_json_hits / n_trials if n_trials else 0.0
-        layer_coverage = (sum(layer_scores) / len(layer_scores)) if layer_scores else None
-        claim_coverage = (sum(claim_scores) / len(claim_scores)) if claim_scores else None
+        layer_coverage = (sum(layer_scores) / n_trials) if (n_trials and saw_layer_telemetry) else None
+        claim_coverage = (sum(claim_scores) / n_trials) if (n_trials and saw_claim_telemetry) else None
         mean_tokens = (sum(tokens_list) / n_trials) if n_trials else 0.0
         p50_wall = _percentile(walls, 50)
         p95_wall = _percentile(walls, 95)
@@ -637,6 +653,7 @@ def score_qualification_trials(
                     "clean_pr_fp_rate": round(clean_fp_rate, 4) if clean_fp_rate is not None else None,
                     "clean_pr_fp_count": clean_fp_prs,
                     "clean_pr_total": clean_total,
+                    "clean_pr_failed_count": clean_failed,
                     "clean_pr_zero_cost_skip_rate": round(clean_skip_rate, 4) if clean_skip_rate is not None else None,
                     "tp_preservation_rate": round(tp_pres_rate, 4) if tp_pres_rate is not None else None,
                     "notes": p3_notes,
