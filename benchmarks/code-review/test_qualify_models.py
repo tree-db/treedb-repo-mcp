@@ -333,7 +333,20 @@ class TestQualifyManifestAndArms(unittest.TestCase):
                 self.assertFalse(t_bad["pass1"]["valid_json"])
 
             # Verify runner-produced pass telemetry flows straight into qualify_models scorecard.
-            clean_task = {**task, "task_id": "clean_1", "is_clean": True, "golden_comments": []}
+            # Supply independent manifest expectations for Pass 1 coverage (4k9).
+            clean_task = {
+                **task,
+                "task_id": "clean_1",
+                "is_clean": True,
+                "golden_comments": [],
+                "expected_layers_total": 2,
+                "expected_claims_total": 1,
+            }
+            bug_task_expected = {
+                **task,
+                "expected_layers_total": 2,
+                "expected_claims_total": 1,
+            }
             clean_trial = {
                 **t6,
                 "task": clean_task,
@@ -345,7 +358,10 @@ class TestQualifyManifestAndArms(unittest.TestCase):
                     "defender_skipped": True,
                 },
             }
-            report = qm.score_qualification_trials([t6, clean_trial])
+            report = qm.score_qualification_trials(
+                [t6, clean_trial],
+                manifest={"manifest_name": "synth_expected", "tasks": [bug_task_expected, clean_task]},
+            )
             row = report["scorecard"][0]
             self.assertEqual(row["pass1"]["status"], "QUALIFIED")
             self.assertAlmostEqual(row["pass1"]["layer_coverage"], 1.0)
@@ -800,6 +816,8 @@ class TestQualifyModelsScorecard(unittest.TestCase):
                     "pr_number": 462,
                     "is_clean": False,
                     "qual_bucket": "hard_multifile",
+                    "expected_layers_total": 3,
+                    "expected_claims_total": 2,
                     "golden_comments": [
                         {
                             "comment": "Preserve pendingTextBackfill across rollover in collections/native_domain_rollover.go",
@@ -839,6 +857,8 @@ class TestQualifyModelsScorecard(unittest.TestCase):
                     "is_clean": True,
                     "changed_lines": 259,
                     "qual_bucket": "clean_control",
+                    "expected_layers_total": 2,
+                    "expected_claims_total": 1,
                     "golden_comments": [],
                 },
             ],
@@ -1150,11 +1170,13 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         }
 
         # Layers present, claim telemetry omitted -> claim_coverage is None -> BORDERLINE, not QUALIFIED.
+        only_layers_manifest = copy.deepcopy(manifest)
+        only_layers_manifest["tasks"][0]["expected_layers_total"] = 1
         only_layers = {
             **base,
             "pass1": {"valid_json": True, "change_layers": ["layer_a"], "layers_total": 1, "layers_covered": 1},
         }
-        rep_layers = qm.score_qualification_trials([only_layers], manifest=manifest)
+        rep_layers = qm.score_qualification_trials([only_layers], manifest=only_layers_manifest)
         p1_layers = rep_layers["scorecard"][0]["pass1"]
         self.assertEqual(p1_layers["layer_coverage"], 1.0)
         self.assertIsNone(p1_layers["claim_coverage"])
@@ -1162,11 +1184,13 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         self.assertIn("missing pass1 claim telemetry", p1_layers["notes"])
 
         # Claims present, layer telemetry omitted -> layer_coverage is None -> BORDERLINE, not QUALIFIED.
+        only_claims_manifest = copy.deepcopy(manifest)
+        only_claims_manifest["tasks"][0]["expected_claims_total"] = 1
         only_claims = {
             **base,
             "pass1": {"valid_json": True, "claim_ledger": ["claim_a"], "claims_total": 1, "claims_covered": 1},
         }
-        rep_claims = qm.score_qualification_trials([only_claims], manifest=manifest)
+        rep_claims = qm.score_qualification_trials([only_claims], manifest=only_claims_manifest)
         p1_claims = rep_claims["scorecard"][0]["pass1"]
         self.assertIsNone(p1_claims["layer_coverage"])
         self.assertEqual(p1_claims["claim_coverage"], 1.0)
@@ -1202,6 +1226,8 @@ class TestQualifyModelsScorecard(unittest.TestCase):
 
     def test_missing_pass1_telemetry_reduces_coverage_and_failed_clean_controls_excluded(self) -> None:
         manifest = self._build_manifest_for_scoring()
+        manifest["tasks"][0]["expected_layers_total"] = 1
+        manifest["tasks"][0]["expected_claims_total"] = 1
         trials = [
             {
                 "task": manifest["tasks"][0],
@@ -1494,8 +1520,12 @@ class TestQualifyModelsScorecard(unittest.TestCase):
 
     def test_pass1_empty_or_bare_lists_cannot_fabricate_coverage(self) -> None:
         manifest = self._build_manifest_for_scoring()
+        manifest_no_exp = copy.deepcopy(manifest)
+        for t in manifest_no_exp["tasks"]:
+            t.pop("expected_layers_total", None)
+            t.pop("expected_claims_total", None)
         base = {
-            "task": manifest["tasks"][0],
+            "task": manifest_no_exp["tasks"][0],
             "arm": "arm6_layered_ci_complement",
             "model": "model-p1-cov",
             "reasoning_effort": "medium",
@@ -1510,24 +1540,27 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         # Empty-string entries without denominators cannot produce coverage or QUALIFIED.
         empty_rep = qm.score_qualification_trials(
             [{**base, "pass1": {"valid_json": True, "change_layers": [""], "claim_ledger": [""]}}],
-            manifest=manifest,
+            manifest=manifest_no_exp,
         )
         p1_empty = empty_rep["scorecard"][0]["pass1"]
         self.assertIsNone(p1_empty["layer_coverage"])
         self.assertIsNone(p1_empty["claim_coverage"])
         self.assertNotEqual(p1_empty["status"], qm.STATUS_QUALIFIED)
 
-        # Bare non-empty lists without layers_total/claims_total (or manifest counts) yield None.
+        # Bare non-empty lists without manifest expectations yield None.
         bare_rep = qm.score_qualification_trials(
             [{**base, "pass1": {"valid_json": True, "change_layers": ["layer_a"], "claim_ledger": ["claim_a"]}}],
-            manifest=manifest,
+            manifest=manifest_no_exp,
         )
         p1_bare = bare_rep["scorecard"][0]["pass1"]
         self.assertIsNone(p1_bare["layer_coverage"])
         self.assertIsNone(p1_bare["claim_coverage"])
         self.assertNotEqual(p1_bare["status"], qm.STATUS_QUALIFIED)
 
-        # Empty-content entries with self-reported counts are clamped to 0.0 valid entries.
+        # Empty-content entries with manifest expectations are clamped to 0.0 valid entries.
+        spoof_manifest = copy.deepcopy(manifest)
+        spoof_manifest["tasks"][0]["expected_layers_total"] = 1
+        spoof_manifest["tasks"][0]["expected_claims_total"] = 1
         spoofed_rep = qm.score_qualification_trials(
             [
                 {
@@ -1543,7 +1576,7 @@ class TestQualifyModelsScorecard(unittest.TestCase):
                     },
                 }
             ],
-            manifest=manifest,
+            manifest=spoof_manifest,
         )
         p1_spoofed = spoofed_rep["scorecard"][0]["pass1"]
         self.assertEqual(p1_spoofed["layer_coverage"], 0.0)
@@ -1551,8 +1584,9 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         self.assertEqual(p1_spoofed["status"], qm.STATUS_NOT_QUALIFIED)
 
         # Task manifest expected layers override smaller self-reported totals.
-        manifest_with_expected = copy.deepcopy(manifest)
+        manifest_with_expected = copy.deepcopy(manifest_no_exp)
         manifest_with_expected["tasks"][0]["expected_layers"] = ["rollover", "readview", "tests", "docs"]
+        manifest_with_expected["tasks"][0]["expected_claims_total"] = 2
         partial_rep = qm.score_qualification_trials(
             [
                 {
@@ -1711,12 +1745,30 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         self.assertEqual(rep_explicit["per_task"][0]["matched_count"], 0)
         self.assertEqual(rep_explicit["per_task"][0]["match_mode"], "failed_trial")
 
-        # Flipping ok=True on the exact same findings credits 100% recall and QUALIFIED.
-        rep_ok = qm.score_qualification_trials([{**failed_trial, "ok": True, "error": ""}], manifest=manifest)
+        # Flipping ok=True on the exact same findings against a 1-task manifest credits 100% recall and QUALIFIED.
+        single_task_manifest = {**manifest, "count": 1, "tasks": [task_462]}
+        rep_ok = qm.score_qualification_trials(
+            [{**failed_trial, "ok": True, "error": ""}], manifest=single_task_manifest
+        )
         p2_ok = rep_ok["scorecard"][0]["pass2"]
         self.assertEqual(p2_ok["cross_file_recall"], 1.0)
         self.assertEqual(p2_ok["missing_test_recall"], 1.0)
         self.assertEqual(p2_ok["status"], qm.STATUS_QUALIFIED)
+
+        # Scoring the same single-task success against the full 8-task manifest marks it incomplete (4lF)
+        # and caps status at BORDERLINE rather than QUALIFIED.
+        rep_partial = qm.score_qualification_trials(
+            [{**failed_trial, "ok": True, "error": ""}], manifest=manifest
+        )
+        row_partial = rep_partial["scorecard"][0]
+        self.assertFalse(row_partial["complete"])
+        self.assertEqual(row_partial["observed_tasks"], 1)
+        self.assertEqual(row_partial["expected_tasks"], 8)
+        self.assertEqual(len(row_partial["missing_task_ids"]), 7)
+        self.assertEqual(row_partial["pass2"]["cross_file_recall"], 1.0)
+        self.assertEqual(row_partial["pass2"]["status"], qm.STATUS_BORDERLINE)
+        self.assertTrue(any("incomplete checkpoint" in n for n in row_partial["pass2"]["notes"]))
+        self.assertIn("incomplete 1/8", qm.render_markdown_report(rep_partial))
 
     def test_defender_count_validation_rejects_malformed_and_contradictory_telemetry(self) -> None:
         self.assertTrue(qm._is_valid_nonneg_int(0))
@@ -1909,6 +1961,414 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         self.assertIn("qual_hard__treedb__462", out)
         self.assertIn("arm6_layered_ci_complement", out)
         self.assertIn("Budget Ceiling", out)
+
+    def test_coderabbit_review_regressions(self) -> None:
+        # 4k9: Self-reported 1/1 without manifest expectations cannot qualify Pass 1.
+        manifest_no_exp = json.loads(
+            (pc.DEFAULT_MANIFESTS_DIR / "qualify_n8.json").read_text(encoding="utf-8")
+        )
+        task_462 = next(t for t in manifest_no_exp["tasks"] if t["task_id"] == "qual_hard__treedb__462")
+        self_reported = {
+            "task": task_462,
+            "arm": "arm6_layered_ci_complement",
+            "model": "model-self-11",
+            "reasoning_effort": "medium",
+            "ok": True,
+            "wall_seconds": 5.0,
+            "total_tokens": 5000,
+            "findings": [],
+            "pass1": {
+                "valid_json": True,
+                "change_layers": ["rollover"],
+                "layers_total": 1,
+                "layers_covered": 1,
+                "claim_ledger": ["claim"],
+                "claims_total": 1,
+                "claims_covered": 1,
+            },
+            # 4lA: model-produced pass2.matched_golden_indices must be ignored by scorer.
+            "pass2": {"matched_golden_indices": [0, 1, 2]},
+        }
+        rep_4k9_4la = qm.score_qualification_trials(
+            [self_reported], manifest={**manifest_no_exp, "count": 1, "tasks": [task_462]}
+        )
+        row = rep_4k9_4la["scorecard"][0]
+        self.assertIsNone(row["pass1"]["layer_coverage"])
+        self.assertIsNone(row["pass1"]["claim_coverage"])
+        self.assertEqual(row["pass1"]["status"], qm.STATUS_BORDERLINE)
+        self.assertEqual(row["pass2"]["cross_file_recall"], 0.0)
+        self.assertEqual(row["pass2"]["missing_test_recall"], 0.0)
+        self.assertNotEqual(row["pass2"]["status"], qm.STATUS_QUALIFIED)
+
+        # 4lC: _is_valid_defender_skip requires explicit True, draft_findings=0, findings=[], zero kept/disproved.
+        self.assertTrue(
+            qm._is_valid_defender_skip(
+                {"defender_skipped": True, "draft_findings": 0, "kept_findings": 0, "disproved_findings": 0},
+                findings_count=0,
+            )
+        )
+        for p3_bad, fc in (
+            ({"defender_skipped": True, "draft_findings": 0}, 1),
+            ({"draft_findings": 0, "kept_findings": 0}, 0),
+            ({"defender_skipped": True}, 0),
+            ({"defender_skipped": True, "draft_findings": 0, "kept_findings": 1}, 0),
+            ({"defender_skipped": True, "draft_findings": 0, "disproved_findings": 1}, 0),
+            ({"defender_skipped": True, "draft_findings": 0, "true_positive_kept": 1}, 0),
+            ({"defender_skipped": True, "draft_findings": 0, "false_positive_kept": 1}, 0),
+        ):
+            self.assertFalse(qm._is_valid_defender_skip(p3_bad, findings_count=fc), f"expected reject: {p3_bad} fc={fc}")
+
+        # 4lA & 4lP: run_single_trial strips pass2.matched_golden_indices and survives write_atif_trajectory failure.
+        class FakeDaemon:
+            def __init__(self, *args, **kwargs):
+                self.url = "http://127.0.0.1:0/mcp"
+
+            def start(self, server_profile: str = "") -> None:
+                pass
+
+            def assert_review_v2_capabilities(self) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory(prefix="cr_regressions_") as td:
+            td_path = Path(td)
+            repos_dir = td_path / "repos"
+            (repos_dir / task_462["task_id"]).mkdir(parents=True)
+            traj_file = td_path / "not_a_dir"
+            traj_file.write_text("blocker", encoding="utf-8")
+            raw_reply = json.dumps(
+                {
+                    "summary": "ok",
+                    "findings": [],
+                    "pass1": {"change_layers": ["rollover"], "claim_ledger": ["c1"]},
+                    "pass2": {"matched_golden_indices": [0, 1, 2], "tokens": 1200},
+                    "pass3": {"draft_findings": 0, "kept_findings": 0, "defender_skipped": True},
+                }
+            )
+            fake_res = {
+                "ok": True,
+                "error": "",
+                "raw_text": raw_reply,
+                "wall_seconds": 1.2,
+                "total_tokens": 3400,
+                "input_tokens": 3000,
+                "output_tokens": 400,
+                "token_usage_known": True,
+                "cost_usage_known": False,
+                "num_turns": 1,
+                "cost_usd": 0.0,
+                "tool_calls": [],
+                "mcp_tool_calls": 0,
+                "local_tool_calls": 0,
+            }
+            with (
+                mock.patch.object(rre, "create_cutoff_repo"),
+                mock.patch.object(rre, "get_bounded_diff", return_value="diff --git a/x b/x"),
+                mock.patch.object(rre, "LocalReviewMCPDaemon", FakeDaemon),
+                mock.patch.object(rre, "run_backend_cli", return_value=fake_res),
+                mock.patch.object(
+                    rre.jg,
+                    "verify_citations_at_commit",
+                    return_value={"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0},
+                ),
+                mock.patch("sys.stderr", new=io.StringIO()) as err_buf,
+            ):
+                tr = rre.run_single_trial(
+                    task=task_462,
+                    arm="arm6_layered_ci_complement",
+                    backend="codex",
+                    model="gpt-6.2-medium",
+                    repos_dir=repos_dir,
+                    treedb_bin="treedb-repo-mcp",
+                    traj_dir=traj_file,
+                    timeout_s=30,
+                )
+            self.assertNotIn("matched_golden_indices", tr["pass2"])
+            self.assertEqual(tr["total_tokens"], 3400)
+            self.assertEqual(tr["atif_path"], "")
+            self.assertIn("atif_error", tr)
+            self.assertIn("WARNING:", err_buf.getvalue())
+
+        # 4lI: nonzero exit with {"usage":"unavailable"} returns ok=False, usage_unknown=True without crashing.
+        class ExitProc:
+            returncode = 1
+            pid = 9999
+
+            def __init__(self, stdout: str, stderr: str):
+                self._stdout = stdout
+                self._stderr = stderr
+
+            def communicate(self, timeout=None):
+                return (self._stdout, self._stderr)
+
+        for be, bad_stdout in (
+            ("agy", json.dumps({"event": "result", "result": {"status": "ERROR", "usage": "unavailable"}})),
+            ("claude", json.dumps({"type": "result", "is_error": True, "usage": "unavailable"})),
+            ("codex", json.dumps({"type": "turn.completed", "usage": "unavailable"})),
+        ):
+            with mock.patch.object(rre.subprocess, "Popen", return_value=ExitProc(bad_stdout, "boom")):
+                res_bad = rre.run_backend_cli(
+                    backend=be, model="m", arm="arm0_diff_only", workdir=Path("."), prompt="hi"
+                )
+            self.assertFalse(res_bad["ok"], f"backend={be}")
+            self.assertTrue(res_bad.get("usage_unknown"), f"backend={be}")
+
+        # 4lN: Codex ok=True missing turn.completed marks usage_unknown=True.
+        codex_no_usage = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "item.completed",
+                        "item": {"type": "agent_message", "text": '{"summary":"ok","findings":[]}'},
+                    }
+                )
+            ]
+        )
+        parsed_codex = rre._parse_codex_output(codex_no_usage, wall=1.0)
+        self.assertTrue(parsed_codex["ok"])
+        self.assertTrue(parsed_codex["usage_unknown"])
+        self.assertFalse(parsed_codex["token_usage_known"])
+
+        # 4lN: Claude ok=True with positive USD but zero tokens stops under --max-total-tokens > 0.
+        claude_usd_only = rre._parse_claude_output(
+            json.dumps(
+                {
+                    "type": "result",
+                    "is_error": False,
+                    "result": '{"summary":"ok","findings":[]}',
+                    "total_cost_usd": 0.42,
+                    "usage": {},
+                }
+            ),
+            wall=1.0,
+        )
+        self.assertTrue(claude_usd_only["ok"])
+        self.assertFalse(claude_usd_only["token_usage_known"])
+        self.assertTrue(claude_usd_only["cost_usage_known"])
+
+        with tempfile.TemporaryDirectory(prefix="cr_tok_vs_usd_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=2)
+            out_path = td_path / "out.json"
+
+            def fake_usd_only(**kwargs):
+                return {
+                    "task": kwargs["task"],
+                    "arm": kwargs["arm"],
+                    "backend": kwargs["backend"],
+                    "model": kwargs["model"],
+                    "runner_bin": "",
+                    "reasoning_effort": "",
+                    "treedb_bin_fp": rre.treedb_bin_fingerprint(kwargs["treedb_bin"]),
+                    "ok": True,
+                    "error": "",
+                    "summary": "ok",
+                    "findings": [],
+                    "citation_check": {"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0},
+                    "wall_seconds": 1.0,
+                    "total_tokens": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cost_usd": 0.42,
+                    "token_usage_known": False,
+                    "cost_usage_known": True,
+                    "usage_unknown": False,
+                    "num_turns": 1,
+                }
+
+            with mock.patch.object(rre, "run_single_trial", side_effect=fake_usd_only), redirect_stdout(io.StringIO()):
+                rc = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--backend",
+                        "claude",
+                        "--model",
+                        "claude-sonnet-5-5",
+                        "--max-total-tokens",
+                        "100000",
+                        "--est-tokens-per-trial",
+                        "25000",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, rre.BUDGET_STOP_EXIT_CODE)
+            saved = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertIn("unknown_usage_stop", saved["budget_summary"]["budget_stop_reason"])
+            self.assertEqual(saved["budget_summary"]["reserved_tokens"], 25000)
+
+        # 4lJ: Resumed run keeps failed-attempt charges against budget without double-counting.
+        with tempfile.TemporaryDirectory(prefix="cr_resume_failed_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=2)
+            out_path = td_path / "out.json"
+            calls: list[str] = []
+
+            def fail_once(**kwargs):
+                calls.append(kwargs["task"]["task_id"])
+                return {
+                    "task": kwargs["task"],
+                    "arm": kwargs["arm"],
+                    "backend": kwargs["backend"],
+                    "model": kwargs["model"],
+                    "runner_bin": "",
+                    "reasoning_effort": "",
+                    "treedb_bin_fp": rre.treedb_bin_fingerprint(kwargs["treedb_bin"]),
+                    "ok": False,
+                    "error": "timeout",
+                    "usage_unknown": True,
+                    "summary": "",
+                    "findings": [],
+                    "citation_check": {"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0},
+                    "wall_seconds": 10.0,
+                    "total_tokens": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cost_usd": 0.0,
+                    "num_turns": 0,
+                }
+
+            # Run 1: fails task 0, charges 50,000, stops with exit 3.
+            with mock.patch.object(rre, "run_single_trial", side_effect=fail_once), redirect_stdout(io.StringIO()):
+                rc1 = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--model",
+                        "gpt-6.2-medium",
+                        "--max-total-tokens",
+                        "50000",
+                        "--est-tokens-per-trial",
+                        "50000",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc1, rre.BUDGET_STOP_EXIT_CODE)
+            self.assertEqual(len(calls), 1)
+
+            # Run 2: resume with same 50,000 cap must stop BEFORE relaunching task 0!
+            calls.clear()
+            with mock.patch.object(rre, "run_single_trial", side_effect=fail_once), redirect_stdout(io.StringIO()):
+                rc2 = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--model",
+                        "gpt-6.2-medium",
+                        "--max-total-tokens",
+                        "50000",
+                        "--est-tokens-per-trial",
+                        "50000",
+                        "--resume",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc2, rre.BUDGET_STOP_EXIT_CODE)
+            self.assertEqual(calls, [])
+            saved2 = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved2["budget_summary"]["cached_tokens"], 50000)
+            self.assertEqual(saved2["budget_summary"]["total_tokens"], 50000)
+
+            # Run 3: resume with higher cap retries task 0, succeeds with 10,000, preserves 50,000 prior charge.
+            def succeed(**kwargs):
+                calls.append(kwargs["task"]["task_id"])
+                return {
+                    "task": kwargs["task"],
+                    "arm": kwargs["arm"],
+                    "backend": kwargs["backend"],
+                    "model": kwargs["model"],
+                    "runner_bin": "",
+                    "reasoning_effort": "",
+                    "treedb_bin_fp": rre.treedb_bin_fingerprint(kwargs["treedb_bin"]),
+                    "ok": True,
+                    "error": "",
+                    "summary": "ok",
+                    "findings": [],
+                    "citation_check": {"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0},
+                    "wall_seconds": 2.0,
+                    "total_tokens": 10000,
+                    "input_tokens": 8000,
+                    "output_tokens": 2000,
+                    "cost_usd": 0.0,
+                    "num_turns": 2,
+                }
+
+            with mock.patch.object(rre, "run_single_trial", side_effect=succeed), redirect_stdout(io.StringIO()):
+                rc3 = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--model",
+                        "gpt-6.2-medium",
+                        "--max-total-tokens",
+                        "200000",
+                        "--resume",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc3, 0)
+            self.assertEqual(len(calls), 2)
+            saved3 = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved3["budget_summary"]["cached_tokens"], 50000)
+            self.assertEqual(saved3["budget_summary"]["spent_tokens"], 20000)
+            self.assertEqual(saved3["budget_summary"]["total_tokens"], 70000)
+            self.assertEqual(len(saved3["prior_budget_charges"]), 1)
+
+            # Run 4: resuming again reuses both ok trials and keeps total at 70,000 (no double-counting).
+            calls.clear()
+            with mock.patch.object(rre, "run_single_trial", side_effect=succeed), redirect_stdout(io.StringIO()):
+                rc4 = rre.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--arms",
+                        "arm6_layered_ci_complement",
+                        "--model",
+                        "gpt-6.2-medium",
+                        "--max-total-tokens",
+                        "200000",
+                        "--resume",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc4, 0)
+            self.assertEqual(calls, [])
+            saved4 = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved4["budget_summary"]["cached_tokens"], 70000)
+            self.assertEqual(saved4["budget_summary"]["total_tokens"], 70000)
+
+        # 4lV: dry-run output and budget stop reason clearly document stop-before-next-trial semantics.
+        self.assertIn(
+            "stop-before-next-trial thresholds",
+            rre._format_dry_run_plan(
+                manifest_path="m.json",
+                arms=["arm6_layered_ci_complement"],
+                tasks=[],
+                work_items=[],
+                cached_count=0,
+                model="gpt-6.2-medium",
+                reasoning_effort="medium",
+                max_prs=8,
+                max_total_tokens=10000,
+                max_cost_usd=1.0,
+                est_tokens_per_trial=0,
+            ),
+        )
 
 
 if __name__ == "__main__":

@@ -142,13 +142,13 @@ In addition to `arm0..arm5` (unchanged), `run_review_eval.py` supports:
 - **`arm6_layered_ci_complement`**: `--profile=review` + `review_context` + Pass 1/2/3 layered review playbook with conceptual test audit (`MISSING_TEST_PREDICTED_FAIL`) and strict zero test execution.
 - **`arm7_with_go_vet`**: `arm6_layered_ci_complement` plus opt-in read-only `go vet ./...` / `StaticAnalyzer` diagnostics (still zero test execution).
 
-### Hard Quota Guardrails (`run_review_eval.py`)
+### Quota Guardrails (`run_review_eval.py`)
 
 - `--max-prs <N>`: hard PR cap (automatically defaults to `8` for `qualify*` manifests; pass an explicit value to override).
-- `--max-total-tokens <N>`: hard stop **before launching the next trial** once spent tokens reach `N` (clamps `--concurrency` to `1`, saves checkpoint, exits with code **`3`**).
-- `--max-cost-usd <USD>`: approximate cost estimator with fail-closed stop **before launching the next trial** (unknown models fall back to a conservative rate rather than `$0.00`; exits **`3`** on stop).
+- `--max-total-tokens <N>`: stop-before-next-trial token threshold once spent/reserved tokens reach `N` (clamps `--concurrency` to `1`, saves checkpoint, exits with code **`3`**). External CLI backends cannot enforce mid-flight token caps, so an already-launched trial may overshoot before the runner stops.
+- `--max-cost-usd <USD>`: approximate fail-closed stop-before-next-trial USD threshold (unknown models fall back to a conservative rate rather than `$0.00`; exits **`3`** on stop). External CLI backends cannot enforce mid-flight USD caps, so an already-launched trial may overshoot before the runner stops.
 - `--dry-run`: prints exact planned trials, resume skips, estimated token ceiling, and estimated USD ceiling without creating checkouts, starting daemons, or calling any LLM.
-- `--resume`: fingerprint-cached skipping keyed by `(arm, task, backend, model, runner_bin, reasoning_effort, treedb_bin_fp)`.
+- `--resume`: fingerprint-cached skipping keyed by `(arm, task, backend, model, runner_bin, reasoning_effort, treedb_bin_fp)`. Only `ok=True` results are reused; prior charged failed/timed-out attempts remain counted against resumed quota budgets.
 
 ### Workflow
 
@@ -174,7 +174,21 @@ python3 benchmarks/code-review/run_review_eval.py \
   --max-prs 8 --max-total-tokens 250000 --max-cost-usd 5.00 \
   --resume --dry-run --out /tmp/qualify_gpt62_med.json
 
-# 4. (Optional, paid) Drop --dry-run to execute within the quota cap, then score offline
+# 4. Prepare checkouts for qualify_n8.json (uses the same --repos-dir as the paid run)
+python3 benchmarks/code-review/prepare_corpus.py \
+  --prepare-repos \
+  --manifest benchmarks/code-review/manifests/qualify_n8.json \
+  --repos-dir /tmp/treedb_qualify_repos
+
+# 5. (Optional, paid) Drop --dry-run to execute within the stop-before-next-trial thresholds, then score offline
+python3 benchmarks/code-review/run_review_eval.py \
+  --manifest benchmarks/code-review/manifests/qualify_n8.json \
+  --repos-dir /tmp/treedb_qualify_repos \
+  --arms arm6_layered_ci_complement \
+  --backend codex --model gpt-6.2-medium --reasoning-effort medium \
+  --max-prs 8 --max-total-tokens 250000 --max-cost-usd 5.00 \
+  --resume --out /tmp/qualify_gpt62_med.json
+
 python3 benchmarks/code-review/qualify_models.py \
   --manifest benchmarks/code-review/manifests/qualify_n8.json \
   --input /tmp/qualify_gpt62_med.json \

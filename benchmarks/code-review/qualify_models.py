@@ -191,55 +191,52 @@ def _compute_pass1_coverage(
     *,
     entries_key: str,
     covered_key: str,
-    total_key: str,
     task_count_keys: tuple[str, ...],
     task_list_keys: tuple[str, ...],
 ) -> float | None:
-    """Compute bounded [0.0, 1.0] Pass 1 coverage against an explicit denominator.
+    """Compute bounded [0.0, 1.0] Pass 1 coverage against independent task expectations.
 
-    Never fabricates 1.0 from telemetry presence, bare lists, or empty entries.
+    Never uses self-reported `layers_total`/`claims_total` from the model reply as
+    its own denominator, and never fabricates 1.0 from telemetry presence or bare lists.
     """
     valid = _valid_entries(p1.get(entries_key))
-    raw_total = p1.get(total_key)
     raw_cov = p1.get(covered_key)
     task_total = _expected_task_count(task, count_keys=task_count_keys, list_keys=task_list_keys)
+    if task_total is None:
+        return None
 
-    if task_total is not None:
-        if _is_finite_number(raw_cov):
-            cov = min(float(raw_cov), float(len(valid))) if valid is not None else float(raw_cov)
-        elif valid is not None:
-            cov = float(len(valid))
-        else:
-            return None
-        return max(0.0, min(1.0, cov / task_total))
-
-    if _is_finite_number(raw_total) and float(raw_total) > 0 and _is_finite_number(raw_cov):
+    if _is_finite_number(raw_cov):
         cov = min(float(raw_cov), float(len(valid))) if valid is not None else float(raw_cov)
-        return max(0.0, min(1.0, cov / float(raw_total)))
+    elif valid is not None:
+        cov = float(len(valid))
+    else:
+        return None
+    return max(0.0, min(1.0, cov / task_total))
 
-    return None
 
-
-def _is_valid_defender_skip(p3: dict[str, Any] | None) -> bool:
-    """Credit a zero-cost Defender skip only when draft_findings is zero."""
+def _is_valid_defender_skip(p3: dict[str, Any] | None, *, findings_count: int = 0) -> bool:
+    """Credit a zero-cost Defender skip only when explicitly skipped with zero drafts and findings."""
     if not isinstance(p3, dict):
         return False
-    if p3.get("defender_skipped") is False:
+    if p3.get("defender_skipped") is not True:
+        return False
+    if findings_count != 0:
         return False
     drafts = p3.get("draft_findings")
-    if drafts is None:
-        no_drafts = True
-    else:
-        no_drafts = _is_finite_number(drafts) and float(drafts) == 0.0
-    if not no_drafts:
+    if not (_is_valid_nonneg_int(drafts) and int(drafts) == 0):
         return False
-    for key in ("false_positive_drafts", "true_positive_drafts"):
+    for key in (
+        "kept_findings",
+        "disproved_findings",
+        "false_positive_drafts",
+        "false_positive_kept",
+        "true_positive_drafts",
+        "true_positive_kept",
+    ):
         val = p3.get(key)
-        if val is not None and (not _is_finite_number(val) or float(val) != 0.0):
+        if val is not None and not (_is_valid_nonneg_int(val) and int(val) == 0):
             return False
-    return p3.get("defender_skipped") is True or (
-        _is_finite_number(drafts) and float(drafts) == 0.0
-    )
+    return True
 
 
 def _fmt_rate(val: float | None) -> str:
@@ -633,10 +630,13 @@ def score_qualification_trials(
         kept_tps_total = 0
         saw_p3_fp_counts = False
         saw_p3_tp_counts = False
+        observed_task_ids: set[str] = set()
 
         for tr in group:
             raw_task = tr.get("task") if isinstance(tr.get("task"), dict) else {}
             tid = str(raw_task.get("task_id") or tr.get("task_id") or "")
+            if tid:
+                observed_task_ids.add(tid)
             task = manifest_tasks.get(tid) or raw_task
             is_clean = bool(task.get("is_clean", False))
             golden_comments = list(task.get("golden_comments") or [])
@@ -668,8 +668,7 @@ def score_qualification_trials(
                     task,
                     entries_key="change_layers",
                     covered_key="layers_covered",
-                    total_key="layers_total",
-                    task_count_keys=("expected_layers_total", "expected_layer_count", "layers_total"),
+                    task_count_keys=("expected_layers_total", "expected_layer_count"),
                     task_list_keys=("expected_layers",),
                 )
                 if layer_cov is not None:
@@ -682,8 +681,7 @@ def score_qualification_trials(
                     task,
                     entries_key="claim_ledger",
                     covered_key="claims_covered",
-                    total_key="claims_total",
-                    task_count_keys=("expected_claims_total", "expected_claim_count", "claims_total"),
+                    task_count_keys=("expected_claims_total", "expected_claim_count"),
                     task_list_keys=("expected_claims",),
                 )
                 if claim_cov is not None:
@@ -718,9 +716,8 @@ def score_qualification_trials(
                     matched: set[int] = set()
                     mode = "failed_trial"
                 else:
+                    # Only accept evaluator-provided top-level adjudication, never model-produced pass2 telemetry.
                     explicit = tr.get("matched_golden_indices")
-                    if explicit is None and p2 is not None:
-                        explicit = p2.get("matched_golden_indices")
                     matched, mode = _match_goldens_for_trial(
                         golden_comments,
                         findings,
@@ -756,7 +753,9 @@ def score_qualification_trials(
                 )
 
             p3 = tr.get("pass3") if isinstance(tr.get("pass3"), dict) else None
-            is_defender_skip = bool(tr.get("ok", False)) and _is_valid_defender_skip(p3)
+            is_defender_skip = bool(tr.get("ok", False)) and _is_valid_defender_skip(
+                p3, findings_count=len(findings)
+            )
             if p3 is not None and bool(tr.get("ok", False)):
                 if is_clean and is_defender_skip:
                     clean_skipped += 1
@@ -836,11 +835,32 @@ def score_qualification_trials(
             thresholds=eff_thresholds["pass3"],
         )
 
+        expected_task_ids = sorted(manifest_tasks.keys())
+        missing_task_ids = [t for t in expected_task_ids if t not in observed_task_ids]
+        is_complete = len(missing_task_ids) == 0
+        if not is_complete:
+            incomplete_note = (
+                f"incomplete checkpoint: missing {len(missing_task_ids)}/{len(expected_task_ids)} manifest tasks"
+            )
+            if p1_status == STATUS_QUALIFIED:
+                p1_status = STATUS_BORDERLINE
+            if p2_status == STATUS_QUALIFIED:
+                p2_status = STATUS_BORDERLINE
+            if p3_status == STATUS_QUALIFIED:
+                p3_status = STATUS_BORDERLINE
+            p1_notes.append(incomplete_note)
+            p2_notes.append(incomplete_note)
+            p3_notes.append(incomplete_note)
+
         scorecard.append(
             {
                 "model": model,
                 "effort": effort,
                 "trials": n_trials,
+                "complete": is_complete,
+                "expected_tasks": len(expected_task_ids),
+                "observed_tasks": len(observed_task_ids),
+                "missing_task_ids": missing_task_ids,
                 "total_tokens": sum(tokens_list),
                 "estimated_cost_usd": round(group_cost, 4),
                 "pass1": {
@@ -926,8 +946,13 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"tp_keep={_fmt_rate(p3['tp_preservation_rate'])}, "
             f"skip={_fmt_rate(p3['clean_pr_zero_cost_skip_rate'])})"
         )
+        row_trials_cell = (
+            f"{row['trials']}"
+            if row.get("complete", True)
+            else f"{row['trials']} (incomplete {row.get('observed_tasks', 0)}/{row.get('expected_tasks', 0)})"
+        )
         lines.append(
-            f"| `{row['model']}` | `{row['effort']}` | {row['trials']} | "
+            f"| `{row['model']}` | `{row['effort']}` | {row_trials_cell} | "
             f"{p1_cell} | {p2_cell} | {p3_cell} | {row['total_tokens']:,} | "
             f"${row['estimated_cost_usd']:.4f} |"
         )
