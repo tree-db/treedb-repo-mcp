@@ -536,13 +536,17 @@ Commands:
 }
 
 func main() {
+	os.Exit(runCLI(os.Args[1:]))
+}
+
+func runCLI(args []string) int {
 	defer localembed.DefaultManager().Shutdown()
-	if len(os.Args) < 2 {
+	if len(args) == 0 {
 		usage()
-		os.Exit(2)
+		return 2
 	}
-	cmd := os.Args[1]
-	args := os.Args[2:]
+	cmd := args[0]
+	args = args[1:]
 
 	var err error
 	switch cmd {
@@ -598,22 +602,23 @@ func main() {
 		err = runKeyCommand(args)
 	case "version", "--version", "-v":
 		fmt.Printf("%s %s\n", mcpserver.ServerName, mcpserver.ServerVersion)
-		return
+		return 0
 	case "-h", "--help", "help":
 		usage()
-		return
+		return 0
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", cmd)
 		usage()
-		os.Exit(2)
+		return 2
 	}
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return
+			return 0
 		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func signalContext() (context.Context, context.CancelFunc) {
@@ -998,29 +1003,38 @@ func runDaemon(args []string) error {
 		_ = st.Close()
 		return err
 	}
-	defer d.Close()
-
-	waitBG := d.StartBackgroundSync(ctx)
-	var waitInit func()
-	srv := mcpserver.New(st, d)
-	if err := srv.SetProfile(profile); err != nil {
-		return err
-	}
-	waitSweeper := srv.StartComputeWaitlistSweeper(ctx, coord.ComputeWaitlistSweeperConfig{
-		Logf: log.Printf,
-	})
-	serveErr := d.ServeWithReady(ctx, srv, func() {
-		if !*skipInitialSync {
-			waitInit = d.StartInitialSync(ctx)
+	return serveAndCloseDaemon(d.Close, func() error {
+		waitBG := d.StartBackgroundSync(ctx)
+		var waitInit func()
+		srv := mcpserver.New(st, d)
+		if err := srv.SetProfile(profile); err != nil {
+			return err
 		}
+		waitSweeper := srv.StartComputeWaitlistSweeper(ctx, coord.ComputeWaitlistSweeperConfig{
+			Logf: log.Printf,
+		})
+		serveErr := d.ServeWithReady(ctx, srv, func() {
+			if !*skipInitialSync {
+				waitInit = d.StartInitialSync(ctx)
+			}
+		})
+		cancel()
+		if waitInit != nil {
+			waitInit()
+		}
+		waitSweeper()
+		waitBG()
+		return serveErr
 	})
-	cancel()
-	if waitInit != nil {
-		waitInit()
-	}
-	waitSweeper()
-	waitBG()
-	return serveErr
+}
+
+func serveAndCloseDaemon(closeDaemon func() error, serve func() error) (err error) {
+	defer func() {
+		if closeErr := closeDaemon(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close daemon: %w", closeErr))
+		}
+	}()
+	return serve()
 }
 
 func runMCP(args []string) error {

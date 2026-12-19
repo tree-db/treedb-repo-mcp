@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"os"
 	"path/filepath"
@@ -757,5 +758,47 @@ func TestRichDocCLIFlagsAndAutoStartPropagation(t *testing.T) {
 	}
 	if !slices.Contains(cf3.daemonAutoStartArgs(cfg3), "--index-rich-docs=true") {
 		t.Fatalf("expected --index-rich-docs=true in daemonAutoStartArgs: %v", cf3.daemonAutoStartArgs(cfg3))
+	}
+}
+
+func TestServeAndCloseDaemon(t *testing.T) {
+	serveErr := errors.New("listen failed")
+	closeErr := errors.New("store flush failed")
+	for _, tt := range []struct {
+		name     string
+		serveErr error
+		closeErr error
+	}{
+		{name: "clean"},
+		{name: "serve only", serveErr: serveErr},
+		{name: "close only", closeErr: closeErr},
+		{name: "serve and close", serveErr: serveErr, closeErr: closeErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			served := false
+			closeCalls := 0
+			got := serveAndCloseDaemon(func() error {
+				closeCalls++
+				if !served {
+					t.Error("closed before serving")
+				}
+				return tt.closeErr
+			}, func() error {
+				served = true
+				return tt.serveErr
+			})
+			if closeCalls != 1 {
+				t.Errorf("close called %d times, want 1", closeCalls)
+			}
+			if tt.closeErr == nil && got != tt.serveErr {
+				t.Errorf("returned %v, want original serve result %v", got, tt.serveErr)
+			}
+			if tt.serveErr != nil && !errors.Is(got, tt.serveErr) {
+				t.Errorf("returned %v, missing serve error %v", got, tt.serveErr)
+			}
+			if tt.closeErr != nil && !errors.Is(got, tt.closeErr) {
+				t.Errorf("returned %v, missing close error %v", got, tt.closeErr)
+			}
+		})
 	}
 }
