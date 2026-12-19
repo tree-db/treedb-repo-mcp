@@ -556,7 +556,7 @@ func isDetectedCheckCommand(cmd string) bool {
 	case "zig":
 		return len(args) >= 2 && args[0] == "build" && args[1] == "test"
 	case "bundle":
-		return len(args) >= 3 && args[0] == "exec" && args[1] == "rspec"
+		return len(args) >= 2 && args[0] == "exec" && args[1] == "rspec"
 	}
 	return false
 }
