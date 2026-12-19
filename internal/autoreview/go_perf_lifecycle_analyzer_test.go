@@ -820,3 +820,331 @@ func MinOneCappedParamSafe(n, limit int) []byte {
 		t.Errorf("expected 1 unbounded-alloc-from-input in MinReassignedToUncapped, got %d (all: %+v)", minReassignDiags, diags)
 	}
 }
+
+func TestGoPerfLifecycleAnalyzer_CodexPR620Round2Regressions(t *testing.T) {
+	src := `package sample
+
+import (
+	"os"
+	"sync"
+)
+
+// 1. PRRT_kwDOV7_xSs7GdZnb: require a proven bound on the opposite comparison operand.
+func GuardTwoTaintedEarlyReturn(n, m int) []byte {
+	if n > m {
+		return nil
+	}
+	return make([]byte, n)
+}
+
+func GuardTwoTaintedPositive(n, m int) []byte {
+	if n < m {
+		return make([]byte, n)
+	}
+	return nil
+}
+
+func GuardTwoTaintedFlipped(n, m int) []byte {
+	if m < n {
+		return nil
+	}
+	return make([]byte, n)
+}
+
+func GuardTwoTaintedElse(n, m int) []byte {
+	if n > m {
+		return nil
+	} else {
+		return make([]byte, n)
+	}
+}
+
+func GuardTaintedBoundCappedFirstSafe(n, m int) []byte {
+	if m > 1024 {
+		return nil
+	}
+	if n > m {
+		return nil
+	}
+	return make([]byte, n)
+}
+
+func GuardPositiveConstSafe(n int) []byte {
+	if n <= 1024 {
+		return make([]byte, n)
+	}
+	return nil
+}
+
+func GuardNegativeConstSafe(n int) []byte {
+	if 1024 < n {
+		return nil
+	}
+	return make([]byte, n)
+}
+
+// 2. PRRT_kwDOV7_xSs7GdZnd: invalidate established caps when assignments enlarge a size.
+func CapEnlargedMul(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	n = n * 1000000000
+	return make([]byte, n)
+}
+
+func CapEnlargedMulAssign(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	n *= 1000000000
+	return make([]byte, n)
+}
+
+func CapEnlargedAdd(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	n = n + 1000000000
+	return make([]byte, n)
+}
+
+func CapEnlargedShlAssign(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	n <<= 20
+	return make([]byte, n)
+}
+
+func CapEnlargedInBranch(n int, b bool) []byte {
+	if n > 1024 {
+		return nil
+	}
+	if b {
+		n = n * 1000000000
+	}
+	return make([]byte, n)
+}
+
+func CapReassignedConstSafe(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	n = 256
+	return make([]byte, n)
+}
+
+func CapNonEnlargingSubSafe(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	n = n - 1
+	return make([]byte, n)
+}
+
+func CapNonEnlargingDivSafe(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	n = n / 2
+	return make([]byte, n)
+}
+
+func CapNonEnlargingShrSafe(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	n = n >> 1
+	return make([]byte, n)
+}
+
+func CapNonEnlargingCompoundSafe(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	n -= 1
+	n /= 2
+	n >>= 1
+	return make([]byte, n)
+}
+
+func CapReassignedMinSafe(n int) []byte {
+	if n > 1024 {
+		return nil
+	}
+	n = min(n*1000000000, 512)
+	return make([]byte, n)
+}
+
+// 3. PRRT_kwDOV7_xSs7GdZng: propagate surviving resource states from select clauses.
+func SelectDefaultUnlockSafe(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	select {
+	default:
+		mu.Unlock()
+	}
+	ch <- 1
+}
+
+func SelectAllClausesUnlockSafe(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	select {
+	case <-ch:
+		mu.Unlock()
+	default:
+		mu.Unlock()
+	}
+	ch <- 1
+}
+
+func SelectPartialUnlockWarns(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	select {
+	case <-ch:
+		mu.Unlock()
+	default:
+	}
+	ch <- 1
+}
+
+func SelectAllClausesReturnSafe(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	select {
+	case <-ch:
+		mu.Unlock()
+		return
+	default:
+		mu.Unlock()
+		return
+	}
+}
+
+// 4. PRRT_kwDOV7_xSs7GdZnl: recognize ownership transfer through named return values.
+func NamedReturnOpenSafe() (f *os.File, err error) {
+	f, err = os.Open("x")
+	if err != nil {
+		return
+	}
+	return
+}
+
+func NamedReturnDifferentVarLeaks() (f *os.File, err error) {
+	g, err := os.Open("x")
+	if err != nil {
+		return
+	}
+	_ = g
+	return
+}
+
+func NamedReturnExplicitNilLeaks(bad bool) (f *os.File, err error) {
+	f, err = os.Open("x")
+	if err != nil {
+		return
+	}
+	if bad {
+		return nil, os.ErrInvalid
+	}
+	return
+}
+`
+	dir := t.TempDir()
+	full := filepath.Join(dir, "codex_r2.go")
+	if err := os.WriteFile(full, []byte(src), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	spans := collectChangedFuncSpans(dir, []string{"codex_r2.go"}, nil, true)
+	diags := analyzeGoResourceLifecycle(spans, nil)
+
+	lineOf := func(substr string) int {
+		t.Helper()
+		for i, ln := range strings.Split(src, "\n") {
+			if strings.Contains(ln, substr) {
+				return i + 1
+			}
+		}
+		t.Fatalf("substring %q not found in fixture", substr)
+		return 0
+	}
+
+	diagsInFunc := func(funcName, nextFuncName string) []StaticDiagnostic {
+		start := lineOf("func " + funcName)
+		end := 1 << 30
+		if nextFuncName != "" {
+			end = lineOf("func " + nextFuncName)
+		}
+		var out []StaticDiagnostic
+		for _, d := range diags {
+			if d.Line >= start && d.Line < end {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+
+	expectRule := func(funcName, nextFuncName, rule string, wantCount int) {
+		t.Helper()
+		got := diagsInFunc(funcName, nextFuncName)
+		count := 0
+		for _, d := range got {
+			if d.Rule == rule {
+				count++
+			}
+		}
+		if count != wantCount || len(got) != wantCount {
+			t.Errorf("%s: want %d %q diagnostic(s) and 0 others, got: %+v", funcName, wantCount, rule, got)
+		}
+	}
+
+	expectNone := func(funcName, nextFuncName string) {
+		t.Helper()
+		if got := diagsInFunc(funcName, nextFuncName); len(got) != 0 {
+			t.Errorf("%s: expected 0 diagnostics, got: %+v", funcName, got)
+		}
+	}
+
+	// 1. Comparison guard operand proof.
+	expectRule("GuardTwoTaintedEarlyReturn", "GuardTwoTaintedPositive", "unbounded-alloc-from-input", 1)
+	expectRule("GuardTwoTaintedPositive", "GuardTwoTaintedFlipped", "unbounded-alloc-from-input", 1)
+	expectRule("GuardTwoTaintedFlipped", "GuardTwoTaintedElse", "unbounded-alloc-from-input", 1)
+	expectRule("GuardTwoTaintedElse", "GuardTaintedBoundCappedFirstSafe", "unbounded-alloc-from-input", 1)
+	expectNone("GuardTaintedBoundCappedFirstSafe", "GuardPositiveConstSafe")
+	expectNone("GuardPositiveConstSafe", "GuardNegativeConstSafe")
+	expectNone("GuardNegativeConstSafe", "CapEnlargedMul")
+
+	// 2. Cap invalidation on enlarging assignments.
+	expectRule("CapEnlargedMul", "CapEnlargedMulAssign", "unbounded-alloc-from-input", 1)
+	expectRule("CapEnlargedMulAssign", "CapEnlargedAdd", "unbounded-alloc-from-input", 1)
+	expectRule("CapEnlargedAdd", "CapEnlargedShlAssign", "unbounded-alloc-from-input", 1)
+	expectRule("CapEnlargedShlAssign", "CapEnlargedInBranch", "unbounded-alloc-from-input", 1)
+	expectRule("CapEnlargedInBranch", "CapReassignedConstSafe", "unbounded-alloc-from-input", 1)
+	expectNone("CapReassignedConstSafe", "CapNonEnlargingSubSafe")
+	expectNone("CapNonEnlargingSubSafe", "CapNonEnlargingDivSafe")
+	expectNone("CapNonEnlargingDivSafe", "CapNonEnlargingShrSafe")
+	expectNone("CapNonEnlargingShrSafe", "CapNonEnlargingCompoundSafe")
+	expectNone("CapNonEnlargingCompoundSafe", "CapReassignedMinSafe")
+	expectNone("CapReassignedMinSafe", "SelectDefaultUnlockSafe")
+
+	// 3. Select clause state propagation.
+	expectNone("SelectDefaultUnlockSafe", "SelectAllClausesUnlockSafe")
+	expectNone("SelectAllClausesUnlockSafe", "SelectPartialUnlockWarns")
+	partialGot := diagsInFunc("SelectPartialUnlockWarns", "SelectAllClausesReturnSafe")
+	var foundPartialBlocking, foundPartialLeak bool
+	for _, d := range partialGot {
+		if d.Rule == "blocking-op-while-locked" {
+			foundPartialBlocking = true
+		}
+		if d.Rule == "resource-leak-early-return" {
+			foundPartialLeak = true
+		}
+	}
+	if !foundPartialBlocking || !foundPartialLeak {
+		t.Errorf("SelectPartialUnlockWarns: expected blocking+leak diagnostics, got: %+v", partialGot)
+	}
+	expectNone("SelectAllClausesReturnSafe", "NamedReturnOpenSafe")
+
+	// 4. Named return bare return ownership transfer.
+	expectNone("NamedReturnOpenSafe", "NamedReturnDifferentVarLeaks")
+	expectRule("NamedReturnDifferentVarLeaks", "NamedReturnExplicitNilLeaks", "resource-leak-early-return", 1)
+	expectRule("NamedReturnExplicitNilLeaks", "", "resource-leak-early-return", 1)
+}

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -766,6 +767,8 @@ type lifecycleChecker struct {
 
 	// Integer/wire parameters and simple local aliases for unbounded alloc checks.
 	taintedVars map[string]string // varName -> origin label
+	// Named return result identifiers for resolving bare `return` ownership transfers.
+	namedReturns map[string]bool
 }
 
 func analyzeGoResourceLifecycle(changedSpans []goFuncSpan, diffHunks map[string][]DiffHunk) []StaticDiagnostic {
@@ -775,10 +778,11 @@ func analyzeGoResourceLifecycle(changedSpans []goFuncSpan, diffHunks map[string]
 			continue
 		}
 		lc := &lifecycleChecker{
-			span:        sp,
-			diffHunks:   diffHunks,
-			reported:    make(map[string]struct{}),
-			taintedVars: collectTaintedSizeParams(sp.decl),
+			span:         sp,
+			diffHunks:    diffHunks,
+			reported:     make(map[string]struct{}),
+			taintedVars:  collectTaintedSizeParams(sp.decl),
+			namedReturns: collectNamedReturns(sp.decl),
 		}
 		initHeld := make(map[string]*resourceAcquire)
 		initLocked := make(map[string]*resourceAcquire)
@@ -907,6 +911,9 @@ func (lc *lifecycleChecker) walkBlock(
 				if acq.varName != "" && returnExprsTransferResource(s.Results, acq.varName) {
 					continue
 				}
+				if len(s.Results) == 0 && acq.varName != "" && lc.namedReturns[acq.varName] {
+					continue
+				}
 				lc.emitLeak(acq, stmtLine, "early return")
 			}
 			return curHeld, curLocked, curCapped, true
@@ -982,8 +989,8 @@ func (lc *lifecycleChecker) walkBlock(
 			if lastAssignAcq != nil && lastAssignAcq.errVarName != "" && isErrNotNilCond(s.Cond, lastAssignAcq.errVarName) {
 				delete(thenHeld, lastAssignAcq.key)
 			}
-			applyPositiveCapGuards(s.Cond, thenCapped)
-			applyNegativeCapGuards(s.Cond, curCapped, false)
+			lc.applyPositiveCapGuards(s.Cond, thenCapped)
+			lc.applyNegativeCapGuards(s.Cond, curCapped, false)
 
 			thenHeld, thenLocked, thenCapped, thenExits := lc.walkBlock(s.Body, thenHeld, thenLocked, thenCapped)
 
@@ -994,7 +1001,7 @@ func (lc *lifecycleChecker) walkBlock(
 				elseExits  bool
 			)
 			if s.Else != nil {
-				applyNegativeCapGuards(s.Cond, elseCapped, true)
+				lc.applyNegativeCapGuards(s.Cond, elseCapped, true)
 				if eb, ok := s.Else.(*ast.BlockStmt); ok {
 					elseHeld, elseLocked, elseCapped, elseExits = lc.walkBlock(eb, elseHeld, elseLocked, elseCapped)
 				} else {
@@ -1006,7 +1013,7 @@ func (lc *lifecycleChecker) walkBlock(
 			// Propagate early-return upper-bound guard into the continuation:
 			// `if n > max { return err }` guarantees `n` is capped afterwards.
 			if thenExits && s.Else == nil {
-				applyNegativeCapGuards(s.Cond, curCapped, true)
+				lc.applyNegativeCapGuards(s.Cond, curCapped, true)
 			}
 			// If a branch explicitly unlocked a lock on all surviving paths, reflect it.
 			if thenExits && elseExits {
@@ -1044,15 +1051,31 @@ func (lc *lifecycleChecker) walkBlock(
 		case *ast.SelectStmt:
 			hasDefault := selectHasDefault(s)
 			if s.Body != nil {
+				sawClause := false
+				var surviving []branchState
 				for _, clause := range s.Body.List {
 					cc, ok := clause.(*ast.CommClause)
 					if !ok {
 						continue
 					}
+					sawClause = true
 					if cc.Comm != nil && !hasDefault && len(curLocked) > 0 {
 						lc.checkSelectCommBlocking(cc.Comm, curLocked)
 					}
-					lc.walkBlock(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, curCapped)
+					cHeld, cLocked, cCapped, cExits := lc.walkBlock(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, curCapped)
+					if !cExits {
+						surviving = append(surviving, branchState{
+							held:   cHeld,
+							locked: cLocked,
+							capped: cCapped,
+						})
+					}
+				}
+				if sawClause {
+					if len(surviving) == 0 {
+						return curHeld, curLocked, curCapped, true
+					}
+					curHeld, curLocked, curCapped = mergeBranchStates(surviving)
 				}
 			}
 			lastAssignAcq = nil
@@ -1531,6 +1554,24 @@ func isErrNotNilCond(cond ast.Expr, errVar string) bool {
 
 // --- Unbounded Allocation Taint Checks ---
 
+func collectNamedReturns(fd *ast.FuncDecl) map[string]bool {
+	var named map[string]bool
+	if fd == nil || fd.Type == nil || fd.Type.Results == nil {
+		return nil
+	}
+	for _, field := range fd.Type.Results.List {
+		for _, name := range field.Names {
+			if name != nil && name.Name != "_" && name.Name != "" {
+				if named == nil {
+					named = make(map[string]bool)
+				}
+				named[name.Name] = true
+			}
+		}
+	}
+	return named
+}
+
 func collectTaintedSizeParams(fd *ast.FuncDecl) map[string]string {
 	tainted := make(map[string]string)
 	if fd == nil || fd.Type == nil || fd.Type.Params == nil {
@@ -1572,19 +1613,126 @@ func (lc *lifecycleChecker) recordAssignTaints(as *ast.AssignStmt, capped map[st
 			continue
 		}
 		rhs := as.Rhs[i]
+		// Compound assignments (e.g. n *= 1000000000, n += 100, n <<= 4) invalidate
+		// established caps unless the operation is provably non-enlarging.
+		if as.Tok != token.ASSIGN && as.Tok != token.DEFINE {
+			switch as.Tok {
+			case token.SUB_ASSIGN, token.QUO_ASSIGN:
+				if capped[id.Name] && isPosIntLit(rhs) {
+					continue
+				}
+			case token.SHR_ASSIGN:
+				if capped[id.Name] && isNonNegIntLit(rhs) {
+					continue
+				}
+			}
+			delete(capped, id.Name)
+			continue
+		}
 		// Clamping via min(x, cap) clears taint only when at least one operand is bounded.
 		if lc.isMinClampedExpr(rhs, capped) {
 			capped[id.Name] = true
 			continue
 		}
+		// Keep destination capped only when the RHS is a pure constant/literal,
+		// a capped/untainted value, or a provably non-enlarging expression.
+		if lc.isPreservedCappedExpr(rhs, capped) {
+			capped[id.Name] = true
+			continue
+		}
 		if origin, isTainted := lc.exprTaintOrigin(rhs, capped); isTainted {
 			lc.taintedVars[id.Name] = origin
-			// Direct reassignment of a variable to itself or uncapped expr clears cap.
-			if id.Name != formatExprCompact(rhs) {
-				delete(capped, id.Name)
+		}
+		delete(capped, id.Name)
+	}
+}
+
+func parseIntLit(expr ast.Expr) (int64, bool) {
+	expr = unwrapParens(expr)
+	switch v := expr.(type) {
+	case *ast.BasicLit:
+		if v.Kind != token.INT {
+			return 0, false
+		}
+		n, err := strconv.ParseInt(strings.ReplaceAll(v.Value, "_", ""), 0, 64)
+		if err != nil {
+			return 0, false
+		}
+		return n, true
+	case *ast.UnaryExpr:
+		if v.Op == token.SUB {
+			n, ok := parseIntLit(v.X)
+			if !ok {
+				return 0, false
 			}
+			return -n, true
+		}
+		if v.Op == token.ADD {
+			return parseIntLit(v.X)
 		}
 	}
+	return 0, false
+}
+
+func isPosIntLit(expr ast.Expr) bool {
+	n, ok := parseIntLit(expr)
+	return ok && n > 0
+}
+
+func isNonNegIntLit(expr ast.Expr) bool {
+	n, ok := parseIntLit(expr)
+	return ok && n >= 0
+}
+
+func isConstantIntExpr(expr ast.Expr) bool {
+	expr = unwrapParens(expr)
+	switch v := expr.(type) {
+	case *ast.BasicLit:
+		return v.Kind == token.INT
+	case *ast.UnaryExpr:
+		if v.Op == token.ADD || v.Op == token.SUB {
+			return isConstantIntExpr(v.X)
+		}
+	case *ast.BinaryExpr:
+		return isConstantIntExpr(v.X) && isConstantIntExpr(v.Y)
+	}
+	return false
+}
+
+func (lc *lifecycleChecker) isPreservedCappedExpr(expr ast.Expr, capped map[string]bool) bool {
+	if expr == nil {
+		return false
+	}
+	expr = unwrapParens(expr)
+	if isConstantIntExpr(expr) {
+		return true
+	}
+	switch v := expr.(type) {
+	case *ast.Ident:
+		if capped[v.Name] {
+			return true
+		}
+		_, tainted := lc.taintedVars[v.Name]
+		return !tainted
+	case *ast.CallExpr:
+		if fnID, ok := v.Fun.(*ast.Ident); ok && len(v.Args) == 1 {
+			if fnID.Name == "len" || fnID.Name == "cap" {
+				return true
+			}
+			if isIntegerSizeType(fnID) {
+				return lc.isPreservedCappedExpr(v.Args[0], capped)
+			}
+		}
+		return lc.isMinClampedExpr(v, capped)
+	case *ast.BinaryExpr:
+		switch v.Op {
+		case token.SUB, token.QUO:
+			return lc.isPreservedCappedExpr(v.X, capped) && isPosIntLit(v.Y)
+		case token.SHR:
+			return lc.isPreservedCappedExpr(v.X, capped) && isNonNegIntLit(v.Y)
+		}
+	}
+	return false
 }
 
 func (lc *lifecycleChecker) exprTaintOrigin(expr ast.Expr, capped map[string]bool) (string, bool) {
@@ -1635,6 +1783,10 @@ func (lc *lifecycleChecker) exprTaintOrigin(expr ast.Expr, capped map[string]boo
 				return o, true
 			}
 			if o, ok := lc.exprTaintOrigin(v.Y, capped); ok {
+				return o, true
+			}
+		case token.QUO, token.SHR:
+			if o, ok := lc.exprTaintOrigin(v.X, capped); ok {
 				return o, true
 			}
 		}
@@ -1710,18 +1862,20 @@ func (lc *lifecycleChecker) checkAllocsInNode(node ast.Node, capped map[string]b
 }
 
 // applyPositiveCapGuards records variables bounded inside an `if` body whose
-// condition contains `n < cap` / `n <= cap` (conjunction `&&`).
-func applyPositiveCapGuards(cond ast.Expr, capped map[string]bool) {
+// condition contains `n < cap` / `n <= cap` (conjunction `&&`), provided the
+// opposite operand has a proven bound (untainted or already capped).
+func (lc *lifecycleChecker) applyPositiveCapGuards(cond ast.Expr, capped map[string]bool) {
 	if cond == nil {
 		return
 	}
+	cond = unwrapParens(cond)
 	if be, ok := cond.(*ast.BinaryExpr); ok {
 		if be.Op == token.LAND {
-			applyPositiveCapGuards(be.X, capped)
-			applyPositiveCapGuards(be.Y, capped)
+			lc.applyPositiveCapGuards(be.X, capped)
+			lc.applyPositiveCapGuards(be.Y, capped)
 			return
 		}
-		if name, ok := matchUpperBoundIdent(be, false); ok {
+		if name, bound, ok := matchUpperBoundIdent(be, false); ok && lc.hasProvenBound(bound, capped) {
 			capped[name] = true
 		}
 	}
@@ -1729,48 +1883,60 @@ func applyPositiveCapGuards(cond ast.Expr, capped map[string]bool) {
 
 // applyNegativeCapGuards records variables bounded when a guard condition like
 // `n > cap` / `n >= cap` (disjunction `||`) exited/returned (or for the `else`
-// branch).
-func applyNegativeCapGuards(cond ast.Expr, capped map[string]bool, apply bool) {
+// branch), provided the opposite operand has a proven bound (untainted or already capped).
+func (lc *lifecycleChecker) applyNegativeCapGuards(cond ast.Expr, capped map[string]bool, apply bool) {
 	if cond == nil || !apply {
 		return
 	}
+	cond = unwrapParens(cond)
 	if be, ok := cond.(*ast.BinaryExpr); ok {
 		if be.Op == token.LOR {
-			applyNegativeCapGuards(be.X, capped, true)
-			applyNegativeCapGuards(be.Y, capped, true)
+			lc.applyNegativeCapGuards(be.X, capped, true)
+			lc.applyNegativeCapGuards(be.Y, capped, true)
 			return
 		}
-		if name, ok := matchUpperBoundIdent(be, true); ok {
+		if name, bound, ok := matchUpperBoundIdent(be, true); ok && lc.hasProvenBound(bound, capped) {
 			capped[name] = true
 		}
 	}
 }
 
-// matchUpperBoundIdent returns the identifier being upper-bounded by be.
+func (lc *lifecycleChecker) hasProvenBound(expr ast.Expr, capped map[string]bool) bool {
+	if expr == nil {
+		return false
+	}
+	_, tainted := lc.exprTaintOrigin(expr, capped)
+	return !tainted
+}
+
+// matchUpperBoundIdent returns the identifier being upper-bounded by be along
+// with its opposing bound expression.
 // When negated is false, matches `n < cap` / `n <= cap` / `cap > n` / `cap >= n`.
 // When negated is true, matches `n > cap` / `n >= cap` / `cap < n` / `cap <= n`.
-func matchUpperBoundIdent(be *ast.BinaryExpr, negated bool) (string, bool) {
+func matchUpperBoundIdent(be *ast.BinaryExpr, negated bool) (string, ast.Expr, bool) {
 	if be == nil {
-		return "", false
+		return "", nil, false
 	}
-	xID, xOK := be.X.(*ast.Ident)
-	yID, yOK := be.Y.(*ast.Ident)
+	x := unwrapParens(be.X)
+	y := unwrapParens(be.Y)
+	xID, xOK := x.(*ast.Ident)
+	yID, yOK := y.(*ast.Ident)
 	if !negated {
 		if xOK && (be.Op == token.LSS || be.Op == token.LEQ) && xID.Name != "nil" {
-			return xID.Name, true
+			return xID.Name, y, true
 		}
 		if yOK && (be.Op == token.GTR || be.Op == token.GEQ) && yID.Name != "nil" {
-			return yID.Name, true
+			return yID.Name, x, true
 		}
-		return "", false
+		return "", nil, false
 	}
 	if xOK && (be.Op == token.GTR || be.Op == token.GEQ) && xID.Name != "nil" {
-		return xID.Name, true
+		return xID.Name, y, true
 	}
 	if yOK && (be.Op == token.LSS || be.Op == token.LEQ) && yID.Name != "nil" {
-		return yID.Name, true
+		return yID.Name, x, true
 	}
-	return "", false
+	return "", nil, false
 }
 
 func formatExprCompact(expr ast.Expr) string {
