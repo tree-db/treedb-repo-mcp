@@ -598,3 +598,225 @@ func SafeSliceCopy(src []byte) []byte {
 		}
 	}
 }
+
+func TestGoPerfLifecycleAnalyzer_CodexPR620Regressions(t *testing.T) {
+	src := `package sample
+
+import (
+	"os"
+	"sync"
+)
+
+type Holder struct {
+	f *os.File
+}
+
+// 1. PRRT_kwDOV7_xSs7GdVX_: if/else newly acquired locks must merge into curLocked.
+func IfElseAcquireBlocking(b bool, mu *sync.Mutex, ch chan int) {
+	if b {
+		mu.Lock()
+	} else {
+		mu.Lock()
+	}
+	defer mu.Unlock()
+	ch <- 1
+}
+
+func IfElseUnlockBothSafe(b bool, mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	if b {
+		mu.Unlock()
+	} else {
+		mu.Unlock()
+	}
+	ch <- 1
+}
+
+// 2. PRRT_kwDOV7_xSs7GdVYB: switch must propagate merged surviving branch state.
+func SwitchUnlockAllWithDefaultSafe(b bool, mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	switch b {
+	case true:
+		mu.Unlock()
+	default:
+		mu.Unlock()
+	}
+	ch <- 1
+}
+
+func SwitchUnlockNoDefaultWarns(b bool, mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	switch b {
+	case true:
+		mu.Unlock()
+	case false:
+		mu.Unlock()
+	}
+	ch <- 1
+}
+
+// 3. PRRT_kwDOV7_xSs7GdVYC: returning derived data (f.Stat()) is not ownership transfer.
+func ReturnStatLeaks() (os.FileInfo, error) {
+	f, err := os.Open("x")
+	if err != nil {
+		return nil, err
+	}
+	return f.Stat()
+}
+
+func ReturnDirectFileSafe() (*os.File, error) {
+	f, err := os.Open("x")
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+func ReturnCompositeFileSafe() (*Holder, error) {
+	f, err := os.Open("x")
+	if err != nil {
+		return nil, err
+	}
+	return &Holder{f: f}, nil
+}
+
+func ReturnCloseSafe() error {
+	f, err := os.Open("x")
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// 4. PRRT_kwDOV7_xSs7GdVYE: min must have at least one bounded operand to clear taint.
+func MinTwoTaintedDirect(n, m int) []byte {
+	return make([]byte, min(n, m))
+}
+
+func MinTwoTaintedLocal(n, m int) []byte {
+	k := min(n, m)
+	return make([]byte, k)
+}
+
+func MinReassignedToUncapped(n, m int) []byte {
+	k := min(n, 1024)
+	k = min(n, m)
+	return make([]byte, k)
+}
+
+func MinOneBoundedDirectSafe(n int) []byte {
+	return make([]byte, min(n, 1024))
+}
+
+func MinOneBoundedLocalSafe(n int) []byte {
+	k := min(n, 1024)
+	return make([]byte, k)
+}
+
+func MinOneCappedParamSafe(n, limit int) []byte {
+	if limit > 4096 {
+		return nil
+	}
+	k := min(n, limit)
+	return make([]byte, k)
+}
+`
+	dir := t.TempDir()
+	full := filepath.Join(dir, "codex.go")
+	if err := os.WriteFile(full, []byte(src), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	spans := collectChangedFuncSpans(dir, []string{"codex.go"}, nil, true)
+	diags := analyzeGoResourceLifecycle(spans, nil)
+
+	hasDiag := func(line int, rule string) bool {
+		for _, d := range diags {
+			if d.Line == line && d.Rule == rule {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Verify exact expected diagnostics (by line number in src above).
+	lineOf := func(substr string) int {
+		t.Helper()
+		for i, ln := range strings.Split(src, "\n") {
+			if strings.Contains(ln, substr) {
+				return i + 1
+			}
+		}
+		t.Fatalf("substring %q not found in fixture", substr)
+		return 0
+	}
+
+	// 1. IfElseAcquireBlocking must report blocking-op-while-locked.
+	if !hasDiag(lineOf("ch <- 1")+0, "blocking-op-while-locked") {
+		t.Errorf("expected blocking-op-while-locked for IfElseAcquireBlocking, got: %+v", diags)
+	}
+	// IfElseUnlockBothSafe must emit 0 diagnostics.
+	for _, d := range diags {
+		if d.Line >= lineOf("func IfElseUnlockBothSafe") && d.Line <= lineOf("func SwitchUnlockAllWithDefaultSafe") {
+			t.Errorf("unexpected diag in IfElseUnlockBothSafe: %+v", d)
+		}
+	}
+
+	// 2. SwitchUnlockAllWithDefaultSafe must emit 0 diagnostics.
+	for _, d := range diags {
+		if d.Line >= lineOf("func SwitchUnlockAllWithDefaultSafe") && d.Line <= lineOf("func SwitchUnlockNoDefaultWarns") {
+			t.Errorf("unexpected diag in SwitchUnlockAllWithDefaultSafe: %+v", d)
+		}
+	}
+	// SwitchUnlockNoDefaultWarns must emit blocking-op-while-locked AND lock leak.
+	switchWarnStart := lineOf("func SwitchUnlockNoDefaultWarns")
+	switchWarnEnd := lineOf("func ReturnStatLeaks")
+	var foundSwitchBlocking, foundSwitchLeak bool
+	for _, d := range diags {
+		if d.Line >= switchWarnStart && d.Line < switchWarnEnd {
+			if d.Rule == "blocking-op-while-locked" {
+				foundSwitchBlocking = true
+			}
+			if d.Rule == "resource-leak-early-return" {
+				foundSwitchLeak = true
+			}
+		}
+	}
+	if !foundSwitchBlocking || !foundSwitchLeak {
+		t.Errorf("expected blocking+leak diags in SwitchUnlockNoDefaultWarns, got: %+v", diags)
+	}
+
+	// 3. ReturnStatLeaks must report resource-leak-early-return on `return f.Stat()`.
+	if !hasDiag(lineOf("return f.Stat()"), "resource-leak-early-return") {
+		t.Errorf("expected resource-leak-early-return for ReturnStatLeaks, got: %+v", diags)
+	}
+	for _, d := range diags {
+		if d.Line >= lineOf("func ReturnDirectFileSafe") && d.Line < lineOf("func MinTwoTaintedDirect") {
+			t.Errorf("unexpected diag in safe return functions: %+v", d)
+		}
+	}
+
+	// 4. Min* tainted cases must emit unbounded-alloc-from-input; bounded cases must not.
+	if !hasDiag(lineOf("return make([]byte, min(n, m))"), "unbounded-alloc-from-input") {
+		t.Errorf("expected unbounded-alloc-from-input for MinTwoTaintedDirect, got: %+v", diags)
+	}
+	var minLocalDiags, minReassignDiags int
+	for _, d := range diags {
+		if d.Rule != "unbounded-alloc-from-input" {
+			continue
+		}
+		switch {
+		case d.Line >= lineOf("func MinTwoTaintedLocal") && d.Line < lineOf("func MinReassignedToUncapped"):
+			minLocalDiags++
+		case d.Line >= lineOf("func MinReassignedToUncapped") && d.Line < lineOf("func MinOneBoundedDirectSafe"):
+			minReassignDiags++
+		case d.Line >= lineOf("func MinOneBoundedDirectSafe"):
+			t.Errorf("unexpected diag in bounded min function: %+v", d)
+		}
+	}
+	if minLocalDiags != 1 {
+		t.Errorf("expected 1 unbounded-alloc-from-input in MinTwoTaintedLocal, got %d (all: %+v)", minLocalDiags, diags)
+	}
+	if minReassignDiags != 1 {
+		t.Errorf("expected 1 unbounded-alloc-from-input in MinReassignedToUncapped, got %d (all: %+v)", minReassignDiags, diags)
+	}
+}

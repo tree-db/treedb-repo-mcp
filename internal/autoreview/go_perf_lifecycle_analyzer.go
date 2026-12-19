@@ -901,7 +901,10 @@ func (lc *lifecycleChecker) walkBlock(
 		case *ast.ReturnStmt:
 			lc.checkExprsInStmt(s, curLocked, curCapped)
 			for _, acq := range sortedAcquires(curHeld) {
-				if acq.varName != "" && returnExprsContainIdent(s.Results, acq.varName) {
+				if returnExprsReleaseAcquire(s.Results, acq) {
+					continue
+				}
+				if acq.varName != "" && returnExprsTransferResource(s.Results, acq.varName) {
 					continue
 				}
 				lc.emitLeak(acq, stmtLine, "early return")
@@ -1025,36 +1028,16 @@ func (lc *lifecycleChecker) walkBlock(
 					}
 				}
 			} else if s.Else != nil {
-				// Keep mutex locked / resource held if held in either surviving branch.
-				for k, v := range thenHeld {
-					curHeld[k] = v
-				}
-				for k, v := range elseHeld {
-					curHeld[k] = v
-				}
-				// Release only if released in BOTH surviving branches.
-				for k := range cloneAcquireMap(curHeld) {
-					_, inThen := thenHeld[k]
-					_, inElse := elseHeld[k]
-					if !inThen && !inElse {
-						delete(curHeld, k)
-					}
-				}
-				for k := range cloneAcquireMap(curLocked) {
-					_, inThen := thenLocked[k]
-					_, inElse := elseLocked[k]
-					if !inThen && !inElse {
-						delete(curLocked, k)
-					}
-				}
+				curHeld, curLocked, curCapped = mergeBranchStates([]branchState{
+					{held: thenHeld, locked: thenLocked, capped: thenCapped},
+					{held: elseHeld, locked: elseLocked, capped: elseCapped},
+				})
 			} else {
-				// No else branch: merge any resource acquired or locked in the non-exiting then path.
-				for k, v := range thenHeld {
-					curHeld[k] = v
-				}
-				for k, v := range thenLocked {
-					curLocked[k] = v
-				}
+				// No else branch: merge surviving then path with unchanged incoming state.
+				curHeld, curLocked, curCapped = mergeBranchStates([]branchState{
+					{held: thenHeld, locked: thenLocked, capped: thenCapped},
+					{held: curHeld, locked: curLocked, capped: curCapped},
+				})
 			}
 			lastAssignAcq = nil
 
@@ -1075,15 +1058,47 @@ func (lc *lifecycleChecker) walkBlock(
 			lastAssignAcq = nil
 
 		case *ast.SwitchStmt:
+			if s.Init != nil {
+				initBlock := &ast.BlockStmt{List: []ast.Stmt{s.Init}}
+				var initExits bool
+				curHeld, curLocked, curCapped, initExits = lc.walkBlock(initBlock, curHeld, curLocked, curCapped)
+				if initExits {
+					return curHeld, curLocked, curCapped, true
+				}
+			}
 			lc.checkExprsInStmt(s.Tag, curLocked, curCapped)
 			if s.Body != nil {
+				hasDefault := false
+				var surviving []branchState
 				for _, clause := range s.Body.List {
 					cc, ok := clause.(*ast.CaseClause)
 					if !ok {
 						continue
 					}
-					lc.walkBlock(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, curCapped)
+					if cc.List == nil {
+						hasDefault = true
+					}
+					cHeld, cLocked, cCapped, cExits := lc.walkBlock(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, curCapped)
+					if !cExits {
+						surviving = append(surviving, branchState{
+							held:   cHeld,
+							locked: cLocked,
+							capped: cCapped,
+						})
+					}
 				}
+				if !hasDefault {
+					// Without a default clause, the incoming state can bypass every case.
+					surviving = append(surviving, branchState{
+						held:   curHeld,
+						locked: curLocked,
+						capped: curCapped,
+					})
+				}
+				if len(surviving) == 0 {
+					return curHeld, curLocked, curCapped, true
+				}
+				curHeld, curLocked, curCapped = mergeBranchStates(surviving)
 			}
 			lastAssignAcq = nil
 
@@ -1401,18 +1416,98 @@ func collectReleaseCallsInBlock(block *ast.BlockStmt) []relCall {
 	return out
 }
 
-func returnExprsContainIdent(results []ast.Expr, name string) bool {
-	for _, expr := range results {
-		found := false
-		ast.Inspect(expr, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && id.Name == name {
-				found = true
-				return false
+type branchState struct {
+	held   map[string]*resourceAcquire
+	locked map[string]*resourceAcquire
+	capped map[string]bool
+}
+
+func mergeBranchStates(states []branchState) (map[string]*resourceAcquire, map[string]*resourceAcquire, map[string]bool) {
+	mergedHeld := make(map[string]*resourceAcquire)
+	mergedLocked := make(map[string]*resourceAcquire)
+	mergedCapped := make(map[string]bool)
+	if len(states) == 0 {
+		return mergedHeld, mergedLocked, mergedCapped
+	}
+	for _, st := range states {
+		for k, v := range st.held {
+			mergedHeld[k] = v
+		}
+		for k, v := range st.locked {
+			mergedLocked[k] = v
+		}
+	}
+	for k, v := range states[0].capped {
+		if !v {
+			continue
+		}
+		allCapped := true
+		for _, st := range states[1:] {
+			if !st.capped[k] {
+				allCapped = false
+				break
 			}
+		}
+		if allCapped {
+			mergedCapped[k] = true
+		}
+	}
+	return mergedHeld, mergedLocked, mergedCapped
+}
+
+func unwrapParens(expr ast.Expr) ast.Expr {
+	for {
+		pe, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			return expr
+		}
+		expr = pe.X
+	}
+}
+
+func returnExprsReleaseAcquire(results []ast.Expr, acq *resourceAcquire) bool {
+	if acq == nil {
+		return false
+	}
+	for _, expr := range results {
+		if key, kind, ok := matchReleaseCall(asCallExpr(unwrapParens(expr))); ok &&
+			key == acq.key && kind == acq.releaseKind {
 			return true
-		})
-		if found {
+		}
+	}
+	return false
+}
+
+func returnExprsTransferResource(results []ast.Expr, name string) bool {
+	for _, expr := range results {
+		if exprTransfersIdent(expr, name) {
 			return true
+		}
+	}
+	return false
+}
+
+func exprTransfersIdent(expr ast.Expr, name string) bool {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e.Name == name
+	case *ast.ParenExpr:
+		return exprTransfersIdent(e.X, name)
+	case *ast.StarExpr:
+		return exprTransfersIdent(e.X, name)
+	case *ast.UnaryExpr:
+		if e.Op == token.AND {
+			return exprTransfersIdent(e.X, name)
+		}
+	case *ast.CompositeLit:
+		for _, elt := range e.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				if exprTransfersIdent(kv.Value, name) {
+					return true
+				}
+			} else if exprTransfersIdent(elt, name) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1477,8 +1572,8 @@ func (lc *lifecycleChecker) recordAssignTaints(as *ast.AssignStmt, capped map[st
 			continue
 		}
 		rhs := as.Rhs[i]
-		// Clamping via min(x, cap) clears taint.
-		if isMinClampedExpr(rhs) {
+		// Clamping via min(x, cap) clears taint only when at least one operand is bounded.
+		if lc.isMinClampedExpr(rhs, capped) {
 			capped[id.Name] = true
 			continue
 		}
@@ -1496,17 +1591,7 @@ func (lc *lifecycleChecker) exprTaintOrigin(expr ast.Expr, capped map[string]boo
 	if expr == nil {
 		return "", false
 	}
-	// Strip parentheses.
-	for {
-		pe, ok := expr.(*ast.ParenExpr)
-		if !ok {
-			break
-		}
-		expr = pe.X
-	}
-	if isMinClampedExpr(expr) {
-		return "", false
-	}
+	expr = unwrapParens(expr)
 	switch v := expr.(type) {
 	case *ast.Ident:
 		if capped[v.Name] {
@@ -1515,6 +1600,20 @@ func (lc *lifecycleChecker) exprTaintOrigin(expr ast.Expr, capped map[string]boo
 		origin, ok := lc.taintedVars[v.Name]
 		return origin, ok
 	case *ast.CallExpr:
+		// min(...) clears taint only if at least one argument is bounded (untainted).
+		if fnID, ok := v.Fun.(*ast.Ident); ok && fnID.Name == "min" && len(v.Args) > 0 {
+			var firstOrigin string
+			for _, arg := range v.Args {
+				origin, tainted := lc.exprTaintOrigin(arg, capped)
+				if !tainted {
+					return "", false
+				}
+				if firstOrigin == "" {
+					firstOrigin = origin
+				}
+			}
+			return firstOrigin, firstOrigin != ""
+		}
 		// Integer conversions: int(n), int64(n), uint32(n), etc.
 		if fnID, ok := v.Fun.(*ast.Ident); ok && isIntegerSizeType(fnID) && len(v.Args) == 1 {
 			return lc.exprTaintOrigin(v.Args[0], capped)
@@ -1543,13 +1642,19 @@ func (lc *lifecycleChecker) exprTaintOrigin(expr ast.Expr, capped map[string]boo
 	return "", false
 }
 
-func isMinClampedExpr(expr ast.Expr) bool {
-	ce, ok := expr.(*ast.CallExpr)
-	if !ok {
+func (lc *lifecycleChecker) isMinClampedExpr(expr ast.Expr, capped map[string]bool) bool {
+	ce, ok := unwrapParens(expr).(*ast.CallExpr)
+	if !ok || len(ce.Args) == 0 {
 		return false
 	}
-	if id, ok := ce.Fun.(*ast.Ident); ok && id.Name == "min" {
-		return true
+	id, ok := ce.Fun.(*ast.Ident)
+	if !ok || id.Name != "min" {
+		return false
+	}
+	for _, arg := range ce.Args {
+		if _, tainted := lc.exprTaintOrigin(arg, capped); !tainted {
+			return true
+		}
 	}
 	return false
 }
